@@ -1,0 +1,133 @@
+#include "db.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define INPUT_LIMIT 65536UL
+
+static void report_error(db_t *db)
+{
+    const db_error_t *error;
+    error = db_last_error(db);
+    fprintf(stderr, "%s at byte %lu: %s\n", db_status_name(error->code),
+            (unsigned long)error->offset, error->message);
+}
+
+static void print_text(const db_text_t *text)
+{
+    size_t i;
+    unsigned char ch;
+    for (i = 0; i < text->size; i++) {
+        ch = (unsigned char)text->data[i];
+        if (ch == '\n') fputs("\\n", stdout);
+        else if (ch == '\r') fputs("\\r", stdout);
+        else if (ch == '\t') fputs("\\t", stdout);
+        else if (ch == '\\') fputs("\\\\", stdout);
+        else if (ch == 0) fputs("\\0", stdout);
+        else putchar(ch);
+    }
+}
+
+static int run_statement(db_t *db, const char *sql)
+{
+    db_stmt_t *stmt;
+    const db_batch_t *batch;
+    const db_vector_t *vector;
+    db_status_t status;
+    size_t row;
+    size_t col;
+    status = db_prepare(db, sql, &stmt);
+    if (status != DB_OK) { report_error(db); return 0; }
+    status = db_execute(stmt);
+    if (status != DB_OK) { report_error(db); db_finalize(stmt); return 0; }
+    if (db_column_count(stmt) == 0) printf("OK %lu\n", (unsigned long)db_changes(stmt));
+    else {
+        for (col = 0; col < db_column_count(stmt); col++)
+            printf("%s%s", col == 0 ? "" : "\t", db_column_name(stmt, col));
+        putchar('\n');
+        while ((status = db_next(stmt, &batch)) == DB_ROW) {
+            for (row = 0; row < batch->row_count; row++) {
+                for (col = 0; col < batch->column_count; col++) {
+                    if (col != 0) putchar('\t');
+                    vector = &batch->columns[col];
+                    if (!vector->valid[row]) fputs("NULL", stdout);
+                    else if (vector->type == DB_TEXT) print_text(&vector->texts[row]);
+                    else if (vector->type == DB_BOOLEAN) fputs(vector->integers[row] ? "TRUE" : "FALSE", stdout);
+                    else printf("%ld", vector->integers[row]);
+                }
+                putchar('\n');
+            }
+        }
+        if (status != DB_DONE) { report_error(db); db_finalize(stmt); return 0; }
+    }
+    db_finalize(stmt);
+    return 1;
+}
+
+static int run_script(db_t *db, const char *argument)
+{
+    char *buffer;
+    size_t used;
+    size_t position;
+    int ch;
+    int previous;
+    int quote;
+    int comment;
+    int meaningful;
+    int before;
+    int previous_meaningful;
+    int ok;
+    buffer = (char *)malloc(INPUT_LIMIT + 1);
+    if (buffer == NULL) { fputs("cannot allocate input buffer\n", stderr); return 0; }
+    used = position = 0;
+    quote = comment = meaningful = previous = 0;
+    previous_meaningful = 0;
+    ok = 1;
+    for (;;) {
+        if (argument != NULL) ch = argument[position] != '\0' ? (unsigned char)argument[position++] : EOF;
+        else ch = fgetc(stdin);
+        if (ch == EOF) break;
+        if (ch == 0) { fputs("NUL byte in SQL input\n", stderr); ok = 0; break; }
+        if (used == INPUT_LIMIT) { fputs("SQL statement too long\n", stderr); ok = 0; break; }
+        buffer[used++] = (char)ch;
+        before = meaningful;
+        if (comment == 1) { if (ch == '\n') comment = 0; }
+        else if (comment == 2) { if (previous == '*' && ch == '/') { comment = 0; ch = 0; } }
+        else if (quote != 0) { if (ch == quote) quote = 0; }
+        else if (previous == '-' && ch == '-') { comment = 1; meaningful = previous_meaningful; }
+        else if (previous == '/' && ch == '*') { comment = 2; meaningful = previous_meaningful; ch = 0; }
+        else if (ch == '\'' || ch == '"') { quote = ch; meaningful = 1; }
+        else if (ch == ';') {
+            buffer[used] = '\0';
+            if (meaningful && !run_statement(db, buffer)) { ok = 0; break; }
+            used = 0; meaningful = 0;
+        } else if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' && ch != '\f') meaningful = 1;
+        previous = ch;
+        previous_meaningful = before;
+    }
+    if (ok && argument == NULL && ferror(stdin)) { fputs("input error\n", stderr); ok = 0; }
+    if (ok && used != 0 && (meaningful || quote || comment == 2)) {
+        buffer[used] = '\0'; ok = run_statement(db, buffer);
+    }
+    free(buffer);
+    return ok;
+}
+
+int main(int argc, char **argv)
+{
+    db_t *db;
+    const char *argument;
+    int ok;
+    argument = NULL;
+    if (argc == 2 && strcmp(argv[1], "--version") == 0) {
+        puts("dsadb " DB_VERSION " (C89; in-memory)"); return EXIT_SUCCESS;
+    }
+    if (argc == 3 && strcmp(argv[1], "-e") == 0) argument = argv[2];
+    else if (argc != 1) {
+        fputs("usage: dsadb [-e 'SQL; ...'] | --version\n", stderr); return EXIT_FAILURE;
+    }
+    if (db_open(NULL, &db) != DB_OK) { fputs("cannot open database\n", stderr); return EXIT_FAILURE; }
+    ok = run_script(db, argument);
+    db_close(db);
+    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
+}

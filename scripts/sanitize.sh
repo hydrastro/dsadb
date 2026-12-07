@@ -1,0 +1,21 @@
+#!/bin/sh
+# Both the engine and DSA must be instrumented. Uses separate output trees.
+set -eu
+project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$project"
+dsa_source=${DSA_DIR:-deps/dsa}
+dsa_source=$(CDPATH= cd -- "$dsa_source" && pwd)
+sanitizer_flags='-O1 -g -fPIC -fsanitize=address,undefined -fno-omit-frame-pointer'
+make -C "$dsa_source" -j"${JOBS:-2}" BUILD_DIR=build/asan \
+    CFLAGS="-std=c89 -pedantic-errors -Wall -Wextra -Werror $sanitizer_flags" \
+    build/asan/libdsa.a
+make -j"${JOBS:-2}" BUILD_DIR=build/asan DSA_DIR="$dsa_source" \
+    DSA_LIBS="$dsa_source/build/asan/libdsa.a -lm" \
+    CFLAGS="$sanitizer_flags" LDFLAGS='-fsanitize=address,undefined' \
+    all check-headers build/asan/test-db build/asan/embedded
+export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=1:halt_on_error=1}
+export UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
+./build/asan/test-db
+./build/asan/dsadb < examples/demo.sql
+./build/asan/embedded
+"${PYTHON:-python3}" tests/cli.py "$project/build/asan/dsadb"

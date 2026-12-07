@@ -1,0 +1,74 @@
+Validation recorded 2026-12-07
+Compiler: GCC 14.2.0; host: x86_64 Linux
+DSA revision: 89d67ce1417fa0e2f115034e9b329c5fc9841486
+
+Normal command (exit 0):
+  make -j4 DSA_DIR=../dsa test test-differential
+
+Sanitizer command (exit 0; DSA and engine instrumented):
+  DSA_DIR=../dsa JOBS=4 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 ./scripts/sanitize.sh
+
+LeakSanitizer itself cannot run under the execution host tracing restrictions.
+The script defaults to leak detection on ordinary hosts. The custom allocation
+failure tests also independently check exact allocation accounting and cleanup.
+
+Install/embedding smoke (exit 0):
+  make DSA_DIR=../dsa install PREFIX=<workspace temporary prefix>
+  Compile examples/embedded.c against the installed db.h and libdsadb.so,
+  with -std=c89 -pedantic-errors -Wall -Wextra -Werror.
+  Output: balance: 120
+
+Shell syntax:
+  sh -n scripts/fetch-dsa.sh scripts/sanitize.sh (exit 0)
+
+Nix: unavailable; flake not executed; no fabricated flake.lock.
+ARM, 32-bit-long ABI, cross compilation, freestanding hosts: not validated.
+Network dependency fetching not tested by the new helper; existing exact
+DSA checkout used. Its HEAD and unchanged source status were verified.
+No upstream DSA or TPCAS source changes.
+
+NORMAL TEST OUTPUT
+./build/test-db
+allocation failures checked: 111
+parser mutations checked: 5000 (seed 20261207)
+C API checks passed: 28920
+./build/dsadb < examples/demo.sql
+OK 0
+OK 3
+id	name	projected_balance
+1	Ada	130
+plan
+SEARCH USING INTEGER PRIMARY KEY
+name
+Linus
+name	missing_balance
+Linus	FALSE
+Grace	TRUE
+t	f	unknown
+TRUE	FALSE	NULL
+./build/embedded
+balance: 120
+SQLite differential comparisons passed: 1354 (seed 20261207)
+python3 tests/cli.py /workspace/scratch/c1bbac936bc4/dsa-db/build/dsadb
+CLI script cases passed: 14
+make: Leaving directory '/workspace/scratch/c1bbac936bc4/dsa-db'
+
+SANITIZER TEST OUTPUT
+allocation failures checked: 111
+parser mutations checked: 5000 (seed 20261207)
+C API checks passed: 28920
+OK 0
+OK 3
+id	name	projected_balance
+1	Ada	130
+plan
+SEARCH USING INTEGER PRIMARY KEY
+name
+Linus
+name	missing_balance
+Linus	FALSE
+Grace	TRUE
+t	f	unknown
+TRUE	FALSE	NULL
+balance: 120
+CLI script cases passed: 14

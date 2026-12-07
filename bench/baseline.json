@@ -1,0 +1,16 @@
+{
+  "date": "2026-12-07",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "compiler": "cc (Debian 14.2.0-19) 14.2.0",
+  "command": "./build/bench 10000 10000",
+  "flags": "-O2 -g -std=c89 -pedantic-errors; DSA upstream default -O2",
+  "measurement": "process CPU time, prepared statements, in-memory, batch_rows=1, bind/execute/consume included; setup and prepare excluded",
+  "notes": "Index versus forced full scan inside this engine only. No durability, concurrency, latency percentiles, or competitor comparison. Measurements are on the build host, not the user laptop.",
+  "runs": [
+    "rows=10000 queries=10000 batch_rows=1; CPU seconds; no persistence\nplan: SEARCH USING INTEGER PRIMARY KEY\nplan: SCAN TABLE\nindexed_seconds=0.001768 scan_seconds=2.457892 checksum=99990000\nmemory_used=1340399 memory_peak=1426239",
+    "rows=10000 queries=10000 batch_rows=1; CPU seconds; no persistence\nplan: SEARCH USING INTEGER PRIMARY KEY\nplan: SCAN TABLE\nindexed_seconds=0.007980 scan_seconds=2.557971 checksum=99990000\nmemory_used=1340399 memory_peak=1426239",
+    "rows=10000 queries=10000 batch_rows=1; CPU seconds; no persistence\nplan: SEARCH USING INTEGER PRIMARY KEY\nplan: SCAN TABLE\nindexed_seconds=0.001993 scan_seconds=2.622646 checksum=99990000\nmemory_used=1340399 memory_peak=1426239"
+  ],
+  "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+  "host_context": "Shared container host; no CPU pinning or controlled frequency. Samples are a development baseline, not a reproducible performance claim."
+}

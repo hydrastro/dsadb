@@ -1,0 +1,76 @@
+CC ?= cc
+AR ?= ar
+PYTHON ?= python3
+PREFIX ?= /usr/local
+BUILD_DIR ?= build
+DSA_DIR ?= deps/dsa
+DSA_CFLAGS ?= -I$(DSA_DIR)/include
+DSA_LIBS ?= $(DSA_DIR)/build/libdsa.a -lm
+CPPFLAGS ?=
+CFLAGS ?= -O2 -g
+LDFLAGS ?=
+STRICT_CFLAGS = -std=c89 -pedantic-errors -Wall -Wextra -Werror \
+  -Wdeclaration-after-statement -Wstrict-prototypes -Wmissing-prototypes
+INCLUDES = -Iinclude -Isrc $(DSA_CFLAGS)
+SOURCES = src/memory.c src/sql.c src/value.c src/db.c
+OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
+
+.PHONY: all test check-headers test-differential bench clean install deps
+all: $(BUILD_DIR)/libdsadb.a $(BUILD_DIR)/libdsadb.so $(BUILD_DIR)/dsadb
+
+$(BUILD_DIR):
+	mkdir -p $@
+
+$(BUILD_DIR)/%.o: src/%.c include/db.h src/internal.h Makefile | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -fPIC $(INCLUDES) -c $< -o $@
+
+$(BUILD_DIR)/libdsadb.a: $(OBJECTS)
+	$(AR) rcs $@ $^
+
+$(BUILD_DIR)/libdsadb.so: $(OBJECTS)
+	$(CC) $(LDFLAGS) -shared -o $@ $^ $(DSA_LIBS)
+
+$(BUILD_DIR)/dsadb: src/cli.c $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -o $@ src/cli.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
+
+$(BUILD_DIR)/test-db: tests/test_db.c $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -o $@ tests/test_db.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
+
+$(BUILD_DIR)/embedded: examples/embedded.c $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -o $@ examples/embedded.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
+
+$(BUILD_DIR)/bench: bench/lookup.c $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -o $@ bench/lookup.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
+
+check-headers: | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude -c tests/header.c -o $(BUILD_DIR)/header.o
+
+test: all check-headers $(BUILD_DIR)/test-db $(BUILD_DIR)/embedded
+	./$(BUILD_DIR)/test-db
+	./$(BUILD_DIR)/dsadb < examples/demo.sql
+	./$(BUILD_DIR)/embedded
+
+test-differential: all
+	$(PYTHON) tests/differential.py $(abspath $(BUILD_DIR)/libdsadb.so)
+	$(PYTHON) tests/cli.py $(abspath $(BUILD_DIR)/dsadb)
+
+bench: $(BUILD_DIR)/bench
+	./$(BUILD_DIR)/bench
+
+deps:
+	./scripts/fetch-dsa.sh
+	$(MAKE) -C deps/dsa
+
+install: all
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib $(DESTDIR)$(PREFIX)/include
+	install -m 0755 $(BUILD_DIR)/dsadb $(DESTDIR)$(PREFIX)/bin/dsadb
+	install -m 0755 $(BUILD_DIR)/libdsadb.so $(DESTDIR)$(PREFIX)/lib/libdsadb.so
+	install -m 0644 $(BUILD_DIR)/libdsadb.a $(DESTDIR)$(PREFIX)/lib/libdsadb.a
+	install -m 0644 include/db.h $(DESTDIR)$(PREFIX)/include/db.h
+
+clean:
+	rm -rf $(BUILD_DIR)

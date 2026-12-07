@@ -1,0 +1,118 @@
+#ifndef DSA_DB_H
+#define DSA_DB_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define DB_VERSION "0.1.0"
+/* Supported hosts must have a long covering the complete range below. */
+#define DB_INTEGER_MIN (-2147483647L - 1L)
+#define DB_INTEGER_MAX 2147483647L
+
+typedef struct db db_t;
+typedef struct db_stmt db_stmt_t;
+
+typedef enum db_status {
+    DB_OK = 0, DB_ROW = 1, DB_DONE = 2,
+    DB_ERROR = -1, DB_NOMEM = -2, DB_LIMIT = -3, DB_SYNTAX = -4,
+    DB_TYPE = -5, DB_RANGE = -6, DB_NOT_FOUND = -7, DB_CONSTRAINT = -8,
+    DB_BUSY = -9, DB_STATE = -10, DB_CANCELLED = -11
+} db_status_t;
+
+typedef enum db_type {
+    DB_NULL = 0, DB_INTEGER = 1, DB_BOOLEAN = 2, DB_TEXT = 3
+} db_type_t;
+
+typedef struct db_text {
+    const char *data;
+    size_t size;
+} db_text_t;
+
+/* A column vector. NULL entries have valid[i] == 0. INTEGER and BOOLEAN
+ * use integers; TEXT uses texts. The unused pointer is NULL. */
+typedef struct db_vector {
+    db_type_t type;
+    const unsigned char *valid;
+    const long *integers;
+    const db_text_t *texts;
+} db_vector_t;
+
+typedef struct db_batch {
+    size_t row_count;
+    size_t column_count;
+    const db_vector_t *columns;
+} db_batch_t;
+
+typedef struct db_error {
+    db_status_t code;
+    size_t offset;                 /* Zero-based SQL byte offset. */
+    char message[192];
+} db_error_t;
+
+/* allocate must provide malloc-compatible alignment. Set both callbacks
+ * or neither. They and allocator_user must outlive the database. */
+typedef struct db_config {
+    size_t memory_limit;
+    size_t max_sql_bytes;
+    size_t max_expression_nodes;
+    size_t max_expression_depth;
+    size_t batch_rows;
+    void *(*allocate)(size_t bytes, void *user);
+    void (*release)(void *pointer, void *user);
+    void *allocator_user;
+} db_config_t;
+
+typedef struct db_memory_stats {
+    size_t used;
+    size_t peak;
+    size_t limit;
+} db_memory_stats_t;
+
+/* v0.1 is in memory. All calls on a database require external serialization.
+ * One database may have multiple active read cursors; writes then return BUSY.
+ * Config values are explicit: call db_config_init before changing defaults. */
+void db_config_init(db_config_t *config);
+db_status_t db_open(const db_config_t *config, db_t **out);
+/* BUSY leaves the engine alive when statements have not been finalized. */
+db_status_t db_close(db_t *db);
+const db_error_t *db_last_error(const db_t *db);
+void db_memory_stats(const db_t *db, db_memory_stats_t *out);
+const char *db_status_name(db_status_t status);
+
+/* Exactly one statement, with an optional trailing semicolon/comments.
+ * The statement owns a copy of all SQL data it retains. */
+db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out);
+size_t db_parameter_count(const db_stmt_t *stmt);
+size_t db_column_count(const db_stmt_t *stmt);
+const char *db_column_name(const db_stmt_t *stmt, size_t column);
+const char *db_explain(const db_stmt_t *stmt);
+
+/* Parameters are anonymous '?' placeholders, numbered from one. Text is
+ * copied and may contain embedded NUL bytes. A failed bind preserves the old
+ * binding. Binding a running cursor returns BUSY. */
+db_status_t db_bind_null(db_stmt_t *stmt, size_t parameter);
+db_status_t db_bind_integer(db_stmt_t *stmt, size_t parameter, long value);
+db_status_t db_bind_boolean(db_stmt_t *stmt, size_t parameter, int value);
+db_status_t db_bind_text(db_stmt_t *stmt, size_t parameter,
+                         const char *text, size_t bytes);
+db_status_t db_clear_bindings(db_stmt_t *stmt);
+
+/* execute restarts the statement, retaining parameter bindings. INSERT and
+ * CREATE finish here; SELECT is consumed with next. Returned vectors/text
+ * views expire on the next next/execute/reset/finalize call. */
+db_status_t db_execute(db_stmt_t *stmt);
+db_status_t db_next(db_stmt_t *stmt, const db_batch_t **out);
+size_t db_changes(const db_stmt_t *stmt);
+/* reset also releases a read cursor and clears cancellation, keeping binds. */
+void db_reset(db_stmt_t *stmt);
+/* Cooperative, same-thread cancellation between batch fetches. */
+void db_cancel(db_stmt_t *stmt);
+void db_finalize(db_stmt_t *stmt);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

@@ -1,0 +1,214 @@
+#include "internal.h"
+
+/* A union preserves C89 scalar/pointer alignment for every returned block. */
+typedef union db_allocation {
+    struct { size_t bytes; } info;
+    long double align_number;
+    void *align_pointer;
+    void (*align_function)(void);
+} db_allocation_t;
+
+static void *default_allocate(size_t bytes, void *user)
+{
+    (void)user;
+    return malloc(bytes);
+}
+
+static void default_release(void *pointer, void *user)
+{
+    (void)user;
+    free(pointer);
+}
+
+void db_config_init(db_config_t *config)
+{
+    if (config == NULL) return;
+    memset(config, 0, sizeof(*config));
+    config->memory_limit = 16UL * 1024UL * 1024UL;
+    config->max_sql_bytes = 65536;
+    config->max_expression_nodes = 1024;
+    config->max_expression_depth = 64;
+    config->batch_rows = 128;
+    config->allocate = default_allocate;
+    config->release = default_release;
+}
+
+void db_clear_error(db_t *db)
+{
+    memset(&db->error, 0, sizeof(db->error));
+    db->allocation_error = DB_NOMEM;
+}
+
+db_status_t db_fail(db_t *db, db_status_t code, size_t offset, const char *text)
+{
+    db->error.code = code;
+    db->error.offset = offset;
+    strncpy(db->error.message, text, sizeof(db->error.message) - 1);
+    db->error.message[sizeof(db->error.message) - 1] = '\0';
+    return code;
+}
+
+db_status_t db_alloc_error(db_t *db)
+{
+    return db_fail(db, db->allocation_error, 0,
+        db->allocation_error == DB_LIMIT ? "memory budget exceeded" :
+                                         "allocation failed");
+}
+
+void *db_alloc(db_t *db, size_t size)
+{
+    db_allocation_t *block;
+    size_t total;
+    if (size > DB_NONE - sizeof(*block)) {
+        db->allocation_error = DB_LIMIT;
+        return NULL;
+    }
+    total = size + sizeof(*block);
+    if (total > db->config.memory_limit - db->used) {
+        db->allocation_error = DB_LIMIT;
+        return NULL;
+    }
+    block = (db_allocation_t *)db->config.allocate(total, db->config.allocator_user);
+    if (block == NULL) {
+        db->allocation_error = DB_NOMEM;
+        return NULL;
+    }
+    block->info.bytes = total;
+    db->used += total;
+    if (db->used > db->peak) db->peak = db->used;
+    return block + 1;
+}
+
+void db_free(db_t *db, void *pointer)
+{
+    db_allocation_t *block;
+    if (pointer == NULL) return;
+    block = (db_allocation_t *)pointer - 1;
+    db->used -= block->info.bytes;
+    db->config.release(block, db->config.allocator_user);
+}
+
+void *db_calloc(db_t *db, size_t count, size_t size)
+{
+    void *pointer;
+    if (size != 0 && count > DB_NONE / size) {
+        db->allocation_error = DB_LIMIT;
+        return NULL;
+    }
+    pointer = db_alloc(db, count * size);
+    if (pointer != NULL) memset(pointer, 0, count * size);
+    return pointer;
+}
+
+char *db_copy(db_t *db, const char *text, size_t size)
+{
+    char *copy;
+    if (size == DB_NONE) {
+        db->allocation_error = DB_LIMIT;
+        return NULL;
+    }
+    copy = (char *)db_alloc(db, size + 1);
+    if (copy != NULL) {
+        if (size != 0) memcpy(copy, text, size);
+        copy[size] = '\0';
+    }
+    return copy;
+}
+
+static void *context_alloc(size_t size, void *user)
+{
+    return db_alloc((db_t *)user, size);
+}
+
+static void *context_calloc(size_t count, size_t size, void *user)
+{
+    return db_calloc((db_t *)user, count, size);
+}
+
+static void context_free(void *pointer, void *user)
+{
+    db_free((db_t *)user, pointer);
+}
+
+static void *context_realloc(void *pointer, size_t size, void *user)
+{
+    db_t *db;
+    db_allocation_t *old;
+    void *next;
+    size_t old_size;
+    db = (db_t *)user;
+    if (pointer == NULL) return db_alloc(db, size);
+    old = (db_allocation_t *)pointer - 1;
+    old_size = old->info.bytes - sizeof(*old);
+    /* Charge peak overlap too: a growth cannot temporarily exceed budget. */
+    next = db_alloc(db, size);
+    if (next == NULL) return NULL;
+    memcpy(next, pointer, size < old_size ? size : old_size);
+    db_free(db, pointer);
+    return next;
+}
+
+void db_memory_init(db_t *db)
+{
+    ds_context_init(&db->context);
+    db->context.alloc = context_alloc;
+    db->context.calloc = context_calloc;
+    db->context.realloc = context_realloc;
+    db->context.free = context_free;
+    db->context.user = db;
+    db->context.flags = DS_CONTEXT_NO_LAST_ERROR;
+    ds_context_set_resource(&db->context, DS_RESOURCE_HEAP | DS_RESOURCE_BOUNDED);
+}
+
+void *db_arena_alloc(db_stmt_t *stmt, size_t size)
+{
+    db_chunk_t *chunk;
+    void *pointer;
+    size_t capacity;
+    chunk = stmt->chunks;
+    pointer = NULL;
+    if (chunk != NULL)
+        pointer = ds_arena_alloc_aligned(&chunk->arena, size, chunk->arena.alignment);
+    if (pointer == NULL) {
+        if (size > DB_NONE - 256) {
+            stmt->db->allocation_error = DB_LIMIT;
+            return NULL;
+        }
+        capacity = size + 256;
+        if (capacity < 4096) capacity = 4096;
+        chunk = (db_chunk_t *)db_calloc(stmt->db, 1, sizeof(*chunk));
+        if (chunk == NULL) return NULL;
+        if (ds_arena_create(&chunk->arena, capacity, &stmt->db->context) != DS_OK) {
+            db_free(stmt->db, chunk);
+            return NULL;
+        }
+        chunk->next = stmt->chunks;
+        stmt->chunks = chunk;
+        pointer = ds_arena_alloc_aligned(&chunk->arena, size, chunk->arena.alignment);
+    }
+    if (pointer != NULL) memset(pointer, 0, size);
+    return pointer;
+}
+
+char *db_arena_copy(db_stmt_t *stmt, const char *text, size_t size)
+{
+    char *copy;
+    if (size == DB_NONE) {
+        stmt->db->allocation_error = DB_LIMIT;
+        return NULL;
+    }
+    copy = (char *)db_arena_alloc(stmt, size + 1);
+    if (copy != NULL && size != 0) memcpy(copy, text, size);
+    return copy;
+}
+
+void db_value_clear(db_value_t *value)
+{
+    memset(value, 0, sizeof(*value));
+}
+
+void db_value_release(db_t *db, db_value_t *value)
+{
+    if (value->type == DB_TEXT) db_free(db, (void *)value->text.data);
+    db_value_clear(value);
+}
