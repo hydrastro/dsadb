@@ -1,6 +1,12 @@
-# DSA DB 0.3.0
+# DSA DB 0.3.1
 
 An embedded C89 SQL database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+Version 0.3.1 removes repeated result-buffer allocation from prepared reads.
+Compatible buffers are reused across executions; explicit `db_reset()` or
+`db_finalize()` releases them. A counted-allocator test verifies 1,000 prepared
+primary-key lookups with zero allocation calls after warmup. See
+[CHANGELOG.md](CHANGELOG.md) for the changes from the supplied 0.3.0 archive.
+
 Version 0.3.0 adds a live single-writer database, durable transactions,
 savepoints, UPDATE and DELETE. Format-1 snapshots from 0.2.0 can be
 imported and exported.
@@ -25,8 +31,10 @@ make bench
 ```
 
 The flake builds the engine, static and shared libraries, and CLI. The lock
-file records the exact nixpkgs and DSA inputs. The x86_64-linux package and
-checks were built with Nix. The flake also declares an aarch64-linux output.
+file records the exact nixpkgs and DSA inputs. The supplied 0.3.0 release
+records a successful x86_64-linux Nix build and checks. This 0.3.1 update
+preserves that lock file; Nix was unavailable on the update host, so run
+`nix flake check` locally. The flake also declares an aarch64-linux output.
 
 ### Import a 0.2.0 demo and commit a change
 
@@ -238,8 +246,9 @@ Expressions compile into bytecode during prepare. The first executor
 interprets that bytecode per row and emits column batches. It is not yet a
 vectorized expression engine. A direct primary-key equality with a bound
 parameter or recognized literal selects a hash lookup; more complex
-predicates use a scan. Query scans allocate their result buffers at execute
-time and allocate no memory in the row loop.
+predicates use a scan. Query scans allocate their result buffers on the first
+execute, reuse them when output types remain compatible, and allocate no
+memory in the row loop.
 
 [TPCAS](https://github.com/hydrastro/tpcas) is not a build dependency. The
 inspected revision is a C11 logic parser, not a SQL parser. Meeting the C89

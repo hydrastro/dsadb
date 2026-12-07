@@ -239,11 +239,22 @@ static void release_guard(db_stmt_t *stmt)
     if (stmt->read_guard) { stmt->db->readers--; stmt->read_guard = 0; }
 }
 
+/* Internal restart keeps result capacity for a repeated prepared query.
+ * Public reset still releases it, giving callers an explicit budget boundary. */
+static void restart_cursor(db_stmt_t *stmt)
+{
+    release_guard(stmt);
+    stmt->batch.row_count = 0;
+    stmt->state = ST_READY;
+    stmt->position = stmt->matched = stmt->emitted = stmt->changes = 0;
+    stmt->point_row = DB_NONE; stmt->cancelled = 0;
+}
+
 void db_reset(db_stmt_t *stmt)
 {
     size_t i;
     if (stmt == NULL) return;
-    release_guard(stmt);
+    restart_cursor(stmt);
     if (stmt->vectors != NULL) {
         for (i = 0; i < stmt->batch.column_count; i++) {
             db_free(stmt->db, (void *)stmt->vectors[i].valid);
@@ -254,9 +265,6 @@ void db_reset(db_stmt_t *stmt)
     }
     stmt->vectors = NULL;
     memset(&stmt->batch, 0, sizeof(stmt->batch));
-    stmt->state = ST_READY;
-    stmt->position = stmt->matched = stmt->emitted = stmt->changes = 0;
-    stmt->point_row = DB_NONE; stmt->cancelled = 0;
 }
 
 void db_cancel(db_stmt_t *stmt) { if (stmt != NULL) stmt->cancelled = 1; }
@@ -490,22 +498,33 @@ static db_status_t batch_create(db_stmt_t *stmt)
     size_t capacity;
     db_vector_t *vector;
     db_projection_t *projection;
+    db_type_t type;
     count = db_column_count(stmt); capacity = stmt->db->config.batch_rows;
     stmt->batch.column_count = count;
-    stmt->vectors = (db_vector_t *)db_calloc(stmt->db, count, sizeof(*stmt->vectors));
+    if (stmt->vectors == NULL)
+        stmt->vectors = (db_vector_t *)db_calloc(stmt->db, count, sizeof(*stmt->vectors));
     if (stmt->vectors == NULL) return db_alloc_error(stmt->db);
     stmt->batch.columns = stmt->vectors;
     for (i = 0; i < count; i++) {
         vector = &stmt->vectors[i];
         projection = (db_projection_t *)ds_vec_at(&stmt->projections, i);
-        vector->type = stmt->explain_only ? DB_TEXT : (db_type_t)projection->program->type;
-        vector->valid = (unsigned char *)db_calloc(stmt->db, capacity, 1);
+        type = stmt->explain_only ? DB_TEXT : (db_type_t)projection->program->type;
+        if (vector->type != type) {
+            db_free(stmt->db, (void *)vector->integers);
+            db_free(stmt->db, (void *)vector->texts);
+            vector->integers = NULL; vector->texts = NULL;
+        }
+        vector->type = type;
+        if (vector->valid == NULL)
+            vector->valid = (unsigned char *)db_calloc(stmt->db, capacity, 1);
         if (vector->valid == NULL) return db_alloc_error(stmt->db);
         if (vector->type == DB_TEXT) {
-            vector->texts = (db_text_t *)db_calloc(stmt->db, capacity, sizeof(db_text_t));
+            if (vector->texts == NULL)
+                vector->texts = (db_text_t *)db_calloc(stmt->db, capacity, sizeof(db_text_t));
             if (vector->texts == NULL) return db_alloc_error(stmt->db);
         } else if (vector->type != DB_NULL) {
-            vector->integers = (long *)db_calloc(stmt->db, capacity, sizeof(long));
+            if (vector->integers == NULL)
+                vector->integers = (long *)db_calloc(stmt->db, capacity, sizeof(long));
             if (vector->integers == NULL) return db_alloc_error(stmt->db);
         }
     }
@@ -522,7 +541,7 @@ db_status_t db_execute(db_stmt_t *stmt)
     db_value_t value;
     db_status_t status;
     if (stmt == NULL) return DB_ERROR;
-    db_reset(stmt); db_clear_error(stmt->db);
+    restart_cursor(stmt); db_clear_error(stmt->db);
     if (db_check_usable(stmt->db) != DB_OK) return stmt->db->error.code;
     if (stmt->table != NULL && stmt->table->detached)
         return db_fail(stmt->db, DB_STATE, 0, "table creation was rolled back; prepare again");

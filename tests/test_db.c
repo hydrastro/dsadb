@@ -923,6 +923,81 @@ static void test_parser_mutations(void)
     puts("parser mutations checked: 5000 (seed 20261207)");
 }
 
+static void test_result_reuse(void)
+{
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *stmt;
+    const db_batch_t *batch;
+    db_memory_stats_t before;
+    db_memory_stats_t after;
+    size_t i;
+    size_t calls;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config); config.batch_rows = 2;
+    config.allocate = fault_allocate; config.release = fault_release;
+    config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE reuse(id INTEGER PRIMARY KEY, s TEXT)");
+    execute(db, "INSERT INTO reuse VALUES (1,'one'),(2,'two')");
+    stmt = prepare(db, "SELECT id,s FROM reuse WHERE id = ?");
+    CHECK(db_bind_integer(stmt, 1, 1) == DB_OK);
+    CHECK(db_execute(stmt) == DB_OK);
+    CHECK(db_next(stmt, &batch) == DB_ROW);
+    CHECK(db_next(stmt, &batch) == DB_DONE);
+    calls = fault.calls;
+    for (i = 0; i < 1000; i++) {
+        CHECK(db_bind_integer(stmt, 1, (long)(1 + i % 2)) == DB_OK);
+        CHECK(db_execute(stmt) == DB_OK);
+        CHECK(db_next(stmt, &batch) == DB_ROW && batch->row_count == 1);
+        CHECK(batch->columns[0].integers[0] == (long)(1 + i % 2));
+        CHECK(memcmp(batch->columns[1].texts[0].data, i % 2 ? "two" : "one", 3) == 0);
+        CHECK(db_next(stmt, &batch) == DB_DONE);
+    }
+    CHECK(fault.calls == calls); /* No allocation in the repeated read path. */
+    db_memory_stats(db, &before);
+    db_reset(stmt);
+    db_memory_stats(db, &after);
+    CHECK(after.used < before.used);
+    db_finalize(stmt);
+    stmt = prepare(db, "SELECT ?");
+    CHECK(db_bind_integer(stmt, 1, 17) == DB_OK);
+    CHECK(db_execute(stmt) == DB_OK);
+    CHECK(db_next(stmt, &batch) == DB_ROW);
+    CHECK(batch->columns[0].integers[0] == 17);
+    /* Restart while running also releases the old read guard. */
+    CHECK(db_execute(stmt) == DB_OK);
+    CHECK(db_next(stmt, &batch) == DB_ROW);
+    CHECK(db_next(stmt, &batch) == DB_DONE);
+    CHECK(db_bind_null(stmt, 1) == DB_OK);
+    CHECK(db_execute(stmt) == DB_OK);
+    CHECK(db_next(stmt, &batch) == DB_ROW);
+    CHECK(batch->columns[0].type == DB_NULL && !batch->columns[0].valid[0]);
+    CHECK(batch->columns[0].integers == NULL && batch->columns[0].texts == NULL);
+    CHECK(db_next(stmt, &batch) == DB_DONE);
+    CHECK(db_bind_text(stmt, 1, "a\0b", 3) == DB_OK);
+    fault.fail_at = fault.calls + 1; /* Type-changing result allocation fails. */
+    CHECK(db_execute(stmt) == DB_NOMEM);
+    fault.fail_at = 0;
+    CHECK(db_execute(stmt) == DB_OK);
+    CHECK(db_next(stmt, &batch) == DB_ROW);
+    CHECK(batch->columns[0].type == DB_TEXT && batch->columns[0].integers == NULL);
+    CHECK(batch->columns[0].texts[0].size == 3);
+    CHECK(memcmp(batch->columns[0].texts[0].data, "a\0b", 3) == 0);
+    CHECK(db_next(stmt, &batch) == DB_DONE);
+    CHECK(db_bind_boolean(stmt, 1, 1) == DB_OK);
+    CHECK(db_execute(stmt) == DB_OK);
+    CHECK(db_next(stmt, &batch) == DB_ROW);
+    CHECK(batch->columns[0].type == DB_BOOLEAN && batch->columns[0].texts == NULL);
+    CHECK(batch->columns[0].integers[0] == 1);
+    db_finalize(stmt);
+    execute(db, "INSERT INTO reuse VALUES (3,'three')"); /* No leaked cursor guard. */
+    close_db(db);
+    CHECK(fault.blocks == 0 && fault.bytes == 0);
+    puts("prepared-read reuse: 1000 executions, zero allocation calls after warmup");
+}
+
 int main(void)
 {
     test_expressions();
@@ -935,6 +1010,7 @@ int main(void)
     test_live_allocations();
     test_limits();
     test_parser_mutations();
+    test_result_reuse();
     printf("C API checks passed: %lu\n", checks);
     return EXIT_SUCCESS;
 }

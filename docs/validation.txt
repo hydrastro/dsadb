@@ -1,71 +1,88 @@
-DSA DB 0.3.0 validation, 2026-12-07
+DSA DB 0.3.1 validation — 2026-12-07
 
-Executed target        x86_64-linux
-Host compiler          GCC 14.2.0
-Nix toolchain          Nix 2.28.5, pinned nixpkgs GCC 15.2.0
-DSA source revision    89d67ce1417fa0e2f115034e9b329c5fc9841486
-nixpkgs revision       3109eaae18e09d0b8aef23dc2579e7d94b8d4b4e
+Baseline: user-supplied dsa-db-0.3.0.zip; manifest verified before editing.
+Compiler: GCC 14.2.0, x86_64 Linux; strict C89 with warnings as errors.
+DSA: unchanged pinned revision 89d67ce1417fa0e2f115034e9b329c5fc9841486.
 
-Reproduction
-  nix flake check
-  nix build
-  Or with an existing built checkout of the pinned DSA revision
-    make -j6 DSA_DIR=../dsa test test-differential
+Executed, exit 0:
+  make -j4 DSA_DIR=../../dsa test test-differential
+  DSA_DIR=../../dsa JOBS=4 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 ./scripts/sanitize.sh
 
-Native test results
-  C API assertions                                            33321
-  Allocation failures in existing engine paths                  111
-  Allocation failures in snapshot save/open                      41
-  Allocation failures in transactional statement execution       11
-  Allocation failures in live commit/recovery                     56
-  Deterministic parser mutations                               5000
-  Differential comparisons against SQLite                      1885
-  CLI script-boundary and standalone snapshot invocations     14 + 7
-  Additional live CLI invocations                               150
-  SQLite-checked live transactions reopened across processes     60
-  Standalone snapshot publication failure/exit cases              6
-  Live bootstrap/commit/checkpoint fault and exit cases           75
-  DSA fault-store simulated storage crashes                     330
+The sanitizer script instruments both DSA and the engine with ASan/UBSan.
+LeakSanitizer is disabled under this host's tracing restrictions. The custom
+allocator independently verifies cleanup. The new read-reuse test includes
+1,000 prepared lookups with zero allocation calls after warmup, binding type
+changes, explicit release, an allocation failure/retry, and cursor restart.
 
-Live storage coverage
-  The C file-I/O harness counts the write, sync, truncate and marker-rename
-  operations of a sample bootstrap, multi-page commit and checkpoint. It
-  injects an I/O failure, a process exit before, and a process exit after
-  each observed operation (25 boundaries, 75 trials). Recovery checks
-  schema, primary keys, row values and a multi-page text value. The harness
-  checkpoints and reopens the recovered data again.
+Nix is unavailable here. The original flake.lock is preserved byte for byte.
+The supplied 0.3.0 validation report is retained separately as historical
+input; its Nix checks are not claimed as freshly executed for this update.
+No on-disk format changes. No measured throughput claim.
 
-  The DSA fault-store harness separates volatile from persisted writes.
-  It exercises loss of all pending writes, persistence of all pending writes,
-  and seeded subsets with and without torn pages. Five transaction and
-  checkpoint phases cover pre-commit, uncertain sync, acknowledged commit,
-  failed checkpoint data sync and failed checkpoint log restart.
+NORMAL TEST OUTPUT
+./build/test-db
+allocation failures checked: 111
+snapshot allocation failures checked: 41
+transactional statement allocation failures checked: 11
+live commit/reopen allocation failures checked: 56
+parser mutations checked: 5000 (seed 20261207)
+prepared-read reuse: 1000 executions, zero allocation calls after warmup
+C API checks passed: 39448
+./build/test-snapshot-io
+SQLite differential comparisons passed: 1885 (seed 20261207)
+python3 tests/cli.py /workspace/scratch/c1bbac936bc4/release-work/dsa-db/build/dsadb
+Snapshot publication failure and process-exit cases passed: 6
+./build/test-live-io
+CLI script cases passed: 14
+CLI snapshot runs passed: 7
+python3 tests/live_cli.py /workspace/scratch/c1bbac936bc4/release-work/dsa-db/build/dsadb
+Live CLI invocations passed: 150 (60 SQLite-checked transactions)
+Live bootstrap, commit and checkpoint fault cases passed: 75
+./build/test-wal-crash
+DSA simulated storage crash cases passed: 330
+./build/dsadb < examples/demo.sql
+OK 0
+OK 3
+id	name	projected_balance
+1	Ada	130
+plan
+SEARCH USING INTEGER PRIMARY KEY
+name
+Linus
+name	missing_balance
+Linus	FALSE
+Grace	TRUE
+t	f	unknown
+TRUE	FALSE	NULL
+./build/embedded
+balance: 120
+make: Leaving directory '/workspace/scratch/c1bbac936bc4/release-work/dsa-db'
 
-  Other tests cover atomic primary-key permutations, statement errors
-  followed by retry or rollback, savepoint shadowing and release, stale
-  plans after DDL rollback, locking within and between processes, importing
-  only into an empty store, missing members, snapshot export/reimport and
-  unchanged input bytes. A transaction exceeding 4 MiB crosses multiple
-  WAL groups and triggers an automatic checkpoint. The next one-row update
-  adds two 4096-byte WAL pages and leaves the home file size unchanged.
-
-C89, Nix and distribution
-  The engine, adapters, CLI, public header, examples and C test executables
-  build with -std=c89 -pedantic-errors -Wall -Wextra -Werror. DSA uses its
-  upstream C89 build. POSIX file APIs and Linux flock supply host facilities.
-  SQLite and Python are external test dependencies.
-
-  The versioned source ZIP was unpacked and its SHA-256 manifest checked.
-  The packaged flake was built and checked on x86_64 Linux in a local Nix
-  store with Nix build sandboxing disabled. Nix CLI invocations imported an
-  actual 0.2.0 demo snapshot, committed a change, reopened the result and
-  verified the source snapshot checksum. The Make-installed shared library
-  was linked and run from a separate C89 embedding program.
-
-Sanitizers and limits
-  DSA_DIR=../dsa JOBS=6 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 ./scripts/sanitize.sh
-  ASan and UBSan covered the instrumented engine and DSA, the C API and
-  recovery harnesses, the example and CLI suites. LeakSanitizer was
-  disabled under host tracing. The fault allocator checks outstanding
-  allocations after injected failures. ARM, physical hardware power cuts,
-  concurrent transactions and workloads larger than RAM were not validated.
+SANITIZER TEST OUTPUT
+allocation failures checked: 111
+snapshot allocation failures checked: 41
+transactional statement allocation failures checked: 11
+live commit/reopen allocation failures checked: 56
+parser mutations checked: 5000 (seed 20261207)
+prepared-read reuse: 1000 executions, zero allocation calls after warmup
+C API checks passed: 39448
+Snapshot publication failure and process-exit cases passed: 6
+Live bootstrap, commit and checkpoint fault cases passed: 75
+DSA simulated storage crash cases passed: 330
+OK 0
+OK 3
+id	name	projected_balance
+1	Ada	130
+plan
+SEARCH USING INTEGER PRIMARY KEY
+name
+Linus
+name	missing_balance
+Linus	FALSE
+Grace	TRUE
+t	f	unknown
+TRUE	FALSE	NULL
+balance: 120
+CLI script cases passed: 14
+CLI snapshot runs passed: 7
+Live CLI invocations passed: 150 (60 SQLite-checked transactions)

@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.3.0"
+#define DB_VERSION "0.3.1"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -116,7 +116,9 @@ db_status_t db_bind_text(db_stmt_t *stmt, size_t parameter,
                          const char *text, size_t bytes);
 db_status_t db_clear_bindings(db_stmt_t *stmt);
 
-/* execute restarts the statement and retains bindings. Writes and transaction
+/* execute restarts the statement and retains bindings and compatible result
+ * buffers. Repeated reads can reuse those buffers; reset/finalize frees them.
+ * Writes and transaction
  * control finish here. SELECT is consumed with next. Returned vectors/text
  * views expire on the next next/execute/reset/finalize call. */
 db_status_t db_execute(db_stmt_t *stmt);
