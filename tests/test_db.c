@@ -676,6 +676,168 @@ static void test_snapshots(void)
     CHECK(rmdir(dir) == 0);
 }
 
+static void test_transactions(void)
+{
+    db_t *db;
+    db_stmt_t *stale, *read, *write, *control;
+    const db_batch_t *batch;
+    db = open_db(NULL);
+    CHECK(!db_in_transaction(db));
+    expect_error(db, "COMMIT", DB_STATE);
+    execute(db, "START TRANSACTION");
+    CHECK(db_in_transaction(db));
+    expect_error(db, "BEGIN", DB_STATE);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, n INT NOT NULL, s TEXT, b BOOLEAN)");
+    CHECK(execute(db, "INSERT INTO t VALUES (1,10,'a',TRUE),(2,20,'b',NULL),(3,30,'c',FALSE)") == 3);
+    execute(db, "SAVEPOINT outermark");
+    CHECK(execute(db, "UPDATE t SET id=4-id, n=id") == 3);
+    scalar(db, "SELECT n FROM t WHERE id=1", DB_INTEGER, 3);
+    expect_error(db, "UPDATE t SET id=3 WHERE id=1", DB_CONSTRAINT);
+    expect_error(db, "UPDATE t SET id=42", DB_CONSTRAINT);
+    expect_error(db, "UPDATE t SET n=10/(id-2)", DB_RANGE);
+    expect_error(db, "UPDATE t SET n=NULL", DB_CONSTRAINT);
+    expect_error(db, "UPDATE t SET n='wrong' WHERE FALSE", DB_TYPE);
+    expect_error(db, "UPDATE t SET n=1,N=2", DB_CONSTRAINT);
+    expect_error(db, "UPDATE t SET x=1", DB_NOT_FOUND);
+    expect_error(db, "DELETE FROM t WHERE n", DB_TYPE);
+    scalar(db, "SELECT n FROM t WHERE id=1", DB_INTEGER, 3);
+    execute(db, "SAVEPOINT outermark");
+    CHECK(execute(db, "DELETE FROM t WHERE b") == 1);
+    execute(db, "ROLLBACK WORK TO SAVEPOINT outermark");
+    CHECK(row_count(db, "SELECT * FROM t") == 3);
+    execute(db, "RELEASE outermark");
+    execute(db, "ROLLBACK TO outermark");
+    scalar(db, "SELECT n FROM t WHERE id=1", DB_INTEGER, 10);
+    expect_error(db, "ROLLBACK TO absent", DB_NOT_FOUND);
+    CHECK(db_save_snapshot(db, "unused") == DB_STATE);
+    execute(db, "COMMIT WORK");
+    CHECK(!db_in_transaction(db));
+    execute(db, "BEGIN WORK");
+    execute(db, "SAVEPOINT s");
+    execute(db, "CREATE TABLE scratch(x TEXT)");
+    stale = prepare(db, "SELECT * FROM scratch");
+    execute(db, "ROLLBACK TO s");
+    CHECK(strcmp(db_column_name(stale, 0), "x") == 0);
+    execute(db, "CREATE TABLE scratch(y BOOLEAN)");
+    CHECK(db_execute(stale) == DB_STATE);
+    db_finalize(stale);
+    execute(db, "INSERT INTO scratch VALUES (TRUE)");
+    read = prepare(db, "SELECT * FROM t");
+    control = prepare(db, "ROLLBACK");
+    CHECK(db_execute(read) == DB_OK && db_next(read, &batch) == DB_ROW);
+    CHECK(db_execute(control) == DB_BUSY);
+    db_reset(read);
+    CHECK(db_execute(control) == DB_OK);
+    CHECK(db_execute(read) == DB_OK);
+    db_finalize(read); db_finalize(control);
+    expect_error(db, "SELECT * FROM scratch", DB_NOT_FOUND);
+    write = prepare(db, "UPDATE t SET n=? WHERE id=?");
+    CHECK(strcmp(db_explain(write), "SEARCH USING INTEGER PRIMARY KEY") == 0);
+    CHECK(db_bind_integer(write, 1, 45) == DB_OK && db_bind_integer(write, 2, 1) == DB_OK);
+    CHECK(db_execute(write) == DB_OK && db_changes(write) == 1);
+    CHECK(db_bind_null(write, 2) == DB_OK && db_execute(write) == DB_OK && !db_changes(write));
+    CHECK(db_bind_boolean(write, 1, 1) == DB_OK && db_execute(write) == DB_TYPE);
+    db_finalize(write);
+    CHECK(execute(db, "DELETE FROM t WHERE b IS NULL") == 1);
+    CHECK(row_count(db, "SELECT * FROM t") == 2);
+    scalar(db, "SELECT n FROM t WHERE id=1", DB_INTEGER, 45);
+    execute(db, "BEGIN");
+    execute(db, "DELETE FROM t");
+    CHECK(execute(db, "UPDATE t SET n=2") == 0);
+    execute(db, "INSERT INTO t VALUES (1,111,NULL,FALSE)");
+    execute(db, "ROLLBACK");
+    scalar(db, "SELECT n FROM t WHERE id=1", DB_INTEGER, 45);
+    close_db(db);
+}
+
+static void test_write_allocation_failures(void)
+{
+    fault_allocator_t fault;
+    db_config_t config;
+    db_t *db;
+    db_stmt_t *s;
+    db_status_t status;
+    size_t nth, failures;
+    int phase;
+    failures = 0;
+    for (phase = 0; phase < 3; phase++) {
+        for (nth = 1; nth < 200; nth++) {
+            memset(&fault, 0, sizeof(fault)); db_config_init(&config);
+            config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+            db = open_db(&config);
+            execute(db, "CREATE TABLE t(id INT PRIMARY KEY, s TEXT)");
+            execute(db, "INSERT INTO t VALUES (1,'one'),(2,'two'),(3,'three')");
+            execute(db, "BEGIN");
+            s = prepare(db, phase == 0 ? "UPDATE t SET id=4-id, s=s" :
+                            phase == 1 ? "DELETE FROM t" : "SAVEPOINT point");
+            fault.calls = 0; fault.fail_at = nth;
+            status = db_execute(s); fault.fail_at = 0;
+            CHECK(status == DB_OK || status == DB_NOMEM);
+            db_finalize(s);
+            if (status == DB_NOMEM)
+                CHECK(row_count(db, "SELECT * FROM t WHERE id=1 AND s='one'") == 1);
+            execute(db, "ROLLBACK");
+            CHECK(row_count(db, "SELECT * FROM t") == 3);
+            CHECK(row_count(db, "SELECT * FROM t WHERE id=3 AND s='three'") == 1);
+            close_db(db); CHECK(fault.blocks == 0 && fault.bytes == 0);
+            if (status == DB_OK) break;
+            failures++;
+        }
+        CHECK(nth < 200);
+    }
+    printf("transactional statement allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_live_allocations(void)
+{
+    char dir[] = "live-alloc-XXXXXX";
+    char path[80];
+    fault_allocator_t fault;
+    db_config_t config;
+    db_t *db, *second;
+    db_stmt_t *commit;
+    db_status_t status;
+    size_t nth, failures;
+    CHECK(mkdtemp(dir) != NULL);
+    memset(&fault, 0, sizeof(fault)); db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    CHECK(db_open_live(NULL, dir, &second) == DB_BUSY && second == NULL);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, s TEXT)");
+    execute(db, "BEGIN");
+    execute(db, "INSERT INTO t VALUES (1,'one'),(2,'two'),(3,'three')");
+    execute(db, "UPDATE t SET s='three!' WHERE id=3");
+    execute(db, "DELETE FROM t WHERE id=1");
+    commit = prepare(db, "COMMIT");
+    for (nth = 1; nth < 300; nth++) {
+        fault.calls = 0; fault.fail_at = nth;
+        status = db_execute(commit); fault.fail_at = 0;
+        if (status == DB_OK) break;
+        CHECK(status == DB_NOMEM && db_in_transaction(db));
+        CHECK(row_count(db, "SELECT * FROM t") == 2);
+    }
+    CHECK(nth < 300); failures = nth - 1;
+    db_finalize(commit); close_db(db);
+    CHECK(fault.blocks == 0 && fault.bytes == 0);
+    for (nth = 1; nth < 300; nth++) {
+        fault.calls = 0; fault.fail_at = nth;
+        status = db_open_live(&config, dir, &db); fault.fail_at = 0;
+        if (status == DB_OK) break;
+        CHECK(status == DB_NOMEM && db == NULL && fault.blocks == 0 && fault.bytes == 0);
+    }
+    CHECK(nth < 300); failures += nth - 1;
+    diagnostic_db = db;
+    CHECK(row_count(db, "SELECT * FROM t WHERE id=3 AND s='three!'") == 1);
+    CHECK(row_count(db, "SELECT * FROM t") == 2);
+    close_db(db); CHECK(fault.blocks == 0 && fault.bytes == 0);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("live commit/reopen allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
 static void test_limits(void)
 {
     db_config_t config;
@@ -768,6 +930,9 @@ int main(void)
     test_allocation_failures();
     test_insert_targets();
     test_snapshots();
+    test_transactions();
+    test_write_allocation_failures();
+    test_live_allocations();
     test_limits();
     test_parser_mutations();
     printf("C API checks passed: %lu\n", checks);

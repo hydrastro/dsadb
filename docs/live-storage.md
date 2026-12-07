@@ -1,0 +1,85 @@
+# Live storage and transactions
+
+A live database is a directory on a local Linux filesystem. Open it with
+`db_open_live(config, directory, &db)` or `dsadb --database directory`.
+The engine keeps the directory descriptor and an exclusive advisory
+`flock` for the handle's lifetime. A second handle returns `DB_BUSY`,
+including a second handle in the same process. Open a fresh handle after
+forking. Calls on a handle require external serialization.
+
+## Commit and rollback
+
+| Operation | Effect |
+| --- | --- |
+| Standalone successful CREATE, INSERT, UPDATE or DELETE | Autocommits its changes. A no-op needs no WAL write. |
+| START TRANSACTION or BEGIN | Starts an explicit transaction. Its own writes are immediately visible to its subsequent statements. |
+| SAVEPOINT name | Records the current journal position. Repeated names shadow earlier names. |
+| ROLLBACK TO [SAVEPOINT] name | Reverses later changes, discards intervening savepoints and retains the named one. |
+| RELEASE [SAVEPOINT] name | Releases the latest matching savepoint and its descendants. |
+| COMMIT [WORK] | Emits the transaction's change records and calls the DSA WAL sync. A successful sync acknowledges the commit. |
+| ROLLBACK [WORK] or close | Discards uncommitted changes. Closing first requires all statements to be finalized. |
+| CHECKPOINT | Copies committed pages to the home store and restarts the WAL. Requires an idle live database. |
+
+An ordinary statement error leaves the existing transaction active. A failed
+pre-commit page write leaves the previous durable state intact. The WAL
+adapter discards its staging handle. An explicit transaction can retry COMMIT
+or roll back. An autocommit statement rolls back its in-memory effects.
+
+If writing or syncing the commit record fails, the handle reports
+`DB_IO_UNCERTAIN`. Finalize statements, close, reopen and inspect the persisted
+application state before deciding whether the operation should run again.
+Opening syncs the recovered log before serving the database. Active read
+cursors must finish or be reset before writes and transaction control.
+
+UPDATE evaluates all assignments against the original row, including when
+columns appear on both sides. A statement may permute primary keys if all
+resulting keys are unique. DELETE leaves a vacant internal row slot. Both
+operations support prepared bindings and reuse the integer-primary-key lookup
+when the predicate qualifies. `db_changes` counts matched rows, including an
+UPDATE assigning the current value. An error yields zero changes.
+
+## Files and page format
+
+The members `dsadb.pages` and `dsadb.wal` belong to one database. They are
+regular files with a single link, opened relative to the locked directory.
+During initial creation, `dsadb.initializing` identifies an unpublished
+store. The engine syncs the files and directory, renames the marker directory
+to `dsadb.ready`, and syncs that directory entry before accepting writes.
+A missing member in an established store is an error. For a portable copy,
+export a snapshot with `--database directory --save backup.snap </dev/null`.
+
+Each nonempty SQL commit appends a page-aligned segment to the logical DSA
+page store. The existing snapshot codec supplies the column types and cell
+encodings. Live pages use magic `DSDL`, version 1, an absolute page ordinal,
+used-byte count, zero padding and a per-page IEEE CRC-32. The 4096-byte
+envelope matches the offsets in [snapshot format 1](snapshot-format.md).
+A segment begins with a little-endian 32-bit record count. Tags are one byte.
+Counts and physical row ordinals below are little-endian unsigned 32-bit.
+
+| Tag | Payload |
+| --- | --- |
+| 1 | Table definition and row block as in snapshot format 1. Normal CREATE has zero rows. A snapshot import may supply all initial rows. |
+| 2 | Table name, expected starting slot, count and newly inserted row values. |
+| 3 | Table name, count, then increasing slot ordinals with complete replacement rows. |
+| 4 | Table name, count and increasing slot ordinals to delete. |
+
+Only the last page of a segment may be partially filled. DSA's WAL writes the
+commit record after the segment pages. Its default automatic checkpoint
+threshold is 1024 WAL pages. A checkpoint failure after a successful log
+commit leaves the acknowledged transaction recoverable through the WAL.
+Manual CHECKPOINT reports its own outcome.
+
+## Capacity and recovery cost
+
+A small transaction uses at least one logical 4096-byte page. Grouping writes
+shares that space and the commit sync. Opening the live directory replays its
+change history and rebuilds the resident rows and primary-key indexes.
+Checkpointing moves committed pages home, retaining that history. Long
+transactions also retain row versions needed for rollback. The working set,
+journal and DSA allocations share the configured memory budget.
+
+For an offline compact copy, export a snapshot and seed a fresh live directory
+with `--database new-directory --load backup.snap </dev/null`. The export
+includes only current rows. Verify the fresh copy before switching callers.
+Concurrent handles, automatic history compaction, on-demand table pages and
+row-version garbage collection are future storage work.

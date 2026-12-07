@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Exercise the installed CLI across sessions, using SQLite for compatible SQL."""
+import hashlib
+from pathlib import Path
+import random
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+binary = sys.argv[1]
+runs = 0
+
+
+def run(*args, expected=0, input_data=b""):
+    global runs
+    result = subprocess.run([binary, *args], input=input_data, capture_output=True)
+    assert result.returncode == expected, (args, result.stderr)
+    runs += 1
+    return result
+
+
+def query(db):
+    result = run("--database", db, "-e", "SELECT id,n FROM t").stdout.decode().splitlines()
+    assert result[0] == "id\tn"
+    return sorted(tuple(map(int, row.split("\t"))) for row in result[1:])
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    live, snap, backup = root / "main", root / "seed.snap", root / "backup.snap"
+    seed_sql = "CREATE TABLE t(id INT PRIMARY KEY,n INT); INSERT INTO t VALUES (1,10),(2,20)"
+    run("--save", snap, "-e", seed_sql)
+    digest = hashlib.sha256(snap.read_bytes()).digest()
+    run("--database", live, "--load", snap, "-e", "SELECT * FROM t")
+    assert b"STATE" in run("--database", live, "--load", snap, expected=1).stderr
+    assert hashlib.sha256(snap.read_bytes()).digest() == digest
+    assert b"uncommitted" in run("--database", live, "-e", "BEGIN; DELETE FROM t", expected=1).stderr
+    assert query(live) == [(1, 10), (2, 20)]
+    run("--database", live, "-e", "BEGIN; UPDATE t SET n=0; invalid", expected=1)
+    assert query(live) == [(1, 10), (2, 20)]
+    run("--database", live, "-e", "INSERT INTO t VALUES (3,30); invalid", expected=1)
+    assert query(live) == [(1, 10), (2, 20), (3, 30)]
+    for member in ("dsadb.pages", "dsadb.wal"):
+        assert b"STATE" in run("--save", live / member, expected=1).stderr
+    # Wait until the first process has written to its WAL while its stdin
+    # stays open. The second process must see the held exclusive lock.
+    wal = live / "dsadb.wal"
+    before = wal.stat().st_size
+    proc = subprocess.Popen([binary, "--database", live], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        proc.stdin.write(b"UPDATE t SET n=n WHERE id=1;\n")
+        proc.stdin.flush()
+        until = time.monotonic() + 10
+        while wal.stat().st_size == before:
+            assert proc.poll() is None and time.monotonic() < until
+            time.sleep(.01)
+        assert b"BUSY" in run("--database", live, "-e", "SELECT 1", expected=1).stderr
+    finally:
+        proc.communicate(timeout=10)
+        assert proc.returncode == 0
+
+    oracle = sqlite3.connect(":memory:", isolation_level=None)
+    oracle.executescript(seed_sql + "; INSERT INTO t VALUES (3,30);")
+    rng = random.Random(20261207)
+    for txn in range(60):
+        statements = ["BEGIN", "SAVEPOINT s"]
+        for i in range(6):
+            row = rng.randrange(1, 55)
+            statements.append(rng.choice([
+                f"UPDATE t SET n=n+4 WHERE id < {row}",
+                f"DELETE FROM t WHERE id={row}",
+                f"INSERT INTO t VALUES ({1000+txn*6+i},{row})",
+            ]))
+        if txn % 3 == 0:
+            statements.append("ROLLBACK TO s")
+        statements.extend(["RELEASE s", "ROLLBACK" if txn % 5 == 0 else "COMMIT"])
+        script = ";".join(statements)
+        oracle.executescript(script)
+        run("--database", live, "-e", script)
+        if txn % 7 == 0:
+            run("--database", live, "-e", "CHECKPOINT")
+        assert query(live) == sorted(oracle.execute("SELECT id,n FROM t"))
+    oracle.close()
+    run("--database", live, "--save", backup)
+    copy = root / "copy"
+    run("--load", backup, "--database", copy)
+    assert query(copy) == query(live)
+    # Large transactions cross WAL groups and trigger the default automatic checkpoint.
+    big = root / "big"
+    large = "x" * 55000
+    script = ("BEGIN; CREATE TABLE payload(k INT PRIMARY KEY, s TEXT);" +
+              "".join(f"INSERT INTO payload VALUES ({k},'{large}');" for k in range(84)) +
+              "COMMIT;")
+    run("--database", big, input_data=script.encode())
+    size = (big / "dsadb.pages").stat().st_size
+    assert size > 4 * 1024 * 1024 and (big / "dsadb.wal").stat().st_size == 8192
+    assert run("--database", big, "-e", "SELECT s FROM payload WHERE k=83").stdout == b"s\n" + large.encode() + b"\n"
+    run("--database", big, "-e", "UPDATE payload SET s='small' WHERE k=83")
+    assert (big / "dsadb.pages").stat().st_size == size
+    assert (big / "dsadb.wal").stat().st_size == 4 * 4096
+    assert run("--database", big, "-e", "SELECT s FROM payload WHERE k=83").stdout == b"s\nsmall\n"
+    # Missing or damaged established members fail closed.
+    (copy / "dsadb.wal").unlink()
+    assert b"CORRUPT" in run("--database", copy, expected=1).stderr
+    assert not (copy / "dsadb.wal").exists()
+print(f"Live CLI invocations passed: {runs} (60 SQLite-checked transactions)")

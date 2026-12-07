@@ -12,7 +12,7 @@ LDFLAGS ?=
 STRICT_CFLAGS = -std=c89 -pedantic-errors -Wall -Wextra -Werror \
   -Wdeclaration-after-statement -Wstrict-prototypes -Wmissing-prototypes
 INCLUDES = -Iinclude -Isrc $(DSA_CFLAGS)
-SOURCES = src/memory.c src/sql.c src/value.c src/db.c src/snapshot.c src/snapshot_file.c
+SOURCES = src/memory.c src/sql.c src/value.c src/db.c src/snapshot.c src/snapshot_file.c src/transaction.c src/live.c src/mutation.c
 OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
 
 .PHONY: all test check-headers test-differential bench clean install deps
@@ -24,7 +24,7 @@ $(BUILD_DIR):
 $(BUILD_DIR)/%.o: src/%.c include/db.h src/internal.h Makefile | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -fPIC $(INCLUDES) -c $< -o $@
 
-$(BUILD_DIR)/snapshot.o $(BUILD_DIR)/snapshot_file.o: src/snapshot.h
+$(BUILD_DIR)/snapshot.o $(BUILD_DIR)/snapshot_file.o $(BUILD_DIR)/live.o: src/snapshot.h
 
 $(BUILD_DIR)/libdsadb.a: $(OBJECTS)
 	$(AR) rcs $@ $^
@@ -44,6 +44,14 @@ $(BUILD_DIR)/test-snapshot-io: tests/snapshot_io.c $(BUILD_DIR)/libdsadb.a inclu
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -Wl,--wrap=fsync,--wrap=rename -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
 
+$(BUILD_DIR)/test-live-io: tests/live_io.c $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -Wl,--wrap=fsync,--wrap=pwrite,--wrap=ftruncate,--wrap=renameat -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
+
+$(BUILD_DIR)/test-wal-crash: tests/wal_crash.c $(BUILD_DIR)/libdsadb.a src/snapshot.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(INCLUDES) $(LDFLAGS) \
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
+
 $(BUILD_DIR)/embedded: examples/embedded.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -o $@ examples/embedded.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
@@ -55,15 +63,18 @@ $(BUILD_DIR)/bench: bench/lookup.c $(BUILD_DIR)/libdsadb.a include/db.h
 check-headers: | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude -c tests/header.c -o $(BUILD_DIR)/header.o
 
-test: all check-headers $(BUILD_DIR)/test-db $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/embedded
+test: all check-headers $(BUILD_DIR)/test-db $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash $(BUILD_DIR)/embedded
 	./$(BUILD_DIR)/test-db
 	./$(BUILD_DIR)/test-snapshot-io
+	./$(BUILD_DIR)/test-live-io
+	./$(BUILD_DIR)/test-wal-crash
 	./$(BUILD_DIR)/dsadb < examples/demo.sql
 	./$(BUILD_DIR)/embedded
 
 test-differential: all
 	$(PYTHON) tests/differential.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/cli.py $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/live_cli.py $(abspath $(BUILD_DIR)/dsadb)
 
 bench: $(BUILD_DIR)/bench
 	./$(BUILD_DIR)/bench

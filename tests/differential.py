@@ -167,6 +167,20 @@ def main(path):
             for offset in [0, 1, 2]:
                 compare(f"SELECT label FROM sample WHERE id = 1 LIMIT {limit} OFFSET {offset}")
         compare("SELECT label FROM sample WHERE label = ?", ["a\x00b"])
+        # Explicit transactions on both engines. Inspect the full result
+        # after each release, partial rollback and final commit or rollback.
+        oracle.commit()
+        for iteration in range(50):
+            compare("BEGIN")
+            compare("UPDATE sample SET label=?, n=n+1 WHERE id=?", [f"v{iteration}", iteration])
+            compare("SAVEPOINT s")
+            compare("DELETE FROM sample WHERE id>=? AND id<=?", (iteration, iteration + 2))
+            compare("SELECT * FROM sample")
+            if iteration % 3:
+                compare("ROLLBACK TO s")
+            compare("RELEASE s")
+            compare("COMMIT" if iteration % 2 else "ROLLBACK")
+            compare("SELECT * FROM sample")
         print(f"SQLite differential comparisons passed: {compared} (seed 20261207)")
     finally:
         oracle.close()

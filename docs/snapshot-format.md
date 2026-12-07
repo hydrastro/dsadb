@@ -74,5 +74,6 @@ descriptor. It returns a new, independent database after the entire image
 validates. Failure leaves the output handle NULL. Later SQL statements
 modify memory. A subsequent explicit save publishes a new image. Local
 filesystem rename and sync semantics determine crash behavior. The tests
-exercise short writes, sync/rename failures and process exits. Power-loss
-testing and a WAL commit/recovery protocol belong to the next milestone.
+exercise short writes, sync/rename failures and process exits. The live database
+uses a separate DSA WAL and change-page format. Snapshot export from a live
+handle requires a completed transaction. [Live storage](live-storage.md)

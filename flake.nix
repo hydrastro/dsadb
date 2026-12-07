@@ -35,7 +35,7 @@
 
           dsadb = pkgs.stdenv.mkDerivation {
             pname = "dsadb";
-            version = "0.2.0";
+            version = "0.3.0";
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter = path: type:
@@ -74,6 +74,7 @@
       apps = forAllSystems (system: {
         default = {
           type = "app";
+          meta.description = "DSA DB embedded SQL command line";
           program = "${self.packages.${system}.dsadb}/bin/dsadb";
         };
       });

@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.2.0"
+#define DB_VERSION "0.3.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -77,13 +77,22 @@ typedef struct db_memory_stats {
  * Config values are explicit: call db_config_init before changing defaults. */
 void db_config_init(db_config_t *config);
 db_status_t db_open(const db_config_t *config, db_t **out);
+/* Open/create a live database directory, holding its exclusive lock until
+ * close. Each successful autocommit write or explicit COMMIT is durable.
+ * IO_UNCERTAIN during commit requires finalize/close/reopen before use. */
+db_status_t db_open_live(const db_config_t *config, const char *directory, db_t **out);
+/* Seed an empty live database from a format-1 snapshot in a single commit. */
+db_status_t db_seed_live(const db_config_t *config, const char *directory,
+                         const char *snapshot_path, db_t **out);
+int db_in_transaction(const db_t *db);
+db_status_t db_checkpoint(db_t *db);
 /* Save an independent snapshot, atomically replacing path on POSIX.
  * IO_UNCERTAIN means rename succeeded but directory sync failed.
  * Opening a snapshot creates an independent in-memory database. On error
  * *out is NULL. Later writes require another explicit save to persist. */
 db_status_t db_save_snapshot(db_t *db, const char *path);
 db_status_t db_open_snapshot(const db_config_t *config, const char *path, db_t **out);
-/* BUSY leaves the engine alive when statements have not been finalized. */
+/* Close discards an open transaction. BUSY leaves a handle with outstanding statements alive. */
 db_status_t db_close(db_t *db);
 const db_error_t *db_last_error(const db_t *db);
 void db_memory_stats(const db_t *db, db_memory_stats_t *out);
@@ -107,8 +116,8 @@ db_status_t db_bind_text(db_stmt_t *stmt, size_t parameter,
                          const char *text, size_t bytes);
 db_status_t db_clear_bindings(db_stmt_t *stmt);
 
-/* execute restarts the statement, retaining parameter bindings. INSERT and
- * CREATE finish here; SELECT is consumed with next. Returned vectors/text
+/* execute restarts the statement and retains bindings. Writes and transaction
+ * control finish here. SELECT is consumed with next. Returned vectors/text
  * views expire on the next next/execute/reset/finalize call. */
 db_status_t db_execute(db_stmt_t *stmt);
 db_status_t db_next(db_stmt_t *stmt, const db_batch_t **out);

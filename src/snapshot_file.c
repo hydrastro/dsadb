@@ -59,6 +59,8 @@ db_status_t db_save_snapshot(db_t *db, const char *path)
     ds_page_store_t store;
     if (db == NULL) return DB_ERROR;
     db_clear_error(db);
+    if (db_check_usable(db) != DB_OK) return db->error.code;
+    if (db->transaction) return db_fail(db, DB_STATE, 0, "end transaction before exporting");
     if (path == NULL || *path == '\0') return db_fail(db, DB_ERROR, 0, "missing snapshot path");
     slash = strrchr(path, '/');
     if (slash != NULL && !slash[1]) return db_fail(db, DB_IO, 0, "expected a snapshot file path");
@@ -75,6 +77,10 @@ db_status_t db_save_snapshot(db_t *db, const char *path)
     while (dir < 0 && errno == EINTR);
     if (dir < 0) {
         db_free(db, temp); return db_fail(db, DB_IO, 0, "cannot open snapshot directory");
+    }
+    if (db_live_member_name(slash ? slash + 1 : path) && db_directory_has_live_store(dir)) {
+        (void)close(dir); db_free(db, temp);
+        return db_fail(db, DB_STATE, 0, "snapshot destination is a live storage member");
     }
     strcpy(temp + dir_bytes, suffix);
     fd = mkstemp(temp);

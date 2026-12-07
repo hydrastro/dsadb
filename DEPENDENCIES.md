@@ -2,7 +2,7 @@
 
 | Dependency | Pinned source | Use |
 | --- | --- | --- |
-| DSA | https://github.com/hydrastro/dsa/tree/89d67ce1417fa0e2f115034e9b329c5fc9841486 | Allocation context/arenas, vectors, Swiss catalog, Robin Hood indexes, pager, POSIX file store and CRC-32 |
+| DSA | https://github.com/hydrastro/dsa/tree/89d67ce1417fa0e2f115034e9b329c5fc9841486 | Allocation context/arenas, vectors, Swiss catalog, Robin Hood indexes, pager, POSIX file store, WAL, fault store and CRC-32 |
 | nixpkgs | https://github.com/NixOS/nixpkgs/tree/3109eaae18e09d0b8aef23dc2579e7d94b8d4b4e | Nix build and development packages |
 
 The DSA revision is identical in `flake.nix`, `flake.lock` and `scripts/fetch-dsa.sh`.

@@ -1,0 +1,101 @@
+#include "internal.h"
+
+int db_in_transaction(const db_t *db)
+{
+    return db != NULL && db->transaction;
+}
+
+db_status_t db_check_usable(db_t *db)
+{
+    if (db->uncertain)
+        return db_fail(db, DB_IO_UNCERTAIN, 0, "commit outcome uncertain; close and reopen");
+    return DB_OK;
+}
+
+void db_undo_to(db_t *db, size_t count)
+{
+    db_change_t entry;
+    db_table_t *t;
+    db_value_t *row;
+    unsigned long key;
+    while (ds_vec_size(&db->journal) > count) {
+        ds_vec_pop(&db->journal, &entry);
+        t = entry.table;
+        if (entry.kind == ST_CREATE) {
+            ds_swiss_map_remove(&db->catalog, &t->name, NULL);
+            t->detached = 1;
+            if (t->plan_refs == 0) db_table_destroy(db, t);
+        } else if (entry.kind == ST_UPDATE || entry.kind == ST_DELETE) {
+            (void)db_apply_edits(db, &entry, 1);
+        } else {
+            while (ds_vec_size(&t->rows) > entry.first) {
+                ds_vec_pop(&t->rows, &row);
+                if (t->primary != DB_NONE) {
+                    key = (unsigned long)row[t->primary].integer;
+                    ds_rh_map_remove(&t->index, &key, NULL);
+                }
+                db_row_destroy(db, row, ds_vec_size(&t->columns));
+            }
+        }
+        db_release_change(db, &entry, 0);
+    }
+}
+
+db_status_t db_finish_transaction(db_t *db)
+{
+    db_status_t status;
+    size_t i;
+    if (db->live != NULL && ds_vec_size(&db->journal) != 0) {
+        status = db_live_commit(db);
+        if (status != DB_OK) return status;
+    }
+    for (i = 0; i < ds_vec_size(&db->journal); i++)
+        db_release_change(db, (db_change_t *)ds_vec_at(&db->journal, i), 1);
+    ds_vec_clear(&db->journal);
+    ds_vec_clear(&db->savepoints);
+    db->transaction = 0;
+    return DB_OK;
+}
+
+db_status_t db_control(db_stmt_t *stmt)
+{
+    db_t *db;
+    db_savepoint_t mark;
+    db_savepoint_t *found;
+    size_t n;
+    db = stmt->db;
+    if (stmt->kind == ST_CHECKPOINT) return db_checkpoint(db);
+    if (stmt->kind == ST_BEGIN) {
+        if (db->transaction) return db_fail(db, DB_STATE, 0, "transaction already active");
+        db->transaction = 1;
+        return DB_OK;
+    }
+    if (!db->transaction) return db_fail(db, DB_STATE, 0, "no active transaction");
+    if (stmt->kind == ST_COMMIT) return db_finish_transaction(db);
+    if (stmt->kind == ST_ROLLBACK) {
+        db_undo_to(db, 0);
+        ds_vec_clear(&db->savepoints);
+        db->transaction = 0;
+        return DB_OK;
+    }
+    if (stmt->kind == ST_SAVEPOINT) {
+        strcpy(mark.name, stmt->savepoint_name);
+        mark.change_count = ds_vec_size(&db->journal);
+        if (ds_vec_push(&db->savepoints, &mark) != DS_OK) return db_alloc_error(db);
+        return DB_OK;
+    }
+    n = ds_vec_size(&db->savepoints);
+    while (n > 0) {
+        n--;
+        found = (db_savepoint_t *)ds_vec_at(&db->savepoints, n);
+        if (strcmp(found->name, stmt->savepoint_name) == 0) {
+            if (stmt->kind == ST_ROLLBACK_TO) {
+                db_undo_to(db, found->change_count);
+                n++; /* Retain the named savepoint for further rollbacks. */
+            }
+            ds_vec_resize(&db->savepoints, n, NULL);
+            return DB_OK;
+        }
+    }
+    return db_fail(db, DB_NOT_FOUND, 0, "unknown savepoint");
+}

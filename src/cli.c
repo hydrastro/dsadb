@@ -117,33 +117,39 @@ int main(int argc, char **argv)
 {
     db_t *db;
     const char *argument;
-    const char *load_path, *save_path;
+    const char *load_path, *save_path, *directory;
     db_status_t status;
     int ok, i;
-    argument = load_path = save_path = NULL;
+    argument = load_path = save_path = directory = NULL;
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
         puts("dsadb " DB_VERSION " (C89; snapshot format 1)"); return EXIT_SUCCESS;
     }
     for (i = 1; i < argc; i++) {
         if (i + 1 == argc) goto usage;
         if (strcmp(argv[i], "-e") == 0 && argument == NULL) argument = argv[++i];
+        else if (strcmp(argv[i], "--database") == 0 && directory == NULL) directory = argv[++i];
         else if (strcmp(argv[i], "--load") == 0 && load_path == NULL) load_path = argv[++i];
         else if (strcmp(argv[i], "--save") == 0 && save_path == NULL) save_path = argv[++i];
         else goto usage;
     }
-    status = load_path ? db_open_snapshot(NULL, load_path, &db) : db_open(NULL, &db);
+    if (directory != NULL)
+        status = load_path ? db_seed_live(NULL, directory, load_path, &db) : db_open_live(NULL, directory, &db);
+    else status = load_path ? db_open_snapshot(NULL, load_path, &db) : db_open(NULL, &db);
     if (status != DB_OK) {
         fprintf(stderr, "%s: cannot open %s\n", db_status_name(status),
-                load_path ? load_path : "database");
+                directory ? directory : (load_path ? load_path : "database"));
         return EXIT_FAILURE;
     }
     ok = run_script(db, argument);
+    if (ok && db_in_transaction(db)) {
+        fputs("uncommitted transaction at end of script; rolled back\n", stderr); ok = 0;
+    }
     if (ok && save_path && db_save_snapshot(db, save_path) != DB_OK) {
         report_error(db); ok = 0;
     }
     db_close(db);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 usage:
-    fputs("usage: dsadb [--load FILE] [--save FILE] [-e 'SQL; ...'] | --version\n", stderr);
+    fputs("usage: dsadb [--database DIR] [--load FILE] [--save FILE] [-e 'SQL; ...'] | --version\n", stderr);
     return EXIT_FAILURE;
 }

@@ -1,9 +1,9 @@
-# DSA DB 0.2.0
+# DSA DB 0.3.0
 
-An embedded SQL database in C89 built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
-The CLI and C API support explicit snapshots. A snapshot contains table
-definitions and rows and can be reopened in a new process. The SQL subset
-also supports named target columns in multi-row inserts.
+An embedded C89 SQL database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+Version 0.3.0 adds a live single-writer database, durable transactions,
+savepoints, UPDATE and DELETE. Format-1 snapshots from 0.2.0 can be
+imported and exported.
 
 ## Build on NixOS
 
@@ -28,7 +28,35 @@ The flake builds the engine, static and shared libraries, and CLI. The lock
 file records the exact nixpkgs and DSA inputs. The x86_64-linux package and
 checks were built with Nix. The flake also declares an aarch64-linux output.
 
-### Save and reopen a database
+### Import a 0.2.0 demo and commit a change
+
+Run this once with the `demo.snap` produced by `examples/demo.sql`. Pick a
+fresh directory for `demo.db`. The freshly opened database shows Ada's balance
+as 120.
+
+```sh
+nix run . -- --database demo.db --load demo.snap -e "SELECT name,balance FROM accounts WHERE id=1"
+nix run . -- --database demo.db -e "
+  START TRANSACTION;
+  UPDATE accounts SET balance=balance+10 WHERE id=1;
+  SAVEPOINT keep_accounts;
+  DELETE FROM accounts WHERE id=1;
+  ROLLBACK TO SAVEPOINT keep_accounts;
+  COMMIT;"
+nix run . -- --database demo.db -e "SELECT name,balance FROM accounts WHERE id=1"
+```
+
+The last process reads `Ada` and `130`. The import copies the snapshot into
+the live database. Later runs use only `--database demo.db`. To start with
+an empty live database, omit `--load`. Export a standalone snapshot with
+`nix run . -- --database demo.db --save backup.snap </dev/null`.
+
+Each live handle takes an exclusive directory lock. Successful writes outside
+an explicit transaction commit individually. A script that reaches EOF with
+an open transaction reports an error and discards that transaction.
+[Live storage, transaction semantics and recovery](docs/live-storage.md)
+
+### Use standalone snapshots
 
 Run these commands from the extracted source directory. Use a fresh path for
 the example. A successful save replaces any existing file at that path.
@@ -99,6 +127,9 @@ validated target. No C11 atomics, compiler TLS, variable-length arrays, or
 | --- | --- |
 | Schema | `CREATE TABLE`, up to 64 columns, `INTEGER`/`INT`, `TEXT`, `BOOLEAN`, `NOT NULL`, one inline integer `PRIMARY KEY` |
 | Writes | `INSERT INTO table [(col, ...)] VALUES (...)`, multiple rows, anonymous `?` bindings |
+| Mutations | `UPDATE table SET col=expr [, ...] [WHERE predicate]`, `DELETE FROM table [WHERE predicate]` |
+| Transactions | `START TRANSACTION`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` |
+| Live storage | Durable autocommit, explicit grouped commit, DSA WAL recovery, automatic and explicit `CHECKPOINT` |
 | Reads | `SELECT *` or expression projections, optional `FROM`, `WHERE`, `AS` aliases, literal `LIMIT`/`OFFSET` |
 | Expressions | Parentheses, unary `+`/`-`, `+ - * /`, `= <> != < <= > >=`, `AND OR NOT`, `IS [NOT] NULL` |
 | Literals | Integers, `TRUE`, `FALSE`, `NULL`, single-quoted text with doubled quotes |
@@ -118,17 +149,15 @@ Expression evaluation is eager; logical operators do not promise to avoid
 errors in their other operand. Rows have no guaranteed order. `LIMIT` and
 `OFFSET` apply after filtering.
 
-Unsupported syntax fails explicitly. There are no joins, aggregates, sorting,
-subqueries, `UPDATE`, `DELETE`, `ALTER`, `DROP`, `BEGIN`, `COMMIT`, or `ROLLBACK`
-yet. A CLI invocation starts empty unless given `--load`. Closing the database
-releases its working state. Use `--save` to publish a snapshot.
+The current SQL subset covers single-table reads and writes. Joins, sorting,
+aggregates, subqueries and SQL/JSON remain on the SQL roadmap.
 
 ## Embed it
 
 The complete example is [examples/embedded.c](examples/embedded.c).
 The API is in [include/db.h](include/db.h). The basic lifecycle is:
 
-1. `db_config_init()` and `db_open()`.
+1. `db_config_init()`, then `db_open()` for an in-memory database or `db_open_live()` for a live directory.
 2. `db_prepare()` once; bind parameters by one-based position.
 3. `db_execute()` to run a write or open a read cursor.
 4. `db_next()` until `DB_DONE`; each `DB_ROW` contains a bounded column batch.
@@ -187,10 +216,11 @@ columns receive NULL. Omitting a required column, naming a column twice, or
 supplying the wrong number of values raises an error. Without an explicit
 target list, each row must supply a value for every column in schema order.
 
-An INSERT stages all its rows and validates constraints before publishing any
-of them. Failure preserves the logical table contents; reserved capacities
-may have grown. This is statement atomicity in memory, not durable commit or
-multi-statement transaction isolation.
+UPDATE assignments evaluate against the original row. Mutations validate the
+whole statement, including uniqueness of the final keys. A statement error
+preserves earlier successful statements in the active transaction. Commit and
+rollback apply to DDL and data. A prepared plan bound to a table whose CREATE
+was rolled back returns `DB_STATE` when executed again.
 
 ## DSA integration
 
@@ -201,6 +231,7 @@ multi-statement transaction isolation.
 | `ds_vec_t` | Schema, row directory, instructions, parameters, projections, staged rows |
 | `ds_swiss_map_t` | Table catalog |
 | `ds_pager_t`, POSIX page store, `ds_crc32` | Stream snapshot pages through two frames, sync the file and verify page checksums |
+| DSA WAL and fault store | Durable commit, automatic and manual checkpoints, replay, and simulated storage crashes |
 | `ds_rh_map_t` | Integer primary-key index and pending INSERT duplicate detection |
 
 Expressions compile into bytecode during prepare. The first executor
@@ -217,13 +248,10 @@ a future TPCAS port can be assessed behind the frontend boundary.
 
 ## Tests and measurements
 
-The x86_64 Linux run included 29,920 C API assertions, 1,452 SQLite
-differential comparisons, 5,000 deterministic parser mutations, and 21 CLI
-cases. The allocator tests cover 111 failures on the existing engine paths
-and 41 on snapshot save/open. Six publication cases cover file writes,
-file sync, rename, directory sync, and process termination on either side
-of rename. See [docs/validation.txt](docs/validation.txt) for commands, scope
-and environment.
+The x86_64 Linux suites cover statement rollback, savepoint reuse, prepared
+plans across schema rollback, 0.2.0 snapshot import, checkpoint/reopen,
+exclusive locking and multi-page commits. Test results and platform details
+are recorded in [docs/validation.txt](docs/validation.txt).
 
 Run the sanitizer suite on your machine:
 
@@ -246,5 +274,5 @@ disk, durability, concurrency, or network costs. Use
 `./build/bench 10000 10000` to repeat that configuration.
 
 See [docs/architecture.md](docs/architecture.md) for the module boundaries and
-milestones. The next storage milestone is incremental page updates backed by
-DSA's WAL, with a durable single-writer commit protocol and recovery tests.
+milestones. The next storage work is compacting historical changes and reading
+table/index pages on demand so the working database can exceed the memory budget.

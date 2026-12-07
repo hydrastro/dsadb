@@ -13,6 +13,9 @@
 typedef struct snapshot_stream {
     db_t *db;
     ds_pager_t pager;
+    const char *magic;
+    ds_page_store_t *append_store;
+    unsigned char *write_buffer;
     unsigned char *page;
     unsigned long number;
     unsigned long pages_seen;
@@ -35,6 +38,7 @@ static unsigned long get32(const unsigned char *p)
 
 db_status_t db_store_error(db_t *db, ds_status_t error)
 {
+    if (error == DS_ERR_INVALID) return db_fail(db, DB_CORRUPT, 0, "invalid stored page");
     if (error == DS_ERR_ALLOC) return db_alloc_error(db);
     if (error == DS_ERR_OVERFLOW || error == DS_ERR_RANGE)
         return db_fail(db, DB_LIMIT, 0, "snapshot exceeds storage limits");
@@ -52,13 +56,15 @@ static void finish_page(snapshot_stream_t *s, int writing)
     ds_status_t rc;
     if (s->page == NULL) return;
     if (writing) {
-        memcpy(s->page, "DSDB", 4);
+        memcpy(s->page, s->magic, 4);
         put32(s->page + 4, 1);
         put32(s->page + 8, s->number);
         put32(s->page + 12, (unsigned long)s->position);
         put32(s->page + CRC_OFFSET, ds_crc32(0, s->page, CRC_OFFSET));
     }
-    rc = ds_pager_unpin(&s->pager, s->number);
+    if (s->append_store != NULL)
+        rc = ds_page_store_write(s->append_store, s->number, s->page);
+    else rc = ds_pager_unpin(&s->pager, s->number);
     if (rc != DS_OK) s->status = db_store_error(s->db, rc);
     s->page = NULL;
 }
@@ -72,12 +78,19 @@ static void write_bytes(snapshot_stream_t *s, const void *input, size_t size)
     p = (const unsigned char *)input;
     while (size && s->status == DB_OK) {
         if (s->page == NULL) {
-            if (ds_pager_page_count(&s->pager) == U32_MAX_VALUE) {
+            if (s->pages_seen == U32_MAX_VALUE) {
                 s->status = db_fail(s->db, DB_LIMIT, 0, "snapshot has too many pages"); return;
             }
-            rc = ds_pager_new(&s->pager, &s->number, &page);
-            if (rc != DS_OK) { s->status = db_store_error(s->db, rc); return; }
-            s->page = (unsigned char *)page;
+            if (s->append_store != NULL) {
+                s->number = s->pages_seen;
+                memset(s->write_buffer, 0, DB_PAGE_BYTES);
+                s->page = s->write_buffer;
+            } else {
+                rc = ds_pager_new(&s->pager, &s->number, &page);
+                if (rc != DS_OK) { s->status = db_store_error(s->db, rc); return; }
+                s->page = (unsigned char *)page;
+            }
+            s->pages_seen++;
             s->position = 0;
         }
         n = PAYLOAD_BYTES - s->position;
@@ -132,7 +145,7 @@ static void write_row(snapshot_stream_t *s, const db_value_t *row, size_t width)
     }
 }
 
-static void write_table(snapshot_stream_t *s, db_table_t *table)
+static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots)
 {
     size_t i, width;
     db_column_t *col;
@@ -145,9 +158,12 @@ static void write_table(snapshot_stream_t *s, db_table_t *table)
         write_byte(s, col->type);
         write_byte(s, col->not_null | (col->primary << 1));
     }
-    write_u32(s, ds_vec_size(&table->rows));
-    for (i = 0; i < ds_vec_size(&table->rows) && s->status == DB_OK; i++)
-        write_row(s, *(db_value_t **)ds_vec_at(&table->rows, i), width);
+    write_u32(s, slots ? slots - table->holes : 0);
+    for (i = 0; i < slots && s->status == DB_OK; i++) {
+        db_value_t *row;
+        row = *(db_value_t **)ds_vec_at(&table->rows, i);
+        if (row != NULL) write_row(s, row, width);
+    }
 }
 
 db_status_t db_snapshot_encode(db_t *db, ds_page_store_t *store)
@@ -157,13 +173,16 @@ db_status_t db_snapshot_encode(db_t *db, ds_page_store_t *store)
     size_t cursor;
     const void *key;
     void *value;
-    memset(&s, 0, sizeof(s)); s.db = db;
+    memset(&s, 0, sizeof(s)); s.db = db; s.magic = "DSDB";
     rc = ds_pager_init(&s.pager, store, 2, NULL, &db->context);
     if (rc != DS_OK) return db_store_error(db, rc);
     write_u32(&s, ds_swiss_map_size(&db->catalog));
     cursor = 0;
-    while (s.status == DB_OK && ds_swiss_map_next(&db->catalog, &cursor, &key, &value))
-        write_table(&s, *(db_table_t **)value);
+    while (s.status == DB_OK && ds_swiss_map_next(&db->catalog, &cursor, &key, &value)) {
+        db_table_t *table;
+        table = *(db_table_t **)value;
+        write_table(&s, table, ds_vec_size(&table->rows));
+    }
     if (s.status == DB_OK) finish_page(&s, 1);
     if (s.status == DB_OK) {
         rc = ds_pager_flush(&s.pager);
@@ -179,6 +198,7 @@ static void read_page(snapshot_stream_t *s)
     ds_status_t rc;
     unsigned long used;
     size_t i;
+    if (s->page != NULL && s->used != PAYLOAD_BYTES) { corrupt(s); return; }
     finish_page(s, 0);
     if (s->status != DB_OK) return;
     if (s->pages_seen >= ds_pager_page_count(&s->pager)) { corrupt(s); return; }
@@ -186,7 +206,7 @@ static void read_page(snapshot_stream_t *s)
     rc = ds_pager_get(&s->pager, s->number, &page);
     if (rc != DS_OK) { s->status = db_store_error(s->db, rc); return; }
     s->page = (unsigned char *)page;
-    if (memcmp(s->page, "DSDB", 4) != 0 ||
+    if (memcmp(s->page, s->magic, 4) != 0 ||
         get32(s->page + CRC_OFFSET) != ds_crc32(0, s->page, CRC_OFFSET)) {
         corrupt(s); return;
     }
@@ -194,8 +214,7 @@ static void read_page(snapshot_stream_t *s)
         s->status = db_fail(s->db, DB_FORMAT, 0, "unsupported snapshot version"); return;
     }
     used = get32(s->page + 12);
-    if (get32(s->page + 8) != s->number || used == 0 || used > PAYLOAD_BYTES ||
-        (used < PAYLOAD_BYTES && s->pages_seen != ds_pager_page_count(&s->pager))) {
+    if (get32(s->page + 8) != s->number || used == 0 || used > PAYLOAD_BYTES) {
         corrupt(s); return;
     }
     s->position = 0; s->used = (size_t)used;
@@ -267,16 +286,16 @@ static void read_text(snapshot_stream_t *s, db_text_t *text)
     data[text->size] = '\0';
 }
 
-static void read_row(snapshot_stream_t *s, db_table_t *table)
+static db_value_t *read_values(snapshot_stream_t *s, db_table_t *table)
 {
-    size_t i, width, pos;
-    unsigned long n, key;
+    size_t i, width;
+    unsigned long n;
     int present;
     db_column_t *col;
     db_value_t *row;
     width = ds_vec_size(&table->columns);
     row = (db_value_t *)db_calloc(s->db, width, sizeof(*row));
-    if (row == NULL) { s->status = db_alloc_error(s->db); return; }
+    if (row == NULL) { s->status = db_alloc_error(s->db); return NULL; }
     for (i = 0; i < width && s->status == DB_OK; i++) {
         col = (db_column_t *)ds_vec_at(&table->columns, i);
         present = read_byte(s);
@@ -296,8 +315,20 @@ static void read_row(snapshot_stream_t *s, db_table_t *table)
         case DB_NULL: corrupt(s); break;
         }
     }
+    if (s->status != DB_OK) { db_row_destroy(s->db, row, width); return NULL; }
+    return row;
+}
+
+static void read_row(snapshot_stream_t *s, db_table_t *table)
+{
+    db_value_t *row;
+    size_t pos, width;
+    unsigned long key;
+    row = read_values(s, table);
+    if (row == NULL) return;
+    width = ds_vec_size(&table->columns);
     pos = ds_vec_size(&table->rows);
-    if (s->status == DB_OK && ds_vec_push(&table->rows, &row) != DS_OK)
+    if (ds_vec_push(&table->rows, &row) != DS_OK)
         s->status = db_alloc_error(s->db);
     if (s->status != DB_OK) { db_row_destroy(s->db, row, width); return; }
     if (table->primary != DB_NONE) {
@@ -344,12 +375,139 @@ db_status_t db_snapshot_decode(db_t *db, ds_page_store_t *store)
     snapshot_stream_t s;
     ds_status_t rc;
     unsigned long tables;
-    memset(&s, 0, sizeof(s)); s.db = db;
+    memset(&s, 0, sizeof(s)); s.db = db; s.magic = "DSDB";
     rc = ds_pager_init(&s.pager, store, 2, NULL, &db->context);
     if (rc != DS_OK) return db_store_error(db, rc);
     tables = read_u32(&s);
     while (s.status == DB_OK && tables != 0) { read_table(&s); tables--; }
     if (s.position != s.used || s.pages_seen != ds_pager_page_count(&s.pager)) corrupt(&s);
+    ds_pager_discard(&s.pager);
+    return s.status;
+}
+
+/* One SQL commit occupies a page-aligned segment. The caller issues the
+ * sole WAL sync only after all of these writes succeed. */
+db_status_t db_delta_write(db_t *db, ds_page_store_t *wal)
+{
+    snapshot_stream_t s;
+    db_change_t *entry;
+    db_table_t *table;
+    size_t i, j;
+    memset(&s, 0, sizeof(s));
+    s.db = db; s.magic = "DSDL"; s.append_store = wal;
+    s.pages_seen = ds_page_store_count(wal);
+    s.write_buffer = (unsigned char *)db_alloc(db, DB_PAGE_BYTES);
+    if (s.write_buffer == NULL) return db_alloc_error(db);
+    write_u32(&s, ds_vec_size(&db->journal));
+    for (i = 0; i < ds_vec_size(&db->journal) && s.status == DB_OK; i++) {
+        entry = (db_change_t *)ds_vec_at(&db->journal, i);
+        table = entry->table;
+        if (entry->kind == ST_CREATE) {
+            write_byte(&s, 1);
+            write_table(&s, table, entry->count);
+        } else if (entry->kind == ST_INSERT) {
+            write_byte(&s, 2);
+            write_name(&s, table->name);
+            write_u32(&s, entry->first);
+            write_u32(&s, entry->count);
+            for (j = 0; j < entry->count && s.status == DB_OK; j++)
+                write_row(&s, *(db_value_t **)ds_vec_at(&entry->items, j),
+                          ds_vec_size(&table->columns));
+        } else {
+            db_edit_t *edit;
+            write_byte(&s, entry->kind == ST_UPDATE ? 3 : 4);
+            write_name(&s, table->name);
+            write_u32(&s, entry->count);
+            for (j = 0; j < entry->count && s.status == DB_OK; j++) {
+                edit = (db_edit_t *)ds_vec_at(&entry->items, j);
+                write_u32(&s, edit->position);
+                if (entry->kind == ST_UPDATE) write_row(&s, edit->after, ds_vec_size(&table->columns));
+            }
+        }
+    }
+    if (s.status == DB_OK) finish_page(&s, 1);
+    db_free(db, s.write_buffer);
+    return s.status;
+}
+
+static void read_insert(snapshot_stream_t *s)
+{
+    char name[64];
+    const char *key;
+    db_table_t **found;
+    unsigned long first, count;
+    read_name(s, name);
+    first = read_u32(s); count = read_u32(s);
+    if (s->status != DB_OK) return;
+    key = name;
+    found = (db_table_t **)ds_swiss_map_get(&s->db->catalog, &key);
+    if (found == NULL || first != ds_vec_size(&(*found)->rows) || !count) {
+        corrupt(s); return;
+    }
+    while (count != 0 && s->status == DB_OK) { read_row(s, *found); count--; }
+}
+
+static void read_edits(snapshot_stream_t *s, db_kind_t kind)
+{
+    db_change_t change;
+    db_edit_t edit, *last;
+    unsigned long count, pos;
+    db_table_t **found;
+    char name[64];
+    const char *key;
+    memset(&change, 0, sizeof(change));
+    read_name(s, name); count = read_u32(s);
+    if (s->status != DB_OK) return;
+    key = name;
+    found = (db_table_t **)ds_swiss_map_get(&s->db->catalog, &key);
+    if (!count || found == NULL || count > ds_vec_size(&(*found)->rows)) { corrupt(s); return; }
+    change.kind = kind; change.table = *found;
+    ds_vec_init(&change.items, sizeof(edit), &s->db->context);
+    while (count != 0 && s->status == DB_OK) {
+        pos = read_u32(s);
+        last = (db_edit_t *)ds_vec_back(&change.items);
+        if (pos >= ds_vec_size(&change.table->rows) || (last != NULL && pos <= last->position)) {
+            corrupt(s); break;
+        }
+        edit.position = (size_t)pos;
+        edit.before = *(db_value_t **)ds_vec_at(&change.table->rows, edit.position);
+        edit.after = NULL;
+        if (edit.before == NULL) { corrupt(s); break; }
+        if (ds_vec_push(&change.items, &edit) != DS_OK) { s->status = db_alloc_error(s->db); break; }
+        last = (db_edit_t *)ds_vec_back(&change.items);
+        if (kind == ST_UPDATE && s->status == DB_OK) last->after = read_values(s, change.table);
+        count--;
+    }
+    if (s->status == DB_OK) s->status = db_apply_edits(s->db, &change, 0);
+    db_release_change(s->db, &change, s->status == DB_OK);
+    if (s->status == DB_CONSTRAINT)
+        s->status = db_fail(s->db, DB_CORRUPT, 0, "invalid primary key in stored update");
+}
+
+db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal)
+{
+    snapshot_stream_t s;
+    unsigned long records;
+    ds_status_t rc;
+    int tag;
+    memset(&s, 0, sizeof(s)); s.db = db; s.magic = "DSDL";
+    rc = ds_pager_init(&s.pager, wal, 2, NULL, &db->context);
+    if (rc != DS_OK) return db_store_error(db, rc);
+    while (s.status == DB_OK && s.pages_seen < ds_pager_page_count(&s.pager)) {
+        records = read_u32(&s);
+        if (!records) corrupt(&s);
+        while (records != 0 && s.status == DB_OK) {
+            tag = read_byte(&s);
+            if (tag == 1) read_table(&s);
+            else if (tag == 2) read_insert(&s);
+            else if (tag == 3 || tag == 4) read_edits(&s, tag == 3 ? ST_UPDATE : ST_DELETE);
+            else corrupt(&s);
+            records--;
+        }
+        if (s.position != s.used) corrupt(&s);
+        finish_page(&s, 0);
+        s.position = s.used = 0;
+    }
     ds_pager_discard(&s.pager);
     return s.status;
 }

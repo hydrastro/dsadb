@@ -1,7 +1,6 @@
 # Implementation decisions and next steps
 
-Status: 0.2.0, 2026-12-07. This increment supersedes the earlier design plan's
-C17 assumption: **the engine and its public API target C89**.
+Version 0.3.0 targets C89 throughout the engine and its public API.
 
 ## Current execution flow
 
@@ -35,6 +34,9 @@ bytecode; actual vectorized kernels and selection vectors are future work.
 | `src/db.c` | Catalog, rows/index, schema and INSERT publication, statement/cursor lifecycle |
 | `src/snapshot.c` | Versioned page, catalog and row codecs using the DSA pager and CRC |
 | `src/snapshot_file.c` | POSIX file adapter, atomic snapshot publication and reopen |
+| `src/mutation.c` | Stage row updates/deletes and validate primary-key changes |
+| `src/transaction.c` | Journal ownership, rollback and savepoints |
+| `src/live.c` | Directory lock, DSA WAL lifecycle, commit, import and checkpoint |
 | `src/cli.c` | Script splitting and TSV display; no engine semantics |
 
 There is deliberately no artificial manager class hierarchy. Interfaces are
@@ -45,9 +47,9 @@ the public API remains opaque so those internals can evolve.
 ## Ownership and errors
 
 The database owns tables and their copied names/rows/text. The catalog stores
-pointers to these tables. Prepared statements reference table metadata;
-schema deletion is not implemented, so those references remain valid until
-database close. The engine refuses close while statements remain alive.
+pointers to these tables. Bound plans retain a reference to their table.
+Rolling back its CREATE detaches the table and makes those plans stale.
+Finalizing the last reference releases the detached metadata.
 
 Statements own their SQL data, AST, programs, copied bindings, and batch
 buffers. Arena chunks serve the syntax/compiler objects; instruction vectors
@@ -75,10 +77,11 @@ the row directory and primary index, install index entries, and append the
 staged rows. Unexpected publication errors remove staged index entries.
 No allocation is expected after reservations succeed.
 
-The logical table is unchanged after a failed INSERT, though capacity can
-grow. The explicit snapshot operation persists the resulting state.
-Individual writes execute in memory. SQL transactions and MVCC are future work. Write operations finish in `db_execute`; `db_changes` is zero
-after a failure.
+UPDATE and DELETE stage row edits and check the final primary-key set before
+publishing replacements. Undo restores old keys and row pointers in reverse
+statement order. Live commits encode only the transaction's changed rows and
+schema into new pages, then sync the DSA WAL once for the SQL commit.
+[Live storage and recovery](live-storage.md)
 
 Read cursors hold a database-level read guard, including while the caller
 owns a returned batch. Writes return BUSY until all guards are released.
@@ -136,17 +139,12 @@ with two pager frames in addition to the live database. See the
 | Order | Work | Evidence required before expanding scope |
 | --- | --- | --- |
 | 1 (delivered) | Explicit snapshots using versioned page, row and schema codecs and the DSA pager | Golden bytes, cross-page values, fresh-process reopen, corruption rejection and atomic replacement tests |
-| 2 | DSA WAL adapter and durable single-writer transactions | Explicit commit record and flush ordering; fault injection at every write/flush boundary; recovery exposes only committed state; handle ambiguous I/O outcomes |
-| 3 | SQL BEGIN/COMMIT/ROLLBACK, UPDATE/DELETE, schema epochs | Atomic multi-statement commit/rollback, invalidation of stale prepared plans, repeatable recovery after repeated crashes |
-| 4 | Bounded buffer pool and persistent access methods | Dirty-page accounting, pin/unpin discipline, eviction invariants, warm/cold scan and point-query measurements; assess DSA pager flush behavior |
+| 2 (delivered) | DSA WAL adapter and durable single-writer transactions | Explicit commit record and flush ordering; fault injection at every write/flush boundary; recovery exposes only committed state; handle ambiguous I/O outcomes |
+| 3 (delivered for CREATE) | SQL transactions, savepoints, UPDATE/DELETE, stale-plan detection for rolled-back tables | Atomic multi-statement commit/rollback, invalidation of stale prepared plans, repeatable recovery after repeated crashes |
+| 4 | Compact historical changes, add on-demand table pages and persistent access methods | Dirty-page accounting, pin/unpin discipline, eviction invariants, warm/cold scan and point-query measurements; assess DSA pager flush behavior |
 | 5 | Richer SQL and planning | Join/aggregate/sort semantics, statistics, explainable plans, spill under memory pressure, substantially broader differential corpus |
 | 6 | Concurrent transactions and vector execution | Defined isolation level, conflict/visibility rules, garbage collection, stress schedules, p50/p95/p99 latency, contention and memory-reclamation tests |
 | 7 | Replication and distribution | Stable storage/transport interfaces, failover correctness, consensus/commit semantics, partitions, idempotency, backup/restore and upgrade compatibility |
-
-WAL integration is not a promise that an arbitrary sequence of DSA WAL writes
-already provides SQL transactions. The database commit/recovery protocol is
-the unit that must be designed and tested. Keep single-node correctness and
-embedded ownership constraints in place as these capabilities arrive.
 
 Performance development should first separate parse/prepare, bind/execute,
 index traversal, expression evaluation, allocation, and storage costs. Use

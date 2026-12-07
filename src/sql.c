@@ -407,17 +407,17 @@ static void insert_rows(parser_t *p)
     expect_keyword(p, "into");
     p->stmt->table_name = identifier(p);
     if (p->token == TK_LPAREN) {
-        db_insert_target_t target;
+        db_target_t target;
         advance(p);
         while (p->status == DB_OK) {
             target.offset = p->start;
             target.name = identifier(p);
             target.column = DB_NONE;
             if (p->status != DB_OK) break;
-            if (ds_vec_size(&p->stmt->insert_targets) == DB_MAX_COLUMNS) {
+            if (ds_vec_size(&p->stmt->targets) == DB_MAX_COLUMNS) {
                 parse_fail(p, DB_LIMIT, "too many INSERT columns"); break;
             }
-            if (ds_vec_push(&p->stmt->insert_targets, &target) != DS_OK) {
+            if (ds_vec_push(&p->stmt->targets, &target) != DS_OK) {
                 p->status = db_alloc_error(p->stmt->db); break;
             }
             if (p->token != TK_COMMA) break;
@@ -432,7 +432,7 @@ static void insert_rows(parser_t *p)
         while (p->status == DB_OK) {
             expr = expression(p, 0);
             if (p->status != DB_OK) break;
-            if (ds_vec_push(&p->stmt->insert_exprs, &expr) != DS_OK) {
+            if (ds_vec_push(&p->stmt->write_exprs, &expr) != DS_OK) {
                 p->status = db_alloc_error(p->stmt->db); break;
             }
             count++;
@@ -446,6 +446,35 @@ static void insert_rows(parser_t *p)
         if (p->token != TK_COMMA) break;
         advance(p);
     }
+}
+
+static void modify_rows(parser_t *p, db_kind_t kind)
+{
+    db_target_t target;
+    db_expr_t *expr;
+    p->stmt->kind = kind;
+    if (kind == ST_DELETE) expect_keyword(p, "from");
+    p->stmt->table_name = identifier(p);
+    if (kind == ST_UPDATE) {
+        expect_keyword(p, "set");
+        while (p->status == DB_OK) {
+            target.offset = p->start; target.column = DB_NONE;
+            target.name = identifier(p);
+            expect(p, TK_EQ);
+            expr = expression(p, 0);
+            if (p->status != DB_OK) break;
+            if (ds_vec_size(&p->stmt->targets) == DB_MAX_COLUMNS) {
+                parse_fail(p, DB_LIMIT, "too many assignments"); break;
+            }
+            if (ds_vec_push(&p->stmt->targets, &target) != DS_OK ||
+                ds_vec_push(&p->stmt->write_exprs, &expr) != DS_OK) {
+                p->status = db_alloc_error(p->stmt->db); break;
+            }
+            if (p->token != TK_COMMA) break;
+            advance(p);
+        }
+    }
+    if (take_keyword(p, "where")) p->stmt->where = expression(p, 0);
 }
 
 static void select_rows(parser_t *p)
@@ -486,6 +515,32 @@ static void select_rows(parser_t *p)
     }
 }
 
+static void transaction_statement(parser_t *p)
+{
+    db_stmt_t *s;
+    s = p->stmt;
+    if (take_keyword(p, "start")) {
+        expect_keyword(p, "transaction"); s->kind = ST_BEGIN;
+    } else if (take_keyword(p, "begin")) {
+        if (!take_keyword(p, "work")) take_keyword(p, "transaction");
+        s->kind = ST_BEGIN;
+    } else if (take_keyword(p, "commit")) {
+        take_keyword(p, "work"); s->kind = ST_COMMIT;
+    } else if (take_keyword(p, "rollback")) {
+        take_keyword(p, "work"); s->kind = ST_ROLLBACK;
+        if (take_keyword(p, "to")) {
+            take_keyword(p, "savepoint");
+            s->kind = ST_ROLLBACK_TO; s->savepoint_name = identifier(p);
+        }
+    } else if (take_keyword(p, "savepoint")) {
+        s->kind = ST_SAVEPOINT; s->savepoint_name = identifier(p);
+    } else if (take_keyword(p, "release")) {
+        take_keyword(p, "savepoint");
+        s->kind = ST_RELEASE; s->savepoint_name = identifier(p);
+    } else if (take_keyword(p, "checkpoint")) s->kind = ST_CHECKPOINT;
+    else parse_fail(p, DB_SYNTAX, "unknown SQL statement");
+}
+
 db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
 {
     parser_t p;
@@ -496,7 +551,10 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
     if (take_keyword(&p, "select")) select_rows(&p);
     else if (!stmt->explain_only && take_keyword(&p, "create")) create_table(&p);
     else if (!stmt->explain_only && take_keyword(&p, "insert")) insert_rows(&p);
-    else parse_fail(&p, DB_SYNTAX, "expected CREATE TABLE, INSERT, SELECT or EXPLAIN SELECT");
+    else if (!stmt->explain_only && take_keyword(&p, "update")) modify_rows(&p, ST_UPDATE);
+    else if (!stmt->explain_only && take_keyword(&p, "delete")) modify_rows(&p, ST_DELETE);
+    else if (!stmt->explain_only) transaction_statement(&p);
+    else parse_fail(&p, DB_SYNTAX, "EXPLAIN requires SELECT");
     if (p.status == DB_OK && p.token == TK_SEMI) advance(&p);
     if (p.status == DB_OK && p.token != TK_END)
         parse_fail(&p, DB_SYNTAX, "unsupported clause or extra SQL statement");
@@ -556,30 +614,31 @@ static db_status_t program_new(db_stmt_t *stmt, db_expr_t *expr, db_program_t **
     return DB_OK;
 }
 
-static db_status_t bind_insert_targets(db_stmt_t *stmt)
+static db_status_t bind_targets(db_stmt_t *stmt)
 {
     size_t i, j, count, width;
     db_column_t *columns;
-    db_insert_target_t *target;
+    db_target_t *target;
     unsigned char assigned[DB_MAX_COLUMNS];
     width = ds_vec_size(&stmt->table->columns);
-    count = ds_vec_size(&stmt->insert_targets);
-    if (stmt->insert_width != (count ? count : width))
+    count = ds_vec_size(&stmt->targets);
+    if (stmt->kind == ST_INSERT && stmt->insert_width != (count ? count : width))
         return db_fail(stmt->db, DB_TYPE, 0, "VALUES width does not match target columns");
     if (count == 0) return DB_OK;
     memset(assigned, 0, sizeof(assigned));
     columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
     for (i = 0; i < count; i++) {
-        target = (db_insert_target_t *)ds_vec_at(&stmt->insert_targets, i);
+        target = (db_target_t *)ds_vec_at(&stmt->targets, i);
         for (j = 0; j < width; j++)
             if (strcmp(columns[j].name, target->name) == 0) break;
         if (j == width)
-            return db_fail(stmt->db, DB_NOT_FOUND, target->offset, "unknown INSERT column");
+            return db_fail(stmt->db, DB_NOT_FOUND, target->offset, "unknown target column");
         if (assigned[j])
-            return db_fail(stmt->db, DB_CONSTRAINT, target->offset, "duplicate INSERT column");
+            return db_fail(stmt->db, DB_CONSTRAINT, target->offset, "duplicate target column");
         target->column = j;
         assigned[j] = 1;
     }
+    if (stmt->kind != ST_INSERT) return DB_OK;
     for (j = 0; j < width; j++)
         if (!assigned[j] && columns[j].not_null)
             return db_fail(stmt->db, DB_CONSTRAINT, 0, "required INSERT column omitted");
@@ -597,6 +656,10 @@ db_status_t db_compile(db_stmt_t *stmt)
     db_program_t *program;
     db_status_t status;
     size_t i;
+    if (stmt->kind >= ST_BEGIN) {
+        stmt->plan = stmt->kind == ST_CHECKPOINT ? "CHECKPOINT" : "TRANSACTION CONTROL";
+        return DB_OK;
+    }
     if (stmt->kind == ST_CREATE) {
         stmt->plan = db_arena_copy(stmt, "CREATE TABLE", 12);
         return stmt->plan != NULL ? DB_OK : db_alloc_error(stmt->db);
@@ -605,9 +668,10 @@ db_status_t db_compile(db_stmt_t *stmt)
         found = (db_table_t **)ds_swiss_map_get(&stmt->db->catalog, &stmt->table_name);
         if (found == NULL) return db_fail(stmt->db, DB_NOT_FOUND, 0, "unknown table");
         stmt->table = *found;
+        stmt->table->plan_refs++;
     }
-    if (stmt->kind == ST_INSERT) {
-        status = bind_insert_targets(stmt);
+    if (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE) {
+        status = bind_targets(stmt);
         if (status != DB_OK) return status;
     }
     if (stmt->star) {
@@ -632,9 +696,13 @@ db_status_t db_compile(db_stmt_t *stmt)
         status = program_new(stmt, item->expr, &item->program);
         if (status != DB_OK) return status;
     }
-    for (i = 0; i < ds_vec_size(&stmt->insert_exprs); i++) {
-        expr = *(db_expr_t **)ds_vec_at(&stmt->insert_exprs, i);
+    for (i = 0; i < ds_vec_size(&stmt->write_exprs); i++) {
+        expr = *(db_expr_t **)ds_vec_at(&stmt->write_exprs, i);
         status = program_new(stmt, expr, &program);
+        if (status != DB_OK) return status;
+    }
+    if (stmt->kind == ST_UPDATE) {
+        status = db_check_assignments(stmt);
         if (status != DB_OK) return status;
     }
     if (stmt->where != NULL) {

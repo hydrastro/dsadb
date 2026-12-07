@@ -35,6 +35,9 @@ typedef struct db_table {
     char *name;
     ds_vec_t columns;
     ds_vec_t rows;                 /* db_value_t*; rows own copied texts. */
+    size_t holes;                  /* Deleted row slots keep physical ordinals stable. */
+    size_t plan_refs;
+    int detached;
     size_t primary;
     ds_rh_map_t index;             /* unsigned long -> size_t row position */
 } db_table_t;
@@ -84,19 +87,44 @@ typedef struct db_parameter {
     db_value_t value;
 } db_parameter_t;
 
-typedef struct db_insert_target {
+typedef struct db_target {
     char *name;
     size_t column;
     size_t offset;
-} db_insert_target_t;
+} db_target_t;
 
-typedef enum db_kind { ST_CREATE, ST_INSERT, ST_SELECT } db_kind_t;
+typedef enum db_kind {
+    ST_CREATE, ST_INSERT, ST_SELECT, ST_UPDATE, ST_DELETE, ST_BEGIN, ST_COMMIT, ST_ROLLBACK,
+    ST_SAVEPOINT, ST_ROLLBACK_TO, ST_RELEASE, ST_CHECKPOINT
+} db_kind_t;
+
+typedef struct db_edit {
+    size_t position;
+    db_value_t *before, *after;
+} db_edit_t;
+
+typedef struct db_change {
+    db_kind_t kind;
+    db_table_t *table;
+    size_t first, count;
+    ds_vec_t items;                 /* db_edit_t for UPDATE/DELETE, row pointers for live INSERT */
+} db_change_t;
+
+typedef struct db_savepoint {
+    char name[64];
+    size_t change_count;
+} db_savepoint_t;
 typedef enum db_state { ST_READY, ST_RUNNING, ST_DONE, ST_FAILED } db_state_t;
 
 struct db {
     db_config_t config;
     ds_context_t context;
     ds_swiss_map_t catalog;
+    ds_vec_t journal;               /* Undo in reverse, encode forward at commit. */
+    ds_vec_t savepoints;
+    struct db_live *live;
+    int transaction;
+    int uncertain;
     size_t used;
     size_t peak;
     size_t statements;
@@ -112,16 +140,17 @@ struct db_stmt {
     db_chunk_t *chunks;
     ds_vec_t columns;              /* db_column_t, CREATE only */
     ds_vec_t projections;          /* db_projection_t */
-    ds_vec_t insert_exprs;         /* db_expr_t*, row-major */
+    ds_vec_t write_exprs;         /* db_expr_t*, row-major */
     ds_vec_t programs;             /* db_program_t*, owns code vectors */
     ds_vec_t parameters;           /* db_parameter_t */
+    char *savepoint_name;
     char *table_name;
     db_table_t *table;
     db_expr_t *where;
     db_program_t *predicate;
     db_expr_t *lookup;
     char *plan;
-    ds_vec_t insert_targets;       /* Named targets, in VALUES order. */
+    ds_vec_t targets;       /* Named targets, in VALUES order. */
     size_t insert_width;
     size_t nodes;
     size_t limit;
@@ -140,6 +169,18 @@ struct db_stmt {
     db_batch_t batch;
 };
 
+db_status_t db_check_assignments(db_stmt_t *stmt);
+db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change);
+db_status_t db_apply_edits(db_t *db, db_change_t *change, int reverse);
+void db_release_change(db_t *db, db_change_t *change, int keep_after);
+db_status_t db_copy_cell(db_t *db, const db_column_t *column,
+                         const db_value_t *source, db_value_t *target);
+db_status_t db_control(db_stmt_t *stmt);
+db_status_t db_finish_transaction(db_t *db);
+void db_undo_to(db_t *db, size_t count);
+db_status_t db_live_commit(db_t *db);
+void db_live_close(db_t *db);
+db_status_t db_check_usable(db_t *db);
 void db_clear_error(db_t *db);
 db_status_t db_fail(db_t *db, db_status_t code, size_t offset, const char *text);
 db_status_t db_alloc_error(db_t *db);

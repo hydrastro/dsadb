@@ -1,0 +1,155 @@
+#include "internal.h"
+
+db_status_t db_copy_cell(db_t *db, const db_column_t *column,
+                         const db_value_t *source, db_value_t *target)
+{
+    if (source->type == DB_NULL && column->not_null)
+        return db_fail(db, DB_CONSTRAINT, 0, "NOT NULL constraint failed");
+    if (source->type != DB_NULL && source->type != column->type)
+        return db_fail(db, DB_TYPE, 0, "assigned value has wrong type");
+    *target = *source;
+    if (source->type == DB_TEXT) {
+        target->text.data = db_copy(db, source->text.data, source->text.size);
+        if (target->text.data == NULL) return db_alloc_error(db);
+    }
+    return DB_OK;
+}
+
+db_status_t db_check_assignments(db_stmt_t *stmt)
+{
+    size_t i;
+    db_target_t *target;
+    db_program_t *program;
+    db_column_t *column;
+    for (i = 0; i < ds_vec_size(&stmt->targets); i++) {
+        target = (db_target_t *)ds_vec_at(&stmt->targets, i);
+        column = (db_column_t *)ds_vec_at(&stmt->table->columns, target->column);
+        program = *(db_program_t **)ds_vec_at(&stmt->programs, i);
+        if (program->type != DB_UNKNOWN && program->type != DB_NULL &&
+            program->type != (int)column->type)
+            return db_fail(stmt->db, DB_TYPE, target->offset, "assignment type differs from column");
+    }
+    return DB_OK;
+}
+
+void db_release_change(db_t *db, db_change_t *change, int keep_after)
+{
+    db_edit_t *edit;
+    size_t i;
+    if (change->kind == ST_UPDATE || change->kind == ST_DELETE) {
+        for (i = 0; i < ds_vec_size(&change->items); i++) {
+            edit = (db_edit_t *)ds_vec_at(&change->items, i);
+            db_row_destroy(db, keep_after ? edit->before : edit->after,
+                           ds_vec_size(&change->table->columns));
+        }
+    }
+    if (change->items.data != NULL) ds_vec_destroy(&change->items);
+}
+
+/* Index capacity already covers the original row count. Forward changes
+ * keep or reduce that count. Undo runs in reverse statement order and
+ * the map retains its capacity on deletion. Neither pass needs a resize. */
+static ds_status_t change_key(db_table_t *t, const db_value_t *row, size_t pos, int add)
+{
+    unsigned long key;
+    if (row == NULL) return DS_OK;
+    key = (unsigned long)row[t->primary].integer;
+    if (add) return ds_rh_map_insert(&t->index, &key, &pos);
+    return ds_rh_map_remove(&t->index, &key, NULL);
+}
+
+db_status_t db_apply_edits(db_t *db, db_change_t *change, int reverse)
+{
+    db_table_t *t;
+    db_edit_t *edits;
+    size_t i, n, j;
+    ds_status_t rc;
+    t = change->table;
+    edits = (db_edit_t *)ds_vec_data(&change->items);
+    n = ds_vec_size(&change->items);
+    if (t->primary != DB_NONE) {
+        for (i = 0; i < n; i++)
+            change_key(t, reverse ? edits[i].after : edits[i].before, edits[i].position, 0);
+        for (i = 0; i < n; i++) {
+            rc = change_key(t, reverse ? edits[i].before : edits[i].after, edits[i].position, 1);
+            if (rc != DS_OK) {
+                for (j = 0; j < i; j++)
+                    change_key(t, reverse ? edits[j].before : edits[j].after, edits[j].position, 0);
+                for (j = 0; j < n; j++)
+                    change_key(t, reverse ? edits[j].after : edits[j].before, edits[j].position, 1);
+                if (rc == DS_EXISTS) return db_fail(db, DB_CONSTRAINT, 0, "duplicate primary key");
+                return db_alloc_error(db);
+            }
+        }
+    }
+    for (i = 0; i < n; i++)
+        ds_vec_set(&t->rows, edits[i].position, reverse ? &edits[i].before : &edits[i].after);
+    if (change->kind == ST_DELETE) {
+        if (reverse) t->holes -= n;
+        else t->holes += n;
+    }
+    return DB_OK;
+}
+
+static db_status_t updated_row(db_stmt_t *stmt, db_edit_t *edit)
+{
+    db_value_t values[DB_MAX_COLUMNS];
+    db_table_t *t;
+    db_target_t *target;
+    db_program_t *program;
+    db_status_t status;
+    size_t i, width;
+    t = stmt->table; width = ds_vec_size(&t->columns);
+    memcpy(values, edit->before, width * sizeof(values[0]));
+    for (i = 0; i < ds_vec_size(&stmt->targets); i++) {
+        target = (db_target_t *)ds_vec_at(&stmt->targets, i);
+        program = *(db_program_t **)ds_vec_at(&stmt->programs, i);
+        status = db_eval(stmt, program, edit->before, &values[target->column]);
+        if (status != DB_OK) return status;
+    }
+    edit->after = (db_value_t *)db_calloc(stmt->db, width, sizeof(*edit->after));
+    if (edit->after == NULL) return db_alloc_error(stmt->db);
+    for (i = 0; i < width; i++) {
+        status = db_copy_cell(stmt->db, (db_column_t *)ds_vec_at(&t->columns, i),
+                              &values[i], &edit->after[i]);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
+db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
+{
+    db_edit_t edit;
+    db_value_t predicate;
+    db_status_t status;
+    size_t pos, end;
+    pos = 0; end = ds_vec_size(&stmt->table->rows);
+    if (stmt->lookup != NULL) {
+        pos = stmt->point_row;
+        if (pos != DB_NONE) end = pos + 1;
+    }
+    ds_vec_init(&change->items, sizeof(edit), &stmt->db->context);
+    status = DB_OK;
+    for (; pos < end; pos++) {
+        edit.position = pos;
+        edit.before = *(db_value_t **)ds_vec_at(&stmt->table->rows, pos);
+        edit.after = NULL;
+        if (edit.before == NULL) continue;
+        if (stmt->predicate != NULL) {
+            status = db_eval(stmt, stmt->predicate, edit.before, &predicate);
+            if (status != DB_OK) break;
+            if (predicate.type == DB_NULL || !predicate.integer) continue;
+        }
+        if (ds_vec_push(&change->items, &edit) != DS_OK) {
+            status = db_alloc_error(stmt->db); break;
+        }
+        if (stmt->kind == ST_UPDATE) {
+            status = updated_row(stmt, (db_edit_t *)ds_vec_back(&change->items));
+            if (status != DB_OK) break;
+        }
+    }
+    if (status == DB_OK) status = db_apply_edits(stmt->db, change, 0);
+    if (status != DB_OK) db_release_change(stmt->db, change, 0);
+    else stmt->changes = ds_vec_size(&change->items);
+    return status;
+}
