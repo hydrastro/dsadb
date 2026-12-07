@@ -1,19 +1,15 @@
-# DSA DB — first executable increment
+# DSA DB 0.2.0
 
-An embedded, in-memory SQL engine written in **C89**, built around
-[hydrastro/dsa](https://github.com/hydrastro/dsa). Working name: `dsadb`.
-
-This is the foundation of the transactional-first database from the design
-plan. It provides a tested SQL-to-execution path, bounded memory, prepared
-statements, and indexed integer primary-key lookup. It does **not** yet provide
-durability, SQL transactions, concurrent writers, or distributed execution.
+An embedded SQL database in C89 built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+The CLI and C API support explicit snapshots. A snapshot contains table
+definitions and rows and can be reopened in a new process. The SQL subset
+also supports named target columns in multi-row inserts.
 
 ## Build on NixOS
 
 From this directory, with Nix flakes enabled:
 
 ```sh
-nix flake lock
 nix build
 nix flake check
 nix run -- -e "SELECT 1 + 2 * 3 AS result;"
@@ -28,12 +24,28 @@ make -j4 test test-differential
 make bench
 ```
 
-The flake builds the engine, static/shared libraries, and CLI. It pins both
-nixpkgs and DSA to full revisions and declares native `x86_64-linux` and
-`aarch64-linux` outputs. **Nix was unavailable on the implementation host:**
-the flake has not been evaluated there, and no fabricated `flake.lock` is
-included. Generate and commit the real lock file on your NixOS machine.
-ARM, cross compilation, and bare-metal targets remain unvalidated.
+The flake builds the engine, static and shared libraries, and CLI. The lock
+file records the exact nixpkgs and DSA inputs. The x86_64-linux package and
+checks were built with Nix. The flake also declares an aarch64-linux output.
+
+### Save and reopen a database
+
+Run these commands from the extracted source directory. Use a fresh path for
+the example. A successful save replaces any existing file at that path.
+
+```sh
+nix run . -- --save accounts.snap -e "
+  CREATE TABLE accounts(id INTEGER PRIMARY KEY, label TEXT, active BOOLEAN);
+  INSERT INTO accounts(label,id) VALUES ('Ada',7),('Linus',8);"
+nix run . -- --load accounts.snap -e "SELECT * FROM accounts WHERE id=7;"
+```
+
+The second process returns `7`, `Ada`, and `NULL`. To publish further edits,
+supply both `--load accounts.snap` and `--save accounts.snap`. The CLI saves
+only after the whole SQL script succeeds. Every opened snapshot is a separate
+in-memory database. Coordinate writers externally when they share a destination.
+The format, API and failure behavior are specified in
+[docs/snapshot-format.md](docs/snapshot-format.md).
 
 If putting the sources in a new Git repository, add the source files before
 running Nix: flakes ignore files that Git does not track.
@@ -70,6 +82,10 @@ All new C sources, including tests and examples, compile with:
 -Wdeclaration-after-statement -Wstrict-prototypes -Wmissing-prototypes
 ```
 
+All DBMS implementation sources, the snapshot codec, the CLI, examples, and
+C tests use C89. The file adapter uses POSIX.1-2008 interfaces on Linux.
+Python and SQLite are used by the external test harness.
+
 The public header includes only C89 `<stddef.h>`. The pinned upstream DSA also
 builds in C89 mode, but its headers use `<stdbool.h>` and parts of its full
 library rely on newer system facilities. This is a C89 source-language target
@@ -82,7 +98,7 @@ validated target. No C11 atomics, compiler TLS, variable-length arrays, or
 | Area | Implemented subset |
 | --- | --- |
 | Schema | `CREATE TABLE`, up to 64 columns, `INTEGER`/`INT`, `TEXT`, `BOOLEAN`, `NOT NULL`, one inline integer `PRIMARY KEY` |
-| Writes | `INSERT INTO table VALUES (...)`, multiple rows, anonymous `?` bindings |
+| Writes | `INSERT INTO table [(col, ...)] VALUES (...)`, multiple rows, anonymous `?` bindings |
 | Reads | `SELECT *` or expression projections, optional `FROM`, `WHERE`, `AS` aliases, literal `LIMIT`/`OFFSET` |
 | Expressions | Parentheses, unary `+`/`-`, `+ - * /`, `= <> != < <= > >=`, `AND OR NOT`, `IS [NOT] NULL` |
 | Literals | Integers, `TRUE`, `FALSE`, `NULL`, single-quoted text with doubled quotes |
@@ -104,7 +120,8 @@ errors in their other operand. Rows have no guaranteed order. `LIMIT` and
 
 Unsupported syntax fails explicitly. There are no joins, aggregates, sorting,
 subqueries, `UPDATE`, `DELETE`, `ALTER`, `DROP`, `BEGIN`, `COMMIT`, or `ROLLBACK`
-yet. Each CLI invocation starts a new empty database and discards it on exit.
+yet. A CLI invocation starts empty unless given `--load`. Closing the database
+releases its working state. Use `--save` to publish a snapshot.
 
 ## Embed it
 
@@ -165,6 +182,11 @@ that budget. Reallocation charges the temporary overlap of old and new
 blocks. SQL size, AST nodes, nesting, output columns, and batch size are also
 bounded. `DB_LIMIT` and `DB_NOMEM` are distinct.
 
+Names in an INSERT target list determine the assignment order. Omitted nullable
+columns receive NULL. Omitting a required column, naming a column twice, or
+supplying the wrong number of values raises an error. Without an explicit
+target list, each row must supply a value for every column in schema order.
+
 An INSERT stages all its rows and validates constraints before publishing any
 of them. Failure preserves the logical table contents; reserved capacities
 may have grown. This is statement atomicity in memory, not durable commit or
@@ -178,6 +200,7 @@ multi-statement transaction isolation.
 | `ds_arena_t` | Statement SQL data, syntax tree, compilation objects |
 | `ds_vec_t` | Schema, row directory, instructions, parameters, projections, staged rows |
 | `ds_swiss_map_t` | Table catalog |
+| `ds_pager_t`, POSIX page store, `ds_crc32` | Stream snapshot pages through two frames, sync the file and verify page checksums |
 | `ds_rh_map_t` | Integer primary-key index and pending INSERT duplicate detection |
 
 Expressions compile into bytecode during prepare. The first executor
@@ -194,20 +217,13 @@ a future TPCAS port can be assessed behind the frontend boundary.
 
 ## Tests and measurements
 
-The delivered version passed on GCC 14.2.0, x86_64 Linux:
-
-- 28,920 C API assertions, including NULL truth tables, arithmetic boundaries,
-  statement ownership, bindings, cursor lifetime, constraints, and budgets.
-- 111 injected allocation failures across open, prepare, schema publication,
-  inserts, result creation, and rebinding; the custom allocator checks full
-  cleanup at close and no partial inserted rows.
-- 5,000 deterministic parser mutations with stable memory after each prepare.
-- 1,354 differential comparisons against Python's SQLite, restricted to
-  compatible semantics and comparing unordered results as multisets.
-- 14 CLI script-boundary cases and the embedding example.
-- ASan/UBSan runs with both DSA and engine instrumented. LeakSanitizer cannot
-  operate under this host's tracing restrictions; allocation accounting
-  remains active, and `detect_leaks=0` was used here.
+The x86_64 Linux run included 29,920 C API assertions, 1,452 SQLite
+differential comparisons, 5,000 deterministic parser mutations, and 21 CLI
+cases. The allocator tests cover 111 failures on the existing engine paths
+and 41 on snapshot save/open. Six publication cases cover file writes,
+file sync, rename, directory sync, and process termination on either side
+of rename. See [docs/validation.txt](docs/validation.txt) for commands, scope
+and environment.
 
 Run the sanitizer suite on your machine:
 
@@ -224,12 +240,11 @@ inside a Nix shell; the store-installed archive is not an instrumented build.
 
 `make bench` runs a checked index-versus-scan microbenchmark, not a DBMS
 performance ranking. [bench/baseline.json](bench/baseline.json) records three
-build-host runs and their conditions. It measures process CPU time for
+0.1.0 build-host runs and their conditions. It measures process CPU time for
 prepared bind/execute/consume cycles, excluding setup and prepare. It has no
 disk, durability, concurrency, or network costs. Use
 `./build/bench 10000 10000` to repeat that configuration.
 
 See [docs/architecture.md](docs/architecture.md) for the module boundaries and
-the next implementation steps. The first durable milestone is a versioned
-page/row format, pager adapter, WAL commit protocol, reopen/recovery, and crash
-tests before adding multi-statement transactions.
+milestones. The next storage milestone is incremental page updates backed by
+DSA's WAL, with a durable single-writer commit protocol and recovery tests.

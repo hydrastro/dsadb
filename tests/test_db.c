@@ -1,5 +1,8 @@
+#define _POSIX_C_SOURCE 200809L
 #include "db.h"
 #include <stdio.h>
+#include <unistd.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -417,6 +420,262 @@ static void test_allocation_failures(void)
     printf("allocation failures checked: %lu\n", (unsigned long)swept);
 }
 
+static void test_insert_targets(void)
+{
+    db_t *db;
+    db_stmt_t *stmt;
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, label TEXT, \"B\" BOOLEAN)");
+    CHECK(execute(db, "INSERT INTO t(\"B\",id) VALUES (TRUE,4),(FALSE,5)") == 2);
+    scalar(db, "SELECT label FROM t WHERE id=4", DB_NULL, 0);
+    scalar(db, "SELECT \"B\" FROM t WHERE id=5", DB_BOOLEAN, 0);
+    expect_error(db, "INSERT INTO t(id,ID) VALUES (1,2)", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO t(id,b) VALUES (1,2)", DB_NOT_FOUND);
+    expect_error(db, "INSERT INTO t(label) VALUES ('missing key')", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO t(id) VALUES (3,4)", DB_TYPE);
+    expect_error(db, "INSERT INTO t(id) VALUES (3),(4)", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO t(id) VALUES (3),('x')", DB_TYPE);
+    expect_error(db, "INSERT INTO t() VALUES (4)", DB_SYNTAX);
+    CHECK(row_count(db, "SELECT * FROM t") == 2);
+    stmt = prepare(db, "INSERT INTO t(label,id) VALUES (?,?)");
+    CHECK(db_bind_text(stmt, 1, "a", 1) == DB_OK);
+    CHECK(db_bind_integer(stmt, 2, 3) == DB_OK);
+    CHECK(db_execute(stmt) == DB_OK && db_changes(stmt) == 1);
+    CHECK(db_bind_integer(stmt, 2, 6) == DB_OK);
+    CHECK(db_execute(stmt) == DB_OK && db_changes(stmt) == 1);
+    db_finalize(stmt);
+    close_db(db);
+}
+
+static void write_image(const char *path, const unsigned char *data, size_t n)
+{
+    FILE *f;
+    f = fopen(path, "wb");
+    CHECK(f != NULL);
+    CHECK(fwrite(data, 1, n, f) == n);
+    CHECK(fclose(f) == 0);
+}
+
+/* Recompute the v1 envelope CRC so schema and row validation run as well. */
+static void seal_page(unsigned char *page)
+{
+    size_t i;
+    int bit;
+    unsigned long crc;
+    crc = 0xffffffffUL;
+    for (i = 0; i < 4092; i++) {
+        crc ^= page[i];
+        for (bit = 0; bit < 8; bit++)
+            crc = (crc >> 1) ^ ((crc & 1UL) ? 0xedb88320UL : 0UL);
+    }
+    crc ^= 0xffffffffUL;
+    for (i = 4092; i < 4096; i++) { page[i] = (unsigned char)crc; crc >>= 8; }
+}
+
+static void test_snapshot_format(const char *path)
+{
+    /* Independent v1 golden page. The CRC was calculated with zlib.crc32. */
+    static const unsigned char payload[] = {
+        1,0,0,0, 1,'t', 3, 2,'i','d',1,3, 1,'v',3,0, 1,'b',2,0,
+        2,0,0,0, 1,0,0,0,128, 1,3,0,0,0,'A',0,'B', 1,0,
+        1,255,255,255,127, 1,0,0,0,0, 0
+    };
+    static const struct {
+        size_t offset;
+        unsigned char value;
+        db_status_t expected;
+    } changes[] = {
+        {4, 2, DB_FORMAT},       /* Unknown layout version. */
+        {8, 1, DB_CORRUPT},      /* Page in the wrong position. */
+        {12, sizeof(payload) + 1, DB_CORRUPT},  /* Trailing payload. */
+        {1000, 1, DB_CORRUPT},   /* Nonzero padding. */
+        {21, 0, DB_CORRUPT},     /* NUL in table name. */
+        {22, 65, DB_CORRUPT},    /* Too many columns. */
+        {30, 7, DB_CORRUPT},     /* Undefined column type. */
+        {33, 'v', DB_CORRUPT},   /* Duplicate column name. */
+        {35, 3, DB_CORRUPT},     /* Second primary key. */
+        {40, 0, DB_CORRUPT},     /* NULL primary key. */
+        {46, 255, DB_CORRUPT},   /* Text length beyond image. */
+        {54, 2, DB_CORRUPT}      /* Invalid boolean. */
+    };
+    unsigned char page[4096], copy[4096];
+    size_t i;
+    db_t *db;
+    db_stmt_t *stmt;
+    const db_batch_t *batch;
+    FILE *f;
+    memset(page, 0, sizeof(page));
+    memcpy(page, "DSDB", 4);
+    page[4] = 1; page[12] = (unsigned char)sizeof(payload);
+    memcpy(page + 16, payload, sizeof(payload));
+    memcpy(page + 4092, "\xae\x0b\xe3\xc3", 4);
+    write_image(path, page, sizeof(page));
+    CHECK(db_open_snapshot(NULL, path, &db) == DB_OK);
+    diagnostic_db = db;
+    stmt = prepare(db, "SELECT v,b FROM t WHERE id = -2147483648");
+    CHECK(db_execute(stmt) == DB_OK);
+    CHECK(db_next(stmt, &batch) == DB_ROW && batch->row_count == 1);
+    CHECK(batch->columns[0].valid[0] && batch->columns[0].texts[0].size == 3);
+    CHECK(memcmp(batch->columns[0].texts[0].data, "A\0B", 3) == 0);
+    CHECK(batch->columns[1].valid[0] && batch->columns[1].integers[0] == 0);
+    db_finalize(stmt);
+    CHECK(row_count(db, "SELECT id FROM t WHERE v='' AND b IS NULL AND id=2147483647") == 1);
+    CHECK(db_save_snapshot(db, path) == DB_OK);
+    close_db(db);
+    f = fopen(path, "rb"); CHECK(f != NULL);
+    CHECK(fread(copy, 1, sizeof(copy), f) == sizeof(copy));
+    CHECK(memcmp(copy, page, sizeof(page)) == 0 && fgetc(f) == EOF);
+    CHECK(fclose(f) == 0);
+    for (i = 0; i < sizeof(changes) / sizeof(changes[0]); i++) {
+        memcpy(copy, page, sizeof(copy));
+        copy[changes[i].offset] = changes[i].value;
+        seal_page(copy); write_image(path, copy, sizeof(copy));
+        CHECK(db_open_snapshot(NULL, path, &db) == changes[i].expected && db == NULL);
+    }
+    memcpy(copy, page, sizeof(copy));
+    memcpy(copy + 56, copy + 41, 4); /* Duplicate row key. */
+    seal_page(copy); write_image(path, copy, sizeof(copy));
+    CHECK(db_open_snapshot(NULL, path, &db) == DB_CORRUPT && db == NULL);
+    page[16] ^= 1;
+    write_image(path, page, sizeof(page));
+    CHECK(db_open_snapshot(NULL, path, &db) == DB_CORRUPT && db == NULL);
+    write_image(path, page, sizeof(page) - 1);
+    CHECK(db_open_snapshot(NULL, path, &db) == DB_CORRUPT && db == NULL);
+    write_image(path, page, 0);
+    CHECK(db_open_snapshot(NULL, path, &db) == DB_CORRUPT && db == NULL);
+}
+
+static void test_snapshot_roundtrip(const char *path)
+{
+    static char text[18327];
+    db_t *db, *loaded;
+    db_stmt_t *stmt;
+    const db_batch_t *batch;
+    db_config_t config;
+    size_t i;
+    for (i = 0; i < sizeof(text); i++) text[i] = (char)(i % 247);
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE \"Mixed name\"(k INT PRIMARY KEY, p TEXT NOT NULL, b BOOLEAN)");
+    execute(db, "CREATE TABLE empty(i INTEGER)");
+    stmt = prepare(db, "INSERT INTO \"Mixed name\"(p,k,b) VALUES (?,7,TRUE)");
+    CHECK(db_bind_text(stmt, 1, text, sizeof(text)) == DB_OK);
+    CHECK(db_execute(stmt) == DB_OK);
+    db_finalize(stmt);
+    CHECK(db_save_snapshot(db, path) == DB_OK);
+    close_db(db);
+    db_config_init(&config); config.memory_limit = 16384;
+    CHECK(db_open_snapshot(&config, path, &loaded) == DB_LIMIT && loaded == NULL);
+    CHECK(db_open_snapshot(NULL, path, &loaded) == DB_OK);
+    diagnostic_db = loaded;
+    CHECK(row_count(loaded, "SELECT * FROM empty") == 0);
+    stmt = prepare(loaded, "SELECT p FROM \"Mixed name\" WHERE k=7");
+    CHECK(strcmp(db_explain(stmt), "SEARCH USING INTEGER PRIMARY KEY") == 0);
+    CHECK(db_execute(stmt) == DB_OK && db_next(stmt, &batch) == DB_ROW);
+    CHECK(batch->columns[0].valid[0] && batch->columns[0].texts[0].size == sizeof(text));
+    CHECK(memcmp(batch->columns[0].texts[0].data, text, sizeof(text)) == 0);
+    db_finalize(stmt);
+    expect_error(loaded, "INSERT INTO \"Mixed name\"(p,k) VALUES ('duplicate',7)", DB_CONSTRAINT);
+    expect_error(loaded, "INSERT INTO \"Mixed name\"(k) VALUES (8)", DB_CONSTRAINT);
+    execute(loaded, "INSERT INTO empty VALUES (42)");
+    close_db(loaded);
+    CHECK(db_open_snapshot(NULL, path, &loaded) == DB_OK);
+    diagnostic_db = loaded;
+    CHECK(row_count(loaded, "SELECT * FROM empty") == 0);
+    close_db(loaded);
+    CHECK(truncate(path, 4096 * 4) == 0);
+    CHECK(db_open_snapshot(NULL, path, &loaded) == DB_CORRUPT && loaded == NULL);
+}
+
+static void test_snapshot_page_boundaries(const char *path)
+{
+    /* This one-row schema has 20 bytes preceding the text value. */
+    static const size_t lengths[] = {4055, 4056, 4057, 8131, 8132, 8133};
+    static char text[8133];
+    size_t i, n;
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    struct stat info;
+    memset(text, 'x', sizeof(text));
+    for (i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        n = lengths[i];
+        db = open_db(NULL);
+        execute(db, "CREATE TABLE t(s TEXT)");
+        s = prepare(db, "INSERT INTO t VALUES (?)");
+        CHECK(db_bind_text(s, 1, text, n) == DB_OK && db_execute(s) == DB_OK);
+        db_finalize(s);
+        CHECK(db_save_snapshot(db, path) == DB_OK);
+        close_db(db);
+        CHECK(stat(path, &info) == 0);
+        CHECK((unsigned long)info.st_size == ((20 + n + 4075) / 4076) * 4096);
+        CHECK(db_open_snapshot(NULL, path, &db) == DB_OK);
+        diagnostic_db = db;
+        s = prepare(db, "SELECT s FROM t");
+        CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+        CHECK(b->columns[0].valid[0] && b->columns[0].texts[0].size == n);
+        CHECK(memcmp(text, b->columns[0].texts[0].data, n) == 0);
+        db_finalize(s); close_db(db);
+    }
+}
+
+static void test_snapshot_allocations(const char *path)
+{
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db, *loaded;
+    db_status_t status;
+    size_t nth, failures;
+    db_config_init(&config);
+    memset(&fault, 0, sizeof(fault));
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    CHECK(db_save_snapshot(db, path) == DB_OK);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, s TEXT)");
+    execute(db, "INSERT INTO t VALUES (1,'one'),(2,'two')");
+    for (nth = 1; nth < 300; nth++) {
+        fault.calls = 0; fault.fail_at = nth;
+        status = db_save_snapshot(db, path);
+        if (status == DB_OK) break;
+        CHECK(status == DB_NOMEM);
+        CHECK(db_open_snapshot(NULL, path, &loaded) == DB_OK);
+        expect_error(loaded, "SELECT * FROM t", DB_NOT_FOUND);
+        CHECK(db_close(loaded) == DB_OK);
+    }
+    CHECK(nth < 300); failures = nth - 1;
+    fault.fail_at = 0;
+    close_db(db);
+    CHECK(fault.blocks == 0 && fault.bytes == 0);
+    for (nth = 1; nth < 300; nth++) {
+        fault.calls = 0; fault.fail_at = nth;
+        status = db_open_snapshot(&config, path, &loaded);
+        if (status == DB_OK) break;
+        CHECK(status == DB_NOMEM && loaded == NULL);
+        CHECK(fault.blocks == 0 && fault.bytes == 0);
+    }
+    CHECK(nth < 300); failures += nth - 1;
+    fault.fail_at = 0; diagnostic_db = loaded;
+    CHECK(row_count(loaded, "SELECT * FROM t") == 2);
+    close_db(loaded);
+    CHECK(fault.blocks == 0 && fault.bytes == 0);
+    printf("snapshot allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_snapshots(void)
+{
+    char dir[] = "dsadb-test-XXXXXX";
+    char path[64];
+    db_t *db;
+    CHECK(mkdtemp(dir) != NULL);
+    sprintf(path, "%s/snapshot", dir);
+    CHECK(db_open_snapshot(NULL, path, &db) == DB_NOT_FOUND && db == NULL);
+    test_snapshot_format(path);
+    test_snapshot_roundtrip(path);
+    test_snapshot_page_boundaries(path);
+    test_snapshot_allocations(path);
+    CHECK(remove(path) == 0);
+    CHECK(rmdir(dir) == 0);
+}
+
 static void test_limits(void)
 {
     db_config_t config;
@@ -507,6 +766,8 @@ int main(void)
     test_expressions();
     test_tables_and_bindings();
     test_allocation_failures();
+    test_insert_targets();
+    test_snapshots();
     test_limits();
     test_parser_mutations();
     printf("C API checks passed: %lu\n", checks);

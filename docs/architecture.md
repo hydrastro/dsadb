@@ -1,6 +1,6 @@
 # Implementation decisions and next steps
 
-Status: 0.1.0, 2026-12-07. This increment supersedes the earlier design plan's
+Status: 0.2.0, 2026-12-07. This increment supersedes the earlier design plan's
 C17 assumption: **the engine and its public API target C89**.
 
 ## Current execution flow
@@ -33,11 +33,13 @@ bytecode; actual vectorized kernels and selection vectors are future work.
 | `src/sql.c` | SQL lexer/parser, name binding, expression compilation, access-path choice |
 | `src/value.c` | Type rules, three-valued logic, overflow checks, bytecode interpreter |
 | `src/db.c` | Catalog, rows/index, schema and INSERT publication, statement/cursor lifecycle |
+| `src/snapshot.c` | Versioned page, catalog and row codecs using the DSA pager and CRC |
+| `src/snapshot_file.c` | POSIX file adapter, atomic snapshot publication and reopen |
 | `src/cli.c` | Script splitting and TSV display; no engine semantics |
 
 There is deliberately no artificial manager class hierarchy. Interfaces are
 introduced where ownership or behavior changes. Splitting `db.c` into catalog,
-storage, and execution modules is appropriate when the pager is integrated;
+storage, and execution modules is appropriate when live tables move to persistent pages;
 the public API remains opaque so those internals can evolve.
 
 ## Ownership and errors
@@ -74,8 +76,8 @@ staged rows. Unexpected publication errors remove staged index entries.
 No allocation is expected after reservations succeed.
 
 The logical table is unchanged after a failed INSERT, though capacity can
-grow. There is no crash durability, rollback across statements, or MVCC in
-this release. Write operations finish in `db_execute`; `db_changes` is zero
+grow. The explicit snapshot operation persists the resulting state.
+Individual writes execute in memory. SQL transactions and MVCC are future work. Write operations finish in `db_execute`; `db_changes` is zero
 after a failure.
 
 Read cursors hold a database-level read guard, including while the caller
@@ -120,11 +122,20 @@ and query-frontend benchmarks against this implementation. Preserve the same
 typed intermediate interface so adopting it does not change storage or the
 public API. No upstream sources were changed in this increment.
 
+## Snapshot milestone
+
+Version 0.2.0 implements the first persistent representation and pager adapter.
+On open, the decoder validates the page stream, builds a fresh catalog, and
+reconstructs the primary-key indexes before returning a database handle.
+SELECT and INSERT continue to use resident rows. A save is a full traversal,
+with two pager frames in addition to the live database. See the
+[snapshot format](snapshot-format.md) for byte layout and publication order.
+
 ## Next milestones and acceptance gates
 
 | Order | Work | Evidence required before expanding scope |
 | --- | --- | --- |
-| 1 | Persistent page/row/metadata codecs and DSA pager adapter | Fixed endianness and widths, format versioning, corruption/truncation rejection, reopen tests; no serialized pointers or native structs |
+| 1 (delivered) | Explicit snapshots using versioned page, row and schema codecs and the DSA pager | Golden bytes, cross-page values, fresh-process reopen, corruption rejection and atomic replacement tests |
 | 2 | DSA WAL adapter and durable single-writer transactions | Explicit commit record and flush ordering; fault injection at every write/flush boundary; recovery exposes only committed state; handle ambiguous I/O outcomes |
 | 3 | SQL BEGIN/COMMIT/ROLLBACK, UPDATE/DELETE, schema epochs | Atomic multi-statement commit/rollback, invalidation of stale prepared plans, repeatable recovery after repeated crashes |
 | 4 | Bounded buffer pool and persistent access methods | Dirty-page accounting, pin/unpin discipline, eviction invariants, warm/cold scan and point-query measurements; assess DSA pager flush behavior |

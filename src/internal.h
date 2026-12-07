@@ -84,6 +84,12 @@ typedef struct db_parameter {
     db_value_t value;
 } db_parameter_t;
 
+typedef struct db_insert_target {
+    char *name;
+    size_t column;
+    size_t offset;
+} db_insert_target_t;
+
 typedef enum db_kind { ST_CREATE, ST_INSERT, ST_SELECT } db_kind_t;
 typedef enum db_state { ST_READY, ST_RUNNING, ST_DONE, ST_FAILED } db_state_t;
 
@@ -115,6 +121,7 @@ struct db_stmt {
     db_program_t *predicate;
     db_expr_t *lookup;
     char *plan;
+    ds_vec_t insert_targets;       /* Named targets, in VALUES order. */
     size_t insert_width;
     size_t nodes;
     size_t limit;
@@ -153,6 +160,9 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
                       const db_value_t *b, size_t offset, db_value_t *out);
 void db_value_clear(db_value_t *value);
 void db_value_release(db_t *db, db_value_t *value);
+db_status_t db_create_table(db_t *db, const char *name, const db_column_t *columns,
+                            size_t width, db_table_t **out);
+void db_row_destroy(db_t *db, db_value_t *row, size_t width);
 void db_table_destroy(db_t *db, db_table_t *table);
 
 #endif

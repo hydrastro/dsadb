@@ -406,6 +406,25 @@ static void insert_rows(parser_t *p)
     p->stmt->kind = ST_INSERT;
     expect_keyword(p, "into");
     p->stmt->table_name = identifier(p);
+    if (p->token == TK_LPAREN) {
+        db_insert_target_t target;
+        advance(p);
+        while (p->status == DB_OK) {
+            target.offset = p->start;
+            target.name = identifier(p);
+            target.column = DB_NONE;
+            if (p->status != DB_OK) break;
+            if (ds_vec_size(&p->stmt->insert_targets) == DB_MAX_COLUMNS) {
+                parse_fail(p, DB_LIMIT, "too many INSERT columns"); break;
+            }
+            if (ds_vec_push(&p->stmt->insert_targets, &target) != DS_OK) {
+                p->status = db_alloc_error(p->stmt->db); break;
+            }
+            if (p->token != TK_COMMA) break;
+            advance(p);
+        }
+        expect(p, TK_RPAREN);
+    }
     expect_keyword(p, "values");
     while (p->status == DB_OK) {
         expect(p, TK_LPAREN);
@@ -537,6 +556,36 @@ static db_status_t program_new(db_stmt_t *stmt, db_expr_t *expr, db_program_t **
     return DB_OK;
 }
 
+static db_status_t bind_insert_targets(db_stmt_t *stmt)
+{
+    size_t i, j, count, width;
+    db_column_t *columns;
+    db_insert_target_t *target;
+    unsigned char assigned[DB_MAX_COLUMNS];
+    width = ds_vec_size(&stmt->table->columns);
+    count = ds_vec_size(&stmt->insert_targets);
+    if (stmt->insert_width != (count ? count : width))
+        return db_fail(stmt->db, DB_TYPE, 0, "VALUES width does not match target columns");
+    if (count == 0) return DB_OK;
+    memset(assigned, 0, sizeof(assigned));
+    columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
+    for (i = 0; i < count; i++) {
+        target = (db_insert_target_t *)ds_vec_at(&stmt->insert_targets, i);
+        for (j = 0; j < width; j++)
+            if (strcmp(columns[j].name, target->name) == 0) break;
+        if (j == width)
+            return db_fail(stmt->db, DB_NOT_FOUND, target->offset, "unknown INSERT column");
+        if (assigned[j])
+            return db_fail(stmt->db, DB_CONSTRAINT, target->offset, "duplicate INSERT column");
+        target->column = j;
+        assigned[j] = 1;
+    }
+    for (j = 0; j < width; j++)
+        if (!assigned[j] && columns[j].not_null)
+            return db_fail(stmt->db, DB_CONSTRAINT, 0, "required INSERT column omitted");
+    return DB_OK;
+}
+
 db_status_t db_compile(db_stmt_t *stmt)
 {
     db_table_t **found;
@@ -557,8 +606,10 @@ db_status_t db_compile(db_stmt_t *stmt)
         if (found == NULL) return db_fail(stmt->db, DB_NOT_FOUND, 0, "unknown table");
         stmt->table = *found;
     }
-    if (stmt->kind == ST_INSERT && stmt->insert_width != ds_vec_size(&stmt->table->columns))
-        return db_fail(stmt->db, DB_TYPE, 0, "VALUES width does not match table");
+    if (stmt->kind == ST_INSERT) {
+        status = bind_insert_targets(stmt);
+        if (status != DB_OK) return status;
+    }
     if (stmt->star) {
         if (stmt->table == NULL) return db_fail(stmt->db, DB_TYPE, 0, "SELECT * requires FROM");
         for (i = 0; i < ds_vec_size(&stmt->table->columns); i++) {

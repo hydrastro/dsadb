@@ -1,0 +1,14 @@
+#ifndef DB_SNAPSHOT_H
+#define DB_SNAPSHOT_H
+
+#include "internal.h"
+#include <dsa/structures/pager.h>
+
+#define DB_PAGE_BYTES 4096
+/* The destination store must be empty. Decode into a fresh, private db
+ * and discard it after any failure. The caller owns the store. */
+db_status_t db_snapshot_encode(db_t *db, ds_page_store_t *store);
+db_status_t db_snapshot_decode(db_t *db, ds_page_store_t *store);
+db_status_t db_store_error(db_t *db, ds_status_t error);
+
+#endif

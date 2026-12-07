@@ -117,17 +117,33 @@ int main(int argc, char **argv)
 {
     db_t *db;
     const char *argument;
-    int ok;
-    argument = NULL;
+    const char *load_path, *save_path;
+    db_status_t status;
+    int ok, i;
+    argument = load_path = save_path = NULL;
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
-        puts("dsadb " DB_VERSION " (C89; in-memory)"); return EXIT_SUCCESS;
+        puts("dsadb " DB_VERSION " (C89; snapshot format 1)"); return EXIT_SUCCESS;
     }
-    if (argc == 3 && strcmp(argv[1], "-e") == 0) argument = argv[2];
-    else if (argc != 1) {
-        fputs("usage: dsadb [-e 'SQL; ...'] | --version\n", stderr); return EXIT_FAILURE;
+    for (i = 1; i < argc; i++) {
+        if (i + 1 == argc) goto usage;
+        if (strcmp(argv[i], "-e") == 0 && argument == NULL) argument = argv[++i];
+        else if (strcmp(argv[i], "--load") == 0 && load_path == NULL) load_path = argv[++i];
+        else if (strcmp(argv[i], "--save") == 0 && save_path == NULL) save_path = argv[++i];
+        else goto usage;
     }
-    if (db_open(NULL, &db) != DB_OK) { fputs("cannot open database\n", stderr); return EXIT_FAILURE; }
+    status = load_path ? db_open_snapshot(NULL, load_path, &db) : db_open(NULL, &db);
+    if (status != DB_OK) {
+        fprintf(stderr, "%s: cannot open %s\n", db_status_name(status),
+                load_path ? load_path : "database");
+        return EXIT_FAILURE;
+    }
     ok = run_script(db, argument);
+    if (ok && save_path && db_save_snapshot(db, save_path) != DB_OK) {
+        report_error(db); ok = 0;
+    }
     db_close(db);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
+usage:
+    fputs("usage: dsadb [--load FILE] [--save FILE] [-e 'SQL; ...'] | --version\n", stderr);
+    return EXIT_FAILURE;
 }

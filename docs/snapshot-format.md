@@ -1,0 +1,78 @@
+# Snapshot format 1
+
+A snapshot is a complete image of an in-memory database on a local POSIX
+filesystem. The C89 codec uses DSA's two-frame pager, POSIX page store and
+IEEE CRC-32. The database allocator accounts for the codec's heap usage.
+Each reopened instance holds its full working set in memory.
+
+## Page layout
+
+Every page is exactly 4096 octets. All multi-byte integers use little-endian
+order. Offsets below are relative to the beginning of each page.
+
+| Offset | Size | Meaning |
+| --- | --- | --- |
+| 0 | 4 | ASCII `DSDB` |
+| 4 | 4 | Unsigned format version, currently 1 |
+| 8 | 4 | Unsigned zero-based page number |
+| 12 | 4 | Unsigned payload byte count, 1 through 4076 |
+| 16 | 4076 | Payload followed by zero padding on the last page |
+| 4092 | 4 | IEEE CRC-32 of the preceding 4092 bytes, as returned by `ds_crc32(0, page, 4092)` |
+
+Every page before the last uses all 4076 payload bytes. Concatenating the
+used bytes forms one stream. Every field may cross a page boundary. An empty
+database contains one page with a four-byte table count of zero. The decoder
+requires the stream to end immediately after the final table. A file must
+contain 1 through 4,294,967,295 complete pages.
+
+## Catalog and rows
+
+| Record | Fields in stream order |
+| --- | --- |
+| Database | Unsigned 32-bit table count, followed by that many tables |
+| Table | Name, one-byte column count, column definitions in declaration order, unsigned 32-bit row count, rows |
+| Name | One-byte length (1–63), followed by exactly those name bytes, with no embedded NUL |
+| Column | Name, one-byte type, one-byte flags |
+| Row | One cell for each declared column, in declaration order |
+| Cell | One-byte presence flag. Zero ends a NULL cell. One introduces the typed value |
+
+Type codes are 1 for INTEGER, 2 for BOOLEAN and 3 for TEXT. An INTEGER is a
+32-bit two's-complement value on disk. BOOLEAN uses one byte, zero or one.
+TEXT uses an unsigned 32-bit byte length followed by those bytes, including
+any embedded NULs. An empty TEXT has presence one and length zero.
+
+Column flags are 0 for nullable, 1 for NOT NULL and 3 for an INTEGER PRIMARY
+KEY. A table contains 1–64 columns and at most one primary key. Names are the
+resolved names from the SQL catalog. The decoder checks schema consistency,
+nullability, duplicate names and duplicate primary keys. It reconstructs the
+row directory and hash index from the rows. Table enumeration order is
+unspecified.
+
+## C API and publication
+
+`db_save_snapshot(db, path)` writes a private temporary file in the same
+directory. It flushes all DSA pager frames, syncs the file, closes the store,
+renames the temporary file over the destination, then syncs the containing
+directory. The replacement file has the private permissions of `mkstemp`.
+A process exit before rename can leave a `.dsadb-*` temporary file. Readers
+open the named snapshot. Simultaneous successful saves to one name publish
+in rename order. Applications coordinating updates across instances need to
+serialize their full load/modify/save sequence.
+
+| Outcome | Meaning |
+| --- | --- |
+| `DB_OK` from save | The file and containing directory acknowledged sync |
+| Save error before rename | The previous destination is preserved |
+| `DB_IO_UNCERTAIN` | Rename succeeded and the new image is visible. Directory sync failed, so post-crash publication is uncertain |
+| `DB_NOT_FOUND` from open | The requested path does not exist |
+| `DB_CORRUPT` | File length, checksum, record structure or schema/data checks failed |
+| `DB_FORMAT` | A checksummed page declares an unsupported version |
+| `DB_LIMIT` or `DB_NOMEM` | Host/configured limits or allocation prevented the operation |
+
+`db_open_snapshot(config, path, &db)` reads a regular file through a single
+descriptor. It returns a new, independent database after the entire image
+validates. Failure leaves the output handle NULL. Later SQL statements
+modify memory. A subsequent explicit save publishes a new image. Local
+filesystem rename and sync semantics determine crash behavior. The tests
+exercise short writes, sync/rename failures and process exits. Power-loss
+testing and a WAL commit/recovery protocol belong to the next milestone.

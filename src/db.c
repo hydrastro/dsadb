@@ -16,6 +16,10 @@ const char *db_status_name(db_status_t status)
     case DB_BUSY: return "BUSY";
     case DB_STATE: return "STATE";
     case DB_CANCELLED: return "CANCELLED";
+    case DB_IO: return "IO";
+    case DB_IO_UNCERTAIN: return "IO_UNCERTAIN";
+    case DB_CORRUPT: return "CORRUPT";
+    case DB_FORMAT: return "FORMAT";
     default: return "ERROR";
     }
 }
@@ -60,17 +64,22 @@ db_status_t db_open(const db_config_t *config, db_t **out)
     return DB_OK;
 }
 
+void db_row_destroy(db_t *db, db_value_t *row, size_t width)
+{
+    size_t i;
+    for (i = 0; i < width; i++) db_value_release(db, &row[i]);
+    db_free(db, row);
+}
+
 void db_table_destroy(db_t *db, db_table_t *table)
 {
     size_t i;
-    size_t j;
     db_column_t *column;
     db_value_t *row;
     if (table == NULL) return;
     for (i = 0; i < ds_vec_size(&table->rows); i++) {
         row = *(db_value_t **)ds_vec_at(&table->rows, i);
-        for (j = 0; j < ds_vec_size(&table->columns); j++) db_value_release(db, &row[j]);
-        db_free(db, row);
+        db_row_destroy(db, row, ds_vec_size(&table->columns));
     }
     for (i = 0; i < ds_vec_size(&table->columns); i++) {
         column = (db_column_t *)ds_vec_at(&table->columns, i);
@@ -124,6 +133,7 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     db->statements++;
     ds_vec_init(&stmt->columns, sizeof(db_column_t), &db->context);
     ds_vec_init(&stmt->projections, sizeof(db_projection_t), &db->context);
+    ds_vec_init(&stmt->insert_targets, sizeof(db_insert_target_t), &db->context);
     ds_vec_init(&stmt->insert_exprs, sizeof(db_expr_t *), &db->context);
     ds_vec_init(&stmt->programs, sizeof(db_program_t *), &db->context);
     ds_vec_init(&stmt->parameters, sizeof(db_parameter_t), &db->context);
@@ -259,6 +269,7 @@ void db_finalize(db_stmt_t *stmt)
         ds_vec_destroy(&program->code);
     }
     ds_vec_destroy(&stmt->columns); ds_vec_destroy(&stmt->projections);
+    ds_vec_destroy(&stmt->insert_targets);
     ds_vec_destroy(&stmt->insert_exprs); ds_vec_destroy(&stmt->programs);
     ds_vec_destroy(&stmt->parameters);
     db_free(db, stmt->stack);
@@ -272,16 +283,14 @@ void db_finalize(db_stmt_t *stmt)
     db_free(db, stmt);
 }
 
-static db_status_t create_table(db_stmt_t *stmt)
+db_status_t db_create_table(db_t *db, const char *name, const db_column_t *columns,
+                            size_t width, db_table_t **out)
 {
-    db_t *db;
     db_table_t *table;
-    db_column_t *source;
     db_column_t column;
     ds_rh_map_config_t config;
     size_t i;
-    db = stmt->db;
-    if (ds_swiss_map_contains(&db->catalog, &stmt->table_name))
+    if (ds_swiss_map_contains(&db->catalog, &name))
         return db_fail(db, DB_CONSTRAINT, 0, "table already exists");
     table = (db_table_t *)db_calloc(db, 1, sizeof(*table));
     if (table == NULL) return db_alloc_error(db);
@@ -293,12 +302,11 @@ static db_status_t create_table(db_stmt_t *stmt)
     config.hash = ds_rh_map_hash_ulong; config.equal = ds_rh_map_equal_ulong;
     config.context = &db->context;
     if (ds_rh_map_init(&table->index, &config, 0) != DS_OK) goto failed;
-    table->name = db_copy(db, stmt->table_name, strlen(stmt->table_name));
+    table->name = db_copy(db, name, strlen(name));
     if (table->name == NULL) goto failed;
-    for (i = 0; i < ds_vec_size(&stmt->columns); i++) {
-        source = (db_column_t *)ds_vec_at(&stmt->columns, i);
-        column = *source;
-        column.name = db_copy(db, source->name, strlen(source->name));
+    for (i = 0; i < width; i++) {
+        column = columns[i];
+        column.name = db_copy(db, columns[i].name, strlen(columns[i].name));
         if (column.name == NULL) goto failed;
         if (ds_vec_push(&table->columns, &column) != DS_OK) {
             db_free(db, column.name); goto failed;
@@ -306,6 +314,7 @@ static db_status_t create_table(db_stmt_t *stmt)
         if (column.primary) table->primary = i;
     }
     if (ds_swiss_map_insert(&db->catalog, &table->name, &table) != DS_OK) goto failed;
+    if (out != NULL) *out = table;
     return DB_OK;
 failed:
     db_table_destroy(db, table);
@@ -315,12 +324,10 @@ failed:
 static void rows_destroy(db_t *db, ds_vec_t *rows, size_t width)
 {
     size_t i;
-    size_t j;
     db_value_t *row;
     for (i = 0; i < ds_vec_size(rows); i++) {
         row = *(db_value_t **)ds_vec_at(rows, i);
-        for (j = 0; j < width; j++) db_value_release(db, &row[j]);
-        db_free(db, row);
+        db_row_destroy(db, row, width);
     }
     ds_vec_destroy(rows);
 }
@@ -335,6 +342,8 @@ static db_status_t insert_rows(db_stmt_t *stmt)
     db_value_t *row;
     db_value_t value;
     db_column_t *column;
+    const db_insert_target_t *targets;
+    size_t slot;
     db_program_t *program;
     db_status_t status;
     ds_status_t ds_status;
@@ -347,7 +356,8 @@ static db_status_t insert_rows(db_stmt_t *stmt)
     unsigned long key;
     db = stmt->db; table = stmt->table;
     width = ds_vec_size(&table->columns);
-    count = ds_vec_size(&stmt->insert_exprs) / width;
+    count = ds_vec_size(&stmt->insert_exprs) / stmt->insert_width;
+    targets = (const db_insert_target_t *)ds_vec_data(&stmt->insert_targets);
     ds_vec_init(&pending, sizeof(db_value_t *), &db->context);
     ds_rh_map_config_init(&config);
     config.key_size = sizeof(unsigned long); config.value_size = sizeof(size_t);
@@ -362,21 +372,22 @@ static db_status_t insert_rows(db_stmt_t *stmt)
         if (ds_vec_push(&pending, &row) != DS_OK) {
             db_free(db, row); status = db_alloc_error(db); goto done;
         }
-        for (j = 0; j < width; j++) {
-            program = *(db_program_t **)ds_vec_at(&stmt->programs, i * width + j);
+        for (j = 0; j < stmt->insert_width; j++) {
+            slot = targets == NULL ? j : targets[j].column;
+            program = *(db_program_t **)ds_vec_at(&stmt->programs, i * stmt->insert_width + j);
             status = db_eval(stmt, program, NULL, &value);
             if (status != DB_OK) goto done;
-            column = (db_column_t *)ds_vec_at(&table->columns, j);
+            column = (db_column_t *)ds_vec_at(&table->columns, slot);
             if (value.type == DB_NULL && column->not_null) {
                 status = db_fail(db, DB_CONSTRAINT, 0, "NOT NULL constraint failed"); goto done;
             }
             if (value.type != DB_NULL && value.type != column->type) {
                 status = db_fail(db, DB_TYPE, 0, "INSERT value has wrong type"); goto done;
             }
-            row[j] = value;
+            row[slot] = value;
             if (value.type == DB_TEXT) {
-                row[j].text.data = db_copy(db, value.text.data, value.text.size);
-                if (row[j].text.data == NULL) { status = db_alloc_error(db); goto done; }
+                row[slot].text.data = db_copy(db, value.text.data, value.text.size);
+                if (row[slot].text.data == NULL) { status = db_alloc_error(db); goto done; }
             }
         }
         if (table->primary != DB_NONE) {
@@ -477,7 +488,9 @@ db_status_t db_execute(db_stmt_t *stmt)
         stmt->predicate->type != DB_BOOLEAN && stmt->predicate->type != DB_NULL) {
         status = db_fail(stmt->db, DB_TYPE, 0, "WHERE requires BOOLEAN"); goto failed;
     }
-    if (stmt->kind == ST_CREATE) status = create_table(stmt);
+    if (stmt->kind == ST_CREATE)
+        status = db_create_table(stmt->db, stmt->table_name,
+            (const db_column_t *)ds_vec_data(&stmt->columns), ds_vec_size(&stmt->columns), NULL);
     else if (stmt->kind == ST_INSERT) status = insert_rows(stmt);
     else {
         status = batch_create(stmt);

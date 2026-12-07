@@ -6,6 +6,7 @@ Rows without ORDER BY are compared as multisets, never by accidental order.
 """
 import collections
 import ctypes as C
+import itertools
 import random
 import sqlite3
 import sys
@@ -118,6 +119,20 @@ def main(path):
                 i, None if rng.randrange(4) == 0 else rng.randrange(-1000, 1001),
                 rng.choice([None, "", "one", "it's two", "three; -- /*", "a\x00b", "caf\u00e9"]),
                 rng.choice([None, True, False])))
+        # Map VALUES by target name across all orders and nullable omissions.
+        next_id = 1000
+        for width in range(1, 5):
+            for targets in itertools.permutations(["id", "n", "label", "b"], width):
+                if "id" not in targets:
+                    continue
+                cols = ",".join(targets)
+                params = ",".join("?" for _ in targets)
+                rows = [{"id": next_id, "n": -5, "label": "a\x00b", "b": False},
+                        {"id": next_id + 1, "n": None, "label": "", "b": True}]
+                compare(f"INSERT INTO sample({cols}) VALUES ({params}),({params})",
+                        [row[col] for row in rows for col in targets])
+                compare("SELECT * FROM sample WHERE id >= ? AND id <= ?", (next_id, next_id + 1))
+                next_id += 2
         predicates = [
             "n IS NULL", "n IS NOT NULL", "b", "NOT b", "b IS NULL",
             "label IS NULL", "label = 'one'", "label < 'three'", "label <> ''",

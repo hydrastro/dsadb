@@ -1,0 +1,100 @@
+#define _POSIX_C_SOURCE 200809L
+#include "snapshot.h"
+#include <dsa/structures/posix_store.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* DSA takes ownership of fd on success. */
+static db_status_t adopt(db_t *db, ds_page_store_t *store, int fd)
+{
+    ds_status_t rc;
+    rc = ds_page_store_posix_fd(store, fd, DB_PAGE_BYTES, &db->context);
+    if (rc == DS_OK) return DB_OK;
+    (void)close(fd);
+    return db_store_error(db, rc);
+}
+
+db_status_t db_open_snapshot(const db_config_t *config, const char *path, db_t **out)
+{
+    db_t *db;
+    db_status_t status;
+    ds_page_store_t store;
+    struct stat info;
+    int fd;
+    if (out == NULL) return DB_ERROR;
+    *out = NULL;
+    if (path == NULL || *path == '\0') return DB_ERROR;
+    status = db_open(config, &db);
+    if (status != DB_OK) return status;
+    do { fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) status = errno == ENOENT ? DB_NOT_FOUND : DB_IO;
+    else if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
+        (void)close(fd); status = DB_IO;
+    } else if (info.st_size == 0 || info.st_size % DB_PAGE_BYTES != 0) {
+        (void)close(fd); status = DB_CORRUPT;
+    } else {
+        status = adopt(db, &store, fd);
+        if (status == DB_OK) {
+            if (ds_page_store_count(&store) > 4294967295UL) status = DB_LIMIT;
+            else status = db_snapshot_decode(db, &store);
+            ds_page_store_close(&store);
+        }
+    }
+    if (status != DB_OK) { db_close(db); return status; }
+    *out = db;
+    return DB_OK;
+}
+
+db_status_t db_save_snapshot(db_t *db, const char *path)
+{
+    const char *slash;
+    const char *suffix;
+    size_t dir_bytes;
+    char *temp;
+    int dir, fd, rc;
+    db_status_t status;
+    ds_page_store_t store;
+    if (db == NULL) return DB_ERROR;
+    db_clear_error(db);
+    if (path == NULL || *path == '\0') return db_fail(db, DB_ERROR, 0, "missing snapshot path");
+    slash = strrchr(path, '/');
+    if (slash != NULL && !slash[1]) return db_fail(db, DB_IO, 0, "expected a snapshot file path");
+    dir_bytes = slash == NULL ? 0 : (size_t)(slash - path) + 1;
+    /* Keep the unpublished name distinct even for a .dsadb-* destination. */
+    suffix = strncmp(slash ? slash + 1 : path, ".dsadb-x", 8) == 0
+        ? ".dsadb-yXXXXXX" : ".dsadb-xXXXXXX";
+    if (dir_bytes > DB_NONE - strlen(suffix) - 1)
+        return db_fail(db, DB_LIMIT, 0, "snapshot path too long");
+    temp = (char *)db_alloc(db, dir_bytes + strlen(suffix) + 1);
+    if (temp == NULL) return db_alloc_error(db);
+    memcpy(temp, path, dir_bytes); temp[dir_bytes] = '\0';
+    do { dir = open(dir_bytes ? temp : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC); }
+    while (dir < 0 && errno == EINTR);
+    if (dir < 0) {
+        db_free(db, temp); return db_fail(db, DB_IO, 0, "cannot open snapshot directory");
+    }
+    strcpy(temp + dir_bytes, suffix);
+    fd = mkstemp(temp);
+    if (fd < 0) status = db_fail(db, DB_IO, 0, "cannot create snapshot temporary file");
+    else {
+        status = adopt(db, &store, fd);
+        if (status == DB_OK) {
+            status = db_snapshot_encode(db, &store);
+            ds_page_store_close(&store);
+        }
+        if (status == DB_OK && rename(temp, path) != 0)
+            status = db_fail(db, DB_IO, 0, "cannot publish snapshot");
+        if (status != DB_OK) (void)unlink(temp);
+        else {
+            do { rc = fsync(dir); } while (rc != 0 && errno == EINTR);
+            if (rc != 0)
+                status = db_fail(db, DB_IO_UNCERTAIN, 0, "snapshot published; directory sync failed");
+        }
+    }
+    (void)close(dir);
+    db_free(db, temp);
+    return status;
+}

@@ -35,7 +35,7 @@
 
           dsadb = pkgs.stdenv.mkDerivation {
             pname = "dsadb";
-            version = "0.1.0";
+            version = "0.2.0";
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter = path: type:
@@ -43,7 +43,8 @@
                 !(builtins.elem (baseNameOf path) [ "build" "deps" "result" ]);
             };
             strictDeps = true;
-            nativeBuildInputs = [ pkgs.gnumake pkgs.python3 ];
+            nativeBuildInputs = [ pkgs.gnumake ];
+            nativeCheckInputs = [ pkgs.python3 ];
             DSA_CFLAGS = "-I${dsa}/include";
             DSA_LIBS = "${dsa}/lib/libdsa.a -lm";
             enableParallelBuilding = true;
