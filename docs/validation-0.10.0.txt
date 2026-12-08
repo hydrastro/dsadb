@@ -1,0 +1,7 @@
+Linux x86_64, strict C89, pinned hydrastro/dsa
+make -j5 test test-differential passed.
+86,221 C API assertions, 2,895 SQLite differential comparisons.
+756 temporary sort I/O failures, 114 live storage faults and 660 simulated crashes.
+170 live CLI invocations including VARCHAR snapshot, WAL reopen and VACUUM.
+Allocation failure sweeps include mixed insert/update batches with repeated keys.
+Nix and aarch64 builds were not exercised in this environment.

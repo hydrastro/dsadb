@@ -166,6 +166,10 @@ def main(path):
         compare("INSERT INTO copies SELECT id,label FROM sample WHERE TRUE ORDER BY id "
                 "ON CONFLICT DO NOTHING")
         compare("SELECT * FROM copies ORDER BY 1")
+        compare("INSERT INTO copies SELECT id,label FROM sample WHERE id BETWEEN 0 AND 12 "
+                "ON CONFLICT(id) DO UPDATE SET label=excluded.label")
+        compare("INSERT INTO copies VALUES(11,'changed'),(11,'again') ON CONFLICT DO UPDATE SET label=excluded.label")
+        compare("SELECT * FROM copies ORDER BY 1")
         compare("CREATE TABLE blanks(n INTEGER,s TEXT)")
         compare("INSERT INTO blanks DEFAULT VALUES")
         compare("SELECT * FROM blanks")

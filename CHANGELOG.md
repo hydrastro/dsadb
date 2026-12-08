@@ -1,3 +1,10 @@
+# 0.10.0 — VARCHAR and import upserts
+
+- Persist optional VARCHAR character limits in the catalog, snapshots and WAL.
+- Validate UTF-8 and enforce limits on assignments and persisted rows.
+- Add CHAR_LENGTH and CHARACTER_LENGTH.
+- Support atomic primary-key conflict updates from excluded columns.
+
 # 0.9.0 — outer joins, conditional SQL and inserts from queries
 
 - RIGHT and FULL OUTER JOIN support hash, integer primary-key and nested-loop

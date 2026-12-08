@@ -760,7 +760,7 @@ static void test_write_allocation_failures(void)
     size_t nth, failures;
     int phase;
     failures = 0;
-    for (phase = 0; phase < 4; phase++) {
+    for (phase = 0; phase < 5; phase++) {
         for (nth = 1; nth < 200; nth++) {
             memset(&fault, 0, sizeof(fault)); db_config_init(&config);
             config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
@@ -770,14 +770,16 @@ static void test_write_allocation_failures(void)
             execute(db, "BEGIN");
             s = prepare(db, phase == 0 ? "UPDATE t SET id=4-id, s=s" :
                             phase == 1 ? "DELETE FROM t" : phase == 2 ? "SAVEPOINT point" :
-                            "INSERT INTO t SELECT id+2,TRIM(s) FROM t ORDER BY id ON CONFLICT DO NOTHING");
+                            phase == 3 ? "INSERT INTO t SELECT id+2,TRIM(s) FROM t ORDER BY id ON CONFLICT DO NOTHING" :
+                            "INSERT INTO t VALUES (1,'changed'),(4,'new'),(4,'again'),(5,'last') "
+                            "ON CONFLICT(id) DO UPDATE SET s=excluded.s");
             fault.calls = 0; fault.fail_at = nth;
             status = db_execute(s); fault.fail_at = 0;
             CHECK(status == DB_OK || status == DB_NOMEM);
             db_finalize(s);
             if (status == DB_NOMEM)
                 CHECK(row_count(db, "SELECT * FROM t WHERE id=1 AND s='one'") == 1);
-            if (phase == 3)
+            if (phase >= 3)
                 CHECK(row_count(db, "SELECT * FROM t") == (status == DB_OK ? 5 : 3));
             execute(db, "ROLLBACK");
             CHECK(row_count(db, "SELECT * FROM t") == 3);
@@ -1504,6 +1506,41 @@ static void test_sql_extensions(void)
     close_db(db);
 }
 
+static void test_varchar_upsert(void)
+{
+    db_t *db;
+    db_stmt_t *s;
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, v VARCHAR(2), raw TEXT, u CHARACTER VARYING)");
+    expect_error(db, "CREATE TABLE z(v VARCHAR(0))", DB_RANGE);
+    s = prepare(db, "INSERT INTO t VALUES (1,?,?,NULL)");
+    CHECK(db_bind_text(s,1,"a\0",2)==DB_OK && db_bind_text(s,2,"\377",1)==DB_OK);
+    CHECK(db_execute(s)==DB_OK);
+    scalar(db,"SELECT CHARACTER_LENGTH(v) FROM t",DB_INTEGER,2);
+    expect_error(db,"SELECT CHAR_LENGTH(raw) FROM t",DB_TYPE);
+    CHECK(db_bind_text(s,1,"\300\257",2)==DB_OK && db_execute(s)==DB_TYPE);
+    CHECK(db_bind_text(s,1,"\355\240\200",3)==DB_OK && db_execute(s)==DB_TYPE);
+    CHECK(db_bind_text(s,1,"\364\220\200\200",4)==DB_OK && db_execute(s)==DB_TYPE);
+    CHECK(db_bind_text(s,1,"\342\202",2)==DB_OK && db_execute(s)==DB_TYPE);
+    db_finalize(s);
+    expect_error(db,"UPDATE t SET v='abc'",DB_CONSTRAINT);
+    expect_error(db,"INSERT INTO t(id,v) SELECT 2,'abc'",DB_CONSTRAINT);
+    execute(db,"BEGIN");
+    execute(db,"INSERT INTO t(id,v) VALUES (9,'ok')");
+    execute(db,"SAVEPOINT a");
+    CHECK(execute(db,"INSERT INTO t(id,v) VALUES (1,'zz'),(2,'z'),(2,'xx') "
+                     "ON CONFLICT(id) DO UPDATE SET v=excluded.v")==3);
+    execute(db,"ROLLBACK TO a");
+    CHECK(row_count(db,"SELECT * FROM t WHERE id=2")==0);
+    expect_error(db,"INSERT INTO t(id,raw) VALUES (3,'ok'),(1,'long') "
+                    "ON CONFLICT DO UPDATE SET v=excluded.raw",DB_CONSTRAINT);
+    CHECK(row_count(db,"SELECT * FROM t WHERE id=3")==0);
+    execute(db,"COMMIT");
+    CHECK(row_count(db,"SELECT * FROM t WHERE id=9")==1);
+    expect_error(db,"INSERT INTO t(id) VALUES(1) ON CONFLICT DO UPDATE SET id=excluded.id",DB_CONSTRAINT);
+    close_db(db);
+}
+
 int main(void)
 {
     test_expressions();
@@ -1525,6 +1562,7 @@ int main(void)
     test_hash_join_budget();
     test_sort_groups();
     test_sql_extensions();
+    test_varchar_upsert();
     printf("C API checks passed: %lu\n", checks);
     return EXIT_SUCCESS;
 }

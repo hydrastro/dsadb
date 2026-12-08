@@ -1,5 +1,36 @@
 #include "internal.h"
 
+/* Count Unicode scalar values. Reject overlong encodings, surrogates,
+ * truncated sequences and values beyond U+10FFFF. Embedded NUL is data. */
+int db_utf8_length(const db_text_t *text, size_t *count)
+{
+    const unsigned char *p;
+    size_t i, n, length;
+    unsigned int lead, k, continuation;
+    p = (const unsigned char *)text->data;
+    i = length = 0;
+    n = text->size;
+    while (i < n) {
+        lead = p[i++];
+        if (lead < 128) k = 0;
+        else if (lead >= 194 && lead <= 223) k = 1;
+        else if (lead >= 224 && lead <= 239) k = 2;
+        else if (lead >= 240 && lead <= 244) k = 3;
+        else return 0;
+        if (k > n-i) return 0;
+        if (k && ((lead == 224 && p[i] < 160) || (lead == 237 && p[i] >= 160) ||
+                  (lead == 240 && p[i] < 144) || (lead == 244 && p[i] >= 144))) return 0;
+        while (k) {
+            continuation = p[i++];
+            if ((continuation & 192U) != 128U) return 0;
+            k--;
+        }
+        length++;
+    }
+    *count = length;
+    return 1;
+}
+
 /* UNKNOWN denotes a parameter before binding. NULL unifies with any type. */
 static int unify(int *type, int other)
 {
@@ -32,9 +63,9 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         if (!unify(&type, DB_INTEGER)) goto mismatch;
         *out = DB_INTEGER;
     } else if (op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM ||
-               op == OP_OCTETS || op == OP_LIKE) {
+               op == OP_OCTETS || op == OP_CHARS || op == OP_LIKE) {
         if (!unify(&type, DB_TEXT)) goto mismatch;
-        *out = op == OP_OCTETS ? DB_INTEGER : op == OP_LIKE ? DB_BOOLEAN : DB_TEXT;
+        *out = (op == OP_OCTETS || op == OP_CHARS) ? DB_INTEGER : op == OP_LIKE ? DB_BOOLEAN : DB_TEXT;
     } else if (op == OP_IN || op == OP_BETWEEN) *out = DB_BOOLEAN;
     else if (op == OP_NULLIF) *out = (int)args[0].integer;
     else *out = type;
@@ -132,11 +163,15 @@ db_status_t db_scalar(db_t *db, const db_instruction_t *ins,
         return db_apply(db, OP_NEG, args, args, ins->offset, out);
     *out = args[0];
     if (op == OP_SIGN) out->integer = (out->integer > 0) - (out->integer < 0);
-    if (op == OP_OCTETS) {
-        if (out->text.size > (unsigned long)DB_INTEGER_MAX)
+    if (op == OP_OCTETS || op == OP_CHARS) {
+        size_t length;
+        length = out->text.size;
+        if (op == OP_CHARS && !db_utf8_length(&out->text, &length))
+            return db_fail(db, DB_TYPE, ins->offset, "invalid UTF-8 for character length");
+        if (length > (unsigned long)DB_INTEGER_MAX)
             return db_fail(db, DB_RANGE, ins->offset, "text length exceeds INTEGER range");
         out->type = DB_INTEGER;
-        out->integer = (long)out->text.size;
+        out->integer = (long)length;
     }
     if (op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM) {
         start = 0; end = out->text.size;

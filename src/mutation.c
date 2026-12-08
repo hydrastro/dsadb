@@ -7,6 +7,13 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
         return db_fail(db, DB_CONSTRAINT, 0, "NOT NULL constraint failed");
     if (source->type != DB_NULL && source->type != column->type)
         return db_fail(db, DB_TYPE, 0, "assigned value has wrong type");
+    if (source->type == DB_TEXT && column->varchar_limit) {
+        size_t length;
+        if (!db_utf8_length(&source->text, &length))
+            return db_fail(db, DB_TYPE, 0, "invalid UTF-8 for VARCHAR");
+        if (column->varchar_limit > 0 && length > (unsigned long)column->varchar_limit)
+            return db_fail(db, DB_CONSTRAINT, 0, "VARCHAR character limit exceeded");
+    }
     *target = *source;
     if (source->type == DB_TEXT) {
         target->text.data = db_copy(db, source->text.data, source->text.size);
@@ -151,5 +158,83 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
     if (status == DB_OK) status = db_apply_edits(stmt->db, change, 0);
     if (status != DB_OK) db_release_change(stmt->db, change, 0);
     else stmt->changes = ds_vec_size(&change->items);
+    return status;
+}
+
+/* Each input row gets a normal INSERT or UPDATE journal record. This
+ * preserves input order for repeated keys, recovery and reverse undo. */
+static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *change)
+{
+    db_table_t *t;
+    db_edit_t edit;
+    db_upsert_set_t *assignment;
+    const db_value_t *values[DB_MAX_COLUMNS];
+    db_column_t *cols;
+    size_t *hit, pos, i, width;
+    unsigned long key;
+    db_status_t status;
+    t = s->table;
+    change->table = t;
+    change->count = 1;
+    key = (unsigned long)(*incoming)[t->primary].integer;
+    hit = (size_t *)ds_rh_map_get(&t->index, &key);
+    if (!hit) {
+        change->kind = ST_INSERT;
+        change->first = pos = ds_vec_size(&t->rows);
+        ds_vec_init(&change->items, sizeof(*incoming), &s->db->context);
+        if (ds_vec_push(&change->items, incoming) != DS_OK ||
+            ds_vec_push(&t->rows, incoming) != DS_OK) return db_alloc_error(s->db);
+        if (ds_rh_map_insert(&t->index, &key, &pos) != DS_OK) {
+            ds_vec_pop(&t->rows, NULL);
+            return db_alloc_error(s->db);
+        }
+        *incoming = NULL; /* The table now owns this pending row. */
+        return DB_OK;
+    }
+    change->kind = ST_UPDATE;
+    ds_vec_init(&change->items, sizeof(edit), &s->db->context);
+    width = ds_vec_size(&t->columns);
+    cols = (db_column_t *)ds_vec_data(&t->columns);
+    edit.position = *hit;
+    edit.before = *(db_value_t **)ds_vec_at(&t->rows, edit.position);
+    for (i = 0; i < width; i++) values[i] = &edit.before[i];
+    for (assignment = s->upsert; assignment; assignment = assignment->next)
+        values[assignment->dst] = &(*incoming)[assignment->src];
+    edit.after = (db_value_t *)db_calloc(s->db, width, sizeof(*edit.after));
+    if (!edit.after) return db_alloc_error(s->db);
+    for (i = 0; i < width; i++) {
+        status = db_copy_cell(s->db, &cols[i], values[i], &edit.after[i]);
+        if (status != DB_OK) { db_row_destroy(s->db, edit.after, width); return status; }
+    }
+    if (ds_vec_push(&change->items, &edit) != DS_OK) {
+        db_row_destroy(s->db, edit.after, width);
+        return db_alloc_error(s->db);
+    }
+    /* The primary key is immutable in this form, so its slot stays valid. */
+    ds_vec_set(&t->rows, edit.position, &edit.after);
+    return DB_OK;
+}
+
+db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending)
+{
+    db_change_t *change;
+    size_t i, mark;
+    db_status_t status;
+    mark = ds_vec_size(&s->db->journal);
+    status = DB_OK;
+    for (i = 0; i < ds_vec_size(pending); i++) {
+        change = (db_change_t *)ds_vec_emplace(&s->db->journal);
+        if (!change) { status = db_alloc_error(s->db); break; }
+        memset(change, 0, sizeof(*change));
+        status = upsert_one(s, (db_value_t **)ds_vec_at(pending, i), change);
+        if (status != DB_OK) {
+            ds_vec_destroy(&change->items);
+            ds_vec_pop(&s->db->journal, NULL);
+            break;
+        }
+    }
+    if (status == DB_OK && !s->db->transaction) status = db_finish_transaction(s->db);
+    if (status != DB_OK) db_undo_to(s->db, mark);
+    else s->changes = ds_vec_size(pending);
     return status;
 }

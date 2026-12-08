@@ -165,6 +165,24 @@ static db_status_t bind_targets(db_stmt_t *stmt)
             strcmp(stmt->conflict_column, columns[stmt->table->primary].name))
             return db_fail(stmt->db, DB_CONSTRAINT, 0, "conflict target must be the primary key");
     }
+    if (stmt->upsert) {
+        db_upsert_set_t *a;
+        if (stmt->table->primary == DB_NONE)
+            return db_fail(stmt->db, DB_CONSTRAINT, 0, "upsert requires an INTEGER primary key");
+        columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
+        memset(assigned, 0, sizeof(assigned));
+        for (a = stmt->upsert; a; a = a->next) {
+            for (a->dst = 0; a->dst < width && strcmp(columns[a->dst].name,a->target); a->dst++) {}
+            for (a->src = 0; a->src < width && strcmp(columns[a->src].name,a->source); a->src++) {}
+            if (a->dst == width || a->src == width)
+                return db_fail(stmt->db, DB_NOT_FOUND, 0, "unknown upsert column");
+            if (a->dst == stmt->table->primary || assigned[a->dst])
+                return db_fail(stmt->db, DB_CONSTRAINT, 0, "duplicate or primary-key upsert target");
+            if (columns[a->dst].type != columns[a->src].type)
+                return db_fail(stmt->db, DB_TYPE, 0, "upsert column types differ");
+            assigned[a->dst] = 1;
+        }
+    }
     if (stmt->default_values) {
         columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
         for (j = 0; j < width; j++)

@@ -1,8 +1,18 @@
-# Continuing from 0.9.0
+# Continuing from 0.10.0
 
-This checkpoint descends from 0.8.0 at c343f9c. The engine and public
+This checkpoint descends from 0.9.0 at 057ee58. The engine and public
 API remain strict C89. The lock file still pins hydrastro/dsa at
 89d67ce1417fa0e2f115034e9b329c5fc9841486.
+
+## Immediate roadmap
+
+1. Extend import upserts with computed assignments and an optional WHERE
+   predicate, with tests for both existing and incoming values.
+2. Add CHAR(n) padding and comparison rules, followed by BIGINT and exact
+   DECIMAL with versioned storage and checked arithmetic.
+3. Spill aggregate-local DISTINCT sets and stream unordered completed groups.
+4. Introduce stable row identifiers, DSA page-backed scans and secondary
+   indexes before snapshot isolation and concurrent writers.
 
 ## Reproduce on NixOS
 

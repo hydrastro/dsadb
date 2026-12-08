@@ -273,6 +273,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
 {
     static const struct { const char *name; db_op_t op; size_t lo, hi; } funcs[] = {
         { "abs", OP_ABS, 1, 1 }, { "sign", OP_SIGN, 1, 1 }, { "mod", OP_MOD, 2, 2 },
+        { "char_length", OP_CHARS, 1, 1 }, { "character_length", OP_CHARS, 1, 1 },
         { "octet_length", OP_OCTETS, 1, 1 }, { "trim", OP_TRIM, 1, 1 },
         { "ltrim", OP_LTRIM, 1, 1 }, { "rtrim", OP_RTRIM, 1, 1 },
         { "nullif", OP_NULLIF, 2, 2 }, { "coalesce", OP_COALESCE, 2, DB_NONE },
@@ -567,8 +568,24 @@ static void create_table(parser_t *p)
         column.name = identifier(p);
         if (take_keyword(p, "integer") || take_keyword(p, "int")) column.type = DB_INTEGER;
         else if (take_keyword(p, "text")) column.type = DB_TEXT;
+        else if (keyword(p, "varchar") || keyword(p, "character")) {
+            if (take_keyword(p, "character")) expect_keyword(p, "varying");
+            else advance(p);
+            column.type = DB_TEXT;
+            column.varchar_limit = -1;
+            if (p->token == TK_LPAREN) {
+                advance(p);
+                if (p->token != TK_NUMBER || !p->number || p->number > (unsigned long)DB_INTEGER_MAX) {
+                    parse_fail(p, DB_RANGE, "VARCHAR length must be between 1 and 2147483647");
+                    return;
+                }
+                column.varchar_limit = (long)p->number;
+                advance(p);
+                expect(p, TK_RPAREN);
+            }
+        }
         else if (take_keyword(p, "boolean")) column.type = DB_BOOLEAN;
-        else parse_fail(p, DB_SYNTAX, "supported types are INTEGER, TEXT and BOOLEAN");
+        else parse_fail(p, DB_SYNTAX, "supported types are INTEGER, TEXT, VARCHAR and BOOLEAN");
         while (p->status == DB_OK) {
             if (take_keyword(p, "not")) {
                 expect_keyword(p, "null"); column.not_null = 1;
@@ -917,6 +934,26 @@ static void transaction_statement(parser_t *p)
     else parse_fail(p, DB_SYNTAX, "unknown SQL statement");
 }
 
+static void conflict_update(parser_t *p)
+{
+    db_upsert_set_t *assign;
+    expect_keyword(p, "update");
+    expect_keyword(p, "set");
+    while (p->status == DB_OK) {
+        assign = (db_upsert_set_t *)db_arena_alloc(p->stmt, sizeof(*assign));
+        if (!assign) { p->status = db_alloc_error(p->stmt->db); return; }
+        assign->target = identifier(p);
+        expect(p, TK_EQ);
+        expect_keyword(p, "excluded");
+        expect(p, TK_DOT);
+        assign->source = identifier(p);
+        assign->next = p->stmt->upsert;
+        p->stmt->upsert = assign;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+}
+
 db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
 {
     parser_t p;
@@ -936,8 +973,8 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
                 expect(&p, TK_RPAREN);
             }
             expect_keyword(&p, "do");
-            expect_keyword(&p, "nothing");
-            stmt->skip_conflict = 1;
+            if (take_keyword(&p, "nothing")) stmt->skip_conflict = 1;
+            else conflict_update(&p);
         }
     }
     else if (!stmt->explain_only && take_keyword(&p, "update")) modify_rows(&p, ST_UPDATE);

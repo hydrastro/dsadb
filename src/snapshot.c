@@ -156,7 +156,9 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots)
         col = (db_column_t *)ds_vec_at(&table->columns, i);
         write_name(s, col->name);
         write_byte(s, col->type);
-        write_byte(s, col->not_null | (col->primary << 1));
+        write_byte(s, col->not_null | (col->primary << 1) | (col->varchar_limit ? 4 : 0));
+        if (col->varchar_limit)
+            write_u32(s, col->varchar_limit > 0 ? (size_t)col->varchar_limit : 0);
     }
     write_u32(s, slots ? slots - table->holes : 0);
     for (i = 0; i < slots && s->status == DB_OK; i++) {
@@ -311,7 +313,15 @@ static db_value_t *read_values(snapshot_stream_t *s, db_table_t *table)
             row[i].integer = read_byte(s);
             if (row[i].integer > 1) corrupt(s);
             break;
-        case DB_TEXT: read_text(s, &row[i].text); break;
+        case DB_TEXT:
+            read_text(s, &row[i].text);
+            if (s->status == DB_OK && col->varchar_limit) {
+                size_t length;
+                if (!db_utf8_length(&row[i].text, &length) ||
+                    (col->varchar_limit > 0 && length > (unsigned long)col->varchar_limit))
+                    corrupt(s);
+            }
+            break;
         case DB_NULL: corrupt(s); break;
         }
     }
@@ -354,6 +364,15 @@ static void read_table(snapshot_stream_t *s)
         read_name(s, names[i]);
         type = read_byte(s); flags = read_byte(s);
         if (s->status != DB_OK) return;
+        cols[i].varchar_limit = 0;
+        if (flags & 4) {
+            unsigned long limit;
+            if (type != DB_TEXT) { corrupt(s); return; }
+            limit = read_u32(s);
+            if (limit > DB_INTEGER_MAX) { corrupt(s); return; }
+            cols[i].varchar_limit = limit ? (long)limit : -1;
+            flags &= ~4;
+        }
         if (type < DB_INTEGER || type > DB_TEXT || (flags != 0 && flags != 1 && flags != 3) ||
             (flags == 3 && (type != DB_INTEGER || primary))) { corrupt(s); return; }
         for (j = 0; j < i; j++)

@@ -539,6 +539,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_change_t *record)
             if (status != DB_OK) goto done;
         }
         if (batch) source_row++;
+        if (stmt->upsert) continue;
         if (table->primary != DB_NONE) {
             key = (unsigned long)row[table->primary].integer;
             if (ds_rh_map_contains(&table->index, &key) || ds_rh_map_contains(&keys, &key)) {
@@ -552,6 +553,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_change_t *record)
             if (ds_rh_map_insert(&keys, &key, &i) != DS_OK) { status = db_alloc_error(db); goto done; }
         }
     }
+    if (stmt->upsert) { status = db_upsert(stmt, &pending); goto done; }
     count = ds_vec_size(&pending);
     if (!count) goto done;
     if (count > DB_NONE - ds_vec_size(&table->rows)) {
@@ -605,6 +607,7 @@ static db_status_t execute_write(db_stmt_t *stmt)
     db_change_t entry, *record;
     db_status_t status;
     db = stmt->db;
+    if (stmt->upsert) return insert_rows(stmt, NULL);
     if (stmt->if_not_exists && ds_swiss_map_contains(&db->catalog, &stmt->table_name))
         return DB_OK;
     memset(&entry, 0, sizeof(entry));

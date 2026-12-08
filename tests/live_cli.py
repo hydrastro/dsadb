@@ -118,6 +118,14 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (big / "dsadb.wal").stat().st_size == 8192
     run("--database", big, "-e", "UPDATE payload SET k=84 WHERE k=83; INSERT INTO payload VALUES (85,'after')")
     assert run("--database", big, "-e", "SELECT k,s FROM payload ORDER BY k").stdout == b"k\ts\n84\tsmall\n85\tafter\n"
+    chars, char_snap = root / "chars", root / "chars.snap"
+    run("--database", chars, "-e", "CREATE TABLE t(id INT PRIMARY KEY,v VARCHAR(1)); "
+        "INSERT INTO t VALUES(1,'é'),(1,'🐈'),(2,'ß') ON CONFLICT DO UPDATE SET v=excluded.v")
+    assert run("--database", chars, "-e",
+               "SELECT v,CHAR_LENGTH(v),OCTET_LENGTH(v) FROM t WHERE id=1").stdout.endswith("🐈\t1\t4\n".encode())
+    run("--database", chars, "--save", char_snap, "-e", "VACUUM")
+    for args in (("--database", chars), ("--load", char_snap)):
+        assert b"CONSTRAINT" in run(*args, "-e", "UPDATE t SET v='xy'", expected=1).stderr
     # Missing or damaged established members fail closed.
     (copy / "dsadb.wal").unlink()
     assert b"CORRUPT" in run("--database", copy, expected=1).stderr

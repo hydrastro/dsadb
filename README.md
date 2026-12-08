@@ -1,10 +1,25 @@
-# DSA DB 0.9.0
+# DSA DB 0.10.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
-Version 0.9.0 adds right and full outer joins, atomic inserts from queries,
-primary-key conflict handling, conditional expressions and bound row counts.
-Run the reconciliation example on NixOS with
-`nix run . -- < examples/reconcile.sql`.
+Version 0.10.0 adds UTF-8 VARCHAR columns and atomic primary-key updates
+for repeated imports. Run the example with
+`nix run . -- < examples/varchar-upsert.sql`.
+
+`VARCHAR(n)` and `CHARACTER VARYING(n)` accept up to n Unicode scalar
+values (1 through 2147483647). Omitting the bound allows any valid UTF-8
+string within the database resource limits. Overlength writes fail without
+truncation. Embedded NUL counts as one character. CHAR_LENGTH and
+CHARACTER_LENGTH count code points, while OCTET_LENGTH counts bytes.
+The C API exposes these columns through DB_TEXT. Existing binary TEXT and
+bytewise LIKE retain their previous semantics.
+
+`ON CONFLICT [(pk)] DO UPDATE SET dest=excluded.src [, ...]` copies selected
+incoming columns into the matching row. Assignments may target non-key
+columns with compatible types. Input order resolves repeated keys within a
+batch. If any row fails, the whole statement rolls back.
+
+0.10.0 reads older databases. A database or snapshot with VARCHAR schema
+requires 0.10.0 or later. See docs/snapshot-format.md for the encoding.
 
 ## Build on NixOS
 
@@ -27,7 +42,7 @@ make bench
 
 The flake builds the engine, static and shared libraries, and CLI. The lock
 file pins nixpkgs and DSA. The build targets x86_64-linux and aarch64-linux.
-See [0.9.0 validation](docs/validation-0.9.0.txt) for the platforms and tests run.
+See [0.10.0 validation](docs/validation-0.10.0.txt) for the platforms and tests run.
 
 Try the joins and aggregation example in a fresh in-memory session.
 
@@ -355,7 +370,7 @@ a future TPCAS port can be assessed behind the frontend boundary.
 The x86_64 Linux suites cover statement rollback, savepoint reuse, prepared
 plans across schema rollback, 0.2.0 snapshot import, checkpoint/reopen,
 exclusive locking and multi-page commits. Test results and platform details
-are recorded in [docs/validation-0.9.0.txt](docs/validation-0.9.0.txt).
+are recorded in [docs/validation-0.10.0.txt](docs/validation-0.10.0.txt).
 
 Run the sanitizer suite on your machine:
 

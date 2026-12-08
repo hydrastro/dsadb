@@ -32,7 +32,7 @@ contain 1 through 4,294,967,295 complete pages.
 | Database | Unsigned 32-bit table count, followed by that many tables |
 | Table | Name, one-byte column count, column definitions in declaration order, unsigned 32-bit row count, rows |
 | Name | One-byte length (1–63), followed by exactly those name bytes, with no embedded NUL |
-| Column | Name, one-byte type, one-byte flags |
+| Column | Name, one-byte type, one-byte flags, optional VARCHAR bound |
 | Row | One cell for each declared column, in declaration order |
 | Cell | One-byte presence flag. Zero ends a NULL cell. One introduces the typed value |
 
@@ -77,3 +77,13 @@ filesystem rename and sync semantics determine crash behavior. The tests
 exercise short writes, sync/rename failures and process exits. The live database
 uses a separate DSA WAL and change-page format. Snapshot export from a live
 handle requires a completed transaction. [Live storage](live-storage.md)
+
+
+### VARCHAR column extension (0.10.0)
+
+On TEXT columns flag bit 2 (value 4) adds a little-endian four-byte unsigned
+bound after the flags. Zero means unbounded VARCHAR, and positive bounds up
+to 2147483647 count Unicode scalar values. Readers validate UTF-8 and bounds
+while decoding rows. Legacy column definitions have this bit clear. Earlier
+readers reject schemas carrying this bit. WAL schema records and compacted
+tables use the same column encoding.
