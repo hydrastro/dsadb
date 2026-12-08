@@ -10,6 +10,12 @@
 #define CRC_OFFSET (DB_PAGE_BYTES - 4)
 #define PAYLOAD_BYTES (CRC_OFFSET - HEADER_BYTES)
 
+enum column_flags {
+    COLUMN_VARCHAR = 4,
+    COLUMN_CHAR = 8,
+    COLUMN_SMALLINT = 16
+};
+
 typedef struct snapshot_stream {
     db_t *db;
     ds_pager_t pager;
@@ -126,16 +132,19 @@ static void write_name(snapshot_stream_t *s, const char *name)
     write_bytes(s, name, n);
 }
 
-static void write_row(snapshot_stream_t *s, const db_value_t *row, size_t width)
+static void write_row(snapshot_stream_t *s, db_table_t *table, const db_value_t *row)
 {
-    size_t i;
+    size_t i, width;
+    db_column_t *columns;
     unsigned char buf[4];
+    columns = (db_column_t *)ds_vec_data(&table->columns);
+    width = ds_vec_size(&table->columns);
     for (i = 0; i < width && s->status == DB_OK; i++) {
         write_byte(s, row[i].type != DB_NULL);
         switch (row[i].type) {
         case DB_INTEGER:
             put32(buf, (unsigned long)row[i].integer);
-            write_bytes(s, buf, 4); break;
+            write_bytes(s, buf, columns[i].smallint ? 2 : 4); break;
         case DB_BOOLEAN: write_byte(s, row[i].integer != 0); break;
         case DB_TEXT:
             write_u32(s, row[i].text.size);
@@ -156,15 +165,17 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots)
         col = (db_column_t *)ds_vec_at(&table->columns, i);
         write_name(s, col->name);
         write_byte(s, col->type);
-        write_byte(s, col->not_null | (col->primary << 1) | (col->varchar_limit ? 4 : 0));
-        if (col->varchar_limit)
-            write_u32(s, col->varchar_limit > 0 ? (size_t)col->varchar_limit : 0);
+        write_byte(s, col->not_null | (col->primary << 1) |
+                   (col->fixed_char ? COLUMN_CHAR : col->char_limit ? COLUMN_VARCHAR : 0) |
+                   (col->smallint ? COLUMN_SMALLINT : 0));
+        if (col->char_limit)
+            write_u32(s, col->char_limit > 0 ? (size_t)col->char_limit : 0);
     }
     write_u32(s, slots ? slots - table->holes : 0);
     for (i = 0; i < slots && s->status == DB_OK; i++) {
         db_value_t *row;
         row = *(db_value_t **)ds_vec_at(&table->rows, i);
-        if (row != NULL) write_row(s, row, width);
+        if (row != NULL) write_row(s, table, row);
     }
 }
 
@@ -306,8 +317,14 @@ static db_value_t *read_values(snapshot_stream_t *s, db_table_t *table)
         row[i].type = col->type;
         switch (col->type) {
         case DB_INTEGER:
-            n = read_u32(s);
-            row[i].integer = n <= DB_INTEGER_MAX ? (long)n : -1L - (long)(U32_MAX_VALUE - n);
+            if (col->smallint) {
+                n = (unsigned long)read_byte(s);
+                n |= (unsigned long)read_byte(s) << 8;
+                row[i].integer = n <= 32767UL ? (long)n : (long)n - 65536L;
+            } else {
+                n = read_u32(s);
+                row[i].integer = n <= DB_INTEGER_MAX ? (long)n : -1L - (long)(U32_MAX_VALUE - n);
+            }
             break;
         case DB_BOOLEAN:
             row[i].integer = read_byte(s);
@@ -315,11 +332,13 @@ static db_value_t *read_values(snapshot_stream_t *s, db_table_t *table)
             break;
         case DB_TEXT:
             read_text(s, &row[i].text);
-            if (s->status == DB_OK && col->varchar_limit) {
+            if (s->status == DB_OK && col->char_limit) {
                 size_t length;
                 if (!db_utf8_length(&row[i].text, &length) ||
-                    (col->varchar_limit > 0 && length > (unsigned long)col->varchar_limit))
+                    (col->char_limit > 0 && length > (unsigned long)col->char_limit) ||
+                    (col->fixed_char && length != (unsigned long)col->char_limit))
                     corrupt(s);
+                row[i].integer = col->fixed_char;
             }
             break;
         case DB_NULL: corrupt(s); break;
@@ -364,14 +383,18 @@ static void read_table(snapshot_stream_t *s)
         read_name(s, names[i]);
         type = read_byte(s); flags = read_byte(s);
         if (s->status != DB_OK) return;
-        cols[i].varchar_limit = 0;
-        if (flags & 4) {
+        cols[i].smallint = (flags & COLUMN_SMALLINT) != 0;
+        if (cols[i].smallint && type != DB_INTEGER) { corrupt(s); return; }
+        flags &= ~COLUMN_SMALLINT;
+        cols[i].char_limit = 0;
+        cols[i].fixed_char = (flags & COLUMN_CHAR) != 0;
+        if (flags & (COLUMN_CHAR | COLUMN_VARCHAR)) {
             unsigned long limit;
-            if (type != DB_TEXT) { corrupt(s); return; }
+            if (type != DB_TEXT || (cols[i].fixed_char && (flags & COLUMN_VARCHAR))) { corrupt(s); return; }
             limit = read_u32(s);
-            if (limit > DB_INTEGER_MAX) { corrupt(s); return; }
-            cols[i].varchar_limit = limit ? (long)limit : -1;
-            flags &= ~4;
+            if (limit > DB_INTEGER_MAX || (cols[i].fixed_char && !limit)) { corrupt(s); return; }
+            cols[i].char_limit = limit ? (long)limit : -1;
+            flags &= ~(COLUMN_CHAR | COLUMN_VARCHAR);
         }
         if (type < DB_INTEGER || type > DB_TEXT || (flags != 0 && flags != 1 && flags != 3) ||
             (flags == 3 && (type != DB_INTEGER || primary))) { corrupt(s); return; }
@@ -426,8 +449,7 @@ static void write_changes(snapshot_stream_t *s)
             write_u32(s, entry->first);
             write_u32(s, entry->count);
             for (j = 0; j < entry->count && s->status == DB_OK; j++)
-                write_row(s, *(db_value_t **)ds_vec_at(&entry->items, j),
-                          ds_vec_size(&table->columns));
+                write_row(s, table, *(db_value_t **)ds_vec_at(&entry->items, j));
         } else {
             db_edit_t *edit;
             write_byte(s, entry->kind == ST_UPDATE ? 3 : 4);
@@ -436,7 +458,7 @@ static void write_changes(snapshot_stream_t *s)
             for (j = 0; j < entry->count && s->status == DB_OK; j++) {
                 edit = (db_edit_t *)ds_vec_at(&entry->items, j);
                 write_u32(s, edit->position);
-                if (entry->kind == ST_UPDATE) write_row(s, edit->after, ds_vec_size(&table->columns));
+                if (entry->kind == ST_UPDATE) write_row(s, table, edit->after);
             }
         }
     }

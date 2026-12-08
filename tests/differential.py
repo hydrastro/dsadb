@@ -337,6 +337,21 @@ def main(path):
             compare("RELEASE s")
             compare("COMMIT" if iteration % 2 else "ROLLBACK")
             compare("SELECT * FROM sample")
+        compare("CREATE TABLE totals(id INTEGER PRIMARY KEY,qty SMALLINT,prev SMALLINT)")
+        for _ in range(60):
+            entries = tuple(v for _ in range(3) for v in (rng.randrange(8), rng.randrange(-8, 12)))
+            compare("INSERT INTO totals(id,qty) VALUES(?,?),(?,?),(?,?) "
+                    "ON CONFLICT(id) DO UPDATE SET qty=totals.qty+excluded.qty,prev=qty "
+                    "WHERE excluded.qty>?", (*entries, -4))
+            compare("SELECT * FROM totals ORDER BY id")
+        for _ in range(100):
+            value = "".join(rng.choices("é🐈bà", k=rng.randrange(16)))
+            start, length = rng.randrange(1, 18), rng.randrange(18)
+            compare("SELECT SUBSTRING(?,?,?)", (value, start, length))
+            needle = rng.choice(("", "🐈", "éé", "x", value[:3]))
+            expected = oracle.execute("SELECT instr(?,?)", (value, needle)).fetchall()
+            assert query("SELECT POSITION(? IN ?)", (needle, value)) == expected
+            compared += 1
         # The same public queries run through forced one-row tapes, intermediate
         # run sizes and memory-only execution. Compare ordered rows byte-for-byte.
         for budget in (0, 1, 200, 4096):

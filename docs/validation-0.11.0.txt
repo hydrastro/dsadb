@@ -1,0 +1,24 @@
+DSADB 0.11.0 on Linux x86_64, strict C89
+DSA commit 89d67ce1417fa0e2f115034e9b329c5fc9841486
+
+make -j5 test test-differential passed.
+86,710 C API assertions, 3,216 SQLite differential comparisons.
+756 temporary sort I/O failures, 6 snapshot publication/process-exit cases,
+114 live storage fault cases and 660 simulated storage crashes.
+187 live CLI invocations including 60 SQLite-checked transactions.
+
+The address/undefined-behavior sanitizer build instrumented DSA and DSADB.
+ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 JOBS=5 ./scripts/sanitize.sh passed.
+LeakSanitizer was disabled. The allocator-failure tests check outstanding
+allocation counts and bytes during teardown.
+
+Coverage includes SQL parameter order across INSERT SELECT and conflict
+handlers, simultaneous assignments, FALSE/NULL conflict skips, key changes,
+savepoint rollback, conditional imports, and SQL/host integer boundaries.
+The storage checks include a hand-encoded CHAR/SMALLINT fixture, malformed
+schemas and Unicode widths, WAL reopen, checkpoint, vacuum and snapshot export.
+0.11.0 loaded a VARCHAR snapshot and live WAL written by a separate build
+of 0.10.0 (d53b629). The 0.10.0 reader rejected both new column flags.
+The stock import example ran with forced disk-backed sorting.
+
+Nix and aarch64 builds were not exercised in this environment.

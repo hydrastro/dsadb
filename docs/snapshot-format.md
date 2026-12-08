@@ -32,7 +32,7 @@ contain 1 through 4,294,967,295 complete pages.
 | Database | Unsigned 32-bit table count, followed by that many tables |
 | Table | Name, one-byte column count, column definitions in declaration order, unsigned 32-bit row count, rows |
 | Name | One-byte length (1–63), followed by exactly those name bytes, with no embedded NUL |
-| Column | Name, one-byte type, one-byte flags, optional VARCHAR bound |
+| Column | Name, one-byte type, one-byte flags, optional character bound |
 | Row | One cell for each declared column, in declaration order |
 | Cell | One-byte presence flag. Zero ends a NULL cell. One introduces the typed value |
 
@@ -87,3 +87,17 @@ to 2147483647 count Unicode scalar values. Readers validate UTF-8 and bounds
 while decoding rows. Legacy column definitions have this bit clear. Earlier
 readers reject schemas carrying this bit. WAL schema records and compacted
 tables use the same column encoding.
+
+
+### Fixed-width character and small integer extensions (0.11.0)
+
+On TEXT, flag value 8 selects CHAR and adds a four-byte unsigned width
+from 1 through 2147483647. Row text includes the padding bytes. Decoding
+checks UTF-8 and requires exactly the declared number of Unicode scalar
+values. Flags 4 and 8 are mutually exclusive.
+
+On INTEGER, flag value 16 selects SMALLINT. Each present value uses two
+little-endian bytes in signed two's-complement representation. The flag can
+be combined with nullability and primary-key flags. Snapshot and WAL replay
+use the same schema and value codecs. Older readers reject these new column
+flags. Tables using earlier declarations keep their original byte layout.

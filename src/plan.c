@@ -8,11 +8,15 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
     db_column_t *column;
     const char *alias;
     int found;
-    if (s->kind == ST_INSERT)
+    if (s->kind == ST_INSERT && !s->binding_upsert)
         return db_fail(s->db, DB_NOT_FOUND, expr->offset, "column unavailable in VALUES");
     table = s->table;
     alias = s->alias;
     start = 0;
+    if (s->binding_upsert && expr->qualifier && !strcmp(expr->qualifier, "excluded")) {
+        alias = "excluded";
+        start = ds_vec_size(&table->columns);
+    }
     found = 0;
     for (source = 0; table; source++) {
         if (!expr->qualifier || strcmp(expr->qualifier, alias) == 0) {
@@ -173,13 +177,10 @@ static db_status_t bind_targets(db_stmt_t *stmt)
         memset(assigned, 0, sizeof(assigned));
         for (a = stmt->upsert; a; a = a->next) {
             for (a->dst = 0; a->dst < width && strcmp(columns[a->dst].name,a->target); a->dst++) {}
-            for (a->src = 0; a->src < width && strcmp(columns[a->src].name,a->source); a->src++) {}
-            if (a->dst == width || a->src == width)
+            if (a->dst == width)
                 return db_fail(stmt->db, DB_NOT_FOUND, 0, "unknown upsert column");
-            if (a->dst == stmt->table->primary || assigned[a->dst])
-                return db_fail(stmt->db, DB_CONSTRAINT, 0, "duplicate or primary-key upsert target");
-            if (columns[a->dst].type != columns[a->src].type)
-                return db_fail(stmt->db, DB_TYPE, 0, "upsert column types differ");
+            if (assigned[a->dst])
+                return db_fail(stmt->db, DB_CONSTRAINT, 0, "duplicate upsert target");
             assigned[a->dst] = 1;
         }
     }
@@ -571,7 +572,18 @@ db_status_t db_compile(db_stmt_t *s)
         status = program_new(s, expr, &program, 0, 0);
         if (status != DB_OK) return status;
     }
-    if (s->kind == ST_UPDATE) {
+    if (s->upsert) {
+        db_upsert_set_t *assignment;
+        s->binding_upsert = 1;
+        for (assignment = s->upsert; assignment; assignment = assignment->next) {
+            status = program_new(s, assignment->expr, &assignment->program, 0, 0);
+            if (status != DB_OK) return status;
+        }
+        status = bind_predicate(s, s->upsert_where, &s->upsert_predicate, 0, 0);
+        s->binding_upsert = 0;
+        if (status != DB_OK) return status;
+    }
+    if (s->kind == ST_UPDATE || s->upsert) {
         status = db_check_assignments(s);
         if (status != DB_OK) return status;
     }

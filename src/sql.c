@@ -281,6 +281,40 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
     };
     db_expr_t *tail;
     size_t i;
+    if (!strcmp(expr->name, "substring") || !strcmp(expr->name, "position")) {
+        expr->op = !strcmp(expr->name, "position") ? OP_POSITION : OP_SUBSTRING;
+        tail = NULL;
+        advance(p);
+        if (expr->op == OP_POSITION) {
+            /* Stop before the IN separator at comparison precedence. */
+            add_arg(expr, &tail, expression(p, 41));
+            expect_keyword(p, "in");
+            add_arg(expr, &tail, expression(p, 0));
+        } else {
+            add_arg(expr, &tail, expression(p, 0));
+            if (p->token == TK_COMMA) {
+                advance(p);
+                add_arg(expr, &tail, expression(p, 0));
+                if (p->token == TK_COMMA) {
+                    advance(p);
+                    add_arg(expr, &tail, expression(p, 0));
+                }
+            } else {
+                if (keyword(p, "for")) {
+                    db_expr_t *first;
+                    first = node(p, OP_LITERAL, p->start);
+                    if (first) { first->value.type = DB_INTEGER; first->value.integer = 1; }
+                    add_arg(expr, &tail, first);
+                } else {
+                    expect_keyword(p, "from");
+                    add_arg(expr, &tail, expression(p, 0));
+                }
+                if (take_keyword(p, "for")) add_arg(expr, &tail, expression(p, 0));
+            }
+        }
+        expect(p, TK_RPAREN);
+        return 1;
+    }
     for (i = 0; i < sizeof(funcs)/sizeof(funcs[0]); i++) {
         if (strcmp(expr->name, funcs[i].name)) continue;
         expr->op = funcs[i].op;
@@ -567,25 +601,30 @@ static void create_table(parser_t *p)
         memset(&column, 0, sizeof(column));
         column.name = identifier(p);
         if (take_keyword(p, "integer") || take_keyword(p, "int")) column.type = DB_INTEGER;
-        else if (take_keyword(p, "text")) column.type = DB_TEXT;
-        else if (keyword(p, "varchar") || keyword(p, "character")) {
-            if (take_keyword(p, "character")) expect_keyword(p, "varying");
-            else advance(p);
+        else if (take_keyword(p, "smallint")) {
+            column.type = DB_INTEGER;
+            column.smallint = 1;
+        } else if (take_keyword(p, "text")) column.type = DB_TEXT;
+        else if (keyword(p, "varchar") || keyword(p, "character") || keyword(p, "char")) {
+            if (!take_keyword(p, "varchar")) {
+                advance(p);
+                column.fixed_char = !take_keyword(p, "varying");
+            }
             column.type = DB_TEXT;
-            column.varchar_limit = -1;
+            column.char_limit = column.fixed_char ? 1 : -1;
             if (p->token == TK_LPAREN) {
                 advance(p);
                 if (p->token != TK_NUMBER || !p->number || p->number > (unsigned long)DB_INTEGER_MAX) {
-                    parse_fail(p, DB_RANGE, "VARCHAR length must be between 1 and 2147483647");
+                    parse_fail(p, DB_RANGE, "character width must be between 1 and 2147483647");
                     return;
                 }
-                column.varchar_limit = (long)p->number;
+                column.char_limit = (long)p->number;
                 advance(p);
                 expect(p, TK_RPAREN);
             }
         }
         else if (take_keyword(p, "boolean")) column.type = DB_BOOLEAN;
-        else parse_fail(p, DB_SYNTAX, "supported types are INTEGER, TEXT, VARCHAR and BOOLEAN");
+        else parse_fail(p, DB_SYNTAX, "supported types are INTEGER, SMALLINT, TEXT, CHAR, VARCHAR and BOOLEAN");
         while (p->status == DB_OK) {
             if (take_keyword(p, "not")) {
                 expect_keyword(p, "null"); column.not_null = 1;
@@ -936,7 +975,8 @@ static void transaction_statement(parser_t *p)
 
 static void conflict_update(parser_t *p)
 {
-    db_upsert_set_t *assign;
+    db_upsert_set_t *assign, **next;
+    next = &p->stmt->upsert;
     expect_keyword(p, "update");
     expect_keyword(p, "set");
     while (p->status == DB_OK) {
@@ -944,14 +984,14 @@ static void conflict_update(parser_t *p)
         if (!assign) { p->status = db_alloc_error(p->stmt->db); return; }
         assign->target = identifier(p);
         expect(p, TK_EQ);
-        expect_keyword(p, "excluded");
-        expect(p, TK_DOT);
-        assign->source = identifier(p);
-        assign->next = p->stmt->upsert;
-        p->stmt->upsert = assign;
+        assign->expr = expression(p, 0);
+        *next = assign;
+        next = &assign->next;
         if (p->token != TK_COMMA) break;
         advance(p);
     }
+    if (p->status == DB_OK && take_keyword(p, "where"))
+        p->stmt->upsert_where = expression(p, 0);
 }
 
 db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)

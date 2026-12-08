@@ -30,6 +30,7 @@ static db_status_t io_error(db_stmt_t *s)
  * duplicate records without seeking back to patch a run length. An actual
  * EOF inside a run always signals an I/O error. */
 #define RUN_END 255
+#define FIXED_CHAR_TAG 4
 
 static db_status_t new_tape(db_stmt_t *s, FILE **out)
 {
@@ -105,7 +106,9 @@ static int write_row(db_stmt_t *s, FILE *f, const db_value_t *row, size_t width)
 {
     size_t i;
     for (i = 0; i < width; i++) {
-        if (fputc((int)row[i].type, f) == EOF) return 0;
+        int tag;
+        tag = row[i].type == DB_TEXT && row[i].integer ? FIXED_CHAR_TAG : (int)row[i].type;
+        if (fputc(tag, f) == EOF) return 0;
         if (row[i].type == DB_TEXT) {
             if (fwrite(&row[i].text.size, sizeof(size_t), 1, f) != 1) return 0;
             if (s->borrowed_sort) {
@@ -129,8 +132,12 @@ static db_status_t read_row(db_stmt_t *s, FILE *f, db_value_t *row, text_block_t
     if (type == RUN_END) return DB_DONE;
     for (i = 0; i < s->result_width; i++) {
         if (i) type = fgetc(f);
-        if (type < DB_NULL || type > DB_TEXT) return io_error(s);
         db_value_clear(&row[i]);
+        if (type == FIXED_CHAR_TAG) {
+            type = DB_TEXT;
+            row[i].integer = 1;
+        }
+        if (type < DB_NULL || type > DB_TEXT) return io_error(s);
         row[i].type = (db_type_t)type;
         if (type == DB_TEXT) {
             if (fread(&n, sizeof(n), 1, f) != 1 || n > DB_NONE - sizeof(*block))

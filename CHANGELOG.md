@@ -1,3 +1,15 @@
+# 0.11.0 — typed columns and conditional upserts
+
+- Add CHAR(n) and CHARACTER(n) with UTF-8 validation, space padding and
+  consistent comparison keys for joins, ordering, DISTINCT and grouping.
+- Add signed 16-bit SMALLINT columns and primary keys with compact
+  snapshot/WAL encoding and assignment range checks.
+- Add Unicode SUBSTRING and POSITION. POSITION calls DSA's two-way search.
+- Extend ON CONFLICT DO UPDATE with simultaneous scalar assignments, access
+  to both row versions, an optional WHERE and indexed primary-key changes.
+- Bind INSERT SELECT and conflict parameters in SQL order. Verify statement
+  rollback, reopen, compatibility and corruption rejection.
+
 # 0.10.0 — VARCHAR and import upserts
 
 - Persist optional VARCHAR character limits in the catalog, snapshots and WAL.

@@ -545,6 +545,47 @@ static void test_snapshot_format(const char *path)
     CHECK(db_open_snapshot(NULL, path, &db) == DB_CORRUPT && db == NULL);
 }
 
+static void test_typed_snapshot(const char *path)
+{
+    static const unsigned char payload[] = {
+        1,0,0,0, 1,'t', 2, 1,'k',1,19, 1,'c',3,8, 2,0,0,0,
+        1,0,0,0, 1,0,128, 1,3,0,0,0,195,169,32
+    };
+    static const struct { size_t offset; unsigned char value; } invalid[] = {
+        {10,11}, /* CHAR flag on integer key. */
+        {14,12}, /* Conflicting VARCHAR and CHAR flags. */
+        {14,24}, /* SMALLINT flag on text. */
+        {15,0},  /* Zero fixed width. */
+        {15,3},  /* Stored character count below the declared width. */
+        {15,1},  /* Stored character count above the declared width. */
+        {32,255} /* Invalid UTF-8. */
+    };
+    unsigned char page[4096], copy[4096];
+    db_t *db;
+    size_t i;
+    FILE *f;
+    memset(page, 0, sizeof(page));
+    memcpy(page, "DSDB", 4);
+    page[4] = 1; page[12] = (unsigned char)sizeof(payload);
+    memcpy(page + 16, payload, sizeof(payload));
+    seal_page(page); write_image(path, page, sizeof(page));
+    CHECK(db_open_snapshot(NULL, path, &db)==DB_OK);
+    diagnostic_db = db;
+    scalar(db, "SELECT OCTET_LENGTH(c) FROM t WHERE k=-32768", DB_INTEGER, 3);
+    CHECK(db_save_snapshot(db, path)==DB_OK);
+    close_db(db);
+    f = fopen(path, "rb"); CHECK(f != NULL);
+    CHECK(fread(copy, 1, sizeof(copy), f)==sizeof(copy));
+    CHECK(!memcmp(page, copy, sizeof(page)) && fgetc(f)==EOF);
+    CHECK(fclose(f)==0);
+    for (i=0; i<sizeof(invalid)/sizeof(invalid[0]); i++) {
+        memcpy(copy, page, sizeof(copy));
+        copy[16 + invalid[i].offset] = invalid[i].value;
+        seal_page(copy); write_image(path, copy, sizeof(copy));
+        CHECK(db_open_snapshot(NULL, path, &db)==DB_CORRUPT && db==NULL);
+    }
+}
+
 static void test_snapshot_roundtrip(const char *path)
 {
     static char text[18327];
@@ -669,6 +710,7 @@ static void test_snapshots(void)
     sprintf(path, "%s/snapshot", dir);
     CHECK(db_open_snapshot(NULL, path, &db) == DB_NOT_FOUND && db == NULL);
     test_snapshot_format(path);
+    test_typed_snapshot(path);
     test_snapshot_roundtrip(path);
     test_snapshot_page_boundaries(path);
     test_snapshot_allocations(path);
@@ -772,7 +814,7 @@ static void test_write_allocation_failures(void)
                             phase == 1 ? "DELETE FROM t" : phase == 2 ? "SAVEPOINT point" :
                             phase == 3 ? "INSERT INTO t SELECT id+2,TRIM(s) FROM t ORDER BY id ON CONFLICT DO NOTHING" :
                             "INSERT INTO t VALUES (1,'changed'),(4,'new'),(4,'again'),(5,'last') "
-                            "ON CONFLICT(id) DO UPDATE SET s=excluded.s");
+                            "ON CONFLICT(id) DO UPDATE SET id=id+10,s=TRIM(excluded.s) WHERE id<10");
             fault.calls = 0; fault.fail_at = nth;
             status = db_execute(s); fault.fail_at = 0;
             CHECK(status == DB_OK || status == DB_NOMEM);
@@ -1537,7 +1579,129 @@ static void test_varchar_upsert(void)
     CHECK(row_count(db,"SELECT * FROM t WHERE id=3")==0);
     execute(db,"COMMIT");
     CHECK(row_count(db,"SELECT * FROM t WHERE id=9")==1);
-    expect_error(db,"INSERT INTO t(id) VALUES(1) ON CONFLICT DO UPDATE SET id=excluded.id",DB_CONSTRAINT);
+    CHECK(execute(db,"INSERT INTO t(id) VALUES(1) ON CONFLICT DO UPDATE SET id=excluded.id")==1);
+    close_db(db);
+}
+
+static void test_computed_upsert(void)
+{
+    db_t *db;
+    db_stmt_t *s;
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, n INT, m INT)");
+    execute(db, "INSERT INTO t VALUES (1,3,7),(2,9,8)");
+    CHECK(execute(db, "INSERT INTO t VALUES(1,2,0),(2,3,0),(1,4,0) "
+                      "ON CONFLICT(id) DO UPDATE SET n=t.n+excluded.n, m=n WHERE m<8")==2);
+    scalar(db, "SELECT n*10+m FROM t WHERE id=1", DB_INTEGER, 95);
+    CHECK(execute(db, "INSERT INTO t(id) VALUES(1) ON CONFLICT DO UPDATE SET n=1/0 WHERE NULL")==0);
+    CHECK(execute(db, "INSERT INTO t(id) VALUES(3) ON CONFLICT DO UPDATE SET n=1/0")==1);
+    execute(db, "BEGIN");
+    execute(db, "SAVEPOINT a");
+    execute(db, "INSERT INTO t VALUES(1,20,0),(1,30,0) ON CONFLICT DO UPDATE SET id=excluded.n");
+    scalar(db, "SELECT n FROM t WHERE id=20", DB_INTEGER, 9);
+    scalar(db, "SELECT n FROM t WHERE id=1", DB_INTEGER, 30);
+    expect_error(db, "INSERT INTO t(id) VALUES(4),(20) ON CONFLICT DO UPDATE SET id=2", DB_CONSTRAINT);
+    CHECK(row_count(db, "SELECT * FROM t WHERE id=4")==0);
+    scalar(db, "SELECT n FROM t WHERE id=20", DB_INTEGER, 9);
+    execute(db, "ROLLBACK TO a");
+    scalar(db, "SELECT n FROM t WHERE id=1", DB_INTEGER, 9);
+    CHECK(row_count(db, "SELECT * FROM t WHERE id=20")==0);
+    execute(db, "COMMIT");
+    s = prepare(db, "INSERT INTO t(id,n) SELECT ?,? ON CONFLICT DO UPDATE SET n=excluded.n+? WHERE ?");
+    CHECK(db_parameter_count(s)==4);
+    CHECK(db_bind_integer(s,1,1)==DB_OK && db_bind_integer(s,2,10)==DB_OK);
+    CHECK(db_bind_integer(s,3,2)==DB_OK && db_bind_boolean(s,4,1)==DB_OK);
+    CHECK(db_execute(s)==DB_OK && db_changes(s)==1);
+    scalar(db, "SELECT n FROM t WHERE id=1", DB_INTEGER, 12);
+    CHECK(db_bind_null(s,4)==DB_OK && db_execute(s)==DB_OK && db_changes(s)==0);
+    CHECK(db_bind_integer(s,4,1)==DB_OK && db_execute(s)==DB_TYPE);
+    CHECK(db_clear_bindings(s)==DB_OK && db_execute(s)==DB_STATE);
+    CHECK(db_bind_integer(s,3,4)==DB_OK && db_bind_boolean(s,4,1)==DB_OK && db_execute(s)==DB_STATE);
+    CHECK(db_bind_integer(s,5,0)==DB_RANGE);
+    db_finalize(s);
+    expect_error(db, "INSERT INTO t(id) VALUES(t.id) ON CONFLICT DO UPDATE SET n=2", DB_NOT_FOUND);
+    expect_error(db, "INSERT INTO t(id) VALUES(1) ON CONFLICT DO UPDATE SET n=wrong.n", DB_NOT_FOUND);
+    expect_error(db, "INSERT INTO t(id) VALUES(1) ON CONFLICT DO UPDATE SET n=1,n=2", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO t(id) VALUES(1) ON CONFLICT DO UPDATE SET n=SUM(n)", DB_TYPE);
+    expect_error(db, "INSERT INTO t(id) VALUES(1) ON CONFLICT DO UPDATE SET n='x'", DB_TYPE);
+    expect_error(db, "INSERT INTO t(id) VALUES(1) ON CONFLICT DO UPDATE SET n=1 WHERE 1", DB_TYPE);
+    close_db(db);
+}
+
+static void test_fixed_char(void)
+{
+    db_t *db;
+    db_stmt_t *s;
+    int pass;
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, c CHAR(3), d CHARACTER, v CHAR VARYING(3))");
+    execute(db, "INSERT INTO t VALUES (1,'a','a','a'),(2,'a    ','b','a '),(3,'b','b','b')");
+    scalar(db, "SELECT CHAR_LENGTH(d) FROM t WHERE id=1", DB_INTEGER, 1);
+    scalar(db, "SELECT CHAR_LENGTH(c) FROM t WHERE id=1", DB_INTEGER, 3);
+    scalar(db, "SELECT OCTET_LENGTH(c) FROM t WHERE id=2", DB_INTEGER, 3);
+    scalar(db, "SELECT c=v FROM t WHERE id=2", DB_BOOLEAN, 0);
+    scalar(db, "SELECT c=d FROM t WHERE id=1", DB_BOOLEAN, 1);
+    scalar(db, "SELECT c LIKE 'a__' FROM t WHERE id=1", DB_BOOLEAN, 1);
+    expect_error(db, "UPDATE t SET c='abcd' WHERE id=1", DB_CONSTRAINT);
+    expect_error(db, "UPDATE t SET v='a   ' WHERE id=1", DB_CONSTRAINT);
+    expect_error(db, "CREATE TABLE bad(c CHAR(0))", DB_RANGE);
+    for (pass=0; pass<2; pass++) {
+        db_set_sort_memory(db, (size_t)pass);
+        CHECK(row_count(db, "SELECT a.id,b.id FROM t a JOIN t b ON a.c=b.v")==3);
+        scalar(db, "SELECT COUNT(DISTINCT c) FROM t", DB_INTEGER, 2);
+        CHECK(row_count(db, "SELECT DISTINCT CASE WHEN id=1 THEN v ELSE c END AS k "
+                            "FROM t ORDER BY k")==2);
+        CHECK(row_count(db, "SELECT DISTINCT c FROM t ORDER BY c")==2);
+        scalar(db, "SELECT COUNT(*) FROM t GROUP BY c HAVING c='a'", DB_INTEGER, 2);
+    }
+    s = prepare(db, "INSERT INTO t(id,c) VALUES(4,?)");
+    CHECK(db_bind_text(s,1,"a\0",2)==DB_OK && db_execute(s)==DB_OK);
+    scalar(db, "SELECT OCTET_LENGTH(c) FROM t WHERE id=4", DB_INTEGER, 3);
+    CHECK(db_bind_text(s,1,"\377",1)==DB_OK && db_execute(s)==DB_TYPE);
+    db_finalize(s);
+    close_db(db);
+}
+
+static void test_smallint_and_text_functions(void)
+{
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE numbers(n SMALLINT PRIMARY KEY, q SMALLINT)");
+    execute(db, "INSERT INTO numbers VALUES(-32768,32767),(32767,-32768),(0,NULL)");
+    scalar(db, "SELECT q+1 FROM numbers WHERE n=-32768", DB_INTEGER, 32768);
+    expect_error(db, "UPDATE numbers SET q=q+1 WHERE n=-32768", DB_RANGE);
+    expect_error(db, "INSERT INTO numbers(n) SELECT -32769", DB_RANGE);
+    expect_error(db, "INSERT INTO numbers(n) VALUES(1),(0) ON CONFLICT DO UPDATE SET n=40000", DB_RANGE);
+    CHECK(row_count(db, "SELECT * FROM numbers WHERE n=1")==0);
+    execute(db, "INSERT INTO numbers(n) VALUES(0) ON CONFLICT DO UPDATE SET n=n-1");
+    scalar(db, "SELECT q FROM numbers WHERE n=-1", DB_NULL, 0);
+    scalar(db, "SELECT SUBSTRING('abc' FROM 0 FOR 2)='a'", DB_BOOLEAN, 1);
+    scalar(db, "SELECT SUBSTRING('abc' FROM -2147483648 FOR 2147483647)=''", DB_BOOLEAN, 1);
+    scalar(db, "SELECT SUBSTRING('abc' FOR 2)='ab'", DB_BOOLEAN, 1);
+    scalar(db, "SELECT SUBSTRING('abc' FROM 2147483647)=''", DB_BOOLEAN, 1);
+    scalar(db, "SELECT SUBSTRING('abc' FROM NULL)", DB_NULL, 0);
+    scalar(db, "SELECT SUBSTRING('abc',2,2)='bc'", DB_BOOLEAN, 1);
+    expect_error(db, "SELECT SUBSTRING('abc',1,-1)", DB_RANGE);
+    expect_error(db, "SELECT SUBSTRING(3 FROM 1)", DB_TYPE);
+    expect_error(db, "SELECT SUBSTRING('abc' FROM FALSE)", DB_TYPE);
+    expect_error(db, "SELECT POSITION(1 IN 'xyz')", DB_TYPE);
+    scalar(db, "SELECT POSITION('' IN '')", DB_INTEGER, 1);
+    scalar(db, "SELECT POSITION('z' IN 'abc')", DB_INTEGER, 0);
+    scalar(db, "SELECT POSITION(NULL IN 'abc')", DB_NULL, 0);
+    s = prepare(db, "SELECT SUBSTRING(? FROM 2 FOR 2),POSITION(? IN ?)");
+    CHECK(db_bind_text(s,1,"a\0\303\251z",5)==DB_OK);
+    CHECK(db_bind_text(s,2,"\0z",2)==DB_OK && db_bind_text(s,3,"\303\251\0z",4)==DB_OK);
+    CHECK(db_execute(s)==DB_OK && db_next(s,&b)==DB_ROW);
+    CHECK(b->columns[0].texts[0].size==3 && !memcmp(b->columns[0].texts[0].data,"\0\303\251",3));
+    CHECK(b->columns[1].integers[0]==2);
+    db_reset(s);
+    CHECK(db_bind_text(s,1,"a\377",2)==DB_OK && db_execute(s)==DB_OK && db_next(s,&b)==DB_TYPE);
+    db_reset(s);
+    CHECK(db_bind_text(s,1,"",0)==DB_OK && db_bind_text(s,2,"\377",1)==DB_OK);
+    CHECK(db_execute(s)==DB_OK && db_next(s,&b)==DB_TYPE);
+    db_finalize(s);
     close_db(db);
 }
 
@@ -1563,6 +1727,9 @@ int main(void)
     test_sort_groups();
     test_sql_extensions();
     test_varchar_upsert();
+    test_computed_upsert();
+    test_fixed_char();
+    test_smallint_and_text_functions();
     printf("C API checks passed: %lu\n", checks);
     return EXIT_SUCCESS;
 }

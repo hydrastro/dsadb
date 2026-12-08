@@ -1,25 +1,31 @@
-# Continuing from 0.10.0
+# Continuing from 0.11.0
 
-This checkpoint descends from 0.9.0 at 057ee58. The engine and public
-API remain strict C89. The lock file still pins hydrastro/dsa at
-89d67ce1417fa0e2f115034e9b329c5fc9841486.
+This release descends from 0.10.0 at d53b629. It targets strict C89 and
+pins hydrastro/dsa at 89d67ce1417fa0e2f115034e9b329c5fc9841486.
+POSITION uses ds_mem_find from that revision. CHAR comparison and hashing
+share a single key-length function. Private sort records carry fixed-width
+character semantics through disk-backed sorting and grouping.
 
-## Immediate roadmap
+## Next implementation steps
 
-1. Extend import upserts with computed assignments and an optional WHERE
-   predicate, with tests for both existing and incoming values.
-2. Add CHAR(n) padding and comparison rules, followed by BIGINT and exact
-   DECIMAL with versioned storage and checked arithmetic.
+1. Introduce a portable signed 64-bit value and C API for BIGINT. Cover the
+   endpoints, literal parsing, checked operations, comparisons, sorting and
+   both storage codecs before enabling BIGINT columns in DDL.
+2. Build exact DECIMAL(p,s) with explicit precision, scale, rounding and
+   overflow rules. Add boundary and cross-version storage fixtures.
 3. Spill aggregate-local DISTINCT sets and stream unordered completed groups.
-4. Introduce stable row identifiers, DSA page-backed scans and secondary
-   indexes before snapshot isolation and concurrent writers.
+4. Introduce stable row identifiers, DSA page-backed scans and persisted
+   secondary indexes. Build transaction visibility and concurrent writers
+   on that storage layer.
 
 ## Reproduce on NixOS
 
     nix flake check --no-write-lock-file -L
-    nix run . -- --sort-memory 1 --sort-stats < examples/group-spill.sql
-    nix run . -- < examples/reconcile.sql
+    nix run . -- < examples/stock-import.sql
+    nix run . -- --sort-memory 1 < examples/stock-import.sql
     nix develop -c make test test-differential
+
+See [0.11.0 validation](validation-0.11.0.txt) for executed checks.
 
 ## SQL and execution in 0.9.0
 

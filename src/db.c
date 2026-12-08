@@ -207,8 +207,8 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
 
 size_t db_parameter_count(const db_stmt_t *stmt)
 {
-    if (stmt && stmt->insert_source) stmt = stmt->insert_source;
-    return stmt ? ds_vec_size(&stmt->parameters) : 0;
+    if (!stmt) return 0;
+    return ds_vec_size(&stmt->parameters) + db_parameter_count(stmt->insert_source);
 }
 size_t db_column_count(const db_stmt_t *stmt)
 {
@@ -233,7 +233,12 @@ static db_status_t bind_value(db_stmt_t *stmt, size_t index, const db_value_t *v
     if (stmt == NULL) return DB_ERROR;
     db_clear_error(stmt->db);
     if (stmt->state == ST_RUNNING) return db_fail(stmt->db, DB_BUSY, 0, "reset the cursor before binding");
-    if (stmt->insert_source) stmt = stmt->insert_source;
+    if (stmt->insert_source) {
+        size_t source_count;
+        source_count = db_parameter_count(stmt->insert_source);
+        if (index <= source_count) return bind_value(stmt->insert_source, index, value);
+        index -= source_count;
+    }
     if (index == 0 || index > ds_vec_size(&stmt->parameters))
         return db_fail(stmt->db, DB_RANGE, 0, "parameter index out of range");
     copy = *value;
@@ -284,7 +289,11 @@ db_status_t db_clear_bindings(db_stmt_t *stmt)
     db_parameter_t *parameter;
     if (stmt == NULL) return DB_ERROR;
     if (stmt->state == ST_RUNNING) return db_fail(stmt->db, DB_BUSY, 0, "reset the cursor before binding");
-    if (stmt->insert_source) stmt = stmt->insert_source;
+    if (stmt->insert_source) {
+        db_status_t status;
+        status = db_clear_bindings(stmt->insert_source);
+        if (status != DB_OK) return status;
+    }
     for (i = 0; i < ds_vec_size(&stmt->parameters); i++) {
         parameter = (db_parameter_t *)ds_vec_at(&stmt->parameters, i);
         db_value_release(stmt->db, &parameter->value); parameter->bound = 0;
@@ -723,7 +732,7 @@ db_status_t db_execute(db_stmt_t *stmt)
         status = db_check_program(stmt, program, !stmt->explain_only);
         if (status != DB_OK) goto failed;
     }
-    if (stmt->kind == ST_UPDATE) {
+    if (stmt->kind == ST_UPDATE || stmt->upsert) {
         status = db_check_assignments(stmt);
         if (status != DB_OK) goto failed;
     }

@@ -126,6 +126,26 @@ with tempfile.TemporaryDirectory() as tmp:
     run("--database", chars, "--save", char_snap, "-e", "VACUUM")
     for args in (("--database", chars), ("--load", char_snap)):
         assert b"CONSTRAINT" in run(*args, "-e", "UPDATE t SET v='xy'", expected=1).stderr
+    typed, saved = root / "typed", root / "typed.snap"
+    run("--database", typed, "-e", "CREATE TABLE t(id SMALLINT PRIMARY KEY,c CHAR(3),v VARCHAR(4));"
+        "INSERT INTO t VALUES(-32768,'🐈','x'),(32767,'é','é');"
+        "INSERT INTO t VALUES(-32768,'ab','🐈'),(-32768,'zz','s') "
+        "ON CONFLICT DO UPDATE SET id=id+1,c=excluded.v WHERE c='🐈'")
+    expected = "-32768\tzz \t2\n-32767\t🐈  \t0\n32767\té  \t0\n".encode()
+    verify = "SELECT id,c,POSITION('z ' IN c) FROM t ORDER BY id"
+    assert run("--database", typed, "-e", verify).stdout.endswith(expected)
+    # A predicate skip emits no log bytes and leaves the stored key in place.
+    wal = typed / "dsadb.wal"
+    before = wal.read_bytes()
+    run("--database", typed, "-e", "INSERT INTO t(id) VALUES(32767) "
+        "ON CONFLICT DO UPDATE SET id=1/0 WHERE FALSE")
+    assert wal.read_bytes() == before
+    for maintenance in ("CHECKPOINT", "VACUUM"):
+        run("--database", typed, "--save", saved, "-e", maintenance)
+        for args in (("--database", typed), ("--load", saved)):
+            assert run(*args, "-e", verify).stdout.endswith(expected)
+            assert b"RANGE" in run(*args, "-e", "INSERT INTO t(id) VALUES(32768)", expected=1).stderr
+            assert b"CONSTRAINT" in run(*args, "-e", "UPDATE t SET c='four'", expected=1).stderr
     # Missing or damaged established members fail closed.
     (copy / "dsadb.wal").unlink()
     assert b"CORRUPT" in run("--database", copy, expected=1).stderr

@@ -146,19 +146,31 @@ overflow:
     return db_fail(db, DB_RANGE, offset, "INTEGER overflow");
 }
 
+/* Strip the fixed-width operand's U+0020 padding for both ordering and hashing. */
+size_t db_text_key_size(const db_value_t *cell)
+{
+    size_t n;
+    n = cell->text.size;
+    if (cell->integer)
+        while (n && cell->text.data[n-1] == ' ') n--;
+    return n;
+}
+
 /* Bound operands have a common type. NULL sorts below all non-NULL values. */
 int db_compare_values(const db_value_t *a, const db_value_t *b)
 {
-    size_t length;
+    size_t length, left, right;
     int cmp;
     if (a->type == DB_NULL || b->type == DB_NULL)
         return (a->type != DB_NULL) - (b->type != DB_NULL);
     if (a->type != DB_TEXT)
         return (a->integer > b->integer) - (a->integer < b->integer);
-    length = a->text.size < b->text.size ? a->text.size : b->text.size;
+    left = db_text_key_size(a);
+    right = db_text_key_size(b);
+    length = left < right ? left : right;
     cmp = length ? memcmp(a->text.data, b->text.data, length) : 0;
     if (cmp != 0) return (cmp > 0) - (cmp < 0);
-    return (a->text.size > b->text.size) - (a->text.size < b->text.size);
+    return (left > right) - (left < right);
 }
 
 db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,

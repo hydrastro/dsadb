@@ -21,14 +21,16 @@
 
 typedef struct db_value {
     db_type_t type;
-    long integer;
+    long integer;   /* For DB_TEXT, nonzero marks a fixed-width CHAR value. */
     db_text_t text;
 } db_value_t;
 
 typedef struct db_column {
     char *name;
     db_type_t type;
-    long varchar_limit; /* 0: binary TEXT, -1: unbounded VARCHAR, >0: code points. */
+    long char_limit; /* 0: binary TEXT, -1: unbounded VARCHAR, >0: code points. */
+    int fixed_char;
+    int smallint;
     int not_null;
     int primary;
 } db_column_t;
@@ -58,7 +60,7 @@ typedef enum db_op {
     /* Variable-arity expressions store their operand count in index. */
     OP_ABS, OP_SIGN, OP_MOD, OP_OCTETS, OP_CHARS, OP_TRIM, OP_LTRIM, OP_RTRIM,
     OP_NULLIF, OP_GREATEST, OP_LEAST, OP_COALESCE, OP_CASE, OP_SIMPLE_CASE,
-    OP_IN, OP_BETWEEN, OP_LIKE
+    OP_IN, OP_BETWEEN, OP_LIKE, OP_SUBSTRING, OP_POSITION
 } db_op_t;
 
 typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_EVERY, AGG_BOOL_OR } db_aggregate_kind_t;
@@ -147,8 +149,10 @@ typedef struct db_parameter {
 } db_parameter_t;
 
 typedef struct db_upsert_set {
-    char *target, *source;
-    size_t dst, src;
+    char *target;
+    size_t dst;
+    db_expr_t *expr;
+    db_program_t *program;
     struct db_upsert_set *next;
 } db_upsert_set_t;
 
@@ -257,7 +261,10 @@ struct db_stmt {
     int star, if_not_exists, default_values, skip_conflict;
     char *conflict_column;
     db_upsert_set_t *upsert;
-    db_stmt_t *insert_source;     /* SELECT owns all parameters of INSERT SELECT. */
+    db_expr_t *upsert_where;
+    db_program_t *upsert_predicate;
+    int binding_upsert;
+    db_stmt_t *insert_source;     /* Source parameters precede conflict parameters. */
     int explain_only;
     int read_guard;
     int cancelled;
@@ -307,6 +314,7 @@ db_status_t db_eval(db_stmt_t *stmt, const db_program_t *program,
                      const db_value_t *row, db_value_t *out);
 db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
                       const db_value_t *b, size_t offset, db_value_t *out);
+size_t db_text_key_size(const db_value_t *cell);
 int db_utf8_length(const db_text_t *text, size_t *count);
 db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
                            const db_value_t *args, int *out);

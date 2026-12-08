@@ -1,25 +1,57 @@
-# DSA DB 0.10.0
+# DSA DB 0.11.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
-Version 0.10.0 adds UTF-8 VARCHAR columns and atomic primary-key updates
-for repeated imports. Run the example with
-`nix run . -- < examples/varchar-upsert.sql`.
+Version 0.11.0 adds fixed-width character columns, compact signed integers,
+Unicode substring and search, and conditional upserts. Run the stock import
+with `nix run . -- < examples/stock-import.sql`.
 
-`VARCHAR(n)` and `CHARACTER VARYING(n)` accept up to n Unicode scalar
-values (1 through 2147483647). Omitting the bound allows any valid UTF-8
-string within the database resource limits. Overlength writes fail without
-truncation. Embedded NUL counts as one character. CHAR_LENGTH and
-CHARACTER_LENGTH count code points, while OCTET_LENGTH counts bytes.
-The C API exposes these columns through DB_TEXT. Existing binary TEXT and
-bytewise LIKE retain their previous semantics.
+### Character and numeric columns
 
-`ON CONFLICT [(pk)] DO UPDATE SET dest=excluded.src [, ...]` copies selected
-incoming columns into the matching row. Assignments may target non-key
-columns with compatible types. Input order resolves repeated keys within a
-batch. If any row fails, the whole statement rolls back.
+| Declaration | Assignment and retrieval |
+| --- | --- |
+| `TEXT` | Counted bytes, including NUL. |
+| `VARCHAR(n)`, `CHARACTER VARYING(n)`, `CHAR VARYING(n)` | Valid UTF-8 with up to n Unicode scalar values. Omit the bound for unbounded VARCHAR. Excess characters cause a constraint error. |
+| `CHAR(n)`, `CHARACTER(n)` | Exactly n Unicode scalar values. Short values acquire trailing ASCII spaces. Excess characters must all be ASCII spaces to fit. The default width is one. |
+| `SMALLINT` | Signed integers from −32768 to 32767, stored in two bytes in snapshots and WAL. Arithmetic uses the engine's checked 32-bit INTEGER operations. |
 
-0.10.0 reads older databases. A database or snapshot with VARCHAR schema
-requires 0.10.0 or later. See docs/snapshot-format.md for the encoding.
+Character widths range from 1 through 2147483647, subject to the connection's
+memory budget. Text columns all use the public `DB_TEXT` vector type.
+`CHAR_LENGTH` counts Unicode scalar values, including embedded NUL and CHAR
+padding. `OCTET_LENGTH` counts bytes. Comparisons, grouping, DISTINCT and
+hash joins ignore trailing ASCII spaces in each CHAR operand. Literal,
+VARCHAR and TEXT operands retain their trailing spaces. Thus a CHAR(3) value
+containing `'A  '` compares equal to the literal `'A'`. Selecting a CHAR
+column returns its padded value. The C API exposes SMALLINT through
+`DB_INTEGER`, including for primary keys and parameter binding.
+
+`SUBSTRING(text FROM start FOR count)` uses one-based character positions.
+Omit FOR to take the suffix or omit FROM to take the prefix. Positions before
+one consume part of the requested count. A negative count reports DB_RANGE.
+The comma form `SUBSTRING(text,start[,count])` uses the same rules.
+`POSITION(needle IN text)` returns the one-based character position of the
+first occurrence, zero for a miss and one for the empty needle. Both
+functions validate UTF-8 and propagate NULL.
+
+### Import upserts
+
+```sql
+INSERT INTO stock(id, quantity, revision) VALUES (7, 3, 12)
+ON CONFLICT(id) DO UPDATE
+SET quantity = stock.quantity + excluded.quantity, revision = excluded.revision
+WHERE excluded.revision > stock.revision;
+```
+
+Unqualified and target-qualified names read the stored row. `excluded`
+reads the proposed row. Each assignment sees the same pair of rows, and
+the predicate runs before assignments. FALSE and NULL skip the conflict
+and contribute zero to the change count. Primary-key assignments update
+the index and enforce uniqueness. A later input row sees the results of
+earlier inputs. An error rolls back the full statement. With INSERT SELECT,
+source placeholders precede conflict placeholders in the C binding API.
+
+Version 0.11.0 reads earlier snapshots and WAL. Opening schemas with CHAR
+or SMALLINT requires 0.11.0 or later. VARCHAR requires 0.10.0 or later.
+[Storage format](docs/snapshot-format.md)
 
 ## Build on NixOS
 
@@ -42,7 +74,7 @@ make bench
 
 The flake builds the engine, static and shared libraries, and CLI. The lock
 file pins nixpkgs and DSA. The build targets x86_64-linux and aarch64-linux.
-See [0.10.0 validation](docs/validation-0.10.0.txt) for the platforms and tests run.
+See [0.11.0 validation](docs/validation-0.11.0.txt) for the platforms and tests run.
 
 Try the joins and aggregation example in a fresh in-memory session.
 
@@ -164,8 +196,8 @@ validated target. No C11 atomics, compiler TLS, variable-length arrays, or
 
 | Area | Implemented subset |
 | --- | --- |
-| Schema | `CREATE TABLE`, up to 64 columns, `INTEGER`/`INT`, `TEXT`, `BOOLEAN`, `NOT NULL`, one integer `PRIMARY KEY` declared inline or as a table constraint, `IF NOT EXISTS` |
-| Writes | `INSERT INTO table [(col, ...)] VALUES (...)`, multiple rows, `INSERT … SELECT`, `DEFAULT VALUES`, `ON CONFLICT [(pk)] DO NOTHING`, anonymous `?` bindings |
+| Schema | `CREATE TABLE`, up to 64 columns, `INTEGER`/`INT`, `SMALLINT`, `TEXT`, `VARCHAR`, `CHAR`, `BOOLEAN`, `NOT NULL`, one integer `PRIMARY KEY` declared inline or as a table constraint, `IF NOT EXISTS` |
+| Writes | `INSERT INTO table [(col, ...)] VALUES (...)`, multiple rows, `INSERT … SELECT`, `DEFAULT VALUES`, `ON CONFLICT` with `DO NOTHING` or `DO UPDATE SET … [WHERE …]`, anonymous `?` bindings |
 | Mutations | `UPDATE table SET col=expr [, ...] [WHERE predicate]`, `DELETE FROM table [WHERE predicate]` |
 | Transactions | `START TRANSACTION`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` |
 | Live storage | Durable autocommit, explicit grouped commit, DSA WAL recovery, automatic and explicit `CHECKPOINT` |
@@ -176,7 +208,7 @@ validated target. No C11 atomics, compiler TLS, variable-length arrays, or
 | Expressions | Parentheses, unary `+`/`-`, `+ - * /`, `= <> != < <= > >=`, `AND OR NOT`, `IS [NOT] NULL` |
 | Predicates | `[NOT] BETWEEN`, `[NOT] IN` with a nonempty expression list, `[NOT] LIKE` with optional `ESCAPE` |
 | Conditional expressions | Searched and simple `CASE`, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST` |
-| Scalar functions | `ABS`, `SIGN`, `MOD`, remainder operator `%`, `TRIM`, `LTRIM`, `RTRIM`, `OCTET_LENGTH` |
+| Scalar functions | `ABS`, `SIGN`, `MOD`, remainder operator `%`, `TRIM`, `LTRIM`, `RTRIM`, `OCTET_LENGTH`, `CHAR_LENGTH`/`CHARACTER_LENGTH`, `SUBSTRING`, `POSITION` |
 | Literals | Integers, `TRUE`, `FALSE`, `NULL`, single-quoted text with doubled quotes |
 | Names | ASCII unquoted identifiers folded to lowercase; double-quoted identifiers preserved; 1–63 bytes |
 | Plans | `EXPLAIN SELECT ...` and `db_explain()` |
@@ -370,7 +402,7 @@ a future TPCAS port can be assessed behind the frontend boundary.
 The x86_64 Linux suites cover statement rollback, savepoint reuse, prepared
 plans across schema rollback, 0.2.0 snapshot import, checkpoint/reopen,
 exclusive locking and multi-page commits. Test results and platform details
-are recorded in [docs/validation-0.10.0.txt](docs/validation-0.10.0.txt).
+are recorded in [docs/validation-0.11.0.txt](docs/validation-0.11.0.txt).
 
 Run the sanitizer suite on your machine:
 

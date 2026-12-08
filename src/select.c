@@ -301,7 +301,8 @@ static unsigned long tuple_hash(const void *key, void *user)
     width = *(const size_t *)user;
     hash = 0;
     for (i = 0; i < width; i++) {
-        if (cells[i].type == DB_TEXT) value = ds_hash_fnv1a32(cells[i].text.data, cells[i].text.size);
+        if (cells[i].type == DB_TEXT)
+            value = ds_hash_fnv1a32(cells[i].text.data, db_text_key_size(&cells[i]));
         else value = cells[i].type == DB_NULL ? 0UL : (unsigned long)cells[i].integer;
         hash = ds_hash_combine32(hash, ds_hash_combine32((unsigned long)cells[i].type, value));
     }

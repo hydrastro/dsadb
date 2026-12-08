@@ -3,22 +3,54 @@
 db_status_t db_copy_cell(db_t *db, const db_column_t *column,
                          const db_value_t *source, db_value_t *target)
 {
+    size_t bytes, length, padding, excess, i;
+    char *data;
     if (source->type == DB_NULL && column->not_null)
         return db_fail(db, DB_CONSTRAINT, 0, "NOT NULL constraint failed");
     if (source->type != DB_NULL && source->type != column->type)
         return db_fail(db, DB_TYPE, 0, "assigned value has wrong type");
-    if (source->type == DB_TEXT && column->varchar_limit) {
-        size_t length;
+    if (column->smallint && source->type == DB_INTEGER &&
+        (source->integer < -32768L || source->integer > 32767L))
+        return db_fail(db, DB_RANGE, 0, "SMALLINT out of range");
+    if (source->type != DB_TEXT) { *target = *source; return DB_OK; }
+    bytes = source->text.size;
+    padding = 0;
+    if (column->char_limit) {
         if (!db_utf8_length(&source->text, &length))
-            return db_fail(db, DB_TYPE, 0, "invalid UTF-8 for VARCHAR");
-        if (column->varchar_limit > 0 && length > (unsigned long)column->varchar_limit)
-            return db_fail(db, DB_CONSTRAINT, 0, "VARCHAR character limit exceeded");
+            return db_fail(db, DB_TYPE, 0, "invalid UTF-8 for character column");
+        if (column->char_limit > 0 && length > (unsigned long)column->char_limit) {
+            excess = length - (size_t)column->char_limit;
+            if (!column->fixed_char)
+                return db_fail(db, DB_CONSTRAINT, 0, "VARCHAR character limit exceeded");
+            for (i = 0; i < excess; i++)
+                if (source->text.data[bytes-1-i] != ' ')
+                    return db_fail(db, DB_CONSTRAINT, 0, "CHAR character limit exceeded");
+            bytes -= excess;
+        } else if (column->fixed_char) {
+            padding = (size_t)column->char_limit - length;
+        }
     }
-    *target = *source;
-    if (source->type == DB_TEXT) {
-        target->text.data = db_copy(db, source->text.data, source->text.size);
-        if (target->text.data == NULL) return db_alloc_error(db);
-    }
+    if (bytes >= DB_NONE - padding)
+        return db_fail(db, DB_LIMIT, 0, "character value exceeds host limit");
+    data = (char *)db_alloc(db, bytes + padding + 1);
+    if (!data) return db_alloc_error(db);
+    if (bytes) memcpy(data, source->text.data, bytes);
+    if (padding) memset(data + bytes, ' ', padding);
+    data[bytes + padding] = '\0';
+    target->type = DB_TEXT;
+    target->integer = column->fixed_char;
+    target->text.data = data;
+    target->text.size = bytes + padding;
+    return DB_OK;
+}
+
+static db_status_t check_assignment(db_stmt_t *s, size_t dst, db_program_t *program, size_t offset)
+{
+    db_column_t *column;
+    column = (db_column_t *)ds_vec_at(&s->table->columns, dst);
+    if (program->type != DB_UNKNOWN && program->type != DB_NULL &&
+        program->type != (int)column->type)
+        return db_fail(s->db, DB_TYPE, offset, "assignment type differs from column");
     return DB_OK;
 }
 
@@ -26,15 +58,21 @@ db_status_t db_check_assignments(db_stmt_t *stmt)
 {
     size_t i;
     db_target_t *target;
+    db_upsert_set_t *a;
     db_program_t *program;
-    db_column_t *column;
-    for (i = 0; i < ds_vec_size(&stmt->targets); i++) {
-        target = (db_target_t *)ds_vec_at(&stmt->targets, i);
-        column = (db_column_t *)ds_vec_at(&stmt->table->columns, target->column);
-        program = *(db_program_t **)ds_vec_at(&stmt->programs, i);
-        if (program->type != DB_UNKNOWN && program->type != DB_NULL &&
-            program->type != (int)column->type)
-            return db_fail(stmt->db, DB_TYPE, target->offset, "assignment type differs from column");
+    db_status_t status;
+    if (stmt->upsert) {
+        for (a = stmt->upsert; a; a = a->next) {
+            status = check_assignment(stmt, a->dst, a->program, a->expr->offset);
+            if (status != DB_OK) return status;
+        }
+    } else {
+        for (i = 0; i < ds_vec_size(&stmt->targets); i++) {
+            target = (db_target_t *)ds_vec_at(&stmt->targets, i);
+            program = *(db_program_t **)ds_vec_at(&stmt->programs, i);
+            status = check_assignment(stmt, target->column, program, target->offset);
+            if (status != DB_OK) return status;
+        }
     }
     return DB_OK;
 }
@@ -168,7 +206,7 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
     db_table_t *t;
     db_edit_t edit;
     db_upsert_set_t *assignment;
-    const db_value_t *values[DB_MAX_COLUMNS];
+    db_value_t input[2 * DB_MAX_COLUMNS], values[DB_MAX_COLUMNS], predicate;
     db_column_t *cols;
     size_t *hit, pos, i, width;
     unsigned long key;
@@ -197,20 +235,33 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
     cols = (db_column_t *)ds_vec_data(&t->columns);
     edit.position = *hit;
     edit.before = *(db_value_t **)ds_vec_at(&t->rows, edit.position);
-    for (i = 0; i < width; i++) values[i] = &edit.before[i];
-    for (assignment = s->upsert; assignment; assignment = assignment->next)
-        values[assignment->dst] = &(*incoming)[assignment->src];
+    memcpy(input, edit.before, width * sizeof(*input));
+    memcpy(input + width, *incoming, width * sizeof(*input));
+    if (s->upsert_predicate) {
+        status = db_eval(s, s->upsert_predicate, input, &predicate);
+        if (status != DB_OK) return status;
+        if (predicate.type == DB_NULL || !predicate.integer) return DB_DONE;
+    }
+    memcpy(values, edit.before, width * sizeof(*values));
+    for (assignment = s->upsert; assignment; assignment = assignment->next) {
+        status = db_eval(s, assignment->program, input, &values[assignment->dst]);
+        if (status != DB_OK) return status;
+    }
     edit.after = (db_value_t *)db_calloc(s->db, width, sizeof(*edit.after));
     if (!edit.after) return db_alloc_error(s->db);
     for (i = 0; i < width; i++) {
-        status = db_copy_cell(s->db, &cols[i], values[i], &edit.after[i]);
+        status = db_copy_cell(s->db, &cols[i], &values[i], &edit.after[i]);
         if (status != DB_OK) { db_row_destroy(s->db, edit.after, width); return status; }
     }
     if (ds_vec_push(&change->items, &edit) != DS_OK) {
         db_row_destroy(s->db, edit.after, width);
         return db_alloc_error(s->db);
     }
-    /* The primary key is immutable in this form, so its slot stays valid. */
+    if (edit.before[t->primary].integer != edit.after[t->primary].integer) {
+        status = db_apply_edits(s->db, change, 0);
+        if (status != DB_OK) db_row_destroy(s->db, edit.after, width);
+        return status;
+    }
     ds_vec_set(&t->rows, edit.position, &edit.after);
     return DB_OK;
 }
@@ -230,11 +281,16 @@ db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending)
         if (status != DB_OK) {
             ds_vec_destroy(&change->items);
             ds_vec_pop(&s->db->journal, NULL);
+            if (status == DB_DONE) { status = DB_OK; continue; }
             break;
         }
     }
-    if (status == DB_OK && !s->db->transaction) status = db_finish_transaction(s->db);
+    if (status == DB_OK) {
+        size_t changed;
+        changed = ds_vec_size(&s->db->journal) - mark;
+        if (changed && !s->db->transaction) status = db_finish_transaction(s->db);
+        if (status == DB_OK) s->changes = changed;
+    }
     if (status != DB_OK) db_undo_to(s->db, mark);
-    else s->changes = ds_vec_size(pending);
     return status;
 }

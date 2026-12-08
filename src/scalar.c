@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <dsa/algorithms/str_algo.h>
 
 /* Count Unicode scalar values. Reject overlong encodings, surrogates,
  * truncated sequences and values beyond U+10FFFF. Embedded NUL is data. */
@@ -48,6 +49,14 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     op = ins->op;
     type = test = DB_NULL;
     first = op == OP_SIMPLE_CASE ? 1 : 0;
+    if (op == OP_SUBSTRING) {
+        for (i = 0; i < ins->index; i++) {
+            type = i ? DB_INTEGER : DB_TEXT;
+            if (!unify(&type, (int)args[i].integer)) goto mismatch;
+        }
+        *out = DB_TEXT;
+        return DB_OK;
+    }
     for (i = 0; i < ins->index; i++) {
         actual = (int)args[i].integer;
         if (op == OP_CASE || op == OP_SIMPLE_CASE) {
@@ -63,9 +72,9 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         if (!unify(&type, DB_INTEGER)) goto mismatch;
         *out = DB_INTEGER;
     } else if (op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM ||
-               op == OP_OCTETS || op == OP_CHARS || op == OP_LIKE) {
+               op == OP_OCTETS || op == OP_CHARS || op == OP_LIKE || op == OP_POSITION) {
         if (!unify(&type, DB_TEXT)) goto mismatch;
-        *out = (op == OP_OCTETS || op == OP_CHARS) ? DB_INTEGER : op == OP_LIKE ? DB_BOOLEAN : DB_TEXT;
+        *out = (op == OP_OCTETS || op == OP_CHARS || op == OP_POSITION) ? DB_INTEGER : op == OP_LIKE ? DB_BOOLEAN : DB_TEXT;
     } else if (op == OP_IN || op == OP_BETWEEN) *out = DB_BOOLEAN;
     else if (op == OP_NULLIF) *out = (int)args[0].integer;
     else *out = type;
@@ -117,6 +126,73 @@ static db_status_t like(db_t *db, const db_instruction_t *ins,
     return DB_OK;
 }
 
+/* Byte offset after up to count scalar values in a validated UTF-8 string. */
+static size_t skip_chars(const db_text_t *text, size_t offset, unsigned long count)
+{
+    while (count && offset < text->size) {
+        offset++;
+        while (offset < text->size && ((unsigned char)text->data[offset] & 192U) == 128U)
+            offset++;
+        count--;
+    }
+    return offset;
+}
+
+static db_status_t substring(db_t *db, const db_instruction_t *ins,
+                             const db_value_t *args, db_value_t *out)
+{
+    const db_text_t *text;
+    size_t start, end, chars;
+    long first;
+    unsigned long count, missing;
+    text = &args[0].text;
+    if (!db_utf8_length(text, &chars))
+        return db_fail(db, DB_TYPE, ins->offset, "invalid UTF-8 for SUBSTRING");
+    first = args[1].integer;
+    start = first > 1 ? skip_chars(text, 0, (unsigned long)(first - 1)) : 0;
+    end = text->size;
+    if (ins->index == 3) {
+        if (args[2].integer < 0)
+            return db_fail(db, DB_RANGE, ins->offset, "negative SUBSTRING length");
+        count = (unsigned long)args[2].integer;
+        if (first < 1) {
+            missing = 1UL - (unsigned long)first;
+            count = count > missing ? count - missing : 0;
+        }
+        end = skip_chars(text, start, count);
+    }
+    out->type = DB_TEXT;
+    out->text.data = start ? text->data + start : text->data;
+    out->text.size = end - start;
+    return DB_OK;
+}
+
+static db_status_t text_position(db_t *db, const db_instruction_t *ins,
+                                 const db_value_t *args, db_value_t *out)
+{
+    db_text_t haystack;
+    const db_text_t *needle;
+    size_t chars;
+    long at;
+    needle = &args[0].text;
+    haystack = args[1].text;
+    if (!db_utf8_length(needle, &chars) || !db_utf8_length(&haystack, &chars))
+        return db_fail(db, DB_TYPE, ins->offset, "invalid UTF-8 for POSITION");
+    out->type = DB_INTEGER;
+    if (!needle->size) { out->integer = 1; return DB_OK; }
+    if (haystack.size > (unsigned long)LONG_MAX)
+        return db_fail(db, DB_LIMIT, ins->offset, "POSITION input exceeds host search limit");
+    at = ds_mem_find(haystack.data, haystack.size, needle->data, needle->size, 0);
+    if (at >= 0) {
+        haystack.size = (size_t)at;
+        db_utf8_length(&haystack, &chars);
+        if (chars >= (unsigned long)DB_INTEGER_MAX)
+            return db_fail(db, DB_RANGE, ins->offset, "POSITION exceeds INTEGER range");
+        out->integer = (long)chars + 1;
+    }
+    return DB_OK;
+}
+
 db_status_t db_scalar(db_t *db, const db_instruction_t *ins,
                       const db_value_t *args, db_value_t *out)
 {
@@ -157,6 +233,8 @@ db_status_t db_scalar(db_t *db, const db_instruction_t *ins,
         return DB_OK;
     }
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
+    if (op == OP_SUBSTRING) return substring(db, ins, args, out);
+    if (op == OP_POSITION) return text_position(db, ins, args, out);
     if (op == OP_LIKE) return like(db, ins, args, out);
     if (op == OP_MOD) return db_apply(db, OP_REM, args, args+1, ins->offset, out);
     if (op == OP_ABS && args[0].integer < 0)
@@ -181,6 +259,7 @@ db_status_t db_scalar(db_t *db, const db_instruction_t *ins,
             while (start < end && out->text.data[end-1] == ' ') end--;
         if (start) out->text.data += start;
         out->text.size = end-start;
+        out->integer = 0; /* TRIM produces variable-width text. */
     }
     return DB_OK;
 }
