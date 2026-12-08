@@ -331,7 +331,7 @@ static db_status_t eval_node(db_stmt_t *s, const db_program_t *p, const db_value
         child = p->links[child].sibling;
     }
     if (ins->op == OP_COALESCE) { db_value_clear(out); return DB_OK; }
-    if (ins->op >= OP_ABS) return db_scalar(s->db, ins, args, out);
+    if (ins->op >= OP_ABS) return db_scalar(s, ins, args, out);
     return db_apply(s->db, ins->op, args, &args[n-1], ins->offset, out);
 }
 
@@ -374,7 +374,7 @@ db_status_t db_eval(db_stmt_t *stmt, const db_program_t *program,
         if (ins->op < OP_NEG) result = leaf(stmt, ins, row);
         else if (ins->op >= OP_ABS) {
             top -= ins->index;
-            status = db_scalar(stmt->db, ins, &stmt->stack[top], &result);
+            status = db_scalar(stmt, ins, &stmt->stack[top], &result);
             if (status != DB_OK) return status;
         } else {
             b = stmt->stack[--top];

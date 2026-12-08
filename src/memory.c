@@ -160,12 +160,12 @@ void db_memory_init(db_t *db)
     ds_context_set_resource(&db->context, DS_RESOURCE_HEAP | DS_RESOURCE_BOUNDED);
 }
 
-void *db_arena_alloc(db_stmt_t *stmt, size_t size)
+static void *arena_alloc(db_stmt_t *stmt, db_chunk_t **head, size_t size)
 {
     db_chunk_t *chunk;
     void *pointer;
     size_t capacity;
-    chunk = stmt->chunks;
+    chunk = *head;
     pointer = NULL;
     if (chunk != NULL)
         pointer = ds_arena_alloc_aligned(&chunk->arena, size, chunk->arena.alignment);
@@ -182,12 +182,22 @@ void *db_arena_alloc(db_stmt_t *stmt, size_t size)
             db_free(stmt->db, chunk);
             return NULL;
         }
-        chunk->next = stmt->chunks;
-        stmt->chunks = chunk;
+        chunk->next = *head;
+        *head = chunk;
         pointer = ds_arena_alloc_aligned(&chunk->arena, size, chunk->arena.alignment);
     }
     if (pointer != NULL) memset(pointer, 0, size);
     return pointer;
+}
+
+void *db_text_alloc(db_stmt_t *s, size_t size)
+{
+    return arena_alloc(s,&s->text_chunks,size);
+}
+
+void *db_arena_alloc(db_stmt_t *s, size_t size)
+{
+    return arena_alloc(s,&s->chunks,size);
 }
 
 char *db_arena_copy(db_stmt_t *stmt, const char *text, size_t size)

@@ -33,7 +33,7 @@ int db_utf8_length(const db_text_t *text, size_t *count)
 }
 
 /* UNKNOWN denotes a parameter before binding. NULL unifies with any type. */
-static int unify(int *type, int other)
+int db_unify_types(int *type, int other)
 {
     if (other == DB_NULL) return 1;
     if (*type == DB_NULL || *type == DB_UNKNOWN) { *type = other; return 1; }
@@ -62,6 +62,30 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
                 goto mismatch;
         }
         *out = op == OP_BIT_COUNT ? DB_INTEGER : type;
+        return DB_OK;
+    }
+    if (op == OP_ROW_COMPARE) {
+        for (i=0;i<ins->index/2;i++) {
+            type=(int)args[i].u.basic.integer;
+            if (!db_unify_types(&type,(int)args[i+ins->index/2].u.basic.integer)) goto mismatch;
+        }
+        *out=DB_BOOLEAN;
+        return DB_OK;
+    }
+    if (op == OP_LAST_DAY || op == OP_DAYS_IN_MONTH || op == OP_LEAP_YEAR) {
+        actual = (int)args->u.basic.integer;
+        if (actual != DB_DATE && actual != DB_TIMESTAMP && actual != DB_NULL && actual != DB_UNKNOWN)
+            goto mismatch;
+        *out = op == OP_LAST_DAY ? DB_DATE : op == OP_LEAP_YEAR ? DB_BOOLEAN : DB_INTEGER;
+        return DB_OK;
+    }
+    if (op >= OP_GCD && op <= OP_FACTORIAL) {
+        for (i=0;i<ins->index;i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (actual != DB_INTEGER && actual != DB_UNKNOWN && actual != DB_NULL &&
+                !(op==OP_POWER && !i && db_is_numeric(actual))) goto mismatch;
+        }
+        *out = op == OP_POWER ? (int)args[0].u.basic.integer : DB_INTEGER;
         return DB_OK;
     }
     if (op == OP_TIMESTAMPADD || op == OP_TIMESTAMPDIFF) {
@@ -109,9 +133,24 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = type;
         return DB_OK;
     }
-    if (op == OP_CAST) {
+    if (op == OP_TYPEOF) { *out=DB_TEXT; return DB_OK; }
+    if (op >= OP_CONCAT && op <= OP_OVERLAY) {
+        for (i=0;i<ins->index;i++) {
+            actual = (int)args[i].u.basic.integer;
+            type = (((op == OP_REPEAT || op==OP_LPAD || op==OP_RPAD) && i==1) ||
+                    (op==OP_SPLIT_PART && i==2) || (op==OP_OVERLAY && i>=2)) ? DB_INTEGER : DB_TEXT;
+            if (actual != DB_NULL && actual != DB_UNKNOWN && actual != type) goto mismatch;
+        }
+        *out = DB_TEXT;
+        return DB_OK;
+    }
+    if (op == OP_CAST || op == OP_TRY_CAST) {
+        if (ins->value.type == DB_TEXT) { *out = DB_TEXT; return DB_OK; }
         actual = (int)args[0].u.basic.integer;
-        if (db_is_temporal(ins->value.type)) {
+        if (ins->value.type==DB_BOOLEAN) {
+            if (actual!=DB_BOOLEAN && actual!=DB_TEXT && actual!=DB_INTEGER &&
+                actual!=DB_UNKNOWN && actual!=DB_NULL) goto mismatch;
+        } else if (db_is_temporal(ins->value.type)) {
             if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_TEXT &&
                 actual != (int)ins->value.type && actual != DB_TIMESTAMP &&
                 !(actual == DB_DATE && ins->value.type == DB_TIMESTAMP)) goto mismatch;
@@ -134,20 +173,20 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         if (op == OP_CASE || op == OP_SIMPLE_CASE) {
             if (i < first || (i != ins->index - 1 && (i - first) % 2 == 0)) {
                 if (op == OP_CASE) test = DB_BOOLEAN;
-                if (!unify(&test, actual)) goto mismatch;
+                if (!db_unify_types(&test, actual)) goto mismatch;
                 continue;
             }
         }
-        if (!unify(&type, actual)) goto mismatch;
+        if (!db_unify_types(&type, actual)) goto mismatch;
     }
     if (op == OP_ABS || op == OP_SIGN || op == OP_MOD) {
-        if (!unify(&type, DB_INTEGER)) goto mismatch;
+        if (!db_unify_types(&type, DB_INTEGER)) goto mismatch;
         *out = op == OP_SIGN ? DB_INTEGER : type;
     } else if (op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM ||
-               op == OP_OCTETS || op == OP_CHARS || op == OP_LIKE || op == OP_POSITION ||
+               op == OP_OCTETS || op == OP_CHARS || op == OP_ILIKE || op == OP_LIKE || op == OP_POSITION ||
                op == OP_STARTS_WITH || op == OP_ENDS_WITH || op == OP_BITS) {
-        if (!unify(&type, DB_TEXT)) goto mismatch;
-        if (op == OP_LIKE || op == OP_STARTS_WITH || op == OP_ENDS_WITH) *out = DB_BOOLEAN;
+        if (!db_unify_types(&type, DB_TEXT)) goto mismatch;
+        if (op == OP_ILIKE || op == OP_LIKE || op == OP_STARTS_WITH || op == OP_ENDS_WITH) *out = DB_BOOLEAN;
         else if (op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM) *out = DB_TEXT;
         else *out = DB_INTEGER;
     } else if (op == OP_ANY_VALUES || op == OP_ALL_VALUES || op == OP_IN || op == OP_BETWEEN || op == OP_BETWEEN_SYMMETRIC) *out = DB_BOOLEAN;
@@ -166,7 +205,7 @@ static db_status_t like(db_t *db, const db_instruction_t *ins,
 {
     db_text_t value, pattern;
     size_t v, p, retry, star;
-    int escaped, esc, ch;
+    int escaped, esc, ch, actual;
     value = args[0].u.basic.text;
     pattern = args[1].u.basic.text;
     esc = -1;
@@ -187,7 +226,12 @@ static db_status_t like(db_t *db, const db_instruction_t *ins,
             escaped = ch == esc;
             if (escaped) ch = (unsigned char)pattern.data[p++];
             if (!escaped && ch == '%') { star = p; retry = v; continue; }
-            if ((!escaped && ch == '_') || ch == (unsigned char)value.data[v]) {
+            actual = (unsigned char)value.data[v];
+            if (ins->op == OP_ILIKE) {
+                if (ch >= 'A' && ch <= 'Z') ch += 'a'-'A';
+                if (actual >= 'A' && actual <= 'Z') actual += 'a'-'A';
+            }
+            if ((!escaped && ch == '_') || ch == actual) {
                 v++;
                 continue;
             }
@@ -293,15 +337,65 @@ static db_status_t text_position(db_t *db, const db_instruction_t *ins,
     return DB_OK;
 }
 
-db_status_t db_scalar(db_t *db, const db_instruction_t *ins,
+db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
                       const db_value_t *args, db_value_t *out)
 {
     db_op_t op;
     size_t i, start, end;
     int unknown, cmp;
     db_value_t lower, upper;
+    db_t *db;
+    db = stmt->db;
     op = ins->op;
     db_value_clear(out);
+    if (op==OP_TYPEOF) {
+        static const char *const names[]={"null","integer","boolean","text","bigint","decimal","date","time","timestamp"};
+        out->type=DB_TEXT;
+        out->u.basic.text.data=names[args->type];
+        out->u.basic.text.size=strlen(names[args->type]);
+        return DB_OK;
+    }
+    if (op >= OP_CONCAT && op <= OP_OVERLAY) return db_string_function(stmt,ins,args,out);
+    if (op == OP_TRY_CAST) {
+        db_instruction_t cast;
+        db_status_t rc;
+        cast = *ins;
+        cast.op = OP_CAST;
+        rc = db_scalar(stmt,&cast,args,out);
+        if (rc == DB_RANGE || rc == DB_TYPE) {
+            db_clear_error(db);
+            db_value_clear(out);
+            return DB_OK;
+        }
+        return rc;
+    }
+    if (op == OP_ROW_COMPARE) {
+        db_op_t comparison;
+        size_t width;
+        int equality;
+        comparison=(db_op_t)ins->value.u.basic.integer;
+        equality=comparison==OP_EQ || comparison==OP_NE ||
+                 comparison==OP_DISTINCT || comparison==OP_NOT_DISTINCT;
+        width=ins->index/2;
+        cmp=unknown=0;
+        for (i=0;i<width;i++) {
+            if ((args[i].type==DB_NULL || args[width+i].type==DB_NULL) &&
+                comparison!=OP_DISTINCT && comparison!=OP_NOT_DISTINCT) {
+                if (!equality) return DB_OK;
+                unknown=1;
+            } else {
+                cmp=db_compare_values(args+i,args+width+i);
+                if (cmp) break;
+            }
+        }
+        if (!cmp && unknown) return DB_OK;
+        out->type=DB_BOOLEAN;
+        if (equality) out->u.basic.integer=(cmp==0)==(comparison==OP_EQ || comparison==OP_NOT_DISTINCT);
+        else if (comparison==OP_LT || comparison==OP_LE)
+            out->u.basic.integer=cmp<0 || (!cmp && comparison==OP_LE);
+        else out->u.basic.integer=cmp>0 || (!cmp && comparison==OP_GE);
+        return DB_OK;
+    }
     if (op == OP_ANY_VALUES || op == OP_ALL_VALUES) {
         int wanted;
         wanted = op == OP_ANY_VALUES;
@@ -352,11 +446,99 @@ db_status_t db_scalar(db_t *db, const db_instruction_t *ins,
         return DB_OK;
     }
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
+    if (op == OP_POWER) {
+        db_value_t base, acc, product;
+        db_status_t rc;
+        long exponent;
+        exponent = args[1].u.basic.integer;
+        if (exponent < 0) return db_fail(db,DB_RANGE,ins->offset,"POWER requires nonnegative exponent");
+        base = args[0];
+        db_value_clear(&acc);
+        acc.type = DB_INTEGER; acc.u.basic.integer = 1;
+        db_widen(&acc,base.type);
+        while (exponent) {
+            if (exponent%2) {
+                rc = db_apply(db,OP_MUL,&acc,&base,ins->offset,&product);
+                if (rc != DB_OK) return rc;
+                acc = product;
+            }
+            exponent /= 2;
+            if (exponent) {
+                rc = db_apply(db,OP_MUL,&base,&base,ins->offset,&product);
+                if (rc != DB_OK) return rc;
+                base = product;
+            }
+        }
+        *out = acc; return DB_OK;
+    }
+    if (op == OP_GCD || op == OP_LCM || op == OP_FACTORIAL) {
+        unsigned long x,y,a,b,r;
+        long v;
+        v=args[0].u.basic.integer;
+        x = v<0 ? 0UL-(unsigned long)v : (unsigned long)v;
+        if (op==OP_FACTORIAL) {
+            if (v<0 || v>12) return db_fail(db,DB_RANGE,ins->offset,"INTEGER factorial requires 0 through 12");
+            for (r=1; x>1; x--) r*=x;
+        } else {
+            v=args[1].u.basic.integer;
+            y = v<0 ? 0UL-(unsigned long)v : (unsigned long)v;
+            a=x; b=y;
+            while (b) { r=a%b; a=b; b=r; }
+            r=a;
+            if (op==OP_LCM && x && y) {
+                if (x/a>(unsigned long)DB_INTEGER_MAX/y) goto numeric_range;
+                r=(x/a)*y;
+            } else if (op==OP_LCM) r=0;
+        }
+        if (r>(unsigned long)DB_INTEGER_MAX) goto numeric_range;
+        out->type=DB_INTEGER; out->u.basic.integer=(long)r; return DB_OK;
+numeric_range:
+        return db_fail(db,DB_RANGE,ins->offset,"INTEGER result exceeds range");
+    }
     if (op >= OP_BITAND && op <= OP_BIT_COUNT) {
         db_bitwise(op, args, &args[ins->index-1], out);
         return DB_OK;
     }
     if (op >= OP_YEAR) return db_temporal_function(db,ins,args,out);
+    if (op == OP_CAST && ins->value.type == DB_BOOLEAN) {
+        long bit;
+        if (args->type==DB_TEXT) {
+            char word[6];
+            size_t n=args->u.basic.text.size;
+            if (n>5) goto bad_boolean;
+            for (i=0;i<n;i++) {
+                int c=(unsigned char)args->u.basic.text.data[i];
+                word[i]=(char)(c>='A' && c<='Z' ? c+'a'-'A' : c);
+            }
+            if ((n==4 && !memcmp(word,"true",4)) || (n==1 && word[0]=='1')) bit=1;
+            else if ((n==5 && !memcmp(word,"false",5)) || (n==1 && word[0]=='0')) bit=0;
+            else goto bad_boolean;
+        } else {
+            bit=args->u.basic.integer;
+            if (bit!=0 && bit!=1) goto bad_boolean;
+        }
+        out->type=DB_BOOLEAN; out->u.basic.integer=bit; return DB_OK;
+bad_boolean:
+        return db_fail(db,DB_RANGE,ins->offset,"invalid BOOLEAN representation");
+    }
+    if (op == OP_CAST && ins->value.type == DB_TEXT) {
+        char buf[DB_NUMBER_BUFFER], *copy;
+        size_t len;
+        out->type = DB_TEXT;
+        if (args->type == DB_TEXT) { out->u.basic.text = args->u.basic.text; return DB_OK; }
+        if (args->type == DB_BOOLEAN) {
+            out->u.basic.text.data = args->u.basic.integer ? "TRUE" : "FALSE";
+            out->u.basic.text.size = args->u.basic.integer ? 4 : 5;
+            return DB_OK;
+        }
+        len = db_is_temporal(args->type) ? db_format_temporal(args,buf) : db_format_number(args,buf);
+        copy = (char *)db_text_alloc(stmt,len+1);
+        if (!copy) return db_alloc_error(db);
+        memcpy(copy,buf,len+1);
+        out->u.basic.text.data = copy;
+        out->u.basic.text.size = len;
+        return DB_OK;
+    }
     if (op == OP_CAST && db_is_temporal(ins->value.type)) {
         if (args->type == DB_TEXT) {
             db_status_t status;
@@ -402,7 +584,7 @@ db_status_t db_scalar(db_t *db, const db_instruction_t *ins,
         return DB_OK;
     }
     if (op == OP_POSITION) return text_position(db, ins, args, out);
-    if (op == OP_LIKE) return like(db, ins, args, out);
+    if (op == OP_ILIKE || op == OP_LIKE) return like(db, ins, args, out);
     if (op == OP_MOD) return db_apply(db, OP_REM, args, args+1, ins->offset, out);
     if (op == OP_SIGN && db_is_wide(args[0].type)) {
         db_value_t zero;

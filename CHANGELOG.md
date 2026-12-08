@@ -1,3 +1,28 @@
+# 0.18.0 — row expressions, string processing and conversions
+
+- Standalone VALUES streams rows in input order. Corresponding columns
+  share a result type, including numeric widening and DATE to TIMESTAMP.
+  Prepared bindings participate in type inference on each type change.
+- Compare row constructors with =, <>, <, <=, >, >= and IS [NOT] DISTINCT
+  FROM. Ordering compares fields lexicographically.
+- TABLE name supports ORDER BY, LIMIT, OFFSET and FETCH. TRUNCATE [TABLE]
+  name [CONTINUE IDENTITY] uses transactional deletion and preserves the
+  row ID sequence.
+- Add ||, CONCAT, CONCAT_WS, UPPER, LOWER, REPEAT, REVERSE, REPLACE,
+  SPLIT_PART, HEX, UNHEX, LPAD, RPAD, OVERLAY and ILIKE. Casing and ILIKE
+  fold ASCII. REVERSE, padding and OVERLAY count UTF-8 scalar values.
+  CONCAT skips NULLs. The || operator propagates NULL. SPLIT_PART accepts
+  negative field numbers counted from the end.
+- Add TYPEOF and TEXT and BOOLEAN cast targets. TRY_CAST returns NULL on
+  value conversion failure. Unsupported source/target pairs are type errors.
+  BOOLEAN accepts TRUE/FALSE or 1/0 with ASCII case-insensitive spelling.
+- Add GCD, LCM, integer FACTORIAL (0 through 12), and POWER with a
+  nonnegative INTEGER exponent and an exact numeric base. Add LAST_DAY,
+  DAYS_IN_MONTH and IS_LEAP_YEAR on DATE and TIMESTAMP.
+- Computed strings share an execution arena. Simple scans release prior
+  batch strings on the next fetch. Materialized operations can retain
+  computed strings until restart, reset or finalization.
+
 # 0.17.0 — aggregate scans and prepared queries
 
 - Read unrestricted COUNT(*) from the table's slot and deletion counts. Use

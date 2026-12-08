@@ -433,6 +433,19 @@ db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
 {
     db_temporal_t v;
     memset(&v,0,sizeof(v));
+    if (ins->op == OP_LAST_DAY || ins->op == OP_DAYS_IN_MONTH || ins->op == OP_LEAP_YEAR) {
+        long y,m,d,last;
+        decode_date(args->u.temporal.day,&y,&m,&d);
+        last = month_days(y,(int)m);
+        if (ins->op==OP_LAST_DAY) {
+            v.day=args->u.temporal.day+last-d;
+            *out=db_temporal_part(DB_DATE,v);
+        } else {
+            out->type=ins->op==OP_LEAP_YEAR ? DB_BOOLEAN : DB_INTEGER;
+            out->u.basic.integer=ins->op==OP_LEAP_YEAR ? month_days(y,2)==29 : last;
+        }
+        return DB_OK;
+    }
     if (ins->op == OP_TIMESTAMPADD) return timestamp_add(db,ins,args,out);
     if (ins->op == OP_TIMESTAMPDIFF) {
         timestamp_diff((db_time_unit_t)ins->value.u.basic.integer,args,out);

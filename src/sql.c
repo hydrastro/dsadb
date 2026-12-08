@@ -1,8 +1,9 @@
 #include "internal.h"
+#include <stdio.h>
 
 enum token_kind {
     TK_END, TK_NAME, TK_STRING, TK_NUMBER, TK_WIDE, TK_DECIMAL, TK_PARAMETER,
-    TK_LPAREN, TK_RPAREN, TK_DOT, TK_COMMA, TK_SEMI, TK_PLUS, TK_MINUS,
+    TK_LPAREN, TK_RPAREN, TK_DOT, TK_COMMA, TK_SEMI, TK_PIPE, TK_PLUS, TK_MINUS,
     TK_STAR, TK_SLASH, TK_PERCENT, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE
 };
 
@@ -122,6 +123,11 @@ static void advance(parser_t *p)
         case ')': p->token = TK_RPAREN; break;
         case ',': p->token = TK_COMMA; break;
         case ';': p->token = TK_SEMI; break;
+        case '|':
+            if (p->position < p->size && p->sql[p->position]=='|') {
+                p->position++; p->token=TK_PIPE;
+            } else parse_fail(p,DB_SYNTAX,"expected ||");
+            break;
         case '+': p->token = TK_PLUS; break;
         case '-': p->token = TK_MINUS; break;
         case '*': p->token = TK_STAR; break;
@@ -362,6 +368,18 @@ static int scalar_target_type(parser_t *p, db_column_t *column)
 static int scalar_call(parser_t *p, db_expr_t *expr)
 {
     static const struct { const char *name; db_op_t op; size_t lo, hi; } funcs[] = {
+        { "gcd", OP_GCD, 2, 2 }, { "lcm", OP_LCM, 2, 2 },
+        { "power", OP_POWER, 2, 2 }, { "pow", OP_POWER, 2, 2 },
+        { "factorial", OP_FACTORIAL, 1, 1 },
+        { "last_day", OP_LAST_DAY, 1, 1 }, { "days_in_month", OP_DAYS_IN_MONTH, 1, 1 },
+        { "is_leap_year", OP_LEAP_YEAR, 1, 1 },
+        { "concat", OP_CONCAT, 1, DB_NONE }, { "concat_ws", OP_CONCAT_WS, 2, DB_NONE },
+        { "upper", OP_UPPER, 1, 1 }, { "lower", OP_LOWER, 1, 1 },
+        { "repeat", OP_REPEAT, 2, 2 }, { "reverse", OP_REVERSE, 1, 1 },
+        { "replace", OP_REPLACE, 3, 3 }, { "split_part", OP_SPLIT_PART, 3, 3 },
+        { "lpad", OP_LPAD, 2, 3 }, { "rpad", OP_RPAD, 2, 3 },
+        { "typeof", OP_TYPEOF, 1, 1 },
+        { "hex", OP_HEX, 1, 1 }, { "unhex", OP_UNHEX, 1, 1 },
         { "make_date", OP_MAKE_DATE, 3, 3 }, { "make_time", OP_MAKE_TIME, 3, 4 },
         { "make_timestamp", OP_MAKE_TIMESTAMP, 2, 2 }, { "date_trunc", OP_DATE_TRUNC, 2, 2 },
         { "year", OP_YEAR, 1, 1 }, { "month", OP_MONTH, 1, 1 }, { "day", OP_DAY, 1, 1 },
@@ -426,6 +444,19 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         expect(p,TK_RPAREN);
         return 1;
     }
+    if (!strcmp(expr->name,"overlay")) {
+        expr->op=OP_OVERLAY;
+        tail=NULL;
+        advance(p);
+        add_arg(expr,&tail,expression(p,0));
+        expect_keyword(p,"placing");
+        add_arg(expr,&tail,expression(p,0));
+        expect_keyword(p,"from");
+        add_arg(expr,&tail,expression(p,0));
+        if (take_keyword(p,"for")) add_arg(expr,&tail,expression(p,0));
+        expect(p,TK_RPAREN);
+        return 1;
+    }
     if (!strcmp(expr->name, "trim")) {
         db_expr_t *first, *source;
         int direction;
@@ -456,15 +487,17 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         expect(p, TK_RPAREN);
         return 1;
     }
-    if (!strcmp(expr->name, "cast")) {
+    if (!strcmp(expr->name, "cast") || !strcmp(expr->name,"try_cast")) {
         db_column_t target;
         memset(&target,0,sizeof(target));
-        expr->op = OP_CAST;
+        expr->op = !strcmp(expr->name,"cast") ? OP_CAST : OP_TRY_CAST;
         expr->index = 1;
         advance(p);
         expr->left = expression(p,0);
         expect_keyword(p,"as");
-        if (!scalar_target_type(p,&target)) parse_fail(p,DB_SYNTAX,"expected CAST target type");
+        if (take_keyword(p,"text")) target.type = DB_TEXT;
+        else if (take_keyword(p,"boolean") || take_keyword(p,"bool")) target.type = DB_BOOLEAN;
+        else if (!scalar_target_type(p,&target)) parse_fail(p,DB_SYNTAX,"expected CAST target type");
         expr->value.type = target.type;
         expr->value.u.cast.precision = target.precision;
         expr->value.u.cast.scale = target.scale;
@@ -538,6 +571,44 @@ static void case_expr(parser_t *p, db_expr_t *expr)
     expect_keyword(p, "end");
 }
 
+static db_expr_t *row_compare(parser_t *p, db_expr_t *first, size_t offset)
+{
+    db_expr_t *expr,*tail;
+    db_op_t cmp;
+    size_t width;
+    expr=node(p,OP_ROW_COMPARE,offset);
+    if (!expr) return NULL;
+    tail=NULL;
+    add_arg(expr,&tail,first);
+    while (p->status==DB_OK && p->token==TK_COMMA) {
+        advance(p);
+        add_arg(expr,&tail,expression(p,0));
+    }
+    expect(p,TK_RPAREN);
+    if (p->status!=DB_OK) return NULL;
+    width=expr->index;
+    if (take_keyword(p,"is")) {
+        cmp=take_keyword(p,"not") ? OP_NOT_DISTINCT : OP_DISTINCT;
+        expect_keyword(p,"distinct");
+        expect_keyword(p,"from");
+    } else {
+        switch (p->token) {
+        case TK_EQ: cmp=OP_EQ; break;
+        case TK_NE: cmp=OP_NE; break;
+        case TK_LT: cmp=OP_LT; break;
+        case TK_LE: cmp=OP_LE; break;
+        case TK_GT: cmp=OP_GT; break;
+        case TK_GE: cmp=OP_GE; break;
+        default: parse_fail(p,DB_SYNTAX,"expected row comparison"); return NULL;
+        }
+        advance(p);
+    }
+    expr->value.u.basic.integer=cmp;
+    arg_list(p,expr,&tail);
+    if (expr->index-width!=width) parse_fail(p,DB_TYPE,"row comparison widths differ");
+    return expr;
+}
+
 static db_expr_t *prefix(parser_t *p)
 {
     db_expr_t *expr;
@@ -569,6 +640,7 @@ static db_expr_t *prefix(parser_t *p)
     if (p->token == TK_LPAREN) {
         advance(p);
         expr = expression(p, 0);
+        if (p->status==DB_OK && p->token==TK_COMMA) return row_compare(p,expr,offset);
         expect(p, TK_RPAREN);
         return expr;
     }
@@ -673,6 +745,7 @@ static db_expr_t *prefix(parser_t *p)
 static int infix(parser_t *p, db_op_t *op)
 {
     switch (p->token) {
+    case TK_PIPE: *op = OP_PIPE; return 45;
     case TK_PLUS: *op = OP_ADD; return 50;
     case TK_MINUS: *op = OP_SUB; return 50;
     case TK_STAR: *op = OP_MUL; return 60;
@@ -688,6 +761,7 @@ static int infix(parser_t *p, db_op_t *op)
     }
     if (keyword(p, "between")) { *op = OP_BETWEEN; return 40; }
     if (keyword(p, "in")) { *op = OP_IN; return 40; }
+    if (keyword(p,"ilike")) { *op = OP_ILIKE; return 40; }
     if (keyword(p, "like")) { *op = OP_LIKE; return 40; }
     if (keyword(p, "and")) { *op = OP_AND; return 20; }
     if (keyword(p, "or")) { *op = OP_OR; return 10; }
@@ -716,7 +790,7 @@ static db_expr_t *expression(parser_t *p, int minimum)
         if (keyword(p, "not")) {
             look = *p;
             advance(&look);
-            if (!keyword(&look, "in") && !keyword(&look, "between") && !keyword(&look, "like"))
+            if (!keyword(&look, "in") && !keyword(&look, "between") && !keyword(&look, "like") && !keyword(&look,"ilike"))
                 break;
             if (minimum > 40) break;
             negative = 1;
@@ -754,7 +828,7 @@ static db_expr_t *expression(parser_t *p, int minimum)
                 }
             }
         }
-        if (op == OP_IN || op == OP_BETWEEN || op == OP_LIKE) {
+        if (op == OP_IN || op == OP_BETWEEN || op == OP_LIKE || op == OP_ILIKE) {
             if (op == OP_BETWEEN) {
                 if (take_keyword(p,"symmetric")) op = OP_BETWEEN_SYMMETRIC;
                 else take_keyword(p,"asymmetric");
@@ -779,6 +853,15 @@ static db_expr_t *expression(parser_t *p, int minimum)
                 parent->left = left;
                 left = parent;
             }
+            continue;
+        }
+        if (op == OP_PIPE) {
+            parent = node(p,op,offset);
+            if (!parent) break;
+            tail = NULL;
+            add_arg(parent,&tail,left);
+            add_arg(parent,&tail,expression(p,precedence+1));
+            left = parent;
             continue;
         }
         if (op == OP_IS_NULL) {
@@ -1214,10 +1297,32 @@ static size_t window_count(parser_t *p, size_t *parameter)
     return count;
 }
 
+static void query_tail(parser_t *p)
+{
+    int limited;
+    if (take_keyword(p, "order")) order_clause(p);
+    limited = take_keyword(p, "limit");
+    if (limited && !take_keyword(p, "all"))
+        p->stmt->limit = window_count(p, &p->stmt->limit_parameter);
+    if (take_keyword(p, "offset")) {
+        p->stmt->offset = window_count(p, &p->stmt->offset_parameter);
+        if (!take_keyword(p, "row")) take_keyword(p, "rows");
+    }
+    if (!limited && take_keyword(p, "fetch")) {
+        if (!take_keyword(p, "first")) expect_keyword(p, "next");
+        p->stmt->limit = keyword(p, "row") || keyword(p, "rows") ? 1 : window_count(p, &p->stmt->limit_parameter);
+        if (!take_keyword(p, "row")) expect_keyword(p, "rows");
+        if (take_keyword(p, "with")) {
+            expect_keyword(p, "ties");
+            if (!ds_vec_size(&p->stmt->order)) parse_fail(p, DB_SYNTAX, "WITH TIES requires ORDER BY");
+            p->stmt->with_ties = 1;
+        } else expect_keyword(p, "only");
+    }
+}
+
 static void select_rows(parser_t *p)
 {
     db_projection_t projection;
-    int limited;
     p->stmt->kind = ST_SELECT;
     p->stmt->distinct = take_keyword(p, "distinct");
     if (!p->stmt->distinct) take_keyword(p, "all");
@@ -1249,24 +1354,47 @@ static void select_rows(parser_t *p)
     if (take_keyword(p, "where")) p->stmt->where = expression(p, 0);
     if (take_keyword(p, "group")) group_clause(p);
     if (take_keyword(p, "having")) p->stmt->having = expression(p, 0);
-    if (take_keyword(p, "order")) order_clause(p);
-    limited = take_keyword(p, "limit");
-    if (limited && !take_keyword(p, "all"))
-        p->stmt->limit = window_count(p, &p->stmt->limit_parameter);
-    if (take_keyword(p, "offset")) {
-        p->stmt->offset = window_count(p, &p->stmt->offset_parameter);
-        if (!take_keyword(p, "row")) take_keyword(p, "rows");
-    }
-    if (!limited && take_keyword(p, "fetch")) {
-        if (!take_keyword(p, "first")) expect_keyword(p, "next");
-        p->stmt->limit = keyword(p, "row") || keyword(p, "rows") ? 1 : window_count(p, &p->stmt->limit_parameter);
-        if (!take_keyword(p, "row")) expect_keyword(p, "rows");
-        if (take_keyword(p, "with")) {
-            expect_keyword(p, "ties");
-            if (!ds_vec_size(&p->stmt->order)) parse_fail(p, DB_SYNTAX, "WITH TIES requires ORDER BY");
-            p->stmt->with_ties = 1;
-        } else expect_keyword(p, "only");
-    }
+    query_tail(p);
+}
+
+static void values_query(parser_t *p)
+{
+    size_t width, count;
+    db_projection_t projection;
+    db_expr_t *expr;
+    char name[24];
+    width = 0;
+    p->stmt->kind = ST_SELECT;
+    p->stmt->values_query = 1;
+    do {
+        count = 0;
+        expect(p,TK_LPAREN);
+        do {
+            expr = expression(p,0);
+            if (!expr || p->status != DB_OK) return;
+            if (++count > DB_MAX_COLUMNS) {
+                parse_fail(p,DB_LIMIT,"too many VALUES columns"); return;
+            }
+            if (!width) {
+                memset(&projection,0,sizeof(projection));
+                projection.expr = expr;
+                sprintf(name,"column%lu",(unsigned long)count);
+                projection.name = db_arena_copy(p->stmt,name,strlen(name));
+                if (!projection.name || ds_vec_push(&p->stmt->projections,&projection)!=DS_OK)
+                    goto allocation;
+            } else if (ds_vec_push(&p->stmt->write_exprs,&expr)!=DS_OK) goto allocation;
+            if (p->token != TK_COMMA) break;
+            advance(p);
+        } while (p->status==DB_OK);
+        expect(p,TK_RPAREN);
+        if (!width) width=count;
+        if (width!=count) { parse_fail(p,DB_TYPE,"VALUES rows have different widths"); return; }
+        if (p->token!=TK_COMMA) break;
+        advance(p);
+    } while (p->status==DB_OK);
+    return;
+allocation:
+    p->status=db_alloc_error(p->stmt->db);
 }
 
 static void transaction_statement(parser_t *p)
@@ -1327,6 +1455,24 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
     advance(&p);
     if (take_keyword(&p, "explain")) stmt->explain_only = 1;
     if (take_keyword(&p, "select")) select_rows(&p);
+    else if (take_keyword(&p,"values")) values_query(&p);
+    else if (take_keyword(&p,"table")) {
+        db_projection_t projection;
+        memset(&projection,0,sizeof(projection));
+        stmt->kind = ST_SELECT;
+        stmt->star = 1;
+        projection.name = "*";
+        projection.expr = node(&p,OP_STAR,p.start);
+        if (!projection.expr) return p.status;
+        if (ds_vec_push(&stmt->projections,&projection) != DS_OK) return db_alloc_error(stmt->db);
+        stmt->table_name = identifier(&p);
+        query_tail(&p);
+    } else if (!stmt->explain_only && take_keyword(&p,"truncate")) {
+        take_keyword(&p,"table");
+        stmt->kind = ST_DELETE;
+        stmt->table_name = identifier(&p);
+        if (take_keyword(&p,"continue")) expect_keyword(&p,"identity");
+    }
     else if (!stmt->explain_only && take_keyword(&p, "create")) create_table(&p);
     else if (!stmt->explain_only && take_keyword(&p, "insert")) {
         insert_rows(&p);

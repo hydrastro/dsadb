@@ -91,12 +91,13 @@ typedef enum db_op {
     /* Variable-arity expressions store their operand count in index. */
     OP_ABS, OP_SIGN, OP_MOD, OP_OCTETS, OP_CHARS, OP_TRIM, OP_LTRIM, OP_RTRIM,
     OP_NULLIF, OP_GREATEST, OP_LEAST, OP_COALESCE, OP_CASE, OP_SIMPLE_CASE,
-    OP_ANY_VALUES, OP_ALL_VALUES, OP_IN, OP_BETWEEN, OP_BETWEEN_SYMMETRIC, OP_LIKE, OP_SUBSTRING, OP_POSITION, OP_CAST, OP_ROUND, OP_TRUNC, OP_FLOOR, OP_CEIL,
+    OP_ROW_COMPARE, OP_ANY_VALUES, OP_ALL_VALUES, OP_IN, OP_BETWEEN, OP_BETWEEN_SYMMETRIC, OP_ILIKE, OP_LIKE, OP_SUBSTRING, OP_POSITION, OP_CAST, OP_ROUND, OP_TRUNC, OP_FLOOR, OP_CEIL,
     OP_LEFT, OP_RIGHT, OP_STARTS_WITH, OP_ENDS_WITH, OP_BITS,
+    OP_GCD, OP_LCM, OP_POWER, OP_FACTORIAL, OP_CONCAT, OP_PIPE, OP_CONCAT_WS, OP_UPPER, OP_LOWER, OP_REPEAT, OP_REVERSE, OP_REPLACE, OP_SPLIT_PART, OP_HEX, OP_UNHEX, OP_LPAD, OP_RPAD, OP_OVERLAY, OP_TYPEOF, OP_TRY_CAST,
     OP_BITAND, OP_BITOR, OP_BITXOR, OP_BITNOT, OP_BIT_COUNT,
     OP_YEAR, OP_MONTH, OP_DAY, OP_QUARTER, OP_DOY, OP_ISODOW, OP_WEEK, OP_ISOYEAR,
     OP_HOUR, OP_MINUTE, OP_SECOND, OP_MICROSECOND,
-    OP_MAKE_DATE, OP_MAKE_TIME, OP_MAKE_TIMESTAMP, OP_DATE_TRUNC, OP_TIMESTAMPADD, OP_TIMESTAMPDIFF
+    OP_MAKE_DATE, OP_MAKE_TIME, OP_MAKE_TIMESTAMP, OP_DATE_TRUNC, OP_TIMESTAMPADD, OP_TIMESTAMPDIFF, OP_LAST_DAY, OP_DAYS_IN_MONTH, OP_LEAP_YEAR
 } db_op_t;
 
 typedef enum db_time_unit {
@@ -218,6 +219,7 @@ typedef struct db_join {
 typedef struct db_projection {
     db_expr_t *expr;
     char *name;
+    int values_type;
     int named;                     /* Explicit or inherited column name. */
     db_program_t *program;
 } db_projection_t;
@@ -289,9 +291,9 @@ struct db_stmt {
     db_kind_t kind;
     db_state_t state;
     int uses_clock;
-    int binding_types_valid;
+    int binding_types_valid, values_query;
     db_temporal_t clock_value;
-    db_chunk_t *chunks;
+    db_chunk_t *chunks, *text_chunks;
     ds_vec_t columns;              /* db_column_t, CREATE only */
     ds_vec_t projections;          /* db_projection_t */
     ds_vec_t write_exprs;         /* db_expr_t*, row-major */
@@ -371,6 +373,8 @@ void db_average_result(const db_average_t *avg, db_value_t *out);
 db_status_t db_round_number(db_t *db, db_op_t op, const db_value_t *value,
                             long places, size_t offset, db_value_t *out);
 db_time_unit_t db_time_unit(const char *text, size_t length);
+int db_unify_types(int *type, int other);
+db_status_t db_values_types(db_stmt_t *s);
 int db_is_temporal(int type);
 int db_can_assign_type(int source, int target);
 db_status_t db_parse_temporal(db_t *db, const char *str, size_t size,
@@ -458,7 +462,9 @@ size_t db_text_key_size(const db_value_t *cell);
 int db_utf8_length(const db_text_t *text, size_t *count);
 db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
                            const db_value_t *args, int *out);
-db_status_t db_scalar(db_t *db, const db_instruction_t *ins,
+void *db_text_alloc(db_stmt_t *s, size_t size);
+db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
+db_status_t db_scalar(db_stmt_t *s, const db_instruction_t *ins,
                       const db_value_t *args, db_value_t *out);
 void db_value_clear(db_value_t *value);
 void db_value_release(db_t *db, db_value_t *value);

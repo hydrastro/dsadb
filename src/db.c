@@ -397,10 +397,22 @@ static void release_guard(db_stmt_t *stmt)
 
 /* Internal restart keeps result capacity for a repeated prepared query.
  * Public reset still releases it, giving callers an explicit budget boundary. */
+static void clear_text_chunks(db_stmt_t *stmt)
+{
+    while (stmt->text_chunks) {
+        db_chunk_t *chunk;
+        chunk = stmt->text_chunks;
+        stmt->text_chunks = chunk->next;
+        ds_arena_destroy(&chunk->arena,&stmt->db->context);
+        db_free(stmt->db,chunk);
+    }
+}
+
 static void restart_cursor(db_stmt_t *stmt)
 {
     size_t i;
     release_guard(stmt);
+    clear_text_chunks(stmt);
     stmt->batch.row_count = 0;
     stmt->state = ST_READY;
     stmt->position = stmt->matched = stmt->emitted = stmt->changes = 0;
@@ -776,7 +788,7 @@ static db_status_t batch_create(db_stmt_t *stmt)
     for (i = 0; i < count; i++) {
         vector = &stmt->vectors[i];
         projection = (db_projection_t *)ds_vec_at(&stmt->projections, i);
-        type = stmt->explain_only ? DB_TEXT : (db_type_t)projection->program->type;
+        type = stmt->explain_only ? DB_TEXT : (db_type_t)(stmt->values_query ? projection->values_type : projection->program->type);
         if (vector->type != type) {
             db_free(stmt->db, (void *)vector->integers);
             db_free(stmt->db, (void *)vector->texts);
@@ -893,6 +905,10 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
             status = db_check_assignments(stmt);
             if (status != DB_OK) goto failed;
         }
+        if (stmt->values_query) {
+            status = db_values_types(stmt);
+            if (status != DB_OK) goto failed;
+        }
         stmt->binding_types_valid = 1;
     }
     if (!stmt->explain_only) {
@@ -948,6 +964,28 @@ failed:
     return status;
 }
 
+static db_status_t fetch_values(db_stmt_t *s)
+{
+    db_program_t **programs;
+    db_value_t value;
+    db_status_t rc;
+    size_t i,width,rows;
+    width=s->batch.column_count;
+    programs=(db_program_t **)ds_vec_data(&s->programs);
+    rows=ds_vec_size(&s->programs)/width;
+    while (s->position<rows && s->batch.row_count<s->db->config.batch_rows) {
+        for (i=0;i<width;i++) {
+            rc=db_eval(s,programs[s->position*width+i],NULL,&value);
+            if (rc!=DB_OK) return rc;
+            db_widen(&value,s->vectors[i].type);
+            db_store_vector_value(&s->vectors[i],s->batch.row_count,&value);
+        }
+        s->position++;
+        s->batch.row_count++;
+    }
+    return s->batch.row_count ? DB_ROW : DB_DONE;
+}
+
 db_status_t db_next(db_stmt_t *stmt, const db_batch_t **out)
 {
     db_status_t status;
@@ -959,6 +997,8 @@ db_status_t db_next(db_stmt_t *stmt, const db_batch_t **out)
     if (stmt->cancelled) {
         status = db_fail(stmt->db, DB_CANCELLED, 0, "query cancelled"); goto failed;
     }
+    if (!stmt->grouped && !stmt->distinct && !ds_vec_size(&stmt->order) &&
+        !ds_vec_size(&stmt->joins)) clear_text_chunks(stmt);
     stmt->batch.row_count = 0;
     if (stmt->explain_only) {
         if (stmt->position++ == 0) {
@@ -970,7 +1010,7 @@ db_status_t db_next(db_stmt_t *stmt, const db_batch_t **out)
         }
         release_guard(stmt); stmt->state = ST_DONE; return DB_DONE;
     }
-    status = db_fetch_select(stmt);
+    status = stmt->values_query ? fetch_values(stmt) : db_fetch_select(stmt);
     if (status == DB_DONE) {
         release_guard(stmt); stmt->state = ST_DONE;
         return DB_DONE;

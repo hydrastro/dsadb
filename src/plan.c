@@ -74,10 +74,10 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
         x = (db_instruction_t *)ds_vec_at(&outer->code, pos + i);
         y = (db_instruction_t *)ds_vec_at(&part->code, i);
         if (x->op != y->op || x->index != y->index) return 0;
-        if ((x->op == OP_ANY_VALUES || x->op == OP_ALL_VALUES || x->op == OP_TIMESTAMPADD || x->op == OP_TIMESTAMPDIFF) &&
+        if ((x->op == OP_ROW_COMPARE || x->op == OP_ANY_VALUES || x->op == OP_ALL_VALUES || x->op == OP_TIMESTAMPADD || x->op == OP_TIMESTAMPDIFF) &&
             x->value.u.basic.integer != y->value.u.basic.integer) return 0;
         if (x->op == OP_CLOCK && x->value.type != y->value.type) return 0;
-        if (x->op == OP_CAST && (x->value.type != y->value.type ||
+        if ((x->op == OP_CAST || x->op == OP_TRY_CAST) && (x->value.type != y->value.type ||
             x->value.u.cast.precision != y->value.u.cast.precision ||
             x->value.u.cast.scale != y->value.u.cast.scale ||
             x->value.u.cast.smallint != y->value.u.cast.smallint)) return 0;
@@ -734,6 +734,22 @@ static void bind_default(db_stmt_t *s, db_expr_t *expr, size_t slot)
     }
 }
 
+db_status_t db_values_types(db_stmt_t *s)
+{
+    db_program_t **programs;
+    db_projection_t *cols;
+    size_t i,width;
+    programs = (db_program_t **)ds_vec_data(&s->programs);
+    cols = (db_projection_t *)ds_vec_data(&s->projections);
+    width = ds_vec_size(&s->projections);
+    for (i=0;i<width;i++) cols[i].values_type = DB_NULL;
+    for (i=0;i<ds_vec_size(&s->programs);i++) {
+        if (!db_unify_types(&cols[i%width].values_type,programs[i]->type))
+            return db_fail(s->db,DB_TYPE,0,"incompatible VALUES column types");
+    }
+    return DB_OK;
+}
+
 db_status_t db_compile(db_stmt_t *s)
 {
     db_projection_t *p;
@@ -768,7 +784,7 @@ db_status_t db_compile(db_stmt_t *s)
     if (status != DB_OK) return status;
     for (i = 0; i < ds_vec_size(&s->projections); i++) {
         p = (db_projection_t *)ds_vec_at(&s->projections, i);
-        status = program_new(s, p->expr, &p->program, 1, 0);
+        status = program_new(s, p->expr, &p->program, !s->values_query, 0);
         if (status != DB_OK) return status;
     }
     for (i = 0; i < ds_vec_size(&s->write_exprs); i++) {
@@ -844,6 +860,10 @@ db_status_t db_compile(db_stmt_t *s)
                 s->aggregate_state_bytes += sizeof(db_average_t);
             }
         }
+    }
+    if (s->values_query) {
+        s->plan = "VALUES";
+        return db_values_types(s);
     }
     return describe_plan(s);
 }
