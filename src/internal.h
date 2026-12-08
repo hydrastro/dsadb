@@ -399,6 +399,7 @@ db_status_t db_numeric_op(db_t *db, db_op_t op, const db_value_t *a,
 int db_primary_key(const db_value_t *v, db_key_t *out);
 void db_decode_bigint(const db_key_t *key, db_value_t *out);
 void db_key_config(db_t *db, ds_rh_map_config_t *config);
+void db_plan_select_window(db_stmt_t *s);
 int db_compare_order(const void *a, const void *b, void *user);
 db_status_t db_sort_append(db_stmt_t *s, const db_value_t *values);
 db_status_t db_sort_finish(db_stmt_t *s);

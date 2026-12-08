@@ -570,6 +570,9 @@ prepared bind/execute/consume cycles, excluding setup and prepare. It has no
 disk, durability, concurrency, or network costs. Use
 `./build/bench 10000 10000` to repeat that configuration.
 
+[bench/README.md](bench/README.md) shows how to run the shared warm read
+workload against DSADB, SQLite, PostgreSQL and MariaDB on NixOS.
+
 See [docs/architecture.md](docs/architecture.md) for the module boundaries and
 milestones. The next storage work is reading
 table/index pages on demand so the working database can exceed the memory budget.

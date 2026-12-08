@@ -1,3 +1,11 @@
+# Unreleased
+
+- Choose a bounded DSA heap at execution time for eligible prepared queries
+  with parameterized LIMIT or OFFSET. Rebound windows that exceed the run
+  target use the regular sorter. See `db_sort_stats()` for the executed method.
+- Add a verified single-client read benchmark with DSADB, SQLite, PostgreSQL
+  and MariaDB adapters and JSON Lines output.
+
 # 0.16.0 — stable row IDs and page-backed snapshot reads
 
 - Add table-local row identities across transactions, recovery and compaction.

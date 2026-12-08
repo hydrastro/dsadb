@@ -895,6 +895,9 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         if (status == DB_OK) status = bound_count(stmt, stmt->offset_parameter, &stmt->offset);
         if (status != DB_OK) goto failed;
     }
+    if (stmt->kind == ST_SELECT && !stmt->explain_only &&
+        (stmt->limit_parameter || stmt->offset_parameter))
+        db_plan_select_window(stmt);
     if (stmt->lookup != NULL && !stmt->explain_only) {
         value = bound_value(stmt, stmt->lookup);
         if (stmt->lookup_row_id && value.type != DB_NULL) {

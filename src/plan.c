@@ -667,10 +667,24 @@ static void plan_id_order(db_stmt_t *s)
     ds_vec_clear(&s->order);
 }
 
+/* A prepared window can select a different output operator on each run. */
+void db_plan_select_window(db_stmt_t *s)
+{
+    size_t window;
+    s->keep = 0;
+    if (s->sorted_distinct || s->with_ties || !ds_vec_size(&s->order) ||
+        !s->limit || s->limit == DB_NONE || s->offset > DB_NONE - s->limit)
+        return;
+    window = s->limit + s->offset;
+    if (!s->sort_memory || window <= s->sort_memory / s->results.elem_size)
+        s->keep = window;
+}
+
 static db_status_t describe_plan(db_stmt_t *s)
 {
     const char *access, *group, *distinct, *sort, *part;
     size_t i, n;
+    int adaptive_top_n;
     access = s->insert_source ? "INSERT SELECT" : s->kind == ST_INSERT ? "INSERT VALUES" :
              s->lookup_row_id ? "SEARCH USING ROW ID" :
              s->lookup ? "SEARCH USING INTEGER PRIMARY KEY" :
@@ -683,8 +697,12 @@ static db_status_t describe_plan(db_stmt_t *s)
         else group = " | SORT GROUP";
     }
     distinct = s->sorted_distinct ? " | SORT DISTINCT" : s->distinct ? " | HASH DISTINCT" : "";
+    adaptive_top_n = !s->with_ties && (s->limit_parameter ||
+        (s->offset_parameter && s->limit > 0 && s->limit != DB_NONE));
     sort = s->id_order < 0 ? " | ROW ID DESC" : s->id_order > 0 ? " | ROW ID ASC" :
-           s->keep ? " | TOP-N" : ds_vec_size(&s->order) && !s->sorted_distinct ? " | SORT" : "";
+           s->keep ? " | TOP-N" :
+           ds_vec_size(&s->order) && !s->sorted_distinct ?
+           (adaptive_top_n ? " | SORT (ADAPTIVE TOP-N)" : " | SORT") : "";
     n = strlen(access) + strlen(group) + strlen(distinct) + strlen(sort) + 1;
     for (i = 0; i < ds_vec_size(&s->joins); i++)
         n += strlen(join_description((db_join_t *)ds_vec_at(&s->joins, i)));
@@ -807,9 +825,8 @@ db_status_t db_compile(db_stmt_t *s)
         /* An unordered stream stops as soon as its bounded set is full.
          * Grouped output must visit every group before applying its window. */
         if (fits && !s->grouped && !ds_vec_size(&s->order)) s->sorted_distinct = 0;
-        if (fits && !s->sorted_distinct && !s->with_ties && ds_vec_size(&s->order))
-            s->keep = window;
     }
+    if (!s->limit_parameter && !s->offset_parameter) db_plan_select_window(s);
     /* Pruning a left row could make its matching right row appear unmatched,
      * which matters for null-safe WHERE conditions on the extended prefix. */
     if (!s->preserves_right) plan_equality(s, NULL, s->where);

@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Single-session, warm, read-only SQL workload with verified results."""
+
+import argparse
+from contextlib import ExitStack, closing
+import ctypes as C
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import random
+import sqlite3
+import time
+
+
+class Vector(C.Structure):
+    _fields_ = [
+        ("type", C.c_int),
+        ("valid", C.POINTER(C.c_ubyte)),
+        ("integers", C.POINTER(C.c_long)),
+        ("texts", C.c_void_p),
+    ]
+
+
+class Batch(C.Structure):
+    _fields_ = [
+        ("row_count", C.c_size_t),
+        ("column_count", C.c_size_t),
+        ("columns", C.POINTER(Vector)),
+    ]
+
+
+class DsaDb:
+    """Integer-only adapter for this workload's SQL and result shape."""
+
+    def __init__(self, path):
+        self.lib = C.CDLL(str(Path(path).resolve()))
+        pointer = C.c_void_p
+        signatures = {
+            "db_open": ([pointer, C.POINTER(pointer)], C.c_int),
+            "db_close": ([pointer], C.c_int),
+            "db_prepare": ([pointer, C.c_char_p, C.POINTER(pointer)], C.c_int),
+            "db_bind_integer": ([pointer, C.c_size_t, C.c_long], C.c_int),
+            "db_execute": ([pointer], C.c_int),
+            "db_next": ([pointer, C.POINTER(C.POINTER(Batch))], C.c_int),
+            "db_finalize": ([pointer], None),
+        }
+        for name, (args, result) in signatures.items():
+            fn = getattr(self.lib, name)
+            fn.argtypes, fn.restype = args, result
+        self.db = pointer()
+        self.statements = {}
+        self.require(self.lib.db_open(None, C.byref(self.db)), "open")
+
+    @staticmethod
+    def require(status, operation):
+        if status != 0:
+            raise RuntimeError(f"DSADB status {status} during {operation}")
+
+    def execute(self, sql, args=()):
+        stmt = self.statements.get(sql)
+        if stmt is None:
+            stmt = C.c_void_p()
+            self.require(self.lib.db_prepare(self.db, sql.encode(), C.byref(stmt)), sql)
+            self.statements[sql] = stmt
+        for position, value in enumerate(args, 1):
+            self.require(self.lib.db_bind_integer(stmt, position, value), sql)
+        self.require(self.lib.db_execute(stmt), sql)
+        batch = C.POINTER(Batch)()
+        rows = []
+        while True:
+            status = self.lib.db_next(stmt, C.byref(batch))
+            if status == 2:
+                return rows
+            if status != 1:
+                self.require(status, sql)
+            data = batch.contents
+            if data.column_count != 1:
+                raise RuntimeError("expected one result column")
+            column = data.columns[0]
+            rows.extend(
+                (column.integers[i] if column.valid[i] else None,)
+                for i in range(data.row_count)
+            )
+
+    def close(self):
+        for stmt in self.statements.values():
+            self.lib.db_finalize(stmt)
+        self.require(self.lib.db_close(self.db), "close")
+
+
+def connect(stack, engine, library):
+    if engine == "dsadb":
+        db = stack.enter_context(closing(DsaDb(library)))
+        digest = hashlib.sha256(Path(library).read_bytes()).hexdigest()
+        return db.execute, "embedded C API via ctypes, prepared", f"sha256:{digest}"
+    if engine == "sqlite":
+        conn = stack.enter_context(closing(sqlite3.connect(":memory:")))
+
+        def execute(sql, args=()):
+            return conn.execute(sql, args).fetchall()
+        return execute, "embedded sqlite3, cached statements", sqlite3.sqlite_version
+
+    if engine == "postgres":
+        import psycopg
+
+        conn = stack.enter_context(psycopg.connect(os.environ["PG_DSN"], autocommit=True))
+        mode = "psycopg client/server, prepared parameterized statements"
+    else:
+        import pymysql
+
+        conn = stack.enter_context(closing(pymysql.connect(
+            read_default_file=os.environ["MARIADB_DEFAULTS"], autocommit=True,
+        )))
+        mode = "PyMySQL client/server, text protocol"
+
+    cursor = stack.enter_context(closing(conn.cursor()))
+
+    def execute(sql, args=()):
+        sql = sql.replace("?", "%s")
+        if engine == "postgres":
+            cursor.execute(sql, args or None, prepare=bool(args))
+        else:
+            cursor.execute(sql, args)
+        return list(cursor.fetchall()) if cursor.description else []
+
+    version = execute("SELECT VERSION()")[0][0]
+    return execute, mode, version
+
+
+def load(execute, engine, ids_by_payload):
+    # Server connections own temporary tables, so existing tables are untouched.
+    temporary = "TEMPORARY " if engine != "dsadb" else ""
+    storage = " ENGINE=InnoDB" if engine == "mariadb" else ""
+    execute(f"CREATE {temporary}TABLE dsadb_bench_items "
+            f"(id INTEGER PRIMARY KEY, payload INTEGER NOT NULL){storage}")
+    payload_by_id = [0] * len(ids_by_payload)
+    for payload, key in enumerate(ids_by_payload, 1):
+        payload_by_id[key] = payload
+    for first in range(0, len(payload_by_id), 1000):
+        execute("BEGIN")
+        for key in range(first, min(first + 1000, len(payload_by_id))):
+            execute("INSERT INTO dsadb_bench_items VALUES (?, ?)", (key, payload_by_id[key]))
+        execute("COMMIT")
+    if engine == "postgres":
+        execute("ANALYZE dsadb_bench_items")
+    return payload_by_id
+
+
+WORKLOADS = {
+    "point": "SELECT payload FROM dsadb_bench_items WHERE id = ?",
+    "scan": "SELECT SUM(payload) FROM dsadb_bench_items",
+    "topn": "SELECT id FROM dsadb_bench_items ORDER BY payload LIMIT ? OFFSET ?",
+}
+
+
+def workload(kind, ids_by_payload, payload_by_id, rng):
+    rows = len(ids_by_payload)
+    if kind == "point":
+        key = rng.randrange(rows)
+        return (key,), [(payload_by_id[key],)]
+    if kind == "scan":
+        return (), [(rows * (rows + 1) // 2,)]
+    offset = rng.randrange(min(32, rows))
+    count = min(10, rows - offset)
+    return (count, offset), [(key,) for key in ids_by_payload[offset:offset + count]]
+
+
+def measure(execute, kind, cases, warmup):
+    sql = WORKLOADS[kind]
+    latencies = []
+    checksum = 0
+    for i, (args, expected) in enumerate(cases):
+        start = time.perf_counter_ns()
+        actual = execute(sql, args)
+        elapsed = time.perf_counter_ns() - start
+        if actual != expected:
+            raise RuntimeError(f"{kind} with {args}: got {actual!r}, expected {expected!r}")
+        if i >= warmup:
+            latencies.append(elapsed)
+            checksum += sum(value for (value,) in actual)
+    latencies.sort()
+
+    def percentile(fraction):
+        return latencies[math.ceil(fraction * len(latencies)) - 1] / 1000
+
+    return {
+        "workload": kind, "samples": len(latencies), "errors": 0, "checksum": checksum,
+        "query_time_seconds": sum(latencies) / 1e9,
+        "ops_per_query_second": len(latencies) * 1e9 / sum(latencies),
+        "p50_us": percentile(0.50), "p95_us": percentile(0.95), "p99_us": percentile(0.99),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("engine", choices=("dsadb", "sqlite", "postgres", "mariadb"))
+    parser.add_argument("--library", default=Path(__file__).resolve().parents[1] / "build/libdsadb.so")
+    parser.add_argument("--workload", choices=(*WORKLOADS, "all"), default="all")
+    parser.add_argument("--rows", type=int, default=10_000)
+    parser.add_argument("--queries", type=int, default=1_000)
+    parser.add_argument("--warmup", type=int, default=100)
+    parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--seed", type=int, default=2023)
+    args = parser.parse_args()
+    if not 1 <= args.rows <= 65_535 or min(args.queries, args.repeat) < 1 or args.warmup < 0:
+        parser.error("rows must be 1..65535, queries and repeat positive, warmup nonnegative")
+    connection_setting = {"postgres": "PG_DSN", "mariadb": "MARIADB_DEFAULTS"}.get(args.engine)
+    if connection_setting and not os.environ.get(connection_setting):
+        parser.error(f"set {connection_setting} for the {args.engine} connection")
+    kinds = WORKLOADS if args.workload == "all" else (args.workload,)
+    with ExitStack() as stack:
+        execute, mode, version = connect(stack, args.engine, args.library)
+        ids_by_payload = list(range(args.rows))
+        random.Random(args.seed).shuffle(ids_by_payload)
+        payload_by_id = load(execute, args.engine, ids_by_payload)
+        for kind in kinds:
+            for repeat in range(args.repeat):
+                rng = random.Random(args.seed + repeat)
+                cases = [workload(kind, ids_by_payload, payload_by_id, rng)
+                         for _ in range(args.warmup + args.queries)]
+                result = measure(execute, kind, cases, args.warmup)
+                result.update(engine=args.engine, version=version, mode=mode,
+                              rows=args.rows, warmup=args.warmup, data_seed=args.seed, seed=args.seed + repeat,
+                              repeat=repeat + 1, platform=platform.platform(),
+                              python=platform.python_version())
+                print(json.dumps(result), flush=True)
+
+
+if __name__ == "__main__":
+    main()

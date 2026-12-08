@@ -1388,6 +1388,51 @@ static void test_spill_lifetimes(void)
     db_finalize(a); close_db(db);
 }
 
+static void test_parameterized_top_n(void)
+{
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *batch;
+    db_sort_stats_t stats;
+
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE items(id INT PRIMARY KEY)");
+    execute(db, "INSERT INTO items VALUES (1),(4),(2),(3)");
+    db_set_sort_memory(db, 256);
+    s = prepare(db, "SELECT id FROM items ORDER BY id DESC LIMIT ? OFFSET ?");
+    CHECK(strstr(db_explain(s), "ADAPTIVE TOP-N") != NULL);
+
+    CHECK(db_bind_integer(s, 1, 1) == DB_OK);
+    CHECK(db_bind_integer(s, 2, 1) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &batch) == DB_ROW);
+    CHECK(batch->row_count == 1 && batch->columns[0].integers[0] == 3);
+    db_sort_stats(s, &stats);
+    CHECK(stats.method == DB_SORT_TOP_N && stats.input_rows == 4);
+
+    db_reset(s);
+    CHECK(db_bind_integer(s, 1, 1000) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &batch) == DB_ROW);
+    CHECK(batch->row_count == 3 && batch->columns[0].integers[0] == 3 &&
+          batch->columns[0].integers[2] == 1);
+    db_sort_stats(s, &stats);
+    CHECK(stats.method == DB_SORT_MEMORY || stats.method == DB_SORT_EXTERNAL);
+    CHECK(db_next(s, &batch) == DB_DONE);
+
+    CHECK(db_bind_integer(s, 1, 0) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &batch) == DB_DONE);
+    db_sort_stats(s, &stats);
+    CHECK(stats.method == DB_SORT_NONE);
+
+    CHECK(db_bind_integer(s, 1, 1) == DB_OK);
+    CHECK(db_bind_integer(s, 2, 0) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &batch) == DB_ROW);
+    CHECK(batch->row_count == 1 && batch->columns[0].integers[0] == 4);
+    db_sort_stats(s, &stats);
+    CHECK(stats.method == DB_SORT_TOP_N);
+    db_finalize(s);
+    close_db(db);
+}
+
 static void test_hash_join_budget(void)
 {
     static const char filler[65536] = {0};
@@ -2123,6 +2168,7 @@ int main(void)
     test_bounded_ordering();
     test_distinct_budget();
     test_spill_lifetimes();
+    test_parameterized_top_n();
     test_hash_join_budget();
     test_named_joins();
     test_composite_join_work();
