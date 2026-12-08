@@ -3,7 +3,8 @@
 A snapshot is a complete image of an in-memory database on a local POSIX
 filesystem. The C89 codec uses DSA's two-frame pager, POSIX page store and
 IEEE CRC-32. The database allocator accounts for the codec's heap usage.
-Each reopened instance holds its full working set in memory.
+The SQL loader reconstructs the full working set in memory. The sequential
+visitor retains the schemas and one decoded row.
 
 ## Page layout
 
@@ -30,11 +31,21 @@ contain 1 through 4,294,967,295 complete pages.
 | Record | Fields in stream order |
 | --- | --- |
 | Database | Unsigned 32-bit table count, followed by that many tables |
-| Table | Name, one-byte column count, column definitions in declaration order, unsigned 32-bit row count, rows |
+| Table | Name, width byte, column definitions in declaration order, literal defaults, unsigned 32-bit live row count, optional ID high-water mark, rows |
 | Name | One-byte length (1–63), followed by exactly those name bytes, with no embedded NUL |
-| Column | Name, one-byte type, one-byte flags, optional character bound |
-| Row | One cell for each declared column, in declaration order |
+| Column | Name, one-byte type, one-byte flags, optional type parameters |
+| Row | Optional unsigned 32-bit row ID, then one cell per declared column in declaration order |
 | Cell | One-byte presence flag. Zero ends a NULL cell. One introduces the typed value |
+
+The low seven bits of the width byte contain the number of columns (1–64).
+Bit 7 signals an explicit ID block. When set, the row count is followed by
+the highest issued ID (u32). Each row begins with a positive u32 ID. IDs
+must strictly increase and must be at most the high-water mark. An empty
+table can retain a positive high-water mark after deletion. When bit 7 is
+clear, IDs are implicit from 1 through the live row count. The writer emits
+the implicit encoding whenever these sequences coincide. Readers before
+0.16.0 reject the flagged width. A legacy image carries no information about
+identities of rows deleted before the image was written.
 
 Type codes are 1 for INTEGER, 2 for BOOLEAN and 3 for TEXT. An INTEGER is a
 32-bit two's-complement value on disk. BOOLEAN uses one byte, zero or one.

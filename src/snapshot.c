@@ -172,13 +172,16 @@ static void write_row(snapshot_stream_t *s, db_table_t *table, const db_value_t 
         write_cell(s, (db_column_t *)ds_vec_at(&table->columns, i), &row[i]);
 }
 
-static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots)
+static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, int full_image)
 {
-    size_t i, width;
+    size_t i, width, live;
     db_column_t *col;
+    int explicit_ids;
     width = ds_vec_size(&table->columns);
+    live = slots ? slots - table->holes : 0;
+    explicit_ids = full_image && table->last_id != live;
     write_name(s, table->name);
-    write_byte(s, (int)width);
+    write_byte(s, (int)width | (explicit_ids ? 128 : 0));
     for (i = 0; i < width; i++) {
         col = (db_column_t *)ds_vec_at(&table->columns, i);
         write_name(s, col->name);
@@ -196,11 +199,15 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots)
         col = (db_column_t *)ds_vec_at(&table->columns, i);
         if (col->has_default && !col->clock_default) write_cell(s, col, &col->default_value);
     }
-    write_u32(s, slots ? slots - table->holes : 0);
+    write_u32(s, live);
+    if (explicit_ids) write_u32(s, table->last_id);
     for (i = 0; i < slots && s->status == DB_OK; i++) {
         db_value_t *row;
-        row = *(db_value_t **)ds_vec_at(&table->rows, i);
-        if (row != NULL) write_row(s, table, row);
+        row = db_slot(table, i)->row;
+        if (row != NULL) {
+            if (explicit_ids) write_u32(s, db_slot(table, i)->id);
+            write_row(s, table, row);
+        }
     }
 }
 
@@ -219,7 +226,7 @@ db_status_t db_snapshot_encode(db_t *db, ds_page_store_t *store)
     while (s.status == DB_OK && ds_swiss_map_next(&db->catalog, &cursor, &key, &value)) {
         db_table_t *table;
         table = *(db_table_t **)value;
-        write_table(&s, table, ds_vec_size(&table->rows));
+        write_table(&s, table, ds_vec_size(&table->rows), 1);
     }
     if (s.status == DB_OK) finish_page(&s, 1);
     if (s.status == DB_OK) {
@@ -416,16 +423,19 @@ static db_value_t *read_values(snapshot_stream_t *s, db_table_t *table)
     return row;
 }
 
-static void read_row(snapshot_stream_t *s, db_table_t *table)
+static void read_row(snapshot_stream_t *s, db_table_t *table, unsigned long id)
 {
     db_value_t *row;
     size_t pos, width;
     db_key_t key;
+    db_row_slot_t slot;
     row = read_values(s, table);
     if (row == NULL) return;
     width = ds_vec_size(&table->columns);
     pos = ds_vec_size(&table->rows);
-    if (ds_vec_push(&table->rows, &row) != DS_OK)
+    slot.row = row;
+    slot.id = id;
+    if (ds_vec_push(&table->rows, &slot) != DS_OK)
         s->status = db_alloc_error(s->db);
     if (s->status != DB_OK) { db_row_destroy(s->db, row, width); return; }
     if (table->primary != DB_NONE) {
@@ -436,16 +446,95 @@ static void read_row(snapshot_stream_t *s, db_table_t *table)
     }
 }
 
-static void read_table(snapshot_stream_t *s)
+typedef struct snapshot_ids {
+    unsigned long previous, maximum;
+    int explicit_ids;
+} snapshot_ids_t;
+
+static unsigned long next_id(snapshot_stream_t *s, snapshot_ids_t *ids)
+{
+    unsigned long id;
+    id = ids->explicit_ids ? read_u32(s) : ids->previous + 1;
+    if (id <= ids->previous || id > ids->maximum) corrupt(s);
+    ids->previous = id;
+    return id;
+}
+
+/* Keep only schemas, the two pager frames and the current decoded row. */
+static void visit_rows(snapshot_stream_t *s, db_table_t *table, unsigned long rows,
+                       db_snapshot_visitor_t *visitor, snapshot_ids_t *ids)
+{
+    db_snapshot_column_t columns[DB_MAX_COLUMNS];
+    db_vector_t vectors[DB_MAX_COLUMNS];
+    unsigned char valid[DB_MAX_COLUMNS];
+    db_text_t texts[DB_MAX_COLUMNS];
+    char formatted[DB_MAX_COLUMNS][DB_NUMBER_BUFFER];
+    long integers[DB_MAX_COLUMNS];
+    db_column_t *col;
+    db_value_t *row;
+    db_batch_t batch;
+    size_t i, width;
+    unsigned long id;
+    int selected;
+    width = ds_vec_size(&table->columns);
+    selected = !visitor->name || strcmp(visitor->name, table->name) == 0;
+    if (selected) {
+        visitor->found = 1;
+        for (i = 0; i < width; i++) {
+            col = (db_column_t *)ds_vec_at(&table->columns, i);
+            columns[i].name = col->name;
+            columns[i].type = vectors[i].type = col->type;
+            columns[i].primary = col->primary;
+            columns[i].not_null = col->not_null;
+            columns[i].smallint = col->smallint;
+            columns[i].fixed_char = col->fixed_char;
+            columns[i].has_default = col->has_default;
+            columns[i].char_limit = col->char_limit;
+            columns[i].precision = col->precision;
+            columns[i].scale = col->scale;
+            vectors[i].valid = &valid[i];
+            if (col->type == DB_INTEGER || col->type == DB_BOOLEAN) {
+                vectors[i].integers = &integers[i];
+                vectors[i].texts = NULL;
+            } else {
+                vectors[i].texts = &texts[i];
+                vectors[i].integers = NULL;
+                texts[i].data = formatted[i];
+            }
+        }
+        if (visitor->table)
+            s->status = visitor->table(visitor->user, table->name, width, columns, rows);
+    }
+    batch.row_count = 1;
+    batch.column_count = width;
+    batch.columns = vectors;
+    while (s->status == DB_OK && rows != 0) {
+        id = next_id(s, ids);
+        if (s->status != DB_OK) return;
+        row = read_values(s, table);
+        if (!row) return;
+        if (selected && visitor->row) {
+            for (i = 0; i < width; i++) db_store_vector_value(&vectors[i], 0, &row[i]);
+            s->status = visitor->row(visitor->user, id, &batch);
+        }
+        db_row_destroy(s->db, row, width);
+        rows--;
+    }
+}
+
+static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
 {
     char name[64], names[DB_MAX_COLUMNS][64];
     db_column_t cols[DB_MAX_COLUMNS];
     db_table_t *table;
-    unsigned long rows;
+    unsigned long rows, id;
+    snapshot_ids_t ids;
     int width, i, j, type, flags, primary;
     memset(cols, 0, sizeof(cols));
     read_name(s, name);
     width = read_byte(s);
+    ids.explicit_ids = (width & 128) != 0;
+    width &= 127;
     if (width < 1 || width > DB_MAX_COLUMNS) { corrupt(s); return; }
     primary = 0;
     for (i = 0; i < width && s->status == DB_OK; i++) {
@@ -493,15 +582,25 @@ static void read_table(snapshot_stream_t *s)
     for (i = 0; i < width && s->status == DB_OK; i++)
         if (cols[i].has_default && !cols[i].clock_default) read_cell(s, &cols[i], &cols[i].default_value);
     rows = read_u32(s);
+    ids.previous = 0;
+    ids.maximum = ids.explicit_ids ? read_u32(s) : rows;
+    if (rows > ids.maximum) corrupt(s);
     if (s->status == DB_OK)
         s->status = db_create_table(s->db, name, cols, (size_t)width, &table);
     for (i = 0; i < width; i++) db_value_release(s->db, &cols[i].default_value);
     if (s->status == DB_CONSTRAINT)
         s->status = db_fail(s->db, DB_CORRUPT, 0, "duplicate table in snapshot");
-    while (s->status == DB_OK && rows != 0) { read_row(s, table); rows--; }
+    if (s->status != DB_OK) return;
+    table->last_id = ids.maximum;
+    if (visitor != NULL) { visit_rows(s, table, rows, visitor, &ids); return; }
+    while (s->status == DB_OK && rows != 0) {
+        id = next_id(s, &ids);
+        if (s->status == DB_OK) read_row(s, table, id);
+        rows--;
+    }
 }
 
-db_status_t db_snapshot_decode(db_t *db, ds_page_store_t *store)
+db_status_t db_snapshot_read(db_t *db, ds_page_store_t *store, db_snapshot_visitor_t *visitor)
 {
     snapshot_stream_t s;
     ds_status_t rc;
@@ -510,10 +609,15 @@ db_status_t db_snapshot_decode(db_t *db, ds_page_store_t *store)
     rc = ds_pager_init(&s.pager, store, 2, NULL, &db->context);
     if (rc != DS_OK) return db_store_error(db, rc);
     tables = read_u32(&s);
-    while (s.status == DB_OK && tables != 0) { read_table(&s); tables--; }
+    while (s.status == DB_OK && tables != 0) { read_table(&s, visitor); tables--; }
     if (s.position != s.used || s.pages_seen != ds_pager_page_count(&s.pager)) corrupt(&s);
     ds_pager_discard(&s.pager);
     return s.status;
+}
+
+db_status_t db_snapshot_decode(db_t *db, ds_page_store_t *store)
+{
+    return db_snapshot_read(db, store, NULL);
 }
 
 /* One SQL commit occupies a page-aligned segment. The caller issues the
@@ -531,7 +635,7 @@ static void write_changes(snapshot_stream_t *s)
         table = entry->table;
         if (entry->kind == ST_CREATE) {
             write_byte(s, 1);
-            write_table(s, table, entry->count);
+            write_table(s, table, entry->count, entry->full_table_image);
         } else if (entry->kind == ST_INSERT) {
             write_byte(s, 2);
             write_name(s, table->name);
@@ -572,7 +676,7 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact)
         while (s.status == DB_OK && ds_swiss_map_next(&db->catalog, &cursor, &key, &value)) {
             table = *(db_table_t **)value;
             write_byte(&s, 1);
-            write_table(&s, table, ds_vec_size(&table->rows));
+            write_table(&s, table, ds_vec_size(&table->rows), 1);
         }
     } else write_changes(&s);
     if (s.status == DB_OK) finish_page(&s, 1);
@@ -608,7 +712,11 @@ static void read_insert(snapshot_stream_t *s)
     if (found == NULL || first != ds_vec_size(&(*found)->rows) || !count) {
         corrupt(s); return;
     }
-    while (count != 0 && s->status == DB_OK) { read_row(s, *found); count--; }
+    if (count > DB_ROW_ID_MAX - (*found)->last_id) { corrupt(s); return; }
+    while (count != 0 && s->status == DB_OK) {
+        read_row(s, *found, ++(*found)->last_id);
+        count--;
+    }
 }
 
 static void read_edits(snapshot_stream_t *s, db_kind_t kind)
@@ -634,7 +742,7 @@ static void read_edits(snapshot_stream_t *s, db_kind_t kind)
             corrupt(s); break;
         }
         edit.position = (size_t)pos;
-        edit.before = *(db_value_t **)ds_vec_at(&change.table->rows, edit.position);
+        edit.before = db_slot(change.table, edit.position)->row;
         edit.after = NULL;
         if (edit.before == NULL) { corrupt(s); break; }
         if (ds_vec_push(&change.items, &edit) != DS_OK) { s->status = db_alloc_error(s->db); break; }
@@ -662,7 +770,7 @@ db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal)
         if (!records) corrupt(&s);
         while (records != 0 && s.status == DB_OK) {
             tag = read_byte(&s);
-            if (tag == 1) read_table(&s);
+            if (tag == 1) read_table(&s, NULL);
             else if (tag == 2) read_insert(&s);
             else if (tag == 3 || tag == 4) read_edits(&s, tag == 3 ? ST_UPDATE : ST_DELETE);
             else corrupt(&s);

@@ -59,10 +59,17 @@ typedef struct db_column {
     int primary;
 } db_column_t;
 
+typedef struct db_row_slot {
+    db_value_t *row;
+    unsigned long id;
+} db_row_slot_t;
+#define DB_ROW_ID_MAX 4294967295UL
+
 typedef struct db_table {
     char *name;
     ds_vec_t columns;
-    ds_vec_t rows;                 /* db_value_t*; rows own copied texts. */
+    ds_vec_t rows;                 /* db_row_slot_t, in increasing ID order. */
+    unsigned long last_id;
     size_t holes;                  /* Deleted row slots keep physical ordinals stable. */
     size_t plan_refs;
     int detached;
@@ -76,7 +83,7 @@ typedef struct db_chunk {
 } db_chunk_t;
 
 typedef enum db_op {
-    OP_LITERAL, OP_COLUMN, OP_PARAM, OP_AGG, OP_GROUP, OP_STAR, OP_DEFAULT, OP_CLOCK,
+    OP_LITERAL, OP_COLUMN, OP_PARAM, OP_AGG, OP_GROUP, OP_STAR, OP_DEFAULT, OP_CLOCK, OP_ROW_ID,
     OP_NEG, OP_POS, OP_NOT, OP_IS_NULL, OP_IS_NOT_NULL,
     OP_IS_TRUE, OP_IS_FALSE, OP_IS_UNKNOWN, OP_IS_NOT_TRUE, OP_IS_NOT_FALSE, OP_IS_NOT_UNKNOWN,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_REM,
@@ -86,6 +93,7 @@ typedef enum db_op {
     OP_NULLIF, OP_GREATEST, OP_LEAST, OP_COALESCE, OP_CASE, OP_SIMPLE_CASE,
     OP_IN, OP_BETWEEN, OP_BETWEEN_SYMMETRIC, OP_LIKE, OP_SUBSTRING, OP_POSITION, OP_CAST, OP_ROUND, OP_TRUNC, OP_FLOOR, OP_CEIL,
     OP_LEFT, OP_RIGHT, OP_STARTS_WITH, OP_ENDS_WITH, OP_BITS,
+    OP_BITAND, OP_BITOR, OP_BITXOR, OP_BITNOT, OP_BIT_COUNT,
     OP_YEAR, OP_MONTH, OP_DAY, OP_QUARTER, OP_DOY, OP_ISODOW, OP_WEEK, OP_ISOYEAR,
     OP_HOUR, OP_MINUTE, OP_SECOND, OP_MICROSECOND,
     OP_MAKE_DATE, OP_MAKE_TIME, OP_MAKE_TIMESTAMP, OP_DATE_TRUNC, OP_TIMESTAMPADD, OP_TIMESTAMPDIFF
@@ -96,7 +104,8 @@ typedef enum db_time_unit {
     UNIT_SECOND, UNIT_MILLISECOND, UNIT_MICROSECOND, UNIT_INVALID
 } db_time_unit_t;
 
-typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_EVERY, AGG_BOOL_OR, AGG_AVG } db_aggregate_kind_t;
+typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_EVERY, AGG_BOOL_OR, AGG_AVG,
+    AGG_BIT_AND, AGG_BIT_OR, AGG_BIT_XOR } db_aggregate_kind_t;
 typedef enum db_join_kind { JOIN_NONE, JOIN_INNER, JOIN_LEFT, JOIN_CROSS, JOIN_RIGHT, JOIN_FULL } db_join_kind_t;
 
 typedef struct db_expr {
@@ -190,6 +199,7 @@ typedef struct db_join {
     db_table_t *table;
     db_expr_t *on;
     db_program_t *predicate;
+    unsigned long current_id;
     size_t start, width;           /* Column range in the joined row. */
     size_t probe;                  /* Earlier input column, or DB_NONE for a scan. */
     size_t hash_column;            /* Right column for a transient equality index. */
@@ -245,6 +255,7 @@ typedef struct db_change {
     db_kind_t kind;
     db_table_t *table;
     size_t first, count;
+    int full_table_image;
     ds_vec_t items;                 /* db_edit_t for UPDATE/DELETE, row pointers for live INSERT */
 } db_change_t;
 
@@ -294,6 +305,8 @@ struct db_stmt {
     ds_vec_t joins;                /* Left-deep FROM list of db_join_t. */
     db_expr_t *having;
     db_program_t *having_predicate;
+    unsigned long left_id;
+    int lookup_row_id, id_order; /* -1 descending, +1 ascending, 0 unspecified. */
     size_t left_width, input_width, join_depth;
     size_t drain_join, join_floor;
     int preserves_right;
@@ -322,7 +335,9 @@ struct db_stmt {
     int has_average;
     db_expr_t *where;
     db_program_t *predicate;
-    db_expr_t *lookup;
+    db_expr_t *lookup, *lower_id, *upper_id;
+    int lower_open, upper_open;
+    size_t scan_first, scan_end;
     char *plan;
     ds_vec_t targets;       /* Named targets, in VALUES order. */
     size_t insert_width;
@@ -373,6 +388,7 @@ int db_is_wide(int type);
 void db_widen(db_value_t *value, int type);
 db_status_t db_parse_number(db_t *db, const char *str, size_t size, int negative,
                             db_type_t type, size_t offset, db_value_t *out);
+void db_bitwise(db_op_t op, const db_value_t *left, const db_value_t *right, db_value_t *out);
 size_t db_format_number(const db_value_t *value, char *out);
 db_status_t db_numeric_assign(db_t *db, const db_column_t *column,
                               const db_value_t *source, db_value_t *out);
@@ -393,6 +409,7 @@ db_status_t db_sort_next_record(db_stmt_t *s, const db_value_t **row);
 db_status_t db_distinct_add(db_stmt_t *s, db_aggregate_t *agg, const db_value_t *value);
 db_status_t db_distinct_finish(db_stmt_t *s, db_value_t *state);
 void db_distinct_close(db_stmt_t *s, db_aggregate_t *agg);
+void db_store_vector_value(db_vector_t *vector, size_t pos, const db_value_t *value);
 db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, db_value_t value);
 db_status_t db_visible_start(db_stmt_t *s);
 db_status_t db_visible_join(db_stmt_t *s, db_join_t *join);
@@ -445,6 +462,8 @@ void db_value_clear(db_value_t *value);
 void db_value_release(db_t *db, db_value_t *value);
 db_status_t db_create_table(db_t *db, const char *name, const db_column_t *columns,
                             size_t width, db_table_t **out);
+db_value_t db_row_id_value(unsigned long id);
+db_row_slot_t *db_slot(db_table_t *table, size_t position);
 void db_row_destroy(db_t *db, db_value_t *row, size_t width);
 void db_table_destroy(db_t *db, db_table_t *table);
 

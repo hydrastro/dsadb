@@ -70,6 +70,11 @@ db_status_t db_open(const db_config_t *config, db_t **out)
     return DB_OK;
 }
 
+db_row_slot_t *db_slot(db_table_t *table, size_t position)
+{
+    return (db_row_slot_t *)ds_vec_at(&table->rows, position);
+}
+
 void db_row_destroy(db_t *db, db_value_t *row, size_t width)
 {
     size_t i;
@@ -85,7 +90,7 @@ void db_table_destroy(db_t *db, db_table_t *table)
     db_value_t *row;
     if (table == NULL) return;
     for (i = 0; i < ds_vec_size(&table->rows); i++) {
-        row = *(db_value_t **)ds_vec_at(&table->rows, i);
+        row = db_slot(table, i)->row;
         db_row_destroy(db, row, ds_vec_size(&table->columns));
     }
     for (i = 0; i < ds_vec_size(&table->columns); i++) {
@@ -495,7 +500,7 @@ db_status_t db_create_table(db_t *db, const char *name, const db_column_t *colum
     if (table == NULL) return db_alloc_error(db);
     table->primary = DB_NONE;
     ds_vec_init(&table->columns, sizeof(db_column_t), &db->context);
-    ds_vec_init(&table->rows, sizeof(db_value_t *), &db->context);
+    ds_vec_init(&table->rows, sizeof(db_row_slot_t), &db->context);
     db_key_config(db,&config);
     if (ds_rh_map_init(&table->index, &config, 0) != DS_OK) goto failed;
     table->name = db_copy(db, name, strlen(name));
@@ -660,7 +665,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_change_t *record)
     if (stmt->upsert) { status = db_upsert(stmt, &pending); goto done; }
     count = ds_vec_size(&pending);
     if (!count) goto done;
-    if (count > DB_NONE - ds_vec_size(&table->rows)) {
+    if (count > DB_ROW_ID_MAX - table->last_id || count > DB_NONE - ds_vec_size(&table->rows)) {
         status = db_fail(db, DB_LIMIT, 0, "row count overflow"); goto done;
     }
     position = ds_vec_size(&table->rows);
@@ -681,8 +686,14 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_change_t *record)
             published++;
         }
     }
-    if (ds_vec_append(&table->rows, ds_vec_data(&pending), count) != DS_OK) {
+    if (ds_vec_resize(&table->rows, position + count, NULL) != DS_OK) {
         status = db_fail(db, DB_ERROR, 0, "reserved row insertion failed"); goto done;
+    }
+    for (i = 0; i < count; i++) {
+        db_row_slot_t *slot;
+        slot = db_slot(table, position + i);
+        slot->row = *(db_value_t **)ds_vec_at(&pending, i);
+        slot->id = ++table->last_id;
     }
     stmt->changes = count;
     if (db->transaction || db->live != NULL) {
@@ -811,6 +822,32 @@ static db_status_t bound_count(db_stmt_t *stmt, size_t index, size_t *out)
     return DB_OK;
 }
 
+static db_value_t bound_value(db_stmt_t *s, const db_expr_t *expr)
+{
+    if (expr->op == OP_PARAM)
+        return ((db_parameter_t *)ds_vec_at(&s->parameters, expr->index))->value;
+    return expr->value;
+}
+
+/* Return the first slot >= bound, or > bound when after_equal is set.
+ * Compare exact numeric values so fractional and out-of-range bounds work. */
+static size_t row_id_boundary(db_table_t *table, const db_value_t *bound, int after_equal)
+{
+    size_t low, high, mid;
+    int cmp;
+    db_value_t id;
+    low = 0;
+    high = ds_vec_size(&table->rows);
+    while (low < high) {
+        mid = low + (high-low)/2;
+        id = db_row_id_value(db_slot(table, mid)->id);
+        cmp = db_compare_values(&id, bound);
+        if (cmp < 0 || (!cmp && after_equal)) low = mid + 1;
+        else high = mid;
+    }
+    return low;
+}
+
 db_status_t db_execute(db_stmt_t *stmt)
 {
     return execute_at(stmt,NULL);
@@ -822,7 +859,6 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     size_t *position;
     db_key_t key;
     db_program_t *program;
-    db_parameter_t *parameter;
     db_value_t value;
     db_status_t status;
     if (stmt == NULL) return DB_ERROR;
@@ -860,15 +896,31 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         if (status != DB_OK) goto failed;
     }
     if (stmt->lookup != NULL && !stmt->explain_only) {
-        value = stmt->lookup->value;
-        if (stmt->lookup->op == OP_PARAM) {
-            parameter = (db_parameter_t *)ds_vec_at(&stmt->parameters, stmt->lookup->index);
-            value = parameter->value;
-        }
-        if (db_primary_key(&value,&key)) {
+        value = bound_value(stmt, stmt->lookup);
+        if (stmt->lookup_row_id && value.type != DB_NULL) {
+            size_t pos;
+            pos = row_id_boundary(stmt->table, &value, 0);
+            /* The residual equality checks the candidate's ID. */
+            if (pos < ds_vec_size(&stmt->table->rows)) stmt->point_row = pos;
+        } else if (!stmt->lookup_row_id && db_primary_key(&value, &key)) {
             position = (size_t *)ds_rh_map_get(&stmt->table->index, &key);
             if (position != NULL) stmt->point_row = *position;
         }
+    }
+    if (!stmt->lookup && (stmt->lower_id || stmt->upper_id) && !stmt->explain_only) {
+        stmt->scan_first = 0;
+        stmt->scan_end = ds_vec_size(&stmt->table->rows);
+        if (stmt->lower_id) {
+            value = bound_value(stmt, stmt->lower_id);
+            stmt->scan_first = value.type == DB_NULL ? stmt->scan_end :
+                row_id_boundary(stmt->table, &value, stmt->lower_open);
+        }
+        if (stmt->upper_id) {
+            value = bound_value(stmt, stmt->upper_id);
+            stmt->scan_end = value.type == DB_NULL ? 0 :
+                row_id_boundary(stmt->table, &value, !stmt->upper_open);
+        }
+        if (stmt->scan_first > stmt->scan_end) stmt->scan_first = stmt->scan_end;
     }
     if (stmt->kind >= ST_BEGIN) status = db_control(stmt);
     else if (stmt->kind != ST_SELECT) status = execute_write(stmt);

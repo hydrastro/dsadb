@@ -41,6 +41,30 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
     return found ? DB_OK : db_fail(s->db, DB_NOT_FOUND, expr->offset, "unknown column");
 }
 
+static db_status_t bind_row_id(db_stmt_t *s, db_expr_t *expr)
+{
+    size_t i;
+    db_join_t *join;
+    if (!s->table || (s->kind == ST_INSERT && !s->binding_upsert))
+        return db_fail(s->db, DB_NOT_FOUND, expr->offset, "ROW_ID requires a stored input row");
+    expr->value.type = DB_BIGINT;
+    if (!expr->qualifier && ds_vec_size(&s->joins))
+        return db_fail(s->db, DB_TYPE, expr->offset, "qualify ROW_ID in a join");
+    if (!expr->qualifier || !strcmp(expr->qualifier, s->alias)) {
+        expr->index = 0;
+        return DB_OK;
+    }
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        join = (db_join_t *)ds_vec_at(&s->joins, i);
+        if (!join->table) break;
+        if (!strcmp(expr->qualifier, join->alias)) {
+            expr->index = i + 1;
+            return DB_OK;
+        }
+    }
+    return db_fail(s->db, DB_NOT_FOUND, expr->offset, "unknown ROW_ID source");
+}
+
 static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
 {
     size_t i;
@@ -83,7 +107,8 @@ static db_status_t bind_aggregate(db_stmt_t *s, db_expr_t *expr, size_t depth)
     db_status_t status;
     aggregate.average_offset = 0;
     aggregate.kind = expr->aggregate;
-    aggregate.distinct = expr->distinct && (aggregate.kind == AGG_COUNT || aggregate.kind == AGG_SUM || aggregate.kind == AGG_AVG);
+    aggregate.distinct = expr->distinct && (aggregate.kind == AGG_COUNT || aggregate.kind == AGG_SUM ||
+                        aggregate.kind == AGG_AVG || aggregate.kind == AGG_BIT_XOR);
     aggregate.seen = NULL;
     aggregate.distinct_run = NULL;
     aggregate.argument = NULL;
@@ -132,8 +157,8 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
             status = emit(s, program, expr->right, depth + 1, allow_aggregates);
             if (status != DB_OK) return status;
         }
-        if (expr->op == OP_COLUMN) {
-            status = bind_column(s, expr);
+        if (expr->op == OP_COLUMN || expr->op == OP_ROW_ID) {
+            status = expr->op == OP_ROW_ID ? bind_row_id(s, expr) : bind_column(s, expr);
             if (status != DB_OK) return status;
         }
     }
@@ -428,7 +453,7 @@ static db_status_t bind_group_output(db_stmt_t *s, db_program_t *program)
             ins.index = slot;
             read += best;
         } else {
-            if (ins.op == OP_COLUMN)
+            if (ins.op == OP_COLUMN || ins.op == OP_ROW_ID)
                 return db_fail(s->db, DB_TYPE, ins.offset, "column must be grouped or aggregated");
             read++;
         }
@@ -500,6 +525,38 @@ db_status_t db_join_add_key(db_stmt_t *s, db_join_t *join, size_t left, size_t r
     return DB_OK;
 }
 
+static int is_bound_value(const db_expr_t *expr)
+{
+    return expr->op == OP_LITERAL || expr->op == OP_PARAM;
+}
+
+static void plan_id_range(db_stmt_t *s, db_expr_t *expr)
+{
+    db_expr_t *source, *bound;
+    int lower, open;
+    source = expr->left;
+    if (expr->op == OP_BETWEEN) {
+        if (source->op != OP_ROW_ID || source->index) return;
+        bound = source->next;
+        if (is_bound_value(bound)) { s->lower_id = bound; s->lower_open = 0; }
+        bound = bound->next;
+        if (is_bound_value(bound)) { s->upper_id = bound; s->upper_open = 0; }
+        return;
+    }
+    if (expr->op < OP_LT || expr->op > OP_GE) return;
+    lower = expr->op == OP_GT || expr->op == OP_GE;
+    open = expr->op == OP_GT || expr->op == OP_LT;
+    bound = expr->right;
+    if (is_bound_value(source)) {
+        source = expr->right;
+        bound = expr->left;
+        lower = !lower;
+    }
+    if (source->op != OP_ROW_ID || source->index || !is_bound_value(bound)) return;
+    if (lower) { s->lower_id = bound; s->lower_open = open; }
+    else { s->upper_id = bound; s->upper_open = open; }
+}
+
 static db_status_t plan_equality(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
 {
     db_expr_t *column, *key;
@@ -509,13 +566,22 @@ static db_status_t plan_equality(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
         status = plan_equality(s, join, expr->left);
         return status == DB_OK ? plan_equality(s, join, expr->right) : status;
     }
-    if (expr->op != OP_EQ && expr->op != OP_NOT_DISTINCT) return DB_OK;
+    if (expr->op != OP_EQ && expr->op != OP_NOT_DISTINCT) {
+        if (!join && s->table) plan_id_range(s, expr);
+        return DB_OK;
+    }
     column = expr->left; key = expr->right;
     if (!join) {
-        if (s->lookup || !s->table || s->table->primary == DB_NONE) return DB_OK;
-        if (key->op == OP_COLUMN) { column = expr->right; key = expr->left; }
-        if (column->op == OP_COLUMN && column->index == s->table->primary &&
-            (key->op == OP_LITERAL || key->op == OP_PARAM)) s->lookup = key;
+        if (s->lookup || !s->table) return DB_OK;
+        if (column->op == OP_LITERAL || column->op == OP_PARAM) {
+            column = expr->right; key = expr->left;
+        }
+        if (key->op != OP_LITERAL && key->op != OP_PARAM) return DB_OK;
+        if (column->op == OP_ROW_ID && column->index == 0) {
+            s->lookup_row_id = 1;
+            s->lookup = key;
+        } else if (column->op == OP_COLUMN && column->index == s->table->primary)
+            s->lookup = key;
         return DB_OK;
     }
     if (column->op != OP_COLUMN || key->op != OP_COLUMN) return DB_OK;
@@ -577,12 +643,38 @@ static const char *join_description(db_join_t *j)
     return plans[j->kind][j->hash_column != DB_NONE ? (j->key_count > 1 ? 3 : 2) : j->probe != DB_NONE ? 1 : 0];
 }
 
+/* A single stored input has unique IDs and its slots already follow ID order. */
+static void plan_id_order(db_stmt_t *s)
+{
+    db_order_t *key;
+    db_projection_t *projection;
+    db_program_t *program;
+    db_instruction_t *ins;
+    if (!s->table || s->grouped || s->distinct || ds_vec_size(&s->joins) ||
+        ds_vec_size(&s->order) != 1) return;
+    key = (db_order_t *)ds_vec_at(&s->order, 0);
+    program = key->program;
+    if (!program) {
+        projection = (db_projection_t *)ds_vec_at(&s->projections, key->slot);
+        program = projection->program;
+    }
+    if (!program || ds_vec_size(&program->code) != 1) return;
+    ins = (db_instruction_t *)ds_vec_at(&program->code, 0);
+    if (ins->op != OP_ROW_ID) return;
+    s->id_order = key->descending ? -1 : 1;
+    s->with_ties = 0;
+    s->result_width = ds_vec_size(&s->projections);
+    ds_vec_clear(&s->order);
+}
+
 static db_status_t describe_plan(db_stmt_t *s)
 {
     const char *access, *group, *distinct, *sort, *part;
     size_t i, n;
     access = s->insert_source ? "INSERT SELECT" : s->kind == ST_INSERT ? "INSERT VALUES" :
-             s->lookup ? "SEARCH USING INTEGER PRIMARY KEY" : s->table ? "SCAN TABLE" : "CONSTANT ROW";
+             s->lookup_row_id ? "SEARCH USING ROW ID" :
+             s->lookup ? "SEARCH USING INTEGER PRIMARY KEY" :
+             (s->lower_id || s->upper_id) ? "RANGE USING ROW ID" : s->table ? "SCAN TABLE" : "CONSTANT ROW";
     group = "";
     if (s->grouped) {
         if (!ds_vec_size(&s->groups)) group = " | AGGREGATE";
@@ -591,7 +683,8 @@ static db_status_t describe_plan(db_stmt_t *s)
         else group = " | SORT GROUP";
     }
     distinct = s->sorted_distinct ? " | SORT DISTINCT" : s->distinct ? " | HASH DISTINCT" : "";
-    sort = s->keep ? " | TOP-N" : ds_vec_size(&s->order) && !s->sorted_distinct ? " | SORT" : "";
+    sort = s->id_order < 0 ? " | ROW ID DESC" : s->id_order > 0 ? " | ROW ID ASC" :
+           s->keep ? " | TOP-N" : ds_vec_size(&s->order) && !s->sorted_distinct ? " | SORT" : "";
     n = strlen(access) + strlen(group) + strlen(distinct) + strlen(sort) + 1;
     for (i = 0; i < ds_vec_size(&s->joins); i++)
         n += strlen(join_description((db_join_t *)ds_vec_at(&s->joins, i)));
@@ -701,6 +794,7 @@ db_status_t db_compile(db_stmt_t *s)
         status = bind_grouping(s);
         if (status != DB_OK) return status;
     }
+    plan_id_order(s);
     if (s->result_width)
         ds_vec_init(&s->results, sizeof(db_value_t) * s->result_width, &s->db->context);
     s->sorted_distinct = s->distinct && s->sort_memory != 0;

@@ -53,6 +53,17 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     op = ins->op;
     type = test = DB_NULL;
     first = op == OP_SIMPLE_CASE ? 1 : 0;
+    if (op >= OP_BITAND && op <= OP_BIT_COUNT) {
+        type = DB_INTEGER;
+        for (i = 0; i < ins->index; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (actual == DB_BIGINT) type = DB_BIGINT;
+            else if (actual != DB_INTEGER && actual != DB_NULL && actual != DB_UNKNOWN)
+                goto mismatch;
+        }
+        *out = op == OP_BIT_COUNT ? DB_INTEGER : type;
+        return DB_OK;
+    }
     if (op == OP_TIMESTAMPADD || op == OP_TIMESTAMPDIFF) {
         for (i=0; i<2; i++) {
             actual = (int)args[i].u.basic.integer;
@@ -329,6 +340,10 @@ db_status_t db_scalar(db_t *db, const db_instruction_t *ins,
         return DB_OK;
     }
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
+    if (op >= OP_BITAND && op <= OP_BIT_COUNT) {
+        db_bitwise(op, args, &args[ins->index-1], out);
+        return DB_OK;
+    }
     if (op >= OP_YEAR) return db_temporal_function(db,ins,args,out);
     if (op == OP_CAST && db_is_temporal(ins->value.type)) {
         if (args->type == DB_TEXT) {

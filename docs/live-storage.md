@@ -99,3 +99,15 @@ DB_BUSY and an explicit transaction returns DB_STATE. An in-memory VACUUM
 packs row slots. Vector capacity may remain allocated for later inserts.
 The rewrite may temporarily need space for both the existing store and the
 compact image. Automatic compaction and on-demand table pages remain open.
+
+
+## Stable identities
+
+WAL inserts allocate the next table-local ID during replay, in commit order.
+Update and delete records continue to address physical slots. Each slot
+holds its stable ID through edits. VACUUM emits a complete table image with
+the ID high-water mark and explicit live IDs when required, then packs the
+same rows in memory. Ordinary CREATE emits an empty schema. Seeding from a
+snapshot emits a complete table image, including a previously emptied
+table's high-water mark. Use 0.16.0 or later for live stores relying on
+stable identity across compaction.

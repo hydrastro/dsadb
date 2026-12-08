@@ -28,12 +28,14 @@ static int verify(ds_page_store_t *wal)
     const db_batch_t *b;
     int newer;
     CHECK(db_open(NULL, &db) == DB_OK && db_delta_replay(db, wal) == DB_OK);
-    CHECK(db_prepare(db, "SELECT id,n FROM t", &s) == DB_OK);
+    CHECK(db_prepare(db, "SELECT id,n,ROW_ID() FROM t", &s) == DB_OK);
     CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 2);
     newer = b->columns[0].integers[1] == 3;
     CHECK(b->columns[0].integers[0] == 1 && b->columns[0].integers[1] == (newer ? 3 : 2));
     CHECK(b->columns[1].integers[0] == (newer ? 11 : 10));
     CHECK(b->columns[1].integers[1] == (newer ? 30 : 20));
+    CHECK(!strcmp(b->columns[2].texts[0].data, "1"));
+    CHECK(!strcmp(b->columns[2].texts[1].data, newer ? "3" : "2"));
     CHECK(db_next(s, &b) == DB_DONE); db_finalize(s);
     if (newer) {
         CHECK(db_prepare(db, "SELECT v FROM u", &s) == DB_OK && db_execute(s) == DB_OK);
@@ -41,6 +43,11 @@ static int verify(ds_page_store_t *wal)
         CHECK(b->columns[0].texts[0].data[0] == 'A' && b->columns[0].texts[0].data[8999] == 'Z');
         db_finalize(s);
     } else CHECK(db_prepare(db, "SELECT v FROM u", &s) == DB_NOT_FOUND);
+    sql(db, "INSERT INTO t VALUES(99,0)");
+    CHECK(db_prepare(db, "SELECT ROW_ID() FROM t WHERE id=99", &s) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 1);
+    CHECK(!strcmp(b->columns[0].texts[0].data, newer ? "5" : "3"));
+    db_finalize(s);
     CHECK(db_close(db) == DB_OK);
     return newer;
 }
@@ -63,7 +70,8 @@ static void trial(int phase, ds_fault_crash_t mode, unsigned long seed)
     CHECK(db_delta_write(db, &wal) == DB_OK && ds_page_store_sync(&wal) == DS_OK);
     sql(db, "COMMIT");
     sql(db, "BEGIN"); sql(db, "UPDATE t SET n=n+1 WHERE id=1"); sql(db, "DELETE FROM t WHERE id=2");
-    sql(db, "INSERT INTO t VALUES (3,30)"); sql(db, "CREATE TABLE u(v TEXT)");
+    sql(db, "INSERT INTO t VALUES (3,30),(4,40)"); sql(db, "DELETE FROM t WHERE id=4");
+    sql(db, "CREATE TABLE u(v TEXT)");
     large[0] = 'A'; large[8999] = 'Z';
     CHECK(db_prepare(db, "INSERT INTO u VALUES (?)", &s) == DB_OK);
     CHECK(db_bind_text(s, 1, large, sizeof(large)) == DB_OK && db_execute(s) == DB_OK); db_finalize(s);

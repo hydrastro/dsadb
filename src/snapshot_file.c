@@ -17,18 +17,12 @@ static db_status_t adopt(db_t *db, ds_page_store_t *store, int fd)
     return db_store_error(db, rc);
 }
 
-db_status_t db_open_snapshot(const db_config_t *config, const char *path, db_t **out)
+static db_status_t read_file(db_t *db, const char *path, db_snapshot_visitor_t *visitor)
 {
-    db_t *db;
     db_status_t status;
     ds_page_store_t store;
     struct stat info;
     int fd;
-    if (out == NULL) return DB_ERROR;
-    *out = NULL;
-    if (path == NULL || *path == '\0') return DB_ERROR;
-    status = db_open(config, &db);
-    if (status != DB_OK) return status;
     do { fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) status = errno == ENOENT ? DB_NOT_FOUND : DB_IO;
     else if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
@@ -39,10 +33,44 @@ db_status_t db_open_snapshot(const db_config_t *config, const char *path, db_t *
         status = adopt(db, &store, fd);
         if (status == DB_OK) {
             if (ds_page_store_count(&store) > 4294967295UL) status = DB_LIMIT;
-            else status = db_snapshot_decode(db, &store);
+            else status = db_snapshot_read(db, &store, visitor);
             ds_page_store_close(&store);
         }
     }
+    return status;
+}
+
+db_status_t db_visit_snapshot(const db_config_t *config, const char *path,
+    const char *table, db_snapshot_table_fn on_table, db_snapshot_row_fn on_row,
+    void *user)
+{
+    db_t *db;
+    db_snapshot_visitor_t visitor;
+    db_status_t status;
+    if (!path || !*path) return DB_ERROR;
+    memset(&visitor, 0, sizeof(visitor));
+    visitor.name = table;
+    visitor.table = on_table;
+    visitor.row = on_row;
+    visitor.user = user;
+    status = db_open(config, &db);
+    if (status != DB_OK) return status;
+    status = read_file(db, path, &visitor);
+    if (status == DB_OK && table && !visitor.found) status = DB_NOT_FOUND;
+    db_close(db);
+    return status;
+}
+
+db_status_t db_open_snapshot(const db_config_t *config, const char *path, db_t **out)
+{
+    db_t *db;
+    db_status_t status;
+    if (out == NULL) return DB_ERROR;
+    *out = NULL;
+    if (!path || !*path) return DB_ERROR;
+    status = db_open(config, &db);
+    if (status != DB_OK) return status;
+    status = read_file(db, path, NULL);
     if (status != DB_OK) { db_close(db); return status; }
     *out = db;
     return DB_OK;

@@ -364,6 +364,9 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
     static const struct { const char *name; db_op_t op; size_t lo, hi; } funcs[] = {
         { "make_date", OP_MAKE_DATE, 3, 3 }, { "make_time", OP_MAKE_TIME, 3, 4 },
         { "make_timestamp", OP_MAKE_TIMESTAMP, 2, 2 }, { "date_trunc", OP_DATE_TRUNC, 2, 2 },
+        { "bitand", OP_BITAND, 2, 2 }, { "bitor", OP_BITOR, 2, 2 },
+        { "bitxor", OP_BITXOR, 2, 2 }, { "bitnot", OP_BITNOT, 1, 1 },
+        { "bit_count", OP_BIT_COUNT, 1, 1 },
         { "round", OP_ROUND, 1, 2 }, { "trunc", OP_TRUNC, 1, 2 },
         { "truncate", OP_TRUNC, 1, 2 }, { "floor", OP_FLOOR, 1, 1 },
         { "ceil", OP_CEIL, 1, 1 }, { "ceiling", OP_CEIL, 1, 1 },
@@ -620,6 +623,13 @@ static db_expr_t *prefix(parser_t *p)
                 advance(p);
             } else expr->name = identifier(p);
         } else if (p->token == TK_LPAREN && !quoted) {
+            if (!strcmp(expr->name, "row_id")) {
+                expr->op = OP_ROW_ID;
+                advance(p);
+                if (p->token != TK_RPAREN) expr->qualifier = identifier(p);
+                expect(p, TK_RPAREN);
+                return expr;
+            }
             if (scalar_call(p, expr)) return expr;
             expr->op = OP_AGG;
             if (strcmp(expr->name, "count") == 0) expr->aggregate = AGG_COUNT;
@@ -629,7 +639,11 @@ static db_expr_t *prefix(parser_t *p)
             else if (strcmp(expr->name, "max") == 0) expr->aggregate = AGG_MAX;
             else if (!strcmp(expr->name, "every") || !strcmp(expr->name, "bool_and"))
                 expr->aggregate = AGG_EVERY;
-            else if (!strcmp(expr->name, "bool_or")) expr->aggregate = AGG_BOOL_OR;
+            else if (!strcmp(expr->name, "bit_and")) expr->aggregate = AGG_BIT_AND;
+            else if (!strcmp(expr->name, "bit_or")) expr->aggregate = AGG_BIT_OR;
+            else if (!strcmp(expr->name, "bit_xor")) expr->aggregate = AGG_BIT_XOR;
+            else if (!strcmp(expr->name, "bool_or") || !strcmp(expr->name, "any") ||
+                     !strcmp(expr->name, "some")) expr->aggregate = AGG_BOOL_OR;
             else { parse_fail(p, DB_SYNTAX, "unknown SQL function"); return NULL; }
             advance(p);
             if (expr->aggregate == AGG_COUNT && p->token == TK_STAR) advance(p);

@@ -16,7 +16,7 @@ void db_undo_to(db_t *db, size_t count)
 {
     db_change_t entry;
     db_table_t *t;
-    db_value_t *row;
+    db_row_slot_t slot;
     db_key_t key;
     while (ds_vec_size(&db->journal) > count) {
         ds_vec_pop(&db->journal, &entry);
@@ -29,12 +29,13 @@ void db_undo_to(db_t *db, size_t count)
             (void)db_apply_edits(db, &entry, 1);
         } else {
             while (ds_vec_size(&t->rows) > entry.first) {
-                ds_vec_pop(&t->rows, &row);
+                ds_vec_pop(&t->rows, &slot);
+                t->last_id--;
                 if (t->primary != DB_NONE) {
-                    db_primary_key(&row[t->primary],&key);
+                    db_primary_key(&slot.row[t->primary],&key);
                     ds_rh_map_remove(&t->index, &key, NULL);
                 }
-                db_row_destroy(db, row, ds_vec_size(&t->columns));
+                db_row_destroy(db, slot.row, ds_vec_size(&t->columns));
             }
         }
         db_release_change(db, &entry, 0);

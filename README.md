@@ -1,6 +1,48 @@
-# DSA DB 0.15.0
+# DSA DB 0.16.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Stable row IDs and snapshot scans
+
+Use `ROW_ID()` to identify a stored row independently of its primary key.
+Each table assigns IDs in insertion order, starting at one. Updates, primary
+key changes, committed deletes, VACUUM, checkpoint and reopen preserve the
+IDs of surviving rows. A rolled-back insert releases its ID. SQL returns a
+BIGINT. A table can issue up to 4,294,967,295 committed IDs.
+
+```sh
+nix run . -- --sort-memory 1 < examples/row-ids.sql
+nix run . -- --save accounts.snap < examples/demo.sql
+nix run . -- --list-snapshot accounts.snap
+nix run . -- --scan-snapshot accounts.snap accounts
+```
+
+Equality, inequality ranges and asymmetric BETWEEN on the first input's row
+ID can seek by binary search when the comparison uses a literal or parameter.
+EXPLAIN reports `SEARCH USING ROW ID` or `RANGE USING ROW ID`.
+Single-table, ungrouped reads can walk slots forward or backward for a single
+`ORDER BY ROW_ID()` key, including LIMIT, OFFSET and FETCH WITH TIES.
+In a join, identify the input with `ROW_ID(alias)`. An outer join produces
+NULL for an absent input. ROW_ID is a dsadb extension.
+
+The two snapshot commands read an exported snapshot sequentially through
+DSA's pager. The C API `db_visit_snapshot` supplies table metadata, stable
+IDs and typed one-row batches. Engine heap use depends on the schemas and
+the largest decoded row. Each statement issued with `--load` or `--database`
+continues to use the resident SQL engine. Sparse table images require a
+0.16.0 reader. Dense legacy snapshots acquire IDs in stored order.
+
+### Bitwise SQL
+
+Use `BITAND(a,b)`, `BITOR(a,b)`, `BITXOR(a,b)`, `BITNOT(a)` and
+`BIT_COUNT(a)` with INTEGER or BIGINT. A BIGINT operand widens a binary
+operation to 64 bits. INTEGER uses 32 bits. BIT_COUNT returns an INTEGER
+and counts the bits of a negative value in its declared width.
+
+`BIT_AND`, `BIT_OR` and `BIT_XOR` are aggregate extensions. They ignore
+NULLs, return NULL on empty input, and support DISTINCT and FILTER through
+the memory and spill paths. `ANY` and `SOME` are boolean aggregate spellings
+for `BOOL_OR`.
 
 ### Dates, times and timestamps
 
@@ -174,7 +216,7 @@ make bench
 
 The flake builds the engine, static and shared libraries, and CLI. The lock
 file pins nixpkgs and DSA. The build targets x86_64-linux and aarch64-linux.
-The 0.15.0 source was compiled on Linux x86_64 using Make and the pinned DSA checkout. Runtime tests and Nix flake checks were not run for this release.
+Release validation details are recorded in [the handoff](docs/HANDOFF.md).
 
 Try the joins and aggregation example in a fresh in-memory session.
 

@@ -141,7 +141,7 @@ db_status_t db_apply_edits(db_t *db, db_change_t *change, int reverse)
         }
     }
     for (i = 0; i < n; i++)
-        ds_vec_set(&t->rows, edits[i].position, reverse ? &edits[i].before : &edits[i].after);
+        db_slot(t, edits[i].position)->row = reverse ? edits[i].before : edits[i].after;
     if (change->kind == ST_DELETE) {
         if (reverse) t->holes -= n;
         else t->holes += n;
@@ -185,14 +185,18 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
     if (stmt->lookup != NULL) {
         pos = stmt->point_row;
         if (pos != DB_NONE) end = pos + 1;
+    } else if (stmt->lower_id || stmt->upper_id) {
+        pos = stmt->scan_first;
+        end = stmt->scan_end;
     }
     ds_vec_init(&change->items, sizeof(edit), &stmt->db->context);
     status = DB_OK;
     for (; pos < end; pos++) {
         edit.position = pos;
-        edit.before = *(db_value_t **)ds_vec_at(&stmt->table->rows, pos);
+        edit.before = db_slot(stmt->table, pos)->row;
         edit.after = NULL;
         if (edit.before == NULL) continue;
+        stmt->left_id = db_slot(stmt->table, pos)->id;
         if (stmt->predicate != NULL) {
             status = db_eval(stmt, stmt->predicate, edit.before, &predicate);
             if (status != DB_OK) break;
@@ -230,15 +234,21 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
     db_primary_key(&(*incoming)[t->primary],&key);
     hit = (size_t *)ds_rh_map_get(&t->index, &key);
     if (!hit) {
+        db_row_slot_t slot;
+        if (t->last_id == DB_ROW_ID_MAX)
+            return db_fail(s->db, DB_LIMIT, 0, "table row ID space exhausted");
+        slot.row = *incoming;
+        slot.id = t->last_id + 1;
         change->kind = ST_INSERT;
         change->first = pos = ds_vec_size(&t->rows);
         ds_vec_init(&change->items, sizeof(*incoming), &s->db->context);
         if (ds_vec_push(&change->items, incoming) != DS_OK ||
-            ds_vec_push(&t->rows, incoming) != DS_OK) return db_alloc_error(s->db);
+            ds_vec_push(&t->rows, &slot) != DS_OK) return db_alloc_error(s->db);
         if (ds_rh_map_insert(&t->index, &key, &pos) != DS_OK) {
             ds_vec_pop(&t->rows, NULL);
             return db_alloc_error(s->db);
         }
+        t->last_id = slot.id;
         *incoming = NULL; /* The table now owns this pending row. */
         return DB_OK;
     }
@@ -247,7 +257,8 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
     width = ds_vec_size(&t->columns);
     cols = (db_column_t *)ds_vec_data(&t->columns);
     edit.position = *hit;
-    edit.before = *(db_value_t **)ds_vec_at(&t->rows, edit.position);
+    s->left_id = db_slot(t, *hit)->id;
+    edit.before = db_slot(t, edit.position)->row;
     memcpy(input, edit.before, width * sizeof(*input));
     memcpy(input + width, *incoming, width * sizeof(*input));
     if (s->upsert_predicate) {
@@ -275,7 +286,7 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
         if (status != DB_OK) db_row_destroy(s->db, edit.after, width);
         return status;
     }
-    ds_vec_set(&t->rows, edit.position, &edit.after);
+    db_slot(t, edit.position)->row = edit.after;
     return DB_OK;
 }
 

@@ -1,0 +1,13 @@
+CREATE TABLE events (code INTEGER PRIMARY KEY, flags INTEGER);
+INSERT INTO events VALUES (10,1),(20,2),(30,5),(40,5);
+DELETE FROM events WHERE code=20;
+UPDATE events SET code=31 WHERE code=30;
+VACUUM;
+INSERT INTO events VALUES (50,8);
+
+EXPLAIN SELECT code FROM events WHERE ROW_ID() BETWEEN 2 AND 5
+    ORDER BY ROW_ID() DESC FETCH FIRST 2 ROWS ONLY;
+SELECT ROW_ID() AS rid, code, flags FROM events WHERE ROW_ID() BETWEEN 2 AND 5
+    ORDER BY rid DESC FETCH FIRST 2 ROWS ONLY;
+SELECT BIT_OR(flags) AS enabled, BIT_XOR(DISTINCT flags) AS xor_distinct,
+    BIT_COUNT(BIT_OR(flags)) AS enabled_count FROM events;

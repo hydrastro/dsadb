@@ -65,13 +65,60 @@ static void print_join_stats(const db_stmt_t *s)
     }
 }
 
+static void print_batch(const db_batch_t *batch)
+{
+    size_t row, col;
+    const db_vector_t *vector;
+    for (row = 0; row < batch->row_count; row++) {
+        for (col = 0; col < batch->column_count; col++) {
+            if (col != 0) putchar('\t');
+            vector = &batch->columns[col];
+            if (!vector->valid[row]) fputs("NULL", stdout);
+            else if (vector->texts != NULL)
+                print_text(&vector->texts[row]);
+            else if (vector->type == DB_BOOLEAN) fputs(vector->integers[row] ? "TRUE" : "FALSE", stdout);
+            else printf("%ld", vector->integers[row]);
+        }
+        putchar('\n');
+    }
+}
+
+static db_status_t snapshot_header(void *user, const char *name, size_t width,
+                                   const db_snapshot_column_t *columns, unsigned long rows)
+{
+    size_t i;
+    if (user == NULL) {
+        db_text_t text;
+        text.data = name;
+        text.size = strlen(name);
+        print_text(&text);
+        printf("\t%lu\t%lu\n", (unsigned long)width, rows);
+    } else {
+        for (i = 0; i < width; i++) {
+            db_text_t text;
+            if (i) putchar('\t');
+            text.data = columns[i].name;
+            text.size = strlen(text.data);
+            print_text(&text);
+        }
+        putchar('\n');
+    }
+    return ferror(stdout) ? DB_IO : DB_OK;
+}
+
+static db_status_t snapshot_row(void *user, unsigned long row_id, const db_batch_t *row)
+{
+    (void)user;
+    (void)row_id;
+    print_batch(row);
+    return ferror(stdout) ? DB_IO : DB_OK;
+}
+
 static int run_statement(db_t *db, const char *sql, int show_stats)
 {
     db_stmt_t *stmt;
     const db_batch_t *batch;
-    const db_vector_t *vector;
     db_status_t status;
-    size_t row;
     size_t col;
     status = db_prepare(db, sql, &stmt);
     if (status != DB_OK) { report_error(db); return 0; }
@@ -83,18 +130,7 @@ static int run_statement(db_t *db, const char *sql, int show_stats)
             printf("%s%s", col == 0 ? "" : "\t", db_column_name(stmt, col));
         putchar('\n');
         while ((status = db_next(stmt, &batch)) == DB_ROW) {
-            for (row = 0; row < batch->row_count; row++) {
-                for (col = 0; col < batch->column_count; col++) {
-                    if (col != 0) putchar('\t');
-                    vector = &batch->columns[col];
-                    if (!vector->valid[row]) fputs("NULL", stdout);
-                    else if (vector->texts != NULL)
-                        print_text(&vector->texts[row]);
-                    else if (vector->type == DB_BOOLEAN) fputs(vector->integers[row] ? "TRUE" : "FALSE", stdout);
-                    else printf("%ld", vector->integers[row]);
-                }
-                putchar('\n');
-            }
+            print_batch(batch);
         }
         if (status != DB_DONE) { report_error(db); db_finalize(stmt); return 0; }
     }
@@ -169,6 +205,19 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
         puts("dsadb " DB_VERSION " (C89; snapshot format 1)"); return EXIT_SUCCESS;
     }
+    if ((argc == 3 && !strcmp(argv[1], "--list-snapshot")) ||
+        (argc == 4 && !strcmp(argv[1], "--scan-snapshot"))) {
+        int list;
+        list = argc == 3;
+        if (list) puts("table\tcolumns\trows");
+        status = db_visit_snapshot(NULL, argv[2], list ? NULL : argv[3],
+                                   snapshot_header, list ? NULL : snapshot_row,
+                                   list ? NULL : argv[3]);
+        if (status == DB_OK && fflush(stdout) == EOF) status = DB_IO;
+        if (status != DB_OK) fprintf(stderr, "%s: snapshot scan failed for %s\n",
+                                     db_status_name(status), argv[2]);
+        return status == DB_OK ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--sort-stats") == 0) { show_stats |= 1; continue; }
         if (strcmp(argv[i], "--join-stats") == 0) { show_stats |= 2; continue; }
@@ -211,6 +260,6 @@ int main(int argc, char **argv)
     db_close(db);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 usage:
-    fputs("usage: dsadb [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--sort-stats] [--join-stats] [-e 'SQL; ...'] | --version\n", stderr);
+    fputs("usage: dsadb [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--sort-stats] [--join-stats] [-e 'SQL; ...'] | --list-snapshot FILE | --scan-snapshot FILE TABLE | --version\n", stderr);
     return EXIT_FAILURE;
 }

@@ -88,16 +88,16 @@ static void pack_slots(db_table_t *table)
 {
     size_t read, write;
     db_key_t key;
-    db_value_t **rows;
+    db_row_slot_t *rows;
     if (!table->holes) return;
-    rows = (db_value_t **)ds_vec_data(&table->rows);
+    rows = (db_row_slot_t *)ds_vec_data(&table->rows);
     write = 0;
     for (read = 0; read < ds_vec_size(&table->rows); read++) {
-        if (rows[read] == NULL) continue;
+        if (rows[read].row == NULL) continue;
         if (write != read) {
             rows[write] = rows[read];
             if (table->primary != DB_NONE) {
-                db_primary_key(&rows[read][table->primary], &key);
+                db_primary_key(&rows[read].row[table->primary], &key);
                 *(size_t *)ds_rh_map_get(&table->index, &key) = write;
             }
         }
@@ -282,7 +282,7 @@ static db_status_t seed(db_t *db)
     cursor = 0;
     while (ds_swiss_map_next(&db->catalog, &cursor, &key, &value)) {
         change.table = *(db_table_t **)value;
-        change.kind = ST_CREATE; change.first = 0;
+        change.kind = ST_CREATE; change.first = 0; change.full_table_image = 1;
         change.count = ds_vec_size(&change.table->rows);
         if (ds_vec_push(&db->journal, &change) != DS_OK) return db_alloc_error(db);
     }

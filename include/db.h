@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.15.0"
+#define DB_VERSION "0.16.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -112,6 +112,29 @@ db_status_t db_vacuum(db_t *db);
  * *out is NULL. Later writes require another explicit save to persist. */
 db_status_t db_save_snapshot(db_t *db, const char *path);
 db_status_t db_open_snapshot(const db_config_t *config, const char *path, db_t **out);
+
+/* Sequential read of an immutable snapshot. The table callback precedes its
+ * rows, including for an empty table. The row callback receives the stable
+ * table-local ID and one-row batches with the same representation as db_next. All views are borrowed
+ * for the duration of the callback. Return DB_OK to continue or any other
+ * status to stop. Either callback may be NULL. A NULL table selects all
+ * tables, otherwise the name must match the stored spelling exactly.
+ * The scan validates page and cell encoding without constructing PK indexes.
+ * A later error can occur after earlier rows have been delivered. */
+typedef struct db_snapshot_column {
+    const char *name;
+    db_type_t type;
+    int primary, not_null, smallint, fixed_char, has_default;
+    long char_limit;
+    unsigned char precision, scale;
+} db_snapshot_column_t;
+
+typedef db_status_t (*db_snapshot_table_fn)(void *user, const char *name,
+    size_t width, const db_snapshot_column_t *columns, unsigned long rows);
+typedef db_status_t (*db_snapshot_row_fn)(void *user, unsigned long row_id, const db_batch_t *row);
+db_status_t db_visit_snapshot(const db_config_t *config, const char *path,
+    const char *table, db_snapshot_table_fn on_table, db_snapshot_row_fn on_row,
+    void *user);
 /* Close discards an open transaction. BUSY leaves a handle with outstanding statements alive. */
 db_status_t db_close(db_t *db);
 const db_error_t *db_last_error(const db_t *db);

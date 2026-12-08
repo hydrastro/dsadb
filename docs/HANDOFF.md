@@ -1,4 +1,55 @@
-# Continuing from 0.15.0
+# Continuing from 0.16.0
+
+Run the new row-ID and bitmask example with
+`nix run . -- --sort-memory 1 < examples/row-ids.sql`.
+
+## Storage and execution
+
+A table's DSA row vector now contains slots with a cell-array pointer and
+an immutable unsigned ID. Live slots remain in ascending ID order. Undo
+releases IDs allocated by rolled-back inserts. VACUUM moves whole slots
+and fixes primary-key positions. Table images store a high-water mark and
+individual IDs when deletion creates gaps. Normal WAL inserts derive IDs in
+replay order. The format details are in [snapshot-format.md](snapshot-format.md).
+
+The SQL planner seeks a stable ID or bounds a range by binary search.
+Unqualified ROW_ID() requires one table. A join can use ROW_ID(alias)
+and null-extends the absent input's ID. One row-ID sort key on a
+single-table, ungrouped, non-DISTINCT SELECT uses slot order. EXPLAIN
+shows its direction. Compare effects across point seeks, range reads,
+GROUP BY, outer joins and prepared parameter rebinding in the new tests.
+
+The public C visitor reads pages from immutable exported snapshots. It
+decodes a row, calls the client and releases the row before advancing.
+It checks page integrity, row-ID order and schema/cell encoding. Primary-key
+uniqueness is checked by the full loader. A callback can cancel a scan.
+The live SQL engine still uses resident rows and primary-key maps.
+
+## Verification
+
+The x86_64-linux strict C89 and Nix flake checks passed against the locked
+DSA. The C suite reported 115,703 checks. Additional suites passed 3,376
+SQLite comparisons, 1,200 exact numeric oracle cases and 660 DSA simulated
+crashes. The crash test also checks the next ID after recovery from a
+transaction that inserted and deleted the highest ID.
+
+A visitor regression scans 4,095 rows under a 64 KiB engine heap cap, with
+binary text, exact decimals and a nullable timestamp. Full load of the
+same snapshot exceeds that cap. The Python oracle checks 32-bit and 64-bit
+bitwise results, filtered and spilled DISTINCT aggregates, legacy and
+malformed ID images, and exhaustion at 4,294,967,295. ASan/UBSan ran with
+instrumented DSA and leak detection disabled. A separate Valgrind run of
+the C API suite reported zero errors and zero outstanding blocks. The
+aarch64-linux target remains unverified for this release.
+
+## Next storage milestone
+
+Give live SQL scans a page-backed row source. Replace borrowed TEXT pointers
+in group spill records with owned bytes or validated durable references
+before permitting eviction during a query. Use stable IDs as secondary
+index payloads once live record lookup can locate rows across eviction.
+
+## Previous release 0.15.0
 
 The latest example groups events by ISO week and sums elapsed microseconds.
 
@@ -52,7 +103,7 @@ scans, followed by secondary indexes.
   a second sorter. FILTER runs before argument evaluation. Non-NULL
   arguments contribute to the diagnostic input count. Replay contributes
   run and pass counts. A zero sort target uses the earlier hash execution.
-- The next storage milestone is stable row IDs and page-backed scans.
+- For live page-backed scans, build on the 0.16.0 stable IDs.
   The existing group-input temp codec borrows process-local text references
   under a read guard. Replace those with owned text or validated page/slot
   references before introducing eviction or concurrent writers.
@@ -125,7 +176,7 @@ still occupied RAM. The 0.12.0 changes above address both limits.
 3. Transaction isolation: concurrent readers, snapshot isolation/MVCC,
    transaction visibility, conflict handling, checkpoint horizons and
    multi-process locking; crash consistency on every transition.
-4. SQL completeness: real and decimal numerics, dates/timestamps,
+4. SQL completeness: approximate numerics, intervals, time zones,
    constraints and foreign keys, ALTER/DROP, subqueries and CTEs,
    set operations, windows and schema evolution.
 5. Optimizer: catalog statistics, selectivity, cost-based join ordering,

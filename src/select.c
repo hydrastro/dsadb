@@ -79,7 +79,7 @@ static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
     /* Reverse insertion preserves scan order within a duplicate-key chain. */
     while (i) {
         i--;
-        row = *(db_value_t **)ds_vec_at(&join->table->rows, i);
+        row = db_slot(join->table, i)->row;
         if (!row) continue;
         key = hash_key(join, row, 1, cells);
         if (!key) continue;
@@ -111,7 +111,7 @@ static db_value_t *right_candidate(db_join_t *join, const db_value_t *row, size_
         i--;
         join->position = join->hash->next[i] ? join->hash->next[i] : DB_NONE;
         *slot = i;
-        return *(db_value_t **)ds_vec_at(&join->table->rows, i);
+        return db_slot(join->table, i)->row;
     }
     if (join->probe != DB_NONE && join->hash_column == DB_NONE) {
         if (join->position || row[join->probe].type == DB_NULL) return NULL;
@@ -120,11 +120,11 @@ static db_value_t *right_candidate(db_join_t *join, const db_value_t *row, size_
         hit = (size_t *)ds_rh_map_get(&join->table->index, &key);
         if (!hit) return NULL;
         *slot = *hit;
-        return *(db_value_t **)ds_vec_at(&join->table->rows, *hit);
+        return db_slot(join->table, *hit)->row;
     }
     while (join->position < ds_vec_size(&join->table->rows)) {
         i = join->position++;
-        right = *(db_value_t **)ds_vec_at(&join->table->rows, i);
+        right = db_slot(join->table, i)->row;
         if (right) { *slot = i; return right; }
     }
     return NULL;
@@ -132,14 +132,24 @@ static db_value_t *right_candidate(db_join_t *join, const db_value_t *row, size_
 
 static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
 {
-    size_t total, i;
+    size_t first, total, i;
+    first = 0;
     total = s->table ? ds_vec_size(&s->table->rows) : 1;
     if (s->lookup) total = s->point_row == DB_NONE ? 0 : 1;
+    else if (s->lower_id || s->upper_id) {
+        first = s->scan_first;
+        total = s->scan_end - first;
+    }
     while (s->position < total) {
-        i = s->lookup ? s->point_row : s->position;
+        if (s->lookup) i = s->point_row;
+        else if (s->id_order < 0) i = first + (total - 1 - s->position);
+        else i = first + s->position;
         s->position++;
-        *row = s->table ? *(db_value_t **)ds_vec_at(&s->table->rows, i) : NULL;
-        if (!s->table || *row) return DB_ROW;
+        *row = s->table ? db_slot(s->table, i)->row : NULL;
+        if (!s->table || *row) {
+            s->left_id = s->table ? db_slot(s->table, i)->id : 0;
+            return DB_ROW;
+        }
     }
     return DB_DONE;
 }
@@ -171,7 +181,7 @@ static void fill_merged_keys(db_join_t *join, db_value_t *row)
  * backtracking into the synthetic prefix after its suffix is exhausted. */
 static db_status_t unmatched_right(db_stmt_t *s)
 {
-    size_t slot;
+    size_t slot, i;
     db_join_t *j;
     db_value_t *row;
     while (s->drain_join < ds_vec_size(&s->joins)) {
@@ -180,8 +190,12 @@ static db_status_t unmatched_right(db_stmt_t *s)
             while (j->unmatched_position < ds_vec_size(&j->table->rows)) {
                 slot = j->unmatched_position++;
                 if (j->right_matches && (j->right_matches[slot/8] & (1U << (slot%8)))) continue;
-                row = *(db_value_t **)ds_vec_at(&j->table->rows, slot);
+                row = db_slot(j->table, slot)->row;
                 if (!row) continue;
+                s->left_id = 0;
+                for (i = 0; i < s->drain_join; i++)
+                    ((db_join_t *)ds_vec_at(&s->joins, i))->current_id = 0;
+                j->current_id = db_slot(j->table, slot)->id;
                 memset(s->joined_row, 0, j->start * sizeof(*row));
                 memcpy(s->joined_row+j->start, row, j->width * sizeof(*row));
                 fill_merged_keys(j, s->joined_row);
@@ -238,6 +252,7 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
         }
         if (row) {
             join->stats.candidates++;
+            join->current_id = db_slot(join->table, slot)->id;
             if ((join->natural || join->using_columns) && !join->hash &&
                 !named_keys_match(join, s->joined_row, row)) continue;
             memcpy(dest, row, join->width * sizeof(*row));
@@ -257,6 +272,7 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
         } else if ((join->kind == JOIN_LEFT || join->kind == JOIN_FULL) && !join->matched && !join->extended) {
             memset(dest, 0, join->width * sizeof(*dest));
             join->extended = 1;
+            join->current_id = 0;
         } else {
             join->position = 0;
             join->matched = join->extended = 0;
@@ -482,7 +498,11 @@ db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, 
             return db_fail(s->db, DB_RANGE, 0, "COUNT exceeds INTEGER range");
         state->u.basic.integer++;
     } else if (state->type == DB_NULL) *state = value;
-    else if (agg->kind == AGG_SUM) {
+    else if (agg->kind >= AGG_BIT_AND && agg->kind <= AGG_BIT_XOR) {
+        db_op_t op;
+        op = agg->kind == AGG_BIT_AND ? OP_BITAND : agg->kind == AGG_BIT_OR ? OP_BITOR : OP_BITXOR;
+        db_bitwise(op, state, &value, state);
+    } else if (agg->kind == AGG_SUM) {
         status = db_apply(s->db, OP_ADD, state, &value, 0, &sum);
         if (status != DB_OK) return status;
         *state = sum;
@@ -824,7 +844,7 @@ static db_status_t materialize(db_stmt_t *s)
     return DB_OK;
 }
 
-static void store_value(db_vector_t *vector, size_t pos, const db_value_t *value)
+void db_store_vector_value(db_vector_t *vector, size_t pos, const db_value_t *value)
 {
     ((unsigned char *)vector->valid)[pos] = value->type != DB_NULL;
     if (db_is_wide(value->type) || db_is_temporal(value->type)) {
@@ -878,7 +898,7 @@ static db_status_t fetch_groups(db_stmt_t *s)
         for (i = 0; i < s->batch.column_count; i++) {
             status = project(s, i, s->group_cursor->keys, &value);
             if (status != DB_OK) return status;
-            store_value(&s->vectors[i], s->batch.row_count, &value);
+            db_store_vector_value(&s->vectors[i], s->batch.row_count, &value);
         }
         s->emitted++;
         s->batch.row_count++;
@@ -924,7 +944,7 @@ db_status_t db_fetch_select(db_stmt_t *s)
                 if (status != DB_OK) return status;
             }
             for (i = 0; i < s->batch.column_count; i++)
-                store_value(&s->vectors[i], s->batch.row_count, &row[i]);
+                db_store_vector_value(&s->vectors[i], s->batch.row_count, &row[i]);
         } else {
             status = source_next(s, &row);
             if (status == DB_DONE) break;
@@ -943,7 +963,7 @@ db_status_t db_fetch_select(db_stmt_t *s)
                     status = project(s, i, row, &value);
                     if (status != DB_OK) return status;
                 }
-                store_value(&s->vectors[i], s->batch.row_count, &value);
+                db_store_vector_value(&s->vectors[i], s->batch.row_count, &value);
             }
         }
         s->emitted++;

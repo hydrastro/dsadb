@@ -468,6 +468,58 @@ void db_decode_bigint(const db_key_t *key, db_value_t *out)
     pack(out,DB_BIGINT,&a,neg,0);
 }
 
+db_value_t db_row_id_value(unsigned long id)
+{
+    size_t i;
+    db_value_t value;
+    db_value_clear(&value);
+    if (id) {
+        value.type = DB_BIGINT;
+        i = 0;
+        while (id) {
+            value.u.num.pair[i++] = (unsigned char)(id % 100UL);
+            id /= 100UL;
+        }
+    }
+    return value;
+}
+
+/* Use the portable two's-complement key representation for both widths.
+ * No host signed shifts, implementation-defined narrowing or C99 int64_t. */
+void db_bitwise(db_op_t op, const db_value_t *left, const db_value_t *right, db_value_t *out)
+{
+    db_key_t a, b;
+    size_t i, width;
+    unsigned int bits;
+    unsigned long low;
+    long count;
+    width = left->type == DB_BIGINT || right->type == DB_BIGINT ? 8 : 4;
+    db_primary_key(left, &a);
+    if (op != OP_BITNOT && op != OP_BIT_COUNT) db_primary_key(right, &b);
+    count = 0;
+    for (i = 0; i < width; i++) {
+        if (op == OP_BITAND) a.bytes[i] &= b.bytes[i];
+        else if (op == OP_BITOR) a.bytes[i] |= b.bytes[i];
+        else if (op == OP_BITXOR) a.bytes[i] ^= b.bytes[i];
+        else if (op == OP_BITNOT) a.bytes[i] ^= 255U;
+        else {
+            bits = a.bytes[i];
+            while (bits) { bits &= bits - 1U; count++; }
+        }
+    }
+    db_value_clear(out);
+    if (op == OP_BIT_COUNT) {
+        out->type = DB_INTEGER;
+        out->u.basic.integer = count;
+    } else if (width == 8) db_decode_bigint(&a, out);
+    else {
+        low = 0;
+        for (i = width; i > 0; i--) low = (low << 8) | a.bytes[i-1];
+        out->type = DB_INTEGER;
+        out->u.basic.integer = low <= DB_INTEGER_MAX ? (long)low : -1L - (long)(4294967295UL - low);
+    }
+}
+
 static unsigned long key_hash(const void *key, void *user)
 {
     (void)user;

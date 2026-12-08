@@ -1,3 +1,14 @@
+# 0.16.0 — stable row IDs and page-backed snapshot reads
+
+- Add table-local row identities across transactions, recovery and compaction.
+  SQL supports qualified IDs, point and range seeks, and forward and reverse
+  single-table ID ordering.
+- Add a bounded-memory C snapshot visitor and CLI table listing and scanning.
+  Readers assign implicit IDs to legacy images and verify explicit IDs in
+  sparse images.
+- Add scalar and aggregate bit operations on 32-bit and 64-bit integers,
+  plus the ANY and SOME boolean aggregate spellings.
+
 # 0.15.0 — temporal types and calendar arithmetic
 
 - Add native DATE, TIME and TIMESTAMP, optional fractional precision, ISO

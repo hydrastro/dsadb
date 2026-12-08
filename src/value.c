@@ -39,7 +39,7 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
             status = db_scalar_type(stmt, ins, &stmt->stack[top], &result);
             if (status != DB_OK) return status;
         } else if (ins->op == OP_LITERAL || ins->op == OP_CLOCK) result = ins->value.type;
-        else if (ins->op == OP_COLUMN) {
+        else if (ins->op == OP_COLUMN || ins->op == OP_ROW_ID) {
             result = ins->value.type;
         } else if (ins->op == OP_GROUP) {
             db_group_key_t *group;
@@ -55,6 +55,11 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                 if (!accepts(result, DB_BOOLEAN))
                     return db_fail(stmt->db, DB_TYPE, ins->offset, "aggregate requires BOOLEAN");
                 result = DB_BOOLEAN;
+            }
+            if (aggregate->kind >= AGG_BIT_AND && aggregate->kind <= AGG_BIT_XOR) {
+                if (!accepts(result, DB_INTEGER) && result != DB_BIGINT)
+                    return db_fail(stmt->db, DB_TYPE, ins->offset, "bit aggregate requires INTEGER or BIGINT");
+                if (result != DB_BIGINT) result = DB_INTEGER;
             }
             if (aggregate->kind == AGG_AVG) result = DB_DECIMAL;
             if (aggregate->kind == AGG_COUNT || (aggregate->kind == AGG_SUM && !db_is_wide(result)))
@@ -265,6 +270,12 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
 static db_value_t leaf(db_stmt_t *stmt, const db_instruction_t *ins, const db_value_t *row)
 {
     if (ins->op == OP_COLUMN || ins->op == OP_GROUP) return row[ins->index];
+    if (ins->op == OP_ROW_ID) {
+        unsigned long id;
+        id = ins->index ? ((db_join_t *)ds_vec_at(&stmt->joins, ins->index-1))->current_id :
+                          stmt->left_id;
+        return db_row_id_value(id);
+    }
     if (ins->op == OP_CLOCK) return db_temporal_part(ins->value.type,stmt->clock_value);
     if (ins->op == OP_AGG) return stmt->aggregate_values[ins->index];
     if (ins->op == OP_PARAM)

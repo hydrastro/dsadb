@@ -2020,8 +2020,93 @@ static void test_temporal(void)
     close_db(db);
 }
 
+typedef struct scan_test {
+    unsigned long rows;
+    int tables, cancel;
+} scan_test_t;
+
+static db_status_t scan_test_schema(void *user, const char *name, size_t width,
+                                    const db_snapshot_column_t *cols, unsigned long rows)
+{
+    scan_test_t *scan;
+    scan = (scan_test_t *)user;
+    scan->tables++;
+    CHECK(!strcmp(name, "stream") && width == 3 && rows == 4095);
+    CHECK(cols[0].type == DB_TEXT && !strcmp(cols[0].name, "v"));
+    CHECK(cols[1].type == DB_DECIMAL && cols[1].precision == 6 && cols[1].scale == 2);
+    CHECK(cols[2].type == DB_TIMESTAMP && cols[2].precision == 6 && cols[2].has_default);
+    return DB_OK;
+}
+
+static db_status_t scan_test_row(void *user, unsigned long id, const db_batch_t *batch)
+{
+    scan_test_t *scan;
+    const db_vector_t *v;
+    scan = (scan_test_t *)user;
+    scan->rows++;
+    CHECK(scan->tables == 1 && batch->row_count == 1 && batch->column_count == 3);
+    CHECK(id == scan->rows + 1);
+    v = batch->columns;
+    CHECK(v[0].valid[0] && v[0].texts[0].size == 3);
+    CHECK(memcmp(v[0].texts[0].data, "r\0w", 3) == 0);
+    CHECK(v[1].valid[0] && !strcmp(v[1].texts[0].data, "-42.75"));
+    CHECK(!v[2].valid[0]);
+    return scan->cancel ? DB_CANCELLED : DB_OK;
+}
+
+static void test_snapshot_scan_and_identity(void)
+{
+    char path[] = "/tmp/dsadb-scan-XXXXXX";
+    db_t *db, *loaded;
+    db_stmt_t *s;
+    const db_batch_t *batch;
+    db_config_t config;
+    scan_test_t scan;
+    int i, fd;
+    fd = mkstemp(path);
+    CHECK(fd >= 0);
+    close(fd);
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE stream(v TEXT,p DECIMAL(6,2),ts TIMESTAMP DEFAULT NULL)");
+    s = prepare(db, "INSERT INTO stream(v,p) VALUES(?,-42.75)");
+    CHECK(db_bind_text(s, 1, "r\0w", 3) == DB_OK);
+    CHECK(db_execute(s) == DB_OK);
+    db_finalize(s);
+    for (i = 0; i < 12; i++) execute(db, "INSERT INTO stream SELECT * FROM stream");
+    execute(db, "DELETE FROM stream WHERE ROW_ID()=1");
+    s = prepare(db, "SELECT COUNT(*) FROM stream WHERE ROW_ID() BETWEEN ? AND ?");
+    CHECK(db_bind_decimal(s, 1, "2.5") == DB_OK && db_bind_bigint(s, 2, "7") == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &batch) == DB_ROW);
+    CHECK(batch->columns[0].integers[0] == 5);
+    db_reset(s);
+    execute(db, "VACUUM");
+    CHECK(db_bind_null(s, 2) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &batch) == DB_ROW);
+    CHECK(batch->columns[0].integers[0] == 0);
+    db_reset(s);
+    CHECK(db_bind_integer(s, 1, 4095) == DB_OK && db_bind_integer(s, 2, 4100) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &batch) == DB_ROW);
+    CHECK(batch->columns[0].integers[0] == 2);
+    db_finalize(s);
+    CHECK(db_save_snapshot(db, path) == DB_OK);
+    close_db(db);
+    db_config_init(&config);
+    config.memory_limit = 65536;
+    CHECK(db_open_snapshot(&config, path, &loaded) == DB_LIMIT && loaded == NULL);
+    memset(&scan, 0, sizeof(scan));
+    CHECK(db_visit_snapshot(&config, path, "stream", scan_test_schema, scan_test_row, &scan) == DB_OK);
+    CHECK(scan.tables == 1 && scan.rows == 4095);
+    memset(&scan, 0, sizeof(scan));
+    scan.cancel = 1;
+    CHECK(db_visit_snapshot(&config, path, NULL, scan_test_schema, scan_test_row, &scan) == DB_CANCELLED);
+    CHECK(scan.rows == 1);
+    CHECK(db_visit_snapshot(&config, path, "absent", NULL, NULL, NULL) == DB_NOT_FOUND);
+    CHECK(unlink(path) == 0);
+}
+
 int main(void)
 {
+    test_snapshot_scan_and_identity();
     test_expressions();
     test_tables_and_bindings();
     test_allocation_failures();
