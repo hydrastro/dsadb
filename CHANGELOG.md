@@ -1,3 +1,36 @@
+# 0.14.0 — schema defaults and exact reporting
+
+- Integrate composite and named joins, streaming groups, spillable DISTINCT
+  aggregates, BIGINT and DECIMAL. Promote mixed numeric keys in named joins.
+- Store typed column defaults and apply them to omitted insert columns,
+  DEFAULT VALUES and explicit DEFAULT in writes and conflict updates.
+- Add exact AVG, AVG(DISTINCT), FILTER, ROUND, TRUNC, FLOOR and CEILING.
+- Add Unicode LEFT and RIGHT, directional TRIM, BIT_LENGTH, STARTS_WITH
+  and ENDS_WITH.
+
+# 0.13.0 — named joins and composite hash keys
+
+- Support USING lists and NATURAL joins for INNER, LEFT, RIGHT and FULL joins.
+- Build DSA Swiss maps on multiple ON equalities, including NULL-safe keys.
+- Show composite hash plans in EXPLAIN and expose per-stage join counters.
+
+# 0.12.0 — streaming group output and spillable DISTINCT aggregates
+
+- Stream unordered completed groups into column batches after the GROUP BY
+  input sort. EXPLAIN shows SORT GROUP STREAM for this execution path.
+- Use the existing DSA-backed sorter for global and grouped COUNT(DISTINCT)
+  and SUM(DISTINCT). SUM replays first occurrences in source order.
+- Expose aggregate sort diagnostics through db_distinct_sort_stats() and
+  --sort-stats. Add constrained-memory, cancellation, overflow, SQLite
+  differential, I/O failure and retry coverage.
+
+# 0.12.0 — BIGINT and exact DECIMAL
+
+- Support signed 64-bit integer keys, exact decimals up to 38 digits,
+  numeric casts, checked arithmetic, comparisons and aggregates.
+- Add exact string C bindings and result views, and encode both types in
+  snapshots, WAL and temporary sort runs.
+
 # 0.11.0 — typed columns and conditional upserts
 
 - Add CHAR(n) and CHARACTER(n) with UTF-8 validation, space padding and

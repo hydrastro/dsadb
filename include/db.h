@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.11.0"
+#define DB_VERSION "0.14.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -24,7 +24,7 @@ typedef enum db_status {
 } db_status_t;
 
 typedef enum db_type {
-    DB_NULL = 0, DB_INTEGER = 1, DB_BOOLEAN = 2, DB_TEXT = 3
+    DB_NULL = 0, DB_INTEGER = 1, DB_BOOLEAN = 2, DB_TEXT = 3, DB_BIGINT = 4, DB_DECIMAL = 5
 } db_type_t;
 
 typedef struct db_text {
@@ -33,7 +33,8 @@ typedef struct db_text {
 } db_text_t;
 
 /* A column vector. NULL entries have valid[i] == 0. INTEGER and BOOLEAN
- * use integers; TEXT uses texts. The unused pointer is NULL. */
+ * use integers. TEXT, BIGINT and DECIMAL use texts. Wide numeric views
+ * are exact, NUL-terminated base-ten strings with the reported scale. The unused pointer is NULL. */
 typedef struct db_vector {
     db_type_t type;
     const unsigned char *valid;
@@ -75,6 +76,12 @@ typedef struct db_sort_stats {
     size_t input_rows, initial_runs, merge_passes, duplicates_removed;
 } db_sort_stats_t;
 
+/* Runtime counters per FROM join in SQL order. Synthetic outer rows do
+ * not count as candidates or matches. Counts reset at execute/reset. */
+typedef struct db_join_stats {
+    size_t key_columns, hash_builds, hash_probes, hash_fallbacks, candidates, matches;
+} db_join_stats_t;
+
 typedef struct db_memory_stats {
     size_t used;
     size_t peak;
@@ -115,6 +122,8 @@ db_status_t db_set_temp_directory(db_t *db, const char *path);
 void db_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out);
 /* Separate counters for the GROUP BY input sort (zero for hash/global aggregation). */
 void db_group_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out);
+/* Aggregate argument sort totals, including SUM replay passes. */
+void db_distinct_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out);
 const char *db_status_name(db_status_t status);
 
 /* Exactly one statement, with an optional trailing semicolon/comments.
@@ -124,12 +133,18 @@ size_t db_parameter_count(const db_stmt_t *stmt);
 size_t db_column_count(const db_stmt_t *stmt);
 const char *db_column_name(const db_stmt_t *stmt, size_t column);
 const char *db_explain(const db_stmt_t *stmt);
+size_t db_join_count(const db_stmt_t *stmt);
+int db_join_stats(const db_stmt_t *stmt, size_t stage, db_join_stats_t *out);
 
 /* Parameters are anonymous '?' placeholders, numbered from one. Text is
  * copied and may contain embedded NUL bytes. A failed bind preserves the old
  * binding. Binding a running cursor returns BUSY. */
 db_status_t db_bind_null(db_stmt_t *stmt, size_t parameter);
 db_status_t db_bind_integer(db_stmt_t *stmt, size_t parameter, long value);
+/* Exact base-ten bindings. Supply an optional sign, digits, and for DECIMAL
+ * an optional decimal point. No locale conversions or exponent notation. */
+db_status_t db_bind_bigint(db_stmt_t *stmt, size_t parameter, const char *number);
+db_status_t db_bind_decimal(db_stmt_t *stmt, size_t parameter, const char *number);
 db_status_t db_bind_boolean(db_stmt_t *stmt, size_t parameter, int value);
 db_status_t db_bind_text(db_stmt_t *stmt, size_t parameter,
                          const char *text, size_t bytes);

@@ -60,3 +60,9 @@ with TemporaryDirectory() as directory:
     failed = run("--temp-dir", Path(directory) / "missing", "--sort-memory", "1", "-e", query, code=1)
     assert b"IO" in failed.stderr and b"temporary directory" in failed.stderr
 print("CLI sort diagnostics and anonymous directory cleanup passed")
+
+proc = subprocess.run([binary, "--sort-memory", "1", "--sort-stats", "-e",
+                       "CREATE TABLE a(n INT); INSERT INTO a VALUES (4),(1),(4),(2); "
+                       "SELECT COUNT(DISTINCT n),SUM(DISTINCT n) FROM a"], capture_output=True)
+assert proc.returncode == 0 and proc.stdout.endswith(b"3\t7\n"), proc
+assert b"aggregate_distinct=external input=8" in proc.stderr, proc.stderr

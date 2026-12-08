@@ -17,7 +17,7 @@ void db_undo_to(db_t *db, size_t count)
     db_change_t entry;
     db_table_t *t;
     db_value_t *row;
-    unsigned long key;
+    db_key_t key;
     while (ds_vec_size(&db->journal) > count) {
         ds_vec_pop(&db->journal, &entry);
         t = entry.table;
@@ -31,7 +31,7 @@ void db_undo_to(db_t *db, size_t count)
             while (ds_vec_size(&t->rows) > entry.first) {
                 ds_vec_pop(&t->rows, &row);
                 if (t->primary != DB_NONE) {
-                    key = (unsigned long)row[t->primary].integer;
+                    db_primary_key(&row[t->primary],&key);
                     ds_rh_map_remove(&t->index, &key, NULL);
                 }
                 db_row_destroy(db, row, ds_vec_size(&t->columns));

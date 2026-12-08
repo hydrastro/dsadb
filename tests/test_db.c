@@ -154,7 +154,7 @@ static void test_expressions(void)
     CHECK(batch->columns[0].texts[0].size == 13);
     CHECK(memcmp(batch->columns[0].texts[0].data, "it's; -- text", 13) == 0);
     db_finalize(stmt);
-    expect_error(db, "SELECT 2147483648", DB_RANGE);
+    scalar(db, "SELECT 2147483648 > 2147483647", DB_BOOLEAN, 1);
     expect_error(db, "SELECT 2147483647+1", DB_RANGE);
     expect_error(db, "SELECT -2147483648-1", DB_RANGE);
     expect_error(db, "SELECT -(-2147483648)", DB_RANGE);
@@ -1173,6 +1173,7 @@ static void test_relational_allocations(void)
         "SELECT id/7 AS k,COUNT(DISTINCT s) FILTER (WHERE id>3) FROM t GROUP BY k "
         "HAVING SUM(id) FILTER (WHERE id>1)>0 ORDER BY k DESC LIMIT 4",
         "SELECT CASE WHEN a.s IS NULL THEN b.s ELSE TRIM(a.s) END FROM t a FULL JOIN t b ON a.id=b.id",
+        "SELECT a.id,b.id,c.s FROM t a FULL JOIN t b USING(s,id) LEFT JOIN t c USING(id,s)",
         "SELECT DISTINCT id,s FROM t WHERE id<7 ORDER BY s FETCH FIRST ROW WITH TIES"
     };
     db_config_t config;
@@ -1436,6 +1437,105 @@ static void test_hash_join_budget(void)
     close_db(db);
 }
 
+static void test_named_joins(void)
+{
+    static const char *names[] = {"k", "grp", "l", "r"};
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_join_stats_t stats;
+    db_status_t status;
+    size_t i, n;
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE a(l TEXT,grp INT,k INT)");
+    execute(db, "CREATE TABLE b(r TEXT,k INT,grp INT)");
+    execute(db, "CREATE TABLE c(k INT PRIMARY KEY)");
+    execute(db, "INSERT INTO a VALUES ('al',1,5),('an',1,NULL),('am',1,2),('ad',1,2)");
+    execute(db, "INSERT INTO b VALUES ('br',6,1),('bn',NULL,1),('bm',2,1),('bd',2,1)");
+    execute(db, "INSERT INTO c VALUES(2),(6),(7)");
+    s = prepare(db, "SELECT * FROM a FULL JOIN b USING (k,grp) ORDER BY 1");
+    CHECK(db_column_count(s) == 4 && db_join_count(s) == 1);
+    for (i = 0; i < 4; i++) CHECK(strcmp(db_column_name(s, i), names[i]) == 0);
+    CHECK(strstr(db_explain(s), "FULL HASH JOIN (COMPOSITE KEY)") != NULL);
+    CHECK(db_execute(s) == DB_OK);
+    n = 0;
+    while ((status = db_next(s, &b)) == DB_ROW) n += b->row_count;
+    CHECK(status == DB_DONE && n == 8);
+    CHECK(db_join_stats(s, 0, &stats) && stats.key_columns == 2 && stats.hash_builds == 1);
+    CHECK(stats.candidates == 4 && stats.matches == 4 && stats.hash_fallbacks == 0);
+    CHECK(!db_join_stats(s, 1, &stats));
+    db_reset(s);
+    CHECK(db_join_stats(s, 0, &stats) && !stats.candidates && !stats.hash_builds);
+    db_finalize(s);
+    s = prepare(db, "SELECT * FROM a NATURAL JOIN b");
+    CHECK(strcmp(db_column_name(s, 0), "grp") == 0 && strcmp(db_column_name(s, 1), "k") == 0);
+    db_finalize(s);
+    scalar(db, "SELECT COUNT(*) FROM a FULL JOIN b USING(k,grp) FULL JOIN c USING(k) WHERE k=7",
+           DB_INTEGER, 1);
+    scalar(db, "SELECT COUNT(*) FROM a FULL JOIN b USING(k,grp) JOIN c USING(k) WHERE k=6",
+           DB_INTEGER, 1);
+    scalar(db, "SELECT COUNT(*) FROM a FULL JOIN b USING(k,grp) JOIN c ON c.k=b.k WHERE c.k=6",
+           DB_INTEGER, 1);
+    scalar(db, "SELECT COUNT(*) FROM a FULL JOIN b USING(grp,k) WHERE a.k IS NULL AND b.k=6",
+           DB_INTEGER, 1);
+    execute(db, "CREATE TABLE joined(k INT,grp INT,l TEXT,r TEXT)");
+    CHECK(execute(db, "INSERT INTO joined SELECT * FROM a FULL JOIN b USING(k,grp)") == 8);
+    scalar(db, "SELECT COUNT(*) FROM joined WHERE k=6 AND r='br'", DB_INTEGER, 1);
+    expect_error(db, "SELECT * FROM a JOIN b USING(k,k)", DB_TYPE);
+    expect_error(db, "SELECT * FROM a JOIN b USING(l)", DB_NOT_FOUND);
+    expect_error(db, "SELECT * FROM a JOIN b USING(r)", DB_NOT_FOUND);
+    expect_error(db, "SELECT * FROM a JOIN b USING()", DB_SYNTAX);
+    expect_error(db, "SELECT * FROM a JOIN b USING(k,)", DB_SYNTAX);
+    expect_error(db, "SELECT * FROM a NATURAL JOIN b ON a.k=b.k", DB_SYNTAX);
+    expect_error(db, "SELECT * FROM a NATURAL JOIN b USING(k)", DB_SYNTAX);
+    expect_error(db, "SELECT * FROM a CROSS JOIN b USING(k)", DB_SYNTAX);
+    expect_error(db, "SELECT r FROM a JOIN b ON a.k=b.k JOIN c USING(k)", DB_TYPE);
+    execute(db, "CREATE TABLE mismatch(k TEXT)");
+    expect_error(db, "SELECT * FROM a JOIN mismatch USING(k)", DB_TYPE);
+    close_db(db);
+}
+
+static void test_composite_join_work(void)
+{
+    static const char filler[131072] = {0};
+    db_t *db;
+    db_config_t config;
+    db_stmt_t *s, *hold;
+    db_memory_stats_t memory;
+    db_join_stats_t stats;
+    const db_batch_t *b;
+    unsigned int i;
+    size_t space;
+    char sql[96];
+    db_config_init(&config);
+    config.memory_limit = sizeof(filler);
+    config.batch_rows = 1;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(bucket INT,k INT)");
+    for (i = 0; i < 160; i++) {
+        sprintf(sql, "INSERT INTO t VALUES (1,%u)", i);
+        execute(db, sql);
+    }
+    s = prepare(db, "SELECT COUNT(*) FROM t a FULL JOIN t b USING(bucket,k)");
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->columns[0].integers[0] == 160);
+    CHECK(db_next(s, &b) == DB_DONE);
+    CHECK(db_join_stats(s, 0, &stats) && stats.candidates == 160 && stats.matches == 160);
+    CHECK(stats.key_columns == 2 && stats.hash_probes == 160 && stats.hash_builds == 1);
+    hold = prepare(db, "SELECT ?");
+    CHECK(db_execute(s) == DB_OK);
+    db_memory_stats(db, &memory);
+    space = memory.limit - memory.used;
+    CHECK(space > 2048 && space < sizeof(filler));
+    CHECK(db_bind_text(hold, 1, filler, space-1024) == DB_OK);
+    CHECK(db_next(s, &b) == DB_ROW && b->columns[0].integers[0] == 160);
+    CHECK(db_next(s, &b) == DB_DONE);
+    CHECK(db_join_stats(s, 0, &stats) && stats.hash_fallbacks == 1 && stats.candidates == 25600);
+    CHECK(stats.matches == 160);
+    db_finalize(hold);
+    db_finalize(s);
+    close_db(db);
+}
+
 static void test_sort_groups(void)
 {
     db_t *db;
@@ -1487,6 +1587,76 @@ static void test_sort_groups(void)
     s = prepare(db, "SELECT k,COUNT(*) FROM g GROUP BY k");
     CHECK(strstr(db_explain(s), "HASH GROUP") != NULL);
     db_finalize(s);
+    close_db(db);
+}
+
+/* The result and both distinct argument sets exceed the entire DB budget. */
+static void test_external_aggregates(void)
+{
+    static const char query[] = "SELECT COUNT(DISTINCT a.i*50+b.i),"
+        "SUM(DISTINCT a.i*50+b.i) FROM numbers a CROSS JOIN numbers b";
+    db_t *db;
+    db_config_t config;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_sort_stats_t stats;
+    db_memory_stats_t before, after;
+    db_status_t status;
+    size_t i, n, j;
+    long id;
+    unsigned char seen[2500];
+    char sql[80];
+    db_config_init(&config);
+    config.memory_limit = 131072;
+    config.batch_rows = 7;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE numbers(i INT)");
+    for (i = 0; i < 50; i++) {
+        sprintf(sql, "INSERT INTO numbers VALUES (%lu)", (unsigned long)i);
+        execute(db, sql);
+    }
+    db_set_sort_memory(db, 0);
+    expect_error(db, query, DB_LIMIT);
+    db_set_sort_memory(db, 2048);
+    db_memory_stats(db, &before);
+    s = prepare(db, query);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    CHECK(b->columns[0].integers[0] == 2500 && b->columns[1].integers[0] == 3123750);
+    CHECK(db_next(s, &b) == DB_DONE);
+    db_distinct_sort_stats(s, &stats);
+    CHECK(stats.method == DB_SORT_EXTERNAL && stats.input_rows == 5000 && stats.merge_passes > 1);
+    db_finalize(s);
+    s = prepare(db, "SELECT a.i*50+b.i AS k,COUNT(*) FROM numbers a CROSS JOIN numbers b GROUP BY k");
+    CHECK(strstr(db_explain(s), "SORT GROUP STREAM") != NULL);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    db_cancel(s);
+    CHECK(db_next(s, &b) == DB_CANCELLED);
+    execute(db, "DELETE FROM numbers WHERE FALSE");
+    CHECK(db_execute(s) == DB_OK);
+    n = 0;
+    memset(seen, 0, sizeof(seen));
+    while ((status = db_next(s, &b)) == DB_ROW) {
+        for (j = 0; j < b->row_count; j++, n++) {
+            id = b->columns[0].integers[j];
+            CHECK(id >= 0 && id < 2500 && !seen[id] && b->columns[1].integers[j] == 1);
+            seen[id] = 1;
+        }
+    }
+    CHECK(status == DB_DONE && n == 2500);
+    db_finalize(s);
+    db_memory_stats(db, &after);
+    CHECK(after.used == before.used && after.peak <= config.memory_limit);
+    CHECK(row_count(db, "SELECT i,COUNT(*) FROM numbers GROUP BY i HAVING i>5 LIMIT 8 OFFSET 9") == 8);
+    CHECK(row_count(db, "SELECT i FROM numbers GROUP BY i HAVING FALSE") == 0);
+    db_set_sort_memory(db, 1);
+    execute(db, "CREATE TABLE x(v INT)");
+    execute(db, "INSERT INTO x VALUES(2147483647),(1),(-1),(1)");
+    expect_error(db, "SELECT SUM(DISTINCT v) FROM x", DB_RANGE);
+    execute(db, "DELETE FROM x");
+    execute(db, "INSERT INTO x VALUES(2147483647),(-1),(1),(-1),(NULL)");
+    scalar(db, "SELECT SUM(DISTINCT v) FROM x", DB_INTEGER, 2147483647L);
+    scalar(db, "SELECT SUM(DISTINCT v) FILTER (WHERE FALSE) FROM x", DB_NULL, 0);
+    scalar(db, "SELECT COUNT(DISTINCT v) FILTER (WHERE FALSE) FROM x", DB_INTEGER, 0);
     close_db(db);
 }
 
@@ -1705,6 +1875,95 @@ static void test_smallint_and_text_functions(void)
     close_db(db);
 }
 
+static void test_wide_numeric(void)
+{
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    int pass;
+    db = open_db(NULL);
+    execute(db,"CREATE TABLE t(id BIGINT PRIMARY KEY,v DECIMAL(38,2))");
+    s = prepare(db,"INSERT INTO t VALUES(?,?)");
+    CHECK(db_bind_bigint(s,1,"-9223372036854775808")==DB_OK);
+    CHECK(db_bind_decimal(s,2,"-123456789012345678901234567890.995")==DB_OK);
+    CHECK(db_bind_bigint(s,1,"9223372036854775808")==DB_RANGE);
+    CHECK(db_bind_decimal(s,2,"4.2x")==DB_TYPE && db_execute(s)==DB_OK);
+    db_finalize(s);
+    s = prepare(db,"SELECT id,v FROM t");
+    CHECK(db_execute(s)==DB_OK && db_next(s,&b)==DB_ROW);
+    CHECK(b->columns[0].type==DB_BIGINT && b->columns[1].type==DB_DECIMAL);
+    CHECK(!strcmp(b->columns[0].texts[0].data,"-9223372036854775808"));
+    CHECK(!strcmp(b->columns[1].texts[0].data,"-123456789012345678901234567891.00"));
+    db_finalize(s);
+    execute(db,"INSERT INTO t VALUES(1,1.005),(9223372036854775807,1.010)");
+    execute(db,"CREATE TABLE k(v INT)");
+    execute(db,"INSERT INTO k VALUES(1),(2)");
+    scalar(db,"SELECT COUNT(*) FROM k JOIN t ON k.v=t.id",DB_INTEGER,1);
+    scalar(db,"SELECT COUNT(*) FROM t JOIN k ON t.id=k.v",DB_INTEGER,1);
+    for (pass=0; pass<2; pass++) {
+        db_set_sort_memory(db,(size_t)pass);
+        scalar(db,"SELECT COUNT(DISTINCT v) FROM t",DB_INTEGER,2);
+        scalar(db,"SELECT COUNT(*) FROM t GROUP BY v HAVING v=1.0100",DB_INTEGER,2);
+        CHECK(row_count(db,"SELECT DISTINCT v FROM t ORDER BY v")==2);
+    }
+    scalar(db,"SELECT v=1.01 FROM t WHERE id=1.000",DB_BOOLEAN,1);
+    scalar(db,"SELECT COUNT(*) FROM t WHERE id=1.1",DB_INTEGER,0);
+    scalar(db,"SELECT ABS(CAST(-5 AS BIGINT))=5 AND SIGN(-0.2)=-1",DB_BOOLEAN,1);
+    scalar(db,"SELECT (CASE WHEN TRUE THEN 1 ELSE 2.0 END)+2147483647=2147483648",DB_BOOLEAN,1);
+    scalar(db,"SELECT CAST(NULL AS DECIMAL(8,2))",DB_NULL,0);
+    expect_error(db,"SELECT 9223372036854775807+1",DB_RANGE);
+    expect_error(db,"SELECT -9223372036854775808/-1",DB_RANGE);
+    expect_error(db,"SELECT 9223372036854775808",DB_RANGE);
+    expect_error(db,"SELECT 1.0/0",DB_RANGE);
+    expect_error(db,"SELECT CAST(99.995 AS DECIMAL(4,2))",DB_RANGE);
+    expect_error(db,"SELECT CAST(1.1 AS BIGINT)",DB_RANGE);
+    expect_error(db,"CREATE TABLE bad(v DECIMAL(39,2))",DB_RANGE);
+    expect_error(db,"CREATE TABLE bad(v DECIMAL(2,3))",DB_RANGE);
+    expect_error(db,"INSERT INTO t VALUES(2,2),(1,3) ON CONFLICT DO UPDATE SET id=9223372036854775807",DB_CONSTRAINT);
+    scalar(db,"SELECT COUNT(*) FROM t WHERE id=2",DB_INTEGER,0);
+    close_db(db);
+}
+
+static void test_reporting_and_defaults(void)
+{
+    db_t *db;
+    int pass;
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE t(id BIGINT PRIMARY KEY DEFAULT 7, k INT DEFAULT 1,"
+                "v DECIMAL(6,2) NOT NULL DEFAULT 1.235, tag CHAR(3) DEFAULT 'x')");
+    execute(db, "INSERT INTO t DEFAULT VALUES");
+    execute(db, "INSERT INTO t(id) SELECT 8");
+    execute(db, "INSERT INTO t VALUES(9,DEFAULT,4.24,DEFAULT)");
+    scalar(db, "SELECT COUNT(*) FROM t WHERE tag='x' AND k=1", DB_INTEGER, 3);
+    scalar(db, "SELECT v=1.24 FROM t WHERE id=7", DB_BOOLEAN, 1);
+    expect_error(db, "UPDATE t SET v=NULL", DB_CONSTRAINT);
+    execute(db, "BEGIN");
+    execute(db, "UPDATE t SET tag=NULL, v=DEFAULT WHERE id=9");
+    scalar(db, "SELECT v=1.24 AND tag IS NULL FROM t WHERE id=9", DB_BOOLEAN, 1);
+    execute(db, "ROLLBACK");
+    execute(db, "INSERT INTO t(id,v) VALUES(7,2) ON CONFLICT DO UPDATE SET v=DEFAULT");
+    execute(db, "CREATE TABLE r(k BIGINT, label TEXT)");
+    execute(db, "INSERT INTO r VALUES(1,'one'),(2,'two')");
+    for (pass = 0; pass < 2; pass++) {
+        db_set_sort_memory(db, (size_t)pass);
+        scalar(db, "SELECT AVG(v)=2.24 FROM t", DB_BOOLEAN, 1);
+        scalar(db, "SELECT AVG(DISTINCT v)=2.74 FROM t GROUP BY k", DB_BOOLEAN, 1);
+        scalar(db, "SELECT AVG(v) FILTER (WHERE FALSE) FROM t", DB_NULL, 0);
+        scalar(db, "SELECT COUNT(*) FROM t FULL JOIN r USING(k)", DB_INTEGER, 4);
+        scalar(db, "SELECT k=2 FROM t NATURAL RIGHT JOIN r WHERE id IS NULL", DB_BOOLEAN, 1);
+    }
+    execute(db, "CREATE TABLE huge(v DECIMAL(38,0))");
+    execute(db, "INSERT INTO huge VALUES(99999999999999999999999999999999999999.),"
+                "(99999999999999999999999999999999999999.)");
+    scalar(db, "SELECT AVG(v)=99999999999999999999999999999999999999. FROM huge", DB_BOOLEAN, 1);
+    scalar(db, "SELECT ROUND(-125,-1)=-130 AND TRUNC(-125,-1)=-120", DB_BOOLEAN, 1);
+    scalar(db, "SELECT FLOOR(-0.2)=-1 AND CEILING(-0.2)=0", DB_BOOLEAN, 1);
+    scalar(db, "SELECT RIGHT('aéz',-1)='éz' AND LEFT('aéz',2)='aé'", DB_BOOLEAN, 1);
+    scalar(db, "SELECT TRIM(BOTH 'é' FROM 'éxé')='x' AND BIT_LENGTH('é')=16", DB_BOOLEAN, 1);
+    scalar(db, "SELECT STARTS_WITH('éx','é') AND ENDS_WITH('éx','x')", DB_BOOLEAN, 1);
+    close_db(db);
+}
+
 int main(void)
 {
     test_expressions();
@@ -1724,12 +1983,17 @@ int main(void)
     test_distinct_budget();
     test_spill_lifetimes();
     test_hash_join_budget();
+    test_named_joins();
+    test_composite_join_work();
     test_sort_groups();
+    test_external_aggregates();
     test_sql_extensions();
     test_varchar_upsert();
     test_computed_upsert();
     test_fixed_char();
     test_smallint_and_text_functions();
+    test_wide_numeric();
+    test_reporting_and_defaults();
     printf("C API checks passed: %lu\n", checks);
     return EXIT_SUCCESS;
 }

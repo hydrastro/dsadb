@@ -209,6 +209,6 @@ void db_value_clear(db_value_t *value)
 
 void db_value_release(db_t *db, db_value_t *value)
 {
-    if (value->type == DB_TEXT) db_free(db, (void *)value->text.data);
+    if (value->type == DB_TEXT) db_free(db, (void *)value->u.basic.text.data);
     db_value_clear(value);
 }

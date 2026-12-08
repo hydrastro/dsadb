@@ -1,7 +1,7 @@
 #include "internal.h"
 
 enum token_kind {
-    TK_END, TK_NAME, TK_STRING, TK_NUMBER, TK_PARAMETER,
+    TK_END, TK_NAME, TK_STRING, TK_NUMBER, TK_WIDE, TK_DECIMAL, TK_PARAMETER,
     TK_LPAREN, TK_RPAREN, TK_DOT, TK_COMMA, TK_SEMI, TK_PLUS, TK_MINUS,
     TK_STAR, TK_SLASH, TK_PERCENT, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE
 };
@@ -97,16 +97,22 @@ static void advance(parser_t *p)
                 else break;
             }
         }
-    } else if (digit(ch)) {
-        p->token = TK_NUMBER;
-        value = (unsigned long)(ch - '0');
-        while (p->position < p->size && digit((unsigned char)p->sql[p->position])) {
+    } else if (digit(ch) || (ch == '.' && p->position < p->size && digit(p->sql[p->position]))) {
+        p->token = ch == '.' ? TK_DECIMAL : TK_NUMBER;
+        value = ch == '.' ? 0 : (unsigned long)(ch - '0');
+        while (p->position < p->size && digit(p->sql[p->position])) {
             ch = p->sql[p->position++] - '0';
-            if (value > (2147483648UL - (unsigned long)ch) / 10UL) {
-                parse_fail(p, DB_RANGE, "INTEGER literal out of range"); return;
+            if (value <= 2147483648UL) {
+                if (value > (2147483648UL - (unsigned long)ch) / 10UL) value = 2147483649UL;
+                else value = value * 10UL + (unsigned long)ch;
             }
-            value = value * 10UL + (unsigned long)ch;
         }
+        if (p->token == TK_NUMBER && p->position < p->size && p->sql[p->position] == '.') {
+            p->token = TK_DECIMAL;
+            p->position++;
+            while (p->position < p->size && digit(p->sql[p->position])) p->position++;
+        }
+        if (p->token == TK_NUMBER && value > 2147483647UL) p->token = TK_WIDE;
         p->number = value;
     } else {
         switch (ch) {
@@ -269,18 +275,97 @@ static void arg_list(parser_t *p, db_expr_t *expr, db_expr_t **tail)
     expect(p, TK_RPAREN);
 }
 
+static int numeric_type(parser_t *p, db_column_t *column)
+{
+    if (take_keyword(p, "integer") || take_keyword(p, "int")) column->type = DB_INTEGER;
+    else if (take_keyword(p, "smallint")) { column->type = DB_INTEGER; column->smallint = 1; }
+    else if (take_keyword(p, "bigint")) column->type = DB_BIGINT;
+    else if (take_keyword(p, "decimal") || take_keyword(p, "numeric")) {
+        column->type = DB_DECIMAL;
+        column->precision = DB_PRECISION;
+        if (p->token != TK_LPAREN) return 1;
+        advance(p);
+        if (p->token != TK_NUMBER || !p->number || p->number > DB_PRECISION) {
+            parse_fail(p, DB_RANGE, "DECIMAL precision must be between 1 and 38"); return 1;
+        }
+        column->precision = (unsigned char)p->number;
+        advance(p);
+        if (p->token == TK_COMMA) {
+            advance(p);
+            if (p->token != TK_NUMBER || p->number > column->precision) {
+                parse_fail(p, DB_RANGE, "DECIMAL scale must be between zero and precision"); return 1;
+            }
+            column->scale = (unsigned char)p->number;
+            advance(p);
+        }
+        expect(p, TK_RPAREN);
+    } else return 0;
+    return 1;
+}
+
 static int scalar_call(parser_t *p, db_expr_t *expr)
 {
     static const struct { const char *name; db_op_t op; size_t lo, hi; } funcs[] = {
+        { "round", OP_ROUND, 1, 2 }, { "trunc", OP_TRUNC, 1, 2 },
+        { "truncate", OP_TRUNC, 1, 2 }, { "floor", OP_FLOOR, 1, 1 },
+        { "ceil", OP_CEIL, 1, 1 }, { "ceiling", OP_CEIL, 1, 1 },
         { "abs", OP_ABS, 1, 1 }, { "sign", OP_SIGN, 1, 1 }, { "mod", OP_MOD, 2, 2 },
         { "char_length", OP_CHARS, 1, 1 }, { "character_length", OP_CHARS, 1, 1 },
-        { "octet_length", OP_OCTETS, 1, 1 }, { "trim", OP_TRIM, 1, 1 },
+        { "octet_length", OP_OCTETS, 1, 1 }, { "bit_length", OP_BITS, 1, 1 },
+        { "left", OP_LEFT, 2, 2 }, { "right", OP_RIGHT, 2, 2 },
+        { "starts_with", OP_STARTS_WITH, 2, 2 }, { "ends_with", OP_ENDS_WITH, 2, 2 },
         { "ltrim", OP_LTRIM, 1, 1 }, { "rtrim", OP_RTRIM, 1, 1 },
         { "nullif", OP_NULLIF, 2, 2 }, { "coalesce", OP_COALESCE, 2, DB_NONE },
         { "greatest", OP_GREATEST, 2, DB_NONE }, { "least", OP_LEAST, 2, DB_NONE }
     };
     db_expr_t *tail;
     size_t i;
+    if (!strcmp(expr->name, "trim")) {
+        db_expr_t *first, *source;
+        int direction;
+        parser_t look;
+        advance(p);
+        expr->op = OP_TRIM;
+        direction = 0;
+        if (keyword(p, "leading") || keyword(p, "trailing") || keyword(p, "both")) {
+            look = *p;
+            advance(&look);
+            if (look.token != TK_RPAREN) {
+                direction = 1;
+                if (keyword(p, "leading")) expr->op = OP_LTRIM;
+                if (keyword(p, "trailing")) expr->op = OP_RTRIM;
+                advance(p);
+            }
+        }
+        first = keyword(p, "from") ? NULL : expression(p, 0);
+        tail = NULL;
+        if (take_keyword(p, "from")) {
+            source = expression(p, 0);
+            add_arg(expr, &tail, source);
+            add_arg(expr, &tail, first);
+        } else {
+            if (direction) parse_fail(p, DB_SYNTAX, "expected FROM in TRIM");
+            add_arg(expr, &tail, first);
+        }
+        expect(p, TK_RPAREN);
+        return 1;
+    }
+    if (!strcmp(expr->name, "cast")) {
+        db_column_t target;
+        memset(&target,0,sizeof(target));
+        expr->op = OP_CAST;
+        expr->index = 1;
+        advance(p);
+        expr->left = expression(p,0);
+        expect_keyword(p,"as");
+        if (!numeric_type(p,&target)) parse_fail(p,DB_SYNTAX,"expected numeric CAST target");
+        expr->value.type = target.type;
+        expr->value.u.cast.precision = target.precision;
+        expr->value.u.cast.scale = target.scale;
+        expr->value.u.cast.smallint = (unsigned char)target.smallint;
+        expect(p,TK_RPAREN);
+        return 1;
+    }
     if (!strcmp(expr->name, "substring") || !strcmp(expr->name, "position")) {
         expr->op = !strcmp(expr->name, "position") ? OP_POSITION : OP_SUBSTRING;
         tail = NULL;
@@ -303,7 +388,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
                 if (keyword(p, "for")) {
                     db_expr_t *first;
                     first = node(p, OP_LITERAL, p->start);
-                    if (first) { first->value.type = DB_INTEGER; first->value.integer = 1; }
+                    if (first) { first->value.type = DB_INTEGER; first->value.u.basic.integer = 1; }
                     add_arg(expr, &tail, first);
                 } else {
                     expect_keyword(p, "from");
@@ -359,12 +444,14 @@ static db_expr_t *prefix(parser_t *p)
     if (p->token == TK_MINUS || p->token == TK_PLUS || keyword(p, "not")) {
         op = p->token == TK_MINUS ? OP_NEG : p->token == TK_PLUS ? OP_POS : OP_NOT;
         advance(p);
-        /* -2147483648 is representable even on a 32-bit-long C89 host. */
-        if (op == OP_NEG && p->token == TK_NUMBER && p->number == 2147483648UL) {
+        if (op == OP_NEG && p->token == TK_WIDE) {
             expr = node(p, OP_LITERAL, offset);
-            if (expr == NULL) return NULL;
-            expr->value.type = DB_INTEGER;
-            expr->value.integer = DB_INTEGER_MIN;
+            if (!expr) return NULL;
+            if (p->number == 2147483648UL) {
+                expr->value.type = DB_INTEGER;
+                expr->value.u.basic.integer = DB_INTEGER_MIN;
+            } else p->status = db_parse_number(p->stmt->db, p->sql+p->start,
+                       p->end-p->start, 1, DB_BIGINT, offset, &expr->value);
             advance(p);
             return expr;
         }
@@ -389,11 +476,15 @@ static db_expr_t *prefix(parser_t *p)
             parse_fail(p, DB_RANGE, "INTEGER literal out of range"); return NULL;
         }
         expr->value.type = DB_INTEGER;
-        expr->value.integer = (long)p->number;
+        expr->value.u.basic.integer = (long)p->number;
+        advance(p);
+    } else if (p->token == TK_WIDE || p->token == TK_DECIMAL) {
+        p->status = db_parse_number(p->stmt->db, p->sql+p->start, p->end-p->start, 0,
+            p->token == TK_WIDE ? DB_BIGINT : DB_DECIMAL, offset, &expr->value);
         advance(p);
     } else if (p->token == TK_STRING) {
         expr->value.type = DB_TEXT;
-        expr->value.text.data = token_text(p, &expr->value.text.size);
+        expr->value.u.basic.text.data = token_text(p, &expr->value.u.basic.text.size);
         advance(p);
     } else if (take_keyword(p, "case")) {
         case_expr(p, expr);
@@ -401,7 +492,7 @@ static db_expr_t *prefix(parser_t *p)
         expr->value.type = DB_NULL;
     } else if (keyword(p, "true") || keyword(p, "false")) {
         expr->value.type = DB_BOOLEAN;
-        expr->value.integer = keyword(p, "true");
+        expr->value.u.basic.integer = keyword(p, "true");
         advance(p);
     } else if (p->token == TK_PARAMETER) {
         memset(&parameter, 0, sizeof(parameter));
@@ -428,6 +519,7 @@ static db_expr_t *prefix(parser_t *p)
             if (scalar_call(p, expr)) return expr;
             expr->op = OP_AGG;
             if (strcmp(expr->name, "count") == 0) expr->aggregate = AGG_COUNT;
+            else if (!strcmp(expr->name, "avg")) expr->aggregate = AGG_AVG;
             else if (strcmp(expr->name, "sum") == 0) expr->aggregate = AGG_SUM;
             else if (strcmp(expr->name, "min") == 0) expr->aggregate = AGG_MIN;
             else if (strcmp(expr->name, "max") == 0) expr->aggregate = AGG_MAX;
@@ -558,6 +650,33 @@ static db_expr_t *expression(parser_t *p, int minimum)
     return p->status == DB_OK ? left : NULL;
 }
 
+static void column_default(parser_t *p, db_column_t *column)
+{
+    db_expr_t *literal;
+    db_value_t *value;
+    int negative, signed_literal;
+    if (column->has_default) { parse_fail(p, DB_SYNTAX, "duplicate DEFAULT clause"); return; }
+    column->has_default = 1;
+    value = &column->default_value;
+    negative = p->token == TK_MINUS;
+    signed_literal = negative || p->token == TK_PLUS;
+    if (signed_literal) advance(p);
+    if (p->token == TK_WIDE || p->token == TK_DECIMAL || p->token == TK_NUMBER) {
+        if (p->token == TK_NUMBER) {
+            value->type = DB_INTEGER;
+            value->u.basic.integer = negative ? -(long)p->number : (long)p->number;
+        } else {
+            p->status = db_parse_number(p->stmt->db, p->sql + p->start, p->end - p->start,
+                negative, p->token == TK_WIDE ? DB_BIGINT : DB_DECIMAL, p->start, value);
+        }
+        advance(p);
+    } else if (!signed_literal && (p->token == TK_STRING || keyword(p,"true") ||
+               keyword(p,"false") || keyword(p,"null"))) {
+        literal = prefix(p);
+        if (literal) *value = literal->value;
+    } else parse_fail(p, DB_SYNTAX, "expected literal column default");
+}
+
 static void create_table(parser_t *p)
 {
     db_column_t column;
@@ -600,11 +719,8 @@ static void create_table(parser_t *p)
         }
         memset(&column, 0, sizeof(column));
         column.name = identifier(p);
-        if (take_keyword(p, "integer") || take_keyword(p, "int")) column.type = DB_INTEGER;
-        else if (take_keyword(p, "smallint")) {
-            column.type = DB_INTEGER;
-            column.smallint = 1;
-        } else if (take_keyword(p, "text")) column.type = DB_TEXT;
+        if (numeric_type(p, &column)) { /* Parsed the numeric declaration. */ }
+        else if (take_keyword(p, "text")) column.type = DB_TEXT;
         else if (keyword(p, "varchar") || keyword(p, "character") || keyword(p, "char")) {
             if (!take_keyword(p, "varchar")) {
                 advance(p);
@@ -624,13 +740,14 @@ static void create_table(parser_t *p)
             }
         }
         else if (take_keyword(p, "boolean")) column.type = DB_BOOLEAN;
-        else parse_fail(p, DB_SYNTAX, "supported types are INTEGER, SMALLINT, TEXT, CHAR, VARCHAR and BOOLEAN");
+        else parse_fail(p, DB_SYNTAX, "unknown column type");
         while (p->status == DB_OK) {
-            if (take_keyword(p, "not")) {
+            if (take_keyword(p, "default")) column_default(p, &column);
+            else if (take_keyword(p, "not")) {
                 expect_keyword(p, "null"); column.not_null = 1;
             } else if (take_keyword(p, "primary")) {
                 expect_keyword(p, "key");
-                if (primary || column.type != DB_INTEGER)
+                if (primary || (column.type != DB_INTEGER && column.type != DB_BIGINT))
                     parse_fail(p, DB_CONSTRAINT, "one INTEGER primary key is supported");
                 column.primary = column.not_null = primary = 1;
             } else break;
@@ -655,7 +772,7 @@ static void create_table(parser_t *p)
         for (i = 0; i < ds_vec_size(&p->stmt->columns); i++) {
             previous = (db_column_t *)ds_vec_at(&p->stmt->columns, i);
             if (strcmp(primary_column, previous->name)) continue;
-            if (previous->type != DB_INTEGER) {
+            if (previous->type != DB_INTEGER && previous->type != DB_BIGINT) {
                 parse_fail(p, DB_CONSTRAINT, "primary key requires INTEGER"); return;
             }
             previous->primary = previous->not_null = 1;
@@ -668,6 +785,14 @@ static void create_table(parser_t *p)
 }
 
 static void select_rows(parser_t *p);
+
+static db_expr_t *write_expression(parser_t *p)
+{
+    size_t offset;
+    offset = p->start;
+    if (take_keyword(p, "default")) return node(p, OP_DEFAULT, offset);
+    return expression(p, 0);
+}
 
 static void insert_rows(parser_t *p)
 {
@@ -718,7 +843,7 @@ static void insert_rows(parser_t *p)
         expect(p, TK_LPAREN);
         count = 0;
         while (p->status == DB_OK) {
-            expr = expression(p, 0);
+            expr = write_expression(p);
             if (p->status != DB_OK) break;
             if (ds_vec_push(&p->stmt->write_exprs, &expr) != DS_OK) {
                 p->status = db_alloc_error(p->stmt->db); break;
@@ -749,7 +874,7 @@ static void modify_rows(parser_t *p, db_kind_t kind)
             target.offset = p->start; target.column = DB_NONE;
             target.name = identifier(p);
             expect(p, TK_EQ);
-            expr = expression(p, 0);
+            expr = write_expression(p);
             if (p->status != DB_OK) break;
             if (ds_vec_size(&p->stmt->targets) == DB_MAX_COLUMNS) {
                 parse_fail(p, DB_LIMIT, "too many assignments"); break;
@@ -784,6 +909,30 @@ static char *table_alias(parser_t *p)
     return take_keyword(p, "as") || bare_alias(p) ? identifier(p) : NULL;
 }
 
+static void using_columns(parser_t *p, db_join_t *join)
+{
+    size_t count;
+    db_using_column_t *item, **next;
+    next = &join->using_columns;
+    count = 0;
+    expect(p, TK_LPAREN);
+    while (p->status == DB_OK) {
+        if (count++ == DB_MAX_COLUMNS) {
+            parse_fail(p, DB_LIMIT, "too many USING columns");
+            return;
+        }
+        item = (db_using_column_t *)db_arena_alloc(p->stmt, sizeof(*item));
+        if (!item) { p->status = db_alloc_error(p->stmt->db); return; }
+        item->offset = p->start;
+        item->name = identifier(p);
+        *next = item;
+        next = &item->next;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+}
+
 static void from_clause(parser_t *p)
 {
     db_stmt_t *s;
@@ -794,6 +943,7 @@ static void from_clause(parser_t *p)
     while (p->status == DB_OK) {
         memset(&join, 0, sizeof(join));
         join.probe = join.hash_column = DB_NONE;
+        join.natural = take_keyword(p, "natural");
         if (take_keyword(p, "left")) {
             take_keyword(p, "outer");
             join.kind = JOIN_LEFT;
@@ -804,12 +954,23 @@ static void from_clause(parser_t *p)
             s->preserves_right = 1;
         } else if (take_keyword(p, "cross")) join.kind = JOIN_CROSS;
         else if (take_keyword(p, "inner") || keyword(p, "join")) join.kind = JOIN_INNER;
-        else return;
+        else {
+            if (join.natural) parse_fail(p, DB_SYNTAX, "expected JOIN after NATURAL");
+            return;
+        }
+        if (join.natural && join.kind == JOIN_CROSS) {
+            parse_fail(p, DB_SYNTAX, "NATURAL CROSS JOIN is unsupported");
+            return;
+        }
         expect_keyword(p, "join");
         join.name = identifier(p);
         join.alias = table_alias(p);
         if (!join.alias) join.alias = join.name;
-        if (join.kind != JOIN_CROSS) {
+        if (join.natural) s->has_named_joins = 1;
+        else if (join.kind != JOIN_CROSS && take_keyword(p, "using")) {
+            s->has_named_joins = 1;
+            using_columns(p, &join);
+        } else if (join.kind != JOIN_CROSS) {
             expect_keyword(p, "on");
             join.on = expression(p, 0);
         }
@@ -984,7 +1145,7 @@ static void conflict_update(parser_t *p)
         if (!assign) { p->status = db_alloc_error(p->stmt->db); return; }
         assign->target = identifier(p);
         expect(p, TK_EQ);
-        assign->expr = expression(p, 0);
+        assign->expr = write_expression(p);
         *next = assign;
         next = &assign->next;
         if (p->token != TK_COMMA) break;

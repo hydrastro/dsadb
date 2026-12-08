@@ -1,9 +1,64 @@
-# DSA DB 0.11.0
+# DSA DB 0.14.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
-Version 0.11.0 adds fixed-width character columns, compact signed integers,
-Unicode substring and search, and conditional upserts. Run the stock import
-with `nix run . -- < examples/stock-import.sql`.
+The 0.14.0 release combines the 0.13.0 join checkpoint and the exact numeric
+branch. Run the new reconciliation example on NixOS with
+`nix run . -- --sort-memory 1 --join-stats < examples/invoice-report.sql`.
+
+### Defaults, averages and scalar functions
+
+- Declare a literal column default, for example `price DECIMAL(12,2) DEFAULT 1.25`.
+  Omitted insert columns and explicit `DEFAULT` in VALUES, UPDATE and conflict
+  assignments use the declared value. `DEFAULT VALUES` fills every column.
+  Numeric, text, boolean and NULL literals are supported. Defaults are
+  converted to their column type at table creation and persisted in snapshots
+  and WAL. An explicit NULL is subject to the column's nullability.
+- `AVG(expr)` returns DECIMAL and accepts `DISTINCT` and `FILTER (WHERE …)`.
+  NULL inputs are skipped. Empty input yields NULL. Each group uses a widened
+  exact sum. Division rounds halfway away from zero at the greater of six
+  fractional places and the largest input scale, reducing scale to fit 38
+  digits. DISTINCT uses the shortest exact scale of each distinct value.
+- `ROUND(n[,places])` rounds halfway away from zero. `TRUNC(n[,places])`
+  discards fractional digits toward zero. Negative places round to tens,
+  hundreds and higher powers of ten. Both preserve the input numeric type.
+  `FLOOR` and `CEILING` round toward negative and positive infinity.
+- `LEFT` and `RIGHT` count UTF-8 scalar values. A negative count drops
+  that many characters from the opposite end. `STARTS_WITH` and `ENDS_WITH`
+  compare counted bytes. `BIT_LENGTH` returns the byte length times eight.
+  `TRIM(LEADING 'x' FROM s)` accepts one UTF-8 trim character, plus the
+  directions TRAILING and BOTH.
+- `USING` and `NATURAL` accept mixed INTEGER, BIGINT and DECIMAL keys.
+  Their shared output column uses the wider numeric type. Table-qualified
+  references preserve the type of the original input column.
+
+Version 0.13.0 supports composite hash keys, JOIN USING and NATURAL JOIN.
+Run `nix run . -- --join-stats < examples/join-keys.sql` to reconcile two
+tables by batch and item and inspect the join counters.
+
+Version 0.12.0 adds spillable COUNT(DISTINCT) and SUM(DISTINCT) and streams
+completed groups into result batches. To exercise temporary runs and inspect
+the group, aggregate and output sort counters on NixOS:
+
+```sh
+nix run . -- --sort-memory 1 --sort-stats < examples/group-memory.sql
+```
+
+The numeric branch adds signed 64-bit BIGINT, including indexed primary keys, and
+exact DECIMAL(p,s) with up to 38 digits. NUMERIC is an alias. DECIMAL(p)
+uses scale zero and bare DECIMAL means DECIMAL(38,0). Larger integer
+literals select BIGINT, and a decimal point selects DECIMAL. Numeric CAST
+accepts numeric values and base-ten text. Ordinary INTEGER arithmetic
+retains its checked 32-bit behavior.
+
+For example, `SELECT CAST(0.10 + 0.20 AS DECIMAL(8,2));` returns `0.30`.
+Assignment to DECIMAL rounds halfway away from zero before checking
+precision. Integer assignment requires an exact whole number. Decimal
+division rounds to the larger operand scale with a minimum of six places.
+Other arithmetic preserves exact results or reports DB_RANGE when the
+result exceeds the supported precision. BIGINT division truncates toward
+zero. Wide numeric C vectors use exact base-ten strings in `texts`.
+Bind them with `db_bind_bigint` and `db_bind_decimal`.
+
 
 ### Character and numeric columns
 
@@ -12,6 +67,8 @@ with `nix run . -- < examples/stock-import.sql`.
 | `TEXT` | Counted bytes, including NUL. |
 | `VARCHAR(n)`, `CHARACTER VARYING(n)`, `CHAR VARYING(n)` | Valid UTF-8 with up to n Unicode scalar values. Omit the bound for unbounded VARCHAR. Excess characters cause a constraint error. |
 | `CHAR(n)`, `CHARACTER(n)` | Exactly n Unicode scalar values. Short values acquire trailing ASCII spaces. Excess characters must all be ASCII spaces to fit. The default width is one. |
+| `BIGINT` | Signed 64-bit integer, including either endpoint. |
+| `DECIMAL(p,s)` | Exact decimal with 1–38 digits and scale 0–p. |
 | `SMALLINT` | Signed integers from −32768 to 32767, stored in two bytes in snapshots and WAL. Arithmetic uses the engine's checked 32-bit INTEGER operations. |
 
 Character widths range from 1 through 2147483647, subject to the connection's
@@ -74,7 +131,7 @@ make bench
 
 The flake builds the engine, static and shared libraries, and CLI. The lock
 file pins nixpkgs and DSA. The build targets x86_64-linux and aarch64-linux.
-See [0.11.0 validation](docs/validation-0.11.0.txt) for the platforms and tests run.
+The 0.14.0 source was compiled on Linux x86_64 using Make and the pinned DSA checkout. Runtime tests and Nix flake checks were not run for this release.
 
 Try the joins and aggregation example in a fresh in-memory session.
 
@@ -196,14 +253,14 @@ validated target. No C11 atomics, compiler TLS, variable-length arrays, or
 
 | Area | Implemented subset |
 | --- | --- |
-| Schema | `CREATE TABLE`, up to 64 columns, `INTEGER`/`INT`, `SMALLINT`, `TEXT`, `VARCHAR`, `CHAR`, `BOOLEAN`, `NOT NULL`, one integer `PRIMARY KEY` declared inline or as a table constraint, `IF NOT EXISTS` |
+| Schema | `CREATE TABLE`, up to 64 columns, `INTEGER`/`INT`, `SMALLINT`, `BIGINT`, `DECIMAL`/`NUMERIC`, `TEXT`, `VARCHAR`, `CHAR`, `BOOLEAN`, `NOT NULL`, one integer `PRIMARY KEY` declared inline or as a table constraint, `IF NOT EXISTS` |
 | Writes | `INSERT INTO table [(col, ...)] VALUES (...)`, multiple rows, `INSERT … SELECT`, `DEFAULT VALUES`, `ON CONFLICT` with `DO NOTHING` or `DO UPDATE SET … [WHERE …]`, anonymous `?` bindings |
 | Mutations | `UPDATE table SET col=expr [, ...] [WHERE predicate]`, `DELETE FROM table [WHERE predicate]` |
 | Transactions | `START TRANSACTION`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` |
 | Live storage | Durable autocommit, explicit grouped commit, DSA WAL recovery, automatic and explicit `CHECKPOINT` |
 | Reads | Expression projections, `*`, `alias.*`, qualified names, table and column aliases, `WHERE`, `SELECT DISTINCT`, literal or bound `LIMIT`/`OFFSET`, `LIMIT ALL`, `OFFSET … ROWS FETCH FIRST/NEXT … ROWS ONLY/WITH TIES` |
 | Joins | Chained `[INNER] JOIN ... ON`, left, right and full outer joins with `ON`, `CROSS JOIN`, and self-joins |
-| Aggregation | `GROUP BY` expressions, aliases or ordinals, `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM`, `MIN`, `MAX`, `EVERY`/`BOOL_AND`, `BOOL_OR`, including `DISTINCT` arguments, `FILTER (WHERE ...)` and arithmetic on aggregate results |
+| Aggregation | `GROUP BY` expressions, aliases or ordinals, `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM`, `AVG`, `MIN`, `MAX`, `EVERY`/`BOOL_AND`, `BOOL_OR`, including `DISTINCT` arguments, `FILTER (WHERE ...)` and arithmetic on aggregate results |
 | Ordering | Multi-key `ORDER BY` with expressions, output names or one-based ordinals, `ASC`/`DESC`, `NULLS FIRST`/`NULLS LAST` |
 | Expressions | Parentheses, unary `+`/`-`, `+ - * /`, `= <> != < <= > >=`, `AND OR NOT`, `IS [NOT] NULL` |
 | Predicates | `[NOT] BETWEEN`, `[NOT] IN` with a nonempty expression list, `[NOT] LIKE` with optional `ESCAPE` |
@@ -258,8 +315,7 @@ allows `(amount/10)*10` in the output. Each aggregate can have its own
 evaluates the argument and applies DISTINCT after the filter. COUNT(*) counts
 rows. Aggregates with an argument skip NULL. Empty global input gives
 one row with COUNT zero and the other aggregates NULL. Empty grouped input produces
-zero rows. SUM uses checked 32-bit integer addition and reports DB_RANGE on a
-running-total overflow. MIN and MAX also accept binary text and booleans.
+zero rows. SUM uses checked addition in the argument type and reports DB_RANGE on a running-total overflow. MIN and MAX also accept binary text and booleans.
 With SELECT DISTINCT, ORDER BY keys must identify projected expressions.
 Subqueries, set operations and window functions remain open.
 
@@ -267,8 +323,7 @@ INSERT SELECT copies each batch into statement-owned rows before publishing any
 of them. A table can read its own original rows as the source. The copied rows
 must fit the database memory budget. A failure discards the complete statement.
 DO NOTHING skips duplicate primary keys within the batch and against the target,
-while type and NOT NULL errors still abort the statement. DEFAULT VALUES inserts
-one all-NULL row where the schema permits it.
+while type and NOT NULL errors still abort the statement. DEFAULT VALUES applies every column default. Columns without a declared default receive NULL subject to their constraints.
 
 ## Embed it
 
@@ -329,8 +384,7 @@ that budget. Reallocation charges the temporary overlap of old and new
 blocks. SQL size, AST nodes, nesting, output columns, and batch size are also
 bounded. `DB_LIMIT` and `DB_NOMEM` are distinct.
 
-Names in an INSERT target list determine the assignment order. Omitted nullable
-columns receive NULL. Omitting a required column, naming a column twice, or
+Names in an INSERT target list determine the assignment order. Omitted columns use their declared default or NULL. Omitting a required column without a default, naming a column twice, or
 supplying the wrong number of values raises an error. Without an explicit
 target list, each row must supply a value for every column in schema order.
 
@@ -364,26 +418,33 @@ and scans that input. Other join predicates use a nested loop. Ordinary prepared
 reuse compatible result buffers across executions.
 
 Full ORDER BY and SELECT DISTINCT can write sorted runs and merge them with
-up to four anonymous temporary files per cursor. With DISTINCT, the sort
+up to four anonymous temporary files per sorter. With DISTINCT, the sort
 compares the explicit ordering keys first and then the whole projected tuple.
 Equal tuples collapse within runs and during merges. An unordered DISTINCT
 with a small finite window can stream through a bounded hash set. An ordinary
 small ordered limit uses the DSA min-max heap when its window fits.
 
 The default run target is one eighth of the configured database memory limit,
-capped at 1 MiB. It counts packed cells, including hidden order keys. Base
-tables, DISTINCT aggregate sets, materialized unordered group output, text being
-merged, and returned batches still share the database memory budget. GROUP BY
-uses an external input sort with a nonzero target. A zero target selects
-memory-only hash grouping and hash DISTINCT. The largest individual group's
-DISTINCT sets can still exceed the memory budget; global DISTINCT aggregates
-remain resident. Group input and output sorting have independent counters.
+capped at 1 MiB. It counts packed cells, including hidden order keys. With a
+positive target, GROUP BY sorts evaluated input keys and aggregate arguments.
+Unordered GROUP BY without SELECT DISTINCT returns each completed group
+directly to the caller. HAVING filters the groups before OFFSET and LIMIT.
+The first fetch still scans and sorts the input.
+
+COUNT(DISTINCT) removes duplicates within and across sorted runs.
+SUM(DISTINCT) retains the earliest occurrence of each value and adds the
+unique values in input order. This preserves checked integer overflow
+behavior. Both support FILTER, NULL arguments, global aggregation and
+multiple aggregates in the same query. Each active sorter has its own run
+target. Base tables, active runs, merge buffers and batches share the
+database memory limit. A zero sort target selects memory-only execution.
 
 Use `db_set_sort_memory` and `db_set_temp_directory` before preparing a
 statement. The CLI accepts `--sort-memory BYTES` and `--temp-dir DIR`.
 `--sort-stats` writes runtime counters to stderr. `db_sort_stats` exposes
 the output sort counters to C callers until the next reset or execution.
-`db_group_sort_stats` exposes the separate group-input counters. A
+`db_group_sort_stats` reports the group input sort. `db_distinct_sort_stats`
+reports totals for aggregate argument sorts, including SUM replay runs. A
 temporary I/O failure returns DB_IO and releases the cursor's read guard.
 `db_execute` can restart the same prepared query after the cause is resolved.
 
@@ -402,7 +463,7 @@ a future TPCAS port can be assessed behind the frontend boundary.
 The x86_64 Linux suites cover statement rollback, savepoint reuse, prepared
 plans across schema rollback, 0.2.0 snapshot import, checkpoint/reopen,
 exclusive locking and multi-page commits. Test results and platform details
-are recorded in [docs/validation-0.11.0.txt](docs/validation-0.11.0.txt).
+are recorded in [docs/validation-0.12.0.txt](docs/validation-0.12.0.txt).
 
 Run the sanitizer suite on your machine:
 

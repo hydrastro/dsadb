@@ -7,23 +7,26 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
     char *data;
     if (source->type == DB_NULL && column->not_null)
         return db_fail(db, DB_CONSTRAINT, 0, "NOT NULL constraint failed");
+    if (db_is_numeric(source->type) && db_is_numeric(column->type) &&
+        (db_is_wide(source->type) || db_is_wide(column->type)))
+        return db_numeric_assign(db,column,source,target);
     if (source->type != DB_NULL && source->type != column->type)
         return db_fail(db, DB_TYPE, 0, "assigned value has wrong type");
     if (column->smallint && source->type == DB_INTEGER &&
-        (source->integer < -32768L || source->integer > 32767L))
+        (source->u.basic.integer < -32768L || source->u.basic.integer > 32767L))
         return db_fail(db, DB_RANGE, 0, "SMALLINT out of range");
     if (source->type != DB_TEXT) { *target = *source; return DB_OK; }
-    bytes = source->text.size;
+    bytes = source->u.basic.text.size;
     padding = 0;
     if (column->char_limit) {
-        if (!db_utf8_length(&source->text, &length))
+        if (!db_utf8_length(&source->u.basic.text, &length))
             return db_fail(db, DB_TYPE, 0, "invalid UTF-8 for character column");
         if (column->char_limit > 0 && length > (unsigned long)column->char_limit) {
             excess = length - (size_t)column->char_limit;
             if (!column->fixed_char)
                 return db_fail(db, DB_CONSTRAINT, 0, "VARCHAR character limit exceeded");
             for (i = 0; i < excess; i++)
-                if (source->text.data[bytes-1-i] != ' ')
+                if (source->u.basic.text.data[bytes-1-i] != ' ')
                     return db_fail(db, DB_CONSTRAINT, 0, "CHAR character limit exceeded");
             bytes -= excess;
         } else if (column->fixed_char) {
@@ -34,13 +37,13 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
         return db_fail(db, DB_LIMIT, 0, "character value exceeds host limit");
     data = (char *)db_alloc(db, bytes + padding + 1);
     if (!data) return db_alloc_error(db);
-    if (bytes) memcpy(data, source->text.data, bytes);
+    if (bytes) memcpy(data, source->u.basic.text.data, bytes);
     if (padding) memset(data + bytes, ' ', padding);
     data[bytes + padding] = '\0';
     target->type = DB_TEXT;
-    target->integer = column->fixed_char;
-    target->text.data = data;
-    target->text.size = bytes + padding;
+    target->u.basic.integer = column->fixed_char;
+    target->u.basic.text.data = data;
+    target->u.basic.text.size = bytes + padding;
     return DB_OK;
 }
 
@@ -49,7 +52,7 @@ static db_status_t check_assignment(db_stmt_t *s, size_t dst, db_program_t *prog
     db_column_t *column;
     column = (db_column_t *)ds_vec_at(&s->table->columns, dst);
     if (program->type != DB_UNKNOWN && program->type != DB_NULL &&
-        program->type != (int)column->type)
+        program->type != (int)column->type && !(db_is_numeric(program->type) && db_is_numeric(column->type)))
         return db_fail(s->db, DB_TYPE, offset, "assignment type differs from column");
     return DB_OK;
 }
@@ -96,9 +99,9 @@ void db_release_change(db_t *db, db_change_t *change, int keep_after)
  * the map retains its capacity on deletion. Neither pass needs a resize. */
 static ds_status_t change_key(db_table_t *t, const db_value_t *row, size_t pos, int add)
 {
-    unsigned long key;
+    db_key_t key;
     if (row == NULL) return DS_OK;
-    key = (unsigned long)row[t->primary].integer;
+    db_primary_key(&row[t->primary],&key);
     if (add) return ds_rh_map_insert(&t->index, &key, &pos);
     return ds_rh_map_remove(&t->index, &key, NULL);
 }
@@ -183,7 +186,7 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
         if (stmt->predicate != NULL) {
             status = db_eval(stmt, stmt->predicate, edit.before, &predicate);
             if (status != DB_OK) break;
-            if (predicate.type == DB_NULL || !predicate.integer) continue;
+            if (predicate.type == DB_NULL || !predicate.u.basic.integer) continue;
         }
         if (ds_vec_push(&change->items, &edit) != DS_OK) {
             status = db_alloc_error(stmt->db); break;
@@ -209,12 +212,12 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
     db_value_t input[2 * DB_MAX_COLUMNS], values[DB_MAX_COLUMNS], predicate;
     db_column_t *cols;
     size_t *hit, pos, i, width;
-    unsigned long key;
+    db_key_t key;
     db_status_t status;
     t = s->table;
     change->table = t;
     change->count = 1;
-    key = (unsigned long)(*incoming)[t->primary].integer;
+    db_primary_key(&(*incoming)[t->primary],&key);
     hit = (size_t *)ds_rh_map_get(&t->index, &key);
     if (!hit) {
         change->kind = ST_INSERT;
@@ -240,7 +243,7 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
     if (s->upsert_predicate) {
         status = db_eval(s, s->upsert_predicate, input, &predicate);
         if (status != DB_OK) return status;
-        if (predicate.type == DB_NULL || !predicate.integer) return DB_DONE;
+        if (predicate.type == DB_NULL || !predicate.u.basic.integer) return DB_DONE;
     }
     memcpy(values, edit.before, width * sizeof(*values));
     for (assignment = s->upsert; assignment; assignment = assignment->next) {
@@ -257,7 +260,7 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
         db_row_destroy(s->db, edit.after, width);
         return db_alloc_error(s->db);
     }
-    if (edit.before[t->primary].integer != edit.after[t->primary].integer) {
+    if (db_compare_values(&edit.before[t->primary], &edit.after[t->primary])) {
         status = db_apply_edits(s->db, change, 0);
         if (status != DB_OK) db_row_destroy(s->db, edit.after, width);
         return status;

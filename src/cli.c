@@ -37,12 +37,32 @@ static void print_sort_stats(const db_stmt_t *s)
         fprintf(stderr, "group_sort=%s input=%lu runs=%lu passes=%lu\n",
                 methods[stats.method], (unsigned long)stats.input_rows,
                 (unsigned long)stats.initial_runs, (unsigned long)stats.merge_passes);
+    db_distinct_sort_stats(s, &stats);
+    if (stats.method != DB_SORT_NONE)
+        fprintf(stderr, "aggregate_distinct=%s input=%lu runs=%lu passes=%lu duplicates_removed=%lu\n",
+                methods[stats.method], (unsigned long)stats.input_rows,
+                (unsigned long)stats.initial_runs, (unsigned long)stats.merge_passes,
+                (unsigned long)stats.duplicates_removed);
     db_sort_stats(s, &stats);
     if (stats.method == DB_SORT_NONE) return;
     fprintf(stderr, "sort=%s input=%lu runs=%lu passes=%lu duplicates_removed=%lu\n",
             methods[stats.method], (unsigned long)stats.input_rows,
             (unsigned long)stats.initial_runs, (unsigned long)stats.merge_passes,
             (unsigned long)stats.duplicates_removed);
+}
+
+static void print_join_stats(const db_stmt_t *s)
+{
+    size_t i;
+    db_join_stats_t stats;
+    for (i = 0; i < db_join_count(s); i++) {
+        db_join_stats(s, i, &stats);
+        fprintf(stderr, "join=%lu keys=%lu builds=%lu probes=%lu fallbacks=%lu candidates=%lu matches=%lu\n",
+                (unsigned long)(i + 1), (unsigned long)stats.key_columns,
+                (unsigned long)stats.hash_builds, (unsigned long)stats.hash_probes,
+                (unsigned long)stats.hash_fallbacks, (unsigned long)stats.candidates,
+                (unsigned long)stats.matches);
+    }
 }
 
 static int run_statement(db_t *db, const char *sql, int show_stats)
@@ -68,7 +88,8 @@ static int run_statement(db_t *db, const char *sql, int show_stats)
                     if (col != 0) putchar('\t');
                     vector = &batch->columns[col];
                     if (!vector->valid[row]) fputs("NULL", stdout);
-                    else if (vector->type == DB_TEXT) print_text(&vector->texts[row]);
+                    else if (vector->type == DB_TEXT || vector->type == DB_BIGINT || vector->type == DB_DECIMAL)
+                        print_text(&vector->texts[row]);
                     else if (vector->type == DB_BOOLEAN) fputs(vector->integers[row] ? "TRUE" : "FALSE", stdout);
                     else printf("%ld", vector->integers[row]);
                 }
@@ -77,7 +98,8 @@ static int run_statement(db_t *db, const char *sql, int show_stats)
         }
         if (status != DB_DONE) { report_error(db); db_finalize(stmt); return 0; }
     }
-    if (show_stats) print_sort_stats(stmt);
+    if (show_stats & 1) print_sort_stats(stmt);
+    if (show_stats & 2) print_join_stats(stmt);
     db_finalize(stmt);
     return 1;
 }
@@ -148,7 +170,8 @@ int main(int argc, char **argv)
         puts("dsadb " DB_VERSION " (C89; snapshot format 1)"); return EXIT_SUCCESS;
     }
     for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--sort-stats") == 0) { show_stats = 1; continue; }
+        if (strcmp(argv[i], "--sort-stats") == 0) { show_stats |= 1; continue; }
+        if (strcmp(argv[i], "--join-stats") == 0) { show_stats |= 2; continue; }
         if (i + 1 == argc) goto usage;
         if (strcmp(argv[i], "-e") == 0 && argument == NULL) argument = argv[++i];
         else if (strcmp(argv[i], "--database") == 0 && directory == NULL) directory = argv[++i];
@@ -188,6 +211,6 @@ int main(int argc, char **argv)
     db_close(db);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 usage:
-    fputs("usage: dsadb [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--sort-stats] [-e 'SQL; ...'] | --version\n", stderr);
+    fputs("usage: dsadb [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--sort-stats] [--join-stats] [-e 'SQL; ...'] | --version\n", stderr);
     return EXIT_FAILURE;
 }

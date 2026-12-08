@@ -1,0 +1,128 @@
+#include "internal.h"
+
+/* Visible output order is independent of the physical slots needed by
+ * qualified references. FULL JOIN adds one coalesced slot per named key. */
+static db_status_t append_table(db_stmt_t *s, ds_vec_t *out, db_table_t *table,
+                                size_t start, const unsigned char *used)
+{
+    db_visible_column_t v;
+    size_t i;
+    v.merged = 0;
+    for (i = 0; i < ds_vec_size(&table->columns); i++) {
+        if (used && used[i]) continue;
+        v.column = (db_column_t *)ds_vec_at(&table->columns, i);
+        v.slot = start + i;
+        if (ds_vec_push(out, &v) != DS_OK) return db_alloc_error(s->db);
+    }
+    return DB_OK;
+}
+
+db_status_t db_visible_start(db_stmt_t *s)
+{
+    return append_table(s, &s->visible, s->table, 0, NULL);
+}
+
+static db_status_t find_visible(db_stmt_t *s, const char *name, size_t offset,
+                                db_visible_column_t **found)
+{
+    db_visible_column_t *v;
+    size_t i;
+    *found = NULL;
+    for (i = 0; i < ds_vec_size(&s->visible); i++) {
+        v = (db_visible_column_t *)ds_vec_at(&s->visible, i);
+        if (strcmp(v->column->name, name) != 0) continue;
+        if (*found) return db_fail(s->db, DB_TYPE, offset, "ambiguous column in joined input");
+        *found = v;
+    }
+    return *found ? DB_OK : db_fail(s->db, DB_NOT_FOUND, offset, "unknown column in joined input");
+}
+
+db_status_t db_visible_lookup(db_stmt_t *s, db_expr_t *expr)
+{
+    db_visible_column_t *v;
+    db_status_t status;
+    status = find_visible(s, expr->name, expr->offset, &v);
+    if (status == DB_OK) {
+        expr->index = v->slot;
+        expr->value.type = v->column->type;
+    }
+    return status;
+}
+
+static size_t right_column(db_join_t *join, const char *name)
+{
+    db_column_t *column;
+    size_t i;
+    for (i = 0; i < join->width; i++) {
+        column = (db_column_t *)ds_vec_at(&join->table->columns, i);
+        if (strcmp(column->name, name) == 0) return i;
+    }
+    return DB_NONE;
+}
+
+static db_status_t merge_column(db_stmt_t *s, db_join_t *join, ds_vec_t *out,
+                                unsigned char *used, size_t right, size_t offset)
+{
+    db_visible_column_t *left, merged;
+    db_column_t *column;
+    size_t slot;
+    db_status_t status;
+    if (right == DB_NONE) return db_fail(s->db, DB_NOT_FOUND, offset, "USING column absent from right input");
+    if (used[right]) return db_fail(s->db, DB_TYPE, offset, "duplicate USING column");
+    column = (db_column_t *)ds_vec_at(&join->table->columns, right);
+    status = find_visible(s, column->name, offset, &left);
+    if (status != DB_OK) return status;
+    if (left->column->type != column->type &&
+        !(db_is_numeric(left->column->type) && db_is_numeric(column->type)))
+        return db_fail(s->db, DB_TYPE, offset, "incompatible types in named join columns");
+    used[right] = 1;
+    merged = *left;
+    left->merged = 1;
+    slot = DB_NONE;
+    if (join->kind == JOIN_FULL || left->column->type != column->type) {
+        slot = s->input_width++;
+        merged.slot = slot;
+        if (column->type > left->column->type) merged.column = column;
+    } else if (join->kind == JOIN_RIGHT) {
+        merged.slot = join->start + right;
+        merged.column = column;
+    }
+    status = db_join_add_key(s, join, left->slot, right, 0, slot, merged.column->type);
+    if (status != DB_OK) return status;
+    return ds_vec_push(out, &merged) == DS_OK ? DB_OK : db_alloc_error(s->db);
+}
+
+db_status_t db_visible_join(db_stmt_t *s, db_join_t *join)
+{
+    unsigned char used[DB_MAX_COLUMNS];
+    db_visible_column_t *v;
+    db_using_column_t *item;
+    ds_vec_t out;
+    db_status_t status;
+    size_t i, right;
+    if (!join->natural && !join->using_columns)
+        return append_table(s, &s->visible, join->table, join->start, NULL);
+    memset(used, 0, sizeof(used));
+    ds_vec_init(&out, sizeof(*v), &s->db->context);
+    status = DB_OK;
+    if (join->natural) {
+        for (i = 0; i < ds_vec_size(&s->visible) && status == DB_OK; i++) {
+            v = (db_visible_column_t *)ds_vec_at(&s->visible, i);
+            right = right_column(join, v->column->name);
+            if (right != DB_NONE) status = merge_column(s, join, &out, used, right, 0);
+        }
+    } else {
+        for (item = join->using_columns; item && status == DB_OK; item = item->next)
+            status = merge_column(s, join, &out, used, right_column(join, item->name), item->offset);
+    }
+    for (i = 0; status == DB_OK && i < ds_vec_size(&s->visible); i++) {
+        v = (db_visible_column_t *)ds_vec_at(&s->visible, i);
+        if (!v->merged && ds_vec_push(&out, v) != DS_OK) status = db_alloc_error(s->db);
+    }
+    if (status == DB_OK) status = append_table(s, &out, join->table, join->start, used);
+    if (status == DB_OK) {
+        ds_vec_destroy(&s->visible);
+        s->visible = out;
+    } else ds_vec_destroy(&out);
+    return status;
+}

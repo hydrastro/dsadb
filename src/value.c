@@ -27,7 +27,7 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
             child = DB_NONE;
             for (j = top; j > top - arity; j--) {
                 size_t root;
-                root = stmt->stack[j-1].text.size;
+                root = stmt->stack[j-1].u.basic.text.size;
                 program->links[root].sibling = child;
                 child = root;
             }
@@ -48,14 +48,17 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
         } else if (ins->op == OP_AGG) {
             aggregate = (db_aggregate_t *)ds_vec_at(&stmt->aggregates, ins->index);
             result = aggregate->argument == NULL ? DB_INTEGER : aggregate->argument->type;
-            if (aggregate->kind == AGG_SUM && !accepts(result, DB_INTEGER))
-                return db_fail(stmt->db, DB_TYPE, ins->offset, "SUM requires INTEGER");
+            if ((aggregate->kind == AGG_SUM || aggregate->kind == AGG_AVG) &&
+                !accepts(result, DB_INTEGER) && !db_is_wide(result))
+                return db_fail(stmt->db, DB_TYPE, ins->offset, "aggregate requires numeric input");
             if (aggregate->kind == AGG_EVERY || aggregate->kind == AGG_BOOL_OR) {
                 if (!accepts(result, DB_BOOLEAN))
                     return db_fail(stmt->db, DB_TYPE, ins->offset, "aggregate requires BOOLEAN");
                 result = DB_BOOLEAN;
             }
-            if (aggregate->kind == AGG_SUM || aggregate->kind == AGG_COUNT) result = DB_INTEGER;
+            if (aggregate->kind == AGG_AVG) result = DB_DECIMAL;
+            if (aggregate->kind == AGG_COUNT || (aggregate->kind == AGG_SUM && !db_is_wide(result)))
+                result = DB_INTEGER;
         } else if (ins->op == OP_PARAM) {
             parameter = (db_parameter_t *)ds_vec_at(&stmt->parameters, ins->index);
             if (bound && !parameter->bound)
@@ -63,11 +66,11 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
             result = bound ? (int)parameter->value.type : DB_UNKNOWN;
         } else {
             if (top == 0) return db_fail(stmt->db, DB_ERROR, 0, "invalid expression program");
-            b = (int)stmt->stack[--top].integer;
+            b = (int)stmt->stack[--top].u.basic.integer;
             a = b;
             if (ins->op >= OP_ADD) {
                 if (top == 0) return db_fail(stmt->db, DB_ERROR, 0, "invalid expression program");
-                a = (int)stmt->stack[--top].integer;
+                a = (int)stmt->stack[--top].u.basic.integer;
             }
             if (ins->op == OP_IS_NULL || ins->op == OP_IS_NOT_NULL) result = DB_BOOLEAN;
             else if ((ins->op >= OP_IS_TRUE && ins->op <= OP_IS_NOT_UNKNOWN) ||
@@ -77,20 +80,23 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                 result = DB_BOOLEAN;
             } else if (ins->op >= OP_EQ && ins->op <= OP_NOT_DISTINCT) {
                 if (a != b && a != DB_NULL && b != DB_NULL &&
-                    a != DB_UNKNOWN && b != DB_UNKNOWN)
+                    a != DB_UNKNOWN && b != DB_UNKNOWN && !(db_is_numeric(a) && db_is_numeric(b)))
                     return db_fail(stmt->db, DB_TYPE, ins->offset, "comparison operands have different types");
                 result = DB_BOOLEAN;
             } else {
-                if (!accepts(a, DB_INTEGER) || !accepts(b, DB_INTEGER))
-                    return db_fail(stmt->db, DB_TYPE, ins->offset, "arithmetic requires INTEGER");
-                result = DB_INTEGER;
+                if ((!accepts(a, DB_INTEGER) && !db_is_wide(a)) ||
+                    (!accepts(b, DB_INTEGER) && !db_is_wide(b)))
+                    return db_fail(stmt->db, DB_TYPE, ins->offset, "arithmetic requires numeric inputs");
+                result = a == DB_DECIMAL || b == DB_DECIMAL ? DB_DECIMAL :
+                         a == DB_BIGINT || b == DB_BIGINT ? DB_BIGINT : DB_INTEGER;
             }
         }
-        stmt->stack[top].text.size = i;
-        stmt->stack[top++].integer = result;
+        ins->result_type = result;
+        stmt->stack[top].u.basic.text.size = i;
+        stmt->stack[top++].u.basic.integer = result;
     }
     if (top != 1) return db_fail(stmt->db, DB_ERROR, 0, "invalid expression program");
-    program->type = (int)stmt->stack[0].integer;
+    program->type = (int)stmt->stack[0].u.basic.integer;
     if (program->condition && !accepts(program->type, DB_BOOLEAN))
         return db_fail(stmt->db, DB_TYPE, 0, "predicate requires BOOLEAN");
     return DB_OK;
@@ -150,9 +156,9 @@ overflow:
 size_t db_text_key_size(const db_value_t *cell)
 {
     size_t n;
-    n = cell->text.size;
-    if (cell->integer)
-        while (n && cell->text.data[n-1] == ' ') n--;
+    n = cell->u.basic.text.size;
+    if (cell->u.basic.integer)
+        while (n && cell->u.basic.text.data[n-1] == ' ') n--;
     return n;
 }
 
@@ -163,12 +169,13 @@ int db_compare_values(const db_value_t *a, const db_value_t *b)
     int cmp;
     if (a->type == DB_NULL || b->type == DB_NULL)
         return (a->type != DB_NULL) - (b->type != DB_NULL);
+    if (db_is_wide(a->type) || db_is_wide(b->type)) return db_numeric_compare(a,b);
     if (a->type != DB_TEXT)
-        return (a->integer > b->integer) - (a->integer < b->integer);
+        return (a->u.basic.integer > b->u.basic.integer) - (a->u.basic.integer < b->u.basic.integer);
     left = db_text_key_size(a);
     right = db_text_key_size(b);
     length = left < right ? left : right;
-    cmp = length ? memcmp(a->text.data, b->text.data, length) : 0;
+    cmp = length ? memcmp(a->u.basic.text.data, b->u.basic.text.data, length) : 0;
     if (cmp != 0) return (cmp > 0) - (cmp < 0);
     return (left > right) - (left < right);
 }
@@ -180,56 +187,59 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
     db_value_clear(out);
     if (op == OP_DISTINCT || op == OP_NOT_DISTINCT) {
         out->type = DB_BOOLEAN;
-        out->integer = (db_compare_values(a, b) == 0) == (op == OP_NOT_DISTINCT);
+        out->u.basic.integer = (db_compare_values(a, b) == 0) == (op == OP_NOT_DISTINCT);
         return DB_OK;
     }
     if (op >= OP_IS_TRUE && op <= OP_IS_NOT_UNKNOWN) {
         int test;
-        test = a->type == DB_NULL ? 2 : (a->integer ? 0 : 1);
+        test = a->type == DB_NULL ? 2 : (a->u.basic.integer ? 0 : 1);
         out->type = DB_BOOLEAN;
-        out->integer = op <= OP_IS_UNKNOWN ? test == (int)(op - OP_IS_TRUE) :
+        out->u.basic.integer = op <= OP_IS_UNKNOWN ? test == (int)(op - OP_IS_TRUE) :
                                              test != (int)(op - OP_IS_NOT_TRUE);
         return DB_OK;
     }
     if (op == OP_IS_NULL || op == OP_IS_NOT_NULL) {
         out->type = DB_BOOLEAN;
-        out->integer = (a->type == DB_NULL) == (op == OP_IS_NULL);
+        out->u.basic.integer = (a->type == DB_NULL) == (op == OP_IS_NULL);
         return DB_OK;
     }
     if (op == OP_AND || op == OP_OR) {
-        if (op == OP_AND && ((a->type != DB_NULL && !a->integer) ||
-                              (b->type != DB_NULL && !b->integer))) {
-            out->type = DB_BOOLEAN; out->integer = 0;
-        } else if (op == OP_OR && ((a->type != DB_NULL && a->integer) ||
-                                    (b->type != DB_NULL && b->integer))) {
-            out->type = DB_BOOLEAN; out->integer = 1;
+        if (op == OP_AND && ((a->type != DB_NULL && !a->u.basic.integer) ||
+                              (b->type != DB_NULL && !b->u.basic.integer))) {
+            out->type = DB_BOOLEAN; out->u.basic.integer = 0;
+        } else if (op == OP_OR && ((a->type != DB_NULL && a->u.basic.integer) ||
+                                    (b->type != DB_NULL && b->u.basic.integer))) {
+            out->type = DB_BOOLEAN; out->u.basic.integer = 1;
         } else if (a->type != DB_NULL && b->type != DB_NULL) {
-            out->type = DB_BOOLEAN; out->integer = op == OP_AND;
+            out->type = DB_BOOLEAN; out->u.basic.integer = op == OP_AND;
         }
         return DB_OK;
     }
     if (a->type == DB_NULL || (op >= OP_ADD && b->type == DB_NULL)) return DB_OK;
+    if ((op == OP_POS || op == OP_NEG || (op >= OP_ADD && op <= OP_REM)) &&
+        (db_is_wide(a->type) || db_is_wide(b->type)))
+        return db_numeric_op(db,op,a,b,offset,out);
     if (op == OP_NOT) {
-        out->type = DB_BOOLEAN; out->integer = !a->integer;
+        out->type = DB_BOOLEAN; out->u.basic.integer = !a->u.basic.integer;
     } else if (op == OP_NEG || op == OP_POS) {
-        if (op == OP_NEG && a->integer == DB_INTEGER_MIN)
+        if (op == OP_NEG && a->u.basic.integer == DB_INTEGER_MIN)
             return db_fail(db, DB_RANGE, offset, "INTEGER overflow");
         out->type = DB_INTEGER;
-        out->integer = op == OP_NEG ? -a->integer : a->integer;
+        out->u.basic.integer = op == OP_NEG ? -a->u.basic.integer : a->u.basic.integer;
     } else if (op >= OP_EQ && op <= OP_GE) {
         comparison = db_compare_values(a, b);
         out->type = DB_BOOLEAN;
         switch (op) {
-        case OP_EQ: out->integer = comparison == 0; break;
-        case OP_NE: out->integer = comparison != 0; break;
-        case OP_LT: out->integer = comparison < 0; break;
-        case OP_LE: out->integer = comparison <= 0; break;
-        case OP_GT: out->integer = comparison > 0; break;
-        default: out->integer = comparison >= 0; break;
+        case OP_EQ: out->u.basic.integer = comparison == 0; break;
+        case OP_NE: out->u.basic.integer = comparison != 0; break;
+        case OP_LT: out->u.basic.integer = comparison < 0; break;
+        case OP_LE: out->u.basic.integer = comparison <= 0; break;
+        case OP_GT: out->u.basic.integer = comparison > 0; break;
+        default: out->u.basic.integer = comparison >= 0; break;
         }
     } else {
         out->type = DB_INTEGER;
-        return arithmetic(db, op, a->integer, b->integer, offset, &out->integer);
+        return arithmetic(db, op, a->u.basic.integer, b->u.basic.integer, offset, &out->u.basic.integer);
     }
     return DB_OK;
 }
@@ -247,6 +257,9 @@ static db_value_t leaf(db_stmt_t *stmt, const db_instruction_t *ins, const db_va
  * prepared scratch stack and recursion is limited by the compiler's
  * expression depth check. Siblings, including WHEN arms, are iterative. */
 static db_status_t eval_branch(db_stmt_t *s, const db_program_t *p, const db_value_t *row,
+                               size_t pc, size_t base, db_value_t *out);
+
+static db_status_t eval_node(db_stmt_t *s, const db_program_t *p, const db_value_t *row,
                                size_t pc, size_t base, db_value_t *out)
 {
     const db_instruction_t *ins;
@@ -266,7 +279,7 @@ static db_status_t eval_branch(db_stmt_t *s, const db_program_t *p, const db_val
         while ((arm = p->links[child].sibling) != DB_NONE) {
             status = eval_branch(s, p, row, child, base, &value);
             if (status != DB_OK) return status;
-            match = ins->op == OP_CASE ? value.type == DB_BOOLEAN && value.integer :
+            match = ins->op == OP_CASE ? value.type == DB_BOOLEAN && value.u.basic.integer :
                 test.type != DB_NULL && value.type != DB_NULL && !db_compare_values(&test, &value);
             if (match) return eval_branch(s, p, row, arm, base, out);
             child = p->links[arm].sibling;
@@ -285,6 +298,19 @@ static db_status_t eval_branch(db_stmt_t *s, const db_program_t *p, const db_val
     if (ins->op == OP_COALESCE) { db_value_clear(out); return DB_OK; }
     if (ins->op >= OP_ABS) return db_scalar(s->db, ins, args, out);
     return db_apply(s->db, ins->op, args, &args[n-1], ins->offset, out);
+}
+
+static db_status_t eval_branch(db_stmt_t *s, const db_program_t *p, const db_value_t *row,
+                               size_t pc, size_t base, db_value_t *out)
+{
+    const db_instruction_t *ins;
+    db_status_t status;
+    status = eval_node(s,p,row,pc,base,out);
+    if (status == DB_OK) {
+        ins = (const db_instruction_t *)ds_vec_at((ds_vec_t *)&p->code,pc);
+        db_widen(out,ins->result_type);
+    }
+    return status;
 }
 
 db_status_t db_eval(db_stmt_t *stmt, const db_program_t *program,
@@ -313,6 +339,7 @@ db_status_t db_eval(db_stmt_t *stmt, const db_program_t *program,
             status = db_apply(stmt->db, ins->op, &a, &b, ins->offset, &result);
             if (status != DB_OK) return status;
         }
+        db_widen(&result,ins->result_type);
         stmt->stack[top++] = result;
     }
     *out = stmt->stack[0];

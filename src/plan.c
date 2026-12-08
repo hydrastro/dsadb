@@ -10,6 +10,9 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
     int found;
     if (s->kind == ST_INSERT && !s->binding_upsert)
         return db_fail(s->db, DB_NOT_FOUND, expr->offset, "column unavailable in VALUES");
+    /* Expanded unqualified stars already carry a bound slot and type. */
+    if (!expr->name) return DB_OK;
+    if (s->has_named_joins && !expr->qualifier) return db_visible_lookup(s, expr);
     table = s->table;
     alias = s->alias;
     start = 0;
@@ -47,7 +50,12 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
         x = (db_instruction_t *)ds_vec_at(&outer->code, pos + i);
         y = (db_instruction_t *)ds_vec_at(&part->code, i);
         if (x->op != y->op || x->index != y->index) return 0;
+        if (x->op == OP_CAST && (x->value.type != y->value.type ||
+            x->value.u.cast.precision != y->value.u.cast.precision ||
+            x->value.u.cast.scale != y->value.u.cast.scale ||
+            x->value.u.cast.smallint != y->value.u.cast.smallint)) return 0;
         if (x->op == OP_LITERAL && (x->value.type != y->value.type ||
+            (x->value.type == DB_DECIMAL && x->value.u.num.scale != y->value.u.num.scale) ||
             db_compare_values(&x->value, &y->value) != 0)) return 0;
     }
     return 1;
@@ -70,9 +78,11 @@ static db_status_t bind_aggregate(db_stmt_t *s, db_expr_t *expr, size_t depth)
     db_aggregate_t aggregate, *other;
     size_t i;
     db_status_t status;
+    aggregate.average_offset = 0;
     aggregate.kind = expr->aggregate;
-    aggregate.distinct = expr->distinct && (aggregate.kind == AGG_COUNT || aggregate.kind == AGG_SUM);
+    aggregate.distinct = expr->distinct && (aggregate.kind == AGG_COUNT || aggregate.kind == AGG_SUM || aggregate.kind == AGG_AVG);
     aggregate.seen = NULL;
+    aggregate.distinct_run = NULL;
     aggregate.argument = NULL;
     aggregate.filter = NULL;
     if (expr->left) {
@@ -124,6 +134,7 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
             if (status != DB_OK) return status;
         }
     }
+    ins.result_type = DB_UNKNOWN;
     ins.op = expr->op;
     ins.value = expr->value;
     ins.index = expr->index;
@@ -187,7 +198,7 @@ static db_status_t bind_targets(db_stmt_t *stmt)
     if (stmt->default_values) {
         columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
         for (j = 0; j < width; j++)
-            if (columns[j].not_null)
+            if (columns[j].not_null && !columns[j].has_default)
                 return db_fail(stmt->db, DB_CONSTRAINT, 0, "required INSERT column omitted");
         return DB_OK;
     }
@@ -209,7 +220,7 @@ static db_status_t bind_targets(db_stmt_t *stmt)
     }
     if (stmt->kind != ST_INSERT) return DB_OK;
     for (j = 0; j < width; j++)
-        if (!assigned[j] && columns[j].not_null)
+        if (!assigned[j] && columns[j].not_null && !columns[j].has_default)
             return db_fail(stmt->db, DB_CONSTRAINT, 0, "required INSERT column omitted");
     return DB_OK;
 }
@@ -225,24 +236,32 @@ static db_status_t bind_table(db_stmt_t *s, char *name, db_table_t **out, size_t
     return DB_OK;
 }
 
+static db_status_t append_column(db_stmt_t *s, ds_vec_t *out, db_column_t *column,
+                                 char *alias, size_t slot)
+{
+    db_projection_t p;
+    if (ds_vec_size(out) == DB_MAX_COLUMNS)
+        return db_fail(s->db, DB_LIMIT, 0, "projection column limit exceeded");
+    memset(&p, 0, sizeof(p));
+    p.expr = (db_expr_t *)db_arena_alloc(s, sizeof(*p.expr));
+    if (!p.expr) return db_alloc_error(s->db);
+    p.expr->op = OP_COLUMN;
+    p.expr->qualifier = alias;
+    p.expr->name = alias ? column->name : NULL;
+    p.expr->index = slot;
+    p.expr->value.type = column->type;
+    p.name = column->name;
+    p.named = 1;
+    return ds_vec_push(out, &p) == DS_OK ? DB_OK : db_alloc_error(s->db);
+}
+
 static db_status_t append_columns(db_stmt_t *s, ds_vec_t *out, db_table_t *table, char *alias)
 {
     size_t i;
-    db_projection_t p;
-    db_column_t *column;
+    db_status_t status;
     for (i = 0; i < ds_vec_size(&table->columns); i++) {
-        if (ds_vec_size(out) == DB_MAX_COLUMNS)
-            return db_fail(s->db, DB_LIMIT, 0, "projection column limit exceeded");
-        column = (db_column_t *)ds_vec_at(&table->columns, i);
-        memset(&p, 0, sizeof(p));
-        p.expr = (db_expr_t *)db_arena_alloc(s, sizeof(*p.expr));
-        if (!p.expr) return db_alloc_error(s->db);
-        p.expr->op = OP_COLUMN;
-        p.expr->qualifier = alias;
-        p.expr->name = column->name;
-        p.name = column->name;
-        p.named = 1;
-        if (ds_vec_push(out, &p) != DS_OK) return db_alloc_error(s->db);
+        status = append_column(s, out, (db_column_t *)ds_vec_at(&table->columns, i), alias, i);
+        if (status != DB_OK) return status;
     }
     return DB_OK;
 }
@@ -268,6 +287,14 @@ static db_status_t expand_star(db_stmt_t *s)
         }
         before = ds_vec_size(&out);
         name = p->expr->qualifier;
+        if (!name && s->has_named_joins) {
+            for (j = 0; j < ds_vec_size(&s->visible) && status == DB_OK; j++) {
+                db_visible_column_t *v;
+                v = (db_visible_column_t *)ds_vec_at(&s->visible, j);
+                status = append_column(s, &out, v->column, NULL, v->slot);
+            }
+            continue;
+        }
         if (!name || strcmp(s->alias, name) == 0)
             status = append_columns(s, &out, s->table, s->alias);
         for (j = 0; j < ds_vec_size(&s->joins) && status == DB_OK; j++) {
@@ -294,10 +321,12 @@ static db_status_t bind_order(db_stmt_t *s, db_order_t *key)
     expr = key->expr;
     count = ds_vec_size(&s->projections);
     key->slot = DB_NONE;
+    if (expr->op == OP_LITERAL && expr->value.type == DB_BIGINT)
+        return db_fail(s->db, DB_RANGE, expr->offset, "ORDER BY ordinal outside select list");
     if (expr->op == OP_LITERAL && expr->value.type == DB_INTEGER) {
-        if (expr->value.integer < 1 || (unsigned long)expr->value.integer > count)
+        if (expr->value.u.basic.integer < 1 || (unsigned long)expr->value.u.basic.integer > count)
             return db_fail(s->db, DB_RANGE, expr->offset, "ORDER BY ordinal outside select list");
-        key->slot = (size_t)expr->value.integer - 1;
+        key->slot = (size_t)expr->value.u.basic.integer - 1;
     } else if (expr->op == OP_COLUMN && !expr->qualifier) {
         for (i = 0; i < count; i++) {
             p = (db_projection_t *)ds_vec_at(&s->projections, i);
@@ -335,11 +364,13 @@ static db_status_t compile_group_keys(db_stmt_t *s)
     for (i = 0; i < ds_vec_size(&s->groups); i++) {
         key = (db_group_key_t *)ds_vec_at(&s->groups, i);
         expr = key->expr;
+        if (expr->op == OP_LITERAL && expr->value.type == DB_BIGINT)
+            return db_fail(s->db, DB_RANGE, expr->offset, "GROUP BY ordinal outside select list");
         if (expr->op == OP_LITERAL && expr->value.type == DB_INTEGER) {
-            if (expr->value.integer < 1 ||
-                (unsigned long)expr->value.integer > ds_vec_size(&s->projections))
+            if (expr->value.u.basic.integer < 1 ||
+                (unsigned long)expr->value.u.basic.integer > ds_vec_size(&s->projections))
                 return db_fail(s->db, DB_RANGE, expr->offset, "GROUP BY ordinal outside select list");
-            p = (db_projection_t *)ds_vec_at(&s->projections, (size_t)expr->value.integer - 1);
+            p = (db_projection_t *)ds_vec_at(&s->projections, (size_t)expr->value.u.basic.integer - 1);
             expr = p->expr;
         } else if (expr->op == OP_COLUMN && !expr->qualifier) {
             status = bind_column(s, expr);
@@ -433,33 +464,58 @@ static db_status_t bind_predicate(db_stmt_t *s, db_expr_t *expr, db_program_t **
 
 /* Every conjunct must hold. A lookup can narrow candidates while the
  * complete predicate still checks residual conditions and LEFT JOIN matches. */
-static void plan_equality(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
+db_status_t db_join_add_key(db_stmt_t *s, db_join_t *join, size_t left, size_t right,
+                            int nulls_match, size_t merged, db_type_t merged_type)
+{
+    db_join_key_t *key;
+    if (join->probe == DB_NONE || right == join->table->primary) {
+        join->probe = left;
+        join->hash_column = right == join->table->primary ? DB_NONE : right;
+        join->nulls_match = nulls_match;
+    }
+    for (key = join->keys; key; key = key->next)
+        if (key->left == left && key->right == right) {
+            key->nulls_match = key->nulls_match && nulls_match;
+            return DB_OK;
+        }
+    /* Extra ON conjuncts are still evaluated by the residual predicate. */
+    if (join->key_count == DB_MAX_COLUMNS) return DB_OK;
+    key = (db_join_key_t *)db_arena_alloc(s, sizeof(*key));
+    if (!key) return db_alloc_error(s->db);
+    key->left = left;
+    key->right = right;
+    key->nulls_match = nulls_match;
+    key->merged = merged;
+    key->merged_type = merged_type;
+    key->next = join->keys;
+    join->keys = key;
+    join->key_count++;
+    return DB_OK;
+}
+
+static db_status_t plan_equality(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
 {
     db_expr_t *column, *key;
-    size_t right;
-    if (!expr) return;
+    db_status_t status;
+    if (!expr) return DB_OK;
     if (expr->op == OP_AND) {
-        plan_equality(s, join, expr->left);
-        plan_equality(s, join, expr->right);
-        return;
+        status = plan_equality(s, join, expr->left);
+        return status == DB_OK ? plan_equality(s, join, expr->right) : status;
     }
-    if (expr->op != OP_EQ && expr->op != OP_NOT_DISTINCT) return;
+    if (expr->op != OP_EQ && expr->op != OP_NOT_DISTINCT) return DB_OK;
     column = expr->left; key = expr->right;
     if (!join) {
-        if (s->lookup || !s->table || s->table->primary == DB_NONE) return;
+        if (s->lookup || !s->table || s->table->primary == DB_NONE) return DB_OK;
         if (key->op == OP_COLUMN) { column = expr->right; key = expr->left; }
         if (column->op == OP_COLUMN && column->index == s->table->primary &&
             (key->op == OP_LITERAL || key->op == OP_PARAM)) s->lookup = key;
-        return;
+        return DB_OK;
     }
-    if (column->op != OP_COLUMN || key->op != OP_COLUMN) return;
+    if (column->op != OP_COLUMN || key->op != OP_COLUMN) return DB_OK;
     if (column->index < join->start) { column = expr->right; key = expr->left; }
-    if (key->index >= join->start || column->index < join->start) return;
-    right = column->index - join->start;
-    if (join->probe != DB_NONE && right != join->table->primary) return;
-    join->probe = key->index;
-    join->hash_column = right == join->table->primary ? DB_NONE : right;
-    join->nulls_match = expr->op == OP_NOT_DISTINCT;
+    if (key->index >= join->start || column->index < join->start) return DB_OK;
+    return db_join_add_key(s, join, key->index, column->index - join->start,
+                           expr->op == OP_NOT_DISTINCT, DB_NONE, DB_NULL);
 }
 
 static db_status_t bind_joins(db_stmt_t *s)
@@ -468,6 +524,10 @@ static db_status_t bind_joins(db_stmt_t *s)
     db_join_t *join, *earlier;
     db_status_t status;
     s->input_width = s->left_width;
+    if (s->has_named_joins) {
+        status = db_visible_start(s);
+        if (status != DB_OK) return status;
+    }
     for (i = 0; i < ds_vec_size(&s->joins); i++) {
         join = (db_join_t *)ds_vec_at(&s->joins, i);
         if (strcmp(s->alias, join->alias) == 0)
@@ -481,9 +541,14 @@ static db_status_t bind_joins(db_stmt_t *s)
         if (status != DB_OK) return status;
         join->start = s->input_width;
         s->input_width += join->width;
+        if (s->has_named_joins) {
+            status = db_visible_join(s, join);
+            if (status != DB_OK) return status;
+        }
         status = bind_predicate(s, join->on, &join->predicate, 0, 0);
         if (status != DB_OK) return status;
-        plan_equality(s, join, join->on);
+        status = plan_equality(s, join, join->on);
+        if (status != DB_OK) return status;
     }
     if (ds_vec_size(&s->joins)) {
         s->joined_row = (db_value_t *)db_arena_alloc(s, s->input_width * sizeof(db_value_t));
@@ -494,15 +559,15 @@ static db_status_t bind_joins(db_stmt_t *s)
 
 static const char *join_description(db_join_t *j)
 {
-    static const char *const plans[][3] = {
-        { "", "", "" },
-        { " | INNER JOIN NESTED LOOP", " | INNER JOIN USING INTEGER PRIMARY KEY", " | INNER HASH JOIN" },
-        { " | LEFT JOIN NESTED LOOP", " | LEFT JOIN USING INTEGER PRIMARY KEY", " | LEFT HASH JOIN" },
-        { " | CROSS JOIN NESTED LOOP", "", "" },
-        { " | RIGHT JOIN NESTED LOOP", " | RIGHT JOIN USING INTEGER PRIMARY KEY", " | RIGHT HASH JOIN" },
-        { " | FULL JOIN NESTED LOOP", " | FULL JOIN USING INTEGER PRIMARY KEY", " | FULL HASH JOIN" }
+    static const char *const plans[][4] = {
+        { "", "", "", "" },
+        { " | INNER JOIN NESTED LOOP", " | INNER JOIN USING INTEGER PRIMARY KEY", " | INNER HASH JOIN", " | INNER HASH JOIN (COMPOSITE KEY)" },
+        { " | LEFT JOIN NESTED LOOP", " | LEFT JOIN USING INTEGER PRIMARY KEY", " | LEFT HASH JOIN", " | LEFT HASH JOIN (COMPOSITE KEY)" },
+        { " | CROSS JOIN NESTED LOOP", "", "", "" },
+        { " | RIGHT JOIN NESTED LOOP", " | RIGHT JOIN USING INTEGER PRIMARY KEY", " | RIGHT HASH JOIN", " | RIGHT HASH JOIN (COMPOSITE KEY)" },
+        { " | FULL JOIN NESTED LOOP", " | FULL JOIN USING INTEGER PRIMARY KEY", " | FULL HASH JOIN", " | FULL HASH JOIN (COMPOSITE KEY)" }
     };
-    return plans[j->kind][j->hash_column != DB_NONE ? 2 : j->probe != DB_NONE ? 1 : 0];
+    return plans[j->kind][j->hash_column != DB_NONE ? (j->key_count > 1 ? 3 : 2) : j->probe != DB_NONE ? 1 : 0];
 }
 
 static db_status_t describe_plan(db_stmt_t *s)
@@ -511,7 +576,13 @@ static db_status_t describe_plan(db_stmt_t *s)
     size_t i, n;
     access = s->insert_source ? "INSERT SELECT" : s->kind == ST_INSERT ? "INSERT VALUES" :
              s->lookup ? "SEARCH USING INTEGER PRIMARY KEY" : s->table ? "SCAN TABLE" : "CONSTANT ROW";
-    group = !s->grouped ? "" : ds_vec_size(&s->groups) ? (s->sort_memory ? " | SORT GROUP" : " | HASH GROUP") : " | AGGREGATE";
+    group = "";
+    if (s->grouped) {
+        if (!ds_vec_size(&s->groups)) group = " | AGGREGATE";
+        else if (!s->sort_memory) group = " | HASH GROUP";
+        else if (!s->distinct && !ds_vec_size(&s->order)) group = " | SORT GROUP STREAM";
+        else group = " | SORT GROUP";
+    }
     distinct = s->sorted_distinct ? " | SORT DISTINCT" : s->distinct ? " | HASH DISTINCT" : "";
     sort = s->keep ? " | TOP-N" : ds_vec_size(&s->order) && !s->sorted_distinct ? " | SORT" : "";
     n = strlen(access) + strlen(group) + strlen(distinct) + strlen(sort) + 1;
@@ -528,6 +599,15 @@ static db_status_t describe_plan(db_stmt_t *s)
     strcat(s->plan, distinct);
     strcat(s->plan, sort);
     return DB_OK;
+}
+
+/* Plans hold a table reference for the lifetime of these borrowed literals. */
+static void bind_default(db_stmt_t *s, db_expr_t *expr, size_t slot)
+{
+    db_column_t *column;
+    column = (db_column_t *)ds_vec_at(&s->table->columns, slot);
+    expr->op = OP_LITERAL;
+    expr->value = column->default_value;
 }
 
 db_status_t db_compile(db_stmt_t *s)
@@ -569,6 +649,13 @@ db_status_t db_compile(db_stmt_t *s)
     }
     for (i = 0; i < ds_vec_size(&s->write_exprs); i++) {
         expr = *(db_expr_t **)ds_vec_at(&s->write_exprs, i);
+        if (expr->op == OP_DEFAULT) {
+            size_t slot;
+            slot = s->kind == ST_UPDATE ? i : i % s->insert_width;
+            if (ds_vec_size(&s->targets))
+                slot = ((db_target_t *)ds_vec_at(&s->targets, slot))->column;
+            bind_default(s, expr, slot);
+        }
         status = program_new(s, expr, &program, 0, 0);
         if (status != DB_OK) return status;
     }
@@ -576,6 +663,7 @@ db_status_t db_compile(db_stmt_t *s)
         db_upsert_set_t *assignment;
         s->binding_upsert = 1;
         for (assignment = s->upsert; assignment; assignment = assignment->next) {
+            if (assignment->expr->op == OP_DEFAULT) bind_default(s, assignment->expr, assignment->dst);
             status = program_new(s, assignment->expr, &assignment->program, 0, 0);
             if (status != DB_OK) return status;
         }
@@ -618,5 +706,20 @@ db_status_t db_compile(db_stmt_t *s)
     /* Pruning a left row could make its matching right row appear unmatched,
      * which matters for null-safe WHERE conditions on the extended prefix. */
     if (!s->preserves_right) plan_equality(s, NULL, s->where);
+    ds_vec_destroy(&s->visible);
+    if (s->grouped) {
+        size_t count;
+        db_aggregate_t *agg;
+        count = ds_vec_size(&s->aggregates);
+        s->aggregate_state_bytes = (count ? count : 1) * sizeof(db_value_t);
+        for (i = 0; i < count; i++) {
+            agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+            if (agg->kind == AGG_AVG) {
+                s->has_average = 1;
+                agg->average_offset = s->aggregate_state_bytes - i * sizeof(db_value_t);
+                s->aggregate_state_bytes += sizeof(db_average_t);
+            }
+        }
+    }
     return describe_plan(s);
 }

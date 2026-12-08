@@ -1,31 +1,63 @@
-# Continuing from 0.11.0
+# Continuing from 0.14.0
 
-This release descends from 0.10.0 at d53b629. It targets strict C89 and
-pins hydrastro/dsa at 89d67ce1417fa0e2f115034e9b329c5fc9841486.
-POSITION uses ds_mem_find from that revision. CHAR comparison and hashing
-share a single key-length function. Private sort records carry fixed-width
-character semantics through disk-backed sorting and grouping.
+This release integrates the join checkpoint at d7d9256 and the numeric
+branch at 671283f. The build uses the existing Nix flake and pinned DSA.
+The new example exercises defaults, mixed numeric joins and grouped
+decimal averages in a single import and report.
 
-## Next implementation steps
+    nix run . -- --join-stats --sort-memory 1 < examples/invoice-report.sql
 
-1. Introduce a portable signed 64-bit value and C API for BIGINT. Cover the
-   endpoints, literal parsing, checked operations, comparisons, sorting and
-   both storage codecs before enabling BIGINT columns in DDL.
-2. Build exact DECIMAL(p,s) with explicit precision, scale, rounding and
-   overflow rules. Add boundary and cross-version storage fixtures.
-3. Spill aggregate-local DISTINCT sets and stream unordered completed groups.
-4. Introduce stable row identifiers, DSA page-backed scans and persisted
-   secondary indexes. Build transaction visibility and concurrent writers
-   on that storage layer.
+Column defaults use the typed cell codec in snapshot.c. CREATE owns the
+catalog values. Prepared writes borrow them under their table reference.
+AVG allocates its widened sum and count inline in each group's state. Its
+offset from the result slot survives hash-map relocation and sorted-group
+reuse. DISTINCT uses the same value sorter as COUNT.
 
-## Reproduce on NixOS
+The Linux Make build completed. The runtime suites and Nix checks were
+not run for this release. Historical results below describe earlier
+revisions. Next storage work is stable row identifiers and page-backed
+scans, followed by secondary indexes.
 
-    nix flake check --no-write-lock-file -L
-    nix run . -- < examples/stock-import.sql
-    nix run . -- --sort-memory 1 < examples/stock-import.sql
-    nix develop -c make test test-differential
+## Where to continue
 
-See [0.11.0 validation](validation-0.11.0.txt) for executed checks.
+- src/select.c owns the sorted group iterator, its one-row lookahead and its
+  read guard. Unordered GROUP BY streams when sort memory is positive and
+  SELECT DISTINCT is absent. Ordered or DISTINCT output consumes the same
+  iterator into the output operator. Aggregate input sorting scans the
+  source in full before any group is returned.
+- src/distinct.c owns each aggregate's argument runs. COUNT deduplicates on
+  value. SUM sorts (value, ordinal), keeps the earliest ordinal, then adds
+  in ordinal order. Small sums reuse their in-memory vector. Large sums use
+  a second sorter. FILTER runs before argument evaluation. Non-NULL
+  arguments contribute to the diagnostic input count. Replay contributes
+  run and pass counts. A zero sort target uses the earlier hash execution.
+- The next storage milestone is stable row IDs and page-backed scans.
+  The existing group-input temp codec borrows process-local text references
+  under a read guard. Replace those with owned text or validated page/slot
+  references before introducing eviction or concurrent writers.
+- Each active sorter has its own run target. Many simultaneous DISTINCT
+  aggregates can still consume the connection's memory or file-descriptor
+  budget. A shared per-query run budget and bounded scheduling across
+  aggregates would extend this work.
+
+## Reproducing the tests
+
+```sh
+nix flake check --no-write-lock-file -L
+nix develop -c make test test-differential
+# For a sibling checkout of the locked DSA
+make -C ../dsa
+make -j4 DSA_DIR=../dsa test test-differential
+DSA_DIR=../dsa ./scripts/sanitize.sh
+```
+
+tests/test_db.c covers the 128 KiB budget, 2,500 groups, restart after
+cancellation and SUM overflow order. tests/sort_io.c sweeps temp-file
+failures and retries the same prepared query. tests/differential.py compares
+global and grouped DISTINCT results against SQLite across four run targets.
+See [validation](validation-0.12.0.txt) for the executed checks.
+
+## Historical implementation notes
 
 ## SQL and execution in 0.9.0
 
@@ -59,15 +91,12 @@ record identifiers before introducing page eviction, concurrent writers
 or untrusted temporary storage. The normal output sort still serializes
 text by value. Snapshot and WAL formats remain unchanged.
 
-The group input run size is a target, not a hard working-memory bound.
-Distinct arguments within a single large group, global distinct
-aggregates and unordered materialized output still consume resident
-memory. Group input counters are separate from output counters.
+In 0.8.0 the largest aggregate-local DISTINCT set and unordered group output
+still occupied RAM. The 0.12.0 changes above address both limits.
 
 ## Roadmap toward a complete modern embedded relational DBMS
 
-1. Execution memory: fully external aggregate-local DISTINCT, streaming
-   group output, stable spill references and memory accounting for all
+1. Execution memory: stable spill references, a shared run budget and memory accounting for all
    operators; cancellation during blocking operators.
 2. Storage: DSA page-backed records with buffer-pool pinning and
    eviction, persistent ordered secondary/composite indexes, free-space

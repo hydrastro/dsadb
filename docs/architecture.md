@@ -1,6 +1,6 @@
 # Implementation decisions and next steps
 
-Version 0.7.0 targets C89 throughout the engine and its public API.
+Version 0.12.0 targets C89 throughout the engine and its public API.
 
 ## Current execution flow
 
@@ -40,8 +40,12 @@ one tuple ordering between duplicate elimination and ORDER BY. Grouped queries c
 HAVING once per group. Group keys compile to scalar programs.
 The planner rewrites matching expression subtrees in grouped output to read
 from the key tuple. Aggregate FILTER predicates run before their arguments. Ungrouped aggregate queries start with a single
-aggregate state, including on empty input. DISTINCT aggregate arguments
-are keyed by both the group tuple and the argument value. Sorted queries
+aggregate state, including on empty input. With a nonzero run target the input sorter clusters group keys and
+preserves source order within each group. The result cursor keeps one group
+and one input lookahead record. Ordered group output feeds a second sorter.
+Aggregate-local DISTINCT uses an argument sort for each distinct aggregate.
+COUNT combines equal values during merges. SUM keeps the first ordinal for
+each value and restores ordinal order before checked addition. Sorted queries
 retain projected cells and any extra sort keys under the cursor's read guard,
 so text payloads can be borrowed. With a finite LIMIT the heap evicts the
 least desirable retained row. All operator buffers use the database allocator.
@@ -53,6 +57,7 @@ least desirable retained row. All operator buffers use the database allocator.
 | `src/sql.c` | SQL lexer and parser |
 | `src/plan.c` | Name binding, aggregate and expression compilation, access-path choice, EXPLAIN |
 | `src/value.c` | Type rules, three-valued logic, overflow checks, bytecode interpreter |
+| `src/distinct.c` | Aggregate argument sorting, duplicate removal and SUM replay |
 | `src/select.c` | Join iteration, hash aggregation, duplicate elimination, ordering and read batches |
 | `src/db.c` | Catalog, rows/index, schema and INSERT publication, statement/cursor lifecycle |
 | `src/snapshot.c` | Versioned page, catalog and row codecs using the DSA pager and CRC |
@@ -165,7 +170,7 @@ with two pager frames in addition to the live database. See the
 | 2 (delivered) | DSA WAL adapter and durable single-writer transactions | Explicit commit record and flush ordering; fault injection at every write/flush boundary; recovery exposes only committed state; handle ambiguous I/O outcomes |
 | 3 (delivered for CREATE) | SQL transactions, savepoints, UPDATE/DELETE, stale-plan detection for rolled-back tables | Atomic multi-statement commit/rollback, invalidation of stale prepared plans, repeatable recovery after repeated crashes |
 | 4 | Manual compaction delivered in 0.7.0. Add on-demand table pages and persistent access methods | Dirty-page accounting, pin/unpin discipline, eviction invariants, warm/cold scan and point-query measurements; assess DSA pager flush behavior |
-| 5 (in progress) | Join, group, DISTINCT, sort and top-N delivered in 0.4.0 | ORDER BY and SELECT DISTINCT spill. Next steps include group spill, secondary indexes, join reordering and statistics |
+| 5 (in progress) | Join, group, DISTINCT, sort and top-N delivered in 0.4.0 | Group inputs and DISTINCT aggregates spill. Next steps include page-backed scans, secondary indexes, join reordering and statistics |
 | 6 | Concurrent transactions and vector execution | Defined isolation level, conflict/visibility rules, garbage collection, stress schedules, p50/p95/p99 latency, contention and memory-reclamation tests |
 | 7 | Replication and distribution | Stable storage/transport interfaces, failover correctness, consensus/commit semantics, partitions, idempotency, backup/restore and upgrade compatibility |
 

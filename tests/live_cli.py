@@ -146,6 +146,31 @@ with tempfile.TemporaryDirectory() as tmp:
             assert run(*args, "-e", verify).stdout.endswith(expected)
             assert b"RANGE" in run(*args, "-e", "INSERT INTO t(id) VALUES(32768)", expected=1).stderr
             assert b"CONSTRAINT" in run(*args, "-e", "UPDATE t SET c='four'", expected=1).stderr
+    num, image = root / "numbers", root / "numbers.snap"
+    run("--database", num, "-e", "CREATE TABLE n(id BIGINT PRIMARY KEY,v DECIMAL(38,3)); "
+        "INSERT INTO n VALUES (0,0),(-9223372036854775808,-0.0005),"
+        "(9223372036854775807,123456789012345678901234567890.1234); DELETE FROM n WHERE id=0")
+    sql = "SELECT id,v FROM n ORDER BY id"
+    rows = (b"id\tv\n-9223372036854775808\t-0.001\n"
+            b"9223372036854775807\t123456789012345678901234567890.123\n")
+    for action in (None, "CHECKPOINT", "VACUUM"):
+        if action:
+            run("--database", num, "--save", image, "-e", action)
+            assert run("--load", image, "-e", sql).stdout == rows
+        assert run("--database", num, "--sort-memory", "1", "-e", sql).stdout == rows
+        assert run("--database", num, "-e", "SELECT v FROM n WHERE id=-9223372036854775808").stdout.endswith(b"-0.001\n")
+    defaults, defaults_snap = root / "defaults", root / "defaults.snap"
+    run("--database", defaults, "-e", "CREATE TABLE prices(id BIGINT DEFAULT 7, "
+        "v DECIMAL(8,2) NOT NULL DEFAULT 1.235, label CHAR(3) DEFAULT 'é');"
+        "INSERT INTO prices DEFAULT VALUES")
+    for action in (None, "CHECKPOINT", "VACUUM"):
+        if action:
+            run("--database", defaults, "--save", defaults_snap, "-e", action)
+        sources = [("--database", defaults)] + ([("--load", defaults_snap)] if action else [])
+        for args in sources:
+            result = run(*args, "-e", "BEGIN; INSERT INTO prices DEFAULT VALUES; "
+                "UPDATE prices SET label=DEFAULT; SELECT id,v,label FROM prices; ROLLBACK")
+            assert result.stdout.count("7\t1.24\té  \n".encode()) == 2
     # Missing or damaged established members fail closed.
     (copy / "dsadb.wal").unlink()
     assert b"CORRUPT" in run("--database", copy, expected=1).stderr

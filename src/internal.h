@@ -17,12 +17,27 @@
 
 #define DB_NONE ((size_t)-1)
 #define DB_MAX_COLUMNS 64
-#define DB_UNKNOWN 4
+#define DB_UNKNOWN 6
+#define DB_PRECISION 38
+#define DB_NUMBER_BUFFER 42
+
+/* Little-endian base-100 coefficient with separate sign and decimal scale. */
+typedef struct db_number {
+    unsigned char pair[DB_PRECISION / 2], scale, negative;
+} db_number_t;
+
+typedef struct db_key { unsigned char bytes[8]; } db_key_t;
 
 typedef struct db_value {
     db_type_t type;
-    long integer;   /* For DB_TEXT, nonzero marks a fixed-width CHAR value. */
-    db_text_t text;
+    union {
+        struct {
+            long integer; /* For TEXT, marks fixed-width CHAR. */
+            db_text_t text;
+        } basic;
+        db_number_t num;
+        struct { unsigned char precision, scale, smallint; } cast;
+    } u;
 } db_value_t;
 
 typedef struct db_column {
@@ -31,6 +46,9 @@ typedef struct db_column {
     long char_limit; /* 0: binary TEXT, -1: unbounded VARCHAR, >0: code points. */
     int fixed_char;
     int smallint;
+    unsigned char precision, scale;
+    db_value_t default_value;
+    int has_default;
     int not_null;
     int primary;
 } db_column_t;
@@ -43,7 +61,7 @@ typedef struct db_table {
     size_t plan_refs;
     int detached;
     size_t primary;
-    ds_rh_map_t index;             /* unsigned long -> size_t row position */
+    ds_rh_map_t index;             /* Eight-byte signed key -> size_t row position. */
 } db_table_t;
 
 typedef struct db_chunk {
@@ -52,7 +70,7 @@ typedef struct db_chunk {
 } db_chunk_t;
 
 typedef enum db_op {
-    OP_LITERAL, OP_COLUMN, OP_PARAM, OP_AGG, OP_GROUP, OP_STAR,
+    OP_LITERAL, OP_COLUMN, OP_PARAM, OP_AGG, OP_GROUP, OP_STAR, OP_DEFAULT,
     OP_NEG, OP_POS, OP_NOT, OP_IS_NULL, OP_IS_NOT_NULL,
     OP_IS_TRUE, OP_IS_FALSE, OP_IS_UNKNOWN, OP_IS_NOT_TRUE, OP_IS_NOT_FALSE, OP_IS_NOT_UNKNOWN,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_REM,
@@ -60,10 +78,11 @@ typedef enum db_op {
     /* Variable-arity expressions store their operand count in index. */
     OP_ABS, OP_SIGN, OP_MOD, OP_OCTETS, OP_CHARS, OP_TRIM, OP_LTRIM, OP_RTRIM,
     OP_NULLIF, OP_GREATEST, OP_LEAST, OP_COALESCE, OP_CASE, OP_SIMPLE_CASE,
-    OP_IN, OP_BETWEEN, OP_LIKE, OP_SUBSTRING, OP_POSITION
+    OP_IN, OP_BETWEEN, OP_LIKE, OP_SUBSTRING, OP_POSITION, OP_CAST, OP_ROUND, OP_TRUNC, OP_FLOOR, OP_CEIL,
+    OP_LEFT, OP_RIGHT, OP_STARTS_WITH, OP_ENDS_WITH, OP_BITS
 } db_op_t;
 
-typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_EVERY, AGG_BOOL_OR } db_aggregate_kind_t;
+typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_EVERY, AGG_BOOL_OR, AGG_AVG } db_aggregate_kind_t;
 typedef enum db_join_kind { JOIN_NONE, JOIN_INNER, JOIN_LEFT, JOIN_CROSS, JOIN_RIGHT, JOIN_FULL } db_join_kind_t;
 
 typedef struct db_expr {
@@ -82,6 +101,7 @@ typedef struct db_expr {
 
 typedef struct db_instruction {
     db_op_t op;
+    int result_type;
     db_value_t value;
     size_t index;
     size_t offset;
@@ -104,10 +124,20 @@ typedef struct db_group_key {
     db_program_t *program;
 } db_group_key_t;
 
+/* A 38-digit integer and a scale-38 fraction can share one group.
+ * Ten further digits cover the engine's maximum non-NULL input count. */
+typedef struct db_average {
+    unsigned char digits[2 * DB_PRECISION + 10];
+    int length, negative, scale;
+    unsigned long count;
+} db_average_t;
+
 typedef struct db_aggregate {
     db_aggregate_kind_t kind;
+    size_t average_offset;
     int distinct;
     ds_swiss_map_t *seen;
+    struct db_distinct_run *distinct_run;
     db_program_t *argument;        /* NULL for COUNT(*). */
     db_program_t *filter;
 } db_aggregate_t;
@@ -120,6 +150,26 @@ typedef struct db_order {
     int nulls_first;
 } db_order_t;
 
+typedef struct db_using_column {
+    char *name;
+    size_t offset;
+    struct db_using_column *next;
+} db_using_column_t;
+
+typedef struct db_visible_column {
+    db_column_t *column;
+    size_t slot;
+    int merged;
+} db_visible_column_t;
+
+typedef struct db_join_key {
+    struct db_join_key *next;
+    size_t left, right;            /* Joined prefix slot, right table column. */
+    size_t merged;                 /* Coalesced or widened output slot, if any. */
+    db_type_t merged_type;
+    int nulls_match;
+} db_join_key_t;
+
 typedef struct db_join {
     db_join_kind_t kind;
     char *name, *alias;
@@ -130,6 +180,11 @@ typedef struct db_join {
     size_t probe;                  /* Earlier input column, or DB_NONE for a scan. */
     size_t hash_column;            /* Right column for a transient equality index. */
     struct db_join_hash *hash;
+    db_join_key_t *keys;
+    size_t key_count;
+    int natural;
+    db_using_column_t *using_columns;
+    db_join_stats_t stats;
     size_t position;
     unsigned char *right_matches;   /* One bit per physical right row slot. */
     size_t unmatched_position;
@@ -218,6 +273,8 @@ struct db_stmt {
     char *table_name;
     db_table_t *table;
     char *alias;
+    ds_vec_t visible;              /* Unqualified columns while binding named joins. */
+    int has_named_joins;
     ds_vec_t joins;                /* Left-deep FROM list of db_join_t. */
     db_expr_t *having;
     db_program_t *having_predicate;
@@ -234,8 +291,10 @@ struct db_stmt {
     size_t sort_memory;
     char *temp_directory;
     struct db_spill *spill;
-    db_sort_stats_t sort_stats, group_sort_stats;
+    db_sort_stats_t sort_stats, group_sort_stats, distinct_sort_stats;
     int sorted_distinct, with_ties, ties_done;
+    struct db_group_cursor *group_cursor;
+    size_t aggregate_key_width;
     int borrowed_sort;             /* Private grouping runs, under source read guard. */
     db_value_t *tie_row;
     ds_min_max_heap_t best;
@@ -243,6 +302,8 @@ struct db_stmt {
     db_value_t *candidate;
     int distinct, grouped, materialized;
     const db_value_t *aggregate_values;
+    size_t aggregate_state_bytes;
+    int has_average;
     db_expr_t *where;
     db_program_t *predicate;
     db_expr_t *lookup;
@@ -273,12 +334,42 @@ struct db_stmt {
     db_batch_t batch;
 };
 
+db_status_t db_average_add(db_t *db, db_average_t *avg, const db_value_t *value, int distinct);
+void db_average_result(const db_average_t *avg, db_value_t *out);
+db_status_t db_round_number(db_t *db, db_op_t op, const db_value_t *value,
+                            long places, size_t offset, db_value_t *out);
+int db_is_numeric(int type);
+int db_is_wide(int type);
+void db_widen(db_value_t *value, int type);
+db_status_t db_parse_number(db_t *db, const char *str, size_t size, int negative,
+                            db_type_t type, size_t offset, db_value_t *out);
+size_t db_format_number(const db_value_t *value, char *out);
+db_status_t db_numeric_assign(db_t *db, const db_column_t *column,
+                              const db_value_t *source, db_value_t *out);
+int db_numeric_compare(const db_value_t *a, const db_value_t *b);
+unsigned long db_numeric_hash(const db_value_t *value);
+db_status_t db_numeric_op(db_t *db, db_op_t op, const db_value_t *a,
+                          const db_value_t *b, size_t offset, db_value_t *out);
+int db_primary_key(const db_value_t *v, db_key_t *out);
+void db_decode_bigint(const db_key_t *key, db_value_t *out);
+void db_key_config(db_t *db, ds_rh_map_config_t *config);
 int db_compare_order(const void *a, const void *b, void *user);
 db_status_t db_sort_append(db_stmt_t *s, const db_value_t *values);
 db_status_t db_sort_finish(db_stmt_t *s);
 db_status_t db_sort_read(db_stmt_t *s);
 void db_sort_release_batch(db_stmt_t *s);
 void db_sort_close(db_stmt_t *s);
+db_status_t db_sort_next_record(db_stmt_t *s, const db_value_t **row);
+db_status_t db_distinct_add(db_stmt_t *s, db_aggregate_t *agg, const db_value_t *value);
+db_status_t db_distinct_finish(db_stmt_t *s, db_value_t *state);
+void db_distinct_close(db_stmt_t *s, db_aggregate_t *agg);
+db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, db_value_t value);
+db_status_t db_visible_start(db_stmt_t *s);
+db_status_t db_visible_join(db_stmt_t *s, db_join_t *join);
+db_status_t db_visible_lookup(db_stmt_t *s, db_expr_t *expr);
+db_status_t db_join_add_key(db_stmt_t *s, db_join_t *join, size_t left, size_t right,
+                            int nulls_match, size_t merged, db_type_t merged_type);
+void db_close_groups(db_stmt_t *s);
 int db_compare_values(const db_value_t *a, const db_value_t *b);
 db_status_t db_fetch_select(db_stmt_t *stmt);
 void db_drop_join_hashes(db_stmt_t *stmt);

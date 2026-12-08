@@ -106,10 +106,10 @@ def main(path):
             if retained is None:
                 lib.db_finalize(stmt)
 
-    def compare(sql, bindings=(), retained=None):
+    def compare(sql, bindings=(), retained=None, oracle_sql=None):
         nonlocal compared
         actual = query(sql, bindings, retained)
-        expected = oracle.execute(sql, bindings).fetchall()
+        expected = oracle.execute(oracle_sql or sql, bindings).fetchall()
         if " ORDER BY " in sql.upper():
             assert actual == expected, (sql, bindings, actual, expected)
         else:
@@ -354,8 +354,43 @@ def main(path):
             compared += 1
         # The same public queries run through forced one-row tapes, intermediate
         # run sizes and memory-only execution. Compare ordered rows byte-for-byte.
+        # Duplicate keys, NULLs, residuals and disjoint right/left rows.
+        for table, tag in [("jn_a", "pa"), ("jn_b", "pb"), ("jn_c", "pc")]:
+            compare(f"CREATE TABLE {table}(bucket INT, k TEXT, {tag} INT)")
+            for idx in range(24):
+                compare(f"INSERT INTO {table} VALUES (?,?,?)",
+                        [rng.choice([0, 1, 2, None]), rng.choice([None, "", "a\x00b", "b"]), idx])
+        for method in ["INNER", "LEFT", "RIGHT", "FULL"]:
+            for key in ["USING (bucket)", "USING (bucket,k)"]:
+                projection = "bucket,a.k,b.k,pa,pb" if key == "USING (bucket)" else "bucket,k,pa,pb"
+                compare(f"SELECT {projection} FROM jn_a a {method} JOIN jn_b b {key}")
+                # Use explicit physical columns in the oracle. SQLite can merge
+                # a.* keys on unmatched RIGHT JOIN rows even when a.k is NULL.
+                source = f" FROM jn_a a {method} JOIN jn_b b {key}"
+                compare("SELECT a.*,b.*" + source, oracle_sql=
+                        "SELECT a.bucket,a.k,a.pa,b.bucket,b.k,b.pb" + source)
+            compare(f"SELECT bucket,k,pa,pb FROM jn_a a NATURAL {method} JOIN jn_b b")
+            for eq1, eq2 in itertools.product(["=", "IS NOT DISTINCT FROM"], repeat=2):
+                compare(f"SELECT a.pa,b.pb FROM jn_a a {method} JOIN jn_b b "
+                        f"ON a.bucket {eq1} b.bucket AND b.k {eq2} a.k AND a.pa>b.pb")
+            for tail in ["INNER", "LEFT", "RIGHT", "FULL"]:
+                compare(f"SELECT bucket,k,pa,pb,pc FROM jn_a a {method} JOIN jn_b b USING(bucket,k) "
+                        f"{tail} JOIN jn_c c USING(k,bucket)")
+                compare(f"SELECT a.bucket,b.bucket,c.bucket,pa,pb,pc FROM jn_a a NATURAL {method} JOIN jn_b b "
+                        f"{tail} JOIN jn_c c ON c.bucket=b.bucket AND c.k=b.k")
+        compare("SELECT bucket,k,COUNT(*),COUNT(pa),COUNT(pb) FROM jn_a FULL JOIN jn_b USING(k,bucket) "
+                "GROUP BY bucket,k ORDER BY 1,2")
+        compare("CREATE TABLE jn_only(q INT)")
+        compare("SELECT * FROM jn_a NATURAL FULL JOIN jn_only")
+        compare("INSERT INTO jn_only VALUES(1),(2)")
+        compare("SELECT * FROM jn_a NATURAL JOIN jn_only")
         for budget in (0, 1, 200, 4096):
             lib.db_set_sort_memory(db, budget)
+            compare("SELECT SUM(DISTINCT n),COUNT(DISTINCT label),COUNT(DISTINCT b) FROM sample")
+            compare("SELECT b,SUM(DISTINCT n) FILTER (WHERE id>0), COUNT(DISTINCT label) "
+                    "FROM sample GROUP BY b HAVING COUNT(*)>1")
+            compare("SELECT id/10, COUNT(DISTINCT label), SUM(DISTINCT n) "
+                    "FROM sample WHERE id<0 GROUP BY id/10")
             compare("SELECT COALESCE(label,'missing'),CASE WHEN COUNT(*)>1 THEN MAX(n) END "
                     "FROM sample GROUP BY COALESCE(label,'missing') ORDER BY 1")
             assert query("SELECT OCTET_LENGTH(TRIM(?)), ? LIKE ?, ? NOT LIKE ?",

@@ -114,29 +114,22 @@ static void sql(db_t *db, const char *text)
     db_finalize(s);
 }
 
-int main(void)
+static unsigned long fault_sweep(db_t *db, const char *query, size_t expected, int check_output)
 {
-    static const char query[] = "SELECT DISTINCT k,v FROM t ORDER BY v,k OFFSET 1 ROW";
     unsigned long totals[NOPS], n, trials;
     size_t count, files;
     db_sort_stats_t stats;
-    db_t *db;
     db_stmt_t *s;
-    db_config_t config;
-    char path[] = "sort-directory-XXXXXX";
-    db_config_init(&config); config.batch_rows = 1;
-    CHECK(db_open(&config, &db) == DB_OK);
-    db_set_sort_memory(db, 1);
-    sql(db, "CREATE TABLE t(k INT,v TEXT)");
-    sql(db, "INSERT INTO t VALUES (1,'alpha'),(2,'beta'),(3,NULL),(4,''),(2,'beta'),(1,'alpha')");
     CHECK(db_prepare(db, query, &s) == DB_OK);
     files = open_files();
-    target = -1; armed = 1;
-    CHECK(consume(s, &count) == DB_DONE && count == 3);
+    memset(visits, 0, sizeof(visits)); target = -1; armed = 1;
+    CHECK(consume(s, &count) == DB_DONE && count == expected);
     armed = 0;
-    db_sort_stats(s, &stats);
-    CHECK(stats.method == DB_SORT_EXTERNAL && stats.input_rows == 6 &&
-          stats.initial_runs == 6 && stats.merge_passes == 3 && stats.duplicates_removed == 2);
+    if (check_output) {
+        db_sort_stats(s, &stats);
+        CHECK(stats.method == DB_SORT_EXTERNAL && stats.input_rows == 6 &&
+              stats.initial_runs == 6 && stats.merge_passes == 3 && stats.duplicates_removed == 2);
+    }
     memcpy(totals, visits, sizeof(visits)); trials = 0;
     for (target = 0; target < NOPS; target++) {
         CHECK(totals[target] > 0);
@@ -146,31 +139,34 @@ int main(void)
             armed = 0;
             CHECK(open_files() == files);
             sql(db, "UPDATE t SET k=k WHERE k=0");
-            CHECK(consume(s, &count) == DB_DONE && count == 3);
+            CHECK(consume(s, &count) == DB_DONE && count == expected);
             CHECK(open_files() == files);
             trials++;
         }
     }
     db_finalize(s);
-    CHECK(db_prepare(db, "SELECT v, COUNT(DISTINCT k) FROM t GROUP BY v ORDER BY v", &s) == DB_OK);
-    memset(visits, 0, sizeof(visits)); target = -1; armed = 1;
-    CHECK(consume(s, &count) == DB_DONE && count == 4);
-    armed = 0;
-    memcpy(totals, visits, sizeof(visits));
-    for (target = 0; target < NOPS; target++) {
-        CHECK(totals[target] > 0);
-        for (n = 1; n <= totals[target]; n++) {
-            memset(visits, 0, sizeof(visits)); fail_at = n; armed = 1;
-            CHECK(consume(s, &count) == DB_IO);
-            armed = 0;
-            CHECK(open_files() == files);
-            sql(db, "UPDATE t SET k=k WHERE k=0");
-            CHECK(consume(s, &count) == DB_DONE && count == 4);
-            CHECK(open_files() == files);
-            trials++;
-        }
-    }
-    db_finalize(s);
+    return trials;
+}
+
+int main(void)
+{
+    static const char query[] = "SELECT DISTINCT k,v FROM t ORDER BY v,k OFFSET 1 ROW";
+    unsigned long trials;
+    size_t count, files;
+    db_t *db;
+    db_stmt_t *s;
+    db_config_t config;
+    char path[] = "sort-directory-XXXXXX";
+    db_config_init(&config); config.batch_rows = 1;
+    CHECK(db_open(&config, &db) == DB_OK);
+    db_set_sort_memory(db, 1);
+    sql(db, "CREATE TABLE t(k INT,v TEXT)");
+    sql(db, "INSERT INTO t VALUES (1,'alpha'),(2,'beta'),(3,NULL),(4,''),(2,'beta'),(1,'alpha')");
+    files = open_files();
+    trials = fault_sweep(db, query, 3, 1);
+    trials += fault_sweep(db, "SELECT v,COUNT(DISTINCT k) FROM t GROUP BY v ORDER BY v", 4, 0);
+    trials += fault_sweep(db, "SELECT v,SUM(DISTINCT k) FROM t GROUP BY v", 4, 0);
+    trials += fault_sweep(db, "SELECT SUM(DISTINCT k),COUNT(DISTINCT v) FROM t", 1, 0);
     CHECK(mkdtemp(path) != NULL && rmdir(path) == 0);
     CHECK(db_set_temp_directory(db, path) == DB_OK && db_prepare(db, query, &s) == DB_OK);
     CHECK(db_set_temp_directory(db, NULL) == DB_OK);

@@ -30,7 +30,7 @@ static db_status_t io_error(db_stmt_t *s)
  * duplicate records without seeking back to patch a run length. An actual
  * EOF inside a run always signals an I/O error. */
 #define RUN_END 255
-#define FIXED_CHAR_TAG 4
+#define FIXED_CHAR_TAG 6
 
 static db_status_t new_tape(db_stmt_t *s, FILE **out)
 {
@@ -107,18 +107,20 @@ static int write_row(db_stmt_t *s, FILE *f, const db_value_t *row, size_t width)
     size_t i;
     for (i = 0; i < width; i++) {
         int tag;
-        tag = row[i].type == DB_TEXT && row[i].integer ? FIXED_CHAR_TAG : (int)row[i].type;
+        tag = row[i].type == DB_TEXT && row[i].u.basic.integer ? FIXED_CHAR_TAG : (int)row[i].type;
         if (fputc(tag, f) == EOF) return 0;
         if (row[i].type == DB_TEXT) {
-            if (fwrite(&row[i].text.size, sizeof(size_t), 1, f) != 1) return 0;
+            if (fwrite(&row[i].u.basic.text.size, sizeof(size_t), 1, f) != 1) return 0;
             if (s->borrowed_sort) {
-                if (fwrite(&row[i].text.data, sizeof(row[i].text.data), 1, f) != 1) return 0;
+                if (fwrite(&row[i].u.basic.text.data, sizeof(row[i].u.basic.text.data), 1, f) != 1) return 0;
                 continue;
             }
-            if (row[i].text.size &&
-                fwrite(row[i].text.data, 1, row[i].text.size, f) != row[i].text.size) return 0;
+            if (row[i].u.basic.text.size &&
+                fwrite(row[i].u.basic.text.data, 1, row[i].u.basic.text.size, f) != row[i].u.basic.text.size) return 0;
+        } else if (db_is_wide(row[i].type)) {
+            if (fwrite(&row[i].u.num,sizeof(db_number_t),1,f) != 1) return 0;
         } else if (row[i].type != DB_NULL &&
-                   fwrite(&row[i].integer, sizeof(long), 1, f) != 1) return 0;
+                   fwrite(&row[i].u.basic.integer, sizeof(long), 1, f) != 1) return 0;
     }
     return 1;
 }
@@ -135,27 +137,29 @@ static db_status_t read_row(db_stmt_t *s, FILE *f, db_value_t *row, text_block_t
         db_value_clear(&row[i]);
         if (type == FIXED_CHAR_TAG) {
             type = DB_TEXT;
-            row[i].integer = 1;
+            row[i].u.basic.integer = 1;
         }
-        if (type < DB_NULL || type > DB_TEXT) return io_error(s);
+        if (type < DB_NULL || type > DB_DECIMAL) return io_error(s);
         row[i].type = (db_type_t)type;
         if (type == DB_TEXT) {
             if (fread(&n, sizeof(n), 1, f) != 1 || n > DB_NONE - sizeof(*block))
                 return io_error(s);
-            row[i].text.size = n;
-            row[i].text.data = "";
+            row[i].u.basic.text.size = n;
+            row[i].u.basic.text.data = "";
             if (s->borrowed_sort) {
-                if (fread(&row[i].text.data, sizeof(row[i].text.data), 1, f) != 1)
+                if (fread(&row[i].u.basic.text.data, sizeof(row[i].u.basic.text.data), 1, f) != 1)
                     return io_error(s);
             } else if (n) {
                 block = (text_block_t *)db_alloc(s->db, sizeof(*block) + n);
                 if (!block) return db_alloc_error(s->db);
                 block->next = *owned;
                 *owned = block;
-                row[i].text.data = (const char *)(block + 1);
+                row[i].u.basic.text.data = (const char *)(block + 1);
                 if (fread(block + 1, 1, n, f) != n) return io_error(s);
             }
-        } else if (type != DB_NULL && fread(&row[i].integer, sizeof(long), 1, f) != 1)
+        } else if (db_is_wide(type)) {
+            if (fread(&row[i].u.num,sizeof(db_number_t),1,f) != 1) return io_error(s);
+        } else if (type != DB_NULL && fread(&row[i].u.basic.integer, sizeof(long), 1, f) != 1)
             return io_error(s);
     }
     return DB_ROW;
@@ -347,4 +351,20 @@ db_status_t db_sort_finish(db_stmt_t *s)
         if (status != DB_ROW) return status;
     }
     return DB_OK;
+}
+
+/* Iterate a private sorter with no OFFSET. Its owner holds the read guard. */
+db_status_t db_sort_next_record(db_stmt_t *s, const db_value_t **row)
+{
+    db_status_t status;
+    *row = NULL;
+    if (s->spill) {
+        db_sort_release_batch(s);
+        status = db_sort_read(s);
+        if (status == DB_ROW) *row = s->candidate;
+        return status;
+    }
+    if (s->result_position == ds_vec_size(&s->results)) return DB_DONE;
+    *row = (const db_value_t *)ds_vec_at(&s->results, s->result_position++);
+    return DB_ROW;
 }

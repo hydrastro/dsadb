@@ -9,7 +9,7 @@ static db_status_t predicate(db_stmt_t *s, db_program_t *p, const db_value_t *ro
     if (!p) return DB_ROW;
     status = db_eval(s, p, row, &value);
     if (status != DB_OK) return status;
-    return value.type == DB_BOOLEAN && value.integer ? DB_ROW : DB_DONE;
+    return value.type == DB_BOOLEAN && value.u.basic.integer ? DB_ROW : DB_DONE;
 }
 
 typedef struct db_join_hash {
@@ -41,16 +41,35 @@ void db_drop_join_hashes(db_stmt_t *s)
     }
 }
 
+/* Hash keys from either side share the same order and NULL rules. */
+static const db_value_t *hash_key(const db_join_t *join, const db_value_t *row,
+                                  int build, db_value_t *cells)
+{
+    const db_join_key_t *key;
+    const db_value_t *cell;
+    size_t n;
+    n = 0;
+    for (key = join->keys; key; key = key->next) {
+        cell = row + (build ? key->right : key->left);
+        if (!key->nulls_match && cell->type == DB_NULL) return NULL;
+        if (join->key_count == 1) return cell;
+        cells[n++] = *cell;
+    }
+    return cells;
+}
+
 static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
 {
     db_join_hash_t *hash;
     db_value_t *row;
     size_t i, *head;
+    db_value_t cells[DB_MAX_COLUMNS];
+    const db_value_t *key;
     bool inserted;
     hash = (db_join_hash_t *)db_calloc(s->db, 1, sizeof(*hash));
     join->hash = hash;
     if (!hash) return db_alloc_error(s->db);
-    hash->key_width = 1;
+    hash->key_width = join->key_count;
     if (tuple_map(s, &hash->heads, &hash->key_width, sizeof(*head)) != DB_OK)
         return s->db->error.code;
     i = ds_vec_size(&join->table->rows);
@@ -61,8 +80,10 @@ static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
     while (i) {
         i--;
         row = *(db_value_t **)ds_vec_at(&join->table->rows, i);
-        if (!row || (!join->nulls_match && row[join->hash_column].type == DB_NULL)) continue;
-        head = (size_t *)ds_swiss_map_emplace(&hash->heads, &row[join->hash_column], &inserted);
+        if (!row) continue;
+        key = hash_key(join, row, 1, cells);
+        if (!key) continue;
+        head = (size_t *)ds_swiss_map_emplace(&hash->heads, key, &inserted);
         if (!head) return db_alloc_error(s->db);
         hash->next[i] = inserted ? 0 : *head;
         *head = i + 1;
@@ -73,13 +94,17 @@ static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
 static db_value_t *right_candidate(db_join_t *join, const db_value_t *row, size_t *slot)
 {
     size_t i, *hit;
-    unsigned long key;
-    db_value_t *right;
+    db_key_t key;
+    db_value_t *right, cells[DB_MAX_COLUMNS];
+    const db_value_t *tuple;
     if (join->hash) {
         if (join->position == DB_NONE) return NULL;
         i = join->position;
         if (!i) {
-            hit = (size_t *)ds_swiss_map_get(&join->hash->heads, &row[join->probe]);
+            tuple = hash_key(join, row, 0, cells);
+            if (!tuple) return NULL;
+            join->stats.hash_probes++;
+            hit = (size_t *)ds_swiss_map_get(&join->hash->heads, tuple);
             if (!hit) return NULL;
             i = *hit;
         }
@@ -91,7 +116,7 @@ static db_value_t *right_candidate(db_join_t *join, const db_value_t *row, size_
     if (join->probe != DB_NONE && join->hash_column == DB_NONE) {
         if (join->position || row[join->probe].type == DB_NULL) return NULL;
         join->position = 1;
-        key = (unsigned long)row[join->probe].integer;
+        if (!db_primary_key(&row[join->probe],&key)) return NULL;
         hit = (size_t *)ds_rh_map_get(&join->table->index, &key);
         if (!hit) return NULL;
         *slot = *hit;
@@ -119,6 +144,28 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
     return DB_DONE;
 }
 
+static int named_keys_match(db_join_t *join, const db_value_t *prefix, const db_value_t *right)
+{
+    db_join_key_t *key;
+    for (key = join->keys; key; key = key->next) {
+        if (prefix[key->left].type == DB_NULL || right[key->right].type == DB_NULL ||
+            db_compare_values(prefix + key->left, right + key->right) != 0) return 0;
+    }
+    return 1;
+}
+
+static void fill_merged_keys(db_join_t *join, db_value_t *row)
+{
+    db_join_key_t *key;
+    if (!join->natural && !join->using_columns) return;
+    for (key = join->keys; key; key = key->next) {
+        if (key->merged == DB_NONE) continue;
+        row[key->merged] = row[key->left].type != DB_NULL && join->kind != JOIN_RIGHT ?
+                           row[key->left] : row[join->start + key->right];
+        db_widen(&row[key->merged], key->merged_type);
+    }
+}
+
 /* Drain right-preserving stages left to right. Each unmatched row supplies
  * a complete prefix to the remaining join stages. join_floor prevents
  * backtracking into the synthetic prefix after its suffix is exhausted. */
@@ -137,6 +184,7 @@ static db_status_t unmatched_right(db_stmt_t *s)
                 if (!row) continue;
                 memset(s->joined_row, 0, j->start * sizeof(*row));
                 memcpy(s->joined_row+j->start, row, j->width * sizeof(*row));
+                fill_merged_keys(j, s->joined_row);
                 s->join_floor = s->drain_join+1;
                 s->join_depth = s->join_floor;
                 return DB_ROW;
@@ -181,12 +229,17 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
                 if (status == DB_LIMIT) {
                     drop_join_hash(s->db, join);
                     join->scan_only = 1;
+                    join->stats.hash_fallbacks++;
                     db_clear_error(s->db);
                 } else if (status != DB_OK) return status;
+                else join->stats.hash_builds++;
             }
             row = right_candidate(join, s->joined_row, &slot);
         }
         if (row) {
+            join->stats.candidates++;
+            if ((join->natural || join->using_columns) && !join->hash &&
+                !named_keys_match(join, s->joined_row, row)) continue;
             memcpy(dest, row, join->width * sizeof(*row));
             status = predicate(s, join->predicate, s->joined_row);
             if (status == DB_DONE) continue;
@@ -199,6 +252,7 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
                 }
                 join->right_matches[slot/8] |= (unsigned char)(1U << (slot%8));
             }
+            join->stats.matches++;
             join->matched = 1;
         } else if ((join->kind == JOIN_LEFT || join->kind == JOIN_FULL) && !join->matched && !join->extended) {
             memset(dest, 0, join->width * sizeof(*dest));
@@ -209,6 +263,7 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
             s->join_depth--;
             continue;
         }
+        fill_merged_keys(join, s->joined_row);
         if (s->join_depth == ds_vec_size(&s->joins)) {
             *out = s->joined_row;
             return DB_ROW;
@@ -302,8 +357,12 @@ static unsigned long tuple_hash(const void *key, void *user)
     hash = 0;
     for (i = 0; i < width; i++) {
         if (cells[i].type == DB_TEXT)
-            value = ds_hash_fnv1a32(cells[i].text.data, db_text_key_size(&cells[i]));
-        else value = cells[i].type == DB_NULL ? 0UL : (unsigned long)cells[i].integer;
+            value = ds_hash_fnv1a32(cells[i].u.basic.text.data, db_text_key_size(&cells[i]));
+        else if (db_is_numeric(cells[i].type)) {
+            value = db_numeric_hash(&cells[i]);
+            hash = ds_hash_combine32(hash, ds_hash_combine32(DB_INTEGER,value));
+            continue;
+        } else value = cells[i].type == DB_NULL ? 0UL : (unsigned long)cells[i].u.basic.integer;
         hash = ds_hash_combine32(hash, ds_hash_combine32((unsigned long)cells[i].type, value));
     }
     return hash;
@@ -340,6 +399,24 @@ static db_status_t tuple_map(db_stmt_t *s, ds_swiss_map_t *map, size_t *width, s
     return DB_OK;
 }
 
+/* The offset is relative to the value slot and survives DSA map rehashes. */
+static db_average_t *average_state(const db_aggregate_t *agg, db_value_t *slot)
+{
+    return (db_average_t *)((unsigned char *)slot + agg->average_offset);
+}
+
+static void finish_averages(db_stmt_t *s, db_value_t *state)
+{
+    db_aggregate_t *agg;
+    size_t i;
+    if (!s->has_average) return;
+    for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        if (agg->kind == AGG_AVG)
+            db_average_result(average_state(agg, &state[i]), &state[i]);
+    }
+}
+
 static void init_aggregates(db_stmt_t *s, db_value_t *state)
 {
     size_t i;
@@ -347,6 +424,7 @@ static void init_aggregates(db_stmt_t *s, db_value_t *state)
     for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
         db_value_clear(&state[i]);
+        if (agg->kind == AGG_AVG) memset(average_state(agg, &state[i]), 0, sizeof(db_average_t));
         if (agg->kind == AGG_COUNT) state[i].type = DB_INTEGER;
     }
 }
@@ -365,7 +443,7 @@ static db_status_t aggregate_input(db_stmt_t *s, db_aggregate_t *agg,
     }
     if (agg->argument) return db_eval(s, agg->argument, row, value);
     value->type = DB_INTEGER;
-    value->integer = 1;
+    value->u.basic.integer = 1;
     return DB_OK;
 }
 
@@ -373,20 +451,29 @@ static db_status_t aggregate_step(db_stmt_t *s, db_aggregate_t *agg,
                                    db_value_t *state, db_value_t value,
                                    db_value_t *keys)
 {
-    db_value_t sum;
     db_status_t status;
-    int cmp;
     if (value.type == DB_NULL) return DB_OK;
     if (agg->distinct) {
+        if (s->sort_memory) return db_distinct_add(s, agg, &value);
         keys[ds_vec_size(&s->groups)] = value;
         status = admit(s, agg->seen, keys);
         if (status == DB_DONE) return DB_OK;
         if (status != DB_ROW) return status;
     }
+    return db_fold_value(s, agg, state, value);
+}
+
+db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, db_value_t value)
+{
+    db_value_t sum;
+    db_status_t status;
+    int cmp;
+    if (agg->kind == AGG_AVG)
+        return db_average_add(s->db, average_state(agg, state), &value, agg->distinct);
     if (agg->kind == AGG_COUNT) {
-        if (state->integer == DB_INTEGER_MAX)
+        if (state->u.basic.integer == DB_INTEGER_MAX)
             return db_fail(s->db, DB_RANGE, 0, "COUNT exceeds INTEGER range");
-        state->integer++;
+        state->u.basic.integer++;
     } else if (state->type == DB_NULL) *state = value;
     else if (agg->kind == AGG_SUM) {
         status = db_apply(s->db, OP_ADD, state, &value, 0, &sum);
@@ -417,9 +504,10 @@ static db_status_t accumulate(db_stmt_t *s, db_value_t *state, const db_value_t 
     return DB_OK;
 }
 
-static db_status_t finish_group(db_stmt_t *s, const db_value_t *row, const db_value_t *state)
+static db_status_t finish_group(db_stmt_t *s, const db_value_t *row, db_value_t *state)
 {
     db_status_t status;
+    finish_averages(s, state);
     s->aggregate_values = state;
     status = predicate(s, s->having_predicate, row);
     if (status == DB_ROW) status = append_result(s, row);
@@ -433,14 +521,17 @@ static db_status_t global_group(db_stmt_t *s)
     const db_value_t *row;
     db_value_t *state, key;
     db_status_t status;
-    state = (db_value_t *)db_calloc(s->db, ds_vec_size(&s->aggregates), sizeof(*state));
+    state = (db_value_t *)db_calloc(s->db, 1, s->aggregate_state_bytes);
     if (!state) return db_alloc_error(s->db);
     init_aggregates(s, state);
     while ((status = source_next(s, &row)) == DB_ROW) {
         status = accumulate(s, state, row, &key);
         if (status != DB_OK) break;
     }
-    if (status == DB_DONE) status = finish_group(s, NULL, state);
+    if (status == DB_DONE) {
+        status = db_distinct_finish(s, state);
+        if (status == DB_OK) status = finish_group(s, NULL, state);
+    }
     db_free(s->db, state);
     return status;
 }
@@ -448,7 +539,7 @@ static db_status_t global_group(db_stmt_t *s)
 static db_status_t hash_groups(db_stmt_t *s)
 {
     ds_swiss_map_t map;
-    size_t i, n, cursor, aggregate_count;
+    size_t i, n, cursor;
     const db_value_t *row;
     db_group_key_t *groups;
     db_value_t cells[DB_MAX_COLUMNS + 1], *state;
@@ -457,8 +548,7 @@ static db_status_t hash_groups(db_stmt_t *s)
     db_status_t status;
     n = ds_vec_size(&s->groups);
     groups = (db_group_key_t *)ds_vec_data(&s->groups);
-    aggregate_count = ds_vec_size(&s->aggregates);
-    status = tuple_map(s, &map, &n, (aggregate_count ? aggregate_count : 1) * sizeof(*state));
+    status = tuple_map(s, &map, &n, s->aggregate_state_bytes);
     if (status != DB_OK) return status;
     while ((status = source_next(s, &row)) == DB_ROW) {
         for (i = 0; i < n; i++) {
@@ -487,41 +577,93 @@ static db_status_t hash_groups(db_stmt_t *s)
     return status;
 }
 
-/* External grouping sorts evaluated group keys and aggregate inputs.
- * A source ordinal breaks ties, preserving checked SUM's scan order.
- * The private sorter borrows text from immutable source rows/parameters,
- * never from another spill cursor. Its runs cannot outlive this call. */
-static db_status_t sort_groups(db_stmt_t *s)
-{
+/* The sorter borrows immutable source text under the parent read guard.
+ * pending points at one lookahead record until the next group is consumed. */
+typedef struct db_group_cursor {
     db_stmt_t sort;
+    db_value_t *state, *keys;
+    const db_value_t *pending;
+} db_group_cursor_t;
+
+static db_status_t open_aggregate_sets(db_stmt_t *s)
+{
+    size_t i;
+    db_aggregate_t *agg;
+    db_status_t status;
+    if (s->sort_memory) return DB_OK;
+    s->aggregate_key_width = ds_vec_size(&s->groups) + 1;
+    for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        if (!agg->distinct) continue;
+        agg->seen = (ds_swiss_map_t *)db_calloc(s->db, 1, sizeof(*agg->seen));
+        if (!agg->seen) return db_alloc_error(s->db);
+        status = tuple_map(s, agg->seen, &s->aggregate_key_width, 0);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
+void db_close_groups(db_stmt_t *s)
+{
+    size_t i;
+    db_group_cursor_t *g;
+    db_aggregate_t *agg;
+    s->aggregate_values = NULL;
+    for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        db_distinct_close(s, agg);
+        if (agg->seen) {
+            ds_swiss_map_destroy(agg->seen);
+            db_free(s->db, agg->seen);
+            agg->seen = NULL;
+        }
+    }
+    g = s->group_cursor;
+    if (!g) return;
+    db_sort_close(&g->sort);
+    ds_vec_destroy(&g->sort.results);
+    ds_vec_destroy(&g->sort.order);
+    db_free(s->db, g->sort.candidate);
+    db_free(s->db, g->state);
+    db_free(s->db, g->keys);
+    db_free(s->db, g);
+    s->group_cursor = NULL;
+}
+
+static db_status_t open_sorted_groups(db_stmt_t *s)
+{
+    db_group_cursor_t *g;
+    db_stmt_t *sort;
     db_order_t order;
     db_group_key_t *group;
     db_aggregate_t *agg;
-    db_value_t *cells, *state, *record;
-    db_value_t keys[DB_MAX_COLUMNS + 1];
+    db_value_t *cells;
     const db_value_t *row;
-    size_t n, a, i, pos, ordinal;
-    int active;
+    size_t n, a, i, ordinal;
     db_status_t status;
-    memset(&sort, 0, sizeof(sort));
+    g = (db_group_cursor_t *)db_calloc(s->db, 1, sizeof(*g));
+    if (!g) return db_alloc_error(s->db);
+    s->group_cursor = g;
+    sort = &g->sort;
     n = ds_vec_size(&s->groups);
     a = ds_vec_size(&s->aggregates);
-    sort.db = s->db;
-    sort.sort_memory = s->sort_memory;
-    sort.temp_directory = s->temp_directory;
-    sort.borrowed_sort = 1;
-    sort.result_width = n + a + 1;
-    ds_vec_init(&sort.results, sort.result_width * sizeof(*cells), &s->db->context);
-    ds_vec_init(&sort.order, sizeof(order), &s->db->context);
-    cells = (db_value_t *)db_calloc(s->db, sort.result_width, sizeof(*cells));
-    state = (db_value_t *)db_calloc(s->db, a ? a : 1, sizeof(*state));
-    sort.candidate = cells;
-    status = cells && state ? DB_OK : db_alloc_error(s->db);
+    sort->db = s->db;
+    sort->sort_memory = s->sort_memory;
+    sort->temp_directory = s->temp_directory;
+    sort->borrowed_sort = 1;
+    sort->result_width = n + a + 1;
+    ds_vec_init(&sort->results, sort->result_width * sizeof(*cells), &s->db->context);
+    ds_vec_init(&sort->order, sizeof(order), &s->db->context);
+    cells = (db_value_t *)db_calloc(s->db, sort->result_width, sizeof(*cells));
+    g->state = (db_value_t *)db_calloc(s->db, 1, s->aggregate_state_bytes);
+    g->keys = (db_value_t *)db_calloc(s->db, n + 1, sizeof(*g->keys));
+    sort->candidate = cells;
+    status = cells && g->state && g->keys ? DB_OK : db_alloc_error(s->db);
     memset(&order, 0, sizeof(order));
     order.nulls_first = 1;
     for (i = 0; status == DB_OK && i <= n; i++) {
         order.slot = i == n ? n + a : i;
-        if (ds_vec_push(&sort.order, &order) != DS_OK) status = db_alloc_error(s->db);
+        if (ds_vec_push(&sort->order, &order) != DS_OK) status = db_alloc_error(s->db);
     }
     ordinal = 0;
     while (status == DB_OK && (status = source_next(s, &row)) == DB_ROW) {
@@ -540,78 +682,67 @@ static db_status_t sort_groups(db_stmt_t *s)
             break;
         }
         cells[n+a].type = DB_INTEGER;
-        cells[n+a].integer = (long)ordinal++;
-        status = db_sort_append(&sort, cells);
+        cells[n+a].u.basic.integer = (long)ordinal++;
+        status = db_sort_append(sort, cells);
     }
     if (status == DB_DONE) {
         db_drop_join_hashes(s);
-        status = db_sort_finish(&sort);
+        status = db_sort_finish(sort);
     }
-    active = 0;
-    pos = 0;
-    while (status == DB_OK) {
-        if (sort.spill) {
-            status = db_sort_read(&sort);
-            if (status != DB_ROW) break;
-            record = cells;
-        } else {
-            if (pos == ds_vec_size(&sort.results)) { status = DB_DONE; break; }
-            record = (db_value_t *)ds_vec_at(&sort.results, pos++);
+    s->group_sort_stats = sort->sort_stats;
+    return status;
+}
+
+/* Return a completed group that passed HAVING. The next call reuses state. */
+static db_status_t next_sorted_group(db_stmt_t *s)
+{
+    db_group_cursor_t *g;
+    db_aggregate_t *agg;
+    size_t a, n, i;
+    db_status_t status;
+    g = s->group_cursor;
+    n = ds_vec_size(&s->groups);
+    a = ds_vec_size(&s->aggregates);
+    for (;;) {
+        if (!g->pending) {
+            status = db_sort_next_record(&g->sort, &g->pending);
+            if (status != DB_ROW) return status;
         }
-        status = DB_OK;
-        if (!active || tuple_compare(keys, record, n)) {
-            if (active) status = finish_group(s, keys, state);
-            if (status != DB_OK) break;
-            memcpy(keys, record, n * sizeof(*keys));
-            init_aggregates(s, state);
+        memcpy(g->keys, g->pending, n * sizeof(*g->keys));
+        init_aggregates(s, g->state);
+        do {
             for (i = 0; i < a; i++) {
                 agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
-                if (agg->seen) ds_swiss_map_clear(agg->seen);
+                status = aggregate_step(s, agg, &g->state[i], g->pending[n+i], g->keys);
+                if (status != DB_OK) return status;
             }
-            active = 1;
-        }
-        for (i = 0; i < a && status == DB_OK; i++) {
-            agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
-            status = aggregate_step(s, agg, &state[i], record[n+i], keys);
-        }
+            status = db_sort_next_record(&g->sort, &g->pending);
+            if (status != DB_ROW && status != DB_DONE) return status;
+        } while (g->pending && !tuple_compare(g->keys, g->pending, n));
+        status = db_distinct_finish(s, g->state);
+        if (status != DB_OK) return status;
+        finish_averages(s, g->state);
+        s->aggregate_values = g->state;
+        status = predicate(s, s->having_predicate, g->keys);
+        if (status != DB_DONE) return status;
     }
-    if (status == DB_DONE) status = active ? finish_group(s, keys, state) : DB_OK;
-    s->group_sort_stats = sort.sort_stats;
-    db_sort_close(&sort);
-    ds_vec_destroy(&sort.results);
-    ds_vec_destroy(&sort.order);
-    db_free(s->db, cells);
-    db_free(s->db, state);
-    return status;
 }
 
 static db_status_t aggregate_query(db_stmt_t *s)
 {
-    db_aggregate_t *agg;
-    size_t i, width;
     db_status_t status;
-    /* Each DISTINCT aggregate tracks (group keys..., argument) during this scan. */
-    width = ds_vec_size(&s->groups) + 1;
-    status = DB_OK;
-    for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
-        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
-        if (!agg->distinct) continue;
-        agg->seen = (ds_swiss_map_t *)db_calloc(s->db, 1, sizeof(*agg->seen));
-        if (!agg->seen) { status = db_alloc_error(s->db); break; }
-        status = tuple_map(s, agg->seen, &width, 0);
-        if (status != DB_OK) break;
-    }
-    if (status == DB_OK)
-        status = ds_vec_size(&s->groups) ?
-            (s->sort_memory ? sort_groups(s) : hash_groups(s)) : global_group(s);
-    for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
-        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
-        if (agg->seen) {
-            ds_swiss_map_destroy(agg->seen);
-            db_free(s->db, agg->seen);
-            agg->seen = NULL;
+    status = open_aggregate_sets(s);
+    if (status == DB_OK) {
+        if (!ds_vec_size(&s->groups)) status = global_group(s);
+        else if (!s->sort_memory) status = hash_groups(s);
+        else {
+            status = open_sorted_groups(s);
+            while (status == DB_OK && (status = next_sorted_group(s)) == DB_ROW)
+                status = append_result(s, s->group_cursor->keys);
+            if (status == DB_DONE) status = DB_OK;
         }
     }
+    db_close_groups(s);
     return status;
 }
 
@@ -689,8 +820,12 @@ static db_status_t materialize(db_stmt_t *s)
 static void store_value(db_vector_t *vector, size_t pos, const db_value_t *value)
 {
     ((unsigned char *)vector->valid)[pos] = value->type != DB_NULL;
-    if (value->type == DB_TEXT) ((db_text_t *)vector->texts)[pos] = value->text;
-    else if (value->type != DB_NULL) ((long *)vector->integers)[pos] = value->integer;
+    if (db_is_wide(value->type)) {
+        db_text_t *text;
+        text = (db_text_t *)&vector->texts[pos];
+        text->size = db_format_number(value,(char *)text->data);
+    } else if (value->type == DB_TEXT) ((db_text_t *)vector->texts)[pos] = value->u.basic.text;
+    else if (value->type != DB_NULL) ((long *)vector->integers)[pos] = value->u.basic.integer;
 }
 
 /* Keep only the ORDER BY values at the FETCH boundary. Spilled TEXT
@@ -708,11 +843,39 @@ static db_status_t remember_tie(db_stmt_t *s, const db_value_t *row)
         if (cell->type != DB_NULL) continue;
         *cell = row[key->slot];
         if (cell->type == DB_TEXT) {
-            cell->text.data = db_copy(s->db, cell->text.data, cell->text.size);
-            if (!cell->text.data) return db_alloc_error(s->db);
+            cell->u.basic.text.data = db_copy(s->db, cell->u.basic.text.data, cell->u.basic.text.size);
+            if (!cell->u.basic.text.data) return db_alloc_error(s->db);
         }
     }
     return DB_OK;
+}
+
+/* With no output sort or DISTINCT, publish each group directly to the
+ * caller. OFFSET counts groups that pass HAVING, including across batches. */
+static db_status_t fetch_groups(db_stmt_t *s)
+{
+    db_status_t status;
+    db_value_t value;
+    size_t i;
+    if (!s->group_cursor) {
+        status = open_aggregate_sets(s);
+        if (status == DB_OK) status = open_sorted_groups(s);
+        if (status != DB_OK) return status;
+    }
+    while (s->emitted < s->limit && s->batch.row_count < s->db->config.batch_rows) {
+        status = next_sorted_group(s);
+        if (status == DB_DONE) break;
+        if (status != DB_ROW) return status;
+        if (s->matched++ < s->offset) continue;
+        for (i = 0; i < s->batch.column_count; i++) {
+            status = project(s, i, s->group_cursor->keys, &value);
+            if (status != DB_OK) return status;
+            store_value(&s->vectors[i], s->batch.row_count, &value);
+        }
+        s->emitted++;
+        s->batch.row_count++;
+    }
+    return s->batch.row_count ? DB_ROW : DB_DONE;
 }
 
 db_status_t db_fetch_select(db_stmt_t *s)
@@ -723,6 +886,8 @@ db_status_t db_fetch_select(db_stmt_t *s)
     db_status_t status;
     db_sort_release_batch(s);
     if (!s->limit || s->ties_done || (!s->with_ties && s->emitted >= s->limit)) return DB_DONE;
+    if (s->sort_memory && ds_vec_size(&s->groups) && !s->distinct && !ds_vec_size(&s->order))
+        return fetch_groups(s);
     if (!s->candidate && (s->distinct || ds_vec_size(&s->order))) {
         status = setup_output(s);
         if (status != DB_OK) return status;

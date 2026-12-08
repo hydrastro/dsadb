@@ -87,7 +87,7 @@ db_status_t db_checkpoint(db_t *db)
 static void pack_slots(db_table_t *table)
 {
     size_t read, write;
-    unsigned long key;
+    db_key_t key;
     db_value_t **rows;
     if (!table->holes) return;
     rows = (db_value_t **)ds_vec_data(&table->rows);
@@ -97,7 +97,7 @@ static void pack_slots(db_table_t *table)
         if (write != read) {
             rows[write] = rows[read];
             if (table->primary != DB_NONE) {
-                key = (unsigned long)rows[read][table->primary].integer;
+                db_primary_key(&rows[read][table->primary], &key);
                 *(size_t *)ds_rh_map_get(&table->index, &key) = write;
             }
         }

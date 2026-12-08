@@ -1,0 +1,38 @@
+"""Check the SQL arithmetic results against independent, exact Python types."""
+from decimal import Decimal, ROUND_HALF_UP, getcontext
+import random
+import subprocess
+import sys
+
+getcontext().prec = 160
+rng = random.Random(120)
+cases = []
+
+def check(expression, value):
+    if isinstance(value, Decimal):
+        value = format(value if value else abs(value), "f")
+    cases.append((expression, str(value)))
+
+for _ in range(120):
+    a = rng.randrange(-(2**63), 2**63)
+    b = rng.randrange(1, 2**31) * rng.choice((-1, 1))
+    q = (abs(a) // abs(b)) * (-1 if (a < 0) != (b < 0) else 1)
+    for op, value in (("/", q), ("%", a-q*b), ("+", a+b), ("-", a-b)):
+        if -(2**63) <= value < 2**63:
+            check(f"CAST({a} AS BIGINT) {op} ({b})", value)
+    x = Decimal(rng.randrange(-10**18, 10**18)).scaleb(-rng.randrange(1, 12))
+    y = Decimal(rng.randrange(1, 10**16) * rng.choice((-1, 1))).scaleb(-rng.randrange(1, 12))
+    digits = max(6, -x.as_tuple().exponent, -y.as_tuple().exponent)
+    for op, value in (("+", x+y), ("-", x-y), ("*", x*y), ("%", x%y),
+                      ("/", (x/y).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP))):
+        check(f"({x:f}) {op} ({y:f})", value)
+    check(f"CAST({x:f} AS DECIMAL(38,2))", x.quantize(Decimal(".01"), rounding=ROUND_HALF_UP))
+
+query = "".join(f"SELECT {expr} AS v;\n" for expr, _ in cases)
+run = subprocess.run([sys.argv[1]], input=query, capture_output=True, text=True)
+assert run.returncode == 0, run.stderr
+lines = run.stdout.splitlines()
+assert len(lines) == 2*len(cases)
+for i, (expr, expected) in enumerate(cases):
+    assert lines[2*i:2*i+2] == ["v", expected], (expr, expected, lines[2*i+1])
+print(f"Exact numeric oracle cases passed: {len(cases)}")

@@ -101,3 +101,23 @@ little-endian bytes in signed two's-complement representation. The flag can
 be combined with nullability and primary-key flags. Snapshot and WAL replay
 use the same schema and value codecs. Older readers reject these new column
 flags. Tables using earlier declarations keep their original byte layout.
+
+
+### Exact numeric types (0.12.0)
+
+Type 4 is BIGINT. A present cell contains eight little-endian bytes in
+signed two's-complement representation. Type 5 is DECIMAL. The column
+flags are followed by one precision byte and one scale byte. A present
+cell contains one sign byte (zero or one) and ceil(precision/2) unsigned
+base-100 coefficient bytes, least significant pair first. Zero has sign
+zero. WAL records use the same encoding. Older readers reject new types.
+
+
+### Column defaults (0.14.0)
+
+Column flag 32 indicates an explicit literal default, including DEFAULT
+NULL. After all column definitions, each flagged column contributes one
+ordinary typed cell in declaration order. The table's row count follows
+these defaults. Unflagged schemas retain the prior layout. Reading the
+default extension requires 0.14.0. Snapshot, WAL schema and compaction
+records all use this encoding.
