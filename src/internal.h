@@ -91,7 +91,7 @@ typedef enum db_op {
     /* Variable-arity expressions store their operand count in index. */
     OP_ABS, OP_SIGN, OP_MOD, OP_OCTETS, OP_CHARS, OP_TRIM, OP_LTRIM, OP_RTRIM,
     OP_NULLIF, OP_GREATEST, OP_LEAST, OP_COALESCE, OP_CASE, OP_SIMPLE_CASE,
-    OP_IN, OP_BETWEEN, OP_BETWEEN_SYMMETRIC, OP_LIKE, OP_SUBSTRING, OP_POSITION, OP_CAST, OP_ROUND, OP_TRUNC, OP_FLOOR, OP_CEIL,
+    OP_ANY_VALUES, OP_ALL_VALUES, OP_IN, OP_BETWEEN, OP_BETWEEN_SYMMETRIC, OP_LIKE, OP_SUBSTRING, OP_POSITION, OP_CAST, OP_ROUND, OP_TRUNC, OP_FLOOR, OP_CEIL,
     OP_LEFT, OP_RIGHT, OP_STARTS_WITH, OP_ENDS_WITH, OP_BITS,
     OP_BITAND, OP_BITOR, OP_BITXOR, OP_BITNOT, OP_BIT_COUNT,
     OP_YEAR, OP_MONTH, OP_DAY, OP_QUARTER, OP_DOY, OP_ISODOW, OP_WEEK, OP_ISOYEAR,
@@ -105,7 +105,7 @@ typedef enum db_time_unit {
 } db_time_unit_t;
 
 typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_EVERY, AGG_BOOL_OR, AGG_AVG,
-    AGG_BIT_AND, AGG_BIT_OR, AGG_BIT_XOR } db_aggregate_kind_t;
+    AGG_BIT_AND, AGG_BIT_OR, AGG_BIT_XOR, AGG_COUNT_IF } db_aggregate_kind_t;
 typedef enum db_join_kind { JOIN_NONE, JOIN_INNER, JOIN_LEFT, JOIN_CROSS, JOIN_RIGHT, JOIN_FULL } db_join_kind_t;
 
 typedef struct db_expr {
@@ -289,6 +289,7 @@ struct db_stmt {
     db_kind_t kind;
     db_state_t state;
     int uses_clock;
+    int binding_types_valid;
     db_temporal_t clock_value;
     db_chunk_t *chunks;
     ds_vec_t columns;              /* db_column_t, CREATE only */

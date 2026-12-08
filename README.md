@@ -1,4 +1,4 @@
-# DSA DB 0.16.0
+# DSA DB 0.17.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
 

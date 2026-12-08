@@ -8,14 +8,16 @@ from xml.sax.saxutils import escape
 if len(sys.argv) < 3:
     raise SystemExit("usage: python3 bench/plot.py output.svg results.jsonl [...]")
 
+metric = "p95_us" if "--p95" in sys.argv else "p50_us"
+if "--p95" in sys.argv: sys.argv.remove("--p95")
 groups = {}
 for filename in sys.argv[2:]:
     for line in Path(filename).read_text().splitlines():
         if line.strip():
             row = json.loads(line)
-            groups.setdefault((row["workload"], row["engine"]), []).append(row["p50_us"])
+            groups.setdefault((row["workload"], row["engine"]), []).append(row[metric])
 
-workloads = ["point", "scan", "topn"]
+workloads = list(dict.fromkeys(workload for workload, _ in groups))
 engines = sorted({engine for _, engine in groups})
 colors = ["#2563eb", "#e05a35", "#27846a", "#8b5cf6"]
 width = 900
@@ -25,7 +27,7 @@ parts = [
     f'viewBox="0 0 {width} {height}">',
     '<rect width="100%" height="100%" fill="white"/>',
     '<text x="24" y="34" font-family="sans-serif" font-size="20">'
-    'Median p50 query latency across repeats (µs, logarithmic scale)</text>',
+    f'Median {metric[:3]} query latency across repeats (µs, logarithmic scale)</text>',
 ]
 import math
 maximum = max(statistics.median(values) for values in groups.values())
@@ -47,8 +49,8 @@ for index, workload in enumerate(workloads):
         color = colors[position % len(colors)]
         parts.append(
             f'<rect x="150" y="{y}" width="{bar:.1f}" height="13" fill="{color}"/>'
-            f'<text x="155" y="{y + 11}" font-family="sans-serif" font-size="11" '
-            f'fill="white">{escape(engine)}</text>'
+            f'<text x="75" y="{y + 11}" font-family="sans-serif" font-size="11" '
+            f'fill="black">{escape(engine)}</text>'
             f'<text x="{160 + bar:.1f}" y="{y + 11}" font-family="sans-serif" '
             f'font-size="12">{latency:.1f} µs</text>'
         )

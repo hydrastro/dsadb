@@ -364,6 +364,12 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
     static const struct { const char *name; db_op_t op; size_t lo, hi; } funcs[] = {
         { "make_date", OP_MAKE_DATE, 3, 3 }, { "make_time", OP_MAKE_TIME, 3, 4 },
         { "make_timestamp", OP_MAKE_TIMESTAMP, 2, 2 }, { "date_trunc", OP_DATE_TRUNC, 2, 2 },
+        { "year", OP_YEAR, 1, 1 }, { "month", OP_MONTH, 1, 1 }, { "day", OP_DAY, 1, 1 },
+        { "quarter", OP_QUARTER, 1, 1 }, { "dayofyear", OP_DOY, 1, 1 },
+        { "hour", OP_HOUR, 1, 1 }, { "minute", OP_MINUTE, 1, 1 }, { "second", OP_SECOND, 1, 1 },
+        { "if", OP_CASE, 3, 3 }, { "iif", OP_CASE, 3, 3 },
+        { "ifnull", OP_COALESCE, 2, 2 }, { "nvl", OP_COALESCE, 2, 2 },
+        { "length", OP_CHARS, 1, 1 }, { "substr", OP_SUBSTRING, 2, 3 },
         { "bitand", OP_BITAND, 2, 2 }, { "bitor", OP_BITOR, 2, 2 },
         { "bitxor", OP_BITXOR, 2, 2 }, { "bitnot", OP_BITNOT, 1, 1 },
         { "bit_count", OP_BIT_COUNT, 1, 1 },
@@ -633,6 +639,7 @@ static db_expr_t *prefix(parser_t *p)
             if (scalar_call(p, expr)) return expr;
             expr->op = OP_AGG;
             if (strcmp(expr->name, "count") == 0) expr->aggregate = AGG_COUNT;
+            else if (!strcmp(expr->name,"count_if")) expr->aggregate = AGG_COUNT_IF;
             else if (!strcmp(expr->name, "avg")) expr->aggregate = AGG_AVG;
             else if (strcmp(expr->name, "sum") == 0) expr->aggregate = AGG_SUM;
             else if (strcmp(expr->name, "min") == 0) expr->aggregate = AGG_MIN;
@@ -720,6 +727,33 @@ static db_expr_t *expression(parser_t *p, int minimum)
         offset = p->start;
         advance(p);
         right = NULL;
+        if (op >= OP_EQ && op <= OP_GE && (keyword(p,"any") || keyword(p,"some") || keyword(p,"all"))) {
+            int all;
+            all = keyword(p,"all");
+            look = *p;
+            advance(&look);
+            if (look.token == TK_LPAREN) {
+                advance(&look);
+                if (take_keyword(&look,"values")) {
+                    *p = look;
+                    parent = node(p,all ? OP_ALL_VALUES : OP_ANY_VALUES,offset);
+                    if (!parent) break;
+                    parent->value.u.basic.integer = op;
+                    tail = NULL;
+                    add_arg(parent,&tail,left);
+                    do {
+                        expect(p,TK_LPAREN);
+                        add_arg(parent,&tail,expression(p,0));
+                        expect(p,TK_RPAREN);
+                        if (p->status != DB_OK || p->token != TK_COMMA) break;
+                        advance(p);
+                    } while (p->status == DB_OK);
+                    expect(p,TK_RPAREN);
+                    left = parent;
+                    continue;
+                }
+            }
+        }
         if (op == OP_IN || op == OP_BETWEEN || op == OP_LIKE) {
             if (op == OP_BETWEEN) {
                 if (take_keyword(p,"symmetric")) op = OP_BETWEEN_SYMMETRIC;

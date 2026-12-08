@@ -35,7 +35,7 @@
 
           dsadb = pkgs.stdenv.mkDerivation {
             pname = "dsadb";
-            version = "0.16.0";
+            version = "0.17.0";
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter = path: type:
@@ -63,6 +63,41 @@
               platforms = systems;
               mainProgram = "dsadb";
             };
+          };
+          benchmark = pkgs.stdenv.mkDerivation {
+            pname = "dsadb-embedded-benchmark";
+            version = dsadb.version;
+            src = ./.;
+            buildInputs = [ dsadb dsa pkgs.sqlite ];
+            buildPhase = ''
+              $CC -O2 bench/embedded.c -ldsadb -o dsadb-bench
+              $CC -O2 -DUSE_SQLITE bench/embedded.c -lsqlite3 -o sqlite-bench
+            '';
+            installPhase = ''
+              mkdir -p $out/bin
+              cp dsadb-bench sqlite-bench $out/bin
+              cat > $out/bin/run-bench <<EOF
+              #!${pkgs.runtimeShell}
+              set -eu
+              $out/bin/dsadb-bench > dsadb-native.jsonl
+              $out/bin/sqlite-bench > sqlite-native.jsonl
+              ${pkgs.python3}/bin/python ${./bench/plot.py} embedded.svg dsadb-native.jsonl sqlite-native.jsonl
+              ${pkgs.python3}/bin/python ${./bench/plot.py} embedded-p95.svg dsadb-native.jsonl sqlite-native.jsonl --p95
+              EOF
+              chmod +x $out/bin/run-bench
+            '';
+            meta.mainProgram = "run-bench";
+          };
+          benchmark-servers = pkgs.writeShellApplication {
+            name = "benchmark-servers";
+            runtimeInputs = [ pkgs.postgresql pkgs.mariadb pkgs.coreutils
+              (pkgs.python3.withPackages (ps: [ ps.psycopg ps.pymysql ])) ];
+            text = ''
+              export BENCH_SRC=${./bench}
+              export DSADB_LIB=${dsadb}/lib/libdsadb.so
+              export MARIADB_BASE=${pkgs.mariadb}
+              ${builtins.readFile ./bench/servers.sh}
+            '';
           };
           default = dsadb;
         });

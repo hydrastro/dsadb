@@ -280,6 +280,7 @@ static db_status_t bind_value(db_stmt_t *stmt, size_t index, const db_value_t *v
         if (copy.u.basic.text.data == NULL) return db_alloc_error(stmt->db);
     }
     parameter = (db_parameter_t *)ds_vec_at(&stmt->parameters, index - 1);
+    if (!parameter->bound || parameter->value.type != copy.type) stmt->binding_types_valid = 0;
     db_value_release(stmt->db, &parameter->value);
     parameter->value = copy; parameter->bound = 1;
     return DB_OK;
@@ -363,6 +364,7 @@ db_status_t db_clear_bindings(db_stmt_t *stmt)
         status = db_clear_bindings(stmt->insert_source);
         if (status != DB_OK) return status;
     }
+    stmt->binding_types_valid = 0;
     for (i = 0; i < ds_vec_size(&stmt->parameters); i++) {
         parameter = (db_parameter_t *)ds_vec_at(&stmt->parameters, i);
         db_value_release(stmt->db, &parameter->value); parameter->bound = 0;
@@ -881,14 +883,17 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     }
     if (stmt->kind != ST_SELECT && stmt->db->readers != 0)
         return db_fail(stmt->db, DB_BUSY, 0, "active read cursors block writes; reset or finalize them");
-    for (i = 0; i < ds_vec_size(&stmt->programs); i++) {
-        program = *(db_program_t **)ds_vec_at(&stmt->programs, i);
-        status = db_check_program(stmt, program, !stmt->explain_only);
-        if (status != DB_OK) goto failed;
-    }
-    if (stmt->kind == ST_UPDATE || stmt->upsert) {
-        status = db_check_assignments(stmt);
-        if (status != DB_OK) goto failed;
+    if (!stmt->binding_types_valid) {
+        for (i = 0; i < ds_vec_size(&stmt->programs); i++) {
+            program = *(db_program_t **)ds_vec_at(&stmt->programs, i);
+            status = db_check_program(stmt, program, !stmt->explain_only);
+            if (status != DB_OK) goto failed;
+        }
+        if (stmt->kind == ST_UPDATE || stmt->upsert) {
+            status = db_check_assignments(stmt);
+            if (status != DB_OK) goto failed;
+        }
+        stmt->binding_types_valid = 1;
     }
     if (!stmt->explain_only) {
         status = bound_count(stmt, stmt->limit_parameter, &stmt->limit);

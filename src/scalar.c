@@ -150,7 +150,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         if (op == OP_LIKE || op == OP_STARTS_WITH || op == OP_ENDS_WITH) *out = DB_BOOLEAN;
         else if (op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM) *out = DB_TEXT;
         else *out = DB_INTEGER;
-    } else if (op == OP_IN || op == OP_BETWEEN || op == OP_BETWEEN_SYMMETRIC) *out = DB_BOOLEAN;
+    } else if (op == OP_ANY_VALUES || op == OP_ALL_VALUES || op == OP_IN || op == OP_BETWEEN || op == OP_BETWEEN_SYMMETRIC) *out = DB_BOOLEAN;
     else if (op == OP_NULLIF) *out = (int)args[0].u.basic.integer;
     else *out = type;
     return DB_OK;
@@ -302,6 +302,18 @@ db_status_t db_scalar(db_t *db, const db_instruction_t *ins,
     db_value_t lower, upper;
     op = ins->op;
     db_value_clear(out);
+    if (op == OP_ANY_VALUES || op == OP_ALL_VALUES) {
+        int wanted;
+        wanted = op == OP_ANY_VALUES;
+        unknown = 0;
+        for (i=1; i<ins->index; i++) {
+            db_apply(db,(db_op_t)ins->value.u.basic.integer,args,args+i,ins->offset,&lower);
+            if (lower.type == DB_NULL) unknown = 1;
+            else if (lower.u.basic.integer == wanted) { *out = lower; return DB_OK; }
+        }
+        if (!unknown) { out->type = DB_BOOLEAN; out->u.basic.integer = !wanted; }
+        return DB_OK;
+    }
     if (op == OP_IN) {
         unknown = 0;
         for (i = 1; i < ins->index; i++) {

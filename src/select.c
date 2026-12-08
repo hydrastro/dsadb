@@ -448,7 +448,7 @@ static void init_aggregates(db_stmt_t *s, db_value_t *state)
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
         db_value_clear(&state[i]);
         if (agg->kind == AGG_AVG) memset(average_state(agg, &state[i]), 0, sizeof(db_average_t));
-        if (agg->kind == AGG_COUNT) state[i].type = DB_INTEGER;
+        if (agg->kind == AGG_COUNT || agg->kind == AGG_COUNT_IF) state[i].type = DB_INTEGER;
     }
 }
 
@@ -493,7 +493,8 @@ db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, 
     int cmp;
     if (agg->kind == AGG_AVG)
         return db_average_add(s->db, average_state(agg, state), &value, agg->distinct);
-    if (agg->kind == AGG_COUNT) {
+    if (agg->kind == AGG_COUNT || agg->kind == AGG_COUNT_IF) {
+        if (agg->kind == AGG_COUNT_IF && !value.u.basic.integer) return DB_OK;
         if (state->u.basic.integer == DB_INTEGER_MAX)
             return db_fail(s->db, DB_RANGE, 0, "COUNT exceeds INTEGER range");
         state->u.basic.integer++;
@@ -551,6 +552,58 @@ static db_status_t global_group(db_stmt_t *s)
     state = (db_value_t *)db_calloc(s->db, 1, s->aggregate_state_bytes);
     if (!state) return db_alloc_error(s->db);
     init_aggregates(s, state);
+    if (s->table && !s->predicate && !ds_vec_size(&s->joins) && ds_vec_size(&s->aggregates)==1) {
+        db_aggregate_t *agg;
+        size_t count;
+        agg = (db_aggregate_t *)ds_vec_data(&s->aggregates);
+        if (agg->argument && !agg->filter && !agg->distinct &&
+            ds_vec_size(&agg->argument->code) == 1) {
+            db_instruction_t *ins;
+            ins = (db_instruction_t *)ds_vec_data(&agg->argument->code);
+            if (ins->op == OP_COLUMN && ins->result_type == DB_INTEGER &&
+                (agg->kind == AGG_SUM || agg->kind == AGG_MIN || agg->kind == AGG_MAX ||
+                 agg->kind == AGG_COUNT)) {
+                db_row_slot_t *slots;
+                size_t i, n;
+                long total, v;
+                int present;
+                slots = (db_row_slot_t *)ds_vec_data(&s->table->rows);
+                n = ds_vec_size(&s->table->rows);
+                total = 0;
+                present = agg->kind == AGG_COUNT;
+                status = DB_OK;
+                for (i=0; i<n; i++) {
+                    if (!slots[i].row || slots[i].row[ins->index].type == DB_NULL) continue;
+                    v = slots[i].row[ins->index].u.basic.integer;
+                    if (agg->kind == AGG_COUNT || agg->kind == AGG_SUM) {
+                        if (agg->kind == AGG_COUNT) v = 1;
+                        if ((v > 0 && total > DB_INTEGER_MAX-v) ||
+                            (v < 0 && total < DB_INTEGER_MIN-v)) {
+                            status = db_fail(s->db,DB_RANGE,0,"integer aggregate overflow");
+                            break;
+                        }
+                        total += v;
+                    } else if (!present || (agg->kind == AGG_MIN ? v < total : v > total)) total = v;
+                    present = 1;
+                }
+                if (present) { state->type = DB_INTEGER; state->u.basic.integer = total; }
+                if (status == DB_OK) status = finish_group(s,NULL,state);
+                db_free(s->db,state);
+                return status;
+            }
+        }
+        if (agg->kind == AGG_COUNT && !agg->argument && !agg->filter) {
+            count = ds_vec_size(&s->table->rows) - s->table->holes;
+            if (count > DB_INTEGER_MAX) status = db_fail(s->db,DB_RANGE,0,"COUNT exceeds INTEGER range");
+            else {
+                state->type = DB_INTEGER;
+                state->u.basic.integer = (long)count;
+                status = finish_group(s,NULL,state);
+            }
+            db_free(s->db,state);
+            return status;
+        }
+    }
     while ((status = source_next(s, &row)) == DB_ROW) {
         status = accumulate(s, state, row, &key);
         if (status != DB_OK) break;
@@ -816,12 +869,71 @@ static db_status_t setup_output(db_stmt_t *s)
     return DB_OK;
 }
 
+/* A single sort column can reject rows before copying their projections.
+ * Restrict projection pushdown to plain columns so evaluation errors in
+ * computed expressions retain their original ordering. */
+static size_t top_column(db_stmt_t *s)
+{
+    size_t i;
+    db_order_t *order;
+    db_program_t *program;
+    db_instruction_t *ins;
+    db_projection_t *projections;
+    if (!s->keep || !s->table || s->distinct || s->predicate || s->with_ties ||
+        ds_vec_size(&s->joins) || ds_vec_size(&s->order) != 1) return DB_NONE;
+    projections = (db_projection_t *)ds_vec_data(&s->projections);
+    for (i=0; i<ds_vec_size(&s->projections); i++) {
+        program = projections[i].program;
+        ins = (db_instruction_t *)ds_vec_data(&program->code);
+        if (ds_vec_size(&program->code) != 1 || ins->op != OP_COLUMN) return DB_NONE;
+    }
+    order = (db_order_t *)ds_vec_data(&s->order);
+    program = order->program ? order->program : projections[order->slot].program;
+    ins = (db_instruction_t *)ds_vec_data(&program->code);
+    return ds_vec_size(&program->code)==1 && ins->op==OP_COLUMN ? ins->index : DB_NONE;
+}
+
+static db_status_t scan_top_column(db_stmt_t *s, size_t col)
+{
+    db_order_t *order;
+    db_row_slot_t *slots;
+    const db_value_t *limit, *v, *row;
+    size_t i,n;
+    int cmp;
+    db_status_t status;
+    slots = (db_row_slot_t *)ds_vec_data(&s->table->rows);
+    n = ds_vec_size(&s->table->rows);
+    order = (db_order_t *)ds_vec_data(&s->order);
+    limit = NULL;
+    for (i=0; i<n; i++) {
+        row = slots[i].row;
+        if (!row) continue;
+        v = row + col;
+        if (limit) {
+            if (v->type==DB_NULL || limit->type==DB_NULL) {
+                cmp = (v->type!=DB_NULL) - (limit->type!=DB_NULL);
+                if (!order->nulls_first) cmp = -cmp;
+            } else {
+                cmp = db_compare_values(v,limit);
+                if (order->descending) cmp = -cmp;
+            }
+            if (cmp >= 0) { s->sort_stats.input_rows++; continue; }
+        }
+        status = append_result(s,row);
+        if (status != DB_OK) return status;
+        if (ds_min_max_heap_size(&s->best)==s->keep)
+            limit = (const db_value_t *)ds_min_max_heap_peek_max(&s->best) + order->slot;
+    }
+    return DB_OK;
+}
+
 static db_status_t materialize(db_stmt_t *s)
 {
     const db_value_t *row;
     db_status_t status;
-    size_t skipped;
+    size_t skipped, col;
     if (s->grouped) status = aggregate_query(s);
+    else if ((col = top_column(s)) != DB_NONE) status = scan_top_column(s,col);
     else {
         while ((status = source_next(s, &row)) == DB_ROW) {
             status = append_result(s, row);

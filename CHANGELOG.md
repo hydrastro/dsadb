@@ -1,4 +1,16 @@
-# Unreleased
+# 0.17.0 — aggregate scans and prepared queries
+
+- Read unrestricted COUNT(*) from the table's slot and deletion counts. Use
+  a single pass for standalone SUM, MIN, MAX and COUNT on INTEGER columns.
+- Reuse bound expression types across executions until parameter types change.
+  Skip expression interpretation for single leaves. Reject losing top-N rows
+  before projection for a single sort column and plain column projections.
+- Add COUNT_IF(boolean), IF/IIF, IFNULL/NVL, LENGTH, SUBSTR and calendar field
+  functions YEAR, QUARTER, MONTH, DAY, DAYOFYEAR, HOUR, MINUTE and SECOND.
+- Compare against one-column VALUES lists using ANY, SOME or ALL and the six
+  ordinary comparison operators, for example `v >= ALL (VALUES (1),(2))`.
+- Ship native embedded benchmarks, latency plots and a Nix runner for
+  temporary PostgreSQL and MariaDB servers.
 
 - Choose a bounded DSA heap at execution time for eligible prepared queries
   with parameterized LIMIT or OFFSET. Rebound windows that exceed the run

@@ -74,7 +74,7 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
         x = (db_instruction_t *)ds_vec_at(&outer->code, pos + i);
         y = (db_instruction_t *)ds_vec_at(&part->code, i);
         if (x->op != y->op || x->index != y->index) return 0;
-        if ((x->op == OP_TIMESTAMPADD || x->op == OP_TIMESTAMPDIFF) &&
+        if ((x->op == OP_ANY_VALUES || x->op == OP_ALL_VALUES || x->op == OP_TIMESTAMPADD || x->op == OP_TIMESTAMPDIFF) &&
             x->value.u.basic.integer != y->value.u.basic.integer) return 0;
         if (x->op == OP_CLOCK && x->value.type != y->value.type) return 0;
         if (x->op == OP_CAST && (x->value.type != y->value.type ||
@@ -107,7 +107,7 @@ static db_status_t bind_aggregate(db_stmt_t *s, db_expr_t *expr, size_t depth)
     db_status_t status;
     aggregate.average_offset = 0;
     aggregate.kind = expr->aggregate;
-    aggregate.distinct = expr->distinct && (aggregate.kind == AGG_COUNT || aggregate.kind == AGG_SUM ||
+    aggregate.distinct = expr->distinct && (aggregate.kind == AGG_COUNT_IF || aggregate.kind == AGG_COUNT || aggregate.kind == AGG_SUM ||
                         aggregate.kind == AGG_AVG || aggregate.kind == AGG_BIT_XOR);
     aggregate.seen = NULL;
     aggregate.distinct_run = NULL;

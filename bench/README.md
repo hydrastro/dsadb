@@ -65,3 +65,27 @@ and commit latency separately for one client and increasing concurrency.
 Confirm committed data survives recovery before publishing throughput. Add
 working sets larger than the configured buffer budget once DSADB supports
 live page-backed scans. Keep these results separate from the warm read suite.
+
+## Native and isolated comparisons
+
+Run `nix run .#benchmark` in a fresh output directory (use the absolute
+flake path in place of the dot if running outside the source tree).
+The two C executables link to the flake's DSADB and SQLite. They use 10,000
+in-memory rows and four prepared queries. Each timed interval covers binds,
+execution and consuming the integer results, with ten warmups per repeat.
+Setup and compilation are outside timing. The app writes raw JSONL and p50
+and p95 SVG files to the current directory. Times are per operation. The
+SUM and top-N statements process the full table per operation.
+
+Run `nix run .#benchmark-servers -- --queries 200 --repeat 3` as a normal
+user for the four-engine Python comparison. It starts private Unix-socket
+PostgreSQL and MariaDB instances under a fresh temporary directory. The
+driver saves logs, JSONL and a comparison plot in a new results directory.
+Its Python adapter timings measure a different interface than the C suite.
+
+The checked-in native measurements are from a shared Linux host, running the
+uploaded tree, this revision, and the host SQLite library sequentially. They
+are warm, single-client reads. The Nix applications are supplied for repetition
+on the target machine. The Nix applications were not executed on this host.
+
+Host SQLite 3.53.1. Kernel 6.18.64, x86_64.

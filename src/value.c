@@ -61,6 +61,11 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                     return db_fail(stmt->db, DB_TYPE, ins->offset, "bit aggregate requires INTEGER or BIGINT");
                 if (result != DB_BIGINT) result = DB_INTEGER;
             }
+            if (aggregate->kind == AGG_COUNT_IF) {
+                if (!accepts(result,DB_BOOLEAN))
+                    return db_fail(stmt->db,DB_TYPE,ins->offset,"COUNT_IF requires BOOLEAN");
+                result = DB_INTEGER;
+            }
             if (aggregate->kind == AGG_AVG) result = DB_DECIMAL;
             if (aggregate->kind == AGG_COUNT || (aggregate->kind == AGG_SUM && !db_is_wide(result)))
                 result = DB_INTEGER;
@@ -353,6 +358,14 @@ db_status_t db_eval(db_stmt_t *stmt, const db_program_t *program,
     db_value_t b;
     db_value_t result;
     db_status_t status;
+    if (ds_vec_size(&program->code) == 1) {
+        ins = (db_instruction_t *)ds_vec_data((ds_vec_t *)&program->code);
+        if (ins->op < OP_NEG) {
+            *out = leaf(stmt,ins,row);
+            db_widen(out,ins->result_type);
+            return DB_OK;
+        }
+    }
     if (program->links)
         return eval_branch(stmt, program, row, ds_vec_size(&program->code)-1, 0, out);
     top = 0;
