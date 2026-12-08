@@ -56,7 +56,7 @@ static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
     while (i) {
         i--;
         row = *(db_value_t **)ds_vec_at(&join->table->rows, i);
-        if (!row || row[join->hash_column].type == DB_NULL) continue;
+        if (!row || (!join->nulls_match && row[join->hash_column].type == DB_NULL)) continue;
         head = (size_t *)ds_swiss_map_emplace(&hash->heads, &row[join->hash_column], &inserted);
         if (!head) return db_alloc_error(s->db);
         hash->next[i] = inserted ? 0 : *head;
@@ -71,7 +71,7 @@ static db_value_t *right_candidate(db_join_t *join, const db_value_t *row)
     unsigned long key;
     db_value_t *right;
     if (join->hash) {
-        if (row[join->probe].type == DB_NULL || join->position == DB_NONE) return NULL;
+        if (join->position == DB_NONE) return NULL;
         i = join->position;
         if (!i) {
             hit = (size_t *)ds_swiss_map_get(&join->hash->heads, &row[join->probe]);
@@ -131,7 +131,8 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
         join = (db_join_t *)ds_vec_at(&s->joins, s->join_depth - 1);
         dest = s->joined_row + join->start;
         row = NULL;
-        if (!join->extended && (join->probe == DB_NONE || s->joined_row[join->probe].type != DB_NULL)) {
+        if (!join->extended && (join->probe == DB_NONE || join->nulls_match ||
+                               s->joined_row[join->probe].type != DB_NULL)) {
             if (join->hash_column != DB_NONE && !join->hash && !join->scan_only) {
                 status = build_join_hash(s, join);
                 if (status == DB_LIMIT) {
@@ -183,8 +184,6 @@ static db_status_t project(db_stmt_t *s, size_t i, const db_value_t *row, db_val
     return db_eval(s, p->program, row, out);
 }
 
-static int compare_order(const void *a, const void *b, void *user);
-
 static db_status_t project_list(db_stmt_t *s, const db_value_t *row, db_value_t *values)
 {
     size_t i;
@@ -215,7 +214,7 @@ static db_status_t append_result(db_stmt_t *s, const db_value_t *row)
     if (!values) return db_alloc_error(s->db);
     status = project_list(s, row, values);
     if (status != DB_OK) return status;
-    if (s->distinct) {
+    if (s->distinct && !s->sorted_distinct) {
         status = admit(s, &s->output_set, values);
         if (status != DB_ROW) return status == DB_DONE ? DB_OK : status;
     }
@@ -227,11 +226,15 @@ static db_status_t append_result(db_stmt_t *s, const db_value_t *row)
         }
     }
     if (s->keep) {
+        s->sort_stats.method = DB_SORT_TOP_N;
+        s->sort_stats.input_rows++;
         if (ds_min_max_heap_size(&s->best) == s->keep) {
-            if (compare_order(values, ds_min_max_heap_peek_max(&s->best), s) >= 0) return DB_OK;
+            if (db_compare_order(values, ds_min_max_heap_peek_max(&s->best), s) >= 0) return DB_OK;
             ds_min_max_heap_pop_max(&s->best, NULL);
         }
         if (ds_min_max_heap_push(&s->best, values) != DS_OK) return db_alloc_error(s->db);
+    } else if (s->sorted_distinct || ds_vec_size(&s->order)) {
+        return db_sort_append(s, values);
     } else if (s->candidate && ds_vec_push(&s->results, values) != DS_OK) {
         return db_alloc_error(s->db);
     }
@@ -439,14 +442,12 @@ static db_status_t aggregate_query(db_stmt_t *s)
     return status;
 }
 
-static int compare_order(const void *a, const void *b, void *user)
+static int order_keys(const void *a, const void *b, db_stmt_t *s)
 {
-    db_stmt_t *s;
     db_order_t *order;
     size_t i;
     int cmp;
     const db_value_t *x, *y;
-    s = (db_stmt_t *)user;
     order = (db_order_t *)ds_vec_data(&s->order);
     for (i = 0; i < ds_vec_size(&s->order); i++) {
         x = (const db_value_t *)a + order[i].slot;
@@ -460,14 +461,27 @@ static int compare_order(const void *a, const void *b, void *user)
     return 0;
 }
 
+int db_compare_order(const void *a, const void *b, void *user)
+{
+    db_stmt_t *s;
+    int cmp;
+    s = (db_stmt_t *)user;
+    cmp = order_keys(a, b, s);
+    if (cmp) return cmp;
+    /* Ordering keys form a prefix. A full projected-tuple tie breaker
+     * makes equal DISTINCT results adjacent even for ORDER BY a subset. */
+    return s->sorted_distinct ? tuple_compare((const db_value_t *)a,
+        (const db_value_t *)b, s->result_width) : 0;
+}
+
 static db_status_t setup_output(db_stmt_t *s)
 {
     s->candidate = (db_value_t *)db_alloc(s->db, s->results.elem_size);
     if (!s->candidate) return db_alloc_error(s->db);
     if (s->keep)
-        ds_min_max_heap_init(&s->best, s->results.elem_size, compare_order, s, &s->db->context);
+        ds_min_max_heap_init(&s->best, s->results.elem_size, db_compare_order, s, &s->db->context);
     /* DISTINCT queries have no hidden sort keys, so result_width is the key width. */
-    if (s->distinct) return tuple_map(s, &s->output_set, &s->result_width, 0);
+    if (s->distinct && !s->sorted_distinct) return tuple_map(s, &s->output_set, &s->result_width, 0);
     return DB_OK;
 }
 
@@ -486,11 +500,14 @@ static db_status_t materialize(db_stmt_t *s)
     }
     if (status != DB_OK) return status;
     db_drop_join_hashes(s);
-    if (s->distinct) ds_swiss_map_destroy(&s->output_set);
+    if (s->distinct && !s->sorted_distinct) ds_swiss_map_destroy(&s->output_set);
     if (s->keep) {
         for (skipped = 0; skipped < s->offset && !ds_min_max_heap_is_empty(&s->best); skipped++)
             ds_min_max_heap_pop_min(&s->best, NULL);
-    } else if (ds_vec_size(&s->order)) ds_vec_sort(&s->results, compare_order, s);
+    } else if (s->sorted_distinct || ds_vec_size(&s->order)) {
+        status = db_sort_finish(s);
+        if (status != DB_OK) return status;
+    }
     s->result_position = s->offset;
     s->materialized = 1;
     return DB_OK;
@@ -503,29 +520,62 @@ static void store_value(db_vector_t *vector, size_t pos, const db_value_t *value
     else if (value->type != DB_NULL) ((long *)vector->integers)[pos] = value->integer;
 }
 
+/* Keep only the ORDER BY values at the FETCH boundary. Spilled TEXT
+ * normally lives for one batch, while a peer group may span many batches. */
+static db_status_t remember_tie(db_stmt_t *s, const db_value_t *row)
+{
+    db_order_t *key;
+    db_value_t *cell;
+    size_t i;
+    s->tie_row = (db_value_t *)db_calloc(s->db, s->result_width, sizeof(*cell));
+    if (!s->tie_row) return db_alloc_error(s->db);
+    for (i = 0; i < ds_vec_size(&s->order); i++) {
+        key = (db_order_t *)ds_vec_at(&s->order, i);
+        cell = s->tie_row + key->slot;
+        if (cell->type != DB_NULL) continue;
+        *cell = row[key->slot];
+        if (cell->type == DB_TEXT) {
+            cell->text.data = db_copy(s->db, cell->text.data, cell->text.size);
+            if (!cell->text.data) return db_alloc_error(s->db);
+        }
+    }
+    return DB_OK;
+}
+
 db_status_t db_fetch_select(db_stmt_t *s)
 {
     const db_value_t *row;
     db_value_t value;
     size_t i;
     db_status_t status;
-    if (s->emitted >= s->limit) return DB_DONE;
-    if (!s->candidate && (s->distinct || s->keep)) {
+    db_sort_release_batch(s);
+    if (!s->limit || s->ties_done || (!s->with_ties && s->emitted >= s->limit)) return DB_DONE;
+    if (!s->candidate && (s->distinct || ds_vec_size(&s->order))) {
         status = setup_output(s);
         if (status != DB_OK) return status;
     }
-    if (!s->materialized && (s->grouped || ds_vec_size(&s->order))) {
+    if (!s->materialized && (s->grouped || s->sorted_distinct || ds_vec_size(&s->order))) {
         status = materialize(s);
         if (status != DB_OK) return status;
     }
-    while (s->emitted < s->limit && s->batch.row_count < s->db->config.batch_rows) {
+    while ((s->with_ties || s->emitted < s->limit) && s->batch.row_count < s->db->config.batch_rows) {
         if (s->materialized) {
             if (s->keep) {
                 if (ds_min_max_heap_pop_min(&s->best, s->candidate) == DS_EMPTY) break;
                 row = s->candidate;
+            } else if (s->spill) {
+                status = db_sort_read(s);
+                if (status == DB_DONE) break;
+                if (status != DB_ROW) return status;
+                row = s->candidate;
             } else {
                 if (s->result_position >= ds_vec_size(&s->results)) break;
                 row = (const db_value_t *)ds_vec_at(&s->results, s->result_position++);
+            }
+            if (s->tie_row && order_keys(row, s->tie_row, s)) { s->ties_done = 1; break; }
+            if (s->with_ties && s->emitted == s->limit - 1) {
+                status = remember_tie(s, row);
+                if (status != DB_OK) return status;
             }
             for (i = 0; i < s->batch.column_count; i++)
                 store_value(&s->vectors[i], s->batch.row_count, &row[i]);

@@ -391,23 +391,41 @@ static db_status_t bind_predicate(db_stmt_t *s, db_expr_t *expr, db_program_t **
     return DB_OK;
 }
 
-static void plan_lookup(db_stmt_t *s)
+/* Every conjunct must hold. A lookup can narrow candidates while the
+ * complete predicate still checks residual conditions and LEFT JOIN matches. */
+static void plan_equality(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
 {
     db_expr_t *column, *key;
-    if (s->where && s->where->op == OP_EQ && s->table && s->table->primary != DB_NONE) {
-        column = s->where->left;
-        key = s->where->right;
-        if (key->op == OP_COLUMN) { column = s->where->right; key = s->where->left; }
+    size_t right;
+    if (!expr) return;
+    if (expr->op == OP_AND) {
+        plan_equality(s, join, expr->left);
+        plan_equality(s, join, expr->right);
+        return;
+    }
+    if (expr->op != OP_EQ && expr->op != OP_NOT_DISTINCT) return;
+    column = expr->left; key = expr->right;
+    if (!join) {
+        if (s->lookup || !s->table || s->table->primary == DB_NONE) return;
+        if (key->op == OP_COLUMN) { column = expr->right; key = expr->left; }
         if (column->op == OP_COLUMN && column->index == s->table->primary &&
             (key->op == OP_LITERAL || key->op == OP_PARAM)) s->lookup = key;
+        return;
     }
+    if (column->op != OP_COLUMN || key->op != OP_COLUMN) return;
+    if (column->index < join->start) { column = expr->right; key = expr->left; }
+    if (key->index >= join->start || column->index < join->start) return;
+    right = column->index - join->start;
+    if (join->probe != DB_NONE && right != join->table->primary) return;
+    join->probe = key->index;
+    join->hash_column = right == join->table->primary ? DB_NONE : right;
+    join->nulls_match = expr->op == OP_NOT_DISTINCT;
 }
 
 static db_status_t bind_joins(db_stmt_t *s)
 {
     size_t i, j;
     db_join_t *join, *earlier;
-    db_expr_t *column, *key;
     db_status_t status;
     s->input_width = s->left_width;
     for (i = 0; i < ds_vec_size(&s->joins); i++) {
@@ -425,16 +443,7 @@ static db_status_t bind_joins(db_stmt_t *s)
         s->input_width += join->width;
         status = bind_predicate(s, join->on, &join->predicate, 0, 0);
         if (status != DB_OK) return status;
-        if (!join->on || join->on->op != OP_EQ) continue;
-        column = join->on->left;
-        key = join->on->right;
-        if (column->index < join->start) { column = join->on->right; key = join->on->left; }
-        if (column->op == OP_COLUMN && key->op == OP_COLUMN && key->index < join->start &&
-            column->index >= join->start) {
-            join->probe = key->index;
-            if (column->index - join->start != join->table->primary)
-                join->hash_column = column->index - join->start;
-        }
+        plan_equality(s, join, join->on);
     }
     if (ds_vec_size(&s->joins)) {
         s->joined_row = (db_value_t *)db_arena_alloc(s, s->input_width * sizeof(db_value_t));
@@ -459,8 +468,8 @@ static db_status_t describe_plan(db_stmt_t *s)
     access = s->kind == ST_INSERT ? "INSERT VALUES" :
              s->lookup ? "SEARCH USING INTEGER PRIMARY KEY" : s->table ? "SCAN TABLE" : "CONSTANT ROW";
     group = !s->grouped ? "" : ds_vec_size(&s->groups) ? " | HASH GROUP" : " | AGGREGATE";
-    distinct = s->distinct ? " | HASH DISTINCT" : "";
-    sort = s->keep ? " | TOP-N" : ds_vec_size(&s->order) ? " | SORT" : "";
+    distinct = s->sorted_distinct ? " | SORT DISTINCT" : s->distinct ? " | HASH DISTINCT" : "";
+    sort = s->keep ? " | TOP-N" : ds_vec_size(&s->order) && !s->sorted_distinct ? " | SORT" : "";
     n = strlen(access) + strlen(group) + strlen(distinct) + strlen(sort) + 1;
     for (i = 0; i < ds_vec_size(&s->joins); i++)
         n += strlen(join_description((db_join_t *)ds_vec_at(&s->joins, i)));
@@ -485,7 +494,8 @@ db_status_t db_compile(db_stmt_t *s)
     db_status_t status;
     size_t i;
     if (s->kind >= ST_BEGIN) {
-        s->plan = s->kind == ST_CHECKPOINT ? "CHECKPOINT" : "TRANSACTION CONTROL";
+        s->plan = s->kind == ST_CHECKPOINT ? "CHECKPOINT" :
+                  s->kind == ST_VACUUM ? "VACUUM" : "TRANSACTION CONTROL";
         return DB_OK;
     }
     if (s->kind == ST_CREATE) { s->plan = "CREATE TABLE"; return DB_OK; }
@@ -537,8 +547,19 @@ db_status_t db_compile(db_stmt_t *s)
     }
     if (s->result_width)
         ds_vec_init(&s->results, sizeof(db_value_t) * s->result_width, &s->db->context);
-    if (ds_vec_size(&s->order) && s->limit != DB_NONE &&
-        s->limit > 0 && s->offset <= DB_NONE - s->limit) s->keep = s->limit + s->offset;
-    plan_lookup(s);
+    s->sorted_distinct = s->distinct && s->sort_memory != 0;
+    if (s->result_width && s->limit != DB_NONE && s->limit > 0 &&
+        s->offset <= DB_NONE - s->limit) {
+        size_t window;
+        int fits;
+        window = s->limit + s->offset;
+        fits = !s->sort_memory || window <= s->sort_memory / s->results.elem_size;
+        /* An unordered stream stops as soon as its bounded set is full.
+         * Grouped output must visit every group before applying its window. */
+        if (fits && !s->grouped && !ds_vec_size(&s->order)) s->sorted_distinct = 0;
+        if (fits && !s->sorted_distinct && !s->with_ties && ds_vec_size(&s->order))
+            s->keep = window;
+    }
+    plan_equality(s, NULL, s->where);
     return describe_plan(s);
 }

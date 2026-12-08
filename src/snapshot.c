@@ -387,47 +387,81 @@ db_status_t db_snapshot_decode(db_t *db, ds_page_store_t *store)
 
 /* One SQL commit occupies a page-aligned segment. The caller issues the
  * sole WAL sync only after all of these writes succeed. */
-db_status_t db_delta_write(db_t *db, ds_page_store_t *wal)
+static void write_changes(snapshot_stream_t *s)
 {
-    snapshot_stream_t s;
+    db_t *db;
     db_change_t *entry;
     db_table_t *table;
     size_t i, j;
-    memset(&s, 0, sizeof(s));
-    s.db = db; s.magic = "DSDL"; s.append_store = wal;
-    s.pages_seen = ds_page_store_count(wal);
-    s.write_buffer = (unsigned char *)db_alloc(db, DB_PAGE_BYTES);
-    if (s.write_buffer == NULL) return db_alloc_error(db);
-    write_u32(&s, ds_vec_size(&db->journal));
-    for (i = 0; i < ds_vec_size(&db->journal) && s.status == DB_OK; i++) {
+    db = s->db;
+    write_u32(s, ds_vec_size(&db->journal));
+    for (i = 0; i < ds_vec_size(&db->journal) && s->status == DB_OK; i++) {
         entry = (db_change_t *)ds_vec_at(&db->journal, i);
         table = entry->table;
         if (entry->kind == ST_CREATE) {
-            write_byte(&s, 1);
-            write_table(&s, table, entry->count);
+            write_byte(s, 1);
+            write_table(s, table, entry->count);
         } else if (entry->kind == ST_INSERT) {
-            write_byte(&s, 2);
-            write_name(&s, table->name);
-            write_u32(&s, entry->first);
-            write_u32(&s, entry->count);
-            for (j = 0; j < entry->count && s.status == DB_OK; j++)
-                write_row(&s, *(db_value_t **)ds_vec_at(&entry->items, j),
+            write_byte(s, 2);
+            write_name(s, table->name);
+            write_u32(s, entry->first);
+            write_u32(s, entry->count);
+            for (j = 0; j < entry->count && s->status == DB_OK; j++)
+                write_row(s, *(db_value_t **)ds_vec_at(&entry->items, j),
                           ds_vec_size(&table->columns));
         } else {
             db_edit_t *edit;
-            write_byte(&s, entry->kind == ST_UPDATE ? 3 : 4);
-            write_name(&s, table->name);
-            write_u32(&s, entry->count);
-            for (j = 0; j < entry->count && s.status == DB_OK; j++) {
+            write_byte(s, entry->kind == ST_UPDATE ? 3 : 4);
+            write_name(s, table->name);
+            write_u32(s, entry->count);
+            for (j = 0; j < entry->count && s->status == DB_OK; j++) {
                 edit = (db_edit_t *)ds_vec_at(&entry->items, j);
-                write_u32(&s, edit->position);
-                if (entry->kind == ST_UPDATE) write_row(&s, edit->after, ds_vec_size(&table->columns));
+                write_u32(s, edit->position);
+                if (entry->kind == ST_UPDATE) write_row(s, edit->after, ds_vec_size(&table->columns));
             }
         }
     }
+}
+
+static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact)
+{
+    snapshot_stream_t s;
+    db_table_t *table;
+    size_t cursor;
+    const void *key;
+    void *value;
+    ds_status_t rc;
+    memset(&s, 0, sizeof(s));
+    s.db = db; s.magic = "DSDL"; s.append_store = wal;
+    s.pages_seen = compact ? 0 : ds_page_store_count(wal);
+    s.write_buffer = (unsigned char *)db_alloc(db, DB_PAGE_BYTES);
+    if (s.write_buffer == NULL) return db_alloc_error(db);
+    if (compact) {
+        cursor = 0;
+        if (ds_swiss_map_size(&db->catalog)) write_u32(&s, ds_swiss_map_size(&db->catalog));
+        while (s.status == DB_OK && ds_swiss_map_next(&db->catalog, &cursor, &key, &value)) {
+            table = *(db_table_t **)value;
+            write_byte(&s, 1);
+            write_table(&s, table, ds_vec_size(&table->rows));
+        }
+    } else write_changes(&s);
     if (s.status == DB_OK) finish_page(&s, 1);
     db_free(db, s.write_buffer);
+    if (compact && s.status == DB_OK) {
+        rc = ds_page_store_truncate(wal, s.pages_seen);
+        if (rc != DS_OK) return db_store_error(db, rc);
+    }
     return s.status;
+}
+
+db_status_t db_delta_write(db_t *db, ds_page_store_t *wal)
+{
+    return write_segment(db, wal, 0);
+}
+
+db_status_t db_delta_compact(db_t *db, ds_page_store_t *wal)
+{
+    return write_segment(db, wal, 1);
 }
 
 static void read_insert(snapshot_stream_t *s)

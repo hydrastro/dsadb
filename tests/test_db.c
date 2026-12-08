@@ -1122,7 +1122,8 @@ static void test_relational_allocations(void)
         "SELECT a.id,b.id FROM t a LEFT JOIN t b ON a.s=b.s ORDER BY a.id,b.id LIMIT 7",
         "SELECT DISTINCT COUNT(DISTINCT s),SUM(DISTINCT id) FROM t GROUP BY id ORDER BY 2 LIMIT 5",
         "SELECT id/7 AS k,COUNT(DISTINCT s) FILTER (WHERE id>3) FROM t GROUP BY k "
-        "HAVING SUM(id) FILTER (WHERE id>1)>0 ORDER BY k DESC LIMIT 4"
+        "HAVING SUM(id) FILTER (WHERE id>1)>0 ORDER BY k DESC LIMIT 4",
+        "SELECT DISTINCT id,s FROM t WHERE id<7 ORDER BY s FETCH FIRST ROW WITH TIES"
     };
     db_config_t config;
     fault_allocator_t fault;
@@ -1144,6 +1145,10 @@ static void test_relational_allocations(void)
     }
     failures = 0;
     for (i = 0; i < sizeof(sql)/sizeof(sql[0]); i++) {
+        if (i + 1 == sizeof(sql)/sizeof(sql[0])) {
+            db_set_sort_memory(db, 1);
+            CHECK(db_set_temp_directory(db, ".") == DB_OK);
+        }
         for (nth = 1; nth < 300; nth++) {
             before = fault.bytes;
             fault.calls = 0; fault.fail_at = nth;
@@ -1187,7 +1192,21 @@ static void test_bounded_ordering(void)
         sprintf(sql, "INSERT INTO t VALUES (%lu)", (unsigned long)i);
         execute(db, sql);
     }
+    db_set_sort_memory(db, 0);
     expect_error(db, "SELECT a.id,b.id FROM t a CROSS JOIN t b ORDER BY a.id DESC,b.id", DB_LIMIT);
+    db_set_sort_memory(db, 2048);
+    s = prepare(db, "SELECT a.id,b.id FROM t a CROSS JOIN t b ORDER BY a.id DESC,b.id");
+    CHECK(db_execute(s) == DB_OK);
+    for (i = 0; i < 10000; ) {
+        size_t j;
+        CHECK(db_next(s, &batch) == DB_ROW && batch->row_count > 0);
+        for (j = 0; j < batch->row_count; j++, i++) {
+            CHECK(batch->columns[0].integers[j] == (long)(99 - i / 100));
+            CHECK(batch->columns[1].integers[j] == (long)(i % 100));
+        }
+    }
+    CHECK(db_next(s, &batch) == DB_DONE);
+    db_finalize(s);
     s = prepare(db, "SELECT a.id,b.id FROM t a CROSS JOIN t b ORDER BY a.id DESC,b.id LIMIT 3 OFFSET 1");
     CHECK(db_execute(s) == DB_OK && db_next(s, &batch) == DB_ROW && batch->row_count == 2);
     CHECK(batch->columns[0].integers[0] == 99 && batch->columns[1].integers[0] == 1);
@@ -1196,6 +1215,126 @@ static void test_bounded_ordering(void)
     CHECK(db_next(s, &batch) == DB_DONE);
     db_finalize(s);
     close_db(db);
+}
+
+static void test_distinct_budget(void)
+{
+    db_t *db;
+    db_config_t config;
+    db_sort_stats_t stats;
+    db_memory_stats_t memory;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    size_t i, j;
+    char sql[64];
+    db_config_init(&config); config.memory_limit = 65536; config.batch_rows = 5;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(id INT)");
+    for (i = 0; i < 80; i++) {
+        sprintf(sql, "INSERT INTO t VALUES (%lu)", (unsigned long)i); execute(db, sql);
+    }
+    db_set_sort_memory(db, 0);
+    expect_error(db, "SELECT DISTINCT a.id/2,b.id/2 FROM t a CROSS JOIN t b", DB_LIMIT);
+    db_set_sort_memory(db, 512);
+    s = prepare(db, "SELECT DISTINCT a.id/2,b.id/2 FROM t a CROSS JOIN t b ORDER BY 1 DESC,2");
+    CHECK(strstr(db_explain(s), "SORT DISTINCT") != NULL);
+    CHECK(db_execute(s) == DB_OK);
+    i = 0;
+    while (db_next(s, &b) == DB_ROW) {
+        for (j = 0; j < b->row_count; j++, i++) {
+            CHECK(b->columns[0].integers[j] == (long)(39-i/40));
+            CHECK(b->columns[1].integers[j] == (long)(i%40));
+        }
+    }
+    CHECK(i == 1600 && db_next(s, &b) == DB_DONE);
+    db_sort_stats(s, &stats);
+    CHECK(stats.method == DB_SORT_EXTERNAL && stats.input_rows == 6400 && stats.duplicates_removed == 4800);
+    CHECK(stats.initial_runs > 1 && stats.merge_passes > 1);
+    db_memory_stats(db, &memory); CHECK(memory.peak <= config.memory_limit);
+    db_reset(s); db_sort_stats(s, &stats); CHECK(stats.method == DB_SORT_NONE && !stats.initial_runs);
+    db_finalize(s); close_db(db);
+}
+
+static void test_spill_lifetimes(void)
+{
+    static const char bytes[] = { 'x', 0, 'y' };
+    db_t *db;
+    db_config_t config;
+    db_stmt_t *ins, *a, *b, *write;
+    db_sort_stats_t stats;
+    const db_batch_t *first, *second;
+    size_t i;
+    db_config_init(&config); config.batch_rows = 2;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, s TEXT)");
+    ins = prepare(db, "INSERT INTO t VALUES (?,?)");
+    for (i = 0; i < 9; i++) {
+        CHECK(db_bind_integer(ins, 1, (long)i) == DB_OK);
+        if (i < 5) CHECK(db_bind_text(ins, 2, bytes, sizeof(bytes)) == DB_OK);
+        else if (i < 7) CHECK(db_bind_text(ins, 2, "", 0) == DB_OK);
+        else CHECK(db_bind_null(ins, 2) == DB_OK);
+        CHECK(db_execute(ins) == DB_OK);
+    }
+    db_finalize(ins);
+    db_set_sort_memory(db, 1);
+    a = prepare(db, "SELECT DISTINCT id,s FROM t ORDER BY s DESC NULLS LAST "
+                    "FETCH FIRST 1 ROW WITH TIES");
+    b = prepare(db, "SELECT DISTINCT s FROM t ORDER BY 1 NULLS LAST");
+    write = prepare(db, "UPDATE t SET s=s WHERE id=1234");
+    CHECK(db_execute(a) == DB_OK && db_next(a, &first) == DB_ROW && first->row_count == 2);
+    CHECK(db_execute(b) == DB_OK && db_next(b, &second) == DB_ROW && second->row_count == 2);
+    CHECK(second->columns[0].valid[0] && second->columns[0].texts[0].size == 0);
+    CHECK(second->columns[0].texts[1].size == 3 && !memcmp(second->columns[0].texts[1].data, bytes, 3));
+    CHECK(db_next(b, &second) == DB_ROW && second->row_count == 1 && !second->columns[0].valid[0]);
+    db_finalize(b);
+    CHECK(first->columns[1].texts[0].size == 3 && !memcmp(first->columns[1].texts[0].data, bytes, 3));
+    CHECK(first->columns[1].texts[1].size == 3 && !memcmp(first->columns[1].texts[1].data, bytes, 3));
+    CHECK(db_execute(write) == DB_BUSY && db_vacuum(db) == DB_BUSY);
+    CHECK(db_next(a, &first) == DB_ROW && first->row_count == 2);
+    CHECK(db_next(a, &first) == DB_ROW && first->row_count == 1);
+    CHECK(db_next(a, &first) == DB_DONE && db_execute(write) == DB_OK);
+    CHECK(db_execute(a) == DB_OK && db_next(a, &first) == DB_ROW);
+    db_cancel(a); CHECK(db_next(a, &first) == DB_CANCELLED);
+    db_finalize(a); db_finalize(write);
+    CHECK(row_count(db, "SELECT id FROM t ORDER BY s NULLS FIRST FETCH NEXT ROW WITH TIES") == 2);
+    CHECK(row_count(db, "SELECT s FROM t ORDER BY id OFFSET 30 ROWS FETCH NEXT 2 ROWS ONLY") == 0);
+    CHECK(row_count(db, "SELECT s FROM t ORDER BY id FETCH FIRST 0 ROWS WITH TIES") == 0);
+    expect_error(db, "SELECT 1 FETCH FIRST ROW WITH TIES", DB_SYNTAX);
+    expect_error(db, "SELECT 1 LIMIT 1 FETCH FIRST ROW ONLY", DB_SYNTAX);
+    scalar(db, "SELECT NULL IS NOT TRUE AND NULL IS NOT FALSE AND NULL IS UNKNOWN", DB_BOOLEAN, 1);
+    expect_error(db, "SELECT 42 IS UNKNOWN", DB_TYPE);
+    expect_error(db, "SELECT 'x' IS DISTINCT FROM 1", DB_TYPE);
+    a = prepare(db, "SELECT COUNT(*) FROM t a LEFT JOIN t b ON a.s IS NOT DISTINCT FROM b.s");
+    CHECK(strstr(db_explain(a), "HASH JOIN") != NULL);
+    CHECK(db_execute(a) == DB_OK && db_next(a, &first) == DB_ROW && first->columns[0].integers[0] == 33);
+    db_finalize(a);
+    a = prepare(db, "SELECT COUNT(*) FROM t a LEFT JOIN t b ON a.s IS NOT DISTINCT FROM b.s AND b.id<3 "
+                    "WHERE a.id>0 AND a.id=8");
+    CHECK(strstr(db_explain(a), "SEARCH USING INTEGER PRIMARY KEY | LEFT HASH JOIN") != NULL);
+    CHECK(db_execute(a) == DB_OK && db_next(a, &first) == DB_ROW && first->columns[0].integers[0] == 1);
+    db_finalize(a);
+    a = prepare(db, "SELECT a.id FROM t a JOIN t b ON a.s=b.s AND b.id=a.id WHERE a.id=1 OR a.id=2");
+    CHECK(strstr(db_explain(a), "SCAN TABLE | INNER JOIN USING INTEGER PRIMARY KEY") != NULL);
+    db_finalize(a);
+    CHECK(execute(db, "UPDATE t SET s=NULL WHERE id=1 AND id<0") == 0);
+    CHECK(execute(db, "DELETE FROM t WHERE s IS NULL AND id=0") == 0);
+    execute(db, "DELETE FROM t WHERE id=0");
+    a = prepare(db, "SELECT id FROM t WHERE id IS NOT DISTINCT FROM 7");
+    CHECK(strstr(db_explain(a), "PRIMARY KEY") != NULL);
+    execute(db, "BEGIN"); CHECK(db_vacuum(db) == DB_STATE); execute(db, "ROLLBACK");
+    CHECK(db_vacuum(db) == DB_OK);
+    CHECK(db_execute(a) == DB_OK && db_next(a, &first) == DB_ROW && first->columns[0].integers[0] == 7);
+    db_finalize(a);
+    db_set_sort_memory(db, 0);
+    a = prepare(db, "SELECT DISTINCT id FROM t ORDER BY id FETCH FIRST 1 ROW ONLY");
+    CHECK(db_execute(a) == DB_OK && db_next(a, &first) == DB_ROW);
+    db_sort_stats(a, &stats); CHECK(stats.method == DB_SORT_TOP_N && stats.input_rows == 8);
+    db_finalize(a);
+    db_set_sort_memory(db, 100000);
+    a = prepare(db, "SELECT DISTINCT s FROM t ORDER BY s DESC");
+    CHECK(db_execute(a) == DB_OK && db_next(a, &first) == DB_ROW);
+    db_sort_stats(a, &stats); CHECK(stats.method == DB_SORT_MEMORY && stats.duplicates_removed == 5);
+    db_finalize(a); close_db(db);
 }
 
 static void test_hash_join_budget(void)
@@ -1263,6 +1402,8 @@ int main(void)
     test_relational_cursors();
     test_relational_allocations();
     test_bounded_ordering();
+    test_distinct_budget();
+    test_spill_lifetimes();
     test_hash_join_budget();
     printf("C API checks passed: %lu\n", checks);
     return EXIT_SUCCESS;

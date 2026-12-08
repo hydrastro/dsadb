@@ -33,6 +33,7 @@ class Error(C.Structure):
 def main(path):
     lib = C.CDLL(path)
     signatures = {
+        "db_set_sort_memory": ([C.c_void_p, C.c_size_t], None),
         "db_open": ([C.c_void_p, C.POINTER(C.c_void_p)], C.c_int),
         "db_close": ([C.c_void_p], C.c_int),
         "db_prepare": ([C.c_void_p, C.c_char_p, C.POINTER(C.c_void_p)], C.c_int),
@@ -285,6 +286,35 @@ def main(path):
             compare("RELEASE s")
             compare("COMMIT" if iteration % 2 else "ROLLBACK")
             compare("SELECT * FROM sample")
+        # The same public queries run through forced one-row tapes, intermediate
+        # run sizes and memory-only execution. Compare ordered rows byte-for-byte.
+        for budget in (0, 1, 200, 4096):
+            lib.db_set_sort_memory(db, budget)
+            for cols in ("label", "b", "n/17", "b,label", "label,b,n/79"):
+                width = cols.count(",") + 1
+                keys = ",".join(f"{i} DESC NULLS LAST" for i in range(1, width + 1))
+                for window in ("", " LIMIT 7 OFFSET 3", " LIMIT 9 OFFSET 999"):
+                    compare(f"SELECT DISTINCT {cols} FROM sample ORDER BY {keys}{window}")
+                compare(f"SELECT DISTINCT {cols} FROM sample")
+            compare("SELECT DISTINCT COUNT(*), b FROM sample GROUP BY label,b ORDER BY 1 DESC,2")
+            compare("SELECT a.id,b.id FROM lookup a LEFT JOIN lookup b "
+                    "ON a.b IS NOT DISTINCT FROM b.b ORDER BY 1,2")
+            for val in (None, 42, "a\x00b", True):
+                compare("SELECT DISTINCT ? AS v FROM sample ORDER BY v", [val])
+            for negation in ("", "NOT "):
+                compare(f"SELECT b IS {negation}TRUE,b IS {negation}FALSE FROM sample")
+                compare(f"SELECT n IS {negation}DISTINCT FROM ? FROM sample", (None,))
+            ordered = "SELECT label,b FROM sample ORDER BY label DESC NULLS FIRST,b NULLS LAST"
+            expected = oracle.execute(ordered).fetchall()
+            for offset, limit in ((0,0), (0,1), (2,1), (7,12), (43,73), (999,1)):
+                prefix = f"{ordered} OFFSET {offset} ROWS FETCH NEXT {limit} ROWS"
+                end = min(offset + limit, len(expected))
+                assert query(prefix + " ONLY") == expected[offset:end]
+                if limit:
+                    while end and end < len(expected) and expected[end] == expected[end-1]:
+                        end += 1
+                assert query(prefix + " WITH TIES") == expected[offset:end]
+                compared += 2
         print(f"SQLite differential comparisons passed: {compared} (seed 20261207)")
     finally:
         oracle.close()

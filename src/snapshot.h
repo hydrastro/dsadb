@@ -11,6 +11,7 @@ db_status_t db_snapshot_encode(db_t *db, ds_page_store_t *store);
 db_status_t db_snapshot_decode(db_t *db, ds_page_store_t *store);
 int db_live_member_name(const char *name);
 int db_directory_has_live_store(int fd);
+db_status_t db_delta_compact(db_t *db, ds_page_store_t *wal);
 db_status_t db_delta_write(db_t *db, ds_page_store_t *wal);
 db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal);
 db_status_t db_store_error(db_t *db, ds_status_t error);

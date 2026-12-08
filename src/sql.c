@@ -388,8 +388,19 @@ static db_expr_t *expression(parser_t *p, int minimum)
         advance(p);
         right = NULL;
         if (op == OP_IS_NULL) {
-            if (take_keyword(p, "not")) op = OP_IS_NOT_NULL;
-            expect_keyword(p, "null");
+            int negated;
+            negated = take_keyword(p, "not");
+            if (take_keyword(p, "distinct")) {
+                expect_keyword(p, "from");
+                op = negated ? OP_NOT_DISTINCT : OP_DISTINCT;
+                right = expression(p, precedence + 1);
+            } else if (take_keyword(p, "true")) op = negated ? OP_IS_NOT_TRUE : OP_IS_TRUE;
+            else if (take_keyword(p, "false")) op = negated ? OP_IS_NOT_FALSE : OP_IS_FALSE;
+            else if (take_keyword(p, "unknown")) op = negated ? OP_IS_NOT_UNKNOWN : OP_IS_UNKNOWN;
+            else {
+                expect_keyword(p, "null");
+                op = negated ? OP_IS_NOT_NULL : OP_IS_NULL;
+            }
         } else right = expression(p, precedence + 1);
         parent = node(p, op, offset);
         if (parent == NULL) break;
@@ -624,9 +635,22 @@ static void order_clause(parser_t *p)
     }
 }
 
+static size_t window_count(parser_t *p)
+{
+    size_t count;
+    if (p->token != TK_NUMBER || p->number > (unsigned long)DB_INTEGER_MAX ||
+        p->number > (unsigned long)DB_NONE) {
+        parse_fail(p, DB_RANGE, "row count requires a nonnegative INTEGER literal"); return 0;
+    }
+    count = (size_t)p->number;
+    advance(p);
+    return count;
+}
+
 static void select_rows(parser_t *p)
 {
     db_projection_t projection;
+    int limited;
     p->stmt->kind = ST_SELECT;
     p->stmt->distinct = take_keyword(p, "distinct");
     if (!p->stmt->distinct) take_keyword(p, "all");
@@ -659,17 +683,21 @@ static void select_rows(parser_t *p)
     if (take_keyword(p, "group")) group_clause(p);
     if (take_keyword(p, "having")) p->stmt->having = expression(p, 0);
     if (take_keyword(p, "order")) order_clause(p);
-    if (take_keyword(p, "limit")) {
-        if (p->token != TK_NUMBER || p->number > (unsigned long)DB_INTEGER_MAX ||
-            p->number > (unsigned long)DB_NONE)
-            parse_fail(p, DB_RANGE, "LIMIT requires a nonnegative INTEGER literal");
-        else { p->stmt->limit = (size_t)p->number; advance(p); }
-    }
+    limited = take_keyword(p, "limit");
+    if (limited) p->stmt->limit = window_count(p);
     if (take_keyword(p, "offset")) {
-        if (p->token != TK_NUMBER || p->number > (unsigned long)DB_INTEGER_MAX ||
-            p->number > (unsigned long)DB_NONE)
-            parse_fail(p, DB_RANGE, "OFFSET requires a nonnegative INTEGER literal");
-        else { p->stmt->offset = (size_t)p->number; advance(p); }
+        p->stmt->offset = window_count(p);
+        if (!take_keyword(p, "row")) take_keyword(p, "rows");
+    }
+    if (!limited && take_keyword(p, "fetch")) {
+        if (!take_keyword(p, "first")) expect_keyword(p, "next");
+        p->stmt->limit = keyword(p, "row") || keyword(p, "rows") ? 1 : window_count(p);
+        if (!take_keyword(p, "row")) expect_keyword(p, "rows");
+        if (take_keyword(p, "with")) {
+            expect_keyword(p, "ties");
+            if (!ds_vec_size(&p->stmt->order)) parse_fail(p, DB_SYNTAX, "WITH TIES requires ORDER BY");
+            p->stmt->with_ties = 1;
+        } else expect_keyword(p, "only");
     }
 }
 
@@ -696,6 +724,7 @@ static void transaction_statement(parser_t *p)
         take_keyword(p, "savepoint");
         s->kind = ST_RELEASE; s->savepoint_name = identifier(p);
     } else if (take_keyword(p, "checkpoint")) s->kind = ST_CHECKPOINT;
+    else if (take_keyword(p, "vacuum")) s->kind = ST_VACUUM;
     else parse_fail(p, DB_SYNTAX, "unknown SQL statement");
 }
 

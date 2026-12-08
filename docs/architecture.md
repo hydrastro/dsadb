@@ -1,6 +1,6 @@
 # Implementation decisions and next steps
 
-Version 0.5.0 targets C89 throughout the engine and its public API.
+Version 0.7.0 targets C89 throughout the engine and its public API.
 
 ## Current execution flow
 
@@ -34,8 +34,9 @@ join iterator stores a position for each input and resumes across fetches.
 Each LEFT JOIN tracks whether ON matched any candidate before considering
 NULL extension. The WHERE predicate sees the completed tuple.
 
-Unordered reads stream directly, including SELECT DISTINCT with a retained
-hash set. Grouped queries consume input into per-group states and evaluate
+Unordered scans stream directly. SELECT DISTINCT uses a hash set for
+memory-only execution or small unordered limits. The spillable path shares
+one tuple ordering between duplicate elimination and ORDER BY. Grouped queries consume input into per-group states and evaluate
 HAVING once per group. Group keys compile to scalar programs.
 The planner rewrites matching expression subtrees in grouped output to read
 from the key tuple. Aggregate FILTER predicates run before their arguments. Ungrouped aggregate queries start with a single
@@ -58,7 +59,7 @@ least desirable retained row. All operator buffers use the database allocator.
 | `src/snapshot_file.c` | POSIX file adapter, atomic snapshot publication and reopen |
 | `src/mutation.c` | Stage row updates/deletes and validate primary-key changes |
 | `src/transaction.c` | Journal ownership, rollback and savepoints |
-| `src/live.c` | Directory lock, DSA WAL lifecycle, commit, import and checkpoint |
+| `src/live.c` | Directory lock, DSA WAL lifecycle, commit, import, compaction and checkpoint |
 | `src/cli.c` | Script splitting and TSV display; no engine semantics |
 
 There is deliberately no artificial manager class hierarchy. Interfaces are
@@ -163,8 +164,8 @@ with two pager frames in addition to the live database. See the
 | 1 (delivered) | Explicit snapshots using versioned page, row and schema codecs and the DSA pager | Golden bytes, cross-page values, fresh-process reopen, corruption rejection and atomic replacement tests |
 | 2 (delivered) | DSA WAL adapter and durable single-writer transactions | Explicit commit record and flush ordering; fault injection at every write/flush boundary; recovery exposes only committed state; handle ambiguous I/O outcomes |
 | 3 (delivered for CREATE) | SQL transactions, savepoints, UPDATE/DELETE, stale-plan detection for rolled-back tables | Atomic multi-statement commit/rollback, invalidation of stale prepared plans, repeatable recovery after repeated crashes |
-| 4 | Compact historical changes, add on-demand table pages and persistent access methods | Dirty-page accounting, pin/unpin discipline, eviction invariants, warm/cold scan and point-query measurements; assess DSA pager flush behavior |
-| 5 (in progress) | Join, group, DISTINCT, sort and top-N delivered in 0.4.0 | Next steps include disk spill, secondary indexes, join reordering and statistics |
+| 4 | Manual compaction delivered in 0.7.0. Add on-demand table pages and persistent access methods | Dirty-page accounting, pin/unpin discipline, eviction invariants, warm/cold scan and point-query measurements; assess DSA pager flush behavior |
+| 5 (in progress) | Join, group, DISTINCT, sort and top-N delivered in 0.4.0 | ORDER BY and SELECT DISTINCT spill. Next steps include group spill, secondary indexes, join reordering and statistics |
 | 6 | Concurrent transactions and vector execution | Defined isolation level, conflict/visibility rules, garbage collection, stress schedules, p50/p95/p99 latency, contention and memory-reclamation tests |
 | 7 | Replication and distribution | Stable storage/transport interfaces, failover correctness, consensus/commit semantics, partitions, idempotency, backup/restore and upgrade compatibility |
 

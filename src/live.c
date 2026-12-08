@@ -43,14 +43,14 @@ static db_status_t wal_open(db_t *db)
     return rc == DS_OK ? DB_OK : db_store_error(db, rc);
 }
 
-db_status_t db_live_commit(db_t *db)
+static db_status_t write_live(db_t *db, int compact)
 {
     db_status_t status;
     ds_page_store_t *wal;
     status = wal_open(db);
     if (status != DB_OK) return status;
     wal = &db->live->wal;
-    status = db_delta_write(db, wal);
+    status = compact ? db_delta_compact(db, wal) : db_delta_write(db, wal);
     if (status != DB_OK) {
         /* No commit record was requested. Discard unsynced WAL state. */
         ds_page_store_close(wal);
@@ -61,6 +61,11 @@ db_status_t db_live_commit(db_t *db)
         return db_check_usable(db);
     }
     return DB_OK;
+}
+
+db_status_t db_live_commit(db_t *db)
+{
+    return write_live(db, 0);
 }
 
 db_status_t db_checkpoint(db_t *db)
@@ -77,6 +82,68 @@ db_status_t db_checkpoint(db_t *db)
     if (status != DB_OK) return status;
     rc = ds_wal_store_checkpoint(&db->live->wal);
     return rc == DS_OK ? DB_OK : db_store_error(db, rc);
+}
+
+static void pack_slots(db_table_t *table)
+{
+    size_t read, write;
+    unsigned long key;
+    db_value_t **rows;
+    if (!table->holes) return;
+    rows = (db_value_t **)ds_vec_data(&table->rows);
+    write = 0;
+    for (read = 0; read < ds_vec_size(&table->rows); read++) {
+        if (rows[read] == NULL) continue;
+        if (write != read) {
+            rows[write] = rows[read];
+            if (table->primary != DB_NONE) {
+                key = (unsigned long)rows[read][table->primary].integer;
+                *(size_t *)ds_rh_map_get(&table->index, &key) = write;
+            }
+        }
+        write++;
+    }
+    ds_vec_resize(&table->rows, write, NULL);
+    table->holes = 0;
+}
+
+db_status_t db_vacuum(db_t *db)
+{
+    db_status_t status;
+    size_t cursor;
+    const void *key;
+    void *value;
+    ds_status_t rc;
+    unsigned long count;
+    if (db == NULL) return DB_ERROR;
+    db_clear_error(db);
+    if (db_check_usable(db) != DB_OK) return db->error.code;
+    if (db->readers) return db_fail(db, DB_BUSY, 0, "finish read cursors before vacuum");
+    if (db->transaction) return db_fail(db, DB_STATE, 0, "vacuum requires a committed database");
+    if (db->live != NULL) {
+        status = write_live(db, 1);
+        if (status != DB_OK) return status;
+    }
+    /* The durable row ordinals have changed. This step cannot allocate. */
+    cursor = 0;
+    while (ds_swiss_map_next(&db->catalog, &cursor, &key, &value))
+        pack_slots(*(db_table_t **)value);
+    if (db->live == NULL) return DB_OK;
+    status = db_checkpoint(db);
+    if (status != DB_OK) return status;
+    /* DSA treats physical tail reclamation as best effort during checkpoint. */
+    count = ds_page_store_count(&db->live->wal);
+    if (ds_page_store_count(&db->live->data) > count) {
+        rc = ds_page_store_truncate(&db->live->data, count);
+        if (rc == DS_OK) rc = ds_page_store_sync(&db->live->data);
+        if (rc != DS_OK) return db_store_error(db, rc);
+    }
+    if (ds_page_store_count(&db->live->log) > 2) {
+        rc = ds_page_store_truncate(&db->live->log, 2);
+        if (rc == DS_OK) rc = ds_page_store_sync(&db->live->log);
+        if (rc != DS_OK) return db_store_error(db, rc);
+    }
+    return DB_OK;
 }
 
 static int sync_fd(int fd)

@@ -73,6 +73,22 @@ static void trial(int phase, ds_fault_crash_t mode, unsigned long seed)
         CHECK(ds_page_store_sync(&wal) == DS_ERR_IO);
     } else if (phase >= 2) {
         CHECK(ds_page_store_sync(&wal) == DS_OK);
+        if (phase >= 5) {
+            sql(db, "COMMIT");
+            CHECK(ds_wal_store_checkpoint(&wal) == DS_OK);
+            CHECK(db_delta_compact(db, &wal) == DB_OK);
+            if (phase == 6) {
+                CHECK(ds_fault_store_set(&volatile_log, fail_sync, NULL) == DS_OK);
+                CHECK(ds_page_store_sync(&wal) == DS_ERR_IO);
+            } else if (phase >= 7) {
+                CHECK(ds_page_store_sync(&wal) == DS_OK);
+                if (phase >= 8) {
+                    CHECK(ds_fault_store_set(phase == 8 ? &volatile_home : &volatile_log,
+                                             fail_sync, NULL) == DS_OK);
+                    CHECK(ds_wal_store_checkpoint(&wal) == DS_ERR_IO);
+                }
+            }
+        }
         if (phase == 3 || phase == 4) {
             CHECK(ds_fault_store_set(phase == 3 ? &volatile_home : &volatile_log, fail_sync, NULL) == DS_OK);
             CHECK(ds_wal_store_checkpoint(&wal) == DS_ERR_IO);
@@ -95,7 +111,7 @@ int main(void)
 {
     int phase, mode, n, cases;
     cases = 0;
-    for (phase = 0; phase <= 4; phase++) {
+    for (phase = 0; phase <= 9; phase++) {
         for (mode = DS_FAULT_CRASH_LOSE; mode <= DS_FAULT_CRASH_TORN; mode++) {
             for (n = 0; n < (mode >= DS_FAULT_CRASH_SUBSET ? 32 : 1); n++) {
                 trial(phase, (ds_fault_crash_t)mode, (unsigned long)n * 3457UL);

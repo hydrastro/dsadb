@@ -1,10 +1,10 @@
-# DSA DB 0.5.0
+# DSA DB 0.7.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
 Queries support chained inner, left outer and cross joins, expression-based
 grouping, filtered aggregates, duplicate elimination and multi-key ordering.
-Version 0.5.0 adds hash joins on unindexed equality columns. The SQL engine
-also uses primary-key index probes and a bounded DSA heap for ordered limits. The embedded API and CLI run the same plans.
+Version 0.7.0 adds spillable SELECT DISTINCT, FETCH WITH TIES, NULL-safe
+equality joins and live database compaction. The embedded API and CLI run the same plans.
 
 ## Build on NixOS
 
@@ -38,28 +38,42 @@ nix run . < examples/sales.sql
 It totals each customer's orders, includes customers with no orders, then
 shows the plan and result for the two largest orders.
 
+### Open the supplied demo
+
+The checkpoint includes three accounts. Ada's balance in this copy is 140.
+From the extracted repository, query it and run the external DISTINCT example:
+
+```sh
+nix run . -- --database "$PWD/demo.db" -e 'SELECT name,balance FROM accounts WHERE id=1;'
+nix run . -- --sort-memory 1 --sort-stats < examples/spill.sql
+```
+
+To create a separate demo populated from SQL, choose a fresh directory name
+and run `nix run . -- --database new-demo.db < examples/demo.sql`.
+The SQL seed gives Ada a balance of 120.
+
 ### Import a 0.2.0 demo and commit a change
 
 Run this once with the `demo.snap` produced by `examples/demo.sql`. Pick a
-fresh directory for `demo.db`. The freshly opened database shows Ada's balance
+fresh directory for `imported-demo.db`. The freshly opened database shows Ada's balance
 as 120.
 
 ```sh
-nix run . -- --database demo.db --load demo.snap -e "SELECT name,balance FROM accounts WHERE id=1"
-nix run . -- --database demo.db -e "
+nix run . -- --database imported-demo.db --load demo.snap -e "SELECT name,balance FROM accounts WHERE id=1"
+nix run . -- --database imported-demo.db -e "
   START TRANSACTION;
   UPDATE accounts SET balance=balance+10 WHERE id=1;
   SAVEPOINT keep_accounts;
   DELETE FROM accounts WHERE id=1;
   ROLLBACK TO SAVEPOINT keep_accounts;
   COMMIT;"
-nix run . -- --database demo.db -e "SELECT name,balance FROM accounts WHERE id=1"
+nix run . -- --database imported-demo.db -e "SELECT name,balance FROM accounts WHERE id=1"
 ```
 
 The last process reads `Ada` and `130`. The import copies the snapshot into
-the live database. Later runs use only `--database demo.db`. To start with
+the live database. Later runs use only `--database imported-demo.db`. To start with
 an empty live database, omit `--load`. Export a standalone snapshot with
-`nix run . -- --database demo.db --save backup.snap </dev/null`.
+`nix run . -- --database imported-demo.db --save backup.snap </dev/null`.
 
 Each live handle takes an exclusive directory lock. Successful writes outside
 an explicit transaction commit individually. A script that reaches EOF with
@@ -140,7 +154,7 @@ validated target. No C11 atomics, compiler TLS, variable-length arrays, or
 | Mutations | `UPDATE table SET col=expr [, ...] [WHERE predicate]`, `DELETE FROM table [WHERE predicate]` |
 | Transactions | `START TRANSACTION`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` |
 | Live storage | Durable autocommit, explicit grouped commit, DSA WAL recovery, automatic and explicit `CHECKPOINT` |
-| Reads | Expression projections, `*`, `alias.*`, qualified names, table and column aliases, `WHERE`, `SELECT DISTINCT`, literal `LIMIT`/`OFFSET` |
+| Reads | Expression projections, `*`, `alias.*`, qualified names, table and column aliases, `WHERE`, `SELECT DISTINCT`, literal `LIMIT`/`OFFSET`, `OFFSET … ROWS FETCH FIRST/NEXT … ROWS ONLY/WITH TIES` |
 | Joins | Chained `[INNER] JOIN ... ON`, `LEFT [OUTER] JOIN ... ON`, `CROSS JOIN`, and self-joins |
 | Aggregation | `GROUP BY` expressions, aliases or ordinals, `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM`, `MIN`, `MAX`, including `DISTINCT` arguments, `FILTER (WHERE ...)` and arithmetic on aggregate results |
 | Ordering | Multi-key `ORDER BY` with expressions, output names or one-based ordinals, `ASC`/`DESC`, `NULLS FIRST`/`NULLS LAST` |
@@ -162,7 +176,16 @@ Expression evaluation is eager; logical operators do not promise to avoid
 errors in their other operand. Only an explicit ORDER BY guarantees ordering.
 Include a unique tie-breaker when paginating. Ordering defaults to NULLs first
 for ascending keys and NULLs last for descending keys. LIMIT and OFFSET apply
-after grouping, HAVING, DISTINCT and ordering.
+after grouping, HAVING, DISTINCT and ordering. FETCH accepts nonnegative
+integer counts and defaults to one row. WITH TIES requires ORDER BY and
+extends the page through the last row sharing all the boundary ordering keys.
+`IS [NOT] DISTINCT FROM` compares NULLs as values. Boolean expressions also
+support `IS [NOT] TRUE`, `IS [NOT] FALSE` and `IS [NOT] UNKNOWN`.
+
+Primary-key filters and join equality keys may appear inside AND conditions.
+The planner prefers the right primary key when a join also offers a hashable
+column equality. Remaining WHERE and ON conditions still filter candidates.
+A hash join using `IS NOT DISTINCT FROM` can match multiple NULL-key rows.
 
 An ON predicate matches only TRUE. LEFT JOIN supplies NULLs for every column
 of an unmatched right input, before WHERE runs. Table aliases replace the
@@ -261,7 +284,7 @@ was rolled back returns `DB_STATE` when executed again.
 | `ds_arena_t` | Statement SQL data, syntax tree, compilation objects |
 | `ds_vec_t` | Schema, row directory, instructions, parameters, projections, staged rows |
 | `ds_swiss_map_t` | Catalog, temporary equality join indexes, grouped aggregate states and DISTINCT keys |
-| `ds_min_max_heap_t`, `ds_vec_sort` | Bounded top-N selection and full in-memory ORDER BY |
+| `ds_min_max_heap_t`, `ds_vec_sort` | Bounded top-N selection and sorted runs for ORDER BY |
 | `ds_pager_t`, POSIX page store, `ds_crc32` | Stream snapshot pages through two frames, sync the file and verify page checksums |
 | DSA WAL and fault store | Durable commit, automatic and manual checkpoints, replay, and simulated storage crashes |
 | `ds_rh_map_t` | Integer primary-key index and pending INSERT duplicate detection |
@@ -276,11 +299,30 @@ build exceeds the memory budget, the executor releases the partial index
 and scans that input. Other join predicates use a nested loop. Ordinary prepared scans and point reads
 reuse compatible result buffers across executions.
 
-Hash groups and DISTINCT sets grow with the number of distinct keys. A full
-ORDER BY buffers qualifying result rows. ORDER BY with a finite LIMIT keeps
-up to LIMIT + OFFSET candidates in a DSA min-max heap. Group and DISTINCT
-state still count separately against the configured memory budget. Queries
-that exceed the budget return DB_LIMIT. Disk spill is future work.
+Full ORDER BY and SELECT DISTINCT can write sorted runs and merge them with
+up to four anonymous temporary files per cursor. With DISTINCT, the sort
+compares the explicit ordering keys first and then the whole projected tuple.
+Equal tuples collapse within runs and during merges. An unordered DISTINCT
+with a small finite window can stream through a bounded hash set. An ordinary
+small ordered limit uses the DSA min-max heap when its window fits.
+
+The default run target is one eighth of the configured database memory limit,
+capped at 1 MiB. It counts packed cells, including hidden order keys. Base
+tables, hash groups, DISTINCT aggregate sets, text being merged, and returned
+batches still share the database memory budget. A zero run target selects
+memory-only execution. In this mode SELECT DISTINCT uses a hash set.
+
+Use `db_set_sort_memory` and `db_set_temp_directory` before preparing a
+statement. The CLI accepts `--sort-memory BYTES` and `--temp-dir DIR`.
+`--sort-stats` writes runtime counters to stderr. `db_sort_stats` exposes
+the same counters to C callers until the next reset or execution. A
+temporary I/O failure returns DB_IO and releases the cursor's read guard.
+`db_execute` can restart the same prepared query after the cause is resolved.
+
+For a live database with a long write history, run `VACUUM` between
+transactions. It writes one compact catalog image through the DSA WAL,
+packs deleted slots and checkpoints the new image. See
+[the storage guide](docs/live-storage.md) and [the handoff](docs/HANDOFF.md).
 
 [TPCAS](https://github.com/hydrastro/tpcas) is not a build dependency. The
 inspected revision is a C11 logic parser, not a SQL parser. Meeting the C89
@@ -315,5 +357,5 @@ disk, durability, concurrency, or network costs. Use
 `./build/bench 10000 10000` to repeat that configuration.
 
 See [docs/architecture.md](docs/architecture.md) for the module boundaries and
-milestones. The next storage work is compacting historical changes and reading
+milestones. The next storage work is reading
 table/index pages on demand so the working database can exceed the memory budget.

@@ -49,3 +49,14 @@ with TemporaryDirectory() as directory:
     run("--save", directory, code=1)
     assert list(Path(directory).iterdir()) == [path]
 print("CLI snapshot runs passed: 7")
+
+with TemporaryDirectory() as directory:
+    query = "CREATE TABLE t(k INT); INSERT INTO t VALUES (2),(1),(2),(NULL); " \
+            "SELECT DISTINCT k FROM t ORDER BY 1 DESC NULLS LAST FETCH FIRST 2 ROWS ONLY"
+    result = run("--temp-dir", directory, "--sort-memory", "1", "--sort-stats", "-e", query)
+    assert result.stdout == b"OK 0\nOK 4\nk\n2\n1\n"
+    assert result.stderr == b"sort=external input=4 runs=4 passes=2 duplicates_removed=1\n"
+    assert not list(Path(directory).iterdir())
+    failed = run("--temp-dir", Path(directory) / "missing", "--sort-memory", "1", "-e", query, code=1)
+    assert b"IO" in failed.stderr and b"temporary directory" in failed.stderr
+print("CLI sort diagnostics and anonymous directory cleanup passed")

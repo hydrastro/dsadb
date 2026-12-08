@@ -51,8 +51,9 @@ typedef struct db_chunk {
 typedef enum db_op {
     OP_LITERAL, OP_COLUMN, OP_PARAM, OP_AGG, OP_GROUP, OP_STAR,
     OP_NEG, OP_POS, OP_NOT, OP_IS_NULL, OP_IS_NOT_NULL,
+    OP_IS_TRUE, OP_IS_FALSE, OP_IS_UNKNOWN, OP_IS_NOT_TRUE, OP_IS_NOT_FALSE, OP_IS_NOT_UNKNOWN,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV,
-    OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE, OP_AND, OP_OR
+    OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE, OP_DISTINCT, OP_NOT_DISTINCT, OP_AND, OP_OR
 } db_op_t;
 
 typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX } db_aggregate_kind_t;
@@ -116,7 +117,7 @@ typedef struct db_join {
     size_t hash_column;            /* Right column for a transient equality index. */
     struct db_join_hash *hash;
     size_t position;
-    int matched, extended, scan_only;
+    int matched, extended, scan_only, nulls_match;
 } db_join_t;
 
 typedef struct db_projection {
@@ -139,7 +140,7 @@ typedef struct db_target {
 
 typedef enum db_kind {
     ST_CREATE, ST_INSERT, ST_SELECT, ST_UPDATE, ST_DELETE, ST_BEGIN, ST_COMMIT, ST_ROLLBACK,
-    ST_SAVEPOINT, ST_ROLLBACK_TO, ST_RELEASE, ST_CHECKPOINT
+    ST_SAVEPOINT, ST_ROLLBACK_TO, ST_RELEASE, ST_CHECKPOINT, ST_VACUUM
 } db_kind_t;
 
 typedef struct db_edit {
@@ -173,6 +174,8 @@ struct db {
     size_t peak;
     size_t statements;
     size_t readers;
+    size_t sort_memory;
+    char *temp_directory;
     db_status_t allocation_error;
     db_error_t error;
 };
@@ -202,6 +205,12 @@ struct db_stmt {
     ds_vec_t results;              /* Packed projections followed by hidden sort keys. */
     size_t result_width, result_position;
     size_t keep;                   /* LIMIT + OFFSET for bounded ORDER BY. */
+    size_t sort_memory;
+    char *temp_directory;
+    struct db_spill *spill;
+    db_sort_stats_t sort_stats;
+    int sorted_distinct, with_ties, ties_done;
+    db_value_t *tie_row;
     ds_min_max_heap_t best;
     ds_swiss_map_t output_set;
     db_value_t *candidate;
@@ -230,6 +239,12 @@ struct db_stmt {
     db_batch_t batch;
 };
 
+int db_compare_order(const void *a, const void *b, void *user);
+db_status_t db_sort_append(db_stmt_t *s, const db_value_t *values);
+db_status_t db_sort_finish(db_stmt_t *s);
+db_status_t db_sort_read(db_stmt_t *s);
+void db_sort_release_batch(db_stmt_t *s);
+void db_sort_close(db_stmt_t *s);
 int db_compare_values(const db_value_t *a, const db_value_t *b);
 db_status_t db_fetch_select(db_stmt_t *stmt);
 void db_drop_join_hashes(db_stmt_t *stmt);

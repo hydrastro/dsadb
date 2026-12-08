@@ -1,0 +1,336 @@
+#define _POSIX_C_SOURCE 200809L
+#include "internal.h"
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <stdio.h>
+
+/* Two input tapes alternate runs. Each merge pass writes alternate runs
+ * to the other pair, so even one-row runs need at most four open files.
+ * The native scalar encoding is private to one cursor in this process. */
+typedef struct text_block {
+    struct text_block *next;
+} text_block_t;
+
+typedef struct db_spill {
+    FILE *tape[4];
+    char buffers[4][1024];
+    size_t runs;
+    int exhausted;
+    unsigned int base;
+    text_block_t *batch_text;
+} db_spill_t;
+
+static db_status_t io_error(db_stmt_t *s)
+{
+    return db_fail(s->db, DB_IO, 0, "temporary sort file I/O failed");
+}
+
+/* A byte distinct from every type tag delimits a run. Merging can discard
+ * duplicate records without seeking back to patch a run length. An actual
+ * EOF inside a run always signals an I/O error. */
+#define RUN_END 255
+
+static db_status_t new_tape(db_stmt_t *s, FILE **out)
+{
+    static const char suffix[] = "/dsadb-sort-XXXXXX";
+    char *path;
+    size_t n;
+    int fd, rc;
+    if (!s->temp_directory) {
+        *out = tmpfile();
+        return *out ? DB_OK : io_error(s);
+    }
+    n = strlen(s->temp_directory);
+    if (n > DB_NONE - sizeof(suffix)) return db_fail(s->db, DB_LIMIT, 0, "temporary path too long");
+    path = (char *)db_alloc(s->db, n + sizeof(suffix));
+    if (!path) return db_alloc_error(s->db);
+    memcpy(path, s->temp_directory, n);
+    memcpy(path+n, suffix, sizeof(suffix));
+    fd = mkstemp(path);
+    if (fd >= 0) {
+        do { rc = unlink(path); } while (rc < 0 && errno == EINTR);
+        if (rc < 0) { (void)close(fd); fd = -1; }
+    }
+    db_free(s->db, path);
+    if (fd < 0) return db_fail(s->db, DB_IO, 0, "cannot create anonymous sort file in temporary directory");
+    *out = fdopen(fd, "w+b");
+    if (!*out) { (void)close(fd); return io_error(s); }
+    return DB_OK;
+}
+
+static db_status_t output_tape(db_stmt_t *s, unsigned int i, FILE **out)
+{
+    db_spill_t *p;
+    db_status_t status;
+    p = s->spill;
+    if (!p->tape[i]) {
+        status = new_tape(s, &p->tape[i]);
+        if (status != DB_OK) return status;
+        if (fcntl(fileno(p->tape[i]), F_SETFD, FD_CLOEXEC) < 0) return io_error(s);
+        if (setvbuf(p->tape[i], p->buffers[i], _IOFBF, sizeof(p->buffers[i])) != 0)
+            return io_error(s);
+    }
+    *out = p->tape[i];
+    return DB_OK;
+}
+
+static void free_text(db_t *db, text_block_t **head)
+{
+    text_block_t *block;
+    while (*head) {
+        block = *head;
+        *head = block->next;
+        db_free(db, block);
+    }
+}
+
+void db_sort_release_batch(db_stmt_t *s)
+{
+    if (s->spill) free_text(s->db, &s->spill->batch_text);
+}
+
+void db_sort_close(db_stmt_t *s)
+{
+    unsigned int i;
+    if (!s->spill) return;
+    db_sort_release_batch(s);
+    for (i = 0; i < 4; i++)
+        if (s->spill->tape[i]) fclose(s->spill->tape[i]);
+    db_free(s->db, s->spill);
+    s->spill = NULL;
+}
+
+static int write_row(FILE *f, const db_value_t *row, size_t width)
+{
+    size_t i;
+    for (i = 0; i < width; i++) {
+        if (fputc((int)row[i].type, f) == EOF) return 0;
+        if (row[i].type == DB_TEXT) {
+            if (fwrite(&row[i].text.size, sizeof(size_t), 1, f) != 1) return 0;
+            if (row[i].text.size &&
+                fwrite(row[i].text.data, 1, row[i].text.size, f) != row[i].text.size) return 0;
+        } else if (row[i].type != DB_NULL &&
+                   fwrite(&row[i].integer, sizeof(long), 1, f) != 1) return 0;
+    }
+    return 1;
+}
+
+static db_status_t read_row(db_stmt_t *s, FILE *f, db_value_t *row, text_block_t **owned)
+{
+    size_t i, n;
+    int type;
+    text_block_t *block;
+    type = fgetc(f);
+    if (type == RUN_END) return DB_DONE;
+    for (i = 0; i < s->result_width; i++) {
+        if (i) type = fgetc(f);
+        if (type < DB_NULL || type > DB_TEXT) return io_error(s);
+        db_value_clear(&row[i]);
+        row[i].type = (db_type_t)type;
+        if (type == DB_TEXT) {
+            if (fread(&n, sizeof(n), 1, f) != 1 || n > DB_NONE - sizeof(*block))
+                return io_error(s);
+            row[i].text.size = n;
+            row[i].text.data = "";
+            if (n) {
+                block = (text_block_t *)db_alloc(s->db, sizeof(*block) + n);
+                if (!block) return db_alloc_error(s->db);
+                block->next = *owned;
+                *owned = block;
+                row[i].text.data = (const char *)(block + 1);
+                if (fread(block + 1, 1, n, f) != n) return io_error(s);
+            }
+        } else if (type != DB_NULL && fread(&row[i].integer, sizeof(long), 1, f) != 1)
+            return io_error(s);
+    }
+    return DB_ROW;
+}
+
+static void sort_run(db_stmt_t *s)
+{
+    size_t read, keep, count;
+    void *row, *previous;
+    ds_vec_sort(&s->results, db_compare_order, s);
+    count = ds_vec_size(&s->results);
+    if (!s->sorted_distinct || count < 2) return;
+    keep = 1;
+    for (read = 1; read < count; read++) {
+        row = ds_vec_at(&s->results, read);
+        previous = ds_vec_at(&s->results, keep - 1);
+        if (!db_compare_order(previous, row, s)) continue;
+        if (read != keep) ds_vec_set(&s->results, keep, row);
+        keep++;
+    }
+    ds_vec_resize(&s->results, keep, NULL);
+    s->sort_stats.duplicates_removed += count - keep;
+}
+
+static db_status_t flush_run(db_stmt_t *s)
+{
+    size_t i, count;
+    FILE *f;
+    db_status_t status;
+    count = ds_vec_size(&s->results);
+    if (!count) return DB_OK;
+    if (!s->spill) {
+        s->spill = (db_spill_t *)db_calloc(s->db, 1, sizeof(*s->spill));
+        if (!s->spill) return db_alloc_error(s->db);
+    }
+    status = output_tape(s, (unsigned int)(s->spill->runs % 2), &f);
+    if (status != DB_OK) return status;
+    sort_run(s);
+    count = ds_vec_size(&s->results);
+    for (i = 0; i < count; i++)
+        if (!write_row(f, (const db_value_t *)ds_vec_at(&s->results, i), s->result_width))
+            return io_error(s);
+    if (fputc(RUN_END, f) == EOF) return io_error(s);
+    s->spill->runs++;
+    s->sort_stats.method = DB_SORT_EXTERNAL;
+    s->sort_stats.initial_runs++;
+    ds_vec_clear(&s->results);
+    return DB_OK;
+}
+
+db_status_t db_sort_append(db_stmt_t *s, const db_value_t *values)
+{
+    size_t count;
+    db_status_t status;
+    s->sort_stats.input_rows++;
+    if (s->sort_stats.method == DB_SORT_NONE) s->sort_stats.method = DB_SORT_MEMORY;
+    count = ds_vec_size(&s->results);
+    if (s->sort_memory && count && count >= s->sort_memory / s->results.elem_size) {
+        status = flush_run(s);
+        if (status != DB_OK) return status;
+    }
+    if (ds_vec_push(&s->results, values) == DS_OK) return DB_OK;
+    if (!s->sort_memory || s->db->allocation_error != DB_LIMIT || !ds_vec_size(&s->results))
+        return db_alloc_error(s->db);
+    status = flush_run(s);
+    if (status != DB_OK) return status;
+    return ds_vec_push(&s->results, values) == DS_OK ? DB_OK : db_alloc_error(s->db);
+}
+
+static db_status_t rewind_inputs(db_stmt_t *s)
+{
+    unsigned int i;
+    FILE *f;
+    for (i = 0; i < 2; i++) {
+        f = s->spill->tape[s->spill->base + i];
+        if (f && (fflush(f) != 0 || fseek(f, 0L, SEEK_SET) != 0)) return io_error(s);
+    }
+    return DB_OK;
+}
+
+static db_status_t merge_pair(db_stmt_t *s, FILE *out, int has_right, db_value_t *cells)
+{
+    FILE *input[2];
+    db_value_t *row[2];
+    text_block_t *owned[2];
+    db_status_t state[2], status;
+    unsigned int pick, i;
+    int cmp, equal;
+    input[0] = s->spill->tape[s->spill->base];
+    input[1] = s->spill->tape[s->spill->base + 1];
+    row[0] = cells; row[1] = cells + s->result_width;
+    owned[0] = owned[1] = NULL;
+    state[0] = read_row(s, input[0], row[0], &owned[0]);
+    state[1] = DB_DONE;
+    if (has_right && state[0] == DB_ROW)
+        state[1] = read_row(s, input[1], row[1], &owned[1]);
+    status = DB_OK;
+    for (;;) {
+        for (i = 0; i < 2; i++)
+            if (state[i] != DB_ROW && state[i] != DB_DONE) status = state[i];
+        if (status != DB_OK || (state[0] == DB_DONE && state[1] == DB_DONE)) break;
+        cmp = state[0] == DB_DONE ? 1 : state[1] == DB_DONE ? -1 :
+              db_compare_order(row[0], row[1], s);
+        pick = cmp > 0;
+        equal = s->sorted_distinct && !cmp;
+        if (!write_row(out, row[pick], s->result_width)) { status = io_error(s); break; }
+        /* The two inputs are individually unique. An equal pair advances both. */
+        for (i = 0; i < 2; i++) {
+            if (i != pick && !equal) continue;
+            free_text(s->db, &owned[i]);
+            state[i] = read_row(s, input[i], row[i], &owned[i]);
+            if (state[i] != DB_ROW && state[i] != DB_DONE) { status = state[i]; break; }
+        }
+        if (equal) s->sort_stats.duplicates_removed++;
+    }
+    free_text(s->db, &owned[0]);
+    free_text(s->db, &owned[1]);
+    if (status == DB_OK && fputc(RUN_END, out) == EOF) status = io_error(s);
+    return status;
+}
+
+static db_status_t merge_pass(db_stmt_t *s, db_value_t *cells)
+{
+    db_spill_t *p;
+    FILE *out;
+    size_t runs, written;
+    unsigned int i, dest;
+    db_status_t status;
+    p = s->spill;
+    dest = 2 - p->base;
+    written = 0;
+    runs = p->runs;
+    while (runs) {
+        status = output_tape(s, dest + (unsigned int)(written % 2), &out);
+        if (status != DB_OK) return status;
+        status = merge_pair(s, out, runs > 1, cells);
+        if (status != DB_OK) return status;
+        runs -= runs > 1 ? 2 : 1;
+        written++;
+    }
+    for (i = p->base; i < p->base + 2; i++) {
+        fclose(p->tape[i]);
+        p->tape[i] = NULL;
+    }
+    p->base = dest;
+    p->runs = written;
+    status = rewind_inputs(s);
+    if (status == DB_OK) s->sort_stats.merge_passes++;
+    return status;
+}
+
+db_status_t db_sort_read(db_stmt_t *s)
+{
+    db_spill_t *p;
+    db_status_t status;
+    p = s->spill;
+    if (p->exhausted) return DB_DONE;
+    status = read_row(s, p->tape[p->base], s->candidate, &p->batch_text);
+    if (status == DB_DONE) p->exhausted = 1;
+    return status;
+}
+
+db_status_t db_sort_finish(db_stmt_t *s)
+{
+    db_spill_t *p;
+    db_value_t *cells;
+    db_status_t status;
+    size_t i;
+    p = s->spill;
+    if (!p) {
+        s->sort_stats.method = DB_SORT_MEMORY;
+        sort_run(s);
+        return DB_OK;
+    }
+    status = flush_run(s);
+    ds_vec_destroy(&s->results);
+    if (status != DB_OK) return status;
+    status = rewind_inputs(s);
+    if (status != DB_OK) return status;
+    cells = (db_value_t *)db_alloc(s->db, 2 * s->results.elem_size);
+    if (!cells) return db_alloc_error(s->db);
+    while (p->runs > 1 && status == DB_OK) status = merge_pass(s, cells);
+    db_free(s->db, cells);
+    if (status != DB_OK) return status;
+    for (i = 0; i < s->offset; i++) {
+        status = db_sort_read(s);
+        db_sort_release_batch(s);
+        if (status == DB_DONE) break;
+        if (status != DB_ROW) return status;
+    }
+    return DB_OK;
+}

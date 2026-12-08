@@ -12,7 +12,7 @@
     exit(EXIT_FAILURE); } } while (0)
 
 enum fault { COUNT, FAIL_BEFORE, STOP_BEFORE, STOP_AFTER };
-enum operation { BOOTSTRAP, COMMIT_TX, CHECKPOINT_DB };
+enum operation { BOOTSTRAP, COMMIT_TX, CHECKPOINT_DB, VACUUM_DB };
 static int armed, boundary, target;
 static enum fault action;
 static const char directory[] = "live";
@@ -109,7 +109,11 @@ static void baseline(enum operation op)
     CHECK(sql(db, "CREATE TABLE accounts(id INT PRIMARY KEY, n INT)") == DB_OK);
     CHECK(sql(db, "INSERT INTO accounts VALUES (1,100),(2,200)") == DB_OK);
     CHECK(sql(db, "COMMIT") == DB_OK);
-    if (op == CHECKPOINT_DB) { stage(db); CHECK(sql(db, "COMMIT") == DB_OK); }
+    if (op >= CHECKPOINT_DB) { stage(db); CHECK(sql(db, "COMMIT") == DB_OK); }
+    if (op == VACUUM_DB) {
+        CHECK(sql(db, "UPDATE accounts SET n=n") == DB_OK);
+        CHECK(db_checkpoint(db) == DB_OK);
+    }
     CHECK(db_close(db) == DB_OK);
 }
 
@@ -125,6 +129,7 @@ static void child_run(enum operation op)
     armed = 1;
     if (op == BOOTSTRAP) status = db_open_live(NULL, directory, &db);
     else if (op == COMMIT_TX) status = sql(db, "COMMIT");
+    else if (op == VACUUM_DB) status = db_vacuum(db);
     else status = db_checkpoint(db);
     armed = 0; seen = boundary;
     if (action == COUNT) CHECK(status == DB_OK);
@@ -135,6 +140,13 @@ static void child_run(enum operation op)
         } else {
             CHECK(status == DB_IO && db_in_transaction(db));
             CHECK(sql(db, "ROLLBACK") == DB_OK);
+        }
+    }
+    if (action == FAIL_BEFORE && op == VACUUM_DB) {
+        if (status == DB_IO_UNCERTAIN) CHECK(db_vacuum(db) == DB_IO_UNCERTAIN);
+        else {
+            CHECK(status == DB_IO || status == DB_OK);
+            CHECK(sql(db, "UPDATE accounts SET n=n WHERE id=3") == DB_OK);
         }
     }
     if (db != NULL) CHECK(db_close(db) == DB_OK);
@@ -190,7 +202,7 @@ static int trial(enum operation op, enum fault how, int which, int total)
     code = WEXITSTATUS(status);
     if (how == COUNT) CHECK(code > 100 && code < 170);
     else CHECK(code == (how == FAIL_BEFORE ? 0 : 80));
-    new_state = how == COUNT || op == CHECKPOINT_DB;
+    new_state = how == COUNT || op >= CHECKPOINT_DB;
     /* In this process-exit model the kernel retains a written commit
      * marker. The final two commit operations are marker write and fsync. */
     if (op == COMMIT_TX && how != COUNT)
@@ -207,13 +219,13 @@ int main(void)
     int op, how, i, total, cases;
     CHECK(mkdtemp(temp) != NULL && chdir(temp) == 0);
     cases = 0;
-    for (op = BOOTSTRAP; op <= CHECKPOINT_DB; op++) {
+    for (op = BOOTSTRAP; op <= VACUUM_DB; op++) {
         total = trial((enum operation)op, COUNT, 0, 0);
         for (i = 1; i <= total; i++)
             for (how = FAIL_BEFORE; how <= STOP_AFTER; how++)
                 cases += trial((enum operation)op, (enum fault)how, i, total);
     }
     CHECK(chdir("..") == 0 && rmdir(temp) == 0);
-    printf("Live bootstrap, commit and checkpoint fault cases passed: %d\n", cases);
+    printf("Live bootstrap, commit, checkpoint and vacuum fault cases passed: %d\n", cases);
     return 0;
 }

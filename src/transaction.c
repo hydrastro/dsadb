@@ -64,6 +64,7 @@ db_status_t db_control(db_stmt_t *stmt)
     db_savepoint_t *found;
     size_t n;
     db = stmt->db;
+    if (stmt->kind == ST_VACUUM) return db_vacuum(db);
     if (stmt->kind == ST_CHECKPOINT) return db_checkpoint(db);
     if (stmt->kind == ST_BEGIN) {
         if (db->transaction) return db_fail(db, DB_STATE, 0, "transaction already active");

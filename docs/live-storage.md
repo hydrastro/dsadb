@@ -18,6 +18,7 @@ forking. Calls on a handle require external serialization.
 | RELEASE [SAVEPOINT] name | Releases the latest matching savepoint and its descendants. |
 | COMMIT [WORK] | Emits the transaction's change records and calls the DSA WAL sync. A successful sync acknowledges the commit. |
 | ROLLBACK [WORK] or close | Discards uncommitted changes. Closing first requires all statements to be finalized. |
+| VACUUM | Rewrites the live catalog and rows through the WAL, packs deleted slots, then checkpoints. Requires an idle database. |
 | CHECKPOINT | Copies committed pages to the home store and restarts the WAL. Requires an idle live database. |
 
 An ordinary statement error leaves the existing transaction active. A failed
@@ -78,8 +79,23 @@ Checkpointing moves committed pages home, retaining that history. Long
 transactions also retain row versions needed for rollback. The working set,
 journal and DSA allocations share the configured memory budget.
 
-For an offline compact copy, export a snapshot and seed a fresh live directory
-with `--database new-directory --load backup.snap </dev/null`. The export
-includes only current rows. Verify the fresh copy before switching callers.
-Concurrent handles, automatic history compaction, on-demand table pages and
-row-version garbage collection are future storage work.
+### Compact a live directory
+
+```sh
+nix run . -- --database /path/to/demo.db -e 'VACUUM;'
+```
+
+VACUUM rewrites current rows from page zero and cuts off the obsolete tail
+inside one WAL transaction. Before the commit sync, an error discards the
+staged rewrite. A failed commit sync requires closing and reopening the
+handle with the usual uncertain-outcome rules. After a successful commit,
+the engine packs row slots and updates primary-key positions without an
+allocation. It then checkpoints and checks that physical tails were reclaimed.
+If the checkpoint returns an error after commit, the compact image remains
+recoverable. Retrying maintenance is safe.
+
+Prepared statements retain their table bindings. An active cursor returns
+DB_BUSY and an explicit transaction returns DB_STATE. An in-memory VACUUM
+packs row slots. Vector capacity may remain allocated for later inserts.
+The rewrite may temporarily need space for both the existing store and the
+compact image. Automatic compaction and on-demand table pages remain open.

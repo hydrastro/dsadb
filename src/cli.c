@@ -28,7 +28,19 @@ static void print_text(const db_text_t *text)
     }
 }
 
-static int run_statement(db_t *db, const char *sql)
+static void print_sort_stats(const db_stmt_t *s)
+{
+    static const char *const methods[] = { "none", "memory", "top-n", "external" };
+    db_sort_stats_t stats;
+    db_sort_stats(s, &stats);
+    if (stats.method == DB_SORT_NONE) return;
+    fprintf(stderr, "sort=%s input=%lu runs=%lu passes=%lu duplicates_removed=%lu\n",
+            methods[stats.method], (unsigned long)stats.input_rows,
+            (unsigned long)stats.initial_runs, (unsigned long)stats.merge_passes,
+            (unsigned long)stats.duplicates_removed);
+}
+
+static int run_statement(db_t *db, const char *sql, int show_stats)
 {
     db_stmt_t *stmt;
     const db_batch_t *batch;
@@ -60,11 +72,12 @@ static int run_statement(db_t *db, const char *sql)
         }
         if (status != DB_DONE) { report_error(db); db_finalize(stmt); return 0; }
     }
+    if (show_stats) print_sort_stats(stmt);
     db_finalize(stmt);
     return 1;
 }
 
-static int run_script(db_t *db, const char *argument)
+static int run_script(db_t *db, const char *argument, int show_stats)
 {
     char *buffer;
     size_t used;
@@ -99,7 +112,7 @@ static int run_script(db_t *db, const char *argument)
         else if (ch == '\'' || ch == '"') { quote = ch; meaningful = 1; }
         else if (ch == ';') {
             buffer[used] = '\0';
-            if (meaningful && !run_statement(db, buffer)) { ok = 0; break; }
+            if (meaningful && !run_statement(db, buffer, show_stats)) { ok = 0; break; }
             used = 0; meaningful = 0;
         } else if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' && ch != '\f') meaningful = 1;
         previous = ch;
@@ -107,7 +120,7 @@ static int run_script(db_t *db, const char *argument)
     }
     if (ok && argument == NULL && ferror(stdin)) { fputs("input error\n", stderr); ok = 0; }
     if (ok && used != 0 && (meaningful || quote || comment == 2)) {
-        buffer[used] = '\0'; ok = run_statement(db, buffer);
+        buffer[used] = '\0'; ok = run_statement(db, buffer, show_stats);
     }
     free(buffer);
     return ok;
@@ -119,18 +132,34 @@ int main(int argc, char **argv)
     const char *argument;
     const char *load_path, *save_path, *directory;
     db_status_t status;
-    int ok, i;
+    size_t sort_memory;
+    const char *digit;
+    int ok, i, sort_set, show_stats;
+    const char *temp_directory;
+    temp_directory = NULL; show_stats = 0;
+    sort_set = 0; sort_memory = 0;
     argument = load_path = save_path = directory = NULL;
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
         puts("dsadb " DB_VERSION " (C89; snapshot format 1)"); return EXIT_SUCCESS;
     }
     for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--sort-stats") == 0) { show_stats = 1; continue; }
         if (i + 1 == argc) goto usage;
         if (strcmp(argv[i], "-e") == 0 && argument == NULL) argument = argv[++i];
         else if (strcmp(argv[i], "--database") == 0 && directory == NULL) directory = argv[++i];
         else if (strcmp(argv[i], "--load") == 0 && load_path == NULL) load_path = argv[++i];
         else if (strcmp(argv[i], "--save") == 0 && save_path == NULL) save_path = argv[++i];
-        else goto usage;
+        else if (strcmp(argv[i], "--temp-dir") == 0 && !temp_directory) temp_directory = argv[++i];
+        else if (strcmp(argv[i], "--sort-memory") == 0 && !sort_set) {
+            digit = argv[++i];
+            if (!*digit) goto usage;
+            for (; *digit; digit++) {
+                if (*digit < '0' || *digit > '9' ||
+                    sort_memory > ((size_t)-1 - (size_t)(*digit - '0')) / 10) goto usage;
+                sort_memory = sort_memory * 10 + (size_t)(*digit - '0');
+            }
+            sort_set = 1;
+        } else goto usage;
     }
     if (directory != NULL)
         status = load_path ? db_seed_live(NULL, directory, load_path, &db) : db_open_live(NULL, directory, &db);
@@ -140,7 +169,11 @@ int main(int argc, char **argv)
                 directory ? directory : (load_path ? load_path : "database"));
         return EXIT_FAILURE;
     }
-    ok = run_script(db, argument);
+    if (sort_set) db_set_sort_memory(db, sort_memory);
+    if (temp_directory && db_set_temp_directory(db, temp_directory) != DB_OK) {
+        report_error(db); db_close(db); return EXIT_FAILURE;
+    }
+    ok = run_script(db, argument, show_stats);
     if (ok && db_in_transaction(db)) {
         fputs("uncommitted transaction at end of script; rolled back\n", stderr); ok = 0;
     }
@@ -150,6 +183,6 @@ int main(int argc, char **argv)
     db_close(db);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 usage:
-    fputs("usage: dsadb [--database DIR] [--load FILE] [--save FILE] [-e 'SQL; ...'] | --version\n", stderr);
+    fputs("usage: dsadb [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--sort-stats] [-e 'SQL; ...'] | --version\n", stderr);
     return EXIT_FAILURE;
 }

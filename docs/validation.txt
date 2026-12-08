@@ -1,3 +1,56 @@
+DSA DB 0.7.0 validation, 2026-12-08
+
+Baseline              e8912c9 (0.6.0 checkpoint), verified source manifest
+Host                  x86_64-linux, GCC 14.2.0
+Nix                   2.28.5, locked GCC 15.2.0 toolchain
+DSA                   hydrastro/dsa 89d67ce1417fa0e2f115034e9b329c5fc9841486
+
+Native strict C89 and locked Nix
+  make -j5 DSA_DIR=../dsa test test-differential
+  nix flake check --no-write-lock-file -L
+  The C API suite passed 79,094 assertions, including 5,000 deterministic
+  parser mutations and 271 injected relational allocation failures. The
+  differential suite passed 2,534 comparisons with SQLite or expected
+  pagination derived from its ordered results. It exercised binary text,
+  NULLs, multiple run sizes, memory-only execution, joins and aggregate filters.
+  The packaged flake was checked on x86_64 Linux using the local Nix store
+  with build sandboxing disabled. No aarch64-linux execution was performed.
+
+Bounded memory and I/O
+  A 64 KiB database evaluated an 80-by-80 cross join and returned all 1,600
+  distinct pairs in exact order. The counters accounted for all 6,400
+  candidates and 4,800 duplicates. The original 10,000-row ORDER BY stress
+  case also passes. Two concurrent cursors exercised independent binary-text
+  views, cancellation, reset, and ties spanning several single batches.
+  The stdio harness injected 248 failures in open, buffer setup, reads,
+  writes, flushes and seeks. Each failure released file handles and the
+  read guard, permitted a write, and allowed reuse of the prepared query.
+  It also exercised a missing temporary directory and, for an unprivileged
+  process, an unwritable directory, then restored access and reran the query.
+
+Durability and compatibility
+  114 real bootstrap, commit, checkpoint and compaction syscall-failure or
+  process-exit cases passed, plus 660 simulated storage crashes over DSA's
+  fault store and 6 standalone snapshot publication cases. The live CLI
+  suite ran 160 invocations including 60 SQLite-checked transactions.
+  After deleting 83 of 84 large payloads and replacing the last payload
+  with a short string, VACUUM reduced the home file from over 4 MiB to
+  one 4,096-byte page. The restarted WAL contained 8,192 bytes.
+  Original 0.6.0 and 0.7.0 binaries read the supplied three-account demo.
+  A 0.6.0 snapshot opened in 0.7.0. After updates, deletion, compaction
+  and a new durable commit, 0.6.0 read both the live directory and a
+  0.7.0 snapshot. An additional 0.6.0 write reopened successfully in 0.7.0.
+
+Dynamic checks
+  ASan and UBSan instrumented DSA and dsadb, including the C and CLI suites
+  and the SQLite comparison suite. LeakSanitizer cannot attach under the
+  host tracer. Valgrind Memcheck 3.24.0 independently completed test-db
+  (53,538 allocations/frees) and test-sort-io (12,501 allocations/frees).
+  Both reported zero errors, zero live heap bytes and only the three standard
+  descriptors at exit. Physical hardware power loss was not tested.
+
+Historical validation follows.
+
 DSA DB 0.5.0 validation
 
 The x86_64-linux Nix flake check passed using the locked inputs. The host

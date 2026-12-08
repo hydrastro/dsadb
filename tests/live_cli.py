@@ -80,6 +80,8 @@ with tempfile.TemporaryDirectory() as tmp:
         script = ";".join(statements)
         oracle.executescript(script)
         run("--database", live, "-e", script)
+        if txn % 9 == 0:
+            run("--database", live, "-e", "VACUUM")
         if txn % 7 == 0:
             run("--database", live, "-e", "CHECKPOINT")
         assert query(live) == sorted(oracle.execute("SELECT id,n FROM t"))
@@ -102,6 +104,11 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (big / "dsadb.pages").stat().st_size == size
     assert (big / "dsadb.wal").stat().st_size == 4 * 4096
     assert run("--database", big, "-e", "SELECT s FROM payload WHERE k=83").stdout == b"s\nsmall\n"
+    run("--database", big, "-e", "DELETE FROM payload WHERE k<83; VACUUM")
+    assert (big / "dsadb.pages").stat().st_size == 4096
+    assert (big / "dsadb.wal").stat().st_size == 8192
+    run("--database", big, "-e", "UPDATE payload SET k=84 WHERE k=83; INSERT INTO payload VALUES (85,'after')")
+    assert run("--database", big, "-e", "SELECT k,s FROM payload ORDER BY k").stdout == b"k\ts\n84\tsmall\n85\tafter\n"
     # Missing or damaged established members fail closed.
     (copy / "dsadb.wal").unlink()
     assert b"CORRUPT" in run("--database", copy, expected=1).stderr

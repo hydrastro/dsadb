@@ -48,6 +48,8 @@ db_status_t db_open(const db_config_t *config, db_t **out)
     if (db == NULL) return DB_NOMEM;
     memset(db, 0, sizeof(*db));
     db->config = chosen;
+    db->sort_memory = chosen.memory_limit / 8;
+    if (db->sort_memory > 1048576UL) db->sort_memory = 1048576UL;
     db->used = db->peak = sizeof(*db);
     db_memory_init(db);
     ds_vec_init(&db->journal, sizeof(db_change_t), &db->context);
@@ -111,6 +113,7 @@ db_status_t db_close(db_t *db)
     ds_vec_destroy(&db->journal);
     ds_vec_destroy(&db->savepoints);
     db_live_close(db);
+    db_free(db, db->temp_directory);
     config = db->config;
     config.release(db, config.allocator_user);
     return DB_OK;
@@ -121,6 +124,31 @@ void db_memory_stats(const db_t *db, db_memory_stats_t *out)
 {
     if (db == NULL || out == NULL) return;
     out->used = db->used; out->peak = db->peak; out->limit = db->config.memory_limit;
+}
+
+void db_set_sort_memory(db_t *db, size_t bytes)
+{
+    if (db) db->sort_memory = bytes;
+}
+
+db_status_t db_set_temp_directory(db_t *db, const char *path)
+{
+    char *copy;
+    if (!db) return DB_ERROR;
+    db_clear_error(db);
+    if (path && !*path) return db_fail(db, DB_ERROR, 0, "empty temporary directory path");
+    copy = path ? db_copy(db, path, strlen(path)) : NULL;
+    if (path && !copy) return db_alloc_error(db);
+    db_free(db, db->temp_directory);
+    db->temp_directory = copy;
+    return DB_OK;
+}
+
+void db_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out)
+{
+    if (!out) return;
+    if (stmt) *out = stmt->sort_stats;
+    else memset(out, 0, sizeof(*out));
 }
 
 db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
@@ -138,6 +166,7 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     stmt = (db_stmt_t *)db_calloc(db, 1, sizeof(*stmt));
     if (stmt == NULL) return db_alloc_error(db);
     stmt->db = db; stmt->limit = DB_NONE; stmt->point_row = DB_NONE;
+    stmt->sort_memory = db->sort_memory;
     db->statements++;
     ds_vec_init(&stmt->columns, sizeof(db_column_t), &db->context);
     ds_vec_init(&stmt->projections, sizeof(db_projection_t), &db->context);
@@ -149,6 +178,10 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     ds_vec_init(&stmt->order, sizeof(db_order_t), &db->context);
     ds_vec_init(&stmt->aggregates, sizeof(db_aggregate_t), &db->context);
     ds_vec_init(&stmt->parameters, sizeof(db_parameter_t), &db->context);
+    if (db->temp_directory) {
+        stmt->temp_directory = db_arena_copy(stmt, db->temp_directory, strlen(db->temp_directory));
+        if (!stmt->temp_directory) { db_finalize(stmt); return db_alloc_error(db); }
+    }
     status = db_parse(stmt, sql, size);
     if (status == DB_OK) status = db_compile(stmt);
     if (status != DB_OK) { db_finalize(stmt); return status; }
@@ -240,12 +273,18 @@ db_status_t db_clear_bindings(db_stmt_t *stmt)
 
 static void release_guard(db_stmt_t *stmt)
 {
+    size_t i;
     if (stmt->read_guard) {
+        if (stmt->tie_row) {
+            for (i = 0; i < stmt->result_width; i++) db_value_release(stmt->db, &stmt->tie_row[i]);
+            db_free(stmt->db, stmt->tie_row); stmt->tie_row = NULL;
+        }
+        db_sort_close(stmt);
         db_drop_join_hashes(stmt);
         ds_vec_destroy(&stmt->results);
         if (stmt->candidate) {
             if (stmt->keep) ds_min_max_heap_destroy(&stmt->best);
-            if (stmt->distinct) ds_swiss_map_destroy(&stmt->output_set);
+            if (stmt->distinct && !stmt->sorted_distinct) ds_swiss_map_destroy(&stmt->output_set);
             db_free(stmt->db, stmt->candidate);
             stmt->candidate = NULL;
         }
@@ -265,7 +304,8 @@ static void restart_cursor(db_stmt_t *stmt)
     stmt->position = stmt->matched = stmt->emitted = stmt->changes = 0;
     stmt->point_row = DB_NONE; stmt->cancelled = 0;
     stmt->join_depth = stmt->result_position = 0;
-    stmt->materialized = 0;
+    stmt->materialized = stmt->ties_done = 0;
+    memset(&stmt->sort_stats, 0, sizeof(stmt->sort_stats));
     for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
         db_join_t *join;
         join = (db_join_t *)ds_vec_at(&stmt->joins, i);

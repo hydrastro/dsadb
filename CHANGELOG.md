@@ -1,3 +1,25 @@
+# 0.7.0 — external DISTINCT, row limiting and compaction
+
+- SELECT DISTINCT shares the external ORDER BY sorter. It removes duplicate
+  projected tuples within each run and again when merging pairs of runs.
+- FETCH FIRST/NEXT supports ONLY and WITH TIES. Peer comparisons use the
+  user-specified ORDER BY keys across batch and temporary-file boundaries.
+- IS [NOT] DISTINCT FROM and Boolean truth tests work in expressions and
+  predicates. Primary-key and hash joins can use equality conjuncts alongside
+  residual ON or WHERE conditions. NULL-safe hash joins retain matching NULLs.
+- Embedders can choose a temporary directory per prepared plan and inspect
+  execution counters. The CLI exposes `--temp-dir` and `--sort-stats`.
+- VACUUM compacts committed history and deleted row slots in the existing
+  live format. The supplied demo includes its readiness marker in Git clones.
+- Added real stdio fault injection, allocator sweeps, constrained-memory and
+  text-lifetime checks, cross-version reads, crash trials and SQLite comparisons.
+
+# 0.6.0 — disk-backed ORDER BY
+
+Full ordering can spill to temporary runs using the existing SQL comparator.
+The embedded API and CLI accept a run-size target. Oversized top-N windows
+can use the external sort. Snapshot and WAL formats remain compatible.
+
 # 0.5.0 — hash joins and grouped expressions
 
 Unindexed column equality joins build a temporary hash table through DSA.

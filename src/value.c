@@ -45,11 +45,12 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                 a = (int)stmt->stack[--top].integer;
             }
             if (ins->op == OP_IS_NULL || ins->op == OP_IS_NOT_NULL) result = DB_BOOLEAN;
-            else if (ins->op == OP_NOT || ins->op == OP_AND || ins->op == OP_OR) {
+            else if ((ins->op >= OP_IS_TRUE && ins->op <= OP_IS_NOT_UNKNOWN) ||
+                     ins->op == OP_NOT || ins->op == OP_AND || ins->op == OP_OR) {
                 if (!accepts(a, DB_BOOLEAN) || !accepts(b, DB_BOOLEAN))
                     return db_fail(stmt->db, DB_TYPE, ins->offset, "logical operators require BOOLEAN");
                 result = DB_BOOLEAN;
-            } else if (ins->op >= OP_EQ && ins->op <= OP_GE) {
+            } else if (ins->op >= OP_EQ && ins->op <= OP_NOT_DISTINCT) {
                 if (a != b && a != DB_NULL && b != DB_NULL &&
                     a != DB_UNKNOWN && b != DB_UNKNOWN)
                     return db_fail(stmt->db, DB_TYPE, ins->offset, "comparison operands have different types");
@@ -135,6 +136,19 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
 {
     int comparison;
     db_value_clear(out);
+    if (op == OP_DISTINCT || op == OP_NOT_DISTINCT) {
+        out->type = DB_BOOLEAN;
+        out->integer = (db_compare_values(a, b) == 0) == (op == OP_NOT_DISTINCT);
+        return DB_OK;
+    }
+    if (op >= OP_IS_TRUE && op <= OP_IS_NOT_UNKNOWN) {
+        int test;
+        test = a->type == DB_NULL ? 2 : (a->integer ? 0 : 1);
+        out->type = DB_BOOLEAN;
+        out->integer = op <= OP_IS_UNKNOWN ? test == (int)(op - OP_IS_TRUE) :
+                                             test != (int)(op - OP_IS_NOT_TRUE);
+        return DB_OK;
+    }
     if (op == OP_IS_NULL || op == OP_IS_NOT_NULL) {
         out->type = DB_BOOLEAN;
         out->integer = (a->type == DB_NULL) == (op == OP_IS_NULL);
