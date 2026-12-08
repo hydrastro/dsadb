@@ -109,7 +109,10 @@ def main(path):
         nonlocal compared
         actual = query(sql, bindings, retained)
         expected = oracle.execute(sql, bindings).fetchall()
-        assert collections.Counter(actual) == collections.Counter(expected), (sql, bindings, actual, expected)
+        if " ORDER BY " in sql.upper():
+            assert actual == expected, (sql, bindings, actual, expected)
+        else:
+            assert collections.Counter(actual) == collections.Counter(expected), (sql, bindings, actual, expected)
         compared += 1
 
     try:
@@ -167,6 +170,107 @@ def main(path):
             for offset in [0, 1, 2]:
                 compare(f"SELECT label FROM sample WHERE id = 1 LIMIT {limit} OFFSET {offset}")
         compare("SELECT label FROM sample WHERE label = ?", ["a\x00b"])
+        # Exact ordering, including NULL placement, binary text and batch boundaries.
+        for key in ["b", "n", "label", "n+id", "n IS NULL", "id/3"]:
+            for direction in ["ASC", "DESC"]:
+                for placement in ["", " NULLS FIRST", " NULLS LAST"]:
+                    for window in ["", " LIMIT 1", " LIMIT 131 OFFSET 17", " LIMIT 7 OFFSET 999"]:
+                        compare(f"SELECT id, label FROM sample ORDER BY {key} {direction}{placement}, id{window}")
+        for cols in ["n", "b", "label", "b, label", "label, b", "n+1 AS x"]:
+            compare(f"SELECT DISTINCT {cols} FROM sample")
+        compare("SELECT DISTINCT label,b FROM sample ORDER BY 1 DESC NULLS FIRST, 2")
+        compare("SELECT DISTINCT n+1 AS x FROM sample ORDER BY n+1")
+        compare("SELECT id AS n FROM sample ORDER BY n DESC")
+        compare("SELECT b, label FROM sample GROUP BY b, label ORDER BY 1, 2")
+        for keys in ["label", "b", "label,b", "n,b"]:
+            for filt in ["", " WHERE id<0", " WHERE id<-100", " WHERE n IS NULL"]:
+                for having in ["", " HAVING COUNT(*) > 1", " HAVING SUM(id)>1 OR MIN(n) IS NULL"]:
+                    compare(f"SELECT {keys}, COUNT(*), COUNT(n), SUM(n+1), MIN(label), MAX(b)"
+                            f" FROM sample{filt} GROUP BY {keys}{having} ORDER BY {keys}")
+        for filt in ["", " WHERE id=2", " WHERE id=12345", " WHERE n IS NULL"]:
+            compare("SELECT COUNT(*), COUNT(n), SUM(n), MIN(label), MAX(id), "
+                    f"COUNT(*)-COUNT(n) FROM sample{filt}")
+        compare("SELECT COUNT(*), MIN(NULL), SUM(1) WHERE FALSE")
+        compare("SELECT COUNT(*) HAVING COUNT(*)>0")
+        compare("SELECT COUNT(*) FROM sample GROUP BY b HAVING COUNT(*) > 7 ORDER BY 1")
+        compare("SELECT DISTINCT COUNT(n)>0 FROM sample GROUP BY label ORDER BY 1")
+        compare("CREATE TABLE lookup(id INTEGER PRIMARY KEY, label TEXT, b BOOLEAN)")
+        for i in range(-10, 17):
+            compare("INSERT INTO lookup VALUES (?,?,?)", (i, rng.choice([None, "", "one", "a\x00b"]),
+                                                          rng.choice([True, False, None])))
+        compare("DELETE FROM lookup WHERE id=1 OR id=6")
+        compare("CREATE TABLE empty(k INT)")
+        for join in ["JOIN", "LEFT JOIN", "LEFT OUTER JOIN"]:
+            for cond in ["s.id=l.id", "l.id=s.n", "s.n=l.id", "s.label=l.label AND s.b=l.b"]:
+                for filt in ["", " WHERE l.id IS NULL", " WHERE s.id<0", " WHERE s.id=2"]:
+                    compare(f"SELECT s.id,l.id,l.label FROM sample AS s {join} lookup l "
+                            f"ON {cond}{filt} ORDER BY s.id,l.id")
+                    compare(f"SELECT s.b,COUNT(l.id),MIN(l.label),SUM(l.id) FROM sample s "
+                            f"{join} lookup l ON {cond}{filt} GROUP BY s.b ORDER BY 1")
+        compare("SELECT x.id, y.id FROM lookup x CROSS JOIN lookup y ORDER BY 1,2 LIMIT 139 OFFSET 3")
+        compare("SELECT * FROM lookup x LEFT JOIN lookup y ON y.id=x.id ORDER BY x.id")
+        compare("SELECT x.id FROM lookup x LEFT JOIN empty e ON x.id=e.k WHERE e.k IS NULL ORDER BY 1")
+        compare("SELECT COUNT(*) FROM empty e LEFT JOIN lookup l ON e.k=l.id")
+        compare("SELECT x.id FROM lookup x JOIN lookup y ON NULL")
+        compare("SELECT COUNT(*) FROM sample s LEFT JOIN lookup l ON l.b WHERE l.id IS NULL")
+        compare("SELECT b, COUNT(n) AS c FROM sample GROUP BY b HAVING COUNT(*)>0 ORDER BY c, b")
+        compare("SELECT MIN(?), MAX(?), SUM(?) FROM lookup", ["a\x00b", 7, None])
+        compare("SELECT ? AS k, COUNT(*) FROM lookup HAVING MAX(id)>? ORDER BY k", ["text", 0])
+        for distinct_arg in ["n", "label", "b", "id/3", "NULL"]:
+            for where in ["", " WHERE id<0", " WHERE id=12345"]:
+                compare(f"SELECT COUNT(DISTINCT {distinct_arg}),COUNT(ALL {distinct_arg}) "
+                        f"FROM sample{where}")
+                compare(f"SELECT b, COUNT(DISTINCT {distinct_arg}), SUM(DISTINCT n), MIN(DISTINCT label) "
+                        f"FROM sample{where} GROUP BY b HAVING COUNT(DISTINCT {distinct_arg})>=0 "
+                        "ORDER BY 2,1 LIMIT 2 OFFSET 1")
+        compare("SELECT DISTINCT label,b FROM sample ORDER BY 1 DESC NULLS FIRST,2 LIMIT 7 OFFSET 3")
+        compare("SELECT label, COUNT(DISTINCT n), COUNT(DISTINCT b), SUM(DISTINCT n) FROM sample "
+                "GROUP BY label ORDER BY COUNT(DISTINCT n) DESC,label")
+        compare("SELECT s.label, COUNT(DISTINCT l.label), SUM(DISTINCT l.id), MAX(DISTINCT s.n) "
+                "FROM sample s LEFT JOIN lookup l ON l.b=s.b GROUP BY s.label ORDER BY 1")
+        # Group keys are evaluated on each input row. A final expression can
+        # use the complete key or combine multiple keys after aggregation.
+        for key in ["id/17", "n IS NULL", "id+n", "n<0 OR b", "label"]:
+            for group in [key, "bucket", "1"]:
+                for window in ["", " LIMIT 5 OFFSET 2"]:
+                    compare(f"SELECT {key} AS bucket, COUNT(*) AS hits, "
+                            "COUNT(DISTINCT label) FILTER (WHERE n>0) AS labels, "
+                            "SUM(id) FILTER (WHERE b IS NULL) AS subtotal "
+                            f"FROM sample GROUP BY {group} HAVING COUNT(*)>0 "
+                            f"ORDER BY hits DESC, bucket{window}")
+        compare("SELECT (id/17)+1 AS k, MAX(n) FROM sample GROUP BY id/17 "
+                "HAVING id/17>=0 ORDER BY id/17+1")
+        compare("SELECT (id/17)+(id/19),COUNT(*) FROM sample GROUP BY id/17,id/19 ORDER BY 1,2")
+        compare("SELECT b AS n, COUNT(*) FROM sample GROUP BY n,b ORDER BY 1,2")
+        compare("SELECT COUNT(*) FILTER (WHERE FALSE), SUM(1/0) FILTER (WHERE FALSE), "
+                "COUNT(*) FILTER (WHERE NULL), MIN(n) FILTER (WHERE TRUE) FROM sample")
+        for cond in ["TRUE", "FALSE", "NULL", "n>0", "b", "b IS NULL", "id>n"]:
+            for filt in ["", " WHERE id=12345", " WHERE id>0"]:
+                compare(f"SELECT COUNT(*) FILTER (WHERE {cond}), COUNT(DISTINCT n) FILTER (WHERE {cond}), "
+                        f"SUM(n) FILTER (WHERE {cond}), MAX(label) FILTER (WHERE {cond}) FROM sample{filt}")
+        compare("SELECT s.id/10 AS k, COUNT(l.id) FILTER (WHERE l.b), "
+                "COUNT(DISTINCT s.n) FILTER (WHERE l.id IS NULL) FROM sample s LEFT JOIN lookup l "
+                "ON l.id=s.id GROUP BY 1 HAVING COUNT(*) FILTER (WHERE s.b)>0 ORDER BY k")
+        compare("SELECT COUNT(*) FROM sample GROUP BY ? ORDER BY 1", [None])
+        compare("SELECT id/? AS bucket, COUNT(*) FILTER (WHERE n>?) FROM sample "
+                "GROUP BY 1 ORDER BY 1", [17, 100])
+        for left, right in [("s.label","l.label"), ("s.b","l.b"), ("s.n","l.id")]:
+            for join in ["JOIN", "LEFT JOIN"]:
+                compare(f"SELECT s.id,l.id FROM sample s {join} lookup l ON {left}={right} "
+                        "WHERE s.id<0 ORDER BY 1,2")
+                compare(f"SELECT s.id,COUNT(l.id) FILTER (WHERE l.id>=0) FROM sample s {join} "
+                        f"lookup l ON {right}={left} GROUP BY 1 ORDER BY 1 DESC LIMIT 8")
+        # Chained joins resume across batches and null-extend each input independently.
+        for first in ["JOIN", "LEFT JOIN"]:
+            for second in ["JOIN", "LEFT JOIN"]:
+                for on in ["l.id=r.id", "s.n=r.id", "l.label=r.label", "l.b AND r.b"]:
+                    compare(f"SELECT s.id,l.*,r.* FROM sample s {first} lookup l ON l.id=s.id "
+                            f"{second} lookup r ON {on} ORDER BY s.id,l.id,r.id")
+                    compare(f"SELECT l.b,COUNT(r.id),SUM(l.id) FROM sample s "
+                            f"{first} lookup l ON l.id=s.id {second} lookup r ON {on} "
+                            "GROUP BY l.b ORDER BY 2 DESC,1 LIMIT 2 OFFSET 1")
+        compare("SELECT a.id,b.id,c.id FROM lookup a CROSS JOIN lookup b LEFT JOIN lookup c "
+                "ON c.id=a.id+b.id ORDER BY 1 DESC, 2 ASC, 3 LIMIT 143 OFFSET 77")
         # Explicit transactions on both engines. Inspect the full result
         # after each release, partial rollback and final commit or rollback.
         oracle.commit()

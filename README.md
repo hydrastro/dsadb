@@ -1,15 +1,10 @@
-# DSA DB 0.3.1
+# DSA DB 0.5.0
 
-An embedded C89 SQL database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
-Version 0.3.1 removes repeated result-buffer allocation from prepared reads.
-Compatible buffers are reused across executions; explicit `db_reset()` or
-`db_finalize()` releases them. A counted-allocator test verifies 1,000 prepared
-primary-key lookups with zero allocation calls after warmup. See
-[CHANGELOG.md](CHANGELOG.md) for the changes from the supplied 0.3.0 archive.
-
-Version 0.3.0 adds a live single-writer database, durable transactions,
-savepoints, UPDATE and DELETE. Format-1 snapshots from 0.2.0 can be
-imported and exported.
+An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+Queries support chained inner, left outer and cross joins, expression-based
+grouping, filtered aggregates, duplicate elimination and multi-key ordering.
+Version 0.5.0 adds hash joins on unindexed equality columns. The SQL engine
+also uses primary-key index probes and a bounded DSA heap for ordered limits. The embedded API and CLI run the same plans.
 
 ## Build on NixOS
 
@@ -31,10 +26,17 @@ make bench
 ```
 
 The flake builds the engine, static and shared libraries, and CLI. The lock
-file records the exact nixpkgs and DSA inputs. The supplied 0.3.0 release
-records a successful x86_64-linux Nix build and checks. This 0.3.1 update
-preserves that lock file; Nix was unavailable on the update host, so run
-`nix flake check` locally. The flake also declares an aarch64-linux output.
+file pins nixpkgs and DSA. The build targets x86_64-linux and aarch64-linux.
+See [validation](docs/validation.txt) for the platforms and tests run.
+
+Try the joins and aggregation example in a fresh in-memory session.
+
+```sh
+nix run . < examples/sales.sql
+```
+
+It totals each customer's orders, includes customers with no orders, then
+shows the plan and result for the two largest orders.
 
 ### Import a 0.2.0 demo and commit a change
 
@@ -138,7 +140,10 @@ validated target. No C11 atomics, compiler TLS, variable-length arrays, or
 | Mutations | `UPDATE table SET col=expr [, ...] [WHERE predicate]`, `DELETE FROM table [WHERE predicate]` |
 | Transactions | `START TRANSACTION`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` |
 | Live storage | Durable autocommit, explicit grouped commit, DSA WAL recovery, automatic and explicit `CHECKPOINT` |
-| Reads | `SELECT *` or expression projections, optional `FROM`, `WHERE`, `AS` aliases, literal `LIMIT`/`OFFSET` |
+| Reads | Expression projections, `*`, `alias.*`, qualified names, table and column aliases, `WHERE`, `SELECT DISTINCT`, literal `LIMIT`/`OFFSET` |
+| Joins | Chained `[INNER] JOIN ... ON`, `LEFT [OUTER] JOIN ... ON`, `CROSS JOIN`, and self-joins |
+| Aggregation | `GROUP BY` expressions, aliases or ordinals, `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM`, `MIN`, `MAX`, including `DISTINCT` arguments, `FILTER (WHERE ...)` and arithmetic on aggregate results |
+| Ordering | Multi-key `ORDER BY` with expressions, output names or one-based ordinals, `ASC`/`DESC`, `NULLS FIRST`/`NULLS LAST` |
 | Expressions | Parentheses, unary `+`/`-`, `+ - * /`, `= <> != < <= > >=`, `AND OR NOT`, `IS [NOT] NULL` |
 | Literals | Integers, `TRUE`, `FALSE`, `NULL`, single-quoted text with doubled quotes |
 | Names | ASCII unquoted identifiers folded to lowercase; double-quoted identifiers preserved; 1–63 bytes |
@@ -154,11 +159,29 @@ NUL-terminated string.
 
 SQL three-valued logic is implemented. A WHERE predicate retains only TRUE.
 Expression evaluation is eager; logical operators do not promise to avoid
-errors in their other operand. Rows have no guaranteed order. `LIMIT` and
-`OFFSET` apply after filtering.
+errors in their other operand. Only an explicit ORDER BY guarantees ordering.
+Include a unique tie-breaker when paginating. Ordering defaults to NULLs first
+for ascending keys and NULLs last for descending keys. LIMIT and OFFSET apply
+after grouping, HAVING, DISTINCT and ordering.
 
-The current SQL subset covers single-table reads and writes. Joins, sorting,
-aggregates, subqueries and SQL/JSON remain on the SQL roadmap.
+An ON predicate matches only TRUE. LEFT JOIN supplies NULLs for every column
+of an unmatched right input, before WHERE runs. Table aliases replace the
+original qualifier. Ambiguous column references raise a prepare error.
+A query supports up to 64 table references and 64 result columns.
+
+GROUP BY accepts scalar expressions, one-based select-list positions and
+output aliases. For a bare name, an input column takes precedence over an
+output alias. A projected, sorted or HAVING expression can use a complete
+grouping expression or build on it. For example, grouping by `amount/10`
+allows `(amount/10)*10` in the output. Each aggregate can have its own
+`FILTER (WHERE predicate)`. Only TRUE rows contribute, and the engine
+evaluates the argument and applies DISTINCT after the filter. COUNT(*) counts
+rows. All four aggregates with an argument skip NULL. Empty global input gives
+one row with COUNT zero and SUM/MIN/MAX NULL. Empty grouped input produces
+zero rows. SUM uses checked 32-bit integer addition and reports DB_RANGE on a
+running-total overflow. MIN and MAX also accept binary text and booleans.
+With SELECT DISTINCT, ORDER BY keys must identify projected expressions.
+Subqueries, set operations and window functions remain open.
 
 ## Embed it
 
@@ -205,7 +228,7 @@ the next fetch, execute, reset, or finalize on that statement. Check validity
 before reading a vector element; the unused data pointer can be NULL.
 
 Calls on one database require external serialization. Multiple read cursors
-may coexist; an active cursor blocks all writes with `DB_BUSY` until consumed
+may coexist. An active cursor blocks all writes with `DB_BUSY` until consumed
 to `DB_DONE`, reset, cancelled and fetched, or finalized. Cancellation is a
 same-thread cooperative operation between fetches, not a cross-thread flag.
 It does not interrupt an individual long scan. Closing with unfinalized
@@ -237,18 +260,27 @@ was rolled back returns `DB_STATE` when executed again.
 | `ds_context_t` | Custom allocation, memory accounting, hard budget |
 | `ds_arena_t` | Statement SQL data, syntax tree, compilation objects |
 | `ds_vec_t` | Schema, row directory, instructions, parameters, projections, staged rows |
-| `ds_swiss_map_t` | Table catalog |
+| `ds_swiss_map_t` | Catalog, temporary equality join indexes, grouped aggregate states and DISTINCT keys |
+| `ds_min_max_heap_t`, `ds_vec_sort` | Bounded top-N selection and full in-memory ORDER BY |
 | `ds_pager_t`, POSIX page store, `ds_crc32` | Stream snapshot pages through two frames, sync the file and verify page checksums |
 | DSA WAL and fault store | Durable commit, automatic and manual checkpoints, replay, and simulated storage crashes |
 | `ds_rh_map_t` | Integer primary-key index and pending INSERT duplicate detection |
 
-Expressions compile into bytecode during prepare. The first executor
-interprets that bytecode per row and emits column batches. It is not yet a
-vectorized expression engine. A direct primary-key equality with a bound
-parameter or recognized literal selects a hash lookup; more complex
-predicates use a scan. Query scans allocate their result buffers on the first
-execute, reuse them when output types remain compatible, and allocate no
-memory in the row loop.
+Expressions compile to bytecode at prepare. Scans and joins evaluate the
+bytecode per row and return column batches. Simple primary-key equality in
+WHERE can select a point lookup. A join equality between an earlier input
+column and the next table's primary key can select an indexed nested loop.
+For a direct equality with an unindexed right column, the join builds
+a temporary DSA Swiss map from each key to its matching row slots. If the
+build exceeds the memory budget, the executor releases the partial index
+and scans that input. Other join predicates use a nested loop. Ordinary prepared scans and point reads
+reuse compatible result buffers across executions.
+
+Hash groups and DISTINCT sets grow with the number of distinct keys. A full
+ORDER BY buffers qualifying result rows. ORDER BY with a finite LIMIT keeps
+up to LIMIT + OFFSET candidates in a DSA min-max heap. Group and DISTINCT
+state still count separately against the configured memory budget. Queries
+that exceed the budget return DB_LIMIT. Disk spill is future work.
 
 [TPCAS](https://github.com/hydrastro/tpcas) is not a build dependency. The
 inspected revision is a C11 logic parser, not a SQL parser. Meeting the C89

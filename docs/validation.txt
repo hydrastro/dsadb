@@ -1,3 +1,61 @@
+DSA DB 0.5.0 validation
+
+The x86_64-linux Nix flake check passed using the locked inputs. The host
+Make build used GCC 14.2.0 with strict C89 and warnings as errors.
+
+make test test-differential passed with 47,388 C API checks and 2,366 SQLite
+comparisons. The C suite swept 216 allocation failures in relational queries.
+A hash join was exercised with only 256 bytes of nominal budget headroom
+before charging a text binding's allocation header. Its scan fallback
+returned the correct duplicate and NULL-extended rows. The same prepared
+statement picked up updated and deleted rows on re-execution.
+
+ASan and UBSan passed for DSA and the engine, including the SQLite comparison
+suite. LeakSanitizer was disabled under the host's tracing restrictions.
+Valgrind Memcheck 3.26.0 separately completed the full C API suite with zero
+errors and zero bytes in use at exit (48,520 allocations and frees).
+
+The 0.5.0 CLI read a live database directory and a format-1 snapshot made
+by the original 0.3.1 engine. The original CLI read both after a 0.5.0
+transaction and export. A copy of the archived demo returned three accounts
+and a balance total of 220. The aarch64-linux Nix output remains untested.
+
+Join measurement on this x86_64 Linux host, GCC 14.2.0 -O2, pinned DSA:
+Create t(id INTEGER PRIMARY KEY, k INTEGER) with 3,000 rows, id from 0 to
+2,999 and k equal to id modulo 500. Both executables loaded the same snapshot
+and ran SELECT count(*) FROM t a JOIN t b ON b.k=a.k. Each returned 18,000.
+Times are wall-clock milliseconds for the whole CLI process, including
+snapshot loading. After one warmup, five runs alternated the version order.
+
+  0.4.0 nested loop   231.90  240.42  245.71  237.27  238.20  median 238.20
+  0.5.0 hash join       3.86    3.49    2.89    3.10    2.70  median   3.10
+
+Previous release records follow.
+
+DSA DB 0.4.0 validation
+
+Base commit d5d718dcc2b0ec94620f2f3edc9b5ab8fb6ad420.
+DSA revision 89d67ce1417fa0e2f115034e9b329c5fc9841486.
+GCC 14.2.0, x86_64 Linux, strict C89 with warnings as errors.
+Nix flake check passed for x86_64-linux with the locked inputs.
+
+make test test-differential passed with 45,613 C API checks and 2,296
+SQLite comparisons. The suite exercised 153 allocation failures in relational
+queries, 330 simulated storage crashes, and 1,000 allocation-free prepared
+point reads after warmup. A bounded ORDER BY test read a 10,000-row cross
+product under a 64 KiB database budget.
+
+ASan and UBSan passed with both the engine and DSA instrumented. The SQLite
+differential suite also passed against the instrumented shared library.
+LeakSanitizer could not run under the host's tracing restrictions. The
+fault allocator verified that all its allocations were returned.
+
+Both engines reopened the other's live directory and format-1 snapshot.
+The supplied demo database was queried on a copy. The aarch64-linux Nix
+output was not executed.
+
+Previous release record follows.
+
 DSA DB 0.3.1 validation — 2026-12-07
 
 Baseline: user-supplied dsa-db-0.3.0.zip; manifest verified before editing.

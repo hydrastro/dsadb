@@ -144,6 +144,10 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     ds_vec_init(&stmt->targets, sizeof(db_target_t), &db->context);
     ds_vec_init(&stmt->write_exprs, sizeof(db_expr_t *), &db->context);
     ds_vec_init(&stmt->programs, sizeof(db_program_t *), &db->context);
+    ds_vec_init(&stmt->joins, sizeof(db_join_t), &db->context);
+    ds_vec_init(&stmt->groups, sizeof(db_group_key_t), &db->context);
+    ds_vec_init(&stmt->order, sizeof(db_order_t), &db->context);
+    ds_vec_init(&stmt->aggregates, sizeof(db_aggregate_t), &db->context);
     ds_vec_init(&stmt->parameters, sizeof(db_parameter_t), &db->context);
     status = db_parse(stmt, sql, size);
     if (status == DB_OK) status = db_compile(stmt);
@@ -236,18 +240,38 @@ db_status_t db_clear_bindings(db_stmt_t *stmt)
 
 static void release_guard(db_stmt_t *stmt)
 {
-    if (stmt->read_guard) { stmt->db->readers--; stmt->read_guard = 0; }
+    if (stmt->read_guard) {
+        db_drop_join_hashes(stmt);
+        ds_vec_destroy(&stmt->results);
+        if (stmt->candidate) {
+            if (stmt->keep) ds_min_max_heap_destroy(&stmt->best);
+            if (stmt->distinct) ds_swiss_map_destroy(&stmt->output_set);
+            db_free(stmt->db, stmt->candidate);
+            stmt->candidate = NULL;
+        }
+        stmt->db->readers--;
+        stmt->read_guard = 0;
+    }
 }
 
 /* Internal restart keeps result capacity for a repeated prepared query.
  * Public reset still releases it, giving callers an explicit budget boundary. */
 static void restart_cursor(db_stmt_t *stmt)
 {
+    size_t i;
     release_guard(stmt);
     stmt->batch.row_count = 0;
     stmt->state = ST_READY;
     stmt->position = stmt->matched = stmt->emitted = stmt->changes = 0;
     stmt->point_row = DB_NONE; stmt->cancelled = 0;
+    stmt->join_depth = stmt->result_position = 0;
+    stmt->materialized = 0;
+    for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
+        db_join_t *join;
+        join = (db_join_t *)ds_vec_at(&stmt->joins, i);
+        join->position = 0;
+        join->matched = join->extended = join->scan_only = 0;
+    }
 }
 
 void db_reset(db_stmt_t *stmt)
@@ -288,6 +312,9 @@ void db_finalize(db_stmt_t *stmt)
     ds_vec_destroy(&stmt->targets);
     ds_vec_destroy(&stmt->write_exprs); ds_vec_destroy(&stmt->programs);
     ds_vec_destroy(&stmt->parameters);
+    ds_vec_destroy(&stmt->groups);
+    ds_vec_destroy(&stmt->aggregates);
+    ds_vec_destroy(&stmt->order);
     db_free(db, stmt->stack);
     chunk = stmt->chunks;
     while (chunk != NULL) {
@@ -299,6 +326,15 @@ void db_finalize(db_stmt_t *stmt)
         stmt->table->plan_refs--;
         if (stmt->table->detached && !stmt->table->plan_refs) db_table_destroy(db, stmt->table);
     }
+    for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
+        db_join_t *join;
+        join = (db_join_t *)ds_vec_at(&stmt->joins, i);
+        if (join->table) {
+            join->table->plan_refs--;
+            if (join->table->detached && !join->table->plan_refs) db_table_destroy(db, join->table);
+        }
+    }
+    ds_vec_destroy(&stmt->joins);
     db->statements--;
     db_free(db, stmt);
 }
@@ -543,8 +579,14 @@ db_status_t db_execute(db_stmt_t *stmt)
     if (stmt == NULL) return DB_ERROR;
     restart_cursor(stmt); db_clear_error(stmt->db);
     if (db_check_usable(stmt->db) != DB_OK) return stmt->db->error.code;
-    if (stmt->table != NULL && stmt->table->detached)
+    if (stmt->table && stmt->table->detached)
         return db_fail(stmt->db, DB_STATE, 0, "table creation was rolled back; prepare again");
+    for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
+        db_join_t *join;
+        join = (db_join_t *)ds_vec_at(&stmt->joins, i);
+        if (join->table->detached)
+            return db_fail(stmt->db, DB_STATE, 0, "table creation was rolled back; prepare again");
+    }
     if (stmt->kind != ST_SELECT && stmt->db->readers != 0)
         return db_fail(stmt->db, DB_BUSY, 0, "active read cursors block writes; reset or finalize them");
     for (i = 0; i < ds_vec_size(&stmt->programs); i++) {
@@ -555,10 +597,6 @@ db_status_t db_execute(db_stmt_t *stmt)
     if (stmt->kind == ST_UPDATE) {
         status = db_check_assignments(stmt);
         if (status != DB_OK) goto failed;
-    }
-    if (stmt->predicate != NULL && !stmt->explain_only &&
-        stmt->predicate->type != DB_BOOLEAN && stmt->predicate->type != DB_NULL) {
-        status = db_fail(stmt->db, DB_TYPE, 0, "WHERE requires BOOLEAN"); goto failed;
     }
     if (stmt->lookup != NULL && !stmt->explain_only) {
         value = stmt->lookup->value;
@@ -592,15 +630,7 @@ failed:
 
 db_status_t db_next(db_stmt_t *stmt, const db_batch_t **out)
 {
-    db_value_t *row;
-    db_value_t result;
-    db_projection_t *projection;
-    db_vector_t *vector;
     db_status_t status;
-    size_t total;
-    size_t position;
-    size_t i;
-    size_t count;
     if (out != NULL) *out = NULL;
     if (stmt == NULL || out == NULL) return DB_ERROR;
     db_clear_error(stmt->db);
@@ -620,37 +650,12 @@ db_status_t db_next(db_stmt_t *stmt, const db_batch_t **out)
         }
         release_guard(stmt); stmt->state = ST_DONE; return DB_DONE;
     }
-    total = stmt->table != NULL ? ds_vec_size(&stmt->table->rows) : 1;
-    if (stmt->lookup != NULL) total = stmt->point_row != DB_NONE ? 1 : 0;
-    count = 0;
-    while (stmt->position < total && stmt->emitted < stmt->limit &&
-           count < stmt->db->config.batch_rows) {
-        position = stmt->lookup != NULL ? stmt->point_row : stmt->position;
-        stmt->position++;
-        row = stmt->table != NULL ? *(db_value_t **)ds_vec_at(&stmt->table->rows, position) : NULL;
-        if (stmt->table != NULL && row == NULL) continue;
-        if (stmt->predicate != NULL) {
-            status = db_eval(stmt, stmt->predicate, row, &result);
-            if (status != DB_OK) goto failed;
-            if (result.type == DB_NULL || !result.integer) continue;
-        }
-        if (stmt->matched++ < stmt->offset) continue;
-        for (i = 0; i < stmt->batch.column_count; i++) {
-            projection = (db_projection_t *)ds_vec_at(&stmt->projections, i);
-            status = db_eval(stmt, projection->program, row, &result);
-            if (status != DB_OK) goto failed;
-            vector = &stmt->vectors[i];
-            ((unsigned char *)vector->valid)[count] = result.type != DB_NULL;
-            if (result.type == DB_TEXT) ((db_text_t *)vector->texts)[count] = result.text;
-            else if (result.type != DB_NULL) ((long *)vector->integers)[count] = result.integer;
-        }
-        count++; stmt->emitted++;
-    }
-    if (count == 0) {
+    status = db_fetch_select(stmt);
+    if (status == DB_DONE) {
         release_guard(stmt); stmt->state = ST_DONE;
         return DB_DONE;
     }
-    stmt->batch.row_count = count;
+    if (status != DB_ROW) goto failed;
     *out = &stmt->batch;
     return DB_ROW;
 failed:

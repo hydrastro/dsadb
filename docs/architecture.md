@@ -1,6 +1,6 @@
 # Implementation decisions and next steps
 
-Version 0.3.0 targets C89 throughout the engine and its public API.
+Version 0.5.0 targets C89 throughout the engine and its public API.
 
 ## Current execution flow
 
@@ -12,25 +12,47 @@ flowchart TD
   Code --> Plan{Access path}
   Plan --> Hash[Primary-key lookup]
   Plan --> Scan[Row scan]
-  Hash --> Eval[Filter and projections]
-  Scan --> Eval
-  Eval --> Batch[Column batches]
+  Hash --> Input[Input rows]
+  Scan --> Input
+  Input --> Join[Optional nested-loop joins]
+  Join --> Filter[WHERE]
+  Filter --> Group[Optional hash groups and HAVING]
+  Group --> Project[Projection and optional DISTINCT]
+  Project --> Order[Optional sort or top-N]
+  Order --> Batch[OFFSET, LIMIT and column batches]
 ```
 
 `db_prepare` parses, resolves names, checks known types, and compiles expression
 programs. Parameter-dependent types are checked again at execute. Execution
-does not traverse the AST. The current planner recognizes direct primary-key
-equality with a literal/parameter; it is a rule-based path selector, not a
-cost-based optimizer. Unary arithmetic and composite predicates can fall back
-to scans. The row loop produces bounded column batches but evaluates scalar
-bytecode; actual vectorized kernels and selection vectors are future work.
+does not traverse the AST. The rule-based planner recognizes primary-key equality in
+WHERE and joins that probe the new right input's integer key. An equality
+on another right input column builds a DSA Swiss map lazily on the first
+non-NULL probe. Map entries point to chains of one-based row slots for
+duplicate keys. A budget failure during construction releases partial
+state and selects a scan for the rest of that execution. The left-deep
+join iterator stores a position for each input and resumes across fetches.
+Each LEFT JOIN tracks whether ON matched any candidate before considering
+NULL extension. The WHERE predicate sees the completed tuple.
+
+Unordered reads stream directly, including SELECT DISTINCT with a retained
+hash set. Grouped queries consume input into per-group states and evaluate
+HAVING once per group. Group keys compile to scalar programs.
+The planner rewrites matching expression subtrees in grouped output to read
+from the key tuple. Aggregate FILTER predicates run before their arguments. Ungrouped aggregate queries start with a single
+aggregate state, including on empty input. DISTINCT aggregate arguments
+are keyed by both the group tuple and the argument value. Sorted queries
+retain projected cells and any extra sort keys under the cursor's read guard,
+so text payloads can be borrowed. With a finite LIMIT the heap evicts the
+least desirable retained row. All operator buffers use the database allocator.
 
 | Module | Responsibility |
 | --- | --- |
 | `include/db.h` | Opaque handles, statuses, configuration, bindings, borrowed result batches |
 | `src/memory.c` | Budgeted allocator, DSA context, statement arena chunks, text ownership |
-| `src/sql.c` | SQL lexer/parser, name binding, expression compilation, access-path choice |
+| `src/sql.c` | SQL lexer and parser |
+| `src/plan.c` | Name binding, aggregate and expression compilation, access-path choice, EXPLAIN |
 | `src/value.c` | Type rules, three-valued logic, overflow checks, bytecode interpreter |
+| `src/select.c` | Join iteration, hash aggregation, duplicate elimination, ordering and read batches |
 | `src/db.c` | Catalog, rows/index, schema and INSERT publication, statement/cursor lifecycle |
 | `src/snapshot.c` | Versioned page, catalog and row codecs using the DSA pager and CRC |
 | `src/snapshot_file.c` | POSIX file adapter, atomic snapshot publication and reopen |
@@ -142,7 +164,7 @@ with two pager frames in addition to the live database. See the
 | 2 (delivered) | DSA WAL adapter and durable single-writer transactions | Explicit commit record and flush ordering; fault injection at every write/flush boundary; recovery exposes only committed state; handle ambiguous I/O outcomes |
 | 3 (delivered for CREATE) | SQL transactions, savepoints, UPDATE/DELETE, stale-plan detection for rolled-back tables | Atomic multi-statement commit/rollback, invalidation of stale prepared plans, repeatable recovery after repeated crashes |
 | 4 | Compact historical changes, add on-demand table pages and persistent access methods | Dirty-page accounting, pin/unpin discipline, eviction invariants, warm/cold scan and point-query measurements; assess DSA pager flush behavior |
-| 5 | Richer SQL and planning | Join/aggregate/sort semantics, statistics, explainable plans, spill under memory pressure, substantially broader differential corpus |
+| 5 (in progress) | Join, group, DISTINCT, sort and top-N delivered in 0.4.0 | Next steps include disk spill, secondary indexes, join reordering and statistics |
 | 6 | Concurrent transactions and vector execution | Defined isolation level, conflict/visibility rules, garbage collection, stress schedules, p50/p95/p99 latency, contention and memory-reclamation tests |
 | 7 | Replication and distribution | Stable storage/transport interfaces, failover correctness, consensus/commit semantics, partitions, idempotency, backup/restore and upgrade compatibility |
 

@@ -1,3 +1,31 @@
+# 0.5.0 — hash joins and grouped expressions
+
+Unindexed column equality joins build a temporary hash table through DSA.
+Repeated right-side keys retain all matching rows. NULL keys, deleted rows,
+nested left joins and repeated execution are covered by the tests. A build
+that hits the database memory budget falls back to a scan.
+
+GROUP BY accepts expressions, output aliases and ordinals. Aggregates accept
+FILTER predicates, including in HAVING and ORDER BY. Filtered-out rows skip
+argument evaluation. Distinct arguments are tracked within each group after
+filtering.
+
+# 0.4.0 — relational queries
+
+The query executor supports chained inner, left outer and cross joins,
+including self-joins and qualified wildcards. Simple joins on the right
+input's integer primary key use its DSA Robin Hood index.
+
+GROUP BY and HAVING support grouped reporting with COUNT, SUM, MIN and MAX.
+DSA Swiss maps hold groups and DISTINCT sets. Multi-key ORDER BY supports
+direction, NULL placement, expressions, aliases and ordinals. With a finite
+LIMIT, a DSA min-max heap bounds sorting space by LIMIT + OFFSET.
+EXPLAIN identifies the access path, join method, grouping and sorting strategy.
+
+The on-disk formats and DSA pin are compatible with 0.3.1. The source archive
+contains the supplied demo database. Extract into a fresh directory when an
+existing checkout also holds a working database.
+
 # 0.3.1 — prepared-read buffer reuse
 
 This update starts from the user-supplied `dsa-db-0.3.0.zip`, verified against

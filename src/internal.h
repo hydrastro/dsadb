@@ -4,6 +4,7 @@
 #include "db.h"
 #include <dsa/core/allocators.h>
 #include <dsa/structures/vec.h>
+#include <dsa/structures/min_max_heap.h>
 #include <dsa/structures/swiss_map.h>
 #include <dsa/structures/rh_map.h>
 #include <limits.h>
@@ -48,11 +49,14 @@ typedef struct db_chunk {
 } db_chunk_t;
 
 typedef enum db_op {
-    OP_LITERAL, OP_COLUMN, OP_PARAM,
+    OP_LITERAL, OP_COLUMN, OP_PARAM, OP_AGG, OP_GROUP, OP_STAR,
     OP_NEG, OP_POS, OP_NOT, OP_IS_NULL, OP_IS_NOT_NULL,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV,
     OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE, OP_AND, OP_OR
 } db_op_t;
+
+typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX } db_aggregate_kind_t;
+typedef enum db_join_kind { JOIN_NONE, JOIN_INNER, JOIN_LEFT, JOIN_CROSS } db_join_kind_t;
 
 typedef struct db_expr {
     db_op_t op;
@@ -60,6 +64,9 @@ typedef struct db_expr {
     struct db_expr *right;
     db_value_t value;
     char *name;
+    char *qualifier;
+    db_aggregate_kind_t aggregate;
+    int distinct;
     size_t index;
     size_t offset;
 } db_expr_t;
@@ -74,11 +81,48 @@ typedef struct db_instruction {
 typedef struct db_program {
     ds_vec_t code;
     int type;
+    int condition;
 } db_program_t;
+
+typedef struct db_group_key {
+    db_expr_t *expr;
+    db_program_t *program;
+} db_group_key_t;
+
+typedef struct db_aggregate {
+    db_aggregate_kind_t kind;
+    int distinct;
+    ds_swiss_map_t *seen;
+    db_program_t *argument;        /* NULL for COUNT(*). */
+    db_program_t *filter;
+} db_aggregate_t;
+
+typedef struct db_order {
+    db_expr_t *expr;
+    db_program_t *program;         /* Hidden sort key, or NULL for an output slot. */
+    size_t slot;
+    int descending;
+    int nulls_first;
+} db_order_t;
+
+typedef struct db_join {
+    db_join_kind_t kind;
+    char *name, *alias;
+    db_table_t *table;
+    db_expr_t *on;
+    db_program_t *predicate;
+    size_t start, width;           /* Column range in the joined row. */
+    size_t probe;                  /* Earlier input column, or DB_NONE for a scan. */
+    size_t hash_column;            /* Right column for a transient equality index. */
+    struct db_join_hash *hash;
+    size_t position;
+    int matched, extended, scan_only;
+} db_join_t;
 
 typedef struct db_projection {
     db_expr_t *expr;
     char *name;
+    int named;                     /* Explicit or inherited column name. */
     db_program_t *program;
 } db_projection_t;
 
@@ -146,6 +190,23 @@ struct db_stmt {
     char *savepoint_name;
     char *table_name;
     db_table_t *table;
+    char *alias;
+    ds_vec_t joins;                /* Left-deep FROM list of db_join_t. */
+    db_expr_t *having;
+    db_program_t *having_predicate;
+    size_t left_width, input_width, join_depth;
+    db_value_t *joined_row;
+    ds_vec_t groups;               /* db_group_key_t, in tuple order. */
+    ds_vec_t aggregates;           /* db_aggregate_t */
+    ds_vec_t order;                /* db_order_t */
+    ds_vec_t results;              /* Packed projections followed by hidden sort keys. */
+    size_t result_width, result_position;
+    size_t keep;                   /* LIMIT + OFFSET for bounded ORDER BY. */
+    ds_min_max_heap_t best;
+    ds_swiss_map_t output_set;
+    db_value_t *candidate;
+    int distinct, grouped, materialized;
+    const db_value_t *aggregate_values;
     db_expr_t *where;
     db_program_t *predicate;
     db_expr_t *lookup;
@@ -169,6 +230,9 @@ struct db_stmt {
     db_batch_t batch;
 };
 
+int db_compare_values(const db_value_t *a, const db_value_t *b);
+db_status_t db_fetch_select(db_stmt_t *stmt);
+void db_drop_join_hashes(db_stmt_t *stmt);
 db_status_t db_check_assignments(db_stmt_t *stmt);
 db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change);
 db_status_t db_apply_edits(db_t *db, db_change_t *change, int reverse);

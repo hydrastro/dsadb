@@ -2,7 +2,7 @@
 
 enum token_kind {
     TK_END, TK_NAME, TK_STRING, TK_NUMBER, TK_PARAMETER,
-    TK_LPAREN, TK_RPAREN, TK_COMMA, TK_SEMI, TK_PLUS, TK_MINUS,
+    TK_LPAREN, TK_RPAREN, TK_DOT, TK_COMMA, TK_SEMI, TK_PLUS, TK_MINUS,
     TK_STAR, TK_SLASH, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE
 };
 
@@ -110,6 +110,7 @@ static void advance(parser_t *p)
         p->number = value;
     } else {
         switch (ch) {
+        case '.': p->token = TK_DOT; break;
         case '?': p->token = TK_PARAMETER; break;
         case '(': p->token = TK_LPAREN; break;
         case ')': p->token = TK_RPAREN; break;
@@ -160,6 +161,19 @@ static int keyword(const parser_t *p, const char *word)
 static int take_keyword(parser_t *p, const char *word)
 {
     if (!keyword(p, word)) return 0;
+    advance(p);
+    return 1;
+}
+
+/* FILTER is also a legal unquoted alias unless followed by a clause. */
+static int take_filter_clause(parser_t *p)
+{
+    parser_t next;
+    if (!keyword(p, "filter")) return 0;
+    next = *p;
+    advance(&next);
+    if (next.status != DB_OK || next.token != TK_LPAREN) return 0;
+    *p = next;
     advance(p);
     return 1;
 }
@@ -239,6 +253,7 @@ static db_expr_t *prefix(parser_t *p)
     db_op_t op;
     size_t offset;
     db_parameter_t parameter;
+    int quoted;
     offset = p->start;
     if (p->token == TK_MINUS || p->token == TK_PLUS || keyword(p, "not")) {
         op = p->token == TK_MINUS ? OP_NEG : p->token == TK_PLUS ? OP_POS : OP_NOT;
@@ -265,7 +280,10 @@ static db_expr_t *prefix(parser_t *p)
     }
     expr = node(p, OP_LITERAL, offset);
     if (expr == NULL) return NULL;
-    if (p->token == TK_NUMBER) {
+    if (p->token == TK_STAR) {
+        expr->op = OP_STAR;
+        advance(p);
+    } else if (p->token == TK_NUMBER) {
         if (p->number > (unsigned long)DB_INTEGER_MAX) {
             parse_fail(p, DB_RANGE, "INTEGER literal out of range"); return NULL;
         }
@@ -291,8 +309,39 @@ static db_expr_t *prefix(parser_t *p)
         }
         advance(p);
     } else if (p->token == TK_NAME) {
+        quoted = p->quoted;
         expr->op = OP_COLUMN;
         expr->name = identifier(p);
+        if (p->status != DB_OK) return NULL;
+        if (p->token == TK_DOT) {
+            advance(p);
+            expr->qualifier = expr->name;
+            if (p->token == TK_STAR) {
+                expr->op = OP_STAR;
+                expr->name = NULL;
+                advance(p);
+            } else expr->name = identifier(p);
+        } else if (p->token == TK_LPAREN && !quoted) {
+            expr->op = OP_AGG;
+            if (strcmp(expr->name, "count") == 0) expr->aggregate = AGG_COUNT;
+            else if (strcmp(expr->name, "sum") == 0) expr->aggregate = AGG_SUM;
+            else if (strcmp(expr->name, "min") == 0) expr->aggregate = AGG_MIN;
+            else if (strcmp(expr->name, "max") == 0) expr->aggregate = AGG_MAX;
+            else { parse_fail(p, DB_SYNTAX, "unknown SQL function"); return NULL; }
+            advance(p);
+            if (expr->aggregate == AGG_COUNT && p->token == TK_STAR) advance(p);
+            else {
+                expr->distinct = take_keyword(p, "distinct");
+                if (!expr->distinct) take_keyword(p, "all");
+                expr->left = expression(p, 0);
+            }
+            expect(p, TK_RPAREN);
+            if (take_filter_clause(p)) {
+                expect_keyword(p, "where");
+                expr->right = expression(p, 0);
+                expect(p, TK_RPAREN);
+            }
+        }
     } else parse_fail(p, DB_SYNTAX, "expected expression");
     return expr;
 }
@@ -477,18 +526,124 @@ static void modify_rows(parser_t *p, db_kind_t kind)
     if (take_keyword(p, "where")) p->stmt->where = expression(p, 0);
 }
 
+static int bare_alias(const parser_t *p)
+{
+    static const char *const reserved[] = {
+        "from", "where", "group", "having", "order", "limit", "offset",
+        "join", "inner", "left", "cross", "on", "right", "full", "outer",
+        "natural", "using", "union", "intersect", "except", "window", "fetch"
+    };
+    size_t i;
+    if (p->token != TK_NAME) return 0;
+    for (i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++)
+        if (keyword(p, reserved[i])) return 0;
+    return 1;
+}
+
+static char *table_alias(parser_t *p)
+{
+    return take_keyword(p, "as") || bare_alias(p) ? identifier(p) : NULL;
+}
+
+static void from_clause(parser_t *p)
+{
+    db_stmt_t *s;
+    db_join_t join;
+    s = p->stmt;
+    s->table_name = identifier(p);
+    s->alias = table_alias(p);
+    while (p->status == DB_OK) {
+        memset(&join, 0, sizeof(join));
+        join.probe = join.hash_column = DB_NONE;
+        if (take_keyword(p, "left")) {
+            take_keyword(p, "outer");
+            join.kind = JOIN_LEFT;
+        } else if (take_keyword(p, "cross")) join.kind = JOIN_CROSS;
+        else if (take_keyword(p, "inner") || keyword(p, "join")) join.kind = JOIN_INNER;
+        else return;
+        expect_keyword(p, "join");
+        join.name = identifier(p);
+        join.alias = table_alias(p);
+        if (!join.alias) join.alias = join.name;
+        if (join.kind != JOIN_CROSS) {
+            expect_keyword(p, "on");
+            join.on = expression(p, 0);
+        }
+        if (p->status != DB_OK) return;
+        if (ds_vec_size(&s->joins) == DB_MAX_COLUMNS - 1) {
+            parse_fail(p, DB_LIMIT, "too many tables in FROM"); return;
+        }
+        if (ds_vec_push(&s->joins, &join) != DS_OK) {
+            p->status = db_alloc_error(s->db); return;
+        }
+    }
+}
+
+static void group_clause(parser_t *p)
+{
+    db_group_key_t key;
+    expect_keyword(p, "by");
+    while (p->status == DB_OK) {
+        key.expr = expression(p, 0);
+        key.program = NULL;
+        if (!key.expr) return;
+        if (ds_vec_size(&p->stmt->groups) == DB_MAX_COLUMNS) {
+            parse_fail(p, DB_LIMIT, "too many grouping columns"); return;
+        }
+        if (ds_vec_push(&p->stmt->groups, &key) != DS_OK) {
+            p->status = db_alloc_error(p->stmt->db); return;
+        }
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+}
+
+static void order_clause(parser_t *p)
+{
+    db_order_t key;
+    expect_keyword(p, "by");
+    while (p->status == DB_OK) {
+        memset(&key, 0, sizeof(key));
+        key.expr = expression(p, 0);
+        if (key.expr == NULL) return;
+        key.descending = take_keyword(p, "desc");
+        if (!key.descending) take_keyword(p, "asc");
+        key.nulls_first = !key.descending;
+        if (take_keyword(p, "nulls")) {
+            key.nulls_first = take_keyword(p, "first");
+            if (!key.nulls_first) expect_keyword(p, "last");
+        }
+        if (ds_vec_size(&p->stmt->order) == DB_MAX_COLUMNS) {
+            parse_fail(p, DB_LIMIT, "too many ordering expressions"); return;
+        }
+        if (ds_vec_push(&p->stmt->order, &key) != DS_OK) {
+            p->status = db_alloc_error(p->stmt->db); return;
+        }
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+}
+
 static void select_rows(parser_t *p)
 {
     db_projection_t projection;
     p->stmt->kind = ST_SELECT;
-    if (p->token == TK_STAR) { p->stmt->star = 1; advance(p); }
-    else while (p->status == DB_OK) {
+    p->stmt->distinct = take_keyword(p, "distinct");
+    if (!p->stmt->distinct) take_keyword(p, "all");
+    while (p->status == DB_OK) {
         memset(&projection, 0, sizeof(projection));
         projection.expr = expression(p, 0);
         if (p->status != DB_OK) break;
-        if (take_keyword(p, "as")) projection.name = identifier(p);
-        else if (projection.expr->op == OP_COLUMN) projection.name = projection.expr->name;
-        else projection.name = db_arena_copy(p->stmt, "expr", 4);
+        if (projection.expr->op == OP_STAR) {
+            p->stmt->star = 1;
+            projection.name = "*";
+        } else if (take_keyword(p, "as") || bare_alias(p)) {
+            projection.name = identifier(p);
+            projection.named = 1;
+        } else if (projection.expr->op == OP_COLUMN || projection.expr->op == OP_AGG) {
+            projection.name = projection.expr->name;
+            projection.named = projection.expr->op == OP_COLUMN;
+        } else projection.name = db_arena_copy(p->stmt, "expr", 4);
         if (p->status != DB_OK) break;
         if (projection.name == NULL || ds_vec_push(&p->stmt->projections, &projection) != DS_OK) {
             p->status = db_alloc_error(p->stmt->db); break;
@@ -499,8 +654,11 @@ static void select_rows(parser_t *p)
         if (p->token != TK_COMMA) break;
         advance(p);
     }
-    if (take_keyword(p, "from")) p->stmt->table_name = identifier(p);
+    if (take_keyword(p, "from")) from_clause(p);
     if (take_keyword(p, "where")) p->stmt->where = expression(p, 0);
+    if (take_keyword(p, "group")) group_clause(p);
+    if (take_keyword(p, "having")) p->stmt->having = expression(p, 0);
+    if (take_keyword(p, "order")) order_clause(p);
     if (take_keyword(p, "limit")) {
         if (p->token != TK_NUMBER || p->number > (unsigned long)DB_INTEGER_MAX ||
             p->number > (unsigned long)DB_NONE)
@@ -559,169 +717,4 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
     if (p.status == DB_OK && p.token != TK_END)
         parse_fail(&p, DB_SYNTAX, "unsupported clause or extra SQL statement");
     return p.status;
-}
-
-static db_status_t emit(db_stmt_t *stmt, db_program_t *program,
-                         db_expr_t *expr, size_t depth)
-{
-    db_instruction_t instruction;
-    db_column_t *column;
-    size_t i;
-    db_status_t status;
-    if (depth >= stmt->db->config.max_expression_depth)
-        return db_fail(stmt->db, DB_LIMIT, expr->offset, "expression tree depth limit exceeded");
-    if (expr->left != NULL) {
-        status = emit(stmt, program, expr->left, depth + 1);
-        if (status != DB_OK) return status;
-    }
-    if (expr->right != NULL) {
-        status = emit(stmt, program, expr->right, depth + 1);
-        if (status != DB_OK) return status;
-    }
-    if (expr->op == OP_COLUMN) {
-        if (stmt->table == NULL || stmt->kind == ST_INSERT)
-            return db_fail(stmt->db, DB_NOT_FOUND, expr->offset, "column not available in this expression");
-        for (i = 0; i < ds_vec_size(&stmt->table->columns); i++) {
-            column = (db_column_t *)ds_vec_at(&stmt->table->columns, i);
-            if (strcmp(column->name, expr->name) == 0) break;
-        }
-        if (i == ds_vec_size(&stmt->table->columns))
-            return db_fail(stmt->db, DB_NOT_FOUND, expr->offset, "unknown column");
-        expr->index = i;
-    }
-    memset(&instruction, 0, sizeof(instruction));
-    instruction.op = expr->op;
-    instruction.value = expr->value;
-    instruction.index = expr->index;
-    instruction.offset = expr->offset;
-    if (ds_vec_push(&program->code, &instruction) != DS_OK) return db_alloc_error(stmt->db);
-    return DB_OK;
-}
-
-static db_status_t program_new(db_stmt_t *stmt, db_expr_t *expr, db_program_t **out)
-{
-    db_program_t *program;
-    db_status_t status;
-    program = (db_program_t *)db_arena_alloc(stmt, sizeof(*program));
-    if (program == NULL) return db_alloc_error(stmt->db);
-    ds_vec_init(&program->code, sizeof(db_instruction_t), &stmt->db->context);
-    if (ds_vec_push(&stmt->programs, &program) != DS_OK) return db_alloc_error(stmt->db);
-    status = emit(stmt, program, expr, 0);
-    if (status != DB_OK) return status;
-    status = db_check_program(stmt, program, 0);
-    if (status != DB_OK) return status;
-    *out = program;
-    return DB_OK;
-}
-
-static db_status_t bind_targets(db_stmt_t *stmt)
-{
-    size_t i, j, count, width;
-    db_column_t *columns;
-    db_target_t *target;
-    unsigned char assigned[DB_MAX_COLUMNS];
-    width = ds_vec_size(&stmt->table->columns);
-    count = ds_vec_size(&stmt->targets);
-    if (stmt->kind == ST_INSERT && stmt->insert_width != (count ? count : width))
-        return db_fail(stmt->db, DB_TYPE, 0, "VALUES width does not match target columns");
-    if (count == 0) return DB_OK;
-    memset(assigned, 0, sizeof(assigned));
-    columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
-    for (i = 0; i < count; i++) {
-        target = (db_target_t *)ds_vec_at(&stmt->targets, i);
-        for (j = 0; j < width; j++)
-            if (strcmp(columns[j].name, target->name) == 0) break;
-        if (j == width)
-            return db_fail(stmt->db, DB_NOT_FOUND, target->offset, "unknown target column");
-        if (assigned[j])
-            return db_fail(stmt->db, DB_CONSTRAINT, target->offset, "duplicate target column");
-        target->column = j;
-        assigned[j] = 1;
-    }
-    if (stmt->kind != ST_INSERT) return DB_OK;
-    for (j = 0; j < width; j++)
-        if (!assigned[j] && columns[j].not_null)
-            return db_fail(stmt->db, DB_CONSTRAINT, 0, "required INSERT column omitted");
-    return DB_OK;
-}
-
-db_status_t db_compile(db_stmt_t *stmt)
-{
-    db_table_t **found;
-    db_column_t *column;
-    db_projection_t projection;
-    db_projection_t *item;
-    db_expr_t *expr;
-    db_expr_t *key;
-    db_program_t *program;
-    db_status_t status;
-    size_t i;
-    if (stmt->kind >= ST_BEGIN) {
-        stmt->plan = stmt->kind == ST_CHECKPOINT ? "CHECKPOINT" : "TRANSACTION CONTROL";
-        return DB_OK;
-    }
-    if (stmt->kind == ST_CREATE) {
-        stmt->plan = db_arena_copy(stmt, "CREATE TABLE", 12);
-        return stmt->plan != NULL ? DB_OK : db_alloc_error(stmt->db);
-    }
-    if (stmt->table_name != NULL) {
-        found = (db_table_t **)ds_swiss_map_get(&stmt->db->catalog, &stmt->table_name);
-        if (found == NULL) return db_fail(stmt->db, DB_NOT_FOUND, 0, "unknown table");
-        stmt->table = *found;
-        stmt->table->plan_refs++;
-    }
-    if (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE) {
-        status = bind_targets(stmt);
-        if (status != DB_OK) return status;
-    }
-    if (stmt->star) {
-        if (stmt->table == NULL) return db_fail(stmt->db, DB_TYPE, 0, "SELECT * requires FROM");
-        for (i = 0; i < ds_vec_size(&stmt->table->columns); i++) {
-            column = (db_column_t *)ds_vec_at(&stmt->table->columns, i);
-            expr = (db_expr_t *)db_arena_alloc(stmt, sizeof(*expr));
-            if (expr == NULL) return db_alloc_error(stmt->db);
-            expr->op = OP_COLUMN;
-            expr->name = column->name;
-            memset(&projection, 0, sizeof(projection));
-            projection.expr = expr;
-            projection.name = column->name;
-            if (ds_vec_push(&stmt->projections, &projection) != DS_OK) return db_alloc_error(stmt->db);
-        }
-    }
-    stmt->stack = (db_value_t *)db_calloc(stmt->db,
-        stmt->nodes + 1, sizeof(db_value_t));
-    if (stmt->stack == NULL) return db_alloc_error(stmt->db);
-    for (i = 0; i < ds_vec_size(&stmt->projections); i++) {
-        item = (db_projection_t *)ds_vec_at(&stmt->projections, i);
-        status = program_new(stmt, item->expr, &item->program);
-        if (status != DB_OK) return status;
-    }
-    for (i = 0; i < ds_vec_size(&stmt->write_exprs); i++) {
-        expr = *(db_expr_t **)ds_vec_at(&stmt->write_exprs, i);
-        status = program_new(stmt, expr, &program);
-        if (status != DB_OK) return status;
-    }
-    if (stmt->kind == ST_UPDATE) {
-        status = db_check_assignments(stmt);
-        if (status != DB_OK) return status;
-    }
-    if (stmt->where != NULL) {
-        status = program_new(stmt, stmt->where, &stmt->predicate);
-        if (status != DB_OK) return status;
-        if (stmt->predicate->type != DB_BOOLEAN && stmt->predicate->type != DB_NULL &&
-            stmt->predicate->type != DB_UNKNOWN)
-            return db_fail(stmt->db, DB_TYPE, stmt->where->offset, "WHERE requires BOOLEAN");
-    }
-    if (stmt->where != NULL && stmt->where->op == OP_EQ && stmt->table != NULL &&
-        stmt->table->primary != DB_NONE) {
-        expr = stmt->where->left; key = stmt->where->right;
-        if (key->op == OP_COLUMN) { expr = stmt->where->right; key = stmt->where->left; }
-        if (expr->op == OP_COLUMN && expr->index == stmt->table->primary &&
-            (key->op == OP_LITERAL || key->op == OP_PARAM)) stmt->lookup = key;
-    }
-    if (stmt->kind == ST_INSERT) stmt->plan = db_arena_copy(stmt, "INSERT VALUES", 13);
-    else if (stmt->lookup != NULL) stmt->plan = db_arena_copy(stmt, "SEARCH USING INTEGER PRIMARY KEY", 32);
-    else if (stmt->table != NULL) stmt->plan = db_arena_copy(stmt, "SCAN TABLE", 10);
-    else stmt->plan = db_arena_copy(stmt, "CONSTANT ROW", 12);
-    return stmt->plan != NULL ? DB_OK : db_alloc_error(stmt->db);
 }

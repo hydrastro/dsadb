@@ -14,14 +14,23 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
     int result;
     db_instruction_t *ins;
     db_parameter_t *parameter;
-    db_column_t *column;
+    db_aggregate_t *aggregate;
     top = 0;
     for (i = 0; i < ds_vec_size(&program->code); i++) {
         ins = (db_instruction_t *)ds_vec_at(&program->code, i);
         if (ins->op == OP_LITERAL) result = ins->value.type;
         else if (ins->op == OP_COLUMN) {
-            column = (db_column_t *)ds_vec_at(&stmt->table->columns, ins->index);
-            result = column->type;
+            result = ins->value.type;
+        } else if (ins->op == OP_GROUP) {
+            db_group_key_t *group;
+            group = (db_group_key_t *)ds_vec_at(&stmt->groups, ins->index);
+            result = group->program->type;
+        } else if (ins->op == OP_AGG) {
+            aggregate = (db_aggregate_t *)ds_vec_at(&stmt->aggregates, ins->index);
+            result = aggregate->argument == NULL ? DB_INTEGER : aggregate->argument->type;
+            if (aggregate->kind == AGG_SUM && !accepts(result, DB_INTEGER))
+                return db_fail(stmt->db, DB_TYPE, ins->offset, "SUM requires INTEGER");
+            if (aggregate->kind == AGG_SUM || aggregate->kind == AGG_COUNT) result = DB_INTEGER;
         } else if (ins->op == OP_PARAM) {
             parameter = (db_parameter_t *)ds_vec_at(&stmt->parameters, ins->index);
             if (bound && !parameter->bound)
@@ -55,6 +64,8 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
     }
     if (top != 1) return db_fail(stmt->db, DB_ERROR, 0, "invalid expression program");
     program->type = (int)stmt->stack[0].integer;
+    if (program->condition && !accepts(program->type, DB_BOOLEAN))
+        return db_fail(stmt->db, DB_TYPE, 0, "predicate requires BOOLEAN");
     return DB_OK;
 }
 
@@ -104,11 +115,25 @@ overflow:
     return db_fail(db, DB_RANGE, offset, "INTEGER overflow");
 }
 
+/* Bound operands have a common type. NULL sorts below all non-NULL values. */
+int db_compare_values(const db_value_t *a, const db_value_t *b)
+{
+    size_t length;
+    int cmp;
+    if (a->type == DB_NULL || b->type == DB_NULL)
+        return (a->type != DB_NULL) - (b->type != DB_NULL);
+    if (a->type != DB_TEXT)
+        return (a->integer > b->integer) - (a->integer < b->integer);
+    length = a->text.size < b->text.size ? a->text.size : b->text.size;
+    cmp = length ? memcmp(a->text.data, b->text.data, length) : 0;
+    if (cmp != 0) return (cmp > 0) - (cmp < 0);
+    return (a->text.size > b->text.size) - (a->text.size < b->text.size);
+}
+
 db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
                       const db_value_t *b, size_t offset, db_value_t *out)
 {
     int comparison;
-    size_t length;
     db_value_clear(out);
     if (op == OP_IS_NULL || op == OP_IS_NOT_NULL) {
         out->type = DB_BOOLEAN;
@@ -136,12 +161,7 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
         out->type = DB_INTEGER;
         out->integer = op == OP_NEG ? -a->integer : a->integer;
     } else if (op >= OP_EQ && op <= OP_GE) {
-        if (a->type == DB_TEXT) {
-            length = a->text.size < b->text.size ? a->text.size : b->text.size;
-            comparison = length == 0 ? 0 : memcmp(a->text.data, b->text.data, length);
-            if (comparison == 0)
-                comparison = (a->text.size > b->text.size) - (a->text.size < b->text.size);
-        } else comparison = (a->integer > b->integer) - (a->integer < b->integer);
+        comparison = db_compare_values(a, b);
         out->type = DB_BOOLEAN;
         switch (op) {
         case OP_EQ: out->integer = comparison == 0; break;
@@ -173,7 +193,8 @@ db_status_t db_eval(db_stmt_t *stmt, const db_program_t *program,
     for (i = 0; i < ds_vec_size(&program->code); i++) {
         ins = (db_instruction_t *)ds_vec_at((ds_vec_t *)&program->code, i);
         if (ins->op == OP_LITERAL) result = ins->value;
-        else if (ins->op == OP_COLUMN) result = row[ins->index];
+        else if (ins->op == OP_COLUMN || ins->op == OP_GROUP) result = row[ins->index];
+        else if (ins->op == OP_AGG) result = stmt->aggregate_values[ins->index];
         else if (ins->op == OP_PARAM) {
             parameter = (db_parameter_t *)ds_vec_at(&stmt->parameters, ins->index);
             result = parameter->value;

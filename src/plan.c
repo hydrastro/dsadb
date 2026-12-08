@@ -1,0 +1,544 @@
+#include "internal.h"
+
+static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
+{
+    size_t source, i, start;
+    db_table_t *table;
+    db_join_t *join;
+    db_column_t *column;
+    const char *alias;
+    int found;
+    if (s->kind == ST_INSERT)
+        return db_fail(s->db, DB_NOT_FOUND, expr->offset, "column unavailable in VALUES");
+    table = s->table;
+    alias = s->alias;
+    start = 0;
+    found = 0;
+    for (source = 0; table; source++) {
+        if (!expr->qualifier || strcmp(expr->qualifier, alias) == 0) {
+            for (i = 0; i < ds_vec_size(&table->columns); i++) {
+                column = (db_column_t *)ds_vec_at(&table->columns, i);
+                if (strcmp(column->name, expr->name) != 0) continue;
+                if (found) return db_fail(s->db, DB_TYPE, expr->offset, "ambiguous column");
+                found = 1;
+                expr->index = start + i;
+                expr->value.type = column->type;
+            }
+        }
+        if (source == ds_vec_size(&s->joins)) break;
+        join = (db_join_t *)ds_vec_at(&s->joins, source);
+        table = join->table;
+        alias = join->alias;
+        start = join->start;
+    }
+    return found ? DB_OK : db_fail(s->db, DB_NOT_FOUND, expr->offset, "unknown column");
+}
+
+static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
+{
+    size_t i;
+    db_instruction_t *x, *y;
+    if (ds_vec_size(&part->code) > ds_vec_size(&outer->code) - pos) return 0;
+    for (i = 0; i < ds_vec_size(&part->code); i++) {
+        x = (db_instruction_t *)ds_vec_at(&outer->code, pos + i);
+        y = (db_instruction_t *)ds_vec_at(&part->code, i);
+        if (x->op != y->op || x->index != y->index) return 0;
+        if (x->op == OP_LITERAL && (x->value.type != y->value.type ||
+            db_compare_values(&x->value, &y->value) != 0)) return 0;
+    }
+    return 1;
+}
+
+static int same_program(db_program_t *a, db_program_t *b)
+{
+    if (!a || !b) return a == b;
+    return ds_vec_size(&a->code) == ds_vec_size(&b->code) && matches_code(a, 0, b);
+}
+
+static db_status_t program_new(db_stmt_t *s, db_expr_t *expr, db_program_t **out,
+                               int allow_aggregates, size_t depth);
+
+static db_status_t bind_predicate(db_stmt_t *s, db_expr_t *expr, db_program_t **out,
+                                  int aggregates, size_t depth);
+
+static db_status_t bind_aggregate(db_stmt_t *s, db_expr_t *expr, size_t depth)
+{
+    db_aggregate_t aggregate, *other;
+    size_t i;
+    db_status_t status;
+    aggregate.kind = expr->aggregate;
+    aggregate.distinct = expr->distinct && (aggregate.kind == AGG_COUNT || aggregate.kind == AGG_SUM);
+    aggregate.seen = NULL;
+    aggregate.argument = NULL;
+    aggregate.filter = NULL;
+    if (expr->left) {
+        status = program_new(s, expr->left, &aggregate.argument, 0, depth + 1);
+        if (status != DB_OK) return status;
+    }
+    status = bind_predicate(s, expr->right, &aggregate.filter, 0, depth + 1);
+    if (status != DB_OK) return status;
+    for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+        other = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        if (aggregate.kind == other->kind && aggregate.distinct == other->distinct &&
+            same_program(aggregate.argument, other->argument) &&
+            same_program(aggregate.filter, other->filter)) break;
+    }
+    if (i == ds_vec_size(&s->aggregates) && ds_vec_push(&s->aggregates, &aggregate) != DS_OK)
+        return db_alloc_error(s->db);
+    expr->index = i;
+    return DB_OK;
+}
+
+static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
+                        size_t depth, int allow_aggregates)
+{
+    db_instruction_t ins;
+    db_status_t status;
+    if (depth >= s->db->config.max_expression_depth)
+        return db_fail(s->db, DB_LIMIT, expr->offset, "expression tree depth limit exceeded");
+    if (expr->op == OP_STAR)
+        return db_fail(s->db, DB_SYNTAX, expr->offset, "wildcard requires a select-list item");
+    if (expr->op == OP_AGG) {
+        if (!allow_aggregates)
+            return db_fail(s->db, DB_TYPE, expr->offset, "aggregate unavailable in this expression");
+        status = bind_aggregate(s, expr, depth);
+        if (status != DB_OK) return status;
+    } else {
+        if (expr->left) {
+            status = emit(s, program, expr->left, depth + 1, allow_aggregates);
+            if (status != DB_OK) return status;
+        }
+        if (expr->right) {
+            status = emit(s, program, expr->right, depth + 1, allow_aggregates);
+            if (status != DB_OK) return status;
+        }
+        if (expr->op == OP_COLUMN) {
+            status = bind_column(s, expr);
+            if (status != DB_OK) return status;
+        }
+    }
+    ins.op = expr->op;
+    ins.value = expr->value;
+    ins.index = expr->index;
+    ins.offset = expr->offset;
+    if (ds_vec_push(&program->code, &ins) != DS_OK) return db_alloc_error(s->db);
+    return DB_OK;
+}
+
+static db_status_t program_new(db_stmt_t *s, db_expr_t *expr, db_program_t **out,
+                               int allow_aggregates, size_t depth)
+{
+    db_program_t *program;
+    db_status_t status;
+    program = (db_program_t *)db_arena_alloc(s, sizeof(*program));
+    if (program == NULL) return db_alloc_error(s->db);
+    ds_vec_init(&program->code, sizeof(db_instruction_t), &s->db->context);
+    status = emit(s, program, expr, depth, allow_aggregates);
+    if (status == DB_OK) status = db_check_program(s, program, 0);
+    /* Register dependencies first so a rebind retypes aggregate arguments first. */
+    if (status == DB_OK && ds_vec_push(&s->programs, &program) != DS_OK)
+        status = db_alloc_error(s->db);
+    if (status != DB_OK) ds_vec_destroy(&program->code);
+    else *out = program;
+    return status;
+}
+
+static db_status_t bind_targets(db_stmt_t *stmt)
+{
+    size_t i, j, count, width;
+    db_column_t *columns;
+    db_target_t *target;
+    unsigned char assigned[DB_MAX_COLUMNS];
+    width = ds_vec_size(&stmt->table->columns);
+    count = ds_vec_size(&stmt->targets);
+    if (stmt->kind == ST_INSERT && stmt->insert_width != (count ? count : width))
+        return db_fail(stmt->db, DB_TYPE, 0, "VALUES width does not match target columns");
+    if (count == 0) return DB_OK;
+    memset(assigned, 0, sizeof(assigned));
+    columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
+    for (i = 0; i < count; i++) {
+        target = (db_target_t *)ds_vec_at(&stmt->targets, i);
+        for (j = 0; j < width; j++)
+            if (strcmp(columns[j].name, target->name) == 0) break;
+        if (j == width)
+            return db_fail(stmt->db, DB_NOT_FOUND, target->offset, "unknown target column");
+        if (assigned[j])
+            return db_fail(stmt->db, DB_CONSTRAINT, target->offset, "duplicate target column");
+        target->column = j;
+        assigned[j] = 1;
+    }
+    if (stmt->kind != ST_INSERT) return DB_OK;
+    for (j = 0; j < width; j++)
+        if (!assigned[j] && columns[j].not_null)
+            return db_fail(stmt->db, DB_CONSTRAINT, 0, "required INSERT column omitted");
+    return DB_OK;
+}
+
+static db_status_t bind_table(db_stmt_t *s, char *name, db_table_t **out, size_t *width)
+{
+    db_table_t **found;
+    found = (db_table_t **)ds_swiss_map_get(&s->db->catalog, &name);
+    if (!found) return db_fail(s->db, DB_NOT_FOUND, 0, "unknown table");
+    *out = *found;
+    (*out)->plan_refs++;
+    *width = ds_vec_size(&(*out)->columns);
+    return DB_OK;
+}
+
+static db_status_t append_columns(db_stmt_t *s, ds_vec_t *out, db_table_t *table, char *alias)
+{
+    size_t i;
+    db_projection_t p;
+    db_column_t *column;
+    for (i = 0; i < ds_vec_size(&table->columns); i++) {
+        if (ds_vec_size(out) == DB_MAX_COLUMNS)
+            return db_fail(s->db, DB_LIMIT, 0, "projection column limit exceeded");
+        column = (db_column_t *)ds_vec_at(&table->columns, i);
+        memset(&p, 0, sizeof(p));
+        p.expr = (db_expr_t *)db_arena_alloc(s, sizeof(*p.expr));
+        if (!p.expr) return db_alloc_error(s->db);
+        p.expr->op = OP_COLUMN;
+        p.expr->qualifier = alias;
+        p.expr->name = column->name;
+        p.name = column->name;
+        p.named = 1;
+        if (ds_vec_push(out, &p) != DS_OK) return db_alloc_error(s->db);
+    }
+    return DB_OK;
+}
+
+static db_status_t expand_star(db_stmt_t *s)
+{
+    size_t i, j, before;
+    ds_vec_t out;
+    db_projection_t *p;
+    const char *name;
+    db_join_t *join;
+    db_status_t status;
+    if (!s->table) return db_fail(s->db, DB_TYPE, 0, "SELECT * requires FROM");
+    ds_vec_init(&out, sizeof(*p), &s->db->context);
+    status = DB_OK;
+    for (i = 0; i < ds_vec_size(&s->projections) && status == DB_OK; i++) {
+        p = (db_projection_t *)ds_vec_at(&s->projections, i);
+        if (p->expr->op != OP_STAR) {
+            if (ds_vec_size(&out) == DB_MAX_COLUMNS)
+                status = db_fail(s->db, DB_LIMIT, 0, "projection column limit exceeded");
+            else if (ds_vec_push(&out, p) != DS_OK) status = db_alloc_error(s->db);
+            continue;
+        }
+        before = ds_vec_size(&out);
+        name = p->expr->qualifier;
+        if (!name || strcmp(s->alias, name) == 0)
+            status = append_columns(s, &out, s->table, s->alias);
+        for (j = 0; j < ds_vec_size(&s->joins) && status == DB_OK; j++) {
+            join = (db_join_t *)ds_vec_at(&s->joins, j);
+            if (!name || strcmp(join->alias, name) == 0)
+                status = append_columns(s, &out, join->table, join->alias);
+        }
+        if (status == DB_OK && ds_vec_size(&out) == before)
+            status = db_fail(s->db, DB_NOT_FOUND, p->expr->offset, "unknown wildcard qualifier");
+    }
+    if (status == DB_OK) {
+        ds_vec_destroy(&s->projections);
+        s->projections = out;
+    } else ds_vec_destroy(&out);
+    return status;
+}
+
+static db_status_t bind_order(db_stmt_t *s, db_order_t *key)
+{
+    db_expr_t *expr;
+    db_projection_t *p;
+    size_t i, count;
+    db_status_t status;
+    expr = key->expr;
+    count = ds_vec_size(&s->projections);
+    key->slot = DB_NONE;
+    if (expr->op == OP_LITERAL && expr->value.type == DB_INTEGER) {
+        if (expr->value.integer < 1 || (unsigned long)expr->value.integer > count)
+            return db_fail(s->db, DB_RANGE, expr->offset, "ORDER BY ordinal outside select list");
+        key->slot = (size_t)expr->value.integer - 1;
+    } else if (expr->op == OP_COLUMN && !expr->qualifier) {
+        for (i = 0; i < count; i++) {
+            p = (db_projection_t *)ds_vec_at(&s->projections, i);
+            if (p->named && strcmp(p->name, expr->name) == 0) {
+                if (key->slot != DB_NONE)
+                    return db_fail(s->db, DB_TYPE, expr->offset, "ambiguous ORDER BY name");
+                key->slot = i;
+            }
+        }
+    }
+    if (key->slot != DB_NONE) return DB_OK;
+    status = program_new(s, expr, &key->program, 1, 0);
+    if (status != DB_OK) return status;
+    for (i = 0; i < count; i++) {
+        p = (db_projection_t *)ds_vec_at(&s->projections, i);
+        if (same_program(p->program, key->program)) {
+            key->slot = i;
+            key->program = NULL;
+            return DB_OK;
+        }
+    }
+    if (s->distinct)
+        return db_fail(s->db, DB_TYPE, expr->offset, "DISTINCT ordering expression must be projected");
+    key->slot = s->result_width++;
+    return DB_OK;
+}
+
+static db_status_t compile_group_keys(db_stmt_t *s)
+{
+    size_t i, j;
+    db_group_key_t *key;
+    db_expr_t *expr, *alias;
+    db_projection_t *p;
+    db_status_t status;
+    for (i = 0; i < ds_vec_size(&s->groups); i++) {
+        key = (db_group_key_t *)ds_vec_at(&s->groups, i);
+        expr = key->expr;
+        if (expr->op == OP_LITERAL && expr->value.type == DB_INTEGER) {
+            if (expr->value.integer < 1 ||
+                (unsigned long)expr->value.integer > ds_vec_size(&s->projections))
+                return db_fail(s->db, DB_RANGE, expr->offset, "GROUP BY ordinal outside select list");
+            p = (db_projection_t *)ds_vec_at(&s->projections, (size_t)expr->value.integer - 1);
+            expr = p->expr;
+        } else if (expr->op == OP_COLUMN && !expr->qualifier) {
+            status = bind_column(s, expr);
+            if (status != DB_OK && status != DB_NOT_FOUND) return status;
+            if (status == DB_NOT_FOUND) {
+                alias = NULL;
+                for (j = 0; j < ds_vec_size(&s->projections); j++) {
+                    p = (db_projection_t *)ds_vec_at(&s->projections, j);
+                    if (p->named && strcmp(p->name, expr->name) == 0) {
+                        if (alias) return db_fail(s->db, DB_TYPE, expr->offset, "ambiguous GROUP BY alias");
+                        alias = p->expr;
+                    }
+                }
+                if (!alias) return status;
+                db_clear_error(s->db);
+                expr = alias;
+            }
+        }
+        status = program_new(s, expr, &key->program, 0, 0);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
+/* A complete postfix expression matches a subtree. Replace the largest
+ * matching grouping key at each position. The result can now execute
+ * directly on the stored key tuple, even if source rows differ. */
+static db_status_t bind_group_output(db_stmt_t *s, db_program_t *program)
+{
+    size_t read, write, j, width, best, slot;
+    db_group_key_t *key;
+    db_instruction_t ins;
+    if (!program) return DB_OK;
+    read = write = 0;
+    while (read < ds_vec_size(&program->code)) {
+        best = slot = 0;
+        for (j = 0; j < ds_vec_size(&s->groups); j++) {
+            key = (db_group_key_t *)ds_vec_at(&s->groups, j);
+            width = ds_vec_size(&key->program->code);
+            if (width > best && matches_code(program, read, key->program)) {
+                best = width;
+                slot = j;
+            }
+        }
+        ins = *(db_instruction_t *)ds_vec_at(&program->code, read);
+        if (best) {
+            ins.op = OP_GROUP;
+            ins.index = slot;
+            read += best;
+        } else {
+            if (ins.op == OP_COLUMN)
+                return db_fail(s->db, DB_TYPE, ins.offset, "column must be grouped or aggregated");
+            read++;
+        }
+        *(db_instruction_t *)ds_vec_at(&program->code, write++) = ins;
+    }
+    ds_vec_resize(&program->code, write, NULL);
+    return DB_OK;
+}
+
+static db_status_t bind_grouping(db_stmt_t *s)
+{
+    size_t i;
+    db_status_t status;
+    db_order_t *key;
+    db_projection_t *p;
+    for (i = 0; i < ds_vec_size(&s->projections); i++) {
+        p = (db_projection_t *)ds_vec_at(&s->projections, i);
+        status = bind_group_output(s, p->program);
+        if (status != DB_OK) return status;
+    }
+    for (i = 0; i < ds_vec_size(&s->order); i++) {
+        key = (db_order_t *)ds_vec_at(&s->order, i);
+        status = bind_group_output(s, key->program);
+        if (status != DB_OK) return status;
+    }
+    return bind_group_output(s, s->having_predicate);
+}
+
+static db_status_t bind_predicate(db_stmt_t *s, db_expr_t *expr, db_program_t **out, int aggregates, size_t depth)
+{
+    db_status_t status;
+    if (!expr) return DB_OK;
+    status = program_new(s, expr, out, aggregates, depth);
+    if (status != DB_OK) return status;
+    (*out)->condition = 1;
+    if ((*out)->type != DB_BOOLEAN && (*out)->type != DB_NULL && (*out)->type != DB_UNKNOWN)
+        return db_fail(s->db, DB_TYPE, expr->offset, "predicate requires BOOLEAN");
+    return DB_OK;
+}
+
+static void plan_lookup(db_stmt_t *s)
+{
+    db_expr_t *column, *key;
+    if (s->where && s->where->op == OP_EQ && s->table && s->table->primary != DB_NONE) {
+        column = s->where->left;
+        key = s->where->right;
+        if (key->op == OP_COLUMN) { column = s->where->right; key = s->where->left; }
+        if (column->op == OP_COLUMN && column->index == s->table->primary &&
+            (key->op == OP_LITERAL || key->op == OP_PARAM)) s->lookup = key;
+    }
+}
+
+static db_status_t bind_joins(db_stmt_t *s)
+{
+    size_t i, j;
+    db_join_t *join, *earlier;
+    db_expr_t *column, *key;
+    db_status_t status;
+    s->input_width = s->left_width;
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        join = (db_join_t *)ds_vec_at(&s->joins, i);
+        if (strcmp(s->alias, join->alias) == 0)
+            return db_fail(s->db, DB_TYPE, 0, "duplicate table qualifier");
+        for (j = 0; j < i; j++) {
+            earlier = (db_join_t *)ds_vec_at(&s->joins, j);
+            if (strcmp(earlier->alias, join->alias) == 0)
+                return db_fail(s->db, DB_TYPE, 0, "duplicate table qualifier");
+        }
+        status = bind_table(s, join->name, &join->table, &join->width);
+        if (status != DB_OK) return status;
+        join->start = s->input_width;
+        s->input_width += join->width;
+        status = bind_predicate(s, join->on, &join->predicate, 0, 0);
+        if (status != DB_OK) return status;
+        if (!join->on || join->on->op != OP_EQ) continue;
+        column = join->on->left;
+        key = join->on->right;
+        if (column->index < join->start) { column = join->on->right; key = join->on->left; }
+        if (column->op == OP_COLUMN && key->op == OP_COLUMN && key->index < join->start &&
+            column->index >= join->start) {
+            join->probe = key->index;
+            if (column->index - join->start != join->table->primary)
+                join->hash_column = column->index - join->start;
+        }
+    }
+    if (ds_vec_size(&s->joins)) {
+        s->joined_row = (db_value_t *)db_arena_alloc(s, s->input_width * sizeof(db_value_t));
+        if (!s->joined_row) return db_alloc_error(s->db);
+    }
+    return DB_OK;
+}
+
+static const char *join_description(db_join_t *j)
+{
+    if (j->hash_column != DB_NONE) return j->kind == JOIN_LEFT ? " | LEFT HASH JOIN" : " | INNER HASH JOIN";
+    if (j->kind == JOIN_CROSS) return " | CROSS JOIN NESTED LOOP";
+    if (j->kind == JOIN_LEFT)
+        return j->probe == DB_NONE ? " | LEFT JOIN NESTED LOOP" : " | LEFT JOIN USING INTEGER PRIMARY KEY";
+    return j->probe == DB_NONE ? " | INNER JOIN NESTED LOOP" : " | INNER JOIN USING INTEGER PRIMARY KEY";
+}
+
+static db_status_t describe_plan(db_stmt_t *s)
+{
+    const char *access, *group, *distinct, *sort, *part;
+    size_t i, n;
+    access = s->kind == ST_INSERT ? "INSERT VALUES" :
+             s->lookup ? "SEARCH USING INTEGER PRIMARY KEY" : s->table ? "SCAN TABLE" : "CONSTANT ROW";
+    group = !s->grouped ? "" : ds_vec_size(&s->groups) ? " | HASH GROUP" : " | AGGREGATE";
+    distinct = s->distinct ? " | HASH DISTINCT" : "";
+    sort = s->keep ? " | TOP-N" : ds_vec_size(&s->order) ? " | SORT" : "";
+    n = strlen(access) + strlen(group) + strlen(distinct) + strlen(sort) + 1;
+    for (i = 0; i < ds_vec_size(&s->joins); i++)
+        n += strlen(join_description((db_join_t *)ds_vec_at(&s->joins, i)));
+    s->plan = (char *)db_arena_alloc(s, n);
+    if (!s->plan) return db_alloc_error(s->db);
+    strcpy(s->plan, access);
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        part = join_description((db_join_t *)ds_vec_at(&s->joins, i));
+        strcat(s->plan, part);
+    }
+    strcat(s->plan, group);
+    strcat(s->plan, distinct);
+    strcat(s->plan, sort);
+    return DB_OK;
+}
+
+db_status_t db_compile(db_stmt_t *s)
+{
+    db_projection_t *p;
+    db_expr_t *expr;
+    db_program_t *program;
+    db_status_t status;
+    size_t i;
+    if (s->kind >= ST_BEGIN) {
+        s->plan = s->kind == ST_CHECKPOINT ? "CHECKPOINT" : "TRANSACTION CONTROL";
+        return DB_OK;
+    }
+    if (s->kind == ST_CREATE) { s->plan = "CREATE TABLE"; return DB_OK; }
+    if (s->table_name) {
+        if (!s->alias) s->alias = s->table_name;
+        status = bind_table(s, s->table_name, &s->table, &s->left_width);
+        if (status != DB_OK) return status;
+    }
+    if (s->kind == ST_INSERT || s->kind == ST_UPDATE) {
+        status = bind_targets(s);
+        if (status != DB_OK) return status;
+    }
+    s->stack = (db_value_t *)db_calloc(s->db, s->nodes + 1, sizeof(db_value_t));
+    if (!s->stack) return db_alloc_error(s->db);
+    status = bind_joins(s);
+    if (status != DB_OK) return status;
+    if (s->star) {
+        status = expand_star(s);
+        if (status != DB_OK) return status;
+    }
+    status = compile_group_keys(s);
+    if (status != DB_OK) return status;
+    for (i = 0; i < ds_vec_size(&s->projections); i++) {
+        p = (db_projection_t *)ds_vec_at(&s->projections, i);
+        status = program_new(s, p->expr, &p->program, 1, 0);
+        if (status != DB_OK) return status;
+    }
+    for (i = 0; i < ds_vec_size(&s->write_exprs); i++) {
+        expr = *(db_expr_t **)ds_vec_at(&s->write_exprs, i);
+        status = program_new(s, expr, &program, 0, 0);
+        if (status != DB_OK) return status;
+    }
+    if (s->kind == ST_UPDATE) {
+        status = db_check_assignments(s);
+        if (status != DB_OK) return status;
+    }
+    status = bind_predicate(s, s->where, &s->predicate, 0, 0);
+    if (status == DB_OK) status = bind_predicate(s, s->having, &s->having_predicate, 1, 0);
+    if (status != DB_OK) return status;
+    s->result_width = ds_vec_size(&s->projections);
+    for (i = 0; i < ds_vec_size(&s->order); i++) {
+        status = bind_order(s, (db_order_t *)ds_vec_at(&s->order, i));
+        if (status != DB_OK) return status;
+    }
+    s->grouped = ds_vec_size(&s->groups) || ds_vec_size(&s->aggregates) || s->having;
+    if (s->grouped) {
+        status = bind_grouping(s);
+        if (status != DB_OK) return status;
+    }
+    if (s->result_width)
+        ds_vec_init(&s->results, sizeof(db_value_t) * s->result_width, &s->db->context);
+    if (ds_vec_size(&s->order) && s->limit != DB_NONE &&
+        s->limit > 0 && s->offset <= DB_NONE - s->limit) s->keep = s->limit + s->offset;
+    plan_lookup(s);
+    return describe_plan(s);
+}

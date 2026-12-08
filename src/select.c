@@ -1,0 +1,557 @@
+#include "internal.h"
+#include <dsa/algorithms/hash.h>
+
+/* All row and text references are borrowed under the statement's read guard. */
+static db_status_t predicate(db_stmt_t *s, db_program_t *p, const db_value_t *row)
+{
+    db_status_t status;
+    db_value_t value;
+    if (!p) return DB_ROW;
+    status = db_eval(s, p, row, &value);
+    if (status != DB_OK) return status;
+    return value.type == DB_BOOLEAN && value.integer ? DB_ROW : DB_DONE;
+}
+
+typedef struct db_join_hash {
+    ds_swiss_map_t heads;          /* Key -> first one-based row slot. */
+    size_t key_width;
+    size_t *next;                  /* One-based links, zero terminates a chain. */
+} db_join_hash_t;
+
+static db_status_t tuple_map(db_stmt_t *s, ds_swiss_map_t *map, size_t *width, size_t payload);
+
+static void drop_join_hash(db_t *db, db_join_t *join)
+{
+    if (!join->hash) return;
+    ds_swiss_map_destroy(&join->hash->heads);
+    db_free(db, join->hash->next);
+    db_free(db, join->hash);
+    join->hash = NULL;
+}
+
+void db_drop_join_hashes(db_stmt_t *s)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size(&s->joins); i++)
+        drop_join_hash(s->db, (db_join_t *)ds_vec_at(&s->joins, i));
+}
+
+static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
+{
+    db_join_hash_t *hash;
+    db_value_t *row;
+    size_t i, *head;
+    bool inserted;
+    hash = (db_join_hash_t *)db_calloc(s->db, 1, sizeof(*hash));
+    join->hash = hash;
+    if (!hash) return db_alloc_error(s->db);
+    hash->key_width = 1;
+    if (tuple_map(s, &hash->heads, &hash->key_width, sizeof(*head)) != DB_OK)
+        return s->db->error.code;
+    i = ds_vec_size(&join->table->rows);
+    if (!i) return DB_OK;
+    hash->next = (size_t *)db_calloc(s->db, i, sizeof(*hash->next));
+    if (!hash->next) return db_alloc_error(s->db);
+    /* Reverse insertion preserves scan order within a duplicate-key chain. */
+    while (i) {
+        i--;
+        row = *(db_value_t **)ds_vec_at(&join->table->rows, i);
+        if (!row || row[join->hash_column].type == DB_NULL) continue;
+        head = (size_t *)ds_swiss_map_emplace(&hash->heads, &row[join->hash_column], &inserted);
+        if (!head) return db_alloc_error(s->db);
+        hash->next[i] = inserted ? 0 : *head;
+        *head = i + 1;
+    }
+    return DB_OK;
+}
+
+static db_value_t *right_candidate(db_join_t *join, const db_value_t *row)
+{
+    size_t i, *hit;
+    unsigned long key;
+    db_value_t *right;
+    if (join->hash) {
+        if (row[join->probe].type == DB_NULL || join->position == DB_NONE) return NULL;
+        i = join->position;
+        if (!i) {
+            hit = (size_t *)ds_swiss_map_get(&join->hash->heads, &row[join->probe]);
+            if (!hit) return NULL;
+            i = *hit;
+        }
+        i--;
+        join->position = join->hash->next[i] ? join->hash->next[i] : DB_NONE;
+        return *(db_value_t **)ds_vec_at(&join->table->rows, i);
+    }
+    if (join->probe != DB_NONE && join->hash_column == DB_NONE) {
+        if (join->position || row[join->probe].type == DB_NULL) return NULL;
+        join->position = 1;
+        key = (unsigned long)row[join->probe].integer;
+        hit = (size_t *)ds_rh_map_get(&join->table->index, &key);
+        if (!hit) return NULL;
+        return *(db_value_t **)ds_vec_at(&join->table->rows, *hit);
+    }
+    while (join->position < ds_vec_size(&join->table->rows)) {
+        i = join->position++;
+        right = *(db_value_t **)ds_vec_at(&join->table->rows, i);
+        if (right) return right;
+    }
+    return NULL;
+}
+
+static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
+{
+    size_t total, i;
+    total = s->table ? ds_vec_size(&s->table->rows) : 1;
+    if (s->lookup) total = s->point_row == DB_NONE ? 0 : 1;
+    while (s->position < total) {
+        i = s->lookup ? s->point_row : s->position;
+        s->position++;
+        *row = s->table ? *(db_value_t **)ds_vec_at(&s->table->rows, i) : NULL;
+        if (!s->table || *row) return DB_ROW;
+    }
+    return DB_DONE;
+}
+
+/* Resume the deepest join after a yield. A LEFT input can produce exactly
+ * one null-extended row after all its right candidates fail ON. WHERE is
+ * evaluated separately, after the entire FROM tuple has been constructed. */
+static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
+{
+    db_join_t *join;
+    const db_value_t *row;
+    db_value_t *dest;
+    db_status_t status;
+    for (;;) {
+        if (!s->join_depth) {
+            status = left_next(s, &row);
+            if (status != DB_ROW) return status;
+            memcpy(s->joined_row, row, s->left_width * sizeof(*row));
+            s->join_depth = 1;
+        }
+        join = (db_join_t *)ds_vec_at(&s->joins, s->join_depth - 1);
+        dest = s->joined_row + join->start;
+        row = NULL;
+        if (!join->extended && (join->probe == DB_NONE || s->joined_row[join->probe].type != DB_NULL)) {
+            if (join->hash_column != DB_NONE && !join->hash && !join->scan_only) {
+                status = build_join_hash(s, join);
+                if (status == DB_LIMIT) {
+                    drop_join_hash(s->db, join);
+                    join->scan_only = 1;
+                    db_clear_error(s->db);
+                } else if (status != DB_OK) return status;
+            }
+            row = right_candidate(join, s->joined_row);
+        }
+        if (row) {
+            memcpy(dest, row, join->width * sizeof(*row));
+            status = predicate(s, join->predicate, s->joined_row);
+            if (status == DB_DONE) continue;
+            if (status != DB_ROW) return status;
+            join->matched = 1;
+        } else if (join->kind == JOIN_LEFT && !join->matched && !join->extended) {
+            memset(dest, 0, join->width * sizeof(*dest));
+            join->extended = 1;
+        } else {
+            join->position = 0;
+            join->matched = join->extended = 0;
+            s->join_depth--;
+            continue;
+        }
+        if (s->join_depth == ds_vec_size(&s->joins)) {
+            *out = s->joined_row;
+            return DB_ROW;
+        }
+        s->join_depth++;
+    }
+}
+
+static db_status_t source_next(db_stmt_t *s, const db_value_t **out)
+{
+    db_status_t status;
+    do {
+        status = s->joined_row ? joined_next(s, out) : left_next(s, out);
+        if (status != DB_ROW) return status;
+        status = predicate(s, s->predicate, *out);
+    } while (status == DB_DONE);
+    return status;
+}
+
+static db_status_t project(db_stmt_t *s, size_t i, const db_value_t *row, db_value_t *out)
+{
+    db_projection_t *p;
+    p = (db_projection_t *)ds_vec_at(&s->projections, i);
+    return db_eval(s, p->program, row, out);
+}
+
+static int compare_order(const void *a, const void *b, void *user);
+
+static db_status_t project_list(db_stmt_t *s, const db_value_t *row, db_value_t *values)
+{
+    size_t i;
+    db_status_t status;
+    for (i = 0; i < ds_vec_size(&s->projections); i++) {
+        status = project(s, i, row, &values[i]);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
+/* Return ROW for a new tuple and DONE for one already in the set. */
+static db_status_t admit(db_stmt_t *s, ds_swiss_map_t *set, const db_value_t *tuple)
+{
+    ds_status_t status;
+    if (ds_swiss_map_contains(set, tuple)) return DB_DONE;
+    status = ds_swiss_map_insert(set, tuple, NULL);
+    return status == DS_OK ? DB_ROW : db_alloc_error(s->db);
+}
+
+static db_status_t append_result(db_stmt_t *s, const db_value_t *row)
+{
+    db_order_t *key;
+    db_value_t *values;
+    size_t i;
+    db_status_t status;
+    values = s->candidate ? s->candidate : (db_value_t *)ds_vec_emplace(&s->results);
+    if (!values) return db_alloc_error(s->db);
+    status = project_list(s, row, values);
+    if (status != DB_OK) return status;
+    if (s->distinct) {
+        status = admit(s, &s->output_set, values);
+        if (status != DB_ROW) return status == DB_DONE ? DB_OK : status;
+    }
+    for (i = 0; i < ds_vec_size(&s->order); i++) {
+        key = (db_order_t *)ds_vec_at(&s->order, i);
+        if (key->program) {
+            status = db_eval(s, key->program, row, &values[key->slot]);
+            if (status != DB_OK) return status;
+        }
+    }
+    if (s->keep) {
+        if (ds_min_max_heap_size(&s->best) == s->keep) {
+            if (compare_order(values, ds_min_max_heap_peek_max(&s->best), s) >= 0) return DB_OK;
+            ds_min_max_heap_pop_max(&s->best, NULL);
+        }
+        if (ds_min_max_heap_push(&s->best, values) != DS_OK) return db_alloc_error(s->db);
+    } else if (s->candidate && ds_vec_push(&s->results, values) != DS_OK) {
+        return db_alloc_error(s->db);
+    }
+    return DB_OK;
+}
+
+static unsigned long tuple_hash(const void *key, void *user)
+{
+    const db_value_t *cells;
+    size_t width, i;
+    unsigned long hash, value;
+    cells = (const db_value_t *)key;
+    width = *(const size_t *)user;
+    hash = 0;
+    for (i = 0; i < width; i++) {
+        if (cells[i].type == DB_TEXT) value = ds_hash_fnv1a32(cells[i].text.data, cells[i].text.size);
+        else value = cells[i].type == DB_NULL ? 0UL : (unsigned long)cells[i].integer;
+        hash = ds_hash_combine32(hash, ds_hash_combine32((unsigned long)cells[i].type, value));
+    }
+    return hash;
+}
+
+static int tuple_compare(const db_value_t *a, const db_value_t *b, size_t count)
+{
+    size_t i;
+    int cmp;
+    for (i = 0; i < count; i++) {
+        cmp = db_compare_values(&a[i], &b[i]);
+        if (cmp) return cmp;
+    }
+    return 0;
+}
+
+static bool tuple_equal(const void *a, const void *b, void *user)
+{
+    return tuple_compare((const db_value_t *)a, (const db_value_t *)b,
+                         *(const size_t *)user) == 0;
+}
+
+static db_status_t tuple_map(db_stmt_t *s, ds_swiss_map_t *map, size_t *width, size_t payload)
+{
+    ds_swiss_map_config_t config;
+    ds_swiss_map_config_init(&config);
+    config.context = &s->db->context;
+    config.hash = tuple_hash;
+    config.equal = tuple_equal;
+    config.user = width;
+    config.key_size = *width * sizeof(db_value_t);
+    config.value_size = payload;
+    if (ds_swiss_map_init(map, &config, 0) != DS_OK) return db_alloc_error(s->db);
+    return DB_OK;
+}
+
+static void init_aggregates(db_stmt_t *s, db_value_t *state)
+{
+    size_t i;
+    db_aggregate_t *agg;
+    for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        db_value_clear(&state[i]);
+        if (agg->kind == AGG_COUNT) state[i].type = DB_INTEGER;
+    }
+}
+
+static db_status_t accumulate(db_stmt_t *s, db_value_t *state, const db_value_t *row,
+                              db_value_t *keys)
+{
+    size_t i;
+    db_aggregate_t *agg;
+    db_value_t value, sum;
+    db_status_t status;
+    int cmp;
+    for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        if (agg->filter) {
+            status = predicate(s, agg->filter, row);
+            if (status == DB_DONE) continue;
+            if (status != DB_ROW) return status;
+        }
+        if (agg->argument) {
+            status = db_eval(s, agg->argument, row, &value);
+            if (status != DB_OK) return status;
+            if (value.type == DB_NULL) continue;
+            if (agg->distinct) {
+                keys[ds_vec_size(&s->groups)] = value;
+                status = admit(s, agg->seen, keys);
+                if (status == DB_DONE) continue;
+                if (status != DB_ROW) return status;
+            }
+        }
+        if (agg->kind == AGG_COUNT) {
+            if (state[i].integer == DB_INTEGER_MAX)
+                return db_fail(s->db, DB_RANGE, 0, "COUNT exceeds INTEGER range");
+            state[i].integer++;
+        } else if (state[i].type == DB_NULL) state[i] = value;
+        else if (agg->kind == AGG_SUM) {
+            status = db_apply(s->db, OP_ADD, &state[i], &value, 0, &sum);
+            if (status != DB_OK) return status;
+            state[i] = sum;
+        } else {
+            cmp = db_compare_values(&value, &state[i]);
+            if ((agg->kind == AGG_MIN && cmp < 0) || (agg->kind == AGG_MAX && cmp > 0))
+                state[i] = value;
+        }
+    }
+    return DB_OK;
+}
+
+static db_status_t finish_group(db_stmt_t *s, const db_value_t *row, const db_value_t *state)
+{
+    db_status_t status;
+    s->aggregate_values = state;
+    status = predicate(s, s->having_predicate, row);
+    if (status == DB_ROW) status = append_result(s, row);
+    else if (status == DB_DONE) status = DB_OK;
+    s->aggregate_values = NULL;
+    return status;
+}
+
+static db_status_t global_group(db_stmt_t *s)
+{
+    const db_value_t *row;
+    db_value_t *state, key;
+    db_status_t status;
+    state = (db_value_t *)db_calloc(s->db, ds_vec_size(&s->aggregates), sizeof(*state));
+    if (!state) return db_alloc_error(s->db);
+    init_aggregates(s, state);
+    while ((status = source_next(s, &row)) == DB_ROW) {
+        status = accumulate(s, state, row, &key);
+        if (status != DB_OK) break;
+    }
+    if (status == DB_DONE) status = finish_group(s, NULL, state);
+    db_free(s->db, state);
+    return status;
+}
+
+static db_status_t hash_groups(db_stmt_t *s)
+{
+    ds_swiss_map_t map;
+    size_t i, n, cursor, aggregate_count;
+    const db_value_t *row;
+    db_group_key_t *groups;
+    db_value_t cells[DB_MAX_COLUMNS + 1], *state;
+    const void *stored_key;
+    void *stored_value;
+    db_status_t status;
+    n = ds_vec_size(&s->groups);
+    groups = (db_group_key_t *)ds_vec_data(&s->groups);
+    aggregate_count = ds_vec_size(&s->aggregates);
+    status = tuple_map(s, &map, &n, (aggregate_count ? aggregate_count : 1) * sizeof(*state));
+    if (status != DB_OK) return status;
+    while ((status = source_next(s, &row)) == DB_ROW) {
+        for (i = 0; i < n; i++) {
+            status = db_eval(s, groups[i].program, row, &cells[i]);
+            if (status != DB_OK) break;
+        }
+        if (status != DB_OK) break;
+        state = (db_value_t *)ds_swiss_map_get(&map, cells);
+        if (!state) {
+            state = (db_value_t *)ds_swiss_map_emplace(&map, cells, NULL);
+            if (!state) { status = db_alloc_error(s->db); break; }
+            init_aggregates(s, state);
+        }
+        status = accumulate(s, state, row, cells);
+        if (status != DB_OK) break;
+    }
+    if (status == DB_DONE) {
+        status = DB_OK;
+        cursor = 0;
+        while (ds_swiss_map_next(&map, &cursor, &stored_key, &stored_value)) {
+            status = finish_group(s, (const db_value_t *)stored_key, (db_value_t *)stored_value);
+            if (status != DB_OK) break;
+        }
+    }
+    ds_swiss_map_destroy(&map);
+    return status;
+}
+
+static db_status_t aggregate_query(db_stmt_t *s)
+{
+    db_aggregate_t *agg;
+    size_t i, width;
+    db_status_t status;
+    /* Each DISTINCT aggregate tracks (group keys..., argument) during this scan. */
+    width = ds_vec_size(&s->groups) + 1;
+    status = DB_OK;
+    for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        if (!agg->distinct) continue;
+        agg->seen = (ds_swiss_map_t *)db_calloc(s->db, 1, sizeof(*agg->seen));
+        if (!agg->seen) { status = db_alloc_error(s->db); break; }
+        status = tuple_map(s, agg->seen, &width, 0);
+        if (status != DB_OK) break;
+    }
+    if (status == DB_OK)
+        status = ds_vec_size(&s->groups) ? hash_groups(s) : global_group(s);
+    for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        if (agg->seen) {
+            ds_swiss_map_destroy(agg->seen);
+            db_free(s->db, agg->seen);
+            agg->seen = NULL;
+        }
+    }
+    return status;
+}
+
+static int compare_order(const void *a, const void *b, void *user)
+{
+    db_stmt_t *s;
+    db_order_t *order;
+    size_t i;
+    int cmp;
+    const db_value_t *x, *y;
+    s = (db_stmt_t *)user;
+    order = (db_order_t *)ds_vec_data(&s->order);
+    for (i = 0; i < ds_vec_size(&s->order); i++) {
+        x = (const db_value_t *)a + order[i].slot;
+        y = (const db_value_t *)b + order[i].slot;
+        cmp = db_compare_values(x, y);
+        if (cmp == 0) continue;
+        if (x->type == DB_NULL || y->type == DB_NULL)
+            return order[i].nulls_first ? cmp : -cmp;
+        return order[i].descending ? -cmp : cmp;
+    }
+    return 0;
+}
+
+static db_status_t setup_output(db_stmt_t *s)
+{
+    s->candidate = (db_value_t *)db_alloc(s->db, s->results.elem_size);
+    if (!s->candidate) return db_alloc_error(s->db);
+    if (s->keep)
+        ds_min_max_heap_init(&s->best, s->results.elem_size, compare_order, s, &s->db->context);
+    /* DISTINCT queries have no hidden sort keys, so result_width is the key width. */
+    if (s->distinct) return tuple_map(s, &s->output_set, &s->result_width, 0);
+    return DB_OK;
+}
+
+static db_status_t materialize(db_stmt_t *s)
+{
+    const db_value_t *row;
+    db_status_t status;
+    size_t skipped;
+    if (s->grouped) status = aggregate_query(s);
+    else {
+        while ((status = source_next(s, &row)) == DB_ROW) {
+            status = append_result(s, row);
+            if (status != DB_OK) return status;
+        }
+        if (status == DB_DONE) status = DB_OK;
+    }
+    if (status != DB_OK) return status;
+    db_drop_join_hashes(s);
+    if (s->distinct) ds_swiss_map_destroy(&s->output_set);
+    if (s->keep) {
+        for (skipped = 0; skipped < s->offset && !ds_min_max_heap_is_empty(&s->best); skipped++)
+            ds_min_max_heap_pop_min(&s->best, NULL);
+    } else if (ds_vec_size(&s->order)) ds_vec_sort(&s->results, compare_order, s);
+    s->result_position = s->offset;
+    s->materialized = 1;
+    return DB_OK;
+}
+
+static void store_value(db_vector_t *vector, size_t pos, const db_value_t *value)
+{
+    ((unsigned char *)vector->valid)[pos] = value->type != DB_NULL;
+    if (value->type == DB_TEXT) ((db_text_t *)vector->texts)[pos] = value->text;
+    else if (value->type != DB_NULL) ((long *)vector->integers)[pos] = value->integer;
+}
+
+db_status_t db_fetch_select(db_stmt_t *s)
+{
+    const db_value_t *row;
+    db_value_t value;
+    size_t i;
+    db_status_t status;
+    if (s->emitted >= s->limit) return DB_DONE;
+    if (!s->candidate && (s->distinct || s->keep)) {
+        status = setup_output(s);
+        if (status != DB_OK) return status;
+    }
+    if (!s->materialized && (s->grouped || ds_vec_size(&s->order))) {
+        status = materialize(s);
+        if (status != DB_OK) return status;
+    }
+    while (s->emitted < s->limit && s->batch.row_count < s->db->config.batch_rows) {
+        if (s->materialized) {
+            if (s->keep) {
+                if (ds_min_max_heap_pop_min(&s->best, s->candidate) == DS_EMPTY) break;
+                row = s->candidate;
+            } else {
+                if (s->result_position >= ds_vec_size(&s->results)) break;
+                row = (const db_value_t *)ds_vec_at(&s->results, s->result_position++);
+            }
+            for (i = 0; i < s->batch.column_count; i++)
+                store_value(&s->vectors[i], s->batch.row_count, &row[i]);
+        } else {
+            status = source_next(s, &row);
+            if (status == DB_DONE) break;
+            if (status != DB_ROW) return status;
+            if (s->distinct) {
+                status = project_list(s, row, s->candidate);
+                if (status != DB_OK) return status;
+                status = admit(s, &s->output_set, s->candidate);
+                if (status == DB_DONE) continue;
+                if (status != DB_ROW) return status;
+            }
+            if (s->matched++ < s->offset) continue;
+            for (i = 0; i < s->batch.column_count; i++) {
+                if (s->distinct) value = s->candidate[i];
+                else {
+                    status = project(s, i, row, &value);
+                    if (status != DB_OK) return status;
+                }
+                store_value(&s->vectors[i], s->batch.row_count, &value);
+            }
+        }
+        s->emitted++;
+        s->batch.row_count++;
+    }
+    return s->batch.row_count ? DB_ROW : DB_DONE;
+}
