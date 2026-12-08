@@ -38,7 +38,7 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
             top -= arity;
             status = db_scalar_type(stmt, ins, &stmt->stack[top], &result);
             if (status != DB_OK) return status;
-        } else if (ins->op == OP_LITERAL) result = ins->value.type;
+        } else if (ins->op == OP_LITERAL || ins->op == OP_CLOCK) result = ins->value.type;
         else if (ins->op == OP_COLUMN) {
             result = ins->value.type;
         } else if (ins->op == OP_GROUP) {
@@ -80,9 +80,17 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                 result = DB_BOOLEAN;
             } else if (ins->op >= OP_EQ && ins->op <= OP_NOT_DISTINCT) {
                 if (a != b && a != DB_NULL && b != DB_NULL &&
-                    a != DB_UNKNOWN && b != DB_UNKNOWN && !(db_is_numeric(a) && db_is_numeric(b)))
+                    a != DB_UNKNOWN && b != DB_UNKNOWN && !db_can_assign_type(a,b) && !db_can_assign_type(b,a))
                     return db_fail(stmt->db, DB_TYPE, ins->offset, "comparison operands have different types");
                 result = DB_BOOLEAN;
+            } else if (db_is_temporal(a) || db_is_temporal(b)) {
+                result = db_temporal_arithmetic_type(ins->op,a,b);
+                if (result < 0)
+                    return db_fail(stmt->db, DB_TYPE, ins->offset, "unsupported temporal arithmetic");
+            } else if ((ins->op == OP_ADD || ins->op == OP_SUB) &&
+                       (a == DB_UNKNOWN || b == DB_UNKNOWN) &&
+                       (accepts(a,DB_INTEGER) && accepts(b,DB_INTEGER))) {
+                result = DB_UNKNOWN;
             } else {
                 if ((!accepts(a, DB_INTEGER) && !db_is_wide(a)) ||
                     (!accepts(b, DB_INTEGER) && !db_is_wide(b)))
@@ -170,6 +178,14 @@ int db_compare_values(const db_value_t *a, const db_value_t *b)
     if (a->type == DB_NULL || b->type == DB_NULL)
         return (a->type != DB_NULL) - (b->type != DB_NULL);
     if (db_is_wide(a->type) || db_is_wide(b->type)) return db_numeric_compare(a,b);
+    if (db_is_temporal(a->type)) {
+        if (a->u.temporal.day != b->u.temporal.day)
+            return a->u.temporal.day < b->u.temporal.day ? -1 : 1;
+        if (a->u.temporal.second != b->u.temporal.second)
+            return a->u.temporal.second < b->u.temporal.second ? -1 : 1;
+        return (a->u.temporal.microsecond > b->u.temporal.microsecond) -
+               (a->u.temporal.microsecond < b->u.temporal.microsecond);
+    }
     if (a->type != DB_TEXT)
         return (a->u.basic.integer > b->u.basic.integer) - (a->u.basic.integer < b->u.basic.integer);
     left = db_text_key_size(a);
@@ -216,6 +232,8 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
         return DB_OK;
     }
     if (a->type == DB_NULL || (op >= OP_ADD && b->type == DB_NULL)) return DB_OK;
+    if ((op == OP_ADD || op == OP_SUB) && (db_is_temporal(a->type) || db_is_temporal(b->type)))
+        return db_temporal_arithmetic(db,op,a,b,offset,out);
     if ((op == OP_POS || op == OP_NEG || (op >= OP_ADD && op <= OP_REM)) &&
         (db_is_wide(a->type) || db_is_wide(b->type)))
         return db_numeric_op(db,op,a,b,offset,out);
@@ -247,6 +265,7 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
 static db_value_t leaf(db_stmt_t *stmt, const db_instruction_t *ins, const db_value_t *row)
 {
     if (ins->op == OP_COLUMN || ins->op == OP_GROUP) return row[ins->index];
+    if (ins->op == OP_CLOCK) return db_temporal_part(ins->value.type,stmt->clock_value);
     if (ins->op == OP_AGG) return stmt->aggregate_values[ins->index];
     if (ins->op == OP_PARAM)
         return ((db_parameter_t *)ds_vec_at(&stmt->parameters, ins->index))->value;

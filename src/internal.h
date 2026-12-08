@@ -17,7 +17,8 @@
 
 #define DB_NONE ((size_t)-1)
 #define DB_MAX_COLUMNS 64
-#define DB_UNKNOWN 6
+#define DB_UNKNOWN 9
+#define DB_LAST_DAY 3652058L
 #define DB_PRECISION 38
 #define DB_NUMBER_BUFFER 42
 
@@ -25,6 +26,10 @@
 typedef struct db_number {
     unsigned char pair[DB_PRECISION / 2], scale, negative;
 } db_number_t;
+
+typedef struct db_temporal {
+    long day, second, microsecond;
+} db_temporal_t;
 
 typedef struct db_key { unsigned char bytes[8]; } db_key_t;
 
@@ -36,6 +41,7 @@ typedef struct db_value {
             db_text_t text;
         } basic;
         db_number_t num;
+        db_temporal_t temporal;
         struct { unsigned char precision, scale, smallint; } cast;
     } u;
 } db_value_t;
@@ -48,7 +54,7 @@ typedef struct db_column {
     int smallint;
     unsigned char precision, scale;
     db_value_t default_value;
-    int has_default;
+    int has_default, clock_default;
     int not_null;
     int primary;
 } db_column_t;
@@ -70,7 +76,7 @@ typedef struct db_chunk {
 } db_chunk_t;
 
 typedef enum db_op {
-    OP_LITERAL, OP_COLUMN, OP_PARAM, OP_AGG, OP_GROUP, OP_STAR, OP_DEFAULT,
+    OP_LITERAL, OP_COLUMN, OP_PARAM, OP_AGG, OP_GROUP, OP_STAR, OP_DEFAULT, OP_CLOCK,
     OP_NEG, OP_POS, OP_NOT, OP_IS_NULL, OP_IS_NOT_NULL,
     OP_IS_TRUE, OP_IS_FALSE, OP_IS_UNKNOWN, OP_IS_NOT_TRUE, OP_IS_NOT_FALSE, OP_IS_NOT_UNKNOWN,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_REM,
@@ -78,9 +84,17 @@ typedef enum db_op {
     /* Variable-arity expressions store their operand count in index. */
     OP_ABS, OP_SIGN, OP_MOD, OP_OCTETS, OP_CHARS, OP_TRIM, OP_LTRIM, OP_RTRIM,
     OP_NULLIF, OP_GREATEST, OP_LEAST, OP_COALESCE, OP_CASE, OP_SIMPLE_CASE,
-    OP_IN, OP_BETWEEN, OP_LIKE, OP_SUBSTRING, OP_POSITION, OP_CAST, OP_ROUND, OP_TRUNC, OP_FLOOR, OP_CEIL,
-    OP_LEFT, OP_RIGHT, OP_STARTS_WITH, OP_ENDS_WITH, OP_BITS
+    OP_IN, OP_BETWEEN, OP_BETWEEN_SYMMETRIC, OP_LIKE, OP_SUBSTRING, OP_POSITION, OP_CAST, OP_ROUND, OP_TRUNC, OP_FLOOR, OP_CEIL,
+    OP_LEFT, OP_RIGHT, OP_STARTS_WITH, OP_ENDS_WITH, OP_BITS,
+    OP_YEAR, OP_MONTH, OP_DAY, OP_QUARTER, OP_DOY, OP_ISODOW, OP_WEEK, OP_ISOYEAR,
+    OP_HOUR, OP_MINUTE, OP_SECOND, OP_MICROSECOND,
+    OP_MAKE_DATE, OP_MAKE_TIME, OP_MAKE_TIMESTAMP, OP_DATE_TRUNC, OP_TIMESTAMPADD, OP_TIMESTAMPDIFF
 } db_op_t;
+
+typedef enum db_time_unit {
+    UNIT_YEAR, UNIT_QUARTER, UNIT_MONTH, UNIT_WEEK, UNIT_DAY, UNIT_HOUR, UNIT_MINUTE,
+    UNIT_SECOND, UNIT_MILLISECOND, UNIT_MICROSECOND, UNIT_INVALID
+} db_time_unit_t;
 
 typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_EVERY, AGG_BOOL_OR, AGG_AVG } db_aggregate_kind_t;
 typedef enum db_join_kind { JOIN_NONE, JOIN_INNER, JOIN_LEFT, JOIN_CROSS, JOIN_RIGHT, JOIN_FULL } db_join_kind_t;
@@ -263,6 +277,8 @@ struct db_stmt {
     db_t *db;
     db_kind_t kind;
     db_state_t state;
+    int uses_clock;
+    db_temporal_t clock_value;
     db_chunk_t *chunks;
     ds_vec_t columns;              /* db_column_t, CREATE only */
     ds_vec_t projections;          /* db_projection_t */
@@ -338,6 +354,20 @@ db_status_t db_average_add(db_t *db, db_average_t *avg, const db_value_t *value,
 void db_average_result(const db_average_t *avg, db_value_t *out);
 db_status_t db_round_number(db_t *db, db_op_t op, const db_value_t *value,
                             long places, size_t offset, db_value_t *out);
+db_time_unit_t db_time_unit(const char *text, size_t length);
+int db_is_temporal(int type);
+int db_can_assign_type(int source, int target);
+db_status_t db_parse_temporal(db_t *db, const char *str, size_t size,
+                              db_type_t type, size_t offset, db_value_t *out);
+size_t db_format_temporal(const db_value_t *v, char *out);
+db_status_t db_temporal_precision(db_t *db, db_value_t *v, unsigned int precision, size_t offset);
+db_value_t db_temporal_part(db_type_t type, db_temporal_t value);
+db_status_t db_read_clock(db_t *db, db_temporal_t *value);
+int db_temporal_arithmetic_type(db_op_t op, int a, int b);
+db_status_t db_temporal_arithmetic(db_t *db, db_op_t op, const db_value_t *a,
+                                   const db_value_t *b, size_t offset, db_value_t *out);
+db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
+                                 const db_value_t *args, db_value_t *out);
 int db_is_numeric(int type);
 int db_is_wide(int type);
 void db_widen(db_value_t *value, int type);

@@ -1,4 +1,25 @@
-# Continuing from 0.14.0
+# Continuing from 0.15.0
+
+The latest example groups events by ISO week and sums elapsed microseconds.
+
+    nix run . -- --sort-memory 1 < examples/event-report.sql
+
+Temporal values store a day ordinal, seconds within the day and fractional
+microseconds. `src/temporal.c` owns the calendar and clock rules. Query
+operators share the existing sort and DSA hash paths. DATE and TIMESTAMP
+use the same hash domain for midnight comparisons. The public batch formats
+values at its boundary. Snapshot and WAL codecs use integer fields.
+
+Execution captures a UTC instant for statements that need a clock. An
+INSERT SELECT shares that instant with its source. Clock defaults are
+schema metadata, and the WAL records the resulting values of each write.
+
+The static library, shared library and CLI built against the pinned DSA.
+Runtime tests and Nix checks were skipped for this release. The next
+storage milestone is stable row identifiers and page-backed scans before
+persistent secondary indexes.
+
+## Previous release 0.14.0
 
 This release integrates the join checkpoint at d7d9256 and the numeric
 branch at 671283f. The build uses the existing Nix flake and pinned DSA.

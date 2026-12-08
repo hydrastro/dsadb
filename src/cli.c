@@ -88,7 +88,7 @@ static int run_statement(db_t *db, const char *sql, int show_stats)
                     if (col != 0) putchar('\t');
                     vector = &batch->columns[col];
                     if (!vector->valid[row]) fputs("NULL", stdout);
-                    else if (vector->type == DB_TEXT || vector->type == DB_BIGINT || vector->type == DB_DECIMAL)
+                    else if (vector->texts != NULL)
                         print_text(&vector->texts[row]);
                     else if (vector->type == DB_BOOLEAN) fputs(vector->integers[row] ? "TRUE" : "FALSE", stdout);
                     else printf("%ld", vector->integers[row]);

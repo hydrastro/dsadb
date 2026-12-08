@@ -1,0 +1,455 @@
+#define _POSIX_C_SOURCE 200809L
+#include "internal.h"
+#include <sys/time.h>
+#include <time.h>
+
+/* Day zero is Monday 0001-01-01. All components fit a 32-bit long. */
+static long year_start(long year)
+{
+    long y;
+    y = year - 1;
+    return y * 365 + y / 4 - y / 100 + y / 400;
+}
+
+static int month_days(long year, int month)
+{
+    static const int days[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    return days[month-1] + (month == 2 && year % 4 == 0 &&
+                             (year % 100 != 0 || year % 400 == 0));
+}
+
+static int encode_date(long y, long m, long d, long *ordinal)
+{
+    int i;
+    if (y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > month_days(y,(int)m))
+        return 0;
+    *ordinal = year_start(y) + d - 1;
+    for (i = 1; i < m; i++) *ordinal += month_days(y,i);
+    return 1;
+}
+
+static void decode_date(long ordinal, long *year, long *month, long *day)
+{
+    long lo, hi, mid, m;
+    int length;
+    lo = 1;
+    hi = 10000;
+    while (lo + 1 < hi) {
+        mid = (lo + hi) / 2;
+        if (year_start(mid) <= ordinal) lo = mid;
+        else hi = mid;
+    }
+    *year = lo;
+    ordinal -= year_start(lo);
+    for (m = 1; m < 12; m++) {
+        length = month_days(lo,(int)m);
+        if (ordinal < length) break;
+        ordinal -= length;
+    }
+    *month = m;
+    *day = ordinal + 1;
+}
+
+static int encode_time(long h, long m, long s, long us, db_temporal_t *v)
+{
+    if (h < 0 || h > 23 || m < 0 || m > 59 || s < 0 || s > 59 ||
+        us < 0 || us > 999999) return 0;
+    v->second = h*3600 + m*60 + s;
+    v->microsecond = us;
+    return 1;
+}
+
+int db_is_temporal(int type)
+{
+    return type == DB_DATE || type == DB_TIME || type == DB_TIMESTAMP;
+}
+
+db_value_t db_temporal_part(db_type_t type, db_temporal_t value)
+{
+    db_value_t result;
+    db_value_clear(&result);
+    result.type = type;
+    if (type == DB_TIME) value.day = 0;
+    if (type == DB_DATE) value.second = value.microsecond = 0;
+    result.u.temporal = value;
+    return result;
+}
+
+static long digits(const char *p, size_t count)
+{
+    long n;
+    n = 0;
+    while (count--) {
+        if (*p < '0' || *p > '9') return -1;
+        n = n*10 + (*p++ - '0');
+    }
+    return n;
+}
+
+db_status_t db_parse_temporal(db_t *db, const char *str, size_t size,
+                              db_type_t type, size_t offset, db_value_t *out)
+{
+    db_temporal_t v;
+    long fraction;
+    size_t i;
+    memset(&v,0,sizeof(v));
+    if (type != DB_TIME) {
+        if (size < 10 || str[4] != '-' || str[7] != '-' ||
+            !encode_date(digits(str,4),digits(str+5,2),digits(str+8,2),&v.day))
+            goto invalid;
+        str += 10;
+        size -= 10;
+        if (type == DB_TIMESTAMP) {
+            if (!size || (*str != ' ' && *str != 'T')) goto invalid;
+            str++;
+            size--;
+        } else if (size) goto invalid;
+    }
+    if (type != DB_DATE) {
+        if (size < 8 || size > 15 || str[2] != ':' || str[5] != ':') goto invalid;
+        fraction = 0;
+        if (size > 8) {
+            if (size == 9 || str[8] != '.') goto invalid;
+            fraction = digits(str+9,size-9);
+            if (fraction < 0) goto invalid;
+            for (i = size; i < 15; i++) fraction *= 10;
+        }
+        if (!encode_time(digits(str,2),digits(str+3,2),digits(str+6,2),fraction,&v))
+            goto invalid;
+    }
+    *out = db_temporal_part(type,v);
+    return DB_OK;
+invalid:
+    return db_fail(db, DB_RANGE, offset, "invalid or out-of-range ISO date/time");
+}
+
+static char *put_digits(char *p, long value, int width)
+{
+    char *end;
+    end = p + width;
+    while (width--) { p[width] = (char)('0' + value % 10); value /= 10; }
+    return end;
+}
+
+size_t db_format_temporal(const db_value_t *v, char *out)
+{
+    char *p;
+    const db_temporal_t *t;
+    long y, m, d;
+    t = &v->u.temporal;
+    p = out;
+    if (v->type != DB_TIME) {
+        decode_date(t->day,&y,&m,&d);
+        p = put_digits(p,y,4); *p++ = '-';
+        p = put_digits(p,m,2); *p++ = '-';
+        p = put_digits(p,d,2);
+        if (v->type == DB_TIMESTAMP) *p++ = ' ';
+    }
+    if (v->type != DB_DATE) {
+        p = put_digits(p,t->second/3600,2); *p++ = ':';
+        p = put_digits(p,t->second/60%60,2); *p++ = ':';
+        p = put_digits(p,t->second%60,2);
+        if (t->microsecond) {
+            *p++ = '.';
+            p = put_digits(p,t->microsecond,6);
+            while (p[-1] == '0') p--;
+        }
+    }
+    *p = '\0';
+    return (size_t)(p-out);
+}
+
+db_status_t db_temporal_precision(db_t *db, db_value_t *v, unsigned int precision, size_t offset)
+{
+    static const long quantum[] = {1000000,100000,10000,1000,100,10,1};
+    db_temporal_t *t;
+    long step;
+    if (v->type == DB_DATE || precision == 6) return DB_OK;
+    t = &v->u.temporal;
+    step = quantum[precision];
+    t->microsecond = ((t->microsecond + step/2)/step)*step;
+    if (t->microsecond == 1000000) {
+        t->microsecond = 0;
+        if (++t->second == 86400) {
+            t->second = 0;
+            if (v->type == DB_TIMESTAMP && ++t->day > DB_LAST_DAY)
+                return db_fail(db,DB_RANGE,offset,"TIMESTAMP rounding exceeds year 9999");
+        }
+    }
+    return DB_OK;
+}
+
+db_status_t db_read_clock(db_t *db, db_temporal_t *value)
+{
+    struct timeval now;
+    struct tm utc;
+    if (gettimeofday(&now,NULL) || !gmtime_r(&now.tv_sec,&utc) ||
+        !encode_date((long)utc.tm_year+1900,utc.tm_mon+1,utc.tm_mday,&value->day) ||
+        !encode_time(utc.tm_hour,utc.tm_min,utc.tm_sec,now.tv_usec,value))
+        return db_fail(db, DB_RANGE, 0, "could not read UTC statement time");
+    return DB_OK;
+}
+
+/* Return -1 for an invalid operator and UNKNOWN for an ambiguous parameter. */
+int db_temporal_arithmetic_type(db_op_t op, int a, int b)
+{
+    if (op != OP_ADD && op != OP_SUB) return -1;
+    if ((a == DB_UNKNOWN || b == DB_UNKNOWN) &&
+        (a == DB_DATE || b == DB_DATE || a == DB_TIME || b == DB_TIME)) return DB_UNKNOWN;
+    if (op == OP_ADD && ((a == DB_DATE && b == DB_TIME) || (a == DB_TIME && b == DB_DATE)))
+        return DB_TIMESTAMP;
+    if (op == OP_SUB && a == DB_DATE && b == DB_DATE) return DB_INTEGER;
+    if (a == DB_DATE && (b == DB_INTEGER || b == DB_NULL)) return DB_DATE;
+    if (op == OP_ADD && (a == DB_INTEGER || a == DB_NULL) && b == DB_DATE) return DB_DATE;
+    if (a == DB_NULL || b == DB_NULL) return DB_NULL;
+    return -1;
+}
+
+db_status_t db_temporal_arithmetic(db_t *db, db_op_t op, const db_value_t *a,
+                                   const db_value_t *b, size_t offset, db_value_t *out)
+{
+    long days, day;
+    int type;
+    type = db_temporal_arithmetic_type(op,a->type,b->type);
+    if (type == DB_INTEGER) {
+        out->type = DB_INTEGER;
+        out->u.basic.integer = a->u.temporal.day - b->u.temporal.day;
+    } else if (type == DB_TIMESTAMP) {
+        out->type = DB_TIMESTAMP;
+        out->u.temporal = (a->type == DB_TIME ? a : b)->u.temporal;
+        out->u.temporal.day = (a->type == DB_DATE ? a : b)->u.temporal.day;
+    } else if (type == DB_DATE) {
+        day = (a->type == DB_DATE ? a : b)->u.temporal.day;
+        days = (a->type == DB_INTEGER ? a : b)->u.basic.integer;
+        if (op == OP_SUB) {
+            if (days > day || days < day - DB_LAST_DAY) goto overflow;
+            day -= days;
+        } else {
+            if (days < -day || days > DB_LAST_DAY - day) goto overflow;
+            day += days;
+        }
+        out->type = DB_DATE;
+        out->u.temporal.day = day;
+    } else return db_fail(db, DB_TYPE, offset, "unsupported temporal arithmetic");
+    return DB_OK;
+overflow:
+    return db_fail(db, DB_RANGE, offset, "DATE arithmetic exceeds years 0001 through 9999");
+}
+
+/* SQL SECOND retains six decimal places, including for whole seconds. */
+static void decimal_seconds(const db_temporal_t *v, db_value_t *out)
+{
+    long n;
+    size_t i;
+    out->type = DB_DECIMAL;
+    out->u.num.scale = 6;
+    n = (v->second % 60)*1000000 + v->microsecond;
+    for (i = 0; n; i++) {
+        out->u.num.pair[i] = (unsigned char)(n%100);
+        n /= 100;
+    }
+}
+
+static void extract_field(db_op_t op, const db_temporal_t *v, db_value_t *out)
+{
+    long y, m, d, n, thursday;
+    if (op == OP_SECOND) { decimal_seconds(v,out); return; }
+    if (op == OP_HOUR) n = v->second / 3600;
+    else if (op == OP_MINUTE) n = v->second / 60 % 60;
+    else if (op == OP_MICROSECOND) n = v->microsecond + v->second%60*1000000;
+    else if (op == OP_ISODOW) n = v->day % 7 + 1;
+    else if (op == OP_WEEK || op == OP_ISOYEAR) {
+        thursday = v->day + 3 - v->day%7;
+        decode_date(thursday,&y,&m,&d);
+        n = op == OP_ISOYEAR ? y : (thursday - year_start(y))/7 + 1;
+    } else {
+        decode_date(v->day,&y,&m,&d);
+        if (op == OP_YEAR) n = y;
+        else if (op == OP_MONTH) n = m;
+        else if (op == OP_QUARTER) n = (m-1)/3+1;
+        else if (op == OP_DOY) n = v->day - year_start(y) + 1;
+        else n = d;
+    }
+    out->type = DB_INTEGER;
+    out->u.basic.integer = n;
+}
+
+db_time_unit_t db_time_unit(const char *text, size_t length)
+{
+    static const char *const names[] = {"year","quarter","month","week","day","hour",
+        "minute","second","millisecond","microsecond"};
+    size_t i,j;
+    int ch;
+    for (i=0; i<sizeof(names)/sizeof(names[0]); i++) {
+        if (strlen(names[i]) != length) continue;
+        for (j=0; j<length; j++) {
+            ch = (unsigned char)text[j];
+            if (ch >= 'A' && ch <= 'Z') ch += 'a'-'A';
+            if (ch != names[i][j]) break;
+        }
+        if (j == length) return (db_time_unit_t)i;
+    }
+    return UNIT_INVALID;
+}
+
+static db_status_t truncate_value(db_t *db, size_t offset, const db_value_t *args, db_value_t *out)
+{
+    db_time_unit_t unit;
+    db_temporal_t v;
+    long y,m,d;
+    unit = db_time_unit(args[0].u.basic.text.data,args[0].u.basic.text.size);
+    v = args[1].u.temporal;
+    if (unit == UNIT_INVALID || (unit <= UNIT_DAY && args[1].type == DB_TIME) ||
+        (unit > UNIT_DAY && args[1].type == DB_DATE))
+        return db_fail(db, DB_TYPE, offset, "invalid DATE_TRUNC unit for temporal type");
+    if (unit <= UNIT_MONTH) {
+        decode_date(v.day,&y,&m,&d);
+        if (unit == UNIT_YEAR) m = 1;
+        if (unit == UNIT_QUARTER) m = 1 + 3*((m-1)/3);
+        encode_date(y,m,1,&v.day);
+    } else if (unit == UNIT_WEEK) v.day -= v.day%7;
+    if (unit <= UNIT_DAY) v.second = 0;
+    if (unit == UNIT_HOUR) v.second -= v.second%3600;
+    if (unit == UNIT_MINUTE) v.second -= v.second%60;
+    if (unit <= UNIT_SECOND) v.microsecond = 0;
+    if (unit == UNIT_MILLISECOND) v.microsecond -= v.microsecond%1000;
+    *out = db_temporal_part(args[1].type,v);
+    return DB_OK;
+}
+
+/* Return a nonnegative remainder even on hosts with C89 signed division. */
+static long floor_split(long n, long divisor, long *remainder)
+{
+    if (n >= 0) {
+        *remainder = n%divisor;
+        return n/divisor;
+    }
+    n = -(n+1);
+    *remainder = divisor - 1 - n%divisor;
+    return -1 - n/divisor;
+}
+
+static db_status_t timestamp_add(db_t *db, const db_instruction_t *ins,
+                                 const db_value_t *args, db_value_t *out)
+{
+    db_time_unit_t unit;
+    db_temporal_t v;
+    long count,days,part,per_day,y,m,d,months,last;
+    db_type_t result;
+    unit = (db_time_unit_t)ins->value.u.basic.integer;
+    count = args[0].u.basic.integer;
+    v = args[1].u.temporal;
+    result = args[1].type;
+    if (unit <= UNIT_MONTH) {
+        if (count < -120000 || count > 120000) goto overflow;
+        decode_date(v.day,&y,&m,&d);
+        months = (y-1)*12 + m-1 + count*(unit == UNIT_YEAR ? 12 : unit == UNIT_QUARTER ? 3 : 1);
+        if (months < 0 || months >= 9999L*12) goto overflow;
+        y = months/12+1;
+        m = months%12+1;
+        last = month_days(y,(int)m);
+        encode_date(y,m,d < last ? d : last,&v.day);
+    } else {
+        if (unit == UNIT_WEEK) {
+            if (count > DB_LAST_DAY/7 || count < -(DB_LAST_DAY/7)) goto overflow;
+            days = count*7;
+        } else if (unit == UNIT_DAY) days = count;
+        else {
+            result = DB_TIMESTAMP;
+            if (unit == UNIT_MILLISECOND || unit == UNIT_MICROSECOND) {
+                count = floor_split(count,unit == UNIT_MILLISECOND ? 1000 : 1000000,&part);
+                v.microsecond += unit == UNIT_MILLISECOND ? part*1000 : part;
+                if (v.microsecond >= 1000000) { count++; v.microsecond -= 1000000; }
+            }
+            per_day = unit == UNIT_HOUR ? 24 : unit == UNIT_MINUTE ? 1440 : 86400;
+            days = floor_split(count,per_day,&part);
+            v.second += part*(86400/per_day);
+            if (v.second >= 86400) { v.second -= 86400; days++; }
+        }
+        if (days < -v.day || days > DB_LAST_DAY-v.day) goto overflow;
+        v.day += days;
+    }
+    *out = db_temporal_part(result,v);
+    return DB_OK;
+overflow:
+    return db_fail(db,DB_RANGE,ins->offset,"TIMESTAMPADD exceeds years 0001 through 9999");
+}
+
+/* Accumulate an exact nonnegative BIGINT in base 100. Even the full date
+ * range in microseconds fits in 18 digits. Factors are at most 1,000,000. */
+static void append_units(db_number_t *number, long factor, long remainder)
+{
+    size_t i;
+    for (i = 0; i < sizeof(number->pair); i++) {
+        remainder += number->pair[i]*factor;
+        number->pair[i] = (unsigned char)(remainder%100);
+        remainder /= 100;
+    }
+}
+
+static void timestamp_diff(db_time_unit_t unit, const db_value_t *args, db_value_t *out)
+{
+    const db_temporal_t *start,*end;
+    long y1,m1,d1,y2,m2,d2,days,seconds,micros,months,last,per_day;
+    int negative;
+    negative = db_compare_values(args,args+1) > 0;
+    start = &args[negative ? 1 : 0].u.temporal;
+    end = &args[negative ? 0 : 1].u.temporal;
+    out->type = DB_BIGINT;
+    if (unit <= UNIT_MONTH) {
+        decode_date(start->day,&y1,&m1,&d1);
+        decode_date(end->day,&y2,&m2,&d2);
+        months = (y2-y1)*12 + m2-m1;
+        last = month_days(y2,(int)m2);
+        if (d1 > last) d1 = last;
+        if (d2 < d1 || (d2 == d1 && (end->second < start->second ||
+            (end->second == start->second && end->microsecond < start->microsecond)))) months--;
+        append_units(&out->u.num,1,months/(unit == UNIT_YEAR ? 12 : unit == UNIT_QUARTER ? 3 : 1));
+    } else {
+        days = end->day - start->day;
+        seconds = end->second - start->second;
+        micros = end->microsecond - start->microsecond;
+        if (micros < 0) { micros += 1000000; seconds--; }
+        if (seconds < 0) { seconds += 86400; days--; }
+        if (unit == UNIT_WEEK) append_units(&out->u.num,1,days/7);
+        else {
+            per_day = unit == UNIT_DAY ? 1 : unit == UNIT_HOUR ? 24 :
+                      unit == UNIT_MINUTE ? 1440 : 86400;
+            append_units(&out->u.num,1,days);
+            append_units(&out->u.num,per_day,seconds/(86400/per_day));
+            if (unit == UNIT_MILLISECOND) append_units(&out->u.num,1000,micros/1000);
+            if (unit == UNIT_MICROSECOND) append_units(&out->u.num,1000000,micros);
+        }
+    }
+    if (negative) {
+        size_t i;
+        for (i=0; i<sizeof(out->u.num.pair); i++)
+            if (out->u.num.pair[i]) { out->u.num.negative = 1; break; }
+    }
+}
+
+db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
+                                 const db_value_t *args, db_value_t *out)
+{
+    db_temporal_t v;
+    memset(&v,0,sizeof(v));
+    if (ins->op == OP_TIMESTAMPADD) return timestamp_add(db,ins,args,out);
+    if (ins->op == OP_TIMESTAMPDIFF) {
+        timestamp_diff((db_time_unit_t)ins->value.u.basic.integer,args,out);
+        return DB_OK;
+    }
+    if (ins->op == OP_MAKE_DATE) {
+        if (!encode_date(args[0].u.basic.integer,args[1].u.basic.integer,args[2].u.basic.integer,&v.day))
+            return db_fail(db,DB_RANGE,ins->offset,"invalid MAKE_DATE components");
+        *out = db_temporal_part(DB_DATE,v);
+    } else if (ins->op == OP_MAKE_TIME) {
+        if (!encode_time(args[0].u.basic.integer,args[1].u.basic.integer,args[2].u.basic.integer,
+                         ins->index == 4 ? args[3].u.basic.integer : 0,&v))
+            return db_fail(db,DB_RANGE,ins->offset,"invalid MAKE_TIME components");
+        *out = db_temporal_part(DB_TIME,v);
+    } else if (ins->op == OP_MAKE_TIMESTAMP)
+        return db_temporal_arithmetic(db,OP_ADD,args,args+1,ins->offset,out);
+    else if (ins->op == OP_DATE_TRUNC) return truncate_value(db,ins->offset,args,out);
+    else extract_field(ins->op,&args->u.temporal,out);
+    return DB_OK;
+}

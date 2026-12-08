@@ -176,3 +176,23 @@ with tempfile.TemporaryDirectory() as tmp:
     assert b"CORRUPT" in run("--database", copy, expected=1).stderr
     assert not (copy / "dsadb.wal").exists()
 print(f"Live CLI invocations passed: {runs} (60 SQLite-checked transactions)")
+
+with tempfile.TemporaryDirectory() as directory:
+    live = Path(directory) / "calendar"
+    snapshot = Path(directory) / "calendar.snap"
+    run("--database", live, "-e",
+        "CREATE TABLE t(d DATE DEFAULT DATE '2000-02-29', t TIME(3),"
+        "stamp TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP);"
+        "INSERT INTO t(t) VALUES(TIME '23:59:59.9996'),(TIME '12:30:01.1234');")
+    temporal_query = "SELECT d,t,stamp FROM t ORDER BY t"
+    rows = run("--database", live, "-e", temporal_query).stdout.splitlines()[1:]
+    assert len(rows) == 2
+    first, second = [row.split(b"\t") for row in rows]
+    assert first[:2] == [b"2000-02-29", b"00:00:00"]
+    assert second[:2] == [b"2000-02-29", b"12:30:01.123"]
+    assert first[2] == second[2] and first[2] != b"NULL"
+    run("--database", live, "--save", snapshot, "-e", "CHECKPOINT; VACUUM")
+    for args in (("--database", live), ("--load", snapshot)):
+        assert run(*args, "-e", temporal_query).stdout.splitlines()[1:] == rows
+        assert run(*args, "-e", "INSERT INTO t DEFAULT VALUES;"
+                   "SELECT COUNT(*) AS n FROM t WHERE stamp IS NOT NULL").stdout.endswith(b"n\n3\n")

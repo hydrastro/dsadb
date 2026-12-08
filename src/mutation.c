@@ -1,5 +1,11 @@
 #include "internal.h"
 
+int db_can_assign_type(int source, int target)
+{
+    return source == target || (db_is_numeric(source) && db_is_numeric(target)) ||
+           (source == DB_DATE && target == DB_TIMESTAMP);
+}
+
 db_status_t db_copy_cell(db_t *db, const db_column_t *column,
                          const db_value_t *source, db_value_t *target)
 {
@@ -10,6 +16,10 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
     if (db_is_numeric(source->type) && db_is_numeric(column->type) &&
         (db_is_wide(source->type) || db_is_wide(column->type)))
         return db_numeric_assign(db,column,source,target);
+    if (db_is_temporal(source->type) && db_can_assign_type(source->type,column->type)) {
+        *target = db_temporal_part(column->type,source->u.temporal);
+        return db_temporal_precision(db,target,column->precision,0);
+    }
     if (source->type != DB_NULL && source->type != column->type)
         return db_fail(db, DB_TYPE, 0, "assigned value has wrong type");
     if (column->smallint && source->type == DB_INTEGER &&
@@ -52,7 +62,7 @@ static db_status_t check_assignment(db_stmt_t *s, size_t dst, db_program_t *prog
     db_column_t *column;
     column = (db_column_t *)ds_vec_at(&s->table->columns, dst);
     if (program->type != DB_UNKNOWN && program->type != DB_NULL &&
-        program->type != (int)column->type && !(db_is_numeric(program->type) && db_is_numeric(column->type)))
+        !db_can_assign_type(program->type,column->type))
         return db_fail(s->db, DB_TYPE, offset, "assignment type differs from column");
     return DB_OK;
 }

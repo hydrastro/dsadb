@@ -1,9 +1,52 @@
-# DSA DB 0.14.0
+# DSA DB 0.15.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
-The 0.14.0 release combines the 0.13.0 join checkpoint and the exact numeric
-branch. Run the new reconciliation example on NixOS with
-`nix run . -- --sort-memory 1 --join-stats < examples/invoice-report.sql`.
+
+### Dates, times and timestamps
+
+The calendar uses Gregorian years 0001 through 9999. Declare `DATE`,
+`TIME(p)` or `TIMESTAMP(p)`. Fractional precision defaults to 6 and
+ranges from 0 to 6. Values use wall-clock time without a time zone. Clock
+expressions use UTC. On NixOS, run the event-duration report with
+
+    nix run . -- --sort-memory 1 < examples/event-report.sql
+
+- Write typed literals such as `DATE '2024-02-29'`, `TIME '10:15:00.25'`
+  and `TIMESTAMP '2024-02-29 10:15:00.25'`. Input accepts up to six
+  fractional digits and a space or uppercase T between date and time.
+  CAST also accepts text. Assignment and casts round to declared precision,
+  with half a quantum rounding forward. TIME wraps at midnight. A TIMESTAMP
+  advances to the following day. Results omit trailing fractional zeros.
+- `CURRENT_DATE`, `CURRENT_TIME` and `CURRENT_TIMESTAMP` share one instant
+  per execution. A column can declare its matching clock as a default.
+  Omitted insert columns and explicit DEFAULT then use the write's instant.
+- Add an INTEGER day count to a DATE, subtract days, or subtract two dates
+  to obtain an INTEGER day count. Adding a DATE and a TIME makes a TIMESTAMP.
+  DATE compares with TIMESTAMP at midnight, including in hash joins and
+  named joins. A DATE can also be stored in a TIMESTAMP column.
+- `EXTRACT(field FROM value)` supports YEAR, QUARTER, MONTH, DAY, DOY, WEEK,
+  ISOYEAR, ISODOW, HOUR, MINUTE, SECOND and MICROSECOND. WEEK and ISOYEAR
+  follow ISO week dates. ISODOW counts Monday as 1. SECOND returns exact
+  DECIMAL seconds with six fractional places. MICROSECOND includes the
+  whole seconds within the minute.
+- `MAKE_DATE(year,month,day)`, `MAKE_TIME(hour,minute,second[,microsecond])`
+  and `MAKE_TIMESTAMP(date,time)` construct typed values. MAKE_TIME takes
+  INTEGER components. CAST extracts the date or time from a timestamp.
+- `DATE_TRUNC('unit', value)` preserves the input type and clears smaller
+  fields. `TIMESTAMPADD(unit, count, value)` shifts a DATE or TIMESTAMP
+  by an INTEGER count. A sub-day unit promotes a DATE to TIMESTAMP.
+  Year, quarter and month shifts clamp the day to the destination month's
+  last day. `TIMESTAMPDIFF(unit, start, end)` returns signed whole units
+  as BIGINT. Calendar differences count completed, month-end-clamped
+  anniversaries. Fixed-duration differences truncate toward zero.
+  Supported units are YEAR, QUARTER, MONTH, WEEK, DAY, HOUR, MINUTE,
+  SECOND, MILLISECOND and MICROSECOND. Week truncation begins on Monday.
+- `BETWEEN SYMMETRIC` accepts its inclusive bounds in either order.
+  `BETWEEN ASYMMETRIC` spells out the usual ordered-bounds behavior.
+- C callers bind ISO strings with `db_bind_date`, `db_bind_time` and
+  `db_bind_timestamp`. Results carry their temporal type tag and expose
+  NUL-terminated ISO strings in the vector's counted `texts` array.
+  Schemas using these types require a 0.15.0 reader.
 
 ### Defaults, averages and scalar functions
 
@@ -131,7 +174,7 @@ make bench
 
 The flake builds the engine, static and shared libraries, and CLI. The lock
 file pins nixpkgs and DSA. The build targets x86_64-linux and aarch64-linux.
-The 0.14.0 source was compiled on Linux x86_64 using Make and the pinned DSA checkout. Runtime tests and Nix flake checks were not run for this release.
+The 0.15.0 source was compiled on Linux x86_64 using Make and the pinned DSA checkout. Runtime tests and Nix flake checks were not run for this release.
 
 Try the joins and aggregation example in a fresh in-memory session.
 

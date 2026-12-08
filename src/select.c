@@ -358,7 +358,14 @@ static unsigned long tuple_hash(const void *key, void *user)
     for (i = 0; i < width; i++) {
         if (cells[i].type == DB_TEXT)
             value = ds_hash_fnv1a32(cells[i].u.basic.text.data, db_text_key_size(&cells[i]));
-        else if (db_is_numeric(cells[i].type)) {
+        else if (db_is_temporal(cells[i].type)) {
+            const db_temporal_t *t;
+            t = &cells[i].u.temporal;
+            value = ds_hash_combine32((unsigned long)t->day,(unsigned long)t->second);
+            value = ds_hash_combine32(value,(unsigned long)t->microsecond);
+            hash = ds_hash_combine32(hash,ds_hash_combine32(cells[i].type == DB_TIME ? DB_TIME : DB_TIMESTAMP,value));
+            continue;
+        } else if (db_is_numeric(cells[i].type)) {
             value = db_numeric_hash(&cells[i]);
             hash = ds_hash_combine32(hash, ds_hash_combine32(DB_INTEGER,value));
             continue;
@@ -820,10 +827,11 @@ static db_status_t materialize(db_stmt_t *s)
 static void store_value(db_vector_t *vector, size_t pos, const db_value_t *value)
 {
     ((unsigned char *)vector->valid)[pos] = value->type != DB_NULL;
-    if (db_is_wide(value->type)) {
+    if (db_is_wide(value->type) || db_is_temporal(value->type)) {
         db_text_t *text;
         text = (db_text_t *)&vector->texts[pos];
-        text->size = db_format_number(value,(char *)text->data);
+        text->size = db_is_temporal(value->type) ? db_format_temporal(value,(char *)text->data) :
+                                                   db_format_number(value,(char *)text->data);
     } else if (value->type == DB_TEXT) ((db_text_t *)vector->texts)[pos] = value->u.basic.text;
     else if (value->type != DB_NULL) ((long *)vector->integers)[pos] = value->u.basic.integer;
 }

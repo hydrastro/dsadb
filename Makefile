@@ -12,7 +12,7 @@ LDFLAGS ?=
 STRICT_CFLAGS = -std=c89 -pedantic-errors -Wall -Wextra -Werror \
   -Wdeclaration-after-statement -Wstrict-prototypes -Wmissing-prototypes
 INCLUDES = -Iinclude -Isrc $(DSA_CFLAGS)
-SOURCES = src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/spill.c src/distinct.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/transaction.c src/live.c src/mutation.c
+SOURCES = src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/spill.c src/distinct.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/transaction.c src/live.c src/mutation.c
 OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
 
 .PHONY: all test check-headers test-differential bench clean install deps

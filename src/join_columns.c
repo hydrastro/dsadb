@@ -72,8 +72,8 @@ static db_status_t merge_column(db_stmt_t *s, db_join_t *join, ds_vec_t *out,
     column = (db_column_t *)ds_vec_at(&join->table->columns, right);
     status = find_visible(s, column->name, offset, &left);
     if (status != DB_OK) return status;
-    if (left->column->type != column->type &&
-        !(db_is_numeric(left->column->type) && db_is_numeric(column->type)))
+    if (!db_can_assign_type(left->column->type,column->type) &&
+        !db_can_assign_type(column->type,left->column->type))
         return db_fail(s->db, DB_TYPE, offset, "incompatible types in named join columns");
     used[right] = 1;
     merged = *left;

@@ -1964,6 +1964,62 @@ static void test_reporting_and_defaults(void)
     close_db(db);
 }
 
+static void test_temporal(void)
+{
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *batch;
+    int pass;
+    db = open_db(NULL);
+    s = prepare(db,"SELECT ?, ?, ?, CAST(? AS TIMESTAMP(3))");
+    CHECK(db_bind_date(s,1,"2024-02-29") == DB_OK);
+    CHECK(db_bind_date(s,1,"1900-02-29") == DB_RANGE);
+    CHECK(db_bind_time(s,2,"23:59:59.010020") == DB_OK);
+    CHECK(db_bind_timestamp(s,3,"0001-01-01T00:00:00") == DB_OK);
+    CHECK(db_bind_text(s,4,"2024-02-29 23:59:59.9995",24) == DB_OK);
+    CHECK(db_execute(s) == DB_OK);
+    CHECK(db_next(s,&batch) == DB_ROW);
+    CHECK(batch->columns[0].type == DB_DATE && !strcmp(batch->columns[0].texts[0].data,"2024-02-29"));
+    CHECK(batch->columns[1].type == DB_TIME && !strcmp(batch->columns[1].texts[0].data,"23:59:59.01002"));
+    CHECK(batch->columns[2].type == DB_TIMESTAMP &&
+          !strcmp(batch->columns[2].texts[0].data,"0001-01-01 00:00:00"));
+    CHECK(!strcmp(batch->columns[3].texts[0].data,"2024-03-01 00:00:00"));
+    db_finalize(s);
+    scalar(db,"SELECT EXTRACT(ISOYEAR FROM DATE '2021-01-01')",DB_INTEGER,2020);
+    scalar(db,"SELECT EXTRACT(WEEK FROM DATE '2021-01-01')",DB_INTEGER,53);
+    scalar(db,"SELECT EXTRACT(SECOND FROM TIME '00:01:02.000003')=2.000003",DB_BOOLEAN,1);
+    scalar(db,"SELECT DATE '9999-12-31' - DATE '0001-01-01'",DB_INTEGER,3652058);
+    scalar(db,"SELECT TIMESTAMPDIFF(MICROSECOND, DATE '0001-01-01',"
+              "TIMESTAMP '9999-12-31 23:59:59.999999')=315537897599999999",DB_BOOLEAN,1);
+    scalar(db,"SELECT TIMESTAMPADD(MONTH,1,DATE '2024-01-31')=DATE '2024-02-29'",DB_BOOLEAN,1);
+    scalar(db,"SELECT TIMESTAMPADD(MICROSECOND,-1,DATE '2000-03-01')="
+              "TIMESTAMP '2000-02-29 23:59:59.999999'",DB_BOOLEAN,1);
+    scalar(db,"SELECT CAST(TIME '23:59:59.5' AS TIME(0))=TIME '00:00:00'",DB_BOOLEAN,1);
+    scalar(db,"SELECT DATE '2024-02-01' BETWEEN SYMMETRIC DATE '2024-03-01' AND DATE '2024-01-01'",
+           DB_BOOLEAN,1);
+    execute(db,"CREATE TABLE d(k DATE)");
+    execute(db,"INSERT INTO d VALUES(DATE '2000-01-01'),(DATE '2000-01-02')");
+    execute(db,"CREATE TABLE t(k TIMESTAMP, recorded TIMESTAMP DEFAULT CURRENT_TIMESTAMP)");
+    execute(db,"INSERT INTO t(k) SELECT k FROM d");
+    execute(db,"INSERT INTO t(k) VALUES(TIMESTAMP '2000-01-01 00:00:00.1')");
+    execute(db,"CREATE TABLE audit(a TIMESTAMP DEFAULT CURRENT_TIMESTAMP,b TIMESTAMP)");
+    execute(db,"INSERT INTO audit(b) SELECT CURRENT_TIMESTAMP FROM d");
+    scalar(db,"SELECT COUNT(*) FROM audit WHERE a=b",DB_INTEGER,2);
+    scalar(db,"SELECT COUNT(DISTINCT b) FROM audit",DB_INTEGER,1);
+    for (pass=0; pass<2; pass++) {
+        db_set_sort_memory(db,(size_t)pass);
+        scalar(db,"SELECT COUNT(*) FROM d JOIN t USING(k)",DB_INTEGER,2);
+        CHECK(row_count(db,"SELECT k FROM d FULL JOIN t USING(k) GROUP BY k ORDER BY k")==3);
+        scalar(db,"SELECT COUNT(DISTINCT DATE_TRUNC('second', k)) FROM t",DB_INTEGER,2);
+    }
+    expect_error(db,"SELECT DATE '1900-02-29'",DB_RANGE);
+    expect_error(db,"SELECT CAST('12:00:00.1234567' AS TIME)",DB_RANGE);
+    expect_error(db,"SELECT TIMESTAMPADD(DAY,-1,DATE '0001-01-01')",DB_RANGE);
+    expect_error(db,"SELECT CAST(TIMESTAMP '9999-12-31 23:59:59.9' AS TIMESTAMP(0))",DB_RANGE);
+    expect_error(db,"SELECT EXTRACT(YEAR FROM TIME '10:00:00')",DB_TYPE);
+    close_db(db);
+}
+
 int main(void)
 {
     test_expressions();
@@ -1994,6 +2050,7 @@ int main(void)
     test_smallint_and_text_functions();
     test_wide_numeric();
     test_reporting_and_defaults();
+    test_temporal();
     printf("C API checks passed: %lu\n", checks);
     return EXIT_SUCCESS;
 }

@@ -14,7 +14,8 @@ enum column_flags {
     COLUMN_VARCHAR = 4,
     COLUMN_CHAR = 8,
     COLUMN_SMALLINT = 16,
-    COLUMN_DEFAULT = 32
+    COLUMN_DEFAULT = 32,
+    COLUMN_CLOCK_DEFAULT = 64
 };
 
 typedef struct snapshot_stream {
@@ -143,6 +144,13 @@ static void write_cell(snapshot_stream_t *s, const db_column_t *column, const db
         db_primary_key(cell, &key);
         write_bytes(s,key.bytes,sizeof(key.bytes)); break;
     }
+    case DB_DATE: case DB_TIME: case DB_TIMESTAMP:
+        if (cell->type != DB_TIME) write_u32(s,(size_t)cell->u.temporal.day);
+        if (cell->type != DB_DATE) {
+            write_u32(s,(size_t)cell->u.temporal.second);
+            write_u32(s,(size_t)cell->u.temporal.microsecond);
+        }
+        break;
     case DB_DECIMAL:
         write_byte(s,cell->u.num.negative);
         write_bytes(s,cell->u.num.pair,(column->precision+1U)/2U); break;
@@ -177,16 +185,16 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots)
         write_byte(s, col->type);
         write_byte(s, col->not_null | (col->primary << 1) |
                    (col->fixed_char ? COLUMN_CHAR : col->char_limit ? COLUMN_VARCHAR : 0) |
-                   (col->smallint ? COLUMN_SMALLINT : 0) | (col->has_default ? COLUMN_DEFAULT : 0));
+                   (col->smallint ? COLUMN_SMALLINT : 0) | (col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0));
         if (col->type == DB_DECIMAL) {
             write_byte(s,col->precision); write_byte(s,col->scale);
-        }
+        } else if (col->type == DB_TIME || col->type == DB_TIMESTAMP) write_byte(s,col->precision);
         if (col->char_limit)
             write_u32(s, col->char_limit > 0 ? (size_t)col->char_limit : 0);
     }
     for (i = 0; i < width; i++) {
         col = (db_column_t *)ds_vec_at(&table->columns, i);
-        if (col->has_default) write_cell(s, col, &col->default_value);
+        if (col->has_default && !col->clock_default) write_cell(s, col, &col->default_value);
     }
     write_u32(s, slots ? slots - table->holes : 0);
     for (i = 0; i < slots && s->status == DB_OK; i++) {
@@ -331,6 +339,25 @@ static void read_cell(snapshot_stream_t *s, const db_column_t *col, db_value_t *
         if (s->status == DB_OK) db_decode_bigint(&key,cell);
         break;
     }
+    case DB_DATE: case DB_TIME: case DB_TIMESTAMP:
+        if (col->type != DB_TIME) {
+            n = read_u32(s);
+            if (n > (unsigned long)DB_LAST_DAY) { corrupt(s); return; }
+            cell->u.temporal.day = (long)n;
+        }
+        if (col->type != DB_DATE) {
+            n = read_u32(s);
+            if (n >= 86400UL) { corrupt(s); return; }
+            cell->u.temporal.second = (long)n;
+            n = read_u32(s);
+            if (n >= 1000000UL) { corrupt(s); return; }
+            cell->u.temporal.microsecond = (long)n;
+            if (col->precision < 6) {
+                static const unsigned long quantum[] = {1000000,100000,10000,1000,100,10};
+                if (n % quantum[col->precision]) { corrupt(s); return; }
+            }
+        }
+        break;
     case DB_DECIMAL: {
         size_t j, pairs;
         int nonzero;
@@ -425,8 +452,12 @@ static void read_table(snapshot_stream_t *s)
         read_name(s, names[i]);
         type = read_byte(s); flags = read_byte(s);
         if (s->status != DB_OK) return;
-        cols[i].has_default = (flags & COLUMN_DEFAULT) != 0;
-        flags &= ~COLUMN_DEFAULT;
+        cols[i].clock_default = (flags & COLUMN_CLOCK_DEFAULT) != 0;
+        if (cols[i].clock_default && ((flags & COLUMN_DEFAULT) || !db_is_temporal(type))) {
+            corrupt(s); return;
+        }
+        cols[i].has_default = cols[i].clock_default || (flags & COLUMN_DEFAULT) != 0;
+        flags &= ~(COLUMN_CLOCK_DEFAULT | COLUMN_DEFAULT);
         cols[i].smallint = (flags & COLUMN_SMALLINT) != 0;
         if (cols[i].smallint && type != DB_INTEGER) { corrupt(s); return; }
         flags &= ~COLUMN_SMALLINT;
@@ -441,13 +472,17 @@ static void read_table(snapshot_stream_t *s)
             flags &= ~(COLUMN_CHAR | COLUMN_VARCHAR);
         }
         cols[i].precision = cols[i].scale = 0;
+        if (type == DB_TIME || type == DB_TIMESTAMP) {
+            cols[i].precision = (unsigned char)read_byte(s);
+            if (cols[i].precision > 6) { corrupt(s); return; }
+        }
         if (type == DB_DECIMAL) {
             cols[i].precision = (unsigned char)read_byte(s);
             cols[i].scale = (unsigned char)read_byte(s);
             if (!cols[i].precision || cols[i].precision > DB_PRECISION ||
                 cols[i].scale > cols[i].precision) { corrupt(s); return; }
         }
-        if (type < DB_INTEGER || type > DB_DECIMAL || (flags != 0 && flags != 1 && flags != 3) ||
+        if (type < DB_INTEGER || type > DB_TIMESTAMP || (flags != 0 && flags != 1 && flags != 3) ||
             (flags == 3 && ((type != DB_INTEGER && type != DB_BIGINT) || primary))) { corrupt(s); return; }
         for (j = 0; j < i; j++)
             if (strcmp(names[i], names[j]) == 0) { corrupt(s); return; }
@@ -456,7 +491,7 @@ static void read_table(snapshot_stream_t *s)
         if (cols[i].primary) primary = 1;
     }
     for (i = 0; i < width && s->status == DB_OK; i++)
-        if (cols[i].has_default) read_cell(s, &cols[i], &cols[i].default_value);
+        if (cols[i].has_default && !cols[i].clock_default) read_cell(s, &cols[i], &cols[i].default_value);
     rows = read_u32(s);
     if (s->status == DB_OK)
         s->status = db_create_table(s->db, name, cols, (size_t)width, &table);

@@ -1,5 +1,7 @@
 #include "internal.h"
 
+static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock);
+
 const char *db_status_name(db_status_t status)
 {
     switch (status) {
@@ -293,24 +295,40 @@ db_status_t db_bind_integer(db_stmt_t *stmt, size_t index, long integer)
     db_value_clear(&value); value.type = DB_INTEGER; value.u.basic.integer = integer;
     return bind_value(stmt, index, &value);
 }
-static db_status_t bind_number(db_stmt_t *s, size_t index, const char *str, db_type_t type)
+static db_status_t bind_formatted(db_stmt_t *s, size_t index, const char *str, db_type_t type)
 {
     db_value_t v;
     db_status_t status;
     if (!s) return DB_ERROR;
-    if (!str) return db_fail(s->db, DB_TYPE, 0, "missing numeric binding");
-    status = db_parse_number(s->db,str,strlen(str),0,type,0,&v);
+    if (!str) return db_fail(s->db, DB_TYPE, 0, "missing formatted binding");
+    if (db_is_temporal(type)) status = db_parse_temporal(s->db,str,strlen(str),type,0,&v);
+    else status = db_parse_number(s->db,str,strlen(str),0,type,0,&v);
     return status == DB_OK ? bind_value(s,index,&v) : status;
 }
 
 db_status_t db_bind_bigint(db_stmt_t *s, size_t index, const char *str)
 {
-    return bind_number(s,index,str,DB_BIGINT);
+    return bind_formatted(s,index,str,DB_BIGINT);
 }
 
 db_status_t db_bind_decimal(db_stmt_t *s, size_t index, const char *str)
 {
-    return bind_number(s,index,str,DB_DECIMAL);
+    return bind_formatted(s,index,str,DB_DECIMAL);
+}
+
+db_status_t db_bind_date(db_stmt_t *s, size_t index, const char *str)
+{
+    return bind_formatted(s,index,str,DB_DATE);
+}
+
+db_status_t db_bind_time(db_stmt_t *s, size_t index, const char *str)
+{
+    return bind_formatted(s,index,str,DB_TIME);
+}
+
+db_status_t db_bind_timestamp(db_stmt_t *s, size_t index, const char *str)
+{
+    return bind_formatted(s,index,str,DB_TIMESTAMP);
 }
 
 db_status_t db_bind_boolean(db_stmt_t *stmt, size_t index, int boolean)
@@ -490,7 +508,7 @@ db_status_t db_create_table(db_t *db, const char *name, const db_column_t *colum
         if (ds_vec_push(&table->columns, &column) != DS_OK) {
             db_free(db, column.name); goto failed;
         }
-        if (column.has_default) {
+        if (column.has_default && !column.clock_default) {
             db_column_t *stored;
             stored = (db_column_t *)ds_vec_back(&table->columns);
             status = db_copy_cell(db, stored, &columns[i].default_value, &stored->default_value);
@@ -563,14 +581,13 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_change_t *record)
     status = DB_OK; published = 0;
     if (ds_rh_map_init(&keys, &config, 0) != DS_OK) { status = db_alloc_error(db); goto done; }
     if (stmt->insert_source) {
-        status = db_execute(stmt->insert_source);
+        status = execute_at(stmt->insert_source,&stmt->clock_value);
         if (status != DB_OK) goto done;
         for (j = 0; j < stmt->insert_width; j++) {
             slot = targets ? targets[j].column : j;
             column = (db_column_t *)ds_vec_at(&table->columns, slot);
             vector = &stmt->insert_source->vectors[j];
-            if (vector->type != DB_NULL && vector->type != column->type &&
-                !(db_is_numeric(vector->type) && db_is_numeric(column->type))) {
+            if (vector->type != DB_NULL && !db_can_assign_type(vector->type,column->type)) {
                 status = db_fail(db, DB_TYPE, 0, "SELECT type differs from INSERT target");
                 goto done;
             }
@@ -593,7 +610,9 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_change_t *record)
         for (j = 0; j < default_count; j++) {
             slot = defaults[j];
             column = (db_column_t *)ds_vec_at(&table->columns, slot);
-            status = db_copy_cell(db, column, &column->default_value, &row[slot]);
+            if (column->clock_default) value = db_temporal_part(column->type,stmt->clock_value);
+            else value = column->default_value;
+            status = db_copy_cell(db, column, &value, &row[slot]);
             if (status != DB_OK) goto done;
         }
         for (j = 0; j < stmt->insert_width; j++) {
@@ -604,7 +623,11 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_change_t *record)
                 if (vector->valid[source_row]) {
                     value.type = vector->type;
                     if (value.type == DB_TEXT) value.u.basic.text = vector->texts[source_row];
-                    else if (db_is_wide(value.type)) {
+                    else if (db_is_temporal(value.type)) {
+                        status = db_parse_temporal(db,vector->texts[source_row].data,
+                                vector->texts[source_row].size,value.type,0,&value);
+                        if (status != DB_OK) goto done;
+                    } else if (db_is_wide(value.type)) {
                         status = db_parse_number(db,vector->texts[source_row].data,
                                 vector->texts[source_row].size,0,value.type,0,&value);
                         if (status != DB_OK) goto done;
@@ -750,7 +773,7 @@ static db_status_t batch_create(db_stmt_t *stmt)
         if (vector->valid == NULL)
             vector->valid = (unsigned char *)db_calloc(stmt->db, capacity, 1);
         if (vector->valid == NULL) return db_alloc_error(stmt->db);
-        if (db_is_wide(vector->type)) {
+        if (db_is_wide(vector->type) || db_is_temporal(vector->type)) {
             if (!vector->texts) {
                 db_text_t *texts;
                 char *bytes;
@@ -790,6 +813,11 @@ static db_status_t bound_count(db_stmt_t *stmt, size_t index, size_t *out)
 
 db_status_t db_execute(db_stmt_t *stmt)
 {
+    return execute_at(stmt,NULL);
+}
+
+static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
+{
     size_t i;
     size_t *position;
     db_key_t key;
@@ -800,6 +828,13 @@ db_status_t db_execute(db_stmt_t *stmt)
     if (stmt == NULL) return DB_ERROR;
     restart_cursor(stmt); db_clear_error(stmt->db);
     if (db_check_usable(stmt->db) != DB_OK) return stmt->db->error.code;
+    if (!stmt->explain_only && (stmt->uses_clock || (stmt->insert_source && stmt->insert_source->uses_clock))) {
+        if (clock) stmt->clock_value = *clock;
+        else {
+            status = db_read_clock(stmt->db,&stmt->clock_value);
+            if (status != DB_OK) goto failed;
+        }
+    }
     if (stmt->table && stmt->table->detached)
         return db_fail(stmt->db, DB_STATE, 0, "table creation was rolled back; prepare again");
     for (i = 0; i < ds_vec_size(&stmt->joins); i++) {

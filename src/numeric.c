@@ -154,6 +154,7 @@ void db_widen(db_value_t *v, int type)
 {
     magnitude_t a;
     int neg, scale;
+    if (type == DB_TIMESTAMP && v->type == DB_DATE) { v->type = DB_TIMESTAMP; return; }
     if (!db_is_wide(type) || v->type == DB_NULL || (int)v->type == type) return;
     unpack(v, &a, &neg, &scale);
     pack(v, (db_type_t)type, &a, neg, scale);

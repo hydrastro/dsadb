@@ -37,7 +37,7 @@ static int unify(int *type, int other)
 {
     if (other == DB_NULL) return 1;
     if (*type == DB_NULL || *type == DB_UNKNOWN) { *type = other; return 1; }
-    if (db_is_numeric(*type) && db_is_numeric(other)) {
+    if (db_can_assign_type(*type,other) || db_can_assign_type(other,*type)) {
         if (other > *type) *type = other;
         return 1;
     }
@@ -53,6 +53,41 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     op = ins->op;
     type = test = DB_NULL;
     first = op == OP_SIMPLE_CASE ? 1 : 0;
+    if (op == OP_TIMESTAMPADD || op == OP_TIMESTAMPDIFF) {
+        for (i=0; i<2; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (actual == DB_NULL || actual == DB_UNKNOWN) continue;
+            if (op == OP_TIMESTAMPADD && i == 0) {
+                if (actual != DB_INTEGER) goto mismatch;
+            } else if (actual != DB_DATE && actual != DB_TIMESTAMP) goto mismatch;
+        }
+        *out = op == OP_TIMESTAMPDIFF ? DB_BIGINT :
+               ins->value.u.basic.integer > UNIT_DAY ? DB_TIMESTAMP : (int)args[1].u.basic.integer;
+        return DB_OK;
+    }
+    if (op >= OP_YEAR && op <= OP_MICROSECOND) {
+        actual = (int)args[0].u.basic.integer;
+        if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_TIMESTAMP &&
+            actual != (op <= OP_ISOYEAR ? DB_DATE : DB_TIME)) goto mismatch;
+        *out = op == OP_SECOND ? DB_DECIMAL : DB_INTEGER;
+        return DB_OK;
+    }
+    if (op == OP_MAKE_DATE || op == OP_MAKE_TIME || op == OP_MAKE_TIMESTAMP || op == OP_DATE_TRUNC) {
+        for (i=0; i<ins->index; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (actual == DB_NULL || actual == DB_UNKNOWN) continue;
+            if (op == OP_DATE_TRUNC && i == 1) {
+                if (!db_is_temporal(actual)) goto mismatch;
+            } else {
+                type = op == OP_MAKE_TIMESTAMP ? (i ? DB_TIME : DB_DATE) :
+                       op == OP_DATE_TRUNC ? DB_TEXT : DB_INTEGER;
+                if (actual != type) goto mismatch;
+            }
+        }
+        *out = op == OP_DATE_TRUNC ? (int)args[1].u.basic.integer :
+               op == OP_MAKE_DATE ? DB_DATE : op == OP_MAKE_TIME ? DB_TIME : DB_TIMESTAMP;
+        return DB_OK;
+    }
     if (op == OP_ROUND || op == OP_TRUNC || op == OP_FLOOR || op == OP_CEIL) {
         type = (int)args[0].u.basic.integer;
         if (!db_is_numeric(type) && type != DB_UNKNOWN && type != DB_NULL) goto mismatch;
@@ -65,7 +100,11 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     }
     if (op == OP_CAST) {
         actual = (int)args[0].u.basic.integer;
-        if (!db_is_numeric(actual) && actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_TEXT)
+        if (db_is_temporal(ins->value.type)) {
+            if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_TEXT &&
+                actual != (int)ins->value.type && actual != DB_TIMESTAMP &&
+                !(actual == DB_DATE && ins->value.type == DB_TIMESTAMP)) goto mismatch;
+        } else if (!db_is_numeric(actual) && actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_TEXT)
             goto mismatch;
         *out = ins->value.type;
         return DB_OK;
@@ -100,7 +139,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         if (op == OP_LIKE || op == OP_STARTS_WITH || op == OP_ENDS_WITH) *out = DB_BOOLEAN;
         else if (op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM) *out = DB_TEXT;
         else *out = DB_INTEGER;
-    } else if (op == OP_IN || op == OP_BETWEEN) *out = DB_BOOLEAN;
+    } else if (op == OP_IN || op == OP_BETWEEN || op == OP_BETWEEN_SYMMETRIC) *out = DB_BOOLEAN;
     else if (op == OP_NULLIF) *out = (int)args[0].u.basic.integer;
     else *out = type;
     return DB_OK;
@@ -263,9 +302,16 @@ db_status_t db_scalar(db_t *db, const db_instruction_t *ins,
         if (!unknown) out->type = DB_BOOLEAN;
         return DB_OK;
     }
-    if (op == OP_BETWEEN) {
-        db_apply(db, OP_GE, args, args+1, ins->offset, &lower);
-        db_apply(db, OP_LE, args, args+2, ins->offset, &upper);
+    if (op == OP_BETWEEN || op == OP_BETWEEN_SYMMETRIC) {
+        const db_value_t *lo, *hi;
+        lo = args+1;
+        hi = args+2;
+        if (op == OP_BETWEEN_SYMMETRIC) {
+            if (lo->type == DB_NULL || hi->type == DB_NULL) return DB_OK;
+            if (db_compare_values(lo,hi) > 0) { lo = args+2; hi = args+1; }
+        }
+        db_apply(db, OP_GE, args, lo, ins->offset, &lower);
+        db_apply(db, OP_LE, args, hi, ins->offset, &upper);
         return db_apply(db, OP_AND, &lower, &upper, ins->offset, out);
     }
     if (op == OP_NULLIF) {
@@ -283,6 +329,16 @@ db_status_t db_scalar(db_t *db, const db_instruction_t *ins,
         return DB_OK;
     }
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
+    if (op >= OP_YEAR) return db_temporal_function(db,ins,args,out);
+    if (op == OP_CAST && db_is_temporal(ins->value.type)) {
+        if (args->type == DB_TEXT) {
+            db_status_t status;
+            status = db_parse_temporal(db,args->u.basic.text.data,args->u.basic.text.size,
+                                       ins->value.type,ins->offset,out);
+            if (status != DB_OK) return status;
+        } else *out = db_temporal_part(ins->value.type,args->u.temporal);
+        return db_temporal_precision(db,out,ins->value.u.cast.precision,ins->offset);
+    }
     if (op == OP_CAST) {
         db_column_t target;
         db_value_t parsed;

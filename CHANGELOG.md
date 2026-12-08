@@ -1,3 +1,14 @@
+# 0.15.0 — temporal types and calendar arithmetic
+
+- Add native DATE, TIME and TIMESTAMP, optional fractional precision, ISO
+  typed literals, casts, constructors and C bindings.
+- Support UTC statement clocks and clock defaults, including INSERT SELECT
+  and conflict updates. Store temporal schemas, defaults and values in
+  snapshots, WAL and checkpoints.
+- Add EXTRACT, DATE_TRUNC, TIMESTAMPADD, TIMESTAMPDIFF, date arithmetic and
+  ISO week calculations. Promote DATE to midnight in timestamp comparisons
+  and named joins. Extend BETWEEN with SYMMETRIC and ASYMMETRIC bounds.
+
 # 0.14.0 — schema defaults and exact reporting
 
 - Integrate composite and named joins, streaming groups, spillable DISTINCT

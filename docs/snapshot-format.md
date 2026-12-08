@@ -121,3 +121,20 @@ ordinary typed cell in declaration order. The table's row count follows
 these defaults. Unflagged schemas retain the prior layout. Reading the
 default extension requires 0.14.0. Snapshot, WAL schema and compaction
 records all use this encoding.
+
+
+### Temporal types (0.15.0)
+
+Column types 6, 7 and 8 denote DATE, TIME and TIMESTAMP. TIME and
+TIMESTAMP add one fractional-precision byte after the flags (0 through 6).
+A present DATE stores one little-endian u32 day ordinal, with 0001-01-01
+as zero and 9999-12-31 as 3652058. A present TIME stores seconds since
+midnight and fractional microseconds in two little-endian u32 fields.
+A TIMESTAMP stores the ordinal followed by both time fields. The reader
+validates each range and the fractional precision declared by the column.
+
+Flag 64 selects the matching UTC statement clock as the column default.
+It is mutually exclusive with flag 32 and occupies no literal-default
+payload. The type identifies which clock to use. Committed rows contain the
+actual timestamp selected by the writer, including in WAL records. Older
+schema encodings retain their original byte layout.

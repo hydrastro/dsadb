@@ -50,6 +50,9 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
         x = (db_instruction_t *)ds_vec_at(&outer->code, pos + i);
         y = (db_instruction_t *)ds_vec_at(&part->code, i);
         if (x->op != y->op || x->index != y->index) return 0;
+        if ((x->op == OP_TIMESTAMPADD || x->op == OP_TIMESTAMPDIFF) &&
+            x->value.u.basic.integer != y->value.u.basic.integer) return 0;
+        if (x->op == OP_CLOCK && x->value.type != y->value.type) return 0;
         if (x->op == OP_CAST && (x->value.type != y->value.type ||
             x->value.u.cast.precision != y->value.u.cast.precision ||
             x->value.u.cast.scale != y->value.u.cast.scale ||
@@ -174,6 +177,10 @@ static db_status_t bind_targets(db_stmt_t *stmt)
     unsigned char assigned[DB_MAX_COLUMNS];
     width = ds_vec_size(&stmt->table->columns);
     count = ds_vec_size(&stmt->targets);
+    if (stmt->kind == ST_INSERT && (stmt->default_values || (count && count < width))) {
+        columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
+        for (j=0; j<width; j++) if (columns[j].clock_default) stmt->uses_clock = 1;
+    }
     if (stmt->conflict_column) {
         columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
         if (stmt->table->primary == DB_NONE ||
@@ -606,8 +613,14 @@ static void bind_default(db_stmt_t *s, db_expr_t *expr, size_t slot)
 {
     db_column_t *column;
     column = (db_column_t *)ds_vec_at(&s->table->columns, slot);
-    expr->op = OP_LITERAL;
-    expr->value = column->default_value;
+    if (column->clock_default) {
+        expr->op = OP_CLOCK;
+        expr->value.type = column->type;
+        s->uses_clock = 1;
+    } else {
+        expr->op = OP_LITERAL;
+        expr->value = column->default_value;
+    }
 }
 
 db_status_t db_compile(db_stmt_t *s)

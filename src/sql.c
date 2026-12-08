@@ -275,9 +275,65 @@ static void arg_list(parser_t *p, db_expr_t *expr, db_expr_t **tail)
     expect(p, TK_RPAREN);
 }
 
-static int numeric_type(parser_t *p, db_column_t *column)
+static db_type_t temporal_keyword(const parser_t *p)
 {
-    if (take_keyword(p, "integer") || take_keyword(p, "int")) column->type = DB_INTEGER;
+    if (keyword(p,"date")) return DB_DATE;
+    if (keyword(p,"time")) return DB_TIME;
+    if (keyword(p,"timestamp")) return DB_TIMESTAMP;
+    return DB_NULL;
+}
+
+static db_type_t clock_keyword(const parser_t *p)
+{
+    if (keyword(p,"current_date")) return DB_DATE;
+    if (keyword(p,"current_time")) return DB_TIME;
+    if (keyword(p,"current_timestamp")) return DB_TIMESTAMP;
+    return DB_NULL;
+}
+
+/* A type name followed by a quoted value is a literal. Otherwise the name
+ * stays available for ordinary column and table references. */
+static int temporal_literal(parser_t *p, db_value_t *out)
+{
+    db_type_t type;
+    parser_t next;
+    type = temporal_keyword(p);
+    if (type == DB_NULL) return 0;
+    next = *p;
+    advance(&next);
+    if (next.status != DB_OK || next.token != TK_STRING) return 0;
+    *p = next;
+    p->status = db_parse_temporal(p->stmt->db,p->sql+p->start+1,p->end-p->start-2,
+                                  type,p->start,out);
+    advance(p);
+    return 1;
+}
+
+static int scalar_target_type(parser_t *p, db_column_t *column)
+{
+    db_type_t temporal;
+    temporal = temporal_keyword(p);
+    if (temporal != DB_NULL) {
+        column->type = temporal;
+        advance(p);
+        if (temporal != DB_DATE) {
+            column->precision = 6;
+            if (p->token == TK_LPAREN) {
+                advance(p);
+                if (p->token != TK_NUMBER || p->number > 6) {
+                    parse_fail(p,DB_RANGE,"fractional seconds precision must be 0 through 6");
+                    return 1;
+                }
+                column->precision = (unsigned char)p->number;
+                advance(p);
+                expect(p,TK_RPAREN);
+            }
+        }
+        if (temporal != DB_DATE && take_keyword(p,"without")) {
+            expect_keyword(p,"time");
+            expect_keyword(p,"zone");
+        }
+    } else if (take_keyword(p, "integer") || take_keyword(p, "int")) column->type = DB_INTEGER;
     else if (take_keyword(p, "smallint")) { column->type = DB_INTEGER; column->smallint = 1; }
     else if (take_keyword(p, "bigint")) column->type = DB_BIGINT;
     else if (take_keyword(p, "decimal") || take_keyword(p, "numeric")) {
@@ -306,6 +362,8 @@ static int numeric_type(parser_t *p, db_column_t *column)
 static int scalar_call(parser_t *p, db_expr_t *expr)
 {
     static const struct { const char *name; db_op_t op; size_t lo, hi; } funcs[] = {
+        { "make_date", OP_MAKE_DATE, 3, 3 }, { "make_time", OP_MAKE_TIME, 3, 4 },
+        { "make_timestamp", OP_MAKE_TIMESTAMP, 2, 2 }, { "date_trunc", OP_DATE_TRUNC, 2, 2 },
         { "round", OP_ROUND, 1, 2 }, { "trunc", OP_TRUNC, 1, 2 },
         { "truncate", OP_TRUNC, 1, 2 }, { "floor", OP_FLOOR, 1, 1 },
         { "ceil", OP_CEIL, 1, 1 }, { "ceiling", OP_CEIL, 1, 1 },
@@ -320,6 +378,45 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
     };
     db_expr_t *tail;
     size_t i;
+    if (!strcmp(expr->name,"timestampadd") || !strcmp(expr->name,"timestampdiff")) {
+        db_time_unit_t unit;
+        expr->op = !strcmp(expr->name,"timestampadd") ? OP_TIMESTAMPADD : OP_TIMESTAMPDIFF;
+        advance(p);
+        unit = db_time_unit(p->sql+p->start,p->end-p->start);
+        if (p->token != TK_NAME || p->quoted || unit == UNIT_INVALID) {
+            parse_fail(p,DB_SYNTAX,"expected a timestamp unit"); return 1;
+        }
+        expr->value.u.basic.integer = unit;
+        advance(p);
+        tail = NULL;
+        expect(p,TK_COMMA);
+        add_arg(expr,&tail,expression(p,0));
+        expect(p,TK_COMMA);
+        add_arg(expr,&tail,expression(p,0));
+        expect(p,TK_RPAREN);
+        return 1;
+    }
+    if (!strcmp(expr->name, "extract")) {
+        static const struct { const char *name; db_op_t op; } fields[] = {
+            {"year",OP_YEAR}, {"month",OP_MONTH}, {"day",OP_DAY}, {"quarter",OP_QUARTER},
+            {"doy",OP_DOY}, {"isodow",OP_ISODOW}, {"week",OP_WEEK}, {"isoyear",OP_ISOYEAR},
+            {"hour",OP_HOUR}, {"minute",OP_MINUTE}, {"second",OP_SECOND},
+            {"microsecond",OP_MICROSECOND}, {"microseconds",OP_MICROSECOND}
+        };
+        advance(p);
+        for (i=0; i<sizeof(fields)/sizeof(fields[0]); i++) {
+            if (take_keyword(p,fields[i].name)) break;
+        }
+        if (i == sizeof(fields)/sizeof(fields[0])) {
+            parse_fail(p,DB_SYNTAX,"unknown EXTRACT field"); return 1;
+        }
+        expr->op = fields[i].op;
+        expr->index = 1;
+        expect_keyword(p,"from");
+        expr->left = expression(p,0);
+        expect(p,TK_RPAREN);
+        return 1;
+    }
     if (!strcmp(expr->name, "trim")) {
         db_expr_t *first, *source;
         int direction;
@@ -358,7 +455,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         advance(p);
         expr->left = expression(p,0);
         expect_keyword(p,"as");
-        if (!numeric_type(p,&target)) parse_fail(p,DB_SYNTAX,"expected numeric CAST target");
+        if (!scalar_target_type(p,&target)) parse_fail(p,DB_SYNTAX,"expected CAST target type");
         expr->value.type = target.type;
         expr->value.u.cast.precision = target.precision;
         expr->value.u.cast.scale = target.scale;
@@ -486,6 +583,13 @@ static db_expr_t *prefix(parser_t *p)
         expr->value.type = DB_TEXT;
         expr->value.u.basic.text.data = token_text(p, &expr->value.u.basic.text.size);
         advance(p);
+    } else if (temporal_literal(p,&expr->value)) {
+        return expr;
+    } else if (clock_keyword(p) != DB_NULL) {
+        expr->op = OP_CLOCK;
+        expr->value.type = clock_keyword(p);
+        p->stmt->uses_clock = 1;
+        advance(p);
     } else if (take_keyword(p, "case")) {
         case_expr(p, expr);
     } else if (take_keyword(p, "null")) {
@@ -603,6 +707,10 @@ static db_expr_t *expression(parser_t *p, int minimum)
         advance(p);
         right = NULL;
         if (op == OP_IN || op == OP_BETWEEN || op == OP_LIKE) {
+            if (op == OP_BETWEEN) {
+                if (take_keyword(p,"symmetric")) op = OP_BETWEEN_SYMMETRIC;
+                else take_keyword(p,"asymmetric");
+            }
             parent = node(p, op, offset);
             if (!parent) break;
             tail = NULL;
@@ -610,7 +718,7 @@ static db_expr_t *expression(parser_t *p, int minimum)
             if (op == OP_IN) arg_list(p, parent, &tail);
             else {
                 add_arg(parent, &tail, expression(p, precedence + 1));
-                if (op == OP_BETWEEN) {
+                if (op == OP_BETWEEN || op == OP_BETWEEN_SYMMETRIC) {
                     expect_keyword(p, "and");
                     add_arg(parent, &tail, expression(p, precedence + 1));
                 } else if (take_keyword(p, "escape"))
@@ -670,6 +778,14 @@ static void column_default(parser_t *p, db_column_t *column)
                 negative, p->token == TK_WIDE ? DB_BIGINT : DB_DECIMAL, p->start, value);
         }
         advance(p);
+    } else if (!signed_literal && clock_keyword(p) != DB_NULL) {
+        if (column->type != clock_keyword(p)) {
+            parse_fail(p,DB_TYPE,"current time default must match column type"); return;
+        }
+        column->clock_default = 1;
+        advance(p);
+    } else if (!signed_literal && temporal_literal(p,value)) {
+        return;
     } else if (!signed_literal && (p->token == TK_STRING || keyword(p,"true") ||
                keyword(p,"false") || keyword(p,"null"))) {
         literal = prefix(p);
@@ -719,7 +835,7 @@ static void create_table(parser_t *p)
         }
         memset(&column, 0, sizeof(column));
         column.name = identifier(p);
-        if (numeric_type(p, &column)) { /* Parsed the numeric declaration. */ }
+        if (scalar_target_type(p, &column)) { /* Parsed the scalar declaration. */ }
         else if (take_keyword(p, "text")) column.type = DB_TEXT;
         else if (keyword(p, "varchar") || keyword(p, "character") || keyword(p, "char")) {
             if (!take_keyword(p, "varchar")) {

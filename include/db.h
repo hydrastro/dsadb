@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.14.0"
+#define DB_VERSION "0.15.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -24,7 +24,8 @@ typedef enum db_status {
 } db_status_t;
 
 typedef enum db_type {
-    DB_NULL = 0, DB_INTEGER = 1, DB_BOOLEAN = 2, DB_TEXT = 3, DB_BIGINT = 4, DB_DECIMAL = 5
+    DB_NULL = 0, DB_INTEGER = 1, DB_BOOLEAN = 2, DB_TEXT = 3, DB_BIGINT = 4, DB_DECIMAL = 5,
+    DB_DATE = 6, DB_TIME = 7, DB_TIMESTAMP = 8
 } db_type_t;
 
 typedef struct db_text {
@@ -33,7 +34,8 @@ typedef struct db_text {
 } db_text_t;
 
 /* A column vector. NULL entries have valid[i] == 0. INTEGER and BOOLEAN
- * use integers. TEXT, BIGINT and DECIMAL use texts. Wide numeric views
+ * use integers. TEXT, BIGINT, DECIMAL and temporal types use texts.
+ * Temporal views are NUL-terminated ISO dates and/or local times. Wide numeric views
  * are exact, NUL-terminated base-ten strings with the reported scale. The unused pointer is NULL. */
 typedef struct db_vector {
     db_type_t type;
@@ -145,6 +147,10 @@ db_status_t db_bind_integer(db_stmt_t *stmt, size_t parameter, long value);
  * an optional decimal point. No locale conversions or exponent notation. */
 db_status_t db_bind_bigint(db_stmt_t *stmt, size_t parameter, const char *number);
 db_status_t db_bind_decimal(db_stmt_t *stmt, size_t parameter, const char *number);
+/* Temporal bindings accept the same ISO date/time spelling as SQL literals. */
+db_status_t db_bind_date(db_stmt_t *stmt, size_t parameter, const char *date);
+db_status_t db_bind_time(db_stmt_t *stmt, size_t parameter, const char *time);
+db_status_t db_bind_timestamp(db_stmt_t *stmt, size_t parameter, const char *timestamp);
 db_status_t db_bind_boolean(db_stmt_t *stmt, size_t parameter, int value);
 db_status_t db_bind_text(db_stmt_t *stmt, size_t parameter,
                          const char *text, size_t bytes);
