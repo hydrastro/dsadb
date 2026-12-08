@@ -3,7 +3,7 @@
 enum token_kind {
     TK_END, TK_NAME, TK_STRING, TK_NUMBER, TK_PARAMETER,
     TK_LPAREN, TK_RPAREN, TK_DOT, TK_COMMA, TK_SEMI, TK_PLUS, TK_MINUS,
-    TK_STAR, TK_SLASH, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE
+    TK_STAR, TK_SLASH, TK_PERCENT, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE
 };
 
 typedef struct parser {
@@ -119,6 +119,7 @@ static void advance(parser_t *p)
         case '+': p->token = TK_PLUS; break;
         case '-': p->token = TK_MINUS; break;
         case '*': p->token = TK_STAR; break;
+        case '%': p->token = TK_PERCENT; break;
         case '/': p->token = TK_SLASH; break;
         case '=': p->token = TK_EQ; break;
         case '<':
@@ -246,6 +247,71 @@ static db_expr_t *node(parser_t *p, db_op_t op, size_t offset)
     return expr;
 }
 
+/* Variadic operands are siblings, so a long IN list does not consume
+ * expression nesting depth or duplicate the expression on its left. */
+static void add_arg(db_expr_t *parent, db_expr_t **tail, db_expr_t *arg)
+{
+    if (!arg) return;
+    if (*tail) (*tail)->next = arg;
+    else parent->left = arg;
+    *tail = arg;
+    parent->index++;
+}
+
+static void arg_list(parser_t *p, db_expr_t *expr, db_expr_t **tail)
+{
+    expect(p, TK_LPAREN);
+    do {
+        add_arg(expr, tail, expression(p, 0));
+        if (p->status != DB_OK || p->token != TK_COMMA) break;
+        advance(p);
+    } while (p->status == DB_OK);
+    expect(p, TK_RPAREN);
+}
+
+static int scalar_call(parser_t *p, db_expr_t *expr)
+{
+    static const struct { const char *name; db_op_t op; size_t lo, hi; } funcs[] = {
+        { "abs", OP_ABS, 1, 1 }, { "sign", OP_SIGN, 1, 1 }, { "mod", OP_MOD, 2, 2 },
+        { "octet_length", OP_OCTETS, 1, 1 }, { "trim", OP_TRIM, 1, 1 },
+        { "ltrim", OP_LTRIM, 1, 1 }, { "rtrim", OP_RTRIM, 1, 1 },
+        { "nullif", OP_NULLIF, 2, 2 }, { "coalesce", OP_COALESCE, 2, DB_NONE },
+        { "greatest", OP_GREATEST, 2, DB_NONE }, { "least", OP_LEAST, 2, DB_NONE }
+    };
+    db_expr_t *tail;
+    size_t i;
+    for (i = 0; i < sizeof(funcs)/sizeof(funcs[0]); i++) {
+        if (strcmp(expr->name, funcs[i].name)) continue;
+        expr->op = funcs[i].op;
+        tail = NULL;
+        arg_list(p, expr, &tail);
+        if (expr->index < funcs[i].lo || expr->index > funcs[i].hi)
+            parse_fail(p, DB_SYNTAX, "wrong scalar function argument count");
+        return 1;
+    }
+    return 0;
+}
+
+static void case_expr(parser_t *p, db_expr_t *expr)
+{
+    db_expr_t *tail;
+    tail = NULL;
+    expr->op = OP_CASE;
+    if (!keyword(p, "when")) {
+        expr->op = OP_SIMPLE_CASE;
+        add_arg(expr, &tail, expression(p, 0));
+    }
+    expect_keyword(p, "when");
+    do {
+        add_arg(expr, &tail, expression(p, 0));
+        expect_keyword(p, "then");
+        add_arg(expr, &tail, expression(p, 0));
+    } while (p->status == DB_OK && take_keyword(p, "when"));
+    if (take_keyword(p, "else")) add_arg(expr, &tail, expression(p, 0));
+    else add_arg(expr, &tail, node(p, OP_LITERAL, p->start));
+    expect_keyword(p, "end");
+}
+
 static db_expr_t *prefix(parser_t *p)
 {
     db_expr_t *expr;
@@ -294,6 +360,8 @@ static db_expr_t *prefix(parser_t *p)
         expr->value.type = DB_TEXT;
         expr->value.text.data = token_text(p, &expr->value.text.size);
         advance(p);
+    } else if (take_keyword(p, "case")) {
+        case_expr(p, expr);
     } else if (take_keyword(p, "null")) {
         expr->value.type = DB_NULL;
     } else if (keyword(p, "true") || keyword(p, "false")) {
@@ -322,11 +390,15 @@ static db_expr_t *prefix(parser_t *p)
                 advance(p);
             } else expr->name = identifier(p);
         } else if (p->token == TK_LPAREN && !quoted) {
+            if (scalar_call(p, expr)) return expr;
             expr->op = OP_AGG;
             if (strcmp(expr->name, "count") == 0) expr->aggregate = AGG_COUNT;
             else if (strcmp(expr->name, "sum") == 0) expr->aggregate = AGG_SUM;
             else if (strcmp(expr->name, "min") == 0) expr->aggregate = AGG_MIN;
             else if (strcmp(expr->name, "max") == 0) expr->aggregate = AGG_MAX;
+            else if (!strcmp(expr->name, "every") || !strcmp(expr->name, "bool_and"))
+                expr->aggregate = AGG_EVERY;
+            else if (!strcmp(expr->name, "bool_or")) expr->aggregate = AGG_BOOL_OR;
             else { parse_fail(p, DB_SYNTAX, "unknown SQL function"); return NULL; }
             advance(p);
             if (expr->aggregate == AGG_COUNT && p->token == TK_STAR) advance(p);
@@ -352,6 +424,7 @@ static int infix(parser_t *p, db_op_t *op)
     case TK_PLUS: *op = OP_ADD; return 50;
     case TK_MINUS: *op = OP_SUB; return 50;
     case TK_STAR: *op = OP_MUL; return 60;
+    case TK_PERCENT: *op = OP_REM; return 60;
     case TK_SLASH: *op = OP_DIV; return 60;
     case TK_EQ: *op = OP_EQ; return 40;
     case TK_NE: *op = OP_NE; return 40;
@@ -361,6 +434,9 @@ static int infix(parser_t *p, db_op_t *op)
     case TK_GE: *op = OP_GE; return 40;
     default: break;
     }
+    if (keyword(p, "between")) { *op = OP_BETWEEN; return 40; }
+    if (keyword(p, "in")) { *op = OP_IN; return 40; }
+    if (keyword(p, "like")) { *op = OP_LIKE; return 40; }
     if (keyword(p, "and")) { *op = OP_AND; return 20; }
     if (keyword(p, "or")) { *op = OP_OR; return 10; }
     if (keyword(p, "is")) { *op = OP_IS_NULL; return 40; }
@@ -373,7 +449,9 @@ static db_expr_t *expression(parser_t *p, int minimum)
     db_expr_t *parent;
     db_expr_t *right;
     db_op_t op;
-    int precedence;
+    int precedence, negative;
+    parser_t look;
+    db_expr_t *tail;
     size_t offset;
     if (p->status != DB_OK) return NULL;
     if (p->depth >= p->stmt->db->config.max_expression_depth) {
@@ -382,11 +460,44 @@ static db_expr_t *expression(parser_t *p, int minimum)
     p->depth++;
     left = prefix(p);
     while (p->status == DB_OK) {
+        negative = 0;
+        if (keyword(p, "not")) {
+            look = *p;
+            advance(&look);
+            if (!keyword(&look, "in") && !keyword(&look, "between") && !keyword(&look, "like"))
+                break;
+            if (minimum > 40) break;
+            negative = 1;
+            *p = look;
+        }
         precedence = infix(p, &op);
         if (precedence < minimum) break;
         offset = p->start;
         advance(p);
         right = NULL;
+        if (op == OP_IN || op == OP_BETWEEN || op == OP_LIKE) {
+            parent = node(p, op, offset);
+            if (!parent) break;
+            tail = NULL;
+            add_arg(parent, &tail, left);
+            if (op == OP_IN) arg_list(p, parent, &tail);
+            else {
+                add_arg(parent, &tail, expression(p, precedence + 1));
+                if (op == OP_BETWEEN) {
+                    expect_keyword(p, "and");
+                    add_arg(parent, &tail, expression(p, precedence + 1));
+                } else if (take_keyword(p, "escape"))
+                    add_arg(parent, &tail, expression(p, precedence + 1));
+            }
+            left = parent;
+            if (negative) {
+                parent = node(p, OP_NOT, offset);
+                if (!parent) break;
+                parent->left = left;
+                left = parent;
+            }
+            continue;
+        }
         if (op == OP_IS_NULL) {
             int negated;
             negated = take_keyword(p, "not");
@@ -418,12 +529,40 @@ static void create_table(parser_t *p)
     db_column_t *previous;
     size_t i;
     int primary;
+    char *primary_column;
+    parser_t look;
+    primary_column = NULL;
     p->stmt->kind = ST_CREATE;
     expect_keyword(p, "table");
+    if (keyword(p, "if")) {
+        look = *p;
+        advance(&look);
+        if (keyword(&look, "not")) {
+            *p = look;
+            advance(p);
+            expect_keyword(p, "exists");
+            p->stmt->if_not_exists = 1;
+        }
+    }
     p->stmt->table_name = identifier(p);
     expect(p, TK_LPAREN);
     primary = 0;
     while (p->status == DB_OK) {
+        if (keyword(p, "primary")) {
+            look = *p;
+            advance(&look);
+            if (take_keyword(&look, "key")) {
+                *p = look;
+                if (primary) { parse_fail(p, DB_CONSTRAINT, "multiple primary keys"); return; }
+                primary = 1;
+                expect(p, TK_LPAREN);
+                primary_column = identifier(p);
+                expect(p, TK_RPAREN);
+                if (p->token != TK_COMMA) break;
+                advance(p);
+                continue;
+            }
+        }
         memset(&column, 0, sizeof(column));
         column.name = identifier(p);
         if (take_keyword(p, "integer") || take_keyword(p, "int")) column.type = DB_INTEGER;
@@ -456,8 +595,23 @@ static void create_table(parser_t *p)
         if (p->token != TK_COMMA) break;
         advance(p);
     }
+    if (p->status == DB_OK && primary_column) {
+        for (i = 0; i < ds_vec_size(&p->stmt->columns); i++) {
+            previous = (db_column_t *)ds_vec_at(&p->stmt->columns, i);
+            if (strcmp(primary_column, previous->name)) continue;
+            if (previous->type != DB_INTEGER) {
+                parse_fail(p, DB_CONSTRAINT, "primary key requires INTEGER"); return;
+            }
+            previous->primary = previous->not_null = 1;
+            break;
+        }
+        if (i == ds_vec_size(&p->stmt->columns))
+            parse_fail(p, DB_NOT_FOUND, "unknown primary key column");
+    }
     expect(p, TK_RPAREN);
 }
+
+static void select_rows(parser_t *p);
 
 static void insert_rows(parser_t *p)
 {
@@ -484,6 +638,24 @@ static void insert_rows(parser_t *p)
             advance(p);
         }
         expect(p, TK_RPAREN);
+    }
+    if (p->status != DB_OK) return;
+    if (take_keyword(p, "select")) {
+        db_stmt_t *outer;
+        outer = p->stmt;
+        p->status = db_statement_new(outer->db, &outer->insert_source);
+        if (p->status != DB_OK) return;
+        p->stmt = outer->insert_source;
+        select_rows(p);
+        if (p->status == DB_OK) p->status = db_compile(p->stmt);
+        outer->insert_width = db_column_count(p->stmt);
+        p->stmt = outer;
+        return;
+    }
+    if (!ds_vec_size(&p->stmt->targets) && take_keyword(p, "default")) {
+        expect_keyword(p, "values");
+        p->stmt->default_values = 1;
+        return;
     }
     expect_keyword(p, "values");
     while (p->status == DB_OK) {
@@ -569,6 +741,11 @@ static void from_clause(parser_t *p)
         if (take_keyword(p, "left")) {
             take_keyword(p, "outer");
             join.kind = JOIN_LEFT;
+        } else if (keyword(p, "right") || keyword(p, "full")) {
+            join.kind = keyword(p, "right") ? JOIN_RIGHT : JOIN_FULL;
+            advance(p);
+            take_keyword(p, "outer");
+            s->preserves_right = 1;
         } else if (take_keyword(p, "cross")) join.kind = JOIN_CROSS;
         else if (take_keyword(p, "inner") || keyword(p, "join")) join.kind = JOIN_INNER;
         else return;
@@ -635,9 +812,18 @@ static void order_clause(parser_t *p)
     }
 }
 
-static size_t window_count(parser_t *p)
+static size_t window_count(parser_t *p, size_t *parameter)
 {
     size_t count;
+    db_parameter_t slot;
+    if (p->token == TK_PARAMETER) {
+        memset(&slot, 0, sizeof(slot));
+        if (ds_vec_push(&p->stmt->parameters, &slot) != DS_OK)
+            p->status = db_alloc_error(p->stmt->db);
+        *parameter = ds_vec_size(&p->stmt->parameters);
+        advance(p);
+        return 0;
+    }
     if (p->token != TK_NUMBER || p->number > (unsigned long)DB_INTEGER_MAX ||
         p->number > (unsigned long)DB_NONE) {
         parse_fail(p, DB_RANGE, "row count requires a nonnegative INTEGER literal"); return 0;
@@ -684,14 +870,15 @@ static void select_rows(parser_t *p)
     if (take_keyword(p, "having")) p->stmt->having = expression(p, 0);
     if (take_keyword(p, "order")) order_clause(p);
     limited = take_keyword(p, "limit");
-    if (limited) p->stmt->limit = window_count(p);
+    if (limited && !take_keyword(p, "all"))
+        p->stmt->limit = window_count(p, &p->stmt->limit_parameter);
     if (take_keyword(p, "offset")) {
-        p->stmt->offset = window_count(p);
+        p->stmt->offset = window_count(p, &p->stmt->offset_parameter);
         if (!take_keyword(p, "row")) take_keyword(p, "rows");
     }
     if (!limited && take_keyword(p, "fetch")) {
         if (!take_keyword(p, "first")) expect_keyword(p, "next");
-        p->stmt->limit = keyword(p, "row") || keyword(p, "rows") ? 1 : window_count(p);
+        p->stmt->limit = keyword(p, "row") || keyword(p, "rows") ? 1 : window_count(p, &p->stmt->limit_parameter);
         if (!take_keyword(p, "row")) expect_keyword(p, "rows");
         if (take_keyword(p, "with")) {
             expect_keyword(p, "ties");
@@ -710,10 +897,12 @@ static void transaction_statement(parser_t *p)
     } else if (take_keyword(p, "begin")) {
         if (!take_keyword(p, "work")) take_keyword(p, "transaction");
         s->kind = ST_BEGIN;
-    } else if (take_keyword(p, "commit")) {
-        take_keyword(p, "work"); s->kind = ST_COMMIT;
+    } else if (take_keyword(p, "commit") || take_keyword(p, "end")) {
+        if (!take_keyword(p, "work")) take_keyword(p, "transaction");
+        s->kind = ST_COMMIT;
     } else if (take_keyword(p, "rollback")) {
-        take_keyword(p, "work"); s->kind = ST_ROLLBACK;
+        if (!take_keyword(p, "work")) take_keyword(p, "transaction");
+        s->kind = ST_ROLLBACK;
         if (take_keyword(p, "to")) {
             take_keyword(p, "savepoint");
             s->kind = ST_ROLLBACK_TO; s->savepoint_name = identifier(p);
@@ -737,7 +926,20 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
     if (take_keyword(&p, "explain")) stmt->explain_only = 1;
     if (take_keyword(&p, "select")) select_rows(&p);
     else if (!stmt->explain_only && take_keyword(&p, "create")) create_table(&p);
-    else if (!stmt->explain_only && take_keyword(&p, "insert")) insert_rows(&p);
+    else if (!stmt->explain_only && take_keyword(&p, "insert")) {
+        insert_rows(&p);
+        if (p.status == DB_OK && take_keyword(&p, "on")) {
+            expect_keyword(&p, "conflict");
+            if (p.token == TK_LPAREN) {
+                advance(&p);
+                stmt->conflict_column = identifier(&p);
+                expect(&p, TK_RPAREN);
+            }
+            expect_keyword(&p, "do");
+            expect_keyword(&p, "nothing");
+            stmt->skip_conflict = 1;
+        }
+    }
     else if (!stmt->explain_only && take_keyword(&p, "update")) modify_rows(&p, ST_UPDATE);
     else if (!stmt->explain_only && take_keyword(&p, "delete")) modify_rows(&p, ST_DELETE);
     else if (!stmt->explain_only) transaction_statement(&p);

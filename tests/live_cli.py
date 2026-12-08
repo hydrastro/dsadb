@@ -62,6 +62,15 @@ with tempfile.TemporaryDirectory() as tmp:
         proc.communicate(timeout=10)
         assert proc.returncode == 0
 
+    # Same-table INSERT SELECT and mixed conflicts survive reopen and checkpoint.
+    derived = root / "derived"
+    run("--database", derived, "-e", seed_sql.replace("id INT PRIMARY KEY,n INT", "id INT,n INT,PRIMARY KEY(id)"))
+    run("--database", derived, "-e", "CREATE TABLE IF NOT EXISTS t(x TEXT); "
+        "INSERT INTO t SELECT id+1,n+1 FROM t ON CONFLICT(id) DO NOTHING; CHECKPOINT")
+    assert query(derived) == [(1,10),(2,20),(3,21)]
+    run("--database", derived, "-e", "BEGIN; INSERT INTO t SELECT id+10,n FROM t; ROLLBACK")
+    assert query(derived) == [(1,10),(2,20),(3,21)]
+
     oracle = sqlite3.connect(":memory:", isolation_level=None)
     oracle.executescript(seed_sql + "; INSERT INTO t VALUES (3,30);")
     rng = random.Random(20261207)

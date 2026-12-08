@@ -1,10 +1,10 @@
-# DSA DB 0.7.0
+# DSA DB 0.9.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
-Queries support chained inner, left outer and cross joins, expression-based
-grouping, filtered aggregates, duplicate elimination and multi-key ordering.
-Version 0.7.0 adds spillable SELECT DISTINCT, FETCH WITH TIES, NULL-safe
-equality joins and live database compaction. The embedded API and CLI run the same plans.
+Version 0.9.0 adds right and full outer joins, atomic inserts from queries,
+primary-key conflict handling, conditional expressions and bound row counts.
+Run the reconciliation example on NixOS with
+`nix run . -- < examples/reconcile.sql`.
 
 ## Build on NixOS
 
@@ -27,7 +27,7 @@ make bench
 
 The flake builds the engine, static and shared libraries, and CLI. The lock
 file pins nixpkgs and DSA. The build targets x86_64-linux and aarch64-linux.
-See [validation](docs/validation.txt) for the platforms and tests run.
+See [0.9.0 validation](docs/validation-0.9.0.txt) for the platforms and tests run.
 
 Try the joins and aggregation example in a fresh in-memory session.
 
@@ -149,16 +149,19 @@ validated target. No C11 atomics, compiler TLS, variable-length arrays, or
 
 | Area | Implemented subset |
 | --- | --- |
-| Schema | `CREATE TABLE`, up to 64 columns, `INTEGER`/`INT`, `TEXT`, `BOOLEAN`, `NOT NULL`, one inline integer `PRIMARY KEY` |
-| Writes | `INSERT INTO table [(col, ...)] VALUES (...)`, multiple rows, anonymous `?` bindings |
+| Schema | `CREATE TABLE`, up to 64 columns, `INTEGER`/`INT`, `TEXT`, `BOOLEAN`, `NOT NULL`, one integer `PRIMARY KEY` declared inline or as a table constraint, `IF NOT EXISTS` |
+| Writes | `INSERT INTO table [(col, ...)] VALUES (...)`, multiple rows, `INSERT … SELECT`, `DEFAULT VALUES`, `ON CONFLICT [(pk)] DO NOTHING`, anonymous `?` bindings |
 | Mutations | `UPDATE table SET col=expr [, ...] [WHERE predicate]`, `DELETE FROM table [WHERE predicate]` |
 | Transactions | `START TRANSACTION`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` |
 | Live storage | Durable autocommit, explicit grouped commit, DSA WAL recovery, automatic and explicit `CHECKPOINT` |
-| Reads | Expression projections, `*`, `alias.*`, qualified names, table and column aliases, `WHERE`, `SELECT DISTINCT`, literal `LIMIT`/`OFFSET`, `OFFSET … ROWS FETCH FIRST/NEXT … ROWS ONLY/WITH TIES` |
-| Joins | Chained `[INNER] JOIN ... ON`, `LEFT [OUTER] JOIN ... ON`, `CROSS JOIN`, and self-joins |
-| Aggregation | `GROUP BY` expressions, aliases or ordinals, `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM`, `MIN`, `MAX`, including `DISTINCT` arguments, `FILTER (WHERE ...)` and arithmetic on aggregate results |
+| Reads | Expression projections, `*`, `alias.*`, qualified names, table and column aliases, `WHERE`, `SELECT DISTINCT`, literal or bound `LIMIT`/`OFFSET`, `LIMIT ALL`, `OFFSET … ROWS FETCH FIRST/NEXT … ROWS ONLY/WITH TIES` |
+| Joins | Chained `[INNER] JOIN ... ON`, left, right and full outer joins with `ON`, `CROSS JOIN`, and self-joins |
+| Aggregation | `GROUP BY` expressions, aliases or ordinals, `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM`, `MIN`, `MAX`, `EVERY`/`BOOL_AND`, `BOOL_OR`, including `DISTINCT` arguments, `FILTER (WHERE ...)` and arithmetic on aggregate results |
 | Ordering | Multi-key `ORDER BY` with expressions, output names or one-based ordinals, `ASC`/`DESC`, `NULLS FIRST`/`NULLS LAST` |
 | Expressions | Parentheses, unary `+`/`-`, `+ - * /`, `= <> != < <= > >=`, `AND OR NOT`, `IS [NOT] NULL` |
+| Predicates | `[NOT] BETWEEN`, `[NOT] IN` with a nonempty expression list, `[NOT] LIKE` with optional `ESCAPE` |
+| Conditional expressions | Searched and simple `CASE`, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST` |
+| Scalar functions | `ABS`, `SIGN`, `MOD`, remainder operator `%`, `TRIM`, `LTRIM`, `RTRIM`, `OCTET_LENGTH` |
 | Literals | Integers, `TRUE`, `FALSE`, `NULL`, single-quoted text with doubled quotes |
 | Names | ASCII unquoted identifiers folded to lowercase; double-quoted identifiers preserved; 1–63 bytes |
 | Plans | `EXPLAIN SELECT ...` and `db_explain()` |
@@ -172,12 +175,17 @@ through bindings. There is no Unicode collation. SQL input itself is a
 NUL-terminated string.
 
 SQL three-valued logic is implemented. A WHERE predicate retains only TRUE.
-Expression evaluation is eager; logical operators do not promise to avoid
-errors in their other operand. Only an explicit ORDER BY guarantees ordering.
+CASE evaluates its first matching result and COALESCE stops at its first
+non-NULL input. Type checking covers every branch. Other scalar operators
+evaluate their operands eagerly. GREATEST and LEAST ignore NULL operands
+and return NULL if all are NULL. LIKE uses binary, case-sensitive matching.
+An underscore matches one byte and a percent matches any byte sequence.
+ESCAPE takes a single byte. The trim functions remove ASCII spaces. Only an explicit ORDER BY guarantees ordering.
 Include a unique tie-breaker when paginating. Ordering defaults to NULLs first
 for ascending keys and NULLs last for descending keys. LIMIT and OFFSET apply
 after grouping, HAVING, DISTINCT and ordering. FETCH accepts nonnegative
-integer counts and defaults to one row. WITH TIES requires ORDER BY and
+integer counts and defaults to one row. Parameters for LIMIT, OFFSET and
+FETCH are checked on each execution and must be nonnegative INTEGERs. WITH TIES requires ORDER BY and
 extends the page through the last row sharing all the boundary ordering keys.
 `IS [NOT] DISTINCT FROM` compares NULLs as values. Boolean expressions also
 support `IS [NOT] TRUE`, `IS [NOT] FALSE` and `IS [NOT] UNKNOWN`.
@@ -188,7 +196,9 @@ column equality. Remaining WHERE and ON conditions still filter candidates.
 A hash join using `IS NOT DISTINCT FROM` can match multiple NULL-key rows.
 
 An ON predicate matches only TRUE. LEFT JOIN supplies NULLs for every column
-of an unmatched right input, before WHERE runs. Table aliases replace the
+of an unmatched right input, before WHERE runs. RIGHT and FULL joins record
+ON matches using one bit per physical right row slot and pass each unmatched
+right row through the rest of the join chain. WHERE runs after null extension. Table aliases replace the
 original qualifier. Ambiguous column references raise a prepare error.
 A query supports up to 64 table references and 64 result columns.
 
@@ -199,12 +209,19 @@ grouping expression or build on it. For example, grouping by `amount/10`
 allows `(amount/10)*10` in the output. Each aggregate can have its own
 `FILTER (WHERE predicate)`. Only TRUE rows contribute, and the engine
 evaluates the argument and applies DISTINCT after the filter. COUNT(*) counts
-rows. All four aggregates with an argument skip NULL. Empty global input gives
-one row with COUNT zero and SUM/MIN/MAX NULL. Empty grouped input produces
+rows. Aggregates with an argument skip NULL. Empty global input gives
+one row with COUNT zero and the other aggregates NULL. Empty grouped input produces
 zero rows. SUM uses checked 32-bit integer addition and reports DB_RANGE on a
 running-total overflow. MIN and MAX also accept binary text and booleans.
 With SELECT DISTINCT, ORDER BY keys must identify projected expressions.
 Subqueries, set operations and window functions remain open.
+
+INSERT SELECT copies each batch into statement-owned rows before publishing any
+of them. A table can read its own original rows as the source. The copied rows
+must fit the database memory budget. A failure discards the complete statement.
+DO NOTHING skips duplicate primary keys within the batch and against the target,
+while type and NOT NULL errors still abort the statement. DEFAULT VALUES inserts
+one all-NULL row where the schema permits it.
 
 ## Embed it
 
@@ -308,14 +325,18 @@ small ordered limit uses the DSA min-max heap when its window fits.
 
 The default run target is one eighth of the configured database memory limit,
 capped at 1 MiB. It counts packed cells, including hidden order keys. Base
-tables, hash groups, DISTINCT aggregate sets, text being merged, and returned
-batches still share the database memory budget. A zero run target selects
-memory-only execution. In this mode SELECT DISTINCT uses a hash set.
+tables, DISTINCT aggregate sets, materialized unordered group output, text being
+merged, and returned batches still share the database memory budget. GROUP BY
+uses an external input sort with a nonzero target. A zero target selects
+memory-only hash grouping and hash DISTINCT. The largest individual group's
+DISTINCT sets can still exceed the memory budget; global DISTINCT aggregates
+remain resident. Group input and output sorting have independent counters.
 
 Use `db_set_sort_memory` and `db_set_temp_directory` before preparing a
 statement. The CLI accepts `--sort-memory BYTES` and `--temp-dir DIR`.
 `--sort-stats` writes runtime counters to stderr. `db_sort_stats` exposes
-the same counters to C callers until the next reset or execution. A
+the output sort counters to C callers until the next reset or execution.
+`db_group_sort_stats` exposes the separate group-input counters. A
 temporary I/O failure returns DB_IO and releases the cursor's read guard.
 `db_execute` can restart the same prepared query after the cause is resolved.
 
@@ -334,7 +355,7 @@ a future TPCAS port can be assessed behind the frontend boundary.
 The x86_64 Linux suites cover statement rollback, savepoint reuse, prepared
 plans across schema rollback, 0.2.0 snapshot import, checkpoint/reopen,
 exclusive locking and multi-page commits. Test results and platform details
-are recorded in [docs/validation.txt](docs/validation.txt).
+are recorded in [docs/validation-0.9.0.txt](docs/validation-0.9.0.txt).
 
 Run the sanitizer suite on your machine:
 

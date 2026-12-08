@@ -104,8 +104,11 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
         status = bind_aggregate(s, expr, depth);
         if (status != DB_OK) return status;
     } else {
-        if (expr->left) {
-            status = emit(s, program, expr->left, depth + 1, allow_aggregates);
+        db_expr_t *arg;
+        if (expr->op == OP_COALESCE || expr->op == OP_CASE || expr->op == OP_SIMPLE_CASE)
+            program->lazy = 1;
+        for (arg = expr->left; arg; arg = arg->next) {
+            status = emit(s, program, arg, depth + 1, allow_aggregates);
             if (status != DB_OK) return status;
         }
         if (expr->right) {
@@ -134,6 +137,11 @@ static db_status_t program_new(db_stmt_t *s, db_expr_t *expr, db_program_t **out
     if (program == NULL) return db_alloc_error(s->db);
     ds_vec_init(&program->code, sizeof(db_instruction_t), &s->db->context);
     status = emit(s, program, expr, depth, allow_aggregates);
+    if (status == DB_OK && program->lazy) {
+        program->links = (db_operand_links_t *)db_arena_alloc(s,
+            ds_vec_size(&program->code) * sizeof(*program->links));
+        if (!program->links) status = db_alloc_error(s->db);
+    }
     if (status == DB_OK) status = db_check_program(s, program, 0);
     /* Register dependencies first so a rebind retypes aggregate arguments first. */
     if (status == DB_OK && ds_vec_push(&s->programs, &program) != DS_OK)
@@ -151,6 +159,19 @@ static db_status_t bind_targets(db_stmt_t *stmt)
     unsigned char assigned[DB_MAX_COLUMNS];
     width = ds_vec_size(&stmt->table->columns);
     count = ds_vec_size(&stmt->targets);
+    if (stmt->conflict_column) {
+        columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
+        if (stmt->table->primary == DB_NONE ||
+            strcmp(stmt->conflict_column, columns[stmt->table->primary].name))
+            return db_fail(stmt->db, DB_CONSTRAINT, 0, "conflict target must be the primary key");
+    }
+    if (stmt->default_values) {
+        columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
+        for (j = 0; j < width; j++)
+            if (columns[j].not_null)
+                return db_fail(stmt->db, DB_CONSTRAINT, 0, "required INSERT column omitted");
+        return DB_OK;
+    }
     if (stmt->kind == ST_INSERT && stmt->insert_width != (count ? count : width))
         return db_fail(stmt->db, DB_TYPE, 0, "VALUES width does not match target columns");
     if (count == 0) return DB_OK;
@@ -454,20 +475,24 @@ static db_status_t bind_joins(db_stmt_t *s)
 
 static const char *join_description(db_join_t *j)
 {
-    if (j->hash_column != DB_NONE) return j->kind == JOIN_LEFT ? " | LEFT HASH JOIN" : " | INNER HASH JOIN";
-    if (j->kind == JOIN_CROSS) return " | CROSS JOIN NESTED LOOP";
-    if (j->kind == JOIN_LEFT)
-        return j->probe == DB_NONE ? " | LEFT JOIN NESTED LOOP" : " | LEFT JOIN USING INTEGER PRIMARY KEY";
-    return j->probe == DB_NONE ? " | INNER JOIN NESTED LOOP" : " | INNER JOIN USING INTEGER PRIMARY KEY";
+    static const char *const plans[][3] = {
+        { "", "", "" },
+        { " | INNER JOIN NESTED LOOP", " | INNER JOIN USING INTEGER PRIMARY KEY", " | INNER HASH JOIN" },
+        { " | LEFT JOIN NESTED LOOP", " | LEFT JOIN USING INTEGER PRIMARY KEY", " | LEFT HASH JOIN" },
+        { " | CROSS JOIN NESTED LOOP", "", "" },
+        { " | RIGHT JOIN NESTED LOOP", " | RIGHT JOIN USING INTEGER PRIMARY KEY", " | RIGHT HASH JOIN" },
+        { " | FULL JOIN NESTED LOOP", " | FULL JOIN USING INTEGER PRIMARY KEY", " | FULL HASH JOIN" }
+    };
+    return plans[j->kind][j->hash_column != DB_NONE ? 2 : j->probe != DB_NONE ? 1 : 0];
 }
 
 static db_status_t describe_plan(db_stmt_t *s)
 {
     const char *access, *group, *distinct, *sort, *part;
     size_t i, n;
-    access = s->kind == ST_INSERT ? "INSERT VALUES" :
+    access = s->insert_source ? "INSERT SELECT" : s->kind == ST_INSERT ? "INSERT VALUES" :
              s->lookup ? "SEARCH USING INTEGER PRIMARY KEY" : s->table ? "SCAN TABLE" : "CONSTANT ROW";
-    group = !s->grouped ? "" : ds_vec_size(&s->groups) ? " | HASH GROUP" : " | AGGREGATE";
+    group = !s->grouped ? "" : ds_vec_size(&s->groups) ? (s->sort_memory ? " | SORT GROUP" : " | HASH GROUP") : " | AGGREGATE";
     distinct = s->sorted_distinct ? " | SORT DISTINCT" : s->distinct ? " | HASH DISTINCT" : "";
     sort = s->keep ? " | TOP-N" : ds_vec_size(&s->order) && !s->sorted_distinct ? " | SORT" : "";
     n = strlen(access) + strlen(group) + strlen(distinct) + strlen(sort) + 1;
@@ -548,7 +573,7 @@ db_status_t db_compile(db_stmt_t *s)
     if (s->result_width)
         ds_vec_init(&s->results, sizeof(db_value_t) * s->result_width, &s->db->context);
     s->sorted_distinct = s->distinct && s->sort_memory != 0;
-    if (s->result_width && s->limit != DB_NONE && s->limit > 0 &&
+    if (!s->limit_parameter && !s->offset_parameter && s->result_width && s->limit != DB_NONE && s->limit > 0 &&
         s->offset <= DB_NONE - s->limit) {
         size_t window;
         int fits;
@@ -560,6 +585,8 @@ db_status_t db_compile(db_stmt_t *s)
         if (fits && !s->sorted_distinct && !s->with_ties && ds_vec_size(&s->order))
             s->keep = window;
     }
-    plan_equality(s, NULL, s->where);
+    /* Pruning a left row could make its matching right row appear unmatched,
+     * which matters for null-safe WHERE conditions on the extended prefix. */
+    if (!s->preserves_right) plan_equality(s, NULL, s->where);
     return describe_plan(s);
 }

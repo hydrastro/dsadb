@@ -1,0 +1,16 @@
+0.8.0 validation (Linux x86_64, exact pinned DSA checkout)
+DSA: 89d67ce1417fa0e2f115034e9b329c5fc9841486
+make -j4 test test-differential: PASS
+Strict C89 compilation with warnings as errors: PASS
+C API checks: 78445
+SQLite differential comparisons: 2546 (seed 20261207)
+Temporary sort I/O injected faults: 756
+Snapshot publication/process exit cases: 6
+Live bootstrap/commit/checkpoint/vacuum fault cases: 114
+DSA simulated storage crash cases: 660
+Live CLI invocations: 160 (60 SQLite-checked transactions)
+CLI script cases: 14; snapshot runs: 7
+Forced GROUP BY run target 1: 6 input rows, 6 initial runs, 3 merge passes.
+Nix and aarch64 were not available in this environment.
+ASan/UBSan instrumented DSA and engine: test-db and test-sort-io PASS with leak detection disabled.
+LeakSanitizer itself could not run under the environment tracing restrictions.

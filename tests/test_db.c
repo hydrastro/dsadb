@@ -760,7 +760,7 @@ static void test_write_allocation_failures(void)
     size_t nth, failures;
     int phase;
     failures = 0;
-    for (phase = 0; phase < 3; phase++) {
+    for (phase = 0; phase < 4; phase++) {
         for (nth = 1; nth < 200; nth++) {
             memset(&fault, 0, sizeof(fault)); db_config_init(&config);
             config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
@@ -769,13 +769,16 @@ static void test_write_allocation_failures(void)
             execute(db, "INSERT INTO t VALUES (1,'one'),(2,'two'),(3,'three')");
             execute(db, "BEGIN");
             s = prepare(db, phase == 0 ? "UPDATE t SET id=4-id, s=s" :
-                            phase == 1 ? "DELETE FROM t" : "SAVEPOINT point");
+                            phase == 1 ? "DELETE FROM t" : phase == 2 ? "SAVEPOINT point" :
+                            "INSERT INTO t SELECT id+2,TRIM(s) FROM t ORDER BY id ON CONFLICT DO NOTHING");
             fault.calls = 0; fault.fail_at = nth;
             status = db_execute(s); fault.fail_at = 0;
             CHECK(status == DB_OK || status == DB_NOMEM);
             db_finalize(s);
             if (status == DB_NOMEM)
                 CHECK(row_count(db, "SELECT * FROM t WHERE id=1 AND s='one'") == 1);
+            if (phase == 3)
+                CHECK(row_count(db, "SELECT * FROM t") == (status == DB_OK ? 5 : 3));
             execute(db, "ROLLBACK");
             CHECK(row_count(db, "SELECT * FROM t") == 3);
             CHECK(row_count(db, "SELECT * FROM t WHERE id=3 AND s='three'") == 1);
@@ -1077,8 +1080,10 @@ static void test_relational_cursors(void)
     expect_error(db, "SELECT * FROM t x JOIN t x ON TRUE", DB_TYPE);
     expect_error(db, "SELECT * FROM t x JOIN t y ON z.id=y.id JOIN t z ON TRUE", DB_NOT_FOUND);
     expect_error(db, "SELECT * FROM t x LEFT JOIN t y ON y.id", DB_TYPE);
-    expect_error(db, "SELECT * FROM t RIGHT JOIN t y ON TRUE", DB_SYNTAX);
-    expect_error(db, "SELECT * FROM t FULL JOIN t y ON TRUE", DB_SYNTAX);
+    CHECK(row_count(db, "SELECT * FROM t RIGHT JOIN t y ON TRUE") ==
+          row_count(db, "SELECT * FROM t CROSS JOIN t y"));
+    CHECK(row_count(db, "SELECT * FROM t FULL JOIN t y ON TRUE") ==
+          row_count(db, "SELECT * FROM t CROSS JOIN t y"));
     expect_error(db, "SELECT sum(s) FROM t", DB_TYPE);
     expect_error(db, "SELECT sum(2147483647) FROM t", DB_RANGE);
     expect_error(db, "SELECT min(count(*)) FROM t", DB_TYPE);
@@ -1123,6 +1128,7 @@ static void test_relational_allocations(void)
         "SELECT DISTINCT COUNT(DISTINCT s),SUM(DISTINCT id) FROM t GROUP BY id ORDER BY 2 LIMIT 5",
         "SELECT id/7 AS k,COUNT(DISTINCT s) FILTER (WHERE id>3) FROM t GROUP BY k "
         "HAVING SUM(id) FILTER (WHERE id>1)>0 ORDER BY k DESC LIMIT 4",
+        "SELECT CASE WHEN a.s IS NULL THEN b.s ELSE TRIM(a.s) END FROM t a FULL JOIN t b ON a.id=b.id",
         "SELECT DISTINCT id,s FROM t WHERE id<7 ORDER BY s FETCH FIRST ROW WITH TIES"
     };
     db_config_t config;
@@ -1386,6 +1392,118 @@ static void test_hash_join_budget(void)
     close_db(db);
 }
 
+static void test_sort_groups(void)
+{
+    db_t *db;
+    db_stmt_t *s, *insert;
+    db_config_t config;
+    db_sort_stats_t stats;
+    const db_batch_t *batch;
+    size_t pass;
+    db_config_init(&config);
+    config.batch_rows = 1;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE g(k TEXT,n INT)");
+    insert = prepare(db, "INSERT INTO g VALUES (?,?)");
+    CHECK(db_bind_text(insert, 1, "a\0b", 3) == DB_OK);
+    CHECK(db_bind_integer(insert, 2, 2) == DB_OK);
+    CHECK(db_execute(insert) == DB_OK);
+    CHECK(db_execute(insert) == DB_OK);
+    CHECK(db_bind_integer(insert, 2, 3) == DB_OK);
+    CHECK(db_execute(insert) == DB_OK);
+    db_finalize(insert);
+    execute(db, "INSERT INTO g VALUES (NULL,0),('z',1)");
+    db_set_sort_memory(db, 1);
+    s = prepare(db, "SELECT k,COUNT(DISTINCT n),SUM(DISTINCT n),"
+        "MIN(k),COUNT(10/n) FILTER (WHERE n<>0) FROM g GROUP BY k ORDER BY k");
+    CHECK(strstr(db_explain(s), "SORT GROUP") != NULL);
+    for (pass = 0; pass < 2; pass++) {
+        CHECK(db_execute(s) == DB_OK);
+        CHECK(db_next(s, &batch) == DB_ROW);
+        CHECK(!batch->columns[0].valid[0]);
+        CHECK(batch->columns[4].integers[0] == 0);
+        CHECK(db_next(s, &batch) == DB_ROW);
+        CHECK(batch->columns[0].texts[0].size == 3);
+        CHECK(memcmp(batch->columns[0].texts[0].data, "a\0b", 3) == 0);
+        CHECK(batch->columns[1].integers[0] == 2);
+        CHECK(batch->columns[2].integers[0] == 5);
+        CHECK(batch->columns[3].texts[0].size == 3);
+        CHECK(batch->columns[4].integers[0] == 3);
+        CHECK(db_next(s, &batch) == DB_ROW);
+        CHECK(db_next(s, &batch) == DB_DONE);
+        db_group_sort_stats(s, &stats);
+        CHECK(stats.method == DB_SORT_EXTERNAL && stats.initial_runs == 5);
+        CHECK(stats.input_rows == 5 && stats.merge_passes == 3);
+        db_reset(s);
+        db_group_sort_stats(s, &stats);
+        CHECK(stats.method == DB_SORT_NONE);
+    }
+    db_finalize(s);
+    db_set_sort_memory(db, 0);
+    s = prepare(db, "SELECT k,COUNT(*) FROM g GROUP BY k");
+    CHECK(strstr(db_explain(s), "HASH GROUP") != NULL);
+    db_finalize(s);
+    close_db(db);
+}
+
+static void test_sql_extensions(void)
+{
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db = open_db(NULL);
+    scalar(db, "SELECT CASE WHEN FALSE THEN 1/0 ELSE 6 END", DB_INTEGER, 6);
+    scalar(db, "SELECT CASE 1 WHEN 1 THEN 3 WHEN 1/0 THEN 7 END", DB_INTEGER, 3);
+    scalar(db, "SELECT COALESCE(NULL,9,1/0)", DB_INTEGER, 9);
+    scalar(db, "SELECT (CASE WHEN TRUE THEN 2 ELSE 4 END)*COALESCE(NULL,3)", DB_INTEGER, 6);
+    scalar(db, "SELECT GREATEST(NULL,-1,LEAST(NULL,3,7))", DB_INTEGER, 3);
+    scalar(db, "SELECT MOD(-2147483648,-1)", DB_INTEGER, 0);
+    scalar(db, "SELECT SIGN(-17)%2", DB_INTEGER, -1);
+    scalar(db, "SELECT OCTET_LENGTH(LTRIM(RTRIM('  ab  ')))", DB_INTEGER, 2);
+    scalar(db, "SELECT 'ABC' NOT LIKE 'a%'", DB_BOOLEAN, 1);
+    expect_error(db, "SELECT ABS(-2147483648)", DB_RANGE);
+    expect_error(db, "SELECT MOD(1,0)", DB_RANGE);
+    expect_error(db, "SELECT 1 IN (NULL,'x')", DB_TYPE);
+    expect_error(db, "SELECT 5 BETWEEN 7 AND 'a'", DB_TYPE);
+    expect_error(db, "SELECT CASE WHEN TRUE THEN 1 ELSE 'x' END", DB_TYPE);
+    expect_error(db, "SELECT 'x' LIKE 'x!' ESCAPE '!'", DB_RANGE);
+    expect_error(db, "SELECT 1 IN ()", DB_SYNTAX);
+    expect_error(db, "SELECT COALESCE(1)", DB_SYNTAX);
+    expect_error(db, "CREATE TABLE bad(v TEXT,PRIMARY KEY(v))", DB_CONSTRAINT);
+    expect_error(db, "CREATE TABLE bad(v INT,PRIMARY KEY(x))", DB_NOT_FOUND);
+    expect_error(db, "CREATE TABLE bad(v INT PRIMARY KEY,PRIMARY KEY(v))", DB_CONSTRAINT);
+    execute(db, "CREATE TABLE a(id INT,b BOOLEAN,PRIMARY KEY(id))");
+    CHECK(execute(db, "INSERT INTO a VALUES(1,TRUE),(2,FALSE),(2,NULL) ON CONFLICT DO NOTHING")==2);
+    scalar(db, "SELECT EVERY(b) FROM a", DB_BOOLEAN, 0);
+    scalar(db, "SELECT BOOL_OR(b) FROM a", DB_BOOLEAN, 1);
+    scalar(db, "SELECT BOOL_AND(b) FILTER (WHERE FALSE) FROM a", DB_NULL, 0);
+    expect_error(db, "SELECT EVERY(id) FROM a", DB_TYPE);
+    expect_error(db, "INSERT INTO a VALUES (9,TRUE),(NULL,TRUE) ON CONFLICT DO NOTHING", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO a VALUES (9,TRUE) ON CONFLICT(b) DO NOTHING", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO a DEFAULT VALUES", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO a SELECT id+1,b FROM a", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO a SELECT b,id FROM a WHERE FALSE", DB_TYPE);
+    CHECK(row_count(db,"SELECT * FROM a")==2);
+    s = prepare(db, "INSERT INTO a SELECT id+?,b FROM a ORDER BY id LIMIT ? ON CONFLICT DO NOTHING");
+    CHECK(db_parameter_count(s)==2);
+    CHECK(db_execute(s)==DB_STATE);
+    CHECK(db_bind_integer(s,1,100)==DB_OK && db_bind_integer(s,2,2)==DB_OK);
+    execute(db, "BEGIN");
+    CHECK(db_execute(s)==DB_OK && db_changes(s)==2);
+    CHECK(db_execute(s)==DB_OK && db_changes(s)==0);
+    execute(db, "ROLLBACK");
+    CHECK(row_count(db,"SELECT * FROM a")==2);
+    CHECK(db_clear_bindings(s)==DB_OK && db_execute(s)==DB_STATE);
+    db_finalize(s);
+    s = prepare(db,"SELECT id FROM a ORDER BY id OFFSET ? ROWS FETCH FIRST ? ROWS WITH TIES");
+    CHECK(db_bind_integer(s,1,1)==DB_OK && db_bind_integer(s,2,1)==DB_OK);
+    CHECK(db_execute(s)==DB_OK && db_next(s,&b)==DB_ROW && b->columns[0].integers[0]==2);
+    CHECK(db_next(s,&b)==DB_DONE && db_bind_integer(s,1,-1)==DB_OK && db_execute(s)==DB_RANGE);
+    CHECK(db_bind_null(s,1)==DB_OK && db_execute(s)==DB_TYPE);
+    db_finalize(s);
+    close_db(db);
+}
+
 int main(void)
 {
     test_expressions();
@@ -1405,6 +1523,8 @@ int main(void)
     test_distinct_budget();
     test_spill_lifetimes();
     test_hash_join_budget();
+    test_sort_groups();
+    test_sql_extensions();
     printf("C API checks passed: %lu\n", checks);
     return EXIT_SUCCESS;
 }

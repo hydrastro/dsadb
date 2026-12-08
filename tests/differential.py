@@ -123,6 +123,53 @@ def main(path):
                 i, None if rng.randrange(4) == 0 else rng.randrange(-1000, 1001),
                 rng.choice([None, "", "one", "it's two", "three; -- /*", "a\x00b", "caf\u00e9"]),
                 rng.choice([None, True, False])))
+        # Check membership/range truth tables, conditional evaluation and operand precedence.
+        for value, low, high in itertools.product((None, -1, 0, 2), repeat=3):
+            for op in ("", "NOT "):
+                compare(f"SELECT ? {op}BETWEEN ? AND ?, ? {op}IN (?,?)",
+                        [value, low, high] * 2)
+        compare("SELECT CASE WHEN b THEN ABS(n) WHEN n IS NULL THEN 0 ELSE n%17 END, "
+                "CASE label WHEN 'one' THEN 1 WHEN '' THEN 2 END, COALESCE(n,id,1/0), "
+                "NULLIF(n,id),trim(label) FROM sample ORDER BY id")
+        compare("SELECT CASE WHEN COUNT(*)>1 THEN COALESCE(MAX(n),0) ELSE 9 END "
+                "FROM sample GROUP BY b ORDER BY 1")
+        compare("SELECT CASE WHEN b THEN 1 ELSE 2 END,COUNT(*) FROM sample GROUP BY 1 ORDER BY 1")
+        for value, pattern in itertools.product(("", "ab", "a_b", "a%%", "baab"), repeat=2):
+            for suffix in ("", "%", "_", "!_"):
+                compare("SELECT ? LIKE ? ESCAPE '!'", [value, pattern+suffix])
+
+        # All three candidate access methods, including holes, empty inputs and duplicate keys.
+        for name in ("lhs", "rhs", "third", "empty_rel"):
+            compare(f"CREATE TABLE {name}(id INTEGER PRIMARY KEY, k INTEGER)")
+        compare("INSERT INTO lhs VALUES (1,1),(2,1),(3,NULL),(4,7)")
+        compare("INSERT INTO rhs VALUES (2,1),(3,3),(4,NULL),(5,3),(6,2)")
+        compare("DELETE FROM rhs WHERE id=5")
+        compare("INSERT INTO third VALUES (6,3),(7,NULL),(8,20)")
+        for join in ("RIGHT JOIN", "FULL OUTER JOIN"):
+            for lhs, rhs in (("lhs", "rhs"), ("empty_rel", "rhs"), ("lhs", "empty_rel"),
+                             ("empty_rel", "empty_rel")):
+                for on in ("a.k=b.k", "a.k=b.id", "a.id<b.id AND a.k<>b.k",
+                           "a.k IS NOT DISTINCT FROM b.k", "FALSE"):
+                    compare(f"SELECT a.*,b.* FROM {lhs} a {join} {rhs} b ON {on} ORDER BY 1,3")
+            for tail in ("INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"):
+                for predicate in ("TRUE", "a.id IS NULL", "a.id IS NOT DISTINCT FROM NULL",
+                                  "b.id IS NULL", "c.id IS NULL"):
+                    compare(f"SELECT a.id,b.id,c.id FROM lhs a {join} rhs b ON a.k=b.k "
+                            f"{tail} third c ON COALESCE(b.k,a.k) IS NOT DISTINCT FROM c.k "
+                            f"WHERE {predicate} ORDER BY 1,2,3")
+
+        compare("CREATE TABLE copies(id INTEGER PRIMARY KEY, label TEXT)")
+        compare("CREATE TABLE IF NOT EXISTS copies(ignored TEXT)")
+        compare("INSERT INTO copies(label,id) SELECT trim(label),id FROM sample WHERE id IN (1,2,3)")
+        compare("INSERT INTO copies SELECT id+1,label FROM copies WHERE TRUE ON CONFLICT(id) DO NOTHING")
+        compare("SELECT * FROM copies ORDER BY 1")
+        compare("INSERT INTO copies SELECT id,label FROM sample WHERE TRUE ORDER BY id "
+                "ON CONFLICT DO NOTHING")
+        compare("SELECT * FROM copies ORDER BY 1")
+        compare("CREATE TABLE blanks(n INTEGER,s TEXT)")
+        compare("INSERT INTO blanks DEFAULT VALUES")
+        compare("SELECT * FROM blanks")
+        compare("SELECT id FROM sample ORDER BY id LIMIT ? OFFSET ?", [5, 2])
         # Map VALUES by target name across all orders and nullable omissions.
         next_id = 1000
         for width in range(1, 5):
@@ -290,6 +337,13 @@ def main(path):
         # run sizes and memory-only execution. Compare ordered rows byte-for-byte.
         for budget in (0, 1, 200, 4096):
             lib.db_set_sort_memory(db, budget)
+            compare("SELECT COALESCE(label,'missing'),CASE WHEN COUNT(*)>1 THEN MAX(n) END "
+                    "FROM sample GROUP BY COALESCE(label,'missing') ORDER BY 1")
+            assert query("SELECT OCTET_LENGTH(TRIM(?)), ? LIKE ?, ? NOT LIKE ?",
+                         [" a\x00b ", "a\x00b", "a_b", "ab", "A%"]) == [(3,1,1)]
+            for left, right in ((True, False), (None, True), (False, None)):
+                compare("SELECT CASE WHEN ? THEN ABS(-23) WHEN ? THEN 16 ELSE 5 END + "
+                        "CASE WHEN ? THEN 2 ELSE COALESCE(NULL,3) END", [left,right,left])
             for cols in ("label", "b", "n/17", "b,label", "label,b,n/79"):
                 width = cols.count(",") + 1
                 keys = ",".join(f"{i} DESC NULLS LAST" for i in range(1, width + 1))
@@ -297,6 +351,11 @@ def main(path):
                     compare(f"SELECT DISTINCT {cols} FROM sample ORDER BY {keys}{window}")
                 compare(f"SELECT DISTINCT {cols} FROM sample")
             compare("SELECT DISTINCT COUNT(*), b FROM sample GROUP BY label,b ORDER BY 1 DESC,2")
+            compare("SELECT label,COUNT(DISTINCT n),SUM(DISTINCT n),MIN(label),"
+                    "COUNT(*) FILTER (WHERE b) FROM sample GROUP BY label ORDER BY label")
+            compare("SELECT label,COUNT(DISTINCT n),COUNT(DISTINCT b) FROM sample "
+                    "WHERE id < 0 GROUP BY label ORDER BY label")
+            compare("SELECT ?, COUNT(DISTINCT label), MAX(label) FROM sample GROUP BY 1", ["a\x00b"])
             compare("SELECT a.id,b.id FROM lookup a LEFT JOIN lookup b "
                     "ON a.b IS NOT DISTINCT FROM b.b ORDER BY 1,2")
             for val in (None, 42, "a\x00b", True):

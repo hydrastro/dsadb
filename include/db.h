@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.7.0"
+#define DB_VERSION "0.9.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -107,12 +107,14 @@ db_status_t db_open_snapshot(const db_config_t *config, const char *path, db_t *
 db_status_t db_close(db_t *db);
 const db_error_t *db_last_error(const db_t *db);
 void db_memory_stats(const db_t *db, db_memory_stats_t *out);
-/* Logical ORDER BY and SELECT DISTINCT run size for future prepares. Zero keeps sorts in memory. */
+/* Logical GROUP BY, ORDER BY and SELECT DISTINCT run size for future prepares. Zero keeps sorts in memory. */
 void db_set_sort_memory(db_t *db, size_t bytes);
 /* Copies the directory for future prepares. NULL restores the system default. */
 db_status_t db_set_temp_directory(db_t *db, const char *path);
 /* Counters survive exhaustion, cancellation, and fetch errors until reset/execute. */
 void db_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out);
+/* Separate counters for the GROUP BY input sort (zero for hash/global aggregation). */
+void db_group_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out);
 const char *db_status_name(db_status_t status);
 
 /* Exactly one statement, with an optional trailing semicolon/comments.

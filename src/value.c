@@ -8,7 +8,7 @@ static int accepts(int actual, int wanted)
 db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
 {
     size_t i;
-    size_t top;
+    size_t top, arity, j, child;
     int a;
     int b;
     int result;
@@ -18,7 +18,27 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
     top = 0;
     for (i = 0; i < ds_vec_size(&program->code); i++) {
         ins = (db_instruction_t *)ds_vec_at(&program->code, i);
-        if (ins->op == OP_LITERAL) result = ins->value.type;
+        /* Preserve the postfix program for structural GROUP BY matching.
+         * Rebuild branch links after binding, including after key rewrites. */
+        arity = ins->op >= OP_ABS ? ins->index :
+                ins->op >= OP_ADD ? 2 : ins->op >= OP_NEG ? 1 : 0;
+        if (top < arity) return db_fail(stmt->db, DB_ERROR, 0, "invalid expression program");
+        if (program->links && arity) {
+            child = DB_NONE;
+            for (j = top; j > top - arity; j--) {
+                size_t root;
+                root = stmt->stack[j-1].text.size;
+                program->links[root].sibling = child;
+                child = root;
+            }
+            program->links[i].child = child;
+        }
+        if (ins->op >= OP_ABS) {
+            db_status_t status;
+            top -= arity;
+            status = db_scalar_type(stmt, ins, &stmt->stack[top], &result);
+            if (status != DB_OK) return status;
+        } else if (ins->op == OP_LITERAL) result = ins->value.type;
         else if (ins->op == OP_COLUMN) {
             result = ins->value.type;
         } else if (ins->op == OP_GROUP) {
@@ -30,6 +50,11 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
             result = aggregate->argument == NULL ? DB_INTEGER : aggregate->argument->type;
             if (aggregate->kind == AGG_SUM && !accepts(result, DB_INTEGER))
                 return db_fail(stmt->db, DB_TYPE, ins->offset, "SUM requires INTEGER");
+            if (aggregate->kind == AGG_EVERY || aggregate->kind == AGG_BOOL_OR) {
+                if (!accepts(result, DB_BOOLEAN))
+                    return db_fail(stmt->db, DB_TYPE, ins->offset, "aggregate requires BOOLEAN");
+                result = DB_BOOLEAN;
+            }
             if (aggregate->kind == AGG_SUM || aggregate->kind == AGG_COUNT) result = DB_INTEGER;
         } else if (ins->op == OP_PARAM) {
             parameter = (db_parameter_t *)ds_vec_at(&stmt->parameters, ins->index);
@@ -61,6 +86,7 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                 result = DB_INTEGER;
             }
         }
+        stmt->stack[top].text.size = i;
         stmt->stack[top++].integer = result;
     }
     if (top != 1) return db_fail(stmt->db, DB_ERROR, 0, "invalid expression program");
@@ -106,6 +132,10 @@ static db_status_t arithmetic(db_t *db, db_op_t op, long a, long b,
             *out = signed_magnitude(x * y, negative);
         } else {
             if (y == 0) return db_fail(db, DB_RANGE, offset, "division by zero");
+            if (op == OP_REM) {
+                *out = signed_magnitude(x % y, a < 0);
+                return DB_OK;
+            }
             if (x / y > limit) goto overflow;
             /* Unsigned division fixes rounding toward zero on C89 hosts. */
             *out = signed_magnitude(x / y, negative);
@@ -192,26 +222,79 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
     return DB_OK;
 }
 
+static db_value_t leaf(db_stmt_t *stmt, const db_instruction_t *ins, const db_value_t *row)
+{
+    if (ins->op == OP_COLUMN || ins->op == OP_GROUP) return row[ins->index];
+    if (ins->op == OP_AGG) return stmt->aggregate_values[ins->index];
+    if (ins->op == OP_PARAM)
+        return ((db_parameter_t *)ds_vec_at(&stmt->parameters, ins->index))->value;
+    return ins->value;
+}
+
+/* Only conditional programs need tree traversal. Children share the
+ * prepared scratch stack and recursion is limited by the compiler's
+ * expression depth check. Siblings, including WHEN arms, are iterative. */
+static db_status_t eval_branch(db_stmt_t *s, const db_program_t *p, const db_value_t *row,
+                               size_t pc, size_t base, db_value_t *out)
+{
+    const db_instruction_t *ins;
+    db_value_t value, test, *args;
+    size_t child, arm, n;
+    db_status_t status;
+    int match;
+    ins = (const db_instruction_t *)ds_vec_at((ds_vec_t *)&p->code, pc);
+    if (ins->op < OP_NEG) { *out = leaf(s, ins, row); return DB_OK; }
+    child = p->links[pc].child;
+    if (ins->op == OP_CASE || ins->op == OP_SIMPLE_CASE) {
+        if (ins->op == OP_SIMPLE_CASE) {
+            status = eval_branch(s, p, row, child, base, &test);
+            if (status != DB_OK) return status;
+            child = p->links[child].sibling;
+        }
+        while ((arm = p->links[child].sibling) != DB_NONE) {
+            status = eval_branch(s, p, row, child, base, &value);
+            if (status != DB_OK) return status;
+            match = ins->op == OP_CASE ? value.type == DB_BOOLEAN && value.integer :
+                test.type != DB_NULL && value.type != DB_NULL && !db_compare_values(&test, &value);
+            if (match) return eval_branch(s, p, row, arm, base, out);
+            child = p->links[arm].sibling;
+        }
+        return eval_branch(s, p, row, child, base, out);
+    }
+    n = 0;
+    args = s->stack + base;
+    while (child != DB_NONE) {
+        status = eval_branch(s, p, row, child, base+n, &value);
+        if (status != DB_OK) return status;
+        if (ins->op == OP_COALESCE && value.type != DB_NULL) { *out = value; return DB_OK; }
+        args[n++] = value;
+        child = p->links[child].sibling;
+    }
+    if (ins->op == OP_COALESCE) { db_value_clear(out); return DB_OK; }
+    if (ins->op >= OP_ABS) return db_scalar(s->db, ins, args, out);
+    return db_apply(s->db, ins->op, args, &args[n-1], ins->offset, out);
+}
+
 db_status_t db_eval(db_stmt_t *stmt, const db_program_t *program,
                      const db_value_t *row, db_value_t *out)
 {
     size_t i;
     size_t top;
     db_instruction_t *ins;
-    db_parameter_t *parameter;
     db_value_t a;
     db_value_t b;
     db_value_t result;
     db_status_t status;
+    if (program->links)
+        return eval_branch(stmt, program, row, ds_vec_size(&program->code)-1, 0, out);
     top = 0;
     for (i = 0; i < ds_vec_size(&program->code); i++) {
         ins = (db_instruction_t *)ds_vec_at((ds_vec_t *)&program->code, i);
-        if (ins->op == OP_LITERAL) result = ins->value;
-        else if (ins->op == OP_COLUMN || ins->op == OP_GROUP) result = row[ins->index];
-        else if (ins->op == OP_AGG) result = stmt->aggregate_values[ins->index];
-        else if (ins->op == OP_PARAM) {
-            parameter = (db_parameter_t *)ds_vec_at(&stmt->parameters, ins->index);
-            result = parameter->value;
+        if (ins->op < OP_NEG) result = leaf(stmt, ins, row);
+        else if (ins->op >= OP_ABS) {
+            top -= ins->index;
+            status = db_scalar(stmt->db, ins, &stmt->stack[top], &result);
+            if (status != DB_OK) return status;
         } else {
             b = stmt->stack[--top];
             a = ins->op >= OP_ADD ? stmt->stack[--top] : b;

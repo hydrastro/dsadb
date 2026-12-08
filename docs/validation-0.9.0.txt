@@ -1,0 +1,17 @@
+DSA DB 0.9.0, x86_64 Linux
+DSA revision 89d67ce1417fa0e2f115034e9b329c5fc9841486
+Strict C89 build with warnings as errors passed.
+make test and make test-differential passed.
+C API assertions                 82,738
+SQLite differential comparisons  2,892 (seed 20261207)
+Temporary sort I/O faults           756
+Live write/checkpoint faults        114
+Simulated storage crashes           660
+Live CLI invocations                165 (60 SQLite-checked transactions)
+Original demo read                  Ada, balance 140
+examples/reconcile.sql              2 nuts: quantity differs; 3 washers: missing; 4 unknown: unexpected
+
+The address/undefined-behavior sanitizer build instrumented DSA and dsadb.
+scripts/sanitize.sh completed with ASAN_OPTIONS=detect_leaks=0:halt_on_error=1.
+A separate leak-enabled run encountered the sandbox's ptrace restriction.
+The Nix binary and an aarch64 runner were unavailable for this checkpoint.

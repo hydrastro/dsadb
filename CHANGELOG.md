@@ -1,3 +1,27 @@
+# 0.9.0 — outer joins, conditional SQL and inserts from queries
+
+- RIGHT and FULL OUTER JOIN support hash, integer primary-key and nested-loop
+  plans. Unmatched rows flow through later joins before WHERE.
+- INSERT SELECT, DEFAULT VALUES and ON CONFLICT DO NOTHING use the existing
+  atomic write and recovery path. CREATE TABLE accepts IF NOT EXISTS and a
+  single-column integer PRIMARY KEY table constraint.
+- Add simple and searched CASE, COALESCE, NULLIF, GREATEST and LEAST.
+- Add IN lists, BETWEEN and bytewise LIKE with optional ESCAPE, and their
+  negated forms. Add ABS, SIGN, MOD, %, OCTET_LENGTH and space trimming.
+- Add EVERY/BOOL_AND and BOOL_OR with FILTER and NULL handling.
+- Accept parameters for LIMIT, OFFSET and FETCH, LIMIT ALL, END, and
+  COMMIT TRANSACTION / ROLLBACK TRANSACTION.
+
+# 0.8.0 — spillable GROUP BY input
+
+- Nonzero sort budgets select external sort grouping; zero retains DSA hash grouping.
+- Sort evaluated group keys and FILTER-qualified aggregate arguments, using
+  source ordinals to preserve checked integer SUM order.
+- Reuse DSA Swiss DISTINCT maps across groups instead of retaining every
+  group’s keys simultaneously. A single large DISTINCT set remains resident.
+- Separate group input diagnostics via db_group_sort_stats and --sort-stats.
+- Preserve the C89 API, DSA pin, WAL and snapshot formats.
+
 # 0.7.0 — external DISTINCT, row limiting and compaction
 
 - SELECT DISTINCT shares the external ORDER BY sorter. It removes duplicate

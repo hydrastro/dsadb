@@ -52,17 +52,22 @@ typedef enum db_op {
     OP_LITERAL, OP_COLUMN, OP_PARAM, OP_AGG, OP_GROUP, OP_STAR,
     OP_NEG, OP_POS, OP_NOT, OP_IS_NULL, OP_IS_NOT_NULL,
     OP_IS_TRUE, OP_IS_FALSE, OP_IS_UNKNOWN, OP_IS_NOT_TRUE, OP_IS_NOT_FALSE, OP_IS_NOT_UNKNOWN,
-    OP_ADD, OP_SUB, OP_MUL, OP_DIV,
-    OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE, OP_DISTINCT, OP_NOT_DISTINCT, OP_AND, OP_OR
+    OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_REM,
+    OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE, OP_DISTINCT, OP_NOT_DISTINCT, OP_AND, OP_OR,
+    /* Variable-arity expressions store their operand count in index. */
+    OP_ABS, OP_SIGN, OP_MOD, OP_OCTETS, OP_TRIM, OP_LTRIM, OP_RTRIM,
+    OP_NULLIF, OP_GREATEST, OP_LEAST, OP_COALESCE, OP_CASE, OP_SIMPLE_CASE,
+    OP_IN, OP_BETWEEN, OP_LIKE
 } db_op_t;
 
-typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX } db_aggregate_kind_t;
-typedef enum db_join_kind { JOIN_NONE, JOIN_INNER, JOIN_LEFT, JOIN_CROSS } db_join_kind_t;
+typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_EVERY, AGG_BOOL_OR } db_aggregate_kind_t;
+typedef enum db_join_kind { JOIN_NONE, JOIN_INNER, JOIN_LEFT, JOIN_CROSS, JOIN_RIGHT, JOIN_FULL } db_join_kind_t;
 
 typedef struct db_expr {
     db_op_t op;
     struct db_expr *left;
     struct db_expr *right;
+    struct db_expr *next;          /* Sibling in a variadic operand list. */
     db_value_t value;
     char *name;
     char *qualifier;
@@ -79,10 +84,16 @@ typedef struct db_instruction {
     size_t offset;
 } db_instruction_t;
 
+typedef struct db_operand_links {
+    size_t child, sibling;
+} db_operand_links_t;
+
 typedef struct db_program {
     ds_vec_t code;
     int type;
     int condition;
+    int lazy;
+    db_operand_links_t *links;
 } db_program_t;
 
 typedef struct db_group_key {
@@ -117,6 +128,8 @@ typedef struct db_join {
     size_t hash_column;            /* Right column for a transient equality index. */
     struct db_join_hash *hash;
     size_t position;
+    unsigned char *right_matches;   /* One bit per physical right row slot. */
+    size_t unmatched_position;
     int matched, extended, scan_only, nulls_match;
 } db_join_t;
 
@@ -198,6 +211,8 @@ struct db_stmt {
     db_expr_t *having;
     db_program_t *having_predicate;
     size_t left_width, input_width, join_depth;
+    size_t drain_join, join_floor;
+    int preserves_right;
     db_value_t *joined_row;
     ds_vec_t groups;               /* db_group_key_t, in tuple order. */
     ds_vec_t aggregates;           /* db_aggregate_t */
@@ -208,8 +223,9 @@ struct db_stmt {
     size_t sort_memory;
     char *temp_directory;
     struct db_spill *spill;
-    db_sort_stats_t sort_stats;
+    db_sort_stats_t sort_stats, group_sort_stats;
     int sorted_distinct, with_ties, ties_done;
+    int borrowed_sort;             /* Private grouping runs, under source read guard. */
     db_value_t *tie_row;
     ds_min_max_heap_t best;
     ds_swiss_map_t output_set;
@@ -225,12 +241,15 @@ struct db_stmt {
     size_t nodes;
     size_t limit;
     size_t offset;
+    size_t limit_parameter, offset_parameter; /* One-based, zero means literal. */
     size_t position;
     size_t matched;
     size_t emitted;
     size_t changes;
     size_t point_row;
-    int star;
+    int star, if_not_exists, default_values, skip_conflict;
+    char *conflict_column;
+    db_stmt_t *insert_source;     /* SELECT owns all parameters of INSERT SELECT. */
     int explain_only;
     int read_guard;
     int cancelled;
@@ -271,6 +290,7 @@ void db_memory_init(db_t *db);
 void *db_arena_alloc(db_stmt_t *stmt, size_t size);
 char *db_arena_copy(db_stmt_t *stmt, const char *text, size_t size);
 
+db_status_t db_statement_new(db_t *db, db_stmt_t **out);
 db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size);
 db_status_t db_compile(db_stmt_t *stmt);
 db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound);
@@ -278,6 +298,10 @@ db_status_t db_eval(db_stmt_t *stmt, const db_program_t *program,
                      const db_value_t *row, db_value_t *out);
 db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
                       const db_value_t *b, size_t offset, db_value_t *out);
+db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
+                           const db_value_t *args, int *out);
+db_status_t db_scalar(db_t *db, const db_instruction_t *ins,
+                      const db_value_t *args, db_value_t *out);
 void db_value_clear(db_value_t *value);
 void db_value_release(db_t *db, db_value_t *value);
 db_status_t db_create_table(db_t *db, const char *name, const db_column_t *columns,

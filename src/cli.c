@@ -32,6 +32,11 @@ static void print_sort_stats(const db_stmt_t *s)
 {
     static const char *const methods[] = { "none", "memory", "top-n", "external" };
     db_sort_stats_t stats;
+    db_group_sort_stats(s, &stats);
+    if (stats.method != DB_SORT_NONE)
+        fprintf(stderr, "group_sort=%s input=%lu runs=%lu passes=%lu\n",
+                methods[stats.method], (unsigned long)stats.input_rows,
+                (unsigned long)stats.initial_runs, (unsigned long)stats.merge_passes);
     db_sort_stats(s, &stats);
     if (stats.method == DB_SORT_NONE) return;
     fprintf(stderr, "sort=%s input=%lu runs=%lu passes=%lu duplicates_removed=%lu\n",

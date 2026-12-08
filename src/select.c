@@ -32,8 +32,13 @@ static void drop_join_hash(db_t *db, db_join_t *join)
 void db_drop_join_hashes(db_stmt_t *s)
 {
     size_t i;
-    for (i = 0; i < ds_vec_size(&s->joins); i++)
-        drop_join_hash(s->db, (db_join_t *)ds_vec_at(&s->joins, i));
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        db_join_t *join;
+        join = (db_join_t *)ds_vec_at(&s->joins, i);
+        drop_join_hash(s->db, join);
+        db_free(s->db, join->right_matches);
+        join->right_matches = NULL;
+    }
 }
 
 static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
@@ -65,7 +70,7 @@ static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
     return DB_OK;
 }
 
-static db_value_t *right_candidate(db_join_t *join, const db_value_t *row)
+static db_value_t *right_candidate(db_join_t *join, const db_value_t *row, size_t *slot)
 {
     size_t i, *hit;
     unsigned long key;
@@ -80,6 +85,7 @@ static db_value_t *right_candidate(db_join_t *join, const db_value_t *row)
         }
         i--;
         join->position = join->hash->next[i] ? join->hash->next[i] : DB_NONE;
+        *slot = i;
         return *(db_value_t **)ds_vec_at(&join->table->rows, i);
     }
     if (join->probe != DB_NONE && join->hash_column == DB_NONE) {
@@ -88,12 +94,13 @@ static db_value_t *right_candidate(db_join_t *join, const db_value_t *row)
         key = (unsigned long)row[join->probe].integer;
         hit = (size_t *)ds_rh_map_get(&join->table->index, &key);
         if (!hit) return NULL;
+        *slot = *hit;
         return *(db_value_t **)ds_vec_at(&join->table->rows, *hit);
     }
     while (join->position < ds_vec_size(&join->table->rows)) {
         i = join->position++;
         right = *(db_value_t **)ds_vec_at(&join->table->rows, i);
-        if (right) return right;
+        if (right) { *slot = i; return right; }
     }
     return NULL;
 }
@@ -112,6 +119,34 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
     return DB_DONE;
 }
 
+/* Drain right-preserving stages left to right. Each unmatched row supplies
+ * a complete prefix to the remaining join stages. join_floor prevents
+ * backtracking into the synthetic prefix after its suffix is exhausted. */
+static db_status_t unmatched_right(db_stmt_t *s)
+{
+    size_t slot;
+    db_join_t *j;
+    db_value_t *row;
+    while (s->drain_join < ds_vec_size(&s->joins)) {
+        j = (db_join_t *)ds_vec_at(&s->joins, s->drain_join);
+        if (j->kind == JOIN_RIGHT || j->kind == JOIN_FULL) {
+            while (j->unmatched_position < ds_vec_size(&j->table->rows)) {
+                slot = j->unmatched_position++;
+                if (j->right_matches && (j->right_matches[slot/8] & (1U << (slot%8)))) continue;
+                row = *(db_value_t **)ds_vec_at(&j->table->rows, slot);
+                if (!row) continue;
+                memset(s->joined_row, 0, j->start * sizeof(*row));
+                memcpy(s->joined_row+j->start, row, j->width * sizeof(*row));
+                s->join_floor = s->drain_join+1;
+                s->join_depth = s->join_floor;
+                return DB_ROW;
+            }
+        }
+        s->drain_join++;
+    }
+    return DB_DONE;
+}
+
 /* Resume the deepest join after a yield. A LEFT input can produce exactly
  * one null-extended row after all its right candidates fail ON. WHERE is
  * evaluated separately, after the entire FROM tuple has been constructed. */
@@ -121,12 +156,20 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
     const db_value_t *row;
     db_value_t *dest;
     db_status_t status;
+    size_t slot, count;
+    slot = 0;
     for (;;) {
-        if (!s->join_depth) {
+        if (s->join_depth == s->join_floor) {
             status = left_next(s, &row);
-            if (status != DB_ROW) return status;
-            memcpy(s->joined_row, row, s->left_width * sizeof(*row));
-            s->join_depth = 1;
+            if (status == DB_ROW)
+                memcpy(s->joined_row, row, s->left_width * sizeof(*row));
+            else {
+                if (!s->preserves_right) return status;
+                status = unmatched_right(s);
+                if (status != DB_ROW) return status;
+                if (s->join_floor == ds_vec_size(&s->joins)) { *out = s->joined_row; return DB_ROW; }
+            }
+            s->join_depth++;
         }
         join = (db_join_t *)ds_vec_at(&s->joins, s->join_depth - 1);
         dest = s->joined_row + join->start;
@@ -141,15 +184,23 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
                     db_clear_error(s->db);
                 } else if (status != DB_OK) return status;
             }
-            row = right_candidate(join, s->joined_row);
+            row = right_candidate(join, s->joined_row, &slot);
         }
         if (row) {
             memcpy(dest, row, join->width * sizeof(*row));
             status = predicate(s, join->predicate, s->joined_row);
             if (status == DB_DONE) continue;
             if (status != DB_ROW) return status;
+            if (join->kind == JOIN_RIGHT || join->kind == JOIN_FULL) {
+                if (!join->right_matches) {
+                    count = ds_vec_size(&join->table->rows);
+                    join->right_matches = (unsigned char *)db_calloc(s->db, count/8 + (count%8 != 0), 1);
+                    if (!join->right_matches) return db_alloc_error(s->db);
+                }
+                join->right_matches[slot/8] |= (unsigned char)(1U << (slot%8));
+            }
             join->matched = 1;
-        } else if (join->kind == JOIN_LEFT && !join->matched && !join->extended) {
+        } else if ((join->kind == JOIN_LEFT || join->kind == JOIN_FULL) && !join->matched && !join->extended) {
             memset(dest, 0, join->width * sizeof(*dest));
             join->extended = 1;
         } else {
@@ -299,46 +350,68 @@ static void init_aggregates(db_stmt_t *s, db_value_t *state)
     }
 }
 
+/* NULL input represents a rejected FILTER or a NULL argument. COUNT(*)
+ * uses a non-NULL marker. All input text is borrowed under the read guard. */
+static db_status_t aggregate_input(db_stmt_t *s, db_aggregate_t *agg,
+                                   const db_value_t *row, db_value_t *value)
+{
+    db_status_t status;
+    db_value_clear(value);
+    if (agg->filter) {
+        status = predicate(s, agg->filter, row);
+        if (status == DB_DONE) return DB_OK;
+        if (status != DB_ROW) return status;
+    }
+    if (agg->argument) return db_eval(s, agg->argument, row, value);
+    value->type = DB_INTEGER;
+    value->integer = 1;
+    return DB_OK;
+}
+
+static db_status_t aggregate_step(db_stmt_t *s, db_aggregate_t *agg,
+                                   db_value_t *state, db_value_t value,
+                                   db_value_t *keys)
+{
+    db_value_t sum;
+    db_status_t status;
+    int cmp;
+    if (value.type == DB_NULL) return DB_OK;
+    if (agg->distinct) {
+        keys[ds_vec_size(&s->groups)] = value;
+        status = admit(s, agg->seen, keys);
+        if (status == DB_DONE) return DB_OK;
+        if (status != DB_ROW) return status;
+    }
+    if (agg->kind == AGG_COUNT) {
+        if (state->integer == DB_INTEGER_MAX)
+            return db_fail(s->db, DB_RANGE, 0, "COUNT exceeds INTEGER range");
+        state->integer++;
+    } else if (state->type == DB_NULL) *state = value;
+    else if (agg->kind == AGG_SUM) {
+        status = db_apply(s->db, OP_ADD, state, &value, 0, &sum);
+        if (status != DB_OK) return status;
+        *state = sum;
+    } else {
+        cmp = db_compare_values(&value, state);
+        if (((agg->kind == AGG_MIN || agg->kind == AGG_EVERY) && cmp < 0) ||
+            ((agg->kind == AGG_MAX || agg->kind == AGG_BOOL_OR) && cmp > 0))
+            *state = value;
+    }
+    return DB_OK;
+}
+
 static db_status_t accumulate(db_stmt_t *s, db_value_t *state, const db_value_t *row,
                               db_value_t *keys)
 {
     size_t i;
     db_aggregate_t *agg;
-    db_value_t value, sum;
+    db_value_t value;
     db_status_t status;
-    int cmp;
     for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
-        if (agg->filter) {
-            status = predicate(s, agg->filter, row);
-            if (status == DB_DONE) continue;
-            if (status != DB_ROW) return status;
-        }
-        if (agg->argument) {
-            status = db_eval(s, agg->argument, row, &value);
-            if (status != DB_OK) return status;
-            if (value.type == DB_NULL) continue;
-            if (agg->distinct) {
-                keys[ds_vec_size(&s->groups)] = value;
-                status = admit(s, agg->seen, keys);
-                if (status == DB_DONE) continue;
-                if (status != DB_ROW) return status;
-            }
-        }
-        if (agg->kind == AGG_COUNT) {
-            if (state[i].integer == DB_INTEGER_MAX)
-                return db_fail(s->db, DB_RANGE, 0, "COUNT exceeds INTEGER range");
-            state[i].integer++;
-        } else if (state[i].type == DB_NULL) state[i] = value;
-        else if (agg->kind == AGG_SUM) {
-            status = db_apply(s->db, OP_ADD, &state[i], &value, 0, &sum);
-            if (status != DB_OK) return status;
-            state[i] = sum;
-        } else {
-            cmp = db_compare_values(&value, &state[i]);
-            if ((agg->kind == AGG_MIN && cmp < 0) || (agg->kind == AGG_MAX && cmp > 0))
-                state[i] = value;
-        }
+        status = aggregate_input(s, agg, row, &value);
+        if (status == DB_OK) status = aggregate_step(s, agg, &state[i], value, keys);
+        if (status != DB_OK) return status;
     }
     return DB_OK;
 }
@@ -413,6 +486,104 @@ static db_status_t hash_groups(db_stmt_t *s)
     return status;
 }
 
+/* External grouping sorts evaluated group keys and aggregate inputs.
+ * A source ordinal breaks ties, preserving checked SUM's scan order.
+ * The private sorter borrows text from immutable source rows/parameters,
+ * never from another spill cursor. Its runs cannot outlive this call. */
+static db_status_t sort_groups(db_stmt_t *s)
+{
+    db_stmt_t sort;
+    db_order_t order;
+    db_group_key_t *group;
+    db_aggregate_t *agg;
+    db_value_t *cells, *state, *record;
+    db_value_t keys[DB_MAX_COLUMNS + 1];
+    const db_value_t *row;
+    size_t n, a, i, pos, ordinal;
+    int active;
+    db_status_t status;
+    memset(&sort, 0, sizeof(sort));
+    n = ds_vec_size(&s->groups);
+    a = ds_vec_size(&s->aggregates);
+    sort.db = s->db;
+    sort.sort_memory = s->sort_memory;
+    sort.temp_directory = s->temp_directory;
+    sort.borrowed_sort = 1;
+    sort.result_width = n + a + 1;
+    ds_vec_init(&sort.results, sort.result_width * sizeof(*cells), &s->db->context);
+    ds_vec_init(&sort.order, sizeof(order), &s->db->context);
+    cells = (db_value_t *)db_calloc(s->db, sort.result_width, sizeof(*cells));
+    state = (db_value_t *)db_calloc(s->db, a ? a : 1, sizeof(*state));
+    sort.candidate = cells;
+    status = cells && state ? DB_OK : db_alloc_error(s->db);
+    memset(&order, 0, sizeof(order));
+    order.nulls_first = 1;
+    for (i = 0; status == DB_OK && i <= n; i++) {
+        order.slot = i == n ? n + a : i;
+        if (ds_vec_push(&sort.order, &order) != DS_OK) status = db_alloc_error(s->db);
+    }
+    ordinal = 0;
+    while (status == DB_OK && (status = source_next(s, &row)) == DB_ROW) {
+        status = DB_OK;
+        for (i = 0; i < n && status == DB_OK; i++) {
+            group = (db_group_key_t *)ds_vec_at(&s->groups, i);
+            status = db_eval(s, group->program, row, &cells[i]);
+        }
+        for (i = 0; i < a && status == DB_OK; i++) {
+            agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+            status = aggregate_input(s, agg, row, &cells[n+i]);
+        }
+        if (status != DB_OK) break;
+        if (ordinal > (size_t)LONG_MAX) {
+            status = db_fail(s->db, DB_LIMIT, 0, "group input ordinal exceeds host range");
+            break;
+        }
+        cells[n+a].type = DB_INTEGER;
+        cells[n+a].integer = (long)ordinal++;
+        status = db_sort_append(&sort, cells);
+    }
+    if (status == DB_DONE) {
+        db_drop_join_hashes(s);
+        status = db_sort_finish(&sort);
+    }
+    active = 0;
+    pos = 0;
+    while (status == DB_OK) {
+        if (sort.spill) {
+            status = db_sort_read(&sort);
+            if (status != DB_ROW) break;
+            record = cells;
+        } else {
+            if (pos == ds_vec_size(&sort.results)) { status = DB_DONE; break; }
+            record = (db_value_t *)ds_vec_at(&sort.results, pos++);
+        }
+        status = DB_OK;
+        if (!active || tuple_compare(keys, record, n)) {
+            if (active) status = finish_group(s, keys, state);
+            if (status != DB_OK) break;
+            memcpy(keys, record, n * sizeof(*keys));
+            init_aggregates(s, state);
+            for (i = 0; i < a; i++) {
+                agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+                if (agg->seen) ds_swiss_map_clear(agg->seen);
+            }
+            active = 1;
+        }
+        for (i = 0; i < a && status == DB_OK; i++) {
+            agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+            status = aggregate_step(s, agg, &state[i], record[n+i], keys);
+        }
+    }
+    if (status == DB_DONE) status = active ? finish_group(s, keys, state) : DB_OK;
+    s->group_sort_stats = sort.sort_stats;
+    db_sort_close(&sort);
+    ds_vec_destroy(&sort.results);
+    ds_vec_destroy(&sort.order);
+    db_free(s->db, cells);
+    db_free(s->db, state);
+    return status;
+}
+
 static db_status_t aggregate_query(db_stmt_t *s)
 {
     db_aggregate_t *agg;
@@ -430,7 +601,8 @@ static db_status_t aggregate_query(db_stmt_t *s)
         if (status != DB_OK) break;
     }
     if (status == DB_OK)
-        status = ds_vec_size(&s->groups) ? hash_groups(s) : global_group(s);
+        status = ds_vec_size(&s->groups) ?
+            (s->sort_memory ? sort_groups(s) : hash_groups(s)) : global_group(s);
     for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
         if (agg->seen) {

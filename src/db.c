@@ -151,18 +151,16 @@ void db_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out)
     else memset(out, 0, sizeof(*out));
 }
 
-db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
+void db_group_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out)
+{
+    if (!out) return;
+    if (stmt) *out = stmt->group_sort_stats;
+    else memset(out, 0, sizeof(*out));
+}
+
+db_status_t db_statement_new(db_t *db, db_stmt_t **out)
 {
     db_stmt_t *stmt;
-    size_t size;
-    db_status_t status;
-    if (out != NULL) *out = NULL;
-    if (db == NULL || sql == NULL || out == NULL) return DB_ERROR;
-    db_clear_error(db);
-    if (db_check_usable(db) != DB_OK) return db->error.code;
-    size = 0;
-    while (size <= db->config.max_sql_bytes && sql[size] != '\0') size++;
-    if (size > db->config.max_sql_bytes) return db_fail(db, DB_LIMIT, size, "SQL size limit exceeded");
     stmt = (db_stmt_t *)db_calloc(db, 1, sizeof(*stmt));
     if (stmt == NULL) return db_alloc_error(db);
     stmt->db = db; stmt->limit = DB_NONE; stmt->point_row = DB_NONE;
@@ -182,6 +180,24 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
         stmt->temp_directory = db_arena_copy(stmt, db->temp_directory, strlen(db->temp_directory));
         if (!stmt->temp_directory) { db_finalize(stmt); return db_alloc_error(db); }
     }
+    *out = stmt;
+    return DB_OK;
+}
+
+db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
+{
+    db_stmt_t *stmt;
+    size_t size;
+    db_status_t status;
+    if (out != NULL) *out = NULL;
+    if (db == NULL || sql == NULL || out == NULL) return DB_ERROR;
+    db_clear_error(db);
+    if (db_check_usable(db) != DB_OK) return db->error.code;
+    size = 0;
+    while (size <= db->config.max_sql_bytes && sql[size] != '\0') size++;
+    if (size > db->config.max_sql_bytes) return db_fail(db, DB_LIMIT, size, "SQL size limit exceeded");
+    status = db_statement_new(db, &stmt);
+    if (status != DB_OK) return status;
     status = db_parse(stmt, sql, size);
     if (status == DB_OK) status = db_compile(stmt);
     if (status != DB_OK) { db_finalize(stmt); return status; }
@@ -190,7 +206,10 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
 }
 
 size_t db_parameter_count(const db_stmt_t *stmt)
-{ return stmt != NULL ? ds_vec_size(&stmt->parameters) : 0; }
+{
+    if (stmt && stmt->insert_source) stmt = stmt->insert_source;
+    return stmt ? ds_vec_size(&stmt->parameters) : 0;
+}
 size_t db_column_count(const db_stmt_t *stmt)
 {
     if (stmt == NULL || stmt->kind != ST_SELECT) return 0;
@@ -214,6 +233,7 @@ static db_status_t bind_value(db_stmt_t *stmt, size_t index, const db_value_t *v
     if (stmt == NULL) return DB_ERROR;
     db_clear_error(stmt->db);
     if (stmt->state == ST_RUNNING) return db_fail(stmt->db, DB_BUSY, 0, "reset the cursor before binding");
+    if (stmt->insert_source) stmt = stmt->insert_source;
     if (index == 0 || index > ds_vec_size(&stmt->parameters))
         return db_fail(stmt->db, DB_RANGE, 0, "parameter index out of range");
     copy = *value;
@@ -264,6 +284,7 @@ db_status_t db_clear_bindings(db_stmt_t *stmt)
     db_parameter_t *parameter;
     if (stmt == NULL) return DB_ERROR;
     if (stmt->state == ST_RUNNING) return db_fail(stmt->db, DB_BUSY, 0, "reset the cursor before binding");
+    if (stmt->insert_source) stmt = stmt->insert_source;
     for (i = 0; i < ds_vec_size(&stmt->parameters); i++) {
         parameter = (db_parameter_t *)ds_vec_at(&stmt->parameters, i);
         db_value_release(stmt->db, &parameter->value); parameter->bound = 0;
@@ -303,13 +324,15 @@ static void restart_cursor(db_stmt_t *stmt)
     stmt->state = ST_READY;
     stmt->position = stmt->matched = stmt->emitted = stmt->changes = 0;
     stmt->point_row = DB_NONE; stmt->cancelled = 0;
+    stmt->join_floor = stmt->drain_join = 0;
     stmt->join_depth = stmt->result_position = 0;
     stmt->materialized = stmt->ties_done = 0;
     memset(&stmt->sort_stats, 0, sizeof(stmt->sort_stats));
+    memset(&stmt->group_sort_stats, 0, sizeof(stmt->group_sort_stats));
     for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
         db_join_t *join;
         join = (db_join_t *)ds_vec_at(&stmt->joins, i);
-        join->position = 0;
+        join->position = join->unmatched_position = 0;
         join->matched = join->extended = join->scan_only = 0;
     }
 }
@@ -319,6 +342,7 @@ void db_reset(db_stmt_t *stmt)
     size_t i;
     if (stmt == NULL) return;
     restart_cursor(stmt);
+    if (stmt->insert_source) db_reset(stmt->insert_source);
     if (stmt->vectors != NULL) {
         for (i = 0; i < stmt->batch.column_count; i++) {
             db_free(stmt->db, (void *)stmt->vectors[i].valid);
@@ -344,6 +368,7 @@ void db_finalize(db_stmt_t *stmt)
     db = stmt->db;
     db_reset(stmt);
     db_clear_bindings(stmt);
+    db_finalize(stmt->insert_source);
     for (i = 0; i < ds_vec_size(&stmt->programs); i++) {
         program = *(db_program_t **)ds_vec_at(&stmt->programs, i);
         ds_vec_destroy(&program->code);
@@ -449,10 +474,15 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_change_t *record)
     size_t j;
     size_t position;
     size_t published;
+    const db_batch_t *batch;
+    const db_vector_t *vector;
+    size_t source_row;
     unsigned long key;
     db = stmt->db; table = stmt->table;
     width = ds_vec_size(&table->columns);
-    count = ds_vec_size(&stmt->write_exprs) / stmt->insert_width;
+    count = stmt->default_values ? 1 : ds_vec_size(&stmt->write_exprs) / stmt->insert_width;
+    batch = NULL;
+    source_row = 0;
     targets = (const db_target_t *)ds_vec_data(&stmt->targets);
     ds_vec_init(&pending, sizeof(db_value_t *), &db->context);
     ds_rh_map_config_init(&config);
@@ -462,7 +492,28 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_change_t *record)
     memset(&keys, 0, sizeof(keys));
     status = DB_OK; published = 0;
     if (ds_rh_map_init(&keys, &config, 0) != DS_OK) { status = db_alloc_error(db); goto done; }
-    for (i = 0; i < count; i++) {
+    if (stmt->insert_source) {
+        status = db_execute(stmt->insert_source);
+        if (status != DB_OK) goto done;
+        for (j = 0; j < stmt->insert_width; j++) {
+            slot = targets ? targets[j].column : j;
+            column = (db_column_t *)ds_vec_at(&table->columns, slot);
+            vector = &stmt->insert_source->vectors[j];
+            if (vector->type != DB_NULL && vector->type != column->type) {
+                status = db_fail(db, DB_TYPE, 0, "SELECT type differs from INSERT target");
+                goto done;
+            }
+        }
+    }
+    for (i = 0; ; i++) {
+        if (stmt->insert_source) {
+            if (!batch || source_row == batch->row_count) {
+                status = db_next(stmt->insert_source, &batch);
+                if (status == DB_DONE) { status = DB_OK; break; }
+                if (status != DB_ROW) goto done;
+                source_row = 0;
+            }
+        } else if (i == count) break;
         row = (db_value_t *)db_calloc(db, width, sizeof(*row));
         if (row == NULL) { status = db_alloc_error(db); goto done; }
         if (ds_vec_push(&pending, &row) != DS_OK) {
@@ -470,21 +521,39 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_change_t *record)
         }
         for (j = 0; j < stmt->insert_width; j++) {
             slot = targets == NULL ? j : targets[j].column;
-            program = *(db_program_t **)ds_vec_at(&stmt->programs, i * stmt->insert_width + j);
-            status = db_eval(stmt, program, NULL, &value);
-            if (status != DB_OK) goto done;
+            if (batch) {
+                vector = &batch->columns[j];
+                db_value_clear(&value);
+                if (vector->valid[source_row]) {
+                    value.type = vector->type;
+                    if (value.type == DB_TEXT) value.text = vector->texts[source_row];
+                    else value.integer = vector->integers[source_row];
+                }
+            } else {
+                program = *(db_program_t **)ds_vec_at(&stmt->programs, i * stmt->insert_width + j);
+                status = db_eval(stmt, program, NULL, &value);
+                if (status != DB_OK) goto done;
+            }
             column = (db_column_t *)ds_vec_at(&table->columns, slot);
             status = db_copy_cell(db, column, &value, &row[slot]);
             if (status != DB_OK) goto done;
         }
+        if (batch) source_row++;
         if (table->primary != DB_NONE) {
             key = (unsigned long)row[table->primary].integer;
             if (ds_rh_map_contains(&table->index, &key) || ds_rh_map_contains(&keys, &key)) {
+                if (stmt->skip_conflict) {
+                    ds_vec_pop(&pending, NULL);
+                    db_row_destroy(db, row, width);
+                    continue;
+                }
                 status = db_fail(db, DB_CONSTRAINT, 0, "duplicate primary key"); goto done;
             }
             if (ds_rh_map_insert(&keys, &key, &i) != DS_OK) { status = db_alloc_error(db); goto done; }
         }
     }
+    count = ds_vec_size(&pending);
+    if (!count) goto done;
     if (count > DB_NONE - ds_vec_size(&table->rows)) {
         status = db_fail(db, DB_LIMIT, 0, "row count overflow"); goto done;
     }
@@ -517,6 +586,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_change_t *record)
         ds_vec_init(&pending, sizeof(db_value_t *), &db->context);
     } else ds_vec_clear(&pending);
 done:
+    if (stmt->insert_source) db_reset(stmt->insert_source);
     if (status != DB_OK && published != 0) {
         for (i = 0; i < published; i++) {
             row = *(db_value_t **)ds_vec_at(&pending, i);
@@ -535,6 +605,8 @@ static db_status_t execute_write(db_stmt_t *stmt)
     db_change_t entry, *record;
     db_status_t status;
     db = stmt->db;
+    if (stmt->if_not_exists && ds_swiss_map_contains(&db->catalog, &stmt->table_name))
+        return DB_OK;
     memset(&entry, 0, sizeof(entry));
     entry.kind = stmt->kind;
     entry.table = stmt->table;
@@ -607,6 +679,20 @@ static db_status_t batch_create(db_stmt_t *stmt)
     return DB_OK;
 }
 
+static db_status_t bound_count(db_stmt_t *stmt, size_t index, size_t *out)
+{
+    db_parameter_t *p;
+    if (!index) return DB_OK;
+    p = (db_parameter_t *)ds_vec_at(&stmt->parameters, index-1);
+    if (!p->bound) return db_fail(stmt->db, DB_STATE, 0, "row count parameter is not bound");
+    if (p->value.type != DB_INTEGER)
+        return db_fail(stmt->db, DB_TYPE, 0, "row count requires INTEGER");
+    if (p->value.integer < 0 || (unsigned long)p->value.integer > DB_NONE)
+        return db_fail(stmt->db, DB_RANGE, 0, "row count outside supported range");
+    *out = (size_t)p->value.integer;
+    return DB_OK;
+}
+
 db_status_t db_execute(db_stmt_t *stmt)
 {
     size_t i;
@@ -636,6 +722,11 @@ db_status_t db_execute(db_stmt_t *stmt)
     }
     if (stmt->kind == ST_UPDATE) {
         status = db_check_assignments(stmt);
+        if (status != DB_OK) goto failed;
+    }
+    if (!stmt->explain_only) {
+        status = bound_count(stmt, stmt->limit_parameter, &stmt->limit);
+        if (status == DB_OK) status = bound_count(stmt, stmt->offset_parameter, &stmt->offset);
         if (status != DB_OK) goto failed;
     }
     if (stmt->lookup != NULL && !stmt->explain_only) {

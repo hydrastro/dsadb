@@ -152,6 +152,25 @@ int main(void)
         }
     }
     db_finalize(s);
+    CHECK(db_prepare(db, "SELECT v, COUNT(DISTINCT k) FROM t GROUP BY v ORDER BY v", &s) == DB_OK);
+    memset(visits, 0, sizeof(visits)); target = -1; armed = 1;
+    CHECK(consume(s, &count) == DB_DONE && count == 4);
+    armed = 0;
+    memcpy(totals, visits, sizeof(visits));
+    for (target = 0; target < NOPS; target++) {
+        CHECK(totals[target] > 0);
+        for (n = 1; n <= totals[target]; n++) {
+            memset(visits, 0, sizeof(visits)); fail_at = n; armed = 1;
+            CHECK(consume(s, &count) == DB_IO);
+            armed = 0;
+            CHECK(open_files() == files);
+            sql(db, "UPDATE t SET k=k WHERE k=0");
+            CHECK(consume(s, &count) == DB_DONE && count == 4);
+            CHECK(open_files() == files);
+            trials++;
+        }
+    }
+    db_finalize(s);
     CHECK(mkdtemp(path) != NULL && rmdir(path) == 0);
     CHECK(db_set_temp_directory(db, path) == DB_OK && db_prepare(db, query, &s) == DB_OK);
     CHECK(db_set_temp_directory(db, NULL) == DB_OK);

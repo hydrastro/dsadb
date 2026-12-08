@@ -101,13 +101,17 @@ void db_sort_close(db_stmt_t *s)
     s->spill = NULL;
 }
 
-static int write_row(FILE *f, const db_value_t *row, size_t width)
+static int write_row(db_stmt_t *s, FILE *f, const db_value_t *row, size_t width)
 {
     size_t i;
     for (i = 0; i < width; i++) {
         if (fputc((int)row[i].type, f) == EOF) return 0;
         if (row[i].type == DB_TEXT) {
             if (fwrite(&row[i].text.size, sizeof(size_t), 1, f) != 1) return 0;
+            if (s->borrowed_sort) {
+                if (fwrite(&row[i].text.data, sizeof(row[i].text.data), 1, f) != 1) return 0;
+                continue;
+            }
             if (row[i].text.size &&
                 fwrite(row[i].text.data, 1, row[i].text.size, f) != row[i].text.size) return 0;
         } else if (row[i].type != DB_NULL &&
@@ -133,7 +137,10 @@ static db_status_t read_row(db_stmt_t *s, FILE *f, db_value_t *row, text_block_t
                 return io_error(s);
             row[i].text.size = n;
             row[i].text.data = "";
-            if (n) {
+            if (s->borrowed_sort) {
+                if (fread(&row[i].text.data, sizeof(row[i].text.data), 1, f) != 1)
+                    return io_error(s);
+            } else if (n) {
                 block = (text_block_t *)db_alloc(s->db, sizeof(*block) + n);
                 if (!block) return db_alloc_error(s->db);
                 block->next = *owned;
@@ -182,7 +189,7 @@ static db_status_t flush_run(db_stmt_t *s)
     sort_run(s);
     count = ds_vec_size(&s->results);
     for (i = 0; i < count; i++)
-        if (!write_row(f, (const db_value_t *)ds_vec_at(&s->results, i), s->result_width))
+        if (!write_row(s, f, (const db_value_t *)ds_vec_at(&s->results, i), s->result_width))
             return io_error(s);
     if (fputc(RUN_END, f) == EOF) return io_error(s);
     s->spill->runs++;
@@ -247,7 +254,7 @@ static db_status_t merge_pair(db_stmt_t *s, FILE *out, int has_right, db_value_t
               db_compare_order(row[0], row[1], s);
         pick = cmp > 0;
         equal = s->sorted_distinct && !cmp;
-        if (!write_row(out, row[pick], s->result_width)) { status = io_error(s); break; }
+        if (!write_row(s, out, row[pick], s->result_width)) { status = io_error(s); break; }
         /* The two inputs are individually unique. An equal pair advances both. */
         for (i = 0; i < 2; i++) {
             if (i != pick && !equal) continue;

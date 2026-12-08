@@ -1,52 +1,74 @@
-# Continuing from 0.7.0
+# Continuing from 0.9.0
 
-This release descends from the supplied 0.6.0 checkpoint at e8912c9.
-The engine, public C API and tests compile in strict C89. The flake pins
-hydrastro/dsa at 89d67ce1417fa0e2f115034e9b329c5fc9841486.
+This checkpoint descends from 0.8.0 at c343f9c. The engine and public
+API remain strict C89. The lock file still pins hydrastro/dsa at
+89d67ce1417fa0e2f115034e9b329c5fc9841486.
 
-## Reproduce
+## Reproduce on NixOS
 
-```sh
-nix flake check --no-write-lock-file -L
-nix run . -- --sort-memory 1 --sort-stats < examples/spill.sql
-nix run . -- --database "$PWD/demo.db" -e 'SELECT name,balance FROM accounts WHERE id=1;'
-```
+    nix flake check --no-write-lock-file -L
+    nix run . -- --sort-memory 1 --sort-stats < examples/group-spill.sql
+    nix run . -- < examples/reconcile.sql
+    nix develop -c make test test-differential
 
-The example sends four distinct tuples into row limiting. Three share
-the highest quantity. FETCH FIRST ROW WITH TIES returns those three. With
-one-row runs the diagnostic reports six inputs, six initial runs, three
-merge passes and two duplicates removed.
+## SQL and execution in 0.9.0
 
-## Implementation notes
+RIGHT and FULL joins use a match bitmap and drain the unmatched right rows
+of each stage into the remaining joins. WHERE follows all ON matching.
+Conditional programs build operand links after group-key rewrites and parameter
+binding. The common eager path still evaluates its compact postfix program.
+INSERT SELECT owns a prepared source with the same DSA allocation context
+as its target. It copies results before publishing rows and uses the existing
+INSERT journal, including for self-inserts and conflict skips.
+See the README for SQL semantics and validation-0.9.0.txt for executed checks.
 
-- The compiler binds DISTINCT ordering keys to projected slots. The sorter
-  compares ORDER BY keys followed by the whole tuple, so one pass handles
-  ordering and duplicate elimination. Peer comparisons for WITH TIES use
-  only the explicit order keys.
-- Packed in-memory runs use DSA vector sorting. The four anonymous tapes
-  use a private, process-local format. A distinct type-tag delimiter ends
-  each run. Physical EOF while reading a run is an I/O error. Merge steps
-  discard equal records before the next pass. The database and snapshot
-  formats are independent of this temporary codec.
-- A spilled batch owns the text it returns until the caller advances that
-  cursor. WITH TIES owns a separate copy of the boundary keys. Another
-  cursor's fetch, reset or finalization cannot invalidate either one.
-- The query planner can extract scalar primary-key lookups and join equality
-  keys from AND conditions. It prefers a right primary key over a transient
-  hash join. The executor checks the whole predicate on each candidate.
-- VACUUM writes a replacement live segment through the DSA WAL. Durable
-  sync precedes nonallocating row-slot packing and primary-key repair.
-  Checkpointing then reclaims old physical pages.
+## External grouping from 0.8.0
 
-## Remaining work
+Nonzero sort targets select SORT GROUP instead of HASH GROUP. Group keys
+and aggregate argument values are evaluated once during the input scan.
+FILTER precedes evaluation; rejected arguments are represented by NULL.
+The input sorter uses DSA vectors and the existing four-tape merge
+algorithm. A source ordinal preserves scan order within each group,
+including checked SUM overflow semantics. Only one aggregate state tuple
+and its distinct sets need to be active at a time. Zero selects the
+previous hash grouping operator.
 
-GROUP BY states and aggregate-local DISTINCT sets still use resident hash
-maps. For bounded input grouping, partition or sort the *group key and
-aggregate inputs*, respecting FILTER before argument evaluation. Exercise
-empty groups, NULLs, multiple distinct arguments and group keys containing
-binary text. Group output and temporary input have different text lifetimes.
+Group input text refers to existing immutable row or parameter text held
+by the parent cursor's read guard. The private anonymous grouping tapes
+encode these process-local references, not portable text records. They
+are never reopened, shared, recovered, or used for persisted data. This
+avoids dangling text in output and unbounded copying; it also means these
+tapes must be trusted, and should be redesigned to use validated stable
+record identifiers before introducing page eviction, concurrent writers
+or untrusted temporary storage. The normal output sort still serializes
+text by value. Snapshot and WAL formats remain unchanged.
 
-Base tables and primary-key indexes are resident. On-demand table pages,
-persistent secondary indexes and concurrent snapshots are separate storage
-milestones. The current WAL and snapshot formats can be read by 0.6.0.
-The platform coverage and fault-test results are in [validation.txt](validation.txt).
+The group input run size is a target, not a hard working-memory bound.
+Distinct arguments within a single large group, global distinct
+aggregates and unordered materialized output still consume resident
+memory. Group input counters are separate from output counters.
+
+## Roadmap toward a complete modern embedded relational DBMS
+
+1. Execution memory: fully external aggregate-local DISTINCT, streaming
+   group output, stable spill references and memory accounting for all
+   operators; cancellation during blocking operators.
+2. Storage: DSA page-backed records with buffer-pool pinning and
+   eviction, persistent ordered secondary/composite indexes, free-space
+   management and storage format migration tests.
+3. Transaction isolation: concurrent readers, snapshot isolation/MVCC,
+   transaction visibility, conflict handling, checkpoint horizons and
+   multi-process locking; crash consistency on every transition.
+4. SQL completeness: real and decimal numerics, dates/timestamps,
+   constraints and foreign keys, ALTER/DROP, subqueries and CTEs,
+   set operations, windows and schema evolution.
+5. Optimizer: catalog statistics, selectivity, cost-based join ordering,
+   range and index scans, predicate pushdown, EXPLAIN ANALYZE.
+6. Production hardening: fuzzing, corrupted-page validation, reproducible
+   benchmarks, resource and cancellation controls, backup/restore,
+   NixOS cross-architecture CI and compatibility testing.
+7. Optional server layer: protocol, authentication and authorization,
+   isolated sessions and observability. Keep the embedded engine
+   independently usable.
+
+These are future milestones, not features claimed by this release.
