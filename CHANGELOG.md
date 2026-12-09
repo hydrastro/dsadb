@@ -1,3 +1,10 @@
+# 0.33.0 — wildcard output aliases
+
+- Add RENAME to qualified and unqualified star projections, individually
+  or as a parenthesized list. Match original input names, preserve output
+  positions, and support REPLACE plus RENAME on the same column.
+- Expose the resulting aliases to ORDER BY and prepared result metadata.
+
 # 0.32.0 — indexed tuple predicates and uniqueness-aware queries
 
 - Recognize key components in tuple equality, NULL-safe equality and

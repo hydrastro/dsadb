@@ -1,4 +1,4 @@
-# DSA DB 0.32.0
+# DSA DB 0.33.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
 
@@ -67,6 +67,17 @@ FROM payments
 GROUP BY ALL
 ORDER BY ALL ASC NULLS LAST;
 ```
+
+Use `RENAME` to label wildcard output columns. A replacement and a rename
+can target the same original column in either order. For example:
+
+```sql
+SELECT p.* REPLACE (ROUND(amount, 2) AS amount)
+           RENAME (amount AS total, id AS payment_id)
+FROM payments p ORDER BY total DESC;
+```
+
+For one rename, `SELECT * RENAME id AS payment_id FROM payments` also works.
 
 Wildcard exclusions and replacements also work on qualified stars such as
 `p.*`. Use `EXCEPT (name, ...)` as an alternative spelling for `EXCLUDE`.

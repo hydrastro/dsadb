@@ -238,7 +238,7 @@ typedef struct db_join {
 } db_join_t;
 
 typedef struct db_star_edit {
-    char *name;
+    char *name, *output_name;
     db_expr_t *replacement;
     int matched;
     struct db_star_edit *next;

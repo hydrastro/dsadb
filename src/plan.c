@@ -315,10 +315,10 @@ static db_status_t append_column(db_stmt_t *s, ds_vec_t *out, db_column_t *colum
     memset(&p, 0, sizeof(p));
     for (edit = edits; edit; edit = edit->next) {
         if (strcmp(edit->name, column->name)) continue;
-        if (edit->matched && edit->replacement)
-            return db_fail(s->db, DB_TYPE, 0, "ambiguous wildcard replacement");
+        if (edit->matched && (edit->replacement || edit->output_name))
+            return db_fail(s->db, DB_TYPE, 0, "ambiguous wildcard modifier target");
         edit->matched = 1;
-        if (!edit->replacement) return DB_OK;
+        if (!edit->replacement && !edit->output_name) return DB_OK;
         p.expr = edit->replacement;
         break;
     }
@@ -335,6 +335,7 @@ static db_status_t append_column(db_stmt_t *s, ds_vec_t *out, db_column_t *colum
         p.expr->index = slot;
         p.expr->value.type = column->type;
     }
+    if (edit && edit->output_name) p.name = edit->output_name;
     p.named = 1;
     return ds_vec_push(out, &p) == DS_OK ? DB_OK : db_alloc_error(s->db);
 }

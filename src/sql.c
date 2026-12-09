@@ -1488,11 +1488,14 @@ static void query_tail(parser_t *p)
 static void star_modifiers(parser_t *p, db_projection_t *projection)
 {
     db_star_edit_t *edit, *existing;
-    int replace;
-    while (keyword(p, "exclude") || keyword(p, "except") || keyword(p, "replace")) {
+    int replace, rename, list;
+    while (keyword(p, "exclude") || keyword(p, "except") ||
+           keyword(p, "replace") || keyword(p, "rename")) {
         replace = keyword(p, "replace");
+        rename = keyword(p, "rename");
         advance(p);
-        expect(p, TK_LPAREN);
+        list = !rename || p->token == TK_LPAREN;
+        if (list) expect(p, TK_LPAREN);
         while (p->status == DB_OK) {
             edit = (db_star_edit_t *)db_arena_alloc(p->stmt, sizeof(*edit));
             if (!edit) { p->status = db_alloc_error(p->stmt->db); return; }
@@ -1502,18 +1505,28 @@ static void star_modifiers(parser_t *p, db_projection_t *projection)
             }
             if (p->status != DB_OK) return;
             edit->name = identifier(p);
+            if (rename && p->status == DB_OK) {
+                expect_keyword(p, "as");
+                if (p->status == DB_OK) edit->output_name = identifier(p);
+            }
             if (p->status != DB_OK) return;
             for (existing = projection->star_edits; existing; existing = existing->next)
-                if (!strcmp(existing->name, edit->name)) {
-                    parse_fail(p, DB_TYPE, "duplicate wildcard modifier target");
-                    return;
-                }
-            edit->next = projection->star_edits;
-            projection->star_edits = edit;
-            if (p->token != TK_COMMA) break;
+                if (!strcmp(existing->name, edit->name)) break;
+            if (!existing) {
+                edit->next = projection->star_edits;
+                projection->star_edits = edit;
+            } else if (rename && existing->replacement && !existing->output_name) {
+                existing->output_name = edit->output_name;
+            } else if (replace && existing->output_name && !existing->replacement) {
+                existing->replacement = edit->replacement;
+            } else {
+                parse_fail(p, DB_TYPE, "duplicate wildcard modifier target");
+                return;
+            }
+            if (!list || p->token != TK_COMMA) break;
             advance(p);
         }
-        expect(p, TK_RPAREN);
+        if (list) expect(p, TK_RPAREN);
     }
 }
 
