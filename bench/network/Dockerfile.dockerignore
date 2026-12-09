@@ -1,0 +1,6 @@
+*
+!network/
+!network/client.cnf
+!compare.py
+!parallel.py
+!parallel_report.py

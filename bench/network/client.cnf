@@ -1,0 +1,6 @@
+[client]
+host=maria
+port=3306
+database=bench
+user=bench
+password=localbenchmark
