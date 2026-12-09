@@ -1,3 +1,17 @@
+# 0.32.0 — indexed tuple predicates and uniqueness-aware queries
+
+- Recognize key components in tuple equality, NULL-safe equality and
+  positive tuple membership lists. Probe resident keys or ordered page
+  intervals and retain the full predicate. OR branches can contribute
+  separate indexed candidate lists even when they have additional filters.
+- Use inclusive leading-key bounds for lexicographic row comparisons and
+  row BETWEEN, including SYMMETRIC. Join row equality can use the existing
+  primary-key and composite hash-join paths.
+- Skip redundant DISTINCT work for unique output keys and COUNT, AVG or
+  BIT_XOR of distinct primary keys or row IDs. Recognize tie-free ordering
+  on a unique key and stream ROW_ID ordering with simple trailing keys.
+  Uniqueness deductions apply to single stored inputs and existence joins.
+
 # 0.31.0 — ordered VALUES and composite predicates
 
 - Route ordered VALUES through the existing sort, spill, top-N and FETCH

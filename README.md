@@ -1,6 +1,22 @@
-# DSA DB 0.31.0
+# DSA DB 0.32.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Indexed tuple predicates
+
+For a table with `id BIGINT PRIMARY KEY`, these queries can use the existing
+primary-key index even when the key is the second tuple component:
+
+```sql
+SELECT * FROM orders WHERE (tenant_id, id) IN ((7, 42), (8, 13));
+UPDATE orders SET status = 'paid' WHERE (tenant_id, id) = (7, 42);
+```
+
+The index selects candidates and the full SQL predicate checks the other
+fields. A tuple comparison or BETWEEN starting with ROW_ID or a primary key
+can also narrow a range. Both boundary keys remain candidates so a later
+field can decide the match. Row equality in JOIN ON can supply multiple
+hash-join keys, including NULL-safe keys for IS NOT DISTINCT FROM.
 
 ### Ordered VALUES and composite predicates
 

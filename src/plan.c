@@ -726,15 +726,9 @@ static void plan_page_key(db_stmt_t *s, db_expr_t *expr)
     }
 }
 
-static db_status_t plan_equality(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
+static db_status_t plan_comparison(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
 {
     db_expr_t *column, *key;
-    db_status_t status;
-    if (!expr) return DB_OK;
-    if (expr->op == OP_AND) {
-        status = plan_equality(s, join, expr->left);
-        return status == DB_OK ? plan_equality(s, join, expr->right) : status;
-    }
     if (!join) plan_page_key(s, expr);
     if (expr->op != OP_EQ && expr->op != OP_NOT_DISTINCT) {
         if (!join && s->table) plan_id_range(s, expr);
@@ -759,6 +753,88 @@ static db_status_t plan_equality(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
     if (key->index >= join->start || column->index < join->start) return DB_OK;
     return db_join_add_key(s, join, key->index, column->index - join->start,
                            expr->op == OP_NOT_DISTINCT, DB_NONE, DB_NULL);
+}
+
+
+static db_expr_t *advance_operand(db_expr_t *arg, size_t count)
+{
+    while (count--) arg = arg->next;
+    return arg;
+}
+
+/* Index access narrows the candidate set. The original tuple predicate
+ * still decides equality, NULL handling and lexicographic tie breaks. */
+static db_status_t plan_tuple(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
+{
+    db_expr_t pair, *left, *right, *hi;
+    size_t width, i;
+    db_op_t cmp;
+    db_status_t status;
+    memset(&pair, 0, sizeof(pair));
+    left = expr->left;
+    if (expr->op == OP_ROW_COMPARE) {
+        width = expr->index/2;
+        right = advance_operand(left, width);
+        cmp = (db_op_t)expr->value.u.basic.integer;
+        if (cmp == OP_EQ || cmp == OP_NOT_DISTINCT) {
+            pair.op = cmp;
+            for (i = 0; i < width; i++) {
+                pair.left = left;
+                pair.right = right;
+                status = plan_comparison(s, join, &pair);
+                if (status != DB_OK) return status;
+                left = left->next;
+                right = right->next;
+            }
+            return DB_OK;
+        }
+        if (join || cmp < OP_LT || cmp > OP_GE) return DB_OK;
+        pair.left = left;
+        pair.right = right;
+        pair.op = (cmp == OP_LT || cmp == OP_LE) ? OP_LE : OP_GE;
+        return plan_comparison(s, NULL, &pair);
+    }
+    if (join || !s->table) return DB_OK;
+    width = expr->value.u.row_test.width;
+    right = advance_operand(left, width);
+    hi = advance_operand(right, width);
+    if (expr->op == OP_ROW_BETWEEN_SYMMETRIC) {
+        if (!is_bound_value(right) || !is_bound_value(hi)) return DB_OK;
+        if (left->op == OP_ROW_ID && !left->index && !s->symmetric_range) {
+            s->lower_id = right;
+            s->upper_id = hi;
+            s->lower_open = s->upper_open = 0;
+            s->symmetric_range = 1;
+        } else if (left->op == OP_COLUMN && left->index == s->table->primary &&
+                   !s->info && !s->series && !s->page_key_symmetric) {
+            s->page_key_lower = right;
+            s->page_key_upper = hi;
+            s->page_lo_open = s->page_hi_open = 0;
+            s->page_key_symmetric = 1;
+        }
+        return DB_OK;
+    }
+    pair.left = left;
+    pair.right = right;
+    pair.op = OP_GE;
+    status = plan_comparison(s, NULL, &pair);
+    if (status != DB_OK) return status;
+    pair.right = hi;
+    pair.op = OP_LE;
+    return plan_comparison(s, NULL, &pair);
+}
+
+static db_status_t plan_equality(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
+{
+    db_status_t status;
+    if (!expr) return DB_OK;
+    if (expr->op == OP_AND) {
+        status = plan_equality(s, join, expr->left);
+        return status == DB_OK ? plan_equality(s, join, expr->right) : status;
+    }
+    if (expr->op == OP_ROW_COMPARE || expr->op == OP_ROW_BETWEEN ||
+        expr->op == OP_ROW_BETWEEN_SYMMETRIC) return plan_tuple(s, join, expr);
+    return plan_comparison(s, join, expr);
 }
 
 static db_status_t bind_joins(db_stmt_t *s)
@@ -826,29 +902,74 @@ static const char *join_description(db_join_t *j)
     return plans[j->kind][j->hash_column != DB_NONE ? (j->key_count > 1 ? 3 : 2) : j->probe != DB_NONE ? 1 : 0];
 }
 
-/* A single stored input has unique IDs and its slots already follow ID order. */
-static void plan_id_order(db_stmt_t *s)
+/* Only existence joins guarantee each surviving left row appears once. */
+static int unique_left_rows(db_stmt_t *s)
 {
-    db_order_t *key;
+    size_t i;
+    if (!s->table || s->series || s->info) return 0;
+    for (i = 0; i < ds_vec_size(&s->joins); i++)
+        if (!((db_join_t *)ds_vec_at(&s->joins, i))->hidden) return 0;
+    return 1;
+}
+
+static db_instruction_t *single_instruction(db_program_t *program)
+{
+    if (!program || ds_vec_size(&program->code) != 1) return NULL;
+    return (db_instruction_t *)ds_vec_data(&program->code);
+}
+
+static int unique_key(db_stmt_t *s, db_program_t *program)
+{
+    db_instruction_t *ins;
+    ins = single_instruction(program);
+    return ins && ((ins->op == OP_ROW_ID && ins->index == 0) ||
+                   (ins->op == OP_COLUMN && ins->index == s->table->primary));
+}
+
+static db_program_t *order_program(db_stmt_t *s, db_order_t *key)
+{
     db_projection_t *projection;
-    db_program_t *program;
+    if (key->program) return key->program;
+    projection = (db_projection_t *)ds_vec_at(&s->projections, key->slot);
+    return projection->program;
+}
+
+static void plan_unique_input(db_stmt_t *s)
+{
+    db_aggregate_t *agg;
+    db_projection_t *projection;
+    db_order_t *key;
     db_instruction_t *ins;
     size_t i;
-    if (!s->table || s->grouped || s->distinct ||
-        ds_vec_size(&s->order) != 1) return;
-    for (i = 0; i < ds_vec_size(&s->joins); i++)
-        if (!((db_join_t *)ds_vec_at(&s->joins, i))->hidden) return;
-    key = (db_order_t *)ds_vec_at(&s->order, 0);
-    program = key->program;
-    if (!program) {
-        projection = (db_projection_t *)ds_vec_at(&s->projections, key->slot);
-        program = projection->program;
+    if (!unique_left_rows(s)) return;
+    for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        if (agg->distinct && (agg->kind == AGG_COUNT || agg->kind == AGG_AVG ||
+                             agg->kind == AGG_BIT_XOR) && unique_key(s, agg->argument))
+            agg->distinct = 0;
     }
-    if (!program || ds_vec_size(&program->code) != 1) return;
-    ins = (db_instruction_t *)ds_vec_at(&program->code, 0);
-    if (ins->op != OP_ROW_ID || ins->index != 0) return;
+    if (s->grouped) return;
+    for (i = 0; s->distinct && i < ds_vec_size(&s->projections); i++) {
+        projection = (db_projection_t *)ds_vec_at(&s->projections, i);
+        if (unique_key(s, projection->program)) s->distinct = 0;
+    }
+    for (i = 0; s->with_ties && i < ds_vec_size(&s->order); i++) {
+        key = (db_order_t *)ds_vec_at(&s->order, i);
+        if (unique_key(s, order_program(s, key))) s->with_ties = 0;
+    }
+    if (s->distinct || !ds_vec_size(&s->order)) return;
+    key = (db_order_t *)ds_vec_at(&s->order, 0);
+    ins = single_instruction(order_program(s, key));
+    if (!ins || ins->op != OP_ROW_ID || ins->index != 0) return;
+    /* Hidden expressions can raise errors. Omit only simple trailing keys. */
+    for (i = 1; i < ds_vec_size(&s->order); i++) {
+        db_order_t *tail;
+        tail = (db_order_t *)ds_vec_at(&s->order, i);
+        ins = single_instruction(order_program(s, tail));
+        if (!ins || (ins->op != OP_COLUMN && ins->op != OP_ROW_ID && ins->op != OP_LITERAL))
+            return;
+    }
     s->id_order = key->descending ? -1 : 1;
-    s->with_ties = 0;
     s->result_width = ds_vec_size(&s->projections);
     ds_vec_clear(&s->order);
 }
@@ -965,13 +1086,48 @@ static int membership_list(const db_expr_t *expr)
            (expr->op == OP_ANY_VALUES && expr->value.u.basic.integer == OP_EQ);
 }
 
+/* A positive tuple list on a unique key can probe any indexed component.
+ * Other components remain part of the executable SQL predicate. */
+static int tuple_probe_keys(db_expr_t *expr, size_t pk, int row_id,
+                            db_expr_t **keys, size_t *n)
+{
+    size_t width, col, pos;
+    db_expr_t *arg;
+    width = expr->value.u.row_test.width;
+    arg = expr->left;
+    for (col = 0; col < width && !probe_column(arg, pk, row_id); col++)
+        arg = arg->next;
+    if (col == width) return 0;
+    for (pos = col + width; pos < expr->index; pos += width) {
+        arg = advance_operand(arg, width);
+        if (!is_bound_value(arg)) return 0;
+        if (keys) keys[*n] = arg;
+        (*n)++;
+    }
+    return 1;
+}
+
 static int collect_probe_keys(db_expr_t *expr, size_t pk, int row_id,
-                              db_expr_t **keys, size_t *n)
+                              db_expr_t **keys, size_t *n, int *residual)
 {
     db_expr_t *col, *arg;
     if (expr->op == OP_OR)
-        return collect_probe_keys(expr->left, pk, row_id, keys, n) &&
-               collect_probe_keys(expr->right, pk, row_id, keys, n);
+        return collect_probe_keys(expr->left, pk, row_id, keys, n, residual) &&
+               collect_probe_keys(expr->right, pk, row_id, keys, n, residual);
+    if (expr->op == OP_ROW_ANY && expr->value.u.row_test.comparison == OP_EQ) {
+        *residual = 1;
+        return tuple_probe_keys(expr, pk, row_id, keys, n);
+    }
+    if (expr->op == OP_AND) {
+        size_t count;
+        count = 0;
+        *residual = 1;
+        if (collect_probe_keys(expr->left, pk, row_id, NULL, &count, residual)) {
+            if (!keys) { *n += count; return 1; }
+            return collect_probe_keys(expr->left, pk, row_id, keys, n, residual);
+        }
+        return collect_probe_keys(expr->right, pk, row_id, keys, n, residual);
+    }
     col = expr->left;
     if (expr->op == OP_EQ || expr->op == OP_NOT_DISTINCT) {
         arg = expr->right;
@@ -992,7 +1148,7 @@ static int collect_probe_keys(db_expr_t *expr, size_t pk, int row_id,
 
 static db_status_t plan_membership(db_stmt_t *s, db_expr_t *expr)
 {
-    int row_id;
+    int row_id, residual;
     size_t n, pk;
     db_status_t status;
     if (!expr || s->lookup || s->probe_list || !s->table || s->info || s->series ||
@@ -1001,12 +1157,13 @@ static db_status_t plan_membership(db_stmt_t *s, db_expr_t *expr)
         status = plan_membership(s, expr->left);
         return status == DB_OK ? plan_membership(s, expr->right) : status;
     }
-    if (!membership_list(expr) && expr->op != OP_OR) return DB_OK;
+    if (!membership_list(expr) && expr->op != OP_OR && expr->op != OP_ROW_ANY) return DB_OK;
     pk = s->table->primary;
     for (row_id = 0; row_id <= 1; row_id++) {
         if (!row_id && (pk == DB_NONE || (s->table->disk && !db_disk_keys_ordered(s->table)))) continue;
         n = 0;
-        if (collect_probe_keys(expr, pk, row_id, NULL, &n) && n) break;
+        residual = 0;
+        if (collect_probe_keys(expr, pk, row_id, NULL, &n, &residual) && n) break;
     }
     if (row_id > 1) return DB_OK;
     if (n > DB_NONE/sizeof(size_t) || n > DB_NONE/sizeof(db_expr_t *))
@@ -1015,9 +1172,9 @@ static db_status_t plan_membership(db_stmt_t *s, db_expr_t *expr)
     s->probe_list = (db_expr_t **)db_arena_alloc(s, n*sizeof(db_expr_t *));
     if (!s->probe_slots || !s->probe_list) return db_alloc_error(s->db);
     s->probe_row_id = row_id;
-    s->probe_exact = expr == s->where && !s->table->disk;
+    s->probe_exact = !residual && expr == s->where && !s->table->disk;
     s->probe_keys = 0;
-    collect_probe_keys(expr, pk, row_id, s->probe_list, &s->probe_keys);
+    collect_probe_keys(expr, pk, row_id, s->probe_list, &s->probe_keys, &residual);
     return DB_OK;
 }
 
@@ -1213,7 +1370,7 @@ db_status_t db_compile(db_stmt_t *s)
         status = bind_grouping(s);
         if (status != DB_OK) return status;
     }
-    plan_id_order(s);
+    plan_unique_input(s);
     if (s->result_width)
         ds_vec_init(&s->results, sizeof(db_value_t) * s->result_width, &s->db->context);
     s->sorted_distinct = s->distinct && s->sort_memory != 0;

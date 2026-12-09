@@ -2506,8 +2506,31 @@ static void test_ordered_values_and_tuples(void)
     close_db(db);
 }
 
+static void test_indexed_tuple_predicates(void)
+{
+    db_t *db;
+    db_stmt_t *stmt;
+    const db_batch_t *batch;
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE t(id BIGINT PRIMARY KEY, tenant INTEGER)");
+    execute(db, "INSERT INTO t VALUES(1,7),(2,8),(3,NULL),(4,7)");
+    stmt = prepare(db, "SELECT COUNT(*) FROM t WHERE (tenant,id) IN ((?,1),(7,2),(7,1),(NULL,3))");
+    CHECK(strstr(db_explain(stmt),"MULTI-PROBE")!=NULL);
+    CHECK(db_bind_integer(stmt,1,7)==DB_OK && db_execute(stmt)==DB_OK);
+    CHECK(db_next(stmt,&batch)==DB_ROW && batch->columns[0].integers[0]==1);
+    db_finalize(stmt);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE (tenant,id) IS NOT DISTINCT FROM (NULL,3)", DB_INTEGER, 1);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE (id,tenant) BETWEEN SYMMETRIC (4,6) AND (2,9)", DB_INTEGER, 1);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE (id=1 AND tenant=9) OR (id IN(2,4) AND tenant=7)", DB_INTEGER, 1);
+    scalar(db, "SELECT COUNT(*) FROM t a JOIN t b ON (a.id,a.tenant)=(b.id,b.tenant)", DB_INTEGER, 3);
+    execute(db, "DELETE FROM t WHERE (tenant,id) IN ((7,1),(7,2))");
+    scalar(db, "SELECT COUNT(DISTINCT id) FROM t", DB_INTEGER, 3);
+    close_db(db);
+}
+
 int main(void)
 {
+    test_indexed_tuple_predicates();
     test_ordered_values_and_tuples();
     test_existence_joins();
     test_profile_and_interrupt();
