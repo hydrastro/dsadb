@@ -396,7 +396,11 @@ struct db_stmt {
     size_t matched;
     size_t emitted;
     size_t changes;
+    db_expr_t **probe_list;
+    size_t probe_keys;
+    size_t *probe_slots, probe_count;
     size_t point_row;
+    size_t *point_columns; /* output slots for a single exact primary-key probe */
     int star, if_not_exists, default_values, skip_conflict;
     char *conflict_column;
     db_upsert_set_t *upsert;

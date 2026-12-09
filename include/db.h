@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.22.0"
+#define DB_VERSION "0.23.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -208,6 +208,10 @@ db_status_t db_clear_bindings(db_stmt_t *stmt);
  * views expire on the next next/execute/reset/finalize call. */
 db_status_t db_execute(db_stmt_t *stmt);
 db_status_t db_next(db_stmt_t *stmt, const db_batch_t **out);
+/* Bind an INTEGER key and consume a direct one-column INTEGER PK query.
+ * DB_ROW includes nullable hits (*valid == 0). DB_DONE means no result.
+ * Successful calls leave the cursor exhausted and release its read guard. */
+db_status_t db_lookup_integer(db_stmt_t *stmt, long key, long *value, int *valid);
 size_t db_changes(const db_stmt_t *stmt);
 /* reset also releases a read cursor and clears cancellation, keeping binds. */
 void db_reset(db_stmt_t *stmt);

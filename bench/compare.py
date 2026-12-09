@@ -44,6 +44,7 @@ class DsaDb:
             "db_close": ([pointer], C.c_int),
             "db_prepare": ([pointer, C.c_char_p, C.POINTER(pointer)], C.c_int),
             "db_bind_integer": ([pointer, C.c_size_t, C.c_long], C.c_int),
+            "db_lookup_integer": ([pointer, C.c_long, C.POINTER(C.c_long), C.POINTER(C.c_int)], C.c_int),
             "db_execute": ([pointer], C.c_int),
             "db_next": ([pointer, C.POINTER(C.POINTER(Batch))], C.c_int),
             "db_finalize": ([pointer], None),
@@ -68,6 +69,14 @@ class DsaDb:
             stmt = C.c_void_p()
             self.require(self.lib.db_prepare(self.db, sql.encode(), C.byref(stmt)), sql)
             self.statements[sql] = stmt
+        if sql == WORKLOADS["point"]:
+            value, valid = C.c_long(), C.c_int()
+            status = self.lib.db_lookup_integer(stmt, args[0], C.byref(value), C.byref(valid))
+            if status == 2:
+                return []
+            if status != 1:
+                self.require(status, sql)
+            return [(value.value if valid.value else None,)]
         for position, value in enumerate(args, 1):
             self.require(self.lib.db_bind_integer(stmt, position, value), sql)
         self.require(self.lib.db_execute(stmt), sql)
@@ -98,7 +107,7 @@ def connect(stack, engine, library, db_path=None):
     if engine == "dsadb":
         db = stack.enter_context(closing(DsaDb(library, db_path)))
         digest = hashlib.sha256(Path(library).read_bytes()).hexdigest()
-        return db.execute, "embedded C API via ctypes, prepared", f"sha256:{digest}"
+        return db.execute, "embedded C API via ctypes, prepared; single-call integer point lookup", f"sha256:{digest}"
     if engine == "sqlite":
         conn = stack.enter_context(closing(sqlite3.connect(db_path or ":memory:")))
 
@@ -156,6 +165,7 @@ def load(execute, engine, ids_by_payload):
 
 WORKLOADS = {
     "point": "SELECT payload FROM dsadb_bench_items WHERE id = ?",
+    "point_miss": "SELECT payload FROM dsadb_bench_items WHERE id = ?",
     "scan": "SELECT SUM(payload) FROM dsadb_bench_items",
     "topn": "SELECT id FROM dsadb_bench_items ORDER BY payload LIMIT ? OFFSET ?",
 }
@@ -163,6 +173,8 @@ WORKLOADS = {
 
 def workload(kind, ids_by_payload, payload_by_id, rng):
     rows = len(ids_by_payload)
+    if kind == "point_miss":
+        return (rows + rng.randrange(rows),), []
     if kind == "point":
         key = rng.randrange(rows)
         return (key,), [(payload_by_id[key],)]

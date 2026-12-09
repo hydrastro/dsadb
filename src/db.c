@@ -843,7 +843,7 @@ static db_status_t batch_create(db_stmt_t *stmt)
     db_vector_t *vector;
     db_projection_t *projection;
     db_type_t type;
-    count = db_column_count(stmt); capacity = stmt->db->config.batch_rows;
+    count = db_column_count(stmt); capacity = stmt->point_columns ? 1 : stmt->db->config.batch_rows;
     stmt->batch.column_count = count;
     if (stmt->vectors == NULL)
         stmt->vectors = (db_vector_t *)db_calloc(stmt->db, count, sizeof(*stmt->vectors));
@@ -905,6 +905,35 @@ static db_value_t bound_value(db_stmt_t *s, const db_expr_t *expr)
     if (expr->op == OP_PARAM)
         return ((db_parameter_t *)ds_vec_at(&s->parameters, expr->index))->value;
     return expr->value;
+}
+
+static int compare_slots(const void *lhs,const void *rhs)
+{
+    size_t a=*(const size_t *)lhs, b=*(const size_t *)rhs;
+    return (a>b)-(a<b);
+}
+
+static void probe_membership(db_stmt_t *s)
+{
+    db_expr_t *arg;
+    db_value_t v;
+    db_key_t key;
+    size_t *slot,i,unique;
+    s->probe_count=0;
+    for (i=0;i<s->probe_keys;i++) {
+        arg=s->probe_list[i];
+        v=bound_value(s,arg);
+        if (!db_primary_key(&v,&key)) continue;
+        slot=(size_t *)ds_rh_map_get(&s->table->index,&key);
+        if (slot) s->probe_slots[s->probe_count++]=*slot;
+    }
+    if (s->probe_count<2) return;
+    qsort(s->probe_slots,s->probe_count,sizeof(size_t),compare_slots);
+    unique=1;
+    for (i=1;i<s->probe_count;i++)
+        if (s->probe_slots[i]!=s->probe_slots[unique-1])
+            s->probe_slots[unique++]=s->probe_slots[i];
+    s->probe_count=unique;
 }
 
 /* Return the first slot >= bound, or > bound when after_equal is set.
@@ -1026,6 +1055,7 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     if (stmt->kind == ST_SELECT && !stmt->explain_only &&
         (stmt->limit_parameter || stmt->offset_parameter))
         db_plan_select_window(stmt);
+    if (stmt->probe_list && !stmt->explain_only) probe_membership(stmt);
     if (stmt->table && stmt->table->disk && !stmt->explain_only) {
         const db_expr_t *lower, *upper;
         lower = stmt->lookup ? stmt->lookup : stmt->lower_id;
@@ -1104,6 +1134,19 @@ static db_status_t fetch_values(db_stmt_t *s)
     return s->batch.row_count ? DB_ROW : DB_DONE;
 }
 
+static db_status_t fetch_point(db_stmt_t *s)
+{
+    const db_value_t *row;
+    size_t i;
+    if (s->position || s->point_row==DB_NONE || s->offset || !s->limit) return DB_DONE;
+    row=db_slot(s->table,s->point_row)->row;
+    for (i=0;i<s->batch.column_count;i++)
+        db_store_vector_value(&s->vectors[i],0,&row[s->point_columns[i]]);
+    s->position=1;
+    s->batch.row_count=1;
+    return DB_ROW;
+}
+
 db_status_t db_next(db_stmt_t *stmt, const db_batch_t **out)
 {
     db_status_t status;
@@ -1128,7 +1171,8 @@ db_status_t db_next(db_stmt_t *stmt, const db_batch_t **out)
         }
         release_guard(stmt); stmt->state = ST_DONE; return DB_DONE;
     }
-    status = stmt->values_query ? fetch_values(stmt) : db_fetch_select(stmt);
+    if (stmt->point_columns) status=fetch_point(stmt);
+    else status = stmt->values_query ? fetch_values(stmt) : db_fetch_select(stmt);
     if (status == DB_DONE) {
         release_guard(stmt); stmt->state = ST_DONE;
         return DB_DONE;
@@ -1140,4 +1184,31 @@ failed:
     release_guard(stmt); stmt->state = ST_FAILED;
     stmt->batch.row_count = 0;
     return status;
+}
+
+db_status_t db_lookup_integer(db_stmt_t *s, long key, long *value, int *valid)
+{
+    const db_batch_t *batch;
+    db_projection_t *projection;
+    db_status_t rc;
+    if (!s || !value || !valid) return DB_ERROR;
+    *valid=0;
+    *value=0;
+    if (!s->point_columns || db_column_count(s)!=1 || db_parameter_count(s)!=1 ||
+        s->lookup->op!=OP_PARAM)
+        return db_fail(s->db,DB_TYPE,0,"expected a parameterized single-column primary-key lookup");
+    projection=(db_projection_t *)ds_vec_data(&s->projections);
+    if (projection->program->type!=DB_INTEGER)
+        return db_fail(s->db,DB_TYPE,0,"lookup result must be INTEGER");
+    rc=db_bind_integer(s,1,key);
+    if (rc!=DB_OK) return rc;
+    rc=db_execute(s);
+    if (rc!=DB_OK) return rc;
+    rc=db_next(s,&batch);
+    if (rc!=DB_ROW) return rc;
+    *valid=batch->columns[0].valid[0]!=0;
+    if (*valid) *value=batch->columns[0].integers[0];
+    release_guard(s);
+    s->state=ST_DONE;
+    return DB_ROW;
 }

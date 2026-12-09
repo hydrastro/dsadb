@@ -1,3 +1,16 @@
+# 0.23.0 — indexed point and membership reads
+
+- Directly project stored columns for exact, single-table, in-memory primary-key
+  equality lookups. Allocate one output slot per projected column on this path.
+- Add db_lookup_integer for one-call nullable scalar reads with an INTEGER key
+  binding. The DSADB Python point adapter uses it for hit and miss queries.
+- Resolve positive IN lists and OR chains of primary-key equalities or IN lists
+  through the DSA Robin Hood index. Accept literals and bound parameters,
+  deduplicate physical slots, and honor ROW_ID scan direction. EXPLAIN shows
+  PRIMARY KEY MULTI-PROBE. Paged files keep their existing scan paths.
+- Add point misses to the native and adapter benchmarks; report block-timed
+  native throughput for hits and misses separately from per-query percentiles.
+
 # 0.22.0 — page-backed single-table SQL
 
 Read live directories and snapshots with two pager frames per cursor, sparse ROW_ID bookmarks and a committed edit overlay. The CLI exposes page-scan counters.

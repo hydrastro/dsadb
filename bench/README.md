@@ -106,3 +106,22 @@ the older sampling scheme.
 `bench/reference/` holds the historical sample data and plots. The native
 comparison was collected on a shared Linux x86_64 host with SQLite 3.53.1.
 New runs go under the ignored results directory.
+
+
+## Measuring indexed hits and misses
+
+The native and adapter workloads report successful lookups as `point` and
+absent keys as `point_miss`. The native runner also writes separate files in
+`native/blocks/`. For each distribution it measures 100 blocks of 512
+prepared lookups after one warm-up block. Each block uses one pair of clock
+reads. Correctness verification runs after timing. The median block average
+and overall throughput are distinct from the per-query latency percentiles.
+
+```sh
+DSADB_POINT_ROWS=100000 nix run .#benchmark
+```
+
+The block dataset defaults to 10,000 rows and accepts 1 through 1,000,000.
+The native harness uses the ordinary bind/execute/fetch interfaces on both
+engines. The Python DSADB point adapter now uses one foreign-function call,
+so record the adapter version when comparing with earlier releases.

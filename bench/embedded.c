@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 #define ROWS 10000
@@ -105,10 +106,10 @@ static int compare(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-static const char *names[] = {"point", "scan", "topn", "count"};
+static const char *names[] = {"point", "scan", "topn", "count", "point_miss"};
 static const char *queries[] = {
     "SELECT v FROM t WHERE id=?", "SELECT SUM(v) FROM t",
-    "SELECT id FROM t ORDER BY v LIMIT 10", "SELECT COUNT(*) FROM t"
+    "SELECT id FROM t ORDER BY v LIMIT 10", "SELECT COUNT(*) FROM t", "SELECT v FROM t WHERE id=?"
 };
 
 static void measure(int kind, const int top[TOP])
@@ -120,7 +121,7 @@ static void measure(int kind, const int top[TOP])
     result_t result;
     statement *s;
     s = prepare(queries[kind]);
-    n = kind == 0 || kind == 3 ? 2000 : 1000;
+    n = kind == 0 || kind == 3 || kind == 4 ? 2000 : 1000;
     for (r = 0; r < 3; r++) {
         checksum = 0;
         total = 0;
@@ -128,10 +129,10 @@ static void measure(int kind, const int top[TOP])
             key = ((i + 10) * 7919) % ROWS;
             result.count = 0;
             start = now();
-            if (kind == 0) bind(s, 1, key);
+            if (kind == 0 || kind == 4) bind(s, 1, kind == 4 ? key + ROWS : key);
             run(s, &result);
             elapsed = now() - start;
-            if (result.count != (kind == 2 ? TOP : 1)) fail("wrong result count");
+            if (result.count != (kind == 2 ? TOP : kind == 4 ? 0 : 1)) fail("wrong result count");
             for (j = 0; j < result.count; j++) {
                 if (kind == 0) expected = (7919L * key) % ROWS;
                 else if (kind == 1) expected = (long)ROWS * (ROWS-1) / 2;
@@ -153,25 +154,75 @@ static void measure(int kind, const int top[TOP])
     finish(s);
 }
 
-int main(void)
+/* One clock interval per block. Verify each stored answer after stopping
+ * the clock. Report the distribution of block averages separately. */
+static void point_blocks(int rows, int miss)
 {
-    int i, value, top[TOP];
+    enum { BLOCK=512, BLOCKS=100 };
+    result_t results[BLOCK];
+    int keys[BLOCK],i,b;
+    unsigned long rng=17;
+    double start,times[BLOCKS],total=0;
+    statement *s=prepare(queries[0]);
+    for (b=-1;b<BLOCKS;b++) {
+        for (i=0;i<BLOCK;i++) {
+            rng=(1664525UL*rng+1013904223UL)&0xffffffffUL;
+            keys[i]=(int)(rng%(unsigned long)rows)+(miss ? rows : 0);
+            results[i].count=0;
+        }
+        start=now();
+        for (i=0;i<BLOCK;i++) {
+            bind(s,1,keys[i]);
+            run(s,results+i);
+        }
+        start=now()-start;
+        if (b>=0) { times[b]=start*1e6/BLOCK; total+=start; }
+        for (i=0;i<BLOCK;i++)
+            if (results[i].count!=(miss ? 0 : 1) ||
+                (!miss && results[i].values[0]!=(long)((7919UL*(unsigned long)keys[i])%(unsigned long)rows)))
+                fail("wrong result in point block");
+    }
+    finish(s);
+    qsort(times,BLOCKS,sizeof(*times),compare);
+    printf("{\"engine\":\"%s\",\"version\":\"%s\",\"workload\":\"%s\","
+           "\"rows\":%d,\"block_size\":%d,\"blocks\":%d,\"median_block_us_per_op\":%.5f,"
+           "\"ops_per_second\":%.3f}\n",ENGINE,VERSION,miss?"point_miss":"point",
+           rows,BLOCK,BLOCKS,times[(BLOCKS-1)/2],BLOCK*BLOCKS/total);
+}
+
+int main(int argc, char **argv)
+{
+    int i, value, top[TOP], rows=ROWS;
+    long requested;
+    char *end;
     statement *s;
+#ifndef USE_SQLITE
+    db_config_t config;
+#endif
+    if (argc!=1) {
+        if (argc!=3 || strcmp(argv[1],"--point-blocks")) fail("usage: benchmark [--point-blocks rows]");
+        requested=strtol(argv[2],&end,10);
+        if (*end || requested<1 || requested>1000000) fail("rows must be 1 through 1000000");
+        rows=(int)requested;
+    }
 #ifdef USE_SQLITE
     ok(sqlite3_open(":memory:", &db));
 #else
-    ok(db_open(NULL, &db));
+    db_config_init(&config);
+    if (argc>1) config.memory_limit+=(size_t)rows*512;
+    ok(db_open(&config, &db));
 #endif
     s = prepare("CREATE TABLE t(id INTEGER PRIMARY KEY,v INTEGER)");
     run(s, NULL); finish(s);
     s = prepare("INSERT INTO t VALUES(?,?)");
-    for (i = 0; i < ROWS; i++) {
-        value = (7919*i) % ROWS;
+    for (i = 0; i < rows; i++) {
+        value = (int)((7919UL*(unsigned long)i) % (unsigned long)rows);
         if (value < TOP) top[value] = i;
         bind(s, 1, i); bind(s, 2, value); run(s, NULL);
     }
     finish(s);
-    for (i = 0; i < 4; i++) measure(i, top);
+    if (argc>1) { point_blocks(rows,0); point_blocks(rows,1); }
+    else for (i = 0; i < 5; i++) measure(i, top);
 #ifdef USE_SQLITE
     ok(sqlite3_close(db));
 #else

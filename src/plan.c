@@ -700,7 +700,7 @@ static db_status_t describe_plan(db_stmt_t *s)
     int adaptive_top_n;
     access = s->insert_source ? "INSERT SELECT" : s->kind == ST_INSERT ? "INSERT VALUES" :
              s->info ? "SCAN INFORMATION_SCHEMA" : s->table && s->table->disk ? "PAGE SCAN" : s->series ? "GENERATE SERIES" : s->lookup_row_id ? "SEARCH USING ROW ID" :
-             s->lookup ? "SEARCH USING INTEGER PRIMARY KEY" :
+             s->probe_list ? "PRIMARY KEY MULTI-PROBE" : s->lookup ? "SEARCH USING INTEGER PRIMARY KEY" :
              (s->lower_id || s->upper_id) ? "RANGE USING ROW ID" : s->table ? "SCAN TABLE" : "CONSTANT ROW";
     if (s->table && s->table->disk && (s->lookup || s->lower_id || s->upper_id))
         access = "PAGE RANGE USING ROW ID";
@@ -762,6 +762,68 @@ db_status_t db_values_types(db_stmt_t *s)
         if (!db_unify_types(&cols[i%width].values_type,programs[i]->type))
             return db_fail(s->db,DB_TYPE,0,"incompatible VALUES column types");
     }
+    return DB_OK;
+}
+
+/* A positive membership test on a non-null primary key can only pass
+ * for slots found by exact probes. Keep all other predicates on the VM. */
+static int collect_probe_keys(db_expr_t *expr, size_t pk, db_expr_t **keys, size_t *n)
+{
+    db_expr_t *col,*arg;
+    if (expr->op==OP_OR)
+        return collect_probe_keys(expr->left,pk,keys,n) &&
+               collect_probe_keys(expr->right,pk,keys,n);
+    col=expr->left;
+    if (expr->op==OP_EQ || expr->op==OP_NOT_DISTINCT) {
+        arg=expr->right;
+        if (is_bound_value(col)) { col=expr->right; arg=expr->left; }
+        if (col->op!=OP_COLUMN || col->index!=pk || !is_bound_value(arg)) return 0;
+        if (keys) keys[*n]=arg;
+        (*n)++;
+        return 1;
+    }
+    if (expr->op!=OP_IN || col->op!=OP_COLUMN || col->index!=pk) return 0;
+    for (arg=col->next;arg;arg=arg->next) {
+        if (!is_bound_value(arg)) return 0;
+        if (keys) keys[*n]=arg;
+        (*n)++;
+    }
+    return 1;
+}
+
+static db_status_t plan_membership(db_stmt_t *s)
+{
+    size_t n;
+    if (s->kind!=ST_SELECT || !s->table || s->table->disk || s->info || s->series ||
+        ds_vec_size(&s->joins) || !s->where ||
+        (s->where->op!=OP_IN && s->where->op!=OP_OR)) return DB_OK;
+    n=0;
+    if (!collect_probe_keys(s->where,s->table->primary,NULL,&n) || !n) return DB_OK;
+    if (n>DB_NONE/sizeof(size_t) || n>DB_NONE/sizeof(db_expr_t *))
+        return db_fail(s->db,DB_LIMIT,0,"too many primary-key probes");
+    s->probe_slots=(size_t *)db_arena_alloc(s,n*sizeof(size_t));
+    s->probe_list=(db_expr_t **)db_arena_alloc(s,n*sizeof(db_expr_t *));
+    if (!s->probe_slots || !s->probe_list) return db_alloc_error(s->db);
+    s->probe_keys=0;
+    collect_probe_keys(s->where,s->table->primary,s->probe_list,&s->probe_keys);
+    return DB_OK;
+}
+
+static db_status_t plan_point_projection(db_stmt_t *s)
+{
+    size_t i,n;
+    db_projection_t *projections;
+    if (s->kind != ST_SELECT || !s->lookup || s->lookup_row_id || s->info || s->series ||
+        s->explain_only || s->grouped || s->distinct || ds_vec_size(&s->joins) ||
+        ds_vec_size(&s->order) || (s->where->op != OP_EQ && s->where->op != OP_NOT_DISTINCT))
+        return DB_OK;
+    projections=(db_projection_t *)ds_vec_data(&s->projections);
+    n=ds_vec_size(&s->projections);
+    for (i=0;i<n;i++)
+        if (projections[i].expr->op != OP_COLUMN) return DB_OK;
+    s->point_columns=(size_t *)db_arena_alloc(s,n*sizeof(size_t));
+    if (!s->point_columns) return db_alloc_error(s->db);
+    for (i=0;i<n;i++) s->point_columns[i]=projections[i].expr->index;
     return DB_OK;
 }
 
@@ -896,6 +958,10 @@ db_status_t db_compile(db_stmt_t *s)
     /* Pruning a left row could make its matching right row appear unmatched,
      * which matters for null-safe WHERE conditions on the extended prefix. */
     if (!s->preserves_right) plan_equality(s, NULL, s->where);
+    status=plan_membership(s);
+    if (status!=DB_OK) return status;
+    status=plan_point_projection(s);
+    if (status!=DB_OK) return status;
     if (s->table && s->table->disk && !s->sort_memory && (s->grouped || s->distinct)) {
         s->hash_view = (db_value_t *)db_arena_alloc(s, s->left_width * sizeof(db_value_t));
         if (!s->hash_view) return db_alloc_error(s->db);

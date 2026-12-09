@@ -2295,8 +2295,40 @@ static void test_schema_allocation_failures(void)
     }
 }
 
+static void test_indexed_point_reads(void)
+{
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *batch;
+    long v;
+    int valid;
+    db=open_db(NULL);
+    execute(db,"CREATE TABLE r(id BIGINT PRIMARY KEY,v INTEGER)");
+    execute(db,"INSERT INTO r VALUES(9,NULL),(-1,4),(3,7)");
+    s=prepare(db,"SELECT v FROM r WHERE id=?");
+    CHECK(db_lookup_integer(s,9,&v,&valid)==DB_ROW && !valid);
+    CHECK(db_lookup_integer(s,10,&v,&valid)==DB_DONE && !valid);
+    CHECK(db_lookup_integer(s,-1,&v,&valid)==DB_ROW && valid && v==4);
+    execute(db,"UPDATE r SET v=6 WHERE id=-1");
+    CHECK(db_lookup_integer(s,-1,&v,&valid)==DB_ROW && valid && v==6);
+    execute(db,"DELETE FROM r WHERE id=-1");
+    CHECK(db_lookup_integer(s,-1,&v,&valid)==DB_DONE);
+    db_finalize(s);
+    s=prepare(db,"SELECT id FROM r WHERE id IN (3,?,3,NULL,2.5) OR 9=id ORDER BY ROW_ID() DESC");
+    CHECK(strstr(db_explain(s),"MULTI-PROBE")!=NULL);
+    CHECK(db_bind_integer(s,1,3)==DB_OK);
+    CHECK(db_execute(s)==DB_OK);
+    CHECK(db_next(s,&batch)==DB_ROW && batch->row_count==2);
+    CHECK(!strcmp(batch->columns[0].texts[0].data,"3"));
+    CHECK(!strcmp(batch->columns[0].texts[1].data,"9"));
+    CHECK(db_next(s,&batch)==DB_DONE);
+    db_finalize(s);
+    close_db(db);
+}
+
 int main(void)
 {
+    test_indexed_point_reads();
     test_schema_lifetimes();
     test_schema_allocation_failures();
     test_snapshot_scan_and_identity();

@@ -161,13 +161,15 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
     }
     first = 0;
     total = s->table ? ds_vec_size(&s->table->rows) : 1;
-    if (s->lookup) total = s->point_row == DB_NONE ? 0 : 1;
+    if (s->probe_list) total=s->probe_count;
+    else if (s->lookup) total = s->point_row == DB_NONE ? 0 : 1;
     else if (s->lower_id || s->upper_id) {
         first = s->scan_first;
         total = s->scan_end - first;
     }
     while (s->position < total) {
-        if (s->lookup) i = s->point_row;
+        if (s->probe_list) i=s->probe_slots[s->id_order<0 ? total-1-s->position : s->position];
+        else if (s->lookup) i = s->point_row;
         else if (s->id_order < 0) i = first + (total - 1 - s->position);
         else i = first + s->position;
         s->position++;
@@ -321,6 +323,7 @@ static db_status_t source_next(db_stmt_t *s, const db_value_t **out)
         if (s->group_cursor || (s->table && s->table->disk && !s->hash_view)) db_rewind_text(s);
         status = s->joined_row ? joined_next(s, out) : left_next(s, out);
         if (status != DB_ROW) return status;
+        if (s->probe_list) return DB_ROW;
         status = predicate(s, s->predicate, *out);
     } while (status == DB_DONE);
     if (status == DB_ROW && s->hash_view) {
