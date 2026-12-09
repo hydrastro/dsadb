@@ -278,8 +278,12 @@ static void read_bytes(snapshot_stream_t *s, void *target, size_t size)
         if (s->status != DB_OK) return;
         n = s->used - s->position;
         if (n > size) n = size;
-        memcpy(p, s->page + HEADER_BYTES + s->position, n);
-        s->position += n; p += n; size -= n;
+        if (p) {
+            memcpy(p, s->page + HEADER_BYTES + s->position, n);
+            p += n;
+        }
+        s->position += n;
+        size -= n;
     }
 }
 
@@ -411,17 +415,53 @@ static void read_cell(snapshot_stream_t *s, const db_column_t *col, db_value_t *
     }
 }
 
-static db_value_t *read_values(snapshot_stream_t *s, db_table_t *table)
+/* Paged open already validated every cell. Walk counted fields without
+ * allocating or converting unreferenced values during SQL execution. */
+static void skip_cell(snapshot_stream_t *s, const db_column_t *col)
+{
+    size_t size;
+    unsigned long bytes;
+    int present;
+    present = read_byte(s);
+    if (!present) return;
+    if (present != 1) { corrupt(s); return; }
+    switch (col->type) {
+    case DB_TEXT:
+        bytes = read_u32(s);
+        if (bytes > (size_t)-1) { corrupt(s); return; }
+        size = (size_t)bytes;
+        break;
+    case DB_INTEGER: size = col->smallint ? 2 : 4; break;
+    case DB_BOOLEAN: size = 1; break;
+    case DB_DECIMAL: size = 1 + (col->precision+1U)/2U; break;
+    case DB_DATE: size = 4; break;
+    case DB_TIME: case DB_BIGINT: size = 8; break;
+    case DB_TIMESTAMP: size = 12; break;
+    default: corrupt(s); return;
+    }
+    read_bytes(s, NULL, size);
+}
+
+static db_value_t *read_columns(snapshot_stream_t *s, db_table_t *table, const unsigned char *used)
 {
     size_t i, width;
     db_value_t *row;
     width = ds_vec_size(&table->columns);
     row = (db_value_t *)db_calloc(s->db, width, sizeof(*row));
     if (!row) { s->status = db_alloc_error(s->db); return NULL; }
-    for (i = 0; i < width && s->status == DB_OK; i++)
-        read_cell(s, (db_column_t *)ds_vec_at(&table->columns, i), &row[i]);
+    for (i = 0; i < width && s->status == DB_OK; i++) {
+        db_column_t *col;
+        col = (db_column_t *)ds_vec_at(&table->columns, i);
+        if (!used || used[i]) read_cell(s, col, &row[i]);
+        else skip_cell(s, col);
+    }
     if (s->status != DB_OK) { db_row_destroy(s->db, row, width); return NULL; }
     return row;
+}
+
+static db_value_t *read_values(snapshot_stream_t *s, db_table_t *table)
+{
+    return read_columns(s, table, NULL);
 }
 
 static void read_row(snapshot_stream_t *s, db_table_t *table, unsigned long id)
@@ -472,6 +512,8 @@ typedef struct disk_location {
 typedef struct disk_range {
     disk_location_t start;
     snapshot_ids_t ids;
+    db_value_t key_min, key_max;
+    unsigned long live_count;
     unsigned long count, first_slot, first_id, last_id;
 } disk_range_t;
 
@@ -479,11 +521,20 @@ typedef struct db_disk_table {
     ds_vec_t ranges;
     ds_rh_map_t edits;             /* physical slot -> replacement; page MAX means deleted */
     unsigned long slots;
+    int ordered_keys;
 } db_disk_table_t;
+
+#define DISK_RANGE_ROWS 256
+
+typedef struct reverse_record {
+    disk_location_t values;
+    unsigned long id;
+} reverse_record_t;
 
 typedef struct db_disk_scan {
     snapshot_stream_t stream;
     size_t range;
+    reverse_record_t *reverse;
     unsigned long remaining, slot;
     snapshot_ids_t ids;
     db_value_t *row;
@@ -522,6 +573,7 @@ static db_status_t new_disk_table(db_t *db, db_table_t *table)
     ds_rh_map_config_t config;
     table->disk = (db_disk_table_t *)db_calloc(db, 1, sizeof(*table->disk));
     if (!table->disk) return db_alloc_error(db);
+    table->disk->ordered_keys = 1;
     ds_vec_init(&table->disk->ranges, sizeof(disk_range_t), &db->context);
     ds_rh_map_config_init(&config);
     config.context = &db->context;
@@ -530,6 +582,40 @@ static db_status_t new_disk_table(db_t *db, db_table_t *table)
     config.key_size = sizeof(unsigned long);
     config.value_size = sizeof(disk_location_t);
     return ds_rh_map_init(&table->disk->edits, &config, 0) == DS_OK ? DB_OK : db_alloc_error(db);
+}
+
+static void include_key(disk_range_t *range, const db_value_t *key)
+{
+    if (range->key_min.type == DB_NULL || db_compare_values(key, &range->key_min) < 0)
+        range->key_min = *key;
+    if (range->key_max.type == DB_NULL || db_compare_values(key, &range->key_max) > 0)
+        range->key_max = *key;
+}
+
+static void check_key_order(db_disk_table_t *disk, size_t index)
+{
+    disk_range_t *left, *right;
+    if (!disk->ordered_keys || !index || index >= ds_vec_size(&disk->ranges)) return;
+    left = (disk_range_t *)ds_vec_at(&disk->ranges, index-1);
+    right = (disk_range_t *)ds_vec_at(&disk->ranges, index);
+    if (db_compare_values(&left->key_max, &right->key_min) >= 0)
+        disk->ordered_keys = 0;
+}
+
+static size_t range_for_slot(db_disk_table_t *disk, unsigned long slot)
+{
+    size_t lo, hi, mid;
+    disk_range_t *range;
+    lo = 0;
+    hi = ds_vec_size(&disk->ranges);
+    while (lo < hi) {
+        mid = lo + (hi-lo)/2;
+        range = (disk_range_t *)ds_vec_at(&disk->ranges, mid);
+        if (slot >= range->first_slot && slot - range->first_slot < range->count) return mid;
+        if (slot < range->first_slot) hi = mid;
+        else lo = mid + 1;
+    }
+    return DB_NONE;
 }
 
 static void index_range(snapshot_stream_t *s, db_table_t *table, unsigned long count,
@@ -542,7 +628,10 @@ static void index_range(snapshot_stream_t *s, db_table_t *table, unsigned long c
         range.start = bookmark(s);
         range.first_slot = table->disk->slots;
         range.ids = ids;
-        range.count = count < 256 ? count : 256;
+        range.count = count < DISK_RANGE_ROWS ? count : DISK_RANGE_ROWS;
+        range.live_count = range.count;
+        db_value_clear(&range.key_min);
+        db_value_clear(&range.key_max);
         range.first_id = range.last_id = 0;
         for (i = 0; i < range.count; i++) {
             id = next_id(s, &ids);
@@ -551,12 +640,15 @@ static void index_range(snapshot_stream_t *s, db_table_t *table, unsigned long c
             range.last_id = id;
             row = read_values(s, table);
             if (!row) return;
+            if (table->primary != DB_NONE) include_key(&range, row + table->primary);
             db_row_destroy(s->db, row, ds_vec_size(&table->columns));
         }
         if (ds_vec_push(&table->disk->ranges, &range) != DS_OK) {
             s->status = db_alloc_error(s->db);
             return;
         }
+        if (table->primary != DB_NONE)
+            check_key_order(table->disk, ds_vec_size(&table->disk->ranges)-1);
         table->disk->slots += range.count;
         count -= range.count;
     }
@@ -583,6 +675,75 @@ size_t db_disk_boundary(db_table_t *table, const db_value_t *bound, int upper, i
         else hi = mid;
     }
     return lo;
+}
+
+/* Which side of the query interval contains the entire block? */
+static int key_side(db_stmt_t *s, disk_range_t *range)
+{
+    int cmp;
+    if (s->page_key_lower) {
+        cmp = db_compare_values(&range->key_max, &s->page_lo_value);
+        if (cmp < 0 || (!cmp && s->page_lo_open)) return -1;
+    }
+    if (s->page_key_upper) {
+        cmp = db_compare_values(&range->key_min, &s->page_hi_value);
+        if (cmp > 0 || (!cmp && s->page_hi_open)) return 1;
+    }
+    return 0;
+}
+
+int db_disk_keys_ordered(const db_table_t *table)
+{
+    return table->disk->ordered_keys;
+}
+
+static size_t key_boundary(db_disk_table_t *disk, size_t lo, size_t hi,
+                           const db_value_t *key, int upper, int open)
+{
+    disk_range_t *range;
+    size_t mid;
+    int cmp;
+    while (lo < hi) {
+        mid = lo + (hi-lo)/2;
+        range = (disk_range_t *)ds_vec_at(&disk->ranges, mid);
+        cmp = db_compare_values(upper ? &range->key_min : &range->key_max, key);
+        if (cmp < 0 || (!cmp && (upper ? !open : open))) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+/* Ascending, disjoint block intervals admit at most one candidate. */
+size_t db_disk_key_block(db_table_t *table, const db_value_t *key)
+{
+    size_t index, n;
+    disk_range_t *range;
+    n = ds_vec_size(&table->disk->ranges);
+    index = key_boundary(table->disk, 0, n, key, 0, 0);
+    if (index == n) return DB_NONE;
+    range = (disk_range_t *)ds_vec_at(&table->disk->ranges, index);
+    return db_compare_values(&range->key_min, key) <= 0 ? index : DB_NONE;
+}
+
+void db_disk_key_window(db_stmt_t *s)
+{
+    db_disk_table_t *disk;
+    if (!s->page_key_lower && !s->page_key_upper) return;
+    if ((s->page_key_lower && s->page_lo_value.type == DB_NULL) ||
+        (s->page_key_upper && s->page_hi_value.type == DB_NULL) ||
+        (s->page_key_lower && s->page_key_upper &&
+         db_compare_values(&s->page_lo_value, &s->page_hi_value) > 0)) {
+        s->scan_end = s->scan_first;
+        return;
+    }
+    disk = s->table->disk;
+    if (!disk->ordered_keys) return;
+    if (s->page_key_lower)
+        s->scan_first = key_boundary(disk, s->scan_first, s->scan_end,
+                                     &s->page_lo_value, 0, s->page_lo_open);
+    if (s->page_key_upper)
+        s->scan_end = key_boundary(disk, s->scan_first, s->scan_end,
+                                   &s->page_hi_value, 1, s->page_hi_open);
 }
 
 size_t db_disk_count(db_table_t *table)
@@ -624,8 +785,29 @@ void db_disk_close(db_stmt_t *s)
     db_row_destroy(s->db, scan->row, ds_vec_size(&s->table->columns));
     s->page_stats.page_reads = scan->stream.pager.misses;
     ds_pager_discard(&scan->stream.pager);
+    db_free(s->db, scan->reverse);
     db_free(s->db, scan);
     s->disk_scan = NULL;
+}
+
+/* Variable-width records have no backward links. Build a directory for
+ * one selected block, retaining only an ID and byte location per record. */
+static db_status_t index_reverse_block(db_stmt_t *s, db_disk_scan_t *scan)
+{
+    size_t i, col;
+    snapshot_stream_t *stream;
+    stream = &scan->stream;
+    if (!scan->reverse) {
+        scan->reverse = (reverse_record_t *)db_alloc(s->db, DISK_RANGE_ROWS * sizeof(*scan->reverse));
+        if (!scan->reverse) return db_alloc_error(s->db);
+    }
+    for (i = 0; i < scan->remaining && stream->status == DB_OK; i++) {
+        scan->reverse[i].id = next_id(stream, &scan->ids);
+        scan->reverse[i].values = bookmark(stream);
+        for (col = 0; col < ds_vec_size(&s->table->columns) && stream->status == DB_OK; col++)
+            skip_cell(stream, (db_column_t *)ds_vec_at(&s->table->columns, col));
+    }
+    return stream->status;
 }
 
 db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
@@ -636,13 +818,16 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
     disk_location_t *edit, resume;
     snapshot_stream_t *stream;
     ds_status_t rc;
+    db_status_t status;
+    unsigned long physical;
     size_t width;
     disk = s->table->disk;
     scan = s->disk_scan;
     if (!scan) {
         scan = (db_disk_scan_t *)db_calloc(s->db, 1, sizeof(*scan));
         if (!scan) return db_alloc_error(s->db);
-        scan->range = s->probe_list ? 0 : s->scan_first;
+        if (s->id_order < 0) scan->range = s->probe_list ? s->probe_count : s->scan_end;
+        else scan->range = s->probe_list ? 0 : s->scan_first;
         scan->stream.db = s->db;
         scan->stream.magic = s->db->live ? "DSDL" : "DSDB";
         rc = ds_pager_init(&scan->stream.pager, s->db->read_store, 2, NULL, &s->db->context);
@@ -656,7 +841,11 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
         scan->row = NULL;
         if (!scan->remaining) {
             size_t index;
-            if (s->probe_list) {
+            if (s->id_order < 0) {
+                if (scan->range <= (s->probe_list ? 0 : s->scan_first)) return DB_DONE;
+                index = --scan->range;
+                if (s->probe_list) index = s->probe_slots[index];
+            } else if (s->probe_list) {
                 if (scan->range >= s->probe_count) return DB_DONE;
                 index = s->probe_slots[scan->range++];
             } else {
@@ -664,15 +853,42 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
                 index = scan->range++;
             }
             range = (disk_range_t *)ds_vec_at(&disk->ranges, index);
+            if (index < s->scan_first || index >= s->scan_end || !range->live_count ||
+                key_side(s, range)) continue;
+            if (!s->where && !s->grouped && !s->distinct && !ds_vec_size(&s->order) &&
+                s->matched < s->offset && range->live_count <= s->offset - s->matched) {
+                s->matched += range->live_count;
+                continue;
+            }
             seek_location(stream, range->start);
             scan->slot = range->first_slot;
             s->page_stats.ranges++;
             scan->remaining = range->count;
             scan->ids = range->ids;
+            if (s->id_order < 0) {
+                status = index_reverse_block(s, scan);
+                if (status != DB_OK) return status;
+            }
+        }
+        if (s->id_order < 0) {
+            reverse_record_t *record;
+            scan->remaining--;
+            physical = scan->slot + scan->remaining;
+            record = &scan->reverse[scan->remaining];
+            s->left_id = record->id;
+            edit = (disk_location_t *)ds_rh_map_get(&disk->edits, &physical);
+            if (edit && edit->page == U32_MAX_VALUE) continue;
+            if (edit) s->page_stats.replacements++;
+            seek_location(stream, edit ? *edit : record->values);
+            if (stream->status != DB_OK) return stream->status;
+            scan->row = read_columns(stream, s->table, s->page_columns);
+            if (!scan->row) return stream->status;
+            s->page_stats.base_rows++;
+            break;
         }
         s->left_id = next_id(stream, &scan->ids);
         if (stream->status != DB_OK) return stream->status;
-        scan->row = read_values(stream, s->table);
+        scan->row = read_columns(stream, s->table, s->page_columns);
         if (!scan->row) return stream->status;
         scan->remaining--;
         s->page_stats.base_rows++;
@@ -684,7 +900,7 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
         resume = bookmark(stream);
         db_row_destroy(s->db, scan->row, width);
         seek_location(stream, *edit);
-        scan->row = read_values(stream, s->table);
+        scan->row = read_columns(stream, s->table, s->page_columns);
         if (!scan->row) return stream->status;
         seek_location(stream, resume);
         if (stream->status != DB_OK) return stream->status;
@@ -982,6 +1198,8 @@ static void index_edits(snapshot_stream_t *s, db_table_t *table, db_kind_t kind,
     disk_location_t loc, *prior;
     unsigned long pos, previous;
     db_value_t *row;
+    size_t index;
+    disk_range_t *range;
     previous = U32_MAX_VALUE;
     while (count-- && s->status == DB_OK) {
         pos = read_u32(s);
@@ -989,15 +1207,24 @@ static void index_edits(snapshot_stream_t *s, db_table_t *table, db_kind_t kind,
         prior = (disk_location_t *)ds_rh_map_get(&table->disk->edits, &pos);
         if (pos >= table->disk->slots || (previous != U32_MAX_VALUE && pos <= previous) ||
             (prior && prior->page == U32_MAX_VALUE)) { corrupt(s); return; }
+        index = range_for_slot(table->disk, pos);
+        if (index == DB_NONE) { corrupt(s); return; }
+        range = (disk_range_t *)ds_vec_at(&table->disk->ranges, index);
         previous = pos;
         loc = bookmark(s);
         if (kind == ST_UPDATE) {
             row = read_values(s, table);
             if (!row) return;
+            if (table->primary != DB_NONE) {
+                include_key(range, row + table->primary);
+                check_key_order(table->disk, index);
+                check_key_order(table->disk, index+1);
+            }
             db_row_destroy(s->db, row, ds_vec_size(&table->columns));
         } else {
             loc.page = U32_MAX_VALUE;
             table->holes++;
+            range->live_count--;
         }
         if (prior) *prior = loc;
         else if (ds_rh_map_insert(&table->disk->edits, &pos, &loc) != DS_OK)

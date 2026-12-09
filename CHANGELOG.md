@@ -1,3 +1,18 @@
+# 0.25.0 — primary-key pruning and reverse paged reads
+
+- Build primary-key zone maps during the existing paged open. Prune blocks
+  for equality, inequalities and BETWEEN, including symmetric parameter bounds.
+  Search ordered block intervals by binary search and use them for IN, equality
+  OR and ANY/SOME probes. Handle unordered inserts and key-changing live edits.
+- Stream descending ROW_ID order on paged files with a bounded block-local
+  directory. LIMIT can finish before reading earlier blocks.
+- Keep live counts for each block. Skip fully deleted blocks and skip whole
+  blocks for unfiltered OFFSET. Dense resident scans and exact resident
+  membership lists can jump directly to their offset.
+- Decode only columns referenced by a paged SQL statement. Read past
+  unused variable-length payloads without allocating their text buffers.
+  These indexes live in memory and require no migration of stored files.
+
 # 0.24.0 — row-ID probes and table aggregates
 
 - Use sparse bookmarks for paged ROW_ID membership. Read each candidate

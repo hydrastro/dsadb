@@ -164,6 +164,8 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
         if (expr->op == OP_COLUMN || expr->op == OP_ROW_ID) {
             status = expr->op == OP_ROW_ID ? bind_row_id(s, expr) : bind_column(s, expr);
             if (status != DB_OK) return status;
+            if (expr->op == OP_COLUMN && s->table && s->table->disk &&
+                expr->index < DB_MAX_COLUMNS) s->page_columns[expr->index] = 1;
         }
     }
     ins.result_type = DB_UNKNOWN;
@@ -579,6 +581,48 @@ static void plan_id_range(db_stmt_t *s, db_expr_t *expr)
     else { s->upper_id = bound; s->upper_open = open; }
 }
 
+/* Record one primary-key interval. AND terms can tighten it independently
+ * through the residual predicate, even if they target a different column. */
+static void plan_page_key(db_stmt_t *s, db_expr_t *expr)
+{
+    db_expr_t *column, *bound;
+    db_op_t op;
+    int reversed, less;
+    if (!s->table || !s->table->disk || s->table->primary == DB_NONE ||
+        s->page_key_symmetric) return;
+    op = expr->op;
+    column = expr->left;
+    if (op == OP_BETWEEN || op == OP_BETWEEN_SYMMETRIC) {
+        if (column->op != OP_COLUMN || column->index != s->table->primary) return;
+        bound = column->next;
+        if (!is_bound_value(bound) || !is_bound_value(bound->next)) return;
+        s->page_key_lower = bound;
+        s->page_key_upper = bound->next;
+        s->page_lo_open = s->page_hi_open = 0;
+        s->page_key_symmetric = op == OP_BETWEEN_SYMMETRIC;
+        return;
+    }
+    if (op != OP_EQ && op != OP_NOT_DISTINCT && (op < OP_LT || op > OP_GE)) return;
+    reversed = is_bound_value(column);
+    bound = reversed ? column : expr->right;
+    if (reversed) column = expr->right;
+    if (column->op != OP_COLUMN || column->index != s->table->primary ||
+        !is_bound_value(bound)) return;
+    if (op == OP_EQ || op == OP_NOT_DISTINCT) {
+        s->page_key_lower = s->page_key_upper = bound;
+        s->page_lo_open = s->page_hi_open = 0;
+    } else {
+        less = op == OP_LT || op == OP_LE;
+        if (less != reversed) {
+            s->page_key_upper = bound;
+            s->page_hi_open = op == OP_LT || op == OP_GT;
+        } else {
+            s->page_key_lower = bound;
+            s->page_lo_open = op == OP_LT || op == OP_GT;
+        }
+    }
+}
+
 static db_status_t plan_equality(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
 {
     db_expr_t *column, *key;
@@ -588,6 +632,7 @@ static db_status_t plan_equality(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
         status = plan_equality(s, join, expr->left);
         return status == DB_OK ? plan_equality(s, join, expr->right) : status;
     }
+    if (!join) plan_page_key(s, expr);
     if (expr->op != OP_EQ && expr->op != OP_NOT_DISTINCT) {
         if (!join && s->table) plan_id_range(s, expr);
         return DB_OK;
@@ -684,7 +729,7 @@ static void plan_id_order(db_stmt_t *s)
     }
     if (!program || ds_vec_size(&program->code) != 1) return;
     ins = (db_instruction_t *)ds_vec_at(&program->code, 0);
-    if (ins->op != OP_ROW_ID || (s->table->disk && key->descending)) return;
+    if (ins->op != OP_ROW_ID) return;
     s->id_order = key->descending ? -1 : 1;
     s->with_ties = 0;
     s->result_width = ds_vec_size(&s->projections);
@@ -715,7 +760,9 @@ static db_status_t describe_plan(db_stmt_t *s)
              (s->lower_id || s->upper_id) ? "RANGE USING ROW ID" : s->table ? "SCAN TABLE" : "CONSTANT ROW";
     if (s->table && s->table->disk && (s->lookup || s->lower_id || s->upper_id))
         access = "PAGE RANGE USING ROW ID";
+    if (s->probe_list && s->table->disk) access = "PAGE PRIMARY KEY MULTI-PROBE";
     if (s->probe_row_id) access = s->table->disk ? "PAGE ROW ID MULTI-PROBE" : "ROW ID MULTI-PROBE";
+    if (s->page_key_lower || s->page_key_upper) access = "PAGE RANGE USING PRIMARY KEY";
     group = "";
     if (s->grouped) {
         if (!ds_vec_size(&s->groups)) group = " | AGGREGATE";
@@ -830,7 +877,7 @@ static db_status_t plan_membership(db_stmt_t *s, db_expr_t *expr)
     if (!membership_list(expr) && expr->op != OP_OR) return DB_OK;
     pk = s->table->primary;
     for (row_id = 0; row_id <= 1; row_id++) {
-        if (!row_id && (pk == DB_NONE || s->table->disk)) continue;
+        if (!row_id && (pk == DB_NONE || (s->table->disk && !db_disk_keys_ordered(s->table)))) continue;
         n = 0;
         if (collect_probe_keys(expr, pk, row_id, NULL, &n) && n) break;
     }

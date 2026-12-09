@@ -57,7 +57,7 @@ def main(folder):
         proc = run(*location, "--paged", *budget, "--memory-stats", "--scan-stats", sql=query)
         assert proc.stdout.splitlines() == expected
         peak = counter(proc, "memory_peak")
-        assert 0 < peak <= 131072 and counter(proc, "base_rows") >= n - 1
+        assert 0 < peak <= 131072 and counter(proc, "base_rows") >= len(expected) - 1
         print(f"{location[0]} paged SQL verified {len(expected)-1} filtered rows, "
               f"engine peak {peak} bytes, budget 131072 bytes")
         proc = run(*location, "--paged", "--scan-stats", sql="SELECT COUNT(*) FROM t")
@@ -81,6 +81,21 @@ def main(folder):
             assert counter(proc, "base_rows") <= 512
         plan = run(*location, "--paged", sql="EXPLAIN SELECT id FROM t WHERE ROW_ID()=1300").stdout
         assert "PAGE RANGE USING ROW ID" in plan
+        for predicate, expected_ids, max_blocks in [
+            ("id=1300", [1300], 1),
+            ("id=8192", [], 0),
+            ("15.5 < id AND id < 18", [16, 17], 2),
+            ("id BETWEEN SYMMETRIC 258 AND 254", [254, 255, 256, 258], 5),
+            ("id IN (3584,3584,128,NULL,9999)", [128, 3584], 2),
+        ]:
+            proc = run(*location, "--paged", "--scan-stats", sql=
+                       f"SELECT id FROM t WHERE {predicate} ORDER BY ROW_ID()")
+            assert proc.stdout.splitlines()[1:] == list(map(str, expected_ids))
+            assert counter(proc, "page_ranges") <= max_blocks
+        proc = run(*location, "--paged", "--scan-stats", sql=
+                   "SELECT id FROM t ORDER BY ROW_ID() DESC LIMIT 3 OFFSET 3000")
+        assert proc.stdout.splitlines()[1:] == ["1095", "1094", "1093"]
+        assert counter(proc, "base_rows") <= 259
         for sql in [
             "SELECT bucket,MIN(label),MAX(label),COUNT(DISTINCT label) FROM t GROUP BY bucket ORDER BY bucket",
             "SELECT MIN(label),MAX(label),COUNT(DISTINCT label),SUM(id),AVG(bucket) FROM t",
@@ -96,6 +111,11 @@ def main(folder):
         for sql in ["UPDATE t SET id=5", "DROP TABLE side", "TRUNCATE t", "CHECKPOINT", "VACUUM",
                     "INSERT INTO t SELECT 0,NULL,1", "BEGIN", "SELECT * FROM t CROSS JOIN side"]:
             run(*location, "--paged", sql=sql, error="STATE")
+    # Widen an old physical block into the key space of distant blocks.
+    run(*live, sql="UPDATE t SET id=9000, label='moved' WHERE id=2; DELETE FROM t WHERE id=3")
+    for clause in ["id=9000", "id BETWEEN 4089 AND 9001", "ROW_ID() IN (1,2,3,4095)"]:
+        sql = f"SELECT id,label FROM t WHERE {clause} ORDER BY ROW_ID() DESC"
+        assert run(*live, "--paged", sql=sql).stdout == run(*live, sql=sql).stdout
     # Compact sparse physical slots, then handle append, rollback, restore and ID reuse.
     for changes in ["VACUUM; INSERT INTO t VALUES(5000,'tail',0)",
                     "BEGIN; DELETE FROM t; ROLLBACK; UPDATE t SET id=5001 WHERE id=5000",

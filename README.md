@@ -1,4 +1,4 @@
-# DSA DB 0.24.0
+# DSA DB 0.25.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
 
@@ -21,6 +21,17 @@ SELECT COUNT(*), MIN(ROW_ID()), MAX(ROW_ID()) FROM accounts;
 
 With `--scan-stats`, the first query's execution reports the distinct candidate
 blocks visited, and the second can report zero base rows decoded after open.
+
+Paged reads also track INTEGER and BIGINT primary-key minima and maxima per
+block. For `WHERE id = ?` and bounded key ranges, the engine binary-searches
+ascending, non-overlapping block intervals. When intervals overlap, it checks
+their bounds individually. A primary-key update can widen its original
+block's interval. Candidate rows still pass through the full SQL predicate.
+
+For `ORDER BY ROW_ID() DESC LIMIT 10`, the paged reader starts at the last
+candidate block. It builds a temporary directory of up to 256 row locations
+and streams the results in reverse order. Unfiltered OFFSET can jump whole
+blocks in either direction using their live-row counts.
 
 ### Grouping wide and computed strings
 

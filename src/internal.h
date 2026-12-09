@@ -384,6 +384,10 @@ struct db_stmt {
     db_program_t *predicate;
     db_expr_t *lookup, *lower_id, *upper_id;
     int lower_open, upper_open, symmetric_range;
+    db_expr_t *page_key_lower, *page_key_upper;
+    db_value_t page_lo_value, page_hi_value;
+    unsigned char page_columns[DB_MAX_COLUMNS];
+    int page_lo_open, page_hi_open, page_key_symmetric;
     size_t scan_first, scan_end;
     char *plan;
     ds_vec_t targets;       /* Named targets, in VALUES order. */
@@ -516,6 +520,9 @@ void db_free_text(db_t *db, db_text_block_t **owner);
 void db_rewind_text(db_stmt_t *s);
 size_t db_disk_boundary(db_table_t *table, const db_value_t *bound, int upper, int open);
 int db_disk_edge_id(db_table_t *table, int last, unsigned long *id);
+int db_disk_keys_ordered(const db_table_t *table);
+size_t db_disk_key_block(db_table_t *table, const db_value_t *key);
+void db_disk_key_window(db_stmt_t *s);
 size_t db_disk_count(db_table_t *table);
 void db_disk_drop(db_t *db, db_table_t *table);
 void db_disk_close(db_stmt_t *s);

@@ -967,6 +967,12 @@ static void probe_membership(db_stmt_t *s)
             continue;
         }
         if (!db_primary_key(&v,&key)) continue;
+        if (s->table->disk) {
+            size_t block;
+            block = db_disk_key_block(s->table, &v);
+            if (block != DB_NONE) s->probe_slots[s->probe_count++] = block;
+            continue;
+        }
         slot=(size_t *)ds_rh_map_get(&s->table->index,&key);
         if (slot) s->probe_slots[s->probe_count++]=*slot;
     }
@@ -1099,6 +1105,16 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         if (upper) value = bound_value(stmt, upper);
         stmt->scan_end = db_disk_boundary(stmt->table, upper ? &value : NULL, 1,
                                           !stmt->lookup && stmt->upper_open);
+        if (stmt->page_key_lower) stmt->page_lo_value = bound_value(stmt, stmt->page_key_lower);
+        if (stmt->page_key_upper) stmt->page_hi_value = bound_value(stmt, stmt->page_key_upper);
+        if (stmt->page_key_symmetric && stmt->page_lo_value.type != DB_NULL &&
+            stmt->page_hi_value.type != DB_NULL &&
+            db_compare_values(&stmt->page_lo_value, &stmt->page_hi_value) > 0) {
+            value = stmt->page_lo_value;
+            stmt->page_lo_value = stmt->page_hi_value;
+            stmt->page_hi_value = value;
+        }
+        db_disk_key_window(stmt);
     } else if (stmt->lookup != NULL && !stmt->explain_only) {
         value = bound_value(stmt, stmt->lookup);
         if (stmt->lookup_row_id) {
@@ -1121,6 +1137,15 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
                 row_id_boundary(stmt->table, &value, !stmt->upper_open);
         }
         if (stmt->scan_first > stmt->scan_end) stmt->scan_first = stmt->scan_end;
+    }
+    /* On a dense resident table or an exact list of live slots, the
+     * source ordinal equals the output ordinal before projection. */
+    if (stmt->offset && stmt->kind == ST_SELECT && !stmt->explain_only &&
+        stmt->table && !stmt->table->disk && !stmt->series && !stmt->grouped &&
+        !stmt->distinct && !ds_vec_size(&stmt->joins) && !ds_vec_size(&stmt->order) &&
+        (stmt->probe_exact || (!stmt->where && !stmt->table->holes))) {
+        stmt->position = stmt->offset;
+        stmt->matched = stmt->offset;
     }
     if (stmt->kind >= ST_BEGIN) status = db_control(stmt);
     else if (stmt->kind != ST_SELECT) status = execute_write(stmt);
