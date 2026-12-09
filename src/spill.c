@@ -263,6 +263,7 @@ static db_status_t merge_pair(db_stmt_t *s, FILE *out, int has_right, db_value_t
         for (i = 0; i < 2; i++)
             if (state[i] != DB_ROW && state[i] != DB_DONE) status = state[i];
         if (status != DB_OK || (state[0] == DB_DONE && state[1] == DB_DONE)) break;
+        if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
         cmp = state[0] == DB_DONE ? 1 : state[1] == DB_DONE ? -1 :
               db_compare_order(row[0], row[1], s);
         pick = cmp > 0;

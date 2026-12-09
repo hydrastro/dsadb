@@ -1,3 +1,16 @@
+# Continuing from 0.28.0
+
+The C API suite passed 196,292 checks. The paged SQL suite passed for both
+live directories and snapshots with a 128 KiB connection budget. A CLI
+timeout smoke test interrupted a long aggregate. Full Nix, release and
+archive checks were skipped for this handoff.
+
+Use `EXPLAIN ANALYZE` to distinguish rows decoded from rows counted through
+live block metadata. For joins use `--join-stats` to identify repeated
+right-side scans. A streaming join can rescan its right input for each left
+row and a RIGHT or FULL join still needs space for its match bitmap.
+Cooperative deadlines depend on execution reaching a progress checkpoint.
+
 # Continuing from 0.27.0
 
 Start with `tests/paged.py` for resident versus paged joins and

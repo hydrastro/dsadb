@@ -145,6 +145,47 @@ def main(folder):
             for target in ("0", "2048"):
                 opts = (*location, "--sort-memory", target)
                 assert run(*opts, "--paged", sql=sql).stdout == run(*opts, sql=sql).stdout
+        # These projected inputs exceed the budget if built as full right tables.
+        for join_sql in [
+            "SELECT g.value,t.id,t.label FROM generate_series(5,9) g JOIN t ON g.value=t.bucket",
+            "SELECT g.value,ROW_ID(t),t.id FROM generate_series(300,301) g FULL JOIN t ON g.value=t.bucket",
+            "SELECT t.id FROM side RIGHT JOIN t ON side.v=t.bucket",
+            "SELECT COUNT(*) FROM side CROSS JOIN t",
+            "SELECT MIN(t.label),MAX(t.label) FROM side LEFT JOIN t ON side.v=t.bucket",
+            "SELECT t.id,b.v FROM side a RIGHT JOIN t ON a.v=t.bucket LEFT JOIN side b ON b.v=t.bucket",
+        ]:
+            proc = run(*location, "--paged", *budget, "--join-stats", sql=join_sql)
+            assert run(*location, sql=join_sql).stdout == proc.stdout, join_sql
+            assert counter(proc, "stream_scans") > 0, proc.stderr
+        for mode in ("RIGHT", "FULL"):
+            sql = (f"SELECT g.value,t.id,ROW_ID(t) FROM generate_series(255,259) g {mode} "
+                   "JOIN t ON g.value=t.id AND t.id<>258")
+            proc = run(*location, "--paged", *budget, "--join-stats", sql=sql)
+            assert run(*location, sql=sql).stdout == proc.stdout and counter(proc, "stream_scans") > 0
+        for where, maximum in [
+            ("id BETWEEN 1 AND 10000", 0), ("ROW_ID() >= 1", 0),
+            ("id>=255 AND ROW_ID()<=2050", 512), ("900>=id AND 99<id", 512),
+            ("id BETWEEN SYMMETRIC 3000 AND 512", 512), ("id>NULL", 0),
+            ("id BETWEEN 3 AND 1", 0),
+        ]:
+            sql = "SELECT COUNT(*),COUNT(id),COUNT(ROW_ID()) FROM t WHERE " + where
+            proc = run(*location, "--paged", *budget, "--scan-stats", sql=sql)
+            assert run(*location, sql=sql).stdout == proc.stdout and counter(proc, "base_rows") <= maximum
+        for sql in [
+            "SELECT COUNT(*) FROM t WHERE id>=1 AND bucket=7",
+            "SELECT COUNT(label),COUNT(*) FROM t WHERE id>=1",
+            "SELECT COUNT(DISTINCT bucket) FROM t WHERE id>=1",
+        ]:
+            assert run(*location, "--paged", sql=sql).stdout == run(*location, sql=sql).stdout
+        assert run(*location, "--paged", *budget, "--integrity-check").stdout == "integrity_check: ok\n"
+        sql = "SELECT COUNT(*),MIN(id),MAX(id),MIN(id) FROM t"
+        proc = run(*location, "--paged", *budget, "--scan-stats", sql=sql)
+        assert proc.stdout == run(*location, sql=sql).stdout and counter(proc, "base_rows") <= 512
+        prof = run(*location, "--paged", *budget, sql="EXPLAIN ANALYZE SELECT COUNT(*) FROM t WHERE id>=1")
+        header, data = prof.stdout.splitlines()
+        metrics = dict(zip(header.split("\t"), data.split("\t")))
+        assert metrics["actual_rows"] == "1" and int(metrics["range_count_rows"]) == n-1
+        assert metrics["decoded_rows"] == "0" and int(metrics["fetch_us"]) >= 0
         for sql in ["UPDATE t SET id=5", "DROP TABLE side", "TRUNCATE t", "CHECKPOINT", "VACUUM",
                     "INSERT INTO t SELECT 0,NULL,1", "BEGIN"]:
             run(*location, "--paged", sql=sql, error="STATE")
@@ -153,6 +194,12 @@ def main(folder):
     for clause in ["id=9000", "id BETWEEN 4089 AND 9001", "ROW_ID() IN (1,2,3,4095)"]:
         sql = f"SELECT id,label FROM t WHERE {clause} ORDER BY ROW_ID() DESC"
         assert run(*live, "--paged", sql=sql).stdout == run(*live, sql=sql).stdout
+    # Widened ranges and deleted stored extrema must use current live values.
+    run(*live, sql="DELETE FROM t WHERE id=1 OR id=9000")
+    for sql in ["SELECT MIN(id),MAX(id) FROM t",
+                "SELECT COUNT(*) FROM t WHERE id>=100 AND id<2000",
+                "SELECT g.value,t.id FROM generate_series(254,259) g FULL JOIN t ON g.value=t.id"]:
+        assert run(*live, "--paged", *budget, sql=sql).stdout == run(*live, sql=sql).stdout
     # Compact sparse physical slots, then handle append, rollback, restore and ID reuse.
     for changes in ["VACUUM; INSERT INTO t VALUES(5000,'tail',0)",
                     "BEGIN; DELETE FROM t; ROLLBACK; UPDATE t SET id=5001 WHERE id=5000",

@@ -212,7 +212,9 @@ typedef struct db_join {
     char *name, *alias;
     db_table_t *table;
     size_t cached_block;
-    int page_probe;
+    int page_probe, streaming;
+    db_stmt_t *page_reader;        /* Independent forward scan for this join stage. */
+    size_t stream_scans;
     db_table_t *paged_rows;        /* Private projected right input for this execution. */
     unsigned char page_columns[DB_MAX_COLUMNS];
     db_expr_t *on;
@@ -308,6 +310,9 @@ struct db {
     size_t peak;
     size_t statements;
     size_t readers;
+    db_progress_fn progress;
+    void *progress_user;
+    size_t progress_interval, progress_remaining;
     size_t sort_memory;
     char *temp_directory;
     db_status_t allocation_error;
@@ -405,7 +410,8 @@ struct db_stmt {
     size_t emitted;
     size_t changes;
     db_expr_t *key_range;          /* Exact resident primary-key BETWEEN predicate. */
-    int range_active;
+    int range_active, count_blocks;
+    size_t covered_count;          /* Matched live rows represented by whole page ranges. */
     db_expr_t **probe_list;
     size_t probe_keys;
     int probe_row_id, probe_exact;
@@ -421,6 +427,7 @@ struct db_stmt {
     int binding_upsert;
     db_stmt_t *insert_source;     /* Source parameters precede conflict parameters. */
     int explain_only;
+    struct db_profile *profile;
     int read_guard;
     int cancelled;
     db_value_t *stack;
@@ -510,6 +517,9 @@ void db_memory_init(db_t *db);
 void *db_arena_alloc(db_stmt_t *stmt, size_t size);
 char *db_arena_copy(db_stmt_t *stmt, const char *text, size_t size);
 
+int db_progress_stop(db_t *db);
+#define DB_INTERRUPTED(db) ((db)->progress && --(db)->progress_remaining == 0 && db_progress_stop(db))
+db_status_t db_prepare_profile(db_stmt_t *s);
 db_status_t db_statement_new(db_t *db, db_stmt_t **out);
 db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size);
 db_status_t db_compile(db_stmt_t *stmt);
@@ -526,10 +536,15 @@ db_status_t db_hold_text(db_t *db, db_value_t *cells, size_t width, db_text_bloc
 void db_free_text(db_t *db, db_text_block_t **owner);
 void db_rewind_text(db_stmt_t *s);
 size_t db_disk_boundary(db_table_t *table, const db_value_t *bound, int upper, int open);
+db_status_t db_disk_key_extreme(db_stmt_t *s, int last, db_value_t *out);
 int db_disk_edge_id(db_table_t *table, int last, unsigned long *id);
 int db_disk_keys_ordered(const db_table_t *table);
 size_t db_disk_key_block(db_table_t *table, const db_value_t *key);
 void db_disk_key_window(db_stmt_t *s);
+size_t db_disk_slots(const db_table_t *table);
+db_status_t db_disk_join_next(db_stmt_t *s, db_join_t *join, size_t block,
+                              const db_value_t **row, size_t *slot);
+void db_disk_join_close(db_stmt_t *s, db_join_t *join);
 size_t db_disk_count(db_table_t *table);
 void db_disk_drop(db_t *db, db_table_t *table);
 void db_disk_close(db_stmt_t *s);

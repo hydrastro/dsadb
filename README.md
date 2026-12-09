@@ -1,4 +1,4 @@
-# DSA DB 0.27.0
+# DSA DB 0.28.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
 
@@ -33,10 +33,27 @@ On `DB_OK`, `hits[i].found` indicates that a row matched. Read
 has `found` set and `valid` clear. The statement retains the last key for
 ordinary re-execution.
 
-A single-table resident SELECT with `WHERE pk BETWEEN ? AND ?` can probe
-the DSA primary-key map for up to 64 consecutive INTEGER keys. Execution
-chooses the path using the actual bound values and table size. Exact probe
-sets also supply counts and row-ID extrema for supported aggregates.
+Resident SELECT, UPDATE and DELETE can probe the DSA primary-key map for
+short INTEGER and BIGINT ranges. The bounds can be inclusive or exclusive.
+The executor considers the bound values and table size and probes at most
+64 consecutive keys. Additional predicates still apply to each candidate.
+
+### Measure and interrupt a query
+
+```sh
+nix run . -- --paged --database demo.db -e 'EXPLAIN ANALYZE SELECT COUNT(*) FROM accounts WHERE id BETWEEN 1 AND 100;'
+```
+
+The result includes the plan, output rows, batches, fetch time in microseconds,
+page reads, decoded rows and rows counted from block metadata. Fetch time
+covers execution while fetching, including blocking operators. Preparation
+and client output are outside this measurement.
+
+Use `--timeout-ms 250` to interrupt long statements at execution checkpoints.
+C applications can install a callback with `db_set_progress_handler`.
+A cancelled staged write discards that statement's changes. Earlier statements
+in the same open transaction retain their effects. Timeouts are cooperative
+and a blocking system call can run past the deadline.
 
 ### Page-backed SQL reads
 
@@ -48,13 +65,17 @@ Use `--paged --load FILE` for an exported snapshot. The paged reader supports
 joins, sparse ROW_ID access and aggregation. Open scans and validates the
 history. Writes use the resident open.
 
-The left input streams. An INNER or LEFT equality join on an ordered right
-primary key can binary-search the block directory and cache one projected
-block. Other joins, including RIGHT and FULL joins, retain the projected
-right rows under the connection memory limit. Put the smaller relation on
-the right of a hash or nested-loop join when the SQL semantics allow it.
-`EXPLAIN` shows `PAGE PRIMARY KEY JOIN PROBE` or `MATERIALIZE PAGED INPUT`.
-`--scan-stats` counts work on both sides.
+The left input streams. Equality joins on an ordered right primary key can
+probe candidate blocks, including for RIGHT and FULL joins. Other joins keep
+projected right rows in memory when they fit and can rescan the right input
+when memory is tight. Repeated scans trade elapsed time for memory. RIGHT and
+FULL joins also need a bitmap to track matches. Use `--join-stats` to see the
+number of streaming scans and `--scan-stats` to see page work on both sides.
+
+For supported row-ID and primary-key predicates, a paged count can add the
+live-row count of a fully covered block and inspect rows at the boundaries.
+`EXPLAIN ANALYZE` reports how many rows were counted from metadata.
+Primary-key MIN and MAX can skip blocks whose bounds cannot improve the result.
 
 ```sh
 nix run . -- --paged --load accounts.snap --integrity-check
@@ -62,7 +83,8 @@ nix run . -- --paged --load accounts.snap --integrity-check
 
 The check validates catalog entries, row IDs, live counts and primary keys.
 A resident check verifies index positions. A paged check reads current rows
-and uses a temporary key set to detect duplicates, including across blocks.
+and checks uniqueness one block at a time for ordered, disjoint key ranges.
+Overlapping ranges require a table-wide key set.
 The CLI checks after an optional SQL script and before saving a snapshot.
 The C entry point is `db_integrity_check(db)`.
 

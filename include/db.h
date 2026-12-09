@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.27.0"
+#define DB_VERSION "0.28.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -114,8 +114,8 @@ db_status_t db_checkpoint(db_t *db);
 /* Repack committed rows and reclaim live database history. */
 db_status_t db_vacuum(db_t *db);
 /* Validate the current catalog, row IDs, live counts and primary keys.
- * On paged readers this scans the logical rows and builds a temporary key
- * set per table, subject to the connection memory limit. */
+ * On paged readers this scans the logical rows and uses a temporary key set
+ * per block for ordered, disjoint ranges, or per table otherwise. */
 db_status_t db_integrity_check(db_t *db);
 /* Save an independent snapshot, atomically replacing path on POSIX.
  * IO_UNCERTAIN means rename succeeded but directory sync failed.
@@ -126,9 +126,9 @@ db_status_t db_open_snapshot(const db_config_t *config, const char *path, db_t *
 
 /* Read-only SQL on an immutable snapshot or an existing live directory.
  * The live reader acquires the normal exclusive lock and recovers its WAL.
- * The left input streams pages. Eligible primary-key joins retain one
- * projected right block. Other paged right inputs retain their projected
- * rows in statement memory until the cursor finishes or resets.
+ * The left input streams pages. Eligible primary-key joins probe right
+ * blocks. Other joins may materialize or rescan their right input.
+ * RIGHT and FULL joins also track matched right slots.
  * Open validates encoding and row IDs without building primary-key indexes.
  * Peak engine memory includes catalog, insert ranges, sparse changed-slot
  * locations, WAL metadata, active cursors and the current decoded rows. */
@@ -186,6 +186,8 @@ size_t db_column_count(const db_stmt_t *stmt);
 const char *db_column_name(const db_stmt_t *stmt, size_t column);
 const char *db_explain(const db_stmt_t *stmt);
 size_t db_join_count(const db_stmt_t *stmt);
+/* Number of forward page scans opened by this join during its last execution. */
+size_t db_join_stream_scans(const db_stmt_t *stmt, size_t stage);
 int db_join_stats(const db_stmt_t *stmt, size_t stage, db_join_stats_t *out);
 
 /* Parameters are anonymous '?' placeholders, numbered from one. Text is
@@ -234,6 +236,12 @@ size_t db_changes(const db_stmt_t *stmt);
 void db_reset(db_stmt_t *stmt);
 /* Cooperative, same-thread cancellation between batch fetches. */
 void db_cancel(db_stmt_t *stmt);
+/* Run a same-thread callback approximately every interval executor work
+ * units. A nonzero return interrupts the operation with DB_CANCELLED.
+ * Use interval=0 or callback=NULL to disable. The callback must not reenter
+ * the handle. Internal scans count toward the same connection-wide interval. */
+typedef int (*db_progress_fn)(void *user);
+void db_set_progress_handler(db_t *db, size_t interval, db_progress_fn callback, void *user);
 void db_finalize(db_stmt_t *stmt);
 
 #ifdef __cplusplus

@@ -753,6 +753,11 @@ void db_disk_key_window(db_stmt_t *s)
                                    &s->page_hi_value, 1, s->page_hi_open);
 }
 
+size_t db_disk_slots(const db_table_t *table)
+{
+    return (size_t)table->disk->slots;
+}
+
 size_t db_disk_count(db_table_t *table)
 {
     return (size_t)table->disk->slots - table->holes;
@@ -776,11 +781,29 @@ int db_disk_edge_id(db_table_t *table, int last, unsigned long *id)
     return 1;
 }
 
+static void add_page_stats(db_page_scan_stats_t *to, const db_page_scan_stats_t *from)
+{
+    to->ranges += from->ranges;
+    to->base_rows += from->base_rows;
+    to->replacements += from->replacements;
+    to->page_reads += from->page_reads;
+}
+
 void db_page_scan_stats(const db_stmt_t *s, db_page_scan_stats_t *out)
 {
+    size_t i;
+    const db_join_t *joins;
     if (!out) return;
     if (!s) { memset(out, 0, sizeof(*out)); return; }
     *out = s->page_stats;
+    joins = (const db_join_t *)s->joins.data;
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        const db_stmt_t *reader;
+        reader = joins[i].page_reader;
+        if (!reader) continue;
+        add_page_stats(out, &reader->page_stats);
+        if (reader->disk_scan) out->page_reads += reader->disk_scan->stream.pager.misses;
+    }
     if (s->disk_scan) out->page_reads += s->disk_scan->stream.pager.misses;
 }
 
@@ -817,6 +840,25 @@ static db_status_t index_reverse_block(db_stmt_t *s, db_disk_scan_t *scan)
     return stream->status;
 }
 
+static db_status_t count_range(db_stmt_t *s, disk_range_t *range, int *covered)
+{
+    db_value_t cells[DB_MAX_COLUMNS], result;
+    db_status_t status;
+    int end;
+    *covered = 0;
+    for (end = 0; end < 2; end++) {
+        s->left_id = end ? range->last_id : range->first_id;
+        if (s->table->primary != DB_NONE)
+            cells[s->table->primary] = end ? range->key_max : range->key_min;
+        status = db_eval(s, s->predicate, cells, &result);
+        if (status != DB_OK) return status;
+        if (result.type != DB_BOOLEAN || !result.u.basic.integer) return DB_OK;
+    }
+    s->covered_count += range->live_count;
+    *covered = 1;
+    return DB_OK;
+}
+
 db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
 {
     db_disk_table_t *disk;
@@ -844,6 +886,7 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
     stream = &scan->stream;
     width = ds_vec_size(&s->table->columns);
     for (;;) {
+        if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
         db_row_destroy(s->db, scan->row, width);
         scan->row = NULL;
         if (!scan->remaining) {
@@ -862,6 +905,12 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
             range = (disk_range_t *)ds_vec_at(&disk->ranges, index);
             if (index < s->scan_first || index >= s->scan_end || !range->live_count ||
                 key_side(s, range)) continue;
+            if (s->count_blocks) {
+                int covered;
+                status = count_range(s, range, &covered);
+                if (status != DB_OK) return status;
+                if (covered) continue;
+            }
             if (!s->where && !s->grouped && !s->distinct && !ds_vec_size(&s->joins) &&
                 !ds_vec_size(&s->order) &&
                 s->matched < s->offset && range->live_count <= s->offset - s->matched) {
@@ -926,6 +975,105 @@ static void table_scan(db_stmt_t *scan, db_t *db, db_table_t *table)
     scan->scan_end = ds_vec_size(&table->disk->ranges);
 }
 
+static int better_edge(const db_value_t *candidate, const db_value_t *best, int last)
+{
+    int cmp;
+    if (best->type == DB_NULL) return 1;
+    cmp = db_compare_values(candidate, best);
+    return last ? cmp > 0 : cmp < 0;
+}
+
+/* Zone bounds remain conservative after edits. Decode the most promising
+ * block first, then inspect other live blocks only if their bound can win. */
+db_status_t db_disk_key_extreme(db_stmt_t *s, int last, db_value_t *out)
+{
+    db_stmt_t scan;
+    disk_range_t *ranges, *range;
+    const db_value_t *row, *bound;
+    db_value_t best_bound;
+    size_t i, n, first, block, pk;
+    db_status_t status;
+    ranges = (disk_range_t *)ds_vec_data(&s->table->disk->ranges);
+    n = ds_vec_size(&s->table->disk->ranges);
+    pk = s->table->primary;
+    db_value_clear(out);
+    db_value_clear(&best_bound);
+    first = DB_NONE;
+    for (i = 0; i < n; i++) {
+        range = &ranges[i];
+        if (!range->live_count) continue;
+        bound = last ? &range->key_max : &range->key_min;
+        if (better_edge(bound, &best_bound, last)) {
+            first = i;
+            best_bound = *bound;
+        }
+    }
+    if (first == DB_NONE) return DB_OK;
+    /* Visit first, then each other block once. */
+    for (i = 0; i < n; i++) {
+        block = i == 0 ? first : (i <= first ? i-1 : i);
+        range = &ranges[block];
+        bound = last ? &range->key_max : &range->key_min;
+        if (!range->live_count || !better_edge(bound, out, last)) continue;
+        table_scan(&scan, s->db, s->table);
+        scan.scan_first = block;
+        scan.scan_end = block + 1;
+        scan.page_columns[pk] = 1;
+        while ((status = db_disk_next(&scan, &row)) == DB_ROW) {
+            if (better_edge(&row[pk], out, last)) *out = row[pk];
+            if (db_compare_values(out, &best_bound) == 0) break;
+        }
+        db_disk_close(&scan);
+        add_page_stats(&s->page_stats, &scan.page_stats);
+        if (status == DB_ROW) return DB_OK;
+        if (status != DB_DONE) return status;
+    }
+    return DB_OK;
+}
+
+static void join_scan(db_stmt_t *scan, db_stmt_t *s, db_join_t *join, size_t block)
+{
+    table_scan(scan, s->db, join->table);
+    if (block != DB_NONE) {
+        scan->scan_first = block;
+        scan->scan_end = block + 1;
+    }
+    memcpy(scan->page_columns, join->page_columns, join->width);
+}
+
+db_status_t db_disk_join_next(db_stmt_t *s, db_join_t *join, size_t block,
+                              const db_value_t **row, size_t *slot)
+{
+    db_status_t status;
+    db_stmt_t *scan;
+    scan = join->page_reader;
+    if (!scan) {
+        scan = (db_stmt_t *)db_alloc(s->db, sizeof(*scan));
+        if (!scan) return db_alloc_error(s->db);
+        join_scan(scan, s, join, block);
+        join->page_reader = scan;
+        join->stream_scans++;
+    }
+    status = db_disk_next(scan, row);
+    if (status == DB_ROW) {
+        join->current_id = scan->left_id;
+        /* Forward scans advance the physical ordinal before returning a row. */
+        *slot = (size_t)(scan->disk_scan->slot - 1);
+    }
+    return status;
+}
+
+void db_disk_join_close(db_stmt_t *s, db_join_t *join)
+{
+    db_stmt_t *scan;
+    scan = join->page_reader;
+    if (!scan) return;
+    db_disk_close(scan);
+    add_page_stats(&s->page_stats, &scan->page_stats);
+    db_free(s->db, scan);
+    join->page_reader = NULL;
+}
+
 /* Retain the columns the join needs, including keys needed for probing.
  * Transfer decoded rows from the cursor. The catalog stays page-backed. */
 db_status_t db_disk_join_rows(db_stmt_t *s, db_join_t *join, size_t block)
@@ -940,12 +1088,7 @@ db_status_t db_disk_join_rows(db_stmt_t *s, db_join_t *join, size_t block)
     status = db_make_table(s->db, join->table->name,
                 (const db_column_t *)ds_vec_data(&join->table->columns), join->width, &copy);
     if (status != DB_OK) return status;
-    table_scan(&scan, s->db, join->table);
-    if (block != DB_NONE) {
-        scan.scan_first = block;
-        scan.scan_end = block + 1;
-    }
-    memcpy(scan.page_columns, join->page_columns, join->width);
+    join_scan(&scan, s, join, block);
     if (copy->primary != DB_NONE) scan.page_columns[copy->primary] = 1;
     while ((status = db_disk_next(&scan, &row)) == DB_ROW) {
         status = append_stored_row(s->db, copy, scan.disk_scan->row, scan.left_id);
@@ -953,10 +1096,7 @@ db_status_t db_disk_join_rows(db_stmt_t *s, db_join_t *join, size_t block)
         if (status != DB_OK) break;
     }
     db_disk_close(&scan);
-    s->page_stats.ranges += scan.page_stats.ranges;
-    s->page_stats.base_rows += scan.page_stats.base_rows;
-    s->page_stats.replacements += scan.page_stats.replacements;
-    s->page_stats.page_reads += scan.page_stats.page_reads;
+    add_page_stats(&s->page_stats, &scan.page_stats);
     if (status != DB_DONE) { db_table_destroy(s->db, copy); return status; }
     copy->last_id = join->table->last_id;
     join->cached_block = block;
@@ -975,7 +1115,8 @@ db_status_t db_disk_check(db_t *db, db_table_t *table)
     db_status_t status;
     const db_value_t *row;
     unsigned long previous;
-    size_t count;
+    size_t count, previous_range;
+    disk_range_t *range;
     if (table->holes > table->disk->slots)
         return db_fail(db, DB_CORRUPT, 0, "invalid page-backed deleted row count");
     table_scan(&scan, db, table);
@@ -984,6 +1125,7 @@ db_status_t db_disk_check(db_t *db, db_table_t *table)
     if (ds_rh_map_init(&keys, &config, 0) != DS_OK) return db_alloc_error(db);
     count = 0;
     previous = 0;
+    previous_range = DB_NONE;
     while ((status = db_disk_next(&scan, &row)) == DB_ROW) {
         if (scan.left_id <= previous || scan.left_id > table->last_id) {
             status = db_fail(db, DB_CORRUPT, 0, "invalid page-backed row ID");
@@ -991,6 +1133,18 @@ db_status_t db_disk_check(db_t *db, db_table_t *table)
         }
         previous = scan.left_id;
         if (table->primary != DB_NONE) {
+            if (table->disk->ordered_keys) {
+                size_t block;
+                block = scan.disk_scan->range - 1;
+                range = (disk_range_t *)ds_vec_at(&table->disk->ranges, block);
+                if (db_compare_values(&row[table->primary], &range->key_min) < 0 ||
+                    db_compare_values(&row[table->primary], &range->key_max) > 0) {
+                    status = db_fail(db, DB_CORRUPT, 0, "primary key outside its block interval");
+                    break;
+                }
+                if (block != previous_range) ds_rh_map_clear(&keys);
+                previous_range = block;
+            }
             if (!db_primary_key(&row[table->primary], &key) || ds_rh_map_contains(&keys, &key)) {
                 status = db_fail(db, DB_CORRUPT, 0, "invalid or duplicate stored primary key");
                 break;

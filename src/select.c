@@ -36,6 +36,7 @@ void db_drop_join_hashes(db_stmt_t *s)
         db_join_t *join;
         join = (db_join_t *)ds_vec_at(&s->joins, i);
         drop_join_hash(s->db, join);
+        db_disk_join_close(s, join);
         db_free(s->db, join->right_matches);
         join->right_matches = NULL;
     }
@@ -83,6 +84,7 @@ static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
     if (!hash->next) return db_alloc_error(s->db);
     /* Reverse insertion preserves scan order within a duplicate-key chain. */
     while (i) {
+        if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
         i--;
         row = db_slot(join_input(join), i)->row;
         if (!row) continue;
@@ -141,6 +143,7 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
     if (s->table && s->table->disk) return db_disk_next(s, row);
     if (s->series) {
         db_series_t *g;
+        if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
         g=s->series;
         if (g->done) return DB_DONE;
         g->cell[0].type=g->type;
@@ -173,6 +176,7 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
         total = s->scan_end - first;
     }
     while (s->position < total) {
+        if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
         if (s->probe_list || s->range_active) i=s->probe_slots[s->id_order<0 ? total-1-s->position : s->position];
         else if (s->lookup) i = s->point_row;
         else if (s->id_order < 0) i = first + (total - 1 - s->position);
@@ -209,31 +213,51 @@ static void fill_merged_keys(db_join_t *join, db_value_t *row)
     }
 }
 
+/* A dense materialized row ordinal or a physical page ordinal can index the
+ * bitmap. A preserving stage chooses one representation before its first hit. */
+static db_status_t next_unmatched(db_stmt_t *s, db_join_t *join, const db_value_t **row)
+{
+    size_t slot;
+    db_status_t status;
+    db_table_t *input;
+    if (join->table->disk && !join->paged_rows) join->streaming = 1;
+    input = join_input(join);
+    for (;;) {
+        if (join->streaming) {
+            status = db_disk_join_next(s, join, DB_NONE, row, &slot);
+            if (status != DB_ROW) {
+                db_disk_join_close(s, join);
+                return status;
+            }
+        } else {
+            if (join->unmatched_position >= ds_vec_size(&input->rows)) return DB_DONE;
+            slot = join->unmatched_position++;
+            *row = db_slot(input, slot)->row;
+            if (!*row) continue;
+            join->current_id = db_slot(input, slot)->id;
+        }
+        if (!join->right_matches || !(join->right_matches[slot/8] & (1U << (slot%8))))
+            return DB_ROW;
+    }
+}
+
 /* Drain right-preserving stages left to right. Each unmatched row supplies
  * a complete prefix to the remaining join stages. join_floor prevents
  * backtracking into the synthetic prefix after its suffix is exhausted. */
 static db_status_t unmatched_right(db_stmt_t *s)
 {
-    size_t slot, i;
+    size_t i;
     db_join_t *j;
-    db_value_t *row;
+    const db_value_t *row;
     db_status_t status;
     while (s->drain_join < ds_vec_size(&s->joins)) {
         j = (db_join_t *)ds_vec_at(&s->joins, s->drain_join);
         if (j->kind == JOIN_RIGHT || j->kind == JOIN_FULL) {
-            if (j->table->disk && !j->paged_rows) {
-                status = db_disk_join_rows(s, j, DB_NONE);
-                if (status != DB_OK) return status;
-            }
-            while (j->unmatched_position < ds_vec_size(&join_input(j)->rows)) {
-                slot = j->unmatched_position++;
-                if (j->right_matches && (j->right_matches[slot/8] & (1U << (slot%8)))) continue;
-                row = db_slot(join_input(j), slot)->row;
-                if (!row) continue;
+            status = next_unmatched(s, j, &row);
+            if (status == DB_ROW) {
                 s->left_id = 0;
                 for (i = 0; i < s->drain_join; i++)
                     ((db_join_t *)ds_vec_at(&s->joins, i))->current_id = 0;
-                j->current_id = db_slot(join_input(j), slot)->id;
                 memset(s->joined_row, 0, j->start * sizeof(*row));
                 memcpy(s->joined_row+j->start, row, j->width * sizeof(*row));
                 fill_merged_keys(j, s->joined_row);
@@ -241,6 +265,7 @@ static db_status_t unmatched_right(db_stmt_t *s)
                 s->join_depth = s->join_floor;
                 return DB_ROW;
             }
+            if (status != DB_DONE) return status;
         }
         s->drain_join++;
     }
@@ -249,20 +274,50 @@ static db_status_t unmatched_right(db_stmt_t *s)
 
 /* Ordered page intervals narrow a primary-key join probe to at most one
  * block. Repeated probes in that block share its projected rows and index. */
-static db_status_t prepare_right_input(db_stmt_t *s, db_join_t *join)
+static db_status_t next_candidate(db_stmt_t *s, db_join_t *join,
+                                  const db_value_t **row, size_t *slot)
 {
-    size_t block;
+    size_t block, bytes_per_row;
     const db_value_t *key;
-    if (!join->table->disk) return DB_OK;
-    block = DB_NONE;
-    if (join->page_probe) {
-        if (join->position) return DB_DONE;
-        key = s->joined_row + join->probe;
-        if (key->type == DB_NULL) return DB_DONE;
-        block = db_disk_key_block(join->table, key);
-        if (block == DB_NONE) return DB_DONE;
+    db_status_t status;
+    if (join->table->disk) {
+        block = DB_NONE;
+        if (join->page_probe && !join->page_reader) {
+            if (join->position) return DB_DONE;
+            key = s->joined_row + join->probe;
+            if (key->type == DB_NULL) return DB_DONE;
+            block = db_disk_key_block(join->table, key);
+            if (block == DB_NONE) return DB_DONE;
+        }
+        if (!join->paged_rows && !join->page_probe) {
+            bytes_per_row = join->width * sizeof(db_value_t) + sizeof(db_row_slot_t);
+            if (db_disk_count(join->table) > (s->db->config.memory_limit - s->db->used) / bytes_per_row)
+                join->streaming = 1;
+        }
+        if (!join->streaming) {
+            status = db_disk_join_rows(s, join, block);
+            if (status == DB_LIMIT) {
+                join->streaming = 1;
+                db_clear_error(s->db);
+            } else if (status != DB_OK) return status;
+        }
+        if (join->streaming)
+            return db_disk_join_next(s, join, block, row, slot);
     }
-    return db_disk_join_rows(s, join, block);
+    if (join->hash_column != DB_NONE && !join->hash && !join->scan_only) {
+        status = build_join_hash(s, join);
+        if (status == DB_LIMIT) {
+            drop_join_hash(s->db, join);
+            join->scan_only = 1;
+            join->stats.hash_fallbacks++;
+            db_clear_error(s->db);
+        } else if (status != DB_OK) return status;
+        else join->stats.hash_builds++;
+    }
+    *row = right_candidate(join, s->joined_row, slot);
+    if (!*row) return DB_DONE;
+    join->current_id = db_slot(join_input(join), *slot)->id;
+    return DB_ROW;
 }
 
 /* Resume the deepest join after a yield. A LEFT input can produce exactly
@@ -277,6 +332,7 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
     size_t slot, count;
     slot = 0;
     for (;;) {
+        if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
         if (s->join_depth == s->join_floor) {
             status = left_next(s, &row);
             if (status == DB_ROW)
@@ -294,23 +350,12 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
         row = NULL;
         if (!join->extended && (join->probe == DB_NONE || join->nulls_match ||
                                s->joined_row[join->probe].type != DB_NULL)) {
-            status = prepare_right_input(s, join);
-            if (status != DB_DONE && status != DB_OK) return status;
-            if (join->hash_column != DB_NONE && !join->hash && !join->scan_only) {
-                status = build_join_hash(s, join);
-                if (status == DB_LIMIT) {
-                    drop_join_hash(s->db, join);
-                    join->scan_only = 1;
-                    join->stats.hash_fallbacks++;
-                    db_clear_error(s->db);
-                } else if (status != DB_OK) return status;
-                else join->stats.hash_builds++;
-            }
-            if (status != DB_DONE) row = right_candidate(join, s->joined_row, &slot);
+            status = next_candidate(s, join, &row, &slot);
+            if (status != DB_ROW && status != DB_DONE) return status;
+            if (status == DB_DONE) row = NULL;
         }
         if (row) {
             join->stats.candidates++;
-            join->current_id = db_slot(join_input(join), slot)->id;
             if ((join->natural || join->using_columns) && !join->hash &&
                 !named_keys_match(join, s->joined_row, row)) continue;
             memcpy(dest, row, join->width * sizeof(*row));
@@ -319,7 +364,8 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
             if (status != DB_ROW) return status;
             if (join->kind == JOIN_RIGHT || join->kind == JOIN_FULL) {
                 if (!join->right_matches) {
-                    count = ds_vec_size(&join_input(join)->rows);
+                    count = join->streaming ? db_disk_slots(join->table) :
+                            ds_vec_size(&join_input(join)->rows);
                     join->right_matches = (unsigned char *)db_calloc(s->db, count/8 + (count%8 != 0), 1);
                     if (!join->right_matches) return db_alloc_error(s->db);
                 }
@@ -332,6 +378,7 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
             join->extended = 1;
             join->current_id = 0;
         } else {
+            db_disk_join_close(s, join);
             join->position = 0;
             join->matched = join->extended = 0;
             s->join_depth--;
@@ -694,6 +741,10 @@ static db_status_t metadata_group(db_stmt_t *s, db_value_t *state)
     db_instruction_t *ins;
     db_column_t *column;
     unsigned long id;
+    int last, have_edge[2];
+    db_value_t edge[2];
+    db_status_t status;
+    have_edge[0] = have_edge[1] = 0;
     if (s->probe_exact) count = s->probe_count;
     else count = s->table->disk ? db_disk_count(s->table) :
                  ds_vec_size(&s->table->rows) - s->table->holes;
@@ -722,6 +773,15 @@ static db_status_t metadata_group(db_stmt_t *s, db_value_t *state)
                 id = count ? db_slot(s->table, s->probe_slots[agg->kind == AGG_MAX ? count-1 : 0])->id : 0;
             else if (!table_edge_id(s->table, agg->kind == AGG_MAX, &id)) return DB_DONE;
             state[i] = db_row_id_value(id);
+        } else if ((agg->kind == AGG_MIN || agg->kind == AGG_MAX) && s->table->disk &&
+                   ins && ins->op == OP_COLUMN && ins->index == s->table->primary) {
+            last = agg->kind == AGG_MAX;
+            if (!have_edge[last]) {
+                status = db_disk_key_extreme(s, last, &edge[last]);
+                if (status != DB_OK) return status;
+                have_edge[last] = 1;
+            }
+            state[i] = edge[last];
         } else return DB_DONE;
     }
     return DB_OK;
@@ -764,6 +824,7 @@ static db_status_t global_group(db_stmt_t *s)
                 present = agg->kind == AGG_COUNT;
                 status = DB_OK;
                 for (i=0; i<n; i++) {
+                    if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
                     if (!slots[i].row || slots[i].row[ins->index].type == DB_NULL) continue;
                     v = slots[i].row[ins->index].u.basic.integer;
                     if (agg->kind == AGG_COUNT || agg->kind == AGG_SUM) {
@@ -790,6 +851,16 @@ static db_status_t global_group(db_stmt_t *s)
     }
     if (status == DB_DONE) {
         status = db_distinct_finish(s, state);
+        if (status == DB_OK && s->covered_count) {
+            size_t i;
+            for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+                if (s->covered_count > (unsigned long)(DB_INTEGER_MAX - state[i].u.basic.integer)) {
+                    status = db_fail(s->db, DB_RANGE, 0, "COUNT exceeds INTEGER range");
+                    break;
+                }
+                state[i].u.basic.integer += (long)s->covered_count;
+            }
+        }
         if (status == DB_OK) status = finish_group(s, NULL, state);
     }
     if (s->transient_rows && !s->hash_view) {
@@ -1108,6 +1179,7 @@ static db_status_t scan_top_column(db_stmt_t *s, size_t col)
     order = (db_order_t *)ds_vec_data(&s->order);
     limit = NULL;
     for (i=0; i<n; i++) {
+        if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
         row = slots[i].row;
         if (!row) continue;
         v = row + col;

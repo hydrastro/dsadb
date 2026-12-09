@@ -1534,7 +1534,13 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
     memset(&p, 0, sizeof(p));
     p.stmt = stmt; p.sql = sql; p.size = size;
     advance(&p);
-    if (take_keyword(&p, "explain")) stmt->explain_only = 1;
+    if (take_keyword(&p, "explain")) {
+        if (take_keyword(&p, "analyze")) p.status = db_prepare_profile(stmt);
+        else stmt->explain_only = 1;
+        if (p.status != DB_OK) return p.status;
+        if (!keyword(&p, "select") && !keyword(&p, "table") && !keyword(&p, "values"))
+            return db_fail(stmt->db, DB_SYNTAX, p.start, "EXPLAIN requires SELECT, TABLE or VALUES");
+    }
     if (take_keyword(&p, "select")) select_rows(&p);
     else if (take_keyword(&p,"values")) values_query(&p);
     else if (take_keyword(&p,"table")) table_query(&p);

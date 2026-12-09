@@ -1,3 +1,18 @@
+# 0.28.0 — low-memory joins and query profiling
+
+- Stream paged right inputs when projected rows exceed the available memory.
+  Extend ordered primary-key probes to RIGHT and FULL joins. Expose streaming
+  scan counts through the C API and CLI.
+- Count fully covered blocks using live-row metadata. Use block bounds for
+  primary-key MIN and MAX. Limit integrity-check key sets to one block when
+  ordered, disjoint bounds permit it.
+- Probe short resident INTEGER and BIGINT primary-key ranges for SELECT,
+  UPDATE and DELETE, including strict bounds and additional predicates.
+- Add EXPLAIN ANALYZE for SELECT, TABLE and VALUES with measured fetch time,
+  output rows, batches, page reads, decoded rows and metadata-counted rows.
+- Add a cooperative C progress handler and per-statement CLI timeouts.
+  Cancelled staged mutations preserve earlier transaction work.
+
 # 0.27.0 — page-backed joins and adaptive primary-key ranges
 
 - Run INNER, LEFT, RIGHT, FULL, CROSS, NATURAL and USING joins on snapshot

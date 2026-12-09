@@ -1,4 +1,26 @@
+#define _POSIX_C_SOURCE 200809L
 #include "internal.h"
+#include <stdio.h>
+#include <time.h>
+
+static const char *const profile_names[] = {
+    "plan", "actual_rows", "batches", "fetch_us", "page_reads", "decoded_rows", "range_count_rows"
+};
+#define PROFILE_COLUMNS (sizeof(profile_names)/sizeof(profile_names[0]))
+
+typedef struct db_profile {
+    db_batch_t batch;
+    db_vector_t vectors[PROFILE_COLUMNS];
+    db_text_t texts[PROFILE_COLUMNS];
+    char numbers[PROFILE_COLUMNS][32];
+    unsigned char valid;
+} db_profile_t;
+
+db_status_t db_prepare_profile(db_stmt_t *s)
+{
+    s->profile = (db_profile_t *)db_arena_alloc(s, sizeof(*s->profile));
+    return s->profile ? DB_OK : db_alloc_error(s->db);
+}
 
 static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock);
 
@@ -230,6 +252,14 @@ size_t db_join_count(const db_stmt_t *stmt)
     return stmt ? ds_vec_size(&stmt->joins) : 0;
 }
 
+size_t db_join_stream_scans(const db_stmt_t *s, size_t stage)
+{
+    const db_join_t *join;
+    if (stage >= db_join_count(s)) return 0;
+    join = (const db_join_t *)ds_vec_at((ds_vec_t *)&s->joins, stage);
+    return join->stream_scans;
+}
+
 int db_join_stats(const db_stmt_t *stmt, size_t stage, db_join_stats_t *out)
 {
     const db_join_t *join;
@@ -250,12 +280,14 @@ size_t db_parameter_count(const db_stmt_t *stmt)
 size_t db_column_count(const db_stmt_t *stmt)
 {
     if (stmt == NULL || stmt->kind != ST_SELECT) return 0;
+    if (stmt->profile) return PROFILE_COLUMNS;
     return stmt->explain_only ? 1 : ds_vec_size(&stmt->projections);
 }
 const char *db_column_name(const db_stmt_t *stmt, size_t column)
 {
     db_projection_t *projection;
     if (stmt == NULL || column >= db_column_count(stmt)) return NULL;
+    if (stmt->profile) return profile_names[column];
     if (stmt->explain_only) return "plan";
     projection = (db_projection_t *)ds_vec_at((ds_vec_t *)&stmt->projections, column);
     return projection->name;
@@ -433,6 +465,7 @@ static void restart_cursor(db_stmt_t *stmt)
     stmt->state = ST_READY;
     stmt->position = stmt->matched = stmt->emitted = stmt->changes = 0;
     stmt->point_row = DB_NONE; stmt->cancelled = 0;
+    stmt->covered_count = 0;
     if (stmt->point_columns) return;
     stmt->join_floor = stmt->drain_join = 0;
     stmt->join_depth = stmt->result_position = 0;
@@ -445,7 +478,8 @@ static void restart_cursor(db_stmt_t *stmt)
         db_join_t *join;
         join = (db_join_t *)ds_vec_at(&stmt->joins, i);
         memset(&join->stats, 0, sizeof(join->stats));
-        join->position = join->unmatched_position = 0;
+        join->position = join->unmatched_position = join->stream_scans = 0;
+        join->streaming = join->page_probe && (join->kind == JOIN_RIGHT || join->kind == JOIN_FULL);
         join->matched = join->extended = join->scan_only = 0;
     }
 }
@@ -470,6 +504,22 @@ void db_reset(db_stmt_t *stmt)
     }
     stmt->vectors = NULL;
     memset(&stmt->batch, 0, sizeof(stmt->batch));
+}
+
+void db_set_progress_handler(db_t *db, size_t interval, db_progress_fn callback, void *user)
+{
+    if (!db) return;
+    db->progress = interval ? callback : NULL;
+    db->progress_user = user;
+    db->progress_remaining = db->progress_interval = interval;
+}
+
+int db_progress_stop(db_t *db)
+{
+    db->progress_remaining = db->progress_interval;
+    if (!db->progress(db->progress_user)) return 0;
+    db_fail(db, DB_CANCELLED, 0, "progress handler interrupted execution");
+    return 1;
 }
 
 void db_cancel(db_stmt_t *stmt) { if (stmt != NULL) stmt->cancelled = 1; }
@@ -653,6 +703,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_change_t *record)
         }
     }
     for (i = 0; ; i++) {
+        if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; goto done; }
         if (stmt->insert_source) {
             if (!batch || source_row == batch->row_count) {
                 status = db_next(stmt->insert_source, &batch);
@@ -859,7 +910,8 @@ static db_status_t batch_create(db_stmt_t *stmt)
     db_vector_t *vector;
     db_projection_t *projection;
     db_type_t type;
-    count = db_column_count(stmt); capacity = stmt->point_columns ? 1 : stmt->db->config.batch_rows;
+    count = stmt->explain_only ? 1 : ds_vec_size(&stmt->projections);
+    capacity = stmt->point_columns ? 1 : stmt->db->config.batch_rows;
     stmt->batch.column_count = count;
     if (stmt->vectors == NULL)
         stmt->vectors = (db_vector_t *)db_calloc(stmt->db, count, sizeof(*stmt->vectors));
@@ -1027,50 +1079,70 @@ static void probe_membership(db_stmt_t *s)
 
 #define KEY_RANGE_PROBES 64
 
+/* Subtract the stored signed keys in their little-endian representation.
+ * A nonzero high byte proves the span is too wide for enumeration. */
+static size_t key_distance(const db_key_t *first, const db_key_t *last)
+{
+    size_t i, low;
+    int difference, borrow;
+    low = 0;
+    borrow = 0;
+    for (i = 0; i < sizeof(first->bytes); i++) {
+        difference = (int)last->bytes[i] - (int)first->bytes[i] - borrow;
+        borrow = difference < 0;
+        if (borrow) difference += 256;
+        if (!i) low = (size_t)difference;
+        else if (difference) return 256;
+    }
+    return low;
+}
+
+static void advance_key(db_key_t *key)
+{
+    size_t i;
+    for (i = 0; i < sizeof(key->bytes); i++)
+        if (++key->bytes[i]) break;
+}
+
 static void probe_key_range(db_stmt_t *s)
 {
-    const db_expr_t *lower;
-    db_value_t lo, hi, key;
-    long first, last, swap;
-    size_t i, slot;
-    unsigned long span;
-    lower = s->key_range->left->next;
-    lo = bound_value(s, lower);
-    hi = bound_value(s, lower->next);
+    db_value_t lo, hi, swap;
+    db_key_t first, last;
+    size_t i, count, *slot;
+    int cmp, exact;
     s->range_active = s->probe_exact = 0;
     s->probe_count = 0;
+    lo = bound_value(s, s->page_key_lower);
+    hi = bound_value(s, s->page_key_upper);
     if (lo.type == DB_NULL || hi.type == DB_NULL) {
-        s->range_active = s->probe_exact = 1;
+        s->range_active = 1;
         return;
     }
-    if (lo.type != DB_INTEGER || hi.type != DB_INTEGER) return;
-    first = lo.u.basic.integer;
-    last = hi.u.basic.integer;
-    if (last < first) {
-        if (s->key_range->op != OP_BETWEEN_SYMMETRIC) {
-            s->range_active = s->probe_exact = 1;
-            return;
-        }
-        swap = first; first = last; last = swap;
+    cmp = db_compare_values(&lo, &hi);
+    if (cmp > 0) {
+        if (!s->page_key_symmetric) { s->range_active = 1; return; }
+        swap = lo; lo = hi; hi = swap;
     }
-    span = (unsigned long)last - (unsigned long)first;
-    if (span >= KEY_RANGE_PROBES || span >= ds_vec_size(&s->table->rows)) return;
-    if (!s->probe_slots) {
+    if (!db_primary_key(&lo, &first) || !db_primary_key(&hi, &last)) return;
+    count = key_distance(&first, &last) + 1;
+    if (s->page_lo_open) { advance_key(&first); count--; }
+    if (s->page_hi_open && count) count--;
+    if (count > KEY_RANGE_PROBES || count > ds_vec_size(&s->table->rows)) return;
+    if (!s->probe_slots && count) {
         s->probe_slots = (size_t *)db_alloc(s->db, KEY_RANGE_PROBES * sizeof(size_t));
-        if (!s->probe_slots) {
-            db_clear_error(s->db);
-            return; /* A full scan can still run within the remaining memory. */
-        }
+        if (!s->probe_slots) { db_clear_error(s->db); return; }
     }
-    key = lo;
-    for (i = 0; i <= span; i++) {
-        key.u.basic.integer = first + (long)i;
-        slot = resident_point_slot(s, &key);
-        if (slot != DB_NONE) s->probe_slots[s->probe_count++] = slot;
+    for (i = 0; i < count; i++) {
+        slot = (size_t *)ds_rh_map_get(&s->table->index, &first);
+        if (slot) s->probe_slots[s->probe_count++] = *slot;
+        advance_key(&first);
     }
     if (s->probe_count > 1)
         qsort(s->probe_slots, s->probe_count, sizeof(size_t), compare_slots);
-    s->range_active = s->probe_exact = 1;
+    /* Conjunctions may contain additional conditions beyond the chosen bounds. */
+    exact = s->where->op == OP_BETWEEN || s->where->op == OP_BETWEEN_SYMMETRIC;
+    s->range_active = 1;
+    s->probe_exact = exact;
 }
 
 db_status_t db_execute(db_stmt_t *stmt)
@@ -1304,7 +1376,7 @@ static db_status_t fetch_point(db_stmt_t *s)
     return DB_ROW;
 }
 
-db_status_t db_next(db_stmt_t *stmt, const db_batch_t **out)
+static db_status_t fetch_batch(db_stmt_t *stmt, const db_batch_t **out)
 {
     db_status_t status;
     if (out != NULL) *out = NULL;
@@ -1312,6 +1384,7 @@ db_status_t db_next(db_stmt_t *stmt, const db_batch_t **out)
     db_clear_error(stmt->db);
     if (stmt->state == ST_DONE) return DB_DONE;
     if (stmt->state != ST_RUNNING) return db_fail(stmt->db, DB_STATE, 0, "execute a valid statement before fetching");
+    if (DB_INTERRUPTED(stmt->db)) { status = DB_CANCELLED; goto failed; }
     if (stmt->cancelled) {
         status = db_fail(stmt->db, DB_CANCELLED, 0, "query cancelled"); goto failed;
     }
@@ -1341,6 +1414,66 @@ failed:
     release_guard(stmt); stmt->state = ST_FAILED;
     stmt->batch.row_count = 0;
     return status;
+}
+
+/* Profile the ordinary fetch path, including any blocking operators. The
+ * caller receives a single independent row after the read guard is released. */
+db_status_t db_next(db_stmt_t *s, const db_batch_t **out)
+{
+    db_profile_t *p;
+    const db_batch_t *batch;
+    struct timespec begin, end;
+    db_status_t status;
+    db_page_scan_stats_t pages;
+    size_t i;
+    unsigned long rows, batches;
+    double micros;
+    if (!s || !out || !s->profile || s->state != ST_RUNNING)
+        return fetch_batch(s, out);
+    *out = NULL;
+    if (clock_gettime(CLOCK_MONOTONIC, &begin) != 0) {
+        release_guard(s);
+        s->state = ST_FAILED;
+        return db_fail(s->db, DB_ERROR, 0, "cannot read profiling clock");
+    }
+    rows = batches = 0;
+    while ((status = fetch_batch(s, &batch)) == DB_ROW) {
+        if (batch->row_count > ULONG_MAX - rows) {
+            release_guard(s);
+            s->state = ST_FAILED;
+            return db_fail(s->db, DB_RANGE, 0, "profile row count overflow");
+        }
+        rows += (unsigned long)batch->row_count;
+        batches++;
+    }
+    if (status != DB_DONE) return status;
+    if (clock_gettime(CLOCK_MONOTONIC, &end) != 0) {
+        s->state = ST_FAILED;
+        return db_fail(s->db, DB_ERROR, 0, "cannot read profiling clock");
+    }
+    micros = (double)(end.tv_sec - begin.tv_sec) * 1000000.0 +
+             (double)(end.tv_nsec - begin.tv_nsec) / 1000.0;
+    p = s->profile;
+    db_page_scan_stats(s, &pages);
+    sprintf(p->numbers[1], "%lu", rows);
+    sprintf(p->numbers[2], "%lu", batches);
+    sprintf(p->numbers[3], "%.0f", micros);
+    sprintf(p->numbers[4], "%lu", pages.page_reads);
+    sprintf(p->numbers[5], "%lu", pages.base_rows);
+    sprintf(p->numbers[6], "%lu", (unsigned long)s->covered_count);
+    p->valid = 1;
+    for (i = 0; i < PROFILE_COLUMNS; i++) {
+        p->texts[i].data = i ? p->numbers[i] : s->plan;
+        p->texts[i].size = strlen(p->texts[i].data);
+        p->vectors[i].type = i ? DB_BIGINT : DB_TEXT;
+        p->vectors[i].valid = &p->valid;
+        p->vectors[i].texts = &p->texts[i];
+    }
+    p->batch.column_count = PROFILE_COLUMNS;
+    p->batch.row_count = 1;
+    p->batch.columns = p->vectors;
+    *out = &p->batch;
+    return DB_ROW;
 }
 
 db_status_t db_lookup_integers(db_stmt_t *s, const long *keys, size_t count,

@@ -2401,8 +2401,68 @@ static void test_adaptive_key_range(void)
     close_db(db);
 }
 
+static int stop_after_two(void *user)
+{
+    size_t *calls;
+    calls = (size_t *)user;
+    return ++*calls == 2;
+}
+
+static void test_profile_and_interrupt(void)
+{
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    size_t calls;
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE p(k BIGINT PRIMARY KEY,v INT)");
+    execute(db, "INSERT INTO p SELECT value,value FROM generate_series(-100,100)");
+    execute(db, "INSERT INTO p VALUES(9223372036854775807,1),(-9223372036854775808,2)");
+    scalar(db, "SELECT COUNT(*) FROM p WHERE k>=9223372036854775806 AND k<=9223372036854775807",
+           DB_INTEGER, 1);
+    scalar(db, "SELECT COUNT(*) FROM p WHERE k BETWEEN -9223372036854775808 AND -9223372036854775807",
+           DB_INTEGER, 1);
+    scalar(db, "SELECT COUNT(*) FROM p WHERE -5<k AND k<5 AND v>=0", DB_INTEGER, 5);
+    scalar(db, "SELECT COUNT(*) FROM p WHERE k>-1 AND k<0", DB_INTEGER, 0);
+    execute(db, "BEGIN");
+    CHECK(execute(db, "UPDATE p SET k=k+1000 WHERE -5<k AND k<5 AND v>=0") == 5);
+    CHECK(execute(db, "DELETE FROM p WHERE k BETWEEN SYMMETRIC 1003 AND 1001") == 3);
+    CHECK(db_integrity_check(db) == DB_OK);
+    execute(db, "ROLLBACK");
+    CHECK(db_integrity_check(db) == DB_OK);
+    s = prepare(db, "EXPLAIN ANALYZE SELECT v FROM p WHERE k BETWEEN ? AND ?");
+    CHECK(db_column_count(s) == 7 && !strcmp(db_column_name(s, 1), "actual_rows"));
+    CHECK(db_execute(s) == DB_STATE);
+    CHECK(db_bind_integer(s, 1, -3) == DB_OK && db_bind_integer(s, 2, 4) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 1);
+    CHECK(b->columns[1].type == DB_BIGINT && !strcmp(b->columns[1].texts[0].data, "8"));
+    CHECK(db_next(s, &b) == DB_DONE);
+    CHECK(db_bind_null(s, 2) == DB_OK && db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    CHECK(!strcmp(b->columns[1].texts[0].data, "0"));
+    db_finalize(s);
+    s = prepare(db, "EXPLAIN ANALYZE SELECT SUM(v) FROM p");
+    calls = 0; db_set_progress_handler(db, 3, stop_after_two, &calls);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_CANCELLED && b == NULL && calls == 2);
+    db_set_progress_handler(db, 0, NULL, NULL);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    db_finalize(s);
+    execute(db, "BEGIN");
+    execute(db, "UPDATE p SET v=44 WHERE k=0");
+    s = prepare(db, "UPDATE p SET v=99 WHERE v>=0");
+    calls = 0; db_set_progress_handler(db, 2, stop_after_two, &calls);
+    CHECK(db_execute(s) == DB_CANCELLED && db_in_transaction(db));
+    db_set_progress_handler(db, 0, NULL, NULL);
+    db_finalize(s);
+    scalar(db, "SELECT v FROM p WHERE k=0", DB_INTEGER, 44);
+    scalar(db, "SELECT v FROM p WHERE k=1", DB_INTEGER, 1);
+    execute(db, "ROLLBACK");
+    expect_error(db, "EXPLAIN ANALYZE DELETE FROM p", DB_SYNTAX);
+    close_db(db);
+}
+
 int main(void)
 {
+    test_profile_and_interrupt();
     test_adaptive_key_range();
     test_indexed_point_reads();
     test_schema_lifetimes();

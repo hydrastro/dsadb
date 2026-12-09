@@ -609,7 +609,7 @@ static void plan_page_key(db_stmt_t *s, db_expr_t *expr)
     db_expr_t *column, *bound;
     db_op_t op;
     int reversed, less;
-    if (!s->table || !s->table->disk || s->table->primary == DB_NONE ||
+    if (!s->table || s->series || s->info || s->table->primary == DB_NONE ||
         s->page_key_symmetric) return;
     op = expr->op;
     column = expr->left;
@@ -711,10 +711,10 @@ static db_status_t bind_joins(db_stmt_t *s)
         if (status != DB_OK) return status;
         status = plan_equality(s, join, join->on);
         if (status != DB_OK) return status;
-        if (join->table->disk && join->probe != DB_NONE && join->hash_column == DB_NONE &&
-            (join->kind == JOIN_INNER || join->kind == JOIN_LEFT) && db_disk_keys_ordered(join->table)) {
-            join->page_probe = 1;
+        if (join->table->disk) {
             s->transient_rows = 1;
+            join->page_probe = join->probe != DB_NONE && join->hash_column == DB_NONE &&
+                               db_disk_keys_ordered(join->table);
         }
     }
     if (ds_vec_size(&s->joins)) {
@@ -790,10 +790,11 @@ static db_status_t describe_plan(db_stmt_t *s)
     if (s->probe_list && s->table->disk) access = "PAGE PRIMARY KEY MULTI-PROBE";
     if (s->probe_row_id) access = s->table->disk ? "PAGE ROW ID MULTI-PROBE" : "ROW ID MULTI-PROBE";
     if (s->key_range) access = "ADAPTIVE PRIMARY KEY RANGE";
-    if (s->page_key_lower || s->page_key_upper) access = "PAGE RANGE USING PRIMARY KEY";
+    if (s->table && s->table->disk && (s->page_key_lower || s->page_key_upper))
+        access = "PAGE RANGE USING PRIMARY KEY";
     group = "";
     if (s->grouped) {
-        if (!ds_vec_size(&s->groups)) group = " | AGGREGATE";
+        if (!ds_vec_size(&s->groups)) group = s->count_blocks ? " | PAGE RANGE COUNT" : " | AGGREGATE";
         else if (!s->sort_memory) group = " | HASH GROUP";
         else if (!s->distinct && !ds_vec_size(&s->order)) group = " | SORT GROUP STREAM";
         else group = " | SORT GROUP";
@@ -806,7 +807,7 @@ static db_status_t describe_plan(db_stmt_t *s)
            ds_vec_size(&s->order) && !s->sorted_distinct ?
            (adaptive_top_n ? " | SORT (ADAPTIVE TOP-N)" : " | SORT") : "";
     n = strlen(access) + strlen(group) + strlen(distinct) + strlen(sort) + 1;
-    page_build = " | MATERIALIZE PAGED INPUT";
+    page_build = " | MATERIALIZE PAGED INPUT OR STREAM";
     page_probe = " | PAGE PRIMARY KEY JOIN PROBE";
     for (i = 0; i < ds_vec_size(&s->joins); i++) {
         join = (db_join_t *)ds_vec_at(&s->joins, i);
@@ -928,19 +929,57 @@ static db_status_t plan_membership(db_stmt_t *s, db_expr_t *expr)
     return DB_OK;
 }
 
-/* Decide at execute time whether two bound INTEGER endpoints describe a
- * short enough interval for direct probes of the resident primary-key map. */
+/* Prefer an exact point or membership lookup. A short two-sided range can
+ * use the same map for SELECT or staged DML, retaining any residual filter. */
 static void plan_key_range(db_stmt_t *s)
 {
-    db_expr_t *expr, *column, *lo;
-    expr = s->where;
-    if (s->kind != ST_SELECT || !expr || !s->table || s->table->disk ||
-        s->info || s->series || s->table->primary == DB_NONE || ds_vec_size(&s->joins) ||
-        (expr->op != OP_BETWEEN && expr->op != OP_BETWEEN_SYMMETRIC)) return;
-    column = expr->left;
-    lo = column->next;
-    if (column->op == OP_COLUMN && column->index == s->table->primary &&
-        is_bound_value(lo) && is_bound_value(lo->next)) s->key_range = expr;
+    if (!s->table || s->table->disk || s->lookup || s->probe_list ||
+        !s->page_key_lower || !s->page_key_upper || ds_vec_size(&s->joins)) return;
+    s->key_range = s->where;
+}
+
+/* Each conjunct must describe an interval on a stored key or row ID.
+ * Then success at both ends of a block proves membership for every row. */
+static int key_interval(db_table_t *table, db_expr_t *expr)
+{
+    db_expr_t *col, *bound;
+    if (expr->op == OP_AND)
+        return key_interval(table, expr->left) && key_interval(table, expr->right);
+    col = expr->left;
+    if (expr->op == OP_BETWEEN || expr->op == OP_BETWEEN_SYMMETRIC) {
+        bound = col->next;
+        if (!is_bound_value(bound) || !is_bound_value(bound->next)) return 0;
+    } else {
+        if (expr->op != OP_EQ && expr->op != OP_NOT_DISTINCT &&
+            (expr->op < OP_LT || expr->op > OP_GE)) return 0;
+        bound = expr->right;
+        if (is_bound_value(col)) { bound = col; col = expr->right; }
+        if (!is_bound_value(bound)) return 0;
+    }
+    return col->op == OP_ROW_ID || (col->op == OP_COLUMN && col->index == table->primary);
+}
+
+static int plan_block_counts(db_stmt_t *s)
+{
+    size_t i;
+    db_aggregate_t *agg;
+    db_instruction_t *ins;
+    db_column_t *column;
+    if (!s->table || !s->table->disk || !s->where || ds_vec_size(&s->joins) ||
+        ds_vec_size(&s->groups) || !ds_vec_size(&s->aggregates) || !key_interval(s->table, s->where))
+        return 0;
+    for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        if (agg->kind != AGG_COUNT || agg->filter || agg->distinct) return 0;
+        if (!agg->argument) continue;
+        if (ds_vec_size(&agg->argument->code) != 1) return 0;
+        ins = (db_instruction_t *)ds_vec_data(&agg->argument->code);
+        if (ins->op == OP_ROW_ID) continue;
+        if (ins->op != OP_COLUMN) return 0;
+        column = (db_column_t *)ds_vec_at(&s->table->columns, ins->index);
+        if (!column->not_null) return 0;
+    }
+    return 1;
 }
 
 static db_status_t plan_point_projection(db_stmt_t *s)
@@ -962,7 +1001,7 @@ static db_status_t plan_point_projection(db_stmt_t *s)
     if (n == 1 && s->point_columns[0] != DB_NONE && s->lookup->op == OP_PARAM && db_parameter_count(s) == 1) {
         db_column_t *col;
         col = (db_column_t *)ds_vec_at(&s->table->columns, s->point_columns[0]);
-        s->integer_point_api = col->type == DB_INTEGER;
+        s->integer_point_api = !s->profile && col->type == DB_INTEGER;
     }
     return DB_OK;
 }
@@ -1098,9 +1137,10 @@ db_status_t db_compile(db_stmt_t *s)
     /* Pruning a left row could make its matching right row appear unmatched,
      * which matters for null-safe WHERE conditions on the extended prefix. */
     if (!s->preserves_right) plan_equality(s, NULL, s->where);
-    plan_key_range(s);
+    s->count_blocks = plan_block_counts(s);
     status=plan_membership(s, s->where);
     if (status!=DB_OK) return status;
+    plan_key_range(s);
     status=plan_point_projection(s);
     if (status!=DB_OK) return status;
     if (s->transient_rows && !s->sort_memory && (s->grouped || s->distinct)) {

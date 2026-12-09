@@ -1,4 +1,6 @@
+#define _POSIX_C_SOURCE 200809L
 #include "db.h"
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,11 +60,11 @@ static void print_join_stats(const db_stmt_t *s)
     db_join_stats_t stats;
     for (i = 0; i < db_join_count(s); i++) {
         db_join_stats(s, i, &stats);
-        fprintf(stderr, "join=%lu keys=%lu builds=%lu probes=%lu fallbacks=%lu candidates=%lu matches=%lu\n",
+        fprintf(stderr, "join=%lu keys=%lu builds=%lu probes=%lu fallbacks=%lu candidates=%lu matches=%lu stream_scans=%lu\n",
                 (unsigned long)(i + 1), (unsigned long)stats.key_columns,
                 (unsigned long)stats.hash_builds, (unsigned long)stats.hash_probes,
                 (unsigned long)stats.hash_fallbacks, (unsigned long)stats.candidates,
-                (unsigned long)stats.matches);
+                (unsigned long)stats.matches, (unsigned long)db_join_stream_scans(s, i));
     }
 }
 
@@ -115,7 +117,24 @@ static db_status_t snapshot_row(void *user, unsigned long row_id, const db_batch
     return ferror(stdout) ? DB_IO : DB_OK;
 }
 
-static int run_statement(db_t *db, const char *sql, int show_stats)
+typedef struct query_timeout {
+    struct timespec start;
+    size_t milliseconds;
+} query_timeout_t;
+
+static int timeout_elapsed(void *user)
+{
+    query_timeout_t *limit;
+    struct timespec now;
+    double elapsed;
+    limit = (query_timeout_t *)user;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 1;
+    elapsed = (double)(now.tv_sec - limit->start.tv_sec) * 1000.0 +
+              (double)(now.tv_nsec - limit->start.tv_nsec) / 1000000.0;
+    return elapsed >= (double)limit->milliseconds;
+}
+
+static int run_statement(db_t *db, const char *sql, int show_stats, query_timeout_t *timeout)
 {
     db_stmt_t *stmt;
     const db_batch_t *batch;
@@ -123,6 +142,9 @@ static int run_statement(db_t *db, const char *sql, int show_stats)
     size_t col;
     status = db_prepare(db, sql, &stmt);
     if (status != DB_OK) { report_error(db); return 0; }
+    if (timeout->milliseconds && clock_gettime(CLOCK_MONOTONIC, &timeout->start) != 0) {
+        fputs("cannot read timeout clock\n", stderr); db_finalize(stmt); return 0;
+    }
     status = db_execute(stmt);
     if (status != DB_OK) { report_error(db); db_finalize(stmt); return 0; }
     if (db_column_count(stmt) == 0) printf("OK %lu\n", (unsigned long)db_changes(stmt));
@@ -147,7 +169,7 @@ static int run_statement(db_t *db, const char *sql, int show_stats)
     return 1;
 }
 
-static int run_script(db_t *db, const char *argument, int show_stats)
+static int run_script(db_t *db, const char *argument, int show_stats, query_timeout_t *timeout)
 {
     char *buffer;
     size_t used;
@@ -182,7 +204,7 @@ static int run_script(db_t *db, const char *argument, int show_stats)
         else if (ch == '\'' || ch == '"') { quote = ch; meaningful = 1; }
         else if (ch == ';') {
             buffer[used] = '\0';
-            if (meaningful && !run_statement(db, buffer, show_stats)) { ok = 0; break; }
+            if (meaningful && !run_statement(db, buffer, show_stats, timeout)) { ok = 0; break; }
             used = 0; meaningful = 0;
         } else if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' && ch != '\f') meaningful = 1;
         previous = ch;
@@ -190,7 +212,7 @@ static int run_script(db_t *db, const char *argument, int show_stats)
     }
     if (ok && argument == NULL && ferror(stdin)) { fputs("input error\n", stderr); ok = 0; }
     if (ok && used != 0 && (meaningful || quote || comment == 2)) {
-        buffer[used] = '\0'; ok = run_statement(db, buffer, show_stats);
+        buffer[used] = '\0'; ok = run_statement(db, buffer, show_stats, timeout);
     }
     free(buffer);
     return ok;
@@ -226,12 +248,14 @@ int main(int argc, char **argv)
     db_status_t status;
     size_t sort_memory;
     db_config_t config;
+    query_timeout_t timeout;
     db_memory_stats_t memory;
     const char *visit_path, *visit_table;
     int memory_set, show_memory, paged, integrity;
     int ok, i, sort_set, show_stats;
     const char *temp_directory;
     db_config_init(&config);
+    timeout.milliseconds = 0;
     memory_set = show_memory = paged = integrity = 0;
     visit_path = visit_table = NULL;
     temp_directory = NULL; show_stats = 0;
@@ -249,6 +273,9 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--memory-stats")) { show_memory = 1; continue; }
         if (i + 1 == argc) goto usage;
         if (strcmp(argv[i], "-e") == 0 && argument == NULL) argument = argv[++i];
+        else if (!strcmp(argv[i], "--timeout-ms")) {
+            if (!parse_bytes(argv[++i], &timeout.milliseconds)) goto usage;
+        }
         else if (strcmp(argv[i], "--database") == 0 && directory == NULL) directory = argv[++i];
         else if (strcmp(argv[i], "--load") == 0 && load_path == NULL) load_path = argv[++i];
         else if (strcmp(argv[i], "--save") == 0 && save_path == NULL) save_path = argv[++i];
@@ -267,7 +294,7 @@ int main(int argc, char **argv)
         } else goto usage;
     }
     if (visit_path) {
-        if (integrity || paged || argument || directory || load_path || save_path || sort_set || temp_directory || show_stats)
+        if (timeout.milliseconds || integrity || paged || argument || directory || load_path || save_path || sort_set || temp_directory || show_stats)
             goto usage;
         if (!visit_table) puts("table\tcolumns\trows");
         status = db_visit_snapshot_stats(&config, visit_path, visit_table,
@@ -295,7 +322,9 @@ int main(int argc, char **argv)
     if (temp_directory && db_set_temp_directory(db, temp_directory) != DB_OK) {
         report_error(db); db_close(db); return EXIT_FAILURE;
     }
-    ok = integrity && !argument && isatty(STDIN_FILENO) ? 1 : run_script(db, argument, show_stats);
+    if (timeout.milliseconds) db_set_progress_handler(db, 128, timeout_elapsed, &timeout);
+    ok = integrity && !argument && isatty(STDIN_FILENO) ? 1 : run_script(db, argument, show_stats, &timeout);
+    db_set_progress_handler(db, 0, NULL, NULL);
     if (ok && db_in_transaction(db)) {
         fputs("uncommitted transaction at end of script; rolled back\n", stderr); ok = 0;
     }
@@ -311,6 +340,6 @@ int main(int argc, char **argv)
     db_close(db);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 usage:
-    fputs("usage: dsadb [--memory-limit BYTES] [--memory-stats] [--integrity-check] [--paged] [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--sort-stats] [--join-stats] [--scan-stats] [-e 'SQL; ...'] | [--memory-limit BYTES] [--memory-stats] (--list-snapshot FILE | --scan-snapshot FILE TABLE) | --version\n", stderr);
+    fputs("usage: dsadb [--timeout-ms MS] [--memory-limit BYTES] [--memory-stats] [--integrity-check] [--paged] [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--sort-stats] [--join-stats] [--scan-stats] [-e 'SQL; ...'] | [--memory-limit BYTES] [--memory-stats] (--list-snapshot FILE | --scan-snapshot FILE TABLE) | --version\n", stderr);
     return EXIT_FAILURE;
 }
