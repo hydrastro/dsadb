@@ -1,4 +1,7 @@
-# DSA DB 0.33.0
+# DSA DB 0.33.1
+
+Run `nix run .#benchmark-parallel` for multi-process reads and see [the network benchmark guide](bench/network/README.md) for shared-table TCP tests.
+
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
 

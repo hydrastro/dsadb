@@ -24,6 +24,15 @@
             filter = path: type: type == "regular" &&
               (pkgs.lib.hasSuffix ".py" path || pkgs.lib.hasSuffix ".sh" path);
           };
+          parallelBench = python: pkgs.writeShellApplication {
+            name = "dsadb-benchmark-parallel";
+            runtimeInputs = [ python ];
+            text = ''
+              export DSADB_BIN=${packages.dsadb}/bin/dsadb
+              export DSADB_LIB=${packages.dsadb}/lib/libdsadb.so
+              exec python ${benchScripts}/parallel.py "$@"
+            '';
+          };
           runner = mode:
             let
               postgres = builtins.elem mode [ "all" "servers" "durable" "quick" "postgres" ];
@@ -63,7 +72,7 @@
 
           dsadb = pkgs.stdenv.mkDerivation {
             pname = "dsadb";
-            version = "0.33.0";
+            version = "0.33.1";
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter = path: type:
@@ -114,6 +123,8 @@
           benchmark-mariadb = runner "mariadb";
           benchmark-all = runner "all";
           bench = benchmark-all;
+          benchmark-parallel = parallelBench pkgs.python3;
+          benchmark-tcp = parallelBench (pkgs.python3.withPackages (ps: [ ps.psycopg ps.pymysql ]));
           benchmark-embedded = runner "embedded";
           benchmark-quick = runner "quick";
           default = dsadb;

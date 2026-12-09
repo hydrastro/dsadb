@@ -1,5 +1,7 @@
 # Benchmarking DSADB
 
+For process scaling, TCP contention, and Docker/Podman or two-host runs, see [parallel benchmarks](network/README.md).
+
 `make bench` measures CPU time for a prepared primary-key lookup versus a
 forced full scan inside DSADB. Run it when changing the planner or lookup path.
 

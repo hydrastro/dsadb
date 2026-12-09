@@ -35,11 +35,12 @@ class Batch(C.Structure):
 class DsaDb:
     """Integer-only adapter for this workload's SQL and result shape."""
 
-    def __init__(self, path, live_path=None):
+    def __init__(self, path, live_path=None, *, snapshot=None):
         self.lib = C.CDLL(str(Path(path).resolve()))
         pointer = C.c_void_p
         signatures = {
             "db_open": ([pointer, C.POINTER(pointer)], C.c_int),
+            "db_open_snapshot_reader": ([pointer, C.c_char_p, C.POINTER(pointer)], C.c_int),
             "db_open_live": ([pointer, C.c_char_p, C.POINTER(pointer)], C.c_int),
             "db_close": ([pointer], C.c_int),
             "db_prepare": ([pointer, C.c_char_p, C.POINTER(pointer)], C.c_int),
@@ -54,8 +55,12 @@ class DsaDb:
             fn.argtypes, fn.restype = args, result
         self.db = pointer()
         self.statements = {}
-        status = (self.lib.db_open(None, C.byref(self.db)) if live_path is None
-                  else self.lib.db_open_live(None, os.fsencode(live_path), C.byref(self.db)))
+        if snapshot is not None:
+            status = self.lib.db_open_snapshot_reader(None, os.fsencode(snapshot), C.byref(self.db))
+        elif live_path is not None:
+            status = self.lib.db_open_live(None, os.fsencode(live_path), C.byref(self.db))
+        else:
+            status = self.lib.db_open(None, C.byref(self.db))
         self.require(status, "open")
 
     @staticmethod

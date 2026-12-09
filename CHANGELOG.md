@@ -1,3 +1,7 @@
+# 0.33.1 — process scaling and shared-table TCP benchmarks
+
+Eight verified read workloads and three transaction workloads, per-process connections, a start barrier, CSV/JSONL, Compose services and configurable local server readiness timeouts.
+
 # 0.33.0 — wildcard output aliases
 
 - Add RENAME to qualified and unqualified star projections, individually
