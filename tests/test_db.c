@@ -701,6 +701,68 @@ static void test_snapshot_allocations(const char *path)
     printf("snapshot allocation failures checked: %lu\n", (unsigned long)failures);
 }
 
+/* Interleaved prepared cursors have independent frames and batch text.
+ * Exercise every allocation during open and during sorted group execution. */
+static void test_page_cursors(const char *path)
+{
+    db_t *db;
+    db_stmt_t *one, *all;
+    const db_batch_t *a, *b;
+    db_config_t config;
+    db_page_scan_stats_t stats;
+    fault_allocator_t fault;
+    db_status_t rc;
+    size_t i;
+    db_config_init(&config);
+    config.batch_rows = 1;
+    memset(&fault, 0, sizeof(fault));
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    for (i = 1; i < 500; i++) {
+        fault.calls = 0; fault.fail_at = i;
+        rc = db_open_snapshot_reader(&config, path, &db);
+        if (rc == DB_OK) break;
+        CHECK(rc == DB_NOMEM && !db && !fault.blocks);
+    }
+    CHECK(i < 500);
+    fault.fail_at = 0; diagnostic_db = db;
+    CHECK(db_checkpoint(db) == DB_STATE && db_vacuum(db) == DB_STATE);
+    CHECK(db_save_snapshot(db, path) == DB_STATE);
+    one = prepare(db, "SELECT s FROM t WHERE ROW_ID()=?");
+    all = prepare(db, "SELECT s FROM t ORDER BY ROW_ID()");
+    CHECK(db_bind_integer(one, 1, 2) == DB_OK && db_execute(one) == DB_OK);
+    CHECK(db_execute(all) == DB_OK && db_next(all, &a) == DB_ROW);
+    CHECK(db_next(one, &b) == DB_ROW && !memcmp(b->columns[0].texts[0].data, "two", 3));
+    CHECK(!memcmp(a->columns[0].texts[0].data, "one", 3));
+    db_cancel(all);
+    CHECK(db_next(all, &a) == DB_CANCELLED);
+    CHECK(!memcmp(b->columns[0].texts[0].data, "two", 3));
+    CHECK(db_next(one, &b) == DB_DONE);
+    db_page_scan_stats(one, &stats);
+    CHECK(stats.base_rows == 2 && stats.ranges == 1 && stats.page_reads > 0);
+    CHECK(db_bind_null(one, 1) == DB_OK && db_execute(one) == DB_OK && db_next(one, &b) == DB_DONE);
+    db_page_scan_stats(one, &stats); CHECK(!stats.base_rows);
+    CHECK(db_execute(all) == DB_OK && db_next(all, &a) == DB_ROW);
+    db_finalize(one); db_finalize(all);
+    db_set_sort_memory(db, 1);
+    all = prepare(db, "SELECT s,MAX(s),COUNT(DISTINCT s) FROM t GROUP BY s ORDER BY s");
+    for (i = 1; i < 1000; i++) {
+        fault.calls = 0; fault.fail_at = i;
+        rc = db_execute(all);
+        if (rc == DB_OK) {
+            do { rc = db_next(all, &a); } while (rc == DB_ROW);
+        }
+        if (rc == DB_DONE && fault.calls < i) break;
+        CHECK(rc == DB_NOMEM || rc == DB_DONE);
+        fault.fail_at = 0;
+        db_reset(all);
+    }
+    CHECK(i < 1000);
+    fault.fail_at = 0;
+    db_finalize(all);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+}
+
 static void test_snapshots(void)
 {
     char dir[] = "dsadb-test-XXXXXX";
@@ -714,6 +776,7 @@ static void test_snapshots(void)
     test_snapshot_roundtrip(path);
     test_snapshot_page_boundaries(path);
     test_snapshot_allocations(path);
+    test_page_cursors(path);
     CHECK(remove(path) == 0);
     CHECK(rmdir(dir) == 0);
 }

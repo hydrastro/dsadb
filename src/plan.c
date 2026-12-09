@@ -591,7 +591,7 @@ static db_status_t plan_equality(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
         if (column->op == OP_ROW_ID && column->index == 0) {
             s->lookup_row_id = 1;
             s->lookup = key;
-        } else if (column->op == OP_COLUMN && column->index == s->table->primary)
+        } else if (!s->table->disk && column->op == OP_COLUMN && column->index == s->table->primary)
             s->lookup = key;
         return DB_OK;
     }
@@ -623,6 +623,8 @@ static db_status_t bind_joins(db_stmt_t *s)
         }
         status = bind_table(s, join->name, join->info, &join->table, &join->width);
         if (status != DB_OK) return status;
+        if (join->table->disk || (s->table && s->table->disk))
+            return db_fail(s->db, DB_STATE, 0, "joins on page-backed tables require a resident open");
         join->start = s->input_width;
         s->input_width += join->width;
         if (s->has_named_joins) {
@@ -671,7 +673,7 @@ static void plan_id_order(db_stmt_t *s)
     }
     if (!program || ds_vec_size(&program->code) != 1) return;
     ins = (db_instruction_t *)ds_vec_at(&program->code, 0);
-    if (ins->op != OP_ROW_ID) return;
+    if (ins->op != OP_ROW_ID || (s->table->disk && key->descending)) return;
     s->id_order = key->descending ? -1 : 1;
     s->with_ties = 0;
     s->result_width = ds_vec_size(&s->projections);
@@ -697,9 +699,11 @@ static db_status_t describe_plan(db_stmt_t *s)
     size_t i, n;
     int adaptive_top_n;
     access = s->insert_source ? "INSERT SELECT" : s->kind == ST_INSERT ? "INSERT VALUES" :
-             s->info ? "SCAN INFORMATION_SCHEMA" : s->series ? "GENERATE SERIES" : s->lookup_row_id ? "SEARCH USING ROW ID" :
+             s->info ? "SCAN INFORMATION_SCHEMA" : s->table && s->table->disk ? "PAGE SCAN" : s->series ? "GENERATE SERIES" : s->lookup_row_id ? "SEARCH USING ROW ID" :
              s->lookup ? "SEARCH USING INTEGER PRIMARY KEY" :
              (s->lower_id || s->upper_id) ? "RANGE USING ROW ID" : s->table ? "SCAN TABLE" : "CONSTANT ROW";
+    if (s->table && s->table->disk && (s->lookup || s->lower_id || s->upper_id))
+        access = "PAGE RANGE USING ROW ID";
     group = "";
     if (s->grouped) {
         if (!ds_vec_size(&s->groups)) group = " | AGGREGATE";
@@ -886,12 +890,16 @@ db_status_t db_compile(db_stmt_t *s)
         fits = !s->sort_memory || window <= s->sort_memory / s->results.elem_size;
         /* An unordered stream stops as soon as its bounded set is full.
          * Grouped output must visit every group before applying its window. */
-        if (fits && !s->grouped && !ds_vec_size(&s->order)) s->sorted_distinct = 0;
+        if (fits && !s->grouped && !(s->table && s->table->disk) && !ds_vec_size(&s->order)) s->sorted_distinct = 0;
     }
     if (!s->limit_parameter && !s->offset_parameter) db_plan_select_window(s);
     /* Pruning a left row could make its matching right row appear unmatched,
      * which matters for null-safe WHERE conditions on the extended prefix. */
     if (!s->preserves_right) plan_equality(s, NULL, s->where);
+    if (s->table && s->table->disk && !s->sort_memory && (s->grouped || s->distinct)) {
+        s->hash_view = (db_value_t *)db_arena_alloc(s, s->left_width * sizeof(db_value_t));
+        if (!s->hash_view) return db_alloc_error(s->db);
+    }
     ds_vec_destroy(&s->visible);
     if (s->grouped) {
         size_t count;

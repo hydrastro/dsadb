@@ -78,6 +78,7 @@ test: all check-headers $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-db $(BUILD_D
 	./$(BUILD_DIR)/embedded
 
 test-differential: all
+	$(PYTHON) tests/paged.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/catalog.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/identity.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/numerics.py $(abspath $(BUILD_DIR)/dsadb)

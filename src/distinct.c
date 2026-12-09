@@ -129,7 +129,8 @@ static db_status_t fold_run(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state
     if (!sort->sort_stats.input_rows) return DB_OK;
     /* A singleton needs neither sorting nor a second pass. */
     if (sort->sort_stats.input_rows == 1) {
-        status = db_fold_value(s, agg, state, agg->distinct_run->cells[0]);
+        row = (const db_value_t *)ds_vec_at(&sort->results, 0);
+        status = db_fold_value(s, agg, state, row[0]);
     } else if (agg->kind == AGG_SUM && !sort->spill) {
         status = fold_memory_sum(s, agg, state);
     } else {

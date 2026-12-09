@@ -98,6 +98,7 @@ void db_table_destroy(db_t *db, db_table_t *table)
         db_free(db, column->name);
         db_value_release(db, &column->default_value);
     }
+    db_disk_drop(db, table);
     ds_rh_map_destroy(&table->index);
     ds_vec_destroy(&table->rows);
     ds_vec_destroy(&table->columns);
@@ -120,6 +121,7 @@ db_status_t db_close(db_t *db)
     ds_rh_map_destroy(&db->catalog);
     ds_vec_destroy(&db->journal);
     ds_vec_destroy(&db->savepoints);
+    db_reader_close(db);
     db_live_close(db);
     db_free(db, db->temp_directory);
     config = db->config;
@@ -215,6 +217,8 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     status = db_statement_new(db, &stmt);
     if (status != DB_OK) return status;
     status = db_parse(stmt, sql, size);
+    if (status == DB_OK && db->read_store && stmt->kind != ST_SELECT)
+        status = db_fail(db, DB_STATE, 0, "paged database is read-only");
     if (status == DB_OK) status = db_compile(stmt);
     if (status != DB_OK) { db_finalize(stmt); return status; }
     *out = stmt;
@@ -380,12 +384,13 @@ static void release_guard(db_stmt_t *stmt)
             for (i = 0; i < stmt->result_width; i++) db_value_release(stmt->db, &stmt->tie_row[i]);
             db_free(stmt->db, stmt->tie_row); stmt->tie_row = NULL;
         }
+        db_disk_close(stmt);
         db_close_groups(stmt);
         db_sort_close(stmt);
         db_drop_join_hashes(stmt);
+        if (stmt->candidate && stmt->keep) db_close_best(stmt);
         ds_vec_destroy(&stmt->results);
         if (stmt->candidate) {
-            if (stmt->keep) ds_min_max_heap_destroy(&stmt->best);
             if (stmt->distinct && !stmt->sorted_distinct) ds_swiss_map_destroy(&stmt->output_set);
             db_free(stmt->db, stmt->candidate);
             stmt->candidate = NULL;
@@ -420,6 +425,7 @@ static void restart_cursor(db_stmt_t *stmt)
     stmt->join_floor = stmt->drain_join = 0;
     stmt->join_depth = stmt->result_position = 0;
     stmt->materialized = stmt->ties_done = 0;
+    memset(&stmt->page_stats, 0, sizeof(stmt->page_stats));
     memset(&stmt->sort_stats, 0, sizeof(stmt->sort_stats));
     memset(&stmt->distinct_sort_stats, 0, sizeof(stmt->distinct_sort_stats));
     memset(&stmt->group_sort_stats, 0, sizeof(stmt->group_sort_stats));
@@ -1020,7 +1026,17 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     if (stmt->kind == ST_SELECT && !stmt->explain_only &&
         (stmt->limit_parameter || stmt->offset_parameter))
         db_plan_select_window(stmt);
-    if (stmt->lookup != NULL && !stmt->explain_only) {
+    if (stmt->table && stmt->table->disk && !stmt->explain_only) {
+        const db_expr_t *lower, *upper;
+        lower = stmt->lookup ? stmt->lookup : stmt->lower_id;
+        upper = stmt->lookup ? stmt->lookup : stmt->upper_id;
+        if (lower) value = bound_value(stmt, lower);
+        stmt->scan_first = db_disk_boundary(stmt->table, lower ? &value : NULL, 0,
+                                            !stmt->lookup && stmt->lower_open);
+        if (upper) value = bound_value(stmt, upper);
+        stmt->scan_end = db_disk_boundary(stmt->table, upper ? &value : NULL, 1,
+                                          !stmt->lookup && stmt->upper_open);
+    } else if (stmt->lookup != NULL && !stmt->explain_only) {
         value = bound_value(stmt, stmt->lookup);
         if (stmt->lookup_row_id && value.type != DB_NULL) {
             size_t pos;
@@ -1031,8 +1047,7 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
             position = (size_t *)ds_rh_map_get(&stmt->table->index, &key);
             if (position != NULL) stmt->point_row = *position;
         }
-    }
-    if (!stmt->lookup && (stmt->lower_id || stmt->upper_id) && !stmt->explain_only) {
+    } else if (!stmt->lookup && (stmt->lower_id || stmt->upper_id) && !stmt->explain_only) {
         stmt->scan_first = 0;
         stmt->scan_end = ds_vec_size(&stmt->table->rows);
         if (stmt->lower_id) {

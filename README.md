@@ -1,6 +1,36 @@
-# DSA DB 0.20.0
+# DSA DB 0.22.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Page-backed SQL reads
+
+```sh
+nix run . -- --paged --database demo.db --memory-stats --scan-stats -e 'SELECT name, balance FROM accounts WHERE id=1;'
+```
+
+Use `--paged --load FILE` for an exported snapshot. The paged reader supports
+single-table SQL, sparse ROW_ID access and aggregation. Open scans and validates
+the history. Use the ordinary resident open for joins and writes.
+
+### Grouping wide and computed strings
+
+Group runs store counted TEXT bytes, including embedded NULs and the CHAR
+padding flag. Each sorter owns its current run, and the group operator retains
+the active key, text extrema and output batch as long as each is needed.
+Computed strings can therefore spill within the connection heap budget.
+
+### Measure memory on your machine
+
+Use `--memory-limit BYTES` to set the connection's engine heap budget at
+open, including during live recovery and snapshot loading. `--memory-stats`
+prints the current, peak and configured bytes to stderr after the operation.
+The counters cover allocations charged to the engine. OS file cache, process
+RSS and the CLI input buffer are outside that accounting.
+
+```sh
+nix run . -- --memory-limit 65536 --memory-stats --scan-snapshot accounts.snap accounts
+nix run . -- --database demo.db --memory-stats -e 'SELECT count(*) FROM accounts;'
+```
 
 ### Transactional schema changes and catalog queries
 
@@ -560,7 +590,7 @@ with a small finite window can stream through a bounded hash set. An ordinary
 small ordered limit uses the DSA min-max heap when its window fits.
 
 The default run target is one eighth of the configured database memory limit,
-capped at 1 MiB. It counts packed cells, including hidden order keys. With a
+capped at 1 MiB. It counts packed cells, including hidden order keys, and owned TEXT bytes. A single record can exceed the run target. With a
 positive target, GROUP BY sorts evaluated input keys and aggregate arguments.
 Unordered GROUP BY without SELECT DISTINCT returns each completed group
 directly to the caller. HAVING filters the groups before OFFSET and LIMIT.

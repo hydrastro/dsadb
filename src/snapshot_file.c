@@ -17,7 +17,7 @@ static db_status_t adopt(db_t *db, ds_page_store_t *store, int fd)
     return db_store_error(db, rc);
 }
 
-static db_status_t read_file(db_t *db, const char *path, db_snapshot_visitor_t *visitor)
+static db_status_t read_file(db_t *db, const char *path, db_snapshot_visitor_t *visitor, int paged)
 {
     db_status_t status;
     ds_page_store_t store;
@@ -33,20 +33,28 @@ static db_status_t read_file(db_t *db, const char *path, db_snapshot_visitor_t *
         status = adopt(db, &store, fd);
         if (status == DB_OK) {
             if (ds_page_store_count(&store) > 4294967295UL) status = DB_LIMIT;
-            else status = db_snapshot_read(db, &store, visitor);
+            else if (paged) {
+                db->read_store = (ds_page_store_t *)db_alloc(db, sizeof(store));
+                if (!db->read_store) status = db_alloc_error(db);
+                else {
+                    *db->read_store = store;
+                    return db_snapshot_read(db, db->read_store, NULL);
+                }
+            } else status = db_snapshot_read(db, &store, visitor);
             ds_page_store_close(&store);
         }
     }
     return status;
 }
 
-db_status_t db_visit_snapshot(const db_config_t *config, const char *path,
+db_status_t db_visit_snapshot_stats(const db_config_t *config, const char *path,
     const char *table, db_snapshot_table_fn on_table, db_snapshot_row_fn on_row,
-    void *user)
+    void *user, db_memory_stats_t *memory)
 {
     db_t *db;
     db_snapshot_visitor_t visitor;
     db_status_t status;
+    if (memory) memset(memory, 0, sizeof(*memory));
     if (!path || !*path) return DB_ERROR;
     memset(&visitor, 0, sizeof(visitor));
     visitor.name = table;
@@ -55,13 +63,21 @@ db_status_t db_visit_snapshot(const db_config_t *config, const char *path,
     visitor.user = user;
     status = db_open(config, &db);
     if (status != DB_OK) return status;
-    status = read_file(db, path, &visitor);
+    status = read_file(db, path, &visitor, 0);
     if (status == DB_OK && table && !visitor.found) status = DB_NOT_FOUND;
+    if (memory) db_memory_stats(db, memory);
     db_close(db);
     return status;
 }
 
-db_status_t db_open_snapshot(const db_config_t *config, const char *path, db_t **out)
+db_status_t db_visit_snapshot(const db_config_t *config, const char *path,
+    const char *table, db_snapshot_table_fn on_table, db_snapshot_row_fn on_row,
+    void *user)
+{
+    return db_visit_snapshot_stats(config, path, table, on_table, on_row, user, NULL);
+}
+
+static db_status_t open_snapshot(const db_config_t *config, const char *path, int paged, db_t **out)
 {
     db_t *db;
     db_status_t status;
@@ -70,10 +86,29 @@ db_status_t db_open_snapshot(const db_config_t *config, const char *path, db_t *
     if (!path || !*path) return DB_ERROR;
     status = db_open(config, &db);
     if (status != DB_OK) return status;
-    status = read_file(db, path, NULL);
+    status = read_file(db, path, NULL, paged);
     if (status != DB_OK) { db_close(db); return status; }
     *out = db;
     return DB_OK;
+}
+
+db_status_t db_open_snapshot(const db_config_t *config, const char *path, db_t **out)
+{
+    return open_snapshot(config, path, 0, out);
+}
+
+db_status_t db_open_snapshot_reader(const db_config_t *config, const char *path, db_t **out)
+{
+    return open_snapshot(config, path, 1, out);
+}
+
+void db_reader_close(db_t *db)
+{
+    if (db->read_store && !db->live) {
+        ds_page_store_close(db->read_store);
+        db_free(db, db->read_store);
+    }
+    db->read_store = NULL;
 }
 
 db_status_t db_save_snapshot(db_t *db, const char *path)
@@ -88,6 +123,7 @@ db_status_t db_save_snapshot(db_t *db, const char *path)
     if (db == NULL) return DB_ERROR;
     db_clear_error(db);
     if (db_check_usable(db) != DB_OK) return db->error.code;
+    if (db->read_store) return db_fail(db, DB_STATE, 0, "export requires a resident database");
     if (db->transaction) return db_fail(db, DB_STATE, 0, "end transaction before exporting");
     if (path == NULL || *path == '\0') return db_fail(db, DB_ERROR, 0, "missing snapshot path");
     slash = strrchr(path, '/');

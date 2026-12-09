@@ -190,6 +190,65 @@ static void *arena_alloc(db_stmt_t *stmt, db_chunk_t **head, size_t size)
     return pointer;
 }
 
+/* Reuse one expression arena when the operator has retained all live text. */
+void db_rewind_text(db_stmt_t *s)
+{
+    db_chunk_t *head, *next;
+    head = s->text_chunks;
+    while (head && head->next) {
+        next = head->next;
+        ds_arena_destroy(&head->arena, &s->db->context);
+        db_free(s->db, head);
+        head = next;
+    }
+    s->text_chunks = head;
+    if (head) ds_arena_reset(&head->arena);
+}
+
+void db_free_text(db_t *db, db_text_block_t **owner)
+{
+    db_text_block_t *block;
+    while (*owner) {
+        block = *owner;
+        *owner = block->next;
+        db_free(db, block);
+    }
+}
+
+db_status_t db_hold_text(db_t *db, db_value_t *cells, size_t width, db_text_block_t **owner)
+{
+    db_text_block_t *block;
+    char *dest;
+    size_t i, n, size;
+    size = 0;
+    for (i = 0; i < width; i++) {
+        if (cells[i].type != DB_TEXT) continue;
+        n = cells[i].u.basic.text.size;
+        if (n > DB_NONE - sizeof(*block) - size)
+            return db_fail(db, DB_LIMIT, 0, "sort record too large");
+        size += n;
+    }
+    dest = NULL;
+    if (size) {
+        block = (db_text_block_t *)db_alloc(db, sizeof(*block) + size);
+        if (!block) return db_alloc_error(db);
+        block->next = *owner;
+        block->size = size;
+        *owner = block;
+        dest = (char *)(block + 1);
+    }
+    for (i = 0; i < width; i++) {
+        if (cells[i].type != DB_TEXT) continue;
+        n = cells[i].u.basic.text.size;
+        if (n) {
+            memcpy(dest, cells[i].u.basic.text.data, n);
+            cells[i].u.basic.text.data = dest;
+            dest += n;
+        } else cells[i].u.basic.text.data = "";
+    }
+    return DB_OK;
+}
+
 void *db_text_alloc(db_stmt_t *s, size_t size)
 {
     return arena_alloc(s,&s->text_chunks,size);

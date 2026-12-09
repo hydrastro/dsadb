@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.20.0"
+#define DB_VERSION "0.22.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -84,6 +84,13 @@ typedef struct db_join_stats {
     size_t key_columns, hash_builds, hash_probes, hash_fallbacks, candidates, matches;
 } db_join_stats_t;
 
+/* Per-execution page-source activity, excluding the initial catalog scan.
+ * page_reads counts misses in the cursor's DSA pager. */
+typedef struct db_page_scan_stats {
+    unsigned long ranges, base_rows, replacements, page_reads;
+} db_page_scan_stats_t;
+void db_page_scan_stats(const db_stmt_t *stmt, db_page_scan_stats_t *out);
+
 typedef struct db_memory_stats {
     size_t used;
     size_t peak;
@@ -113,6 +120,16 @@ db_status_t db_vacuum(db_t *db);
 db_status_t db_save_snapshot(db_t *db, const char *path);
 db_status_t db_open_snapshot(const db_config_t *config, const char *path, db_t **out);
 
+/* Read-only SQL on an immutable snapshot or an existing live directory.
+ * The live reader acquires the normal exclusive lock and recovers its WAL.
+ * Rows are decoded on demand. A page-backed input currently supports
+ * single-table queries. Preparing a join over it returns DB_STATE.
+ * Open validates encoding and row IDs without building primary-key indexes.
+ * Peak engine memory includes catalog, insert ranges, sparse changed-slot
+ * locations, WAL metadata, active cursors and the current decoded rows. */
+db_status_t db_open_snapshot_reader(const db_config_t *config, const char *path, db_t **out);
+db_status_t db_open_live_reader(const db_config_t *config, const char *directory, db_t **out);
+
 /* Sequential read of an immutable snapshot. The table callback precedes its
  * rows, including for an empty table. The row callback receives the stable
  * table-local ID and one-row batches with the same representation as db_next. All views are borrowed
@@ -135,6 +152,11 @@ typedef db_status_t (*db_snapshot_row_fn)(void *user, unsigned long row_id, cons
 db_status_t db_visit_snapshot(const db_config_t *config, const char *path,
     const char *table, db_snapshot_table_fn on_table, db_snapshot_row_fn on_row,
     void *user);
+/* As above. Reports engine heap usage after cleanup of the scan, before
+ * closing the handle. Statistics are zero if the handle could not be opened. */
+db_status_t db_visit_snapshot_stats(const db_config_t *config, const char *path,
+    const char *table, db_snapshot_table_fn on_table, db_snapshot_row_fn on_row,
+    void *user, db_memory_stats_t *memory);
 /* Close discards an open transaction. BUSY leaves a handle with outstanding statements alive. */
 db_status_t db_close(db_t *db);
 const db_error_t *db_last_error(const db_t *db);

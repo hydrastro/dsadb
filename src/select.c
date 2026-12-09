@@ -133,6 +133,7 @@ static db_value_t *right_candidate(db_join_t *join, const db_value_t *row, size_
 static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
 {
     size_t first, total, i;
+    if (s->table && s->table->disk) return db_disk_next(s, row);
     if (s->series) {
         db_series_t *g;
         g=s->series;
@@ -317,10 +318,26 @@ static db_status_t source_next(db_stmt_t *s, const db_value_t **out)
 {
     db_status_t status;
     do {
+        if (s->group_cursor || (s->table && s->table->disk && !s->hash_view)) db_rewind_text(s);
         status = s->joined_row ? joined_next(s, out) : left_next(s, out);
         if (status != DB_ROW) return status;
         status = predicate(s, s->predicate, *out);
     } while (status == DB_DONE);
+    if (status == DB_ROW && s->hash_view) {
+        size_t i;
+        memcpy(s->hash_view, *out, s->left_width * sizeof(**out));
+        for (i = 0; i < s->left_width; i++) {
+            db_value_t *v;
+            char *text;
+            v = &s->hash_view[i];
+            if (v->type != DB_TEXT) continue;
+            text = (char *)db_text_alloc(s, v->u.basic.text.size + 1);
+            if (!text) return db_alloc_error(s->db);
+            memcpy(text, v->u.basic.text.data, v->u.basic.text.size);
+            v->u.basic.text.data = text;
+        }
+        *out = s->hash_view;
+    }
     return status;
 }
 
@@ -351,6 +368,33 @@ static db_status_t admit(db_stmt_t *s, ds_swiss_map_t *set, const db_value_t *tu
     return status == DS_OK ? DB_ROW : db_alloc_error(s->db);
 }
 
+/* A grouped top-N tuple carries its text allocation after the packed cells.
+ * Eviction releases it; fetching transfers ownership to the public batch. */
+static void pop_best(db_stmt_t *s, int largest, int emit)
+{
+    const void *item;
+    db_text_block_t *text;
+    text = NULL;
+    if (s->owns_heap_text) {
+        item = largest ? ds_min_max_heap_peek_max(&s->best) : ds_min_max_heap_peek_min(&s->best);
+        memcpy(&text, (const char *)item + s->results.elem_size, sizeof(text));
+    }
+    if (largest) ds_min_max_heap_pop_max(&s->best, NULL);
+    else ds_min_max_heap_pop_min(&s->best, emit ? s->candidate : NULL);
+    if (!text) return;
+    if (emit) {
+        text->next = s->batch_text;
+        s->batch_text = text;
+    } else db_free(s->db, text);
+}
+
+void db_close_best(db_stmt_t *s)
+{
+    if (s->owns_heap_text)
+        while (!ds_min_max_heap_is_empty(&s->best)) pop_best(s, 1, 0);
+    ds_min_max_heap_destroy(&s->best);
+}
+
 static db_status_t append_result(db_stmt_t *s, const db_value_t *row)
 {
     db_order_t *key;
@@ -361,6 +405,11 @@ static db_status_t append_result(db_stmt_t *s, const db_value_t *row)
     if (!values) return db_alloc_error(s->db);
     status = project_list(s, row, values);
     if (status != DB_OK) return status;
+    if (s->table && s->table->disk && s->grouped && !s->keep &&
+        !s->sorted_distinct && !ds_vec_size(&s->order)) {
+        status = db_hold_text(s->db, values, s->result_width, &s->run_text);
+        if (status != DB_OK) return status;
+    }
     if (s->distinct && !s->sorted_distinct) {
         status = admit(s, &s->output_set, values);
         if (status != DB_ROW) return status == DB_DONE ? DB_OK : status;
@@ -373,13 +422,23 @@ static db_status_t append_result(db_stmt_t *s, const db_value_t *row)
         }
     }
     if (s->keep) {
+        db_text_block_t *text;
+        text = NULL;
         s->sort_stats.method = DB_SORT_TOP_N;
         s->sort_stats.input_rows++;
         if (ds_min_max_heap_size(&s->best) == s->keep) {
             if (db_compare_order(values, ds_min_max_heap_peek_max(&s->best), s) >= 0) return DB_OK;
-            ds_min_max_heap_pop_max(&s->best, NULL);
+            pop_best(s, 1, 0);
         }
-        if (ds_min_max_heap_push(&s->best, values) != DS_OK) return db_alloc_error(s->db);
+        if (s->owns_heap_text) {
+            status = db_hold_text(s->db, values, s->result_width, &text);
+            if (status != DB_OK) return status;
+            memcpy((char *)values + s->results.elem_size, &text, sizeof(text));
+        }
+        if (ds_min_max_heap_push(&s->best, values) != DS_OK) {
+            db_free(s->db, text);
+            return db_alloc_error(s->db);
+        }
     } else if (s->sorted_distinct || ds_vec_size(&s->order)) {
         return db_sort_append(s, values);
     } else if (s->candidate && ds_vec_push(&s->results, values) != DS_OK) {
@@ -523,6 +582,16 @@ db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, 
         if (state->u.basic.integer == DB_INTEGER_MAX)
             return db_fail(s->db, DB_RANGE, 0, "COUNT exceeds INTEGER range");
         state->u.basic.integer++;
+    } else if ((s->group_cursor || (s->table && s->table->disk && !s->hash_view)) && value.type == DB_TEXT) {
+        char *copy;
+        cmp = db_compare_values(&value, state);
+        if (state->type == DB_NULL || (agg->kind == AGG_MIN ? cmp < 0 : cmp > 0)) {
+            copy = db_copy(s->db, value.u.basic.text.data, value.u.basic.text.size);
+            if (!copy) return db_alloc_error(s->db);
+            db_value_release(s->db, state);
+            *state = value;
+            state->u.basic.text.data = copy;
+        }
     } else if (state->type == DB_NULL) *state = value;
     else if (agg->kind >= AGG_BIT_AND && agg->kind <= AGG_BIT_XOR) {
         db_op_t op;
@@ -581,7 +650,7 @@ static db_status_t global_group(db_stmt_t *s)
         db_aggregate_t *agg;
         size_t count;
         agg = (db_aggregate_t *)ds_vec_data(&s->aggregates);
-        if (agg->argument && !agg->filter && !agg->distinct &&
+        if (!s->table->disk && agg->argument && !agg->filter && !agg->distinct &&
             ds_vec_size(&agg->argument->code) == 1) {
             db_instruction_t *ins;
             ins = (db_instruction_t *)ds_vec_data(&agg->argument->code);
@@ -618,7 +687,7 @@ static db_status_t global_group(db_stmt_t *s)
             }
         }
         if (agg->kind == AGG_COUNT && !agg->argument && !agg->filter) {
-            count = ds_vec_size(&s->table->rows) - s->table->holes;
+            count = s->table->disk ? db_disk_count(s->table) : ds_vec_size(&s->table->rows) - s->table->holes;
             if (count > DB_INTEGER_MAX) status = db_fail(s->db,DB_RANGE,0,"COUNT exceeds INTEGER range");
             else {
                 state->type = DB_INTEGER;
@@ -636,6 +705,10 @@ static db_status_t global_group(db_stmt_t *s)
     if (status == DB_DONE) {
         status = db_distinct_finish(s, state);
         if (status == DB_OK) status = finish_group(s, NULL, state);
+    }
+    if (s->table && s->table->disk && !s->hash_view) {
+        size_t i;
+        for (i = 0; i < ds_vec_size(&s->aggregates); i++) db_value_release(s->db, &state[i]);
     }
     db_free(s->db, state);
     return status;
@@ -682,12 +755,13 @@ static db_status_t hash_groups(db_stmt_t *s)
     return status;
 }
 
-/* The sorter borrows immutable source text under the parent read guard.
- * pending points at one lookahead record until the next group is consumed. */
+/* The lookahead lasts until the next sort read. Keys and TEXT extrema
+ * have separate ownership for the duration of a group. */
 typedef struct db_group_cursor {
     db_stmt_t sort;
     db_value_t *state, *keys;
     const db_value_t *pending;
+    db_text_block_t *key_text;
 } db_group_cursor_t;
 
 static db_status_t open_aggregate_sets(db_stmt_t *s)
@@ -708,6 +782,15 @@ static db_status_t open_aggregate_sets(db_stmt_t *s)
     return DB_OK;
 }
 
+static void clear_group_values(db_stmt_t *s, db_group_cursor_t *g)
+{
+    size_t i;
+    db_free_text(s->db, &g->key_text);
+    if (g->state)
+        for (i = 0; i < ds_vec_size(&s->aggregates); i++)
+            db_value_release(s->db, &g->state[i]);
+}
+
 void db_close_groups(db_stmt_t *s)
 {
     size_t i;
@@ -725,6 +808,7 @@ void db_close_groups(db_stmt_t *s)
     }
     g = s->group_cursor;
     if (!g) return;
+    clear_group_values(s, g);
     db_sort_close(&g->sort);
     ds_vec_destroy(&g->sort.results);
     ds_vec_destroy(&g->sort.order);
@@ -755,7 +839,6 @@ static db_status_t open_sorted_groups(db_stmt_t *s)
     sort->db = s->db;
     sort->sort_memory = s->sort_memory;
     sort->temp_directory = s->temp_directory;
-    sort->borrowed_sort = 1;
     sort->result_width = n + a + 1;
     ds_vec_init(&sort->results, sort->result_width * sizeof(*cells), &s->db->context);
     ds_vec_init(&sort->order, sizeof(order), &s->db->context);
@@ -813,7 +896,11 @@ static db_status_t next_sorted_group(db_stmt_t *s)
             status = db_sort_next_record(&g->sort, &g->pending);
             if (status != DB_ROW) return status;
         }
+        db_rewind_text(s);
+        clear_group_values(s, g);
         memcpy(g->keys, g->pending, n * sizeof(*g->keys));
+        status = db_hold_text(s->db, g->keys, n, &g->key_text);
+        if (status != DB_OK) return status;
         init_aggregates(s, g->state);
         do {
             for (i = 0; i < a; i++) {
@@ -885,10 +972,14 @@ int db_compare_order(const void *a, const void *b, void *user)
 
 static db_status_t setup_output(db_stmt_t *s)
 {
-    s->candidate = (db_value_t *)db_alloc(s->db, s->results.elem_size);
+    size_t bytes;
+    s->owns_heap_text = s->keep && ((s->sort_memory && ds_vec_size(&s->groups)) ||
+                                   (s->table && s->table->disk));
+    bytes = s->results.elem_size + (s->owns_heap_text ? sizeof(db_text_block_t *) : 0);
+    s->candidate = (db_value_t *)db_alloc(s->db, bytes);
     if (!s->candidate) return db_alloc_error(s->db);
     if (s->keep)
-        ds_min_max_heap_init(&s->best, s->results.elem_size, db_compare_order, s, &s->db->context);
+        ds_min_max_heap_init(&s->best, bytes, db_compare_order, s, &s->db->context);
     /* DISTINCT queries have no hidden sort keys, so result_width is the key width. */
     if (s->distinct && !s->sorted_distinct) return tuple_map(s, &s->output_set, &s->result_width, 0);
     return DB_OK;
@@ -904,7 +995,7 @@ static size_t top_column(db_stmt_t *s)
     db_program_t *program;
     db_instruction_t *ins;
     db_projection_t *projections;
-    if (s->series || !s->keep || !s->table || s->distinct || s->predicate || s->with_ties ||
+    if (s->series || !s->keep || !s->table || s->table->disk || s->distinct || s->predicate || s->with_ties ||
         ds_vec_size(&s->joins) || ds_vec_size(&s->order) != 1) return DB_NONE;
     projections = (db_projection_t *)ds_vec_data(&s->projections);
     for (i=0; i<ds_vec_size(&s->projections); i++) {
@@ -971,7 +1062,7 @@ static db_status_t materialize(db_stmt_t *s)
     if (s->distinct && !s->sorted_distinct) ds_swiss_map_destroy(&s->output_set);
     if (s->keep) {
         for (skipped = 0; skipped < s->offset && !ds_min_max_heap_is_empty(&s->best); skipped++)
-            ds_min_max_heap_pop_min(&s->best, NULL);
+            pop_best(s, 0, 0);
     } else if (s->sorted_distinct || ds_vec_size(&s->order)) {
         status = db_sort_finish(s);
         if (status != DB_OK) return status;
@@ -1035,6 +1126,10 @@ static db_status_t fetch_groups(db_stmt_t *s)
         for (i = 0; i < s->batch.column_count; i++) {
             status = project(s, i, s->group_cursor->keys, &value);
             if (status != DB_OK) return status;
+            if (value.type == DB_TEXT) {
+                status = db_hold_text(s->db, &value, 1, &s->batch_text);
+                if (status != DB_OK) return status;
+            }
             db_store_vector_value(&s->vectors[i], s->batch.row_count, &value);
         }
         s->emitted++;
@@ -1064,7 +1159,8 @@ db_status_t db_fetch_select(db_stmt_t *s)
     while ((s->with_ties || s->emitted < s->limit) && s->batch.row_count < s->db->config.batch_rows) {
         if (s->materialized) {
             if (s->keep) {
-                if (ds_min_max_heap_pop_min(&s->best, s->candidate) == DS_EMPTY) break;
+                if (ds_min_max_heap_is_empty(&s->best)) break;
+                pop_best(s, 0, 1);
                 row = s->candidate;
             } else if (s->spill) {
                 status = db_sort_read(s);
@@ -1098,6 +1194,10 @@ db_status_t db_fetch_select(db_stmt_t *s)
                 if (s->distinct) value = s->candidate[i];
                 else {
                     status = project(s, i, row, &value);
+                    if (status != DB_OK) return status;
+                }
+                if (s->table && s->table->disk && value.type == DB_TEXT && !s->hash_view) {
+                    status = db_hold_text(s->db, &value, 1, &s->batch_text);
                     if (status != DB_OK) return status;
                 }
                 db_store_vector_value(&s->vectors[i], s->batch.row_count, &value);

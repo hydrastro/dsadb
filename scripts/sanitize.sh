@@ -30,3 +30,5 @@ export UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
 "${PYTHON:-python3}" tests/identity.py "$project/build/asan/dsadb"
 
 "${PYTHON:-python3}" tests/catalog.py "$project/build/asan/dsadb"
+
+"${PYTHON:-python3}" tests/paged.py "$project/build/asan/dsadb"

@@ -66,3 +66,45 @@ proc = subprocess.run([binary, "--sort-memory", "1", "--sort-stats", "-e",
                        "SELECT COUNT(DISTINCT n),SUM(DISTINCT n) FROM a"], capture_output=True)
 assert proc.returncode == 0 and proc.stdout.endswith(b"3\t7\n"), proc
 assert b"aggregate_distinct=external input=8" in proc.stderr, proc.stderr
+
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "budget.snap"
+    query = "CREATE TABLE t(id INT PRIMARY KEY); " \
+            "INSERT INTO t SELECT value FROM generate_series(1,4095)"
+    run("--save", path, "-e", query)
+    proc = run("--memory-limit", "65536", "--scan-snapshot", path, "t", "--memory-stats")
+    assert proc.stdout.splitlines() == [b"id"] + [str(i).encode() for i in range(1, 4096)]
+    stats = dict((k, int(v)) for k, v in (x.split(b"=") for x in proc.stderr.split()))
+    assert 0 < stats[b"memory_used"] <= stats[b"memory_peak"] <= stats[b"memory_limit"] == 65536
+    assert b"LIMIT" in run("--load", path, "--memory-limit", "65536", code=1).stderr
+    assert run("--list-snapshot", path, "--memory-limit", "65536").stdout.endswith(b"t\t1\t4095\n")
+    for option in ("0", "-1", "12a", "999999999999999999999999999", ""):
+        assert b"usage" in run("--memory-limit", option, code=1).stderr
+    assert b"usage" in run("--scan-snapshot", path, "t", "-e", "SELECT 1", code=1).stderr
+print("CLI memory accounting and budgeted 4095-row snapshot scan passed")
+
+
+# The group input, computed strings and output together exceed the heap.
+# Check every payload across output batches, top-N evictions and merge passes.
+wide = 'z' * 257
+source = f"CREATE TABLE seed(n INT); INSERT INTO seed SELECT value FROM generate_series(1,768); "
+key = f"CONCAT('{wide}', CAST(n % 151 AS TEXT))"
+arg = "CASE WHEN n % 17 = 0 THEN NULL ELSE CONCAT('v',CAST(n AS TEXT)) END"
+group = f"SELECT {key} AS k,MIN({arg}) AS lo,MAX({arg}) AS hi,COUNT(DISTINCT {arg}) AS c FROM seed GROUP BY k"
+groups = {wide + str(k): [] for k in range(151)}
+for n in range(1, 769):
+    if n % 17:
+        groups[wide + str(n % 151)].append('v' + str(n))
+rows = [(k, min(v), max(v), str(len(set(v)))) for k, v in sorted(groups.items())]
+for budget, order, expected in [
+    ('700', '', rows),
+    ('700', ' ORDER BY k DESC', rows[::-1]),
+    ('4096', ' ORDER BY k DESC LIMIT 5 OFFSET 2', rows[::-1][2:7]),
+]:
+    proc = run('--sort-memory', budget, '--sort-stats', '--memory-limit', '300000',
+               '-e', source + group + order)
+    assert b'group_sort=external' in proc.stderr, proc.stderr
+    assert proc.stdout.decode().splitlines()[3:] == ['\t'.join(r) for r in expected]
+    if 'LIMIT' in order:
+        assert b'sort=top-n' in proc.stderr
+print("Wide computed GROUP BY keys, TEXT extrema, DISTINCT, streaming and top-N passed")

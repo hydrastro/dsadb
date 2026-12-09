@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Compare page-backed SQL to generated results and resident execution."""
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+exe = sys.argv[1]
+
+
+def run(*args, sql=None, error=None):
+    if sql is not None:
+        args += ("-e", sql)
+    p = subprocess.run([exe, *args], input="", text=True, capture_output=True)
+    if error is not None:
+        assert p.returncode and error in p.stderr, (args, p.stderr)
+    else:
+        assert p.returncode == 0, (args, p.stderr)
+    return p
+
+
+def counter(proc, name):
+    return int(re.search(rf"\b{name}=(\d+)", proc.stderr)[1])
+
+
+def main(folder):
+    live = ("--database", folder / "live.db")
+    snap = ("--load", folder / "rows.snap")
+    budget = ("--memory-limit", "131072", "--sort-memory", "2048")
+    n = 4095
+    prefix = "A" * 383
+    cols = "id INTEGER PRIMARY KEY, label TEXT, bucket INTEGER"
+    run(*live, sql=f"""CREATE TABLE t({cols});
+        INSERT INTO t SELECT value,CONCAT('{prefix}', CAST(value AS TEXT)),value%13
+        FROM generate_series(1,{n});
+        UPDATE t SET label='first update' WHERE id=256;
+        UPDATE t SET label='edited twice' WHERE id=256;
+        UPDATE t SET label=NULL WHERE id=514;
+        DELETE FROM t WHERE id=257;
+        CREATE TABLE extra(k INT); INSERT INTO extra VALUES(0);
+        TRUNCATE extra RESTART IDENTITY; INSERT INTO extra VALUES(7);
+        ALTER TABLE extra RENAME TO side; ALTER TABLE side RENAME COLUMN k TO v;
+        CREATE TABLE dead(n INT); DROP TABLE dead; CHECKPOINT;""")
+    run(*live, "--save", snap[1])
+    assert snap[1].stat().st_size > 10 * 131072
+    sqlite = sqlite3.connect(":memory:")
+    sqlite.execute(f"CREATE TABLE t({cols})")
+    sqlite.executemany("INSERT INTO t VALUES(?,?,?)",
+                       ((i, None if i == 514 else 'edited twice' if i == 256 else prefix + str(i), i % 13)
+                        for i in range(1, n + 1) if i != 257))
+    query = "SELECT id, label FROM t WHERE bucket=8 AND id>17 ORDER BY ROW_ID()"
+    expected = ["id\tlabel"] + [f"{i}\t{s}" for i, s in sqlite.execute(query.replace("ROW_ID()", "rowid"))]
+    for location in (live, snap):
+        run(*location, *budget, sql="SELECT COUNT(*) FROM t", error="LIMIT")
+        proc = run(*location, "--paged", *budget, "--memory-stats", "--scan-stats", sql=query)
+        assert proc.stdout.splitlines() == expected
+        peak = counter(proc, "memory_peak")
+        assert 0 < peak <= 131072 and counter(proc, "base_rows") >= n - 1
+        print(f"{location[0]} paged SQL verified {len(expected)-1} filtered rows, "
+              f"engine peak {peak} bytes, budget 131072 bytes")
+        proc = run(*location, "--paged", "--scan-stats", sql="SELECT COUNT(*) FROM t")
+        assert proc.stdout.splitlines()[-1] == str(n - 1) and counter(proc, "base_rows") == 0
+        assert run(*location, "--paged", sql="TABLE side").stdout == "v\n7\n"
+        for bound, ids in [
+            ("=256", [256]), ("=257", []), ("=514", [514]), ("=256.5", []),
+            (">4095", []), ("<1", []), ("=NULL", []), (">=NULL", []),
+            ("BETWEEN 254.8 AND 258.2", [255, 256, 258]), ("BETWEEN 900 AND 5", []),
+        ]:
+            proc = run(*location, "--paged", "--scan-stats", sql=
+                       f"SELECT id FROM t WHERE ROW_ID() {bound} ORDER BY ROW_ID()")
+            assert proc.stdout.splitlines()[1:] == list(map(str, ids)), (bound, proc.stdout)
+            assert counter(proc, "base_rows") <= 512
+        plan = run(*location, "--paged", sql="EXPLAIN SELECT id FROM t WHERE ROW_ID()=1300").stdout
+        assert "PAGE RANGE USING ROW ID" in plan
+        for sql in [
+            "SELECT bucket,MIN(label),MAX(label),COUNT(DISTINCT label) FROM t GROUP BY bucket ORDER BY bucket",
+            "SELECT MIN(label),MAX(label),COUNT(DISTINCT label),SUM(id),AVG(bucket) FROM t",
+            "SELECT label FROM t WHERE id<500 ORDER BY bucket, id DESC LIMIT 17 OFFSET 2",
+            "SELECT DISTINCT bucket FROM t ORDER BY bucket DESC",
+            "SELECT ROW_ID(),label FROM t WHERE ROW_ID() BETWEEN 250 AND 260 ORDER BY ROW_ID() DESC",
+            "SELECT * FROM t WHERE id % 227=0",
+            "SELECT label FROM t WHERE id<260 ORDER BY bucket FETCH FIRST 5 ROWS WITH TIES",
+        ]:
+            for target in ("0", "2048"):
+                args = (*location, "--sort-memory", target)
+                assert run(*args, "--paged", sql=sql).stdout == run(*args, sql=sql).stdout, (sql, target)
+        for sql in ["UPDATE t SET id=5", "DROP TABLE side", "TRUNCATE t", "CHECKPOINT", "VACUUM",
+                    "INSERT INTO t SELECT 0,NULL,1", "BEGIN", "SELECT * FROM t CROSS JOIN side"]:
+            run(*location, "--paged", sql=sql, error="STATE")
+    # Compact sparse physical slots, then handle append, rollback, restore and ID reuse.
+    for changes in ["VACUUM; INSERT INTO t VALUES(5000,'tail',0)",
+                    "BEGIN; DELETE FROM t; ROLLBACK; UPDATE t SET id=5001 WHERE id=5000",
+                    "TRUNCATE t CONTINUE IDENTITY; INSERT INTO t VALUES(1,'first',1)",
+                    "TRUNCATE t RESTART IDENTITY; INSERT INTO t VALUES(1,'restart',1)",
+                    "ALTER TABLE t RENAME TO tmp; DROP TABLE tmp; CREATE TABLE t(id INT); INSERT INTO t VALUES(9)"]:
+        run(*live, sql=changes)
+        sql = "SELECT ROW_ID(), id FROM t ORDER BY ROW_ID()"
+        assert run(*live, "--paged", sql=sql).stdout == run(*live, sql=sql).stdout
+    run("--database", folder/"absent", "--paged", error="NOT_FOUND")
+    assert not (folder/"absent").exists()
+    data = bytearray(snap[1].read_bytes())
+    data[-8] ^= 0x10
+    snap[1].write_bytes(data)
+    run(*snap, "--paged", error="CORRUPT")
+    sqlite.close()
+
+
+with tempfile.TemporaryDirectory() as work:
+    main(Path(work))
+print("Paged SQL, sparse ROW_ID access, read-only guards and live edit histories passed")

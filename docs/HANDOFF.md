@@ -1,3 +1,28 @@
+# Continuing from 0.22.0
+
+Run `nix run . -- --paged --database demo.db --scan-stats --memory-stats -e 'SELECT name, balance FROM accounts WHERE id=1;'`.
+Use `--paged --load accounts.snap` for an immutable export. Both reader
+handles support single-table SQL. The live reader holds the normal exclusive
+lock and uses WAL recovery. Writes and joins require the resident open.
+
+Open validates the row encoding and builds sparse bookmarks every 256 base
+rows or at an insert boundary. Updated and deleted slots have a sparse overlay.
+Each cursor uses two DSA pager frames. ROW_ID predicates narrow the block range.
+Catalog entries, bookmarks and sparse edits remain resident. Opening still scans
+the history. Primary-key uniqueness is checked by the full resident loader.
+Next work is page-backed joins and persistent indexes. Run tests/paged.py to
+repeat the 128 KiB live and snapshot checks.
+
+# Continuing from 0.21.0
+
+Group and DISTINCT runs now own their TEXT and serialize its bytes. The
+executor reuses the group input expression arena and copies text that crosses
+a group, heap or batch boundary. Tests cover binary, empty, nullable and
+computed strings, multi-pass merges and top-N replacement. The CLI reports
+the connection heap high-water mark with `--memory-stats`. Use a separate
+budget with `--memory-limit BYTES` to test the next page-backed scan.
+The existing storage codec and the pinned DSA pager supply the next row source.
+
 # Continuing from 0.20.0
 
 ## Start here

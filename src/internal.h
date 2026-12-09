@@ -73,6 +73,7 @@ typedef struct db_table {
     db_info_kind_t info;
     char *name;
     ds_vec_t columns;
+    struct db_disk_table *disk;    /* Page ranges and sparse edits on a paged reader. */
     ds_vec_t rows;                 /* db_row_slot_t, in increasing ID order. */
     unsigned long last_id;
     size_t holes;                  /* Deleted row slots keep physical ordinals stable. */
@@ -81,6 +82,12 @@ typedef struct db_table {
     size_t primary;
     ds_rh_map_t index;             /* Eight-byte signed key -> size_t row position. */
 } db_table_t;
+
+/* One allocation holds the counted TEXT payloads of a retained tuple. */
+typedef struct db_text_block {
+    struct db_text_block *next;
+    size_t size;
+} db_text_block_t;
 
 typedef struct db_chunk {
     ds_arena_t arena;
@@ -290,6 +297,7 @@ struct db {
     ds_vec_t journal;               /* Undo in reverse, encode forward at commit. */
     ds_vec_t savepoints;
     struct db_live *live;
+    struct ds_page_store *read_store;
     int transaction;
     int uncertain;
     size_t used;
@@ -315,6 +323,9 @@ typedef struct db_series {
 
 struct db_stmt {
     db_series_t *series;
+    struct db_disk_scan *disk_scan;
+    db_page_scan_stats_t page_stats;
+    db_value_t *hash_view;         /* Stable text for memory-only page-source hash keys. */
     db_info_kind_t info;
     db_t *db;
     db_kind_t kind;
@@ -358,7 +369,9 @@ struct db_stmt {
     int sorted_distinct, with_ties, ties_done;
     struct db_group_cursor *group_cursor;
     size_t aggregate_key_width;
-    int borrowed_sort;             /* Private grouping runs, under source read guard. */
+    db_text_block_t *run_text, *batch_text;
+    size_t run_text_bytes;
+    int owns_heap_text;
     db_value_t *tie_row;
     ds_min_max_heap_t best;
     ds_swiss_map_t output_set;
@@ -493,6 +506,16 @@ size_t db_text_key_size(const db_value_t *cell);
 int db_utf8_length(const db_text_t *text, size_t *count);
 db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
                            const db_value_t *args, int *out);
+db_status_t db_hold_text(db_t *db, db_value_t *cells, size_t width, db_text_block_t **owner);
+void db_free_text(db_t *db, db_text_block_t **owner);
+void db_rewind_text(db_stmt_t *s);
+size_t db_disk_boundary(db_table_t *table, const db_value_t *bound, int upper, int open);
+size_t db_disk_count(db_table_t *table);
+void db_disk_drop(db_t *db, db_table_t *table);
+void db_disk_close(db_stmt_t *s);
+db_status_t db_disk_next(db_stmt_t *s, const db_value_t **row);
+void db_reader_close(db_t *db);
+void db_close_best(db_stmt_t *s);
 void *db_text_alloc(db_stmt_t *s, size_t size);
 db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 db_status_t db_scalar(db_stmt_t *s, const db_instruction_t *ins,

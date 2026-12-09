@@ -75,6 +75,7 @@ db_status_t db_checkpoint(db_t *db)
     if (db == NULL) return DB_ERROR;
     db_clear_error(db);
     if (db_check_usable(db) != DB_OK) return db->error.code;
+    if (db->read_store) return db_fail(db, DB_STATE, 0, "paged database is read-only");
     if (db->transaction || db->live == NULL)
         return db_fail(db, DB_STATE, 0, "checkpoint requires an idle live database");
     if (db->readers) return db_fail(db, DB_BUSY, 0, "finish read cursors before checkpoint");
@@ -118,6 +119,7 @@ db_status_t db_vacuum(db_t *db)
     if (db == NULL) return DB_ERROR;
     db_clear_error(db);
     if (db_check_usable(db) != DB_OK) return db->error.code;
+    if (db->read_store) return db_fail(db, DB_STATE, 0, "paged database is read-only");
     if (db->readers) return db_fail(db, DB_BUSY, 0, "finish read cursors before vacuum");
     if (db->transaction) return db_fail(db, DB_STATE, 0, "vacuum requires a committed database");
     if (db->live != NULL) {
@@ -216,7 +218,7 @@ done:
     return status;
 }
 
-static db_status_t open_directory(db_t *db, const char *path)
+static db_status_t open_directory(db_t *db, const char *path, int existing)
 {
     struct db_live *live;
     struct stat info;
@@ -226,9 +228,9 @@ static db_status_t open_directory(db_t *db, const char *path)
     if (live == NULL) return db_alloc_error(db);
     live->directory = -1;
     db->live = live;
-    if (mkdir(path, 0700) != 0 && errno != EEXIST) return DB_IO;
+    if (!existing && mkdir(path, 0700) != 0 && errno != EEXIST) return DB_IO;
     dir = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dir < 0) return DB_IO;
+    if (dir < 0) return errno == ENOENT ? DB_NOT_FOUND : DB_IO;
     live->directory = dir;
     do { rc = flock(dir, LOCK_EX | LOCK_NB); } while (rc < 0 && errno == EINTR);
     if (rc < 0) return errno == EWOULDBLOCK ? DB_BUSY : DB_IO;
@@ -238,6 +240,7 @@ static db_status_t open_directory(db_t *db, const char *path)
     boot = entry(dir, BOOT_NAME, &info);
     if (boot < 0) return DB_IO;
     if (boot && (!S_ISDIR(info.st_mode) || ready)) return DB_FORMAT;
+    if (!ready && existing) return DB_FORMAT;
     if (!ready) {
         if (!boot) {
             if (entry(dir, DATA_NAME, &info) != 0 || entry(dir, LOG_NAME, &info) != 0)
@@ -290,7 +293,7 @@ static db_status_t seed(db_t *db)
 }
 
 static db_status_t open_live(const db_config_t *config, const char *path,
-                             const char *snapshot, db_t **out)
+                             const char *snapshot, int paged, db_t **out)
 {
     db_t *db;
     db_status_t status;
@@ -299,7 +302,8 @@ static db_status_t open_live(const db_config_t *config, const char *path,
     if (path == NULL || !*path) return DB_ERROR;
     status = snapshot ? db_open_snapshot(config, snapshot, &db) : db_open(config, &db);
     if (status != DB_OK) return status;
-    status = open_directory(db, path);
+    status = open_directory(db, path, paged);
+    if (status == DB_OK && paged) db->read_store = &db->live->wal;
     if (status == DB_OK)
         status = snapshot ? seed(db) : db_delta_replay(db, &db->live->wal);
     if (status != DB_OK) { db_close(db); return status; }
@@ -309,12 +313,17 @@ static db_status_t open_live(const db_config_t *config, const char *path,
 
 db_status_t db_open_live(const db_config_t *config, const char *path, db_t **out)
 {
-    return open_live(config, path, NULL, out);
+    return open_live(config, path, NULL, 0, out);
+}
+
+db_status_t db_open_live_reader(const db_config_t *config, const char *path, db_t **out)
+{
+    return open_live(config, path, NULL, 1, out);
 }
 
 db_status_t db_seed_live(const db_config_t *config, const char *path,
                          const char *snapshot, db_t **out)
 {
     if (snapshot == NULL) { if (out != NULL) *out = NULL; return DB_ERROR; }
-    return open_live(config, path, snapshot, out);
+    return open_live(config, path, snapshot, 0, out);
 }

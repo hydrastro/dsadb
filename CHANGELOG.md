@@ -1,3 +1,18 @@
+# 0.22.0 — page-backed single-table SQL
+
+Read live directories and snapshots with two pager frames per cursor, sparse ROW_ID bookmarks and a committed edit overlay. The CLI exposes page-scan counters.
+
+# 0.21.0 — self-contained external group records
+
+Group spills serialize counted TEXT bytes. In-memory runs own their text,
+including arguments to aggregate-local DISTINCT. The run target counts text
+payload bytes. Group keys, extrema, projected batches and grouped top-N entries
+retain independent copies. Grouped expressions reuse per-row working memory.
+
+# 0.20.1 — measurable engine heap budgets
+
+The CLI accepts an explicit engine heap budget and reports peak bytes for SQL, live opens and sequential snapshot visits. The C visitor can return the same statistics.
+
 # 0.20.0 — transactional DDL and SQL catalog queries
 
 - Add DROP TABLE IF EXISTS, ALTER TABLE RENAME TO and RENAME COLUMN.

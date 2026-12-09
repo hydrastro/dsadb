@@ -136,6 +136,12 @@ static int run_statement(db_t *db, const char *sql, int show_stats)
     }
     if (show_stats & 1) print_sort_stats(stmt);
     if (show_stats & 2) print_join_stats(stmt);
+    if ((show_stats & 4) && db_column_count(stmt)) {
+        db_page_scan_stats_t stats;
+        db_page_scan_stats(stmt, &stats);
+        fprintf(stderr, "page_ranges=%lu base_rows=%lu replacements=%lu page_reads=%lu\n",
+                stats.ranges, stats.base_rows, stats.replacements, stats.page_reads);
+    }
     db_finalize(stmt);
     return 1;
 }
@@ -189,6 +195,28 @@ static int run_script(db_t *db, const char *argument, int show_stats)
     return ok;
 }
 
+static int parse_bytes(const char *text, size_t *out)
+{
+    size_t value, digit;
+    value = 0;
+    if (!*text) return 0;
+    while (*text) {
+        if (*text < '0' || *text > '9') return 0;
+        digit = (size_t)(*text++ - '0');
+        if (value > ((size_t)-1 - digit) / 10) return 0;
+        value = value * 10 + digit;
+    }
+    *out = value;
+    return 1;
+}
+
+static void print_memory(const db_memory_stats_t *stats)
+{
+    fprintf(stderr, "memory_used=%lu memory_peak=%lu memory_limit=%lu\n",
+            (unsigned long)stats->used, (unsigned long)stats->peak,
+            (unsigned long)stats->limit);
+}
+
 int main(int argc, char **argv)
 {
     db_t *db;
@@ -196,31 +224,27 @@ int main(int argc, char **argv)
     const char *load_path, *save_path, *directory;
     db_status_t status;
     size_t sort_memory;
-    const char *digit;
+    db_config_t config;
+    db_memory_stats_t memory;
+    const char *visit_path, *visit_table;
+    int memory_set, show_memory, paged;
     int ok, i, sort_set, show_stats;
     const char *temp_directory;
+    db_config_init(&config);
+    memory_set = show_memory = paged = 0;
+    visit_path = visit_table = NULL;
     temp_directory = NULL; show_stats = 0;
     sort_set = 0; sort_memory = 0;
     argument = load_path = save_path = directory = NULL;
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
         puts("dsadb " DB_VERSION " (C89; snapshot format 1)"); return EXIT_SUCCESS;
     }
-    if ((argc == 3 && !strcmp(argv[1], "--list-snapshot")) ||
-        (argc == 4 && !strcmp(argv[1], "--scan-snapshot"))) {
-        int list;
-        list = argc == 3;
-        if (list) puts("table\tcolumns\trows");
-        status = db_visit_snapshot(NULL, argv[2], list ? NULL : argv[3],
-                                   snapshot_header, list ? NULL : snapshot_row,
-                                   list ? NULL : argv[3]);
-        if (status == DB_OK && fflush(stdout) == EOF) status = DB_IO;
-        if (status != DB_OK) fprintf(stderr, "%s: snapshot scan failed for %s\n",
-                                     db_status_name(status), argv[2]);
-        return status == DB_OK ? EXIT_SUCCESS : EXIT_FAILURE;
-    }
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--sort-stats") == 0) { show_stats |= 1; continue; }
+        if (!strcmp(argv[i], "--scan-stats")) { show_stats |= 4; continue; }
         if (strcmp(argv[i], "--join-stats") == 0) { show_stats |= 2; continue; }
+        if (!strcmp(argv[i], "--paged") && !paged) { paged = 1; continue; }
+        if (!strcmp(argv[i], "--memory-stats")) { show_memory = 1; continue; }
         if (i + 1 == argc) goto usage;
         if (strcmp(argv[i], "-e") == 0 && argument == NULL) argument = argv[++i];
         else if (strcmp(argv[i], "--database") == 0 && directory == NULL) directory = argv[++i];
@@ -228,19 +252,38 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--save") == 0 && save_path == NULL) save_path = argv[++i];
         else if (strcmp(argv[i], "--temp-dir") == 0 && !temp_directory) temp_directory = argv[++i];
         else if (strcmp(argv[i], "--sort-memory") == 0 && !sort_set) {
-            digit = argv[++i];
-            if (!*digit) goto usage;
-            for (; *digit; digit++) {
-                if (*digit < '0' || *digit > '9' ||
-                    sort_memory > ((size_t)-1 - (size_t)(*digit - '0')) / 10) goto usage;
-                sort_memory = sort_memory * 10 + (size_t)(*digit - '0');
-            }
+            if (!parse_bytes(argv[++i], &sort_memory)) goto usage;
             sort_set = 1;
+        } else if (!strcmp(argv[i], "--memory-limit") && !memory_set) {
+            if (!parse_bytes(argv[++i], &config.memory_limit) || !config.memory_limit) goto usage;
+            memory_set = 1;
+        } else if (!strcmp(argv[i], "--list-snapshot") && !visit_path) {
+            visit_path = argv[++i];
+        } else if (!strcmp(argv[i], "--scan-snapshot") && !visit_path && i + 2 < argc) {
+            visit_path = argv[++i];
+            visit_table = argv[++i];
         } else goto usage;
     }
-    if (directory != NULL)
-        status = load_path ? db_seed_live(NULL, directory, load_path, &db) : db_open_live(NULL, directory, &db);
-    else status = load_path ? db_open_snapshot(NULL, load_path, &db) : db_open(NULL, &db);
+    if (visit_path) {
+        if (paged || argument || directory || load_path || save_path || sort_set || temp_directory || show_stats)
+            goto usage;
+        if (!visit_table) puts("table\tcolumns\trows");
+        status = db_visit_snapshot_stats(&config, visit_path, visit_table,
+                    snapshot_header, visit_table ? snapshot_row : NULL,
+                    visit_table ? (void *)&memory : NULL, &memory);
+        if (show_memory && memory.limit) print_memory(&memory);
+        if (status == DB_OK && fflush(stdout) == EOF) status = DB_IO;
+        if (status != DB_OK) fprintf(stderr, "%s: snapshot scan failed for %s\n",
+                                     db_status_name(status), visit_path);
+        return status == DB_OK ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (paged) {
+        if ((!directory && !load_path) || (directory && load_path) || save_path) goto usage;
+        status = directory ? db_open_live_reader(&config, directory, &db) :
+                             db_open_snapshot_reader(&config, load_path, &db);
+    } else if (directory != NULL)
+        status = load_path ? db_seed_live(&config, directory, load_path, &db) : db_open_live(&config, directory, &db);
+    else status = load_path ? db_open_snapshot(&config, load_path, &db) : db_open(&config, &db);
     if (status != DB_OK) {
         fprintf(stderr, "%s: cannot open %s\n", db_status_name(status),
                 directory ? directory : (load_path ? load_path : "database"));
@@ -257,9 +300,11 @@ int main(int argc, char **argv)
     if (ok && save_path && db_save_snapshot(db, save_path) != DB_OK) {
         report_error(db); ok = 0;
     }
+    if (show_memory) { db_memory_stats(db, &memory); print_memory(&memory); }
+    if (fflush(stdout) == EOF) { fputs("output error\n", stderr); ok = 0; }
     db_close(db);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 usage:
-    fputs("usage: dsadb [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--sort-stats] [--join-stats] [-e 'SQL; ...'] | --list-snapshot FILE | --scan-snapshot FILE TABLE | --version\n", stderr);
+    fputs("usage: dsadb [--memory-limit BYTES] [--memory-stats] [--paged] [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--sort-stats] [--join-stats] [--scan-stats] [-e 'SQL; ...'] | [--memory-limit BYTES] [--memory-stats] (--list-snapshot FILE | --scan-snapshot FILE TABLE) | --version\n", stderr);
     return EXIT_FAILURE;
 }
