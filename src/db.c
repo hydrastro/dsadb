@@ -913,29 +913,6 @@ static int compare_slots(const void *lhs,const void *rhs)
     return (a>b)-(a<b);
 }
 
-static void probe_membership(db_stmt_t *s)
-{
-    db_expr_t *arg;
-    db_value_t v;
-    db_key_t key;
-    size_t *slot,i,unique;
-    s->probe_count=0;
-    for (i=0;i<s->probe_keys;i++) {
-        arg=s->probe_list[i];
-        v=bound_value(s,arg);
-        if (!db_primary_key(&v,&key)) continue;
-        slot=(size_t *)ds_rh_map_get(&s->table->index,&key);
-        if (slot) s->probe_slots[s->probe_count++]=*slot;
-    }
-    if (s->probe_count<2) return;
-    qsort(s->probe_slots,s->probe_count,sizeof(size_t),compare_slots);
-    unique=1;
-    for (i=1;i<s->probe_count;i++)
-        if (s->probe_slots[i]!=s->probe_slots[unique-1])
-            s->probe_slots[unique++]=s->probe_slots[i];
-    s->probe_count=unique;
-}
-
 /* Return the first slot >= bound, or > bound when after_equal is set.
  * Compare exact numeric values so fractional and out-of-range bounds work. */
 static size_t row_id_boundary(db_table_t *table, const db_value_t *bound, int after_equal)
@@ -953,6 +930,53 @@ static size_t row_id_boundary(db_table_t *table, const db_value_t *bound, int af
         else high = mid;
     }
     return low;
+}
+
+/* A lower bound can land on a deleted slot or on the next larger ID. */
+static size_t exact_row_slot(db_table_t *table, const db_value_t *bound)
+{
+    size_t pos;
+    db_value_t id;
+    if (bound->type == DB_NULL) return DB_NONE;
+    pos = row_id_boundary(table, bound, 0);
+    if (pos == ds_vec_size(&table->rows) || !db_slot(table, pos)->row) return DB_NONE;
+    id = db_row_id_value(db_slot(table, pos)->id);
+    return db_compare_values(&id, bound) == 0 ? pos : DB_NONE;
+}
+
+static void probe_membership(db_stmt_t *s)
+{
+    db_expr_t *arg;
+    db_value_t v;
+    db_key_t key;
+    size_t *slot,i,unique;
+    s->probe_count=0;
+    for (i=0;i<s->probe_keys;i++) {
+        arg=s->probe_list[i];
+        v=bound_value(s,arg);
+        if (s->probe_row_id) {
+            size_t pos;
+            if (s->table->disk) {
+                pos = db_disk_boundary(s->table, &v, 0, 0);
+                if (pos >= db_disk_boundary(s->table, &v, 1, 0)) continue;
+            } else {
+                pos = exact_row_slot(s->table, &v);
+                if (pos == DB_NONE) continue;
+            }
+            s->probe_slots[s->probe_count++] = pos;
+            continue;
+        }
+        if (!db_primary_key(&v,&key)) continue;
+        slot=(size_t *)ds_rh_map_get(&s->table->index,&key);
+        if (slot) s->probe_slots[s->probe_count++]=*slot;
+    }
+    if (s->probe_count<2) return;
+    qsort(s->probe_slots,s->probe_count,sizeof(size_t),compare_slots);
+    unique=1;
+    for (i=1;i<s->probe_count;i++)
+        if (s->probe_slots[i]!=s->probe_slots[unique-1])
+            s->probe_slots[unique++]=s->probe_slots[i];
+    s->probe_count=unique;
 }
 
 db_status_t db_execute(db_stmt_t *stmt)
@@ -994,6 +1018,7 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     db_key_t key;
     db_program_t *program;
     db_value_t value;
+    const db_expr_t *lower, *upper;
     db_status_t status;
     if (stmt == NULL) return DB_ERROR;
     restart_cursor(stmt); db_clear_error(stmt->db);
@@ -1056,10 +1081,18 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         (stmt->limit_parameter || stmt->offset_parameter))
         db_plan_select_window(stmt);
     if (stmt->probe_list && !stmt->explain_only) probe_membership(stmt);
+    lower = stmt->lookup ? stmt->lookup : stmt->lower_id;
+    upper = stmt->lookup ? stmt->lookup : stmt->upper_id;
+    if (stmt->symmetric_range && !stmt->lookup && !stmt->explain_only) {
+        db_value_t lo, hi;
+        lo = bound_value(stmt, lower);
+        hi = bound_value(stmt, upper);
+        if (lo.type != DB_NULL && hi.type != DB_NULL && db_compare_values(&lo, &hi) > 0) {
+            lower = stmt->upper_id;
+            upper = stmt->lower_id;
+        }
+    }
     if (stmt->table && stmt->table->disk && !stmt->explain_only) {
-        const db_expr_t *lower, *upper;
-        lower = stmt->lookup ? stmt->lookup : stmt->lower_id;
-        upper = stmt->lookup ? stmt->lookup : stmt->upper_id;
         if (lower) value = bound_value(stmt, lower);
         stmt->scan_first = db_disk_boundary(stmt->table, lower ? &value : NULL, 0,
                                             !stmt->lookup && stmt->lower_open);
@@ -1068,25 +1101,22 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
                                           !stmt->lookup && stmt->upper_open);
     } else if (stmt->lookup != NULL && !stmt->explain_only) {
         value = bound_value(stmt, stmt->lookup);
-        if (stmt->lookup_row_id && value.type != DB_NULL) {
-            size_t pos;
-            pos = row_id_boundary(stmt->table, &value, 0);
-            /* The residual equality checks the candidate's ID. */
-            if (pos < ds_vec_size(&stmt->table->rows)) stmt->point_row = pos;
-        } else if (!stmt->lookup_row_id && db_primary_key(&value, &key)) {
+        if (stmt->lookup_row_id) {
+            stmt->point_row = exact_row_slot(stmt->table, &value);
+        } else if (db_primary_key(&value, &key)) {
             position = (size_t *)ds_rh_map_get(&stmt->table->index, &key);
             if (position != NULL) stmt->point_row = *position;
         }
     } else if (!stmt->lookup && (stmt->lower_id || stmt->upper_id) && !stmt->explain_only) {
         stmt->scan_first = 0;
         stmt->scan_end = ds_vec_size(&stmt->table->rows);
-        if (stmt->lower_id) {
-            value = bound_value(stmt, stmt->lower_id);
+        if (lower) {
+            value = bound_value(stmt, lower);
             stmt->scan_first = value.type == DB_NULL ? stmt->scan_end :
                 row_id_boundary(stmt->table, &value, stmt->lower_open);
         }
-        if (stmt->upper_id) {
-            value = bound_value(stmt, stmt->upper_id);
+        if (upper) {
+            value = bound_value(stmt, upper);
             stmt->scan_end = value.type == DB_NULL ? 0 :
                 row_id_boundary(stmt->table, &value, !stmt->upper_open);
         }
@@ -1196,7 +1226,7 @@ db_status_t db_lookup_integer(db_stmt_t *s, long key, long *value, int *valid)
     *value=0;
     if (!s->point_columns || db_column_count(s)!=1 || db_parameter_count(s)!=1 ||
         s->lookup->op!=OP_PARAM)
-        return db_fail(s->db,DB_TYPE,0,"expected a parameterized single-column primary-key lookup");
+        return db_fail(s->db,DB_TYPE,0,"expected a parameterized single-column key lookup");
     projection=(db_projection_t *)ds_vec_data(&s->projections);
     if (projection->program->type!=DB_INTEGER)
         return db_fail(s->db,DB_TYPE,0,"lookup result must be INTEGER");

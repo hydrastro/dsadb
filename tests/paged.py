@@ -62,10 +62,17 @@ def main(folder):
               f"engine peak {peak} bytes, budget 131072 bytes")
         proc = run(*location, "--paged", "--scan-stats", sql="SELECT COUNT(*) FROM t")
         assert proc.stdout.splitlines()[-1] == str(n - 1) and counter(proc, "base_rows") == 0
+        proc = run(*location, "--paged", "--scan-stats", sql=
+                   "SELECT COUNT(DISTINCT id), COUNT(ROW_ID()), MIN(ROW_ID()), MAX(ROW_ID()) FROM t")
+        assert proc.stdout.splitlines()[-1].split() == [str(n-1), str(n-1), "1", str(n)]
+        assert counter(proc, "base_rows") == 0
         assert run(*location, "--paged", sql="TABLE side").stdout == "v\n7\n"
         for bound, ids in [
             ("=256", [256]), ("=257", []), ("=514", [514]), ("=256.5", []),
             (">4095", []), ("<1", []), ("=NULL", []), (">=NULL", []),
+            ("IN (258,256,256,257,NULL,256.5)", [256, 258]),
+            ("= ANY (VALUES (256),(257),(258)) AND bucket=11", [258]),
+            ("BETWEEN SYMMETRIC 258.2 AND 254.8", [255, 256, 258]),
             ("BETWEEN 254.8 AND 258.2", [255, 256, 258]), ("BETWEEN 900 AND 5", []),
         ]:
             proc = run(*location, "--paged", "--scan-stats", sql=

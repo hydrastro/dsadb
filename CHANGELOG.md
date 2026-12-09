@@ -1,3 +1,19 @@
+# 0.24.0 — row-ID probes and table aggregates
+
+- Use sparse bookmarks for paged ROW_ID membership. Read each candidate
+  block once and apply the SQL predicate to rows, including live edits.
+- Probe resident primary keys and row IDs for IN, equality OR chains and
+  equality ANY/SOME over VALUES. Use these paths for SELECT, UPDATE and
+  DELETE, including lists combined with other conditions using AND.
+- Project stored columns directly for a resident ROW_ID equality. The
+  one-call integer lookup API now also accepts these prepared queries.
+- Resolve ROW_ID BETWEEN SYMMETRIC bounds at execution for resident and
+  page-backed tables, including reversed parameter values.
+- Answer eligible unfiltered combinations of COUNT, MIN(ROW_ID()) and
+  MAX(ROW_ID()) from table cardinality and live endpoints. Counts include
+  non-null columns, distinct primary keys, row IDs and literals. Paged
+  extrema fall back to a scan when the corresponding edge was deleted.
+
 # 0.23.0 — indexed point and membership reads
 
 - Directly project stored columns for exact, single-table, in-memory primary-key

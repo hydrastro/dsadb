@@ -69,6 +69,11 @@ def test_persistence(tmp):
     ]:
         result = run(*live, sql=f"SELECT k FROM t WHERE {cond} ORDER BY ROW_ID()")
         assert result[1:] == list(map(str, keys)), (cond, result)
+    assert run(*live, sql="BEGIN; UPDATE t SET k=k+100 WHERE ROW_ID() IN (1,1,2,3,5) AND k>30;"
+               "DELETE FROM t WHERE k=ANY(VALUES (25),(25),(170));"
+               "SELECT k FROM t ORDER BY ROW_ID(); ROLLBACK;")[1:-1] == [
+                   "OK 2", "OK 2", "k", "161", "3"]
+    assert run(*live, sql=query) == expected
     assert "SEARCH USING ROW ID" in run(*live, sql="EXPLAIN SELECT k FROM t WHERE 3=ROW_ID()")
     assert "RANGE USING ROW ID" in run(*live, sql="EXPLAIN SELECT k FROM t WHERE ROW_ID() BETWEEN 3 AND 5")
     for order in ["rid", "ROW_ID()", "1"]:

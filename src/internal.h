@@ -383,7 +383,7 @@ struct db_stmt {
     db_expr_t *where;
     db_program_t *predicate;
     db_expr_t *lookup, *lower_id, *upper_id;
-    int lower_open, upper_open;
+    int lower_open, upper_open, symmetric_range;
     size_t scan_first, scan_end;
     char *plan;
     ds_vec_t targets;       /* Named targets, in VALUES order. */
@@ -398,6 +398,7 @@ struct db_stmt {
     size_t changes;
     db_expr_t **probe_list;
     size_t probe_keys;
+    int probe_row_id, probe_exact;
     size_t *probe_slots, probe_count;
     size_t point_row;
     size_t *point_columns; /* output slots for a single exact primary-key probe */
@@ -514,6 +515,7 @@ db_status_t db_hold_text(db_t *db, db_value_t *cells, size_t width, db_text_bloc
 void db_free_text(db_t *db, db_text_block_t **owner);
 void db_rewind_text(db_stmt_t *s);
 size_t db_disk_boundary(db_table_t *table, const db_value_t *bound, int upper, int open);
+int db_disk_edge_id(db_table_t *table, int last, unsigned long *id);
 size_t db_disk_count(db_table_t *table);
 void db_disk_drop(db_t *db, db_table_t *table);
 void db_disk_close(db_stmt_t *s);

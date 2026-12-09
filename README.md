@@ -1,4 +1,4 @@
-# DSA DB 0.23.0
+# DSA DB 0.24.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
 
@@ -11,6 +11,16 @@ nix run . -- --paged --database demo.db --memory-stats --scan-stats -e 'SELECT n
 Use `--paged --load FILE` for an exported snapshot. The paged reader supports
 single-table SQL, sparse ROW_ID access and aggregation. Open scans and validates
 the history. Use the ordinary resident open for joins and writes.
+
+Use `EXPLAIN` to see which lookups use sparse bookmarks. For example:
+
+```sql
+EXPLAIN SELECT id FROM accounts WHERE ROW_ID() IN (1, 257, 2049);
+SELECT COUNT(*), MIN(ROW_ID()), MAX(ROW_ID()) FROM accounts;
+```
+
+With `--scan-stats`, the first query's execution reports the distinct candidate
+blocks visited, and the second can report zero base rows decoded after open.
 
 ### Grouping wide and computed strings
 

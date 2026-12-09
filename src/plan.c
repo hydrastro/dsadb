@@ -545,7 +545,18 @@ static void plan_id_range(db_stmt_t *s, db_expr_t *expr)
 {
     db_expr_t *source, *bound;
     int lower, open;
+    if (s->symmetric_range) return;
     source = expr->left;
+    if (expr->op == OP_BETWEEN_SYMMETRIC) {
+        if (source->op != OP_ROW_ID || source->index) return;
+        bound = source->next;
+        if (!is_bound_value(bound) || !is_bound_value(bound->next)) return;
+        s->lower_id = bound;
+        s->upper_id = bound->next;
+        s->lower_open = s->upper_open = 0;
+        s->symmetric_range = 1;
+        return;
+    }
     if (expr->op == OP_BETWEEN) {
         if (source->op != OP_ROW_ID || source->index) return;
         bound = source->next;
@@ -704,6 +715,7 @@ static db_status_t describe_plan(db_stmt_t *s)
              (s->lower_id || s->upper_id) ? "RANGE USING ROW ID" : s->table ? "SCAN TABLE" : "CONSTANT ROW";
     if (s->table && s->table->disk && (s->lookup || s->lower_id || s->upper_id))
         access = "PAGE RANGE USING ROW ID";
+    if (s->probe_row_id) access = s->table->disk ? "PAGE ROW ID MULTI-PROBE" : "ROW ID MULTI-PROBE";
     group = "";
     if (s->grouped) {
         if (!ds_vec_size(&s->groups)) group = " | AGGREGATE";
@@ -765,47 +777,73 @@ db_status_t db_values_types(db_stmt_t *s)
     return DB_OK;
 }
 
-/* A positive membership test on a non-null primary key can only pass
- * for slots found by exact probes. Keep all other predicates on the VM. */
-static int collect_probe_keys(db_expr_t *expr, size_t pk, db_expr_t **keys, size_t *n)
+/* A positive IN or OR on one key yields a union of candidates. An AND
+ * permits using either child, with the full predicate retained as a filter. */
+static int probe_column(const db_expr_t *expr, size_t pk, int row_id)
 {
-    db_expr_t *col,*arg;
-    if (expr->op==OP_OR)
-        return collect_probe_keys(expr->left,pk,keys,n) &&
-               collect_probe_keys(expr->right,pk,keys,n);
-    col=expr->left;
-    if (expr->op==OP_EQ || expr->op==OP_NOT_DISTINCT) {
-        arg=expr->right;
-        if (is_bound_value(col)) { col=expr->right; arg=expr->left; }
-        if (col->op!=OP_COLUMN || col->index!=pk || !is_bound_value(arg)) return 0;
-        if (keys) keys[*n]=arg;
+    if (row_id) return expr->op == OP_ROW_ID && expr->index == 0;
+    return expr->op == OP_COLUMN && expr->index == pk;
+}
+
+static int membership_list(const db_expr_t *expr)
+{
+    return expr->op == OP_IN ||
+           (expr->op == OP_ANY_VALUES && expr->value.u.basic.integer == OP_EQ);
+}
+
+static int collect_probe_keys(db_expr_t *expr, size_t pk, int row_id,
+                              db_expr_t **keys, size_t *n)
+{
+    db_expr_t *col, *arg;
+    if (expr->op == OP_OR)
+        return collect_probe_keys(expr->left, pk, row_id, keys, n) &&
+               collect_probe_keys(expr->right, pk, row_id, keys, n);
+    col = expr->left;
+    if (expr->op == OP_EQ || expr->op == OP_NOT_DISTINCT) {
+        arg = expr->right;
+        if (is_bound_value(col)) { col = expr->right; arg = expr->left; }
+        if (!probe_column(col, pk, row_id) || !is_bound_value(arg)) return 0;
+        if (keys) keys[*n] = arg;
         (*n)++;
         return 1;
     }
-    if (expr->op!=OP_IN || col->op!=OP_COLUMN || col->index!=pk) return 0;
-    for (arg=col->next;arg;arg=arg->next) {
+    if (!membership_list(expr) || !probe_column(col, pk, row_id)) return 0;
+    for (arg = col->next; arg; arg = arg->next) {
         if (!is_bound_value(arg)) return 0;
-        if (keys) keys[*n]=arg;
+        if (keys) keys[*n] = arg;
         (*n)++;
     }
     return 1;
 }
 
-static db_status_t plan_membership(db_stmt_t *s)
+static db_status_t plan_membership(db_stmt_t *s, db_expr_t *expr)
 {
-    size_t n;
-    if (s->kind!=ST_SELECT || !s->table || s->table->disk || s->info || s->series ||
-        ds_vec_size(&s->joins) || !s->where ||
-        (s->where->op!=OP_IN && s->where->op!=OP_OR)) return DB_OK;
-    n=0;
-    if (!collect_probe_keys(s->where,s->table->primary,NULL,&n) || !n) return DB_OK;
-    if (n>DB_NONE/sizeof(size_t) || n>DB_NONE/sizeof(db_expr_t *))
-        return db_fail(s->db,DB_LIMIT,0,"too many primary-key probes");
-    s->probe_slots=(size_t *)db_arena_alloc(s,n*sizeof(size_t));
-    s->probe_list=(db_expr_t **)db_arena_alloc(s,n*sizeof(db_expr_t *));
+    int row_id;
+    size_t n, pk;
+    db_status_t status;
+    if (!expr || s->lookup || s->probe_list || !s->table || s->info || s->series ||
+        ds_vec_size(&s->joins)) return DB_OK;
+    if (expr->op == OP_AND) {
+        status = plan_membership(s, expr->left);
+        return status == DB_OK ? plan_membership(s, expr->right) : status;
+    }
+    if (!membership_list(expr) && expr->op != OP_OR) return DB_OK;
+    pk = s->table->primary;
+    for (row_id = 0; row_id <= 1; row_id++) {
+        if (!row_id && (pk == DB_NONE || s->table->disk)) continue;
+        n = 0;
+        if (collect_probe_keys(expr, pk, row_id, NULL, &n) && n) break;
+    }
+    if (row_id > 1) return DB_OK;
+    if (n > DB_NONE/sizeof(size_t) || n > DB_NONE/sizeof(db_expr_t *))
+        return db_fail(s->db, DB_LIMIT, 0, "too many index probes");
+    s->probe_slots = (size_t *)db_arena_alloc(s, n*sizeof(size_t));
+    s->probe_list = (db_expr_t **)db_arena_alloc(s, n*sizeof(db_expr_t *));
     if (!s->probe_slots || !s->probe_list) return db_alloc_error(s->db);
-    s->probe_keys=0;
-    collect_probe_keys(s->where,s->table->primary,s->probe_list,&s->probe_keys);
+    s->probe_row_id = row_id;
+    s->probe_exact = expr == s->where && !s->table->disk;
+    s->probe_keys = 0;
+    collect_probe_keys(expr, pk, row_id, s->probe_list, &s->probe_keys);
     return DB_OK;
 }
 
@@ -813,7 +851,7 @@ static db_status_t plan_point_projection(db_stmt_t *s)
 {
     size_t i,n;
     db_projection_t *projections;
-    if (s->kind != ST_SELECT || !s->lookup || s->lookup_row_id || s->info || s->series ||
+    if (s->kind != ST_SELECT || !s->lookup || s->table->disk || s->info || s->series ||
         s->explain_only || s->grouped || s->distinct || ds_vec_size(&s->joins) ||
         ds_vec_size(&s->order) || (s->where->op != OP_EQ && s->where->op != OP_NOT_DISTINCT))
         return DB_OK;
@@ -958,7 +996,7 @@ db_status_t db_compile(db_stmt_t *s)
     /* Pruning a left row could make its matching right row appear unmatched,
      * which matters for null-safe WHERE conditions on the extended prefix. */
     if (!s->preserves_right) plan_equality(s, NULL, s->where);
-    status=plan_membership(s);
+    status=plan_membership(s, s->where);
     if (status!=DB_OK) return status;
     status=plan_point_projection(s);
     if (status!=DB_OK) return status;

@@ -590,6 +590,24 @@ size_t db_disk_count(db_table_t *table)
     return (size_t)table->disk->slots - table->holes;
 }
 
+/* A deleted edge may hide an explicit, non-consecutive ID inside the
+ * encoded block. Let the regular aggregate scan resolve that case. */
+int db_disk_edge_id(db_table_t *table, int last, unsigned long *id)
+{
+    size_t index;
+    unsigned long slot;
+    disk_range_t *range;
+    disk_location_t *edit;
+    if (!db_disk_count(table)) { *id = 0; return 1; }
+    index = last ? ds_vec_size(&table->disk->ranges) - 1 : 0;
+    range = (disk_range_t *)ds_vec_at(&table->disk->ranges, index);
+    slot = range->first_slot + (last ? range->count - 1 : 0);
+    edit = (disk_location_t *)ds_rh_map_get(&table->disk->edits, &slot);
+    if (edit && edit->page == U32_MAX_VALUE) return 0;
+    *id = last ? range->last_id : range->first_id;
+    return 1;
+}
+
 void db_page_scan_stats(const db_stmt_t *s, db_page_scan_stats_t *out)
 {
     if (!out) return;
@@ -624,7 +642,7 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
     if (!scan) {
         scan = (db_disk_scan_t *)db_calloc(s->db, 1, sizeof(*scan));
         if (!scan) return db_alloc_error(s->db);
-        scan->range = s->scan_first;
+        scan->range = s->probe_list ? 0 : s->scan_first;
         scan->stream.db = s->db;
         scan->stream.magic = s->db->live ? "DSDL" : "DSDB";
         rc = ds_pager_init(&scan->stream.pager, s->db->read_store, 2, NULL, &s->db->context);
@@ -637,8 +655,15 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
         db_row_destroy(s->db, scan->row, width);
         scan->row = NULL;
         if (!scan->remaining) {
-            if (scan->range >= s->scan_end) return DB_DONE;
-            range = (disk_range_t *)ds_vec_at(&disk->ranges, scan->range++);
+            size_t index;
+            if (s->probe_list) {
+                if (scan->range >= s->probe_count) return DB_DONE;
+                index = s->probe_slots[scan->range++];
+            } else {
+                if (scan->range >= s->scan_end) return DB_DONE;
+                index = scan->range++;
+            }
+            range = (disk_range_t *)ds_vec_at(&disk->ranges, index);
             seek_location(stream, range->start);
             scan->slot = range->first_slot;
             s->page_stats.ranges++;

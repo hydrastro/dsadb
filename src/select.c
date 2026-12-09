@@ -323,7 +323,7 @@ static db_status_t source_next(db_stmt_t *s, const db_value_t **out)
         if (s->group_cursor || (s->table && s->table->disk && !s->hash_view)) db_rewind_text(s);
         status = s->joined_row ? joined_next(s, out) : left_next(s, out);
         if (status != DB_ROW) return status;
-        if (s->probe_list) return DB_ROW;
+        if (s->probe_exact) return DB_ROW;
         status = predicate(s, s->predicate, *out);
     } while (status == DB_DONE);
     if (status == DB_ROW && s->hash_view) {
@@ -641,6 +641,59 @@ static db_status_t finish_group(db_stmt_t *s, const db_value_t *row, db_value_t 
     return status;
 }
 
+static int table_edge_id(db_table_t *table, int last, unsigned long *id)
+{
+    size_t i, n;
+    db_row_slot_t *slot;
+    if (table->disk) return db_disk_edge_id(table, last, id);
+    n = ds_vec_size(&table->rows);
+    *id = 0;
+    if (table->holes == n) return 1;
+    for (i = 0; i < n; i++) {
+        slot = db_slot(table, last ? n-1-i : i);
+        if (slot->row) { *id = slot->id; break; }
+    }
+    return 1;
+}
+
+/* Return DB_DONE when an expression requires the regular aggregate path. */
+static db_status_t metadata_group(db_stmt_t *s, db_value_t *state)
+{
+    size_t i, count, value;
+    db_aggregate_t *agg;
+    db_instruction_t *ins;
+    db_column_t *column;
+    unsigned long id;
+    count = s->table->disk ? db_disk_count(s->table) :
+            ds_vec_size(&s->table->rows) - s->table->holes;
+    for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        if (agg->filter) return DB_DONE;
+        ins = NULL;
+        if (agg->argument) {
+            if (ds_vec_size(&agg->argument->code) != 1) return DB_DONE;
+            ins = (db_instruction_t *)ds_vec_data(&agg->argument->code);
+        }
+        if (agg->kind == AGG_COUNT) {
+            value = count;
+            if (ins && ins->op == OP_LITERAL) {
+                if (ins->value.type == DB_NULL) value = 0;
+                else if (agg->distinct && count) value = 1;
+            } else if (ins && ins->op == OP_COLUMN) {
+                column = (db_column_t *)ds_vec_at(&s->table->columns, ins->index);
+                if (!column->primary && (!column->not_null || agg->distinct)) return DB_DONE;
+            } else if (ins && ins->op != OP_ROW_ID) return DB_DONE;
+            if (value > DB_INTEGER_MAX) return db_fail(s->db, DB_RANGE, 0, "COUNT exceeds INTEGER range");
+            state[i].u.basic.integer = (long)value;
+        } else if ((agg->kind == AGG_MIN || agg->kind == AGG_MAX) &&
+                   ins && ins->op == OP_ROW_ID) {
+            if (!table_edge_id(s->table, agg->kind == AGG_MAX, &id)) return DB_DONE;
+            state[i] = db_row_id_value(id);
+        } else return DB_DONE;
+    }
+    return DB_OK;
+}
+
 static db_status_t global_group(db_stmt_t *s)
 {
     const db_value_t *row;
@@ -649,9 +702,17 @@ static db_status_t global_group(db_stmt_t *s)
     state = (db_value_t *)db_calloc(s->db, 1, s->aggregate_state_bytes);
     if (!state) return db_alloc_error(s->db);
     init_aggregates(s, state);
+    if (!s->series && s->table && !s->predicate && !ds_vec_size(&s->joins)) {
+        status = metadata_group(s, state);
+        if (status != DB_DONE) {
+            if (status == DB_OK) status = finish_group(s, NULL, state);
+            db_free(s->db, state);
+            return status;
+        }
+        init_aggregates(s, state);
+    }
     if (!s->series && s->table && !s->predicate && !ds_vec_size(&s->joins) && ds_vec_size(&s->aggregates)==1) {
         db_aggregate_t *agg;
-        size_t count;
         agg = (db_aggregate_t *)ds_vec_data(&s->aggregates);
         if (!s->table->disk && agg->argument && !agg->filter && !agg->distinct &&
             ds_vec_size(&agg->argument->code) == 1) {
@@ -688,17 +749,6 @@ static db_status_t global_group(db_stmt_t *s)
                 db_free(s->db,state);
                 return status;
             }
-        }
-        if (agg->kind == AGG_COUNT && !agg->argument && !agg->filter) {
-            count = s->table->disk ? db_disk_count(s->table) : ds_vec_size(&s->table->rows) - s->table->holes;
-            if (count > DB_INTEGER_MAX) status = db_fail(s->db,DB_RANGE,0,"COUNT exceeds INTEGER range");
-            else {
-                state->type = DB_INTEGER;
-                state->u.basic.integer = (long)count;
-                status = finish_group(s,NULL,state);
-            }
-            db_free(s->db,state);
-            return status;
         }
     }
     while ((status = source_next(s, &row)) == DB_ROW) {

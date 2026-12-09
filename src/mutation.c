@@ -189,7 +189,8 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
     db_status_t status;
     size_t pos, end;
     pos = 0; end = ds_vec_size(&stmt->table->rows);
-    if (stmt->lookup != NULL) {
+    if (stmt->probe_list) end = stmt->probe_count;
+    else if (stmt->lookup != NULL) {
         pos = stmt->point_row;
         if (pos != DB_NONE) end = pos + 1;
     } else if (stmt->lower_id || stmt->upper_id) {
@@ -199,11 +200,11 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
     ds_vec_init(&change->items, sizeof(edit), &stmt->db->context);
     status = DB_OK;
     for (; pos < end; pos++) {
-        edit.position = pos;
-        edit.before = db_slot(stmt->table, pos)->row;
+        edit.position = stmt->probe_list ? stmt->probe_slots[pos] : pos;
+        edit.before = db_slot(stmt->table, edit.position)->row;
         edit.after = NULL;
         if (edit.before == NULL) continue;
-        stmt->left_id = db_slot(stmt->table, pos)->id;
+        stmt->left_id = db_slot(stmt->table, edit.position)->id;
         if (stmt->predicate != NULL) {
             status = db_eval(stmt, stmt->predicate, edit.before, &predicate);
             if (status != DB_OK) break;
