@@ -1,3 +1,13 @@
+# 0.29.0 — projection, grouping and ordering shorthand
+
+- Add SELECT * EXCLUDE (names), EXCEPT (names) and REPLACE (expr AS name).
+  Expand modifiers per wildcard, including qualified stars and merged USING
+  columns. Preserve output order and reject unknown or conflicting targets.
+- Add GROUP BY ALL for row-dependent, nonaggregate projections and GROUP BY ()
+  for an explicit global group.
+- Add ORDER BY ALL, with shared ASC/DESC and NULLS FIRST/LAST options, over
+  the final select-list positions after wildcard expansion.
+
 # 0.28.0 — low-memory joins and query profiling
 
 - Stream paged right inputs when projected rows exceed the available memory.

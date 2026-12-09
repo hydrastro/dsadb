@@ -1299,6 +1299,18 @@ static void group_clause(parser_t *p)
 {
     db_group_key_t key;
     expect_keyword(p, "by");
+    if (take_keyword(p, "all")) { p->stmt->group_all = 1; return; }
+    if (p->token == TK_LPAREN) {
+        parser_t next;
+        next = *p;
+        advance(&next);
+        if (next.token == TK_RPAREN) {
+            *p = next;
+            advance(p);
+            p->stmt->empty_group = 1;
+            return;
+        }
+    }
     while (p->status == DB_OK) {
         key.expr = expression(p, 0);
         key.program = NULL;
@@ -1320,8 +1332,12 @@ static void order_clause(parser_t *p)
     expect_keyword(p, "by");
     while (p->status == DB_OK) {
         memset(&key, 0, sizeof(key));
-        key.expr = expression(p, 0);
-        if (key.expr == NULL) return;
+        if (!ds_vec_size(&p->stmt->order) && take_keyword(p, "all"))
+            p->stmt->order_all = 1;
+        else {
+            key.expr = expression(p, 0);
+            if (!key.expr) return;
+        }
         key.descending = take_keyword(p, "desc");
         if (!key.descending) take_keyword(p, "asc");
         key.nulls_first = !key.descending;
@@ -1335,6 +1351,7 @@ static void order_clause(parser_t *p)
         if (ds_vec_push(&p->stmt->order, &key) != DS_OK) {
             p->status = db_alloc_error(p->stmt->db); return;
         }
+        if (p->stmt->order_all) return;
         if (p->token != TK_COMMA) break;
         advance(p);
     }
@@ -1384,6 +1401,38 @@ static void query_tail(parser_t *p)
     }
 }
 
+static void star_modifiers(parser_t *p, db_projection_t *projection)
+{
+    db_star_edit_t *edit, *existing;
+    int replace;
+    while (keyword(p, "exclude") || keyword(p, "except") || keyword(p, "replace")) {
+        replace = keyword(p, "replace");
+        advance(p);
+        expect(p, TK_LPAREN);
+        while (p->status == DB_OK) {
+            edit = (db_star_edit_t *)db_arena_alloc(p->stmt, sizeof(*edit));
+            if (!edit) { p->status = db_alloc_error(p->stmt->db); return; }
+            if (replace) {
+                edit->replacement = expression(p, 0);
+                expect_keyword(p, "as");
+            }
+            if (p->status != DB_OK) return;
+            edit->name = identifier(p);
+            if (p->status != DB_OK) return;
+            for (existing = projection->star_edits; existing; existing = existing->next)
+                if (!strcmp(existing->name, edit->name)) {
+                    parse_fail(p, DB_TYPE, "duplicate wildcard modifier target");
+                    return;
+                }
+            edit->next = projection->star_edits;
+            projection->star_edits = edit;
+            if (p->token != TK_COMMA) break;
+            advance(p);
+        }
+        expect(p, TK_RPAREN);
+    }
+}
+
 static void select_rows(parser_t *p)
 {
     db_projection_t projection;
@@ -1397,6 +1446,7 @@ static void select_rows(parser_t *p)
         if (projection.expr->op == OP_STAR) {
             p->stmt->star = 1;
             projection.name = "*";
+            star_modifiers(p, &projection);
         } else if (take_keyword(p, "as") || bare_alias(p)) {
             projection.name = identifier(p);
             projection.named = 1;

@@ -235,7 +235,15 @@ typedef struct db_join {
     int matched, extended, scan_only, nulls_match;
 } db_join_t;
 
+typedef struct db_star_edit {
+    char *name;
+    db_expr_t *replacement;
+    int matched;
+    struct db_star_edit *next;
+} db_star_edit_t;
+
 typedef struct db_projection {
+    db_star_edit_t *star_edits;
     db_expr_t *expr;
     char *name;
     int values_type;
@@ -419,6 +427,7 @@ struct db_stmt {
     size_t point_row;
     int integer_point_api;
     size_t *point_columns; /* output slots for a single exact primary-key probe */
+    int group_all, empty_group, order_all;
     int star, if_not_exists, default_values, skip_conflict;
     char *conflict_column;
     db_upsert_set_t *upsert;

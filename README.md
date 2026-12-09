@@ -1,6 +1,28 @@
-# DSA DB 0.28.0
+# DSA DB 0.29.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Selecting, grouping and sorting projected columns
+
+```sql
+SELECT * EXCLUDE (internal_id) REPLACE (ROUND(amount, 2) AS amount)
+FROM payments;
+
+SELECT region, category, COUNT(*) AS payments, SUM(amount) AS total
+FROM payments
+GROUP BY ALL
+ORDER BY ALL ASC NULLS LAST;
+```
+
+Wildcard exclusions and replacements also work on qualified stars such as
+`p.*`. Use `EXCEPT (name, ...)` as an alternative spelling for `EXCLUDE`.
+Replacement expressions read the input row and retain the target's output
+name and position. Unknown targets are errors.
+
+`GROUP BY ALL` groups by projected expressions that depend on input rows
+and contain no aggregate. `GROUP BY ()` requests one global group, including
+on empty input. `ORDER BY ALL` sorts left to right across the final output
+columns, applying the specified direction and NULL placement to each key.
 
 ### Run the benchmarks on NixOS
 
