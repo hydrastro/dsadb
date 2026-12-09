@@ -1334,23 +1334,36 @@ failed:
     return status;
 }
 
+db_status_t db_eval_values_row(db_stmt_t *s, size_t index, db_value_t *out)
+{
+    size_t i, width;
+    db_program_t **programs;
+    db_status_t status;
+    width = s->batch.column_count;
+    programs = (db_program_t **)ds_vec_data(&s->programs) + index * width;
+    for (i = 0; i < width; i++) {
+        status = db_eval(s, programs[i], NULL, out+i);
+        if (status != DB_OK) return status;
+        db_widen(out+i, s->vectors[i].type);
+    }
+    return DB_OK;
+}
+
 static db_status_t fetch_values(db_stmt_t *s)
 {
-    db_program_t **programs;
-    db_value_t value;
+    db_value_t row[DB_MAX_COLUMNS];
     db_status_t rc;
-    size_t i,width,rows;
-    width=s->batch.column_count;
-    programs=(db_program_t **)ds_vec_data(&s->programs);
-    rows=ds_vec_size(&s->programs)/width;
-    if (s->position<s->offset) s->position=s->offset;
-    while (s->position<rows && s->emitted<s->limit && s->batch.row_count<s->db->config.batch_rows) {
-        for (i=0;i<width;i++) {
-            rc=db_eval(s,programs[s->position*width+i],NULL,&value);
-            if (rc!=DB_OK) return rc;
-            db_widen(&value,s->vectors[i].type);
-            db_store_vector_value(&s->vectors[i],s->batch.row_count,&value);
-        }
+    size_t i, width, rows;
+    width = s->batch.column_count;
+    rows = ds_vec_size(&s->programs) / width;
+    if (s->position < s->offset) s->position = s->offset;
+    while (s->position < rows && s->emitted < s->limit &&
+           s->batch.row_count < s->db->config.batch_rows) {
+        if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+        rc = db_eval_values_row(s, s->position, row);
+        if (rc != DB_OK) return rc;
+        for (i = 0; i < width; i++)
+            db_store_vector_value(&s->vectors[i], s->batch.row_count, row+i);
         s->position++;
         s->emitted++;
         s->batch.row_count++;
@@ -1402,7 +1415,8 @@ static db_status_t fetch_batch(db_stmt_t *stmt, const db_batch_t **out)
         release_guard(stmt); stmt->state = ST_DONE; return DB_DONE;
     }
     if (stmt->point_columns) status=fetch_point(stmt);
-    else status = stmt->values_query ? fetch_values(stmt) : db_fetch_select(stmt);
+    else if (stmt->values_query && !ds_vec_size(&stmt->order)) status = fetch_values(stmt);
+    else status = db_fetch_select(stmt);
     if (status == DB_DONE) {
         release_guard(stmt); stmt->state = ST_DONE;
         return DB_DONE;

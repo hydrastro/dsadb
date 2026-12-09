@@ -64,6 +64,17 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = op == OP_BIT_COUNT ? DB_INTEGER : type;
         return DB_OK;
     }
+    if (op >= OP_ROW_ANY && op <= OP_ROW_BETWEEN_SYMMETRIC) {
+        size_t col, width;
+        width = ins->value.u.row_test.width;
+        for (col = 0; col < width; col++) {
+            type = (int)args[col].u.basic.integer;
+            for (i = col + width; i < ins->index; i += width)
+                if (!db_unify_types(&type, (int)args[i].u.basic.integer)) goto mismatch;
+        }
+        *out = DB_BOOLEAN;
+        return DB_OK;
+    }
     if (op == OP_ROW_COMPARE) {
         for (i=0;i<ins->index/2;i++) {
             type=(int)args[i].u.basic.integer;
@@ -337,6 +348,42 @@ static db_status_t text_position(db_t *db, const db_instruction_t *ins,
     return DB_OK;
 }
 
+/* Return -1 for UNKNOWN. A definite unequal component settles equality
+ * even after a NULL; ordering is decided by the first non-equal pair. */
+static int row_test(const db_value_t *left, const db_value_t *right,
+                    size_t width, db_op_t comparison)
+{
+    size_t i;
+    int cmp, unknown, equality;
+    equality = comparison == OP_EQ || comparison == OP_NE ||
+               comparison == OP_DISTINCT || comparison == OP_NOT_DISTINCT;
+    cmp = unknown = 0;
+    for (i = 0; i < width; i++) {
+        if ((left[i].type == DB_NULL || right[i].type == DB_NULL) &&
+            comparison != OP_DISTINCT && comparison != OP_NOT_DISTINCT) {
+            if (!equality) return -1;
+            unknown = 1;
+        } else {
+            cmp = db_compare_values(left+i, right+i);
+            if (cmp) break;
+        }
+    }
+    if (!cmp && unknown) return -1;
+    if (equality) return (cmp == 0) == (comparison == OP_EQ || comparison == OP_NOT_DISTINCT);
+    if (comparison == OP_LT || comparison == OP_LE) return cmp < 0 || (!cmp && comparison == OP_LE);
+    return cmp > 0 || (!cmp && comparison == OP_GE);
+}
+
+static int row_between(const db_value_t *row, const db_value_t *lo,
+                       const db_value_t *hi, size_t width)
+{
+    int lower, upper;
+    lower = row_test(row, lo, width, OP_GE);
+    upper = row_test(row, hi, width, OP_LE);
+    if (!lower || !upper) return 0;
+    return lower < 0 || upper < 0 ? -1 : 1;
+}
+
 db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
                       const db_value_t *args, db_value_t *out)
 {
@@ -369,31 +416,37 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         }
         return rc;
     }
-    if (op == OP_ROW_COMPARE) {
-        db_op_t comparison;
+    if (op == OP_ROW_BETWEEN || op == OP_ROW_BETWEEN_SYMMETRIC) {
         size_t width;
-        int equality;
-        comparison=(db_op_t)ins->value.u.basic.integer;
-        equality=comparison==OP_EQ || comparison==OP_NE ||
-                 comparison==OP_DISTINCT || comparison==OP_NOT_DISTINCT;
-        width=ins->index/2;
-        cmp=unknown=0;
-        for (i=0;i<width;i++) {
-            if ((args[i].type==DB_NULL || args[width+i].type==DB_NULL) &&
-                comparison!=OP_DISTINCT && comparison!=OP_NOT_DISTINCT) {
-                if (!equality) return DB_OK;
-                unknown=1;
-            } else {
-                cmp=db_compare_values(args+i,args+width+i);
-                if (cmp) break;
-            }
+        int reverse;
+        width = ins->value.u.row_test.width;
+        cmp = row_between(args, args+width, args+2*width, width);
+        if (op == OP_ROW_BETWEEN_SYMMETRIC && cmp != 1) {
+            reverse = row_between(args, args+2*width, args+width, width);
+            if (reverse == 1 || cmp == 0) cmp = reverse;
         }
-        if (!cmp && unknown) return DB_OK;
-        out->type=DB_BOOLEAN;
-        if (equality) out->u.basic.integer=(cmp==0)==(comparison==OP_EQ || comparison==OP_NOT_DISTINCT);
-        else if (comparison==OP_LT || comparison==OP_LE)
-            out->u.basic.integer=cmp<0 || (!cmp && comparison==OP_LE);
-        else out->u.basic.integer=cmp>0 || (!cmp && comparison==OP_GE);
+        if (cmp >= 0) { out->type = DB_BOOLEAN; out->u.basic.integer = cmp; }
+        return DB_OK;
+    }
+    if (op == OP_ROW_ANY || op == OP_ROW_ALL || op == OP_ROW_COMPARE) {
+        size_t base, width;
+        db_op_t comparison;
+        int wanted;
+        width = op == OP_ROW_COMPARE ? ins->index/2 : ins->value.u.row_test.width;
+        comparison = op == OP_ROW_COMPARE ? (db_op_t)ins->value.u.basic.integer :
+                                            (db_op_t)ins->value.u.row_test.comparison;
+        wanted = op != OP_ROW_ALL;
+        unknown = 0;
+        for (base = width; base < ins->index; base += width) {
+            cmp = row_test(args, args+base, width, comparison);
+            if (cmp == wanted) {
+                out->type = DB_BOOLEAN;
+                out->u.basic.integer = wanted;
+                return DB_OK;
+            }
+            if (cmp < 0) unknown = 1;
+        }
+        if (!unknown) { out->type = DB_BOOLEAN; out->u.basic.integer = !wanted; }
         return DB_OK;
     }
     if (op == OP_ANY_VALUES || op == OP_ALL_VALUES) {

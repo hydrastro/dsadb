@@ -1,6 +1,27 @@
-# DSA DB 0.30.0
+# DSA DB 0.31.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Ordered VALUES and composite predicates
+
+```sql
+VALUES (2, 'pear'), (1, 'plum'), (1, 'apple')
+ORDER BY column1, column2 FETCH FIRST 2 ROWS ONLY;
+
+SELECT tenant_id, id FROM orders
+WHERE (tenant_id, id) IN (VALUES (7, 42), (8, 13));
+
+SELECT tenant_id, id FROM orders
+WHERE ROW(tenant_id, id) BETWEEN ROW(7, 10) AND ROW(7, 90)
+ORDER BY ALL;
+```
+
+Standalone VALUES supports output-column names, one-based ordinals, and ALL
+as ordering keys, with direction, NULL placement, OFFSET and FETCH WITH TIES.
+Row predicates accept IN, NOT IN, BETWEEN, NOT BETWEEN and quantified
+comparisons such as `(a,b) > ALL (VALUES (1,2), (3,4))`. Ordering compares
+fields from left to right. For equality, a definite mismatch overrides an
+unknown component. SYMMETRIC ranges accept either endpoint order.
 
 ### Querying for matches and missing matches
 

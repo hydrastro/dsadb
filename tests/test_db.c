@@ -2476,8 +2476,39 @@ static void test_existence_joins(void)
     close_db(db);
 }
 
+static void test_ordered_values_and_tuples(void)
+{
+    db_t *db;
+    db_stmt_t *stmt;
+    const db_batch_t *batch;
+    size_t i, total;
+    db = open_db(NULL);
+    scalar(db, "VALUES (9),(2),(5) ORDER BY column1 OFFSET 1 ROW FETCH NEXT ROW ONLY", DB_INTEGER, 5);
+    scalar(db, "SELECT (NULL,2) IN ((1,9),(3,7))", DB_BOOLEAN, 0);
+    scalar(db, "SELECT ROW(NULL,2) NOT IN (VALUES (1,2),(4,7))", DB_NULL, 0);
+    scalar(db, "SELECT (1,2) IN ((NULL,2),(1,2))", DB_BOOLEAN, 1);
+    scalar(db, "SELECT (2,NULL) > ALL (VALUES (1,8),(1,NULL))", DB_BOOLEAN, 1);
+    scalar(db, "SELECT (2,1) BETWEEN SYMMETRIC (3,1) AND (2,0)", DB_BOOLEAN, 1);
+    scalar(db, "SELECT 2 IN (VALUES (NULL),(2))", DB_BOOLEAN, 1);
+    expect_error(db, "SELECT (1,2) IN ((1),(2))", DB_TYPE);
+    stmt = prepare(db, "VALUES (2),(?),(4),(2) ORDER BY ALL FETCH FIRST ROW WITH TIES");
+    CHECK(db_bind_integer(stmt,1,2)==DB_OK && db_execute(stmt)==DB_OK);
+    total = 0;
+    while (db_next(stmt,&batch)==DB_ROW) {
+        for (i=0;i<batch->row_count;i++) CHECK(batch->columns[0].integers[i]==2);
+        total += batch->row_count;
+    }
+    CHECK(total==3);
+    CHECK(db_bind_integer(stmt,1,0)==DB_OK && db_execute(stmt)==DB_OK);
+    CHECK(db_next(stmt,&batch)==DB_ROW && batch->row_count==1 && batch->columns[0].integers[0]==0);
+    CHECK(db_next(stmt,&batch)==DB_DONE);
+    db_finalize(stmt);
+    close_db(db);
+}
+
 int main(void)
 {
+    test_ordered_values_and_tuples();
     test_existence_joins();
     test_profile_and_interrupt();
     test_adaptive_key_range();

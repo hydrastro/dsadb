@@ -83,6 +83,9 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
         x = (db_instruction_t *)ds_vec_at(&outer->code, pos + i);
         y = (db_instruction_t *)ds_vec_at(&part->code, i);
         if (x->op != y->op || x->index != y->index) return 0;
+        if ((x->op == OP_ROW_ANY || x->op == OP_ROW_ALL) &&
+            (x->value.u.row_test.width != y->value.u.row_test.width ||
+             x->value.u.row_test.comparison != y->value.u.row_test.comparison)) return 0;
         if ((x->op == OP_ROW_COMPARE || x->op == OP_ANY_VALUES || x->op == OP_ALL_VALUES || x->op == OP_TIMESTAMPADD || x->op == OP_TIMESTAMPDIFF) &&
             x->value.u.basic.integer != y->value.u.basic.integer) return 0;
         if (x->op == OP_CLOCK && x->value.type != y->value.type) return 0;
@@ -429,6 +432,8 @@ static db_status_t bind_order(db_stmt_t *s, db_order_t *key)
         }
     }
     if (key->slot != DB_NONE) return DB_OK;
+    if (s->values_query)
+        return db_fail(s->db, DB_TYPE, expr->offset, "VALUES ordering requires an output column name or ordinal");
     status = program_new(s, expr, &key->program, 1, 0);
     if (status != DB_OK) return status;
     for (i = 0; i < count; i++) {
@@ -868,7 +873,7 @@ static db_status_t describe_plan(db_stmt_t *s)
     db_join_t *join;
     size_t i, n;
     int adaptive_top_n;
-    access = s->insert_source ? "INSERT SELECT" : s->kind == ST_INSERT ? "INSERT VALUES" :
+    access = s->values_query ? "VALUES" : s->insert_source ? "INSERT SELECT" : s->kind == ST_INSERT ? "INSERT VALUES" :
              s->info ? "SCAN INFORMATION_SCHEMA" : s->table && s->table->disk ? "PAGE SCAN" : s->series ? "GENERATE SERIES" : s->lookup_row_id ? "SEARCH USING ROW ID" :
              s->probe_list ? "PRIMARY KEY MULTI-PROBE" : s->lookup ? "SEARCH USING INTEGER PRIMARY KEY" :
              (s->lower_id || s->upper_id) ? "RANGE USING ROW ID" : s->table ? "SCAN TABLE" : "CONSTANT ROW";
@@ -1252,8 +1257,8 @@ db_status_t db_compile(db_stmt_t *s)
         }
     }
     if (s->values_query) {
-        s->plan = "VALUES";
-        return db_values_types(s);
+        status = db_values_types(s);
+        if (status != DB_OK) return status;
     }
     return describe_plan(s);
 }

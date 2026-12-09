@@ -589,6 +589,33 @@ static void case_expr(parser_t *p, db_expr_t *expr)
     expect_keyword(p, "end");
 }
 
+static void tuple_operand(parser_t *p, db_expr_t *expr, db_expr_t **tail, size_t width)
+{
+    size_t before;
+    before = expr->index;
+    take_keyword(p, "row");
+    arg_list(p, expr, tail);
+    if (p->status == DB_OK && expr->index - before != width)
+        parse_fail(p, DB_TYPE, "row comparison widths differ");
+}
+
+/* The caller consumed the opening parenthesis and optional VALUES keyword.
+ * Keep tuple components adjacent so the evaluator computes the left side once. */
+static void tuple_list(parser_t *p, db_expr_t *expr, db_expr_t **tail,
+                       size_t width, db_op_t cmp, db_op_t quantifier)
+{
+    expr->op = quantifier;
+    expr->value.u.row_test.width = width;
+    expr->value.u.row_test.comparison = cmp;
+    do {
+        tuple_operand(p, expr, tail, width);
+        if (p->status != DB_OK) return;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    } while (p->status == DB_OK);
+    expect(p, TK_RPAREN);
+}
+
 static db_expr_t *row_compare(parser_t *p, db_expr_t *first, size_t offset)
 {
     db_expr_t *expr,*tail;
@@ -605,6 +632,29 @@ static db_expr_t *row_compare(parser_t *p, db_expr_t *first, size_t offset)
     expect(p,TK_RPAREN);
     if (p->status!=DB_OK) return NULL;
     width=expr->index;
+    if (keyword(p, "in") || keyword(p, "not") || keyword(p, "between")) {
+        db_expr_t *negation;
+        int negative;
+        negative = take_keyword(p, "not");
+        if (take_keyword(p, "between")) {
+            expr->op = take_keyword(p, "symmetric") ? OP_ROW_BETWEEN_SYMMETRIC : OP_ROW_BETWEEN;
+            if (expr->op == OP_ROW_BETWEEN) take_keyword(p, "asymmetric");
+            expr->value.u.row_test.width = width;
+            tuple_operand(p, expr, &tail, width);
+            expect_keyword(p, "and");
+            tuple_operand(p, expr, &tail, width);
+        } else {
+            expect_keyword(p, "in");
+            expect(p, TK_LPAREN);
+            take_keyword(p, "values");
+            tuple_list(p, expr, &tail, width, OP_EQ, OP_ROW_ANY);
+        }
+        if (p->status != DB_OK) return NULL;
+        if (!negative) return expr;
+        negation = node(p, OP_NOT, offset);
+        if (negation) negation->left = expr;
+        return negation;
+    }
     if (take_keyword(p,"is")) {
         cmp=take_keyword(p,"not") ? OP_NOT_DISTINCT : OP_DISTINCT;
         expect_keyword(p,"distinct");
@@ -621,9 +671,17 @@ static db_expr_t *row_compare(parser_t *p, db_expr_t *first, size_t offset)
         }
         advance(p);
     }
+    if (keyword(p, "any") || keyword(p, "some") || keyword(p, "all")) {
+        db_op_t quantifier;
+        quantifier = keyword(p, "all") ? OP_ROW_ALL : OP_ROW_ANY;
+        advance(p);
+        expect(p, TK_LPAREN);
+        expect_keyword(p, "values");
+        tuple_list(p, expr, &tail, width, cmp, quantifier);
+        return expr;
+    }
     expr->value.u.basic.integer=cmp;
-    arg_list(p,expr,&tail);
-    if (expr->index-width!=width) parse_fail(p,DB_TYPE,"row comparison widths differ");
+    tuple_operand(p, expr, &tail, width);
     return expr;
 }
 
@@ -719,6 +777,12 @@ static db_expr_t *prefix(parser_t *p)
                 advance(p);
             } else expr->name = identifier(p);
         } else if (p->token == TK_LPAREN && !quoted) {
+            if (!strcmp(expr->name, "row")) {
+                advance(p);
+                child = expression(p, 0);
+                if (p->status != DB_OK) return NULL;
+                return row_compare(p, child, offset);
+            }
             if (!strcmp(expr->name, "row_id")) {
                 expr->op = OP_ROW_ID;
                 advance(p);
@@ -855,8 +919,21 @@ static db_expr_t *expression(parser_t *p, int minimum)
             if (!parent) break;
             tail = NULL;
             add_arg(parent, &tail, left);
-            if (op == OP_IN) arg_list(p, parent, &tail);
-            else {
+            if (op == OP_IN) {
+                look = *p;
+                if (look.token == TK_LPAREN) advance(&look);
+                if (p->token == TK_LPAREN && take_keyword(&look, "values") && look.token == TK_LPAREN) {
+                    *p = look;
+                    do {
+                        expect(p, TK_LPAREN);
+                        add_arg(parent, &tail, expression(p, 0));
+                        expect(p, TK_RPAREN);
+                        if (p->status != DB_OK || p->token != TK_COMMA) break;
+                        advance(p);
+                    } while (p->status == DB_OK);
+                    expect(p, TK_RPAREN);
+                } else arg_list(p, parent, &tail);
+            } else {
                 add_arg(parent, &tail, expression(p, precedence + 1));
                 if (op == OP_BETWEEN || op == OP_BETWEEN_SYMMETRIC) {
                     expect_keyword(p, "and");
@@ -1517,6 +1594,7 @@ static void values_query(parser_t *p)
                 projection.expr = expr;
                 sprintf(name,"column%lu",(unsigned long)count);
                 projection.name = db_arena_copy(p->stmt,name,strlen(name));
+                projection.named = 1;
                 if (!projection.name || ds_vec_push(&p->stmt->projections,&projection)!=DS_OK)
                     goto allocation;
             } else if (ds_vec_push(&p->stmt->write_exprs,&expr)!=DS_OK) goto allocation;
@@ -1529,7 +1607,7 @@ static void values_query(parser_t *p)
         if (p->token!=TK_COMMA) break;
         advance(p);
     } while (p->status==DB_OK);
-    if (keyword(p,"limit") || keyword(p,"fetch") || keyword(p,"offset")) query_tail(p);
+    query_tail(p);
     return;
 allocation:
     p->status=db_alloc_error(p->stmt->db);

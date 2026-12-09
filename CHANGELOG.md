@@ -1,3 +1,13 @@
+# 0.31.0 — ordered VALUES and composite predicates
+
+- Route ordered VALUES through the existing sort, spill, top-N and FETCH
+  WITH TIES operators. Preserve streaming for unordered rows and unify
+  each output column's type on prepared statement execution.
+- Add row IN/NOT IN, quantified ANY/SOME/ALL comparisons over VALUES,
+  and row BETWEEN/NOT BETWEEN with symmetric and asymmetric bounds.
+  Support explicit ROW constructors in these predicates.
+- Accept one-column VALUES lists inside scalar IN and NOT IN predicates.
+
 # 0.30.0 — semi and anti joins
 
 - Add SEMI and ANTI joins to resident and paged query execution, including

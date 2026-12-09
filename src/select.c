@@ -495,7 +495,8 @@ static db_status_t append_result(db_stmt_t *s, const db_value_t *row)
     db_status_t status;
     values = s->candidate ? s->candidate : (db_value_t *)ds_vec_emplace(&s->results);
     if (!values) return db_alloc_error(s->db);
-    status = project_list(s, row, values);
+    if (s->values_query) status = db_eval_values_row(s, s->position, values);
+    else status = project_list(s, row, values);
     if (status != DB_OK) return status;
     if (s->transient_rows && s->grouped && !s->keep &&
         !s->sorted_distinct && !ds_vec_size(&s->order)) {
@@ -1143,7 +1144,7 @@ static db_status_t setup_output(db_stmt_t *s)
 {
     size_t bytes;
     s->owns_heap_text = s->keep && ((s->sort_memory && ds_vec_size(&s->groups)) ||
-                                   s->transient_rows);
+                                   s->transient_rows || s->values_query);
     bytes = s->results.elem_size + (s->owns_heap_text ? sizeof(db_text_block_t *) : 0);
     s->candidate = (db_value_t *)db_alloc(s->db, bytes);
     if (!s->candidate) return db_alloc_error(s->db);
@@ -1218,7 +1219,17 @@ static db_status_t materialize(db_stmt_t *s)
     const db_value_t *row;
     db_status_t status;
     size_t skipped, col;
-    if (s->grouped) status = aggregate_query(s);
+    if (s->values_query) {
+        size_t count;
+        count = ds_vec_size(&s->programs) / s->result_width;
+        for (s->position = 0; s->position < count; s->position++) {
+            if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+            db_rewind_text(s);
+            status = append_result(s, NULL);
+            if (status != DB_OK) return status;
+        }
+        status = DB_OK;
+    } else if (s->grouped) status = aggregate_query(s);
     else if ((col = top_column(s)) != DB_NONE) status = scan_top_column(s,col);
     else {
         while ((status = source_next(s, &row)) == DB_ROW) {

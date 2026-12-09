@@ -40,6 +40,7 @@ typedef struct db_value {
             long integer; /* For TEXT, marks fixed-width CHAR. */
             db_text_t text;
         } basic;
+        struct { size_t width; int comparison; } row_test;
         db_number_t num;
         db_temporal_t temporal;
         struct { unsigned char precision, scale, smallint; } cast;
@@ -103,7 +104,7 @@ typedef enum db_op {
     /* Variable-arity expressions store their operand count in index. */
     OP_ABS, OP_SIGN, OP_MOD, OP_OCTETS, OP_CHARS, OP_TRIM, OP_LTRIM, OP_RTRIM,
     OP_NULLIF, OP_GREATEST, OP_LEAST, OP_COALESCE, OP_CASE, OP_SIMPLE_CASE,
-    OP_ROW_COMPARE, OP_ANY_VALUES, OP_ALL_VALUES, OP_IN, OP_BETWEEN, OP_BETWEEN_SYMMETRIC, OP_ILIKE, OP_LIKE, OP_SUBSTRING, OP_POSITION, OP_CAST, OP_ROUND, OP_TRUNC, OP_FLOOR, OP_CEIL,
+    OP_ROW_COMPARE, OP_ROW_ANY, OP_ROW_ALL, OP_ROW_BETWEEN, OP_ROW_BETWEEN_SYMMETRIC, OP_ANY_VALUES, OP_ALL_VALUES, OP_IN, OP_BETWEEN, OP_BETWEEN_SYMMETRIC, OP_ILIKE, OP_LIKE, OP_SUBSTRING, OP_POSITION, OP_CAST, OP_ROUND, OP_TRUNC, OP_FLOOR, OP_CEIL,
     OP_LEFT, OP_RIGHT, OP_STARTS_WITH, OP_ENDS_WITH, OP_BITS,
     OP_GCD, OP_LCM, OP_POWER, OP_FACTORIAL, OP_CONCAT, OP_PIPE, OP_CONCAT_WS, OP_UPPER, OP_LOWER, OP_REPEAT, OP_REVERSE, OP_REPLACE, OP_SPLIT_PART, OP_HEX, OP_UNHEX, OP_LPAD, OP_RPAD, OP_OVERLAY, OP_TYPEOF, OP_TRY_CAST,
     OP_BITAND, OP_BITOR, OP_BITXOR, OP_BITNOT, OP_BIT_COUNT,
@@ -451,6 +452,7 @@ db_status_t db_round_number(db_t *db, db_op_t op, const db_value_t *value,
                             long places, size_t offset, db_value_t *out);
 db_time_unit_t db_time_unit(const char *text, size_t length);
 int db_unify_types(int *type, int other);
+db_status_t db_eval_values_row(db_stmt_t *s, size_t index, db_value_t *out);
 db_status_t db_values_types(db_stmt_t *s);
 int db_is_temporal(int type);
 int db_can_assign_type(int source, int target);
