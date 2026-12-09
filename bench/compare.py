@@ -144,7 +144,7 @@ def connect(stack, engine, library, db_path=None):
     return execute, mode, version
 
 
-def load(execute, engine, ids_by_payload):
+def load(execute, engine, ids_by_payload, kinds):
     # Server connections own temporary tables, so existing tables are untouched.
     temporary = "TEMPORARY " if engine != "dsadb" else ""
     storage = " ENGINE=InnoDB" if engine == "mariadb" else ""
@@ -158,6 +158,15 @@ def load(execute, engine, ids_by_payload):
         for key in range(first, min(first + 1000, len(payload_by_id))):
             execute("INSERT INTO dsadb_bench_items VALUES (?, ?)", (key, payload_by_id[key]))
         execute("COMMIT")
+    if "pk_join" in kinds:
+        execute(f"CREATE {temporary}TABLE dsadb_bench_group "
+                f"(k INTEGER PRIMARY KEY, weight INTEGER NOT NULL){storage}")
+        execute("BEGIN")
+        for group in range(1, min(97, len(ids_by_payload)) + 1):
+            execute("INSERT INTO dsadb_bench_group VALUES (?, ?)", (group, group * 11))
+        execute("COMMIT")
+        if engine == "postgres":
+            execute("ANALYZE dsadb_bench_group")
     if engine == "postgres":
         execute("ANALYZE dsadb_bench_items")
     return payload_by_id
@@ -166,6 +175,9 @@ def load(execute, engine, ids_by_payload):
 WORKLOADS = {
     "point": "SELECT payload FROM dsadb_bench_items WHERE id = ?",
     "point_miss": "SELECT payload FROM dsadb_bench_items WHERE id = ?",
+    "pk_join": ("SELECT d.weight FROM dsadb_bench_items i JOIN dsadb_bench_group d "
+                "ON d.k=i.payload WHERE i.id=?"),
+    "range_count": "SELECT COUNT(*) FROM dsadb_bench_items WHERE id BETWEEN ? AND ?",
     "scan": "SELECT SUM(payload) FROM dsadb_bench_items",
     "topn": "SELECT id FROM dsadb_bench_items ORDER BY payload LIMIT ? OFFSET ?",
 }
@@ -178,6 +190,13 @@ def workload(kind, ids_by_payload, payload_by_id, rng):
     if kind == "point":
         key = rng.randrange(rows)
         return (key,), [(payload_by_id[key],)]
+    if kind == "pk_join":
+        group = rng.randint(1, min(97, rows))
+        return (ids_by_payload[group - 1],), [(group * 11,)]
+    if kind == "range_count":
+        start = rng.randrange(rows)
+        end = min(start + 63, rows - 1)
+        return (start, end), [(end - start + 1,)]
     if kind == "scan":
         return (), [(rows * (rows + 1) // 2,)]
     offset = rng.randrange(min(32, rows))
@@ -226,13 +245,14 @@ def main():
         parser.error("rows must be 1..65535, queries and repeat positive, warmup nonnegative")
     connection_setting = {"postgres": "PG_DSN", "mariadb": "MARIADB_DEFAULTS"}.get(args.engine)
     if connection_setting and not os.environ.get(connection_setting):
-        parser.error(f"set {connection_setting} for the {args.engine} connection")
+        parser.error(f"use nix run .#benchmark-{args.engine} to start a private server, "
+                     f"or set {connection_setting} to use your own")
     kinds = WORKLOADS if args.workload == "all" else (args.workload,)
     with ExitStack() as stack:
         execute, mode, version = connect(stack, args.engine, args.library)
         ids_by_payload = list(range(args.rows))
         random.Random(args.seed).shuffle(ids_by_payload)
-        payload_by_id = load(execute, args.engine, ids_by_payload)
+        payload_by_id = load(execute, args.engine, ids_by_payload, kinds)
         for kind in kinds:
             for repeat in range(args.repeat):
                 rng = random.Random(args.seed + repeat)

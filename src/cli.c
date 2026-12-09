@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define INPUT_LIMIT 65536UL
 
@@ -227,11 +228,11 @@ int main(int argc, char **argv)
     db_config_t config;
     db_memory_stats_t memory;
     const char *visit_path, *visit_table;
-    int memory_set, show_memory, paged;
+    int memory_set, show_memory, paged, integrity;
     int ok, i, sort_set, show_stats;
     const char *temp_directory;
     db_config_init(&config);
-    memory_set = show_memory = paged = 0;
+    memory_set = show_memory = paged = integrity = 0;
     visit_path = visit_table = NULL;
     temp_directory = NULL; show_stats = 0;
     sort_set = 0; sort_memory = 0;
@@ -241,6 +242,7 @@ int main(int argc, char **argv)
     }
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--sort-stats") == 0) { show_stats |= 1; continue; }
+        if (!strcmp(argv[i], "--integrity-check")) { integrity = 1; continue; }
         if (!strcmp(argv[i], "--scan-stats")) { show_stats |= 4; continue; }
         if (strcmp(argv[i], "--join-stats") == 0) { show_stats |= 2; continue; }
         if (!strcmp(argv[i], "--paged") && !paged) { paged = 1; continue; }
@@ -265,7 +267,7 @@ int main(int argc, char **argv)
         } else goto usage;
     }
     if (visit_path) {
-        if (paged || argument || directory || load_path || save_path || sort_set || temp_directory || show_stats)
+        if (integrity || paged || argument || directory || load_path || save_path || sort_set || temp_directory || show_stats)
             goto usage;
         if (!visit_table) puts("table\tcolumns\trows");
         status = db_visit_snapshot_stats(&config, visit_path, visit_table,
@@ -293,9 +295,13 @@ int main(int argc, char **argv)
     if (temp_directory && db_set_temp_directory(db, temp_directory) != DB_OK) {
         report_error(db); db_close(db); return EXIT_FAILURE;
     }
-    ok = run_script(db, argument, show_stats);
+    ok = integrity && !argument && isatty(STDIN_FILENO) ? 1 : run_script(db, argument, show_stats);
     if (ok && db_in_transaction(db)) {
         fputs("uncommitted transaction at end of script; rolled back\n", stderr); ok = 0;
+    }
+    if (ok && integrity) {
+        if (db_integrity_check(db) != DB_OK) { report_error(db); ok = 0; }
+        else puts("integrity_check: ok");
     }
     if (ok && save_path && db_save_snapshot(db, save_path) != DB_OK) {
         report_error(db); ok = 0;
@@ -305,6 +311,6 @@ int main(int argc, char **argv)
     db_close(db);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 usage:
-    fputs("usage: dsadb [--memory-limit BYTES] [--memory-stats] [--paged] [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--sort-stats] [--join-stats] [--scan-stats] [-e 'SQL; ...'] | [--memory-limit BYTES] [--memory-stats] (--list-snapshot FILE | --scan-snapshot FILE TABLE) | --version\n", stderr);
+    fputs("usage: dsadb [--memory-limit BYTES] [--memory-stats] [--integrity-check] [--paged] [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--sort-stats] [--join-stats] [--scan-stats] [-e 'SQL; ...'] | [--memory-limit BYTES] [--memory-stats] (--list-snapshot FILE | --scan-snapshot FILE TABLE) | --version\n", stderr);
     return EXIT_FAILURE;
 }

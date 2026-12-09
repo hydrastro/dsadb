@@ -1,6 +1,18 @@
-# DSA DB 0.26.0
+# DSA DB 0.27.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Run the benchmarks on NixOS
+
+```sh
+nix run .#benchmark-quick
+```
+
+This runs six verified SQL read workloads on DSADB, SQLite, PostgreSQL and
+MariaDB. The flake starts private servers, supplies their connection settings
+and prints the path to an HTML report with charts and CSV summaries. Run
+`nix run .#bench` for the native and four-engine read suites, or
+`nix run .#benchmark-durable` for committed write batches.
 
 ### Prepared integer point reads
 
@@ -21,6 +33,11 @@ On `DB_OK`, `hits[i].found` indicates that a row matched. Read
 has `found` set and `valid` clear. The statement retains the last key for
 ordinary re-execution.
 
+A single-table resident SELECT with `WHERE pk BETWEEN ? AND ?` can probe
+the DSA primary-key map for up to 64 consecutive INTEGER keys. Execution
+chooses the path using the actual bound values and table size. Exact probe
+sets also supply counts and row-ID extrema for supported aggregates.
+
 ### Page-backed SQL reads
 
 ```sh
@@ -28,8 +45,26 @@ nix run . -- --paged --database demo.db --memory-stats --scan-stats -e 'SELECT n
 ```
 
 Use `--paged --load FILE` for an exported snapshot. The paged reader supports
-single-table SQL, sparse ROW_ID access and aggregation. Open scans and validates
-the history. Use the ordinary resident open for joins and writes.
+joins, sparse ROW_ID access and aggregation. Open scans and validates the
+history. Writes use the resident open.
+
+The left input streams. An INNER or LEFT equality join on an ordered right
+primary key can binary-search the block directory and cache one projected
+block. Other joins, including RIGHT and FULL joins, retain the projected
+right rows under the connection memory limit. Put the smaller relation on
+the right of a hash or nested-loop join when the SQL semantics allow it.
+`EXPLAIN` shows `PAGE PRIMARY KEY JOIN PROBE` or `MATERIALIZE PAGED INPUT`.
+`--scan-stats` counts work on both sides.
+
+```sh
+nix run . -- --paged --load accounts.snap --integrity-check
+```
+
+The check validates catalog entries, row IDs, live counts and primary keys.
+A resident check verifies index positions. A paged check reads current rows
+and uses a temporary key set to detect duplicates, including across blocks.
+The CLI checks after an optional SQL script and before saving a snapshot.
+The C entry point is `db_integrity_check(db)`.
 
 Use `EXPLAIN` to see which lookups use sparse bookmarks. For example:
 

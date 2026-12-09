@@ -135,6 +135,26 @@ static db_status_t bind_aggregate(db_stmt_t *s, db_expr_t *expr, size_t depth)
     return DB_OK;
 }
 
+/* Expressions address a flat joined tuple. Synthetic USING slots are
+ * populated from their source keys, which db_join_add_key also marks. */
+static void mark_page_column(db_stmt_t *s, size_t slot)
+{
+    size_t i;
+    db_join_t *join;
+    if (slot < s->left_width) {
+        if (s->table && s->table->disk) s->page_columns[slot] = 1;
+        return;
+    }
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        join = (db_join_t *)ds_vec_at(&s->joins, i);
+        if (join->table && join->table->disk && slot >= join->start &&
+            slot - join->start < join->width) {
+            join->page_columns[slot - join->start] = 1;
+            return;
+        }
+    }
+}
+
 static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
                         size_t depth, int allow_aggregates)
 {
@@ -164,8 +184,7 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
         if (expr->op == OP_COLUMN || expr->op == OP_ROW_ID) {
             status = expr->op == OP_ROW_ID ? bind_row_id(s, expr) : bind_column(s, expr);
             if (status != DB_OK) return status;
-            if (expr->op == OP_COLUMN && s->table && s->table->disk &&
-                expr->index < DB_MAX_COLUMNS) s->page_columns[expr->index] = 1;
+            if (expr->op == OP_COLUMN) mark_page_column(s, expr->index);
         }
     }
     ins.result_type = DB_UNKNOWN;
@@ -513,6 +532,8 @@ db_status_t db_join_add_key(db_stmt_t *s, db_join_t *join, size_t left, size_t r
                             int nulls_match, size_t merged, db_type_t merged_type)
 {
     db_join_key_t *key;
+    mark_page_column(s, left);
+    if (join->table->disk) join->page_columns[right] = 1;
     if (join->probe == DB_NONE || right == join->table->primary) {
         join->probe = left;
         join->hash_column = right == join->table->primary ? DB_NONE : right;
@@ -664,6 +685,7 @@ static db_status_t bind_joins(db_stmt_t *s)
     db_join_t *join, *earlier;
     db_status_t status;
     s->input_width = s->left_width;
+    s->transient_rows = s->table && s->table->disk;
     if (s->has_named_joins) {
         status = db_visible_start(s);
         if (status != DB_OK) return status;
@@ -679,8 +701,6 @@ static db_status_t bind_joins(db_stmt_t *s)
         }
         status = bind_table(s, join->name, join->info, &join->table, &join->width);
         if (status != DB_OK) return status;
-        if (join->table->disk || (s->table && s->table->disk))
-            return db_fail(s->db, DB_STATE, 0, "joins on page-backed tables require a resident open");
         join->start = s->input_width;
         s->input_width += join->width;
         if (s->has_named_joins) {
@@ -691,6 +711,11 @@ static db_status_t bind_joins(db_stmt_t *s)
         if (status != DB_OK) return status;
         status = plan_equality(s, join, join->on);
         if (status != DB_OK) return status;
+        if (join->table->disk && join->probe != DB_NONE && join->hash_column == DB_NONE &&
+            (join->kind == JOIN_INNER || join->kind == JOIN_LEFT) && db_disk_keys_ordered(join->table)) {
+            join->page_probe = 1;
+            s->transient_rows = 1;
+        }
     }
     if (ds_vec_size(&s->joins)) {
         s->joined_row = (db_value_t *)db_arena_alloc(s, s->input_width * sizeof(db_value_t));
@@ -751,7 +776,9 @@ void db_plan_select_window(db_stmt_t *s)
 
 static db_status_t describe_plan(db_stmt_t *s)
 {
-    const char *access, *group, *distinct, *sort, *part;
+    const char *access, *group, *distinct, *sort;
+    const char *page_build, *page_probe;
+    db_join_t *join;
     size_t i, n;
     int adaptive_top_n;
     access = s->insert_source ? "INSERT SELECT" : s->kind == ST_INSERT ? "INSERT VALUES" :
@@ -762,6 +789,7 @@ static db_status_t describe_plan(db_stmt_t *s)
         access = "PAGE RANGE USING ROW ID";
     if (s->probe_list && s->table->disk) access = "PAGE PRIMARY KEY MULTI-PROBE";
     if (s->probe_row_id) access = s->table->disk ? "PAGE ROW ID MULTI-PROBE" : "ROW ID MULTI-PROBE";
+    if (s->key_range) access = "ADAPTIVE PRIMARY KEY RANGE";
     if (s->page_key_lower || s->page_key_upper) access = "PAGE RANGE USING PRIMARY KEY";
     group = "";
     if (s->grouped) {
@@ -778,14 +806,20 @@ static db_status_t describe_plan(db_stmt_t *s)
            ds_vec_size(&s->order) && !s->sorted_distinct ?
            (adaptive_top_n ? " | SORT (ADAPTIVE TOP-N)" : " | SORT") : "";
     n = strlen(access) + strlen(group) + strlen(distinct) + strlen(sort) + 1;
-    for (i = 0; i < ds_vec_size(&s->joins); i++)
-        n += strlen(join_description((db_join_t *)ds_vec_at(&s->joins, i)));
+    page_build = " | MATERIALIZE PAGED INPUT";
+    page_probe = " | PAGE PRIMARY KEY JOIN PROBE";
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        join = (db_join_t *)ds_vec_at(&s->joins, i);
+        if (join->table->disk) n += strlen(join->page_probe ? page_probe : page_build);
+        n += strlen(join_description(join));
+    }
     s->plan = (char *)db_arena_alloc(s, n);
     if (!s->plan) return db_alloc_error(s->db);
     strcpy(s->plan, access);
     for (i = 0; i < ds_vec_size(&s->joins); i++) {
-        part = join_description((db_join_t *)ds_vec_at(&s->joins, i));
-        strcat(s->plan, part);
+        join = (db_join_t *)ds_vec_at(&s->joins, i);
+        if (join->table->disk) strcat(s->plan, join->page_probe ? page_probe : page_build);
+        strcat(s->plan, join_description(join));
     }
     strcat(s->plan, group);
     strcat(s->plan, distinct);
@@ -892,6 +926,21 @@ static db_status_t plan_membership(db_stmt_t *s, db_expr_t *expr)
     s->probe_keys = 0;
     collect_probe_keys(expr, pk, row_id, s->probe_list, &s->probe_keys);
     return DB_OK;
+}
+
+/* Decide at execute time whether two bound INTEGER endpoints describe a
+ * short enough interval for direct probes of the resident primary-key map. */
+static void plan_key_range(db_stmt_t *s)
+{
+    db_expr_t *expr, *column, *lo;
+    expr = s->where;
+    if (s->kind != ST_SELECT || !expr || !s->table || s->table->disk ||
+        s->info || s->series || s->table->primary == DB_NONE || ds_vec_size(&s->joins) ||
+        (expr->op != OP_BETWEEN && expr->op != OP_BETWEEN_SYMMETRIC)) return;
+    column = expr->left;
+    lo = column->next;
+    if (column->op == OP_COLUMN && column->index == s->table->primary &&
+        is_bound_value(lo) && is_bound_value(lo->next)) s->key_range = expr;
 }
 
 static db_status_t plan_point_projection(db_stmt_t *s)
@@ -1043,18 +1092,19 @@ db_status_t db_compile(db_stmt_t *s)
         fits = !s->sort_memory || window <= s->sort_memory / s->results.elem_size;
         /* An unordered stream stops as soon as its bounded set is full.
          * Grouped output must visit every group before applying its window. */
-        if (fits && !s->grouped && !(s->table && s->table->disk) && !ds_vec_size(&s->order)) s->sorted_distinct = 0;
+        if (fits && !s->grouped && !s->transient_rows && !ds_vec_size(&s->order)) s->sorted_distinct = 0;
     }
     if (!s->limit_parameter && !s->offset_parameter) db_plan_select_window(s);
     /* Pruning a left row could make its matching right row appear unmatched,
      * which matters for null-safe WHERE conditions on the extended prefix. */
     if (!s->preserves_right) plan_equality(s, NULL, s->where);
+    plan_key_range(s);
     status=plan_membership(s, s->where);
     if (status!=DB_OK) return status;
     status=plan_point_projection(s);
     if (status!=DB_OK) return status;
-    if (s->table && s->table->disk && !s->sort_memory && (s->grouped || s->distinct)) {
-        s->hash_view = (db_value_t *)db_arena_alloc(s, s->left_width * sizeof(db_value_t));
+    if (s->transient_rows && !s->sort_memory && (s->grouped || s->distinct)) {
+        s->hash_view = (db_value_t *)db_arena_alloc(s, s->input_width * sizeof(db_value_t));
         if (!s->hash_view) return db_alloc_error(s->db);
     }
     ds_vec_destroy(&s->visible);

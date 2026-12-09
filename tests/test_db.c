@@ -536,6 +536,11 @@ static void test_snapshot_format(const char *path)
     memcpy(copy + 56, copy + 41, 4); /* Duplicate row key. */
     seal_page(copy); write_image(path, copy, sizeof(copy));
     CHECK(db_open_snapshot(NULL, path, &db) == DB_CORRUPT && db == NULL);
+    CHECK(db_open_snapshot_reader(NULL, path, &db) == DB_OK);
+    diagnostic_db = db;
+    CHECK(db_integrity_check(db) == DB_CORRUPT);
+    CHECK(db_integrity_check(db) == DB_CORRUPT);
+    close_db(db);
     page[16] ^= 1;
     write_image(path, page, sizeof(page));
     CHECK(db_open_snapshot(NULL, path, &db) == DB_CORRUPT && db == NULL);
@@ -743,6 +748,29 @@ static void test_page_cursors(const char *path)
     db_page_scan_stats(one, &stats); CHECK(!stats.base_rows);
     CHECK(db_execute(all) == DB_OK && db_next(all, &a) == DB_ROW);
     db_finalize(one); db_finalize(all);
+    for (i = 1; i < 500; i++) {
+        fault.calls = 0; fault.fail_at = i;
+        rc = db_integrity_check(db);
+        if (rc == DB_OK) break;
+        CHECK(rc == DB_NOMEM);
+    }
+    CHECK(i < 500);
+    fault.fail_at = 0;
+    all = prepare(db, "SELECT b.s FROM t a FULL JOIN t b USING(id)");
+    for (i = 1; i < 500; i++) {
+        fault.calls = 0; fault.fail_at = i;
+        rc = db_execute(all);
+        if (rc == DB_OK) {
+            do { rc = db_next(all, &a); } while (rc == DB_ROW);
+        }
+        if (rc == DB_DONE && fault.calls < i) break;
+        CHECK(rc == DB_NOMEM || rc == DB_DONE);
+        fault.fail_at = 0;
+        db_reset(all);
+    }
+    CHECK(i < 500);
+    fault.fail_at = 0;
+    db_finalize(all);
     db_set_sort_memory(db, 1);
     all = prepare(db, "SELECT s,MAX(s),COUNT(DISTINCT s) FROM t GROUP BY s ORDER BY s");
     for (i = 1; i < 1000; i++) {
@@ -2337,8 +2365,45 @@ static void test_indexed_point_reads(void)
     close_db(db);
 }
 
+static void test_adaptive_key_range(void)
+{
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE r(k BIGINT PRIMARY KEY, v INT)");
+    execute(db, "INSERT INTO r SELECT 101-value,value FROM generate_series(1,100)");
+    execute(db, "DELETE FROM r WHERE k=56");
+    s = prepare(db, "SELECT COUNT(*),MIN(ROW_ID()),MAX(ROW_ID()) FROM r WHERE k BETWEEN ? AND ?");
+    CHECK(db_bind_integer(s, 1, 55) == DB_OK && db_bind_integer(s, 2, 57) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    CHECK(b->columns[0].integers[0] == 2 && b->columns[1].texts[0].size == 2);
+    CHECK(!memcmp(b->columns[1].texts[0].data, "44", 2) && !memcmp(b->columns[2].texts[0].data, "46", 2));
+    db_reset(s);
+    CHECK(db_bind_integer(s, 1, DB_INTEGER_MIN) == DB_OK && db_bind_integer(s, 2, DB_INTEGER_MAX) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->columns[0].integers[0] == 99);
+    CHECK(db_next(s, &b) == DB_DONE);
+    CHECK(db_bind_null(s, 2) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && !b->columns[0].integers[0]);
+    CHECK(!b->columns[1].valid[0]);
+    db_finalize(s);
+    scalar(db, "SELECT v FROM r WHERE k BETWEEN 55 AND 57 ORDER BY ROW_ID() DESC LIMIT 1", DB_INTEGER, 46);
+    scalar(db, "SELECT COUNT(*) FROM r WHERE k BETWEEN SYMMETRIC 57 AND 55", DB_INTEGER, 2);
+    scalar(db, "SELECT COUNT(*) FROM r WHERE k BETWEEN 55.5 AND 57.1", DB_INTEGER, 1);
+    scalar(db, "SELECT COUNT(*) FROM r WHERE k BETWEEN 57 AND 55", DB_INTEGER, 0);
+    execute(db, "BEGIN");
+    execute(db, "UPDATE r SET k=56 WHERE k=1");
+    CHECK(db_integrity_check(db) == DB_OK);
+    scalar(db, "SELECT COUNT(*) FROM r WHERE k BETWEEN 55 AND 57", DB_INTEGER, 3);
+    execute(db, "ROLLBACK");
+    CHECK(db_integrity_check(db) == DB_OK);
+    scalar(db, "SELECT COUNT(*) FROM r WHERE k BETWEEN 55 AND 57", DB_INTEGER, 2);
+    close_db(db);
+}
+
 int main(void)
 {
+    test_adaptive_key_range();
     test_indexed_point_reads();
     test_schema_lifetimes();
     test_schema_allocation_failures();

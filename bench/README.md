@@ -14,6 +14,9 @@ sum of measured query latencies.
 | Workload | Operation |
 | --- | --- |
 | `point` | Select one value by uniformly sampled primary key |
+| `point_miss` | Look up a primary key outside the stored range |
+| `pk_join` | Look up one item and join its payload to a small keyed table |
+| `range_count` | Count up to 64 consecutive primary keys |
 | `scan` | Sum one column across every row |
 | `topn` | Sort by an unindexed value and return a small parameterized page |
 
@@ -28,6 +31,9 @@ PyMySQL's text protocol. The output records these differences.
 
 | Command | Workload |
 | --- | --- |
+| `nix run .#benchmark-quick` | Four-engine smoke run, 1,000 rows and 30 measured queries per workload |
+| `nix run .#bench` | Full native and four-engine read suites |
+| `nix run .#benchmark-embedded` | Python adapters for DSADB and SQLite |
 | `nix run .#benchmark` | Native C, embedded DSADB and SQLite |
 | `nix run .#benchmark-servers` | Four-engine Python adapter comparison |
 | `nix run .#benchmark-postgres` | PostgreSQL only |
@@ -36,7 +42,11 @@ PyMySQL's text protocol. The output records these differences.
 
 Every command creates a fresh timestamped run beneath `bench/results/`
 in the current directory and prints its path. Override the parent directory
-with `DSADB_BENCH_RESULTS`. A successful run gets a COMPLETE marker.
+with `DSADB_BENCH_RESULTS`. Open the printed `index.html` for plots, CSV
+summaries and links to the raw data. Each adapter has a driver log and a row
+in `adapters/status.tsv`. An adapter failure lets the other adapters finish.
+The runner exits nonzero, records FAILED and excludes partial files from the
+plots. A successful run gets a COMPLETE marker.
 Native JSONL, percentile plots and CSV summaries go in `native/`.
 Adapter results and server logs go in `adapters/`. The root records
 arguments, host and the DSADB store path. CSV percentiles summarize the
@@ -77,6 +87,8 @@ The default data path is inside the run directory. The CSV and JSONL outputs
 are under `adapters/`. The runner records the data filesystem in `storage.txt`.
 For a tail-latency study, choose enough rows to obtain thousands of commits at
 each batch size. With 2,000 rows and groups of 100, a repeat has only 20 samples.
+
+The HTML report charts rows per second and p95 COMMIT latency by batch size.
 
 Each engine inserts the same seeded permutation into a regular primary-key
 table. Each batch size must divide both the warmup and measured row counts.

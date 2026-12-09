@@ -123,3 +123,86 @@ void db_finish_truncate(db_t *db, db_change_t *change, int commit)
     }
     db_free(db, old);
 }
+
+static db_status_t check_schema(db_t *db, db_table_t *table)
+{
+    size_t i, j, width;
+    db_column_t *column, *other;
+    width = ds_vec_size(&table->columns);
+    if (!width || width > DB_MAX_COLUMNS || table->last_id > DB_ROW_ID_MAX ||
+        (table->primary != DB_NONE && table->primary >= width))
+        return db_fail(db, DB_CORRUPT, 0, "invalid table metadata");
+    for (i = 0; i < width; i++) {
+        column = (db_column_t *)ds_vec_at(&table->columns, i);
+        if (!column->name || !*column->name || column->type < DB_INTEGER ||
+            column->type > DB_TIMESTAMP || column->primary != (i == table->primary) ||
+            (column->primary && (!column->not_null ||
+             (column->type != DB_INTEGER && column->type != DB_BIGINT))))
+            return db_fail(db, DB_CORRUPT, 0, "invalid column metadata");
+        for (j = 0; j < i; j++) {
+            other = (db_column_t *)ds_vec_at(&table->columns, j);
+            if (!strcmp(other->name, column->name))
+                return db_fail(db, DB_CORRUPT, 0, "duplicate column name");
+        }
+    }
+    return DB_OK;
+}
+
+static db_status_t check_resident_rows(db_t *db, db_table_t *table)
+{
+    size_t i, j, holes, *position, count;
+    unsigned long previous;
+    db_row_slot_t *slot;
+    db_column_t *column;
+    db_value_t *cell;
+    db_key_t key;
+    count = ds_vec_size(&table->rows);
+    holes = 0;
+    previous = 0;
+    for (i = 0; i < count; i++) {
+        slot = db_slot(table, i);
+        if (slot->id <= previous || slot->id > table->last_id)
+            return db_fail(db, DB_CORRUPT, 0, "invalid row ID order or high-water mark");
+        previous = slot->id;
+        if (!slot->row) { holes++; continue; }
+        for (j = 0; j < ds_vec_size(&table->columns); j++) {
+            column = (db_column_t *)ds_vec_at(&table->columns, j);
+            cell = &slot->row[j];
+            if (cell->type != column->type && (cell->type != DB_NULL || column->not_null))
+                return db_fail(db, DB_CORRUPT, 0, "stored value violates column definition");
+        }
+        if (table->primary == DB_NONE) continue;
+        if (!db_primary_key(&slot->row[table->primary], &key))
+            return db_fail(db, DB_CORRUPT, 0, "invalid primary key");
+        position = (size_t *)ds_rh_map_get(&table->index, &key);
+        if (!position || *position != i)
+            return db_fail(db, DB_CORRUPT, 0, "primary key points to the wrong row");
+    }
+    if (holes != table->holes || ds_rh_map_size(&table->index) !=
+        (table->primary == DB_NONE ? 0 : count - holes))
+        return db_fail(db, DB_CORRUPT, 0, "row or primary-key index count mismatch");
+    return DB_OK;
+}
+
+db_status_t db_integrity_check(db_t *db)
+{
+    const void *key;
+    void *entry;
+    size_t cursor;
+    db_table_t *table;
+    db_status_t status;
+    if (!db) return DB_ERROR;
+    db_clear_error(db);
+    status = db_check_usable(db);
+    cursor = 0;
+    while (status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        table = *(db_table_t **)entry;
+        if (!table || table->detached || table->info || !table->name ||
+            table->name != *(char *const *)key)
+            return db_fail(db, DB_CORRUPT, 0, "invalid catalog reference");
+        status = check_schema(db, table);
+        if (status == DB_OK)
+            status = table->disk ? db_disk_check(db, table) : check_resident_rows(db, table);
+    }
+    return status;
+}

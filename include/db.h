@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.26.0"
+#define DB_VERSION "0.27.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -85,7 +85,7 @@ typedef struct db_join_stats {
 } db_join_stats_t;
 
 /* Per-execution page-source activity, excluding the initial catalog scan.
- * page_reads counts misses in the cursor's DSA pager. */
+ * page_reads counts DSA pager misses across the left input and paged joins. */
 typedef struct db_page_scan_stats {
     unsigned long ranges, base_rows, replacements, page_reads;
 } db_page_scan_stats_t;
@@ -113,6 +113,10 @@ int db_in_transaction(const db_t *db);
 db_status_t db_checkpoint(db_t *db);
 /* Repack committed rows and reclaim live database history. */
 db_status_t db_vacuum(db_t *db);
+/* Validate the current catalog, row IDs, live counts and primary keys.
+ * On paged readers this scans the logical rows and builds a temporary key
+ * set per table, subject to the connection memory limit. */
+db_status_t db_integrity_check(db_t *db);
 /* Save an independent snapshot, atomically replacing path on POSIX.
  * IO_UNCERTAIN means rename succeeded but directory sync failed.
  * Opening a snapshot creates an independent in-memory database. On error
@@ -122,8 +126,9 @@ db_status_t db_open_snapshot(const db_config_t *config, const char *path, db_t *
 
 /* Read-only SQL on an immutable snapshot or an existing live directory.
  * The live reader acquires the normal exclusive lock and recovers its WAL.
- * Rows are decoded on demand. A page-backed input currently supports
- * single-table queries. Preparing a join over it returns DB_STATE.
+ * The left input streams pages. Eligible primary-key joins retain one
+ * projected right block. Other paged right inputs retain their projected
+ * rows in statement memory until the cursor finishes or resets.
  * Open validates encoding and row IDs without building primary-key indexes.
  * Peak engine memory includes catalog, insert ranges, sparse changed-slot
  * locations, WAL metadata, active cursors and the current decoded rows. */

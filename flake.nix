@@ -19,22 +19,32 @@
         let
           pkgs = pkgsFor system;
           packages = self.packages.${system};
-          runner = mode: pkgs.writeShellApplication {
-            name = "dsadb-benchmark-${mode}";
-            runtimeInputs = [ pkgs.coreutils pkgs.bash ]
-              ++ pkgs.lib.optional (mode == "native" || mode == "all") packages.nativeBench
-              ++ pkgs.lib.optional (mode != "native" && mode != "mariadb") pkgs.postgresql
-              ++ pkgs.lib.optional (mode != "native" && mode != "postgres") pkgs.mariadb
-              ++ [ (if mode == "native" then pkgs.python3 else
-                    pkgs.python3.withPackages (ps: [ ps.psycopg ps.pymysql ])) ];
-            text = ''
-              export BENCH_MODE=${mode}
-              export BENCH_SRC=${./bench}
-              export DSADB_LIB=${packages.dsadb}/lib/libdsadb.so
-              ${pkgs.lib.optionalString (mode != "native" && mode != "postgres") "export MARIADB_BASE=${pkgs.mariadb}"}
-              ${builtins.readFile ./bench/run.sh}
-            '';
+          benchScripts = pkgs.lib.cleanSourceWith {
+            src = ./bench;
+            filter = path: type: type == "regular" &&
+              (pkgs.lib.hasSuffix ".py" path || pkgs.lib.hasSuffix ".sh" path);
           };
+          runner = mode:
+            let
+              postgres = builtins.elem mode [ "all" "servers" "durable" "quick" "postgres" ];
+              maria = builtins.elem mode [ "all" "servers" "durable" "quick" "mariadb" ];
+              python = if postgres || maria then pkgs.python3.withPackages
+                (ps: pkgs.lib.optional postgres ps.psycopg ++ pkgs.lib.optional maria ps.pymysql)
+                else pkgs.python3;
+            in pkgs.writeShellApplication {
+              name = "dsadb-benchmark-${mode}";
+              runtimeInputs = [ pkgs.coreutils pkgs.bash python ]
+                ++ pkgs.lib.optional (mode == "native" || mode == "all") packages.nativeBench
+                ++ pkgs.lib.optional postgres pkgs.postgresql
+                ++ pkgs.lib.optional maria pkgs.mariadb;
+              text = ''
+                export BENCH_MODE=${mode}
+                export BENCH_SRC=${benchScripts}
+                export DSADB_LIB=${packages.dsadb}/lib/libdsadb.so
+                ${pkgs.lib.optionalString maria "export MARIADB_BASE=${pkgs.mariadb}"}
+                ${builtins.readFile ./bench/run.sh}
+              '';
+            };
         in rec {
           dsa = pkgs.stdenv.mkDerivation {
             pname = "dsa";
@@ -53,7 +63,7 @@
 
           dsadb = pkgs.stdenv.mkDerivation {
             pname = "dsadb";
-            version = "0.26.0";
+            version = "0.27.0";
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter = path: type:
@@ -103,6 +113,9 @@
           benchmark-postgres = runner "postgres";
           benchmark-mariadb = runner "mariadb";
           benchmark-all = runner "all";
+          bench = benchmark-all;
+          benchmark-embedded = runner "embedded";
+          benchmark-quick = runner "quick";
           default = dsadb;
         });
 

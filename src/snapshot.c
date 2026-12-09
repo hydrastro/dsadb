@@ -464,27 +464,34 @@ static db_value_t *read_values(snapshot_stream_t *s, db_table_t *table)
     return read_columns(s, table, NULL);
 }
 
-static void read_row(snapshot_stream_t *s, db_table_t *table, unsigned long id)
+/* Takes ownership of row on every return path. */
+static db_status_t append_stored_row(db_t *db, db_table_t *table, db_value_t *row,
+                                     unsigned long id)
 {
-    db_value_t *row;
-    size_t pos, width;
+    size_t pos;
     db_key_t key;
     db_row_slot_t slot;
-    row = read_values(s, table);
-    if (row == NULL) return;
-    width = ds_vec_size(&table->columns);
     pos = ds_vec_size(&table->rows);
     slot.row = row;
     slot.id = id;
-    if (ds_vec_push(&table->rows, &slot) != DS_OK)
-        s->status = db_alloc_error(s->db);
-    if (s->status != DB_OK) { db_row_destroy(s->db, row, width); return; }
-    if (table->primary != DB_NONE) {
-        db_primary_key(&row[table->primary],&key);
-        if (ds_rh_map_contains(&table->index, &key)) { corrupt(s); return; }
-        if (ds_rh_map_insert(&table->index, &key, &pos) != DS_OK)
-            s->status = db_alloc_error(s->db);
+    if (ds_vec_push(&table->rows, &slot) != DS_OK) {
+        db_row_destroy(db, row, ds_vec_size(&table->columns));
+        return db_alloc_error(db);
     }
+    if (table->primary != DB_NONE) {
+        if (!db_primary_key(&row[table->primary], &key) || ds_rh_map_contains(&table->index, &key))
+            return db_fail(db, DB_CORRUPT, 0, "invalid or duplicate stored primary key");
+        if (ds_rh_map_insert(&table->index, &key, &pos) != DS_OK)
+            return db_alloc_error(db);
+    }
+    return DB_OK;
+}
+
+static void read_row(snapshot_stream_t *s, db_table_t *table, unsigned long id)
+{
+    db_value_t *row;
+    row = read_values(s, table);
+    if (row) s->status = append_stored_row(s->db, table, row, id);
 }
 
 typedef struct snapshot_ids {
@@ -774,7 +781,7 @@ void db_page_scan_stats(const db_stmt_t *s, db_page_scan_stats_t *out)
     if (!out) return;
     if (!s) { memset(out, 0, sizeof(*out)); return; }
     *out = s->page_stats;
-    if (s->disk_scan) out->page_reads = s->disk_scan->stream.pager.misses;
+    if (s->disk_scan) out->page_reads += s->disk_scan->stream.pager.misses;
 }
 
 void db_disk_close(db_stmt_t *s)
@@ -783,7 +790,7 @@ void db_disk_close(db_stmt_t *s)
     scan = s->disk_scan;
     if (!scan) return;
     db_row_destroy(s->db, scan->row, ds_vec_size(&s->table->columns));
-    s->page_stats.page_reads = scan->stream.pager.misses;
+    s->page_stats.page_reads += scan->stream.pager.misses;
     ds_pager_discard(&scan->stream.pager);
     db_free(s->db, scan->reverse);
     db_free(s->db, scan);
@@ -855,7 +862,8 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
             range = (disk_range_t *)ds_vec_at(&disk->ranges, index);
             if (index < s->scan_first || index >= s->scan_end || !range->live_count ||
                 key_side(s, range)) continue;
-            if (!s->where && !s->grouped && !s->distinct && !ds_vec_size(&s->order) &&
+            if (!s->where && !s->grouped && !s->distinct && !ds_vec_size(&s->joins) &&
+                !ds_vec_size(&s->order) &&
                 s->matched < s->offset && range->live_count <= s->offset - s->matched) {
                 s->matched += range->live_count;
                 continue;
@@ -908,6 +916,98 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
     }
     *out = scan->row;
     return DB_ROW;
+}
+
+static void table_scan(db_stmt_t *scan, db_t *db, db_table_t *table)
+{
+    memset(scan, 0, sizeof(*scan));
+    scan->db = db;
+    scan->table = table;
+    scan->scan_end = ds_vec_size(&table->disk->ranges);
+}
+
+/* Retain the columns the join needs, including keys needed for probing.
+ * Transfer decoded rows from the cursor. The catalog stays page-backed. */
+db_status_t db_disk_join_rows(db_stmt_t *s, db_join_t *join, size_t block)
+{
+    db_table_t *copy;
+    db_stmt_t scan;
+    const db_value_t *row;
+    db_status_t status;
+    if (join->paged_rows && join->cached_block == block) return DB_OK;
+    db_table_destroy(s->db, join->paged_rows);
+    join->paged_rows = NULL;
+    status = db_make_table(s->db, join->table->name,
+                (const db_column_t *)ds_vec_data(&join->table->columns), join->width, &copy);
+    if (status != DB_OK) return status;
+    table_scan(&scan, s->db, join->table);
+    if (block != DB_NONE) {
+        scan.scan_first = block;
+        scan.scan_end = block + 1;
+    }
+    memcpy(scan.page_columns, join->page_columns, join->width);
+    if (copy->primary != DB_NONE) scan.page_columns[copy->primary] = 1;
+    while ((status = db_disk_next(&scan, &row)) == DB_ROW) {
+        status = append_stored_row(s->db, copy, scan.disk_scan->row, scan.left_id);
+        scan.disk_scan->row = NULL;
+        if (status != DB_OK) break;
+    }
+    db_disk_close(&scan);
+    s->page_stats.ranges += scan.page_stats.ranges;
+    s->page_stats.base_rows += scan.page_stats.base_rows;
+    s->page_stats.replacements += scan.page_stats.replacements;
+    s->page_stats.page_reads += scan.page_stats.page_reads;
+    if (status != DB_DONE) { db_table_destroy(s->db, copy); return status; }
+    copy->last_id = join->table->last_id;
+    join->cached_block = block;
+    join->paged_rows = copy;
+    return DB_OK;
+}
+
+/* Validate the current logical image, including edits and cross-block keys.
+ * A primary-key set is scoped to one table and charged to the DB budget. */
+db_status_t db_disk_check(db_t *db, db_table_t *table)
+{
+    db_stmt_t scan;
+    ds_rh_map_config_t config;
+    ds_rh_map_t keys;
+    db_key_t key;
+    db_status_t status;
+    const db_value_t *row;
+    unsigned long previous;
+    size_t count;
+    if (table->holes > table->disk->slots)
+        return db_fail(db, DB_CORRUPT, 0, "invalid page-backed deleted row count");
+    table_scan(&scan, db, table);
+    memset(scan.page_columns, 1, ds_vec_size(&table->columns));
+    db_key_config(db, &config);
+    if (ds_rh_map_init(&keys, &config, 0) != DS_OK) return db_alloc_error(db);
+    count = 0;
+    previous = 0;
+    while ((status = db_disk_next(&scan, &row)) == DB_ROW) {
+        if (scan.left_id <= previous || scan.left_id > table->last_id) {
+            status = db_fail(db, DB_CORRUPT, 0, "invalid page-backed row ID");
+            break;
+        }
+        previous = scan.left_id;
+        if (table->primary != DB_NONE) {
+            if (!db_primary_key(&row[table->primary], &key) || ds_rh_map_contains(&keys, &key)) {
+                status = db_fail(db, DB_CORRUPT, 0, "invalid or duplicate stored primary key");
+                break;
+            }
+            if (ds_rh_map_insert(&keys, &key, &count) != DS_OK) {
+                status = db_alloc_error(db);
+                break;
+            }
+        }
+        count++;
+    }
+    ds_rh_map_destroy(&keys);
+    db_disk_close(&scan);
+    if (status != DB_DONE) return status;
+    if (count != db_disk_count(table))
+        return db_fail(db, DB_CORRUPT, 0, "page-backed live row count mismatch");
+    return DB_OK;
 }
 
 /* Keep only schemas, the two pager frames and the current decoded row. */

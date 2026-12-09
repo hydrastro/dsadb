@@ -108,8 +108,45 @@ def main(folder):
             for target in ("0", "2048"):
                 args = (*location, "--sort-memory", target)
                 assert run(*args, "--paged", sql=sql).stdout == run(*args, sql=sql).stdout, (sql, target)
+        assert run(*location, "--paged", "--integrity-check").stdout == "integrity_check: ok\n"
+        assert run(*location, "--integrity-check").stdout == "integrity_check: ok\n"
+        for sql in [
+            "SELECT t.id,side.v FROM t CROSS JOIN side LIMIT 7 OFFSET 3000",
+            "SELECT t.id,t.label FROM t JOIN side ON t.bucket=side.v ORDER BY t.id LIMIT 9",
+            "SELECT a.id,b.label,ROW_ID(b) FROM t a LEFT JOIN t b ON a.id=b.id WHERE a.id BETWEEN 251 AND 263",
+            "SELECT v,b.label FROM side LEFT JOIN t b ON v=b.id",
+            "SELECT COUNT(*),MIN(t.label),MAX(t.label) FROM side JOIN t ON side.v=t.bucket",
+            "SELECT v,COUNT(*),MAX(label) FROM side JOIN t ON v=bucket GROUP BY v",
+            "SELECT ROW_ID(a),ROW_ID(b) FROM side a FULL JOIN side b ON a.v>b.v",
+            "SELECT * FROM side a FULL JOIN side b USING(v) LEFT JOIN t ON t.id=v",
+            "SELECT t.id FROM t RIGHT JOIN side ON t.bucket=side.v WHERE t.id IS NULL",
+            "SELECT DISTINCT b.label FROM t a JOIN t b USING(id) WHERE a.id<15 ORDER BY b.label",
+            "SELECT side.v,t.id FROM side JOIN t ON side.v=t.bucket JOIN side r ON r.v=t.bucket ORDER BY t.id LIMIT 5",
+        ]:
+            for target in ("0", "2048"):
+                args = (*location, "--sort-memory", target)
+                assert run(*args, "--paged", sql=sql).stdout == run(*args, sql=sql).stdout, (sql, target)
+        # One small build table fits in the limited budget while t streams.
+        sql = "SELECT COUNT(*) FROM t JOIN side ON t.bucket=side.v"
+        assert run(*location, "--paged", *budget, sql=sql).stdout == run(*location, sql=sql).stdout
+        # Keys 7 and 8 reuse a block, 3007 selects another, 9007 misses all blocks.
+        sql = ("SELECT g.value,t.id FROM generate_series(7,8) g JOIN t ON g.value=t.id")
+        proc = run(*location, "--paged", "--scan-stats", *budget, sql=sql)
+        assert proc.stdout.splitlines()[1:] == ["7\t7", "8\t8"]
+        assert counter(proc, "page_ranges") == 1
+        sql = "SELECT t.id FROM generate_series(7,9007,3000) g LEFT JOIN t ON g.value=t.id"
+        proc = run(*location, "--paged", "--scan-stats", *budget, sql=sql)
+        assert proc.stdout.splitlines()[1:] == ["7", "3007", "NULL", "NULL"]
+        assert counter(proc, "page_ranges") == 2
+        assert "PAGE PRIMARY KEY JOIN PROBE" in run(*location, "--paged", sql="EXPLAIN " + sql).stdout
+        # Returning strings after a right-block eviction exercises batch ownership.
+        for select in ("g.value,t.label", "MIN(t.label),MAX(t.label)", "DISTINCT t.label"):
+            sql = f"SELECT {select} FROM generate_series(7,9007,3000) g LEFT JOIN t ON g.value=t.id"
+            for target in ("0", "2048"):
+                opts = (*location, "--sort-memory", target)
+                assert run(*opts, "--paged", sql=sql).stdout == run(*opts, sql=sql).stdout
         for sql in ["UPDATE t SET id=5", "DROP TABLE side", "TRUNCATE t", "CHECKPOINT", "VACUUM",
-                    "INSERT INTO t SELECT 0,NULL,1", "BEGIN", "SELECT * FROM t CROSS JOIN side"]:
+                    "INSERT INTO t SELECT 0,NULL,1", "BEGIN"]:
             run(*location, "--paged", sql=sql, error="STATE")
     # Widen an old physical block into the key space of distant blocks.
     run(*live, sql="UPDATE t SET id=9000, label='moved' WHERE id=2; DELETE FROM t WHERE id=3")

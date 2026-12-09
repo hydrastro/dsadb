@@ -211,6 +211,10 @@ typedef struct db_join {
     db_join_kind_t kind;
     char *name, *alias;
     db_table_t *table;
+    size_t cached_block;
+    int page_probe;
+    db_table_t *paged_rows;        /* Private projected right input for this execution. */
+    unsigned char page_columns[DB_MAX_COLUMNS];
     db_expr_t *on;
     db_program_t *predicate;
     unsigned long current_id;
@@ -354,7 +358,7 @@ struct db_stmt {
     int lookup_row_id, id_order; /* -1 descending, +1 ascending, 0 unspecified. */
     size_t left_width, input_width, join_depth;
     size_t drain_join, join_floor;
-    int preserves_right;
+    int preserves_right, transient_rows;
     db_value_t *joined_row;
     ds_vec_t groups;               /* db_group_key_t, in tuple order. */
     ds_vec_t aggregates;           /* db_aggregate_t */
@@ -400,6 +404,8 @@ struct db_stmt {
     size_t matched;
     size_t emitted;
     size_t changes;
+    db_expr_t *key_range;          /* Exact resident primary-key BETWEEN predicate. */
+    int range_active;
     db_expr_t **probe_list;
     size_t probe_keys;
     int probe_row_id, probe_exact;
@@ -527,6 +533,8 @@ void db_disk_key_window(db_stmt_t *s);
 size_t db_disk_count(db_table_t *table);
 void db_disk_drop(db_t *db, db_table_t *table);
 void db_disk_close(db_stmt_t *s);
+db_status_t db_disk_check(db_t *db, db_table_t *table);
+db_status_t db_disk_join_rows(db_stmt_t *s, db_join_t *join, size_t block);
 db_status_t db_disk_next(db_stmt_t *s, const db_value_t **row);
 void db_reader_close(db_t *db);
 void db_close_best(db_stmt_t *s);

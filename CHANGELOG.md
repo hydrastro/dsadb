@@ -1,3 +1,18 @@
+# 0.27.0 — page-backed joins and adaptive primary-key ranges
+
+- Run INNER, LEFT, RIGHT, FULL, CROSS, NATURAL and USING joins on snapshot
+  and live paged readers. Eligible right primary-key lookups cache one block.
+  Other right inputs materialize projected rows within the connection budget.
+  EXPLAIN identifies the access path and page counters include right inputs.
+- Probe short resident primary-key BETWEEN ranges through the DSA map.
+  Exact range and membership matches can supply COUNT and ROW_ID extrema.
+- Add a logical integrity check to the C API and CLI, including primary-key
+  uniqueness across page-backed rows and resident index position checks.
+- Add the quick four-engine Nix benchmark and an embedded adapter runner.
+  Reports include an offline HTML index, workload plots and per-engine status.
+  Add indexed joins and range counts to the read suite, and plot durable
+  commit latency and rows per second.
+
 # 0.26.0 — prepared scalar and bulk point reads
 
 - Add db_lookup_integers for resident primary-key or ROW_ID probes. Preserve

@@ -1,3 +1,19 @@
+# Continuing from 0.27.0
+
+Start with `tests/paged.py` for resident versus paged joins and
+`test_page_cursors` in `tests/test_db.c` for allocation failure and retry.
+Right inputs own their projected rows for an execution. A bounded
+primary-key probe may evict its last block, so operators holding text across
+input advances must own it. The statement tracks this with `transient_rows`.
+Right/full joins keep one match bitmap for the lifetime of an execution.
+A large non-key right input can exceed the connection limit. Partitioned,
+spillable hash joins would address that case.
+
+`nix run .#benchmark-quick` runs the four SQL adapters. Review
+`index.html`, `adapters/status.tsv` and the driver logs in the printed
+result directory. Range measurements for the uploaded and updated engines
+are under `bench/reference/range-0.27.0/`.
+
 # Continuing from 0.22.0
 
 Run `nix run . -- --paged --database demo.db --scan-stats --memory-stats -e 'SELECT name, balance FROM accounts WHERE id=1;'`.

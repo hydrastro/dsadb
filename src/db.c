@@ -400,6 +400,12 @@ static void release_guard(db_stmt_t *stmt)
             db_free(stmt->db, stmt->candidate);
             stmt->candidate = NULL;
         }
+        for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
+            db_join_t *join;
+            join = (db_join_t *)ds_vec_at(&stmt->joins, i);
+            db_table_destroy(stmt->db, join->paged_rows);
+            join->paged_rows = NULL;
+        }
         stmt->db->readers--;
         stmt->read_guard = 0;
     }
@@ -449,6 +455,10 @@ void db_reset(db_stmt_t *stmt)
     size_t i;
     if (stmt == NULL) return;
     restart_cursor(stmt);
+    if (stmt->key_range) {
+        db_free(stmt->db, stmt->probe_slots);
+        stmt->probe_slots = NULL;
+    }
     if (stmt->insert_source) db_reset(stmt->insert_source);
     if (stmt->vectors != NULL) {
         for (i = 0; i < stmt->batch.column_count; i++) {
@@ -1015,6 +1025,54 @@ static void probe_membership(db_stmt_t *s)
     s->probe_count=unique;
 }
 
+#define KEY_RANGE_PROBES 64
+
+static void probe_key_range(db_stmt_t *s)
+{
+    const db_expr_t *lower;
+    db_value_t lo, hi, key;
+    long first, last, swap;
+    size_t i, slot;
+    unsigned long span;
+    lower = s->key_range->left->next;
+    lo = bound_value(s, lower);
+    hi = bound_value(s, lower->next);
+    s->range_active = s->probe_exact = 0;
+    s->probe_count = 0;
+    if (lo.type == DB_NULL || hi.type == DB_NULL) {
+        s->range_active = s->probe_exact = 1;
+        return;
+    }
+    if (lo.type != DB_INTEGER || hi.type != DB_INTEGER) return;
+    first = lo.u.basic.integer;
+    last = hi.u.basic.integer;
+    if (last < first) {
+        if (s->key_range->op != OP_BETWEEN_SYMMETRIC) {
+            s->range_active = s->probe_exact = 1;
+            return;
+        }
+        swap = first; first = last; last = swap;
+    }
+    span = (unsigned long)last - (unsigned long)first;
+    if (span >= KEY_RANGE_PROBES || span >= ds_vec_size(&s->table->rows)) return;
+    if (!s->probe_slots) {
+        s->probe_slots = (size_t *)db_alloc(s->db, KEY_RANGE_PROBES * sizeof(size_t));
+        if (!s->probe_slots) {
+            db_clear_error(s->db);
+            return; /* A full scan can still run within the remaining memory. */
+        }
+    }
+    key = lo;
+    for (i = 0; i <= span; i++) {
+        key.u.basic.integer = first + (long)i;
+        slot = resident_point_slot(s, &key);
+        if (slot != DB_NONE) s->probe_slots[s->probe_count++] = slot;
+    }
+    if (s->probe_count > 1)
+        qsort(s->probe_slots, s->probe_count, sizeof(size_t), compare_slots);
+    s->range_active = s->probe_exact = 1;
+}
+
 db_status_t db_execute(db_stmt_t *stmt)
 {
     if (stmt && stmt->point_columns && stmt->binding_types_valid && stmt->vectors &&
@@ -1129,6 +1187,7 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     if (stmt->kind == ST_SELECT && !stmt->explain_only &&
         (stmt->limit_parameter || stmt->offset_parameter))
         db_plan_select_window(stmt);
+    if (stmt->key_range && !stmt->explain_only) probe_key_range(stmt);
     if (stmt->probe_list && !stmt->explain_only) probe_membership(stmt);
     lower = stmt->lookup ? stmt->lookup : stmt->lower_id;
     upper = stmt->lookup ? stmt->lookup : stmt->upper_id;
