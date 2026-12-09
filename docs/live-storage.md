@@ -63,6 +63,10 @@ Counts and physical row ordinals below are little-endian unsigned 32-bit.
 | 2 | Table name, expected starting slot, count and newly inserted row values. |
 | 3 | Table name, count, then increasing slot ordinals with complete replacement rows. |
 | 4 | Table name, count and increasing slot ordinals to delete. |
+| 5 | DROP. Table name. |
+| 6 | RENAME TABLE. Old and new table names. |
+| 7 | RENAME COLUMN. Table name, old column name, new column name. |
+| 8 | TRUNCATE. Table name and one byte, 0 to continue identity, 1 to restart. |
 
 Only the last page of a segment may be partially filled. DSA's WAL writes the
 commit record after the segment pages. Its default automatic checkpoint
@@ -111,3 +115,19 @@ same rows in memory. Ordinary CREATE emits an empty schema. Seeding from a
 snapshot emits a complete table image, including a previously emptied
 table's high-water mark. Use 0.16.0 or later for live stores relying on
 stable identity across compaction.
+
+
+## Schema changes and undo
+
+Every write journal entry records the table name at execution. CREATE retains
+its original column names until commit. WAL encoding can therefore replay a
+transaction that creates, renames, edits, drops and reuses a name in order.
+The DSA Robin Hood catalog retains capacity on removal. Reverse undo can
+restore a dropped or renamed table without allocating. A pending DROP keeps
+a reference to the detached table. Prepared statements holding the same
+object remain safe until they are finalized.
+
+TRUNCATE swaps the row vector and primary-key map into its journal entry.
+Rollback swaps them back after undoing later writes. Commit releases their
+storage. A live truncate occupies one change record independently of row count.
+Reclamation at commit still visits the retired rows.

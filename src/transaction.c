@@ -22,12 +22,14 @@ void db_undo_to(db_t *db, size_t count)
         ds_vec_pop(&db->journal, &entry);
         t = entry.table;
         if (entry.kind == ST_CREATE) {
-            ds_swiss_map_remove(&db->catalog, &t->name, NULL);
+            ds_rh_map_remove(&db->catalog, &t->name, NULL);
             t->detached = 1;
             if (t->plan_refs == 0) db_table_destroy(db, t);
+        } else if (db_schema_edit(entry.kind)) {
+            db_undo_schema(db, &entry);
         } else if (entry.kind == ST_UPDATE || entry.kind == ST_DELETE) {
             (void)db_apply_edits(db, &entry, 1);
-        } else {
+        } else if (entry.kind == ST_INSERT) {
             while (ds_vec_size(&t->rows) > entry.first) {
                 ds_vec_pop(&t->rows, &slot);
                 t->last_id--;

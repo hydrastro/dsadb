@@ -1,0 +1,12 @@
+{"engine":"dsadb","workload":"point","repeat":0,"samples":2000,"p50_us":0.5590,"p95_us":0.7240,"checksum":9999000}
+{"engine":"dsadb","workload":"point","repeat":1,"samples":2000,"p50_us":0.4680,"p95_us":0.5060,"checksum":9999000}
+{"engine":"dsadb","workload":"point","repeat":2,"samples":2000,"p50_us":0.4670,"p95_us":0.4850,"checksum":9999000}
+{"engine":"dsadb","workload":"scan","repeat":0,"samples":80,"p50_us":36.5900,"p95_us":51.0920,"checksum":3999600000}
+{"engine":"dsadb","workload":"scan","repeat":1,"samples":80,"p50_us":36.5640,"p95_us":37.1110,"checksum":3999600000}
+{"engine":"dsadb","workload":"scan","repeat":2,"samples":80,"p50_us":36.6860,"p95_us":61.6390,"checksum":3999600000}
+{"engine":"dsadb","workload":"topn","repeat":0,"samples":80,"p50_us":163.0800,"p95_us":178.5600,"checksum":3644400}
+{"engine":"dsadb","workload":"topn","repeat":1,"samples":80,"p50_us":163.1560,"p95_us":177.4570,"checksum":3644400}
+{"engine":"dsadb","workload":"topn","repeat":2,"samples":80,"p50_us":163.2010,"p95_us":191.2740,"checksum":3644400}
+{"engine":"dsadb","workload":"count","repeat":0,"samples":2000,"p50_us":0.3740,"p95_us":0.3780,"checksum":20000000}
+{"engine":"dsadb","workload":"count","repeat":1,"samples":2000,"p50_us":0.3750,"p95_us":0.4010,"checksum":20000000}
+{"engine":"dsadb","workload":"count","repeat":2,"samples":2000,"p50_us":0.3750,"p95_us":0.6070,"checksum":20000000}

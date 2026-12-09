@@ -1,0 +1,9 @@
+engine,workload,repeats,samples,median_p50_us,median_p95_us,median_p99_us,median_ops_per_query_second
+dsadb,count,3,6000,0.375,0.38,,
+dsadb,point,3,6000,0.51,0.65,,
+dsadb,scan,3,240,34.491,46.764,,
+dsadb,topn,3,240,161.631,185.194,,
+sqlite,count,3,6000,1.307,1.34,,
+sqlite,point,3,6000,0.811,0.87,,
+sqlite,scan,3,240,871.875,961.482,,
+sqlite,topn,3,240,1425.684,1542.244,,

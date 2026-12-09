@@ -85,6 +85,14 @@ static void stage(db_t *db)
     CHECK(sql(db, "BEGIN") == DB_OK);
     CHECK(sql(db, "UPDATE accounts SET n=n+50 WHERE id=1") == DB_OK);
     CHECK(sql(db, "DELETE FROM accounts WHERE id=2") == DB_OK);
+    CHECK(sql(db, "ALTER TABLE accounts RENAME TO ledger") == DB_OK);
+    CHECK(sql(db, "ALTER TABLE ledger RENAME COLUMN n TO balance") == DB_OK);
+    CHECK(sql(db, "CREATE TABLE accounts(x INTEGER)") == DB_OK);
+    CHECK(sql(db, "INSERT INTO accounts VALUES(17)") == DB_OK);
+    CHECK(sql(db, "TRUNCATE accounts RESTART IDENTITY") == DB_OK);
+    CHECK(sql(db, "DROP TABLE accounts") == DB_OK);
+    CHECK(sql(db, "ALTER TABLE ledger RENAME TO accounts") == DB_OK);
+    CHECK(sql(db, "ALTER TABLE accounts RENAME COLUMN balance TO n") == DB_OK);
     CHECK(sql(db, "CREATE TABLE receipts(note TEXT)") == DB_OK);
     memset(large, 'x', sizeof(large)); large[31] = '\0';
     CHECK(db_prepare(db, "INSERT INTO receipts VALUES (?)", &s) == DB_OK);

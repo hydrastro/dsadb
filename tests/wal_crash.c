@@ -37,6 +37,13 @@ static int verify(ds_page_store_t *wal)
     CHECK(!strcmp(b->columns[2].texts[0].data, "1"));
     CHECK(!strcmp(b->columns[2].texts[1].data, newer ? "3" : "2"));
     CHECK(db_next(s, &b) == DB_DONE); db_finalize(s);
+    CHECK(db_prepare(db, newer ? "SELECT v,ROW_ID() FROM lifecycle" :
+                                  "SELECT n,ROW_ID() FROM old_name", &s) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 1);
+    CHECK(b->columns[0].integers[0] == (newer ? 99 : 13));
+    CHECK(!strcmp(b->columns[1].texts[0].data, newer ? "1" : "2"));
+    db_finalize(s);
+    CHECK(db_prepare(db, newer ? "TABLE old_name" : "TABLE lifecycle", &s) == DB_NOT_FOUND);
     if (newer) {
         CHECK(db_prepare(db, "SELECT v FROM u", &s) == DB_OK && db_execute(s) == DB_OK);
         CHECK(db_next(s, &b) == DB_ROW && b->row_count == 1 && b->columns[0].texts[0].size == 9000);
@@ -67,10 +74,15 @@ static void trial(int phase, ds_fault_crash_t mode, unsigned long seed)
     CHECK(ds_page_store_wal(&wal, &volatile_home, &volatile_log, NULL, &db->context) == DS_OK);
     sql(db, "BEGIN"); sql(db, "CREATE TABLE t(id INT PRIMARY KEY,n INT)");
     sql(db, "INSERT INTO t VALUES (1,10),(2,20)");
+    sql(db, "CREATE TABLE old_name(n INT PRIMARY KEY)");
+    sql(db, "INSERT INTO old_name VALUES (1),(13)"); sql(db, "DELETE FROM old_name WHERE n=1");
     CHECK(db_delta_write(db, &wal) == DB_OK && ds_page_store_sync(&wal) == DS_OK);
     sql(db, "COMMIT");
     sql(db, "BEGIN"); sql(db, "UPDATE t SET n=n+1 WHERE id=1"); sql(db, "DELETE FROM t WHERE id=2");
     sql(db, "INSERT INTO t VALUES (3,30),(4,40)"); sql(db, "DELETE FROM t WHERE id=4");
+    sql(db, "ALTER TABLE old_name RENAME TO lifecycle"); sql(db, "ALTER TABLE lifecycle RENAME n TO v");
+    sql(db, "TRUNCATE lifecycle RESTART IDENTITY"); sql(db, "INSERT INTO lifecycle VALUES(99)");
+    sql(db, "CREATE TABLE old_name(x TEXT)"); sql(db, "DROP TABLE old_name");
     sql(db, "CREATE TABLE u(v TEXT)");
     large[0] = 'A'; large[8999] = 'Z';
     CHECK(db_prepare(db, "INSERT INTO u VALUES (?)", &s) == DB_OK);

@@ -1,0 +1,11 @@
+2026-12-08 20:15:01.227 CET [504510] LOG:  starting PostgreSQL 17.10 on x86_64-pc-linux-gnu, compiled by clang version 21.1.8, 64-bit
+2026-12-08 20:15:01.230 CET [504510] LOG:  listening on Unix socket "/tmp/dsadb-bench.ckK8c18h/.s.PGSQL.5432"
+2026-12-08 20:15:01.243 CET [504513] LOG:  database system was shut down at 2026-12-08 20:15:00 CET
+2026-12-08 20:15:01.250 CET [504510] LOG:  database system is ready to accept connections
+2026-12-08 20:15:11.063 CET [504510] LOG:  received fast shutdown request
+2026-12-08 20:15:11.070 CET [504510] LOG:  aborting any active transactions
+2026-12-08 20:15:11.072 CET [504510] LOG:  background worker "logical replication launcher" (PID 504516) exited with exit code 1
+2026-12-08 20:15:11.072 CET [504511] LOG:  shutting down
+2026-12-08 20:15:11.078 CET [504511] LOG:  checkpoint starting: shutdown immediate
+2026-12-08 20:15:11.151 CET [504511] LOG:  checkpoint complete: wrote 46 buffers (0.3%); 0 WAL file(s) added, 0 removed, 0 recycled; write=0.018 s, sync=0.023 s, total=0.079 s; sync files=38, longest=0.013 s, average=0.001 s; distance=151 kB, estimate=151 kB; lsn=0/15129C0, redo lsn=0/15129C0
+2026-12-08 20:15:11.157 CET [504510] LOG:  database system is shut down

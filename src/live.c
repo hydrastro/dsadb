@@ -126,7 +126,7 @@ db_status_t db_vacuum(db_t *db)
     }
     /* The durable row ordinals have changed. This step cannot allocate. */
     cursor = 0;
-    while (ds_swiss_map_next(&db->catalog, &cursor, &key, &value))
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value))
         pack_slots(*(db_table_t **)value);
     if (db->live == NULL) return DB_OK;
     status = db_checkpoint(db);
@@ -280,7 +280,7 @@ static db_status_t seed(db_t *db)
         return db_fail(db, DB_STATE, 0, "snapshot import requires an empty live database");
     memset(&change, 0, sizeof(change));
     cursor = 0;
-    while (ds_swiss_map_next(&db->catalog, &cursor, &key, &value)) {
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
         change.table = *(db_table_t **)value;
         change.kind = ST_CREATE; change.first = 0; change.full_table_image = 1;
         change.count = ds_vec_size(&change.table->rows);

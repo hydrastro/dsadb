@@ -133,6 +133,31 @@ static db_value_t *right_candidate(db_join_t *join, const db_value_t *row, size_
 static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
 {
     size_t first, total, i;
+    if (s->series) {
+        db_series_t *g;
+        g=s->series;
+        if (g->done) return DB_DONE;
+        g->cell[0].type=g->type;
+        if (g->type==DB_DATE) g->cell[0].u.temporal.day=g->current;
+        else g->cell[0].u.basic.integer=g->current;
+        if (g->ordinal_name) {
+            size_t k;
+            unsigned char *digits;
+            digits=g->cell[1].u.num.pair;
+            for (k=0;k<sizeof(g->cell[1].u.num.pair);k++) {
+                if (++digits[k]<100) break;
+                digits[k]=0;
+            }
+        }
+        *row=g->cell;
+        if ((g->step>0 && g->current>DB_INTEGER_MAX-g->step) ||
+            (g->step<0 && g->current<DB_INTEGER_MIN-g->step)) g->done=1;
+        else {
+            g->current+=g->step;
+            g->done=g->step>0 ? g->current>g->stop : g->current<g->stop;
+        }
+        return DB_ROW;
+    }
     first = 0;
     total = s->table ? ds_vec_size(&s->table->rows) : 1;
     if (s->lookup) total = s->point_row == DB_NONE ? 0 : 1;
@@ -552,7 +577,7 @@ static db_status_t global_group(db_stmt_t *s)
     state = (db_value_t *)db_calloc(s->db, 1, s->aggregate_state_bytes);
     if (!state) return db_alloc_error(s->db);
     init_aggregates(s, state);
-    if (s->table && !s->predicate && !ds_vec_size(&s->joins) && ds_vec_size(&s->aggregates)==1) {
+    if (!s->series && s->table && !s->predicate && !ds_vec_size(&s->joins) && ds_vec_size(&s->aggregates)==1) {
         db_aggregate_t *agg;
         size_t count;
         agg = (db_aggregate_t *)ds_vec_data(&s->aggregates);
@@ -879,7 +904,7 @@ static size_t top_column(db_stmt_t *s)
     db_program_t *program;
     db_instruction_t *ins;
     db_projection_t *projections;
-    if (!s->keep || !s->table || s->distinct || s->predicate || s->with_ties ||
+    if (s->series || !s->keep || !s->table || s->distinct || s->predicate || s->with_ties ||
         ds_vec_size(&s->joins) || ds_vec_size(&s->order) != 1) return DB_NONE;
     projections = (db_projection_t *)ds_vec_data(&s->projections);
     for (i=0; i<ds_vec_size(&s->projections); i++) {

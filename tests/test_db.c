@@ -2149,8 +2149,93 @@ static void test_snapshot_scan_and_identity(void)
     CHECK(unlink(path) == 0);
 }
 
+static void test_schema_lifetimes(void)
+{
+    db_t *db;
+    db_stmt_t *rows, *columns, *drop;
+    const db_batch_t *b;
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE t(k INT PRIMARY KEY)");
+    execute(db, "INSERT INTO t VALUES(7)");
+    rows = prepare(db, "SELECT t.* FROM t");
+    columns = prepare(db, "SELECT column_name FROM information_schema.columns");
+    CHECK(db_execute(rows) == DB_OK && db_next(rows, &b) == DB_ROW);
+    expect_error(db, "ALTER TABLE t RENAME TO gone", DB_BUSY);
+    db_reset(rows);
+    execute(db, "ALTER TABLE t RENAME COLUMN k TO renamed");
+    execute(db, "ALTER TABLE t RENAME TO renamed");
+    CHECK(!strcmp(db_column_name(rows, 0), "k"));
+    CHECK(db_execute(rows) == DB_OK && db_next(rows, &b) == DB_ROW);
+    CHECK(b->columns[0].integers[0] == 7);
+    db_reset(rows);
+    CHECK(db_execute(columns) == DB_OK && db_next(columns, &b) == DB_ROW);
+    CHECK(!strcmp(b->columns[0].texts[0].data, "renamed"));
+    db_reset(columns);
+    drop = prepare(db, "DROP TABLE IF EXISTS renamed");
+    execute(db, "BEGIN");
+    CHECK(db_execute(drop) == DB_OK);
+    CHECK(db_execute(rows) == DB_STATE);
+    CHECK(db_execute(columns) == DB_OK && db_next(columns, &b) == DB_DONE);
+    db_reset(columns);
+    execute(db, "ROLLBACK");
+    CHECK(db_execute(rows) == DB_OK && db_next(rows, &b) == DB_ROW);
+    db_reset(rows);
+    CHECK(db_execute(drop) == DB_OK);
+    CHECK(db_execute(drop) == DB_OK);
+    execute(db, "CREATE TABLE renamed(other TEXT)");
+    CHECK(db_execute(rows) == DB_STATE);
+    CHECK(db_execute(columns) == DB_OK && db_next(columns, &b) == DB_ROW);
+    CHECK(!strcmp(b->columns[0].texts[0].data, "other"));
+    db_finalize(rows); db_finalize(columns); db_finalize(drop);
+    close_db(db);
+}
+
+static void test_schema_allocation_failures(void)
+{
+    static const char *sql[] = {
+        "ALTER TABLE t RENAME TO r", "ALTER TABLE t RENAME COLUMN k TO n",
+        "DROP TABLE t", "TRUNCATE t RESTART IDENTITY",
+        "SELECT * FROM information_schema.columns"
+    };
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s, *rollback;
+    db_status_t rc;
+    size_t i, nth;
+    for (i = 0; i < sizeof(sql)/sizeof(sql[0]); i++) {
+        for (nth = 1; ; nth++) {
+            CHECK(nth < 150);
+            memset(&fault, 0, sizeof(fault));
+            db_config_init(&config);
+            config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+            db = open_db(&config);
+            execute(db, "CREATE TABLE t(k INTEGER PRIMARY KEY, s TEXT DEFAULT 'quote''d')");
+            execute(db, "INSERT INTO t(k) VALUES(3),(9)");
+            execute(db, "BEGIN");
+            rollback = prepare(db, "ROLLBACK");
+            s = prepare(db, sql[i]);
+            fault.calls = 0; fault.fail_at = nth;
+            rc = db_execute(s);
+            CHECK(rc == DB_NOMEM || rc == DB_OK);
+            db_finalize(s);
+            fault.calls = 0; fault.fail_at = 1;
+            CHECK(db_execute(rollback) == DB_OK);
+            CHECK(fault.calls == 0);
+            fault.fail_at = 0;
+            db_finalize(rollback);
+            scalar(db, "SELECT COUNT(*) FROM t WHERE k IN(3,9)", DB_INTEGER, 2);
+            close_db(db);
+            CHECK(fault.blocks == 0 && fault.bytes == 0);
+            if (rc == DB_OK) break;
+        }
+    }
+}
+
 int main(void)
 {
+    test_schema_lifetimes();
+    test_schema_allocation_failures();
     test_snapshot_scan_and_identity();
     test_expressions();
     test_tables_and_bindings();

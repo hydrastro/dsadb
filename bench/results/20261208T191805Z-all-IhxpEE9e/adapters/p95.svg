@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="425" viewBox="0 0 900 425">
+<rect width="100%" height="100%" fill="white"/>
+<text x="24" y="34" font-family="sans-serif" font-size="20">Median p95 query latency across repeats (µs, logarithmic scale)</text>
+<text x="24" y="86" font-family="sans-serif" font-size="16">point</text>
+<rect x="150" y="94" width="227.3" height="13" fill="#2563eb"/><text x="75" y="105" font-family="sans-serif" font-size="11" fill="black">dsadb</text><text x="387.3" y="105" font-family="sans-serif" font-size="12">23.7 µs</text>
+<rect x="150" y="113" width="440.2" height="13" fill="#e05a35"/><text x="75" y="124" font-family="sans-serif" font-size="11" fill="black">mariadb</text><text x="600.2" y="124" font-family="sans-serif" font-size="12">496.1 µs</text>
+<rect x="150" y="132" width="399.9" height="13" fill="#27846a"/><text x="75" y="143" font-family="sans-serif" font-size="11" fill="black">postgres</text><text x="559.9" y="143" font-family="sans-serif" font-size="12">280.7 µs</text>
+<rect x="150" y="151" width="141.6" height="13" fill="#8b5cf6"/><text x="75" y="162" font-family="sans-serif" font-size="11" fill="black">sqlite</text><text x="301.6" y="162" font-family="sans-serif" font-size="12">6.4 µs</text>
+<text x="24" y="191" font-family="sans-serif" font-size="16">scan</text>
+<rect x="150" y="199" width="292.0" height="13" fill="#2563eb"/><text x="75" y="210" font-family="sans-serif" font-size="11" fill="black">dsadb</text><text x="452.0" y="210" font-family="sans-serif" font-size="12">60.5 µs</text>
+<rect x="150" y="218" width="569.1" height="13" fill="#e05a35"/><text x="75" y="229" font-family="sans-serif" font-size="11" fill="black">mariadb</text><text x="729.1" y="229" font-family="sans-serif" font-size="12">3061.0 µs</text>
+<rect x="150" y="237" width="524.6" height="13" fill="#27846a"/><text x="75" y="248" font-family="sans-serif" font-size="11" fill="black">postgres</text><text x="684.6" y="248" font-family="sans-serif" font-size="12">1634.5 µs</text>
+<rect x="150" y="256" width="487.1" height="13" fill="#8b5cf6"/><text x="75" y="267" font-family="sans-serif" font-size="11" fill="black">sqlite</text><text x="647.1" y="267" font-family="sans-serif" font-size="12">962.7 µs</text>
+<text x="24" y="296" font-family="sans-serif" font-size="16">topn</text>
+<rect x="150" y="304" width="416.2" height="13" fill="#2563eb"/><text x="75" y="315" font-family="sans-serif" font-size="11" fill="black">dsadb</text><text x="576.2" y="315" font-family="sans-serif" font-size="12">353.3 µs</text>
+<rect x="150" y="323" width="580.0" height="13" fill="#e05a35"/><text x="75" y="334" font-family="sans-serif" font-size="11" fill="black">mariadb</text><text x="740.0" y="334" font-family="sans-serif" font-size="12">3571.3 µs</text>
+<rect x="150" y="342" width="532.8" height="13" fill="#27846a"/><text x="75" y="353" font-family="sans-serif" font-size="11" fill="black">postgres</text><text x="692.8" y="353" font-family="sans-serif" font-size="12">1835.5 µs</text>
+<rect x="150" y="361" width="526.0" height="13" fill="#8b5cf6"/><text x="75" y="372" font-family="sans-serif" font-size="11" fill="black">sqlite</text><text x="686.0" y="372" font-family="sans-serif" font-size="12">1667.1 µs</text>
+</svg>

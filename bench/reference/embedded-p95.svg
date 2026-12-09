@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="530" viewBox="0 0 900 530">
+<rect width="100%" height="100%" fill="white"/>
+<text x="24" y="34" font-family="sans-serif" font-size="20">Median p95 query latency across repeats (µs, logarithmic scale)</text>
+<text x="24" y="86" font-family="sans-serif" font-size="16">point</text>
+<rect x="150" y="94" width="27.3" height="13" fill="#2563eb"/><text x="75" y="105" font-family="sans-serif" font-size="11" fill="black">dsadb</text><text x="187.3" y="105" font-family="sans-serif" font-size="12">0.4 µs</text>
+<rect x="150" y="113" width="35.0" height="13" fill="#e05a35"/><text x="75" y="124" font-family="sans-serif" font-size="11" fill="black">sqlite</text><text x="195.0" y="124" font-family="sans-serif" font-size="12">0.5 µs</text>
+<rect x="150" y="132" width="28.6" height="13" fill="#27846a"/><text x="75" y="143" font-family="sans-serif" font-size="11" fill="black">uploaded</text><text x="188.6" y="143" font-family="sans-serif" font-size="12">0.4 µs</text>
+<text x="24" y="191" font-family="sans-serif" font-size="16">scan</text>
+<rect x="150" y="199" width="236.3" height="13" fill="#2563eb"/><text x="75" y="210" font-family="sans-serif" font-size="11" fill="black">dsadb</text><text x="396.3" y="210" font-family="sans-serif" font-size="12">15.2 µs</text>
+<rect x="150" y="218" width="516.5" height="13" fill="#e05a35"/><text x="75" y="229" font-family="sans-serif" font-size="11" fill="black">sqlite</text><text x="676.5" y="229" font-family="sans-serif" font-size="12">437.6 µs</text>
+<rect x="150" y="237" width="535.6" height="13" fill="#27846a"/><text x="75" y="248" font-family="sans-serif" font-size="11" fill="black">uploaded</text><text x="695.6" y="248" font-family="sans-serif" font-size="12">548.2 µs</text>
+<text x="24" y="296" font-family="sans-serif" font-size="16">topn</text>
+<rect x="150" y="304" width="420.6" height="13" fill="#2563eb"/><text x="75" y="315" font-family="sans-serif" font-size="11" fill="black">dsadb</text><text x="580.6" y="315" font-family="sans-serif" font-size="12">140.7 µs</text>
+<rect x="150" y="323" width="536.6" height="13" fill="#e05a35"/><text x="75" y="334" font-family="sans-serif" font-size="11" fill="black">sqlite</text><text x="696.6" y="334" font-family="sans-serif" font-size="12">554.9 µs</text>
+<rect x="150" y="342" width="580.0" height="13" fill="#27846a"/><text x="75" y="353" font-family="sans-serif" font-size="11" fill="black">uploaded</text><text x="740.0" y="353" font-family="sans-serif" font-size="12">925.6 µs</text>
+<text x="24" y="401" font-family="sans-serif" font-size="16">count</text>
+<rect x="150" y="409" width="15.5" height="13" fill="#2563eb"/><text x="75" y="420" font-family="sans-serif" font-size="11" fill="black">dsadb</text><text x="175.5" y="420" font-family="sans-serif" font-size="12">0.2 µs</text>
+<rect x="150" y="428" width="48.5" height="13" fill="#e05a35"/><text x="75" y="439" font-family="sans-serif" font-size="11" fill="black">sqlite</text><text x="208.5" y="439" font-family="sans-serif" font-size="12">0.8 µs</text>
+<rect x="150" y="447" width="490.3" height="13" fill="#27846a"/><text x="75" y="458" font-family="sans-serif" font-size="11" fill="black">uploaded</text><text x="650.3" y="458" font-family="sans-serif" font-size="12">321.2 µs</text>
+</svg>

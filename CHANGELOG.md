@@ -1,3 +1,25 @@
+# 0.20.0 — transactional DDL and SQL catalog queries
+
+- Add DROP TABLE IF EXISTS, ALTER TABLE RENAME TO and RENAME COLUMN.
+  Commit, rollback, savepoints, snapshot export and live recovery preserve
+  catalog and row identities through name reuse.
+- Add read-only information_schema views for tables, columns, primary-key
+  constraints and key columns. Accept public-qualified user relation names.
+- Add TRUNCATE RESTART IDENTITY. Both modes retire the old row directory and
+  primary-key index as one journal entry and one WAL operation.
+- Add a four-engine durable insert benchmark, exact verification on reopen,
+  throughput and commit latency percentiles by batch size. The native read
+  harness checks individual values and ordering and reports p99 and rate.
+
+# 0.19.0 — generated tables and reproducible benchmark runs
+
+- Stream integer and date series, including aliases, prepared arguments and
+  WITH ORDINALITY. Use them as the first FROM source in joins and reports.
+- Support VALUES pagination and TABLE sources for INSERT.
+- Add combined and per-server Nix runners, isolated output directories,
+  CSV summaries, p50/p95 plots and Git ignores for local artifacts.
+  Move historical benchmark data to bench/reference.
+
 # 0.18.0 — row expressions, string processing and conversions
 
 - Standalone VALUES streams rows in input order. Corresponding columns

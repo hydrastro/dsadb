@@ -51,6 +51,8 @@ static db_status_t bind_row_id(db_stmt_t *s, db_expr_t *expr)
     if (!expr->qualifier && ds_vec_size(&s->joins))
         return db_fail(s->db, DB_TYPE, expr->offset, "qualify ROW_ID in a join");
     if (!expr->qualifier || !strcmp(expr->qualifier, s->alias)) {
+        if (s->series || s->info)
+            return db_fail(s->db, DB_TYPE, expr->offset, "source has no stored ROW_ID");
         expr->index = 0;
         return DB_OK;
     }
@@ -58,6 +60,8 @@ static db_status_t bind_row_id(db_stmt_t *s, db_expr_t *expr)
         join = (db_join_t *)ds_vec_at(&s->joins, i);
         if (!join->table) break;
         if (!strcmp(expr->qualifier, join->alias)) {
+            if (join->info)
+                return db_fail(s->db, DB_TYPE, expr->offset, "source has no stored ROW_ID");
             expr->index = i + 1;
             return DB_OK;
         }
@@ -257,12 +261,18 @@ static db_status_t bind_targets(db_stmt_t *stmt)
     return DB_OK;
 }
 
-static db_status_t bind_table(db_stmt_t *s, char *name, db_table_t **out, size_t *width)
+static db_status_t bind_table(db_stmt_t *s, char *name, db_info_kind_t info, db_table_t **out, size_t *width)
 {
     db_table_t **found;
-    found = (db_table_t **)ds_swiss_map_get(&s->db->catalog, &name);
-    if (!found) return db_fail(s->db, DB_NOT_FOUND, 0, "unknown table");
-    *out = *found;
+    db_status_t status;
+    if (info) {
+        status = db_info_table(s->db, info, name, out);
+        if (status != DB_OK) return status;
+    } else {
+        found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &name);
+        if (!found) return db_fail(s->db, DB_NOT_FOUND, 0, "unknown table");
+        *out = *found;
+    }
     (*out)->plan_refs++;
     *width = ds_vec_size(&(*out)->columns);
     return DB_OK;
@@ -279,10 +289,11 @@ static db_status_t append_column(db_stmt_t *s, ds_vec_t *out, db_column_t *colum
     if (!p.expr) return db_alloc_error(s->db);
     p.expr->op = OP_COLUMN;
     p.expr->qualifier = alias;
-    p.expr->name = alias ? column->name : NULL;
+    p.name = db_arena_copy(s, column->name, strlen(column->name));
+    if (!p.name) return db_alloc_error(s->db);
+    p.expr->name = alias ? p.name : NULL;
     p.expr->index = slot;
     p.expr->value.type = column->type;
-    p.name = column->name;
     p.named = 1;
     return ds_vec_push(out, &p) == DS_OK ? DB_OK : db_alloc_error(s->db);
 }
@@ -610,7 +621,7 @@ static db_status_t bind_joins(db_stmt_t *s)
             if (strcmp(earlier->alias, join->alias) == 0)
                 return db_fail(s->db, DB_TYPE, 0, "duplicate table qualifier");
         }
-        status = bind_table(s, join->name, &join->table, &join->width);
+        status = bind_table(s, join->name, join->info, &join->table, &join->width);
         if (status != DB_OK) return status;
         join->start = s->input_width;
         s->input_width += join->width;
@@ -686,7 +697,7 @@ static db_status_t describe_plan(db_stmt_t *s)
     size_t i, n;
     int adaptive_top_n;
     access = s->insert_source ? "INSERT SELECT" : s->kind == ST_INSERT ? "INSERT VALUES" :
-             s->lookup_row_id ? "SEARCH USING ROW ID" :
+             s->info ? "SCAN INFORMATION_SCHEMA" : s->series ? "GENERATE SERIES" : s->lookup_row_id ? "SEARCH USING ROW ID" :
              s->lookup ? "SEARCH USING INTEGER PRIMARY KEY" :
              (s->lower_id || s->upper_id) ? "RANGE USING ROW ID" : s->table ? "SCAN TABLE" : "CONSTANT ROW";
     group = "";
@@ -762,11 +773,33 @@ db_status_t db_compile(db_stmt_t *s)
                   s->kind == ST_VACUUM ? "VACUUM" : "TRANSACTION CONTROL";
         return DB_OK;
     }
+    if (db_schema_edit(s->kind)) {
+        s->plan = s->kind == ST_DROP ? "DROP TABLE" : "ALTER TABLE";
+        return DB_OK;
+    }
     if (s->kind == ST_CREATE) { s->plan = "CREATE TABLE"; return DB_OK; }
     if (s->table_name) {
         if (!s->alias) s->alias = s->table_name;
-        status = bind_table(s, s->table_name, &s->table, &s->left_width);
-        if (status != DB_OK) return status;
+        if (s->series) {
+            db_column_t column;
+            memset(&column,0,sizeof(column));
+            column.name=s->series->column;
+            column.type=s->series->type;
+            s->table=&s->series->schema;
+            s->table->primary=DB_NONE;
+            s->left_width=1;
+            ds_vec_init(&s->table->columns,sizeof(column),&s->db->context);
+            if (ds_vec_push(&s->table->columns,&column)!=DS_OK) return db_alloc_error(s->db);
+            if (s->series->ordinal_name) {
+                column.name=s->series->ordinal_name;
+                column.type=DB_BIGINT;
+                if (ds_vec_push(&s->table->columns,&column)!=DS_OK) return db_alloc_error(s->db);
+                s->left_width=2;
+            }
+        } else {
+            status = bind_table(s, s->table_name, s->info, &s->table, &s->left_width);
+            if (status != DB_OK) return status;
+        }
     }
     if (s->kind == ST_INSERT || s->kind == ST_UPDATE) {
         status = bind_targets(s);
@@ -776,6 +809,19 @@ db_status_t db_compile(db_stmt_t *s)
     if (!s->stack) return db_alloc_error(s->db);
     status = bind_joins(s);
     if (status != DB_OK) return status;
+    if (s->series) {
+        for (i=0;i<3 && s->series->arg[i];i++) {
+            size_t j;
+            db_instruction_t *code;
+            status=program_new(s,s->series->arg[i],&program,0,0);
+            if (status!=DB_OK) return status;
+            code=(db_instruction_t *)ds_vec_data(&program->code);
+            for (j=0;j<ds_vec_size(&program->code);j++)
+                if (code[j].op==OP_COLUMN || code[j].op==OP_ROW_ID)
+                    return db_fail(s->db,DB_TYPE,code[j].offset,"series bounds must be independent of input rows");
+            s->series->program[i]=program;
+        }
+    }
     if (s->star) {
         status = expand_star(s);
         if (status != DB_OK) return status;

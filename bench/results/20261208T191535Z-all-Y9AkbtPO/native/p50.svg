@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="530" viewBox="0 0 900 530">
+<rect width="100%" height="100%" fill="white"/>
+<text x="24" y="34" font-family="sans-serif" font-size="20">Median p50 query latency across repeats (µs, logarithmic scale)</text>
+<text x="24" y="86" font-family="sans-serif" font-size="16">point</text>
+<rect x="150" y="94" width="31.1" height="13" fill="#2563eb"/><text x="75" y="105" font-family="sans-serif" font-size="11" fill="black">dsadb</text><text x="191.1" y="105" font-family="sans-serif" font-size="12">0.5 µs</text>
+<rect x="150" y="113" width="71.0" height="13" fill="#e05a35"/><text x="75" y="124" font-family="sans-serif" font-size="11" fill="black">sqlite</text><text x="231.0" y="124" font-family="sans-serif" font-size="12">1.5 µs</text>
+<text x="24" y="191" font-family="sans-serif" font-size="16">scan</text>
+<rect x="150" y="199" width="292.7" height="13" fill="#2563eb"/><text x="75" y="210" font-family="sans-serif" font-size="11" fill="black">dsadb</text><text x="452.7" y="210" font-family="sans-serif" font-size="12">41.1 µs</text>
+<rect x="150" y="218" width="542.2" height="13" fill="#e05a35"/><text x="75" y="229" font-family="sans-serif" font-size="11" fill="black">sqlite</text><text x="702.2" y="229" font-family="sans-serif" font-size="12">1016.9 µs</text>
+<text x="24" y="296" font-family="sans-serif" font-size="16">topn</text>
+<rect x="150" y="304" width="408.4" height="13" fill="#2563eb"/><text x="75" y="315" font-family="sans-serif" font-size="11" fill="black">dsadb</text><text x="568.4" y="315" font-family="sans-serif" font-size="12">183.3 µs</text>
+<rect x="150" y="323" width="580.0" height="13" fill="#e05a35"/><text x="75" y="334" font-family="sans-serif" font-size="11" fill="black">sqlite</text><text x="740.0" y="334" font-family="sans-serif" font-size="12">1649.0 µs</text>
+<text x="24" y="401" font-family="sans-serif" font-size="16">count</text>
+<rect x="150" y="409" width="29.6" height="13" fill="#2563eb"/><text x="75" y="420" font-family="sans-serif" font-size="11" fill="black">dsadb</text><text x="189.6" y="420" font-family="sans-serif" font-size="12">0.5 µs</text>
+<rect x="150" y="428" width="108.4" height="13" fill="#e05a35"/><text x="75" y="439" font-family="sans-serif" font-size="11" fill="black">sqlite</text><text x="268.4" y="439" font-family="sans-serif" font-size="12">3.0 µs</text>
+</svg>

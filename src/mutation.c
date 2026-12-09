@@ -94,7 +94,14 @@ void db_release_change(db_t *db, db_change_t *change, int keep_after)
 {
     db_edit_t *edit;
     size_t i;
-    if (change->kind == ST_UPDATE || change->kind == ST_DELETE) {
+    if (change->kind == ST_TRUNCATE) db_finish_truncate(db, change, keep_after);
+    else if (change->kind == ST_DROP) {
+        change->table->plan_refs--;
+        if (change->table->detached && !change->table->plan_refs)
+            db_table_destroy(db, change->table);
+    } else if (change->kind == ST_RENAME_TABLE || change->kind == ST_RENAME_COLUMN) {
+        db_free(db, keep_after ? change->old_name : change->new_name);
+    } else if (change->kind == ST_UPDATE || change->kind == ST_DELETE) {
         for (i = 0; i < ds_vec_size(&change->items); i++) {
             edit = (db_edit_t *)ds_vec_at(&change->items, i);
             db_row_destroy(db, keep_after ? edit->before : edit->after,
@@ -230,6 +237,7 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
     db_status_t status;
     t = s->table;
     change->table = t;
+    change->name = t->name;
     change->count = 1;
     db_primary_key(&(*incoming)[t->primary],&key);
     hit = (size_t *)ds_rh_map_get(&t->index, &key);

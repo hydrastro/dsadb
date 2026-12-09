@@ -1,14 +1,64 @@
-# DSA DB 0.18.0
+# DSA DB 0.20.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Transactional schema changes and catalog queries
+
+Run `nix run . < examples/catalog.sql` for a schema change, a rolled-back
+truncate and a catalog query that joins column and primary-key metadata.
+
+- `ALTER TABLE jobs RENAME TO tasks` and `ALTER TABLE tasks RENAME COLUMN label TO status`
+  update the catalog. Stored rows, stable IDs and primary-key indexes survive.
+- `DROP TABLE [IF EXISTS] name` releases the table at commit. A savepoint or
+  transaction rollback can restore it, even if its name was reused.
+- `TRUNCATE [TABLE] name [CONTINUE IDENTITY | RESTART IDENTITY]` swaps out the
+  row slots and primary-key map. The default continues the current ID sequence.
+  An explicit restart allows the next inserted row to receive ID 1. Undo
+  restores the complete previous contents and sequence.
+- Query `information_schema.tables`, `columns`, `table_constraints` and
+  `key_column_usage` by their schema-qualified names. The views report user
+  tables in the `public` schema. The two constraint views describe declared
+  primary keys. Column metadata includes the declared type, size/precision,
+  nullability and default as SQL text. The SQL catalog name is `dsadb`.
+  Each execution sees the current transaction's schema. Filters, joins, grouping,
+  ordering, TABLE queries and INSERT SELECT use the regular executor.
+
+The three schema edits and both truncate modes participate in transactions,
+savepoints, WAL replay, checkpoint and VACUUM. Prepared data statements bind
+to the original table and column slots through a rename. Their output labels
+remain those seen at prepare. Executing a plan for a dropped table returns
+DB_STATE, including after a new table takes the same name. A rollback that
+reattaches the original table makes that plan usable again.
+
+### Generating rows and dates
+
+`GENERATE_SERIES(start, stop[, step])` and `GENERATE_DATES(start, stop[, days])`
+stream a single INTEGER or DATE column named `value` as the first FROM source.
+The stop is inclusive. A negative step walks backwards, NULL produces an empty
+series, and zero raises a range error. Bounds can contain arguments bound with
+the C API. Add `WITH ORDINALITY` for a one-based BIGINT column. An alias can
+rename either column.
+
+```sql
+SELECT day, n
+FROM generate_dates(DATE '2024-02-28', DATE '2024-03-01')
+WITH ORDINALITY AS calendar(day, n);
+```
+
+Standalone VALUES accepts LIMIT, OFFSET and FETCH FIRST/NEXT. Copy rows
+between compatible tables with `INSERT INTO target TABLE source`, including
+ORDER BY and row limits on the source.
+
+Run `nix run .#benchmark-all` to collect native and four-engine comparisons
+under `bench/results/`. [Benchmark commands and output](bench/README.md)
 
 ### Stable row IDs and snapshot scans
 
 Use `ROW_ID()` to identify a stored row independently of its primary key.
 Each table assigns IDs in insertion order, starting at one. Updates, primary
 key changes, committed deletes, VACUUM, checkpoint and reopen preserve the
-IDs of surviving rows. A rolled-back insert releases its ID. SQL returns a
-BIGINT. A table can issue up to 4,294,967,295 committed IDs.
+IDs of surviving rows. RESTART IDENTITY explicitly resets the sequence. A rolled-back insert releases its ID. SQL returns a
+BIGINT. Each sequence runs through 4,294,967,295.
 
 ```sh
 nix run . -- --sort-memory 1 < examples/row-ids.sql
@@ -564,7 +614,7 @@ The script enables leak detection by default and respects `ASAN_OPTIONS` and
 inside a Nix shell; the store-installed archive is not an instrumented build.
 
 `make bench` runs a checked index-versus-scan microbenchmark, not a DBMS
-performance ranking. [bench/baseline.json](bench/baseline.json) records three
+performance ranking. [bench/reference/baseline.json](bench/reference/baseline.json) records three
 0.1.0 build-host runs and their conditions. It measures process CPU time for
 prepared bind/execute/consume cycles, excluding setup and prepare. It has no
 disk, durability, concurrency, or network costs. Use

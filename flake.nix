@@ -16,7 +16,25 @@
       pkgsFor = system: import nixpkgs { inherit system; };
     in {
       packages = forAllSystems (system:
-        let pkgs = pkgsFor system;
+        let
+          pkgs = pkgsFor system;
+          packages = self.packages.${system};
+          runner = mode: pkgs.writeShellApplication {
+            name = "dsadb-benchmark-${mode}";
+            runtimeInputs = [ pkgs.coreutils pkgs.bash ]
+              ++ pkgs.lib.optional (mode == "native" || mode == "all") packages.nativeBench
+              ++ pkgs.lib.optional (mode != "native" && mode != "mariadb") pkgs.postgresql
+              ++ pkgs.lib.optional (mode != "native" && mode != "postgres") pkgs.mariadb
+              ++ [ (if mode == "native" then pkgs.python3 else
+                    pkgs.python3.withPackages (ps: [ ps.psycopg ps.pymysql ])) ];
+            text = ''
+              export BENCH_MODE=${mode}
+              export BENCH_SRC=${./bench}
+              export DSADB_LIB=${packages.dsadb}/lib/libdsadb.so
+              ${pkgs.lib.optionalString (mode != "native" && mode != "postgres") "export MARIADB_BASE=${pkgs.mariadb}"}
+              ${builtins.readFile ./bench/run.sh}
+            '';
+          };
         in rec {
           dsa = pkgs.stdenv.mkDerivation {
             pname = "dsa";
@@ -35,7 +53,7 @@
 
           dsadb = pkgs.stdenv.mkDerivation {
             pname = "dsadb";
-            version = "0.18.0";
+            version = "0.20.0";
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter = path: type:
@@ -64,41 +82,27 @@
               mainProgram = "dsadb";
             };
           };
-          benchmark = pkgs.stdenv.mkDerivation {
-            pname = "dsadb-embedded-benchmark";
+          nativeBench = pkgs.stdenv.mkDerivation {
+            pname = "dsadb-native-benchmark";
             version = dsadb.version;
-            src = ./.;
-            buildInputs = [ dsadb dsa pkgs.sqlite ];
+            src = ./bench/embedded.c;
+            dontUnpack = true;
+            buildInputs = [ dsadb pkgs.sqlite ];
             buildPhase = ''
-              $CC -O2 bench/embedded.c -ldsadb -o dsadb-bench
-              $CC -O2 -DUSE_SQLITE bench/embedded.c -lsqlite3 -o sqlite-bench
+              $CC -std=c89 -pedantic-errors -Wall -Wextra -Werror -O2 -x c "$src" -ldsadb -o dsadb-bench
+              $CC -std=c89 -pedantic-errors -Wall -Wextra -Werror -O2 -DUSE_SQLITE -x c "$src" -lsqlite3 -o sqlite-bench
             '';
             installPhase = ''
-              mkdir -p $out/bin
-              cp dsadb-bench sqlite-bench $out/bin
-              cat > $out/bin/run-bench <<EOF
-              #!${pkgs.runtimeShell}
-              set -eu
-              $out/bin/dsadb-bench > dsadb-native.jsonl
-              $out/bin/sqlite-bench > sqlite-native.jsonl
-              ${pkgs.python3}/bin/python ${./bench/plot.py} embedded.svg dsadb-native.jsonl sqlite-native.jsonl
-              ${pkgs.python3}/bin/python ${./bench/plot.py} embedded-p95.svg dsadb-native.jsonl sqlite-native.jsonl --p95
-              EOF
-              chmod +x $out/bin/run-bench
-            '';
-            meta.mainProgram = "run-bench";
-          };
-          benchmark-servers = pkgs.writeShellApplication {
-            name = "benchmark-servers";
-            runtimeInputs = [ pkgs.postgresql pkgs.mariadb pkgs.coreutils
-              (pkgs.python3.withPackages (ps: [ ps.psycopg ps.pymysql ])) ];
-            text = ''
-              export BENCH_SRC=${./bench}
-              export DSADB_LIB=${dsadb}/lib/libdsadb.so
-              export MARIADB_BASE=${pkgs.mariadb}
-              ${builtins.readFile ./bench/servers.sh}
+              mkdir -p "$out/bin"
+              cp dsadb-bench sqlite-bench "$out/bin"
             '';
           };
+          benchmark = runner "native";
+          benchmark-servers = runner "servers";
+          benchmark-durable = runner "durable";
+          benchmark-postgres = runner "postgres";
+          benchmark-mariadb = runner "mariadb";
+          benchmark-all = runner "all";
           default = dsadb;
         });
 

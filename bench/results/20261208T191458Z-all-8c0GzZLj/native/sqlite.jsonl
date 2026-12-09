@@ -1,0 +1,12 @@
+{"engine":"sqlite","workload":"point","repeat":0,"samples":2000,"p50_us":0.9490,"p95_us":1.0220,"checksum":9999000}
+{"engine":"sqlite","workload":"point","repeat":1,"samples":2000,"p50_us":0.9170,"p95_us":0.9900,"checksum":9999000}
+{"engine":"sqlite","workload":"point","repeat":2,"samples":2000,"p50_us":0.8770,"p95_us":1.5070,"checksum":9999000}
+{"engine":"sqlite","workload":"scan","repeat":0,"samples":80,"p50_us":869.9080,"p95_us":933.0240,"checksum":3999600000}
+{"engine":"sqlite","workload":"scan","repeat":1,"samples":80,"p50_us":886.6010,"p95_us":1145.0320,"checksum":3999600000}
+{"engine":"sqlite","workload":"scan","repeat":2,"samples":80,"p50_us":867.6220,"p95_us":942.9020,"checksum":3999600000}
+{"engine":"sqlite","workload":"topn","repeat":0,"samples":80,"p50_us":1471.1910,"p95_us":1660.2860,"checksum":3644400}
+{"engine":"sqlite","workload":"topn","repeat":1,"samples":80,"p50_us":1427.1480,"p95_us":1498.8550,"checksum":3644400}
+{"engine":"sqlite","workload":"topn","repeat":2,"samples":80,"p50_us":1434.9650,"p95_us":1557.9160,"checksum":3644400}
+{"engine":"sqlite","workload":"count","repeat":0,"samples":2000,"p50_us":1.3120,"p95_us":1.3540,"checksum":20000000}
+{"engine":"sqlite","workload":"count","repeat":1,"samples":2000,"p50_us":1.3120,"p95_us":1.3410,"checksum":20000000}
+{"engine":"sqlite","workload":"count","repeat":2,"samples":2000,"p50_us":1.3080,"p95_us":1.4000,"checksum":20000000}

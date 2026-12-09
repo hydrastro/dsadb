@@ -65,7 +65,12 @@ typedef struct db_row_slot {
 } db_row_slot_t;
 #define DB_ROW_ID_MAX 4294967295UL
 
+typedef enum db_info_kind {
+    INFO_NONE, INFO_TABLES, INFO_COLUMNS, INFO_CONSTRAINTS, INFO_KEYS
+} db_info_kind_t;
+
 typedef struct db_table {
+    db_info_kind_t info;
     char *name;
     ds_vec_t columns;
     ds_vec_t rows;                 /* db_row_slot_t, in increasing ID order. */
@@ -195,6 +200,7 @@ typedef struct db_join_key {
 } db_join_key_t;
 
 typedef struct db_join {
+    db_info_kind_t info;
     db_join_kind_t kind;
     char *name, *alias;
     db_table_t *table;
@@ -244,7 +250,7 @@ typedef struct db_target {
 } db_target_t;
 
 typedef enum db_kind {
-    ST_CREATE, ST_INSERT, ST_SELECT, ST_UPDATE, ST_DELETE, ST_BEGIN, ST_COMMIT, ST_ROLLBACK,
+    ST_CREATE, ST_INSERT, ST_SELECT, ST_UPDATE, ST_DELETE, ST_TRUNCATE, ST_DROP, ST_RENAME_TABLE, ST_RENAME_COLUMN, ST_BEGIN, ST_COMMIT, ST_ROLLBACK,
     ST_SAVEPOINT, ST_ROLLBACK_TO, ST_RELEASE, ST_CHECKPOINT, ST_VACUUM
 } db_kind_t;
 
@@ -253,11 +259,21 @@ typedef struct db_edit {
     db_value_t *before, *after;
 } db_edit_t;
 
+typedef struct db_table_contents {
+    ds_vec_t rows;
+    ds_rh_map_t index;
+    size_t holes;
+    unsigned long last_id;
+} db_table_contents_t;
+
 typedef struct db_change {
     db_kind_t kind;
     db_table_t *table;
     size_t first, count;
-    int full_table_image;
+    const char *name;                /* Table name when this change was made. */
+    char *old_name, *new_name;       /* The journal owns the displaced name. */
+    db_table_contents_t *retired;    /* Previous storage for TRUNCATE undo. */
+    int restart_identity, full_table_image;
     ds_vec_t items;                 /* db_edit_t for UPDATE/DELETE, row pointers for live INSERT */
 } db_change_t;
 
@@ -270,7 +286,7 @@ typedef enum db_state { ST_READY, ST_RUNNING, ST_DONE, ST_FAILED } db_state_t;
 struct db {
     db_config_t config;
     ds_context_t context;
-    ds_swiss_map_t catalog;
+    ds_rh_map_t catalog;
     ds_vec_t journal;               /* Undo in reverse, encode forward at commit. */
     ds_vec_t savepoints;
     struct db_live *live;
@@ -286,7 +302,20 @@ struct db {
     db_error_t error;
 };
 
+typedef struct db_series {
+    db_table_t schema;
+    db_expr_t *arg[3];
+    db_program_t *program[3];
+    db_type_t type;
+    char *column, *ordinal_name;
+    long current, stop, step;
+    int done;
+    db_value_t cell[2];
+} db_series_t;
+
 struct db_stmt {
+    db_series_t *series;
+    db_info_kind_t info;
     db_t *db;
     db_kind_t kind;
     db_state_t state;
@@ -301,6 +330,8 @@ struct db_stmt {
     ds_vec_t parameters;           /* db_parameter_t */
     char *savepoint_name;
     char *table_name;
+    char *old_column, *new_name;
+    int if_exists, restart_identity;
     db_table_t *table;
     char *alias;
     ds_vec_t visible;              /* Unqualified columns while binding named joins. */
@@ -468,6 +499,16 @@ db_status_t db_scalar(db_stmt_t *s, const db_instruction_t *ins,
                       const db_value_t *args, db_value_t *out);
 void db_value_clear(db_value_t *value);
 void db_value_release(db_t *db, db_value_t *value);
+db_status_t db_make_table(db_t *db, const char *name, const db_column_t *columns,
+                          size_t width, db_table_t **out);
+db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_table_t **out);
+db_status_t db_info_refresh(db_t *db, db_table_t *view);
+int db_schema_edit(db_kind_t kind);
+db_status_t db_edit_schema(db_t *db, db_change_t *change, const char *name,
+                           const char *column, const char *replacement);
+db_status_t db_truncate_table(db_t *db, db_change_t *change);
+void db_finish_truncate(db_t *db, db_change_t *change, int commit);
+void db_undo_schema(db_t *db, db_change_t *change);
 db_status_t db_create_table(db_t *db, const char *name, const db_column_t *columns,
                             size_t width, db_table_t **out);
 db_value_t db_row_id_value(unsigned long id);

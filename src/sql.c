@@ -242,6 +242,24 @@ static char *identifier(parser_t *p)
     return text;
 }
 
+static char *relation_name(parser_t *p, db_info_kind_t *info)
+{
+    char *schema, *name;
+    schema = identifier(p);
+    if (p->status != DB_OK || p->token != TK_DOT) return schema;
+    advance(p);
+    name = identifier(p);
+    if (p->status != DB_OK || !strcmp(schema, "public")) return name;
+    if (strcmp(schema, "information_schema")) parse_fail(p, DB_NOT_FOUND, "unknown schema");
+    else if (!info) parse_fail(p, DB_TYPE, "information_schema is read-only");
+    else if (!strcmp(name, "tables")) *info = INFO_TABLES;
+    else if (!strcmp(name, "columns")) *info = INFO_COLUMNS;
+    else if (!strcmp(name, "table_constraints")) *info = INFO_CONSTRAINTS;
+    else if (!strcmp(name, "key_column_usage")) *info = INFO_KEYS;
+    else parse_fail(p, DB_NOT_FOUND, "unknown information_schema view");
+    return name;
+}
+
 static db_expr_t *expression(parser_t *p, int minimum);
 
 static db_expr_t *node(parser_t *p, db_op_t op, size_t offset)
@@ -945,7 +963,7 @@ static void create_table(parser_t *p)
             p->stmt->if_not_exists = 1;
         }
     }
-    p->stmt->table_name = identifier(p);
+    p->stmt->table_name = relation_name(p, NULL);
     expect(p, TK_LPAREN);
     primary = 0;
     while (p->status == DB_OK) {
@@ -1032,6 +1050,7 @@ static void create_table(parser_t *p)
 }
 
 static void select_rows(parser_t *p);
+static void table_query(parser_t *p);
 
 static db_expr_t *write_expression(parser_t *p)
 {
@@ -1047,7 +1066,7 @@ static void insert_rows(parser_t *p)
     size_t count;
     p->stmt->kind = ST_INSERT;
     expect_keyword(p, "into");
-    p->stmt->table_name = identifier(p);
+    p->stmt->table_name = relation_name(p, NULL);
     if (p->token == TK_LPAREN) {
         db_target_t target;
         advance(p);
@@ -1068,13 +1087,17 @@ static void insert_rows(parser_t *p)
         expect(p, TK_RPAREN);
     }
     if (p->status != DB_OK) return;
-    if (take_keyword(p, "select")) {
+    if (keyword(p,"select") || keyword(p,"table")) {
+        int table_source;
         db_stmt_t *outer;
+        table_source=keyword(p,"table");
+        advance(p);
         outer = p->stmt;
         p->status = db_statement_new(outer->db, &outer->insert_source);
         if (p->status != DB_OK) return;
         p->stmt = outer->insert_source;
-        select_rows(p);
+        if (table_source) table_query(p);
+        else select_rows(p);
         if (p->status == DB_OK) p->status = db_compile(p->stmt);
         outer->insert_width = db_column_count(p->stmt);
         p->stmt = outer;
@@ -1114,7 +1137,7 @@ static void modify_rows(parser_t *p, db_kind_t kind)
     db_expr_t *expr;
     p->stmt->kind = kind;
     if (kind == ST_DELETE) expect_keyword(p, "from");
-    p->stmt->table_name = identifier(p);
+    p->stmt->table_name = relation_name(p, NULL);
     if (kind == ST_UPDATE) {
         expect_keyword(p, "set");
         while (p->status == DB_OK) {
@@ -1180,13 +1203,54 @@ static void using_columns(parser_t *p, db_join_t *join)
     expect(p, TK_RPAREN);
 }
 
+static void series_source(parser_t *p, db_type_t type)
+{
+    size_t i;
+    db_series_t *series;
+    series=(db_series_t *)db_arena_alloc(p->stmt,sizeof(*series));
+    if (!series) { p->status=db_alloc_error(p->stmt->db); return; }
+    series->type=type;
+    series->column="value";
+    p->stmt->series=series;
+    advance(p);
+    for (i=0;i<3;i++) {
+        series->arg[i]=expression(p,0);
+        if (p->status!=DB_OK || p->token!=TK_COMMA) break;
+        if (i==2) { parse_fail(p,DB_SYNTAX,"too many series arguments"); return; }
+        advance(p);
+    }
+    if (!series->arg[1]) parse_fail(p,DB_SYNTAX,"series needs start and stop");
+    expect(p,TK_RPAREN);
+}
+
 static void from_clause(parser_t *p)
 {
     db_stmt_t *s;
     db_join_t join;
     s = p->stmt;
-    s->table_name = identifier(p);
+    {
+        db_type_t type;
+        type=keyword(p,"generate_series") ? DB_INTEGER : keyword(p,"generate_dates") ? DB_DATE : DB_NULL;
+        s->table_name=relation_name(p, &s->info);
+        if (type!=DB_NULL && p->token==TK_LPAREN) series_source(p,type);
+    }
+    if (s->series && take_keyword(p,"with")) {
+        expect_keyword(p,"ordinality");
+        s->series->ordinal_name="ordinality";
+    }
     s->alias = table_alias(p);
+    if (s->series && s->alias && p->token==TK_LPAREN) {
+        advance(p);
+        s->series->column=identifier(p);
+        if (s->series->ordinal_name && p->token==TK_COMMA) {
+            advance(p);
+            s->series->ordinal_name=identifier(p);
+        }
+        if (p->status==DB_OK && s->series->ordinal_name &&
+            !strcmp(s->series->column,s->series->ordinal_name))
+            parse_fail(p,DB_TYPE,"duplicate series column name");
+        expect(p,TK_RPAREN);
+    }
     while (p->status == DB_OK) {
         memset(&join, 0, sizeof(join));
         join.probe = join.hash_column = DB_NONE;
@@ -1210,7 +1274,7 @@ static void from_clause(parser_t *p)
             return;
         }
         expect_keyword(p, "join");
-        join.name = identifier(p);
+        join.name = relation_name(p, &join.info);
         join.alias = table_alias(p);
         if (!join.alias) join.alias = join.name;
         if (join.natural) s->has_named_joins = 1;
@@ -1357,6 +1421,22 @@ static void select_rows(parser_t *p)
     query_tail(p);
 }
 
+static void table_query(parser_t *p)
+{
+    db_projection_t projection;
+    memset(&projection,0,sizeof(projection));
+    p->stmt->kind=ST_SELECT;
+    p->stmt->star=1;
+    projection.name="*";
+    projection.expr=node(p,OP_STAR,p->start);
+    if (!projection.expr) return;
+    if (ds_vec_push(&p->stmt->projections,&projection)!=DS_OK) {
+        p->status=db_alloc_error(p->stmt->db); return;
+    }
+    p->stmt->table_name=relation_name(p, &p->stmt->info);
+    query_tail(p);
+}
+
 static void values_query(parser_t *p)
 {
     size_t width, count;
@@ -1392,6 +1472,7 @@ static void values_query(parser_t *p)
         if (p->token!=TK_COMMA) break;
         advance(p);
     } while (p->status==DB_OK);
+    if (keyword(p,"limit") || keyword(p,"fetch") || keyword(p,"offset")) query_tail(p);
     return;
 allocation:
     p->status=db_alloc_error(p->stmt->db);
@@ -1456,22 +1537,37 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
     if (take_keyword(&p, "explain")) stmt->explain_only = 1;
     if (take_keyword(&p, "select")) select_rows(&p);
     else if (take_keyword(&p,"values")) values_query(&p);
-    else if (take_keyword(&p,"table")) {
-        db_projection_t projection;
-        memset(&projection,0,sizeof(projection));
-        stmt->kind = ST_SELECT;
-        stmt->star = 1;
-        projection.name = "*";
-        projection.expr = node(&p,OP_STAR,p.start);
-        if (!projection.expr) return p.status;
-        if (ds_vec_push(&stmt->projections,&projection) != DS_OK) return db_alloc_error(stmt->db);
-        stmt->table_name = identifier(&p);
-        query_tail(&p);
-    } else if (!stmt->explain_only && take_keyword(&p,"truncate")) {
+    else if (take_keyword(&p,"table")) table_query(&p);
+    else if (!stmt->explain_only && take_keyword(&p,"truncate")) {
         take_keyword(&p,"table");
-        stmt->kind = ST_DELETE;
-        stmt->table_name = identifier(&p);
+        stmt->kind = ST_TRUNCATE;
+        stmt->table_name = relation_name(&p, NULL);
         if (take_keyword(&p,"continue")) expect_keyword(&p,"identity");
+        else if (take_keyword(&p,"restart")) {
+            expect_keyword(&p,"identity");
+            stmt->restart_identity = 1;
+        }
+    }
+    else if (!stmt->explain_only && take_keyword(&p, "drop")) {
+        expect_keyword(&p, "table");
+        stmt->kind = ST_DROP;
+        if (take_keyword(&p, "if")) {
+            expect_keyword(&p, "exists");
+            stmt->if_exists = 1;
+        }
+        stmt->table_name = relation_name(&p, NULL);
+    } else if (!stmt->explain_only && take_keyword(&p, "alter")) {
+        expect_keyword(&p, "table");
+        stmt->table_name = relation_name(&p, NULL);
+        expect_keyword(&p, "rename");
+        if (take_keyword(&p, "to")) stmt->kind = ST_RENAME_TABLE;
+        else {
+            stmt->kind = ST_RENAME_COLUMN;
+            take_keyword(&p, "column");
+            stmt->old_column = identifier(&p);
+            expect_keyword(&p, "to");
+        }
+        stmt->new_name = identifier(&p);
     }
     else if (!stmt->explain_only && take_keyword(&p, "create")) create_table(&p);
     else if (!stmt->explain_only && take_keyword(&p, "insert")) {

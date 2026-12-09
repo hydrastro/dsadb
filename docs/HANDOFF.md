@@ -1,4 +1,92 @@
-# Continuing from 0.16.0
+# Continuing from 0.20.0
+
+## Start here
+
+The uploaded working tree identified itself as 0.19.1. It already contained
+series generators, prepared-query optimizations and four-engine read
+benchmarks. Its staged changes are preserved in an import commit, and the
+release archive includes the supplied completed benchmark runs. The DBMS
+and native C benchmark target strict C89. Use the existing Nix flake and
+the author's pinned hydrastro/dsa dependency.
+
+The owner permits breaking pre-release formats and interfaces. When a new
+storage layout simplifies the design, version it explicitly and regenerate
+fixtures and demos from SQL. Prioritize transaction semantics, crash recovery
+and testable behavior of the current format. Legacy readers and migration
+tools are optional.
+
+## This iteration
+
+- `src/catalog.c` owns DROP, table/column renames and TRUNCATE storage swaps.
+  A journal reference protects dropped tables. Original names remain alive
+  through WAL encoding. Use the captured statement-time names for new WAL
+  operations. Write rollback must work under allocation failure.
+- `src/information_schema.c` creates a private relation per bound metadata
+  source. Rows are materialized from the current catalog at execute. Inputs
+  and results can therefore use normal joins, sorting, prepared statements
+  and read guards. The views currently expose user tables and primary keys.
+- Prepared SELECT/DML remains bound to its original object across a rename.
+  A committed drop invalidates the plan even after name reuse. Expanded
+  wildcard labels are owned by the statement. A TRUNCATE restart deliberately
+  permits row-ID reuse. Future persistent indexes and versioned references
+  must account for that reset.
+- `tests/catalog.py` checks DDL across reopen, savepoint undo, catalog joins,
+  exact metadata, and 32 randomized SQLite schema histories. `tests/test_db.c`
+  checks prepared lifetimes and allocation-free DDL undo. The 660 simulated
+  crash cases also check the old or new schema and its row IDs.
+
+## Release checks
+
+The x86_64-linux Nix engine check passed against the pinned DSA revision.
+The C API suite reported 123,699 assertions. Other checks included 3,376
+SQLite comparisons, 1,200 exact numeric oracle cases, 114 live storage
+fault scenarios and 660 DSA simulated crash scenarios. ASan/UBSan passed
+with leak detection disabled. A separate Valgrind C API run found zero
+errors and zero outstanding blocks. The aarch64-linux build remains unverified.
+
+Both native C read adapters produced matching results across all 12
+workload/repeat pairs using the host SQLite 3.46.1 runtime. The host smoke
+build used local SQLite ABI declarations because the development header was
+unavailable. The durable adapters verified rows after reopening DSADB and
+SQLite at batch sizes 1, 10 and 100. PostgreSQL and MariaDB durable runs
+still need execution on a host with both servers. Their recorded 0.19.1
+read runs are included in the archive. The offline Nix store lacked a source
+dependency for the benchmark packages.
+
+## Next engine milestone
+
+Give live SQL scans a page-backed source. The snapshot visitor already
+decodes one row at a time, but normal reads still use resident slot arrays
+and primary-key maps. First replace group spill records' borrowed TEXT
+pointers with owned bytes or validated stable references. Cover wide TEXT,
+computed strings and NULLs across run merges under a tight memory budget.
+Then drive a projected and filtered SQL scan through a bounded frame cache.
+An acceptance test should query more live data than the configured heap,
+verify the rows independently and report peak memory. Persistent secondary
+indexes can then resolve row IDs without retaining every row in memory.
+
+## How to interpret the benchmarks
+
+Run the native C comparison for embedded API cost. The Python adapter suite
+measures the cost an application sees, including per-call ctypes overhead
+and PostgreSQL/MariaDB socket round trips. In the uploaded completed
+`20261208T192612Z-all-7aK0PycC` run, DSADB point p50 was 0.510 microseconds
+through native C and 15.644 microseconds through the Python adapter. SQLite
+was 0.811 and 5.249 microseconds respectively. Those figures are historical
+measurements from the supplied machine and harness. The native and Python
+workloads use different traces, so subtracting their timings does not isolate
+FFI cost.
+
+Use `nix run .#benchmark-durable` for single-client persistent writes.
+Compare equal commit batch sizes and the same storage volume. Report
+end-to-end transaction p95 alongside COMMIT p95 and rows/s. Record the
+checkpoint policy, filesystem and device. Closing and reopening verifies
+the results. The fault suite independently exercises crash outcomes.
+Run server concurrency separately. A live DSADB handle currently takes an
+exclusive lock, and active read cursors block writes. See
+[the benchmark guide](../bench/README.md) for commands, settings and outputs.
+
+# Previous release 0.16.0
 
 Run the new row-ID and bitmask example with
 `nix run . -- --sort-memory 1 < examples/row-ids.sql`.

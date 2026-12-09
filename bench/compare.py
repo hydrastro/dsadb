@@ -35,11 +35,12 @@ class Batch(C.Structure):
 class DsaDb:
     """Integer-only adapter for this workload's SQL and result shape."""
 
-    def __init__(self, path):
+    def __init__(self, path, live_path=None):
         self.lib = C.CDLL(str(Path(path).resolve()))
         pointer = C.c_void_p
         signatures = {
             "db_open": ([pointer, C.POINTER(pointer)], C.c_int),
+            "db_open_live": ([pointer, C.c_char_p, C.POINTER(pointer)], C.c_int),
             "db_close": ([pointer], C.c_int),
             "db_prepare": ([pointer, C.c_char_p, C.POINTER(pointer)], C.c_int),
             "db_bind_integer": ([pointer, C.c_size_t, C.c_long], C.c_int),
@@ -52,7 +53,9 @@ class DsaDb:
             fn.argtypes, fn.restype = args, result
         self.db = pointer()
         self.statements = {}
-        self.require(self.lib.db_open(None, C.byref(self.db)), "open")
+        status = (self.lib.db_open(None, C.byref(self.db)) if live_path is None
+                  else self.lib.db_open_live(None, os.fsencode(live_path), C.byref(self.db)))
+        self.require(status, "open")
 
     @staticmethod
     def require(status, operation):
@@ -91,13 +94,13 @@ class DsaDb:
         self.require(self.lib.db_close(self.db), "close")
 
 
-def connect(stack, engine, library):
+def connect(stack, engine, library, db_path=None):
     if engine == "dsadb":
-        db = stack.enter_context(closing(DsaDb(library)))
+        db = stack.enter_context(closing(DsaDb(library, db_path)))
         digest = hashlib.sha256(Path(library).read_bytes()).hexdigest()
         return db.execute, "embedded C API via ctypes, prepared", f"sha256:{digest}"
     if engine == "sqlite":
-        conn = stack.enter_context(closing(sqlite3.connect(":memory:")))
+        conn = stack.enter_context(closing(sqlite3.connect(db_path or ":memory:")))
 
         def execute(sql, args=()):
             return conn.execute(sql, args).fetchall()
@@ -127,6 +130,8 @@ def connect(stack, engine, library):
         return list(cursor.fetchall()) if cursor.description else []
 
     version = execute("SELECT VERSION()")[0][0]
+    if isinstance(version, bytes):
+        version = version.decode("utf-8", errors="backslashreplace")
     return execute, mode, version
 
 
@@ -180,7 +185,7 @@ def measure(execute, kind, cases, warmup):
             raise RuntimeError(f"{kind} with {args}: got {actual!r}, expected {expected!r}")
         if i >= warmup:
             latencies.append(elapsed)
-            checksum += sum(value for (value,) in actual)
+            checksum += sum(int(value) for (value,) in actual)
     latencies.sort()
 
     def percentile(fraction):

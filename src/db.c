@@ -31,7 +31,7 @@ db_status_t db_open(const db_config_t *config, db_t **out)
     db_config_t defaults;
     db_config_t chosen;
     db_t *db;
-    ds_swiss_map_config_t map;
+    ds_rh_map_config_t map;
     db_status_t status;
     if (out == NULL) return DB_ERROR;
     *out = NULL;
@@ -57,11 +57,11 @@ db_status_t db_open(const db_config_t *config, db_t **out)
     ds_vec_init(&db->journal, sizeof(db_change_t), &db->context);
     ds_vec_init(&db->savepoints, sizeof(db_savepoint_t), &db->context);
     db_clear_error(db);
-    ds_swiss_map_config_init(&map);
+    ds_rh_map_config_init(&map);
     map.key_size = sizeof(char *); map.value_size = sizeof(db_table_t *);
     map.hash = ds_rh_map_hash_cstr; map.equal = ds_rh_map_equal_cstr;
     map.context = &db->context;
-    if (ds_swiss_map_init(&db->catalog, &map, 16) != DS_OK) {
+    if (ds_rh_map_init(&db->catalog, &map, 16) != DS_OK) {
         status = db->allocation_error;
         chosen.release(db, chosen.allocator_user);
         return status;
@@ -115,9 +115,9 @@ db_status_t db_close(db_t *db)
     if (db->statements != 0) return db_fail(db, DB_BUSY, 0, "finalize statements before closing");
     db_undo_to(db, 0);
     cursor = 0;
-    while (ds_swiss_map_next(&db->catalog, &cursor, &key, &value))
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value))
         db_table_destroy(db, *(db_table_t **)value);
-    ds_swiss_map_destroy(&db->catalog);
+    ds_rh_map_destroy(&db->catalog);
     ds_vec_destroy(&db->journal);
     ds_vec_destroy(&db->savepoints);
     db_live_close(db);
@@ -476,6 +476,10 @@ void db_finalize(db_stmt_t *stmt)
     ds_vec_destroy(&stmt->aggregates);
     ds_vec_destroy(&stmt->order);
     db_free(db, stmt->stack);
+    if (stmt->series && stmt->table==&stmt->series->schema) {
+        ds_vec_destroy(&stmt->table->columns);
+        stmt->table=NULL;
+    }
     chunk = stmt->chunks;
     while (chunk != NULL) {
         next = chunk->next;
@@ -484,14 +488,14 @@ void db_finalize(db_stmt_t *stmt)
     }
     if (stmt->table != NULL) {
         stmt->table->plan_refs--;
-        if (stmt->table->detached && !stmt->table->plan_refs) db_table_destroy(db, stmt->table);
+        if ((stmt->table->detached || stmt->table->info) && !stmt->table->plan_refs) db_table_destroy(db, stmt->table);
     }
     for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
         db_join_t *join;
         join = (db_join_t *)ds_vec_at(&stmt->joins, i);
         if (join->table) {
             join->table->plan_refs--;
-            if (join->table->detached && !join->table->plan_refs) db_table_destroy(db, join->table);
+            if ((join->table->detached || join->table->info) && !join->table->plan_refs) db_table_destroy(db, join->table);
         }
     }
     ds_vec_destroy(&stmt->visible);
@@ -500,7 +504,7 @@ void db_finalize(db_stmt_t *stmt)
     db_free(db, stmt);
 }
 
-db_status_t db_create_table(db_t *db, const char *name, const db_column_t *columns,
+db_status_t db_make_table(db_t *db, const char *name, const db_column_t *columns,
                             size_t width, db_table_t **out)
 {
     db_table_t *table;
@@ -508,8 +512,6 @@ db_status_t db_create_table(db_t *db, const char *name, const db_column_t *colum
     ds_rh_map_config_t config;
     size_t i;
     db_status_t status;
-    if (ds_swiss_map_contains(&db->catalog, &name))
-        return db_fail(db, DB_CONSTRAINT, 0, "table already exists");
     table = (db_table_t *)db_calloc(db, 1, sizeof(*table));
     if (table == NULL) return db_alloc_error(db);
     table->primary = DB_NONE;
@@ -535,12 +537,28 @@ db_status_t db_create_table(db_t *db, const char *name, const db_column_t *colum
         }
         if (column.primary) table->primary = i;
     }
-    if (ds_swiss_map_insert(&db->catalog, &table->name, &table) != DS_OK) goto failed;
-    if (out != NULL) *out = table;
+    *out = table;
     return DB_OK;
 failed:
     db_table_destroy(db, table);
     return db_alloc_error(db);
+}
+
+db_status_t db_create_table(db_t *db, const char *name, const db_column_t *columns,
+                            size_t width, db_table_t **out)
+{
+    db_table_t *table;
+    db_status_t status;
+    if (ds_rh_map_contains(&db->catalog, &name))
+        return db_fail(db, DB_CONSTRAINT, 0, "table already exists");
+    status = db_make_table(db, name, columns, width, &table);
+    if (status != DB_OK) return status;
+    if (ds_rh_map_insert(&db->catalog, &table->name, &table) != DS_OK) {
+        db_table_destroy(db, table);
+        return db_alloc_error(db);
+    }
+    if (out) *out = table;
+    return DB_OK;
 }
 
 static void rows_destroy(db_t *db, ds_vec_t *rows, size_t width)
@@ -730,6 +748,33 @@ done:
     return status;
 }
 
+/* Keep the names visible at CREATE until the journal has been encoded.
+ * Later ALTER statements can change the same table in this transaction. */
+static db_status_t journal_create(db_stmt_t *s, db_change_t *change, int journaled)
+{
+    size_t i, width;
+    db_column_t *column;
+    db_status_t status;
+    width = ds_vec_size(&s->columns);
+    if (journaled) {
+        ds_vec_init(&change->items, sizeof(char *), &s->db->context);
+        if (ds_vec_resize(&change->items, width, NULL) != DS_OK)
+            return db_alloc_error(s->db);
+    }
+    status = db_create_table(s->db, s->table_name, (const db_column_t *)ds_vec_data(&s->columns),
+                             width, &change->table);
+    if (status != DB_OK) {
+        if (journaled) ds_vec_destroy(&change->items);
+        return status;
+    }
+    change->name = change->table->name;
+    if (journaled) for (i = 0; i < width; i++) {
+        column = (db_column_t *)ds_vec_at(&change->table->columns, i);
+        *(char **)ds_vec_at(&change->items, i) = column->name;
+    }
+    return DB_OK;
+}
+
 static db_status_t execute_write(db_stmt_t *stmt)
 {
     db_t *db;
@@ -737,28 +782,41 @@ static db_status_t execute_write(db_stmt_t *stmt)
     db_status_t status;
     db = stmt->db;
     if (stmt->upsert) return insert_rows(stmt, NULL);
-    if (stmt->if_not_exists && ds_swiss_map_contains(&db->catalog, &stmt->table_name))
+    if (stmt->if_not_exists && ds_rh_map_contains(&db->catalog, &stmt->table_name))
         return DB_OK;
+    if (stmt->kind == ST_DROP && stmt->if_exists &&
+        !ds_rh_map_contains(&db->catalog, &stmt->table_name)) return DB_OK;
+    if (stmt->kind == ST_TRUNCATE && !ds_vec_size(&stmt->table->rows) &&
+        (!stmt->restart_identity || !stmt->table->last_id)) return DB_OK;
     memset(&entry, 0, sizeof(entry));
+    entry.restart_identity = stmt->restart_identity;
     entry.kind = stmt->kind;
     entry.table = stmt->table;
-    if (entry.table != NULL) entry.first = ds_vec_size(&entry.table->rows);
+    if (entry.table != NULL) {
+        entry.name = entry.table->name;
+        entry.first = ds_vec_size(&entry.table->rows);
+    }
     record = &entry;
     if (db->transaction || db->live != NULL) {
         if (ds_vec_push(&db->journal, &entry) != DS_OK) return db_alloc_error(db);
         record = (db_change_t *)ds_vec_back(&db->journal);
     }
     if (stmt->kind == ST_CREATE)
-        status = db_create_table(db, stmt->table_name, (const db_column_t *)ds_vec_data(&stmt->columns),
-                                 ds_vec_size(&stmt->columns), &record->table);
-    else if (stmt->kind == ST_INSERT) status = insert_rows(stmt, record);
+        status = journal_create(stmt, record, record != &entry);
+    else if (db_schema_edit(stmt->kind))
+        status = db_edit_schema(db, record, stmt->table_name, stmt->old_column, stmt->new_name);
+    else if (stmt->kind == ST_TRUNCATE) {
+        status = db_truncate_table(db, record);
+        if (status == DB_OK)
+            stmt->changes = ds_vec_size(&record->retired->rows) - record->retired->holes;
+    } else if (stmt->kind == ST_INSERT) status = insert_rows(stmt, record);
     else status = db_mutate(stmt, record);
     if (status != DB_OK) {
         if (record != &entry) ds_vec_pop(&db->journal, NULL);
         return status;
     }
     record->count = stmt->changes;
-    if (stmt->kind != ST_CREATE && !stmt->changes) {
+    if ((stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE) && !stmt->changes) {
         db_release_change(db, record, 1);
         if (record != &entry) ds_vec_pop(&db->journal, NULL);
         return DB_OK;
@@ -867,6 +925,33 @@ db_status_t db_execute(db_stmt_t *stmt)
     return execute_at(stmt,NULL);
 }
 
+static db_status_t start_series(db_stmt_t *s)
+{
+    db_series_t *g;
+    db_value_t v;
+    db_status_t rc;
+    size_t i;
+    int empty;
+    long args[3];
+    g=s->series;
+    db_value_clear(&g->cell[1]);
+    g->cell[1].type=DB_BIGINT;
+    args[0]=args[1]=0; args[2]=1;
+    empty=0;
+    for (i=0;i<3 && g->program[i];i++) {
+        rc=db_eval(s,g->program[i],NULL,&v);
+        if (rc!=DB_OK) return rc;
+        if (v.type==DB_NULL) empty=1;
+        else if (v.type!=(i==2 ? DB_INTEGER : g->type))
+            return db_fail(s->db,DB_TYPE,0,"invalid series argument type");
+        else args[i]=v.type==DB_DATE ? v.u.temporal.day : v.u.basic.integer;
+    }
+    g->current=args[0]; g->stop=args[1]; g->step=args[2];
+    if (!empty && !g->step) return db_fail(s->db,DB_RANGE,0,"series step cannot be zero");
+    g->done=empty || (g->step>0 ? g->current>g->stop : g->current<g->stop);
+    return DB_OK;
+}
+
 static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
 {
     size_t i;
@@ -886,12 +971,12 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         }
     }
     if (stmt->table && stmt->table->detached)
-        return db_fail(stmt->db, DB_STATE, 0, "table creation was rolled back; prepare again");
+        return db_fail(stmt->db, DB_STATE, 0, "table is no longer in the catalog; prepare again");
     for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
         db_join_t *join;
         join = (db_join_t *)ds_vec_at(&stmt->joins, i);
         if (join->table->detached)
-            return db_fail(stmt->db, DB_STATE, 0, "table creation was rolled back; prepare again");
+            return db_fail(stmt->db, DB_STATE, 0, "table is no longer in the catalog; prepare again");
     }
     if (stmt->kind != ST_SELECT && stmt->db->readers != 0)
         return db_fail(stmt->db, DB_BUSY, 0, "active read cursors block writes; reset or finalize them");
@@ -912,6 +997,22 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         stmt->binding_types_valid = 1;
     }
     if (!stmt->explain_only) {
+        if (stmt->info) {
+            status = db_info_refresh(stmt->db, stmt->table);
+            if (status != DB_OK) goto failed;
+        }
+        for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
+            db_join_t *join;
+            join = (db_join_t *)ds_vec_at(&stmt->joins, i);
+            if (join->info) {
+                status = db_info_refresh(stmt->db, join->table);
+                if (status != DB_OK) goto failed;
+            }
+        }
+        if (stmt->series) {
+            status=start_series(stmt);
+            if (status!=DB_OK) goto failed;
+        }
         status = bound_count(stmt, stmt->limit_parameter, &stmt->limit);
         if (status == DB_OK) status = bound_count(stmt, stmt->offset_parameter, &stmt->offset);
         if (status != DB_OK) goto failed;
@@ -973,7 +1074,8 @@ static db_status_t fetch_values(db_stmt_t *s)
     width=s->batch.column_count;
     programs=(db_program_t **)ds_vec_data(&s->programs);
     rows=ds_vec_size(&s->programs)/width;
-    while (s->position<rows && s->batch.row_count<s->db->config.batch_rows) {
+    if (s->position<s->offset) s->position=s->offset;
+    while (s->position<rows && s->emitted<s->limit && s->batch.row_count<s->db->config.batch_rows) {
         for (i=0;i<width;i++) {
             rc=db_eval(s,programs[s->position*width+i],NULL,&value);
             if (rc!=DB_OK) return rc;
@@ -981,6 +1083,7 @@ static db_status_t fetch_values(db_stmt_t *s)
             db_store_vector_value(&s->vectors[i],s->batch.row_count,&value);
         }
         s->position++;
+        s->emitted++;
         s->batch.row_count++;
     }
     return s->batch.row_count ? DB_ROW : DB_DONE;

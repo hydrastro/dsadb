@@ -24,32 +24,30 @@ PostgreSQL and MariaDB use session-local temporary tables on running servers.
 The PostgreSQL adapter prepares parameterized queries. The MariaDB adapter uses
 PyMySQL's text protocol. The output records these differences.
 
-## Run on NixOS
+## Run from the repository root on NixOS
 
-From the repository root, build against the project's pinned DSA.
+| Command | Workload |
+| --- | --- |
+| `nix run .#benchmark` | Native C, embedded DSADB and SQLite |
+| `nix run .#benchmark-servers` | Four-engine Python adapter comparison |
+| `nix run .#benchmark-postgres` | PostgreSQL only |
+| `nix run .#benchmark-mariadb` | MariaDB only |
+| `nix run .#benchmark-all -- --rows 10000 --queries 200 --repeat 3` | Native suite followed by adapter suite |
 
-```sh
-nix develop -c make -j"$(nproc)" all
-nix develop -c python3 bench/compare.py dsadb > dsadb.jsonl
-nix develop -c python3 bench/compare.py sqlite > sqlite.jsonl
-```
+Every command creates a fresh timestamped run beneath `bench/results/`
+in the current directory and prints its path. Override the parent directory
+with `DSADB_BENCH_RESULTS`. A successful run gets a COMPLETE marker.
+Native JSONL, percentile plots and CSV summaries go in `native/`.
+Adapter results and server logs go in `adapters/`. The root records
+arguments, host and the DSADB store path. CSV percentiles summarize the
+individual repeat percentiles using the median.
 
-With a sibling DSA checkout at the pinned revision, use
-`make -j"$(nproc)" DSA_DIR=../dsa all`. The two embedded adapters need only
-Python's standard library.
-
-Use disposable PostgreSQL and MariaDB databases on the same host as the driver
-for a local reference run. The accounts need permission to create temporary
-tables. Set `PG_DSN` to a libpq connection string for the test database and
-`MARIADB_DEFAULTS` to the path of a client option file containing a `[client]`
-section with connection settings and the test database. Keep credentials
-outside the command line and benchmark logs.
-
-```sh
-nix-shell -p 'python3.withPackages (ps: [ ps.psycopg ps.pymysql ])'
-python3 bench/compare.py postgres > postgres.jsonl
-python3 bench/compare.py mariadb > mariadb.jsonl
-```
+The flake supplies the selected engines and Python drivers. Server runs
+start temporary Unix-socket instances as the current unprivileged user.
+Server state lives in a short private temporary path and is removed on exit.
+CLI options apply to the Python workloads. The native workload uses 10,000
+rows, three repeats, and fixed query counts. Run the native and adapter
+measurements separately when interpreting interface overhead.
 
 Use identical `--rows`, `--queries`, `--warmup`, `--repeat`, and `--seed`
 settings. Start with the defaults and inspect the per-run median, p95 and p99.
@@ -58,7 +56,7 @@ RAM, storage, server settings and socket or TCP transport alongside it. Collect
 RSS and CPU separately for the driver and each server when comparing resource
 costs. Verify execution plans on the actual test schema when explaining a gap.
 
-For durable write and concurrency measurements, use persistent tables on the
+For parallel write measurements, use persistent tables on the
 same storage, equivalent isolation and durability settings, the same commit
 batch size and the same initial data for each run. Report commits per second
 and commit latency separately for one client and increasing concurrency.
@@ -66,26 +64,45 @@ Confirm committed data survives recovery before publishing throughput. Add
 working sets larger than the configured buffer budget once DSADB supports
 live page-backed scans. Keep these results separate from the warm read suite.
 
-## Native and isolated comparisons
+## Durable single-client writes
 
-Run `nix run .#benchmark` in a fresh output directory (use the absolute
-flake path in place of the dot if running outside the source tree).
-The two C executables link to the flake's DSADB and SQLite. They use 10,000
-in-memory rows and four prepared queries. Each timed interval covers binds,
-execution and consuming the integer results, with ten warmups per repeat.
-Setup and compilation are outside timing. The app writes raw JSONL and p50
-and p95 SVG files to the current directory. Times are per operation. The
-SUM and top-N statements process the full table per operation.
+```sh
+DSADB_BENCH_DATA="$PWD/bench-data" nix run .#benchmark-durable -- \
+  --rows 2000 --warmup-rows 100 --batch-sizes 1 10 100 --repeat 3
+```
 
-Run `nix run .#benchmark-servers -- --queries 200 --repeat 3` as a normal
-user for the four-engine Python comparison. It starts private Unix-socket
-PostgreSQL and MariaDB instances under a fresh temporary directory. The
-driver saves logs, JSONL and a comparison plot in a new results directory.
-Its Python adapter timings measure a different interface than the C suite.
+Choose a data path on the filesystem you want to measure. The runner creates
+private server data directories there and uses short local Unix socket paths.
+The default data path is inside the run directory. The CSV and JSONL outputs
+are under `adapters/`. The runner records the data filesystem in `storage.txt`.
+For a tail-latency study, choose enough rows to obtain thousands of commits at
+each batch size. With 2,000 rows and groups of 100, a repeat has only 20 samples.
 
-The checked-in native measurements are from a shared Linux host, running the
-uploaded tree, this revision, and the host SQLite library sequentially. They
-are warm, single-client reads. The Nix applications are supplied for repetition
-on the target machine. The Nix applications were not executed on this host.
+Each engine inserts the same seeded permutation into a regular primary-key
+table. Each batch size must divide both the warmup and measured row counts.
+A fresh table per repeat/batch starts with the same warmup row count.
+DSADB uses a live directory. SQLite uses WAL and FULL synchronization.
+The PostgreSQL run checks local synchronous commits, fsync and full-page
+writes. The MariaDB run uses InnoDB, checks commit flushing and records binary
+logging and its sync setting. These settings are stored alongside each result.
 
-Host SQLite 3.53.1. Kernel 6.18.64, x86_64.
+`transaction` latency spans BEGIN through acknowledged COMMIT. `commit_ack`
+times the COMMIT call alone. Throughput divides measured rows or transactions
+by the full measured loop time. After closing the connection, a fresh one
+checks both columns of every row in key order. This exercises ordinary reopen.
+Power-loss and torn-write coverage belongs to the storage fault suite.
+The benchmark includes adapter and local transport cost. Scripts with remote
+connection settings should target a dedicated benchmark database.
+
+The native embedded read harness checks result cardinality, exact integers
+and top-N row order. It reports nearest-rank p50, p95 and p99 and the rate
+derived from summed query time. Each repeat measures 2,000 point reads or
+counts and 1,000 scans or top-N queries. Use the same harness revision and
+build flags when comparing commits. The historical reference files retain
+the older sampling scheme.
+
+## Reference data
+
+`bench/reference/` holds the historical sample data and plots. The native
+comparison was collected on a shared Linux x86_64 host with SQLite 3.53.1.
+New runs go under the ignored results directory.

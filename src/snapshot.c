@@ -172,7 +172,8 @@ static void write_row(snapshot_stream_t *s, db_table_t *table, const db_value_t 
         write_cell(s, (db_column_t *)ds_vec_at(&table->columns, i), &row[i]);
 }
 
-static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, int full_image)
+static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, int full_image,
+                        db_change_t *creation)
 {
     size_t i, width, live;
     db_column_t *col;
@@ -180,11 +181,11 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
     width = ds_vec_size(&table->columns);
     live = slots ? slots - table->holes : 0;
     explicit_ids = full_image && table->last_id != live;
-    write_name(s, table->name);
+    write_name(s, creation ? creation->name : table->name);
     write_byte(s, (int)width | (explicit_ids ? 128 : 0));
     for (i = 0; i < width; i++) {
         col = (db_column_t *)ds_vec_at(&table->columns, i);
-        write_name(s, col->name);
+        write_name(s, creation ? *(char **)ds_vec_at(&creation->items, i) : col->name);
         write_byte(s, col->type);
         write_byte(s, col->not_null | (col->primary << 1) |
                    (col->fixed_char ? COLUMN_CHAR : col->char_limit ? COLUMN_VARCHAR : 0) |
@@ -221,12 +222,12 @@ db_status_t db_snapshot_encode(db_t *db, ds_page_store_t *store)
     memset(&s, 0, sizeof(s)); s.db = db; s.magic = "DSDB";
     rc = ds_pager_init(&s.pager, store, 2, NULL, &db->context);
     if (rc != DS_OK) return db_store_error(db, rc);
-    write_u32(&s, ds_swiss_map_size(&db->catalog));
+    write_u32(&s, ds_rh_map_size(&db->catalog));
     cursor = 0;
-    while (s.status == DB_OK && ds_swiss_map_next(&db->catalog, &cursor, &key, &value)) {
+    while (s.status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
         db_table_t *table;
         table = *(db_table_t **)value;
-        write_table(&s, table, ds_vec_size(&table->rows), 1);
+        write_table(&s, table, ds_vec_size(&table->rows), 1, NULL);
     }
     if (s.status == DB_OK) finish_page(&s, 1);
     if (s.status == DB_OK) {
@@ -635,18 +636,28 @@ static void write_changes(snapshot_stream_t *s)
         table = entry->table;
         if (entry->kind == ST_CREATE) {
             write_byte(s, 1);
-            write_table(s, table, entry->count, entry->full_table_image);
+            write_table(s, table, entry->count, entry->full_table_image,
+                        entry->full_table_image ? NULL : entry);
         } else if (entry->kind == ST_INSERT) {
             write_byte(s, 2);
-            write_name(s, table->name);
+            write_name(s, entry->name);
             write_u32(s, entry->first);
             write_u32(s, entry->count);
             for (j = 0; j < entry->count && s->status == DB_OK; j++)
                 write_row(s, table, *(db_value_t **)ds_vec_at(&entry->items, j));
+        } else if (entry->kind == ST_TRUNCATE) {
+            write_byte(s, 8);
+            write_name(s, entry->name);
+            write_byte(s, entry->restart_identity);
+        } else if (db_schema_edit(entry->kind)) {
+            write_byte(s, entry->kind == ST_DROP ? 5 : entry->kind == ST_RENAME_TABLE ? 6 : 7);
+            write_name(s, entry->name);
+            if (entry->kind == ST_RENAME_COLUMN) write_name(s, entry->old_name);
+            if (entry->kind != ST_DROP) write_name(s, entry->new_name);
         } else {
             db_edit_t *edit;
             write_byte(s, entry->kind == ST_UPDATE ? 3 : 4);
-            write_name(s, table->name);
+            write_name(s, entry->name);
             write_u32(s, entry->count);
             for (j = 0; j < entry->count && s->status == DB_OK; j++) {
                 edit = (db_edit_t *)ds_vec_at(&entry->items, j);
@@ -672,11 +683,11 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact)
     if (s.write_buffer == NULL) return db_alloc_error(db);
     if (compact) {
         cursor = 0;
-        if (ds_swiss_map_size(&db->catalog)) write_u32(&s, ds_swiss_map_size(&db->catalog));
-        while (s.status == DB_OK && ds_swiss_map_next(&db->catalog, &cursor, &key, &value)) {
+        if (ds_rh_map_size(&db->catalog)) write_u32(&s, ds_rh_map_size(&db->catalog));
+        while (s.status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
             table = *(db_table_t **)value;
             write_byte(&s, 1);
-            write_table(&s, table, ds_vec_size(&table->rows), 1);
+            write_table(&s, table, ds_vec_size(&table->rows), 1, NULL);
         }
     } else write_changes(&s);
     if (s.status == DB_OK) finish_page(&s, 1);
@@ -708,7 +719,7 @@ static void read_insert(snapshot_stream_t *s)
     first = read_u32(s); count = read_u32(s);
     if (s->status != DB_OK) return;
     key = name;
-    found = (db_table_t **)ds_swiss_map_get(&s->db->catalog, &key);
+    found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
     if (found == NULL || first != ds_vec_size(&(*found)->rows) || !count) {
         corrupt(s); return;
     }
@@ -731,7 +742,7 @@ static void read_edits(snapshot_stream_t *s, db_kind_t kind)
     read_name(s, name); count = read_u32(s);
     if (s->status != DB_OK) return;
     key = name;
-    found = (db_table_t **)ds_swiss_map_get(&s->db->catalog, &key);
+    found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
     if (!count || found == NULL || count > ds_vec_size(&(*found)->rows)) { corrupt(s); return; }
     change.kind = kind; change.table = *found;
     ds_vec_init(&change.items, sizeof(edit), &s->db->context);
@@ -756,6 +767,42 @@ static void read_edits(snapshot_stream_t *s, db_kind_t kind)
         s->status = db_fail(s->db, DB_CORRUPT, 0, "invalid primary key in stored update");
 }
 
+static void read_schema_edit(snapshot_stream_t *s, int tag)
+{
+    char name[64], old_column[64], replacement[64];
+    db_change_t change;
+    memset(&change, 0, sizeof(change));
+    change.kind = tag == 5 ? ST_DROP : tag == 6 ? ST_RENAME_TABLE : ST_RENAME_COLUMN;
+    read_name(s, name);
+    if (tag == 7) read_name(s, old_column);
+    if (tag != 5) read_name(s, replacement);
+    if (s->status != DB_OK) return;
+    s->status = db_edit_schema(s->db, &change, name, tag == 7 ? old_column : NULL,
+                               tag == 5 ? NULL : replacement);
+    if (s->status == DB_OK) db_release_change(s->db, &change, 1);
+    else if (s->status == DB_NOT_FOUND || s->status == DB_CONSTRAINT)
+        s->status = db_fail(s->db, DB_CORRUPT, 0, "invalid stored schema change");
+}
+
+static void read_truncate(snapshot_stream_t *s)
+{
+    char name[64];
+    const char *key;
+    db_table_t **found;
+    db_change_t change;
+    read_name(s, name);
+    memset(&change, 0, sizeof(change));
+    change.kind = ST_TRUNCATE;
+    change.restart_identity = read_byte(s);
+    if (s->status != DB_OK) return;
+    key = name;
+    found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+    if (!found || change.restart_identity > 1) { corrupt(s); return; }
+    change.table = *found;
+    s->status = db_truncate_table(s->db, &change);
+    if (s->status == DB_OK) db_release_change(s->db, &change, 1);
+}
+
 db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal)
 {
     snapshot_stream_t s;
@@ -773,6 +820,8 @@ db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal)
             if (tag == 1) read_table(&s, NULL);
             else if (tag == 2) read_insert(&s);
             else if (tag == 3 || tag == 4) read_edits(&s, tag == 3 ? ST_UPDATE : ST_DELETE);
+            else if (tag >= 5 && tag <= 7) read_schema_edit(&s, tag);
+            else if (tag == 8) read_truncate(&s);
             else corrupt(&s);
             records--;
         }

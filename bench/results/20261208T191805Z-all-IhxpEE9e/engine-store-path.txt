@@ -1,0 +1,1 @@
+/nix/store/k6s496ahnadjpm7g7qj9g8gpy2dcdxi5-dsadb-0.19.1/lib/libdsadb.so

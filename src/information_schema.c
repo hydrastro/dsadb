@@ -1,0 +1,222 @@
+#include "internal.h"
+#include <stdio.h>
+
+/* A private table per bound source lets ordinary joins and sorters borrow
+ * cells under their existing cursor lifetime rules. Refresh it on execute. */
+typedef struct info_field {
+    const char *name;
+    db_type_t type;
+} info_field_t;
+
+static const info_field_t tables[] = {
+    {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT}, {"table_name", DB_TEXT},
+    {"table_type", DB_TEXT}
+};
+static const info_field_t columns[] = {
+    {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT}, {"table_name", DB_TEXT},
+    {"column_name", DB_TEXT}, {"ordinal_position", DB_INTEGER}, {"column_default", DB_TEXT},
+    {"is_nullable", DB_TEXT}, {"data_type", DB_TEXT}, {"character_maximum_length", DB_INTEGER},
+    {"numeric_precision", DB_INTEGER}, {"numeric_precision_radix", DB_INTEGER},
+    {"numeric_scale", DB_INTEGER}, {"datetime_precision", DB_INTEGER}
+};
+static const info_field_t constraints[] = {
+    {"constraint_catalog", DB_TEXT}, {"constraint_schema", DB_TEXT}, {"constraint_name", DB_TEXT},
+    {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT}, {"table_name", DB_TEXT},
+    {"constraint_type", DB_TEXT}
+};
+static const info_field_t keys[] = {
+    {"constraint_catalog", DB_TEXT}, {"constraint_schema", DB_TEXT}, {"constraint_name", DB_TEXT},
+    {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT}, {"table_name", DB_TEXT},
+    {"column_name", DB_TEXT}, {"ordinal_position", DB_INTEGER}
+};
+
+db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_table_t **out)
+{
+    db_column_t defs[DB_MAX_COLUMNS];
+    const info_field_t *fields;
+    size_t i, n;
+    db_status_t status;
+    switch (info) {
+    case INFO_TABLES: fields = tables; n = sizeof(tables)/sizeof(*tables); break;
+    case INFO_COLUMNS: fields = columns; n = sizeof(columns)/sizeof(*columns); break;
+    case INFO_CONSTRAINTS: fields = constraints; n = sizeof(constraints)/sizeof(*constraints); break;
+    case INFO_KEYS: fields = keys; n = sizeof(keys)/sizeof(*keys); break;
+    default: return db_fail(db, DB_ERROR, 0, "invalid catalog view");
+    }
+    memset(defs, 0, sizeof(defs));
+    for (i = 0; i < n; i++) {
+        defs[i].name = (char *)fields[i].name;
+        defs[i].type = fields[i].type;
+    }
+    status = db_make_table(db, name, defs, n, out);
+    if (status == DB_OK) (*out)->info = info;
+    return status;
+}
+
+static db_value_t text_value(const char *text)
+{
+    db_value_t v;
+    db_value_clear(&v);
+    v.type = DB_TEXT;
+    v.u.basic.text.data = text;
+    v.u.basic.text.size = strlen(text);
+    return v;
+}
+
+static db_value_t integer_value(long n)
+{
+    db_value_t v;
+    db_value_clear(&v);
+    v.type = DB_INTEGER;
+    v.u.basic.integer = n;
+    return v;
+}
+
+static db_status_t append(db_t *db, db_table_t *view, const db_value_t *values)
+{
+    db_row_slot_t slot;
+    size_t i, width;
+    db_status_t status;
+    width = ds_vec_size(&view->columns);
+    slot.id = 0;
+    slot.row = (db_value_t *)db_calloc(db, width, sizeof(*slot.row));
+    if (!slot.row) return db_alloc_error(db);
+    for (i = 0; i < width; i++) {
+        status = db_copy_cell(db, (db_column_t *)ds_vec_at(&view->columns, i), &values[i], slot.row+i);
+        if (status != DB_OK) { db_row_destroy(db, slot.row, width); return status; }
+    }
+    if (ds_vec_push(&view->rows, &slot) == DS_OK) return DB_OK;
+    db_row_destroy(db, slot.row, width);
+    return db_alloc_error(db);
+}
+
+static const char *data_type(const db_column_t *col)
+{
+    switch (col->type) {
+    case DB_INTEGER: return col->smallint ? "smallint" : "integer";
+    case DB_BOOLEAN: return "boolean";
+    case DB_TEXT: return col->fixed_char ? "character" : col->char_limit ? "character varying" : "text";
+    case DB_DECIMAL: return "decimal";
+    case DB_BIGINT: return "bigint";
+    case DB_DATE: return "date";
+    case DB_TIME: return "time without time zone";
+    case DB_TIMESTAMP: return "timestamp without time zone";
+    default: return "unknown";
+    }
+}
+
+/* Format defaults as SQL expressions. A quoted TEXT default can contain NUL. */
+static db_status_t default_value(db_t *db, const db_column_t *col, db_value_t *out,
+                                 char *buffer, char **owned)
+{
+    const db_value_t *value;
+    const db_text_t *text;
+    const char *prefix;
+    char *next;
+    size_t i, bytes;
+    if (!col->has_default) return DB_OK;
+    if (col->clock_default) {
+        *out = text_value(col->type == DB_DATE ? "CURRENT_DATE" :
+                          col->type == DB_TIME ? "CURRENT_TIME" : "CURRENT_TIMESTAMP");
+        return DB_OK;
+    }
+    value = &col->default_value;
+    if (value->type == DB_TEXT) {
+        text = &value->u.basic.text;
+        if (text->size > (DB_NONE - 3)/2)
+            return db_fail(db, DB_LIMIT, 0, "default expression too long");
+        bytes = text->size + 3;
+        for (i = 0; i < text->size; i++) if (text->data[i] == 39) bytes++;
+        *owned = (char *)db_alloc(db, bytes);
+        if (!*owned) return db_alloc_error(db);
+        next = *owned;
+        *next++ = 39;
+        for (i = 0; i < text->size; i++) {
+            *next++ = text->data[i];
+            if (text->data[i] == 39) *next++ = 39;
+        }
+        *next++ = 39;
+        *next = 0;
+        out->type = DB_TEXT;
+        out->u.basic.text.data = *owned;
+        out->u.basic.text.size = bytes - 1;
+    } else if (value->type == DB_NULL) *out = text_value("NULL");
+    else if (value->type == DB_BOOLEAN) *out = text_value(value->u.basic.integer ? "TRUE" : "FALSE");
+    else {
+        if (db_is_temporal(value->type)) {
+            prefix = value->type == DB_DATE ? "DATE '" : value->type == DB_TIME ? "TIME '" : "TIMESTAMP '";
+            strcpy(buffer, prefix);
+            db_format_temporal(value, buffer + strlen(prefix));
+            strcat(buffer, "'");
+        } else if (value->type == DB_INTEGER) sprintf(buffer, "%ld", value->u.basic.integer);
+        else db_format_number(value, buffer);
+        *out = text_value(buffer);
+    }
+    return DB_OK;
+}
+
+static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *values,
+                                   const db_column_t *col, size_t index)
+{
+    char buf[64], *owned;
+    db_status_t status;
+    owned = NULL;
+    memset(values+3, 0, 10*sizeof(*values));
+    values[3] = text_value(col->name);
+    values[4] = integer_value((long)index+1);
+    values[6] = text_value(col->not_null ? "NO" : "YES");
+    values[7] = text_value(data_type(col));
+    if (col->char_limit > 0) values[8] = integer_value(col->char_limit);
+    if (db_is_numeric(col->type)) {
+        values[9] = integer_value(col->type == DB_DECIMAL ? col->precision :
+                                  col->type == DB_BIGINT ? 64 : col->smallint ? 16 : 32);
+        values[10] = integer_value(col->type == DB_DECIMAL ? 10 : 2);
+        values[11] = integer_value(col->scale);
+    }
+    if (db_is_temporal(col->type)) values[12] = integer_value(col->precision);
+    status = default_value(db, col, &values[5], buf, &owned);
+    if (status == DB_OK) status = append(db, view, values);
+    db_free(db, owned);
+    return status;
+}
+
+db_status_t db_info_refresh(db_t *db, db_table_t *view)
+{
+    db_value_t v[13];
+    db_table_t *table;
+    const void *key;
+    void *entry;
+    char pk[70];
+    db_status_t status;
+    size_t i, cursor;
+    for (i = 0; i < ds_vec_size(&view->rows); i++)
+        db_row_destroy(db, db_slot(view, i)->row, ds_vec_size(&view->columns));
+    ds_vec_clear(&view->rows);
+    cursor = 0;
+    v[0] = text_value("dsadb");
+    v[1] = text_value("public");
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        table = *(db_table_t **)entry;
+        v[2] = text_value(table->name);
+        if (view->info == INFO_TABLES) {
+            v[3] = text_value("BASE TABLE");
+            status = append(db, view, v);
+        } else if (view->info == INFO_COLUMNS) {
+            status = DB_OK;
+            for (i = 0; status == DB_OK && i < ds_vec_size(&table->columns); i++)
+                status = describe_column(db, view, v, (db_column_t *)ds_vec_at(&table->columns,i), i);
+        } else {
+            db_column_t *col;
+            if (table->primary == DB_NONE) continue;
+            col = (db_column_t *)ds_vec_at(&table->columns, table->primary);
+            v[3] = v[0]; v[4] = v[1]; v[5] = v[2];
+            strcpy(pk, "pk_"); strcat(pk, table->name);
+            v[2] = text_value(pk);
+            v[6] = text_value(view->info == INFO_KEYS ? col->name : "PRIMARY KEY");
+            v[7] = integer_value(1);
+            status = append(db, view, v);
+        }
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
