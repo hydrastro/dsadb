@@ -163,7 +163,7 @@ def load(execute, engine, ids_by_payload, kinds):
         for key in range(first, min(first + 1000, len(payload_by_id))):
             execute("INSERT INTO dsadb_bench_items VALUES (?, ?)", (key, payload_by_id[key]))
         execute("COMMIT")
-    if "pk_join" in kinds:
+    if "pk_join" in kinds or "filtered_join" in kinds:
         execute(f"CREATE {temporary}TABLE dsadb_bench_group "
                 f"(k INTEGER PRIMARY KEY, weight INTEGER NOT NULL){storage}")
         execute("BEGIN")
@@ -182,6 +182,8 @@ WORKLOADS = {
     "point_miss": "SELECT payload FROM dsadb_bench_items WHERE id = ?",
     "pk_join": ("SELECT d.weight FROM dsadb_bench_items i JOIN dsadb_bench_group d "
                 "ON d.k=i.payload WHERE i.id=?"),
+    "filtered_join": ("SELECT COUNT(*) FROM dsadb_bench_items i CROSS JOIN dsadb_bench_group d "
+                      "WHERE i.payload BETWEEN ? AND ? AND d.k <= ?"),
     "range_count": "SELECT COUNT(*) FROM dsadb_bench_items WHERE id BETWEEN ? AND ?",
     "scan": "SELECT SUM(payload) FROM dsadb_bench_items",
     "topn": "SELECT id FROM dsadb_bench_items ORDER BY payload LIMIT ? OFFSET ?",
@@ -198,6 +200,11 @@ def workload(kind, ids_by_payload, payload_by_id, rng):
     if kind == "pk_join":
         group = rng.randint(1, min(97, rows))
         return (ids_by_payload[group - 1],), [(group * 11,)]
+    if kind == "filtered_join":
+        first = rng.randint(1, rows)
+        last = min(first + 3, rows)
+        groups = rng.randint(1, min(97, rows))
+        return (first, last, groups), [((last - first + 1) * groups,)]
     if kind == "range_count":
         start = rng.randrange(rows)
         end = min(start + 63, rows - 1)

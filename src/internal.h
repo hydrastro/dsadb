@@ -156,6 +156,11 @@ typedef struct db_program {
     db_operand_links_t *links;
 } db_program_t;
 
+typedef struct db_stage_filter {
+    db_program_t *program;
+    struct db_stage_filter *next;
+} db_stage_filter_t;
+
 typedef struct db_group_key {
     db_expr_t *expr;
     db_program_t *program;
@@ -220,6 +225,7 @@ typedef struct db_join {
     db_table_t *paged_rows;        /* Private projected right input for this execution. */
     unsigned char page_columns[DB_MAX_COLUMNS];
     db_expr_t *on;
+    db_stage_filter_t *output_filters;
     db_program_t *predicate;
     unsigned long current_id;
     size_t start, width;           /* Column range in the joined row. */
@@ -369,6 +375,8 @@ struct db_stmt {
     ds_vec_t joins;                /* Left-deep FROM list of db_join_t. */
     db_expr_t *having;
     db_program_t *having_predicate;
+    db_stage_filter_t *left_filters;
+    unsigned long filtered_prefixes;
     unsigned long left_id;
     int lookup_row_id, id_order; /* -1 descending, +1 ascending, 0 unspecified. */
     size_t left_width, input_width, join_depth;

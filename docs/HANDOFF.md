@@ -1,3 +1,13 @@
+# Continuing from 0.34.0
+
+A three-table cross join with 1,000 left rows and two 50-row inputs returned
+80 on both 0.33.1 and 0.34.0. Across the two join stages, candidate visits
+fell from 2,550,000 to 2,500. See test_join_input_filters in tests/test_db.c.
+
+The C API suite passed 196,555 checks, both paged SQL readers passed with a
+128 KiB budget, and DSADB and SQLite agreed on the filtered_join workload.
+The four-engine Nix run and archive verification were skipped for this handoff.
+
 # Continuing from 0.28.0
 
 The C API suite passed 196,292 checks. The paged SQL suite passed for both

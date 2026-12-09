@@ -1,9 +1,24 @@
-# DSA DB 0.33.1
+# DSA DB 0.34.0
 
 Run `nix run .#benchmark-parallel` for multi-process reads and see [the network benchmark guide](bench/network/README.md) for shared-table TCP tests.
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Join filtering and profiling
+
+Simple WHERE predicates can run as soon as the referenced inputs are
+available. EXPLAIN shows `FILTER LEFT INPUT` or `FILTER JOIN OUTPUT`.
+Terms referring to a LEFT join output run after ON matching and null
+extension. Queries containing RIGHT or FULL joins retain their final filter.
+
+`EXPLAIN ANALYZE` now appends four columns: `join_candidates` and
+`join_matches` sum the per-stage counters, `filtered_prefixes` counts rows
+rejected by staged WHERE filters, and `join_stream_scans` counts right-input
+streaming scans. The first seven profile columns retain their order.
+
+Run the selective-join benchmark with
+`nix run .#benchmark-quick -- --workload filtered_join`.
 
 ### Indexed tuple predicates
 
@@ -98,7 +113,7 @@ columns, applying the specified direction and NULL placement to each key.
 nix run .#benchmark-quick
 ```
 
-This runs six verified SQL read workloads on DSADB, SQLite, PostgreSQL and
+This runs seven verified SQL read workloads on DSADB, SQLite, PostgreSQL and
 MariaDB. The flake starts private servers, supplies their connection settings
 and prints the path to an HTML report with charts and CSV summaries. Run
 `nix run .#bench` for the native and four-engine read suites, or

@@ -18,6 +18,7 @@ sum of measured query latencies.
 | `point` | Select one value by uniformly sampled primary key |
 | `point_miss` | Look up a primary key outside the stored range |
 | `pk_join` | Look up one item and join its payload to a small keyed table |
+| `filtered_join` | Select up to four items by payload, join to qualifying groups, and verify the resulting count |
 | `range_count` | Count up to 64 consecutive primary keys |
 | `scan` | Sum one column across every row |
 | `topn` | Sort by an unindexed value and return a small parameterized page |

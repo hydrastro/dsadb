@@ -609,6 +609,81 @@ static db_status_t bind_predicate(db_stmt_t *s, db_expr_t *expr, db_program_t **
     return DB_OK;
 }
 
+/* Stage zero is the left input. A later stage owns every slot up to the
+ * next input, including widened or coalesced USING result slots. */
+static size_t filter_stage(db_stmt_t *s, const db_expr_t *expr)
+{
+    size_t i, child, stage;
+    db_op_t op;
+    const db_expr_t *arg;
+    op = expr->op;
+    if (op == OP_LITERAL || op == OP_PARAM) return 0;
+    if (op == OP_ROW_ID) return expr->index;
+    if (op == OP_COLUMN) {
+        i = ds_vec_size(&s->joins);
+        while (i && expr->index < ((db_join_t *)ds_vec_at(&s->joins, i-1))->start) i--;
+        return i;
+    }
+    if (!(op >= OP_NOT && op <= OP_IS_NOT_UNKNOWN) &&
+        !(op >= OP_EQ && op <= OP_OR) &&
+        !(op >= OP_ROW_COMPARE && op <= OP_BETWEEN_SYMMETRIC)) return DB_NONE;
+    stage = expr->right ? filter_stage(s, expr->right) : 0;
+    for (arg = expr->left; arg && stage != DB_NONE; arg = arg->next) {
+        child = filter_stage(s, arg);
+        if (child > stage) stage = child;
+    }
+    return stage;
+}
+
+static int has_early_filter(db_stmt_t *s, const db_expr_t *expr)
+{
+    if (expr->op == OP_AND)
+        return has_early_filter(s, expr->left) || has_early_filter(s, expr->right);
+    return filter_stage(s, expr) < ds_vec_size(&s->joins);
+}
+
+static db_status_t assign_filter(db_stmt_t *s, db_expr_t *expr)
+{
+    size_t stage;
+    db_stage_filter_t *filter, **list;
+    db_status_t status;
+    stage = filter_stage(s, expr);
+    if (stage && expr->op == OP_AND) {
+        status = assign_filter(s, expr->left);
+        return status == DB_OK ? assign_filter(s, expr->right) : status;
+    }
+    filter = (db_stage_filter_t *)db_arena_alloc(s, sizeof(*filter));
+    if (!filter) return db_alloc_error(s->db);
+    if (expr == s->where) filter->program = s->predicate;
+    else {
+        status = bind_predicate(s, expr, &filter->program, 0, 0);
+        if (status != DB_OK) return status;
+    }
+    list = stage ? &((db_join_t *)ds_vec_at(&s->joins, stage-1))->output_filters : &s->left_filters;
+    filter->next = *list;
+    *list = filter;
+    return DB_OK;
+}
+
+/* Place safe WHERE conjuncts after the earliest complete input prefix.
+ * OR and tuple comparisons move as units. Retain the original execution
+ * order for expressions that may throw, and for right-preserving joins. */
+static db_status_t plan_join_filters(db_stmt_t *s)
+{
+    size_t i;
+    db_join_t *join;
+    db_status_t status;
+    if (!s->where || !ds_vec_size(&s->joins) || s->preserves_right ||
+        filter_stage(s, s->where) == DB_NONE || !has_early_filter(s, s->where)) return DB_OK;
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        join = (db_join_t *)ds_vec_at(&s->joins, i);
+        if (join->on && filter_stage(s, join->on) == DB_NONE) return DB_OK;
+    }
+    status = assign_filter(s, s->where);
+    if (status == DB_OK) s->predicate = NULL;
+    return status;
+}
+
 /* Every conjunct must hold. A lookup can narrow candidates while the
  * complete predicate still checks residual conditions and LEFT JOIN matches. */
 db_status_t db_join_add_key(db_stmt_t *s, db_join_t *join, size_t left, size_t right,
@@ -1020,21 +1095,24 @@ static db_status_t describe_plan(db_stmt_t *s)
            s->keep ? " | TOP-N" :
            ds_vec_size(&s->order) && !s->sorted_distinct ?
            (adaptive_top_n ? " | SORT (ADAPTIVE TOP-N)" : " | SORT") : "";
-    n = strlen(access) + strlen(group) + strlen(distinct) + strlen(sort) + 1;
+    n = strlen(access) + (s->left_filters ? strlen(" | FILTER LEFT INPUT") : 0) + strlen(group) + strlen(distinct) + strlen(sort) + 1;
     page_build = " | MATERIALIZE PAGED INPUT OR STREAM";
     page_probe = " | PAGE PRIMARY KEY JOIN PROBE";
     for (i = 0; i < ds_vec_size(&s->joins); i++) {
         join = (db_join_t *)ds_vec_at(&s->joins, i);
         if (join->table->disk) n += strlen(join->page_probe ? page_probe : page_build);
         n += strlen(join_description(join));
+        if (join->output_filters) n += strlen(" | FILTER JOIN OUTPUT");
     }
     s->plan = (char *)db_arena_alloc(s, n);
     if (!s->plan) return db_alloc_error(s->db);
     strcpy(s->plan, access);
+    if (s->left_filters) strcat(s->plan, " | FILTER LEFT INPUT");
     for (i = 0; i < ds_vec_size(&s->joins); i++) {
         join = (db_join_t *)ds_vec_at(&s->joins, i);
         if (join->table->disk) strcat(s->plan, join->page_probe ? page_probe : page_build);
         strcat(s->plan, join_description(join));
+        if (join->output_filters) strcat(s->plan, " | FILTER JOIN OUTPUT");
     }
     strcat(s->plan, group);
     strcat(s->plan, distinct);
@@ -1153,7 +1231,7 @@ static db_status_t plan_membership(db_stmt_t *s, db_expr_t *expr)
     size_t n, pk;
     db_status_t status;
     if (!expr || s->lookup || s->probe_list || !s->table || s->info || s->series ||
-        ds_vec_size(&s->joins)) return DB_OK;
+        s->preserves_right) return DB_OK;
     if (expr->op == OP_AND) {
         status = plan_membership(s, expr->left);
         return status == DB_OK ? plan_membership(s, expr->right) : status;
@@ -1173,7 +1251,7 @@ static db_status_t plan_membership(db_stmt_t *s, db_expr_t *expr)
     s->probe_list = (db_expr_t **)db_arena_alloc(s, n*sizeof(db_expr_t *));
     if (!s->probe_slots || !s->probe_list) return db_alloc_error(s->db);
     s->probe_row_id = row_id;
-    s->probe_exact = !residual && expr == s->where && !s->table->disk;
+    s->probe_exact = !residual && expr == s->where && !s->table->disk && !ds_vec_size(&s->joins);
     s->probe_keys = 0;
     collect_probe_keys(expr, pk, row_id, s->probe_list, &s->probe_keys, &residual);
     return DB_OK;
@@ -1184,7 +1262,7 @@ static db_status_t plan_membership(db_stmt_t *s, db_expr_t *expr)
 static void plan_key_range(db_stmt_t *s)
 {
     if (!s->table || s->table->disk || s->lookup || s->probe_list ||
-        !s->page_key_lower || !s->page_key_upper || ds_vec_size(&s->joins)) return;
+        !s->page_key_lower || !s->page_key_upper || s->preserves_right) return;
     s->key_range = s->where;
 }
 
@@ -1388,7 +1466,12 @@ db_status_t db_compile(db_stmt_t *s)
     if (!s->limit_parameter && !s->offset_parameter) db_plan_select_window(s);
     /* Pruning a left row could make its matching right row appear unmatched,
      * which matters for null-safe WHERE conditions on the extended prefix. */
-    if (!s->preserves_right) plan_equality(s, NULL, s->where);
+    status = plan_join_filters(s);
+    if (status != DB_OK) return status;
+    if (!s->preserves_right) {
+        status = plan_equality(s, NULL, s->where);
+        if (status != DB_OK) return status;
+    }
     s->count_blocks = plan_block_counts(s);
     status=plan_membership(s, s->where);
     if (status!=DB_OK) return status;

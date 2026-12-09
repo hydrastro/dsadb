@@ -157,6 +157,15 @@ def main(folder):
             proc = run(*location, "--paged", *budget, "--join-stats", sql=join_sql)
             assert run(*location, sql=join_sql).stdout == proc.stdout, join_sql
             assert counter(proc, "stream_scans") > 0, proc.stderr
+        for predicate, expected_count, max_candidates in [
+            ("t.bucket=7 AND side.v<8", 315, 315),
+            ("t.id IN (2,2,257,4095,NULL)", 2, 2),
+            ("ROW_ID(t) IN (2,2,257,4095)", 2, 2),
+        ]:
+            sql = "SELECT COUNT(*) FROM t CROSS JOIN side WHERE " + predicate
+            proc = run(*location, "--paged", *budget, "--join-stats", sql=sql)
+            assert int(proc.stdout.splitlines()[-1]) == expected_count, (predicate, proc.stdout)
+            assert counter(proc, "candidates") <= max_candidates, proc.stderr
         for mode in ("RIGHT", "FULL"):
             sql = (f"SELECT g.value,t.id,ROW_ID(t) FROM generate_series(255,259) g {mode} "
                    "JOIN t ON g.value=t.id AND t.id<>258")

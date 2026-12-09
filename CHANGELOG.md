@@ -1,3 +1,15 @@
+# 0.34.0 — staged join filters and runtime counters
+
+- Move eligible WHERE conjuncts to the earliest completed join prefix,
+  including tuple tests, membership, NULL tests and boolean combinations.
+  Retain outer-join null extension. Keep right-preserving queries and
+  potentially throwing expressions on the original filter path.
+- Use primary-key or row-ID lists and short resident primary-key ranges on
+  the first join input. Recheck tuple and residual conditions on candidates.
+- Show filter placement in EXPLAIN and aggregate candidate, match, rejection
+  and streaming counts in EXPLAIN ANALYZE.
+- Add a selectively filtered cross join to the four-engine read benchmark.
+
 # 0.33.1 — process scaling and shared-table TCP benchmarks
 
 Eight verified read workloads and three transaction workloads, per-process connections, a start barrier, CSV/JSONL, Compose services and configurable local server readiness timeouts.

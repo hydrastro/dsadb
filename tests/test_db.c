@@ -1452,11 +1452,11 @@ static void test_spill_lifetimes(void)
     db_finalize(a);
     a = prepare(db, "SELECT COUNT(*) FROM t a LEFT JOIN t b ON a.s IS NOT DISTINCT FROM b.s AND b.id<3 "
                     "WHERE a.id>0 AND a.id=8");
-    CHECK(strstr(db_explain(a), "SEARCH USING INTEGER PRIMARY KEY | LEFT HASH JOIN") != NULL);
+    CHECK(strstr(db_explain(a), "SEARCH USING INTEGER PRIMARY KEY | FILTER LEFT INPUT | LEFT HASH JOIN") != NULL);
     CHECK(db_execute(a) == DB_OK && db_next(a, &first) == DB_ROW && first->columns[0].integers[0] == 1);
     db_finalize(a);
     a = prepare(db, "SELECT a.id FROM t a JOIN t b ON a.s=b.s AND b.id=a.id WHERE a.id=1 OR a.id=2");
-    CHECK(strstr(db_explain(a), "SCAN TABLE | INNER JOIN USING INTEGER PRIMARY KEY") != NULL);
+    CHECK(strstr(db_explain(a), "PRIMARY KEY MULTI-PROBE | FILTER LEFT INPUT | INNER JOIN USING INTEGER PRIMARY KEY") != NULL);
     db_finalize(a);
     CHECK(execute(db, "UPDATE t SET s=NULL WHERE id=1 AND id<0") == 0);
     CHECK(execute(db, "DELETE FROM t WHERE s IS NULL AND id=0") == 0);
@@ -2365,6 +2365,56 @@ static void test_indexed_point_reads(void)
     close_db(db);
 }
 
+static void test_join_input_filters(void)
+{
+    db_t *db;
+    db_stmt_t *s;
+    db_join_stats_t stats;
+    const db_batch_t *b;
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE a(id INT PRIMARY KEY,bucket INT)");
+    execute(db, "INSERT INTO a SELECT value,value%100 FROM generate_series(1,1000)");
+    execute(db, "CREATE TABLE b(id INT PRIMARY KEY)");
+    execute(db, "INSERT INTO b SELECT value FROM generate_series(1,50)");
+    s = prepare(db, "SELECT COUNT(*) FROM a CROSS JOIN b WHERE b.id<5 AND a.bucket=?");
+    CHECK(strstr(db_explain(s), "FILTER LEFT INPUT") != NULL);
+    CHECK(db_bind_integer(s, 1, 7) == DB_OK && db_execute(s) == DB_OK);
+    CHECK(db_next(s, &b) == DB_ROW && b->columns[0].integers[0] == 40);
+    CHECK(db_join_stats(s, 0, &stats) && stats.candidates == 500);
+    CHECK(db_next(s, &b) == DB_DONE);
+    CHECK(db_bind_null(s, 1) == DB_OK && db_execute(s) == DB_OK);
+    CHECK(db_next(s, &b) == DB_ROW && b->columns[0].integers[0] == 0);
+    CHECK(db_join_stats(s, 0, &stats) && stats.candidates == 0);
+    db_finalize(s);
+    s = prepare(db, "SELECT COUNT(*) FROM a LEFT JOIN b ON a.id=b.id "
+                    "WHERE a.id IN (1,1,1000,NULL)");
+    CHECK(strstr(db_explain(s), "PRIMARY KEY MULTI-PROBE") != NULL);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->columns[0].integers[0] == 2);
+    db_finalize(s);
+    s = prepare(db, "SELECT COUNT(b.id) FROM a LEFT JOIN b ON a.id=b.id "
+                    "WHERE a.id BETWEEN 49 AND 52");
+    CHECK(strstr(db_explain(s), "ADAPTIVE PRIMARY KEY RANGE") != NULL);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->columns[0].integers[0] == 2);
+    db_finalize(s);
+    scalar(db, "SELECT COUNT(*) FROM a CROSS JOIN b WHERE a.bucket=7 OR b.id=1", DB_INTEGER, 1490);
+    scalar(db, "SELECT COUNT(*) FROM a RIGHT JOIN b ON a.id=b.id WHERE a.id IS NULL", DB_INTEGER, 0);
+    scalar(db, "SELECT COUNT(*) FROM b FULL JOIN a USING(id) WHERE b.id IS NULL", DB_INTEGER, 950);
+    scalar(db, "SELECT COUNT(*) FROM a LEFT JOIN b USING(id) WHERE ROW_ID(a) IN (1,1,1000)", DB_INTEGER, 2);
+    s = prepare(db, "EXPLAIN ANALYZE SELECT COUNT(*) FROM a CROSS JOIN b CROSS JOIN b c "
+                    "WHERE a.bucket=7 AND b.id<5 AND c.id<=2");
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    CHECK(!strcmp(b->columns[7].texts[0].data, "2500"));
+    CHECK(!strcmp(b->columns[8].texts[0].data, "2500"));
+    CHECK(!strcmp(b->columns[9].texts[0].data, "3370"));
+    db_finalize(s);
+    scalar(db, "SELECT COUNT(*) FROM a LEFT JOIN b ON a.id=b.id CROSS JOIN b c "
+               "WHERE b.id IS NULL AND c.id=1", DB_INTEGER, 950);
+    scalar(db, "SELECT COUNT(*) FROM a SEMI JOIN b ON a.id=b.id WHERE a.id IN (1,1,1000)", DB_INTEGER, 1);
+    scalar(db, "SELECT COUNT(*) FROM a ANTI JOIN b ON a.id=b.id WHERE a.id IN (1,1,1000)", DB_INTEGER, 1);
+    scalar(db, "SELECT COUNT(*) FROM a CROSS JOIN b WHERE (a.id,b.id) IN ((1,2),(2,3))", DB_INTEGER, 2);
+    close_db(db);
+}
+
 static void test_adaptive_key_range(void)
 {
     db_t *db;
@@ -2431,7 +2481,7 @@ static void test_profile_and_interrupt(void)
     execute(db, "ROLLBACK");
     CHECK(db_integrity_check(db) == DB_OK);
     s = prepare(db, "EXPLAIN ANALYZE SELECT v FROM p WHERE k BETWEEN ? AND ?");
-    CHECK(db_column_count(s) == 7 && !strcmp(db_column_name(s, 1), "actual_rows"));
+    CHECK(db_column_count(s) == 11 && !strcmp(db_column_name(s, 1), "actual_rows"));
     CHECK(db_execute(s) == DB_STATE);
     CHECK(db_bind_integer(s, 1, -3) == DB_OK && db_bind_integer(s, 2, 4) == DB_OK);
     CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 1);
@@ -2533,6 +2583,7 @@ int main(void)
     test_indexed_tuple_predicates();
     test_ordered_values_and_tuples();
     test_existence_joins();
+    test_join_input_filters();
     test_profile_and_interrupt();
     test_adaptive_key_range();
     test_indexed_point_reads();

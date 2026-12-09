@@ -4,7 +4,8 @@
 #include <time.h>
 
 static const char *const profile_names[] = {
-    "plan", "actual_rows", "batches", "fetch_us", "page_reads", "decoded_rows", "range_count_rows"
+    "plan", "actual_rows", "batches", "fetch_us", "page_reads", "decoded_rows", "range_count_rows",
+    "join_candidates", "join_matches", "filtered_prefixes", "join_stream_scans"
 };
 #define PROFILE_COLUMNS (sizeof(profile_names)/sizeof(profile_names[0]))
 
@@ -465,7 +466,7 @@ static void restart_cursor(db_stmt_t *stmt)
     stmt->state = ST_READY;
     stmt->position = stmt->matched = stmt->emitted = stmt->changes = 0;
     stmt->point_row = DB_NONE; stmt->cancelled = 0;
-    stmt->covered_count = 0;
+    stmt->covered_count = stmt->filtered_prefixes = 0;
     if (stmt->point_columns) return;
     stmt->join_floor = stmt->drain_join = 0;
     stmt->join_depth = stmt->result_position = 0;
@@ -1142,7 +1143,7 @@ static void probe_key_range(db_stmt_t *s)
     /* Conjunctions may contain additional conditions beyond the chosen bounds. */
     exact = s->where->op == OP_BETWEEN || s->where->op == OP_BETWEEN_SYMMETRIC;
     s->range_active = 1;
-    s->probe_exact = exact;
+    s->probe_exact = exact && !ds_vec_size(&s->joins);
 }
 
 db_status_t db_execute(db_stmt_t *stmt)
@@ -1440,7 +1441,8 @@ db_status_t db_next(db_stmt_t *s, const db_batch_t **out)
     db_status_t status;
     db_page_scan_stats_t pages;
     size_t i;
-    unsigned long rows, batches;
+    unsigned long rows, batches, candidates, matches, scans;
+    db_join_t *join;
     double micros;
     if (!s || !out || !s->profile || s->state != ST_RUNNING)
         return fetch_batch(s, out);
@@ -1475,6 +1477,22 @@ db_status_t db_next(db_stmt_t *s, const db_batch_t **out)
     sprintf(p->numbers[4], "%lu", pages.page_reads);
     sprintf(p->numbers[5], "%lu", pages.base_rows);
     sprintf(p->numbers[6], "%lu", (unsigned long)s->covered_count);
+    candidates = matches = scans = 0;
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        join = (db_join_t *)ds_vec_at(&s->joins, i);
+        if (join->stats.candidates > ULONG_MAX - candidates || join->stats.matches > ULONG_MAX - matches ||
+            join->stream_scans > ULONG_MAX - scans) {
+            s->state = ST_FAILED;
+            return db_fail(s->db, DB_RANGE, 0, "profile join count overflow");
+        }
+        candidates += (unsigned long)join->stats.candidates;
+        matches += (unsigned long)join->stats.matches;
+        scans += (unsigned long)join->stream_scans;
+    }
+    sprintf(p->numbers[7], "%lu", candidates);
+    sprintf(p->numbers[8], "%lu", matches);
+    sprintf(p->numbers[9], "%lu", s->filtered_prefixes);
+    sprintf(p->numbers[10], "%lu", scans);
     p->valid = 1;
     for (i = 0; i < PROFILE_COLUMNS; i++) {
         p->texts[i].data = i ? p->numbers[i] : s->plan;

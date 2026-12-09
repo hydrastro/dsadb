@@ -12,6 +12,17 @@ static db_status_t predicate(db_stmt_t *s, db_program_t *p, const db_value_t *ro
     return value.type == DB_BOOLEAN && value.u.basic.integer ? DB_ROW : DB_DONE;
 }
 
+static db_status_t filter_prefix(db_stmt_t *s, db_stage_filter_t *filters, const db_value_t *row)
+{
+    db_status_t status;
+    for (; filters; filters = filters->next) {
+        status = predicate(s, filters->program, row);
+        if (status == DB_DONE && s->profile) s->filtered_prefixes++;
+        if (status != DB_ROW) return status;
+    }
+    return DB_ROW;
+}
+
 typedef struct db_join_hash {
     ds_swiss_map_t heads;          /* Key -> first one-based row slot. */
     size_t key_width;
@@ -326,7 +337,7 @@ static db_status_t next_candidate(db_stmt_t *s, db_join_t *join,
 
 /* Resume the deepest join after a yield. A LEFT input can produce exactly
  * one null-extended row after all its right candidates fail ON. WHERE is
- * evaluated separately, after the entire FROM tuple has been constructed. */
+ * evaluated after ON matching and null extension for each required prefix. */
 static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
 {
     db_join_t *join;
@@ -339,9 +350,14 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
         if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
         if (s->join_depth == s->join_floor) {
             status = left_next(s, &row);
-            if (status == DB_ROW)
+            if (status == DB_ROW) {
+                if (s->left_filters) {
+                    status = filter_prefix(s, s->left_filters, row);
+                    if (status == DB_DONE) continue;
+                    if (status != DB_ROW) return status;
+                }
                 memcpy(s->joined_row, row, s->left_width * sizeof(*row));
-            else {
+            } else {
                 if (status != DB_DONE || !s->preserves_right) return status;
                 status = unmatched_right(s);
                 if (status != DB_ROW) return status;
@@ -397,6 +413,11 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
             continue;
         }
         fill_merged_keys(join, s->joined_row);
+        if (join->output_filters) {
+            status = filter_prefix(s, join->output_filters, s->joined_row);
+            if (status == DB_DONE) continue;
+            if (status != DB_ROW) return status;
+        }
         if (s->join_depth == ds_vec_size(&s->joins)) {
             *out = s->joined_row;
             return DB_ROW;
