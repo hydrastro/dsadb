@@ -905,10 +905,16 @@ static db_status_t plan_point_projection(db_stmt_t *s)
     projections=(db_projection_t *)ds_vec_data(&s->projections);
     n=ds_vec_size(&s->projections);
     for (i=0;i<n;i++)
-        if (projections[i].expr->op != OP_COLUMN) return DB_OK;
+        if (projections[i].expr->op != OP_COLUMN && projections[i].expr->op != OP_ROW_ID) return DB_OK;
     s->point_columns=(size_t *)db_arena_alloc(s,n*sizeof(size_t));
     if (!s->point_columns) return db_alloc_error(s->db);
-    for (i=0;i<n;i++) s->point_columns[i]=projections[i].expr->index;
+    for (i=0;i<n;i++)
+        s->point_columns[i] = projections[i].expr->op == OP_ROW_ID ? DB_NONE : projections[i].expr->index;
+    if (n == 1 && s->point_columns[0] != DB_NONE && s->lookup->op == OP_PARAM && db_parameter_count(s) == 1) {
+        db_column_t *col;
+        col = (db_column_t *)ds_vec_at(&s->table->columns, s->point_columns[0]);
+        s->integer_point_api = col->type == DB_INTEGER;
+    }
     return DB_OK;
 }
 

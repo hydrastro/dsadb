@@ -1,3 +1,16 @@
+# 0.26.0 — prepared scalar and bulk point reads
+
+- Add db_lookup_integers for resident primary-key or ROW_ID probes. Preserve
+  input order and repeated keys, report missing rows separately from NULLs,
+  and retain the final binding for regular SQL execution.
+- Read single INTEGER results directly from stored rows in db_lookup_integer.
+  Reuse fixed projection buffers and shorten restart and cleanup for repeated
+  regular point cursors. Include ROW_ID() in direct point projections.
+- Compute integer ROW_ID positions directly when the row directory is dense.
+  Sparse IDs continue using exact numeric comparisons and binary search.
+- Extend the native Nix benchmark with separate DSADB cursor, scalar and
+  bulk hit/miss series and a throughput SVG alongside the block JSONL files.
+
 # 0.25.0 — primary-key pruning and reverse paged reads
 
 - Build primary-key zone maps during the existing paged open. Prune blocks

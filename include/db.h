@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.25.0"
+#define DB_VERSION "0.26.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -212,6 +212,18 @@ db_status_t db_next(db_stmt_t *stmt, const db_batch_t **out);
  * DB_ROW includes nullable hits (*valid == 0). DB_DONE means no result.
  * Successful calls leave the cursor exhausted and release its read guard. */
 db_status_t db_lookup_integer(db_stmt_t *stmt, long key, long *value, int *valid);
+/* Read an array of INTEGER keys through the same prepared query. Results
+ * follow input order, including duplicates. A miss has found=valid=0;
+ * a SQL NULL has found=1, valid=0. value is zero whenever valid is zero.
+ * For count>0, supply non-overlapping arrays of at least count entries.
+ * On DB_OK the last key remains bound and the cursor is exhausted.
+ * A zero-length request leaves bindings and cursor unchanged. */
+typedef struct db_integer_hit {
+    long value;
+    int found, valid;
+} db_integer_hit_t;
+db_status_t db_lookup_integers(db_stmt_t *stmt, const long *keys, size_t count,
+                               db_integer_hit_t *out);
 size_t db_changes(const db_stmt_t *stmt);
 /* reset also releases a read cursor and clears cancellation, keeping binds. */
 void db_reset(db_stmt_t *stmt);

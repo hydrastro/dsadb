@@ -379,6 +379,11 @@ db_status_t db_clear_bindings(db_stmt_t *stmt)
 static void release_guard(db_stmt_t *stmt)
 {
     size_t i;
+    if (stmt->read_guard && stmt->point_columns) {
+        stmt->db->readers--;
+        stmt->read_guard = 0;
+        return;
+    }
     if (stmt->read_guard) {
         if (stmt->tie_row) {
             for (i = 0; i < stmt->result_width; i++) db_value_release(stmt->db, &stmt->tie_row[i]);
@@ -422,6 +427,7 @@ static void restart_cursor(db_stmt_t *stmt)
     stmt->state = ST_READY;
     stmt->position = stmt->matched = stmt->emitted = stmt->changes = 0;
     stmt->point_row = DB_NONE; stmt->cancelled = 0;
+    if (stmt->point_columns) return;
     stmt->join_floor = stmt->drain_join = 0;
     stmt->join_depth = stmt->result_position = 0;
     stmt->materialized = stmt->ties_done = 0;
@@ -922,6 +928,13 @@ static size_t row_id_boundary(db_table_t *table, const db_value_t *bound, int af
     db_value_t id;
     low = 0;
     high = ds_vec_size(&table->rows);
+    if (bound->type == DB_INTEGER && table->last_id == high) {
+        long number;
+        number = bound->u.basic.integer;
+        if (number <= 0) return 0;
+        if ((unsigned long)number > high) return high;
+        return (size_t)number - (after_equal ? 0 : 1);
+    }
     while (low < high) {
         mid = low + (high-low)/2;
         id = db_row_id_value(db_slot(table, mid)->id);
@@ -938,10 +951,27 @@ static size_t exact_row_slot(db_table_t *table, const db_value_t *bound)
     size_t pos;
     db_value_t id;
     if (bound->type == DB_NULL) return DB_NONE;
+    if (bound->type == DB_INTEGER && table->last_id == ds_vec_size(&table->rows)) {
+        long number;
+        number = bound->u.basic.integer;
+        if (number <= 0 || (unsigned long)number > table->last_id) return DB_NONE;
+        pos = (size_t)number - 1;
+        return db_slot(table, pos)->row ? pos : DB_NONE;
+    }
     pos = row_id_boundary(table, bound, 0);
     if (pos == ds_vec_size(&table->rows) || !db_slot(table, pos)->row) return DB_NONE;
     id = db_row_id_value(db_slot(table, pos)->id);
     return db_compare_values(&id, bound) == 0 ? pos : DB_NONE;
+}
+
+static size_t resident_point_slot(db_stmt_t *s, const db_value_t *value)
+{
+    db_key_t key;
+    size_t *slot;
+    if (s->lookup_row_id) return exact_row_slot(s->table, value);
+    if (!db_primary_key(value, &key)) return DB_NONE;
+    slot = (size_t *)ds_rh_map_get(&s->table->index, &key);
+    return slot ? *slot : DB_NONE;
 }
 
 static void probe_membership(db_stmt_t *s)
@@ -987,6 +1017,21 @@ static void probe_membership(db_stmt_t *s)
 
 db_status_t db_execute(db_stmt_t *stmt)
 {
+    if (stmt && stmt->point_columns && stmt->binding_types_valid && stmt->vectors &&
+        !stmt->limit_parameter && !stmt->offset_parameter) {
+        db_value_t key;
+        restart_cursor(stmt);
+        db_clear_error(stmt->db);
+        if (db_check_usable(stmt->db) != DB_OK) return stmt->db->error.code;
+        if (stmt->table->detached)
+            return db_fail(stmt->db, DB_STATE, 0, "table is no longer in the catalog; prepare again");
+        key = bound_value(stmt, stmt->lookup);
+        stmt->point_row = resident_point_slot(stmt, &key);
+        stmt->db->readers++;
+        stmt->read_guard = 1;
+        stmt->state = ST_RUNNING;
+        return DB_OK;
+    }
     return execute_at(stmt,NULL);
 }
 
@@ -1020,8 +1065,6 @@ static db_status_t start_series(db_stmt_t *s)
 static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
 {
     size_t i;
-    size_t *position;
-    db_key_t key;
     db_program_t *program;
     db_value_t value;
     const db_expr_t *lower, *upper;
@@ -1117,12 +1160,7 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         db_disk_key_window(stmt);
     } else if (stmt->lookup != NULL && !stmt->explain_only) {
         value = bound_value(stmt, stmt->lookup);
-        if (stmt->lookup_row_id) {
-            stmt->point_row = exact_row_slot(stmt->table, &value);
-        } else if (db_primary_key(&value, &key)) {
-            position = (size_t *)ds_rh_map_get(&stmt->table->index, &key);
-            if (position != NULL) stmt->point_row = *position;
-        }
+        stmt->point_row = resident_point_slot(stmt, &value);
     } else if (!stmt->lookup && (stmt->lower_id || stmt->upper_id) && !stmt->explain_only) {
         stmt->scan_first = 0;
         stmt->scan_end = ds_vec_size(&stmt->table->rows);
@@ -1150,7 +1188,7 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     if (stmt->kind >= ST_BEGIN) status = db_control(stmt);
     else if (stmt->kind != ST_SELECT) status = execute_write(stmt);
     else {
-        status = batch_create(stmt);
+        status = stmt->point_columns && stmt->vectors ? DB_OK : batch_create(stmt);
         if (status != DB_OK) goto failed;
         stmt->db->readers++; stmt->read_guard = 1;
         stmt->state = ST_RUNNING;
@@ -1195,8 +1233,13 @@ static db_status_t fetch_point(db_stmt_t *s)
     size_t i;
     if (s->position || s->point_row==DB_NONE || s->offset || !s->limit) return DB_DONE;
     row=db_slot(s->table,s->point_row)->row;
-    for (i=0;i<s->batch.column_count;i++)
-        db_store_vector_value(&s->vectors[i],0,&row[s->point_columns[i]]);
+    for (i=0;i<s->batch.column_count;i++) {
+        if (s->point_columns[i] == DB_NONE) {
+            db_value_t id;
+            id = db_row_id_value(db_slot(s->table, s->point_row)->id);
+            db_store_vector_value(&s->vectors[i], 0, &id);
+        } else db_store_vector_value(&s->vectors[i], 0, &row[s->point_columns[i]]);
+    }
     s->position=1;
     s->batch.row_count=1;
     return DB_ROW;
@@ -1241,29 +1284,66 @@ failed:
     return status;
 }
 
+db_status_t db_lookup_integers(db_stmt_t *s, const long *keys, size_t count,
+                               db_integer_hit_t *out)
+{
+    size_t i, slot;
+    db_value_t key;
+    const db_value_t *cell;
+    db_status_t status;
+    if (!s || (count && (!keys || !out))) return DB_ERROR;
+    db_clear_error(s->db);
+    if (!s->integer_point_api)
+        return db_fail(s->db, DB_TYPE, 0, "expected a parameterized single-column INTEGER key lookup");
+    if (count == 0) return DB_OK;
+    if (s->state == ST_RUNNING)
+        return db_fail(s->db, DB_BUSY, 0, "reset the cursor before binding");
+    status = db_check_usable(s->db);
+    if (status != DB_OK) return status;
+    if (s->table->detached)
+        return db_fail(s->db, DB_STATE, 0, "table is no longer in the catalog; prepare again");
+    for (i = 0; i < count; i++) {
+        if (keys[i] < DB_INTEGER_MIN || keys[i] > DB_INTEGER_MAX)
+            return db_fail(s->db, DB_RANGE, 0, "INTEGER binding out of range");
+        if ((s->limit_parameter || s->offset_parameter) &&
+            (keys[i] < 0 || (unsigned long)keys[i] > DB_NONE))
+            return db_fail(s->db, DB_RANGE, 0, "row count outside supported range");
+    }
+    status = db_bind_integer(s, 1, keys[count-1]);
+    if (status != DB_OK) return status;
+    db_value_clear(&key);
+    key.type = DB_INTEGER;
+    for (i = 0; i < count; i++) {
+        out[i].found = out[i].valid = 0;
+        out[i].value = 0;
+        if ((s->offset_parameter ? (size_t)keys[i] : s->offset) ||
+            !(s->limit_parameter ? (size_t)keys[i] : s->limit)) continue;
+        key.u.basic.integer = keys[i];
+        slot = resident_point_slot(s, &key);
+        if (slot == DB_NONE) continue;
+        cell = db_slot(s->table, slot)->row + s->point_columns[0];
+        out[i].found = 1;
+        if (cell->type != DB_NULL) {
+            out[i].valid = 1;
+            out[i].value = cell->u.basic.integer;
+        }
+    }
+    s->batch.row_count = 0;
+    s->cancelled = 0;
+    s->state = ST_DONE;
+    return DB_OK;
+}
+
 db_status_t db_lookup_integer(db_stmt_t *s, long key, long *value, int *valid)
 {
-    const db_batch_t *batch;
-    db_projection_t *projection;
+    db_integer_hit_t hit;
     db_status_t rc;
     if (!s || !value || !valid) return DB_ERROR;
-    *valid=0;
-    *value=0;
-    if (!s->point_columns || db_column_count(s)!=1 || db_parameter_count(s)!=1 ||
-        s->lookup->op!=OP_PARAM)
-        return db_fail(s->db,DB_TYPE,0,"expected a parameterized single-column key lookup");
-    projection=(db_projection_t *)ds_vec_data(&s->projections);
-    if (projection->program->type!=DB_INTEGER)
-        return db_fail(s->db,DB_TYPE,0,"lookup result must be INTEGER");
-    rc=db_bind_integer(s,1,key);
-    if (rc!=DB_OK) return rc;
-    rc=db_execute(s);
-    if (rc!=DB_OK) return rc;
-    rc=db_next(s,&batch);
-    if (rc!=DB_ROW) return rc;
-    *valid=batch->columns[0].valid[0]!=0;
-    if (*valid) *value=batch->columns[0].integers[0];
-    release_guard(s);
-    s->state=ST_DONE;
-    return DB_ROW;
+    *valid = 0;
+    *value = 0;
+    rc = db_lookup_integers(s, &key, 1, &hit);
+    if (rc != DB_OK) return rc;
+    *valid = hit.valid;
+    *value = hit.value;
+    return hit.found ? DB_ROW : DB_DONE;
 }

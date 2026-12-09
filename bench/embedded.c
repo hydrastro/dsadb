@@ -156,11 +156,16 @@ static void measure(int kind, const int top[TOP])
 
 /* One clock interval per block. Verify each stored answer after stopping
  * the clock. Report the distribution of block averages separately. */
-static void point_blocks(int rows, int miss)
+static void point_blocks(int rows, int miss, const char *api)
 {
     enum { BLOCK=512, BLOCKS=100 };
     result_t results[BLOCK];
-    int keys[BLOCK],i,b;
+    long keys[BLOCK];
+    int i,b;
+#ifndef USE_SQLITE
+    db_integer_hit_t hits[BLOCK];
+    int scalar = !strcmp(api, "scalar"), bulk = !strcmp(api, "bulk");
+#endif
     unsigned long rng=17;
     double start,times[BLOCKS],total=0;
     statement *s=prepare(queries[0]);
@@ -171,11 +176,31 @@ static void point_blocks(int rows, int miss)
             results[i].count=0;
         }
         start=now();
+#ifndef USE_SQLITE
+        if (bulk) ok(db_lookup_integers(s,keys,BLOCK,hits));
+        else if (scalar) {
+            for (i=0;i<BLOCK;i++) {
+                int rc;
+                rc=db_lookup_integer(s,keys[i],&hits[i].value,&hits[i].valid);
+                if (rc!=DB_ROW && rc!=DB_DONE) ok(rc);
+                hits[i].found=rc==DB_ROW;
+            }
+        } else
+#endif
         for (i=0;i<BLOCK;i++) {
-            bind(s,1,keys[i]);
+            bind(s,1,(int)keys[i]);
             run(s,results+i);
         }
         start=now()-start;
+#ifndef USE_SQLITE
+        if (scalar || bulk) {
+            for (i=0;i<BLOCK;i++) {
+                if (hits[i].found && !hits[i].valid) fail("unexpected NULL in point block");
+                results[i].count=hits[i].found;
+                results[i].values[0]=hits[i].value;
+            }
+        }
+#endif
         if (b>=0) { times[b]=start*1e6/BLOCK; total+=start; }
         for (i=0;i<BLOCK;i++)
             if (results[i].count!=(miss ? 0 : 1) ||
@@ -185,9 +210,9 @@ static void point_blocks(int rows, int miss)
     finish(s);
     qsort(times,BLOCKS,sizeof(*times),compare);
     printf("{\"engine\":\"%s\",\"version\":\"%s\",\"workload\":\"%s\","
-           "\"rows\":%d,\"block_size\":%d,\"blocks\":%d,\"median_block_us_per_op\":%.5f,"
+           "\"interface\":\"%s\",\"rows\":%d,\"block_size\":%d,\"blocks\":%d,\"median_block_us_per_op\":%.5f,"
            "\"ops_per_second\":%.3f}\n",ENGINE,VERSION,miss?"point_miss":"point",
-           rows,BLOCK,BLOCKS,times[(BLOCKS-1)/2],BLOCK*BLOCKS/total);
+           api,rows,BLOCK,BLOCKS,times[(BLOCKS-1)/2],BLOCK*BLOCKS/total);
 }
 
 int main(int argc, char **argv)
@@ -221,7 +246,13 @@ int main(int argc, char **argv)
         bind(s, 1, i); bind(s, 2, value); run(s, NULL);
     }
     finish(s);
-    if (argc>1) { point_blocks(rows,0); point_blocks(rows,1); }
+    if (argc>1) {
+        point_blocks(rows,0,"cursor"); point_blocks(rows,1,"cursor");
+#ifndef USE_SQLITE
+        point_blocks(rows,0,"scalar"); point_blocks(rows,1,"scalar");
+        point_blocks(rows,0,"bulk"); point_blocks(rows,1,"bulk");
+#endif
+    }
     else for (i = 0; i < 5; i++) measure(i, top);
 #ifdef USE_SQLITE
     ok(sqlite3_close(db));

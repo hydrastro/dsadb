@@ -1,6 +1,25 @@
-# DSA DB 0.25.0
+# DSA DB 0.26.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Prepared integer point reads
+
+Prepare a resident query such as `SELECT balance FROM accounts WHERE id=?`
+with an INTEGER result column and an INTEGER or BIGINT primary key.
+`db_lookup_integer` reads one result. `db_lookup_integers` accepts a caller's
+array of INTEGER keys and writes one result per input position, including
+duplicates. Both also accept `WHERE ROW_ID()=?`.
+
+```c
+long keys[] = {17, 200, 17};
+db_integer_hit_t hits[3];
+db_status_t status = db_lookup_integers(stmt, keys, 3, hits);
+```
+
+On `DB_OK`, `hits[i].found` indicates that a row matched. Read
+`hits[i].value` when `hits[i].valid` is set. A matching row with a SQL NULL
+has `found` set and `valid` clear. The statement retains the last key for
+ordinary re-execution.
 
 ### Page-backed SQL reads
 

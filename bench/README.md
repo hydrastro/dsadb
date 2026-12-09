@@ -122,6 +122,11 @@ DSADB_POINT_ROWS=100000 nix run .#benchmark
 ```
 
 The block dataset defaults to 10,000 rows and accepts 1 through 1,000,000.
-The native harness uses the ordinary bind/execute/fetch interfaces on both
-engines. The Python DSADB point adapter now uses one foreign-function call,
-so record the adapter version when comparing with earlier releases.
+The cursor series uses each engine's ordinary bind/execute/fetch interface.
+The DSADB scalar series makes one lookup call per key. The bulk series passes
+all 512 keys in one call. Each interface receives the same deterministic keys.
+The native runner writes an interface field in the block JSONL records and
+plots their hit and miss rates in `native/blocks/throughput.svg`. Compare
+the two cursor series for the ordinary prepared-SQL comparison. Use the other
+DSADB series to measure the effect of switching the application's API.
+The Python DSADB point adapter calls the scalar interface.

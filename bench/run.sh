@@ -19,6 +19,7 @@ if [[ $BENCH_MODE == native || $BENCH_MODE == all ]]; then
     rows=${DSADB_POINT_ROWS:-10000}
     dsadb-bench --point-blocks "$rows" > "$results/native/blocks/dsadb.jsonl"
     sqlite-bench --point-blocks "$rows" > "$results/native/blocks/sqlite.jsonl"
+    python "$BENCH_SRC/plot.py" "$results/native/blocks/throughput.svg" "$results/native/blocks/"*.jsonl --throughput
     python "$BENCH_SRC/summary.py" "$results/native"
     for metric in p50 p95; do
         flags=()

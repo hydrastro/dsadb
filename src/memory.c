@@ -35,7 +35,7 @@ void db_config_init(db_config_t *config)
 
 void db_clear_error(db_t *db)
 {
-    memset(&db->error, 0, sizeof(db->error));
+    if (db->error.code != DB_OK) memset(&db->error, 0, sizeof(db->error));
     db->allocation_error = DB_NOMEM;
 }
 

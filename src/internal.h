@@ -405,6 +405,7 @@ struct db_stmt {
     int probe_row_id, probe_exact;
     size_t *probe_slots, probe_count;
     size_t point_row;
+    int integer_point_api;
     size_t *point_columns; /* output slots for a single exact primary-key probe */
     int star, if_not_exists, default_values, skip_conflict;
     char *conflict_column;
