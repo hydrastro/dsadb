@@ -1,3 +1,16 @@
+# Continuing from 0.36.0
+
+A 10,000-row paged snapshot grouped by ROW_ID, ordered by that ID descending
+and limited to five results returned the same five IDs and sums in both
+releases. The 0.35.0 CLI decoded 10,000 rows, read 47 pages and sorted
+10,000 group inputs. The 0.36.0 CLI decoded five rows, read one page and
+used no group or output sort. Counters exclude snapshot open.
+
+The C API suite passed 162,259 checks. The paged tests passed on live and
+snapshot readers with a 128 KiB connection budget. The allocation-failure
+suite derives its case count from allocations actually made by the plan.
+The full Nix build and archive verification were skipped for this release.
+
 # Continuing from 0.35.0
 
 The C API suite passed 196,628 checks, and paged SQL passed for snapshots

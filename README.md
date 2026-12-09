@@ -1,4 +1,4 @@
-# DSA DB 0.35.0
+# DSA DB 0.36.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -28,6 +28,24 @@ streaming scans. The first seven profile columns retain their order.
 
 Run the selective-join benchmark with
 `nix run .#benchmark-quick -- --workload filtered_join`.
+
+### Streaming groups
+
+GROUP BY a stored left primary key or ROW_ID can use the order in which the
+join executor visits each left row. EXPLAIN shows `SINGLE ROW GROUP` when
+there is at most one row per group, or `STREAM LEFT GROUP` when several
+join matches for the same left row must be aggregated. The latter requires
+the other grouping keys to depend only on the left input. A filtered
+aggregate, HAVING, or a NULL-extended LEFT join still follows SQL semantics.
+
+```sql
+SELECT ROW_ID() AS rid, SUM(v) AS total
+FROM g GROUP BY ROW_ID() ORDER BY rid DESC LIMIT 5;
+```
+
+With a direct grouped left ROW_ID as its leading order key, this query
+can read backwards and stop after five groups. Other final orderings may
+still require a sort. Use `--scan-stats --sort-stats` to see the work done.
 
 ### Ordered joins
 

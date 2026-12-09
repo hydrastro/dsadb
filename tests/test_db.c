@@ -2441,6 +2441,49 @@ static void test_join_input_filters(void)
     close_db(db);
 }
 
+static void test_streamed_groups(void)
+{
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_sort_stats_t stats;
+    size_t i;
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE a(k INT PRIMARY KEY, name TEXT)");
+    execute(db, "INSERT INTO a VALUES(9,'first'),(1,'second'),(7,NULL)");
+    execute(db, "CREATE TABLE d(k INT, n INT, word TEXT)");
+    execute(db, "INSERT INTO d VALUES(9,3,'b'),(9,4,'a'),(9,3,NULL),(1,8,'c')");
+    for (i = 0; i < 2; i++) {
+        db_set_sort_memory(db, i ? 8192 : 0);
+        s = prepare(db, "SELECT ROW_ID() AS rid,MIN(name),COUNT(DISTINCT name) "
+                        "FROM a GROUP BY ROW_ID() ORDER BY rid DESC FETCH FIRST ? ROWS WITH TIES");
+        CHECK(strstr(db_explain(s), "SINGLE ROW GROUP") && strstr(db_explain(s), "ROW ID DESC"));
+        CHECK(db_bind_integer(s, 1, 2) == DB_OK && db_execute(s) == DB_OK);
+        CHECK(db_next(s, &b) == DB_ROW && b->row_count == 2);
+        CHECK(!b->columns[1].valid[0] && b->columns[2].integers[0] == 0);
+        CHECK(b->columns[1].texts[1].size == 6 && !memcmp(b->columns[1].texts[1].data, "second", 6));
+        CHECK(b->columns[2].integers[1] == 1);
+        CHECK(db_next(s, &b) == DB_DONE);
+        db_group_sort_stats(s, &stats);
+        CHECK(stats.method == DB_SORT_NONE && stats.input_rows == 0);
+        CHECK(db_bind_integer(s, 1, 0) == DB_OK && db_execute(s) == DB_OK && db_next(s, &b) == DB_DONE);
+        db_finalize(s);
+        s = prepare(db, "SELECT a.k,MIN(d.word),SUM(d.n) FROM a LEFT JOIN d ON a.k=d.k "
+                        "GROUP BY a.k HAVING COUNT(*)>1 ORDER BY MAX(d.n) LIMIT 1");
+        CHECK(strstr(db_explain(s), "STREAM LEFT GROUP") != NULL);
+        CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 1);
+        CHECK(b->columns[0].integers[0] == 9 && b->columns[2].integers[0] == 10);
+        CHECK(b->columns[1].texts[0].size == 1 && b->columns[1].texts[0].data[0] == 'a');
+        CHECK(db_next(s, &b) == DB_DONE);
+        db_finalize(s);
+        scalar(db, "SELECT COUNT(DISTINCT d.n) FROM a JOIN d ON a.k=d.k WHERE a.k=9 GROUP BY a.k",
+               DB_INTEGER, 2);
+        CHECK(row_count(db, "SELECT a.k, d.n FROM a LEFT JOIN d ON a.k=d.k GROUP BY a.k,d.n") == 4);
+        CHECK(row_count(db, "SELECT a.k FROM a RIGHT JOIN d ON a.k=d.k GROUP BY a.k") == 2);
+    }
+    close_db(db);
+}
+
 static void test_adaptive_key_range(void)
 {
     db_t *db;
@@ -2609,6 +2652,7 @@ int main(void)
     test_indexed_tuple_predicates();
     test_ordered_values_and_tuples();
     test_existence_joins();
+    test_streamed_groups();
     test_join_input_filters();
     test_profile_and_interrupt();
     test_adaptive_key_range();

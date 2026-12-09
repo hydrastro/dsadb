@@ -1,3 +1,15 @@
+# 0.36.0 — streaming aggregation by row identity
+
+- Stream singleton GROUP BY keys and reuse one aggregate state. Eliminate
+  the group sort or hash table and avoid collecting DISTINCT arguments
+  when a group can contain at most one input row.
+- Aggregate contiguous matches of a left row across one-to-many joins,
+  including NULL-extended rows. Copy group keys and text extrema before
+  advancing. Keep the general aggregation paths for interleaved groups.
+- Stream grouped ROW_ID order in either direction when trailing order keys
+  allow it. LIMIT and OFFSET apply after HAVING.
+- Expose the selected group operator in EXPLAIN and EXPLAIN ANALYZE.
+
 # 0.35.0 — streaming ordered joins and scaling reports
 
 - Stream left ROW_ID ordering across eligible INNER, LEFT and CROSS joins

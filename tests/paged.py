@@ -175,6 +175,15 @@ def main(folder):
                "FETCH FIRST ROW WITH TIES")
         proc = run(*location, "--paged", *budget, sql=sql)
         assert len(proc.stdout.splitlines()) == n
+        sql = ("SELECT ROW_ID() AS rid, MAX(id) FROM t GROUP BY ROW_ID() "
+               "ORDER BY rid DESC FETCH FIRST 5 ROWS WITH TIES")
+        proc = run(*location, "--paged", *budget, "--scan-stats", sql=sql)
+        assert [line.split("\t") for line in proc.stdout.splitlines()[1:]] == [[str(k)] * 2 for k in range(n, n-5, -1)]
+        assert counter(proc, "base_rows") == 5
+        sql = ("SELECT side.v,MIN(t.label),COUNT(DISTINCT t.bucket) FROM side CROSS JOIN t "
+               "GROUP BY ROW_ID(side),side.v HAVING COUNT(*)>1")
+        proc = run(*location, "--paged", *budget, sql=sql)
+        assert proc.stdout == run(*location, sql=sql).stdout
         for mode in ("RIGHT", "FULL"):
             sql = (f"SELECT g.value,t.id,ROW_ID(t) FROM generate_series(255,259) g {mode} "
                    "JOIN t ON g.value=t.id AND t.id<>258")

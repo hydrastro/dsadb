@@ -678,7 +678,7 @@ static db_status_t aggregate_step(db_stmt_t *s, db_aggregate_t *agg,
 {
     db_status_t status;
     if (value.type == DB_NULL) return DB_OK;
-    if (agg->distinct) {
+    if (agg->distinct && s->group_input != DB_GROUP_SINGLE_ROW) {
         if (s->sort_memory) return db_distinct_add(s, agg, &value);
         keys[ds_vec_size(&s->groups)] = value;
         status = admit(s, agg->seen, keys);
@@ -964,7 +964,7 @@ static db_status_t open_aggregate_sets(db_stmt_t *s)
     size_t i;
     db_aggregate_t *agg;
     db_status_t status;
-    if (s->sort_memory) return DB_OK;
+    if (s->sort_memory || s->group_input) return DB_OK;
     s->aggregate_key_width = ds_vec_size(&s->groups) + 1;
     for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
@@ -1014,7 +1014,7 @@ void db_close_groups(db_stmt_t *s)
     s->group_cursor = NULL;
 }
 
-static db_status_t open_sorted_groups(db_stmt_t *s)
+static db_status_t open_groups(db_stmt_t *s)
 {
     db_group_cursor_t *g;
     db_stmt_t *sort;
@@ -1032,16 +1032,18 @@ static db_status_t open_sorted_groups(db_stmt_t *s)
     n = ds_vec_size(&s->groups);
     a = ds_vec_size(&s->aggregates);
     sort->db = s->db;
+    g->state = (db_value_t *)db_calloc(s->db, 1, s->aggregate_state_bytes);
+    g->keys = (db_value_t *)db_calloc(s->db, n + 1, sizeof(*g->keys));
+    if (!g->state || !g->keys) return db_alloc_error(s->db);
+    if (s->group_input) return DB_OK;
     sort->sort_memory = s->sort_memory;
     sort->temp_directory = s->temp_directory;
     sort->result_width = n + a + 1;
     ds_vec_init(&sort->results, sort->result_width * sizeof(*cells), &s->db->context);
     ds_vec_init(&sort->order, sizeof(order), &s->db->context);
     cells = (db_value_t *)db_calloc(s->db, sort->result_width, sizeof(*cells));
-    g->state = (db_value_t *)db_calloc(s->db, 1, s->aggregate_state_bytes);
-    g->keys = (db_value_t *)db_calloc(s->db, n + 1, sizeof(*g->keys));
     sort->candidate = cells;
-    status = cells && g->state && g->keys ? DB_OK : db_alloc_error(s->db);
+    status = cells ? DB_OK : db_alloc_error(s->db);
     memset(&order, 0, sizeof(order));
     order.nulls_first = 1;
     for (i = 0; status == DB_OK && i <= n; i++) {
@@ -1076,36 +1078,76 @@ static db_status_t open_sorted_groups(db_stmt_t *s)
     return status;
 }
 
+/* A pending source row stays valid until the next source read. Copy the
+ * group's keys before advancing. The aggregate state owns TEXT extrema. */
+static db_status_t fold_input_group(db_stmt_t *s, db_group_cursor_t *g)
+{
+    unsigned long id;
+    size_t i, n;
+    db_group_key_t *keys;
+    db_status_t status;
+    if (!g->pending) {
+        status = source_next(s, &g->pending);
+        if (status != DB_ROW) return status;
+    }
+    id = s->left_id;
+    keys = (db_group_key_t *)ds_vec_data(&s->groups);
+    n = ds_vec_size(&s->groups);
+    for (i = 0; i < n; i++) {
+        status = db_eval(s, keys[i].program, g->pending, &g->keys[i]);
+        if (status != DB_OK) return status;
+    }
+    status = db_hold_text(s->db, g->keys, n, &g->key_text);
+    if (status != DB_OK) return status;
+    do {
+        status = accumulate(s, g->state, g->pending, g->keys);
+        if (status != DB_OK) return status;
+        g->pending = NULL;
+        if (s->group_input == DB_GROUP_SINGLE_ROW) break;
+        status = source_next(s, &g->pending);
+        if (status == DB_DONE) { g->pending = NULL; break; }
+        if (status != DB_ROW) return status;
+    } while (s->left_id == id);
+    return DB_OK;
+}
+
 /* Return a completed group that passed HAVING. The next call reuses state. */
-static db_status_t next_sorted_group(db_stmt_t *s)
+static db_status_t fold_sorted_group(db_stmt_t *s, db_group_cursor_t *g)
+{
+    db_aggregate_t *agg;
+    size_t i, n;
+    db_status_t status;
+    n = ds_vec_size(&s->groups);
+    if (!g->pending) {
+        status = db_sort_next_record(&g->sort, &g->pending);
+        if (status != DB_ROW) return status;
+    }
+    db_rewind_text(s);
+    memcpy(g->keys, g->pending, n * sizeof(*g->keys));
+    status = db_hold_text(s->db, g->keys, n, &g->key_text);
+    if (status != DB_OK) return status;
+    do {
+        for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+            agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+            status = aggregate_step(s, agg, &g->state[i], g->pending[n+i], g->keys);
+            if (status != DB_OK) return status;
+        }
+        status = db_sort_next_record(&g->sort, &g->pending);
+        if (status != DB_ROW && status != DB_DONE) return status;
+    } while (g->pending && !tuple_compare(g->keys, g->pending, n));
+    return DB_OK;
+}
+
+static db_status_t next_group(db_stmt_t *s)
 {
     db_group_cursor_t *g;
-    db_aggregate_t *agg;
-    size_t a, n, i;
     db_status_t status;
     g = s->group_cursor;
-    n = ds_vec_size(&s->groups);
-    a = ds_vec_size(&s->aggregates);
     for (;;) {
-        if (!g->pending) {
-            status = db_sort_next_record(&g->sort, &g->pending);
-            if (status != DB_ROW) return status;
-        }
-        db_rewind_text(s);
         clear_group_values(s, g);
-        memcpy(g->keys, g->pending, n * sizeof(*g->keys));
-        status = db_hold_text(s->db, g->keys, n, &g->key_text);
-        if (status != DB_OK) return status;
         init_aggregates(s, g->state);
-        do {
-            for (i = 0; i < a; i++) {
-                agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
-                status = aggregate_step(s, agg, &g->state[i], g->pending[n+i], g->keys);
-                if (status != DB_OK) return status;
-            }
-            status = db_sort_next_record(&g->sort, &g->pending);
-            if (status != DB_ROW && status != DB_DONE) return status;
-        } while (g->pending && !tuple_compare(g->keys, g->pending, n));
+        status = s->group_input ? fold_input_group(s, g) : fold_sorted_group(s, g);
+        if (status != DB_OK) return status;
         status = db_distinct_finish(s, g->state);
         if (status != DB_OK) return status;
         finish_averages(s, g->state);
@@ -1121,10 +1163,10 @@ static db_status_t aggregate_query(db_stmt_t *s)
     status = open_aggregate_sets(s);
     if (status == DB_OK) {
         if (!ds_vec_size(&s->groups)) status = global_group(s);
-        else if (!s->sort_memory) status = hash_groups(s);
+        else if (!s->sort_memory && !s->group_input) status = hash_groups(s);
         else {
-            status = open_sorted_groups(s);
-            while (status == DB_OK && (status = next_sorted_group(s)) == DB_ROW)
+            status = open_groups(s);
+            while (status == DB_OK && (status = next_group(s)) == DB_ROW)
                 status = append_result(s, s->group_cursor->keys);
             if (status == DB_DONE) status = DB_OK;
         }
@@ -1168,7 +1210,7 @@ int db_compare_order(const void *a, const void *b, void *user)
 static db_status_t setup_output(db_stmt_t *s)
 {
     size_t bytes;
-    s->owns_heap_text = s->keep && ((s->sort_memory && ds_vec_size(&s->groups)) ||
+    s->owns_heap_text = s->keep && (((s->sort_memory || s->group_input) && ds_vec_size(&s->groups)) ||
                                    s->transient_rows || s->values_query);
     bytes = s->results.elem_size + (s->owns_heap_text ? sizeof(db_text_block_t *) : 0);
     s->candidate = (db_value_t *)db_alloc(s->db, bytes);
@@ -1321,11 +1363,11 @@ static db_status_t fetch_groups(db_stmt_t *s)
     size_t i;
     if (!s->group_cursor) {
         status = open_aggregate_sets(s);
-        if (status == DB_OK) status = open_sorted_groups(s);
+        if (status == DB_OK) status = open_groups(s);
         if (status != DB_OK) return status;
     }
     while (s->emitted < s->limit && s->batch.row_count < s->db->config.batch_rows) {
-        status = next_sorted_group(s);
+        status = next_group(s);
         if (status == DB_DONE) break;
         if (status != DB_ROW) return status;
         if (s->matched++ < s->offset) continue;
@@ -1352,7 +1394,7 @@ db_status_t db_fetch_select(db_stmt_t *s)
     db_status_t status;
     db_sort_release_batch(s);
     if (!s->limit || s->ties_done || (!s->with_ties && s->emitted >= s->limit)) return DB_DONE;
-    if (s->sort_memory && ds_vec_size(&s->groups) && !s->distinct && !ds_vec_size(&s->order))
+    if ((s->sort_memory || s->group_input) && ds_vec_size(&s->groups) && !s->distinct && !ds_vec_size(&s->order))
         return fetch_groups(s);
     if (!s->candidate && (s->distinct || ds_vec_size(&s->order))) {
         status = setup_output(s);

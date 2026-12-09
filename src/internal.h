@@ -161,6 +161,10 @@ typedef struct db_stage_filter {
     struct db_stage_filter *next;
 } db_stage_filter_t;
 
+typedef enum db_group_input {
+    DB_GROUP_UNORDERED, DB_GROUP_SINGLE_ROW, DB_GROUP_LEFT_RUN
+} db_group_input_t;
+
 typedef struct db_group_key {
     db_expr_t *expr;
     db_program_t *program;
@@ -404,6 +408,7 @@ struct db_stmt {
     ds_swiss_map_t output_set;
     db_value_t *candidate;
     int distinct, grouped, materialized;
+    db_group_input_t group_input;
     const db_value_t *aggregate_values;
     size_t aggregate_state_bytes;
     int has_average;

@@ -1040,6 +1040,80 @@ static void plan_row_id_order(db_stmt_t *s, int unique)
     ds_vec_clear(&s->order);
 }
 
+/* Each left input is visited once. A join can duplicate it, but never
+ * interleaves its matches with matches for a different left input unless
+ * a RIGHT or FULL join is draining unmatched rows. */
+static void plan_group_input(db_stmt_t *s)
+{
+    size_t i, j;
+    int unique, identity;
+    db_group_key_t *group;
+    db_instruction_t *ins;
+    db_aggregate_t *agg;
+    if (!ds_vec_size(&s->groups) || !s->table || s->series || s->info ||
+        s->preserves_right || (s->distinct && !s->sort_memory)) return;
+    unique = unique_left_rows(s);
+    identity = 0;
+    for (i = 0; i < ds_vec_size(&s->groups); i++) {
+        group = (db_group_key_t *)ds_vec_at(&s->groups, i);
+        if (unique_key(s, group->program)) identity = 1;
+        if (unique) continue;
+        for (j = 0; j < ds_vec_size(&group->program->code); j++) {
+            ins = (db_instruction_t *)ds_vec_at(&group->program->code, j);
+            if ((ins->op == OP_COLUMN && ins->index >= s->left_width) ||
+                (ins->op == OP_ROW_ID && ins->index)) return;
+        }
+    }
+    if (!identity) return;
+    if (!unique && !s->sort_memory) {
+        /* The hash DISTINCT path borrows cells for the whole query. */
+        for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+            agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+            if (agg->distinct) return;
+        }
+    }
+    s->group_input = unique ? DB_GROUP_SINGLE_ROW : DB_GROUP_LEFT_RUN;
+}
+
+static db_program_t *group_output_key(db_stmt_t *s, db_program_t *program)
+{
+    db_instruction_t *ins;
+    db_group_key_t *key;
+    ins = single_instruction(program);
+    if (!ins || ins->op != OP_GROUP) return NULL;
+    key = (db_group_key_t *)ds_vec_at(&s->groups, ins->index);
+    return key->program;
+}
+
+/* Output groups have unique left IDs. A direct leading ROW_ID key can
+ * therefore supply the final order, even with simple secondary keys. */
+static void plan_group_order(db_stmt_t *s)
+{
+    db_projection_t *projection;
+    db_order_t *key;
+    db_instruction_t *ins;
+    size_t i;
+    if (!s->group_input) return;
+    for (i = 0; s->distinct && i < ds_vec_size(&s->projections); i++) {
+        projection = (db_projection_t *)ds_vec_at(&s->projections, i);
+        if (unique_key(s, group_output_key(s, projection->program))) s->distinct = 0;
+    }
+    if (s->distinct || !ds_vec_size(&s->order)) return;
+    key = (db_order_t *)ds_vec_at(&s->order, 0);
+    ins = single_instruction(group_output_key(s, order_program(s, key)));
+    if (!ins || ins->op != OP_ROW_ID || ins->index) return;
+    for (i = 1; i < ds_vec_size(&s->order); i++) {
+        db_order_t *tail;
+        tail = (db_order_t *)ds_vec_at(&s->order, i);
+        ins = single_instruction(order_program(s, tail));
+        if (!ins || (ins->op != OP_GROUP && ins->op != OP_LITERAL && ins->op != OP_AGG)) return;
+    }
+    s->id_order = key->descending ? -1 : 1;
+    s->with_ties = 0;
+    s->result_width = ds_vec_size(&s->projections);
+    ds_vec_clear(&s->order);
+}
+
 static void plan_unique_input(db_stmt_t *s)
 {
     db_aggregate_t *agg;
@@ -1102,6 +1176,8 @@ static db_status_t describe_plan(db_stmt_t *s)
     group = "";
     if (s->grouped) {
         if (!ds_vec_size(&s->groups)) group = s->count_blocks ? " | PAGE RANGE COUNT" : " | AGGREGATE";
+        else if (s->group_input == DB_GROUP_SINGLE_ROW) group = " | SINGLE ROW GROUP";
+        else if (s->group_input == DB_GROUP_LEFT_RUN) group = " | STREAM LEFT GROUP";
         else if (!s->sort_memory) group = " | HASH GROUP";
         else if (!s->distinct && !ds_vec_size(&s->order)) group = " | SORT GROUP STREAM";
         else group = " | SORT GROUP";
@@ -1468,6 +1544,8 @@ db_status_t db_compile(db_stmt_t *s)
         if (status != DB_OK) return status;
     }
     plan_unique_input(s);
+    plan_group_input(s);
+    plan_group_order(s);
     if (s->result_width)
         ds_vec_init(&s->results, sizeof(db_value_t) * s->result_width, &s->db->context);
     s->sorted_distinct = s->distinct && s->sort_memory != 0;
@@ -1496,7 +1574,7 @@ db_status_t db_compile(db_stmt_t *s)
     plan_key_range(s);
     status=plan_point_projection(s);
     if (status!=DB_OK) return status;
-    if (s->transient_rows && !s->sort_memory && (s->grouped || s->distinct)) {
+    if (s->transient_rows && !s->sort_memory && !s->group_input && (s->grouped || s->distinct)) {
         s->hash_view = (db_value_t *)db_arena_alloc(s, s->input_width * sizeof(db_value_t));
         if (!s->hash_view) return db_alloc_error(s->db);
     }
