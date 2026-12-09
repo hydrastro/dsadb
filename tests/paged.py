@@ -166,6 +166,15 @@ def main(folder):
             proc = run(*location, "--paged", *budget, "--join-stats", sql=sql)
             assert int(proc.stdout.splitlines()[-1]) == expected_count, (predicate, proc.stdout)
             assert counter(proc, "candidates") <= max_candidates, proc.stderr
+        sql = ("SELECT l.id,r.v FROM t l CROSS JOIN side r ORDER BY ROW_ID(l) DESC "
+               "FETCH FIRST 2 ROWS WITH TIES")
+        proc = run(*location, "--paged", *budget, "--scan-stats", sql=sql)
+        assert proc.stdout.splitlines()[1:] == [f"{n}\t7", f"{n-1}\t7"]
+        assert counter(proc, "base_rows") < 20
+        sql = ("SELECT a.v,b.id FROM side a CROSS JOIN t b ORDER BY ROW_ID(a) "
+               "FETCH FIRST ROW WITH TIES")
+        proc = run(*location, "--paged", *budget, sql=sql)
+        assert len(proc.stdout.splitlines()) == n
         for mode in ("RIGHT", "FULL"):
             sql = (f"SELECT g.value,t.id,ROW_ID(t) FROM generate_series(255,259) g {mode} "
                    "JOIN t ON g.value=t.id AND t.id<>258")

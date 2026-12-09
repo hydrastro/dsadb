@@ -20,7 +20,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-if [[ $BENCH_MODE == durable ]]; then
+if [[ $BENCH_MODE == durable || $BENCH_MODE == scaling ]]; then
     root=${DSADB_BENCH_DATA:-"$results"}
     mkdir -p "$root"
     storage=$(mktemp -d "$root/dbms-data.XXXXXXXX")
@@ -32,13 +32,14 @@ if ! [[ $startup =~ ^[1-9][0-9]{0,3}$ ]]; then
     echo "DSADB_BENCH_STARTUP_SECONDS must be an integer from 1 to 9999" >&2
     exit 2
 fi
-if [[ $engine == postgres ]]; then
+if [[ $engine == postgres || $engine == both ]]; then
     initdb -D "$storage/pg" --no-locale --encoding=UTF8 -A trust > "$results/postgres-init.log"
     pg_ctl -D "$storage/pg" -l "$results/postgres.log" -o "-k $work -c listen_addresses=''" -w -t "$startup" start
     export PG_DSN="host=$work dbname=postgres"
-elif [[ $engine == mariadb ]]; then
+fi
+if [[ $engine == mariadb || $engine == both ]]; then
     maria_options=()
-    if [[ $BENCH_MODE == durable ]]; then maria_options+=(--innodb-flush-log-at-trx-commit=1 --sync-binlog=1); fi
+    if [[ $BENCH_MODE == durable || $BENCH_MODE == scaling ]]; then maria_options+=(--innodb-flush-log-at-trx-commit=1 --sync-binlog=1); fi
     mariadb-install-db --no-defaults --basedir="$MARIADB_BASE" --datadir="$storage/maria" --auth-root-authentication-method=normal > "$results/maria-init.log"
     mariadbd --no-defaults "${maria_options[@]}" --basedir="$MARIADB_BASE" --datadir="$storage/maria" --socket="$work/mysql.sock" --pid-file="$work/mysql.pid" --skip-networking > "$results/maria.log" 2>&1 &
     maria_pid=$!
@@ -56,6 +57,10 @@ elif [[ $engine == mariadb ]]; then
     mariadb --no-defaults --socket="$work/mysql.sock" -u root -e 'CREATE DATABASE bench'
     export MARIADB_DEFAULTS="$work/client.cnf"
     printf '[client]\nuser=root\nsocket=%s/mysql.sock\ndatabase=bench\n' "$work" > "$MARIADB_DEFAULTS"
+fi
+if [[ $BENCH_MODE == scaling ]]; then
+    "$@"
+    exit 0
 fi
 if [[ $BENCH_MODE == durable ]]; then
     python "$BENCH_SRC/durable.py" "$engine" --library "$DSADB_LIB" --data-dir "$storage" "$@" > "$results/$engine.jsonl.partial"

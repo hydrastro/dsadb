@@ -1,6 +1,15 @@
-# DSA DB 0.34.0
+# DSA DB 0.35.0
 
-Run `nix run .#benchmark-parallel` for multi-process reads and see [the network benchmark guide](bench/network/README.md) for shared-table TCP tests.
+Run the four-engine scaling benchmark on NixOS from the extracted directory:
+
+```sh
+nix run .#benchmark-scaling -- --rows 1000 --operations 100 --workers 1 2 --repeat 2 --workloads point range hot_update rollback mixed
+```
+
+This starts private PostgreSQL and MariaDB servers and prints the path to
+an HTML report with throughput, p95 latency and speedup by worker count.
+DSADB uses a live database for single-worker writes and a shared snapshot
+for parallel reads. For remote hosts, see the [network benchmark guide](bench/network/README.md).
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
@@ -19,6 +28,15 @@ streaming scans. The first seven profile columns retain their order.
 
 Run the selective-join benchmark with
 `nix run .#benchmark-quick -- --workload filtered_join`.
+
+### Ordered joins
+
+For a join driven by a stored table, ordering on the left ROW_ID can stream
+in either direction. A LIMIT can stop after its final row. FETCH WITH TIES
+finishes the matching left-ID group when multiple right rows qualify.
+Trailing sort keys from the right still require ordering inside a repeated
+left ID. An INNER or LEFT join on the right primary key preserves left-key
+uniqueness, which can also eliminate redundant DISTINCT work.
 
 ### Indexed tuple predicates
 

@@ -72,7 +72,7 @@
 
           dsadb = pkgs.stdenv.mkDerivation {
             pname = "dsadb";
-            version = "0.34.0";
+            version = "0.35.0";
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter = path: type:
@@ -125,6 +125,18 @@
           bench = benchmark-all;
           benchmark-parallel = parallelBench pkgs.python3;
           benchmark-tcp = parallelBench (pkgs.python3.withPackages (ps: [ ps.psycopg ps.pymysql ]));
+          benchmark-scaling = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-scaling";
+            runtimeInputs = [ pkgs.bash pkgs.coreutils pkgs.postgresql pkgs.mariadb
+              (pkgs.python3.withPackages (ps: [ ps.psycopg ps.pymysql ])) ];
+            text = ''
+              export DSADB_BIN=${packages.dsadb}/bin/dsadb
+              export DSADB_LIB=${packages.dsadb}/lib/libdsadb.so
+              export MARIADB_BASE=${pkgs.mariadb}
+              export DSADB_SETUP_LOCAL_SERVERS=1
+              exec python ${benchScripts}/parallel.py --engines dsadb sqlite postgres mariadb "$@"
+            '';
+          };
           benchmark-embedded = runner "embedded";
           benchmark-quick = runner "quick";
           default = dsadb;

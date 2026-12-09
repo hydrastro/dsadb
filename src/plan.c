@@ -978,13 +978,17 @@ static const char *join_description(db_join_t *j)
     return plans[j->kind][j->hash_column != DB_NONE ? (j->key_count > 1 ? 3 : 2) : j->probe != DB_NONE ? 1 : 0];
 }
 
-/* Only existence joins guarantee each surviving left row appears once. */
+/* A lookup on the right primary key produces at most one matching row.
+ * INNER and LEFT then preserve uniqueness of surviving left keys. */
 static int unique_left_rows(db_stmt_t *s)
 {
     size_t i;
-    if (!s->table || s->series || s->info) return 0;
-    for (i = 0; i < ds_vec_size(&s->joins); i++)
-        if (!((db_join_t *)ds_vec_at(&s->joins, i))->hidden) return 0;
+    db_join_t *join;
+    if (!s->table || s->series || s->info || s->preserves_right) return 0;
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        join = (db_join_t *)ds_vec_at(&s->joins, i);
+        if (!join->hidden && (join->probe == DB_NONE || join->hash_column != DB_NONE)) return 0;
+    }
     return 1;
 }
 
@@ -1010,14 +1014,42 @@ static db_program_t *order_program(db_stmt_t *s, db_order_t *key)
     return projection->program;
 }
 
+static void plan_row_id_order(db_stmt_t *s, int unique)
+{
+    db_order_t *key;
+    db_instruction_t *ins;
+    size_t i;
+    if (!s->table || s->info || s->series || s->preserves_right || s->grouped ||
+        s->distinct || !ds_vec_size(&s->order)) return;
+    key = (db_order_t *)ds_vec_at(&s->order, 0);
+    ins = single_instruction(order_program(s, key));
+    if (!ins || ins->op != OP_ROW_ID || ins->index != 0) return;
+    /* Hidden expressions can raise errors. Omit only simple trailing keys. */
+    for (i = 1; i < ds_vec_size(&s->order); i++) {
+        db_order_t *tail;
+        tail = (db_order_t *)ds_vec_at(&s->order, i);
+        ins = single_instruction(order_program(s, tail));
+        if (!ins || (ins->op != OP_COLUMN && ins->op != OP_ROW_ID && ins->op != OP_LITERAL))
+            return;
+        /* Within a repeated left ID, columns from later inputs may vary. */
+        if (!unique && ((ins->op == OP_COLUMN && ins->index >= s->left_width) ||
+                        (ins->op == OP_ROW_ID && ins->index != 0))) return;
+    }
+    s->id_order = key->descending ? -1 : 1;
+    s->result_width = ds_vec_size(&s->projections);
+    ds_vec_clear(&s->order);
+}
+
 static void plan_unique_input(db_stmt_t *s)
 {
     db_aggregate_t *agg;
     db_projection_t *projection;
     db_order_t *key;
-    db_instruction_t *ins;
     size_t i;
-    if (!unique_left_rows(s)) return;
+    if (!unique_left_rows(s)) {
+        plan_row_id_order(s, 0);
+        return;
+    }
     for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
         if (agg->distinct && (agg->kind == AGG_COUNT || agg->kind == AGG_AVG ||
@@ -1033,21 +1065,7 @@ static void plan_unique_input(db_stmt_t *s)
         key = (db_order_t *)ds_vec_at(&s->order, i);
         if (unique_key(s, order_program(s, key))) s->with_ties = 0;
     }
-    if (s->distinct || !ds_vec_size(&s->order)) return;
-    key = (db_order_t *)ds_vec_at(&s->order, 0);
-    ins = single_instruction(order_program(s, key));
-    if (!ins || ins->op != OP_ROW_ID || ins->index != 0) return;
-    /* Hidden expressions can raise errors. Omit only simple trailing keys. */
-    for (i = 1; i < ds_vec_size(&s->order); i++) {
-        db_order_t *tail;
-        tail = (db_order_t *)ds_vec_at(&s->order, i);
-        ins = single_instruction(order_program(s, tail));
-        if (!ins || (ins->op != OP_COLUMN && ins->op != OP_ROW_ID && ins->op != OP_LITERAL))
-            return;
-    }
-    s->id_order = key->descending ? -1 : 1;
-    s->result_width = ds_vec_size(&s->projections);
-    ds_vec_clear(&s->order);
+    plan_row_id_order(s, 1);
 }
 
 /* A prepared window can select a different output operator on each run. */

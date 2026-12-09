@@ -1,3 +1,11 @@
+# Continuing from 0.35.0
+
+The C API suite passed 196,628 checks, and paged SQL passed for snapshots
+and live directories at 128 KiB. Embedded scaling runs covered DSADB and
+SQLite reads, live updates, rollbacks and mixed operations. Reports were
+generated for one and two workers, including the single-writer DSADB cases.
+The private-server Nix run, Docker build and archive verification were skipped.
+
 # Continuing from 0.34.0
 
 A three-table cross join with 1,000 left rows and two 50-row inputs returned

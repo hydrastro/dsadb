@@ -32,13 +32,27 @@ class Batch(C.Structure):
     ]
 
 
+class DbConfig(C.Structure):
+    _fields_ = [
+        ("memory_limit", C.c_size_t),
+        ("max_sql_bytes", C.c_size_t),
+        ("max_expression_nodes", C.c_size_t),
+        ("max_expression_depth", C.c_size_t),
+        ("batch_rows", C.c_size_t),
+        ("allocate", C.c_void_p),
+        ("release", C.c_void_p),
+        ("allocator_user", C.c_void_p),
+    ]
+
+
 class DsaDb:
     """Integer-only adapter for this workload's SQL and result shape."""
 
-    def __init__(self, path, live_path=None, *, snapshot=None):
+    def __init__(self, path, live_path=None, *, snapshot=None, memory_limit=None):
         self.lib = C.CDLL(str(Path(path).resolve()))
         pointer = C.c_void_p
         signatures = {
+            "db_config_init": ([C.POINTER(DbConfig)], None),
             "db_open": ([pointer, C.POINTER(pointer)], C.c_int),
             "db_open_snapshot_reader": ([pointer, C.c_char_p, C.POINTER(pointer)], C.c_int),
             "db_open_live": ([pointer, C.c_char_p, C.POINTER(pointer)], C.c_int),
@@ -55,12 +69,18 @@ class DsaDb:
             fn.argtypes, fn.restype = args, result
         self.db = pointer()
         self.statements = {}
+        config = None
+        if memory_limit is not None:
+            options = DbConfig()
+            self.lib.db_config_init(C.byref(options))
+            options.memory_limit = memory_limit
+            config = C.byref(options)
         if snapshot is not None:
-            status = self.lib.db_open_snapshot_reader(None, os.fsencode(snapshot), C.byref(self.db))
+            status = self.lib.db_open_snapshot_reader(config, os.fsencode(snapshot), C.byref(self.db))
         elif live_path is not None:
-            status = self.lib.db_open_live(None, os.fsencode(live_path), C.byref(self.db))
+            status = self.lib.db_open_live(config, os.fsencode(live_path), C.byref(self.db))
         else:
-            status = self.lib.db_open(None, C.byref(self.db))
+            status = self.lib.db_open(config, C.byref(self.db))
         self.require(status, "open")
 
     @staticmethod

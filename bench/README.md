@@ -34,6 +34,7 @@ PyMySQL's text protocol. The output records these differences.
 
 | Command | Workload |
 | --- | --- |
+| `nix run .#benchmark-scaling` | Fixed-work process scaling across four local engines, with managed servers and an offline report |
 | `nix run .#benchmark-quick` | Four-engine smoke run, 1,000 rows and 30 measured queries per workload |
 | `nix run .#bench` | Full native and four-engine read suites |
 | `nix run .#benchmark-embedded` | Python adapters for DSADB and SQLite |

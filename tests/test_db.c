@@ -2412,6 +2412,32 @@ static void test_join_input_filters(void)
     scalar(db, "SELECT COUNT(*) FROM a SEMI JOIN b ON a.id=b.id WHERE a.id IN (1,1,1000)", DB_INTEGER, 1);
     scalar(db, "SELECT COUNT(*) FROM a ANTI JOIN b ON a.id=b.id WHERE a.id IN (1,1,1000)", DB_INTEGER, 1);
     scalar(db, "SELECT COUNT(*) FROM a CROSS JOIN b WHERE (a.id,b.id) IN ((1,2),(2,3))", DB_INTEGER, 2);
+    s = prepare(db, "SELECT DISTINCT a.id,ROW_ID(a) AS rid FROM a LEFT JOIN b ON a.id=b.id ORDER BY rid DESC LIMIT 2");
+    CHECK(strstr(db_explain(s), "ROW ID DESC") && !strstr(db_explain(s), "DISTINCT"));
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 2);
+    CHECK(b->columns[0].integers[0] == 1000 && b->columns[0].integers[1] == 999);
+    db_finalize(s);
+    s = prepare(db, "SELECT a.id,b.id FROM a CROSS JOIN b ORDER BY ROW_ID(a) DESC,a.bucket "
+                    "OFFSET 49 ROWS FETCH NEXT ? ROWS WITH TIES");
+    CHECK(strstr(db_explain(s), "ROW ID DESC") != NULL);
+    CHECK(db_bind_integer(s, 1, 2) == DB_OK && db_execute(s) == DB_OK);
+    {
+        size_t seen, i;
+        seen = 0;
+        while (db_next(s, &b) == DB_ROW)
+            for (i = 0; i < b->row_count; i++, seen++)
+                CHECK(b->columns[0].integers[i] == (seen ? 999 : 1000));
+        CHECK(seen == 51);
+    }
+    CHECK(db_join_stats(s, 0, &stats) && stats.candidates == 100);
+    CHECK(db_bind_integer(s, 1, 1) == DB_OK && db_execute(s) == DB_OK);
+    CHECK(db_next(s, &b) == DB_ROW && b->row_count == 1 && db_next(s, &b) == DB_DONE);
+    db_finalize(s);
+    s = prepare(db, "SELECT a.id FROM a CROSS JOIN b ORDER BY ROW_ID(a),b.id DESC FETCH FIRST ROW WITH TIES");
+    CHECK(!strstr(db_explain(s), "ROW ID ASC"));
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 1);
+    db_finalize(s);
+    scalar(db, "SELECT COUNT(DISTINCT a.id) FROM a LEFT JOIN b ON a.id=b.id AND b.id<5", DB_INTEGER, 1000);
     close_db(db);
 }
 

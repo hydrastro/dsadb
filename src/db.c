@@ -468,6 +468,7 @@ static void restart_cursor(db_stmt_t *stmt)
     stmt->point_row = DB_NONE; stmt->cancelled = 0;
     stmt->covered_count = stmt->filtered_prefixes = 0;
     if (stmt->point_columns) return;
+    stmt->limit_left_id = 0;
     stmt->join_floor = stmt->drain_join = 0;
     stmt->join_depth = stmt->result_position = 0;
     stmt->materialized = stmt->ties_done = 0;

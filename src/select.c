@@ -351,6 +351,10 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
         if (s->join_depth == s->join_floor) {
             status = left_next(s, &row);
             if (status == DB_ROW) {
+                if (s->limit_left_id && s->left_id != s->limit_left_id) {
+                    s->ties_done = 1;
+                    return DB_DONE;
+                }
                 if (s->left_filters) {
                     status = filter_prefix(s, s->left_filters, row);
                     if (status == DB_DONE) continue;
@@ -1392,6 +1396,8 @@ db_status_t db_fetch_select(db_stmt_t *s)
                 if (status != DB_ROW) return status;
             }
             if (s->matched++ < s->offset) continue;
+            if (s->with_ties && s->id_order && s->emitted == s->limit - 1)
+                s->limit_left_id = s->left_id;
             for (i = 0; i < s->batch.column_count; i++) {
                 if (s->distinct) value = s->candidate[i];
                 else {

@@ -377,7 +377,7 @@ struct db_stmt {
     db_program_t *having_predicate;
     db_stage_filter_t *left_filters;
     unsigned long filtered_prefixes;
-    unsigned long left_id;
+    unsigned long left_id, limit_left_id;
     int lookup_row_id, id_order; /* -1 descending, +1 ascending, 0 unspecified. */
     size_t left_width, input_width, join_depth;
     size_t drain_join, join_floor;

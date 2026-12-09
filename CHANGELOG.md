@@ -1,3 +1,18 @@
+# 0.35.0 — streaming ordered joins and scaling reports
+
+- Stream left ROW_ID ordering across eligible INNER, LEFT and CROSS joins
+  on resident tables, live paged readers and snapshots. Stop after a bounded
+  result or the last tied left-row group. Recognize uniqueness through joins
+  on a right primary key for DISTINCT, distinct aggregates and FETCH.
+- Add a Nix scaling runner that provisions private PostgreSQL and MariaDB
+  alongside DSADB and SQLite. Add offline throughput and p95 plots, median
+  summaries, single-worker speedup, and partial reports on measurement errors.
+- Run the durable update, rollback and mixed workloads on DSADB live
+  databases with one worker. Check the final counter after reopening the
+  database. Use shared snapshots for parallel DSADB reads.
+- Compute benchmark reference sums and ordered results from the generated
+  data pattern, avoiding row-sized setup arrays and full sorts.
+
 # 0.34.0 — staged join filters and runtime counters
 
 - Move eligible WHERE conjuncts to the earliest completed join prefix,
