@@ -1164,7 +1164,7 @@ static int bare_alias(const parser_t *p)
 {
     static const char *const reserved[] = {
         "from", "where", "group", "having", "order", "limit", "offset",
-        "join", "inner", "left", "cross", "on", "right", "full", "outer",
+        "join", "inner", "semi", "anti", "left", "cross", "on", "right", "full", "outer",
         "natural", "using", "union", "intersect", "except", "window", "fetch"
     };
     size_t i;
@@ -1255,9 +1255,16 @@ static void from_clause(parser_t *p)
         memset(&join, 0, sizeof(join));
         join.probe = join.hash_column = DB_NONE;
         join.natural = take_keyword(p, "natural");
-        if (take_keyword(p, "left")) {
-            take_keyword(p, "outer");
-            join.kind = JOIN_LEFT;
+        if (keyword(p, "left") || keyword(p, "semi") || keyword(p, "anti")) {
+            take_keyword(p, "left");
+            if (keyword(p, "semi") || keyword(p, "anti")) {
+                join.kind = keyword(p, "semi") ? JOIN_SEMI : JOIN_ANTI;
+                advance(p);
+                s->has_named_joins = 1;
+            } else {
+                take_keyword(p, "outer");
+                join.kind = JOIN_LEFT;
+            }
         } else if (keyword(p, "right") || keyword(p, "full")) {
             join.kind = keyword(p, "right") ? JOIN_RIGHT : JOIN_FULL;
             advance(p);

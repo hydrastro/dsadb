@@ -22,7 +22,7 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
     }
     found = 0;
     for (source = 0; table; source++) {
-        if (!expr->qualifier || strcmp(expr->qualifier, alias) == 0) {
+        if (alias && (!expr->qualifier || strcmp(expr->qualifier, alias) == 0)) {
             for (i = 0; i < ds_vec_size(&table->columns); i++) {
                 column = (db_column_t *)ds_vec_at(&table->columns, i);
                 if (strcmp(column->name, expr->name) != 0) continue;
@@ -35,7 +35,7 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
         if (source == ds_vec_size(&s->joins)) break;
         join = (db_join_t *)ds_vec_at(&s->joins, source);
         table = join->table;
-        alias = join->alias;
+        alias = join->hidden ? NULL : join->alias;
         start = join->start;
     }
     return found ? DB_OK : db_fail(s->db, DB_NOT_FOUND, expr->offset, "unknown column");
@@ -48,8 +48,13 @@ static db_status_t bind_row_id(db_stmt_t *s, db_expr_t *expr)
     if (!s->table || (s->kind == ST_INSERT && !s->binding_upsert))
         return db_fail(s->db, DB_NOT_FOUND, expr->offset, "ROW_ID requires a stored input row");
     expr->value.type = DB_BIGINT;
-    if (!expr->qualifier && ds_vec_size(&s->joins))
-        return db_fail(s->db, DB_TYPE, expr->offset, "qualify ROW_ID in a join");
+    if (!expr->qualifier) {
+        for (i = 0; i < ds_vec_size(&s->joins); i++) {
+            join = (db_join_t *)ds_vec_at(&s->joins, i);
+            if (join->table && !join->hidden)
+                return db_fail(s->db, DB_TYPE, expr->offset, "qualify ROW_ID in a join");
+        }
+    }
     if (!expr->qualifier || !strcmp(expr->qualifier, s->alias)) {
         if (s->series || s->info)
             return db_fail(s->db, DB_TYPE, expr->offset, "source has no stored ROW_ID");
@@ -59,7 +64,7 @@ static db_status_t bind_row_id(db_stmt_t *s, db_expr_t *expr)
     for (i = 0; i < ds_vec_size(&s->joins); i++) {
         join = (db_join_t *)ds_vec_at(&s->joins, i);
         if (!join->table) break;
-        if (!strcmp(expr->qualifier, join->alias)) {
+        if (!join->hidden && !strcmp(expr->qualifier, join->alias)) {
             if (join->info)
                 return db_fail(s->db, DB_TYPE, expr->offset, "source has no stored ROW_ID");
             expr->index = i + 1;
@@ -378,7 +383,7 @@ static db_status_t expand_star(db_stmt_t *s)
             }
             for (j = 0; j < ds_vec_size(&s->joins) && status == DB_OK; j++) {
                 join = (db_join_t *)ds_vec_at(&s->joins, j);
-                if (!name || strcmp(join->alias, name) == 0) {
+                if (!join->hidden && (!name || strcmp(join->alias, name) == 0)) {
                     qualifier_found = 1;
                     status = append_columns(s, &out, join->table, join->alias, p->star_edits);
                 }
@@ -753,7 +758,7 @@ static db_status_t plan_equality(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
 
 static db_status_t bind_joins(db_stmt_t *s)
 {
-    size_t i, j;
+    size_t i, j, prefix_columns;
     db_join_t *join, *earlier;
     db_status_t status;
     s->input_width = s->left_width;
@@ -768,13 +773,14 @@ static db_status_t bind_joins(db_stmt_t *s)
             return db_fail(s->db, DB_TYPE, 0, "duplicate table qualifier");
         for (j = 0; j < i; j++) {
             earlier = (db_join_t *)ds_vec_at(&s->joins, j);
-            if (strcmp(earlier->alias, join->alias) == 0)
+            if (!earlier->hidden && strcmp(earlier->alias, join->alias) == 0)
                 return db_fail(s->db, DB_TYPE, 0, "duplicate table qualifier");
         }
         status = bind_table(s, join->name, join->info, &join->table, &join->width);
         if (status != DB_OK) return status;
         join->start = s->input_width;
         s->input_width += join->width;
+        prefix_columns = ds_vec_size(&s->visible);
         if (s->has_named_joins) {
             status = db_visible_join(s, join);
             if (status != DB_OK) return status;
@@ -783,6 +789,10 @@ static db_status_t bind_joins(db_stmt_t *s)
         if (status != DB_OK) return status;
         status = plan_equality(s, join, join->on);
         if (status != DB_OK) return status;
+        if (join->kind == JOIN_SEMI || join->kind == JOIN_ANTI) {
+            join->hidden = 1;
+            ds_vec_resize(&s->visible, prefix_columns, NULL);
+        }
         if (join->table->disk) {
             s->transient_rows = 1;
             join->page_probe = join->probe != DB_NONE && join->hash_column == DB_NONE &&
@@ -804,7 +814,9 @@ static const char *join_description(db_join_t *j)
         { " | LEFT JOIN NESTED LOOP", " | LEFT JOIN USING INTEGER PRIMARY KEY", " | LEFT HASH JOIN", " | LEFT HASH JOIN (COMPOSITE KEY)" },
         { " | CROSS JOIN NESTED LOOP", "", "", "" },
         { " | RIGHT JOIN NESTED LOOP", " | RIGHT JOIN USING INTEGER PRIMARY KEY", " | RIGHT HASH JOIN", " | RIGHT HASH JOIN (COMPOSITE KEY)" },
-        { " | FULL JOIN NESTED LOOP", " | FULL JOIN USING INTEGER PRIMARY KEY", " | FULL HASH JOIN", " | FULL HASH JOIN (COMPOSITE KEY)" }
+        { " | FULL JOIN NESTED LOOP", " | FULL JOIN USING INTEGER PRIMARY KEY", " | FULL HASH JOIN", " | FULL HASH JOIN (COMPOSITE KEY)" },
+        { " | SEMI JOIN NESTED LOOP", " | SEMI JOIN USING INTEGER PRIMARY KEY", " | SEMI HASH JOIN", " | SEMI HASH JOIN (COMPOSITE KEY)" },
+        { " | ANTI JOIN NESTED LOOP", " | ANTI JOIN USING INTEGER PRIMARY KEY", " | ANTI HASH JOIN", " | ANTI HASH JOIN (COMPOSITE KEY)" }
     };
     return plans[j->kind][j->hash_column != DB_NONE ? (j->key_count > 1 ? 3 : 2) : j->probe != DB_NONE ? 1 : 0];
 }
@@ -816,8 +828,11 @@ static void plan_id_order(db_stmt_t *s)
     db_projection_t *projection;
     db_program_t *program;
     db_instruction_t *ins;
-    if (!s->table || s->grouped || s->distinct || ds_vec_size(&s->joins) ||
+    size_t i;
+    if (!s->table || s->grouped || s->distinct ||
         ds_vec_size(&s->order) != 1) return;
+    for (i = 0; i < ds_vec_size(&s->joins); i++)
+        if (!((db_join_t *)ds_vec_at(&s->joins, i))->hidden) return;
     key = (db_order_t *)ds_vec_at(&s->order, 0);
     program = key->program;
     if (!program) {
@@ -826,7 +841,7 @@ static void plan_id_order(db_stmt_t *s)
     }
     if (!program || ds_vec_size(&program->code) != 1) return;
     ins = (db_instruction_t *)ds_vec_at(&program->code, 0);
-    if (ins->op != OP_ROW_ID) return;
+    if (ins->op != OP_ROW_ID || ins->index != 0) return;
     s->id_order = key->descending ? -1 : 1;
     s->with_ties = 0;
     s->result_width = ds_vec_size(&s->projections);

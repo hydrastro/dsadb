@@ -76,6 +76,8 @@ static db_status_t merge_column(db_stmt_t *s, db_join_t *join, ds_vec_t *out,
         !db_can_assign_type(column->type,left->column->type))
         return db_fail(s->db, DB_TYPE, offset, "incompatible types in named join columns");
     used[right] = 1;
+    if (join->kind == JOIN_SEMI || join->kind == JOIN_ANTI)
+        return db_join_add_key(s, join, left->slot, right, 0, DB_NONE, DB_NULL);
     merged = *left;
     left->merged = 1;
     slot = DB_NONE;
@@ -114,6 +116,10 @@ db_status_t db_visible_join(db_stmt_t *s, db_join_t *join)
     } else {
         for (item = join->using_columns; item && status == DB_OK; item = item->next)
             status = merge_column(s, join, &out, used, right_column(join, item->name), item->offset);
+    }
+    if (join->kind == JOIN_SEMI || join->kind == JOIN_ANTI) {
+        ds_vec_destroy(&out);
+        return status;
     }
     for (i = 0; status == DB_OK && i < ds_vec_size(&s->visible); i++) {
         v = (db_visible_column_t *)ds_vec_at(&s->visible, i);

@@ -2460,8 +2460,25 @@ static void test_profile_and_interrupt(void)
     close_db(db);
 }
 
+static void test_existence_joins(void)
+{
+    db_t *db;
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE a(k INTEGER)");
+    execute(db, "CREATE TABLE b(k INTEGER, v INTEGER)");
+    execute(db, "INSERT INTO a VALUES(1),(1),(2),(NULL)");
+    execute(db, "INSERT INTO b VALUES(1,0),(1,1),(NULL,1)");
+    scalar(db, "SELECT COUNT(*) FROM a SEMI JOIN b USING(k)", DB_INTEGER, 2);
+    scalar(db, "SELECT COUNT(*) FROM a NATURAL LEFT ANTI JOIN b", DB_INTEGER, 2);
+    scalar(db, "SELECT COUNT(*) FROM a LEFT SEMI JOIN b ON a.k=b.k AND b.v=1", DB_INTEGER, 2);
+    scalar(db, "SELECT COUNT(*) FROM a ANTI JOIN b ON a.k IS NOT DISTINCT FROM b.k", DB_INTEGER, 1);
+    scalar(db, "SELECT COUNT(*) FROM a SEMI JOIN b USING(k) ANTI JOIN b ON a.k=b.v", DB_INTEGER, 0);
+    close_db(db);
+}
+
 int main(void)
 {
+    test_existence_joins();
     test_profile_and_interrupt();
     test_adaptive_key_range();
     test_indexed_point_reads();

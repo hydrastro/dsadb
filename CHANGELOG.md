@@ -1,3 +1,13 @@
+# 0.30.0 — semi and anti joins
+
+- Add SEMI and ANTI joins to resident and paged query execution, including
+  LEFT SEMI/ANTI, NATURAL and USING. Stop after the first qualifying match.
+- Reuse primary-key probes, hash joins and streaming scans. Hash existence
+  tests on a single equality or named keys need one representative per key.
+  Conditions with residual predicates retain duplicate candidates.
+- Preserve left ROW_ID order through sequences of semi/anti joins, allowing
+  ordered LIMIT queries on that ID to stream directly.
+
 # 0.29.0 — projection, grouping and ordering shorthand
 
 - Add SELECT * EXCLUDE (names), EXCEPT (names) and REPLACE (expr AS name).

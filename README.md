@@ -1,6 +1,23 @@
-# DSA DB 0.29.0
+# DSA DB 0.30.0
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Querying for matches and missing matches
+
+```sql
+SELECT c.* FROM customers c SEMI JOIN orders o ON o.customer_id = c.id;
+SELECT c.* FROM customers c ANTI JOIN orders o ON o.customer_id = c.id;
+```
+
+A semi join returns each left input row once if any right row satisfies
+the condition. An anti join returns each left input row with zero matches.
+Duplicate left rows keep their multiplicity. For nullable keys, use
+`IS NOT DISTINCT FROM` in the ON clause if two NULLs should match.
+
+Both joins accept `ON`, `USING` and `NATURAL`, and the spellings
+`LEFT SEMI JOIN` and `LEFT ANTI JOIN`. Right-side columns are in scope
+while evaluating the join condition. The output contains only the left
+columns, including for wildcard expansion and subsequent joins.
 
 ### Selecting, grouping and sorting projected columns
 

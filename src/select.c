@@ -80,8 +80,12 @@ static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
         return s->db->error.code;
     i = ds_vec_size(&join_input(join)->rows);
     if (!i) return DB_OK;
-    hash->next = (size_t *)db_calloc(s->db, i, sizeof(*hash->next));
-    if (!hash->next) return db_alloc_error(s->db);
+    /* For an existence test on the hash key alone any representative
+     * proves the match. Residual ON conditions still need duplicate chains. */
+    if (!join->hidden || (join->on && join->on->op != OP_EQ && join->on->op != OP_NOT_DISTINCT)) {
+        hash->next = (size_t *)db_calloc(s->db, i, sizeof(*hash->next));
+        if (!hash->next) return db_alloc_error(s->db);
+    }
     /* Reverse insertion preserves scan order within a duplicate-key chain. */
     while (i) {
         if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
@@ -92,7 +96,7 @@ static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
         if (!key) continue;
         head = (size_t *)ds_swiss_map_emplace(&hash->heads, key, &inserted);
         if (!head) return db_alloc_error(s->db);
-        hash->next[i] = inserted ? 0 : *head;
+        if (hash->next) hash->next[i] = inserted ? 0 : *head;
         *head = i + 1;
     }
     return DB_OK;
@@ -116,7 +120,7 @@ static db_value_t *right_candidate(db_join_t *join, const db_value_t *row, size_
             i = *hit;
         }
         i--;
-        join->position = join->hash->next[i] ? join->hash->next[i] : DB_NONE;
+        join->position = join->hash->next && join->hash->next[i] ? join->hash->next[i] : DB_NONE;
         *slot = i;
         return db_slot(join_input(join), i)->row;
     }
@@ -373,7 +377,15 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
             }
             join->stats.matches++;
             join->matched = 1;
-        } else if ((join->kind == JOIN_LEFT || join->kind == JOIN_FULL) && !join->matched && !join->extended) {
+            if (join->kind == JOIN_SEMI || join->kind == JOIN_ANTI) {
+                /* No right values survive this stage, including borrowed
+                 * page-backed text. Stop probing this prefix on its first match. */
+                memset(dest, 0, join->width * sizeof(*dest));
+                join->current_id = 0;
+                join->extended = 1;
+                if (join->kind == JOIN_ANTI) continue;
+            }
+        } else if ((join->kind == JOIN_LEFT || join->kind == JOIN_FULL || join->kind == JOIN_ANTI) && !join->matched && !join->extended) {
             memset(dest, 0, join->width * sizeof(*dest));
             join->extended = 1;
             join->current_id = 0;

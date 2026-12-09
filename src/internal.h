@@ -119,7 +119,7 @@ typedef enum db_time_unit {
 
 typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_EVERY, AGG_BOOL_OR, AGG_AVG,
     AGG_BIT_AND, AGG_BIT_OR, AGG_BIT_XOR, AGG_COUNT_IF } db_aggregate_kind_t;
-typedef enum db_join_kind { JOIN_NONE, JOIN_INNER, JOIN_LEFT, JOIN_CROSS, JOIN_RIGHT, JOIN_FULL } db_join_kind_t;
+typedef enum db_join_kind { JOIN_NONE, JOIN_INNER, JOIN_LEFT, JOIN_CROSS, JOIN_RIGHT, JOIN_FULL, JOIN_SEMI, JOIN_ANTI } db_join_kind_t;
 
 typedef struct db_expr {
     db_op_t op;
@@ -209,6 +209,7 @@ typedef struct db_join_key {
 typedef struct db_join {
     db_info_kind_t info;
     db_join_kind_t kind;
+    int hidden; /* right input is out of scope after a semi/anti join */
     char *name, *alias;
     db_table_t *table;
     size_t cached_block;
