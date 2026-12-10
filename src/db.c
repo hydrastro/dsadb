@@ -275,8 +275,12 @@ int db_join_stats(const db_stmt_t *stmt, size_t stage, db_join_stats_t *out)
 
 size_t db_parameter_count(const db_stmt_t *stmt)
 {
+    const db_derived_t *d;
+    size_t count;
     if (!stmt) return 0;
-    return ds_vec_size(&stmt->parameters) + db_parameter_count(stmt->insert_source);
+    count = ds_vec_size(&stmt->parameters) + db_parameter_count(stmt->insert_source);
+    for (d = stmt->sources; d; d = d->next) count += d->parameters;
+    return count;
 }
 size_t db_column_count(const db_stmt_t *stmt)
 {
@@ -300,6 +304,7 @@ static db_status_t bind_value(db_stmt_t *stmt, size_t index, const db_value_t *v
 {
     db_parameter_t *parameter;
     db_value_t copy;
+    db_derived_t *d;
     if (stmt == NULL) return DB_ERROR;
     db_clear_error(stmt->db);
     if (stmt->state == ST_RUNNING) return db_fail(stmt->db, DB_BUSY, 0, "reset the cursor before binding");
@@ -308,6 +313,11 @@ static db_status_t bind_value(db_stmt_t *stmt, size_t index, const db_value_t *v
         source_count = db_parameter_count(stmt->insert_source);
         if (index <= source_count) return bind_value(stmt->insert_source, index, value);
         index -= source_count;
+    }
+    for (d = stmt->sources; d && index > d->preceding; d = d->next) {
+        if (index - d->preceding <= d->parameters)
+            return bind_value(d->query, index - d->preceding, value);
+        index -= d->parameters;
     }
     if (index == 0 || index > ds_vec_size(&stmt->parameters))
         return db_fail(stmt->db, DB_RANGE, 0, "parameter index out of range");
@@ -393,12 +403,19 @@ db_status_t db_bind_text(db_stmt_t *stmt, size_t index, const char *text, size_t
 db_status_t db_clear_bindings(db_stmt_t *stmt)
 {
     size_t i;
+    db_derived_t *d;
     db_parameter_t *parameter;
     if (stmt == NULL) return DB_ERROR;
     if (stmt->state == ST_RUNNING) return db_fail(stmt->db, DB_BUSY, 0, "reset the cursor before binding");
     if (stmt->insert_source) {
         db_status_t status;
         status = db_clear_bindings(stmt->insert_source);
+        if (status != DB_OK) return status;
+    }
+    for (d = stmt->sources; d; d = d->next) {
+        db_status_t status;
+        if (!d->query) continue;
+        status = db_clear_bindings(d->query);
         if (status != DB_OK) return status;
     }
     stmt->binding_types_valid = 0;
@@ -409,12 +426,30 @@ db_status_t db_clear_bindings(db_stmt_t *stmt)
     return DB_OK;
 }
 
+static void clear_sources(db_stmt_t *stmt)
+{
+    size_t i;
+    db_derived_t *d;
+    for (d = stmt->sources; d; d = d->next) {
+        db_table_t *t;
+        d->ready = 0;
+        t = d->table;
+        if (!t) continue;
+        for (i = 0; i < ds_vec_size(&t->rows); i++)
+            db_row_destroy(stmt->db, db_slot(t, i)->row, ds_vec_size(&t->columns));
+        ds_vec_destroy(&t->rows);
+        ds_vec_init(&t->rows, sizeof(db_row_slot_t), &stmt->db->context);
+        t->last_id = 0;
+    }
+}
+
 static void release_guard(db_stmt_t *stmt)
 {
     size_t i;
     if (stmt->read_guard && stmt->point_columns) {
         stmt->db->readers--;
         stmt->read_guard = 0;
+        if (stmt->sources) clear_sources(stmt);
         return;
     }
     if (stmt->read_guard) {
@@ -442,6 +477,7 @@ static void release_guard(db_stmt_t *stmt)
         stmt->db->readers--;
         stmt->read_guard = 0;
     }
+    if (stmt->sources) clear_sources(stmt);
 }
 
 /* Internal restart keeps result capacity for a repeated prepared query.
@@ -554,26 +590,32 @@ void db_finalize(db_stmt_t *stmt)
         ds_vec_destroy(&stmt->table->columns);
         stmt->table=NULL;
     }
-    chunk = stmt->chunks;
-    while (chunk != NULL) {
-        next = chunk->next;
-        ds_arena_destroy(&chunk->arena, &db->context);
-        db_free(db, chunk); chunk = next;
-    }
-    if (stmt->table != NULL) {
+    if (!stmt->left_derived && stmt->table != NULL) {
         stmt->table->plan_refs--;
         if ((stmt->table->detached || stmt->table->info) && !stmt->table->plan_refs) db_table_destroy(db, stmt->table);
     }
     for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
         db_join_t *join;
         join = (db_join_t *)ds_vec_at(&stmt->joins, i);
-        if (join->table) {
+        if (!join->derived && join->table) {
             join->table->plan_refs--;
             if ((join->table->detached || join->table->info) && !join->table->plan_refs) db_table_destroy(db, join->table);
         }
     }
     ds_vec_destroy(&stmt->visible);
     ds_vec_destroy(&stmt->joins);
+    {
+        db_derived_t *d;
+        /* Referencing queries borrow earlier definitions' tables. */
+        for (d = stmt->sources; d; d = d->next) db_finalize(d->query);
+        for (d = stmt->sources; d; d = d->next) db_table_destroy(db, d->table);
+    }
+    chunk = stmt->chunks;
+    while (chunk != NULL) {
+        next = chunk->next;
+        ds_arena_destroy(&chunk->arena, &db->context);
+        db_free(db, chunk); chunk = next;
+    }
     db->statements--;
     db_free(db, stmt);
 }
@@ -646,10 +688,25 @@ static void rows_destroy(db_t *db, ds_vec_t *rows, size_t width)
     ds_vec_destroy(rows);
 }
 
-static db_status_t insert_rows(db_stmt_t *stmt, db_change_t *record)
+/* Text borrows the batch buffer until the caller copies the cell. */
+static db_status_t vector_cell(db_t *db, const db_vector_t *v, size_t i, db_value_t *out)
+{
+    db_value_clear(out);
+    if (!v->valid[i]) return DB_OK;
+    out->type = v->type;
+    if (v->type == DB_TEXT) out->u.basic.text = v->texts[i];
+    else if (db_is_temporal(v->type))
+        return db_parse_temporal(db, v->texts[i].data, v->texts[i].size, v->type, 0, out);
+    else if (db_is_wide(v->type))
+        return db_parse_number(db, v->texts[i].data, v->texts[i].size, 0, v->type, 0, out);
+    else out->u.basic.integer = v->integers[i];
+    return DB_OK;
+}
+
+static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *record,
+                               const unsigned char *infer_scale)
 {
     db_t *db;
-    db_table_t *table;
     ds_vec_t pending;
     ds_rh_map_t keys;
     ds_rh_map_config_t config;
@@ -673,7 +730,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_change_t *record)
     size_t defaults[DB_MAX_COLUMNS];
     unsigned char supplied[DB_MAX_COLUMNS];
     db_key_t key;
-    db = stmt->db; table = stmt->table;
+    db = stmt->db;
     width = ds_vec_size(&table->columns);
     count = stmt->default_values ? 1 : ds_vec_size(&stmt->write_exprs) / stmt->insert_width;
     batch = NULL;
@@ -691,7 +748,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_change_t *record)
     memset(&keys, 0, sizeof(keys));
     status = DB_OK; published = 0;
     if (ds_rh_map_init(&keys, &config, 0) != DS_OK) { status = db_alloc_error(db); goto done; }
-    if (stmt->insert_source) {
+    if (stmt->insert_source && stmt->kind == ST_INSERT) {
         status = execute_at(stmt->insert_source,&stmt->clock_value);
         if (status != DB_OK) goto done;
         for (j = 0; j < stmt->insert_width; j++) {
@@ -730,29 +787,22 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_change_t *record)
         for (j = 0; j < stmt->insert_width; j++) {
             slot = targets == NULL ? j : targets[j].column;
             if (batch) {
-                vector = &batch->columns[j];
-                db_value_clear(&value);
-                if (vector->valid[source_row]) {
-                    value.type = vector->type;
-                    if (value.type == DB_TEXT) value.u.basic.text = vector->texts[source_row];
-                    else if (db_is_temporal(value.type)) {
-                        status = db_parse_temporal(db,vector->texts[source_row].data,
-                                vector->texts[source_row].size,value.type,0,&value);
-                        if (status != DB_OK) goto done;
-                    } else if (db_is_wide(value.type)) {
-                        status = db_parse_number(db,vector->texts[source_row].data,
-                                vector->texts[source_row].size,0,value.type,0,&value);
-                        if (status != DB_OK) goto done;
-                    } else value.u.basic.integer = vector->integers[source_row];
-                }
+                status = vector_cell(db, &batch->columns[j], source_row, &value);
+                if (status != DB_OK) goto done;
             } else {
                 program = *(db_program_t **)ds_vec_at(&stmt->programs, i * stmt->insert_width + j);
                 status = db_eval(stmt, program, NULL, &value);
                 if (status != DB_OK) goto done;
             }
             column = (db_column_t *)ds_vec_at(&table->columns, slot);
-            status = db_copy_cell(db, column, &value, &row[slot]);
-            if (status != DB_OK) goto done;
+            if (infer_scale && infer_scale[slot] && value.type == DB_DECIMAL) {
+                /* Keep the exact coefficient until the common scale is known. */
+                if (value.u.num.scale > column->scale) column->scale = value.u.num.scale;
+                row[slot] = value;
+            } else {
+                status = db_copy_cell(db, column, &value, &row[slot]);
+                if (status != DB_OK) goto done;
+            }
         }
         if (batch) source_row++;
         if (stmt->upsert) continue;
@@ -772,6 +822,18 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_change_t *record)
     if (stmt->upsert) { status = db_upsert(stmt, &pending); goto done; }
     count = ds_vec_size(&pending);
     if (!count) goto done;
+    if (infer_scale) for (j = 0; j < width; j++) {
+        if (!infer_scale[j]) continue;
+        column = (db_column_t *)ds_vec_at(&table->columns, j);
+        for (i = 0; i < count; i++) {
+            if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; goto done; }
+            row = *(db_value_t **)ds_vec_at(&pending, i);
+            value = row[j];
+            if (value.type == DB_NULL || value.u.num.scale == column->scale) continue;
+            status = db_copy_cell(db, column, &value, &row[j]);
+            if (status != DB_OK) goto done;
+        }
+    }
     if (count > DB_ROW_ID_MAX - table->last_id || count > DB_NONE - ds_vec_size(&table->rows)) {
         status = db_fail(db, DB_LIMIT, 0, "row count overflow"); goto done;
     }
@@ -803,7 +865,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_change_t *record)
         slot->id = ++table->last_id;
     }
     stmt->changes = count;
-    if (db->transaction || db->live != NULL) {
+    if (stmt->kind == ST_CREATE || db->transaction || db->live != NULL) {
         /* Later updates in this transaction may replace these row slots.
          * The journal keeps a view of the values as originally inserted. */
         record->items = pending;
@@ -850,15 +912,283 @@ static db_status_t journal_create(db_stmt_t *s, db_change_t *change, int journal
     return DB_OK;
 }
 
+static db_status_t check_execution(db_stmt_t *stmt)
+{
+    size_t i;
+    db_program_t *program;
+    db_status_t status;
+    db_derived_t *d;
+    for (d = stmt->sources; d && !stmt->explain_only; d = d->next) {
+        status = check_execution(d->query);
+        if (status != DB_OK) return status;
+        for (i = 0; i < ds_vec_size(&d->table->columns); i++) {
+            db_projection_t *p;
+            db_column_t *c;
+            int type;
+            p = (db_projection_t *)ds_vec_at(&d->query->projections, i);
+            c = (db_column_t *)ds_vec_at(&d->table->columns, i);
+            type = d->query->values_query ? p->values_type : p->program->type;
+            if (type != DB_NULL && type != (int)c->type)
+                return db_fail(stmt->db, DB_TYPE, 0, "derived column type changed; use CAST");
+        }
+    }
+    if (stmt->table && stmt->table->detached)
+        return db_fail(stmt->db, DB_STATE, 0, "table is no longer in the catalog; prepare again");
+    for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
+        db_join_t *join;
+        join = (db_join_t *)ds_vec_at(&stmt->joins, i);
+        if (join->table->detached)
+            return db_fail(stmt->db, DB_STATE, 0, "table is no longer in the catalog; prepare again");
+    }
+    if (stmt->kind != ST_SELECT && stmt->db->readers != 0)
+        return db_fail(stmt->db, DB_BUSY, 0, "active read cursors block writes; reset or finalize them");
+    if (!stmt->binding_types_valid) {
+        for (i = 0; i < ds_vec_size(&stmt->programs); i++) {
+            program = *(db_program_t **)ds_vec_at(&stmt->programs, i);
+            status = db_check_program(stmt, program, !stmt->explain_only);
+            if (status != DB_OK) return status;
+        }
+        if (stmt->kind == ST_UPDATE || stmt->upsert) {
+            status = db_check_assignments(stmt);
+            if (status != DB_OK) return status;
+        }
+        if (stmt->values_query) {
+            status = db_values_types(stmt);
+            if (status != DB_OK) return status;
+        }
+        stmt->binding_types_valid = 1;
+    }
+    return DB_OK;
+}
+
+/* Type modifiers belong to the result. Keys, defaults and NOT NULL belong
+ * to the source relation and need not hold after a join or projection. */
+static db_column_t *input_column(db_stmt_t *s, size_t slot)
+{
+    size_t i;
+    db_join_t *join;
+    if (s->table && slot < ds_vec_size(&s->table->columns))
+        return (db_column_t *)ds_vec_at(&s->table->columns, slot);
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        join = (db_join_t *)ds_vec_at(&s->joins, i);
+        if (slot >= join->start && slot - join->start < join->width)
+            return (db_column_t *)ds_vec_at(&join->table->columns, slot - join->start);
+    }
+    return NULL;
+}
+
+static unsigned char decimal_scale(db_stmt_t *s, db_instruction_t *ins)
+{
+    db_parameter_t *parameter;
+    if (ins->op == OP_PARAM) {
+        parameter = (db_parameter_t *)ds_vec_at(&s->parameters, ins->index);
+        return parameter->value.type == DB_DECIMAL ? parameter->value.u.num.scale : 0;
+    }
+    if (ins->value.type != DB_DECIMAL) return 0;
+    if (ins->op == OP_LITERAL) return ins->value.u.num.scale;
+    if (ins->op == OP_CAST || ins->op == OP_TRY_CAST) return ins->value.u.cast.scale;
+    return 0;
+}
+
+/* Return true for a decimal whose final scale depends on the result rows.
+ * Recompute on each execution because a bound parameter can change type. */
+static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
+{
+    db_projection_t *p;
+    db_program_t *program;
+    db_instruction_t *ins;
+    db_column_t *in;
+    db_group_key_t *group;
+    char *name;
+    size_t width;
+    unsigned char scale;
+    name = out->name;
+    memset(out, 0, sizeof(*out));
+    out->name = name;
+    p = (db_projection_t *)ds_vec_at(&s->projections, i);
+    out->type = (db_type_t)(s->values_query ? p->values_type : p->program->type);
+    if (out->type == DB_DECIMAL) out->precision = DB_PRECISION;
+    if (out->type == DB_TIME || out->type == DB_TIMESTAMP) out->precision = 6;
+    width = ds_vec_size(&s->projections);
+    if (s->values_query && ds_vec_size(&s->programs) > width) {
+        if (out->type != DB_DECIMAL) return 0;
+        for (; i < ds_vec_size(&s->programs); i += width) {
+            program = *(db_program_t **)ds_vec_at(&s->programs, i);
+            scale = decimal_scale(s, (db_instruction_t *)ds_vec_back(&program->code));
+            if (scale > out->scale) out->scale = scale;
+        }
+        return 1;
+    }
+    ins = (db_instruction_t *)ds_vec_back(&p->program->code);
+    if (ins->op == OP_GROUP) {
+        group = (db_group_key_t *)ds_vec_at(&s->groups, ins->index);
+        ins = (db_instruction_t *)ds_vec_back(&group->program->code);
+    }
+    if (ins->op == OP_COLUMN && (in = input_column(s, ins->index)) != NULL) {
+        out->char_limit = in->char_limit;
+        out->fixed_char = in->fixed_char;
+        out->smallint = in->smallint;
+        out->precision = in->precision;
+        out->scale = in->scale;
+        if (out->type == DB_DECIMAL && !out->precision) {
+            out->precision = DB_PRECISION;
+            return 1;
+        }
+    } else if (ins->op == OP_CAST || ins->op == OP_TRY_CAST) {
+        out->smallint = ins->value.u.cast.smallint;
+        out->precision = ins->value.u.cast.precision;
+        out->scale = ins->value.u.cast.scale;
+    } else if (out->type == DB_DECIMAL) {
+        out->scale = decimal_scale(s, ins);
+        return 1;
+    }
+    return 0;
+}
+
+db_status_t db_derived_schema(db_derived_t *d, char *alias, char **names, size_t count)
+{
+    db_column_t columns[DB_MAX_COLUMNS];
+    db_stmt_t *s;
+    db_projection_t *p;
+    size_t i, j, width;
+    s = d->query;
+    width = db_column_count(s);
+    if (width > DB_MAX_COLUMNS || count > width)
+        return db_fail(s->db, DB_LIMIT, 0, "derived column count out of range");
+    for (i = 0; i < width; i++) {
+        p = (db_projection_t *)ds_vec_at(&s->projections, i);
+        columns[i].name = i < count ? names[i] : p->name;
+        for (j = 0; j < i; j++)
+            if (!strcmp(columns[j].name, columns[i].name))
+                return db_fail(s->db, DB_CONSTRAINT, 0, "duplicate derived column name");
+        /* A private column can keep different decimal scales per row.
+         * Zero precision tells a later CREATE AS to infer a common scale. */
+        if (result_column(s, i, &columns[i])) columns[i].precision = 0;
+        if ((int)columns[i].type == DB_UNKNOWN)
+            return db_fail(s->db, DB_TYPE, 0, "use CAST to specify the derived column type");
+    }
+    return db_make_table(s->db, alias, columns, width, &d->table);
+}
+
+static db_status_t append_derived(db_derived_t *d, const db_batch_t *batch)
+{
+    size_t i, j, width;
+    db_t *db;
+    db_table_t *t;
+    db_row_slot_t slot;
+    db_value_t value;
+    db_column_t *column;
+    db_status_t status;
+    db = d->query->db;
+    t = d->table;
+    width = batch->column_count;
+    for (i = 0; i < batch->row_count; i++) {
+        if (DB_INTERRUPTED(db)) return DB_CANCELLED;
+        if (t->last_id == DB_ROW_ID_MAX)
+            return db_fail(db, DB_LIMIT, 0, "too many derived rows");
+        slot.id = ++t->last_id;
+        slot.row = (db_value_t *)db_calloc(db, width, sizeof(*slot.row));
+        if (!slot.row) return db_alloc_error(db);
+        if (ds_vec_push(&t->rows, &slot) != DS_OK) {
+            db_free(db, slot.row); return db_alloc_error(db);
+        }
+        for (j = 0; j < width; j++) {
+            status = vector_cell(db, &batch->columns[j], i, &value);
+            if (status != DB_OK) return status;
+            if (value.type == DB_TEXT) {
+                column = (db_column_t *)ds_vec_at(&t->columns, j);
+                status = db_copy_cell(db, column, &value, &slot.row[j]);
+                if (status != DB_OK) return status;
+            } else slot.row[j] = value;
+        }
+    }
+    return DB_OK;
+}
+
+/* A WITH definition can be referenced by siblings or deeper queries.
+ * Only its declaring statement clears the result on reset. */
+static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d)
+{
+    db_status_t status;
+    db_page_scan_stats_t pages;
+    const db_batch_t *batch;
+    if (d->ready) return DB_OK;
+    status = execute_at(d->query, &s->clock_value);
+    if (status != DB_OK) return status;
+    while ((status = db_next(d->query, &batch)) == DB_ROW) {
+        status = append_derived(d, batch);
+        if (status != DB_OK) break;
+    }
+    db_page_scan_stats(d->query, &pages);
+    db_add_page_stats(&s->page_stats, &pages);
+    db_reset(d->query);
+    if (status != DB_DONE) return status;
+    d->ready = 1;
+    return DB_OK;
+}
+
+/* Use the ordinary CREATE and INSERT journal records under one statement
+ * mark. A failed source or commit removes both, preserving earlier writes. */
+static db_status_t create_from_query(db_stmt_t *s)
+{
+    db_t *db;
+    db_table_t *table;
+    db_change_t entry, *record;
+    db_status_t status;
+    size_t i, mark;
+    unsigned char infer_scale[DB_MAX_COLUMNS];
+    db = s->db;
+    mark = ds_vec_size(&db->journal);
+    if (s->no_data) status = check_execution(s->insert_source);
+    else status = execute_at(s->insert_source, &s->clock_value);
+    if (status != DB_OK) return status;
+    for (i = 0; i < s->insert_width; i++) {
+        db_column_t *column;
+        column = (db_column_t *)ds_vec_at(&s->columns, i);
+        infer_scale[i] = result_column(s->insert_source, i, column);
+        if (column->type == DB_NULL) column->type = DB_TEXT;
+    }
+    memset(&entry, 0, sizeof(entry));
+    entry.kind = ST_CREATE;
+    if (ds_vec_push(&db->journal, &entry) != DS_OK) {
+        status = db_alloc_error(db); goto done;
+    }
+    record = (db_change_t *)ds_vec_back(&db->journal);
+    status = journal_create(s, record, 1);
+    if (status != DB_OK) { ds_vec_pop(&db->journal, NULL); goto done; }
+    if (!s->no_data) {
+        table = record->table;
+        entry.kind = ST_INSERT;
+        entry.table = table;
+        entry.name = table->name;
+        if (ds_vec_push(&db->journal, &entry) != DS_OK) {
+            status = db_alloc_error(db); goto done;
+        }
+        record = (db_change_t *)ds_vec_back(&db->journal);
+        status = insert_rows(s, table, record, infer_scale);
+        if (status != DB_OK || !s->changes) ds_vec_pop(&db->journal, NULL);
+        else record->count = s->changes;
+    }
+done:
+    db_reset(s->insert_source);
+    if (status == DB_OK && !db->transaction) status = db_finish_transaction(db);
+    if (status != DB_OK) {
+        db_undo_to(db, mark);
+        s->changes = 0;
+    }
+    return status;
+}
+
 static db_status_t execute_write(db_stmt_t *stmt)
 {
     db_t *db;
     db_change_t entry, *record;
     db_status_t status;
     db = stmt->db;
-    if (stmt->upsert) return insert_rows(stmt, NULL);
+    if (stmt->upsert) return insert_rows(stmt, stmt->table, NULL, NULL);
     if (stmt->if_not_exists && ds_rh_map_contains(&db->catalog, &stmt->table_name))
         return DB_OK;
+    if (stmt->kind == ST_CREATE && stmt->insert_source) return create_from_query(stmt);
     if (stmt->kind == ST_DROP && stmt->if_exists &&
         !ds_rh_map_contains(&db->catalog, &stmt->table_name)) return DB_OK;
     if (stmt->kind == ST_TRUNCATE && !ds_vec_size(&stmt->table->rows) &&
@@ -884,7 +1214,7 @@ static db_status_t execute_write(db_stmt_t *stmt)
         status = db_truncate_table(db, record);
         if (status == DB_OK)
             stmt->changes = ds_vec_size(&record->retired->rows) - record->retired->holes;
-    } else if (stmt->kind == ST_INSERT) status = insert_rows(stmt, record);
+    } else if (stmt->kind == ST_INSERT) status = insert_rows(stmt, stmt->table, record, NULL);
     else status = db_mutate(stmt, record);
     if (status != DB_OK) {
         if (record != &entry) ds_vec_pop(&db->journal, NULL);
@@ -1142,7 +1472,8 @@ static void probe_key_range(db_stmt_t *s)
     if (s->probe_count > 1)
         qsort(s->probe_slots, s->probe_count, sizeof(size_t), compare_slots);
     /* Conjunctions may contain additional conditions beyond the chosen bounds. */
-    exact = s->where->op == OP_BETWEEN || s->where->op == OP_BETWEEN_SYMMETRIC;
+    exact = s->where && !(s->group_input && s->having) &&
+            (s->where->op == OP_BETWEEN || s->where->op == OP_BETWEEN_SYMMETRIC);
     s->range_active = 1;
     s->probe_exact = exact && !ds_vec_size(&s->joins);
 }
@@ -1197,47 +1528,25 @@ static db_status_t start_series(db_stmt_t *s)
 static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
 {
     size_t i;
-    db_program_t *program;
     db_value_t value;
     const db_expr_t *lower, *upper;
     db_status_t status;
     if (stmt == NULL) return DB_ERROR;
     restart_cursor(stmt); db_clear_error(stmt->db);
     if (db_check_usable(stmt->db) != DB_OK) return stmt->db->error.code;
-    if (!stmt->explain_only && (stmt->uses_clock || (stmt->insert_source && stmt->insert_source->uses_clock))) {
-        if (clock) stmt->clock_value = *clock;
-        else {
-            status = db_read_clock(stmt->db,&stmt->clock_value);
-            if (status != DB_OK) goto failed;
-        }
+    if (clock) stmt->clock_value = *clock;
+    else if (!stmt->explain_only && (stmt->uses_clock ||
+             (!stmt->no_data && stmt->insert_source && stmt->insert_source->uses_clock))) {
+        status = db_read_clock(stmt->db,&stmt->clock_value);
+        if (status != DB_OK) goto failed;
     }
-    if (stmt->table && stmt->table->detached)
-        return db_fail(stmt->db, DB_STATE, 0, "table is no longer in the catalog; prepare again");
-    for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
-        db_join_t *join;
-        join = (db_join_t *)ds_vec_at(&stmt->joins, i);
-        if (join->table->detached)
-            return db_fail(stmt->db, DB_STATE, 0, "table is no longer in the catalog; prepare again");
-    }
-    if (stmt->kind != ST_SELECT && stmt->db->readers != 0)
-        return db_fail(stmt->db, DB_BUSY, 0, "active read cursors block writes; reset or finalize them");
-    if (!stmt->binding_types_valid) {
-        for (i = 0; i < ds_vec_size(&stmt->programs); i++) {
-            program = *(db_program_t **)ds_vec_at(&stmt->programs, i);
-            status = db_check_program(stmt, program, !stmt->explain_only);
-            if (status != DB_OK) goto failed;
-        }
-        if (stmt->kind == ST_UPDATE || stmt->upsert) {
-            status = db_check_assignments(stmt);
-            if (status != DB_OK) goto failed;
-        }
-        if (stmt->values_query) {
-            status = db_values_types(stmt);
-            if (status != DB_OK) goto failed;
-        }
-        stmt->binding_types_valid = 1;
-    }
+    status = check_execution(stmt);
+    if (status != DB_OK) goto failed;
     if (!stmt->explain_only) {
+        if (stmt->left_derived) {
+            status = materialize_source(stmt, stmt->left_derived);
+            if (status != DB_OK) goto failed;
+        }
         if (stmt->info) {
             status = db_info_refresh(stmt->db, stmt->table);
             if (status != DB_OK) goto failed;
@@ -1245,6 +1554,10 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
             db_join_t *join;
             join = (db_join_t *)ds_vec_at(&stmt->joins, i);
+            if (join->derived) {
+                status = materialize_source(stmt, join->derived);
+                if (status != DB_OK) goto failed;
+            }
             if (join->info) {
                 status = db_info_refresh(stmt->db, join->table);
                 if (status != DB_OK) goto failed;

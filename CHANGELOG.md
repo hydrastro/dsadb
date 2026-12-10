@@ -1,3 +1,30 @@
+# 0.39.0 — common table expressions and derived tables
+
+- Add nonrecursive WITH, chained definitions, nested scopes and query
+  inputs in FROM and JOIN. Support SELECT, TABLE and VALUES as sources.
+- Share each referenced definition across aliases within an execution.
+  Release intermediate rows at cursor completion or reset.
+- Preserve positional binding order, include child plans in EXPLAIN and
+  count nested page reads. Support the same queries in INSERT and CREATE AS.
+- Distinguish WITH NO DATA from WITH ORDINALITY after a series generator.
+
+# 0.38.0 — transactional CREATE TABLE AS
+
+- Materialize SELECT, TABLE and VALUES with optional column names,
+  IF NOT EXISTS and WITH [NO] DATA. Report the copied row count.
+- Keep source type modifiers on direct projections, infer bound types on
+  each execution and preserve fractional computed decimals.
+- Reuse the CREATE and INSERT journal records for atomic recovery and
+  savepoint rollback. The snapshot and WAL formats are unchanged.
+
+# 0.37.0 — primary-key dependencies and indexed HAVING
+
+- Use dependent columns from a table grouped by its primary key or ROW_ID
+  in SELECT, HAVING and ORDER BY. Resolve dependencies per input alias.
+- Use eligible HAVING equality, membership, tuple and interval predicates
+  to narrow the left source for streaming groups. Retain the complete
+  post-aggregation condition and any independent WHERE filters.
+
 # 0.36.0 — streaming aggregation by row identity
 
 - Stream singleton GROUP BY keys and reuse one aggregate state. Eliminate

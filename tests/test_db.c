@@ -1200,7 +1200,7 @@ static void test_relational_cursors(void)
     scalar(db, "SELECT COUNT(*) FILTER (WHERE n IS NOT NULL) FROM t", DB_INTEGER, 2);
     scalar(db, "SELECT SUM(1/0) FILTER (WHERE FALSE) FROM t", DB_NULL, 0);
     expect_error(db, "SELECT n, COUNT(*) FROM t GROUP BY n+1", DB_TYPE);
-    expect_error(db, "SELECT n AS id, COUNT(*) FROM t GROUP BY id", DB_TYPE);
+    CHECK(row_count(db, "SELECT n AS id, COUNT(*) FROM t GROUP BY id") == 3);
     expect_error(db, "SELECT COUNT(*) AS n FROM t GROUP BY 1", DB_TYPE);
     expect_error(db, "SELECT COUNT(*) FROM t GROUP BY 0", DB_RANGE);
     expect_error(db, "SELECT COUNT(*) FROM t GROUP BY 2", DB_RANGE);
@@ -1226,7 +1226,7 @@ static void test_relational_cursors(void)
     expect_error(db, "SELECT sum(DISTINCT s) FROM t", DB_TYPE);
     expect_error(db, "SELECT n, count(*) FROM t", DB_TYPE);
     expect_error(db, "SELECT count(*) FROM t ORDER BY s", DB_TYPE);
-    expect_error(db, "SELECT count(*) FROM t GROUP BY id HAVING s IS NULL", DB_TYPE);
+    scalar(db, "SELECT count(*) FROM t GROUP BY id HAVING s IS NULL", DB_INTEGER, 1);
     expect_error(db, "SELECT id FROM t WHERE count(*)>1", DB_TYPE);
     expect_error(db, "UPDATE t SET n=count(*)", DB_TYPE);
     expect_error(db, "SELECT DISTINCT s FROM t ORDER BY n", DB_TYPE);
@@ -1265,6 +1265,7 @@ static void test_relational_allocations(void)
         "HAVING SUM(id) FILTER (WHERE id>1)>0 ORDER BY k DESC LIMIT 4",
         "SELECT CASE WHEN a.s IS NULL THEN b.s ELSE TRIM(a.s) END FROM t a FULL JOIN t b ON a.id=b.id",
         "SELECT a.id,b.id,c.s FROM t a FULL JOIN t b USING(s,id) LEFT JOIN t c USING(id,s)",
+        "WITH q AS (SELECT * FROM t LIMIT 3) SELECT * FROM q a JOIN (TABLE q) b USING(id)",
         "SELECT DISTINCT id,s FROM t WHERE id<7 ORDER BY s FETCH FIRST ROW WITH TIES"
     };
     db_config_t config;
@@ -2286,7 +2287,8 @@ static void test_schema_allocation_failures(void)
     static const char *sql[] = {
         "ALTER TABLE t RENAME TO r", "ALTER TABLE t RENAME COLUMN k TO n",
         "DROP TABLE t", "TRUNCATE t RESTART IDENTITY",
-        "SELECT * FROM information_schema.columns"
+        "SELECT * FROM information_schema.columns",
+        "CREATE TABLE copied AS SELECT k,s,k*1.25 AS total FROM t ORDER BY k"
     };
     db_config_t config;
     fault_allocator_t fault;
@@ -2481,6 +2483,25 @@ static void test_streamed_groups(void)
         CHECK(row_count(db, "SELECT a.k, d.n FROM a LEFT JOIN d ON a.k=d.k GROUP BY a.k,d.n") == 4);
         CHECK(row_count(db, "SELECT a.k FROM a RIGHT JOIN d ON a.k=d.k GROUP BY a.k") == 2);
     }
+    CHECK(row_count(db, "SELECT a.*,COUNT(d.n) FROM a LEFT JOIN d ON a.k=d.k GROUP BY a.k "
+                        "HAVING a.name IS NOT NULL ORDER BY a.name") == 2);
+    scalar(db, "SELECT a.k FROM a GROUP BY ROW_ID(a) HAVING a.name='second'", DB_INTEGER, 1);
+    scalar(db, "SELECT COUNT(*) FROM d JOIN a ON a.k=d.k GROUP BY a.k HAVING a.name='first'", DB_INTEGER, 3);
+    scalar(db, "SELECT COUNT(*) FROM a LEFT JOIN d ON a.k=d.k GROUP BY ROW_ID(d) "
+               "HAVING d.word IS NULL AND d.n IS NULL", DB_INTEGER, 1);
+    expect_error(db, "SELECT a.name,COUNT(*) FROM a GROUP BY a.k+0", DB_TYPE);
+    expect_error(db, "SELECT d.word FROM a JOIN d ON a.k=d.k GROUP BY a.k", DB_TYPE);
+    expect_error(db, "SELECT x.name FROM a x CROSS JOIN a y GROUP BY y.k", DB_TYPE);
+    s = prepare(db, "SELECT name,COUNT(*) FROM a GROUP BY k HAVING k IN (?,9,9) AND COUNT(*)=1 ORDER BY k");
+    CHECK(strstr(db_explain(s), "MULTI-PROBE") != NULL);
+    CHECK(db_bind_integer(s, 1, 1) == DB_OK && db_execute(s) == DB_OK);
+    CHECK(db_next(s, &b) == DB_ROW && b->row_count == 2 && b->columns[0].texts[0].size == 6);
+    CHECK(db_next(s, &b) == DB_DONE);
+    CHECK(db_bind_null(s, 1) == DB_OK && db_execute(s) == DB_OK);
+    CHECK(db_next(s, &b) == DB_ROW && b->row_count == 1 && b->columns[0].texts[0].size == 5);
+    db_finalize(s);
+    scalar(db, "SELECT k FROM a WHERE k BETWEEN 7 AND 9 GROUP BY k HAVING k BETWEEN 1 AND 7", DB_INTEGER, 7);
+    scalar(db, "SELECT k FROM a GROUP BY k HAVING k BETWEEN 8 AND 9", DB_INTEGER, 9);
     close_db(db);
 }
 
@@ -2647,8 +2668,143 @@ static void test_indexed_tuple_predicates(void)
     close_db(db);
 }
 
+static void test_create_as(void)
+{
+    db_t *db;
+    db_config_t config;
+    db_stmt_t *s, *reader;
+    db_config_init(&config);
+    config.batch_rows = 1;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(k INT PRIMARY KEY, label VARCHAR(3) DEFAULT 'abc', "
+                "n DECIMAL(6,2), small SMALLINT, stamp TIMESTAMP(3))");
+    execute(db, "INSERT INTO t(k,n) VALUES (1,1.15),(2,2.25)");
+    CHECK(execute(db, "CREATE TABLE copy AS TABLE t WITH DATA") == 2);
+    execute(db, "INSERT INTO copy(k) VALUES(1),(NULL)");
+    scalar(db, "SELECT COUNT(*) FROM copy WHERE label IS NULL", DB_INTEGER, 2);
+    expect_error(db, "INSERT INTO copy(label) VALUES('long')", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO copy(small) VALUES(32768)", DB_RANGE);
+    expect_error(db, "INSERT INTO copy(n) VALUES(10000)", DB_RANGE);
+    scalar(db, "SELECT datetime_precision FROM information_schema.columns "
+               "WHERE table_name='copy' AND column_name='stamp'", DB_INTEGER, 3);
+    CHECK(execute(db, "CREATE TABLE summary(id,tag,total) AS (SELECT t.k,t.label,SUM(c.n) "
+                      "FROM t JOIN copy c ON t.k=c.k GROUP BY t.k ORDER BY t.k DESC LIMIT 1)") == 1);
+    scalar(db, "SELECT id=2 AND tag='abc' AND total=2.25 FROM summary", DB_BOOLEAN, 1);
+    expect_error(db, "INSERT INTO summary(tag) VALUES('long')", DB_CONSTRAINT);
+    CHECK(execute(db, "CREATE TABLE empty AS SELECT 1/0 AS bad,CAST(n AS DECIMAL(5,3)) AS n "
+                      "FROM t WITH NO DATA") == 0);
+    CHECK(row_count(db, "TABLE empty") == 0);
+    execute(db, "INSERT INTO empty(n) VALUES(1.234)");
+    scalar(db, "SELECT n=1.234 FROM empty", DB_BOOLEAN, 1);
+    CHECK(execute(db, "CREATE TABLE IF NOT EXISTS empty AS SELECT 1/0") == 0);
+    CHECK(execute(db, "CREATE TABLE blank AS SELECT * FROM t WHERE FALSE") == 0);
+    CHECK(execute(db, "CREATE TABLE v AS VALUES (NULL,1.2),(NULL,2.345)") == 2);
+    execute(db, "INSERT INTO v VALUES('ok',NULL)");
+    scalar(db, "SELECT COUNT(*) FROM v WHERE column2 IN (1.2,2.345)", DB_INTEGER, 2);
+    expect_error(db, "CREATE TABLE bad AS SELECT k,k FROM t", DB_CONSTRAINT);
+    expect_error(db, "CREATE TABLE bad(a,a) AS TABLE v", DB_CONSTRAINT);
+    expect_error(db, "CREATE TABLE bad(a) AS TABLE v", DB_TYPE);
+    expect_error(db, "CREATE TABLE bad AS SELECT 1 WITH NO", DB_SYNTAX);
+    expect_error(db, "CREATE TABLE bad AS VALUES (1234567890123456789012345678901234567.0),"
+                     "(0.001)", DB_RANGE);
+    expect_error(db, "TABLE bad", DB_NOT_FOUND);
+
+    execute(db, "BEGIN");
+    execute(db, "INSERT INTO t(k) VALUES(3)");
+    execute(db, "SAVEPOINT keep");
+    s = prepare(db, "CREATE TABLE retry AS SELECT 10/(? - k) AS result FROM t");
+    CHECK(db_parameter_count(s) == 1);
+    CHECK(db_bind_integer(s, 1, 2) == DB_OK);
+    CHECK(db_execute(s) == DB_RANGE && db_changes(s) == 0);
+    expect_error(db, "TABLE retry", DB_NOT_FOUND);
+    CHECK(db_bind_integer(s, 1, 4) == DB_OK);
+    reader = prepare(db, "TABLE t");
+    CHECK(db_execute(reader) == DB_OK);
+    CHECK(db_execute(s) == DB_BUSY);
+    db_finalize(reader);
+    CHECK(db_execute(s) == DB_OK && db_changes(s) == 3);
+    db_finalize(s);
+    execute(db, "ROLLBACK TO keep");
+    expect_error(db, "TABLE retry", DB_NOT_FOUND);
+    execute(db, "COMMIT");
+    CHECK(row_count(db, "TABLE t") == 3);
+
+    s = prepare(db, "CREATE TABLE rebound AS SELECT ? AS x");
+    CHECK(db_execute(s) == DB_STATE);
+    CHECK(db_bind_decimal(s, 1, "1.25") == DB_OK && db_execute(s) == DB_OK);
+    scalar(db, "SELECT x=1.25 FROM rebound", DB_BOOLEAN, 1);
+    execute(db, "DROP TABLE rebound");
+    CHECK(db_bind_text(s, 1, "hi", 2) == DB_OK && db_execute(s) == DB_OK);
+    scalar(db, "SELECT x='hi' FROM rebound", DB_BOOLEAN, 1);
+    db_finalize(s);
+    close_db(db);
+}
+
+static void test_derived_queries(void)
+{
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *batch;
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE t(k INT PRIMARY KEY, label VARCHAR(3))");
+    execute(db, "INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'a')");
+    scalar(db, "SELECT SUM(n) FROM (SELECT label, COUNT(*) AS n FROM t GROUP BY label) AS g",
+           DB_INTEGER, 3);
+    scalar(db, "SELECT COUNT(*) FROM t LEFT JOIN (VALUES (1),(1),(2)) v(k) USING(k)",
+           DB_INTEGER, 4);
+    scalar(db, "WITH t(k) AS (VALUES(2)), x AS (SELECT * FROM t) "
+               "SELECT COUNT(*) FROM public.t stored JOIN x USING(k) JOIN t USING(k)", DB_INTEGER, 1);
+    scalar(db, "WITH x(k) AS (VALUES(3)) SELECT a.k+b.k FROM x a CROSS JOIN "
+               "(WITH x(k) AS (VALUES(10)) TABLE x) b", DB_INTEGER, 13);
+    scalar(db, "WITH unused AS (SELECT 1/0) SELECT 42", DB_INTEGER, 42);
+    scalar(db, "SELECT n+1 FROM (VALUES(NULL)) d(n)", DB_NULL, 0);
+    CHECK(execute(db, "CREATE TABLE seq AS SELECT * FROM generate_series(1,3) WITH NO DATA") == 0);
+    CHECK(execute(db, "CREATE TABLE picked AS WITH q AS (TABLE t ORDER BY k DESC LIMIT 1) TABLE q") == 1);
+    expect_error(db, "INSERT INTO picked(label) VALUES('long')", DB_CONSTRAINT);
+    CHECK(execute(db, "INSERT INTO picked WITH remaining AS (SELECT * FROM t WHERE k<3) TABLE remaining") == 2);
+    CHECK(execute(db, "CREATE TABLE prices AS SELECT * FROM (VALUES(1.2),(3.456)) p(n)") == 2);
+    scalar(db, "SELECT COUNT(*) FROM prices WHERE n IN (1.2,3.456)", DB_INTEGER, 2);
+    CHECK(execute(db, "CREATE TABLE skeleton AS SELECT * FROM (SELECT 1/0 AS bad) d WITH NO DATA") == 0);
+    expect_error(db, "SELECT * FROM (TABLE t)", DB_SYNTAX);
+    expect_error(db, "SELECT * FROM (SELECT 1,2) d(x,x)", DB_CONSTRAINT);
+    expect_error(db, "SELECT ROW_ID() FROM (TABLE t) d", DB_TYPE);
+    expect_error(db, "SELECT * FROM t CROSS JOIN (SELECT t.k) d", DB_NOT_FOUND);
+    expect_error(db, "WITH q AS (TABLE t),q AS (TABLE t) TABLE q", DB_CONSTRAINT);
+    expect_error(db, "WITH q AS (DELETE FROM t) TABLE q", DB_SYNTAX);
+    expect_error(db, "TABLE q", DB_NOT_FOUND);
+    expect_error(db, "SELECT * FROM (SELECT ?) d", DB_TYPE);
+    s = prepare(db, "WITH x AS (SELECT k FROM t WHERE k>?) "
+                    "SELECT CAST(? AS INT)+a.k+b.k+c.n FROM x a JOIN x b USING(k) "
+                    "CROSS JOIN (SELECT CAST(? AS INT) AS n) c WHERE a.k<? LIMIT ?");
+    CHECK(strstr(db_explain(s), "MATERIALIZE x") != NULL);
+    CHECK(db_parameter_count(s) == 5);
+    CHECK(db_bind_integer(s, 1, 1) == DB_OK);
+    CHECK(db_bind_integer(s, 2, 100) == DB_OK);
+    CHECK(db_bind_integer(s, 3, 10) == DB_OK);
+    CHECK(db_bind_integer(s, 4, 3) == DB_OK);
+    CHECK(db_bind_integer(s, 5, 1) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &batch) == DB_ROW);
+    CHECK(batch->columns[0].integers[0] == 114);
+    CHECK(db_next(s, &batch) == DB_DONE);
+    execute(db, "DELETE FROM t WHERE k=2");
+    CHECK(db_bind_integer(s, 3, 20) == DB_OK);
+    CHECK(db_bind_integer(s, 4, 4) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &batch) == DB_ROW);
+    CHECK(batch->columns[0].integers[0] == 126);
+    db_reset(s);
+    CHECK(db_clear_bindings(s) == DB_OK && db_execute(s) == DB_STATE);
+    db_finalize(s);
+    s = prepare(db, "WITH q AS (TABLE t) TABLE q");
+    execute(db, "DROP TABLE t");
+    CHECK(db_execute(s) == DB_STATE);
+    db_finalize(s);
+    close_db(db);
+}
+
 int main(void)
 {
+    test_derived_queries();
+    test_create_as();
     test_indexed_tuple_predicates();
     test_ordered_values_and_tuples();
     test_existence_joins();

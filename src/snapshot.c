@@ -781,7 +781,7 @@ int db_disk_edge_id(db_table_t *table, int last, unsigned long *id)
     return 1;
 }
 
-static void add_page_stats(db_page_scan_stats_t *to, const db_page_scan_stats_t *from)
+void db_add_page_stats(db_page_scan_stats_t *to, const db_page_scan_stats_t *from)
 {
     to->ranges += from->ranges;
     to->base_rows += from->base_rows;
@@ -801,7 +801,7 @@ void db_page_scan_stats(const db_stmt_t *s, db_page_scan_stats_t *out)
         const db_stmt_t *reader;
         reader = joins[i].page_reader;
         if (!reader) continue;
-        add_page_stats(out, &reader->page_stats);
+        db_add_page_stats(out, &reader->page_stats);
         if (reader->disk_scan) out->page_reads += reader->disk_scan->stream.pager.misses;
     }
     if (s->disk_scan) out->page_reads += s->disk_scan->stream.pager.misses;
@@ -1024,7 +1024,7 @@ db_status_t db_disk_key_extreme(db_stmt_t *s, int last, db_value_t *out)
             if (db_compare_values(out, &best_bound) == 0) break;
         }
         db_disk_close(&scan);
-        add_page_stats(&s->page_stats, &scan.page_stats);
+        db_add_page_stats(&s->page_stats, &scan.page_stats);
         if (status == DB_ROW) return DB_OK;
         if (status != DB_DONE) return status;
     }
@@ -1069,7 +1069,7 @@ void db_disk_join_close(db_stmt_t *s, db_join_t *join)
     scan = join->page_reader;
     if (!scan) return;
     db_disk_close(scan);
-    add_page_stats(&s->page_stats, &scan->page_stats);
+    db_add_page_stats(&s->page_stats, &scan->page_stats);
     db_free(s->db, scan);
     join->page_reader = NULL;
 }
@@ -1096,7 +1096,7 @@ db_status_t db_disk_join_rows(db_stmt_t *s, db_join_t *join, size_t block)
         if (status != DB_OK) break;
     }
     db_disk_close(&scan);
-    add_page_stats(&s->page_stats, &scan.page_stats);
+    db_add_page_stats(&s->page_stats, &scan.page_stats);
     if (status != DB_DONE) { db_table_destroy(s->db, copy); return status; }
     copy->last_id = join->table->last_id;
     join->cached_block = block;

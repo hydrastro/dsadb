@@ -216,7 +216,18 @@ typedef struct db_join_key {
     int nulls_match;
 } db_join_key_t;
 
+/* A nested query owns a private, unindexed result relation. The parent
+ * numbers its placeholders in SQL order, interleaved with local ones. */
+typedef struct db_derived {
+    struct db_derived *next, *outer;
+    int ready;
+    db_stmt_t *query;
+    db_table_t *table;
+    size_t preceding, parameters;
+} db_derived_t;
+
 typedef struct db_join {
+    db_derived_t *derived;
     db_info_kind_t info;
     db_join_kind_t kind;
     int hidden; /* right input is out of scope after a semi/anti join */
@@ -351,6 +362,7 @@ typedef struct db_series {
 } db_series_t;
 
 struct db_stmt {
+    db_derived_t *sources, *left_derived;
     db_series_t *series;
     struct db_disk_scan *disk_scan;
     db_page_scan_stats_t page_stats;
@@ -432,7 +444,7 @@ struct db_stmt {
     size_t matched;
     size_t emitted;
     size_t changes;
-    db_expr_t *key_range;          /* Exact resident primary-key BETWEEN predicate. */
+    int key_range;                 /* Try bounded resident key probes on execution. */
     int range_active, count_blocks;
     size_t covered_count;          /* Matched live rows represented by whole page ranges. */
     db_expr_t **probe_list;
@@ -443,7 +455,7 @@ struct db_stmt {
     int integer_point_api;
     size_t *point_columns; /* output slots for a single exact primary-key probe */
     int group_all, empty_group, order_all;
-    int star, if_not_exists, default_values, skip_conflict;
+    int star, if_not_exists, no_data, default_values, skip_conflict;
     char *conflict_column;
     db_upsert_set_t *upsert;
     db_expr_t *upsert_where;
@@ -545,6 +557,8 @@ char *db_arena_copy(db_stmt_t *stmt, const char *text, size_t size);
 int db_progress_stop(db_t *db);
 #define DB_INTERRUPTED(db) ((db)->progress && --(db)->progress_remaining == 0 && db_progress_stop(db))
 db_status_t db_prepare_profile(db_stmt_t *s);
+db_status_t db_derived_schema(db_derived_t *d, char *alias, char **names, size_t count);
+void db_add_page_stats(db_page_scan_stats_t *to, const db_page_scan_stats_t *from);
 db_status_t db_statement_new(db_t *db, db_stmt_t **out);
 db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size);
 db_status_t db_compile(db_stmt_t *stmt);

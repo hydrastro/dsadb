@@ -26,6 +26,23 @@ def counter(proc, name):
 
 
 def main(folder):
+    # Replay the original CREATE and INSERT together, including later edits.
+    copies = ("--database", folder / "copies.db")
+    run(*copies, sql="""BEGIN;
+        CREATE TABLE amounts(id, price) AS VALUES (1,1.2),(2,2.345);
+        ALTER TABLE amounts RENAME COLUMN price TO cost;
+        UPDATE amounts SET cost=cost+1 WHERE id=2;
+        CREATE TABLE template AS TABLE amounts WITH NO DATA;
+        COMMIT;""")
+    run(*copies, sql="CREATE TABLE failed AS SELECT 1/(id-2) AS x FROM amounts", error="RANGE")
+    for mode in [(), ("--paged",)]:
+        assert run(*copies, *mode, sql="TABLE amounts ORDER BY id").stdout.splitlines() == [
+            "id\tcost", "1\t1.200", "2\t3.345"]
+        assert run(*copies, *mode, sql="TABLE template").stdout == "id\tcost\n"
+        run(*copies, *mode, sql="TABLE failed", error="NOT_FOUND")
+    run(*copies, sql="CHECKPOINT")
+    assert "3.345" in run(*copies, "--paged", sql="TABLE amounts").stdout
+
     live = ("--database", folder / "live.db")
     snap = ("--load", folder / "rows.snap")
     budget = ("--memory-limit", "131072", "--sort-memory", "2048")
@@ -60,6 +77,12 @@ def main(folder):
         assert 0 < peak <= 131072 and counter(proc, "base_rows") >= len(expected) - 1
         print(f"{location[0]} paged SQL verified {len(expected)-1} filtered rows, "
               f"engine peak {peak} bytes, budget 131072 bytes")
+        # Both references share one execution. Include nested reads in page counters.
+        proc = run(*location, "--paged", "--scan-stats", sql=
+                   "WITH q AS (SELECT id FROM t LIMIT 5) "
+                   "SELECT SUM(a.id) FROM q a JOIN (TABLE q) b USING(id)")
+        assert proc.stdout.splitlines()[-1] == "15"
+        assert counter(proc, "base_rows") == 5
         proc = run(*location, "--paged", "--scan-stats", sql="SELECT COUNT(*) FROM t")
         assert proc.stdout.splitlines()[-1] == str(n - 1) and counter(proc, "base_rows") == 0
         proc = run(*location, "--paged", "--scan-stats", sql=
@@ -184,6 +207,17 @@ def main(folder):
                "GROUP BY ROW_ID(side),side.v HAVING COUNT(*)>1")
         proc = run(*location, "--paged", *budget, sql=sql)
         assert proc.stdout == run(*location, sql=sql).stdout
+        sql = ("SELECT id,label,COUNT(*) FROM t GROUP BY id "
+               "HAVING id IN (256,257,514) AND COUNT(*)=1 ORDER BY id")
+        proc = run(*location, "--paged", *budget, "--scan-stats", sql=sql)
+        assert proc.stdout == run(*location, sql=sql).stdout
+        assert proc.stdout.splitlines()[1:] == ["256\tedited twice\t1", "514\tNULL\t1"]
+        assert counter(proc, "base_rows") <= 768
+        sql = ("SELECT a.id,a.label,COUNT(b.id) FROM t a LEFT JOIN t b ON a.id=b.id "
+               "GROUP BY a.id HAVING ROW_ID(a)=256")
+        proc = run(*location, "--paged", *budget, "--scan-stats", sql=sql)
+        assert proc.stdout.splitlines()[1:] == ["256\tedited twice\t1"]
+        assert counter(proc, "base_rows") <= 512
         for mode in ("RIGHT", "FULL"):
             sql = (f"SELECT g.value,t.id,ROW_ID(t) FROM generate_series(255,259) g {mode} "
                    "JOIN t ON g.value=t.id AND t.id<>258")

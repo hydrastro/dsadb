@@ -14,7 +14,8 @@ typedef struct parser {
     size_t position;
     size_t start;
     size_t end;
-    size_t depth;
+    size_t depth, query_depth, queries;
+    db_derived_t *scope;
     enum token_kind token;
     unsigned long number;
     int quoted;
@@ -1019,6 +1020,86 @@ static void column_default(parser_t *p, db_column_t *column)
     } else parse_fail(p, DB_SYNTAX, "expected literal column default");
 }
 
+static void read_query(parser_t *p);
+
+/* Keep query bindings, cursor state and plans on a separate statement. */
+static void nested_query(parser_t *p, db_stmt_t **out)
+{
+    db_stmt_t *outer;
+    if (p->status != DB_OK) return;
+    outer = p->stmt;
+    if (p->query_depth >= 32 || ++p->queries > 64) {
+        parse_fail(p, DB_LIMIT, "too many nested queries"); return;
+    }
+    p->status = db_statement_new(outer->db, out);
+    if (p->status != DB_OK) return;
+    p->query_depth++;
+    p->stmt = *out;
+    read_query(p);
+    if (p->status == DB_OK) p->status = db_compile(p->stmt);
+    p->stmt = outer;
+    p->query_depth--;
+}
+
+static void query_source(parser_t *p)
+{
+    nested_query(p, &p->stmt->insert_source);
+    p->stmt->insert_width = db_column_count(p->stmt->insert_source);
+}
+
+static void add_column(parser_t *p, db_column_t *column)
+{
+    size_t i;
+    db_column_t *previous;
+    if (p->status != DB_OK) return;
+    if (ds_vec_size(&p->stmt->columns) == DB_MAX_COLUMNS) {
+        parse_fail(p, DB_LIMIT, "column limit exceeded"); return;
+    }
+    for (i = 0; i < ds_vec_size(&p->stmt->columns); i++) {
+        previous = (db_column_t *)ds_vec_at(&p->stmt->columns, i);
+        if (!strcmp(previous->name, column->name)) {
+            parse_fail(p, DB_CONSTRAINT, "duplicate column name"); return;
+        }
+    }
+    if (ds_vec_push(&p->stmt->columns, column) != DS_OK)
+        p->status = db_alloc_error(p->stmt->db);
+}
+
+static void create_as(parser_t *p, int names)
+{
+    db_column_t column;
+    db_projection_t *projection;
+    size_t i;
+    int wrapped;
+    memset(&column, 0, sizeof(column));
+    if (names) {
+        while (p->status == DB_OK) {
+            column.name = identifier(p);
+            add_column(p, &column);
+            if (p->token != TK_COMMA) break;
+            advance(p);
+        }
+        expect(p, TK_RPAREN);
+    }
+    expect_keyword(p, "as");
+    wrapped = p->token == TK_LPAREN;
+    if (wrapped) advance(p);
+    query_source(p);
+    if (p->status != DB_OK) return;
+    if (wrapped) expect(p, TK_RPAREN);
+    if (take_keyword(p, "with")) {
+        p->stmt->no_data = take_keyword(p, "no");
+        expect_keyword(p, "data");
+    }
+    if (names && ds_vec_size(&p->stmt->columns) != p->stmt->insert_width)
+        parse_fail(p, DB_TYPE, "CREATE TABLE AS column count differs from query");
+    if (!names) for (i = 0; i < p->stmt->insert_width && p->status == DB_OK; i++) {
+        projection = (db_projection_t *)ds_vec_at(&p->stmt->insert_source->projections, i);
+        column.name = projection->name;
+        add_column(p, &column);
+    }
+}
+
 static void create_table(parser_t *p)
 {
     db_column_t column;
@@ -1041,7 +1122,15 @@ static void create_table(parser_t *p)
         }
     }
     p->stmt->table_name = relation_name(p, NULL);
+    if (keyword(p, "as")) { create_as(p, 0); return; }
     expect(p, TK_LPAREN);
+    if (p->status == DB_OK && p->token == TK_NAME) {
+        look = *p;
+        advance(&look);
+        if (look.token == TK_COMMA || look.token == TK_RPAREN) {
+            create_as(p, 1); return;
+        }
+    }
     primary = 0;
     while (p->status == DB_OK) {
         if (keyword(p, "primary")) {
@@ -1095,18 +1184,8 @@ static void create_table(parser_t *p)
             } else break;
         }
         if (p->status != DB_OK) break;
-        if (ds_vec_size(&p->stmt->columns) == DB_MAX_COLUMNS) {
-            parse_fail(p, DB_LIMIT, "column limit exceeded"); break;
-        }
-        for (i = 0; i < ds_vec_size(&p->stmt->columns); i++) {
-            previous = (db_column_t *)ds_vec_at(&p->stmt->columns, i);
-            if (strcmp(previous->name, column.name) == 0)
-                parse_fail(p, DB_CONSTRAINT, "duplicate column name");
-        }
-        if (p->status != DB_OK) break;
-        if (ds_vec_push(&p->stmt->columns, &column) != DS_OK) {
-            p->status = db_alloc_error(p->stmt->db); break;
-        }
+        add_column(p, &column);
+        if (p->status != DB_OK) return;
         if (p->token != TK_COMMA) break;
         advance(p);
     }
@@ -1125,9 +1204,6 @@ static void create_table(parser_t *p)
     }
     expect(p, TK_RPAREN);
 }
-
-static void select_rows(parser_t *p);
-static void table_query(parser_t *p);
 
 static db_expr_t *write_expression(parser_t *p)
 {
@@ -1164,20 +1240,8 @@ static void insert_rows(parser_t *p)
         expect(p, TK_RPAREN);
     }
     if (p->status != DB_OK) return;
-    if (keyword(p,"select") || keyword(p,"table")) {
-        int table_source;
-        db_stmt_t *outer;
-        table_source=keyword(p,"table");
-        advance(p);
-        outer = p->stmt;
-        p->status = db_statement_new(outer->db, &outer->insert_source);
-        if (p->status != DB_OK) return;
-        p->stmt = outer->insert_source;
-        if (table_source) table_query(p);
-        else select_rows(p);
-        if (p->status == DB_OK) p->status = db_compile(p->stmt);
-        outer->insert_width = db_column_count(p->stmt);
-        p->stmt = outer;
+    if (keyword(p,"select") || keyword(p,"table") || keyword(p,"with")) {
+        query_source(p);
         return;
     }
     if (!ds_vec_size(&p->stmt->targets) && take_keyword(p, "default")) {
@@ -1246,6 +1310,12 @@ static int bare_alias(const parser_t *p)
     };
     size_t i;
     if (p->token != TK_NAME) return 0;
+    if (keyword(p, "with")) {
+        parser_t next;
+        next = *p;
+        advance(&next);
+        if (keyword(&next, "data") || keyword(&next, "no")) return 0;
+    }
     for (i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++)
         if (keyword(p, reserved[i])) return 0;
     return 1;
@@ -1300,22 +1370,104 @@ static void series_source(parser_t *p, db_type_t type)
     expect(p,TK_RPAREN);
 }
 
+static size_t derived_names(parser_t *p, char **names)
+{
+    size_t n;
+    n = 0;
+    if (p->token != TK_LPAREN) return 0;
+    advance(p);
+    while (p->status == DB_OK) {
+        if (n == DB_MAX_COLUMNS) {
+            parse_fail(p, DB_LIMIT, "too many derived column names"); return 0;
+        }
+        names[n++] = identifier(p);
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+    return n;
+}
+
+/* WITH names precede the query. A FROM subquery takes its alias after it. */
+static db_derived_t *derived_source(parser_t *p, char **alias, int named)
+{
+    db_derived_t *d, **tail;
+    char *names[DB_MAX_COLUMNS];
+    size_t n;
+    n = 0;
+    if (named) {
+        n = derived_names(p, names);
+        expect_keyword(p, "as");
+    }
+    if (p->status != DB_OK) return NULL;
+    d = (db_derived_t *)db_arena_alloc(p->stmt, sizeof(*d));
+    if (!d) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    tail = &p->stmt->sources;
+    while (*tail) tail = &(*tail)->next;
+    *tail = d;
+    d->preceding = ds_vec_size(&p->stmt->parameters);
+    expect(p, TK_LPAREN);
+    nested_query(p, &d->query);
+    expect(p, TK_RPAREN);
+    if (p->status != DB_OK) return NULL;
+    d->parameters = db_parameter_count(d->query);
+    if (d->query->uses_clock) p->stmt->uses_clock = 1;
+    if (!named) {
+        *alias = table_alias(p);
+        if (!*alias) { parse_fail(p, DB_SYNTAX, "derived table requires an alias"); return NULL; }
+        n = derived_names(p, names);
+    }
+    if (p->status == DB_OK) p->status = db_derived_schema(d, *alias, names, n);
+    return d;
+}
+
+static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **source)
+{
+    parser_t look;
+    char *name;
+    db_derived_t *d;
+    if (!p->scope) return relation_name(p, info);
+    look = *p;
+    advance(&look);
+    name = relation_name(p, info);
+    if (p->status != DB_OK || look.token == TK_DOT) return name;
+    for (d = p->scope; d; d = d->outer) {
+        if (!strcmp(name, d->table->name)) {
+            *source = d;
+            break;
+        }
+    }
+    return name;
+}
+
 static void from_clause(parser_t *p)
 {
     db_stmt_t *s;
     db_join_t join;
     s = p->stmt;
-    {
+    if (p->token == TK_LPAREN) {
+        s->left_derived = derived_source(p, &s->alias, 0);
+        if (p->status != DB_OK) return;
+        s->table_name = s->alias;
+    } else {
         db_type_t type;
         type=keyword(p,"generate_series") ? DB_INTEGER : keyword(p,"generate_dates") ? DB_DATE : DB_NULL;
-        s->table_name=relation_name(p, &s->info);
-        if (type!=DB_NULL && p->token==TK_LPAREN) series_source(p,type);
+        s->table_name=read_relation(p, &s->info, &s->left_derived);
+        if (type!=DB_NULL && p->token==TK_LPAREN) {
+            s->left_derived = NULL;
+            series_source(p,type);
+        }
     }
-    if (s->series && take_keyword(p,"with")) {
-        expect_keyword(p,"ordinality");
-        s->series->ordinal_name="ordinality";
+    if (s->series && keyword(p,"with")) {
+        parser_t next;
+        next = *p;
+        advance(&next);
+        if (take_keyword(&next,"ordinality")) {
+            *p = next;
+            s->series->ordinal_name="ordinality";
+        }
     }
-    s->alias = table_alias(p);
+    if (!s->alias) s->alias = table_alias(p);
     if (s->series && s->alias && p->token==TK_LPAREN) {
         advance(p);
         s->series->column=identifier(p);
@@ -1358,9 +1510,15 @@ static void from_clause(parser_t *p)
             return;
         }
         expect_keyword(p, "join");
-        join.name = relation_name(p, &join.info);
-        join.alias = table_alias(p);
-        if (!join.alias) join.alias = join.name;
+        if (p->token == TK_LPAREN) {
+            join.derived = derived_source(p, &join.alias, 0);
+            if (p->status != DB_OK) return;
+            join.name = join.alias;
+        } else {
+            join.name = read_relation(p, &join.info, &join.derived);
+            join.alias = table_alias(p);
+            if (!join.alias) join.alias = join.name;
+        }
         if (join.natural) s->has_named_joins = 1;
         else if (join.kind != JOIN_CROSS && take_keyword(p, "using")) {
             s->has_named_joins = 1;
@@ -1580,7 +1738,7 @@ static void table_query(parser_t *p)
     if (ds_vec_push(&p->stmt->projections,&projection)!=DS_OK) {
         p->status=db_alloc_error(p->stmt->db); return;
     }
-    p->stmt->table_name=relation_name(p, &p->stmt->info);
+    p->stmt->table_name=read_relation(p, &p->stmt->info, &p->stmt->left_derived);
     query_tail(p);
 }
 
@@ -1624,6 +1782,36 @@ static void values_query(parser_t *p)
     return;
 allocation:
     p->status=db_alloc_error(p->stmt->db);
+}
+
+static void read_query(parser_t *p)
+{
+    db_derived_t *saved, *d;
+    char *name;
+    saved = p->scope;
+    if (take_keyword(p, "with")) {
+        while (p->status == DB_OK) {
+            name = identifier(p);
+            if (!name) break;
+            for (d = p->scope; d != saved; d = d->outer)
+                if (!strcmp(name, d->table->name)) {
+                    parse_fail(p, DB_CONSTRAINT, "duplicate WITH name"); break;
+                }
+            d = derived_source(p, &name, 1);
+            if (p->status != DB_OK) break;
+            d->outer = p->scope;
+            p->scope = d;
+            if (p->token != TK_COMMA) break;
+            advance(p);
+        }
+    }
+    if (p->status == DB_OK) {
+        if (take_keyword(p, "table")) table_query(p);
+        else if (take_keyword(p, "select")) select_rows(p);
+        else if (take_keyword(p, "values")) values_query(p);
+        else parse_fail(p, DB_SYNTAX, "expected SELECT, TABLE or VALUES");
+    }
+    p->scope = saved;
 }
 
 static void transaction_statement(parser_t *p)
@@ -1686,12 +1874,11 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
         if (take_keyword(&p, "analyze")) p.status = db_prepare_profile(stmt);
         else stmt->explain_only = 1;
         if (p.status != DB_OK) return p.status;
-        if (!keyword(&p, "select") && !keyword(&p, "table") && !keyword(&p, "values"))
-            return db_fail(stmt->db, DB_SYNTAX, p.start, "EXPLAIN requires SELECT, TABLE or VALUES");
+        if (!keyword(&p, "select") && !keyword(&p, "table") && !keyword(&p, "values") && !keyword(&p, "with"))
+            return db_fail(stmt->db, DB_SYNTAX, p.start, "EXPLAIN requires a query");
     }
-    if (take_keyword(&p, "select")) select_rows(&p);
-    else if (take_keyword(&p,"values")) values_query(&p);
-    else if (take_keyword(&p,"table")) table_query(&p);
+    if (keyword(&p,"select") || keyword(&p,"values") || keyword(&p,"table") || keyword(&p,"with"))
+        read_query(&p);
     else if (!stmt->explain_only && take_keyword(&p,"truncate")) {
         take_keyword(&p,"table");
         stmt->kind = ST_TRUNCATE;

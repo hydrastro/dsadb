@@ -1,3 +1,36 @@
+# Continuing from 0.39.0
+
+A statement owns its nested queries through the sources list. FROM and
+JOIN references borrow private tables. Only the declaring statement
+clears shared results. Parameter positions count preceding local bindings
+with nested ranges spliced into SQL order. A derived output needs a stable
+type at prepare time. Use CAST for ambiguous parameter outputs.
+
+The C API suite passed 169,737 checks normally and under ASan/UBSan.
+LeakSanitizer could not run here. Fault injection covers nested query
+preparation, execution, retry and cleanup. The paged SQL suite passed,
+including a shared CTE that decodes five rows across two references.
+Nix was unavailable. Nested results currently materialize in memory.
+EXPLAIN ANALYZE fetch timing excludes execution setup, including materialization.
+
+# Continuing from 0.38.0
+
+CREATE TABLE AS shares the query parser and row staging path with INSERT.
+Schema-only copies check source types without opening a cursor. Inferred
+decimal columns use a second pass over staged cells to normalize scale.
+Large copies must fit the connection memory budget.
+
+The C API suite passed 165,162 checks, including allocation failure injection,
+prepared retries and savepoints. The paged SQL suite passed, including
+WAL replay, schema edits and checkpoint reopen. Nix was unavailable.
+
+# Continuing from 0.37.0
+
+The C API suite passed 162,326 checks. The paged SQL suite passed for both
+live readers and snapshots at 128 KiB. Group dependencies use the existing
+group tuple. The planner can derive candidate keys from HAVING when each
+group corresponds to one left row. Full Nix and archive checks were skipped.
+
 # Continuing from 0.36.0
 
 A 10,000-row paged snapshot grouped by ROW_ID, ordered by that ID descending

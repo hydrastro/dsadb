@@ -1,4 +1,4 @@
-# DSA DB 0.36.0
+# DSA DB 0.39.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -14,6 +14,62 @@ for parallel reads. For remote hosts, see the [network benchmark guide](bench/ne
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
 
+### Named queries and derived tables
+
+```sql
+WITH sales(region, amount) AS (
+  VALUES ('north', 10.25), ('south', 4.50), ('north', 5.00)
+), totals AS (
+  SELECT region, SUM(amount) AS revenue FROM sales GROUP BY region
+)
+SELECT t.region, t.revenue, goal.target
+FROM totals AS t
+JOIN (VALUES ('north', 12), ('south', 8)) AS goal(region, target)
+  ON t.region = goal.region
+ORDER BY t.revenue DESC;
+```
+
+Use a nonrecursive `WITH` before SELECT, TABLE or VALUES. This also works
+in `CREATE TABLE name AS WITH … SELECT …` and `INSERT INTO name WITH … SELECT …`.
+Definitions can use earlier names. Nested queries can shadow them.
+Qualify a stored table with `public.` to bypass a name in scope.
+
+Parenthesized queries in FROM and JOIN require a table alias. Column aliases
+are optional. Output names must be unique. Parameters keep their left-to-right
+SQL order across nested queries. Cast a parameter in a derived output when
+its type depends on the binding. Project a stored ROW_ID explicitly inside
+the query if you need it outside.
+
+The engine materializes each referenced definition once per execution and
+shares it across aliases. Unused definitions are checked without fetching rows.
+Intermediate tables must fit the connection memory budget. Put selective
+filters and limits inside the query to reduce that cost. EXPLAIN shows nested
+plans. Page counters include nested reads. A statement supports 64 child
+queries in total and 32 levels of nesting.
+
+### Create a table from a query
+
+```sql
+CREATE TABLE sales(region, amount) AS VALUES ('north', 10.25), ('south', 4.50);
+CREATE TABLE totals AS
+  SELECT region, SUM(amount) AS revenue FROM sales GROUP BY region;
+CREATE TABLE empty_sales AS TABLE sales WITH NO DATA;
+```
+
+The entire statement commits together. A failed copy leaves no table behind.
+You can also roll it back to a savepoint. The C API reports the number of
+copied rows through `db_changes`. The destination is independent of its
+source. Writes stage rows in memory like `INSERT … SELECT`.
+
+Use unique query labels or supply a complete column name list. All new
+columns allow NULL and start without keys or defaults. Direct columns retain
+their declared widths and precision. A bare NULL becomes TEXT. Computed
+decimals use precision 38 and a common scale that preserves the returned
+values. Incompatible magnitudes fail the statement. Use an explicit
+`CAST(... AS DECIMAL(p,s))` on a SELECT output for a predictable schema,
+especially with empty results or `WITH NO DATA`, where an unknown scale
+defaults to zero. Schema-only copies still resolve names and binding types.
+
 ### Join filtering and profiling
 
 Simple WHERE predicates can run as soon as the referenced inputs are
@@ -28,6 +84,24 @@ streaming scans. The first seven profile columns retain their order.
 
 Run the selective-join benchmark with
 `nix run .#benchmark-quick -- --workload filtered_join`.
+
+### Grouping by a primary key
+
+A stored primary key or ROW_ID in GROUP BY determines the other columns
+of that input. Use them directly in SELECT, HAVING and ORDER BY. For example:
+
+```sql
+SELECT c.id, c.name, COUNT(o.id) AS orders
+FROM customers c LEFT JOIN orders o ON o.customer_id = c.id
+GROUP BY c.id
+HAVING c.id BETWEEN 100 AND 120 AND COUNT(o.id) > 0
+ORDER BY c.name;
+```
+
+The planner can use the customer key range before grouping and still
+checks the entire HAVING expression. Each table alias needs its own
+grouped key to expose its other columns. Dependent columns consume slots
+in the internal 64-column grouping tuple.
 
 ### Streaming groups
 
@@ -656,12 +730,12 @@ validated target. No C11 atomics, compiler TLS, variable-length arrays, or
 
 | Area | Implemented subset |
 | --- | --- |
-| Schema | `CREATE TABLE`, up to 64 columns, `INTEGER`/`INT`, `SMALLINT`, `BIGINT`, `DECIMAL`/`NUMERIC`, `TEXT`, `VARCHAR`, `CHAR`, `BOOLEAN`, `NOT NULL`, one integer `PRIMARY KEY` declared inline or as a table constraint, `IF NOT EXISTS` |
+| Schema | `CREATE TABLE`, `CREATE TABLE AS` from SELECT, TABLE or VALUES with optional `WITH [NO] DATA`, up to 64 columns, `INTEGER`/`INT`, `SMALLINT`, `BIGINT`, `DECIMAL`/`NUMERIC`, `TEXT`, `VARCHAR`, `CHAR`, `BOOLEAN`, `NOT NULL`, one integer `PRIMARY KEY` declared inline or as a table constraint, `IF NOT EXISTS` |
 | Writes | `INSERT INTO table [(col, ...)] VALUES (...)`, multiple rows, `INSERT … SELECT`, `DEFAULT VALUES`, `ON CONFLICT` with `DO NOTHING` or `DO UPDATE SET … [WHERE …]`, anonymous `?` bindings |
 | Mutations | `UPDATE table SET col=expr [, ...] [WHERE predicate]`, `DELETE FROM table [WHERE predicate]` |
 | Transactions | `START TRANSACTION`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` |
 | Live storage | Durable autocommit, explicit grouped commit, DSA WAL recovery, automatic and explicit `CHECKPOINT` |
-| Reads | Expression projections, `*`, `alias.*`, qualified names, table and column aliases, `WHERE`, `SELECT DISTINCT`, literal or bound `LIMIT`/`OFFSET`, `LIMIT ALL`, `OFFSET … ROWS FETCH FIRST/NEXT … ROWS ONLY/WITH TIES` |
+| Reads | Nonrecursive WITH, derived tables in FROM and JOIN, expression projections, `*`, `alias.*`, qualified names, table and column aliases, `WHERE`, `SELECT DISTINCT`, literal or bound `LIMIT`/`OFFSET`, `LIMIT ALL`, `OFFSET … ROWS FETCH FIRST/NEXT … ROWS ONLY/WITH TIES` |
 | Joins | Chained `[INNER] JOIN ... ON`, left, right and full outer joins with `ON`, `CROSS JOIN`, and self-joins |
 | Aggregation | `GROUP BY` expressions, aliases or ordinals, `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM`, `AVG`, `MIN`, `MAX`, `EVERY`/`BOOL_AND`, `BOOL_OR`, including `DISTINCT` arguments, `FILTER (WHERE ...)` and arithmetic on aggregate results |
 | Ordering | Multi-key `ORDER BY` with expressions, output names or one-based ordinals, `ASC`/`DESC`, `NULLS FIRST`/`NULLS LAST` |
@@ -720,7 +794,7 @@ rows. Aggregates with an argument skip NULL. Empty global input gives
 one row with COUNT zero and the other aggregates NULL. Empty grouped input produces
 zero rows. SUM uses checked addition in the argument type and reports DB_RANGE on a running-total overflow. MIN and MAX also accept binary text and booleans.
 With SELECT DISTINCT, ORDER BY keys must identify projected expressions.
-Subqueries, set operations and window functions remain open.
+Correlated and scalar subqueries, set operations and window functions remain open.
 
 INSERT SELECT copies each batch into statement-owned rows before publishing any
 of them. A table can read its own original rows as the source. The copied rows

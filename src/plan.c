@@ -56,7 +56,7 @@ static db_status_t bind_row_id(db_stmt_t *s, db_expr_t *expr)
         }
     }
     if (!expr->qualifier || !strcmp(expr->qualifier, s->alias)) {
-        if (s->series || s->info)
+        if (s->series || s->info || s->left_derived)
             return db_fail(s->db, DB_TYPE, expr->offset, "source has no stored ROW_ID");
         expr->index = 0;
         return DB_OK;
@@ -65,7 +65,7 @@ static db_status_t bind_row_id(db_stmt_t *s, db_expr_t *expr)
         join = (db_join_t *)ds_vec_at(&s->joins, i);
         if (!join->table) break;
         if (!join->hidden && !strcmp(expr->qualifier, join->alias)) {
-            if (join->info)
+            if (join->info || join->derived)
                 return db_fail(s->db, DB_TYPE, expr->offset, "source has no stored ROW_ID");
             expr->index = i + 1;
             return DB_OK;
@@ -542,6 +542,64 @@ static db_status_t compile_group_keys(db_stmt_t *s)
     return DB_OK;
 }
 
+static db_instruction_t *single_instruction(db_program_t *program)
+{
+    if (!program || ds_vec_size(&program->code) != 1) return NULL;
+    return (db_instruction_t *)ds_vec_data(&program->code);
+}
+
+/* A stored primary key or ROW_ID determines the other cells of that
+ * particular input, including a NULL-extended row. Carry a referenced cell
+ * in the existing group tuple so every aggregation path sees the same value. */
+static db_status_t dependent_group_slot(db_stmt_t *s, const db_instruction_t *ins, size_t *slot)
+{
+    size_t source, start, i;
+    db_table_t *table;
+    db_join_t *join;
+    char *alias;
+    db_group_key_t *group, extra;
+    db_instruction_t *key;
+    db_column_t *column;
+    db_status_t status;
+    table = s->table;
+    start = 0;
+    alias = s->alias;
+    for (source = 0; table; source++) {
+        if (ins->op == OP_ROW_ID ? source == ins->index :
+            (ins->index >= start && ins->index - start < ds_vec_size(&table->columns))) break;
+        if (source == ds_vec_size(&s->joins)) { table = NULL; break; }
+        join = (db_join_t *)ds_vec_at(&s->joins, source);
+        table = join->table;
+        start = join->start;
+        alias = join->alias;
+    }
+    for (i = 0; table && i < ds_vec_size(&s->groups); i++) {
+        group = (db_group_key_t *)ds_vec_at(&s->groups, i);
+        key = single_instruction(group->program);
+        if (!key) continue;
+        if (key->op == OP_ROW_ID && key->index == source) break;
+        if (key->op == OP_COLUMN && table->primary != DB_NONE && key->index == start + table->primary) break;
+    }
+    if (!table || i == ds_vec_size(&s->groups))
+        return db_fail(s->db, DB_TYPE, ins->offset, "column must be grouped or aggregated");
+    if (ds_vec_size(&s->groups) == DB_MAX_COLUMNS)
+        return db_fail(s->db, DB_LIMIT, ins->offset, "group tuple column limit exceeded");
+    extra.expr = (db_expr_t *)db_arena_alloc(s, sizeof(*extra.expr));
+    if (!extra.expr) return db_alloc_error(s->db);
+    extra.expr->op = ins->op;
+    extra.expr->offset = ins->offset;
+    extra.expr->qualifier = alias;
+    if (ins->op == OP_COLUMN) {
+        column = (db_column_t *)ds_vec_at(&table->columns, ins->index - start);
+        extra.expr->name = column->name;
+    }
+    status = program_new(s, extra.expr, &extra.program, 0, 0);
+    if (status != DB_OK) return status;
+    *slot = ds_vec_size(&s->groups);
+    if (ds_vec_push(&s->groups, &extra) != DS_OK) return db_alloc_error(s->db);
+    return DB_OK;
+}
+
 /* A complete postfix expression matches a subtree. Replace the largest
  * matching grouping key at each position. The result can now execute
  * directly on the stored key tuple, even if source rows differ. */
@@ -563,15 +621,17 @@ static db_status_t bind_group_output(db_stmt_t *s, db_program_t *program)
             }
         }
         ins = *(db_instruction_t *)ds_vec_at(&program->code, read);
+        if (!best && (ins.op == OP_COLUMN || ins.op == OP_ROW_ID)) {
+            db_status_t status;
+            status = dependent_group_slot(s, &ins, &slot);
+            if (status != DB_OK) return status;
+            best = 1;
+        }
         if (best) {
             ins.op = OP_GROUP;
             ins.index = slot;
             read += best;
-        } else {
-            if (ins.op == OP_COLUMN || ins.op == OP_ROW_ID)
-                return db_fail(s->db, DB_TYPE, ins.offset, "column must be grouped or aggregated");
-            read++;
-        }
+        } else read++;
         *(db_instruction_t *)ds_vec_at(&program->code, write++) = ins;
     }
     ds_vec_resize(&program->code, write, NULL);
@@ -933,8 +993,13 @@ static db_status_t bind_joins(db_stmt_t *s)
             if (!earlier->hidden && strcmp(earlier->alias, join->alias) == 0)
                 return db_fail(s->db, DB_TYPE, 0, "duplicate table qualifier");
         }
-        status = bind_table(s, join->name, join->info, &join->table, &join->width);
-        if (status != DB_OK) return status;
+        if (join->derived) {
+            join->table = join->derived->table;
+            join->width = ds_vec_size(&join->table->columns);
+        } else {
+            status = bind_table(s, join->name, join->info, &join->table, &join->width);
+            if (status != DB_OK) return status;
+        }
         join->start = s->input_width;
         s->input_width += join->width;
         prefix_columns = ds_vec_size(&s->visible);
@@ -990,12 +1055,6 @@ static int unique_left_rows(db_stmt_t *s)
         if (!join->hidden && (join->probe == DB_NONE || join->hash_column != DB_NONE)) return 0;
     }
     return 1;
-}
-
-static db_instruction_t *single_instruction(db_program_t *program)
-{
-    if (!program || ds_vec_size(&program->code) != 1) return NULL;
-    return (db_instruction_t *)ds_vec_data(&program->code);
 }
 
 static int unique_key(db_stmt_t *s, db_program_t *program)
@@ -1159,6 +1218,7 @@ static db_status_t describe_plan(db_stmt_t *s)
 {
     const char *access, *group, *distinct, *sort;
     const char *page_build, *page_probe;
+    db_derived_t *source;
     db_join_t *join;
     size_t i, n;
     int adaptive_top_n;
@@ -1198,9 +1258,18 @@ static db_status_t describe_plan(db_stmt_t *s)
         n += strlen(join_description(join));
         if (join->output_filters) n += strlen(" | FILTER JOIN OUTPUT");
     }
+    for (source = s->sources; source; source = source->next)
+        n += strlen(" | MATERIALIZE  []") + strlen(source->table->name) + strlen(source->query->plan);
     s->plan = (char *)db_arena_alloc(s, n);
     if (!s->plan) return db_alloc_error(s->db);
     strcpy(s->plan, access);
+    for (source = s->sources; source; source = source->next) {
+        strcat(s->plan, " | MATERIALIZE ");
+        strcat(s->plan, source->table->name);
+        strcat(s->plan, " [");
+        strcat(s->plan, source->query->plan);
+        strcat(s->plan, "]");
+    }
     if (s->left_filters) strcat(s->plan, " | FILTER LEFT INPUT");
     for (i = 0; i < ds_vec_size(&s->joins); i++) {
         join = (db_join_t *)ds_vec_at(&s->joins, i);
@@ -1357,7 +1426,7 @@ static void plan_key_range(db_stmt_t *s)
 {
     if (!s->table || s->table->disk || s->lookup || s->probe_list ||
         !s->page_key_lower || !s->page_key_upper || s->preserves_right) return;
-    s->key_range = s->where;
+    s->key_range = 1;
 }
 
 /* Each conjunct must describe an interval on a stored key or row ID.
@@ -1444,7 +1513,7 @@ db_status_t db_compile(db_stmt_t *s)
         s->plan = s->kind == ST_DROP ? "DROP TABLE" : "ALTER TABLE";
         return DB_OK;
     }
-    if (s->kind == ST_CREATE) { s->plan = "CREATE TABLE"; return DB_OK; }
+    if (s->kind == ST_CREATE) { s->plan = s->insert_source ? "CREATE TABLE AS" : "CREATE TABLE"; return DB_OK; }
     if (s->table_name) {
         if (!s->alias) s->alias = s->table_name;
         if (s->series) {
@@ -1463,6 +1532,9 @@ db_status_t db_compile(db_stmt_t *s)
                 if (ds_vec_push(&s->table->columns,&column)!=DS_OK) return db_alloc_error(s->db);
                 s->left_width=2;
             }
+        } else if (s->left_derived) {
+            s->table = s->left_derived->table;
+            s->left_width = ds_vec_size(&s->table->columns);
         } else {
             status = bind_table(s, s->table_name, s->info, &s->table, &s->left_width);
             if (status != DB_OK) return status;
@@ -1569,8 +1641,15 @@ db_status_t db_compile(db_stmt_t *s)
         if (status != DB_OK) return status;
     }
     s->count_blocks = plan_block_counts(s);
-    status=plan_membership(s, s->where);
-    if (status!=DB_OK) return status;
+    status = plan_membership(s, s->where);
+    if (status != DB_OK) return status;
+    /* Every row in an identity group shares the same left key. HAVING can
+     * narrow its lookup just like WHERE. Both predicates still run. */
+    if (s->group_input && s->having && !s->lookup && !s->probe_list) {
+        status = plan_equality(s, NULL, s->having);
+        if (status == DB_OK) status = plan_membership(s, s->having);
+        if (status != DB_OK) return status;
+    }
     plan_key_range(s);
     status=plan_point_projection(s);
     if (status!=DB_OK) return status;
