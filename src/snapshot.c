@@ -206,12 +206,107 @@ static void write_row(snapshot_stream_t *s, db_table_t *table, const db_value_t 
         write_cell(s, (db_column_t *)ds_vec_at(&table->columns, i), &row[i]);
 }
 
+/* A sequence state: type byte, flags (1 SMALLINT, 2 CYCLE, 4 called), then
+ * START, INCREMENT, MINVALUE, MAXVALUE and the current value as BIGINT cells. */
+static void write_sequence_state(snapshot_stream_t *s, const db_sequence_t *seq)
+{
+    db_column_t col;
+    db_value_t zero;
+    const db_value_t *current;
+    int called, ascending;
+    memset(&col, 0, sizeof(col));
+    col.type = DB_BIGINT;
+    db_value_clear(&zero);
+    zero.type = DB_INTEGER;
+    /* An image must not fall behind values already handed out under a
+     * WAL reservation: record the reservation instead. */
+    current = &seq->current;
+    called = seq->called;
+    ascending = db_compare_values(&seq->increment, &zero) > 0;
+    if (seq->has_reserved && (ascending ? db_compare_values(&seq->reserved, current) > 0 :
+                                          db_compare_values(&seq->reserved, current) < 0)) {
+        current = &seq->reserved;
+        called = 1;
+    }
+    write_byte(s, seq->type);
+    write_byte(s, (seq->smallint ? 1 : 0) | (seq->cycle ? 2 : 0) | (called ? 4 : 0));
+    write_cell(s, &col, &seq->start);
+    write_cell(s, &col, &seq->increment);
+    write_cell(s, &col, &seq->minimum);
+    write_cell(s, &col, &seq->maximum);
+    write_cell(s, &col, current);
+}
+
+/* Width zero then column count zero marks a sequence. */
+static void write_sequence(snapshot_stream_t *s, db_table_t *table, const char *name)
+{
+    write_name(s, name);
+    write_byte(s, 0);
+    write_byte(s, 0);
+    write_sequence_state(s, table->sequence);
+}
+
+/* Width zero marks a view: its column names and types, then its query. */
+static void write_view(snapshot_stream_t *s, db_table_t *view)
+{
+    db_column_t *col;
+    size_t i;
+    write_name(s, view->name);
+    write_byte(s, 0);
+    write_byte(s, (int)ds_vec_size(&view->columns));
+    for (i = 0; i < ds_vec_size(&view->columns); i++) {
+        col = (db_column_t *)ds_vec_at(&view->columns, i);
+        write_name(s, col->name);
+        write_byte(s, col->type);
+    }
+    write_u32(s, strlen(view->view_text));
+    write_bytes(s, view->view_text, strlen(view->view_text));
+}
+
+/* The parent's name for a table record. A log record of CREATE replays
+ * before the later renames of its transaction, so it names the parent as
+ * it was when the child was created. */
+static const char *parent_name_at(snapshot_stream_t *s, const db_table_t *table, const db_foreign_key_t *fk,
+                                  const db_change_t *creation)
+{
+    const db_change_t *first;
+    size_t i, n;
+    if (fk->parent == table) return creation ? creation->name : table->name;
+    if (!fk->parent) return fk->parent_name;
+    if (!creation) return fk->parent->name;
+    first = (const db_change_t *)ds_vec_data(&s->db->journal);
+    n = ds_vec_size(&s->db->journal);
+    for (i = (size_t)(creation - first) + 1; i < n; i++)
+        if (first[i].kind == ST_RENAME_TABLE && first[i].table == fk->parent) return first[i].name;
+    return fk->parent->name;
+}
+
+/* The parent's column positions when `entry` was journaled: undo, last
+ * first, the renumbering by later DROP COLUMNs of the parent. */
+static void parent_columns_at(snapshot_stream_t *s, const db_foreign_key_t *fk, const db_change_t *entry,
+                              size_t *out)
+{
+    const db_change_t *first;
+    size_t i, j, n, start;
+    memcpy(out, fk->parent_columns, fk->count * sizeof(*out));
+    if (!entry || !fk->parent) return;
+    first = (const db_change_t *)ds_vec_data(&s->db->journal);
+    n = ds_vec_size(&s->db->journal);
+    start = (size_t)(entry - first) + 1;
+    for (i = n; i-- > start;) {
+        if (first[i].kind != ST_DROP_COLUMN || first[i].table != fk->parent) continue;
+        for (j = 0; j < fk->count; j++) if (out[j] >= first[i].first) out[j]++;
+    }
+}
+
 static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, int full_image,
                         db_change_t *creation)
 {
     size_t i, width, live;
     db_column_t *col;
     int explicit_ids;
+    if (table->view_text) { write_view(s, table); return; }
+    if (table->sequence) { write_sequence(s, table, creation ? creation->name : table->name); return; }
     width = ds_vec_size(&table->columns);
     live = slots ? slots - table->holes : 0;
     explicit_ids = full_image && table->last_id != live;
@@ -224,7 +319,8 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
         write_byte(s, col->not_null | (col->primary << 1) |
                    (col->fixed_char ? COLUMN_CHAR : col->char_limit ? COLUMN_VARCHAR : 0) |
                    (col->smallint ? COLUMN_SMALLINT : 0) | (col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0) |
-                   (!i && ds_vec_size(&table->checks) ? COLUMN_CHECKS : 0));
+                   (!i && (ds_vec_size(&table->checks) || ds_vec_size(&table->uniques) || table->identity ||
+                           ds_vec_size(&table->generated) || ds_vec_size(&table->foreign_keys)) ? COLUMN_CHECKS : 0));
         if (col->type == DB_DECIMAL) {
             write_byte(s,col->precision); write_byte(s,col->scale);
         } else if (col->type == DB_TIME || col->type == DB_TIMESTAMP) write_byte(s,col->precision);
@@ -235,14 +331,56 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
         col = (db_column_t *)ds_vec_at(&table->columns, i);
         if (col->has_default && !col->clock_default) write_cell(s, col, &col->default_value);
     }
-    if (ds_vec_size(&table->checks)) {
+    if (ds_vec_size(&table->checks) || ds_vec_size(&table->uniques) || table->identity ||
+        ds_vec_size(&table->generated) || ds_vec_size(&table->foreign_keys)) {
         db_check_t *check;
-        write_u32(s, ds_vec_size(&table->checks));
+        db_unique_t *u;
+        size_t j;
+        write_u32(s, ds_vec_size(&table->checks) | (ds_vec_size(&table->uniques) << 16) |
+                     (table->identity ? 1UL << 24 : 0) | (ds_vec_size(&table->generated) ? 1UL << 25 : 0) |
+                     (ds_vec_size(&table->foreign_keys) ? 1UL << 26 : 0));
         for (i = 0; i < ds_vec_size(&table->checks); i++) {
             check = (db_check_t *)ds_vec_at(&table->checks, i);
             write_name(s, check->name);
             write_u32(s, strlen(check->text));
             write_bytes(s, check->text, strlen(check->text));
+        }
+        for (i = 0; i < ds_vec_size(&table->uniques); i++) {
+            u = *(db_unique_t **)ds_vec_at(&table->uniques, i);
+            write_name(s, u->name);
+            write_byte(s, u->nulls_not_distinct);
+            write_byte(s, (int)u->count);
+            for (j = 0; j < u->count; j++) write_byte(s, (int)u->columns[j]);
+        }
+        if (table->identity) {
+            write_byte(s, (int)table->identity_column);
+            write_byte(s, table->identity_always);
+            write_sequence_state(s, table->identity);
+        }
+        if (ds_vec_size(&table->generated)) {
+            db_generated_t *g;
+            write_byte(s, (int)ds_vec_size(&table->generated));
+            for (i = 0; i < ds_vec_size(&table->generated); i++) {
+                g = (db_generated_t *)ds_vec_at(&table->generated, i);
+                write_byte(s, (int)g->column);
+                write_u32(s, strlen(g->text));
+                write_bytes(s, g->text, strlen(g->text));
+            }
+        }
+        if (ds_vec_size(&table->foreign_keys)) {
+            db_foreign_key_t *fk;
+            write_byte(s, (int)ds_vec_size(&table->foreign_keys));
+            for (i = 0; i < ds_vec_size(&table->foreign_keys); i++) {
+                size_t positions[DB_MAX_COLUMNS];
+                fk = *(db_foreign_key_t **)ds_vec_at(&table->foreign_keys, i);
+                parent_columns_at(s, fk, creation, positions);
+                write_name(s, fk->name);
+                write_name(s, parent_name_at(s, table, fk, creation));
+                write_byte(s, (int)fk->count);
+                for (j = 0; j < fk->count; j++) write_byte(s, (int)fk->columns[j]);
+                for (j = 0; j < fk->count; j++) write_byte(s, (int)positions[j]);
+                write_byte(s, fk->on_delete | (fk->on_update << 3) | (fk->match_full << 6));
+            }
         }
     }
     write_u32(s, live);
@@ -537,6 +675,12 @@ static db_status_t append_stored_row(db_t *db, db_table_t *table, db_value_t *ro
         if (ds_rh_map_insert(&table->index, &key, &pos) != DS_OK)
             return db_alloc_error(db);
         db_note_key(table, &key);
+    }
+    if (ds_vec_size(&table->uniques)) {
+        db_status_t status;
+        status = db_unique_insert(db, table, row, pos);
+        if (status == DB_CONSTRAINT) return db_fail(db, DB_CORRUPT, 0, "duplicate stored UNIQUE key");
+        return status;
     }
     return DB_OK;
 }
@@ -1290,13 +1434,61 @@ static void visit_rows(snapshot_stream_t *s, db_table_t *table, unsigned long ro
     }
 }
 
-/* Names and sources of CHECK constraints; the caller frees the sources. */
-static size_t read_checks(snapshot_stream_t *s, db_check_t *checks, char names[][64])
+typedef struct stored_foreign {
+    char name[64], parent[64];
+    size_t count;
+    size_t columns[DB_MAX_COLUMNS], parent_columns[DB_MAX_COLUMNS];
+    int flags;
+} stored_foreign_t;
+
+/* Bit 26 of the constraint word: foreign keys, after the generated columns. */
+static size_t read_foreign_keys(snapshot_stream_t *s, stored_foreign_t *keys, int width)
 {
-    unsigned long count, size, i, j;
-    count = read_u32(s);
+    size_t count, i, j;
+    count = (size_t)read_byte(s);
     if (s->status != DB_OK) return 0;
-    if (!count || count > DB_MAX_CHECKS) { corrupt(s); return 0; }
+    if (!count || count > DB_MAX_FOREIGN_KEYS) { corrupt(s); return 0; }
+    for (i = 0; i < count && s->status == DB_OK; i++) {
+        read_name(s, keys[i].name);
+        read_name(s, keys[i].parent);
+        keys[i].count = (size_t)read_byte(s);
+        if (s->status != DB_OK) break;
+        if (!keys[i].count || keys[i].count > (size_t)width) { corrupt(s); break; }
+        for (j = 0; j < keys[i].count; j++) {
+            keys[i].columns[j] = (size_t)read_byte(s);
+            if (keys[i].columns[j] >= (size_t)width) corrupt(s);
+        }
+        for (j = 0; j < keys[i].count; j++) keys[i].parent_columns[j] = (size_t)read_byte(s);
+        keys[i].flags = read_byte(s);
+        if (s->status == DB_OK && ((keys[i].flags & 7) > REF_SET_DEFAULT ||
+                                   ((keys[i].flags >> 3) & 7) > REF_SET_DEFAULT || keys[i].flags >> 7)) corrupt(s);
+        for (j = 0; s->status == DB_OK && j < i; j++)
+            if (!strcmp(keys[i].name, keys[j].name)) corrupt(s);
+    }
+    return s->status == DB_OK ? count : 0;
+}
+
+typedef struct stored_unique {
+    char name[64];
+    int nulls_not_distinct;
+    size_t count, columns[DB_MAX_COLUMNS];
+} stored_unique_t;
+
+/* Names and sources of CHECK constraints, then UNIQUE definitions; the
+ * caller frees the sources. The count word holds both counts. */
+static size_t read_checks(snapshot_stream_t *s, db_check_t *checks, char names[][64],
+                          stored_unique_t *uniques, size_t *unique_count, int *has_identity, int width)
+{
+    unsigned long word, count, size, i, j, k;
+    word = read_u32(s);
+    if (s->status != DB_OK) return 0;
+    count = word & 0xFFFFUL;
+    *unique_count = (size_t)((word >> 16) & 0xFFUL);
+    *has_identity = (int)(word >> 24);
+    if ((!count && !*unique_count && !*has_identity) || count > DB_MAX_CHECKS ||
+        *unique_count > DB_MAX_UNIQUES || *has_identity > 7) {
+        corrupt(s); return 0;
+    }
     for (i = 0; i < count; i++) {
         read_name(s, names[i]);
         size = read_u32(s);
@@ -1312,7 +1504,102 @@ static size_t read_checks(snapshot_stream_t *s, db_check_t *checks, char names[]
         if (s->status != DB_OK) return i + 1;
         if (memchr(checks[i].text, 0, size)) { corrupt(s); return i + 1; }
     }
+    for (i = 0; i < *unique_count && s->status == DB_OK; i++) {
+        read_name(s, uniques[i].name);
+        uniques[i].nulls_not_distinct = read_byte(s);
+        uniques[i].count = (size_t)read_byte(s);
+        if (s->status != DB_OK) break;
+        if (uniques[i].nulls_not_distinct > 1 || !uniques[i].count || uniques[i].count > (size_t)width) {
+            corrupt(s); break;
+        }
+        for (j = 0; j < uniques[i].count && s->status == DB_OK; j++) {
+            uniques[i].columns[j] = (size_t)read_byte(s);
+            if (uniques[i].columns[j] >= (size_t)width) corrupt(s);
+            for (k = 0; k < j; k++) if (uniques[i].columns[k] == uniques[i].columns[j]) corrupt(s);
+        }
+    }
     return count;
+}
+
+static void read_sequence_state(snapshot_stream_t *s, db_sequence_t *seq)
+{
+    db_column_t col;
+    int type, flags;
+    memset(&col, 0, sizeof(col));
+    memset(seq, 0, sizeof(*seq));
+    col.type = DB_BIGINT;
+    col.not_null = 1;
+    type = read_byte(s);
+    flags = read_byte(s);
+    if (s->status != DB_OK) return;
+    if (flags > 7) { corrupt(s); return; }
+    seq->type = (db_type_t)type;
+    seq->smallint = flags & 1;
+    seq->cycle = (flags & 2) != 0;
+    seq->called = (flags & 4) != 0;
+    read_cell(s, &col, &seq->start);
+    read_cell(s, &col, &seq->increment);
+    read_cell(s, &col, &seq->minimum);
+    read_cell(s, &col, &seq->maximum);
+    read_cell(s, &col, &seq->current);
+    if (s->status == DB_OK && !db_sequence_valid(s->db, seq)) corrupt(s);
+}
+
+/* The identity entry after the UNIQUE entries: column, ALWAYS, state. */
+static void read_identity(snapshot_stream_t *s, int width, size_t *column, int *always, db_sequence_t *seq)
+{
+    *column = (size_t)read_byte(s);
+    *always = read_byte(s);
+    if (s->status != DB_OK) return;
+    if (*column >= (size_t)width || *always > 1) { corrupt(s); return; }
+    read_sequence_state(s, seq);
+}
+
+static void read_view(snapshot_stream_t *s, const char *name)
+{
+    char names[DB_MAX_COLUMNS][64];
+    db_column_t cols[DB_MAX_COLUMNS];
+    db_table_t *view;
+    unsigned long size;
+    int width, i, j;
+    char *text;
+    memset(cols, 0, sizeof(cols));
+    width = read_byte(s);
+    if (s->status != DB_OK) return;
+    if (width == 0) {
+        db_sequence_def_t def;
+        db_sequence_t state;
+        read_sequence_state(s, &state);
+        if (s->status != DB_OK) return;
+        memset(&def, 0, sizeof(def));
+        def.has_type = 1;
+        def.type = DB_BIGINT;
+        s->status = db_create_sequence(s->db, name, &def, &view);
+        if (s->status == DB_OK) *view->sequence = state;
+        else if (s->status == DB_CONSTRAINT) s->status = db_fail(s->db, DB_CORRUPT, 0, "duplicate table in snapshot");
+        return;
+    }
+    if (width < 1 || width > DB_MAX_COLUMNS) { corrupt(s); return; }
+    for (i = 0; i < width && s->status == DB_OK; i++) {
+        read_name(s, names[i]);
+        cols[i].type = (db_type_t)read_byte(s);
+        if (cols[i].type > DB_DOUBLE) { corrupt(s); return; }
+        for (j = 0; j < i; j++)
+            if (!strcmp(names[i], names[j])) { corrupt(s); return; }
+        cols[i].name = names[i];
+    }
+    size = read_u32(s);
+    if (s->status != DB_OK) return;
+    if (!size || size > CHECK_TEXT_LIMIT) { corrupt(s); return; }
+    text = (char *)db_alloc(s->db, size + 1);
+    if (!text) { s->status = db_alloc_error(s->db); return; }
+    read_bytes(s, text, size);
+    text[size] = '\0';
+    if (s->status == DB_OK && memchr(text, 0, size)) corrupt(s);
+    if (s->status == DB_OK) s->status = db_create_table(s->db, name, cols, (size_t)width, NULL, 0, &view);
+    if (s->status == DB_OK) { view->view_text = text; text = NULL; }
+    else if (s->status == DB_CONSTRAINT) s->status = db_fail(s->db, DB_CORRUPT, 0, "duplicate table in snapshot");
+    db_free(s->db, text);
 }
 
 static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
@@ -1320,15 +1607,22 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
     char name[64], names[DB_MAX_COLUMNS][64], check_names[DB_MAX_CHECKS][64];
     db_column_t cols[DB_MAX_COLUMNS];
     db_check_t checks[DB_MAX_CHECKS];
+    stored_unique_t uniques[DB_MAX_UNIQUES];
+    size_t unique_count, identity_column;
     db_table_t *table;
     unsigned long rows, id;
     snapshot_ids_t ids;
-    int width, i, j, type, flags, primary, has_checks;
-    size_t check_count;
+    db_sequence_t identity;
+    db_generated_t generated[DB_MAX_COLUMNS];
+    stored_foreign_t foreign[DB_MAX_FOREIGN_KEYS];
+    int width, i, j, type, flags, primary, has_checks, has_identity, identity_always;
+    size_t check_count, generated_count, generated_loaded, foreign_count, k;
     memset(cols, 0, sizeof(cols));
-    has_checks = 0; check_count = 0;
+    has_checks = 0; check_count = 0; unique_count = 0; has_identity = 0;
+    identity_column = 0; identity_always = 0; generated_count = generated_loaded = 0; foreign_count = 0;
     read_name(s, name);
     width = read_byte(s);
+    if (s->status == DB_OK && width == 0) { read_view(s, name); return; }
     ids.explicit_ids = (width & 128) != 0;
     width &= 127;
     if (width < 1 || width > DB_MAX_COLUMNS) { corrupt(s); return; }
@@ -1381,13 +1675,58 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
     }
     for (i = 0; i < width && s->status == DB_OK; i++)
         if (cols[i].has_default && !cols[i].clock_default) read_cell(s, &cols[i], &cols[i].default_value);
-    if (has_checks && s->status == DB_OK) check_count = read_checks(s, checks, check_names);
+    if (has_checks && s->status == DB_OK)
+        check_count = read_checks(s, checks, check_names, uniques, &unique_count, &has_identity, width);
+    /* Bit 24: an identity entry; bit 25: generated column entries. */
+    if ((has_identity & 1) && s->status == DB_OK) {
+        read_identity(s, width, &identity_column, &identity_always, &identity);
+        if (s->status == DB_OK && (cols[identity_column].type != identity.type ||
+                                   cols[identity_column].smallint != identity.smallint)) corrupt(s);
+    }
+    if ((has_identity & 2) && s->status == DB_OK) {
+        generated_count = (size_t)read_byte(s);
+        if (!generated_count || generated_count > (size_t)width) corrupt(s);
+        for (k = 0; s->status == DB_OK && k < generated_count; k++) {
+            unsigned long size;
+            generated[k].column = (size_t)read_byte(s);
+            size = read_u32(s);
+            if (s->status != DB_OK) break;
+            if (generated[k].column >= (size_t)width || (k && generated[k].column <= generated[k-1].column) ||
+                !size || size > CHECK_TEXT_LIMIT || cols[generated[k].column].primary ||
+                (has_identity & 1 && generated[k].column == identity_column)) { corrupt(s); break; }
+            generated[k].text = (char *)db_alloc(s->db, size + 1);
+            if (!generated[k].text) { s->status = db_alloc_error(s->db); break; }
+            generated_loaded = k + 1;
+            read_bytes(s, generated[k].text, size);
+            generated[k].text[size] = '\0';
+            if (s->status == DB_OK && memchr(generated[k].text, 0, size)) corrupt(s);
+        }
+    }
+    if ((has_identity & 4) && s->status == DB_OK) foreign_count = read_foreign_keys(s, foreign, width);
     rows = read_u32(s);
     ids.previous = 0;
     ids.maximum = ids.explicit_ids ? read_u32(s) : rows;
     if (rows > ids.maximum) corrupt(s);
     if (s->status == DB_OK)
         s->status = db_create_table(s->db, name, cols, (size_t)width, checks, check_count, &table);
+    for (i = 0; s->status == DB_OK && i < (int)unique_count; i++)
+        s->status = db_unique_add(s->db, table, uniques[i].name, uniques[i].columns, uniques[i].count,
+                                  uniques[i].nulls_not_distinct);
+    if (s->status == DB_OK && (has_identity & 1)) {
+        table->identity = db_sequence_copy(s->db, &identity);
+        if (!table->identity) s->status = db_alloc_error(s->db);
+        table->identity_column = identity_column;
+        table->identity_always = identity_always;
+    }
+    for (k = 0; s->status == DB_OK && k < generated_loaded; k++) {
+        if (ds_vec_push(&table->generated, &generated[k]) != DS_OK) s->status = db_alloc_error(s->db);
+        else generated[k].text = NULL;
+    }
+    for (k = 0; s->status == DB_OK && k < foreign_count; k++)
+        s->status = db_foreign_key_load(s->db, table, foreign[k].name, foreign[k].parent, foreign[k].columns,
+                                        foreign[k].parent_columns, foreign[k].count, foreign[k].flags & 7,
+                                        (foreign[k].flags >> 3) & 7, (foreign[k].flags >> 6) & 1);
+    for (k = 0; k < generated_loaded; k++) db_free(s->db, generated[k].text);
     for (i = 0; i < width; i++) db_value_release(s->db, &cols[i].default_value);
     while (check_count) db_free(s->db, checks[--check_count].text);
     if (s->status == DB_CONSTRAINT)
@@ -1418,6 +1757,7 @@ db_status_t db_snapshot_read(db_t *db, ds_page_store_t *store, db_snapshot_visit
     tables = read_u32(&s);
     while (s.status == DB_OK && tables != 0) { read_table(&s, visitor); tables--; }
     if (s.position != s.used || s.pages_seen != ds_pager_page_count(&s.pager)) corrupt(&s);
+    if (s.status == DB_OK) s.status = db_resolve_references(db);
     ds_pager_discard(&s.pager);
     return s.status;
 }
@@ -1427,8 +1767,176 @@ db_status_t db_snapshot_decode(db_t *db, ds_page_store_t *store)
     return db_snapshot_read(db, store, NULL);
 }
 
+/* One column definition in the layout of a table record. */
+static void write_column_def(snapshot_stream_t *s, const db_column_t *col, const char *name)
+{
+    write_name(s, name);
+    write_byte(s, col->type);
+    write_byte(s, col->not_null | (col->primary << 1) |
+               (col->fixed_char ? COLUMN_CHAR : col->char_limit ? COLUMN_VARCHAR : 0) |
+               (col->smallint ? COLUMN_SMALLINT : 0) |
+               (col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0));
+    if (col->type == DB_DECIMAL) {
+        write_byte(s, col->precision); write_byte(s, col->scale);
+    } else if (col->type == DB_TIME || col->type == DB_TIMESTAMP) write_byte(s, col->precision);
+    if (col->char_limit) write_u32(s, col->char_limit > 0 ? (size_t)col->char_limit : 0);
+}
+
+static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64])
+{
+    int type, flags;
+    unsigned long limit;
+    memset(col, 0, sizeof(*col));
+    read_name(s, name);
+    type = read_byte(s); flags = read_byte(s);
+    if (s->status != DB_OK) return;
+    if (type < DB_INTEGER || type > DB_DOUBLE || (flags & 2)) { corrupt(s); return; }
+    col->name = name;
+    col->type = (db_type_t)type;
+    col->not_null = flags & 1;
+    col->smallint = (flags & COLUMN_SMALLINT) != 0;
+    col->clock_default = (flags & COLUMN_CLOCK_DEFAULT) != 0;
+    col->has_default = col->clock_default || (flags & COLUMN_DEFAULT) != 0;
+    col->fixed_char = (flags & COLUMN_CHAR) != 0;
+    if ((col->smallint && type != DB_INTEGER) || (col->clock_default && !db_is_temporal(type))) {
+        corrupt(s); return;
+    }
+    if (type == DB_DECIMAL) {
+        col->precision = (unsigned char)read_byte(s);
+        col->scale = (unsigned char)read_byte(s);
+        if (!col->precision || col->precision > DB_PRECISION || col->scale > col->precision) corrupt(s);
+    } else if (type == DB_TIME || type == DB_TIMESTAMP) {
+        col->precision = (unsigned char)read_byte(s);
+        if (col->precision > 6) corrupt(s);
+    }
+    if (flags & (COLUMN_CHAR | COLUMN_VARCHAR)) {
+        if (type != DB_TEXT) { corrupt(s); return; }
+        limit = read_u32(s);
+        if (limit > DB_INTEGER_MAX || (col->fixed_char && !limit)) { corrupt(s); return; }
+        col->char_limit = limit ? (long)limit : -1;
+    }
+}
+
+/* Tags 9 to 11: ADD COLUMN with the value existing rows received from a
+ * clock default, DROP COLUMN, and ALTER COLUMN with its action. */
+static void write_column_change(snapshot_stream_t *s, db_change_t *entry)
+{
+    db_column_change_t *c;
+    db_column_t *col;
+    c = entry->shape;
+    col = (db_column_t *)ds_vec_at(&entry->table->columns, c->index);
+    write_byte(s, entry->kind == ST_ADD_COLUMN ? 9 : entry->kind == ST_DROP_COLUMN ? 10 : 11);
+    write_name(s, entry->name);
+    if (entry->kind == ST_ADD_COLUMN) {
+        write_column_def(s, &c->column, c->column.name);
+        if (c->column.clock_default) write_cell(s, &c->column, &c->fill);
+        else if (c->column.has_default) write_cell(s, &c->column, &c->column.default_value);
+    } else if (entry->kind == ST_DROP_COLUMN) write_name(s, c->column.name);
+    else {
+        write_name(s, c->column.name);
+        write_byte(s, c->action);
+        if (c->action == 1) {
+            write_byte(s, col->clock_default);
+            if (!col->clock_default) write_cell(s, col, &col->default_value);
+        }
+    }
+}
+
+static void read_column_change(snapshot_stream_t *s, int tag)
+{
+    char table[64], column[64];
+    db_column_t def, *target;
+    db_change_t change;
+    db_value_t fill;
+    db_table_t **found;
+    const char *key;
+    size_t i;
+    int action;
+    memset(&change, 0, sizeof(change));
+    memset(&def, 0, sizeof(def));
+    db_value_clear(&fill);
+    change.kind = tag == 9 ? ST_ADD_COLUMN : tag == 10 ? ST_DROP_COLUMN : ST_ALTER_COLUMN;
+    action = 0;
+    read_name(s, table);
+    if (tag == 9) {
+        read_column_def(s, &def, column);
+        if (s->status == DB_OK && def.has_default)
+            read_cell(s, &def, def.clock_default ? &fill : &def.default_value);
+    } else {
+        read_name(s, column);
+        def.name = column;
+        if (tag == 11) {
+            action = read_byte(s);
+            if (s->status == DB_OK && (action < 1 || action > 4)) corrupt(s);
+        }
+        if (s->status == DB_OK && action == 1) {
+            key = table;
+            found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+            target = NULL;
+            for (i = 0; found && i < ds_vec_size(&(*found)->columns); i++) {
+                db_column_t *candidate;
+                candidate = (db_column_t *)ds_vec_at(&(*found)->columns, i);
+                if (!strcmp(candidate->name, column)) target = candidate;
+            }
+            if (!target) corrupt(s);
+            else {
+                def.type = target->type;
+                def.clock_default = read_byte(s);
+                if (!def.clock_default) read_cell(s, target, &def.default_value);
+            }
+        }
+    }
+    if (s->status == DB_OK)
+        s->status = db_alter_columns(s->db, &change, table, column, &def, action,
+                                     fill.type != DB_NULL ? &fill : NULL);
+    if (s->status == DB_OK) db_release_change(s->db, &change, 1);
+    else if (s->status == DB_NOT_FOUND || s->status == DB_CONSTRAINT || s->status == DB_STATE)
+        s->status = db_fail(s->db, DB_CORRUPT, 0, "invalid stored column change");
+    db_value_release(s->db, &def.default_value);
+    db_value_release(s->db, &fill);
+}
+
 /* One SQL commit occupies a page-aligned segment. The caller issues the
  * sole WAL sync only after all of these writes succeed. */
+/* Tags 13 (ADD CONSTRAINT) and 14 (DROP CONSTRAINT): the table, the kind
+ * and name, then for ADD the definition as when it was added. */
+static void write_constraint_change(snapshot_stream_t *s, db_change_t *entry)
+{
+    size_t j, positions[DB_MAX_COLUMNS];
+    int add;
+    add = entry->kind == ST_ADD_CONSTRAINT;
+    write_byte(s, add ? 13 : 14);
+    write_name(s, entry->name);
+    write_byte(s, entry->constraint);
+    if (entry->constraint == DB_CONSTRAINT_CHECK) {
+        db_check_t *check;
+        check = (db_check_t *)ds_vec_at(&entry->items, 0);
+        write_name(s, check->name);
+        if (!add) return;
+        write_u32(s, strlen(check->text));
+        write_bytes(s, check->text, strlen(check->text));
+    } else if (entry->constraint == DB_CONSTRAINT_UNIQUE) {
+        db_unique_t *u;
+        u = *(db_unique_t **)ds_vec_at(&entry->items, 0);
+        write_name(s, u->name);
+        if (!add) return;
+        write_byte(s, u->nulls_not_distinct);
+        write_byte(s, (int)u->count);
+        for (j = 0; j < u->count; j++) write_byte(s, (int)u->columns[j]);
+    } else {
+        db_foreign_key_t *fk;
+        fk = *(db_foreign_key_t **)ds_vec_at(&entry->items, 0);
+        write_name(s, fk->name);
+        if (!add) return;
+        write_name(s, parent_name_at(s, entry->table, fk, entry));
+        write_byte(s, (int)fk->count);
+        for (j = 0; j < fk->count; j++) write_byte(s, (int)fk->columns[j]);
+        parent_columns_at(s, fk, entry, positions);
+        for (j = 0; j < fk->count; j++) write_byte(s, (int)positions[j]);
+        write_byte(s, fk->on_delete | (fk->on_update << 3) | (fk->match_full << 6));
+    }
+}
+
 static void write_changes(snapshot_stream_t *s)
 {
     db_t *db;
@@ -1451,10 +1959,19 @@ static void write_changes(snapshot_stream_t *s)
             write_u32(s, entry->count);
             for (j = 0; j < entry->count && s->status == DB_OK; j++)
                 write_row(s, table, *(db_value_t **)ds_vec_at(&entry->items, j));
+        } else if (db_column_edit(entry->kind)) {
+            write_column_change(s, entry);
         } else if (entry->kind == ST_TRUNCATE) {
             write_byte(s, 8);
             write_name(s, entry->name);
             write_byte(s, entry->restart_identity);
+        } else if (entry->kind == ST_ADD_CONSTRAINT || entry->kind == ST_DROP_CONSTRAINT) {
+            write_constraint_change(s, entry);
+        } else if (entry->kind == ST_ALTER_SEQUENCE) {
+            write_byte(s, 12);
+            write_name(s, entry->name);
+            write_byte(s, table->sequence ? 0 : 1 + table->identity_always);
+            write_sequence_state(s, table->sequence ? table->sequence : table->identity);
         } else if (db_schema_edit(entry->kind)) {
             write_byte(s, entry->kind == ST_DROP ? 5 : entry->kind == ST_RENAME_TABLE ? 6 : 7);
             write_name(s, entry->name);
@@ -1503,6 +2020,45 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact)
         if (rc != DS_OK) return db_store_error(db, rc);
     }
     return s.status;
+}
+
+/* A segment of its own: one sequence state (tag 12), outside any commit. */
+db_status_t db_sequence_log(db_t *db, ds_page_store_t *wal, const db_table_t *owner, const db_sequence_t *seq)
+{
+    snapshot_stream_t s;
+    memset(&s, 0, sizeof(s));
+    s.db = db; s.magic = "DSDL"; s.append_store = wal;
+    s.pages_seen = ds_page_store_count(wal);
+    s.write_buffer = (unsigned char *)db_alloc(db, DB_PAGE_BYTES);
+    if (s.write_buffer == NULL) return db_alloc_error(db);
+    write_u32(&s, 1);
+    write_byte(&s, 12);
+    write_name(&s, owner->name);
+    write_byte(&s, owner->sequence ? 0 : 1 + owner->identity_always);
+    write_sequence_state(&s, seq);
+    if (s.status == DB_OK) finish_page(&s, 1);
+    db_free(db, s.write_buffer);
+    return s.status;
+}
+
+static void read_sequence_change(snapshot_stream_t *s)
+{
+    char name[64];
+    const char *key;
+    db_table_t **found;
+    db_sequence_t state, *target;
+    int kind;
+    read_name(s, name);
+    kind = read_byte(s);
+    read_sequence_state(s, &state);
+    if (s->status != DB_OK) return;
+    key = name;
+    found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+    /* Kind 0 is a sequence; 1 and 2 an identity column (BY DEFAULT, ALWAYS). */
+    target = !found ? NULL : kind == 0 ? (*found)->sequence : kind <= 2 ? (*found)->identity : NULL;
+    if (!target || target->type != state.type || target->smallint != state.smallint) { corrupt(s); return; }
+    *target = state;
+    if (kind) (*found)->identity_always = kind == 2;
 }
 
 db_status_t db_delta_write(db_t *db, ds_page_store_t *wal)
@@ -1666,6 +2222,63 @@ static void read_truncate(snapshot_stream_t *s)
     if (s->status == DB_OK) db_release_change(s->db, &change, 1);
 }
 
+static void read_constraint_change(snapshot_stream_t *s, int tag)
+{
+    char table[64], name[64], parent[64];
+    const char *key;
+    db_table_t **found;
+    size_t columns[DB_MAX_COLUMNS], parent_columns[DB_MAX_COLUMNS], count, width, j, k;
+    unsigned long size;
+    char *text;
+    int kind, flags;
+    text = NULL;
+    count = 0;
+    flags = 0;
+    parent[0] = '\0';
+    read_name(s, table);
+    kind = read_byte(s);
+    read_name(s, name);
+    if (s->status != DB_OK) return;
+    key = table;
+    found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+    if (!found || (*found)->view_text || (*found)->sequence || kind > DB_CONSTRAINT_FOREIGN) { corrupt(s); return; }
+    if (tag == 14) {
+        s->status = db_replay_drop_constraint(s->db, *found, name);
+        return;
+    }
+    width = ds_vec_size(&(*found)->columns);
+    if (kind == DB_CONSTRAINT_CHECK) {
+        size = read_u32(s);
+        if (s->status != DB_OK) return;
+        if (!size || size > CHECK_TEXT_LIMIT) { corrupt(s); return; }
+        text = (char *)db_alloc(s->db, size + 1);
+        if (!text) { s->status = db_alloc_error(s->db); return; }
+        read_bytes(s, text, size);
+        text[size] = '\0';
+        if (s->status == DB_OK && memchr(text, 0, size)) corrupt(s);
+    } else {
+        if (kind == DB_CONSTRAINT_FOREIGN) read_name(s, parent);
+        else flags = read_byte(s);
+        count = (size_t)read_byte(s);
+        if (s->status == DB_OK && (!count || count > width || flags > 1)) corrupt(s);
+        for (j = 0; s->status == DB_OK && j < count; j++) {
+            columns[j] = (size_t)read_byte(s);
+            if (columns[j] >= width) corrupt(s);
+            for (k = 0; k < j; k++) if (columns[k] == columns[j]) corrupt(s);
+        }
+        if (kind == DB_CONSTRAINT_FOREIGN) {
+            for (j = 0; j < count; j++) parent_columns[j] = (size_t)read_byte(s);
+            flags = read_byte(s);
+            if (s->status == DB_OK && ((flags & 7) > REF_SET_DEFAULT || ((flags >> 3) & 7) > REF_SET_DEFAULT ||
+                                       flags >> 7)) corrupt(s);
+        }
+    }
+    if (s->status == DB_OK)
+        s->status = db_replay_constraint(s->db, *found, kind, name, text, parent, columns, parent_columns,
+                                         count, flags);
+    db_free(s->db, text);
+}
+
 db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal)
 {
     snapshot_stream_t s;
@@ -1685,10 +2298,15 @@ db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal)
             else if (tag == 3 || tag == 4) read_edits(&s, tag == 3 ? ST_UPDATE : ST_DELETE);
             else if (tag >= 5 && tag <= 7) read_schema_edit(&s, tag);
             else if (tag == 8) read_truncate(&s);
+            else if (tag >= 9 && tag <= 11) read_column_change(&s, tag);
+            else if (tag == 12) read_sequence_change(&s);
+            else if (tag == 13 || tag == 14) read_constraint_change(&s, tag);
             else corrupt(&s);
             records--;
         }
         if (s.position != s.used) corrupt(&s);
+        /* A compacted segment may list a child before its parent. */
+        if (s.status == DB_OK) s.status = db_resolve_references(db);
         finish_page(&s, 0);
         s.position = s.used = 0;
     }

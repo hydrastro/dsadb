@@ -10,6 +10,27 @@ static int accepts(int actual, int wanted)
 db_status_t db_aggregate_type(db_t *db, db_aggregate_kind_t kind, int result,
                               size_t offset, int *out)
 {
+    if (DB_PAIR_AGGREGATE(kind)) {
+        if (result != DB_PAIR) return db_fail(db, DB_TYPE, offset, "aggregate requires two numeric inputs");
+        *out = kind == AGG_REGR_COUNT ? DB_INTEGER : DB_DOUBLE;
+        return DB_OK;
+    }
+    if (kind == AGG_LISTAGG) {
+        if (!accepts(result, DB_TEXT)) return db_fail(db, DB_TYPE, offset, "LISTAGG requires character input");
+        *out = DB_TEXT;
+        return DB_OK;
+    }
+    if (kind == AGG_PERCENTILE_CONT) {
+        if (!accepts(result, DB_INTEGER) && !db_is_numeric(result))
+            return db_fail(db, DB_TYPE, offset, "PERCENTILE_CONT requires a numeric sort key");
+        *out = DB_DOUBLE;
+        return DB_OK;
+    }
+    if (kind == AGG_PERCENTILE_DISC || kind == AGG_MODE) {
+        if (result == DB_PAIR) return db_fail(db, DB_TYPE, offset, "invalid aggregate input");
+        *out = result == DB_UNKNOWN ? DB_UNKNOWN : result;
+        return DB_OK;
+    }
     if ((kind == AGG_SUM || kind == AGG_AVG || kind >= AGG_VAR_POP) &&
         !accepts(result, DB_INTEGER) && !db_is_wide(result) && result != DB_DOUBLE)
         return db_fail(db, DB_TYPE, offset, "aggregate requires numeric input");

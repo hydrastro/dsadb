@@ -24,14 +24,30 @@ static const info_field_t constraints[] = {
     {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT}, {"table_name", DB_TEXT},
     {"constraint_type", DB_TEXT}
 };
+static const info_field_t views[] = {
+    {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT}, {"table_name", DB_TEXT},
+    {"view_definition", DB_TEXT}, {"check_option", DB_TEXT}, {"is_updatable", DB_TEXT}
+};
 static const info_field_t checks[] = {
     {"constraint_catalog", DB_TEXT}, {"constraint_schema", DB_TEXT}, {"constraint_name", DB_TEXT},
     {"check_clause", DB_TEXT}
 };
+static const info_field_t sequences[] = {
+    {"sequence_catalog", DB_TEXT}, {"sequence_schema", DB_TEXT}, {"sequence_name", DB_TEXT},
+    {"data_type", DB_TEXT}, {"start_value", DB_TEXT}, {"minimum_value", DB_TEXT},
+    {"maximum_value", DB_TEXT}, {"increment", DB_TEXT}, {"cycle_option", DB_TEXT}
+};
 static const info_field_t keys[] = {
     {"constraint_catalog", DB_TEXT}, {"constraint_schema", DB_TEXT}, {"constraint_name", DB_TEXT},
     {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT}, {"table_name", DB_TEXT},
-    {"column_name", DB_TEXT}, {"ordinal_position", DB_INTEGER}
+    {"column_name", DB_TEXT}, {"ordinal_position", DB_INTEGER},
+    {"position_in_unique_constraint", DB_INTEGER}
+};
+static const info_field_t referential[] = {
+    {"constraint_catalog", DB_TEXT}, {"constraint_schema", DB_TEXT}, {"constraint_name", DB_TEXT},
+    {"unique_constraint_catalog", DB_TEXT}, {"unique_constraint_schema", DB_TEXT},
+    {"unique_constraint_name", DB_TEXT}, {"match_option", DB_TEXT}, {"update_rule", DB_TEXT},
+    {"delete_rule", DB_TEXT}
 };
 
 db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_table_t **out)
@@ -46,6 +62,9 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     case INFO_CONSTRAINTS: fields = constraints; n = sizeof(constraints)/sizeof(*constraints); break;
     case INFO_KEYS: fields = keys; n = sizeof(keys)/sizeof(*keys); break;
     case INFO_CHECKS: fields = checks; n = sizeof(checks)/sizeof(*checks); break;
+    case INFO_VIEWS: fields = views; n = sizeof(views)/sizeof(*views); break;
+    case INFO_SEQUENCES: fields = sequences; n = sizeof(sequences)/sizeof(*sequences); break;
+    case INFO_REFERENTIAL: fields = referential; n = sizeof(referential)/sizeof(*referential); break;
     default: return db_fail(db, DB_ERROR, 0, "invalid catalog view");
     }
     memset(defs, 0, sizeof(defs));
@@ -75,6 +94,17 @@ static db_value_t integer_value(long n)
     v.type = DB_INTEGER;
     v.u.basic.integer = n;
     return v;
+}
+
+static const char *rule_name(int action)
+{
+    switch (action) {
+    case REF_CASCADE: return "CASCADE";
+    case REF_SET_NULL: return "SET NULL";
+    case REF_SET_DEFAULT: return "SET DEFAULT";
+    case REF_RESTRICT: return "RESTRICT";
+    default: return "NO ACTION";
+    }
 }
 
 static db_status_t append(db_t *db, db_table_t *view, const db_value_t *values)
@@ -208,13 +238,56 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
     while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
         table = *(db_table_t **)entry;
         v[2] = text_value(table->name);
-        if (view->info == INFO_TABLES) {
-            v[3] = text_value("BASE TABLE");
+        if (table->sequence) {
+            /* Sequences appear only in their own view, with bounds as text. */
+            char numbers[4][48];
+            const db_sequence_t *seq;
+            if (view->info != INFO_SEQUENCES) continue;
+            seq = table->sequence;
+            v[3] = text_value(seq->type == DB_BIGINT ? "bigint" : seq->smallint ? "smallint" : "integer");
+            numbers[0][db_format_number(&seq->start, numbers[0])] = '\0';
+            numbers[1][db_format_number(&seq->minimum, numbers[1])] = '\0';
+            numbers[2][db_format_number(&seq->maximum, numbers[2])] = '\0';
+            numbers[3][db_format_number(&seq->increment, numbers[3])] = '\0';
+            for (i = 0; i < 4; i++) v[4 + i] = text_value(numbers[i]);
+            v[8] = text_value(seq->cycle ? "YES" : "NO");
+            status = append(db, view, v);
+        } else if (view->info == INFO_SEQUENCES) {
+            continue;
+        } else if (view->info == INFO_TABLES) {
+            v[3] = text_value(table->view_text ? "VIEW" : "BASE TABLE");
+            status = append(db, view, v);
+        } else if (view->info == INFO_VIEWS) {
+            if (!table->view_text) continue;
+            v[3] = text_value(table->view_text);
+            v[4] = text_value("NONE");
+            v[5] = text_value("NO");
             status = append(db, view, v);
         } else if (view->info == INFO_COLUMNS) {
             status = DB_OK;
             for (i = 0; status == DB_OK && i < ds_vec_size(&table->columns); i++)
                 status = describe_column(db, view, v, (db_column_t *)ds_vec_at(&table->columns,i), i);
+        } else if (view->info == INFO_REFERENTIAL) {
+            db_foreign_key_t *fk;
+            const char *target;
+            status = DB_OK;
+            for (i = 0; status == DB_OK && i < ds_vec_size(&table->foreign_keys); i++) {
+                fk = *(db_foreign_key_t **)ds_vec_at(&table->foreign_keys, i);
+                if (!fk->parent) continue;
+                target = db_foreign_key_target(fk);
+                if (!target) {
+                    strcpy(pk, "pk_");
+                    strcat(pk, fk->parent->name);
+                    target = pk;
+                }
+                v[2] = text_value(fk->name);
+                v[3] = v[0]; v[4] = v[1];
+                v[5] = text_value(target);
+                v[6] = text_value(fk->match_full ? "FULL" : "NONE");
+                v[7] = text_value(rule_name(fk->on_update));
+                v[8] = text_value(rule_name(fk->on_delete));
+                status = append(db, view, v);
+            }
         } else if (view->info == INFO_CHECKS) {
             db_check_t *check;
             status = DB_OK;
@@ -228,6 +301,7 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
             db_column_t *col;
             status = DB_OK;
             v[3] = v[0]; v[4] = v[1]; v[5] = v[2];
+            db_value_clear(&v[8]);
             if (table->primary != DB_NONE) {
                 col = (db_column_t *)ds_vec_at(&table->columns, table->primary);
                 strcpy(pk, "pk_"); strcat(pk, table->name);
@@ -241,6 +315,39 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
                 v[2] = text_value(((db_check_t *)ds_vec_at(&table->checks, i))->name);
                 v[6] = text_value("CHECK");
                 status = append(db, view, v);
+            }
+            for (i = 0; status == DB_OK && i < ds_vec_size(&table->uniques); i++) {
+                db_unique_t *u;
+                size_t j;
+                u = *(db_unique_t **)ds_vec_at(&table->uniques, i);
+                v[2] = text_value(u->name);
+                if (view->info == INFO_CONSTRAINTS) {
+                    v[6] = text_value("UNIQUE");
+                    status = append(db, view, v);
+                    continue;
+                }
+                for (j = 0; status == DB_OK && j < u->count; j++) {
+                    v[6] = text_value(((db_column_t *)ds_vec_at(&table->columns, u->columns[j]))->name);
+                    v[7] = integer_value((long)j + 1);
+                    status = append(db, view, v);
+                }
+            }
+            for (i = 0; status == DB_OK && i < ds_vec_size(&table->foreign_keys); i++) {
+                db_foreign_key_t *fk;
+                size_t j;
+                fk = *(db_foreign_key_t **)ds_vec_at(&table->foreign_keys, i);
+                v[2] = text_value(fk->name);
+                if (view->info == INFO_CONSTRAINTS) {
+                    v[6] = text_value("FOREIGN KEY");
+                    status = append(db, view, v);
+                    continue;
+                }
+                for (j = 0; status == DB_OK && j < fk->count; j++) {
+                    v[6] = text_value(((db_column_t *)ds_vec_at(&table->columns, fk->columns[j]))->name);
+                    v[7] = integer_value((long)j + 1);
+                    v[8] = integer_value((long)db_foreign_key_position(fk, j));
+                    status = append(db, view, v);
+                }
             }
         }
         if (status != DB_OK) return status;

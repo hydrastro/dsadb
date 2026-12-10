@@ -143,12 +143,16 @@ def main(path):
     errors = [
         ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.missing)", "unknown column"),
         ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM (SELECT * FROM u WHERE u.t_id = t.id) AS d)", "unknown column"),
-        ("SELECT (SELECT t.a) FROM t", "CAST"),
         ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.label = t.a)", "different types"),
     ]
     for sql, fragment in errors:
         result = engine.run(sql)
         assert isinstance(result, tuple) and fragment in result[2], (sql, result)
+    # Result types that depend on outer references settle when the outer query is typed.
+    for sql in ("SELECT id, (SELECT t.a) FROM t ORDER BY id",
+                "SELECT id, (SELECT t.a * 2 + MAX(u.x) FROM u WHERE u.t_id = t.id) FROM t ORDER BY id",
+                "SELECT id FROM t WHERE (SELECT t.a + 1) > 3 ORDER BY id"):
+        count = check(engine, oracle, sql)
     print("correlated subqueries compared with SQLite: %d, error cases: %d" % (count, len(errors)))
 
 

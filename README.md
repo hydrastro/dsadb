@@ -1,4 +1,4 @@
-# DSA DB 0.48.0
+# DSA DB 0.60.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -13,6 +13,368 @@ for parallel reads. For remote hosts, see the [network benchmark guide](bench/ne
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Changing constraints
+
+```sql
+ALTER TABLE orders ADD CONSTRAINT positive_total CHECK (total >= 0);
+ALTER TABLE customer ADD UNIQUE NULLS NOT DISTINCT (phone);
+ALTER TABLE orders ADD FOREIGN KEY (agent_id) REFERENCES agent ON DELETE SET NULL;
+ALTER TABLE orders DROP CONSTRAINT IF EXISTS positive_total;
+```
+
+`ALTER TABLE ... ADD [CONSTRAINT name]` takes a CHECK, UNIQUE or FOREIGN
+KEY constraint with the same syntax and default names as CREATE TABLE,
+and first checks every row the table holds: a CHECK that some row fails,
+a repeated UNIQUE key or a row without its parent refuses the statement.
+`DROP CONSTRAINT [IF EXISTS] name [RESTRICT]` removes one; a UNIQUE
+constraint that a foreign key references and the primary key stay. Both
+are transactional and logged, so later references, cycles between tables
+and constraints on existing data are possible. Prepared statements that
+write the table are prepared again after a CHECK or UNIQUE change. A table
+created in the open transaction takes constraint changes after COMMIT (its
+CREATE TABLE log record carries its constraints as of COMMIT).
+
+### Foreign keys
+
+```sql
+CREATE TABLE customer(id INTEGER PRIMARY KEY, email TEXT UNIQUE);
+CREATE TABLE orders(
+  id INTEGER PRIMARY KEY,
+  customer_id INTEGER REFERENCES customer ON DELETE CASCADE ON UPDATE CASCADE,
+  contact TEXT REFERENCES customer(email) ON DELETE SET NULL,
+  parent_id INTEGER REFERENCES orders(id));            -- self-reference
+CREATE TABLE line(order_id INTEGER, n INTEGER, UNIQUE (order_id, n));
+CREATE TABLE shipment(id INTEGER PRIMARY KEY, order_id INTEGER, n INTEGER,
+  CONSTRAINT shipped_line FOREIGN KEY (order_id, n) REFERENCES line (order_id, n) MATCH FULL);
+DELETE FROM customer WHERE id = 7;   -- removes 7's orders, and their children in turn
+SELECT * FROM information_schema.referential_constraints;
+```
+
+A `REFERENCES` column constraint or a `FOREIGN KEY (...)` table
+constraint (SQL:2023 E141-04, F191, T191 to T193) names a parent table
+and its primary key or the columns of one of its UNIQUE constraints. A
+child row whose key has no NULL must match a parent row; `MATCH FULL`
+also rejects partly NULL keys. `ON DELETE` and `ON UPDATE` take `NO
+ACTION` (the default), `RESTRICT`, `CASCADE`, `SET NULL` or `SET
+DEFAULT`. Checks are per statement: the statement first makes its own
+changes, then the actions run generation by generation (so cascades
+reach grandchildren and self-referencing trees), and finally every new
+or changed child row must have its parent and no parent key in use by a
+`NO ACTION` constraint may have gone. Rows that actions change still meet
+their CHECK constraints, NOT NULL, UNIQUE and recomputed generated
+columns. Any failure undoes the whole statement, with its actions.
+
+Referenced tables cannot be dropped or truncated while another table
+references them, and referencing or referenced columns cannot be dropped.
+Parent and child column types must compare: exact numbers with exact
+numbers, DATE with TIMESTAMP, otherwise the same type. A referential
+action cannot change a generated column. Constraints are stored with the
+child table, appear in `information_schema.table_constraints`,
+`key_column_usage` (with `position_in_unique_constraint`) and
+`referential_constraints`, and are checked by `db_integrity_check`.
+Finding child rows scans the child table once per constraint and
+generation, with the removed parent keys in a hash map; parent lookups
+use the primary-key or UNIQUE maps.
+
+### SIMILAR TO and more string functions
+
+```sql
+SELECT code FROM parts WHERE code SIMILAR TO '[A-Z]{2}-[0-9]{3,4}(-X)?';
+SELECT name SIMILAR TO '(Mc|Mac)%' , note NOT SIMILAR TO '%!%%' ESCAPE '!' FROM people;
+SELECT INITCAP('hello wORLD'), TRANSLATE('2026-12-10', '-', '/'), ASCII('A'), CHR(233),
+       WIDTH_BUCKET(price, 0, 100, 10), LOCALTIMESTAMP;
+```
+
+`SIMILAR TO` (SQL:2023 T141) matches the whole string against an SQL
+regular expression: `%`, `_`, `|`, `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`,
+parentheses and bracket classes with ranges, `^` negation and
+`[:ALPHA:]`, `[:DIGIT:]`, `[:ALNUM:]`, `[:UPPER:]`, `[:LOWER:]`,
+`[:SPACE:]`; `ESCAPE` makes the next character literal. Like `LIKE`, it
+matches bytes. Patterns compile to a Thompson automaton simulated with a
+set of active states, so nested repetitions such as `(a|aa)*b` stay linear
+in the input. `INITCAP`, `TRANSLATE` (by UTF-8 character), `ASCII`, `CHR`,
+`WIDTH_BUCKET` and `LOCALTIME`/`LOCALTIMESTAMP` (the statement clock, as
+the engine has no time zones) round out the string and numeric functions.
+
+### Generated columns
+
+```sql
+CREATE TABLE line(
+  id INTEGER PRIMARY KEY, price DECIMAL(8,2), qty INTEGER,
+  total DECIMAL(12,2) GENERATED ALWAYS AS (price * qty) STORED,
+  sku TEXT GENERATED ALWAYS AS ('L-' || CAST(id AS TEXT)) CHECK (sku <> 'L-0'));
+INSERT INTO line (id, price, qty) VALUES (1, 2.50, 4);     -- total 10.00, sku 'L-1'
+UPDATE line SET qty = 6;                                    -- total 15.00
+```
+
+A stored generated column (SQL:2023 T175) is computed from the other
+columns of its row by every INSERT, UPDATE, upsert and MERGE, before CHECK
+constraints run. Its expression follows the CHECK rules (no subqueries,
+parameters, aggregates, clock, sequences or ROW_ID) and cannot read
+generated columns. Writes may give it only `DEFAULT`. The expression
+source is stored with the table; columns it reads cannot be dropped or
+renamed, and the generated column itself cannot be dropped, be the primary
+key, or take a DEFAULT.
+
+### Sequences and identity columns
+
+```sql
+CREATE SEQUENCE invoice_no AS INTEGER START WITH 1000 INCREMENT BY 1 NO CYCLE;
+SELECT NEXT VALUE FOR invoice_no, nextval('invoice_no'), currval('invoice_no');
+SELECT setval('invoice_no', 5000);              -- the next value is 5001
+ALTER SEQUENCE invoice_no RESTART WITH 1 INCREMENT BY 10;
+
+CREATE TABLE orders(
+  id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 100) PRIMARY KEY,
+  note TEXT);
+INSERT INTO orders (note) VALUES ('a'), ('b');          -- ids 100, 101
+INSERT INTO orders VALUES (DEFAULT, 'c');
+INSERT INTO orders OVERRIDING SYSTEM VALUE VALUES (7, 'imported');
+ALTER TABLE orders ALTER COLUMN id SET GENERATED BY DEFAULT RESTART WITH 500;
+TRUNCATE orders RESTART IDENTITY;
+```
+
+Sequence generators (SQL:2023 T176) are SMALLINT, INTEGER or BIGINT (the
+default) with START, INCREMENT, MINVALUE/MAXVALUE (or NO ...) and CYCLE.
+`NEXT VALUE FOR` and PostgreSQL's `nextval`, `currval` and `setval` read
+and advance them; a sequence that passes its bound without CYCLE fails
+with `DB_RANGE`. CREATE, ALTER and DROP SEQUENCE are transactional, but
+values handed out are not returned by ROLLBACK. Sequences are listed in
+`information_schema.sequences`; they cannot be read as tables or used in
+CHECK constraints, and a prepared statement whose sequence is dropped
+reports `DB_STATE`.
+
+An identity column (T174) is an integer column with its own generator:
+`GENERATED ALWAYS AS IDENTITY` accepts only `DEFAULT` unless an INSERT says
+`OVERRIDING SYSTEM VALUE`, `GENERATED BY DEFAULT` takes explicit values,
+and `OVERRIDING USER VALUE` replaces supplied values. INSERT, INSERT ...
+SELECT, DEFAULT VALUES, upserts and MERGE fill omitted identity values;
+`UPDATE ... SET id = DEFAULT` draws a new one. `ALTER COLUMN ... RESTART
+[WITH n]`, `SET GENERATED ...` and `SET <sequence option>` change it, and
+`TRUNCATE ... RESTART IDENTITY` restarts it with the transaction.
+
+Live databases log a reservation 32 values ahead of the values handed
+out, so after a crash numbering resumes past every value already used; a
+clean close records the exact position, so reopening leaves no gap.
+
+### LATERAL
+
+```sql
+-- The two largest orders of each customer, and customers with none.
+SELECT c.name, t.id, t.amount
+FROM customers AS c
+LEFT JOIN LATERAL (SELECT o.id, o.amount FROM orders AS o WHERE o.customer = c.id
+                   ORDER BY o.amount DESC LIMIT 2) AS t ON TRUE;
+SELECT c.id, g.value FROM customers AS c, LATERAL (SELECT value FROM generate_series(1, c.visits)) AS g;
+```
+
+A derived table marked `LATERAL` (feature T491) may read columns of the
+FROM items before it, after a comma or in `[INNER|LEFT|CROSS] JOIN`. It runs
+again only when those values change, and its correlated equalities use the
+same transient sorted index as correlated subqueries, so the top-3 query
+above over 2,000 customers and 20,000 orders takes about 25 ms. A lateral
+item cannot follow RIGHT, FULL or NATURAL JOIN or read later FROM items.
+
+Subqueries in expressions can now return values computed from outer
+references, such as `(SELECT t.a + 1)`: their result types are settled when
+the enclosing query is typed, where a CAST used to be required.
+
+### Ordered aggregates
+
+```sql
+SELECT dept,
+       LISTAGG(name, ', ') WITHIN GROUP (ORDER BY hired, name),
+       STRING_AGG(DISTINCT city, '/' ORDER BY city),
+       PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY salary),
+       PERCENTILE_DISC(0.9) WITHIN GROUP (ORDER BY salary DESC),
+       MODE() WITHIN GROUP (ORDER BY grade), MEDIAN(age)
+FROM staff GROUP BY dept;
+```
+
+`LISTAGG` (T625, with `DISTINCT` and the `ON OVERFLOW` clause) and
+`STRING_AGG` concatenate non-NULL strings in the given order, with the
+separator taken from each row; `PERCENTILE_CONT` interpolates,
+`PERCENTILE_DISC` returns the first value whose cumulative distribution
+reaches the fraction, `MODE` returns the most frequent value (the first in
+sort order on a tie) and `MEDIAN(x)` is `PERCENTILE_CONT(0.5)`. Each group's
+inputs are sorted, spilling to disk under the sort memory limit. A
+percentile fraction must not read the group's rows. These functions take
+`FILTER` but are not window functions.
+
+### Regression and correlation
+
+```sql
+SELECT region,
+       CORR(revenue, ad_spend), REGR_SLOPE(revenue, ad_spend), REGR_INTERCEPT(revenue, ad_spend),
+       REGR_R2(revenue, ad_spend), REGR_COUNT(revenue, ad_spend), COVAR_SAMP(revenue, ad_spend)
+FROM campaigns GROUP BY region;
+SELECT day, CORR(price, volume) OVER (ORDER BY day ROWS BETWEEN 29 PRECEDING AND CURRENT ROW)
+FROM ticks;
+```
+
+The SQL:2023 binary set functions (feature T621) take the dependent value
+first: `CORR`, `COVAR_POP`, `COVAR_SAMP`, `REGR_SLOPE`, `REGR_INTERCEPT`,
+`REGR_COUNT`, `REGR_R2`, `REGR_AVGX`, `REGR_AVGY`, `REGR_SXX`, `REGR_SYY`
+and `REGR_SXY`. Only rows where both arguments are non-NULL contribute.
+They accept any numeric inputs, return DOUBLE PRECISION (`REGR_COUNT`
+returns INTEGER and is 0 for no rows), and return NULL when the result is
+undefined: no rows, one row for `COVAR_SAMP`, or zero spread for the
+ratios. A two-variable Welford update keeps them stable. They work with
+`FILTER`, `GROUP BY`, grouping sets and as window functions; they take no
+`DISTINCT`.
+
+### SQL:2023 literals
+
+```sql
+SELECT 0xFF, 0o755, 0b1010, 1_000_000, 0x7FFF_FFFF_FFFF_FFFF, 1_000.000_5;
+SELECT 'multi-line '
+       'string', U&'caf\00e9 \+01F600', U&'x!0041' UESCAPE '!', N'national';
+```
+
+Hexadecimal, octal and binary integers (T661) and underscores between
+digits (T662) are numeric literals; a letter or underscore directly after
+a numeric literal is a syntax error rather than an implicit alias, so
+`SELECT 123abc` fails. String literals separated by white space that
+includes a newline are one literal. `U&'…'` (F393) accepts `\XXXX` and
+`\+XXXXXX` escapes and an optional `UESCAPE` character. Casting or
+assigning an exact value with a fraction to INTEGER, SMALLINT or BIGINT
+rounds half away from zero, as DECIMAL already did.
+
+`CREATE OR REPLACE VIEW` replaces a view's query and columns in one
+statement, journaled as a drop and a create; a view cannot be replaced by
+a definition that reads it, directly or through other views.
+
+### MERGE
+
+```sql
+MERGE INTO stock AS t
+USING (SELECT sku, qty FROM delivery WHERE qty IS NOT NULL) AS d
+   ON t.sku = d.sku
+WHEN MATCHED AND t.qty + d.qty <= 0 THEN DELETE
+WHEN MATCHED THEN UPDATE SET qty = t.qty + d.qty
+WHEN NOT MATCHED AND d.qty > 0 THEN INSERT (sku, qty) VALUES (d.sku, d.qty)
+WHEN NOT MATCHED THEN DO NOTHING;
+```
+
+`MERGE INTO target [[AS] alias] USING source ON condition` takes up to 16
+`WHEN [NOT] MATCHED [AND condition] THEN` clauses. A matched row can be
+updated, deleted or left alone (`DO NOTHING`); an unmatched source row can
+be inserted, with or without a column list, or left alone. The first
+clause whose condition is TRUE applies. The source may be a table, view,
+derived table or join, and parameters bind in text order.
+
+MERGE is one `source LEFT JOIN target` query, so the planner's hash and
+primary-key joins apply. Every action is staged first: a target row that
+two source rows would change fails with `DB_CONSTRAINT` (a cardinality
+violation), as do primary-key, UNIQUE, NOT NULL and CHECK violations, and
+the table is left unchanged. Deletes apply before updates and inserts, so
+the statement may reuse a deleted key; constraints hold at the end of the
+statement. Omitted columns take their defaults, and an omitted integer
+primary key is generated. `db_changes()` counts inserted, updated and
+deleted rows. Merging 100,000 source rows into a 100,000-row table takes
+about 0.1 s on a laptop core.
+
+### UNIQUE constraints
+
+```sql
+CREATE TABLE users(
+  id INTEGER PRIMARY KEY,
+  email TEXT UNIQUE,
+  region TEXT, handle TEXT,
+  badge INTEGER UNIQUE NULLS NOT DISTINCT,           -- SQL:2023 F292
+  CONSTRAINT handle_per_region UNIQUE (region, handle)
+);
+INSERT INTO users VALUES (1, 'a@x', 'eu', 'ann', NULL) ON CONFLICT DO NOTHING;
+UPDATE users SET email = CASE id WHEN 1 THEN 'b@x' WHEN 2 THEN 'a@x' END WHERE id IN (1, 2);
+```
+
+Column and table UNIQUE constraints, optionally named, accept up to 64
+columns each and 16 per table; unnamed ones are named like PostgreSQL
+(`users_email_key`). By default NULLs are distinct, so keys containing NULL
+never conflict; `NULLS NOT DISTINCT` treats NULLs as equal. Uniqueness is
+checked when a statement finishes, so one UPDATE may swap values. A
+violation fails with `DB_CONSTRAINT` and names the constraint, and `ON
+CONFLICT DO NOTHING` skips rows that would violate any UNIQUE constraint as
+well as the primary key. Each constraint is a DSA Swiss map from the key to
+the row position, maintained through inserts, updates, deletes, upserts,
+undo, TRUNCATE, VACUUM and column changes, rebuilt when a database opens,
+and listed in `information_schema.table_constraints` and
+`key_column_usage`. Columns in a UNIQUE constraint cannot be dropped.
+
+### Changing columns
+
+```sql
+ALTER TABLE orders ADD COLUMN note VARCHAR(40) DEFAULT 'none';
+ALTER TABLE orders ADD IF NOT EXISTS created DATE NOT NULL DEFAULT CURRENT_DATE;
+ALTER TABLE orders DROP COLUMN IF EXISTS legacy_code;
+ALTER TABLE orders ALTER COLUMN status SET DEFAULT 'new';
+ALTER TABLE orders ALTER status DROP DEFAULT;
+ALTER TABLE orders ALTER COLUMN customer SET NOT NULL;
+ALTER TABLE orders ALTER COLUMN customer DROP NOT NULL;
+```
+
+`ADD COLUMN` appends a column of any type with optional DEFAULT and NOT
+NULL; existing rows get the default (a clock default is evaluated once),
+and NOT NULL without a DEFAULT is refused if the table has rows. `DROP
+COLUMN` refuses the primary key, the last column and columns a CHECK
+constraint mentions. `SET NOT NULL` checks the existing rows. Each change is
+atomic and journaled: it rolls back with its transaction or savepoint, is
+written to the WAL and replays on open. Within a transaction, change a
+table's columns before any other change to that table. Statements prepared
+before a column change report `DB_STATE` and must be prepared again; views
+over the table report a mismatch if a column they read is gone.
+
+### Views
+
+```sql
+CREATE VIEW payroll (dept, headcount, total) AS
+  SELECT dept, COUNT(*), SUM(salary) FROM emp GROUP BY dept;
+CREATE VIEW IF NOT EXISTS big_depts AS SELECT dept FROM payroll WHERE headcount > 10;
+SELECT e.name, p.total FROM emp e JOIN payroll p ON p.dept = e.dept;
+SELECT table_name, view_definition FROM information_schema.views;
+DROP VIEW big_depts;
+```
+
+A view stores its query text, plus the column names and types it had when
+created. Wherever a view is read (FROM, joins, `TABLE v`, subqueries and
+other views) the query is parsed as a derived table of the reading
+statement, so it sees current data, and names in it resolve in the catalog
+rather than in the reader's WITH clause. A view cannot contain parameters,
+`WITH CHECK OPTION` is not supported, and views are read-only: INSERT,
+UPDATE, DELETE, TRUNCATE and RENAME COLUMN on a view are refused, while
+`ALTER TABLE v RENAME TO w` works. If a base table is dropped or its column
+types change, reading the view reports the problem. Views and tables share
+one namespace; `DROP TABLE` refuses a view and `DROP VIEW` refuses a table.
+Views are journaled like tables, so they roll back with transactions, and
+they persist in snapshots and the WAL. `information_schema.tables` reports
+`VIEW` as their type. The view's query is evaluated in full whenever it is
+read; predicates of the reading query are not pushed into it yet.
+
+### Grouping sets
+
+```sql
+SELECT region, product, SUM(amount) AS total, GROUPING(region, product) AS level
+FROM sales GROUP BY ROLLUP (region, product) ORDER BY level, region, product;
+SELECT region, channel, COUNT(*) FROM sales GROUP BY CUBE (region, channel);
+SELECT region, SUM(amount) FROM sales GROUP BY GROUPING SETS ((region), ());
+SELECT region FROM sales GROUP BY DISTINCT region, ROLLUP (region);    -- SQL:2023 T434
+```
+
+`ROLLUP`, `CUBE`, `GROUPING SETS`, `()` and parenthesized composite
+elements can be mixed in one GROUP BY, whose sets are the cross product of
+its elements; `GROUP BY DISTINCT` removes repeated sets. Grouping elements
+may be any expressions, and a select-list expression that matches one is
+NULL in rows of sets that leave it out. `GROUPING(a, ...)` returns a bit mask
+with 1 for each argument left out of the row's set, the last argument
+being the lowest bit. A set that leaves out every expression aggregates all
+rows into one row, even for empty input, just like a query without GROUP
+BY. Each set runs as an arm of a UNION ALL parsed from the same text, so
+HAVING applies per set and ORDER BY, LIMIT and OFFSET apply to the whole
+result; parameters are bound once. Up to 64 sets and 31 grouping
+expressions are allowed. Window functions and SELECT DISTINCT cannot be
+combined with grouping sets, and an operand of a set operation that uses
+them must be parenthesized.
 
 ### Generated primary keys and ANY_VALUE
 
@@ -841,7 +1203,8 @@ retains its checked 32-bit behavior.
 
 For example, `SELECT CAST(0.10 + 0.20 AS DECIMAL(8,2));` returns `0.30`.
 Assignment to DECIMAL rounds halfway away from zero before checking
-precision. Integer assignment requires an exact whole number. Decimal
+precision; assignment and casts to INTEGER, SMALLINT and BIGINT round the
+same way (`CAST(2.5 AS INT)` is 3), as SQL:2023 permits. Decimal
 division rounds to the larger operand scale with a minimum of six places.
 Other arithmetic preserves exact results or reports DB_RANGE when the
 result exceeds the supported precision. BIGINT division truncates toward
@@ -1043,21 +1406,21 @@ validated target. No C11 atomics, compiler TLS, variable-length arrays, or
 
 | Area | Implemented subset |
 | --- | --- |
-| Schema | `CREATE TABLE`, `CREATE TABLE AS` from SELECT, TABLE or VALUES with optional `WITH [NO] DATA`, up to 64 columns, `INTEGER`/`INT`, `SMALLINT`, `BIGINT`, `DECIMAL`/`NUMERIC`, `TEXT`, `VARCHAR`, `CHAR`, `BOOLEAN`, `NOT NULL`, one integer `PRIMARY KEY` declared inline or as a table constraint, `IF NOT EXISTS` |
+| Schema | `CREATE SEQUENCE`/`ALTER SEQUENCE`/`DROP SEQUENCE`, identity columns, `FOREIGN KEY`/`REFERENCES` with referential actions, `ALTER TABLE ... ADD/DROP CONSTRAINT`, `CREATE TABLE`, `CREATE TABLE AS` from SELECT, TABLE or VALUES with optional `WITH [NO] DATA`, up to 64 columns, `INTEGER`/`INT`, `SMALLINT`, `BIGINT`, `DECIMAL`/`NUMERIC`, `TEXT`, `VARCHAR`, `CHAR`, `BOOLEAN`, `NOT NULL`, one integer `PRIMARY KEY` declared inline or as a table constraint, `IF NOT EXISTS` |
 | Writes | `INSERT INTO table [(col, ...)] VALUES (...)`, multiple rows, `INSERT … SELECT`, `DEFAULT VALUES`, `ON CONFLICT` with `DO NOTHING` or `DO UPDATE SET … [WHERE …]`, anonymous `?` bindings |
-| Mutations | `UPDATE table SET col=expr [, ...] [WHERE predicate]`, `DELETE FROM table [WHERE predicate]` |
+| Mutations | `UPDATE table SET col=expr [, ...] [WHERE predicate]`, `DELETE FROM table [WHERE predicate]`, `MERGE INTO … USING … ON … WHEN [NOT] MATCHED …`, `RETURNING` |
 | Transactions | `START TRANSACTION`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` |
 | Live storage | Durable autocommit, explicit grouped commit, DSA WAL recovery, automatic and explicit `CHECKPOINT` |
 | Reads | WITH and WITH RECURSIVE, derived tables in FROM and JOIN, expression projections, `*`, `alias.*`, qualified names, table and column aliases, `WHERE`, `SELECT DISTINCT`, literal or bound `LIMIT`/`OFFSET`, `LIMIT ALL`, `OFFSET … ROWS FETCH FIRST/NEXT … ROWS ONLY/WITH TIES` |
-| Joins | Chained `[INNER] JOIN ... ON`, left, right and full outer joins with `ON`, `CROSS JOIN`, comma-separated FROM lists, and self-joins |
-| Aggregation | `GROUP BY` expressions, aliases or ordinals, `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM`, `AVG`, `MIN`, `MAX`, `EVERY`/`BOOL_AND`, `BOOL_OR`, including `DISTINCT` arguments, `FILTER (WHERE ...)` and arithmetic on aggregate results |
+| Joins | Chained `[INNER] JOIN ... ON`, left, right and full outer joins with `ON`, `CROSS JOIN`, comma-separated FROM lists, `LATERAL` derived tables, and self-joins |
+| Aggregation | `GROUP BY` expressions, aliases or ordinals, `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM`, `AVG`, `MIN`, `MAX`, `EVERY`/`BOOL_AND`, `BOOL_OR`, `VAR_POP`/`VAR_SAMP`/`STDDEV_POP`/`STDDEV_SAMP`, `CORR`, `COVAR_POP`/`COVAR_SAMP`, the `REGR_` functions, `LISTAGG`/`STRING_AGG`, `PERCENTILE_CONT`/`PERCENTILE_DISC`/`MEDIAN`/`MODE`, including `DISTINCT` arguments, `FILTER (WHERE ...)` and arithmetic on aggregate results |
 | Ordering | Multi-key `ORDER BY` with expressions, output names or one-based ordinals, `ASC`/`DESC`, `NULLS FIRST`/`NULLS LAST` |
 | Windows | Ranking, offset, value and aggregate window functions, `PARTITION BY`, `ROWS`/`RANGE`/`GROUPS` frames with `EXCLUDE`, named `WINDOW` definitions, `QUALIFY` |
 | Expressions | Parentheses, unary `+`/`-`, `+ - * /`, `= <> != < <= > >=`, `AND OR NOT`, `IS [NOT] NULL` |
 | Predicates | `[NOT] BETWEEN`, `[NOT] IN` with a nonempty expression list, `[NOT] LIKE` with optional `ESCAPE` |
 | Conditional expressions | Searched and simple `CASE`, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST` |
 | Scalar functions | `ABS`, `SIGN`, `MOD`, remainder operator `%`, `TRIM`, `LTRIM`, `RTRIM`, `OCTET_LENGTH`, `CHAR_LENGTH`/`CHARACTER_LENGTH`, `SUBSTRING`, `POSITION` |
-| Literals | Integers, `TRUE`, `FALSE`, `NULL`, single-quoted text with doubled quotes |
+| Literals | Integers with `0x`/`0o`/`0b` prefixes and `_` separators, decimals, `1e3` approximate numbers, `TRUE`, `FALSE`, `NULL`, single-quoted text with doubled quotes and newline continuation, `U&'…'` with `UESCAPE`, `N'…'`, `DATE`/`TIME`/`TIMESTAMP` literals |
 | Names | ASCII unquoted identifiers folded to lowercase; double-quoted identifiers preserved; 1–63 bytes |
 | Plans | `EXPLAIN SELECT ...` and `db_explain()` |
 | Input | Whitespace, `--` comments, nonnested `/* ... */` comments; one statement per prepare |
@@ -1108,7 +1471,7 @@ rows. Aggregates with an argument skip NULL. Empty global input gives
 one row with COUNT zero and the other aggregates NULL. Empty grouped input produces
 zero rows. SUM uses checked addition in the argument type and reports DB_RANGE on a running-total overflow. MIN and MAX also accept binary text and booleans.
 With SELECT DISTINCT, ORDER BY keys must identify projected expressions.
-Correlated subqueries remain open. Window functions are described above.
+Correlated subqueries and window functions are described above.
 
 INSERT SELECT copies each batch into statement-owned rows before publishing any
 of them. A table can read its own original rows as the source. The copied rows

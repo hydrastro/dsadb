@@ -26,6 +26,8 @@ db_status_t db_edit_schema(db_t *db, db_change_t *change, const char *name,
     change->table = table = *found;
     change->name = table->name;
     if (change->kind == ST_DROP) {
+        if (db_referenced_by_other(db, table))
+            return db_fail(db, DB_CONSTRAINT, 0, "table is referenced by a foreign key of another table");
         ds_rh_map_remove(&db->catalog, &table->name, NULL);
         table->detached = 1;
         table->plan_refs++; /* A pending drop owns a reference until commit or undo. */
@@ -78,12 +80,24 @@ db_status_t db_truncate_table(db_t *db, db_change_t *change)
     ds_rh_map_t index;
     db_table_t *t;
     t = change->table;
+    if (db_referenced_by_other(db, t))
+        return db_fail(db, DB_CONSTRAINT, 0, "cannot truncate a table referenced by a foreign key");
+    /* RESTART IDENTITY also restarts the identity column, transactionally. */
+    if (change->restart_identity && t->identity && !change->saved) {
+        change->saved = db_sequence_copy(db, t->identity);
+        if (!change->saved) return db_alloc_error(db);
+    }
     old = (db_table_contents_t *)db_alloc(db, sizeof(*old));
-    if (!old) return db_alloc_error(db);
+    if (!old) goto failed;
     db_key_config(db, &config);
     if (ds_rh_map_init(&index, &config, 0) != DS_OK) {
         db_free(db, old);
-        return db_alloc_error(db);
+        goto failed;
+    }
+    if (db_unique_swap_empty(db, t, &old->unique_maps) != DB_OK) {
+        ds_rh_map_destroy(&index);
+        db_free(db, old);
+        goto failed;
     }
     old->rows = t->rows;
     old->index = t->index;
@@ -93,8 +107,17 @@ db_status_t db_truncate_table(db_t *db, db_change_t *change)
     t->index = index;
     t->holes = 0;
     if (change->restart_identity) t->last_id = 0;
+    if (change->restart_identity && t->identity) {
+        t->identity->current = t->identity->start;
+        t->identity->called = 0;
+        t->identity->has_reserved = 0;
+    }
     change->retired = old;
     return DB_OK;
+failed:
+    db_free(db, change->saved);
+    change->saved = NULL;
+    return db_alloc_error(db);
 }
 
 void db_finish_truncate(db_t *db, db_change_t *change, int commit)
@@ -112,7 +135,9 @@ void db_finish_truncate(db_t *db, db_change_t *change, int commit)
         }
         ds_vec_destroy(&old->rows);
         ds_rh_map_destroy(&old->index);
+        db_unique_restore(db, t, old->unique_maps, 1);
     } else {
+        db_unique_restore(db, t, old->unique_maps, 0);
         /* Later inserts have been undone before this journal entry. */
         ds_vec_destroy(&t->rows);
         ds_rh_map_destroy(&t->index);
@@ -120,6 +145,7 @@ void db_finish_truncate(db_t *db, db_change_t *change, int commit)
         t->index = old->index;
         t->last_id = old->last_id;
         t->holes = old->holes;
+        if (change->saved && t->identity) *t->identity = *change->saved;
     }
     db_free(db, old);
 }
@@ -135,7 +161,7 @@ static db_status_t check_schema(db_t *db, db_table_t *table)
     for (i = 0; i < width; i++) {
         column = (db_column_t *)ds_vec_at(&table->columns, i);
         if (!column->name || !*column->name || column->type < DB_INTEGER ||
-            column->type > DB_TIMESTAMP || column->primary != (i == table->primary) ||
+            column->type > DB_DOUBLE || column->primary != (i == table->primary) ||
             (column->primary && (!column->not_null ||
              (column->type != DB_INTEGER && column->type != DB_BIGINT))))
             return db_fail(db, DB_CORRUPT, 0, "invalid column metadata");
@@ -200,9 +226,20 @@ db_status_t db_integrity_check(db_t *db)
         if (!table || table->detached || table->info || !table->name ||
             table->name != *(char *const *)key)
             return db_fail(db, DB_CORRUPT, 0, "invalid catalog reference");
+        /* A sequence is a catalog entry with a generator and no columns. */
+        if (table->sequence) {
+            if (ds_vec_size(&table->columns) || ds_vec_size(&table->rows) ||
+                !db_sequence_valid(db, table->sequence))
+                return db_fail(db, DB_CORRUPT, 0, "invalid sequence state");
+            continue;
+        }
+        if (table->identity && (table->identity_column >= ds_vec_size(&table->columns) ||
+                                !db_sequence_valid(db, table->identity)))
+            return db_fail(db, DB_CORRUPT, 0, "invalid identity state");
         status = check_schema(db, table);
         if (status == DB_OK)
             status = table->disk ? db_disk_check(db, table) : check_resident_rows(db, table);
+        if (status == DB_OK) status = db_check_references(db, table);
     }
     return status;
 }
@@ -245,4 +282,279 @@ int db_check_mentions(db_stmt_t *s, const db_table_t *table, const char *column)
         if (db_text_mentions(s, ((db_check_t *)ds_vec_at((ds_vec_t *)&table->checks, i))->text, column))
             return 1;
     return 0;
+}
+
+int db_column_edit(db_kind_t kind)
+{
+    return kind == ST_ADD_COLUMN || kind == ST_DROP_COLUMN || kind == ST_ALTER_COLUMN;
+}
+
+static void free_rows(db_t *db, ds_vec_t *rows, size_t cell, int containers_only)
+{
+    db_row_slot_t *slot;
+    size_t i;
+    for (i = 0; i < ds_vec_size(rows); i++) {
+        slot = (db_row_slot_t *)ds_vec_at(rows, i);
+        if (!slot->row) continue;
+        if (!containers_only) db_value_release(db, &slot->row[cell]);
+        db_free(db, slot->row);
+    }
+    ds_vec_destroy(rows);
+}
+
+/* Build the new columns and rows before touching the table, so a failure
+ * leaves it unchanged. ADD fills the new cell with an owned default. */
+static db_status_t rebuild(db_t *db, db_table_t *t, db_column_change_t *c, int add,
+                           const db_value_t *fill)
+{
+    ds_vec_t columns, rows;
+    db_column_t *col;
+    db_row_slot_t slot, *old;
+    size_t i, j, width, cell;
+    db_status_t status;
+    width = ds_vec_size(&t->columns);
+    cell = c->index;
+    ds_vec_init(&columns, sizeof(db_column_t), &db->context);
+    ds_vec_init(&rows, sizeof(db_row_slot_t), &db->context);
+    if (ds_vec_reserve(&columns, add ? width + 1 : width - 1) != DS_OK ||
+        ds_vec_reserve(&rows, ds_vec_size(&t->rows)) != DS_OK) goto nomem;
+    for (i = 0; i < width; i++) {
+        if (!add && i == cell) continue;
+        ds_vec_push(&columns, ds_vec_at(&t->columns, i));
+    }
+    if (add) ds_vec_push(&columns, &c->column);
+    for (i = 0; i < ds_vec_size(&t->rows); i++) {
+        old = (db_row_slot_t *)ds_vec_at(&t->rows, i);
+        slot.id = old->id;
+        slot.row = NULL;
+        if (old->row) {
+            slot.row = (db_value_t *)db_calloc(db, add ? width + 1 : width - 1, sizeof(db_value_t));
+            if (!slot.row) goto nomem;
+            for (j = 0; j < width; j++) {
+                if (!add && j == cell) continue;
+                slot.row[add || j < cell ? j : j - 1] = old->row[j];
+            }
+            if (add) {
+                col = (db_column_t *)ds_vec_back(&columns);
+                status = db_copy_cell(db, col, fill, &slot.row[width]);
+                if (status != DB_OK) {
+                    db_free(db, slot.row);
+                    free_rows(db, &rows, width, 0);
+                    ds_vec_destroy(&columns);
+                    return status;
+                }
+            }
+        }
+        ds_vec_push(&rows, &slot);
+    }
+    c->columns = t->columns;
+    c->rows = t->rows;
+    c->primary = t->primary;
+    c->rebuilt = 1;
+    t->columns = columns;
+    t->rows = rows;
+    if (!add && t->primary != DB_NONE && t->primary > cell) t->primary--;
+    return DB_OK;
+nomem:
+    free_rows(db, &rows, add ? width : 0, !add);
+    ds_vec_destroy(&columns);
+    return db_alloc_error(db);
+}
+
+/* ADD COLUMN, DROP COLUMN and ALTER COLUMN on a table that no other entry
+ * of the current transaction touches. Statements prepared earlier must be
+ * prepared again: the table's layout version changes. */
+db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, const char *column_name,
+                             const db_column_t *definition, int action, const db_value_t *clock_fill)
+{
+    db_table_t **found, *t;
+    db_column_t *col;
+    db_column_change_t *c;
+    db_value_t fill;
+    db_status_t status;
+    size_t i, width;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &name);
+    if (!found) return db_fail(db, DB_NOT_FOUND, 0, "unknown table");
+    t = *found;
+    if (t->view_text) return db_fail(db, DB_CONSTRAINT, 0, "views cannot be altered or truncated");
+    if (t->disk) return db_fail(db, DB_STATE, 0, "paged database is read-only");
+    for (i = 0; i < ds_vec_size(&db->journal); i++) {
+        db_change_t *other;
+        other = (db_change_t *)ds_vec_at(&db->journal, i);
+        if (other != change && other->table == t)
+            return db_fail(db, DB_STATE, 0, "alter columns before other changes to the table in a transaction");
+    }
+    width = ds_vec_size(&t->columns);
+    col = NULL;
+    for (i = 0; i < width; i++) {
+        db_column_t *candidate;
+        candidate = (db_column_t *)ds_vec_at(&t->columns, i);
+        if (!strcmp(candidate->name, change->kind == ST_ADD_COLUMN ? definition->name : column_name)) {
+            col = candidate;
+            break;
+        }
+    }
+    if (change->kind == ST_ADD_COLUMN ? col != NULL : col == NULL)
+        return db_fail(db, change->kind == ST_ADD_COLUMN ? DB_CONSTRAINT : DB_NOT_FOUND, 0,
+                       change->kind == ST_ADD_COLUMN ? "column name already exists" : "unknown column");
+    c = (db_column_change_t *)db_calloc(db, 1, sizeof(*c));
+    if (!c) return db_alloc_error(db);
+    c->index = i;
+    c->action = action;
+    change->table = t;
+    change->name = t->name;
+    change->first = i;
+    if (change->kind == ST_ADD_COLUMN) {
+        if (width == DB_MAX_COLUMNS) { db_free(db, c); return db_fail(db, DB_LIMIT, 0, "column limit exceeded"); }
+        c->column = *definition;
+        db_value_clear(&c->column.default_value);
+        c->column.name = db_copy(db, definition->name, strlen(definition->name));
+        status = c->column.name ? DB_OK : db_alloc_error(db);
+        if (status == DB_OK && definition->has_default && !definition->clock_default)
+            status = db_copy_cell(db, &c->column, &definition->default_value, &c->column.default_value);
+        db_value_clear(&fill);
+        if (definition->clock_default && clock_fill) fill = c->fill = *clock_fill;
+        else if (definition->has_default) fill = c->column.default_value;
+        if (status == DB_OK && fill.type == DB_NULL && definition->not_null &&
+            ds_vec_size(&t->rows) != t->holes)
+            status = db_fail(db, DB_CONSTRAINT, 0, "NOT NULL column needs a DEFAULT for existing rows");
+        if (status == DB_OK) status = rebuild(db, t, c, 1, &fill);
+        if (status != DB_OK) {
+            db_free(db, c->column.name);
+            db_value_release(db, &c->column.default_value);
+            db_free(db, c);
+            return status;
+        }
+    } else if (change->kind == ST_DROP_COLUMN) {
+        status = DB_OK;
+        if (width == 1) status = db_fail(db, DB_CONSTRAINT, 0, "a table needs at least one column");
+        else if (col->primary) status = db_fail(db, DB_CONSTRAINT, 0, "cannot drop the primary key column");
+        else if (db_unique_uses(t, i)) status = db_fail(db, DB_CONSTRAINT, 0, "column is used by a UNIQUE constraint");
+        else if (t->identity && t->identity_column == i)
+            status = db_fail(db, DB_CONSTRAINT, 0, "cannot drop an identity column");
+        else if (db_is_generated(t, i))
+            status = db_fail(db, DB_CONSTRAINT, 0, "cannot drop a generated column");
+        else if (db_column_referenced(db, t, i))
+            status = db_fail(db, DB_CONSTRAINT, 0, "column is used by a FOREIGN KEY constraint");
+        if (status == DB_OK) {
+            size_t g;
+            c->column = *col;
+            status = rebuild(db, t, c, 0, NULL);
+            if (status == DB_OK) db_unique_shift(t, c->index, -1);
+            if (status == DB_OK) db_foreign_key_shift(db, t, c->index, -1);
+            if (status == DB_OK && t->identity && t->identity_column > c->index) t->identity_column--;
+            for (g = 0; status == DB_OK && g < ds_vec_size(&t->generated); g++)
+                if (((db_generated_t *)ds_vec_at(&t->generated, g))->column > c->index)
+                    ((db_generated_t *)ds_vec_at(&t->generated, g))->column--;
+        }
+        if (status != DB_OK) { db_free(db, c); return status; }
+    } else {
+        if (t->identity && t->identity_column == i && (action == 1 || action == 4)) {
+            db_free(db, c);
+            return db_fail(db, DB_CONSTRAINT, 0, "an identity column takes no DEFAULT and stays NOT NULL");
+        }
+        if (action == 1 && db_is_generated(t, i)) {
+            db_free(db, c);
+            return db_fail(db, DB_CONSTRAINT, 0, "a generated column takes no DEFAULT");
+        }
+        c->column = *col;
+        if (action == 1) {
+            db_value_t value;
+            db_value_clear(&value);
+            status = DB_OK;
+            if (definition->clock_default && definition->type != col->type)
+                status = db_fail(db, DB_TYPE, 0, "current time default must match column type");
+            if (status == DB_OK && !definition->clock_default)
+                status = db_copy_cell(db, col, &definition->default_value, &value);
+            if (status != DB_OK) { db_free(db, c); return status; }
+            col->default_value = value;
+            col->has_default = 1;
+            col->clock_default = definition->clock_default;
+        } else if (action == 2) {
+            db_value_clear(&col->default_value);
+            col->has_default = col->clock_default = 0;
+        } else if (action == 3) {
+            for (i = 0; i < ds_vec_size(&t->rows); i++) {
+                db_value_t *row;
+                row = db_slot(t, i)->row;
+                if (row && row[c->index].type == DB_NULL) {
+                    db_free(db, c);
+                    return db_fail(db, DB_CONSTRAINT, 0, "column contains NULL values");
+                }
+            }
+            col->not_null = 1;
+        } else {
+            if (col->primary) { db_free(db, c); return db_fail(db, DB_CONSTRAINT, 0, "primary key columns are NOT NULL"); }
+            col->not_null = 0;
+        }
+    }
+    change->shape = c;
+    t->version = ++db->layout_epoch;
+    return DB_OK;
+}
+
+void db_undo_columns(db_t *db, db_change_t *change)
+{
+    db_table_t *t;
+    db_column_change_t *c;
+    ds_vec_t columns, rows;
+    db_column_t *col;
+    t = change->table;
+    c = change->shape;
+    if (c->rebuilt) {
+        columns = t->columns; rows = t->rows;
+        t->columns = c->columns; t->rows = c->rows; t->primary = c->primary;
+        c->columns = columns; c->rows = rows;
+        if (change->kind == ST_DROP_COLUMN) db_unique_shift(t, c->index, 1);
+        if (change->kind == ST_DROP_COLUMN) db_foreign_key_shift(db, t, c->index, 1);
+        if (change->kind == ST_DROP_COLUMN && t->identity && t->identity_column >= c->index) t->identity_column++;
+        if (change->kind == ST_DROP_COLUMN) {
+            size_t g;
+            for (g = 0; g < ds_vec_size(&t->generated); g++)
+                if (((db_generated_t *)ds_vec_at(&t->generated, g))->column >= c->index)
+                    ((db_generated_t *)ds_vec_at(&t->generated, g))->column++;
+        }
+    } else {
+        col = (db_column_t *)ds_vec_at(&t->columns, c->index);
+        if (col->default_value.u.basic.text.data != c->column.default_value.u.basic.text.data)
+            db_value_release(db, &col->default_value);
+        *col = c->column;
+        c->column.default_value.type = DB_NULL;
+    }
+    t->version = ++db->layout_epoch;
+}
+
+/* commit: drop the retired version; undo has already swapped versions, so
+ * the retired one is the version the change created. */
+void db_finish_columns(db_t *db, db_change_t *change, int commit)
+{
+    db_column_change_t *c;
+    size_t added_width;
+    c = change->shape;
+    if (!c) return;
+    if (c->rebuilt) {
+        if (change->kind == ST_ADD_COLUMN) {
+            added_width = ds_vec_size(&c->columns);
+            /* Undo: the retired rows own only the added cell. */
+            if (commit) free_rows(db, &c->rows, 0, 1);
+            else {
+                free_rows(db, &c->rows, added_width - 1, 0);
+                db_free(db, c->column.name);
+                db_value_release(db, &c->column.default_value);
+            }
+        } else {
+            /* Commit: the retired rows own only the dropped cell. */
+            if (commit) {
+                free_rows(db, &c->rows, c->index, 0);
+                db_free(db, c->column.name);
+                db_value_release(db, &c->column.default_value);
+            } else free_rows(db, &c->rows, 0, 1);
+        }
+        ds_vec_destroy(&c->columns);
+    } else if (commit && (c->action == 1 || c->action == 2)) {
+        /* The replaced or dropped default now belongs to the change alone. */
+        db_value_release(db, &c->column.default_value);
+    }
+    db_free(db, c);
+    change->shape = NULL;
 }

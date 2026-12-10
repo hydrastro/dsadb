@@ -125,6 +125,133 @@ limit:
     return db_fail(s->db,DB_LIMIT,ins->offset,"text exceeds host limit");
 }
 
+/* One UTF-8 scalar value starting at text[*at]; advances *at. Invalid
+ * sequences count as one byte each. */
+static unsigned long next_code(const db_text_t *text, size_t *at)
+{
+    const unsigned char *p;
+    size_t i, n;
+    unsigned long code;
+    p = (const unsigned char *)text->data + *at;
+    n = text->size - *at;
+    if (p[0] < 128 || n < 2) { (*at)++; return p[0]; }
+    i = p[0] >= 240 ? 4 : p[0] >= 224 ? 3 : p[0] >= 192 ? 2 : 1;
+    if (i == 1 || i > n) { (*at)++; return p[0]; }
+    code = (unsigned long)p[0] & (i == 2 ? 31UL : i == 3 ? 15UL : 7UL);
+    for (n = 1; n < i; n++) code = (code << 6) | ((unsigned long)p[n] & 63UL);
+    *at += i;
+    return code;
+}
+
+/* TRANSLATE(text, from, to): each character of from becomes the character
+ * at the same position of to, or is removed when to is shorter. */
+static db_status_t translate_text(db_stmt_t *s, const db_value_t *args, db_value_t *out)
+{
+    const db_text_t *input, *from, *to;
+    size_t at, f, t, start, from_index, to_index, used;
+    unsigned long code;
+    int found;
+    char *dst;
+    input = &args[0].u.basic.text;
+    from = &args[1].u.basic.text;
+    to = &args[2].u.basic.text;
+    dst = (char *)db_text_alloc(s, input->size * 4 + 1);
+    if (!dst) return db_alloc_error(s->db);
+    used = 0;
+    for (at = 0; at < input->size;) {
+        start = at;
+        code = next_code(input, &at);
+        found = 0;
+        for (f = from_index = 0; !found && f < from->size;) {
+            if (next_code(from, &f) == code) found = 1;
+            else from_index++;
+        }
+        if (!found) {
+            memcpy(dst + used, input->data + start, at - start);
+            used += at - start;
+            continue;
+        }
+        for (t = to_index = 0; t < to->size && to_index < from_index; to_index++) (void)next_code(to, &t);
+        if (t < to->size) {
+            size_t begin;
+            begin = t;
+            (void)next_code(to, &t);
+            memcpy(dst + used, to->data + begin, t - begin);
+            used += t - begin;
+        }
+    }
+    out->type = DB_TEXT;
+    out->u.basic.text.data = dst;
+    out->u.basic.text.size = used;
+    return DB_OK;
+}
+
+/* ASCII (code of the first character), CHR (UTF-8 of a code point) and
+ * WIDTH_BUCKET (equal-width histogram bucket, SQL:2023 T621). */
+db_status_t db_code_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    size_t at, i;
+    unsigned long code;
+    char *dst;
+    db_value_clear(out);
+    for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
+    if (ins->op == OP_ASCII) {
+        at = 0;
+        out->type = DB_INTEGER;
+        out->u.basic.integer = args[0].u.basic.text.size ? (long)next_code(&args[0].u.basic.text, &at) : 0;
+        return DB_OK;
+    }
+    if (ins->op == OP_CHR) {
+        if (args[0].u.basic.integer <= 0 || args[0].u.basic.integer > 0x10FFFFL ||
+            (args[0].u.basic.integer >= 0xD800L && args[0].u.basic.integer <= 0xDFFFL))
+            return db_fail(s->db, DB_RANGE, ins->offset, "CHR requires a Unicode code point");
+        code = (unsigned long)args[0].u.basic.integer;
+        dst = (char *)db_text_alloc(s, 5);
+        if (!dst) return db_alloc_error(s->db);
+        i = 0;
+        if (code < 0x80UL) dst[i++] = (char)code;
+        else if (code < 0x800UL) {
+            dst[i++] = (char)(0xC0 | (code >> 6));
+            dst[i++] = (char)(0x80 | (code & 0x3F));
+        } else if (code < 0x10000UL) {
+            dst[i++] = (char)(0xE0 | (code >> 12));
+            dst[i++] = (char)(0x80 | ((code >> 6) & 0x3F));
+            dst[i++] = (char)(0x80 | (code & 0x3F));
+        } else {
+            dst[i++] = (char)(0xF0 | (code >> 18));
+            dst[i++] = (char)(0x80 | ((code >> 12) & 0x3F));
+            dst[i++] = (char)(0x80 | ((code >> 6) & 0x3F));
+            dst[i++] = (char)(0x80 | (code & 0x3F));
+        }
+        out->type = DB_TEXT;
+        out->u.basic.text.data = dst;
+        out->u.basic.text.size = i;
+        return DB_OK;
+    }
+    {
+        double x, low, high, width;
+        long count, bucket;
+        x = db_to_double(&args[0]);
+        low = db_to_double(&args[1]);
+        high = db_to_double(&args[2]);
+        count = args[3].u.basic.integer;
+        if (count <= 0) return db_fail(s->db, DB_RANGE, ins->offset, "WIDTH_BUCKET needs a positive count");
+        if (low == high) return db_fail(s->db, DB_RANGE, ins->offset, "WIDTH_BUCKET bounds must differ");
+        if (count == DB_INTEGER_MAX) return db_fail(s->db, DB_RANGE, ins->offset, "WIDTH_BUCKET count too large");
+        width = high - low;
+        if (low < high ? x < low : x > low) bucket = 0;
+        else if (low < high ? x >= high : x <= high) bucket = count + 1;
+        else {
+            bucket = (long)((x - low) / width * (double)count) + 1;
+            if (bucket > count) bucket = count;
+            if (bucket < 1) bucket = 1;
+        }
+        out->type = DB_INTEGER;
+        out->u.basic.integer = bucket;
+        return DB_OK;
+    }
+}
+
 db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins,
                                const db_value_t *args, db_value_t *out)
 {
@@ -141,6 +268,7 @@ db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins,
         for (i=0;i<ins->index;i++) if (args[i].type==DB_NULL) return DB_OK;
     if (op==OP_LPAD || op==OP_RPAD || op==OP_OVERLAY) return shape_text(s,ins,args,out);
     if (op==OP_SPLIT_PART) return split_part(s,ins,args,out);
+    if (op==OP_TRANSLATE) return translate_text(s,args,out);
     input=args->u.basic.text;
     dst=NULL;
     used=0;
@@ -204,6 +332,13 @@ db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins,
                 }
             } else if (dst) for (i=0;i<used;i++) {
                 a=(unsigned char)input.data[i];
+                if (op==OP_INITCAP) {
+                    /* Letters after a letter or digit are lowered, others raised. */
+                    b=i ? (unsigned char)input.data[i-1] : ' ';
+                    joined=(b>='a'&&b<='z')||(b>='A'&&b<='Z')||(b>='0'&&b<='9');
+                    if (joined && a>='A' && a<='Z') a+='a'-'A';
+                    if (!joined && a>='a' && a<='z') a-='a'-'A';
+                }
                 if (op==OP_LOWER && a>='A' && a<='Z') a+='a'-'A';
                 if (op==OP_UPPER && a>='a' && a<='z') a-='a'-'A';
                 dst[i]=(char)a;

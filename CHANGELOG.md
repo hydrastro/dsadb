@@ -1,3 +1,211 @@
+# 0.60.0 — changing constraints
+
+- Add `ALTER TABLE ... ADD [CONSTRAINT name] CHECK (...) | UNIQUE [NULLS
+  [NOT] DISTINCT] (...) | FOREIGN KEY (...) REFERENCES ...` (SQL:2023
+  F381) and `ALTER TABLE ... DROP CONSTRAINT [IF EXISTS] name [RESTRICT]`
+  (src/constraint.c). ADD checks the existing rows first; DROP refuses the
+  primary key and UNIQUE constraints that foreign keys reference. Both are
+  journaled, undone by ROLLBACK, and logged as WAL tags 13 and 14.
+- Fix log records of CREATE TABLE with a foreign key followed, in the same
+  transaction, by DROP COLUMN on the parent: they stored the parent's
+  column positions as of COMMIT, so reopening could fail or bind the wrong
+  column. Records now carry positions as of the statement, like parent
+  names.
+- Add a randomized live-database test: schema histories with constraint
+  changes, renames and column changes in transactions, closed and reopened
+  (sometimes after CHECKPOINT); catalogs, rows, the integrity check and
+  foreign key enforcement must survive unchanged.
+
+# 0.59.0 — foreign keys
+
+- Add referential constraints: column `REFERENCES parent [(columns)]` and
+  table `[CONSTRAINT name] FOREIGN KEY (columns) REFERENCES ...`, against a
+  primary key or the columns of a UNIQUE constraint (in any order), with
+  `MATCH SIMPLE|FULL` and `ON DELETE`/`ON UPDATE` `NO ACTION`, `RESTRICT`,
+  `CASCADE`, `SET NULL` and `SET DEFAULT` (src/reference.c).
+- Enforce them per statement for INSERT, INSERT ... SELECT, UPDATE,
+  DELETE, upserts and MERGE: actions run generation by generation over
+  the journal, then child rows and NO ACTION parent keys are checked
+  against the final state. Statements on tables with constraints are
+  journaled even in autocommit, so a failure undoes them with their
+  actions. Rows changed by actions recompute generated columns and meet
+  CHECK, NOT NULL and UNIQUE.
+- Refuse dropping or truncating a referenced table and dropping
+  referencing or referenced columns; DROP COLUMN renumbers constraint
+  columns, transactionally.
+- Store constraints in the constraint section (bit 26 of the count word).
+  A log record of CREATE TABLE names the parent as it was then, so later
+  renames in the same transaction replay; snapshots and compacted
+  segments bind parents after the last table is read.
+- Add `information_schema.referential_constraints`, FOREIGN KEY rows in
+  `table_constraints` and `key_column_usage.position_in_unique_constraint`.
+- Fix `db_integrity_check` rejecting DOUBLE PRECISION columns and
+  sequences; it now also validates identity generators and checks every
+  stored child row against its parent.
+- Keep default UNIQUE constraint names within 63 bytes (long column names
+  could overflow the name buffer).
+- Grow table row vectors geometrically: INSERT and MERGE reserved the
+  exact size, so N single-row INSERTs copied the vector N times (100,000
+  prepared single-row INSERTs: 4.9 s before, 0.07 s now).
+- Compare 6,400 statements with SQLite (`PRAGMA foreign_keys=ON`),
+  including cascades through two levels, self-referencing trees, composite
+  keys and transactions ending in COMMIT or ROLLBACK; check 346
+  allocation failures, autocommit undo, WAL replay with renames, DROP
+  COLUMN undo and checkpoints.
+
+# 0.58.0 — SIMILAR TO and string functions
+
+- Add [NOT] SIMILAR TO ... [ESCAPE c] (T141): the pattern is parsed and
+  compiled into a Thompson automaton (src/similar.c) and simulated over
+  the input bytes, so matching stays linear for any nesting.
+- Add INITCAP, TRANSLATE, ASCII, CHR, WIDTH_BUCKET, LOCALTIME and
+  LOCALTIMESTAMP.
+- Compare 5,200 SIMILAR TO cases with Python's re module, including
+  random alternations, repetitions, classes and escapes.
+
+# 0.57.0 — generated columns
+
+- Add stored generated columns, `GENERATED ALWAYS AS (expression) [STORED]`
+  (T175), computed by INSERT, INSERT ... SELECT, UPDATE, upserts and MERGE
+  before CHECK constraints. Expressions are validated at CREATE TABLE,
+  stored as source text and compiled by each write statement with the
+  CHECK programs.
+- Refuse non-DEFAULT writes to generated columns, dropping or renaming the
+  columns their expressions read, dropping them, and DEFAULT, PRIMARY KEY
+  or identity on them. DROP COLUMN of other columns shifts them.
+- Store them after the identity entry in the constraint section (bit 25 of
+  the count word).
+- Check 154 allocation failures, WAL replay, checkpoints and snapshots.
+
+# 0.56.0 — sequences and identity columns
+
+- Add CREATE SEQUENCE [IF NOT EXISTS] with AS, START, INCREMENT, MINVALUE,
+  MAXVALUE, CYCLE and their NO forms, ALTER SEQUENCE (with RESTART) and
+  DROP SEQUENCE (T176), plus NEXT VALUE FOR and nextval, currval and
+  setval. Values are exact BIGINT arithmetic on every host and are not
+  returned by ROLLBACK; definitions are transactional.
+- Add GENERATED ALWAYS / BY DEFAULT AS IDENTITY columns (T174) with
+  sequence options, INSERT ... OVERRIDING SYSTEM / USER VALUE, DEFAULT,
+  ALTER COLUMN ... RESTART / SET GENERATED / SET options, and TRUNCATE ...
+  RESTART IDENTITY; MERGE and upserts fill identity values too.
+- Store sequences as zero-width, zero-column table records and identity
+  state in the constraint section (bit 24 of the count word). WAL tag 12
+  carries sequence states: ALTERs at commit, and reservations 32 values
+  ahead written as their own segments, so a crash never reuses a value.
+  A clean close logs exact positions.
+- Add information_schema.sequences.
+- Check 95 allocation failures, WAL replay, checkpoints, snapshots and six
+  crash or close rounds in a child process.
+
+# 0.55.0 — ordered aggregates and LATERAL
+
+- Add LISTAGG (with DISTINCT and ON OVERFLOW) and STRING_AGG, PERCENTILE_CONT,
+  PERCENTILE_DISC, MODE and MEDIAN (T612, T625). Each group's inputs are
+  sorted in a per-aggregate run that spills like other sorts; groups are
+  folded one at a time, and the results own their text.
+- Add LATERAL derived tables after a comma or in INNER, LEFT and CROSS JOIN
+  (T491). Their outer references are evaluated on each joined prefix and the
+  query re-runs only when they change.
+- Settle result types of correlated subqueries that depend on outer
+  references when the enclosing query is typed, so `(SELECT t.a + 1)` no
+  longer needs a CAST.
+- Compare 600 ordered aggregate queries with SQLite and 350 LATERAL queries
+  with SQLite rewrites in both grouping modes; sweep 712 and 246
+  allocation failures.
+
+# 0.54.0 — SQL:2023 literals, binary set functions, CREATE OR REPLACE VIEW
+
+- Lex hexadecimal, octal and binary integer literals (T661) and digit
+  separators (T662), rejecting malformed separators and trailing letters;
+  previously `SELECT 0xFF` silently meant `SELECT 0 AS xFF`.
+- Join string literals separated by white space or comments containing a
+  newline; add `U&'…'` Unicode escapes with UESCAPE (F393) and `N'…'`.
+- Round exact values with a fraction when they are cast or assigned to
+  INTEGER, SMALLINT and BIGINT (half away from zero) instead of failing.
+- Add CORR, COVAR_POP, COVAR_SAMP and the nine REGR_ functions (T621) as
+  aggregates and window functions, over an internal pair value that the
+  sort spill format also carries.
+- Add CREATE OR REPLACE VIEW, refusing definitions that read the view
+  being replaced.
+- Compare 8,466 binary set function results with two-pass formulas in both
+  grouping modes and sweep view replacement allocation failures.
+
+# 0.53.0 — MERGE
+
+- Add MERGE INTO target [[AS] alias] USING source ON condition with WHEN
+  MATCHED [AND condition] THEN UPDATE SET, DELETE or DO NOTHING and WHEN NOT
+  MATCHED [AND condition] THEN INSERT [(columns)] VALUES or DO NOTHING.
+- Compile the statement as one query, source LEFT JOIN target, whose first
+  column is the target ROW_ID and whose other columns hold every WHEN
+  condition and SET/VALUES expression, so joins, correlated subqueries and
+  parameters work unchanged.
+- Stage every action, then apply deletes, updates and inserts as journal
+  entries under one mark. Report a cardinality violation when a target row
+  would change twice; check the primary key, UNIQUE, NOT NULL and CHECK at
+  the end of the statement, and generate omitted integer keys.
+- Compare 1,800 random MERGE statements with a model evaluated by SQLite,
+  cover WAL replay and parameters, and sweep 120 allocation failures.
+
+# 0.52.0 — UNIQUE constraints
+
+- Add column and table UNIQUE constraints with optional names and SQL:2023
+  NULLS [NOT] DISTINCT. Each is a DSA Swiss map from the key tuple to the
+  row position (src/unique.c).
+- Check staged INSERT rows against stored keys and each other, reserve map
+  capacity before publishing, and let ON CONFLICT DO NOTHING skip UNIQUE
+  violations. UPDATE and DELETE remove every old key before adding new
+  ones, so statement-level swaps work; undo, upserts, TRUNCATE (with
+  rollback), VACUUM and DROP COLUMN keep the maps in step.
+- Store the definitions in the constraint section of table records (the
+  count word now holds CHECK and UNIQUE counts) and rebuild the maps from
+  stored rows; duplicates there are reported as corruption.
+- Compare 2,000 random writes with SQLite and sweep 57 allocation failures.
+
+# 0.51.0 — ALTER TABLE column changes
+
+- Add ALTER TABLE ADD [COLUMN] [IF NOT EXISTS], DROP [COLUMN] [IF EXISTS]
+  and ALTER [COLUMN] SET/DROP DEFAULT and SET/DROP NOT NULL.
+- ADD and DROP rebuild every row before swapping the new columns and rows
+  in; the journal keeps the other version until commit or undo, and the
+  version that stays in the table owns the shared cells. The primary-key
+  map keeps its row positions.
+- Give each table a layout version: prepared statements compiled before a
+  column change report DB_STATE.
+- Write WAL tags 9 to 11; ADD stores the value a clock default gave
+  existing rows so replay matches. Refuse a column change on a table that
+  an earlier entry of the same transaction touched.
+
+# 0.50.0 — views
+
+- Add CREATE VIEW [IF NOT EXISTS] name [(columns)] AS query and DROP VIEW
+  [IF EXISTS]. A view is a catalog entry with no rows that keeps its query
+  text and the column names and types it was created with; readers parse
+  the text as a derived table in the catalog's scope and check that the
+  columns still match.
+- Refuse writes, TRUNCATE and RENAME COLUMN on views, DROP TABLE on a view
+  and DROP VIEW on a table. Journal views like tables.
+- Store a view as a zero-width table record in snapshots and WAL images,
+  which older readers reject. Add information_schema.views and report
+  VIEW in information_schema.tables.
+- Cover rollback, WAL replay, checkpoints, snapshots, paged readers, base
+  table changes and 89 allocation failures.
+
+# 0.49.0 — grouping sets
+
+- Add ROLLUP, CUBE, GROUPING SETS, empty and composite grouping elements,
+  GROUP BY DISTINCT (SQL:2023) and the GROUPING function. The parser
+  expands the clause into one UNION ALL arm per set, re-parsing the query
+  block with the set's keys marked as nulled; nulled keys still match
+  select-list expressions but store NULL. Later arms mirror the first
+  arm's parameter values.
+- Aggregate an arm that nulls every key as one global group, so a grand
+  total appears even for empty input.
+- Fix a stack overrun when a global group evaluates DISTINCT aggregates
+  with grouping keys present.
+- Compare 500 random grouping-set queries (both sort modes) with SQLite
+  running the equivalent UNION ALL expansion and sweep 431 allocation
+  failures.
+
 # 0.48.0 — generated primary keys and ANY_VALUE
 
 - Generate an omitted INTEGER or BIGINT primary key from a per-table high

@@ -65,6 +65,8 @@ least desirable retained row. All operator buffers use the database allocator.
 | `src/snapshot.c` | Versioned page, catalog and row codecs using the DSA pager and CRC |
 | `src/snapshot_file.c` | POSIX file adapter, atomic snapshot publication and reopen |
 | `src/mutation.c` | Stage row updates/deletes, validate primary-key changes, evaluate CHECK and RETURNING |
+| `src/reference.c` | Foreign keys: binding parents, statement-level checks and referential actions over the journal |
+| `src/constraint.c` | ALTER TABLE ADD/DROP CONSTRAINT: validation of existing rows, undo and log replay |
 | `src/transaction.c` | Journal ownership, rollback and savepoints |
 | `src/live.c` | Directory lock, DSA WAL lifecycle, commit, import, compaction and checkpoint |
 | `src/cli.c` | Script splitting and TSV display; no engine semantics |
@@ -91,6 +93,41 @@ RETURNING projections run on every written row and their cells are copied
 into rows the statement owns. Only then is the change published, so a
 failure in either leaves the table and journal unchanged. The statement
 then behaves like a query whose rows are those copies.
+
+## Sequences
+
+A sequence hands out values outside transactions: ROLLBACK does not return
+them. A live database therefore logs a reservation, 32 steps ahead, as a
+WAL segment of its own before a value passes the previous reservation, and
+every image of the catalog records at least the reservation. Recovery may
+skip values but never repeats one; a clean close logs the exact position.
+
+## Ordered aggregates and LATERAL
+
+LISTAGG and the ordered-set functions need a whole group in a defined
+order, so they buffer it: each group appends its inputs to a sort run that
+spills under the sort memory limit, and the result is computed when the
+group finishes. Queries with such aggregates fold groups one at a time
+(sorted input or a single global group) instead of hashing them.
+
+A LATERAL derived table is a correlated query in the FROM list. Its outer
+references are evaluated on the joined prefix whenever the join level is
+entered, and the derived rows are rebuilt only when the values change.
+The join always scans its right input, because that input changes from one
+prefix to the next.
+
+## MERGE
+
+MERGE compiles to a statement that owns one child query: the USING source
+LEFT JOIN the target on the MERGE condition. Its first column is the target
+ROW_ID, NULL for an unmatched source row, and its other columns are every
+WHEN condition and SET or VALUES expression, so the child uses the ordinary
+join planner, subqueries and parameter routing. Execution reads the child
+to the end while staging actions (new rows, before and after versions,
+deletions), resets it, and only then changes the table: deletes, updates
+and inserts become up to three journal entries, and any failure undoes to
+the mark taken before the first. A bitmap over row slots detects a target
+row changed twice.
 
 ## Ownership and errors
 

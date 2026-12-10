@@ -27,6 +27,19 @@ void db_undo_to(db_t *db, size_t count)
             if (t->plan_refs == 0) db_table_destroy(db, t);
         } else if (db_schema_edit(entry.kind)) {
             db_undo_schema(db, &entry);
+        } else if (db_column_edit(entry.kind)) {
+            db_undo_columns(db, &entry);
+        } else if (entry.kind == ST_ADD_CONSTRAINT || entry.kind == ST_DROP_CONSTRAINT) {
+            db_undo_constraint(db, &entry);
+        } else if (entry.kind == ST_ALTER_SEQUENCE) {
+            /* Restore the definition; values handed out stay used. */
+            db_sequence_t *target;
+            target = t->sequence ? t->sequence : t->identity;
+            if (target && entry.saved) *target = *entry.saved;
+            if (t->identity && t->identity_always != entry.restart_identity) {
+                t->identity_always = entry.restart_identity;
+                t->version = ++db->layout_epoch;
+            }
         } else if (entry.kind == ST_UPDATE || entry.kind == ST_DELETE) {
             (void)db_apply_edits(db, &entry, 1);
         } else if (entry.kind == ST_INSERT) {
@@ -37,6 +50,7 @@ void db_undo_to(db_t *db, size_t count)
                     db_primary_key(&slot.row[t->primary],&key);
                     ds_rh_map_remove(&t->index, &key, NULL);
                 }
+                if (slot.row) db_unique_remove(t, slot.row);
                 db_row_destroy(db, slot.row, ds_vec_size(&t->columns));
             }
         }

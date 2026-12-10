@@ -114,6 +114,56 @@ static db_status_t program_new(db_stmt_t *s, db_expr_t *expr, db_program_t **out
 static db_status_t bind_predicate(db_stmt_t *s, db_expr_t *expr, db_program_t **out,
                                   int aggregates, size_t depth);
 
+/* Sort keys, separator or fraction, and record space for sorted groups. */
+static db_status_t bind_ordered(db_stmt_t *s, db_expr_t *expr, db_aggregate_t *agg, size_t depth)
+{
+    db_ordered_t *o;
+    db_window_key_t *key;
+    size_t n, i;
+    db_status_t status;
+    for (n = 0, key = expr->value.u.order; key; key = key->next) n++;
+    o = (db_ordered_t *)db_arena_alloc(s, sizeof(*o));
+    if (!o) return db_alloc_error(s->db);
+    if (n) {
+        o->keys = (db_program_t **)db_arena_alloc(s, n * sizeof(*o->keys));
+        o->descending = (unsigned char *)db_arena_alloc(s, n);
+        o->nulls_first = (unsigned char *)db_arena_alloc(s, n);
+        if (!o->keys || !o->descending || !o->nulls_first) return db_alloc_error(s->db);
+    }
+    for (i = 0, key = expr->value.u.order; key; key = key->next, i++) {
+        status = program_new(s, key->expr, &o->keys[i], 0, depth + 1);
+        if (status != DB_OK) return status;
+        o->descending[i] = (unsigned char)key->descending;
+        o->nulls_first[i] = (unsigned char)key->nulls_first;
+    }
+    o->count = n;
+    status = program_new(s, expr->left->next, &o->extra, 0, depth + 1);
+    if (status != DB_OK) return status;
+    if (agg->kind == AGG_LISTAGG && o->extra->type != DB_TEXT && o->extra->type != DB_NULL &&
+        o->extra->type != DB_UNKNOWN)
+        return db_fail(s->db, DB_TYPE, expr->offset, "LISTAGG separator must be character");
+    if ((agg->kind == AGG_PERCENTILE_CONT || agg->kind == AGG_PERCENTILE_DISC) &&
+        !db_is_numeric(o->extra->type) && o->extra->type != DB_NULL && o->extra->type != DB_UNKNOWN)
+        return db_fail(s->db, DB_TYPE, expr->offset, "percentile fraction must be numeric");
+    /* A fraction is a direct argument: one value for the whole group. */
+    for (i = 0; agg->kind != AGG_LISTAGG && i < ds_vec_size(&o->extra->code); i++) {
+        db_op_t op;
+        op = ((db_instruction_t *)ds_vec_at(&o->extra->code, i))->op;
+        if (op == OP_COLUMN || op == OP_ROW_ID || op == OP_AGG || op == OP_GROUP || op == OP_SUBQUERY ||
+            op == OP_WINDOW || op == OP_SLOT)
+            return db_fail(s->db, DB_TYPE, expr->offset, "percentile fraction cannot read the group's rows");
+    }
+    if (s->ordered_width > DB_MAX_COLUMNS * 4)
+        return db_fail(s->db, DB_LIMIT, expr->offset, "too many ordered aggregate keys");
+    o->distinct = expr->distinct;
+    o->extra_offset = s->ordered_width;
+    s->ordered_width += n + 1;
+    agg->ordered = o;
+    agg->distinct = 0;
+    s->has_ordered = 1;
+    return DB_OK;
+}
+
 static db_status_t bind_aggregate(db_stmt_t *s, db_expr_t *expr, size_t depth)
 {
     db_aggregate_t aggregate, *other;
@@ -127,12 +177,21 @@ static db_status_t bind_aggregate(db_stmt_t *s, db_expr_t *expr, size_t depth)
     aggregate.distinct_run = NULL;
     aggregate.argument = NULL;
     aggregate.filter = NULL;
+    aggregate.ordered = NULL;
     if (expr->left) {
         status = program_new(s, expr->left, &aggregate.argument, 0, depth + 1);
         if (status != DB_OK) return status;
     }
     status = bind_predicate(s, expr->right, &aggregate.filter, 0, depth + 1);
     if (status != DB_OK) return status;
+    if (DB_ORDERED_AGGREGATE(aggregate.kind)) {
+        status = bind_ordered(s, expr, &aggregate, depth);
+        if (status != DB_OK) return status;
+        /* Never shared: equal arguments may still differ in their keys. */
+        if (ds_vec_push(&s->aggregates, &aggregate) != DS_OK) return db_alloc_error(s->db);
+        expr->index = ds_vec_size(&s->aggregates) - 1;
+        return DB_OK;
+    }
     for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
         other = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
         if (aggregate.kind == other->kind && aggregate.distinct == other->distinct &&
@@ -179,6 +238,21 @@ static db_program_t *window_input_program(db_stmt_t *s, size_t slot)
 
 /* An expression subquery cannot bind this name itself: record it as an
  * outer reference. Equal spellings share one slot. */
+/* A sequence function holds a plan reference to its sequence. */
+static db_status_t bind_sequence(db_stmt_t *s, db_expr_t *expr)
+{
+    db_table_t **found;
+    const char *name;
+    name = expr->name;
+    found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &name);
+    if (!found) return db_fail(s->db, DB_NOT_FOUND, expr->offset, "unknown sequence");
+    if (!(*found)->sequence) return db_fail(s->db, DB_TYPE, expr->offset, "not a sequence");
+    if (ds_vec_push(&s->sequences, found) != DS_OK) return db_alloc_error(s->db);
+    (*found)->plan_refs++;
+    expr->value.u.relation = *found;
+    return DB_OK;
+}
+
 static db_status_t outer_reference(db_stmt_t *s, db_expr_t *expr)
 {
     db_outer_ref_t ref, *other;
@@ -257,6 +331,11 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
         }
         if (expr->right) {
             status = emit(s, program, expr->right, depth + 1, allow_aggregates);
+            if (status != DB_OK) return status;
+        }
+        if ((expr->op == OP_NEXTVAL || expr->op == OP_CURRVAL || expr->op == OP_SETVAL) &&
+            !expr->value.u.relation) {
+            status = bind_sequence(s, expr);
             if (status != DB_OK) return status;
         }
         if (expr->op == OP_COLUMN || expr->op == OP_ROW_ID) {
@@ -346,6 +425,8 @@ static db_status_t bind_targets(db_stmt_t *stmt)
     if (stmt->default_values) {
         columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
         for (j = 0; j < width; j++) {
+            if (stmt->table->identity && j == stmt->table->identity_column) { stmt->identity_fill = 1; continue; }
+            if (db_is_generated(stmt->table, j)) continue;
             if (columns[j].primary && !columns[j].has_default) { stmt->auto_key = 1; continue; }
             if (columns[j].not_null && !columns[j].has_default)
                 return db_fail(stmt->db, DB_CONSTRAINT, 0, "required INSERT column omitted");
@@ -354,7 +435,10 @@ static db_status_t bind_targets(db_stmt_t *stmt)
     }
     if (stmt->kind == ST_INSERT && stmt->insert_width != (count ? count : width))
         return db_fail(stmt->db, DB_TYPE, 0, "VALUES width does not match target columns");
-    if (count == 0) return DB_OK;
+    if (count == 0) {
+        if (stmt->kind == ST_INSERT && stmt->table->identity && stmt->overriding == 2) stmt->identity_fill = 1;
+        return DB_OK;
+    }
     memset(assigned, 0, sizeof(assigned));
     columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
     for (i = 0; i < count; i++) {
@@ -370,6 +454,11 @@ static db_status_t bind_targets(db_stmt_t *stmt)
     }
     if (stmt->kind != ST_INSERT) return DB_OK;
     for (j = 0; j < width; j++) {
+        if (stmt->table->identity && j == stmt->table->identity_column) {
+            if (!assigned[j] || stmt->overriding == 2) stmt->identity_fill = 1;
+            continue;
+        }
+        if (db_is_generated(stmt->table, j)) continue;
         if (!assigned[j] && columns[j].primary && !columns[j].has_default) {
             stmt->auto_key = 1;
             continue;
@@ -390,6 +479,10 @@ static db_status_t bind_table(db_stmt_t *s, char *name, db_info_kind_t info, db_
     } else {
         found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &name);
         if (!found) return db_fail(s->db, DB_NOT_FOUND, 0, "unknown table");
+        if ((*found)->view_text)
+            return db_fail(s->db, DB_CONSTRAINT, 0, "views cannot be modified");
+        if ((*found)->sequence)
+            return db_fail(s->db, DB_TYPE, 0, "a sequence is not a table; use NEXT VALUE FOR");
         *out = *found;
     }
     (*out)->plan_refs++;
@@ -572,6 +665,7 @@ static db_status_t expand_all_keys(db_stmt_t *s)
     db_order_t order;
     db_status_t rc;
     int row, aggregate;
+    memset(&group, 0, sizeof(group));
     if (s->order_all) {
         order = *(db_order_t *)ds_vec_at(&s->order, 0);
         ds_vec_clear(&s->order);
@@ -670,7 +764,7 @@ static db_status_t dependent_group_slot(db_stmt_t *s, const db_instruction_t *in
     for (i = 0; table && i < ds_vec_size(&s->groups); i++) {
         group = (db_group_key_t *)ds_vec_at(&s->groups, i);
         key = single_instruction(group->program);
-        if (!key) continue;
+        if (!key || group->nulled) continue;
         if (key->op == OP_ROW_ID && key->index == source) break;
         if (key->op == OP_COLUMN && table->primary != DB_NONE && key->index == start + table->primary) break;
     }
@@ -678,6 +772,7 @@ static db_status_t dependent_group_slot(db_stmt_t *s, const db_instruction_t *in
         return db_fail(s->db, DB_TYPE, ins->offset, "column must be grouped or aggregated");
     if (ds_vec_size(&s->groups) == DB_MAX_COLUMNS)
         return db_fail(s->db, DB_LIMIT, ins->offset, "group tuple column limit exceeded");
+    memset(&extra, 0, sizeof(extra));
     extra.expr = (db_expr_t *)db_arena_alloc(s, sizeof(*extra.expr));
     if (!extra.expr) return db_alloc_error(s->db);
     extra.expr->op = ins->op;
@@ -729,6 +824,34 @@ static db_status_t bind_group_output(db_stmt_t *s, db_program_t *program)
         *(db_instruction_t *)ds_vec_at(&program->code, write++) = ins;
     }
     ds_vec_resize(&program->code, write, NULL);
+    return DB_OK;
+}
+
+/* GROUPING(a, b) is a constant per grouping set: bit 1 marks an argument
+ * this set leaves out, the last argument being the lowest bit. After
+ * bind_group_output each argument must be a single grouping key read. */
+static db_status_t grouping_masks(db_stmt_t *s, db_program_t *program, int grouped)
+{
+    db_instruction_t *code;
+    db_group_key_t *key;
+    size_t i, j, n;
+    unsigned long mask;
+    if (!program) return DB_OK;
+    code = (db_instruction_t *)ds_vec_data(&program->code);
+    for (i = 0; i < ds_vec_size(&program->code); i++) {
+        if (code[i].op != OP_GROUPING) continue;
+        n = code[i].index;
+        if (!grouped || n > i)
+            return db_fail(s->db, DB_TYPE, code[i].offset, "GROUPING requires grouped output");
+        for (mask = 0, j = 0; j < n; j++) {
+            if (code[i - n + j].op != OP_GROUP)
+                return db_fail(s->db, DB_TYPE, code[i].offset, "GROUPING arguments must be grouping expressions");
+            key = (db_group_key_t *)ds_vec_at(&s->groups, code[i - n + j].index);
+            if (key->nulled) mask |= 1UL << (n - 1 - j);
+        }
+        code[i].value.type = DB_INTEGER;
+        code[i].value.u.basic.integer = (long)mask;
+    }
     return DB_OK;
 }
 
@@ -894,7 +1017,8 @@ static int constant_tree(const db_expr_t *expr, size_t depth)
     const db_expr_t *arg;
     if (!expr || depth > 64) return 0;
     if (expr->op == OP_LITERAL || expr->op == OP_PARAM || expr->op == OP_OUTER) return 1;
-    if (expr->op < OP_NEG || expr->op == OP_SUBQUERY) return 0;
+    if (expr->op < OP_NEG || expr->op == OP_SUBQUERY || expr->op == OP_NEXTVAL || expr->op == OP_CURRVAL ||
+        expr->op == OP_SETVAL) return 0;
     for (arg = expr->left; arg; arg = arg->next)
         if (!constant_tree(arg, depth + 1)) return 0;
     return !expr->right || constant_tree(expr->right, depth + 1);
@@ -1108,6 +1232,35 @@ static db_status_t plan_equality(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
     return plan_comparison(s, join, expr);
 }
 
+/* Each outer reference of a LATERAL query reads the joined prefix: the
+ * left input and earlier joins, never this join or later ones. */
+static db_status_t bind_lateral(db_stmt_t *s, db_join_t *join)
+{
+    db_value_t types[DB_MAX_COLUMNS];
+    db_expr_t *ref;
+    db_instruction_t *ins;
+    size_t k, i, n;
+    db_status_t status;
+    n = join->derived->correlated;
+    join->lateral = (db_program_t **)db_arena_alloc(s, (n ? n : 1) * sizeof(*join->lateral));
+    if (!join->lateral) return db_alloc_error(s->db);
+    for (k = 0, ref = join->lateral_refs; ref && k < n; ref = ref->next, k++) {
+        status = program_new(s, ref, &join->lateral[k], 0, 0);
+        if (status != DB_OK) return status;
+        for (i = 0; i < ds_vec_size(&join->lateral[k]->code); i++) {
+            ins = (db_instruction_t *)ds_vec_at(&join->lateral[k]->code, i);
+            if ((ins->op == OP_COLUMN || ins->op == OP_ROW_ID) && ins->index >= join->start)
+                return db_fail(s->db, DB_NOT_FOUND, ref->offset, "LATERAL can only read earlier FROM items");
+        }
+        db_value_clear(&types[k]);
+        types[k].u.basic.integer = join->lateral[k]->type;
+    }
+    db_correlate_types(join->derived, types);
+    /* Re-materialized rows replace earlier ones, as with paged input. */
+    s->transient_rows = 1;
+    return DB_OK;
+}
+
 static db_status_t bind_joins(db_stmt_t *s)
 {
     size_t i, j, prefix_columns;
@@ -1137,6 +1290,10 @@ static db_status_t bind_joins(db_stmt_t *s)
         }
         join->start = s->input_width;
         s->input_width += join->width;
+        if (join->lateral_refs) {
+            status = bind_lateral(s, join);
+            if (status != DB_OK) return status;
+        }
         prefix_columns = ds_vec_size(&s->visible);
         if (s->has_named_joins) {
             status = db_visible_join(s, join);
@@ -1146,6 +1303,11 @@ static db_status_t bind_joins(db_stmt_t *s)
         if (status != DB_OK) return status;
         status = plan_equality(s, join, join->on);
         if (status != DB_OK) return status;
+        if (join->lateral_refs) {
+            /* The right input changes with each prefix: scan it. */
+            join->probe = join->hash_column = DB_NONE;
+            join->scan_only = 1;
+        }
         if (join->kind == JOIN_SEMI || join->kind == JOIN_ANTI) {
             join->hidden = 1;
             ds_vec_resize(&s->visible, prefix_columns, NULL);
@@ -1184,7 +1346,7 @@ static int unique_left_rows(db_stmt_t *s)
 {
     size_t i;
     db_join_t *join;
-    if (!s->table || s->series || s->info || s->preserves_right) return 0;
+    if (!s->table || s->series || s->info || s->preserves_right || s->nulled_keys) return 0;
     for (i = 0; i < ds_vec_size(&s->joins); i++) {
         join = (db_join_t *)ds_vec_at(&s->joins, i);
         if (!join->hidden && (join->probe == DB_NONE || join->hash_column != DB_NONE)) return 0;
@@ -1246,7 +1408,7 @@ static void plan_group_input(db_stmt_t *s)
     db_group_key_t *group;
     db_instruction_t *ins;
     db_aggregate_t *agg;
-    if (!ds_vec_size(&s->groups) || !s->table || s->series || s->info ||
+    if (!ds_vec_size(&s->groups) || !s->table || s->series || s->info || s->nulled_keys ||
         s->preserves_right || (s->distinct && !s->sort_memory)) return;
     unique = unique_left_rows(s);
     identity = 0;
@@ -1435,11 +1597,70 @@ static db_status_t describe_plan(db_stmt_t *s)
 }
 
 /* Plans hold a table reference for the lifetime of these borrowed literals. */
+/* A GENERATED ALWAYS identity column takes only DEFAULT, unless an INSERT
+ * says OVERRIDING SYSTEM VALUE (or OVERRIDING USER VALUE, which replaces
+ * the supplied values). */
+static db_status_t check_identity_writes(db_stmt_t *s)
+{
+    db_table_t *t;
+    db_target_t *targets;
+    db_expr_t *expr;
+    db_upsert_set_t *a;
+    size_t i, slot, count;
+    int named;
+    t = s->table;
+    targets = (db_target_t *)ds_vec_data(&s->targets);
+    count = ds_vec_size(&s->targets);
+    /* Generated columns take only DEFAULT, whatever OVERRIDING says. */
+    if (ds_vec_size(&t->generated) && !s->default_values) {
+        if (s->kind == ST_INSERT && s->insert_source) {
+            for (i = 0; i < (count ? count : ds_vec_size(&t->columns)); i++)
+                if (db_is_generated(t, count ? targets[i].column : i)) goto generated;
+        }
+        for (i = 0; !(s->kind == ST_INSERT && s->insert_source) && i < ds_vec_size(&s->write_exprs); i++) {
+            expr = *(db_expr_t **)ds_vec_at(&s->write_exprs, i);
+            slot = s->kind == ST_UPDATE ? targets[i].column :
+                   count ? targets[i % s->insert_width].column : i % s->insert_width;
+            if (db_is_generated(t, slot) && expr->op != OP_DEFAULT) goto generated;
+        }
+        for (a = s->upsert; a; a = a->next)
+            if (db_is_generated(t, a->dst) && a->expr->op != OP_DEFAULT) goto generated;
+    }
+    if (!t->identity || !t->identity_always) return DB_OK;
+    if (s->kind == ST_INSERT && !s->overriding && !s->default_values) {
+        if (s->insert_source) {
+            named = !count;
+            for (i = 0; i < count; i++) if (targets[i].column == t->identity_column) named = 1;
+            if (named) goto refused;
+        }
+        for (i = 0; !s->insert_source && i < ds_vec_size(&s->write_exprs); i++) {
+            expr = *(db_expr_t **)ds_vec_at(&s->write_exprs, i);
+            slot = count ? targets[i % s->insert_width].column : i % s->insert_width;
+            if (slot == t->identity_column && expr->op != OP_DEFAULT) goto refused;
+        }
+    }
+    for (i = 0; s->kind == ST_UPDATE && i < ds_vec_size(&s->write_exprs); i++) {
+        expr = *(db_expr_t **)ds_vec_at(&s->write_exprs, i);
+        if (targets[i].column == t->identity_column && expr->op != OP_DEFAULT) goto refused;
+    }
+    for (a = s->upsert; a; a = a->next)
+        if (a->dst == t->identity_column && a->expr->op != OP_DEFAULT) goto refused;
+    return DB_OK;
+refused:
+    return db_fail(s->db, DB_CONSTRAINT, 0, "a GENERATED ALWAYS identity column takes only DEFAULT");
+generated:
+    return db_fail(s->db, DB_CONSTRAINT, 0, "a generated column takes only DEFAULT");
+}
+
 static void bind_default(db_stmt_t *s, db_expr_t *expr, size_t slot)
 {
     db_column_t *column;
     column = (db_column_t *)ds_vec_at(&s->table->columns, slot);
-    if (column->clock_default) {
+    if (s->table->identity && slot == s->table->identity_column) {
+        expr->op = OP_NEXTVAL;
+        expr->index = 0;
+        expr->value.u.relation = s->table;
+    } else if (column->clock_default) {
         expr->op = OP_CLOCK;
         expr->value.type = column->type;
         s->uses_clock = 1;
@@ -1769,6 +1990,8 @@ static db_status_t check_allowed(db_stmt_t *s, const db_expr_t *expr, size_t dep
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot contain an aggregate or window function");
     if (expr->op == OP_CLOCK)
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot read the clock");
+    if (expr->op == OP_NEXTVAL || expr->op == OP_CURRVAL || expr->op == OP_SETVAL)
+        return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot use a sequence");
     if (expr->op == OP_ROW_ID)
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot read ROW_ID");
     if (expr->op == OP_COLUMN && expr->qualifier)
@@ -1831,18 +2054,38 @@ static db_status_t name_check(db_stmt_t *s, size_t index)
     return def->name ? DB_OK : db_alloc_error(s->db);
 }
 
+static db_status_t generated_program(db_stmt_t *s, db_expr_t *expr, size_t column, db_program_t **out);
+
 /* Validate at CREATE against the declared columns, then drop the
  * programs: the table owns only the source text. */
 static db_status_t create_checks(db_stmt_t *s)
 {
     db_table_t shape;
     db_check_def_t *def;
+    db_generated_def_t *gen;
+    db_generated_t marks[DB_MAX_COLUMNS];
+    db_column_t *col;
     db_program_t *program;
     size_t i, mark;
     db_status_t status;
     memset(&shape, 0, sizeof(shape));
     shape.columns = s->columns;
     shape.primary = DB_NONE;
+    /* The shape marks generated columns, so expressions cannot read them. */
+    ds_vec_init_buffer(&shape.generated, sizeof(db_generated_t), marks, DB_MAX_COLUMNS);
+    for (i = 0; i < ds_vec_size(&s->generated_defs); i++) {
+        gen = (db_generated_def_t *)ds_vec_at(&s->generated_defs, i);
+        col = (db_column_t *)ds_vec_at(&s->columns, gen->column);
+        if (col->primary || col->has_default || (s->sequence_def && s->identity_column == gen->column))
+            return db_fail(s->db, DB_CONSTRAINT, gen->offset,
+                           "a generated column cannot be a key, have a DEFAULT or be an identity");
+        {
+            db_generated_t m;
+            m.column = gen->column;
+            m.text = NULL;
+            ds_vec_push(&shape.generated, &m);
+        }
+    }
     s->stack = (db_value_t *)db_calloc(s->db, s->nodes + 1, sizeof(db_value_t));
     if (!s->stack) return db_alloc_error(s->db);
     mark = ds_vec_size(&s->programs);
@@ -1853,6 +2096,10 @@ static db_status_t create_checks(db_stmt_t *s)
         def = (db_check_def_t *)ds_vec_at(&s->check_defs, i);
         status = check_program(s, def->expr, &program);
     }
+    for (i = 0; status == DB_OK && i < ds_vec_size(&s->generated_defs); i++) {
+        gen = (db_generated_def_t *)ds_vec_at(&s->generated_defs, i);
+        status = generated_program(s, gen->expr, gen->column, &program);
+    }
     for (i = 0; status == DB_OK && i < ds_vec_size(&s->check_defs); i++)
         status = name_check(s, i);
     s->table = NULL; s->alias = NULL; s->left_width = 0;
@@ -1862,38 +2109,383 @@ static db_status_t create_checks(db_stmt_t *s)
     return status;
 }
 
-/* Reparse the stored sources before the evaluation stack is sized. */
+static int constraint_name_taken(db_stmt_t *s, const char *name, size_t uniques)
+{
+    size_t i;
+    db_unique_def_t *u;
+    if (check_name_taken(s, name, ds_vec_size(&s->check_defs))) return 1;
+    for (i = 0; i < uniques; i++) {
+        u = (db_unique_def_t *)ds_vec_at(&s->unique_defs, i);
+        if (u->name && !strcmp(u->name, name)) return 1;
+    }
+    return 0;
+}
+
+/* table_col1_col2_kind in at most 59 bytes, so a counter still fits in
+ * an identifier. */
+static void default_constraint_name(char *base, const char *table, char **columns, size_t count,
+                                    const char *kind)
+{
+    size_t j, length, room;
+    sprintf(base, "%.24s", table);
+    room = 59 - 1 - strlen(kind);
+    for (j = 0; j < count; j++) {
+        length = strlen(columns[j]);
+        if (length > 16) length = 16;
+        if (strlen(base) + 1 + length > room) break;
+        sprintf(base + strlen(base), "_%.16s", columns[j]);
+    }
+    strcat(base, "_");
+    strcat(base, kind);
+}
+
+/* Resolve UNIQUE columns and name the constraints table_col_key. */
+static db_status_t create_uniques(db_stmt_t *s)
+{
+    db_unique_def_t *u;
+    db_column_t *column;
+    char base[64], name[64];
+    size_t i, j, k, n;
+    unsigned long suffix;
+    for (i = 0; i < ds_vec_size(&s->unique_defs); i++) {
+        u = (db_unique_def_t *)ds_vec_at(&s->unique_defs, i);
+        for (j = 0; j < u->count; j++) {
+            for (k = 0; k < ds_vec_size(&s->columns); k++) {
+                column = (db_column_t *)ds_vec_at(&s->columns, k);
+                if (!strcmp(column->name, u->columns[j])) break;
+            }
+            if (k == ds_vec_size(&s->columns))
+                return db_fail(s->db, DB_NOT_FOUND, u->offset, "unknown UNIQUE column");
+            for (n = 0; n < j; n++)
+                if (u->index[n] == k) return db_fail(s->db, DB_CONSTRAINT, u->offset, "duplicate UNIQUE column");
+            u->index[j] = k;
+        }
+        if (u->name) {
+            if (constraint_name_taken(s, u->name, i))
+                return db_fail(s->db, DB_CONSTRAINT, u->offset, "duplicate constraint name");
+            continue;
+        }
+        default_constraint_name(base, s->table_name, u->columns, u->count, "key");
+        n = strlen(base);
+        strcpy(name, base);
+        for (suffix = 1; constraint_name_taken(s, name, ds_vec_size(&s->unique_defs)); suffix++) {
+            strcpy(name, base);
+            sprintf(name + n, "%lu", suffix);
+        }
+        u->name = db_arena_copy(s, name, strlen(name));
+        if (!u->name) return db_alloc_error(s->db);
+    }
+    return DB_OK;
+}
+
+static int foreign_name_taken(db_stmt_t *s, const char *name, size_t keys)
+{
+    db_foreign_key_def_t *f;
+    size_t i;
+    if (constraint_name_taken(s, name, ds_vec_size(&s->unique_defs))) return 1;
+    for (i = 0; i < keys; i++) {
+        f = (db_foreign_key_def_t *)ds_vec_at(&s->foreign_key_defs, i);
+        if (f->name && !strcmp(f->name, name)) return 1;
+    }
+    return 0;
+}
+
+/* Resolve the referencing columns and name the constraints
+ * table_col_fkey. Parent tables are bound when the table is created. */
+static db_status_t create_foreign_keys(db_stmt_t *s)
+{
+    db_foreign_key_def_t *f;
+    db_column_t *column;
+    db_generated_def_t *gen;
+    char base[64], name[64];
+    size_t i, j, k, n, g;
+    unsigned long suffix;
+    for (i = 0; i < ds_vec_size(&s->foreign_key_defs); i++) {
+        f = (db_foreign_key_def_t *)ds_vec_at(&s->foreign_key_defs, i);
+        for (j = 0; j < f->count; j++) {
+            for (k = 0; k < ds_vec_size(&s->columns); k++) {
+                column = (db_column_t *)ds_vec_at(&s->columns, k);
+                if (!strcmp(column->name, f->columns[j])) break;
+            }
+            if (k == ds_vec_size(&s->columns))
+                return db_fail(s->db, DB_NOT_FOUND, f->offset, "unknown FOREIGN KEY column");
+            for (n = 0; n < j; n++)
+                if (f->index[n] == k) return db_fail(s->db, DB_CONSTRAINT, f->offset, "duplicate FOREIGN KEY column");
+            f->index[j] = k;
+            for (g = 0; g < ds_vec_size(&s->generated_defs); g++) {
+                gen = (db_generated_def_t *)ds_vec_at(&s->generated_defs, g);
+                if (gen->column == k && ((f->on_update != REF_NO_ACTION && f->on_update != REF_RESTRICT) ||
+                                         f->on_delete == REF_SET_NULL || f->on_delete == REF_SET_DEFAULT))
+                    return db_fail(s->db, DB_CONSTRAINT, f->offset,
+                                   "a referential action cannot change a generated column");
+            }
+        }
+        if (f->name) {
+            if (foreign_name_taken(s, f->name, i))
+                return db_fail(s->db, DB_CONSTRAINT, f->offset, "duplicate constraint name");
+            continue;
+        }
+        default_constraint_name(base, s->table_name, f->columns, f->count, "fkey");
+        n = strlen(base);
+        strcpy(name, base);
+        for (suffix = 1; foreign_name_taken(s, name, ds_vec_size(&s->foreign_key_defs)); suffix++) {
+            strcpy(name, base);
+            sprintf(name + n, "%lu", suffix);
+        }
+        f->name = db_arena_copy(s, name, strlen(name));
+        if (!f->name) return db_alloc_error(s->db);
+    }
+    return DB_OK;
+}
+
+/* ALTER TABLE ... ADD CONSTRAINT: a name not used by the table yet. */
+static int alter_name_taken(const db_table_t *t, const char *name)
+{
+    char pk[70];
+    if (db_has_constraint(t, name)) return 1;
+    if (t->primary == DB_NONE) return 0;
+    strcpy(pk, "pk_");
+    strcat(pk, t->name);
+    return !strcmp(pk, name);
+}
+
+static db_status_t alter_constraint_name(db_stmt_t *s, char **name, char **columns, size_t count,
+                                         const char *kind, size_t offset)
+{
+    char base[64], candidate[64];
+    size_t n;
+    unsigned long suffix;
+    if (*name) {
+        if (alter_name_taken(s->table, *name))
+            return db_fail(s->db, DB_CONSTRAINT, offset, "duplicate constraint name");
+        return DB_OK;
+    }
+    default_constraint_name(base, s->table_name, columns, count, kind);
+    n = strlen(base);
+    strcpy(candidate, base);
+    for (suffix = 1; alter_name_taken(s->table, candidate); suffix++) {
+        strcpy(candidate, base);
+        sprintf(candidate + n, "%lu", suffix);
+    }
+    *name = db_arena_copy(s, candidate, strlen(candidate));
+    return *name ? DB_OK : db_alloc_error(s->db);
+}
+
+static db_status_t alter_columns_index(db_stmt_t *s, char **names, size_t *index, size_t count,
+                                       size_t offset, const char *what)
+{
+    db_column_t *column;
+    size_t j, k, n;
+    char message[64];
+    for (j = 0; j < count; j++) {
+        for (k = 0; k < ds_vec_size(&s->table->columns); k++) {
+            column = (db_column_t *)ds_vec_at(&s->table->columns, k);
+            if (!strcmp(column->name, names[j])) break;
+        }
+        if (k == ds_vec_size(&s->table->columns)) {
+            sprintf(message, "unknown %s column", what);
+            return db_fail(s->db, DB_NOT_FOUND, offset, message);
+        }
+        for (n = 0; n < j; n++)
+            if (index[n] == k) {
+                sprintf(message, "duplicate %s column", what);
+                return db_fail(s->db, DB_CONSTRAINT, offset, message);
+            }
+        index[j] = k;
+    }
+    return DB_OK;
+}
+
+/* ALTER TABLE ... ADD/DROP CONSTRAINT binds its table, so a later layout
+ * change asks for a new prepare. What ADD names is validated and named
+ * here; existing rows are checked when it runs. */
+static db_status_t compile_constraint(db_stmt_t *s)
+{
+    db_table_t *t;
+    db_check_def_t *check;
+    db_unique_def_t *u;
+    db_foreign_key_def_t *f;
+    db_program_t *program;
+    size_t mark, i, j;
+    db_status_t status;
+    s->plan = "ALTER TABLE";
+    status = bind_table(s, s->table_name, INFO_NONE, &s->table, &s->left_width);
+    if (status != DB_OK) return status;
+    t = s->table;
+    s->table_version = t->version;
+    if (s->kind == ST_DROP_CONSTRAINT) return DB_OK;
+    if (ds_vec_size(&s->check_defs)) {
+        check = (db_check_def_t *)ds_vec_at(&s->check_defs, 0);
+        if (ds_vec_size(&t->checks) == DB_MAX_CHECKS)
+            return db_fail(s->db, DB_LIMIT, check->offset, "too many CHECK constraints");
+        s->stack = (db_value_t *)db_calloc(s->db, s->nodes + 1, sizeof(db_value_t));
+        if (!s->stack) return db_alloc_error(s->db);
+        mark = ds_vec_size(&s->programs);
+        s->alias = s->table_name;
+        status = check_program(s, check->expr, &program);
+        for (i = mark; i < ds_vec_size(&s->programs); i++)
+            ds_vec_destroy(&(*(db_program_t **)ds_vec_at(&s->programs, i))->code);
+        ds_vec_resize(&s->programs, mark, NULL);
+        if (status != DB_OK) return status;
+        return alter_constraint_name(s, &check->name, NULL, 0, "check", check->offset);
+    }
+    if (ds_vec_size(&s->unique_defs)) {
+        u = (db_unique_def_t *)ds_vec_at(&s->unique_defs, 0);
+        if (ds_vec_size(&t->uniques) == DB_MAX_UNIQUES)
+            return db_fail(s->db, DB_LIMIT, u->offset, "too many UNIQUE constraints");
+        status = alter_columns_index(s, u->columns, u->index, u->count, u->offset, "UNIQUE");
+        return status == DB_OK ? alter_constraint_name(s, &u->name, u->columns, u->count, "key", u->offset) : status;
+    }
+    f = (db_foreign_key_def_t *)ds_vec_at(&s->foreign_key_defs, 0);
+    if (ds_vec_size(&t->foreign_keys) == DB_MAX_FOREIGN_KEYS)
+        return db_fail(s->db, DB_LIMIT, f->offset, "too many FOREIGN KEY constraints");
+    status = alter_columns_index(s, f->columns, f->index, f->count, f->offset, "FOREIGN KEY");
+    if (status != DB_OK) return status;
+    for (j = 0; j < f->count; j++)
+        if (db_is_generated(t, f->index[j]) &&
+            ((f->on_update != REF_NO_ACTION && f->on_update != REF_RESTRICT) ||
+             f->on_delete == REF_SET_NULL || f->on_delete == REF_SET_DEFAULT))
+            return db_fail(s->db, DB_CONSTRAINT, f->offset, "a referential action cannot change a generated column");
+    return alter_constraint_name(s, &f->name, f->columns, f->count, "fkey", f->offset);
+}
+
+/* Reparse the stored sources before the evaluation stack is sized: CHECK
+ * expressions, then generated column expressions. */
 static db_status_t parse_checks(db_stmt_t *s, db_expr_t **exprs)
 {
     db_check_t *check;
-    size_t i;
+    size_t i, n;
     db_status_t status;
-    for (i = 0; i < ds_vec_size(&s->table->checks); i++) {
+    n = ds_vec_size(&s->table->checks);
+    for (i = 0; i < n; i++) {
         check = (db_check_t *)ds_vec_at(&s->table->checks, i);
         status = db_parse_expression(s, check->text, &exprs[i]);
         if (status != DB_OK) return status;
     }
+    for (i = 0; i < ds_vec_size(&s->table->generated); i++) {
+        status = db_parse_expression(s, ((db_generated_t *)ds_vec_at(&s->table->generated, i))->text,
+                                     &exprs[n + i]);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
+/* A generation expression follows the CHECK rules, reads no generated
+ * column and yields a value the column accepts. */
+static db_status_t generated_program(db_stmt_t *s, db_expr_t *expr, size_t column, db_program_t **out)
+{
+    db_column_t *col;
+    db_instruction_t *ins;
+    size_t i;
+    db_status_t status;
+    status = check_allowed(s, expr, 0);
+    if (status != DB_OK) return status;
+    s->binding_row = 1;
+    status = program_new(s, expr, out, 0, 0);
+    s->binding_row = 0;
+    if (status != DB_OK) return status;
+    for (i = 0; i < ds_vec_size(&(*out)->code); i++) {
+        ins = (db_instruction_t *)ds_vec_at(&(*out)->code, i);
+        if (ins->op != OP_COLUMN) continue;
+        if (ins->index == column || db_is_generated(s->table, ins->index))
+            return db_fail(s->db, DB_TYPE, expr->offset, "a generated column cannot read generated columns");
+    }
+    col = (db_column_t *)ds_vec_at(&s->table->columns, column);
+    if ((*out)->type != DB_NULL && (*out)->type != DB_UNKNOWN && !db_can_assign_type((*out)->type, col->type))
+        return db_fail(s->db, DB_TYPE, expr->offset, "generation expression type differs from its column");
     return DB_OK;
 }
 
 static db_status_t compile_checks(db_stmt_t *s, db_expr_t **exprs)
 {
     db_check_program_t entry;
-    size_t i;
+    db_generated_program_t g;
+    size_t i, n;
     db_status_t status;
-    for (i = 0; i < ds_vec_size(&s->table->checks); i++) {
+    n = ds_vec_size(&s->table->checks);
+    for (i = 0; i < n; i++) {
         entry.name = ((db_check_t *)ds_vec_at(&s->table->checks, i))->name;
         status = check_program(s, exprs[i], &entry.program);
         if (status != DB_OK) return status;
         if (ds_vec_push(&s->checks, &entry) != DS_OK) return db_alloc_error(s->db);
     }
+    for (i = 0; i < ds_vec_size(&s->table->generated); i++) {
+        g.column = ((db_generated_t *)ds_vec_at(&s->table->generated, i))->column;
+        status = generated_program(s, exprs[n + i], g.column, &g.program);
+        if (status != DB_OK) return status;
+        if (ds_vec_push(&s->generated, &g) != DS_OK) return db_alloc_error(s->db);
+    }
     return DB_OK;
+}
+
+/* MERGE: bind the target, resolve each clause's columns against it, check
+ * the query's types and compile the target's CHECK constraints. */
+static db_status_t compile_merge(db_stmt_t *s)
+{
+    db_merge_clause_t *c;
+    db_projection_t *p;
+    db_column_t *col;
+    db_expr_t *check_exprs[DB_MAX_CHECKS + DB_MAX_COLUMNS];
+    unsigned char seen[DB_MAX_COLUMNS];
+    size_t i, j, k, width;
+    int type;
+    db_status_t status;
+    s->plan = "MERGE";
+    status = bind_table(s, s->table_name, INFO_NONE, &s->table, &s->left_width);
+    if (status != DB_OK) return status;
+    width = ds_vec_size(&s->table->columns);
+    for (i = 0; i < ds_vec_size(&s->merge_clauses); i++) {
+        c = (db_merge_clause_t *)ds_vec_at(&s->merge_clauses, i);
+        if (c->condition != DB_NONE) {
+            p = (db_projection_t *)ds_vec_at(&s->insert_source->projections, c->condition);
+            type = p->program->type;
+            if (type != DB_BOOLEAN && type != DB_NULL && type != DB_UNKNOWN)
+                return db_fail(s->db, DB_TYPE, c->offset, "MERGE condition requires BOOLEAN");
+        }
+        if (c->action != MERGE_UPDATE && c->action != MERGE_INSERT) continue;
+        if (c->action == MERGE_INSERT && (c->named ? c->named : width) != c->count)
+            return db_fail(s->db, DB_TYPE, c->offset, "VALUES width does not match target columns");
+        memset(seen, 0, sizeof(seen));
+        for (j = 0; j < c->count; j++) {
+            if (c->named) {
+                for (k = 0; k < width; k++)
+                    if (!strcmp(((db_column_t *)ds_vec_at(&s->table->columns, k))->name, c->names[j])) break;
+                if (k == width) return db_fail(s->db, DB_NOT_FOUND, c->offset, "unknown target column");
+            } else k = j;
+            if (seen[k]) return db_fail(s->db, DB_CONSTRAINT, c->offset, "duplicate target column");
+            if (s->table->identity && s->table->identity_always && k == s->table->identity_column)
+                return db_fail(s->db, DB_CONSTRAINT, c->offset, "a GENERATED ALWAYS identity column takes only DEFAULT");
+            if (db_is_generated(s->table, k))
+                return db_fail(s->db, DB_CONSTRAINT, c->offset, "a generated column takes only DEFAULT");
+            seen[k] = 1;
+            c->targets[j] = k;
+            col = (db_column_t *)ds_vec_at(&s->table->columns, k);
+            p = (db_projection_t *)ds_vec_at(&s->insert_source->projections, c->first + j);
+            type = p->program->type;
+            if (type != DB_NULL && type != DB_UNKNOWN && !db_can_assign_type(type, col->type))
+                return db_fail(s->db, DB_TYPE, c->offset, "MERGE value type differs from target column");
+        }
+        for (k = 0; c->action == MERGE_INSERT && k < width; k++) {
+            col = (db_column_t *)ds_vec_at(&s->table->columns, k);
+            if (col->clock_default) s->uses_clock = 1;
+            if (!seen[k] && col->not_null && !col->has_default && !col->primary &&
+                !(s->table->identity && k == s->table->identity_column) && !db_is_generated(s->table, k))
+                return db_fail(s->db, DB_CONSTRAINT, c->offset, "required INSERT column omitted");
+        }
+    }
+    status = parse_checks(s, check_exprs);
+    if (status != DB_OK) return status;
+    s->stack = (db_value_t *)db_calloc(s->db, s->nodes + 1, sizeof(db_value_t));
+    if (!s->stack) return db_alloc_error(s->db);
+    status = compile_checks(s, check_exprs);
+    s->table_version = s->table->version;
+    return status;
 }
 
 db_status_t db_compile(db_stmt_t *s)
 {
     db_projection_t *p;
-    db_expr_t *check_exprs[DB_MAX_CHECKS];
+    db_expr_t *check_exprs[DB_MAX_CHECKS + DB_MAX_COLUMNS];
     db_expr_t *expr;
     db_program_t *program;
     db_status_t status;
@@ -1903,13 +2495,26 @@ db_status_t db_compile(db_stmt_t *s)
                   s->kind == ST_VACUUM ? "VACUUM" : "TRANSACTION CONTROL";
         return DB_OK;
     }
-    if (db_schema_edit(s->kind)) {
-        s->plan = s->kind == ST_DROP ? "DROP TABLE" : "ALTER TABLE";
+    if (s->kind == ST_ADD_CONSTRAINT || s->kind == ST_DROP_CONSTRAINT) return compile_constraint(s);
+    if (db_schema_edit(s->kind) || db_column_edit(s->kind)) {
+        s->plan = s->kind == ST_DROP ? (s->drop_view ? "DROP VIEW" : s->drop_sequence ? "DROP SEQUENCE" :
+                                        "DROP TABLE") : "ALTER TABLE";
+        return DB_OK;
+    }
+    if (s->kind == ST_MERGE) return compile_merge(s);
+    if (s->kind == ST_ALTER_SEQUENCE) {
+        s->plan = s->identity_target ? "ALTER TABLE" : "ALTER SEQUENCE";
+        return DB_OK;
+    }
+    if (s->kind == ST_CREATE && s->sequence_def && !ds_vec_size(&s->columns)) {
+        s->plan = "CREATE SEQUENCE";
         return DB_OK;
     }
     if (s->kind == ST_CREATE) {
-        s->plan = s->insert_source ? "CREATE TABLE AS" : "CREATE TABLE";
-        return ds_vec_size(&s->check_defs) ? create_checks(s) : DB_OK;
+        s->plan = s->view_text ? "CREATE VIEW" : s->insert_source ? "CREATE TABLE AS" : "CREATE TABLE";
+        status = ds_vec_size(&s->check_defs) || ds_vec_size(&s->generated_defs) ? create_checks(s) : DB_OK;
+        if (status == DB_OK) status = create_uniques(s);
+        return status == DB_OK ? create_foreign_keys(s) : status;
     }
     if (s->table_name) {
         if (!s->alias) s->alias = s->table_name;
@@ -1939,6 +2544,7 @@ db_status_t db_compile(db_stmt_t *s)
     }
     if (s->kind == ST_INSERT || s->kind == ST_UPDATE) {
         status = bind_targets(s);
+        if (status == DB_OK) status = check_identity_writes(s);
         if (status != DB_OK) return status;
         status = parse_checks(s, check_exprs);
         if (status != DB_OK) return status;
@@ -2038,10 +2644,35 @@ db_status_t db_compile(db_stmt_t *s)
     if (s->grouped) {
         status = bind_grouping(s);
         if (status != DB_OK) return status;
+        /* Every key left out: one group even for empty input, as with no GROUP BY. */
+        if (s->nulled_keys && s->nulled_keys == ds_vec_size(&s->groups)) {
+            s->null_keys = (db_value_t *)db_arena_alloc(s, s->nulled_keys * sizeof(db_value_t));
+            if (!s->null_keys) return db_alloc_error(s->db);
+        }
     }
+    for (i = 0; i < ds_vec_size(&s->projections); i++) {
+        p = (db_projection_t *)ds_vec_at(&s->projections, i);
+        status = grouping_masks(s, p->program, s->grouped && !p->window);
+        if (status != DB_OK) return status;
+    }
+    for (i = 0; i < ds_vec_size(&s->order); i++) {
+        db_order_t *key;
+        key = (db_order_t *)ds_vec_at(&s->order, i);
+        status = grouping_masks(s, key->program, s->grouped && !key->window);
+        if (status != DB_OK) return status;
+    }
+    status = grouping_masks(s, s->having_predicate, s->grouped);
+    if (status == DB_OK) status = grouping_masks(s, s->predicate, 0);
+    if (status != DB_OK) return status;
     plan_unique_input(s);
     plan_group_input(s);
     plan_group_order(s);
+    if (s->table) s->table_version = s->table->version;
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        db_join_t *join;
+        join = (db_join_t *)ds_vec_at(&s->joins, i);
+        if (join->table) join->table_version = join->table->version;
+    }
     if (s->result_width)
         ds_vec_init(&s->results, sizeof(db_value_t) * s->result_width, &s->db->context);
     if (s->compound && s->compound->op == SET_UNION && !s->compound->all && s->sort_memory) {

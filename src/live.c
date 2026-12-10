@@ -68,6 +68,43 @@ db_status_t db_live_commit(db_t *db)
     return write_live(db, 0);
 }
 
+/* A schema change to the owner earlier in this transaction is not in the
+ * log yet; its commit record will carry the sequence state instead. */
+static int pending_schema(const db_t *db, const db_table_t *owner)
+{
+    const db_change_t *entry;
+    size_t i;
+    for (i = 0; i < ds_vec_size(&db->journal); i++) {
+        entry = (const db_change_t *)ds_vec_at((ds_vec_t *)&db->journal, i);
+        if (entry->table == owner && (entry->kind == ST_CREATE || entry->kind == ST_RENAME_TABLE ||
+                                      entry->kind == ST_ALTER_SEQUENCE || db_column_edit(entry->kind)))
+            return 1;
+    }
+    return 0;
+}
+
+/* Sequence states are logged when values are handed out, not at commit:
+ * ROLLBACK does not return values to a sequence. */
+db_status_t db_live_sequence(db_t *db, db_table_t *owner, const db_sequence_t *seq)
+{
+    ds_page_store_t *wal;
+    db_status_t status;
+    if (!db->live || pending_schema(db, owner)) return DB_OK;
+    status = wal_open(db);
+    if (status != DB_OK) return status;
+    wal = &db->live->wal;
+    status = db_sequence_log(db, wal, owner, seq);
+    if (status != DB_OK) {
+        ds_page_store_close(wal);
+        return status;
+    }
+    if (ds_page_store_sync(wal) != DS_OK) {
+        db->uncertain = 1;
+        return db_check_usable(db);
+    }
+    return DB_OK;
+}
+
 db_status_t db_checkpoint(db_t *db)
 {
     ds_status_t rc;
@@ -101,6 +138,7 @@ static void pack_slots(db_table_t *table)
                 db_primary_key(&rows[read].row[table->primary], &key);
                 *(size_t *)ds_rh_map_get(&table->index, &key) = write;
             }
+            db_unique_repoint(table, rows[read].row, write);
         }
         write++;
     }

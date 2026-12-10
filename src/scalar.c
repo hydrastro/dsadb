@@ -51,6 +51,24 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     size_t i, first;
     int type, test, actual;
     op = ins->op;
+    if (op == OP_GROUPING) { *out = DB_INTEGER; return DB_OK; }
+    if (op == OP_NEXTVAL || op == OP_CURRVAL || op == OP_SETVAL) {
+        const db_table_t *rel;
+        const db_sequence_t *seq;
+        rel = ins->value.u.relation;
+        seq = rel->sequence ? rel->sequence : rel->identity;
+        if (op == OP_SETVAL) {
+            actual = (int)args[0].u.basic.integer;
+            if (actual != DB_NULL && actual != DB_UNKNOWN && (!db_is_numeric(actual) || actual == DB_DOUBLE))
+                goto mismatch;
+            if (ins->index > 1) {
+                actual = (int)args[1].u.basic.integer;
+                if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_BOOLEAN) goto mismatch;
+            }
+        }
+        *out = seq->type;
+        return DB_OK;
+    }
     if (op == OP_SUBQUERY) {
         db_derived_t *d;
         d = ins->value.u.query;
@@ -101,12 +119,12 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = op == OP_LAST_DAY ? DB_DATE : op == OP_LEAP_YEAR ? DB_BOOLEAN : DB_INTEGER;
         return DB_OK;
     }
-    if (op >= OP_SQRT && op <= OP_PI) {
+    if ((op >= OP_SQRT && op <= OP_PI) || op == OP_PAIR) {
         for (i = 0; i < ins->index; i++) {
             actual = (int)args[i].u.basic.integer;
             if (!db_is_numeric(actual) && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
         }
-        *out = DB_DOUBLE;
+        *out = op == OP_PAIR ? DB_PAIR : DB_DOUBLE;
         return DB_OK;
     }
     if (op == OP_POWER) {
@@ -174,6 +192,22 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         return DB_OK;
     }
     if (op == OP_TYPEOF) { *out=DB_TEXT; return DB_OK; }
+    if (op == OP_ASCII || op == OP_CHR) {
+        actual = (int)args[0].u.basic.integer;
+        if (actual != DB_NULL && actual != DB_UNKNOWN && actual != (op == OP_ASCII ? DB_TEXT : DB_INTEGER))
+            goto mismatch;
+        *out = op == OP_ASCII ? DB_INTEGER : DB_TEXT;
+        return DB_OK;
+    }
+    if (op == OP_WIDTH_BUCKET) {
+        for (i = 0; i < 4; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (actual == DB_NULL || actual == DB_UNKNOWN) continue;
+            if (i == 3 ? actual != DB_INTEGER : !db_is_numeric(actual)) goto mismatch;
+        }
+        *out = DB_INTEGER;
+        return DB_OK;
+    }
     if (op >= OP_CONCAT && op <= OP_OVERLAY) {
         for (i=0;i<ins->index;i++) {
             actual = (int)args[i].u.basic.integer;
@@ -224,9 +258,10 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = op == OP_SIGN ? DB_INTEGER : type;
     } else if (op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM ||
                op == OP_OCTETS || op == OP_CHARS || op == OP_ILIKE || op == OP_LIKE || op == OP_POSITION ||
-               op == OP_STARTS_WITH || op == OP_ENDS_WITH || op == OP_BITS) {
+               op == OP_STARTS_WITH || op == OP_ENDS_WITH || op == OP_BITS || op == OP_SIMILAR) {
         if (!db_unify_types(&type, DB_TEXT)) goto mismatch;
-        if (op == OP_ILIKE || op == OP_LIKE || op == OP_STARTS_WITH || op == OP_ENDS_WITH) *out = DB_BOOLEAN;
+        if (op == OP_ILIKE || op == OP_LIKE || op == OP_STARTS_WITH || op == OP_ENDS_WITH || op == OP_SIMILAR)
+            *out = DB_BOOLEAN;
         else if (op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM) *out = DB_TEXT;
         else *out = DB_INTEGER;
     } else if (op == OP_ANY_VALUES || op == OP_ALL_VALUES || op == OP_IN || op == OP_BETWEEN || op == OP_BETWEEN_SYMMETRIC) *out = DB_BOOLEAN;
@@ -425,6 +460,27 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     op = ins->op;
     db_value_clear(out);
     if (op == OP_SUBQUERY) return db_subquery(stmt, ins->value.u.query, args, ins->offset, out);
+    if (op == OP_NEXTVAL || op == OP_CURRVAL || op == OP_SETVAL) {
+        db_table_t *rel;
+        db_sequence_t *seq;
+        rel = ins->value.u.relation;
+        seq = rel->sequence ? rel->sequence : rel->identity;
+        if (op == OP_NEXTVAL) return db_sequence_next(db, rel, seq, out);
+        if (op == OP_CURRVAL) {
+            if (!seq->has_last)
+                return db_fail(db, DB_STATE, ins->offset, "CURRVAL before NEXTVAL in this session");
+            return db_sequence_value(db, seq, &seq->last, out);
+        }
+        if (args[0].type == DB_NULL) return DB_OK;
+        return db_sequence_set(db, rel, seq, &args[0],
+                               ins->index < 2 || args[1].type == DB_NULL || args[1].u.basic.integer, out);
+    }
+    if (op == OP_GROUPING) {
+        if (ins->value.type != DB_INTEGER)
+            return db_fail(db, DB_TYPE, ins->offset, "GROUPING requires grouped output");
+        *out = ins->value;
+        return DB_OK;
+    }
     if (op==OP_TYPEOF) {
         static const char *const names[]={"null","integer","boolean","text","bigint","decimal","date","time","timestamp","double"};
         out->type=DB_TEXT;
@@ -433,6 +489,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         return DB_OK;
     }
     if (op >= OP_CONCAT && op <= OP_OVERLAY) return db_string_function(stmt,ins,args,out);
+    if (op == OP_ASCII || op == OP_CHR || op == OP_WIDTH_BUCKET) return db_code_function(stmt, ins, args, out);
     if (op == OP_TRY_CAST) {
         db_instruction_t cast;
         db_status_t rc;
@@ -530,6 +587,12 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     }
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
     if (op >= OP_SQRT && op <= OP_PI) return db_math_function(db, ins, args, out);
+    if (op == OP_PAIR) {
+        out->type = (db_type_t)DB_PAIR;
+        out->u.pair.y = db_to_double(&args[0]);
+        out->u.pair.x = db_to_double(&args[1]);
+        return DB_OK;
+    }
     if (op == OP_POWER && (ins->result_type == DB_DOUBLE || args[0].type == DB_DOUBLE ||
                            args[1].type != DB_INTEGER)) {
         db_instruction_t power;
@@ -678,6 +741,21 @@ bad_boolean:
     }
     if (op == OP_POSITION) return text_position(db, ins, args, out);
     if (op == OP_ILIKE || op == OP_LIKE) return like(db, ins, args, out);
+    if (op == OP_SIMILAR) {
+        int match, escape;
+        db_status_t status;
+        escape = -1;
+        if (ins->index == 3) {
+            if (args[2].u.basic.text.size != 1)
+                return db_fail(db, DB_RANGE, ins->offset, "SIMILAR TO ESCAPE requires one byte");
+            escape = (unsigned char)args[2].u.basic.text.data[0];
+        }
+        status = db_similar(db, &args[0].u.basic.text, &args[1].u.basic.text, escape, ins->offset, &match);
+        if (status != DB_OK) return status;
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = match;
+        return DB_OK;
+    }
     if (op == OP_MOD) return db_apply(db, OP_REM, args, args+1, ins->offset, out);
     if ((op == OP_SIGN || op == OP_ABS) && args[0].type == DB_DOUBLE) {
         if (op == OP_ABS) return db_double_value(db, args[0].u.real < 0 ? -args[0].u.real : args[0].u.real,

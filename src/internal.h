@@ -19,6 +19,9 @@
 #define DB_MAX_COLUMNS 64
 #define DB_MAX_CHECKS 64
 #define DB_UNKNOWN 31
+/* Internal: the (Y, X) argument pair of a binary set function, as two
+ * DOUBLE values. It never reaches result vectors or storage. */
+#define DB_PAIR 30
 #define DB_LAST_DAY 3652058L
 #define DB_PRECISION 38
 #define DB_NUMBER_BUFFER 42
@@ -46,6 +49,9 @@ typedef struct db_value {
         struct db_derived *query;
         db_temporal_t temporal;
         double real;                      /* DOUBLE: always finite. */
+        struct { double y, x; } pair;     /* DB_PAIR */
+        struct db_window_key *order;      /* OP_AGG: an ordered aggregate's sort keys. */
+        struct db_table *relation;        /* Sequence functions: the bound sequence. */
         struct { unsigned char precision, scale, smallint; } cast;
         struct db_window_def *window_def; /* Parsed OVER clause. */
         struct db_window *window;         /* Bound window call (OP_WINDOW). */
@@ -66,6 +72,18 @@ typedef struct db_column {
     int primary;
 } db_column_t;
 
+/* UNIQUE: a DSA Swiss map from the key tuple to the row position. With
+ * NULLS DISTINCT (the default) a key containing NULL is not stored. Map
+ * keys borrow TEXT from the rows they index. */
+#define DB_MAX_UNIQUES 16
+typedef struct db_unique {
+    char *name;
+    size_t count;                  /* Key width; also the hash function's state. */
+    size_t columns[DB_MAX_COLUMNS];
+    int nulls_not_distinct;
+    ds_swiss_map_t map;
+} db_unique_t;
+
 /* A CHECK constraint keeps its SQL source. Statements that write the
  * table parse and compile it against their own row layout. */
 typedef struct db_check {
@@ -80,8 +98,52 @@ typedef struct db_row_slot {
 #define DB_ROW_ID_MAX 4294967295UL
 
 typedef enum db_info_kind {
-    INFO_NONE, INFO_TABLES, INFO_COLUMNS, INFO_CONSTRAINTS, INFO_KEYS, INFO_CHECKS
+    INFO_NONE, INFO_TABLES, INFO_COLUMNS, INFO_CONSTRAINTS, INFO_KEYS, INFO_CHECKS, INFO_VIEWS,
+    INFO_SEQUENCES, INFO_REFERENTIAL
 } db_info_kind_t;
+
+/* A sequence generator (SQL:2023 T176), standalone or behind an identity
+ * column (T174). Numbers are BIGINT values; next values are not undone by
+ * ROLLBACK. Live databases log a reservation ahead of the values handed
+ * out, so a restart skips values rather than reusing them. */
+typedef struct db_sequence {
+    db_value_t start, increment, minimum, maximum, current;
+    db_value_t reserved;           /* Highest value the WAL already covers. */
+    db_value_t last;               /* CURRVAL: the latest NEXTVAL of this session. */
+    db_type_t type;                /* DB_INTEGER (with smallint) or DB_BIGINT */
+    int smallint, cycle, called, has_reserved, has_last;
+} db_sequence_t;
+
+typedef struct db_sequence_def {
+    int has_type, has_start, has_increment, has_min, has_max, no_min, no_max;
+    int has_cycle, cycle, restart, has_restart_value;
+    db_type_t type;
+    int smallint;
+    db_value_t start, increment, minimum, maximum, restart_value;
+} db_sequence_def_t;
+
+/* A stored generated column (T175): its value is computed from the other
+ * columns of the row by every write, from the stored expression source. */
+typedef struct db_generated {
+    size_t column;
+    char *text;
+} db_generated_t;
+
+/* A referential constraint (FOREIGN KEY ... REFERENCES). The child table
+ * owns it; `parent` is resolved by name after a database loads. */
+#define DB_MAX_FOREIGN_KEYS 16
+typedef enum db_ref_action {
+    REF_NO_ACTION, REF_RESTRICT, REF_CASCADE, REF_SET_NULL, REF_SET_DEFAULT
+} db_ref_action_t;
+typedef struct db_foreign_key {
+    char *name;
+    size_t count;
+    size_t columns[DB_MAX_COLUMNS];
+    struct db_table *parent;
+    char *parent_name;             /* Until resolution while loading. */
+    size_t parent_columns[DB_MAX_COLUMNS];
+    int on_delete, on_update, match_full;
+} db_foreign_key_t;
 
 typedef struct db_table {
     db_info_kind_t info;
@@ -100,6 +162,15 @@ typedef struct db_table {
      * grows, and it is rebuilt from the stored keys when a database opens. */
     db_key_t key_high;
     int has_key_high;
+    char *view_text;               /* A view: its query, expanded where it is read. */
+    unsigned long version;         /* Changes when the column layout changes. */
+    ds_vec_t uniques;              /* db_unique_t *, stable addresses for the hasher. */
+    db_sequence_t *sequence;       /* A standalone sequence: no columns or rows. */
+    db_sequence_t *identity;       /* The identity column's generator, if any. */
+    size_t identity_column;
+    int identity_always;           /* GENERATED ALWAYS rather than BY DEFAULT. */
+    ds_vec_t generated;            /* db_generated_t, in column order. */
+    ds_vec_t foreign_keys;         /* db_foreign_key_t *, this table as the child. */
 } db_table_t;
 
 /* One allocation holds the counted TEXT payloads of a retained tuple. */
@@ -129,16 +200,21 @@ typedef enum db_op {
     /* Variable-arity expressions store their operand count in index. */
     OP_ABS, OP_SIGN, OP_MOD, OP_OCTETS, OP_CHARS, OP_TRIM, OP_LTRIM, OP_RTRIM,
     OP_NULLIF, OP_GREATEST, OP_LEAST, OP_COALESCE, OP_CASE, OP_SIMPLE_CASE,
-    OP_ROW_COMPARE, OP_ROW_ANY, OP_ROW_ALL, OP_ROW_BETWEEN, OP_ROW_BETWEEN_SYMMETRIC, OP_ANY_VALUES, OP_ALL_VALUES, OP_IN, OP_BETWEEN, OP_BETWEEN_SYMMETRIC, OP_ILIKE, OP_LIKE, OP_SUBSTRING, OP_POSITION, OP_CAST, OP_ROUND, OP_TRUNC, OP_FLOOR, OP_CEIL,
+    OP_ROW_COMPARE, OP_ROW_ANY, OP_ROW_ALL, OP_ROW_BETWEEN, OP_ROW_BETWEEN_SYMMETRIC, OP_ANY_VALUES, OP_ALL_VALUES, OP_IN, OP_BETWEEN, OP_BETWEEN_SYMMETRIC, OP_ILIKE, OP_LIKE, OP_SIMILAR, OP_SUBSTRING, OP_POSITION, OP_CAST, OP_ROUND, OP_TRUNC, OP_FLOOR, OP_CEIL,
     OP_LEFT, OP_RIGHT, OP_STARTS_WITH, OP_ENDS_WITH, OP_BITS,
-    OP_GCD, OP_LCM, OP_POWER, OP_FACTORIAL, OP_CONCAT, OP_PIPE, OP_CONCAT_WS, OP_UPPER, OP_LOWER, OP_REPEAT, OP_REVERSE, OP_REPLACE, OP_SPLIT_PART, OP_HEX, OP_UNHEX, OP_LPAD, OP_RPAD, OP_OVERLAY, OP_TYPEOF, OP_TRY_CAST,
+    OP_GCD, OP_LCM, OP_POWER, OP_FACTORIAL, OP_CONCAT, OP_PIPE, OP_CONCAT_WS, OP_UPPER, OP_LOWER, OP_REPEAT, OP_REVERSE, OP_REPLACE, OP_SPLIT_PART, OP_HEX, OP_UNHEX, OP_INITCAP, OP_TRANSLATE, OP_LPAD, OP_RPAD, OP_OVERLAY, OP_TYPEOF, OP_TRY_CAST,
+    OP_ASCII, OP_CHR, OP_WIDTH_BUCKET,
     OP_BITAND, OP_BITOR, OP_BITXOR, OP_BITNOT, OP_BIT_COUNT,
     /* DOUBLE PRECISION functions, contiguous from OP_SQRT to OP_PI. */
     OP_SQRT, OP_CBRT, OP_EXP, OP_LN, OP_LOG10, OP_LOG, OP_SIN, OP_COS, OP_TAN, OP_COT,
     OP_ASIN, OP_ACOS, OP_ATAN, OP_ATAN2, OP_DEGREES, OP_RADIANS, OP_PI,
     OP_YEAR, OP_MONTH, OP_DAY, OP_QUARTER, OP_DOY, OP_ISODOW, OP_WEEK, OP_ISOYEAR,
     OP_HOUR, OP_MINUTE, OP_SECOND, OP_MICROSECOND,
-    OP_MAKE_DATE, OP_MAKE_TIME, OP_MAKE_TIMESTAMP, OP_DATE_TRUNC, OP_TIMESTAMPADD, OP_TIMESTAMPDIFF, OP_LAST_DAY, OP_DAYS_IN_MONTH, OP_LEAP_YEAR, OP_SUBQUERY
+    OP_MAKE_DATE, OP_MAKE_TIME, OP_MAKE_TIMESTAMP, OP_DATE_TRUNC, OP_TIMESTAMPADD, OP_TIMESTAMPDIFF, OP_LAST_DAY, OP_DAYS_IN_MONTH, OP_LEAP_YEAR,
+    OP_PAIR,                       /* Binary set function arguments (Y, X). */
+    OP_NEXTVAL, OP_CURRVAL, OP_SETVAL,
+    OP_SUBQUERY,
+    OP_GROUPING                    /* Constant bit mask, fixed after grouping is bound. */
 } db_op_t;
 
 typedef enum db_time_unit {
@@ -148,9 +224,17 @@ typedef enum db_time_unit {
 
 typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_EVERY, AGG_BOOL_OR, AGG_AVG,
     AGG_BIT_AND, AGG_BIT_OR, AGG_BIT_XOR, AGG_COUNT_IF,
-    AGG_VAR_POP, AGG_VAR_SAMP, AGG_STDDEV_POP, AGG_STDDEV_SAMP } db_aggregate_kind_t;
+    AGG_VAR_POP, AGG_VAR_SAMP, AGG_STDDEV_POP, AGG_STDDEV_SAMP,
+    /* Binary set functions (SQL:2023 T621) over a DB_PAIR argument. */
+    AGG_COVAR_POP, AGG_COVAR_SAMP, AGG_CORR, AGG_REGR_SLOPE, AGG_REGR_INTERCEPT, AGG_REGR_COUNT,
+    AGG_REGR_R2, AGG_REGR_AVGX, AGG_REGR_AVGY, AGG_REGR_SXX, AGG_REGR_SYY, AGG_REGR_SXY,
+    /* Ordered aggregates buffer and sort each group's inputs (T612, T625). */
+    AGG_LISTAGG, AGG_PERCENTILE_CONT, AGG_PERCENTILE_DISC, AGG_MODE
+} db_aggregate_kind_t;
+#define DB_PAIR_AGGREGATE(kind) ((kind) >= AGG_COVAR_POP && (kind) <= AGG_REGR_SXY)
+#define DB_ORDERED_AGGREGATE(kind) ((kind) >= AGG_LISTAGG)
 /* AVG and the statistical aggregates keep a db_average_t beside their slot. */
-#define DB_AVERAGE_STATE(kind) ((kind) == AGG_AVG || (kind) >= AGG_VAR_POP)
+#define DB_AVERAGE_STATE(kind) ((kind) == AGG_AVG || ((kind) >= AGG_VAR_POP && (kind) <= AGG_REGR_SXY))
 typedef enum db_join_kind { JOIN_NONE, JOIN_INNER, JOIN_LEFT, JOIN_CROSS, JOIN_RIGHT, JOIN_FULL, JOIN_SEMI, JOIN_ANTI } db_join_kind_t;
 
 typedef struct db_expr {
@@ -264,10 +348,15 @@ typedef enum db_group_input {
     DB_GROUP_UNORDERED, DB_GROUP_SINGLE_ROW, DB_GROUP_LEFT_RUN
 } db_group_input_t;
 
+/* A grouping set leaves some grouping expressions out. Such a key still
+ * matches select-list expressions, but every row stores NULL for it. */
 typedef struct db_group_key {
     db_expr_t *expr;
     db_program_t *program;
+    int nulled;
 } db_group_key_t;
+#define DB_MAX_GROUPING_SETS 64
+#define DB_MAX_GROUPING_ELEMENTS 31
 
 /* A 38-digit integer and a scale-38 fraction can share one group.
  * Ten further digits cover the engine's maximum non-NULL input count. */
@@ -276,7 +365,8 @@ typedef struct db_average {
     int length, negative, scale;
     unsigned long count;
     int approximate;               /* DOUBLE input: sum in real. */
-    double real, mean, m2;         /* Welford state for VAR and STDDEV. */
+    double real, mean, m2;         /* Welford state for VAR and STDDEV (of Y). */
+    double mean_x, m2_x, c_xy;     /* Binary set functions: X moments, co-moment. */
 } db_average_t;
 
 typedef struct db_aggregate {
@@ -287,7 +377,20 @@ typedef struct db_aggregate {
     struct db_distinct_run *distinct_run;
     db_program_t *argument;        /* NULL for COUNT(*). */
     db_program_t *filter;
+    struct db_ordered *ordered;    /* LISTAGG and the ordered-set functions. */
 } db_aggregate_t;
+
+/* An ordered aggregate sorts (keys..., ordinal, value, extra) per group.
+ * The extra input is the LISTAGG separator or the percentile fraction. */
+typedef struct db_ordered {
+    size_t count;
+    db_program_t **keys;
+    unsigned char *descending, *nulls_first;
+    db_program_t *extra;
+    size_t extra_offset;           /* Its count + 1 cells in sorted group records. */
+    int distinct;
+    struct db_ordered_run *run;
+} db_ordered_t;
 
 typedef struct db_order {
     db_expr_t *expr;
@@ -332,6 +435,7 @@ typedef struct db_derived {
     int exists;
     int recursive, union_all;      /* WITH RECURSIVE: iterate the union arms. */
     size_t correlated;             /* Outer values after the compared operand. */
+    struct db_derived *clone_of;   /* Grouping-set arm: parameters mirror this arm's. */
     struct db_derived *next, *outer;
     int ready;
     db_stmt_t *query;
@@ -365,10 +469,17 @@ typedef struct db_join {
     int natural;
     db_using_column_t *using_columns;
     db_join_stats_t stats;
+    unsigned long table_version;
     size_t position;
     unsigned char *right_matches;   /* One bit per physical right row slot. */
     size_t unmatched_position;
     int matched, extended, scan_only, nulls_match;
+    /* LATERAL: the derived table reads earlier FROM items. Its outer
+     * references are evaluated on each new joined prefix, re-running the
+     * query when they change. */
+    db_expr_t *lateral_refs;
+    db_program_t **lateral;
+    int lateral_stale;
 } db_join_t;
 
 typedef struct db_star_edit {
@@ -412,6 +523,51 @@ typedef struct db_check_def {
     size_t offset;
 } db_check_def_t;
 
+typedef struct db_generated_def {
+    size_t column;
+    char *text;
+    db_expr_t *expr;
+    size_t offset;
+} db_generated_def_t;
+
+typedef struct db_generated_program {
+    size_t column;
+    db_program_t *program;
+} db_generated_program_t;
+
+typedef struct db_foreign_key_def {
+    char *name;
+    size_t count, parent_count, offset;
+    size_t index[DB_MAX_COLUMNS];  /* Child columns, resolved when planned. */
+    char *columns[DB_MAX_COLUMNS];
+    char *parent;
+    char *parent_columns[DB_MAX_COLUMNS];
+    int on_delete, on_update, match_full;
+} db_foreign_key_def_t;
+
+typedef struct db_unique_def {
+    char *name;
+    char *columns[DB_MAX_COLUMNS];
+    size_t index[DB_MAX_COLUMNS];
+    size_t count, offset;
+    int nulls_not_distinct;
+} db_unique_def_t;
+
+/* MERGE runs one query, `source LEFT JOIN target ON condition`, whose
+ * first column is the target ROW_ID (NULL when unmatched) and whose other
+ * columns hold every WHEN condition and SET/VALUES expression. */
+typedef enum db_merge_action { MERGE_UPDATE, MERGE_DELETE, MERGE_INSERT, MERGE_NOTHING } db_merge_action_t;
+#define DB_MAX_MERGE_CLAUSES 16
+typedef struct db_merge_clause {
+    int matched;
+    db_merge_action_t action;
+    size_t condition;              /* Query column of AND condition, or DB_NONE. */
+    size_t first, count;           /* Query columns of the SET or VALUES expressions. */
+    char *names[DB_MAX_COLUMNS];   /* Target columns as written; none: all columns. */
+    size_t targets[DB_MAX_COLUMNS];
+    size_t named, offset;
+} db_merge_clause_t;
+
 typedef struct db_check_program {
     const char *name;
     db_program_t *program;
@@ -432,7 +588,9 @@ typedef struct db_target {
 } db_target_t;
 
 typedef enum db_kind {
-    ST_CREATE, ST_INSERT, ST_SELECT, ST_UPDATE, ST_DELETE, ST_TRUNCATE, ST_DROP, ST_RENAME_TABLE, ST_RENAME_COLUMN, ST_BEGIN, ST_COMMIT, ST_ROLLBACK,
+    ST_CREATE, ST_INSERT, ST_SELECT, ST_UPDATE, ST_DELETE, ST_TRUNCATE, ST_DROP, ST_RENAME_TABLE, ST_RENAME_COLUMN,
+    ST_ADD_COLUMN, ST_DROP_COLUMN, ST_ALTER_COLUMN, ST_MERGE, ST_ALTER_SEQUENCE, ST_ADD_CONSTRAINT,
+    ST_DROP_CONSTRAINT, ST_BEGIN, ST_COMMIT, ST_ROLLBACK,
     ST_SAVEPOINT, ST_ROLLBACK_TO, ST_RELEASE, ST_CHECKPOINT, ST_VACUUM
 } db_kind_t;
 
@@ -446,17 +604,34 @@ typedef struct db_table_contents {
     ds_rh_map_t index;
     size_t holes;
     unsigned long last_id;
+    ds_swiss_map_t *unique_maps;    /* TRUNCATE: the UNIQUE maps of these rows. */
 } db_table_contents_t;
+
+/* ADD/DROP COLUMN rebuild every row; the change keeps the other version of
+ * the columns and rows until commit or undo. ALTER COLUMN keeps the old
+ * column attributes. Cells shared by both versions belong to the version
+ * in the table. */
+typedef struct db_column_change {
+    ds_vec_t columns;
+    ds_vec_t rows;
+    size_t primary, index;
+    db_column_t column;
+    db_value_t fill;               /* ADD with a clock default: the value existing rows got. */
+    int rebuilt, action;
+} db_column_change_t;
 
 typedef struct db_change {
     db_kind_t kind;
+    db_column_change_t *shape;
     db_table_t *table;
     size_t first, count;
     const char *name;                /* Table name when this change was made. */
     char *old_name, *new_name;       /* The journal owns the displaced name. */
     db_table_contents_t *retired;    /* Previous storage for TRUNCATE undo. */
     int restart_identity, full_table_image;
+    int constraint;                  /* ADD/DROP CONSTRAINT: DB_CONSTRAINT_CHECK, ... */
     ds_vec_t items;                 /* db_edit_t for UPDATE/DELETE, row pointers for live INSERT */
+    db_sequence_t *saved;           /* ALTER SEQUENCE and identity changes: the prior state. */
 } db_change_t;
 
 typedef struct db_savepoint {
@@ -469,6 +644,7 @@ struct db {
     db_config_t config;
     ds_context_t context;
     ds_rh_map_t catalog;
+    unsigned long layout_epoch;     /* Source of table layout versions. */
     ds_vec_t journal;               /* Undo in reverse, encode forward at commit. */
     ds_vec_t savepoints;
     struct db_live *live;
@@ -476,6 +652,7 @@ struct db {
     int transaction;
     int uncertain;
     size_t used;
+    size_t foreign_keys;            /* Constraints held by tables, live or dropped. */
     size_t peak;
     size_t statements;
     size_t readers;
@@ -584,6 +761,8 @@ struct db_stmt {
     const db_value_t *aggregate_values;
     size_t aggregate_state_bytes;
     int has_average;
+    int has_ordered;               /* Groups are folded one at a time. */
+    size_t ordered_width;          /* Extra cells per sorted group record. */
     db_expr_t *where;
     db_program_t *predicate;
     db_expr_t *lookup, *lower_id, *upper_id;
@@ -618,6 +797,7 @@ struct db_stmt {
     size_t *point_columns; /* output slots for a single exact primary-key probe */
     int group_all, empty_group, order_all;
     int star, if_not_exists, no_data, default_values, skip_conflict;
+    int or_replace;                /* CREATE OR REPLACE VIEW */
     char *conflict_column;
     db_upsert_set_t *upsert;
     db_expr_t *upsert_where;
@@ -625,12 +805,32 @@ struct db_stmt {
     int binding_upsert;
     int binding_row;               /* RETURNING and CHECK read the written row. */
     ds_vec_t check_defs;           /* CREATE TABLE: db_check_def_t */
+    ds_vec_t generated_defs;       /* CREATE TABLE: db_generated_def_t */
+    ds_vec_t generated;            /* Writes: db_generated_program_t of the target */
+    ds_vec_t unique_defs;          /* CREATE TABLE: db_unique_def_t */
+    ds_vec_t foreign_key_defs;     /* CREATE TABLE: db_foreign_key_def_t */
+    ds_vec_t merge_clauses;        /* MERGE: db_merge_clause_t; the query is insert_source */
     ds_vec_t checks;               /* Writes: db_check_program_t of the target */
     /* RETURNING evaluates the projections over each written row before the
      * change is published, and serves the owned copies as the result. */
     int returning;
     ds_vec_t returned;             /* db_value_t *, result_width cells each */
     int auto_key;                  /* INSERT omits the INTEGER primary key. */
+    int identity_fill;             /* INSERT generates the identity column. */
+    char *view_text;               /* CREATE VIEW: the stored query source. */
+    int drop_view;                 /* DROP VIEW rather than DROP TABLE. */
+    int drop_sequence;             /* DROP SEQUENCE */
+    db_sequence_def_t *sequence_def; /* CREATE/ALTER SEQUENCE, or the identity column's options. */
+    int identity_always, overriding; /* CREATE TABLE identity; INSERT OVERRIDING SYSTEM (1) / USER (2) VALUE */
+    size_t identity_column;        /* CREATE TABLE: identity column, or DB_NONE. */
+    char *identity_target;         /* ALTER TABLE ... ALTER COLUMN c RESTART: the column. */
+    ds_vec_t sequences;            /* db_table_t * of sequences the statement's expressions use. */
+    int alter_action;              /* ALTER COLUMN: SET/DROP DEFAULT, SET/DROP NOT NULL. */
+    int if_column;                 /* ADD COLUMN IF NOT EXISTS, DROP COLUMN IF EXISTS. */
+    char *constraint_name;         /* ALTER TABLE ... DROP CONSTRAINT */
+    unsigned long table_version;   /* Layout of the bound table at compile time. */
+    size_t nulled_keys;            /* Grouping keys this grouping set leaves out. */
+    db_value_t *null_keys;         /* All keys left out: one global group of NULL keys. */
     int correlated_scope;          /* Expression subquery: may read outer rows. */
     ds_vec_t outer_refs;           /* db_outer_ref_t, slots of OP_OUTER */
     /* Correlated equality on a left-table column: slots with a non-NULL
@@ -672,6 +872,7 @@ double db_to_double(const db_value_t *value);
 size_t db_format_double(double value, char *out);
 db_status_t db_double_value(db_t *db, double value, size_t offset, db_value_t *out);
 db_status_t db_parse_double(db_t *db, const char *text, size_t size, size_t offset, db_value_t *out);
+db_status_t db_covariance_add(db_t *db, db_average_t *avg, const db_value_t *value);
 db_status_t db_variance_add(db_t *db, db_average_t *avg, const db_value_t *value);
 void db_aggregate_result(db_aggregate_kind_t kind, const db_average_t *avg, db_value_t *out);
 db_status_t db_math_function(db_t *db, const db_instruction_t *ins, const db_value_t *args,
@@ -724,6 +925,62 @@ db_status_t db_sort_next_record(db_stmt_t *s, const db_value_t **row);
 db_status_t db_distinct_add(db_stmt_t *s, db_aggregate_t *agg, const db_value_t *value);
 db_status_t db_distinct_finish(db_stmt_t *s, db_value_t *state);
 void db_distinct_close(db_stmt_t *s, db_aggregate_t *agg);
+db_status_t db_lateral_source(db_stmt_t *s, db_join_t *join);
+db_status_t db_similar(db_t *db, const db_text_t *text, const db_text_t *pattern, int escape,
+                       size_t offset, int *match);
+db_status_t db_code_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
+db_status_t db_generate(db_stmt_t *s, db_value_t *row);
+/* ALTER TABLE ... ADD/DROP CONSTRAINT (src/constraint.c) */
+enum { DB_CONSTRAINT_CHECK, DB_CONSTRAINT_UNIQUE, DB_CONSTRAINT_FOREIGN };
+db_status_t db_add_constraint(db_stmt_t *s, db_change_t *change);
+db_status_t db_drop_constraint(db_stmt_t *s, db_change_t *change);
+int db_has_constraint(const db_table_t *t, const char *name);
+void db_undo_constraint(db_t *db, db_change_t *change);
+void db_finish_constraint(db_t *db, db_change_t *change, int commit);
+db_status_t db_replay_constraint(db_t *db, db_table_t *t, int kind, const char *name, const char *text,
+                                 const char *parent, const size_t *columns, const size_t *parent_columns,
+                                 size_t count, int flags);
+db_status_t db_replay_drop_constraint(db_t *db, db_table_t *t, const char *name);
+db_status_t db_unique_fill(db_t *db, db_table_t *t, db_unique_t *u);
+void db_unique_free(db_t *db, db_unique_t *u);
+void db_foreign_key_free(db_t *db, db_foreign_key_t *fk);
+int db_unique_referenced(db_t *db, const db_table_t *t, const db_unique_t *u);
+/* Foreign keys (src/reference.c) */
+int db_references_involved(db_t *db, const db_table_t *t);
+db_status_t db_enforce_references(db_t *db, size_t mark);
+int db_referenced_by_other(db_t *db, const db_table_t *t);
+int db_column_referenced(db_t *db, const db_table_t *t, size_t column);
+void db_foreign_key_shift(db_t *db, const db_table_t *t, size_t column, int delta);
+void db_foreign_keys_destroy(db_t *db, db_table_t *t);
+db_status_t db_attach_foreign_keys(db_stmt_t *s, db_table_t *t);
+db_status_t db_foreign_key_load(db_t *db, db_table_t *t, const char *name, const char *parent,
+                                const size_t *columns, const size_t *parent_columns, size_t count,
+                                int on_delete, int on_update, int match_full);
+db_status_t db_resolve_references(db_t *db);
+db_status_t db_check_references(db_t *db, db_table_t *t);
+const char *db_foreign_key_target(const db_foreign_key_t *fk);
+db_status_t db_rules_statement(db_t *db, db_table_t *t, db_stmt_t **out);
+db_status_t db_validate_foreign_key(db_t *db, db_table_t *t, const db_foreign_key_t *fk);
+size_t db_foreign_key_position(const db_foreign_key_t *fk, size_t j);
+int db_is_generated(const db_table_t *t, size_t column);
+int db_generated_mentions(db_stmt_t *s, const db_table_t *t, const char *column);
+/* Sequences (src/sequence.c) */
+db_status_t db_sequence_define(db_t *db, db_sequence_t *seq, const db_sequence_def_t *def,
+                               const db_sequence_t *base);
+db_status_t db_sequence_next(db_t *db, db_table_t *owner, db_sequence_t *seq, db_value_t *out);
+db_status_t db_sequence_set(db_t *db, db_table_t *owner, db_sequence_t *seq, const db_value_t *value,
+                            int called, db_value_t *out);
+db_status_t db_sequence_value(db_t *db, const db_sequence_t *seq, const db_value_t *number, db_value_t *out);
+db_status_t db_sequence_bigint(db_t *db, const db_value_t *value, db_value_t *out);
+db_status_t db_create_sequence(db_t *db, const char *name, const db_sequence_def_t *def, db_table_t **out);
+db_sequence_t *db_sequence_copy(db_t *db, const db_sequence_t *seq);
+int db_sequence_valid(db_t *db, const db_sequence_t *seq);
+db_status_t db_live_sequence(db_t *db, db_table_t *owner, const db_sequence_t *seq);
+db_status_t db_ordered_inputs(db_stmt_t *s, db_aggregate_t *agg, const db_value_t *row, db_value_t *cells);
+db_status_t db_ordered_add(db_stmt_t *s, db_aggregate_t *agg, const db_value_t *value,
+                           const db_value_t *inputs);
+db_status_t db_ordered_finish(db_stmt_t *s, db_value_t *state);
+void db_ordered_close(db_stmt_t *s, db_aggregate_t *agg);
 void db_store_vector_value(db_vector_t *vector, size_t pos, const db_value_t *value);
 db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, db_value_t value);
 db_status_t db_visible_start(db_stmt_t *s);
@@ -846,6 +1103,25 @@ db_status_t db_make_table(db_t *db, const char *name, const db_column_t *columns
 db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_table_t **out);
 db_status_t db_info_refresh(db_t *db, db_table_t *view);
 int db_schema_edit(db_kind_t kind);
+int db_column_edit(db_kind_t kind);
+db_status_t db_unique_add(db_t *db, db_table_t *t, const char *name, const size_t *columns,
+                          size_t count, int nulls_not_distinct);
+void db_unique_destroy(db_t *db, db_table_t *t);
+db_status_t db_unique_check(db_t *db, db_table_t *t, ds_vec_t *pending, int skip);
+db_status_t db_unique_reserve(db_t *db, db_table_t *t, size_t extra);
+void db_unique_publish(db_table_t *t, const db_value_t *row, size_t position);
+db_status_t db_unique_insert(db_t *db, db_table_t *t, const db_value_t *row, size_t position);
+void db_unique_remove(db_table_t *t, const db_value_t *row);
+void db_unique_repoint(db_table_t *t, const db_value_t *row, size_t position);
+db_status_t db_unique_swap_empty(db_t *db, db_table_t *t, ds_swiss_map_t **old);
+void db_unique_restore(db_t *db, db_table_t *t, ds_swiss_map_t *old, int keep_current);
+int db_unique_uses(const db_table_t *t, size_t column);
+void db_unique_shift(db_table_t *t, size_t column, int delta);
+db_status_t db_tuple_map_db(db_t *db, ds_swiss_map_t *map, size_t *width, size_t payload);
+db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *table, const char *column,
+                             const db_column_t *definition, int action, const db_value_t *clock_fill);
+void db_undo_columns(db_t *db, db_change_t *change);
+void db_finish_columns(db_t *db, db_change_t *change, int commit);
 db_status_t db_edit_schema(db_t *db, db_change_t *change, const char *name,
                            const char *column, const char *replacement);
 db_status_t db_truncate_table(db_t *db, db_change_t *change);

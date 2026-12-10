@@ -127,6 +127,14 @@ void db_table_destroy(db_t *db, db_table_t *table)
     }
     db_disk_drop(db, table);
     db_destroy_checks(db, &table->checks);
+    db_unique_destroy(db, table);
+    db_free(db, table->view_text);
+    db_free(db, table->sequence);
+    db_free(db, table->identity);
+    for (i = 0; i < ds_vec_size(&table->generated); i++)
+        db_free(db, ((db_generated_t *)ds_vec_at(&table->generated, i))->text);
+    ds_vec_destroy(&table->generated);
+    db_foreign_keys_destroy(db, table);
     ds_rh_map_destroy(&table->index);
     ds_vec_destroy(&table->rows);
     ds_vec_destroy(&table->columns);
@@ -143,6 +151,22 @@ db_status_t db_close(db_t *db)
     if (db == NULL) return DB_ERROR;
     if (db->statements != 0) return db_fail(db, DB_BUSY, 0, "finalize statements before closing");
     db_undo_to(db, 0);
+    /* A clean close logs exact sequence states, so reopening does not skip
+     * the unused part of a reservation. Failure only leaves that gap. */
+    if (db->live && !db->uncertain && !db->read_store) {
+        db_sequence_t exact, *seq;
+        db_table_t *t;
+        cursor = 0;
+        while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+            t = *(db_table_t **)value;
+            seq = t->sequence ? t->sequence : t->identity;
+            if (!seq || !seq->has_reserved || !db_compare_values(&seq->reserved, &seq->current)) continue;
+            exact = *seq;
+            exact.has_reserved = 0;
+            if (db_live_sequence(db, t, &exact) != DB_OK) break;
+        }
+        db_clear_error(db);
+    }
     cursor = 0;
     while (ds_rh_map_next(&db->catalog, &cursor, &key, &value))
         db_table_destroy(db, *(db_table_t **)value);
@@ -227,6 +251,12 @@ db_status_t db_statement_new(db_t *db, db_stmt_t **out)
     ds_vec_init(&stmt->windows, sizeof(db_window_t *), &db->context);
     ds_vec_init(&stmt->window_sorts, sizeof(db_window_sort_t *), &db->context);
     ds_vec_init(&stmt->check_defs, sizeof(db_check_def_t), &db->context);
+    ds_vec_init(&stmt->unique_defs, sizeof(db_unique_def_t), &db->context);
+    ds_vec_init(&stmt->merge_clauses, sizeof(db_merge_clause_t), &db->context);
+    ds_vec_init(&stmt->sequences, sizeof(db_table_t *), &db->context);
+    ds_vec_init(&stmt->generated_defs, sizeof(db_generated_def_t), &db->context);
+    ds_vec_init(&stmt->foreign_key_defs, sizeof(db_foreign_key_def_t), &db->context);
+    ds_vec_init(&stmt->generated, sizeof(db_generated_program_t), &db->context);
     ds_vec_init(&stmt->checks, sizeof(db_check_program_t), &db->context);
     ds_vec_init(&stmt->returned, sizeof(db_value_t *), &db->context);
     ds_vec_init(&stmt->outer_refs, sizeof(db_outer_ref_t), &db->context);
@@ -329,8 +359,13 @@ static db_status_t bind_value(db_stmt_t *stmt, size_t index, const db_value_t *v
     }
     for (d = stmt->sources; d && index > d->preceding; d = d->next) {
         if (index - d->preceding <= d->parameters) {
+            db_derived_t *clone;
+            db_status_t status;
             stmt->binding_types_valid = 0;
-            return bind_value(d->query, index - d->preceding, value);
+            status = bind_value(d->query, index - d->preceding, value);
+            for (clone = d->next; status == DB_OK && clone; clone = clone->next)
+                if (clone->clone_of == d) status = bind_value(clone->query, index - d->preceding, value);
+            return status;
         }
         index -= d->parameters;
     }
@@ -639,6 +674,20 @@ void db_finalize(db_stmt_t *stmt)
     ds_vec_destroy(&stmt->window_sorts);
     ds_vec_destroy(&stmt->window_rows);
     ds_vec_destroy(&stmt->check_defs);
+    ds_vec_destroy(&stmt->unique_defs);
+    ds_vec_destroy(&stmt->merge_clauses);
+    ds_vec_destroy(&stmt->generated_defs);
+    ds_vec_destroy(&stmt->foreign_key_defs);
+    ds_vec_destroy(&stmt->generated);
+    {
+        size_t i;
+        db_table_t *t;
+        for (i = 0; i < ds_vec_size(&stmt->sequences); i++) {
+            t = *(db_table_t **)ds_vec_at(&stmt->sequences, i);
+            if (!--t->plan_refs && t->detached) db_table_destroy(db, t);
+        }
+        ds_vec_destroy(&stmt->sequences);
+    }
     ds_vec_destroy(&stmt->checks);
     ds_vec_destroy(&stmt->returned);
     for (i = 0; i < ds_vec_size(&stmt->outer_refs); i++)
@@ -694,6 +743,9 @@ db_status_t db_make_table(db_t *db, const char *name, const db_column_t *columns
     ds_vec_init(&table->columns, sizeof(db_column_t), &db->context);
     ds_vec_init(&table->rows, sizeof(db_row_slot_t), &db->context);
     ds_vec_init(&table->checks, sizeof(db_check_t), &db->context);
+    ds_vec_init(&table->uniques, sizeof(db_unique_t *), &db->context);
+    ds_vec_init(&table->generated, sizeof(db_generated_t), &db->context);
+    ds_vec_init(&table->foreign_keys, sizeof(db_foreign_key_t *), &db->context);
     db_key_config(db,&config);
     if (ds_rh_map_init(&table->index, &config, 0) != DS_OK) goto failed;
     table->name = db_copy(db, name, strlen(name));
@@ -767,6 +819,22 @@ db_status_t db_vector_cell(db_t *db, const db_vector_t *v, size_t i, db_value_t 
         return db_parse_double(db, v->texts[i].data, v->texts[i].size, 0, out);
     else out->u.basic.integer = v->integers[i];
     return DB_OK;
+}
+
+/* Grow a table's row vector geometrically, so that single-row INSERTs do
+ * not copy the whole vector each time. Near the memory budget, settle for
+ * the exact size. */
+static int reserve_rows(db_t *db, db_table_t *t, size_t needed)
+{
+    size_t capacity;
+    capacity = ds_vec_capacity(&t->rows);
+    if (needed <= capacity) return 1;
+    capacity = capacity < DB_NONE / 3 ? capacity + capacity / 2 : needed;
+    if (capacity < needed) capacity = needed;
+    if (capacity < 8) capacity = 8;
+    if (ds_vec_reserve(&t->rows, capacity) == DS_OK) return 1;
+    if (capacity == needed || db->allocation_error != DB_LIMIT) return 0;
+    return ds_vec_reserve(&t->rows, needed) == DS_OK;
 }
 
 static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *record,
@@ -873,10 +941,21 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             }
         }
         if (batch) source_row++;
+        if (stmt->identity_fill) {
+            column = (db_column_t *)ds_vec_at(&table->columns, table->identity_column);
+            db_value_release(db, &row[table->identity_column]);
+            status = db_sequence_next(db, table, table->identity, &value);
+            if (status == DB_OK) status = db_copy_cell(db, column, &value, &row[table->identity_column]);
+            if (status != DB_OK) goto done;
+        }
         if (stmt->auto_key) {
             status = db_next_key(db, table, &next_key, &value);
             if (status != DB_OK) goto done;
             row[table->primary] = value;
+        }
+        if (ds_vec_size(&stmt->generated)) {
+            status = db_generate(stmt, row);
+            if (status != DB_OK) goto done;
         }
         /* CHECK sees the proposed row before conflict handling. */
         if (ds_vec_size(&stmt->checks)) {
@@ -898,6 +977,10 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
         }
     }
     if (stmt->upsert) { status = db_upsert(stmt, &pending); goto done; }
+    if (ds_vec_size(&table->uniques)) {
+        status = db_unique_check(db, table, &pending, stmt->skip_conflict);
+        if (status != DB_OK) goto done;
+    }
     count = ds_vec_size(&pending);
     if (!count) goto done;
     if (infer_scale) for (j = 0; j < width; j++) {
@@ -923,10 +1006,12 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
         if (status != DB_OK) goto done;
     }
     position = ds_vec_size(&table->rows);
-    if (ds_vec_reserve(&table->rows, position + count) != DS_OK ||
+    if (!reserve_rows(db, table, position + count) ||
         (table->primary != DB_NONE && ds_rh_map_reserve(&table->index, ds_rh_map_size(&table->index) + count) != DS_OK)) {
         status = db_alloc_error(db); goto done;
     }
+    status = db_unique_reserve(db, table, count);
+    if (status != DB_OK) goto done;
     /* No allocations after reservation. Roll back unexpected index errors. */
     if (table->primary != DB_NONE) {
         for (i = 0; i < count; i++) {
@@ -949,6 +1034,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
         slot = db_slot(table, position + i);
         slot->row = *(db_value_t **)ds_vec_at(&pending, i);
         slot->id = ++table->last_id;
+        db_unique_publish(table, slot->row, position + i);
     }
     stmt->changes = count;
     if (stmt->kind == ST_CREATE || db->transaction || db->live != NULL) {
@@ -981,6 +1067,12 @@ static db_status_t journal_create(db_stmt_t *s, db_change_t *change, int journal
     db_check_def_t *def;
     db_status_t status;
     width = ds_vec_size(&s->columns);
+    if (s->sequence_def && !width) {
+        /* CREATE SEQUENCE: a catalog entry with no columns or rows. */
+        status = db_create_sequence(s->db, s->table_name, s->sequence_def, &change->table);
+        if (status == DB_OK) change->name = change->table->name;
+        return status;
+    }
     check_count = ds_vec_size(&s->check_defs);
     for (i = 0; i < check_count; i++) {
         def = (db_check_def_t *)ds_vec_at(&s->check_defs, i);
@@ -999,6 +1091,47 @@ static db_status_t journal_create(db_stmt_t *s, db_change_t *change, int journal
     else
         status = db_create_table(s->db, s->table_name, (const db_column_t *)ds_vec_data(&s->columns),
                                  width, checks, check_count, &change->table);
+    for (i = 0; status == DB_OK && i < ds_vec_size(&s->unique_defs); i++) {
+        db_unique_def_t *u;
+        u = (db_unique_def_t *)ds_vec_at(&s->unique_defs, i);
+        status = db_unique_add(s->db, change->table, u->name, u->index, u->count, u->nulls_not_distinct);
+        if (status != DB_OK && !s->insert_source) {
+            ds_rh_map_remove(&s->db->catalog, &change->table->name, NULL);
+            db_table_destroy(s->db, change->table);
+        } else if (status != DB_OK) db_table_destroy(s->db, change->table);
+    }
+    for (i = 0; status == DB_OK && i < ds_vec_size(&s->generated_defs); i++) {
+        db_generated_def_t *gen;
+        db_generated_t stored;
+        gen = (db_generated_def_t *)ds_vec_at(&s->generated_defs, i);
+        stored.column = gen->column;
+        stored.text = db_copy(s->db, gen->text, strlen(gen->text));
+        if (!stored.text || ds_vec_push(&change->table->generated, &stored) != DS_OK) {
+            db_free(s->db, stored.text);
+            status = db_alloc_error(s->db);
+            ds_rh_map_remove(&s->db->catalog, &change->table->name, NULL);
+            db_table_destroy(s->db, change->table);
+        }
+    }
+    if (status == DB_OK && ds_vec_size(&s->foreign_key_defs)) {
+        status = db_attach_foreign_keys(s, change->table);
+        if (status != DB_OK) {
+            ds_rh_map_remove(&s->db->catalog, &change->table->name, NULL);
+            db_table_destroy(s->db, change->table);
+        }
+    }
+    if (status == DB_OK && s->sequence_def && s->identity_column != DB_NONE) {
+        db_table_t *t;
+        t = change->table;
+        t->identity = (db_sequence_t *)db_calloc(s->db, 1, sizeof(*t->identity));
+        status = t->identity ? db_sequence_define(s->db, t->identity, s->sequence_def, NULL) : db_alloc_error(s->db);
+        t->identity_column = s->identity_column;
+        t->identity_always = s->identity_always;
+        if (status != DB_OK) {
+            ds_rh_map_remove(&s->db->catalog, &t->name, NULL);
+            db_table_destroy(s->db, t);
+        }
+    }
     if (status != DB_OK) {
         if (journaled) ds_vec_destroy(&change->items);
         return status;
@@ -1034,11 +1167,18 @@ static db_status_t check_execution(db_stmt_t *stmt)
     }
     if (stmt->table && stmt->table->detached)
         return db_fail(stmt->db, DB_STATE, 0, "table is no longer in the catalog; prepare again");
+    for (i = 0; i < ds_vec_size(&stmt->sequences); i++)
+        if ((*(db_table_t **)ds_vec_at(&stmt->sequences, i))->detached)
+            return db_fail(stmt->db, DB_STATE, 0, "sequence is no longer in the catalog; prepare again");
+    if (stmt->table && stmt->table->version != stmt->table_version)
+        return db_fail(stmt->db, DB_STATE, 0, "table columns changed; prepare again");
     for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
         db_join_t *join;
         join = (db_join_t *)ds_vec_at(&stmt->joins, i);
         if (join->table->detached)
             return db_fail(stmt->db, DB_STATE, 0, "table is no longer in the catalog; prepare again");
+        if (join->table->version != join->table_version)
+            return db_fail(stmt->db, DB_STATE, 0, "table columns changed; prepare again");
     }
     if (stmt->kind != ST_SELECT && stmt->db->readers != 0)
         return db_fail(stmt->db, DB_BUSY, 0, "active read cursors block writes; reset or finalize them");
@@ -1177,7 +1317,9 @@ db_status_t db_query_schema(db_stmt_t *s, char *alias, char **names, size_t coun
         /* A private column can keep different decimal scales per row.
          * Zero precision tells a later CREATE AS to infer a common scale. */
         if (result_column(s, i, &columns[i])) columns[i].precision = 0;
-        if ((int)columns[i].type == DB_UNKNOWN)
+        /* A type that depends on outer references is settled when the
+         * enclosing statement types them (db_correlate_types). */
+        if ((int)columns[i].type == DB_UNKNOWN && !(s->correlated_scope && ds_vec_size(&s->outer_refs)))
             return db_fail(s->db, DB_TYPE, 0, "use CAST to specify the derived column type");
     }
     return db_make_table(s->db, alias, columns, width, out);
@@ -1429,18 +1571,50 @@ static db_status_t prepare_subquery(db_stmt_t *s, db_derived_t *d, size_t offset
 
 /* The enclosing statement typed the subquery's outer operands. A change
  * makes the subquery check its programs again before it next runs. */
+/* Retype the subquery's programs with its outer types and settle result
+ * columns whose types depended on them. Errors surface on execution. */
+static void retype_correlated(db_derived_t *d)
+{
+    db_stmt_t *q;
+    db_column_t *column;
+    db_projection_t *p;
+    size_t i;
+    int type;
+    q = d->query;
+    for (i = 0; i < ds_vec_size(&q->programs); i++) {
+        if (db_check_program(q, *(db_program_t **)ds_vec_at(&q->programs, i), 0) != DB_OK) {
+            db_clear_error(q->db);
+            return;
+        }
+    }
+    for (i = 0; d->table && i < ds_vec_size(&d->table->columns) && i < ds_vec_size(&q->projections); i++) {
+        column = (db_column_t *)ds_vec_at(&d->table->columns, i);
+        if ((int)column->type != DB_UNKNOWN) continue;
+        p = (db_projection_t *)ds_vec_at(&q->projections, i);
+        type = q->values_query ? p->values_type : p->program->type;
+        if (type != DB_UNKNOWN && type != DB_NULL && type != DB_PAIR) {
+            column->type = (db_type_t)type;
+            if (type == DB_DECIMAL) column->precision = 0;
+            if (db_is_temporal(type) && type != DB_DATE) column->precision = 6;
+        }
+    }
+}
+
 void db_correlate_types(db_derived_t *d, const db_value_t *types)
 {
     db_outer_ref_t *ref;
     size_t i;
-    int type;
+    int type, changed;
+    changed = 0;
     for (i = 0; i < d->correlated; i++) {
         ref = (db_outer_ref_t *)ds_vec_at(&d->query->outer_refs, i);
         type = (int)types[i].u.basic.integer;
         if (type == DB_NULL || type == ref->type) continue;
         ref->type = type;
         d->query->binding_types_valid = 0;
+        changed = 1;
     }
+    if (changed && !d->query->compound) retype_correlated(d);
 }
 
 static int same_outer_value(const db_value_t *a, const db_value_t *b)
@@ -1482,6 +1656,21 @@ static db_status_t correlate(db_stmt_t *s, db_derived_t *d, const db_value_t *va
         ref->value = copy;
     }
     return DB_OK;
+}
+
+/* A LATERAL join's input for the current joined prefix. */
+db_status_t db_lateral_source(db_stmt_t *s, db_join_t *join)
+{
+    db_value_t values[DB_MAX_COLUMNS];
+    size_t i;
+    db_status_t status;
+    for (i = 0; i < join->derived->correlated; i++) {
+        status = db_eval(s, join->lateral[i], s->joined_row, &values[i]);
+        if (status != DB_OK) return status;
+    }
+    status = correlate(s, join->derived, values);
+    if (status == DB_OK) status = materialize_source(s, join->derived, 0);
+    return status;
 }
 
 db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argument,
@@ -1547,11 +1736,23 @@ static db_status_t create_from_query(db_stmt_t *s)
     unsigned char infer_scale[DB_MAX_COLUMNS];
     db = s->db;
     mark = ds_vec_size(&db->journal);
+    if (s->or_replace && ds_rh_map_contains(&db->catalog, &s->table_name)) {
+        db_table_t **found;
+        found = (db_table_t **)ds_rh_map_get(&db->catalog, &s->table_name);
+        if (!(*found)->view_text) return db_fail(db, DB_CONSTRAINT, 0, "not a view; cannot replace a table");
+        /* The old view is dropped by its own journal entry, before the new one. */
+        memset(&entry, 0, sizeof(entry));
+        entry.kind = ST_DROP;
+        if (ds_vec_push(&db->journal, &entry) != DS_OK) return db_alloc_error(db);
+        record = (db_change_t *)ds_vec_back(&db->journal);
+        status = db_edit_schema(db, record, s->table_name, NULL, NULL);
+        if (status != DB_OK) { ds_vec_pop(&db->journal, NULL); return status; }
+    }
     if (ds_rh_map_contains(&db->catalog, &s->table_name))
         return db_fail(db, DB_CONSTRAINT, 0, "table already exists");
     if (s->no_data) status = check_execution(s->insert_source);
     else status = db_execute_at(s->insert_source, &s->clock_value);
-    if (status != DB_OK) return status;
+    if (status != DB_OK) goto done;
     for (i = 0; i < s->insert_width; i++) {
         db_column_t *column;
         column = (db_column_t *)ds_vec_at(&s->columns, i);
@@ -1567,6 +1768,10 @@ static db_status_t create_from_query(db_stmt_t *s)
     status = journal_create(s, record, 1);
     if (status != DB_OK) { ds_vec_pop(&db->journal, NULL); goto done; }
     table = record->table;
+    if (s->view_text) {
+        table->view_text = db_copy(db, s->view_text, strlen(s->view_text));
+        if (!table->view_text) { status = db_alloc_error(db); goto done; }
+    }
     if (!s->no_data) {
         entry.kind = ST_INSERT;
         entry.table = table;
@@ -1591,20 +1796,354 @@ done:
     return status;
 }
 
+static int has_column(db_t *db, const char *table, const char *column)
+{
+    db_table_t **found;
+    size_t i;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &table);
+    if (!found) return 0;
+    for (i = 0; i < ds_vec_size(&(*found)->columns); i++)
+        if (!strcmp(((db_column_t *)ds_vec_at(&(*found)->columns, i))->name, column)) return 1;
+    return 0;
+}
+
+/* ALTER SEQUENCE, or ALTER TABLE ... ALTER COLUMN on an identity column.
+ * The journal keeps the prior definition; values already handed out stay
+ * used after a rollback. */
+static db_status_t alter_sequence(db_stmt_t *stmt, db_change_t *record)
+{
+    db_t *db;
+    db_table_t **found, *t;
+    db_sequence_t *target, next;
+    db_column_t *column;
+    db_status_t status;
+    db = stmt->db;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &stmt->table_name);
+    if (!found) return db_fail(db, DB_NOT_FOUND, 0, stmt->identity_target ? "unknown table" : "unknown sequence");
+    t = *found;
+    if (stmt->identity_target) {
+        column = t->identity ? (db_column_t *)ds_vec_at(&t->columns, t->identity_column) : NULL;
+        if (!column || strcmp(column->name, stmt->identity_target))
+            return db_fail(db, DB_CONSTRAINT, 0, "column is not an identity column");
+        target = t->identity;
+    } else {
+        if (!t->sequence) return db_fail(db, DB_TYPE, 0, "not a sequence");
+        target = t->sequence;
+    }
+    status = db_sequence_define(db, &next, stmt->sequence_def, target);
+    if (status != DB_OK) return status;
+    record->saved = db_sequence_copy(db, target);
+    if (!record->saved) return db_alloc_error(db);
+    record->table = t;
+    record->name = t->name;
+    /* restart_identity holds the prior ALWAYS flag for undo. */
+    record->restart_identity = t->identity_always;
+    *target = next;
+    if (stmt->identity_always >= 0 && stmt->identity_target) {
+        t->identity_always = stmt->identity_always;
+        t->version = ++db->layout_epoch;
+    }
+    stmt->changes = 0;
+    return DB_OK;
+}
+
+static db_status_t alter_table_columns(db_stmt_t *stmt, db_change_t *record)
+{
+    db_column_t *definition;
+    db_table_t **found;
+    db_value_t fill;
+    definition = ds_vec_size(&stmt->columns) ? (db_column_t *)ds_vec_at(&stmt->columns, 0) : NULL;
+    if (stmt->kind == ST_DROP_COLUMN) {
+        found = (db_table_t **)ds_rh_map_get(&stmt->db->catalog, &stmt->table_name);
+        if (found && db_check_mentions(stmt, *found, stmt->old_column))
+            return db_fail(stmt->db, DB_CONSTRAINT, 0, "column is used by a CHECK constraint");
+        if (found && db_generated_mentions(stmt, *found, stmt->old_column))
+            return db_fail(stmt->db, DB_CONSTRAINT, 0, "column is used by a generated column");
+    }
+    db_value_clear(&fill);
+    if (definition && definition->clock_default && stmt->kind == ST_ADD_COLUMN)
+        fill = db_temporal_part(definition->type, stmt->clock_value);
+    return db_alter_columns(stmt->db, record, stmt->table_name, stmt->old_column, definition,
+                            stmt->alter_action, fill.type != DB_NULL ? &fill : NULL);
+}
+
+static size_t exact_row_slot(db_table_t *table, const db_value_t *bound);
+
+/* The first WHEN clause of the row's kind whose condition is TRUE. */
+static db_merge_clause_t *merge_clause(db_stmt_t *s, const db_batch_t *b, size_t r, int matched,
+                                       db_status_t *status)
+{
+    db_merge_clause_t *c;
+    db_value_t value;
+    size_t i;
+    for (i = 0; i < ds_vec_size(&s->merge_clauses); i++) {
+        c = (db_merge_clause_t *)ds_vec_at(&s->merge_clauses, i);
+        if (c->matched != matched) continue;
+        if (c->condition == DB_NONE) return c;
+        *status = db_vector_cell(s->db, &b->columns[c->condition], r, &value);
+        if (*status != DB_OK) return NULL;
+        if (value.type != DB_NULL && value.u.basic.integer) return c;
+    }
+    return NULL;
+}
+
+/* A new or updated target row with owned cells, defaults, a generated
+ * key when an insert omits it, NOT NULL and CHECK. */
+static db_status_t merge_row(db_stmt_t *s, const db_merge_clause_t *c, const db_batch_t *b, size_t r,
+                             const db_value_t *before, db_key_t *next_key, db_value_t **out)
+{
+    db_table_t *t;
+    db_column_t *col;
+    db_value_t values[DB_MAX_COLUMNS], *row;
+    unsigned char set[DB_MAX_COLUMNS];
+    size_t i, width;
+    db_status_t status;
+    t = s->table;
+    width = ds_vec_size(&t->columns);
+    *out = NULL;
+    memset(set, 0, sizeof(set));
+    for (i = 0; i < width; i++) {
+        col = (db_column_t *)ds_vec_at(&t->columns, i);
+        if (before) values[i] = before[i];
+        else if (col->clock_default) values[i] = db_temporal_part(col->type, s->clock_value);
+        else if (col->has_default) values[i] = col->default_value;
+        else db_value_clear(&values[i]);
+    }
+    for (i = 0; i < c->count; i++) {
+        status = db_vector_cell(s->db, &b->columns[c->first + i], r, &values[c->targets[i]]);
+        if (status != DB_OK) return status;
+        set[c->targets[i]] = 1;
+    }
+    if (!before && t->identity && !set[t->identity_column]) {
+        status = db_sequence_next(s->db, t, t->identity, &values[t->identity_column]);
+        if (status != DB_OK) return status;
+        set[t->identity_column] = 1;
+    }
+    if (!before && t->primary != DB_NONE && !set[t->primary] &&
+        !((db_column_t *)ds_vec_at(&t->columns, t->primary))->has_default) {
+        status = db_next_key(s->db, t, next_key, &values[t->primary]);
+        if (status != DB_OK) return status;
+    }
+    row = (db_value_t *)db_calloc(s->db, width, sizeof(*row));
+    if (!row) return db_alloc_error(s->db);
+    for (i = 0; i < width; i++) {
+        status = db_copy_cell(s->db, (db_column_t *)ds_vec_at(&t->columns, i), &values[i], &row[i]);
+        if (status != DB_OK) { db_row_destroy(s->db, row, width); return status; }
+    }
+    if (ds_vec_size(&s->generated)) {
+        status = db_generate(s, row);
+        if (status != DB_OK) { db_row_destroy(s->db, row, width); return status; }
+    }
+    if (ds_vec_size(&s->checks)) {
+        status = db_check_row(s, row);
+        if (status != DB_OK) { db_row_destroy(s->db, row, width); return status; }
+    }
+    *out = row;
+    return DB_OK;
+}
+
+/* Apply UPDATE or DELETE edits and hand the change to the journal, whose
+ * capacity was reserved. On failure the edits stay unapplied. */
+static db_status_t merge_edits(db_t *db, db_change_t *change)
+{
+    db_status_t status;
+    if (!ds_vec_size(&change->items)) return DB_OK;
+    status = db_apply_edits(db, change, 0);
+    if (status != DB_OK) return status;
+    change->count = ds_vec_size(&change->items);
+    ds_vec_push(&db->journal, change);
+    ds_vec_init(&change->items, sizeof(db_edit_t), &db->context);
+    return DB_OK;
+}
+
+static db_status_t merge_inserts(db_stmt_t *s, ds_vec_t *rows)
+{
+    db_t *db;
+    db_table_t *t;
+    db_change_t change;
+    ds_rh_map_t keys;
+    ds_rh_map_config_t config;
+    db_value_t *row;
+    db_key_t key;
+    size_t i, count, position;
+    db_status_t status;
+    db = s->db;
+    t = s->table;
+    count = ds_vec_size(rows);
+    if (!count) return DB_OK;
+    status = DB_OK;
+    if (t->primary != DB_NONE) {
+        db_key_config(db, &config);
+        if (ds_rh_map_init(&keys, &config, 0) != DS_OK) return db_alloc_error(db);
+        for (i = 0; status == DB_OK && i < count; i++) {
+            row = *(db_value_t **)ds_vec_at(rows, i);
+            db_primary_key(&row[t->primary], &key);
+            if (ds_rh_map_contains(&t->index, &key) || ds_rh_map_contains(&keys, &key))
+                status = db_fail(db, DB_CONSTRAINT, 0, "duplicate primary key");
+            else if (ds_rh_map_insert(&keys, &key, &i) != DS_OK) status = db_alloc_error(db);
+        }
+        ds_rh_map_destroy(&keys);
+        if (status != DB_OK) return status;
+    }
+    if (ds_vec_size(&t->uniques)) {
+        status = db_unique_check(db, t, rows, 0);
+        if (status != DB_OK) return status;
+    }
+    if (count > DB_ROW_ID_MAX - t->last_id) return db_fail(db, DB_LIMIT, 0, "row count overflow");
+    position = ds_vec_size(&t->rows);
+    if (!reserve_rows(db, t, position + count) ||
+        (t->primary != DB_NONE && ds_rh_map_reserve(&t->index, ds_rh_map_size(&t->index) + count) != DS_OK))
+        return db_alloc_error(db);
+    status = db_unique_reserve(db, t, count);
+    if (status != DB_OK) return status;
+    ds_vec_resize(&t->rows, position + count, NULL);
+    for (i = 0; i < count; i++) {
+        db_row_slot_t *slot;
+        row = *(db_value_t **)ds_vec_at(rows, i);
+        slot = db_slot(t, position + i);
+        slot->row = row;
+        slot->id = ++t->last_id;
+        if (t->primary != DB_NONE) {
+            size_t at;
+            at = position + i;
+            db_primary_key(&row[t->primary], &key);
+            ds_rh_map_insert(&t->index, &key, &at);
+            db_note_key(t, &key);
+        }
+        db_unique_publish(t, row, position + i);
+    }
+    memset(&change, 0, sizeof(change));
+    change.kind = ST_INSERT;
+    change.table = t;
+    change.name = t->name;
+    change.first = position;
+    change.count = count;
+    change.items = *rows;
+    ds_vec_push(&db->journal, &change);
+    ds_vec_init(rows, sizeof(db_value_t *), &db->context);
+    return DB_OK;
+}
+
+/* One pass over `source LEFT JOIN target`, staging every action, then
+ * updates, deletes and inserts as journal entries under one mark. */
+static db_status_t execute_merge(db_stmt_t *s)
+{
+    db_t *db;
+    db_table_t *t;
+    db_stmt_t *q;
+    const db_batch_t *b;
+    db_change_t updates, deletes;
+    ds_vec_t inserts;
+    db_merge_clause_t *c;
+    db_edit_t edit;
+    db_value_t rid, *row;
+    db_key_t next_key;
+    unsigned char *touched;
+    size_t r, pos, mark, width, changes;
+    db_status_t status;
+    db = s->db;
+    t = s->table;
+    q = s->insert_source;
+    width = ds_vec_size(&t->columns);
+    mark = ds_vec_size(&db->journal);
+    memset(&updates, 0, sizeof(updates));
+    memset(&deletes, 0, sizeof(deletes));
+    updates.kind = ST_UPDATE; deletes.kind = ST_DELETE;
+    updates.table = deletes.table = t;
+    updates.name = deletes.name = t->name;
+    ds_vec_init(&updates.items, sizeof(db_edit_t), &db->context);
+    ds_vec_init(&deletes.items, sizeof(db_edit_t), &db->context);
+    ds_vec_init(&inserts, sizeof(db_value_t *), &db->context);
+    if (t->has_key_high) next_key = t->key_high;
+    else memset(&next_key, 0, sizeof(next_key));
+    touched = (unsigned char *)db_calloc(db, ds_vec_size(&t->rows) + 1, 1);
+    if (!touched) return db_alloc_error(db);
+    status = ds_vec_reserve(&db->journal, mark + 3) == DS_OK ? DB_OK : db_alloc_error(db);
+    if (status == DB_OK) status = db_execute_at(q, &s->clock_value);
+    while (status == DB_OK && (status = db_next(q, &b)) == DB_ROW) {
+        status = DB_OK;
+        for (r = 0; r < b->row_count && status == DB_OK; r++) {
+            if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
+            status = db_vector_cell(db, &b->columns[0], r, &rid);
+            if (status != DB_OK) break;
+            pos = rid.type == DB_NULL ? DB_NONE : exact_row_slot(t, &rid);
+            c = merge_clause(s, b, r, pos != DB_NONE, &status);
+            if (status != DB_OK) break;
+            if (!c || c->action == MERGE_NOTHING) continue;
+            /* As in SQL:2023, a cardinality violation: one target row
+             * would be changed for two source rows. */
+            if (c->action != MERGE_INSERT) {
+                if (touched[pos]) {
+                    status = db_fail(db, DB_CONSTRAINT, 0, "MERGE cannot change a target row twice");
+                    break;
+                }
+                touched[pos] = 1;
+            }
+            if (c->action == MERGE_INSERT) {
+                status = merge_row(s, c, b, r, NULL, &next_key, &row);
+                if (status == DB_OK && ds_vec_push(&inserts, &row) != DS_OK) {
+                    db_row_destroy(db, row, width);
+                    status = db_alloc_error(db);
+                }
+                continue;
+            }
+            edit.position = pos;
+            edit.before = db_slot(t, pos)->row;
+            edit.after = NULL;
+            if (c->action == MERGE_UPDATE) status = merge_row(s, c, b, r, edit.before, &next_key, &edit.after);
+            if (status == DB_OK &&
+                ds_vec_push(c->action == MERGE_UPDATE ? &updates.items : &deletes.items, &edit) != DS_OK) {
+                db_row_destroy(db, edit.after, width);
+                status = db_alloc_error(db);
+            }
+        }
+    }
+    if (status == DB_DONE) status = DB_OK;
+    db_reset(q);
+    db_free(db, touched);
+    changes = ds_vec_size(&updates.items) + ds_vec_size(&deletes.items) + ds_vec_size(&inserts);
+    /* Deletes first, so updated and inserted keys may reuse deleted ones. */
+    if (status == DB_OK) status = merge_edits(db, &deletes);
+    if (status == DB_OK) status = merge_edits(db, &updates);
+    if (status == DB_OK) status = merge_inserts(s, &inserts);
+    if (status == DB_OK && db_references_involved(db, t)) status = db_enforce_references(db, mark);
+    if (status == DB_OK && !db->transaction) status = db_finish_transaction(db);
+    if (status != DB_OK) db_undo_to(db, mark);
+    else s->changes = changes;
+    db_release_change(db, &updates, 0);
+    ds_vec_destroy(&deletes.items);
+    {
+        size_t i;
+        for (i = 0; i < ds_vec_size(&inserts); i++)
+            db_row_destroy(db, *(db_value_t **)ds_vec_at(&inserts, i), width);
+        ds_vec_destroy(&inserts);
+    }
+    return status;
+}
+
 static db_status_t execute_write(db_stmt_t *stmt)
 {
     db_t *db;
     db_change_t entry, *record;
     db_status_t status;
+    size_t mark;
+    int references;
     db = stmt->db;
+    if (stmt->kind == ST_MERGE) return execute_merge(stmt);
     if (stmt->upsert) return insert_rows(stmt, stmt->table, NULL, NULL);
     if (stmt->if_not_exists && ds_rh_map_contains(&db->catalog, &stmt->table_name))
         return DB_OK;
     if (stmt->kind == ST_CREATE && stmt->insert_source) return create_from_query(stmt);
     if (stmt->kind == ST_DROP && stmt->if_exists &&
         !ds_rh_map_contains(&db->catalog, &stmt->table_name)) return DB_OK;
+    if (stmt->if_column && ds_rh_map_contains(&db->catalog, &stmt->table_name) &&
+        has_column(db, stmt->table_name, stmt->kind == ST_ADD_COLUMN ?
+                   ((db_column_t *)ds_vec_at(&stmt->columns, 0))->name : stmt->old_column) ==
+        (stmt->kind == ST_ADD_COLUMN)) return DB_OK;
     if (stmt->kind == ST_TRUNCATE && !ds_vec_size(&stmt->table->rows) &&
         (!stmt->restart_identity || !stmt->table->last_id)) return DB_OK;
+    if (stmt->kind == ST_DROP_CONSTRAINT && stmt->if_exists &&
+        !db_has_constraint(stmt->table, stmt->constraint_name)) return DB_OK;
     memset(&entry, 0, sizeof(entry));
     entry.restart_identity = stmt->restart_identity;
     entry.kind = stmt->kind;
@@ -1614,20 +2153,44 @@ static db_status_t execute_write(db_stmt_t *stmt)
         entry.first = ds_vec_size(&entry.table->rows);
     }
     record = &entry;
-    if (db->transaction || db->live != NULL) {
+    /* Referential checks and actions work on journal entries, and a
+     * failure must undo the statement: journal it even in autocommit. */
+    references = (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE) &&
+                 db_references_involved(db, stmt->table);
+    mark = ds_vec_size(&db->journal);
+    if (db->transaction || db->live != NULL || references) {
         if (ds_vec_push(&db->journal, &entry) != DS_OK) return db_alloc_error(db);
         record = (db_change_t *)ds_vec_back(&db->journal);
     }
-    if (stmt->kind == ST_RENAME_COLUMN) {
+    if (db_schema_edit(stmt->kind) || stmt->kind == ST_TRUNCATE) {
         db_table_t **found;
+        const char *problem;
         found = (db_table_t **)ds_rh_map_get(&db->catalog, &stmt->table_name);
-        if (found && db_check_mentions(stmt, *found, stmt->old_column)) {
+        problem = NULL;
+        if (found && stmt->kind == ST_DROP && stmt->drop_view != ((*found)->view_text != NULL))
+            problem = stmt->drop_view ? "not a view; use DROP TABLE" : "a view; use DROP VIEW";
+        else if (found && stmt->kind == ST_DROP && stmt->drop_sequence != ((*found)->sequence != NULL))
+            problem = stmt->drop_sequence ? "not a sequence" : "a sequence; use DROP SEQUENCE";
+        else if (found && (*found)->sequence && (stmt->kind == ST_RENAME_COLUMN || stmt->kind == ST_TRUNCATE))
+            problem = "a sequence has no columns or rows";
+        else if (found && (*found)->view_text &&
+                 (stmt->kind == ST_RENAME_COLUMN || stmt->kind == ST_TRUNCATE))
+            problem = "views cannot be altered or truncated";
+        else if (found && stmt->kind == ST_RENAME_COLUMN && db_check_mentions(stmt, *found, stmt->old_column))
+            problem = "column is used by a CHECK constraint";
+        else if (found && stmt->kind == ST_RENAME_COLUMN && db_generated_mentions(stmt, *found, stmt->old_column))
+            problem = "column is used by a generated column";
+        if (problem) {
             if (record != &entry) ds_vec_pop(&db->journal, NULL);
-            return db_fail(db, DB_CONSTRAINT, 0, "column is used by a CHECK constraint");
+            return db_fail(db, DB_CONSTRAINT, 0, problem);
         }
     }
     if (stmt->kind == ST_CREATE)
         status = journal_create(stmt, record, record != &entry);
+    else if (stmt->kind == ST_ALTER_SEQUENCE) status = alter_sequence(stmt, record);
+    else if (stmt->kind == ST_ADD_CONSTRAINT) status = db_add_constraint(stmt, record);
+    else if (stmt->kind == ST_DROP_CONSTRAINT) status = db_drop_constraint(stmt, record);
+    else if (db_column_edit(stmt->kind)) status = alter_table_columns(stmt, record);
     else if (db_schema_edit(stmt->kind))
         status = db_edit_schema(db, record, stmt->table_name, stmt->old_column, stmt->new_name);
     else if (stmt->kind == ST_TRUNCATE) {
@@ -1646,8 +2209,16 @@ static db_status_t execute_write(db_stmt_t *stmt)
         if (record != &entry) ds_vec_pop(&db->journal, NULL);
         return DB_OK;
     }
+    if (references) {
+        status = db_enforce_references(db, mark);
+        if (status != DB_OK) {
+            db_undo_to(db, mark);
+            stmt->changes = 0;
+            return status;
+        }
+    }
     if (record == &entry) db_release_change(db, record, 1);
-    if (db->live != NULL && !db->transaction) {
+    if ((db->live != NULL || references) && !db->transaction) {
         status = db_finish_transaction(db);
         if (status != DB_OK) db_undo_to(db, 0);
     }
@@ -2127,7 +2698,8 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
             db_join_t *join;
             join = (db_join_t *)ds_vec_at(&stmt->joins, i);
-            if (join->derived) {
+            if (join->lateral_refs) join->lateral_stale = 1;
+            else if (join->derived) {
                 status = materialize_source(stmt, join->derived, 0);
                 if (status != DB_OK) goto failed;
             }

@@ -1,3 +1,191 @@
+# Continuing from 0.59.0
+
+ALTER TABLE ... ADD/DROP CONSTRAINT are ST_ADD_CONSTRAINT and
+ST_DROP_CONSTRAINT (src/constraint.c). `compile_constraint` (plan.c) binds
+the table, validates a CHECK with `check_program`, resolves columns and
+names the constraint against the table's names (`alter_name_taken`).
+Execution validates the existing rows: CHECK through the table's prepared
+UPDATE (`db_rules_statement`), UNIQUE through `db_unique_fill`, FOREIGN KEY
+through `db_validate_foreign_key`. The journal entry's `constraint` field
+says which kind; `items` holds the added or removed object, `first` the
+removed one's place. Undo pops an added constraint or re-inserts a removed
+one; `db_finish_constraint` frees removed ones at COMMIT. Log records are
+tags 13 and 14; `parent_name_at` and `parent_columns_at` (snapshot.c) give
+the parent's name and column positions as of the record's statement.
+
+# Continuing from 0.58.0
+
+Foreign keys live in src/reference.c. The child table owns a vector of
+`db_foreign_key_t *` (`table->foreign_keys`): child and parent column
+positions, the parent table pointer (bound by name only while loading:
+`parent_name` until `db_resolve_references`), actions and MATCH FULL.
+`db->foreign_keys` counts them so tables without any skip all work.
+CREATE TABLE resolves child columns and names at plan time
+(`create_foreign_keys`, plan.c) and binds parents in `journal_create`
+(`db_attach_foreign_keys`).
+
+Enforcement is `db_enforce_references(db, mark)`, called by
+`execute_write` (which journals INSERT/UPDATE/DELETE even in autocommit
+when `db_references_involved`), `db_upsert` and `execute_merge` before
+the transaction finishes. Phase one runs actions and RESTRICT over the
+journal entries from `mark`, a generation at a time; actions push their
+own UPDATE/DELETE entries (`act_on_child`), applied with
+`db_apply_edits`, and rows they change pass through a cached prepared
+`UPDATE t SET c = DEFAULT` statement for CHECK and generated programs.
+Phase two (`final_checks`) checks INSERT/UPDATE child rows and NO ACTION
+parent keys. DROP TABLE/TRUNCATE refusals are in catalog.c; DROP COLUMN
+calls `db_foreign_key_shift` (and its undo shifts back).
+
+Not yet done: DEFERRABLE constraints, an index on referencing columns
+(child lookups scan), DROP TABLE ... CASCADE.
+
+# Continuing from 0.57.0
+
+Generated columns are a table vector of `db_generated_t` (column, source
+text). `parse_checks`/`compile_checks` (src/plan.c) parse and compile them
+after the CHECK sources, into `stmt->generated`; `db_generate`
+(src/mutation.c) evaluates them into an owned row and is called by
+`insert_rows`, `updated_row`, `upsert_one` and `merge_row` before the CHECK
+pass. `check_identity_writes` refuses non-DEFAULT writes. CREATE TABLE
+validates the expressions against a shape table whose `generated` vector
+marks the generated columns.
+
+# Continuing from 0.56.0
+
+Sequences live in src/sequence.c. A standalone sequence is a catalog
+`db_table_t` with no columns whose `sequence` points at a `db_sequence_t`;
+an identity column's generator hangs off its table (`identity`,
+`identity_column`, `identity_always`). Values are BIGINT `db_value_t`s and
+all arithmetic goes through `db_apply`. NEXTVAL is OP_NEXTVAL (a
+zero-operand scalar whose instruction value names the relation; DEFAULT
+for an identity column binds to the same op). `reserve` writes a WAL
+segment of its own (tag 12) when a value passes the logged reservation,
+unless the transaction has a pending schema change to the owner
+(`pending_schema` in live.c), in which case the commit record carries the
+state. Images always record the reservation, never less; `db_close` logs
+exact states. ALTER SEQUENCE and identity alterations are ST_ALTER_SEQUENCE
+journal entries with the prior state in `change->saved` and the prior
+ALWAYS flag in `restart_identity`.
+
+Not yet done: generated columns (`GENERATED ALWAYS AS (expr)`), ADD COLUMN
+... AS IDENTITY, DROP IDENTITY, sequence OWNED BY.
+
+# Continuing from 0.55.0
+
+Ordered aggregates (src/ordered.c) keep a `db_ordered_t` on the aggregate:
+key programs, the extra input (LISTAGG separator or percentile fraction)
+and a lazily opened sort run of (keys..., ordinal, value, extra). The
+parser stores the aggregate's sort keys in `expr->value.u.order` and
+chains value and extra as operands. With any ordered aggregate
+(`has_ordered`) grouping never uses the hash path: rows go through
+`open_groups`, whose records carry each ordered aggregate's keys and extra
+at `extra_offset`, or through `global_group`; `db_ordered_finish` runs
+where `db_distinct_finish` does. Output paths hold result text as for
+transient rows.
+
+A LATERAL join keeps `lateral_refs` (the column operands built by
+`outer_operands`), compiled by `bind_lateral` against the prefix only.
+`joined_next` calls `db_lateral_source` when the join level is entered
+for a new prefix (`lateral_stale`); it reuses `correlate` and
+`materialize_source`. LATERAL statements count as having transient rows.
+`retype_correlated` (db.c) retypes a correlated query's programs when its
+outer reference types change and fills in result columns that were
+UNKNOWN.
+
+# Continuing from 0.54.0
+
+Numeric literals with separators or radix prefixes are rewritten by the
+lexer into `parser_t.literal` (`literal_text` returns the text to parse).
+Continued and U& strings are decoded by `token_text` and
+`string_literal`; read string tokens through them, never by slicing
+`p->sql`. The binary set functions parse their two arguments into an
+`OP_PAIR` node whose value type is the internal `DB_PAIR` (two doubles in
+`u.pair`); the aggregate machinery, windows and the spill format carry it
+like any other value, and `db_covariance_add` folds it into the extended
+`db_average_t`. CREATE OR REPLACE VIEW journals an ST_DROP before the
+ST_CREATE in `create_from_query`; `parser_t.replacing` rejects
+self-references during view expansion.
+
+# Continuing from 0.53.0
+
+MERGE (ST_MERGE) parses into the statement plus a child SELECT in
+`insert_source`: the USING source, a LEFT JOIN of the target with the ON
+condition, projection 0 = `ROW_ID(target alias)` and then, in text order,
+each WHEN condition and SET/VALUES expression (`db_merge_clause_t` records
+the projection ranges). `compile_merge` (src/plan.c) resolves target
+columns and compiles the target's CHECK programs; `execute_merge`
+(src/db.c) streams the query, picks the first TRUE clause per row and
+stages edits, then applies deletes, updates (both through
+`db_apply_edits`) and inserts (`merge_inserts`, the insert path without
+upserts) as up to three journal entries, undoing to the starting mark on
+any error. WHEN NOT MATCHED BY SOURCE and MERGE ... RETURNING are not
+implemented.
+
+# Continuing from 0.52.0
+
+UNIQUE lives in src/unique.c. A table owns `uniques`, a vector of
+separately allocated `db_unique_t` (the Swiss map's hash function keeps a
+pointer to `count`, so addresses must not move). Map keys are copies of the
+row's cells and borrow TEXT from the row, so every path removes a row's keys
+while the row is still alive: `db_apply_edits` removes all old versions
+before inserting new ones (statement-level semantics) and restores them on
+a conflict; `insert_rows` runs `db_unique_check` on the staged rows,
+reserves capacity and publishes after the rows vector is final;
+`append_stored_row` covers snapshot loading and WAL replay. TRUNCATE swaps
+in empty maps and keeps the old ones in `db_table_contents_t`. DROP COLUMN
+shifts constrained positions (`db_unique_shift`) and its undo shifts them
+back. Upsert conflict targets are still limited to the primary key.
+
+Next: ON CONFLICT targets on UNIQUE columns, CREATE INDEX for lookups.
+
+# Continuing from 0.51.0
+
+`db_alter_columns` (src/catalog.c) runs ADD, DROP and ALTER COLUMN for
+statements and WAL replay alike. ADD and DROP build complete new column
+and row vectors (`rebuild`) and swap them in; `db_column_change_t` keeps
+the other version. Cells are copied shallowly, so ownership follows the
+version in the table: commit frees the retired row containers plus the
+dropped cells, undo frees the rebuilt containers plus the added cells. The
+`layout_epoch` counter gives tables a new `version` on every apply and
+undo; `check_execution` compares the versions recorded at compile time. A
+column change is refused when another journal entry of the transaction
+touches the table, because WAL records encode rows with the table's
+current layout at commit. Snapshots need no change: they write the current
+layout.
+
+# Continuing from 0.50.0
+
+A view is a `db_table_t` with `view_text` and no rows. CREATE VIEW reuses
+the CREATE TABLE AS path with `no_data`: the query compiles into
+`insert_source` to fix names and types, and `create_from_query` copies the
+text onto the new table. `read_relation` (src/sql.c) checks the catalog
+after the WITH scope; `view_source` parses the stored text with a fresh
+parser into a derived source of the reading statement, then compares the
+derived columns with the stored ones. `bind_table` refuses views, which
+covers INSERT, UPDATE, DELETE and TRUNCATE; `execute_write` checks DROP
+and ALTER. Snapshot and WAL images write a view as a table record whose
+width byte is zero (`write_view`/`read_view`).
+
+Next: push predicates into views and derived tables, and CREATE OR REPLACE.
+
+# Continuing from 0.49.0
+
+Grouping sets never reach the executor as such. `read_query` calls
+`has_grouping_sets`, a lookahead over the block, and `grouping_query`
+parses the block once per set as children of a UNION ALL compound
+(`p->grouping` holds the arm number; arm zero records the set count). In
+an arm, `grouping_spec` registers each distinct grouping expression as a key
+(`same_tree` compares syntax trees) and marks the keys outside the arm's
+set `nulled`: they keep their program, so `bind_group_output` still
+matches select-list expressions, but `group_value` stores NULL for them.
+When every key is nulled, `null_keys` routes the arm through
+`global_group`. `grouping_masks` turns each GROUPING call into a constant
+after grouping is bound. Clone arms (`clone_of`) report no parameters;
+`bind_value` copies each value into them. Functional dependencies on a
+nulled key are refused.
+
+Next: hash all sets in one pass instead of one scan per arm.
+
 # Continuing from 0.48.0
 
 `db_note_key` (src/numeric.c) raises `key_high` at the four places a key

@@ -2065,7 +2065,7 @@ static void test_wide_numeric(void)
     expect_error(db,"SELECT 9223372036854775808",DB_RANGE);
     expect_error(db,"SELECT 1.0/0",DB_RANGE);
     expect_error(db,"SELECT CAST(99.995 AS DECIMAL(4,2))",DB_RANGE);
-    expect_error(db,"SELECT CAST(1.1 AS BIGINT)",DB_RANGE);
+    scalar(db,"SELECT CAST(1.1 AS BIGINT)=1",DB_BOOLEAN,1);
     expect_error(db,"CREATE TABLE bad(v DECIMAL(39,2))",DB_RANGE);
     expect_error(db,"CREATE TABLE bad(v DECIMAL(2,3))",DB_RANGE);
     expect_error(db,"INSERT INTO t VALUES(2,2),(1,3) ON CONFLICT DO UPDATE SET id=9223372036854775807",DB_CONSTRAINT);
@@ -2851,8 +2851,8 @@ static void test_subqueries(void)
     expect_error(db, "SELECT (TABLE t)", DB_TYPE);
     expect_error(db, "SELECT (SELECT k FROM t)", DB_CONSTRAINT);
     expect_error(db, "SELECT 'x' IN (SELECT k FROM t)", DB_TYPE);
-    /* An outer reference has no type until the outer query binds it. */
-    expect_error(db, "SELECT (SELECT t.k) FROM t", DB_TYPE);
+    /* An outer reference is typed when the outer query binds it. */
+    scalar(db, "SELECT SUM((SELECT t.k * 10)) FROM t", DB_INTEGER, 60);
     CHECK(row_count(db, "SELECT (SELECT CAST(t.k AS BIGINT)) FROM t") == row_count(db, "SELECT k FROM t"));
     CHECK(execute(db, "CREATE TABLE tags AS SELECT (SELECT label FROM t WHERE k=1) AS tag") == 1);
     expect_error(db, "INSERT INTO tags VALUES('abcde')", DB_CONSTRAINT);
@@ -3711,7 +3711,7 @@ static void test_correlated_subqueries(void)
                  DB_NOT_FOUND);
     expect_error(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id "
                      "UNION SELECT 1 FROM u WHERE u.x = t.a)", DB_NOT_FOUND);
-    expect_error(db, "SELECT (SELECT t.a) FROM t", DB_TYPE);
+    CHECK(row_count(db, "SELECT (SELECT t.a), (SELECT t.a + 1) FROM t") == row_count(db, "SELECT * FROM t"));
     expect_error(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.label = t.a)", DB_TYPE);
     expect_error(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.nothing)", DB_NOT_FOUND);
     close_db(db);
@@ -3806,8 +3806,1579 @@ static void test_generated_keys(void)
     printf("generated key allocation failures checked: %lu\n", (unsigned long)failures);
 }
 
+/* Grouping sets run one arm per set; later arms mirror the first arm's
+ * parameter values. */
+static void test_grouping_sets(void)
+{
+    const char *sql[] = {
+        "SELECT g, h, SUM(v), GROUPING(g, h) FROM p GROUP BY ROLLUP(g, h)",
+        "SELECT g, COUNT(DISTINCT h) FROM p WHERE v > 0 GROUP BY CUBE(g, h) HAVING COUNT(*) > 0",
+        "SELECT g, MIN(h) FROM p GROUP BY GROUPING SETS ((g), (), (g, h)) ORDER BY 1, 2"
+    };
+    size_t expected[3];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t i, nth, before, failures, rows;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    config.batch_rows = 2;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE p(id INT PRIMARY KEY, g TEXT, h TEXT, v INT)");
+    execute(db, "INSERT INTO p VALUES (1,'a','x',10),(2,'a','y',20),(3,'b','x',30),(4,NULL,'y',NULL)");
+    for (i = 0; i < 3; i++) expected[i] = row_count(db, sql[i]);
+    CHECK(expected[0] == 8 && expected[1] == 8 && expected[2] == 8);
+    failures = 0;
+    for (i = 0; i < 3; i++) {
+        for (nth = 1; nth < 2000; nth++) {
+            before = fault.bytes;
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, sql[i], &s);
+            if (status == DB_OK) status = db_execute(s);
+            rows = 0;
+            if (status == DB_OK) {
+                while ((status = db_next(s, &b)) == DB_ROW) rows += b->row_count;
+            }
+            fault.fail_at = 0;
+            CHECK(status == DB_NOMEM || (status == DB_DONE && rows == expected[i]));
+            db_finalize(s);
+            CHECK(before == fault.bytes);
+            if (status == DB_DONE && fault.calls < nth) break;
+            failures++;
+        }
+        CHECK(nth < 2000);
+    }
+    s = prepare(db, "SELECT g, SUM(v) + ? FROM p WHERE v > ? GROUP BY ROLLUP(g) ORDER BY 1");
+    CHECK(db_parameter_count(s) == 2);
+    CHECK(strstr(db_explain(s), "GROUPING SET") != NULL);
+    CHECK(db_bind_integer(s, 1, 1000) == DB_OK && db_bind_integer(s, 2, 15) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 2);
+    CHECK(!b->columns[0].valid[0] && b->columns[1].integers[0] == 1050);
+    CHECK(b->columns[1].integers[1] == 1020);
+    db_reset(s);
+    CHECK(db_bind_integer(s, 2, 25) == DB_OK && db_execute(s) == DB_OK);
+    CHECK(db_next(s, &b) == DB_ROW && b->columns[1].integers[0] == 1030);
+    db_finalize(s);
+    scalar(db, "SELECT COUNT(*) FROM (SELECT g FROM p GROUP BY CUBE(g, h, v)) AS c", DB_INTEGER, 26);
+    CHECK(row_count(db, "SELECT g FROM p GROUP BY ROLLUP(g) HAVING GROUPING(g) = 1") == 1);
+    expect_error(db, "SELECT SUM(GROUPING(g)) FROM p GROUP BY ROLLUP(g)", DB_TYPE);
+    expect_error(db, "SELECT GROUPING(v) FROM p GROUP BY ROLLUP(g)", DB_TYPE);
+    expect_error(db, "SELECT GROUPING(g) FROM p", DB_TYPE);
+    expect_error(db, "SELECT g FROM p GROUP BY ROLLUP(g) UNION SELECT h FROM p", DB_SYNTAX);
+    expect_error(db, "SELECT g, RANK() OVER (ORDER BY g) FROM p GROUP BY ROLLUP(g)", DB_SYNTAX);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("grouping set allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+/* Views store their query and are expanded where they are read. */
+static void test_views(void)
+{
+    char dir[] = "/tmp/dsadb-views-XXXXXX", path[128];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db, *copy;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t nth, before, failures, rows;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE emp(id INT PRIMARY KEY, name TEXT, dept TEXT, salary INT)");
+    execute(db, "INSERT INTO emp VALUES (1,'ann','eng',100),(2,'bob','eng',80),(3,'cy','ops',70)");
+    /* The journal keeps its capacity: grow it before measuring. */
+    execute(db, "CREATE VIEW warm AS SELECT 1 AS x");
+    execute(db, "DROP VIEW warm");
+    failures = 0;
+    for (nth = 1; nth < 500; nth++) {
+        before = fault.bytes;
+        fault.calls = 0; fault.fail_at = nth;
+        s = NULL;
+        status = db_prepare(db, "CREATE VIEW pay(dept, total) AS SELECT dept, SUM(salary) FROM emp GROUP BY dept", &s);
+        if (status == DB_OK) status = db_execute(s);
+        fault.fail_at = 0;
+        db_finalize(s);
+        CHECK(status == DB_NOMEM || status == DB_OK);
+        if (status == DB_OK) break;
+        CHECK(before == fault.bytes);
+        failures++;
+    }
+    CHECK(nth < 500);
+    for (nth = 1; nth < 500; nth++) {
+        before = fault.bytes;
+        fault.calls = 0; fault.fail_at = nth;
+        s = NULL;
+        status = db_prepare(db, "SELECT p.dept, p.total, e.name FROM pay p JOIN emp e ON e.dept = p.dept "
+                                "WHERE p.total > ?", &s);
+        if (status == DB_OK) status = db_bind_integer(s, 1, 100);
+        if (status == DB_OK) status = db_execute(s);
+        rows = 0;
+        while (status == DB_OK || status == DB_ROW) {
+            status = db_next(s, &b);
+            if (status == DB_ROW) rows += b->row_count;
+        }
+        fault.fail_at = 0;
+        db_finalize(s);
+        CHECK(status == DB_NOMEM || (status == DB_DONE && rows == 2));
+        if (status == DB_DONE && fault.calls < nth) break;
+        CHECK(before == fault.bytes);
+        failures++;
+    }
+    CHECK(nth < 500);
+    /* Transactions undo view creation and removal. */
+    execute(db, "BEGIN");
+    execute(db, "CREATE VIEW ops AS SELECT name FROM emp WHERE dept = 'ops'");
+    CHECK(row_count(db, "SELECT * FROM ops") == 1);
+    execute(db, "DROP VIEW pay");
+    expect_error(db, "SELECT * FROM pay", DB_NOT_FOUND);
+    execute(db, "ROLLBACK");
+    expect_error(db, "SELECT * FROM ops", DB_NOT_FOUND);
+    CHECK(row_count(db, "SELECT * FROM pay") == 2);
+    expect_error(db, "INSERT INTO pay VALUES ('x', 1)", DB_CONSTRAINT);
+    expect_error(db, "TRUNCATE pay", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE pay RENAME COLUMN total TO sum", DB_CONSTRAINT);
+    expect_error(db, "CREATE VIEW v2 AS SELECT * FROM emp WITH CHECK OPTION", DB_SYNTAX);
+    expect_error(db, "CREATE VIEW v2(a) AS SELECT id, name FROM emp", DB_TYPE);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+
+    /* Definitions survive WAL replay, checkpoints, snapshots and paged reads. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE t(k INT PRIMARY KEY, v TEXT)");
+    execute(db, "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+    execute(db, "CREATE VIEW odd AS SELECT k, upper(v) AS big FROM t WHERE k % 2 = 1");
+    execute(db, "CREATE VIEW odd_count AS SELECT COUNT(*) AS n FROM odd");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    scalar(db, "SELECT n FROM odd_count", DB_INTEGER, 2);
+    execute(db, "CHECKPOINT");
+    execute(db, "INSERT INTO t VALUES (5, 'e')");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    scalar(db, "SELECT n FROM odd_count", DB_INTEGER, 3);
+    s = prepare(db, "SELECT big FROM odd WHERE k = 5");
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    check_text(&b->columns[0], 0, "E");
+    db_finalize(s);
+    sprintf(path, "%s.snap", dir);
+    CHECK(db_save_snapshot(db, path) == DB_OK);
+    CHECK(db_open_snapshot(&config, path, &copy) == DB_OK);
+    diagnostic_db = copy;
+    scalar(copy, "SELECT n FROM odd_count", DB_INTEGER, 3);
+    CHECK(db_close(copy) == DB_OK);
+    CHECK(db_open_snapshot_reader(&config, path, &copy) == DB_OK);
+    diagnostic_db = copy;
+    scalar(copy, "SELECT COUNT(*) FROM odd WHERE big > 'A'", DB_INTEGER, 2);
+    CHECK(row_count(copy, "SELECT * FROM information_schema.views") == 2);
+    CHECK(db_close(copy) == DB_OK);
+    CHECK(remove(path) == 0);
+    diagnostic_db = db;
+    /* A view whose base table changed reports it when read. */
+    execute(db, "DROP TABLE t");
+    expect_error(db, "SELECT * FROM odd", DB_NOT_FOUND);
+    execute(db, "CREATE TABLE t(k INT PRIMARY KEY, v INT)");
+    expect_error(db, "SELECT * FROM odd", DB_TYPE);
+    execute(db, "DROP VIEW odd_count");
+    execute(db, "DROP VIEW odd");
+    close_db(db);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("view allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+/* ADD, DROP and ALTER COLUMN rebuild or edit the table under the journal:
+ * failures leave it unchanged, prepared statements must be prepared again,
+ * and the WAL replays the change. */
+static void test_alter_columns(void)
+{
+    const char *sql[] = {
+        "ALTER TABLE t ADD COLUMN note VARCHAR(8) DEFAULT 'none'",
+        "ALTER TABLE t DROP COLUMN qty",
+        "ALTER TABLE t ALTER COLUMN name SET DEFAULT 'anon'"
+    };
+    char dir[] = "/tmp/dsadb-alter-XXXXXX", path[128];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db, *copy;
+    db_stmt_t *s, *old;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t i, nth, before, failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, name TEXT, qty INT)");
+    execute(db, "INSERT INTO t VALUES (1, 'apple', 3), (2, 'pear', NULL), (3, 'fig', 9)");
+    execute(db, "BEGIN");
+    execute(db, "ALTER TABLE t ADD COLUMN warm INT");
+    execute(db, "ROLLBACK");
+    failures = 0;
+    for (i = 0; i < 3; i++) {
+        for (nth = 1; nth < 300; nth++) {
+            before = fault.bytes;
+            execute(db, "BEGIN");
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, sql[i], &s);
+            if (status == DB_OK) status = db_execute(s);
+            fault.fail_at = 0;
+            db_finalize(s);
+            CHECK(status == DB_NOMEM || status == DB_OK);
+            execute(db, "ROLLBACK");
+            CHECK(before == fault.bytes);
+            scalar(db, "SELECT COUNT(*) FROM t WHERE name IS NOT NULL", DB_INTEGER, 3);
+            if (status == DB_OK) break;
+            failures++;
+        }
+        CHECK(nth < 300);
+    }
+    old = prepare(db, "SELECT * FROM t");
+    for (i = 0; i < 3; i++) execute(db, sql[i]);
+    CHECK(db_execute(old) == DB_STATE);
+    db_finalize(old);
+    s = prepare(db, "SELECT id, name, note FROM t ORDER BY id");
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 3);
+    check_text(&b->columns[2], 0, "none");
+    db_finalize(s);
+    CHECK(execute(db, "INSERT INTO t(id) VALUES (4)") == 1);
+    s = prepare(db, "SELECT name FROM t WHERE id = 4");
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    check_text(&b->columns[0], 0, "anon");
+    db_finalize(s);
+    expect_error(db, "INSERT INTO t(id, note) VALUES (5, 'too long note')", DB_CONSTRAINT);
+    expect_error(db, "SELECT qty FROM t", DB_NOT_FOUND);
+    expect_error(db, "ALTER TABLE t DROP COLUMN id", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE t ADD COLUMN must INT NOT NULL", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE t ADD COLUMN bad INT PRIMARY KEY", DB_SYNTAX);
+    expect_error(db, "ALTER TABLE t ALTER COLUMN missing SET NOT NULL", DB_NOT_FOUND);
+    execute(db, "INSERT INTO t(id, name, note) VALUES (5, 'kiwi', NULL)");
+    expect_error(db, "ALTER TABLE t ALTER COLUMN note SET NOT NULL", DB_CONSTRAINT);
+    /* Savepoints undo a column change made after them. */
+    execute(db, "BEGIN");
+    execute(db, "SAVEPOINT s1");
+    execute(db, "ALTER TABLE t ADD COLUMN later INT DEFAULT 1");
+    scalar(db, "SELECT SUM(later) FROM t", DB_INTEGER, 5);
+    execute(db, "ROLLBACK TO s1");
+    expect_error(db, "SELECT later FROM t", DB_NOT_FOUND);
+    execute(db, "COMMIT");
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+
+    /* WAL replay, checkpoints and snapshots carry the new layout. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE w(k INT PRIMARY KEY, a TEXT, b INT)");
+    execute(db, "INSERT INTO w VALUES (1, 'x', 10), (2, 'y', 20)");
+    execute(db, "ALTER TABLE w ADD COLUMN c DECIMAL(6,2) DEFAULT 2.50");
+    execute(db, "ALTER TABLE w ADD COLUMN stamp DATE DEFAULT CURRENT_DATE");
+    execute(db, "ALTER TABLE w DROP COLUMN a");
+    execute(db, "ALTER TABLE w ALTER COLUMN b SET DEFAULT 99");
+    execute(db, "ALTER TABLE w ALTER COLUMN b SET NOT NULL");
+    execute(db, "BEGIN");
+    execute(db, "ALTER TABLE w ADD COLUMN d TEXT DEFAULT 'tx'");
+    execute(db, "INSERT INTO w(k) VALUES (3)");
+    execute(db, "COMMIT");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    scalar(db, "SELECT COUNT(*) FROM w WHERE c = 2.5 AND b IN (10, 20, 99) AND d = 'tx' "
+               "AND stamp IS NOT NULL", DB_INTEGER, 3);
+    expect_error(db, "INSERT INTO w(k, b) VALUES (9, NULL)", DB_CONSTRAINT);
+    expect_error(db, "SELECT a FROM w", DB_NOT_FOUND);
+    execute(db, "CHECKPOINT");
+    execute(db, "ALTER TABLE w ALTER COLUMN b DROP DEFAULT");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    expect_error(db, "INSERT INTO w(k) VALUES (8)", DB_CONSTRAINT);
+    sprintf(path, "%s.snap", dir);
+    CHECK(db_save_snapshot(db, path) == DB_OK);
+    CHECK(db_open_snapshot(&config, path, &copy) == DB_OK);
+    diagnostic_db = copy;
+    scalar(copy, "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'w'", DB_INTEGER, 5);
+    CHECK(db_close(copy) == DB_OK);
+    CHECK(remove(path) == 0);
+    diagnostic_db = db;
+    close_db(db);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("column change allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+/* UNIQUE constraints are checked at the end of each statement, kept in DSA
+ * Swiss maps through undo, TRUNCATE, VACUUM and column changes, and
+ * rebuilt from stored rows. */
+static void test_unique_constraints(void)
+{
+    const char *sql[] = {
+        "INSERT INTO u VALUES (10, 'k@x', 10, 10, 10), (11, 'l@x', 11, 11, 11)",
+        "UPDATE u SET email = CASE id WHEN 1 THEN 'b@x' WHEN 2 THEN 'a@x' END WHERE id < 3",
+        "DELETE FROM u WHERE id = 2"
+    };
+    char dir[] = "/tmp/dsadb-unique-XXXXXX", path[128];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db, *copy;
+    db_stmt_t *s;
+    db_status_t status;
+    size_t i, nth, before, failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE u(id INT PRIMARY KEY, email TEXT UNIQUE, a INT, b INT, "
+                "c INT UNIQUE NULLS NOT DISTINCT, UNIQUE (a, b))");
+    execute(db, "INSERT INTO u VALUES (1, 'a@x', 1, 1, NULL), (2, 'b@x', 1, NULL, 2), (3, NULL, 1, NULL, 3)");
+    execute(db, "BEGIN");
+    execute(db, sql[0]);
+    execute(db, sql[1]);
+    execute(db, "ROLLBACK");
+    failures = 0;
+    for (i = 0; i < 3; i++) {
+        for (nth = 1; nth < 300; nth++) {
+            before = fault.bytes;
+            execute(db, "BEGIN");
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, sql[i], &s);
+            if (status == DB_OK) status = db_execute(s);
+            fault.fail_at = 0;
+            db_finalize(s);
+            CHECK(status == DB_NOMEM || status == DB_OK);
+            execute(db, "ROLLBACK");
+            CHECK(before == fault.bytes);
+            if (status == DB_OK) break;
+            failures++;
+        }
+        CHECK(nth < 300);
+    }
+    /* A swap is fine at statement level; a lasting duplicate is not. */
+    CHECK(execute(db, sql[1]) == 2);
+    scalar(db, "SELECT id FROM u WHERE email = 'a@x'", DB_INTEGER, 2);
+    expect_error(db, "UPDATE u SET email = 'z@x' WHERE id < 3", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO u VALUES (4, 'c@x', 9, 9, NULL)", DB_CONSTRAINT);
+    CHECK(strstr(db_last_error(db)->message, "u_c_key") != NULL);
+    CHECK(execute(db, "INSERT INTO u VALUES (4, 'c@x', 1, NULL, 4)") == 1);
+    expect_error(db, "INSERT INTO u VALUES (5, 'd@x', 1, 1, 5)", DB_CONSTRAINT);
+    CHECK(execute(db, "INSERT INTO u VALUES (5, 'd@x', 1, 1, 5), (6, 'e@x', 2, 2, 6) "
+                      "ON CONFLICT DO NOTHING") == 1);
+    /* TRUNCATE, rollback and VACUUM keep the maps in step. */
+    execute(db, "BEGIN");
+    execute(db, "TRUNCATE u");
+    CHECK(execute(db, "INSERT INTO u VALUES (1, 'a@x', 1, 1, NULL)") == 1);
+    execute(db, "ROLLBACK");
+    expect_error(db, "INSERT INTO u VALUES (7, 'a@x', 7, 7, 7)", DB_CONSTRAINT);
+    CHECK(execute(db, "DELETE FROM u WHERE id IN (1, 3)") == 2);
+    execute(db, "VACUUM");
+    expect_error(db, "INSERT INTO u VALUES (7, 'e@x', 7, 7, 7)", DB_CONSTRAINT);
+    CHECK(execute(db, "UPDATE u SET email = 'f@x' WHERE id = 6") == 1);
+    CHECK(execute(db, "INSERT INTO u VALUES (7, 'e@x', 7, 7, 7)") == 1);
+    /* Column changes shift the constrained positions. */
+    execute(db, "ALTER TABLE u ADD COLUMN extra TEXT DEFAULT 'x'");
+    expect_error(db, "ALTER TABLE u DROP COLUMN email", DB_CONSTRAINT);
+    execute(db, "CREATE TABLE v(skip INT, k INT UNIQUE)");
+    execute(db, "INSERT INTO v VALUES (1, 1), (2, 2)");
+    execute(db, "ALTER TABLE v DROP COLUMN skip");
+    expect_error(db, "INSERT INTO v VALUES (2)", DB_CONSTRAINT);
+    execute(db, "BEGIN");
+    execute(db, "ALTER TABLE v ADD COLUMN skip2 INT");
+    execute(db, "ROLLBACK");
+    expect_error(db, "UPDATE v SET k = 1 WHERE k = 2", DB_CONSTRAINT);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+
+    /* Stored rows rebuild the maps after WAL replay and from snapshots. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE p(id INT PRIMARY KEY, code VARCHAR(4) UNIQUE, x INT, CONSTRAINT xs UNIQUE NULLS NOT DISTINCT (x))");
+    execute(db, "INSERT INTO p VALUES (1, 'aa', NULL), (2, 'bb', 2)");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    expect_error(db, "INSERT INTO p VALUES (3, 'aa', 3)", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO p VALUES (3, 'cc', NULL)", DB_CONSTRAINT);
+    execute(db, "CHECKPOINT");
+    CHECK(execute(db, "INSERT INTO p VALUES (3, 'cc', 3)") == 1);
+    sprintf(path, "%s.snap", dir);
+    CHECK(db_save_snapshot(db, path) == DB_OK);
+    CHECK(db_open_snapshot(&config, path, &copy) == DB_OK);
+    diagnostic_db = copy;
+    expect_error(copy, "INSERT INTO p VALUES (4, 'cc', 4)", DB_CONSTRAINT);
+    CHECK(row_count(copy, "SELECT * FROM information_schema.table_constraints WHERE constraint_type = 'UNIQUE'") == 2);
+    CHECK(db_close(copy) == DB_OK);
+    CHECK(remove(path) == 0);
+    diagnostic_db = db;
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    expect_error(db, "UPDATE p SET x = NULL WHERE id = 3", DB_CONSTRAINT);
+    close_db(db);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("UNIQUE allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_sql2023_literals(void)
+{
+    db_config_t config;
+    db_t *db;
+    db_config_init(&config);
+    db = open_db(&config);
+    /* T661 radix prefixes and T662 digit separators. */
+    scalar(db, "SELECT 0xFF + 0o17 + 0b101 + 0XA + 0B1", DB_INTEGER, 286);
+    scalar(db, "SELECT 1_000_000", DB_INTEGER, 1000000);
+    scalar(db, "SELECT 0x7FFF_FFFF", DB_INTEGER, 2147483647L);
+    scalar(db, "SELECT -0x8000_0000", DB_INTEGER, -2147483647L - 1);
+    scalar(db, "SELECT 0x8000_0000 = 2147483648", DB_BOOLEAN, 1);
+    scalar(db, "SELECT 0x7FFF_FFFF_FFFF_FFFF = 9223372036854775807", DB_BOOLEAN, 1);
+    scalar(db, "SELECT 1_000.000_5 = 1000.0005", DB_BOOLEAN, 1);
+    scalar(db, "SELECT 1_0e1_0 = 1e11", DB_BOOLEAN, 1);
+    scalar(db, "SELECT 00012", DB_INTEGER, 12);
+    expect_error(db, "SELECT 0x8000000000000000", DB_RANGE);
+    expect_error(db, "SELECT 1__0", DB_SYNTAX);
+    expect_error(db, "SELECT 1_", DB_SYNTAX);
+    expect_error(db, "SELECT 1._5", DB_SYNTAX);
+    expect_error(db, "SELECT 123abc", DB_SYNTAX);
+    expect_error(db, "SELECT 0x", DB_SYNTAX);
+    expect_error(db, "SELECT 0b102", DB_SYNTAX);
+    expect_error(db, "SELECT 1e", DB_SYNTAX);
+    /* Continued literals, Unicode escapes and national literals. */
+    scalar(db, "SELECT 'a'\n  -- it's\n'b''c' = 'ab''c'", DB_BOOLEAN, 1);
+    scalar(db, "SELECT 'a' /* x */\n/* ' */ 'b' = 'ab'", DB_BOOLEAN, 1);
+    expect_error(db, "SELECT 'a' 'b'", DB_SYNTAX);
+    scalar(db, "SELECT U&'d\\0061t\\+000061' = 'data'", DB_BOOLEAN, 1);
+    scalar(db, "SELECT OCTET_LENGTH(U&'!+01F600!!' UESCAPE '!')", DB_INTEGER, 5);
+    scalar(db, "SELECT CHAR_LENGTH(u&'\\00e9\\\\')", DB_INTEGER, 2);
+    scalar(db, "SELECT N'x' = 'x'", DB_BOOLEAN, 1);
+    expect_error(db, "SELECT U&'\\D800'", DB_SYNTAX);
+    expect_error(db, "SELECT U&'\\0000'", DB_SYNTAX);
+    expect_error(db, "SELECT U&'\\12'", DB_SYNTAX);
+    expect_error(db, "SELECT U&'x' UESCAPE '+'", DB_SYNTAX);
+    expect_error(db, "SELECT U&'x' UESCAPE 'ab'", DB_SYNTAX);
+    scalar(db, "SELECT DATE '2024-01-'\n'15' = DATE '2024-01-15'", DB_BOOLEAN, 1);
+    /* Exact values round half away from zero when assigned to integers. */
+    scalar(db, "SELECT CAST(2.5 AS INT)", DB_INTEGER, 3);
+    scalar(db, "SELECT CAST(-2.5 AS SMALLINT)", DB_INTEGER, -3);
+    scalar(db, "SELECT CAST(2.49 AS INT)", DB_INTEGER, 2);
+    scalar(db, "SELECT CAST(-0.4 AS INT)", DB_INTEGER, 0);
+    scalar(db, "SELECT CAST(1.5 AS BIGINT) = 2", DB_BOOLEAN, 1);
+    expect_error(db, "SELECT CAST(2147483647.5 AS INT)", DB_RANGE);
+    expect_error(db, "SELECT CAST(32767.5 AS SMALLINT)", DB_RANGE);
+    execute(db, "CREATE TABLE r(a INT)");
+    execute(db, "INSERT INTO r VALUES (1.5)");
+    scalar(db, "SELECT a FROM r", DB_INTEGER, 2);
+    close_db(db);
+}
+
+static void test_text_functions(void)
+{
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    db_status_t status;
+    size_t nth, before, failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    scalar(db, "SELECT INITCAP('hello wORLD-foo bar1baz') = 'Hello World-Foo Bar1baz'", DB_BOOLEAN, 1);
+    scalar(db, "SELECT TRANSLATE('hello', 'el', 'ip') = 'hippo' AND TRANSLATE('h\xc3\xa9llo', '\xc3\xa9l', 'E') = 'hEo'",
+           DB_BOOLEAN, 1);
+    scalar(db, "SELECT ASCII('A') + ASCII('\xc3\xa9') + ASCII('')", DB_INTEGER, 65 + 233);
+    scalar(db, "SELECT CHR(233) = '\xc3\xa9' AND CHR(66) = 'B'", DB_BOOLEAN, 1);
+    expect_error(db, "SELECT CHR(55296)", DB_RANGE);
+    scalar(db, "SELECT WIDTH_BUCKET(5, 0, 10, 5) * 100 + WIDTH_BUCKET(10, 0, 10, 5) * 10 + WIDTH_BUCKET(-1, 0, 10, 5)",
+           DB_INTEGER, 360);
+    scalar(db, "SELECT WIDTH_BUCKET(7.5, 10, 0, 4)", DB_INTEGER, 2);
+    expect_error(db, "SELECT WIDTH_BUCKET(1, 0, 10, 0)", DB_RANGE);
+    expect_error(db, "SELECT WIDTH_BUCKET(1, 5, 5, 2)", DB_RANGE);
+    scalar(db, "SELECT LOCALTIMESTAMP = CURRENT_TIMESTAMP AND LOCALTIME = CURRENT_TIME", DB_BOOLEAN, 1);
+    /* SIMILAR TO: anchored SQL regular expressions over bytes. */
+    scalar(db, "SELECT 'abc' SIMILAR TO '(a|b)+c' AND 'aab' SIMILAR TO 'a{2}b' AND NOT 'aaab' SIMILAR TO 'a{1,2}b'",
+           DB_BOOLEAN, 1);
+    scalar(db, "SELECT 'A1' SIMILAR TO '[[:UPPER:]][0-9]' AND '%' SIMILAR TO '!%' ESCAPE '!' AND "
+               "'abc' NOT SIMILAR TO 'b%'", DB_BOOLEAN, 1);
+    scalar(db, "SELECT NULL SIMILAR TO 'a'", DB_NULL, 0);
+    scalar(db, "SELECT REPEAT('a', 5000) || 'c' SIMILAR TO '(a|aa)*b'", DB_BOOLEAN, 0);
+    expect_error(db, "SELECT 'a' SIMILAR TO '(a'", DB_SYNTAX);
+    expect_error(db, "SELECT 'a' SIMILAR TO '[[:NOPE:]]'", DB_SYNTAX);
+    expect_error(db, "SELECT 'a' SIMILAR TO 'a{1001}'", DB_SYNTAX);
+    expect_error(db, "SELECT 'a' SIMILAR TO 'a' ESCAPE 'xy'", DB_RANGE);
+    failures = 0;
+    for (nth = 1; nth < 100; nth++) {
+        before = fault.bytes;
+        fault.calls = 0; fault.fail_at = nth;
+        s = NULL;
+        status = db_prepare(db, "SELECT 'abcabc' SIMILAR TO '(abc){2}|[x-z]%'", &s);
+        if (status == DB_OK) status = db_execute(s);
+        if (status == DB_OK) {
+            const db_batch_t *b;
+            while ((status = db_next(s, &b)) == DB_ROW) {}
+            if (status == DB_DONE) status = DB_OK;
+        }
+        fault.fail_at = 0;
+        db_finalize(s);
+        CHECK(status == DB_NOMEM || status == DB_OK);
+        CHECK(before == fault.bytes);
+        if (status == DB_OK && fault.calls < nth) break;
+        failures++;
+    }
+    CHECK(nth < 100);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("SIMILAR TO allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_generated_columns(void)
+{
+    const char *sql[] = {
+        "CREATE TABLE g2(a INT, b TEXT GENERATED ALWAYS AS (CAST(a AS TEXT) || 'x') STORED)",
+        "INSERT INTO p (id, price, qty) VALUES (10, 1.5, 2), (11, 2, NULL)",
+        "UPDATE p SET qty = qty + 1 WHERE id = 1",
+        "INSERT INTO p (id, price, qty) VALUES (1, 1, 1) ON CONFLICT (id) DO UPDATE SET qty = 50",
+        "MERGE INTO p USING (SELECT 20 AS id) AS s ON p.id = s.id WHEN NOT MATCHED THEN INSERT (id, price, qty) "
+        "VALUES (s.id, 1, 3)"
+    };
+    char dir[] = "/tmp/dsadb-generated-XXXXXX", path[160];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    db_status_t status;
+    size_t i, nth, before, failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE p(id INT PRIMARY KEY, price DECIMAL(8,2), qty INT, "
+                "total DECIMAL(12,2) GENERATED ALWAYS AS (price * qty) STORED, "
+                "tag TEXT GENERATED ALWAYS AS ('#' || CAST(id AS TEXT)) CHECK (tag <> '#99'))");
+    execute(db, "INSERT INTO p (id, price, qty) VALUES (1, 2.50, 4)");
+    failures = 0;
+    for (i = 0; i < 5; i++) {
+        execute(db, "BEGIN");
+        execute(db, sql[i]);
+        execute(db, "ROLLBACK");
+        for (nth = 1; nth < 400; nth++) {
+            before = fault.bytes;
+            execute(db, "BEGIN");
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, sql[i], &s);
+            if (status == DB_OK) status = db_execute(s);
+            fault.fail_at = 0;
+            db_finalize(s);
+            CHECK(status == DB_NOMEM || status == DB_OK);
+            execute(db, "ROLLBACK");
+            CHECK(before == fault.bytes);
+            if (status == DB_OK) break;
+            failures++;
+        }
+        CHECK(nth < 400);
+    }
+    scalar(db, "SELECT total = 10 FROM p WHERE id = 1", DB_BOOLEAN, 1);
+    CHECK(execute(db, "UPDATE p SET qty = 6 WHERE id = 1") == 1);
+    scalar(db, "SELECT total = 15 AND tag = '#1' FROM p", DB_BOOLEAN, 1);
+    CHECK(execute(db, "INSERT INTO p VALUES (2, 1, 1, DEFAULT, DEFAULT)") == 1);
+    CHECK(execute(db, "INSERT INTO p (id, price) VALUES (3, 1)") == 1);
+    scalar(db, "SELECT total FROM p WHERE id = 3", DB_NULL, 0);
+    CHECK(execute(db, "UPDATE p SET total = DEFAULT, qty = 2 WHERE id = 3") == 1);
+    scalar(db, "SELECT total = 2 FROM p WHERE id = 3", DB_BOOLEAN, 1);
+    expect_error(db, "INSERT INTO p VALUES (4, 1, 1, 9, DEFAULT)", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO p (id, total) VALUES (4, 9)", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO p SELECT 4, 1, 1, 1, 'x'", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO p OVERRIDING SYSTEM VALUE VALUES (4, 1, 1, 9, DEFAULT)", DB_CONSTRAINT);
+    expect_error(db, "UPDATE p SET total = 1", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO p (id, price, qty) VALUES (99, 1, 1)", DB_CONSTRAINT);
+    expect_error(db, "MERGE INTO p USING (SELECT 1 AS id) AS s ON p.id = s.id WHEN MATCHED THEN "
+                     "UPDATE SET tag = 'x'", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE p DROP COLUMN qty", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE p DROP COLUMN total", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE p RENAME COLUMN price TO cost", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE p ALTER COLUMN total SET DEFAULT 1", DB_CONSTRAINT);
+    expect_error(db, "CREATE TABLE bad(a INT, b INT GENERATED ALWAYS AS (b + 1))", DB_TYPE);
+    expect_error(db, "CREATE TABLE bad(a INT, b INT GENERATED ALWAYS AS (a), c INT GENERATED ALWAYS AS (b))",
+                 DB_TYPE);
+    expect_error(db, "CREATE TABLE bad(a INT, b INT GENERATED ALWAYS AS (a || 'x'))", DB_TYPE);
+    expect_error(db, "CREATE TABLE bad(a INT, b INT GENERATED ALWAYS AS (a + ?))", DB_TYPE);
+    expect_error(db, "CREATE TABLE bad(a INT, b INT PRIMARY KEY GENERATED ALWAYS AS (a))", DB_CONSTRAINT);
+    expect_error(db, "CREATE TABLE bad(a INT, b INT GENERATED BY DEFAULT AS (a))", DB_SYNTAX);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+
+    /* Expressions are stored, replayed and reloaded; DROP COLUMN shifts them. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE g(id INT PRIMARY KEY, a INT, b INT GENERATED ALWAYS AS (a * 2), c TEXT, "
+                "d INT GENERATED ALWAYS AS (a + 100))");
+    execute(db, "INSERT INTO g (id, a) VALUES (1, 5)");
+    execute(db, "ALTER TABLE g DROP COLUMN c");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    CHECK(execute(db, "INSERT INTO g (id, a) VALUES (2, 7)") == 1);
+    scalar(db, "SELECT SUM(b) + SUM(d) FROM g", DB_INTEGER, 236);
+    execute(db, "CHECKPOINT");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    CHECK(execute(db, "UPDATE g SET a = 1") == 2);
+    scalar(db, "SELECT SUM(b) + SUM(d) FROM g", DB_INTEGER, 206);
+    expect_error(db, "UPDATE g SET d = 1", DB_CONSTRAINT);
+    close_db(db);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("generated column allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+/* A stable digest of every row of the test schema, to compare states. */
+static long fk_digest(db_t *db)
+{
+    db_stmt_t *s;
+    const db_batch_t *b;
+    long total;
+    s = prepare(db, "SELECT CAST(COALESCE(SUM(id * 7 + COALESCE(u, 3)), 0) + "
+                    "(SELECT COALESCE(SUM(id * 11 + COALESCE(pid, 5) * 13 + COALESCE(pu, 2)), 0) FROM c) + "
+                    "(SELECT COALESCE(SUM(id * 17 + COALESCE(cid, 1)), 0) FROM g) + "
+                    "(SELECT COUNT(*) * 1000 FROM c) AS INT) FROM p");
+    CHECK(db_execute(s) == DB_OK);
+    CHECK(db_next(s, &b) == DB_ROW);
+    total = b->columns[0].integers[0];
+    db_finalize(s);
+    return total;
+}
+
+static void test_foreign_keys(void)
+{
+    const char *sql[] = {
+        "CREATE TABLE c3(id INT PRIMARY KEY, pid INT REFERENCES p ON DELETE CASCADE, "
+        "FOREIGN KEY (id) REFERENCES c(id))",
+        "INSERT INTO c (id, pid, pu, w) VALUES (10, 1, 10, 0), (11, 2, NULL, 0)",
+        "DELETE FROM p WHERE id = 1",
+        "UPDATE p SET id = 50, u = 60 WHERE id = 2",
+        "UPDATE c SET pu = 30 WHERE id = 1",
+        "MERGE INTO c USING (SELECT 12 AS id) AS s ON c.id = s.id WHEN NOT MATCHED THEN "
+        "INSERT (id, pid, pu, w) VALUES (s.id, 3, 30, 1)",
+        "INSERT INTO p VALUES (3, 31, 0) ON CONFLICT (id) DO UPDATE SET u = excluded.u"
+    };
+    char dir[] = "/tmp/dsadb-references-XXXXXX", path[160];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    db_status_t status;
+    size_t i, nth, before, failures;
+    long digest;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE p(id INT PRIMARY KEY, u INT UNIQUE, v INT)");
+    execute(db, "CREATE TABLE c(id INT PRIMARY KEY, pid INT REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, "
+                "pu INT DEFAULT 30 REFERENCES p(u) ON DELETE SET DEFAULT ON UPDATE SET NULL, "
+                "w INT CHECK (w < 100), tag TEXT GENERATED ALWAYS AS ('c' || CAST(pid AS TEXT)) STORED)");
+    execute(db, "CREATE TABLE g(id INT PRIMARY KEY, cid INT REFERENCES c ON DELETE SET NULL)");
+    execute(db, "INSERT INTO p VALUES (1, 10, 0), (2, 20, 0), (3, 30, 0)");
+    execute(db, "INSERT INTO c (id, pid, pu, w) VALUES (1, 1, 20, 0), (2, 2, 10, 0), (3, 1, NULL, 0)");
+    execute(db, "INSERT INTO g VALUES (1, 1), (2, 3), (3, NULL)");
+    failures = 0;
+    for (i = 0; i < sizeof(sql) / sizeof(*sql); i++) {
+        execute(db, "BEGIN");
+        s = prepare(db, sql[i]);
+        CHECK(db_execute(s) == DB_OK);
+        db_finalize(s);
+        execute(db, "ROLLBACK");
+        for (nth = 1; nth < 500; nth++) {
+            before = fault.bytes;
+            execute(db, "BEGIN");
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, sql[i], &s);
+            if (status == DB_OK) status = db_execute(s);
+            fault.fail_at = 0;
+            db_finalize(s);
+            CHECK(status == DB_NOMEM || status == DB_OK);
+            execute(db, "ROLLBACK");
+            CHECK(before == fault.bytes);
+            if (status == DB_OK) break;
+            failures++;
+        }
+        CHECK(nth < 500);
+    }
+    /* Autocommit: a statement that fails part way leaves no trace. */
+    for (i = 2; i < 4; i++) {
+        digest = fk_digest(db);
+        for (nth = 1; nth < 500; nth++) {
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, sql[i], &s);
+            if (status == DB_OK) status = db_execute(s);
+            fault.fail_at = 0;
+            db_finalize(s);
+            CHECK(status == DB_NOMEM || status == DB_OK);
+            if (status == DB_OK) break;
+            CHECK(fk_digest(db) == digest);
+            failures++;
+        }
+        CHECK(nth < 500);
+    }
+    /* DELETE p.1 cascaded to c rows 1 and 3, and g's references to them became NULL;
+     * UPDATE p 2 -> 50 cascaded c.pid and set c.pu = NULL where it referenced u = 20. */
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM c", DB_INTEGER, 1);
+    scalar(db, "SELECT pid * 100 + COALESCE(pu, 7) FROM c WHERE id = 2", DB_INTEGER, 5000 + 30);
+    scalar(db, "SELECT tag = 'c50' FROM c", DB_BOOLEAN, 1);
+    scalar(db, "SELECT CAST(COUNT(cid) AS INT) FROM g", DB_INTEGER, 0);
+    expect_error(db, "INSERT INTO c (id, pid) VALUES (5, 99)", DB_CONSTRAINT);
+    expect_error(db, "UPDATE c SET pid = 99", DB_CONSTRAINT);
+    expect_error(db, "DELETE FROM p WHERE id = 3", DB_CONSTRAINT); /* SET DEFAULT 30 would dangle */
+    expect_error(db, "DROP TABLE p", DB_CONSTRAINT);
+    expect_error(db, "TRUNCATE p", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE c DROP COLUMN pid", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE p DROP COLUMN u", DB_CONSTRAINT);
+    expect_error(db, "CREATE TABLE bad(a INT REFERENCES missing)", DB_NOT_FOUND);
+    expect_error(db, "CREATE TABLE bad(a INT REFERENCES p(v))", DB_CONSTRAINT);
+    expect_error(db, "CREATE TABLE bad(a TEXT REFERENCES p)", DB_CONSTRAINT);
+    expect_error(db, "CREATE TABLE bad(a INT, b INT, FOREIGN KEY (a, b) REFERENCES p)", DB_CONSTRAINT);
+    expect_error(db, "CREATE TABLE bad(a INT, g INT GENERATED ALWAYS AS (a) STORED REFERENCES p ON DELETE SET NULL)",
+                 DB_CONSTRAINT);
+    /* Deleting the last reference makes the parent removable; children drop first. */
+    execute(db, "BEGIN");
+    execute(db, "DROP TABLE g");
+    execute(db, "DROP TABLE c");
+    CHECK(execute(db, "DELETE FROM p") == 2);
+    execute(db, "DROP TABLE p");
+    execute(db, "ROLLBACK");
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.referential_constraints", DB_INTEGER, 3);
+    /* The cascade on pid removes c.2 before SET DEFAULT on pu would matter. */
+    execute(db, "BEGIN");
+    CHECK(execute(db, "DELETE FROM p") == 2);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM c", DB_INTEGER, 0);
+    execute(db, "ROLLBACK");
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM c", DB_INTEGER, 1);
+    /* A self-referencing chain cascades level by level. */
+    execute(db, "CREATE TABLE tree(id INT PRIMARY KEY, up INT REFERENCES tree ON DELETE CASCADE)");
+    execute(db, "INSERT INTO tree VALUES (1, NULL)");
+    execute(db, "INSERT INTO tree SELECT x, x - 1 FROM generate_series(2, 300) AS s(x)");
+    CHECK(execute(db, "DELETE FROM tree WHERE id = 150") == 1);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM tree", DB_INTEGER, 149);
+    /* The integrity check knows DOUBLE columns, sequences and identities. */
+    execute(db, "CREATE TABLE dbl(x DOUBLE PRECISION, id INT GENERATED ALWAYS AS IDENTITY)");
+    execute(db, "INSERT INTO dbl (x) VALUES (1.5)");
+    execute(db, "CREATE SEQUENCE seq_check");
+    CHECK(db_integrity_check(db) == DB_OK);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+
+    /* Constraints are logged, replayed and checkpointed; a log record names
+     * the parent as it was, and DROP COLUMN renumbers referenced columns. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE p(x INT, id INT PRIMARY KEY, u INT, k INT UNIQUE)");
+    execute(db, "BEGIN");
+    execute(db, "CREATE TABLE c(id INT PRIMARY KEY, pid INT REFERENCES p ON DELETE CASCADE, "
+                "pk INT REFERENCES p(k) ON UPDATE CASCADE)");
+    execute(db, "ALTER TABLE p RENAME TO parent");
+    execute(db, "INSERT INTO parent VALUES (0, 1, 0, 10), (0, 2, 0, 20)");
+    execute(db, "INSERT INTO c VALUES (1, 1, 10), (2, 2, 20)");
+    execute(db, "COMMIT");
+    execute(db, "ALTER TABLE parent DROP COLUMN x");
+    execute(db, "BEGIN");
+    execute(db, "ALTER TABLE parent DROP COLUMN u");
+    execute(db, "ROLLBACK");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    CHECK(execute(db, "UPDATE parent SET k = 21 WHERE id = 2") == 1);
+    scalar(db, "SELECT pk FROM c WHERE id = 2", DB_INTEGER, 21);
+    expect_error(db, "INSERT INTO c VALUES (3, 3, NULL)", DB_CONSTRAINT);
+    execute(db, "CHECKPOINT");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    CHECK(db_integrity_check(db) == DB_OK);
+    CHECK(execute(db, "DELETE FROM parent WHERE id = 1") == 1);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM c", DB_INTEGER, 1);
+    expect_error(db, "UPDATE c SET pk = 99", DB_CONSTRAINT);
+    expect_error(db, "DROP TABLE parent", DB_CONSTRAINT);
+    close_db(db);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("foreign key allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_constraint_changes(void)
+{
+    const char *sql[] = {
+        "ALTER TABLE p ADD CONSTRAINT small CHECK (v < 1000)",
+        "ALTER TABLE p ADD CONSTRAINT pv UNIQUE (v)",
+        "ALTER TABLE c ADD CONSTRAINT c_p FOREIGN KEY (pid) REFERENCES p ON DELETE CASCADE",
+        "ALTER TABLE p DROP CONSTRAINT positive",
+        "ALTER TABLE p DROP CONSTRAINT pu",
+        "ALTER TABLE c DROP CONSTRAINT c_pu_fkey"
+    };
+    char dir[] = "/tmp/dsadb-constraints-XXXXXX", path[160];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    db_status_t status;
+    size_t i, nth, before, failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE p(id INT PRIMARY KEY, u INT, v INT, CONSTRAINT positive CHECK (v > 0), "
+                "CONSTRAINT pu UNIQUE (u))");
+    execute(db, "CREATE TABLE c(id INT PRIMARY KEY, pid INT, pu INT REFERENCES p(id))");
+    execute(db, "INSERT INTO p VALUES (1, 10, 5), (2, 20, 6)");
+    execute(db, "INSERT INTO c VALUES (1, 1, 1), (2, 2, NULL)");
+    failures = 0;
+    for (i = 0; i < sizeof(sql) / sizeof(*sql); i++) {
+        execute(db, "BEGIN");
+        execute(db, sql[i]);
+        execute(db, "ROLLBACK");
+        for (nth = 1; nth < 300; nth++) {
+            before = fault.bytes;
+            execute(db, "BEGIN");
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, sql[i], &s);
+            if (status == DB_OK) status = db_execute(s);
+            fault.fail_at = 0;
+            db_finalize(s);
+            CHECK(status == DB_NOMEM || status == DB_OK);
+            execute(db, "ROLLBACK");
+            CHECK(before == fault.bytes);
+            if (status == DB_OK) break;
+            failures++;
+        }
+        CHECK(nth < 300);
+    }
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.table_constraints", DB_INTEGER, 5);
+    /* Autocommit: a failure part way keeps the constraint list as it was. */
+    for (nth = 1; nth < 300; nth++) {
+        fault.calls = 0; fault.fail_at = nth;
+        s = NULL;
+        status = db_prepare(db, "ALTER TABLE p ADD CONSTRAINT pv UNIQUE (v)", &s);
+        if (status == DB_OK) status = db_execute(s);
+        fault.fail_at = 0;
+        db_finalize(s);
+        CHECK(status == DB_NOMEM || status == DB_OK);
+        if (status == DB_OK) break;
+        scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.table_constraints", DB_INTEGER, 5);
+        failures++;
+    }
+    CHECK(nth < 300);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.table_constraints", DB_INTEGER, 6);
+    expect_error(db, "INSERT INTO p VALUES (3, 30, 5)", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE p ADD CONSTRAINT big CHECK (v > 5)", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE p ADD CONSTRAINT pv CHECK (v > 0)", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE p ADD CONSTRAINT pk_p CHECK (v > 0)", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE p ADD CHECK (v > (SELECT 1))", DB_TYPE);
+    expect_error(db, "ALTER TABLE p ADD CHECK (v)", DB_TYPE);
+    expect_error(db, "ALTER TABLE p ADD UNIQUE (missing)", DB_NOT_FOUND);
+    expect_error(db, "ALTER TABLE c ADD FOREIGN KEY (pid) REFERENCES p(u, v)", DB_CONSTRAINT);
+    execute(db, "INSERT INTO c VALUES (3, 9, NULL)");
+    expect_error(db, "ALTER TABLE c ADD FOREIGN KEY (pid) REFERENCES p", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE p DROP CONSTRAINT pk_p", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE p DROP CONSTRAINT missing", DB_NOT_FOUND);
+    expect_error(db, "ALTER TABLE p DROP CONSTRAINT pu CASCADE", DB_SYNTAX);
+    execute(db, "ALTER TABLE p DROP CONSTRAINT IF EXISTS missing");
+    expect_error(db, "ALTER TABLE p ADD PRIMARY KEY (u)", DB_SYNTAX);
+    execute(db, "BEGIN");
+    execute(db, "CREATE TABLE fresh(a INT)");
+    expect_error(db, "ALTER TABLE fresh ADD CHECK (a > 0)", DB_STATE);
+    execute(db, "ROLLBACK");
+    /* A prepared write sees a new CHECK only after it is prepared again. */
+    s = prepare(db, "INSERT INTO p VALUES (?, ?, ?)");
+    execute(db, "ALTER TABLE p ADD CONSTRAINT under CHECK (v < 50)");
+    CHECK(db_bind_integer(s, 1, 7) == DB_OK && db_bind_integer(s, 2, 70) == DB_OK && db_bind_integer(s, 3, 60) == DB_OK);
+    CHECK(db_execute(s) == DB_STATE);
+    db_finalize(s);
+    expect_error(db, "INSERT INTO p VALUES (7, 70, 60)", DB_CONSTRAINT);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+
+    /* Logged changes replay with names and column places as they were. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE p(a INT, id INT PRIMARY KEY, b INT, k INT UNIQUE, v INT)");
+    execute(db, "INSERT INTO p VALUES (0, 1, 0, 10, 5), (0, 2, 0, 20, 6)");
+    execute(db, "BEGIN");
+    execute(db, "CREATE TABLE c(id INT PRIMARY KEY, pk INT REFERENCES p(k) ON UPDATE CASCADE)");
+    execute(db, "ALTER TABLE p DROP COLUMN a");
+    execute(db, "INSERT INTO c VALUES (1, 10)");
+    execute(db, "COMMIT");
+    execute(db, "BEGIN");
+    execute(db, "ALTER TABLE p ADD CONSTRAINT vcheck CHECK (v < 100)");
+    execute(db, "ALTER TABLE p ADD CONSTRAINT pv UNIQUE (v)");
+    execute(db, "CREATE TABLE d(id INT PRIMARY KEY, pv INT)");
+    execute(db, "COMMIT");
+    execute(db, "INSERT INTO d VALUES (1, 6)");
+    execute(db, "BEGIN");
+    execute(db, "ALTER TABLE d ADD CONSTRAINT d_pv FOREIGN KEY (pv) REFERENCES p(v) ON DELETE SET NULL");
+    execute(db, "ALTER TABLE p DROP COLUMN b");
+    execute(db, "ALTER TABLE p RENAME TO parent");
+    execute(db, "COMMIT");
+    execute(db, "ALTER TABLE parent DROP CONSTRAINT vcheck");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    CHECK(db_integrity_check(db) == DB_OK);
+    CHECK(execute(db, "UPDATE parent SET k = 11 WHERE id = 1") == 1);
+    scalar(db, "SELECT pk FROM c", DB_INTEGER, 11);
+    CHECK(execute(db, "DELETE FROM parent WHERE id = 2") == 1);
+    scalar(db, "SELECT pv FROM d", DB_NULL, 0);
+    CHECK(execute(db, "INSERT INTO parent VALUES (3, 30, 500)") == 1);
+    expect_error(db, "INSERT INTO parent VALUES (4, 40, 500)", DB_CONSTRAINT);
+    execute(db, "CHECKPOINT");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    CHECK(db_integrity_check(db) == DB_OK);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.referential_constraints", DB_INTEGER, 2);
+    expect_error(db, "INSERT INTO d VALUES (2, 77)", DB_CONSTRAINT);
+    close_db(db);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("constraint change allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_sequences(void)
+{
+    const char *sql[] = {
+        "CREATE SEQUENCE s2 AS INTEGER START 10 INCREMENT BY 5 MAXVALUE 100 CYCLE",
+        "SELECT NEXT VALUE FOR s, nextval('s'), currval('s') FROM generate_series(1, 3)",
+        "INSERT INTO t (v) VALUES ('x'), ('y')",
+        "ALTER SEQUENCE s RESTART WITH 50 INCREMENT BY 2",
+        "MERGE INTO t USING (SELECT 'm' AS v) AS src ON t.v = src.v WHEN NOT MATCHED THEN INSERT (v) VALUES (src.v)"
+    };
+    char dir[] = "/tmp/dsadb-sequence-XXXXXX", path[160];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db, *copy;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t i, nth, before, failures, rows;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE SEQUENCE s");
+    execute(db, "CREATE TABLE t(id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v TEXT)");
+    failures = 0;
+    for (i = 0; i < 5; i++) {
+        /* Grow the journal and catalog to their working sizes first. */
+        execute(db, "BEGIN");
+        s = prepare(db, sql[i]);
+        CHECK(db_execute(s) == DB_OK);
+        while (db_column_count(s) && db_next(s, &b) == DB_ROW) {}
+        db_finalize(s);
+        execute(db, "ROLLBACK");
+        for (nth = 1; nth < 400; nth++) {
+            before = fault.bytes;
+            execute(db, "BEGIN");
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, sql[i], &s);
+            if (status == DB_OK) status = db_execute(s);
+            if (status == DB_OK && db_column_count(s)) {
+                while ((status = db_next(s, &b)) == DB_ROW) {}
+                if (status == DB_DONE) status = DB_OK;
+            }
+            fault.fail_at = 0;
+            db_finalize(s);
+            CHECK(status == DB_NOMEM || status == DB_OK);
+            execute(db, "ROLLBACK");
+            CHECK(before == fault.bytes);
+            if (status == DB_OK) break;
+            failures++;
+        }
+        CHECK(nth < 400);
+    }
+    /* NEXTVAL is not undone by ROLLBACK; ALTER SEQUENCE is. */
+    scalar(db, "SELECT nextval('s') > 3", DB_BOOLEAN, 1);
+    execute(db, "ALTER SEQUENCE s RESTART WITH 7");
+    scalar(db, "SELECT CAST(NEXT VALUE FOR s AS INT)", DB_INTEGER, 7);
+    scalar(db, "SELECT CAST(currval('s') AS INT)", DB_INTEGER, 7);
+    execute(db, "BEGIN");
+    execute(db, "ALTER SEQUENCE s RESTART WITH 1 INCREMENT BY 100");
+    scalar(db, "SELECT CAST(nextval('s') AS INT)", DB_INTEGER, 1);
+    execute(db, "ROLLBACK");
+    scalar(db, "SELECT CAST(nextval('s') AS INT)", DB_INTEGER, 8);
+    scalar(db, "SELECT CAST(setval('s', 20) AS INT) + CAST(nextval('s') AS INT)", DB_INTEGER, 41);
+    scalar(db, "SELECT CAST(setval('s', 30, FALSE) AS INT) + CAST(nextval('s') AS INT)", DB_INTEGER, 60);
+    execute(db, "CREATE SEQUENCE c AS SMALLINT START 3 INCREMENT -1 MINVALUE 2 MAXVALUE 3 CYCLE");
+    scalar(db, "SELECT SUM(NEXT VALUE FOR c) FROM generate_series(1, 5)", DB_INTEGER, 13);
+    execute(db, "CREATE SEQUENCE lim MAXVALUE 2");
+    scalar(db, "SELECT CAST(nextval('lim') + nextval('lim') AS INT)", DB_INTEGER, 3);
+    expect_error(db, "SELECT nextval('lim')", DB_RANGE);
+    expect_error(db, "SELECT currval('c2')", DB_NOT_FOUND);
+    execute(db, "CREATE SEQUENCE fresh");
+    expect_error(db, "SELECT currval('fresh')", DB_STATE);
+    expect_error(db, "CREATE SEQUENCE bad INCREMENT 0", DB_RANGE);
+    expect_error(db, "CREATE SEQUENCE bad AS SMALLINT MAXVALUE 40000", DB_RANGE);
+    expect_error(db, "CREATE SEQUENCE bad START 5 MAXVALUE 4", DB_RANGE);
+    expect_error(db, "CREATE SEQUENCE s", DB_CONSTRAINT);
+    execute(db, "CREATE SEQUENCE IF NOT EXISTS s");
+    expect_error(db, "SELECT * FROM s", DB_TYPE);
+    expect_error(db, "DROP TABLE s", DB_CONSTRAINT);
+    expect_error(db, "DROP SEQUENCE t", DB_CONSTRAINT);
+    expect_error(db, "SELECT nextval('t')", DB_TYPE);
+    expect_error(db, "CREATE TABLE bad(a INT CHECK (a < nextval('s')))", DB_TYPE);
+    CHECK(row_count(db, "SELECT * FROM information_schema.sequences") == 4);
+    /* A prepared NEXTVAL needs its sequence. */
+    s = prepare(db, "SELECT nextval('fresh')");
+    execute(db, "DROP SEQUENCE fresh");
+    CHECK(db_execute(s) == DB_STATE);
+    db_finalize(s);
+    /* Identity columns: ALWAYS takes only DEFAULT unless overridden. */
+    execute(db, "DELETE FROM t");
+    CHECK(execute(db, "INSERT INTO t (v) VALUES ('a'), ('b')") == 2);
+    CHECK(execute(db, "INSERT INTO t VALUES (DEFAULT, 'c')") == 1);
+    expect_error(db, "INSERT INTO t VALUES (100, 'd')", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO t SELECT 100, 'd'", DB_CONSTRAINT);
+    expect_error(db, "UPDATE t SET id = 5", DB_CONSTRAINT);
+    CHECK(execute(db, "INSERT INTO t OVERRIDING SYSTEM VALUE VALUES (100, 'd')") == 1);
+    CHECK(execute(db, "INSERT INTO t OVERRIDING USER VALUE VALUES (200, 'e')") == 1);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE id = 200", DB_INTEGER, 0);
+    CHECK(execute(db, "UPDATE t SET id = DEFAULT WHERE v = 'e'") == 1);
+    CHECK(execute(db, "ALTER TABLE t ALTER COLUMN id SET GENERATED BY DEFAULT RESTART WITH 1000") == 0);
+    CHECK(execute(db, "INSERT INTO t VALUES (300, 'f')") == 1);
+    CHECK(execute(db, "INSERT INTO t (v) VALUES ('g')") == 1);
+    scalar(db, "SELECT id FROM t WHERE v = 'g'", DB_INTEGER, 1000);
+    execute(db, "BEGIN");
+    execute(db, "TRUNCATE t RESTART IDENTITY");
+    CHECK(execute(db, "INSERT INTO t (v) VALUES ('h')") == 1);
+    scalar(db, "SELECT id FROM t", DB_INTEGER, 1);
+    execute(db, "ROLLBACK");
+    CHECK(execute(db, "INSERT INTO t (v) VALUES ('i')") == 1);
+    scalar(db, "SELECT id FROM t WHERE v = 'i'", DB_INTEGER, 1001);
+    expect_error(db, "ALTER TABLE t DROP COLUMN id", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE t ALTER COLUMN v RESTART", DB_CONSTRAINT);
+    expect_error(db, "CREATE TABLE two(a INT GENERATED ALWAYS AS IDENTITY, b INT GENERATED ALWAYS AS IDENTITY)",
+                 DB_CONSTRAINT);
+    CHECK(execute(db, "CREATE TABLE g(a INT, b INT GENERATED ALWAYS AS (a * 2) STORED)") == 0);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+
+    /* Live storage: states survive reopening, checkpoints and snapshots. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE SEQUENCE s START 10");
+    execute(db, "CREATE TABLE t(id BIGINT GENERATED BY DEFAULT AS IDENTITY (START WITH 5), v INT)");
+    scalar(db, "SELECT CAST(nextval('s') AS INT)", DB_INTEGER, 10);
+    CHECK(execute(db, "INSERT INTO t (v) VALUES (1), (2)") == 2);
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    scalar(db, "SELECT CAST(nextval('s') AS INT)", DB_INTEGER, 11);
+    CHECK(execute(db, "INSERT INTO t (v) VALUES (3)") == 1);
+    scalar(db, "SELECT CAST(MAX(id) AS INT) FROM t", DB_INTEGER, 7);
+    execute(db, "ALTER SEQUENCE s INCREMENT BY 10");
+    execute(db, "BEGIN");
+    execute(db, "ALTER SEQUENCE s RESTART WITH 500");
+    execute(db, "ROLLBACK");
+    execute(db, "ALTER TABLE t ALTER COLUMN id SET GENERATED ALWAYS");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    scalar(db, "SELECT CAST(nextval('s') AS INT)", DB_INTEGER, 21);
+    expect_error(db, "INSERT INTO t VALUES (1, 1)", DB_CONSTRAINT);
+    execute(db, "CHECKPOINT");
+    scalar(db, "SELECT CAST(nextval('s') AS INT)", DB_INTEGER, 31);
+    sprintf(path, "%s.snap", dir);
+    CHECK(db_save_snapshot(db, path) == DB_OK);
+    CHECK(db_open_snapshot(&config, path, &copy) == DB_OK);
+    diagnostic_db = copy;
+    scalar(copy, "SELECT CAST(nextval('s') AS INT) > 31", DB_BOOLEAN, 1);
+    CHECK(execute(copy, "INSERT INTO t (v) VALUES (4)") == 1);
+    scalar(copy, "SELECT CAST(MAX(id) AS INT) > 7 FROM t", DB_BOOLEAN, 1);
+    expect_error(copy, "INSERT INTO t VALUES (1, 1)", DB_CONSTRAINT);
+    CHECK(db_close(copy) == DB_OK);
+    CHECK(remove(path) == 0);
+    diagnostic_db = db;
+    execute(db, "DROP SEQUENCE s");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    expect_error(db, "SELECT nextval('s')", DB_NOT_FOUND);
+    rows = row_count(db, "SELECT * FROM t");
+    CHECK(rows == 3);
+    close_db(db);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("sequence allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_lateral(void)
+{
+    const char *sql[] = {
+        "SELECT c.name, t.amount FROM c, LATERAL (SELECT o.amount FROM o WHERE o.cid = c.id "
+        "ORDER BY o.amount DESC LIMIT 2) AS t",
+        "SELECT c.name, s.total FROM c LEFT JOIN LATERAL (SELECT SUM(o.amount) AS total FROM o "
+        "WHERE o.cid = c.id AND o.amount > 4) AS s ON s.total IS NOT NULL ORDER BY c.name",
+        "SELECT c.id, g.value, x.label FROM c CROSS JOIN LATERAL (SELECT value FROM generate_series(1, c.id)) AS g "
+        "JOIN LATERAL (SELECT c.name || CAST(g.value AS TEXT) AS label) AS x ON TRUE"
+    };
+    size_t expected[3];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t i, nth, before, failures, rows;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    config.batch_rows = 2;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE c(id INT PRIMARY KEY, name TEXT)");
+    execute(db, "CREATE TABLE o(id INT PRIMARY KEY, cid INT, amount INT)");
+    execute(db, "INSERT INTO c VALUES (1, 'ann'), (2, 'bob'), (3, 'cy')");
+    execute(db, "INSERT INTO o VALUES (10, 1, 5), (11, 1, 50), (12, 1, 20), (13, 2, 7), (14, 2, 3)");
+    for (i = 0; i < 3; i++) expected[i] = row_count(db, sql[i]);
+    CHECK(expected[0] == 4 && expected[1] == 3 && expected[2] == 6);
+    failures = 0;
+    for (i = 0; i < 3; i++) {
+        for (nth = 1; nth < 2000; nth++) {
+            before = fault.bytes;
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, sql[i], &s);
+            if (status == DB_OK) status = db_execute(s);
+            rows = 0;
+            if (status == DB_OK) {
+                while ((status = db_next(s, &b)) == DB_ROW) rows += b->row_count;
+            }
+            fault.fail_at = 0;
+            CHECK(status == DB_NOMEM || (status == DB_DONE && rows == expected[i]));
+            db_finalize(s);
+            CHECK(before == fault.bytes);
+            if (status == DB_DONE && fault.calls < nth) break;
+            failures++;
+        }
+        CHECK(nth < 2000);
+    }
+    scalar(db, "SELECT SUM(t.amount) FROM c, LATERAL (SELECT o.amount FROM o WHERE o.cid = c.id "
+               "ORDER BY o.amount DESC LIMIT 2) AS t", DB_INTEGER, 80);
+    scalar(db, "SELECT COUNT(*) FROM c LEFT JOIN LATERAL (SELECT o.id FROM o WHERE o.cid = c.id) AS t ON TRUE "
+               "WHERE t.id IS NULL", DB_INTEGER, 1);
+    /* Parameters, re-execution and an early stop restart every prefix. */
+    s = prepare(db, "SELECT c.id, t.amount FROM c, LATERAL (SELECT o.amount FROM o WHERE o.cid = c.id "
+                    "AND o.amount > ?) AS t ORDER BY c.id LIMIT ?");
+    CHECK(db_parameter_count(s) == 2);
+    CHECK(db_bind_integer(s, 1, 4) == DB_OK && db_bind_integer(s, 2, 1) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 1 && b->columns[0].integers[0] == 1);
+    db_reset(s);
+    CHECK(db_bind_integer(s, 1, 6) == DB_OK && db_bind_integer(s, 2, 10) == DB_OK);
+    CHECK(db_execute(s) == DB_OK);
+    rows = 0;
+    while ((status = db_next(s, &b)) == DB_ROW) rows += b->row_count;
+    CHECK(status == DB_DONE && rows == 3);
+    db_finalize(s);
+    scalar(db, "SELECT SUM((SELECT t.v FROM (SELECT 1 AS k) AS one, LATERAL (SELECT c.id * one.k AS v) AS t)) "
+               "FROM c", DB_INTEGER, 6);
+    expect_error(db, "SELECT * FROM c, LATERAL (SELECT * FROM o WHERE o.cid = later.id) AS t, c AS later",
+                 DB_NOT_FOUND);
+    expect_error(db, "SELECT * FROM c RIGHT JOIN LATERAL (SELECT 1 AS one) AS t ON TRUE", DB_SYNTAX);
+    expect_error(db, "SELECT * FROM c, LATERAL o", DB_SYNTAX);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("LATERAL allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_ordered_aggregates(void)
+{
+    const char *sql[] = {
+        "SELECT g, LISTAGG(s, ',') WITHIN GROUP (ORDER BY x DESC), PERCENTILE_CONT(0.5) WITHIN GROUP "
+        "(ORDER BY x), MODE() WITHIN GROUP (ORDER BY s) FROM p GROUP BY g",
+        "SELECT LISTAGG(DISTINCT s, '|'), PERCENTILE_DISC(0.75) WITHIN GROUP (ORDER BY s), MEDIAN(x) FROM p",
+        "SELECT g, STRING_AGG(s, '; ' ORDER BY s DESC) FILTER (WHERE x > 1) FROM p GROUP BY g ORDER BY 2 LIMIT 2"
+    };
+    size_t expected[3];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t i, pass, nth, before, failures, rows;
+    failures = 0;
+    for (pass = 0; pass < 2; pass++) {
+        memset(&fault, 0, sizeof(fault));
+        db_config_init(&config);
+        config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+        config.batch_rows = 2;
+        db = open_db(&config);
+        db_set_sort_memory(db, pass);
+        execute(db, "CREATE TABLE p(id INT PRIMARY KEY, g INT, x INT, s TEXT)");
+        execute(db, "INSERT INTO p VALUES (1, 1, 3, 'c'), (2, 1, 1, 'a'), (3, 1, 2, NULL), (4, 2, 5, 'e'), "
+                    "(5, 2, 5, 'e'), (6, 2, 4, 'dd'), (7, 3, NULL, NULL)");
+        for (i = 0; i < 3; i++) expected[i] = row_count(db, sql[i]);
+        CHECK(expected[0] == 3 && expected[1] == 1 && expected[2] == 2);
+        for (i = 0; i < 3; i++) {
+            for (nth = 1; nth < 2000; nth++) {
+                before = fault.bytes;
+                fault.calls = 0; fault.fail_at = nth;
+                s = NULL;
+                status = db_prepare(db, sql[i], &s);
+                if (status == DB_OK) status = db_execute(s);
+                rows = 0;
+                if (status == DB_OK) {
+                    while ((status = db_next(s, &b)) == DB_ROW) rows += b->row_count;
+                }
+                fault.fail_at = 0;
+                CHECK(status == DB_NOMEM || (status == DB_DONE && rows == expected[i]));
+                db_finalize(s);
+                CHECK(before == fault.bytes);
+                if (status == DB_DONE && fault.calls < nth) break;
+                failures++;
+            }
+            CHECK(nth < 2000);
+        }
+        scalar(db, "SELECT LISTAGG(s, ',') WITHIN GROUP (ORDER BY x DESC) = 'e,e,dd,c,a' FROM p", DB_BOOLEAN, 1);
+        scalar(db, "SELECT LISTAGG(s) WITHIN GROUP (ORDER BY s NULLS FIRST) = 'acddee' FROM p", DB_BOOLEAN, 1);
+        scalar(db, "SELECT LISTAGG(DISTINCT s, ',' ON OVERFLOW TRUNCATE '...' WITHOUT COUNT) = 'a,c,dd,e' FROM p",
+               DB_BOOLEAN, 1);
+        scalar(db, "SELECT STRING_AGG(s, '-' ORDER BY id DESC) = 'dd-e-e-a-c' FROM p", DB_BOOLEAN, 1);
+        scalar(db, "SELECT LISTAGG(s, ',') FROM p WHERE g = 3", DB_NULL, 0);
+        scalar(db, "SELECT COUNT(*) FROM (SELECT g, LISTAGG(s, ',') AS l FROM p GROUP BY g) AS t "
+                   "WHERE l IS NULL", DB_INTEGER, 1);
+        scalar(db, "SELECT PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY x DESC) = 4.75e0 FROM p", DB_BOOLEAN, 1);
+        scalar(db, "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x) = 3.5e0 FROM p", DB_BOOLEAN, 1);
+        scalar(db, "SELECT PERCENTILE_DISC(0) WITHIN GROUP (ORDER BY x) FROM p", DB_INTEGER, 1);
+        scalar(db, "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x) FROM p", DB_INTEGER, 3);
+        scalar(db, "SELECT PERCENTILE_DISC(1) WITHIN GROUP (ORDER BY x) FROM p", DB_INTEGER, 5);
+        scalar(db, "SELECT MODE() WITHIN GROUP (ORDER BY x) FROM p", DB_INTEGER, 5);
+        scalar(db, "SELECT MODE() WITHIN GROUP (ORDER BY x DESC) FROM p WHERE g = 1", DB_INTEGER, 3);
+        scalar(db, "SELECT MEDIAN(x) = 3.5e0 FROM p", DB_BOOLEAN, 1);
+        s = prepare(db, "SELECT g FROM p GROUP BY g HAVING PERCENTILE_DISC(?) WITHIN GROUP (ORDER BY x) > 2 ORDER BY g");
+        CHECK(db_bind_decimal(s, 1, "0.5") == DB_OK);
+        CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 1 &&
+              b->columns[0].integers[0] == 2);
+        db_finalize(s);
+        expect_error(db, "SELECT PERCENTILE_CONT(1.5) WITHIN GROUP (ORDER BY x) FROM p", DB_RANGE);
+        expect_error(db, "SELECT PERCENTILE_CONT('a') WITHIN GROUP (ORDER BY x) FROM p", DB_TYPE);
+        expect_error(db, "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY s) FROM p", DB_TYPE);
+        expect_error(db, "SELECT PERCENTILE_CONT(x) WITHIN GROUP (ORDER BY x) FROM p", DB_TYPE);
+        expect_error(db, "SELECT PERCENTILE_CONT(0.5) FROM p", DB_SYNTAX);
+        expect_error(db, "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x, id) FROM p", DB_SYNTAX);
+        expect_error(db, "SELECT LISTAGG(x, ',') FROM p", DB_TYPE);
+        expect_error(db, "SELECT LISTAGG(s, 1) FROM p", DB_TYPE);
+        expect_error(db, "SELECT LISTAGG(DISTINCT s, ',') WITHIN GROUP (ORDER BY x) FROM p", DB_SYNTAX);
+        expect_error(db, "SELECT LISTAGG(s, ',') OVER () FROM p", DB_SYNTAX);
+        expect_error(db, "SELECT STRING_AGG(s) FROM p", DB_SYNTAX);
+        expect_error(db, "SELECT STRING_AGG(s, ',' ORDER BY s) WITHIN GROUP (ORDER BY s) FROM p", DB_SYNTAX);
+        close_db(db);
+        CHECK(!fault.blocks && !fault.bytes);
+    }
+    printf("ordered aggregate allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_binary_set_functions(void)
+{
+    db_t *db;
+    size_t pass;
+    for (pass = 0; pass < 2; pass++) {
+        db = open_db(NULL);
+        db_set_sort_memory(db, pass);
+        execute(db, "CREATE TABLE p(g INT, x INT, y DOUBLE PRECISION, d DECIMAL(6,2))");
+        execute(db, "INSERT INTO p VALUES (1, 1, 2, 2), (1, 2, 4.5, 4.5), (1, 3, 5.5, 5.5), (1, NULL, 9, 9), "
+                    "(2, 5, 1, 1), (2, 6, NULL, NULL), (3, 7, 7, 7), (3, 7, 8, 8)");
+        /* Group 1: Sxx = 2, Syy = 6.5, Sxy = 3.5 over three complete pairs. */
+        scalar(db, "SELECT ABS(COVAR_POP(y, x) - 3.5e0 / 3) < 1e-12 FROM p WHERE g = 1", DB_BOOLEAN, 1);
+        scalar(db, "SELECT COVAR_SAMP(y, x) = 1.75e0 AND REGR_SLOPE(y, x) = 1.75e0 AND "
+                   "REGR_INTERCEPT(y, x) = 0.5e0 FROM p WHERE g = 1", DB_BOOLEAN, 1);
+        scalar(db, "SELECT ABS(CORR(d, x) - 3.5e0 / SQRT(13e0)) < 1e-12 FROM p WHERE g = 1", DB_BOOLEAN, 1);
+        scalar(db, "SELECT ABS(REGR_R2(y, x) - 12.25e0 / 13) < 1e-12 FROM p WHERE g = 1", DB_BOOLEAN, 1);
+        scalar(db, "SELECT REGR_AVGX(y, x) = 2e0 AND REGR_AVGY(y, x) = 4e0 AND REGR_SXX(y, x) = 2e0 AND "
+                   "REGR_SYY(y, x) = 6.5e0 AND REGR_SXY(y, x) = 3.5e0 FROM p WHERE g = 1", DB_BOOLEAN, 1);
+        scalar(db, "SELECT REGR_COUNT(y, x) FROM p", DB_INTEGER, 6);
+        scalar(db, "SELECT REGR_COUNT(y, x) FROM p WHERE FALSE", DB_INTEGER, 0);
+        scalar(db, "SELECT CORR(y, x) FROM p WHERE FALSE", DB_NULL, 0);
+        /* One pair, or no spread in X, leaves the ratios undefined. */
+        scalar(db, "SELECT COVAR_SAMP(y, x) FROM p WHERE g = 2", DB_NULL, 0);
+        scalar(db, "SELECT REGR_SLOPE(y, x) FROM p WHERE g = 3", DB_NULL, 0);
+        scalar(db, "SELECT COVAR_POP(y, x) = 0e0 FROM p WHERE g = 3", DB_BOOLEAN, 1);
+        CHECK(row_count(db, "SELECT g, CORR(y, x), REGR_COUNT(y, x) FILTER (WHERE g > 1) FROM p GROUP BY g") == 3);
+        scalar(db, "SELECT COUNT(*) FROM (SELECT REGR_SLOPE(y, x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING "
+                   "AND CURRENT ROW) AS s FROM p) AS w WHERE s IS NOT NULL", DB_INTEGER, 3);
+        expect_error(db, "SELECT CORR(DISTINCT y, x) FROM p", DB_SYNTAX);
+        expect_error(db, "SELECT CORR(y) FROM p", DB_SYNTAX);
+        expect_error(db, "SELECT CORR(y, 'a') FROM p", DB_TYPE);
+        expect_error(db, "SELECT SUM(x) FROM p GROUP BY CORR(y, x)", DB_TYPE);
+        close_db(db);
+    }
+}
+
+static void test_replace_view(void)
+{
+    char dir[] = "/tmp/dsadb-replace-XXXXXX", path[128];
+    const char *sql = "CREATE OR REPLACE VIEW v (n, label) AS SELECT a * 10, b FROM t WHERE a > 1";
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    db_status_t status;
+    size_t nth, before, failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(a INT, b TEXT)");
+    execute(db, "INSERT INTO t VALUES (1, 'x'), (2, 'y')");
+    execute(db, "CREATE OR REPLACE VIEW v AS SELECT a FROM t");
+    execute(db, "BEGIN");
+    execute(db, sql);
+    execute(db, "ROLLBACK");
+    failures = 0;
+    for (nth = 1; nth < 300; nth++) {
+        before = fault.bytes;
+        execute(db, "BEGIN");
+        fault.calls = 0; fault.fail_at = nth;
+        s = NULL;
+        status = db_prepare(db, sql, &s);
+        if (status == DB_OK) status = db_execute(s);
+        fault.fail_at = 0;
+        db_finalize(s);
+        CHECK(status == DB_NOMEM || status == DB_OK);
+        if (status != DB_OK) scalar(db, "SELECT SUM(a) FROM v", DB_INTEGER, 3);
+        execute(db, "ROLLBACK");
+        CHECK(before == fault.bytes);
+        if (status == DB_OK) break;
+        failures++;
+    }
+    CHECK(nth < 300);
+    execute(db, sql);
+    scalar(db, "SELECT SUM(n) FROM v", DB_INTEGER, 20);
+    execute(db, "CREATE VIEW w AS SELECT n FROM v");
+    expect_error(db, "CREATE OR REPLACE VIEW v AS SELECT * FROM v", DB_CONSTRAINT);
+    expect_error(db, "CREATE OR REPLACE VIEW v AS SELECT n FROM w", DB_CONSTRAINT);
+    expect_error(db, "CREATE OR REPLACE VIEW t AS SELECT 1", DB_CONSTRAINT);
+    expect_error(db, "CREATE OR REPLACE VIEW IF NOT EXISTS v AS SELECT 1", DB_SYNTAX);
+    expect_error(db, "CREATE OR REPLACE TABLE v (a INT)", DB_SYNTAX);
+    execute(db, "CREATE OR REPLACE VIEW v AS SELECT a + 100 AS n FROM t");
+    scalar(db, "SELECT SUM(n) FROM w", DB_INTEGER, 203);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+
+    /* Replacement survives WAL replay and checkpoints. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE t(a INT)");
+    execute(db, "INSERT INTO t VALUES (1), (2)");
+    execute(db, "CREATE VIEW v AS SELECT a FROM t");
+    execute(db, "CREATE OR REPLACE VIEW v AS SELECT a * 2 AS d FROM t");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    scalar(db, "SELECT SUM(d) FROM v", DB_INTEGER, 6);
+    execute(db, "CHECKPOINT");
+    execute(db, "CREATE OR REPLACE VIEW v AS SELECT a * 3 AS e FROM t");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    scalar(db, "SELECT SUM(e) FROM v", DB_INTEGER, 9);
+    close_db(db);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("view replacement allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_merge(void)
+{
+    const char *sql[] = {
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.n < 0 THEN DELETE "
+        "WHEN MATCHED THEN UPDATE SET n = t.n + s.n, tag = s.tag "
+        "WHEN NOT MATCHED THEN INSERT (n, tag) VALUES (s.n, s.tag)",
+        "MERGE INTO t AS x USING (SELECT id, n FROM s WHERE n > 0 AND id IS NOT NULL) AS v ON x.id = v.id "
+        "WHEN NOT MATCHED THEN INSERT VALUES (v.id + 10, v.n, 'v', CURRENT_DATE)"
+    };
+    char dir[] = "/tmp/dsadb-merge-XXXXXX", path[128];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    db_status_t status;
+    size_t i, nth, before, failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, n INT CHECK (n < 100), tag TEXT UNIQUE, "
+                "added DATE DEFAULT CURRENT_DATE)");
+    execute(db, "INSERT INTO t (id, n, tag) VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')");
+    execute(db, "CREATE TABLE s(id INT, n INT, tag TEXT)");
+    execute(db, "INSERT INTO s VALUES (2, 5, 'bb'), (3, -1, NULL), (4, 40, 'd'), (NULL, 1, 'e')");
+    execute(db, "BEGIN");
+    execute(db, sql[0]);
+    execute(db, sql[1]);
+    execute(db, "ROLLBACK");
+    failures = 0;
+    for (i = 0; i < 2; i++) {
+        for (nth = 1; nth < 400; nth++) {
+            before = fault.bytes;
+            execute(db, "BEGIN");
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, sql[i], &s);
+            if (status == DB_OK) status = db_execute(s);
+            fault.fail_at = 0;
+            db_finalize(s);
+            CHECK(status == DB_NOMEM || status == DB_OK);
+            execute(db, "ROLLBACK");
+            CHECK(before == fault.bytes);
+            if (status == DB_OK) break;
+            failures++;
+        }
+        CHECK(nth < 400);
+    }
+    /* Update 2, delete 3, insert 4 and the unmatched NULL key with
+     * generated keys. The sweep's rolled-back key 14 is not reused. */
+    CHECK(execute(db, sql[0]) == 4);
+    CHECK(row_count(db, "SELECT * FROM t") == 4);
+    scalar(db, "SELECT n FROM t WHERE id = 2", DB_INTEGER, 25);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE id = 3", DB_INTEGER, 0);
+    scalar(db, "SELECT id FROM t WHERE tag = 'd'", DB_INTEGER, 15);
+    scalar(db, "SELECT id FROM t WHERE tag = 'e'", DB_INTEGER, 16);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE added = CURRENT_DATE", DB_INTEGER, 4);
+    /* Errors leave the table unchanged. */
+    expect_error(db, "MERGE INTO t USING s ON t.n > 0 WHEN MATCHED THEN UPDATE SET n = 1", DB_CONSTRAINT);
+    CHECK(strstr(db_last_error(db)->message, "twice") != NULL);
+    CHECK(execute(db, "MERGE INTO t USING s ON t.n > 0 WHEN MATCHED THEN DO NOTHING") == 0);
+    expect_error(db, "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = 500", DB_CONSTRAINT);
+    expect_error(db, "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, tag) "
+                     "VALUES (s.id, 'a')", DB_CONSTRAINT);
+    expect_error(db, "MERGE INTO t USING s ON FALSE WHEN NOT MATCHED THEN INSERT (id) VALUES (1)",
+                 DB_CONSTRAINT);
+    scalar(db, "SELECT SUM(n) FROM t", DB_INTEGER, 76);
+    /* A deleted key and tag can be inserted again by the same statement. */
+    CHECK(execute(db, "MERGE INTO t USING (SELECT 1 AS id, 1 AS k UNION ALL SELECT 60, 1) AS k "
+                      "ON t.id = k.id WHEN MATCHED THEN DELETE "
+                      "WHEN NOT MATCHED THEN INSERT VALUES (k.k, 11, 'a', NULL)") == 2);
+    scalar(db, "SELECT SUM(n) FROM t", DB_INTEGER, 77);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE id = 1 AND added IS NULL", DB_INTEGER, 1);
+    /* Parameters follow text order: USING, ON, then the WHEN clauses. */
+    CHECK(db_prepare(db, "MERGE INTO t USING (SELECT CAST(? AS INT) AS id) AS k ON t.id = k.id + ? "
+                         "WHEN MATCHED AND t.n > ? THEN UPDATE SET n = ? "
+                         "WHEN NOT MATCHED THEN INSERT (id, n) VALUES (k.id, ?)", &s) == DB_OK);
+    CHECK(db_parameter_count(s) == 5);
+    CHECK(db_bind_integer(s, 1, 1) == DB_OK);
+    CHECK(db_bind_integer(s, 2, 1) == DB_OK);
+    CHECK(db_bind_integer(s, 3, 0) == DB_OK);
+    CHECK(db_bind_integer(s, 4, 77) == DB_OK);
+    CHECK(db_bind_integer(s, 5, 0) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_changes(s) == 1);
+    scalar(db, "SELECT n FROM t WHERE id = 2", DB_INTEGER, 77);
+    CHECK(db_bind_integer(s, 1, 50) == DB_OK);
+    CHECK(db_bind_integer(s, 5, 9) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_changes(s) == 1);
+    scalar(db, "SELECT n FROM t WHERE id = 50", DB_INTEGER, 9);
+    execute(db, "ALTER TABLE t ADD COLUMN extra INT");
+    CHECK(db_execute(s) == DB_STATE);
+    db_finalize(s);
+    expect_error(db, "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET nope = 1", DB_NOT_FOUND);
+    expect_error(db, "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = 'x'", DB_TYPE);
+    expect_error(db, "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.n THEN DELETE", DB_TYPE);
+    expect_error(db, "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (1)", DB_TYPE);
+    expect_error(db, "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN DELETE", DB_SYNTAX);
+    expect_error(db, "MERGE INTO t USING s ON t.id = s.id", DB_SYNTAX);
+    execute(db, "CREATE VIEW tv AS SELECT * FROM t");
+    expect_error(db, "MERGE INTO tv USING s ON tv.id = s.id WHEN MATCHED THEN DELETE", DB_CONSTRAINT);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+
+    /* The WAL replays MERGE as its journal entries. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, n INT, tag TEXT UNIQUE)");
+    execute(db, "INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b')");
+    execute(db, "CREATE TABLE s(id INT, n INT)");
+    execute(db, "INSERT INTO s VALUES (1, 10), (3, 30)");
+    CHECK(execute(db, "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = s.n "
+                      "WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.n, 'c')") == 2);
+    execute(db, "BEGIN");
+    CHECK(execute(db, "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE") == 2);
+    execute(db, "ROLLBACK");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    scalar(db, "SELECT SUM(n) FROM t", DB_INTEGER, 42);
+    expect_error(db, "INSERT INTO t VALUES (4, 4, 'c')", DB_CONSTRAINT);
+    close_db(db);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("MERGE allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
 int main(void)
 {
+    test_sql2023_literals();
+    test_text_functions();
+    test_generated_columns();
+    test_foreign_keys();
+    test_constraint_changes();
+    test_sequences();
+    test_lateral();
+    test_ordered_aggregates();
+    test_binary_set_functions();
+    test_replace_view();
+    test_merge();
+    test_unique_constraints();
+    test_alter_columns();
+    test_views();
+    test_grouping_sets();
     test_generated_keys();
     test_correlated_subqueries();
     test_returning_and_checks();

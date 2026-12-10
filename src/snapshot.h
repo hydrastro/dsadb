@@ -21,6 +21,7 @@ int db_live_member_name(const char *name);
 int db_directory_has_live_store(int fd);
 db_status_t db_delta_compact(db_t *db, ds_page_store_t *wal);
 db_status_t db_delta_write(db_t *db, ds_page_store_t *wal);
+db_status_t db_sequence_log(db_t *db, ds_page_store_t *wal, const db_table_t *owner, const db_sequence_t *seq);
 db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal);
 db_status_t db_store_error(db_t *db, ds_status_t error);
 

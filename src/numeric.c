@@ -411,9 +411,9 @@ db_status_t db_numeric_assign(db_t *db, const db_column_t *c,
     if (v->type == DB_DOUBLE) return assign_double(db, c, v, out);
     unpack(v,&a,&neg,&scale);
     drop = scale - (c->type == DB_DECIMAL ? c->scale : 0);
+    /* Fractions round half away from zero, for integer targets as well
+     * (SQL:2023 lets an implementation round or truncate). */
     if (drop > 0) {
-        if (c->type != DB_DECIMAL)
-            for (i = 0; i < drop && i < a.n; i++) if (a.d[i]) goto range;
         round = drop <= a.n && a.d[drop-1] >= 5;
         shift(&a,-drop);
         if (round) increment(&a);
@@ -594,11 +594,78 @@ db_status_t db_variance_add(db_t *db, db_average_t *avg, const db_value_t *value
     return DB_OK;
 }
 
+/* Welford's update for two variables: the co-moment uses the old X
+ * deviation and the new Y mean. */
+db_status_t db_covariance_add(db_t *db, db_average_t *avg, const db_value_t *value)
+{
+    double x, y, dx, dy;
+    if (avg->count == DB_INTEGER_MAX)
+        return db_fail(db, DB_RANGE, 0, "aggregate input count exceeds INTEGER range");
+    y = value->u.pair.y;
+    x = value->u.pair.x;
+    avg->count++;
+    dx = x - avg->mean_x;
+    avg->mean_x += dx / (double)avg->count;
+    dy = y - avg->mean;
+    avg->mean += dy / (double)avg->count;
+    avg->m2_x += dx * (x - avg->mean_x);
+    avg->m2 += dy * (y - avg->mean);
+    avg->c_xy += dx * (y - avg->mean);
+    if (!finite_real(avg->m2) || !finite_real(avg->m2_x) || !finite_real(avg->c_xy))
+        return db_fail(db, DB_RANGE, 0, "covariance overflow");
+    return DB_OK;
+}
+
+static void pair_result(db_aggregate_kind_t kind, const db_average_t *avg, db_value_t *out)
+{
+    double n, r;
+    db_value_clear(out);
+    if (kind == AGG_REGR_COUNT) {
+        out->type = DB_INTEGER;
+        out->u.basic.integer = (long)avg->count;
+        return;
+    }
+    if (!avg->count || (kind == AGG_COVAR_SAMP && avg->count < 2)) return;
+    n = (double)avg->count;
+    switch (kind) {
+    case AGG_COVAR_POP: r = avg->c_xy / n; break;
+    case AGG_COVAR_SAMP: r = avg->c_xy / (n - 1); break;
+    case AGG_CORR:
+        if (avg->m2_x <= 0 || avg->m2 <= 0) return;
+        r = avg->c_xy / sqrt(avg->m2_x * avg->m2);
+        if (r > 1) r = 1;
+        if (r < -1) r = -1;
+        break;
+    case AGG_REGR_SLOPE:
+        if (avg->m2_x <= 0) return;
+        r = avg->c_xy / avg->m2_x;
+        break;
+    case AGG_REGR_INTERCEPT:
+        if (avg->m2_x <= 0) return;
+        r = avg->mean - avg->c_xy / avg->m2_x * avg->mean_x;
+        break;
+    case AGG_REGR_R2:
+        if (avg->m2_x <= 0) return;
+        r = avg->m2 <= 0 ? 1 : avg->c_xy * avg->c_xy / (avg->m2_x * avg->m2);
+        if (r > 1) r = 1;
+        break;
+    case AGG_REGR_AVGX: r = avg->mean_x; break;
+    case AGG_REGR_AVGY: r = avg->mean; break;
+    case AGG_REGR_SXX: r = avg->m2_x < 0 ? 0 : avg->m2_x; break;
+    case AGG_REGR_SYY: r = avg->m2 < 0 ? 0 : avg->m2; break;
+    default: r = avg->c_xy; break;
+    }
+    if (!finite_real(r)) return;
+    out->type = DB_DOUBLE;
+    out->u.real = r;
+}
+
 void db_aggregate_result(db_aggregate_kind_t kind, const db_average_t *avg, db_value_t *out)
 {
     double variance;
     unsigned long n;
     if (kind == AGG_AVG) { db_average_result(avg, out); return; }
+    if (DB_PAIR_AGGREGATE(kind)) { pair_result(kind, avg, out); return; }
     db_value_clear(out);
     n = avg->count;
     if (!n || ((kind == AGG_VAR_SAMP || kind == AGG_STDDEV_SAMP) && n < 2)) return;

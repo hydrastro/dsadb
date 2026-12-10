@@ -100,8 +100,12 @@ void db_release_change(db_t *db, db_change_t *change, int keep_after)
         change->table->plan_refs--;
         if (change->table->detached && !change->table->plan_refs)
             db_table_destroy(db, change->table);
+    } else if (db_column_edit(change->kind)) {
+        db_finish_columns(db, change, keep_after);
     } else if (change->kind == ST_RENAME_TABLE || change->kind == ST_RENAME_COLUMN) {
         db_free(db, keep_after ? change->old_name : change->new_name);
+    } else if (change->kind == ST_ADD_CONSTRAINT || change->kind == ST_DROP_CONSTRAINT) {
+        db_finish_constraint(db, change, keep_after);
     } else if (change->kind == ST_UPDATE || change->kind == ST_DELETE) {
         for (i = 0; i < ds_vec_size(&change->items); i++) {
             edit = (db_edit_t *)ds_vec_at(&change->items, i);
@@ -110,6 +114,8 @@ void db_release_change(db_t *db, db_change_t *change, int keep_after)
         }
     }
     if (change->items.data != NULL) ds_vec_destroy(&change->items);
+    db_free(db, change->saved);
+    change->saved = NULL;
 }
 
 /* Index capacity already covers the original row count. Forward changes
@@ -127,15 +133,54 @@ static ds_status_t change_key(db_table_t *t, const db_value_t *row, size_t pos, 
     return ds_rh_map_remove(&t->index, &key, NULL);
 }
 
+/* Remove the old version of every edited row from the UNIQUE maps, then
+ * add the new versions. A duplicate restores the old entries. Undo puts
+ * back keys the maps held before, so it needs no new capacity. */
+static db_status_t unique_edits(db_t *db, db_table_t *t, db_edit_t *edits, size_t n, int reverse)
+{
+    db_value_t *old, *fresh;
+    db_status_t status;
+    size_t i, j;
+    if (!reverse) {
+        status = db_unique_reserve(db, t, n);
+        if (status != DB_OK) return status;
+    }
+    for (i = 0; i < n; i++) {
+        old = reverse ? edits[i].after : edits[i].before;
+        if (old) db_unique_remove(t, old);
+    }
+    for (i = 0; i < n; i++) {
+        fresh = reverse ? edits[i].before : edits[i].after;
+        if (!fresh) continue;
+        status = db_unique_insert(db, t, fresh, edits[i].position);
+        if (status == DB_OK) continue;
+        for (j = 0; j < i; j++) {
+            fresh = reverse ? edits[j].before : edits[j].after;
+            if (fresh) db_unique_remove(t, fresh);
+        }
+        for (j = 0; j < n; j++) {
+            old = reverse ? edits[j].after : edits[j].before;
+            if (old) (void)db_unique_insert(db, t, old, edits[j].position);
+        }
+        return status;
+    }
+    return DB_OK;
+}
+
 db_status_t db_apply_edits(db_t *db, db_change_t *change, int reverse)
 {
     db_table_t *t;
     db_edit_t *edits;
     size_t i, n, j;
     ds_status_t rc;
+    db_status_t status;
     t = change->table;
     edits = (db_edit_t *)ds_vec_data(&change->items);
     n = ds_vec_size(&change->items);
+    if (ds_vec_size(&t->uniques)) {
+        status = unique_edits(db, t, edits, n, reverse);
+        if (status != DB_OK) return status;
+    }
     if (t->primary != DB_NONE) {
         for (i = 0; i < n; i++)
             change_key(t, reverse ? edits[i].after : edits[i].before, edits[i].position, 0);
@@ -146,6 +191,7 @@ db_status_t db_apply_edits(db_t *db, db_change_t *change, int reverse)
                     change_key(t, reverse ? edits[j].before : edits[j].after, edits[j].position, 0);
                 for (j = 0; j < n; j++)
                     change_key(t, reverse ? edits[j].after : edits[j].before, edits[j].position, 1);
+                if (ds_vec_size(&t->uniques)) (void)unique_edits(db, t, edits, n, !reverse);
                 if (rc == DS_EXISTS) return db_fail(db, DB_CONSTRAINT, 0, "duplicate primary key");
                 return db_alloc_error(db);
             }
@@ -156,6 +202,42 @@ db_status_t db_apply_edits(db_t *db, db_change_t *change, int reverse)
     if (change->kind == ST_DELETE) {
         if (reverse) t->holes -= n;
         else t->holes += n;
+    }
+    return DB_OK;
+}
+
+int db_is_generated(const db_table_t *t, size_t column)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size(&t->generated); i++)
+        if (((const db_generated_t *)ds_vec_at((ds_vec_t *)&t->generated, i))->column == column) return 1;
+    return 0;
+}
+
+int db_generated_mentions(db_stmt_t *s, const db_table_t *t, const char *column)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size(&t->generated); i++)
+        if (db_text_mentions(s, ((db_generated_t *)ds_vec_at((ds_vec_t *)&t->generated, i))->text, column))
+            return 1;
+    return 0;
+}
+
+/* Compute the generated columns of an owned row from its other columns. */
+db_status_t db_generate(db_stmt_t *s, db_value_t *row)
+{
+    db_generated_program_t *g;
+    db_value_t value, cell;
+    size_t i;
+    db_status_t status;
+    for (i = 0; i < ds_vec_size(&s->generated); i++) {
+        g = (db_generated_program_t *)ds_vec_at(&s->generated, i);
+        status = db_eval(s, g->program, row, &value);
+        if (status == DB_OK)
+            status = db_copy_cell(s->db, (db_column_t *)ds_vec_at(&s->table->columns, g->column), &value, &cell);
+        if (status != DB_OK) return status;
+        db_value_release(s->db, &row[g->column]);
+        row[g->column] = cell;
     }
     return DB_OK;
 }
@@ -254,6 +336,10 @@ static db_status_t updated_row(db_stmt_t *stmt, db_edit_t *edit)
                               &values[i], &edit->after[i]);
         if (status != DB_OK) return status;
     }
+    if (ds_vec_size(&stmt->generated)) {
+        status = db_generate(stmt, edit->after);
+        if (status != DB_OK) return status;
+    }
     return ds_vec_size(&stmt->checks) ? db_check_row(stmt, edit->after) : DB_OK;
 }
 
@@ -341,6 +427,14 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
             ds_vec_pop(&t->rows, NULL);
             return db_alloc_error(s->db);
         }
+        if (ds_vec_size(&t->uniques)) {
+            status = db_unique_insert(s->db, t, slot.row, pos);
+            if (status != DB_OK) {
+                ds_rh_map_remove(&t->index, &key, NULL);
+                ds_vec_pop(&t->rows, NULL);
+                return status;
+            }
+        }
         db_note_key(t, &key);
         t->last_id = slot.id;
         *incoming = NULL; /* The table now owns this pending row. */
@@ -371,6 +465,10 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
         status = db_copy_cell(s->db, &cols[i], &values[i], &edit.after[i]);
         if (status != DB_OK) { db_row_destroy(s->db, edit.after, width); return status; }
     }
+    if (ds_vec_size(&s->generated)) {
+        status = db_generate(s, edit.after);
+        if (status != DB_OK) { db_row_destroy(s->db, edit.after, width); return status; }
+    }
     if (ds_vec_size(&s->checks)) {
         status = db_check_row(s, edit.after);
         if (status != DB_OK) { db_row_destroy(s->db, edit.after, width); return status; }
@@ -379,7 +477,7 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
         db_row_destroy(s->db, edit.after, width);
         return db_alloc_error(s->db);
     }
-    if (db_compare_values(&edit.before[t->primary], &edit.after[t->primary])) {
+    if (ds_vec_size(&t->uniques) || db_compare_values(&edit.before[t->primary], &edit.after[t->primary])) {
         status = db_apply_edits(s->db, change, 0);
         if (status != DB_OK) db_row_destroy(s->db, edit.after, width);
         return status;
@@ -421,7 +519,8 @@ db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending)
     if (status == DB_OK) {
         size_t changed;
         changed = ds_vec_size(&s->db->journal) - mark;
-        if (changed && !s->db->transaction) status = db_finish_transaction(s->db);
+        if (changed && db_references_involved(s->db, s->table)) status = db_enforce_references(s->db, mark);
+        if (status == DB_OK && changed && !s->db->transaction) status = db_finish_transaction(s->db);
         if (status == DB_OK) s->changes = changed;
     }
     if (status != DB_OK) db_undo_to(s->db, mark);
