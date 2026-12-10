@@ -1,5 +1,9 @@
 #include "internal.h"
 #include <dsa/algorithms/hash.h>
+#include <locale.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 /* Arithmetic scratch uses decimal digits, least significant first. Division
  * may append two operand scales to a coefficient before long division. */
@@ -103,7 +107,7 @@ static void divide(const magnitude_t *a, const magnitude_t *b, magnitude_t *q, m
 }
 
 int db_is_wide(int type) { return type == DB_BIGINT || type == DB_DECIMAL; }
-int db_is_numeric(int type) { return type == DB_INTEGER || db_is_wide(type); }
+int db_is_numeric(int type) { return type == DB_INTEGER || db_is_wide(type) || type == DB_DOUBLE; }
 
 static void unpack(const db_value_t *v, magnitude_t *a, int *negative, int *scale)
 {
@@ -150,14 +154,117 @@ static int fits_bigint(const magnitude_t *a, int neg)
     return 1;
 }
 
+/* A DOUBLE is never narrowed implicitly: unification ranks it highest. */
 void db_widen(db_value_t *v, int type)
 {
     magnitude_t a;
     int neg, scale;
+    double real;
     if (type == DB_TIMESTAMP && v->type == DB_DATE) { v->type = DB_TIMESTAMP; return; }
-    if (!db_is_wide(type) || v->type == DB_NULL || (int)v->type == type) return;
+    if (v->type == DB_NULL || (int)v->type == type || v->type == DB_DOUBLE) return;
+    if (type == DB_DOUBLE) {
+        if (!db_is_numeric(v->type)) return;
+        real = db_to_double(v);
+        db_value_clear(v);
+        v->type = DB_DOUBLE;
+        v->u.real = real;
+        return;
+    }
+    if (!db_is_wide(type)) return;
     unpack(v, &a, &neg, &scale);
     pack(v, (db_type_t)type, &a, neg, scale);
+}
+
+/* The C library formats and parses with the current locale's decimal point.
+ * SQL text always uses a full stop. */
+static char decimal_point(void)
+{
+    const struct lconv *conv;
+    conv = localeconv();
+    return conv && conv->decimal_point && conv->decimal_point[0] ? conv->decimal_point[0] : '.';
+}
+
+static double parse_real(char *text)
+{
+    char point, *p;
+    point = decimal_point();
+    if (point != '.')
+        for (p = text; *p; p++) if (*p == '.') *p = point;
+    return strtod(text, NULL);
+}
+
+static int finite_real(double value)
+{
+    return value - value == 0.0;
+}
+
+double db_to_double(const db_value_t *v)
+{
+    char buf[DB_NUMBER_BUFFER];
+    if (v->type == DB_DOUBLE) return v->u.real;
+    if (v->type == DB_INTEGER) return (double)v->u.basic.integer;
+    db_format_number(v, buf);
+    return parse_real(buf);
+}
+
+/* Shortest of 15 to 17 significant digits that converts back exactly. */
+size_t db_format_double(double value, char *out)
+{
+    char point, check[40], *p;
+    int precision;
+    if (!out) return 0;
+    if (value == 0.0) { strcpy(out, "0"); return 1; }
+    point = decimal_point();
+    for (precision = 15; precision <= 17; precision++) {
+        sprintf(out, "%.*g", precision, value);
+        if (point != '.')
+            for (p = out; *p; p++) if (*p == point) *p = '.';
+        strcpy(check, out);
+        if (parse_real(check) == value) break;
+    }
+    return strlen(out);
+}
+
+db_status_t db_double_value(db_t *db, double value, size_t offset, db_value_t *out)
+{
+    if (!finite_real(value)) return db_fail(db, DB_RANGE, offset, "DOUBLE PRECISION value out of range");
+    db_value_clear(out);
+    out->type = DB_DOUBLE;
+    out->u.real = value == 0.0 ? 0.0 : value;
+    return DB_OK;
+}
+
+/* Base-ten text with an optional fraction and exponent. No hex, NaN or infinity. */
+db_status_t db_parse_double(db_t *db, const char *text, size_t size, size_t offset, db_value_t *out)
+{
+    char buffer[400];
+    size_t i, begin, end, digits;
+    begin = 0;
+    end = size;
+    while (begin < end && text[begin] == ' ') begin++;
+    while (end > begin && text[end - 1] == ' ') end--;
+    i = begin;
+    if (i < end && (text[i] == '+' || text[i] == '-')) i++;
+    digits = 0;
+    while (i < end && text[i] >= '0' && text[i] <= '9') { i++; digits++; }
+    if (i < end && text[i] == '.') {
+        i++;
+        while (i < end && text[i] >= '0' && text[i] <= '9') { i++; digits++; }
+    }
+    if (digits && i < end && (text[i] == 'e' || text[i] == 'E')) {
+        size_t exponent;
+        i++;
+        if (i < end && (text[i] == '+' || text[i] == '-')) i++;
+        exponent = 0;
+        while (i < end && text[i] >= '0' && text[i] <= '9') { i++; exponent++; }
+        if (!exponent) digits = 0;
+    }
+    if (!digits || i != end) return db_fail(db, DB_TYPE, offset, "invalid DOUBLE PRECISION text");
+    if (end - begin >= sizeof(buffer))
+        return db_fail(db, DB_LIMIT, offset, "DOUBLE PRECISION text too long");
+    memcpy(buffer, text + begin, end - begin);
+    buffer[end - begin] = '\0';
+    return db_double_value(db, parse_real(buffer), offset, out);
 }
 
 db_status_t db_parse_number(db_t *db, const char *str, size_t size, int negative,
@@ -219,16 +326,79 @@ int db_numeric_compare(const db_value_t *x, const db_value_t *y)
     return na ? -cmp : cmp;
 }
 
+static unsigned long magnitude_hash(magnitude_t *a, int neg, int scale)
+{
+    int drop;
+    unsigned long h;
+    for (drop = 0; drop < scale && drop < a->n && !a->d[drop]; drop++) {}
+    if (!a->n) return 0;
+    h = ds_hash_fnv1a32(a->d + drop, (size_t)(a->n-drop));
+    return ds_hash_combine32(h, (unsigned long)((scale-drop)*2+neg));
+}
+
+/* A DOUBLE equal to an exact value hashes like it: integral values use
+ * their full digits, others their shortest round-trip decimal digits. */
+static unsigned long double_hash(double value)
+{
+    char text[64], *p;
+    magnitude_t a;
+    int neg, scale, point;
+    if (value == 0.0) return 0;
+    if (fabs(value) < 1e38 && floor(value) == value) {
+        sprintf(text, "%.0f", value);
+    } else db_format_double(value, text);
+    if (strchr(text, 'e') || strchr(text, 'E'))
+        return ds_hash_combine32(ds_hash_fnv1a32(&value, sizeof(value)), (unsigned long)DB_DOUBLE);
+    neg = text[0] == '-';
+    a.n = scale = point = 0;
+    for (p = text + neg; *p && a.n < (int)sizeof(a.d); p++) {
+        if (*p < '0' || *p > '9') { point = 1; continue; }
+        shift(&a, 1);
+        if (!a.n) a.n = 1;
+        a.d[0] = (unsigned char)(*p - '0');
+        scale += point;
+    }
+    trim(&a);
+    return magnitude_hash(&a, neg, scale);
+}
+
 unsigned long db_numeric_hash(const db_value_t *v)
 {
     magnitude_t a;
-    int neg, scale, drop;
-    unsigned long h;
+    int neg, scale;
+    if (v->type == DB_DOUBLE) return double_hash(v->u.real);
     unpack(v,&a,&neg,&scale);
-    for (drop = 0; drop < scale && drop < a.n && !a.d[drop]; drop++) {}
-    if (!a.n) return 0;
-    h = ds_hash_fnv1a32(a.d + drop, (size_t)(a.n-drop));
-    return ds_hash_combine32(h, (unsigned long)((scale-drop)*2+neg));
+    return magnitude_hash(&a, neg, scale);
+}
+
+/* Exact targets round a DOUBLE half away from zero, like ROUND. */
+static db_status_t assign_double(db_t *db, const db_column_t *c, const db_value_t *v, db_value_t *out)
+{
+    char text[128];
+    db_value_t exact;
+    db_status_t status;
+    double value;
+    int places;
+    value = v->u.real;
+    places = c->type == DB_DECIMAL ? c->scale : 0;
+    if (fabs(value) >= 1e38) return db_fail(db, DB_RANGE, 0, "numeric assignment outside column range");
+    /* Two guard digits, within the 38 digits an exact value can hold. */
+    sprintf(text, "%.0f", fabs(value));
+    places += 2;
+    if ((int)strlen(text) + places > DB_PRECISION) places = DB_PRECISION - (int)strlen(text);
+    if (places < 0) places = 0;
+    sprintf(text, "%.*f", places, value);
+    if (decimal_point() != '.') {
+        char *p;
+        for (p = text; *p; p++) if (*p == decimal_point()) *p = '.';
+    }
+    status = db_parse_number(db, text, strlen(text), 0, DB_DECIMAL, 0, &exact);
+    if (status != DB_OK) return status;
+    if (c->type != DB_DECIMAL) {
+        status = db_round_number(db, OP_ROUND, &exact, 0, 0, &exact);
+        if (status != DB_OK) return status;
+    }
+    return db_numeric_assign(db, c, &exact, out);
 }
 
 db_status_t db_numeric_assign(db_t *db, const db_column_t *c,
@@ -237,6 +407,8 @@ db_status_t db_numeric_assign(db_t *db, const db_column_t *c,
     magnitude_t a;
     int neg, scale, drop, round, i;
     unsigned long n, limit;
+    if (c->type == DB_DOUBLE) return db_double_value(db, db_to_double(v), 0, out);
+    if (v->type == DB_DOUBLE) return assign_double(db, c, v, out);
     unpack(v,&a,&neg,&scale);
     drop = scale - (c->type == DB_DECIMAL ? c->scale : 0);
     if (drop > 0) {
@@ -318,6 +490,22 @@ db_status_t db_numeric_op(db_t *db, db_op_t op, const db_value_t *x,
 
 /* Positive places retain at most the input scale. Negative places round
  * integral digits and preserve the input's SQL numeric type. */
+static db_status_t round_double(db_t *db, db_op_t op, double value, long places,
+                                size_t offset, db_value_t *out)
+{
+    double factor, scaled;
+    if (places > 308) places = 308;
+    if (places < -308) places = -308;
+    factor = pow(10.0, (double)(places < 0 ? -places : places));
+    scaled = places < 0 ? value / factor : value * factor;
+    if (!finite_real(scaled)) return db_double_value(db, value, offset, out);
+    if (op == OP_FLOOR) scaled = floor(scaled);
+    else if (op == OP_CEIL) scaled = ceil(scaled);
+    else if (op == OP_TRUNC) scaled = scaled < 0 ? ceil(scaled) : floor(scaled);
+    else scaled = scaled < 0 ? -floor(-scaled + 0.5) : floor(scaled + 0.5);
+    return db_double_value(db, places < 0 ? scaled * factor : scaled / factor, offset, out);
+}
+
 db_status_t db_round_number(db_t *db, db_op_t op, const db_value_t *value,
                             long places, size_t offset, db_value_t *out)
 {
@@ -325,6 +513,7 @@ db_status_t db_round_number(db_t *db, db_op_t op, const db_value_t *value,
     db_column_t target;
     db_value_t exact;
     int negative, scale, remove, i, adjust, discarded;
+    if (value->type == DB_DOUBLE) return round_double(db, op, value->u.real, places, offset, out);
     unpack(value, &a, &negative, &scale);
     if (places >= scale) { *out = *value; return DB_OK; }
     if (places < -DB_PRECISION) {
@@ -356,6 +545,13 @@ db_status_t db_average_add(db_t *db, db_average_t *avg, const db_value_t *value,
     int negative, scale, common;
     if (avg->count == DB_INTEGER_MAX)
         return db_fail(db, DB_RANGE, 0, "AVG input count exceeds INTEGER range");
+    if (value->type == DB_DOUBLE) {
+        avg->approximate = 1;
+        avg->real += value->u.real;
+        if (!finite_real(avg->real)) return db_fail(db, DB_RANGE, 0, "DOUBLE PRECISION AVG overflow");
+        avg->count++;
+        return DB_OK;
+    }
     sum.n = avg->length;
     memcpy(sum.d, avg->digits, (size_t)sum.n);
     unpack(value, &term, &negative, &scale);
@@ -383,6 +579,35 @@ db_status_t db_average_add(db_t *db, db_average_t *avg, const db_value_t *value,
     return DB_OK;
 }
 
+/* Welford's update keeps the running mean and squared deviations stable. */
+db_status_t db_variance_add(db_t *db, db_average_t *avg, const db_value_t *value)
+{
+    double x, delta;
+    if (avg->count == DB_INTEGER_MAX)
+        return db_fail(db, DB_RANGE, 0, "aggregate input count exceeds INTEGER range");
+    x = db_to_double(value);
+    avg->count++;
+    delta = x - avg->mean;
+    avg->mean += delta / (double)avg->count;
+    avg->m2 += delta * (x - avg->mean);
+    if (!finite_real(avg->m2)) return db_fail(db, DB_RANGE, 0, "variance overflow");
+    return DB_OK;
+}
+
+void db_aggregate_result(db_aggregate_kind_t kind, const db_average_t *avg, db_value_t *out)
+{
+    double variance;
+    unsigned long n;
+    if (kind == AGG_AVG) { db_average_result(avg, out); return; }
+    db_value_clear(out);
+    n = avg->count;
+    if (!n || ((kind == AGG_VAR_SAMP || kind == AGG_STDDEV_SAMP) && n < 2)) return;
+    variance = avg->m2 / (double)(kind == AGG_VAR_SAMP || kind == AGG_STDDEV_SAMP ? n - 1 : n);
+    if (variance < 0) variance = 0;
+    out->type = DB_DOUBLE;
+    out->u.real = kind == AGG_STDDEV_POP || kind == AGG_STDDEV_SAMP ? sqrt(variance) : variance;
+}
+
 void db_average_result(const db_average_t *avg, db_value_t *out)
 {
     magnitude_t sum, count, quotient, rem;
@@ -390,6 +615,11 @@ void db_average_result(const db_average_t *avg, db_value_t *out)
     int scale, drop, adjust;
     db_value_clear(out);
     if (!avg->count) return;
+    if (avg->approximate) {
+        out->type = DB_DOUBLE;
+        out->u.real = avg->real / (double)avg->count;
+        return;
+    }
     sum.n = avg->length;
     memcpy(sum.d, avg->digits, (size_t)sum.n);
     count.n = 0;
@@ -537,4 +767,70 @@ void db_key_config(db_t *db, ds_rh_map_config_t *config)
     ds_rh_map_config_init(config);
     config->key_size = sizeof(db_key_t); config->value_size = sizeof(size_t);
     config->hash = key_hash; config->equal = key_equal; config->context = &db->context;
+}
+
+/* Elementary functions on DOUBLE PRECISION. Domain errors and non-finite
+ * results report DB_RANGE instead of returning NaN or an infinity. */
+db_status_t db_math_function(db_t *db, const db_instruction_t *ins, const db_value_t *args,
+                             db_value_t *out)
+{
+    static const double pi = 3.14159265358979323846;
+    double x, y, r;
+    x = ins->index ? db_to_double(&args[0]) : 0.0;
+    y = ins->index > 1 ? db_to_double(&args[1]) : 0.0;
+    switch (ins->op) {
+    case OP_SQRT:
+        if (x < 0) return db_fail(db, DB_RANGE, ins->offset, "SQRT of a negative number");
+        r = sqrt(x);
+        break;
+    case OP_CBRT:
+        r = x < 0 ? -x : x;
+        if (r != 0.0) {
+            double root;
+            root = pow(r, 1.0 / 3.0);
+            root -= (root * root * root - r) / (3.0 * root * root);
+            r = x < 0 ? -root : root;
+        }
+        break;
+    case OP_EXP: r = exp(x); break;
+    case OP_LN: case OP_LOG10:
+        if (x <= 0) return db_fail(db, DB_RANGE, ins->offset, "logarithm of a non-positive number");
+        r = ins->op == OP_LN ? log(x) : log10(x);
+        break;
+    case OP_LOG:
+        if (ins->index == 1) {
+            if (x <= 0) return db_fail(db, DB_RANGE, ins->offset, "logarithm of a non-positive number");
+            r = log10(x);
+        } else {
+            if (x <= 0 || y <= 0 || x == 1.0)
+                return db_fail(db, DB_RANGE, ins->offset, "invalid logarithm base or argument");
+            r = log(y) / log(x);
+        }
+        break;
+    case OP_SIN: r = sin(x); break;
+    case OP_COS: r = cos(x); break;
+    case OP_TAN: r = tan(x); break;
+    case OP_COT:
+        r = tan(x);
+        if (r == 0.0) return db_fail(db, DB_RANGE, ins->offset, "cotangent is undefined");
+        r = 1.0 / r;
+        break;
+    case OP_ASIN: case OP_ACOS:
+        if (x < -1.0 || x > 1.0) return db_fail(db, DB_RANGE, ins->offset, "argument outside [-1, 1]");
+        r = ins->op == OP_ASIN ? asin(x) : acos(x);
+        break;
+    case OP_ATAN: r = atan(x); break;
+    case OP_ATAN2: r = atan2(x, y); break;
+    case OP_DEGREES: r = x * (180.0 / pi); break;
+    case OP_RADIANS: r = x * (pi / 180.0); break;
+    case OP_PI: r = pi; break;
+    case OP_POWER:
+        if (x == 0.0 && y < 0) return db_fail(db, DB_RANGE, ins->offset, "zero raised to a negative power");
+        if (x < 0 && floor(y) != y)
+            return db_fail(db, DB_RANGE, ins->offset, "negative number raised to a fractional power");
+        r = pow(x, y);
+        break;
+    default: return db_fail(db, DB_ERROR, ins->offset, "invalid math function");
+    }
+    return db_double_value(db, r, ins->offset, out);
 }

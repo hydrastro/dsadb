@@ -5,6 +5,8 @@
 #include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include <locale.h>
 
 static unsigned long checks;
 static db_t *diagnostic_db;
@@ -2844,7 +2846,9 @@ static void test_subqueries(void)
     expect_error(db, "SELECT (TABLE t)", DB_TYPE);
     expect_error(db, "SELECT (SELECT k FROM t)", DB_CONSTRAINT);
     expect_error(db, "SELECT 'x' IN (SELECT k FROM t)", DB_TYPE);
-    expect_error(db, "SELECT (SELECT t.k) FROM t", DB_NOT_FOUND);
+    /* An outer reference has no type until the outer query binds it. */
+    expect_error(db, "SELECT (SELECT t.k) FROM t", DB_TYPE);
+    CHECK(row_count(db, "SELECT (SELECT CAST(t.k AS BIGINT)) FROM t") == row_count(db, "SELECT k FROM t"));
     CHECK(execute(db, "CREATE TABLE tags AS SELECT (SELECT label FROM t WHERE k=1) AS tag") == 1);
     expect_error(db, "INSERT INTO tags VALUES('abcde')", DB_CONSTRAINT);
     CHECK(execute(db, "INSERT INTO t VALUES ((SELECT MAX(k)+1 FROM t),'four')") == 1);
@@ -2978,8 +2982,745 @@ static void test_set_queries(void)
     close_db(db);
 }
 
+static int stop_window(void *user)
+{
+    return ++*(size_t *)user >= 3;
+}
+
+static void check_text(const db_vector_t *v, size_t row, const char *expected)
+{
+    CHECK(v->valid[row] && v->texts[row].size == strlen(expected));
+    CHECK(!memcmp(v->texts[row].data, expected, strlen(expected)));
+}
+
+static void test_window_functions(void)
+{
+    const char *sql[] = {
+        "SELECT id, ROW_NUMBER() OVER (PARTITION BY s ORDER BY id DESC), "
+        "SUM(id) OVER (ORDER BY id ROWS 2 PRECEDING) FROM t ORDER BY id LIMIT 5",
+        "SELECT s, MIN(s) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), "
+        "LAG(s, 2, 'x') OVER (ORDER BY id) FROM t",
+        "SELECT id, AVG(id) OVER (ORDER BY id RANGE BETWEEN 3 PRECEDING AND CURRENT ROW EXCLUDE TIES) "
+        "FROM t QUALIFY id % 2 = 0",
+        "SELECT s, COUNT(*), RANK() OVER (ORDER BY COUNT(*) DESC), SUM(COUNT(*)) OVER () FROM t GROUP BY s",
+        "SELECT DISTINCT UPPER(s) || 'n' FROM t QUALIFY NTILE(3) OVER (ORDER BY id) = 2 ORDER BY 1",
+        "SELECT id, FIRST_VALUE(s) IGNORE NULLS OVER w, NTH_VALUE(id, 2) OVER w, CUME_DIST() OVER w "
+        "FROM t WINDOW w AS (ORDER BY id / 3 GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING)",
+        "SELECT id FROM t ORDER BY PERCENT_RANK() OVER (ORDER BY s, id) DESC FETCH FIRST 2 ROWS WITH TIES"
+    };
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db, *reader;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t i, nth, before, failures, calls, rows;
+    char text[64];
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    config.batch_rows = 2;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, s TEXT)");
+    for (i = 0; i < 30; i++) {
+        sprintf(text, "INSERT INTO t VALUES (%lu,%s)", (unsigned long)i,
+                i % 5 == 4 ? "NULL" : i % 3 ? "'row'" : "'other'");
+        execute(db, text);
+    }
+    failures = 0;
+    for (i = 0; i < sizeof(sql)/sizeof(sql[0]); i++) {
+        if (i + 2 == sizeof(sql)/sizeof(sql[0])) {
+            db_set_sort_memory(db, 1);
+            CHECK(db_set_temp_directory(db, ".") == DB_OK);
+        }
+        for (nth = 1; nth < 400; nth++) {
+            before = fault.bytes;
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, sql[i], &s);
+            if (status == DB_OK) status = db_execute(s);
+            if (status == DB_OK) {
+                do { status = db_next(s, &b); } while (status == DB_ROW);
+            }
+            fault.fail_at = 0;
+            CHECK(status == DB_NOMEM || status == DB_DONE);
+            if (s && status == DB_NOMEM) {
+                CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+            }
+            db_finalize(s);
+            CHECK(before == fault.bytes);
+            if (status == DB_DONE && fault.calls < nth) break;
+            failures++;
+        }
+        CHECK(nth < 400);
+    }
+    db_set_sort_memory(db, 0);
+
+    /* Computed text survives across result batches without an output sort. */
+    s = prepare(db, "SELECT s || '-' || UPPER(s), ROW_NUMBER() OVER (ORDER BY id DESC) FROM t WHERE s IS NOT NULL");
+    CHECK(db_execute(s) == DB_OK);
+    rows = 0;
+    while ((status = db_next(s, &b)) == DB_ROW) {
+        for (i = 0; i < b->row_count; i++, rows++) {
+            CHECK(b->columns[1].type == DB_BIGINT);
+            check_text(&b->columns[0], i, b->columns[0].texts[i].size == 7 ? "row-ROW" : "other-OTHER");
+        }
+    }
+    CHECK(status == DB_DONE && rows == 24);
+    db_finalize(s);
+
+    /* Parameters in frames, offsets and LIMIT; rebinding changes the result. */
+    s = prepare(db, "SELECT id, SUM(id) OVER (ORDER BY id ROWS BETWEEN ? PRECEDING AND CURRENT ROW) AS w, "
+                    "LAG(id, ?) OVER (ORDER BY id) FROM t ORDER BY id DESC LIMIT ?");
+    CHECK(db_parameter_count(s) == 3);
+    CHECK(db_bind_integer(s, 1, 2) == DB_OK && db_bind_integer(s, 2, 3) == DB_OK);
+    CHECK(db_bind_integer(s, 3, 1) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 1);
+    CHECK(b->columns[0].integers[0] == 29 && b->columns[1].integers[0] == 27 + 28 + 29);
+    CHECK(b->columns[2].type == DB_INTEGER && b->columns[2].integers[0] == 26);
+    db_reset(s);
+    CHECK(db_bind_integer(s, 1, 0) == DB_OK && db_bind_integer(s, 2, 0) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    CHECK(b->columns[1].integers[0] == 29 && b->columns[2].integers[0] == 29);
+    db_reset(s);
+    CHECK(db_bind_integer(s, 1, -1) == DB_OK && db_execute(s) == DB_OK);
+    CHECK(db_next(s, &b) == DB_RANGE);
+    CHECK(db_bind_text(s, 1, "a", 1) == DB_OK && db_execute(s) == DB_OK);
+    CHECK(db_next(s, &b) == DB_TYPE);
+    CHECK(db_bind_integer(s, 1, 1) == DB_OK && db_bind_text(s, 2, "a", 1) == DB_OK);
+    CHECK(db_execute(s) == DB_TYPE);
+    db_finalize(s);
+
+    /* The progress handler interrupts window evaluation and a retry succeeds. */
+    execute(db, "CREATE TABLE big AS SELECT value AS k, value % 7 AS g FROM generate_series(1, 400)");
+    s = prepare(db, "SELECT k, SUM(k) OVER (PARTITION BY g ORDER BY k ROWS BETWEEN 3 PRECEDING AND 3 FOLLOWING) FROM big");
+    calls = 0;
+    db_set_progress_handler(db, 50, stop_window, &calls);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_CANCELLED);
+    db_set_progress_handler(db, 0, NULL, NULL);
+    CHECK(db_execute(s) == DB_OK);
+    rows = 0;
+    while ((status = db_next(s, &b)) == DB_ROW) rows += b->row_count;
+    CHECK(status == DB_DONE && rows == 400);
+    db_finalize(s);
+    s = prepare(db, "EXPLAIN SELECT k, RANK() OVER (ORDER BY g) FROM big QUALIFY k < 3 ORDER BY 2");
+    CHECK(strstr(db_explain(s), "WINDOW SORT | QUALIFY | SORT") != NULL);
+    db_finalize(s);
+    s = prepare(db, "EXPLAIN SELECT COUNT(*) OVER () FROM big");
+    CHECK(strstr(db_explain(s), "| WINDOW") != NULL && !strstr(db_explain(s), "WINDOW SORT"));
+    db_finalize(s);
+
+    /* Nested statements, writes and CREATE TABLE AS can use windows. */
+    scalar(db, "WITH r AS (SELECT k, ROW_NUMBER() OVER (PARTITION BY g ORDER BY k DESC) AS n FROM big) "
+               "SELECT SUM(k) FROM r WHERE n = 1", DB_INTEGER, 394 + 395 + 396 + 397 + 398 + 399 + 400);
+    execute(db, "CREATE TABLE ranks AS SELECT g, k, DENSE_RANK() OVER (ORDER BY g) AS r FROM big WHERE k < 20");
+    s = prepare(db, "SELECT MAX(r) FROM ranks");
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->columns[0].type == DB_BIGINT);
+    check_text(&b->columns[0], 0, "7");
+    db_finalize(s);
+    CHECK(execute(db, "INSERT INTO ranks SELECT g, k, NTILE(2) OVER (ORDER BY k) FROM big WHERE k > 396") == 4);
+    scalar(db, "SELECT COUNT(*) FROM ranks", DB_INTEGER, 23);
+    scalar(db, "SELECT k FROM big QUALIFY LEAD(k) OVER (ORDER BY k) IS NULL", DB_INTEGER, 400);
+    scalar(db, "SELECT (SELECT MAX(r) FROM (SELECT RANK() OVER (ORDER BY g) AS r FROM big) x) > 300",
+           DB_BOOLEAN, 1);
+    scalar(db, "SELECT EXISTS (SELECT k FROM big QUALIFY ROW_NUMBER() OVER () > 400)", DB_BOOLEAN, 0);
+    expect_error(db, "UPDATE big SET k = ROW_NUMBER() OVER ()", DB_TYPE);
+    expect_error(db, "SELECT k FROM big HAVING RANK() OVER () > 1", DB_TYPE);
+    expect_error(db, "SELECT SUM(k) OVER w FROM big WINDOW w AS (w)", DB_LIMIT);
+    expect_error(db, "SELECT SUM(k) OVER w FROM big WINDOW w AS (v), v AS (w)", DB_LIMIT);
+
+    /* A paged snapshot reader buffers its transient TEXT. */
+    execute(db, "DROP TABLE big");
+    execute(db, "DROP TABLE ranks");
+    for (i = 30; i < 600; i++) {
+        sprintf(text, "INSERT INTO t VALUES (%lu,'value %03lu')", (unsigned long)i, (unsigned long)(i % 97));
+        execute(db, text);
+    }
+    CHECK(db_save_snapshot(db, "window-test.snap") == DB_OK);
+    db_config_init(&config);
+    config.memory_limit = 1024 * 1024;
+    CHECK(db_open_snapshot_reader(&config, "window-test.snap", &reader) == DB_OK);
+    diagnostic_db = reader;
+    s = prepare(reader, "SELECT id, FIRST_VALUE(s) OVER (ORDER BY id ROWS 3 PRECEDING), "
+                        "MAX(s) OVER (PARTITION BY id % 4), LAST_VALUE(s) IGNORE NULLS OVER (ORDER BY id) "
+                        "FROM t ORDER BY id DESC");
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    CHECK(b->columns[0].integers[0] == 599);
+    check_text(&b->columns[1], 0, "value 014");
+    check_text(&b->columns[2], 0, "value 096");
+    check_text(&b->columns[3], 0, "value 017");
+    rows = b->row_count;
+    while ((status = db_next(s, &b)) == DB_ROW) rows += b->row_count;
+    CHECK(status == DB_DONE && rows == 600);
+    db_finalize(s);
+    CHECK(db_close(reader) == DB_OK);
+    diagnostic_db = db;
+    CHECK(remove("window-test.snap") == 0);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("window query allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_recursive_queries(void)
+{
+    const char *sql[] = {
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 20) SELECT SUM(n) FROM r",
+        "WITH RECURSIVE reach(n) AS (SELECT 1 UNION SELECT e.b FROM e JOIN reach ON e.a = reach.n) "
+        "SELECT n FROM reach ORDER BY n",
+        "WITH RECURSIVE p(n, s) AS (SELECT a, 'x' FROM e WHERE a = 1 UNION ALL "
+        "SELECT e.b, p.s || 'y' FROM p, e WHERE e.a = p.n AND CHAR_LENGTH(p.s) < 6) SELECT COUNT(*), MAX(s) FROM p",
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 9 OFFSET 2) SELECT x FROM c"
+    };
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    db_memory_stats_t before_stats, after_stats;
+    size_t i, nth, before, failures, calls, rows;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    config.batch_rows = 2;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE e(a INT, b INT)");
+    execute(db, "INSERT INTO e VALUES (1,2),(2,3),(3,1),(3,4),(4,4),(5,6)");
+    failures = 0;
+    for (i = 0; i < sizeof(sql)/sizeof(sql[0]); i++) {
+        for (nth = 1; nth < 400; nth++) {
+            before = fault.bytes;
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, sql[i], &s);
+            if (status == DB_OK) status = db_execute(s);
+            if (status == DB_OK) {
+                do { status = db_next(s, &b); } while (status == DB_ROW);
+            }
+            fault.fail_at = 0;
+            CHECK(status == DB_NOMEM || status == DB_DONE);
+            if (s && status == DB_NOMEM) {
+                CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+            }
+            db_finalize(s);
+            CHECK(before == fault.bytes);
+            if (status == DB_DONE && fault.calls < nth) break;
+            failures++;
+        }
+        CHECK(nth < 400);
+    }
+    scalar(db, sql[0], DB_INTEGER, 210);
+    CHECK(row_count(db, sql[1]) == 4);
+    CHECK(row_count(db, sql[3]) == 9);
+    scalar(db, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 0) SELECT COUNT(*) FROM c",
+           DB_INTEGER, 0);
+
+    /* Parameters reach both terms; a reset discards the materialized rows. */
+    expect_error(db, "WITH RECURSIVE r(n) AS (SELECT ? UNION ALL SELECT n FROM r) SELECT n FROM r", DB_TYPE);
+    s = prepare(db, "WITH RECURSIVE r(n) AS (SELECT CAST(? AS INT) UNION ALL SELECT n + ? FROM r WHERE n < ?) "
+                    "SELECT COUNT(*), SUM(n) FROM r");
+    CHECK(db_parameter_count(s) == 3);
+    CHECK(db_bind_integer(s, 1, 1) == DB_OK && db_bind_integer(s, 2, 1) == DB_OK);
+    CHECK(db_bind_integer(s, 3, 100) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    CHECK(b->columns[0].integers[0] == 100 && b->columns[1].integers[0] == 5050);
+    db_reset(s);
+    CHECK(db_bind_integer(s, 2, 10) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    CHECK(b->columns[0].integers[0] == 11 && b->columns[1].integers[0] == 561);
+    db_reset(s);
+    CHECK(db_bind_bigint(s, 2, "1") == DB_OK && db_execute(s) == DB_TYPE);
+    db_finalize(s);
+
+    /* Runaway recursion stops at the budget and leaves the handle usable. */
+    db_memory_stats(db, &before_stats);
+    expect_error(db, "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT COUNT(*) FROM r",
+                 DB_LIMIT);
+    db_memory_stats(db, &after_stats);
+    CHECK(before_stats.used == after_stats.used);
+    s = prepare(db, "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5000) "
+                    "SELECT n FROM r");
+    calls = 0;
+    db_set_progress_handler(db, 100, stop_window, &calls);
+    CHECK(db_execute(s) == DB_CANCELLED);
+    db_set_progress_handler(db, 0, NULL, NULL);
+    CHECK(db_execute(s) == DB_OK);
+    rows = 0;
+    while ((status = db_next(s, &b)) == DB_ROW) rows += b->row_count;
+    CHECK(status == DB_DONE && rows == 5000);
+    db_finalize(s);
+    s = prepare(db, "EXPLAIN WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT n FROM r) SELECT * FROM r");
+    CHECK(strstr(db_explain(s), "MATERIALIZE r [RECURSIVE SET QUERY") != NULL);
+    db_finalize(s);
+    execute(db, "CREATE TABLE series AS WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 30) "
+                "SELECT n FROM r");
+    CHECK(execute(db, "INSERT INTO series WITH RECURSIVE r(n) AS (SELECT 31 UNION ALL SELECT n + 1 FROM r "
+                      "WHERE n < 40) SELECT n FROM r") == 10);
+    scalar(db, "SELECT COUNT(*) FROM series", DB_INTEGER, 40);
+    scalar(db, "SELECT COUNT(*) FROM series a, series b WHERE a.n = b.n", DB_INTEGER, 40);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("recursive query allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static double double_cell(const db_batch_t *b, size_t column, size_t row)
+{
+    CHECK(b->columns[column].type == DB_DOUBLE && b->columns[column].valid[row]);
+    return strtod(b->columns[column].texts[row].data, NULL);
+}
+
+static void double_scalar(db_t *db, const char *sql, double expected)
+{
+    db_stmt_t *s;
+    const db_batch_t *b;
+    s = prepare(db, sql);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    CHECK(double_cell(b, 0, 0) == expected);
+    db_finalize(s);
+}
+
+static void test_double_precision(void)
+{
+    char dir[] = "/tmp/dsadb-double-XXXXXX", path[96];
+    volatile double zero;
+    double value, previous, sum;
+    db_config_t config;
+    db_t *db, *copy;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t i, rows;
+    zero = 0.0;
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    config.batch_rows = 16;
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE d(id INT PRIMARY KEY, x DOUBLE PRECISION, y FLOAT DEFAULT -1.5e0, r REAL)");
+    s = prepare(db, "INSERT INTO d(id, x, r) VALUES (?, ?, ?)");
+    sum = 0;
+    for (i = 0; i < 300; i++) {
+        value = (double)i * 0.1 - 7.25;
+        if (i == 7) value = 0.1 + 0.2;
+        if (i == 8) value = 1e-300;
+        if (i == 9) value = -1.7976931348623157e308;
+        sum += value;
+        CHECK(db_bind_integer(s, 1, (long)i) == DB_OK && db_bind_double(s, 2, value) == DB_OK);
+        CHECK(db_bind_double(s, 3, value / 3.0) == DB_OK && db_execute(s) == DB_OK);
+    }
+    CHECK(db_bind_double(s, 2, HUGE_VAL) == DB_RANGE);
+    CHECK(db_bind_double(s, 2, zero / zero) == DB_RANGE);
+    db_finalize(s);
+    /* The text view converts back to the stored bits exactly. */
+    double_scalar(db, "SELECT x FROM d WHERE id = 7", 0.1 + 0.2);
+    double_scalar(db, "SELECT x FROM d WHERE id = 8", 1e-300);
+    double_scalar(db, "SELECT y FROM d WHERE id = 8", -1.5);
+    double_scalar(db, "SELECT r FROM d WHERE id = 100", (100 * 0.1 - 7.25) / 3.0);
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    double_scalar(db, "SELECT x FROM d WHERE id = 9", -1.7976931348623157e308);
+    double_scalar(db, "SELECT r FROM d WHERE id = 7", (0.1 + 0.2) / 3.0);
+    execute(db, "CHECKPOINT");
+    execute(db, "UPDATE d SET y = x * 2 WHERE id < 5");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    double_scalar(db, "SELECT y FROM d WHERE id = 4", (4 * 0.1 - 7.25) * 2);
+    /* External sorts, DISTINCT and grouping carry DOUBLE cells through runs. */
+    db_set_sort_memory(db, 1);
+    CHECK(db_set_temp_directory(db, ".") == DB_OK);
+    s = prepare(db, "SELECT x FROM d ORDER BY x DESC");
+    CHECK(db_execute(s) == DB_OK);
+    rows = 0;
+    previous = HUGE_VAL;
+    while ((status = db_next(s, &b)) == DB_ROW) {
+        for (i = 0; i < b->row_count; i++, rows++) {
+            value = double_cell(b, 0, i);
+            CHECK(value <= previous);
+            previous = value;
+        }
+    }
+    CHECK(status == DB_DONE && rows == 300);
+    db_finalize(s);
+    CHECK(row_count(db, "SELECT DISTINCT ROUND(x) FROM d WHERE id >= 10 ORDER BY 1") == 30);
+    CHECK(row_count(db, "SELECT ROUND(x), COUNT(*) FROM d WHERE id >= 10 GROUP BY 1") == 30);
+    double_scalar(db, "SELECT COUNT(DISTINCT x) * 1e0 FROM d", 300.0);
+    db_set_sort_memory(db, 0);
+    /* Snapshots copy DOUBLE cells; the paged reader decodes them on demand. */
+    sprintf(path, "%s.snap", dir);
+    CHECK(db_save_snapshot(db, path) == DB_OK);
+    CHECK(db_open_snapshot(&config, path, &copy) == DB_OK);
+    diagnostic_db = copy;
+    double_scalar(copy, "SELECT x FROM d WHERE id = 7", 0.1 + 0.2);
+    CHECK(db_close(copy) == DB_OK);
+    CHECK(db_open_snapshot_reader(&config, path, &copy) == DB_OK);
+    diagnostic_db = copy;
+    double_scalar(copy, "SELECT MIN(x) FROM d", -1.7976931348623157e308);
+    double_scalar(copy, "SELECT y FROM d WHERE id = 299", -1.5);
+    CHECK(db_close(copy) == DB_OK);
+    CHECK(remove(path) == 0);
+    diagnostic_db = db;
+    /* SQL text always uses a full stop, whatever the C locale says. */
+    if (setlocale(LC_NUMERIC, "de_DE.UTF-8") || setlocale(LC_NUMERIC, "de_DE")) {
+        s = prepare(db, "SELECT CAST(1.5e0 AS TEXT), CAST('2.5' AS DOUBLE) * 2");
+        CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+        check_text(&b->columns[0], 0, "1.5");
+        check_text(&b->columns[1], 0, "5");
+        db_finalize(s);
+        setlocale(LC_NUMERIC, "C");
+    }
+    expect_error(db, "SELECT x FROM d WHERE x = 'a'", DB_TYPE);
+    expect_error(db, "INSERT INTO d(id, x) VALUES (1000, 'text')", DB_TYPE);
+    CHECK(execute(db, "INSERT INTO d(id, x) VALUES (1000, 2)") == 1);
+    double_scalar(db, "SELECT x FROM d WHERE id = 1000", 2.0);
+    expect_error(db, "UPDATE d SET id = x WHERE id = 1000", DB_CONSTRAINT);
+    close_db(db);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+}
+
+
+/* Each statement is all or nothing: RETURNING and CHECK run before the
+ * change is published, so a failure anywhere leaves the table unchanged. */
+static void test_returning_and_checks(void)
+{
+    const char *sql[] = {
+        "INSERT INTO r(id, name, qty) VALUES (10, 'tenth', 3), (11, 'eleventh', 4) "
+        "RETURNING id, upper(name) || '!', qty * 2, ROW_ID()",
+        "UPDATE r SET qty = qty + 1, name = name || '+' WHERE id >= 2 RETURNING *",
+        "INSERT INTO r(id, name, qty) VALUES (1, 'one', 5), (12, 'twelve', 6) "
+        "ON CONFLICT (id) DO UPDATE SET qty = excluded.qty + r.qty RETURNING id, name, qty",
+        "DELETE FROM r WHERE qty = 2 OR id = 3 RETURNING name, (SELECT COUNT(*) FROM r) AS before"
+    };
+    const char *failing[] = {
+        "INSERT INTO r(id, name, qty) VALUES (20, 'ok', 1), (21, 'zero', 0)",
+        "UPDATE r SET qty = qty - 10",
+        "INSERT INTO r(id, name, qty) VALUES (1, 'x', 1) ON CONFLICT (id) DO UPDATE SET qty = -1",
+        "INSERT INTO r(id, name, qty) VALUES (22, '', 1) ON CONFLICT (id) DO NOTHING",
+        "UPDATE r SET qty = qty + 1 RETURNING qty / (qty - qty)",
+        "DELETE FROM r RETURNING CAST(name AS INTEGER)"
+    };
+    char dir[] = "/tmp/dsadb-check-XXXXXX", path[128];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db, *copy;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t i, nth, before, failures, rows, calls;
+    long total;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    config.batch_rows = 3;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE r(id INT PRIMARY KEY, name TEXT NOT NULL CHECK (CHAR_LENGTH(name) > 0), "
+                "qty INT CONSTRAINT qty_positive CHECK (qty > 0), note TEXT DEFAULT 'n', "
+                "CONSTRAINT bounded CHECK (qty < 100 OR note IS NULL))");
+    execute(db, "INSERT INTO r(id, name, qty) VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)");
+    failures = 0;
+    for (i = 0; i < sizeof(sql)/sizeof(sql[0]); i++) {
+        /* Warm the journal's capacity so rollback returns every byte. */
+        execute(db, "BEGIN");
+        CHECK(row_count(db, sql[i]) == 2);
+        execute(db, "ROLLBACK");
+        for (nth = 1; nth < 400; nth++) {
+            before = fault.bytes;
+            execute(db, "BEGIN");
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, sql[i], &s);
+            if (status == DB_OK) status = db_execute(s);
+            rows = 0;
+            if (status == DB_OK) {
+                while ((status = db_next(s, &b)) == DB_ROW) rows += b->row_count;
+            }
+            fault.fail_at = 0;
+            CHECK(status == DB_NOMEM || status == DB_DONE);
+            CHECK(status == DB_NOMEM || rows == 2);
+            db_finalize(s);
+            execute(db, "ROLLBACK");
+            CHECK(before == fault.bytes);
+            scalar(db, "SELECT SUM(qty) * 100 + COUNT(*) FROM r", DB_INTEGER, 603);
+            if (status == DB_DONE && fault.calls < nth) break;
+            failures++;
+        }
+        CHECK(nth < 400);
+    }
+    for (i = 0; i < sizeof(failing)/sizeof(failing[0]); i++) {
+        expect_error(db, failing[i], i < 4 ? DB_CONSTRAINT : i == 4 ? DB_RANGE : DB_TYPE);
+        scalar(db, "SELECT SUM(qty) * 100 + COUNT(*) FROM r", DB_INTEGER, 603);
+    }
+    /* Error text names the constraint; NOT NULL still precedes CHECK. */
+    expect_error(db, "UPDATE r SET qty = 0", DB_CONSTRAINT);
+    CHECK(strcmp(db_last_error(db)->message, "CHECK constraint failed: qty_positive") == 0);
+    expect_error(db, "UPDATE r SET name = ''", DB_CONSTRAINT);
+    CHECK(strcmp(db_last_error(db)->message, "CHECK constraint failed: r_name_check") == 0);
+    expect_error(db, "UPDATE r SET qty = 200", DB_CONSTRAINT);
+    CHECK(strcmp(db_last_error(db)->message, "CHECK constraint failed: bounded") == 0);
+    expect_error(db, "UPDATE r SET name = NULL", DB_CONSTRAINT);
+    CHECK(strcmp(db_last_error(db)->message, "NOT NULL constraint failed") == 0);
+    CHECK(execute(db, "UPDATE r SET qty = 200, note = NULL WHERE id = 1") == 1);
+
+    /* Rows arrive in batches of three and keep their text until reset. */
+    s = prepare(db, "INSERT INTO r(id, name, qty) SELECT id + 100, name || '-copy', LEAST(qty, 9) FROM r "
+                    "RETURNING name, id");
+    CHECK(db_column_count(s) == 2 && strcmp(db_column_name(s, 0), "name") == 0);
+    CHECK(strstr(db_explain(s), "CHECK | RETURNING") != NULL);
+    CHECK(db_execute(s) == DB_OK && db_changes(s) == 3);
+    CHECK(db_next(s, &b) == DB_ROW && b->row_count == 3);
+    CHECK(db_bind_integer(s, 1, 1) == DB_BUSY);
+    execute(db, "INSERT INTO r(id, name, qty) VALUES (500, 'writer', 5)");
+    check_text(&b->columns[0], 0, "a-copy");
+    CHECK(db_next(s, &b) == DB_DONE);
+    db_finalize(s);
+    s = prepare(db, "DELETE FROM r WHERE id >= 100 RETURNING id, name");
+    CHECK(db_execute(s) == DB_OK);
+    rows = 0; total = 0;
+    while ((status = db_next(s, &b)) == DB_ROW) {
+        for (i = 0; i < b->row_count; i++) total += b->columns[0].integers[i];
+        rows += b->row_count;
+    }
+    CHECK(status == DB_DONE && rows == 4 && total == 101 + 102 + 103 + 500);
+    db_finalize(s);
+
+    /* Parameters feed both the written row and the returned list. */
+    s = prepare(db, "INSERT INTO r(id, name, qty) VALUES (?, ?, ?) RETURNING qty * ?, name");
+    CHECK(db_parameter_count(s) == 4);
+    CHECK(db_bind_integer(s, 1, 30) == DB_OK && db_bind_text(s, 2, "p", 1) == DB_OK);
+    CHECK(db_bind_integer(s, 3, 7) == DB_OK && db_bind_integer(s, 4, 3) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    CHECK(b->columns[0].integers[0] == 21);
+    check_text(&b->columns[1], 0, "p");
+    db_reset(s);
+    CHECK(db_bind_integer(s, 1, 31) == DB_OK && db_bind_integer(s, 3, 0) == DB_OK);
+    CHECK(db_execute(s) == DB_CONSTRAINT);
+    CHECK(db_bind_integer(s, 3, 2) == DB_OK && db_bind_bigint(s, 4, "5") == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    CHECK(b->columns[0].type == DB_BIGINT);
+    check_text(&b->columns[0], 0, "10");
+    db_finalize(s);
+
+    /* Rolled-back rows were still returned; cancellation stops the fetch. */
+    execute(db, "BEGIN");
+    CHECK(row_count(db, "DELETE FROM r WHERE id >= 30 RETURNING id") == 2);
+    execute(db, "ROLLBACK");
+    scalar(db, "SELECT COUNT(*) FROM r WHERE id >= 30", DB_INTEGER, 2);
+    s = prepare(db, "UPDATE r SET qty = qty + 1 RETURNING id");
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    db_cancel(s);
+    CHECK(db_next(s, &b) == DB_CANCELLED);
+    db_finalize(s);
+    s = prepare(db, "INSERT INTO r(id, name, qty) SELECT id + 1000, name, 1 FROM r RETURNING id");
+    calls = 0;
+    db_set_progress_handler(db, 1, stop_window, &calls);
+    CHECK(db_execute(s) == DB_CANCELLED);
+    db_set_progress_handler(db, 0, NULL, NULL);
+    db_finalize(s);
+    scalar(db, "SELECT COUNT(*) FROM r WHERE id >= 1000", DB_INTEGER, 0);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+
+    /* Constraints persist through the WAL, checkpoints and snapshots. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE p(k INT PRIMARY KEY, v INT CHECK (v BETWEEN 1 AND 9), CHECK (k <> v))");
+    CHECK(row_count(db, "INSERT INTO p VALUES (1, 2), (2, 3) RETURNING *") == 2);
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    expect_error(db, "INSERT INTO p VALUES (3, 3)", DB_CONSTRAINT);
+    CHECK(strcmp(db_last_error(db)->message, "CHECK constraint failed: p_check") == 0);
+    execute(db, "CHECKPOINT");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    expect_error(db, "UPDATE p SET v = 10", DB_CONSTRAINT);
+    CHECK(strcmp(db_last_error(db)->message, "CHECK constraint failed: p_v_check") == 0);
+    expect_error(db, "ALTER TABLE p RENAME COLUMN v TO w", DB_CONSTRAINT);
+    execute(db, "ALTER TABLE p RENAME TO q");
+    sprintf(path, "%s.snap", dir);
+    CHECK(db_save_snapshot(db, path) == DB_OK);
+    CHECK(db_open_snapshot(&config, path, &copy) == DB_OK);
+    diagnostic_db = copy;
+    expect_error(copy, "INSERT INTO q VALUES (5, 0)", DB_CONSTRAINT);
+    CHECK(row_count(copy, "SELECT * FROM information_schema.check_constraints") == 2);
+    CHECK(db_close(copy) == DB_OK);
+    CHECK(db_open_snapshot_reader(&config, path, &copy) == DB_OK);
+    diagnostic_db = copy;
+    CHECK(row_count(copy, "SELECT * FROM information_schema.table_constraints "
+                          "WHERE constraint_type = 'CHECK'") == 2);
+    CHECK(db_close(copy) == DB_OK);
+    CHECK(remove(path) == 0);
+    diagnostic_db = db;
+    close_db(db);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+
+    /* Definitions are validated when the table is created. */
+    db = open_db(NULL);
+    expect_error(db, "CREATE TABLE bad(a INT CHECK (a))", DB_TYPE);
+    expect_error(db, "CREATE TABLE bad(a INT CHECK (a > ?))", DB_TYPE);
+    expect_error(db, "CREATE TABLE bad(a INT CHECK (a > (SELECT 1)))", DB_TYPE);
+    expect_error(db, "CREATE TABLE bad(a INT CHECK (bad.a > 1))", DB_TYPE);
+    expect_error(db, "CREATE TABLE bad(a INT CHECK (ROW_ID() > 1))", DB_TYPE);
+    expect_error(db, "CREATE TABLE bad(a INT, CONSTRAINT c CHECK (a > 1), CONSTRAINT c CHECK (a < 5))",
+                 DB_CONSTRAINT);
+    expect_error(db, "CREATE TABLE bad(a INT CHECK (missing > 1))", DB_NOT_FOUND);
+    expect_error(db, "SELECT 1 FROM bad", DB_NOT_FOUND);
+    execute(db, "CREATE TABLE ok(a INT CHECK (a > 0), CHECK (a < 10), CONSTRAINT ok_check1 CHECK (a <> 5))");
+    CHECK(row_count(db, "SELECT constraint_name FROM information_schema.check_constraints "
+                        "WHERE constraint_name IN ('ok_a_check', 'ok_check', 'ok_check1')") == 3);
+    expect_error(db, "INSERT INTO ok VALUES (5)", DB_CONSTRAINT);
+    expect_error(db, "UPDATE ok SET a = 1 RETURNING SUM(a)", DB_TYPE);
+    expect_error(db, "DELETE FROM ok RETURNING RANK() OVER (ORDER BY a)", DB_TYPE);
+    CHECK(execute(db, "INSERT INTO ok VALUES (NULL)") == 1);
+    close_db(db);
+    printf("RETURNING and CHECK allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+/* Correlated subqueries re-run when their outer values change and keep
+ * returned TEXT alive for the enclosing batch. */
+static void test_correlated_subqueries(void)
+{
+    const char *sql[] = {
+        "SELECT id, (SELECT label FROM u WHERE u.t_id = t.id ORDER BY x DESC LIMIT 1) FROM t",
+        "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id AND u.x > t.a)",
+        "SELECT g, (SELECT COUNT(*) FROM t AS t2 WHERE t2.g = t.g) FROM t GROUP BY g",
+        "SELECT id FROM t WHERE a > (SELECT AVG(x) FROM u WHERE u.label = t.g) ORDER BY id"
+    };
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t i, j, nth, before, failures, rows, calls, expected[4];
+    char text[64];
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    config.batch_rows = 2;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, a INT, g TEXT)");
+    execute(db, "CREATE TABLE u(k INT PRIMARY KEY, t_id INT, x INT, label TEXT)");
+    execute(db, "INSERT INTO t VALUES (1, 5, 'red'), (2, 50, 'blue'), (3, 7, 'red'), (4, NULL, NULL), (5, 9, 'green')");
+    execute(db, "INSERT INTO u VALUES (1, 1, 3, 'red'), (2, 1, 8, 'blue'), (3, 3, 9, 'red'), "
+                "(4, 2, 4, 'green'), (5, NULL, 6, NULL), (6, 3, 1, 'blue'), (7, 9, 2, 'red')");
+    for (i = 0; i < sizeof(sql)/sizeof(sql[0]); i++) expected[i] = row_count(db, sql[i]);
+    CHECK(expected[0] == 5 && expected[1] == 2 && expected[2] == 4 && expected[3] == 4);
+    failures = 0;
+    for (i = 0; i < sizeof(sql)/sizeof(sql[0]); i++) {
+        for (nth = 1; nth < 600; nth++) {
+            before = fault.bytes;
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, sql[i], &s);
+            if (status == DB_OK) status = db_execute(s);
+            rows = 0;
+            if (status == DB_OK) {
+                while ((status = db_next(s, &b)) == DB_ROW) rows += b->row_count;
+            }
+            fault.fail_at = 0;
+            CHECK(status == DB_NOMEM || (status == DB_DONE && rows == expected[i]));
+            if (s && status == DB_NOMEM) {
+                rows = 0;
+                CHECK(db_execute(s) == DB_OK);
+                while ((status = db_next(s, &b)) == DB_ROW) rows += b->row_count;
+                CHECK(status == DB_DONE && rows == expected[i]);
+                status = DB_NOMEM;
+            }
+            db_finalize(s);
+            CHECK(before == fault.bytes);
+            if (status == DB_DONE && fault.calls < nth) break;
+            failures++;
+        }
+        CHECK(nth < 600);
+    }
+
+    /* Text from a re-executed subquery stays valid across the batch. */
+    s = prepare(db, "SELECT id, (SELECT label FROM u WHERE u.t_id = t.id ORDER BY x DESC LIMIT 1) "
+                    "FROM t ORDER BY id");
+    CHECK(strstr(db_explain(s), "SEARCH USING AUTOMATIC INDEX") != NULL);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 2);
+    check_text(&b->columns[1], 0, "blue");
+    CHECK(!b->columns[1].valid[1] || b->columns[1].texts[1].size == 5);
+    CHECK(db_next(s, &b) == DB_ROW);
+    check_text(&b->columns[1], 0, "red");
+    db_finalize(s);
+
+    /* Parameters mix with outer references; reruns see new table contents. */
+    s = prepare(db, "SELECT COUNT(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id AND u.x > ?)");
+    CHECK(db_parameter_count(s) == 1);
+    for (j = 0; j < 3; j++) {
+        CHECK(db_bind_integer(s, 1, (long)(j * 4)) == DB_OK);
+        CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+        CHECK(b->columns[0].integers[0] == (j == 0 ? 3 : j == 1 ? 2 : 1));
+        db_reset(s);
+    }
+    execute(db, "INSERT INTO u VALUES (8, 5, 100, 'green')");
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->columns[0].integers[0] == 2);
+    db_finalize(s);
+    CHECK(execute(db, "UPDATE t SET a = (SELECT SUM(x) FROM u WHERE u.t_id = t.id) "
+                      "WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id)") == 4);
+    scalar(db, "SELECT SUM(a) FROM t", DB_INTEGER, 11 + 4 + 10 + 100);
+    CHECK(row_count(db, "DELETE FROM u WHERE x < (SELECT a FROM t WHERE t.id = u.t_id) RETURNING k") == 4);
+    scalar(db, "SELECT COUNT(*) FROM u", DB_INTEGER, 4);
+
+    /* Two levels: the middle query forwards the outer name. */
+    s = prepare(db, "SELECT id, (SELECT COUNT(*) FROM u WHERE EXISTS "
+                    "(SELECT 1 FROM t AS t2 WHERE t2.id = u.t_id AND t2.g = t.g)) FROM t ORDER BY id");
+    CHECK(db_execute(s) == DB_OK);
+    rows = 0;
+    while ((status = db_next(s, &b)) == DB_ROW) {
+        for (j = 0; j < b->row_count; j++, rows++) {
+            sprintf(text, "%ld", b->columns[1].integers[j]);
+            CHECK(strcmp(text, rows == 1 || rows == 4 ? "1" : "0") == 0);
+        }
+    }
+    CHECK(status == DB_DONE && rows == 5);
+    db_finalize(s);
+
+    /* A progress handler stops a long correlated scan. */
+    s = prepare(db, "SELECT id FROM t WHERE (SELECT COUNT(*) FROM u AS a, u AS b WHERE a.t_id = t.id) >= 0");
+    calls = 0;
+    db_set_progress_handler(db, 1, stop_window, &calls);
+    CHECK(db_execute(s) == DB_OK);
+    CHECK(db_next(s, &b) == DB_CANCELLED);
+    db_set_progress_handler(db, 0, NULL, NULL);
+    CHECK(db_execute(s) == DB_OK);
+    rows = 0;
+    while ((status = db_next(s, &b)) == DB_ROW) rows += b->row_count;
+    CHECK(status == DB_DONE && rows == 5);
+    db_finalize(s);
+
+    /* FROM items and set-operation arms keep their own scope. */
+    expect_error(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM (SELECT * FROM u WHERE u.t_id = t.id) d)",
+                 DB_NOT_FOUND);
+    expect_error(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id "
+                     "UNION SELECT 1 FROM u WHERE u.x = t.a)", DB_NOT_FOUND);
+    expect_error(db, "SELECT (SELECT t.a) FROM t", DB_TYPE);
+    expect_error(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.label = t.a)", DB_TYPE);
+    expect_error(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.nothing)", DB_NOT_FOUND);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("correlated subquery allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
 int main(void)
 {
+    test_correlated_subqueries();
+    test_returning_and_checks();
+    test_double_precision();
+    test_recursive_queries();
+    test_window_functions();
     test_set_queries();
     test_query_probes();
     test_subqueries();

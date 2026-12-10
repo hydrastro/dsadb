@@ -2,10 +2,19 @@
 #include <stdio.h>
 
 enum token_kind {
-    TK_END, TK_NAME, TK_STRING, TK_NUMBER, TK_WIDE, TK_DECIMAL, TK_PARAMETER,
+    TK_END, TK_NAME, TK_STRING, TK_NUMBER, TK_WIDE, TK_DECIMAL, TK_FLOAT, TK_PARAMETER,
     TK_LPAREN, TK_RPAREN, TK_DOT, TK_COMMA, TK_SEMI, TK_PIPE, TK_PLUS, TK_MINUS,
     TK_STAR, TK_SLASH, TK_PERCENT, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE
 };
+
+/* A WITH RECURSIVE definition being parsed. Its working table is created
+ * from the first union arm so later arms can reference the name. */
+typedef struct recursion {
+    db_derived_t *cte;
+    char *name, **names;
+    size_t count, depth, references;
+    int pending, ready;
+} recursion_t;
 
 typedef struct parser {
     db_stmt_t *stmt;
@@ -16,9 +25,11 @@ typedef struct parser {
     size_t end;
     size_t depth, query_depth, queries;
     db_derived_t *scope;
+    recursion_t recursion;
     enum token_kind token;
     unsigned long number;
     int quoted, in_conflict;
+    int correlate;                 /* The next nested query may read outer rows. */
     db_status_t status;
 } parser_t;
 
@@ -115,6 +126,17 @@ static void advance(parser_t *p)
             while (p->position < p->size && digit(p->sql[p->position])) p->position++;
         }
         if (p->token == TK_NUMBER && value > 2147483647UL) p->token = TK_WIDE;
+        /* An exponent makes an approximate (DOUBLE PRECISION) literal. */
+        if (p->position < p->size && (p->sql[p->position] == 'e' || p->sql[p->position] == 'E')) {
+            size_t look;
+            look = p->position + 1;
+            if (look < p->size && (p->sql[look] == '+' || p->sql[look] == '-')) look++;
+            if (look < p->size && digit(p->sql[look])) {
+                p->token = TK_FLOAT;
+                p->position = look;
+                while (p->position < p->size && digit(p->sql[p->position])) p->position++;
+            }
+        }
         p->number = value;
     } else {
         switch (ch) {
@@ -257,6 +279,7 @@ static char *relation_name(parser_t *p, db_info_kind_t *info)
     else if (!strcmp(name, "columns")) *info = INFO_COLUMNS;
     else if (!strcmp(name, "table_constraints")) *info = INFO_CONSTRAINTS;
     else if (!strcmp(name, "key_column_usage")) *info = INFO_KEYS;
+    else if (!strcmp(name, "check_constraints")) *info = INFO_CHECKS;
     else parse_fail(p, DB_NOT_FOUND, "unknown information_schema view");
     return name;
 }
@@ -358,6 +381,22 @@ static int scalar_target_type(parser_t *p, db_column_t *column)
             expect_keyword(p,"time");
             expect_keyword(p,"zone");
         }
+    } else if (take_keyword(p, "double")) {
+        take_keyword(p, "precision");
+        column->type = DB_DOUBLE;
+    } else if (keyword(p, "float") || keyword(p, "float8") || keyword(p, "float4") || keyword(p, "real")) {
+        int precise;
+        precise = keyword(p, "float");
+        advance(p);
+        column->type = DB_DOUBLE;
+        if (precise && p->token == TK_LPAREN) {
+            advance(p);
+            if (p->token != TK_NUMBER || !p->number || p->number > 53) {
+                parse_fail(p, DB_RANGE, "FLOAT precision must be between 1 and 53"); return 1;
+            }
+            advance(p);
+            expect(p, TK_RPAREN);
+        }
     } else if (take_keyword(p, "integer") || take_keyword(p, "int")) column->type = DB_INTEGER;
     else if (take_keyword(p, "smallint")) { column->type = DB_INTEGER; column->smallint = 1; }
     else if (take_keyword(p, "bigint")) column->type = DB_BIGINT;
@@ -419,6 +458,12 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "left", OP_LEFT, 2, 2 }, { "right", OP_RIGHT, 2, 2 },
         { "starts_with", OP_STARTS_WITH, 2, 2 }, { "ends_with", OP_ENDS_WITH, 2, 2 },
         { "ltrim", OP_LTRIM, 1, 1 }, { "rtrim", OP_RTRIM, 1, 1 },
+        { "sqrt", OP_SQRT, 1, 1 }, { "cbrt", OP_CBRT, 1, 1 }, { "exp", OP_EXP, 1, 1 },
+        { "ln", OP_LN, 1, 1 }, { "log10", OP_LOG10, 1, 1 }, { "log", OP_LOG, 1, 2 },
+        { "sin", OP_SIN, 1, 1 }, { "cos", OP_COS, 1, 1 }, { "tan", OP_TAN, 1, 1 },
+        { "cot", OP_COT, 1, 1 }, { "asin", OP_ASIN, 1, 1 }, { "acos", OP_ACOS, 1, 1 },
+        { "atan", OP_ATAN, 1, 1 }, { "atan2", OP_ATAN2, 2, 2 },
+        { "degrees", OP_DEGREES, 1, 1 }, { "radians", OP_RADIANS, 1, 1 },
         { "nullif", OP_NULLIF, 2, 2 }, { "coalesce", OP_COALESCE, 2, DB_NONE },
         { "greatest", OP_GREATEST, 2, DB_NONE }, { "least", OP_LEAST, 2, DB_NONE }
     };
@@ -440,6 +485,12 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         expect(p,TK_COMMA);
         add_arg(expr,&tail,expression(p,0));
         expect(p,TK_RPAREN);
+        return 1;
+    }
+    if (!strcmp(expr->name, "pi")) {
+        expr->op = OP_PI;
+        advance(p);
+        expect(p, TK_RPAREN);
         return 1;
     }
     if (!strcmp(expr->name, "extract")) {
@@ -568,6 +619,199 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         return 1;
     }
     return 0;
+}
+
+/* PARTITION BY and window ORDER BY lists. */
+static db_window_key_t *window_keys(parser_t *p, int ordered)
+{
+    db_window_key_t *head, **tail, *key;
+    size_t count;
+    head = NULL;
+    tail = &head;
+    count = 0;
+    while (p->status == DB_OK) {
+        if (++count > DB_MAX_COLUMNS) {
+            parse_fail(p, DB_LIMIT, "too many window keys"); return NULL;
+        }
+        key = (db_window_key_t *)db_arena_alloc(p->stmt, sizeof(*key));
+        if (!key) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+        key->expr = expression(p, 0);
+        if (ordered) {
+            key->descending = take_keyword(p, "desc");
+            if (!key->descending) take_keyword(p, "asc");
+            key->nulls_first = !key->descending;
+            if (take_keyword(p, "nulls")) {
+                key->nulls_first = take_keyword(p, "first");
+                if (!key->nulls_first) expect_keyword(p, "last");
+            }
+        } else key->nulls_first = 1;
+        *tail = key;
+        tail = &key->next;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    return head;
+}
+
+static void frame_bound(parser_t *p, db_frame_bound_t *bound, db_expr_t **offset)
+{
+    if (take_keyword(p, "unbounded")) {
+        if (take_keyword(p, "preceding")) *bound = BOUND_UNBOUNDED_PRECEDING;
+        else { expect_keyword(p, "following"); *bound = BOUND_UNBOUNDED_FOLLOWING; }
+    } else if (take_keyword(p, "current")) {
+        expect_keyword(p, "row");
+        *bound = BOUND_CURRENT_ROW;
+    } else {
+        *offset = expression(p, 0);
+        if (take_keyword(p, "preceding")) *bound = BOUND_PRECEDING;
+        else { expect_keyword(p, "following"); *bound = BOUND_FOLLOWING; }
+    }
+}
+
+/* The opening parenthesis has been consumed. */
+static db_window_def_t *window_spec(parser_t *p)
+{
+    db_window_def_t *def;
+    if (p->status != DB_OK) return NULL;
+    def = (db_window_def_t *)db_arena_alloc(p->stmt, sizeof(*def));
+    if (!def) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    def->offset = p->start;
+    if (p->token == TK_NAME && !keyword(p, "partition") && !keyword(p, "order") &&
+        !keyword(p, "rows") && !keyword(p, "range") && !keyword(p, "groups"))
+        def->base = identifier(p);
+    if (take_keyword(p, "partition")) {
+        expect_keyword(p, "by");
+        def->partition = window_keys(p, 0);
+    }
+    if (take_keyword(p, "order")) {
+        expect_keyword(p, "by");
+        def->order = window_keys(p, 1);
+    }
+    if (keyword(p, "rows") || keyword(p, "range") || keyword(p, "groups")) {
+        def->mode = keyword(p, "rows") ? FRAME_ROWS : keyword(p, "range") ? FRAME_RANGE : FRAME_GROUPS;
+        advance(p);
+        if (take_keyword(p, "between")) {
+            frame_bound(p, &def->start, &def->start_offset);
+            expect_keyword(p, "and");
+            frame_bound(p, &def->end, &def->end_offset);
+        } else {
+            frame_bound(p, &def->start, &def->start_offset);
+            def->end = BOUND_CURRENT_ROW;
+        }
+        if (take_keyword(p, "exclude")) {
+            if (take_keyword(p, "current")) {
+                expect_keyword(p, "row");
+                def->exclude = EXCLUDE_CURRENT_ROW;
+            } else if (take_keyword(p, "group")) def->exclude = EXCLUDE_GROUP;
+            else if (take_keyword(p, "ties")) def->exclude = EXCLUDE_TIES;
+            else {
+                expect_keyword(p, "no");
+                expect_keyword(p, "others");
+            }
+        }
+        if (p->status != DB_OK) return NULL;
+        if (def->start == BOUND_UNBOUNDED_FOLLOWING)
+            parse_fail(p, DB_SYNTAX, "frame start cannot be UNBOUNDED FOLLOWING");
+        else if (def->end == BOUND_UNBOUNDED_PRECEDING)
+            parse_fail(p, DB_SYNTAX, "frame end cannot be UNBOUNDED PRECEDING");
+        else if (def->start == BOUND_CURRENT_ROW && def->end == BOUND_PRECEDING)
+            parse_fail(p, DB_SYNTAX, "frame starting from current row cannot have preceding rows");
+        else if (def->start == BOUND_FOLLOWING &&
+                 (def->end == BOUND_PRECEDING || def->end == BOUND_CURRENT_ROW))
+            parse_fail(p, DB_SYNTAX, "frame starting from following row cannot have preceding rows");
+    }
+    expect(p, TK_RPAREN);
+    return p->status == DB_OK ? def : NULL;
+}
+
+/* A call followed by OVER becomes a window call. The function name selects
+ * its kind at compile time. IGNORE NULLS reuses the DISTINCT flag. */
+static void over_clause(parser_t *p, db_expr_t *expr)
+{
+    db_window_def_t *def;
+    if (expr->distinct) {
+        parse_fail(p, DB_SYNTAX, "DISTINCT is not supported for window functions"); return;
+    }
+    if (keyword(p, "ignore") || keyword(p, "respect")) {
+        expr->distinct = keyword(p, "ignore");
+        advance(p);
+        expect_keyword(p, "nulls");
+    }
+    expect_keyword(p, "over");
+    if (p->status != DB_OK) return;
+    if (p->token == TK_LPAREN) {
+        advance(p);
+        def = window_spec(p);
+    } else {
+        def = (db_window_def_t *)db_arena_alloc(p->stmt, sizeof(*def));
+        if (!def) { p->status = db_alloc_error(p->stmt->db); return; }
+        def->offset = p->start;
+        def->reference = 1;
+        def->base = identifier(p);
+    }
+    if (p->status != DB_OK) return;
+    if (expr->op == OP_AGG) expr->index = expr->left ? 1 : 0;
+    expr->op = OP_WINDOW;
+    expr->value.u.window_def = def;
+}
+
+static int window_call(parser_t *p, db_expr_t *expr)
+{
+    db_window_fn_t fn;
+    size_t lo, hi;
+    db_expr_t *tail;
+    if (!db_window_function(expr->name, &fn, &lo, &hi)) return 0;
+    tail = NULL;
+    expect(p, TK_LPAREN);
+    if (p->token != TK_RPAREN) {
+        while (p->status == DB_OK) {
+            add_arg(expr, &tail, expression(p, 0));
+            if (p->status != DB_OK || p->token != TK_COMMA) break;
+            advance(p);
+        }
+    }
+    expect(p, TK_RPAREN);
+    if (p->status != DB_OK) return 1;
+    if (expr->index < lo || expr->index > hi) {
+        parse_fail(p, DB_SYNTAX, "wrong window function argument count"); return 1;
+    }
+    if (fn == WIN_NTH_VALUE && take_keyword(p, "from")) {
+        if (!take_keyword(p, "first")) {
+            expect_keyword(p, "last");
+            if (p->status == DB_OK) parse_fail(p, DB_SYNTAX, "NTH_VALUE FROM LAST is unsupported");
+            return 1;
+        }
+    }
+    if (!keyword(p, "over") && !keyword(p, "ignore") && !keyword(p, "respect")) {
+        parse_fail(p, DB_SYNTAX, "window function requires an OVER clause"); return 1;
+    }
+    over_clause(p, expr);
+    return 1;
+}
+
+static void window_clause(parser_t *p)
+{
+    db_window_def_t *def, *other, **tail;
+    char *name;
+    tail = &p->stmt->window_defs;
+    while (*tail) tail = &(*tail)->next;
+    while (p->status == DB_OK) {
+        name = identifier(p);
+        if (!name) return;
+        for (other = p->stmt->window_defs; other; other = other->next)
+            if (!strcmp(other->name, name)) {
+                parse_fail(p, DB_CONSTRAINT, "duplicate window name"); return;
+            }
+        expect_keyword(p, "as");
+        expect(p, TK_LPAREN);
+        def = window_spec(p);
+        if (!def) return;
+        def->name = name;
+        *tail = def;
+        tail = &def->next;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
 }
 
 static void case_expr(parser_t *p, db_expr_t *expr)
@@ -789,6 +1033,9 @@ static db_expr_t *prefix(parser_t *p)
         p->status = db_parse_number(p->stmt->db, p->sql+p->start, p->end-p->start, 0,
             p->token == TK_WIDE ? DB_BIGINT : DB_DECIMAL, offset, &expr->value);
         advance(p);
+    } else if (p->token == TK_FLOAT) {
+        p->status = db_parse_double(p->stmt->db, p->sql+p->start, p->end-p->start, offset, &expr->value);
+        advance(p);
     } else if (p->token == TK_STRING) {
         expr->value.type = DB_TEXT;
         expr->value.u.basic.text.data = token_text(p, &expr->value.u.basic.text.size);
@@ -844,6 +1091,7 @@ static db_expr_t *prefix(parser_t *p)
                 return expr;
             }
             if (scalar_call(p, expr)) return expr;
+            if (window_call(p, expr)) return p->status == DB_OK ? expr : NULL;
             expr->op = OP_AGG;
             if (strcmp(expr->name, "count") == 0) expr->aggregate = AGG_COUNT;
             else if (!strcmp(expr->name,"count_if")) expr->aggregate = AGG_COUNT_IF;
@@ -858,6 +1106,12 @@ static db_expr_t *prefix(parser_t *p)
             else if (!strcmp(expr->name, "bit_xor")) expr->aggregate = AGG_BIT_XOR;
             else if (!strcmp(expr->name, "bool_or") || !strcmp(expr->name, "any") ||
                      !strcmp(expr->name, "some")) expr->aggregate = AGG_BOOL_OR;
+            else if (!strcmp(expr->name, "var_pop")) expr->aggregate = AGG_VAR_POP;
+            else if (!strcmp(expr->name, "var_samp") || !strcmp(expr->name, "variance"))
+                expr->aggregate = AGG_VAR_SAMP;
+            else if (!strcmp(expr->name, "stddev_pop")) expr->aggregate = AGG_STDDEV_POP;
+            else if (!strcmp(expr->name, "stddev_samp") || !strcmp(expr->name, "stddev"))
+                expr->aggregate = AGG_STDDEV_SAMP;
             else { parse_fail(p, DB_SYNTAX, "unknown SQL function"); return NULL; }
             advance(p);
             if (expr->aggregate == AGG_COUNT && p->token == TK_STAR) advance(p);
@@ -872,6 +1126,7 @@ static db_expr_t *prefix(parser_t *p)
                 expr->right = expression(p, 0);
                 expect(p, TK_RPAREN);
             }
+            if (p->status == DB_OK && keyword(p, "over")) over_clause(p, expr);
         }
     } else parse_fail(p, DB_SYNTAX, "expected expression");
     return expr;
@@ -1058,10 +1313,13 @@ static void column_default(parser_t *p, db_column_t *column)
     negative = p->token == TK_MINUS;
     signed_literal = negative || p->token == TK_PLUS;
     if (signed_literal) advance(p);
-    if (p->token == TK_WIDE || p->token == TK_DECIMAL || p->token == TK_NUMBER) {
+    if (p->token == TK_WIDE || p->token == TK_DECIMAL || p->token == TK_NUMBER || p->token == TK_FLOAT) {
         if (p->token == TK_NUMBER) {
             value->type = DB_INTEGER;
             value->u.basic.integer = negative ? -(long)p->number : (long)p->number;
+        } else if (p->token == TK_FLOAT) {
+            p->status = db_parse_double(p->stmt->db, p->sql + p->start, p->end - p->start, p->start, value);
+            if (p->status == DB_OK && negative && value->u.real != 0.0) value->u.real = -value->u.real;
         } else {
             p->status = db_parse_number(p->stmt->db, p->sql + p->start, p->end - p->start,
                 negative, p->token == TK_WIDE ? DB_BIGINT : DB_DECIMAL, p->start, value);
@@ -1096,6 +1354,8 @@ static void nested_query(parser_t *p, db_stmt_t **out, int arm)
     }
     p->status = db_statement_new(outer->db, out);
     if (p->status != DB_OK) return;
+    (*out)->correlated_scope = p->correlate;
+    p->correlate = 0;
     p->query_depth++;
     p->stmt = *out;
     if (arm) query_head(p);
@@ -1164,13 +1424,38 @@ static void create_as(parser_t *p, int names)
     }
 }
 
+/* Keep the source of the parenthesized expression. Writes reparse it
+ * against their own row layout; plan.c validates it at CREATE. */
+static void check_constraint(parser_t *p, char *name, const char *column)
+{
+    db_check_def_t def;
+    size_t begin, end;
+    memset(&def, 0, sizeof(def));
+    def.name = name;
+    def.column = column;
+    def.offset = p->start;
+    expect(p, TK_LPAREN);
+    begin = p->start;
+    def.expr = expression(p, 0);
+    end = p->start;
+    expect(p, TK_RPAREN);
+    if (p->status != DB_OK) return;
+    while (end > begin && space((unsigned char)p->sql[end - 1])) end--;
+    if (ds_vec_size(&p->stmt->check_defs) == DB_MAX_CHECKS) {
+        parse_fail(p, DB_LIMIT, "too many CHECK constraints"); return;
+    }
+    def.text = db_arena_copy(p->stmt, p->sql + begin, end - begin);
+    if (!def.text || ds_vec_push(&p->stmt->check_defs, &def) != DS_OK)
+        p->status = db_alloc_error(p->stmt->db);
+}
+
 static void create_table(parser_t *p)
 {
     db_column_t column;
     db_column_t *previous;
     size_t i;
     int primary;
-    char *primary_column;
+    char *primary_column, *constraint;
     parser_t look;
     primary_column = NULL;
     p->stmt->kind = ST_CREATE;
@@ -1197,6 +1482,14 @@ static void create_table(parser_t *p)
     }
     primary = 0;
     while (p->status == DB_OK) {
+        constraint = NULL;
+        if (take_keyword(p, "constraint")) constraint = identifier(p);
+        if (take_keyword(p, "check")) {
+            check_constraint(p, constraint, NULL);
+            if (p->token != TK_COMMA) break;
+            advance(p);
+            continue;
+        }
         if (keyword(p, "primary")) {
             look = *p;
             advance(&look);
@@ -1212,6 +1505,7 @@ static void create_table(parser_t *p)
                 continue;
             }
         }
+        if (constraint) { parse_fail(p, DB_SYNTAX, "expected CHECK or PRIMARY KEY"); return; }
         memset(&column, 0, sizeof(column));
         column.name = identifier(p);
         if (scalar_target_type(p, &column)) { /* Parsed the scalar declaration. */ }
@@ -1237,15 +1531,23 @@ static void create_table(parser_t *p)
         else if (take_keyword(p, "boolean")) column.type = DB_BOOLEAN;
         else parse_fail(p, DB_SYNTAX, "unknown column type");
         while (p->status == DB_OK) {
+            constraint = NULL;
+            if (take_keyword(p, "constraint")) constraint = identifier(p);
             if (take_keyword(p, "default")) column_default(p, &column);
-            else if (take_keyword(p, "not")) {
+            else if (take_keyword(p, "check")) check_constraint(p, constraint, column.name);
+            else if (take_keyword(p, "null")) {
+                if (column.not_null) parse_fail(p, DB_SYNTAX, "conflicting NULL and NOT NULL");
+            } else if (take_keyword(p, "not")) {
                 expect_keyword(p, "null"); column.not_null = 1;
             } else if (take_keyword(p, "primary")) {
                 expect_keyword(p, "key");
                 if (primary || (column.type != DB_INTEGER && column.type != DB_BIGINT))
                     parse_fail(p, DB_CONSTRAINT, "one INTEGER primary key is supported");
                 column.primary = column.not_null = primary = 1;
-            } else break;
+            } else {
+                if (constraint) parse_fail(p, DB_SYNTAX, "expected a column constraint");
+                break;
+            }
         }
         if (p->status != DB_OK) break;
         add_column(p, &column);
@@ -1370,7 +1672,8 @@ static int bare_alias(const parser_t *p)
     static const char *const reserved[] = {
         "from", "where", "group", "having", "order", "limit", "offset",
         "join", "inner", "semi", "anti", "left", "cross", "on", "right", "full", "outer",
-        "natural", "using", "union", "intersect", "except", "window", "fetch"
+        "natural", "using", "union", "intersect", "except", "window", "fetch", "qualify",
+        "returning"
     };
     size_t i;
     if (p->token != TK_NAME) return 0;
@@ -1462,6 +1765,11 @@ static db_derived_t *child_source(parser_t *p, int arm)
     while (*tail) tail = &(*tail)->next;
     *tail = d;
     d->preceding = ds_vec_size(&p->stmt->parameters);
+    if (p->recursion.pending) {
+        p->recursion.pending = 0;
+        p->recursion.cte = d;
+        p->recursion.depth = p->query_depth + 1;
+    }
     nested_query(p, &d->query, arm);
     if (!arm) expect(p, TK_RPAREN);
     if (p->status != DB_OK) return NULL;
@@ -1470,8 +1778,34 @@ static db_derived_t *child_source(parser_t *p, int arm)
     return d;
 }
 
-/* The opening parenthesis has been consumed. The child has its own
- * name scope, so a missing inner column cannot bind to an outer row. */
+/* The opening parenthesis has been consumed. A name the child cannot bind
+ * becomes an outer reference; it reappears here as a column operand of the
+ * subquery node, so the enclosing query binds it in its own scope (and may
+ * pass it further out). Set-operation arms and FROM items stay closed. */
+static db_expr_t *outer_operands(parser_t *p, db_derived_t *d, db_expr_t *arg)
+{
+    db_outer_ref_t *ref;
+    db_expr_t *head, **tail, *column;
+    size_t i;
+    head = arg;
+    tail = arg ? &arg->next : &head;
+    for (i = 0; i < ds_vec_size(&d->query->outer_refs); i++) {
+        ref = (db_outer_ref_t *)ds_vec_at(&d->query->outer_refs, i);
+        column = node(p, OP_COLUMN, ref->offset);
+        if (!column) return NULL;
+        column->name = db_arena_copy(p->stmt, ref->name, strlen(ref->name));
+        if (ref->qualifier)
+            column->qualifier = db_arena_copy(p->stmt, ref->qualifier, strlen(ref->qualifier));
+        if (!column->name || (ref->qualifier && !column->qualifier)) {
+            p->status = db_alloc_error(p->stmt->db); return NULL;
+        }
+        *tail = column;
+        tail = &column->next;
+    }
+    d->correlated = ds_vec_size(&d->query->outer_refs);
+    return head;
+}
+
 static db_expr_t *subquery(parser_t *p, db_source_kind_t kind, db_expr_t *arg,
                            db_op_t comparison, size_t offset)
 {
@@ -1482,7 +1816,9 @@ static db_expr_t *subquery(parser_t *p, db_source_kind_t kind, db_expr_t *arg,
         parse_fail(p, DB_SYNTAX, "subqueries in ON CONFLICT actions are unsupported");
         return NULL;
     }
+    p->correlate = 1;
     d = child_source(p, 0);
+    p->correlate = 0;
     if (!d) return NULL;
     d->kind = kind;
     d->comparison = comparison;
@@ -1502,17 +1838,52 @@ static db_expr_t *subquery(parser_t *p, db_source_kind_t kind, db_expr_t *arg,
     expr = node(p, OP_SUBQUERY, offset);
     if (!expr) return NULL;
     expr->value.u.query = d;
-    expr->left = arg;
-    expr->index = arg ? 1 : 0;
+    expr->left = outer_operands(p, d, arg);
+    if (p->status != DB_OK) return NULL;
+    expr->index = (arg ? 1 : 0) + d->correlated;
     return expr;
 }
 
+/* A recursive body combines a first (anchor) arm with arms that read the
+ * working table, using one kind of UNION throughout. */
+static void check_recursion(parser_t *p, db_derived_t *d)
+{
+    db_set_t *node;
+    db_column_t *column;
+    size_t i;
+    int all;
+    node = d->query->compound;
+    if (ds_vec_size(&d->query->order)) {
+        parse_fail(p, DB_SYNTAX, "ORDER BY in a recursive query is unsupported"); return;
+    }
+    all = node->all;
+    for (; node->op != SET_INPUT; node = node->left) {
+        if (node->op != SET_UNION || node->all != all || node->right->op != SET_INPUT) {
+            parse_fail(p, DB_SYNTAX, "recursive query must join its terms with one kind of UNION");
+            return;
+        }
+    }
+    /* The compiler may have rewritten UNION as UNION ALL plus DISTINCT. */
+    if (d->query->distinct) all = 0;
+    for (i = 0; i < d->query->compound->width; i++) {
+        column = (db_column_t *)ds_vec_at(&d->table->columns, i);
+        if (d->query->compound->types[i] != DB_UNKNOWN &&
+            d->query->compound->types[i] != (int)column->type) {
+            parse_fail(p, DB_TYPE, "recursive term changes a column type; use CAST in the first term");
+            return;
+        }
+    }
+    d->recursive = 1;
+    d->union_all = all;
+}
+
 /* WITH names precede the query. A FROM subquery takes its alias after it. */
-static db_derived_t *derived_source(parser_t *p, char **alias, int named)
+static db_derived_t *derived_source(parser_t *p, char **alias, int named, int recursive)
 {
     db_derived_t *d;
     char *names[DB_MAX_COLUMNS];
     size_t n;
+    recursion_t saved;
     n = 0;
     if (named) {
         n = derived_names(p, names);
@@ -1520,14 +1891,39 @@ static db_derived_t *derived_source(parser_t *p, char **alias, int named)
     }
     if (p->status != DB_OK) return NULL;
     expect(p, TK_LPAREN);
+    saved = p->recursion;
+    if (recursive) {
+        memset(&p->recursion, 0, sizeof(p->recursion));
+        p->recursion.pending = 1;
+        p->recursion.name = *alias;
+        p->recursion.names = names;
+        p->recursion.count = n;
+    }
     d = child_source(p, 0);
+    if (recursive && d && p->status == DB_OK && d->table) {
+        if (p->recursion.references) check_recursion(p, d);
+        else {
+            /* Not self-referencing: type the ordinary compound as usual. */
+            db_table_destroy(p->stmt->db, d->table);
+            d->table = NULL;
+        }
+    }
+    p->recursion = saved;
     if (!d) return NULL;
     if (!named) {
         *alias = table_alias(p);
         if (!*alias) { parse_fail(p, DB_SYNTAX, "derived table requires an alias"); return NULL; }
         n = derived_names(p, names);
     }
-    if (p->status == DB_OK) p->status = db_derived_schema(d, *alias, names, n);
+    if (p->status == DB_OK && !d->recursive) p->status = db_derived_schema(d, *alias, names, n);
+    if (p->status == DB_OK && d->recursive) {
+        char *plan;
+        plan = (char *)db_arena_alloc(d->query, strlen(d->query->plan) + 11);
+        if (!plan) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+        strcpy(plan, "RECURSIVE ");
+        strcat(plan, d->query->plan);
+        d->query->plan = plan;
+    }
     return d;
 }
 
@@ -1544,6 +1940,7 @@ static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **sou
     for (d = p->scope; d; d = d->outer) {
         if (!strcmp(name, d->table->name)) {
             *source = d;
+            if (d == p->recursion.cte) p->recursion.references++;
             break;
         }
     }
@@ -1556,7 +1953,7 @@ static void from_clause(parser_t *p)
     db_join_t join;
     s = p->stmt;
     if (p->token == TK_LPAREN) {
-        s->left_derived = derived_source(p, &s->alias, 0);
+        s->left_derived = derived_source(p, &s->alias, 0, 0);
         if (p->status != DB_OK) return;
         s->table_name = s->alias;
     } else {
@@ -1591,10 +1988,17 @@ static void from_clause(parser_t *p)
         expect(p,TK_RPAREN);
     }
     while (p->status == DB_OK) {
+        int comma;
         memset(&join, 0, sizeof(join));
         join.probe = join.hash_column = DB_NONE;
-        join.natural = take_keyword(p, "natural");
-        if (keyword(p, "left") || keyword(p, "semi") || keyword(p, "anti")) {
+        /* A comma-separated FROM item is a CROSS JOIN, evaluated left-deep. */
+        comma = p->token == TK_COMMA;
+        if (comma) {
+            advance(p);
+            join.kind = JOIN_CROSS;
+        } else join.natural = take_keyword(p, "natural");
+        if (comma) { /* The relation follows directly. */ }
+        else if (keyword(p, "left") || keyword(p, "semi") || keyword(p, "anti")) {
             take_keyword(p, "left");
             if (keyword(p, "semi") || keyword(p, "anti")) {
                 join.kind = keyword(p, "semi") ? JOIN_SEMI : JOIN_ANTI;
@@ -1619,9 +2023,9 @@ static void from_clause(parser_t *p)
             parse_fail(p, DB_SYNTAX, "NATURAL CROSS JOIN is unsupported");
             return;
         }
-        expect_keyword(p, "join");
+        if (!comma) expect_keyword(p, "join");
         if (p->token == TK_LPAREN) {
-            join.derived = derived_source(p, &join.alias, 0);
+            join.derived = derived_source(p, &join.alias, 0, 0);
             if (p->status != DB_OK) return;
             join.name = join.alias;
         } else {
@@ -1799,12 +2203,9 @@ static void star_modifiers(parser_t *p, db_projection_t *projection)
     }
 }
 
-static void select_rows(parser_t *p)
+static void projection_list(parser_t *p)
 {
     db_projection_t projection;
-    p->stmt->kind = ST_SELECT;
-    p->stmt->distinct = take_keyword(p, "distinct");
-    if (!p->stmt->distinct) take_keyword(p, "all");
     while (p->status == DB_OK) {
         memset(&projection, 0, sizeof(projection));
         projection.expr = expression(p, 0);
@@ -1830,10 +2231,20 @@ static void select_rows(parser_t *p)
         if (p->token != TK_COMMA) break;
         advance(p);
     }
+}
+
+static void select_rows(parser_t *p)
+{
+    p->stmt->kind = ST_SELECT;
+    p->stmt->distinct = take_keyword(p, "distinct");
+    if (!p->stmt->distinct) take_keyword(p, "all");
+    projection_list(p);
     if (take_keyword(p, "from")) from_clause(p);
     if (take_keyword(p, "where")) p->stmt->where = expression(p, 0);
     if (take_keyword(p, "group")) group_clause(p);
     if (take_keyword(p, "having")) p->stmt->having = expression(p, 0);
+    if (take_keyword(p, "window")) window_clause(p);
+    if (take_keyword(p, "qualify")) p->stmt->qualify = expression(p, 0);
 }
 
 static void table_query(parser_t *p)
@@ -1920,6 +2331,7 @@ static db_set_t *set_expression(parser_t *p, int minimum, const char *label)
     db_set_t *left, *right, *parent;
     db_derived_t *d;
     db_set_op_t op;
+    size_t i;
     int precedence, all;
     if (p->token == TK_LPAREN) {
         advance(p);
@@ -1930,6 +2342,22 @@ static db_set_t *set_expression(parser_t *p, int minimum, const char *label)
     left = set_node(p, db_column_count(d->query));
     if (!left) return NULL;
     left->input = d->query;
+    if (p->recursion.cte && !p->recursion.ready && p->query_depth == p->recursion.depth) {
+        db_derived_t *cte;
+        /* The first arm types the working table that later arms read. */
+        cte = p->recursion.cte;
+        p->recursion.ready = 1;
+        p->status = db_query_schema(d->query, p->recursion.name, p->recursion.names,
+                                    p->recursion.count, &cte->table);
+        if (p->status != DB_OK) return NULL;
+        for (i = 0; i < left->width; i++)
+            if (((db_column_t *)ds_vec_at(&cte->table->columns, i))->type == DB_NULL) {
+                parse_fail(p, DB_TYPE, "use CAST to type a NULL column of a recursive query");
+                return NULL;
+            }
+        cte->outer = p->scope;
+        p->scope = cte;
+    }
     while (p->status == DB_OK) {
         if (keyword(p, "intersect")) op = SET_INTERSECT;
         else if (keyword(p, "union")) op = SET_UNION;
@@ -1993,8 +2421,10 @@ static void read_query(parser_t *p)
 {
     db_derived_t *saved, *d;
     char *name;
+    int recursive;
     saved = p->scope;
     if (take_keyword(p, "with")) {
+        recursive = take_keyword(p, "recursive");
         while (p->status == DB_OK) {
             name = identifier(p);
             if (!name) break;
@@ -2002,7 +2432,7 @@ static void read_query(parser_t *p)
                 if (!strcmp(name, d->table->name)) {
                     parse_fail(p, DB_CONSTRAINT, "duplicate WITH name"); break;
                 }
-            d = derived_source(p, &name, 1);
+            d = derived_source(p, &name, 1, recursive);
             if (p->status != DB_OK) break;
             d->outer = p->scope;
             p->scope = d;
@@ -2067,6 +2497,40 @@ static void conflict_update(parser_t *p)
     }
     if (p->status == DB_OK && take_keyword(p, "where"))
         p->stmt->upsert_where = expression(p, 0);
+    p->in_conflict = 0;
+}
+
+db_status_t db_parse_expression(db_stmt_t *stmt, const char *text, db_expr_t **out)
+{
+    parser_t p;
+    memset(&p, 0, sizeof(p));
+    p.stmt = stmt; p.sql = text; p.size = strlen(text);
+    advance(&p);
+    *out = expression(&p, 0);
+    if (p.status == DB_OK && p.token != TK_END)
+        parse_fail(&p, DB_CORRUPT, "invalid stored CHECK expression");
+    return p.status;
+}
+
+/* Conservative: any identifier token spelled like name counts, including
+ * function and type names. A lexical failure also counts. */
+int db_text_mentions(db_stmt_t *stmt, const char *text, const char *name)
+{
+    parser_t p;
+    char *word;
+    size_t size;
+    memset(&p, 0, sizeof(p));
+    p.stmt = stmt; p.sql = text; p.size = strlen(text);
+    advance(&p);
+    while (p.status == DB_OK && p.token != TK_END) {
+        if (p.token == TK_NAME) {
+            word = token_text(&p, &size);
+            if (word == NULL) return 1;
+            if (size == strlen(name) && !memcmp(word, name, size)) return 1;
+        }
+        advance(&p);
+    }
+    return p.status != DB_OK;
 }
 
 db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
@@ -2134,6 +2598,11 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
     else if (!stmt->explain_only && take_keyword(&p, "delete")) modify_rows(&p, ST_DELETE);
     else if (!stmt->explain_only) transaction_statement(&p);
     else parse_fail(&p, DB_SYNTAX, "EXPLAIN requires SELECT");
+    if (p.status == DB_OK && (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE ||
+        stmt->kind == ST_DELETE) && take_keyword(&p, "returning")) {
+        stmt->returning = 1;
+        projection_list(&p);
+    }
     if (p.status == DB_OK && p.token == TK_SEMI) advance(&p);
     if (p.status == DB_OK && p.token != TK_END)
         parse_fail(&p, DB_SYNTAX, "unsupported clause or extra SQL statement");

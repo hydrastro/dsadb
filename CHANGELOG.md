@@ -1,3 +1,84 @@
+# 0.47.0 — correlated subqueries
+
+- Let scalar, EXISTS, IN, ANY and ALL subqueries read columns of enclosing
+  queries at any depth. Names a subquery cannot bind become outer
+  references, which the parser turns into operands of the subquery node, so
+  the enclosing query binds and evaluates them in its own scope (including
+  grouping columns) and types them for the subquery.
+- Re-execute a correlated subquery only when its outer values change, copy
+  its TEXT results into the enclosing statement's text arena and refresh
+  subqueries in upsert RETURNING after each row.
+- Build a transient sorted index (DSA merge sort, binary search) for an
+  equality between a subquery's first-table column and an outer value, once
+  per enclosing execution: 2,000 outer rows over 20,000 inner rows run in
+  13 ms instead of 2.5 s (SQLite: 1.1 s).
+- Plan primary-key lookups for computed keys that are constant for one
+  execution, such as `id = ? + 1` or a key computed from an outer value.
+- Compare 104 queries and writes with SQLite and sweep 255 allocation
+  failures through correlated execution.
+
+# 0.46.0 — RETURNING and CHECK constraints
+
+- Add RETURNING to INSERT, INSERT ... SELECT, UPDATE, DELETE and upserts.
+  The list is evaluated over each written row before the change is
+  published, then served through `db_next` from owned copies; errors in
+  it abort the statement. Output vectors are allocated before the write.
+- Add column and table CHECK constraints with optional CONSTRAINT names,
+  PostgreSQL-style generated names and SQL three-valued semantics. Writers
+  reparse the stored source and compile it against their row layout.
+  Validate definitions at CREATE TABLE and refuse renaming a referenced
+  column. Accept an explicit NULL column constraint.
+- Persist CHECK sources in snapshots and WAL table images, and list them in
+  information_schema.table_constraints and the new check_constraints view.
+- Allow subqueries in RETURNING after ON CONFLICT DO UPDATE.
+- Compare 1,500 random writes with SQLite (827 accepted, 673 rejected) and
+  sweep 261 allocation failures through RETURNING and CHECK.
+
+# 0.45.0 — DOUBLE PRECISION and math functions
+
+- Add DOUBLE PRECISION (also DOUBLE, FLOAT, FLOAT(p), FLOAT4, FLOAT8 and
+  REAL) with exponent literals, mixed comparisons and arithmetic, finite
+  results only, CAST in both directions and `db_bind_double`.
+- Add SQRT, CBRT, EXP, LN, LOG10, LOG, the trigonometric functions,
+  DEGREES, RADIANS, PI and DOUBLE POWER, plus STDDEV, STDDEV_SAMP,
+  STDDEV_POP, VARIANCE, VAR_SAMP and VAR_POP with DISTINCT and FILTER.
+- Return DOUBLE from AVG and SUM of DOUBLE and from PERCENT_RANK and
+  CUME_DIST. Hash DOUBLE values like equal exact values.
+- Store eight little-endian IEEE 754 bytes in snapshots, WAL and sort
+  runs. Format results as the shortest round-trip decimal in any locale.
+- Compare 21 query groups with SQLite and a Python statistics oracle, and
+  cover WAL replay, checkpoints, snapshots, paged reads and external sorts.
+
+# 0.44.0 — recursive queries and comma joins
+
+- Add WITH RECURSIVE: the first union arm seeds a working table and later
+  arms run until a round adds no rows. UNION removes rows equal to earlier
+  ones through a DSA Swiss map; UNION ALL keeps all of them. Support several
+  recursive arms, joins and subqueries in arms, body LIMIT and OFFSET,
+  parameters and recursive definitions in CREATE TABLE AS and INSERT.
+- Reject mixed UNION kinds, ORDER BY in a recursive body, untyped first arms
+  and arms that change a column type. Label recursive plans in EXPLAIN.
+- Parse comma-separated FROM items as left-deep CROSS JOINs.
+- Compare 144 queries with SQLite, including random cyclic graphs, and sweep
+  allocation failures through recursive evaluation.
+
+# 0.43.0 — window functions
+
+- Add ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE, LAG,
+  LEAD, FIRST_VALUE, LAST_VALUE and NTH_VALUE, and every aggregate as a
+  window call with FILTER. LAG, LEAD and the value functions accept
+  IGNORE NULLS and RESPECT NULLS.
+- Support PARTITION BY, ordered windows, ROWS, RANGE and GROUPS frames with
+  every bound form, RANGE offsets on numeric and DATE keys, EXCLUDE, named
+  WINDOW definitions and refinements, and QUALIFY with output aliases.
+- Buffer phase-one operands per row, share one stable DSA merge sort per
+  distinct key list, grow running frames incrementally, count any frame with
+  prefix sums and slide MIN and MAX with the DSA monotonic queue.
+- Keep LIMIT, OFFSET, DISTINCT, row-ID streaming and paged block skipping
+  after window evaluation. Show WINDOW, WINDOW SORT and QUALIFY in EXPLAIN.
+- Compare 839 window queries with SQLite per sort mode, including random
+  frames, and sweep allocation failures through window execution.
+
 # 0.42.0 — SQL set operations
 
 - Support UNION, INTERSECT and EXCEPT with ALL or DISTINCT, SQL precedence,

@@ -15,8 +15,10 @@ enum column_flags {
     COLUMN_CHAR = 8,
     COLUMN_SMALLINT = 16,
     COLUMN_DEFAULT = 32,
-    COLUMN_CLOCK_DEFAULT = 64
+    COLUMN_CLOCK_DEFAULT = 64,
+    COLUMN_CHECKS = 128            /* First column only: CHECK sources follow defaults. */
 };
+#define CHECK_TEXT_LIMIT 1048576UL
 
 typedef struct snapshot_stream {
     db_t *db;
@@ -134,6 +136,32 @@ static void write_name(snapshot_stream_t *s, const char *name)
     write_bytes(s, name, n);
 }
 
+/* DOUBLE cells hold IEEE 754 binary64 bits, least significant byte first. */
+static int host_little_endian(void)
+{
+    unsigned long one;
+    one = 1;
+    return *(unsigned char *)&one == 1;
+}
+
+static void double_bytes(double value, unsigned char *out)
+{
+    unsigned char raw[8];
+    int i;
+    memcpy(raw, &value, 8);
+    for (i = 0; i < 8; i++) out[i] = raw[host_little_endian() ? i : 7 - i];
+}
+
+static double bytes_double(const unsigned char *in)
+{
+    unsigned char raw[8];
+    double value;
+    int i;
+    for (i = 0; i < 8; i++) raw[host_little_endian() ? i : 7 - i] = in[i];
+    memcpy(&value, raw, 8);
+    return value;
+}
+
 static void write_cell(snapshot_stream_t *s, const db_column_t *column, const db_value_t *cell)
 {
     unsigned char buf[4];
@@ -157,6 +185,12 @@ static void write_cell(snapshot_stream_t *s, const db_column_t *column, const db
     case DB_INTEGER:
         put32(buf, (unsigned long)cell->u.basic.integer);
         write_bytes(s, buf, column->smallint ? 2 : 4); break;
+    case DB_DOUBLE: {
+        unsigned char bytes[8];
+        double_bytes(cell->u.real, bytes);
+        write_bytes(s, bytes, 8);
+        break;
+    }
     case DB_BOOLEAN: write_byte(s, cell->u.basic.integer != 0); break;
     case DB_TEXT:
         write_u32(s, cell->u.basic.text.size);
@@ -189,7 +223,8 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
         write_byte(s, col->type);
         write_byte(s, col->not_null | (col->primary << 1) |
                    (col->fixed_char ? COLUMN_CHAR : col->char_limit ? COLUMN_VARCHAR : 0) |
-                   (col->smallint ? COLUMN_SMALLINT : 0) | (col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0));
+                   (col->smallint ? COLUMN_SMALLINT : 0) | (col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0) |
+                   (!i && ds_vec_size(&table->checks) ? COLUMN_CHECKS : 0));
         if (col->type == DB_DECIMAL) {
             write_byte(s,col->precision); write_byte(s,col->scale);
         } else if (col->type == DB_TIME || col->type == DB_TIMESTAMP) write_byte(s,col->precision);
@@ -199,6 +234,16 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
     for (i = 0; i < width; i++) {
         col = (db_column_t *)ds_vec_at(&table->columns, i);
         if (col->has_default && !col->clock_default) write_cell(s, col, &col->default_value);
+    }
+    if (ds_vec_size(&table->checks)) {
+        db_check_t *check;
+        write_u32(s, ds_vec_size(&table->checks));
+        for (i = 0; i < ds_vec_size(&table->checks); i++) {
+            check = (db_check_t *)ds_vec_at(&table->checks, i);
+            write_name(s, check->name);
+            write_u32(s, strlen(check->text));
+            write_bytes(s, check->text, strlen(check->text));
+        }
     }
     write_u32(s, live);
     if (explicit_ids) write_u32(s, table->last_id);
@@ -400,6 +445,14 @@ static void read_cell(snapshot_stream_t *s, const db_column_t *col, db_value_t *
         cell->u.basic.integer = read_byte(s);
         if (cell->u.basic.integer > 1) corrupt(s);
         break;
+    case DB_DOUBLE: {
+        unsigned char bytes[8];
+        read_bytes(s, bytes, 8);
+        if (s->status != DB_OK) break;
+        cell->u.real = bytes_double(bytes);
+        if (cell->u.real - cell->u.real != 0.0) corrupt(s);
+        break;
+    }
     case DB_TEXT:
         read_text(s, &cell->u.basic.text);
         if (s->status == DB_OK && col->char_limit) {
@@ -435,7 +488,7 @@ static void skip_cell(snapshot_stream_t *s, const db_column_t *col)
     case DB_BOOLEAN: size = 1; break;
     case DB_DECIMAL: size = 1 + (col->precision+1U)/2U; break;
     case DB_DATE: size = 4; break;
-    case DB_TIME: case DB_BIGINT: size = 8; break;
+    case DB_TIME: case DB_BIGINT: case DB_DOUBLE: size = 8; break;
     case DB_TIMESTAMP: size = 12; break;
     default: corrupt(s); return;
     }
@@ -922,7 +975,7 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
                 if (covered) continue;
             }
             if (!s->where && !s->grouped && !s->distinct && !ds_vec_size(&s->joins) &&
-                !ds_vec_size(&s->order) &&
+                !ds_vec_size(&s->order) && !s->windowed &&
                 s->matched < s->offset && range->live_count <= s->offset - s->matched) {
                 s->matched += range->live_count;
                 continue;
@@ -1236,15 +1289,43 @@ static void visit_rows(snapshot_stream_t *s, db_table_t *table, unsigned long ro
     }
 }
 
+/* Names and sources of CHECK constraints; the caller frees the sources. */
+static size_t read_checks(snapshot_stream_t *s, db_check_t *checks, char names[][64])
+{
+    unsigned long count, size, i, j;
+    count = read_u32(s);
+    if (s->status != DB_OK) return 0;
+    if (!count || count > DB_MAX_CHECKS) { corrupt(s); return 0; }
+    for (i = 0; i < count; i++) {
+        read_name(s, names[i]);
+        size = read_u32(s);
+        if (s->status != DB_OK) return i;
+        if (!size || size > CHECK_TEXT_LIMIT) { corrupt(s); return i; }
+        for (j = 0; j < i; j++)
+            if (!strcmp(names[i], names[j])) { corrupt(s); return i; }
+        checks[i].name = names[i];
+        checks[i].text = (char *)db_alloc(s->db, size + 1);
+        if (!checks[i].text) { s->status = db_alloc_error(s->db); return i; }
+        read_bytes(s, checks[i].text, size);
+        checks[i].text[size] = '\0';
+        if (s->status != DB_OK) return i + 1;
+        if (memchr(checks[i].text, 0, size)) { corrupt(s); return i + 1; }
+    }
+    return count;
+}
+
 static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
 {
-    char name[64], names[DB_MAX_COLUMNS][64];
+    char name[64], names[DB_MAX_COLUMNS][64], check_names[DB_MAX_CHECKS][64];
     db_column_t cols[DB_MAX_COLUMNS];
+    db_check_t checks[DB_MAX_CHECKS];
     db_table_t *table;
     unsigned long rows, id;
     snapshot_ids_t ids;
-    int width, i, j, type, flags, primary;
+    int width, i, j, type, flags, primary, has_checks;
+    size_t check_count;
     memset(cols, 0, sizeof(cols));
+    has_checks = 0; check_count = 0;
     read_name(s, name);
     width = read_byte(s);
     ids.explicit_ids = (width & 128) != 0;
@@ -1255,6 +1336,10 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
         read_name(s, names[i]);
         type = read_byte(s); flags = read_byte(s);
         if (s->status != DB_OK) return;
+        if (!i) {
+            has_checks = (flags & COLUMN_CHECKS) != 0;
+            flags &= ~COLUMN_CHECKS;
+        }
         cols[i].clock_default = (flags & COLUMN_CLOCK_DEFAULT) != 0;
         if (cols[i].clock_default && ((flags & COLUMN_DEFAULT) || !db_is_temporal(type))) {
             corrupt(s); return;
@@ -1285,7 +1370,7 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
             if (!cols[i].precision || cols[i].precision > DB_PRECISION ||
                 cols[i].scale > cols[i].precision) { corrupt(s); return; }
         }
-        if (type < DB_INTEGER || type > DB_TIMESTAMP || (flags != 0 && flags != 1 && flags != 3) ||
+        if (type < DB_INTEGER || type > DB_DOUBLE || (flags != 0 && flags != 1 && flags != 3) ||
             (flags == 3 && ((type != DB_INTEGER && type != DB_BIGINT) || primary))) { corrupt(s); return; }
         for (j = 0; j < i; j++)
             if (strcmp(names[i], names[j]) == 0) { corrupt(s); return; }
@@ -1295,13 +1380,15 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
     }
     for (i = 0; i < width && s->status == DB_OK; i++)
         if (cols[i].has_default && !cols[i].clock_default) read_cell(s, &cols[i], &cols[i].default_value);
+    if (has_checks && s->status == DB_OK) check_count = read_checks(s, checks, check_names);
     rows = read_u32(s);
     ids.previous = 0;
     ids.maximum = ids.explicit_ids ? read_u32(s) : rows;
     if (rows > ids.maximum) corrupt(s);
     if (s->status == DB_OK)
-        s->status = db_create_table(s->db, name, cols, (size_t)width, &table);
+        s->status = db_create_table(s->db, name, cols, (size_t)width, checks, check_count, &table);
     for (i = 0; i < width; i++) db_value_release(s->db, &cols[i].default_value);
+    while (check_count) db_free(s->db, checks[--check_count].text);
     if (s->status == DB_CONSTRAINT)
         s->status = db_fail(s->db, DB_CORRUPT, 0, "duplicate table in snapshot");
     if (s->status != DB_OK) return;

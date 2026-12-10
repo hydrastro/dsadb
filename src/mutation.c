@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <stdio.h>
 
 int db_can_assign_type(int source, int target)
 {
@@ -14,7 +15,7 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
     if (source->type == DB_NULL && column->not_null)
         return db_fail(db, DB_CONSTRAINT, 0, "NOT NULL constraint failed");
     if (db_is_numeric(source->type) && db_is_numeric(column->type) &&
-        (db_is_wide(source->type) || db_is_wide(column->type)))
+        (db_is_wide(source->type) || db_is_wide(column->type) || source->type != column->type))
         return db_numeric_assign(db,column,source,target);
     if (db_is_temporal(source->type) && db_can_assign_type(source->type,column->type)) {
         *target = db_temporal_part(column->type,source->u.temporal);
@@ -156,6 +157,77 @@ db_status_t db_apply_edits(db_t *db, db_change_t *change, int reverse)
     return DB_OK;
 }
 
+/* NULL (unknown) satisfies a CHECK constraint, as in SQL:2023. */
+db_status_t db_check_row(db_stmt_t *s, const db_value_t *row)
+{
+    db_check_program_t *check;
+    db_value_t result;
+    db_status_t status;
+    char message[96];
+    size_t i;
+    for (i = 0; i < ds_vec_size(&s->checks); i++) {
+        check = (db_check_program_t *)ds_vec_at(&s->checks, i);
+        status = db_eval(s, check->program, row, &result);
+        if (status != DB_OK) return status;
+        if (result.type != DB_NULL && !result.u.basic.integer) {
+            sprintf(message, "CHECK constraint failed: %.63s", check->name);
+            return db_fail(s->db, DB_CONSTRAINT, 0, message);
+        }
+    }
+    return DB_OK;
+}
+
+static db_status_t own_value(db_t *db, const db_value_t *in, db_value_t *out)
+{
+    char *data;
+    size_t size;
+    *out = *in;
+    if (in->type != DB_TEXT) return DB_OK;
+    size = in->u.basic.text.size;
+    data = (char *)db_alloc(db, size + 1);
+    if (!data) { db_value_clear(out); return db_alloc_error(db); }
+    if (size) memcpy(data, in->u.basic.text.data, size);
+    data[size] = '\0';
+    out->u.basic.text.data = data;
+    return DB_OK;
+}
+
+/* Evaluate the RETURNING list over one written row and keep owned cells.
+ * The caller sets left_id to the row's identifier for ROW_ID. */
+db_status_t db_return_row(db_stmt_t *s, const db_value_t *row)
+{
+    db_projection_t *projection;
+    db_value_t *out, value;
+    db_status_t status;
+    size_t i, width;
+    width = ds_vec_size(&s->projections);
+    out = (db_value_t *)db_calloc(s->db, width, sizeof(*out));
+    if (!out) return db_alloc_error(s->db);
+    if (ds_vec_push(&s->returned, &out) != DS_OK) {
+        db_free(s->db, out);
+        return db_alloc_error(s->db);
+    }
+    for (i = 0; i < width; i++) {
+        projection = (db_projection_t *)ds_vec_at(&s->projections, i);
+        status = db_eval(s, projection->program, row, &value);
+        if (status == DB_OK) status = own_value(s->db, &value, &out[i]);
+        if (status != DB_OK) return status;
+    }
+    db_rewind_text(s);
+    return DB_OK;
+}
+
+void db_clear_returned(db_stmt_t *s)
+{
+    size_t i, width;
+    width = ds_vec_size(&s->projections);
+    for (i = 0; i < ds_vec_size(&s->returned); i++)
+        db_row_destroy(s->db, *(db_value_t **)ds_vec_at(&s->returned, i), width);
+    ds_vec_destroy(&s->returned);
+    ds_vec_init(&s->returned, sizeof(db_value_t *), &s->db->context);
+    s->returned_position = 0;
+}
+
 static db_status_t updated_row(db_stmt_t *stmt, db_edit_t *edit)
 {
     db_value_t values[DB_MAX_COLUMNS];
@@ -179,7 +251,7 @@ static db_status_t updated_row(db_stmt_t *stmt, db_edit_t *edit)
                               &values[i], &edit->after[i]);
         if (status != DB_OK) return status;
     }
-    return DB_OK;
+    return ds_vec_size(&stmt->checks) ? db_check_row(stmt, edit->after) : DB_OK;
 }
 
 db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
@@ -218,6 +290,14 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
             status = updated_row(stmt, (db_edit_t *)ds_vec_back(&change->items));
             if (status != DB_OK) break;
         }
+    }
+    /* RETURNING reads the rows before the edits are published. */
+    for (pos = 0; status == DB_OK && stmt->returning && pos < ds_vec_size(&change->items); pos++) {
+        db_edit_t *e;
+        if (DB_INTERRUPTED(stmt->db)) { status = DB_CANCELLED; break; }
+        e = (db_edit_t *)ds_vec_at(&change->items, pos);
+        stmt->left_id = db_slot(stmt->table, e->position)->id;
+        status = db_return_row(stmt, stmt->kind == ST_DELETE ? e->before : e->after);
     }
     if (status == DB_OK) status = db_apply_edits(stmt->db, change, 0);
     if (status != DB_OK) db_release_change(stmt->db, change, 0);
@@ -287,6 +367,10 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
         status = db_copy_cell(s->db, &cols[i], &values[i], &edit.after[i]);
         if (status != DB_OK) { db_row_destroy(s->db, edit.after, width); return status; }
     }
+    if (ds_vec_size(&s->checks)) {
+        status = db_check_row(s, edit.after);
+        if (status != DB_OK) { db_row_destroy(s->db, edit.after, width); return status; }
+    }
     if (ds_vec_push(&change->items, &edit) != DS_OK) {
         db_row_destroy(s->db, edit.after, width);
         return db_alloc_error(s->db);
@@ -317,6 +401,17 @@ db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending)
             ds_vec_pop(&s->db->journal, NULL);
             if (status == DB_DONE) { status = DB_OK; continue; }
             break;
+        }
+        if (s->returning) {
+            /* The journal entry stays, so a failure here is undone below.
+             * Subqueries read the table as this row left it. */
+            db_row_slot_t *slot;
+            if (s->sources) db_clear_sources(s);
+            slot = db_slot(s->table, change->kind == ST_INSERT ? change->first :
+                           ((db_edit_t *)ds_vec_at(&change->items, 0))->position);
+            s->left_id = slot->id;
+            status = db_return_row(s, slot->row);
+            if (status != DB_OK) break;
         }
     }
     if (status == DB_OK) {

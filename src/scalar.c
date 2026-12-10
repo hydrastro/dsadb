@@ -54,6 +54,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     if (op == OP_SUBQUERY) {
         db_derived_t *d;
         d = ins->value.u.query;
+        db_correlate_types(d, args + (ins->index - d->correlated));
         *out = DB_BOOLEAN;
         if (d->kind == SOURCE_EXISTS) return DB_OK;
         type = ((db_column_t *)ds_vec_at(&d->table->columns, 0))->type;
@@ -98,6 +99,24 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         if (actual != DB_DATE && actual != DB_TIMESTAMP && actual != DB_NULL && actual != DB_UNKNOWN)
             goto mismatch;
         *out = op == OP_LAST_DAY ? DB_DATE : op == OP_LEAP_YEAR ? DB_BOOLEAN : DB_INTEGER;
+        return DB_OK;
+    }
+    if (op >= OP_SQRT && op <= OP_PI) {
+        for (i = 0; i < ins->index; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (!db_is_numeric(actual) && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
+        }
+        *out = DB_DOUBLE;
+        return DB_OK;
+    }
+    if (op == OP_POWER) {
+        type = (int)args[0].u.basic.integer;
+        actual = (int)args[1].u.basic.integer;
+        if ((!db_is_numeric(type) && type != DB_NULL && type != DB_UNKNOWN) ||
+            (!db_is_numeric(actual) && actual != DB_NULL && actual != DB_UNKNOWN)) goto mismatch;
+        /* An exact base keeps its type under an INTEGER exponent. */
+        *out = type == DB_DOUBLE || (actual != DB_INTEGER && actual != DB_NULL && actual != DB_UNKNOWN) ?
+               DB_DOUBLE : type;
         return DB_OK;
     }
     if (op >= OP_GCD && op <= OP_FACTORIAL) {
@@ -407,7 +426,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     db_value_clear(out);
     if (op == OP_SUBQUERY) return db_subquery(stmt, ins->value.u.query, args, ins->offset, out);
     if (op==OP_TYPEOF) {
-        static const char *const names[]={"null","integer","boolean","text","bigint","decimal","date","time","timestamp"};
+        static const char *const names[]={"null","integer","boolean","text","bigint","decimal","date","time","timestamp","double"};
         out->type=DB_TEXT;
         out->u.basic.text.data=names[args->type];
         out->u.basic.text.size=strlen(names[args->type]);
@@ -510,6 +529,13 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         return DB_OK;
     }
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
+    if (op >= OP_SQRT && op <= OP_PI) return db_math_function(db, ins, args, out);
+    if (op == OP_POWER && (ins->result_type == DB_DOUBLE || args[0].type == DB_DOUBLE ||
+                           args[1].type != DB_INTEGER)) {
+        db_instruction_t power;
+        power = *ins;
+        return db_math_function(db, &power, args, out);
+    }
     if (op == OP_POWER) {
         db_value_t base, acc, product;
         db_status_t rc;
@@ -595,7 +621,8 @@ bad_boolean:
             out->u.basic.text.size = args->u.basic.integer ? 4 : 5;
             return DB_OK;
         }
-        len = db_is_temporal(args->type) ? db_format_temporal(args,buf) : db_format_number(args,buf);
+        len = db_is_temporal(args->type) ? db_format_temporal(args,buf) :
+              args->type == DB_DOUBLE ? db_format_double(args->u.real,buf) : db_format_number(args,buf);
         copy = (char *)db_text_alloc(stmt,len+1);
         if (!copy) return db_alloc_error(db);
         memcpy(copy,buf,len+1);
@@ -621,6 +648,8 @@ bad_boolean:
         target.precision = ins->value.u.cast.precision;
         target.scale = ins->value.u.cast.scale;
         target.smallint = ins->value.u.cast.smallint;
+        if (args->type == DB_TEXT && target.type == DB_DOUBLE)
+            return db_parse_double(db,args->u.basic.text.data,args->u.basic.text.size,ins->offset,out);
         if (args->type == DB_TEXT) {
             status = db_parse_number(db,args->u.basic.text.data,args->u.basic.text.size,0,
                                      DB_DECIMAL,ins->offset,&parsed);
@@ -650,6 +679,13 @@ bad_boolean:
     if (op == OP_POSITION) return text_position(db, ins, args, out);
     if (op == OP_ILIKE || op == OP_LIKE) return like(db, ins, args, out);
     if (op == OP_MOD) return db_apply(db, OP_REM, args, args+1, ins->offset, out);
+    if ((op == OP_SIGN || op == OP_ABS) && args[0].type == DB_DOUBLE) {
+        if (op == OP_ABS) return db_double_value(db, args[0].u.real < 0 ? -args[0].u.real : args[0].u.real,
+                                                 ins->offset, out);
+        out->type = DB_INTEGER;
+        out->u.basic.integer = (args[0].u.real > 0) - (args[0].u.real < 0);
+        return DB_OK;
+    }
     if (op == OP_SIGN && db_is_wide(args[0].type)) {
         db_value_t zero;
         db_value_clear(&zero); zero.type = DB_INTEGER;

@@ -1,3 +1,126 @@
+# Continuing from 0.47.0
+
+Correlation is resolved without the outer statement being compiled first.
+`subquery()` in src/sql.c sets `correlated_scope` on the child it creates;
+when that child's `bind_column` fails, `outer_reference` (src/plan.c)
+records the name in `outer_refs` and turns the node into an `OP_OUTER`
+leaf. After the child compiles, `outer_operands` appends one fresh
+`OP_COLUMN` node per reference to the `OP_SUBQUERY` node, after the compared
+operand of IN/ANY/ALL; `d->correlated` counts them. The enclosing statement
+binds these like any column, so a reference it cannot bind either is passed
+one level further out. `db_scalar_type` hands the operand types to the
+child (`db_correlate_types`), which retypes before it next runs.
+`db_subquery` compares the new values with the owned copies in
+`outer_refs`, clears the materialized rows when they differ and lets
+`prepare_subquery` run the child again.
+
+`plan_auto_index` picks a left-table equality with an outer value (or an
+expression of outer values, parameters and literals, compiled into
+`auto_program`). `probe_auto_index` builds `auto_slots` on first use and
+hands the scan a slice through `probe_slots`/`range_active`; the residual
+WHERE still runs. `db_clear_sources` drops the index when the enclosing
+statement releases its sources. Computed primary-key lookups use
+`lookup_program` and are kept off the point-projection fast path.
+
+Next: LATERAL derived tables, correlation inside set-operation arms, a
+memo cache for repeated outer values, then UNIQUE constraints and
+persistent secondary indexes on the DSA B+ tree.
+
+The C API suite passed 1,368,721 checks under ASan, UBSan and
+LeakSanitizer; tests/correlated.py compared 104 queries with SQLite.
+
+
+RETURNING lives on the write statement itself: `stmt->returning`, the
+ordinary `projections` vector and `returned`, a vector of owned rows. The
+projections compile after the VALUES and SET programs because the writers
+index `stmt->programs` from zero (`insert_rows`, `updated_row`).
+`binding_row` lets these programs, and CHECK programs, read the written row
+in an INSERT. `db_return_row` evaluates one row and copies TEXT; callers
+set `left_id` first so `ROW_ID()` reports the row's identifier. INSERT
+collects after staging and before reserving, UPDATE and DELETE after the
+scan and before `db_apply_edits`, and upserts after each row (its journal
+entry is then undone on failure). `batch_create` runs before the write so a
+committed change never reports an allocation failure. The cursor holds no
+read guard, so writes may proceed while returned rows are fetched.
+
+A table owns `checks` (name and source text). CREATE TABLE validates and
+names them in `create_checks` (src/plan.c) against a temporary table shape,
+then discards the programs. INSERT and UPDATE statements reparse the
+sources with `db_parse_expression` before the evaluation stack is sized and
+compile them into `stmt->checks`. In snapshots, flag 128 on the first
+column announces a CHECK section after the defaults. The engine has no
+correlated subqueries yet; that is the most visible SQL gap after this
+release, followed by UNIQUE constraints and secondary indexes.
+
+The C API suite passed 1,351,270 checks under ASan, UBSan and
+LeakSanitizer. tests/returning.py compared 1,500 random statements with
+SQLite.
+
+# Continuing from 0.45.0
+
+DB_DOUBLE is public type 9; the internal DB_UNKNOWN marker moved to 31 so
+type codes stay dense. A DOUBLE value lives in `u.real` and is always finite
+(`db_double_value` rejects NaN and infinities and folds negative zero).
+`db_is_numeric` includes DOUBLE while `db_is_wide` still means the base-100
+BIGINT/DECIMAL representation, so code that unpacks digits must keep
+checking `db_is_wide`. Unification ranks DOUBLE above DECIMAL and `db_widen`
+never narrows a DOUBLE. `db_numeric_assign` handles every numeric
+conversion, including DOUBLE to exact targets through a decimal rendering
+with two guard digits. Hashing a DOUBLE uses the digits of an equal exact
+value where one exists, so mixed DOUBLE/DECIMAL hash joins agree with
+comparisons. db_average_t carries a DOUBLE sum and Welford state; every kind
+from AGG_VAR_POP up uses that state (DB_AVERAGE_STATE).
+
+The C API suite passed 1,333,529 checks under ASan, UBSan and LeakSanitizer.
+tests/doubles.py compared 21 query groups with SQLite. No comma-decimal
+locale is installed here, so the locale test was skipped at runtime.
+
+# Continuing from 0.44.0
+
+A recursive definition's working table is created while its body is parsed:
+the parser builds the table from the first union arm, then puts the
+definition in scope for the later arms (`recursion_t` in src/sql.c). If no
+later arm refers to it, the table is discarded and the body is typed as an
+ordinary compound. `materialize_recursive` in src/db.c runs the arms
+directly instead of the compound statement: the table's rows vector borrows
+the previous round's new rows, `result` owns every accepted row and replaces
+the vector at the end. Setting `ready` first makes every consumer, including
+subqueries in the arms, read the working table. Rows are widened to the
+first arm's types as they are copied. The compiler can rewrite a top-level
+UNION as UNION ALL plus DISTINCT, so the recursion check reads `distinct`.
+
+The C API suite passed 1,332,231 checks, including 417 allocation failures
+inside recursive queries, under ASan, UBSan and LeakSanitizer (most checks
+count frees while a runaway recursion reaches the budget). tests/recursive.py
+compared 144 queries with SQLite. Nix could not reach its binary cache.
+
+Next steps: lazy evaluation so an outer LIMIT can stop a recursion,
+SEARCH/CYCLE clauses, and spilling the working table under a small budget.
+
+# Continuing from 0.43.0
+
+`src/window.c` owns window binding and execution. A window query evaluates
+its ordinary outputs, hidden sort keys and every window operand per input
+row (phase one) and buffers that tuple with owned TEXT. Phase two sorts row
+positions once per distinct PARTITION BY/ORDER BY list, fills one result
+slot per distinct call, then evaluates window-dependent outputs in place,
+QUALIFY and the usual DISTINCT/ORDER BY/LIMIT sink. Leaf ops OP_WINDOW,
+OP_SLOT and OP_OUTPUT read the buffered tuple. Window slots are numbered
+relative to the window section and relocated after hidden ORDER BY keys
+are known. `s->windowed` disables every optimization that stops a source
+early or borrows its order: row-ID order streaming, grouped streaming,
+OFFSET skipping and the EXISTS shortcut.
+
+The C API suite passed 220,976 checks, including 441 allocation failures
+inside window queries, under ASan, UBSan and LeakSanitizer. tests/windows.py
+compared 839 window queries with SQLite in each sort mode, plus QUALIFY and
+IGNORE NULLS against equivalent SQLite queries. Nix was unavailable.
+
+Next steps for windows: spill the window buffer through the existing run
+files when it exceeds the budget, removable SUM/AVG state for sliding
+frames, interval-typed RANGE offsets once INTERVAL exists, and DOUBLE
+results for PERCENT_RANK and CUME_DIST once an approximate type exists.
+
 # Continuing from 0.42.0
 
 Compound queries have one statement per input. The parent handles final

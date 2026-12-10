@@ -511,35 +511,12 @@ void db_close_best(db_stmt_t *s)
     ds_min_max_heap_destroy(&s->best);
 }
 
-static db_status_t append_result(db_stmt_t *s, const db_value_t *row)
+/* Retain a completed result tuple in the output operator. */
+static db_status_t store_result(db_stmt_t *s, db_value_t *values)
 {
-    db_order_t *key;
-    db_value_t *values;
-    size_t i;
-    db_status_t status;
-    values = s->candidate ? s->candidate : (db_value_t *)ds_vec_emplace(&s->results);
-    if (!values) return db_alloc_error(s->db);
-    if (s->values_query) status = db_eval_values_row(s, s->position, values);
-    else status = project_list(s, row, values);
-    if (status != DB_OK) return status;
-    if (s->transient_rows && s->grouped && !s->keep &&
-        !s->sorted_distinct && !ds_vec_size(&s->order)) {
-        status = db_hold_text(s->db, values, s->result_width, &s->run_text);
-        if (status != DB_OK) return status;
-    }
-    if (s->distinct && !s->sorted_distinct) {
-        status = admit(s, &s->output_set, values);
-        if (status != DB_ROW) return status == DB_DONE ? DB_OK : status;
-    }
-    for (i = 0; i < ds_vec_size(&s->order); i++) {
-        key = (db_order_t *)ds_vec_at(&s->order, i);
-        if (key->program) {
-            status = db_eval(s, key->program, row, &values[key->slot]);
-            if (status != DB_OK) return status;
-        }
-    }
     if (s->keep) {
         db_text_block_t *text;
+        db_status_t status;
         text = NULL;
         s->sort_stats.method = DB_SORT_TOP_N;
         s->sort_stats.input_rows++;
@@ -562,6 +539,48 @@ static db_status_t append_result(db_stmt_t *s, const db_value_t *row)
         return db_alloc_error(s->db);
     }
     return DB_OK;
+}
+
+/* Phase two of a window query hands each completed output tuple here. */
+db_status_t db_emit_window_row(db_stmt_t *s, db_value_t *values)
+{
+    db_status_t status;
+    if (s->distinct && !s->sorted_distinct) {
+        status = admit(s, &s->output_set, values);
+        if (status != DB_ROW) return status == DB_DONE ? DB_OK : status;
+    }
+    return store_result(s, values);
+}
+
+static db_status_t append_result(db_stmt_t *s, const db_value_t *row)
+{
+    db_order_t *key;
+    db_value_t *values;
+    size_t i;
+    db_status_t status;
+    if (s->windowed) return db_window_add(s, row);
+    values = s->candidate ? s->candidate : (db_value_t *)ds_vec_emplace(&s->results);
+    if (!values) return db_alloc_error(s->db);
+    if (s->values_query) status = db_eval_values_row(s, s->position, values);
+    else status = project_list(s, row, values);
+    if (status != DB_OK) return status;
+    if (s->transient_rows && s->grouped && !s->keep &&
+        !s->sorted_distinct && !ds_vec_size(&s->order)) {
+        status = db_hold_text(s->db, values, s->result_width, &s->run_text);
+        if (status != DB_OK) return status;
+    }
+    if (s->distinct && !s->sorted_distinct) {
+        status = admit(s, &s->output_set, values);
+        if (status != DB_ROW) return status == DB_DONE ? DB_OK : status;
+    }
+    for (i = 0; i < ds_vec_size(&s->order); i++) {
+        key = (db_order_t *)ds_vec_at(&s->order, i);
+        if (key->program) {
+            status = db_eval(s, key->program, row, &values[key->slot]);
+            if (status != DB_OK) return status;
+        }
+    }
+    return store_result(s, values);
 }
 
 static unsigned long tuple_hash(const void *key, void *user)
@@ -636,8 +655,8 @@ static void finish_averages(db_stmt_t *s, db_value_t *state)
     if (!s->has_average) return;
     for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
-        if (agg->kind == AGG_AVG)
-            db_average_result(average_state(agg, &state[i]), &state[i]);
+        if (DB_AVERAGE_STATE(agg->kind))
+            db_aggregate_result(agg->kind, average_state(agg, &state[i]), &state[i]);
     }
 }
 
@@ -648,7 +667,7 @@ static void init_aggregates(db_stmt_t *s, db_value_t *state)
     for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
         db_value_clear(&state[i]);
-        if (agg->kind == AGG_AVG) memset(average_state(agg, &state[i]), 0, sizeof(db_average_t));
+        if (DB_AVERAGE_STATE(agg->kind)) memset(average_state(agg, &state[i]), 0, sizeof(db_average_t));
         if (agg->kind == AGG_COUNT || agg->kind == AGG_COUNT_IF) state[i].type = DB_INTEGER;
     }
 }
@@ -694,6 +713,8 @@ db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, 
     int cmp;
     if (agg->kind == AGG_AVG)
         return db_average_add(s->db, average_state(agg, state), &value, agg->distinct);
+    if (agg->kind >= AGG_VAR_POP)
+        return db_variance_add(s->db, average_state(agg, state), &value);
     if (agg->kind == AGG_COUNT || agg->kind == AGG_COUNT_IF) {
         if (agg->kind == AGG_COUNT_IF && !value.u.basic.integer) return DB_OK;
         if (state->u.basic.integer == DB_INTEGER_MAX)
@@ -1232,7 +1253,7 @@ static size_t top_column(db_stmt_t *s)
     db_instruction_t *ins;
     db_projection_t *projections;
     if (s->series || !s->keep || !s->table || s->table->disk || s->distinct || s->predicate || s->with_ties ||
-        ds_vec_size(&s->joins) || ds_vec_size(&s->order) != 1) return DB_NONE;
+        s->windowed || ds_vec_size(&s->joins) || ds_vec_size(&s->order) != 1) return DB_NONE;
     projections = (db_projection_t *)ds_vec_data(&s->projections);
     for (i=0; i<ds_vec_size(&s->projections); i++) {
         program = projections[i].program;
@@ -1304,6 +1325,7 @@ static db_status_t materialize(db_stmt_t *s)
         }
         if (status == DB_DONE) status = DB_OK;
     }
+    if (status == DB_OK && s->windowed) status = db_window_finish(s);
     if (status != DB_OK) return status;
     db_drop_join_hashes(s);
     if (s->distinct && !s->sorted_distinct) ds_swiss_map_destroy(&s->output_set);
@@ -1322,10 +1344,11 @@ static db_status_t materialize(db_stmt_t *s)
 void db_store_vector_value(db_vector_t *vector, size_t pos, const db_value_t *value)
 {
     ((unsigned char *)vector->valid)[pos] = value->type != DB_NULL;
-    if (db_is_wide(value->type) || db_is_temporal(value->type)) {
+    if (db_is_wide(value->type) || db_is_temporal(value->type) || value->type == DB_DOUBLE) {
         db_text_t *text;
         text = (db_text_t *)&vector->texts[pos];
         text->size = db_is_temporal(value->type) ? db_format_temporal(value,(char *)text->data) :
+                     value->type == DB_DOUBLE ? db_format_double(value->u.real,(char *)text->data) :
                                                    db_format_number(value,(char *)text->data);
     } else if (value->type == DB_TEXT) ((db_text_t *)vector->texts)[pos] = value->u.basic.text;
     else if (value->type != DB_NULL) ((long *)vector->integers)[pos] = value->u.basic.integer;
@@ -1393,7 +1416,7 @@ db_status_t db_fetch_select(db_stmt_t *s)
     db_status_t status;
     db_sort_release_batch(s);
     if (!s->limit || s->ties_done || (!s->with_ties && s->emitted >= s->limit)) return DB_DONE;
-    if (s->existence_only && !s->grouped && !s->distinct && !s->values_query) {
+    if (s->existence_only && !s->grouped && !s->distinct && !s->values_query && !s->windowed) {
         /* Neither projection nor ordering affects whether a row survives
          * OFFSET. The private EXISTS consumer only checks DB_ROW. */
         do {
@@ -1403,13 +1426,14 @@ db_status_t db_fetch_select(db_stmt_t *s)
         s->batch.row_count = 1;
         return DB_ROW;
     }
-    if ((s->sort_memory || s->group_input) && ds_vec_size(&s->groups) && !s->distinct && !ds_vec_size(&s->order))
+    if ((s->sort_memory || s->group_input) && ds_vec_size(&s->groups) && !s->distinct &&
+        !ds_vec_size(&s->order) && !s->windowed)
         return fetch_groups(s);
-    if (!s->candidate && (s->distinct || ds_vec_size(&s->order))) {
+    if (!s->candidate && (s->distinct || ds_vec_size(&s->order) || s->windowed)) {
         status = setup_output(s);
         if (status != DB_OK) return status;
     }
-    if (!s->materialized && (s->grouped || s->sorted_distinct || ds_vec_size(&s->order))) {
+    if (!s->materialized && (s->grouped || s->sorted_distinct || ds_vec_size(&s->order) || s->windowed)) {
         status = materialize(s);
         if (status != DB_OK) return status;
     }

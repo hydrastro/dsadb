@@ -206,3 +206,43 @@ db_status_t db_integrity_check(db_t *db)
     }
     return status;
 }
+
+/* The table owns copies; on failure it keeps none of them. */
+db_status_t db_set_checks(db_t *db, db_table_t *table, const db_check_t *checks, size_t count)
+{
+    db_check_t check;
+    size_t i;
+    for (i = 0; i < count; i++) {
+        check.name = db_copy(db, checks[i].name, strlen(checks[i].name));
+        check.text = db_copy(db, checks[i].text, strlen(checks[i].text));
+        if (!check.name || !check.text || ds_vec_push(&table->checks, &check) != DS_OK) {
+            db_free(db, check.name);
+            db_free(db, check.text);
+            db_destroy_checks(db, &table->checks);
+            ds_vec_init(&table->checks, sizeof(db_check_t), &db->context);
+            return db_alloc_error(db);
+        }
+    }
+    return DB_OK;
+}
+
+void db_destroy_checks(db_t *db, ds_vec_t *checks)
+{
+    db_check_t *check;
+    size_t i;
+    for (i = 0; i < ds_vec_size(checks); i++) {
+        check = (db_check_t *)ds_vec_at(checks, i);
+        db_free(db, check->name);
+        db_free(db, check->text);
+    }
+    ds_vec_destroy(checks);
+}
+
+int db_check_mentions(db_stmt_t *s, const db_table_t *table, const char *column)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size(&table->checks); i++)
+        if (db_text_mentions(s, ((db_check_t *)ds_vec_at((ds_vec_t *)&table->checks, i))->text, column))
+            return 1;
+    return 0;
+}

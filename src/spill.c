@@ -104,6 +104,8 @@ static int write_row(FILE *f, const db_value_t *row, size_t width)
             if (fwrite(&row[i].u.temporal,sizeof(db_temporal_t),1,f) != 1) return 0;
         } else if (db_is_wide(row[i].type)) {
             if (fwrite(&row[i].u.num,sizeof(db_number_t),1,f) != 1) return 0;
+        } else if (row[i].type == DB_DOUBLE) {
+            if (fwrite(&row[i].u.real,sizeof(double),1,f) != 1) return 0;
         } else if (row[i].type != DB_NULL &&
                    fwrite(&row[i].u.basic.integer, sizeof(long), 1, f) != 1) return 0;
     }
@@ -124,7 +126,7 @@ static db_status_t read_row(db_stmt_t *s, FILE *f, db_value_t *row, db_text_bloc
             type = DB_TEXT;
             row[i].u.basic.integer = 1;
         }
-        if (type < DB_NULL || type > DB_TIMESTAMP) return io_error(s);
+        if (type < DB_NULL || type > DB_DOUBLE) return io_error(s);
         row[i].type = (db_type_t)type;
         if (type == DB_TEXT) {
             if (fread(&n, sizeof(n), 1, f) != 1 || n > DB_NONE - sizeof(*block))
@@ -143,6 +145,8 @@ static db_status_t read_row(db_stmt_t *s, FILE *f, db_value_t *row, db_text_bloc
             if (fread(&row[i].u.temporal,sizeof(db_temporal_t),1,f) != 1) return io_error(s);
         } else if (db_is_wide(type)) {
             if (fread(&row[i].u.num,sizeof(db_number_t),1,f) != 1) return io_error(s);
+        } else if (type == DB_DOUBLE) {
+            if (fread(&row[i].u.real,sizeof(double),1,f) != 1) return io_error(s);
         } else if (type != DB_NULL && fread(&row[i].u.basic.integer, sizeof(long), 1, f) != 1)
             return io_error(s);
     }

@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <stdio.h>
 
 static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
 {
@@ -8,7 +9,7 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
     db_column_t *column;
     const char *alias;
     int found;
-    if (s->kind == ST_INSERT && !s->binding_upsert)
+    if (s->kind == ST_INSERT && !s->binding_upsert && !s->binding_row)
         return db_fail(s->db, DB_NOT_FOUND, expr->offset, "column unavailable in VALUES");
     /* Expanded unqualified stars already carry a bound slot and type. */
     if (!expr->name) return DB_OK;
@@ -45,7 +46,7 @@ static db_status_t bind_row_id(db_stmt_t *s, db_expr_t *expr)
 {
     size_t i;
     db_join_t *join;
-    if (!s->table || (s->kind == ST_INSERT && !s->binding_upsert))
+    if (!s->table || (s->kind == ST_INSERT && !s->binding_upsert && !s->binding_row))
         return db_fail(s->db, DB_NOT_FOUND, expr->offset, "ROW_ID requires a stored input row");
     expr->value.type = DB_BIGINT;
     if (!expr->qualifier) {
@@ -121,7 +122,7 @@ static db_status_t bind_aggregate(db_stmt_t *s, db_expr_t *expr, size_t depth)
     aggregate.average_offset = 0;
     aggregate.kind = expr->aggregate;
     aggregate.distinct = expr->distinct && (aggregate.kind == AGG_COUNT_IF || aggregate.kind == AGG_COUNT || aggregate.kind == AGG_SUM ||
-                        aggregate.kind == AGG_AVG || aggregate.kind == AGG_BIT_XOR);
+                        DB_AVERAGE_STATE(aggregate.kind) || aggregate.kind == AGG_BIT_XOR);
     aggregate.seen = NULL;
     aggregate.distinct_run = NULL;
     aggregate.argument = NULL;
@@ -164,6 +165,48 @@ static void mark_page_column(db_stmt_t *s, size_t slot)
     }
 }
 
+/* Phase-two window programs read absorbed operands from the buffered tuple. */
+static db_program_t *window_input_program(db_stmt_t *s, size_t slot)
+{
+    size_t i;
+    db_window_input_t *input;
+    for (i = 0; i < ds_vec_size(&s->window_inputs); i++) {
+        input = (db_window_input_t *)ds_vec_at(&s->window_inputs, i);
+        if (input->slot == slot) return input->program;
+    }
+    return NULL;
+}
+
+/* An expression subquery cannot bind this name itself: record it as an
+ * outer reference. Equal spellings share one slot. */
+static db_status_t outer_reference(db_stmt_t *s, db_expr_t *expr)
+{
+    db_outer_ref_t ref, *other;
+    size_t i;
+    for (i = 0; i < ds_vec_size(&s->outer_refs); i++) {
+        other = (db_outer_ref_t *)ds_vec_at(&s->outer_refs, i);
+        if (strcmp(other->name, expr->name)) continue;
+        if ((other->qualifier == NULL) != (expr->qualifier == NULL)) continue;
+        if (other->qualifier && strcmp(other->qualifier, expr->qualifier)) continue;
+        break;
+    }
+    if (i == ds_vec_size(&s->outer_refs)) {
+        if (i == DB_MAX_COLUMNS)
+            return db_fail(s->db, DB_LIMIT, expr->offset, "too many outer references");
+        memset(&ref, 0, sizeof(ref));
+        ref.name = expr->name;
+        ref.qualifier = expr->qualifier;
+        ref.offset = expr->offset;
+        ref.type = DB_UNKNOWN;
+        if (ds_vec_push(&s->outer_refs, &ref) != DS_OK) return db_alloc_error(s->db);
+    }
+    db_clear_error(s->db);
+    expr->op = OP_OUTER;
+    expr->index = i;
+    db_value_clear(&expr->value);
+    return DB_OK;
+}
+
 static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
                         size_t depth, int allow_aggregates)
 {
@@ -173,7 +216,33 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
         return db_fail(s->db, DB_LIMIT, expr->offset, "expression tree depth limit exceeded");
     if (expr->op == OP_STAR)
         return db_fail(s->db, DB_SYNTAX, expr->offset, "wildcard requires a select-list item");
-    if (expr->op == OP_AGG) {
+    if (expr->op == OP_WINDOW) {
+        if (!s->window_phase)
+            return db_fail(s->db, DB_TYPE, expr->offset, "window function unavailable in this expression");
+        status = db_bind_window(s, expr);
+        if (status != DB_OK) return status;
+    } else if (expr->op == OP_OUTPUT) {
+        if (!s->window_phase)
+            return db_fail(s->db, DB_TYPE, expr->offset, "output column unavailable in this expression");
+        ins.result_type = DB_UNKNOWN;
+        ins.op = OP_OUTPUT;
+        memset(&ins.value, 0, sizeof(ins.value));
+        ins.value.u.program = ((db_projection_t *)ds_vec_at(&s->projections, expr->index))->program;
+        ins.index = expr->index;
+        ins.offset = expr->offset;
+        return ds_vec_push(&program->code, &ins) == DS_OK ? DB_OK : db_alloc_error(s->db);
+    } else if (s->window_phase && expr->window_slot) {
+        ins.result_type = DB_UNKNOWN;
+        ins.op = OP_SLOT;
+        memset(&ins.value, 0, sizeof(ins.value));
+        ins.value.u.program = window_input_program(s, expr->window_slot - 1);
+        if (!ins.value.u.program)
+            return db_fail(s->db, DB_ERROR, expr->offset, "invalid window operand");
+        ins.index = expr->window_slot - 1;
+        ins.offset = expr->offset;
+        if (ds_vec_push(&program->code, &ins) != DS_OK) return db_alloc_error(s->db);
+        return DB_OK;
+    } else if (expr->op == OP_AGG) {
         if (!allow_aggregates)
             return db_fail(s->db, DB_TYPE, expr->offset, "aggregate unavailable in this expression");
         status = bind_aggregate(s, expr, depth);
@@ -192,6 +261,8 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
         }
         if (expr->op == OP_COLUMN || expr->op == OP_ROW_ID) {
             status = expr->op == OP_ROW_ID ? bind_row_id(s, expr) : bind_column(s, expr);
+            if (status == DB_NOT_FOUND && expr->op == OP_COLUMN && s->correlated_scope)
+                status = outer_reference(s, expr);
             if (status != DB_OK) return status;
             if (expr->op == OP_COLUMN) mark_page_column(s, expr->index);
         }
@@ -226,6 +297,17 @@ static db_status_t program_new(db_stmt_t *s, db_expr_t *expr, db_program_t **out
     if (status != DB_OK) ds_vec_destroy(&program->code);
     else *out = program;
     return status;
+}
+
+db_status_t db_program_new(db_stmt_t *s, db_expr_t *expr, db_program_t **out,
+                           int allow_aggregates, size_t depth)
+{
+    return program_new(s, expr, out, allow_aggregates, depth);
+}
+
+int db_same_program(db_program_t *a, db_program_t *b)
+{
+    return same_program(a, b);
 }
 
 static db_status_t bind_targets(db_stmt_t *stmt)
@@ -436,13 +518,17 @@ static db_status_t bind_order(db_stmt_t *s, db_order_t *key)
     if (key->slot != DB_NONE) return DB_OK;
     if (s->values_query || s->compound)
         return db_fail(s->db, DB_TYPE, expr->offset, "ordering requires an output column name or ordinal");
-    status = program_new(s, expr, &key->program, 1, 0);
+    if (db_has_window(expr)) {
+        key->window = 1;
+        status = db_window_program(s, expr, &key->program, 0);
+    } else status = program_new(s, expr, &key->program, 1, 0);
     if (status != DB_OK) return status;
     for (i = 0; i < count; i++) {
         p = (db_projection_t *)ds_vec_at(&s->projections, i);
-        if (same_program(p->program, key->program)) {
+        if (p->window == key->window && same_program(p->program, key->program)) {
             key->slot = i;
             key->program = NULL;
+            key->window = 0;
             return DB_OK;
         }
     }
@@ -462,7 +548,7 @@ static db_status_t group_dependencies(db_stmt_t *s, db_expr_t *expr, size_t dept
     if (!expr) return DB_OK;
     if (depth >= s->db->config.max_expression_depth)
         return db_fail(s->db, DB_LIMIT, expr->offset, "expression tree depth limit exceeded");
-    if (expr->op == OP_AGG) { *aggregate = 1; return DB_OK; }
+    if (expr->op == OP_AGG || expr->op == OP_WINDOW) { *aggregate = 1; return DB_OK; }
     if (expr->op == OP_COLUMN || expr->op == OP_ROW_ID) *uses_row = 1;
     for (arg = expr->left; arg; arg = arg->next) {
         rc = group_dependencies(s, arg, depth+1, uses_row, aggregate);
@@ -647,12 +733,21 @@ static db_status_t bind_grouping(db_stmt_t *s)
     db_projection_t *p;
     for (i = 0; i < ds_vec_size(&s->projections); i++) {
         p = (db_projection_t *)ds_vec_at(&s->projections, i);
+        if (p->window) continue;
         status = bind_group_output(s, p->program);
         if (status != DB_OK) return status;
     }
     for (i = 0; i < ds_vec_size(&s->order); i++) {
         key = (db_order_t *)ds_vec_at(&s->order, i);
+        if (key->window) continue;
         status = bind_group_output(s, key->program);
+        if (status != DB_OK) return status;
+    }
+    /* Window arguments and keys run once per group, like projections. */
+    for (i = 0; i < ds_vec_size(&s->window_inputs); i++) {
+        db_window_input_t *input;
+        input = (db_window_input_t *)ds_vec_at(&s->window_inputs, i);
+        status = bind_group_output(s, input->program);
         if (status != DB_OK) return status;
     }
     return bind_group_output(s, s->having_predicate);
@@ -678,7 +773,7 @@ static size_t filter_stage(db_stmt_t *s, const db_expr_t *expr)
     db_op_t op;
     const db_expr_t *arg;
     op = expr->op;
-    if (op == OP_LITERAL || op == OP_PARAM) return 0;
+    if (op == OP_LITERAL || op == OP_PARAM || op == OP_OUTER) return 0;
     if (op == OP_ROW_ID) return expr->index;
     if (op == OP_COLUMN) {
         i = ds_vec_size(&s->joins);
@@ -778,9 +873,34 @@ db_status_t db_join_add_key(db_stmt_t *s, db_join_t *join, size_t left, size_t r
     return DB_OK;
 }
 
+/* Constant for one execution. An outer reference is constant for one
+ * evaluation of its subquery, which re-executes when the value changes. */
 static int is_bound_value(const db_expr_t *expr)
 {
-    return expr->op == OP_LITERAL || expr->op == OP_PARAM;
+    return expr->op == OP_LITERAL || expr->op == OP_PARAM || expr->op == OP_OUTER;
+}
+
+/* No input column, aggregate, window or subquery: the value is fixed for
+ * one execution of the statement. */
+static int constant_tree(const db_expr_t *expr, size_t depth)
+{
+    const db_expr_t *arg;
+    if (!expr || depth > 64) return 0;
+    if (expr->op == OP_LITERAL || expr->op == OP_PARAM || expr->op == OP_OUTER) return 1;
+    if (expr->op < OP_NEG || expr->op == OP_SUBQUERY) return 0;
+    for (arg = expr->left; arg; arg = arg->next)
+        if (!constant_tree(arg, depth + 1)) return 0;
+    return !expr->right || constant_tree(expr->right, depth + 1);
+}
+
+static int has_outer(const db_expr_t *expr)
+{
+    const db_expr_t *arg;
+    if (!expr) return 0;
+    if (expr->op == OP_OUTER) return 1;
+    for (arg = expr->left; arg; arg = arg->next)
+        if (has_outer(arg)) return 1;
+    return has_outer(expr->right);
 }
 
 static void plan_id_range(db_stmt_t *s, db_expr_t *expr)
@@ -874,10 +994,17 @@ static db_status_t plan_comparison(db_stmt_t *s, db_join_t *join, db_expr_t *exp
     column = expr->left; key = expr->right;
     if (!join) {
         if (s->lookup || !s->table) return DB_OK;
-        if (column->op == OP_LITERAL || column->op == OP_PARAM) {
+        if (constant_tree(column, 0)) {
             column = expr->right; key = expr->left;
         }
-        if (key->op != OP_LITERAL && key->op != OP_PARAM) return DB_OK;
+        if (!constant_tree(key, 0)) return DB_OK;
+        if (!is_bound_value(key)) {
+            /* A computed key needs a resident table and an evaluation. */
+            if (s->table->disk || column->op != OP_COLUMN || column->index != s->table->primary ||
+                expr->op != OP_EQ) return DB_OK;
+            return program_new(s, key, &s->lookup_program, 0, 0) == DB_OK ?
+                   (s->lookup = key, DB_OK) : s->db->error.code;
+        }
         if (column->op == OP_ROW_ID && column->index == 0) {
             s->lookup_row_id = 1;
             s->lookup = key;
@@ -1079,8 +1206,10 @@ static void plan_row_id_order(db_stmt_t *s, int unique)
     db_order_t *key;
     db_instruction_t *ins;
     size_t i;
+    /* Window results depend on every input row, so the output order cannot
+     * be borrowed from a streaming scan. */
     if (!s->table || s->info || s->series || s->preserves_right || s->grouped ||
-        s->distinct || !ds_vec_size(&s->order)) return;
+        s->distinct || s->windowed || !ds_vec_size(&s->order)) return;
     key = (db_order_t *)ds_vec_at(&s->order, 0);
     ins = single_instruction(order_program(s, key));
     if (!ins || ins->op != OP_ROW_ID || ins->index != 0) return;
@@ -1153,7 +1282,7 @@ static void plan_group_order(db_stmt_t *s)
     db_order_t *key;
     db_instruction_t *ins;
     size_t i;
-    if (!s->group_input) return;
+    if (!s->group_input || s->windowed) return;
     for (i = 0; s->distinct && i < ds_vec_size(&s->projections); i++) {
         projection = (db_projection_t *)ds_vec_at(&s->projections, i);
         if (unique_key(s, group_output_key(s, projection->program))) s->distinct = 0;
@@ -1217,7 +1346,7 @@ void db_plan_select_window(db_stmt_t *s)
 
 static db_status_t describe_plan(db_stmt_t *s)
 {
-    const char *access, *group, *distinct, *sort;
+    const char *access, *group, *distinct, *sort, *window;
     const char *page_build, *page_probe;
     db_derived_t *source;
     db_join_t *join;
@@ -1226,6 +1355,7 @@ static db_status_t describe_plan(db_stmt_t *s)
     access = s->compound ? "SET QUERY" : s->values_query ? "VALUES" : s->insert_source ? "INSERT SELECT" : s->kind == ST_INSERT ? "INSERT VALUES" :
              s->info ? "SCAN INFORMATION_SCHEMA" : s->table && s->table->disk ? "PAGE SCAN" : s->series ? "GENERATE SERIES" : s->lookup_row_id ? "SEARCH USING ROW ID" :
              s->probe_list ? "PRIMARY KEY MULTI-PROBE" : s->lookup ? "SEARCH USING INTEGER PRIMARY KEY" :
+             s->auto_value ? "SEARCH USING AUTOMATIC INDEX" :
              (s->lower_id || s->upper_id) ? "RANGE USING ROW ID" : s->table ? "SCAN TABLE" : "CONSTANT ROW";
     if (s->table && s->table->disk && (s->lookup || s->lower_id || s->upper_id))
         access = "PAGE RANGE USING ROW ID";
@@ -1249,6 +1379,9 @@ static db_status_t describe_plan(db_stmt_t *s)
         else if (!s->distinct && !ds_vec_size(&s->order)) group = " | SORT GROUP STREAM";
         else group = " | SORT GROUP";
     }
+    window = !s->windowed ? "" : !db_window_sort_count(s) ?
+        (s->qualify_predicate ? " | WINDOW | QUALIFY" : " | WINDOW") :
+        (s->qualify_predicate ? " | WINDOW SORT | QUALIFY" : " | WINDOW SORT");
     distinct = s->sorted_distinct ? " | SORT DISTINCT" : s->distinct ? " | HASH DISTINCT" : "";
     adaptive_top_n = !s->with_ties && (s->limit_parameter ||
         (s->offset_parameter && s->limit > 0 && s->limit != DB_NONE));
@@ -1256,7 +1389,8 @@ static db_status_t describe_plan(db_stmt_t *s)
            s->keep ? " | TOP-N" :
            ds_vec_size(&s->order) && !s->sorted_distinct ?
            (adaptive_top_n ? " | SORT (ADAPTIVE TOP-N)" : " | SORT") : "";
-    n = strlen(access) + (s->left_filters ? strlen(" | FILTER LEFT INPUT") : 0) + strlen(group) + strlen(distinct) + strlen(sort) + 1;
+    n = strlen(access) + (s->left_filters ? strlen(" | FILTER LEFT INPUT") : 0) + strlen(group) +
+        strlen(window) + strlen(distinct) + strlen(sort) + strlen(" | CHECK | RETURNING") + 1;
     page_build = " | MATERIALIZE PAGED INPUT OR STREAM";
     page_probe = " | PAGE PRIMARY KEY JOIN PROBE";
     for (i = 0; i < ds_vec_size(&s->joins); i++) {
@@ -1285,8 +1419,11 @@ static db_status_t describe_plan(db_stmt_t *s)
         if (join->output_filters) strcat(s->plan, " | FILTER JOIN OUTPUT");
     }
     strcat(s->plan, group);
+    strcat(s->plan, window);
     strcat(s->plan, distinct);
     strcat(s->plan, sort);
+    if (ds_vec_size(&s->checks)) strcat(s->plan, " | CHECK");
+    if (s->returning) strcat(s->plan, " | RETURNING");
     return DB_OK;
 }
 
@@ -1445,17 +1582,46 @@ static void plan_query_probes(db_stmt_t *s, db_expr_t *expr)
         query = expr;
         column = expr->left;
         d = query->value.u.query;
-        if (d->kind != SOURCE_ANY || d->comparison != OP_EQ) return;
+        if (d->kind != SOURCE_ANY || d->comparison != OP_EQ || d->correlated) return;
     } else if (expr->op == OP_EQ || expr->op == OP_NOT_DISTINCT) {
         query = expr->right;
         column = expr->left;
         if (column->op == OP_SUBQUERY) { query = expr->left; column = expr->right; }
-        if (query->op != OP_SUBQUERY || query->value.u.query->kind != SOURCE_SCALAR) return;
+        if (query->op != OP_SUBQUERY || query->value.u.query->kind != SOURCE_SCALAR ||
+            query->value.u.query->correlated) return;
     } else return;
     if (column->op == OP_ROW_ID && column->index == 0) s->probe_row_id = 1;
     else if (column->op != OP_COLUMN || column->index != s->table->primary ||
              (s->table->disk && !db_disk_keys_ordered(s->table))) return;
     s->probe_query = query;
+}
+
+/* A correlated subquery runs again for each new outer value. Without a
+ * better access path, an equality between a left-table column and an
+ * outer reference reads candidates from a transient sorted index. */
+static db_status_t plan_auto_index(db_stmt_t *s, db_expr_t *expr)
+{
+    db_expr_t *column, *outer;
+    db_status_t status;
+    if (!expr || !s->correlated_scope || s->auto_value || s->lookup || s->probe_list ||
+        s->probe_query || s->key_range || s->lower_id || s->upper_id || !s->table ||
+        s->table->disk || s->series || s->info || s->left_derived || s->kind != ST_SELECT) return DB_OK;
+    if (expr->op == OP_AND) {
+        status = plan_auto_index(s, expr->left);
+        return status == DB_OK ? plan_auto_index(s, expr->right) : status;
+    }
+    if (expr->op != OP_EQ) return DB_OK;
+    column = expr->left; outer = expr->right;
+    if (column->op != OP_COLUMN) { column = expr->right; outer = expr->left; }
+    if (column->op != OP_COLUMN || column->index >= s->left_width ||
+        !constant_tree(outer, 0) || !has_outer(outer)) return DB_OK;
+    if (outer->op != OP_OUTER) {
+        status = program_new(s, outer, &s->auto_program, 0, 0);
+        if (status != DB_OK) return status;
+    }
+    s->auto_column = column->index;
+    s->auto_value = outer;
+    return DB_OK;
 }
 
 /* Prefer an exact point or membership lookup. A short two-sided range can
@@ -1515,7 +1681,7 @@ static db_status_t plan_point_projection(db_stmt_t *s)
 {
     size_t i,n;
     db_projection_t *projections;
-    if (s->kind != ST_SELECT || !s->lookup || s->table->disk || s->info || s->series ||
+    if (s->kind != ST_SELECT || !s->lookup || s->lookup_program || s->table->disk || s->info || s->series ||
         s->explain_only || s->grouped || s->distinct || ds_vec_size(&s->joins) ||
         ds_vec_size(&s->order) || (s->where->op != OP_EQ && s->where->op != OP_NOT_DISTINCT))
         return DB_OK;
@@ -1537,6 +1703,40 @@ static db_status_t plan_point_projection(db_stmt_t *s)
 
 /* One final DISTINCT covers the entire UNION tree. Stop at operators
  * whose multiplicities depend on the input counts. */
+/* QUALIFY can name a select-list output that is not also an input column.
+ * Window arguments keep ordinary input scoping. */
+static db_status_t qualify_aliases(db_stmt_t *s, db_expr_t *expr, size_t depth)
+{
+    db_expr_t *arg;
+    db_projection_t *p;
+    size_t i, found;
+    db_status_t status;
+    if (!expr || expr->op == OP_WINDOW) return DB_OK;
+    if (depth >= s->db->config.max_expression_depth)
+        return db_fail(s->db, DB_LIMIT, expr->offset, "expression tree depth limit exceeded");
+    if (expr->op == OP_COLUMN && !expr->qualifier && expr->name) {
+        status = bind_column(s, expr);
+        if (status != DB_NOT_FOUND) return status;
+        found = DB_NONE;
+        for (i = 0; i < ds_vec_size(&s->projections); i++) {
+            p = (db_projection_t *)ds_vec_at(&s->projections, i);
+            if (!p->named || strcmp(p->name, expr->name)) continue;
+            if (found != DB_NONE) return db_fail(s->db, DB_TYPE, expr->offset, "ambiguous QUALIFY alias");
+            found = i;
+        }
+        if (found == DB_NONE) return status;
+        db_clear_error(s->db);
+        expr->op = OP_OUTPUT;
+        expr->index = found;
+        return DB_OK;
+    }
+    for (arg = expr->left; arg; arg = arg->next) {
+        status = qualify_aliases(s, arg, depth + 1);
+        if (status != DB_OK) return status;
+    }
+    return qualify_aliases(s, expr->right, depth + 1);
+}
+
 static void concatenate_unions(db_set_t *node)
 {
     if (node->op != SET_UNION) return;
@@ -1545,9 +1745,148 @@ static void concatenate_unions(db_set_t *node)
     concatenate_unions(node->right);
 }
 
+/* CHECK accepts deterministic row expressions only: stored sources are
+ * reparsed by every write and must not depend on other tables, statement
+ * parameters or the clock. Qualifiers would go stale on RENAME TABLE. */
+static db_status_t check_allowed(db_stmt_t *s, const db_expr_t *expr, size_t depth)
+{
+    const db_expr_t *arg;
+    db_status_t status;
+    if (!expr) return DB_OK;
+    if (depth > 4096) return db_fail(s->db, DB_LIMIT, expr->offset, "expression nesting too deep");
+    if (expr->op == OP_SUBQUERY)
+        return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot contain a subquery");
+    if (expr->op == OP_PARAM)
+        return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot contain a parameter");
+    if (expr->op == OP_AGG || expr->op == OP_WINDOW)
+        return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot contain an aggregate or window function");
+    if (expr->op == OP_CLOCK)
+        return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot read the clock");
+    if (expr->op == OP_ROW_ID)
+        return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot read ROW_ID");
+    if (expr->op == OP_COLUMN && expr->qualifier)
+        return db_fail(s->db, DB_TYPE, expr->offset, "CHECK columns must be unqualified");
+    for (arg = expr->left; arg; arg = arg->next) {
+        status = check_allowed(s, arg, depth + 1);
+        if (status != DB_OK) return status;
+    }
+    return check_allowed(s, expr->right, depth + 1);
+}
+
+static db_status_t check_program(db_stmt_t *s, db_expr_t *expr, db_program_t **out)
+{
+    db_status_t status;
+    status = check_allowed(s, expr, 0);
+    if (status != DB_OK) return status;
+    s->binding_row = 1;
+    status = program_new(s, expr, out, 0, 0);
+    s->binding_row = 0;
+    if (status != DB_OK) return status;
+    if ((*out)->type != DB_BOOLEAN && (*out)->type != DB_NULL)
+        return db_fail(s->db, DB_TYPE, expr->offset, "CHECK requires a BOOLEAN expression");
+    return DB_OK;
+}
+
+static int check_name_taken(db_stmt_t *s, const char *name, size_t count)
+{
+    size_t i;
+    db_check_def_t *def;
+    for (i = 0; i < count; i++) {
+        def = (db_check_def_t *)ds_vec_at(&s->check_defs, i);
+        if (def->name && !strcmp(def->name, name)) return 1;
+    }
+    return 0;
+}
+
+/* PostgreSQL style: table_column_check or table_check, then a counter. */
+static db_status_t name_check(db_stmt_t *s, size_t index)
+{
+    db_check_def_t *def;
+    char base[64], name[64];
+    size_t n;
+    unsigned long suffix;
+    def = (db_check_def_t *)ds_vec_at(&s->check_defs, index);
+    if (def->name) {
+        if (check_name_taken(s, def->name, index))
+            return db_fail(s->db, DB_CONSTRAINT, def->offset, "duplicate constraint name");
+        return DB_OK;
+    }
+    sprintf(base, "%.24s_", s->table_name);
+    if (def->column) sprintf(base + strlen(base), "%.24s_", def->column);
+    strcat(base, "check");
+    n = strlen(base);
+    strcpy(name, base);
+    for (suffix = 1; check_name_taken(s, name, ds_vec_size(&s->check_defs)); suffix++) {
+        strcpy(name, base);
+        sprintf(name + n, "%lu", suffix);
+    }
+    def->name = db_arena_copy(s, name, strlen(name));
+    return def->name ? DB_OK : db_alloc_error(s->db);
+}
+
+/* Validate at CREATE against the declared columns, then drop the
+ * programs: the table owns only the source text. */
+static db_status_t create_checks(db_stmt_t *s)
+{
+    db_table_t shape;
+    db_check_def_t *def;
+    db_program_t *program;
+    size_t i, mark;
+    db_status_t status;
+    memset(&shape, 0, sizeof(shape));
+    shape.columns = s->columns;
+    shape.primary = DB_NONE;
+    s->stack = (db_value_t *)db_calloc(s->db, s->nodes + 1, sizeof(db_value_t));
+    if (!s->stack) return db_alloc_error(s->db);
+    mark = ds_vec_size(&s->programs);
+    s->table = &shape; s->alias = s->table_name;
+    s->left_width = ds_vec_size(&s->columns);
+    status = DB_OK;
+    for (i = 0; status == DB_OK && i < ds_vec_size(&s->check_defs); i++) {
+        def = (db_check_def_t *)ds_vec_at(&s->check_defs, i);
+        status = check_program(s, def->expr, &program);
+    }
+    for (i = 0; status == DB_OK && i < ds_vec_size(&s->check_defs); i++)
+        status = name_check(s, i);
+    s->table = NULL; s->alias = NULL; s->left_width = 0;
+    for (i = mark; i < ds_vec_size(&s->programs); i++)
+        ds_vec_destroy(&(*(db_program_t **)ds_vec_at(&s->programs, i))->code);
+    ds_vec_resize(&s->programs, mark, NULL);
+    return status;
+}
+
+/* Reparse the stored sources before the evaluation stack is sized. */
+static db_status_t parse_checks(db_stmt_t *s, db_expr_t **exprs)
+{
+    db_check_t *check;
+    size_t i;
+    db_status_t status;
+    for (i = 0; i < ds_vec_size(&s->table->checks); i++) {
+        check = (db_check_t *)ds_vec_at(&s->table->checks, i);
+        status = db_parse_expression(s, check->text, &exprs[i]);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
+static db_status_t compile_checks(db_stmt_t *s, db_expr_t **exprs)
+{
+    db_check_program_t entry;
+    size_t i;
+    db_status_t status;
+    for (i = 0; i < ds_vec_size(&s->table->checks); i++) {
+        entry.name = ((db_check_t *)ds_vec_at(&s->table->checks, i))->name;
+        status = check_program(s, exprs[i], &entry.program);
+        if (status != DB_OK) return status;
+        if (ds_vec_push(&s->checks, &entry) != DS_OK) return db_alloc_error(s->db);
+    }
+    return DB_OK;
+}
+
 db_status_t db_compile(db_stmt_t *s)
 {
     db_projection_t *p;
+    db_expr_t *check_exprs[DB_MAX_CHECKS];
     db_expr_t *expr;
     db_program_t *program;
     db_status_t status;
@@ -1561,7 +1900,10 @@ db_status_t db_compile(db_stmt_t *s)
         s->plan = s->kind == ST_DROP ? "DROP TABLE" : "ALTER TABLE";
         return DB_OK;
     }
-    if (s->kind == ST_CREATE) { s->plan = s->insert_source ? "CREATE TABLE AS" : "CREATE TABLE"; return DB_OK; }
+    if (s->kind == ST_CREATE) {
+        s->plan = s->insert_source ? "CREATE TABLE AS" : "CREATE TABLE";
+        return ds_vec_size(&s->check_defs) ? create_checks(s) : DB_OK;
+    }
     if (s->table_name) {
         if (!s->alias) s->alias = s->table_name;
         if (s->series) {
@@ -1591,6 +1933,8 @@ db_status_t db_compile(db_stmt_t *s)
     if (s->kind == ST_INSERT || s->kind == ST_UPDATE) {
         status = bind_targets(s);
         if (status != DB_OK) return status;
+        status = parse_checks(s, check_exprs);
+        if (status != DB_OK) return status;
     }
     s->stack = (db_value_t *)db_calloc(s->db, s->nodes + 1, sizeof(db_value_t));
     if (!s->stack) return db_alloc_error(s->db);
@@ -1619,7 +1963,11 @@ db_status_t db_compile(db_stmt_t *s)
     if (status != DB_OK) return status;
     for (i = 0; i < ds_vec_size(&s->projections); i++) {
         p = (db_projection_t *)ds_vec_at(&s->projections, i);
-        status = program_new(s, p->expr, &p->program, !s->values_query, 0);
+        if (s->returning) continue;  /* After the write programs, see below. */
+        if (!s->values_query && db_has_window(p->expr)) {
+            p->window = 1;
+            status = db_window_program(s, p->expr, &p->program, 0);
+        } else status = program_new(s, p->expr, &p->program, !s->values_query, 0);
         if (status != DB_OK) return status;
     }
     for (i = 0; i < ds_vec_size(&s->write_exprs); i++) {
@@ -1650,6 +1998,20 @@ db_status_t db_compile(db_stmt_t *s)
         status = db_check_assignments(s);
         if (status != DB_OK) return status;
     }
+    if (s->kind == ST_INSERT || s->kind == ST_UPDATE) {
+        status = compile_checks(s, check_exprs);
+        if (status != DB_OK) return status;
+    }
+    /* Writers index their VALUES and SET programs from the start of
+     * s->programs, so RETURNING compiles last. It has no grouping or
+     * window phase. */
+    for (i = 0; s->returning && i < ds_vec_size(&s->projections); i++) {
+        p = (db_projection_t *)ds_vec_at(&s->projections, i);
+        s->binding_row = 1;
+        status = program_new(s, p->expr, &p->program, 0, 0);
+        s->binding_row = 0;
+        if (status != DB_OK) return status;
+    }
     status = bind_predicate(s, s->where, &s->predicate, 0, 0);
     if (status == DB_OK) status = bind_predicate(s, s->having, &s->having_predicate, 1, 0);
     if (status != DB_OK) return status;
@@ -1658,6 +2020,13 @@ db_status_t db_compile(db_stmt_t *s)
         status = bind_order(s, (db_order_t *)ds_vec_at(&s->order, i));
         if (status != DB_OK) return status;
     }
+    if (s->qualify) {
+        status = qualify_aliases(s, s->qualify, 0);
+        if (status == DB_OK) status = db_window_program(s, s->qualify, &s->qualify_predicate, 1);
+        if (status != DB_OK) return status;
+    }
+    status = db_window_finish_binding(s);
+    if (status != DB_OK) return status;
     s->grouped = s->group_all || s->empty_group || ds_vec_size(&s->groups) || ds_vec_size(&s->aggregates) || s->having;
     if (s->grouped) {
         status = bind_grouping(s);
@@ -1705,6 +2074,10 @@ db_status_t db_compile(db_stmt_t *s)
     plan_query_probes(s, s->where);
     if (s->group_input) plan_query_probes(s, s->having);
     if (!s->probe_query) plan_key_range(s);
+    if (!s->group_input || !s->having) {
+        status = plan_auto_index(s, s->where);
+        if (status != DB_OK) return status;
+    }
     status=plan_point_projection(s);
     if (status!=DB_OK) return status;
     if (s->transient_rows && !s->sort_memory && !s->group_input && (s->grouped || s->distinct)) {
@@ -1719,7 +2092,7 @@ db_status_t db_compile(db_stmt_t *s)
         s->aggregate_state_bytes = (count ? count : 1) * sizeof(db_value_t);
         for (i = 0; i < count; i++) {
             agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
-            if (agg->kind == AGG_AVG) {
+            if (DB_AVERAGE_STATE(agg->kind)) {
                 s->has_average = 1;
                 agg->average_offset = s->aggregate_state_bytes - i * sizeof(db_value_t);
                 s->aggregate_state_bytes += sizeof(db_average_t);

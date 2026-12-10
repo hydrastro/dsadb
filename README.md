@@ -1,4 +1,4 @@
-# DSA DB 0.42.0
+# DSA DB 0.47.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -13,6 +13,229 @@ for parallel reads. For remote hosts, see the [network benchmark guide](bench/ne
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Correlated subqueries
+
+```sql
+SELECT c.name,
+       (SELECT COUNT(*) FROM orders o WHERE o.customer = c.id) AS orders,
+       (SELECT item FROM orders o WHERE o.customer = c.id ORDER BY total DESC LIMIT 1) AS top
+FROM customers c
+WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer = c.id AND o.total > c.credit);
+UPDATE customers SET credit = (SELECT SUM(total) FROM orders WHERE orders.customer = customers.id)
+WHERE id IN (SELECT customer FROM orders WHERE total > 100);
+```
+
+Scalar subqueries, `EXISTS`, `IN`, `ANY`/`SOME` and `ALL` may refer to
+columns of the enclosing query, at any depth: a name the subquery cannot
+bind is looked up in the next enclosing query, and so on outward. They work
+in select lists, WHERE, HAVING, ORDER BY, grouped queries (through grouping
+columns), joins, UPDATE and DELETE conditions, SET expressions and
+RETURNING. The subquery runs again only when its outer values change. When
+its WHERE compares a column of its first table with an outer value, the
+first run builds a transient sorted index of that column (stable DSA merge
+sort) and later runs binary-search it instead of scanning, like SQLite's
+automatic indexes; EXPLAIN shows `SEARCH USING AUTOMATIC INDEX`. The index
+is dropped when the enclosing statement finishes.
+
+Primary-key lookups now also accept computed keys that are constant for one
+execution, such as `id = ? + 1` or `u.k = t.id * 3` inside a subquery.
+
+Limits: a derived table in FROM and the arms of a set operation cannot read
+outer columns (there is no LATERAL yet), and a subquery whose result column
+is only an outer reference, such as `(SELECT t.a)`, needs a CAST because the
+type is not known when the subquery is compiled.
+
+Run `nix run . < examples/correlated.sql` for a customer report.
+
+### RETURNING
+
+```sql
+INSERT INTO orders(id, item, qty) VALUES (7, 'tea', 2), (8, 'cup', 1)
+RETURNING id, ROW_ID() AS row, upper(item) AS label;
+UPDATE orders SET qty = qty + 1 WHERE item = 'tea' RETURNING *;
+DELETE FROM orders WHERE qty > 5 RETURNING id, item;
+INSERT INTO orders(id, item, qty) VALUES (7, 'tea', 1)
+ON CONFLICT (id) DO UPDATE SET qty = orders.qty + excluded.qty RETURNING id, qty;
+```
+
+`INSERT`, `UPDATE`, `DELETE` and upserts accept a `RETURNING` list with
+`*`, `table.*`, star modifiers, expressions, aliases, `ROW_ID()`,
+parameters and uncorrelated subqueries. INSERT and UPDATE return the new
+rows, DELETE returns the removed rows, and an upsert returns each inserted
+or updated row (`DO NOTHING` returns none). The list is evaluated before the
+change is published, so an error in it aborts the whole statement, and
+subqueries read the tables as they were before the statement. After
+`db_execute` the statement has result columns like a query: fetch the rows
+with `db_next`. `db_changes` still reports the count. Aggregates and window
+functions are rejected in RETURNING.
+
+### CHECK constraints
+
+```sql
+CREATE TABLE stock(
+  id INTEGER PRIMARY KEY,
+  sku TEXT NOT NULL CHECK (CHAR_LENGTH(sku) BETWEEN 3 AND 12),
+  qty INTEGER CONSTRAINT qty_nonnegative CHECK (qty >= 0),
+  low INTEGER, high INTEGER,
+  CHECK (low IS NULL OR high IS NULL OR low <= high)
+);
+SELECT * FROM information_schema.check_constraints;
+```
+
+Column and table CHECK constraints may be named with `CONSTRAINT name`;
+others are named like PostgreSQL (`stock_sku_check`, `stock_check`,
+then a counter). A row violates a constraint only when the expression is
+FALSE: NULL passes. INSERT checks every proposed row, including rows that
+`ON CONFLICT` then skips or turns into an update; UPDATE and `DO UPDATE`
+check the new row. The error is `DB_CONSTRAINT` with
+`CHECK constraint failed: name`. The expression must be BOOLEAN and may use
+the table's unqualified columns, literals and deterministic functions, but
+no subqueries, parameters, aggregates, window functions, clock functions or
+`ROW_ID()`. The source text is stored in snapshots and the WAL and is
+compiled again by each statement that writes the table. Renaming a column
+that a CHECK mentions is refused; renaming the table keeps its constraints.
+`information_schema.table_constraints` lists them with type `CHECK`. A
+column may also be declared `NULL` explicitly.
+
+Run `nix run . < examples/constraints.sql` for both features together.
+
+### Approximate numbers
+
+```sql
+CREATE TABLE readings(id INTEGER PRIMARY KEY, sensor TEXT, value DOUBLE PRECISION);
+SELECT sensor, AVG(value), STDDEV(value), MAX(value) - MIN(value) AS spread
+FROM readings GROUP BY sensor;
+SELECT SQRT(2), LN(10), ATAN2(1, 1), POWER(2, 0.5), 6.02214076e23 / 1e20;
+```
+
+`DOUBLE PRECISION`, `DOUBLE`, `FLOAT`, `FLOAT(p)` with p from 1 to 53,
+`FLOAT8`, `FLOAT4` and `REAL` declare an IEEE 754 binary64 column. A
+numeric literal with an exponent, such as `1e3` or `2.5E-4`, is a DOUBLE;
+`1.5` remains an exact DECIMAL. Arithmetic with a DOUBLE operand returns a
+DOUBLE and comparisons with INTEGER, BIGINT and DECIMAL convert the exact
+operand. Values are always finite: an overflow, a division by zero, NaN or
+infinity raises `DB_RANGE`, and negative zero becomes zero.
+
+| Function | Result |
+| --- | --- |
+| `SQRT`, `CBRT`, `EXP`, `LN`, `LOG10`, `LOG(x)`, `LOG(base, x)` | Roots, exponential and logarithms |
+| `SIN`, `COS`, `TAN`, `COT`, `ASIN`, `ACOS`, `ATAN`, `ATAN2(y, x)` | Trigonometry in radians |
+| `DEGREES`, `RADIANS`, `PI()` | Angle conversion |
+| `POWER(x, y)` | DOUBLE unless an exact base meets an INTEGER exponent |
+| `STDDEV`/`STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE`/`VAR_SAMP`, `VAR_POP` | Aggregates over any numeric input, with DISTINCT and FILTER |
+
+`SUM`, `MIN`, `MAX` and `AVG` of a DOUBLE return a DOUBLE. `ROUND`, `TRUNC`,
+`FLOOR`, `CEIL`, `ABS`, `SIGN` and `MOD` accept DOUBLE. `PERCENT_RANK` and
+`CUME_DIST` now return DOUBLE. CAST between DOUBLE and the exact types
+rounds half away from zero and checks the target range. `CAST(x AS TEXT)`
+and result vectors use the shortest decimal that converts back to the same
+binary value, independent of the C locale. Bind with `db_bind_double`.
+The statistical aggregates use Welford's algorithm. Storage writes the eight
+IEEE 754 bytes in little-endian order; reading such a schema requires 0.45.0.
+A table with CHECK constraints requires 0.46.0.
+
+### Recursive queries
+
+```sql
+WITH RECURSIVE chain(id, path, depth) AS (
+  SELECT id, name, 0 FROM staff WHERE boss IS NULL
+  UNION ALL
+  SELECT s.id, c.path || ' > ' || s.name, c.depth + 1
+  FROM staff s, chain c WHERE s.boss = c.id
+)
+SELECT path, depth FROM chain ORDER BY path;
+```
+
+Run `nix run . < examples/recursive.sql` for a reporting chain, graph
+reachability through a cycle and a bounded series.
+
+`WITH RECURSIVE` lets a definition read itself. The first union arm runs
+once and fixes the column names and types; every later arm reads the rows
+that the previous round added (the working table) and the engine repeats
+until a round adds nothing. `UNION ALL` keeps every row. `UNION` also
+drops any row equal to an earlier one, so walks over cyclic graphs
+terminate. Several recursive arms may follow the first, all joined with the
+same kind of `UNION`. A definition that never refers to itself behaves like
+an ordinary `WITH` query, so `RECURSIVE` may precede a mixed list.
+
+Use `CAST` in the first arm when a later arm would widen a column or when the
+first arm produces NULL or a parameter. A `LIMIT` inside the definition
+stops the recursion after that many rows and `OFFSET` drops a prefix of the
+result; skipped rows still feed the next round. `ORDER BY` inside a
+recursive definition is rejected. The whole result is materialized before
+the outer query reads it, so an outer `LIMIT` does not stop the recursion:
+put the bound inside the definition or in a `WHERE` condition. Runaway
+recursion ends with `DB_LIMIT` at the connection memory budget, and a
+progress handler can cancel it.
+
+The recursive arms may join, filter, use subqueries and refer to the
+working table more than once. `EXPLAIN` labels the definition
+`RECURSIVE SET QUERY`.
+
+### Comma-separated FROM lists
+
+`SELECT ... FROM a, b, c WHERE ...` joins the listed relations as `CROSS
+JOIN`s from left to right. Explicit joins may follow the list.
+
+### Window functions
+
+```sql
+SELECT region, day, amount,
+       SUM(amount) OVER (PARTITION BY region ORDER BY day) AS running,
+       amount - LAG(amount, 1, 0) OVER (PARTITION BY region ORDER BY day) AS change,
+       AVG(amount) OVER w AS moving_avg
+FROM sales
+WINDOW w AS (PARTITION BY region ORDER BY day RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)
+QUALIFY RANK() OVER (ORDER BY amount DESC) <= 5
+ORDER BY region, day;
+```
+
+Run `nix run . < examples/windows.sql` for running totals, a calendar-day
+moving average and the best row per group.
+
+| Function | Result |
+| --- | --- |
+| `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()` | BIGINT position, rank with gaps, rank without gaps |
+| `PERCENT_RANK()`, `CUME_DIST()` | Relative rank and cumulative distribution as DOUBLE |
+| `NTILE(n)` | BIGINT bucket number from 1 to n |
+| `LAG(x [, offset [, default]])`, `LEAD(...)` | Value from an earlier or later row of the partition |
+| `FIRST_VALUE(x)`, `LAST_VALUE(x)`, `NTH_VALUE(x, n)` | Value from the window frame |
+| `COUNT`, `COUNT_IF`, `SUM`, `AVG`, `MIN`, `MAX`, `BOOL_AND`/`EVERY`, `BOOL_OR`, `BIT_AND`, `BIT_OR`, `BIT_XOR` | Aggregate over the window frame, with optional `FILTER (WHERE …)` |
+
+`OVER` accepts `PARTITION BY`, `ORDER BY` with direction and NULL placement,
+and a frame: `ROWS`, `RANGE` or `GROUPS`, `BETWEEN` any of `UNBOUNDED
+PRECEDING`, `n PRECEDING`, `CURRENT ROW`, `n FOLLOWING` and `UNBOUNDED
+FOLLOWING`, plus `EXCLUDE CURRENT ROW`, `GROUP`, `TIES` or `NO OTHERS`.
+Without a frame, an ordered window ends at the last peer of the current row
+and an unordered window covers the whole partition. Offsets are literals or
+parameters. `RANGE` offsets need one numeric or DATE ordering key; a DATE
+offset counts days. A NULL key's offset frame is its NULL peer group, and
+non-NULL keys never reach NULL rows through an offset.
+
+`WINDOW name AS (...)` defines reusable windows. `OVER name` uses one as is,
+and `OVER (name ORDER BY ...)` may add ordering and a frame to a definition
+that has neither. `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE` and `NTH_VALUE`
+accept `IGNORE NULLS` or `RESPECT NULLS` after the argument list. `QUALIFY`
+filters rows after window evaluation and may use output aliases that are not
+input column names. Window calls are allowed in the select list, `ORDER BY`
+and `QUALIFY`, can take aggregates as arguments in grouped queries, and may
+not be nested or appear in `WHERE`, `GROUP BY` or `HAVING`.
+
+Rows are numbered in a stable order. Peers in the window ordering keep the
+order in which the input produced them, so add a unique key for repeatable
+`ROW_NUMBER`, `NTILE`, `LAG` or `ROWS` frames. Without a final `ORDER BY`,
+rows come out in the order of the last evaluated window.
+
+Each window query buffers one tuple per input row, including the operands
+of its window calls, within the connection memory budget. Calls with the
+same `PARTITION BY` and `ORDER BY` share one stable DSA merge sort. Frames
+that only grow extend a running state; `COUNT` uses prefix sums for any
+frame; sliding `MIN` and `MAX` use a DSA monotonic queue; other sliding
+aggregates recompute their frame. `EXPLAIN` shows `WINDOW` or `WINDOW SORT`
+and `QUALIFY`. Ordering, `DISTINCT`, `LIMIT` and `OFFSET` apply afterwards.
+Operands of a window expression outside the window call are evaluated for
+every input row, before `CASE` decides whether it needs them.
 
 ### Combine query results
 
@@ -617,6 +840,7 @@ Bind them with `db_bind_bigint` and `db_bind_decimal`.
 | `CHAR(n)`, `CHARACTER(n)` | Exactly n Unicode scalar values. Short values acquire trailing ASCII spaces. Excess characters must all be ASCII spaces to fit. The default width is one. |
 | `BIGINT` | Signed 64-bit integer, including either endpoint. |
 | `DECIMAL(p,s)` | Exact decimal with 1–38 digits and scale 0–p. |
+| `DOUBLE PRECISION`, `FLOAT`, `REAL` | Finite IEEE 754 binary64. |
 | `SMALLINT` | Signed integers from −32768 to 32767, stored in two bytes in snapshots and WAL. Arithmetic uses the engine's checked 32-bit INTEGER operations. |
 
 Character widths range from 1 through 2147483647, subject to the connection's
@@ -806,10 +1030,11 @@ validated target. No C11 atomics, compiler TLS, variable-length arrays, or
 | Mutations | `UPDATE table SET col=expr [, ...] [WHERE predicate]`, `DELETE FROM table [WHERE predicate]` |
 | Transactions | `START TRANSACTION`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` |
 | Live storage | Durable autocommit, explicit grouped commit, DSA WAL recovery, automatic and explicit `CHECKPOINT` |
-| Reads | Nonrecursive WITH, derived tables in FROM and JOIN, expression projections, `*`, `alias.*`, qualified names, table and column aliases, `WHERE`, `SELECT DISTINCT`, literal or bound `LIMIT`/`OFFSET`, `LIMIT ALL`, `OFFSET … ROWS FETCH FIRST/NEXT … ROWS ONLY/WITH TIES` |
-| Joins | Chained `[INNER] JOIN ... ON`, left, right and full outer joins with `ON`, `CROSS JOIN`, and self-joins |
+| Reads | WITH and WITH RECURSIVE, derived tables in FROM and JOIN, expression projections, `*`, `alias.*`, qualified names, table and column aliases, `WHERE`, `SELECT DISTINCT`, literal or bound `LIMIT`/`OFFSET`, `LIMIT ALL`, `OFFSET … ROWS FETCH FIRST/NEXT … ROWS ONLY/WITH TIES` |
+| Joins | Chained `[INNER] JOIN ... ON`, left, right and full outer joins with `ON`, `CROSS JOIN`, comma-separated FROM lists, and self-joins |
 | Aggregation | `GROUP BY` expressions, aliases or ordinals, `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM`, `AVG`, `MIN`, `MAX`, `EVERY`/`BOOL_AND`, `BOOL_OR`, including `DISTINCT` arguments, `FILTER (WHERE ...)` and arithmetic on aggregate results |
 | Ordering | Multi-key `ORDER BY` with expressions, output names or one-based ordinals, `ASC`/`DESC`, `NULLS FIRST`/`NULLS LAST` |
+| Windows | Ranking, offset, value and aggregate window functions, `PARTITION BY`, `ROWS`/`RANGE`/`GROUPS` frames with `EXCLUDE`, named `WINDOW` definitions, `QUALIFY` |
 | Expressions | Parentheses, unary `+`/`-`, `+ - * /`, `= <> != < <= > >=`, `AND OR NOT`, `IS [NOT] NULL` |
 | Predicates | `[NOT] BETWEEN`, `[NOT] IN` with a nonempty expression list, `[NOT] LIKE` with optional `ESCAPE` |
 | Conditional expressions | Searched and simple `CASE`, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST` |
@@ -865,7 +1090,7 @@ rows. Aggregates with an argument skip NULL. Empty global input gives
 one row with COUNT zero and the other aggregates NULL. Empty grouped input produces
 zero rows. SUM uses checked addition in the argument type and reports DB_RANGE on a running-total overflow. MIN and MAX also accept binary text and booleans.
 With SELECT DISTINCT, ORDER BY keys must identify projected expressions.
-Correlated subqueries and window functions remain open.
+Correlated subqueries remain open. Window functions are described above.
 
 INSERT SELECT copies each batch into statement-owned rows before publishing any
 of them. A table can read its own original rows as the source. The copied rows

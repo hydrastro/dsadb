@@ -24,6 +24,10 @@ static const info_field_t constraints[] = {
     {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT}, {"table_name", DB_TEXT},
     {"constraint_type", DB_TEXT}
 };
+static const info_field_t checks[] = {
+    {"constraint_catalog", DB_TEXT}, {"constraint_schema", DB_TEXT}, {"constraint_name", DB_TEXT},
+    {"check_clause", DB_TEXT}
+};
 static const info_field_t keys[] = {
     {"constraint_catalog", DB_TEXT}, {"constraint_schema", DB_TEXT}, {"constraint_name", DB_TEXT},
     {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT}, {"table_name", DB_TEXT},
@@ -41,6 +45,7 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     case INFO_COLUMNS: fields = columns; n = sizeof(columns)/sizeof(*columns); break;
     case INFO_CONSTRAINTS: fields = constraints; n = sizeof(constraints)/sizeof(*constraints); break;
     case INFO_KEYS: fields = keys; n = sizeof(keys)/sizeof(*keys); break;
+    case INFO_CHECKS: fields = checks; n = sizeof(checks)/sizeof(*checks); break;
     default: return db_fail(db, DB_ERROR, 0, "invalid catalog view");
     }
     memset(defs, 0, sizeof(defs));
@@ -98,6 +103,7 @@ static const char *data_type(const db_column_t *col)
     case DB_TEXT: return col->fixed_char ? "character" : col->char_limit ? "character varying" : "text";
     case DB_DECIMAL: return "decimal";
     case DB_BIGINT: return "bigint";
+    case DB_DOUBLE: return "double precision";
     case DB_DATE: return "date";
     case DB_TIME: return "time without time zone";
     case DB_TIMESTAMP: return "timestamp without time zone";
@@ -149,7 +155,10 @@ static db_status_t default_value(db_t *db, const db_column_t *col, db_value_t *o
             db_format_temporal(value, buffer + strlen(prefix));
             strcat(buffer, "'");
         } else if (value->type == DB_INTEGER) sprintf(buffer, "%ld", value->u.basic.integer);
-        else db_format_number(value, buffer);
+        else if (value->type == DB_DOUBLE) {
+            db_format_double(value->u.real, buffer);
+            if (!strchr(buffer, 'e')) strcat(buffer, "e0");
+        } else db_format_number(value, buffer);
         *out = text_value(buffer);
     }
     return DB_OK;
@@ -169,6 +178,7 @@ static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *value
     if (col->char_limit > 0) values[8] = integer_value(col->char_limit);
     if (db_is_numeric(col->type)) {
         values[9] = integer_value(col->type == DB_DECIMAL ? col->precision :
+                                  col->type == DB_DOUBLE ? 53 :
                                   col->type == DB_BIGINT ? 64 : col->smallint ? 16 : 32);
         values[10] = integer_value(col->type == DB_DECIMAL ? 10 : 2);
         values[11] = integer_value(col->scale);
@@ -205,16 +215,33 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
             status = DB_OK;
             for (i = 0; status == DB_OK && i < ds_vec_size(&table->columns); i++)
                 status = describe_column(db, view, v, (db_column_t *)ds_vec_at(&table->columns,i), i);
+        } else if (view->info == INFO_CHECKS) {
+            db_check_t *check;
+            status = DB_OK;
+            for (i = 0; status == DB_OK && i < ds_vec_size(&table->checks); i++) {
+                check = (db_check_t *)ds_vec_at(&table->checks, i);
+                v[2] = text_value(check->name);
+                v[3] = text_value(check->text);
+                status = append(db, view, v);
+            }
         } else {
             db_column_t *col;
-            if (table->primary == DB_NONE) continue;
-            col = (db_column_t *)ds_vec_at(&table->columns, table->primary);
+            status = DB_OK;
             v[3] = v[0]; v[4] = v[1]; v[5] = v[2];
-            strcpy(pk, "pk_"); strcat(pk, table->name);
-            v[2] = text_value(pk);
-            v[6] = text_value(view->info == INFO_KEYS ? col->name : "PRIMARY KEY");
-            v[7] = integer_value(1);
-            status = append(db, view, v);
+            if (table->primary != DB_NONE) {
+                col = (db_column_t *)ds_vec_at(&table->columns, table->primary);
+                strcpy(pk, "pk_"); strcat(pk, table->name);
+                v[2] = text_value(pk);
+                v[6] = text_value(view->info == INFO_KEYS ? col->name : "PRIMARY KEY");
+                v[7] = integer_value(1);
+                status = append(db, view, v);
+            }
+            for (i = 0; status == DB_OK && view->info == INFO_CONSTRAINTS &&
+                        i < ds_vec_size(&table->checks); i++) {
+                v[2] = text_value(((db_check_t *)ds_vec_at(&table->checks, i))->name);
+                v[6] = text_value("CHECK");
+                status = append(db, view, v);
+            }
         }
         if (status != DB_OK) return status;
     }

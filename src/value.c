@@ -1,8 +1,39 @@
 #include "internal.h"
+#include <math.h>
 
 static int accepts(int actual, int wanted)
 {
     return actual == wanted || actual == DB_NULL || actual == DB_UNKNOWN;
+}
+
+/* Shared by grouped aggregates and aggregate window calls. */
+db_status_t db_aggregate_type(db_t *db, db_aggregate_kind_t kind, int result,
+                              size_t offset, int *out)
+{
+    if ((kind == AGG_SUM || kind == AGG_AVG || kind >= AGG_VAR_POP) &&
+        !accepts(result, DB_INTEGER) && !db_is_wide(result) && result != DB_DOUBLE)
+        return db_fail(db, DB_TYPE, offset, "aggregate requires numeric input");
+    if (kind >= AGG_VAR_POP) { *out = DB_DOUBLE; return DB_OK; }
+    if (kind == AGG_EVERY || kind == AGG_BOOL_OR) {
+        if (!accepts(result, DB_BOOLEAN))
+            return db_fail(db, DB_TYPE, offset, "aggregate requires BOOLEAN");
+        result = DB_BOOLEAN;
+    }
+    if (kind >= AGG_BIT_AND && kind <= AGG_BIT_XOR) {
+        if (!accepts(result, DB_INTEGER) && result != DB_BIGINT)
+            return db_fail(db, DB_TYPE, offset, "bit aggregate requires INTEGER or BIGINT");
+        if (result != DB_BIGINT) result = DB_INTEGER;
+    }
+    if (kind == AGG_COUNT_IF) {
+        if (!accepts(result,DB_BOOLEAN))
+            return db_fail(db,DB_TYPE,offset,"COUNT_IF requires BOOLEAN");
+        result = DB_INTEGER;
+    }
+    if (kind == AGG_AVG) result = result == DB_DOUBLE ? DB_DOUBLE : DB_DECIMAL;
+    if (kind == AGG_COUNT || (kind == AGG_SUM && !db_is_wide(result) && result != DB_DOUBLE))
+        result = DB_INTEGER;
+    *out = result;
+    return DB_OK;
 }
 
 db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
@@ -47,29 +78,19 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
             group = (db_group_key_t *)ds_vec_at(&stmt->groups, ins->index);
             result = group->program->type;
         } else if (ins->op == OP_AGG) {
+            db_status_t status;
             aggregate = (db_aggregate_t *)ds_vec_at(&stmt->aggregates, ins->index);
             result = aggregate->argument == NULL ? DB_INTEGER : aggregate->argument->type;
-            if ((aggregate->kind == AGG_SUM || aggregate->kind == AGG_AVG) &&
-                !accepts(result, DB_INTEGER) && !db_is_wide(result))
-                return db_fail(stmt->db, DB_TYPE, ins->offset, "aggregate requires numeric input");
-            if (aggregate->kind == AGG_EVERY || aggregate->kind == AGG_BOOL_OR) {
-                if (!accepts(result, DB_BOOLEAN))
-                    return db_fail(stmt->db, DB_TYPE, ins->offset, "aggregate requires BOOLEAN");
-                result = DB_BOOLEAN;
-            }
-            if (aggregate->kind >= AGG_BIT_AND && aggregate->kind <= AGG_BIT_XOR) {
-                if (!accepts(result, DB_INTEGER) && result != DB_BIGINT)
-                    return db_fail(stmt->db, DB_TYPE, ins->offset, "bit aggregate requires INTEGER or BIGINT");
-                if (result != DB_BIGINT) result = DB_INTEGER;
-            }
-            if (aggregate->kind == AGG_COUNT_IF) {
-                if (!accepts(result,DB_BOOLEAN))
-                    return db_fail(stmt->db,DB_TYPE,ins->offset,"COUNT_IF requires BOOLEAN");
-                result = DB_INTEGER;
-            }
-            if (aggregate->kind == AGG_AVG) result = DB_DECIMAL;
-            if (aggregate->kind == AGG_COUNT || (aggregate->kind == AGG_SUM && !db_is_wide(result)))
-                result = DB_INTEGER;
+            status = db_aggregate_type(stmt->db, aggregate->kind, result, ins->offset, &result);
+            if (status != DB_OK) return status;
+        } else if (ins->op == OP_WINDOW) {
+            db_status_t status;
+            status = db_window_type(stmt, ins, &result);
+            if (status != DB_OK) return status;
+        } else if (ins->op == OP_SLOT || ins->op == OP_OUTPUT) {
+            result = ins->value.u.program->type;
+        } else if (ins->op == OP_OUTER) {
+            result = ((db_outer_ref_t *)ds_vec_at(&stmt->outer_refs, ins->index))->type;
         } else if (ins->op == OP_PARAM) {
             parameter = (db_parameter_t *)ds_vec_at(&stmt->parameters, ins->index);
             if (bound && !parameter->bound)
@@ -103,10 +124,11 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                        (accepts(a,DB_INTEGER) && accepts(b,DB_INTEGER))) {
                 result = DB_UNKNOWN;
             } else {
-                if ((!accepts(a, DB_INTEGER) && !db_is_wide(a)) ||
-                    (!accepts(b, DB_INTEGER) && !db_is_wide(b)))
+                if ((!accepts(a, DB_INTEGER) && !db_is_numeric(a)) ||
+                    (!accepts(b, DB_INTEGER) && !db_is_numeric(b)))
                     return db_fail(stmt->db, DB_TYPE, ins->offset, "arithmetic requires numeric inputs");
-                result = a == DB_DECIMAL || b == DB_DECIMAL ? DB_DECIMAL :
+                result = a == DB_DOUBLE || b == DB_DOUBLE ? DB_DOUBLE :
+                         a == DB_DECIMAL || b == DB_DECIMAL ? DB_DECIMAL :
                          a == DB_BIGINT || b == DB_BIGINT ? DB_BIGINT : DB_INTEGER;
             }
         }
@@ -188,6 +210,12 @@ int db_compare_values(const db_value_t *a, const db_value_t *b)
     int cmp;
     if (a->type == DB_NULL || b->type == DB_NULL)
         return (a->type != DB_NULL) - (b->type != DB_NULL);
+    if (a->type == DB_DOUBLE || b->type == DB_DOUBLE) {
+        double x, y;
+        x = db_to_double(a);
+        y = db_to_double(b);
+        return (x > y) - (x < y);
+    }
     if (db_is_wide(a->type) || db_is_wide(b->type)) return db_numeric_compare(a,b);
     if (db_is_temporal(a->type)) {
         if (a->u.temporal.day != b->u.temporal.day)
@@ -246,6 +274,24 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
     if ((op == OP_ADD || op == OP_SUB) && (db_is_temporal(a->type) || db_is_temporal(b->type)))
         return db_temporal_arithmetic(db,op,a,b,offset,out);
     if ((op == OP_POS || op == OP_NEG || (op >= OP_ADD && op <= OP_REM)) &&
+        (a->type == DB_DOUBLE || b->type == DB_DOUBLE)) {
+        double x, y, r;
+        x = db_to_double(a);
+        y = db_to_double(b);
+        if ((op == OP_DIV || op == OP_REM) && y == 0.0)
+            return db_fail(db, DB_RANGE, offset, "division by zero");
+        switch (op) {
+        case OP_NEG: r = -x; break;
+        case OP_ADD: r = x + y; break;
+        case OP_SUB: r = x - y; break;
+        case OP_MUL: r = x * y; break;
+        case OP_DIV: r = x / y; break;
+        case OP_REM: r = fmod(x, y); break;
+        default: r = x; break;
+        }
+        return db_double_value(db, r, offset, out);
+    }
+    if ((op == OP_POS || op == OP_NEG || (op >= OP_ADD && op <= OP_REM)) &&
         (db_is_wide(a->type) || db_is_wide(b->type)))
         return db_numeric_op(db,op,a,b,offset,out);
     if (op == OP_NOT) {
@@ -275,7 +321,8 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
 
 static db_value_t leaf(db_stmt_t *stmt, const db_instruction_t *ins, const db_value_t *row)
 {
-    if (ins->op == OP_COLUMN || ins->op == OP_SET_FIELD || ins->op == OP_GROUP) return row[ins->index];
+    if (ins->op == OP_COLUMN || ins->op == OP_SET_FIELD || ins->op == OP_GROUP ||
+        ins->op == OP_WINDOW || ins->op == OP_SLOT || ins->op == OP_OUTPUT) return row[ins->index];
     if (ins->op == OP_ROW_ID) {
         unsigned long id;
         id = ins->index ? ((db_join_t *)ds_vec_at(&stmt->joins, ins->index-1))->current_id :
@@ -286,6 +333,8 @@ static db_value_t leaf(db_stmt_t *stmt, const db_instruction_t *ins, const db_va
     if (ins->op == OP_AGG) return stmt->aggregate_values[ins->index];
     if (ins->op == OP_PARAM)
         return ((db_parameter_t *)ds_vec_at(&stmt->parameters, ins->index))->value;
+    if (ins->op == OP_OUTER)
+        return ((db_outer_ref_t *)ds_vec_at(&stmt->outer_refs, ins->index))->value;
     return ins->value;
 }
 

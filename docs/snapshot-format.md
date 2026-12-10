@@ -149,3 +149,22 @@ It is mutually exclusive with flag 32 and occupies no literal-default
 payload. The type identifies which clock to use. Committed rows contain the
 actual timestamp selected by the writer, including in WAL records. Older
 schema encodings retain their original byte layout.
+
+
+### CHECK constraints (0.46.0)
+
+Bit 128 of the first column's flag byte announces a CHECK section, written
+after the literal defaults and before the row count: a u32 count from 1 to
+64, then for each constraint its name (one length byte and 1 to 63 bytes)
+and a u32 length from 1 to 1,048,576 followed by the SQL source of the
+expression, without NUL bytes. Names are unique within a table. The bit is
+invalid on other columns, so older readers reject such a schema. Snapshot
+and WAL table images, including CREATE records, use the same layout.
+
+### Approximate numbers (0.45.0)
+
+Column type 9 is DOUBLE PRECISION. It has no type parameters. A present
+cell contains the eight bytes of an IEEE 754 binary64 value, least
+significant byte first. The value must be finite and decoders reject NaN
+and infinities as corrupt. Literal defaults, WAL row images and compacted
+tables use the same encoding. Older readers reject the new type code.

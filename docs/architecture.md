@@ -17,7 +17,8 @@ flowchart TD
   Input --> Join[Optional nested-loop joins]
   Join --> Filter[WHERE]
   Filter --> Group[Optional hash groups and HAVING]
-  Group --> Project[Projection and optional DISTINCT]
+  Group --> Window[Optional window buffer, sorts, frames and QUALIFY]
+  Window --> Project[Projection and optional DISTINCT]
   Project --> Order[Optional sort or top-N]
   Order --> Batch[OFFSET, LIMIT and column batches]
 ```
@@ -59,10 +60,11 @@ least desirable retained row. All operator buffers use the database allocator.
 | `src/value.c` | Type rules, three-valued logic, overflow checks, bytecode interpreter |
 | `src/distinct.c` | Aggregate argument sorting, duplicate removal and SUM replay |
 | `src/select.c` | Join iteration, hash aggregation, duplicate elimination, ordering and read batches |
+| `src/window.c` | Window function binding, row buffering, partition sorts, frames and QUALIFY |
 | `src/db.c` | Catalog, rows/index, schema and INSERT publication, statement/cursor lifecycle |
 | `src/snapshot.c` | Versioned page, catalog and row codecs using the DSA pager and CRC |
 | `src/snapshot_file.c` | POSIX file adapter, atomic snapshot publication and reopen |
-| `src/mutation.c` | Stage row updates/deletes and validate primary-key changes |
+| `src/mutation.c` | Stage row updates/deletes, validate primary-key changes, evaluate CHECK and RETURNING |
 | `src/transaction.c` | Journal ownership, rollback and savepoints |
 | `src/live.c` | Directory lock, DSA WAL lifecycle, commit, import, compaction and checkpoint |
 | `src/cli.c` | Script splitting and TSV display; no engine semantics |
@@ -71,6 +73,24 @@ There is deliberately no artificial manager class hierarchy. Interfaces are
 introduced where ownership or behavior changes. Splitting `db.c` into catalog,
 storage, and execution modules is appropriate when live tables move to persistent pages;
 the public API remains opaque so those internals can evolve.
+
+## Correlated subqueries
+
+An expression subquery is its own compiled statement. Names it cannot bind
+become `OP_OUTER` slots, and the parser adds matching column operands to the
+subquery node in the enclosing statement, which evaluates them with the row
+it is processing. The subquery re-executes when those values change. An
+equality between its first table and an outer value is answered from a
+transient sorted index that lives until the enclosing statement finishes.
+
+## Writes with RETURNING and CHECK
+
+A write stages its rows first. CHECK programs, compiled from the table's
+stored sources when the statement is prepared, run on every proposed row;
+RETURNING projections run on every written row and their cells are copied
+into rows the statement owns. Only then is the change published, so a
+failure in either leaves the table and journal unchanged. The statement
+then behaves like a query whose rows are those copies.
 
 ## Ownership and errors
 

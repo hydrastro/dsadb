@@ -17,7 +17,8 @@
 
 #define DB_NONE ((size_t)-1)
 #define DB_MAX_COLUMNS 64
-#define DB_UNKNOWN 9
+#define DB_MAX_CHECKS 64
+#define DB_UNKNOWN 31
 #define DB_LAST_DAY 3652058L
 #define DB_PRECISION 38
 #define DB_NUMBER_BUFFER 42
@@ -44,7 +45,11 @@ typedef struct db_value {
         db_number_t num;
         struct db_derived *query;
         db_temporal_t temporal;
+        double real;                      /* DOUBLE: always finite. */
         struct { unsigned char precision, scale, smallint; } cast;
+        struct db_window_def *window_def; /* Parsed OVER clause. */
+        struct db_window *window;         /* Bound window call (OP_WINDOW). */
+        struct db_program *program;       /* Phase-one input (OP_SLOT). */
     } u;
 } db_value_t;
 
@@ -61,6 +66,13 @@ typedef struct db_column {
     int primary;
 } db_column_t;
 
+/* A CHECK constraint keeps its SQL source. Statements that write the
+ * table parse and compile it against their own row layout. */
+typedef struct db_check {
+    char *name;
+    char *text;
+} db_check_t;
+
 typedef struct db_row_slot {
     db_value_t *row;
     unsigned long id;
@@ -68,7 +80,7 @@ typedef struct db_row_slot {
 #define DB_ROW_ID_MAX 4294967295UL
 
 typedef enum db_info_kind {
-    INFO_NONE, INFO_TABLES, INFO_COLUMNS, INFO_CONSTRAINTS, INFO_KEYS
+    INFO_NONE, INFO_TABLES, INFO_COLUMNS, INFO_CONSTRAINTS, INFO_KEYS, INFO_CHECKS
 } db_info_kind_t;
 
 typedef struct db_table {
@@ -83,6 +95,7 @@ typedef struct db_table {
     int detached;
     size_t primary;
     ds_rh_map_t index;             /* Eight-byte signed key -> size_t row position. */
+    ds_vec_t checks;               /* db_check_t, in declaration order. */
 } db_table_t;
 
 /* One allocation holds the counted TEXT payloads of a retained tuple. */
@@ -98,6 +111,13 @@ typedef struct db_chunk {
 
 typedef enum db_op {
     OP_LITERAL, OP_COLUMN, OP_SET_FIELD, OP_PARAM, OP_AGG, OP_GROUP, OP_STAR, OP_DEFAULT, OP_CLOCK, OP_ROW_ID,
+    /* Window leaves read a buffered tuple: a computed window result, a
+     * phase-one input or a finished output cell named by a QUALIFY alias.
+     * In the syntax tree OP_WINDOW owns its arguments. */
+    OP_WINDOW, OP_SLOT, OP_OUTPUT,
+    /* A correlated subquery reads an enclosing row's value through OP_OUTER;
+     * the enclosing statement evaluates it as an operand of OP_SUBQUERY. */
+    OP_OUTER,
     OP_NEG, OP_POS, OP_NOT, OP_IS_NULL, OP_IS_NOT_NULL,
     OP_IS_TRUE, OP_IS_FALSE, OP_IS_UNKNOWN, OP_IS_NOT_TRUE, OP_IS_NOT_FALSE, OP_IS_NOT_UNKNOWN,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_REM,
@@ -109,6 +129,9 @@ typedef enum db_op {
     OP_LEFT, OP_RIGHT, OP_STARTS_WITH, OP_ENDS_WITH, OP_BITS,
     OP_GCD, OP_LCM, OP_POWER, OP_FACTORIAL, OP_CONCAT, OP_PIPE, OP_CONCAT_WS, OP_UPPER, OP_LOWER, OP_REPEAT, OP_REVERSE, OP_REPLACE, OP_SPLIT_PART, OP_HEX, OP_UNHEX, OP_LPAD, OP_RPAD, OP_OVERLAY, OP_TYPEOF, OP_TRY_CAST,
     OP_BITAND, OP_BITOR, OP_BITXOR, OP_BITNOT, OP_BIT_COUNT,
+    /* DOUBLE PRECISION functions, contiguous from OP_SQRT to OP_PI. */
+    OP_SQRT, OP_CBRT, OP_EXP, OP_LN, OP_LOG10, OP_LOG, OP_SIN, OP_COS, OP_TAN, OP_COT,
+    OP_ASIN, OP_ACOS, OP_ATAN, OP_ATAN2, OP_DEGREES, OP_RADIANS, OP_PI,
     OP_YEAR, OP_MONTH, OP_DAY, OP_QUARTER, OP_DOY, OP_ISODOW, OP_WEEK, OP_ISOYEAR,
     OP_HOUR, OP_MINUTE, OP_SECOND, OP_MICROSECOND,
     OP_MAKE_DATE, OP_MAKE_TIME, OP_MAKE_TIMESTAMP, OP_DATE_TRUNC, OP_TIMESTAMPADD, OP_TIMESTAMPDIFF, OP_LAST_DAY, OP_DAYS_IN_MONTH, OP_LEAP_YEAR, OP_SUBQUERY
@@ -120,7 +143,10 @@ typedef enum db_time_unit {
 } db_time_unit_t;
 
 typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_EVERY, AGG_BOOL_OR, AGG_AVG,
-    AGG_BIT_AND, AGG_BIT_OR, AGG_BIT_XOR, AGG_COUNT_IF } db_aggregate_kind_t;
+    AGG_BIT_AND, AGG_BIT_OR, AGG_BIT_XOR, AGG_COUNT_IF,
+    AGG_VAR_POP, AGG_VAR_SAMP, AGG_STDDEV_POP, AGG_STDDEV_SAMP } db_aggregate_kind_t;
+/* AVG and the statistical aggregates keep a db_average_t beside their slot. */
+#define DB_AVERAGE_STATE(kind) ((kind) == AGG_AVG || (kind) >= AGG_VAR_POP)
 typedef enum db_join_kind { JOIN_NONE, JOIN_INNER, JOIN_LEFT, JOIN_CROSS, JOIN_RIGHT, JOIN_FULL, JOIN_SEMI, JOIN_ANTI } db_join_kind_t;
 
 typedef struct db_expr {
@@ -135,7 +161,75 @@ typedef struct db_expr {
     int distinct;
     size_t index;
     size_t offset;
+    size_t window_slot;            /* One-based phase-one slot of a window operand. */
 } db_expr_t;
+
+/* Window functions. A query with OVER buffers one tuple per input row:
+ * the ordinary result cells, then phase-one inputs (arguments, partition
+ * and ordering keys), then one result slot per distinct window call. */
+typedef enum db_window_fn {
+    WIN_AGGREGATE, WIN_ROW_NUMBER, WIN_RANK, WIN_DENSE_RANK, WIN_PERCENT_RANK,
+    WIN_CUME_DIST, WIN_NTILE, WIN_LAG, WIN_LEAD, WIN_FIRST_VALUE, WIN_LAST_VALUE,
+    WIN_NTH_VALUE
+} db_window_fn_t;
+typedef enum db_frame_mode { FRAME_DEFAULT, FRAME_ROWS, FRAME_RANGE, FRAME_GROUPS } db_frame_mode_t;
+typedef enum db_frame_bound {
+    BOUND_UNBOUNDED_PRECEDING, BOUND_PRECEDING, BOUND_CURRENT_ROW,
+    BOUND_FOLLOWING, BOUND_UNBOUNDED_FOLLOWING
+} db_frame_bound_t;
+typedef enum db_frame_exclude {
+    EXCLUDE_NO_OTHERS, EXCLUDE_CURRENT_ROW, EXCLUDE_GROUP, EXCLUDE_TIES
+} db_frame_exclude_t;
+
+typedef struct db_window_key {
+    db_expr_t *expr;
+    int descending, nulls_first;
+    struct db_window_key *next;
+} db_window_key_t;
+
+/* A parsed OVER clause or WINDOW clause entry. A reference copies or
+ * refines a named definition when the statement is compiled. */
+typedef struct db_window_def {
+    char *name;                    /* WINDOW clause name. */
+    char *base;                    /* Named window referenced by this one. */
+    int reference;                 /* OVER name, without parentheses. */
+    db_window_key_t *partition, *order;
+    db_frame_mode_t mode;
+    db_frame_bound_t start, end;
+    db_expr_t *start_offset, *end_offset;
+    db_frame_exclude_t exclude;
+    size_t offset;
+    struct db_window_def *next;    /* WINDOW clause order. */
+} db_window_def_t;
+
+/* Partition and ordering keys shared by calls with the same sort. */
+typedef struct db_window_sort {
+    size_t keys, partitions;
+    size_t *slots;
+    unsigned char *descending, *nulls_first;
+} db_window_sort_t;
+
+typedef struct db_window {
+    db_window_fn_t fn;
+    db_aggregate_kind_t aggregate;
+    struct db_program *args[3];    /* Phase-one programs, for typing. */
+    struct db_program *filter;
+    size_t arg_slot[3], arg_count;
+    size_t filter_slot;            /* DB_NONE without FILTER. */
+    int ignore_nulls;
+    size_t sort;                   /* Index in window_sorts. */
+    db_frame_mode_t mode;
+    db_frame_bound_t start, end;
+    db_frame_exclude_t exclude;
+    struct db_program *start_offset, *end_offset;
+    size_t slot;                   /* Result slot. */
+    size_t offset;
+} db_window_t;
+
+typedef struct db_window_input {
+    struct db_program *program;
+    size_t slot;
+} db_window_input_t;
 
 typedef struct db_instruction {
     db_op_t op;
@@ -177,6 +271,8 @@ typedef struct db_average {
     unsigned char digits[2 * DB_PRECISION + 10];
     int length, negative, scale;
     unsigned long count;
+    int approximate;               /* DOUBLE input: sum in real. */
+    double real, mean, m2;         /* Welford state for VAR and STDDEV. */
 } db_average_t;
 
 typedef struct db_aggregate {
@@ -195,6 +291,7 @@ typedef struct db_order {
     size_t slot;
     int descending;
     int nulls_first;
+    int window;                    /* The program runs after window evaluation. */
 } db_order_t;
 
 typedef struct db_using_column {
@@ -229,6 +326,8 @@ typedef struct db_derived {
     db_op_t comparison;
     size_t nulls;
     int exists;
+    int recursive, union_all;      /* WITH RECURSIVE: iterate the union arms. */
+    size_t correlated;             /* Outer values after the compared operand. */
     struct db_derived *next, *outer;
     int ready;
     db_stmt_t *query;
@@ -281,6 +380,7 @@ typedef struct db_projection {
     char *name;
     int values_type;
     int named;                     /* Explicit or inherited column name. */
+    int window;                    /* The program reads the window tuple. */
     db_program_t *program;
 } db_projection_t;
 
@@ -288,6 +388,30 @@ typedef struct db_parameter {
     int bound;
     db_value_t value;
 } db_parameter_t;
+
+/* An outer reference of a correlated subquery: the enclosing statement
+ * binds its value before each evaluation. The type is learned when the
+ * enclosing statement types the subquery's operands. */
+typedef struct db_outer_ref {
+    char *name;
+    char *qualifier;
+    size_t offset;
+    int type;
+    db_value_t value;              /* Owned copy of the current outer value. */
+} db_outer_ref_t;
+
+typedef struct db_check_def {
+    char *name;                    /* NULL until CREATE TABLE names it. */
+    char *text;                    /* Arena copy of the expression source. */
+    const char *column;            /* Column constraint owner, for naming. */
+    db_expr_t *expr;
+    size_t offset;
+} db_check_def_t;
+
+typedef struct db_check_program {
+    const char *name;
+    db_program_t *program;
+} db_check_program_t;
 
 typedef struct db_upsert_set {
     char *target;
@@ -495,11 +619,42 @@ struct db_stmt {
     db_expr_t *upsert_where;
     db_program_t *upsert_predicate;
     int binding_upsert;
+    int binding_row;               /* RETURNING and CHECK read the written row. */
+    ds_vec_t check_defs;           /* CREATE TABLE: db_check_def_t */
+    ds_vec_t checks;               /* Writes: db_check_program_t of the target */
+    /* RETURNING evaluates the projections over each written row before the
+     * change is published, and serves the owned copies as the result. */
+    int returning;
+    ds_vec_t returned;             /* db_value_t *, result_width cells each */
+    int correlated_scope;          /* Expression subquery: may read outer rows. */
+    ds_vec_t outer_refs;           /* db_outer_ref_t, slots of OP_OUTER */
+    /* Correlated equality on a left-table column: slots with a non-NULL
+     * key, stably sorted by key, built once per enclosing execution. */
+    db_expr_t *auto_value;
+    size_t auto_column, auto_count;
+    size_t *auto_slots;
+    /* Computed keys that are constant for one execution, such as
+     * `id = ? + 1` or `k = outer.id * 3`, are evaluated when it starts. */
+    db_program_t *lookup_program, *auto_program;
+    size_t returned_position;
     db_stmt_t *insert_source;     /* Source parameters precede conflict parameters. */
     int explain_only;
     struct db_profile *profile;
     int read_guard;
     int cancelled;
+    /* Window functions: phase one buffers tuples, phase two computes
+     * window results, QUALIFY and window-dependent output cells. */
+    db_window_def_t *window_defs;  /* WINDOW clause, in SQL order. */
+    db_expr_t *qualify;
+    db_program_t *qualify_predicate;
+    int windowed, window_phase;
+    ds_vec_t window_inputs;        /* db_window_input_t */
+    ds_vec_t windows;              /* db_window_t * */
+    ds_vec_t window_sorts;         /* db_window_sort_t * */
+    size_t window_slots;           /* Relative inputs and results. */
+    size_t window_base, window_width;
+    ds_vec_t window_rows;          /* window_width cells per buffered row */
+    db_text_block_t *window_text;
     db_value_t *stack;
     db_vector_t *vectors;
     db_batch_t batch;
@@ -507,6 +662,15 @@ struct db_stmt {
 
 db_status_t db_average_add(db_t *db, db_average_t *avg, const db_value_t *value, int distinct);
 void db_average_result(const db_average_t *avg, db_value_t *out);
+/* DOUBLE PRECISION (numeric.c). */
+double db_to_double(const db_value_t *value);
+size_t db_format_double(double value, char *out);
+db_status_t db_double_value(db_t *db, double value, size_t offset, db_value_t *out);
+db_status_t db_parse_double(db_t *db, const char *text, size_t size, size_t offset, db_value_t *out);
+db_status_t db_variance_add(db_t *db, db_average_t *avg, const db_value_t *value);
+void db_aggregate_result(db_aggregate_kind_t kind, const db_average_t *avg, db_value_t *out);
+db_status_t db_math_function(db_t *db, const db_instruction_t *ins, const db_value_t *args,
+                             db_value_t *out);
 db_status_t db_round_number(db_t *db, db_op_t op, const db_value_t *value,
                             long places, size_t offset, db_value_t *out);
 db_time_unit_t db_time_unit(const char *text, size_t length);
@@ -566,6 +730,12 @@ db_status_t db_fetch_select(db_stmt_t *stmt);
 void db_drop_join_hashes(db_stmt_t *stmt);
 db_status_t db_check_assignments(db_stmt_t *stmt);
 db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending);
+db_status_t db_check_row(db_stmt_t *s, const db_value_t *row);
+db_status_t db_return_row(db_stmt_t *s, const db_value_t *row);
+void db_clear_returned(db_stmt_t *s);
+db_status_t db_set_checks(db_t *db, db_table_t *table, const db_check_t *checks, size_t count);
+void db_destroy_checks(db_t *db, ds_vec_t *checks);
+int db_check_mentions(db_stmt_t *s, const db_table_t *table, const char *column);
 db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change);
 db_status_t db_apply_edits(db_t *db, db_change_t *change, int reverse);
 void db_release_change(db_t *db, db_change_t *change, int keep_after);
@@ -591,18 +761,42 @@ char *db_arena_copy(db_stmt_t *stmt, const char *text, size_t size);
 int db_progress_stop(db_t *db);
 #define DB_INTERRUPTED(db) ((db)->progress && --(db)->progress_remaining == 0 && db_progress_stop(db))
 db_status_t db_prepare_profile(db_stmt_t *s);
+/* Window functions (window.c). */
+int db_window_function(const char *name, db_window_fn_t *fn, size_t *lo, size_t *hi);
+int db_has_window(const db_expr_t *expr);
+db_status_t db_bind_window(db_stmt_t *s, db_expr_t *expr);
+db_status_t db_program_new(db_stmt_t *s, db_expr_t *expr, db_program_t **out,
+                           int allow_aggregates, size_t depth);
+int db_same_program(db_program_t *a, db_program_t *b);
+db_status_t db_window_program(db_stmt_t *s, db_expr_t *expr, db_program_t **out, int condition);
+db_status_t db_window_finish_binding(db_stmt_t *s);
+db_status_t db_window_type(db_stmt_t *s, const db_instruction_t *ins, int *out);
+db_status_t db_aggregate_type(db_t *db, db_aggregate_kind_t kind, int argument,
+                              size_t offset, int *out);
+db_status_t db_window_add(db_stmt_t *s, const db_value_t *row);
+db_status_t db_window_finish(db_stmt_t *s);
+void db_window_close(db_stmt_t *s);
+db_status_t db_emit_window_row(db_stmt_t *s, db_value_t *values);
+size_t db_window_sort_count(const db_stmt_t *s);
 db_status_t db_set_types(db_stmt_t *s, db_set_t *node);
 db_status_t db_set_next(db_stmt_t *s, const db_value_t **row);
 void db_set_close(db_stmt_t *s, db_set_t *node);
 db_status_t db_tuple_map(db_stmt_t *s, ds_swiss_map_t *map, size_t *width, size_t payload);
 db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock);
 db_status_t db_vector_cell(db_t *db, const db_vector_t *v, size_t i, db_value_t *out);
+void db_correlate_types(db_derived_t *d, const db_value_t *types);
+void db_drop_auto_index(db_stmt_t *s);
+void db_clear_sources(db_stmt_t *stmt);
 db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argument,
                         size_t offset, db_value_t *out);
 db_status_t db_derived_schema(db_derived_t *d, char *alias, char **names, size_t count);
+db_status_t db_query_schema(db_stmt_t *s, char *alias, char **names, size_t count,
+                            db_table_t **out);
 void db_add_page_stats(db_page_scan_stats_t *to, const db_page_scan_stats_t *from);
 db_status_t db_statement_new(db_t *db, db_stmt_t **out);
 db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size);
+db_status_t db_parse_expression(db_stmt_t *stmt, const char *text, db_expr_t **out);
+int db_text_mentions(db_stmt_t *stmt, const char *text, const char *name);
 db_status_t db_compile(db_stmt_t *stmt);
 db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound);
 db_status_t db_eval(db_stmt_t *stmt, const db_program_t *program,
@@ -651,7 +845,8 @@ db_status_t db_truncate_table(db_t *db, db_change_t *change);
 void db_finish_truncate(db_t *db, db_change_t *change, int commit);
 void db_undo_schema(db_t *db, db_change_t *change);
 db_status_t db_create_table(db_t *db, const char *name, const db_column_t *columns,
-                            size_t width, db_table_t **out);
+                            size_t width, const db_check_t *checks, size_t check_count,
+                            db_table_t **out);
 db_value_t db_row_id_value(unsigned long id);
 db_row_slot_t *db_slot(db_table_t *table, size_t position);
 void db_row_destroy(db_t *db, db_value_t *row, size_t width);
