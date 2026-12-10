@@ -345,9 +345,11 @@ static db_status_t bind_targets(db_stmt_t *stmt)
     }
     if (stmt->default_values) {
         columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
-        for (j = 0; j < width; j++)
+        for (j = 0; j < width; j++) {
+            if (columns[j].primary && !columns[j].has_default) { stmt->auto_key = 1; continue; }
             if (columns[j].not_null && !columns[j].has_default)
                 return db_fail(stmt->db, DB_CONSTRAINT, 0, "required INSERT column omitted");
+        }
         return DB_OK;
     }
     if (stmt->kind == ST_INSERT && stmt->insert_width != (count ? count : width))
@@ -367,9 +369,14 @@ static db_status_t bind_targets(db_stmt_t *stmt)
         assigned[j] = 1;
     }
     if (stmt->kind != ST_INSERT) return DB_OK;
-    for (j = 0; j < width; j++)
+    for (j = 0; j < width; j++) {
+        if (!assigned[j] && columns[j].primary && !columns[j].has_default) {
+            stmt->auto_key = 1;
+            continue;
+        }
         if (!assigned[j] && columns[j].not_null && !columns[j].has_default)
             return db_fail(stmt->db, DB_CONSTRAINT, 0, "required INSERT column omitted");
+    }
     return DB_OK;
 }
 

@@ -96,6 +96,10 @@ typedef struct db_table {
     size_t primary;
     ds_rh_map_t index;             /* Eight-byte signed key -> size_t row position. */
     ds_vec_t checks;               /* db_check_t, in declaration order. */
+    /* Largest primary key ever stored, for keys an INSERT omits. It only
+     * grows, and it is rebuilt from the stored keys when a database opens. */
+    db_key_t key_high;
+    int has_key_high;
 } db_table_t;
 
 /* One allocation holds the counted TEXT payloads of a retained tuple. */
@@ -626,6 +630,7 @@ struct db_stmt {
      * change is published, and serves the owned copies as the result. */
     int returning;
     ds_vec_t returned;             /* db_value_t *, result_width cells each */
+    int auto_key;                  /* INSERT omits the INTEGER primary key. */
     int correlated_scope;          /* Expression subquery: may read outer rows. */
     ds_vec_t outer_refs;           /* db_outer_ref_t, slots of OP_OUTER */
     /* Correlated equality on a left-table column: slots with a non-NULL
@@ -704,6 +709,8 @@ unsigned long db_numeric_hash(const db_value_t *value);
 db_status_t db_numeric_op(db_t *db, db_op_t op, const db_value_t *a,
                           const db_value_t *b, size_t offset, db_value_t *out);
 int db_primary_key(const db_value_t *v, db_key_t *out);
+void db_note_key(db_table_t *t, const db_key_t *key);
+db_status_t db_next_key(db_t *db, db_table_t *t, db_key_t *next, db_value_t *out);
 void db_decode_bigint(const db_key_t *key, db_value_t *out);
 void db_key_config(db_t *db, ds_rh_map_config_t *config);
 void db_plan_select_window(db_stmt_t *s);

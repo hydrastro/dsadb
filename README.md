@@ -1,4 +1,4 @@
-# DSA DB 0.47.0
+# DSA DB 0.48.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -13,6 +13,24 @@ for parallel reads. For remote hosts, see the [network benchmark guide](bench/ne
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Generated primary keys and ANY_VALUE
+
+```sql
+CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+INSERT INTO notes(body) VALUES ('first'), ('second') RETURNING id;   -- 1, 2
+INSERT INTO notes DEFAULT VALUES;                                    -- body is NOT NULL: error
+SELECT category, ANY_VALUE(title) FROM posts GROUP BY category;
+```
+
+An INSERT that omits an INTEGER or BIGINT primary key without a DEFAULT
+(including `DEFAULT VALUES` and `INSERT ... SELECT`) numbers the new rows
+after the largest key the table has ever stored, starting at 1. Like a
+sequence, the mark only grows: deleting the largest row or rolling back
+does not hand its key out again in the same session, and a reopened
+database continues after the largest stored key. Running out of INTEGER
+or BIGINT range raises `DB_RANGE`. `ANY_VALUE(x)` (SQL:2023) returns one of
+the group's non-NULL values; this engine returns the smallest.
 
 ### Correlated subqueries
 

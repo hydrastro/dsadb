@@ -1097,7 +1097,8 @@ static db_expr_t *prefix(parser_t *p)
             else if (!strcmp(expr->name,"count_if")) expr->aggregate = AGG_COUNT_IF;
             else if (!strcmp(expr->name, "avg")) expr->aggregate = AGG_AVG;
             else if (strcmp(expr->name, "sum") == 0) expr->aggregate = AGG_SUM;
-            else if (strcmp(expr->name, "min") == 0) expr->aggregate = AGG_MIN;
+            else if (strcmp(expr->name, "min") == 0 || !strcmp(expr->name, "any_value"))
+                expr->aggregate = AGG_MIN;
             else if (strcmp(expr->name, "max") == 0) expr->aggregate = AGG_MAX;
             else if (!strcmp(expr->name, "every") || !strcmp(expr->name, "bool_and"))
                 expr->aggregate = AGG_EVERY;

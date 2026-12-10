@@ -120,7 +120,10 @@ static ds_status_t change_key(db_table_t *t, const db_value_t *row, size_t pos, 
     db_key_t key;
     if (row == NULL) return DS_OK;
     db_primary_key(&row[t->primary],&key);
-    if (add) return ds_rh_map_insert(&t->index, &key, &pos);
+    if (add) {
+        db_note_key(t, &key);
+        return ds_rh_map_insert(&t->index, &key, &pos);
+    }
     return ds_rh_map_remove(&t->index, &key, NULL);
 }
 
@@ -338,6 +341,7 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
             ds_vec_pop(&t->rows, NULL);
             return db_alloc_error(s->db);
         }
+        db_note_key(t, &key);
         t->last_id = slot.id;
         *incoming = NULL; /* The table now owns this pending row. */
         return DB_OK;

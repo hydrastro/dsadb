@@ -433,7 +433,10 @@ static void test_insert_targets(void)
     scalar(db, "SELECT \"B\" FROM t WHERE id=5", DB_BOOLEAN, 0);
     expect_error(db, "INSERT INTO t(id,ID) VALUES (1,2)", DB_CONSTRAINT);
     expect_error(db, "INSERT INTO t(id,b) VALUES (1,2)", DB_NOT_FOUND);
-    expect_error(db, "INSERT INTO t(label) VALUES ('missing key')", DB_CONSTRAINT);
+    /* An omitted INTEGER primary key continues after the largest key. */
+    CHECK(execute(db, "INSERT INTO t(label) VALUES ('generated key')") == 1);
+    scalar(db, "SELECT id FROM t WHERE label = 'generated key'", DB_INTEGER, 6);
+    CHECK(execute(db, "DELETE FROM t WHERE id = 6") == 1);
     expect_error(db, "INSERT INTO t(id) VALUES (3,4)", DB_TYPE);
     expect_error(db, "INSERT INTO t(id) VALUES (3),(4)", DB_CONSTRAINT);
     expect_error(db, "INSERT INTO t(id) VALUES (3),('x')", DB_TYPE);
@@ -1838,7 +1841,9 @@ static void test_sql_extensions(void)
     expect_error(db, "SELECT EVERY(id) FROM a", DB_TYPE);
     expect_error(db, "INSERT INTO a VALUES (9,TRUE),(NULL,TRUE) ON CONFLICT DO NOTHING", DB_CONSTRAINT);
     expect_error(db, "INSERT INTO a VALUES (9,TRUE) ON CONFLICT(b) DO NOTHING", DB_CONSTRAINT);
-    expect_error(db, "INSERT INTO a DEFAULT VALUES", DB_CONSTRAINT);
+    CHECK(execute(db, "INSERT INTO a DEFAULT VALUES") == 1);
+    scalar(db, "SELECT id FROM a WHERE b IS NULL", DB_INTEGER, 3);
+    CHECK(execute(db, "DELETE FROM a WHERE id = 3") == 1);
     expect_error(db, "INSERT INTO a SELECT id+1,b FROM a", DB_CONSTRAINT);
     expect_error(db, "INSERT INTO a SELECT b,id FROM a WHERE FALSE", DB_TYPE);
     CHECK(row_count(db,"SELECT * FROM a")==2);
@@ -3714,8 +3719,96 @@ static void test_correlated_subqueries(void)
     printf("correlated subquery allocation failures checked: %lu\n", (unsigned long)failures);
 }
 
+/* An omitted INTEGER or BIGINT primary key continues after the largest key
+ * the table has stored; the mark survives deletes, rollback and reopen. */
+static void test_generated_keys(void)
+{
+    char dir[] = "/tmp/dsadb-keys-XXXXXX", path[128];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t nth, before, failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE k(id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+    CHECK(execute(db, "INSERT INTO k(name) VALUES ('a'), ('b')") == 2);
+    scalar(db, "SELECT MAX(id) FROM k", DB_INTEGER, 2);
+    failures = 0;
+    for (nth = 1; nth < 200; nth++) {
+        before = fault.bytes;
+        fault.calls = 0; fault.fail_at = nth;
+        s = NULL;
+        status = db_prepare(db, "INSERT INTO k(name) SELECT name || 'x' FROM k RETURNING id", &s);
+        if (status == DB_OK) status = db_execute(s);
+        while (status == DB_OK || status == DB_ROW) status = db_next(s, &b);
+        fault.fail_at = 0;
+        CHECK(status == DB_NOMEM || status == DB_DONE);
+        db_finalize(s);
+        if (status == DB_DONE) break;
+        CHECK(before == fault.bytes);
+        scalar(db, "SELECT COUNT(*) FROM k", DB_INTEGER, 2);
+        failures++;
+    }
+    CHECK(nth < 200);
+    scalar(db, "SELECT SUM(id) FROM k", DB_INTEGER, 1 + 2 + 3 + 4);
+    CHECK(execute(db, "DELETE FROM k WHERE id >= 3") == 2);
+    execute(db, "BEGIN");
+    CHECK(execute(db, "INSERT INTO k(name) VALUES ('rolled back')") == 1);
+    scalar(db, "SELECT id FROM k WHERE name = 'rolled back'", DB_INTEGER, 5);
+    execute(db, "ROLLBACK");
+    /* Like a sequence, the mark is not rolled back. */
+    CHECK(execute(db, "INSERT INTO k(name) VALUES ('c')") == 1);
+    scalar(db, "SELECT id FROM k WHERE name = 'c'", DB_INTEGER, 6);
+    CHECK(execute(db, "UPDATE k SET id = 40 WHERE name = 'c'") == 1);
+    CHECK(execute(db, "INSERT INTO k(name) VALUES ('d') ON CONFLICT (id) DO NOTHING") == 1);
+    scalar(db, "SELECT id FROM k WHERE name = 'd'", DB_INTEGER, 41);
+    scalar(db, "SELECT CHAR_LENGTH(ANY_VALUE(name)) FROM k WHERE id < 3", DB_INTEGER, 1);
+    execute(db, "CREATE TABLE small(id INTEGER PRIMARY KEY, v INT)");
+    execute(db, "INSERT INTO small VALUES (-7, 1), (2147483647, 2)");
+    expect_error(db, "INSERT INTO small(v) VALUES (3)", DB_RANGE);
+    CHECK(execute(db, "DELETE FROM small WHERE v = 2") == 1);
+    expect_error(db, "INSERT INTO small(v) VALUES (3)", DB_RANGE);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+
+    /* The mark is rebuilt from stored keys by WAL replay and checkpoints. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE w(id BIGINT PRIMARY KEY, v INT DEFAULT 1)");
+    execute(db, "INSERT INTO w VALUES (5000000000, 1)");
+    CHECK(execute(db, "INSERT INTO w DEFAULT VALUES") == 1);
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    CHECK(execute(db, "INSERT INTO w DEFAULT VALUES") == 1);
+    s = prepare(db, "SELECT CAST(MAX(id) AS TEXT) FROM w");
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    check_text(&b->columns[0], 0, "5000000002");
+    db_finalize(s);
+    execute(db, "CHECKPOINT");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    CHECK(row_count(db, "INSERT INTO w(v) VALUES (9) RETURNING id") == 1);
+    scalar(db, "SELECT COUNT(*) FROM w WHERE id > 5000000000", DB_INTEGER, 3);
+    close_db(db);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("generated key allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
 int main(void)
 {
+    test_generated_keys();
     test_correlated_subqueries();
     test_returning_and_checks();
     test_double_precision();

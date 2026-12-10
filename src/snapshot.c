@@ -536,6 +536,7 @@ static db_status_t append_stored_row(db_t *db, db_table_t *table, db_value_t *ro
             return db_fail(db, DB_CORRUPT, 0, "invalid or duplicate stored primary key");
         if (ds_rh_map_insert(&table->index, &key, &pos) != DS_OK)
             return db_alloc_error(db);
+        db_note_key(table, &key);
     }
     return DB_OK;
 }

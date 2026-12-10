@@ -795,8 +795,10 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
     size_t source_row, default_count;
     size_t defaults[DB_MAX_COLUMNS];
     unsigned char supplied[DB_MAX_COLUMNS];
-    db_key_t key;
+    db_key_t key, next_key;
     db = stmt->db;
+    if (table->has_key_high) next_key = table->key_high;
+    else memset(&next_key, 0, sizeof(next_key));
     width = ds_vec_size(&table->columns);
     count = stmt->default_values ? 1 : ds_vec_size(&stmt->write_exprs) / stmt->insert_width;
     batch = NULL;
@@ -871,6 +873,11 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             }
         }
         if (batch) source_row++;
+        if (stmt->auto_key) {
+            status = db_next_key(db, table, &next_key, &value);
+            if (status != DB_OK) goto done;
+            row[table->primary] = value;
+        }
         /* CHECK sees the proposed row before conflict handling. */
         if (ds_vec_size(&stmt->checks)) {
             status = db_check_row(stmt, row);
@@ -930,6 +937,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             if (ds_status != DS_OK) {
                 status = db_fail(db, DB_ERROR, 0, "reserved index insertion failed"); goto done;
             }
+            db_note_key(table, &key);
             published++;
         }
     }

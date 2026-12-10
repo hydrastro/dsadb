@@ -1,3 +1,12 @@
+# 0.48.0 — generated primary keys and ANY_VALUE
+
+- Generate an omitted INTEGER or BIGINT primary key from a per-table high
+  mark, noted wherever a key enters the primary index and rebuilt when
+  snapshots or the WAL load. Report exhausted key space as DB_RANGE.
+- Add the SQL:2023 ANY_VALUE aggregate.
+- Cover rollback, upserts, BIGINT keys beyond 32 bits, WAL replay,
+  checkpoints and allocation failures.
+
 # 0.47.0 — correlated subqueries
 
 - Let scalar, EXISTS, IN, ANY and ALL subqueries read columns of enclosing

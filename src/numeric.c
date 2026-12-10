@@ -834,3 +834,63 @@ db_status_t db_math_function(db_t *db, const db_instruction_t *ins, const db_val
     }
     return db_double_value(db, r, ins->offset, out);
 }
+
+/* Keys are eight-byte little-endian two's complement integers. */
+static int key_compare(const db_key_t *a, const db_key_t *b)
+{
+    int i, x, y;
+    for (i = 7; i >= 0; i--) {
+        x = a->bytes[i]; y = b->bytes[i];
+        if (i == 7) { x ^= 128; y ^= 128; }
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return 0;
+}
+
+void db_note_key(db_table_t *t, const db_key_t *key)
+{
+    if (!t->has_key_high || key_compare(key, &t->key_high) > 0) {
+        t->key_high = *key;
+        t->has_key_high = 1;
+    }
+}
+
+/* Advance *next past the largest key, to at least 1, and return it as a
+ * value of the primary key column's type. */
+db_status_t db_next_key(db_t *db, db_table_t *t, db_key_t *next, db_value_t *out)
+{
+    unsigned char digits[8];
+    char text[24], reversed[24];
+    size_t i, n;
+    unsigned remainder;
+    db_column_t *column;
+    if (next->bytes[7] & 128) memset(next, 0, sizeof(*next));
+    for (i = 0; i < 8; i++) if (++next->bytes[i]) break;
+    if (next->bytes[7] & 128) return db_fail(db, DB_RANGE, 0, "primary key space exhausted");
+    column = (db_column_t *)ds_vec_at(&t->columns, t->primary);
+    db_value_clear(out);
+    if (column->type == DB_INTEGER) {
+        if (next->bytes[7] || next->bytes[6] || next->bytes[5] || next->bytes[4] || next->bytes[3] & 128)
+            return db_fail(db, DB_RANGE, 0, "primary key space exhausted");
+        out->type = DB_INTEGER;
+        out->u.basic.integer = (long)next->bytes[0] | ((long)next->bytes[1] << 8) |
+                               ((long)next->bytes[2] << 16) | ((long)next->bytes[3] << 24);
+        return DB_OK;
+    }
+    /* Positive 63-bit value to decimal by repeated division of the bytes. */
+    memcpy(digits, next->bytes, 8);
+    n = 0;
+    do {
+        remainder = 0;
+        for (i = 8; i-- > 0;) {
+            unsigned current;
+            current = (remainder << 8) | digits[i];
+            digits[i] = (unsigned char)(current / 10);
+            remainder = current % 10;
+        }
+        reversed[n++] = (char)('0' + remainder);
+        for (i = 0; i < 8 && !digits[i]; i++) {}
+    } while (i < 8);
+    for (i = 0; i < n; i++) text[i] = reversed[n - 1 - i];
+    return db_parse_number(db, text, n, 0, DB_BIGINT, 0, out);
+}
