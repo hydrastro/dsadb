@@ -1,5 +1,16 @@
 # Benchmarking DSADB
 
+## Indexed subqueries
+
+Run `nix run .#benchmark-subqueries` from the repository root. The command
+builds a temporary snapshot, checks results and writes a new
+directory under `bench/results` containing an HTML chart and JSONL
+profiles. Use `-- --help` for the row count, key count, repeats, memory budget,
+output directory and optional previous DSADB binary. Each case warms up once.
+The runner rotates case order and measures engine fetch time in fresh CLI
+processes. The operating system page cache can remain warm across runs.
+
+
 For process scaling, TCP contention, and Docker/Podman or two-host runs, see [parallel benchmarks](network/README.md).
 
 `make bench` measures CPU time for a prepared primary-key lookup versus a

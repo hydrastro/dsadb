@@ -458,6 +458,8 @@ struct db_stmt {
     int range_active, count_blocks;
     size_t covered_count;          /* Matched live rows represented by whole page ranges. */
     db_expr_t **probe_list;
+    db_expr_t *probe_query;        /* Positive key membership or scalar equality. */
+    int query_probed;
     size_t probe_keys;
     int probe_row_id, probe_exact;
     size_t *probe_slots, probe_count;

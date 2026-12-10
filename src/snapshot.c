@@ -870,13 +870,15 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
     db_status_t status;
     unsigned long physical;
     size_t width;
+    int use_slots;
+    use_slots = s->probe_list || s->range_active;
     disk = s->table->disk;
     scan = s->disk_scan;
     if (!scan) {
         scan = (db_disk_scan_t *)db_calloc(s->db, 1, sizeof(*scan));
         if (!scan) return db_alloc_error(s->db);
-        if (s->id_order < 0) scan->range = s->probe_list ? s->probe_count : s->scan_end;
-        else scan->range = s->probe_list ? 0 : s->scan_first;
+        if (s->id_order < 0) scan->range = use_slots ? s->probe_count : s->scan_end;
+        else scan->range = use_slots ? 0 : s->scan_first;
         scan->stream.db = s->db;
         scan->stream.magic = s->db->live ? "DSDL" : "DSDB";
         rc = ds_pager_init(&scan->stream.pager, s->db->read_store, 2, NULL, &s->db->context);
@@ -892,10 +894,10 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
         if (!scan->remaining) {
             size_t index;
             if (s->id_order < 0) {
-                if (scan->range <= (s->probe_list ? 0 : s->scan_first)) return DB_DONE;
+                if (scan->range <= (use_slots ? 0 : s->scan_first)) return DB_DONE;
                 index = --scan->range;
-                if (s->probe_list) index = s->probe_slots[index];
-            } else if (s->probe_list) {
+                if (use_slots) index = s->probe_slots[index];
+            } else if (use_slots) {
                 if (scan->range >= s->probe_count) return DB_DONE;
                 index = s->probe_slots[scan->range++];
             } else {

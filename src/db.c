@@ -5,7 +5,8 @@
 
 static const char *const profile_names[] = {
     "plan", "actual_rows", "batches", "fetch_us", "page_reads", "decoded_rows", "range_count_rows",
-    "join_candidates", "join_matches", "filtered_prefixes", "join_stream_scans"
+    "join_candidates", "join_matches", "filtered_prefixes", "join_stream_scans",
+    "setup_us", "total_us", "subquery_access", "subquery_candidates"
 };
 #define PROFILE_COLUMNS (sizeof(profile_names)/sizeof(profile_names[0]))
 
@@ -14,6 +15,9 @@ typedef struct db_profile {
     db_vector_t vectors[PROFILE_COLUMNS];
     db_text_t texts[PROFILE_COLUMNS];
     char numbers[PROFILE_COLUMNS][32];
+    double setup_us;
+    const char *access;
+    size_t candidates;
     unsigned char valid;
 } db_profile_t;
 
@@ -479,6 +483,11 @@ static void release_guard(db_stmt_t *stmt)
         stmt->read_guard = 0;
     }
     if (stmt->sources) clear_sources(stmt);
+    if (stmt->probe_query) {
+        db_free(stmt->db, stmt->probe_slots);
+        stmt->probe_slots = NULL;
+        stmt->range_active = stmt->probe_exact = stmt->query_probed = 0;
+    }
 }
 
 /* Internal restart keeps result capacity for a repeated prepared query.
@@ -1169,12 +1178,10 @@ static size_t query_bound(db_derived_t *d, const db_value_t *key, int upper)
     return lo - d->nulls;
 }
 
-db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argument,
-                        size_t offset, db_value_t *out)
+static db_status_t prepare_subquery(db_stmt_t *s, db_derived_t *d, size_t offset)
 {
+    size_t count;
     db_status_t status;
-    size_t count, valid, matches;
-    int all;
     if (!d->ready) {
         status = materialize_source(s, d, offset);
         if (status != DB_OK) return status;
@@ -1187,6 +1194,17 @@ db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argumen
                 d->nulls++;
         }
     }
+    return DB_OK;
+}
+
+db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argument,
+                        size_t offset, db_value_t *out)
+{
+    db_status_t status;
+    size_t count, valid, matches;
+    int all;
+    status = prepare_subquery(s, d, offset);
+    if (status != DB_OK) return status;
     count = ds_vec_size(&d->table->rows);
     if (d->kind == SOURCE_SCALAR) {
         if (count) *out = *db_slot(d->table, 0)->row;
@@ -1463,45 +1481,99 @@ static size_t resident_point_slot(db_stmt_t *s, const db_value_t *value)
     return slot ? *slot : DB_NONE;
 }
 
+/* Resident probes return row slots. Paged probes return candidate blocks
+ * whose rows must still pass the original predicate. */
+static size_t probe_slot(db_stmt_t *s, const db_value_t *v)
+{
+    db_key_t key;
+    size_t *slot, pos;
+    if (v->type == DB_NULL) return DB_NONE;
+    if (s->probe_row_id) {
+        if (!s->table->disk) return exact_row_slot(s->table, v);
+        pos = db_disk_boundary(s->table, v, 0, 0);
+        return pos < db_disk_boundary(s->table, v, 1, 0) ? pos : DB_NONE;
+    }
+    if (!db_primary_key(v, &key)) return DB_NONE;
+    if (s->table->disk) return db_disk_key_block(s->table, v);
+    slot = (size_t *)ds_rh_map_get(&s->table->index, &key);
+    return slot ? *slot : DB_NONE;
+}
+
+static void unique_slots(db_stmt_t *s)
+{
+    size_t i, unique;
+    if (s->probe_count < 2) return;
+    qsort(s->probe_slots, s->probe_count, sizeof(size_t), compare_slots);
+    unique = 1;
+    for (i = 1; i < s->probe_count; i++)
+        if (s->probe_slots[i] != s->probe_slots[unique-1])
+            s->probe_slots[unique++] = s->probe_slots[i];
+    s->probe_count = unique;
+}
+
 static void probe_membership(db_stmt_t *s)
 {
-    db_expr_t *arg;
     db_value_t v;
-    db_key_t key;
-    size_t *slot,i,unique;
-    s->probe_count=0;
-    for (i=0;i<s->probe_keys;i++) {
-        arg=s->probe_list[i];
-        v=bound_value(s,arg);
-        if (s->probe_row_id) {
-            size_t pos;
-            if (s->table->disk) {
-                pos = db_disk_boundary(s->table, &v, 0, 0);
-                if (pos >= db_disk_boundary(s->table, &v, 1, 0)) continue;
-            } else {
-                pos = exact_row_slot(s->table, &v);
-                if (pos == DB_NONE) continue;
-            }
-            s->probe_slots[s->probe_count++] = pos;
-            continue;
-        }
-        if (!db_primary_key(&v,&key)) continue;
-        if (s->table->disk) {
-            size_t block;
-            block = db_disk_key_block(s->table, &v);
-            if (block != DB_NONE) s->probe_slots[s->probe_count++] = block;
-            continue;
-        }
-        slot=(size_t *)ds_rh_map_get(&s->table->index,&key);
-        if (slot) s->probe_slots[s->probe_count++]=*slot;
+    size_t i, slot;
+    s->probe_count = 0;
+    for (i = 0; i < s->probe_keys; i++) {
+        v = bound_value(s, s->probe_list[i]);
+        slot = probe_slot(s, &v);
+        if (slot != DB_NONE) s->probe_slots[s->probe_count++] = slot;
     }
-    if (s->probe_count<2) return;
-    qsort(s->probe_slots,s->probe_count,sizeof(size_t),compare_slots);
-    unique=1;
-    for (i=1;i<s->probe_count;i++)
-        if (s->probe_slots[i]!=s->probe_slots[unique-1])
-            s->probe_slots[unique++]=s->probe_slots[i];
-    s->probe_count=unique;
+    unique_slots(s);
+}
+
+/* Delay until first fetch so LIMIT 0 and empty inputs never evaluate the
+ * subquery. A scan remains valid if a candidate array would be too large. */
+static db_status_t probe_query(db_stmt_t *s)
+{
+    db_derived_t *d;
+    db_status_t status;
+    db_value_t *v, *previous;
+    size_t rows, count, i, slot, distinct;
+    s->query_probed = 1;
+    rows = s->table->disk ? db_disk_count(s->table) :
+           ds_vec_size(&s->table->rows) - s->table->holes;
+    if (!rows) return DB_OK;
+    if (s->profile) s->profile->access = "scan";
+    d = s->probe_query->value.u.query;
+    status = prepare_subquery(s, d, s->probe_query->offset);
+    if (status != DB_OK) return status;
+    count = ds_vec_size(&d->table->rows);
+    distinct = 0;
+    previous = NULL;
+    for (i = 0; i < count; i++) {
+        if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+        v = db_slot(d->table, i)->row;
+        if (v->type == DB_NULL || (previous && !db_compare_values(previous, v))) continue;
+        previous = v;
+        if (++distinct > rows) return DB_OK;
+    }
+    if (distinct) {
+        if (distinct > DB_NONE / sizeof(size_t)) return DB_OK;
+        s->probe_slots = (size_t *)db_alloc(s->db, distinct * sizeof(size_t));
+        if (!s->probe_slots) { db_clear_error(s->db); return DB_OK; }
+    }
+    previous = NULL;
+    s->probe_count = 0;
+    for (i = 0; i < count; i++) {
+        if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+        v = db_slot(d->table, i)->row;
+        if (v->type == DB_NULL || (previous && !db_compare_values(previous, v))) continue;
+        previous = v;
+        slot = probe_slot(s, v);
+        if (slot != DB_NONE) s->probe_slots[s->probe_count++] = slot;
+    }
+    unique_slots(s);
+    s->range_active = 1;
+    /* Scalar equality and AND still run their full predicates. */
+    s->probe_exact = !s->table->disk && !ds_vec_size(&s->joins) && s->where == s->probe_query;
+    if (s->profile) {
+        s->profile->access = s->table->disk ? "page ranges" : "row slots";
+        s->profile->candidates = s->probe_count;
+    }
+    return DB_OK;
 }
 
 #define KEY_RANGE_PROBES 64
@@ -1573,7 +1645,7 @@ static void probe_key_range(db_stmt_t *s)
     s->probe_exact = exact && !ds_vec_size(&s->joins);
 }
 
-db_status_t db_execute(db_stmt_t *stmt)
+static db_status_t execute_statement(db_stmt_t *stmt)
 {
     if (stmt && stmt->point_columns && stmt->binding_types_valid && stmt->vectors &&
         !stmt->limit_parameter && !stmt->offset_parameter) {
@@ -1591,6 +1663,33 @@ db_status_t db_execute(db_stmt_t *stmt)
         return DB_OK;
     }
     return execute_at(stmt,NULL);
+}
+
+static double elapsed_us(const struct timespec *start, const struct timespec *end)
+{
+    return (double)(end->tv_sec - start->tv_sec) * 1000000.0 +
+           (double)(end->tv_nsec - start->tv_nsec) / 1000.0;
+}
+
+/* Time setup separately. The caller can wait arbitrarily long before
+ * fetching the profile, and that delay is outside the engine. */
+db_status_t db_execute(db_stmt_t *stmt)
+{
+    struct timespec start, end;
+    db_status_t status;
+    if (!stmt || !stmt->profile) return execute_statement(stmt);
+    stmt->profile->access = stmt->probe_query ? "skipped" : "none";
+    stmt->profile->candidates = 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0)
+        return db_fail(stmt->db, DB_ERROR, 0, "cannot read profiling clock");
+    status = execute_statement(stmt);
+    if (status != DB_OK) return status;
+    if (clock_gettime(CLOCK_MONOTONIC, &end) != 0) {
+        db_reset(stmt);
+        return db_fail(stmt->db, DB_ERROR, 0, "cannot read profiling clock");
+    }
+    stmt->profile->setup_us = elapsed_us(&start, &end);
+    return DB_OK;
 }
 
 static db_status_t start_series(db_stmt_t *s)
@@ -1728,8 +1827,9 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     }
     if (stmt->kind >= ST_BEGIN) status = db_control(stmt);
     else if (stmt->kind != ST_SELECT) {
-        status = execute_write(stmt);
-        if (stmt->sources) clear_sources(stmt);
+        status = stmt->probe_query ? probe_query(stmt) : DB_OK;
+        if (status == DB_OK) status = execute_write(stmt);
+        if (stmt->sources) release_guard(stmt);
     } else {
         status = stmt->point_columns && stmt->vectors ? DB_OK : batch_create(stmt);
         if (status != DB_OK) goto failed;
@@ -1826,6 +1926,10 @@ static db_status_t fetch_batch(db_stmt_t *stmt, const db_batch_t **out)
         }
         release_guard(stmt); stmt->state = ST_DONE; return DB_DONE;
     }
+    if (stmt->probe_query && !stmt->query_probed && stmt->limit) {
+        status = probe_query(stmt);
+        if (status != DB_OK) goto failed;
+    }
     if (stmt->point_columns) status=fetch_point(stmt);
     else if (stmt->values_query && !ds_vec_size(&stmt->order)) status = fetch_values(stmt);
     else status = db_fetch_select(stmt);
@@ -1878,8 +1982,7 @@ db_status_t db_next(db_stmt_t *s, const db_batch_t **out)
         s->state = ST_FAILED;
         return db_fail(s->db, DB_ERROR, 0, "cannot read profiling clock");
     }
-    micros = (double)(end.tv_sec - begin.tv_sec) * 1000000.0 +
-             (double)(end.tv_nsec - begin.tv_nsec) / 1000.0;
+    micros = elapsed_us(&begin, &end);
     p = s->profile;
     db_page_scan_stats(s, &pages);
     sprintf(p->numbers[1], "%lu", rows);
@@ -1904,11 +2007,15 @@ db_status_t db_next(db_stmt_t *s, const db_batch_t **out)
     sprintf(p->numbers[8], "%lu", matches);
     sprintf(p->numbers[9], "%lu", s->filtered_prefixes);
     sprintf(p->numbers[10], "%lu", scans);
+    sprintf(p->numbers[11], "%.0f", p->setup_us);
+    sprintf(p->numbers[12], "%.0f", p->setup_us + micros);
+    strcpy(p->numbers[13], p->access);
+    sprintf(p->numbers[14], "%lu", (unsigned long)p->candidates);
     p->valid = 1;
     for (i = 0; i < PROFILE_COLUMNS; i++) {
         p->texts[i].data = i ? p->numbers[i] : s->plan;
         p->texts[i].size = strlen(p->texts[i].data);
-        p->vectors[i].type = i ? DB_BIGINT : DB_TEXT;
+        p->vectors[i].type = i && i != 13 ? DB_BIGINT : DB_TEXT;
         p->vectors[i].valid = &p->valid;
         p->vectors[i].texts = &p->texts[i];
     }

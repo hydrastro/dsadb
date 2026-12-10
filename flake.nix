@@ -72,7 +72,7 @@
 
           dsadb = pkgs.stdenv.mkDerivation {
             pname = "dsadb";
-            version = "0.40.0";
+            version = "0.41.0";
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter = path: type:
@@ -125,6 +125,14 @@
           bench = benchmark-all;
           benchmark-parallel = parallelBench pkgs.python3;
           benchmark-tcp = parallelBench (pkgs.python3.withPackages (ps: [ ps.psycopg ps.pymysql ]));
+          benchmark-subqueries = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-subqueries";
+            runtimeInputs = [ pkgs.python3 ];
+            text = ''
+              export DSADB_BIN=${packages.dsadb}/bin/dsadb
+              exec python ${benchScripts}/subqueries.py "$@"
+            '';
+          };
           benchmark-scaling = pkgs.writeShellApplication {
             name = "dsadb-benchmark-scaling";
             runtimeInputs = [ pkgs.bash pkgs.coreutils pkgs.postgresql pkgs.mariadb

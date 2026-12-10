@@ -1,3 +1,13 @@
+# 0.41.0 — indexed subquery lookups and execution timing
+
+- Probe resident primary keys, row IDs and eligible page ranges from
+  positive membership or scalar equality. Reuse sorted candidates for
+  reads, eligible identity-group HAVING predicates and staged writes.
+- Append setup and total time, actual subquery access and candidate count
+  to EXPLAIN ANALYZE. Existing column positions are unchanged.
+- Add `nix run .#benchmark-subqueries` with automatic fixtures, result
+  checks, an HTML comparison and raw JSONL profiles.
+
 # 0.40.0 — subqueries in expressions
 
 - Add uncorrelated scalar subqueries, EXISTS and NOT EXISTS, membership

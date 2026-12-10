@@ -117,6 +117,10 @@ def main(folder):
             ("15.5 < id AND id < 18", [16, 17], 2),
             ("id BETWEEN SYMMETRIC 258 AND 254", [254, 255, 256, 258], 5),
             ("id IN (3584,3584,128,NULL,9999)", [128, 3584], 2),
+            ("id IN (SELECT k FROM (VALUES(3584),(3584),(128),(NULL),(9999)) x(k))", [128, 3584], 2),
+            ("ROW_ID() IN (SELECT value FROM generate_series(256,257))", [256], 2),
+            ("id = (SELECT 3584)", [3584], 1),
+            ("id IN (SELECT 1 WHERE FALSE)", [], 0),
         ]:
             proc = run(*location, "--paged", "--scan-stats", sql=
                        f"SELECT id FROM t WHERE {predicate} ORDER BY ROW_ID()")
@@ -254,6 +258,13 @@ def main(folder):
         metrics = dict(zip(header.split("\t"), data.split("\t")))
         assert metrics["actual_rows"] == "1" and int(metrics["range_count_rows"]) == n-1
         assert metrics["decoded_rows"] == "0" and int(metrics["fetch_us"]) >= 0
+        prof = run(*location, "--paged", sql="EXPLAIN ANALYZE SELECT id FROM t "
+                   "WHERE id IN (SELECT value FROM generate_series(128,3584,3456)) ORDER BY ROW_ID() DESC")
+        header, data = prof.stdout.splitlines()
+        metrics = dict(zip(header.split("\t"), data.split("\t")))
+        assert metrics["actual_rows"] == "2" and metrics["subquery_access"] == "page ranges"
+        assert metrics["subquery_candidates"] == "2" and int(metrics["decoded_rows"]) <= 512
+        assert abs(int(metrics["total_us"]) - int(metrics["setup_us"]) - int(metrics["fetch_us"])) <= 1
         for sql in ["UPDATE t SET id=5", "DROP TABLE side", "TRUNCATE t", "CHECKPOINT", "VACUUM",
                     "INSERT INTO t SELECT 0,NULL,1", "BEGIN"]:
             run(*location, "--paged", sql=sql, error="STATE")

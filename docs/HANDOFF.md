@@ -1,3 +1,32 @@
+# Continuing from 0.41.0
+
+The new lookup uses the existing DSA primary-key map for resident tables.
+Paged probes collect candidate blocks and still apply the predicate. A
+prepared query chooses again after rebinding. Keep negative membership,
+right-preserving joins and disjunctions out of this optimization. Allocation
+injection now continues past optional allocations that fall back to scans.
+
+The local C89 build with the pinned DSA passed `make test test-differential`,
+including 171,778 C API checks and 3,376 SQLite comparisons. ASan and UBSan
+also passed the C suite with leak detection disabled because LeakSanitizer
+cannot run in this environment. The benchmark ran directly through Python.
+Nix and external server benchmarks were not run.
+
+For a 100,000-row ordered snapshot with keys 1 through 100,000, the query
+below returned the same five keys before and after the planner change.
+
+```sql
+SELECT k FROM t
+WHERE k IN (SELECT value FROM generate_series(20000,100000,20000))
+ORDER BY k;
+```
+
+Across 11 alternating runs after warmup, median fetch time went from
+27,344 to 350 microseconds. Pager reads went from 439 to 9 and decoded
+rows from 100,000 to 1,184. This is a local selective-read measurement.
+It excludes database open, preparation and execution setup. Use the Nix
+benchmark with the previous executable as --baseline to repeat locally.
+
 # Continuing from 0.40.0
 
 The C API suite passed 171,575 checks. Paged tests confirmed one decoded

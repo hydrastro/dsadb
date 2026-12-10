@@ -1309,7 +1309,9 @@ static void test_relational_allocations(void)
             }
             db_finalize(s);
             CHECK(before == fault.bytes);
-            if (status == DB_DONE) break;
+            /* An optional probe allocation may fall back to a scan. Keep
+             * injecting until the failure point lies past the last call. */
+            if (status == DB_DONE && fault.calls < nth) break;
             failures++;
         }
         CHECK(nth < 300);
@@ -2572,7 +2574,7 @@ static void test_profile_and_interrupt(void)
     execute(db, "ROLLBACK");
     CHECK(db_integrity_check(db) == DB_OK);
     s = prepare(db, "EXPLAIN ANALYZE SELECT v FROM p WHERE k BETWEEN ? AND ?");
-    CHECK(db_column_count(s) == 11 && !strcmp(db_column_name(s, 1), "actual_rows"));
+    CHECK(db_column_count(s) == 15 && !strcmp(db_column_name(s, 1), "actual_rows"));
     CHECK(db_execute(s) == DB_STATE);
     CHECK(db_bind_integer(s, 1, -3) == DB_OK && db_bind_integer(s, 2, 4) == DB_OK);
     CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 1);
@@ -2863,8 +2865,56 @@ static void test_subqueries(void)
     close_db(db);
 }
 
+static void test_query_probes(void)
+{
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE t(k INT PRIMARY KEY,v INT)");
+    execute(db, "INSERT INTO t VALUES(5,2),(2,1),(3,2),(1,3)");
+    execute(db, "DELETE FROM t WHERE k=3");
+    execute(db, "CREATE TABLE keys(x DECIMAL(5,1))");
+    execute(db, "INSERT INTO keys VALUES(5),(2),(5),(NULL),(2.5)");
+    scalar(db, "SELECT COUNT(*) FROM t WHERE k IN (TABLE keys)", DB_INTEGER, 2);
+    scalar(db, "SELECT k FROM t WHERE k IN (TABLE keys) ORDER BY ROW_ID() DESC LIMIT 1 OFFSET 1",
+           DB_INTEGER, 5);
+    scalar(db, "SELECT k FROM t WHERE k = ANY (TABLE keys) AND v=1", DB_INTEGER, 2);
+    scalar(db, "SELECT k FROM t WHERE (SELECT MAX(x) FROM keys)=k", DB_INTEGER, 5);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE k=(SELECT x FROM keys WHERE FALSE)", DB_INTEGER, 0);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE ROW_ID() IN (TABLE keys)", DB_INTEGER, 1);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE k NOT IN (TABLE keys)", DB_INTEGER, 0);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE k IN (TABLE keys) OR k=1", DB_INTEGER, 3);
+    scalar(db, "SELECT COUNT(*) FROM t a JOIN t b ON a.k=b.k WHERE a.k IN (TABLE keys)", DB_INTEGER, 2);
+    scalar(db, "SELECT COUNT(*) FROM t a CROSS JOIN t b WHERE ROW_ID(b) IN (TABLE keys)", DB_INTEGER, 3);
+    CHECK(row_count(db, "SELECT k FROM t GROUP BY k HAVING k IN (TABLE keys)") == 2);
+    CHECK(row_count(db, "SELECT k FROM t WHERE k=(TABLE keys) LIMIT 0") == 0);
+    expect_error(db, "SELECT k FROM t WHERE k=(TABLE keys)", DB_CONSTRAINT);
+    execute(db, "BEGIN");
+    CHECK(execute(db, "UPDATE t SET v=7 WHERE k IN (TABLE keys) AND v=2") == 1);
+    CHECK(execute(db, "DELETE FROM t WHERE ROW_ID() IN (TABLE keys)") == 1);
+    execute(db, "ROLLBACK");
+    CHECK(db_integrity_check(db) == DB_OK);
+    s = prepare(db, "EXPLAIN ANALYZE SELECT k FROM t WHERE k IN "
+                    "(SELECT value FROM generate_series(1,?))");
+    CHECK(strstr(db_explain(s), "PRIMARY KEY SUBQUERY") != NULL);
+    CHECK(db_bind_integer(s, 1, 2) == DB_OK && db_execute(s) == DB_OK);
+    CHECK(db_next(s, &b) == DB_ROW && !strcmp(b->columns[1].texts[0].data, "2"));
+    CHECK(b->columns[13].type == DB_TEXT && !strcmp(b->columns[13].texts[0].data, "row slots"));
+    CHECK(!strcmp(b->columns[14].texts[0].data, "2"));
+    CHECK(db_bind_integer(s, 1, 8) == DB_OK && db_execute(s) == DB_OK);
+    CHECK(db_next(s, &b) == DB_ROW && !strcmp(b->columns[1].texts[0].data, "3"));
+    CHECK(!strcmp(b->columns[13].texts[0].data, "scan"));
+    CHECK(db_bind_integer(s, 1, 1) == DB_OK && db_execute(s) == DB_OK);
+    CHECK(db_next(s, &b) == DB_ROW && !strcmp(b->columns[1].texts[0].data, "1"));
+    CHECK(!strcmp(b->columns[14].texts[0].data, "1"));
+    db_finalize(s);
+    close_db(db);
+}
+
 int main(void)
 {
+    test_query_probes();
     test_subqueries();
     test_derived_queries();
     test_create_as();

@@ -1,4 +1,4 @@
-# DSA DB 0.40.0
+# DSA DB 0.41.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -13,6 +13,24 @@ for parallel reads. For remote hosts, see the [network benchmark guide](bench/ne
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Benchmark indexed subqueries
+
+```sh
+nix run .#benchmark-subqueries
+```
+
+This creates a temporary snapshot with identical indexed and unindexed
+data, checks the returned keys and prints the path to an HTML chart.
+Raw profiles are saved alongside it. To change the workload, pass
+`-- --rows 50000 --keys 25 --repeat 7`. Add `--baseline /path/to/old/dsadb`
+to compare a previous binary that supports subqueries on the same snapshot.
+
+Positive IN, equality ANY and scalar equality on the primary key or ROW_ID
+can probe candidate slots directly. Paged databases can narrow the scan
+to candidate ranges when the key is ordered. Duplicate probes share a
+candidate. The engine can fall back to a scan when the result contains
+more distinct keys than live rows or the candidate array exceeds the budget.
 
 ### Subqueries in expressions
 
@@ -101,10 +119,9 @@ available. EXPLAIN shows `FILTER LEFT INPUT` or `FILTER JOIN OUTPUT`.
 Terms referring to a LEFT join output run after ON matching and null
 extension. Queries containing RIGHT or FULL joins retain their final filter.
 
-`EXPLAIN ANALYZE` now appends four columns: `join_candidates` and
-`join_matches` sum the per-stage counters, `filtered_prefixes` counts rows
-rejected by staged WHERE filters, and `join_stream_scans` counts right-input
-streaming scans. The first seven profile columns retain their order.
+In `EXPLAIN ANALYZE`, `join_candidates` and `join_matches` sum the per-stage
+counters, `filtered_prefixes` counts rows rejected by staged WHERE filters,
+and `join_stream_scans` counts right-input streaming scans.
 
 Run the selective-join benchmark with
 `nix run .#benchmark-quick -- --workload filtered_join`.
@@ -283,10 +300,17 @@ The executor considers the bound values and table size and probes at most
 nix run . -- --paged --database demo.db -e 'EXPLAIN ANALYZE SELECT COUNT(*) FROM accounts WHERE id BETWEEN 1 AND 100;'
 ```
 
-The result includes the plan, output rows, batches, fetch time in microseconds,
-page reads, decoded rows and rows counted from block metadata. Fetch time
-covers execution while fetching, including blocking operators. Preparation
-and client output are outside this measurement.
+The result includes the plan, output rows, batches, page reads, decoded rows
+and rows counted from block metadata. The first eleven columns retain their
+positions. Four additional columns describe timing and the outer access path.
+
+- `setup_us` measures execution setup, including materializing FROM inputs.
+- `total_us` combines setup and `fetch_us` before rounding to microseconds.
+  SQL preparation, client output and time between API calls are excluded.
+- `subquery_access` reports `row slots`, `page ranges`, `scan`, `skipped`
+  or `none` for the outer query's adaptive subquery lookup.
+- `subquery_candidates` counts unique slots or ranges selected for probing.
+  It is zero when no probe list was used.
 
 Use `--timeout-ms 250` to interrupt long statements at execution checkpoints.
 C applications can install a callback with `db_set_progress_handler`.

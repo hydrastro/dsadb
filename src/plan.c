@@ -1234,6 +1234,12 @@ static db_status_t describe_plan(db_stmt_t *s)
     if (s->key_range) access = "ADAPTIVE PRIMARY KEY RANGE";
     if (s->table && s->table->disk && (s->page_key_lower || s->page_key_upper))
         access = "PAGE RANGE USING PRIMARY KEY";
+    if (s->probe_query) {
+        if (s->table->disk)
+            access = s->probe_row_id ? "ADAPTIVE PAGE ROW ID SUBQUERY" : "ADAPTIVE PAGE PRIMARY KEY SUBQUERY";
+        else
+            access = s->probe_row_id ? "ADAPTIVE ROW ID SUBQUERY" : "ADAPTIVE PRIMARY KEY SUBQUERY";
+    }
     group = "";
     if (s->grouped) {
         if (!ds_vec_size(&s->groups)) group = s->count_blocks ? " | PAGE RANGE COUNT" : " | AGGREGATE";
@@ -1419,6 +1425,37 @@ static db_status_t plan_membership(db_stmt_t *s, db_expr_t *expr)
     s->probe_keys = 0;
     collect_probe_keys(expr, pk, row_id, s->probe_list, &s->probe_keys, &residual);
     return DB_OK;
+}
+
+/* Never narrow an OR or a negated predicate to its positive matches.
+ * The query must be independent of the scanned row. All expression
+ * subqueries currently have a separate, uncorrelated name scope. */
+static void plan_query_probes(db_stmt_t *s, db_expr_t *expr)
+{
+    db_expr_t *column, *query;
+    db_derived_t *d;
+    if (!expr || s->probe_query || s->lookup || s->probe_list || !s->table ||
+        s->series || s->info || s->preserves_right) return;
+    if (expr->op == OP_AND) {
+        plan_query_probes(s, expr->left);
+        plan_query_probes(s, expr->right);
+        return;
+    }
+    if (expr->op == OP_SUBQUERY) {
+        query = expr;
+        column = expr->left;
+        d = query->value.u.query;
+        if (d->kind != SOURCE_ANY || d->comparison != OP_EQ) return;
+    } else if (expr->op == OP_EQ || expr->op == OP_NOT_DISTINCT) {
+        query = expr->right;
+        column = expr->left;
+        if (column->op == OP_SUBQUERY) { query = expr->left; column = expr->right; }
+        if (query->op != OP_SUBQUERY || query->value.u.query->kind != SOURCE_SCALAR) return;
+    } else return;
+    if (column->op == OP_ROW_ID && column->index == 0) s->probe_row_id = 1;
+    else if (column->op != OP_COLUMN || column->index != s->table->primary ||
+             (s->table->disk && !db_disk_keys_ordered(s->table))) return;
+    s->probe_query = query;
 }
 
 /* Prefer an exact point or membership lookup. A short two-sided range can
@@ -1651,7 +1688,9 @@ db_status_t db_compile(db_stmt_t *s)
         if (status == DB_OK) status = plan_membership(s, s->having);
         if (status != DB_OK) return status;
     }
-    plan_key_range(s);
+    plan_query_probes(s, s->where);
+    if (s->group_input) plan_query_probes(s, s->having);
+    if (!s->probe_query) plan_key_range(s);
     status=plan_point_projection(s);
     if (status!=DB_OK) return status;
     if (s->transient_rows && !s->sort_memory && !s->group_input && (s->grouped || s->distinct)) {
