@@ -1366,7 +1366,7 @@ static db_status_t fetch_groups(db_stmt_t *s)
         if (status == DB_OK) status = open_groups(s);
         if (status != DB_OK) return status;
     }
-    while (s->emitted < s->limit && s->batch.row_count < s->db->config.batch_rows) {
+    while (s->emitted < s->limit && s->batch.row_count < s->batch_capacity) {
         status = next_group(s);
         if (status == DB_DONE) break;
         if (status != DB_ROW) return status;
@@ -1394,6 +1394,16 @@ db_status_t db_fetch_select(db_stmt_t *s)
     db_status_t status;
     db_sort_release_batch(s);
     if (!s->limit || s->ties_done || (!s->with_ties && s->emitted >= s->limit)) return DB_DONE;
+    if (s->existence_only && !s->grouped && !s->distinct && !s->values_query) {
+        /* Neither projection nor ordering affects whether a row survives
+         * OFFSET. The private EXISTS consumer only checks DB_ROW. */
+        do {
+            status = source_next(s, &row);
+            if (status != DB_ROW) return status;
+        } while (s->matched++ < s->offset);
+        s->batch.row_count = 1;
+        return DB_ROW;
+    }
     if ((s->sort_memory || s->group_input) && ds_vec_size(&s->groups) && !s->distinct && !ds_vec_size(&s->order))
         return fetch_groups(s);
     if (!s->candidate && (s->distinct || ds_vec_size(&s->order))) {
@@ -1404,7 +1414,7 @@ db_status_t db_fetch_select(db_stmt_t *s)
         status = materialize(s);
         if (status != DB_OK) return status;
     }
-    while ((s->with_ties || s->emitted < s->limit) && s->batch.row_count < s->db->config.batch_rows) {
+    while ((s->with_ties || s->emitted < s->limit) && s->batch.row_count < s->batch_capacity) {
         if (s->materialized) {
             if (s->keep) {
                 if (ds_min_max_heap_is_empty(&s->best)) break;

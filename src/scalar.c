@@ -51,6 +51,16 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     size_t i, first;
     int type, test, actual;
     op = ins->op;
+    if (op == OP_SUBQUERY) {
+        db_derived_t *d;
+        d = ins->value.u.query;
+        *out = DB_BOOLEAN;
+        if (d->kind == SOURCE_EXISTS) return DB_OK;
+        type = ((db_column_t *)ds_vec_at(&d->table->columns, 0))->type;
+        if (d->kind == SOURCE_SCALAR) *out = type;
+        else if (!db_unify_types(&type, (int)args->u.basic.integer)) goto mismatch;
+        return DB_OK;
+    }
     type = test = DB_NULL;
     first = op == OP_SIMPLE_CASE ? 1 : 0;
     if (op >= OP_BITAND && op <= OP_BIT_COUNT) {
@@ -395,6 +405,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     db = stmt->db;
     op = ins->op;
     db_value_clear(out);
+    if (op == OP_SUBQUERY) return db_subquery(stmt, ins->value.u.query, args, ins->offset, out);
     if (op==OP_TYPEOF) {
         static const char *const names[]={"null","integer","boolean","text","bigint","decimal","date","time","timestamp"};
         out->type=DB_TEXT;

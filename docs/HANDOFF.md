@@ -1,3 +1,11 @@
+# Continuing from 0.40.0
+
+The C API suite passed 171,575 checks. Paged tests confirmed one decoded
+row for a simple EXISTS and three decoded rows across 1,000 IN probes.
+The subquery cache uses the nested source lifetime. Keep computed expression
+subqueries lazy for CASE and COALESCE. CREATE AS now builds its destination
+privately so late catalog reads see the original schema. Nix was unavailable.
+
 # Continuing from 0.39.0
 
 A statement owns its nested queries through the sources list. FROM and

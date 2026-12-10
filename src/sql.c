@@ -18,7 +18,7 @@ typedef struct parser {
     db_derived_t *scope;
     enum token_kind token;
     unsigned long number;
-    int quoted;
+    int quoted, in_conflict;
     db_status_t status;
 } parser_t;
 
@@ -686,6 +686,14 @@ static db_expr_t *row_compare(parser_t *p, db_expr_t *first, size_t offset)
     return expr;
 }
 
+static int starts_query(const parser_t *p)
+{
+    return keyword(p, "select") || keyword(p, "table") || keyword(p, "with");
+}
+
+static db_expr_t *subquery(parser_t *p, db_source_kind_t kind, db_expr_t *arg,
+                           db_op_t comparison, size_t offset);
+
 static db_expr_t *prefix(parser_t *p)
 {
     db_expr_t *expr;
@@ -714,8 +722,20 @@ static db_expr_t *prefix(parser_t *p)
         if (expr != NULL) expr->left = child;
         return expr;
     }
+    if (keyword(p, "exists")) {
+        parser_t next;
+        next = *p;
+        advance(&next);
+        if (next.token == TK_LPAREN) {
+            *p = next;
+            advance(p);
+            return subquery(p, SOURCE_EXISTS, NULL, OP_EQ, offset);
+        }
+    }
     if (p->token == TK_LPAREN) {
         advance(p);
+        if (starts_query(p) || keyword(p, "values"))
+            return subquery(p, SOURCE_SCALAR, NULL, OP_EQ, offset);
         expr = expression(p, 0);
         if (p->status==DB_OK && p->token==TK_COMMA) return row_compare(p,expr,offset);
         expect(p, TK_RPAREN);
@@ -891,6 +911,11 @@ static db_expr_t *expression(parser_t *p, int minimum)
             advance(&look);
             if (look.token == TK_LPAREN) {
                 advance(&look);
+                if (starts_query(&look)) {
+                    *p = look;
+                    left = subquery(p, all ? SOURCE_ALL : SOURCE_ANY, left, op, offset);
+                    continue;
+                }
                 if (take_keyword(&look,"values")) {
                     *p = look;
                     parent = node(p,all ? OP_ALL_VALUES : OP_ANY_VALUES,offset);
@@ -923,7 +948,11 @@ static db_expr_t *expression(parser_t *p, int minimum)
             if (op == OP_IN) {
                 look = *p;
                 if (look.token == TK_LPAREN) advance(&look);
-                if (p->token == TK_LPAREN && take_keyword(&look, "values") && look.token == TK_LPAREN) {
+                if (p->token == TK_LPAREN && starts_query(&look)) {
+                    *p = look;
+                    parent = subquery(p, SOURCE_ANY, left, OP_EQ, offset);
+                    if (!parent) break;
+                } else if (p->token == TK_LPAREN && take_keyword(&look, "values") && look.token == TK_LPAREN) {
                     *p = look;
                     do {
                         expect(p, TK_LPAREN);
@@ -1240,7 +1269,7 @@ static void insert_rows(parser_t *p)
         expect(p, TK_RPAREN);
     }
     if (p->status != DB_OK) return;
-    if (keyword(p,"select") || keyword(p,"table") || keyword(p,"with")) {
+    if (starts_query(p)) {
         query_source(p);
         return;
     }
@@ -1388,10 +1417,65 @@ static size_t derived_names(parser_t *p, char **names)
     return n;
 }
 
+static db_derived_t *child_source(parser_t *p)
+{
+    db_derived_t *d, **tail;
+    if (p->status != DB_OK) return NULL;
+    d = (db_derived_t *)db_arena_alloc(p->stmt, sizeof(*d));
+    if (!d) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    tail = &p->stmt->sources;
+    while (*tail) tail = &(*tail)->next;
+    *tail = d;
+    d->preceding = ds_vec_size(&p->stmt->parameters);
+    nested_query(p, &d->query);
+    expect(p, TK_RPAREN);
+    if (p->status != DB_OK) return NULL;
+    d->parameters = db_parameter_count(d->query);
+    if (d->query->uses_clock) p->stmt->uses_clock = 1;
+    return d;
+}
+
+/* The opening parenthesis has been consumed. The child has its own
+ * name scope, so a missing inner column cannot bind to an outer row. */
+static db_expr_t *subquery(parser_t *p, db_source_kind_t kind, db_expr_t *arg,
+                           db_op_t comparison, size_t offset)
+{
+    db_derived_t *d;
+    db_expr_t *expr;
+    char *label;
+    if (p->in_conflict) {
+        parse_fail(p, DB_SYNTAX, "subqueries in ON CONFLICT actions are unsupported");
+        return NULL;
+    }
+    d = child_source(p);
+    if (!d) return NULL;
+    d->kind = kind;
+    d->comparison = comparison;
+    if (kind == SOURCE_EXISTS) {
+        d->query->existence_only = 1;
+        d->query->batch_capacity = 1;
+        p->status = db_make_table(p->stmt->db, "EXISTS", NULL, 0, &d->table);
+    } else {
+        if (db_column_count(d->query) != 1) {
+            parse_fail(p, DB_TYPE, "subquery must return one column"); return NULL;
+        }
+        label = kind == SOURCE_SCALAR ? "SCALAR" : kind == SOURCE_ALL ? "ALL" : "ANY";
+        if (kind == SOURCE_SCALAR) d->query->batch_capacity = 1;
+        p->status = db_derived_schema(d, label, NULL, 0);
+    }
+    if (p->status != DB_OK) return NULL;
+    expr = node(p, OP_SUBQUERY, offset);
+    if (!expr) return NULL;
+    expr->value.u.query = d;
+    expr->left = arg;
+    expr->index = arg ? 1 : 0;
+    return expr;
+}
+
 /* WITH names precede the query. A FROM subquery takes its alias after it. */
 static db_derived_t *derived_source(parser_t *p, char **alias, int named)
 {
-    db_derived_t *d, **tail;
+    db_derived_t *d;
     char *names[DB_MAX_COLUMNS];
     size_t n;
     n = 0;
@@ -1400,18 +1484,9 @@ static db_derived_t *derived_source(parser_t *p, char **alias, int named)
         expect_keyword(p, "as");
     }
     if (p->status != DB_OK) return NULL;
-    d = (db_derived_t *)db_arena_alloc(p->stmt, sizeof(*d));
-    if (!d) { p->status = db_alloc_error(p->stmt->db); return NULL; }
-    tail = &p->stmt->sources;
-    while (*tail) tail = &(*tail)->next;
-    *tail = d;
-    d->preceding = ds_vec_size(&p->stmt->parameters);
     expect(p, TK_LPAREN);
-    nested_query(p, &d->query);
-    expect(p, TK_RPAREN);
-    if (p->status != DB_OK) return NULL;
-    d->parameters = db_parameter_count(d->query);
-    if (d->query->uses_clock) p->stmt->uses_clock = 1;
+    d = child_source(p);
+    if (!d) return NULL;
     if (!named) {
         *alias = table_alias(p);
         if (!*alias) { parse_fail(p, DB_SYNTAX, "derived table requires an alias"); return NULL; }
@@ -1846,6 +1921,7 @@ static void transaction_statement(parser_t *p)
 static void conflict_update(parser_t *p)
 {
     db_upsert_set_t *assign, **next;
+    p->in_conflict = 1;
     next = &p->stmt->upsert;
     expect_keyword(p, "update");
     expect_keyword(p, "set");
@@ -1874,10 +1950,10 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
         if (take_keyword(&p, "analyze")) p.status = db_prepare_profile(stmt);
         else stmt->explain_only = 1;
         if (p.status != DB_OK) return p.status;
-        if (!keyword(&p, "select") && !keyword(&p, "table") && !keyword(&p, "values") && !keyword(&p, "with"))
+        if (!starts_query(&p) && !keyword(&p, "values"))
             return db_fail(stmt->db, DB_SYNTAX, p.start, "EXPLAIN requires a query");
     }
-    if (keyword(&p,"select") || keyword(&p,"values") || keyword(&p,"table") || keyword(&p,"with"))
+    if (starts_query(&p) || keyword(&p,"values"))
         read_query(&p);
     else if (!stmt->explain_only && take_keyword(&p,"truncate")) {
         take_keyword(&p,"table");

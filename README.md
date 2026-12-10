@@ -1,4 +1,4 @@
-# DSA DB 0.39.0
+# DSA DB 0.40.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -13,6 +13,30 @@ for parallel reads. For remote hosts, see the [network benchmark guide](bench/ne
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Subqueries in expressions
+
+```sql
+SELECT region, amount
+FROM sales
+WHERE amount > (SELECT AVG(amount) FROM sales)
+  AND region IN (SELECT region FROM goals);
+
+DELETE FROM goals WHERE NOT EXISTS (SELECT 1 FROM sales);
+```
+
+The DELETE example clears all goals if sales is empty. Each inner query
+runs independently and its result is reused within the statement. A scalar
+subquery returns NULL for zero rows and raises a constraint error for more
+than one. CASE and COALESCE can skip a subquery entirely. EXISTS can stop
+after its first qualifying row on a simple scan.
+
+Single-column IN, NOT IN and comparison ANY, SOME or ALL accept SELECT,
+TABLE and WITH queries. The engine sorts the inner values once and uses
+binary search for each comparison. NULLs and empty inputs follow SQL
+three-valued logic. These expressions also work in INSERT values, UPDATE
+and DELETE. Outer row references and subqueries inside ON CONFLICT actions
+are unsupported. Use a semi or anti join for matching rows by key.
 
 ### Named queries and derived tables
 
@@ -794,7 +818,7 @@ rows. Aggregates with an argument skip NULL. Empty global input gives
 one row with COUNT zero and the other aggregates NULL. Empty grouped input produces
 zero rows. SUM uses checked addition in the argument type and reports DB_RANGE on a running-total overflow. MIN and MAX also accept binary text and booleans.
 With SELECT DISTINCT, ORDER BY keys must identify projected expressions.
-Correlated and scalar subqueries, set operations and window functions remain open.
+Correlated subqueries, set operations and window functions remain open.
 
 INSERT SELECT copies each batch into statement-owned rows before publishing any
 of them. A table can read its own original rows as the source. The copied rows

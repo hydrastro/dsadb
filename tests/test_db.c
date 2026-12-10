@@ -1266,6 +1266,7 @@ static void test_relational_allocations(void)
         "SELECT CASE WHEN a.s IS NULL THEN b.s ELSE TRIM(a.s) END FROM t a FULL JOIN t b ON a.id=b.id",
         "SELECT a.id,b.id,c.s FROM t a FULL JOIN t b USING(s,id) LEFT JOIN t c USING(id,s)",
         "WITH q AS (SELECT * FROM t LIMIT 3) SELECT * FROM q a JOIN (TABLE q) b USING(id)",
+        "SELECT id,(SELECT s FROM t LIMIT 1) FROM t WHERE id IN (SELECT id FROM t LIMIT 3)",
         "SELECT DISTINCT id,s FROM t WHERE id<7 ORDER BY s FETCH FIRST ROW WITH TIES"
     };
     db_config_t config;
@@ -2801,8 +2802,70 @@ static void test_derived_queries(void)
     close_db(db);
 }
 
+static void test_subqueries(void)
+{
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *batch;
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE seen AS SELECT (SELECT COUNT(*) FROM information_schema.tables "
+                "WHERE table_name='seen') AS n");
+    scalar(db, "TABLE seen", DB_INTEGER, 0);
+    execute(db, "CREATE TABLE t(k INT PRIMARY KEY, label VARCHAR(4))");
+    execute(db, "INSERT INTO t VALUES(1,'one'),(2,'two'),(3,NULL)");
+    scalar(db, "SELECT (SELECT MAX(k) FROM t)+1", DB_INTEGER, 4);
+    scalar(db, "SELECT (SELECT k FROM t WHERE FALSE)", DB_NULL, 0);
+    scalar(db, "SELECT (SELECT label FROM t WHERE k=2)='two'", DB_BOOLEAN, 1);
+    scalar(db, "SELECT CASE WHEN FALSE THEN (TABLE seen) ELSE (SELECT 10) END", DB_INTEGER, 10);
+    scalar(db, "SELECT COALESCE(7,(SELECT k FROM t))", DB_INTEGER, 7);
+    scalar(db, "SELECT EXISTS(SELECT 1/0,1/0 FROM t ORDER BY k)", DB_BOOLEAN, 1);
+    scalar(db, "SELECT NOT EXISTS(TABLE t OFFSET 3)", DB_BOOLEAN, 1);
+    scalar(db, "SELECT EXISTS(SELECT COUNT(*) FROM t WHERE FALSE)", DB_BOOLEAN, 1);
+    scalar(db, "SELECT EXISTS(SELECT k FROM t LIMIT 0)", DB_BOOLEAN, 0);
+    scalar(db, "WITH q AS (SELECT label FROM t) SELECT 'one' IN (TABLE q)", DB_BOOLEAN, 1);
+    scalar(db, "SELECT 'absent' NOT IN (SELECT label FROM t)", DB_NULL, 0);
+    scalar(db, "SELECT NULL IN (SELECT k FROM t WHERE FALSE)", DB_BOOLEAN, 0);
+    scalar(db, "SELECT NULL >= ALL (SELECT k FROM t LIMIT 0)", DB_BOOLEAN, 1);
+    scalar(db, "SELECT 2.0 = SOME (SELECT k FROM t)", DB_BOOLEAN, 1);
+    scalar(db, "SELECT 2 <> ALL (SELECT k FROM t)", DB_BOOLEAN, 0);
+    scalar(db, "SELECT 4 > ALL (SELECT k FROM t)", DB_BOOLEAN, 1);
+    scalar(db, "SELECT 1 >= ALL (SELECT k FROM t)", DB_BOOLEAN, 0);
+    scalar(db, "SELECT 3 <= ANY (SELECT k FROM t)", DB_BOOLEAN, 1);
+    scalar(db, "SELECT 3 < ANY (SELECT k FROM t)", DB_BOOLEAN, 0);
+    scalar(db, "SELECT 'one' = ALL (SELECT label FROM t)", DB_BOOLEAN, 0);
+    scalar(db, "SELECT 'one' <> ALL (SELECT label FROM t WHERE k>1)", DB_NULL, 0);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE k>(SELECT MIN(k) FROM t)", DB_INTEGER, 2);
+    scalar(db, "WITH q AS (TABLE t) SELECT COUNT(*) FROM q WHERE k IN "
+               "(SELECT k FROM q WHERE label IS NOT NULL)", DB_INTEGER, 2);
+    expect_error(db, "SELECT (TABLE t)", DB_TYPE);
+    expect_error(db, "SELECT (SELECT k FROM t)", DB_CONSTRAINT);
+    expect_error(db, "SELECT 'x' IN (SELECT k FROM t)", DB_TYPE);
+    expect_error(db, "SELECT (SELECT t.k) FROM t", DB_NOT_FOUND);
+    CHECK(execute(db, "CREATE TABLE tags AS SELECT (SELECT label FROM t WHERE k=1) AS tag") == 1);
+    expect_error(db, "INSERT INTO tags VALUES('abcde')", DB_CONSTRAINT);
+    CHECK(execute(db, "INSERT INTO t VALUES ((SELECT MAX(k)+1 FROM t),'four')") == 1);
+    CHECK(execute(db, "UPDATE t SET label=(SELECT label FROM t WHERE k=1) "
+                      "WHERE k IN (SELECT k FROM t WHERE k>2)") == 2);
+    expect_error(db, "UPDATE t SET label=CASE WHEN k=1 THEN 'x' ELSE (SELECT label FROM t) END",
+                 DB_CONSTRAINT);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE label='one'", DB_INTEGER, 3);
+    CHECK(execute(db, "DELETE FROM t WHERE k=(SELECT MAX(k) FROM t)") == 1);
+    s = prepare(db, "SELECT (SELECT k FROM t WHERE k>?) WHERE EXISTS(SELECT 1 FROM t WHERE k=?)");
+    CHECK(db_parameter_count(s) == 2);
+    CHECK(db_bind_integer(s, 1, 0) == DB_OK && db_bind_integer(s, 2, 1) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &batch) == DB_CONSTRAINT);
+    CHECK(db_bind_integer(s, 1, 2) == DB_OK && db_execute(s) == DB_OK);
+    CHECK(db_next(s, &batch) == DB_ROW && batch->columns[0].integers[0] == 3);
+    CHECK(db_next(s, &batch) == DB_DONE);
+    CHECK(db_bind_integer(s, 2, 4) == DB_OK && db_execute(s) == DB_OK);
+    CHECK(db_next(s, &batch) == DB_DONE);
+    db_finalize(s);
+    close_db(db);
+}
+
 int main(void)
 {
+    test_subqueries();
     test_derived_queries();
     test_create_as();
     test_indexed_tuple_predicates();

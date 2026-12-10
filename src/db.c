@@ -204,6 +204,7 @@ db_status_t db_statement_new(db_t *db, db_stmt_t **out)
     stmt = (db_stmt_t *)db_calloc(db, 1, sizeof(*stmt));
     if (stmt == NULL) return db_alloc_error(db);
     stmt->db = db; stmt->limit = DB_NONE; stmt->point_row = DB_NONE;
+    stmt->batch_capacity = db->config.batch_rows;
     stmt->sort_memory = db->sort_memory;
     db->statements++;
     ds_vec_init(&stmt->columns, sizeof(db_column_t), &db->context);
@@ -898,8 +899,13 @@ static db_status_t journal_create(db_stmt_t *s, db_change_t *change, int journal
         if (ds_vec_resize(&change->items, width, NULL) != DS_OK)
             return db_alloc_error(s->db);
     }
-    status = db_create_table(s->db, s->table_name, (const db_column_t *)ds_vec_data(&s->columns),
-                             width, &change->table);
+    /* CREATE AS publishes only after all lazy catalog reads have finished. */
+    if (s->insert_source)
+        status = db_make_table(s->db, s->table_name, (const db_column_t *)ds_vec_data(&s->columns),
+                               width, &change->table);
+    else
+        status = db_create_table(s->db, s->table_name, (const db_column_t *)ds_vec_data(&s->columns),
+                                 width, &change->table);
     if (status != DB_OK) {
         if (journaled) ds_vec_destroy(&change->items);
         return status;
@@ -1024,7 +1030,11 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
         group = (db_group_key_t *)ds_vec_at(&s->groups, ins->index);
         ins = (db_instruction_t *)ds_vec_back(&group->program->code);
     }
-    if (ins->op == OP_COLUMN && (in = input_column(s, ins->index)) != NULL) {
+    in = NULL;
+    if (ins->op == OP_COLUMN) in = input_column(s, ins->index);
+    if (ins->op == OP_SUBQUERY && ins->value.u.query->kind == SOURCE_SCALAR)
+        in = (db_column_t *)ds_vec_at(&ins->value.u.query->table->columns, 0);
+    if (in) {
         out->char_limit = in->char_limit;
         out->fixed_char = in->fixed_char;
         out->smallint = in->smallint;
@@ -1107,7 +1117,7 @@ static db_status_t append_derived(db_derived_t *d, const db_batch_t *batch)
 
 /* A WITH definition can be referenced by siblings or deeper queries.
  * Only its declaring statement clears the result on reset. */
-static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d)
+static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offset)
 {
     db_status_t status;
     db_page_scan_stats_t pages;
@@ -1115,7 +1125,17 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d)
     if (d->ready) return DB_OK;
     status = execute_at(d->query, &s->clock_value);
     if (status != DB_OK) return status;
+    d->exists = 0;
     while ((status = db_next(d->query, &batch)) == DB_ROW) {
+        if (d->kind == SOURCE_EXISTS) {
+            d->exists = 1;
+            status = DB_DONE;
+            break;
+        }
+        if (d->kind == SOURCE_SCALAR && ds_vec_size(&d->table->rows)) {
+            status = db_fail(s->db, DB_CONSTRAINT, offset, "scalar subquery returned multiple rows");
+            break;
+        }
         status = append_derived(d, batch);
         if (status != DB_OK) break;
     }
@@ -1124,6 +1144,77 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d)
     db_reset(d->query);
     if (status != DB_DONE) return status;
     d->ready = 1;
+    return DB_OK;
+}
+
+static int compare_subquery_rows(const void *a, const void *b)
+{
+    return db_compare_values(((const db_row_slot_t *)a)->row, ((const db_row_slot_t *)b)->row);
+}
+
+/* Equal keys occupy [lower, upper) after the NULL prefix. Two bounds
+ * suffice for all six comparisons, including duplicates and mixed numerics. */
+static size_t query_bound(db_derived_t *d, const db_value_t *key, int upper)
+{
+    size_t lo, hi, mid;
+    int cmp;
+    lo = d->nulls;
+    hi = ds_vec_size(&d->table->rows);
+    while (lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        cmp = db_compare_values(db_slot(d->table, mid)->row, key);
+        if (cmp < 0 || (!cmp && upper)) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo - d->nulls;
+}
+
+db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argument,
+                        size_t offset, db_value_t *out)
+{
+    db_status_t status;
+    size_t count, valid, matches;
+    int all;
+    if (!d->ready) {
+        status = materialize_source(s, d, offset);
+        if (status != DB_OK) return status;
+        if (d->kind == SOURCE_ANY || d->kind == SOURCE_ALL) {
+            count = ds_vec_size(&d->table->rows);
+            if (count > 1)
+                qsort(ds_vec_data(&d->table->rows), count, sizeof(db_row_slot_t), compare_subquery_rows);
+            d->nulls = 0;
+            while (d->nulls < count && db_slot(d->table, d->nulls)->row->type == DB_NULL)
+                d->nulls++;
+        }
+    }
+    count = ds_vec_size(&d->table->rows);
+    if (d->kind == SOURCE_SCALAR) {
+        if (count) *out = *db_slot(d->table, 0)->row;
+        return DB_OK;
+    }
+    if (d->kind == SOURCE_EXISTS) {
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = d->exists;
+        return DB_OK;
+    }
+    all = d->kind == SOURCE_ALL;
+    if (count && argument->type == DB_NULL) return DB_OK;
+    valid = count - d->nulls;
+    switch (d->comparison) {
+    case OP_LT: matches = valid - query_bound(d, argument, 1); break;
+    case OP_LE: matches = valid - query_bound(d, argument, 0); break;
+    case OP_GT: matches = query_bound(d, argument, 0); break;
+    case OP_GE: matches = query_bound(d, argument, 1); break;
+    default:
+        matches = query_bound(d, argument, 1) - query_bound(d, argument, 0);
+        if (d->comparison == OP_NE) matches = valid - matches;
+        break;
+    }
+    /* A definite match decides ANY. A definite mismatch decides ALL.
+     * Otherwise a NULL comparison leaves the result unknown. */
+    if (d->nulls && (all ? matches == valid : !matches)) return DB_OK;
+    out->type = DB_BOOLEAN;
+    out->u.basic.integer = all ? matches == valid : matches != 0;
     return DB_OK;
 }
 
@@ -1139,6 +1230,8 @@ static db_status_t create_from_query(db_stmt_t *s)
     unsigned char infer_scale[DB_MAX_COLUMNS];
     db = s->db;
     mark = ds_vec_size(&db->journal);
+    if (ds_rh_map_contains(&db->catalog, &s->table_name))
+        return db_fail(db, DB_CONSTRAINT, 0, "table already exists");
     if (s->no_data) status = check_execution(s->insert_source);
     else status = execute_at(s->insert_source, &s->clock_value);
     if (status != DB_OK) return status;
@@ -1156,8 +1249,8 @@ static db_status_t create_from_query(db_stmt_t *s)
     record = (db_change_t *)ds_vec_back(&db->journal);
     status = journal_create(s, record, 1);
     if (status != DB_OK) { ds_vec_pop(&db->journal, NULL); goto done; }
+    table = record->table;
     if (!s->no_data) {
-        table = record->table;
         entry.kind = ST_INSERT;
         entry.table = table;
         entry.name = table->name;
@@ -1169,6 +1262,8 @@ static db_status_t create_from_query(db_stmt_t *s)
         if (status != DB_OK || !s->changes) ds_vec_pop(&db->journal, NULL);
         else record->count = s->changes;
     }
+    if (status == DB_OK && ds_rh_map_insert(&db->catalog, &table->name, &table) != DS_OK)
+        status = db_alloc_error(db);
 done:
     db_reset(s->insert_source);
     if (status == DB_OK && !db->transaction) status = db_finish_transaction(db);
@@ -1243,7 +1338,7 @@ static db_status_t batch_create(db_stmt_t *stmt)
     db_projection_t *projection;
     db_type_t type;
     count = stmt->explain_only ? 1 : ds_vec_size(&stmt->projections);
-    capacity = stmt->point_columns ? 1 : stmt->db->config.batch_rows;
+    capacity = stmt->point_columns ? 1 : stmt->batch_capacity;
     stmt->batch.column_count = count;
     if (stmt->vectors == NULL)
         stmt->vectors = (db_vector_t *)db_calloc(stmt->db, count, sizeof(*stmt->vectors));
@@ -1544,7 +1639,7 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     if (status != DB_OK) goto failed;
     if (!stmt->explain_only) {
         if (stmt->left_derived) {
-            status = materialize_source(stmt, stmt->left_derived);
+            status = materialize_source(stmt, stmt->left_derived, 0);
             if (status != DB_OK) goto failed;
         }
         if (stmt->info) {
@@ -1555,7 +1650,7 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
             db_join_t *join;
             join = (db_join_t *)ds_vec_at(&stmt->joins, i);
             if (join->derived) {
-                status = materialize_source(stmt, join->derived);
+                status = materialize_source(stmt, join->derived, 0);
                 if (status != DB_OK) goto failed;
             }
             if (join->info) {
@@ -1632,8 +1727,10 @@ static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         stmt->matched = stmt->offset;
     }
     if (stmt->kind >= ST_BEGIN) status = db_control(stmt);
-    else if (stmt->kind != ST_SELECT) status = execute_write(stmt);
-    else {
+    else if (stmt->kind != ST_SELECT) {
+        status = execute_write(stmt);
+        if (stmt->sources) clear_sources(stmt);
+    } else {
         status = stmt->point_columns && stmt->vectors ? DB_OK : batch_create(stmt);
         if (status != DB_OK) goto failed;
         stmt->db->readers++; stmt->read_guard = 1;
@@ -1673,7 +1770,7 @@ static db_status_t fetch_values(db_stmt_t *s)
     rows = ds_vec_size(&s->programs) / width;
     if (s->position < s->offset) s->position = s->offset;
     while (s->position < rows && s->emitted < s->limit &&
-           s->batch.row_count < s->db->config.batch_rows) {
+           s->batch.row_count < s->batch_capacity) {
         if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
         rc = db_eval_values_row(s, s->position, row);
         if (rc != DB_OK) return rc;

@@ -304,6 +304,8 @@ static db_status_t eval_node(db_stmt_t *s, const db_program_t *p, const db_value
     int match;
     ins = (const db_instruction_t *)ds_vec_at((ds_vec_t *)&p->code, pc);
     if (ins->op < OP_NEG) { *out = leaf(s, ins, row); return DB_OK; }
+    if (ins->op == OP_SUBQUERY && !ins->index)
+        return db_scalar(s, ins, NULL, out);
     child = p->links[pc].child;
     if (ins->op == OP_CASE || ins->op == OP_SIMPLE_CASE) {
         if (ins->op == OP_SIMPLE_CASE) {

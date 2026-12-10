@@ -1,3 +1,11 @@
+# 0.40.0 — subqueries in expressions
+
+- Add uncorrelated scalar subqueries, EXISTS and NOT EXISTS, membership
+  and quantified comparisons in reads and ordinary writes.
+- Cache results lazily. Use binary searches over sorted single-column
+  query results and short-circuit simple existence scans.
+- Delay catalog publication in CREATE TABLE AS until its source finishes.
+
 # 0.39.0 — common table expressions and derived tables
 
 - Add nonrecursive WITH, chained definitions, nested scopes and query

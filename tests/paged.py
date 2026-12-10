@@ -77,6 +77,13 @@ def main(folder):
         assert 0 < peak <= 131072 and counter(proc, "base_rows") >= len(expected) - 1
         print(f"{location[0]} paged SQL verified {len(expected)-1} filtered rows, "
               f"engine peak {peak} bytes, budget 131072 bytes")
+        proc = run(*location, "--paged", "--scan-stats", sql=
+                   "SELECT EXISTS(SELECT 1/0 FROM t)")
+        assert proc.stdout.splitlines()[-1] == "TRUE" and counter(proc, "base_rows") == 1
+        proc = run(*location, "--paged", "--scan-stats", sql=
+                   "SELECT value FROM generate_series(1,1000) WHERE value IN (SELECT id FROM t LIMIT 3)")
+        assert proc.stdout.splitlines()[1:] == ["1", "2", "3"]
+        assert counter(proc, "base_rows") == 3
         # Both references share one execution. Include nested reads in page counters.
         proc = run(*location, "--paged", "--scan-stats", sql=
                    "WITH q AS (SELECT id FROM t LIMIT 5) "

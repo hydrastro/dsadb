@@ -42,6 +42,7 @@ typedef struct db_value {
         } basic;
         struct { size_t width; int comparison; } row_test;
         db_number_t num;
+        struct db_derived *query;
         db_temporal_t temporal;
         struct { unsigned char precision, scale, smallint; } cast;
     } u;
@@ -110,7 +111,7 @@ typedef enum db_op {
     OP_BITAND, OP_BITOR, OP_BITXOR, OP_BITNOT, OP_BIT_COUNT,
     OP_YEAR, OP_MONTH, OP_DAY, OP_QUARTER, OP_DOY, OP_ISODOW, OP_WEEK, OP_ISOYEAR,
     OP_HOUR, OP_MINUTE, OP_SECOND, OP_MICROSECOND,
-    OP_MAKE_DATE, OP_MAKE_TIME, OP_MAKE_TIMESTAMP, OP_DATE_TRUNC, OP_TIMESTAMPADD, OP_TIMESTAMPDIFF, OP_LAST_DAY, OP_DAYS_IN_MONTH, OP_LEAP_YEAR
+    OP_MAKE_DATE, OP_MAKE_TIME, OP_MAKE_TIMESTAMP, OP_DATE_TRUNC, OP_TIMESTAMPADD, OP_TIMESTAMPDIFF, OP_LAST_DAY, OP_DAYS_IN_MONTH, OP_LEAP_YEAR, OP_SUBQUERY
 } db_op_t;
 
 typedef enum db_time_unit {
@@ -218,7 +219,15 @@ typedef struct db_join_key {
 
 /* A nested query owns a private, unindexed result relation. The parent
  * numbers its placeholders in SQL order, interleaved with local ones. */
+typedef enum db_source_kind {
+    SOURCE_TABLE, SOURCE_SCALAR, SOURCE_EXISTS, SOURCE_ANY, SOURCE_ALL
+} db_source_kind_t;
+
 typedef struct db_derived {
+    db_source_kind_t kind;
+    db_op_t comparison;
+    size_t nulls;
+    int exists;
     struct db_derived *next, *outer;
     int ready;
     db_stmt_t *query;
@@ -372,7 +381,8 @@ struct db_stmt {
     db_kind_t kind;
     db_state_t state;
     int uses_clock;
-    int binding_types_valid, values_query;
+    int binding_types_valid, values_query, existence_only;
+    size_t batch_capacity;
     db_temporal_t clock_value;
     db_chunk_t *chunks, *text_chunks;
     ds_vec_t columns;              /* db_column_t, CREATE only */
@@ -557,6 +567,8 @@ char *db_arena_copy(db_stmt_t *stmt, const char *text, size_t size);
 int db_progress_stop(db_t *db);
 #define DB_INTERRUPTED(db) ((db)->progress && --(db)->progress_remaining == 0 && db_progress_stop(db))
 db_status_t db_prepare_profile(db_stmt_t *s);
+db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argument,
+                        size_t offset, db_value_t *out);
 db_status_t db_derived_schema(db_derived_t *d, char *alias, char **names, size_t count);
 void db_add_page_stats(db_page_scan_stats_t *to, const db_page_scan_stats_t *from);
 db_status_t db_statement_new(db_t *db, db_stmt_t **out);
