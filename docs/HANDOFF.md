@@ -1,3 +1,65 @@
+# Continuing from 0.67.0
+
+Intervals live in src/interval.c. Values use u.num: months at scale 0
+(DB_INTERVAL_YM) or seconds at scale 6 (DB_INTERVAL_DT), so comparison,
+hashing, spill files and AVG reuse the decimal code. Qualifiers exist only
+in types: a column's or CAST's `precision` byte holds start*16+end and its
+`scale` the seconds precision; `db_interval_assign` truncates or rounds to
+them. `db_interval_arithmetic_type` gives result types (value.c calls it
+before the temporal rules), `db_interval_arithmetic` evaluates, and
+`db_add_months` (temporal.c) clamps days. Result vectors format intervals
+as text and `db_vector_cell` parses them back.
+
+Not yet done: interval leading-precision checks, interval_type in
+information_schema, ABS of intervals.
+
+# Continuing from 0.66.0
+
+`unicode_case` (string.c) handles UPPER/LOWER/INITCAP for non-ASCII UTF-8.
+The function forms of LTRIM/RTRIM/BTRIM set `value.u.basic.integer` to 1
+(a set of characters), unlike TRIM(... FROM ...); plan.c compares that
+flag when matching expressions.
+
+# Continuing from 0.65.0
+
+TABLESAMPLE is parsed in `from_clause` (`sample_clause`) into OP_SAMPLE
+over `ROW_ID(alias)`, ANDed into WHERE (or the ON of a LEFT JOIN);
+`sample` in scalar.c decides per row, and `db_execute_at` draws
+`stmt->sample_seed` from `db->random` when no REPEATABLE is given. FETCH
+PERCENT keeps `stmt->percent`; `db_execute_at` resets `limit` and
+`percent_limit` (select.c) sets it after materialization from the sort's
+row count. CORRESPONDING gives a set node `left_map`/`right_map`; `operand`
+(set.c) permutes child rows and `set_column_name` names the outputs.
+
+# Continuing from 0.64.0
+
+SEARCH and CYCLE: `derived_source` (sql.c) looks past the recursive body for
+the clauses, then `search_projections` appends the parent's sequence, mark
+and path to every arm (`CAST(NULL AS ...)` in arms without the recursive
+reference, `alias.column` in the others; `recursion.alias` is set by
+`from_clause`). `bind_search_cycle` records their positions in
+`db_derived_t.search`. `materialize_recursive` (db.c) rewrites them per row
+(`search_row`, `key_bytes`, `hex_key`) and keeps marked rows out of the
+working table.
+
+# Continuing from 0.63.0
+
+Regular expressions live in src/regex.c: a parser into `rx_node_t`
+trees, code generation (`gen`) into `rx_inst_t` programs, a Pike VM
+(`pike`, `add_thread`) and a backtracking executor (`backtrack`) used only
+when the pattern has back-references; MARK/CHECK registers stop empty loop
+iterations there. Character classes are sorted code point ranges with an
+ASCII bitmap; case-insensitive sets are closed over the simple case
+mappings before any complement. The SQL functions are OP_LIKE_REGEX to
+OP_TRANSLATE_REGEX with fixed operand layouts filled by the parser
+(`regex_call`, `regexp_alias` in sql.c); `value.u.basic.integer` carries
+USING OCTETS (bit 0) and "occurrence 0 means all" (bit 1). `db->regex_cache`
+keeps up to 16 compiled patterns with their thread buffers. Unicode tables
+are generated: `python3 scripts/unicode_tables.py > src/unicode_data.c`.
+
+Not yet done: Unicode block escapes, a DFA for long subjects, Unicode case
+mapping for UPPER/LOWER (still ASCII; the tables are now there).
+
 # Continuing from 0.62.0
 
 Deferrable foreign keys carry `deferrable`, `initially_deferred` and the

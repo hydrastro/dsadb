@@ -5108,6 +5108,393 @@ static void test_deferred_constraints(void)
     printf("deferred constraint allocation failures checked: %lu\n", (unsigned long)failures);
 }
 
+static void regex_sweep_db(fault_allocator_t *fault, db_config_t *config, db_t **out)
+{
+    db_t *db;
+    (void)fault;
+    db = open_db(config);
+    execute(db, "CREATE TABLE p(id INT PRIMARY KEY, name TEXT, mail TEXT)");
+    execute(db, "INSERT INTO p VALUES (1, 'Ada Lovelace', 'ada@example'), (2, 'Anna', 'anna@math'), (3, 'Bob', NULL)");
+    *out = db;
+}
+
+static void test_regex(void)
+{
+    char dir[] = "/tmp/dsadb-regex-XXXXXX", path[160], sql[2048];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_memory_stats_t stats;
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t nth, failures, used;
+    int i;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    regex_sweep_db(&fault, &config, &db);
+    /* The five functions, with flags, groups, occurrences and NULLs. */
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM p WHERE name LIKE_REGEX '^A'", DB_INTEGER, 2);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM p WHERE name LIKE_REGEX '^a' FLAG 'i'", DB_INTEGER, 2);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM p WHERE mail NOT LIKE_REGEX 'example$'", DB_INTEGER, 1);
+    scalar(db, "SELECT SUM(OCCURRENCES_REGEX('[aeiou]' FLAG 'i' IN name)) FROM p", DB_INTEGER, 9);
+    scalar(db, "SELECT POSITION_REGEX(AFTER '@' IN mail) FROM p WHERE id = 2", DB_INTEGER, 6);
+    scalar(db, "SELECT SUBSTRING_REGEX('@(.+)$' IN mail GROUP 1) = 'math' FROM p WHERE id = 2", DB_BOOLEAN, 1);
+    scalar(db, "SELECT TRANSLATE_REGEX('(\\w+) (\\w+)' IN name WITH '$2, $1') = 'Lovelace, Ada' FROM p WHERE id = 1",
+           DB_BOOLEAN, 1);
+    scalar(db, "SELECT TRANSLATE_REGEX('a' FLAG 'i' IN name WITH '_' OCCURRENCE 2) = 'Ad_ Lovelace' FROM p "
+               "WHERE id = 1", DB_BOOLEAN, 1);
+    scalar(db, "SELECT SUBSTRING_REGEX('x' IN name) FROM p WHERE id = 1", DB_NULL, 0);
+    scalar(db, "SELECT POSITION_REGEX('é' IN 'été' OCCURRENCE 2)", DB_INTEGER, 3);
+    scalar(db, "SELECT POSITION_REGEX('é' IN 'été' USING OCTETS OCCURRENCE 2)", DB_INTEGER, 4);
+    scalar(db, "SELECT 'ÉTÉ' LIKE_REGEX '^\\p{Lu}+$' AND 'été' LIKE_REGEX '^ÉTÉ$' FLAG 'i'", DB_BOOLEAN, 1);
+    scalar(db, "SELECT REGEXP_COUNT('banana', 'an') * 10 + REGEXP_INSTR('banana', 'an', 1, 2, 1)", DB_INTEGER, 26);
+    /* Back-references use the backtracking executor. */
+    scalar(db, "SELECT 'abcabc' LIKE_REGEX '^(abc)\\1$' AND NOT 'abcabd' LIKE_REGEX '^(abc)\\1$'", DB_BOOLEAN, 1);
+    scalar(db, "SELECT OCCURRENCES_REGEX('(a*)*\\1' IN 'aaa') > 0", DB_BOOLEAN, 1);
+    expect_error(db, "SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' LIKE_REGEX '^(x?)(a|a)*\\1b'", DB_LIMIT);
+    scalar(db, "SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' LIKE_REGEX '^(x?)(a|a)*b'", DB_BOOLEAN, 0);
+    /* Errors. */
+    expect_error(db, "SELECT 'a' LIKE_REGEX '(a'", DB_SYNTAX);
+    expect_error(db, "SELECT 'a' LIKE_REGEX 'a' FLAG 'g'", DB_SYNTAX);
+    expect_error(db, "SELECT 'a' LIKE_REGEX '\\p{IsBasicLatin}'", DB_SYNTAX);
+    expect_error(db, "SELECT TRANSLATE_REGEX('a' IN 'a' WITH '$')", DB_SYNTAX);
+    expect_error(db, "SELECT SUBSTRING_REGEX('(a)' IN 'a' GROUP 2)", DB_RANGE);
+    expect_error(db, "SELECT POSITION_REGEX('a' IN 'a' OCCURRENCE 0)", DB_RANGE);
+    expect_error(db, "SELECT OCCURRENCES_REGEX('a' IN 'a' FROM 0)", DB_RANGE);
+    expect_error(db, "SELECT OCCURRENCES_REGEX('a' IN 'é' FROM 2 USING OCTETS)", DB_RANGE);
+    expect_error(db, "SELECT 'a' LIKE_REGEX 'a{100001}'", DB_LIMIT);
+    expect_error(db, "SELECT 'a' LIKE_REGEX '((((a){20}){20}){20}){20}'", DB_LIMIT);
+    expect_error(db, "SELECT UNHEX('FF') LIKE_REGEX 'a'", DB_TYPE);
+    expect_error(db, "SELECT 1 LIKE_REGEX 'a'", DB_TYPE);
+    strcpy(sql, "SELECT 'a' LIKE_REGEX '");
+    for (i = 0; i < 250; i++) strcat(sql, "(");
+    strcat(sql, "a");
+    for (i = 0; i < 250; i++) strcat(sql, ")");
+    strcat(sql, "'");
+    expect_error(db, sql, DB_LIMIT);
+    /* At most 16 compiled patterns stay cached. */
+    for (i = 0; i < 20; i++) {
+        sprintf(sql, "SELECT 'a5' LIKE_REGEX 'a%d|a5'", i + 100);
+        scalar(db, sql, DB_BOOLEAN, 1);
+    }
+    db_memory_stats(db, &stats);
+    used = stats.used;
+    for (i = 20; i < 80; i++) {
+        sprintf(sql, "SELECT 'a5' LIKE_REGEX 'a%d|a5'", i + 100);
+        scalar(db, sql, DB_BOOLEAN, 1);
+    }
+    db_memory_stats(db, &stats);
+    CHECK(stats.used <= used + 1024);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    /* Every allocation failure, from compiling to building results. */
+    failures = 0;
+    for (nth = 1; nth < 400; nth++) {
+        regex_sweep_db(&fault, &config, &db);
+        fault.calls = 0; fault.fail_at = nth;
+        s = NULL;
+        status = db_prepare(db, "SELECT TRANSLATE_REGEX('(\\w+)@(\\w+)' IN mail WITH '$2 at $1'), "
+                                "SUBSTRING_REGEX('[a-z]+' FLAG 'i' IN name OCCURRENCE 2), "
+                                "OCCURRENCES_REGEX('a' IN name), POSITION_REGEX(AFTER '(.)\\1' IN name), "
+                                "name LIKE_REGEX '\\p{Lu}' FROM p", &s);
+        if (status == DB_OK) status = db_execute(s);
+        if (status == DB_OK) {
+            while ((status = db_next(s, &b)) == DB_ROW) {}
+            if (status == DB_DONE) status = DB_OK;
+        }
+        fault.fail_at = 0;
+        db_finalize(s);
+        CHECK(status == DB_NOMEM || status == DB_OK);
+        close_db(db);
+        CHECK(!fault.blocks && !fault.bytes);
+        if (status == DB_OK) break;
+        failures++;
+    }
+    CHECK(nth < 400);
+    /* Patterns in CHECK constraints and views are kept as SQL text. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE m(id INT PRIMARY KEY, mail TEXT CHECK (mail LIKE_REGEX '^[^@ ]+@[^@ ]+$'))");
+    execute(db, "CREATE VIEW domains AS SELECT SUBSTRING_REGEX('@(.*)' IN mail GROUP 1) AS domain FROM m");
+    execute(db, "INSERT INTO m VALUES (1, 'x@y')");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    expect_error(db, "INSERT INTO m VALUES (2, 'no at sign')", DB_CONSTRAINT);
+    scalar(db, "SELECT domain = 'y' FROM domains", DB_BOOLEAN, 1);
+    close_db(db);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("regular expression allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_search_cycle(void)
+{
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t nth, before, failures;
+    const char *walk;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE e(src INT, dst INT)");
+    execute(db, "INSERT INTO e VALUES (1, 2), (2, 3), (3, 1), (2, 4)");
+    /* The row closing a cycle is returned, marked, and not expanded. */
+    scalar(db, "WITH RECURSIVE w(n) AS (SELECT 1 UNION ALL SELECT e.dst FROM w JOIN e ON e.src = w.n) "
+               "CYCLE n SET c USING p SELECT CAST(COUNT(*) AS INT) FROM w", DB_INTEGER, 5);
+    scalar(db, "WITH RECURSIVE w(n) AS (SELECT 1 UNION ALL SELECT e.dst FROM w JOIN e ON e.src = w.n) "
+               "CYCLE n SET c TO 'Y' DEFAULT 'N' USING p SELECT CAST(COUNT(*) AS INT) FROM w WHERE c = 'Y'",
+           DB_INTEGER, 1);
+    walk = "WITH RECURSIVE w(n, d) AS (SELECT 1, 0 UNION ALL SELECT e.dst, w.d + 1 FROM w JOIN e ON e.src = w.n) "
+           "SEARCH DEPTH FIRST BY n SET o CYCLE n SET c USING p "
+           "SELECT STRING_AGG(CAST(n AS TEXT), ',' ORDER BY o) = '1,2,3,1,4' FROM w";
+    scalar(db, walk, DB_BOOLEAN, 1);
+    scalar(db, "WITH RECURSIVE w(n, d) AS (SELECT 1, 0 UNION ALL SELECT e.dst, w.d + 1 FROM w JOIN e ON e.src = w.n "
+               "WHERE w.d < 3) SEARCH BREADTH FIRST BY n SET o "
+               "SELECT STRING_AGG(CAST(n AS TEXT), ',' ORDER BY o) = '1,2,3,4,1' FROM w", DB_BOOLEAN, 1);
+    /* Views keep the clauses in their text. */
+    execute(db, "CREATE VIEW reach AS WITH RECURSIVE w(n) AS (SELECT 1 UNION SELECT e.dst FROM w "
+                "JOIN e ON e.src = w.n) CYCLE n SET c USING p SELECT n, c FROM w");
+    scalar(db, "SELECT CAST(COUNT(DISTINCT n) AS INT) FROM reach WHERE NOT c", DB_INTEGER, 4);
+    expect_error(db, "WITH RECURSIVE w(n) AS (SELECT 1) CYCLE n SET c USING p SELECT * FROM w", DB_SYNTAX);
+    expect_error(db, "WITH RECURSIVE w(n) AS (SELECT 1 UNION ALL SELECT n FROM w) CYCLE x SET c USING p "
+                     "SELECT * FROM w", DB_NOT_FOUND);
+    failures = 0;
+    scalar(db, walk, DB_BOOLEAN, 1);
+    for (nth = 1; nth < 400; nth++) {
+        before = fault.bytes;
+        fault.calls = 0; fault.fail_at = nth;
+        s = NULL;
+        status = db_prepare(db, walk, &s);
+        if (status == DB_OK) status = db_execute(s);
+        if (status == DB_OK) {
+            while ((status = db_next(s, &b)) == DB_ROW) {}
+            if (status == DB_DONE) status = DB_OK;
+        }
+        fault.fail_at = 0;
+        db_finalize(s);
+        CHECK(status == DB_NOMEM || status == DB_OK);
+        CHECK(before == fault.bytes);
+        if (status == DB_OK) break;
+        failures++;
+    }
+    CHECK(nth < 400);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("SEARCH and CYCLE allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static size_t statement_rows(db_stmt_t *s)
+{
+    const db_batch_t *b;
+    db_status_t status;
+    size_t count;
+    CHECK(db_execute(s) == DB_OK);
+    count = 0;
+    while ((status = db_next(s, &b)) == DB_ROW) count += b->row_count;
+    CHECK(status == DB_DONE);
+    db_reset(s);
+    return count;
+}
+
+static void test_query_extras(void)
+{
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t nth, before, failures, first;
+    const char *sql;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, v INT, w TEXT)");
+    execute(db, "INSERT INTO t SELECT x, x % 7, CAST(x AS TEXT) FROM generate_series(1, 500) AS g(x)");
+    execute(db, "CREATE TABLE u(w TEXT, id INT)");
+    execute(db, "INSERT INTO u VALUES ('1', 1), ('x', 900)");
+    /* FETCH PERCENT re-counts on every execution, with a bound percentage. */
+    s = prepare(db, "SELECT id FROM t ORDER BY id FETCH FIRST ? PERCENT ROWS ONLY");
+    CHECK(db_bind_integer(s, 1, 10) == DB_OK);
+    CHECK(statement_rows(s) == 50);
+    CHECK(statement_rows(s) == 50);
+    CHECK(db_bind_decimal(s, 1, "0.5") == DB_OK);
+    CHECK(statement_rows(s) == 3);
+    CHECK(db_bind_double(s, 1, 99.9) == DB_OK);
+    CHECK(statement_rows(s) == 500);
+    CHECK(db_bind_integer(s, 1, -1) == DB_OK);
+    CHECK(db_execute(s) == DB_OK);
+    CHECK(db_next(s, &b) == DB_RANGE);
+    db_finalize(s);
+    execute(db, "INSERT INTO t VALUES (501, 0, '501')");
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM (SELECT v FROM t ORDER BY v FETCH FIRST 1 PERCENT ROWS WITH TIES) q",
+           DB_INTEGER, 72);
+    expect_error(db, "SELECT id FROM t FETCH FIRST 5 PERCENT ROWS ONLY", DB_SYNTAX);
+    /* Unicode simple case mappings and character-set trims. */
+    scalar(db, "SELECT UPPER('straße ǆ') = 'STRAßE Ǆ' AND LOWER('İSTANBUL') = 'istanbul' AND "
+               "INITCAP('élan 3d-été') = 'Élan 3d-Été'", DB_BOOLEAN, 1);
+    scalar(db, "SELECT BTRIM('xyhiyx', 'xy') = 'hi' AND LTRIM('€€a', '€') = 'a' AND RTRIM('a  ') = 'a'",
+           DB_BOOLEAN, 1);
+    /* CORRESPONDING matches columns by name. */
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM (SELECT * FROM t UNION CORRESPONDING SELECT * FROM u) q",
+           DB_INTEGER, 502);
+    scalar(db, "SELECT CAST(SUM(id) AS INT) FROM (SELECT * FROM t INTERSECT CORRESPONDING BY (id, w) "
+               "SELECT * FROM u) q", DB_INTEGER, 1);
+    expect_error(db, "SELECT v FROM t UNION CORRESPONDING SELECT w FROM u", DB_TYPE);
+    /* TABLESAMPLE: REPEATABLE samples repeat; plain ones are redrawn. */
+    sql = "SELECT id FROM t TABLESAMPLE BERNOULLI (50) REPEATABLE (11)";
+    s = prepare(db, sql);
+    first = statement_rows(s);
+    CHECK(first > 150 && first < 350);
+    CHECK(statement_rows(s) == first);
+    db_finalize(s);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t TABLESAMPLE SYSTEM (100)", DB_INTEGER, 501);
+    expect_error(db, "SELECT id FROM t TABLESAMPLE BERNOULLI (200)", DB_RANGE);
+    expect_error(db, "SELECT id FROM (SELECT id FROM t) q TABLESAMPLE BERNOULLI (5)", DB_SYNTAX);
+    failures = 0;
+    execute(db, "CREATE TABLE small(id INT PRIMARY KEY, w TEXT)");
+    execute(db, "INSERT INTO small SELECT x, CAST(x AS TEXT) FROM generate_series(1, 12) AS g(x)");
+    sql = "SELECT * FROM (SELECT id, w FROM small TABLESAMPLE BERNOULLI (60) REPEATABLE (5) "
+          "UNION ALL CORRESPONDING SELECT * FROM u) q ORDER BY id FETCH FIRST 40 PERCENT ROWS ONLY";
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM (SELECT * FROM (SELECT id, w FROM small TABLESAMPLE BERNOULLI (60) "
+               "REPEATABLE (5) UNION ALL CORRESPONDING SELECT * FROM u) q ORDER BY id FETCH FIRST 40 PERCENT ROWS ONLY) r",
+           DB_INTEGER, 6);
+    for (nth = 1; nth < 400; nth++) {
+        before = fault.bytes;
+        fault.calls = 0; fault.fail_at = nth;
+        s = NULL;
+        status = db_prepare(db, sql, &s);
+        if (status == DB_OK) status = db_execute(s);
+        if (status == DB_OK) {
+            while ((status = db_next(s, &b)) == DB_ROW) {}
+            if (status == DB_DONE) status = DB_OK;
+        }
+        fault.fail_at = 0;
+        db_finalize(s);
+        CHECK(status == DB_NOMEM || status == DB_OK);
+        CHECK(before == fault.bytes);
+        if (status == DB_OK) break;
+        failures++;
+    }
+    CHECK(nth < 400);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("CORRESPONDING, PERCENT and TABLESAMPLE allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_intervals(void)
+{
+    char dir[] = "/tmp/dsadb-interval-XXXXXX", path[160];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_sort_stats_t stats;
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t nth, before, failures, rows, i;
+    double previous, current;
+    const char *sql;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    scalar(db, "SELECT INTERVAL '1-2' YEAR TO MONTH + INTERVAL '10' MONTH = INTERVAL '2' YEAR", DB_BOOLEAN, 1);
+    scalar(db, "SELECT DATE '2026-01-31' + INTERVAL '1' MONTH = DATE '2026-02-28'", DB_BOOLEAN, 1);
+    scalar(db, "SELECT TIMESTAMP '2026-01-02 00:00:00' - TIMESTAMP '2026-01-01 12:00:00' = INTERVAL '12' HOUR",
+           DB_BOOLEAN, 1);
+    scalar(db, "SELECT EXTRACT(MINUTE FROM INTERVAL '1 02:03:04' DAY TO SECOND)", DB_INTEGER, 3);
+    scalar(db, "SELECT CAST(INTERVAL '90' MINUTE AS TEXT) = '01:30:00'", DB_BOOLEAN, 1);
+    expect_error(db, "SELECT INTERVAL '1' DAY + INTERVAL '1' MONTH", DB_TYPE);
+    expect_error(db, "SELECT INTERVAL '1-12' YEAR TO MONTH", DB_RANGE);
+    /* An external sort orders interval keys. */
+    execute(db, "CREATE TABLE iv(id INT, d INTERVAL DAY TO SECOND)");
+    execute(db, "INSERT INTO iv SELECT x, CAST(CAST((x * 7919) % 2003 - 1000 AS TEXT) || ' seconds' AS INTERVAL) "
+                "FROM generate_series(1, 3000) AS g(x)");
+    db_set_sort_memory(db, 4096);
+    s = prepare(db, "SELECT EXTRACT(EPOCH FROM d) FROM iv ORDER BY d");
+    CHECK(db_execute(s) == DB_OK);
+    rows = 0;
+    previous = -1e18;
+    while ((status = db_next(s, &b)) == DB_ROW) {
+        for (i = 0; i < b->row_count; i++) {
+            current = strtod(b->columns[0].texts[i].data, NULL);
+            CHECK(current >= previous);
+            previous = current;
+            rows++;
+        }
+    }
+    CHECK(status == DB_DONE && rows == 3000);
+    db_sort_stats(s, &stats);
+    CHECK(stats.method == DB_SORT_EXTERNAL);
+    db_finalize(s);
+    db_set_sort_memory(db, 1048576);
+    /* Allocation failures from parsing through aggregation. */
+    sql = "SELECT SUM(d), AVG(d), MAX(d) - MIN(d), CAST('3 days' AS INTERVAL) * 2, "
+          "TIMESTAMP '2026-03-31 10:00:00' - INTERVAL '1' MONTH FROM iv WHERE d > INTERVAL '-10' MINUTE";
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM iv WHERE d > INTERVAL '-10' MINUTE", DB_INTEGER, 2400);
+    failures = 0;
+    for (nth = 1; nth < 400; nth++) {
+        before = fault.bytes;
+        fault.calls = 0; fault.fail_at = nth;
+        s = NULL;
+        status = db_prepare(db, sql, &s);
+        if (status == DB_OK) status = db_execute(s);
+        if (status == DB_OK) {
+            while ((status = db_next(s, &b)) == DB_ROW) {}
+            if (status == DB_DONE) status = DB_OK;
+        }
+        fault.fail_at = 0;
+        db_finalize(s);
+        CHECK(status == DB_NOMEM || status == DB_OK);
+        CHECK(before == fault.bytes);
+        if (status == DB_OK) break;
+        failures++;
+    }
+    CHECK(nth < 400);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    /* Interval columns survive the log, a checkpoint and reopening. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE p(id INT PRIMARY KEY, a INTERVAL YEAR TO MONTH, "
+                "b INTERVAL HOUR TO SECOND(2) DEFAULT INTERVAL '5' MINUTE)");
+    execute(db, "INSERT INTO p VALUES (1, INTERVAL '-1-6' YEAR TO MONTH, INTERVAL '25:00:00.125' HOUR TO SECOND)");
+    execute(db, "INSERT INTO p (id, a) VALUES (2, INTERVAL '999999' MONTH)");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    scalar(db, "SELECT CAST(b AS TEXT) = '1 01:00:00.13' FROM p WHERE id = 1", DB_BOOLEAN, 1);
+    scalar(db, "SELECT b = INTERVAL '300' SECOND AND a = INTERVAL '999999' MONTH FROM p WHERE id = 2", DB_BOOLEAN, 1);
+    execute(db, "CHECKPOINT");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    CHECK(db_integrity_check(db) == DB_OK);
+    scalar(db, "SELECT EXTRACT(YEAR FROM a) FROM p WHERE id = 1", DB_INTEGER, -1);
+    close_db(db);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("interval allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
 static void test_sequences(void)
 {
     const char *sql[] = {
@@ -5700,6 +6087,10 @@ int main(void)
     test_indexes();
     test_sql_extras();
     test_deferred_constraints();
+    test_regex();
+    test_search_cycle();
+    test_query_extras();
+    test_intervals();
     test_sequences();
     test_lateral();
     test_ordered_aggregates();

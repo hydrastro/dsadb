@@ -1,4 +1,4 @@
-# DSA DB 0.63.0
+# DSA DB 0.68.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -13,6 +13,141 @@ for parallel reads. For remote hosts, see the [network benchmark guide](bench/ne
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Intervals
+
+```sql
+CREATE TABLE trips(id INTEGER, took INTERVAL HOUR TO MINUTE, term INTERVAL YEAR TO MONTH);
+INSERT INTO trips VALUES (1, INTERVAL '2:30' HOUR TO MINUTE, INTERVAL '1-6' YEAR TO MONTH);
+SELECT DATE '2026-01-31' + INTERVAL '1' MONTH;             -- 2026-02-28
+SELECT TIMESTAMP '2026-01-02 06:00:00' - TIMESTAMP '2026-01-01 00:00:00';  -- 1 06:00:00
+SELECT AVG(took), SUM(took) FROM trips WHERE took > INTERVAL '90' MINUTE;
+SELECT INTERVAL '1 day 2 hours', CAST('3 weeks' AS INTERVAL), EXTRACT(HOUR FROM took) FROM trips;
+SELECT SUM(v) OVER (ORDER BY at RANGE BETWEEN INTERVAL '1' HOUR PRECEDING AND CURRENT ROW) FROM events;
+```
+
+`INTERVAL YEAR TO MONTH` and `INTERVAL DAY TO SECOND` (SQL:2023 F052)
+are two types: a year-month interval counts months, a day-time interval
+counts seconds to the microsecond, and the two never mix. Columns, CASTs
+and literals take any qualifier — `YEAR`, `YEAR TO MONTH`, `MONTH`, `DAY`,
+`DAY TO HOUR|MINUTE|SECOND`, `HOUR`, `HOUR TO MINUTE|SECOND`, `MINUTE`,
+`MINUTE TO SECOND`, `SECOND`, with `(p)` leading and `(s)` fractional
+seconds precisions — which decides how text is read and what an
+assignment keeps: trailing fields are truncated and seconds rounded to
+the precision. A bare `INTERVAL` is DAY TO SECOND. Literals use the
+qualifier's format (`'2-6' YEAR TO MONTH`, `'3 12:30:45.5' DAY TO SECOND`)
+or quantities with units (`'1 year 2 months'`, `'1.5 hours'`,
+`'3 days 04:05:06'`). Values print as `[-]Y-M` or `[-][D ]HH:MM:SS[.f]`.
+
+Intervals add and subtract, negate, multiply and divide by numbers
+(months truncate toward zero, seconds round to microseconds), compare,
+group, sort, index and aggregate with SUM, AVG, MIN and MAX. Adding a
+year-month interval to a DATE or TIMESTAMP keeps the day within the month
+(January 31 plus one month is February 28); a DATE plus a day-time
+interval is a TIMESTAMP, and a TIME wraps around midnight. TIMESTAMP and
+TIME differences are DAY TO SECOND intervals, while DATE - DATE still
+counts days. EXTRACT reads YEAR and MONTH or DAY, HOUR, MINUTE, SECOND
+and EPOCH, each with the interval's sign, and RANGE window frames over
+datetime keys take interval offsets. Months stay below 10^9 and seconds
+below 10^14.
+
+### Unicode case mapping and trims
+
+`UPPER`, `LOWER` and `INITCAP` map every Unicode letter with the simple
+case mappings of Unicode 15.1 (one character to one character: `ß` stays
+`ß`, `İ` lowers to `i`); text that is not valid UTF-8 keeps the ASCII
+rules. `LTRIM(text, characters)`, `RTRIM(text, characters)` and
+`BTRIM(text [, characters])` (SQL:2023 T056) remove any of the given
+characters from the start, the end or both; with one argument they remove
+spaces. `TRIM(LEADING|TRAILING|BOTH c FROM text)` still takes a single
+character, as the standard requires.
+
+### Sampling, percentages and CORRESPONDING
+
+```sql
+SELECT AVG(amount) FROM orders TABLESAMPLE BERNOULLI (5) REPEATABLE (42);
+SELECT * FROM orders TABLESAMPLE SYSTEM (1);
+SELECT * FROM scores ORDER BY points DESC FETCH FIRST 10 PERCENT ROWS WITH TIES;
+SELECT * FROM staff UNION CORRESPONDING SELECT * FROM contractors;
+SELECT * FROM a EXCEPT CORRESPONDING BY (id, email) SELECT * FROM b;
+```
+
+`TABLESAMPLE BERNOULLI (p)` keeps each row of a base table with
+probability p percent, `SYSTEM (p)` each block of 64 row IDs (SQL:2023
+T613). Decisions hash the row ID with the `REPEATABLE (seed)` value, so a
+repeatable sample stays the same while rows are added or removed around
+it; without REPEATABLE every execution draws a new seed. Sampling the
+inner side of a LEFT JOIN happens before null extension; RIGHT and FULL
+joins of a sampled table are refused. `FETCH FIRST p PERCENT ROWS ONLY |
+WITH TIES` (F866) returns ceil(p × n / 100) rows of the n ordered rows,
+computed exactly, after OFFSET; it requires ORDER BY, and p may be a
+parameter. `UNION`, `INTERSECT` and `EXCEPT` take `CORRESPONDING [BY
+(columns)]` (F301, F302): operands are matched by column name, in the
+left operand's order.
+
+### SEARCH and CYCLE in recursive queries
+
+```sql
+WITH RECURSIVE reach(node, depth) AS (
+  SELECT 1, 0
+  UNION ALL
+  SELECT e.dst, r.depth + 1 FROM reach AS r JOIN edges AS e ON e.src = r.node)
+  SEARCH DEPTH FIRST BY node SET visit
+  CYCLE node SET looped USING trail
+SELECT node, depth, looped FROM reach ORDER BY visit;
+```
+
+`SEARCH DEPTH FIRST` or `SEARCH BREADTH FIRST BY cols SET name` (SQL:2023
+T131) adds a column whose order is the depth-first or breadth-first order
+of the walk. `CYCLE cols SET mark [TO value DEFAULT value] USING path`
+marks a row whose CYCLE values already appear on its path and does not
+expand it, so a walk over a cyclic graph ends. Without TO and DEFAULT the
+mark is a BOOLEAN (T133); otherwise the values are text, boolean or
+integer literals. The sequence and path are opaque TEXT keys for ordering
+and comparison: each element is the hexadecimal of an order-preserving
+encoding of the BY or CYCLE values (NULL first), followed by `/`. The arms
+must be SELECTs that each name the recursive query once in FROM.
+
+### Regular expressions
+
+```sql
+SELECT name FROM people WHERE name LIKE_REGEX '^[A-Z]' FLAG 'i';
+SELECT OCCURRENCES_REGEX('a' IN 'banana'),                         -- 3
+       POSITION_REGEX(AFTER 'an' IN 'banana' OCCURRENCE 2),        -- 6
+       SUBSTRING_REGEX('(\w+)@(\w+)' IN 'mail bob@example' GROUP 2), -- example
+       TRANSLATE_REGEX('(\w+) (\w+)' IN 'hello world' WITH '$2 $1'); -- world hello
+SELECT REGEXP_REPLACE(phone, '[^0-9]', '') FROM contacts;
+```
+
+`LIKE_REGEX`, `OCCURRENCES_REGEX`, `POSITION_REGEX`, `SUBSTRING_REGEX` and
+`TRANSLATE_REGEX` (SQL:2023 F841–F847) take XQuery regular expressions:
+`.`, classes with ranges, negation and subtraction (`[a-z-[aeiou]]`),
+`\d \s \w \i \c` and their complements, Unicode categories `\p{Lu}` and
+`\P{N}`, groups and `(?:…)`, alternation, greedy and reluctant quantifiers
+(`*? +? ?? {m,n}?`), anchors `^ $` and back-references `\1`. `FLAG` takes
+`s` (dot matches newlines), `m` (anchors at lines), `i` (case-insensitive,
+with Unicode simple case mappings), `x` (ignore whitespace outside classes)
+and `q` (literal pattern). The functions accept `FROM start`, `USING
+CHARACTERS | OCTETS`, `OCCURRENCE n` (or `ALL` for TRANSLATE_REGEX, the
+default), `GROUP g`, `START | AFTER` and `WITH replacement`, where `$N`
+names a group and `\$` and `\\` are literal. Patterns may be computed per
+row. `REGEXP_LIKE`, `REGEXP_COUNT`, `REGEXP_INSTR`, `REGEXP_SUBSTR` and
+`REGEXP_REPLACE` take the same patterns with Oracle-style positional
+arguments; REGEXP_REPLACE replaces every match unless given an occurrence.
+
+Matching runs on Unicode code points (the subject must be UTF-8) with
+the priorities of a backtracking matcher: the leftmost match, preferring
+earlier alternatives and greedy or reluctant repetitions as written.
+Without back-references a Pike VM runs in time linear in the subject;
+with them a backtracking executor stops with `DB_LIMIT` after 20 million
+steps. After an empty match the next one starts at the same place only if
+it is not empty, as in Python 3.7 and later. A loop iteration that
+matches nothing ends the loop. Searches from `FROM start` see the subject
+from that position, so `^` matches there; positions are still counted
+from the start of the whole subject. Invalid patterns, flags or
+replacements raise `DB_SYNTAX`; bad positions, occurrences or groups
+`DB_RANGE`. Unicode block escapes (`\p{IsBasicLatin}`) are not supported.
+Up to 16 compiled patterns are cached per database.
 
 ### Deferred constraints
 
@@ -1492,7 +1627,7 @@ validated target. No C11 atomics, compiler TLS, variable-length arrays, or
 
 | Area | Implemented subset |
 | --- | --- |
-| Schema | `CREATE SEQUENCE`/`ALTER SEQUENCE`/`DROP SEQUENCE`, identity columns, `FOREIGN KEY`/`REFERENCES` with referential actions, `ALTER TABLE ... ADD/DROP CONSTRAINT`, `CREATE [UNIQUE] INDEX`/`DROP INDEX`, `CREATE TABLE`, `CREATE TABLE AS` from SELECT, TABLE or VALUES with optional `WITH [NO] DATA`, up to 64 columns, `INTEGER`/`INT`, `SMALLINT`, `BIGINT`, `DECIMAL`/`NUMERIC`, `TEXT`, `VARCHAR`, `CHAR`, `BOOLEAN`, `NOT NULL`, one integer `PRIMARY KEY` declared inline or as a table constraint, `IF NOT EXISTS` |
+| Schema | `INTERVAL YEAR TO MONTH`/`INTERVAL DAY TO SECOND` with qualifiers, `CREATE SEQUENCE`/`ALTER SEQUENCE`/`DROP SEQUENCE`, identity columns, `FOREIGN KEY`/`REFERENCES` with referential actions, `ALTER TABLE ... ADD/DROP CONSTRAINT`, `CREATE [UNIQUE] INDEX`/`DROP INDEX`, `CREATE TABLE`, `CREATE TABLE AS` from SELECT, TABLE or VALUES with optional `WITH [NO] DATA`, up to 64 columns, `INTEGER`/`INT`, `SMALLINT`, `BIGINT`, `DECIMAL`/`NUMERIC`, `TEXT`, `VARCHAR`, `CHAR`, `BOOLEAN`, `NOT NULL`, one integer `PRIMARY KEY` declared inline or as a table constraint, `IF NOT EXISTS` |
 | Writes | `INSERT INTO table [(col, ...)] VALUES (...)`, multiple rows, `INSERT … SELECT`, `DEFAULT VALUES`, `ON CONFLICT` with `DO NOTHING` or `DO UPDATE SET … [WHERE …]`, anonymous `?` bindings |
 | Mutations | `UPDATE table SET col=expr [, ...] [WHERE predicate]`, `DELETE FROM table [WHERE predicate]`, `MERGE INTO … USING … ON … WHEN [NOT] MATCHED …`, `RETURNING` |
 | Transactions | `START TRANSACTION`, `BEGIN`, `SET TRANSACTION` (isolation level, `READ ONLY`/`READ WRITE`), `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` |
@@ -1503,9 +1638,9 @@ validated target. No C11 atomics, compiler TLS, variable-length arrays, or
 | Ordering | Multi-key `ORDER BY` with expressions, output names or one-based ordinals, `ASC`/`DESC`, `NULLS FIRST`/`NULLS LAST` |
 | Windows | Ranking, offset, value and aggregate window functions, `PARTITION BY`, `ROWS`/`RANGE`/`GROUPS` frames with `EXCLUDE`, named `WINDOW` definitions, `QUALIFY` |
 | Expressions | Parentheses, unary `+`/`-`, `+ - * /`, `= <> != < <= > >=`, `AND OR NOT`, `IS [NOT] NULL` |
-| Predicates | `[NOT] BETWEEN`, `[NOT] IN` with a nonempty expression list, `[NOT] LIKE` with optional `ESCAPE` |
+| Predicates | `[NOT] BETWEEN`, `[NOT] IN` with a nonempty expression list, `[NOT] LIKE` with optional `ESCAPE`, `[NOT] SIMILAR TO`, `[NOT] LIKE_REGEX` with `FLAG` |
 | Conditional expressions | Searched and simple `CASE`, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST` |
-| Scalar functions | `ABS`, `SIGN`, `MOD`, remainder operator `%`, `TRIM`, `LTRIM`, `RTRIM`, `OCTET_LENGTH`, `CHAR_LENGTH`/`CHARACTER_LENGTH`, `SUBSTRING`, `POSITION` |
+| Scalar functions | `ABS`, `SIGN`, `MOD`, remainder operator `%`, `TRIM`, `LTRIM`, `RTRIM`, `OCTET_LENGTH`, `CHAR_LENGTH`/`CHARACTER_LENGTH`, `SUBSTRING`, `POSITION`, `OCCURRENCES_REGEX`, `POSITION_REGEX`, `SUBSTRING_REGEX`, `TRANSLATE_REGEX` and the `REGEXP_` forms |
 | Literals | Integers with `0x`/`0o`/`0b` prefixes and `_` separators, decimals, `1e3` approximate numbers, `TRUE`, `FALSE`, `NULL`, single-quoted text with doubled quotes and newline continuation, `U&'…'` with `UESCAPE`, `N'…'`, `DATE`/`TIME`/`TIMESTAMP` literals |
 | Names | ASCII unquoted identifiers folded to lowercase; double-quoted identifiers preserved; 1–63 bytes |
 | Plans | `EXPLAIN SELECT ...` and `db_explain()` |

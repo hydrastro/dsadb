@@ -171,7 +171,7 @@ static db_status_t check_schema(db_t *db, db_table_t *table)
     for (i = 0; i < width; i++) {
         column = (db_column_t *)ds_vec_at(&table->columns, i);
         if (!column->name || !*column->name || column->type < DB_INTEGER ||
-            column->type > DB_DOUBLE || column->primary != (i == table->primary) ||
+            column->type > DB_LAST_TYPE || column->primary != (i == table->primary) ||
             (column->primary && (!column->not_null ||
              (column->type != DB_INTEGER && column->type != DB_BIGINT))))
             return db_fail(db, DB_CORRUPT, 0, "invalid column metadata");

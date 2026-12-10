@@ -59,6 +59,20 @@ static int encode_time(long h, long m, long s, long us, db_temporal_t *v)
     return 1;
 }
 
+/* Add whole months, keeping the day within the new month. */
+int db_add_months(long day, double months, long *out)
+{
+    long y, m, d, last, total;
+    decode_date(day, &y, &m, &d);
+    if (months <= -120000.0 || months >= 120000.0) return 0;
+    total = (y - 1) * 12 + m - 1 + (long)months;
+    if (total < 0 || total >= 9999L * 12) return 0;
+    y = total / 12 + 1;
+    m = total % 12 + 1;
+    last = month_days(y, (int)m);
+    return encode_date(y, m, d < last ? d : last, out);
+}
+
 int db_is_temporal(int type)
 {
     return type == DB_DATE || type == DB_TIME || type == DB_TIMESTAMP;
@@ -508,6 +522,7 @@ db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
     } else if (ins->op == OP_MAKE_TIMESTAMP)
         return db_temporal_arithmetic(db,OP_ADD,args,args+1,ins->offset,out);
     else if (ins->op == OP_DATE_TRUNC) return truncate_value(db,ins->offset,args,out);
+    else if (db_is_interval(args->type)) return db_interval_extract(db,ins->op,args,ins->offset,out);
     else if (ins->op == OP_EPOCH) return epoch_seconds(db,args,ins->offset,out);
     else extract_field(ins->op,&args->u.temporal,out);
     return DB_OK;

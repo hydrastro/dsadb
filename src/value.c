@@ -31,6 +31,7 @@ db_status_t db_aggregate_type(db_t *db, db_aggregate_kind_t kind, int result,
         *out = result == DB_UNKNOWN ? DB_UNKNOWN : result;
         return DB_OK;
     }
+    if ((kind == AGG_SUM || kind == AGG_AVG) && db_is_interval(result)) { *out = result; return DB_OK; }
     if ((kind == AGG_SUM || kind == AGG_AVG || kind >= AGG_VAR_POP) &&
         !accepts(result, DB_INTEGER) && !db_is_wide(result) && result != DB_DOUBLE)
         return db_fail(db, DB_TYPE, offset, "aggregate requires numeric input");
@@ -136,6 +137,10 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                     a != DB_UNKNOWN && b != DB_UNKNOWN && !db_can_assign_type(a,b) && !db_can_assign_type(b,a))
                     return db_fail(stmt->db, DB_TYPE, ins->offset, "comparison operands have different types");
                 result = DB_BOOLEAN;
+            } else if (db_interval_arithmetic_type(ins->op, a, b) >= 0) {
+                result = db_interval_arithmetic_type(ins->op, a, b);
+            } else if (db_is_interval(a) || db_is_interval(b)) {
+                return db_fail(stmt->db, DB_TYPE, ins->offset, "unsupported interval arithmetic");
             } else if (db_is_temporal(a) || db_is_temporal(b)) {
                 result = db_temporal_arithmetic_type(ins->op,a,b);
                 if (result < 0)
@@ -237,7 +242,7 @@ int db_compare_values(const db_value_t *a, const db_value_t *b)
         y = db_to_double(b);
         return (x > y) - (x < y);
     }
-    if (db_is_wide(a->type) || db_is_wide(b->type)) return db_numeric_compare(a,b);
+    if (db_is_wide(a->type) || db_is_wide(b->type) || db_is_interval(a->type)) return db_numeric_compare(a,b);
     if (db_is_temporal(a->type)) {
         if (a->u.temporal.day != b->u.temporal.day)
             return a->u.temporal.day < b->u.temporal.day ? -1 : 1;
@@ -292,6 +297,10 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
         return DB_OK;
     }
     if (a->type == DB_NULL || (op >= OP_ADD && b->type == DB_NULL)) return DB_OK;
+    if ((op == OP_NEG || op == OP_POS || (op >= OP_ADD && op <= OP_DIV)) &&
+        (db_is_interval(a->type) || db_is_interval(b->type) ||
+         (op == OP_SUB && db_interval_arithmetic_type(op, a->type, b->type) == DB_INTERVAL_DT)))
+        return db_interval_arithmetic(db,op,a,b,offset,out);
     if ((op == OP_ADD || op == OP_SUB) && (db_is_temporal(a->type) || db_is_temporal(b->type)))
         return db_temporal_arithmetic(db,op,a,b,offset,out);
     if ((op == OP_POS || op == OP_NEG || (op >= OP_ADD && op <= OP_REM)) &&

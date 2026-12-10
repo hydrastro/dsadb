@@ -571,8 +571,8 @@ static db_status_t offset_value(db_stmt_t *s, const db_window_t *w, db_program_t
         return db_fail(s->db, DB_RANGE, w->offset, "frame offset must not be NULL");
     if (w->mode == FRAME_RANGE) {
         db_value_t zero;
-        if (!db_is_numeric(out->type))
-            return db_fail(s->db, DB_TYPE, w->offset, "RANGE offset must be numeric");
+        if (!db_is_numeric(out->type) && !db_is_interval(out->type))
+            return db_fail(s->db, DB_TYPE, w->offset, "RANGE offset must be numeric or an interval");
         db_value_clear(&zero);
         zero.type = DB_INTEGER;
         if (db_compare_values(out, &zero) < 0)
@@ -614,8 +614,17 @@ static db_status_t prepare_frame(window_ctx_t *c, const db_window_t *w, frame_in
         info->valued_hi = p;
     }
     if (info->valued_lo < info->valued_hi) {
-        int type;
+        int type, intervals;
         type = CELL(c, info->valued_lo, info->key_slot).type;
+        intervals = (w->start_offset && db_is_interval(info->start_value.type)) ||
+                    (w->end_offset && db_is_interval(info->end_value.type));
+        if (intervals) {
+            /* Datetime keys take interval offsets (T614). */
+            if ((w->start_offset && db_interval_arithmetic_type(OP_ADD, type, info->start_value.type) < 0) ||
+                (w->end_offset && db_interval_arithmetic_type(OP_ADD, type, info->end_value.type) < 0))
+                return db_fail(s->db, DB_TYPE, w->offset, "an interval RANGE offset needs a matching datetime key");
+            return DB_OK;
+        }
         if (!db_is_numeric(type) && type != DB_DATE)
             return db_fail(s->db, DB_TYPE, w->offset, "RANGE offset requires a numeric or DATE ordering key");
         if (type == DB_DATE && ((w->start_offset && info->start_value.type != DB_INTEGER) ||
@@ -645,7 +654,11 @@ static db_status_t range_bound(window_ctx_t *c, const frame_info_t *info, size_t
     distance = *offset;
     /* INTEGER keys keep checked 32-bit arithmetic: a target outside that
      * range lies beyond every key, just like an infinite one. */
-    if (value.type == DB_DOUBLE || distance.type == DB_DOUBLE) {
+    if (db_is_interval(distance.type)) {
+        /* Datetime keys move by intervals (SQL:2023 T614). */
+        if (db_interval_arithmetic_type(OP_ADD, value.type, distance.type) < 0)
+            return db_fail(c->s->db, DB_TYPE, 0, "an interval RANGE offset needs a matching datetime key");
+    } else if (value.type == DB_DOUBLE || distance.type == DB_DOUBLE) {
         db_widen(&value, DB_DOUBLE);
         db_widen(&distance, DB_DOUBLE);
     } else if (value.type != DB_DATE && (value.type != DB_INTEGER || distance.type != DB_INTEGER)) {
@@ -804,10 +817,14 @@ static db_status_t state_add(db_stmt_t *s, const db_window_t *w, db_aggregate_t 
     return db_fold_value(s, agg, &st->value, v);
 }
 
-static void state_result(const db_window_t *w, const window_state_t *st, db_value_t *out)
+static void state_result(db_t *db, const db_window_t *w, const window_state_t *st, db_value_t *out)
 {
-    if (DB_AVERAGE_STATE(w->aggregate)) db_aggregate_result(w->aggregate, &st->average, out);
-    else *out = st->value;
+    if (DB_AVERAGE_STATE(w->aggregate)) {
+        db_aggregate_result(w->aggregate, &st->average, out);
+        /* AVG of intervals averages their months or seconds. */
+        if (w->aggregate == AGG_AVG && w->args[0] && db_is_interval(w->args[0]->type))
+            db_interval_average(db, w->args[0]->type, out);
+    } else *out = st->value;
 }
 
 static db_status_t fold_range(window_ctx_t *c, const db_window_t *w, db_aggregate_t *agg,
@@ -945,13 +962,13 @@ static db_status_t aggregate_partition(window_ctx_t *c, const db_window_t *w)
                 if (f.hi[0] > previous_hi) {
                     status = fold_range(c, w, &agg, &running, previous_hi, f.hi[0]);
                     if (status != DB_OK) return status;
-                    state_result(w, &running, &result);
+                    state_result(c->s->db, w, &running, &result);
                 }
             } else {
                 state_init(w, &running);
                 status = fold_range(c, w, &agg, &running, f.lo[0], f.hi[0]);
                 if (status != DB_OK) return status;
-                state_result(w, &running, &result);
+                state_result(c->s->db, w, &running, &result);
             }
             valid = 1;
             previous_lo = f.lo[0];
@@ -962,7 +979,7 @@ static db_status_t aggregate_partition(window_ctx_t *c, const db_window_t *w)
                 status = fold_range(c, w, &agg, &other, f.lo[i], f.hi[i]);
                 if (status != DB_OK) return status;
             }
-            state_result(w, &other, &result);
+            state_result(c->s->db, w, &other, &result);
             valid = 0;
         }
         CELL(c, j, w->slot) = result;

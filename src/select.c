@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <stdio.h>
 #include <dsa/algorithms/hash.h>
 
 /* All row and text references are borrowed under the statement's read guard. */
@@ -607,7 +608,7 @@ static unsigned long tuple_hash(const void *key, void *user)
             value = ds_hash_combine32(value,(unsigned long)t->microsecond);
             hash = ds_hash_combine32(hash,ds_hash_combine32(cells[i].type == DB_TIME ? DB_TIME : DB_TIMESTAMP,value));
             continue;
-        } else if (db_is_numeric(cells[i].type)) {
+        } else if (db_is_numeric(cells[i].type) || db_is_interval(cells[i].type)) {
             value = db_numeric_hash(&cells[i]);
             hash = ds_hash_combine32(hash, ds_hash_combine32(DB_INTEGER,value));
             continue;
@@ -671,8 +672,12 @@ static void finish_averages(db_stmt_t *s, db_value_t *state)
     if (!s->has_average) return;
     for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
-        if (DB_AVERAGE_STATE(agg->kind))
+        if (DB_AVERAGE_STATE(agg->kind)) {
             db_aggregate_result(agg->kind, average_state(agg, &state[i]), &state[i]);
+            /* AVG of intervals averages their months or seconds. */
+            if (agg->kind == AGG_AVG && agg->argument && db_is_interval(agg->argument->type))
+                db_interval_average(s->db, agg->argument->type, &state[i]);
+        }
     }
 }
 
@@ -1399,10 +1404,12 @@ static db_status_t materialize(db_stmt_t *s)
 void db_store_vector_value(db_vector_t *vector, size_t pos, const db_value_t *value)
 {
     ((unsigned char *)vector->valid)[pos] = value->type != DB_NULL;
-    if (db_is_wide(value->type) || db_is_temporal(value->type) || value->type == DB_DOUBLE) {
+    if (db_is_wide(value->type) || db_is_temporal(value->type) || value->type == DB_DOUBLE ||
+        db_is_interval(value->type)) {
         db_text_t *text;
         text = (db_text_t *)&vector->texts[pos];
-        text->size = db_is_temporal(value->type) ? db_format_temporal(value,(char *)text->data) :
+        text->size = db_is_interval(value->type) ? db_format_interval(value,(char *)text->data) :
+                     db_is_temporal(value->type) ? db_format_temporal(value,(char *)text->data) :
                      value->type == DB_DOUBLE ? db_format_double(value->u.real,(char *)text->data) :
                                                    db_format_number(value,(char *)text->data);
     } else if (value->type == DB_TEXT) ((db_text_t *)vector->texts)[pos] = value->u.basic.text;
@@ -1463,6 +1470,46 @@ static db_status_t fetch_groups(db_stmt_t *s)
     return s->batch.row_count ? DB_ROW : DB_DONE;
 }
 
+/* FETCH FIRST p PERCENT: the smallest count c with 100 c >= p * total,
+ * in exact decimal arithmetic. */
+static db_status_t percent_limit(db_stmt_t *s, size_t total)
+{
+    db_value_t p, n, product, hundred, mid_value, scaled;
+    char text[64];
+    size_t lo, hi, mid;
+    db_status_t status;
+    p = s->percent->op == OP_PARAM ?
+        ((db_parameter_t *)ds_vec_at(&s->parameters, s->percent->index))->value : s->percent->value;
+    if (p.type == DB_NULL || !db_is_numeric(p.type))
+        return db_fail(s->db, DB_TYPE, s->percent->offset, "FETCH PERCENT requires a number");
+    if (p.type == DB_DOUBLE) {
+        db_format_double(p.u.real, text);
+        status = db_parse_number(s->db, text, strlen(text), 0, DB_DECIMAL, s->percent->offset, &p);
+        if (status != DB_OK) return status;
+    }
+    db_value_clear(&n);
+    n.type = DB_INTEGER;
+    if (db_numeric_compare(&p, &n) < 0)
+        return db_fail(s->db, DB_RANGE, s->percent->offset, "FETCH PERCENT must not be negative");
+    sprintf(text, "%lu", (unsigned long)total);
+    status = db_parse_number(s->db, text, strlen(text), 0, DB_DECIMAL, s->percent->offset, &n);
+    if (status == DB_OK) status = db_numeric_op(s->db, OP_MUL, &p, &n, s->percent->offset, &product);
+    if (status == DB_OK) status = db_parse_number(s->db, "100", 3, 0, DB_DECIMAL, 0, &hundred);
+    lo = 0;
+    hi = total;
+    while (status == DB_OK && lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        sprintf(text, "%lu", (unsigned long)mid);
+        status = db_parse_number(s->db, text, strlen(text), 0, DB_DECIMAL, 0, &mid_value);
+        if (status == DB_OK) status = db_numeric_op(s->db, OP_MUL, &mid_value, &hundred, 0, &scaled);
+        if (status != DB_OK) break;
+        if (db_numeric_compare(&scaled, &product) >= 0) hi = mid;
+        else lo = mid + 1;
+    }
+    if (status == DB_OK) s->limit = lo;
+    return status;
+}
+
 db_status_t db_fetch_select(db_stmt_t *s)
 {
     const db_value_t *row;
@@ -1491,6 +1538,11 @@ db_status_t db_fetch_select(db_stmt_t *s)
     if (!s->materialized && (s->grouped || s->sorted_distinct || ds_vec_size(&s->order) || s->windowed)) {
         status = materialize(s);
         if (status != DB_OK) return status;
+        if (s->percent) {
+            status = percent_limit(s, s->sort_stats.input_rows - s->sort_stats.duplicates_removed);
+            if (status != DB_OK) return status;
+            if (!s->limit) return DB_DONE;
+        }
     }
     while ((s->with_ties || s->emitted < s->limit) && s->batch.row_count < s->batch_capacity) {
         if (s->materialized) {

@@ -81,7 +81,7 @@ class Engine:
                         v = b.columns[c]
                         if not v.valid[r]:
                             row.append(None)
-                        elif v.type == 3:
+                        elif v.type in (3, 6, 7, 8, 10, 11):
                             t = v.texts[r]
                             row.append(C.string_at(t.data, t.size).decode())
                         elif v.type in (4, 5):

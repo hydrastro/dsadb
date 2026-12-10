@@ -142,6 +142,7 @@ static const char *data_type(const db_column_t *col)
     case DB_DATE: return "date";
     case DB_TIME: return "time without time zone";
     case DB_TIMESTAMP: return "timestamp without time zone";
+    case DB_INTERVAL_YM: case DB_INTERVAL_DT: return "interval";
     default: return "unknown";
     }
 }
@@ -189,6 +190,10 @@ static db_status_t default_value(db_t *db, const db_column_t *col, db_value_t *o
             strcpy(buffer, prefix);
             db_format_temporal(value, buffer + strlen(prefix));
             strcat(buffer, "'");
+        } else if (db_is_interval(value->type)) {
+            strcpy(buffer, "INTERVAL '");
+            db_format_interval(value, buffer + 10);
+            strcat(buffer, value->type == DB_INTERVAL_YM ? "' YEAR TO MONTH" : "' DAY TO SECOND");
         } else if (value->type == DB_INTEGER) sprintf(buffer, "%ld", value->u.basic.integer);
         else if (value->type == DB_DOUBLE) {
             db_format_double(value->u.real, buffer);
@@ -219,6 +224,7 @@ static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *value
         values[11] = integer_value(col->scale);
     }
     if (db_is_temporal(col->type)) values[12] = integer_value(col->precision);
+    if (col->type == DB_INTERVAL_DT) values[12] = integer_value(col->scale);
     status = default_value(db, col, &values[5], buf, &owned);
     if (status == DB_OK) status = append(db, view, values);
     db_free(db, owned);

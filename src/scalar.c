@@ -163,6 +163,14 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
                ins->value.u.basic.integer > UNIT_DAY ? DB_TIMESTAMP : (int)args[1].u.basic.integer;
         return DB_OK;
     }
+    if (op >= OP_YEAR && op <= OP_EPOCH && db_is_interval((int)args[0].u.basic.integer)) {
+        actual = (int)args[0].u.basic.integer;
+        if (actual == DB_INTERVAL_YM ? op != OP_YEAR && op != OP_MONTH :
+            op != OP_DAY && op != OP_HOUR && op != OP_MINUTE && op != OP_SECOND && op != OP_EPOCH)
+            goto mismatch;
+        *out = op == OP_SECOND || op == OP_EPOCH ? DB_DECIMAL : DB_INTEGER;
+        return DB_OK;
+    }
     if (op >= OP_YEAR && op <= OP_EPOCH) {
         actual = (int)args[0].u.basic.integer;
         if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_TIMESTAMP &&
@@ -198,6 +206,25 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         return DB_OK;
     }
     if (op == OP_TYPEOF) { *out=DB_TEXT; return DB_OK; }
+    if (op == OP_SAMPLE) {
+        actual = (int)args[1].u.basic.integer;
+        if (!db_is_numeric(actual) && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
+        actual = (int)args[2].u.basic.integer;
+        if (actual != DB_INTEGER && actual != DB_BIGINT && actual != DB_NULL && actual != DB_UNKNOWN)
+            goto mismatch;
+        *out = DB_BOOLEAN;
+        return DB_OK;
+    }
+    if (op >= OP_LIKE_REGEX && op <= OP_TRANSLATE_REGEX) {
+        for (i = 0; i < ins->index; i++) {
+            actual = (int)args[i].u.basic.integer;
+            type = i < 3 || (op == OP_TRANSLATE_REGEX && i == 3) ? DB_TEXT : DB_INTEGER;
+            if (actual != DB_NULL && actual != DB_UNKNOWN && actual != type) goto mismatch;
+        }
+        *out = op == OP_LIKE_REGEX ? DB_BOOLEAN :
+               op == OP_OCCURRENCES_REGEX || op == OP_POSITION_REGEX ? DB_INTEGER : DB_TEXT;
+        return DB_OK;
+    }
     if (op == OP_ASCII || op == OP_CHR) {
         actual = (int)args[0].u.basic.integer;
         if (actual != DB_NULL && actual != DB_UNKNOWN && actual != (op == OP_ASCII ? DB_TEXT : DB_INTEGER))
@@ -227,6 +254,13 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     if (op == OP_CAST || op == OP_TRY_CAST) {
         if (ins->value.type == DB_TEXT) { *out = DB_TEXT; return DB_OK; }
         actual = (int)args[0].u.basic.integer;
+        if (db_is_interval(ins->value.type) || db_is_interval(actual)) {
+            if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_TEXT && actual != (int)ins->value.type &&
+                !(db_is_interval(ins->value.type) && db_is_numeric(actual)))
+                goto mismatch;
+            *out = ins->value.type;
+            return DB_OK;
+        }
         if (ins->value.type==DB_BOOLEAN) {
             if (actual!=DB_BOOLEAN && actual!=DB_TEXT && actual!=DB_INTEGER &&
                 actual!=DB_UNKNOWN && actual!=DB_NULL) goto mismatch;
@@ -276,6 +310,59 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     return DB_OK;
 mismatch:
     return db_fail(s->db, DB_TYPE, ins->offset, "incompatible scalar expression types");
+}
+
+static unsigned long mix32(unsigned long x)
+{
+    x &= 0xFFFFFFFFUL;
+    x ^= x >> 16;
+    x = (x * 0x7FEB352DUL) & 0xFFFFFFFFUL;
+    x ^= x >> 15;
+    x = (x * 0x846CA68BUL) & 0xFFFFFFFFUL;
+    x ^= x >> 16;
+    return x;
+}
+
+/* An exact integer that fits 32 bits, from INTEGER or BIGINT; others hash. */
+static unsigned long low_bits(const db_value_t *v)
+{
+    unsigned long n;
+    int k;
+    if (v->type == DB_INTEGER) return (unsigned long)v->u.basic.integer & 0xFFFFFFFFUL;
+    n = v->u.num.negative ? 0x5BD1E995UL : 0;
+    for (k = (int)sizeof(v->u.num.pair) - 1; k >= 0; k--) n = mix32(n * 100 + v->u.num.pair[k]);
+    if (!v->u.num.negative && v->u.num.scale == 0) {
+        /* Row IDs are below 2^32: keep their value exact. */
+        unsigned long exact;
+        exact = 0;
+        for (k = 4; k >= 0; k--) exact = exact * 100 + v->u.num.pair[k];
+        for (k = 5; k < (int)sizeof(v->u.num.pair) && !v->u.num.pair[k]; k++) {}
+        if (k == (int)sizeof(v->u.num.pair) && exact <= 0xFFFFFFFFUL) return exact;
+    }
+    return n;
+}
+
+/* TABLESAMPLE: keep a row (BERNOULLI) or a block of 64 row IDs (SYSTEM)
+ * when a hash of the seed and the ID falls below the percentage. */
+static db_status_t sample(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
+                          db_value_t *out)
+{
+    double percent;
+    unsigned long id, seed, hash;
+    if (args[1].type == DB_NULL)
+        return db_fail(s->db, DB_RANGE, ins->offset, "TABLESAMPLE percentage is NULL");
+    percent = db_to_double(&args[1]);
+    if (!(percent >= 0.0 && percent <= 100.0))
+        return db_fail(s->db, DB_RANGE, ins->offset, "TABLESAMPLE percentage must be between 0 and 100");
+    out->type = DB_BOOLEAN;
+    out->u.basic.integer = 1;
+    if (args[0].type == DB_NULL) return DB_OK;
+    id = low_bits(&args[0]);
+    if (ins->value.u.basic.integer) id /= 64;
+    seed = args[2].type == DB_NULL ? s->sample_seed : low_bits(&args[2]);
+    hash = mix32(id ^ mix32(seed ^ 0x9E3779B9UL));
+    out->u.basic.integer = (double)hash < percent / 100.0 * 4294967296.0;
+    return DB_OK;
 }
 
 /* SQL TEXT is a counted byte string. Backtrack only to the most recent
@@ -516,7 +603,8 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         return DB_OK;
     }
     if (op==OP_TYPEOF) {
-        static const char *const names[]={"null","integer","boolean","text","bigint","decimal","date","time","timestamp","double"};
+        static const char *const names[]={"null","integer","boolean","text","bigint","decimal","date","time",
+                                          "timestamp","double","interval year to month","interval day to second"};
         out->type=DB_TEXT;
         out->u.basic.text.data=names[args->type];
         out->u.basic.text.size=strlen(names[args->type]);
@@ -619,7 +707,9 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         }
         return DB_OK;
     }
+    if (op == OP_SAMPLE) return sample(stmt, ins, args, out);
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
+    if (op >= OP_LIKE_REGEX && op <= OP_TRANSLATE_REGEX) return db_regex_function(stmt, ins, args, out);
     if (op >= OP_SQRT && op <= OP_PI) return db_math_function(db, ins, args, out);
     if (op == OP_PAIR) {
         out->type = (db_type_t)DB_PAIR;
@@ -717,7 +807,8 @@ bad_boolean:
             out->u.basic.text.data = args->u.basic.integer ? "TRUE" : "FALSE";
             out->u.basic.text.size = args->u.basic.integer ? 4 : 5;
         } else {
-            len = db_is_temporal(args->type) ? db_format_temporal(args,buf) :
+            len = db_is_interval(args->type) ? db_format_interval(args,buf) :
+                  db_is_temporal(args->type) ? db_format_temporal(args,buf) :
                   args->type == DB_DOUBLE ? db_format_double(args->u.real,buf) : db_format_number(args,buf);
             copy = (char *)db_text_alloc(stmt,len+1);
             if (!copy) return db_alloc_error(db);
@@ -727,6 +818,30 @@ bad_boolean:
         }
         out->u.basic.integer = 0;
         return ins->value.u.cast.char_limit > 0 ? cast_characters(stmt, ins, out) : DB_OK;
+    }
+    if (op == OP_CAST && db_is_interval(ins->value.type)) {
+        int qualifier;
+        db_status_t status;
+        qualifier = ins->value.u.cast.precision;
+        if (args->type == DB_TEXT) {
+            /* The qualifier's format, else quantities with units. */
+            status = DB_RANGE;
+            if (qualifier)
+                status = db_parse_interval(db, args->u.basic.text.data, args->u.basic.text.size, qualifier,
+                                           ins->offset, out);
+            if (status != DB_OK) {
+                db_clear_error(db);
+                status = db_parse_interval_units(db, args->u.basic.text.data, args->u.basic.text.size,
+                                                 ins->value.type, ins->offset, out);
+            }
+        } else if (args->type == ins->value.type) {
+            *out = *args;
+            status = DB_OK;
+        } else status = db_interval_from_number(db, qualifier ? qualifier :
+                                                DB_QUALIFIER(DB_FIELD_SECOND, DB_FIELD_SECOND), args, ins->offset, out);
+        if (status != DB_OK) return status;
+        return db_interval_assign(db, qualifier ? qualifier : DB_QUALIFIER(DB_FIELD_DAY, DB_FIELD_SECOND),
+                                  ins->value.u.cast.scale, out, ins->offset);
     }
     if (op == OP_CAST && db_is_temporal(ins->value.type)) {
         if (args->type == DB_TEXT) {
@@ -819,6 +934,37 @@ bad_boolean:
             return db_fail(db, DB_RANGE, ins->offset, "text length exceeds INTEGER range");
         out->type = DB_INTEGER;
         out->u.basic.integer = (long)length * (op == OP_BITS ? 8 : 1);
+    }
+    if ((op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM) && ins->index == 2 && ins->value.u.basic.integer) {
+        /* LTRIM, RTRIM and BTRIM with a set of characters (SQL:2023 T056). */
+        const db_text_t *set;
+        size_t at, next, k, chars;
+        set = &args[1].u.basic.text;
+        if (!db_utf8_length(set, &chars) || !db_utf8_length(&out->u.basic.text, &chars))
+            return db_fail(db, DB_TYPE, ins->offset, "invalid UTF-8 for trim characters");
+        start = 0; end = out->u.basic.text.size;
+        while (op != OP_RTRIM && start < end) {
+            for (next = start + 1; next < end && ((unsigned char)out->u.basic.text.data[next] & 0xC0) == 0x80; next++) {}
+            for (k = 0; k + (next - start) <= set->size; k = at) {
+                for (at = k + 1; at < set->size && ((unsigned char)set->data[at] & 0xC0) == 0x80; at++) {}
+                if (at - k == next - start && !memcmp(set->data + k, out->u.basic.text.data + start, at - k)) break;
+            }
+            if (k + (next - start) > set->size) break;
+            start = next;
+        }
+        while (op != OP_LTRIM && start < end) {
+            for (next = end - 1; next > start && ((unsigned char)out->u.basic.text.data[next] & 0xC0) == 0x80; next--) {}
+            for (k = 0; k + (end - next) <= set->size; k = at) {
+                for (at = k + 1; at < set->size && ((unsigned char)set->data[at] & 0xC0) == 0x80; at++) {}
+                if (at - k == end - next && !memcmp(set->data + k, out->u.basic.text.data + next, at - k)) break;
+            }
+            if (k + (end - next) > set->size) break;
+            end = next;
+        }
+        if (start) out->u.basic.text.data += start;
+        out->u.basic.text.size = end - start;
+        out->u.basic.integer = 0;
+        return DB_OK;
     }
     if (op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM) {
         const char *trim;

@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.63.0"
+#define DB_VERSION "0.68.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -25,7 +25,8 @@ typedef enum db_status {
 
 typedef enum db_type {
     DB_NULL = 0, DB_INTEGER = 1, DB_BOOLEAN = 2, DB_TEXT = 3, DB_BIGINT = 4, DB_DECIMAL = 5,
-    DB_DATE = 6, DB_TIME = 7, DB_TIMESTAMP = 8, DB_DOUBLE = 9
+    DB_DATE = 6, DB_TIME = 7, DB_TIMESTAMP = 8, DB_DOUBLE = 9,
+    DB_INTERVAL_YM = 10, DB_INTERVAL_DT = 11   /* INTERVAL YEAR TO MONTH, INTERVAL DAY TO SECOND */
 } db_type_t;
 
 typedef struct db_text {
@@ -38,7 +39,8 @@ typedef struct db_text {
  * Temporal views are NUL-terminated ISO dates and/or local times. Wide numeric views
  * are exact, NUL-terminated base-ten strings with the reported scale. DOUBLE
  * views are the shortest base-ten strings that strtod converts back to the
- * same IEEE 754 binary64 value. The unused pointer is NULL. */
+ * same IEEE 754 binary64 value. Interval views are [-]Y-M for year-month and
+ * [-][D ]HH:MM:SS[.ffffff] for day-time intervals. The unused pointer is NULL. */
 typedef struct db_vector {
     db_type_t type;
     const unsigned char *valid;

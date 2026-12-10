@@ -7,13 +7,27 @@ enum token_kind {
     TK_STAR, TK_SLASH, TK_PERCENT, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE
 };
 
+/* SEARCH and CYCLE clauses as written after a WITH RECURSIVE body. */
+typedef struct search_cycle_parse {
+    int search, cycle;
+    char *by[DB_MAX_COLUMNS], *cols[DB_MAX_COLUMNS];
+    size_t by_count, count;
+    char *seq, *mark, *path;
+    db_value_t to, otherwise;
+} search_cycle_parse_t;
+
 /* A WITH RECURSIVE definition being parsed. Its working table is created
- * from the first union arm so later arms can reference the name. */
+ * from the first union arm so later arms can reference the name. With
+ * SEARCH or CYCLE, each arm also returns the parent row's sequence, mark
+ * and path, read through `alias`, the recursive reference in its FROM. */
 typedef struct recursion {
     db_derived_t *cte;
     char *name, **names;
     size_t count, depth, references;
     int pending, ready;
+    search_cycle_parse_t *sc;
+    char *alias;
+    size_t arm_references;         /* References in the arm being parsed. */
 } recursion_t;
 
 /* Grouping sets expand into UNION ALL arms parsed from the same text. */
@@ -587,10 +601,100 @@ static db_type_t clock_keyword(const parser_t *p)
 
 /* A type name followed by a quoted value is a literal. Otherwise the name
  * stays available for ordinary column and table references. */
+static int interval_field(const parser_t *p)
+{
+    static const char *const names[] = {"year", "month", "day", "hour", "minute", "second"};
+    int i;
+    for (i = 0; i < 6; i++) if (keyword(p, names[i])) return i + 1;
+    return 0;
+}
+
+static unsigned char precision_argument(parser_t *p, unsigned long limit, unsigned char fallback)
+{
+    unsigned char value;
+    if (p->token != TK_LPAREN) return fallback;
+    advance(p);
+    if (p->token != TK_NUMBER || p->number > limit) { parse_fail(p, DB_RANGE, "interval precision out of range"); return 0; }
+    value = (unsigned char)p->number;
+    advance(p);
+    return value;
+}
+
+/* An interval qualifier: YEAR [(p)] [TO MONTH] | MONTH [(p)] |
+ * DAY [(p)] [TO HOUR | TO MINUTE | TO SECOND [(s)]] | HOUR ... | MINUTE ... |
+ * SECOND [(p [, s])]. Leading precisions up to 15 digits are accepted and
+ * not enforced. Returns 0 when no field name follows. */
+static int interval_qualifier(parser_t *p, int *qualifier, int *fraction)
+{
+    int start, end;
+    start = interval_field(p);
+    if (!start) return 0;
+    advance(p);
+    *fraction = 6;
+    if (start == DB_FIELD_SECOND) {
+        if (p->token == TK_LPAREN) {
+            advance(p);
+            if (p->token != TK_NUMBER || p->number > 15) { parse_fail(p, DB_RANGE, "interval precision out of range"); return 1; }
+            advance(p);
+            if (p->token == TK_COMMA) {
+                advance(p);
+                if (p->token != TK_NUMBER || p->number > 6) {
+                    parse_fail(p, DB_RANGE, "fractional seconds precision must be 0 through 6"); return 1;
+                }
+                *fraction = (int)p->number;
+                advance(p);
+            }
+            expect(p, TK_RPAREN);
+        }
+        *qualifier = DB_QUALIFIER(start, start);
+        return 1;
+    }
+    if (p->token == TK_LPAREN) { precision_argument(p, 15, 0); expect(p, TK_RPAREN); }
+    end = start;
+    if (take_keyword(p, "to")) {
+        end = interval_field(p);
+        if (end <= start || (start <= DB_FIELD_MONTH) != (end <= DB_FIELD_MONTH)) {
+            parse_fail(p, DB_SYNTAX, "invalid interval qualifier"); return 1;
+        }
+        advance(p);
+        if (end == DB_FIELD_SECOND && p->token == TK_LPAREN) {
+            *fraction = precision_argument(p, 6, 6);
+            expect(p, TK_RPAREN);
+        }
+    }
+    *qualifier = DB_QUALIFIER(start, end);
+    return 1;
+}
+
+/* INTERVAL 'text' [qualifier]: the qualifier's format, or quantities with
+ * units ('1 day 2 hours') whose class decides the type. */
+static int interval_literal(parser_t *p, db_value_t *out)
+{
+    parser_t next;
+    char *text;
+    size_t size, offset;
+    int qualifier, fraction;
+    if (!keyword(p, "interval")) return 0;
+    next = *p;
+    advance(&next);
+    if (next.status != DB_OK || next.token != TK_STRING) return 0;
+    *p = next;
+    offset = p->start;
+    text = string_literal(p, &size);
+    if (!text) return 1;
+    if (interval_qualifier(p, &qualifier, &fraction)) {
+        if (p->status != DB_OK) return 1;
+        p->status = db_parse_interval(p->stmt->db, text, size, qualifier, offset, out);
+        if (p->status == DB_OK) p->status = db_interval_assign(p->stmt->db, qualifier, fraction, out, offset);
+    } else p->status = db_parse_interval_units(p->stmt->db, text, size, 0, offset, out);
+    return 1;
+}
+
 static int temporal_literal(parser_t *p, db_value_t *out)
 {
     db_type_t type;
     parser_t next;
+    if (interval_literal(p, out)) return 1;
     type = temporal_keyword(p);
     if (type == DB_NULL) return 0;
     next = *p;
@@ -613,6 +717,20 @@ static int scalar_target_type(parser_t *p, db_column_t *column)
 {
     db_type_t temporal;
     temporal = temporal_keyword(p);
+    if (take_keyword(p, "interval")) {
+        int qualifier, fraction;
+        /* A bare INTERVAL is DAY TO SECOND and reads text with units. */
+        if (interval_qualifier(p, &qualifier, &fraction)) {
+            column->precision = (unsigned char)qualifier;
+            column->scale = (unsigned char)fraction;
+        } else {
+            column->precision = 0;
+            column->scale = 6;
+            qualifier = DB_QUALIFIER(DB_FIELD_DAY, DB_FIELD_SECOND);
+        }
+        column->type = (db_type_t)db_interval_class(qualifier);
+        return 1;
+    }
     if (temporal != DB_NULL) {
         column->type = temporal;
         advance(p);
@@ -675,6 +793,130 @@ static int scalar_target_type(parser_t *p, db_column_t *column)
     return 1;
 }
 
+/* A literal operand supplied for an omitted clause. */
+static db_expr_t *default_operand(parser_t *p, int text, long integer)
+{
+    db_expr_t *x;
+    x = node(p, OP_LITERAL, p->start);
+    if (!x) return NULL;
+    if (text) {
+        x->value.type = DB_TEXT;
+        x->value.u.basic.text.data = "";
+    } else {
+        x->value.type = DB_INTEGER;
+        x->value.u.basic.integer = integer;
+    }
+    return x;
+}
+
+/* Operand layouts after subject, pattern and flags (see db_op_t). */
+static void regex_operands(parser_t *p, db_expr_t *expr, db_expr_t **v)
+{
+    db_expr_t *tail;
+    size_t i, n;
+    n = expr->op == OP_LIKE_REGEX ? 3 : expr->op == OP_OCCURRENCES_REGEX ? 4 :
+        expr->op == OP_POSITION_REGEX ? 7 : 6;
+    tail = NULL;
+    expr->left = NULL;
+    expr->index = 0;
+    for (i = 0; i < n && p->status == DB_OK; i++) {
+        if (!v[i]) {
+            /* flags, replacement: ''; start, occurrence: 1; group, AFTER: 0. */
+            int text;
+            long value;
+            text = i == 2 || (expr->op == OP_TRANSLATE_REGEX && i == 3);
+            value = i == 3 || i == 4 ? 1 : 0;
+            if (expr->op == OP_TRANSLATE_REGEX) value = i == 4 ? 1 : 0;
+            v[i] = default_operand(p, text, value);
+            if (!v[i]) return;
+        }
+        v[i]->next = NULL;
+        add_arg(expr, &tail, v[i]);
+    }
+}
+
+/* OCCURRENCES_REGEX, POSITION_REGEX, SUBSTRING_REGEX and TRANSLATE_REGEX
+ * (SQL:2023 6.30, 6.31). */
+static void regex_call(parser_t *p, db_expr_t *expr)
+{
+    db_expr_t *v[7];
+    parser_t look;
+    db_op_t op;
+    op = expr->name[0] == 'o' ? OP_OCCURRENCES_REGEX : expr->name[0] == 'p' ? OP_POSITION_REGEX :
+         expr->name[0] == 's' ? OP_SUBSTRING_REGEX : OP_TRANSLATE_REGEX;
+    expr->op = op;
+    memset(v, 0, sizeof(v));
+    advance(p);
+    if (op == OP_POSITION_REGEX && (keyword(p, "start") || keyword(p, "after"))) {
+        look = *p;
+        advance(&look);
+        if (!keyword(&look, "in") && !keyword(&look, "flag")) {
+            v[6] = default_operand(p, 0, keyword(p, "after"));
+            advance(p);
+        }
+    }
+    v[1] = expression(p, 41);
+    if (take_keyword(p, "flag")) v[2] = expression(p, 41);
+    expect_keyword(p, "in");
+    v[0] = expression(p, 0);
+    if (op == OP_TRANSLATE_REGEX && take_keyword(p, "with")) v[3] = expression(p, 0);
+    if (take_keyword(p, "from")) v[op == OP_TRANSLATE_REGEX ? 4 : 3] = expression(p, 0);
+    if (take_keyword(p, "using")) {
+        if (take_keyword(p, "octets")) expr->value.u.basic.integer |= 1;
+        else if (!take_keyword(p, "characters")) parse_fail(p, DB_SYNTAX, "expected CHARACTERS or OCTETS");
+    }
+    if (op == OP_TRANSLATE_REGEX) expr->value.u.basic.integer |= 2;
+    if (op != OP_OCCURRENCES_REGEX && take_keyword(p, "occurrence")) {
+        if (op == OP_TRANSLATE_REGEX) {
+            if (!take_keyword(p, "all")) {
+                expr->value.u.basic.integer &= ~2L;
+                v[5] = expression(p, 0);
+            }
+        } else v[4] = expression(p, 0);
+    }
+    if ((op == OP_POSITION_REGEX || op == OP_SUBSTRING_REGEX) && take_keyword(p, "group"))
+        v[5] = expression(p, 0);
+    expect(p, TK_RPAREN);
+    if (op == OP_TRANSLATE_REGEX && (expr->value.u.basic.integer & 2) && !v[5])
+        v[5] = default_operand(p, 0, 0);
+    regex_operands(p, expr, v);
+}
+
+/* Oracle-style REGEXP_LIKE, REGEXP_COUNT, REGEXP_INSTR, REGEXP_SUBSTR and
+ * REGEXP_REPLACE, mapped onto the standard functions. */
+static int regexp_alias(parser_t *p, db_expr_t *expr)
+{
+    static const struct { const char *name; db_op_t op; size_t hi; int map[7]; } aliases[] = {
+        /* map[i]: layout slot of the i-th argument. */
+        { "regexp_like", OP_LIKE_REGEX, 3, {0, 1, 2, -1, -1, -1, -1} },
+        { "regexp_count", OP_OCCURRENCES_REGEX, 4, {0, 1, 3, 2, -1, -1, -1} },
+        { "regexp_instr", OP_POSITION_REGEX, 7, {0, 1, 3, 4, 6, 2, 5} },
+        { "regexp_substr", OP_SUBSTRING_REGEX, 6, {0, 1, 3, 4, 2, 5, -1} },
+        { "regexp_replace", OP_TRANSLATE_REGEX, 6, {0, 1, 3, 4, 5, 2, -1} }
+    };
+    db_expr_t *v[7], *arg, *tail;
+    size_t i, k;
+    for (k = 0; k < sizeof(aliases) / sizeof(aliases[0]); k++)
+        if (!strcmp(expr->name, aliases[k].name)) break;
+    if (k == sizeof(aliases) / sizeof(aliases[0])) return 0;
+    expr->op = aliases[k].op;
+    tail = NULL;
+    arg_list(p, expr, &tail);
+    if (p->status != DB_OK) return 1;
+    if (expr->index < 2 || expr->index > aliases[k].hi) {
+        parse_fail(p, DB_SYNTAX, "wrong scalar function argument count");
+        return 1;
+    }
+    memset(v, 0, sizeof(v));
+    for (i = 0, arg = expr->left; arg; arg = arg->next, i++) v[aliases[k].map[i]] = arg;
+    if (expr->op == OP_TRANSLATE_REGEX) {
+        expr->value.u.basic.integer = 2;
+        if (!v[5]) v[5] = default_operand(p, 0, 0);
+    }
+    regex_operands(p, expr, v);
+    return 1;
+}
+
 static int scalar_call(parser_t *p, db_expr_t *expr)
 {
     static const struct { const char *name; db_op_t op; size_t lo, hi; } funcs[] = {
@@ -712,7 +954,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "octet_length", OP_OCTETS, 1, 1 }, { "bit_length", OP_BITS, 1, 1 },
         { "left", OP_LEFT, 2, 2 }, { "right", OP_RIGHT, 2, 2 },
         { "starts_with", OP_STARTS_WITH, 2, 2 }, { "ends_with", OP_ENDS_WITH, 2, 2 },
-        { "ltrim", OP_LTRIM, 1, 1 }, { "rtrim", OP_RTRIM, 1, 1 },
+        { "ltrim", OP_LTRIM, 1, 2 }, { "rtrim", OP_RTRIM, 1, 2 }, { "btrim", OP_TRIM, 1, 2 },
         { "sqrt", OP_SQRT, 1, 1 }, { "cbrt", OP_CBRT, 1, 1 }, { "exp", OP_EXP, 1, 1 },
         { "ln", OP_LN, 1, 1 }, { "log10", OP_LOG10, 1, 1 }, { "log", OP_LOG, 1, 2 },
         { "sin", OP_SIN, 1, 1 }, { "cos", OP_COS, 1, 1 }, { "tan", OP_TAN, 1, 1 },
@@ -742,6 +984,12 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         expect(p,TK_RPAREN);
         return 1;
     }
+    if (!strcmp(expr->name, "occurrences_regex") || !strcmp(expr->name, "position_regex") ||
+        !strcmp(expr->name, "substring_regex") || !strcmp(expr->name, "translate_regex")) {
+        regex_call(p, expr);
+        return 1;
+    }
+    if (!strncmp(expr->name, "regexp_", 7) && regexp_alias(p, expr)) return 1;
     if (!strcmp(expr->name, "pi")) {
         expr->op = OP_PI;
         advance(p);
@@ -876,6 +1124,8 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         arg_list(p, expr, &tail);
         if (expr->index < funcs[i].lo || expr->index > funcs[i].hi)
             parse_fail(p, DB_SYNTAX, "wrong scalar function argument count");
+        /* The function forms of the trims take a set of characters. */
+        if (expr->op == OP_TRIM || expr->op == OP_LTRIM || expr->op == OP_RTRIM) expr->value.u.basic.integer = 1;
         return 1;
     }
     return 0;
@@ -1633,6 +1883,7 @@ static int infix(parser_t *p, db_op_t *op)
     if (keyword(p, "in")) { *op = OP_IN; return 40; }
     if (keyword(p,"ilike")) { *op = OP_ILIKE; return 40; }
     if (keyword(p, "like")) { *op = OP_LIKE; return 40; }
+    if (keyword(p, "like_regex")) { *op = OP_LIKE_REGEX; return 40; }
     if (keyword(p, "similar")) { *op = OP_SIMILAR; return 40; }
     if (keyword(p, "and")) { *op = OP_AND; return 20; }
     if (keyword(p, "or")) { *op = OP_OR; return 10; }
@@ -1662,7 +1913,7 @@ static db_expr_t *expression(parser_t *p, int minimum)
             look = *p;
             advance(&look);
             if (!keyword(&look, "in") && !keyword(&look, "between") && !keyword(&look, "like") &&
-                !keyword(&look,"ilike") && !keyword(&look, "similar"))
+                !keyword(&look,"ilike") && !keyword(&look, "similar") && !keyword(&look, "like_regex"))
                 break;
             if (minimum > 40) break;
             negative = 1;
@@ -1706,7 +1957,8 @@ static db_expr_t *expression(parser_t *p, int minimum)
             }
         }
         if (op == OP_SIMILAR) expect_keyword(p, "to");
-        if (op == OP_IN || op == OP_BETWEEN || op == OP_LIKE || op == OP_ILIKE || op == OP_SIMILAR) {
+        if (op == OP_IN || op == OP_BETWEEN || op == OP_LIKE || op == OP_ILIKE || op == OP_SIMILAR ||
+            op == OP_LIKE_REGEX) {
             if (op == OP_BETWEEN) {
                 if (take_keyword(p,"symmetric")) op = OP_BETWEEN_SYMMETRIC;
                 else take_keyword(p,"asymmetric");
@@ -1739,6 +1991,9 @@ static db_expr_t *expression(parser_t *p, int minimum)
                 if (op == OP_BETWEEN || op == OP_BETWEEN_SYMMETRIC) {
                     expect_keyword(p, "and");
                     add_arg(parent, &tail, expression(p, precedence + 1));
+                } else if (op == OP_LIKE_REGEX) {
+                    add_arg(parent, &tail, take_keyword(p, "flag") ? expression(p, precedence + 1) :
+                                                                   default_operand(p, 1, 0));
                 } else if (take_keyword(p, "escape"))
                     add_arg(parent, &tail, expression(p, precedence + 1));
             }
@@ -1831,6 +2086,7 @@ static void column_default(parser_t *p, db_column_t *column)
 
 static void read_query(parser_t *p);
 static void query_head(parser_t *p);
+static void search_projections(parser_t *p);
 
 /* Keep query bindings, cursor state and plans on a separate statement. */
 static void nested_query(parser_t *p, db_stmt_t **out, int arm)
@@ -1847,7 +2103,12 @@ static void nested_query(parser_t *p, db_stmt_t **out, int arm)
     p->correlate = 0;
     p->query_depth++;
     p->stmt = *out;
-    if (arm) query_head(p);
+    if (arm && p->recursion.sc && p->query_depth == p->recursion.depth + 1) {
+        p->recursion.alias = NULL;
+        p->recursion.arm_references = 0;
+        query_head(p);
+        if (p->status == DB_OK) search_projections(p);
+    } else if (arm) query_head(p);
     else read_query(p);
     if (p->status == DB_OK) p->status = db_compile(p->stmt);
     p->stmt = outer;
@@ -1993,7 +2254,11 @@ static void create_view(parser_t *p)
 
 static void column_type(parser_t *p, db_column_t *column)
 {
-    if (scalar_target_type(p, column)) { /* Parsed the scalar declaration. */ }
+    if (scalar_target_type(p, column)) {
+        /* A bare INTERVAL column is INTERVAL DAY TO SECOND. */
+        if (db_is_interval(column->type) && !column->precision)
+            column->precision = DB_QUALIFIER(DB_FIELD_DAY, DB_FIELD_SECOND);
+    }
     else if (take_keyword(p, "text")) column->type = DB_TEXT;
     else if (keyword(p, "varchar") || keyword(p, "character") || keyword(p, "char")) {
         if (!take_keyword(p, "varchar")) {
@@ -2686,7 +2951,7 @@ static int bare_alias(const parser_t *p)
         "from", "where", "group", "having", "order", "limit", "offset",
         "join", "inner", "semi", "anti", "left", "cross", "on", "right", "full", "outer",
         "natural", "using", "union", "intersect", "except", "window", "fetch", "qualify",
-        "returning"
+        "returning", "tablesample"
     };
     size_t i;
     if (p->token != TK_NAME) return 0;
@@ -2896,6 +3161,153 @@ static void check_recursion(parser_t *p, db_derived_t *d)
     d->union_all = all;
 }
 
+static void name_sequence(parser_t *p, char **names, size_t *count)
+{
+    *count = 0;
+    do {
+        if (*count && p->token == TK_COMMA) advance(p);
+        if (*count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many columns"); return; }
+        names[(*count)++] = identifier(p);
+    } while (p->status == DB_OK && p->token == TK_COMMA);
+}
+
+static void mark_value(parser_t *p, db_value_t *value)
+{
+    db_expr_t *x;
+    x = prefix(p);
+    if (!x) return;
+    if (x->op != OP_LITERAL || (x->value.type != DB_TEXT && x->value.type != DB_BOOLEAN &&
+                                x->value.type != DB_INTEGER)) {
+        parse_fail(p, DB_SYNTAX, "a cycle mark value must be a text, boolean or integer literal");
+        return;
+    }
+    *value = x->value;
+}
+
+/* SEARCH {DEPTH | BREADTH} FIRST BY cols SET seq and
+ * CYCLE cols SET mark [TO value DEFAULT value] USING path. */
+static void search_cycle(parser_t *p, search_cycle_parse_t *sc)
+{
+    memset(sc, 0, sizeof(*sc));
+    if (take_keyword(p, "search")) {
+        if (take_keyword(p, "depth")) sc->search = 1;
+        else { expect_keyword(p, "breadth"); sc->search = 2; }
+        expect_keyword(p, "first");
+        expect_keyword(p, "by");
+        name_sequence(p, sc->by, &sc->by_count);
+        expect_keyword(p, "set");
+        sc->seq = identifier(p);
+    }
+    if (p->status == DB_OK && take_keyword(p, "cycle")) {
+        sc->cycle = 1;
+        name_sequence(p, sc->cols, &sc->count);
+        expect_keyword(p, "set");
+        sc->mark = identifier(p);
+        if (p->status == DB_OK && take_keyword(p, "to")) {
+            mark_value(p, &sc->to);
+            expect_keyword(p, "default");
+            mark_value(p, &sc->otherwise);
+            if (p->status == DB_OK && (sc->to.type != sc->otherwise.type ||
+                                       !db_compare_values(&sc->to, &sc->otherwise)))
+                parse_fail(p, DB_SYNTAX, "cycle mark values must differ and have one type");
+        } else {
+            /* SQL:2023 T133: a BOOLEAN mark by default. */
+            sc->to.type = sc->otherwise.type = DB_BOOLEAN;
+            sc->to.u.basic.integer = 1;
+        }
+        expect_keyword(p, "using");
+        sc->path = identifier(p);
+    }
+}
+
+static db_expr_t *search_column(parser_t *p, const char *name, int type)
+{
+    db_expr_t *x, *null;
+    if (!p->recursion.alias) {
+        /* A first arm, or one that does not read the working table: a root. */
+        x = node(p, OP_CAST, p->start);
+        null = node(p, OP_LITERAL, p->start);
+        if (!x || !null) return NULL;
+        null->value.type = DB_NULL;
+        x->left = null;
+        x->index = 1;
+        x->value.type = (db_type_t)type;
+        return x;
+    }
+    x = node(p, OP_COLUMN, p->start);
+    if (!x) return NULL;
+    x->qualifier = p->recursion.alias;
+    x->name = db_arena_copy(p->stmt, name, strlen(name));
+    if (!x->name) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    return x;
+}
+
+/* Each arm of a body with SEARCH or CYCLE returns its parent's sequence,
+ * mark and path after its own columns. */
+static void search_projections(parser_t *p)
+{
+    search_cycle_parse_t *sc;
+    db_projection_t projection;
+    const char *names[3];
+    int types[3];
+    size_t i, n;
+    sc = p->recursion.sc;
+    if (p->stmt->values_query || !ds_vec_size(&p->stmt->projections)) {
+        parse_fail(p, DB_SYNTAX, "SEARCH and CYCLE need SELECT arms"); return;
+    }
+    if (p->recursion.arm_references > 1 || (p->recursion.arm_references && !p->recursion.alias)) {
+        parse_fail(p, DB_SYNTAX, "SEARCH and CYCLE need one recursive reference in each arm's FROM"); return;
+    }
+    n = 0;
+    if (sc->search) { names[n] = sc->seq; types[n++] = DB_TEXT; }
+    if (sc->cycle) {
+        names[n] = sc->mark; types[n++] = sc->to.type;
+        names[n] = sc->path; types[n++] = DB_TEXT;
+    }
+    for (i = 0; i < n && p->status == DB_OK; i++) {
+        memset(&projection, 0, sizeof(projection));
+        projection.expr = search_column(p, names[i], types[i]);
+        projection.name = (char *)names[i];
+        projection.named = 1;
+        if (projection.expr && ds_vec_push(&p->stmt->projections, &projection) != DS_OK)
+            p->status = db_alloc_error(p->stmt->db);
+    }
+}
+
+/* Positions of the SEARCH BY and CYCLE columns in the query's columns. */
+static void bind_search_cycle(parser_t *p, db_derived_t *d, search_cycle_parse_t *sc)
+{
+    db_search_cycle_t *x;
+    size_t width, extra, i, j;
+    char **names;
+    size_t *out, count;
+    x = (db_search_cycle_t *)db_arena_alloc(p->stmt, sizeof(*x));
+    if (!x) { p->status = db_alloc_error(p->stmt->db); return; }
+    width = ds_vec_size(&d->table->columns);
+    extra = (sc->search ? 1 : 0) + (sc->cycle ? 2 : 0);
+    x->search = sc->search;
+    x->seq = sc->search ? width - extra : DB_NONE;
+    x->mark = sc->cycle ? width - 2 : DB_NONE;
+    x->path = sc->cycle ? width - 1 : DB_NONE;
+    x->cycle_value = sc->to;
+    x->default_value = sc->otherwise;
+    for (j = 0; j < 2; j++) {
+        names = j ? sc->cols : sc->by;
+        count = j ? sc->count : sc->by_count;
+        out = j ? x->cycle : x->by;
+        for (i = 0; i < count; i++) {
+            for (out[i] = 0; out[i] < width - extra; out[i]++)
+                if (!strcmp(((db_column_t *)ds_vec_at(&d->table->columns, out[i]))->name, names[i])) break;
+            if (out[i] == width - extra) {
+                parse_fail(p, DB_NOT_FOUND, "unknown SEARCH or CYCLE column"); return;
+            }
+        }
+        if (j) x->cycle_count = count;
+        else x->by_count = count;
+    }
+    d->search = x;
+}
+
 /* WITH names precede the query. A FROM subquery takes its alias after it. */
 static db_derived_t *derived_source(parser_t *p, char **alias, int named, int recursive)
 {
@@ -2903,6 +3315,7 @@ static db_derived_t *derived_source(parser_t *p, char **alias, int named, int re
     char *names[DB_MAX_COLUMNS];
     size_t n;
     recursion_t saved;
+    search_cycle_parse_t *sc;
     n = 0;
     if (named) {
         n = derived_names(p, names);
@@ -2911,12 +3324,31 @@ static db_derived_t *derived_source(parser_t *p, char **alias, int named, int re
     if (p->status != DB_OK) return NULL;
     expect(p, TK_LPAREN);
     saved = p->recursion;
+    sc = NULL;
     if (recursive) {
+        parser_t look;
+        size_t depth;
+        /* SEARCH and CYCLE follow the body but change how its arms read. */
+        look = *p;
+        for (depth = 0; look.status == DB_OK && look.token != TK_END; advance(&look)) {
+            if (look.token == TK_LPAREN) depth++;
+            else if (look.token == TK_RPAREN && !depth--) break;
+        }
+        if (look.status == DB_OK && look.token == TK_RPAREN) {
+            advance(&look);
+            if (keyword(&look, "search") || keyword(&look, "cycle")) {
+                sc = (search_cycle_parse_t *)db_arena_alloc(p->stmt, sizeof(*sc));
+                if (!sc) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+                search_cycle(&look, sc);
+                if (look.status != DB_OK) { p->status = look.status; return NULL; }
+            }
+        }
         memset(&p->recursion, 0, sizeof(p->recursion));
         p->recursion.pending = 1;
         p->recursion.name = *alias;
         p->recursion.names = names;
         p->recursion.count = n;
+        p->recursion.sc = sc;
     }
     d = child_source(p, 0);
     if (recursive && d && p->status == DB_OK && d->table) {
@@ -2926,6 +3358,12 @@ static db_derived_t *derived_source(parser_t *p, char **alias, int named, int re
             db_table_destroy(p->stmt->db, d->table);
             d->table = NULL;
         }
+    }
+    if (sc && d && p->status == DB_OK) {
+        search_cycle_parse_t skipped;
+        if (!d->recursive) parse_fail(p, DB_SYNTAX, "SEARCH and CYCLE need a recursive query");
+        else bind_search_cycle(p, d, sc);
+        if (p->status == DB_OK) search_cycle(p, &skipped);
     }
     p->recursion = saved;
     if (!d) return NULL;
@@ -3007,7 +3445,10 @@ static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **sou
     for (d = p->scope; d && look.token != TK_DOT; d = d->outer) {
         if (!strcmp(name, d->table->name)) {
             *source = d;
-            if (d == p->recursion.cte) p->recursion.references++;
+            if (d == p->recursion.cte) {
+                p->recursion.references++;
+                p->recursion.arm_references++;
+            }
             return name;
         }
     }
@@ -3074,11 +3515,56 @@ static db_derived_t *renamed_relation(parser_t *p, const char *name, db_info_kin
     return p->status == DB_OK ? d : NULL;
 }
 
+/* TABLESAMPLE {BERNOULLI | SYSTEM} (percent) [REPEATABLE (seed)] after a
+ * base table: a predicate on the row's ROW_ID (SQL:2023 7.6, T613). */
+static db_expr_t *sample_clause(parser_t *p, const char *alias, int base)
+{
+    db_expr_t *x, *row, *tail, *seed;
+    int system;
+    if (!base) { parse_fail(p, DB_SYNTAX, "TABLESAMPLE needs a base table"); return NULL; }
+    if (take_keyword(p, "system")) system = 1;
+    else { expect_keyword(p, "bernoulli"); system = 0; }
+    x = node(p, OP_SAMPLE, p->start);
+    row = node(p, OP_ROW_ID, p->start);
+    if (!x || !row) return NULL;
+    row->qualifier = (char *)alias;
+    x->value.u.basic.integer = system;
+    tail = NULL;
+    add_arg(x, &tail, row);
+    expect(p, TK_LPAREN);
+    add_arg(x, &tail, expression(p, 0));
+    expect(p, TK_RPAREN);
+    if (take_keyword(p, "repeatable")) {
+        expect(p, TK_LPAREN);
+        seed = expression(p, 0);
+        expect(p, TK_RPAREN);
+    } else {
+        seed = node(p, OP_LITERAL, p->start);
+        if (seed) seed->value.type = DB_NULL;
+    }
+    add_arg(x, &tail, seed);
+    p->stmt->uses_sample = 1;
+    return p->status == DB_OK ? x : NULL;
+}
+
+static db_expr_t *conjoin(parser_t *p, db_expr_t *a, db_expr_t *b)
+{
+    db_expr_t *x;
+    if (!a) return b;
+    x = node(p, OP_AND, b ? b->offset : 0);
+    if (!x) return NULL;
+    x->left = a;
+    x->right = b;
+    return x;
+}
+
 static void from_clause(parser_t *p)
 {
     db_stmt_t *s;
     db_join_t join;
+    db_expr_t *sample;
     s = p->stmt;
+    sample = NULL;
     if (p->token == TK_LPAREN) {
         s->left_derived = derived_source(p, &s->alias, 0, 0);
         if (p->status != DB_OK) return;
@@ -3109,6 +3595,13 @@ static void from_clause(parser_t *p)
             s->table_name = s->alias;
             if (p->status != DB_OK) return;
         }
+    }
+    if (s->left_derived && s->left_derived == p->recursion.cte && p->query_depth == p->recursion.depth + 1)
+        p->recursion.alias = s->alias ? s->alias : s->table_name;
+    if (take_keyword(p, "tablesample")) {
+        s->sample_filter = sample_clause(p, s->alias ? s->alias : s->table_name,
+                                         !s->left_derived && !s->info && !s->series);
+        if (p->status != DB_OK) return;
     }
     if (s->series && s->alias && p->token==TK_LPAREN) {
         advance(p);
@@ -3187,6 +3680,16 @@ static void from_clause(parser_t *p)
                 join.name = join.alias;
             }
             if (!join.alias) join.alias = join.name;
+            if (join.derived && join.derived == p->recursion.cte && p->query_depth == p->recursion.depth + 1)
+                p->recursion.alias = join.alias;
+            if (take_keyword(p, "tablesample")) {
+                sample = sample_clause(p, join.alias, !join.derived && !join.info);
+                if (p->status != DB_OK) return;
+                if (join.kind == JOIN_RIGHT || join.kind == JOIN_FULL || join.kind == JOIN_SEMI ||
+                    join.kind == JOIN_ANTI) {
+                    parse_fail(p, DB_SYNTAX, "TABLESAMPLE cannot sample this side of the join"); return;
+                }
+            }
         }
         if (join.natural) s->has_named_joins = 1;
         else if (join.kind != JOIN_CROSS && take_keyword(p, "using")) {
@@ -3197,6 +3700,18 @@ static void from_clause(parser_t *p)
             join.on = expression(p, 0);
         }
         if (p->status != DB_OK) return;
+        if (sample) {
+            /* Sampling the inner side of a LEFT JOIN filters before null extension. */
+            if (join.kind == JOIN_LEFT) {
+                if (!join.on) { parse_fail(p, DB_SYNTAX, "TABLESAMPLE in a LEFT JOIN needs ON"); return; }
+                join.on = conjoin(p, join.on, sample);
+            } else s->sample_filter = conjoin(p, s->sample_filter, sample);
+            sample = NULL;
+            if (p->status != DB_OK) return;
+        }
+        if ((join.kind == JOIN_RIGHT || join.kind == JOIN_FULL) && s->sample_filter) {
+            parse_fail(p, DB_SYNTAX, "TABLESAMPLE cannot sample this side of the join"); return;
+        }
         if (ds_vec_size(&s->joins) == DB_MAX_COLUMNS - 1) {
             parse_fail(p, DB_LIMIT, "too many tables in FROM"); return;
         }
@@ -3510,8 +4025,23 @@ static void query_tail(parser_t *p)
         if (!take_keyword(p, "row")) take_keyword(p, "rows");
     }
     if (!limited && take_keyword(p, "fetch")) {
+        parser_t look;
         if (!take_keyword(p, "first")) expect_keyword(p, "next");
-        p->stmt->limit = keyword(p, "row") || keyword(p, "rows") ? 1 : window_count(p, &p->stmt->limit_parameter);
+        look = *p;
+        advance(&look);
+        if (keyword(&look, "percent")) {
+            /* F866: the share of the ordered result, rounded up. */
+            if (p->token != TK_NUMBER && p->token != TK_DECIMAL && p->token != TK_FLOAT &&
+                p->token != TK_PARAMETER) {
+                parse_fail(p, DB_SYNTAX, "FETCH PERCENT takes a number or a parameter"); return;
+            }
+            p->stmt->percent = prefix(p);
+            expect_keyword(p, "percent");
+            if (!ds_vec_size(&p->stmt->order)) {
+                parse_fail(p, DB_SYNTAX, "FETCH PERCENT requires ORDER BY"); return;
+            }
+        } else
+            p->stmt->limit = keyword(p, "row") || keyword(p, "rows") ? 1 : window_count(p, &p->stmt->limit_parameter);
         if (!take_keyword(p, "row")) expect_keyword(p, "rows");
         if (take_keyword(p, "with")) {
             expect_keyword(p, "ties");
@@ -3605,6 +4135,8 @@ static void select_rows(parser_t *p)
     projection_list(p);
     if (take_keyword(p, "from")) from_clause(p);
     if (take_keyword(p, "where")) p->stmt->where = expression(p, 0);
+    if (p->stmt->sample_filter && p->status == DB_OK)
+        p->stmt->where = conjoin(p, p->stmt->where, p->stmt->sample_filter);
     if (take_keyword(p, "group")) group_clause(p);
     if (take_keyword(p, "having")) p->stmt->having = expression(p, 0);
     if (take_keyword(p, "window")) window_clause(p);
@@ -3675,6 +4207,68 @@ static void query_head(parser_t *p)
     else parse_fail(p, DB_SYNTAX, "expected SELECT, TABLE or VALUES");
 }
 
+static db_set_t *set_node(parser_t *p, size_t width);
+
+/* The name of a set operation's output column: its left operand's. */
+static const char *set_column_name(const db_set_t *node, size_t i)
+{
+    while (node->op != SET_INPUT) {
+        if (node->left_map) i = node->left_map[i];
+        node = node->left;
+    }
+    return ((db_projection_t *)ds_vec_at(&node->input->projections, i))->name;
+}
+
+static size_t set_widest(const db_set_t *node)
+{
+    size_t a, b;
+    if (node->op == SET_INPUT) return node->width;
+    a = set_widest(node->left);
+    b = set_widest(node->right);
+    a = a > b ? a : b;
+    return a > node->width ? a : node->width;
+}
+
+/* CORRESPONDING [BY (names)]: the named columns, or those both operands
+ * have, in the left operand's order (SQL:2023 F301). */
+static db_set_t *corresponding(parser_t *p, db_set_t *left, db_set_t *right, char **by, size_t by_count)
+{
+    db_set_t *parent;
+    size_t i, j, k, count, maps[2][DB_MAX_COLUMNS];
+    const char *names[DB_MAX_COLUMNS], *name;
+    count = 0;
+    for (i = 0; i < (by_count ? by_count : left->width); i++) {
+        name = by_count ? by[i] : set_column_name(left, i);
+        for (k = 0; k < count; k++)
+            if (!strcmp(names[k], name)) { parse_fail(p, DB_CONSTRAINT, "duplicate CORRESPONDING column"); return NULL; }
+        for (j = 0; j < 2; j++) {
+            const db_set_t *side;
+            side = j ? right : left;
+            for (maps[j][count] = 0; maps[j][count] < side->width; maps[j][count]++)
+                if (!strcmp(set_column_name(side, maps[j][count]), name)) break;
+            if (maps[j][count] == side->width) break;
+            for (k = maps[j][count] + 1; k < side->width; k++)
+                if (!strcmp(set_column_name(side, k), name)) {
+                    parse_fail(p, DB_CONSTRAINT, "ambiguous CORRESPONDING column"); return NULL;
+                }
+        }
+        if (j < 2) {
+            if (by_count) { parse_fail(p, DB_NOT_FOUND, "CORRESPONDING BY column not in both operands"); return NULL; }
+            continue;
+        }
+        names[count++] = name;
+    }
+    if (!count) { parse_fail(p, DB_TYPE, "CORRESPONDING operands share no column names"); return NULL; }
+    parent = set_node(p, count);
+    if (!parent) return NULL;
+    parent->left_map = (size_t *)db_arena_alloc(p->stmt, count * sizeof(size_t));
+    parent->right_map = (size_t *)db_arena_alloc(p->stmt, count * sizeof(size_t));
+    if (!parent->left_map || !parent->right_map) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    memcpy(parent->left_map, maps[0], count * sizeof(size_t));
+    memcpy(parent->right_map, maps[1], count * sizeof(size_t));
+    return parent;
+}
+
 static db_set_t *set_node(parser_t *p, size_t width)
 {
     db_set_t *n;
@@ -3695,8 +4289,9 @@ static db_set_t *set_expression(parser_t *p, int minimum, const char *label)
     db_set_t *left, *right, *parent;
     db_derived_t *d;
     db_set_op_t op;
-    size_t i;
-    int precedence, all;
+    size_t i, by_count;
+    char *by[DB_MAX_COLUMNS];
+    int precedence, all, matched;
     if (p->token == TK_LPAREN) {
         advance(p);
         d = child_source(p, 0);
@@ -3732,15 +4327,23 @@ static db_set_t *set_expression(parser_t *p, int minimum, const char *label)
         advance(p);
         all = take_keyword(p, "all");
         if (!all) take_keyword(p, "distinct");
+        by_count = 0;
+        matched = take_keyword(p, "corresponding");
+        if (matched && take_keyword(p, "by")) {
+            expect(p, TK_LPAREN);
+            name_sequence(p, by, &by_count);
+            expect(p, TK_RPAREN);
+            if (p->status != DB_OK) return NULL;
+        }
         if (op == SET_UNION) label = all ? "UNION ALL" : "UNION";
         else if (op == SET_INTERSECT) label = all ? "INTERSECT ALL" : "INTERSECT";
         else label = all ? "EXCEPT ALL" : "EXCEPT";
         right = set_expression(p, precedence + 1, label);
         if (!right) return NULL;
-        if (left->width != right->width) {
+        if (matched) parent = corresponding(p, left, right, by, by_count);
+        else if (left->width != right->width) {
             parse_fail(p, DB_TYPE, "set operation column counts differ"); return NULL;
-        }
-        parent = set_node(p, left->width);
+        } else parent = set_node(p, left->width);
         if (!parent) return NULL;
         parent->op = op;
         parent->all = all;
@@ -3850,22 +4453,20 @@ static void compound_outputs(parser_t *p)
 {
     db_stmt_t *s;
     db_set_t *first;
-    db_projection_t projection, *original;
+    db_projection_t projection;
     size_t i;
     s = p->stmt;
     first = s->compound;
-    while (first->left) first = first->left;
     p->status = db_set_types(s, s->compound);
     if (p->status != DB_OK) return;
-    s->set_row = (db_value_t *)db_arena_alloc(s, first->width * sizeof(db_value_t));
+    s->set_row = (db_value_t *)db_arena_alloc(s, set_widest(first) * sizeof(db_value_t));
     if (!s->set_row) { p->status = db_alloc_error(s->db); return; }
     for (i = 0; i < first->width; i++) {
-        original = (db_projection_t *)ds_vec_at(&first->input->projections, i);
         memset(&projection, 0, sizeof(projection));
         projection.expr = node(p, OP_SET_FIELD, p->start);
         if (!projection.expr) return;
         projection.expr->index = i;
-        projection.name = original->name;
+        projection.name = (char *)set_column_name(first, i);
         projection.named = 1;
         if (ds_vec_push(&s->projections, &projection) != DS_OK) {
             p->status = db_alloc_error(s->db); return;

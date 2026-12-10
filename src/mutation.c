@@ -21,6 +21,10 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
         *target = db_temporal_part(column->type,source->u.temporal);
         return db_temporal_precision(db,target,column->precision,0);
     }
+    if (db_is_interval(column->type) && source->type == column->type) {
+        *target = *source;
+        return db_interval_assign(db, column->precision, column->scale, target, 0);
+    }
     if (source->type != DB_NULL && source->type != column->type)
         return db_fail(db, DB_TYPE, 0, "assigned value has wrong type");
     if (column->smallint && source->type == DB_INTEGER &&

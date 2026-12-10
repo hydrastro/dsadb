@@ -151,6 +151,14 @@ actual timestamp selected by the writer, including in WAL records. Older
 schema encodings retain their original byte layout.
 
 
+### Intervals (0.68.0)
+
+Column types 10 (INTERVAL YEAR TO MONTH) and 11 (INTERVAL DAY TO SECOND)
+are followed by two bytes: the qualifier (start field × 16 + end field,
+with YEAR = 1 through SECOND = 6) and the fractional seconds precision. A
+cell is a sign byte and, little-endian in base 100, 5 pairs of months or
+10 pairs of microseconds.
+
 ### Deferrable foreign keys (0.63.0)
 
 Bit 7 of a foreign key's action byte (in table records and WAL tag 13)

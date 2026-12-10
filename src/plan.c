@@ -87,7 +87,9 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
         if ((x->op == OP_ROW_ANY || x->op == OP_ROW_ALL) &&
             (x->value.u.row_test.width != y->value.u.row_test.width ||
              x->value.u.row_test.comparison != y->value.u.row_test.comparison)) return 0;
-        if ((x->op == OP_ROW_COMPARE || x->op == OP_ANY_VALUES || x->op == OP_ALL_VALUES || x->op == OP_TIMESTAMPADD || x->op == OP_TIMESTAMPDIFF) &&
+        if ((x->op == OP_ROW_COMPARE || x->op == OP_ANY_VALUES || x->op == OP_ALL_VALUES || x->op == OP_TIMESTAMPADD || x->op == OP_TIMESTAMPDIFF ||
+             (x->op >= OP_LIKE_REGEX && x->op <= OP_SAMPLE) || x->op == OP_TRIM || x->op == OP_LTRIM ||
+             x->op == OP_RTRIM) &&
             x->value.u.basic.integer != y->value.u.basic.integer) return 0;
         if (x->op == OP_SUBQUERY && x->value.u.query != y->value.u.query) return 0;
         if (x->op == OP_CLOCK && x->value.type != y->value.type) return 0;

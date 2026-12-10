@@ -24,6 +24,17 @@
 #define DB_PAIR 30
 #define DB_LAST_DAY 3652058L
 #define DB_PRECISION 38
+#define DB_LAST_TYPE DB_INTERVAL_DT
+/* Interval fields and qualifiers: start * 16 + end. */
+#define DB_FIELD_YEAR 1
+#define DB_FIELD_MONTH 2
+#define DB_FIELD_DAY 3
+#define DB_FIELD_HOUR 4
+#define DB_FIELD_MINUTE 5
+#define DB_FIELD_SECOND 6
+#define DB_QUALIFIER(start, end) ((start) * 16 + (end))
+#define DB_QUALIFIER_START(q) ((q) >> 4)
+#define DB_QUALIFIER_END(q) ((q) & 15)
 #define DB_NUMBER_BUFFER 42
 
 /* Little-endian base-100 coefficient with separate sign and decimal scale. */
@@ -235,6 +246,12 @@ typedef enum db_op {
     OP_WEEK, OP_ISOYEAR,
     OP_HOUR, OP_MINUTE, OP_SECOND, OP_MILLISECOND, OP_MICROSECOND, OP_EPOCH,
     OP_MAKE_DATE, OP_MAKE_TIME, OP_MAKE_TIMESTAMP, OP_DATE_TRUNC, OP_TIMESTAMPADD, OP_TIMESTAMPDIFF, OP_LAST_DAY, OP_DAYS_IN_MONTH, OP_LEAP_YEAR,
+    /* XQuery regular expressions (F841-F847), contiguous. Operands: subject,
+     * pattern, flags, then per function start, occurrence, group, AFTER or
+     * the replacement; value.u.basic.integer holds the mode bits. */
+    OP_LIKE_REGEX, OP_OCCURRENCES_REGEX, OP_POSITION_REGEX, OP_SUBSTRING_REGEX, OP_TRANSLATE_REGEX,
+    /* TABLESAMPLE (T613): ROW_ID, percentage, REPEATABLE seed or NULL; SYSTEM in value. */
+    OP_SAMPLE,
     OP_PAIR,                       /* Binary set function arguments (Y, X). */
     OP_NEXTVAL, OP_CURRVAL, OP_SETVAL,
     OP_SUBQUERY,
@@ -451,6 +468,17 @@ typedef enum db_source_kind {
     SOURCE_TABLE, SOURCE_SCALAR, SOURCE_EXISTS, SOURCE_ANY, SOURCE_ALL
 } db_source_kind_t;
 
+/* SEARCH and CYCLE clauses of a WITH RECURSIVE query (SQL:2023 7.18,
+ * T131-T133). The arms return the parent row's sequence, mark and path in
+ * the trailing columns; materialization replaces them with the row's own. */
+typedef struct db_search_cycle {
+    int search;                    /* 0, 1 depth first, 2 breadth first. */
+    size_t by[DB_MAX_COLUMNS], by_count;
+    size_t cycle[DB_MAX_COLUMNS], cycle_count;
+    size_t seq, mark, path;        /* Column positions, or DB_NONE. */
+    db_value_t cycle_value, default_value;
+} db_search_cycle_t;
+
 typedef struct db_derived {
     const char *arm_label;         /* Compound query inputs have a cursor, no private table. */
     db_source_kind_t kind;
@@ -458,6 +486,7 @@ typedef struct db_derived {
     size_t nulls;
     int exists;
     int recursive, union_all;      /* WITH RECURSIVE: iterate the union arms. */
+    db_search_cycle_t *search;     /* SEARCH/CYCLE columns of a recursive query. */
     size_t correlated;             /* Outer values after the compared operand. */
     size_t row_width;              /* (a, b, ...) IN (query): the row's width; else 0. */
     struct db_derived *clone_of;   /* Grouping-set arm: parameters mirror this arm's. */
@@ -681,6 +710,8 @@ struct db {
     int transaction;
     int read_only;                  /* The open transaction is READ ONLY. */
     unsigned long transaction_serial; /* Counts BEGINs; scopes SET CONSTRAINTS. */
+    struct db_regex *regex_cache;   /* Compiled patterns, most recent first. */
+    unsigned long random;           /* State for unrepeatable TABLESAMPLE seeds. */
     int uncertain;
     size_t used;
     size_t foreign_keys;            /* Constraints held by tables, live or dropped. */
@@ -715,6 +746,7 @@ typedef struct db_set {
     db_set_op_t op;
     int all;
     struct db_set *left, *right;
+    size_t *left_map, *right_map;  /* CORRESPONDING: each column's position in an operand. */
     db_stmt_t *input;
     size_t width;
     int *types;
@@ -739,6 +771,7 @@ struct db_stmt {
     db_kind_t kind;
     db_state_t state;
     int uses_clock;
+    int uses_sample;               /* Draw a TABLESAMPLE seed per execution. */
     int binding_types_valid, values_query, existence_only;
     size_t batch_capacity;
     db_temporal_t clock_value;
@@ -810,6 +843,9 @@ struct db_stmt {
     size_t limit;
     size_t offset;
     size_t limit_parameter, offset_parameter; /* One-based, zero means literal. */
+    db_expr_t *percent;            /* FETCH FIRST n PERCENT: the literal or parameter. */
+    db_expr_t *sample_filter;      /* TABLESAMPLE predicates for WHERE. */
+    unsigned long sample_seed;     /* Drawn per execution when no REPEATABLE is given. */
     size_t position;
     size_t matched;
     size_t emitted;
@@ -1133,6 +1169,39 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
                       const db_value_t *b, size_t offset, db_value_t *out);
 size_t db_text_key_size(const db_value_t *cell);
 int db_utf8_length(const db_text_t *text, size_t *count);
+
+/* Unicode data (src/unicode_data.c) and regular expressions (src/regex.c). */
+typedef struct db_case_run { unsigned long first, last; int stride; long delta; } db_case_run_t;
+extern const char db_unicode_version[];
+extern const unsigned long db_category_start[];
+extern const unsigned char db_category_code[];
+extern const size_t db_category_runs;
+extern const db_case_run_t db_case_lower[], db_case_upper[];
+extern const size_t db_case_lower_runs, db_case_upper_runs;
+int db_unicode_category(unsigned long cp);
+/* Intervals (src/interval.c): u.num holds months or seconds with six places. */
+int db_is_interval(int type);
+int db_interval_class(int qualifier);
+size_t db_format_interval(const db_value_t *v, char *out);
+db_status_t db_parse_interval(db_t *db, const char *text, size_t size, int qualifier, size_t offset,
+                              db_value_t *out);
+db_status_t db_parse_interval_units(db_t *db, const char *text, size_t size, int wanted, size_t offset,
+                                    db_value_t *out);
+db_status_t db_interval_assign(db_t *db, int qualifier, int precision, db_value_t *v, size_t offset);
+db_status_t db_interval_from_number(db_t *db, int qualifier, const db_value_t *n, size_t offset,
+                                    db_value_t *out);
+db_status_t db_interval_extract(db_t *db, db_op_t op, const db_value_t *v, size_t offset, db_value_t *out);
+int db_interval_arithmetic_type(db_op_t op, int a, int b);
+db_status_t db_interval_arithmetic(db_t *db, db_op_t op, const db_value_t *a, const db_value_t *b,
+                                   size_t offset, db_value_t *out);
+db_status_t db_interval_average(db_t *db, int type, db_value_t *v);
+int db_add_months(long day, double months, long *out);
+unsigned long db_unicode_lower(unsigned long cp);
+unsigned long db_unicode_upper(unsigned long cp);
+typedef struct db_regex db_regex_t;
+db_status_t db_regex_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
+                              db_value_t *out);
+void db_regex_cache_clear(db_t *db);
 db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
                            const db_value_t *args, int *out);
 db_status_t db_hold_text(db_t *db, db_value_t *cells, size_t width, db_text_block_t **owner);

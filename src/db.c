@@ -174,6 +174,7 @@ db_status_t db_close(db_t *db)
     ds_rh_map_destroy(&db->catalog);
     ds_vec_destroy(&db->journal);
     ds_vec_destroy(&db->savepoints);
+    db_regex_cache_clear(db);
     db_reader_close(db);
     db_live_close(db);
     db_free(db, db->temp_directory);
@@ -824,6 +825,10 @@ db_status_t db_vector_cell(db_t *db, const db_vector_t *v, size_t i, db_value_t 
         return db_parse_number(db, v->texts[i].data, v->texts[i].size, 0, v->type, 0, out);
     else if (v->type == DB_DOUBLE)
         return db_parse_double(db, v->texts[i].data, v->texts[i].size, 0, out);
+    else if (db_is_interval(v->type))
+        return db_parse_interval(db, v->texts[i].data, v->texts[i].size,
+                                 v->type == DB_INTERVAL_YM ? DB_QUALIFIER(DB_FIELD_YEAR, DB_FIELD_MONTH) :
+                                                             DB_QUALIFIER(DB_FIELD_DAY, DB_FIELD_SECOND), 0, out);
     else out->u.basic.integer = v->integers[i];
     return DB_OK;
 }
@@ -1261,6 +1266,11 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
     out->type = (db_type_t)(s->values_query ? p->values_type : p->program->type);
     if (out->type == DB_DECIMAL) out->precision = DB_PRECISION;
     if (out->type == DB_TIME || out->type == DB_TIMESTAMP) out->precision = 6;
+    if (out->type == DB_INTERVAL_YM) out->precision = DB_QUALIFIER(DB_FIELD_YEAR, DB_FIELD_MONTH);
+    if (out->type == DB_INTERVAL_DT) {
+        out->precision = DB_QUALIFIER(DB_FIELD_DAY, DB_FIELD_SECOND);
+        out->scale = 6;
+    }
     width = ds_vec_size(&s->projections);
     if (s->values_query && ds_vec_size(&s->programs) > width) {
         if (out->type != DB_DECIMAL) return 0;
@@ -1409,6 +1419,227 @@ static db_status_t run_arm(db_stmt_t *s, db_stmt_t *arm, db_table_t *t, ds_vec_t
     return status == DB_DONE ? DB_OK : status;
 }
 
+/* Order-preserving, prefix-free bytes for one value of a column; out may
+ * be NULL to size. NULL sorts first. */
+static size_t key_bytes(const db_value_t *v, unsigned char *out)
+{
+    unsigned char b[40], digits[76];
+    size_t n, i, k;
+    unsigned long u;
+    int little, negative, e;
+    if (v->type == DB_NULL) { if (out) out[0] = 0; return 1; }
+    b[0] = 1;
+    n = 1;
+    switch (v->type) {
+    case DB_TEXT:
+        for (i = 0; i < v->u.basic.text.size; i++) {
+            if (out) out[n] = (unsigned char)v->u.basic.text.data[i];
+            n++;
+            if (!v->u.basic.text.data[i]) { if (out) out[n] = 0xFF; n++; }
+        }
+        if (out) { out[0] = 1; out[n] = 0; out[n + 1] = 0; }
+        return n + 2;
+    case DB_BIGINT: case DB_DECIMAL: case DB_INTERVAL_YM: case DB_INTERVAL_DT:
+        /* Sign, then 38 integer and 38 fraction digits in base 100. */
+        memset(digits, 0, sizeof(digits));
+        negative = 0;
+        for (k = 0; k < 2 * sizeof(v->u.num.pair); k++) {
+            int d;
+            d = k % 2 ? v->u.num.pair[k / 2] / 10 : v->u.num.pair[k / 2] % 10;
+            e = (int)k - (int)v->u.num.scale;
+            if (d) { digits[37 - e] = (unsigned char)d; negative = v->u.num.negative; }
+        }
+        b[n++] = negative ? 0 : 1;
+        for (k = 0; k < 38; k++) {
+            unsigned char pair;
+            pair = (unsigned char)(digits[2 * k] * 10 + digits[2 * k + 1]);
+            b[n++] = negative ? (unsigned char)(99 - pair) : pair;
+        }
+        break;
+    case DB_DOUBLE:
+        {
+            double real;
+            unsigned char raw[sizeof(double)];
+            union { unsigned long u; unsigned char c[sizeof(unsigned long)]; } probe;
+            real = v->u.real == 0.0 ? 0.0 : v->u.real;
+            memcpy(raw, &real, sizeof(raw));
+            probe.u = 1;
+            little = probe.c[0] == 1;
+            for (i = 0; i < sizeof(raw); i++) b[n + i] = raw[little ? sizeof(raw) - 1 - i : i];
+            if (b[n] & 0x80) for (i = 0; i < sizeof(raw); i++) b[n + i] = (unsigned char)~b[n + i];
+            else b[n] |= 0x80;
+            n += sizeof(raw);
+        }
+        break;
+    default:
+        {
+            long parts[3];
+            size_t count;
+            count = 0;
+            if (v->type == DB_DATE || v->type == DB_TIMESTAMP) parts[count++] = v->u.temporal.day;
+            if (v->type == DB_TIME || v->type == DB_TIMESTAMP) {
+                parts[count++] = v->u.temporal.second;
+                parts[count++] = v->u.temporal.microsecond;
+            }
+            if (!count) parts[count++] = v->u.basic.integer;   /* INTEGER, BOOLEAN */
+            for (i = 0; i < count; i++) {
+                u = ((unsigned long)parts[i] + 2147483648UL) & 0xFFFFFFFFUL;
+                b[n++] = (unsigned char)(u >> 24);
+                b[n++] = (unsigned char)(u >> 16);
+                b[n++] = (unsigned char)(u >> 8);
+                b[n++] = (unsigned char)u;
+            }
+        }
+        break;
+    }
+    if (out) memcpy(out, b, n);
+    return n;
+}
+
+/* Upper-case hex of a key over the given columns, then '/'. */
+static size_t hex_key(const db_value_t *row, const size_t *columns, size_t count, char *out)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    unsigned char bytes[64];
+    size_t i, j, n, used;
+    used = 0;
+    for (i = 0; i < count; i++) {
+        n = key_bytes(&row[columns[i]], NULL);
+        if (n <= sizeof(bytes)) {
+            key_bytes(&row[columns[i]], bytes);
+            if (out) for (j = 0; j < n; j++) { out[used + 2 * j] = hex[bytes[j] >> 4]; out[used + 2 * j + 1] = hex[bytes[j] & 15]; }
+        } else if (out) {
+            /* Long text: escape on the fly. */
+            const db_text_t *t;
+            size_t at;
+            t = &row[columns[i]].u.basic.text;
+            at = used;
+            out[at++] = '0'; out[at++] = '1';
+            for (j = 0; j < t->size; j++) {
+                out[at++] = hex[(unsigned char)t->data[j] >> 4];
+                out[at++] = hex[(unsigned char)t->data[j] & 15];
+                if (!t->data[j]) { out[at++] = 'F'; out[at++] = 'F'; }
+            }
+            out[at++] = '0'; out[at++] = '0'; out[at++] = '0'; out[at++] = '0';
+        }
+        used += 2 * n;
+    }
+    if (out) out[used] = '/';
+    return used + 1;
+}
+
+static db_status_t owned_text(db_t *db, size_t size, char **data, db_value_t *cell)
+{
+    *data = (char *)db_alloc(db, size + 1);
+    if (!*data) return db_alloc_error(db);
+    (*data)[size] = '\0';
+    db_value_release(db, cell);
+    cell->type = DB_TEXT;
+    cell->u.basic.integer = 0;
+    cell->u.basic.text.data = *data;
+    cell->u.basic.text.size = size;
+    return DB_OK;
+}
+
+/* Replace the parent's sequence, mark and path with this row's. */
+static db_status_t search_row(db_t *db, const db_search_cycle_t *x, db_value_t *row)
+{
+    db_value_t parent;
+    char *data, *key;
+    size_t size, n, at;
+    unsigned long depth;
+    db_status_t status;
+    int found;
+    if (x->search) {
+        parent = row[x->seq];
+        n = hex_key(row, x->by, x->by_count, NULL);
+        if (x->search == 1) {
+            size = (parent.type == DB_TEXT ? parent.u.basic.text.size : 0);
+            if (n > DB_NONE / 2 - size) return db_fail(db, DB_LIMIT, 0, "SEARCH sequence is too long");
+            data = (char *)db_alloc(db, size + n + 1);
+            if (!data) return db_alloc_error(db);
+            if (size) memcpy(data, parent.u.basic.text.data, size);
+            hex_key(row, x->by, x->by_count, data + size);
+            size += n;
+        } else {
+            static const char hex[] = "0123456789ABCDEF";
+            depth = 0;
+            if (parent.type == DB_TEXT) {
+                for (at = 0; at < 8 && at < parent.u.basic.text.size; at++) {
+                    char c;
+                    c = parent.u.basic.text.data[at];
+                    depth = depth * 16 + (unsigned long)(c <= '9' ? c - '0' : c - 'A' + 10);
+                }
+                depth++;
+            }
+            size = 9 + n;
+            data = (char *)db_alloc(db, size + 1);
+            if (!data) return db_alloc_error(db);
+            for (at = 0; at < 8; at++) data[at] = hex[(depth >> (28 - 4 * at)) & 15];
+            data[8] = '/';
+            hex_key(row, x->by, x->by_count, data + 9);
+        }
+        data[size] = '\0';
+        db_value_release(db, &row[x->seq]);
+        row[x->seq].type = DB_TEXT;
+        row[x->seq].u.basic.integer = 0;
+        row[x->seq].u.basic.text.data = data;
+        row[x->seq].u.basic.text.size = size;
+    }
+    if (x->mark != DB_NONE) {
+        parent = row[x->path];
+        n = hex_key(row, x->cycle, x->cycle_count, NULL);
+        size = parent.type == DB_TEXT ? parent.u.basic.text.size : 0;
+        if (n > DB_NONE / 2 - size) return db_fail(db, DB_LIMIT, 0, "CYCLE path is too long");
+        data = (char *)db_alloc(db, size + n + 1);
+        if (!data) return db_alloc_error(db);
+        if (size) memcpy(data, parent.u.basic.text.data, size);
+        key = data + size;
+        hex_key(row, x->cycle, x->cycle_count, key);
+        data[size + n] = '\0';
+        /* A cycle: the key is already an element of the parent's path. */
+        found = 0;
+        for (at = 0; at < size && !found; ) {
+            size_t end;
+            for (end = at; end < size && data[end] != '/'; end++) {}
+            found = end + 1 - at == n && !memcmp(data + at, key, n);
+            at = end + 1;
+        }
+        db_value_release(db, &row[x->path]);
+        row[x->path].type = DB_TEXT;
+        row[x->path].u.basic.integer = 0;
+        row[x->path].u.basic.text.data = data;
+        row[x->path].u.basic.text.size = size + n;
+        parent = found ? x->cycle_value : x->default_value;
+        if (parent.type == DB_TEXT) {
+            status = owned_text(db, parent.u.basic.text.size, &data, &row[x->mark]);
+            if (status != DB_OK) return status;
+            if (parent.u.basic.text.size) memcpy(data, parent.u.basic.text.data, parent.u.basic.text.size);
+        } else {
+            db_value_release(db, &row[x->mark]);
+            row[x->mark] = parent;
+        }
+    }
+    return DB_OK;
+}
+
+static db_status_t search_rows(db_t *db, const db_search_cycle_t *x, ds_vec_t *rows, size_t from)
+{
+    size_t i;
+    db_status_t status;
+    for (i = from; i < ds_vec_size(rows); i++) {
+        status = search_row(db, x, ((db_row_slot_t *)ds_vec_at(rows, i))->row);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
+static int marked_cycle(const db_search_cycle_t *x, const db_value_t *row)
+{
+    return x && x->mark != DB_NONE && row[x->mark].type != DB_NULL &&
+           !db_compare_values(&row[x->mark], &x->cycle_value);
+}
+
 /* Evaluate WITH RECURSIVE to a fixpoint. The table shows each arm the
  * previous iteration's new rows (the working table); result owns every
  * accepted row and replaces it at the end. UNION also drops any row equal
@@ -1442,6 +1673,10 @@ static db_status_t materialize_recursive(db_stmt_t *s, db_derived_t *d)
     d->ready = 1;
     status = cap ? run_arm(s, arms[0], t, &fresh) : DB_OK;
     while (status == DB_OK && ds_vec_size(&fresh)) {
+        if (d->search) {
+            status = search_rows(s->db, d->search, &fresh, 0);
+            if (status != DB_OK) break;
+        }
         keep = 0;
         for (i = 0; i < ds_vec_size(&fresh); i++) {
             slot = (db_row_slot_t *)ds_vec_at(&fresh, i);
@@ -1472,9 +1707,15 @@ static db_status_t materialize_recursive(db_stmt_t *s, db_derived_t *d)
             status = db_alloc_error(s->db);
             break;
         }
-        /* The arms now see only this iteration's rows; result owns them. */
+        /* The arms now see only this iteration's rows; result owns them.
+         * Rows that close a cycle are kept but not expanded. */
         ds_vec_clear(&t->rows);
-        if (ds_vec_append(&t->rows, ds_vec_data(&fresh), ds_vec_size(&fresh)) != DS_OK) {
+        for (i = 0; i < ds_vec_size(&fresh); i++) {
+            slot = (db_row_slot_t *)ds_vec_at(&fresh, i);
+            if (marked_cycle(d->search, slot->row)) continue;
+            if (ds_vec_push(&t->rows, slot) != DS_OK) break;
+        }
+        if (i < ds_vec_size(&fresh)) {
             ds_vec_clear(&fresh);
             status = db_alloc_error(s->db);
             break;
@@ -2334,7 +2575,8 @@ static db_status_t batch_create(db_stmt_t *stmt)
         if (vector->valid == NULL)
             vector->valid = (unsigned char *)db_calloc(stmt->db, capacity, 1);
         if (vector->valid == NULL) return db_alloc_error(stmt->db);
-        if (db_is_wide(vector->type) || db_is_temporal(vector->type) || vector->type == DB_DOUBLE) {
+        if (db_is_wide(vector->type) || db_is_temporal(vector->type) || vector->type == DB_DOUBLE ||
+            db_is_interval(vector->type)) {
             if (!vector->texts) {
                 db_text_t *texts;
                 char *bytes;
@@ -2801,6 +3043,16 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     if (stmt == NULL) return DB_ERROR;
     restart_cursor(stmt); db_clear_error(stmt->db);
     if (db_check_usable(stmt->db) != DB_OK) return stmt->db->error.code;
+    if (stmt->uses_sample) {
+        /* xorshift, seeded from the clock and the database's address. */
+        db_t *db;
+        db = stmt->db;
+        if (!db->random) db->random = ((unsigned long)time(NULL) ^ (unsigned long)(size_t)db) | 1UL;
+        db->random ^= (db->random << 13) & 0xFFFFFFFFUL;
+        db->random ^= db->random >> 17;
+        db->random ^= (db->random << 5) & 0xFFFFFFFFUL;
+        stmt->sample_seed = db->random;
+    }
     if (clock) stmt->clock_value = *clock;
     else if (!stmt->explain_only && (stmt->uses_clock ||
              (!stmt->no_data && stmt->insert_source && stmt->insert_source->uses_clock))) {
@@ -2835,6 +3087,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
             status=start_series(stmt);
             if (status!=DB_OK) goto failed;
         }
+        if (stmt->percent) stmt->limit = DB_NONE;
         status = bound_count(stmt, stmt->limit_parameter, &stmt->limit);
         if (status == DB_OK) status = bound_count(stmt, stmt->offset_parameter, &stmt->offset);
         if (status != DB_OK) goto failed;

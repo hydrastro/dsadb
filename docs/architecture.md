@@ -68,6 +68,9 @@ least desirable retained row. All operator buffers use the database allocator.
 | `src/reference.c` | Foreign keys: binding parents, statement-level checks and referential actions over the journal |
 | `src/constraint.c` | ALTER TABLE ADD/DROP CONSTRAINT and CREATE/DROP INDEX: validation of existing rows, undo and log replay |
 | `src/index.c` | Secondary indexes: hash-chained row slots, maintenance, lookups and integrity checks |
+| `src/regex.c` | XQuery regular expressions: parser, Pike VM, backtracking for back-references, the SQL regex functions |
+| `src/unicode_data.c` | Generated Unicode general categories and simple case mappings |
+| `src/interval.c` | INTERVAL types: parsing, formatting, qualifiers, arithmetic and EXTRACT |
 | `src/transaction.c` | Journal ownership, rollback and savepoints |
 | `src/live.c` | Directory lock, DSA WAL lifecycle, commit, import, compaction and checkpoint |
 | `src/cli.c` | Script splitting and TSV display; no engine semantics |

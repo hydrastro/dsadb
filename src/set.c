@@ -19,8 +19,8 @@ db_status_t db_set_types(db_stmt_t *s, db_set_t *node)
     status = db_set_types(s, node->right);
     if (status != DB_OK) return status;
     for (i = 0; i < node->width; i++) {
-        node->types[i] = node->left->types[i];
-        if (!db_unify_types(&node->types[i], node->right->types[i]))
+        node->types[i] = node->left->types[node->left_map ? node->left_map[i] : i];
+        if (!db_unify_types(&node->types[i], node->right->types[node->right_map ? node->right_map[i] : i]))
             return db_fail(s->db, DB_TYPE, 0, "incompatible set operation column types");
     }
     return DB_OK;
@@ -100,11 +100,18 @@ static db_status_t next_row(db_stmt_t *s, db_set_t *node);
 static db_status_t operand(db_stmt_t *s, db_set_t *node, db_set_t *child)
 {
     size_t i;
+    const size_t *map;
+    db_value_t moved[DB_MAX_COLUMNS];
     db_status_t status;
     if (child->finished) return DB_DONE;
     status = next_row(s, child);
     if (status == DB_DONE) child->finished = 1;
     if (status != DB_ROW) return status;
+    map = child == node->left ? node->left_map : node->right_map;
+    if (map) {
+        for (i = 0; i < node->width; i++) moved[i] = s->set_row[map[i]];
+        memcpy(s->set_row, moved, node->width * sizeof(*moved));
+    }
     for (i = 0; i < node->width; i++) db_widen(s->set_row + i, node->types[i]);
     return DB_ROW;
 }

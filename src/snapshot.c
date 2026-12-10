@@ -6,6 +6,18 @@
 #endif
 
 #define U32_MAX_VALUE 4294967295UL
+
+/* An interval column's qualifier (precision) and seconds precision (scale). */
+static int valid_qualifier(int type, int qualifier, int fraction)
+{
+    int start, end;
+    start = DB_QUALIFIER_START(qualifier);
+    end = DB_QUALIFIER_END(qualifier);
+    if (start < DB_FIELD_YEAR || end < start || end > DB_FIELD_SECOND || fraction > 6) return 0;
+    if (start == DB_FIELD_YEAR && end > DB_FIELD_MONTH) return 0;
+    if (start == DB_FIELD_MONTH && end != DB_FIELD_MONTH) return 0;
+    return db_interval_class(qualifier) == type;
+}
 #define HEADER_BYTES 16
 #define CRC_OFFSET (DB_PAGE_BYTES - 4)
 #define PAYLOAD_BYTES (CRC_OFFSET - HEADER_BYTES)
@@ -182,6 +194,10 @@ static void write_cell(snapshot_stream_t *s, const db_column_t *column, const db
     case DB_DECIMAL:
         write_byte(s,cell->u.num.negative);
         write_bytes(s,cell->u.num.pair,(column->precision+1U)/2U); break;
+    case DB_INTERVAL_YM: case DB_INTERVAL_DT:
+        /* Months below 10^9; seconds below 10^14 with six places. */
+        write_byte(s,cell->u.num.negative);
+        write_bytes(s,cell->u.num.pair,cell->type == DB_INTERVAL_YM ? 5 : 10); break;
     case DB_INTEGER:
         put32(buf, (unsigned long)cell->u.basic.integer);
         write_bytes(s, buf, column->smallint ? 2 : 4); break;
@@ -322,7 +338,7 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
                    (!i && (ds_vec_size(&table->checks) || ds_vec_size(&table->uniques) || table->identity ||
                            ds_vec_size(&table->generated) || ds_vec_size(&table->foreign_keys) ||
                            ds_vec_size(&table->indexes)) ? COLUMN_CHECKS : 0));
-        if (col->type == DB_DECIMAL) {
+        if (col->type == DB_DECIMAL || db_is_interval(col->type)) {
             write_byte(s,col->precision); write_byte(s,col->scale);
         } else if (col->type == DB_TIME || col->type == DB_TIMESTAMP) write_byte(s,col->precision);
         if (col->char_limit)
@@ -583,6 +599,22 @@ static void read_cell(snapshot_stream_t *s, const db_column_t *col, db_value_t *
             ((col->precision % 2) && cell->u.num.pair[pairs-1] > 9)) corrupt(s);
         break;
     }
+    case DB_INTERVAL_YM: case DB_INTERVAL_DT: {
+        size_t j, pairs;
+        int nonzero;
+        pairs = col->type == DB_INTERVAL_YM ? 5 : 10;
+        cell->u.num.scale = col->type == DB_INTERVAL_YM ? 0 : 6;
+        cell->u.num.negative = (unsigned char)read_byte(s);
+        read_bytes(s,cell->u.num.pair,pairs);
+        nonzero = 0;
+        for (j=0; j<pairs; j++) {
+            if (cell->u.num.pair[j] > 99) corrupt(s);
+            if (cell->u.num.pair[j]) nonzero = 1;
+        }
+        if (cell->u.num.negative > 1 || (cell->u.num.negative && !nonzero) ||
+            (col->type == DB_INTERVAL_YM && cell->u.num.pair[4] > 9)) corrupt(s);
+        break;
+    }
     case DB_INTEGER:
         if (col->smallint) {
             n = (unsigned long)read_byte(s);
@@ -639,6 +671,8 @@ static void skip_cell(snapshot_stream_t *s, const db_column_t *col)
     case DB_INTEGER: size = col->smallint ? 2 : 4; break;
     case DB_BOOLEAN: size = 1; break;
     case DB_DECIMAL: size = 1 + (col->precision+1U)/2U; break;
+    case DB_INTERVAL_YM: size = 6; break;
+    case DB_INTERVAL_DT: size = 11; break;
     case DB_DATE: size = 4; break;
     case DB_TIME: case DB_BIGINT: case DB_DOUBLE: size = 8; break;
     case DB_TIMESTAMP: size = 12; break;
@@ -1644,7 +1678,7 @@ static void read_view(snapshot_stream_t *s, const char *name)
     for (i = 0; i < width && s->status == DB_OK; i++) {
         read_name(s, names[i]);
         cols[i].type = (db_type_t)read_byte(s);
-        if (cols[i].type > DB_DOUBLE) { corrupt(s); return; }
+        if (cols[i].type > DB_LAST_TYPE) { corrupt(s); return; }
         for (j = 0; j < i; j++)
             if (!strcmp(names[i], names[j])) { corrupt(s); return; }
         cols[i].name = names[i];
@@ -1728,7 +1762,12 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
             if (!cols[i].precision || cols[i].precision > DB_PRECISION ||
                 cols[i].scale > cols[i].precision) { corrupt(s); return; }
         }
-        if (type < DB_INTEGER || type > DB_DOUBLE || (flags != 0 && flags != 1 && flags != 3) ||
+        if (db_is_interval(type)) {
+            cols[i].precision = (unsigned char)read_byte(s);
+            cols[i].scale = (unsigned char)read_byte(s);
+            if (!valid_qualifier(type, cols[i].precision, cols[i].scale)) { corrupt(s); return; }
+        }
+        if (type < DB_INTEGER || type > DB_LAST_TYPE || (flags != 0 && flags != 1 && flags != 3) ||
             (flags == 3 && ((type != DB_INTEGER && type != DB_BIGINT) || primary))) { corrupt(s); return; }
         for (j = 0; j < i; j++)
             if (strcmp(names[i], names[j]) == 0) { corrupt(s); return; }
@@ -1852,7 +1891,7 @@ static void write_column_def(snapshot_stream_t *s, const db_column_t *col, const
                (col->fixed_char ? COLUMN_CHAR : col->char_limit ? COLUMN_VARCHAR : 0) |
                (col->smallint ? COLUMN_SMALLINT : 0) |
                (col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0));
-    if (col->type == DB_DECIMAL) {
+    if (col->type == DB_DECIMAL || db_is_interval(col->type)) {
         write_byte(s, col->precision); write_byte(s, col->scale);
     } else if (col->type == DB_TIME || col->type == DB_TIMESTAMP) write_byte(s, col->precision);
     if (col->char_limit) write_u32(s, col->char_limit > 0 ? (size_t)col->char_limit : 0);
@@ -1866,7 +1905,7 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
     read_name(s, name);
     type = read_byte(s); flags = read_byte(s);
     if (s->status != DB_OK) return;
-    if (type < DB_INTEGER || type > DB_DOUBLE || (flags & 2)) { corrupt(s); return; }
+    if (type < DB_INTEGER || type > DB_LAST_TYPE || (flags & 2)) { corrupt(s); return; }
     col->name = name;
     col->type = (db_type_t)type;
     col->not_null = flags & 1;
@@ -1881,6 +1920,10 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
         col->precision = (unsigned char)read_byte(s);
         col->scale = (unsigned char)read_byte(s);
         if (!col->precision || col->precision > DB_PRECISION || col->scale > col->precision) corrupt(s);
+    } else if (db_is_interval(type)) {
+        col->precision = (unsigned char)read_byte(s);
+        col->scale = (unsigned char)read_byte(s);
+        if (!valid_qualifier(type, col->precision, col->scale)) corrupt(s);
     } else if (type == DB_TIME || type == DB_TIMESTAMP) {
         col->precision = (unsigned char)read_byte(s);
         if (col->precision > 6) corrupt(s);

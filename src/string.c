@@ -143,6 +143,66 @@ static unsigned long next_code(const db_text_t *text, size_t *at)
     return code;
 }
 
+static size_t encode_code(unsigned long c, char *out)
+{
+    if (c < 0x80) { if (out) out[0] = (char)c; return 1; }
+    if (c < 0x800) {
+        if (out) { out[0] = (char)(0xC0 | (c >> 6)); out[1] = (char)(0x80 | (c & 63)); }
+        return 2;
+    }
+    if (c < 0x10000) {
+        if (out) {
+            out[0] = (char)(0xE0 | (c >> 12)); out[1] = (char)(0x80 | ((c >> 6) & 63));
+            out[2] = (char)(0x80 | (c & 63));
+        }
+        return 3;
+    }
+    if (out) {
+        out[0] = (char)(0xF0 | (c >> 18)); out[1] = (char)(0x80 | ((c >> 12) & 63));
+        out[2] = (char)(0x80 | ((c >> 6) & 63)); out[3] = (char)(0x80 | (c & 63));
+    }
+    return 4;
+}
+
+/* Letters, marks and numbers continue a word for INITCAP. */
+static int word_code(unsigned long c)
+{
+    int category;
+    category = db_unicode_category(c);
+    return category <= 10;         /* Lu..Lo, Mn..Me, Nd..No */
+}
+
+/* UPPER, LOWER and INITCAP over UTF-8 with Unicode simple case mappings. */
+static db_status_t unicode_case(db_stmt_t *s, const db_instruction_t *ins, const db_text_t *input,
+                                db_value_t *out)
+{
+    size_t at, used, pass;
+    unsigned long c;
+    int joined;
+    char *dst;
+    dst = NULL;
+    used = 0;
+    for (pass = 0; pass < 2; pass++) {
+        used = 0;
+        joined = 0;
+        for (at = 0; at < input->size;) {
+            c = next_code(input, &at);
+            if (ins->op == OP_UPPER || (ins->op == OP_INITCAP && !joined)) c = db_unicode_upper(c);
+            else c = db_unicode_lower(c);
+            if (ins->op == OP_INITCAP) joined = word_code(c);
+            used += encode_code(c, dst ? dst + used : NULL);
+        }
+        if (!pass) {
+            dst = (char *)db_text_alloc(s, used + 1);
+            if (!dst) return db_alloc_error(s->db);
+        }
+    }
+    out->type = DB_TEXT;
+    out->u.basic.text.data = dst;
+    out->u.basic.text.size = used;
+    return DB_OK;
+}
+
 /* TRANSLATE(text, from, to): each character of from becomes the character
  * at the same position of to, or is removed when to is shorter. */
 static db_status_t translate_text(db_stmt_t *s, const db_value_t *args, db_value_t *out)
@@ -270,6 +330,11 @@ db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins,
     if (op==OP_SPLIT_PART) return split_part(s,ins,args,out);
     if (op==OP_TRANSLATE) return translate_text(s,args,out);
     input=args->u.basic.text;
+    if (op==OP_UPPER || op==OP_LOWER || op==OP_INITCAP) {
+        /* Non-ASCII UTF-8 maps by code point; other bytes keep the ASCII rules. */
+        for (i=0; i<input.size && !((unsigned char)input.data[i]&0x80); i++) {}
+        if (i<input.size && db_utf8_length(&input,&chars)) return unicode_case(s,ins,&input,out);
+    }
     dst=NULL;
     used=0;
     for (pass=0;pass<2;pass++) {
