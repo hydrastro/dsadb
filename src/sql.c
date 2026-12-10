@@ -691,6 +691,38 @@ static int starts_query(const parser_t *p)
     return keyword(p, "select") || keyword(p, "table") || keyword(p, "with");
 }
 
+/* Distinguish SELECT * EXCEPT (column, ...) from a set difference. */
+static int except_query(const parser_t *p)
+{
+    parser_t look;
+    look = *p;
+    advance(&look);
+    if (keyword(&look, "all") || keyword(&look, "distinct")) return 1;
+    while (look.status == DB_OK && look.token == TK_LPAREN) advance(&look);
+    return starts_query(&look) || keyword(&look, "values");
+}
+
+/* Only compound queries need a wrapper statement. Ignore operators inside
+ * nested queries, strings, comments and quoted identifiers. */
+static int has_set_operator(const parser_t *p)
+{
+    parser_t look;
+    int depth, star;
+    look = *p;
+    depth = star = 0;
+    while (look.status == DB_OK && look.token != TK_END && look.token != TK_SEMI) {
+        if (look.token == TK_LPAREN) depth++;
+        else if (look.token == TK_RPAREN) {
+            if (!depth) break;
+            depth--;
+        } else if (!depth && (keyword(&look, "union") || keyword(&look, "intersect") ||
+                   (keyword(&look, "except") && (!star || except_query(&look))))) return 1;
+        star = look.token == TK_STAR;
+        advance(&look);
+    }
+    return 0;
+}
+
 static db_expr_t *subquery(parser_t *p, db_source_kind_t kind, db_expr_t *arg,
                            db_op_t comparison, size_t offset);
 
@@ -911,7 +943,7 @@ static db_expr_t *expression(parser_t *p, int minimum)
             advance(&look);
             if (look.token == TK_LPAREN) {
                 advance(&look);
-                if (starts_query(&look)) {
+                if (starts_query(&look) || (keyword(&look, "values") && has_set_operator(&look))) {
                     *p = look;
                     left = subquery(p, all ? SOURCE_ALL : SOURCE_ANY, left, op, offset);
                     continue;
@@ -948,7 +980,8 @@ static db_expr_t *expression(parser_t *p, int minimum)
             if (op == OP_IN) {
                 look = *p;
                 if (look.token == TK_LPAREN) advance(&look);
-                if (p->token == TK_LPAREN && starts_query(&look)) {
+                if (p->token == TK_LPAREN && (starts_query(&look) ||
+                    (keyword(&look, "values") && has_set_operator(&look)))) {
                     *p = look;
                     parent = subquery(p, SOURCE_ANY, left, OP_EQ, offset);
                     if (!parent) break;
@@ -1050,9 +1083,10 @@ static void column_default(parser_t *p, db_column_t *column)
 }
 
 static void read_query(parser_t *p);
+static void query_head(parser_t *p);
 
 /* Keep query bindings, cursor state and plans on a separate statement. */
-static void nested_query(parser_t *p, db_stmt_t **out)
+static void nested_query(parser_t *p, db_stmt_t **out, int arm)
 {
     db_stmt_t *outer;
     if (p->status != DB_OK) return;
@@ -1064,7 +1098,8 @@ static void nested_query(parser_t *p, db_stmt_t **out)
     if (p->status != DB_OK) return;
     p->query_depth++;
     p->stmt = *out;
-    read_query(p);
+    if (arm) query_head(p);
+    else read_query(p);
     if (p->status == DB_OK) p->status = db_compile(p->stmt);
     p->stmt = outer;
     p->query_depth--;
@@ -1072,7 +1107,7 @@ static void nested_query(parser_t *p, db_stmt_t **out)
 
 static void query_source(parser_t *p)
 {
-    nested_query(p, &p->stmt->insert_source);
+    nested_query(p, &p->stmt->insert_source, 0);
     p->stmt->insert_width = db_column_count(p->stmt->insert_source);
 }
 
@@ -1111,7 +1146,7 @@ static void create_as(parser_t *p, int names)
         expect(p, TK_RPAREN);
     }
     expect_keyword(p, "as");
-    wrapped = p->token == TK_LPAREN;
+    wrapped = p->token == TK_LPAREN && !has_set_operator(p);
     if (wrapped) advance(p);
     query_source(p);
     if (p->status != DB_OK) return;
@@ -1269,7 +1304,7 @@ static void insert_rows(parser_t *p)
         expect(p, TK_RPAREN);
     }
     if (p->status != DB_OK) return;
-    if (starts_query(p)) {
+    if (starts_query(p) || (keyword(p, "values") && has_set_operator(p))) {
         query_source(p);
         return;
     }
@@ -1417,7 +1452,7 @@ static size_t derived_names(parser_t *p, char **names)
     return n;
 }
 
-static db_derived_t *child_source(parser_t *p)
+static db_derived_t *child_source(parser_t *p, int arm)
 {
     db_derived_t *d, **tail;
     if (p->status != DB_OK) return NULL;
@@ -1427,8 +1462,8 @@ static db_derived_t *child_source(parser_t *p)
     while (*tail) tail = &(*tail)->next;
     *tail = d;
     d->preceding = ds_vec_size(&p->stmt->parameters);
-    nested_query(p, &d->query);
-    expect(p, TK_RPAREN);
+    nested_query(p, &d->query, arm);
+    if (!arm) expect(p, TK_RPAREN);
     if (p->status != DB_OK) return NULL;
     d->parameters = db_parameter_count(d->query);
     if (d->query->uses_clock) p->stmt->uses_clock = 1;
@@ -1447,7 +1482,7 @@ static db_expr_t *subquery(parser_t *p, db_source_kind_t kind, db_expr_t *arg,
         parse_fail(p, DB_SYNTAX, "subqueries in ON CONFLICT actions are unsupported");
         return NULL;
     }
-    d = child_source(p);
+    d = child_source(p, 0);
     if (!d) return NULL;
     d->kind = kind;
     d->comparison = comparison;
@@ -1485,7 +1520,7 @@ static db_derived_t *derived_source(parser_t *p, char **alias, int named)
     }
     if (p->status != DB_OK) return NULL;
     expect(p, TK_LPAREN);
-    d = child_source(p);
+    d = child_source(p, 0);
     if (!d) return NULL;
     if (!named) {
         *alias = table_alias(p);
@@ -1724,6 +1759,7 @@ static void star_modifiers(parser_t *p, db_projection_t *projection)
     int replace, rename, list;
     while (keyword(p, "exclude") || keyword(p, "except") ||
            keyword(p, "replace") || keyword(p, "rename")) {
+        if (keyword(p, "except") && except_query(p)) break;
         replace = keyword(p, "replace");
         rename = keyword(p, "rename");
         advance(p);
@@ -1798,7 +1834,6 @@ static void select_rows(parser_t *p)
     if (take_keyword(p, "where")) p->stmt->where = expression(p, 0);
     if (take_keyword(p, "group")) group_clause(p);
     if (take_keyword(p, "having")) p->stmt->having = expression(p, 0);
-    query_tail(p);
 }
 
 static void table_query(parser_t *p)
@@ -1814,7 +1849,6 @@ static void table_query(parser_t *p)
         p->status=db_alloc_error(p->stmt->db); return;
     }
     p->stmt->table_name=read_relation(p, &p->stmt->info, &p->stmt->left_derived);
-    query_tail(p);
 }
 
 static void values_query(parser_t *p)
@@ -1853,10 +1887,106 @@ static void values_query(parser_t *p)
         if (p->token!=TK_COMMA) break;
         advance(p);
     } while (p->status==DB_OK);
-    query_tail(p);
     return;
 allocation:
     p->status=db_alloc_error(p->stmt->db);
+}
+
+static void query_head(parser_t *p)
+{
+    if (take_keyword(p, "table")) table_query(p);
+    else if (take_keyword(p, "select")) select_rows(p);
+    else if (take_keyword(p, "values")) values_query(p);
+    else parse_fail(p, DB_SYNTAX, "expected SELECT, TABLE or VALUES");
+}
+
+static db_set_t *set_node(parser_t *p, size_t width)
+{
+    db_set_t *n;
+    n = (db_set_t *)db_arena_alloc(p->stmt, sizeof(*n));
+    if (n) {
+        n->width = width;
+        n->types = (int *)db_arena_alloc(p->stmt, width * sizeof(int));
+        if (n->types) return n;
+    }
+    p->status = db_alloc_error(p->stmt->db);
+    return NULL;
+}
+
+/* INTERSECT binds more tightly. Equal precedences associate to the left.
+ * Only a parenthesized operand consumes its own ORDER BY and row window. */
+static db_set_t *set_expression(parser_t *p, int minimum, const char *label)
+{
+    db_set_t *left, *right, *parent;
+    db_derived_t *d;
+    db_set_op_t op;
+    int precedence, all;
+    if (p->token == TK_LPAREN) {
+        advance(p);
+        d = child_source(p, 0);
+    } else d = child_source(p, 1);
+    if (!d) return NULL;
+    d->arm_label = label;
+    left = set_node(p, db_column_count(d->query));
+    if (!left) return NULL;
+    left->input = d->query;
+    while (p->status == DB_OK) {
+        if (keyword(p, "intersect")) op = SET_INTERSECT;
+        else if (keyword(p, "union")) op = SET_UNION;
+        else if (keyword(p, "except")) op = SET_EXCEPT;
+        else break;
+        precedence = op == SET_INTERSECT ? 2 : 1;
+        if (precedence < minimum) break;
+        advance(p);
+        all = take_keyword(p, "all");
+        if (!all) take_keyword(p, "distinct");
+        if (op == SET_UNION) label = all ? "UNION ALL" : "UNION";
+        else if (op == SET_INTERSECT) label = all ? "INTERSECT ALL" : "INTERSECT";
+        else label = all ? "EXCEPT ALL" : "EXCEPT";
+        right = set_expression(p, precedence + 1, label);
+        if (!right) return NULL;
+        if (left->width != right->width) {
+            parse_fail(p, DB_TYPE, "set operation column counts differ"); return NULL;
+        }
+        parent = set_node(p, left->width);
+        if (!parent) return NULL;
+        parent->op = op;
+        parent->all = all;
+        parent->left = left;
+        parent->right = right;
+        left = parent;
+    }
+    return left;
+}
+
+static void compound_query(parser_t *p)
+{
+    db_stmt_t *s;
+    db_set_t *first;
+    db_projection_t projection, *original;
+    size_t i;
+    s = p->stmt;
+    s->kind = ST_SELECT;
+    s->compound = set_expression(p, 1, "INPUT");
+    if (p->status != DB_OK) return;
+    first = s->compound;
+    while (first->left) first = first->left;
+    p->status = db_set_types(s, s->compound);
+    if (p->status != DB_OK) return;
+    s->set_row = (db_value_t *)db_arena_alloc(s, first->width * sizeof(db_value_t));
+    if (!s->set_row) { p->status = db_alloc_error(s->db); return; }
+    for (i = 0; i < first->width; i++) {
+        original = (db_projection_t *)ds_vec_at(&first->input->projections, i);
+        memset(&projection, 0, sizeof(projection));
+        projection.expr = node(p, OP_SET_FIELD, p->start);
+        if (!projection.expr) return;
+        projection.expr->index = i;
+        projection.name = original->name;
+        projection.named = 1;
+        if (ds_vec_push(&s->projections, &projection) != DS_OK) {
+            p->status = db_alloc_error(s->db); return;
+        }
+    }
 }
 
 static void read_query(parser_t *p)
@@ -1881,10 +2011,9 @@ static void read_query(parser_t *p)
         }
     }
     if (p->status == DB_OK) {
-        if (take_keyword(p, "table")) table_query(p);
-        else if (take_keyword(p, "select")) select_rows(p);
-        else if (take_keyword(p, "values")) values_query(p);
-        else parse_fail(p, DB_SYNTAX, "expected SELECT, TABLE or VALUES");
+        if (p->token == TK_LPAREN || has_set_operator(p)) compound_query(p);
+        else query_head(p);
+        if (p->status == DB_OK) query_tail(p);
     }
     p->scope = saved;
 }
@@ -1950,10 +2079,10 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
         if (take_keyword(&p, "analyze")) p.status = db_prepare_profile(stmt);
         else stmt->explain_only = 1;
         if (p.status != DB_OK) return p.status;
-        if (!starts_query(&p) && !keyword(&p, "values"))
+        if (!starts_query(&p) && !keyword(&p, "values") && p.token != TK_LPAREN)
             return db_fail(stmt->db, DB_SYNTAX, p.start, "EXPLAIN requires a query");
     }
-    if (starts_query(&p) || keyword(&p,"values"))
+    if (starts_query(&p) || keyword(&p,"values") || p.token == TK_LPAREN)
         read_query(&p);
     else if (!stmt->explain_only && take_keyword(&p,"truncate")) {
         take_keyword(&p,"table");

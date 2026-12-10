@@ -1265,6 +1265,8 @@ static void test_relational_allocations(void)
         "HAVING SUM(id) FILTER (WHERE id>1)>0 ORDER BY k DESC LIMIT 4",
         "SELECT CASE WHEN a.s IS NULL THEN b.s ELSE TRIM(a.s) END FROM t a FULL JOIN t b ON a.id=b.id",
         "SELECT a.id,b.id,c.s FROM t a FULL JOIN t b USING(s,id) LEFT JOIN t c USING(id,s)",
+        "(SELECT s FROM t LIMIT 3) EXCEPT ALL (SELECT s FROM t LIMIT 1)",
+        "SELECT s FROM t UNION SELECT 'other' ORDER BY 1",
         "WITH q AS (SELECT * FROM t LIMIT 3) SELECT * FROM q a JOIN (TABLE q) b USING(id)",
         "SELECT id,(SELECT s FROM t LIMIT 1) FROM t WHERE id IN (SELECT id FROM t LIMIT 3)",
         "SELECT DISTINCT id,s FROM t WHERE id<7 ORDER BY s FETCH FIRST ROW WITH TIES"
@@ -2912,8 +2914,73 @@ static void test_query_probes(void)
     close_db(db);
 }
 
+static void test_set_queries(void)
+{
+    db_t *db;
+    db_config_t config;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_config_init(&config);
+    config.batch_rows = 2;
+    db = open_db(&config);
+    CHECK(row_count(db, "(SELECT 1)") == 1);
+    CHECK(row_count(db, "VALUES (1),(1),(NULL) UNION SELECT NULL") == 2);
+    CHECK(row_count(db, "VALUES (1),(1),(NULL) UNION ALL SELECT NULL") == 4);
+    CHECK(row_count(db, "VALUES (1),(1),(NULL),(NULL) INTERSECT DISTINCT VALUES(NULL),(1),(1)") == 2);
+    CHECK(row_count(db, "VALUES (1),(1),(NULL),(NULL) INTERSECT ALL VALUES(NULL),(1),(1)") == 3);
+    CHECK(row_count(db, "VALUES (1),(1),(NULL),(NULL) EXCEPT VALUES(NULL)") == 1);
+    CHECK(row_count(db, "VALUES (1),(1),(NULL),(NULL) EXCEPT ALL VALUES(NULL)") == 3);
+    CHECK(row_count(db, "SELECT 1 UNION SELECT 2 INTERSECT SELECT 3") == 1);
+    CHECK(row_count(db, "(SELECT 1 UNION SELECT 2) INTERSECT SELECT 3") == 0);
+    CHECK(row_count(db, "SELECT 1 EXCEPT SELECT 1 UNION ALL SELECT 1") == 1);
+    CHECK(row_count(db, "SELECT 1, NULL UNION SELECT 1.00,NULL UNION ALL SELECT 2.0,NULL") == 2);
+    CHECK(row_count(db, "SELECT DATE '2024-01-02' UNION SELECT TIMESTAMP '2024-01-02 00:00:00'") == 1);
+    scalar(db, "SELECT 3 AS k UNION ALL SELECT 2 UNION ALL SELECT 1 ORDER BY k LIMIT 1 OFFSET 1",
+           DB_INTEGER, 2);
+    scalar(db, "SELECT 1 UNION ALL SELECT 1/0 LIMIT 1", DB_INTEGER, 1);
+    scalar(db, "SELECT 2 IN (VALUES(1) UNION SELECT 2)", DB_BOOLEAN, 1);
+    scalar(db, "SELECT 3 > ALL (VALUES(1) UNION SELECT 2)", DB_BOOLEAN, 1);
+    scalar(db, "WITH a(x) AS (SELECT 2 UNION ALL SELECT 3), b AS (TABLE a UNION TABLE a) "
+               "SELECT SUM(x) FROM b", DB_INTEGER, 5);
+    scalar(db, "SELECT SUM(x) FROM ((VALUES(4),(5) ORDER BY 1 DESC LIMIT 1) "
+               "UNION ALL (SELECT 1 UNION SELECT 2 ORDER BY 1 LIMIT 1)) s(x)", DB_INTEGER, 6);
+    execute(db, "CREATE TABLE t AS SELECT 1 AS k,'a' AS v UNION ALL SELECT 2,'b'");
+    CHECK(execute(db, "INSERT INTO t VALUES (3,'c') UNION SELECT 4,'d'") == 2);
+    CHECK(row_count(db, "SELECT * EXCEPT(v) FROM t EXCEPT SELECT 1") == 3);
+    CHECK(row_count(db, "SELECT * FROM t EXCEPT (SELECT * FROM t LIMIT 2)") == 2);
+    CHECK(row_count(db, "TABLE t INTERSECT ALL TABLE t") == 4);
+    expect_error(db, "SELECT 1 UNION SELECT 2,3", DB_TYPE);
+    expect_error(db, "SELECT 1 UNION SELECT 'two'", DB_TYPE);
+    expect_error(db, "SELECT 1 UNION", DB_SYNTAX);
+    expect_error(db, "SELECT 1 ORDER BY 1 UNION SELECT 2", DB_SYNTAX);
+    expect_error(db, "SELECT 1 AS x UNION SELECT 2 AS y ORDER BY y", DB_TYPE);
+    expect_error(db, "CREATE TABLE bad AS SELECT 1 AS x UNION ALL SELECT 1/0", DB_RANGE);
+    expect_error(db, "TABLE bad", DB_NOT_FOUND);
+    s = prepare(db, "SELECT ? AS x UNION SELECT ? ORDER BY x LIMIT ?");
+    CHECK(db_parameter_count(s) == 3 && !strcmp(db_column_name(s, 0), "x"));
+    CHECK(db_execute(s) == DB_STATE);
+    CHECK(db_bind_integer(s, 1, 3) == DB_OK && db_bind_integer(s, 2, 1) == DB_OK);
+    CHECK(db_bind_integer(s, 3, 1) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->columns[0].integers[0] == 1);
+    db_reset(s);
+    CHECK(db_bind_text(s, 2, "a", 1) == DB_OK && db_execute(s) == DB_TYPE);
+    CHECK(db_bind_text(s, 1, "b", 1) == DB_OK && db_execute(s) == DB_OK);
+    CHECK(db_next(s, &b) == DB_ROW && b->columns[0].type == DB_TEXT);
+    CHECK(b->columns[0].texts[0].size == 1 && b->columns[0].texts[0].data[0] == 'a');
+    db_finalize(s);
+    s = prepare(db, "TABLE t UNION ALL TABLE t");
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    db_reset(s);
+    execute(db, "DELETE FROM t WHERE k=1");
+    db_finalize(s);
+    db_set_sort_memory(db, 1);
+    CHECK(row_count(db, "TABLE t UNION ALL TABLE t ORDER BY v FETCH FIRST ROW WITH TIES") == 2);
+    close_db(db);
+}
+
 int main(void)
 {
+    test_set_queries();
     test_query_probes();
     test_subqueries();
     test_derived_queries();

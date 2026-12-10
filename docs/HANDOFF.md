@@ -1,3 +1,16 @@
+# Continuing from 0.42.0
+
+Compound queries have one statement per input. The parent handles final
+ordering and pagination. src/set.c owns the execution tree and copies text
+only when hash keys must outlive an input batch. A final UNION can share
+one external DISTINCT sort across consecutive unions. INTERSECT and EXCEPT
+still keep their right-side counts in memory.
+
+The C API suite passed 179,162 checks, including allocation injection.
+Paged SQL passed for snapshots and live readers. A UNION ALL limited to
+three rows decoded three rows and skipped an erroring second input.
+Nix was unavailable.
+
 # Continuing from 0.41.0
 
 The new lookup uses the existing DSA primary-key map for resident tables.

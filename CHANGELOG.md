@@ -1,3 +1,12 @@
+# 0.42.0 — SQL set operations
+
+- Support UNION, INTERSECT and EXCEPT with ALL or DISTINCT, SQL precedence,
+  parenthesized inputs and final ordering, offsets and limits.
+- Stream UNION ALL, reuse the spill sorter for final UNION and count
+  duplicate tuples using the DSA Swiss map for the other operations.
+- Support compound inputs in CTEs, derived tables, subqueries and writes.
+  Include nested reads in page statistics.
+
 # 0.41.0 — indexed subquery lookups and execution timing
 
 - Probe resident primary keys, row IDs and eligible page ranges from

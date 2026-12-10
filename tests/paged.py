@@ -84,6 +84,14 @@ def main(folder):
                    "SELECT value FROM generate_series(1,1000) WHERE value IN (SELECT id FROM t LIMIT 3)")
         assert proc.stdout.splitlines()[1:] == ["1", "2", "3"]
         assert counter(proc, "base_rows") == 3
+        # LIMIT should open just the first arm and decode only the requested rows.
+        proc = run(*location, "--paged", *budget, "--scan-stats", sql=
+                   "SELECT id FROM t UNION ALL SELECT 1/0 LIMIT 3")
+        assert proc.stdout.splitlines()[1:] == ["1", "2", "3"]
+        assert counter(proc, "base_rows") == 3
+        proc = run(*location, "--paged", *budget, sql=
+                   "SELECT id FROM t UNION SELECT id FROM t ORDER BY 1 DESC LIMIT 3")
+        assert proc.stdout.splitlines()[1:] == ["4095", "4094", "4093"]
         # Both references share one execution. Include nested reads in page counters.
         proc = run(*location, "--paged", "--scan-stats", sql=
                    "WITH q AS (SELECT id FROM t LIMIT 5) "

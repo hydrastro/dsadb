@@ -1,4 +1,4 @@
-# DSA DB 0.41.0
+# DSA DB 0.42.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -13,6 +13,29 @@ for parallel reads. For remote hosts, see the [network benchmark guide](bench/ne
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Combine query results
+
+```sql
+WITH incoming(k) AS (VALUES (1), (1), (2), (3)),
+     processed(k) AS (VALUES (1), (3))
+TABLE incoming EXCEPT ALL TABLE processed ORDER BY k;
+```
+
+This returns one copy of 1 and one copy of 2. UNION, INTERSECT and EXCEPT
+remove duplicates by default. ALL preserves the sum, minimum or positive
+difference of the two input counts respectively. NULLs compare equal for
+duplicate counting. Inputs need equal widths and compatible column types.
+
+INTERSECT binds more tightly than UNION and EXCEPT. Equal precedences group
+from the left. Parenthesize an input to change precedence or give it its own
+ordering and limit. Final ORDER BY accepts first-input names or ordinals.
+Use an explicit ORDER BY when output order matters.
+
+UNION ALL streams inputs in turn. A final UNION can use the existing
+external DISTINCT sorter when the sort budget is positive. Other duplicate
+and multiplicity maps use the connection memory budget. EXPLAIN shows
+the input plans. Nested queries share the statement clock and parameter order.
 
 ### Benchmark indexed subqueries
 
@@ -842,7 +865,7 @@ rows. Aggregates with an argument skip NULL. Empty global input gives
 one row with COUNT zero and the other aggregates NULL. Empty grouped input produces
 zero rows. SUM uses checked addition in the argument type and reports DB_RANGE on a running-total overflow. MIN and MAX also accept binary text and booleans.
 With SELECT DISTINCT, ORDER BY keys must identify projected expressions.
-Correlated subqueries, set operations and window functions remain open.
+Correlated subqueries and window functions remain open.
 
 INSERT SELECT copies each batch into statement-owned rows before publishing any
 of them. A table can read its own original rows as the source. The copied rows

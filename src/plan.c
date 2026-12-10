@@ -434,8 +434,8 @@ static db_status_t bind_order(db_stmt_t *s, db_order_t *key)
         }
     }
     if (key->slot != DB_NONE) return DB_OK;
-    if (s->values_query)
-        return db_fail(s->db, DB_TYPE, expr->offset, "VALUES ordering requires an output column name or ordinal");
+    if (s->values_query || s->compound)
+        return db_fail(s->db, DB_TYPE, expr->offset, "ordering requires an output column name or ordinal");
     status = program_new(s, expr, &key->program, 1, 0);
     if (status != DB_OK) return status;
     for (i = 0; i < count; i++) {
@@ -980,7 +980,7 @@ static db_status_t bind_joins(db_stmt_t *s)
     db_join_t *join, *earlier;
     db_status_t status;
     s->input_width = s->left_width;
-    s->transient_rows = s->table && s->table->disk;
+    s->transient_rows = s->compound || (s->table && s->table->disk);
     if (s->has_named_joins) {
         status = db_visible_start(s);
         if (status != DB_OK) return status;
@@ -1223,7 +1223,7 @@ static db_status_t describe_plan(db_stmt_t *s)
     db_join_t *join;
     size_t i, n;
     int adaptive_top_n;
-    access = s->values_query ? "VALUES" : s->insert_source ? "INSERT SELECT" : s->kind == ST_INSERT ? "INSERT VALUES" :
+    access = s->compound ? "SET QUERY" : s->values_query ? "VALUES" : s->insert_source ? "INSERT SELECT" : s->kind == ST_INSERT ? "INSERT VALUES" :
              s->info ? "SCAN INFORMATION_SCHEMA" : s->table && s->table->disk ? "PAGE SCAN" : s->series ? "GENERATE SERIES" : s->lookup_row_id ? "SEARCH USING ROW ID" :
              s->probe_list ? "PRIMARY KEY MULTI-PROBE" : s->lookup ? "SEARCH USING INTEGER PRIMARY KEY" :
              (s->lower_id || s->upper_id) ? "RANGE USING ROW ID" : s->table ? "SCAN TABLE" : "CONSTANT ROW";
@@ -1266,13 +1266,13 @@ static db_status_t describe_plan(db_stmt_t *s)
         if (join->output_filters) n += strlen(" | FILTER JOIN OUTPUT");
     }
     for (source = s->sources; source; source = source->next)
-        n += strlen(" | MATERIALIZE  []") + strlen(source->table->name) + strlen(source->query->plan);
+        n += strlen(" | MATERIALIZE  []") + strlen(source->arm_label ? source->arm_label : source->table->name) + strlen(source->query->plan);
     s->plan = (char *)db_arena_alloc(s, n);
     if (!s->plan) return db_alloc_error(s->db);
     strcpy(s->plan, access);
     for (source = s->sources; source; source = source->next) {
-        strcat(s->plan, " | MATERIALIZE ");
-        strcat(s->plan, source->table->name);
+        strcat(s->plan, source->arm_label ? " | " : " | MATERIALIZE ");
+        strcat(s->plan, source->arm_label ? source->arm_label : source->table->name);
         strcat(s->plan, " [");
         strcat(s->plan, source->query->plan);
         strcat(s->plan, "]");
@@ -1535,6 +1535,16 @@ static db_status_t plan_point_projection(db_stmt_t *s)
     return DB_OK;
 }
 
+/* One final DISTINCT covers the entire UNION tree. Stop at operators
+ * whose multiplicities depend on the input counts. */
+static void concatenate_unions(db_set_t *node)
+{
+    if (node->op != SET_UNION) return;
+    node->all = 1;
+    concatenate_unions(node->left);
+    concatenate_unions(node->right);
+}
+
 db_status_t db_compile(db_stmt_t *s)
 {
     db_projection_t *p;
@@ -1658,6 +1668,10 @@ db_status_t db_compile(db_stmt_t *s)
     plan_group_order(s);
     if (s->result_width)
         ds_vec_init(&s->results, sizeof(db_value_t) * s->result_width, &s->db->context);
+    if (s->compound && s->compound->op == SET_UNION && !s->compound->all && s->sort_memory) {
+        concatenate_unions(s->compound);
+        s->distinct = 1;
+    }
     s->sorted_distinct = s->distinct && s->sort_memory != 0;
     if (!s->limit_parameter && !s->offset_parameter && s->result_width && s->limit != DB_NONE && s->limit > 0 &&
         s->offset <= DB_NONE - s->limit) {

@@ -97,7 +97,7 @@ typedef struct db_chunk {
 } db_chunk_t;
 
 typedef enum db_op {
-    OP_LITERAL, OP_COLUMN, OP_PARAM, OP_AGG, OP_GROUP, OP_STAR, OP_DEFAULT, OP_CLOCK, OP_ROW_ID,
+    OP_LITERAL, OP_COLUMN, OP_SET_FIELD, OP_PARAM, OP_AGG, OP_GROUP, OP_STAR, OP_DEFAULT, OP_CLOCK, OP_ROW_ID,
     OP_NEG, OP_POS, OP_NOT, OP_IS_NULL, OP_IS_NOT_NULL,
     OP_IS_TRUE, OP_IS_FALSE, OP_IS_UNKNOWN, OP_IS_NOT_TRUE, OP_IS_NOT_FALSE, OP_IS_NOT_UNKNOWN,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_REM,
@@ -224,6 +224,7 @@ typedef enum db_source_kind {
 } db_source_kind_t;
 
 typedef struct db_derived {
+    const char *arm_label;         /* Compound query inputs have a cursor, no private table. */
     db_source_kind_t kind;
     db_op_t comparison;
     size_t nulls;
@@ -370,7 +371,28 @@ typedef struct db_series {
     db_value_t cell[2];
 } db_series_t;
 
+typedef enum db_set_op {
+    SET_INPUT, SET_UNION, SET_INTERSECT, SET_EXCEPT
+} db_set_op_t;
+
+typedef struct db_set {
+    db_set_op_t op;
+    int all;
+    struct db_set *left, *right;
+    db_stmt_t *input;
+    size_t width;
+    int *types;
+    /* Execution state. Each leaf holds at most one borrowed input batch. */
+    const db_batch_t *batch;
+    size_t position;
+    int opened, finished, right_ready, map_ready;
+    ds_swiss_map_t counts;
+    db_text_block_t *text;
+} db_set_t;
+
 struct db_stmt {
+    db_set_t *compound;
+    db_value_t *set_row;
     db_derived_t *sources, *left_derived;
     db_series_t *series;
     struct db_disk_scan *disk_scan;
@@ -569,6 +591,12 @@ char *db_arena_copy(db_stmt_t *stmt, const char *text, size_t size);
 int db_progress_stop(db_t *db);
 #define DB_INTERRUPTED(db) ((db)->progress && --(db)->progress_remaining == 0 && db_progress_stop(db))
 db_status_t db_prepare_profile(db_stmt_t *s);
+db_status_t db_set_types(db_stmt_t *s, db_set_t *node);
+db_status_t db_set_next(db_stmt_t *s, const db_value_t **row);
+void db_set_close(db_stmt_t *s, db_set_t *node);
+db_status_t db_tuple_map(db_stmt_t *s, ds_swiss_map_t *map, size_t *width, size_t payload);
+db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock);
+db_status_t db_vector_cell(db_t *db, const db_vector_t *v, size_t i, db_value_t *out);
 db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argument,
                         size_t offset, db_value_t *out);
 db_status_t db_derived_schema(db_derived_t *d, char *alias, char **names, size_t count);

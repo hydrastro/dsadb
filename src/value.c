@@ -39,6 +39,7 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
             status = db_scalar_type(stmt, ins, &stmt->stack[top], &result);
             if (status != DB_OK) return status;
         } else if (ins->op == OP_LITERAL || ins->op == OP_CLOCK) result = ins->value.type;
+        else if (ins->op == OP_SET_FIELD) result = stmt->compound->types[ins->index];
         else if (ins->op == OP_COLUMN || ins->op == OP_ROW_ID) {
             result = ins->value.type;
         } else if (ins->op == OP_GROUP) {
@@ -274,7 +275,7 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
 
 static db_value_t leaf(db_stmt_t *stmt, const db_instruction_t *ins, const db_value_t *row)
 {
-    if (ins->op == OP_COLUMN || ins->op == OP_GROUP) return row[ins->index];
+    if (ins->op == OP_COLUMN || ins->op == OP_SET_FIELD || ins->op == OP_GROUP) return row[ins->index];
     if (ins->op == OP_ROW_ID) {
         unsigned long id;
         id = ins->index ? ((db_join_t *)ds_vec_at(&stmt->joins, ins->index-1))->current_id :

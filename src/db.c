@@ -27,7 +27,6 @@ db_status_t db_prepare_profile(db_stmt_t *s)
     return s->profile ? DB_OK : db_alloc_error(s->db);
 }
 
-static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock);
 
 const char *db_status_name(db_status_t status)
 {
@@ -320,8 +319,10 @@ static db_status_t bind_value(db_stmt_t *stmt, size_t index, const db_value_t *v
         index -= source_count;
     }
     for (d = stmt->sources; d && index > d->preceding; d = d->next) {
-        if (index - d->preceding <= d->parameters)
+        if (index - d->preceding <= d->parameters) {
+            stmt->binding_types_valid = 0;
             return bind_value(d->query, index - d->preceding, value);
+        }
         index -= d->parameters;
     }
     if (index == 0 || index > ds_vec_size(&stmt->parameters))
@@ -482,6 +483,7 @@ static void release_guard(db_stmt_t *stmt)
         stmt->db->readers--;
         stmt->read_guard = 0;
     }
+    if (stmt->compound) db_set_close(stmt, stmt->compound);
     if (stmt->sources) clear_sources(stmt);
     if (stmt->probe_query) {
         db_free(stmt->db, stmt->probe_slots);
@@ -699,7 +701,7 @@ static void rows_destroy(db_t *db, ds_vec_t *rows, size_t width)
 }
 
 /* Text borrows the batch buffer until the caller copies the cell. */
-static db_status_t vector_cell(db_t *db, const db_vector_t *v, size_t i, db_value_t *out)
+db_status_t db_vector_cell(db_t *db, const db_vector_t *v, size_t i, db_value_t *out)
 {
     db_value_clear(out);
     if (!v->valid[i]) return DB_OK;
@@ -759,7 +761,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
     status = DB_OK; published = 0;
     if (ds_rh_map_init(&keys, &config, 0) != DS_OK) { status = db_alloc_error(db); goto done; }
     if (stmt->insert_source && stmt->kind == ST_INSERT) {
-        status = execute_at(stmt->insert_source,&stmt->clock_value);
+        status = db_execute_at(stmt->insert_source,&stmt->clock_value);
         if (status != DB_OK) goto done;
         for (j = 0; j < stmt->insert_width; j++) {
             slot = targets ? targets[j].column : j;
@@ -797,7 +799,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
         for (j = 0; j < stmt->insert_width; j++) {
             slot = targets == NULL ? j : targets[j].column;
             if (batch) {
-                status = vector_cell(db, &batch->columns[j], source_row, &value);
+                status = db_vector_cell(db, &batch->columns[j], source_row, &value);
                 if (status != DB_OK) goto done;
             } else {
                 program = *(db_program_t **)ds_vec_at(&stmt->programs, i * stmt->insert_width + j);
@@ -936,6 +938,7 @@ static db_status_t check_execution(db_stmt_t *stmt)
     for (d = stmt->sources; d && !stmt->explain_only; d = d->next) {
         status = check_execution(d->query);
         if (status != DB_OK) return status;
+        if (d->arm_label) continue;
         for (i = 0; i < ds_vec_size(&d->table->columns); i++) {
             db_projection_t *p;
             db_column_t *c;
@@ -958,6 +961,10 @@ static db_status_t check_execution(db_stmt_t *stmt)
     if (stmt->kind != ST_SELECT && stmt->db->readers != 0)
         return db_fail(stmt->db, DB_BUSY, 0, "active read cursors block writes; reset or finalize them");
     if (!stmt->binding_types_valid) {
+        if (stmt->compound) {
+            status = db_set_types(stmt, stmt->compound);
+            if (status != DB_OK) return status;
+        }
         for (i = 0; i < ds_vec_size(&stmt->programs); i++) {
             program = *(db_program_t **)ds_vec_at(&stmt->programs, i);
             status = db_check_program(stmt, program, !stmt->explain_only);
@@ -1112,7 +1119,7 @@ static db_status_t append_derived(db_derived_t *d, const db_batch_t *batch)
             db_free(db, slot.row); return db_alloc_error(db);
         }
         for (j = 0; j < width; j++) {
-            status = vector_cell(db, &batch->columns[j], i, &value);
+            status = db_vector_cell(db, &batch->columns[j], i, &value);
             if (status != DB_OK) return status;
             if (value.type == DB_TEXT) {
                 column = (db_column_t *)ds_vec_at(&t->columns, j);
@@ -1132,7 +1139,7 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offs
     db_page_scan_stats_t pages;
     const db_batch_t *batch;
     if (d->ready) return DB_OK;
-    status = execute_at(d->query, &s->clock_value);
+    status = db_execute_at(d->query, &s->clock_value);
     if (status != DB_OK) return status;
     d->exists = 0;
     while ((status = db_next(d->query, &batch)) == DB_ROW) {
@@ -1251,7 +1258,7 @@ static db_status_t create_from_query(db_stmt_t *s)
     if (ds_rh_map_contains(&db->catalog, &s->table_name))
         return db_fail(db, DB_CONSTRAINT, 0, "table already exists");
     if (s->no_data) status = check_execution(s->insert_source);
-    else status = execute_at(s->insert_source, &s->clock_value);
+    else status = db_execute_at(s->insert_source, &s->clock_value);
     if (status != DB_OK) return status;
     for (i = 0; i < s->insert_width; i++) {
         db_column_t *column;
@@ -1662,7 +1669,7 @@ static db_status_t execute_statement(db_stmt_t *stmt)
         stmt->state = ST_RUNNING;
         return DB_OK;
     }
-    return execute_at(stmt,NULL);
+    return db_execute_at(stmt,NULL);
 }
 
 static double elapsed_us(const struct timespec *start, const struct timespec *end)
@@ -1719,7 +1726,7 @@ static db_status_t start_series(db_stmt_t *s)
     return DB_OK;
 }
 
-static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
+db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
 {
     size_t i;
     db_value_t value;

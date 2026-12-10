@@ -793,9 +793,17 @@ void db_page_scan_stats(const db_stmt_t *s, db_page_scan_stats_t *out)
 {
     size_t i;
     const db_join_t *joins;
+    const db_derived_t *d;
     if (!out) return;
     if (!s) { memset(out, 0, sizeof(*out)); return; }
     *out = s->page_stats;
+    /* Closed set inputs have already transferred their counters. */
+    if (s->compound) for (d = s->sources; d; d = d->next) {
+        db_page_scan_stats_t child;
+        if (!d->arm_label || !d->query->read_guard) continue;
+        db_page_scan_stats(d->query, &child);
+        db_add_page_stats(out, &child);
+    }
     joins = (const db_join_t *)s->joins.data;
     for (i = 0; i < ds_vec_size(&s->joins); i++) {
         const db_stmt_t *reader;

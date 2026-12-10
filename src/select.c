@@ -29,8 +29,6 @@ typedef struct db_join_hash {
     size_t *next;                  /* One-based links, zero terminates a chain. */
 } db_join_hash_t;
 
-static db_status_t tuple_map(db_stmt_t *s, ds_swiss_map_t *map, size_t *width, size_t payload);
-
 static void drop_join_hash(db_t *db, db_join_t *join)
 {
     if (!join->hash) return;
@@ -87,7 +85,7 @@ static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
     join->hash = hash;
     if (!hash) return db_alloc_error(s->db);
     hash->key_width = join->key_count;
-    if (tuple_map(s, &hash->heads, &hash->key_width, sizeof(*head)) != DB_OK)
+    if (db_tuple_map(s, &hash->heads, &hash->key_width, sizeof(*head)) != DB_OK)
         return s->db->error.code;
     i = ds_vec_size(&join_input(join)->rows);
     if (!i) return DB_OK;
@@ -155,6 +153,7 @@ static db_value_t *right_candidate(db_join_t *join, const db_value_t *row, size_
 static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
 {
     size_t first, total, i;
+    if (s->compound) return db_set_next(s, row);
     if (s->table && s->table->disk) return db_disk_next(s, row);
     if (s->series) {
         db_series_t *g;
@@ -610,7 +609,7 @@ static bool tuple_equal(const void *a, const void *b, void *user)
                          *(const size_t *)user) == 0;
 }
 
-static db_status_t tuple_map(db_stmt_t *s, ds_swiss_map_t *map, size_t *width, size_t payload)
+db_status_t db_tuple_map(db_stmt_t *s, ds_swiss_map_t *map, size_t *width, size_t payload)
 {
     ds_swiss_map_config_t config;
     ds_swiss_map_config_init(&config);
@@ -921,7 +920,7 @@ static db_status_t hash_groups(db_stmt_t *s)
     db_status_t status;
     n = ds_vec_size(&s->groups);
     groups = (db_group_key_t *)ds_vec_data(&s->groups);
-    status = tuple_map(s, &map, &n, s->aggregate_state_bytes);
+    status = db_tuple_map(s, &map, &n, s->aggregate_state_bytes);
     if (status != DB_OK) return status;
     while ((status = source_next(s, &row)) == DB_ROW) {
         for (i = 0; i < n; i++) {
@@ -971,7 +970,7 @@ static db_status_t open_aggregate_sets(db_stmt_t *s)
         if (!agg->distinct) continue;
         agg->seen = (ds_swiss_map_t *)db_calloc(s->db, 1, sizeof(*agg->seen));
         if (!agg->seen) return db_alloc_error(s->db);
-        status = tuple_map(s, agg->seen, &s->aggregate_key_width, 0);
+        status = db_tuple_map(s, agg->seen, &s->aggregate_key_width, 0);
         if (status != DB_OK) return status;
     }
     return DB_OK;
@@ -1218,7 +1217,7 @@ static db_status_t setup_output(db_stmt_t *s)
     if (s->keep)
         ds_min_max_heap_init(&s->best, bytes, db_compare_order, s, &s->db->context);
     /* DISTINCT queries have no hidden sort keys, so result_width is the key width. */
-    if (s->distinct && !s->sorted_distinct) return tuple_map(s, &s->output_set, &s->result_width, 0);
+    if (s->distinct && !s->sorted_distinct) return db_tuple_map(s, &s->output_set, &s->result_width, 0);
     return DB_OK;
 }
 
