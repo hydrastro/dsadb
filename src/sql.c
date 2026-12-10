@@ -45,6 +45,7 @@ typedef struct parser {
     size_t literal_size;
     int unicode;                   /* The string token is U&'...' (F393). */
     const char *replacing;         /* CREATE OR REPLACE VIEW: the view's name. */
+    size_t pending_row_width;      /* The next ANY subquery compares rows of this width. */
 } parser_t;
 
 static int lower_ascii(int ch)
@@ -524,6 +525,7 @@ static char *relation_name(parser_t *p, db_info_kind_t *info)
     else if (!strcmp(name, "views")) *info = INFO_VIEWS;
     else if (!strcmp(name, "sequences")) *info = INFO_SEQUENCES;
     else if (!strcmp(name, "referential_constraints")) *info = INFO_REFERENTIAL;
+    else if (!strcmp(name, "indexes")) *info = INFO_INDEXES;
     else parse_fail(p, DB_NOT_FOUND, "unknown information_schema view");
     return name;
 }
@@ -604,6 +606,8 @@ static int temporal_literal(parser_t *p, db_value_t *out)
     }
     return 1;
 }
+
+static void column_type(parser_t *p, db_column_t *column);
 
 static int scalar_target_type(parser_t *p, db_column_t *column)
 {
@@ -748,7 +752,9 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         static const struct { const char *name; db_op_t op; } fields[] = {
             {"year",OP_YEAR}, {"month",OP_MONTH}, {"day",OP_DAY}, {"quarter",OP_QUARTER},
             {"doy",OP_DOY}, {"isodow",OP_ISODOW}, {"week",OP_WEEK}, {"isoyear",OP_ISOYEAR},
+            {"dow",OP_DOW}, {"decade",OP_DECADE}, {"century",OP_CENTURY}, {"millennium",OP_MILLENNIUM},
             {"hour",OP_HOUR}, {"minute",OP_MINUTE}, {"second",OP_SECOND},
+            {"millisecond",OP_MILLISECOND}, {"milliseconds",OP_MILLISECOND}, {"epoch",OP_EPOCH},
             {"microsecond",OP_MICROSECOND}, {"microseconds",OP_MICROSECOND}
         };
         advance(p);
@@ -818,11 +824,14 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         expect_keyword(p,"as");
         if (take_keyword(p,"text")) target.type = DB_TEXT;
         else if (take_keyword(p,"boolean") || take_keyword(p,"bool")) target.type = DB_BOOLEAN;
+        else if (keyword(p, "varchar") || keyword(p, "character") || keyword(p, "char")) column_type(p, &target);
         else if (!scalar_target_type(p,&target)) parse_fail(p,DB_SYNTAX,"expected CAST target type");
         expr->value.type = target.type;
         expr->value.u.cast.precision = target.precision;
         expr->value.u.cast.scale = target.scale;
         expr->value.u.cast.smallint = (unsigned char)target.smallint;
+        expr->value.u.cast.fixed_char = (unsigned char)target.fixed_char;
+        expr->value.u.cast.char_limit = target.char_limit;
         expect(p,TK_RPAREN);
         return 1;
     }
@@ -1112,6 +1121,11 @@ static void tuple_list(parser_t *p, db_expr_t *expr, db_expr_t **tail,
     expect(p, TK_RPAREN);
 }
 
+static int starts_query(const parser_t *p);
+static int has_set_operator(const parser_t *p);
+static db_expr_t *subquery(parser_t *p, db_source_kind_t kind, db_expr_t *arg,
+                           db_op_t comparison, size_t offset);
+
 static db_expr_t *row_compare(parser_t *p, db_expr_t *first, size_t offset)
 {
     db_expr_t *expr,*tail;
@@ -1140,10 +1154,22 @@ static db_expr_t *row_compare(parser_t *p, db_expr_t *first, size_t offset)
             expect_keyword(p, "and");
             tuple_operand(p, expr, &tail, width);
         } else {
+            parser_t look;
             expect_keyword(p, "in");
-            expect(p, TK_LPAREN);
-            take_keyword(p, "values");
-            tuple_list(p, expr, &tail, width, OP_EQ, OP_ROW_ANY);
+            look = *p;
+            if (look.token == TK_LPAREN) advance(&look);
+            if (p->token == TK_LPAREN && (starts_query(&look) ||
+                (keyword(&look, "values") && has_set_operator(&look)))) {
+                /* (a, b) IN (query): a row-valued quantified comparison. */
+                *p = look;
+                p->pending_row_width = width;
+                expr = subquery(p, SOURCE_ANY, expr->left, OP_EQ, offset);
+                p->pending_row_width = 0;
+            } else {
+                expect(p, TK_LPAREN);
+                take_keyword(p, "values");
+                tuple_list(p, expr, &tail, width, OP_EQ, OP_ROW_ANY);
+            }
         }
         if (p->status != DB_OK) return NULL;
         if (!negative) return expr;
@@ -2103,6 +2129,45 @@ static int identity_alteration(parser_t *p)
 static void unique_constraint(parser_t *p, char *name, char *column);
 static void foreign_key(parser_t *p, char *name, char *column);
 
+/* CREATE [UNIQUE] INDEX [[IF NOT EXISTS] name] ON table [USING HASH]
+ * (column [ASC|DESC], ...): the columns go to unique_defs[0]. */
+static void create_index(parser_t *p)
+{
+    db_unique_def_t def;
+    p->stmt->kind = ST_CREATE_INDEX;
+    p->stmt->index_unique = take_keyword(p, "unique");
+    expect_keyword(p, "index");
+    memset(&def, 0, sizeof(def));
+    if (take_keyword(p, "if")) {
+        expect_keyword(p, "not");
+        expect_keyword(p, "exists");
+        p->stmt->if_not_exists = 1;
+    }
+    if (!keyword(p, "on")) def.name = identifier(p);
+    else if (p->stmt->if_not_exists) parse_fail(p, DB_SYNTAX, "IF NOT EXISTS needs an index name");
+    expect_keyword(p, "on");
+    p->stmt->table_name = relation_name(p, NULL);
+    if (take_keyword(p, "using")) {
+        if (!take_keyword(p, "hash") && !take_keyword(p, "btree"))
+            parse_fail(p, DB_SYNTAX, "expected HASH or BTREE");
+    }
+    def.offset = p->start;
+    expect(p, TK_LPAREN);
+    while (p->status == DB_OK) {
+        if (def.count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many index columns"); return; }
+        def.columns[def.count++] = identifier(p);
+        if (!take_keyword(p, "asc")) take_keyword(p, "desc");
+        if (take_keyword(p, "nulls")) {
+            if (!take_keyword(p, "first")) expect_keyword(p, "last");
+        }
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+    if (p->status == DB_OK && ds_vec_push(&p->stmt->unique_defs, &def) != DS_OK)
+        p->status = db_alloc_error(p->stmt->db);
+}
+
 /* ADD [CONSTRAINT name] CHECK (...) | UNIQUE ... | FOREIGN KEY ... */
 static void add_constraint(parser_t *p)
 {
@@ -2287,7 +2352,27 @@ static void foreign_key(parser_t *p, char *name, char *column)
             seen_update = 1;
         } else break;
     }
+    /* [NOT] DEFERRABLE [INITIALLY DEFERRED | IMMEDIATE], in either order. */
+    while (p->status == DB_OK) {
+        if (take_keyword(p, "deferrable")) def.deferrable = 1;
+        else if (keyword(p, "not")) {
+            parser_t look;
+            look = *p;
+            advance(&look);
+            if (!keyword(&look, "deferrable")) break;
+            advance(&look);
+            *p = look;
+            def.deferrable = 0;
+        } else if (take_keyword(p, "initially")) {
+            def.initially_deferred = take_keyword(p, "deferred");
+            if (!def.initially_deferred) expect_keyword(p, "immediate");
+            if (def.initially_deferred) def.deferrable = 1;
+        } else break;
+    }
     if (p->status != DB_OK) return;
+    if (def.initially_deferred && !def.deferrable) {
+        parse_fail(p, DB_SYNTAX, "INITIALLY DEFERRED needs DEFERRABLE"); return;
+    }
     if (ds_vec_size(&p->stmt->foreign_key_defs) == DB_MAX_FOREIGN_KEYS) {
         parse_fail(p, DB_LIMIT, "too many FOREIGN KEY constraints"); return;
     }
@@ -2716,6 +2801,7 @@ static db_expr_t *outer_operands(parser_t *p, db_derived_t *d, db_expr_t *arg)
     db_expr_t *head, **tail, *column;
     size_t i;
     head = arg;
+    while (arg && arg->next) arg = arg->next;
     tail = arg ? &arg->next : &head;
     for (i = 0; i < ds_vec_size(&d->query->outer_refs); i++) {
         ref = (db_outer_ref_t *)ds_vec_at(&d->query->outer_refs, i);
@@ -2740,23 +2826,28 @@ static db_expr_t *subquery(parser_t *p, db_source_kind_t kind, db_expr_t *arg,
     db_derived_t *d;
     db_expr_t *expr;
     char *label;
+    size_t width;
     if (p->in_conflict) {
         parse_fail(p, DB_SYNTAX, "subqueries in ON CONFLICT actions are unsupported");
         return NULL;
     }
+    width = p->pending_row_width;
+    p->pending_row_width = 0;
     p->correlate = 1;
     d = child_source(p, 0);
     p->correlate = 0;
     if (!d) return NULL;
     d->kind = kind;
     d->comparison = comparison;
+    d->row_width = width;
     if (kind == SOURCE_EXISTS) {
         d->query->existence_only = 1;
         d->query->batch_capacity = 1;
         p->status = db_make_table(p->stmt->db, "EXISTS", NULL, 0, &d->table);
     } else {
-        if (db_column_count(d->query) != 1) {
-            parse_fail(p, DB_TYPE, "subquery must return one column"); return NULL;
+        if (db_column_count(d->query) != (width ? width : 1)) {
+            parse_fail(p, DB_TYPE, width ? "subquery and row widths differ" : "subquery must return one column");
+            return NULL;
         }
         label = kind == SOURCE_SCALAR ? "SCALAR" : kind == SOURCE_ALL ? "ALL" : "ANY";
         if (kind == SOURCE_SCALAR) d->query->batch_capacity = 1;
@@ -2768,7 +2859,7 @@ static db_expr_t *subquery(parser_t *p, db_source_kind_t kind, db_expr_t *arg,
     expr->value.u.query = d;
     expr->left = outer_operands(p, d, arg);
     if (p->status != DB_OK) return NULL;
-    expr->index = (arg ? 1 : 0) + d->correlated;
+    expr->index = (arg ? (width ? width : 1) : 0) + d->correlated;
     return expr;
 }
 
@@ -2932,6 +3023,57 @@ static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **sou
 
 static db_expr_t *outer_operands(parser_t *p, db_derived_t *d, db_expr_t *arg);
 
+/* FROM name [AS] alias (columns) for a table, view or WITH query: read it
+ * as the derived table (SELECT * FROM name), so the column names belong to
+ * this reference alone. */
+static db_derived_t *renamed_relation(parser_t *p, const char *name, db_info_kind_t info, char *alias,
+                                      db_derived_t *source)
+{
+    parser_t q;
+    db_derived_t *d, **tail;
+    char *names[DB_MAX_COLUMNS], *text, *at;
+    const char *c;
+    size_t n;
+    if (source && source == p->recursion.cte) {
+        parse_fail(p, DB_SYNTAX, "a recursive reference takes no column names"); return NULL;
+    }
+    n = derived_names(p, names);
+    if (p->status != DB_OK) return NULL;
+    text = (char *)db_arena_alloc(p->stmt, 2 * strlen(name) + 48);
+    d = (db_derived_t *)db_arena_alloc(p->stmt, sizeof(*d));
+    if (!text || !d) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    strcpy(text, info ? "SELECT * FROM information_schema.\"" : "SELECT * FROM \"");
+    at = text + strlen(text);
+    for (c = name; *c; c++) {
+        *at++ = *c;
+        if (*c == '"') *at++ = '"';
+    }
+    *at++ = '"';
+    *at = '\0';
+    tail = &p->stmt->sources;
+    while (*tail) tail = &(*tail)->next;
+    *tail = d;
+    d->preceding = ds_vec_size(&p->stmt->parameters);
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = text;
+    q.size = strlen(text);
+    q.query_depth = p->query_depth;
+    q.queries = p->queries;
+    q.scope = p->scope;
+    q.replacing = p->replacing;
+    advance(&q);
+    nested_query(&q, &d->query, 0);
+    if (q.status == DB_OK && q.token != TK_END) q.status = db_fail(p->stmt->db, DB_SYNTAX, 0, "invalid relation");
+    p->queries = q.queries;
+    p->status = q.status;
+    if (p->status != DB_OK) return NULL;
+    d->parameters = 0;
+    if (d->query->uses_clock) p->stmt->uses_clock = 1;
+    p->status = db_derived_schema(d, alias, names, n);
+    return p->status == DB_OK ? d : NULL;
+}
+
 static void from_clause(parser_t *p)
 {
     db_stmt_t *s;
@@ -2959,7 +3101,15 @@ static void from_clause(parser_t *p)
             s->series->ordinal_name="ordinality";
         }
     }
-    if (!s->alias) s->alias = table_alias(p);
+    if (!s->alias) {
+        s->alias = table_alias(p);
+        if (s->alias && !s->series && p->token == TK_LPAREN) {
+            s->left_derived = renamed_relation(p, s->table_name, s->info, s->alias, s->left_derived);
+            s->info = INFO_NONE;
+            s->table_name = s->alias;
+            if (p->status != DB_OK) return;
+        }
+    }
     if (s->series && s->alias && p->token==TK_LPAREN) {
         advance(p);
         s->series->column=identifier(p);
@@ -3030,6 +3180,12 @@ static void from_clause(parser_t *p)
         } else {
             join.name = read_relation(p, &join.info, &join.derived);
             join.alias = table_alias(p);
+            if (join.alias && p->token == TK_LPAREN) {
+                join.derived = renamed_relation(p, join.name, join.info, join.alias, join.derived);
+                if (p->status != DB_OK) return;
+                join.info = INFO_NONE;
+                join.name = join.alias;
+            }
             if (!join.alias) join.alias = join.name;
         }
         if (join.natural) s->has_named_joins = 1;
@@ -3749,15 +3905,62 @@ static void read_query(parser_t *p)
     p->scope = saved;
 }
 
+/* Transaction modes: ISOLATION LEVEL ..., READ ONLY | READ WRITE and
+ * [NOT] DEFERRABLE, comma separated. Every level is accepted: one writer
+ * at a time makes each transaction serializable. */
+static void transaction_modes(parser_t *p)
+{
+    while (p->status == DB_OK && p->token != TK_END && p->token != TK_SEMI) {
+        if (take_keyword(p, "isolation")) {
+            expect_keyword(p, "level");
+            if (take_keyword(p, "serializable")) {}
+            else if (take_keyword(p, "repeatable")) expect_keyword(p, "read");
+            else if (take_keyword(p, "read")) {
+                if (!take_keyword(p, "committed")) expect_keyword(p, "uncommitted");
+            } else { parse_fail(p, DB_SYNTAX, "expected an isolation level"); return; }
+        } else if (take_keyword(p, "read")) {
+            if (take_keyword(p, "only")) p->stmt->access_mode = 1;
+            else { expect_keyword(p, "write"); p->stmt->access_mode = 2; }
+        } else if (take_keyword(p, "not")) expect_keyword(p, "deferrable");
+        else if (!take_keyword(p, "deferrable")) { parse_fail(p, DB_SYNTAX, "expected a transaction mode"); return; }
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+}
+
 static void transaction_statement(parser_t *p)
 {
     db_stmt_t *s;
     s = p->stmt;
     if (take_keyword(p, "start")) {
         expect_keyword(p, "transaction"); s->kind = ST_BEGIN;
+        transaction_modes(p);
     } else if (take_keyword(p, "begin")) {
         if (!take_keyword(p, "work")) take_keyword(p, "transaction");
         s->kind = ST_BEGIN;
+        transaction_modes(p);
+    } else if (take_keyword(p, "set")) {
+        if (take_keyword(p, "constraints") || take_keyword(p, "constraint")) {
+            s->kind = ST_SET_CONSTRAINTS;
+            if (!take_keyword(p, "all")) {
+                while (p->status == DB_OK) {
+                    db_check_def_t def;
+                    memset(&def, 0, sizeof(def));
+                    def.offset = p->start;
+                    def.name = identifier(p);
+                    if (p->status == DB_OK && ds_vec_push(&s->check_defs, &def) != DS_OK)
+                        p->status = db_alloc_error(s->db);
+                    if (p->token != TK_COMMA) break;
+                    advance(p);
+                }
+            }
+            s->constraints_deferred = take_keyword(p, "deferred");
+            if (!s->constraints_deferred) expect_keyword(p, "immediate");
+            return;
+        }
+        expect_keyword(p, "transaction");
+        s->kind = ST_SET_TRANSACTION;
+        transaction_modes(p);
     } else if (take_keyword(p, "commit") || take_keyword(p, "end")) {
         if (!take_keyword(p, "work")) take_keyword(p, "transaction");
         s->kind = ST_COMMIT;
@@ -3985,15 +4188,26 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
         }
     }
     else if (!stmt->explain_only && take_keyword(&p, "drop")) {
-        stmt->drop_view = take_keyword(&p, "view");
-        if (!stmt->drop_view) stmt->drop_sequence = take_keyword(&p, "sequence");
-        if (!stmt->drop_view && !stmt->drop_sequence) expect_keyword(&p, "table");
-        stmt->kind = ST_DROP;
-        if (take_keyword(&p, "if")) {
-            expect_keyword(&p, "exists");
-            stmt->if_exists = 1;
+        if (take_keyword(&p, "index")) {
+            stmt->kind = ST_DROP_INDEX;
+            if (take_keyword(&p, "if")) {
+                expect_keyword(&p, "exists");
+                stmt->if_exists = 1;
+            }
+            stmt->constraint_name = relation_name(&p, NULL);
+            if (take_keyword(&p, "cascade")) parse_fail(&p, DB_SYNTAX, "DROP INDEX ... CASCADE is not supported");
+            else take_keyword(&p, "restrict");
+        } else {
+            stmt->drop_view = take_keyword(&p, "view");
+            if (!stmt->drop_view) stmt->drop_sequence = take_keyword(&p, "sequence");
+            if (!stmt->drop_view && !stmt->drop_sequence) expect_keyword(&p, "table");
+            stmt->kind = ST_DROP;
+            if (take_keyword(&p, "if")) {
+                expect_keyword(&p, "exists");
+                stmt->if_exists = 1;
+            }
+            stmt->table_name = relation_name(&p, NULL);
         }
-        stmt->table_name = relation_name(&p, NULL);
     } else if (!stmt->explain_only && take_keyword(&p, "alter")) {
         if (take_keyword(&p, "sequence")) {
             stmt->kind = ST_ALTER_SEQUENCE;
@@ -4025,6 +4239,7 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
             if (p.status == DB_OK) create_view(&p);
         } else if (take_keyword(&p, "view")) create_view(&p);
         else if (take_keyword(&p, "sequence")) create_sequence(&p);
+        else if (keyword(&p, "index") || keyword(&p, "unique")) create_index(&p);
         else create_table(&p);
     }
     else if (!stmt->explain_only && take_keyword(&p, "insert")) {

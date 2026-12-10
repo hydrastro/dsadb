@@ -617,6 +617,11 @@ static unsigned long tuple_hash(const void *key, void *user)
     return hash;
 }
 
+unsigned long db_tuple_hash(const db_value_t *cells, size_t width)
+{
+    return tuple_hash(cells, &width);
+}
+
 static int tuple_compare(const db_value_t *a, const db_value_t *b, size_t count)
 {
     size_t i;

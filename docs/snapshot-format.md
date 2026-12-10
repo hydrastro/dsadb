@@ -151,6 +151,24 @@ actual timestamp selected by the writer, including in WAL records. Older
 schema encodings retain their original byte layout.
 
 
+### Deferrable foreign keys (0.63.0)
+
+Bit 7 of a foreign key's action byte (in table records and WAL tag 13)
+marks it DEFERRABLE; one more byte follows, 1 for INITIALLY DEFERRED, else
+0. Older readers reject the bit.
+
+### Indexes (0.61.0)
+
+Bit 27 of the constraint count word announces secondary indexes, written
+after the foreign keys: a count byte (1 to 32) and, for each index, its
+name, a column count byte and the column positions (distinct, below the
+table width). Readers rebuild the chains from the rows. Bit 1 of a UNIQUE
+entry's NULLS NOT DISTINCT byte marks a unique index (CREATE UNIQUE INDEX).
+WAL tags 13 and 14 take kind 3 for plain indexes: name, then for tag 13 the
+column count and positions. A plain index created or dropped on a table
+created in the same transaction has no record of its own. Older readers
+reject the bit, the flag and the kind.
+
 ### Constraint changes in the WAL (0.60.0)
 
 Tag 13 adds a constraint and tag 14 drops one: the table name, a kind byte

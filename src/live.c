@@ -138,7 +138,7 @@ static void pack_slots(db_table_t *table)
                 db_primary_key(&rows[read].row[table->primary], &key);
                 *(size_t *)ds_rh_map_get(&table->index, &key) = write;
             }
-            db_unique_repoint(table, rows[read].row, write);
+            db_unique_repoint(table, rows[read].row, read, write);
         }
         write++;
     }

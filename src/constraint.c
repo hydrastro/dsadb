@@ -25,11 +25,13 @@ static db_foreign_key_t *foreign_at(const db_table_t *t, size_t i)
     return *(db_foreign_key_t **)ds_vec_at((ds_vec_t *)&t->foreign_keys, i);
 }
 
+/* Constraints only: CREATE UNIQUE INDEX makes a UNIQUE map that is not one. */
 int db_has_constraint(const db_table_t *t, const char *name)
 {
     size_t i;
     for (i = 0; i < ds_vec_size(&t->checks); i++) if (!strcmp(check_at(t, i)->name, name)) return 1;
-    for (i = 0; i < ds_vec_size(&t->uniques); i++) if (!strcmp(unique_at(t, i)->name, name)) return 1;
+    for (i = 0; i < ds_vec_size(&t->uniques); i++)
+        if (!unique_at(t, i)->index && !strcmp(unique_at(t, i)->name, name)) return 1;
     for (i = 0; i < ds_vec_size(&t->foreign_keys); i++) if (!strcmp(foreign_at(t, i)->name, name)) return 1;
     return 0;
 }
@@ -186,7 +188,7 @@ db_status_t db_drop_constraint(db_stmt_t *s, db_change_t *change)
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         db_unique_t *u;
         u = unique_at(t, i);
-        if (strcmp(u->name, name)) continue;
+        if (u->index || strcmp(u->name, name)) continue;
         if (db_unique_referenced(db, t, u))
             return db_fail(db, DB_CONSTRAINT, 0, "a foreign key references this UNIQUE constraint");
         ds_vec_init(&change->items, sizeof(db_unique_t *), &db->context);
@@ -217,6 +219,88 @@ db_status_t db_drop_constraint(db_stmt_t *s, db_change_t *change)
     return db_fail(db, DB_NOT_FOUND, 0, "unknown constraint");
 }
 
+static db_index_t *secondary_at(const db_table_t *t, size_t i)
+{
+    return *(db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i);
+}
+
+/* CREATE [UNIQUE] INDEX. A UNIQUE index is a UNIQUE map flagged as an
+ * index, checked like ADD UNIQUE. A plain index on a table created in
+ * this transaction needs no log record: the CREATE TABLE record, written
+ * at COMMIT, lists it. */
+db_status_t db_create_index(db_stmt_t *s, db_change_t *change)
+{
+    db_t *db;
+    db_table_t *t;
+    db_unique_def_t *def;
+    db_index_t *ix;
+    db_status_t status;
+    db = s->db;
+    t = s->table;
+    def = (db_unique_def_t *)ds_vec_at(&s->unique_defs, 0);
+    change->kind = ST_ADD_CONSTRAINT;
+    change->table = t;
+    change->name = t->name;
+    if (s->index_unique) {
+        status = refuse_new_table(db, t);
+        if (status == DB_OK) status = add_unique(s, change);
+        if (status == DB_OK) unique_at(t, ds_vec_size(&t->uniques) - 1)->index = 1;
+        return status;
+    }
+    ds_vec_init(&change->items, sizeof(db_index_t *), &db->context);
+    if (ds_vec_reserve(&change->items, 1) != DS_OK || ds_vec_reserve(&t->indexes, ds_vec_size(&t->indexes) + 1) != DS_OK) {
+        ds_vec_destroy(&change->items);
+        return db_alloc_error(db);
+    }
+    status = db_index_new(db, t, def->name, def->index, def->count, &ix);
+    if (status != DB_OK) { ds_vec_destroy(&change->items); return status; }
+    ds_vec_push(&t->indexes, &ix);
+    ds_vec_push(&change->items, &ix);
+    change->constraint = DB_CONSTRAINT_INDEX;
+    return DB_OK;
+}
+
+db_status_t db_drop_index(db_stmt_t *s, db_change_t *change)
+{
+    db_t *db;
+    db_table_t *t;
+    size_t i;
+    db = s->db;
+    t = s->table;
+    change->kind = ST_DROP_CONSTRAINT;
+    change->table = t;
+    change->name = t->name;
+    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
+        db_index_t *ix;
+        ix = secondary_at(t, i);
+        if (strcmp(ix->name, s->constraint_name)) continue;
+        ds_vec_init(&change->items, sizeof(db_index_t *), &db->context);
+        if (ds_vec_reserve(&change->items, 1) != DS_OK) return db_alloc_error(db);
+        ds_vec_erase(&t->indexes, i, NULL);
+        ds_vec_push(&change->items, &ix);
+        change->constraint = DB_CONSTRAINT_INDEX;
+        change->first = i;
+        t->version = ++db->layout_epoch;
+        return DB_OK;
+    }
+    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+        db_unique_t *u;
+        u = unique_at(t, i);
+        if (!u->index || strcmp(u->name, s->constraint_name)) continue;
+        if (db_unique_referenced(db, t, u))
+            return db_fail(db, DB_CONSTRAINT, 0, "a foreign key references this UNIQUE index");
+        ds_vec_init(&change->items, sizeof(db_unique_t *), &db->context);
+        if (ds_vec_reserve(&change->items, 1) != DS_OK) return db_alloc_error(db);
+        ds_vec_erase(&t->uniques, i, NULL);
+        ds_vec_push(&change->items, &u);
+        change->constraint = DB_CONSTRAINT_UNIQUE;
+        change->first = i;
+        t->version = ++db->layout_epoch;
+        return DB_OK;
+    }
+    return db_fail(db, DB_NOT_FOUND, 0, "unknown index");
+}
+
 /* Reverse order guarantees an added constraint is last again, and a
  * removed one's vector kept the capacity to take it back. */
 void db_undo_constraint(db_t *db, db_change_t *change)
@@ -233,6 +317,10 @@ void db_undo_constraint(db_t *db, db_change_t *change)
             db_unique_t *u;
             ds_vec_pop(&t->uniques, &u);
             db_unique_free(db, u);
+        } else if (change->constraint == DB_CONSTRAINT_INDEX) {
+            db_index_t *ix;
+            ds_vec_pop(&t->indexes, &ix);
+            db_index_free(db, ix);
         } else {
             db_foreign_key_t *fk;
             ds_vec_pop(&t->foreign_keys, &fk);
@@ -242,6 +330,8 @@ void db_undo_constraint(db_t *db, db_change_t *change)
         (void)ds_vec_insert(&t->checks, change->first, ds_vec_at(&change->items, 0));
     else if (change->constraint == DB_CONSTRAINT_UNIQUE)
         (void)ds_vec_insert(&t->uniques, change->first, ds_vec_at(&change->items, 0));
+    else if (change->constraint == DB_CONSTRAINT_INDEX)
+        (void)ds_vec_insert(&t->indexes, change->first, ds_vec_at(&change->items, 0));
     else (void)ds_vec_insert(&t->foreign_keys, change->first, ds_vec_at(&change->items, 0));
     if (change->constraint != DB_CONSTRAINT_FOREIGN) t->version = ++db->layout_epoch;
 }
@@ -258,6 +348,8 @@ void db_finish_constraint(db_t *db, db_change_t *change, int commit)
         db_free(db, check->text);
     } else if (change->constraint == DB_CONSTRAINT_UNIQUE)
         db_unique_free(db, *(db_unique_t **)ds_vec_at(&change->items, 0));
+    else if (change->constraint == DB_CONSTRAINT_INDEX)
+        db_index_free(db, *(db_index_t **)ds_vec_at(&change->items, 0));
     else db_foreign_key_free(db, *(db_foreign_key_t **)ds_vec_at(&change->items, 0));
 }
 
@@ -281,12 +373,27 @@ db_status_t db_replay_constraint(db_t *db, db_table_t *t, int kind, const char *
         t->version = ++db->layout_epoch;
         return DB_OK;
     }
+    if (kind == DB_CONSTRAINT_INDEX) {
+        db_index_t *ix;
+        db_table_t *owner;
+        db_unique_t *other;
+        if (ds_vec_size(&t->indexes) == DB_MAX_INDEXES || db_index_named(db, name, &owner, &other) || other)
+            return db_fail(db, DB_CORRUPT, 0, "invalid stored index");
+        status = db_index_new(db, t, name, columns, count, &ix);
+        if (status != DB_OK) return status;
+        if (ds_vec_push(&t->indexes, &ix) != DS_OK) {
+            db_index_free(db, ix);
+            return db_alloc_error(db);
+        }
+        return DB_OK;
+    }
     if (kind == DB_CONSTRAINT_UNIQUE) {
         db_unique_t *u;
         if (ds_vec_size(&t->uniques) == DB_MAX_UNIQUES) return db_fail(db, DB_CORRUPT, 0, "too many stored UNIQUEs");
-        status = db_unique_add(db, t, name, columns, count, flags);
+        status = db_unique_add(db, t, name, columns, count, flags & 1);
         if (status != DB_OK) return status;
         u = unique_at(t, ds_vec_size(&t->uniques) - 1);
+        u->index = (flags >> 1) & 1;
         status = db_unique_fill(db, t, u);
         if (status != DB_OK) {
             ds_vec_pop(&t->uniques, NULL);
@@ -299,13 +406,22 @@ db_status_t db_replay_constraint(db_t *db, db_table_t *t, int kind, const char *
     if (ds_vec_size(&t->foreign_keys) == DB_MAX_FOREIGN_KEYS)
         return db_fail(db, DB_CORRUPT, 0, "too many stored foreign keys");
     return db_foreign_key_load(db, t, name, parent, columns, parent_columns, count, flags & 7,
-                               (flags >> 3) & 7, (flags >> 6) & 1);
+                               (flags >> 3) & 7, (flags >> 6) & 1, (flags >> 8) & 3);
 }
 
 /* Log replay of tag 14. */
 db_status_t db_replay_drop_constraint(db_t *db, db_table_t *t, const char *name)
 {
     size_t i;
+    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
+        db_index_t *ix;
+        ix = secondary_at(t, i);
+        if (strcmp(ix->name, name)) continue;
+        ds_vec_erase(&t->indexes, i, NULL);
+        db_index_free(db, ix);
+        t->version = ++db->layout_epoch;
+        return DB_OK;
+    }
     for (i = 0; i < ds_vec_size(&t->checks); i++) {
         db_check_t check;
         if (strcmp(check_at(t, i)->name, name)) continue;

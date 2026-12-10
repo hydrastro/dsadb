@@ -135,6 +135,7 @@ void db_table_destroy(db_t *db, db_table_t *table)
         db_free(db, ((db_generated_t *)ds_vec_at(&table->generated, i))->text);
     ds_vec_destroy(&table->generated);
     db_foreign_keys_destroy(db, table);
+    db_indexes_destroy(db, table);
     ds_rh_map_destroy(&table->index);
     ds_vec_destroy(&table->rows);
     ds_vec_destroy(&table->columns);
@@ -491,6 +492,10 @@ static void clear_source(db_t *db, db_derived_t *d)
     d->ready = 0;
     t = d->table;
     if (!t) return;
+    if (ds_vec_size(&t->indexes)) {
+        db_indexes_destroy(db, t);
+        ds_vec_init(&t->indexes, sizeof(db_index_t *), &db->context);
+    }
     for (i = 0; i < ds_vec_size(&t->rows); i++)
         db_row_destroy(db, db_slot(t, i)->row, ds_vec_size(&t->columns));
     ds_vec_destroy(&t->rows);
@@ -694,6 +699,7 @@ void db_finalize(db_stmt_t *stmt)
         db_value_release(db, &((db_outer_ref_t *)ds_vec_at(&stmt->outer_refs, i))->value);
     ds_vec_destroy(&stmt->outer_refs);
     db_drop_auto_index(stmt);
+    db_free(db, stmt->index_slots);
     db_free(db, stmt->stack);
     if (stmt->series && stmt->table==&stmt->series->schema) {
         ds_vec_destroy(&stmt->table->columns);
@@ -746,6 +752,7 @@ db_status_t db_make_table(db_t *db, const char *name, const db_column_t *columns
     ds_vec_init(&table->uniques, sizeof(db_unique_t *), &db->context);
     ds_vec_init(&table->generated, sizeof(db_generated_t), &db->context);
     ds_vec_init(&table->foreign_keys, sizeof(db_foreign_key_t *), &db->context);
+    ds_vec_init(&table->indexes, sizeof(db_index_t *), &db->context);
     db_key_config(db,&config);
     if (ds_rh_map_init(&table->index, &config, 0) != DS_OK) goto failed;
     table->name = db_copy(db, name, strlen(name));
@@ -1287,6 +1294,8 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
         out->smallint = ins->value.u.cast.smallint;
         out->precision = ins->value.u.cast.precision;
         out->scale = ins->value.u.cast.scale;
+        out->char_limit = ins->value.u.cast.char_limit;
+        out->fixed_char = ins->value.u.cast.fixed_char;
     } else if (out->type == DB_DECIMAL) {
         out->scale = decimal_scale(s, ins);
         return 1;
@@ -1557,7 +1566,26 @@ static db_status_t prepare_subquery(db_stmt_t *s, db_derived_t *d, size_t offset
     if (!d->ready) {
         status = materialize_source(s, d, offset);
         if (status != DB_OK) return status;
-        if (d->kind == SOURCE_ANY || d->kind == SOURCE_ALL) {
+        if (d->row_width) {
+            /* Rows without a NULL are hashed for exact matches; the others
+             * are counted, as only they (or a NULL operand) leave UNKNOWN. */
+            size_t columns[DB_MAX_COLUMNS], i, j;
+            db_index_t *ix;
+            db_value_t *row;
+            for (j = 0; j < d->row_width; j++) columns[j] = j;
+            status = db_index_new(s->db, d->table, "", columns, d->row_width, &ix);
+            if (status != DB_OK) return status;
+            if (ds_vec_push(&d->table->indexes, &ix) != DS_OK) {
+                db_index_free(s->db, ix);
+                return db_alloc_error(s->db);
+            }
+            d->nulls = 0;
+            for (i = 0; i < ds_vec_size(&d->table->rows); i++) {
+                row = db_slot(d->table, i)->row;
+                for (j = 0; j < d->row_width && row[j].type != DB_NULL; j++) {}
+                if (j < d->row_width) d->nulls++;
+            }
+        } else if (d->kind == SOURCE_ANY || d->kind == SOURCE_ALL) {
             count = ds_vec_size(&d->table->rows);
             if (count > 1)
                 qsort(ds_vec_data(&d->table->rows), count, sizeof(db_row_slot_t), compare_subquery_rows);
@@ -1673,6 +1701,48 @@ db_status_t db_lateral_source(db_stmt_t *s, db_join_t *join)
     return status;
 }
 
+/* (a, b, ...) IN (query) under SQL's three-valued logic: TRUE when a row
+ * equals the operand, UNKNOWN when none does but one could (a NULL on
+ * either side, every other column equal), else FALSE. */
+static db_status_t row_membership(db_derived_t *d, const db_value_t *argument, db_value_t *out)
+{
+    db_index_t *ix;
+    db_value_t *row;
+    size_t columns[DB_MAX_COLUMNS], count, i, j, w;
+    int nulls;
+    w = d->row_width;
+    count = ds_vec_size(&d->table->rows);
+    out->type = DB_BOOLEAN;
+    out->u.basic.integer = 0;
+    if (!count) return DB_OK;
+    for (j = nulls = 0; j < w; j++) {
+        columns[j] = j;
+        if (argument[j].type == DB_NULL) nulls = 1;
+    }
+    ix = *(db_index_t **)ds_vec_at(&d->table->indexes, 0);
+    if (!nulls && db_index_key_usable(d->table, columns, w, argument)) {
+        if (db_index_find(ix, d->table, argument, NULL, 0)) {
+            out->u.basic.integer = 1;
+            return DB_OK;
+        }
+        if (!d->nulls) return DB_OK;
+    }
+    for (i = 0; i < count; i++) {
+        row = db_slot(d->table, i)->row;
+        for (j = 0; j < w; j++)
+            if (row[j].type != DB_NULL && argument[j].type != DB_NULL && db_compare_values(&row[j], &argument[j]))
+                break;
+        if (j < w) continue;
+        for (j = 0; j < w && row[j].type != DB_NULL && argument[j].type != DB_NULL; j++) {}
+        if (j == w) {
+            out->u.basic.integer = 1;
+            return DB_OK;
+        }
+        out->type = DB_NULL;
+    }
+    return DB_OK;
+}
+
 db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argument,
                         size_t offset, db_value_t *out)
 {
@@ -1680,12 +1750,14 @@ db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argumen
     size_t count, valid, matches;
     int all;
     if (d->correlated) {
-        status = correlate(s, d, argument + (d->kind == SOURCE_ANY || d->kind == SOURCE_ALL));
+        status = correlate(s, d, argument + (d->kind == SOURCE_ANY || d->kind == SOURCE_ALL ?
+                                             (d->row_width ? d->row_width : 1) : 0));
         if (status != DB_OK) return status;
     }
     status = prepare_subquery(s, d, offset);
     if (status != DB_OK) return status;
     count = ds_vec_size(&d->table->rows);
+    if (d->row_width) return row_membership(d, argument, out);
     if (d->kind == SOURCE_SCALAR) {
         if (count) *out = *db_slot(d->table, 0)->row;
         /* The next outer row replaces the subquery's rows. */
@@ -2131,8 +2203,15 @@ static db_status_t execute_write(db_stmt_t *stmt)
     db = stmt->db;
     if (stmt->kind == ST_MERGE) return execute_merge(stmt);
     if (stmt->upsert) return insert_rows(stmt, stmt->table, NULL, NULL);
-    if (stmt->if_not_exists && ds_rh_map_contains(&db->catalog, &stmt->table_name))
+    if (stmt->kind == ST_CREATE && stmt->if_not_exists && ds_rh_map_contains(&db->catalog, &stmt->table_name))
         return DB_OK;
+    if (stmt->kind == ST_DROP_INDEX && !stmt->table) return DB_OK;
+    if (stmt->kind == ST_CREATE_INDEX && stmt->if_not_exists) {
+        db_table_t *owner;
+        db_unique_t *u;
+        if (db_index_named(db, ((db_unique_def_t *)ds_vec_at(&stmt->unique_defs, 0))->name, &owner, &u) || u)
+            return DB_OK;
+    }
     if (stmt->kind == ST_CREATE && stmt->insert_source) return create_from_query(stmt);
     if (stmt->kind == ST_DROP && stmt->if_exists &&
         !ds_rh_map_contains(&db->catalog, &stmt->table_name)) return DB_OK;
@@ -2190,6 +2269,8 @@ static db_status_t execute_write(db_stmt_t *stmt)
     else if (stmt->kind == ST_ALTER_SEQUENCE) status = alter_sequence(stmt, record);
     else if (stmt->kind == ST_ADD_CONSTRAINT) status = db_add_constraint(stmt, record);
     else if (stmt->kind == ST_DROP_CONSTRAINT) status = db_drop_constraint(stmt, record);
+    else if (stmt->kind == ST_CREATE_INDEX) status = db_create_index(stmt, record);
+    else if (stmt->kind == ST_DROP_INDEX) status = db_drop_index(stmt, record);
     else if (db_column_edit(stmt->kind)) status = alter_table_columns(stmt, record);
     else if (db_schema_edit(stmt->kind))
         status = db_edit_schema(db, record, stmt->table_name, stmt->old_column, stmt->new_name);
@@ -2553,6 +2634,48 @@ static db_status_t probe_auto_index(db_stmt_t *s)
     return DB_OK;
 }
 
+/* Candidates from a UNIQUE map or a secondary index, in slot order. A key
+ * whose hash could disagree with the stored cells falls back to a scan. */
+static db_status_t probe_index(db_stmt_t *s)
+{
+    db_value_t key[DB_MAX_COLUMNS];
+    const size_t *columns, *slot;
+    size_t count, i, n;
+    columns = s->unique_probe ? s->unique_probe->columns : s->index_probe->columns;
+    count = s->unique_probe ? s->unique_probe->count : s->index_probe->count;
+    for (i = 0; i < count; i++) key[i] = bound_value(s, s->index_keys[i]);
+    s->range_active = s->probe_exact = 0;
+    s->probe_count = 0;
+    if (!db_index_key_usable(s->table, columns, count, key)) return DB_OK;
+    if (!s->index_slots) {
+        s->index_slots = (size_t *)db_alloc(s->db, 16 * sizeof(size_t));
+        if (!s->index_slots) return db_alloc_error(s->db);
+        s->index_capacity = 16;
+    }
+    s->probe_slots = s->index_slots;
+    s->range_active = 1;
+    for (i = 0; i < count; i++) if (key[i].type == DB_NULL) return DB_OK;
+    if (s->unique_probe) {
+        slot = (const size_t *)ds_swiss_map_get(&s->unique_probe->map, key);
+        if (slot) s->index_slots[s->probe_count++] = *slot;
+        return DB_OK;
+    }
+    n = db_index_find(s->index_probe, s->table, key, s->index_slots, s->index_capacity);
+    if (n > s->index_capacity) {
+        size_t *bigger;
+        if (n > DB_NONE / sizeof(size_t)) return db_fail(s->db, DB_LIMIT, 0, "too many index matches");
+        bigger = (size_t *)db_alloc(s->db, n * sizeof(size_t));
+        if (!bigger) return db_alloc_error(s->db);
+        db_free(s->db, s->index_slots);
+        s->index_slots = s->probe_slots = bigger;
+        s->index_capacity = n;
+        n = db_index_find(s->index_probe, s->table, key, s->index_slots, s->index_capacity);
+    }
+    s->probe_count = n;
+    if (n > 1) qsort(s->index_slots, n, sizeof(size_t), compare_slots);
+    return DB_OK;
+}
+
 static void probe_key_range(db_stmt_t *s)
 {
     db_value_t lo, hi, swap;
@@ -2725,6 +2848,10 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         if (status != DB_OK) goto failed;
     }
     if (stmt->probe_list && !stmt->explain_only) probe_membership(stmt);
+    if ((stmt->index_probe || stmt->unique_probe) && !stmt->explain_only) {
+        status = probe_index(stmt);
+        if (status != DB_OK) goto failed;
+    }
     lower = stmt->lookup ? stmt->lookup : stmt->lower_id;
     upper = stmt->lookup ? stmt->lookup : stmt->upper_id;
     if (stmt->symmetric_range && !stmt->lookup && !stmt->explain_only) {
@@ -2784,7 +2911,9 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         stmt->matched = stmt->offset;
     }
     if (stmt->kind >= ST_BEGIN) status = db_control(stmt);
-    else if (stmt->kind != ST_SELECT) {
+    else if (stmt->kind != ST_SELECT && stmt->db->read_only) {
+        status = db_fail(stmt->db, DB_STATE, 0, "cannot write in a READ ONLY transaction");
+    } else if (stmt->kind != ST_SELECT) {
         /* Allocate output vectors first: a committed write cannot fail later. */
         status = stmt->returning ? batch_create(stmt) : DB_OK;
         if (status == DB_OK && stmt->probe_query) status = probe_query(stmt);

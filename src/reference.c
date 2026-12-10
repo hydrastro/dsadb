@@ -262,6 +262,8 @@ db_status_t db_attach_foreign_keys(db_stmt_t *s, db_table_t *t)
         fk->on_delete = def->on_delete;
         fk->on_update = def->on_update;
         fk->match_full = def->match_full;
+        fk->deferrable = def->deferrable;
+        fk->initially_deferred = def->initially_deferred;
         status = DB_OK;
         if (!def->parent_count) {
             if (parent->primary == DB_NONE)
@@ -300,7 +302,7 @@ db_status_t db_attach_foreign_keys(db_stmt_t *s, db_table_t *t)
  * snapshot or log segment has been read. */
 db_status_t db_foreign_key_load(db_t *db, db_table_t *t, const char *name, const char *parent,
                                 const size_t *columns, const size_t *parent_columns, size_t count,
-                                int on_delete, int on_update, int match_full)
+                                int on_delete, int on_update, int match_full, int deferral)
 {
     db_foreign_key_t *fk;
     db_table_t **found;
@@ -313,6 +315,8 @@ db_status_t db_foreign_key_load(db_t *db, db_table_t *t, const char *name, const
     fk->on_delete = on_delete;
     fk->on_update = on_update;
     fk->match_full = match_full;
+    fk->deferrable = deferral & 1;
+    fk->initially_deferred = (deferral >> 1) & 1;
     fk->name = db_copy(db, name, strlen(name));
     if (!fk->name) { db_free(db, fk); return db_alloc_error(db); }
     status = DB_OK;
@@ -358,6 +362,15 @@ db_status_t db_resolve_references(db_t *db)
         }
     }
     return DB_OK;
+}
+
+/* A DEFERRABLE constraint is checked at COMMIT while it is deferred in an
+ * explicit transaction: INITIALLY DEFERRED, or a SET CONSTRAINTS of this
+ * transaction. Referential actions never wait. */
+int db_foreign_key_deferred(const db_t *db, const db_foreign_key_t *fk)
+{
+    if (!fk->deferrable || !db->transaction) return 0;
+    return fk->mode_serial == db->transaction_serial ? fk->mode_deferred : fk->initially_deferred;
 }
 
 /* ---- keys ------------------------------------------------------------------ */
@@ -425,9 +438,23 @@ static db_status_t parent_violation(db_t *db, const db_foreign_key_t *fk, const 
     return db_fail(db, DB_CONSTRAINT, 0, message);
 }
 
+/* Which constraints a check pass covers: at a statement's end the
+ * immediate ones; at COMMIT or SET CONSTRAINTS ... IMMEDIATE the deferred
+ * ones, or one of them. */
+typedef struct check_scope {
+    int deferred;
+    const db_foreign_key_t *only;
+} check_scope_t;
+
+static int in_scope(const db_t *db, const check_scope_t *scope, const db_foreign_key_t *fk)
+{
+    if (scope->only) return fk == scope->only;
+    return db_foreign_key_deferred(db, fk) == scope->deferred;
+}
+
 /* A new or changed child row must have its parent. Rows that an action
  * set to a default value are checked here too, so every changed row is. */
-static db_status_t check_child_row(db_t *db, db_table_t *t, const db_value_t *row)
+static db_status_t check_child_row(db_t *db, db_table_t *t, const db_value_t *row, const check_scope_t *scope)
 {
     db_foreign_key_t *fk;
     db_value_t key[DB_MAX_COLUMNS];
@@ -435,6 +462,7 @@ static db_status_t check_child_row(db_t *db, db_table_t *t, const db_value_t *ro
     int state;
     for (i = 0; i < ds_vec_size(&t->foreign_keys); i++) {
         fk = fk_at(t, i);
+        if (!in_scope(db, scope, fk)) continue;
         state = row_key(fk, row, 1, key);
         if (state < 0) {
             char message[160];
@@ -583,6 +611,85 @@ static db_status_t acted_row(db_t *db, db_table_t *child, const db_foreign_key_t
     return DB_OK;
 }
 
+static int slot_order(const void *a, const void *b)
+{
+    size_t x, y;
+    x = *(const size_t *)a;
+    y = *(const size_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* For an index or UNIQUE map whose columns are the referencing columns in
+ * any order: the place in fk->columns of each of its columns. */
+static int same_columns(const size_t *columns, size_t count, const db_foreign_key_t *fk, size_t *order)
+{
+    size_t j, k;
+    if (count != fk->count) return 0;
+    for (j = 0; j < count; j++) {
+        for (k = 0; k < fk->count && fk->columns[k] != columns[j]; k++) {}
+        if (k == fk->count) return 0;
+        order[j] = k;
+    }
+    return 1;
+}
+
+/* Child slots that may reference one of the removed keys, sorted and
+ * distinct, read from an index or UNIQUE map on the referencing columns.
+ * Without one, *scan is set and every row must be examined. */
+static db_status_t child_candidates(db_t *db, db_table_t *child, const db_foreign_key_t *fk,
+                                    const db_value_t *keys, size_t count, size_t **out, size_t *n, int *scan)
+{
+    db_index_t *ix;
+    db_unique_t *u;
+    db_value_t key[DB_MAX_COLUMNS];
+    size_t order[DB_MAX_COLUMNS], i, j, r, found, capacity, *slots, *slot;
+    *out = NULL;
+    *n = 0;
+    *scan = 1;
+    ix = NULL;
+    u = NULL;
+    for (i = 0; !ix && i < ds_vec_size(&child->indexes); i++) {
+        ix = *(db_index_t **)ds_vec_at(&child->indexes, i);
+        if (!same_columns(ix->columns, ix->count, fk, order)) ix = NULL;
+    }
+    for (i = 0; !ix && !u && i < ds_vec_size(&child->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at(&child->uniques, i);
+        if (!same_columns(u->columns, u->count, fk, order)) u = NULL;
+    }
+    if ((!ix && !u) || child->disk) return DB_OK;
+    *scan = 0;
+    capacity = count + 16;
+    slots = (size_t *)db_alloc(db, capacity * sizeof(size_t));
+    if (!slots) return db_alloc_error(db);
+    for (r = 0; r < count; r++) {
+        for (j = 0; j < fk->count; j++) key[j] = keys[2 * r * fk->count + order[j]];
+        slot = NULL;
+        if (u) {
+            slot = (size_t *)ds_swiss_map_get(&u->map, key);
+            found = slot != NULL;
+        } else found = db_index_find(ix, child, key, NULL, 0);
+        if (*n + found > capacity) {
+            size_t *bigger;
+            capacity = (*n + found) * 2;
+            if (capacity > DB_NONE / sizeof(size_t)) { db_free(db, slots); return db_fail(db, DB_LIMIT, 0, "too many referencing rows"); }
+            bigger = (size_t *)db_alloc(db, capacity * sizeof(size_t));
+            if (!bigger) { db_free(db, slots); return db_alloc_error(db); }
+            memcpy(bigger, slots, *n * sizeof(size_t));
+            db_free(db, slots);
+            slots = bigger;
+        }
+        if (u && found) slots[(*n)++] = *slot;
+        else if (!u) *n += db_index_find(ix, child, key, slots + *n, found);
+    }
+    if (*n > 1) {
+        qsort(slots, *n, sizeof(size_t), slot_order);
+        for (i = j = 1; i < *n; i++) if (slots[i] != slots[j - 1]) slots[j++] = slots[i];
+        *n = j;
+    }
+    *out = slots;
+    return DB_OK;
+}
+
 /* Find the child rows that reference one of `count` removed parent keys
  * (pairs of old and new key in `keys`). NO ACTION and RESTRICT refuse;
  * the other actions add one journal entry for the child table. */
@@ -595,9 +702,10 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
     db_value_t key[DB_MAX_COLUMNS];
     db_row_slot_t *slot;
     db_stmt_t *rules;
-    size_t width, pos, r, *hit, columns;
+    size_t width, pos, r, *hit, columns, *candidates, candidate_count, at, end;
     ds_status_t rc;
     db_status_t status;
+    int scan;
     columns = fk->count;
     status = db_tuple_map_db(db, &removed, &columns, sizeof(size_t));
     if (status != DB_OK) return status;
@@ -622,8 +730,14 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
     status = DB_OK;
     if (change.kind == ST_UPDATE && action != REF_NO_ACTION && action != REF_RESTRICT)
         status = rules_for(db, cache, child, &rules);
-    for (pos = 0; status == DB_OK && pos < ds_vec_size(&child->rows); pos++) {
+    candidates = NULL;
+    candidate_count = 0;
+    scan = 1;
+    if (status == DB_OK) status = child_candidates(db, child, fk, keys, count, &candidates, &candidate_count, &scan);
+    end = scan ? ds_vec_size(&child->rows) : candidate_count;
+    for (at = 0; status == DB_OK && at < end; at++) {
         if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
+        pos = scan ? at : candidates[at];
         slot = db_slot(child, pos);
         if (!slot->row || row_key(fk, slot->row, 1, key) <= 0) continue;
         hit = (size_t *)ds_swiss_map_get(&removed, key);
@@ -643,6 +757,7 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
         }
     }
     ds_swiss_map_destroy(&removed);
+    db_free(db, candidates);
     if (status == DB_OK && ds_vec_size(&change.items)) {
         change.count = ds_vec_size(&change.items);
         if (ds_vec_reserve(&db->journal, ds_vec_size(&db->journal) + 1) != DS_OK) status = db_alloc_error(db);
@@ -719,7 +834,8 @@ static db_status_t gather(db_t *db, ds_vec_t *refs)
     return DB_OK;
 }
 
-static db_status_t final_checks(db_t *db, ds_vec_t *refs, size_t mark, rules_cache_t *cache)
+static db_status_t final_checks(db_t *db, ds_vec_t *refs, size_t mark, rules_cache_t *cache,
+                                const check_scope_t *scope)
 {
     db_change_t *entry;
     db_edit_t *edit;
@@ -733,27 +849,115 @@ static db_status_t final_checks(db_t *db, ds_vec_t *refs, size_t mark, rules_cac
     for (i = mark; status == DB_OK && i < end; i++) {
         entry = (db_change_t *)ds_vec_at(&db->journal, i);
         t = entry->table;
-        if (!ds_vec_size(&t->foreign_keys)) continue;
+        if (!t || t->detached || !ds_vec_size(&t->foreign_keys)) continue;
         if (entry->kind == ST_INSERT) {
             for (j = 0; status == DB_OK && j < entry->count && entry->first + j < ds_vec_size(&t->rows); j++) {
                 slot = db_slot(t, entry->first + j);
-                if (slot->row) status = check_child_row(db, t, slot->row);
+                if (slot->row) status = check_child_row(db, t, slot->row, scope);
             }
         } else if (entry->kind == ST_UPDATE) {
             for (j = 0; status == DB_OK && j < ds_vec_size(&entry->items); j++) {
                 edit = (db_edit_t *)ds_vec_at(&entry->items, j);
                 if (edit->after && db_slot(t, edit->position)->row == edit->after)
-                    status = check_child_row(db, t, edit->after);
+                    status = check_child_row(db, t, edit->after, scope);
             }
         }
     }
     for (i = 0; status == DB_OK && i < ds_vec_size(refs); i++) {
         ref = (fk_ref_t *)ds_vec_at(refs, i);
+        if (!in_scope(db, scope, ref->fk)) continue;
         if (ref->fk->on_delete == REF_NO_ACTION) status = parent_changes(db, ref, mark, end, 1, 1, cache);
         if (status == DB_OK && ref->fk->on_update == REF_NO_ACTION)
             status = parent_changes(db, ref, mark, end, 0, 1, cache);
     }
     return status;
+}
+
+/* COMMIT, or SET CONSTRAINTS ... IMMEDIATE for `only`: the deferred
+ * constraints must hold for every change of the transaction. */
+db_status_t db_check_deferred(db_t *db, const db_foreign_key_t *only)
+{
+    ds_vec_t refs;
+    rules_cache_t cache;
+    check_scope_t scope;
+    fk_ref_t *ref;
+    size_t i;
+    int any;
+    db_status_t status;
+    if (!db->foreign_keys || !db->transaction) return DB_OK;
+    ds_vec_init(&refs, sizeof(fk_ref_t), &db->context);
+    ds_vec_init(&cache.tables, sizeof(db_table_t *), &db->context);
+    ds_vec_init(&cache.rules, sizeof(db_stmt_t *), &db->context);
+    status = gather(db, &refs);
+    for (i = any = 0; status == DB_OK && i < ds_vec_size(&refs); i++) {
+        ref = (fk_ref_t *)ds_vec_at(&refs, i);
+        if (only ? ref->fk == only : db_foreign_key_deferred(db, ref->fk)) any = 1;
+    }
+    scope.deferred = 1;
+    scope.only = only;
+    if (status == DB_OK && any) status = final_checks(db, &refs, 0, &cache, &scope);
+    for (i = 0; i < ds_vec_size(&cache.rules); i++) db_finalize(*(db_stmt_t **)ds_vec_at(&cache.rules, i));
+    ds_vec_destroy(&cache.tables);
+    ds_vec_destroy(&cache.rules);
+    ds_vec_destroy(&refs);
+    return status;
+}
+
+/* SET CONSTRAINTS {ALL | name, ...} {DEFERRED | IMMEDIATE}. Making a
+ * deferred constraint immediate checks it at once; a violation leaves
+ * every mode as it was. */
+db_status_t db_set_constraints(db_stmt_t *s)
+{
+    db_t *db;
+    size_t cursor, i, n, found;
+    const void *key;
+    void *value;
+    db_table_t *t;
+    db_foreign_key_t *fk;
+    db_check_def_t *name;
+    db_status_t status;
+    int pass;
+    db = s->db;
+    if (!db->transaction) return DB_OK;
+    for (n = 0; n < ds_vec_size(&s->check_defs); n++) {
+        name = (db_check_def_t *)ds_vec_at(&s->check_defs, n);
+        found = 0;
+        cursor = 0;
+        while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+            t = *(db_table_t **)value;
+            for (i = 0; i < ds_vec_size(&t->foreign_keys); i++) {
+                fk = fk_at(t, i);
+                if (strcmp(fk->name, name->name)) continue;
+                if (!fk->deferrable) return db_fail(db, DB_CONSTRAINT, name->offset, "constraint is not deferrable");
+                found = 1;
+            }
+        }
+        if (!found) return db_fail(db, DB_NOT_FOUND, name->offset, "unknown deferrable constraint");
+    }
+    /* Pass 0 checks what becomes immediate; pass 1 sets the modes. */
+    for (pass = 0; pass < 2; pass++) {
+        if (pass == 0 && s->constraints_deferred) continue;
+        cursor = 0;
+        while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+            t = *(db_table_t **)value;
+            for (i = 0; i < ds_vec_size(&t->foreign_keys); i++) {
+                fk = fk_at(t, i);
+                if (!fk->deferrable) continue;
+                for (n = 0; n < ds_vec_size(&s->check_defs); n++)
+                    if (!strcmp(fk->name, ((db_check_def_t *)ds_vec_at(&s->check_defs, n))->name)) break;
+                if (ds_vec_size(&s->check_defs) && n == ds_vec_size(&s->check_defs)) continue;
+                if (pass == 0) {
+                    if (!db_foreign_key_deferred(db, fk)) continue;
+                    status = db_check_deferred(db, fk);
+                    if (status != DB_OK) return status;
+                } else {
+                    fk->mode_serial = db->transaction_serial;
+                    fk->mode_deferred = s->constraints_deferred;
+                }
+            }
+        }
+    }
+    return DB_OK;
 }
 
 db_status_t db_enforce_references(db_t *db, size_t mark)
@@ -782,7 +986,12 @@ db_status_t db_enforce_references(db_t *db, size_t mark)
         }
     }
     /* Phase two: what must hold once the statement and its actions are done. */
-    if (status == DB_OK) status = final_checks(db, &refs, mark, &cache);
+    if (status == DB_OK) {
+        check_scope_t scope;
+        scope.deferred = 0;
+        scope.only = NULL;
+        status = final_checks(db, &refs, mark, &cache, &scope);
+    }
     for (i = 0; i < ds_vec_size(&cache.rules); i++) db_finalize(*(db_stmt_t **)ds_vec_at(&cache.rules, i));
     ds_vec_destroy(&cache.tables);
     ds_vec_destroy(&cache.rules);

@@ -250,14 +250,56 @@ static void decimal_seconds(const db_temporal_t *v, db_value_t *out)
     }
 }
 
+/* Seconds since 1970-01-01 00:00:00, exact to the microsecond. */
+static db_status_t epoch_seconds(db_t *db, const db_value_t *in, size_t offset, db_value_t *out)
+{
+    db_value_t days, scale, seconds, product, micro;
+    long epoch_day;
+    db_status_t status;
+    encode_date(1970, 1, 1, &epoch_day);
+    db_value_clear(&days);
+    db_value_clear(&scale);
+    db_value_clear(&seconds);
+    days.type = scale.type = seconds.type = DB_INTEGER;
+    days.u.basic.integer = in->type == DB_TIME ? 0 : in->u.temporal.day - epoch_day;
+    scale.u.basic.integer = 86400;
+    seconds.u.basic.integer = in->u.temporal.second;
+    status = db_numeric_op(db, OP_MUL, &days, &scale, offset, &product);
+    if (status == DB_OK) status = db_numeric_op(db, OP_ADD, &product, &seconds, offset, &days);
+    if (status != DB_OK) return status;
+    {
+        db_temporal_t fraction;
+        fraction = in->u.temporal;
+        fraction.second = 0;
+        db_value_clear(&micro);
+        decimal_seconds(&fraction, &micro);
+    }
+    return db_numeric_op(db, OP_ADD, &days, &micro, offset, out);
+}
+
 static void extract_field(db_op_t op, const db_temporal_t *v, db_value_t *out)
 {
     long y, m, d, n, thursday;
     if (op == OP_SECOND) { decimal_seconds(v,out); return; }
+    if (op == OP_MILLISECOND) {
+        long ms;
+        size_t i;
+        /* Milliseconds within the minute, as PostgreSQL: SECOND * 1000. */
+        db_value_clear(out);
+        out->type = DB_DECIMAL;
+        out->u.num.scale = 3;
+        ms = (v->second % 60) * 1000000 + v->microsecond;
+        for (i = 0; ms; i++) {
+            out->u.num.pair[i] = (unsigned char)(ms % 100);
+            ms /= 100;
+        }
+        return;
+    }
     if (op == OP_HOUR) n = v->second / 3600;
     else if (op == OP_MINUTE) n = v->second / 60 % 60;
     else if (op == OP_MICROSECOND) n = v->microsecond + v->second%60*1000000;
     else if (op == OP_ISODOW) n = v->day % 7 + 1;
+    else if (op == OP_DOW) n = (v->day + 1) % 7;
     else if (op == OP_WEEK || op == OP_ISOYEAR) {
         thursday = v->day + 3 - v->day%7;
         decode_date(thursday,&y,&m,&d);
@@ -265,6 +307,9 @@ static void extract_field(db_op_t op, const db_temporal_t *v, db_value_t *out)
     } else {
         decode_date(v->day,&y,&m,&d);
         if (op == OP_YEAR) n = y;
+        else if (op == OP_DECADE) n = y / 10;
+        else if (op == OP_CENTURY) n = (y + 99) / 100;
+        else if (op == OP_MILLENNIUM) n = (y + 999) / 1000;
         else if (op == OP_MONTH) n = m;
         else if (op == OP_QUARTER) n = (m-1)/3+1;
         else if (op == OP_DOY) n = v->day - year_start(y) + 1;
@@ -463,6 +508,7 @@ db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
     } else if (ins->op == OP_MAKE_TIMESTAMP)
         return db_temporal_arithmetic(db,OP_ADD,args,args+1,ins->offset,out);
     else if (ins->op == OP_DATE_TRUNC) return truncate_value(db,ins->offset,args,out);
+    else if (ins->op == OP_EPOCH) return epoch_seconds(db,args,ins->offset,out);
     else extract_field(ins->op,&args->u.temporal,out);
     return DB_OK;
 }

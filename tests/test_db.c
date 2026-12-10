@@ -4780,6 +4780,334 @@ static void test_constraint_changes(void)
     printf("constraint change allocation failures checked: %lu\n", (unsigned long)failures);
 }
 
+static void test_indexes(void)
+{
+    const char *sql[] = {
+        "CREATE INDEX t_ab ON t (a, b)",
+        "CREATE UNIQUE INDEX t_u ON t (u)",
+        "INSERT INTO t VALUES (100, 1, 'x', 100), (101, 2, 'y', NULL)",
+        "UPDATE t SET a = a + 1 WHERE a = 3",
+        "DELETE FROM t WHERE a = 4",
+        "INSERT INTO t VALUES (5, 9, 'z', 5) ON CONFLICT (id) DO UPDATE SET a = 9",
+        "TRUNCATE t",
+        "DROP INDEX t_a",
+        "SELECT COUNT(*) FROM t WHERE a = 3",
+        "DELETE FROM p WHERE id = 2"
+    };
+    char dir[] = "/tmp/dsadb-indexes-XXXXXX", path[160];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t i, nth, before, failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, a INT, b TEXT, u INT)");
+    execute(db, "INSERT INTO t SELECT x, x % 5, CAST(x % 3 AS TEXT), x FROM generate_series(1, 60) AS s(x)");
+    execute(db, "CREATE INDEX t_a ON t (a)");
+    execute(db, "CREATE TABLE p(id INT PRIMARY KEY)");
+    execute(db, "INSERT INTO p VALUES (1), (2), (3)");
+    execute(db, "CREATE TABLE c(id INT PRIMARY KEY, pid INT REFERENCES p ON DELETE CASCADE)");
+    execute(db, "CREATE INDEX c_pid ON c (pid)");
+    execute(db, "INSERT INTO c SELECT x, x % 3 + 1 FROM generate_series(1, 30) AS s(x)");
+    failures = 0;
+    for (i = 0; i < sizeof(sql) / sizeof(*sql); i++) {
+        execute(db, "BEGIN");
+        s = prepare(db, sql[i]);
+        CHECK(db_execute(s) == DB_OK);
+        while (db_column_count(s) && db_next(s, &b) == DB_ROW) {}
+        db_finalize(s);
+        execute(db, "ROLLBACK");
+        for (nth = 1; nth < 300; nth++) {
+            before = fault.bytes;
+            execute(db, "BEGIN");
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, sql[i], &s);
+            if (status == DB_OK) status = db_execute(s);
+            if (status == DB_OK && db_column_count(s)) {
+                while ((status = db_next(s, &b)) == DB_ROW) {}
+                if (status == DB_DONE) status = DB_OK;
+            }
+            fault.fail_at = 0;
+            db_finalize(s);
+            CHECK(status == DB_NOMEM || status == DB_OK);
+            execute(db, "ROLLBACK");
+            CHECK(before == fault.bytes);
+            CHECK(db_integrity_check(db) == DB_OK);
+            if (status == DB_OK) break;
+            failures++;
+        }
+        CHECK(nth < 300);
+    }
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t WHERE a = 3", DB_INTEGER, 12);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.indexes", DB_INTEGER, 2);
+    /* Autocommit: a failed write leaves the index as it was. */
+    for (nth = 1; nth < 300; nth++) {
+        fault.calls = 0; fault.fail_at = nth;
+        s = NULL;
+        status = db_prepare(db, "INSERT INTO t SELECT x + 1000, 3, 'q', NULL FROM generate_series(1, 40) AS s(x)", &s);
+        if (status == DB_OK) status = db_execute(s);
+        fault.fail_at = 0;
+        db_finalize(s);
+        CHECK(status == DB_NOMEM || status == DB_OK);
+        CHECK(db_integrity_check(db) == DB_OK);
+        if (status == DB_OK) break;
+        scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t WHERE a = 3", DB_INTEGER, 12);
+        failures++;
+    }
+    CHECK(nth < 300);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t WHERE a = 3", DB_INTEGER, 52);
+    expect_error(db, "CREATE INDEX t_a ON t (b)", DB_CONSTRAINT);
+    expect_error(db, "CREATE INDEX t ON t (b)", DB_CONSTRAINT);
+    expect_error(db, "CREATE INDEX x ON t (missing)", DB_NOT_FOUND);
+    expect_error(db, "CREATE INDEX x ON t (a, a)", DB_CONSTRAINT);
+    expect_error(db, "DROP INDEX missing", DB_NOT_FOUND);
+    expect_error(db, "ALTER TABLE t DROP COLUMN a", DB_CONSTRAINT);
+    execute(db, "DROP INDEX IF EXISTS missing");
+    execute(db, "CREATE INDEX IF NOT EXISTS t_a ON t (b)");
+    execute(db, "CREATE UNIQUE INDEX t_u ON t (u)");
+    expect_error(db, "INSERT INTO t VALUES (999, 1, 'x', 1)", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE t DROP CONSTRAINT t_u", DB_NOT_FOUND);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.table_constraints WHERE table_name = 't'",
+           DB_INTEGER, 1);
+    /* A prepared query that reads an index must be prepared again once it is dropped. */
+    s = prepare(db, "SELECT COUNT(*) FROM t WHERE a = 1");
+    execute(db, "DROP INDEX t_a");
+    CHECK(db_execute(s) == DB_STATE);
+    db_finalize(s);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t WHERE a = 1", DB_INTEGER, 12);
+    execute(db, "VACUUM");
+    CHECK(db_integrity_check(db) == DB_OK);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+
+    /* Index definitions are logged (a table created in the same transaction
+     * carries its indexes in its own record) and rebuilt when loading. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "BEGIN");
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, a INT, b INT)");
+    execute(db, "CREATE INDEX t_a ON t (a)");
+    execute(db, "INSERT INTO t SELECT x, x % 4, x FROM generate_series(1, 100) AS s(x)");
+    execute(db, "CREATE INDEX t_b ON t (b)");
+    execute(db, "DROP INDEX t_b");
+    execute(db, "COMMIT");
+    execute(db, "CREATE UNIQUE INDEX t_ub ON t (b)");
+    execute(db, "BEGIN");
+    execute(db, "CREATE INDEX t_ab ON t (a, b)");
+    execute(db, "DELETE FROM t WHERE a = 0");
+    execute(db, "COMMIT");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    CHECK(db_integrity_check(db) == DB_OK);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.indexes", DB_INTEGER, 4);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t WHERE a = 1", DB_INTEGER, 25);
+    expect_error(db, "INSERT INTO t VALUES (500, 1, 7)", DB_CONSTRAINT);
+    execute(db, "DROP INDEX t_ab");
+    execute(db, "CHECKPOINT");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    CHECK(db_integrity_check(db) == DB_OK);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.indexes", DB_INTEGER, 2);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t WHERE a = 2", DB_INTEGER, 25);
+    close_db(db);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("index allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_sql_extras(void)
+{
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t nth, before, failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(a INT, b INT)");
+    execute(db, "INSERT INTO t VALUES (1, 2), (3, 4), (5, NULL)");
+    execute(db, "CREATE TABLE u(x INT, y INT)");
+    execute(db, "INSERT INTO u VALUES (1, 2), (5, 6), (NULL, 4)");
+    /* Row-valued IN subqueries under three-valued logic. */
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t WHERE (a, b) IN (SELECT x, y FROM u)", DB_INTEGER, 1);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t WHERE (a, b) NOT IN (SELECT x, y FROM u)", DB_INTEGER, 0);
+    scalar(db, "SELECT (3, 4) IN (SELECT x, y FROM u)", DB_NULL, 0);
+    scalar(db, "SELECT (3, 5) IN (SELECT x, y FROM u)", DB_BOOLEAN, 0);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t WHERE (a, a + 1) IN (SELECT x, y FROM u WHERE x = t.a)",
+           DB_INTEGER, 2);
+    expect_error(db, "SELECT (1, 2) IN (SELECT x FROM u)", DB_TYPE);
+    /* Column names for a table, view or WITH query in FROM. */
+    scalar(db, "SELECT SUM(c * d) FROM t AS x(c, d)", DB_INTEGER, 14);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t x(c) JOIN u AS v(p, q) ON x.c = v.p", DB_INTEGER, 2);
+    expect_error(db, "SELECT * FROM t AS x(c, d, e)", DB_LIMIT);
+    /* EXTRACT fields, CAST to VARCHAR(n) and CHAR(n). */
+    scalar(db, "SELECT EXTRACT(DOW FROM DATE '2026-12-13') * 1000 + EXTRACT(CENTURY FROM DATE '2001-01-01') * 10 + "
+               "EXTRACT(MILLENNIUM FROM DATE '2000-12-31')", DB_INTEGER, 212);
+    scalar(db, "SELECT EXTRACT(EPOCH FROM TIMESTAMP '1970-01-02 00:00:01.5') = 86401.5", DB_BOOLEAN, 1);
+    scalar(db, "SELECT CAST('abcdef' AS VARCHAR(3)) = 'abc' AND CAST('ab' AS CHAR(4)) || '|' = 'ab  |'",
+           DB_BOOLEAN, 1);
+    /* READ ONLY transactions refuse writes; SET TRANSACTION comes first. */
+    execute(db, "START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY");
+    expect_error(db, "INSERT INTO t VALUES (7, 8)", DB_STATE);
+    execute(db, "COMMIT");
+    execute(db, "BEGIN");
+    execute(db, "SET TRANSACTION READ ONLY");
+    expect_error(db, "DELETE FROM t", DB_STATE);
+    execute(db, "ROLLBACK");
+    execute(db, "BEGIN READ WRITE");
+    CHECK(execute(db, "INSERT INTO t VALUES (7, 8)") == 1);
+    expect_error(db, "SET TRANSACTION READ ONLY", DB_STATE);
+    execute(db, "ROLLBACK");
+    failures = 0;
+    for (nth = 1; nth < 200; nth++) {
+        before = fault.bytes;
+        fault.calls = 0; fault.fail_at = nth;
+        s = NULL;
+        status = db_prepare(db, "SELECT a, (a, b) IN (SELECT x, y FROM u WHERE y > r.a - 10) FROM t AS r(a, b)", &s);
+        if (status == DB_OK) status = db_execute(s);
+        if (status == DB_OK) {
+            while ((status = db_next(s, &b)) == DB_ROW) {}
+            if (status == DB_DONE) status = DB_OK;
+        }
+        fault.fail_at = 0;
+        db_finalize(s);
+        CHECK(status == DB_NOMEM || status == DB_OK);
+        CHECK(before == fault.bytes);
+        if (status == DB_OK && fault.calls < nth) break;
+        failures++;
+    }
+    CHECK(nth < 200);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("row membership allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_deferred_constraints(void)
+{
+    char dir[] = "/tmp/dsadb-deferred-XXXXXX", path[160];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    db_status_t status;
+    size_t nth, before, failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE a(id INT PRIMARY KEY, b_id INT)");
+    execute(db, "CREATE TABLE b(id INT PRIMARY KEY, a_id INT REFERENCES a DEFERRABLE INITIALLY DEFERRED)");
+    execute(db, "ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (b_id) REFERENCES b DEFERRABLE");
+    /* A cycle needs one deferred side. */
+    execute(db, "BEGIN");
+    execute(db, "INSERT INTO b VALUES (1, 1)");
+    execute(db, "INSERT INTO a VALUES (1, 1)");
+    execute(db, "COMMIT");
+    /* A violation at COMMIT rolls the transaction back. */
+    execute(db, "BEGIN");
+    execute(db, "INSERT INTO b VALUES (2, 2)");
+    expect_error(db, "COMMIT", DB_CONSTRAINT);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM b", DB_INTEGER, 1);
+    expect_error(db, "ROLLBACK", DB_STATE);
+    /* Outside a transaction deferral does not apply. */
+    expect_error(db, "INSERT INTO b VALUES (3, 3)", DB_CONSTRAINT);
+    /* SET CONSTRAINTS ... IMMEDIATE checks what is pending, then switches. */
+    execute(db, "BEGIN");
+    execute(db, "INSERT INTO b VALUES (4, 4)");
+    expect_error(db, "SET CONSTRAINTS ALL IMMEDIATE", DB_CONSTRAINT);
+    execute(db, "INSERT INTO a VALUES (4, 4)");
+    execute(db, "SET CONSTRAINTS b_a_id_fkey IMMEDIATE");
+    expect_error(db, "INSERT INTO b VALUES (5, 5)", DB_CONSTRAINT);
+    execute(db, "SET CONSTRAINTS a_b DEFERRED");
+    execute(db, "INSERT INTO a VALUES (6, 6)");
+    execute(db, "SET CONSTRAINTS ALL DEFERRED");
+    execute(db, "INSERT INTO b VALUES (6, 6)");
+    execute(db, "COMMIT");
+    expect_error(db, "BEGIN; SET CONSTRAINTS pk_a DEFERRED", DB_SYNTAX);
+    execute(db, "BEGIN");
+    expect_error(db, "SET CONSTRAINTS pk_a DEFERRED", DB_NOT_FOUND);
+    execute(db, "ROLLBACK");
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM a", DB_INTEGER, 3);
+    /* A failed allocation during the COMMIT check rolls back too. */
+    failures = 0;
+    for (nth = 1; nth < 200; nth++) {
+        before = fault.bytes;
+        execute(db, "BEGIN");
+        execute(db, "INSERT INTO b VALUES (7, 7)");
+        execute(db, "INSERT INTO a VALUES (7, 7)");
+        execute(db, "DELETE FROM a WHERE id = 1");
+        execute(db, "INSERT INTO a VALUES (1, 1)");
+        fault.calls = 0; fault.fail_at = nth;
+        s = NULL;
+        status = db_prepare(db, "COMMIT", &s);
+        if (status == DB_OK) {
+            status = db_execute(s);
+            /* A COMMIT that ran and failed has rolled the transaction back. */
+            CHECK(status == DB_OK || !db_in_transaction(db));
+        }
+        fault.fail_at = 0;
+        db_finalize(s);
+        CHECK(status == DB_NOMEM || status == DB_OK);
+        if (status == DB_OK) break;
+        if (db_in_transaction(db)) execute(db, "ROLLBACK");
+        CHECK(before == fault.bytes);
+        scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM a", DB_INTEGER, 3);
+        failures++;
+    }
+    CHECK(nth < 200);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM a", DB_INTEGER, 4);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+
+    /* Deferral is stored with the constraint. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE a(id INT PRIMARY KEY, b_id INT)");
+    execute(db, "CREATE TABLE b(id INT PRIMARY KEY, a_id INT REFERENCES a DEFERRABLE INITIALLY DEFERRED)");
+    execute(db, "ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (b_id) REFERENCES b DEFERRABLE INITIALLY IMMEDIATE");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.table_constraints "
+               "WHERE is_deferrable = 'YES' AND initially_deferred = 'YES'", DB_INTEGER, 1);
+    execute(db, "BEGIN");
+    execute(db, "INSERT INTO b VALUES (1, 1)");
+    expect_error(db, "INSERT INTO a VALUES (1, 2)", DB_CONSTRAINT);
+    execute(db, "INSERT INTO a VALUES (1, 1)");
+    execute(db, "COMMIT");
+    execute(db, "CHECKPOINT");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.table_constraints WHERE is_deferrable = 'YES'",
+           DB_INTEGER, 2);
+    CHECK(db_integrity_check(db) == DB_OK);
+    close_db(db);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("deferred constraint allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
 static void test_sequences(void)
 {
     const char *sql[] = {
@@ -5369,6 +5697,9 @@ int main(void)
     test_generated_columns();
     test_foreign_keys();
     test_constraint_changes();
+    test_indexes();
+    test_sql_extras();
+    test_deferred_constraints();
     test_sequences();
     test_lateral();
     test_ordered_aggregates();

@@ -35,10 +35,16 @@ def maybe(rng, high=8, null=0.2):
     return "NULL" if rng.random() < null else str(rng.randint(1, high))
 
 
+def deferral(rng):
+    return " DEFERRABLE INITIALLY DEFERRED" if rng.random() < 0.3 else ""
+
+
 def schema(rng):
     a = [rng.choice(ACTIONS) for _ in range(8)]
     b = [rng.choice(["NO ACTION", "RESTRICT", "CASCADE", "SET NULL"]) for _ in range(2)]
     d = [maybe(rng, 4, 0.5) for _ in range(3)]
+    a = [x + (deferral(rng) if i % 2 else "") for i, x in enumerate(a)]
+    b = [x + (deferral(rng) if i % 2 else "") for i, x in enumerate(b)]
     return [
         "CREATE TABLE p(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER)",
         "CREATE TABLE c(id INTEGER PRIMARY KEY, "
@@ -144,15 +150,23 @@ def main(path):
     rng = random.Random(20261211)
     engine = Engine(path)
     accepted = rejected = 0
+    deferred_failures = [0]
     for round_ in range(160):
         oracle = sqlite3.connect(":memory:", isolation_level=None)
         oracle.execute("PRAGMA foreign_keys = ON")
         for name in DROP_ORDER:
             assert engine.run("DROP TABLE IF EXISTS %s" % name) == [], name
-        for sql in schema(rng) + seed(rng):
+        indexes = [sql for sql in ["CREATE INDEX c_pid ON c (pid)", "CREATE INDEX c_pu ON c (pu)",
+                                   "CREATE INDEX g_cid ON g (cid)", "CREATE INDEX s_up ON s (up)",
+                                   "CREATE INDEX r_ba ON r (b, a)"]
+                   if rng.random() < 0.5]
+        for sql in schema(rng) + indexes + seed(rng):
             assert engine.run(sql) == [], (sql, engine.run(sql))
-            oracle.execute(sql)
-        transaction = rng.random() < 0.3
+            try:
+                oracle.execute(sql)
+            except sqlite3.IntegrityError:
+                assert False, sql
+        transaction = rng.random() < 0.5
         if transaction:
             assert engine.run("BEGIN") == []
             oracle.execute("BEGIN")
@@ -175,16 +189,27 @@ def main(path):
             mine, theirs = snapshot_engine(engine), snapshot_oracle(oracle)
             assert mine == theirs, (round_, sql, mine, theirs)
         if transaction:
-            end = rng.choice(["COMMIT", "ROLLBACK"])
-            assert engine.run(end) == []
-            oracle.execute(end)
+            end = rng.choice(["COMMIT", "COMMIT", "ROLLBACK"])
+            result = engine.run(end)
+            try:
+                oracle.execute(end)
+                committed = True
+            except sqlite3.IntegrityError:
+                # SQLite keeps the transaction open; this engine rolls back.
+                oracle.execute("ROLLBACK")
+                committed = False
+                deferred_failures[0] += 1
+            assert (result == []) == committed, (round_, end, result)
+            if not committed:
+                assert result[1] == -8, result
             mine, theirs = snapshot_engine(engine), snapshot_oracle(oracle)
             assert mine == theirs, (round_, end, mine, theirs)
-            if end == "ROLLBACK":
+            if end == "ROLLBACK" or not committed:
                 assert theirs == before
         assert engine.run("SELECT COUNT(*) FROM information_schema.referential_constraints") == [(5,)]
         oracle.close()
-    print("FOREIGN KEY checks passed: %d accepted, %d rejected" % (accepted, rejected))
+    print("FOREIGN KEY checks passed: %d accepted, %d rejected, %d commits refused by deferred constraints"
+          % (accepted, rejected, deferred_failures[0]))
 
 
 if __name__ == "__main__":

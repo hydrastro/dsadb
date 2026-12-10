@@ -1,4 +1,4 @@
-# DSA DB 0.60.0
+# DSA DB 0.63.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -13,6 +13,92 @@ for parallel reads. For remote hosts, see the [network benchmark guide](bench/ne
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Deferred constraints
+
+```sql
+CREATE TABLE employee(id INTEGER PRIMARY KEY, team_id INTEGER);
+CREATE TABLE team(id INTEGER PRIMARY KEY,
+  lead_id INTEGER REFERENCES employee DEFERRABLE INITIALLY DEFERRED);
+ALTER TABLE employee ADD FOREIGN KEY (team_id) REFERENCES team DEFERRABLE;
+BEGIN;
+INSERT INTO team VALUES (1, 10);        -- employee 10 does not exist yet
+INSERT INTO employee VALUES (10, 1);
+COMMIT;                                 -- checked here
+BEGIN;
+SET CONSTRAINTS ALL DEFERRED;           -- or a list of names; IMMEDIATE checks at once
+...
+```
+
+A foreign key declared `DEFERRABLE` (SQL:2023 F271) can wait for COMMIT:
+`INITIALLY DEFERRED` ones always do inside an explicit transaction, and
+`SET CONSTRAINTS {ALL | name, ...} {DEFERRED | IMMEDIATE}` switches them
+for the rest of the transaction. While deferred, the checks that a child
+row has its parent and that no NO ACTION parent key still in use has gone
+run at COMMIT over every change of the transaction; a violation refuses
+the COMMIT and rolls the transaction back. Making a constraint IMMEDIATE
+first checks what is pending. Referential actions (CASCADE, SET NULL, SET
+DEFAULT) and RESTRICT never wait, and in autocommit every check runs at the
+statement's end. `table_constraints` shows `is_deferrable` and
+`initially_deferred`.
+
+### Row membership, column aliases and transaction modes
+
+```sql
+SELECT * FROM orders WHERE (customer_id, sku) IN (SELECT customer_id, sku FROM returns);
+SELECT * FROM orders WHERE (customer_id, sku) NOT IN (SELECT customer_id, sku FROM returns);
+SELECT c, d FROM pairs AS p(c, d) JOIN totals t(c2, n) ON p.c = t.c2;
+SELECT EXTRACT(DOW FROM d), EXTRACT(EPOCH FROM ts), EXTRACT(MILLISECONDS FROM ts),
+       EXTRACT(CENTURY FROM d), CAST(code AS VARCHAR(3)), CAST(flag AS CHAR(5));
+START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY;
+SET TRANSACTION READ WRITE;
+```
+
+A row-valued `IN` (or `NOT IN`) subquery compares whole rows under
+three-valued logic: TRUE for an equal row, UNKNOWN when no row is equal but
+one could be (a NULL on either side, every other column equal), else FALSE.
+The subquery's rows are hashed once per evaluation, so the common case
+without NULLs costs one lookup. A table, view or WITH query in FROM takes a
+list of column names after its alias, as derived tables do. EXTRACT adds
+DOW (Sunday 0), DECADE, CENTURY, MILLENNIUM, MILLISECONDS (exact, with the
+microseconds) and EPOCH (exact DECIMAL seconds since 1970-01-01). CAST to
+`VARCHAR(n)` keeps the first n characters and `CHAR(n)` also pads, as SQL
+specifies for casts; CAST to VARCHAR without a length is unbounded.
+`START TRANSACTION`/`BEGIN` and `SET TRANSACTION` accept isolation levels
+(every level runs serializable, one writer at a time), `READ ONLY` (writes
+and DDL are refused until COMMIT or ROLLBACK), `READ WRITE` and `[NOT]
+DEFERRABLE`; SET TRANSACTION must come before the transaction's first
+change.
+
+### Indexes
+
+```sql
+CREATE INDEX orders_customer ON orders (customer_id);
+CREATE INDEX ON line (sku, warehouse);                 -- named line_sku_warehouse_idx
+CREATE UNIQUE INDEX IF NOT EXISTS customer_email ON customer (email);
+EXPLAIN SELECT * FROM orders WHERE customer_id = ?;    -- SEARCH USING INDEX orders_customer
+DROP INDEX IF EXISTS orders_customer;
+SELECT * FROM information_schema.indexes;
+```
+
+A secondary index maps the hash of its key columns to a chain of the rows
+holding that key, kept current by every INSERT, UPDATE, DELETE, upsert,
+MERGE, TRUNCATE, VACUUM and ROLLBACK, and rebuilt from the rows when a
+database loads. When WHERE has equalities between every column of an index
+and constants, parameters or outer references (correlated subqueries), the
+scan reads only that chain; the whole WHERE still runs on each candidate.
+UNIQUE constraints and unique indexes serve the same lookups through their
+maps. Without a primary-key path the planner prefers a UNIQUE key, then the
+widest covered index. Foreign key actions and checks find referencing rows
+through an index on the referencing columns instead of scanning the child
+table. Indexes answer equality only: ranges and ORDER BY still scan and
+sort (`USING BTREE`, `ASC` and `DESC` are accepted and ignored). A unique
+index enforces uniqueness like a UNIQUE constraint but is not one: it is
+dropped with DROP INDEX and does not appear in `table_constraints`.
+Indexed columns cannot be dropped. Index names are unique in the database.
+Prepared statements that read through an index are prepared again after
+DROP INDEX; existing ones keep working after CREATE INDEX and use it once
+prepared again.
 
 ### Changing constraints
 
@@ -1406,10 +1492,10 @@ validated target. No C11 atomics, compiler TLS, variable-length arrays, or
 
 | Area | Implemented subset |
 | --- | --- |
-| Schema | `CREATE SEQUENCE`/`ALTER SEQUENCE`/`DROP SEQUENCE`, identity columns, `FOREIGN KEY`/`REFERENCES` with referential actions, `ALTER TABLE ... ADD/DROP CONSTRAINT`, `CREATE TABLE`, `CREATE TABLE AS` from SELECT, TABLE or VALUES with optional `WITH [NO] DATA`, up to 64 columns, `INTEGER`/`INT`, `SMALLINT`, `BIGINT`, `DECIMAL`/`NUMERIC`, `TEXT`, `VARCHAR`, `CHAR`, `BOOLEAN`, `NOT NULL`, one integer `PRIMARY KEY` declared inline or as a table constraint, `IF NOT EXISTS` |
+| Schema | `CREATE SEQUENCE`/`ALTER SEQUENCE`/`DROP SEQUENCE`, identity columns, `FOREIGN KEY`/`REFERENCES` with referential actions, `ALTER TABLE ... ADD/DROP CONSTRAINT`, `CREATE [UNIQUE] INDEX`/`DROP INDEX`, `CREATE TABLE`, `CREATE TABLE AS` from SELECT, TABLE or VALUES with optional `WITH [NO] DATA`, up to 64 columns, `INTEGER`/`INT`, `SMALLINT`, `BIGINT`, `DECIMAL`/`NUMERIC`, `TEXT`, `VARCHAR`, `CHAR`, `BOOLEAN`, `NOT NULL`, one integer `PRIMARY KEY` declared inline or as a table constraint, `IF NOT EXISTS` |
 | Writes | `INSERT INTO table [(col, ...)] VALUES (...)`, multiple rows, `INSERT … SELECT`, `DEFAULT VALUES`, `ON CONFLICT` with `DO NOTHING` or `DO UPDATE SET … [WHERE …]`, anonymous `?` bindings |
 | Mutations | `UPDATE table SET col=expr [, ...] [WHERE predicate]`, `DELETE FROM table [WHERE predicate]`, `MERGE INTO … USING … ON … WHEN [NOT] MATCHED …`, `RETURNING` |
-| Transactions | `START TRANSACTION`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` |
+| Transactions | `START TRANSACTION`, `BEGIN`, `SET TRANSACTION` (isolation level, `READ ONLY`/`READ WRITE`), `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` |
 | Live storage | Durable autocommit, explicit grouped commit, DSA WAL recovery, automatic and explicit `CHECKPOINT` |
 | Reads | WITH and WITH RECURSIVE, derived tables in FROM and JOIN, expression projections, `*`, `alias.*`, qualified names, table and column aliases, `WHERE`, `SELECT DISTINCT`, literal or bound `LIMIT`/`OFFSET`, `LIMIT ALL`, `OFFSET … ROWS FETCH FIRST/NEXT … ROWS ONLY/WITH TIES` |
 | Joins | Chained `[INNER] JOIN ... ON`, left, right and full outer joins with `ON`, `CROSS JOIN`, comma-separated FROM lists, `LATERAL` derived tables, and self-joins |

@@ -30,6 +30,8 @@ CATALOG = [
     "SELECT constraint_name, unique_constraint_name, match_option, update_rule, delete_rule "
     "FROM information_schema.referential_constraints ORDER BY constraint_name",
     "SELECT constraint_name, check_clause FROM information_schema.check_constraints ORDER BY constraint_name",
+    "SELECT table_name, index_name, is_unique, column_name, ordinal_position FROM information_schema.indexes "
+    "ORDER BY index_name, ordinal_position",
 ]
 ACTIONS = ["NO ACTION", "CASCADE", "SET NULL", "RESTRICT"]
 
@@ -162,6 +164,15 @@ def statement(rng, engine, counter):
         if present:
             return "ALTER TABLE %s DROP CONSTRAINT %s" % (t, rng.choice(present))
         return "ALTER TABLE %s DROP CONSTRAINT IF EXISTS nothing" % t
+    if roll < 0.88:
+        indexes = [r[0] for r in engine.run(
+            "SELECT DISTINCT index_name FROM information_schema.indexes WHERE table_name = '%s'" % t)]
+        if indexes and rng.random() < 0.4:
+            return "DROP INDEX %s" % rng.choice(indexes)
+        picked = rng.sample(cols, min(len(cols), rng.randint(1, 2))) if cols else ["id"]
+        counter[0] += 1
+        return "CREATE %sINDEX i%d ON %s (%s)" % ("UNIQUE " if rng.random() < 0.2 else "", counter[0], t,
+                                               ", ".join(picked))
     if roll < 0.90:
         counter[0] += 1
         return "ALTER TABLE %s RENAME TO t%d" % (t, counter[0])
@@ -174,10 +185,14 @@ def statement(rng, engine, counter):
 
 
 def probe(engine):
-    """Every foreign key still refuses a key its parent lacks."""
+    """Every foreign key still refuses a key its parent lacks (a row that
+    references its own table may satisfy itself, so those are skipped)."""
     for name, table, column in engine.run(
             "SELECT k.constraint_name, k.table_name, k.column_name FROM information_schema.key_column_usage k "
-            "JOIN information_schema.referential_constraints r USING (constraint_name)"):
+            "JOIN information_schema.referential_constraints r USING (constraint_name) "
+            "WHERE NOT EXISTS (SELECT 1 FROM information_schema.key_column_usage p "
+            "WHERE p.constraint_name = r.unique_constraint_name AND p.table_name = k.table_name) "
+            "AND r.unique_constraint_name <> 'pk_' || k.table_name"):
         engine.run("BEGIN")
         result = engine.run('INSERT INTO "%s" (id, "%s") VALUES (100, 999)' % (table, column))
         engine.run("ROLLBACK")

@@ -99,6 +99,14 @@ db_status_t db_truncate_table(db_t *db, db_change_t *change)
         db_free(db, old);
         goto failed;
     }
+    old->unique_count = ds_vec_size(&t->uniques);
+    old->index_count = ds_vec_size(&t->indexes);
+    if (db_index_swap_empty(db, t, &old->index_chains) != DB_OK) {
+        db_unique_restore(db, t, old->unique_maps, old->unique_count, 0);
+        ds_rh_map_destroy(&index);
+        db_free(db, old);
+        goto failed;
+    }
     old->rows = t->rows;
     old->index = t->index;
     old->last_id = t->last_id;
@@ -135,9 +143,11 @@ void db_finish_truncate(db_t *db, db_change_t *change, int commit)
         }
         ds_vec_destroy(&old->rows);
         ds_rh_map_destroy(&old->index);
-        db_unique_restore(db, t, old->unique_maps, 1);
+        db_unique_restore(db, t, old->unique_maps, old->unique_count, 1);
+        db_index_restore(db, t, old->index_chains, old->index_count, 1);
     } else {
-        db_unique_restore(db, t, old->unique_maps, 0);
+        db_unique_restore(db, t, old->unique_maps, old->unique_count, 0);
+        db_index_restore(db, t, old->index_chains, old->index_count, 0);
         /* Later inserts have been undone before this journal entry. */
         ds_vec_destroy(&t->rows);
         ds_rh_map_destroy(&t->index);
@@ -240,6 +250,8 @@ db_status_t db_integrity_check(db_t *db)
         if (status == DB_OK)
             status = table->disk ? db_disk_check(db, table) : check_resident_rows(db, table);
         if (status == DB_OK) status = db_check_references(db, table);
+        if (status == DB_OK && !table->disk) status = db_index_check(db, table);
+        if (status == DB_OK && !table->disk) status = db_unique_verify(db, table);
     }
     return status;
 }
@@ -430,6 +442,7 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
         if (width == 1) status = db_fail(db, DB_CONSTRAINT, 0, "a table needs at least one column");
         else if (col->primary) status = db_fail(db, DB_CONSTRAINT, 0, "cannot drop the primary key column");
         else if (db_unique_uses(t, i)) status = db_fail(db, DB_CONSTRAINT, 0, "column is used by a UNIQUE constraint");
+        else if (db_index_uses(t, i)) status = db_fail(db, DB_CONSTRAINT, 0, "column is used by an index");
         else if (t->identity && t->identity_column == i)
             status = db_fail(db, DB_CONSTRAINT, 0, "cannot drop an identity column");
         else if (db_is_generated(t, i))
@@ -441,6 +454,7 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
             c->column = *col;
             status = rebuild(db, t, c, 0, NULL);
             if (status == DB_OK) db_unique_shift(t, c->index, -1);
+            if (status == DB_OK) db_index_shift(t, c->index, -1);
             if (status == DB_OK) db_foreign_key_shift(db, t, c->index, -1);
             if (status == DB_OK && t->identity && t->identity_column > c->index) t->identity_column--;
             for (g = 0; status == DB_OK && g < ds_vec_size(&t->generated); g++)
@@ -506,6 +520,7 @@ void db_undo_columns(db_t *db, db_change_t *change)
         t->columns = c->columns; t->rows = c->rows; t->primary = c->primary;
         c->columns = columns; c->rows = rows;
         if (change->kind == ST_DROP_COLUMN) db_unique_shift(t, c->index, 1);
+        if (change->kind == ST_DROP_COLUMN) db_index_shift(t, c->index, 1);
         if (change->kind == ST_DROP_COLUMN) db_foreign_key_shift(db, t, c->index, 1);
         if (change->kind == ST_DROP_COLUMN && t->identity && t->identity_column >= c->index) t->identity_column++;
         if (change->kind == ST_DROP_COLUMN) {

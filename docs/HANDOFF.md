@@ -1,3 +1,44 @@
+# Continuing from 0.62.0
+
+Deferrable foreign keys carry `deferrable`, `initially_deferred` and the
+per-transaction `mode_serial`/`mode_deferred` set by SET CONSTRAINTS
+(`db->transaction_serial` counts BEGINs). `db_foreign_key_deferred` decides;
+`final_checks` takes a `check_scope_t` (immediate ones at a statement's end,
+deferred ones, or one of them). COMMIT (`db_control`) calls
+`db_check_deferred` over the journal from 0 and rolls back on failure.
+
+# Continuing from 0.61.0
+
+Row-valued IN subqueries set `d->row_width` (parser field
+`pending_row_width` passes it to `subquery`); the subquery node's operands
+are the row's columns, then outer references. `prepare_subquery` builds a
+transient `db_index_t` over the materialized rows (freed by
+`clear_source`) and counts rows with a NULL in `d->nulls`;
+`row_membership` (db.c) evaluates. `renamed_relation` (sql.c) parses
+`SELECT * FROM "name"` with a sub-parser for FROM column alias lists.
+`db->read_only` marks a READ ONLY transaction; ST_SET_TRANSACTION is a
+control statement.
+
+# Continuing from 0.60.0
+
+Secondary indexes are `db_index_t` in `table->indexes` (src/index.c): a
+Swiss map from the key's `db_tuple_hash` to the newest slot, and `next`/
+`prev` arrays indexed by slot. The UNIQUE map functions (`db_unique_reserve`,
+`_publish`, `_insert`, `_remove`, `_repoint`, `_swap_empty`, `_restore`) call
+the index ones, so callers guard on `uniques || indexes`. `db_unique_remove`
+and `_repoint` take slot positions now. CREATE/DROP INDEX are
+ST_CREATE_INDEX/ST_DROP_INDEX statements whose journal entries are
+ST_ADD_CONSTRAINT/ST_DROP_CONSTRAINT with `constraint` DB_CONSTRAINT_INDEX
+(or UNIQUE with `u->index` set). `plan_index` (plan.c) picks
+`s->unique_probe` or `s->index_probe` and `s->index_keys`; `probe_index`
+(db.c) fills `s->index_slots` and sets `range_active` with `probe_exact`
+off. `child_candidates` (reference.c) uses them for foreign keys. Log
+records for plain indexes on tables created in the same transaction are
+skipped (`folded` in snapshot.c).
+
+Not yet done: ordered (B-tree) indexes for ranges and ORDER BY, index
+nested-loop joins, IN lists through secondary indexes.
+
 # Continuing from 0.59.0
 
 ALTER TABLE ... ADD/DROP CONSTRAINT are ST_ADD_CONSTRAINT and

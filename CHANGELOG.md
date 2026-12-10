@@ -1,3 +1,63 @@
+# 0.63.0 — deferred constraints
+
+- Add `[NOT] DEFERRABLE [INITIALLY DEFERRED | INITIALLY IMMEDIATE]` for
+  foreign keys (CREATE TABLE and ALTER TABLE ADD) and `SET CONSTRAINTS
+  {ALL | name, ...} {DEFERRED | IMMEDIATE}` (SQL:2023 F271). Deferred
+  checks run at COMMIT over the whole transaction journal; a violation
+  rolls back. SET CONSTRAINTS ... IMMEDIATE checks pending changes first.
+- Store deferral in bit 7 of a foreign key's action byte, followed by an
+  INITIALLY DEFERRED byte, in table records and WAL tag 13.
+- Add `is_deferrable` and `initially_deferred` to
+  `information_schema.table_constraints`.
+- Compare deferred constraints with SQLite: 24 COMMITs refused alike.
+
+# 0.62.0 — row membership, aliases and transaction modes
+
+- Add row-valued IN and NOT IN subqueries, `(a, b) IN (SELECT x, y ...)`
+  (SQL:2023 T051/F641), plain or correlated, under three-valued logic; the
+  subquery's rows are hashed through a transient index.
+- Accept a column name list after a table, view, WITH query or
+  information_schema view alias in FROM (`FROM t AS x(c, d)`), read as the
+  derived table `SELECT * FROM t`.
+- Add EXTRACT fields DOW, DECADE, CENTURY, MILLENNIUM, MILLISECOND(S) and
+  EPOCH (exact DECIMAL seconds).
+- Add CAST to VARCHAR, VARCHAR(n), CHAR(n) and CHARACTER [VARYING] (n):
+  the first n characters are kept, CHAR pads; CREATE TABLE AS keeps the
+  declared length.
+- Add transaction modes: `START TRANSACTION`/`BEGIN` and `SET TRANSACTION`
+  with `ISOLATION LEVEL` (all serializable), `READ ONLY`, `READ WRITE` and
+  `[NOT] DEFERRABLE`. A READ ONLY transaction refuses writes and DDL.
+- Compare 1,200 row membership queries with SQLite, and EXTRACT and
+  character casts with Python; check 103 allocation failures.
+
+# 0.61.0 — indexes
+
+- Add `CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON table (columns)` and
+  `DROP INDEX [IF EXISTS] name` (src/index.c). A secondary index maps the
+  hash of its key cells to a doubly linked chain of row slots, maintained
+  through the same paths as the UNIQUE maps; a unique index is a UNIQUE
+  map flagged as an index.
+- Plan equality lookups through UNIQUE maps and secondary indexes when
+  WHERE equalities with constants, parameters or outer references cover
+  their columns (EXPLAIN: `SEARCH USING INDEX name` / `UNIQUE KEY name`).
+- A prepared text lookup over 100,000 rows takes about 1 microsecond
+  through an index instead of about 5 milliseconds for the scan.
+- Find referencing rows for foreign key actions and checks through an
+  index or UNIQUE map on the referencing columns: 300 cascaded parent
+  deletes over a 200,000-row child take 0.16 s instead of 2.0 s.
+- Store index definitions in the constraint section (bit 27; bit 1 of a
+  UNIQUE entry's flags marks a unique index) and log them with tags 13/14
+  (kind 3). A plain index on a table created in the same transaction is
+  carried by the table's CREATE record instead.
+- Add `information_schema.indexes`. `db_integrity_check` now verifies every
+  index chain and UNIQUE map against the stored rows.
+- Fix COMMIT after TRUNCATE followed, in the same transaction, by a change
+  in the number of UNIQUE constraints (or indexes): the saved maps were
+  freed by the current count, reading past the saved array.
+- Compare 3,400 writes and 15,800 queries with SQLite, 8,400 of them
+  through indexes, with the integrity check after every statement; check
+  282 allocation failures, autocommit undo, logging and reloading.
+
 # 0.60.0 — changing constraints
 
 - Add `ALTER TABLE ... ADD [CONSTRAINT name] CHECK (...) | UNIQUE [NULLS

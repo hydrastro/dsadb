@@ -50,7 +50,7 @@ void db_undo_to(db_t *db, size_t count)
                     db_primary_key(&slot.row[t->primary],&key);
                     ds_rh_map_remove(&t->index, &key, NULL);
                 }
-                if (slot.row) db_unique_remove(t, slot.row);
+                if (slot.row) db_unique_remove(t, slot.row, ds_vec_size(&t->rows));
                 db_row_destroy(db, slot.row, ds_vec_size(&t->columns));
             }
         }
@@ -71,6 +71,7 @@ db_status_t db_finish_transaction(db_t *db)
     ds_vec_clear(&db->journal);
     ds_vec_clear(&db->savepoints);
     db->transaction = 0;
+    db->read_only = 0;
     return DB_OK;
 }
 
@@ -86,14 +87,37 @@ db_status_t db_control(db_stmt_t *stmt)
     if (stmt->kind == ST_BEGIN) {
         if (db->transaction) return db_fail(db, DB_STATE, 0, "transaction already active");
         db->transaction = 1;
+        db->transaction_serial++;
+        db->read_only = stmt->access_mode == 1;
+        return DB_OK;
+    }
+    if (stmt->kind == ST_SET_CONSTRAINTS) return db_set_constraints(stmt);
+    if (stmt->kind == ST_SET_TRANSACTION) {
+        if (!db->transaction) return db_fail(db, DB_STATE, 0, "SET TRANSACTION needs an open transaction");
+        if (ds_vec_size(&db->journal))
+            return db_fail(db, DB_STATE, 0, "SET TRANSACTION must come before the transaction's first change");
+        if (stmt->access_mode) db->read_only = stmt->access_mode == 1;
         return DB_OK;
     }
     if (!db->transaction) return db_fail(db, DB_STATE, 0, "no active transaction");
-    if (stmt->kind == ST_COMMIT) return db_finish_transaction(db);
+    if (stmt->kind == ST_COMMIT) {
+        /* Deferred constraints decide the commit; a violation rolls back. */
+        db_status_t status;
+        status = db_check_deferred(db, NULL);
+        if (status != DB_OK) {
+            db_undo_to(db, 0);
+            ds_vec_clear(&db->savepoints);
+            db->transaction = 0;
+            db->read_only = 0;
+            return status;
+        }
+        return db_finish_transaction(db);
+    }
     if (stmt->kind == ST_ROLLBACK) {
         db_undo_to(db, 0);
         ds_vec_clear(&db->savepoints);
         db->transaction = 0;
+        db->read_only = 0;
         return DB_OK;
     }
     if (stmt->kind == ST_SAVEPOINT) {

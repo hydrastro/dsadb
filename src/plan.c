@@ -94,7 +94,9 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
         if ((x->op == OP_CAST || x->op == OP_TRY_CAST) && (x->value.type != y->value.type ||
             x->value.u.cast.precision != y->value.u.cast.precision ||
             x->value.u.cast.scale != y->value.u.cast.scale ||
-            x->value.u.cast.smallint != y->value.u.cast.smallint)) return 0;
+            x->value.u.cast.smallint != y->value.u.cast.smallint ||
+            x->value.u.cast.fixed_char != y->value.u.cast.fixed_char ||
+            x->value.u.cast.char_limit != y->value.u.cast.char_limit)) return 0;
         if (x->op == OP_LITERAL && (x->value.type != y->value.type ||
             (x->value.type == DB_DECIMAL && x->value.u.num.scale != y->value.u.num.scale) ||
             db_compare_values(&x->value, &y->value) != 0)) return 0;
@@ -1539,6 +1541,15 @@ static db_status_t describe_plan(db_stmt_t *s)
         else
             access = s->probe_row_id ? "ADAPTIVE ROW ID SUBQUERY" : "ADAPTIVE PRIMARY KEY SUBQUERY";
     }
+    if (s->unique_probe || s->index_probe) {
+        const char *name;
+        char *text;
+        name = s->unique_probe ? s->unique_probe->name : s->index_probe->name;
+        text = (char *)db_arena_alloc(s, strlen(name) + 32);
+        if (!text) return db_alloc_error(s->db);
+        sprintf(text, "SEARCH USING %s %s", s->unique_probe ? "UNIQUE KEY" : "INDEX", name);
+        access = text;
+    }
     group = "";
     if (s->grouped) {
         if (!ds_vec_size(&s->groups)) group = s->count_blocks ? " | PAGE RANGE COUNT" : " | AGGREGATE";
@@ -1810,7 +1821,7 @@ static void plan_query_probes(db_stmt_t *s, db_expr_t *expr)
         query = expr;
         column = expr->left;
         d = query->value.u.query;
-        if (d->kind != SOURCE_ANY || d->comparison != OP_EQ || d->correlated) return;
+        if (d->kind != SOURCE_ANY || d->comparison != OP_EQ || d->correlated || d->row_width) return;
     } else if (expr->op == OP_EQ || expr->op == OP_NOT_DISTINCT) {
         query = expr->right;
         column = expr->left;
@@ -1824,6 +1835,65 @@ static void plan_query_probes(db_stmt_t *s, db_expr_t *expr)
     s->probe_query = query;
 }
 
+/* Equalities between a column of the scanned table and a value fixed for
+ * one execution, from the top-level conjuncts of WHERE. */
+static void index_equalities(db_stmt_t *s, db_expr_t *expr, db_expr_t **values)
+{
+    db_expr_t *column, *value;
+    if (!expr) return;
+    if (expr->op == OP_AND) {
+        index_equalities(s, expr->left, values);
+        index_equalities(s, expr->right, values);
+        return;
+    }
+    if (expr->op != OP_EQ) return;
+    column = expr->left;
+    value = expr->right;
+    if (column->op != OP_COLUMN) { column = expr->right; value = expr->left; }
+    if (column->op != OP_COLUMN || column->index >= s->left_width || !is_bound_value(value)) return;
+    if (!values[column->index]) values[column->index] = value;
+}
+
+static int covered(db_expr_t **values, const size_t *columns, size_t count)
+{
+    size_t j;
+    for (j = 0; j < count; j++) if (!values[columns[j]]) return 0;
+    return 1;
+}
+
+/* Without a primary-key path, equalities that cover a UNIQUE key or a
+ * secondary index read candidates from it. The whole WHERE still runs. */
+static db_status_t plan_index(db_stmt_t *s)
+{
+    db_expr_t *values[DB_MAX_COLUMNS];
+    db_unique_t *u;
+    db_index_t *ix;
+    const size_t *columns;
+    size_t i, j, count;
+    if (!s->where || !s->table || s->table->disk || s->info || s->series || s->left_derived || s->lookup ||
+        s->lookup_row_id || s->probe_list || s->probe_query || s->key_range || s->lower_id || s->upper_id ||
+        s->preserves_right || s->kind == ST_INSERT || s->left_width > DB_MAX_COLUMNS ||
+        (!ds_vec_size(&s->table->uniques) && !ds_vec_size(&s->table->indexes))) return DB_OK;
+    memset(values, 0, sizeof(values));
+    index_equalities(s, s->where, values);
+    for (i = 0; !s->unique_probe && i < ds_vec_size(&s->table->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at(&s->table->uniques, i);
+        if (covered(values, u->columns, u->count)) s->unique_probe = u;
+    }
+    for (i = 0; !s->unique_probe && i < ds_vec_size(&s->table->indexes); i++) {
+        ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
+        if (covered(values, ix->columns, ix->count) && (!s->index_probe || ix->count > s->index_probe->count))
+            s->index_probe = ix;
+    }
+    if (!s->unique_probe && !s->index_probe) return DB_OK;
+    columns = s->unique_probe ? s->unique_probe->columns : s->index_probe->columns;
+    count = s->unique_probe ? s->unique_probe->count : s->index_probe->count;
+    s->index_keys = (db_expr_t **)db_arena_alloc(s, count * sizeof(db_expr_t *));
+    if (!s->index_keys) return db_alloc_error(s->db);
+    for (j = 0; j < count; j++) s->index_keys[j] = values[columns[j]];
+    return DB_OK;
+}
+
 /* A correlated subquery runs again for each new outer value. Without a
  * better access path, an equality between a left-table column and an
  * outer reference reads candidates from a transient sorted index. */
@@ -1833,6 +1903,7 @@ static db_status_t plan_auto_index(db_stmt_t *s, db_expr_t *expr)
     db_status_t status;
     if (!expr || !s->correlated_scope || s->auto_value || s->lookup || s->probe_list ||
         s->probe_query || s->key_range || s->lower_id || s->upper_id || !s->table ||
+        s->index_probe || s->unique_probe ||
         s->table->disk || s->series || s->info || s->left_derived || s->kind != ST_SELECT) return DB_OK;
     if (expr->op == OP_AND) {
         status = plan_auto_index(s, expr->left);
@@ -2238,11 +2309,15 @@ static db_status_t create_foreign_keys(db_stmt_t *s)
     return DB_OK;
 }
 
-/* ALTER TABLE ... ADD CONSTRAINT: a name not used by the table yet. */
-static int alter_name_taken(const db_table_t *t, const char *name)
+/* ALTER TABLE ... ADD CONSTRAINT: a name not used by the table yet, nor
+ * by an index. */
+static int alter_name_taken(db_t *db, const db_table_t *t, const char *name)
 {
+    db_table_t *owner;
+    db_unique_t *u;
     char pk[70];
     if (db_has_constraint(t, name)) return 1;
+    if (db_index_named(db, name, &owner, &u) || u) return 1;
     if (t->primary == DB_NONE) return 0;
     strcpy(pk, "pk_");
     strcat(pk, t->name);
@@ -2256,14 +2331,14 @@ static db_status_t alter_constraint_name(db_stmt_t *s, char **name, char **colum
     size_t n;
     unsigned long suffix;
     if (*name) {
-        if (alter_name_taken(s->table, *name))
+        if (alter_name_taken(s->db, s->table, *name))
             return db_fail(s->db, DB_CONSTRAINT, offset, "duplicate constraint name");
         return DB_OK;
     }
     default_constraint_name(base, s->table_name, columns, count, kind);
     n = strlen(base);
     strcpy(candidate, base);
-    for (suffix = 1; alter_name_taken(s->table, candidate); suffix++) {
+    for (suffix = 1; alter_name_taken(s->db, s->table, candidate); suffix++) {
         strcpy(candidate, base);
         sprintf(candidate + n, "%lu", suffix);
     }
@@ -2299,6 +2374,62 @@ static db_status_t alter_columns_index(db_stmt_t *s, char **names, size_t *index
 /* ALTER TABLE ... ADD/DROP CONSTRAINT binds its table, so a later layout
  * change asks for a new prepare. What ADD names is validated and named
  * here; existing rows are checked when it runs. */
+/* An index name is new to the database: no index, table or constraint of
+ * the indexed table has it. */
+static int index_name_taken(db_stmt_t *s, const char *name)
+{
+    db_table_t *owner;
+    db_unique_t *u;
+    if (db_index_named(s->db, name, &owner, &u) || u) return 1;
+    if (ds_rh_map_contains(&s->db->catalog, &name)) return 1;
+    return db_has_constraint(s->table, name);
+}
+
+static db_status_t compile_index(db_stmt_t *s)
+{
+    db_table_t *t, *owner;
+    db_unique_def_t *def;
+    db_unique_t *u;
+    char base[64], candidate[64];
+    size_t n;
+    unsigned long suffix;
+    db_status_t status;
+    if (s->kind == ST_DROP_INDEX) {
+        s->plan = "DROP INDEX";
+        if (!db_index_named(s->db, s->constraint_name, &owner, &u) && !u) {
+            if (s->if_exists) return DB_OK;
+            return db_fail(s->db, DB_NOT_FOUND, 0, "unknown index");
+        }
+        status = bind_table(s, owner->name, INFO_NONE, &s->table, &s->left_width);
+        if (status == DB_OK) s->table_version = s->table->version;
+        return status;
+    }
+    s->plan = "CREATE INDEX";
+    status = bind_table(s, s->table_name, INFO_NONE, &s->table, &s->left_width);
+    if (status != DB_OK) return status;
+    t = s->table;
+    s->table_version = t->version;
+    def = (db_unique_def_t *)ds_vec_at(&s->unique_defs, 0);
+    if (s->index_unique ? ds_vec_size(&t->uniques) == DB_MAX_UNIQUES : ds_vec_size(&t->indexes) == DB_MAX_INDEXES)
+        return db_fail(s->db, DB_LIMIT, def->offset, "too many indexes on the table");
+    status = alter_columns_index(s, def->columns, def->index, def->count, def->offset, "index");
+    if (status != DB_OK) return status;
+    if (def->name) {
+        if (index_name_taken(s, def->name) && !s->if_not_exists)
+            return db_fail(s->db, DB_CONSTRAINT, def->offset, "index name already exists");
+        return DB_OK;
+    }
+    default_constraint_name(base, s->table_name, def->columns, def->count, "idx");
+    n = strlen(base);
+    strcpy(candidate, base);
+    for (suffix = 1; index_name_taken(s, candidate); suffix++) {
+        strcpy(candidate, base);
+        sprintf(candidate + n, "%lu", suffix);
+    }
+    def->name = db_arena_copy(s, candidate, strlen(candidate));
+    return def->name ? DB_OK : db_alloc_error(s->db);
+}
+
 static db_status_t compile_constraint(db_stmt_t *s)
 {
     db_table_t *t;
@@ -2308,6 +2439,7 @@ static db_status_t compile_constraint(db_stmt_t *s)
     db_program_t *program;
     size_t mark, i, j;
     db_status_t status;
+    if (s->kind == ST_CREATE_INDEX || s->kind == ST_DROP_INDEX) return compile_index(s);
     s->plan = "ALTER TABLE";
     status = bind_table(s, s->table_name, INFO_NONE, &s->table, &s->left_width);
     if (status != DB_OK) return status;
@@ -2493,9 +2625,12 @@ db_status_t db_compile(db_stmt_t *s)
     if (s->kind >= ST_BEGIN) {
         s->plan = s->kind == ST_CHECKPOINT ? "CHECKPOINT" :
                   s->kind == ST_VACUUM ? "VACUUM" : "TRANSACTION CONTROL";
+        if (s->kind == ST_SET_TRANSACTION && !s->access_mode) s->plan = "SET TRANSACTION";
+        if (s->kind == ST_SET_CONSTRAINTS) s->plan = "SET CONSTRAINTS";
         return DB_OK;
     }
-    if (s->kind == ST_ADD_CONSTRAINT || s->kind == ST_DROP_CONSTRAINT) return compile_constraint(s);
+    if (s->kind == ST_ADD_CONSTRAINT || s->kind == ST_DROP_CONSTRAINT || s->kind == ST_CREATE_INDEX ||
+        s->kind == ST_DROP_INDEX) return compile_constraint(s);
     if (db_schema_edit(s->kind) || db_column_edit(s->kind)) {
         s->plan = s->kind == ST_DROP ? (s->drop_view ? "DROP VIEW" : s->drop_sequence ? "DROP SEQUENCE" :
                                         "DROP TABLE") : "ALTER TABLE";
@@ -2712,6 +2847,8 @@ db_status_t db_compile(db_stmt_t *s)
     plan_query_probes(s, s->where);
     if (s->group_input) plan_query_probes(s, s->having);
     if (!s->probe_query) plan_key_range(s);
+    status = plan_index(s);
+    if (status != DB_OK) return status;
     if (!s->group_input || !s->having) {
         status = plan_auto_index(s, s->where);
         if (status != DB_OK) return status;

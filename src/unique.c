@@ -45,6 +45,27 @@ db_status_t db_unique_add(db_t *db, db_table_t *t, const char *name, const size_
     return status;
 }
 
+/* The integrity check: each map holds exactly the keys of the stored rows. */
+db_status_t db_unique_verify(db_t *db, db_table_t *t)
+{
+    db_unique_t *u;
+    db_value_t key[DB_MAX_COLUMNS], *row;
+    size_t i, pos, n, *slot;
+    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
+        n = 0;
+        for (pos = 0; pos < ds_vec_size(&t->rows); pos++) {
+            row = db_slot(t, pos)->row;
+            if (!row || !unique_key(u, row, key)) continue;
+            n++;
+            slot = (size_t *)ds_swiss_map_get(&u->map, key);
+            if (!slot || *slot != pos) return db_fail(db, DB_CORRUPT, 0, "UNIQUE map misses a row");
+        }
+        if (ds_swiss_map_size(&u->map) != n) return db_fail(db, DB_CORRUPT, 0, "UNIQUE map holds stale keys");
+    }
+    return DB_OK;
+}
+
 void db_unique_free(db_t *db, db_unique_t *u)
 {
     ds_swiss_map_destroy(&u->map);
@@ -121,6 +142,8 @@ db_status_t db_unique_check(db_t *db, db_table_t *t, ds_vec_t *pending, int skip
     return DB_OK;
 }
 
+/* Room for `extra` more keys in every map, and for as many more row
+ * slots in the secondary indexes. */
 db_status_t db_unique_reserve(db_t *db, db_table_t *t, size_t extra)
 {
     db_unique_t *u;
@@ -130,7 +153,7 @@ db_status_t db_unique_reserve(db_t *db, db_table_t *t, size_t extra)
         if (ds_swiss_map_reserve(&u->map, ds_swiss_map_size(&u->map) + extra) != DS_OK)
             return db_alloc_error(db);
     }
-    return DB_OK;
+    return ds_vec_size(&t->indexes) ? db_index_reserve(db, t, ds_vec_size(&t->rows) + extra, extra) : DB_OK;
 }
 
 /* After db_unique_check and db_unique_reserve: cannot fail. */
@@ -143,6 +166,7 @@ void db_unique_publish(db_table_t *t, const db_value_t *row, size_t position)
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
         if (unique_key(u, row, key)) ds_swiss_map_insert(&u->map, key, &position);
     }
+    db_index_link(t, row, position);
 }
 
 /* One row; on a duplicate the row is in no map. Compaction reclaims the
@@ -169,10 +193,21 @@ db_status_t db_unique_insert(db_t *db, db_table_t *t, const db_value_t *row, siz
         }
         return rc == DS_EXISTS ? violation(db, u) : db_alloc_error(db);
     }
+    if (ds_vec_size(&t->indexes)) {
+        db_status_t status;
+        status = db_index_insert(db, t, row, position);
+        if (status != DB_OK) {
+            for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+                u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
+                if (unique_key(u, row, key)) ds_swiss_map_remove(&u->map, key, NULL);
+            }
+            return status;
+        }
+    }
     return DB_OK;
 }
 
-void db_unique_remove(db_table_t *t, const db_value_t *row)
+void db_unique_remove(db_table_t *t, const db_value_t *row, size_t position)
 {
     db_unique_t *u;
     db_value_t key[DB_MAX_COLUMNS];
@@ -181,9 +216,10 @@ void db_unique_remove(db_table_t *t, const db_value_t *row)
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
         if (unique_key(u, row, key)) ds_swiss_map_remove(&u->map, key, NULL);
     }
+    db_index_unlink(t, row, position);
 }
 
-void db_unique_repoint(db_table_t *t, const db_value_t *row, size_t position)
+void db_unique_repoint(db_table_t *t, const db_value_t *row, size_t from, size_t to)
 {
     db_unique_t *u;
     db_value_t key[DB_MAX_COLUMNS];
@@ -192,8 +228,9 @@ void db_unique_repoint(db_table_t *t, const db_value_t *row, size_t position)
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
         if (!unique_key(u, row, key)) continue;
         slot = (size_t *)ds_swiss_map_get(&u->map, key);
-        if (slot) *slot = position;
+        if (slot) *slot = to;
     }
+    db_index_repoint(t, row, from, to);
 }
 
 /* TRUNCATE: fresh empty maps go in; the old ones wait for commit or undo. */
@@ -226,18 +263,24 @@ db_status_t db_unique_swap_empty(db_t *db, db_table_t *t, ds_swiss_map_t **old)
     return DB_OK;
 }
 
-void db_unique_restore(db_t *db, db_table_t *t, ds_swiss_map_t *old, int keep_current)
+/* COMMIT frees the `count` maps saved at TRUNCATE, however many UNIQUE
+ * constraints later statements added or dropped; undo runs after those
+ * statements were undone, so the counts agree again. */
+void db_unique_restore(db_t *db, db_table_t *t, ds_swiss_map_t *old, size_t count, int keep_current)
 {
     db_unique_t *u;
     size_t i;
     if (!old) return;
-    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+    if (keep_current) {
+        for (i = 0; i < count; i++) ds_swiss_map_destroy(&old[i]);
+        db_free(db, old);
+        return;
+    }
+    for (i = 0; i < count; i++) {
+        if (i >= ds_vec_size(&t->uniques)) { ds_swiss_map_destroy(&old[i]); continue; }
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
-        if (keep_current) ds_swiss_map_destroy(&old[i]);
-        else {
-            ds_swiss_map_destroy(&u->map);
-            u->map = old[i];
-        }
+        ds_swiss_map_destroy(&u->map);
+        u->map = old[i];
     }
     db_free(db, old);
 }

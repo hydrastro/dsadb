@@ -66,7 +66,8 @@ least desirable retained row. All operator buffers use the database allocator.
 | `src/snapshot_file.c` | POSIX file adapter, atomic snapshot publication and reopen |
 | `src/mutation.c` | Stage row updates/deletes, validate primary-key changes, evaluate CHECK and RETURNING |
 | `src/reference.c` | Foreign keys: binding parents, statement-level checks and referential actions over the journal |
-| `src/constraint.c` | ALTER TABLE ADD/DROP CONSTRAINT: validation of existing rows, undo and log replay |
+| `src/constraint.c` | ALTER TABLE ADD/DROP CONSTRAINT and CREATE/DROP INDEX: validation of existing rows, undo and log replay |
+| `src/index.c` | Secondary indexes: hash-chained row slots, maintenance, lookups and integrity checks |
 | `src/transaction.c` | Journal ownership, rollback and savepoints |
 | `src/live.c` | Directory lock, DSA WAL lifecycle, commit, import, compaction and checkpoint |
 | `src/cli.c` | Script splitting and TSV display; no engine semantics |

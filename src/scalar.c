@@ -77,7 +77,12 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         if (d->kind == SOURCE_EXISTS) return DB_OK;
         type = ((db_column_t *)ds_vec_at(&d->table->columns, 0))->type;
         if (d->kind == SOURCE_SCALAR) *out = type;
-        else if (!db_unify_types(&type, (int)args->u.basic.integer)) goto mismatch;
+        else if (d->row_width) {
+            for (i = 0; i < d->row_width; i++) {
+                type = ((db_column_t *)ds_vec_at(&d->table->columns, i))->type;
+                if (!db_unify_types(&type, (int)args[i].u.basic.integer)) goto mismatch;
+            }
+        } else if (!db_unify_types(&type, (int)args->u.basic.integer)) goto mismatch;
         return DB_OK;
     }
     type = test = DB_NULL;
@@ -158,11 +163,12 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
                ins->value.u.basic.integer > UNIT_DAY ? DB_TIMESTAMP : (int)args[1].u.basic.integer;
         return DB_OK;
     }
-    if (op >= OP_YEAR && op <= OP_MICROSECOND) {
+    if (op >= OP_YEAR && op <= OP_EPOCH) {
         actual = (int)args[0].u.basic.integer;
         if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_TIMESTAMP &&
-            actual != (op <= OP_ISOYEAR ? DB_DATE : DB_TIME)) goto mismatch;
-        *out = op == OP_SECOND ? DB_DECIMAL : DB_INTEGER;
+            (op == OP_EPOCH ? !db_is_temporal(actual) : actual != (op <= OP_ISOYEAR ? DB_DATE : DB_TIME)))
+            goto mismatch;
+        *out = op == OP_SECOND || op == OP_MILLISECOND || op == OP_EPOCH ? DB_DECIMAL : DB_INTEGER;
         return DB_OK;
     }
     if (op == OP_MAKE_DATE || op == OP_MAKE_TIME || op == OP_MAKE_TIMESTAMP || op == OP_DATE_TRUNC) {
@@ -448,6 +454,34 @@ static int row_between(const db_value_t *row, const db_value_t *lo,
     return lower < 0 || upper < 0 ? -1 : 1;
 }
 
+/* CAST to VARCHAR(n) or CHAR(n): SQL keeps the first n characters (the
+ * rest only raises a warning); CHAR pads with spaces to n. */
+static db_status_t cast_characters(db_stmt_t *stmt, const db_instruction_t *ins, db_value_t *out)
+{
+    const unsigned char *data;
+    size_t size, bytes, count, limit, padding;
+    char *copy;
+    data = (const unsigned char *)out->u.basic.text.data;
+    size = out->u.basic.text.size;
+    limit = (size_t)ins->value.u.cast.char_limit;
+    for (bytes = count = 0; bytes < size && count < limit; count++) {
+        bytes++;
+        while (bytes < size && (data[bytes] & 0xC0) == 0x80) bytes++;
+    }
+    padding = ins->value.u.cast.fixed_char && count < limit ? limit - count : 0;
+    if (padding) {
+        copy = (char *)db_text_alloc(stmt, bytes + padding + 1);
+        if (!copy) return db_alloc_error(stmt->db);
+        memcpy(copy, data, bytes);
+        memset(copy + bytes, ' ', padding);
+        copy[bytes + padding] = '\0';
+        out->u.basic.text.data = copy;
+    }
+    out->u.basic.text.size = bytes + padding;
+    out->u.basic.integer = ins->value.u.cast.fixed_char;
+    return DB_OK;
+}
+
 db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
                       const db_value_t *args, db_value_t *out)
 {
@@ -678,20 +712,21 @@ bad_boolean:
         char buf[DB_NUMBER_BUFFER], *copy;
         size_t len;
         out->type = DB_TEXT;
-        if (args->type == DB_TEXT) { out->u.basic.text = args->u.basic.text; return DB_OK; }
-        if (args->type == DB_BOOLEAN) {
+        if (args->type == DB_TEXT) out->u.basic.text = args->u.basic.text;
+        else if (args->type == DB_BOOLEAN) {
             out->u.basic.text.data = args->u.basic.integer ? "TRUE" : "FALSE";
             out->u.basic.text.size = args->u.basic.integer ? 4 : 5;
-            return DB_OK;
+        } else {
+            len = db_is_temporal(args->type) ? db_format_temporal(args,buf) :
+                  args->type == DB_DOUBLE ? db_format_double(args->u.real,buf) : db_format_number(args,buf);
+            copy = (char *)db_text_alloc(stmt,len+1);
+            if (!copy) return db_alloc_error(db);
+            memcpy(copy,buf,len+1);
+            out->u.basic.text.data = copy;
+            out->u.basic.text.size = len;
         }
-        len = db_is_temporal(args->type) ? db_format_temporal(args,buf) :
-              args->type == DB_DOUBLE ? db_format_double(args->u.real,buf) : db_format_number(args,buf);
-        copy = (char *)db_text_alloc(stmt,len+1);
-        if (!copy) return db_alloc_error(db);
-        memcpy(copy,buf,len+1);
-        out->u.basic.text.data = copy;
-        out->u.basic.text.size = len;
-        return DB_OK;
+        out->u.basic.integer = 0;
+        return ins->value.u.cast.char_limit > 0 ? cast_characters(stmt, ins, out) : DB_OK;
     }
     if (op == OP_CAST && db_is_temporal(ins->value.type)) {
         if (args->type == DB_TEXT) {
