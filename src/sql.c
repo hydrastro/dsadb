@@ -4,7 +4,8 @@
 enum token_kind {
     TK_END, TK_NAME, TK_STRING, TK_NUMBER, TK_WIDE, TK_DECIMAL, TK_FLOAT, TK_PARAMETER,
     TK_LPAREN, TK_RPAREN, TK_DOT, TK_COMMA, TK_SEMI, TK_PIPE, TK_PLUS, TK_MINUS,
-    TK_STAR, TK_SLASH, TK_PERCENT, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE, TK_LBRACKET, TK_RBRACKET
+    TK_STAR, TK_SLASH, TK_PERCENT, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE, TK_LBRACKET, TK_RBRACKET,
+    TK_COLON
 };
 
 /* SEARCH and CYCLE clauses as written after a WITH RECURSIVE body. */
@@ -74,6 +75,7 @@ typedef struct parser {
     int module_name;               /* DECLARE LOCAL TEMPORARY: names are MODULE's. */
     int qualified_call;            /* The function's name came with its schema. */
     int unnesting;                 /* UNNEST's reading: c[[n]] is NULL past the end. */
+    int closed;                    /* A view's query: no routine variables. */
 } parser_t;
 
 /* A function's signature as parsed from CREATE FUNCTION or its stored text. */
@@ -86,7 +88,10 @@ typedef struct function_def {
     size_t returns_start, returns_end, body_start;
     int null_input, deterministic;
     const char *access;
+    int procedure;                 /* CREATE PROCEDURE: modes, no RETURNS. */
+    int modes[DB_MAX_COLUMNS];     /* 1 IN, 2 OUT, 3 INOUT */
 } function_def_t;
+static void procedure_signature(parser_t *p, function_def_t *def);
 
 static int lower_ascii(int ch)
 {
@@ -398,6 +403,7 @@ static void advance(parser_t *p)
         case ']': p->token = TK_RBRACKET; break;
         case ',': p->token = TK_COMMA; break;
         case ';': p->token = TK_SEMI; break;
+        case ':': p->token = TK_COLON; break;
         case '|':
             if (p->position < p->size && p->sql[p->position]=='|') {
                 p->position++; p->token=TK_PIPE;
@@ -3353,9 +3359,16 @@ static void depend(parser_t *p, db_table_t *t)
     t->plan_refs++;
 }
 
+/* Functions and procedures are SQL-invoked routines: catalog entries
+ * that are not tables. */
 int db_is_function(const db_table_t *t)
 {
-    return t->view_text && !strncmp(t->view_text, "FUNCTION ", 9);
+    return t->view_text && (!strncmp(t->view_text, "FUNCTION ", 9) || !strncmp(t->view_text, "PROCEDURE ", 10));
+}
+
+int db_is_procedure(const db_table_t *t)
+{
+    return t->view_text && !strncmp(t->view_text, "PROCEDURE ", 10);
 }
 
 db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *out)
@@ -3370,16 +3383,21 @@ db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *ou
     def = (function_def_t *)db_arena_alloc(stmt, sizeof(*def));
     if (!def) { db_finalize(stmt); return db_alloc_error(db); }
     memset(&q, 0, sizeof(q));
+    memset(def, 0, sizeof(*def));
     q.stmt = stmt;
-    q.sql = text + 9;
+    def->procedure = !strncmp(text, "PROCEDURE ", 10);
+    q.sql = text + (def->procedure ? 10 : 9);
     q.size = strlen(q.sql);
     advance(&q);
-    function_signature(&q, def);
+    if (def->procedure) procedure_signature(&q, def);
+    else function_signature(&q, def);
     status = q.status;
     if (status == DB_OK) {
         memset(out, 0, sizeof(*out));
         out->count = def->count;
+        out->procedure = def->procedure;
         for (i = 0; i < def->count; i++) {
+            out->modes[i] = def->procedure ? def->modes[i] : 1;
             strcpy(out->names[i], def->names[i]);
             out->types[i] = def->types[i];
             out->types[i].name = out->names[i];
@@ -3391,7 +3409,8 @@ db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *ou
         out->body = q.sql + def->body_start;
         out->null_input = def->null_input;
         out->deterministic = def->deterministic;
-        out->access = def->access ? def->access : "CONTAINS SQL";
+        /* A procedure that states none may do anything. */
+        out->access = def->access ? def->access : def->procedure ? "MODIFIES SQL DATA" : "CONTAINS SQL";
     }
     db_finalize(stmt);
     return status;
@@ -3420,12 +3439,15 @@ db_status_t db_domain_function(db_t *db, const char *domain, const char **functi
         def = (function_def_t *)db_arena_alloc(stmt, sizeof(*def));
         if (!def) { db_finalize(stmt); return db_alloc_error(db); }
         memset(&q, 0, sizeof(q));
+        memset(def, 0, sizeof(*def));
         q.stmt = stmt;
-        q.sql = t->view_text + 9;
+        def->procedure = db_is_procedure(t);
+        q.sql = t->view_text + (def->procedure ? 10 : 9);
         q.size = strlen(q.sql);
         db_scope_enter(db, &scope, t->name);
         advance(&q);
-        function_signature(&q, def);
+        if (def->procedure) procedure_signature(&q, def);
+        else function_signature(&q, def);
         db_scope_leave(db, &scope);
         used = q.status == DB_OK && def->returns.domain && !strcmp(def->returns.domain, domain);
         for (i = 0; q.status == DB_OK && i < def->count; i++)
@@ -3457,7 +3479,7 @@ static int function_call(parser_t *p, db_expr_t *expr)
     if (p->status != DB_OK) return 1;
     key = expr->name;
     found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
-    if (!found || !db_is_function(*found)) return 0;
+    if (!found || !db_is_function(*found) || db_is_procedure(*found)) return 0;
     if (p->replacing && !strcmp(p->replacing, expr->name)) {
         parse_fail(p, DB_CONSTRAINT, "a function cannot call itself"); return 1;
     }
@@ -3638,8 +3660,9 @@ static void trigger_step(parser_t *p, db_trigger_def_t *def, int block)
     } else {
         step = trigger_step_new(p, def, STEP_SQL);
         if (!step) return;
-        if (!keyword(p, "insert") && !keyword(p, "update") && !keyword(p, "delete") && !keyword(p, "merge")) {
-            parse_fail(p, DB_SYNTAX, "a trigger runs INSERT, UPDATE, DELETE, MERGE, SET or SIGNAL"); return;
+        if (!keyword(p, "insert") && !keyword(p, "update") && !keyword(p, "delete") && !keyword(p, "merge") &&
+            !keyword(p, "call")) {
+            parse_fail(p, DB_SYNTAX, "a trigger runs INSERT, UPDATE, DELETE, MERGE, CALL, SET or SIGNAL"); return;
         }
         step->start = p->start;
         step->end = scan_span(p, 0, block);
@@ -4038,6 +4061,9 @@ static void nested_query(parser_t *p, db_stmt_t **out, int arm)
     }
     p->status = db_statement_new(outer->db, out);
     if (p->status != DB_OK) return;
+    /* A routine's variables reach its nested queries, not the bodies of
+     * functions and views they use. */
+    if (!p->pending_function && !p->closed) (*out)->routine_scope = outer->routine_scope;
     if (p->pending_function) {
         /* A function body: its parameters are this statement's, by name. */
         function_def_t *def;
@@ -6130,7 +6156,7 @@ static int rebase(db_expr_t *e, const char *alias, const view_shape_t *inner,
     if (!e) return 1;
     if (depth > 4096) return 0;
     if (e->op == OP_SUBQUERY || e->op == OP_AGG || e->op == OP_WINDOW || e->op == OP_STAR ||
-        e->op == OP_PARAM || e->op == OP_DEFAULT || e->op == OP_OUTER) return 0;
+        e->op == OP_PARAM || e->op == OP_DEFAULT || e->op == OP_OUTER || e->op == OP_VARIABLE) return 0;
     if (e->op == OP_COLUMN || e->op == OP_ROW_ID) {
         if (e->qualifier && strcmp(e->qualifier, alias)) return 0;
         e->qualifier = NULL;
@@ -6955,6 +6981,7 @@ static db_derived_t *view_source(parser_t *p, db_table_t *view, char *name)
     q.queries = p->queries;
     q.replacing = p->replacing;
     q.in_function = p->in_function;
+    q.closed = 1;
     db_scope_enter(p->stmt->db, &scope, view->name);
     advance(&q);
     nested_query(&q, &d->query, 0);
@@ -9819,9 +9846,9 @@ static void grant_object(parser_t *p, db_grant_stmt_t *g)
     int ok;
     if (take_keyword(p, "sequence")) g->kind = 'S';
     else if (take_keyword(p, "domain")) g->kind = 'D';
-    else if (take_keyword(p, "function") || take_keyword(p, "routine")) g->kind = 'F';
+    else if (take_keyword(p, "function") || take_keyword(p, "routine") || take_keyword(p, "procedure")) g->kind = 'F';
     else if (take_keyword(p, "specific")) {
-        if (!take_keyword(p, "function")) expect_keyword(p, "routine");
+        if (!take_keyword(p, "function") && !take_keyword(p, "procedure")) expect_keyword(p, "routine");
         g->kind = 'F';
     } else {
         take_keyword(p, "table");
@@ -10125,6 +10152,1011 @@ static void drop_schema(parser_t *p)
 /* A CREATE leaves names in its object's schema only for its own text; a
  * statement of the session resolved through the default schema prepares
  * again when SET SCHEMA or a new schema object may change what it finds. */
+/* ---- SQL/PSM (SQL:2023 Part 4) ------------------------------------------ */
+
+/* ( [IN | OUT | INOUT] name type, ... ) and a procedure's characteristics
+ * (11.60), which may come in any order. */
+static void procedure_signature(parser_t *p, function_def_t *def)
+{
+    size_t i;
+    int mode;
+    def->procedure = 1;
+    expect(p, TK_LPAREN);
+    while (p->status == DB_OK && p->token != TK_RPAREN) {
+        if (def->count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many procedure parameters"); return; }
+        mode = 1;
+        if (take_keyword(p, "inout")) mode = 3;
+        else if (take_keyword(p, "out")) mode = 2;
+        else take_keyword(p, "in");
+        def->names[def->count] = identifier(p);
+        if (p->status != DB_OK) return;
+        for (i = 0; i < def->count; i++)
+            if (!strcmp(def->names[i], def->names[def->count])) {
+                parse_fail(p, DB_CONSTRAINT, "duplicate procedure parameter name"); return;
+            }
+        column_type(p, &def->types[def->count]);
+        def->types[def->count].name = def->names[def->count];
+        def->modes[def->count] = mode;
+        def->count++;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+    while (p->status == DB_OK) {
+        if (take_keyword(p, "language")) expect_keyword(p, "sql");
+        else if (take_keyword(p, "deterministic")) def->deterministic = 1;
+        else if (take_keyword(p, "not")) { expect_keyword(p, "deterministic"); def->deterministic = 0; }
+        else if (take_keyword(p, "contains")) { expect_keyword(p, "sql"); def->access = "CONTAINS SQL"; }
+        else if (take_keyword(p, "no")) { expect_keyword(p, "sql"); def->access = "NO SQL"; }
+        else if (take_keyword(p, "reads")) {
+            expect_keyword(p, "sql"); expect_keyword(p, "data");
+            def->access = "READS SQL DATA";
+        } else if (take_keyword(p, "modifies")) {
+            expect_keyword(p, "sql"); expect_keyword(p, "data");
+            def->access = "MODIFIES SQL DATA";
+        } else if (take_keyword(p, "specific")) identifier(p);
+        else if (take_keyword(p, "parameter")) { expect_keyword(p, "style"); expect_keyword(p, "sql"); }
+        else if (take_keyword(p, "dynamic")) {
+            expect_keyword(p, "result"); expect_keyword(p, "sets");
+            if (p->status == DB_OK && (p->token != TK_NUMBER || p->number != 0)) {
+                parse_fail(p, DB_SYNTAX, "a procedure returns no result sets"); return;
+            }
+            advance(p);
+        } else if (take_keyword(p, "new") || take_keyword(p, "old")) {
+            expect_keyword(p, "savepoint"); expect_keyword(p, "level");
+        } else break;
+    }
+    def->body_start = p->start;
+}
+
+typedef struct psm_parse {
+    parser_t *p;
+    db_routine_t *r;
+    const db_psm_var_t *scope;
+    db_psm_t *labels[64];          /* Enclosing labeled statements, outermost first. */
+    size_t label_count;
+    db_psm_t *named[256];          /* Cursors and conditions in scope. */
+    size_t named_count;
+    size_t depth;
+} psm_parse_t;
+
+static db_psm_t *psm_statement(psm_parse_t *m);
+
+static db_psm_t *psm_new(psm_parse_t *m, int kind)
+{
+    db_psm_t *n;
+    n = (db_psm_t *)db_arena_alloc(m->r->owner, sizeof(*n));
+    if (!n) { m->p->status = db_alloc_error(m->p->stmt->db); return NULL; }
+    memset(n, 0, sizeof(*n));
+    n->kind = kind;
+    n->scope = m->scope;
+    n->start = n->end = m->p->start;
+    n->chain = m->r->nodes;
+    m->r->nodes = n;
+    return n;
+}
+
+static void *psm_array(psm_parse_t *m, size_t count, size_t size)
+{
+    void *a;
+    a = db_arena_alloc(m->r->owner, (count ? count : 1) * size);
+    if (!a) m->p->status = db_alloc_error(m->p->stmt->db);
+    return a;
+}
+
+static db_psm_var_t *psm_lookup(const db_psm_var_t *scope, const char *qualifier, const char *name)
+{
+    for (; scope; scope = scope->outer)
+        if (!scope->loop && !strcmp(scope->name, name) && (!qualifier || !strcmp(scope->label, qualifier)))
+            return (db_psm_var_t *)scope;
+    return NULL;
+}
+
+/* A variable named as a target: name, or label.name. */
+static db_psm_var_t *psm_target(psm_parse_t *m)
+{
+    parser_t *p;
+    char first[64], second[64];
+    db_psm_var_t *v;
+    size_t at;
+    p = m->p;
+    at = p->start;
+    copy_identifier(p, first);
+    if (p->status != DB_OK) return NULL;
+    second[0] = '\0';
+    if (p->token == TK_DOT) {
+        advance(p);
+        copy_identifier(p, second);
+        if (p->status != DB_OK) return NULL;
+    }
+    v = second[0] ? psm_lookup(m->scope, first, second) : psm_lookup(m->scope, NULL, first);
+    if (!v) { p->status = db_fail(p->stmt->db, DB_NOT_FOUND, at, "unknown variable"); return NULL; }
+    return v;
+}
+
+static size_t psm_targets(psm_parse_t *m, db_psm_t *n)
+{
+    db_psm_var_t *found[DB_MAX_COLUMNS];
+    size_t count;
+    count = 0;
+    do {
+        if (count == DB_MAX_COLUMNS) { parse_fail(m->p, DB_LIMIT, "too many targets"); return 0; }
+        found[count] = psm_target(m);
+        if (!found[count]) return 0;
+        count++;
+        if (m->p->token != TK_COMMA) break;
+        advance(m->p);
+    } while (m->p->status == DB_OK);
+    n->targets = (db_psm_var_t **)psm_array(m, count, sizeof(*n->targets));
+    if (!n->targets) return 0;
+    memcpy(n->targets, found, count * sizeof(*found));
+    n->target_count = count;
+    return count;
+}
+
+static db_psm_t *psm_named(psm_parse_t *m, int kind, const char *name)
+{
+    size_t i;
+    for (i = m->named_count; i-- > 0;)
+        if (m->named[i]->kind == kind && !strcmp(m->named[i]->label, name)) return m->named[i];
+    return NULL;
+}
+
+static void psm_name(psm_parse_t *m, db_psm_t *n)
+{
+    if (m->named_count == sizeof(m->named) / sizeof(*m->named)) {
+        parse_fail(m->p, DB_LIMIT, "too many declarations"); return;
+    }
+    m->named[m->named_count++] = n;
+}
+
+/* Skip an expression up to one of the words at depth zero (CASE ... END
+ * and parentheses nest); the span's end. */
+static size_t psm_until(parser_t *p, const char *word, const char *other)
+{
+    size_t parens, cases;
+    parens = cases = 0;
+    while (p->status == DB_OK && p->token != TK_END) {
+        if (p->token == TK_LPAREN) parens++;
+        else if (p->token == TK_RPAREN) {
+            if (!parens) break;
+            parens--;
+        } else if (!parens && p->token == TK_SEMI) break;
+        else if (!parens && !cases && (keyword(p, word) || (other && keyword(p, other)))) break;
+        else if (keyword(p, "case")) cases++;
+        else if (keyword(p, "end") && cases) cases--;
+        advance(p);
+    }
+    return p->start;
+}
+
+static int psm_list_end(const parser_t *p)
+{
+    return p->token == TK_END || keyword(p, "end") || keyword(p, "else") || keyword(p, "elseif") ||
+           keyword(p, "when") || keyword(p, "until");
+}
+
+/* Statements, each ended by ';' (optional before END and its kin). */
+static db_psm_t *psm_list(psm_parse_t *m)
+{
+    db_psm_t *head, **tail, *s;
+    parser_t *p;
+    p = m->p;
+    head = NULL;
+    tail = &head;
+    while (p->status == DB_OK && !psm_list_end(p)) {
+        s = psm_statement(m);
+        if (!s) return NULL;
+        *tail = s;
+        tail = &s->next;
+        if (p->status == DB_OK && p->token == TK_SEMI) advance(p);
+        else if (p->status == DB_OK && !psm_list_end(p)) { parse_fail(p, DB_SYNTAX, "expected ;"); return NULL; }
+    }
+    if (p->status == DB_OK && p->token == TK_END) { parse_fail(p, DB_SYNTAX, "expected END"); return NULL; }
+    return head;
+}
+
+/* END word [label]: the label, if any, repeats the beginning one. */
+static void psm_end(psm_parse_t *m, const char *word, const db_psm_t *n)
+{
+    parser_t *p;
+    char label[64];
+    p = m->p;
+    expect_keyword(p, "end");
+    if (word) expect_keyword(p, word);
+    if (p->status != DB_OK || p->token != TK_NAME || psm_list_end(p)) return;
+    copy_identifier(p, label);
+    if (p->status == DB_OK && (!n->label[0] || strcmp(label, n->label)))
+        parse_fail(p, DB_SYNTAX, "the ending label differs from the beginning one");
+}
+
+static int psm_sqlstate(psm_parse_t *m, char *out)
+{
+    parser_t *p;
+    char *text;
+    size_t size, i;
+    p = m->p;
+    take_keyword(p, "value");
+    if (p->status == DB_OK && p->token != TK_STRING) { parse_fail(p, DB_SYNTAX, "expected an SQLSTATE string"); return 0; }
+    text = string_literal(p, &size);
+    if (!text) return 0;
+    for (i = 0; i < size; i++)
+        if (!((text[i] >= '0' && text[i] <= '9') || (text[i] >= 'A' && text[i] <= 'Z'))) break;
+    if (size != 5 || i != 5 || !strncmp(text, "00", 2)) {
+        parse_fail(p, DB_SYNTAX, "invalid SQLSTATE value"); return 0;
+    }
+    memcpy(out, text, 5);
+    out[5] = '\0';
+    return 1;
+}
+
+/* SIGNAL / RESIGNAL [SQLSTATE 'xxxxx' | condition] [SET MESSAGE_TEXT = value] */
+static void psm_signal(psm_parse_t *m, db_psm_t *n)
+{
+    parser_t *p;
+    char name[64];
+    p = m->p;
+    if (take_keyword(p, "sqlstate")) psm_sqlstate(m, n->sqlstate);
+    else if (p->token == TK_NAME && !keyword(p, "set")) {
+        copy_identifier(p, name);
+        if (p->status != DB_OK) return;
+        n->target = psm_named(m, PSM_CONDITION, name);
+        if (!n->target) { parse_fail(p, DB_NOT_FOUND, "unknown condition"); return; }
+        strcpy(n->sqlstate, n->target->sqlstate[0] ? n->target->sqlstate : "45000");
+    } else if (n->kind == PSM_SIGNAL) { parse_fail(p, DB_SYNTAX, "SIGNAL needs an SQLSTATE or a condition"); return; }
+    if (p->status == DB_OK && take_keyword(p, "set")) {
+        expect_keyword(p, "message_text");
+        expect(p, TK_EQ);
+        n->start = p->start;
+        n->end = scan_span(p, 0, 1);
+        if (p->status == DB_OK && n->end == n->start) parse_fail(p, DB_SYNTAX, "expected a message");
+    }
+}
+
+static int psm_loop_kind(int kind)
+{
+    return kind == PSM_LOOP || kind == PSM_WHILE || kind == PSM_REPEAT || kind == PSM_FOR;
+}
+
+static void psm_label_push(psm_parse_t *m, db_psm_t *n)
+{
+    if (m->label_count == sizeof(m->labels) / sizeof(*m->labels)) {
+        parse_fail(m->p, DB_LIMIT, "statements nest too deeply"); return;
+    }
+    m->labels[m->label_count++] = n;
+}
+
+/* Branches of IF and CASE: a condition span and statements each. */
+static void psm_branch(psm_parse_t *m, db_psm_t *n, size_t *spans, db_psm_t **bodies, size_t start, size_t end)
+{
+    if (n->branch_count == DB_MAX_COLUMNS) { parse_fail(m->p, DB_LIMIT, "too many branches"); return; }
+    spans[2 * n->branch_count] = start;
+    spans[2 * n->branch_count + 1] = end;
+    bodies[n->branch_count] = psm_list(m);
+    n->branch_count++;
+}
+
+static void psm_branches(psm_parse_t *m, db_psm_t *n, size_t *spans, db_psm_t **bodies)
+{
+    n->spans = (size_t *)psm_array(m, 2 * n->branch_count, sizeof(size_t));
+    n->branches = (db_psm_t **)psm_array(m, n->branch_count + 1, sizeof(db_psm_t *));
+    if (!n->spans || !n->branches) return;
+    memcpy(n->spans, spans, 2 * n->branch_count * sizeof(size_t));
+    memcpy(n->branches, bodies, (n->branch_count + 1) * sizeof(db_psm_t *));
+}
+
+static void psm_if(psm_parse_t *m, db_psm_t *n)
+{
+    parser_t *p;
+    size_t spans[2 * DB_MAX_COLUMNS], start, end;
+    db_psm_t *bodies[DB_MAX_COLUMNS + 1];
+    p = m->p;
+    bodies[0] = NULL;
+    do {
+        start = p->start;
+        end = psm_until(p, "then", NULL);
+        if (p->status == DB_OK && end == start) { parse_fail(p, DB_SYNTAX, "expected a condition"); return; }
+        expect_keyword(p, "then");
+        if (p->status != DB_OK) return;
+        psm_branch(m, n, spans, bodies, start, end);
+    } while (p->status == DB_OK && take_keyword(p, "elseif"));
+    bodies[n->branch_count] = NULL;
+    if (p->status == DB_OK && take_keyword(p, "else")) {
+        n->has_else = 1;
+        bodies[n->branch_count] = psm_list(m);
+    }
+    psm_end(m, "if", n);
+    psm_branches(m, n, spans, bodies);
+}
+
+/* CASE [operand] WHEN ... THEN ... [ELSE ...] END CASE: start/end hold
+ * the operand of a simple CASE. */
+static void psm_case(psm_parse_t *m, db_psm_t *n)
+{
+    parser_t *p;
+    size_t spans[2 * DB_MAX_COLUMNS], start, end;
+    db_psm_t *bodies[DB_MAX_COLUMNS + 1];
+    p = m->p;
+    if (!keyword(p, "when")) {
+        n->flag = 1;
+        n->start = p->start;
+        n->end = psm_until(p, "when", NULL);
+    }
+    if (p->status == DB_OK && !keyword(p, "when")) { parse_fail(p, DB_SYNTAX, "expected WHEN"); return; }
+    while (p->status == DB_OK && take_keyword(p, "when")) {
+        start = p->start;
+        end = psm_until(p, "then", NULL);
+        if (p->status == DB_OK && end == start) { parse_fail(p, DB_SYNTAX, "expected a condition"); return; }
+        expect_keyword(p, "then");
+        if (p->status != DB_OK) return;
+        psm_branch(m, n, spans, bodies, start, end);
+    }
+    bodies[n->branch_count] = NULL;
+    if (p->status == DB_OK && take_keyword(p, "else")) {
+        n->has_else = 1;
+        bodies[n->branch_count] = psm_list(m);
+    }
+    psm_end(m, "case", n);
+    psm_branches(m, n, spans, bodies);
+}
+
+/* DECLARE ... in a block: variables, conditions, cursors and handlers. */
+static db_psm_t *psm_declare(psm_parse_t *m, db_psm_t *block)
+{
+    parser_t *p, look;
+    db_psm_t *n;
+    db_psm_var_t *v;
+    char *names[DB_MAX_COLUMNS];
+    db_column_t type;
+    size_t count, i;
+    const db_psm_var_t *w;
+    p = m->p;
+    if (keyword(p, "continue") || keyword(p, "exit") || keyword(p, "undo")) {
+        char *values[64];
+        n = psm_new(m, PSM_HANDLER);
+        if (!n) return NULL;
+        n->flag = keyword(p, "continue") ? 1 : keyword(p, "exit") ? 2 : 3;
+        if (n->flag == 3 && !block->atomic) { parse_fail(p, DB_SYNTAX, "an UNDO handler needs a BEGIN ATOMIC block"); return NULL; }
+        advance(p);
+        expect_keyword(p, "handler");
+        expect_keyword(p, "for");
+        count = 0;
+        do {
+            char *value;
+            if (count == 64) { parse_fail(p, DB_LIMIT, "too many conditions"); return NULL; }
+            value = (char *)psm_array(m, 72, 1);
+            if (!value) return NULL;
+            if (take_keyword(p, "sqlexception")) strcpy(value, "E");
+            else if (take_keyword(p, "sqlwarning")) strcpy(value, "W");
+            else if (take_keyword(p, "not")) { expect_keyword(p, "found"); strcpy(value, "N"); }
+            else if (take_keyword(p, "sqlstate")) psm_sqlstate(m, value);
+            else {
+                char name[64];
+                db_psm_t *c;
+                copy_identifier(p, name);
+                if (p->status != DB_OK) return NULL;
+                c = psm_named(m, PSM_CONDITION, name);
+                if (!c) { parse_fail(p, DB_NOT_FOUND, "unknown condition"); return NULL; }
+                /* A condition without an SQLSTATE is matched by its name. */
+                value[0] = ':';
+                strcpy(value + 1, name);
+                if (c->sqlstate[0]) strcpy(value, c->sqlstate);
+            }
+            if (p->status != DB_OK) return NULL;
+            values[count++] = value;
+            if (p->token != TK_COMMA) break;
+            advance(p);
+        } while (p->status == DB_OK);
+        n->conditions = (char **)psm_array(m, count, sizeof(char *));
+        if (!n->conditions) return NULL;
+        memcpy(n->conditions, values, count * sizeof(char *));
+        n->condition_count = count;
+        m->depth++;
+        n->body = psm_statement(m);
+        m->depth--;
+        return n->body ? n : NULL;
+    }
+    look = *p;
+    advance(&look);
+    if (look.token == TK_NAME && keyword(&look, "condition")) {
+        n = psm_new(m, PSM_CONDITION);
+        if (!n) return NULL;
+        copy_identifier(p, n->label);
+        advance(p);
+        if (take_keyword(p, "for")) {
+            expect_keyword(p, "sqlstate");
+            psm_sqlstate(m, n->sqlstate);
+        }
+        if (p->status == DB_OK && psm_named(m, PSM_CONDITION, n->label) &&
+            psm_named(m, PSM_CONDITION, n->label)->flag == (int)m->depth + 1)
+            parse_fail(p, DB_CONSTRAINT, "duplicate condition name");
+        n->flag = (int)m->depth + 1;
+        if (p->status == DB_OK) psm_name(m, n);
+        return n;
+    }
+    if (look.token == TK_NAME && (keyword(&look, "cursor") || keyword(&look, "insensitive") ||
+        keyword(&look, "sensitive") || keyword(&look, "asensitive") || keyword(&look, "scroll") ||
+        keyword(&look, "no"))) {
+        n = psm_new(m, PSM_CURSOR);
+        if (!n) return NULL;
+        copy_identifier(p, n->label);
+        while (p->status == DB_OK && !keyword(p, "cursor")) {
+            if (!take_keyword(p, "insensitive") && !take_keyword(p, "sensitive") && !take_keyword(p, "asensitive") &&
+                !take_keyword(p, "scroll")) {
+                expect_keyword(p, "no");
+                expect_keyword(p, "scroll");
+            }
+        }
+        expect_keyword(p, "cursor");
+        while (p->status == DB_OK && (keyword(p, "with") || keyword(p, "without"))) {
+            advance(p);
+            if (!take_keyword(p, "hold")) expect_keyword(p, "return");
+        }
+        expect_keyword(p, "for");
+        if (p->status != DB_OK) return NULL;
+        if (!starts_query(p) && !keyword(p, "values") && p->token != TK_LPAREN) {
+            parse_fail(p, DB_SYNTAX, "a cursor needs a query"); return NULL;
+        }
+        n->start = p->start;
+        n->end = scan_span(p, 0, 1);
+        n->cursor_slot = m->r->cursors++;
+        psm_name(m, n);
+        return n;
+    }
+    /* DECLARE name [, name ...] type [DEFAULT value] */
+    n = psm_new(m, PSM_VARIABLE);
+    if (!n) return NULL;
+    count = 0;
+    do {
+        if (count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many variables"); return NULL; }
+        names[count] = identifier(p);
+        if (p->status != DB_OK) return NULL;
+        for (i = 0; i < count; i++)
+            if (!strcmp(names[i], names[count])) { parse_fail(p, DB_CONSTRAINT, "duplicate variable name"); return NULL; }
+        for (w = m->scope; w && w != block->scope; w = w->outer)
+            if (!w->loop && !strcmp(w->name, names[count])) {
+                parse_fail(p, DB_CONSTRAINT, "duplicate variable name"); return NULL;
+            }
+        if (strlen(names[count]) > 63) { parse_fail(p, DB_LIMIT, "identifier too long"); return NULL; }
+        count++;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    } while (p->status == DB_OK);
+    memset(&type, 0, sizeof(type));
+    column_type(p, &type);
+    if (p->status != DB_OK) return NULL;
+    if (take_keyword(p, "default")) {
+        n->start = p->start;
+        n->end = scan_span(p, 0, 1);
+        if (p->status == DB_OK && n->end == n->start) { parse_fail(p, DB_SYNTAX, "expected a default value"); return NULL; }
+    }
+    n->targets = (db_psm_var_t **)psm_array(m, count, sizeof(*n->targets));
+    if (!n->targets) return NULL;
+    for (i = 0; i < count; i++) {
+        v = (db_psm_var_t *)psm_array(m, 1, sizeof(*v));
+        if (!v) return NULL;
+        strcpy(v->name, names[i]);
+        strcpy(v->label, block->label);
+        v->type = type;
+        v->type.name = v->name;
+        v->slot = m->r->slots++;
+        v->outer = m->scope;
+        m->scope = v;
+        n->targets[i] = v;
+    }
+    n->target_count = count;
+    return n;
+}
+
+/* [label:] BEGIN [[NOT] ATOMIC] declarations statements END [label] */
+static void psm_block(psm_parse_t *m, db_psm_t *n)
+{
+    parser_t *p;
+    const db_psm_var_t *scope;
+    size_t named;
+    db_psm_t **tail, *d;
+    p = m->p;
+    if (take_keyword(p, "not")) expect_keyword(p, "atomic");
+    else if (take_keyword(p, "atomic")) n->atomic = 1;
+    scope = m->scope;
+    named = m->named_count;
+    tail = &n->body;
+    m->depth++;
+    while (p->status == DB_OK && take_keyword(p, "declare")) {
+        d = psm_declare(m, n);
+        if (!d) break;
+        *tail = d;
+        tail = &d->next;
+        if (p->status == DB_OK && p->token == TK_SEMI) advance(p);
+        else if (p->status == DB_OK) parse_fail(p, DB_SYNTAX, "expected ;");
+    }
+    if (p->status == DB_OK) *tail = psm_list(m);
+    m->depth--;
+    psm_end(m, NULL, n);
+    m->scope = scope;
+    m->named_count = named;
+}
+
+/* CALL name (arguments): its text runs as SQL in the routine's scope; an
+ * argument that is a variable may also receive an OUT value. */
+static void psm_call(psm_parse_t *m, db_psm_t *n)
+{
+    parser_t *p, look;
+    db_psm_var_t *found[DB_MAX_COLUMNS];
+    size_t count, start, end;
+    p = m->p;
+    relation_name(p, NULL);
+    expect(p, TK_LPAREN);
+    count = 0;
+    while (p->status == DB_OK && p->token != TK_RPAREN) {
+        if (count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many arguments"); return; }
+        start = p->start;
+        look = *p;
+        found[count] = NULL;
+        if (look.token == TK_NAME) {
+            psm_parse_t probe;
+            probe = *m;
+            probe.p = &look;
+            found[count] = psm_target(&probe);
+            if (look.status != DB_OK || (look.token != TK_COMMA && look.token != TK_RPAREN)) found[count] = NULL;
+            db_clear_error(p->stmt->db);
+        }
+        end = scan_span(p, 1, 0);
+        if (p->status == DB_OK && end == start) { parse_fail(p, DB_SYNTAX, "expected an argument"); return; }
+        count++;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+    if (p->status != DB_OK) return;
+    n->end = p->start;
+    n->targets = (db_psm_var_t **)psm_array(m, count, sizeof(*n->targets));
+    if (!n->targets) return;
+    memcpy(n->targets, found, count * sizeof(*found));
+    n->target_count = count;
+}
+
+/* GET [CURRENT | STACKED] DIAGNOSTICS [CONDITION n] target = item, ... */
+static void psm_diagnostics(psm_parse_t *m, db_psm_t *n)
+{
+    static const char *const items[] = {"row_count", "number", "returned_sqlstate", "message_text",
+                                        "message_length", "class_origin", "subclass_origin", "condition_number"};
+    parser_t *p;
+    db_psm_var_t *found[DB_MAX_COLUMNS];
+    int codes[DB_MAX_COLUMNS];
+    size_t count, i;
+    p = m->p;
+    if (take_keyword(p, "stacked")) n->flag = 1;
+    else take_keyword(p, "current");
+    expect_keyword(p, "diagnostics");
+    if (p->status == DB_OK && take_keyword(p, "condition")) {
+        if (p->token != TK_NUMBER) { parse_fail(p, DB_SYNTAX, "expected a condition number"); return; }
+        n->number = (size_t)p->number;
+        advance(p);
+        if (!n->number) n->number = DB_NONE;
+    }
+    count = 0;
+    do {
+        if (count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many items"); return; }
+        found[count] = psm_target(m);
+        if (!found[count]) return;
+        expect(p, TK_EQ);
+        if (p->status != DB_OK) return;
+        for (i = 0; i < sizeof(items) / sizeof(*items); i++) if (keyword(p, items[i])) break;
+        if (i == sizeof(items) / sizeof(*items) || (n->number ? i < 2 : i >= 2)) {
+            parse_fail(p, DB_SYNTAX, n->number ? "unsupported condition information item" :
+                       "unsupported statement information item");
+            return;
+        }
+        codes[count++] = (int)i;
+        advance(p);
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    } while (p->status == DB_OK);
+    n->targets = (db_psm_var_t **)psm_array(m, count, sizeof(*n->targets));
+    n->items = (int *)psm_array(m, count, sizeof(int));
+    if (!n->targets || !n->items) return;
+    memcpy(n->targets, found, count * sizeof(*found));
+    memcpy(n->items, codes, count * sizeof(int));
+    n->target_count = count;
+}
+
+/* SELECT ... INTO targets FROM ...: the query without INTO runs. */
+static void psm_select_into(psm_parse_t *m, db_psm_t *n)
+{
+    parser_t *p;
+    size_t parens, cases;
+    p = m->p;
+    n->start = p->start;
+    parens = cases = 0;
+    while (p->status == DB_OK && p->token != TK_END && !(p->token == TK_SEMI && !parens)) {
+        if (p->token == TK_LPAREN) parens++;
+        else if (p->token == TK_RPAREN && parens) parens--;
+        else if (!parens && !cases && keyword(p, "into")) break;
+        else if (!parens && !cases && keyword(p, "end")) break;
+        else if (keyword(p, "case")) cases++;
+        else if (keyword(p, "end") && cases) cases--;
+        advance(p);
+    }
+    if (p->status != DB_OK) return;
+    if (!keyword(p, "into")) { parse_fail(p, DB_SYNTAX, "a query in a routine needs INTO or a cursor"); return; }
+    n->end = p->start;
+    advance(p);
+    if (!psm_targets(m, n)) return;
+    n->start2 = p->start;
+    n->end2 = scan_span(p, 0, 1);
+}
+
+static db_psm_t *psm_statement(psm_parse_t *m)
+{
+    parser_t *p, look;
+    db_psm_t *n;
+    char label[64];
+    const db_psm_var_t *scope;
+    p = m->p;
+    label[0] = '\0';
+    if (m->depth > 48) { parse_fail(p, DB_LIMIT, "statements nest too deeply"); return NULL; }
+    if (p->token == TK_NAME) {
+        look = *p;
+        advance(&look);
+        if (look.token == TK_COLON) {
+            copy_identifier(p, label);
+            advance(p);
+            if (p->status != DB_OK) return NULL;
+            if (!keyword(p, "begin") && !keyword(p, "loop") && !keyword(p, "while") && !keyword(p, "repeat") &&
+                !keyword(p, "for")) {
+                parse_fail(p, DB_SYNTAX, "a label names BEGIN, LOOP, WHILE, REPEAT or FOR"); return NULL;
+            }
+        }
+    }
+    n = psm_new(m, PSM_SQL);
+    if (!n) return NULL;
+    strcpy(n->label, label);
+    if (label[0]) {
+        size_t i;
+        for (i = 0; i < m->label_count; i++)
+            if (m->labels[i]->label[0] && !strcmp(m->labels[i]->label, label)) {
+                parse_fail(p, DB_CONSTRAINT, "duplicate label"); return NULL;
+            }
+    }
+    if (take_keyword(p, "begin")) {
+        n->kind = PSM_BLOCK;
+        psm_label_push(m, n);
+        psm_block(m, n);
+        m->label_count--;
+    } else if (take_keyword(p, "if")) {
+        n->kind = PSM_IF;
+        m->depth++;
+        psm_if(m, n);
+        m->depth--;
+    } else if (take_keyword(p, "case")) {
+        n->kind = PSM_CASE;
+        m->depth++;
+        psm_case(m, n);
+        m->depth--;
+    } else if (take_keyword(p, "loop")) {
+        n->kind = PSM_LOOP;
+        psm_label_push(m, n);
+        m->depth++;
+        n->body = psm_list(m);
+        m->depth--;
+        m->label_count--;
+        psm_end(m, "loop", n);
+    } else if (take_keyword(p, "while")) {
+        n->kind = PSM_WHILE;
+        n->start = p->start;
+        n->end = psm_until(p, "do", NULL);
+        if (p->status == DB_OK && n->end == n->start) { parse_fail(p, DB_SYNTAX, "expected a condition"); return NULL; }
+        expect_keyword(p, "do");
+        psm_label_push(m, n);
+        m->depth++;
+        n->body = psm_list(m);
+        m->depth--;
+        m->label_count--;
+        psm_end(m, "while", n);
+    } else if (take_keyword(p, "repeat")) {
+        n->kind = PSM_REPEAT;
+        psm_label_push(m, n);
+        m->depth++;
+        n->body = psm_list(m);
+        m->depth--;
+        m->label_count--;
+        expect_keyword(p, "until");
+        n->start = p->start;
+        n->end = psm_until(p, "end", NULL);
+        if (p->status == DB_OK && n->end == n->start) { parse_fail(p, DB_SYNTAX, "expected a condition"); return NULL; }
+        psm_end(m, "repeat", n);
+    } else if (take_keyword(p, "for")) {
+        db_psm_var_t *marker;
+        n->kind = PSM_FOR;
+        marker = (db_psm_var_t *)psm_array(m, 1, sizeof(*marker));
+        if (!marker) return NULL;
+        look = *p;
+        advance(&look);
+        if (p->token == TK_NAME && keyword(&look, "as")) {
+            copy_identifier(p, marker->label);
+            advance(p);
+        }
+        look = *p;
+        advance(&look);
+        if (p->token == TK_NAME && !starts_query(p) && (keyword(&look, "cursor") || keyword(&look, "insensitive") ||
+            keyword(&look, "sensitive") || keyword(&look, "asensitive") || keyword(&look, "scroll") ||
+            keyword(&look, "no"))) {
+            advance(p);
+            while (p->status == DB_OK && !keyword(p, "cursor")) advance(p);
+            expect_keyword(p, "cursor");
+            while (p->status == DB_OK && (keyword(p, "with") || keyword(p, "without"))) {
+                advance(p);
+                if (!take_keyword(p, "hold")) expect_keyword(p, "return");
+            }
+            expect_keyword(p, "for");
+        }
+        if (p->status != DB_OK) return NULL;
+        if (!starts_query(p) && !keyword(p, "values") && p->token != TK_LPAREN) {
+            parse_fail(p, DB_SYNTAX, "FOR needs a query"); return NULL;
+        }
+        n->start = p->start;
+        n->end = psm_until(p, "do", NULL);
+        expect_keyword(p, "do");
+        if (p->status != DB_OK) return NULL;
+        marker->loop = n;
+        marker->outer = m->scope;
+        scope = m->scope;
+        m->scope = marker;
+        psm_label_push(m, n);
+        m->depth++;
+        n->body = psm_list(m);
+        m->depth--;
+        m->label_count--;
+        m->scope = scope;
+        n->cursor_slot = m->r->cursors++;
+        psm_end(m, "for", n);
+    } else if (take_keyword(p, "leave") || take_keyword(p, "iterate")) {
+        size_t i;
+        n->kind = p->sql[n->start] == 'l' || p->sql[n->start] == 'L' ? PSM_LEAVE : PSM_ITERATE;
+        copy_identifier(p, label);
+        if (p->status != DB_OK) return NULL;
+        for (i = m->label_count; i-- > 0;)
+            if (!strcmp(m->labels[i]->label, label)) break;
+        if (i == DB_NONE) { parse_fail(p, DB_NOT_FOUND, "unknown label"); return NULL; }
+        if (n->kind == PSM_ITERATE && !psm_loop_kind(m->labels[i]->kind)) {
+            parse_fail(p, DB_SYNTAX, "ITERATE needs the label of a loop"); return NULL;
+        }
+        n->target = m->labels[i];
+    } else if (take_keyword(p, "signal")) {
+        n->kind = PSM_SIGNAL;
+        psm_signal(m, n);
+    } else if (take_keyword(p, "resignal")) {
+        n->kind = PSM_RESIGNAL;
+        psm_signal(m, n);
+    } else if (take_keyword(p, "get")) {
+        n->kind = PSM_DIAGNOSTICS;
+        psm_diagnostics(m, n);
+    } else if (take_keyword(p, "open") || take_keyword(p, "close")) {
+        char name[64];
+        n->kind = p->sql[n->start] == 'o' || p->sql[n->start] == 'O' ? PSM_OPEN : PSM_CLOSE;
+        copy_identifier(p, name);
+        if (p->status != DB_OK) return NULL;
+        n->target = psm_named(m, PSM_CURSOR, name);
+        if (!n->target) { parse_fail(p, DB_NOT_FOUND, "unknown cursor"); return NULL; }
+    } else if (take_keyword(p, "fetch")) {
+        char name[64];
+        n->kind = PSM_FETCH;
+        if (take_keyword(p, "next")) expect_keyword(p, "from");
+        else if (keyword(p, "prior") || keyword(p, "first") || keyword(p, "last") || keyword(p, "absolute") ||
+                 keyword(p, "relative")) {
+            parse_fail(p, DB_SYNTAX, "a routine's cursor fetches NEXT only"); return NULL;
+        } else take_keyword(p, "from");
+        copy_identifier(p, name);
+        if (p->status != DB_OK) return NULL;
+        n->target = psm_named(m, PSM_CURSOR, name);
+        if (!n->target) { parse_fail(p, DB_NOT_FOUND, "unknown cursor"); return NULL; }
+        expect_keyword(p, "into");
+        if (p->status == DB_OK) psm_targets(m, n);
+    } else if (keyword(p, "set")) {
+        look = *p;
+        advance(&look);
+        if (look.token == TK_LPAREN) {
+            /* SET (a, b, ...) = (row) */
+            advance(p);
+            advance(p);
+            n->kind = PSM_SET;
+            n->flag = 1;
+            if (!psm_targets(m, n)) return NULL;
+            expect(p, TK_RPAREN);
+            expect(p, TK_EQ);
+            if (p->status == DB_OK && p->token != TK_LPAREN) { parse_fail(p, DB_SYNTAX, "expected a row"); return NULL; }
+            advance(p);
+            n->start = p->start;
+            n->end = scan_span(p, 0, 0);
+            expect(p, TK_RPAREN);
+        } else {
+            parser_t after;
+            after = look;
+            if (after.token == TK_NAME) advance(&after);
+            if (after.token == TK_DOT) { advance(&after); if (after.token == TK_NAME) advance(&after); }
+            if (look.token == TK_NAME && after.token == TK_EQ) {
+                advance(p);
+                n->kind = PSM_SET;
+                n->targets = (db_psm_var_t **)psm_array(m, 1, sizeof(*n->targets));
+                if (!n->targets) return NULL;
+                n->targets[0] = psm_target(m);
+                if (!n->targets[0]) return NULL;
+                n->target_count = 1;
+                expect(p, TK_EQ);
+                n->start = p->start;
+                n->end = scan_span(p, 0, 1);
+                if (p->status == DB_OK && n->end == n->start) { parse_fail(p, DB_SYNTAX, "expected a value"); return NULL; }
+            } else {
+                parse_fail(p, DB_SYNTAX, "SET in a routine assigns to a variable"); return NULL;
+            }
+        }
+    } else if (take_keyword(p, "call")) {
+        n->kind = PSM_CALL;
+        psm_call(m, n);
+    } else if (starts_query(p) || keyword(p, "values") || p->token == TK_LPAREN) {
+        n->kind = PSM_SELECT_INTO;
+        psm_select_into(m, n);
+    } else if (keyword(p, "insert") || keyword(p, "update") || keyword(p, "delete") || keyword(p, "merge") ||
+               keyword(p, "truncate")) {
+        n->end = scan_span(p, 0, 1);
+    } else if (keyword(p, "return")) {
+        parse_fail(p, DB_SYNTAX, "RETURN ends a function; a procedure uses LEAVE"); return NULL;
+    } else if (keyword(p, "create") || keyword(p, "drop") || keyword(p, "alter") || keyword(p, "grant") ||
+               keyword(p, "revoke")) {
+        parse_fail(p, DB_SYNTAX, "a routine cannot contain schema statements"); return NULL;
+    } else if (keyword(p, "commit") || keyword(p, "rollback") || keyword(p, "start") || keyword(p, "savepoint") ||
+               keyword(p, "release")) {
+        parse_fail(p, DB_SYNTAX, "a routine cannot end or start transactions"); return NULL;
+    } else if (keyword(p, "declare")) {
+        parse_fail(p, DB_SYNTAX, "declarations come first in BEGIN ... END"); return NULL;
+    } else {
+        parse_fail(p, DB_SYNTAX, "unsupported statement in a routine"); return NULL;
+    }
+    return p->status == DB_OK ? n : NULL;
+}
+
+/* A stored procedure: "PROCEDURE (parameters) characteristics body". */
+db_status_t db_routine_parse(db_t *db, const char *text, int body, db_routine_t *out)
+{
+    parser_t q;
+    psm_parse_t m;
+    function_def_t *def;
+    db_psm_var_t *v;
+    db_status_t status;
+    size_t i;
+    memset(out, 0, sizeof(*out));
+    status = db_statement_new(db, &out->owner);
+    if (status != DB_OK) return status;
+    def = (function_def_t *)db_arena_alloc(out->owner, sizeof(*def));
+    if (!def) { db_finalize(out->owner); out->owner = NULL; return db_alloc_error(db); }
+    memset(&q, 0, sizeof(q));
+    q.stmt = out->owner;
+    q.sql = text;
+    q.size = strlen(text);
+    q.position = 10;
+    out->text = text;
+    advance(&q);
+    procedure_signature(&q, def);
+    out->count = def->count;
+    out->access = def->access;
+    out->deterministic = def->deterministic;
+    for (i = 0; i < def->count; i++) {
+        out->names[i] = def->names[i];
+        out->types[i] = def->types[i];
+        out->modes[i] = def->modes[i];
+    }
+    memset(&m, 0, sizeof(m));
+    m.p = &q;
+    m.r = out;
+    for (i = 0; q.status == DB_OK && i < def->count; i++) {
+        v = (db_psm_var_t *)psm_array(&m, 1, sizeof(*v));
+        if (!v) break;
+        strcpy(v->name, def->names[i]);
+        v->type = def->types[i];
+        v->slot = out->slots++;
+        v->outer = m.scope;
+        m.scope = v;
+    }
+    out->params = (db_psm_var_t *)m.scope;
+    if (q.status == DB_OK && body) {
+        if (q.token == TK_END) q.status = db_fail(db, DB_SYNTAX, q.start, "expected a procedure body");
+        else out->body = psm_statement(&m);
+        if (q.status == DB_OK && q.token == TK_SEMI) advance(&q);
+        if (q.status == DB_OK && q.token != TK_END)
+            q.status = db_fail(db, DB_SYNTAX, q.start, "a procedure body is one statement; use BEGIN ... END");
+    }
+    if (q.status != DB_OK) {
+        status = q.status;
+        db_finalize(out->owner);
+        out->owner = NULL;
+        return status;
+    }
+    return DB_OK;
+}
+
+/* Parameters qualified by the procedure's name; set once it is known. */
+void db_routine_label(db_routine_t *r, const char *name)
+{
+    db_psm_var_t *v;
+    for (v = r->params; v; v = (db_psm_var_t *)v->outer)
+        if (strlen(name) < sizeof(v->label)) strcpy(v->label, name);
+}
+
+/* CREATE [OR REPLACE] PROCEDURE name (parameters) characteristics body */
+static void create_procedure(parser_t *p)
+{
+    db_column_t column;
+    char *text;
+    size_t begin, end;
+    db_routine_t *r;
+    db_status_t status;
+    p->stmt->kind = ST_CREATE;
+    p->stmt->no_data = 1;
+    p->stmt->table_name = object_name(p, 1);
+    if (p->status != DB_OK) return;
+    begin = p->start;
+    end = p->size;
+    while (end > begin && (space((unsigned char)p->sql[end - 1]) || p->sql[end - 1] == ';')) end--;
+    text = (char *)db_arena_alloc(p->stmt, end - begin + 11);
+    if (!text) { p->status = db_alloc_error(p->stmt->db); return; }
+    memcpy(text, "PROCEDURE ", 10);
+    memcpy(text + 10, p->sql + begin, end - begin);
+    text[10 + end - begin] = '\0';
+    /* The syntax now; db_procedure_check compiles it when it runs. */
+    r = (db_routine_t *)db_alloc(p->stmt->db, sizeof(*r));
+    if (!r) { p->status = db_alloc_error(p->stmt->db); return; }
+    status = db_routine_parse(p->stmt->db, text, 1, r);
+    if (status == DB_OK) db_routine_free(p->stmt->db, r);
+    db_free(p->stmt->db, r);
+    if (status != DB_OK) {
+        p->status = status;
+        if (p->stmt->db->error.offset >= 10) p->stmt->db->error.offset += begin - 10;
+        return;
+    }
+    while (p->status == DB_OK && p->token != TK_END) advance(p);
+    memset(&column, 0, sizeof(column));
+    column.name = "procedure";
+    column.type = DB_BOOLEAN;
+    add_column(p, &column);
+    p->stmt->view_text = text;
+}
+
+/* CALL name (arguments) (SQL:2023 15.1) */
+static void call_statement(parser_t *p)
+{
+    db_stmt_t *s;
+    db_table_t **found;
+    const char *key;
+    db_expr_t *args[DB_MAX_COLUMNS];
+    size_t n;
+    s = p->stmt;
+    s->kind = ST_CALL;
+    s->call_name = relation_name(p, NULL);
+    if (p->status != DB_OK) return;
+    key = s->call_name;
+    found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+    if (!found || !db_is_procedure(*found)) { parse_fail(p, DB_NOT_FOUND, "unknown procedure"); return; }
+    depend(p, *found);
+    db_require(s, s->call_name, NULL, PRIV_EXECUTE);
+    expect(p, TK_LPAREN);
+    n = 0;
+    while (p->status == DB_OK && p->token != TK_RPAREN) {
+        if (n == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many arguments"); return; }
+        args[n] = expression(p, 0);
+        if (!args[n]) return;
+        n++;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+    if (p->status != DB_OK) return;
+    s->call_args = (db_expr_t **)db_arena_alloc(s, (n ? n : 1) * sizeof(*s->call_args));
+    if (!s->call_args) { p->status = db_alloc_error(s->db); return; }
+    memcpy(s->call_args, args, n * sizeof(*args));
+    s->call_count = n;
+}
+
 db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
 {
     parser_t p;
@@ -10197,6 +11229,7 @@ static void parse_statement(parser_t *pp)
             role_statement(&p, 1);
         } else {
             stmt->drop_function = take_keyword(&p, "function");
+            if (!stmt->drop_function && take_keyword(&p, "procedure")) stmt->drop_function = stmt->drop_procedure = 1;
             if (!stmt->drop_function) stmt->drop_trigger = take_keyword(&p, "trigger");
             if (!stmt->drop_function && !stmt->drop_trigger) stmt->drop_domain = take_keyword(&p, "domain");
             if (!stmt->drop_function && !stmt->drop_trigger && !stmt->drop_domain)
@@ -10257,6 +11290,8 @@ static void parse_statement(parser_t *pp)
             stmt->or_replace = 1;
             if (take_keyword(&p, "function")) {
                 if (p.status == DB_OK) create_function(&p);
+            } else if (take_keyword(&p, "procedure")) {
+                if (p.status == DB_OK) create_procedure(&p);
             } else {
                 int recursive;
                 recursive = take_keyword(&p, "recursive");
@@ -10273,6 +11308,7 @@ static void parse_statement(parser_t *pp)
         else if (take_keyword(&p, "domain")) create_domain(&p);
         else if (take_keyword(&p, "assertion")) create_assertion(&p);
         else if (take_keyword(&p, "function")) create_function(&p);
+        else if (take_keyword(&p, "procedure")) create_procedure(&p);
         else if (take_keyword(&p, "trigger")) create_trigger(&p);
         else if (take_keyword(&p, "sequence")) create_sequence(&p);
         else if (keyword(&p, "index") || keyword(&p, "unique")) create_index(&p);
@@ -10294,6 +11330,7 @@ static void parse_statement(parser_t *pp)
         conflict_clause(&p);
     }
     else if (!stmt->explain_only && take_keyword(&p, "update")) modify_rows(&p, ST_UPDATE);
+    else if (!stmt->explain_only && take_keyword(&p, "call")) call_statement(&p);
     else if (!stmt->explain_only && take_keyword(&p, "merge")) merge_statement(&p);
     else if (!stmt->explain_only && take_keyword(&p, "delete")) modify_rows(&p, ST_DELETE);
     else if (!stmt->explain_only) transaction_statement(&p);

@@ -84,6 +84,7 @@ typedef struct db_value {
         struct db_window_key *order;      /* OP_AGG: an ordered aggregate's sort keys. */
         struct db_table *relation;        /* Sequence functions: the bound sequence. */
         struct { unsigned char precision, scale, smallint, fixed_char; long char_limit, cardinality; } cast;
+        struct { int type; unsigned char scale; } variable; /* OP_VARIABLE: the declared type. */
         struct db_window_def *window_def; /* Parsed OVER clause. */
         struct db_window *window;         /* Bound window call (OP_WINDOW). */
         struct db_program *program;       /* Phase-one input (OP_SLOT). */
@@ -287,6 +288,9 @@ typedef enum db_op {
     /* A correlated subquery reads an enclosing row's value through OP_OUTER;
      * the enclosing statement evaluates it as an operand of OP_SUBQUERY. */
     OP_OUTER,
+    /* An SQL variable or parameter of the running routine (SQL/PSM): index
+     * is its slot in db->frame, constant for one execution. */
+    OP_VARIABLE,
     /* A simple CASE's operand as its WHEN predicates read it (F262/F263);
      * index is the distance back to the operand's code. */
     OP_CASE_VALUE,
@@ -895,7 +899,7 @@ typedef enum db_kind {
     ST_DROP_CONSTRAINT, ST_CREATE_INDEX, ST_DROP_INDEX, ST_BEGIN, ST_COMMIT, ST_ROLLBACK,
     ST_SAVEPOINT, ST_ROLLBACK_TO, ST_RELEASE, ST_CHECKPOINT, ST_VACUUM, ST_SET_TRANSACTION,
     ST_SET_CONSTRAINTS, ST_PREPARE, ST_DEALLOCATE, ST_SET_ZONE, ST_DECLARE_CURSOR, ST_OPEN_CURSOR,
-    ST_CLOSE_CURSOR, ST_MOVE_CURSOR, ST_SET_AUTHORIZATION, ST_SET_SCHEMA, ST_AUTHORIZATION
+    ST_CLOSE_CURSOR, ST_MOVE_CURSOR, ST_SET_AUTHORIZATION, ST_SET_SCHEMA, ST_AUTHORIZATION, ST_CALL
 } db_kind_t;
 
 /* Privileges (SQL:2023 12.3): what GRANT names, as bits. */
@@ -1050,6 +1054,10 @@ struct db {
     unsigned long auth_serial;
     struct db_auth_cache *auth;
     int internal_auth;              /* Running authorization.c's own SQL. */
+    /* SQL/PSM: the running routine's variables, which OP_VARIABLE reads,
+     * and how deep CALLs nest. */
+    struct db_frame *frame;
+    size_t call_depth;
     /* Schemas (SQL:2023 4.20, 11.1): an object of schema s has the catalog
      * key "s.name", one of public the bare name; schema s itself is the
      * entry "s." (view_text "SCHEMA owner"). Unqualified names look in the
@@ -1274,6 +1282,7 @@ struct db_stmt {
     char *view_text;               /* CREATE VIEW: the stored query source. */
     int drop_view;                 /* DROP VIEW rather than DROP TABLE. */
     int drop_function;             /* DROP FUNCTION (a view-like catalog entry). */
+    int drop_procedure;            /* DROP PROCEDURE, which also sets drop_function. */
     int drop_trigger;              /* DROP TRIGGER */
     int drop_domain;               /* DROP DOMAIN */
     int drop_assertion;            /* DROP ASSERTION */
@@ -1356,6 +1365,16 @@ struct db_stmt {
     char *cursor_name;             /* Cursor statements, FETCH, and WHERE CURRENT OF. */
     db_grant_stmt_t *grant;        /* GRANT, REVOKE, CREATE ROLE, DROP ROLE. */
     db_requirement_t *requirements;  /* The privileges executing it needs... */
+    /* SQL/PSM: names no column binds may be these variables (routine.c);
+     * nested statements share them, function and view bodies do not. */
+    const struct db_psm_var *routine_scope;
+    /* CALL: the procedure, its arguments, and the OUT values it returns. */
+    char *call_name;
+    db_expr_t **call_args;
+    db_program_t **call_programs;
+    size_t call_count;
+    size_t *call_outs;             /* Per OUT column: the parameter it returns. */
+    int call_access;               /* The callee's data access, 1 NO SQL .. 4 MODIFIES; 0 unstated. */
     unsigned long auth_checked;    /* ...known held at this auth_serial (0: not yet). */
     int auth_failed;               /* Recording a requirement ran out of memory. */
     int binding_returning;         /* Binding RETURNING, whose columns the user reads. */
@@ -1765,6 +1784,8 @@ typedef struct db_signature {
     const char *body;              /* Within the stored text. */
     int null_input, deterministic;
     const char *access;            /* CONTAINS SQL, READS SQL DATA or NO SQL */
+    int procedure;                 /* A procedure: modes, and no result. */
+    int modes[DB_MAX_COLUMNS];
 } db_signature_t;
 db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *out);
 /* Whether a view is updatable: columns or expressions of one table or
@@ -1839,6 +1860,94 @@ db_status_t db_check_privileges(db_stmt_t *s);
 db_status_t db_check_owner(db_t *db, const char *key);
 db_status_t db_check_role(db_t *db, const char *role);
 db_status_t db_authorization(db_stmt_t *s);
+
+/* SQL/PSM (SQL:2023 Part 4): SQL-invoked procedures, compound statements
+ * and their control statements (routine.c; parsed by sql.c). A routine's
+ * variables live in slots of a frame; a scope is a chain of variables,
+ * innermost first, that statements compiled in it may name. */
+typedef struct db_psm_var {
+    char name[64];
+    char label[64];                /* Qualifier: block label, routine or FOR name. */
+    db_column_t type;
+    size_t slot;
+    struct db_psm *loop;           /* A FOR loop's columns: they live in the loop. */
+    const struct db_psm_var *outer;
+} db_psm_var_t;
+
+typedef struct db_frame {
+    db_value_t *values;
+    db_column_t *types;
+    size_t count;
+} db_frame_t;
+
+enum {
+    PSM_BLOCK, PSM_SQL, PSM_SET, PSM_SELECT_INTO, PSM_IF, PSM_CASE, PSM_LOOP, PSM_WHILE, PSM_REPEAT,
+    PSM_FOR, PSM_LEAVE, PSM_ITERATE, PSM_SIGNAL, PSM_RESIGNAL, PSM_CALL, PSM_OPEN, PSM_FETCH, PSM_CLOSE,
+    PSM_DIAGNOSTICS, PSM_HANDLER, PSM_CURSOR, PSM_VARIABLE, PSM_CONDITION, PSM_RETURN
+};
+
+typedef struct db_psm {
+    int kind;
+    struct db_psm *next;           /* The next statement of the list. */
+    struct db_psm *body;           /* Statements of a block, loop, branch or handler. */
+    struct db_psm **branches;      /* IF and CASE: each branch's statements, then ELSE's. */
+    size_t branch_count;
+    int has_else;
+    const db_psm_var_t *scope;     /* The innermost variable the statement may name. */
+    struct db_psm *target;         /* LEAVE, ITERATE: the statement; OPEN etc.: the cursor. */
+    char label[64];
+    size_t start, end;             /* Its text: SQL, an expression or a selector. */
+    size_t start2, end2;           /* SELECT INTO: the text after INTO's targets. */
+    db_psm_var_t **targets;        /* SET, INTO, FETCH, GET DIAGNOSTICS, OUT arguments. */
+    int *items;                    /* GET DIAGNOSTICS items; CALL: argument positions. */
+    size_t target_count;
+    db_psm_var_t *vars;            /* A block's variables (PSM_VARIABLE declarations in body). */
+    int atomic, handler, not_found, mark_set;
+    char sqlstate[6];              /* SIGNAL; a condition's SQLSTATE. */
+    char **conditions;             /* A handler's: SQLSTATEs, or "E" exception, "W" warning, "N" not found. */
+    size_t condition_count;
+    db_psm_var_t *columns;         /* FOR: its columns, typed when first compiled. */
+    size_t column_count;
+    char *text;                    /* The prepared SQL, kept for reporting. */
+    struct db_stmt *stmt;          /* Compiled when first run. */
+    size_t cursor_slot;            /* A cursor declaration's or FOR loop's place in the frame. */
+    size_t mark;                   /* An atomic block's journal mark while it runs. */
+    int flag;                      /* Handler 1 CONTINUE, 2 EXIT, 3 UNDO; simple CASE; SET of a row;
+                                    * GET STACKED DIAGNOSTICS; a condition's block depth. */
+    size_t *spans;                 /* IF and CASE: each branch's condition span. */
+    size_t number;                 /* GET DIAGNOSTICS CONDITION n. */
+    struct db_psm *chain;          /* Every node of the routine, for cleanup. */
+} db_psm_t;
+
+typedef struct db_routine {
+    char *name;
+    size_t count;                  /* Parameters. */
+    char *names[DB_MAX_COLUMNS];
+    db_column_t types[DB_MAX_COLUMNS];
+    int modes[DB_MAX_COLUMNS];     /* 1 IN, 2 OUT, 3 INOUT */
+    const char *access;            /* NO SQL, CONTAINS SQL, READS SQL DATA, MODIFIES SQL DATA, or NULL. */
+    int deterministic;
+    const char *text;              /* The stored text the offsets index. */
+    db_psm_t *body;
+    db_psm_var_t *params;
+    size_t slots, cursors;
+    struct db_stmt *owner;         /* Owns the parse's names and types. */
+    db_psm_t *nodes;               /* All of them, through chain. */
+} db_routine_t;
+
+int db_is_procedure(const db_table_t *t);
+/* The value of a routine's variable: its frame's slot, or NULL. */
+const db_value_t *db_variable(const db_t *db, size_t slot);
+/* Read a stored procedure: its signature, and its body when body. */
+db_status_t db_routine_parse(db_t *db, const char *text, int body, db_routine_t *out);
+void db_routine_label(db_routine_t *r, const char *name);
+void db_routine_free(db_t *db, db_routine_t *r);
+/* Prepare SQL whose free names may be the scope's variables. */
+db_status_t db_prepare_scoped(db_t *db, const char *sql, const db_psm_var_t *scope, db_stmt_t **out);
+/* CREATE PROCEDURE: check the body compiles; CALL: run it. */
+db_status_t db_procedure_check(db_t *db, const char *key, const char *text);
+db_status_t db_call(db_stmt_t *s);
+db_status_t db_call_prepare(db_stmt_t *s);
 db_status_t db_auth_rename(db_t *db, const char *object, const char *column, const char *new_name);
 db_status_t db_auth_each_grant(db_t *db, db_auth_grant_row_t row, void *user);
 db_status_t db_auth_each_role(db_t *db, int kind, db_auth_role_row_t row, void *user);

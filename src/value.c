@@ -138,6 +138,8 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
             result = ins->value.u.program->type;
         } else if (ins->op == OP_OUTER) {
             result = ((db_outer_ref_t *)ds_vec_at(&stmt->outer_refs, ins->index))->type;
+        } else if (ins->op == OP_VARIABLE) {
+            result = ins->value.u.variable.type;
         } else if (ins->op == OP_CASE_VALUE) {
             if (ins->index > i) return db_fail(stmt->db, DB_ERROR, 0, "invalid expression program");
             result = ((db_instruction_t *)ds_vec_at(&program->code, i - ins->index))->result_type;
@@ -443,6 +445,7 @@ static db_value_t leaf(db_stmt_t *stmt, const db_instruction_t *ins, const db_va
         return ((db_parameter_t *)ds_vec_at(&stmt->parameters, ins->index))->value;
     if (ins->op == OP_OUTER)
         return ((db_outer_ref_t *)ds_vec_at(&stmt->outer_refs, ins->index))->value;
+    if (ins->op == OP_VARIABLE) return *db_variable(stmt->db, ins->index);
     if (ins->op == OP_CASE_VALUE && stmt->case_depth) return stmt->case_values[stmt->case_depth - 1];
     return ins->value;
 }
@@ -451,7 +454,7 @@ static db_value_t leaf(db_stmt_t *stmt, const db_instruction_t *ins, const db_va
  * a bound parameter, an outer reference or a literal. */
 static int fast_leaf_op(int op)
 {
-    return op == OP_COLUMN || op == OP_PARAM || op == OP_OUTER || op == OP_LITERAL;
+    return op == OP_COLUMN || op == OP_PARAM || op == OP_OUTER || op == OP_LITERAL || op == OP_VARIABLE;
 }
 
 /* Recognize the term or conjunction ending just before end; return the
@@ -490,6 +493,7 @@ static const db_value_t *fast_value(db_stmt_t *s, const db_parameter_t *params,
     if (ins->op == OP_PARAM) return &params[ins->index].value;
     if (ins->op == OP_OUTER)
         return &((db_outer_ref_t *)ds_vec_at(&s->outer_refs, ins->index))->value;
+    if (ins->op == OP_VARIABLE) return db_variable(s->db, ins->index);
     return &ins->value;
 }
 
@@ -662,7 +666,7 @@ static db_status_t eval_branch(db_stmt_t *s, const db_program_t *p, const db_val
 
 static int integer_op(db_op_t op, size_t arity, int lazy)
 {
-    if (op == OP_COLUMN || op == OP_LITERAL || op == OP_PARAM || op == OP_OUTER) return 1;
+    if (op == OP_COLUMN || op == OP_LITERAL || op == OP_PARAM || op == OP_OUTER || op == OP_VARIABLE) return 1;
     if ((op >= OP_NEG && op <= OP_IS_NOT_UNKNOWN) || (op >= OP_ADD && op <= OP_GE) ||
         op == OP_AND || op == OP_OR) return 1;
     if (lazy && (op == OP_CASE || op == OP_SIMPLE_CASE || op == OP_COALESCE)) return 1;
@@ -699,6 +703,7 @@ static int integer_leaf(db_stmt_t *s, const db_instruction_t *ins, const db_valu
     if (ins->op == OP_COLUMN) x = row + ins->index;
     else if (ins->op == OP_PARAM) x = &((const db_parameter_t *)ds_vec_data(&s->parameters))[ins->index].value;
     else if (ins->op == OP_OUTER) x = &((const db_outer_ref_t *)ds_vec_data(&s->outer_refs))[ins->index].value;
+    else if (ins->op == OP_VARIABLE) x = db_variable(s->db, ins->index);
     else x = &ins->value;
     if (x->type != DB_INTEGER && x->type != DB_BOOLEAN && x->type != DB_NULL) return 0;
     *t = (unsigned char)x->type;

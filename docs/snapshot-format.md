@@ -192,6 +192,12 @@ INITIALLY DEFERRED`, then ` CHECK (`, the condition and a closing
 parenthesis. Its one column, `holds`, is BOOLEAN. Readers reject other
 forms; readers before 0.77.0 load it as a view that fails when used.
 
+### Procedures (0.98.0)
+
+No new records. A procedure is a catalog entry like a function: a table
+record whose view text is `PROCEDURE (parameters) characteristics body`,
+read again by every CALL, with one BOOLEAN column named `procedure`.
+
 ### Roles and privileges (0.97.0)
 
 No new records. Roles, role authorizations and privilege grants are the

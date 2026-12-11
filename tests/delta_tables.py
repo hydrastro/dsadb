@@ -365,7 +365,7 @@ def fixed(library):
     case("CREATE FUNCTION f() RETURNS INTEGER RETURN (SELECT COUNT(*) FROM OLD TABLE (DELETE FROM t) AS d)",
          "a function cannot modify SQL data")
     case("CREATE TRIGGER tr AFTER INSERT ON other FOR EACH ROW SELECT * FROM OLD TABLE (DELETE FROM t) AS d",
-         "a trigger runs INSERT, UPDATE, DELETE, MERGE, SET or SIGNAL")
+         "a trigger runs INSERT, UPDATE, DELETE, MERGE, CALL, SET or SIGNAL")
     case("SELECT * FROM t", [(1, 17, "d")])
     case("SELECT * FROM final table AS x", -4)
     case("CREATE TABLE new (n INTEGER)", [])

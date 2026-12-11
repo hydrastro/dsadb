@@ -462,6 +462,39 @@ static db_status_t function_parameter(db_stmt_t *s, db_expr_t *expr)
     return DB_OK;
 }
 
+/* In a routine's statement, a name no column or enclosing query binds may
+ * be one of its variables or parameters, the innermost first, unqualified
+ * or qualified by its block's label, the routine's name or its FOR loop's
+ * name. It reads the frame when the statement runs. */
+static int variable_named(const db_psm_var_t *v, const char *label, const db_expr_t *expr)
+{
+    return !strcmp(v->name, expr->name) && (!expr->qualifier || (label[0] && !strcmp(label, expr->qualifier)));
+}
+
+static db_status_t routine_variable(db_stmt_t *s, db_expr_t *expr)
+{
+    const db_psm_var_t *v, *found;
+    size_t j;
+    found = NULL;
+    if (expr->period_part) return DB_NOT_FOUND;
+    for (v = s->routine_scope; v && !found; v = v->outer) {
+        if (!v->loop) {
+            if (variable_named(v, v->label, expr)) found = v;
+            continue;
+        }
+        for (j = 0; j < v->loop->column_count && !found; j++)
+            if (variable_named(&v->loop->columns[j], v->label, expr)) found = &v->loop->columns[j];
+    }
+    if (!found) return DB_NOT_FOUND;
+    db_clear_error(s->db);
+    expr->op = OP_VARIABLE;
+    expr->index = found->slot;
+    db_value_clear(&expr->value);
+    expr->value.u.variable.type = (int)found->type.type;
+    expr->value.u.variable.scale = found->type.scale;
+    return DB_OK;
+}
+
 /* In a statement that changes a view, a name is one of the view's
  * columns and stands for its base-table expression. The expression is
  * put in place before binding, so the planners see base columns. */
@@ -664,6 +697,8 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
                 status = function_parameter(s, expr);
             if (status == DB_NOT_FOUND && expr->op == OP_COLUMN && s->correlated_scope)
                 status = outer_reference(s, expr);
+            if (status == DB_NOT_FOUND && expr->op == OP_COLUMN && s->routine_scope)
+                status = routine_variable(s, expr);
             if (status != DB_OK) return status;
             if (expr->op == OP_COLUMN) {
                 mark_page_column(s, expr->index);
@@ -835,7 +870,8 @@ static db_status_t bind_table(db_stmt_t *s, char *name, db_info_kind_t info, db_
         found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &name);
         if (!found) return db_fail(s->db, DB_NOT_FOUND, 0, "unknown table");
         if (db_is_function(*found))
-            return db_fail(s->db, DB_TYPE, 0, "a function is not a table");
+            return db_fail(s->db, DB_TYPE, 0, db_is_procedure(*found) ? "a procedure is not a table" :
+                           "a function is not a table");
         if (db_is_trigger(*found))
             return db_fail(s->db, DB_TYPE, 0, "a trigger is not a table");
         if (db_is_domain(*found))
@@ -1291,7 +1327,7 @@ static size_t filter_stage(db_stmt_t *s, const db_expr_t *expr)
     db_op_t op;
     const db_expr_t *arg;
     op = expr->op;
-    if (op == OP_LITERAL || op == OP_PARAM || op == OP_OUTER) return 0;
+    if (op == OP_LITERAL || op == OP_PARAM || op == OP_OUTER || op == OP_VARIABLE) return 0;
     if (op == OP_ROW_ID) return expr->index;
     if (op == OP_COLUMN) {
         i = ds_vec_size(&s->joins);
@@ -1395,7 +1431,7 @@ db_status_t db_join_add_key(db_stmt_t *s, db_join_t *join, size_t left, size_t r
  * evaluation of its subquery, which re-executes when the value changes. */
 static int is_bound_value(const db_expr_t *expr)
 {
-    return expr->op == OP_LITERAL || expr->op == OP_PARAM || expr->op == OP_OUTER;
+    return expr->op == OP_LITERAL || expr->op == OP_PARAM || expr->op == OP_OUTER || expr->op == OP_VARIABLE;
 }
 
 /* No input column, aggregate, window or subquery: the value is fixed for
@@ -1404,7 +1440,7 @@ static int constant_tree(const db_expr_t *expr, size_t depth)
 {
     const db_expr_t *arg;
     if (!expr || depth > 64) return 0;
-    if (expr->op == OP_LITERAL || expr->op == OP_PARAM || expr->op == OP_OUTER) return 1;
+    if (expr->op == OP_LITERAL || expr->op == OP_PARAM || expr->op == OP_OUTER || expr->op == OP_VARIABLE) return 1;
     if (expr->op < OP_NEG || expr->op == OP_SUBQUERY || expr->op == OP_NEXTVAL || expr->op == OP_CURRVAL ||
         expr->op == OP_SETVAL) return 0;
     for (arg = expr->left; arg; arg = arg->next)
@@ -3381,6 +3417,10 @@ db_status_t db_compile(db_stmt_t *s)
     db_program_t *program;
     db_status_t status;
     size_t i;
+    if (s->kind == ST_CALL) {
+        s->plan = "CALL";
+        return db_call_prepare(s);
+    }
     if (s->kind >= ST_BEGIN) {
         s->plan = s->kind == ST_CHECKPOINT ? "CHECKPOINT" :
                   s->kind == ST_VACUUM ? "VACUUM" : "TRANSACTION CONTROL";

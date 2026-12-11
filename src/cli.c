@@ -218,27 +218,51 @@ static int run_statement(db_t *db, const char *sql, int show_stats, query_timeou
     return 1;
 }
 
-/* Words outside quotes and comments: BEGIN ATOMIC ... END (a trigger's
- * action) keeps its semicolons, with CASE ... END inside it. */
+/* Words outside quotes and comments: in CREATE PROCEDURE, FUNCTION or
+ * TRIGGER, BEGIN ... END keeps its semicolons, with CASE ... END and the
+ * statements that end in END IF, END LOOP, END WHILE, END REPEAT, END FOR
+ * and END CASE inside it. */
 typedef struct block_state {
     char word[16];
     size_t length;
-    int begin, depth, cases;
+    int words, create, routine, depth, cases, ended;
 } block_state_t;
 
 static void block_word(block_state_t *b)
 {
+    const char *w;
     b->word[b->length < sizeof(b->word) ? b->length : sizeof(b->word) - 1] = '\0';
+    w = b->word;
     if (b->length && b->length < sizeof(b->word)) {
-        if (!strcmp(b->word, "atomic") && b->begin) b->depth++;
-        else if (b->depth && !strcmp(b->word, "case")) b->cases++;
-        else if (b->depth && !strcmp(b->word, "end")) {
-            if (b->cases) b->cases--;
-            else b->depth--;
+        if (!b->words) b->create = !strcmp(w, "create");
+        else if (b->words < 4 && b->create &&
+                 (!strcmp(w, "procedure") || !strcmp(w, "function") || !strcmp(w, "trigger"))) b->routine = 1;
+        b->words++;
+        if (b->ended == 2) {
+            b->ended = 0;
+            if (!strcmp(w, "case")) { b->length = 0; return; }
+        } else if (b->ended == 1) {
+            b->ended = 0;
+            if (strcmp(w, "if") && strcmp(w, "loop") && strcmp(w, "while") && strcmp(w, "repeat") &&
+                strcmp(w, "for") && b->depth) b->depth--;
         }
-        b->begin = !strcmp(b->word, "begin");
-    }
+        if (b->routine && !strcmp(w, "begin")) b->depth++;
+        else if (b->depth && !strcmp(w, "case")) b->cases++;
+        else if (b->depth && !strcmp(w, "end")) {
+            if (b->cases) { b->cases--; b->ended = 2; }
+            else b->ended = 1;
+        }
+    } else if (b->length) b->words++;
     b->length = 0;
+}
+
+/* At a semicolon: whether a block is still open. */
+static int block_open(block_state_t *b)
+{
+    block_word(b);
+    if (b->ended == 1 && b->depth) b->depth--;
+    b->ended = 0;
+    return b->depth != 0;
 }
 
 static void block_char(block_state_t *b, int ch)
@@ -291,7 +315,7 @@ static int run_script(db_t *db, const char *argument, int show_stats, query_time
         else if (previous == '-' && ch == '-') { comment = 1; meaningful = previous_meaningful; }
         else if (previous == '/' && ch == '*') { comment = 2; depth = 1; meaningful = previous_meaningful; ch = 0; }
         else if (ch == '\'' || ch == '"') { quote = ch; meaningful = 1; block_word(&block); }
-        else if (ch == ';' && (block_word(&block), !block.depth)) {
+        else if (ch == ';' && !block_open(&block)) {
             buffer[used] = '\0';
             if (meaningful && !run_statement(db, buffer, show_stats, timeout)) { ok = 0; break; }
             used = 0; meaningful = 0;

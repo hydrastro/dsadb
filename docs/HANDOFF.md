@@ -1,3 +1,24 @@
+# Continuing from 0.97.0
+
+Procedures: catalog entries whose view_text starts with "PROCEDURE "
+(`db_is_procedure`; `db_is_function` is true for both kinds, so every
+"not a table" check covers them — function_call and the DROP checks tell
+them apart). sql.c parses the stored text with `db_routine_parse` into
+`db_psm_t` nodes (`psm_statement` and friends; spans into the text, a
+`db_psm_var_t` scope chain per node, FOR loops as marker variables whose
+columns are filled when the loop is compiled). routine.c runs them: a
+`run_t` per CALL with a frame (`db->frame`, read by OP_VARIABLE through
+`db_variable`), `prepare_node` compiling each node's SQL with
+`db_prepare_scoped` in the procedure's schema scope (so requirements are
+the definer's), `raise` choosing handlers, `read_rows` for FOR and
+cursors. Selectors of IF, CASE, WHILE and REPEAT are one compiled
+`SELECT CASE WHEN ... THEN n ... ELSE 0 END`. CALL is ST_CALL:
+`db_call_prepare` (from db_compile) compiles its arguments and makes one
+OP_VARIABLE projection per OUT parameter, read from the callee's frame
+by `db_return_row`; db_execute wraps `db_call` in begin/end_implicit.
+Not done: functions with compound bodies (OP_CALL would run the
+interpreter), dynamic result sets, caching a parsed routine across calls.
+
 # Continuing from 0.96.0
 
 Authorization is authorization.c. State is three hidden tables

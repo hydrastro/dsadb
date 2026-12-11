@@ -879,7 +879,31 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     if (status == DB_OK && db->read_store && (stmt->kind != ST_SELECT || stmt->has_delta) &&
         stmt->kind != ST_PREPARE && stmt->kind != ST_DEALLOCATE && stmt->kind != ST_SET_ZONE &&
         stmt->kind != ST_DECLARE_CURSOR && stmt->kind != ST_CLOSE_CURSOR && stmt->kind != ST_MOVE_CURSOR &&
-        stmt->kind != ST_SET_AUTHORIZATION && stmt->kind != ST_SET_TRANSACTION && stmt->kind != ST_SET_SCHEMA)
+        stmt->kind != ST_SET_AUTHORIZATION && stmt->kind != ST_SET_TRANSACTION && stmt->kind != ST_SET_SCHEMA &&
+        stmt->kind != ST_CALL)
+        status = db_fail(db, DB_STATE, 0, "paged database is read-only");
+    if (status == DB_OK) status = db_compile(stmt);
+    db->defining = defining;
+    if (status != DB_OK) { db_finalize(stmt); return status; }
+    *out = stmt;
+    return DB_OK;
+}
+
+/* A routine's statement: names no column binds may be its variables. */
+db_status_t db_prepare_scoped(db_t *db, const char *sql, const db_psm_var_t *scope, db_stmt_t **out)
+{
+    db_stmt_t *stmt;
+    db_status_t status;
+    int defining;
+    *out = NULL;
+    db_clear_error(db);
+    status = db_statement_new(db, &stmt);
+    if (status != DB_OK) return status;
+    stmt->routine_scope = scope;
+    defining = db->defining;
+    status = db_parse(stmt, sql, strlen(sql));
+    /* A procedure reads a paged database; it cannot change it. */
+    if (status == DB_OK && db->read_store && ((stmt->kind != ST_SELECT && stmt->kind != ST_CALL) || stmt->has_delta))
         status = db_fail(db, DB_STATE, 0, "paged database is read-only");
     if (status == DB_OK) status = db_compile(stmt);
     db->defining = defining;
@@ -2111,6 +2135,8 @@ static unsigned char decimal_scale(db_stmt_t *s, db_instruction_t *ins)
         return parameter->value.type == DB_DECIMAL ? parameter->value.u.num.scale : 0;
     }
     if (ins->op == OP_OUTER) return 0;
+    if (ins->op == OP_VARIABLE)
+        return ins->value.u.variable.type == DB_DECIMAL ? ins->value.u.variable.scale : 0;
     if (ins->value.type != DB_DECIMAL) return 0;
     if (ins->op == OP_LITERAL) return ins->value.u.num.scale;
     if (ins->op == OP_CAST || ins->op == OP_TRY_CAST) return ins->value.u.cast.scale;
@@ -3203,8 +3229,10 @@ static db_status_t create_function(db_stmt_t *s)
     mark = ds_vec_size(&db->journal);
     domain = !strncmp(s->view_text, "DOMAIN ", 7);
     found = (db_table_t **)ds_rh_map_get(&db->catalog, &s->table_name);
-    if (found && (!s->or_replace || (domain ? !db_is_domain(*found) : !db_is_function(*found))))
-        return db_fail(db, DB_CONSTRAINT, 0, db_is_function(*found) ? "function already exists" :
+    if (found && (!s->or_replace || (domain ? !db_is_domain(*found) : !db_is_function(*found) ||
+                  db_is_procedure(*found) != !strncmp(s->view_text, "PROCEDURE ", 10))))
+        return db_fail(db, DB_CONSTRAINT, 0, db_is_procedure(*found) ? "procedure already exists" :
+                       db_is_function(*found) ? "function already exists" :
                        db_is_trigger(*found) ? "trigger already exists" :
                        db_is_schema(*found) ? "schema already exists" :
                        db_is_domain(*found) ? "domain already exists" :
@@ -3248,7 +3276,12 @@ static db_status_t create_function(db_stmt_t *s)
     record->table->view_text = db_copy(db, s->view_text, strlen(s->view_text));
     if (!record->table->view_text) status = db_alloc_error(db);
     else if (db_is_trigger(record->table)) db->has_triggers = 1;
-    else if (db_is_assertion(record->table)) {
+    else if (db_is_procedure(record->table)) {
+        /* Its statements must compile; it may call itself. */
+        db->defining = 1;
+        status = db_procedure_check(db, record->table->name, record->table->view_text);
+        db->defining = 0;
+    } else if (db_is_assertion(record->table)) {
         /* The database must satisfy a new assertion. */
         db->has_assertions = 1;
         db->defining = 1;
@@ -3299,6 +3332,7 @@ static char *schema_object_drop(db_t *db, const db_table_t *t)
     const char *verb;
     char *sql;
     verb = db_is_trigger(t) ? "DROP TRIGGER " : db_is_assertion(t) ? "DROP ASSERTION " :
+           db_is_procedure(t) ? "DROP PROCEDURE " :
            db_is_function(t) ? "DROP FUNCTION " : db_is_domain(t) ? "DROP DOMAIN " :
            t->sequence ? "DROP SEQUENCE " : t->view_text ? "DROP VIEW " : "DROP TABLE ";
     sql = (char *)db_alloc(db, strlen(verb) + 2 * strlen(t->name) + 16);
@@ -4133,7 +4167,10 @@ static db_status_t write_changes(db_stmt_t *stmt)
         else if (found && db_is_trigger(*found) && stmt->kind != ST_DROP)
             problem = "a trigger is not a table";
         else if (found && stmt->kind == ST_DROP && stmt->drop_function != db_is_function(*found))
-            problem = stmt->drop_function ? "not a function" : "a function; use DROP FUNCTION";
+            problem = stmt->drop_function ? (stmt->drop_procedure ? "not a procedure" : "not a function") :
+                      db_is_procedure(*found) ? "a procedure; use DROP PROCEDURE" : "a function; use DROP FUNCTION";
+        else if (found && stmt->kind == ST_DROP && stmt->drop_procedure != db_is_procedure(*found))
+            problem = stmt->drop_procedure ? "not a procedure" : "a procedure; use DROP PROCEDURE";
         else if (found && stmt->kind == ST_DROP && stmt->drop_domain != db_is_domain(*found))
             problem = stmt->drop_domain ? "not a domain" : "a domain; use DROP DOMAIN";
         else if (found && db_is_domain(*found) && stmt->kind != ST_DROP)
@@ -4153,7 +4190,7 @@ static db_status_t write_changes(db_stmt_t *stmt)
         else if (found && (*found)->sequence && (stmt->kind == ST_RENAME_COLUMN || stmt->kind == ST_TRUNCATE))
             problem = "a sequence has no columns or rows";
         else if (found && db_is_function(*found) && stmt->kind != ST_DROP)
-            problem = "a function is not a table";
+            problem = db_is_procedure(*found) ? "a procedure is not a table" : "a function is not a table";
         else if (found && stmt->drop_domain && db_domain_used(db, (*found)->name, &user, &column)) {
             sprintf(message, "domain %.63s is used by column %.63s of table %.63s", (*found)->name, column, user);
             problem = message;
@@ -4867,6 +4904,7 @@ static db_value_t bound_value(db_stmt_t *s, const db_expr_t *expr)
         return ((db_parameter_t *)ds_vec_at(&s->parameters, expr->index))->value;
     if (expr->op == OP_OUTER)
         return ((db_outer_ref_t *)ds_vec_at(&s->outer_refs, expr->index))->value;
+    if (expr->op == OP_VARIABLE) return *db_variable(s->db, expr->index);
     return expr->value;
 }
 
@@ -5706,7 +5744,23 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         stmt->position = stmt->offset;
         stmt->matched = stmt->offset;
     }
-    if (stmt->kind >= ST_BEGIN) status = db_control(stmt);
+    if (stmt->kind == ST_CALL) {
+        /* All the procedure does, or nothing: its own transaction in
+         * autocommit, a statement's undo inside one. */
+        size_t mark;
+        int implicit;
+        status = stmt->returning ? batch_create(stmt) : DB_OK;
+        if (status == DB_OK) {
+            implicit = begin_implicit(stmt->db);
+            mark = ds_vec_size(&stmt->db->journal);
+            status = db_call(stmt);
+            status = end_implicit(stmt->db, implicit, mark, status);
+        }
+        if (status == DB_OK && stmt->returning) {
+            stmt->state = ST_RUNNING;
+            return DB_OK;
+        }
+    } else if (stmt->kind >= ST_BEGIN) status = db_control(stmt);
     else if (stmt->kind != ST_SELECT && !temporary_only(stmt) &&
              (stmt->db->read_only || (!stmt->db->transaction &&
               (stmt->db->next_access_mode ? stmt->db->next_access_mode == 1 : stmt->db->session_read_only)))) {

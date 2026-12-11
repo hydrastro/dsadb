@@ -130,7 +130,7 @@ static db_status_t absorb(db_stmt_t *s, db_expr_t *expr, size_t depth)
     if (expr->op == OP_WINDOW || expr->op == OP_OUTPUT || expr->op == OP_CASE_VALUE) return DB_OK;
     if (!db_has_window(expr) && !free_case_value(expr, 0)) {
         if (expr->op == OP_LITERAL || expr->op == OP_PARAM || expr->op == OP_CLOCK ||
-            expr->op == OP_OUTER) return DB_OK;
+            expr->op == OP_OUTER || expr->op == OP_VARIABLE) return DB_OK;
         status = window_input(s, expr, &slot, NULL);
         if (status == DB_OK) expr->window_slot = slot + 1;
         return status;

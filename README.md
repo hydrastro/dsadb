@@ -1,4 +1,4 @@
-# DSA DB 0.97.0
+# DSA DB 0.98.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -43,6 +43,96 @@ every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Procedures and SQL/PSM
+
+```sql
+CREATE PROCEDURE transfer(IN src INTEGER, IN dst INTEGER, IN amount DECIMAL(10,2), OUT remaining DECIMAL(10,2))
+  MODIFIES SQL DATA
+BEGIN ATOMIC
+  DECLARE have DECIMAL(10,2);
+  DECLARE EXIT HANDLER FOR SQLSTATE '23514'
+    RESIGNAL SET MESSAGE_TEXT = 'balance cannot go negative';
+  SELECT balance INTO have FROM accounts WHERE id = src;
+  IF have < amount THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'insufficient funds';
+  END IF;
+  UPDATE accounts SET balance = balance - amount WHERE id = src;
+  UPDATE accounts SET balance = balance + amount WHERE id = dst;
+  SET remaining = have - amount;
+END;
+CALL transfer(1, 2, 30, NULL);             -- one row: remaining
+
+CREATE PROCEDURE totals(OUT report VARCHAR(200))
+BEGIN
+  DECLARE n INTEGER DEFAULT 0;
+  SET report = '';
+  each: FOR a AS SELECT id, balance FROM accounts ORDER BY id DO
+    SET n = n + 1;
+    IF a.balance > 100 THEN ITERATE each; END IF;
+    SET report = report || CAST(id AS VARCHAR(10)) || ' ';
+  END FOR each;
+END;
+```
+
+`CREATE [OR REPLACE] PROCEDURE name ([IN | OUT | INOUT] param type, ...)
+[characteristics] body` and `DROP PROCEDURE` (SQL:2023 11.60, 11.62),
+`CALL name (arguments)` (15.1) and SQL/PSM (Part 4) bodies. The
+characteristics are `LANGUAGE SQL`, `[NOT] DETERMINISTIC`, `NO SQL`,
+`CONTAINS SQL`, `READS SQL DATA`, `MODIFIES SQL DATA`, `SPECIFIC name`,
+`PARAMETER STYLE SQL`, `DYNAMIC RESULT SETS 0` and `{NEW | OLD} SAVEPOINT
+LEVEL`. A body is one statement, usually `[label:] BEGIN [[NOT] ATOMIC]
+declarations statements END [label]`, whose declarations are variables
+(`DECLARE a, b type [DEFAULT value]`), conditions (`DECLARE c CONDITION
+[FOR SQLSTATE 'xxxxx']`), cursors (`DECLARE c CURSOR FOR query`) and
+handlers (`DECLARE {CONTINUE | EXIT | UNDO} HANDLER FOR {SQLSTATE
+'xxxxx' | condition | SQLEXCEPTION | SQLWARNING | NOT FOUND}, ...
+statement`). The statements are `SET v = value` and `SET (a, b) =
+(row)`, `SELECT ... INTO v, ...`, INSERT, UPDATE, DELETE, MERGE and
+TRUNCATE, `CALL`, `IF ... THEN ... ELSEIF ... ELSE ... END IF`, both
+`CASE` statements (20000 when nothing matches and there is no ELSE),
+`[label:] LOOP`, `WHILE ... DO`, `REPEAT ... UNTIL`, `FOR [name AS] query
+DO ... END FOR`, `LEAVE label`, `ITERATE label`, `OPEN`, `FETCH [NEXT]
+[FROM] c INTO ...` and `CLOSE`, `SIGNAL` and `RESIGNAL [SQLSTATE 'xxxxx'
+| condition] [SET MESSAGE_TEXT = value]`, and `GET [CURRENT | STACKED]
+DIAGNOSTICS` with ROW_COUNT and NUMBER, or `CONDITION 1` with
+RETURNED_SQLSTATE, MESSAGE_TEXT, MESSAGE_LENGTH, CLASS_ORIGIN and
+SUBCLASS_ORIGIN.
+
+A name that no column binds is a variable or parameter, the innermost
+first: a column of a table hides a variable of its name, and `label.v`
+or `procedure.param` names one explicitly; a FOR loop's columns are
+variables of its body, also as `name.column`. Values are assigned as an
+INSERT stores them (22001, 22003). When a statement raises an exception
+or a completion condition, the innermost block with a handler for it
+runs its most specific one (an SQLSTATE or condition before the general
+classes) in that block's context: CONTINUE goes on after the statement,
+EXIT leaves the block, UNDO undoes the block's changes first (it needs
+BEGIN ATOMIC); an unhandled exception ends the call, and an unhandled
+completion condition, such as SELECT INTO or FETCH finding no row
+(02000), is noted and passed over. SELECT INTO with more than one row
+fails with 21000, cursor misuse with 24000, RESIGNAL outside a handler
+with 0K000, stacked diagnostics outside one with 0Z002.
+
+CREATE PROCEDURE compiles every statement, so a misspelled name or a
+missing table is reported then; a procedure may call itself, and calls
+nest up to 32 deep. CALL returns one row with the final values of the
+OUT and INOUT parameters, named after them, and no row when there are
+none; inside a routine an OUT argument must be a variable. A call is
+one statement: in autocommit it is a transaction, and a call that fails
+inside a transaction undoes all it did. Queries that a FOR loop or a
+cursor reads are read whole when they open, so later assignments and
+changes do not alter them. A routine that says READS SQL DATA or
+CONTAINS SQL cannot change (2F002) or read (2F004) SQL data, nor call a
+procedure that would; one that says nothing may do both. CALL needs
+EXECUTE (`GRANT EXECUTE ON PROCEDURE p`), and the body runs with the
+privileges of the procedure's schema owner. Triggers may CALL
+procedures. Procedures are catalog entries like functions, listed in
+`information_schema.routines` (`PROCEDURE`) and `parameters` with
+`parameter_mode`; the CLI keeps the semicolons of a body together. Not
+done: SQL functions with compound bodies, dynamic result sets, savepoint
+levels, scrollable cursors in routines, and SQLWARNING conditions, which
+nothing raises yet.
 
 ### Roles and privileges
 

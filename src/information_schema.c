@@ -519,8 +519,9 @@ static db_status_t describe_function(db_t *db, db_table_t *view, db_value_t *v, 
     if (status != DB_OK) { db_free(db, sig); return status; }
     if (view->info == INFO_ROUTINES) {
         v[3] = v[0]; v[4] = v[1]; v[5] = v[2];
-        v[6] = text_value("FUNCTION");
+        v[6] = text_value(sig->procedure ? "PROCEDURE" : "FUNCTION");
         type_values(&sig->returns, v + 7);
+        if (sig->procedure) for (i = 7; i < 11; i++) db_value_clear(&v[i]);
         v[11] = text_value("SQL");
         v[12] = text_value(sig->body);
         v[13] = text_value(sig->deterministic ? "YES" : "NO");
@@ -530,7 +531,7 @@ static db_status_t describe_function(db_t *db, db_table_t *view, db_value_t *v, 
     }
     for (i = 0; view->info == INFO_PARAMETERS && status == DB_OK && i < sig->count; i++) {
         v[3] = integer_value((long)i + 1);
-        v[4] = text_value("IN");
+        v[4] = text_value(sig->modes[i] == 3 ? "INOUT" : sig->modes[i] == 2 ? "OUT" : "IN");
         v[5] = text_value(sig->names[i]);
         type_values(&sig->types[i], v + 6);
         status = append(db, view, v);

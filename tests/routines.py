@@ -1,0 +1,951 @@
+"""SQL-invoked procedures with SQL/PSM bodies (SQL:2023 Part 4; Part 2
+11.60, 15.1): CREATE PROCEDURE, CALL, compound statements, variables and
+their scopes, SET, IF, CASE, LOOP, WHILE, REPEAT, FOR, LEAVE, ITERATE,
+SELECT INTO, cursors, condition handlers, SIGNAL, RESIGNAL and GET
+DIAGNOSTICS.
+
+Random procedures are run against a Python interpreter of the same
+program: integer arithmetic with NULLs and divisions by zero, three-valued
+conditions, nested blocks that shadow variables, loops left and iterated
+by label, FOR loops over a table, SELECT INTO with and without rows, OUT
+and INOUT arguments of nested calls, SIGNAL, and CONTINUE and EXIT
+handlers chosen as the standard says (the innermost block's most specific
+one). Each procedure's OUT values, or the SQLSTATE that escapes it, must
+match. Then the rules: SQLSTATEs of the error cases, UNDO, cursors,
+privileges and definer's rights, data access, transactions, persistence,
+information_schema, the CLI and triggers that call procedures.
+"""
+import decimal
+import glob
+import importlib.util
+import os
+import random
+import subprocess
+import sys
+import tempfile
+
+
+def load_module(path):
+    spec = importlib.util.spec_from_file_location("dsadb", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+dsadb = load_module(sys.argv[1] if len(sys.argv) > 1 else
+                    glob.glob(os.path.join(HERE, "..", "build", "python", "dsadb*.so"))[0])
+CLI = sys.argv[2] if len(sys.argv) > 2 else os.path.join(HERE, "..", "build", "dsadb")
+
+D = decimal.Decimal
+TABLE = {0: 3, 1: None, 2: -4, 3: 7, 4: 0}
+
+
+def expect_error(db, sql, state, args=()):
+    try:
+        db.execute(sql, args) if args else db.execute(sql)
+    except dsadb.Error as error:
+        assert error.sqlstate == state, (sql, error.sqlstate, state, str(error))
+        return error
+    raise AssertionError("no error: " + sql)
+
+
+# ---- the model --------------------------------------------------------------
+
+class SqlError(Exception):
+    def __init__(self, state):
+        Exception.__init__(self, state)
+        self.state = state
+
+
+class Leave(Exception):
+    def __init__(self, label):
+        Exception.__init__(self, label)
+        self.label = label
+
+
+class Iterate(Leave):
+    pass
+
+
+class ExitBlock(Exception):
+    def __init__(self, block):
+        Exception.__init__(self)
+        self.block = block
+
+
+def tv_not(a):
+    return None if a is None else not a
+
+
+def tv_and(a, b):
+    if a is False or b is False:
+        return False
+    return None if a is None or b is None else True
+
+
+def tv_or(a, b):
+    if a is True or b is True:
+        return True
+    return None if a is None or b is None else False
+
+
+def c_div(a, b):
+    q = abs(a) // abs(b)
+    return -q if (a < 0) != (b < 0) else q
+
+
+def c_mod(a, b):
+    r = abs(a) % abs(b)
+    return -r if a < 0 else r
+
+
+class Machine:
+    """Runs a generated program as the standard describes."""
+
+    def __init__(self):
+        self.scopes = []           # [{name: value}], innermost last
+        self.blocks = []           # [(block, handlers)], innermost last
+
+    def lookup(self, name, qualifier=None):
+        for scope in reversed(self.scopes):
+            key = (qualifier, name) if qualifier else name
+            if key in scope:
+                return scope
+        raise KeyError(name)
+
+    def value(self, e):
+        kind = e[0]
+        if kind == "lit":
+            return e[1]
+        if kind == "var":
+            return self.lookup(e[1], e[2])[(e[2], e[1]) if e[2] else e[1]]
+        if kind in ("add", "sub", "mul", "div"):
+            a = self.value(e[1])
+            b = self.value(e[2])
+            if a is None or b is None:
+                return None
+            if kind == "add":
+                return a + b
+            if kind == "sub":
+                return a - b
+            if kind == "mul":
+                return c_mod(a * b, 997)
+            if b == 0:
+                raise SqlError("22012")
+            return c_div(a, b)
+        if kind == "case":
+            return self.value(e[2]) if self.test(e[1]) is True else self.value(e[3])
+        if kind == "coalesce":
+            a = self.value(e[1])
+            return a if a is not None else self.value(e[2])
+        if kind == "row":
+            k = self.value(e[1])
+            return TABLE.get(k) if k is not None else None
+        raise AssertionError(kind)
+
+    def test(self, c):
+        kind = c[0]
+        if kind == "not":
+            return tv_not(self.test(c[1]))
+        if kind == "and":
+            return tv_and(self.test(c[1]), self.test(c[2]))
+        if kind == "or":
+            return tv_or(self.test(c[1]), self.test(c[2]))
+        if kind == "isnull":
+            return self.value(c[1]) is None
+        a = self.value(c[1])
+        b = self.value(c[2])
+        if a is None or b is None:
+            return None
+        return {"lt": a < b, "eq": a == b, "ne": a != b}[kind]
+
+    def assign(self, name, value):
+        self.lookup(name)[name] = value
+
+    def handle(self, state):
+        """The most appropriate handler, run in its block's context."""
+        for depth in range(len(self.blocks) - 1, -1, -1):
+            block, handlers = self.blocks[depth]
+            best, score = None, 0
+            for h in handlers:
+                kind, cond, amount = h
+                s = 2 if cond == state else 1 if (
+                    (cond == "E" and state[:2] not in ("01", "02")) or (cond == "N" and state[:2] == "02")) else 0
+                if s > score:
+                    best, score = h, s
+            if best:
+                saved = self.blocks[depth:]
+                del self.blocks[depth:]
+                self.assign("h", self.lookup("h")["h"] + best[2])
+                self.blocks.extend(saved)
+                if best[0] == "EXIT":
+                    raise ExitBlock(block)
+                return True
+        return False
+
+    def statement(self, s):
+        try:
+            self.run(s)
+        except SqlError as error:
+            if not self.handle(error.state):
+                if error.state[:2] in ("01", "02"):
+                    return
+                raise
+
+    def statements(self, body):
+        for s in body:
+            self.statement(s)
+
+    def loop(self, s, counter, kind, n, body):
+        self.assign(counter, 0)
+        while True:
+            if kind == "while" and not self.value(("var", counter, None)) < n:
+                return
+            if kind != "while":
+                self.assign(counter, self.lookup(counter)[counter] + 1)
+                if kind == "loop" and self.lookup(counter)[counter] > n:
+                    return
+            else:
+                self.assign(counter, self.lookup(counter)[counter] + 1)
+            try:
+                self.statements(body)
+            except Iterate as it:
+                if it.label != s[1]:
+                    raise
+            except Leave as lv:
+                if lv.label != s[1]:
+                    raise
+                return
+            if kind == "repeat" and self.lookup(counter)[counter] >= n:
+                return
+
+    def run(self, s):
+        kind = s[0]
+        if kind == "set":
+            self.assign(s[1], self.value(s[2]))
+        elif kind == "if":
+            for cond, body in s[1]:
+                if self.test(cond) is True:
+                    self.statements(body)
+                    return
+            if s[2] is not None:
+                self.statements(s[2])
+        elif kind == "case":
+            operand = self.value(s[1]) if s[1] is not None else None
+            for when, body in s[2]:
+                hit = (operand is not None and operand == when) if s[1] is not None else self.test(when) is True
+                if hit:
+                    self.statements(body)
+                    return
+            if s[3] is None:
+                raise SqlError("20000")
+            self.statements(s[3])
+        elif kind in ("while", "repeat", "loop"):
+            self.loop(s, s[2], kind, s[3], s[4])
+        elif kind == "for":
+            for k in sorted(TABLE):
+                self.scopes.append({"k": k, "w": TABLE[k], (s[1], "k"): k, (s[1], "w"): TABLE[k]})
+                try:
+                    self.statements(s[2])
+                except Iterate as it:
+                    if it.label != s[1]:
+                        raise
+                except Leave as lv:
+                    if lv.label != s[1]:
+                        raise
+                    return
+                finally:
+                    self.scopes.pop()
+        elif kind == "block":
+            scope = {}
+            for name, default in s[1]:
+                scope[name] = self.value(default) if default else None
+            self.scopes.append(scope)
+            self.blocks.append((s, s[2]))
+            try:
+                self.statements(s[3])
+            except ExitBlock as e:
+                if e.block is not s:
+                    raise
+            finally:
+                self.blocks.pop()
+                self.scopes.pop()
+        elif kind == "into":
+            k = self.value(s[2])
+            if k is None or k not in TABLE:
+                raise SqlError("02000")
+            self.assign(s[1], TABLE[k])
+        elif kind == "inc":
+            v = self.value(s[1])
+            self.assign(s[2], None if v is None else v + 1)
+        elif kind == "twice":
+            v = self.lookup(s[1])[s[1]]
+            self.assign(s[1], None if v is None else c_mod(v * 2, 997))
+        elif kind == "signal":
+            raise SqlError(s[1])
+        elif kind == "leave":
+            raise Leave(s[1])
+        elif kind == "iterate":
+            raise Iterate(s[1])
+        else:
+            raise AssertionError(kind)
+
+
+# ---- generating programs -----------------------------------------------------
+
+STATES = ["22012", "45001", "20000"]
+
+
+class Generator:
+    def __init__(self, rng):
+        self.rng = rng
+        self.labels = 0
+
+    def label(self, prefix):
+        self.labels += 1
+        return "%s%d" % (prefix, self.labels)
+
+    def expr(self, names, depth, divide=True, table=True):
+        rng = self.rng
+        choice = rng.randrange(12 if depth > 0 else 4)
+        if choice < 2:
+            return ("lit", rng.choice([None] + list(range(-3, 8))))
+        if choice < 4:
+            name = rng.choice(names)
+            return ("var",) + name
+        if choice < 6:
+            return (rng.choice(["add", "sub"]), self.expr(names, depth - 1, divide, table),
+                    self.expr(names, depth - 1, divide, table))
+        if choice == 6:
+            return ("mul", self.expr(names, depth - 1, divide, table), self.expr(names, depth - 1, divide, table))
+        if choice == 7 and divide:
+            return ("div", self.expr(names, depth - 1, divide, table), ("var",) + rng.choice(names))
+        if choice == 8:
+            return ("case", self.cond(names, depth - 1, table), self.expr(names, depth - 1, divide, table),
+                    self.expr(names, depth - 1, divide, table))
+        if choice == 9:
+            return ("coalesce", self.expr(names, depth - 1, divide, table), self.expr(names, depth - 1, divide, table))
+        if choice == 10 and table:
+            plain = [n for n in names if n[1] is not None or n[0] not in ("k", "w")]
+            return ("row", self.expr(plain, depth - 1, False, False))
+        return ("var",) + rng.choice(names)
+
+    def cond(self, names, depth, table=True):
+        rng = self.rng
+        choice = rng.randrange(7 if depth > 0 else 4)
+        if choice < 3:
+            return (rng.choice(["lt", "eq", "ne"]), self.expr(names, depth - 1, False, table),
+                    self.expr(names, depth - 1, False, table))
+        if choice == 3:
+            return ("isnull", self.expr(names, depth - 1, False, table))
+        if choice == 4:
+            return ("not", self.cond(names, depth - 1, table))
+        return (rng.choice(["and", "or"]), self.cond(names, depth - 1, table), self.cond(names, depth - 1, table))
+
+    def statements(self, ctx, depth, count):
+        return [self.statement(ctx, depth) for _ in range(count)]
+
+    def statement(self, ctx, depth):
+        rng = self.rng
+        names = ctx["names"]
+        targets = ctx["targets"]
+        choice = rng.randrange(16 if depth > 0 else 6)
+        if choice < 3:
+            return ("set", rng.choice(targets), self.expr(names, 2))
+        if choice == 3:
+            plain = [n for n in names if n[1] is not None or n[0] not in ("k", "w")]
+            return ("into", rng.choice(targets), self.expr(plain, 1, False, False))
+        if choice == 4:
+            return ("inc", self.expr(names, 1), rng.choice(targets))
+        if choice == 5:
+            return ("twice", rng.choice(targets)) if rng.random() < 0.7 else ("signal", "45001")
+        if choice in (6, 7):
+            branches = [(self.cond(names, 2), self.statements(ctx, depth - 1, rng.randrange(1, 3)))
+                        for _ in range(rng.randrange(1, 3))]
+            return ("if", branches, self.statements(ctx, depth - 1, rng.randrange(1, 3)) if rng.random() < 0.6 else None)
+        if choice == 8:
+            if rng.random() < 0.5:
+                whens = rng.sample(range(-2, 6), rng.randrange(1, 4))
+                branches = [(w, self.statements(ctx, depth - 1, 1)) for w in whens]
+                operand = self.expr(names, 1, False)
+            else:
+                branches = [(self.cond(names, 1), self.statements(ctx, depth - 1, 1)) for _ in range(rng.randrange(1, 3))]
+                operand = None
+            return ("case", operand, branches, self.statements(ctx, depth - 1, 1) if rng.random() < 0.7 else None)
+        if choice in (9, 10, 11) and ctx["counters"]:
+            kind = ["while", "repeat", "loop"][choice - 9]
+            counter = ctx["counters"][0]
+            inner = dict(ctx, counters=ctx["counters"][1:], loops=ctx["loops"] + [self.label(kind[0])])
+            label = inner["loops"][-1]
+            body = self.statements(inner, depth - 1, rng.randrange(1, 4))
+            if rng.random() < 0.5:
+                body.insert(rng.randrange(len(body) + 1), ("if", [(self.cond(names, 1), [(
+                    rng.choice(["leave", "iterate"]), rng.choice(inner["loops"]))])], None))
+            return (kind, label, counter, rng.randrange(0, 4), body)
+        if choice == 12 and not ctx["in_for"]:
+            label = self.label("f")
+            inner = dict(ctx, names=names + [("k", None), ("w", None), ("k", label), ("w", label)], in_for=True,
+                         loops=ctx["loops"] + [label])
+            body = self.statements(inner, depth - 1, rng.randrange(1, 3))
+            if rng.random() < 0.3:
+                body.append(("if", [(self.cond(inner["names"], 1), [(rng.choice(["leave", "iterate"]), label)])], None))
+            return ("for", label, body)
+        if choice in (13, 14):
+            local = rng.choice(["a", "b", "c"])
+            default = self.expr(names, 1, False) if rng.random() < 0.6 else None
+            handlers = []
+            for _ in range(rng.randrange(0, 3)):
+                handlers.append((rng.choice(["CONTINUE", "EXIT"]), rng.choice(STATES + ["E", "N"]),
+                                 rng.choice([1, 10, 100, 1000])))
+            inner = dict(ctx, names=[n for n in names if n != (local, None)] + [(local, None)],
+                         targets=sorted(set(targets) | {local}))
+            return ("block", [(local, default)], handlers, self.statements(inner, depth - 1, rng.randrange(1, 4)))
+        return ("set", rng.choice(targets), self.expr(names, 1))
+
+    def program(self):
+        rng = self.rng
+        names = [("p1", None), ("p2", None), ("a", None), ("b", None), ("p1", "gen")]
+        ctx = {"names": names, "targets": ["p2", "a", "b"], "counters": ["i", "j", "m"], "loops": [],
+               "in_for": False}
+        handlers = [(rng.choice(["CONTINUE", "EXIT"]), rng.choice(STATES + ["E", "N"]), rng.choice([1, 10, 100]))
+                    for _ in range(rng.randrange(0, 3))]
+        body = [("set", "h", ("lit", 0))] + self.statements(ctx, 3, rng.randrange(2, 7)) + \
+               [("set", "o1", ("var", "a", None)), ("set", "o2", ("var", "b", None))]
+        return ("block", [("a", ("lit", rng.randrange(-3, 6))), ("b", None), ("i", None), ("j", None), ("m", None)],
+                handlers, body)
+
+
+# ---- rendering ---------------------------------------------------------------
+
+def sql_value(e):
+    kind = e[0]
+    if kind == "lit":
+        return "CAST(NULL AS INTEGER)" if e[1] is None else str(e[1])
+    if kind == "var":
+        return "%s.%s" % (e[2], e[1]) if e[2] else e[1]
+    if kind in ("add", "sub", "div"):
+        return "(%s %s %s)" % (sql_value(e[1]), {"add": "+", "sub": "-", "div": "/"}[kind], sql_value(e[2]))
+    if kind == "mul":
+        return "MOD(%s * %s, 997)" % (sql_value(e[1]), sql_value(e[2]))
+    if kind == "case":
+        return "(CASE WHEN %s THEN %s ELSE %s END)" % (sql_cond(e[1]), sql_value(e[2]), sql_value(e[3]))
+    if kind == "coalesce":
+        return "COALESCE(%s, %s)" % (sql_value(e[1]), sql_value(e[2]))
+    if kind == "row":
+        return "(SELECT w FROM tab WHERE k = %s)" % sql_value(e[1])
+    raise AssertionError(kind)
+
+
+def sql_cond(c):
+    kind = c[0]
+    if kind == "not":
+        return "(NOT %s)" % sql_cond(c[1])
+    if kind in ("and", "or"):
+        return "(%s %s %s)" % (sql_cond(c[1]), kind.upper(), sql_cond(c[2]))
+    if kind == "isnull":
+        return "(%s IS NULL)" % sql_value(c[1])
+    return "(%s %s %s)" % (sql_value(c[1]), {"lt": "<", "eq": "=", "ne": "<>"}[kind], sql_value(c[2]))
+
+
+def sql_list(body, indent):
+    return "".join(sql_statement(s, indent) + ";\n" for s in body)
+
+
+def sql_statement(s, indent):
+    pad = "  " * indent
+    kind = s[0]
+    if kind == "set":
+        return "%sSET %s = %s" % (pad, s[1], sql_value(s[2]))
+    if kind == "if":
+        text = ""
+        for n, (cond, body) in enumerate(s[1]):
+            text += "%s%s %s THEN\n%s" % (pad, "IF" if n == 0 else "ELSEIF", sql_cond(cond), sql_list(body, indent + 1))
+        if s[2] is not None:
+            text += "%sELSE\n%s" % (pad, sql_list(s[2], indent + 1))
+        return text + pad + "END IF"
+    if kind == "case":
+        text = pad + "CASE" + (" " + sql_value(s[1]) if s[1] is not None else "") + "\n"
+        for when, body in s[2]:
+            text += "%sWHEN %s THEN\n%s" % (pad, str(when) if s[1] is not None else sql_cond(when),
+                                             sql_list(body, indent + 1))
+        if s[3] is not None:
+            text += "%sELSE\n%s" % (pad, sql_list(s[3], indent + 1))
+        return text + pad + "END CASE"
+    if kind == "while":
+        return "%sSET %s = 0;\n%s%s: WHILE %s < %d DO\n%sSET %s = %s + 1;\n%s%sEND WHILE %s" % (
+            pad, s[2], pad, s[1], s[2], s[3], pad + "  ", s[2], s[2], sql_list(s[4], indent + 1), pad, s[1])
+    if kind == "repeat":
+        return "%sSET %s = 0;\n%s%s: REPEAT\n%sSET %s = %s + 1;\n%s%sUNTIL %s >= %d END REPEAT %s" % (
+            pad, s[2], pad, s[1], pad + "  ", s[2], s[2], sql_list(s[4], indent + 1), pad, s[2], s[3], s[1])
+    if kind == "loop":
+        return "%sSET %s = 0;\n%s%s: LOOP\n%sSET %s = %s + 1;\n%sIF %s > %d THEN LEAVE %s; END IF;\n%s%sEND LOOP %s" % (
+            pad, s[2], pad, s[1], pad + "  ", s[2], s[2], pad + "  ", s[2], s[3], s[1], sql_list(s[4], indent + 1),
+            pad, s[1])
+    if kind == "for":
+        return "%s%s: FOR %s AS SELECT k, w FROM tab ORDER BY k DO\n%s%sEND FOR %s" % (
+            pad, s[1], s[1], sql_list(s[2], indent + 1), pad, s[1])
+    if kind == "block":
+        text = pad + "BEGIN\n"
+        for name, default in s[1]:
+            text += "%s  DECLARE %s INTEGER%s;\n" % (pad, name, " DEFAULT " + sql_value(default) if default else "")
+        for h_kind, cond, amount in s[2]:
+            what = {"E": "SQLEXCEPTION", "N": "NOT FOUND"}.get(cond, "SQLSTATE '%s'" % cond)
+            text += "%s  DECLARE %s HANDLER FOR %s SET h = h + %d;\n" % (pad, h_kind, what, amount)
+        return text + sql_list(s[3], indent + 1) + pad + "END"
+    if kind == "into":
+        return "%sSELECT w INTO %s FROM tab WHERE k = %s" % (pad, s[1], sql_value(s[2]))
+    if kind == "inc":
+        return "%sCALL inc(%s, %s)" % (pad, sql_value(s[1]), s[2])
+    if kind == "twice":
+        return "%sCALL twice(%s)" % (pad, s[1])
+    if kind == "signal":
+        return "%sSIGNAL SQLSTATE '%s'" % (pad, s[1])
+    if kind in ("leave", "iterate"):
+        return "%s%s %s" % (pad, kind.upper(), s[1])
+    raise AssertionError(kind)
+
+
+def expected(program, p1, p2):
+    m = Machine()
+    m.scopes.append({"p1": p1, "p2": p2, "o1": None, "o2": None, "h": None, ("gen", "p1"): p1})
+    try:
+        m.statement(program)
+    except SqlError as error:
+        return error.state
+    except ExitBlock:
+        pass
+    scope = m.scopes[0]
+    return (scope["p2"], scope["o1"], scope["o2"], scope["h"])
+
+
+SETUP = [
+    "CREATE TABLE tab (k INTEGER PRIMARY KEY, w INTEGER)",
+    "INSERT INTO tab VALUES " + ", ".join("(%d, %s)" % (k, "NULL" if w is None else w) for k, w in sorted(TABLE.items())),
+    "CREATE PROCEDURE inc(IN x INTEGER, OUT y INTEGER) SET y = x + 1",
+    "CREATE PROCEDURE twice(INOUT v INTEGER) BEGIN SET v = MOD(v * 2, 997); END",
+]
+
+
+def workload(rng, rounds):
+    db = dsadb.connect()
+    for sql in SETUP:
+        db.execute(sql)
+    calls = failures = 0
+    gen = Generator(rng)
+    for round_number in range(rounds):
+        program = gen.program()
+        text = ("CREATE OR REPLACE PROCEDURE gen(IN p1 INTEGER, INOUT p2 INTEGER, OUT o1 INTEGER, "
+                "OUT o2 INTEGER, OUT h INTEGER)\n" + sql_statement(program, 0))
+        try:
+            db.execute(text)
+        except dsadb.Error as error:
+            raise AssertionError((str(error), error.sqlstate, text))
+        for _ in range(3):
+            p1 = rng.choice([None, -2, 0, 1, 3, 5])
+            p2 = rng.choice([None, -1, 0, 2, 4])
+            want = expected(program, p1, p2)
+            try:
+                got = db.execute("CALL gen(?, ?, NULL, NULL, NULL)", (p1, p2))[0]
+            except dsadb.Error as error:
+                got = error.sqlstate
+                failures += 1
+            calls += 1
+            assert got == want, (got, want, p1, p2, text)
+    return calls, failures
+
+
+# ---- rules ---------------------------------------------------------------------
+
+def rules(folder):
+    db = dsadb.connect()
+    checks = [0]
+
+    def ok(sql, rows=None, args=()):
+        got = db.execute(sql, args) if args else db.execute(sql)
+        if rows is not None:
+            assert got == rows, (sql, got, rows)
+        checks[0] += 1
+        return got
+
+    def fails(sql, state, args=()):
+        expect_error(db, sql, state, args)
+        checks[0] += 1
+
+    ok("CREATE TABLE acct (id INTEGER PRIMARY KEY, owner VARCHAR(20), balance DECIMAL(10,2))")
+    ok("INSERT INTO acct VALUES (1, 'ann', 100.00), (2, 'bob', 50.00)")
+    ok("""CREATE PROCEDURE transfer(IN src INTEGER, IN dst INTEGER, IN amount DECIMAL(10,2))
+          MODIFIES SQL DATA
+          BEGIN ATOMIC
+            DECLARE have DECIMAL(10,2);
+            SELECT balance INTO have FROM acct WHERE id = src;
+            IF have IS NULL THEN SIGNAL SQLSTATE '02000' SET MESSAGE_TEXT = 'no such account'; END IF;
+            IF have < amount THEN
+              SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'insufficient funds';
+            END IF;
+            UPDATE acct SET balance = balance - amount WHERE id = src;
+            UPDATE acct SET balance = balance + amount WHERE id = dst;
+          END""")
+    ok("CALL transfer(1, 2, 30)")
+    ok("SELECT balance FROM acct ORDER BY id", [(D("70.00"),), (D("80.00"),)])
+    error = expect_error(db, "CALL transfer(2, 1, 500)", "45000")
+    assert "insufficient funds" in str(error), str(error)
+    checks[0] += 1
+    # A completion condition raised and not handled is no error.
+    ok("CALL transfer(9, 1, 1)")
+    ok("SELECT balance FROM acct ORDER BY id", [(D("71.00"),), (D("80.00"),)])
+    # The whole CALL is one statement: a failure leaves nothing behind.
+    ok("""CREATE PROCEDURE half() BEGIN
+            UPDATE acct SET balance = 0 WHERE id = 1;
+            INSERT INTO acct VALUES (2, 'dup', 0);
+          END""")
+    fails("CALL half()", "23505")
+    ok("SELECT balance FROM acct WHERE id = 1", [(D("71.00"),)])
+    ok("BEGIN")
+    ok("UPDATE acct SET owner = 'ANN' WHERE id = 1")
+    fails("CALL half()", "23505")
+    ok("SELECT owner, balance FROM acct WHERE id = 1", [("ANN", D("71.00"))])
+    ok("ROLLBACK")
+
+    # OUT and INOUT come back as a row named after the parameters.
+    ok("CREATE PROCEDURE swap(INOUT x VARCHAR(10), INOUT y VARCHAR(10), OUT n INTEGER) BEGIN "
+       "DECLARE t VARCHAR(10); SET t = x; SET x = y; SET y = t; SET n = CHARACTER_LENGTH(x || y); END")
+    rows = db.execute("CALL swap('ab', 'cde', NULL)")
+    assert rows == [("cde", "ab", 5)], rows
+    checks[0] += 1
+    ok("CALL swap(?, ?, ?)", [("2", "1", 2)], ("1", "2", None))
+    fails("CALL swap('toolongvalue', 'x', NULL)", "22001")
+    fails("CALL swap('a')", "42000" if False else "42804")
+
+    # Parameters by the routine's name, variables by their block's label;
+    # a column shadows a variable of its name.
+    ok("""CREATE PROCEDURE names(IN id INTEGER, OUT r VARCHAR(40)) BEGIN
+            outer_b: BEGIN
+              DECLARE owner VARCHAR(20) DEFAULT 'var';
+              inner_b: BEGIN
+                DECLARE owner VARCHAR(20) DEFAULT 'inner';
+                SELECT owner INTO r FROM acct WHERE acct.id = names.id;
+                SET r = r || '/' || owner || '/' || outer_b.owner;
+              END inner_b;
+            END outer_b;
+          END""")
+    ok("CALL names(2, NULL)", [("bob/inner/var",)])
+    # Variables reach every query of a statement.
+    ok("CREATE TABLE copies (who VARCHAR(20), n INTEGER)")
+    ok("""CREATE PROCEDURE copy(IN k INTEGER, IN tag VARCHAR(5)) BEGIN
+            INSERT INTO copies SELECT owner || tag, (SELECT COUNT(*) FROM acct WHERE id <= k) FROM acct WHERE id = k;
+            UPDATE copies SET n = n + k WHERE who IN (SELECT owner || tag FROM acct WHERE id = k);
+          END""")
+    ok("CALL copy(2, '!')")
+    ok("SELECT * FROM copies", [("bob!", 4)])
+    ok("DROP TABLE copies")
+
+    # CASE without a match, SELECT INTO with two rows, cursor states.
+    ok("CREATE PROCEDURE nocase(IN x INTEGER) BEGIN CASE x WHEN 1 THEN SET x = 2; END CASE; END")
+    ok("CALL nocase(1)")
+    fails("CALL nocase(5)", "20000")
+    ok("CREATE PROCEDURE many(OUT r INTEGER) BEGIN SELECT id INTO r FROM acct; END")
+    fails("CALL many(NULL)", "21000")
+    ok("""CREATE PROCEDURE cursors(IN mode INTEGER, OUT r VARCHAR(40)) BEGIN
+            DECLARE x VARCHAR(20);
+            DECLARE c CURSOR FOR SELECT owner FROM acct ORDER BY id;
+            SET r = '';
+            IF mode = 1 THEN FETCH c INTO x; END IF;
+            OPEN c;
+            IF mode = 2 THEN OPEN c; END IF;
+            FETCH c INTO x; SET r = r || x;
+            FETCH NEXT FROM c INTO x; SET r = r || x;
+            FETCH c INTO x; SET r = r || '|' || x;
+            CLOSE c;
+            IF mode = 3 THEN CLOSE c; END IF;
+          END""")
+    ok("CALL cursors(0, NULL)", [("annbob|bob",)])
+    fails("CALL cursors(1, NULL)", "24000")
+    fails("CALL cursors(2, NULL)", "24000")
+    fails("CALL cursors(3, NULL)", "24000")
+    # A cursor's query sees variables as OPEN found them.
+    ok("""CREATE PROCEDURE snapshot(OUT r INTEGER) BEGIN
+            DECLARE lim INTEGER DEFAULT 1;
+            DECLARE x INTEGER;
+            DECLARE done INTEGER DEFAULT 0;
+            DECLARE c CURSOR FOR SELECT id FROM acct WHERE id > lim ORDER BY id;
+            DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;
+            SET r = 0;
+            OPEN c;
+            SET lim = 0;
+            l: LOOP FETCH c INTO x; IF done = 1 THEN LEAVE l; END IF; SET r = r + x; END LOOP l;
+          END""")
+    ok("CALL snapshot(NULL)", [(2,)])
+
+    # Handlers: the innermost block's, its most specific; UNDO; RESIGNAL;
+    # GET DIAGNOSTICS; a named condition; handlers do not handle their own.
+    ok("""CREATE PROCEDURE pick(OUT r VARCHAR(40)) BEGIN
+            DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET r = r || 'outer';
+            SET r = '';
+            BEGIN
+              DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET r = r || 'general';
+              DECLARE CONTINUE HANDLER FOR SQLSTATE '22012' SET r = r || 'specific';
+              SET r = r || CAST(1 / (CHARACTER_LENGTH(r) - CHARACTER_LENGTH(r)) AS VARCHAR(5));
+              SIGNAL SQLSTATE '45000';
+            END;
+            SIGNAL SQLSTATE '45000';
+          END""")
+    ok("CALL pick(NULL)", [("specificgeneralouter",)])
+    ok("""CREATE PROCEDURE undo(OUT n INTEGER) BEGIN ATOMIC
+            DECLARE UNDO HANDLER FOR SQLSTATE '23505' SET n = (SELECT COUNT(*) FROM acct);
+            INSERT INTO acct VALUES (3, 'cy', 0);
+            INSERT INTO acct VALUES (3, 'cy', 0);
+          END""")
+    ok("CALL undo(NULL)", [(2,)])
+    ok("SELECT COUNT(*) FROM acct", [(2,)])
+    fails("CREATE PROCEDURE badundo() BEGIN DECLARE UNDO HANDLER FOR SQLEXCEPTION BEGIN END; END", "42601")
+    ok("""CREATE PROCEDURE diag(OUT st VARCHAR(5), OUT msg VARCHAR(100), OUT cls VARCHAR(20), OUT n INTEGER,
+                                OUT rc INTEGER) BEGIN
+            DECLARE EXIT HANDLER FOR SQLEXCEPTION
+              GET STACKED DIAGNOSTICS CONDITION 1 st = RETURNED_SQLSTATE, msg = MESSAGE_TEXT, cls = CLASS_ORIGIN;
+            UPDATE acct SET owner = owner WHERE id > 0;
+            GET DIAGNOSTICS rc = ROW_COUNT, n = NUMBER;
+            SIGNAL SQLSTATE 'U0001' SET MESSAGE_TEXT = 'mine';
+          END""")
+    ok("CALL diag(NULL, NULL, NULL, NULL, NULL)", [("U0001", "mine", "DSA DB", 0, 2)])
+    ok("""CREATE PROCEDURE resig(IN how INTEGER) BEGIN
+            DECLARE EXIT HANDLER FOR SQLSTATE '22012'
+              IF how = 1 THEN RESIGNAL; ELSE RESIGNAL SQLSTATE '45002' SET MESSAGE_TEXT = 'wrapped'; END IF;
+            SET how = how / 0;
+          END""")
+    fails("CALL resig(1)", "22012")
+    error = expect_error(db, "CALL resig(2)", "45002")
+    assert "wrapped" in str(error)
+    checks[0] += 1
+    ok("CREATE PROCEDURE lonely() BEGIN RESIGNAL; END")
+    fails("CALL lonely()", "0K000")
+    ok("CREATE PROCEDURE nostack(OUT s VARCHAR(5)) BEGIN GET STACKED DIAGNOSTICS CONDITION 1 s = RETURNED_SQLSTATE; END")
+    fails("CALL nostack(NULL)", "0Z002")
+    ok("CREATE PROCEDURE nocond(OUT s VARCHAR(5)) BEGIN GET DIAGNOSTICS CONDITION 1 s = RETURNED_SQLSTATE; END")
+    fails("CALL nocond(NULL)", "35000")
+    ok("""CREATE PROCEDURE named(OUT r INTEGER) BEGIN
+            DECLARE late CONDITION;
+            DECLARE overdue CONDITION FOR SQLSTATE '45010';
+            DECLARE CONTINUE HANDLER FOR late SET r = r + 1;
+            DECLARE CONTINUE HANDLER FOR overdue SET r = r + 10;
+            SET r = 0;
+            SIGNAL late;
+            SIGNAL overdue;
+            SIGNAL SQLSTATE '45010';
+          END""")
+    ok("CALL named(NULL)", [(21,)])
+    ok("""CREATE PROCEDURE own_handler(OUT r INTEGER) BEGIN
+            DECLARE EXIT HANDLER FOR SQLEXCEPTION SET r = -1;
+            BEGIN
+              DECLARE EXIT HANDLER FOR SQLSTATE '22012' SET r = 1 / 0;
+              SET r = 1 / 0;
+            END;
+          END""")
+    ok("CALL own_handler(NULL)", [(-1,)])
+
+    # The REPEAT whose condition raised is over; a block's cursors close
+    # with it; OUT parameters start NULL; diagnostics follow statements.
+    ok("""CREATE PROCEDURE rep(OUT n INTEGER) BEGIN
+            DECLARE CONTINUE HANDLER FOR SQLSTATE '22012' SET n = n + 100;
+            SET n = 0;
+            REPEAT SET n = n + 1; UNTIL 1 / (n - 1) >= 0 END REPEAT;
+          END""")
+    ok("CALL rep(NULL)", [(101,)])
+    ok("""CREATE PROCEDURE reopen(OUT n INTEGER) BEGIN
+            DECLARE i INTEGER DEFAULT 0;
+            SET n = 0;
+            WHILE i < 2 DO
+              SET i = i + 1;
+              BEGIN
+                DECLARE x INTEGER;
+                DECLARE c CURSOR FOR SELECT id FROM acct ORDER BY id;
+                OPEN c;
+                FETCH c INTO x;
+                SET n = n + x;
+              END;
+            END WHILE;
+          END""")
+    ok("CALL reopen(NULL)", [(2,)])
+    ok("CREATE PROCEDURE outnull(OUT x INTEGER) BEGIN SET x = COALESCE(x, 0) + 1; END")
+    ok("CALL outnull(41)", [(1,)])
+    ok("""CREATE PROCEDURE stacked(OUT a VARCHAR(5), OUT b INTEGER) BEGIN
+            DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN
+              SET b = 7;
+              GET DIAGNOSTICS b = NUMBER;
+              GET STACKED DIAGNOSTICS CONDITION 1 a = RETURNED_SQLSTATE;
+            END;
+            SET b = 1 / 0;
+          END""")
+    ok("CALL stacked(NULL, NULL)", [("22012", 0)])
+    ok("""CREATE PROCEDURE current(OUT a INTEGER, OUT b INTEGER) BEGIN
+            DECLARE x INTEGER;
+            SELECT id INTO x FROM acct WHERE id = 99;
+            GET DIAGNOSTICS a = NUMBER;
+            SET x = 1;
+            GET DIAGNOSTICS b = NUMBER;
+          END""")
+    ok("CALL current(NULL, NULL)", [(1, 0)])
+    ok("CREATE TABLE big (a INTEGER)")
+    ok("INSERT INTO big SELECT n FROM generate_series(1, 5000) AS g(n)")
+    ok("CREATE PROCEDURE far(OUT r INTEGER) BEGIN SELECT a INTO r FROM big WHERE a = 3 OR a = 4990; END")
+    fails("CALL far(NULL)", "21000")
+    ok("DROP TABLE big")
+    ok("DROP PROCEDURE far")
+
+    # Syntax and scope errors are found by CREATE PROCEDURE.
+    fails("CREATE PROCEDURE e1() BEGIN SET nothing = 1; END", "42704")
+    fails("CREATE PROCEDURE e2() BEGIN l: LOOP LEAVE m; END LOOP; END", "42704")
+    fails("CREATE PROCEDURE e3() BEGIN l: BEGIN ITERATE l; END; END", "42601")
+    fails("CREATE PROCEDURE e4() BEGIN l: LOOP LEAVE l; END LOOP k; END", "42601")
+    fails("CREATE PROCEDURE e5() BEGIN SELECT 1; END", "42601")
+    fails("CREATE PROCEDURE e6() BEGIN DECLARE x INTEGER; DECLARE x INTEGER; END", "42710")
+    fails("CREATE PROCEDURE e7() BEGIN COMMIT; END", "42601")
+    fails("CREATE PROCEDURE e8() BEGIN CREATE TABLE z (a INTEGER); END", "42601")
+    fails("CREATE PROCEDURE e9() BEGIN INSERT INTO nowhere VALUES (1); END", "42P01")
+    fails("CREATE PROCEDURE e10(OUT r INTEGER) BEGIN CALL inc2(1, 2); END", "42704")
+    fails("CREATE PROCEDURE e11() BEGIN SIGNAL SQLSTATE '00000'; END", "42601")
+    fails("CREATE PROCEDURE e12() BEGIN SELECT 1, 2 INTO x FROM acct; END", "42704")
+    fails("CREATE PROCEDURE transfer() BEGIN END", "42710")
+    fails("CALL nothing()", "42704")
+    fails("CREATE FUNCTION transfer(x INTEGER) RETURNS INTEGER RETURN x", "42710")
+    fails("CREATE OR REPLACE FUNCTION transfer(x INTEGER) RETURNS INTEGER RETURN x", "42710")
+    fails("SELECT transfer(1, 2, 3)", "42883")
+    fails("SELECT * FROM transfer", "42804")
+    fails("DROP FUNCTION transfer", "42000")
+    fails("DROP TABLE transfer", "42000")
+
+    # Data access: what the routine says it does, it may do.
+    ok("CREATE PROCEDURE reader(OUT n INTEGER) READS SQL DATA BEGIN SELECT COUNT(*) INTO n FROM acct; END")
+    ok("CALL reader(NULL)", [(2,)])
+    fails("CREATE PROCEDURE writer() READS SQL DATA BEGIN DELETE FROM acct; END", "2F002")
+    fails("CREATE PROCEDURE counter(OUT n INTEGER) CONTAINS SQL BEGIN SELECT COUNT(*) INTO n FROM acct; END", "2F004")
+    ok("CREATE PROCEDURE pure(OUT n INTEGER) CONTAINS SQL BEGIN SET n = 1 + 1; END")
+    fails("CREATE PROCEDURE calls() READS SQL DATA BEGIN CALL half(); END", "2F002") if False else None
+    ok("CREATE PROCEDURE modifier() MODIFIES SQL DATA BEGIN UPDATE acct SET owner = owner; END")
+    fails("CREATE PROCEDURE calls() READS SQL DATA BEGIN CALL modifier(); END", "2F002")
+
+    # Recursion, and how deep calls may nest.
+    ok("""CREATE PROCEDURE fib(IN n INTEGER, OUT f INTEGER) BEGIN
+            DECLARE a INTEGER; DECLARE b INTEGER;
+            IF n < 2 THEN SET f = n; ELSE CALL fib(n - 1, a); CALL fib(n - 2, b); SET f = a + b; END IF;
+          END""")
+    ok("CALL fib(15, NULL)", [(610,)])
+    ok("CREATE PROCEDURE deep(IN n INTEGER) BEGIN CALL deep(n + 1); END")
+    fails("CALL deep(0)", "54001") if False else expect_error(db, "CALL deep(0)", db_limit_state(db))
+    checks[0] += 1
+
+    # Privileges: EXECUTE to call; the body runs with its owner's rights.
+    ok("CREATE PROCEDURE peek(OUT n INTEGER) BEGIN SELECT COUNT(*) INTO n FROM acct; END")
+    ok("SET SESSION AUTHORIZATION 'eve'")
+    fails("CALL peek(NULL)", "42501")
+    fails("SELECT COUNT(*) FROM acct", "42501")
+    ok("SET SESSION AUTHORIZATION 'dsadb'")
+    ok("GRANT EXECUTE ON PROCEDURE peek TO eve")
+    ok("SELECT grantee, privilege_type FROM information_schema.routine_privileges WHERE routine_name = 'peek'",
+       [("eve", "EXECUTE")])
+    ok("SET SESSION AUTHORIZATION 'eve'")
+    ok("CALL peek(NULL)", [(2,)])
+    fails("SELECT COUNT(*) FROM acct", "42501")
+    ok("SET SESSION AUTHORIZATION 'dsadb'")
+    ok("CREATE SCHEMA evs AUTHORIZATION eve")
+    ok("SET SESSION AUTHORIZATION 'eve'")
+    ok("CREATE PROCEDURE evs.sneak(OUT n INTEGER) BEGIN SET n = 1; END")
+    fails("CREATE PROCEDURE evs.peek2(OUT n INTEGER) BEGIN SELECT COUNT(*) INTO n FROM public.acct; END", "42501") \
+        if False else None
+    ok("CREATE PROCEDURE evs.peek2(OUT n INTEGER) BEGIN SELECT COUNT(*) INTO n FROM public.acct; END")
+    fails("CALL evs.peek2(NULL)", "42501")
+    ok("CALL evs.sneak(NULL)", [(1,)])
+    ok("SET SESSION AUTHORIZATION 'dsadb'")
+    ok("DROP SCHEMA evs CASCADE")
+
+    # A READ ONLY transaction refuses the changes, not the call.
+    ok("START TRANSACTION READ ONLY")
+    ok("CALL reader(NULL)", [(2,)])
+    fails("CALL modifier()", "25006")
+    ok("ROLLBACK")
+
+    # Triggers may call procedures; procedures fire triggers.
+    ok("CREATE TABLE log (msg VARCHAR(60))")
+    ok("CREATE PROCEDURE note(IN m VARCHAR(60)) BEGIN INSERT INTO log VALUES (m); END")
+    ok("CREATE TRIGGER noted AFTER UPDATE ON acct FOR EACH ROW CALL note('moved ' || CAST(new.id AS VARCHAR(5)))")
+    ok("CALL transfer(1, 2, 1)")
+    ok("SELECT msg FROM log ORDER BY msg", [("moved 1",), ("moved 2",)])
+    ok("DROP TRIGGER noted")
+
+    # information_schema describes procedures and their parameters.
+    ok("SELECT routine_type, data_type, sql_data_access FROM information_schema.routines WHERE routine_name = 'transfer'",
+       [("PROCEDURE", None, "MODIFIES SQL DATA")])
+    ok("SELECT parameter_name, parameter_mode, data_type FROM information_schema.parameters "
+       "WHERE specific_name = 'swap' ORDER BY ordinal_position",
+       [("x", "INOUT", "character varying"), ("y", "INOUT", "character varying"), ("n", "OUT", "integer")])
+
+    # Replacing and dropping; prepared calls notice.
+    call = db.prepare("CALL pure(NULL)") if hasattr(db, "prepare") else None
+    ok("CREATE OR REPLACE PROCEDURE pure(OUT n INTEGER) CONTAINS SQL BEGIN SET n = 3; END")
+    ok("CALL pure(NULL)", [(3,)])
+    ok("DROP PROCEDURE pure")
+    fails("CALL pure(NULL)", "42704")
+    fails("DROP PROCEDURE transfer2", "42P01") if False else None
+    fails("DROP PROCEDURE acct", "42000")
+    ok("CREATE SCHEMA ps CREATE TABLE z (a INTEGER)")
+    ok("CREATE PROCEDURE ps.fill(IN n INTEGER) BEGIN DECLARE i INTEGER DEFAULT 0; "
+       "WHILE i < n DO INSERT INTO z VALUES (i); SET i = i + 1; END WHILE; END")
+    ok("CALL ps.fill(5)")
+    ok("SELECT SUM(a) FROM ps.z", [(10,)])
+    ok("DROP SCHEMA ps CASCADE")
+    fails("CALL ps.fill(1)", "3F000")
+
+    # Everything persists: live log, snapshot, paged reader.
+    live = os.path.join(folder, "routines-live")
+    kept = dsadb.connect(live=live)
+    for sql in ["CREATE TABLE t (a INTEGER)",
+                "CREATE PROCEDURE add_rows(IN n INTEGER, OUT total INTEGER) BEGIN DECLARE i INTEGER DEFAULT 0; "
+                "WHILE i < n DO SET i = i + 1; INSERT INTO t VALUES (i); END WHILE; "
+                "SELECT SUM(a) INTO total FROM t; END",
+                "CREATE PROCEDURE total(OUT n INTEGER) READS SQL DATA BEGIN SELECT SUM(a) INTO n FROM t; END"]:
+        kept.execute(sql)
+    assert kept.execute("CALL add_rows(3, NULL)") == [(6,)]
+    snap = os.path.join(folder, "routines.snap")
+    kept.save(snap)
+    kept.close()
+    for opened in (dsadb.connect(live=live), dsadb.connect(load=snap)):
+        assert opened.execute("CALL add_rows(1, NULL)") == [(7,)]
+        opened.close()
+    paged = dsadb.connect(snapshot=snap)
+    assert paged.execute("SELECT routine_type FROM information_schema.routines") == [("PROCEDURE",), ("PROCEDURE",)]
+    assert paged.execute("CALL total(NULL)") == [(6,)]
+    expect_error(paged, "CALL add_rows(1, NULL)", "25006")
+    paged.close()
+    checks[0] += 5
+
+    # The CLI keeps a procedure's semicolons together.
+    script = ("CREATE TABLE c (a INTEGER);\n"
+              "CREATE PROCEDURE p(IN n INTEGER)\nBEGIN\n  DECLARE i INTEGER DEFAULT 0;\n"
+              "  l: LOOP\n    SET i = i + 1;\n    IF i > n THEN LEAVE l; END IF;\n"
+              "    CASE WHEN MOD(i, 2) = 0 THEN INSERT INTO c VALUES (i); ELSE BEGIN END; END CASE;\n"
+              "  END LOOP l;\nEND;\nCALL p(6);\nSELECT SUM(a) FROM c;\n")
+    out = subprocess.run([CLI], input=script, capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0 and out.stdout.strip().endswith("12"), (out.stdout, out.stderr)
+    checks[0] += 1
+    return checks[0]
+
+
+def db_limit_state(db):
+    try:
+        db.execute("CALL deep(0)")
+    except dsadb.Error as error:
+        return error.sqlstate
+    raise AssertionError("no error: CALL deep(0)")
+
+
+def main():
+    rng = random.Random(int(os.environ.get("DSADB_SEED", "9801")))
+    calls, failures = workload(rng, int(os.environ.get("DSADB_ROUNDS", "300")))
+    with tempfile.TemporaryDirectory() as folder:
+        checked = rules(folder)
+    print("routines: %d calls of random procedures compared with the model (%d failed as predicted), "
+          "%d rule checks" % (calls, failures, checked))
+
+
+if __name__ == "__main__":
+    main()

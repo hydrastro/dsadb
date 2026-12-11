@@ -1,0 +1,1056 @@
+/* SQL-invoked procedures (SQL:2023 Part 2 11.60 and 15.1) with SQL/PSM
+ * bodies (Part 4): compound statements, variables, conditions, handlers,
+ * cursors, assignment, IF, CASE, LOOP, WHILE, REPEAT, FOR, LEAVE,
+ * ITERATE, SIGNAL, RESIGNAL and GET DIAGNOSTICS.
+ *
+ * A CALL reads the stored text again (sql.c parses it into db_psm_t
+ * nodes), gives the routine a frame of variable slots, and runs the
+ * nodes. Each node's SQL is prepared when first reached, with the node's
+ * scope, so names no column binds become OP_VARIABLE reads of the frame
+ * (plan.c). Queries that a loop or a cursor reads while other statements
+ * run are read whole first: what they return is fixed when they open. */
+#include "internal.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static const db_value_t no_value;
+
+const db_value_t *db_variable(const db_t *db, size_t slot)
+{
+    if (!db->frame || slot >= db->frame->count) return &no_value;
+    return &db->frame->values[slot];
+}
+
+/* A condition: what an exception or completion left in the diagnostics
+ * area, and for SIGNAL of a condition without an SQLSTATE its name. */
+typedef struct condition {
+    int active;
+    db_status_t code;
+    char sqlstate[6];
+    char message[192];
+    char user[64];
+} condition_t;
+
+typedef struct rows {
+    db_value_t **row;
+    size_t count, width, next;
+    int open;
+} rows_t;
+
+typedef struct run {
+    db_t *db;
+    db_routine_t *r;
+    const char *key;               /* The procedure's catalog key. */
+    db_frame_t frame;
+    rows_t *cursors;
+    int checking;                  /* CREATE PROCEDURE: compile, do not run. */
+    int control;                   /* 1 LEAVE, 2 ITERATE, 3 an EXIT handler's exit. */
+    const db_psm_t *target;
+    size_t row_count;
+    condition_t current;
+    condition_t stacked[16];
+    size_t handling;
+    db_psm_t *blocks[64];          /* Blocks being run, innermost last. */
+    size_t block_count;
+    char user[64];                 /* The condition SIGNAL just raised, if declared without SQLSTATE. */
+} run_t;
+
+enum { LEAVING = 1, ITERATING, EXITING };
+
+static db_status_t run_list(run_t *x, db_psm_t *n);
+static db_status_t run_statement(run_t *x, db_psm_t *n);
+
+/* ---- frames ------------------------------------------------------------- */
+
+static db_status_t frame_grow(run_t *x, size_t count)
+{
+    db_value_t *values;
+    db_column_t *types;
+    if (count <= x->frame.count) return DB_OK;
+    values = (db_value_t *)db_calloc(x->db, count, sizeof(*values));
+    types = (db_column_t *)db_calloc(x->db, count, sizeof(*types));
+    if (!values || !types) {
+        db_free(x->db, values);
+        db_free(x->db, types);
+        return db_alloc_error(x->db);
+    }
+    if (x->frame.count) {
+        memcpy(values, x->frame.values, x->frame.count * sizeof(*values));
+        memcpy(types, x->frame.types, x->frame.count * sizeof(*types));
+    }
+    db_free(x->db, x->frame.values);
+    db_free(x->db, x->frame.types);
+    x->frame.values = values;
+    x->frame.types = types;
+    x->frame.count = count;
+    return DB_OK;
+}
+
+/* Store assignment (9.2) to a variable of its declared type. */
+static db_status_t assign(run_t *x, const db_psm_var_t *v, const db_value_t *value)
+{
+    db_value_t cell;
+    db_status_t status;
+    if (value->type == DB_NULL) db_value_clear(&cell);
+    else {
+        status = db_copy_cell(x->db, &v->type, value, &cell);
+        if (status != DB_OK) return status;
+    }
+    db_value_release(x->db, &x->frame.values[v->slot]);
+    x->frame.values[v->slot] = cell;
+    return DB_OK;
+}
+
+/* A value the frame owns, as it is (FOR columns, cursor rows). */
+static db_status_t own(db_t *db, const db_value_t *value, db_value_t *out)
+{
+    *out = *value;
+    if (db_is_string(value->type)) {
+        out->u.basic.text.data = value->u.basic.text.size ?
+            db_copy(db, value->u.basic.text.data, value->u.basic.text.size) : db_copy(db, "", 0);
+        if (!out->u.basic.text.data) { db_value_clear(out); return db_alloc_error(db); }
+    }
+    return DB_OK;
+}
+
+static void rows_clear(db_t *db, rows_t *r)
+{
+    size_t i, j;
+    for (i = 0; i < r->count; i++) {
+        for (j = 0; j < r->width; j++) db_value_release(db, &r->row[i][j]);
+        db_free(db, r->row[i]);
+    }
+    db_free(db, r->row);
+    memset(r, 0, sizeof(*r));
+}
+
+/* ---- conditions --------------------------------------------------------- */
+
+static void capture(run_t *x, condition_t *c)
+{
+    memset(c, 0, sizeof(*c));
+    c->active = 1;
+    c->code = x->db->error.code;
+    memcpy(c->sqlstate, x->db->error.sqlstate, 6);
+    if (!c->sqlstate[0]) strcpy(c->sqlstate, "HY000");
+    strcpy(c->message, x->db->error.message);
+}
+
+static int completion(const char *sqlstate)
+{
+    return !strncmp(sqlstate, "01", 2) || !strncmp(sqlstate, "02", 2);
+}
+
+/* 2 when handler h names the condition, 1 when its class, 0 when not. */
+static int handles(const db_psm_t *h, const condition_t *c)
+{
+    size_t i;
+    int best;
+    best = 0;
+    for (i = 0; i < h->condition_count; i++) {
+        const char *v;
+        v = h->conditions[i];
+        if (!strcmp(v, "E")) { if (!completion(c->sqlstate) && best < 1) best = 1; }
+        else if (!strcmp(v, "W")) { if (!strncmp(c->sqlstate, "01", 2) && best < 1) best = 1; }
+        else if (!strcmp(v, "N")) { if (!strncmp(c->sqlstate, "02", 2) && best < 1) best = 1; }
+        else if (v[0] == ':') { if (c->user[0] && !strcmp(v + 1, c->user)) best = 2; }
+        else if (!strcmp(v, c->sqlstate) && !c->user[0]) best = 2;
+    }
+    return best;
+}
+
+/* An exception or completion condition from the statement running: the
+ * most appropriate handler of the innermost block that has one runs, in
+ * that block's context; CONTINUE goes on after the statement, EXIT leaves
+ * the block, UNDO undoes it first. Without one an exception goes up and a
+ * completion condition is noted. */
+static db_status_t raise(run_t *x, db_status_t status)
+{
+    condition_t c;
+    db_psm_t *block, *h, *best, *saved[64];
+    size_t b, i, saved_count;
+    int score, best_score;
+    db_t *db;
+    db = x->db;
+    if (status == DB_NOMEM || status == DB_CANCELLED || status == DB_CORRUPT || status == DB_IO) return status;
+    capture(x, &c);
+    strcpy(c.user, x->user);
+    x->user[0] = '\0';
+    x->current = c;
+    best = NULL;
+    block = NULL;
+    best_score = 0;
+    for (b = x->block_count; b-- > 0;) {
+        block = x->blocks[b];
+        for (h = block->body; h && (h->kind == PSM_VARIABLE || h->kind == PSM_CONDITION || h->kind == PSM_CURSOR ||
+             h->kind == PSM_HANDLER); h = h->next) {
+            if (h->kind != PSM_HANDLER) continue;
+            score = handles(h, &c);
+            if (score > best_score) { best = h; best_score = score; }
+        }
+        if (best) break;
+    }
+    if (!best) {
+        if (completion(c.sqlstate) && status != DB_OK) {
+            db_clear_error(db);
+            return DB_OK;
+        }
+        return status;
+    }
+    db_clear_error(db);
+    if (best->flag == 3) db_undo_to(db, block->mark);
+    if (x->handling == sizeof(x->stacked) / sizeof(*x->stacked))
+        return db_fail(db, DB_LIMIT, 0, "handlers nest too deeply");
+    x->stacked[x->handling++] = c;
+    /* The handler runs in its block's context: the blocks inside are not
+     * active, nor are the block's own handlers. */
+    saved_count = x->block_count - b;
+    for (i = 0; i < saved_count; i++) saved[i] = x->blocks[b + i];
+    x->block_count = b;
+    status = run_statement(x, best->body);
+    for (i = 0; i < saved_count; i++) x->blocks[b + i] = saved[i];
+    x->block_count = b + saved_count;
+    x->handling--;
+    if (status != DB_OK) return status;
+    if (x->control) return DB_OK;
+    if (best->flag != 1) {
+        x->control = EXITING;
+        x->target = block;
+    }
+    return DB_OK;
+}
+
+static db_status_t fail_state(run_t *x, const char *sqlstate, db_status_t code, const char *message)
+{
+    return db_fail_state(x->db, sqlstate, code, 0, message);
+}
+
+/* ---- compiling ---------------------------------------------------------- */
+
+static char *text_of(run_t *x, const char *prefix, size_t start, size_t end, const char *middle,
+                     size_t start2, size_t end2, const char *suffix)
+{
+    char *sql;
+    size_t a, b, n;
+    a = end - start;
+    b = end2 - start2;
+    n = strlen(prefix) + a + strlen(middle) + b + strlen(suffix);
+    sql = (char *)db_alloc(x->db, n + 1);
+    if (!sql) return NULL;
+    strcpy(sql, prefix);
+    memcpy(sql + strlen(prefix), x->r->text + start, a);
+    sql[strlen(prefix) + a] = '\0';
+    strcat(sql, middle);
+    n = strlen(sql);
+    memcpy(sql + n, x->r->text + start2, b);
+    sql[n + b] = '\0';
+    strcat(sql, suffix);
+    return sql;
+}
+
+static db_status_t prepare_text(run_t *x, const db_psm_var_t *scope, char *sql, db_stmt_t **out)
+{
+    db_scope_t saved;
+    db_status_t status;
+    if (!sql) return db_alloc_error(x->db);
+    db_scope_enter(x->db, &saved, x->key);
+    status = db_prepare_scoped(x->db, sql, scope, out);
+    db_scope_leave(x->db, &saved);
+    db_free(x->db, sql);
+    return status;
+}
+
+static int starts_word(const char *text, const char *word)
+{
+    size_t i;
+    for (i = 0; word[i]; i++) {
+        int ch;
+        ch = (unsigned char)text[i];
+        if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+        if (ch != word[i]) return 0;
+    }
+    return !((text[i] >= 'a' && text[i] <= 'z') || (text[i] >= 'A' && text[i] <= 'Z') || text[i] == '_' ||
+             (text[i] >= '0' && text[i] <= '9'));
+}
+
+static int changes_data(const db_stmt_t *s)
+{
+    return s->kind == ST_INSERT || s->kind == ST_UPDATE || s->kind == ST_DELETE || s->kind == ST_MERGE ||
+           s->kind == ST_TRUNCATE;
+}
+
+/* What the routine's SQL-data access indication allows (11.60). */
+static db_status_t access_check(run_t *x, const db_stmt_t *s, int reads)
+{
+    const char *access;
+    access = x->r->access;
+    if (!access || !strcmp(access, "MODIFIES SQL DATA")) return DB_OK;
+    if (changes_data(s)) return fail_state(x, "2F002", DB_STATE, "modifying SQL-data not permitted");
+    if (reads && strcmp(access, "READS SQL DATA") && (s->table || s->sources || ds_vec_size(&s->joins)))
+        return fail_state(x, "2F004", DB_STATE, "reading SQL-data not permitted");
+    return DB_OK;
+}
+
+/* A node's statement, prepared the first time it runs. */
+static db_status_t prepare_node(run_t *x, db_psm_t *n)
+{
+    db_stmt_t *s;
+    db_status_t status;
+    size_t i, k, branches;
+    char *sql;
+    if (n->stmt) return DB_OK;
+    switch (n->kind) {
+    case PSM_SQL:
+        status = prepare_text(x, n->scope, text_of(x, "", n->start, n->end, "", 0, 0, ""), &n->stmt);
+        if (status == DB_OK && db_column_count(n->stmt))
+            status = db_fail(x->db, DB_SYNTAX, 0, "a query in a routine needs INTO or a cursor");
+        if (status == DB_OK) status = access_check(x, n->stmt, 1);
+        return status;
+    case PSM_SET:
+        if (n->flag) {
+            /* SET (a, b) = (row): the row's values, or its query's. */
+            const char *t;
+            t = x->r->text + n->start;
+            while (*t == ' ' || *t == '\t' || *t == '\n' || *t == '\r' || *t == '(') t++;
+            sql = starts_word(t, "select") || starts_word(t, "with") || starts_word(t, "values") ?
+                  text_of(x, "", n->start, n->end, "", 0, 0, "") :
+                  text_of(x, "SELECT ", n->start, n->end, "", 0, 0, "");
+        } else sql = text_of(x, "SELECT (", n->start, n->end, ")", 0, 0, "");
+        status = prepare_text(x, n->scope, sql, &n->stmt);
+        if (status == DB_OK && db_column_count(n->stmt) != n->target_count)
+            status = db_fail(x->db, DB_SYNTAX, 0, "SET needs one value per variable");
+        if (status == DB_OK) status = access_check(x, n->stmt, 1);
+        return status;
+    case PSM_VARIABLE:
+        if (n->start == n->end) return DB_OK;
+        return prepare_text(x, n->scope, text_of(x, "SELECT (", n->start, n->end, ")", 0, 0, ""), &n->stmt);
+    case PSM_SIGNAL: case PSM_RESIGNAL:
+        if (n->start == n->end) return DB_OK;
+        return prepare_text(x, n->scope, text_of(x, "SELECT CAST((", n->start, n->end, ") AS VARCHAR(180))", 0, 0, ""),
+                            &n->stmt);
+    case PSM_SELECT_INTO:
+        status = prepare_text(x, n->scope, text_of(x, "", n->start, n->end, " ", n->start2, n->end2, ""), &n->stmt);
+        if (status == DB_OK && (n->stmt->kind != ST_SELECT || db_column_count(n->stmt) != n->target_count))
+            status = db_fail(x->db, DB_SYNTAX, 0, "INTO needs one variable per column");
+        if (status == DB_OK) status = access_check(x, n->stmt, 1);
+        return status;
+    case PSM_CURSOR: case PSM_FOR:
+        status = prepare_text(x, n->scope, text_of(x, "", n->start, n->end, "", 0, 0, ""), &n->stmt);
+        if (status == DB_OK && n->stmt->kind != ST_SELECT)
+            status = db_fail(x->db, DB_SYNTAX, 0, "a cursor needs a query");
+        if (status == DB_OK) status = access_check(x, n->stmt, 1);
+        if (status != DB_OK || n->kind != PSM_FOR) return status;
+        /* The loop's columns are variables of its body. */
+        s = n->stmt;
+        n->column_count = db_column_count(s);
+        n->columns = (db_psm_var_t *)db_arena_alloc(x->r->owner, (n->column_count + 1) * sizeof(db_psm_var_t));
+        if (!n->columns) return db_alloc_error(x->db);
+        status = frame_grow(x, x->frame.count + n->column_count);
+        for (i = 0; status == DB_OK && i < n->column_count; i++) {
+            db_projection_t *projection;
+            db_psm_var_t *v;
+            v = &n->columns[i];
+            memset(v, 0, sizeof(*v));
+            projection = (db_projection_t *)ds_vec_at(&s->projections, i);
+            if (strlen(projection->name) > 63) return db_fail(x->db, DB_LIMIT, 0, "identifier too long");
+            strcpy(v->name, projection->name);
+            v->type.name = v->name;
+            v->type.type = (db_type_t)projection->program->type;
+            v->type.char_limit = -1;
+            v->slot = x->frame.count - n->column_count + i;
+            x->frame.types[v->slot] = v->type;
+        }
+        return status;
+    case PSM_IF: case PSM_CASE: case PSM_WHILE: case PSM_REPEAT:
+        /* One selector: CASE WHEN ... THEN 1 ... ELSE 0 END, evaluated once. */
+        branches = n->kind == PSM_IF || n->kind == PSM_CASE ? n->branch_count : 1;
+        {
+            size_t size;
+            char number[48];
+            size = 64 + (n->kind == PSM_CASE && n->flag ? n->end - n->start : 0);
+            for (i = 0; i < branches; i++)
+                size += 48 + (n->spans ? n->spans[2 * i + 1] - n->spans[2 * i] : n->end - n->start);
+            sql = (char *)db_alloc(x->db, size);
+            if (!sql) return db_alloc_error(x->db);
+            strcpy(sql, "SELECT CASE ");
+            if (n->kind == PSM_CASE && n->flag) {
+                k = strlen(sql);
+                sql[k++] = '(';
+                memcpy(sql + k, x->r->text + n->start, n->end - n->start);
+                k += n->end - n->start;
+                sql[k++] = ')';
+                sql[k++] = ' ';
+                sql[k] = '\0';
+            }
+            for (i = 0; i < branches; i++) {
+                size_t a, b;
+                a = n->spans ? n->spans[2 * i] : n->start;
+                b = n->spans ? n->spans[2 * i + 1] : n->end;
+                strcat(sql, n->kind == PSM_CASE && n->flag ? "WHEN " : "WHEN (");
+                k = strlen(sql);
+                memcpy(sql + k, x->r->text + a, b - a);
+                sql[k + b - a] = '\0';
+                sprintf(number, "%s THEN %lu ", n->kind == PSM_CASE && n->flag ? "" : ")", (unsigned long)i + 1);
+                strcat(sql, number);
+            }
+            strcat(sql, "ELSE 0 END");
+        }
+        status = prepare_text(x, n->scope, sql, &n->stmt);
+        if (status == DB_OK && n->stmt->kind != ST_SELECT) status = db_fail(x->db, DB_SYNTAX, 0, "invalid condition");
+        return status;
+    case PSM_CALL:
+        status = prepare_text(x, n->scope, text_of(x, "", n->start, n->end, "", 0, 0, ""), &n->stmt);
+        if (status != DB_OK) return status;
+        s = n->stmt;
+        for (i = 0; i < db_column_count(s); i++)
+            if (!n->targets[s->call_outs[i]])
+                return db_fail(x->db, DB_SYNTAX, 0, "an OUT or INOUT argument must be a variable");
+        if (x->r->access && strcmp(x->r->access, "MODIFIES SQL DATA") && s->call_access > 0) {
+            static const char *const order[] = {"NO SQL", "CONTAINS SQL", "READS SQL DATA", "MODIFIES SQL DATA"};
+            int mine, theirs;
+            for (mine = 0; mine < 3 && strcmp(order[mine], x->r->access); mine++) {}
+            theirs = s->call_access - 1;
+            if (theirs > mine)
+                return fail_state(x, theirs == 3 ? "2F002" : "2F004", DB_STATE,
+                                  theirs == 3 ? "modifying SQL-data not permitted" : "reading SQL-data not permitted");
+        }
+        return DB_OK;
+    default:
+        return DB_OK;
+    }
+}
+
+/* Run a prepared query to its first row: DB_ROW with the row's batch,
+ * DB_DONE without one. */
+static db_status_t first_row(db_stmt_t *s, const db_batch_t **batch)
+{
+    db_status_t status;
+    status = db_execute(s);
+    if (status != DB_OK) return status;
+    do status = db_next(s, batch);
+    while (status == DB_ROW && !(*batch)->row_count);
+    return status;
+}
+
+static db_status_t single_value(run_t *x, db_stmt_t *s, db_value_t *out)
+{
+    const db_batch_t *batch;
+    db_value_t value;
+    db_status_t status;
+    db_value_clear(out);
+    status = first_row(s, &batch);
+    if (status == DB_ROW) {
+        status = db_vector_cell(x->db, &batch->columns[0], 0, &value);
+        if (status == DB_OK) status = own(x->db, &value, out);
+    } else if (status == DB_DONE) status = DB_OK;
+    db_reset(s);
+    return status;
+}
+
+/* The query's one row into targets: none leaves them and raises no data,
+ * more than one fails (14.7, 9.1). */
+static db_status_t row_into(run_t *x, db_stmt_t *s, db_psm_var_t **targets, size_t count, int empty_is_null)
+{
+    const db_batch_t *batch;
+    db_value_t value;
+    db_status_t status;
+    size_t i, rows;
+    status = first_row(s, &batch);
+    if (status == DB_DONE) {
+        db_reset(s);
+        if (!empty_is_null) {
+            x->row_count = 0;
+            return fail_state(x, "02000", DB_NOT_FOUND, "no data");
+        }
+        db_value_clear(&value);
+        for (i = 0; i < count; i++) {
+            status = assign(x, targets[i], &value);
+            if (status != DB_OK) return status;
+        }
+        return DB_OK;
+    }
+    if (status != DB_ROW) { db_reset(s); return status; }
+    rows = batch->row_count;
+    if (rows == 1) {
+        const db_batch_t *more;
+        db_status_t next;
+        /* Values of the first batch stay readable until the next one. */
+        for (i = 0; i < count; i++) {
+            status = db_vector_cell(x->db, &batch->columns[i], 0, &value);
+            if (status == DB_OK) status = assign(x, targets[i], &value);
+            if (status != DB_OK) { db_reset(s); return status; }
+        }
+        do next = db_next(s, &more);
+        while (next == DB_ROW && !more->row_count);
+        if (next == DB_ROW) rows = 2;
+        else if (next != DB_DONE) { db_reset(s); return next; }
+    }
+    db_reset(s);
+    if (rows > 1) return fail_state(x, "21000", DB_CONSTRAINT, "cardinality violation: more than one row for INTO");
+    x->row_count = 1;
+    return DB_OK;
+}
+
+/* A cursor's or FOR loop's rows, read whole when it opens. */
+static db_status_t read_rows(run_t *x, db_stmt_t *s, rows_t *r)
+{
+    const db_batch_t *batch;
+    db_value_t value, **grown;
+    db_status_t status;
+    size_t i, j, capacity;
+    rows_clear(x->db, r);
+    r->width = db_column_count(s);
+    capacity = 0;
+    status = db_execute(s);
+    while (status == DB_OK) {
+        status = db_next(s, &batch);
+        if (status == DB_DONE) { status = DB_OK; break; }
+        if (status != DB_ROW) break;
+        status = DB_OK;
+        for (i = 0; status == DB_OK && i < batch->row_count; i++) {
+            if (r->count == capacity) {
+                capacity = capacity ? 2 * capacity : 16;
+                grown = (db_value_t **)db_calloc(x->db, capacity, sizeof(*grown));
+                if (!grown) { status = db_alloc_error(x->db); break; }
+                if (r->count) memcpy(grown, r->row, r->count * sizeof(*grown));
+                db_free(x->db, r->row);
+                r->row = grown;
+            }
+            r->row[r->count] = (db_value_t *)db_calloc(x->db, r->width ? r->width : 1, sizeof(db_value_t));
+            if (!r->row[r->count]) { status = db_alloc_error(x->db); break; }
+            r->count++;
+            for (j = 0; status == DB_OK && j < r->width; j++) {
+                status = db_vector_cell(x->db, &batch->columns[j], i, &value);
+                if (status == DB_OK) status = own(x->db, &value, &r->row[r->count - 1][j]);
+            }
+        }
+    }
+    db_reset(s);
+    if (status != DB_OK) rows_clear(x->db, r);
+    else r->open = 1;
+    return status;
+}
+
+/* ---- running ------------------------------------------------------------ */
+
+static db_status_t selector(run_t *x, db_psm_t *n, long *out)
+{
+    db_value_t value;
+    db_status_t status;
+    status = prepare_node(x, n);
+    if (status == DB_OK) status = single_value(x, n->stmt, &value);
+    if (status != DB_OK) return status;
+    *out = value.type == DB_INTEGER ? value.u.basic.integer : 0;
+    return DB_OK;
+}
+
+/* Whether a loop goes on after its body: LEAVE of it stops it, ITERATE of
+ * it continues, anything else unwinds further. */
+static int loop_control(run_t *x, const db_psm_t *n, int *stop)
+{
+    *stop = 0;
+    if (!x->control) return 1;
+    if (x->target == n && x->control == ITERATING) { x->control = 0; return 1; }
+    if (x->target == n && x->control == LEAVING) x->control = 0;
+    *stop = 1;
+    return 0;
+}
+
+static int standard_code(int ch)
+{
+    return (ch >= '0' && ch <= '4') || (ch >= 'A' && ch <= 'H');
+}
+
+static db_status_t set_diagnostics(run_t *x, db_psm_t *n)
+{
+    const condition_t *c;
+    db_value_t value;
+    db_status_t status;
+    size_t i;
+    char text[24];
+    if (n->flag && !x->handling)
+        return fail_state(x, "0Z002", DB_STATE, "stacked diagnostics accessed without active handler");
+    c = n->flag ? &x->stacked[x->handling - 1] : &x->current;
+    if (n->number && (n->number != 1 || !c->active))
+        return fail_state(x, "35000", DB_RANGE, "invalid condition number");
+    for (i = 0; i < n->target_count; i++) {
+        db_value_clear(&value);
+        switch (n->items[i]) {
+        case 0: value.type = DB_INTEGER; value.u.basic.integer = (long)x->row_count; break;
+        case 1: value.type = DB_INTEGER; value.u.basic.integer = c->active ? 1 : 0; break;
+        case 2: value.type = DB_TEXT; value.u.basic.text.data = c->sqlstate; value.u.basic.text.size = 5; break;
+        case 3: value.type = DB_TEXT; value.u.basic.text.data = c->message;
+            value.u.basic.text.size = strlen(c->message); break;
+        case 4: value.type = DB_INTEGER; value.u.basic.integer = (long)strlen(c->message); break;
+        case 5: case 6:
+            /* Classes and subclasses beginning 0-4 or A-H are ISO 9075's. */
+            strcpy(text, standard_code(c->sqlstate[0]) &&
+                         (n->items[i] == 5 || standard_code(c->sqlstate[2])) ? "ISO 9075" : "DSA DB");
+            value.type = DB_TEXT; value.u.basic.text.data = text; value.u.basic.text.size = strlen(text);
+            break;
+        default: value.type = DB_INTEGER; value.u.basic.integer = 1; break;
+        }
+        status = assign(x, n->targets[i], &value);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
+static db_status_t signal(run_t *x, db_psm_t *n)
+{
+    db_value_t value;
+    condition_t c;
+    db_status_t status;
+    char message[192];
+    if (n->kind == PSM_RESIGNAL) {
+        if (!x->handling) return fail_state(x, "0K000", DB_STATE, "resignal when handler not active");
+        c = x->stacked[x->handling - 1];
+    } else {
+        memset(&c, 0, sizeof(c));
+        c.code = DB_CONSTRAINT;
+        strcpy(c.message, "unhandled user-defined exception");
+    }
+    if (n->sqlstate[0]) {
+        strcpy(c.sqlstate, n->sqlstate);
+        c.user[0] = '\0';
+        if (n->target && !n->target->sqlstate[0]) strcpy(c.user, n->target->label);
+        if (n->kind == PSM_RESIGNAL) c.code = DB_CONSTRAINT;
+    }
+    if (n->start != n->end) {
+        status = prepare_node(x, n);
+        if (status == DB_OK) status = single_value(x, n->stmt, &value);
+        if (status != DB_OK) return status;
+        if (value.type == DB_TEXT) {
+            size_t size;
+            size = value.u.basic.text.size < sizeof(c.message) - 1 ? value.u.basic.text.size : sizeof(c.message) - 1;
+            memcpy(c.message, value.u.basic.text.data, size);
+            c.message[size] = '\0';
+        }
+        db_value_release(x->db, &value);
+    }
+    strcpy(message, c.message);
+    /* A condition declared without an SQLSTATE is matched by its name. */
+    strcpy(x->user, c.user);
+    return db_fail_state(x->db, c.sqlstate, c.code ? c.code : DB_CONSTRAINT, 0, message);
+}
+
+static db_status_t open_cursor(run_t *x, db_psm_t *cursor)
+{
+    rows_t *r;
+    db_status_t status;
+    r = &x->cursors[cursor->cursor_slot];
+    if (r->open) return fail_state(x, "24000", DB_STATE, "invalid cursor state: the cursor is open");
+    status = prepare_node(x, cursor);
+    if (status == DB_OK) status = read_rows(x, cursor->stmt, r);
+    return status;
+}
+
+static db_status_t fetch_cursor(run_t *x, db_psm_t *n)
+{
+    rows_t *r;
+    db_status_t status;
+    size_t i;
+    r = &x->cursors[n->target->cursor_slot];
+    if (!r->open) return fail_state(x, "24000", DB_STATE, "invalid cursor state: the cursor is not open");
+    if (n->target_count != r->width) return db_fail(x->db, DB_SYNTAX, 0, "FETCH needs one variable per column");
+    if (r->next == r->count) {
+        x->row_count = 0;
+        return fail_state(x, "02000", DB_NOT_FOUND, "no data");
+    }
+    for (i = 0; i < r->width; i++) {
+        status = assign(x, n->targets[i], &r->row[r->next][i]);
+        if (status != DB_OK) return status;
+    }
+    r->next++;
+    x->row_count = 1;
+    return DB_OK;
+}
+
+static db_status_t run_for(run_t *x, db_psm_t *n)
+{
+    rows_t rows;
+    db_status_t status;
+    size_t i, j;
+    int stop;
+    memset(&rows, 0, sizeof(rows));
+    status = prepare_node(x, n);
+    if (status == DB_OK) status = read_rows(x, n->stmt, &rows);
+    if (status != DB_OK) return raise(x, status);
+    for (i = 0; status == DB_OK && i < rows.count; i++) {
+        if (DB_INTERRUPTED(x->db)) { status = DB_CANCELLED; break; }
+        for (j = 0; j < n->column_count; j++) {
+            db_value_release(x->db, &x->frame.values[n->columns[j].slot]);
+            status = own(x->db, &rows.row[i][j], &x->frame.values[n->columns[j].slot]);
+            if (status != DB_OK) break;
+        }
+        if (status == DB_OK) status = run_list(x, n->body);
+        if (status != DB_OK) break;
+        if (!loop_control(x, n, &stop) && stop) break;
+    }
+    rows_clear(x->db, &rows);
+    return status;
+}
+
+static db_status_t run_call(run_t *x, db_psm_t *n)
+{
+    const db_batch_t *batch;
+    db_value_t value;
+    db_stmt_t *s;
+    db_status_t status;
+    size_t i;
+    s = n->stmt;
+    status = db_execute(s);
+    if (status != DB_OK || !db_column_count(s)) { db_reset(s); return status; }
+    do status = db_next(s, &batch);
+    while (status == DB_ROW && !batch->row_count);
+    for (i = 0; status == DB_ROW && i < db_column_count(s); i++) {
+        status = db_vector_cell(x->db, &batch->columns[i], 0, &value);
+        if (status == DB_OK) status = assign(x, n->targets[s->call_outs[i]], &value);
+        if (status == DB_OK) status = DB_ROW;
+    }
+    db_reset(s);
+    return status == DB_ROW || status == DB_DONE ? DB_OK : status;
+}
+
+/* A statement that can raise a condition; handlers see what it raised. */
+static db_status_t leaf(run_t *x, db_psm_t *n)
+{
+    db_value_t value;
+    db_status_t status;
+    size_t i;
+    status = prepare_node(x, n);
+    if (status != DB_OK) return status;
+    switch (n->kind) {
+    case PSM_SQL:
+        status = db_execute(n->stmt);
+        x->row_count = status == DB_OK ? db_changes(n->stmt) : 0;
+        db_reset(n->stmt);
+        return status;
+    case PSM_SET:
+        if (!n->flag) {
+            status = single_value(x, n->stmt, &value);
+            if (status == DB_OK) status = assign(x, n->targets[0], &value);
+            db_value_release(x->db, &value);
+            return status;
+        }
+        return row_into(x, n->stmt, n->targets, n->target_count, 1);
+    case PSM_SELECT_INTO:
+        return row_into(x, n->stmt, n->targets, n->target_count, 0);
+    case PSM_VARIABLE:
+        db_value_clear(&value);
+        if (n->stmt) status = single_value(x, n->stmt, &value);
+        for (i = 0; status == DB_OK && i < n->target_count; i++) {
+            x->frame.types[n->targets[i]->slot] = n->targets[i]->type;
+            status = assign(x, n->targets[i], &value);
+        }
+        db_value_release(x->db, &value);
+        return status;
+    case PSM_SIGNAL: case PSM_RESIGNAL:
+        return signal(x, n);
+    case PSM_CALL:
+        return run_call(x, n);
+    case PSM_OPEN:
+        return open_cursor(x, n->target);
+    case PSM_FETCH:
+        return fetch_cursor(x, n);
+    case PSM_CLOSE:
+        if (!x->cursors[n->target->cursor_slot].open)
+            return fail_state(x, "24000", DB_STATE, "invalid cursor state: the cursor is not open");
+        rows_clear(x->db, &x->cursors[n->target->cursor_slot]);
+        return DB_OK;
+    case PSM_DIAGNOSTICS:
+        return set_diagnostics(x, n);
+    default:
+        return DB_OK;
+    }
+}
+
+static db_status_t run_block(run_t *x, db_psm_t *n)
+{
+    db_psm_t *d;
+    db_status_t status;
+    if (x->block_count == sizeof(x->blocks) / sizeof(*x->blocks))
+        return db_fail(x->db, DB_LIMIT, 0, "blocks nest too deeply");
+    n->mark = ds_vec_size(&x->db->journal);
+    x->blocks[x->block_count++] = n;
+    status = run_list(x, n->body);
+    x->block_count--;
+    /* Its cursors close as it ends. */
+    for (d = n->body; d; d = d->next)
+        if (d->kind == PSM_CURSOR) rows_clear(x->db, &x->cursors[d->cursor_slot]);
+    if (x->control && x->target == n && (x->control == LEAVING || x->control == EXITING)) x->control = 0;
+    return status;
+}
+
+static db_status_t run_statement(run_t *x, db_psm_t *n)
+{
+    db_status_t status;
+    long more;
+    int stop;
+    if (DB_INTERRUPTED(x->db)) return DB_CANCELLED;
+    switch (n->kind) {
+    case PSM_BLOCK:
+        return run_block(x, n);
+    case PSM_LOOP:
+        for (;;) {
+            status = run_list(x, n->body);
+            if (status != DB_OK) return status;
+            if (!loop_control(x, n, &stop) && stop) return DB_OK;
+            if (DB_INTERRUPTED(x->db)) return DB_CANCELLED;
+        }
+    case PSM_WHILE:
+        for (;;) {
+            more = 0;
+            status = selector(x, n, &more);
+            if (status != DB_OK) status = raise(x, status);
+            if (status != DB_OK || x->control || !more) return status;
+            status = run_list(x, n->body);
+            if (status != DB_OK) return status;
+            if (!loop_control(x, n, &stop) && stop) return DB_OK;
+            if (DB_INTERRUPTED(x->db)) return DB_CANCELLED;
+        }
+    case PSM_REPEAT:
+        for (;;) {
+            status = run_list(x, n->body);
+            if (status != DB_OK) return status;
+            if (!loop_control(x, n, &stop) && stop) return DB_OK;
+            more = 1;
+            status = selector(x, n, &more);
+            if (status != DB_OK) status = raise(x, status);
+            if (status != DB_OK || x->control || more) return status;
+            if (DB_INTERRUPTED(x->db)) return DB_CANCELLED;
+        }
+    case PSM_FOR:
+        return run_for(x, n);
+    case PSM_IF: case PSM_CASE:
+        status = selector(x, n, &more);
+        if (status != DB_OK) return raise(x, status);
+        if (more > 0) return run_list(x, n->branches[more - 1]);
+        if (n->has_else) return run_list(x, n->branches[n->branch_count]);
+        if (n->kind == PSM_CASE)
+            return raise(x, fail_state(x, "20000", DB_NOT_FOUND, "case not found for CASE statement"));
+        return DB_OK;
+    case PSM_LEAVE:
+        x->control = LEAVING;
+        x->target = n->target;
+        return DB_OK;
+    case PSM_ITERATE:
+        x->control = ITERATING;
+        x->target = n->target;
+        return DB_OK;
+    case PSM_HANDLER: case PSM_CONDITION: case PSM_CURSOR:
+        return DB_OK;
+    default:
+        status = leaf(x, n);
+        if (status == DB_OK && n->kind != PSM_DIAGNOSTICS) x->current.active = 0;
+        return status == DB_OK ? DB_OK : raise(x, status);
+    }
+}
+
+static db_status_t run_list(run_t *x, db_psm_t *n)
+{
+    db_status_t status;
+    for (; n; n = n->next) {
+        status = run_statement(x, n);
+        if (status != DB_OK || x->control) return status;
+    }
+    return DB_OK;
+}
+
+/* ---- checking at CREATE ------------------------------------------------- */
+
+/* Compile every statement in the order it would run, FOR loops before
+ * their bodies, so CREATE PROCEDURE reports what would fail. */
+static db_status_t check_list(run_t *x, db_psm_t *n)
+{
+    db_status_t status;
+    size_t i;
+    for (; n; n = n->next) {
+        status = prepare_node(x, n);
+        if (status != DB_OK) return status;
+        if (n->kind == PSM_FETCH && n->target->stmt && db_column_count(n->target->stmt) != n->target_count)
+            return db_fail(x->db, DB_SYNTAX, 0, "FETCH needs one variable per column");
+        if (n->kind == PSM_HANDLER) status = check_list(x, n->body);
+        else status = check_list(x, n->body);
+        for (i = 0; status == DB_OK && n->branches && i <= n->branch_count; i++)
+            status = check_list(x, n->branches[i]);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
+/* ---- entry points ------------------------------------------------------- */
+
+static void run_free(run_t *x)
+{
+    db_psm_t *n;
+    size_t i;
+    for (n = x->r->nodes; n; n = n->chain) {
+        db_finalize(n->stmt);
+        n->stmt = NULL;
+    }
+    for (i = 0; x->cursors && i < x->r->cursors; i++) rows_clear(x->db, &x->cursors[i]);
+    db_free(x->db, x->cursors);
+    for (i = 0; i < x->frame.count; i++) db_value_release(x->db, &x->frame.values[i]);
+    db_free(x->db, x->frame.values);
+    db_free(x->db, x->frame.types);
+}
+
+void db_routine_free(db_t *db, db_routine_t *r)
+{
+    db_finalize(r->owner);
+    r->owner = NULL;
+    (void)db;
+}
+
+static db_status_t run_new(db_t *db, const char *key, const char *text, db_routine_t *r, run_t *x)
+{
+    db_status_t status;
+    size_t i;
+    memset(x, 0, sizeof(*x));
+    x->db = db;
+    x->key = key;
+    status = db_routine_parse(db, text, 1, r);
+    if (status != DB_OK) return status;
+    db_routine_label(r, db_bare_name(key));
+    x->r = r;
+    status = frame_grow(x, r->slots);
+    if (status == DB_OK && r->cursors) {
+        x->cursors = (rows_t *)db_calloc(db, r->cursors, sizeof(*x->cursors));
+        if (!x->cursors) status = db_alloc_error(db);
+    }
+    for (i = 0; status == DB_OK && i < r->count; i++) x->frame.types[i] = r->types[i];
+    return status;
+}
+
+db_status_t db_procedure_check(db_t *db, const char *key, const char *text)
+{
+    db_routine_t r;
+    run_t x;
+    db_frame_t *frame;
+    db_status_t status;
+    frame = db->frame;
+    status = run_new(db, key, text, &r, &x);
+    x.checking = 1;
+    db->frame = &x.frame;
+    if (status == DB_OK) status = check_list(&x, r.body);
+    db->frame = frame;
+    if (x.r) run_free(&x);
+    db_routine_free(db, &r);
+    if (status != DB_OK) db_prefix_error(db, "procedure", db_bare_name(key), 0);
+    return status;
+}
+
+/* CALL's arguments and OUT columns, when it is prepared: OUT and INOUT
+ * parameters come back as one row, read from the callee's frame. */
+db_status_t db_call_prepare(db_stmt_t *s)
+{
+    db_routine_t r;
+    db_table_t **found;
+    const char *key;
+    db_projection_t projection;
+    db_expr_t *expr;
+    db_program_t *program;
+    db_status_t status;
+    size_t i, outs;
+    key = s->call_name;
+    found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+    if (!found || !db_is_procedure(*found)) return db_fail(s->db, DB_NOT_FOUND, 0, "unknown procedure");
+    status = db_routine_parse(s->db, (*found)->view_text, 0, &r);
+    if (status != DB_OK) return status;
+    if (r.count != s->call_count) {
+        db_routine_free(s->db, &r);
+        return db_fail(s->db, DB_TYPE, 0, "wrong number of arguments for the procedure");
+    }
+    if (!s->stack) s->stack = (db_value_t *)db_calloc(s->db, s->nodes + 2, sizeof(db_value_t));
+    if (!s->stack) { db_routine_free(s->db, &r); return db_alloc_error(s->db); }
+    s->call_programs = (db_program_t **)db_arena_alloc(s, (r.count + 1) * sizeof(*s->call_programs));
+    s->call_outs = (size_t *)db_arena_alloc(s, (r.count + 1) * sizeof(size_t));
+    if (!s->call_programs || !s->call_outs) status = db_alloc_error(s->db);
+    for (i = 0; status == DB_OK && i < r.count; i++)
+        status = db_program_new(s, s->call_args[i], &s->call_programs[i], 0, 0);
+    for (i = 0, outs = 0; status == DB_OK && i < r.count; i++) {
+        if (r.modes[i] == 1) continue;
+        expr = (db_expr_t *)db_arena_alloc(s, sizeof(*expr));
+        if (!expr) { status = db_alloc_error(s->db); break; }
+        memset(expr, 0, sizeof(*expr));
+        expr->op = OP_VARIABLE;
+        expr->index = i;
+        expr->value.u.variable.type = (int)r.types[i].type;
+        expr->value.u.variable.scale = r.types[i].scale;
+        status = db_program_new(s, expr, &program, 0, 0);
+        if (status != DB_OK) break;
+        memset(&projection, 0, sizeof(projection));
+        projection.name = db_arena_copy(s, r.names[i], strlen(r.names[i]));
+        projection.named = 1;
+        projection.program = program;
+        if (!projection.name || ds_vec_push(&s->projections, &projection) != DS_OK) {
+            status = db_alloc_error(s->db); break;
+        }
+        s->call_outs[outs++] = i;
+    }
+    if (status == DB_OK && outs) s->returning = 1;
+    if (status == DB_OK) {
+        static const char *const order[] = {"NO SQL", "CONTAINS SQL", "READS SQL DATA", "MODIFIES SQL DATA"};
+        int k;
+        for (k = 0; k < 4 && (!r.access || strcmp(order[k], r.access)); k++) {}
+        s->call_access = r.access && k < 4 ? k + 1 : 0;
+    }
+    db_routine_free(s->db, &r);
+    return status;
+}
+
+static db_psm_var_t *param_var(db_routine_t *r, size_t i)
+{
+    db_psm_var_t *v;
+    for (v = r->params; v; v = (db_psm_var_t *)v->outer)
+        if (v->slot == i) return v;
+    return NULL;
+}
+
+/* Run CALL: arguments to the parameters, the body, OUT values back. */
+db_status_t db_call(db_stmt_t *s)
+{
+    db_t *db;
+    db_table_t **found;
+    const char *key;
+    db_routine_t *r;
+    run_t *x;
+    db_frame_t *frame;
+    db_value_t value;
+    db_status_t status;
+    size_t i;
+    db = s->db;
+    key = s->call_name;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+    if (!found || !db_is_procedure(*found)) return db_fail(db, DB_NOT_FOUND, 0, "unknown procedure");
+    if (db->call_depth >= 32) return db_fail(db, DB_LIMIT, 0, "procedure calls nest too deeply");
+    /* On the heap: calls nest, and the C stack is the caller's. */
+    r = (db_routine_t *)db_calloc(db, 1, sizeof(*r));
+    x = (run_t *)db_calloc(db, 1, sizeof(*x));
+    if (!r || !x) {
+        db_free(db, r);
+        db_free(db, x);
+        return db_alloc_error(db);
+    }
+    status = run_new(db, (*found)->name, (*found)->view_text, r, x);
+    for (i = 0; status == DB_OK && i < r->count; i++) {
+        status = db_eval(s, s->call_programs[i], NULL, &value);
+        if (status == DB_OK && r->modes[i] != 2) status = assign(x, param_var(r, i), &value);
+    }
+    frame = db->frame;
+    db->frame = &x->frame;
+    db->call_depth++;
+    if (status == DB_OK) status = run_statement(x, r->body);
+    if (status == DB_OK && x->control == EXITING) x->control = 0;
+    db->call_depth--;
+    if (status != DB_OK && status != DB_NOMEM) db_prefix_error(db, "procedure", db_bare_name(key), 0);
+    if (status == DB_OK && s->returning) status = db_return_row(s, NULL);
+    db->frame = frame;
+    if (x->r) run_free(x);
+    db_routine_free(db, r);
+    db_free(db, r);
+    db_free(db, x);
+    return status;
+}

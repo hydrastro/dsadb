@@ -110,6 +110,22 @@ LATERAL, correlation, typing and planning from the derived-table code;
 supporting it needed derived tables to read enclosing queries, which the
 standard allowed all along.
 
+## Procedures
+
+A procedure is stored as text, like a view or a function, and read again
+by every CALL, so it always sees the catalog as it is. Its body becomes a
+tree of nodes whose SQL is compiled by the ordinary parser and planner;
+the only new piece in them is the variable leaf, which reads a slot of
+the running call's frame. Resolving names in the binder rather than by
+rewriting text keeps the standard's rule that columns hide variables,
+and lets nested queries, index lookups and fast filters treat a variable
+like a bound parameter. Control flow is an interpreter over the tree;
+conditions of IF, CASE and loops are one compiled CASE expression each,
+so their evaluation, laziness and three-valued logic are the engine's.
+Queries a loop or cursor reads are materialized when opened, which gives
+the insensitive cursor semantics without keeping readers open across the
+statements the loop runs.
+
 ## Roles and privileges
 
 Grants are data, not catalog structure: three hidden tables hold roles,

@@ -1,3 +1,40 @@
+# 0.98.0 — procedures and SQL/PSM
+
+- SQL-invoked procedures (SQL:2023 11.60, 11.62, 15.1): `CREATE [OR
+  REPLACE] PROCEDURE` with IN, OUT and INOUT parameters and the routine
+  characteristics, `DROP PROCEDURE`, `CALL`. CALL returns one row of the
+  final OUT and INOUT values; it is one statement, atomic in autocommit
+  and undone as a whole when it fails in a transaction. Calls nest 32
+  deep and may recurse; triggers may CALL procedures.
+- SQL/PSM bodies (Part 4): `BEGIN [[NOT] ATOMIC] ... END` with labels,
+  variables with defaults, conditions, cursors and handlers; `SET` of one
+  variable or a row, `SELECT ... INTO`, data change statements, `IF`,
+  both `CASE` statements, `LOOP`, `WHILE`, `REPEAT`, `FOR`, `LEAVE`,
+  `ITERATE`, `OPEN`, `FETCH`, `CLOSE`, `SIGNAL`, `RESIGNAL` and `GET
+  [CURRENT | STACKED] DIAGNOSTICS`. CONTINUE, EXIT and UNDO handlers are
+  chosen as the standard says: the innermost block with one, its most
+  specific; they run in their block's context. New SQLSTATEs: 20000,
+  0K000, 0Z002, 35000, 2F002, 2F004; 21000 and 24000 for INTO and cursors.
+- Routine variables are a new leaf, `OP_VARIABLE`: a name no column
+  binds in a routine's statement resolves to a frame slot (plan.c
+  `routine_variable`), innermost scope first, so columns hide variables;
+  the planner treats it as a value fixed for one execution, so index
+  lookups and fast filters use it. Nested queries share the scope;
+  function and view bodies do not.
+- The interpreter is routine.c: a CALL reads the stored text again
+  (sql.c parses it into `db_psm_t` nodes), compiles each statement when
+  first reached, and reads FOR and cursor queries whole when they open.
+  CREATE PROCEDURE compiles every statement first, so errors appear then.
+- Data access characteristics are enforced when stated; the body runs
+  with its schema owner's privileges; `GRANT EXECUTE ON PROCEDURE`.
+- `information_schema.routines` reports `PROCEDURE`, and `parameters`
+  each parameter's mode.
+- The CLI keeps a procedure's, function's or trigger's `BEGIN ... END`
+  together, with IF, LOOP, WHILE, REPEAT, FOR and CASE inside it.
+- tests/routines.py: random procedures run against a Python interpreter
+  of the same program (handlers, loops, shadowing, nested calls), plus
+  133 rule checks; also under the sanitizers.
+
 # 0.97.0 — roles and privileges
 
 - Roles and privileges (SQL:2023 4.41, 12.1-12.7, 19.2-19.3): `CREATE
