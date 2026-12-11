@@ -495,7 +495,7 @@ def fixed(library):
         ("CREATE TRIGGER tr INSTEAD OF INSERT ON pos FOR EACH ROW DELETE FROM t", -5),
         ("DROP DOMAIN t", "not a domain"),
         ("DROP DOMAIN pos", "domain pos is used by column a of table t"),
-        ("DROP DOMAIN pos CASCADE", "CASCADE is not supported"),
+        ("DROP DOMAIN pos CASCADE", "DROP ... CASCADE needs a table or a view"),
         ("CREATE TABLE w (x t)", "unknown column type"),
         ("SELECT CAST(1 AS t)", "expected CAST target type"),
         ("CREATE DOMAIN x AS INTEGER CONSTRAINT n DEFAULT 5", "expected CHECK, NOT NULL or NULL"),

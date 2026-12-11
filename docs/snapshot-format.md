@@ -151,6 +151,14 @@ actual timestamp selected by the writer, including in WAL records. Older
 schema encodings retain their original byte layout.
 
 
+### System-versioned tables (0.84.0)
+
+No new records. A system-versioned table's row start and row end columns
+are generated columns (bit 25) whose texts are `ROW START` and `ROW END`;
+its kept versions are an ordinary table named `name$history` with the
+same columns and no keys. Readers before 0.84.0 load both, but cannot
+prepare statements that write the versioned table.
+
 ### Application-time periods (0.82.0)
 
 Bit 29 of the constraint count word announces the table's application-time

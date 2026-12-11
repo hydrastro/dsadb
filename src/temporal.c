@@ -197,6 +197,10 @@ db_status_t db_read_clock(db_t *db, db_temporal_t *value)
 {
     struct timeval now;
     struct tm utc;
+    if (db->clock_fixed) {
+        *value = db->fixed_clock;
+        return DB_OK;
+    }
     if (gettimeofday(&now,NULL) || !gmtime_r(&now.tv_sec,&utc) ||
         !encode_date((long)utc.tm_year+1900,utc.tm_mon+1,utc.tm_mday,&value->day) ||
         !encode_time(utc.tm_hour,utc.tm_min,utc.tm_sec,now.tv_usec,value))

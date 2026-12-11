@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.83.0"
+#define DB_VERSION "0.85.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -220,6 +220,9 @@ db_status_t db_clear_bindings(db_stmt_t *stmt);
  * control finish here. SELECT is consumed with next. Returned vectors/text
  * views expire on the next next/execute/reset/finalize call. */
 db_status_t db_execute(db_stmt_t *stmt);
+/* Fix the UTC clock that CURRENT_TIMESTAMP and system-versioned tables
+ * read ("YYYY-MM-DD HH:MM:SS[.ffffff]"), or with NULL use the system's. */
+db_status_t db_set_clock(db_t *db, const char *timestamp);
 db_status_t db_next(db_stmt_t *stmt, const db_batch_t **out);
 /* Bind an INTEGER key and consume a direct one-column INTEGER result by primary key or ROW_ID.
  * DB_ROW includes nullable hits (*valid == 0). DB_DONE means no result.

@@ -1,3 +1,50 @@
+# 0.85.0 — DROP ... RESTRICT and CASCADE, DEFAULT in MERGE
+
+- `DROP TABLE` and `DROP VIEW ... RESTRICT | CASCADE`: RESTRICT refuses
+  while a view or a trigger that no longer compiles without the object, a
+  trigger of a dropped view, an assertion or another table's foreign key
+  needs it; CASCADE drops them (foreign keys as constraints) in the same
+  statement. A drop without behavior keeps the earlier rules.
+- DEFAULT in MERGE's UPDATE SET and INSERT VALUES: the column default,
+  identity or generated value.
+- Fix: an assertion scan that ran out of memory reported that a table was
+  used by an assertion; it now reports the memory error.
+- Test the drops, chains of views, triggers, persistence and allocation
+  failures (tests/drop_behavior.py, C sweeps) and mutation-test them.
+
+# 0.84.0 — system-versioned tables
+
+- Add system-versioned tables (SQL:2011 T180): `GENERATED ALWAYS AS ROW
+  START` and `ROW END` TIMESTAMP columns, `PERIOD FOR SYSTEM_TIME (start,
+  end)` and `WITH SYSTEM VERSIONING`. INSERT, UPDATE, DELETE, MERGE,
+  upserts, FOR PORTION OF and referential actions keep the versions they
+  replace, ending at the transaction's time, in a hidden table
+  `name$history`; a version that began in the same transaction is not
+  kept, and one that began later than the transaction is an error.
+- Add `FOR SYSTEM_TIME AS OF`, `FROM ... TO`, `BETWEEN [ASYMMETRIC |
+  SYMMETRIC] ... AND` and `ALL` after a table in FROM and JOIN; bounds
+  are constant dates or timestamps, parameters included.
+- The history follows its table through RENAME and DROP, is read-only,
+  and is hidden from the information schema; names ending in `$history`
+  are reserved. A versioned table's columns cannot change, it cannot be
+  truncated, and its name has at most 55 bytes. CREATE TABLE LIKE copies
+  row start and row end as plain columns. `information_schema.periods`
+  lists SYSTEM_TIME.
+- Add `db_set_clock()` to fix the UTC clock that CURRENT_TIMESTAMP and
+  system versioning read.
+- Fix: upserts (`ON CONFLICT ... DO UPDATE`) did not check WITHOUT
+  OVERLAPS keys.
+- Fix: DEFAULT for a NOT NULL generated column in INSERT, UPDATE and
+  MERGE failed with a NOT NULL error.
+- Storage: no format change. Row start and row end are generated columns
+  stored with the texts `ROW START` and `ROW END`; the history is an
+  ordinary table. Older readers load such databases but cannot prepare
+  writes to versioned tables.
+- Compare random changes and transactions at set times, and random
+  FOR SYSTEM_TIME queries, with a Python model of every version
+  (tests/versioning.py); test persistence, allocation failures in C and
+  mutation-test the new code.
+
 # 0.83.0 — UPDATE and DELETE FOR PORTION OF, correlation names
 
 - Add `UPDATE t FOR PORTION OF period FROM start TO end SET ...` and

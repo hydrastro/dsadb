@@ -140,6 +140,46 @@ def model(oracle, on, source, clauses, matched_flags):
     return sorted(tuple(r) for r in final)
 
 
+def defaults(path):
+    """DEFAULT in MERGE values: the column's default, a generated value or
+    the next identity value, also where only DEFAULT may be written."""
+    engine = Engine(path)
+    cases = [
+        ("CREATE TABLE d (id INTEGER GENERATED ALWAYS AS IDENTITY, a INT, b INT DEFAULT 5, "
+         "c INT GENERATED ALWAYS AS (a * 10) NOT NULL, at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)", []),
+        ("CREATE TABLE src (a INT)", []),
+        ("INSERT INTO src VALUES (7), (2)", []),
+        ("MERGE INTO d USING src ON d.a = src.a WHEN NOT MATCHED THEN INSERT (id, a, b, c) "
+         "VALUES (DEFAULT, src.a, DEFAULT, DEFAULT)", []),
+        ("SELECT id, a, b, c, at IS NOT NULL FROM d ORDER BY a", [(2, 2, 5, 20, True), (1, 7, 5, 70, True)]),
+        ("UPDATE d SET b = 1", []),
+        ("MERGE INTO d USING src ON d.a = src.a WHEN MATCHED AND src.a = 7 THEN UPDATE SET b = DEFAULT, c = DEFAULT "
+         "WHEN MATCHED THEN UPDATE SET id = DEFAULT", []),
+        ("SELECT id, a, b, c FROM d ORDER BY a", [(3, 2, 1, 20), (1, 7, 5, 70)]),
+        ("MERGE INTO d USING src ON d.a = src.a + 1 WHEN NOT MATCHED THEN "
+         "INSERT VALUES (DEFAULT, src.a + 1, DEFAULT, DEFAULT, DEFAULT)", []),
+        ("SELECT id, a, b, c FROM d ORDER BY id", [(1, 7, 5, 70), (3, 2, 1, 20), (4, 8, 5, 80), (5, 3, 5, 30)]),
+        ("MERGE INTO d USING src ON d.a = src.a WHEN MATCHED THEN UPDATE SET id = 5",
+         "a GENERATED ALWAYS identity column takes only DEFAULT"),
+        ("MERGE INTO d USING src ON d.a = src.a WHEN MATCHED THEN UPDATE SET c = 5",
+         "a generated column takes only DEFAULT"),
+        ("MERGE INTO d USING src ON d.a = src.a WHEN NOT MATCHED THEN INSERT VALUES (DEFAULT, src.a, DEFAULT, DEFAULT)",
+         "VALUES width does not match target columns"),
+        ("CREATE TABLE n (a INT, b INT NOT NULL)", []),
+        ("MERGE INTO n USING src ON n.a = src.a WHEN NOT MATCHED THEN INSERT VALUES (src.a, DEFAULT)",
+         "NOT NULL constraint failed"),
+        ("MERGE INTO n USING src ON n.a = src.a WHEN NOT MATCHED THEN INSERT VALUES (src.a, DEFAULT + 1)",
+         "expected"),
+    ]
+    for sql, expected in cases:
+        got = engine.run(sql)
+        if isinstance(expected, str):
+            assert isinstance(got, tuple) and expected in got[2], (sql, got)
+        else:
+            assert got == expected, (sql, got, expected)
+    return len(cases)
+
+
 def main(path):
     rng = random.Random(20261210)
     engine = Engine(path)
@@ -181,7 +221,7 @@ def main(path):
             mine = engine.run("SELECT id, a, b, c FROM t ORDER BY id")
             theirs = oracle.execute("SELECT id, a, b, c FROM t ORDER BY id").fetchall()
             assert mine == theirs, (sql, mine, theirs)
-    print("MERGE checks passed: %d accepted, %d rejected" % (accepted, rejected))
+    print("MERGE checks passed: %d accepted, %d rejected; %d DEFAULT cases" % (accepted, rejected, defaults(path)))
 
 
 if __name__ == "__main__":

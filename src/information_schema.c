@@ -461,6 +461,8 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
     v[1] = text_value("public");
     while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
         table = *(db_table_t **)entry;
+        /* A system-versioned table's history belongs to the table. */
+        if (db_history_name(table->name)) continue;
         v[2] = text_value(table->name);
         if (db_is_function(table)) {
             if (view->info != INFO_ROUTINES && view->info != INFO_PARAMETERS) continue;
@@ -556,11 +558,18 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
                 }
             }
         } else if (view->info == INFO_PERIODS) {
+            size_t start, end;
             status = DB_OK;
             if (table->period_name) {
                 v[3] = text_value(table->period_name);
                 v[4] = text_value(((db_column_t *)ds_vec_at(&table->columns, table->period_start))->name);
                 v[5] = text_value(((db_column_t *)ds_vec_at(&table->columns, table->period_end))->name);
+                status = append(db, view, v);
+            }
+            if (status == DB_OK && db_versioned(table, &start, &end)) {
+                v[3] = text_value("SYSTEM_TIME");
+                v[4] = text_value(((db_column_t *)ds_vec_at(&table->columns, start))->name);
+                v[5] = text_value(((db_column_t *)ds_vec_at(&table->columns, end))->name);
                 status = append(db, view, v);
             }
         } else if (view->info == INFO_REFERENTIAL) {

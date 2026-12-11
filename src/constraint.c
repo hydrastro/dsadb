@@ -200,6 +200,27 @@ db_status_t db_add_constraint(db_stmt_t *s, db_change_t *change)
     return add_foreign(s, change);
 }
 
+/* DROP TABLE ... CASCADE: the foreign key at `index` of t, which
+ * references the table, journaled in change. */
+db_status_t db_drop_foreign_key(db_t *db, db_table_t *t, size_t index, db_change_t *change)
+{
+    db_foreign_key_t *fk;
+    db_status_t status;
+    status = refuse_new_table(db, t);
+    if (status != DB_OK) return status;
+    ds_vec_init(&change->items, sizeof(db_foreign_key_t *), &db->context);
+    if (ds_vec_reserve(&change->items, 1) != DS_OK) return db_alloc_error(db);
+    fk = foreign_at(t, index);
+    ds_vec_erase(&t->foreign_keys, index, NULL);
+    ds_vec_push(&change->items, &fk);
+    change->kind = ST_DROP_CONSTRAINT;
+    change->table = t;
+    change->name = t->name;
+    change->constraint = DB_CONSTRAINT_FOREIGN;
+    change->first = index;
+    return DB_OK;
+}
+
 db_status_t db_drop_constraint(db_stmt_t *s, db_change_t *change)
 {
     db_t *db;

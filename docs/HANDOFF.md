@@ -1,3 +1,41 @@
+# Continuing from 0.84.0
+
+DROP behaviors run in `execute_changes` (db.c) inside an implicit
+transaction: `cascade_before` drops other tables' foreign keys
+(`db_drop_foreign_key`, constraint.c) and assertions before the table,
+so the log replays in order; after the drop and `carry_triggers`,
+`drop_dependents` repeatedly looks for a catalog entry that `dependent`
+finds broken: it mentions a dropped name (`db_text_mentions`) and no
+longer prepares (views) or validates (triggers). MERGE's DEFAULT is a
+flag per value (`db_merge_clause_t.defaults`) read by `merge_row`.
+
+Not yet done: CASCADE for functions, domains and sequences, and
+dependencies of functions on tables.
+
+# Continuing from 0.83.0
+
+System versioning lives mostly in versioning.c. A table is versioned when
+it has generated columns whose texts are `ROW START` and `ROW END`
+(`db_versioned`); `parse_checks` (plan.c) turns them into an OP_ROW_START
+leaf (the transaction's time, `db->version_time`, read by
+`db_version_time` from db_generate) and a literal of the column type's
+highest value. `db_execute` forgets the transaction's time when no
+transaction is open and it is not nested. `write_changes`, MERGE and
+`db_upsert` call `db_version_history` after the constraint checks: it
+turns the UPDATE and DELETE journal entries of versioned tables into rows
+of `name$history`, published by `db_publish_rows`. CREATE, DROP and
+RENAME carry the history (`create_history`, `follow_history` in db.c),
+and `versioning_rules` guards the history and the table's columns.
+`FOR SYSTEM_TIME` is `system_time_source` (sql.c): a derived table
+`SELECT * FROM t UNION ALL SELECT * FROM "t$history"` whose bounds are
+compiled in the outer statement (`system_time_bounds`, plan.c) and
+applied when it is materialized (`keep_versions`, db.c).
+
+Not yet done: implicit (hidden) row start and end columns, ALTER TABLE
+ADD/DROP SYSTEM VERSIONING, column changes of versioned tables, history
+indexes (FOR SYSTEM_TIME reads every version), and DEFAULT in MERGE
+values.
+
 # Continuing from 0.82.0
 
 FOR PORTION OF is parsed by `portion_clause` (sql.c) into `portion_name`

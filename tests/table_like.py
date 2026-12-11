@@ -138,11 +138,11 @@ def fixed(e):
          [("dsadb", "dsadb", "dsadb", None, "public", "dsadb")]),
         ("SELECT COUNT(*) FROM information_schema.tables WHERE table_catalog = CURRENT_CATALOG "
          "AND table_schema = CURRENT_SCHEMA AND table_name = 't'", [(1,)]),
-        # DROP takes RESTRICT, the only behavior; CASCADE is refused.
+        # DROP takes RESTRICT or CASCADE.
         ("DROP TABLE t RESTRICT", []),
-        ("DROP VIEW v CASCADE", "CASCADE is not supported"),
         ("DROP VIEW v RESTRICT", []),
-        ("DROP TABLE c7 RESTRICT", []),
+        ("DROP VIEW v CASCADE", "unknown table"),
+        ("DROP TABLE c7 CASCADE", []),
     ]
     for sql, expected in cases:
         expect(e, sql, expected)

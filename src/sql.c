@@ -4273,6 +4273,26 @@ static void identity_column(parser_t *p, db_column_t *column)
         expect_keyword(p, "default");
     }
     expect_keyword(p, "as");
+    if (p->status == DB_OK && keyword(p, "row")) {
+        /* GENERATED ALWAYS AS ROW START | ROW END: a system-versioned row's period. */
+        db_generated_def_t def;
+        int end;
+        if (!always) { parse_fail(p, DB_SYNTAX, "a row start or row end column is GENERATED ALWAYS"); return; }
+        memset(&def, 0, sizeof(def));
+        def.column = ds_vec_size(&p->stmt->columns);
+        def.offset = p->start;
+        advance(p);
+        end = !take_keyword(p, "start");
+        if (end) expect_keyword(p, "end");
+        if (p->status != DB_OK) return;
+        if (column->type != DB_TIMESTAMP) { parse_fail(p, DB_TYPE, "a row start or row end column is a TIMESTAMP"); return; }
+        column->not_null = 1;
+        def.text = db_arena_copy(p->stmt, end ? "ROW END" : "ROW START", end ? 7 : 9);
+        def.expr = def.text ? db_row_version_node(p->stmt, end, column->precision, def.offset) : NULL;
+        if (!def.expr || ds_vec_push(&p->stmt->generated_defs, &def) != DS_OK)
+            p->status = db_alloc_error(p->stmt->db);
+        return;
+    }
     if (p->status == DB_OK && p->token == TK_LPAREN) {
         db_generated_def_t def;
         size_t begin, end;
@@ -4381,6 +4401,8 @@ static void like_clause(parser_t *p)
     for (i = 0; generated && p->status == DB_OK && i < ds_vec_size(&(*found)->generated); i++) {
         db_generated_t *source;
         source = (db_generated_t *)ds_vec_at(&(*found)->generated, i);
+        /* System versioning is not copied: the columns become plain. */
+        if (!strcmp(source->text, "ROW START") || !strcmp(source->text, "ROW END")) continue;
         memset(&gen, 0, sizeof(gen));
         gen.column = first + source->column;
         gen.offset = p->start;
@@ -4390,6 +4412,49 @@ static void like_clause(parser_t *p)
         if (p->status == DB_OK && ds_vec_push(&p->stmt->generated_defs, &gen) != DS_OK)
             p->status = db_alloc_error(p->stmt->db);
     }
+}
+
+/* WITH SYSTEM VERSIONING needs PERIOD FOR SYSTEM_TIME over a ROW START
+ * and a ROW END column of one type, and those need it. */
+static void system_versioning(parser_t *p)
+{
+    db_generated_def_t *def;
+    db_column_t *col[2];
+    size_t i, k, found[2];
+    const char *name;
+    found[0] = found[1] = DB_NONE;
+    for (i = 0; i < ds_vec_size(&p->stmt->generated_defs); i++) {
+        def = (db_generated_def_t *)ds_vec_at(&p->stmt->generated_defs, i);
+        if (!strcmp(def->text, "ROW START")) k = 0;
+        else if (!strcmp(def->text, "ROW END")) k = 1;
+        else continue;
+        if (found[k] != DB_NONE) {
+            parse_fail(p, DB_CONSTRAINT, k ? "a table has one ROW END column" : "a table has one ROW START column");
+            return;
+        }
+        found[k] = def->column;
+    }
+    if (!p->stmt->system_versioning && found[0] == DB_NONE && found[1] == DB_NONE && !p->stmt->system_columns[0])
+        return;
+    if (!p->stmt->system_versioning || found[0] == DB_NONE || found[1] == DB_NONE || !p->stmt->system_columns[0]) {
+        parse_fail(p, DB_CONSTRAINT, "system versioning needs ROW START and ROW END columns, "
+                   "PERIOD FOR SYSTEM_TIME and WITH SYSTEM VERSIONING");
+        return;
+    }
+    for (k = 0; k < 2; k++) {
+        col[k] = (db_column_t *)ds_vec_at(&p->stmt->columns, found[k]);
+        if (strcmp(col[k]->name, p->stmt->system_columns[k])) {
+            parse_fail(p, DB_CONSTRAINT, "PERIOD FOR SYSTEM_TIME names the ROW START and ROW END columns");
+            return;
+        }
+    }
+    if (col[0]->precision != col[1]->precision) {
+        parse_fail(p, DB_TYPE, "the ROW START and ROW END columns have one type");
+        return;
+    }
+    name = p->stmt->table_name;
+    if (strlen(name) > DB_MAX_VERSIONED_NAME)
+        parse_fail(p, DB_LIMIT, "a system-versioned table's name has at most 55 bytes");
 }
 
 static void create_table(parser_t *p)
@@ -4466,13 +4531,28 @@ static void create_table(parser_t *p)
             look = *p;
             advance(&look);
             if (take_keyword(&look, "for")) {
-                /* PERIOD FOR name (start, end): the application-time period. */
+                /* PERIOD FOR name (start, end): the application-time period,
+                 * or SYSTEM_TIME: the row start and row end columns. */
                 if (constraint) { parse_fail(p, DB_SYNTAX, "a period has no constraint name"); return; }
+                if (keyword(&look, "system_time")) {
+                    if (p->stmt->system_columns[0]) {
+                        parse_fail(p, DB_CONSTRAINT, "a table has one SYSTEM_TIME period"); return;
+                    }
+                    *p = look;
+                    advance(p);
+                    expect(p, TK_LPAREN);
+                    p->stmt->system_columns[0] = identifier(p);
+                    expect(p, TK_COMMA);
+                    p->stmt->system_columns[1] = identifier(p);
+                    expect(p, TK_RPAREN);
+                    if (p->status != DB_OK || p->token != TK_COMMA) break;
+                    advance(p);
+                    continue;
+                }
                 if (p->stmt->period_name) {
                     parse_fail(p, DB_CONSTRAINT, "a table has at most one application-time period"); return;
                 }
                 *p = look;
-                if (keyword(p, "system_time")) { parse_fail(p, DB_SYNTAX, "SYSTEM_TIME periods are not supported"); return; }
                 p->stmt->period_name = identifier(p);
                 expect(p, TK_LPAREN);
                 p->stmt->period_columns[0] = identifier(p);
@@ -4556,6 +4636,12 @@ static void create_table(parser_t *p)
         primary_key(p, primary_constraint, primary_columns, 0, primary_offset, primary_overlaps);
     if (p->status == DB_OK && p->stmt->period_name) period_definition(p);
     expect(p, TK_RPAREN);
+    if (p->status == DB_OK && take_keyword(p, "with")) {
+        expect_keyword(p, "system");
+        expect_keyword(p, "versioning");
+        p->stmt->system_versioning = 1;
+    }
+    if (p->status == DB_OK) system_versioning(p);
 }
 
 static db_expr_t *write_expression(parser_t *p)
@@ -5675,6 +5761,105 @@ static db_derived_t *renamed_relation(parser_t *p, const char *name, db_info_kin
     return p->status == DB_OK ? d : NULL;
 }
 
+/* A relation name, possibly qualified, then FOR (SYSTEM_TIME). */
+static int look_system_time(parser_t *p)
+{
+    parser_t look;
+    look = *p;
+    if (look.token != TK_NAME) return 0;
+    advance(&look);
+    if (look.token == TK_DOT) {
+        advance(&look);
+        advance(&look);
+    }
+    return keyword(&look, "for");
+}
+
+/* name FOR SYSTEM_TIME {AS OF x | FROM x TO y | BETWEEN [ASYMMETRIC |
+ * SYMMETRIC] x AND y | ALL} [[AS] alias] (SQL:2011 T180): every version of
+ * a system-versioned table, the table's and its history's, read as a
+ * derived table whose rows the bounds select when it is materialized. */
+static db_derived_t *system_time_source(parser_t *p, const char *name, char **alias)
+{
+    parser_t q;
+    db_derived_t *d, **tail;
+    db_table_t **found;
+    const char *key, *c;
+    char *text, *at;
+    size_t start, end, round;
+    advance(p);
+    expect_keyword(p, "system_time");
+    if (p->status != DB_OK) return NULL;
+    key = name;
+    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+    if (!found || !db_versioned(*found, &start, &end)) {
+        parse_fail(p, DB_TYPE, "FOR SYSTEM_TIME needs a system-versioned table"); return NULL;
+    }
+    d = (db_derived_t *)db_arena_alloc(p->stmt, sizeof(*d));
+    text = (char *)db_arena_alloc(p->stmt, 4 * strlen(name) + 64);
+    if (!d || !text) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    if (take_keyword(p, "as")) {
+        expect_keyword(p, "of");
+        d->system_time = SYSTEM_TIME_AS_OF;
+        if (p->status == DB_OK) d->system_bounds[0] = expression(p, 0);
+    } else if (take_keyword(p, "from")) {
+        d->system_time = SYSTEM_TIME_FROM;
+        d->system_bounds[0] = expression(p, 0);
+        expect_keyword(p, "to");
+        if (p->status == DB_OK) d->system_bounds[1] = expression(p, 0);
+    } else if (take_keyword(p, "between")) {
+        d->system_time = SYSTEM_TIME_BETWEEN;
+        d->symmetric = take_keyword(p, "symmetric");
+        if (!d->symmetric) take_keyword(p, "asymmetric");
+        /* Above AND, as in the BETWEEN predicate. */
+        d->system_bounds[0] = expression(p, 41);
+        expect_keyword(p, "and");
+        if (p->status == DB_OK) d->system_bounds[1] = expression(p, 41);
+    } else {
+        expect_keyword(p, "all");
+        d->system_time = SYSTEM_TIME_ALL;
+    }
+    if (p->status != DB_OK) return NULL;
+    *alias = table_alias(p);
+    if (p->status != DB_OK) return NULL;
+    if (!*alias) *alias = (char *)name;
+    /* SELECT * FROM "name" UNION ALL SELECT * FROM "name$history" */
+    at = text;
+    for (round = 0; round < 2; round++) {
+        strcpy(at, round ? "\" UNION ALL SELECT * FROM \"" : "SELECT * FROM \"");
+        at += strlen(at);
+        for (c = name; *c; c++) {
+            *at++ = *c;
+            if (*c == '"') *at++ = '"';
+        }
+    }
+    strcpy(at, "$history\"");
+    tail = &p->stmt->sources;
+    while (*tail) tail = &(*tail)->next;
+    *tail = d;
+    d->system_start = start;
+    d->system_end = end;
+    d->preceding = ds_vec_size(&p->stmt->parameters);
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = text;
+    q.size = strlen(text);
+    q.query_depth = p->query_depth;
+    q.queries = p->queries;
+    q.replacing = p->replacing;
+    q.in_function = p->in_function;
+    advance(&q);
+    nested_query(&q, &d->query, 0);
+    if (q.status == DB_OK && q.token != TK_END) q.status = db_fail(p->stmt->db, DB_SYNTAX, 0, "invalid relation");
+    p->queries = q.queries;
+    p->status = q.status;
+    if (p->status != DB_OK) return NULL;
+    d->parameters = 0;
+    if (d->query->uses_clock) p->stmt->uses_clock = 1;
+    p->status = db_derived_schema(d, *alias, NULL, 0);
+    return p->status == DB_OK ? d : NULL;
+}
+
 /* TABLESAMPLE {BERNOULLI | SYSTEM} (percent) [REPEATABLE (seed)] after a
  * base table: a predicate on the row's ROW_ID (SQL:2023 7.6, T613). */
 static db_expr_t *sample_clause(parser_t *p, const char *alias, int base)
@@ -6471,6 +6656,13 @@ static void from_clause(parser_t *p)
             if (type!=DB_NULL && p->token==TK_LPAREN) {
                 s->left_derived = NULL;
                 series_source(p,type);
+            } else if (p->status == DB_OK && keyword(p, "for")) {
+                if (s->left_derived || s->info) {
+                    parse_fail(p, DB_TYPE, "FOR SYSTEM_TIME needs a system-versioned table"); return;
+                }
+                s->left_derived = system_time_source(p, s->table_name, &s->alias);
+                if (p->status != DB_OK) return;
+                s->table_name = s->alias;
             }
         }
         if (s->series && keyword(p,"with")) {
@@ -6564,6 +6756,14 @@ static void from_clause(parser_t *p)
             join.lateral_stale = 1;
         } else if (p->token == TK_LPAREN || delta_follows(p)) {
             join.derived = p->token == TK_LPAREN ? derived_source(p, &join.alias, 0, 0) : delta_source(p, &join.alias);
+            if (p->status != DB_OK) return;
+            join.name = join.alias;
+        } else if (look_system_time(p)) {
+            if (p->status != DB_OK) return;
+            join.name = read_relation(p, &join.info, &join.derived);
+            if (p->status == DB_OK && (join.derived || join.info))
+                parse_fail(p, DB_TYPE, "FOR SYSTEM_TIME needs a system-versioned table");
+            if (p->status == DB_OK) join.derived = system_time_source(p, join.name, &join.alias);
             if (p->status != DB_OK) return;
             join.name = join.alias;
         } else {
@@ -7506,6 +7706,19 @@ static size_t merge_column(parser_t *p, db_expr_t *expr)
     return ds_vec_size(&p->stmt->projections) - 1;
 }
 
+/* A SET or VALUES value of MERGE: an expression, or DEFAULT, which reads
+ * as NULL and is marked for merge_row. */
+static db_expr_t *merge_value(parser_t *p, db_merge_clause_t *clause)
+{
+    size_t offset;
+    offset = p->start;
+    if (clause->count < DB_MAX_COLUMNS && take_keyword(p, "default")) {
+        clause->defaults[clause->count] = 1;
+        return node(p, OP_LITERAL, offset);
+    }
+    return expression(p, 0);
+}
+
 static void merge_action(parser_t *p, db_merge_clause_t *clause)
 {
     size_t column;
@@ -7522,7 +7735,7 @@ static void merge_action(parser_t *p, db_merge_clause_t *clause)
             if (clause->count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many SET targets"); return; }
             clause->names[clause->named++] = identifier(p);
             expect(p, TK_EQ);
-            column = merge_column(p, expression(p, 0));
+            column = merge_column(p, merge_value(p, clause));
             if (column == DB_NONE) return;
             clause->count++;
             if (p->token != TK_COMMA) break;
@@ -7544,7 +7757,7 @@ static void merge_action(parser_t *p, db_merge_clause_t *clause)
         expect_keyword(p, "values");
         expect(p, TK_LPAREN);
         while (p->status == DB_OK) {
-            column = merge_column(p, expression(p, 0));
+            column = merge_column(p, merge_value(p, clause));
             if (column == DB_NONE) return;
             clause->count++;
             if (p->token != TK_COMMA) break;
@@ -7721,8 +7934,13 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
                 stmt->if_exists = 1;
             }
             stmt->table_name = relation_name(&p, NULL);
-            if (take_keyword(&p, "cascade")) parse_fail(&p, DB_SYNTAX, "DROP ... CASCADE is not supported");
-            else take_keyword(&p, "restrict");
+            /* A table's or a view's dependents: refused or dropped with it. */
+            if (take_keyword(&p, "cascade")) {
+                if (stmt->drop_function || stmt->drop_trigger || stmt->drop_domain || stmt->drop_assertion ||
+                    stmt->drop_sequence)
+                    parse_fail(&p, DB_SYNTAX, "DROP ... CASCADE needs a table or a view");
+                stmt->drop_behavior = DROP_CASCADE;
+            } else if (take_keyword(&p, "restrict")) stmt->drop_behavior = DROP_RESTRICT;
         }
     } else if (!stmt->explain_only && take_keyword(&p, "alter")) {
         if (take_keyword(&p, "domain")) alter_domain(&p);

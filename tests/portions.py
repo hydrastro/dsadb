@@ -15,6 +15,7 @@ delta tables, correlation names (subqueries, views, INSTEAD OF triggers),
 rollback and persistence."""
 import ctypes as C
 import datetime
+import decimal
 import os
 import random
 import shutil
@@ -78,6 +79,14 @@ def fetch(e, stmt):
                 elif v.type in (3, 6, 7, 8, 10, 11):
                     t = v.texts[r]
                     row.append(C.string_at(t.data, t.size).decode())
+                elif v.type in (4, 5):
+                    t = v.texts[r]
+                    row.append(decimal.Decimal(C.string_at(t.data, t.size).decode()))
+                elif v.type == 9:
+                    t = v.texts[r]
+                    row.append(float(C.string_at(t.data, t.size).decode()))
+                elif v.type == 2:
+                    row.append(bool(v.integers[r]))
                 else:
                     row.append(v.integers[r])
             rows.append(tuple(row))

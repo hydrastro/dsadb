@@ -198,6 +198,12 @@ updates rows of a table with such keys is journaled, and when it is done
 `db_check_overlaps` chains the written rows by key and makes one pass
 over the table, so the cost is one scan per statement and key.
 
+A system-versioned table keeps its current rows, so its keys, indexes
+and plans are those of any table; the versions UPDATE and DELETE replace
+are rows of a hidden history table, written from the statement's journal
+once its constraints hold. FOR SYSTEM_TIME reads the table and its
+history as one derived table and keeps the versions its bounds select.
+
 UPDATE and DELETE FOR PORTION OF are ordinary changes with a filter on
 the period and, for UPDATE, narrowed periods. What lies outside the bounds
 is inserted after the change, in the same statement, as one more journal

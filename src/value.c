@@ -92,7 +92,7 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
             top -= arity;
             status = db_scalar_type(stmt, ins, &stmt->stack[top], &result);
             if (status != DB_OK) return status;
-        } else if (ins->op == OP_LITERAL || ins->op == OP_CLOCK) result = ins->value.type;
+        } else if (ins->op == OP_LITERAL || ins->op == OP_CLOCK || ins->op == OP_ROW_START) result = ins->value.type;
         else if (ins->op == OP_SET_FIELD) result = stmt->compound->types[ins->index];
         else if (ins->op == OP_COLUMN || ins->op == OP_ROW_ID) {
             result = ins->value.type;
@@ -364,6 +364,7 @@ static db_value_t leaf(db_stmt_t *stmt, const db_instruction_t *ins, const db_va
         return db_row_id_value(id);
     }
     if (ins->op == OP_CLOCK) return db_temporal_part(ins->value.type,stmt->clock_value);
+    if (ins->op == OP_ROW_START) return db_temporal_part(DB_TIMESTAMP, stmt->db->version_time);
     if (ins->op == OP_AGG) return stmt->aggregate_values[ins->index];
     if (ins->op == OP_PARAM)
         return ((db_parameter_t *)ds_vec_at(&stmt->parameters, ins->index))->value;

@@ -229,7 +229,7 @@ def fixed(library):
             ("CREATE TABLE bad (a DATE, b DATE, PERIOD FOR p (a, a))", "a period needs two different columns"),
             ("CREATE TABLE bad (a DATE, b DATE, PERIOD FOR p (a, z))", "unknown period column"),
             ("CREATE TABLE bad (a DATE, b DATE, PERIOD FOR p (a, b), PERIOD FOR q (a, b))", "at most one"),
-            ("CREATE TABLE bad (a DATE, b DATE, PERIOD FOR SYSTEM_TIME (a, b))", "SYSTEM_TIME periods"),
+            ("CREATE TABLE bad (a DATE, b DATE, PERIOD FOR SYSTEM_TIME (a, b))", "system versioning needs ROW START"),
             ("CREATE TABLE bad (a DATE, b DATE, CONSTRAINT c PERIOD FOR p (a, b))", "a period has no constraint name"),
             ("CREATE TABLE bad (k INTEGER, a DATE, b DATE, PERIOD FOR p (a, b), UNIQUE (k, q WITHOUT OVERLAPS))",
              "WITHOUT OVERLAPS names the table's period"),
@@ -342,6 +342,19 @@ def fixed(library):
          "DO UPDATE needs a conflict target or a primary key")
     case("INSERT INTO booking VALUES (1, DATE '2020-01-01', DATE '2020-01-03') ON CONFLICT DO NOTHING",
          "overlapping periods")
+    # Upserts are checked when they are done, like any change.
+    case("CREATE TABLE upserted (id INTEGER PRIMARY KEY, k INTEGER, s DATE, f DATE, PERIOD FOR p (s, f), "
+         "UNIQUE (k, p WITHOUT OVERLAPS))", [])
+    case("INSERT INTO upserted VALUES (1, 1, DATE '2020-01-01', DATE '2020-01-05'), "
+         "(2, 1, DATE '2020-01-05', DATE '2020-01-09')", [])
+    case("INSERT INTO upserted VALUES (2, 1, DATE '2020-01-03', DATE '2020-01-09') "
+         "ON CONFLICT (id) DO UPDATE SET s = excluded.s", "overlapping periods")
+    case("INSERT INTO upserted VALUES (3, 1, DATE '2020-01-04', DATE '2020-01-06') "
+         "ON CONFLICT (id) DO UPDATE SET s = excluded.s", "overlapping periods")
+    case("INSERT INTO upserted VALUES (2, 1, DATE '2020-01-06', DATE '2020-01-09'), (3, 1, DATE '2020-01-05', "
+         "DATE '2020-01-06') ON CONFLICT (id) DO UPDATE SET s = excluded.s", [])
+    case("SELECT id, s, f FROM upserted ORDER BY s", [(1, "2020-01-01", "2020-01-05"), (3, "2020-01-05", "2020-01-06"),
+                                                     (2, "2020-01-06", "2020-01-09")])
     case("CREATE TABLE child (room INTEGER UNIQUE, n INTEGER)", [])
     case("CREATE TABLE temporal_child (room INTEGER REFERENCES child (room) ON UPDATE CASCADE, s DATE, f DATE, "
          "PERIOD FOR p (s, f), PRIMARY KEY (room, p WITHOUT OVERLAPS))", [])

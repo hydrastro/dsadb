@@ -6329,6 +6329,90 @@ static void test_portions(void)
     printf("FOR PORTION OF allocation failures checked: %lu\n", (unsigned long)failures);
 }
 
+static void test_versioning(void)
+{
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    size_t failures;
+    const char *create;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    CHECK(db_set_clock(db, "2024-01-01 00:00:00") == DB_OK);
+    create = "CREATE TABLE v(id INT PRIMARY KEY, name TEXT, s TIMESTAMP GENERATED ALWAYS AS ROW START, "
+             "e TIMESTAMP GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME (s, e)) WITH SYSTEM VERSIONING";
+    failures = sweep(db, &fault, create, 1);
+    execute(db, create);
+    execute(db, "INSERT INTO v (id, name) SELECT x, 'n' || CAST(x AS TEXT) FROM generate_series(1, 40) AS g(x)");
+    CHECK(db_set_clock(db, "2024-01-02 00:00:00") == DB_OK);
+    failures += sweep(db, &fault, "UPDATE v SET name = name || '!' WHERE id < 20", 1);
+    failures += sweep(db, &fault, "DELETE FROM v WHERE id > 30", 1);
+    failures += sweep(db, &fault, "MERGE INTO v USING (SELECT 3 AS id) AS m ON v.id = m.id "
+                                  "WHEN MATCHED THEN UPDATE SET name = 'm'", 1);
+    failures += sweep(db, &fault, "INSERT INTO v (id, name) VALUES (4, 'u') ON CONFLICT (id) DO UPDATE SET name = 'u'", 1);
+    /* Autocommit: a failure undoes the change and its history. */
+    failures += sweep(db, &fault, "UPDATE v SET name = 'x' WHERE id = 5", 0);
+    CHECK(db_set_clock(db, "2024-01-03 00:00:00") == DB_OK);
+    failures += sweep(db, &fault, "DELETE FROM v WHERE id = 6", 0);
+    failures += sweep(db, &fault, "SELECT COUNT(*) FROM v FOR SYSTEM_TIME AS OF TIMESTAMP '2024-01-02 12:00:00'", 0);
+    failures += sweep(db, &fault, "SELECT COUNT(*) FROM v FOR SYSTEM_TIME BETWEEN TIMESTAMP '2024-01-01 00:00:00' "
+                                  "AND TIMESTAMP '2024-01-02 00:00:00' AS a JOIN v ON a.id = v.id", 0);
+    failures += sweep(db, &fault, "ALTER TABLE v RENAME TO w", 1);
+    failures += sweep(db, &fault, "DROP TABLE v", 1);
+    /* Autocommit: a failure undoes the table with its history. */
+    failures += sweep(db, &fault, "CREATE TABLE x(a INT, s TIMESTAMP GENERATED ALWAYS AS ROW START, "
+                                  "e TIMESTAMP GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME (s, e)) "
+                                  "WITH SYSTEM VERSIONING", 0);
+    failures += sweep(db, &fault, "ALTER TABLE x RENAME TO y", 0);
+    failures += sweep(db, &fault, "DROP TABLE y", 0);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM v FOR SYSTEM_TIME ALL", DB_INTEGER, 41);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM v FOR SYSTEM_TIME AS OF TIMESTAMP '2024-01-02 12:00:00'",
+           DB_INTEGER, 40);
+    expect_error(db, "ALTER TABLE v ADD COLUMN x INT", DB_CONSTRAINT);
+    expect_error(db, "DELETE FROM \"v$history\"", DB_CONSTRAINT);
+    CHECK(db_set_clock(db, "2023-01-01 00:00:00") == DB_OK);
+    expect_error(db, "DELETE FROM v", DB_RANGE);
+    CHECK(db_set_clock(db, "yesterday") != DB_OK);
+    CHECK(db_set_clock(db, NULL) == DB_OK);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("system versioning allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_drop_cascade(void)
+{
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    size_t failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE p(id INT PRIMARY KEY)");
+    execute(db, "CREATE TABLE c(pid INT REFERENCES p, n INT)");
+    execute(db, "CREATE VIEW v AS SELECT id FROM p");
+    execute(db, "CREATE VIEW w AS SELECT id FROM v");
+    execute(db, "CREATE TABLE log(a INT)");
+    execute(db, "CREATE TRIGGER t1 AFTER INSERT ON log FOR EACH ROW INSERT INTO p VALUES (NEW.a)");
+    execute(db, "CREATE ASSERTION few CHECK ((SELECT COUNT(*) FROM p) < 10)");
+    failures = sweep(db, &fault, "DROP TABLE p CASCADE", 1);
+    failures += sweep(db, &fault, "DROP VIEW v CASCADE", 1);
+    expect_error(db, "DROP TABLE p RESTRICT", DB_CONSTRAINT);
+    execute(db, "DROP ASSERTION few");
+    expect_error(db, "DROP TABLE p RESTRICT", DB_CONSTRAINT);
+    /* Autocommit: a failure undoes every drop. */
+    failures += sweep(db, &fault, "DROP TABLE p CASCADE", 0);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.tables", DB_INTEGER, 2);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.triggers", DB_INTEGER, 0);
+    execute(db, "INSERT INTO c VALUES (5, 5)");
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("DROP ... CASCADE allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
 static void test_match_recognize(void)
 {
     db_config_t config;
@@ -6987,6 +7071,8 @@ int main(void)
     test_primary_keys();
     test_periods();
     test_portions();
+    test_versioning();
+    test_drop_cascade();
     test_sequences();
     test_lateral();
     test_ordered_aggregates();

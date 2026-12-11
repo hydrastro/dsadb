@@ -348,6 +348,33 @@ static db_status_t function_parameter(db_stmt_t *s, db_expr_t *expr)
 /* In a statement that changes a view, a name is one of the view's
  * columns and stands for its base-table expression. The expression is
  * put in place before binding, so the planners see base columns. */
+/* FOR SYSTEM_TIME in this statement's FROM: its bounds, read once when the
+ * versions are materialized, from no row; dates or timestamps. */
+static db_status_t system_time_bounds(db_stmt_t *s)
+{
+    db_derived_t *d;
+    db_program_t *program;
+    db_instruction_t *code;
+    size_t i, j;
+    db_status_t status;
+    for (d = s->sources; d; d = d->next) {
+        for (i = 0; d->system_time && i < 2; i++) {
+            if (!d->system_bounds[i]) continue;
+            status = program_new(s, d->system_bounds[i], &program, 0, 0);
+            if (status != DB_OK) return status;
+            code = (db_instruction_t *)ds_vec_data(&program->code);
+            for (j = 0; j < ds_vec_size(&program->code); j++)
+                if (code[j].op == OP_COLUMN || code[j].op == OP_ROW_ID || code[j].op == OP_SUBQUERY)
+                    return db_fail(s->db, DB_TYPE, code[j].offset, "FOR SYSTEM_TIME bounds cannot read rows");
+            if (program->type != DB_NULL && program->type != DB_UNKNOWN && program->type != DB_DATE &&
+                program->type != DB_TIMESTAMP)
+                return db_fail(s->db, DB_TYPE, d->system_bounds[i]->offset, "FOR SYSTEM_TIME bounds are timestamps");
+            d->system_programs[i] = program;
+        }
+    }
+    return DB_OK;
+}
+
 /* FOR PORTION OF names the table's application-time period, whose columns
  * the statement sets itself. */
 static db_status_t portion_period(db_stmt_t *s)
@@ -2760,8 +2787,16 @@ static db_status_t parse_checks(db_stmt_t *s, db_expr_t **exprs)
         if (status != DB_OK) return status;
     }
     for (i = 0; i < ds_vec_size(&s->table->generated); i++) {
-        status = db_parse_expression(s, ((db_generated_t *)ds_vec_at(&s->table->generated, i))->text,
-                                     &exprs[n + i]);
+        const db_generated_t *g;
+        g = (const db_generated_t *)ds_vec_at(&s->table->generated, i);
+        if (!strcmp(g->text, "ROW START") || !strcmp(g->text, "ROW END")) {
+            /* A system-versioned row's start and end are not SQL. */
+            exprs[n + i] = db_row_version_node(s, g->text[4] == 'E',
+                ((db_column_t *)ds_vec_at(&s->table->columns, g->column))->precision, 0);
+            if (!exprs[n + i]) return db_alloc_error(s->db);
+            continue;
+        }
+        status = db_parse_expression(s, g->text, &exprs[n + i]);
         if (status != DB_OK) return status;
     }
     /* The application-time period starts before it ends. */
@@ -2972,13 +3007,17 @@ static db_status_t compile_merge(db_stmt_t *s)
                 if (k == width) return db_fail(s->db, DB_NOT_FOUND, c->offset, "unknown target column");
             } else k = j;
             if (seen[k]) return db_fail(s->db, DB_CONSTRAINT, c->offset, "duplicate target column");
-            if (s->table->identity && s->table->identity_always && k == s->table->identity_column)
+            if (!c->defaults[j] && s->table->identity && s->table->identity_always && k == s->table->identity_column)
                 return db_fail(s->db, DB_CONSTRAINT, c->offset, "a GENERATED ALWAYS identity column takes only DEFAULT");
-            if (db_is_generated(s->table, k))
+            if (!c->defaults[j] && db_is_generated(s->table, k))
                 return db_fail(s->db, DB_CONSTRAINT, c->offset, "a generated column takes only DEFAULT");
             seen[k] = 1;
             c->targets[j] = k;
             col = (db_column_t *)ds_vec_at(&s->table->columns, k);
+            if (c->defaults[j]) {
+                if (col->clock_default) s->uses_clock = 1;
+                continue;
+            }
             p = (db_projection_t *)ds_vec_at(&s->insert_source->projections, c->first + j);
             type = p->program->type;
             if (type != DB_NULL && type != DB_UNKNOWN && !db_can_assign_type(type, col->type))
@@ -3171,6 +3210,8 @@ db_status_t db_compile(db_stmt_t *s)
         status = portion_bound(s, i);
         if (status != DB_OK) return status;
     }
+    status = system_time_bounds(s);
+    if (status != DB_OK) return status;
     /* Writers index their VALUES and SET programs from the start of
      * s->programs, so RETURNING compiles last. It has no grouping or
      * window phase. */

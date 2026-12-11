@@ -1,4 +1,4 @@
-# DSA DB 0.83.0
+# DSA DB 0.85.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -13,6 +13,89 @@ for parallel reads. For remote hosts, see the [network benchmark guide](bench/ne
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### DROP ... RESTRICT and CASCADE, DEFAULT in MERGE
+
+```sql
+DROP TABLE orders RESTRICT;      -- refused while a view, trigger, assertion or foreign key needs it
+DROP TABLE orders CASCADE;       -- drops those views, triggers and assertions, and the foreign keys
+DROP VIEW recent CASCADE;
+MERGE INTO stock USING arrivals AS a ON stock.sku = a.sku
+ WHEN MATCHED THEN UPDATE SET qty = stock.qty + a.qty, updated = DEFAULT
+ WHEN NOT MATCHED THEN INSERT VALUES (DEFAULT, a.sku, a.qty, DEFAULT);
+```
+
+`DROP TABLE` and `DROP VIEW` take a drop behavior. A view needs a dropped
+table or view when it mentions it and no longer compiles; a trigger of
+another table, when its statements mention it and no longer compile; a
+trigger of a dropped table or view goes with it; an assertion, when it
+mentions it; a foreign key of another table, when it references it.
+RESTRICT refuses the drop while any needs it; CASCADE drops the views,
+triggers and assertions in turn, and the foreign keys, in one statement
+that a failure undoes. Without a behavior, DROP keeps its earlier rules:
+foreign keys and assertions refuse it, views and triggers are left to
+fail when used. Functions, domains, sequences, triggers and assertions
+take RESTRICT only.
+
+MERGE's `UPDATE SET` and `INSERT VALUES` take `DEFAULT`: the column's
+default, the next identity value, or the generated value; generated and
+GENERATED ALWAYS identity columns take only DEFAULT, as in INSERT and
+UPDATE.
+
+### System-versioned tables
+
+```sql
+CREATE TABLE account (
+    id INTEGER PRIMARY KEY, owner TEXT, balance DECIMAL(12,2),
+    sys_start TIMESTAMP(6) GENERATED ALWAYS AS ROW START,
+    sys_end   TIMESTAMP(6) GENERATED ALWAYS AS ROW END,
+    PERIOD FOR SYSTEM_TIME (sys_start, sys_end)
+) WITH SYSTEM VERSIONING;
+
+UPDATE account SET balance = balance - 10 WHERE id = 7;    -- the old row is kept
+SELECT * FROM account;                                       -- current rows only
+SELECT * FROM account FOR SYSTEM_TIME AS OF TIMESTAMP '2024-06-30 23:59:59';
+SELECT id, balance, sys_start, sys_end FROM account FOR SYSTEM_TIME ALL WHERE id = 7;
+SELECT * FROM account FOR SYSTEM_TIME FROM TIMESTAMP '2024-01-01 00:00:00' TO TIMESTAMP '2024-02-01 00:00:00';
+SELECT now.id, now.balance - a.balance                       -- change since then
+  FROM account FOR SYSTEM_TIME AS OF ? AS a JOIN account AS now ON now.id = a.id;
+```
+
+A system-versioned table (SQL:2011 T180) keeps every version of its rows.
+Its `ROW START` and `ROW END` columns, TIMESTAMPs of one precision named
+by `PERIOD FOR SYSTEM_TIME`, are generated: INSERT, UPDATE, MERGE, upserts
+and referential actions set a new version's start to the transaction's
+time and its end to the type's highest value (`9999-12-31
+23:59:59.999999`), and only DEFAULT may be written to them. The version
+an UPDATE or DELETE replaces is kept with its end set to the
+transaction's time, unless it began in the same transaction. The
+transaction's time is the clock at its first change of a versioned row
+(each statement outside a transaction is a transaction); a row that began
+after it cannot be replaced ("invalid row version"). A table may also have
+an application-time period, and FOR PORTION OF works on it.
+
+Queries read current rows unless a table in FROM says `FOR SYSTEM_TIME`:
+`AS OF t` (start <= t < end), `FROM t1 TO t2` (versions overlapping
+[t1, t2)), `BETWEEN [ASYMMETRIC | SYMMETRIC] t1 AND t2` (up to and
+including t2), or `ALL`. The bounds are dates or timestamps read once,
+parameters included; a NULL bound selects nothing. Keys, foreign keys,
+CHECK constraints and indexes apply to current rows.
+
+The kept versions are in a hidden table, `name$history`, which follows the
+table through RENAME and DROP and which statements may read but not
+change; names ending in `$history` are reserved, and a versioned table's
+name has at most 55 bytes. A versioned table's columns cannot be added,
+dropped, altered or renamed, and it cannot be truncated. CREATE TABLE ...
+LIKE copies its row start and row end as plain columns.
+`information_schema.periods` lists `SYSTEM_TIME`.
+
+`db_set_clock(db, "2024-01-01 00:00:00")` fixes the UTC clock that
+CURRENT_TIMESTAMP and system versioning read, for tests and for loading
+history; `db_set_clock(db, NULL)` returns to the system clock.
+
+Fixes: an upsert (`ON CONFLICT ... DO UPDATE`) did not check WITHOUT
+OVERLAPS keys; DEFAULT in INSERT, UPDATE and MERGE for a NOT NULL
+generated column failed with a NOT NULL error.
 
 ### UPDATE and DELETE FOR PORTION OF, and correlation names
 
@@ -2197,12 +2280,12 @@ validated target. No C11 atomics, compiler TLS, variable-length arrays, or
 
 | Area | Implemented subset |
 | --- | --- |
-| Schema | `INTERVAL YEAR TO MONTH`/`INTERVAL DAY TO SECOND` with qualifiers, `CREATE SEQUENCE`/`ALTER SEQUENCE`/`DROP SEQUENCE`, identity columns, `FOREIGN KEY`/`REFERENCES` with referential actions, `ALTER TABLE ... ADD/DROP CONSTRAINT`, `CREATE [UNIQUE] INDEX`/`DROP INDEX`, `CREATE TABLE`, `CREATE TABLE AS` from SELECT, TABLE or VALUES with optional `WITH [NO] DATA`, up to 64 columns, `INTEGER`/`INT`, `SMALLINT`, `BIGINT`, `DECIMAL`/`NUMERIC`, `TEXT`, `VARCHAR`, `CHAR`, `BOOLEAN`, `NOT NULL`, a `PRIMARY KEY` of any columns declared inline or as a table constraint, `PERIOD FOR` application-time periods, `WITHOUT OVERLAPS` keys, `IF NOT EXISTS` |
+| Schema | `INTERVAL YEAR TO MONTH`/`INTERVAL DAY TO SECOND` with qualifiers, `CREATE SEQUENCE`/`ALTER SEQUENCE`/`DROP SEQUENCE`, identity columns, `FOREIGN KEY`/`REFERENCES` with referential actions, `ALTER TABLE ... ADD/DROP CONSTRAINT`, `CREATE [UNIQUE] INDEX`/`DROP INDEX`, `CREATE TABLE`, `CREATE TABLE AS` from SELECT, TABLE or VALUES with optional `WITH [NO] DATA`, up to 64 columns, `INTEGER`/`INT`, `SMALLINT`, `BIGINT`, `DECIMAL`/`NUMERIC`, `TEXT`, `VARCHAR`, `CHAR`, `BOOLEAN`, `NOT NULL`, a `PRIMARY KEY` of any columns declared inline or as a table constraint, `PERIOD FOR` application-time periods, `WITHOUT OVERLAPS` keys, `WITH SYSTEM VERSIONING` with `ROW START`/`ROW END` columns, `IF NOT EXISTS` |
 | Writes | `INSERT INTO table [(col, ...)] VALUES (...)`, multiple rows, `INSERT … SELECT`, `DEFAULT VALUES`, `ON CONFLICT` with `DO NOTHING` or `DO UPDATE SET … [WHERE …]`, anonymous `?` bindings |
 | Mutations | `UPDATE table [FOR PORTION OF period FROM x TO y] [[AS] name] SET col=expr [, ...] [WHERE predicate]`, `DELETE FROM table [FOR PORTION OF period FROM x TO y] [[AS] name] [WHERE predicate]`, `MERGE INTO … USING … ON … WHEN [NOT] MATCHED …`, `RETURNING` |
 | Transactions | `START TRANSACTION`, `BEGIN`, `SET TRANSACTION` (isolation level, `READ ONLY`/`READ WRITE`), `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` |
 | Live storage | Durable autocommit, explicit grouped commit, DSA WAL recovery, automatic and explicit `CHECKPOINT` |
-| Reads | WITH and WITH RECURSIVE, derived tables in FROM and JOIN, expression projections, `*`, `alias.*`, qualified names, table and column aliases, `WHERE`, `SELECT DISTINCT`, literal or bound `LIMIT`/`OFFSET`, `LIMIT ALL`, `OFFSET … ROWS FETCH FIRST/NEXT … ROWS ONLY/WITH TIES` |
+| Reads | WITH and WITH RECURSIVE, derived tables in FROM and JOIN, `FOR SYSTEM_TIME` versions of system-versioned tables, expression projections, `*`, `alias.*`, qualified names, table and column aliases, `WHERE`, `SELECT DISTINCT`, literal or bound `LIMIT`/`OFFSET`, `LIMIT ALL`, `OFFSET … ROWS FETCH FIRST/NEXT … ROWS ONLY/WITH TIES` |
 | Joins | Chained `[INNER] JOIN ... ON`, left, right and full outer joins with `ON`, `CROSS JOIN`, comma-separated FROM lists, `LATERAL` derived tables, and self-joins |
 | Aggregation | `GROUP BY` expressions, aliases or ordinals, `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM`, `AVG`, `MIN`, `MAX`, `EVERY`/`BOOL_AND`, `BOOL_OR`, `VAR_POP`/`VAR_SAMP`/`STDDEV_POP`/`STDDEV_SAMP`, `CORR`, `COVAR_POP`/`COVAR_SAMP`, the `REGR_` functions, `LISTAGG`/`STRING_AGG`, `PERCENTILE_CONT`/`PERCENTILE_DISC`/`MEDIAN`/`MODE`, including `DISTINCT` arguments, `FILTER (WHERE ...)` and arithmetic on aggregate results |
 | Ordering | Multi-key `ORDER BY` with expressions, output names or one-based ordinals, `ASC`/`DESC`, `NULLS FIRST`/`NULLS LAST` |
@@ -2280,6 +2363,9 @@ The API is in [include/db.h](include/db.h). The basic lifecycle is:
 3. `db_execute()` to run a write or open a read cursor.
 4. `db_next()` until `DB_DONE`; each `DB_ROW` contains a bounded column batch.
 5. Rebind and execute again, or `db_finalize()`; finally `db_close()`.
+
+`db_set_clock()` fixes the UTC clock that CURRENT_TIMESTAMP and system
+versioning read, or with NULL returns to the system's.
 
 ```c
 db_stmt_t *stmt;

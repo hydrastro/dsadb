@@ -1004,6 +1004,8 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
                 if (status != DB_OK) goto done;
             }
             column = (db_column_t *)ds_vec_at(&table->columns, slot);
+            /* A generated column's DEFAULT: computed below, NOT NULL then. */
+            if (ds_vec_size(&table->generated) && db_is_generated(table, slot)) continue;
             if (infer_scale && infer_scale[slot] && value.type == DB_DECIMAL) {
                 /* Keep the exact coefficient until the common scale is known. */
                 if (value.u.num.scale > column->scale) column->scale = value.u.num.scale;
@@ -1840,6 +1842,56 @@ static db_status_t materialize_recursive(db_stmt_t *s, db_derived_t *d)
 
 /* A WITH definition can be referenced by siblings or deeper queries.
  * Only its declaring statement clears the result on reset. */
+/* FOR SYSTEM_TIME: keep the versions whose [row start, row end) the
+ * bounds select. AS OF x: start <= x < end. FROM x TO y: start < y and
+ * x < end, when x < y. BETWEEN x AND y: start <= y and x < end, when
+ * x <= y (SYMMETRIC orders them). ALL: every version. A NULL bound keeps
+ * none. */
+static db_status_t keep_versions(db_stmt_t *s, db_derived_t *d)
+{
+    db_value_t bound[2], *row;
+    db_row_slot_t *slot;
+    db_table_t *t;
+    size_t i, kept, width;
+    int keep, none;
+    db_status_t status;
+    t = d->table;
+    width = ds_vec_size(&t->columns);
+    none = 0;
+    for (i = 0; i < 2; i++) {
+        db_value_clear(&bound[i]);
+        if (!d->system_programs[i]) continue;
+        status = db_eval(s, d->system_programs[i], NULL, &bound[i]);
+        if (status != DB_OK) return status;
+        if (bound[i].type == DB_NULL) none = 1;
+        else if (bound[i].type != DB_DATE && bound[i].type != DB_TIMESTAMP)
+            return db_fail(s->db, DB_TYPE, 0, "FOR SYSTEM_TIME bounds are timestamps");
+    }
+    if (!none && d->system_time == SYSTEM_TIME_BETWEEN && d->symmetric &&
+        db_compare_values(&bound[0], &bound[1]) > 0) {
+        db_value_t swap;
+        swap = bound[0]; bound[0] = bound[1]; bound[1] = swap;
+    }
+    if (!none && ((d->system_time == SYSTEM_TIME_FROM && db_compare_values(&bound[0], &bound[1]) >= 0) ||
+                  (d->system_time == SYSTEM_TIME_BETWEEN && db_compare_values(&bound[0], &bound[1]) > 0)))
+        none = 1;
+    kept = 0;
+    for (i = 0; i < ds_vec_size(&t->rows); i++) {
+        slot = db_slot(t, i);
+        row = slot->row;
+        if (none) keep = 0;
+        else if (d->system_time == SYSTEM_TIME_ALL) keep = 1;
+        else keep = db_compare_values(&bound[0], &row[d->system_end]) < 0 &&
+                    (d->system_time == SYSTEM_TIME_AS_OF ? db_compare_values(&row[d->system_start], &bound[0]) <= 0 :
+                     d->system_time == SYSTEM_TIME_FROM ? db_compare_values(&row[d->system_start], &bound[1]) < 0 :
+                     db_compare_values(&row[d->system_start], &bound[1]) <= 0);
+        if (keep) *db_slot(t, kept++) = *slot;
+        else db_row_destroy(s->db, row, width);
+    }
+    ds_vec_resize(&t->rows, kept, NULL);
+    return DB_OK;
+}
+
 static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offset)
 {
     db_status_t status;
@@ -1872,6 +1924,10 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offs
     db_add_page_stats(&s->page_stats, &pages);
     db_reset(d->query);
     if (status != DB_DONE) return status;
+    if (d->system_time) {
+        status = keep_versions(s, d);
+        if (status != DB_OK) return status;
+    }
     d->ready = 1;
     return DB_OK;
 }
@@ -2572,6 +2628,18 @@ static db_status_t merge_row(db_stmt_t *s, const db_merge_clause_t *c, const db_
         else db_value_clear(&values[i]);
     }
     for (i = 0; i < c->count; i++) {
+        if (c->defaults[i]) {
+            /* DEFAULT: the column's default; identity and keys are generated below. */
+            col = (db_column_t *)ds_vec_at(&t->columns, c->targets[i]);
+            if (col->clock_default) values[c->targets[i]] = db_temporal_part(col->type, s->clock_value);
+            else if (col->has_default) values[c->targets[i]] = col->default_value;
+            else db_value_clear(&values[c->targets[i]]);
+            if (before && t->identity && c->targets[i] == t->identity_column) {
+                status = db_sequence_next(s->db, t, t->identity, &values[t->identity_column]);
+                if (status != DB_OK) return status;
+            }
+            continue;
+        }
         status = db_vector_cell(s->db, &b->columns[c->first + i], r, &values[c->targets[i]]);
         if (status != DB_OK) return status;
         set[c->targets[i]] = 1;
@@ -2589,6 +2657,8 @@ static db_status_t merge_row(db_stmt_t *s, const db_merge_clause_t *c, const db_
     row = (db_value_t *)db_calloc(s->db, width, sizeof(*row));
     if (!row) return db_alloc_error(s->db);
     for (i = 0; i < width; i++) {
+        /* Generated columns are computed below, NOT NULL then. */
+        if (ds_vec_size(&t->generated) && db_is_generated(t, i)) continue;
         status = db_copy_cell(s->db, (db_column_t *)ds_vec_at(&t->columns, i), &values[i], &row[i]);
         if (status != DB_OK) { db_row_destroy(s->db, row, width); return status; }
     }
@@ -2625,10 +2695,11 @@ static db_status_t merge_edits(db_t *db, db_change_t *change)
     return DB_OK;
 }
 
-static db_status_t merge_inserts(db_stmt_t *s, ds_vec_t *rows)
+/* Checked rows into t, as one INSERT entry of the journal: the keys, the
+ * UNIQUE maps and indexes. The entry takes the rows; on failure the
+ * caller keeps them. */
+db_status_t db_publish_rows(db_t *db, db_table_t *t, ds_vec_t *rows)
 {
-    db_t *db;
-    db_table_t *t;
     db_change_t change;
     ds_rh_map_t keys;
     ds_rh_map_config_t config;
@@ -2636,8 +2707,6 @@ static db_status_t merge_inserts(db_stmt_t *s, ds_vec_t *rows)
     db_key_t key;
     size_t i, count, position;
     db_status_t status;
-    db = s->db;
-    t = s->table;
     count = ds_vec_size(rows);
     if (!count) return DB_OK;
     status = DB_OK;
@@ -2691,6 +2760,11 @@ static db_status_t merge_inserts(db_stmt_t *s, ds_vec_t *rows)
     ds_vec_push(&db->journal, &change);
     ds_vec_init(rows, sizeof(db_value_t *), &db->context);
     return DB_OK;
+}
+
+static db_status_t merge_inserts(db_stmt_t *s, ds_vec_t *rows)
+{
+    return db_publish_rows(s->db, s->table, rows);
 }
 
 /* UPDATE or DELETE ... FOR PORTION OF: what lies outside the bounds of
@@ -2840,6 +2914,7 @@ static db_status_t execute_merge(db_stmt_t *s)
     if (status == DB_OK) status = merge_inserts(s, &inserts);
     if (status == DB_OK && db_references_involved(db, t)) status = db_enforce_references(db, mark);
     if (status == DB_OK) status = db_check_overlaps(db, mark);
+    if (status == DB_OK) status = db_version_history(db, mark);
     if (status == DB_OK && !db->transaction) status = db_finish_transaction(db);
     if (status != DB_OK) db_undo_to(db, mark);
     else s->changes = changes;
@@ -2854,14 +2929,102 @@ static db_status_t execute_merge(db_stmt_t *s)
     return status;
 }
 
+/* A system-versioned table's history is changed only by the engine, its
+ * name is reserved, and the table's columns stay those of its history.
+ * DROP and RENAME of such a table name its history in *history. */
+static db_status_t versioning_rules(db_stmt_t *stmt, db_table_t **history)
+{
+    db_t *db;
+    db_table_t **found;
+    const char *key;
+    db = stmt->db;
+    *history = NULL;
+    if ((stmt->table_name && db_history_name(stmt->table_name)) ||
+        (stmt->kind == ST_RENAME_TABLE && stmt->new_name && db_history_name(stmt->new_name)))
+        return db_fail(db, DB_CONSTRAINT, 0, "names ending in $history belong to the histories of system-versioned tables");
+    key = stmt->table_name;
+    found = key ? (db_table_t **)ds_rh_map_get(&db->catalog, &key) : NULL;
+    if (!found || !db_versioned(*found, NULL, NULL)) return DB_OK;
+    if (db_column_edit(stmt->kind) || stmt->kind == ST_RENAME_COLUMN || stmt->kind == ST_TRUNCATE)
+        return db_fail(db, DB_CONSTRAINT, 0, "a system-versioned table's columns cannot change, nor can it be truncated");
+    if (stmt->kind == ST_DROP || stmt->kind == ST_RENAME_TABLE) {
+        *history = db_history_table(db, *found);
+        if (!*history) return db_fail(db, DB_CORRUPT, 0, "a system-versioned table has no history table");
+    }
+    return DB_OK;
+}
+
+/* CREATE TABLE ... WITH SYSTEM VERSIONING, journaled at mark: its history,
+ * with the same columns and no keys, defaults, domains or versioning. */
+static db_status_t create_history(db_t *db, size_t mark)
+{
+    db_change_t entry, *record;
+    db_table_t *t;
+    db_column_t columns[DB_MAX_COLUMNS];
+    char name[DB_MAX_VERSIONED_NAME + 16];
+    size_t i, width;
+    db_status_t status;
+    t = ((db_change_t *)ds_vec_at(&db->journal, mark))->table;
+    width = ds_vec_size(&t->columns);
+    for (i = 0; i < width; i++) {
+        columns[i] = *(db_column_t *)ds_vec_at(&t->columns, i);
+        columns[i].primary = 0;
+        columns[i].has_default = columns[i].clock_default = columns[i].domain_default = 0;
+        columns[i].domain = NULL;
+    }
+    if (!db_history_table_name(name, t->name))
+        return db_fail(db, DB_LIMIT, 0, "a system-versioned table's name has at most 55 bytes");
+    memset(&entry, 0, sizeof(entry));
+    entry.kind = ST_CREATE;
+    ds_vec_init(&entry.items, sizeof(char *), &db->context);
+    if (ds_vec_resize(&entry.items, width, NULL) != DS_OK || ds_vec_push(&db->journal, &entry) != DS_OK) {
+        ds_vec_destroy(&entry.items);
+        return db_alloc_error(db);
+    }
+    record = (db_change_t *)ds_vec_back(&db->journal);
+    status = db_create_table(db, name, columns, width, NULL, 0, &record->table);
+    if (status != DB_OK) {
+        ds_vec_destroy(&record->items);
+        ds_vec_pop(&db->journal, NULL);
+        return status;
+    }
+    record->name = record->table->name;
+    for (i = 0; i < width; i++)
+        *(char **)ds_vec_at(&record->items, i) = ((db_column_t *)ds_vec_at(&record->table->columns, i))->name;
+    return DB_OK;
+}
+
+/* DROP or RENAME of a system-versioned table, done: the same for its history. */
+static db_status_t follow_history(db_stmt_t *stmt, db_table_t *history)
+{
+    db_t *db;
+    db_change_t entry, *record;
+    char name[DB_MAX_VERSIONED_NAME + 16], old[DB_MAX_VERSIONED_NAME + 16];
+    db_status_t status;
+    db = stmt->db;
+    strcpy(old, history->name);
+    if (stmt->kind == ST_RENAME_TABLE && !db_history_table_name(name, stmt->new_name))
+        return db_fail(db, DB_LIMIT, 0, "a system-versioned table's name has at most 55 bytes");
+    memset(&entry, 0, sizeof(entry));
+    entry.kind = stmt->kind;
+    if (ds_vec_push(&db->journal, &entry) != DS_OK) return db_alloc_error(db);
+    record = (db_change_t *)ds_vec_back(&db->journal);
+    status = db_edit_schema(db, record, old, NULL, stmt->kind == ST_RENAME_TABLE ? name : NULL);
+    if (status != DB_OK) ds_vec_pop(&db->journal, NULL);
+    return status;
+}
+
 static db_status_t write_changes(db_stmt_t *stmt)
 {
     db_t *db;
     db_change_t entry, *record;
     db_status_t status;
     size_t mark;
-    int references, overlaps, portion;
+    int references, overlaps, portion, versions;
+    db_table_t *history;
     db = stmt->db;
+    status = versioning_rules(stmt, &history);
+    if (status != DB_OK) return status;
     if (stmt->kind == ST_MERGE) return execute_merge(stmt);
     if (stmt->upsert) return insert_rows(stmt, stmt->table, NULL, NULL);
     if (stmt->kind == ST_CREATE && stmt->if_not_exists && ds_rh_map_contains(&db->catalog, &stmt->table_name))
@@ -2902,8 +3065,12 @@ static db_status_t write_changes(db_stmt_t *stmt)
     overlaps = (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE) && db_has_overlaps(stmt->table);
     /* And FOR PORTION OF, whose leftovers follow the change. */
     portion = stmt->portion_name != NULL;
+    /* And system versioning: replaced rows go to the history, which is
+     * created, dropped and renamed with its table. */
+    versions = ((stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE) && db_versioned(stmt->table, NULL, NULL)) ||
+               (stmt->kind == ST_CREATE && stmt->system_versioning) || history != NULL;
     mark = ds_vec_size(&db->journal);
-    if (db->transaction || db->live != NULL || references || overlaps || portion) {
+    if (db->transaction || db->live != NULL || references || overlaps || portion || versions) {
         if (ds_vec_push(&db->journal, &entry) != DS_OK) return db_alloc_error(db);
         record = (db_change_t *)ds_vec_back(&db->journal);
     }
@@ -2995,16 +3162,23 @@ static db_status_t write_changes(db_stmt_t *stmt)
         if (record != &entry) ds_vec_pop(&db->journal, NULL);
         return status;
     }
+    if (stmt->kind == ST_CREATE && stmt->system_versioning) status = create_history(db, mark);
+    else if (history) status = follow_history(stmt, history);
+    if (status != DB_OK) {
+        db_undo_to(db, mark);
+        return status;
+    }
     record->count = stmt->changes;
     if ((stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE) && !stmt->changes) {
         db_release_change(db, record, 1);
         if (record != &entry) ds_vec_pop(&db->journal, NULL);
         return DB_OK;
     }
-    if (references || overlaps || portion) {
+    if (references || overlaps || portion || versions) {
         status = portion ? portion_leftovers(stmt, mark) : DB_OK;
         if (status == DB_OK && references) status = db_enforce_references(db, mark);
         if (status == DB_OK) status = db_check_overlaps(db, mark);
+        if (status == DB_OK) status = db_version_history(db, mark);
         if (status != DB_OK) {
             db_undo_to(db, mark);
             stmt->changes = 0;
@@ -3012,7 +3186,7 @@ static db_status_t write_changes(db_stmt_t *stmt)
         }
     }
     if (record == &entry) db_release_change(db, record, 1);
-    if ((db->live != NULL || references || overlaps || portion) && !db->transaction) {
+    if ((db->live != NULL || references || overlaps || portion || versions) && !db->transaction) {
         status = db_finish_transaction(db);
         if (status != DB_OK) db_undo_to(db, 0);
     }
@@ -3021,6 +3195,165 @@ static db_status_t write_changes(db_stmt_t *stmt)
 
 /* The triggers on a table: DROP TABLE drops them, RENAME TABLE renames
  * the subject column they carry. Journaled, after the table's own change. */
+/* prefix "name", with the name's quotes doubled: name has at most 63 bytes. */
+static void quote_identifier(char *out, const char *prefix, const char *name)
+{
+    const char *c;
+    strcpy(out, prefix);
+    out += strlen(out);
+    *out++ = '"';
+    for (c = name; *c; c++) {
+        *out++ = *c;
+        if (*c == '"') *out++ = '"';
+    }
+    *out++ = '"';
+    *out = '\0';
+}
+
+/* DROP TABLE ... CASCADE, before the table goes: the foreign keys of other
+ * tables that reference it, and the assertions that mention it. */
+static db_status_t cascade_before(db_stmt_t *stmt)
+{
+    db_t *db;
+    db_table_t **found, *t, *other;
+    db_change_t entry, *record;
+    const char *key, *assertion;
+    const void *k;
+    void *v;
+    size_t cursor, i;
+    db_status_t status;
+    db = stmt->db;
+    key = stmt->table_name;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+    if (!found) return DB_OK;
+    t = *found;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &k, &v)) {
+        other = *(db_table_t **)v;
+        if (other == t) continue;
+        for (i = 0; i < ds_vec_size(&other->foreign_keys); i++) {
+            if ((*(db_foreign_key_t **)ds_vec_at(&other->foreign_keys, i))->parent != t) continue;
+            memset(&entry, 0, sizeof(entry));
+            if (ds_vec_push(&db->journal, &entry) != DS_OK) return db_alloc_error(db);
+            record = (db_change_t *)ds_vec_back(&db->journal);
+            status = db_drop_foreign_key(db, other, i--, record);
+            if (status != DB_OK) {
+                ds_vec_pop(&db->journal, NULL);
+                return status;
+            }
+        }
+    }
+    for (;;) {
+        status = db_assertion_user(db, t->name, &assertion);
+        if (status != DB_OK || !assertion) return status;
+        memset(&entry, 0, sizeof(entry));
+        entry.kind = ST_DROP;
+        if (ds_vec_push(&db->journal, &entry) != DS_OK) return db_alloc_error(db);
+        record = (db_change_t *)ds_vec_back(&db->journal);
+        status = db_edit_schema(db, record, assertion, NULL, NULL);
+        if (status != DB_OK) {
+            ds_vec_pop(&db->journal, NULL);
+            return status;
+        }
+    }
+}
+
+/* Whether a catalog entry needs something the journal entries from mark
+ * dropped: a view that no longer compiles, a trigger whose subject went or
+ * whose statements no longer compile. Both must mention a dropped name. */
+static int dependent(db_t *db, db_table_t *t, size_t mark, const char **dropped)
+{
+    db_change_t *e;
+    db_table_t **subject;
+    db_stmt_t *s;
+    const char *key;
+    char sql[160];
+    size_t i;
+    int mentioned;
+    db_status_t status;
+    *dropped = NULL;
+    if (!t->view_text || db_is_function(t) || db_is_domain(t) || db_is_assertion(t) || t->sequence) return 0;
+    status = db_statement_new(db, &s);
+    if (status != DB_OK) return -1;
+    mentioned = 0;
+    db->allocation_error = DB_OK;
+    for (i = mark; !mentioned && i < ds_vec_size(&db->journal); i++) {
+        e = (db_change_t *)ds_vec_at(&db->journal, i);
+        if (e->kind == ST_DROP && e->table && db_text_mentions(s, t->view_text, e->table->name)) {
+            mentioned = 1;
+            *dropped = e->table->name;
+        }
+    }
+    if (db->allocation_error != DB_OK) {
+        db_finalize(s);
+        return -1;
+    }
+    if (db_is_trigger(t)) {
+        key = ((db_column_t *)ds_vec_at(&t->columns, 0))->name;
+        subject = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+        if (!subject) {
+            /* Its subject was dropped: triggers go with their tables and views. */
+            db_finalize(s);
+            *dropped = key;
+            return 1;
+        }
+        db_finalize(s);
+        if (!mentioned) return 0;
+        status = db_trigger_validate(db, t->view_text, *subject);
+        /* Running out of memory says nothing of the dependency. */
+        return status == DB_NOMEM || status == DB_LIMIT ? -1 : status != DB_OK;
+    }
+    db_finalize(s);
+    if (!mentioned) return 0;
+    quote_identifier(sql, "SELECT * FROM ", t->name);
+    status = db_prepare(db, sql, &s);
+    if (status == DB_OK) db_finalize(s);
+    return status == DB_NOMEM || status == DB_LIMIT ? -1 : status != DB_OK;
+}
+
+/* DROP TABLE or VIEW ... RESTRICT or CASCADE, journaled from mark: the
+ * views and triggers that need what was dropped are refused (RESTRICT)
+ * or dropped too, until none is left. */
+static db_status_t drop_dependents(db_stmt_t *stmt, size_t mark)
+{
+    db_t *db;
+    db_table_t *t;
+    db_change_t entry, *record;
+    const char *dropped;
+    const void *k;
+    void *v;
+    size_t cursor;
+    char message[192];
+    int found;
+    db_status_t status;
+    db = stmt->db;
+    do {
+        found = 0;
+        cursor = 0;
+        while (!found && ds_rh_map_next(&db->catalog, &cursor, &k, &v)) {
+            t = *(db_table_t **)v;
+            found = dependent(db, t, mark, &dropped);
+            if (found < 0) return db_alloc_error(db);
+        }
+        if (!found) return DB_OK;
+        if (stmt->drop_behavior != DROP_CASCADE) {
+            sprintf(message, "%s %.63s depends on %.63s; use DROP ... CASCADE",
+                    db_is_trigger(t) ? "trigger" : "view", t->name, dropped);
+            return db_fail(db, DB_CONSTRAINT, 0, message);
+        }
+        memset(&entry, 0, sizeof(entry));
+        entry.kind = ST_DROP;
+        if (ds_vec_push(&db->journal, &entry) != DS_OK) return db_alloc_error(db);
+        record = (db_change_t *)ds_vec_back(&db->journal);
+        status = db_edit_schema(db, record, t->name, NULL, NULL);
+        if (status != DB_OK) {
+            ds_vec_pop(&db->journal, NULL);
+            return status;
+        }
+    } while (found);
+    return DB_OK;
+}
+
 static db_status_t carry_triggers(db_stmt_t *stmt, const char *subject)
 {
     db_t *db;
@@ -3268,16 +3601,19 @@ static db_status_t execute_changes(db_stmt_t *stmt)
             return db_fail(db, DB_STATE, 0, "the view's INSTEAD OF triggers changed; prepare again");
         if (instead) return execute_instead(stmt);
     }
-    if (db->has_triggers && ((stmt->kind == ST_DROP && !stmt->drop_sequence) ||
-                             stmt->kind == ST_RENAME_TABLE)) {
+    if ((db->has_triggers && ((stmt->kind == ST_DROP && !stmt->drop_sequence) || stmt->kind == ST_RENAME_TABLE)) ||
+        (stmt->kind == ST_DROP && stmt->drop_behavior)) {
         char subject[64];
         if (strlen(stmt->table_name) >= sizeof(subject)) return write_changes(stmt);
         strcpy(subject, stmt->table_name);
         implicit = begin_implicit(db);
         mark = ds_vec_size(&db->journal);
-        status = write_changes(stmt);
-        if (status == DB_OK && (stmt->kind == ST_RENAME_TABLE || !ds_rh_map_contains(&db->catalog, &stmt->table_name)))
+        status = stmt->drop_behavior == DROP_CASCADE ? cascade_before(stmt) : DB_OK;
+        if (status == DB_OK) status = write_changes(stmt);
+        if (status == DB_OK && db->has_triggers &&
+            (stmt->kind == ST_RENAME_TABLE || !ds_rh_map_contains(&db->catalog, &stmt->table_name)))
             status = carry_triggers(stmt, subject);
+        if (status == DB_OK && stmt->drop_behavior) status = drop_dependents(stmt, mark);
         return end_implicit(db, implicit, mark, status);
     }
     if (!db_triggers_possible(stmt)) return write_changes(stmt);
@@ -3750,11 +4086,44 @@ static double elapsed_us(const struct timespec *start, const struct timespec *en
 
 /* Time setup separately. The caller can wait arbitrarily long before
  * fetching the profile, and that delay is outside the engine. */
+static db_status_t execute_profiled(db_stmt_t *stmt);
+
+/* A statement outside a transaction is a transaction of its own: system
+ * versioning reads its time again. */
 db_status_t db_execute(db_stmt_t *stmt)
+{
+    db_status_t status;
+    if (!stmt) return execute_statement(stmt);
+    if (!stmt->db->transaction && !stmt->db->execute_depth) stmt->db->version_time_set = 0;
+    stmt->db->execute_depth++;
+    status = execute_profiled(stmt);
+    stmt->db->execute_depth--;
+    return status;
+}
+
+/* Fix the clock that CURRENT_TIMESTAMP and system versioning read, or
+ * with NULL go back to the system's UTC clock. */
+db_status_t db_set_clock(db_t *db, const char *timestamp)
+{
+    db_value_t value;
+    db_status_t status;
+    if (!db) return DB_ERROR;
+    if (!timestamp) {
+        db->clock_fixed = 0;
+        return DB_OK;
+    }
+    status = db_parse_temporal(db, timestamp, strlen(timestamp), DB_TIMESTAMP, 0, &value);
+    if (status != DB_OK) return status;
+    db->fixed_clock = value.u.temporal;
+    db->clock_fixed = 1;
+    return DB_OK;
+}
+
+static db_status_t execute_profiled(db_stmt_t *stmt)
 {
     struct timespec start, end;
     db_status_t status;
-    if (!stmt || !stmt->profile) return execute_statement(stmt);
+    if (!stmt->profile) return execute_statement(stmt);
     stmt->profile->access = stmt->probe_query ? "skipped" : "none";
     stmt->profile->candidates = 0;
     if (clock_gettime(CLOCK_MONOTONIC, &start) != 0)

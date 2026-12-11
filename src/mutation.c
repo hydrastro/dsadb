@@ -237,6 +237,12 @@ db_status_t db_generate(db_stmt_t *s, db_value_t *row)
     db_status_t status;
     for (i = 0; i < ds_vec_size(&s->generated); i++) {
         g = (db_generated_program_t *)ds_vec_at(&s->generated, i);
+        /* A row start reads the transaction's time, read once. */
+        if (!s->db->version_time_set &&
+            ((db_instruction_t *)ds_vec_at(&g->program->code, 0))->op == OP_ROW_START) {
+            status = db_version_time(s->db);
+            if (status != DB_OK) return status;
+        }
         status = db_eval(s, g->program, row, &value);
         if (status == DB_OK)
             status = db_copy_cell(s->db, (db_column_t *)ds_vec_at(&s->table->columns, g->column), &value, &cell);
@@ -390,6 +396,8 @@ static db_status_t updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned 
     memcpy(values, edit->before, width * sizeof(values[0]));
     for (i = 0; i < ds_vec_size(&stmt->targets); i++) {
         target = (db_target_t *)ds_vec_at(&stmt->targets, i);
+        /* SET generated = DEFAULT: computed below. */
+        if (ds_vec_size(&t->generated) && db_is_generated(t, target->column)) continue;
         program = *(db_program_t **)ds_vec_at(&stmt->programs, i);
         status = db_eval(stmt, program, edit->before, &values[target->column]);
         if (status != DB_OK) return status;
@@ -647,6 +655,8 @@ db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending)
         size_t changed;
         changed = ds_vec_size(&s->db->journal) - mark;
         if (changed && db_references_involved(s->db, s->table)) status = db_enforce_references(s->db, mark);
+        if (status == DB_OK && changed) status = db_check_overlaps(s->db, mark);
+        if (status == DB_OK && changed) status = db_version_history(s->db, mark);
         if (status == DB_OK && changed && !s->db->transaction) status = db_finish_transaction(s->db);
         if (status == DB_OK) s->changes = changed;
     }

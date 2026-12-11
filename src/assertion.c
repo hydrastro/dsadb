@@ -153,11 +153,17 @@ db_status_t db_assertion_user(db_t *db, const char *table, const char **assertio
     if (!db->has_assertions) return DB_OK;
     status = db_statement_new(db, &s);
     if (status != DB_OK) return status;
+    /* A scan that ran out of memory reports that, not a mention. */
+    db->allocation_error = DB_OK;
     cursor = 0;
     while (!*assertion && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
         t = *(db_table_t **)value;
         if (db_is_assertion(t) && db_text_mentions(s, t->view_text, table)) *assertion = t->name;
     }
     db_finalize(s);
+    if (db->allocation_error != DB_OK) {
+        *assertion = NULL;
+        return db_alloc_error(db);
+    }
     return DB_OK;
 }

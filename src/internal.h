@@ -235,6 +235,8 @@ typedef struct db_chunk {
 
 typedef enum db_op {
     OP_LITERAL, OP_COLUMN, OP_SET_FIELD, OP_PARAM, OP_AGG, OP_GROUP, OP_STAR, OP_DEFAULT, OP_CLOCK, OP_ROW_ID,
+    /* A system-versioned row's start: the transaction's time. */
+    OP_ROW_START,
     /* Window leaves read a buffered tuple: a computed window result, a
      * phase-one input or a finished output cell named by a QUALIFY alias.
      * In the syntax tree OP_WINDOW owns its arguments. */
@@ -562,7 +564,17 @@ typedef struct db_derived {
     db_stmt_t *query;
     db_table_t *table;
     size_t preceding, parameters;
+    /* FOR SYSTEM_TIME: the query reads every version; the kind, its bounds
+     * (compiled in the statement whose FROM holds it) and the row start and
+     * row end columns select the versions kept. */
+    int system_time, symmetric;
+    db_expr_t *system_bounds[2];
+    struct db_program *system_programs[2];
+    size_t system_start, system_end;
 } db_derived_t;
+
+enum { SYSTEM_TIME_NONE, SYSTEM_TIME_AS_OF, SYSTEM_TIME_FROM, SYSTEM_TIME_BETWEEN, SYSTEM_TIME_ALL };
+enum { DROP_RESTRICT = 1, DROP_CASCADE = 2 };
 
 /* MATCH_RECOGNIZE (SQL:2016 row pattern recognition, R010). The derived
  * source's query reads the input rows; ctx compiles DEFINE and MEASURES
@@ -747,6 +759,7 @@ typedef struct db_merge_clause {
     size_t first, count;           /* Query columns of the SET or VALUES expressions. */
     char *names[DB_MAX_COLUMNS];   /* Target columns as written; none: all columns. */
     size_t targets[DB_MAX_COLUMNS];
+    unsigned char defaults[DB_MAX_COLUMNS]; /* The value is DEFAULT. */
     size_t named, offset;
 } db_merge_clause_t;
 
@@ -854,6 +867,11 @@ struct db {
     int has_triggers;               /* A trigger may exist; cleared by a scan finding none. */
     int has_assertions;             /* An assertion may exist. */
     int trigger_depth;              /* Statements executing within triggers. */
+    int execute_depth;              /* db_execute calls in progress. */
+    /* System versioning: the transaction's time, read at its first use, and
+     * a clock fixed by db_set_clock. */
+    db_temporal_t version_time, fixed_clock;
+    int version_time_set, clock_fixed;
     struct db_transition *transitions; /* Transition tables in scope. */
     int uncertain;
     size_t used;
@@ -1093,6 +1111,10 @@ struct db_stmt {
     struct db_program *portion_programs[2];
     db_value_t portion_values[2];
     char *target_alias;            /* UPDATE t [AS] name, DELETE FROM t [AS] name */
+    int drop_behavior;             /* DROP TABLE or VIEW: DROP_RESTRICT, DROP_CASCADE, or 0 */
+    /* CREATE TABLE: PERIOD FOR SYSTEM_TIME (start, end) and WITH SYSTEM VERSIONING. */
+    char *system_columns[2];
+    int system_versioning;
     int index_unique;              /* CREATE UNIQUE INDEX; its columns are unique_defs[0] */
     int access_mode;               /* START/SET TRANSACTION: 1 READ ONLY, 2 READ WRITE */
     int constraints_deferred;      /* SET CONSTRAINTS ... DEFERRED; names in check_defs[].name */
@@ -1163,6 +1185,19 @@ size_t db_format_temporal(const db_value_t *v, char *out);
 db_status_t db_temporal_precision(db_t *db, db_value_t *v, unsigned int precision, size_t offset);
 db_value_t db_temporal_part(db_type_t type, db_temporal_t value);
 db_status_t db_read_clock(db_t *db, db_temporal_t *value);
+db_status_t db_publish_rows(db_t *db, db_table_t *t, ds_vec_t *rows);
+db_status_t db_drop_foreign_key(db_t *db, db_table_t *t, size_t index, db_change_t *change);
+/* System versioning (versioning.c). A versioned table's name leaves room
+ * for its history table's: name$history. */
+#define DB_MAX_VERSIONED_NAME 55
+int db_history_name(const char *name);
+int db_history_table_name(char *out, const char *name);
+int db_versioned(const db_table_t *t, size_t *start, size_t *end);
+db_table_t *db_history_table(db_t *db, const db_table_t *t);
+db_status_t db_version_time(db_t *db);
+void db_version_end(unsigned int precision, db_value_t *out);
+db_expr_t *db_row_version_node(db_stmt_t *s, int end, unsigned int precision, size_t offset);
+db_status_t db_version_history(db_t *db, size_t mark);
 int db_temporal_arithmetic_type(db_op_t op, int a, int b);
 db_status_t db_temporal_arithmetic(db_t *db, db_op_t op, const db_value_t *a,
                                    const db_value_t *b, size_t offset, db_value_t *out);
