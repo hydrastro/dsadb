@@ -133,6 +133,18 @@ def statements(dsadb):
     assert len(db.execute("SELECT * FROM s")) == 500
     # Results larger than one batch.
     assert db.execute("SELECT id FROM s ORDER BY id DESC")[:3] == [(500,), (499,), (498,)]
+    # A cached statement outlives a schema change: it is prepared again.
+    for k in range(3):
+        db.execute("DROP TABLE IF EXISTS r")
+        db.execute("CREATE TABLE r (id INTEGER PRIMARY KEY%s)" % "".join(", w%d TEXT" % j for j in range(k)))
+        db.executemany("INSERT INTO r (id) VALUES (?)", ((i,) for i in range(k + 1)))
+        assert db.execute("SELECT * FROM r WHERE id = ?", (k,)) == [(k,) + (None,) * k]
+    db.execute("CREATE VIEW sv AS SELECT id FROM s WHERE id < 3")
+    assert db.execute("SELECT * FROM sv") == [(1,), (2,)]
+    db.execute("CREATE OR REPLACE VIEW sv AS SELECT v FROM s WHERE id = 12")
+    assert db.execute("SELECT * FROM sv") == [(144,)]
+    db.execute("ALTER TABLE s ADD COLUMN extra INTEGER DEFAULT 7")
+    assert db.execute("SELECT * FROM s WHERE id = ?", (12,)) == [(12, 144, 7)]
     db.close()
     return 1
 

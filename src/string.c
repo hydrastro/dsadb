@@ -84,6 +84,10 @@ static db_status_t shape_text(db_stmt_t *s,const db_instruction_t *ins,
         return db_fail(s->db,DB_TYPE,ins->offset,"invalid UTF-8");
     out->type=DB_TEXT;
     if (ins->op==OP_OVERLAY) {
+        int octets;
+        /* USING OCTETS counts bytes, cutting only between characters. */
+        octets=ins->value.u.basic.integer==1;
+        if (octets) { chars=input.size; part_chars=part.size; }
         pos=args[2].u.basic.integer;
         if (pos<1 || (ins->index==4 && args[3].u.basic.integer<0))
             return db_fail(s->db,DB_RANGE,ins->offset,"invalid OVERLAY bounds");
@@ -91,7 +95,12 @@ static db_status_t shape_text(db_stmt_t *s,const db_instruction_t *ins,
         if (start>chars) start=chars;
         needed=ins->index==4 ? (size_t)args[3].u.basic.integer : part_chars;
         end=start+(needed<chars-start?needed:chars-start);
-        left=boundary(input,start); right=boundary(input,end);
+        if (octets) {
+            left=start; right=end;
+            if ((left<input.size && ((unsigned char)input.data[left]&192)==128) ||
+                (right<input.size && ((unsigned char)input.data[right]&192)==128))
+                return db_fail(s->db,DB_RANGE,ins->offset,"OVERLAY USING OCTETS would split a character");
+        } else { left=boundary(input,start); right=boundary(input,end); }
         if (part.size>=DB_NONE-(input.size-(right-left))) goto limit;
         total=input.size-(right-left)+part.size;
         dst=(char *)db_text_alloc(s,total+1);

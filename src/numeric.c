@@ -888,6 +888,9 @@ db_status_t db_math_function(db_t *db, const db_instruction_t *ins, const db_val
         break;
     case OP_ATAN: r = atan(x); break;
     case OP_ATAN2: r = atan2(x, y); break;
+    case OP_SINH: r = sinh(x); break;
+    case OP_COSH: r = cosh(x); break;
+    case OP_TANH: r = tanh(x); break;
     case OP_DEGREES: r = x * (180.0 / pi); break;
     case OP_RADIANS: r = x * (pi / 180.0); break;
     case OP_PI: r = pi; break;

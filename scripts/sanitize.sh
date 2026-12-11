@@ -40,6 +40,7 @@ make -j"${JOBS:-2}" BUILD_DIR=build/asan DSA_DIR="$dsa_source" \
 module=$(ls "$project"/build/asan/python/dsadb*.so)
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/python_module.py "$module" "$project/build/asan/dsadb"
 (cd tests && LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" fast_paths.py "$project/build/asan/libdsadb.so" "$module" "$project/build/asan/dsadb")
+LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/syntax_extras.py "$module" "$project/build/asan/dsadb"
 
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/windows.py "$project/build/asan/libdsadb.so"
 (cd tests && LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" recursive.py "$project/build/asan/libdsadb.so")

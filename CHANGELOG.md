@@ -1,3 +1,36 @@
+# 0.87.0 — extended CASE, row values, hypothetical set functions
+
+- Extended simple CASE (F262, F263): WHEN operands that are predicates on
+  the CASE operand (`WHEN < 5`, `WHEN BETWEEN 1 AND 3`, `WHEN IS NULL`,
+  `WHEN NOT LIKE 'a%'`, `WHEN IN (SELECT ...)`, `WHEN > ANY (...)`) and
+  comma lists of operands. The operand is evaluated once: new
+  `OP_EXTENDED_CASE`, whose predicates read it through `OP_CASE_VALUE`
+  (an operand stack in the statement; GROUP BY rewriting and window
+  phases keep the reference).
+- Row values: `(a, b) IS [NOT] NULL`; comparisons with a row subquery
+  (`SOURCE_SCALAR` with a row width); `= ANY | SOME` and `<> ALL` with a
+  row subquery. Fixed the correlation operands of row subqueries.
+- Multiple column assignment (T641) in UPDATE, MERGE and ON CONFLICT DO
+  UPDATE: row value constructors, `ROW (...)` and row subqueries
+  (`db_derived_t.field`; per-field copies bind the first copy's
+  parameters through `clone_of`).
+- Hypothetical set functions (T612): RANK, DENSE_RANK, PERCENT_RANK and
+  CUME_DIST (args) WITHIN GROUP (ORDER BY ...), with FILTER, as ordered
+  aggregates whose group run also sorts the hypothetical row.
+- CREATE [OR REPLACE] RECURSIVE VIEW; `JOIN ... USING (...) AS name`
+  (F404); NTH_VALUE ... FROM LAST; SUBSTRING ... SIMILAR ... ESCAPE (T581);
+  USING CHARACTERS | OCTETS in CHAR_LENGTH, POSITION, SUBSTRING and
+  OVERLAY; SINH, COSH, TANH; CURRENT_TIMESTAMP (p) and kin; nested
+  bracketed comments (also in the CLI); the UNKNOWN literal and DEFAULT
+  UNKNOWN; U& identifiers with UESCAPE; delta tables without a
+  correlation name.
+- SIMILAR TO compiles a pattern once and can run it over many texts.
+- The Python module prepares a stale cached statement again after a
+  schema change instead of raising "prepare again".
+- Test the new syntax against SQLite and Python models
+  (`tests/syntax_extras.py`, part of `make test-python`) and every new path
+  under allocation failure (`test_syntax_extras`).
+
 # 0.86.0 — lower latency: Python module, fast filters, cached page blocks
 
 - Add the `dsadb` CPython extension (`make python`, `nix build

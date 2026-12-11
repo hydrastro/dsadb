@@ -124,8 +124,8 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         db_correlate_types(d, args + (ins->index - d->correlated));
         *out = DB_BOOLEAN;
         if (d->kind == SOURCE_EXISTS || d->kind == SOURCE_UNIQUE) return DB_OK;
-        type = ((db_column_t *)ds_vec_at(&d->table->columns, 0))->type;
-        if (d->kind == SOURCE_SCALAR) *out = type;
+        type = ((db_column_t *)ds_vec_at(&d->table->columns, d->field))->type;
+        if (d->kind == SOURCE_SCALAR && !d->row_width) *out = type;
         else if (d->row_width) {
             for (i = 0; i < d->row_width; i++) {
                 type = ((db_column_t *)ds_vec_at(&d->table->columns, i))->type;
@@ -322,6 +322,14 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = ins->value.type;
         return DB_OK;
     }
+    if (op == OP_SUBSTRING_SIMILAR) {
+        for (i = 0; i < ins->index; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (actual != DB_TEXT && actual != DB_UNKNOWN && actual != DB_NULL) goto mismatch;
+        }
+        *out = DB_TEXT;
+        return DB_OK;
+    }
     if (op == OP_SUBSTRING || op == OP_LEFT || op == OP_RIGHT) {
         for (i = 0; i < ins->index; i++) {
             type = i ? DB_INTEGER : DB_TEXT;
@@ -333,6 +341,14 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     }
     for (i = 0; i < ins->index; i++) {
         actual = (int)args[i].u.basic.integer;
+        if (op == OP_EXTENDED_CASE) {
+            /* The operand, then predicate and result pairs, then ELSE. */
+            if (!i) continue;
+            if (i != ins->index - 1 && i % 2) {
+                if (actual != DB_BOOLEAN && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
+                continue;
+            }
+        }
         if (op == OP_CASE || op == OP_SIMPLE_CASE) {
             if (i < first || (i != ins->index - 1 && (i - first) % 2 == 0)) {
                 if (op == OP_CASE) test = DB_BOOLEAN;
@@ -487,6 +503,31 @@ static db_status_t substring(db_t *db, const db_instruction_t *ins,
     if (!db_utf8_length(text, &chars))
         return db_fail(db, DB_TYPE, ins->offset, "invalid UTF-8 for SUBSTRING");
     first = args[1].u.basic.integer;
+    if (ins->value.u.basic.integer == 1) {
+        /* USING OCTETS: bytes, cut only between characters. */
+        unsigned long from, length;
+        from = first > 1 ? (unsigned long)(first - 1) : 0;
+        start = from < text->size ? (size_t)from : text->size;
+        end = text->size;
+        if (ins->index == 3) {
+            if (args[2].u.basic.integer < 0)
+                return db_fail(db, DB_RANGE, ins->offset, "negative SUBSTRING length");
+            length = (unsigned long)args[2].u.basic.integer;
+            if (first < 1) {
+                unsigned long missing;
+                missing = 1UL - (unsigned long)first;
+                length = length > missing ? length - missing : 0;
+            }
+            if (length < end - start) end = start + (size_t)length;
+        }
+        if ((start < text->size && ((unsigned char)text->data[start] & 0xC0) == 0x80) ||
+            (end < text->size && ((unsigned char)text->data[end] & 0xC0) == 0x80))
+            return db_fail(db, DB_RANGE, ins->offset, "SUBSTRING USING OCTETS would split a character");
+        out->type = DB_TEXT;
+        out->u.basic.text.data = start ? text->data + start : text->data;
+        out->u.basic.text.size = end - start;
+        return DB_OK;
+    }
     start = first > 1 ? skip_chars(text, 0, (unsigned long)(first - 1)) : 0;
     end = text->size;
     if (ins->index == 3) {
@@ -546,7 +587,12 @@ static db_status_t text_position(db_t *db, const db_instruction_t *ins,
     if (haystack.size > (unsigned long)LONG_MAX)
         return db_fail(db, DB_LIMIT, ins->offset, "POSITION input exceeds host search limit");
     at = ds_mem_find(haystack.data, haystack.size, needle->data, needle->size, 0);
-    if (at >= 0) {
+    if (at >= 0 && ins->value.u.basic.integer == 1) {
+        /* USING OCTETS: the byte position. */
+        if ((unsigned long)at >= (unsigned long)DB_INTEGER_MAX)
+            return db_fail(db, DB_RANGE, ins->offset, "POSITION exceeds INTEGER range");
+        out->u.basic.integer = at + 1;
+    } else if (at >= 0) {
         haystack.size = (size_t)at;
         db_utf8_length(&haystack, &chars);
         if (chars >= (unsigned long)DB_INTEGER_MAX)
@@ -580,6 +626,11 @@ static int row_test(const db_value_t *left, const db_value_t *right,
     if (equality) return (cmp == 0) == (comparison == OP_EQ || comparison == OP_NOT_DISTINCT);
     if (comparison == OP_LT || comparison == OP_LE) return cmp < 0 || (!cmp && comparison == OP_LE);
     return cmp > 0 || (!cmp && comparison == OP_GE);
+}
+
+int db_row_test(const db_value_t *left, const db_value_t *right, size_t width, db_op_t comparison)
+{
+    return row_test(left, right, width, comparison);
 }
 
 static int row_between(const db_value_t *row, const db_value_t *lo,
@@ -1038,6 +1089,12 @@ bad_boolean:
     }
     if (op == OP_POSITION) return text_position(db, ins, args, out);
     if (op == OP_ILIKE || op == OP_LIKE) return like(db, ins, args, out);
+    if (op == OP_SUBSTRING_SIMILAR) {
+        if (args[2].u.basic.text.size != 1)
+            return db_fail(db, DB_RANGE, ins->offset, "SUBSTRING SIMILAR ESCAPE requires one byte");
+        return db_similar_substring(db, &args[0].u.basic.text, &args[1].u.basic.text,
+                                    (unsigned char)args[2].u.basic.text.data[0], ins->offset, out);
+    }
     if (op == OP_SIMILAR) {
         int match, escape;
         db_status_t status;

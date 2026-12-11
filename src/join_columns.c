@@ -37,6 +37,28 @@ static db_status_t find_visible(db_stmt_t *s, const char *name, size_t offset,
     return *found ? DB_OK : db_fail(s->db, DB_NOT_FOUND, offset, "unknown column in joined input");
 }
 
+/* A column qualified by a join's USING alias: 1 found, 0 no such alias. */
+int db_using_lookup(db_stmt_t *s, db_expr_t *expr, db_status_t *status)
+{
+    db_join_t *join;
+    db_using_column_t *item;
+    size_t i;
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        join = (db_join_t *)ds_vec_at(&s->joins, i);
+        if (!join->using_alias || strcmp(join->using_alias, expr->qualifier)) continue;
+        for (item = join->using_columns; item; item = item->next)
+            if (item->column && !strcmp(item->name, expr->name)) {
+                expr->index = item->slot;
+                expr->value.type = item->column->type;
+                *status = DB_OK;
+                return 1;
+            }
+        *status = db_fail(s->db, DB_NOT_FOUND, expr->offset, "unknown join column");
+        return 1;
+    }
+    return 0;
+}
+
 db_status_t db_visible_lookup(db_stmt_t *s, db_expr_t *expr)
 {
     db_visible_column_t *v;
@@ -114,8 +136,14 @@ db_status_t db_visible_join(db_stmt_t *s, db_join_t *join)
             if (right != DB_NONE) status = merge_column(s, join, &out, used, right, 0);
         }
     } else {
-        for (item = join->using_columns; item && status == DB_OK; item = item->next)
+        for (item = join->using_columns; item && status == DB_OK; item = item->next) {
             status = merge_column(s, join, &out, used, right_column(join, item->name), item->offset);
+            if (status != DB_OK || join->kind == JOIN_SEMI || join->kind == JOIN_ANTI) continue;
+            /* The merged column is the one just added: the alias names it. */
+            v = (db_visible_column_t *)ds_vec_back(&out);
+            item->slot = v->slot;
+            item->column = v->column;
+        }
     }
     if (join->kind == JOIN_SEMI || join->kind == JOIN_ANTI) {
         ds_vec_destroy(&out);

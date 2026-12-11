@@ -1,3 +1,33 @@
+# Continuing from 0.86.0
+
+Syntax work, mostly in sql.c. `case_expr` starts every simple CASE as
+`OP_SIMPLE_CASE` and switches to `OP_EXTENDED_CASE` (`extend_case`) at the
+first predicate operand (`partial_predicate`) or comma list; WHEN
+operands are parsed by `when_operand`, which hands an `OP_CASE_VALUE`
+node to `expression_with` as the predicate's first operand. `emit`
+(plan.c) stores in each `OP_CASE_VALUE` the distance back to its CASE's
+operand (`s->case_operand`), `bind_group_output` recomputes it,
+`free_case_value` (window.c) keeps such predicates out of phase one, and
+`extended_case` (value.c) keeps operands on `s->case_values`.
+
+Row values: `row_compare` handles `IS [NOT] NULL`, row subqueries
+(`SOURCE_SCALAR` with `row_width`, compared by `db_row_test` in
+`db_subquery`) and `= ANY`/`<> ALL` subqueries. Multiple assignment uses
+`assignment_targets`, `assigned_value`, `assignment_end` and `row_field`
+in UPDATE (`modify_rows`), MERGE (`merge_action`) and ON CONFLICT
+(`conflict_update`); `row_field` rewinds the parser to the subquery and
+marks copies `clone_of` the first. `hypothetical_aggregate` parses RANK
+and kin with arguments; `bind_ordered` compiles the direct arguments
+(`o->direct`); `finish_hypothetical` (ordered.c) scans the sorted run.
+`recursive_view` builds and parses the WITH RECURSIVE text of a recursive
+view. USING aliases resolve in `db_using_lookup` (join_columns.c) and
+`expand_star`. `db_similar_substring` (similar.c) runs compiled patterns
+(`similar_open`, `similar_run` with per-prefix results).
+
+Not yet done: a hash GROUP BY and DISTINCT, schemas, temporary tables,
+time-aware foreign keys, and FOR SYSTEM_TIME over tables with application
+periods (the application period's name is lost in the history view).
+
 # Continuing from 0.85.0
 
 Latency work. `db_test` (value.c) recognizes, on a program's first use,

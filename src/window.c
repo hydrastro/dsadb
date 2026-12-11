@@ -105,8 +105,21 @@ static db_status_t window_input(db_stmt_t *s, db_expr_t *expr, size_t *slot,
     return DB_OK;
 }
 
+/* Whether expr reads the operand of a CASE around it. */
+static int free_case_value(const db_expr_t *expr, size_t depth)
+{
+    const db_expr_t *arg;
+    if (!expr || depth > 4096) return 0;
+    if (expr->op == OP_CASE_VALUE) return 1;
+    if (expr->op == OP_EXTENDED_CASE) return free_case_value(expr->left, depth + 1);
+    for (arg = expr->left; arg; arg = arg->next)
+        if (free_case_value(arg, depth + 1)) return 1;
+    return free_case_value(expr->right, depth + 1);
+}
+
 /* Mark each maximal window-free operand that reads row data. Constants and
- * parameters stay in the phase-two program. */
+ * parameters stay in the phase-two program, as do WHEN predicates on a
+ * CASE operand. */
 static db_status_t absorb(db_stmt_t *s, db_expr_t *expr, size_t depth)
 {
     db_expr_t *arg;
@@ -114,8 +127,8 @@ static db_status_t absorb(db_stmt_t *s, db_expr_t *expr, size_t depth)
     size_t slot;
     if (depth >= s->db->config.max_expression_depth)
         return db_fail(s->db, DB_LIMIT, expr->offset, "expression tree depth limit exceeded");
-    if (expr->op == OP_WINDOW || expr->op == OP_OUTPUT) return DB_OK;
-    if (!db_has_window(expr)) {
+    if (expr->op == OP_WINDOW || expr->op == OP_OUTPUT || expr->op == OP_CASE_VALUE) return DB_OK;
+    if (!db_has_window(expr) && !free_case_value(expr, 0)) {
         if (expr->op == OP_LITERAL || expr->op == OP_PARAM || expr->op == OP_CLOCK ||
             expr->op == OP_OUTER) return DB_OK;
         status = window_input(s, expr, &slot, NULL);
@@ -270,7 +283,7 @@ static int same_call(const db_window_t *a, const db_window_t *b)
 {
     size_t i;
     if (a->fn != b->fn || a->aggregate != b->aggregate || a->arg_count != b->arg_count ||
-        a->filter_slot != b->filter_slot || a->ignore_nulls != b->ignore_nulls ||
+        a->filter_slot != b->filter_slot || a->ignore_nulls != b->ignore_nulls || a->from_last != b->from_last ||
         a->sort != b->sort || a->mode != b->mode || a->start != b->start ||
         a->end != b->end || a->exclude != b->exclude ||
         !db_same_program(a->start_offset, b->start_offset) ||
@@ -297,6 +310,7 @@ db_status_t db_bind_window(db_stmt_t *s, db_expr_t *expr)
         w.aggregate = expr->aggregate;
     }
     w.ignore_nulls = expr->distinct;
+    w.from_last = expr->from_last;
     if (w.ignore_nulls && w.fn != WIN_LAG && w.fn != WIN_LEAD && w.fn != WIN_FIRST_VALUE &&
         w.fn != WIN_LAST_VALUE && w.fn != WIN_NTH_VALUE)
         return db_fail(s->db, DB_SYNTAX, expr->offset, "IGNORE NULLS requires a value window function");
@@ -1034,17 +1048,21 @@ static db_status_t value_partition(window_ctx_t *c, const db_window_t *w)
         status = frame_of(c, w, &info, j, &f);
         if (status != DB_OK) return status;
         found = DB_NONE;
-        if (w->fn == WIN_LAST_VALUE) {
+        wanted = nth > (unsigned long)DB_NONE ? DB_NONE : (size_t)nth;
+        if (w->fn == WIN_LAST_VALUE || w->from_last) {
+            /* LAST_VALUE is NTH_VALUE (x, 1) FROM LAST. */
             for (i = f.pieces; i-- > 0 && found == DB_NONE;) {
                 if (!w->ignore_nulls) {
-                    if (f.lo[i] < f.hi[i]) found = f.hi[i] - 1;
+                    count = f.hi[i] - f.lo[i];
+                    if (wanted <= count) found = f.hi[i] - wanted;
                 } else {
                     n = lower_position(c->scratch, values, f.hi[i]);
-                    if (n > lower_position(c->scratch, values, f.lo[i])) found = c->scratch[n - 1];
+                    count = n - lower_position(c->scratch, values, f.lo[i]);
+                    if (wanted <= count) found = c->scratch[n - wanted];
                 }
+                if (found == DB_NONE) wanted -= count;
             }
         } else {
-            wanted = nth > (unsigned long)DB_NONE ? DB_NONE : (size_t)nth;
             for (i = 0; i < f.pieces && found == DB_NONE; i++) {
                 if (!w->ignore_nulls) {
                     count = f.hi[i] - f.lo[i];

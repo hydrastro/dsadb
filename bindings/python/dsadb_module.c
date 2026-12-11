@@ -181,8 +181,18 @@ static int check_open(Connection *c)
     return -1;
 }
 
-/* Bind, execute and collect every row as a tuple. */
-static PyObject *run(Connection *c, db_stmt_t *stmt, PyObject *params, int collect)
+/* A schema change since the statement was prepared: prepare it again. */
+static int stale(db_t *db, db_status_t status)
+{
+    const db_error_t *e;
+    if (status != DB_STATE) return 0;
+    e = db_last_error(db);
+    return e && strstr(e->message, "prepare again") != NULL;
+}
+
+/* Bind, execute and collect every row as a tuple. With retry, a stale
+ * statement sets *retry and returns NULL without raising. */
+static PyObject *run(Connection *c, db_stmt_t *stmt, PyObject *params, int collect, int *retry)
 {
     const db_batch_t *batch;
     PyObject *rows, *row, *value;
@@ -209,7 +219,11 @@ static PyObject *run(Connection *c, db_stmt_t *stmt, PyObject *params, int colle
         return NULL;
     }
     status = db_execute(stmt);
-    if (status != DB_OK) { db_reset(stmt); return raise_status(c->db, status); }
+    if (status != DB_OK) {
+        db_reset(stmt);
+        if (retry && stale(c->db, status)) { *retry = 1; return NULL; }
+        return raise_status(c->db, status);
+    }
     c->changes = db_changes(stmt);
     rows = collect ? PyList_New(0) : NULL;
     if (collect && !rows) return NULL;
@@ -240,32 +254,42 @@ failed:
     return NULL;
 }
 
+/* Run a cached statement, preparing it again once if it went stale. */
+static PyObject *run_cached(Connection *c, PyObject *sql, PyObject *params, int collect)
+{
+    db_stmt_t *stmt;
+    PyObject *result;
+    int retry;
+    stmt = statement(c, sql);
+    if (!stmt) return NULL;
+    retry = 0;
+    result = run(c, stmt, params, collect, &retry);
+    if (!retry) return result;
+    if (PyDict_DelItem(c->cache, sql) < 0) return NULL;
+    stmt = statement(c, sql);
+    return stmt ? run(c, stmt, params, collect, NULL) : NULL;
+}
+
 static PyObject *Connection_execute(Connection *c, PyObject *args)
 {
     PyObject *sql, *params;
-    db_stmt_t *stmt;
     params = NULL;
     if (!PyArg_ParseTuple(args, "U|O:execute", &sql, &params)) return NULL;
     if (check_open(c) < 0) return NULL;
-    stmt = statement(c, sql);
-    if (!stmt) return NULL;
-    return run(c, stmt, params, 1);
+    return run_cached(c, sql, params, 1);
 }
 
 static PyObject *Connection_executemany(Connection *c, PyObject *args)
 {
     PyObject *sql, *seq, *it, *params, *result;
-    db_stmt_t *stmt;
     size_t total;
     if (!PyArg_ParseTuple(args, "UO:executemany", &sql, &seq)) return NULL;
     if (check_open(c) < 0) return NULL;
-    stmt = statement(c, sql);
-    if (!stmt) return NULL;
     it = PyObject_GetIter(seq);
     if (!it) return NULL;
     total = 0;
     while ((params = PyIter_Next(it)) != NULL) {
-        result = run(c, stmt, params, 0);
+        result = run_cached(c, sql, params, 0);
         Py_DECREF(params);
         if (!result) { Py_DECREF(it); return NULL; }
         Py_DECREF(result);

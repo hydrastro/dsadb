@@ -276,6 +276,109 @@ static db_status_t finish_mode(db_stmt_t *s, db_ordered_t *o, db_value_t *out)
     return status;
 }
 
+static void big_count(db_value_t *v, unsigned long n)
+{
+    size_t i;
+    db_value_clear(v);
+    v->type = DB_BIGINT;
+    for (i = 0; n; i++) {
+        v->u.num.pair[i] = (unsigned char)(n % 100UL);
+        n /= 100UL;
+    }
+}
+
+static int same_keys(const db_value_t *a, const db_value_t *b, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++) {
+        if (a[i].type == DB_NULL || b[i].type == DB_NULL) {
+            if (a[i].type != b[i].type) return 0;
+        } else if (db_compare_values(&a[i], &b[i])) return 0;
+    }
+    return 1;
+}
+
+/* The hypothetical row sorts first among its peers: its ordinal is -1. The
+ * group's rows before it give RANK; their distinct keys give DENSE_RANK;
+ * its peers after it complete CUME_DIST. */
+static db_status_t finish_hypothetical(db_stmt_t *s, db_aggregate_t *agg, db_value_t *out)
+{
+    db_ordered_t *o;
+    const db_value_t *row;
+    db_value_t held[DB_MAX_COLUMNS], hypothesis[DB_MAX_COLUMNS];
+    unsigned long n, before, peers, distinct;
+    size_t i;
+    int found, have;
+    db_status_t status;
+    o = agg->ordered;
+    n = o->run->ordinal;
+    before = peers = distinct = 0;
+    found = have = 0;
+    status = DB_OK;
+    while (status == DB_OK && (status = db_sort_next_record(&o->run->sort, &row)) == DB_ROW) {
+        status = DB_OK;
+        if (row[o->count].u.basic.integer < 0) {
+            found = 1;
+            for (i = 0; i < o->count && status == DB_OK; i++) {
+                status = own_value(s, &row[i], &hypothesis[i]);
+                if (status != DB_OK) {
+                    while (i-- > 0) db_value_release(s->db, &hypothesis[i]);
+                    found = 0;
+                }
+            }
+        } else if (!found) {
+            before++;
+            if (agg->kind != AGG_HYPOTHETICAL_DENSE_RANK || (have && same_keys(held, row, o->count))) continue;
+            for (i = 0; have && i < o->count; i++) db_value_release(s->db, &held[i]);
+            have = 0;
+            for (i = 0; i < o->count && status == DB_OK; i++) {
+                status = own_value(s, &row[i], &held[i]);
+                if (status != DB_OK) while (i-- > 0) db_value_release(s->db, &held[i]);
+            }
+            if (status == DB_OK) have = 1;
+            distinct++;
+        } else if (same_keys(hypothesis, row, o->count)) peers++;
+        else status = DB_DONE;
+    }
+    for (i = 0; have && i < o->count; i++) db_value_release(s->db, &held[i]);
+    for (i = 0; found && i < o->count; i++) db_value_release(s->db, &hypothesis[i]);
+    if (status != DB_DONE) return status;
+    db_value_clear(out);
+    switch (agg->kind) {
+    case AGG_HYPOTHETICAL_RANK: case AGG_HYPOTHETICAL_DENSE_RANK:
+        big_count(out, (agg->kind == AGG_HYPOTHETICAL_RANK ? before : distinct) + 1);
+        break;
+    case AGG_HYPOTHETICAL_PERCENT_RANK:
+        out->type = DB_DOUBLE;
+        out->u.real = n ? (double)before / (double)n : 0.0;
+        break;
+    default:
+        out->type = DB_DOUBLE;
+        out->u.real = ((double)before + (double)peers + 1.0) / ((double)n + 1.0);
+        break;
+    }
+    return DB_OK;
+}
+
+/* The direct arguments read no row: one value for the whole group. */
+static db_status_t add_hypothesis(db_stmt_t *s, db_ordered_t *o)
+{
+    db_ordered_run_t *run;
+    size_t i;
+    db_status_t status;
+    run = o->run;
+    for (i = 0; i < o->count; i++) {
+        status = db_eval(s, o->direct[i], NULL, &run->cells[i]);
+        if (status != DB_OK) return status;
+    }
+    db_value_clear(&run->cells[o->count]);
+    run->cells[o->count].type = DB_INTEGER;
+    run->cells[o->count].u.basic.integer = -1;
+    db_value_clear(&run->cells[o->count + 1]);
+    db_value_clear(&run->cells[o->count + 2]);
+    return db_sort_append(&run->sort, run->cells);
+}
+
 static db_status_t finish_one(db_stmt_t *s, db_aggregate_t *agg, db_value_t *out)
 {
     db_ordered_t *o;
@@ -284,11 +387,22 @@ static db_status_t finish_one(db_stmt_t *s, db_aggregate_t *agg, db_value_t *out
     o = agg->ordered;
     run = o->run;
     db_value_clear(out);
+    if (DB_HYPOTHETICAL(agg->kind) && (!run || !run->ordinal)) {
+        /* Alone, the hypothetical row ranks first. */
+        if (agg->kind <= AGG_HYPOTHETICAL_DENSE_RANK) big_count(out, 1);
+        else {
+            out->type = DB_DOUBLE;
+            out->u.real = agg->kind == AGG_HYPOTHETICAL_CUME_DIST ? 1.0 : 0.0;
+        }
+        return DB_OK;
+    }
     if (!run || !run->ordinal) return DB_OK;
-    status = db_sort_finish(&run->sort);
+    status = DB_HYPOTHETICAL(agg->kind) ? add_hypothesis(s, o) : DB_OK;
+    if (status == DB_OK) status = db_sort_finish(&run->sort);
     if (status == DB_OK) {
         if (agg->kind == AGG_LISTAGG) status = finish_listagg(s, o, out);
         else if (agg->kind == AGG_MODE) status = finish_mode(s, o, out);
+        else if (DB_HYPOTHETICAL(agg->kind)) status = finish_hypothetical(s, agg, out);
         else status = finish_percentile(s, agg, out);
     }
     /* Reuse the run, with its vectors, for the next group. */

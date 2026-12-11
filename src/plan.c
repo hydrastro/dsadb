@@ -52,6 +52,10 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
                                             found ? "ambiguous period" : "unknown period");
     }
     if (s->has_named_joins && !expr->qualifier) return db_visible_lookup(s, expr);
+    if (s->has_named_joins) {
+        db_status_t status;
+        if (db_using_lookup(s, expr, &status)) return status;
+    }
     table = s->table;
     alias = s->alias;
     start = 0;
@@ -128,7 +132,7 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
         if ((x->op == OP_ROW_COMPARE || x->op == OP_ANY_VALUES || x->op == OP_ALL_VALUES || x->op == OP_TIMESTAMPADD || x->op == OP_TIMESTAMPDIFF ||
              (x->op >= OP_LIKE_REGEX && x->op <= OP_SAMPLE) || x->op == OP_TRIM || x->op == OP_LTRIM ||
              x->op == OP_NORMALIZE || x->op == OP_IS_NORMALIZED || x->op == OP_PERIOD_PREDICATE ||
-             x->op == OP_RTRIM) &&
+             x->op == OP_RTRIM || x->op == OP_POSITION || x->op == OP_SUBSTRING || x->op == OP_OVERLAY) &&
             x->value.u.basic.integer != y->value.u.basic.integer) return 0;
         if (x->op == OP_SUBQUERY && x->value.u.query != y->value.u.query) return 0;
         /* Call sites have their own bodies: compare the functions. */
@@ -198,6 +202,28 @@ static db_status_t bind_ordered(db_stmt_t *s, db_expr_t *expr, db_aggregate_t *a
         if (op == OP_COLUMN || op == OP_ROW_ID || op == OP_AGG || op == OP_GROUP || op == OP_SUBQUERY ||
             op == OP_WINDOW || op == OP_SLOT)
             return db_fail(s->db, DB_TYPE, expr->offset, "percentile fraction cannot read the group's rows");
+    }
+    if (DB_HYPOTHETICAL(agg->kind)) {
+        /* The hypothetical row's values: one per key, as the key's type. */
+        db_expr_t *arg;
+        size_t j;
+        o->direct = (db_program_t **)db_arena_alloc(s, n * sizeof(*o->direct));
+        if (!o->direct) return db_alloc_error(s->db);
+        for (i = 0, arg = expr->left->next->next; i < n; i++, arg = arg->next) {
+            int type;
+            status = program_new(s, arg, &o->direct[i], 0, depth + 1);
+            if (status != DB_OK) return status;
+            type = o->keys[i]->type;
+            if (!db_unify_types(&type, o->direct[i]->type))
+                return db_fail(s->db, DB_TYPE, arg->offset, "hypothetical argument and sort key types differ");
+            for (j = 0; j < ds_vec_size(&o->direct[i]->code); j++) {
+                db_op_t op;
+                op = ((db_instruction_t *)ds_vec_at(&o->direct[i]->code, j))->op;
+                if (op == OP_COLUMN || op == OP_ROW_ID || op == OP_AGG || op == OP_GROUP || op == OP_SUBQUERY ||
+                    op == OP_WINDOW || op == OP_SLOT)
+                    return db_fail(s->db, DB_TYPE, arg->offset, "hypothetical arguments cannot read the group's rows");
+            }
+        }
     }
     if (s->ordered_width > DB_MAX_COLUMNS * 4)
         return db_fail(s->db, DB_LIMIT, expr->offset, "too many ordered aggregate keys");
@@ -497,8 +523,11 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
         if (status != DB_OK) return status;
     } else {
         db_expr_t *arg;
-        if (expr->op == OP_COALESCE || expr->op == OP_CASE || expr->op == OP_SIMPLE_CASE)
+        size_t outer_case;
+        if (expr->op == OP_COALESCE || expr->op == OP_CASE || expr->op == OP_SIMPLE_CASE ||
+            expr->op == OP_EXTENDED_CASE)
             program->lazy = 1;
+        outer_case = s->case_operand;
         if (expr->op == OP_PERIOD_PREDICATE && (expr->value.u.basic.integer & PERIOD_MAYBE_POINT)) {
             /* p CONTAINS name: a period, or else a column holding a point. */
             arg = expr->left->next->next;
@@ -513,10 +542,17 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
         for (arg = expr->left; arg; arg = arg->next) {
             status = emit(s, program, arg, depth + 1, allow_aggregates);
             if (status != DB_OK) return status;
+            if (expr->op == OP_EXTENDED_CASE && arg == expr->left) s->case_operand = ds_vec_size(&program->code) - 1;
         }
+        s->case_operand = outer_case;
         if (expr->right) {
             status = emit(s, program, expr->right, depth + 1, allow_aggregates);
             if (status != DB_OK) return status;
+        }
+        if (expr->op == OP_CASE_VALUE) {
+            if (s->case_operand == DB_NONE || s->case_operand >= ds_vec_size(&program->code))
+                return db_fail(s->db, DB_ERROR, expr->offset, "invalid CASE operand reference");
+            expr->index = ds_vec_size(&program->code) - s->case_operand;
         }
         if ((expr->op == OP_NEXTVAL || expr->op == OP_CURRVAL || expr->op == OP_SETVAL) &&
             !expr->value.u.relation) {
@@ -803,6 +839,13 @@ static db_status_t expand_star(db_stmt_t *s)
                     qualifier_found = 1;
                     status = append_columns(s, &out, join->table, join->alias, p->star_edits);
                 }
+                if (name && join->using_alias && !strcmp(join->using_alias, name)) {
+                    db_using_column_t *item;
+                    qualifier_found = 1;
+                    for (item = join->using_columns; item && status == DB_OK; item = item->next)
+                        if (item->column)
+                            status = append_column(s, &out, item->column, NULL, item->slot, p->star_edits);
+                }
             }
             if (status == DB_OK && !qualifier_found)
                 status = db_fail(s->db, DB_NOT_FOUND, p->expr->offset, "unknown wildcard qualifier");
@@ -1023,10 +1066,18 @@ static db_status_t dependent_group_slot(db_stmt_t *s, const db_instruction_t *in
  * directly on the stored key tuple, even if source rows differ. */
 static db_status_t bind_group_output(db_stmt_t *s, db_program_t *program)
 {
-    size_t read, write, j, width, best, slot;
+    size_t read, write, j, width, best, slot, *moved;
     db_group_key_t *key;
     db_instruction_t ins;
     if (!program) return DB_OK;
+    /* A CASE operand reference measures its distance anew. */
+    moved = NULL;
+    for (j = 0; j < ds_vec_size(&program->code); j++)
+        if (((db_instruction_t *)ds_vec_at(&program->code, j))->op == OP_CASE_VALUE) break;
+    if (j < ds_vec_size(&program->code)) {
+        moved = (size_t *)db_alloc(s->db, ds_vec_size(&program->code) * sizeof(*moved));
+        if (!moved) return db_alloc_error(s->db);
+    }
     read = write = 0;
     while (read < ds_vec_size(&program->code)) {
         best = slot = 0;
@@ -1042,16 +1093,18 @@ static db_status_t bind_group_output(db_stmt_t *s, db_program_t *program)
         if (!best && (ins.op == OP_COLUMN || ins.op == OP_ROW_ID)) {
             db_status_t status;
             status = dependent_group_slot(s, &ins, &slot);
-            if (status != DB_OK) return status;
+            if (status != DB_OK) { db_free(s->db, moved); return status; }
             best = 1;
         }
         if (best) {
             ins.op = OP_GROUP;
             ins.index = slot;
-            read += best;
-        } else read++;
+        } else if (ins.op == OP_CASE_VALUE && moved) ins.index = write - moved[read - ins.index];
+        for (j = 0; moved && j < (best ? best : 1); j++) moved[read + j] = write;
+        read += best ? best : 1;
         *(db_instruction_t *)ds_vec_at(&program->code, write++) = ins;
     }
+    db_free(s->db, moved);
     ds_vec_resize(&program->code, write, NULL);
     return DB_OK;
 }

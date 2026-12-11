@@ -244,6 +244,9 @@ typedef enum db_op {
     /* A correlated subquery reads an enclosing row's value through OP_OUTER;
      * the enclosing statement evaluates it as an operand of OP_SUBQUERY. */
     OP_OUTER,
+    /* A simple CASE's operand as its WHEN predicates read it (F262/F263);
+     * index is the distance back to the operand's code. */
+    OP_CASE_VALUE,
     OP_NEG, OP_POS, OP_NOT, OP_IS_NULL, OP_IS_NOT_NULL,
     OP_IS_TRUE, OP_IS_FALSE, OP_IS_UNKNOWN, OP_IS_NOT_TRUE, OP_IS_NOT_FALSE, OP_IS_NOT_UNKNOWN,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_REM,
@@ -251,14 +254,16 @@ typedef enum db_op {
     /* Variable-arity expressions store their operand count in index. */
     OP_ABS, OP_SIGN, OP_MOD, OP_OCTETS, OP_CHARS, OP_TRIM, OP_LTRIM, OP_RTRIM,
     OP_NULLIF, OP_GREATEST, OP_LEAST, OP_COALESCE, OP_CASE, OP_SIMPLE_CASE,
-    OP_ROW_COMPARE, OP_ROW_ANY, OP_ROW_ALL, OP_ROW_BETWEEN, OP_ROW_BETWEEN_SYMMETRIC, OP_ANY_VALUES, OP_ALL_VALUES, OP_IN, OP_BETWEEN, OP_BETWEEN_SYMMETRIC, OP_ILIKE, OP_LIKE, OP_SIMILAR, OP_SUBSTRING, OP_POSITION, OP_CAST, OP_ROUND, OP_TRUNC, OP_FLOOR, OP_CEIL,
+    /* CASE operand WHEN predicate THEN result ... ELSE result END. */
+    OP_EXTENDED_CASE,
+    OP_ROW_COMPARE, OP_ROW_ANY, OP_ROW_ALL, OP_ROW_BETWEEN, OP_ROW_BETWEEN_SYMMETRIC, OP_ANY_VALUES, OP_ALL_VALUES, OP_IN, OP_BETWEEN, OP_BETWEEN_SYMMETRIC, OP_ILIKE, OP_LIKE, OP_SIMILAR, OP_SUBSTRING_SIMILAR, OP_SUBSTRING, OP_POSITION, OP_CAST, OP_ROUND, OP_TRUNC, OP_FLOOR, OP_CEIL,
     OP_LEFT, OP_RIGHT, OP_STARTS_WITH, OP_ENDS_WITH, OP_BITS,
     OP_GCD, OP_LCM, OP_POWER, OP_FACTORIAL, OP_CONCAT, OP_PIPE, OP_CONCAT_WS, OP_UPPER, OP_LOWER, OP_REPEAT, OP_REVERSE, OP_REPLACE, OP_SPLIT_PART, OP_HEX, OP_UNHEX, OP_INITCAP, OP_TRANSLATE, OP_LPAD, OP_RPAD, OP_OVERLAY, OP_TYPEOF, OP_TRY_CAST,
     OP_ASCII, OP_CHR, OP_WIDTH_BUCKET,
     OP_BITAND, OP_BITOR, OP_BITXOR, OP_BITNOT, OP_BIT_COUNT,
     /* DOUBLE PRECISION functions, contiguous from OP_SQRT to OP_PI. */
     OP_SQRT, OP_CBRT, OP_EXP, OP_LN, OP_LOG10, OP_LOG, OP_SIN, OP_COS, OP_TAN, OP_COT,
-    OP_ASIN, OP_ACOS, OP_ATAN, OP_ATAN2, OP_DEGREES, OP_RADIANS, OP_PI,
+    OP_ASIN, OP_ACOS, OP_ATAN, OP_ATAN2, OP_SINH, OP_COSH, OP_TANH, OP_DEGREES, OP_RADIANS, OP_PI,
     /* EXTRACT fields: date fields to OP_ISOYEAR, time fields to OP_MICROSECOND, then EPOCH. */
     OP_YEAR, OP_MONTH, OP_DAY, OP_QUARTER, OP_DOY, OP_ISODOW, OP_DOW, OP_DECADE, OP_CENTURY, OP_MILLENNIUM,
     OP_WEEK, OP_ISOYEAR,
@@ -306,10 +311,15 @@ typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_EVERY
     AGG_COVAR_POP, AGG_COVAR_SAMP, AGG_CORR, AGG_REGR_SLOPE, AGG_REGR_INTERCEPT, AGG_REGR_COUNT,
     AGG_REGR_R2, AGG_REGR_AVGX, AGG_REGR_AVGY, AGG_REGR_SXX, AGG_REGR_SYY, AGG_REGR_SXY,
     /* Ordered aggregates buffer and sort each group's inputs (T612, T625). */
-    AGG_LISTAGG, AGG_PERCENTILE_CONT, AGG_PERCENTILE_DISC, AGG_MODE
+    AGG_LISTAGG, AGG_PERCENTILE_CONT, AGG_PERCENTILE_DISC, AGG_MODE,
+    /* Hypothetical set functions (T612): the rank of a row of the direct
+     * arguments among the group's rows, which sort with it. */
+    AGG_HYPOTHETICAL_RANK, AGG_HYPOTHETICAL_DENSE_RANK, AGG_HYPOTHETICAL_PERCENT_RANK,
+    AGG_HYPOTHETICAL_CUME_DIST
 } db_aggregate_kind_t;
 #define DB_PAIR_AGGREGATE(kind) ((kind) >= AGG_COVAR_POP && (kind) <= AGG_REGR_SXY)
 #define DB_ORDERED_AGGREGATE(kind) ((kind) >= AGG_LISTAGG)
+#define DB_HYPOTHETICAL(kind) ((kind) >= AGG_HYPOTHETICAL_RANK)
 /* AVG and the statistical aggregates keep a db_average_t beside their slot. */
 #define DB_AVERAGE_STATE(kind) ((kind) == AGG_AVG || ((kind) >= AGG_VAR_POP && (kind) <= AGG_REGR_SXY))
 typedef enum db_join_kind { JOIN_NONE, JOIN_INNER, JOIN_LEFT, JOIN_CROSS, JOIN_RIGHT, JOIN_FULL, JOIN_SEMI, JOIN_ANTI } db_join_kind_t;
@@ -330,6 +340,7 @@ typedef struct db_expr {
     int base;                      /* A column of an updatable view's base table. */
     int final;                     /* FINAL navigation or aggregate in MEASURES. */
     int period_part;               /* OP_COLUMN naming a period: 1 its start, 2 its end. */
+    int from_last;                 /* NTH_VALUE ... FROM LAST. */
 } db_expr_t;
 
 /* A row of a pattern match: rows mapped to the variables in mask, up to
@@ -411,7 +422,7 @@ typedef struct db_window {
     struct db_program *filter;
     size_t arg_slot[3], arg_count;
     size_t filter_slot;            /* DB_NONE without FILTER. */
-    int ignore_nulls;
+    int ignore_nulls, from_last;
     size_t sort;                   /* Index in window_sorts. */
     db_frame_mode_t mode;
     db_frame_bound_t start, end;
@@ -508,6 +519,7 @@ typedef struct db_ordered {
     db_program_t **keys;
     unsigned char *descending, *nulls_first;
     db_program_t *extra;
+    db_program_t **direct;         /* A hypothetical set function's row, one per key. */
     size_t extra_offset;           /* Its count + 1 cells in sorted group records. */
     int distinct;
     struct db_ordered_run *run;
@@ -525,6 +537,8 @@ typedef struct db_order {
 typedef struct db_using_column {
     char *name;
     size_t offset;
+    size_t slot;                   /* The join column: its slot and column once bound. */
+    struct db_column *column;
     struct db_using_column *next;
 } db_using_column_t;
 
@@ -571,6 +585,7 @@ typedef struct db_derived {
     db_search_cycle_t *search;     /* SEARCH/CYCLE columns of a recursive query. */
     size_t correlated;             /* Outer values after the compared operand. */
     size_t row_width;              /* (a, b, ...) IN (query): the row's width; else 0. */
+    size_t field;                  /* SET (a, b, ...) = (query): the column this one yields. */
     int match_type, match_unique;  /* row MATCH [UNIQUE] {SIMPLE 1 | PARTIAL 2 | FULL 3} (query) */
     struct db_derived *clone_of;   /* Grouping-set arm: parameters mirror this arm's. */
     struct db_derived *next, *outer;
@@ -673,6 +688,7 @@ typedef struct db_join {
     size_t key_count;
     int natural;
     db_using_column_t *using_columns;
+    char *using_alias;             /* USING (...) AS name: names the join columns (F404). */
     db_join_stats_t stats;
     unsigned long table_version;
     size_t position;
@@ -959,6 +975,9 @@ struct db_stmt {
     ds_vec_t projections;          /* db_projection_t */
     ds_vec_t write_exprs;         /* db_expr_t*, row-major */
     ds_vec_t programs;             /* db_program_t*, owns code vectors */
+    db_value_t *case_values;       /* Operands of the extended CASEs being evaluated. */
+    size_t case_depth, case_capacity;
+    size_t case_operand;           /* While compiling: the code of the extended CASE's operand. */
     ds_vec_t parameters;           /* db_parameter_t */
     char *savepoint_name;
     char *table_name;
@@ -1252,6 +1271,8 @@ db_status_t db_distinct_add(db_stmt_t *s, db_aggregate_t *agg, const db_value_t 
 db_status_t db_distinct_finish(db_stmt_t *s, db_value_t *state);
 void db_distinct_close(db_stmt_t *s, db_aggregate_t *agg);
 db_status_t db_lateral_source(db_stmt_t *s, db_join_t *join);
+db_status_t db_similar_substring(db_t *db, const db_text_t *text, const db_text_t *pattern, int escape,
+                                 size_t offset, db_value_t *out);
 db_status_t db_similar(db_t *db, const db_text_t *text, const db_text_t *pattern, int escape,
                        size_t offset, int *match);
 db_status_t db_code_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
@@ -1337,6 +1358,7 @@ void db_store_vector_value(db_vector_t *vector, size_t pos, const db_value_t *va
 db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, db_value_t value);
 db_status_t db_visible_start(db_stmt_t *s);
 db_status_t db_visible_join(db_stmt_t *s, db_join_t *join);
+int db_using_lookup(db_stmt_t *s, db_expr_t *expr, db_status_t *status);
 db_status_t db_visible_lookup(db_stmt_t *s, db_expr_t *expr);
 db_status_t db_join_add_key(db_stmt_t *s, db_join_t *join, size_t left, size_t right,
                             int nulls_match, size_t merged, db_type_t merged_type);
@@ -1422,6 +1444,8 @@ db_status_t db_eval(db_stmt_t *stmt, const db_program_t *program,
                      const db_value_t *row, db_value_t *out);
 /* DB_ROW when a filter program is TRUE for the row, DB_DONE otherwise. */
 db_status_t db_test(db_stmt_t *stmt, db_program_t *program, const db_value_t *row);
+/* Row comparison: 1 TRUE, 0 FALSE, -1 UNKNOWN. */
+int db_row_test(const db_value_t *left, const db_value_t *right, size_t width, db_op_t comparison);
 /* Release unpinned decoded page blocks until bytes fit the memory budget. */
 void db_release_blocks(db_t *db, size_t bytes);
 /* Sort a vector of wide records with few record moves. */

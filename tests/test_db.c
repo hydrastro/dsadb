@@ -4440,6 +4440,164 @@ static void test_unique_constraints(void)
     printf("UNIQUE allocation failures checked: %lu\n", (unsigned long)failures);
 }
 
+/* Run sql with every allocation failing in turn until one run needs no
+ * failed allocation: failures report DB_NOMEM and free what they took.
+ * A first run grows the database's own vectors, which keep capacity. The
+ * statement must be repeatable. */
+static unsigned long allocation_sweep(db_t *db, fault_allocator_t *fault, const char *sql)
+{
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t nth, before;
+    unsigned long failures;
+    s = prepare(db, sql);
+    CHECK(db_execute(s) == DB_OK);
+    if (db_column_count(s)) {
+        while ((status = db_next(s, &b)) == DB_ROW) {}
+        CHECK(status == DB_DONE);
+    }
+    db_finalize(s);
+    failures = 0;
+    for (nth = 1; nth < 100000; nth++) {
+        before = fault->bytes;
+        fault->calls = 0; fault->fail_at = nth;
+        s = NULL;
+        status = db_prepare(db, sql, &s);
+        if (status == DB_OK) status = db_execute(s);
+        if (status == DB_OK && db_column_count(s)) {
+            while ((status = db_next(s, &b)) == DB_ROW) {}
+            if (status == DB_DONE) status = DB_OK;
+        }
+        fault->fail_at = 0;
+        db_finalize(s);
+        CHECK(status == DB_NOMEM || status == DB_OK);
+        if (status == DB_NOMEM) {
+            if (before != fault->bytes)
+                fprintf(stderr, "allocation %lu of %s keeps %ld bytes\n", (unsigned long)nth, sql,
+                        (long)fault->bytes - (long)before);
+            CHECK(db_last_error(db)->code == DB_NOMEM);
+            CHECK(before == fault->bytes);
+        }
+        if (status == DB_OK && fault->calls < nth) break;
+        failures++;
+    }
+    CHECK(nth < 100000);
+    return failures;
+}
+
+/* 0.87.0 syntax: nested comments, UNKNOWN, extended CASE, row value
+ * predicates, multiple assignment, hypothetical set functions, recursive
+ * views, USING aliases, NTH_VALUE FROM LAST, SUBSTRING SIMILAR and length
+ * units, with allocation failures throughout. */
+static void test_syntax_extras(void)
+{
+    fault_allocator_t fault;
+    db_config_t config;
+    db_t *db;
+    char sql[2048], nested[1024], part[64];
+    unsigned long failures;
+    size_t i, k;
+    static const char *const sweeps[] = {
+        "SELECT SUBSTRING(REPEAT('ab', 20) || 'c' SIMILAR '%#\"b(ab)*#\"c' ESCAPE '#')",
+        "SELECT g, RANK(2, 'b') WITHIN GROUP (ORDER BY x, y DESC), CUME_DIST(3, 'a') WITHIN GROUP (ORDER BY x, y), "
+        "DENSE_RANK(1, NULL) WITHIN GROUP (ORDER BY x NULLS LAST, y), PERCENT_RANK(4, 'c') WITHIN GROUP "
+        "(ORDER BY x DESC, y) FILTER (WHERE id % 2 = 0) FROM h GROUP BY g",
+        "SELECT RANK(5) WITHIN GROUP (ORDER BY x) FROM h WHERE id < 0",
+        "SELECT id FROM t WHERE (a, b) < (SELECT x, y FROM u WHERE u.id = t.id) OR (a, b) IS NULL",
+        "SELECT id FROM t WHERE (a, b) = ANY (SELECT x, y FROM u) OR (a, b) <> ALL (SELECT y, x FROM u)",
+        "UPDATE t SET (a, b) = (SELECT x, y FROM u WHERE u.id = t.id), c = 'set' WHERE id < 5",
+        "UPDATE t SET (b, a) = (a, b) WHERE id >= 5",
+        "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET (a, b) = (SELECT u.y, u.x)",
+        "CREATE OR REPLACE RECURSIVE VIEW nums (n) AS SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 20",
+        "SELECT SUM(n) FROM nums",
+        "SELECT j.id, a, x FROM t FULL JOIN u USING (id) AS j",
+        "SELECT NTH_VALUE(a, 2) FROM LAST IGNORE NULLS OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND "
+        "CURRENT ROW EXCLUDE CURRENT ROW) FROM t",
+        "SELECT CASE a WHEN 1, 2 THEN 'x' WHEN IN (SELECT x FROM u) THEN 'y' WHEN IS NULL THEN 'z' END FROM t",
+        "SELECT CASE ROW_NUMBER() OVER (ORDER BY id) WHEN <= 2 THEN 1 WHEN BETWEEN 3 AND 4 THEN 2 END FROM t",
+        "SELECT a + 1, CASE a + 1 WHEN < 3 THEN a + 1 ELSE 0 END, COUNT(*) FROM t GROUP BY a + 1",
+        "SELECT POSITION('\xc3\xa9' IN 'ab\xc3\xa9' USING OCTETS), SUBSTRING('ab\xc3\xa9' FROM 3 USING OCTETS), "
+        "OVERLAY('ab\xc3\xa9' PLACING 'x' FROM 1 FOR 1 USING OCTETS), CHAR_LENGTH('ab\xc3\xa9' USING OCTETS)",
+        "SELECT t.id, c FROM NEW TABLE (UPDATE t SET c = 'n' WHERE id < 3)",
+        "SELECT id FROM OLD TABLE (UPDATE t SET c = 'r' WHERE id < 3)",
+        "SELECT SINH(1), COSH(1), TANH(1), CURRENT_TIMESTAMP(3), UNKNOWN /* a /* b */ */"
+    };
+    db_config_init(&config);
+    db = open_db(&config);
+    /* Comments nest; UNKNOWN is the null BOOLEAN. */
+    scalar(db, "SELECT 1 /* a /* b */ c */ + 1", DB_INTEGER, 2);
+    expect_error(db, "SELECT 1 /* a /* b */", DB_SYNTAX);
+    scalar(db, "SELECT UNKNOWN IS NULL AND (TRUE OR UNKNOWN)", DB_BOOLEAN, 1);
+    scalar(db, "SELECT NOT UNKNOWN", DB_NULL, 0);
+    /* Extended CASE: predicates on the operand, several per WHEN. */
+    scalar(db, "SELECT CASE 5 WHEN < 3 THEN 1 WHEN BETWEEN 4 AND 6 THEN 2 END", DB_INTEGER, 2);
+    scalar(db, "SELECT CASE 7 WHEN 1, 7, 9 THEN 1 ELSE 0 END", DB_INTEGER, 1);
+    scalar(db, "SELECT CASE NULL WHEN IS NULL THEN 3 END", DB_INTEGER, 3);
+    scalar(db, "SELECT CASE 'abc' WHEN NOT LIKE 'a%' THEN 1 WHEN LIKE '_b%' THEN 2 END", DB_INTEGER, 2);
+    /* Nested in predicates, deeper than the operand stack starts. */
+    nested[0] = '\0';
+    for (k = 12; k >= 1; k--) {
+        sprintf(part, "CASE %lu WHEN < (", (unsigned long)k);
+        strcat(nested, part);
+    }
+    strcat(nested, "100");
+    for (k = 1; k <= 12; k++) {
+        sprintf(part, ") THEN %lu ELSE 0 END", (unsigned long)(k + 100));
+        strcat(nested, part);
+    }
+    strcpy(sql, "SELECT ");
+    strcat(sql, nested);
+    scalar(db, sql, DB_INTEGER, 112);
+    expect_error(db, "SELECT CASE 1 WHEN LIKE 'a' THEN 1 END", DB_TYPE);
+    /* Row value predicates and the hyperbolic functions. */
+    scalar(db, "SELECT (1, 2) = (SELECT 1, 2) AND (NULL, NULL) IS NULL AND (1, NULL) IS NOT NULL IS FALSE",
+           DB_BOOLEAN, 1);
+    scalar(db, "SELECT (1, 2) < (SELECT 1, 3 WHERE FALSE)", DB_NULL, 0);
+    expect_error(db, "SELECT (1, 2) = (SELECT 1)", DB_TYPE);
+    double_scalar(db, "SELECT TANH(0) + SINH(0) + COSH(0)", 1.0);
+    scalar(db, "SELECT CHAR_LENGTH(SUBSTRING('foobar' SIMILAR '%#\"o_b#\"%' ESCAPE '#'))", DB_INTEGER, 3);
+    scalar(db, "SELECT SUBSTRING('foobar' SIMILAR '#\"o_b#\"%' ESCAPE '#') IS NULL", DB_BOOLEAN, 1);
+    expect_error(db, "SELECT SUBSTRING('abc' SIMILAR 'a#\"b' ESCAPE '#')", DB_RANGE);
+    scalar(db, "SELECT CAST(RANK(3) WITHIN GROUP (ORDER BY v) AS INTEGER) FROM (VALUES (1), (2), (3), (4)) AS t (v)",
+           DB_INTEGER, 3);
+    scalar(db, "SELECT CAST(DENSE_RANK(3) WITHIN GROUP (ORDER BY v DESC) AS INTEGER) FROM "
+               "(VALUES (5), (5), (4), (3)) AS t (v)", DB_INTEGER, 3);
+    close_db(db);
+
+    /* Every new path under allocation failure, with spilled sorts. */
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    db_set_sort_memory(db, 4096);
+    execute(db, "CREATE TABLE h (id INTEGER PRIMARY KEY, g INTEGER, x INTEGER, y TEXT)");
+    for (i = 0; i < 300; i++) {
+        sprintf(sql, "INSERT INTO h VALUES (%lu, %lu, %s, %s)", (unsigned long)i, (unsigned long)(i % 4),
+                i % 7 == 0 ? "NULL" : i % 5 == 0 ? "3" : i % 3 == 0 ? "1" : "2",
+                i % 11 == 0 ? "NULL" : i % 2 ? "'a'" : "'b'");
+        execute(db, sql);
+    }
+    execute(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c TEXT)");
+    execute(db, "CREATE TABLE u (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER)");
+    for (i = 0; i < 12; i++) {
+        sprintf(sql, "INSERT INTO t VALUES (%lu, %s, %lu, 'r')", (unsigned long)i,
+                i % 4 == 0 ? "NULL" : i % 2 ? "1" : "2", (unsigned long)(i % 3));
+        execute(db, sql);
+        sprintf(sql, "INSERT INTO u VALUES (%lu, %lu, %lu)", (unsigned long)(i * 2), (unsigned long)(i % 3),
+                (unsigned long)(i % 2));
+        execute(db, sql);
+    }
+    failures = 0;
+    for (i = 0; i < sizeof(sweeps) / sizeof(sweeps[0]); i++) failures += allocation_sweep(db, &fault, sweeps[i]);
+    strcpy(sql, "SELECT ");
+    strcat(sql, nested);
+    failures += allocation_sweep(db, &fault, sql);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("syntax extras allocation failures checked: %lu\n", failures);
+}
+
 static void test_sql2023_literals(void)
 {
     db_config_t config;
@@ -7244,6 +7402,7 @@ static void test_merge(void)
 int main(void)
 {
     test_sql2023_literals();
+    test_syntax_extras();
     test_text_functions();
     test_generated_columns();
     test_foreign_keys();

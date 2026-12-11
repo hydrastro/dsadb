@@ -94,6 +94,25 @@ the block it reads, unpinned blocks are released above a quarter of the
 limit and before any allocation would fail. Sorting orders pointers to
 records with a stable merge sort and then permutes the records in place.
 
+## Extended CASE and row subqueries
+
+A simple CASE whose WHEN operands are predicates is `OP_EXTENDED_CASE`:
+its first operand is the CASE operand and each WHEN is a BOOLEAN predicate
+in which `OP_CASE_VALUE` stands for that operand. The compiler records the
+operand's code position while it emits the CASE and stores, in each
+reference, the distance back to it; the type checker reads the operand's
+type there, GROUP BY rewriting recomputes the distance when it replaces
+key subexpressions by `OP_GROUP`, and window absorption leaves predicates
+that read an outer operand in the phase-two program. At run time the CASE
+pushes the operand on the statement's `case_values` stack, so nesting and
+recursion see their own operand.
+
+A row subquery is a `SOURCE_SCALAR` derived source with a row width: the
+compared row and then the correlated values are its operands. A multiple
+assignment from a row subquery parses the subquery once per target, each
+copy yielding one `field` and binding the first copy's parameters
+(`clone_of`, as grouping-set arms do).
+
 ## Correlated subqueries
 
 An expression subquery is its own compiled statement. Names it cannot bind
@@ -257,7 +276,11 @@ LISTAGG and the ordered-set functions need a whole group in a defined
 order, so they buffer it: each group appends its inputs to a sort run that
 spills under the sort memory limit, and the result is computed when the
 group finishes. Queries with such aggregates fold groups one at a time
-(sorted input or a single global group) instead of hashing them.
+(sorted input or a single global group) instead of hashing them. A
+hypothetical set function sorts its group's keys too, appends the row of
+its direct arguments with ordinal -1 (first among its peers) when the
+group finishes, and counts the rows before it, their distinct keys and
+its peers.
 
 A LATERAL derived table is a correlated query in the FROM list. Its outer
 references are evaluated on the joined prefix whenever the join level is

@@ -15,6 +15,10 @@ db_status_t db_aggregate_type(db_t *db, db_aggregate_kind_t kind, int result,
         *out = kind == AGG_REGR_COUNT ? DB_INTEGER : DB_DOUBLE;
         return DB_OK;
     }
+    if (DB_HYPOTHETICAL(kind)) {
+        *out = kind <= AGG_HYPOTHETICAL_DENSE_RANK ? DB_BIGINT : DB_DOUBLE;
+        return DB_OK;
+    }
     if (kind == AGG_LISTAGG) {
         if (!accepts(result, DB_TEXT)) return db_fail(db, DB_TYPE, offset, "LISTAGG requires character input");
         *out = DB_TEXT;
@@ -114,6 +118,9 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
             result = ins->value.u.program->type;
         } else if (ins->op == OP_OUTER) {
             result = ((db_outer_ref_t *)ds_vec_at(&stmt->outer_refs, ins->index))->type;
+        } else if (ins->op == OP_CASE_VALUE) {
+            if (ins->index > i) return db_fail(stmt->db, DB_ERROR, 0, "invalid expression program");
+            result = ((db_instruction_t *)ds_vec_at(&program->code, i - ins->index))->result_type;
         } else if (ins->op == OP_PARAM && stmt->function_count) {
             /* A function's parameter has its declared type, like a column. */
             result = stmt->function_types[ins->index].type;
@@ -383,13 +390,35 @@ static db_value_t leaf(db_stmt_t *stmt, const db_instruction_t *ins, const db_va
                           stmt->left_id;
         return db_row_id_value(id);
     }
-    if (ins->op == OP_CLOCK) return db_temporal_part(ins->value.type,stmt->clock_value);
+    if (ins->op == OP_CLOCK) {
+        /* CURRENT_TIMESTAMP (p) rounds like a cast to TIMESTAMP (p). */
+        static const long quantum[7] = { 1000000L, 100000L, 10000L, 1000L, 100L, 10L, 1L };
+        db_value_t now;
+        db_temporal_t t;
+        long step;
+        now = db_temporal_part(ins->value.type, stmt->clock_value);
+        if (ins->index < 1 || ins->index > 7) return now;
+        step = quantum[ins->index - 1];
+        t = now.u.temporal;
+        t.microsecond = ((t.microsecond + step / 2) / step) * step;
+        if (t.microsecond == 1000000L) {
+            t.microsecond = 0;
+            if (++t.second == 86400L) {
+                t.second = 0;
+                if (now.type == DB_TIMESTAMP) t.day++;
+            }
+        }
+        if (t.day <= DB_LAST_DAY) now.u.temporal = t;
+        else now.u.temporal.microsecond -= now.u.temporal.microsecond % step;
+        return now;
+    }
     if (ins->op == OP_ROW_START) return db_temporal_part(DB_TIMESTAMP, stmt->db->version_time);
     if (ins->op == OP_AGG) return stmt->aggregate_values[ins->index];
     if (ins->op == OP_PARAM)
         return ((db_parameter_t *)ds_vec_at(&stmt->parameters, ins->index))->value;
     if (ins->op == OP_OUTER)
         return ((db_outer_ref_t *)ds_vec_at(&stmt->outer_refs, ins->index))->value;
+    if (ins->op == OP_CASE_VALUE && stmt->case_depth) return stmt->case_values[stmt->case_depth - 1];
     return ins->value;
 }
 
@@ -504,6 +533,39 @@ db_status_t db_test(db_stmt_t *s, db_program_t *p, const db_value_t *row)
 static db_status_t eval_branch(db_stmt_t *s, const db_program_t *p, const db_value_t *row,
                                size_t pc, size_t base, db_value_t *out);
 
+/* The WHEN predicates read the operand as the top of case_values. */
+static db_status_t extended_case(db_stmt_t *s, const db_program_t *p, const db_value_t *row,
+                                 size_t child, size_t base, const db_value_t *test, db_value_t *out)
+{
+    db_value_t value;
+    size_t arm, depth;
+    db_status_t status;
+    if (s->case_depth == s->case_capacity) {
+        db_value_t *grown;
+        size_t capacity;
+        capacity = s->case_capacity ? 2 * s->case_capacity : 8;
+        grown = (db_value_t *)db_alloc(s->db, capacity * sizeof(*grown));
+        if (!grown) return db_alloc_error(s->db);
+        if (s->case_depth) memcpy(grown, s->case_values, s->case_depth * sizeof(*grown));
+        db_free(s->db, s->case_values);
+        s->case_values = grown;
+        s->case_capacity = capacity;
+    }
+    depth = s->case_depth;
+    s->case_values[s->case_depth++] = *test;
+    while ((arm = p->links[child].sibling) != DB_NONE) {
+        status = eval_branch(s, p, row, child, base, &value);
+        if (status != DB_OK) { s->case_depth = depth; return status; }
+        if (value.type == DB_BOOLEAN && value.u.basic.integer) {
+            s->case_depth = depth;
+            return eval_branch(s, p, row, arm, base, out);
+        }
+        child = p->links[arm].sibling;
+    }
+    s->case_depth = depth;
+    return eval_branch(s, p, row, child, base, out);
+}
+
 static db_status_t eval_node(db_stmt_t *s, const db_program_t *p, const db_value_t *row,
                                size_t pc, size_t base, db_value_t *out)
 {
@@ -517,12 +579,13 @@ static db_status_t eval_node(db_stmt_t *s, const db_program_t *p, const db_value
     if (ins->op == OP_SUBQUERY && !ins->index)
         return db_scalar(s, ins, NULL, out);
     child = p->links[pc].child;
-    if (ins->op == OP_CASE || ins->op == OP_SIMPLE_CASE) {
-        if (ins->op == OP_SIMPLE_CASE) {
+    if (ins->op == OP_CASE || ins->op == OP_SIMPLE_CASE || ins->op == OP_EXTENDED_CASE) {
+        if (ins->op != OP_CASE) {
             status = eval_branch(s, p, row, child, base, &test);
             if (status != DB_OK) return status;
             child = p->links[child].sibling;
         }
+        if (ins->op == OP_EXTENDED_CASE) return extended_case(s, p, row, child, base, &test, out);
         while ((arm = p->links[child].sibling) != DB_NONE) {
             status = eval_branch(s, p, row, child, base, &value);
             if (status != DB_OK) return status;

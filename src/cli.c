@@ -214,11 +214,13 @@ static int run_script(db_t *db, const char *argument, int show_stats, query_time
     int before;
     int previous_meaningful;
     int ok;
+    unsigned long depth;
     buffer = (char *)malloc(INPUT_LIMIT + 1);
     if (buffer == NULL) { fputs("cannot allocate input buffer\n", stderr); return 0; }
     used = position = 0;
     quote = comment = meaningful = previous = 0;
     previous_meaningful = 0;
+    depth = 0;
     ok = 1;
     memset(&block, 0, sizeof(block));
     for (;;) {
@@ -230,10 +232,15 @@ static int run_script(db_t *db, const char *argument, int show_stats, query_time
         buffer[used++] = (char)ch;
         before = meaningful;
         if (comment == 1) { if (ch == '\n') comment = 0; }
-        else if (comment == 2) { if (previous == '*' && ch == '/') { comment = 0; ch = 0; } }
+        else if (comment == 2) {
+            /* Bracketed comments nest. */
+            if (previous == '/' && ch == '*') { depth++; ch = 0; }
+            else if (previous == '*' && ch == '/' && !--depth) { comment = 0; ch = 0; }
+            else if (previous == '*' && ch == '/') ch = 0;
+        }
         else if (quote != 0) { if (ch == quote) quote = 0; }
         else if (previous == '-' && ch == '-') { comment = 1; meaningful = previous_meaningful; }
-        else if (previous == '/' && ch == '*') { comment = 2; meaningful = previous_meaningful; ch = 0; }
+        else if (previous == '/' && ch == '*') { comment = 2; depth = 1; meaningful = previous_meaningful; ch = 0; }
         else if (ch == '\'' || ch == '"') { quote = ch; meaningful = 1; block_word(&block); }
         else if (ch == ';' && (block_word(&block), !block.depth)) {
             buffer[used] = '\0';

@@ -1,4 +1,4 @@
-# DSA DB 0.86.0
+# DSA DB 0.87.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -13,6 +13,74 @@ for parallel reads. For remote hosts, see the [network benchmark guide](bench/ne
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Extended CASE, row values, hypothetical set functions and more syntax
+
+```sql
+SELECT CASE score WHEN < 50 THEN 'low' WHEN BETWEEN 50 AND 79 THEN 'mid'
+                  WHEN 80, 90, 100 THEN 'round' WHEN IS NULL THEN 'none' ELSE 'high' END
+FROM results;                                   -- F262, F263
+SELECT * FROM t WHERE (a, b) < (SELECT x, y FROM u WHERE u.id = t.id) OR (a, b) IS NULL;
+UPDATE t SET (a, b) = (SELECT x, y FROM u WHERE u.id = t.id), c = 0;   -- T641
+SELECT RANK(70) WITHIN GROUP (ORDER BY score DESC),
+       CUME_DIST(70) WITHIN GROUP (ORDER BY score) FROM results;      -- T612
+CREATE RECURSIVE VIEW reach (src, dst) AS
+    SELECT a, b FROM edge UNION SELECT r.src, e.b FROM reach r JOIN edge e ON r.dst = e.a;
+SELECT j.k, l.x, r.y FROM l FULL JOIN r USING (k) AS j;               -- F404
+SELECT NTH_VALUE(v, 2) FROM LAST IGNORE NULLS OVER (ORDER BY id) FROM w;
+SELECT SUBSTRING('foobar' SIMILAR '%#"o_b#"%' ESCAPE '#');            -- 'oob', T581
+SELECT CHAR_LENGTH(s USING OCTETS), POSITION('é' IN s USING CHARACTERS) FROM t;
+SELECT /* comments /* nest */ */ UNKNOWN IS NULL, CURRENT_TIMESTAMP(0), SINH(1);
+SELECT U&"t\00e4ble".id FROM U&"t\00e4ble";
+SELECT t.id FROM NEW TABLE (INSERT INTO t VALUES (9, 1, 2, 'x'));
+```
+
+- A simple CASE's WHEN operand can be a predicate missing its first
+  operand, the CASE operand: a comparison (also with ANY, SOME or ALL), [NOT]
+  BETWEEN, [NOT] IN (list or query), [NOT] LIKE, SIMILAR TO, IS [NOT] NULL,
+  IS [NOT] DISTINCT FROM, IS TRUE and the rest; and a WHEN can list several
+  operands, any of which selects it. The operand is evaluated once
+  (`OP_EXTENDED_CASE`; its WHEN predicates read it as `OP_CASE_VALUE`).
+  Plain simple CASEs keep their equality-only form.
+- Row values: `(a, b) IS [NOT] NULL` (every field, or none, is NULL);
+  `(a, b) op (row subquery)` for =, <>, <, <=, >, >= and IS [NOT] DISTINCT
+  FROM, where no row reads as a row of NULLs and two rows are an error;
+  `(a, b) = ANY | SOME (query)` and `<> ALL (query)`, which are IN and NOT IN.
+- Multiple column assignment in UPDATE, MERGE and ON CONFLICT DO UPDATE:
+  `SET (a, b) = (x, y)`, `= ROW (x, DEFAULT)` or `= (row subquery)`. A row
+  subquery is read once per assigned column, its copies binding the first
+  copy's parameters, so a query whose rows do not change gives each column
+  its field of the same row. Subqueries stay unsupported in ON CONFLICT.
+- Hypothetical set functions RANK, DENSE_RANK, PERCENT_RANK and CUME_DIST
+  (args) WITHIN GROUP (ORDER BY keys) [FILTER (WHERE ...)]: the rank a row of
+  the arguments would have among the group's rows, sorted with them like
+  the ordered aggregates (spilling when needed). An empty group ranks the
+  row first. The arguments are one value per group: they cannot read the
+  group's rows.
+- CREATE [OR REPLACE] RECURSIVE VIEW v (columns) AS query, kept as `WITH
+  RECURSIVE v (columns) AS (query) SELECT columns FROM v`.
+- `JOIN ... USING (k, ...) AS name`: `name.k` is the join column (the
+  coalesced value in RIGHT and FULL joins) and `name.*` lists them.
+- NTH_VALUE (x, n) FROM LAST counts from the end of the frame, with IGNORE
+  NULLS and EXCLUDE too.
+- SUBSTRING (text SIMILAR pattern ESCAPE e): two escape-quote separators
+  split the pattern into R1, R2 and R3; when the text matches R1 R2 R3 the
+  result is the part matching R2 after the shortest prefix matching R1 and
+  before the shortest suffix matching R3, else NULL. SIMILAR TO now
+  compiles a pattern once for many runs.
+- `USING CHARACTERS | OCTETS` in CHAR_LENGTH, CHARACTER_LENGTH, POSITION,
+  SUBSTRING and OVERLAY. OCTETS counts bytes and refuses to cut a UTF-8
+  character in two.
+- Bracketed comments nest (`/* a /* b */ c */`), in the library and the
+  CLI's statement splitter; `UNKNOWN` is the null BOOLEAN literal, also as
+  a column default; `U&"..." [UESCAPE 'c']` identifiers; SINH, COSH and
+  TANH; CURRENT_TIME (p), CURRENT_TIMESTAMP (p), LOCALTIME (p) and
+  LOCALTIMESTAMP (p) round to p fractional digits like a cast.
+- A data change delta table without a correlation name is named by the
+  table it changes.
+- The Python module prepares a cached statement again when a schema
+  change made it stale (a dropped and recreated table, a replaced view, a
+  new column) instead of raising.
 
 ### Latency: the Python module, fast filters and cached page blocks
 

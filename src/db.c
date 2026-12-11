@@ -245,6 +245,7 @@ db_status_t db_statement_new(db_t *db, db_stmt_t **out)
     ds_vec_init(&stmt->projections, sizeof(db_projection_t), &db->context);
     ds_vec_init(&stmt->targets, sizeof(db_target_t), &db->context);
     ds_vec_init(&stmt->write_exprs, sizeof(db_expr_t *), &db->context);
+    stmt->case_operand = DB_NONE;
     ds_vec_init(&stmt->programs, sizeof(db_program_t *), &db->context);
     ds_vec_init(&stmt->visible, sizeof(db_visible_column_t), &db->context);
     ds_vec_init(&stmt->joins, sizeof(db_join_t), &db->context);
@@ -712,6 +713,9 @@ void db_finalize(db_stmt_t *stmt)
     ds_vec_destroy(&stmt->columns); ds_vec_destroy(&stmt->projections);
     ds_vec_destroy(&stmt->targets);
     ds_vec_destroy(&stmt->write_exprs); ds_vec_destroy(&stmt->programs);
+    db_free(stmt->db, stmt->case_values);
+    stmt->case_values = NULL;
+    stmt->case_capacity = stmt->case_depth = 0;
     ds_vec_destroy(&stmt->parameters);
     ds_vec_destroy(&stmt->groups);
     ds_vec_destroy(&stmt->aggregates);
@@ -1383,7 +1387,7 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
     in = NULL;
     if (ins->op == OP_COLUMN) in = input_column(s, ins->index);
     if (ins->op == OP_SUBQUERY && ins->value.u.query->kind == SOURCE_SCALAR)
-        in = (db_column_t *)ds_vec_at(&ins->value.u.query->table->columns, 0);
+        in = (db_column_t *)ds_vec_at(&ins->value.u.query->table->columns, ins->value.u.query->field);
     if (ins->op == OP_CALL) in = (db_column_t *)ds_vec_at(&ins->value.u.call->body->table->columns, 0);
     if (in) {
         out->char_limit = in->char_limit;
@@ -2230,17 +2234,29 @@ db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argumen
     size_t count, valid, matches;
     int all;
     if (d->correlated) {
-        status = correlate(s, d, argument + (d->kind == SOURCE_ANY || d->kind == SOURCE_ALL ?
-                                             (d->row_width ? d->row_width : 1) : 0));
+        status = correlate(s, d, argument + (d->row_width ? d->row_width :
+                                             d->kind == SOURCE_ANY || d->kind == SOURCE_ALL ? 1 : 0));
         if (status != DB_OK) return status;
     }
     status = prepare_subquery(s, d, offset);
     if (status != DB_OK) return status;
     count = ds_vec_size(&d->table->rows);
     if (d->match_type) return row_match(d, argument, out);
+    if (d->row_width && d->kind == SOURCE_SCALAR) {
+        /* No row compares as a row of NULLs. */
+        db_value_t nulls[DB_MAX_COLUMNS];
+        int result;
+        memset(nulls, 0, sizeof(nulls));
+        result = db_row_test(argument, count ? db_slot(d->table, 0)->row : nulls, d->row_width, d->comparison);
+        if (result >= 0) {
+            out->type = DB_BOOLEAN;
+            out->u.basic.integer = result;
+        }
+        return DB_OK;
+    }
     if (d->row_width) return row_membership(d, argument, out);
     if (d->kind == SOURCE_SCALAR) {
-        if (count) *out = *db_slot(d->table, 0)->row;
+        if (count) *out = db_slot(d->table, 0)->row[d->field];
         /* The next outer row replaces the subquery's rows. */
         if (count && d->correlated && out->type == DB_TEXT && out->u.basic.text.size) {
             char *data;

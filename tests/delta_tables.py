@@ -344,7 +344,9 @@ def fixed(library):
     case("SELECT * FROM FINAL TABLE (SELECT 1) AS x", "expected INSERT, UPDATE, DELETE or MERGE")
     case("SELECT * FROM FINAL TABLE (TRUNCATE t) AS x", "expected INSERT, UPDATE, DELETE or MERGE")
     case("SELECT * FROM FINAL TABLE (INSERT INTO t (id) VALUES (9) RETURNING id) AS x", -4)
-    case("SELECT * FROM FINAL TABLE (INSERT INTO t (id) VALUES (9))", "derived table requires an alias")
+    # Without a correlation name the rows are named by the changed table.
+    case("SELECT t.id, b FROM FINAL TABLE (INSERT INTO t (id) VALUES (9))", [(9, "d")])
+    case("SELECT id FROM OLD TABLE (DELETE FROM t WHERE id = 9)", [(9,)])
     case("SELECT * FROM FINAL TABLE INSERT INTO t (id) VALUES (9) AS x", -4)
     # Only in the FROM clause of the outermost query.
     for sql in ["SELECT * FROM (SELECT * FROM FINAL TABLE (INSERT INTO t (id) VALUES (9)) AS x) AS y",

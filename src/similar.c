@@ -311,59 +311,194 @@ static void add_state(matcher_t *m, int s, int *list, size_t *count, unsigned *m
     }
 }
 
-db_status_t db_similar(db_t *db, const db_text_t *text, const db_text_t *pattern, int escape,
-                       size_t offset, int *match)
-{
+/* A compiled pattern, run over any number of texts. */
+typedef struct similar {
     matcher_t m;
-    int root, start, *current, *next, *swap;
-    size_t i, j, count, next_count;
+    int start, *current, *next;
     unsigned *mark, step;
-    const state_t *s;
-    int c;
-    memset(&m, 0, sizeof(m));
-    m.db = db; m.p = (const unsigned char *)pattern->data; m.n = pattern->size;
-    m.escape = escape; m.offset = offset; m.status = DB_OK;
-    current = next = NULL;
-    mark = NULL;
-    ds_vec_init(&m.states, sizeof(state_t), &db->context);
-    if (m.n > MAX_NODES) { fail(&m, "SIMILAR TO pattern is too complex"); goto done; }
+} similar_t;
+
+static void similar_close(similar_t *x)
+{
+    db_free(x->m.db, x->m.nodes);
+    db_free(x->m.db, x->m.classes);
+    ds_vec_destroy(&x->m.states);
+    db_free(x->m.db, x->current);
+    db_free(x->m.db, x->next);
+    db_free(x->m.db, x->mark);
+    x->m.nodes = NULL;
+    x->m.classes = NULL;
+    x->current = x->next = NULL;
+    x->mark = NULL;
+}
+
+static db_status_t similar_open(db_t *db, const char *pattern, size_t size, int escape, size_t offset,
+                                similar_t *x)
+{
+    matcher_t *m;
+    int root;
+    size_t states;
+    memset(x, 0, sizeof(*x));
+    m = &x->m;
+    m->db = db; m->p = (const unsigned char *)pattern; m->n = size;
+    m->escape = escape; m->offset = offset; m->status = DB_OK;
+    ds_vec_init(&m->states, sizeof(state_t), &db->context);
+    if (m->n > MAX_NODES) { fail(m, "SIMILAR TO pattern is too complex"); goto done; }
     /* Each pattern byte adds at most a primary, a repetition and a concatenation. */
-    m.node_limit = 3 * m.n + 2;
-    m.nodes = (node_t *)db_alloc(db, m.node_limit * sizeof(*m.nodes));
-    m.classes = (unsigned char (*)[32])db_alloc(db, (m.n / 2 + 1) * 32);
-    if (!m.nodes || !m.classes) { m.status = db_alloc_error(db); goto done; }
-    root = parse_alternation(&m);
-    if (m.status == DB_OK && m.at != m.n) fail(&m, "unbalanced ) in SIMILAR TO pattern");
-    start = compile(&m, root, new_state(&m, S_MATCH, -1, -1));
-    if (m.status != DB_OK) goto done;
-    current = (int *)db_alloc(db, ds_vec_size(&m.states) * sizeof(int));
-    next = (int *)db_alloc(db, ds_vec_size(&m.states) * sizeof(int));
-    mark = (unsigned *)db_calloc(db, ds_vec_size(&m.states), sizeof(unsigned));
-    if (!current || !next || !mark) { m.status = db_alloc_error(db); goto done; }
-    step = 1;
+    m->node_limit = 3 * m->n + 2;
+    m->nodes = (node_t *)db_alloc(db, m->node_limit * sizeof(*m->nodes));
+    m->classes = (unsigned char (*)[32])db_alloc(db, (m->n / 2 + 1) * 32);
+    if (!m->nodes || !m->classes) { m->status = db_alloc_error(db); goto done; }
+    root = parse_alternation(m);
+    if (m->status == DB_OK && m->at != m->n) fail(m, "unbalanced ) in SIMILAR TO pattern");
+    x->start = compile(m, root, new_state(m, S_MATCH, -1, -1));
+    if (m->status != DB_OK) goto done;
+    states = ds_vec_size(&m->states);
+    x->current = (int *)db_alloc(db, states * sizeof(int));
+    x->next = (int *)db_alloc(db, states * sizeof(int));
+    x->mark = (unsigned *)db_calloc(db, states, sizeof(unsigned));
+    if (!x->current || !x->next || !x->mark) m->status = db_alloc_error(db);
+done:
+    if (m->status != DB_OK) similar_close(x);
+    return m->status;
+}
+
+static int any_match(similar_t *x, const int *list, size_t count)
+{
+    size_t j;
+    for (j = 0; j < count; j++) if (STATE(&x->m, list[j])->kind == S_MATCH) return 1;
+    return 0;
+}
+
+/* Whether the text matches; prefixes, when given, receives for each length
+ * 0 .. size whether the text's prefix of that length matches. */
+static int similar_run(similar_t *x, const unsigned char *text, size_t size, unsigned char *prefixes)
+{
+    int *current, *next, *swap, c;
+    size_t i, j, count, next_count;
+    const state_t *s;
+    if (x->step > UINT_MAX - size - 2) {
+        memset(x->mark, 0, ds_vec_size(&x->m.states) * sizeof(*x->mark));
+        x->step = 0;
+    }
+    current = x->current;
+    next = x->next;
     count = 0;
-    add_state(&m, start, current, &count, mark, step);
-    for (i = 0; i < text->size && count; i++) {
-        c = (unsigned char)text->data[i];
-        step++;
+    add_state(&x->m, x->start, current, &count, x->mark, ++x->step);
+    if (prefixes) prefixes[0] = (unsigned char)any_match(x, current, count);
+    for (i = 0; i < size && count; i++) {
+        c = text[i];
+        x->step++;
         next_count = 0;
         for (j = 0; j < count; j++) {
-            s = STATE(&m, current[j]);
+            s = STATE(&x->m, current[j]);
             if ((s->kind == S_BYTE && s->byte == c) || s->kind == S_ANY ||
-                (s->kind == S_CLASS && (m.classes[s->cls][c / 8] >> (c % 8) & 1)))
-                add_state(&m, s->out1, next, &next_count, mark, step);
+                (s->kind == S_CLASS && (x->m.classes[s->cls][c / 8] >> (c % 8) & 1)))
+                add_state(&x->m, s->out1, next, &next_count, x->mark, x->step);
         }
         swap = current; current = next; next = swap;
         count = next_count;
+        if (prefixes) prefixes[i + 1] = (unsigned char)any_match(x, current, count);
     }
+    if (prefixes) for (j = i; j < size; j++) prefixes[j + 1] = 0;
+    return i == size && any_match(x, current, count);
+}
+
+db_status_t db_similar(db_t *db, const db_text_t *text, const db_text_t *pattern, int escape,
+                       size_t offset, int *match)
+{
+    similar_t x;
+    db_status_t status;
     *match = 0;
-    for (j = 0; j < count; j++) if (STATE(&m, current[j])->kind == S_MATCH) *match = 1;
-done:
-    db_free(db, m.nodes);
-    db_free(db, m.classes);
-    ds_vec_destroy(&m.states);
-    db_free(db, current);
-    db_free(db, next);
-    db_free(db, mark);
-    return m.status;
+    status = similar_open(db, pattern->data, pattern->size, escape, offset, &x);
+    if (status != DB_OK) return status;
+    *match = similar_run(&x, (const unsigned char *)text->data, text->size, NULL);
+    similar_close(&x);
+    return DB_OK;
+}
+
+/* SUBSTRING (text SIMILAR pattern ESCAPE e) (6.32, T581). Two separators,
+ * the escape character and a double quote, split the pattern into R1, R2
+ * and R3. When the text matches R1 R2 R3, the result is the part matching
+ * R2 after the shortest prefix matching R1 and before the shortest suffix
+ * matching R3; otherwise it is NULL. */
+db_status_t db_similar_substring(db_t *db, const db_text_t *text, const db_text_t *pattern, int escape,
+                                 size_t offset, db_value_t *out)
+{
+    similar_t part[3], whole;
+    size_t mark[2], marks, i, j, n, size;
+    const unsigned char *t;
+    unsigned char *prefix, *middle;
+    char *joined;
+    db_status_t status;
+    int opened;
+    db_value_clear(out);
+    marks = 0;
+    for (i = 0; i < pattern->size; i++) {
+        if ((unsigned char)pattern->data[i] != escape || i + 1 == pattern->size) continue;
+        if (pattern->data[i + 1] == '"') {
+            if (marks == 2) { marks = 3; break; }
+            mark[marks++] = i;
+        }
+        i++;
+    }
+    if (marks != 2)
+        return db_fail(db, DB_RANGE, offset, "SUBSTRING SIMILAR needs two escaped double quotes in its pattern");
+    /* (R1)(R2)(R3) checks the whole text first. */
+    size = pattern->size + 8;
+    joined = (char *)db_alloc(db, size);
+    prefix = (unsigned char *)db_alloc(db, 2 * (text->size + 1));
+    if (!joined || !prefix) {
+        db_free(db, joined);
+        db_free(db, prefix);
+        return db_alloc_error(db);
+    }
+    middle = prefix + text->size + 1;
+    n = 0;
+    joined[n++] = '(';
+    memcpy(joined + n, pattern->data, mark[0]); n += mark[0];
+    joined[n++] = ')'; joined[n++] = '(';
+    memcpy(joined + n, pattern->data + mark[0] + 2, mark[1] - mark[0] - 2); n += mark[1] - mark[0] - 2;
+    joined[n++] = ')'; joined[n++] = '(';
+    memcpy(joined + n, pattern->data + mark[1] + 2, pattern->size - mark[1] - 2);
+    n += pattern->size - mark[1] - 2;
+    joined[n++] = ')';
+    opened = 0;
+    status = similar_open(db, joined, n, escape, offset, &whole);
+    if (status == DB_OK) opened = 1;
+    if (status == DB_OK) status = similar_open(db, pattern->data, mark[0], escape, offset, &part[0]);
+    if (status == DB_OK) opened = 2;
+    if (status == DB_OK) status = similar_open(db, pattern->data + mark[0] + 2, mark[1] - mark[0] - 2,
+                                               escape, offset, &part[1]);
+    if (status == DB_OK) opened = 3;
+    if (status == DB_OK) status = similar_open(db, pattern->data + mark[1] + 2, pattern->size - mark[1] - 2,
+                                               escape, offset, &part[2]);
+    if (status == DB_OK) opened = 4;
+    t = (const unsigned char *)text->data;
+    if (status == DB_OK && similar_run(&whole, t, text->size, NULL)) {
+        /* (R2)(R3) is the whole pattern without (R1): reuse its text. */
+        similar_t rest;
+        status = similar_open(db, joined + mark[0] + 2, n - mark[0] - 2, escape, offset, &rest);
+        if (status == DB_OK) {
+            similar_run(&part[0], t, text->size, prefix);
+            for (i = 0; i <= text->size; i++)
+                if (prefix[i] && similar_run(&rest, t + i, text->size - i, NULL)) break;
+            similar_close(&rest);
+            if (i <= text->size) {
+                similar_run(&part[1], t + i, text->size - i, middle);
+                for (j = text->size + 1; j-- > i;)
+                    if (middle[j - i] && similar_run(&part[2], t + j, text->size - j, NULL)) break;
+                if (j + 1 > i) {
+                    out->type = DB_TEXT;
+                    out->u.basic.text.data = text->data + i;
+                    out->u.basic.text.size = j - i;
+                }
+            }
+        }
+    }
+    if (opened >= 1) similar_close(&whole);
+    for (i = 0; i + 2 <= (size_t)opened; i++) similar_close(&part[i]);
+    db_free(db, joined);
+    db_free(db, prefix);
+    return status;
 }
