@@ -540,7 +540,8 @@ void db_match_column(const db_match_t *m, size_t measure, db_column_t *out)
         }
         if ((int)out->type == DB_NULL || (int)out->type == DB_UNKNOWN) out->type = DB_TEXT;
     }
-    out->primary = out->not_null = out->has_default = out->clock_default = 0;
+    out->primary = out->not_null = out->has_default = out->clock_default = out->domain_default = 0;
+    out->domain = NULL;
     db_value_clear(&out->default_value);
     out->name = m->measure_names[measure];
 }

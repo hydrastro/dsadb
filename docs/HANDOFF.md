@@ -1,3 +1,51 @@
+# Continuing from 0.76.0
+
+Assertions live in src/assertion.c. `create_assertion` (sql.c) stores the
+text; `create_function` (db.c) evaluates it after creating the entry.
+`execute_write` wraps `execute_changes` (the former body) to check
+immediate assertions at trigger depth 0, and `end_implicit` and COMMIT
+check deferred ones; `db_set_constraints` (reference.c) handles their
+modes (`mode_serial`/`mode_deferred` on the entry, as for foreign keys).
+Relevance is textual (`reads`: the assertion's words, then views and
+functions it names, to depth 16).
+
+Not yet done: assertions checked incrementally (each check reruns the
+whole condition), dependency tracking more precise than names, and
+refusing nondeterministic conditions.
+
+# Continuing from 0.75.0
+
+The MATCH predicate is parsed by `match_predicate` in sql.c, after a row
+constructor or, at comparison precedence, after a value
+(`match_predicate_follows` needs `(`, UNIQUE, SIMPLE, PARTIAL or FULL
+next, so `match` can still be an alias). It builds an ANY subquery with
+`row_width` set (1 for a value) and `match_type`/`match_unique` on the
+derived source; `db_subquery` sends it to `row_match` in db.c, which uses
+the hash index that row membership builds. Predicate subqueries name
+their columns by position (`positional_names`).
+
+# Continuing from 0.74.0
+
+Domains: parsing is in sql.c (`domain_body`, `domain_check`,
+`db_domain_parse`, `db_domain_text`, `create_domain`, `alter_domain`,
+`domain_type` for column, CAST and parameter types, `inherit_default`);
+ALTER DOMAIN parses the stored definition, changes it and compiles as
+CREATE OR REPLACE of the domain (`domain_validate` asks execution to
+check stored values). Execution reuses `create_function` in db.c (replace,
+then `db_domain_refresh` and `db_domain_validate`). src/domain.c holds the
+borrowed-default logic; `db_undo_to` refreshes when it undoes a change of
+a domain entry, and loading refreshes after a snapshot or log segment.
+`db_table_destroy` and the column change code must not free a borrowed
+default (`domain_default`). plan.c compiles rules statements
+(`db_domain_rules`, `domain_checks` in `base_checks`); `db_check_row`
+checks domain columns first. Columns copy their domain name in
+`db_make_table`; transition tables and MATCH_RECOGNIZE outputs clear it.
+
+Not yet done: DROP DOMAIN CASCADE (the standard turns the domain's
+constraints into table constraints), renaming a domain (columns hold its
+name), domains over domains, NOT VALID, collations, domain-typed columns
+from CREATE TABLE AS, and generated or identity columns of a domain.
+
 # Continuing from 0.73.0
 
 MATCH_RECOGNIZE lives in src/match.c (pattern parser, compiler, matcher,

@@ -18,9 +18,13 @@ void db_undo_to(db_t *db, size_t count)
     db_table_t *t;
     db_row_slot_t slot;
     db_key_t key;
+    int domains;
+    domains = 0;
     while (ds_vec_size(&db->journal) > count) {
         ds_vec_pop(&db->journal, &entry);
         t = entry.table;
+        /* Columns borrow their domain's default from the domain's entry. */
+        if (t && db_is_domain(t)) domains = 1;
         if (entry.kind == ST_CREATE) {
             ds_rh_map_remove(&db->catalog, &t->name, NULL);
             t->detached = 1;
@@ -56,6 +60,7 @@ void db_undo_to(db_t *db, size_t count)
         }
         db_release_change(db, &entry, 0);
     }
+    if (domains) (void)db_domain_refresh(db);
 }
 
 db_status_t db_finish_transaction(db_t *db)
@@ -104,6 +109,7 @@ db_status_t db_control(db_stmt_t *stmt)
         /* Deferred constraints decide the commit; a violation rolls back. */
         db_status_t status;
         status = db_check_deferred(db, NULL);
+        if (status == DB_OK) status = db_check_assertions(db, 0, 1, NULL);
         if (status != DB_OK) {
             db_undo_to(db, 0);
             ds_vec_clear(&db->savepoints);

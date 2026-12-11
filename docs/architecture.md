@@ -71,6 +71,8 @@ least desirable retained row. All operator buffers use the database allocator.
 | `src/regex.c` | XQuery regular expressions: parser, Pike VM, backtracking for back-references, the SQL regex functions |
 | `src/unicode_data.c` | Generated Unicode general categories and simple case mappings |
 | `src/interval.c` | INTERVAL types: parsing, formatting, qualifiers, arithmetic and EXTRACT |
+| `src/assertion.c` | Assertions: which ones a change must check, evaluation, deferral |
+| `src/domain.c` | Domains: inherited defaults, refresh after changes and undo, validation, loading |
 | `src/transaction.c` | Journal ownership, rollback and savepoints |
 | `src/live.c` | Directory lock, DSA WAL lifecycle, commit, import, compaction and checkpoint |
 | `src/cli.c` | Script splitting and TSV display; no engine semantics |
@@ -103,6 +105,32 @@ calling statement finishes. Because definitions are compiled into the
 statements that use them, a statement records the views and functions it
 compiled, and replacing or dropping one detaches the old entry, which the
 statement notices before it runs again.
+
+## Domains
+
+A domain is a view-like catalog entry whose text is its definition and
+whose one column, `value`, has its type and default. A column of a
+domain names it (`db_column_t.domain`). A column without a DEFAULT of its
+own borrows the entry's default value (`domain_default`): ALTER DOMAIN
+replaces the entry and `db_domain_refresh` points every such column at
+the new entry, which needs no memory, so undo can do the same after a
+ROLLBACK. Write statements compile each domain column's constraints into
+a rules statement (`db_domain_rules`: the CHECK conditions over a
+one-cell row) checked before the table's CHECK constraints; CAST to a
+domain wraps the cast in OP_DOMAIN with its own rules statement, and
+domain parameters of functions are checked when arguments are assigned.
+Each rules statement has its own stack and text, so checks may run in the
+middle of evaluating another expression.
+
+## Assertions
+
+An assertion is a view-like catalog entry holding its condition and
+deferral. `execute_write` runs a data change of the outermost statement
+in a transaction of its own when none is open and, when it succeeds,
+checks the immediate assertions that read a table the statement's
+journal entries wrote (`db_check_assertions`); COMMIT and the end of an
+implicit transaction check the deferred ones over the whole journal.
+Each check compiles `SELECT (condition)` as an ordinary statement.
 
 ## Triggers
 

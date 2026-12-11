@@ -94,6 +94,7 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
         if (x->op == OP_SUBQUERY && x->value.u.query != y->value.u.query) return 0;
         /* Call sites have their own bodies: compare the functions. */
         if (x->op == OP_CALL && strcmp(x->value.u.call->name, y->value.u.call->name)) return 0;
+        if (x->op == OP_DOMAIN && strcmp(x->value.u.rules->domain_name, y->value.u.rules->domain_name)) return 0;
         if (x->op == OP_CLOCK && x->value.type != y->value.type) return 0;
         if ((x->op == OP_CAST || x->op == OP_TRY_CAST) && (x->value.type != y->value.type ||
             x->value.u.cast.precision != y->value.u.cast.precision ||
@@ -583,6 +584,10 @@ static db_status_t bind_table(db_stmt_t *s, char *name, db_info_kind_t info, db_
             return db_fail(s->db, DB_TYPE, 0, "a function is not a table");
         if (db_is_trigger(*found))
             return db_fail(s->db, DB_TYPE, 0, "a trigger is not a table");
+        if (db_is_domain(*found))
+            return db_fail(s->db, DB_TYPE, 0, "a domain is not a table");
+        if (db_is_assertion(*found))
+            return db_fail(s->db, DB_TYPE, 0, "an assertion is not a table");
         if ((*found)->view_text)
             return db_fail(s->db, DB_CONSTRAINT, 0, "views cannot be modified");
         if ((*found)->sequence)
@@ -2177,6 +2182,8 @@ static db_status_t check_allowed(db_stmt_t *s, const db_expr_t *expr, size_t dep
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot read ROW_ID");
     if (expr->op == OP_COLUMN && expr->qualifier)
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK columns must be unqualified");
+    if (expr->op == OP_DOMAIN)
+        return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot cast to a domain");
     for (arg = expr->left; arg; arg = arg->next) {
         status = check_allowed(s, arg, depth + 1);
         if (status != DB_OK) return status;
@@ -2638,12 +2645,81 @@ static db_status_t generated_program(db_stmt_t *s, db_expr_t *expr, size_t colum
     return DB_OK;
 }
 
+/* A domain's rules: its CHECK conditions compiled over the domain's one
+ * column, value, so db_domain_check can run them on any value. */
+db_status_t db_domain_rules(db_t *db, db_table_t *domain, db_stmt_t **out)
+{
+    db_stmt_t *s;
+    db_domain_def_t *def;
+    db_expr_t *exprs[DB_MAX_DOMAIN_CHECKS];
+    db_check_program_t entry;
+    size_t i;
+    db_status_t status;
+    *out = NULL;
+    status = db_statement_new(db, &s);
+    if (status != DB_OK) return status;
+    s->table = domain;
+    domain->plan_refs++;
+    s->left_width = 1;
+    s->alias = domain->name;
+    s->plan = "DOMAIN";
+    def = (db_domain_def_t *)db_arena_alloc(s, sizeof(*def));
+    status = def ? db_domain_parse(s, domain->view_text, def) : db_alloc_error(db);
+    for (i = 0; status == DB_OK && i < def->check_count; i++)
+        status = db_parse_expression(s, def->check_texts[i], &exprs[i]);
+    if (status == DB_OK) {
+        s->stack = (db_value_t *)db_calloc(db, s->nodes + 1, sizeof(db_value_t));
+        if (!s->stack) status = db_alloc_error(db);
+    }
+    memset(&entry, 0, sizeof(entry));
+    for (i = 0; status == DB_OK && i < def->check_count; i++) {
+        entry.name = def->check_names[i];
+        status = check_program(s, exprs[i], &entry.program);
+        if (status == DB_OK && ds_vec_push(&s->checks, &entry) != DS_OK) status = db_alloc_error(db);
+    }
+    if (status != DB_OK) { db_finalize(s); return status; }
+    s->domain_name = domain->name;
+    s->domain_not_null = def->not_null;
+    *out = s;
+    return DB_OK;
+}
+
+/* The target's domain columns: each domain's rules, and the statement
+ * depends on the domain. */
+static db_status_t domain_checks(db_stmt_t *s)
+{
+    db_domain_rules_t entry;
+    db_column_t *col;
+    db_table_t **found;
+    const char *key;
+    size_t i;
+    db_status_t status;
+    for (i = 0; i < ds_vec_size(&s->table->columns); i++) {
+        col = (db_column_t *)ds_vec_at(&s->table->columns, i);
+        if (!col->domain) continue;
+        key = col->domain;
+        found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+        if (!found || !db_is_domain(*found)) return db_fail(s->db, DB_CORRUPT, 0, "unknown domain of a column");
+        if (ds_vec_reserve(&s->domain_checks, ds_vec_size(&s->domain_checks) + 1) != DS_OK ||
+            ds_vec_reserve(&s->definitions, ds_vec_size(&s->definitions) + 1) != DS_OK) return db_alloc_error(s->db);
+        entry.column = i;
+        status = db_domain_rules(s->db, *found, &entry.rules);
+        if (status != DB_OK) return status;
+        ds_vec_push(&s->domain_checks, &entry);
+        ds_vec_push(&s->definitions, found);
+        (*found)->plan_refs++;
+    }
+    return DB_OK;
+}
+
 static db_status_t base_checks(db_stmt_t *s, db_expr_t **exprs)
 {
     db_check_program_t entry;
     db_generated_program_t g;
     size_t i, n;
     db_status_t status;
+    status = domain_checks(s);
+    if (status != DB_OK) return status;
     memset(&entry, 0, sizeof(entry));
     n = ds_vec_size(&s->table->checks);
     for (i = 0; i < n; i++) {
@@ -2763,7 +2839,9 @@ db_status_t db_compile(db_stmt_t *s)
     if (s->kind == ST_ADD_CONSTRAINT || s->kind == ST_DROP_CONSTRAINT || s->kind == ST_CREATE_INDEX ||
         s->kind == ST_DROP_INDEX) return compile_constraint(s);
     if (db_schema_edit(s->kind) || db_column_edit(s->kind)) {
-        s->plan = s->kind == ST_DROP ? (s->drop_view ? "DROP VIEW" : s->drop_sequence ? "DROP SEQUENCE" :
+        s->plan = s->kind == ST_DROP ? (s->drop_domain ? "DROP DOMAIN" : s->drop_assertion ? "DROP ASSERTION" :
+                                        s->drop_view ? "DROP VIEW" :
+                                        s->drop_sequence ? "DROP SEQUENCE" :
                                         "DROP TABLE") : "ALTER TABLE";
         return DB_OK;
     }
@@ -2777,7 +2855,9 @@ db_status_t db_compile(db_stmt_t *s)
         return DB_OK;
     }
     if (s->kind == ST_CREATE) {
-        s->plan = s->view_text ? (s->insert_source ? "CREATE VIEW" : "CREATE FUNCTION") :
+        s->plan = s->view_text ? (s->insert_source ? "CREATE VIEW" : !strncmp(s->view_text, "DOMAIN ", 7) ?
+                                  (s->or_replace ? "ALTER DOMAIN" : "CREATE DOMAIN") :
+                                  !strncmp(s->view_text, "ASSERTION ", 10) ? "CREATE ASSERTION" : "CREATE FUNCTION") :
                   s->insert_source ? "CREATE TABLE AS" : "CREATE TABLE";
         status = ds_vec_size(&s->check_defs) || ds_vec_size(&s->generated_defs) ? create_checks(s) : DB_OK;
         if (status == DB_OK) status = create_uniques(s);

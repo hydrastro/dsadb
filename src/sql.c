@@ -66,6 +66,7 @@ typedef struct parser {
     int base_columns;              /* Columns read here belong to a view's base table. */
     db_match_t *pattern;           /* Parsing MEASURES or DEFINE of this MATCH_RECOGNIZE. */
     int match_input;               /* The FROM item is the input of a MATCH_RECOGNIZE. */
+    int no_domain;                 /* A domain's own type: built-in types only. */
 } parser_t;
 
 /* A function's signature as parsed from CREATE FUNCTION or its stored text. */
@@ -561,6 +562,9 @@ static char *relation_name(parser_t *p, db_info_kind_t *info)
     else if (!strcmp(name, "routines")) *info = INFO_ROUTINES;
     else if (!strcmp(name, "parameters")) *info = INFO_PARAMETERS;
     else if (!strcmp(name, "triggers")) *info = INFO_TRIGGERS;
+    else if (!strcmp(name, "domains")) *info = INFO_DOMAINS;
+    else if (!strcmp(name, "domain_constraints")) *info = INFO_DOMAIN_CONSTRAINTS;
+    else if (!strcmp(name, "assertions")) *info = INFO_ASSERTIONS;
     else parse_fail(p, DB_NOT_FOUND, "unknown information_schema view");
     return name;
 }
@@ -734,6 +738,9 @@ static int temporal_literal(parser_t *p, db_value_t *out)
 }
 
 static void column_type(parser_t *p, db_column_t *column);
+static db_table_t *domain_type(parser_t *p, db_column_t *column);
+static int match_predicate_follows(const parser_t *p);
+static db_expr_t *match_predicate(parser_t *p, db_expr_t *row, size_t width, size_t offset);
 static int function_call(parser_t *p, db_expr_t *expr);
 static int pattern_call(parser_t *p, db_expr_t *expr);
 static void from_clause(parser_t *p);
@@ -1092,7 +1099,9 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
     }
     if (!strcmp(expr->name, "cast") || !strcmp(expr->name,"try_cast")) {
         db_column_t target;
+        db_table_t *domain;
         memset(&target,0,sizeof(target));
+        domain = NULL;
         expr->op = !strcmp(expr->name,"cast") ? OP_CAST : OP_TRY_CAST;
         expr->index = 1;
         advance(p);
@@ -1101,7 +1110,8 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         if (take_keyword(p,"text")) target.type = DB_TEXT;
         else if (take_keyword(p,"boolean") || take_keyword(p,"bool")) target.type = DB_BOOLEAN;
         else if (keyword(p, "varchar") || keyword(p, "character") || keyword(p, "char")) column_type(p, &target);
-        else if (!scalar_target_type(p,&target)) parse_fail(p,DB_SYNTAX,"expected CAST target type");
+        else if (!scalar_target_type(p,&target) && !(domain = domain_type(p, &target)) && p->status == DB_OK)
+            parse_fail(p,DB_SYNTAX,"expected CAST target type");
         expr->value.type = target.type;
         expr->value.u.cast.precision = target.precision;
         expr->value.u.cast.scale = target.scale;
@@ -1109,6 +1119,28 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         expr->value.u.cast.fixed_char = (unsigned char)target.fixed_char;
         expr->value.u.cast.char_limit = target.char_limit;
         expect(p,TK_RPAREN);
+        if (domain && p->status == DB_OK) {
+            /* The cast value must satisfy the domain's constraints. */
+            db_expr_t *cast;
+            db_stmt_t *rules;
+            if (expr->op == OP_TRY_CAST) { parse_fail(p, DB_TYPE, "TRY_CAST cannot target a domain"); return 1; }
+            cast = node(p, OP_CAST, expr->offset);
+            if (!cast) return 1;
+            *cast = *expr;
+            cast->next = NULL;
+            p->status = db_domain_rules(p->stmt->db, domain, &rules);
+            if (p->status != DB_OK) return 1;
+            if (ds_vec_push(&p->stmt->domain_rules, &rules) != DS_OK) {
+                db_finalize(rules);
+                p->status = db_alloc_error(p->stmt->db);
+                return 1;
+            }
+            expr->op = OP_DOMAIN;
+            expr->index = 1;
+            expr->left = cast;
+            db_value_clear(&expr->value);
+            expr->value.u.rules = rules;
+        }
         return 1;
     }
     if (!strcmp(expr->name, "substring") || !strcmp(expr->name, "position")) {
@@ -1427,6 +1459,7 @@ static db_expr_t *row_compare(parser_t *p, db_expr_t *first, size_t offset)
         tuple_operand(p, expr, &tail, 2);
         return p->status == DB_OK ? expr : NULL;
     }
+    if (match_predicate_follows(p)) return match_predicate(p, expr->left, width, offset);
     if (keyword(p, "in") || keyword(p, "not") || keyword(p, "between")) {
         db_expr_t *negation;
         int negative;
@@ -1489,6 +1522,42 @@ static db_expr_t *row_compare(parser_t *p, db_expr_t *first, size_t offset)
     }
     expr->value.u.basic.integer=cmp;
     tuple_operand(p, expr, &tail, width);
+    return expr;
+}
+
+/* row MATCH [UNIQUE] [SIMPLE | PARTIAL | FULL] (query) (SQL:2023 F741),
+ * after the row: a row-valued quantified comparison with the match rules. */
+static int match_predicate_follows(const parser_t *p)
+{
+    parser_t look;
+    if (!keyword(p, "match")) return 0;
+    look = *p;
+    advance(&look);
+    return look.token == TK_LPAREN || keyword(&look, "unique") || keyword(&look, "simple") ||
+           keyword(&look, "partial") || keyword(&look, "full");
+}
+
+static db_expr_t *match_predicate(parser_t *p, db_expr_t *row, size_t width, size_t offset)
+{
+    db_expr_t *expr;
+    parser_t look;
+    int unique, type;
+    expect_keyword(p, "match");
+    unique = take_keyword(p, "unique");
+    type = take_keyword(p, "partial") ? 2 : take_keyword(p, "full") ? 3 : 1;
+    if (type == 1) take_keyword(p, "simple");
+    look = *p;
+    if (look.token == TK_LPAREN) advance(&look);
+    if (p->status != DB_OK) return NULL;
+    if (p->token != TK_LPAREN || !(starts_query(&look) || keyword(&look, "values"))) {
+        parse_fail(p, DB_SYNTAX, "MATCH needs a table subquery"); return NULL;
+    }
+    *p = look;
+    p->pending_row_width = width;
+    expr = subquery(p, SOURCE_ANY, row, OP_EQ, offset);
+    if (!expr) return NULL;
+    expr->value.u.query->match_type = type;
+    expr->value.u.query->match_unique = unique;
     return expr;
 }
 
@@ -1987,6 +2056,10 @@ static db_expr_t *expression(parser_t *p, int minimum)
             negative = 1;
             *p = look;
         }
+        if (minimum <= 40 && !negative && match_predicate_follows(p)) {
+            left = match_predicate(p, left, 1, p->start);
+            continue;
+        }
         precedence = infix(p, &op);
         if (precedence < minimum) break;
         offset = p->start;
@@ -2312,9 +2385,11 @@ db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *ou
             strcpy(out->names[i], def->names[i]);
             out->types[i] = def->types[i];
             out->types[i].name = out->names[i];
+            out->types[i].domain = NULL;
         }
         out->returns = def->returns;
         out->returns.name = NULL;
+        out->returns.domain = NULL;
         out->body = q.sql + def->body_start;
         out->null_input = def->null_input;
         out->deterministic = def->deterministic;
@@ -2322,6 +2397,45 @@ db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *ou
     }
     db_finalize(stmt);
     return status;
+}
+
+/* DROP DOMAIN: a function whose parameters or result have the domain. */
+db_status_t db_domain_function(db_t *db, const char *domain, const char **function)
+{
+    parser_t q;
+    function_def_t *def;
+    db_stmt_t *stmt;
+    db_table_t *t;
+    size_t cursor, i;
+    const void *key;
+    void *entry;
+    db_status_t status;
+    int used;
+    *function = NULL;
+    cursor = 0;
+    while (!*function && ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        t = *(db_table_t **)entry;
+        if (!db_is_function(t)) continue;
+        status = db_statement_new(db, &stmt);
+        if (status != DB_OK) return status;
+        def = (function_def_t *)db_arena_alloc(stmt, sizeof(*def));
+        if (!def) { db_finalize(stmt); return db_alloc_error(db); }
+        memset(&q, 0, sizeof(q));
+        q.stmt = stmt;
+        q.sql = t->view_text + 9;
+        q.size = strlen(q.sql);
+        advance(&q);
+        function_signature(&q, def);
+        used = q.status == DB_OK && def->returns.domain && !strcmp(def->returns.domain, domain);
+        for (i = 0; q.status == DB_OK && i < def->count; i++)
+            if (def->types[i].domain && !strcmp(def->types[i].domain, domain)) used = 1;
+        status = q.status;
+        db_finalize(stmt);
+        if (status == DB_NOMEM) return status;
+        if (used) *function = t->name;
+    }
+    db_clear_error(db);
+    return DB_OK;
 }
 
 /* A call of an SQL-invoked function: its stored definition is read again
@@ -2363,7 +2477,8 @@ static int function_call(parser_t *p, db_expr_t *expr)
     advance(&q);
     function_signature(&q, def);
     if (q.status != DB_OK) {
-        p->status = db_fail(p->stmt->db, DB_CORRUPT, 0, "invalid stored function");
+        /* A parameter's domain needs memory to read; anything else is damage. */
+        p->status = q.status == DB_NOMEM ? q.status : db_fail(p->stmt->db, DB_CORRUPT, 0, "invalid stored function");
         return 1;
     }
     if (expr->index != def->count) { parse_fail(p, DB_SYNTAX, "wrong number of function arguments"); return 1; }
@@ -2380,6 +2495,27 @@ static int function_call(parser_t *p, db_expr_t *expr)
     call->types = (db_column_t *)db_arena_alloc(p->stmt, (def->count + 1) * sizeof(db_column_t));
     if (!call->name || !call->types) { p->status = db_alloc_error(p->stmt->db); return 1; }
     memcpy(call->types, def->types, def->count * sizeof(db_column_t));
+    for (end = 0; end < def->count; end++) {
+        /* An argument for a domain parameter must satisfy the domain. */
+        db_table_t **domain;
+        db_stmt_t *rules;
+        if (!def->types[end].domain) continue;
+        if (!call->domains) {
+            call->domains = (db_stmt_t **)db_arena_alloc(p->stmt, def->count * sizeof(db_stmt_t *));
+            if (!call->domains) { p->status = db_alloc_error(p->stmt->db); return 1; }
+        }
+        key = def->types[end].domain;
+        domain = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+        if (!domain || !db_is_domain(*domain)) { parse_fail(p, DB_NOT_FOUND, "unknown domain"); return 1; }
+        p->status = db_domain_rules(p->stmt->db, *domain, &rules);
+        if (p->status != DB_OK) return 1;
+        if (ds_vec_push(&p->stmt->domain_rules, &rules) != DS_OK) {
+            db_finalize(rules);
+            p->status = db_alloc_error(p->stmt->db);
+            return 1;
+        }
+        call->domains[end] = rules;
+    }
     call->count = def->count;
     call->null_input = def->null_input;
     call->returns = def->returns.type;
@@ -2857,6 +2993,7 @@ static void create_function(parser_t *p)
     memset(&column, 0, sizeof(column));
     column = def->returns;
     column.name = "result";
+    column.domain = NULL;
     add_column(p, &column);
     text = (char *)db_arena_alloc(p->stmt, end - begin + 10);
     if (!text) { p->status = db_alloc_error(p->stmt->db); return; }
@@ -3091,6 +3228,405 @@ static void create_view(parser_t *p)
     }
 }
 
+/* ---- domains (SQL:2023 F251) ------------------------------------------ */
+
+int db_is_domain(const db_table_t *t)
+{
+    return t->view_text && !strncmp(t->view_text, "DOMAIN ", 7);
+}
+
+static const char *const builtin_types[] = {
+    "integer", "int", "smallint", "bigint", "decimal", "numeric", "real", "float", "float4", "float8",
+    "double", "text", "varchar", "char", "character", "boolean", "bool", "date", "time", "timestamp",
+    "interval"
+};
+
+/* Source text from begin to end, without trailing blanks. */
+static char *span_text(parser_t *p, size_t begin, size_t end)
+{
+    char *text;
+    if (p->status != DB_OK) return NULL;
+    while (end > begin && space((unsigned char)p->sql[end - 1])) end--;
+    text = db_arena_copy(p->stmt, p->sql + begin, end - begin);
+    if (!text) p->status = db_alloc_error(p->stmt->db);
+    return text;
+}
+
+/* A type that names a domain: its data type, and the domain by name. The
+ * statement depends on the domain, so a change prepares it again. */
+static db_table_t *domain_type(parser_t *p, db_column_t *column)
+{
+    parser_t look;
+    db_table_t **found;
+    db_domain_def_t *def;
+    const char *key;
+    char *name;
+    if (p->status != DB_OK || p->token != TK_NAME || p->no_domain) return NULL;
+    look = *p;
+    name = identifier(&look);
+    if (look.status != DB_OK) return NULL;
+    key = name;
+    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+    if (!found || !db_is_domain(*found)) return NULL;
+    *p = look;
+    def = (db_domain_def_t *)db_arena_alloc(p->stmt, sizeof(*def));
+    if (!def) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    p->status = db_domain_parse(p->stmt, (*found)->view_text, def);
+    if (p->status != DB_OK) return NULL;
+    column->type = def->type.type;
+    column->char_limit = def->type.char_limit;
+    column->fixed_char = def->type.fixed_char;
+    column->smallint = def->type.smallint;
+    column->precision = def->type.precision;
+    column->scale = def->type.scale;
+    column->domain = name;
+    depend(p, *found);
+    return p->status == DB_OK ? *found : NULL;
+}
+
+/* A column of a domain without a DEFAULT of its own takes the domain's. */
+static void inherit_default(parser_t *p, db_column_t *column)
+{
+    db_domain_def_t *def;
+    db_table_t **found;
+    const char *key;
+    if (p->status != DB_OK || !column->domain || column->has_default) return;
+    key = column->domain;
+    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+    if (!found || !db_is_domain(*found)) { parse_fail(p, DB_NOT_FOUND, "unknown domain"); return; }
+    def = (db_domain_def_t *)db_arena_alloc(p->stmt, sizeof(*def));
+    if (!def) { p->status = db_alloc_error(p->stmt->db); return; }
+    p->status = db_domain_parse(p->stmt, (*found)->view_text, def);
+    if (p->status != DB_OK || !def->type.has_default) return;
+    column->has_default = column->domain_default = 1;
+    column->clock_default = def->type.clock_default;
+    column->default_value = def->type.default_value;
+}
+
+/* A name for an unnamed CHECK of a domain: d_check, then d_check1, ... */
+static char *domain_check_name(parser_t *p, const db_domain_def_t *def, const char *domain)
+{
+    char name[64];
+    size_t i, prefix;
+    unsigned n;
+    prefix = strlen(domain);
+    if (prefix > 54) {
+        prefix = 54;
+        while (prefix && ((unsigned char)domain[prefix] & 0xC0) == 0x80) prefix--;
+    }
+    memcpy(name, domain, prefix);
+    for (n = 0; ; n++) {
+        if (n) sprintf(name + prefix, "_check%u", n);
+        else strcpy(name + prefix, "_check");
+        for (i = 0; i < def->check_count; i++) if (!strcmp(def->check_names[i], name)) break;
+        if (i == def->check_count) break;
+    }
+    return db_arena_copy(p->stmt, name, strlen(name));
+}
+
+/* CHECK (condition) of a domain, named or not; stored text names all. */
+static void domain_check(parser_t *p, db_domain_def_t *def, char *name, const char *domain)
+{
+    size_t begin, end, i;
+    if (def->check_count == DB_MAX_DOMAIN_CHECKS) { parse_fail(p, DB_LIMIT, "too many domain constraints"); return; }
+    expect(p, TK_LPAREN);
+    begin = p->start;
+    expression(p, 0);
+    end = p->start;
+    expect(p, TK_RPAREN);
+    if (p->status != DB_OK) return;
+    if (!name && !domain) { parse_fail(p, DB_CORRUPT, "invalid stored domain"); return; }
+    if (!name) name = domain_check_name(p, def, domain);
+    if (p->status != DB_OK) return;
+    if (!name) { p->status = db_alloc_error(p->stmt->db); return; }
+    for (i = 0; i < def->check_count; i++)
+        if (!strcmp(def->check_names[i], name)) { parse_fail(p, DB_CONSTRAINT, "duplicate constraint name"); return; }
+    def->check_names[def->check_count] = name;
+    def->check_texts[def->check_count] = span_text(p, begin, end);
+    if (p->status == DB_OK) def->check_count++;
+}
+
+/* [AS] type {DEFAULT literal | [CONSTRAINT name] {NOT NULL | NULL | CHECK (condition)}} */
+static void domain_body(parser_t *p, db_domain_def_t *def, const char *domain)
+{
+    size_t begin;
+    char *name;
+    int nullable;
+    memset(def, 0, sizeof(*def));
+    nullable = 0;
+    take_keyword(p, "as");
+    begin = p->start;
+    p->no_domain++;
+    column_type(p, &def->type);
+    p->no_domain--;
+    def->type_text = span_text(p, begin, p->start);
+    while (p->status == DB_OK && p->token != TK_END && p->token != TK_SEMI) {
+        name = NULL;
+        if (take_keyword(p, "constraint")) {
+            name = identifier(p);
+            if (p->status != DB_OK) return;
+            if (!keyword(p, "check") && !keyword(p, "not") && !keyword(p, "null")) {
+                parse_fail(p, DB_SYNTAX, "expected CHECK, NOT NULL or NULL"); return;
+            }
+        }
+        if (!name && take_keyword(p, "default")) {
+            begin = p->start;
+            column_default(p, &def->type);
+            def->default_text = span_text(p, begin, p->start);
+        } else if (take_keyword(p, "not")) {
+            expect_keyword(p, "null");
+            if (nullable) parse_fail(p, DB_SYNTAX, "conflicting NULL and NOT NULL");
+            def->not_null = 1;
+        } else if (take_keyword(p, "null")) {
+            if (def->not_null) parse_fail(p, DB_SYNTAX, "conflicting NULL and NOT NULL");
+            nullable = 1;
+        } else if (take_keyword(p, "check")) domain_check(p, def, name, domain);
+        else if (keyword(p, "collate")) parse_fail(p, DB_SYNTAX, "COLLATE is not supported");
+        else parse_fail(p, DB_SYNTAX, "expected DEFAULT, NOT NULL, NULL or CHECK");
+    }
+}
+
+db_status_t db_domain_parse(db_stmt_t *stmt, const char *text, db_domain_def_t *def)
+{
+    parser_t q;
+    memset(&q, 0, sizeof(q));
+    q.stmt = stmt;
+    q.sql = text + 7;
+    q.size = strlen(q.sql);
+    advance(&q);
+    domain_body(&q, def, NULL);
+    if (q.status == DB_OK && q.token != TK_END) parse_fail(&q, DB_CORRUPT, "invalid stored domain");
+    return q.status;
+}
+
+/* DOMAIN type [DEFAULT literal] [NOT NULL] { CONSTRAINT "name" CHECK (condition) } */
+char *db_domain_text(db_stmt_t *stmt, const db_domain_def_t *def)
+{
+    size_t i, size;
+    const char *c;
+    char *text, *at;
+    size = 8 + strlen(def->type_text);
+    if (def->default_text) size += 9 + strlen(def->default_text);
+    if (def->not_null) size += 9;
+    for (i = 0; i < def->check_count; i++)
+        size += 23 + 2 * strlen(def->check_names[i]) + strlen(def->check_texts[i]);
+    text = (char *)db_arena_alloc(stmt, size);
+    if (!text) return NULL;
+    strcpy(text, "DOMAIN ");
+    strcat(text, def->type_text);
+    if (def->default_text) { strcat(text, " DEFAULT "); strcat(text, def->default_text); }
+    if (def->not_null) strcat(text, " NOT NULL");
+    for (i = 0; i < def->check_count; i++) {
+        strcat(text, " CONSTRAINT \"");
+        at = text + strlen(text);
+        for (c = def->check_names[i]; *c; c++) {
+            *at++ = *c;
+            if (*c == '"') *at++ = '"';
+        }
+        strcpy(at, "\" CHECK (");
+        strcat(at, def->check_texts[i]);
+        strcat(at, ")");
+    }
+    return text;
+}
+
+/* The definition must work: the default fits the type and the CHECK
+ * conditions compile over a value of it. The entry has one column, value. */
+static void domain_finish(parser_t *p, db_domain_def_t *def)
+{
+    db_column_t column;
+    db_table_t *probe;
+    db_stmt_t *rules;
+    char *text;
+    if (p->status != DB_OK) return;
+    text = db_domain_text(p->stmt, def);
+    if (!text) { p->status = db_alloc_error(p->stmt->db); return; }
+    if (strlen(text) > 1048576) { parse_fail(p, DB_LIMIT, "domain definition too long"); return; }
+    memset(&column, 0, sizeof(column));
+    column.name = "value";
+    column.has_default = def->type.has_default;
+    column.clock_default = def->type.clock_default;
+    column.default_value = def->type.default_value;
+    column.type = def->type.type;
+    column.char_limit = def->type.char_limit;
+    column.fixed_char = def->type.fixed_char;
+    column.smallint = def->type.smallint;
+    column.precision = def->type.precision;
+    column.scale = def->type.scale;
+    p->status = db_make_table(p->stmt->db, p->stmt->table_name, &column, 1, &probe);
+    if (p->status != DB_OK) return;
+    probe->view_text = db_copy(p->stmt->db, text, strlen(text));
+    if (!probe->view_text) p->status = db_alloc_error(p->stmt->db);
+    else p->status = db_domain_rules(p->stmt->db, probe, &rules);
+    if (p->status == DB_OK) db_finalize(rules);
+    db_table_destroy(p->stmt->db, probe);
+    if (p->status != DB_OK) return;
+    add_column(p, &column);
+    p->stmt->view_text = text;
+}
+
+static int builtin_type_name(const char *name)
+{
+    size_t i;
+    for (i = 0; i < sizeof(builtin_types) / sizeof(builtin_types[0]); i++)
+        if (!strcmp(name, builtin_types[i])) return 1;
+    return 0;
+}
+
+/* CREATE ASSERTION name CHECK (condition) [[NOT] DEFERRABLE] [INITIALLY
+ * {DEFERRED | IMMEDIATE}]. Executing it evaluates the condition, which
+ * must be a BOOLEAN that is not false. */
+static void create_assertion(parser_t *p)
+{
+    static const char *const modes[] = {
+        "NOT DEFERRABLE CHECK (", "DEFERRABLE INITIALLY IMMEDIATE CHECK (", "DEFERRABLE INITIALLY DEFERRED CHECK ("
+    };
+    db_column_t column;
+    char *text;
+    size_t begin, end, depth;
+    int deferrable, initially, type;
+    p->stmt->kind = ST_CREATE;
+    p->stmt->no_data = 1;
+    p->stmt->table_name = relation_name(p, NULL);
+    expect_keyword(p, "check");
+    expect(p, TK_LPAREN);
+    begin = p->start;
+    for (depth = 0; p->status == DB_OK && p->token != TK_END; advance(p)) {
+        if (p->token == TK_PARAMETER) { parse_fail(p, DB_TYPE, "an assertion cannot contain parameters"); return; }
+        if (p->token == TK_LPAREN) depth++;
+        else if (p->token == TK_RPAREN && !depth) break;
+        else if (p->token == TK_RPAREN) depth--;
+    }
+    end = p->start;
+    expect(p, TK_RPAREN);
+    deferrable = initially = -1;
+    while (p->status == DB_OK) {
+        if (take_keyword(p, "not")) { expect_keyword(p, "deferrable"); deferrable = 0; }
+        else if (take_keyword(p, "deferrable")) deferrable = 1;
+        else if (take_keyword(p, "initially")) {
+            initially = take_keyword(p, "deferred");
+            if (!initially) expect_keyword(p, "immediate");
+        } else break;
+    }
+    if (p->status != DB_OK) return;
+    if (initially == 1 && !deferrable) { parse_fail(p, DB_SYNTAX, "INITIALLY DEFERRED needs DEFERRABLE"); return; }
+    type = initially == 1 ? 2 : deferrable == 1 ? 1 : 0;
+    while (end > begin && space((unsigned char)p->sql[end - 1])) end--;
+    text = (char *)db_arena_alloc(p->stmt, 10 + strlen(modes[type]) + end - begin + 2);
+    if (!text) { p->status = db_alloc_error(p->stmt->db); return; }
+    strcpy(text, "ASSERTION ");
+    strcat(text, modes[type]);
+    memcpy(text + strlen(text), p->sql + begin, end - begin);
+    strcat(text, ")");
+    memset(&column, 0, sizeof(column));
+    column.name = "holds";
+    column.type = DB_BOOLEAN;
+    add_column(p, &column);
+    p->stmt->view_text = text;
+}
+
+/* CREATE DOMAIN name [AS] type ...: a catalog entry like a view's. */
+static void create_domain(parser_t *p)
+{
+    db_domain_def_t *def;
+    p->stmt->kind = ST_CREATE;
+    p->stmt->no_data = 1;
+    p->stmt->table_name = relation_name(p, NULL);
+    if (p->status != DB_OK) return;
+    if (builtin_type_name(p->stmt->table_name)) {
+        parse_fail(p, DB_CONSTRAINT, "a built-in type has this name"); return;
+    }
+    def = (db_domain_def_t *)db_arena_alloc(p->stmt, sizeof(*def));
+    if (!def) { p->status = db_alloc_error(p->stmt->db); return; }
+    domain_body(p, def, p->stmt->table_name);
+    domain_finish(p, def);
+}
+
+/* ALTER DOMAIN name {SET DEFAULT x | DROP DEFAULT | SET NOT NULL | DROP NOT NULL
+ * | ADD [CONSTRAINT n] CHECK (c) | DROP CONSTRAINT [IF EXISTS] n [RESTRICT|CASCADE]
+ * | RENAME CONSTRAINT n TO m}: the domain is replaced by its new definition. */
+static void alter_domain(parser_t *p)
+{
+    db_domain_def_t *def;
+    db_table_t **found;
+    const char *key;
+    char *name, *other;
+    size_t i, begin;
+    p->stmt->kind = ST_CREATE;
+    p->stmt->no_data = 1;
+    p->stmt->or_replace = 1;
+    p->stmt->table_name = relation_name(p, NULL);
+    if (p->status != DB_OK) return;
+    key = p->stmt->table_name;
+    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+    if (!found || !db_is_domain(*found)) { parse_fail(p, DB_NOT_FOUND, "unknown domain"); return; }
+    depend(p, *found);
+    def = (db_domain_def_t *)db_arena_alloc(p->stmt, sizeof(*def));
+    if (!def) { p->status = db_alloc_error(p->stmt->db); return; }
+    if (p->status == DB_OK) p->status = db_domain_parse(p->stmt, (*found)->view_text, def);
+    if (p->status != DB_OK) return;
+    if (take_keyword(p, "set")) {
+        if (take_keyword(p, "default")) {
+            def->type.has_default = def->type.clock_default = 0;
+            db_value_clear(&def->type.default_value);
+            begin = p->start;
+            column_default(p, &def->type);
+            def->default_text = span_text(p, begin, p->start);
+        } else {
+            expect_keyword(p, "not");
+            expect_keyword(p, "null");
+            p->stmt->domain_validate = !def->not_null;
+            def->not_null = 1;
+        }
+    } else if (take_keyword(p, "drop")) {
+        if (take_keyword(p, "default")) {
+            def->type.has_default = def->type.clock_default = 0;
+            db_value_clear(&def->type.default_value);
+            def->default_text = NULL;
+        } else if (take_keyword(p, "not")) {
+            expect_keyword(p, "null");
+            def->not_null = 0;
+        } else {
+            expect_keyword(p, "constraint");
+            if (take_keyword(p, "if")) {
+                expect_keyword(p, "exists");
+                p->stmt->if_exists = 1;
+            }
+            name = identifier(p);
+            if (!take_keyword(p, "restrict")) take_keyword(p, "cascade");
+            if (p->status != DB_OK) return;
+            for (i = 0; i < def->check_count; i++) if (!strcmp(def->check_names[i], name)) break;
+            if (i == def->check_count && !p->stmt->if_exists) {
+                parse_fail(p, DB_NOT_FOUND, "unknown domain constraint"); return;
+            }
+            for (; i + 1 < def->check_count; i++) {
+                def->check_names[i] = def->check_names[i + 1];
+                def->check_texts[i] = def->check_texts[i + 1];
+            }
+            if (i < def->check_count) def->check_count--;
+        }
+    } else if (take_keyword(p, "add")) {
+        name = NULL;
+        if (take_keyword(p, "constraint")) name = identifier(p);
+        expect_keyword(p, "check");
+        if (p->status == DB_OK) domain_check(p, def, name, p->stmt->table_name);
+        if (p->status == DB_OK && keyword(p, "not")) parse_fail(p, DB_SYNTAX, "NOT VALID is not supported");
+        p->stmt->domain_validate = 1;
+    } else if (take_keyword(p, "rename")) {
+        if (keyword(p, "to")) { parse_fail(p, DB_SYNTAX, "a domain cannot be renamed"); return; }
+        expect_keyword(p, "constraint");
+        name = identifier(p);
+        expect_keyword(p, "to");
+        other = identifier(p);
+        if (p->status != DB_OK) return;
+        /* A name already taken fails when the new definition is read back. */
+        for (i = 0; i < def->check_count; i++) if (!strcmp(def->check_names[i], name)) break;
+        if (i == def->check_count) { parse_fail(p, DB_NOT_FOUND, "unknown domain constraint"); return; }
+        def->check_names[i] = other;
+    } else parse_fail(p, DB_SYNTAX, "expected SET, DROP, ADD or RENAME");
+    domain_finish(p, def);
+}
+
 static void column_type(parser_t *p, db_column_t *column)
 {
     if (scalar_target_type(p, column)) {
@@ -3118,7 +3654,7 @@ static void column_type(parser_t *p, db_column_t *column)
         }
     }
     else if (take_keyword(p, "boolean")) column->type = DB_BOOLEAN;
-    else parse_fail(p, DB_SYNTAX, "unknown column type");
+    else if (!domain_type(p, column) && p->status == DB_OK) parse_fail(p, DB_SYNTAX, "unknown column type");
 }
 
 /* ALTER TABLE t ADD [COLUMN] [IF NOT EXISTS] name type [DEFAULT x] [[NOT] NULL]
@@ -3317,6 +3853,7 @@ static void alter_columns(parser_t *p)
                 parse_fail(p, DB_SYNTAX, "ADD COLUMN supports DEFAULT and NOT NULL constraints");
             } else break;
         }
+        inherit_default(p, &column);
         if (column.clock_default) p->stmt->uses_clock = 1;
         add_column(p, &column);
         return;
@@ -3643,7 +4180,9 @@ static void create_table(parser_t *p)
             constraint = NULL;
             if (take_keyword(p, "constraint")) constraint = identifier(p);
             if (take_keyword(p, "default")) column_default(p, &column);
-            else if (take_keyword(p, "generated")) identity_column(p, &column);
+            else if (keyword(p, "generated") && column.domain) {
+                parse_fail(p, DB_TYPE, "a generated or identity column cannot have a domain type");
+            } else if (take_keyword(p, "generated")) identity_column(p, &column);
             else if (take_keyword(p, "check")) check_constraint(p, constraint, column.name);
             else if (take_keyword(p, "unique")) unique_constraint(p, constraint, column.name);
             else if (take_keyword(p, "references")) foreign_key(p, constraint, column.name);
@@ -3662,6 +4201,7 @@ static void create_table(parser_t *p)
             }
         }
         if (p->status != DB_OK) break;
+        inherit_default(p, &column);
         add_column(p, &column);
         if (p->status != DB_OK) return;
         if (p->token != TK_COMMA) break;
@@ -3918,7 +4458,8 @@ static int view_shape(parser_t *p, const char *name, const char *text, const ds_
         key = relation_name(&q, &info);
         found = q.status == DB_OK && !info && key ? (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key) : NULL;
         from = found ? *found : NULL;
-        ok = from && !from->sequence && !db_is_function(from) && !db_is_trigger(from) &&
+        ok = from && !from->sequence && !db_is_function(from) && !db_is_trigger(from) && !db_is_domain(from) &&
+             !db_is_assertion(from) &&
              !db_transition_table(p->stmt->db, key);
         if (ok) alias = table_alias(&q);
         if (ok && !alias) alias = key;
@@ -3998,7 +4539,7 @@ static void through_view(parser_t *p)
     key = p->stmt->table_name;
     found = key ? (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key) : NULL;
     if (!found || !(*found)->view_text || db_is_function(*found) || db_is_trigger(*found) ||
-        db_transition_table(p->stmt->db, key)) return;
+        db_is_domain(*found) || db_is_assertion(*found) || db_transition_table(p->stmt->db, key)) return;
     view = *found;
     p->stmt->view_table = view;
     p->stmt->view_name = p->stmt->table_name;
@@ -4200,12 +4741,28 @@ static db_expr_t *outer_operands(parser_t *p, db_derived_t *d, db_expr_t *arg)
     return head;
 }
 
+/* A predicate's subquery is read by position: its columns are named 1, 2,
+ * ..., so equal names in its select list do not matter. */
+static char **positional_names(parser_t *p, size_t count)
+{
+    char **names, number[24];
+    size_t i;
+    names = (char **)db_arena_alloc(p->stmt, (count + 1) * sizeof(char *));
+    for (i = 0; names && i < count; i++) {
+        sprintf(number, "%lu", (unsigned long)i + 1);
+        names[i] = db_arena_copy(p->stmt, number, strlen(number));
+        if (!names[i]) names = NULL;
+    }
+    if (!names) p->status = db_alloc_error(p->stmt->db);
+    return names;
+}
+
 static db_expr_t *subquery(parser_t *p, db_source_kind_t kind, db_expr_t *arg,
                            db_op_t comparison, size_t offset)
 {
     db_derived_t *d;
     db_expr_t *expr;
-    char *label;
+    char *label, **names;
     size_t width;
     if (p->in_conflict) {
         parse_fail(p, DB_SYNTAX, "subqueries in ON CONFLICT actions are unsupported");
@@ -4225,7 +4782,8 @@ static db_expr_t *subquery(parser_t *p, db_source_kind_t kind, db_expr_t *arg,
         d->query->batch_capacity = 1;
         p->status = db_make_table(p->stmt->db, "EXISTS", NULL, 0, &d->table);
     } else if (kind == SOURCE_UNIQUE) {
-        p->status = db_derived_schema(d, "UNIQUE", NULL, 0);
+        names = positional_names(p, db_column_count(d->query));
+        if (names) p->status = db_derived_schema(d, "UNIQUE", names, db_column_count(d->query));
     } else {
         if (db_column_count(d->query) != (width ? width : 1)) {
             parse_fail(p, DB_TYPE, width ? "subquery and row widths differ" : "subquery must return one column");
@@ -4233,7 +4791,8 @@ static db_expr_t *subquery(parser_t *p, db_source_kind_t kind, db_expr_t *arg,
         }
         label = kind == SOURCE_SCALAR ? "SCALAR" : kind == SOURCE_ALL ? "ALL" : "ANY";
         if (kind == SOURCE_SCALAR) d->query->batch_capacity = 1;
-        p->status = db_derived_schema(d, label, NULL, 0);
+        names = positional_names(p, width ? width : 1);
+        if (names) p->status = db_derived_schema(d, label, names, width ? width : 1);
     }
     if (p->status != DB_OK) return NULL;
     expr = node(p, OP_SUBQUERY, offset);
@@ -4584,8 +5143,11 @@ static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **sou
         parse_fail(p, DB_CONSTRAINT, "a view definition cannot refer to the view it replaces");
         return name;
     }
-    if (found && (db_is_function(*found) || db_is_trigger(*found))) {
-        parse_fail(p, DB_TYPE, db_is_trigger(*found) ? "a trigger is not a table" : "a function is not a table");
+    if (found && (db_is_function(*found) || db_is_trigger(*found) || db_is_domain(*found) ||
+                  db_is_assertion(*found))) {
+        parse_fail(p, DB_TYPE, db_is_trigger(*found) ? "a trigger is not a table" :
+                   db_is_domain(*found) ? "a domain is not a table" :
+                   db_is_assertion(*found) ? "an assertion is not a table" : "a function is not a table");
         return name;
     }
     if (found && (*found)->view_text) *source = view_source(p, *found, name);
@@ -6670,7 +7232,11 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
         } else {
             stmt->drop_function = take_keyword(&p, "function");
             if (!stmt->drop_function) stmt->drop_trigger = take_keyword(&p, "trigger");
-            stmt->drop_view = stmt->drop_function || stmt->drop_trigger || take_keyword(&p, "view");
+            if (!stmt->drop_function && !stmt->drop_trigger) stmt->drop_domain = take_keyword(&p, "domain");
+            if (!stmt->drop_function && !stmt->drop_trigger && !stmt->drop_domain)
+                stmt->drop_assertion = take_keyword(&p, "assertion");
+            stmt->drop_view = stmt->drop_function || stmt->drop_trigger || stmt->drop_domain ||
+                              stmt->drop_assertion || take_keyword(&p, "view");
             if (!stmt->drop_view) stmt->drop_sequence = take_keyword(&p, "sequence");
             if (!stmt->drop_view && !stmt->drop_sequence) expect_keyword(&p, "table");
             stmt->kind = ST_DROP;
@@ -6679,9 +7245,13 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
                 stmt->if_exists = 1;
             }
             stmt->table_name = relation_name(&p, NULL);
+            if (stmt->drop_domain && take_keyword(&p, "cascade"))
+                parse_fail(&p, DB_SYNTAX, "DROP DOMAIN ... CASCADE is not supported");
+            else if (stmt->drop_domain) take_keyword(&p, "restrict");
         }
     } else if (!stmt->explain_only && take_keyword(&p, "alter")) {
-        if (take_keyword(&p, "sequence")) {
+        if (take_keyword(&p, "domain")) alter_domain(&p);
+        else if (take_keyword(&p, "sequence")) {
             stmt->kind = ST_ALTER_SEQUENCE;
             stmt->table_name = relation_name(&p, NULL);
             stmt->sequence_def = new_sequence_def(&p);
@@ -6714,6 +7284,8 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
                 if (p.status == DB_OK) create_view(&p);
             }
         } else if (take_keyword(&p, "view")) create_view(&p);
+        else if (take_keyword(&p, "domain")) create_domain(&p);
+        else if (take_keyword(&p, "assertion")) create_assertion(&p);
         else if (take_keyword(&p, "function")) create_function(&p);
         else if (take_keyword(&p, "trigger")) create_trigger(&p);
         else if (take_keyword(&p, "sequence")) create_sequence(&p);

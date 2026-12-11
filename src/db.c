@@ -123,7 +123,8 @@ void db_table_destroy(db_t *db, db_table_t *table)
     for (i = 0; i < ds_vec_size(&table->columns); i++) {
         column = (db_column_t *)ds_vec_at(&table->columns, i);
         db_free(db, column->name);
-        db_value_release(db, &column->default_value);
+        db_free(db, column->domain);
+        if (!column->domain_default) db_value_release(db, &column->default_value);
     }
     db_disk_drop(db, table);
     db_destroy_checks(db, &table->checks);
@@ -261,6 +262,8 @@ db_status_t db_statement_new(db_t *db, db_stmt_t **out)
     ds_vec_init(&stmt->foreign_key_defs, sizeof(db_foreign_key_def_t), &db->context);
     ds_vec_init(&stmt->generated, sizeof(db_generated_program_t), &db->context);
     ds_vec_init(&stmt->checks, sizeof(db_check_program_t), &db->context);
+    ds_vec_init(&stmt->domain_checks, sizeof(db_domain_rules_t), &db->context);
+    ds_vec_init(&stmt->domain_rules, sizeof(db_stmt_t *), &db->context);
     ds_vec_init(&stmt->returned, sizeof(db_value_t *), &db->context);
     ds_vec_init(&stmt->outer_refs, sizeof(db_outer_ref_t), &db->context);
     if (db->temp_directory) {
@@ -590,6 +593,32 @@ static void clear_text_chunks(db_stmt_t *stmt)
     }
 }
 
+/* A value of a domain: NOT NULL, then each CHECK; unknown passes. */
+db_status_t db_domain_check(db_stmt_t *rules, const db_value_t *value)
+{
+    db_check_program_t *check;
+    db_value_t result;
+    db_status_t status;
+    char message[200];
+    size_t i;
+    if (rules->domain_not_null && value->type == DB_NULL) {
+        sprintf(message, "domain %.63s does not allow null values", rules->domain_name);
+        return db_fail(rules->db, DB_CONSTRAINT, 0, message);
+    }
+    status = DB_OK;
+    for (i = 0; status == DB_OK && i < ds_vec_size(&rules->checks); i++) {
+        check = (db_check_program_t *)ds_vec_at(&rules->checks, i);
+        status = db_eval(rules, check->program, value, &result);
+        if (status == DB_OK && result.type != DB_NULL && !result.u.basic.integer) {
+            sprintf(message, "value for domain %.63s violates check constraint %.63s", rules->domain_name,
+                    check->name);
+            status = db_fail(rules->db, DB_CONSTRAINT, 0, message);
+        }
+    }
+    clear_text_chunks(rules);
+    return status;
+}
+
 static void restart_cursor(db_stmt_t *stmt)
 {
     size_t i;
@@ -708,6 +737,12 @@ void db_finalize(db_stmt_t *stmt)
         ds_vec_destroy(&stmt->definitions);
     }
     ds_vec_destroy(&stmt->checks);
+    for (i = 0; i < ds_vec_size(&stmt->domain_checks); i++)
+        db_finalize(((db_domain_rules_t *)ds_vec_at(&stmt->domain_checks, i))->rules);
+    ds_vec_destroy(&stmt->domain_checks);
+    for (i = 0; i < ds_vec_size(&stmt->domain_rules); i++)
+        db_finalize(*(db_stmt_t **)ds_vec_at(&stmt->domain_rules, i));
+    ds_vec_destroy(&stmt->domain_rules);
     ds_vec_destroy(&stmt->returned);
     for (i = 0; i < ds_vec_size(&stmt->outer_refs); i++)
         db_value_release(db, &((db_outer_ref_t *)ds_vec_at(&stmt->outer_refs, i))->value);
@@ -777,12 +812,16 @@ db_status_t db_make_table(db_t *db, const char *name, const db_column_t *columns
     for (i = 0; i < width; i++) {
         column = columns[i];
         db_value_clear(&column.default_value);
+        column.domain = NULL;
         column.name = db_copy(db, columns[i].name, strlen(columns[i].name));
         if (column.name == NULL) goto failed;
-        if (ds_vec_push(&table->columns, &column) != DS_OK) {
-            db_free(db, column.name); goto failed;
+        if (columns[i].domain) column.domain = db_copy(db, columns[i].domain, strlen(columns[i].domain));
+        if ((columns[i].domain && !column.domain) || ds_vec_push(&table->columns, &column) != DS_OK) {
+            db_free(db, column.name);
+            db_free(db, column.domain);
+            goto failed;
         }
-        if (column.has_default && !column.clock_default) {
+        if (column.has_default && !column.clock_default && !column.domain_default) {
             db_column_t *stored;
             stored = (db_column_t *)ds_vec_back(&table->columns);
             status = db_copy_cell(db, stored, &columns[i].default_value, &stored->default_value);
@@ -990,7 +1029,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             if (status != DB_OK) goto done;
         }
         /* CHECK sees the proposed row before conflict handling. */
-        if (ds_vec_size(&stmt->checks)) {
+        if (DB_HAS_CHECKS(stmt)) {
             status = db_check_row(stmt, row);
             if (status != DB_OK) goto done;
         }
@@ -1162,6 +1201,13 @@ static db_status_t journal_create(db_stmt_t *s, db_change_t *change, int journal
         if (status != DB_OK) {
             ds_rh_map_remove(&s->db->catalog, &t->name, NULL);
             db_table_destroy(s->db, t);
+        }
+    }
+    for (i = 0; status == DB_OK && !s->insert_source && i < width; i++) {
+        status = db_domain_inherit(s->db, (db_column_t *)ds_vec_at(&change->table->columns, i));
+        if (status != DB_OK) {
+            ds_rh_map_remove(&s->db->catalog, &change->table->name, NULL);
+            db_table_destroy(s->db, change->table);
         }
     }
     if (status != DB_OK) {
@@ -2061,6 +2107,41 @@ static db_status_t row_membership(db_derived_t *d, const db_value_t *argument, d
     return DB_OK;
 }
 
+/* The match predicate (8.13): never unknown. SIMPLE is true when the row
+ * has a NULL, PARTIAL and FULL when it is all NULL, and FULL is false when
+ * it has some; otherwise a row of the query must equal the row (PARTIAL:
+ * in its non-NULL values), exactly one with UNIQUE. */
+static db_status_t row_match(db_derived_t *d, const db_value_t *argument, db_value_t *out)
+{
+    db_index_t *ix;
+    db_value_t *row;
+    size_t columns[DB_MAX_COLUMNS], count, i, j, w, nulls, matches;
+    w = d->row_width;
+    count = ds_vec_size(&d->table->rows);
+    out->type = DB_BOOLEAN;
+    out->u.basic.integer = 1;
+    for (j = nulls = 0; j < w; j++) {
+        columns[j] = j;
+        if (argument[j].type == DB_NULL) nulls++;
+    }
+    if (nulls && (d->match_type == 1 || nulls == w)) return DB_OK;
+    out->u.basic.integer = 0;
+    if (nulls && d->match_type == 3) return DB_OK;
+    ix = *(db_index_t **)ds_vec_at(&d->table->indexes, 0);
+    if (!nulls && !d->match_unique && db_index_key_usable(d->table, columns, w, argument)) {
+        out->u.basic.integer = db_index_find(ix, d->table, argument, NULL, 0) != 0;
+        return DB_OK;
+    }
+    for (i = matches = 0; i < count && matches < 2; i++) {
+        row = db_slot(d->table, i)->row;
+        for (j = 0; j < w; j++)
+            if (argument[j].type != DB_NULL && db_compare_values(&row[j], &argument[j])) break;
+        if (j == w) matches++;
+    }
+    out->u.basic.integer = d->match_unique ? matches == 1 : matches != 0;
+    return DB_OK;
+}
+
 db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argument,
                         size_t offset, db_value_t *out)
 {
@@ -2075,6 +2156,7 @@ db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argumen
     status = prepare_subquery(s, d, offset);
     if (status != DB_OK) return status;
     count = ds_vec_size(&d->table->rows);
+    if (d->match_type) return row_match(d, argument, out);
     if (d->row_width) return row_membership(d, argument, out);
     if (d->kind == SOURCE_SCALAR) {
         if (count) *out = *db_slot(d->table, 0)->row;
@@ -2137,6 +2219,14 @@ db_status_t db_call_function(db_stmt_t *s, const db_instruction_t *ins, const db
             db_function_error(s->db, call->name, ins->offset);
             return status;
         }
+        if (call->domains && call->domains[i]) {
+            status = db_domain_check(call->domains[i], &value);
+            if (status != DB_OK) {
+                db_value_release(s->db, &value);
+                s->db->error.offset = ins->offset;
+                return status;
+            }
+        }
         /* Parameters are typed as declared, so a new value needs no recheck. */
         parameter = (db_parameter_t *)ds_vec_at(&q->parameters, i);
         db_value_release(s->db, &parameter->value);
@@ -2169,12 +2259,16 @@ static db_status_t create_function(db_stmt_t *s)
     db_table_t **found;
     db_status_t status;
     size_t mark;
+    int domain;
     db = s->db;
     mark = ds_vec_size(&db->journal);
+    domain = !strncmp(s->view_text, "DOMAIN ", 7);
     found = (db_table_t **)ds_rh_map_get(&db->catalog, &s->table_name);
-    if (found && (!s->or_replace || !db_is_function(*found)))
+    if (found && (!s->or_replace || (domain ? !db_is_domain(*found) : !db_is_function(*found))))
         return db_fail(db, DB_CONSTRAINT, 0, db_is_function(*found) ? "function already exists" :
                        db_is_trigger(*found) ? "trigger already exists" :
+                       db_is_domain(*found) ? "domain already exists" :
+                       db_is_assertion(*found) ? "assertion already exists" :
                        s->or_replace ? "not a function; cannot replace it" : "table already exists");
     if (!strncmp(s->view_text, "TRIGGER ", 8)) {
         /* A trigger's table is a base table, or a view for INSTEAD OF; its
@@ -2184,7 +2278,7 @@ static db_status_t create_function(db_stmt_t *s)
         subject = ((db_column_t *)ds_vec_at(&s->columns, 0))->name;
         t = (db_table_t **)ds_rh_map_get(&db->catalog, &subject);
         if (!t) return db_fail(db, DB_NOT_FOUND, 0, "unknown table");
-        if ((*t)->sequence || db_is_function(*t) || db_is_trigger(*t))
+        if ((*t)->sequence || db_is_function(*t) || db_is_trigger(*t) || db_is_domain(*t) || db_is_assertion(*t))
             return db_fail(db, DB_TYPE, 0, "a trigger's table must be a base table");
         status = db_trigger_validate(db, s->view_text, *t);
         if (status != DB_OK) return status;
@@ -2205,6 +2299,16 @@ static db_status_t create_function(db_stmt_t *s)
     record->table->view_text = db_copy(db, s->view_text, strlen(s->view_text));
     if (!record->table->view_text) status = db_alloc_error(db);
     else if (db_is_trigger(record->table)) db->has_triggers = 1;
+    else if (db_is_assertion(record->table)) {
+        /* The database must satisfy a new assertion. */
+        db->has_assertions = 1;
+        status = db_assertion_holds(db, record->table);
+    } else if (domain) {
+        /* Columns of the domain take its new default; stored values must
+         * satisfy constraints it gains. */
+        status = db_domain_refresh(db);
+        if (status == DB_OK && s->domain_validate) status = db_domain_validate(db, record->table);
+    }
 done:
     if (status == DB_OK && !db->transaction) status = db_finish_transaction(db);
     if (status != DB_OK) db_undo_to(db, mark);
@@ -2351,6 +2455,32 @@ static db_status_t alter_table_columns(db_stmt_t *stmt, db_change_t *record)
     db_value_clear(&fill);
     if (definition && definition->clock_default && stmt->kind == ST_ADD_COLUMN)
         fill = db_temporal_part(definition->type, stmt->clock_value);
+    else if (definition && definition->has_default && stmt->kind == ST_ADD_COLUMN)
+        fill = definition->default_value;
+    if (definition && definition->domain && stmt->kind == ST_ADD_COLUMN) {
+        /* Existing rows take the fill value, which must satisfy the domain. */
+        db_table_t **domain;
+        db_stmt_t *rules;
+        db_value_t cell;
+        db_status_t status;
+        const char *key;
+        key = definition->domain;
+        domain = (db_table_t **)ds_rh_map_get(&stmt->db->catalog, &key);
+        found = (db_table_t **)ds_rh_map_get(&stmt->db->catalog, &stmt->table_name);
+        if (!domain) return db_fail(stmt->db, DB_NOT_FOUND, 0, "unknown domain");
+        if (found && !(*found)->view_text && ds_vec_size(&(*found)->rows) != (*found)->holes) {
+            status = db_copy_cell(stmt->db, definition, &fill, &cell);
+            if (status != DB_OK) return status;
+            status = db_domain_rules(stmt->db, *domain, &rules);
+            if (status == DB_OK) {
+                status = db_domain_check(rules, &cell);
+                db_finalize(rules);
+            }
+            db_value_release(stmt->db, &cell);
+            if (status != DB_OK) return status;
+        }
+    }
+    if (!definition || !definition->clock_default || stmt->kind != ST_ADD_COLUMN) db_value_clear(&fill);
     return db_alter_columns(stmt->db, record, stmt->table_name, stmt->old_column, definition,
                             stmt->alter_action, fill.type != DB_NULL ? &fill : NULL);
 }
@@ -2448,7 +2578,7 @@ static db_status_t merge_row(db_stmt_t *s, const db_merge_clause_t *c, const db_
         status = db_generate(s, row);
         if (status != DB_OK) { db_row_destroy(s->db, row, width); return status; }
     }
-    if (ds_vec_size(&s->checks)) {
+    if (DB_HAS_CHECKS(s)) {
         status = db_check_row(s, row);
         if (status != DB_OK) { db_row_destroy(s->db, row, width); return status; }
     }
@@ -2693,15 +2823,45 @@ static db_status_t write_changes(db_stmt_t *stmt)
     }
     if (db_schema_edit(stmt->kind) || stmt->kind == ST_TRUNCATE) {
         db_table_t **found;
-        const char *problem;
+        const char *problem, *user, *column, *function, *assertion;
+        char message[256];
         found = (db_table_t **)ds_rh_map_get(&db->catalog, &stmt->table_name);
         problem = NULL;
+        function = assertion = NULL;
+        if (found && (stmt->kind == ST_DROP || stmt->kind == ST_RENAME_TABLE) && !db_is_assertion(*found) &&
+            !db_is_trigger(*found) && !db_is_function(*found) && !db_is_domain(*found)) {
+            /* Assertions name the tables and views they read. */
+            status = db_assertion_user(db, (*found)->name, &assertion);
+            if (status != DB_OK) {
+                if (record != &entry) ds_vec_pop(&db->journal, NULL);
+                return status;
+            }
+        }
+        if (found && stmt->drop_domain && db_is_domain(*found)) {
+            status = db_domain_function(db, (*found)->name, &function);
+            if (status != DB_OK) {
+                if (record != &entry) ds_vec_pop(&db->journal, NULL);
+                return status;
+            }
+        }
         if (found && stmt->kind == ST_DROP && stmt->drop_trigger != db_is_trigger(*found))
             problem = stmt->drop_trigger ? "not a trigger" : "a trigger; use DROP TRIGGER";
         else if (found && db_is_trigger(*found) && stmt->kind != ST_DROP)
             problem = "a trigger is not a table";
         else if (found && stmt->kind == ST_DROP && stmt->drop_function != db_is_function(*found))
             problem = stmt->drop_function ? "not a function" : "a function; use DROP FUNCTION";
+        else if (found && stmt->kind == ST_DROP && stmt->drop_domain != db_is_domain(*found))
+            problem = stmt->drop_domain ? "not a domain" : "a domain; use DROP DOMAIN";
+        else if (found && db_is_domain(*found) && stmt->kind != ST_DROP)
+            problem = "a domain is not a table";
+        else if (found && stmt->kind == ST_DROP && stmt->drop_assertion != db_is_assertion(*found))
+            problem = stmt->drop_assertion ? "not an assertion" : "an assertion; use DROP ASSERTION";
+        else if (found && db_is_assertion(*found) && stmt->kind != ST_DROP)
+            problem = "an assertion is not a table";
+        else if (assertion) {
+            sprintf(message, "%.63s is used by assertion %.63s", (*found)->name, assertion);
+            problem = message;
+        }
         else if (found && stmt->kind == ST_DROP && stmt->drop_view != ((*found)->view_text != NULL))
             problem = stmt->drop_view ? "not a view; use DROP TABLE" : "a view; use DROP VIEW";
         else if (found && stmt->kind == ST_DROP && stmt->drop_sequence != ((*found)->sequence != NULL))
@@ -2710,6 +2870,13 @@ static db_status_t write_changes(db_stmt_t *stmt)
             problem = "a sequence has no columns or rows";
         else if (found && db_is_function(*found) && stmt->kind != ST_DROP)
             problem = "a function is not a table";
+        else if (found && stmt->drop_domain && db_domain_used(db, (*found)->name, &user, &column)) {
+            sprintf(message, "domain %.63s is used by column %.63s of table %.63s", (*found)->name, column, user);
+            problem = message;
+        } else if (function) {
+            sprintf(message, "domain %.63s is used by function %.63s", (*found)->name, function);
+            problem = message;
+        }
         else if (found && (*found)->view_text &&
                  (stmt->kind == ST_RENAME_COLUMN || stmt->kind == ST_TRUNCATE))
             problem = "views cannot be altered or truncated";
@@ -2821,6 +2988,7 @@ static db_status_t end_implicit(db_t *db, int implicit, size_t mark, db_status_t
 {
     if (implicit) {
         if (status == DB_OK) status = db_check_deferred(db, NULL);
+        if (status == DB_OK) status = db_check_assertions(db, 0, 1, NULL);
         if (status == DB_OK) status = db_finish_transaction(db);
         if (status != DB_OK) {
             db_undo_to(db, 0);
@@ -2974,7 +3142,28 @@ static db_status_t execute_instead(db_stmt_t *stmt)
     return status;
 }
 
+static db_status_t execute_changes(db_stmt_t *stmt);
+
+/* Assertions are checked when the outermost data change ends: the change
+ * runs in a transaction of its own when none is open. */
 static db_status_t execute_write(db_stmt_t *stmt)
+{
+    db_t *db;
+    db_status_t status;
+    size_t mark;
+    int implicit;
+    db = stmt->db;
+    if (!db->has_assertions || db->trigger_depth || (stmt->kind != ST_INSERT && stmt->kind != ST_UPDATE &&
+        stmt->kind != ST_DELETE && stmt->kind != ST_MERGE && stmt->kind != ST_TRUNCATE))
+        return execute_changes(stmt);
+    implicit = begin_implicit(db);
+    mark = ds_vec_size(&db->journal);
+    status = execute_changes(stmt);
+    if (status == DB_OK) status = db_check_assertions(db, mark, 0, NULL);
+    return end_implicit(db, implicit, mark, status);
+}
+
+static db_status_t execute_changes(db_stmt_t *stmt)
 {
     db_t *db;
     db_status_t status;

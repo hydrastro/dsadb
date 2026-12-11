@@ -30,6 +30,7 @@ enum column_flags {
     COLUMN_CLOCK_DEFAULT = 64,
     COLUMN_CHECKS = 128            /* First column only: CHECK sources follow defaults. */
 };
+#define COLUMN_DOMAIN 128          /* In the type byte: a domain name and a byte follow the column. */
 #define CHECK_TEXT_LIMIT 1048576UL
 
 typedef struct snapshot_stream {
@@ -331,7 +332,7 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
     for (i = 0; i < width; i++) {
         col = (db_column_t *)ds_vec_at(&table->columns, i);
         write_name(s, creation ? *(char **)ds_vec_at(&creation->items, i) : col->name);
-        write_byte(s, col->type);
+        write_byte(s, col->type | (col->domain ? COLUMN_DOMAIN : 0));
         write_byte(s, col->not_null | (col->primary << 1) |
                    (col->fixed_char ? COLUMN_CHAR : col->char_limit ? COLUMN_VARCHAR : 0) |
                    (col->smallint ? COLUMN_SMALLINT : 0) | (col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0) |
@@ -343,6 +344,7 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
         } else if (col->type == DB_TIME || col->type == DB_TIMESTAMP) write_byte(s,col->precision);
         if (col->char_limit)
             write_u32(s, col->char_limit > 0 ? (size_t)col->char_limit : 0);
+        if (col->domain) { write_name(s, col->domain); write_byte(s, col->domain_default); }
     }
     for (i = 0; i < width; i++) {
         col = (db_column_t *)ds_vec_at(&table->columns, i);
@@ -1650,6 +1652,17 @@ static void read_identity(snapshot_stream_t *s, int width, size_t *column, int *
     read_sequence_state(s, seq);
 }
 
+/* After a column's type parameters: its domain's name and whether its
+ * default is the domain's (0 or 1, then the column has a default). */
+static void read_domain(snapshot_stream_t *s, db_column_t *col)
+{
+    int inherited;
+    read_name(s, col->domain);
+    inherited = read_byte(s);
+    if (s->status == DB_OK && (inherited > 1 || (inherited && !col->has_default))) corrupt(s);
+    col->domain_default = inherited == 1;
+}
+
 static void read_view(snapshot_stream_t *s, const char *name)
 {
     char names[DB_MAX_COLUMNS][64];
@@ -1696,6 +1709,18 @@ static void read_view(snapshot_stream_t *s, const char *name)
         view->view_text = text;
         text = NULL;
         if (db_is_trigger(view)) s->db->has_triggers = 1;
+        if (db_is_assertion(view)) {
+            const char *condition;
+            size_t length;
+            int deferrable, deferred;
+            s->db->has_assertions = 1;
+            if (db_assertion_parse(view->view_text, &deferrable, &deferred, &condition, &length) != DB_OK) corrupt(s);
+        }
+        if (db_is_domain(view)) {
+            s->status = db_domain_load(s->db, view);
+            if (s->status == DB_SYNTAX || s->status == DB_TYPE || s->status == DB_RANGE || s->status == DB_LIMIT)
+                s->status = db_fail(s->db, DB_CORRUPT, 0, "invalid stored domain");
+        }
     }
     else if (s->status == DB_CONSTRAINT) s->status = db_fail(s->db, DB_CORRUPT, 0, "duplicate table in snapshot");
     db_free(s->db, text);
@@ -1704,6 +1729,7 @@ static void read_view(snapshot_stream_t *s, const char *name)
 static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
 {
     char name[64], names[DB_MAX_COLUMNS][64], check_names[DB_MAX_CHECKS][64];
+    char domains[DB_MAX_COLUMNS][64];
     db_column_t cols[DB_MAX_COLUMNS];
     db_check_t checks[DB_MAX_CHECKS];
     stored_unique_t uniques[DB_MAX_UNIQUES];
@@ -1732,6 +1758,8 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
         read_name(s, names[i]);
         type = read_byte(s); flags = read_byte(s);
         if (s->status != DB_OK) return;
+        cols[i].domain = (type & COLUMN_DOMAIN) ? domains[i] : NULL;
+        type &= ~COLUMN_DOMAIN;
         if (!i) {
             has_checks = (flags & COLUMN_CHECKS) != 0;
             flags &= ~COLUMN_CHECKS;
@@ -1771,6 +1799,7 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
             cols[i].scale = (unsigned char)read_byte(s);
             if (!valid_qualifier(type, cols[i].precision, cols[i].scale)) { corrupt(s); return; }
         }
+        if (cols[i].domain) read_domain(s, &cols[i]);
         if (type < DB_INTEGER || type > DB_LAST_TYPE || (flags != 0 && flags != 1 && flags != 3) ||
             (flags == 3 && ((type != DB_INTEGER && type != DB_BIGINT) || primary))) { corrupt(s); return; }
         for (j = 0; j < i; j++)
@@ -1877,6 +1906,7 @@ db_status_t db_snapshot_read(db_t *db, ds_page_store_t *store, db_snapshot_visit
     while (s.status == DB_OK && tables != 0) { read_table(&s, visitor); tables--; }
     if (s.position != s.used || s.pages_seen != ds_pager_page_count(&s.pager)) corrupt(&s);
     if (s.status == DB_OK) s.status = db_resolve_references(db);
+    if (s.status == DB_OK) s.status = db_domain_refresh(db);
     ds_pager_discard(&s.pager);
     return s.status;
 }
@@ -1890,7 +1920,7 @@ db_status_t db_snapshot_decode(db_t *db, ds_page_store_t *store)
 static void write_column_def(snapshot_stream_t *s, const db_column_t *col, const char *name)
 {
     write_name(s, name);
-    write_byte(s, col->type);
+    write_byte(s, col->type | (col->domain ? COLUMN_DOMAIN : 0));
     write_byte(s, col->not_null | (col->primary << 1) |
                (col->fixed_char ? COLUMN_CHAR : col->char_limit ? COLUMN_VARCHAR : 0) |
                (col->smallint ? COLUMN_SMALLINT : 0) |
@@ -1899,9 +1929,10 @@ static void write_column_def(snapshot_stream_t *s, const db_column_t *col, const
         write_byte(s, col->precision); write_byte(s, col->scale);
     } else if (col->type == DB_TIME || col->type == DB_TIMESTAMP) write_byte(s, col->precision);
     if (col->char_limit) write_u32(s, col->char_limit > 0 ? (size_t)col->char_limit : 0);
+    if (col->domain) { write_name(s, col->domain); write_byte(s, col->domain_default); }
 }
 
-static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64])
+static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64], char domain[64])
 {
     int type, flags;
     unsigned long limit;
@@ -1909,6 +1940,8 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
     read_name(s, name);
     type = read_byte(s); flags = read_byte(s);
     if (s->status != DB_OK) return;
+    if (type & COLUMN_DOMAIN) col->domain = domain;
+    type &= ~COLUMN_DOMAIN;
     if (type < DB_INTEGER || type > DB_LAST_TYPE || (flags & 2)) { corrupt(s); return; }
     col->name = name;
     col->type = (db_type_t)type;
@@ -1938,6 +1971,7 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
         if (limit > DB_INTEGER_MAX || (col->fixed_char && !limit)) { corrupt(s); return; }
         col->char_limit = limit ? (long)limit : -1;
     }
+    if (col->domain) read_domain(s, col);
 }
 
 /* Tags 9 to 11: ADD COLUMN with the value existing rows received from a
@@ -1967,7 +2001,7 @@ static void write_column_change(snapshot_stream_t *s, db_change_t *entry)
 
 static void read_column_change(snapshot_stream_t *s, int tag)
 {
-    char table[64], column[64];
+    char table[64], column[64], domain[64];
     db_column_t def, *target;
     db_change_t change;
     db_value_t fill;
@@ -1982,7 +2016,7 @@ static void read_column_change(snapshot_stream_t *s, int tag)
     action = 0;
     read_name(s, table);
     if (tag == 9) {
-        read_column_def(s, &def, column);
+        read_column_def(s, &def, column, domain);
         if (s->status == DB_OK && def.has_default)
             read_cell(s, &def, def.clock_default ? &fill : &def.default_value);
     } else {
@@ -2454,8 +2488,10 @@ db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal)
             records--;
         }
         if (s.position != s.used) corrupt(&s);
-        /* A compacted segment may list a child before its parent. */
+        /* A compacted segment may list a child before its parent, or a
+         * column before its domain. */
         if (s.status == DB_OK) s.status = db_resolve_references(db);
+        if (s.status == DB_OK) s.status = db_domain_refresh(db);
         finish_page(&s, 0);
         s.position = s.used = 0;
     }

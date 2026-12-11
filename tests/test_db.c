@@ -5963,6 +5963,169 @@ static void test_instead_triggers(void)
     printf("INSTEAD OF trigger allocation failures checked: %lu\n", (unsigned long)failures);
 }
 
+static void test_domains(void)
+{
+    char dir[] = "/tmp/dsadb-domain-XXXXXX", path[160];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    size_t failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE DOMAIN pos AS INTEGER DEFAULT 1 NOT NULL CHECK (VALUE > 0)");
+    execute(db, "CREATE DOMAIN label AS VARCHAR(8) DEFAULT 'none' CHECK (VALUE <> '') CHECK (VALUE <> 'x')");
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, a pos, b label, c INT)");
+    execute(db, "INSERT INTO t (id, c) SELECT x, x FROM generate_series(1, 40) AS g(x)");
+    /* A prepared write depends on its columns' domains. */
+    s = prepare(db, "INSERT INTO t (id) VALUES (?)");
+    CHECK(db_bind_integer(s, 1, 100) == DB_OK && db_execute(s) == DB_OK);
+    db_reset(s);
+    execute(db, "ALTER DOMAIN pos SET DEFAULT 2");
+    CHECK(db_bind_integer(s, 1, 101) == DB_OK && db_execute(s) == DB_STATE);
+    db_finalize(s);
+    execute(db, "INSERT INTO t (id) VALUES (101)");
+    scalar(db, "SELECT a FROM t WHERE id = 100", DB_INTEGER, 1);
+    scalar(db, "SELECT a FROM t WHERE id = 101", DB_INTEGER, 2);
+    expect_error(db, "INSERT INTO t (id, a) VALUES (102, 0)", DB_CONSTRAINT);
+    expect_error(db, "UPDATE t SET b = 'x' WHERE id = 1", DB_CONSTRAINT);
+    expect_error(db, "SELECT CAST(c - 5 AS pos) FROM t", DB_CONSTRAINT);
+    expect_error(db, "DROP DOMAIN pos", DB_CONSTRAINT);
+    /* Allocation failures in every domain statement. */
+    failures = sweep(db, &fault, "CREATE DOMAIN small AS SMALLINT DEFAULT 5 CHECK (VALUE BETWEEN 0 AND 10) "
+                                 "CONSTRAINT not7 CHECK (VALUE <> 7)", 1);
+    execute(db, "CREATE DOMAIN small AS SMALLINT DEFAULT 5 CHECK (VALUE BETWEEN 0 AND 10) "
+                "CONSTRAINT not7 CHECK (VALUE <> 7)");
+    failures += sweep(db, &fault, "CREATE TABLE u(id INT PRIMARY KEY, s small, l label DEFAULT 'own')", 1);
+    execute(db, "CREATE TABLE u(id INT PRIMARY KEY, s small, l label DEFAULT 'own')");
+    failures += sweep(db, &fault, "INSERT INTO u (id) SELECT id FROM t", 1);
+    failures += sweep(db, &fault, "INSERT INTO u (id, s, l) SELECT id, c % 7, b || 'y' FROM t", 1);
+    failures += sweep(db, &fault, "UPDATE t SET b = b || 'z' WHERE id < 10", 1);
+    failures += sweep(db, &fault, "ALTER DOMAIN label SET DEFAULT 'some'", 1);
+    failures += sweep(db, &fault, "ALTER DOMAIN pos ADD CONSTRAINT under CHECK (VALUE < 1000)", 1);
+    failures += sweep(db, &fault, "ALTER DOMAIN pos DROP CONSTRAINT pos_check", 1);
+    failures += sweep(db, &fault, "ALTER DOMAIN pos DROP NOT NULL", 1);
+    failures += sweep(db, &fault, "ALTER TABLE t ADD COLUMN d small", 1);
+    failures += sweep(db, &fault, "ALTER TABLE t ADD COLUMN e label", 1);
+    failures += sweep(db, &fault, "ALTER TABLE u ALTER COLUMN l DROP DEFAULT", 1);
+    failures += sweep(db, &fault, "ALTER TABLE u ALTER COLUMN l SET DEFAULT 'set'", 1);
+    failures += sweep(db, &fault, "ALTER TABLE t ALTER COLUMN a SET DEFAULT 3", 1);
+    failures += sweep(db, &fault, "SELECT CAST(c AS pos), CAST(b AS label) FROM t WHERE c IS NOT NULL", 0);
+    failures += sweep(db, &fault, "SELECT * FROM information_schema.domains, information_schema.domain_constraints", 0);
+    failures += sweep(db, &fault, "SELECT column_name, domain_name FROM information_schema.columns", 0);
+    execute(db, "CREATE FUNCTION dec(x pos) RETURNS pos RETURN x - 1");
+    failures += sweep(db, &fault, "SELECT dec(c + 1) FROM t WHERE c IS NOT NULL", 0);
+    execute(db, "CREATE DOMAIN spare AS TEXT CHECK (VALUE LIKE 'a%')");
+    failures += sweep(db, &fault, "DROP DOMAIN spare", 1);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t WHERE a = 1", DB_INTEGER, 41);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    /* Domains, their columns and inherited defaults survive the log, a
+     * checkpoint and snapshots; a domain change after reopening reaches
+     * the columns. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE DOMAIN pos AS INTEGER DEFAULT 1 CHECK (VALUE > 0)");
+    execute(db, "CREATE DOMAIN tag AS VARCHAR(4) DEFAULT 'none'");
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, a pos, b tag)");
+    execute(db, "INSERT INTO t (id) VALUES (1)");
+    execute(db, "BEGIN");
+    execute(db, "ALTER DOMAIN pos SET DEFAULT 5");
+    execute(db, "ALTER TABLE t ADD COLUMN c pos");
+    execute(db, "ALTER DOMAIN pos SET DEFAULT 6");
+    execute(db, "COMMIT");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    CHECK(db_integrity_check(db) == DB_OK);
+    scalar(db, "SELECT c FROM t WHERE id = 1", DB_INTEGER, 5);
+    execute(db, "INSERT INTO t (id) VALUES (2)");
+    scalar(db, "SELECT a + c FROM t WHERE id = 2", DB_INTEGER, 12);
+    expect_error(db, "INSERT INTO t (id, c) VALUES (3, -1)", DB_CONSTRAINT);
+    execute(db, "CHECKPOINT");
+    execute(db, "ALTER DOMAIN pos SET DEFAULT 7");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "INSERT INTO t (id) VALUES (3)");
+    scalar(db, "SELECT a FROM t WHERE id = 3", DB_INTEGER, 7);
+    sprintf(path, "%s.snap", dir);
+    CHECK(db_save_snapshot(db, path) == DB_OK);
+    close_db(db);
+    CHECK(db_open_snapshot(&config, path, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "INSERT INTO t (id) VALUES (4)");
+    scalar(db, "SELECT c FROM t WHERE id = 4", DB_INTEGER, 7);
+    expect_error(db, "INSERT INTO t (id, a) VALUES (5, 0)", DB_CONSTRAINT);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.domains", DB_INTEGER, 2);
+    CHECK(db_close(db) == DB_OK);
+    CHECK(remove(path) == 0);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    /* A domain's checks keep no text from one value to the next. */
+    db_config_init(&config);
+    config.memory_limit = 2 * 1024 * 1024;
+    db = open_db(&config);
+    execute(db, "CREATE DOMAIN up AS TEXT CHECK (UPPER(VALUE) = VALUE) CHECK (LOWER(VALUE) <> VALUE)");
+    CHECK(row_count(db, "SELECT CAST(UPPER('w' || CAST(x AS TEXT)) AS up) FROM generate_series(1, 200000) AS g(x)")
+          == 200000);
+    close_db(db);
+    printf("domain allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_assertions(void)
+{
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    size_t failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, v INT)");
+    execute(db, "CREATE TABLE u(id INT PRIMARY KEY, w INT)");
+    execute(db, "INSERT INTO t SELECT x, x FROM generate_series(1, 30) AS g(x)");
+    execute(db, "INSERT INTO u SELECT x, x * 2 FROM generate_series(1, 30) AS g(x)");
+    failures = sweep(db, &fault, "CREATE ASSERTION pos CHECK (NOT EXISTS (SELECT 1 FROM t WHERE v < 0))", 1);
+    execute(db, "CREATE ASSERTION pos CHECK (NOT EXISTS (SELECT 1 FROM t WHERE v < 0))");
+    execute(db, "CREATE ASSERTION sums CHECK ((SELECT SUM(v) FROM t) <= (SELECT SUM(w) FROM u)) "
+                "DEFERRABLE INITIALLY DEFERRED");
+    expect_error(db, "INSERT INTO t VALUES (100, -1)", DB_CONSTRAINT);
+    expect_error(db, "UPDATE t SET v = v + 1000 WHERE id = 1", DB_CONSTRAINT);
+    /* Prepared statements check assertions created after them. */
+    s = prepare(db, "UPDATE t SET v = ? WHERE id = 2");
+    CHECK(db_bind_integer(s, 1, -5) == DB_OK && db_execute(s) == DB_CONSTRAINT);
+    db_reset(s);
+    CHECK(db_bind_integer(s, 1, 3) == DB_OK && db_execute(s) == DB_OK);
+    db_finalize(s);
+    s = prepare(db, "INSERT INTO t VALUES (100, 1), (101, -1)");
+    CHECK(db_execute(s) == DB_CONSTRAINT && db_changes(s) == 0);
+    db_finalize(s);
+    failures += sweep(db, &fault, "INSERT INTO t VALUES (100, 1)", 0);
+    execute(db, "DELETE FROM t WHERE id = 100");
+    failures += sweep(db, &fault, "UPDATE t SET v = v + 1 WHERE id < 5", 1);
+    failures += sweep(db, &fault, "DELETE FROM u WHERE id > 25", 0);
+    execute(db, "INSERT INTO u SELECT x, x * 2 FROM generate_series(26, 30) AS g(x)");
+    failures += sweep(db, &fault, "SELECT * FROM information_schema.assertions, information_schema.check_constraints", 0);
+    failures += sweep(db, &fault, "DROP ASSERTION sums", 1);
+    execute(db, "BEGIN");
+    execute(db, "INSERT INTO t VALUES (200, 10000)");
+    expect_error(db, "COMMIT", DB_CONSTRAINT);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t", DB_INTEGER, 30);
+    expect_error(db, "DROP TABLE u", DB_CONSTRAINT);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("assertion allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
 static void test_match_recognize(void)
 {
     db_config_t config;
@@ -6615,6 +6778,8 @@ int main(void)
     test_updatable_views();
     test_instead_triggers();
     test_match_recognize();
+    test_domains();
+    test_assertions();
     test_sequences();
     test_lateral();
     test_ordered_aggregates();

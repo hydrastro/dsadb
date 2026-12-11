@@ -1,4 +1,4 @@
-# DSA DB 0.74.0
+# DSA DB 0.77.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -13,6 +13,115 @@ for parallel reads. For remote hosts, see the [network benchmark guide](bench/ne
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Assertions
+
+```sql
+CREATE ASSERTION no_overdraft
+    CHECK (NOT EXISTS (SELECT 1 FROM accounts WHERE balance < 0));
+CREATE ASSERTION within_budget
+    CHECK ((SELECT SUM(balance) FROM accounts) <= (SELECT SUM(total) FROM budget))
+    DEFERRABLE INITIALLY DEFERRED;
+
+UPDATE accounts SET balance = balance - 500 WHERE id = 1;  -- fails if it overdraws
+BEGIN;
+INSERT INTO accounts VALUES (9, 1000);                     -- may exceed the budget for now
+UPDATE budget SET total = total + 1000;
+COMMIT;                                                    -- within_budget decides here
+SET CONSTRAINTS within_budget IMMEDIATE;                   -- in a transaction: check now
+DROP ASSERTION within_budget;
+SELECT * FROM information_schema.assertions;
+```
+
+`CREATE ASSERTION name CHECK (condition) [[NOT] DEFERRABLE] [INITIALLY
+{IMMEDIATE | DEFERRED}]` (SQL:2023 F521) states a condition over the whole
+database; it may read any tables, views and functions. The condition must
+hold when the assertion is created, and is then checked when a data
+change (INSERT, UPDATE, DELETE, MERGE, TRUNCATE, also through views)
+ends, if the change wrote rows of a table the assertion reads: false
+fails the statement and undoes it, triggers included; unknown passes.
+Changes made by triggers are checked when the statement that fired them
+ends. A deferred assertion is checked at COMMIT instead, which rolls the
+transaction back when it fails; `SET CONSTRAINTS {ALL | name, ...}
+{DEFERRED | IMMEDIATE}` changes the mode for the rest of the
+transaction, checking at once what becomes immediate. Which tables an
+assertion reads is found by the names in its text and in the views and
+functions it names, so a change may check an assertion that does not
+depend on it. DROP TABLE, DROP VIEW and RENAME of a table an assertion
+names fail; `DROP ASSERTION [IF EXISTS] name` removes one. Assertions
+share the namespace of tables and are not tables; parameters are not
+allowed in them. `information_schema.assertions` lists them with their
+deferral, and `check_constraints` gives their conditions.
+
+### The MATCH predicate
+
+```sql
+SELECT o.id FROM orders AS o
+WHERE NOT ((o.customer, o.region) MATCH FULL (SELECT id, region FROM customers));
+
+SELECT (1, NULL) MATCH PARTIAL (SELECT a, b FROM t),          -- some row has a = 1
+       (3, 3) MATCH UNIQUE SIMPLE (SELECT a, b FROM t),        -- exactly one row equals it
+       5 MATCH (VALUES (1), (5));
+```
+
+`row MATCH [UNIQUE] [SIMPLE | PARTIAL | FULL] (query)` (SQL:2023 F741)
+tests a row, or a single value, against a query's rows with the rules of
+referential constraints, and is never unknown. SIMPLE (the default) is
+true when the row has a NULL; PARTIAL and FULL are true when it is all
+NULL, and FULL is false when only some of it is. Otherwise a row of the
+query must equal it, for PARTIAL in its non-NULL values, and with UNIQUE
+exactly one row must. The query may be correlated and its width must be
+the row's. Predicate subqueries (MATCH, IN, ANY, ALL and UNIQUE) read
+their columns by position, so their select lists may repeat a name.
+
+### Domains
+
+```sql
+CREATE DOMAIN quantity AS INTEGER DEFAULT 1 NOT NULL
+    CONSTRAINT positive CHECK (VALUE > 0);
+CREATE DOMAIN sku AS VARCHAR(12) CHECK (VALUE LIKE 'SKU-%');
+
+CREATE TABLE line (id INTEGER PRIMARY KEY, item sku, qty quantity, spare quantity DEFAULT 5);
+INSERT INTO line (id, item) VALUES (1, 'SKU-7');       -- qty 1, spare 5
+INSERT INTO line VALUES (2, 'SKU-8', 0, 1);             -- fails: positive
+SELECT CAST(? AS quantity);                             -- checks the value
+CREATE FUNCTION half(q quantity) RETURNS quantity RETURN q / 2;
+
+ALTER DOMAIN quantity SET DEFAULT 10;                   -- qty now defaults to 10
+ALTER DOMAIN quantity ADD CONSTRAINT bounded CHECK (VALUE <= 1000);
+ALTER DOMAIN quantity DROP CONSTRAINT bounded;
+ALTER DOMAIN quantity RENAME CONSTRAINT positive TO above_zero;
+ALTER DOMAIN quantity DROP NOT NULL;
+DROP DOMAIN sku;                                        -- fails while line.item uses it
+SELECT * FROM information_schema.domains;
+```
+
+`CREATE DOMAIN name [AS] type` (SQL:2023 F251) names a built-in data type
+with a literal or clock DEFAULT and constraints: `NOT NULL` or `NULL`, and
+`[CONSTRAINT name] CHECK (condition)`, where `VALUE` is the value being
+checked; unnamed checks are called `domain_check`, `domain_check1`, and so
+on. A domain types table columns (CREATE TABLE and ADD COLUMN), CAST
+targets and function parameters and results. Every value written to a
+column of the domain, cast to it, passed to such a parameter or returned
+by such a function must satisfy its constraints; an unknown result
+passes a CHECK, as for table constraints. A column without a DEFAULT of
+its own takes the domain's, including later changes to it; `ALTER COLUMN
+... DROP DEFAULT` returns a column to the domain's default. ADD COLUMN
+checks the value existing rows receive.
+
+`ALTER DOMAIN` sets or drops the default and NOT NULL, adds a CHECK
+(stored values of every column of the domain must satisfy it), drops one
+(`IF EXISTS`) and renames one. `DROP DOMAIN [IF EXISTS] name [RESTRICT]`
+refuses while a column or function uses the domain; CASCADE, `NOT VALID`,
+`COLLATE`, renaming a domain and domains of domains are not supported.
+Domains share the namespace of tables, views, functions and triggers and
+cannot take a built-in type's name. Statements prepared before a domain
+changes fail with DB_STATE. CHECK conditions take no subqueries,
+parameters, SQL-invoked functions, clocks, sequences or casts to domains;
+TRY_CAST cannot target a domain. `information_schema.domains`,
+`domain_constraints` and `check_constraints` describe domains, and
+`information_schema.columns` names a column's domain (`domain_name`);
+`column_default` shows only a column's own default.
 
 ### Row pattern recognition (MATCH_RECOGNIZE)
 

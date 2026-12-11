@@ -17,7 +17,23 @@ static const info_field_t columns[] = {
     {"column_name", DB_TEXT}, {"ordinal_position", DB_INTEGER}, {"column_default", DB_TEXT},
     {"is_nullable", DB_TEXT}, {"data_type", DB_TEXT}, {"character_maximum_length", DB_INTEGER},
     {"numeric_precision", DB_INTEGER}, {"numeric_precision_radix", DB_INTEGER},
-    {"numeric_scale", DB_INTEGER}, {"datetime_precision", DB_INTEGER}
+    {"numeric_scale", DB_INTEGER}, {"datetime_precision", DB_INTEGER}, {"domain_catalog", DB_TEXT},
+    {"domain_schema", DB_TEXT}, {"domain_name", DB_TEXT}
+};
+static const info_field_t domains[] = {
+    {"domain_catalog", DB_TEXT}, {"domain_schema", DB_TEXT}, {"domain_name", DB_TEXT},
+    {"data_type", DB_TEXT}, {"character_maximum_length", DB_INTEGER}, {"numeric_precision", DB_INTEGER},
+    {"numeric_precision_radix", DB_INTEGER}, {"numeric_scale", DB_INTEGER}, {"datetime_precision", DB_INTEGER},
+    {"domain_default", DB_TEXT}, {"is_nullable", DB_TEXT}
+};
+static const info_field_t domain_constraints[] = {
+    {"constraint_catalog", DB_TEXT}, {"constraint_schema", DB_TEXT}, {"constraint_name", DB_TEXT},
+    {"domain_catalog", DB_TEXT}, {"domain_schema", DB_TEXT}, {"domain_name", DB_TEXT},
+    {"is_deferrable", DB_TEXT}, {"initially_deferred", DB_TEXT}
+};
+static const info_field_t assertions[] = {
+    {"constraint_catalog", DB_TEXT}, {"constraint_schema", DB_TEXT}, {"constraint_name", DB_TEXT},
+    {"is_deferrable", DB_TEXT}, {"initially_deferred", DB_TEXT}
 };
 static const info_field_t constraints[] = {
     {"constraint_catalog", DB_TEXT}, {"constraint_schema", DB_TEXT}, {"constraint_name", DB_TEXT},
@@ -97,6 +113,10 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     case INFO_ROUTINES: fields = routines; n = sizeof(routines)/sizeof(*routines); break;
     case INFO_PARAMETERS: fields = parameters; n = sizeof(parameters)/sizeof(*parameters); break;
     case INFO_TRIGGERS: fields = triggers; n = sizeof(triggers)/sizeof(*triggers); break;
+    case INFO_DOMAINS: fields = domains; n = sizeof(domains)/sizeof(*domains); break;
+    case INFO_ASSERTIONS: fields = assertions; n = sizeof(assertions)/sizeof(*assertions); break;
+    case INFO_DOMAIN_CONSTRAINTS:
+        fields = domain_constraints; n = sizeof(domain_constraints)/sizeof(*domain_constraints); break;
     default: return db_fail(db, DB_ERROR, 0, "invalid catalog view");
     }
     memset(defs, 0, sizeof(defs));
@@ -254,7 +274,12 @@ static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *value
     char buf[64], *owned;
     db_status_t status;
     owned = NULL;
-    memset(values+3, 0, 10*sizeof(*values));
+    memset(values+3, 0, 13*sizeof(*values));
+    if (col->domain) {
+        values[13] = values[0];
+        values[14] = values[1];
+        values[15] = text_value(col->domain);
+    }
     values[3] = text_value(col->name);
     values[4] = integer_value((long)index+1);
     values[6] = text_value(col->not_null ? "NO" : "YES");
@@ -269,9 +294,58 @@ static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *value
     }
     if (db_is_temporal(col->type)) values[12] = integer_value(col->precision);
     if (col->type == DB_INTERVAL_DT) values[12] = integer_value(col->scale);
-    status = default_value(db, col, &values[5], buf, &owned);
+    status = col->domain_default ? DB_OK : default_value(db, col, &values[5], buf, &owned);
     if (status == DB_OK) status = append(db, view, values);
     db_free(db, owned);
+    return status;
+}
+
+/* A domain: its type, default and nullability, or its CHECK constraints
+ * (domain_constraints, or check_constraints with their conditions). */
+static db_status_t describe_domain(db_t *db, db_table_t *view, db_value_t *v, const db_table_t *d)
+{
+    db_stmt_t *stmt;
+    db_domain_def_t *def;
+    db_column_t *col;
+    char buf[64], *owned;
+    size_t i;
+    db_status_t status;
+    owned = NULL;
+    status = db_statement_new(db, &stmt);
+    if (status != DB_OK) return status;
+    def = (db_domain_def_t *)db_arena_alloc(stmt, sizeof(*def));
+    status = def ? db_domain_parse(stmt, d->view_text, def) : db_alloc_error(db);
+    if (status == DB_OK && view->info == INFO_DOMAINS) {
+        col = (db_column_t *)ds_vec_at((ds_vec_t *)&d->columns, 0);
+        memset(v + 3, 0, 8 * sizeof(*v));
+        v[3] = text_value(data_type(col));
+        if (col->char_limit > 0) v[4] = integer_value(col->char_limit);
+        if (db_is_numeric(col->type)) {
+            v[5] = integer_value(col->type == DB_DECIMAL ? col->precision : col->type == DB_DOUBLE ? 53 :
+                                 col->type == DB_BIGINT ? 64 : col->smallint ? 16 : 32);
+            v[6] = integer_value(col->type == DB_DECIMAL ? 10 : 2);
+            v[7] = integer_value(col->scale);
+        }
+        if (db_is_temporal(col->type)) v[8] = integer_value(col->precision);
+        if (col->type == DB_INTERVAL_DT) v[8] = integer_value(col->scale);
+        status = default_value(db, col, &v[9], buf, &owned);
+        v[10] = text_value(def->not_null ? "NO" : "YES");
+        if (status == DB_OK) status = append(db, view, v);
+    }
+    for (i = 0; status == DB_OK && view->info != INFO_DOMAINS && i < def->check_count; i++) {
+        if (view->info == INFO_CHECKS) {
+            v[2] = text_value(def->check_names[i]);
+            v[3] = text_value(def->check_texts[i]);
+        } else {
+            v[3] = v[0]; v[4] = v[1];
+            v[5] = text_value(d->name);
+            v[2] = text_value(def->check_names[i]);
+            v[6] = v[7] = text_value("NO");
+        }
+        status = append(db, view, v);
+    }
+    db_free(db, owned);
+    db_finalize(stmt);
     return status;
 }
 
@@ -389,7 +463,28 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
         } else if (db_is_trigger(table)) {
             if (view->info != INFO_TRIGGERS) continue;
             status = describe_trigger(db, view, v, table);
-        } else if (view->info == INFO_ROUTINES || view->info == INFO_PARAMETERS || view->info == INFO_TRIGGERS) {
+        } else if (db_is_assertion(table)) {
+            const char *condition;
+            size_t length;
+            int deferrable, deferred;
+            if (view->info != INFO_ASSERTIONS && view->info != INFO_CHECKS) continue;
+            status = db_assertion_parse(table->view_text, &deferrable, &deferred, &condition, &length);
+            if (status != DB_OK) return db_fail(db, DB_CORRUPT, 0, "invalid stored assertion");
+            if (view->info == INFO_CHECKS) {
+                v[3] = text_value(condition);
+                v[3].u.basic.text.size = length;
+            } else {
+                v[3] = text_value(deferrable ? "YES" : "NO");
+                v[4] = text_value(deferred ? "YES" : "NO");
+            }
+            status = append(db, view, v);
+        } else if (db_is_domain(table)) {
+            if (view->info != INFO_DOMAINS && view->info != INFO_DOMAIN_CONSTRAINTS && view->info != INFO_CHECKS)
+                continue;
+            status = describe_domain(db, view, v, table);
+        } else if (view->info == INFO_ROUTINES || view->info == INFO_PARAMETERS || view->info == INFO_TRIGGERS ||
+                   view->info == INFO_DOMAINS || view->info == INFO_DOMAIN_CONSTRAINTS ||
+                   view->info == INFO_ASSERTIONS) {
             continue;
         } else if (table->sequence) {
             /* Sequences appear only in their own view, with bounds as text. */

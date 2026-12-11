@@ -1,3 +1,70 @@
+# 0.77.0 — assertions
+
+- Add `CREATE ASSERTION name CHECK (condition) [[NOT] DEFERRABLE]
+  [INITIALLY {IMMEDIATE | DEFERRED}]` and `DROP ASSERTION [IF EXISTS]`
+  (SQL:2023 F521): database-wide conditions that may read any tables,
+  views and functions. The condition must hold at creation.
+- A data change that wrote rows of a table an assertion reads (by name,
+  directly or through views and functions) checks it when the outermost
+  statement ends, in a transaction of its own in autocommit; a violation
+  undoes the statement. Deferred assertions are checked at COMMIT, which
+  rolls back on a violation; SET CONSTRAINTS takes assertions, ALL
+  included, and checks what becomes immediate.
+- DROP TABLE, DROP VIEW and ALTER TABLE ... RENAME refuse tables an
+  assertion names. Assertions are stored like views (text `ASSERTION
+  {NOT DEFERRABLE | DEFERRABLE INITIALLY IMMEDIATE | DEFERRABLE INITIALLY
+  DEFERRED} CHECK (condition)`); readers check the form.
+- Add `information_schema.assertions`; `check_constraints` lists
+  assertions' conditions.
+- Compare random assertions, statements, transactions and SET
+  CONSTRAINTS with SQLite (tests/assertions.py), mutation-test the new
+  code, and sweep allocation failures in C.
+
+# 0.76.0 — the MATCH predicate
+
+- Add `row MATCH [UNIQUE] [SIMPLE | PARTIAL | FULL] (query)` (SQL:2023
+  F741, 8.13): referential matching of a row or value against a query's
+  rows, never unknown. It reuses the row membership machinery: the query's
+  rows are materialized and hashed once (again when correlated values
+  change); matches without UNIQUE and without NULLs in the row are hash
+  lookups, the others scan.
+- Fix: `(a, b) IN (query)`, `UNIQUE (query)` and other predicate
+  subqueries failed with "duplicate derived column name" when their select
+  list repeated a name, as in `SELECT 1, 2`; their columns are now named
+  by position.
+- Compare random MATCH predicates, literal and correlated, with a Python
+  model of 8.13 and with SQLite (tests/match_predicate.py), and
+  mutation-test the new code.
+
+# 0.75.0 — domains
+
+- Add `CREATE DOMAIN name [AS] type [DEFAULT literal] [[CONSTRAINT name]
+  {NOT NULL | NULL | CHECK (condition)}] ...` (SQL:2023 F251), where
+  `VALUE` is the checked value. Domains type table columns, CAST targets
+  and SQL-invoked function parameters and results; writes (INSERT,
+  UPDATE, MERGE, ON CONFLICT, referential actions), casts, arguments and
+  results are checked against the domain's constraints.
+- Columns without a DEFAULT of their own take their domain's default,
+  borrowed from the domain's catalog entry, so `ALTER DOMAIN ... SET
+  DEFAULT` reaches them at once and ROLLBACK restores it.
+- Add `ALTER DOMAIN` (F711): SET/DROP DEFAULT, SET/DROP NOT NULL, ADD
+  [CONSTRAINT] CHECK (validated against every column of the domain), DROP
+  CONSTRAINT [IF EXISTS] and RENAME CONSTRAINT. `DROP DOMAIN [IF EXISTS]
+  name [RESTRICT]` refuses while a column or function uses the domain.
+- `information_schema.domains` and `information_schema.domain_constraints`
+  are new; `check_constraints` lists domain constraints;
+  `information_schema.columns` gains `domain_catalog`, `domain_schema` and
+  `domain_name`, and its `column_default` omits defaults a column takes
+  from its domain.
+- Storage: a column's type byte may carry bit 7, followed by the domain's
+  name and whether its default is the domain's; a domain is stored like a
+  view whose text starts with `DOMAIN `. Older readers reject both.
+- Fix: an allocation failure while reading a stored function's signature
+  was reported as a corrupt function.
+- Compare random domains, writes, ALTER DOMAIN and casts with SQLite and
+  across log replay, checkpoints and reopening (tests/domains.py),
+  mutation-test the new code, and sweep allocation failures in C.
+
 # 0.74.0 — MATCH_RECOGNIZE
 
 - Add row pattern recognition in FROM (SQL:2016 R010): `MATCH_RECOGNIZE

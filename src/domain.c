@@ -1,0 +1,152 @@
+#include "internal.h"
+#include <stdio.h>
+
+/* Domains (SQL:2023 F251). A domain is a catalog entry like a view's: its
+ * text holds the definition and its one column, value, has the domain's
+ * type and default. A column of a domain names it; one without a DEFAULT
+ * of its own borrows the default of the domain's entry (domain_default),
+ * so a change of the domain needs only db_domain_refresh, which cannot
+ * fail for want of memory and so also runs after undo. Writes check the
+ * domain's constraints (db_domain_rules, db_domain_check). */
+
+static db_column_t *domain_value(db_t *db, const char *name)
+{
+    db_table_t **found;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &name);
+    if (!found || !db_is_domain(*found) || ds_vec_size(&(*found)->columns) != 1) return NULL;
+    return (db_column_t *)ds_vec_at(&(*found)->columns, 0);
+}
+
+int db_has_domain_columns(const db_table_t *t)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size(&t->columns); i++)
+        if (((db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i))->domain) return 1;
+    return 0;
+}
+
+db_status_t db_domain_inherit(db_t *db, db_column_t *col)
+{
+    const db_column_t *value;
+    if (!col->domain || (col->has_default && !col->domain_default)) return DB_OK;
+    value = domain_value(db, col->domain);
+    if (!value) return db_fail(db, DB_CORRUPT, 0, "unknown domain of a column");
+    col->has_default = col->domain_default = value->has_default;
+    col->clock_default = value->clock_default;
+    col->default_value = value->default_value;
+    return DB_OK;
+}
+
+db_status_t db_domain_refresh(db_t *db)
+{
+    size_t cursor, i;
+    const void *key;
+    void *entry;
+    db_table_t *t;
+    db_status_t status, first;
+    first = DB_OK;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        t = *(db_table_t **)entry;
+        for (i = 0; i < ds_vec_size(&t->columns); i++) {
+            status = db_domain_inherit(db, (db_column_t *)ds_vec_at(&t->columns, i));
+            if (status != DB_OK && first == DB_OK) first = status;
+        }
+    }
+    return first;
+}
+
+int db_domain_used(db_t *db, const char *domain, const char **table, const char **column)
+{
+    size_t cursor, i;
+    const void *key;
+    void *entry;
+    db_table_t *t;
+    db_column_t *col;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        t = *(db_table_t **)entry;
+        if (t->view_text || t->sequence) continue;
+        for (i = 0; i < ds_vec_size(&t->columns); i++) {
+            col = (db_column_t *)ds_vec_at(&t->columns, i);
+            if (!col->domain || strcmp(col->domain, domain)) continue;
+            *table = t->name;
+            *column = col->name;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* A stored entry keeps only the value column's name and type code: the
+ * type's parameters and the default come from the definition again. */
+db_status_t db_domain_load(db_t *db, db_table_t *domain)
+{
+    db_stmt_t *stmt;
+    db_domain_def_t *def;
+    db_column_t *value;
+    db_value_t copy;
+    db_status_t status;
+    value = (db_column_t *)ds_vec_at(&domain->columns, 0);
+    status = db_statement_new(db, &stmt);
+    if (status != DB_OK) return status;
+    def = (db_domain_def_t *)db_arena_alloc(stmt, sizeof(*def));
+    status = def ? db_domain_parse(stmt, domain->view_text, def) : db_alloc_error(db);
+    if (status == DB_OK && def->type.type != value->type) status = db_fail(db, DB_CORRUPT, 0, "invalid stored domain");
+    db_value_clear(&copy);
+    if (status == DB_OK && def->type.has_default && !def->type.clock_default)
+        status = db_copy_cell(db, &def->type, &def->type.default_value, &copy);
+    if (status == DB_OK) {
+        db_value_release(db, &value->default_value);
+        value->char_limit = def->type.char_limit;
+        value->fixed_char = def->type.fixed_char;
+        value->smallint = def->type.smallint;
+        value->precision = def->type.precision;
+        value->scale = def->type.scale;
+        value->has_default = def->type.has_default;
+        value->clock_default = def->type.clock_default;
+        value->default_value = copy;
+    }
+    db_finalize(stmt);
+    return status;
+}
+
+/* ALTER DOMAIN ... ADD CHECK or SET NOT NULL: the stored values of every
+ * column of the domain must satisfy the new definition. */
+db_status_t db_domain_validate(db_t *db, db_table_t *domain)
+{
+    db_stmt_t *rules;
+    size_t cursor, i, pos;
+    const void *key;
+    void *entry;
+    db_table_t *t;
+    db_column_t *col;
+    db_value_t *row;
+    db_status_t status;
+    char message[200];
+    status = db_domain_rules(db, domain, &rules);
+    if (status != DB_OK) return status;
+    cursor = 0;
+    while (status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        t = *(db_table_t **)entry;
+        if (t->view_text || t->sequence) continue;
+        for (i = 0; status == DB_OK && i < ds_vec_size(&t->columns); i++) {
+            col = (db_column_t *)ds_vec_at(&t->columns, i);
+            if (!col->domain || strcmp(col->domain, domain->name)) continue;
+            for (pos = 0; status == DB_OK && pos < ds_vec_size(&t->rows); pos++) {
+                if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
+                row = db_slot(t, pos)->row;
+                if (!row) continue;
+                status = db_domain_check(rules, &row[i]);
+                if (status == DB_CONSTRAINT) {
+                    sprintf(message, row[i].type == DB_NULL ? "column %.63s of table %.63s contains null values" :
+                            "column %.63s of table %.63s contains values that violate the new constraint",
+                            col->name, t->name);
+                    status = db_fail(db, DB_CONSTRAINT, 0, message);
+                }
+            }
+        }
+    }
+    db_finalize(rules);
+    return status;
+}

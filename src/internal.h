@@ -69,6 +69,7 @@ typedef struct db_value {
         struct db_program *program;       /* Phase-one input (OP_SLOT). */
         struct db_call *call;             /* OP_CALL: an SQL-invoked function. */
         struct db_pattern_ref *pattern;   /* OP_MR_*: which row of the match. */
+        struct db_stmt *rules;            /* OP_DOMAIN: the domain's constraints. */
     } u;
 } db_value_t;
 
@@ -83,6 +84,11 @@ typedef struct db_column {
     int has_default, clock_default;
     int not_null;
     int primary;
+    /* A column of a domain (F251): the domain's name, owned by catalog
+     * tables. domain_default: the default is the domain's, which a change
+     * of the domain replaces (db_domain_refresh). */
+    char *domain;
+    int domain_default;
 } db_column_t;
 
 /* UNIQUE: a DSA Swiss map from the key tuple to the row position. With
@@ -130,7 +136,8 @@ typedef struct db_row_slot {
 
 typedef enum db_info_kind {
     INFO_NONE, INFO_TABLES, INFO_COLUMNS, INFO_CONSTRAINTS, INFO_KEYS, INFO_CHECKS, INFO_VIEWS,
-    INFO_SEQUENCES, INFO_REFERENTIAL, INFO_INDEXES, INFO_ROUTINES, INFO_PARAMETERS, INFO_TRIGGERS
+    INFO_SEQUENCES, INFO_REFERENTIAL, INFO_INDEXES, INFO_ROUTINES, INFO_PARAMETERS, INFO_TRIGGERS,
+    INFO_DOMAINS, INFO_DOMAIN_CONSTRAINTS, INFO_ASSERTIONS
 } db_info_kind_t;
 
 /* A sequence generator (SQL:2023 T176), standalone or behind an identity
@@ -198,6 +205,8 @@ typedef struct db_table {
     int has_key_high;
     char *view_text;               /* A view: its query, expanded where it is read. */
     unsigned long version;         /* Changes when the column layout changes. */
+    unsigned long mode_serial;     /* An assertion: SET CONSTRAINTS in transaction mode_serial: */
+    int mode_deferred;             /* ... DEFERRED (1) or IMMEDIATE (0). */
     ds_vec_t uniques;              /* db_unique_t *, stable addresses for the hasher. */
     db_sequence_t *sequence;       /* A standalone sequence: no columns or rows. */
     db_sequence_t *identity;       /* The identity column's generator, if any. */
@@ -258,6 +267,8 @@ typedef enum db_op {
     OP_CALL,
     /* (start, end or interval) OVERLAPS (start, end or interval): four operands. */
     OP_OVERLAPS,
+    /* A value cast to a domain: one operand; value.u.rules checks it. */
+    OP_DOMAIN,
     /* Row pattern recognition (MATCH_RECOGNIZE), no operands; value.u.pattern
      * locates a row of the match: a column of it, whether it exists, its
      * variable, the match number, or an aggregate over the variable's rows.
@@ -531,6 +542,7 @@ typedef struct db_derived {
     db_search_cycle_t *search;     /* SEARCH/CYCLE columns of a recursive query. */
     size_t correlated;             /* Outer values after the compared operand. */
     size_t row_width;              /* (a, b, ...) IN (query): the row's width; else 0. */
+    int match_type, match_unique;  /* row MATCH [UNIQUE] {SIMPLE 1 | PARTIAL 2 | FULL 3} (query) */
     struct db_derived *clone_of;   /* Grouping-set arm: parameters mirror this arm's. */
     struct db_derived *next, *outer;
     int ready;
@@ -815,6 +827,7 @@ struct db {
     struct db_regex *regex_cache;   /* Compiled patterns, most recent first. */
     unsigned long random;           /* State for unrepeatable TABLESAMPLE seeds. */
     int has_triggers;               /* A trigger may exist; cleared by a scan finding none. */
+    int has_assertions;             /* An assertion may exist. */
     int trigger_depth;              /* Statements executing within triggers. */
     struct db_transition *transitions; /* Transition tables in scope. */
     int uncertain;
@@ -993,6 +1006,16 @@ struct db_stmt {
     int drop_view;                 /* DROP VIEW rather than DROP TABLE. */
     int drop_function;             /* DROP FUNCTION (a view-like catalog entry). */
     int drop_trigger;              /* DROP TRIGGER */
+    int drop_domain;               /* DROP DOMAIN */
+    int drop_assertion;            /* DROP ASSERTION */
+    int domain_validate;           /* ALTER DOMAIN: stored values must satisfy the new definition. */
+    /* Writes: the target's domain columns, db_domain_rules_t. */
+    ds_vec_t domain_checks;
+    ds_vec_t domain_rules;         /* db_stmt_t *: casts to domains (OP_DOMAIN). */
+    /* A domain's rules (db_domain_rules): checks holds its CHECK programs
+     * over a one-cell row. */
+    const char *domain_name;
+    int domain_not_null;
     int instead;                   /* The view's INSTEAD OF triggers do it: the event. */
     struct db_match_state *match_state; /* MATCH_RECOGNIZE: the match being evaluated. */
     /* INSERT, UPDATE or DELETE through an updatable view: names resolve to
@@ -1336,6 +1359,7 @@ typedef struct db_call {
     size_t count;
     int null_input;                /* RETURNS NULL ON NULL INPUT */
     int returns;                   /* Result type. */
+    struct db_stmt **domains;      /* Per parameter: a domain's rules, or NULL. */
 } db_call_t;
 int db_is_function(const db_table_t *t);
 /* A stored function's signature, read again for information_schema. */
@@ -1380,6 +1404,46 @@ typedef struct db_trigger_def {
     db_trigger_step_t steps[DB_MAX_TRIGGER_STEPS];
 } db_trigger_def_t;
 int db_is_trigger(const db_table_t *t);
+
+/* Assertions (SQL:2023 F521): a view-like catalog entry whose text is
+ * ASSERTION {NOT DEFERRABLE | DEFERRABLE INITIALLY IMMEDIATE | DEFERRABLE
+ * INITIALLY DEFERRED} CHECK (condition), with one BOOLEAN column, holds. */
+int db_is_assertion(const db_table_t *t);
+db_status_t db_assertion_parse(const char *text, int *deferrable, int *deferred, const char **condition,
+                               size_t *length);
+db_status_t db_check_assertions(db_t *db, size_t mark, int deferred, const db_table_t *only);
+db_status_t db_assertion_holds(db_t *db, const db_table_t *assertion);
+int db_assertion_deferred(const db_t *db, const db_table_t *assertion);
+db_status_t db_assertion_user(db_t *db, const char *table, const char **assertion);
+
+/* Domains (F251): a catalog entry like a view's whose text is
+ * DOMAIN type [DEFAULT literal] [NOT NULL] { CONSTRAINT "name" CHECK (cond) }
+ * and whose one column, named value, has the domain's type. */
+#define DB_MAX_DOMAIN_CHECKS 32
+typedef struct db_domain_def {
+    db_column_t type;              /* The data type and the default; name NULL. */
+    char *type_text, *default_text;
+    int not_null;
+    size_t check_count;
+    char *check_names[DB_MAX_DOMAIN_CHECKS], *check_texts[DB_MAX_DOMAIN_CHECKS];
+} db_domain_def_t;
+typedef struct db_domain_rules {
+    size_t column;
+    db_stmt_t *rules;
+} db_domain_rules_t;
+int db_is_domain(const db_table_t *t);
+db_status_t db_domain_parse(db_stmt_t *stmt, const char *text, db_domain_def_t *def);
+char *db_domain_text(db_stmt_t *stmt, const db_domain_def_t *def);
+db_status_t db_domain_rules(db_t *db, db_table_t *domain, db_stmt_t **out);
+db_status_t db_domain_check(db_stmt_t *rules, const db_value_t *value);
+db_status_t db_domain_inherit(db_t *db, db_column_t *column);
+db_status_t db_domain_refresh(db_t *db);
+int db_domain_used(db_t *db, const char *domain, const char **table, const char **column);
+db_status_t db_domain_function(db_t *db, const char *domain, const char **function);
+db_status_t db_domain_load(db_t *db, db_table_t *domain);
+db_status_t db_domain_validate(db_t *db, db_table_t *domain);
+int db_has_domain_columns(const db_table_t *t);
+#define DB_HAS_CHECKS(s) (ds_vec_size(&(s)->checks) || ds_vec_size(&(s)->domain_checks))
 /* Parse a stored trigger's text ("TRIGGER ..."); offsets are into text. */
 db_status_t db_trigger_parse(db_t *db, const char *text, db_trigger_def_t *def);
 /* Copy text[start, end) between prefix and suffix, each row variable

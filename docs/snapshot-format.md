@@ -151,6 +151,31 @@ actual timestamp selected by the writer, including in WAL records. Older
 schema encodings retain their original byte layout.
 
 
+### Assertions (0.77.0)
+
+A view record whose text starts with `ASSERTION ` is an assertion: then
+`NOT DEFERRABLE`, `DEFERRABLE INITIALLY IMMEDIATE` or `DEFERRABLE
+INITIALLY DEFERRED`, then ` CHECK (`, the condition and a closing
+parenthesis. Its one column, `holds`, is BOOLEAN. Readers reject other
+forms; readers before 0.77.0 load it as a view that fails when used.
+
+### Domains (0.75.0)
+
+A column of a domain sets bit 7 (value 128) of its type byte. After the
+column's type parameters come the domain's name and one byte: 1 when the
+column's default is the domain's (the column then has a default), else 0.
+The default is written as usual; readers take the domain's current
+default instead once all records are read. Snapshot and WAL table images
+and the ADD COLUMN record (tag 9) use this layout, so tag 9's cell is the
+value existing rows received. A domain is a view record whose text starts
+with `DOMAIN `: the data type, then optionally ` DEFAULT ` and the
+literal, ` NOT NULL`, and for each constraint ` CONSTRAINT "name" CHECK
+(condition)`, for example `DOMAIN INTEGER DEFAULT 1 CONSTRAINT "pos_check"
+CHECK (VALUE > 0)`; its one column, `value`, has the type's code. Readers
+check that the definition parses, that its type matches the column's code,
+and that every column names a domain. Older readers reject the type bit
+and load a domain as a view that fails when used.
+
 ### Intervals (0.68.0)
 
 Column types 10 (INTERVAL YEAR TO MONTH) and 11 (INTERVAL DAY TO SECOND)

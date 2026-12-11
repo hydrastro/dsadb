@@ -561,7 +561,7 @@ static db_status_t rules_for(db_t *db, rules_cache_t *cache, db_table_t *t, db_s
     size_t i;
     db_status_t status;
     *out = NULL;
-    if (!ds_vec_size(&t->checks) && !ds_vec_size(&t->generated)) return DB_OK;
+    if (!ds_vec_size(&t->checks) && !ds_vec_size(&t->generated) && !db_has_domain_columns(t)) return DB_OK;
     for (i = 0; i < ds_vec_size(&cache->tables); i++)
         if (*(db_table_t **)ds_vec_at(&cache->tables, i) == t) {
             *out = *(db_stmt_t **)ds_vec_at(&cache->rules, i);
@@ -604,7 +604,7 @@ static db_status_t acted_row(db_t *db, db_table_t *child, const db_foreign_key_t
     }
     if (rules) {
         status = ds_vec_size(&rules->generated) ? db_generate(rules, row) : DB_OK;
-        if (status == DB_OK && ds_vec_size(&rules->checks)) status = db_check_row(rules, row);
+        if (status == DB_OK && DB_HAS_CHECKS(rules)) status = db_check_row(rules, row);
         if (status != DB_OK) { db_row_destroy(db, row, width); return status; }
     }
     *out = row;
@@ -903,6 +903,14 @@ db_status_t db_check_deferred(db_t *db, const db_foreign_key_t *only)
     return status;
 }
 
+static int assertion_deferrable(const db_table_t *t)
+{
+    const char *condition;
+    size_t length;
+    int deferrable, deferred;
+    return db_assertion_parse(t->view_text, &deferrable, &deferred, &condition, &length) == DB_OK && deferrable;
+}
+
 /* SET CONSTRAINTS {ALL | name, ...} {DEFERRED | IMMEDIATE}. Making a
  * deferred constraint immediate checks it at once; a violation leaves
  * every mode as it was. */
@@ -931,6 +939,11 @@ db_status_t db_set_constraints(db_stmt_t *s)
                 if (!fk->deferrable) return db_fail(db, DB_CONSTRAINT, name->offset, "constraint is not deferrable");
                 found = 1;
             }
+            if (db_is_assertion(t) && !strcmp(t->name, name->name)) {
+                if (!assertion_deferrable(t))
+                    return db_fail(db, DB_CONSTRAINT, name->offset, "constraint is not deferrable");
+                found = 1;
+            }
         }
         if (!found) return db_fail(db, DB_NOT_FOUND, name->offset, "unknown deferrable constraint");
     }
@@ -954,6 +967,17 @@ db_status_t db_set_constraints(db_stmt_t *s)
                     fk->mode_serial = db->transaction_serial;
                     fk->mode_deferred = s->constraints_deferred;
                 }
+            }
+            if (!db_is_assertion(t) || !assertion_deferrable(t)) continue;
+            for (n = 0; n < ds_vec_size(&s->check_defs); n++)
+                if (!strcmp(t->name, ((db_check_def_t *)ds_vec_at(&s->check_defs, n))->name)) break;
+            if (ds_vec_size(&s->check_defs) && n == ds_vec_size(&s->check_defs)) continue;
+            if (pass == 0) {
+                status = db_check_assertions(db, 0, 1, t);
+                if (status != DB_OK) return status;
+            } else {
+                t->mode_serial = db->transaction_serial;
+                t->mode_deferred = s->constraints_deferred;
             }
         }
     }

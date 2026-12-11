@@ -155,6 +155,8 @@ static db_status_t transition_table(db_t *db, const db_table_t *t, const char *n
     for (i = 0; i < width; i++) {
         columns[i] = *(db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i);
         columns[i].primary = columns[i].not_null = columns[i].has_default = columns[i].clock_default = 0;
+        columns[i].domain = NULL;
+        columns[i].domain_default = 0;
         db_value_clear(&columns[i].default_value);
     }
     return db_make_table(db, name, columns, width, out);

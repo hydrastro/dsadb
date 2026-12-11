@@ -52,6 +52,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     int type, test, actual;
     op = ins->op;
     if (op == OP_GROUPING) { *out = DB_INTEGER; return DB_OK; }
+    if (op == OP_DOMAIN) { *out = (int)args[0].u.basic.integer; return DB_OK; }
     if (op >= OP_MR_COLUMN && op <= OP_MR_AGG) return db_match_type(s, ins, out);
     if (op == OP_NEXTVAL || op == OP_CURRVAL || op == OP_SETVAL) {
         const db_table_t *rel;
@@ -665,6 +666,16 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     if (op == OP_SUBQUERY) return db_subquery(stmt, ins->value.u.query, args, ins->offset, out);
     if (op == OP_OVERLAPS) return overlaps(db, ins, args, out);
     if (op == OP_CALL) return db_call_function(stmt, ins, args, out);
+    if (op == OP_DOMAIN) {
+        db_status_t status;
+        status = db_domain_check(ins->value.u.rules, &args[0]);
+        if (status != DB_OK) {
+            db->error.offset = ins->offset;
+            return status;
+        }
+        *out = args[0];
+        return DB_OK;
+    }
     if (op >= OP_MR_COLUMN && op <= OP_MR_AGG) return db_match_value(stmt, ins, out);
     if (op == OP_NEXTVAL || op == OP_CURRVAL || op == OP_SETVAL) {
         db_table_t *rel;

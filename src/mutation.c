@@ -255,6 +255,12 @@ db_status_t db_check_row(db_stmt_t *s, const db_value_t *row)
     db_status_t status;
     char message[96];
     size_t i;
+    for (i = 0; i < ds_vec_size(&s->domain_checks); i++) {
+        const db_domain_rules_t *d;
+        d = (const db_domain_rules_t *)ds_vec_at(&s->domain_checks, i);
+        status = db_domain_check(d->rules, &row[d->column]);
+        if (status != DB_OK) return status;
+    }
     for (i = 0; i < ds_vec_size(&s->checks); i++) {
         check = (db_check_program_t *)ds_vec_at(&s->checks, i);
         status = db_eval(s, check->program, row, &result);
@@ -353,7 +359,7 @@ static db_status_t updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned 
         status = db_generate(stmt, edit->after);
         if (status != DB_OK) return status;
     }
-    return ds_vec_size(&stmt->checks) ? db_check_row(stmt, edit->after) : DB_OK;
+    return DB_HAS_CHECKS(stmt) ? db_check_row(stmt, edit->after) : DB_OK;
 }
 
 db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
@@ -498,7 +504,7 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
         status = db_generate(s, edit.after);
         if (status != DB_OK) { db_row_destroy(s->db, edit.after, width); return status; }
     }
-    if (ds_vec_size(&s->checks)) {
+    if (DB_HAS_CHECKS(s)) {
         status = db_check_row(s, edit.after);
         if (status != DB_OK) { db_row_destroy(s->db, edit.after, width); return status; }
     }

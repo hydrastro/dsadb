@@ -12,7 +12,7 @@ LDFLAGS ?=
 STRICT_CFLAGS = -std=c89 -pedantic-errors -Wall -Wextra -Werror \
   -Wdeclaration-after-statement -Wstrict-prototypes -Wmissing-prototypes
 INCLUDES = -Iinclude -Isrc $(DSA_CFLAGS)
-SOURCES = src/catalog.c src/information_schema.c src/string.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c
+SOURCES = src/catalog.c src/information_schema.c src/string.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c
 OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
 
 .PHONY: all test check-headers test-differential bench clean install deps
@@ -111,6 +111,9 @@ test-differential: all
 	cd tests && $(PYTHON) views.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	cd tests && $(PYTHON) instead.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	cd tests && $(PYTHON) match.py $(abspath $(BUILD_DIR)/libdsadb.so)
+	cd tests && $(PYTHON) domains.py $(abspath $(BUILD_DIR)/libdsadb.so)
+	cd tests && $(PYTHON) match_predicate.py $(abspath $(BUILD_DIR)/libdsadb.so)
+	cd tests && $(PYTHON) assertions.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/cli.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/live_cli.py $(abspath $(BUILD_DIR)/dsadb)
 
