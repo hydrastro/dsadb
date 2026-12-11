@@ -1,5 +1,65 @@
 # Benchmarking DSADB
 
+## The complete benchmark: everything in one run
+
+```sh
+nix run .#benchmark-complete                       # 10,000 and 100,000 rows
+nix run .#benchmark-complete -- --quick            # 1,000 rows, short budgets
+nix run .#benchmark-complete -- --full             # 1,000 to 1,000,000 rows
+nix run .#benchmark-complete -- --embedded         # no servers
+nix run .#benchmark-complete -- --help             # every option
+make bench-complete BENCH_ARGS="--rows 10000"      # without Nix
+```
+
+`complete.py` loads the same seeded data set into every engine it finds
+and measures each workload on each, in one process, then writes under
+`bench/results/<UTC time>-complete-*/`:
+
+| File | Contents |
+| --- | --- |
+| `report.html` | Self-contained report: summary ratios, a table and a log-scale chart per section and scale, durable commits, concurrency, load, open and native results, problems, settings and every query's SQL |
+| `summary.md`, `summary.csv` | The same numbers as text |
+| `results.jsonl` | One record per case and engine: status, ops, p50/p95/p99, mean, rate, and the SQL |
+| `meta.json` | Host, CPU, versions and arguments |
+
+Engines: `dsadb` (in memory, Python module), `dsadb-paged` (a snapshot
+written by `Connection.save` and opened as a paged reader), `sqlite` (in
+memory), `sqlite-file` (the same data in a read-only file), `postgres` and
+`mariadb` (when `PG_DSN` and `MARIADB_DEFAULTS` name servers; the Nix app
+starts private ones with durable settings). Choose with `--engines`.
+
+Sections (`--sections`): `load`, `key`, `scan`, `group`, `distinct`,
+`sort`, `join`, `subquery`, `window`, `set`, `string`, `write`, `durable`,
+`concurrency`, `open`, `native`. Reads run 67 cases at each `--rows`
+scale; each case warms up, then runs until `--min-ops` and the
+`--seconds` budget are met (slow statements run fewer times), with
+parameters drawn from a seeded sequence that every engine shares. The
+warm-up's and the first runs' results are compared with the first engine
+that answered; values are compared after canonicalization (integral
+decimals and floats as integers, booleans as 0 and 1). Writes run the
+same fixed operations on each engine and then compare `COUNT(*)`,
+`SUM(a)` and `SUM(id % 1000)` between engines that ran the same
+statements (MERGE is skipped where the engine has none). Durable commits
+use a DSADB live directory, SQLite in WAL mode with `synchronous=FULL`,
+PostgreSQL defaults and MariaDB with `innodb_flush_log_at_trx_commit=1`
+and `sync_binlog=1`. Concurrency spawns 1, 2, 4 (and 8 on larger hosts)
+reader processes that share a DSADB snapshot, a SQLite file or a server,
+and reports total operations per second from a common start barrier.
+
+Every statement has a `--timeout` (20 s): DSADB uses the module's
+`timeout`, SQLite a progress handler, PostgreSQL `statement_timeout` and
+MariaDB `max_statement_time`; a case over it is reported as `timeout`. A
+mismatch or an error is reported in the summary and does not stop the run.
+
+The summary's ratio for each engine is the geometric mean, over the
+cases both ran, of that engine's median latency divided by DSADB's: above
+1 DSADB is faster. Latency includes each engine's Python interface:
+binding, execution, fetching every row and, for servers, the socket round
+trip. The native section runs `bench/embedded.c` (`dsadb-bench`,
+`sqlite-bench`) for engine-only latencies.
+
+Older single-purpose runners follow.
+
 ## Indexed subqueries
 
 Run `nix run .#benchmark-subqueries` from the repository root. The command

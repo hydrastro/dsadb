@@ -94,6 +94,34 @@ the block it reads, unpinned blocks are released above a quarter of the
 limit and before any allocation would fail. Sorting orders pointers to
 records with a stable merge sort and then permutes the records in place.
 
+## Primary key order and expression evaluation
+
+Resident tables find rows by primary key through a hash map, which has
+no order, and rows live in insertion order. Rather than maintain a second
+index on every write, the ordered key view is a cache: a sorted array of
+keys built by the first statement that wants key order and extended by
+inserts, with out-of-order keys parked until the next reader merges them.
+It holds keys, not slots, and the hash map decides membership, so
+deletions, rollbacks that pop rows and vacuums that move slots need no
+maintenance; only restoring an old key set wholesale (rolling back
+TRUNCATE) drops it. Too many pending or stale keys drop or rebuild it. It
+is therefore cheap for tables never read in key order and never wrong
+for tables that are, and failing to build it only costs the scan it would
+have saved. A real ordered index (CREATE INDEX on ranges) remains a
+later step.
+
+INTEGER programs: most filters and computed columns over INTEGER columns
+are arithmetic, comparisons and logic. Running them on machine integers
+avoids copying 32-byte values through the general interpreter's stack.
+The general interpreter remains the definition: the fast path declines
+any value that is not INTEGER, BOOLEAN or NULL and any result whose
+declared type differs, and since evaluation has no side effects a
+declined program simply starts over.
+
+Computed join keys reuse the hash and primary-key probes, which read the
+probe value from a slot of the joined row: the expression's value goes in
+a hidden slot past the visible columns, so probing code is unchanged.
+
 ## Hybrid grouping and SQLSTATE
 
 GROUP BY under a sort memory target hashes groups into a map while its

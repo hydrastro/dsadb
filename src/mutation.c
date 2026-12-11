@@ -124,15 +124,22 @@ void db_release_change(db_t *db, db_change_t *change, int keep_after)
 
 /* Index capacity already covers the original row count. Forward changes
  * keep or reduce that count. Undo runs in reverse statement order and
- * the map retains its capacity on deletion. Neither pass needs a resize. */
-static ds_status_t change_key(db_table_t *t, const db_value_t *row, size_t pos, int add)
+ * the map retains its capacity on deletion. Neither pass needs a resize.
+ * An added key that the other version of the row already had is noted
+ * nowhere else: the ordered key view holds it already. */
+static ds_status_t change_key(db_t *db, db_table_t *t, const db_value_t *row, const db_value_t *other,
+                              size_t pos, int add)
 {
-    db_key_t key;
+    db_key_t key, previous;
     if (row == NULL) return DS_OK;
     db_primary_key(&row[t->primary],&key);
     if (add) {
-        db_note_key(t, &key);
-        return ds_rh_map_insert(&t->index, &key, &pos);
+        ds_status_t rc;
+        rc = ds_rh_map_insert(&t->index, &key, &pos);
+        if (rc == DS_OK && (!other || !db_primary_key(&other[t->primary], &previous) ||
+                            db_key_compare(&key, &previous) != 0))
+            db_note_key(db, t, &key);
+        return rc;
     }
     return ds_rh_map_remove(&t->index, &key, NULL);
 }
@@ -187,14 +194,15 @@ db_status_t db_apply_edits(db_t *db, db_change_t *change, int reverse)
     }
     if (t->primary != DB_NONE) {
         for (i = 0; i < n; i++)
-            change_key(t, reverse ? edits[i].after : edits[i].before, edits[i].position, 0);
+            change_key(db, t, reverse ? edits[i].after : edits[i].before, NULL, edits[i].position, 0);
         for (i = 0; i < n; i++) {
-            rc = change_key(t, reverse ? edits[i].before : edits[i].after, edits[i].position, 1);
+            rc = change_key(db, t, reverse ? edits[i].before : edits[i].after,
+                            reverse ? edits[i].after : edits[i].before, edits[i].position, 1);
             if (rc != DS_OK) {
                 for (j = 0; j < i; j++)
-                    change_key(t, reverse ? edits[j].before : edits[j].after, edits[j].position, 0);
+                    change_key(db, t, reverse ? edits[j].before : edits[j].after, NULL, edits[j].position, 0);
                 for (j = 0; j < n; j++)
-                    change_key(t, reverse ? edits[j].after : edits[j].before, edits[j].position, 1);
+                    change_key(db, t, reverse ? edits[j].after : edits[j].before, NULL, edits[j].position, 1);
                 if (ds_vec_size(&t->uniques) || ds_vec_size(&t->indexes))
                     (void)unique_edits(db, t, edits, n, !reverse);
                 if (rc == DS_EXISTS) return db_fail(db, DB_CONSTRAINT, 0, "duplicate primary key");
@@ -564,7 +572,7 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
                 return status;
             }
         }
-        if (t->primary != DB_NONE) db_note_key(t, &key);
+        if (t->primary != DB_NONE) db_note_key(s->db, t, &key);
         t->last_id = slot.id;
         *incoming = NULL; /* The table now owns this pending row. */
         return DB_OK;

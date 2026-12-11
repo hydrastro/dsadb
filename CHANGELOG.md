@@ -1,3 +1,36 @@
+# 0.89.0 — the complete benchmark, primary key order, faster expressions
+
+- `bench/complete.py` (`nix run .#benchmark-complete`, `make
+  bench-complete`): every workload against DSADB in memory, DSADB as a
+  paged snapshot reader, SQLite in memory and on a read-only file,
+  PostgreSQL and MariaDB, in one run with verified results: load, key
+  access, scans, grouping, DISTINCT, sorting, joins, subqueries, windows,
+  set operations, strings, writes, durable commits, concurrent readers,
+  opening, the native harness. Writes `report.html`, `summary.md`,
+  `summary.csv` and `results.jsonl`. `bench/complete.sh` starts private
+  servers (`servers.sh` mode `complete`) and falls back to the embedded
+  engines when they cannot start.
+- Ordered key view of INTEGER and BIGINT primary keys (`keyorder.c`):
+  built on first use, extended by `db_note_key`, merged and rebuilt
+  lazily, dropped on TRUNCATE and layout changes, checked by the
+  integrity check. Key ranges of any length and one-sided ranges read
+  their rows through it (SELECT, UPDATE, DELETE), and ORDER BY the key
+  under a row limit stops after the limit (`TOP-N IN PRIMARY KEY ORDER`).
+- INTEGER programs (value.c): arithmetic, comparisons, logic, IS tests,
+  ABS, MOD, NULLIF, CASE and COALESCE over INTEGER and BOOLEAN values run
+  on machine integers; other values fall back to the interpreter.
+- Computed join keys: `right_column = expression of earlier columns`
+  probes a hash join or the right primary key with the expression's
+  value, computed once per prefix into a hidden joined-row slot.
+- Sorts skip input that is already in order.
+- Python module: `Connection.save(path)`, `timeout` (connect argument and
+  attribute; CANCELLED with SQLSTATE 57014) and `integrity_check()`.
+- Tests: `tests/key_order.py` (random workloads with out-of-order keys,
+  deletes, key updates, rollbacks, savepoints and TRUNCATE against SQLite),
+  `tests/evaluation.py` (INTEGER programs against the interpreter and
+  SQLite; computed-key joins of every kind against SQLite), a C test with
+  allocation failures throughout the key view, and module tests.
+
 # 0.88.0 — SQLSTATE codes, hybrid hash grouping
 
 - SQLSTATE for every failure (SQL:2023 24.1): `db_error_t.sqlstate`,

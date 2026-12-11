@@ -127,6 +127,7 @@ void db_table_destroy(db_t *db, db_table_t *table)
         if (!column->domain_default) db_value_release(db, &column->default_value);
     }
     db_disk_drop(db, table);
+    db_key_order_drop(db, table);
     db_destroy_checks(db, &table->checks);
     db_unique_destroy(db, table);
     db_free(db, table->view_text);
@@ -636,6 +637,7 @@ static void restart_cursor(db_stmt_t *stmt)
     stmt->position = stmt->matched = stmt->emitted = stmt->changes = 0;
     stmt->point_row = DB_NONE; stmt->cancelled = 0;
     stmt->covered_count = stmt->filtered_prefixes = 0;
+    stmt->key_cursor = 0;
     if (stmt->point_columns) return;
     stmt->limit_left_id = 0;
     stmt->join_floor = stmt->drain_join = 0;
@@ -663,6 +665,7 @@ void db_reset(db_stmt_t *stmt)
     if (stmt->key_range) {
         db_free(stmt->db, stmt->probe_slots);
         stmt->probe_slots = NULL;
+        stmt->key_slot_capacity = 0;
     }
     if (stmt->insert_source) db_reset(stmt->insert_source);
     if (stmt->vectors != NULL) {
@@ -1106,7 +1109,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             if (ds_status != DS_OK) {
                 status = db_fail(db, DB_ERROR, 0, "reserved index insertion failed"); goto done;
             }
-            db_note_key(table, &key);
+            db_note_key(db, table, &key);
             published++;
         }
     }
@@ -2763,7 +2766,7 @@ db_status_t db_publish_rows(db_t *db, db_table_t *t, ds_vec_t *rows)
             at = position + i;
             db_primary_key(&row[t->primary], &key);
             ds_rh_map_insert(&t->index, &key, &at);
-            db_note_key(t, &key);
+            db_note_key(db, t, &key);
         }
         db_unique_publish(t, row, position + i);
     }
@@ -4034,34 +4037,110 @@ static db_status_t probe_index(db_stmt_t *s)
     return DB_OK;
 }
 
+/* Room for n candidate slots of a key range; 0 when memory is short. */
+static int reserve_key_slots(db_stmt_t *s, size_t n)
+{
+    size_t capacity;
+    if (n <= s->key_slot_capacity && s->probe_slots) return 1;
+    capacity = n < KEY_RANGE_PROBES ? KEY_RANGE_PROBES : n;
+    db_free(s->db, s->probe_slots);
+    s->key_slot_capacity = 0;
+    s->probe_slots = (size_t *)db_calloc(s->db, capacity, sizeof(size_t));
+    if (!s->probe_slots) { db_clear_error(s->db); return 0; }
+    s->key_slot_capacity = capacity;
+    return 1;
+}
+
+/* The bounds of the statement's primary-key range for this run: 0 when it
+ * cannot use the ordered key view, -1 when the range is empty. */
+static int key_bounds(db_stmt_t *s, db_value_t *lo, db_value_t *hi)
+{
+    db_value_t swap;
+    lo->type = hi->type = DB_NULL;
+    if (s->page_key_lower) {
+        *lo = bound_value(s, s->page_key_lower);
+        if (lo->type == DB_NULL) return -1;
+        if (!db_is_numeric(lo->type)) return 0;
+    }
+    if (s->page_key_upper) {
+        *hi = bound_value(s, s->page_key_upper);
+        if (hi->type == DB_NULL) return -1;
+        if (!db_is_numeric(hi->type)) return 0;
+    }
+    if (s->page_key_lower && s->page_key_upper && db_compare_values(lo, hi) > 0) {
+        if (!s->page_key_symmetric) return -1;
+        swap = *lo; *lo = *hi; *hi = swap;
+    }
+    return 1;
+}
+
+/* The positions of the ordered key view inside the statement's bounds. */
+static void key_positions(db_stmt_t *s, const db_value_t *lo, const db_value_t *hi,
+                          size_t *first, size_t *end)
+{
+    db_key_order_t *o;
+    o = s->table->key_order;
+    *first = s->page_key_lower ? db_key_order_find(s->table, lo, s->page_lo_open, 0) : 0;
+    *end = s->page_key_upper ? db_key_order_find(s->table, hi, s->page_hi_open, 1) : ds_vec_size(&o->keys);
+    if (*end < *first) *end = *first;
+}
+
+/* A longer or one-sided key range: collect the live slots of the keys in
+ * range when they are at most half the table; a scan reads fewer cells
+ * otherwise. Keys ascend, so rows inserted in key order already give
+ * ascending slots; other slots are sorted unless key order is wanted. */
+static void slice_key_range(db_stmt_t *s, const db_value_t *lo, const db_value_t *hi)
+{
+    db_table_t *t;
+    const db_key_t *keys;
+    size_t first, end, i, live, *slot;
+    int sorted;
+    t = s->table;
+    if (db_key_order_ready(s->db, t) != DB_OK) { db_clear_error(s->db); return; }
+    key_positions(s, lo, hi, &first, &end);
+    live = ds_rh_map_size(&t->index);
+    if (end - first > KEY_RANGE_PROBES && end - first > live / 2) return;
+    if (!reserve_key_slots(s, end - first)) return;
+    keys = (const db_key_t *)ds_vec_data(&t->key_order->keys);
+    sorted = 1;
+    for (i = first; i < end; i++) {
+        slot = (size_t *)ds_rh_map_get(&t->index, &keys[i]);
+        if (!slot) continue;
+        if (s->probe_count && *slot < s->probe_slots[s->probe_count - 1]) sorted = 0;
+        s->probe_slots[s->probe_count++] = *slot;
+    }
+    if (!sorted && !s->key_order_plan)
+        qsort(s->probe_slots, s->probe_count, sizeof(size_t), compare_slots);
+    s->range_active = 1;
+}
+
 static void probe_key_range(db_stmt_t *s)
 {
-    db_value_t lo, hi, swap;
+    db_value_t lo, hi;
     db_key_t first, last;
     size_t i, count, *slot;
-    int cmp, exact, sorted;
+    int exact, sorted, usable;
     s->range_active = s->probe_exact = 0;
     s->probe_count = 0;
-    lo = bound_value(s, s->page_key_lower);
-    hi = bound_value(s, s->page_key_upper);
-    if (lo.type == DB_NULL || hi.type == DB_NULL) {
+    usable = key_bounds(s, &lo, &hi);
+    if (usable < 0) {
         s->range_active = 1;
         return;
     }
-    cmp = db_compare_values(&lo, &hi);
-    if (cmp > 0) {
-        if (!s->page_key_symmetric) { s->range_active = 1; return; }
-        swap = lo; lo = hi; hi = swap;
+    if (!usable) return;
+    if (!s->page_key_lower || !s->page_key_upper ||
+        !db_primary_key(&lo, &first) || !db_primary_key(&hi, &last)) {
+        slice_key_range(s, &lo, &hi);
+        return;
     }
-    if (!db_primary_key(&lo, &first) || !db_primary_key(&hi, &last)) return;
     count = key_distance(&first, &last) + 1;
     if (s->page_lo_open) { advance_key(&first); count--; }
     if (s->page_hi_open && count) count--;
-    if (count > KEY_RANGE_PROBES || count > ds_vec_size(&s->table->rows)) return;
-    if (!s->probe_slots && count) {
-        s->probe_slots = (size_t *)db_alloc(s->db, KEY_RANGE_PROBES * sizeof(size_t));
-        if (!s->probe_slots) { db_clear_error(s->db); return; }
+    if (count > KEY_RANGE_PROBES || count > ds_vec_size(&s->table->rows)) {
+        slice_key_range(s, &lo, &hi);
+        return;
     }
+    if (count && !reserve_key_slots(s, KEY_RANGE_PROBES)) return;
     sorted = 1;
     for (i = 0; i < count; i++) {
         slot = (size_t *)ds_rh_map_get(&s->table->index, &first);
@@ -4079,6 +4158,28 @@ static void probe_key_range(db_stmt_t *s)
             (s->where->op == OP_BETWEEN || s->where->op == OP_BETWEEN_SYMMETRIC);
     s->range_active = 1;
     s->probe_exact = exact && !ds_vec_size(&s->joins);
+}
+
+/* ORDER BY the primary key under a row limit: walk the ordered key view
+ * from the near end of the key range; the output operator stops once the
+ * limit is met. Returns 0 to fall back to a scan. */
+static int start_key_cursor(db_stmt_t *s)
+{
+    db_value_t lo, hi;
+    int usable;
+    s->key_cursor = 0;
+    s->range_active = s->probe_exact = 0;
+    s->probe_count = 0;
+    usable = key_bounds(s, &lo, &hi);
+    if (!usable) return 0;
+    if (usable > 0 && db_key_order_ready(s->db, s->table) != DB_OK) {
+        db_clear_error(s->db);
+        return 0;
+    }
+    s->key_first = s->key_end = 0;
+    if (usable > 0) key_positions(s, &lo, &hi, &s->key_first, &s->key_end);
+    s->key_cursor = s->key_order_plan;
+    return 1;
 }
 
 static db_status_t execute_statement(db_stmt_t *stmt)
@@ -4280,7 +4381,8 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     if (stmt->kind == ST_SELECT && !stmt->explain_only &&
         (stmt->limit_parameter || stmt->offset_parameter))
         db_plan_select_window(stmt);
-    if (stmt->key_range && !stmt->explain_only) probe_key_range(stmt);
+    if (stmt->key_order_plan && stmt->keep && !stmt->explain_only && start_key_cursor(stmt)) ;
+    else if (stmt->key_range && !stmt->explain_only) probe_key_range(stmt);
     if (stmt->auto_value && !stmt->explain_only) {
         status = probe_auto_index(stmt);
         if (status != DB_OK) goto failed;

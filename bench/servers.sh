@@ -20,7 +20,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-if [[ $BENCH_MODE == durable || $BENCH_MODE == scaling ]]; then
+if [[ $BENCH_MODE == durable || $BENCH_MODE == scaling || $BENCH_MODE == complete ]]; then
     root=${DSADB_BENCH_DATA:-"$results"}
     mkdir -p "$root"
     storage=$(mktemp -d "$root/dbms-data.XXXXXXXX")
@@ -39,7 +39,7 @@ if [[ $engine == postgres || $engine == both ]]; then
 fi
 if [[ $engine == mariadb || $engine == both ]]; then
     maria_options=()
-    if [[ $BENCH_MODE == durable || $BENCH_MODE == scaling ]]; then maria_options+=(--innodb-flush-log-at-trx-commit=1 --sync-binlog=1); fi
+    if [[ $BENCH_MODE == durable || $BENCH_MODE == scaling || $BENCH_MODE == complete ]]; then maria_options+=(--innodb-flush-log-at-trx-commit=1 --sync-binlog=1); fi
     mariadb-install-db --no-defaults --basedir="$MARIADB_BASE" --datadir="$storage/maria" --auth-root-authentication-method=normal > "$results/maria-init.log"
     mariadbd --no-defaults "${maria_options[@]}" --basedir="$MARIADB_BASE" --datadir="$storage/maria" --socket="$work/mysql.sock" --pid-file="$work/mysql.pid" --skip-networking > "$results/maria.log" 2>&1 &
     maria_pid=$!
@@ -58,7 +58,7 @@ if [[ $engine == mariadb || $engine == both ]]; then
     export MARIADB_DEFAULTS="$work/client.cnf"
     printf '[client]\nuser=root\nsocket=%s/mysql.sock\ndatabase=bench\n' "$work" > "$MARIADB_DEFAULTS"
 fi
-if [[ $BENCH_MODE == scaling ]]; then
+if [[ $BENCH_MODE == scaling || $BENCH_MODE == complete ]]; then
     "$@"
     exit 0
 fi

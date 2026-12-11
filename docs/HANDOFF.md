@@ -1,3 +1,40 @@
+# Continuing from 0.88.0
+
+The complete benchmark is `bench/complete.py`: engines are classes with
+`execute`, `executemany`, `set_timeout`; cases are `Case(section, name,
+sql, params)` in `READ_CASES` (SQL per engine family is a dict when
+spellings differ); `time_case` keeps the warm-up's and the first timed
+runs' results for verification against the first engine that answered.
+`complete.sh` wraps it with `servers.sh` (mode `complete`); the flake app
+`benchmark-complete` supplies servers, drivers and the native harness.
+
+Ordered key view (`keyorder.c`): `db_note_key` (numeric.c) now takes the
+handle and calls `db_key_order_note` when a view exists. Every path that
+puts a key into the primary-key map goes through `db_note_key`, except
+TRUNCATE's rollback, which drops the view (`db_finish_truncate`).
+`change_key` (mutation.c) skips the note when the row's key did not
+change. Readers call `db_key_order_ready`, then map positions to slots
+through the hash map, skipping missing keys. `probe_key_range` (db.c)
+uses `slice_key_range` for long or one-sided ranges (plan_key_range's
+`one_sided` pass runs after secondary indexes are planned);
+`start_key_cursor` drives `key_cursor_next` (select.c) for
+`key_order_plan` statements with a top-N, and `materialize` stops once
+the heap is full. The view is a cache: an allocation failure drops it.
+
+Expressions: `db_eval` tries `eval_integer` first (`int_state` caches
+eligibility per program; `integer_range` runs postfix ranges,
+`integer_node` the operand tree of lazy programs, using the `first` and
+`plain` fields db_check_program now fills in `db_operand_links_t`).
+Computed join keys: `plan_computed_key` (plan.c) compiles the
+expression, registers a key with a placeholder slot, and
+`place_computed_keys` renumbers placeholders past `input_width` once all
+joins are bound; `compute_keys` (select.c) fills them when a join stage
+starts a prefix.
+
+Not yet done: an automatic index for correlated subqueries over paged
+tables, block-cache use by paged join probes and IN lists, TEXT in the
+INTEGER evaluator, schemas, temporary tables.
+
 # Continuing from 0.87.0
 
 SQLSTATE: `db_fail` (memory.c) calls `db_classify_error` (sqlstate.c),

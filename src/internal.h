@@ -220,7 +220,17 @@ typedef struct db_table {
     ds_vec_t generated;            /* db_generated_t, in column order. */
     ds_vec_t foreign_keys;         /* db_foreign_key_t *, this table as the child. */
     ds_vec_t indexes;              /* db_index_t * */
+    struct db_key_order *key_order; /* Ordered key view (keyorder.c), or NULL. */
 } db_table_t;
+
+/* The INTEGER primary keys of a resident table in ascending order, built
+ * when a statement first wants key order and kept current by inserts.
+ * The primary-key map stays the authority: readers skip a key it lacks. */
+typedef struct db_key_order {
+    ds_vec_t keys;                 /* db_key_t, strictly ascending. */
+    ds_vec_t pending;              /* db_key_t stored out of order, unsorted. */
+    unsigned long version;         /* The table layout the view was built for. */
+} db_key_order_t;
 
 /* One allocation holds the counted TEXT payloads of a retained tuple. */
 typedef struct db_text_block {
@@ -447,6 +457,8 @@ typedef struct db_instruction {
 
 typedef struct db_operand_links {
     size_t child, sibling;
+    size_t first;                  /* The subtree's first instruction. */
+    int plain;                     /* No CASE or COALESCE inside: postfix order suffices. */
 } db_operand_links_t;
 
 /* A filter that is a conjunction of up to DB_FAST_TERMS comparisons of
@@ -467,6 +479,7 @@ typedef struct db_program {
     int lazy;
     db_operand_links_t *links;
     int fast_state;                /* 0 unexamined, 1 fast conjunction, 2 interpreted */
+    int int_state;                 /* 0 unexamined, 1 INTEGER program, 2 general */
     size_t fast_count;
     db_fast_term_t fast[DB_FAST_TERMS];
 } db_program_t;
@@ -701,7 +714,17 @@ typedef struct db_join {
     db_expr_t *lateral_refs;
     db_program_t **lateral;
     int lateral_stale;
+    /* An equality between a right column and an expression of earlier
+     * columns probes with the expression's value, computed once per
+     * prefix into a hidden slot past the joined row's columns. */
+    struct db_join_computed *computed;
 } db_join_t;
+
+typedef struct db_join_computed {
+    struct db_program *program;
+    size_t slot;
+    struct db_join_computed *next;
+} db_join_computed_t;
 
 typedef struct db_star_edit {
     char *name, *output_name;
@@ -995,6 +1018,7 @@ struct db_stmt {
     unsigned long left_id, limit_left_id;
     int lookup_row_id, id_order; /* -1 descending, +1 ascending, 0 unspecified. */
     size_t left_width, input_width, join_depth;
+    size_t computed_slots;         /* Hidden joined-row slots of computed join keys. */
     size_t drain_join, join_floor;
     int preserves_right, transient_rows;
     db_value_t *joined_row;
@@ -1062,6 +1086,9 @@ struct db_stmt {
     size_t emitted;
     size_t changes;
     int key_range;                 /* Try bounded resident key probes on execution. */
+    int key_order_plan;            /* ORDER BY the INTEGER primary key leads: 1 ASC, -1 DESC. */
+    int key_cursor;                /* This run reads keys key_first..key_end: 1 up, -1 down. */
+    size_t key_first, key_end, key_slot_capacity;
     int range_active, count_blocks;
     size_t covered_count;          /* Matched live rows represented by whole page ranges. */
     db_expr_t **probe_list;
@@ -1267,7 +1294,14 @@ unsigned long db_numeric_hash(const db_value_t *value);
 db_status_t db_numeric_op(db_t *db, db_op_t op, const db_value_t *a,
                           const db_value_t *b, size_t offset, db_value_t *out);
 int db_primary_key(const db_value_t *v, db_key_t *out);
-void db_note_key(db_table_t *t, const db_key_t *key);
+void db_note_key(db_t *db, db_table_t *t, const db_key_t *key);
+int db_key_compare(const db_key_t *a, const db_key_t *b);
+/* keyorder.c: the ordered key view. */
+void db_key_order_note(db_t *db, db_table_t *t, const db_key_t *key);
+void db_key_order_drop(db_t *db, db_table_t *t);
+db_status_t db_key_order_ready(db_t *db, db_table_t *t);
+size_t db_key_order_find(const db_table_t *t, const db_value_t *bound, int open, int upper);
+db_status_t db_key_order_check(db_t *db, db_table_t *t);
 db_status_t db_next_key(db_t *db, db_table_t *t, db_key_t *next, db_value_t *out);
 void db_decode_bigint(const db_key_t *key, db_value_t *out);
 void db_key_config(db_t *db, ds_rh_map_config_t *config);

@@ -316,11 +316,22 @@ static int radix_run(db_stmt_t *s)
     return 1;
 }
 
+/* Input that arrives in order, such as rows read in primary key order,
+ * needs no sort. Unordered input fails this check within a few rows. */
+static int in_order(db_stmt_t *s)
+{
+    size_t i, count;
+    count = ds_vec_size(&s->results);
+    for (i = 1; i < count; i++)
+        if (db_compare_order(ds_vec_at(&s->results, i - 1), ds_vec_at(&s->results, i), s) > 0) return 0;
+    return 1;
+}
+
 static void sort_run(db_stmt_t *s)
 {
     size_t read, keep, count;
     void *row, *previous;
-    if (!radix_run(s)) db_sort_records(s->db, &s->results, db_compare_order, s);
+    if (!in_order(s) && !radix_run(s)) db_sort_records(s->db, &s->results, db_compare_order, s);
     count = ds_vec_size(&s->results);
     if (!s->sorted_distinct || count < 2) return;
     keep = 1;

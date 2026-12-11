@@ -76,7 +76,7 @@
 
           dsadb = pkgs.stdenv.mkDerivation {
             pname = "dsadb";
-            version = "0.88.0";
+            version = "0.89.0";
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter = path: type:
@@ -173,6 +173,22 @@
               export MARIADB_BASE=${pkgs.mariadb}
               export DSADB_SETUP_LOCAL_SERVERS=1
               exec python ${benchScripts}/parallel.py --engines dsadb sqlite postgres mariadb "$@"
+            '';
+          };
+          # Every workload against every engine in one run: private
+          # PostgreSQL and MariaDB servers, the native C harness, reports.
+          benchmark-complete = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-complete";
+            runtimeInputs = [ pkgs.bash pkgs.coreutils pkgs.postgresql pkgs.mariadb packages.nativeBench
+              (pkgs.python3.withPackages (ps: [ ps.psycopg ps.pymysql ])) ];
+            text = ''
+              export BENCH_SRC=${benchScripts}
+              export DSADB_LIB=${packages.dsadb}/lib/libdsadb.so
+              ${modulePath}
+              export MARIADB_BASE=${pkgs.mariadb}
+              export DSADB_NATIVE_BENCH=${packages.nativeBench}/bin/dsadb-bench
+              export SQLITE_NATIVE_BENCH=${packages.nativeBench}/bin/sqlite-bench
+              exec bash ${benchScripts}/complete.sh "$@"
             '';
           };
           benchmark-embedded = runner "embedded";

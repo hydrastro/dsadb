@@ -146,11 +146,33 @@ static db_value_t *right_candidate(db_join_t *join, const db_value_t *row, size_
     return NULL;
 }
 
+/* Rows in primary key order through the ordered key view; the key map
+ * gives each key's slot and skips keys no longer stored. */
+static db_status_t key_cursor_next(db_stmt_t *s, const db_value_t **row)
+{
+    const db_key_t *keys;
+    size_t *slot, k, total;
+    total = s->key_end - s->key_first;
+    while (s->position < total) {
+        if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+        k = s->key_cursor > 0 ? s->key_first + s->position : s->key_end - 1 - s->position;
+        s->position++;
+        keys = (const db_key_t *)ds_vec_data(&s->table->key_order->keys);
+        slot = (size_t *)ds_rh_map_get(&s->table->index, &keys[k]);
+        if (!slot) continue;
+        *row = db_slot(s->table, *slot)->row;
+        s->left_id = db_slot(s->table, *slot)->id;
+        return DB_ROW;
+    }
+    return DB_DONE;
+}
+
 static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
 {
     size_t first, total, i;
     if (s->compound) return db_set_next(s, row);
     if (s->table && s->table->disk) return db_disk_next(s, row);
+    if (s->key_cursor) return key_cursor_next(s, row);
     if (s->series) {
         db_series_t *g;
         if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
@@ -332,6 +354,25 @@ static db_status_t next_candidate(db_stmt_t *s, db_join_t *join,
     return DB_ROW;
 }
 
+/* The probe values of computed join keys for the current prefix. An
+ * empty resident right input needs none: nothing can match. */
+static db_status_t compute_keys(db_stmt_t *s, db_join_t *join)
+{
+    db_join_computed_t *computed;
+    db_table_t *input;
+    db_status_t status;
+    input = join_input(join);
+    for (computed = join->computed; computed; computed = computed->next) {
+        if (!join->table->disk && ds_vec_size(&input->rows) == input->holes) {
+            db_value_clear(&s->joined_row[computed->slot]);
+            continue;
+        }
+        status = db_eval(s, computed->program, s->joined_row, &s->joined_row[computed->slot]);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
 /* Resume the deepest join after a yield. A LEFT input can produce exactly
  * one null-extended row after all its right candidates fail ON. WHERE is
  * evaluated after ON matching and null extension for each required prefix. */
@@ -373,6 +414,10 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
             status = db_lateral_source(s, join);
             if (status != DB_OK) return status;
             join->lateral_stale = 0;
+        }
+        if (join->computed && !join->position && !join->extended) {
+            status = compute_keys(s, join);
+            if (status != DB_OK) return status;
         }
         if (!join->extended && (join->probe == DB_NONE || join->nulls_match ||
                                s->joined_row[join->probe].type != DB_NULL)) {
@@ -1542,7 +1587,7 @@ static size_t top_column(db_stmt_t *s)
     db_instruction_t *ins;
     db_projection_t *projections;
     if (s->series || !s->keep || !s->table || s->table->disk || s->distinct || s->predicate || s->with_ties ||
-        s->windowed || ds_vec_size(&s->joins) || ds_vec_size(&s->order) != 1) return DB_NONE;
+        s->windowed || s->key_cursor || ds_vec_size(&s->joins) || ds_vec_size(&s->order) != 1) return DB_NONE;
     projections = (db_projection_t *)ds_vec_data(&s->projections);
     for (i=0; i<ds_vec_size(&s->projections); i++) {
         program = projections[i].program;
@@ -1612,6 +1657,9 @@ static db_status_t materialize(db_stmt_t *s)
         while ((status = source_next(s, &row)) == DB_ROW) {
             status = append_result(s, row);
             if (status != DB_OK) return status;
+            /* Rows arrive in the order of the leading, unique sort key:
+             * none after a full top-N set can enter it. */
+            if (s->key_cursor && ds_min_max_heap_size(&s->best) == s->keep) break;
         }
         if (status == DB_DONE) status = DB_OK;
     }

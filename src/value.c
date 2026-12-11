@@ -82,14 +82,20 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
         if (top < arity) return db_fail(stmt->db, DB_ERROR, 0, "invalid expression program");
         if (program->links) {
             /* Operators without operands, such as pattern references, have no children. */
+            int plain;
+            plain = ins->op != OP_CASE && ins->op != OP_SIMPLE_CASE && ins->op != OP_EXTENDED_CASE &&
+                    ins->op != OP_COALESCE;
             child = DB_NONE;
             for (j = top; j > top - arity; j--) {
                 size_t root;
                 root = stmt->stack[j-1].u.basic.text.size;
                 program->links[root].sibling = child;
+                if (!program->links[root].plain) plain = 0;
                 child = root;
             }
             program->links[i].child = child;
+            program->links[i].first = child == DB_NONE ? i : program->links[child].first;
+            program->links[i].plain = plain;
         }
         if (ins->op >= OP_ABS) {
             db_status_t status;
@@ -623,6 +629,305 @@ static db_status_t eval_branch(db_stmt_t *s, const db_program_t *p, const db_val
     return status;
 }
 
+/* INTEGER programs. Arithmetic, comparisons, logic, CASE and COALESCE over
+ * INTEGER and BOOLEAN values run on machine integers, without the copies
+ * and type dispatch of the general interpreter. Any other value hands the
+ * program back to the general interpreter, which also widens results to
+ * other declared types. Errors are raised as the interpreter raises them:
+ * both evaluate the same operations in the same order, and evaluation has
+ * no other effects, so starting over is safe. */
+#define INTEGER_STACK 32
+/* C89 leaves the rounding of negative quotients to the compiler; native
+ * division serves only when it truncates toward zero, as SQL requires. */
+#define TRUNCATING_DIVISION (-7 / 2 == -3 && -7 % 2 == -1)
+
+static int integer_op(db_op_t op, size_t arity, int lazy)
+{
+    if (op == OP_COLUMN || op == OP_LITERAL || op == OP_PARAM || op == OP_OUTER) return 1;
+    if ((op >= OP_NEG && op <= OP_IS_NOT_UNKNOWN) || (op >= OP_ADD && op <= OP_GE) ||
+        op == OP_AND || op == OP_OR) return 1;
+    if (lazy && (op == OP_CASE || op == OP_SIMPLE_CASE || op == OP_COALESCE)) return 1;
+    return (op == OP_ABS && arity == 1) || ((op == OP_MOD || op == OP_NULLIF) && arity == 2);
+}
+
+static int integer_program(const db_program_t *p)
+{
+    const db_instruction_t *code;
+    size_t i, n, top, arity;
+    db_op_t op;
+    code = (const db_instruction_t *)ds_vec_data((ds_vec_t *)&p->code);
+    n = ds_vec_size(&p->code);
+    top = 0;
+    for (i = 0; i < n; i++) {
+        op = code[i].op;
+        arity = op < OP_NEG ? 0 : op < OP_ADD ? 1 : op < OP_ABS ? 2 : code[i].index;
+        if (!integer_op(op, arity, p->links != NULL)) return 0;
+        if (op == OP_LITERAL && code[i].value.type != DB_NULL && code[i].value.type != DB_INTEGER &&
+            code[i].value.type != DB_BOOLEAN) return 0;
+        if (p->links) continue;
+        if (top < arity) return 0;
+        top = top - arity + 1;
+        if (top > INTEGER_STACK) return 0;
+    }
+    return p->links || top == 1;
+}
+
+/* A leaf's value: 0 unless INTEGER, BOOLEAN or NULL. */
+static int integer_leaf(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *row,
+                        long *v, unsigned char *t)
+{
+    const db_value_t *x;
+    if (ins->op == OP_COLUMN) x = row + ins->index;
+    else if (ins->op == OP_PARAM) x = &((const db_parameter_t *)ds_vec_data(&s->parameters))[ins->index].value;
+    else if (ins->op == OP_OUTER) x = &((const db_outer_ref_t *)ds_vec_data(&s->outer_refs))[ins->index].value;
+    else x = &ins->value;
+    if (x->type != DB_INTEGER && x->type != DB_BOOLEAN && x->type != DB_NULL) return 0;
+    *t = (unsigned char)x->type;
+    *v = x->u.basic.integer;
+    return 1;
+}
+
+/* Apply an operator to its operands in v[0..] and t[0..]; the result
+ * replaces the first. 1 when done or *status holds an error, 0 when the
+ * general interpreter must decide. */
+static int integer_apply(db_stmt_t *s, const db_instruction_t *ins, long *v, unsigned char *t,
+                         db_status_t *status)
+{
+    long a, b;
+    int test;
+    a = v[0];
+    if (ins->op < OP_ADD) {
+        if (ins->op == OP_IS_NULL || ins->op == OP_IS_NOT_NULL) {
+            v[0] = (t[0] == DB_NULL) == (ins->op == OP_IS_NULL);
+            t[0] = DB_BOOLEAN;
+        } else if (ins->op >= OP_IS_TRUE) {
+            test = t[0] == DB_NULL ? 2 : (a ? 0 : 1);
+            v[0] = ins->op <= OP_IS_UNKNOWN ? test == (int)(ins->op - OP_IS_TRUE) :
+                                              test != (int)(ins->op - OP_IS_NOT_TRUE);
+            t[0] = DB_BOOLEAN;
+        } else if (t[0] == DB_NULL) {
+        } else if (ins->op == OP_NOT) {
+            v[0] = !a;
+            t[0] = DB_BOOLEAN;
+        } else if (t[0] != DB_INTEGER) {
+            return 0;
+        } else if (ins->op == OP_NEG) {
+            if (a == DB_INTEGER_MIN) {
+                *status = db_fail(s->db, DB_RANGE, ins->offset, "INTEGER overflow");
+                return 1;
+            }
+            v[0] = -a;
+        }
+    } else if (ins->op < OP_ABS || ins->op == OP_MOD) {
+        b = v[1];
+        if (ins->op == OP_AND || ins->op == OP_OR) {
+            int ka, kb, want;
+            want = ins->op == OP_OR;
+            ka = t[0] != DB_NULL; kb = t[1] != DB_NULL;
+            if ((ka && (a != 0) == want) || (kb && (b != 0) == want)) {
+                v[0] = want; t[0] = DB_BOOLEAN;
+            } else if (ka && kb) {
+                v[0] = !want; t[0] = DB_BOOLEAN;
+            } else t[0] = DB_NULL;
+        } else if (t[0] == DB_NULL || t[1] == DB_NULL) {
+            if (ins->op == OP_DISTINCT || ins->op == OP_NOT_DISTINCT) return 0;
+            t[0] = DB_NULL;
+        } else if (t[0] != DB_INTEGER || t[1] != DB_INTEGER) {
+            return 0;
+        } else if (ins->op >= OP_EQ && ins->op <= OP_GE) {
+            switch (ins->op) {
+            case OP_EQ: v[0] = a == b; break;
+            case OP_NE: v[0] = a != b; break;
+            case OP_LT: v[0] = a < b; break;
+            case OP_LE: v[0] = a <= b; break;
+            case OP_GT: v[0] = a > b; break;
+            default: v[0] = a >= b; break;
+            }
+            t[0] = DB_BOOLEAN;
+        } else if (ins->op == OP_DISTINCT || ins->op == OP_NOT_DISTINCT) {
+            v[0] = (a == b) == (ins->op == OP_NOT_DISTINCT);
+            t[0] = DB_BOOLEAN;
+        } else {
+#if LONG_MAX > 2147483647L
+            /* INTEGERs are 32-bit: a wider long holds any sum or product. */
+            long r;
+            r = ins->op == OP_ADD ? a + b : ins->op == OP_SUB ? a - b : ins->op == OP_MUL ? a * b : 0;
+            if ((ins->op == OP_ADD || ins->op == OP_SUB || ins->op == OP_MUL) &&
+                r >= DB_INTEGER_MIN && r <= DB_INTEGER_MAX) v[0] = r;
+            else
+#endif
+            {
+                *status = arithmetic(s->db, ins->op == OP_MOD ? OP_REM : ins->op, a, b, ins->offset, &v[0]);
+                if (*status != DB_OK) return 1;
+            }
+        }
+    } else if (ins->op == OP_NULLIF) {
+        if (t[0] != DB_NULL && t[1] != DB_NULL) {
+            if (t[0] != t[1]) return 0;
+            if (v[0] == v[1]) t[0] = DB_NULL;
+        }
+    } else {
+        /* ABS */
+        if (t[0] == DB_BOOLEAN) return 0;
+        if (t[0] == DB_INTEGER && a < 0) {
+            if (a == DB_INTEGER_MIN) {
+                *status = db_fail(s->db, DB_RANGE, ins->offset, "INTEGER overflow");
+                return 1;
+            }
+            v[0] = -a;
+        }
+    }
+    return t[0] == DB_NULL || (int)t[0] == ins->result_type;
+}
+
+/* Postfix code[first..last] on the integer stack: the whole of a program
+ * without CASE or COALESCE, or such a subtree of one. */
+static int integer_range(db_stmt_t *s, const db_instruction_t *code, size_t first, size_t last,
+                         const db_value_t *row, long *out, unsigned char *out_type, db_status_t *status)
+{
+    long v[INTEGER_STACK];
+    unsigned char t[INTEGER_STACK];
+    const db_instruction_t *ins;
+    size_t i, top, arity;
+    top = 0;
+    for (i = first; i <= last; i++) {
+        ins = code + i;
+        if (ins->op < OP_NEG) {
+            if (top == INTEGER_STACK || !integer_leaf(s, ins, row, &v[top], &t[top])) return 0;
+            top++;
+            if (t[top - 1] != DB_NULL && (int)t[top - 1] != ins->result_type) return 0;
+            continue;
+        }
+        if (ins->op >= OP_ADD && ins->op <= OP_GE && t[top - 1] == DB_INTEGER && t[top - 2] == DB_INTEGER &&
+            ins->result_type == (ins->op >= OP_EQ ? DB_BOOLEAN : DB_INTEGER)) {
+            /* The common case inline: two INTEGERs, no error. */
+            long a, b, r;
+            int done;
+            a = v[top - 2];
+            b = v[top - 1];
+            done = 1;
+            switch (ins->op) {
+            case OP_EQ: r = a == b; break;
+            case OP_NE: r = a != b; break;
+            case OP_LT: r = a < b; break;
+            case OP_LE: r = a <= b; break;
+            case OP_GT: r = a > b; break;
+            case OP_GE: r = a >= b; break;
+#if LONG_MAX > 2147483647L
+            case OP_ADD: r = a + b; done = r >= DB_INTEGER_MIN && r <= DB_INTEGER_MAX; break;
+            case OP_SUB: r = a - b; done = r >= DB_INTEGER_MIN && r <= DB_INTEGER_MAX; break;
+            case OP_MUL: r = a * b; done = r >= DB_INTEGER_MIN && r <= DB_INTEGER_MAX; break;
+#endif
+            case OP_DIV:
+                done = TRUNCATING_DIVISION && b != 0 && !(a == DB_INTEGER_MIN && b == -1);
+                r = done ? a / b : 0;
+                break;
+            case OP_REM:
+                done = TRUNCATING_DIVISION && b != 0 && b != -1;
+                r = done ? a % b : 0;
+                break;
+            default: r = 0; done = 0; break;
+            }
+            if (done) {
+                top--;
+                v[top - 1] = r;
+                t[top - 1] = (unsigned char)(ins->op >= OP_EQ ? DB_BOOLEAN : DB_INTEGER);
+                continue;
+            }
+        }
+        arity = ins->op < OP_ADD ? 1 : ins->op < OP_ABS ? 2 : ins->index;
+        top -= arity;
+        if (!integer_apply(s, ins, &v[top], &t[top], status)) return 0;
+        if (*status != DB_OK) return 1;
+        top++;
+    }
+    *out = v[0];
+    *out_type = t[0];
+    return 1;
+}
+
+/* A program with CASE or COALESCE, by its operand tree, as eval_node. */
+static int integer_node(db_stmt_t *s, const db_program_t *p, const db_value_t *row, size_t pc,
+                        long *v, unsigned char *t, db_status_t *status)
+{
+    const db_instruction_t *ins, *code;
+    long args[2], test;
+    unsigned char types[2], test_type;
+    size_t child, arm, n;
+    int match;
+    code = (const db_instruction_t *)ds_vec_data((ds_vec_t *)&p->code);
+    ins = code + pc;
+    if (p->links[pc].plain) return integer_range(s, code, p->links[pc].first, pc, row, v, t, status);
+    child = p->links[pc].child;
+    if (ins->op == OP_CASE || ins->op == OP_SIMPLE_CASE) {
+        test = 0;
+        test_type = DB_NULL;
+        if (ins->op == OP_SIMPLE_CASE) {
+            if (!integer_node(s, p, row, child, &test, &test_type, status) || *status != DB_OK)
+                return *status != DB_OK;
+            child = p->links[child].sibling;
+        }
+        while ((arm = p->links[child].sibling) != DB_NONE) {
+            if (!integer_node(s, p, row, child, &args[0], &types[0], status) || *status != DB_OK)
+                return *status != DB_OK;
+            if (ins->op == OP_CASE) match = types[0] == DB_BOOLEAN && args[0];
+            else {
+                if (test_type != DB_NULL && types[0] != DB_NULL && test_type != types[0]) return 0;
+                match = test_type != DB_NULL && types[0] != DB_NULL && test == args[0];
+            }
+            if (match) child = arm;
+            else {
+                child = p->links[arm].sibling;
+                continue;
+            }
+            break;
+        }
+        if (!integer_node(s, p, row, child, v, t, status) || *status != DB_OK) return *status != DB_OK;
+        return *t == DB_NULL || (int)*t == ins->result_type;
+    }
+    if (ins->op == OP_COALESCE) {
+        *t = DB_NULL;
+        *v = 0;
+        for (; child != DB_NONE; child = p->links[child].sibling) {
+            if (!integer_node(s, p, row, child, v, t, status) || *status != DB_OK) return *status != DB_OK;
+            if (*t != DB_NULL) break;
+        }
+        return *t == DB_NULL || (int)*t == ins->result_type;
+    }
+    for (n = 0; child != DB_NONE; n++, child = p->links[child].sibling) {
+        if (n == 2) return 0;
+        if (!integer_node(s, p, row, child, &args[n], &types[n], status) || *status != DB_OK)
+            return *status != DB_OK;
+    }
+    if (!integer_apply(s, ins, args, types, status)) return 0;
+    *v = args[0];
+    *t = types[0];
+    return 1;
+}
+
+/* 1 when *out holds the result or *status an error; 0 when the general
+ * interpreter must evaluate the program. */
+static int eval_integer(db_stmt_t *s, const db_program_t *p, const db_value_t *row,
+                        db_value_t *out, db_status_t *status)
+{
+    long v;
+    unsigned char t;
+    size_t n;
+    int done;
+    *status = DB_OK;
+    n = ds_vec_size(&p->code);
+    done = p->links ? integer_node(s, p, row, n - 1, &v, &t, status) :
+           integer_range(s, (const db_instruction_t *)ds_vec_data((ds_vec_t *)&p->code), 0, n - 1, row,
+                         &v, &t, status);
+    if (!done || *status != DB_OK) return done;
+    db_value_clear(out);
+    if (t != DB_NULL) {
+        out->type = (db_type_t)t;
+        out->u.basic.integer = v;
+    }
+    return 1;
+}
+
 db_status_t db_eval(db_stmt_t *stmt, const db_program_t *program,
                      const db_value_t *row, db_value_t *out)
 {
@@ -640,6 +945,10 @@ db_status_t db_eval(db_stmt_t *stmt, const db_program_t *program,
             db_widen(out,ins->result_type);
             return DB_OK;
         }
+    }
+    if (program->int_state != 2) {
+        if (!program->int_state) ((db_program_t *)program)->int_state = integer_program(program) ? 1 : 2;
+        if (program->int_state == 1 && eval_integer(stmt, program, row, out, &status)) return status;
     }
     if (program->links)
         return eval_branch(stmt, program, row, ds_vec_size(&program->code)-1, 0, out);

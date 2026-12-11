@@ -1396,6 +1396,52 @@ static void plan_page_key(db_stmt_t *s, db_expr_t *expr)
     }
 }
 
+/* An expression a join can compute from its prefix: earlier columns,
+ * literals and deterministic operators, no parameters or subqueries. */
+static int prefix_expression(const db_expr_t *expr, size_t start, size_t depth)
+{
+    const db_expr_t *arg;
+    if (!expr || depth > 32) return 0;
+    if (expr->op == OP_COLUMN) return expr->index < start;
+    if (expr->op == OP_LITERAL) return 1;
+    if (expr->op < OP_NEG || expr->op > OP_OR || expr->op == OP_AND ||
+        (expr->op >= OP_IS_NULL && expr->op <= OP_IS_NOT_UNKNOWN)) {
+        if (expr->op != OP_CAST && expr->op != OP_ABS && expr->op != OP_MOD && expr->op != OP_CONCAT &&
+            expr->op != OP_PIPE && expr->op != OP_UPPER && expr->op != OP_LOWER && expr->op != OP_COALESCE)
+            return 0;
+    }
+    for (arg = expr->left; arg; arg = arg->next)
+        if (!prefix_expression(arg, start, depth + 1)) return 0;
+    return !expr->right || prefix_expression(expr->right, start, depth + 1);
+}
+
+/* right_column = expression of earlier columns: hash or primary-key
+ * probes use the expression's value when its type is the column's. */
+static db_status_t plan_computed_key(db_stmt_t *s, db_join_t *join, db_expr_t *expr, db_expr_t *column)
+{
+    db_join_computed_t *computed;
+    db_program_t *program;
+    db_column_t *col;
+    db_status_t status;
+    if (join->derived || join->info || join->lateral_refs || join->natural || join->using_columns ||
+        column->index - join->start >= join->width || !prefix_expression(expr, join->start, 0)) return DB_OK;
+    col = (db_column_t *)ds_vec_at(&join->table->columns, column->index - join->start);
+    if (col->type != DB_INTEGER && col->type != DB_BIGINT && col->type != DB_DECIMAL && col->type != DB_DATE)
+        return DB_OK;
+    status = program_new(s, expr, &program, 0, 0);
+    if (status != DB_OK) return status;
+    if (program->type != (int)col->type) return DB_OK;
+    computed = (db_join_computed_t *)db_arena_alloc(s, sizeof(*computed));
+    if (!computed) return db_alloc_error(s->db);
+    computed->program = program;
+    computed->slot = DB_NONE;
+    computed->next = join->computed;
+    join->computed = computed;
+    /* The hidden slots follow every join's columns: numbered after binding. */
+    computed->slot = s->computed_slots++;
+    return db_join_add_key(s, join, DB_NONE - 1 - computed->slot, column->index - join->start, 0, DB_NONE, DB_NULL);
+}
+
 static db_status_t plan_comparison(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
 {
     db_expr_t *column, *key;
@@ -1425,7 +1471,14 @@ static db_status_t plan_comparison(db_stmt_t *s, db_join_t *join, db_expr_t *exp
             s->lookup = key;
         return DB_OK;
     }
-    if (column->op != OP_COLUMN || key->op != OP_COLUMN) return DB_OK;
+    if (column->op != OP_COLUMN || key->op != OP_COLUMN) {
+        if (expr->op != OP_EQ) return DB_OK;
+        if (column->op == OP_COLUMN && column->index >= join->start && key->op != OP_COLUMN)
+            return plan_computed_key(s, join, key, column);
+        if (key->op == OP_COLUMN && key->index >= join->start && column->op != OP_COLUMN)
+            return plan_computed_key(s, join, column, key);
+        return DB_OK;
+    }
     if (column->index < join->start) { column = expr->right; key = expr->left; }
     if (key->index >= join->start || column->index < join->start) return DB_OK;
     return db_join_add_key(s, join, key->index, column->index - join->start,
@@ -1543,6 +1596,27 @@ static db_status_t bind_lateral(db_stmt_t *s, db_join_t *join)
     return DB_OK;
 }
 
+/* Computed join keys took placeholder slots DB_NONE - 1 - k while the
+ * joined row was still growing; slot k now follows its last column. */
+static void place_computed_keys(db_stmt_t *s)
+{
+    db_join_t *join;
+    db_join_computed_t *computed;
+    db_join_key_t *key;
+    size_t i, low;
+    if (!s->computed_slots) return;
+    low = DB_NONE - s->computed_slots;
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        join = (db_join_t *)ds_vec_at(&s->joins, i);
+        for (computed = join->computed; computed; computed = computed->next)
+            computed->slot = s->input_width + computed->slot;
+        for (key = join->keys; key; key = key->next)
+            if (key->left >= low && key->left != DB_NONE) key->left = s->input_width + (DB_NONE - 1 - key->left);
+        if (join->probe >= low && join->probe != DB_NONE)
+            join->probe = s->input_width + (DB_NONE - 1 - join->probe);
+    }
+}
+
 static db_status_t bind_joins(db_stmt_t *s)
 {
     size_t i, j, prefix_columns;
@@ -1601,7 +1675,8 @@ static db_status_t bind_joins(db_stmt_t *s)
         }
     }
     if (ds_vec_size(&s->joins)) {
-        s->joined_row = (db_value_t *)db_arena_alloc(s, s->input_width * sizeof(db_value_t));
+        place_computed_keys(s);
+        s->joined_row = (db_value_t *)db_arena_alloc(s, (s->input_width + s->computed_slots) * sizeof(db_value_t));
         if (!s->joined_row) return db_alloc_error(s->db);
     }
     return DB_OK;
@@ -1847,9 +1922,10 @@ static db_status_t describe_plan(db_stmt_t *s)
     adaptive_top_n = !s->with_ties && (s->limit_parameter ||
         (s->offset_parameter && s->limit > 0 && s->limit != DB_NONE));
     sort = s->id_order < 0 ? " | ROW ID DESC" : s->id_order > 0 ? " | ROW ID ASC" :
-           s->keep ? " | TOP-N" :
+           s->keep ? (s->key_order_plan ? " | TOP-N IN PRIMARY KEY ORDER" : " | TOP-N") :
            ds_vec_size(&s->order) && !s->sorted_distinct ?
-           (adaptive_top_n ? " | SORT (ADAPTIVE TOP-N)" : " | SORT") : "";
+           (adaptive_top_n ? (s->key_order_plan ? " | SORT (ADAPTIVE TOP-N IN PRIMARY KEY ORDER)" :
+                                                  " | SORT (ADAPTIVE TOP-N)") : " | SORT") : "";
     n = strlen(access) + (s->left_filters ? strlen(" | FILTER LEFT INPUT") : 0) + strlen(group) +
         strlen(window) + strlen(distinct) + strlen(sort) + strlen(" | CHECK | FINAL TABLE") + 1;
     page_build = " | MATERIALIZE PAGED INPUT OR STREAM";
@@ -2210,12 +2286,37 @@ static db_status_t plan_auto_index(db_stmt_t *s, db_expr_t *expr)
 }
 
 /* Prefer an exact point or membership lookup. A short two-sided range can
- * use the same map for SELECT or staged DML, retaining any residual filter. */
-static void plan_key_range(db_stmt_t *s)
+ * use the same map for SELECT or staged DML, retaining any residual filter;
+ * a longer or one-sided range reads the ordered key view (keyorder.c). A
+ * one-sided range yields to a secondary index, so it is planned last. */
+static void plan_key_range(db_stmt_t *s, int one_sided)
 {
-    if (!s->table || s->table->disk || s->lookup || s->probe_list ||
-        !s->page_key_lower || !s->page_key_upper || s->preserves_right) return;
+    if (!s->table || s->table->disk || s->lookup || s->probe_list || s->preserves_right ||
+        s->info || s->series || s->table->primary == DB_NONE) return;
+    if (one_sided ? (!s->page_key_lower && !s->page_key_upper) || s->key_range || s->probe_query ||
+                    s->index_probe || s->unique_probe || s->auto_value || s->lookup_row_id ||
+                    s->lower_id || s->upper_id
+                  : !s->page_key_lower || !s->page_key_upper) return;
     s->key_range = 1;
+}
+
+/* ORDER BY the INTEGER primary key of one resident table: under a row
+ * limit, the executor can read rows in key order from the ordered key
+ * view and stop once the limit is met. */
+static void plan_key_order(db_stmt_t *s)
+{
+    db_order_t *key;
+    db_instruction_t *ins;
+    if (s->kind != ST_SELECT || !s->table || s->table->disk || s->table->primary == DB_NONE ||
+        s->info || s->series || s->compound || s->values_query || s->left_derived ||
+        ds_vec_size(&s->joins) || s->grouped || s->distinct || s->sorted_distinct || s->windowed ||
+        s->id_order || s->lookup || s->lookup_row_id || s->probe_list || s->probe_query ||
+        s->lower_id || s->upper_id || s->index_probe || s->unique_probe || s->auto_value ||
+        s->preserves_right || s->with_ties || !ds_vec_size(&s->order)) return;
+    key = (db_order_t *)ds_vec_at(&s->order, 0);
+    ins = single_instruction(order_program(s, key));
+    if (!ins || ins->op != OP_COLUMN || ins->index != s->table->primary) return;
+    s->key_order_plan = key->descending ? -1 : 1;
 }
 
 /* Each conjunct must describe an interval on a stored key or row ID.
@@ -3362,13 +3463,15 @@ db_status_t db_compile(db_stmt_t *s)
     }
     plan_query_probes(s, s->where);
     if (s->group_input) plan_query_probes(s, s->having);
-    if (!s->probe_query) plan_key_range(s);
+    if (!s->probe_query) plan_key_range(s, 0);
     status = plan_index(s);
     if (status != DB_OK) return status;
     if (!s->group_input || !s->having) {
         status = plan_auto_index(s, s->where);
         if (status != DB_OK) return status;
     }
+    plan_key_range(s, 1);
+    plan_key_order(s);
     status=plan_point_projection(s);
     if (status!=DB_OK) return status;
     if (s->transient_rows && !s->sort_memory && !s->group_input && (s->grouped || s->distinct)) {

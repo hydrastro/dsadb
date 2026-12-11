@@ -1300,6 +1300,9 @@ static void test_relational_allocations(void)
             db_set_sort_memory(db, 1);
             CHECK(db_set_temp_directory(db, ".") == DB_OK);
         }
+        /* A first run builds what the database keeps, such as the
+         * ordered key view of a key range. */
+        CHECK(row_count(db, sql[i]) > 0);
         for (nth = 1; nth < 300; nth++) {
             before = fault.bytes;
             fault.calls = 0; fault.fail_at = nth;
@@ -1676,7 +1679,8 @@ static void test_spill_lifetimes(void)
     db_set_sort_memory(db, 0);
     a = prepare(db, "SELECT DISTINCT id FROM t ORDER BY id FETCH FIRST 1 ROW ONLY");
     CHECK(db_execute(a) == DB_OK && db_next(a, &first) == DB_ROW);
-    db_sort_stats(a, &stats); CHECK(stats.method == DB_SORT_TOP_N && stats.input_rows == 8);
+    /* DISTINCT on the key is no-op; primary key order reads one row. */
+    db_sort_stats(a, &stats); CHECK(stats.method == DB_SORT_TOP_N && stats.input_rows == 1);
     db_finalize(a);
     db_set_sort_memory(db, 100000);
     a = prepare(db, "SELECT DISTINCT s FROM t ORDER BY s DESC");
@@ -1704,7 +1708,8 @@ static void test_parameterized_top_n(void)
     CHECK(db_execute(s) == DB_OK && db_next(s, &batch) == DB_ROW);
     CHECK(batch->row_count == 1 && batch->columns[0].integers[0] == 3);
     db_sort_stats(s, &stats);
-    CHECK(stats.method == DB_SORT_TOP_N && stats.input_rows == 4);
+    /* In primary key order, LIMIT 1 OFFSET 1 reads two rows. */
+    CHECK(stats.method == DB_SORT_TOP_N && stats.input_rows == 2);
 
     db_reset(s);
     CHECK(db_bind_integer(s, 1, 1000) == DB_OK);
@@ -4633,6 +4638,122 @@ static void test_syntax_extras(void)
     printf("syntax extras allocation failures checked: %lu\n", failures);
 }
 
+/* The first integer column of every row, joined with spaces. */
+static void column_text(db_stmt_t *s, char *out)
+{
+    const db_batch_t *batch;
+    db_status_t status;
+    size_t r;
+    char part[32];
+    out[0] = '\0';
+    while ((status = db_next(s, &batch)) == DB_ROW)
+        for (r = 0; r < batch->row_count; r++) {
+            sprintf(part, "%s%ld", out[0] ? " " : "", ((const long *)batch->columns[0].integers)[r]);
+            strcat(out, part);
+        }
+    CHECK(status == DB_DONE);
+}
+
+/* 0.89.0 ordered key view: a limited ORDER BY the primary key reads only
+ * the rows it returns; ranges and DML find their rows through it; under
+ * allocation failures the view is dropped and the statement falls back
+ * to a scan with the same result. */
+static void test_key_order(void)
+{
+    static const char *const queries[] = {
+        "SELECT id FROM o WHERE id > 150 ORDER BY id LIMIT 6",
+        "SELECT id FROM o WHERE id <= 900 ORDER BY id DESC LIMIT 4 OFFSET 2",
+        "SELECT id FROM o ORDER BY id DESC LIMIT 3",
+        "SELECT COUNT(*) FROM o WHERE id >= 980",
+        "SELECT id FROM o WHERE id BETWEEN 400 AND 700 AND v % 50 = 0"
+    };
+    fault_allocator_t fault;
+    db_config_t config;
+    db_sort_stats_t stats;
+    db_stmt_t *s;
+    db_status_t status;
+    db_t *db;
+    char sql[256], expected[5][512], got[512];
+    unsigned long failures;
+    size_t i, q, nth, before;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE o (id INTEGER PRIMARY KEY, v INTEGER)");
+    /* Keys out of order: the view sorts them when it is built. */
+    for (i = 0; i < 400; i++) {
+        sprintf(sql, "INSERT INTO o VALUES (%lu, %lu)", (unsigned long)((i * 7919) % 1000), (unsigned long)i);
+        execute(db, sql);
+    }
+    s = prepare(db, queries[0]);
+    CHECK(!strcmp(db_explain(s), "ADAPTIVE PRIMARY KEY RANGE | TOP-N IN PRIMARY KEY ORDER"));
+    CHECK(db_execute(s) == DB_OK);
+    column_text(s, got);
+    CHECK(!strcmp(got, "152 155 158 161 164 165"));
+    db_sort_stats(s, &stats);
+    CHECK(stats.method == DB_SORT_TOP_N && stats.input_rows == 6);
+    db_finalize(s);
+    /* Without a WHERE clause too, and only the rows the limit returns. */
+    s = prepare(db, queries[2]);
+    CHECK(db_execute(s) == DB_OK);
+    column_text(s, got);
+    CHECK(!strcmp(got, "999 996 993"));
+    db_sort_stats(s, &stats);
+    CHECK(stats.input_rows == 3);
+    db_finalize(s);
+    /* Inserted out of order: pending until the next reader merges them. */
+    execute(db, "INSERT INTO o VALUES (153, 0), (1500, 0), (151, 0)");
+    execute(db, "DELETE FROM o WHERE id = 152");
+    s = prepare(db, queries[0]);
+    CHECK(db_execute(s) == DB_OK);
+    column_text(s, got);
+    CHECK(!strcmp(got, "151 153 155 158 161 164"));
+    db_finalize(s);
+    CHECK(execute(db, "UPDATE o SET v = -v WHERE id > 990") == 4);
+    CHECK(row_count(db, "SELECT id FROM o WHERE id < 160 AND v > 0 ORDER BY id") == 62);
+    CHECK(db_integrity_check(db) == DB_OK);
+    for (q = 0; q < sizeof(queries) / sizeof(queries[0]); q++) {
+        s = prepare(db, queries[q]);
+        CHECK(db_execute(s) == DB_OK);
+        column_text(s, expected[q]);
+        db_finalize(s);
+    }
+    /* Each run first discards the view (TRUNCATE rolled back), so the
+     * view is built under every failing allocation in turn. */
+    failures = 0;
+    for (q = 0; q < sizeof(queries) / sizeof(queries[0]); q++) {
+        for (nth = 1; nth < 100000; nth++) {
+            execute(db, "BEGIN");
+            execute(db, "TRUNCATE TABLE o");
+            execute(db, "ROLLBACK");
+            before = fault.calls = 0;
+            (void)before;
+            fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, queries[q], &s);
+            if (status == DB_OK) status = db_execute(s);
+            if (status == DB_OK) {
+                fault.fail_at = 0;
+                column_text(s, got);
+                CHECK(!strcmp(got, expected[q]));
+            }
+            fault.fail_at = 0;
+            db_finalize(s);
+            CHECK(status == DB_OK || status == DB_NOMEM);
+            if (status == DB_OK && fault.calls < nth) break;
+            failures++;
+        }
+        CHECK(nth < 100000);
+    }
+    failures += allocation_sweep(db, &fault, "UPDATE o SET v = v + 1 WHERE id BETWEEN 100 AND 800");
+    failures += allocation_sweep(db, &fault, "DELETE FROM o WHERE id > 5000");
+    CHECK(db_integrity_check(db) == DB_OK);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("primary key order allocation failures checked: %lu\n", failures);
+}
+
 static void test_sql2023_literals(void)
 {
     db_config_t config;
@@ -7436,6 +7557,7 @@ static void test_merge(void)
 
 int main(void)
 {
+    test_key_order();
     test_sql2023_literals();
     test_syntax_extras();
     test_text_functions();

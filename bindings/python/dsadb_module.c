@@ -15,6 +15,7 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <string.h>
+#include <time.h>
 #include "db.h"
 
 #define CACHE_LIMIT 256
@@ -27,6 +28,9 @@ typedef struct {
     db_t *db;
     PyObject *cache;               /* str -> capsule holding a db_stmt_t */
     size_t changes;
+    double timeout;                /* seconds per statement; 0: none */
+    struct timespec deadline;
+    int timed_out;
 } Connection;
 
 static PyObject *raise_status(db_t *db, db_status_t status)
@@ -212,6 +216,53 @@ static int stale(db_t *db, db_status_t status)
     return e && strstr(e->message, "prepare again") != NULL;
 }
 
+/* The progress handler of a connection with a timeout. */
+static int past_deadline(void *user)
+{
+    Connection *c;
+    struct timespec now;
+    c = (Connection *)user;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+    if (now.tv_sec < c->deadline.tv_sec ||
+        (now.tv_sec == c->deadline.tv_sec && now.tv_nsec < c->deadline.tv_nsec)) return 0;
+    c->timed_out = 1;
+    return 1;
+}
+
+/* Start the clock of one statement. */
+static void arm_timeout(Connection *c)
+{
+    double whole;
+    long nanoseconds;
+    c->timed_out = 0;
+    if (c->timeout <= 0 || clock_gettime(CLOCK_MONOTONIC, &c->deadline) != 0) return;
+    whole = (double)(long)c->timeout;
+    nanoseconds = c->deadline.tv_nsec + (long)((c->timeout - whole) * 1e9);
+    c->deadline.tv_sec += (time_t)whole + nanoseconds / 1000000000L;
+    c->deadline.tv_nsec = nanoseconds % 1000000000L;
+}
+
+static PyObject *raise_failure(Connection *c, db_status_t status)
+{
+    if (status == DB_CANCELLED && c->timed_out) {
+        PyObject *exc, *value;
+        char message[96];
+        sprintf(message, "statement timed out after %g seconds", c->timeout);
+        exc = PyObject_CallFunction(DsadbError, "s", message);
+        if (!exc) return NULL;
+        value = PyLong_FromLong((long)DB_CANCELLED);
+        if (value) { PyObject_SetAttrString(exc, "code", value); Py_DECREF(value); }
+        value = PyUnicode_FromString(db_status_name(DB_CANCELLED));
+        if (value) { PyObject_SetAttrString(exc, "status", value); Py_DECREF(value); }
+        value = PyUnicode_FromString("57014");
+        if (value) { PyObject_SetAttrString(exc, "sqlstate", value); Py_DECREF(value); }
+        PyErr_SetObject(DsadbError, exc);
+        Py_DECREF(exc);
+        return NULL;
+    }
+    return raise_status(c->db, status);
+}
+
 /* Bind, execute and collect every row as a tuple. With retry, a stale
  * statement sets *retry and returns NULL without raising. */
 static PyObject *run(Connection *c, db_stmt_t *stmt, PyObject *params, int collect, int *retry)
@@ -245,11 +296,12 @@ static PyObject *run(Connection *c, db_stmt_t *stmt, PyObject *params, int colle
         raise_module("07001", message);
         return NULL;
     }
+    arm_timeout(c);
     status = db_execute(stmt);
     if (status != DB_OK) {
         db_reset(stmt);
         if (retry && stale(c->db, status)) { *retry = 1; return NULL; }
-        return raise_status(c->db, status);
+        return raise_failure(c, status);
     }
     c->changes = db_changes(stmt);
     rows = collect ? PyList_New(0) : NULL;
@@ -271,7 +323,7 @@ static PyObject *run(Connection *c, db_stmt_t *stmt, PyObject *params, int colle
     if (status != DB_DONE) {
         Py_XDECREF(rows);
         db_reset(stmt);
-        return raise_status(c->db, status);
+        return raise_failure(c, status);
     }
     if (!collect) Py_RETURN_NONE;
     return rows;
@@ -369,10 +421,72 @@ static PyObject *Connection_set_clock(Connection *c, PyObject *args)
     Py_RETURN_NONE;
 }
 
+/* save(path): write a snapshot of the database (db_save_snapshot). */
+static PyObject *Connection_save(Connection *c, PyObject *args)
+{
+    PyObject *path;
+    db_status_t status;
+    if (!PyArg_ParseTuple(args, "O&:save", PyUnicode_FSConverter, &path)) return NULL;
+    if (check_open(c) < 0) { Py_DECREF(path); return NULL; }
+    clear_cache(c);
+    status = db_save_snapshot(c->db, PyBytes_AS_STRING(path));
+    Py_DECREF(path);
+    if (status != DB_OK) return raise_status(c->db, status);
+    Py_RETURN_NONE;
+}
+
+/* integrity_check(): raise unless every table and index is consistent. */
+static PyObject *Connection_integrity_check(Connection *c, PyObject *unused)
+{
+    db_status_t status;
+    (void)unused;
+    if (check_open(c) < 0) return NULL;
+    status = db_integrity_check(c->db);
+    if (status != DB_OK) return raise_status(c->db, status);
+    Py_RETURN_NONE;
+}
+
 static PyObject *Connection_get_changes(Connection *c, void *closure)
 {
     (void)closure;
     return PyLong_FromSize_t(c->changes);
+}
+
+static PyObject *Connection_get_timeout(Connection *c, void *closure)
+{
+    (void)closure;
+    if (c->timeout <= 0) Py_RETURN_NONE;
+    return PyFloat_FromDouble(c->timeout);
+}
+
+/* timeout = seconds (or None): a statement running longer is cancelled
+ * with CANCELLED, SQLSTATE 57014, like PostgreSQL's statement_timeout. */
+static int set_timeout(Connection *c, PyObject *value)
+{
+    double seconds;
+    seconds = 0;
+    if (value && value != Py_None) {
+        seconds = PyFloat_AsDouble(value);
+        if (seconds == -1 && PyErr_Occurred()) return -1;
+        if (!(seconds >= 0) || seconds > 1e9) {
+            PyErr_SetString(PyExc_ValueError, "timeout must be None or from 0 to 1e9 seconds");
+            return -1;
+        }
+    }
+    c->timeout = seconds;
+    if (c->db) db_set_progress_handler(c->db, seconds > 0 ? 128 : 0, seconds > 0 ? past_deadline : NULL, c);
+    return 0;
+}
+
+static int Connection_set_timeout(Connection *c, PyObject *value, void *closure)
+{
+    (void)closure;
+    if (!value) {
+        PyErr_SetString(PyExc_AttributeError, "timeout cannot be deleted; set None");
+        return -1;
+    }
+    if (check_open(c) < 0) return -1;
+    return set_timeout(c, value);
 }
 
 static PyObject *Connection_get_in_transaction(Connection *c, void *closure)
@@ -395,6 +509,9 @@ static PyMethodDef Connection_methods[] = {
     {"executemany", (PyCFunction)Connection_executemany, METH_VARARGS,
      "executemany(sql, sequence_of_params)"},
     {"close", (PyCFunction)Connection_close, METH_NOARGS, "Finalize statements and close."},
+    {"save", (PyCFunction)Connection_save, METH_VARARGS, "Write a snapshot file of the database."},
+    {"integrity_check", (PyCFunction)Connection_integrity_check, METH_NOARGS,
+     "Raise unless the stored rows, keys and indexes are consistent."},
     {"set_clock", (PyCFunction)Connection_set_clock, METH_VARARGS,
      "set_clock('YYYY-MM-DD HH:MM:SS[.ffffff]' or None)"},
     {"__enter__", (PyCFunction)Connection_enter, METH_NOARGS, NULL},
@@ -405,6 +522,8 @@ static PyMethodDef Connection_methods[] = {
 static PyGetSetDef Connection_getset[] = {
     {"changes", (getter)Connection_get_changes, NULL, "Rows changed by the last execute(many).", NULL},
     {"in_transaction", (getter)Connection_get_in_transaction, NULL, "An explicit transaction is open.", NULL},
+    {"timeout", (getter)Connection_get_timeout, (setter)Connection_set_timeout,
+     "Seconds a statement may run before it is cancelled (None: no limit).", NULL},
     {NULL, NULL, NULL, NULL, NULL}
 };
 
@@ -416,10 +535,11 @@ static PyTypeObject ConnectionType = {
 
 static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
 {
-    static char *names[] = {"snapshot", "load", "live", "reader", "memory_limit", "sort_memory", NULL};
+    static char *names[] = {"snapshot", "load", "live", "reader", "memory_limit", "sort_memory", "timeout", NULL};
     const char *snapshot, *load, *live;
     int reader;
     Py_ssize_t memory_limit, sort_memory;
+    PyObject *timeout;
     db_config_t config;
     db_status_t status;
     db_t *db;
@@ -428,8 +548,9 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
     snapshot = load = live = NULL;
     reader = 0;
     memory_limit = sort_memory = -1;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|$zzzpnn:connect", names, &snapshot, &load,
-                                     &live, &reader, &memory_limit, &sort_memory))
+    timeout = NULL;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|$zzzpnnO:connect", names, &snapshot, &load,
+                                     &live, &reader, &memory_limit, &sort_memory, &timeout))
         return NULL;
     if ((snapshot != NULL) + (load != NULL) + (live != NULL) > 1) {
         PyErr_SetString(PyExc_ValueError, "choose one of snapshot, load and live");
@@ -480,14 +601,18 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
     if (!c) { db_close(db); return NULL; }
     c->db = db;
     c->changes = 0;
+    c->timeout = 0;
+    c->timed_out = 0;
     c->cache = PyDict_New();
     if (!c->cache) { Py_DECREF(c); return NULL; }
+    if (set_timeout(c, timeout) < 0) { Py_DECREF(c); return NULL; }
     return (PyObject *)c;
 }
 
 static PyMethodDef module_methods[] = {
     {"connect", (PyCFunction)(void (*)(void))dsadb_connect, METH_VARARGS | METH_KEYWORDS,
-     "connect(*, snapshot=None, load=None, live=None, reader=False, memory_limit=None, sort_memory=None)"},
+     "connect(*, snapshot=None, load=None, live=None, reader=False, memory_limit=None, sort_memory=None, "
+     "timeout=None)"},
     {NULL, NULL, 0, NULL}
 };
 

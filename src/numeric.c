@@ -906,7 +906,7 @@ db_status_t db_math_function(db_t *db, const db_instruction_t *ins, const db_val
 }
 
 /* Keys are eight-byte little-endian two's complement integers. */
-static int key_compare(const db_key_t *a, const db_key_t *b)
+int db_key_compare(const db_key_t *a, const db_key_t *b)
 {
     int i, x, y;
     for (i = 7; i >= 0; i--) {
@@ -917,12 +917,13 @@ static int key_compare(const db_key_t *a, const db_key_t *b)
     return 0;
 }
 
-void db_note_key(db_table_t *t, const db_key_t *key)
+void db_note_key(db_t *db, db_table_t *t, const db_key_t *key)
 {
-    if (!t->has_key_high || key_compare(key, &t->key_high) > 0) {
+    if (!t->has_key_high || db_key_compare(key, &t->key_high) > 0) {
         t->key_high = *key;
         t->has_key_high = 1;
     }
+    if (t->key_order) db_key_order_note(db, t, key);
 }
 
 /* Advance *next past the largest key, to at least 1, and return it as a

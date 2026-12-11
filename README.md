@@ -1,4 +1,4 @@
-# DSA DB 0.88.0
+# DSA DB 0.89.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -13,6 +13,82 @@ for parallel reads. For remote hosts, see the [network benchmark guide](bench/ne
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### The complete benchmark
+
+```sh
+nix run .#benchmark-complete                 # 10,000 and 100,000 rows, every engine
+nix run .#benchmark-complete -- --quick      # 1,000 rows, a minute or two
+nix run .#benchmark-complete -- --full       # 1,000 to 1,000,000 rows
+make bench-complete BENCH_ARGS=--quick       # without Nix: the engines found here
+```
+
+One command runs every workload against every engine and writes one
+report: `report.html` (tables and charts, self-contained), `summary.md`,
+`summary.csv` and the raw `results.jsonl`, under `bench/results/`. The
+Nix app starts private PostgreSQL and MariaDB servers (as an unprivileged
+user; as root, or if they fail to start, it runs the embedded engines
+alone) and includes the native C harness. The engines are DSADB in memory,
+DSADB as a paged snapshot reader, SQLite in memory, SQLite on a read-only
+file, PostgreSQL and MariaDB. Sections: bulk load; key access (point,
+miss, IN list, ranges, keyset pages, key joins); scans and filters;
+grouping; DISTINCT; sorting and top-N; joins (key, hash, outer, self,
+three-way, cross); subqueries and CTEs, recursive included; window
+functions; set operations; string functions; writes (autocommit inserts,
+key and range updates, delete and reinsert, upserts, MERGE, 100-row
+transactions); durable commits on each engine's durable storage;
+concurrent reader processes; opening a stored database; the native C
+harness. Every read result is checked against the reference engine and
+every write workload's end state across engines; a mismatch, an error or
+a statement over `--timeout` (20 s) is reported and the run continues.
+The summary gives DSADB's speed relative to each engine as the geometric
+mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Primary key order, faster expressions, computed join keys
+
+```sql
+SELECT id, name FROM items WHERE id > ? ORDER BY id LIMIT 20;   -- reads 20 rows
+SELECT COUNT(*) FROM items WHERE id >= ?;                       -- a key range, any length
+SELECT COUNT(*) FROM orders o JOIN groups g ON g.weight = o.qty * 10;  -- a hash join
+```
+
+A resident table's INTEGER or BIGINT primary key now has an ordered key
+view: a sorted array of its keys, built when a statement first needs key
+order and kept current by inserts (keys inserted out of order wait in a
+pending list that the next reader merges). The primary-key hash map stays
+the authority, so deletes and rollbacks need no maintenance: readers skip
+keys the map no longer holds. Key ranges of any length, one-sided ones
+included, read only their rows, for SELECT, UPDATE and DELETE (EXPLAIN:
+`ADAPTIVE PRIMARY KEY RANGE`); ORDER BY the key with a row limit reads rows
+in key order and stops when the limit is met (`TOP-N IN PRIMARY KEY
+ORDER`), which makes keyset pagination cost the page, not the table. The
+view counts toward the memory limit; when it cannot get memory it is
+dropped and statements scan as before; there is nothing to declare.
+
+Expressions over INTEGER and BOOLEAN values (arithmetic, comparisons,
+AND/OR/NOT, IS tests, ABS, MOD, NULLIF, CASE and COALESCE) run on machine
+integers instead of the general interpreter; any other value falls back to
+it, and both raise the same errors. A join condition `right_column =
+expression of earlier columns` (`g.weight = o.qty * 10`, `d.day = o.day +
+1`) now probes a hash join or the primary key with the expression's value,
+computed once per row, instead of a nested loop; this covers EXISTS and
+NOT EXISTS too. Sorts check first whether their input is already in order.
+
+The Python module gained `save(path)` (write a snapshot), `timeout`
+(seconds per statement, as `connect(timeout=...)` or an attribute; a
+statement over it fails with CANCELLED, SQLSTATE 57014) and
+`integrity_check()`.
+
+Measured with the complete benchmark through Python on 10,000 rows
+against SQLite in memory (medians): keyset page of 20 rows 7 µs (was
+510 µs; SQLite 5 µs), a 100-row key range 17 µs (was 220 µs; 20), a
+100-row range UPDATE 47 µs (was 290 µs; 14), the expression hash join 2.2
+ms (was 62 ms; 1.4), `SUM(val * 3 + grp - 7)` 0.5 ms (1.1 ms; 0.3). Over
+the 67 read cases DSADB's geometric mean went from 0.84 to 1.0 of
+SQLite's speed. Still slower: correlated EXISTS (the automatic index is
+rebuilt per execution), TEXT-heavy filters and sorts, recursive CTEs, and
+the paged snapshot reader's joins and IN lists, which decode a block per
+probe.
 
 ### SQLSTATE codes and hash grouping within the sort budget
 

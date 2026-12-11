@@ -112,6 +112,7 @@ db_status_t db_truncate_table(db_t *db, db_change_t *change)
     old->index = t->index;
     old->last_id = t->last_id;
     old->holes = t->holes;
+    db_key_order_drop(db, t);
     ds_vec_init(&t->rows, sizeof(db_row_slot_t), &db->context);
     t->index = index;
     t->holes = 0;
@@ -137,6 +138,7 @@ void db_finish_truncate(db_t *db, db_change_t *change, int commit)
     size_t i;
     old = change->retired;
     t = change->table;
+    db_key_order_drop(db, t);
     if (commit) {
         for (i = 0; i < ds_vec_size(&old->rows); i++) {
             slot = (db_row_slot_t *)ds_vec_at(&old->rows, i);
@@ -218,7 +220,7 @@ static db_status_t check_resident_rows(db_t *db, db_table_t *table)
     if (holes != table->holes || ds_rh_map_size(&table->index) !=
         (table->primary == DB_NONE ? 0 : count - holes))
         return db_fail(db, DB_CORRUPT, 0, "row or primary-key index count mismatch");
-    return DB_OK;
+    return db_key_order_check(db, table);
 }
 
 db_status_t db_integrity_check(db_t *db)

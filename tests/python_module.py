@@ -243,11 +243,83 @@ def sources(dsadb, cli):
     return 1
 
 
+def additions(dsadb):
+    """0.89.0: save(), timeout and integrity_check()."""
+    with tempfile.TemporaryDirectory() as folder:
+        snap = os.path.join(folder, "saved.snap")
+        db = dsadb.connect()
+        db.execute("CREATE TABLE s (id INTEGER PRIMARY KEY, v TEXT)")
+        db.executemany("INSERT INTO s VALUES (?, ?)", [(i, "v%d" % i) for i in range(1000)])
+        db.execute("SELECT * FROM s WHERE id = ?", (3,))
+        db.save(snap)
+        db.integrity_check()
+        # Statements prepared before save() still run.
+        assert db.execute("SELECT * FROM s WHERE id = ?", (4,)) == [(4, "v4")]
+        for opened in (dsadb.connect(snapshot=snap), dsadb.connect(load=snap)):
+            assert opened.execute("SELECT COUNT(*), MAX(v) FROM s") == [(1000, "v999")]
+            opened.integrity_check()
+            opened.close()
+        error = raises(dsadb, -12, db.save, os.path.join(folder, "missing", "x.snap"))
+        assert error
+        try:
+            db.save(os.path.join(folder, "missing", "x.snap"))
+        except dsadb.Error as e:
+            assert e.sqlstate == "58030", e.sqlstate
+        db.close()
+        raises(dsadb, -10, db.save, snap)
+        raises(dsadb, -10, db.integrity_check)
+    # A statement over its timeout is cancelled: CANCELLED, SQLSTATE 57014.
+    db = dsadb.connect(timeout=0.05, memory_limit=1 << 26)
+    assert db.timeout == 0.05
+    db.execute("CREATE TABLE t (a INTEGER)")
+    db.executemany("INSERT INTO t VALUES (?)", [(i,) for i in range(2000)])
+    try:
+        db.execute("SELECT COUNT(*) FROM t x, t y, t z WHERE x.a + y.a = z.a")
+        raise AssertionError("no timeout")
+    except dsadb.Error as e:
+        assert e.code == -11 and e.status == "CANCELLED" and e.sqlstate == "57014", (e, e.sqlstate)
+        assert "timed out" in str(e)
+    # The connection stays usable; the limit applies per statement.
+    assert db.execute("SELECT COUNT(*) FROM t") == [(2000,)]
+    db.executemany("INSERT INTO t VALUES (?)", [(i,) for i in range(5)])
+    db.timeout = None
+    assert db.timeout is None
+    assert db.execute("SELECT COUNT(*) FROM t x, t y WHERE x.a = y.a + 1999") == [(2,)]
+    db.timeout = 2
+    assert db.timeout == 2.0
+    for bad in (-1, float("nan"), "x"):
+        try:
+            db.timeout = bad
+            raise AssertionError(bad)
+        except (ValueError, TypeError):
+            pass
+    try:
+        del db.timeout
+        raise AssertionError("deleted")
+    except AttributeError:
+        pass
+    # A timeout inside a transaction fails the statement, not the transaction.
+    db.timeout = 0.02
+    db.execute("BEGIN")
+    db.execute("INSERT INTO t VALUES (-1)")
+    raises(dsadb, -11, db.execute, "SELECT COUNT(*) FROM t x, t y, t z WHERE x.a + y.a = z.a")
+    db.execute("COMMIT")
+    db.timeout = None
+    assert db.execute("SELECT COUNT(*) FROM t WHERE a = -1") == [(1,)]
+    db.close()
+    try:
+        dsadb.connect(timeout=-3)
+        raise AssertionError("negative timeout")
+    except ValueError:
+        pass
+    return 1
+
+
 def main():
     dsadb = load(sys.argv[1])
     assert dsadb.version and issubclass(dsadb.Error, Exception)
     total = 0
-    for check in (types, errors, statements, transactions, closing):
+    for check in (types, errors, statements, transactions, closing, additions):
         total += check(dsadb)
     total += sources(dsadb, sys.argv[2])
     print(f"dsadb Python module checks passed: {total} groups")
