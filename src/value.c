@@ -270,7 +270,7 @@ int db_compare_values(const db_value_t *a, const db_value_t *b)
         return (a->u.temporal.microsecond > b->u.temporal.microsecond) -
                (a->u.temporal.microsecond < b->u.temporal.microsecond);
     }
-    if (a->type != DB_TEXT)
+    if (!db_is_string(a->type))
         return (a->u.basic.integer > b->u.basic.integer) - (a->u.basic.integer < b->u.basic.integer);
     left = db_text_key_size(a);
     right = db_text_key_size(b);

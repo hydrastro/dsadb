@@ -120,7 +120,16 @@ static int bind_one(db_stmt_t *stmt, size_t i, PyObject *v, db_t *db)
         if (!data) return -1;
         status = db_bind_text(stmt, i, data, (size_t)size);
     } else if (PyBytes_Check(v))
-        status = db_bind_text(stmt, i, PyBytes_AS_STRING(v), (size_t)PyBytes_GET_SIZE(v));
+        status = db_bind_blob(stmt, i, PyBytes_AS_STRING(v), (size_t)PyBytes_GET_SIZE(v));
+    else if (PyByteArray_Check(v))
+        status = db_bind_blob(stmt, i, PyByteArray_AS_STRING(v), (size_t)PyByteArray_GET_SIZE(v));
+    else if (PyMemoryView_Check(v)) {
+        /* Any buffer of bytes: a binary string. */
+        Py_buffer view;
+        if (PyObject_GetBuffer(v, &view, PyBUF_SIMPLE) < 0) return -1;
+        status = db_bind_blob(stmt, i, view.buf, (size_t)view.len);
+        PyBuffer_Release(&view);
+    }
     else if (PyObject_IsInstance(v, decimal_type) == 1) {
         PyObject *text;
         const char *digits;
@@ -167,6 +176,9 @@ static PyObject *cell(const db_vector_t *v, size_t r)
     case DB_TEXT:
         t = &v->texts[r];
         return PyUnicode_DecodeUTF8(t->data, (Py_ssize_t)t->size, "surrogateescape");
+    case DB_BINARY:
+        t = &v->texts[r];
+        return PyBytes_FromStringAndSize(t->data, (Py_ssize_t)t->size);
     case DB_BIGINT:
         return PyLong_FromString(v->texts[r].data, NULL, 10);
     case DB_DECIMAL:
@@ -276,6 +288,13 @@ static PyObject *run(Connection *c, db_stmt_t *stmt, PyObject *params, int colle
         PyObject *seq;
         seq = PySequence_Fast(params, "parameters must be a sequence");
         if (!seq) return NULL;
+        if ((size_t)PySequence_Fast_GET_SIZE(seq) != n && retry) {
+            /* A cached EXECUTE may name a statement prepared again since:
+             * prepare it again before counting. */
+            Py_DECREF(seq);
+            *retry = 1;
+            return NULL;
+        }
         if ((size_t)PySequence_Fast_GET_SIZE(seq) != n) {
             char message[96];
             sprintf(message, "expected %lu parameters, got %ld", (unsigned long)n,
@@ -290,6 +309,9 @@ static PyObject *run(Connection *c, db_stmt_t *stmt, PyObject *params, int colle
                 return NULL;
             }
         Py_DECREF(seq);
+    } else if (n && retry) {
+        *retry = 1;
+        return NULL;
     } else if (n) {
         char message[64];
         sprintf(message, "expected %lu parameters, got 0", (unsigned long)n);

@@ -214,6 +214,7 @@ static const char *data_type(const db_column_t *col)
     case DB_TIME: return "time without time zone";
     case DB_TIMESTAMP: return "timestamp without time zone";
     case DB_INTERVAL_YM: case DB_INTERVAL_DT: return "interval";
+    case DB_BINARY: return col->fixed_char ? "binary" : col->char_limit > 0 ? "binary varying" : "binary large object";
     default: return "unknown";
     }
 }
@@ -234,7 +235,27 @@ static db_status_t default_value(db_t *db, const db_column_t *col, db_value_t *o
         return DB_OK;
     }
     value = &col->default_value;
-    if (value->type == DB_TEXT) {
+    if (value->type == DB_BINARY) {
+        static const char digits[] = "0123456789ABCDEF";
+        text = &value->u.basic.text;
+        if (text->size > (DB_NONE - 4)/2)
+            return db_fail(db, DB_LIMIT, 0, "default expression too long");
+        bytes = 2 * text->size + 4;
+        *owned = (char *)db_alloc(db, bytes);
+        if (!*owned) return db_alloc_error(db);
+        next = *owned;
+        *next++ = 'X';
+        *next++ = 39;
+        for (i = 0; i < text->size; i++) {
+            *next++ = digits[(unsigned char)text->data[i] >> 4];
+            *next++ = digits[(unsigned char)text->data[i] & 15];
+        }
+        *next++ = 39;
+        *next = 0;
+        out->type = DB_TEXT;
+        out->u.basic.text.data = *owned;
+        out->u.basic.text.size = bytes - 1;
+    } else if (value->type == DB_TEXT) {
         text = &value->u.basic.text;
         if (text->size > (DB_NONE - 3)/2)
             return db_fail(db, DB_LIMIT, 0, "default expression too long");

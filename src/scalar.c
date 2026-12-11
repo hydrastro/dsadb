@@ -281,6 +281,16 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = op == OP_ASCII ? DB_INTEGER : DB_TEXT;
         return DB_OK;
     }
+    if (op == OP_ENCODE || op == OP_DECODE) {
+        /* ENCODE(binary, 'hex' | 'base64') is text; DECODE(text, format) binary. */
+        for (i = 0; i < 2; i++) {
+            actual = (int)args[i].u.basic.integer;
+            type = !i && op == OP_ENCODE ? DB_BINARY : DB_TEXT;
+            if (actual != DB_NULL && actual != DB_UNKNOWN && actual != type) goto mismatch;
+        }
+        *out = op == OP_ENCODE ? DB_TEXT : DB_BINARY;
+        return DB_OK;
+    }
     if (op == OP_WIDTH_BUCKET) {
         for (i = 0; i < 4; i++) {
             actual = (int)args[i].u.basic.integer;
@@ -289,6 +299,22 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         }
         *out = DB_INTEGER;
         return DB_OK;
+    }
+    if (op == OP_PIPE || op == OP_CONCAT || op == OP_OVERLAY || op == OP_HEX) {
+        /* Binary strings concatenate, overlay and print as hex (6.31). */
+        int binary;
+        binary = 0;
+        for (i = 0; i < ins->index && !(op == OP_OVERLAY && i >= 2); i++)
+            if ((int)args[i].u.basic.integer == DB_BINARY) binary = 1;
+        if (binary) {
+            for (i = 0; i < ins->index; i++) {
+                actual = (int)args[i].u.basic.integer;
+                type = op == OP_OVERLAY && i >= 2 ? DB_INTEGER : DB_BINARY;
+                if (actual != DB_NULL && actual != DB_UNKNOWN && actual != type) goto mismatch;
+            }
+            *out = op == OP_HEX ? DB_TEXT : DB_BINARY;
+            return DB_OK;
+        }
     }
     if (op >= OP_CONCAT && op <= OP_OVERLAY) {
         for (i=0;i<ins->index;i++) {
@@ -303,6 +329,14 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     if (op == OP_CAST || op == OP_TRY_CAST) {
         if (ins->value.type == DB_TEXT) { *out = DB_TEXT; return DB_OK; }
         actual = (int)args[0].u.basic.integer;
+        if (ins->value.type == DB_BINARY || actual == DB_BINARY) {
+            /* Binary strings cast to binary strings and, as UTF-8, to and from text. */
+            if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_TEXT && actual != DB_BINARY)
+                goto mismatch;
+            if (ins->value.type != DB_BINARY) goto mismatch;
+            *out = DB_BINARY;
+            return DB_OK;
+        }
         if (db_is_interval(ins->value.type) || db_is_interval(actual)) {
             if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_TEXT && actual != (int)ins->value.type &&
                 !(db_is_interval(ins->value.type) && db_is_numeric(actual)))
@@ -331,12 +365,14 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         return DB_OK;
     }
     if (op == OP_SUBSTRING || op == OP_LEFT || op == OP_RIGHT) {
+        int string;
+        string = (int)args[0].u.basic.integer == DB_BINARY ? DB_BINARY : DB_TEXT;
         for (i = 0; i < ins->index; i++) {
-            type = i ? DB_INTEGER : DB_TEXT;
+            type = i ? DB_INTEGER : string;
             actual = (int)args[i].u.basic.integer;
             if (actual != type && actual != DB_UNKNOWN && actual != DB_NULL) goto mismatch;
         }
-        *out = DB_TEXT;
+        *out = string;
         return DB_OK;
     }
     for (i = 0; i < ins->index; i++) {
@@ -363,6 +399,10 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     } else if (op == OP_ABS || op == OP_SIGN || op == OP_MOD) {
         if (!db_unify_types(&type, DB_INTEGER)) goto mismatch;
         *out = op == OP_SIGN ? DB_INTEGER : type;
+    } else if (type == DB_BINARY && (op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM || op == OP_OCTETS ||
+                                     op == OP_CHARS || op == OP_BITS || op == OP_POSITION)) {
+        /* Octet lengths, positions and trims of binary strings. */
+        *out = op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM ? DB_BINARY : DB_INTEGER;
     } else if (op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM ||
                op == OP_OCTETS || op == OP_CHARS || op == OP_ILIKE || op == OP_LIKE || op == OP_POSITION ||
                op == OP_STARTS_WITH || op == OP_ENDS_WITH || op == OP_BITS || op == OP_SIMILAR) {
@@ -500,10 +540,10 @@ static db_status_t substring(db_t *db, const db_instruction_t *ins,
     long first;
     unsigned long count, missing;
     text = &args[0].u.basic.text;
-    if (!db_utf8_length(text, &chars))
+    if (args[0].type != DB_BINARY && !db_utf8_length(text, &chars))
         return db_fail(db, DB_TYPE, ins->offset, "invalid UTF-8 for SUBSTRING");
     first = args[1].u.basic.integer;
-    if (ins->value.u.basic.integer == 1) {
+    if (ins->value.u.basic.integer == 1 || args[0].type == DB_BINARY) {
         /* USING OCTETS: bytes, cut only between characters. */
         unsigned long from, length;
         from = first > 1 ? (unsigned long)(first - 1) : 0;
@@ -520,10 +560,11 @@ static db_status_t substring(db_t *db, const db_instruction_t *ins,
             }
             if (length < end - start) end = start + (size_t)length;
         }
-        if ((start < text->size && ((unsigned char)text->data[start] & 0xC0) == 0x80) ||
-            (end < text->size && ((unsigned char)text->data[end] & 0xC0) == 0x80))
+        if (args[0].type != DB_BINARY &&
+            ((start < text->size && ((unsigned char)text->data[start] & 0xC0) == 0x80) ||
+             (end < text->size && ((unsigned char)text->data[end] & 0xC0) == 0x80)))
             return db_fail(db, DB_RANGE, ins->offset, "SUBSTRING USING OCTETS would split a character");
-        out->type = DB_TEXT;
+        out->type = args[0].type;
         out->u.basic.text.data = start ? text->data + start : text->data;
         out->u.basic.text.size = end - start;
         return DB_OK;
@@ -554,14 +595,16 @@ static db_status_t text_edge(db_t *db, const db_instruction_t *ins,
     long count;
     const db_text_t *text;
     text = &args[0].u.basic.text;
-    if (!db_utf8_length(text, &chars))
+    chars = text->size;
+    if (args[0].type != DB_BINARY && !db_utf8_length(text, &chars))
         return db_fail(db, DB_TYPE, ins->offset, "invalid UTF-8 for LEFT or RIGHT");
     count = args[1].u.basic.integer;
     requested = count < 0 ? 0UL - (unsigned long)count : (unsigned long)count;
     keep = requested < chars ? (size_t)requested : chars;
     if (count < 0) keep = chars - keep;
-    boundary = skip_chars(text, 0, ins->op == OP_LEFT ? keep : chars - keep);
-    out->type = DB_TEXT;
+    boundary = args[0].type == DB_BINARY ? (ins->op == OP_LEFT ? keep : chars - keep) :
+               skip_chars(text, 0, ins->op == OP_LEFT ? keep : chars - keep);
+    out->type = args[0].type;
     out->u.basic.text = *text;
     if (ins->op == OP_LEFT) out->u.basic.text.size = boundary;
     else {
@@ -580,15 +623,15 @@ static db_status_t text_position(db_t *db, const db_instruction_t *ins,
     long at;
     needle = &args[0].u.basic.text;
     haystack = args[1].u.basic.text;
-    if (!db_utf8_length(needle, &chars) || !db_utf8_length(&haystack, &chars))
+    if (args[0].type != DB_BINARY && (!db_utf8_length(needle, &chars) || !db_utf8_length(&haystack, &chars)))
         return db_fail(db, DB_TYPE, ins->offset, "invalid UTF-8 for POSITION");
     out->type = DB_INTEGER;
     if (!needle->size) { out->u.basic.integer = 1; return DB_OK; }
     if (haystack.size > (unsigned long)LONG_MAX)
         return db_fail(db, DB_LIMIT, ins->offset, "POSITION input exceeds host search limit");
     at = ds_mem_find(haystack.data, haystack.size, needle->data, needle->size, 0);
-    if (at >= 0 && ins->value.u.basic.integer == 1) {
-        /* USING OCTETS: the byte position. */
+    if (at >= 0 && (ins->value.u.basic.integer == 1 || args[0].type == DB_BINARY)) {
+        /* USING OCTETS, or a binary string: the byte position. */
         if ((unsigned long)at >= (unsigned long)DB_INTEGER_MAX)
             return db_fail(db, DB_RANGE, ins->offset, "POSITION exceeds INTEGER range");
         out->u.basic.integer = at + 1;
@@ -802,7 +845,8 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     }
     if (op==OP_TYPEOF) {
         static const char *const names[]={"null","integer","boolean","text","bigint","decimal","date","time",
-                                          "timestamp","double","interval year to month","interval day to second"};
+                                          "timestamp","double","interval year to month","interval day to second",
+                                          "binary"};
         out->type=DB_TEXT;
         out->u.basic.text.data=names[args->type];
         out->u.basic.text.size=strlen(names[args->type]);
@@ -810,6 +854,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     }
     if (op >= OP_CONCAT && op <= OP_OVERLAY) return db_string_function(stmt,ins,args,out);
     if (op == OP_ASCII || op == OP_CHR || op == OP_WIDTH_BUCKET) return db_code_function(stmt, ins, args, out);
+    if (op == OP_ENCODE || op == OP_DECODE) return db_codec_function(stmt, ins, args, out);
     if (op == OP_TRY_CAST) {
         db_instruction_t cast;
         db_status_t rc;
@@ -996,11 +1041,39 @@ numeric_range:
 bad_boolean:
         return db_fail(db,DB_RANGE,ins->offset,"invalid BOOLEAN representation");
     }
+    if (op == OP_CAST && ins->value.type == DB_BINARY) {
+        /* To a binary string: its octets, or a text's UTF-8 bytes; cut to
+         * the length (a cast truncates) and padded with X'00' if fixed. */
+        size_t size, limit;
+        char *copy;
+        out->type = DB_BINARY;
+        out->u.basic.text = args->u.basic.text;
+        out->u.basic.integer = 0;
+        size = out->u.basic.text.size;
+        if (ins->value.u.cast.char_limit > 0) {
+            limit = (size_t)ins->value.u.cast.char_limit;
+            if (size > limit) out->u.basic.text.size = size = limit;
+            if (ins->value.u.cast.fixed_char && size < limit) {
+                copy = (char *)db_text_alloc(stmt, limit + 1);
+                if (!copy) return db_alloc_error(db);
+                if (size) memcpy(copy, out->u.basic.text.data, size);
+                memset(copy + size, 0, limit - size + 1);
+                out->u.basic.text.data = copy;
+                out->u.basic.text.size = limit;
+            }
+        }
+        return DB_OK;
+    }
     if (op == OP_CAST && ins->value.type == DB_TEXT) {
         char buf[DB_NUMBER_BUFFER], *copy;
         size_t len;
         out->type = DB_TEXT;
-        if (args->type == DB_TEXT) out->u.basic.text = args->u.basic.text;
+        if (args->type == DB_BINARY) {
+            /* A binary string read as UTF-8. */
+            if (!db_utf8_length(&args->u.basic.text, &len))
+                return db_fail(db, DB_TYPE, ins->offset, "binary string is not valid UTF-8");
+            out->u.basic.text = args->u.basic.text;
+        } else if (args->type == DB_TEXT) out->u.basic.text = args->u.basic.text;
         else if (args->type == DB_BOOLEAN) {
             out->u.basic.text.data = args->u.basic.integer ? "TRUE" : "FALSE";
             out->u.basic.text.size = args->u.basic.integer ? 4 : 5;
@@ -1136,12 +1209,34 @@ bad_boolean:
     if (op == OP_OCTETS || op == OP_CHARS || op == OP_BITS) {
         size_t length;
         length = out->u.basic.text.size;
-        if (op == OP_CHARS && !db_utf8_length(&out->u.basic.text, &length))
+        if (op == OP_CHARS && args[0].type != DB_BINARY && !db_utf8_length(&out->u.basic.text, &length))
             return db_fail(db, DB_TYPE, ins->offset, "invalid UTF-8 for character length");
         if (length > (unsigned long)DB_INTEGER_MAX / (op == OP_BITS ? 8UL : 1UL))
             return db_fail(db, DB_RANGE, ins->offset, "text length exceeds INTEGER range");
         out->type = DB_INTEGER;
         out->u.basic.integer = (long)length * (op == OP_BITS ? 8 : 1);
+    }
+    if ((op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM) && args[0].type == DB_BINARY) {
+        /* Binary trims (6.31): X'00', one given octet, or a set of octets. */
+        const char *set;
+        size_t width;
+        set = "";
+        width = 1;
+        if (ins->index == 2) {
+            set = args[1].u.basic.text.data;
+            width = args[1].u.basic.text.size;
+            if (!ins->value.u.basic.integer && width != 1)
+                return db_fail(db, DB_RANGE, ins->offset, "a binary TRIM takes one octet");
+        }
+        start = 0; end = out->u.basic.text.size;
+        if (op != OP_RTRIM)
+            while (start < end && memchr(set, out->u.basic.text.data[start], width)) start++;
+        if (op != OP_LTRIM)
+            while (start < end && memchr(set, out->u.basic.text.data[end - 1], width)) end--;
+        if (start) out->u.basic.text.data += start;
+        out->u.basic.text.size = end - start;
+        out->u.basic.integer = 0;
+        return DB_OK;
     }
     if ((op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM) && ins->index == 2 && ins->value.u.basic.integer) {
         /* LTRIM, RTRIM and BTRIM with a set of characters (SQL:2023 T056). */

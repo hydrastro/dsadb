@@ -24,7 +24,7 @@
 #define DB_PAIR 30
 #define DB_LAST_DAY 3652058L
 #define DB_PRECISION 38
-#define DB_LAST_TYPE DB_INTERVAL_DT
+#define DB_LAST_TYPE DB_BINARY
 /* Interval fields and qualifiers: start * 16 + end. */
 #define DB_FIELD_YEAR 1
 #define DB_FIELD_MONTH 2
@@ -47,6 +47,8 @@ typedef struct db_temporal {
 } db_temporal_t;
 
 typedef struct db_key { unsigned char bytes[8]; } db_key_t;
+/* Values whose payload is u.basic.text: character and binary strings. */
+#define db_is_string(type) ((type) == DB_TEXT || (type) == DB_BINARY)
 
 typedef struct db_value {
     db_type_t type;
@@ -278,7 +280,7 @@ typedef enum db_op {
     OP_ROW_COMPARE, OP_ROW_ANY, OP_ROW_ALL, OP_ROW_BETWEEN, OP_ROW_BETWEEN_SYMMETRIC, OP_ANY_VALUES, OP_ALL_VALUES, OP_IN, OP_BETWEEN, OP_BETWEEN_SYMMETRIC, OP_ILIKE, OP_LIKE, OP_SIMILAR, OP_SUBSTRING_SIMILAR, OP_SUBSTRING, OP_POSITION, OP_CAST, OP_ROUND, OP_TRUNC, OP_FLOOR, OP_CEIL,
     OP_LEFT, OP_RIGHT, OP_STARTS_WITH, OP_ENDS_WITH, OP_BITS,
     OP_GCD, OP_LCM, OP_POWER, OP_FACTORIAL, OP_CONCAT, OP_PIPE, OP_CONCAT_WS, OP_UPPER, OP_LOWER, OP_REPEAT, OP_REVERSE, OP_REPLACE, OP_SPLIT_PART, OP_HEX, OP_UNHEX, OP_INITCAP, OP_TRANSLATE, OP_LPAD, OP_RPAD, OP_OVERLAY, OP_TYPEOF, OP_TRY_CAST,
-    OP_ASCII, OP_CHR, OP_WIDTH_BUCKET,
+    OP_ASCII, OP_CHR, OP_WIDTH_BUCKET, OP_ENCODE, OP_DECODE,
     OP_BITAND, OP_BITOR, OP_BITXOR, OP_BITNOT, OP_BIT_COUNT,
     /* DOUBLE PRECISION functions, contiguous from OP_SQRT to OP_PI. */
     OP_SQRT, OP_CBRT, OP_EXP, OP_LN, OP_LOG10, OP_LOG, OP_SIN, OP_COS, OP_TAN, OP_COT,
@@ -851,8 +853,17 @@ typedef enum db_kind {
     ST_ADD_COLUMN, ST_DROP_COLUMN, ST_ALTER_COLUMN, ST_MERGE, ST_ALTER_SEQUENCE, ST_ADD_CONSTRAINT,
     ST_DROP_CONSTRAINT, ST_CREATE_INDEX, ST_DROP_INDEX, ST_BEGIN, ST_COMMIT, ST_ROLLBACK,
     ST_SAVEPOINT, ST_ROLLBACK_TO, ST_RELEASE, ST_CHECKPOINT, ST_VACUUM, ST_SET_TRANSACTION,
-    ST_SET_CONSTRAINTS
+    ST_SET_CONSTRAINTS, ST_PREPARE, ST_DEALLOCATE
 } db_kind_t;
+
+/* PREPARE name FROM 'text' (20.6): the connection's statement names and
+ * their SQL. db->prepared_serial changes with every PREPARE and
+ * DEALLOCATE, so an EXECUTE prepared earlier knows to prepare again. */
+typedef struct db_prepared {
+    char *name;
+    char *text;
+    unsigned long serial;
+} db_prepared_t;
 
 typedef struct db_edit {
     size_t position;
@@ -936,6 +947,9 @@ struct db {
     int has_triggers;               /* A trigger may exist; cleared by a scan finding none. */
     int defining;                   /* Preparing a stored definition: no temporary tables. */
     int session_read_only;          /* SET SESSION CHARACTERISTICS: transactions are READ ONLY. */
+    ds_vec_t prepared;              /* db_prepared_t: PREPARE's statement names. */
+    unsigned long prepared_serial;
+    int dynamic_depth;              /* EXECUTE preparing the statement it names. */
     int has_assertions;             /* An assertion may exist. */
     int trigger_depth;              /* Statements executing within triggers. */
     int execute_depth;              /* db_execute calls in progress. */
@@ -1212,6 +1226,11 @@ struct db_stmt {
     int index_unique;              /* CREATE UNIQUE INDEX; its columns are unique_defs[0] */
     int access_mode;               /* START/SET TRANSACTION: 1 READ ONLY, 2 READ WRITE */
     int session_modes;             /* SET SESSION CHARACTERISTICS AS TRANSACTION. */
+    char *prepare_name;            /* PREPARE and DEALLOCATE (NULL: ALL). */
+    char *prepare_text;
+    const char *dynamic_name;      /* EXECUTE name: prepared at prepared_serial dynamic_serial. */
+    unsigned long dynamic_serial;
+    int dynamic_bound;             /* EXECUTE ... USING bound every parameter: none left. */
     int constraints_deferred;      /* SET CONSTRAINTS ... DEFERRED; names in check_defs[].name */
     db_index_t *index_probe;       /* WHERE equalities cover this index's columns, */
     db_unique_t *unique_probe;     /* or this UNIQUE map's. */
@@ -1445,6 +1464,10 @@ db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending);
 db_status_t db_check_row(db_stmt_t *s, const db_value_t *row);
 db_status_t db_convert_value(db_stmt_t *scratch, const db_column_t *to, const db_value_t *from, db_value_t *out);
 db_status_t db_convert_allowed(db_stmt_t *scratch, int from, const db_column_t *to);
+db_status_t db_codec_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
+int db_parse_execute(db_stmt_t *scratch, const char *sql, size_t size, char **name, char **text,
+                     size_t *begin, size_t *end);
+db_status_t db_prepared_statement(db_stmt_t *stmt);
 db_status_t db_return_row(db_stmt_t *s, const db_value_t *row);
 void db_clear_returned(db_stmt_t *s);
 db_status_t db_buffer_batch(db_stmt_t *s, const db_batch_t *batch);

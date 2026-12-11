@@ -30,6 +30,31 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
     if (column->smallint && source->type == DB_INTEGER &&
         (source->u.basic.integer < -32768L || source->u.basic.integer > 32767L))
         return db_fail(db, DB_RANGE, 0, "SMALLINT out of range");
+    if (source->type == DB_BINARY) {
+        /* Store assignment (9.2): excess X'00' octets are cut, anything
+         * else is right truncation; BINARY(n) pads with X'00'. */
+        bytes = source->u.basic.text.size;
+        padding = 0;
+        if (column->char_limit > 0 && bytes > (size_t)column->char_limit) {
+            excess = bytes - (size_t)column->char_limit;
+            for (i = 0; i < excess; i++)
+                if (source->u.basic.text.data[bytes-1-i])
+                    return db_fail(db, DB_CONSTRAINT, 0, column->fixed_char ? "BINARY length limit exceeded" :
+                                   "VARBINARY length limit exceeded");
+            bytes -= excess;
+        } else if (column->fixed_char && column->char_limit > 0) padding = (size_t)column->char_limit - bytes;
+        if (bytes >= DB_NONE - padding) return db_fail(db, DB_LIMIT, 0, "binary value exceeds host limit");
+        data = (char *)db_alloc(db, bytes + padding + 1);
+        if (!data) return db_alloc_error(db);
+        if (bytes) memcpy(data, source->u.basic.text.data, bytes);
+        if (padding) memset(data + bytes, 0, padding);
+        data[bytes + padding] = '\0';
+        db_value_clear(target);
+        target->type = DB_BINARY;
+        target->u.basic.text.data = data;
+        target->u.basic.text.size = bytes + padding;
+        return DB_OK;
+    }
     if (source->type != DB_TEXT) { *target = *source; return DB_OK; }
     bytes = source->u.basic.text.size;
     padding = 0;
@@ -298,7 +323,7 @@ static db_status_t own_value(db_t *db, const db_value_t *in, db_value_t *out)
     char *data;
     size_t size;
     *out = *in;
-    if (in->type != DB_TEXT) return DB_OK;
+    if (!db_is_string(in->type)) return DB_OK;
     size = in->u.basic.text.size;
     data = (char *)db_alloc(db, size + 1);
     if (!data) { db_value_clear(out); return db_alloc_error(db); }

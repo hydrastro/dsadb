@@ -209,7 +209,7 @@ static void write_cell(snapshot_stream_t *s, const db_column_t *column, const db
         break;
     }
     case DB_BOOLEAN: write_byte(s, cell->u.basic.integer != 0); break;
-    case DB_TEXT:
+    case DB_TEXT: case DB_BINARY:
         write_u32(s, cell->u.basic.text.size);
         write_bytes(s, cell->u.basic.text.data, cell->u.basic.text.size); break;
     case DB_NULL: break;
@@ -672,6 +672,13 @@ static void read_cell(snapshot_stream_t *s, const db_column_t *col, db_value_t *
             cell->u.basic.integer = col->fixed_char;
         }
         break;
+    case DB_BINARY:
+        read_text(s, &cell->u.basic.text);
+        if (s->status == DB_OK && col->char_limit &&
+            ((col->char_limit > 0 && cell->u.basic.text.size > (unsigned long)col->char_limit) ||
+             (col->fixed_char && cell->u.basic.text.size != (unsigned long)col->char_limit)))
+            corrupt(s);
+        break;
     case DB_NULL: corrupt(s); break;
     }
 }
@@ -687,7 +694,7 @@ static void skip_cell(snapshot_stream_t *s, const db_column_t *col)
     if (!present) return;
     if (present != 1) { corrupt(s); return; }
     switch (col->type) {
-    case DB_TEXT:
+    case DB_TEXT: case DB_BINARY:
         bytes = read_u32(s);
         if (bytes > (size_t)-1) { corrupt(s); return; }
         size = (size_t)bytes;
@@ -2236,7 +2243,7 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
         cols[i].fixed_char = (flags & COLUMN_CHAR) != 0;
         if (flags & (COLUMN_CHAR | COLUMN_VARCHAR)) {
             unsigned long limit;
-            if (type != DB_TEXT || (cols[i].fixed_char && (flags & COLUMN_VARCHAR))) { corrupt(s); return; }
+            if (!db_is_string(type) || (cols[i].fixed_char && (flags & COLUMN_VARCHAR))) { corrupt(s); return; }
             limit = read_u32(s);
             if (limit > DB_INTEGER_MAX || (cols[i].fixed_char && !limit)) { corrupt(s); return; }
             cols[i].char_limit = limit ? (long)limit : -1;
@@ -2457,7 +2464,7 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
         if (col->precision > 6) corrupt(s);
     }
     if (flags & (COLUMN_CHAR | COLUMN_VARCHAR)) {
-        if (type != DB_TEXT) { corrupt(s); return; }
+        if (!db_is_string(type)) { corrupt(s); return; }
         limit = read_u32(s);
         if (limit > DB_INTEGER_MAX || (col->fixed_char && !limit)) { corrupt(s); return; }
         col->char_limit = limit ? (long)limit : -1;

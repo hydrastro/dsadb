@@ -1,3 +1,37 @@
+# 0.91.0 — binary strings, dynamic SQL
+
+- `DB_BINARY`: BINARY(n), BINARY VARYING(n), VARBINARY(n), BINARY LARGE
+  OBJECT / BLOB [(n K|M|G)], BYTEA; `X'...'` literals. Stored like TEXT
+  (`db_is_string`) in rows, snapshots (cell tag unchanged, width flags
+  reused), the live log, spill files and result vectors; compared octet
+  by octet; hashed for joins, grouping and keys. Store assignment pads
+  BINARY(n) with X'00' and cuts only excess X'00' octets (22001
+  otherwise); CAST cuts to the length.
+- Binary operations: ||, CONCAT, OCTET_LENGTH, CHAR_LENGTH, BIT_LENGTH,
+  SUBSTRING, LEFT, RIGHT, POSITION, OVERLAY, TRIM (X'00' or one octet),
+  LTRIM/RTRIM/BTRIM with octet sets, HEX, `ENCODE(binary, 'hex' |
+  'base64')`, `DECODE(text, 'hex' | 'base64')`, CAST to and from text as
+  UTF-8 (22021 for invalid UTF-8), TYPEOF 'binary'.
+- C API: `db_bind_blob`. Python: bytes, bytearray and memoryview bind as
+  binary strings and binary results are bytes. CLI: `X'...'`.
+  information_schema: binary, binary varying, binary large object, with
+  X'...' defaults.
+- `PREPARE name FROM 'text'` / `PREPARE name [(types)] AS statement`,
+  `EXECUTE name [USING values]`, `EXECUTE IMMEDIATE 'text'`, `DEALLOCATE
+  [PREPARE] name | ALL`. EXECUTE prepares the named text in place
+  (`prepare_dynamic`), binds USING's values (evaluated as one VALUES row),
+  and records `db->prepared_serial`; a later PREPARE or DEALLOCATE makes
+  it stale ("prepare again"). SQLSTATEs 26000 and 07001. The Python
+  module prepares a cached statement again when its parameter count no
+  longer matches.
+- Tests: `tests/binary.py` (random BLOB tables against SQLite, a binary
+  primary key with upserts through the live log, snapshots and the paged
+  reader, the standard's rules, ENCODE/DECODE against Python's codecs),
+  `tests/dynamic.py` (statements run directly, through EXECUTE ... USING
+  and EXECUTE IMMEDIATE against SQLite; naming, staleness, nesting,
+  transactions, readers), and a C test of `db_bind_blob` with allocation
+  failures.
+
 # 0.90.0 — temporary tables, column type changes, paged probes
 
 - Temporary tables: `CREATE {GLOBAL | LOCAL} TEMPORARY TABLE`, `CREATE

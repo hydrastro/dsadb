@@ -3225,6 +3225,8 @@ db_status_t db_compile(db_stmt_t *s)
                   s->kind == ST_VACUUM ? "VACUUM" : "TRANSACTION CONTROL";
         if (s->kind == ST_SET_TRANSACTION && !s->access_mode) s->plan = "SET TRANSACTION";
         if (s->kind == ST_SET_CONSTRAINTS) s->plan = "SET CONSTRAINTS";
+        if (s->kind == ST_PREPARE) s->plan = "PREPARE";
+        if (s->kind == ST_DEALLOCATE) s->plan = "DEALLOCATE";
         return DB_OK;
     }
     if (s->kind == ST_ADD_CONSTRAINT || s->kind == ST_DROP_CONSTRAINT || s->kind == ST_CREATE_INDEX ||

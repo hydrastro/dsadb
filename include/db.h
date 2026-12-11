@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.90.0"
+#define DB_VERSION "0.91.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -26,7 +26,8 @@ typedef enum db_status {
 typedef enum db_type {
     DB_NULL = 0, DB_INTEGER = 1, DB_BOOLEAN = 2, DB_TEXT = 3, DB_BIGINT = 4, DB_DECIMAL = 5,
     DB_DATE = 6, DB_TIME = 7, DB_TIMESTAMP = 8, DB_DOUBLE = 9,
-    DB_INTERVAL_YM = 10, DB_INTERVAL_DT = 11   /* INTERVAL YEAR TO MONTH, INTERVAL DAY TO SECOND */
+    DB_INTERVAL_YM = 10, DB_INTERVAL_DT = 11,  /* INTERVAL YEAR TO MONTH, INTERVAL DAY TO SECOND */
+    DB_BINARY = 12                             /* BINARY, VARBINARY and BLOB: octet strings */
 } db_type_t;
 
 typedef struct db_text {
@@ -35,7 +36,9 @@ typedef struct db_text {
 } db_text_t;
 
 /* A column vector. NULL entries have valid[i] == 0. INTEGER and BOOLEAN
- * use integers. TEXT, BIGINT, DECIMAL, DOUBLE and temporal types use texts.
+ * use integers. TEXT, BINARY, BIGINT, DECIMAL, DOUBLE and temporal types
+ * use texts; a BINARY view holds the octets themselves (size bytes, which
+ * may include NUL bytes).
  * Temporal views are NUL-terminated ISO dates and/or local times. Wide numeric views
  * are exact, NUL-terminated base-ten strings with the reported scale. DOUBLE
  * views are the shortest base-ten strings that strtod converts back to the
@@ -215,6 +218,9 @@ db_status_t db_bind_boolean(db_stmt_t *stmt, size_t parameter, int value);
 db_status_t db_bind_double(db_stmt_t *stmt, size_t parameter, double value);
 db_status_t db_bind_text(db_stmt_t *stmt, size_t parameter,
                          const char *text, size_t bytes);
+/* A binary string (BINARY, VARBINARY, BLOB): bytes octets, copied. */
+db_status_t db_bind_blob(db_stmt_t *stmt, size_t parameter,
+                         const void *data, size_t bytes);
 db_status_t db_clear_bindings(db_stmt_t *stmt);
 
 /* execute restarts the statement and retains bindings and compatible result

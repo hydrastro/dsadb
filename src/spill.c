@@ -97,7 +97,7 @@ static int write_row(FILE *f, const db_value_t *row, size_t width)
         int tag;
         tag = row[i].type == DB_TEXT && row[i].u.basic.integer ? FIXED_CHAR_TAG : (int)row[i].type;
         if (fputc(tag, f) == EOF) return 0;
-        if (row[i].type == DB_TEXT) {
+        if (db_is_string(row[i].type)) {
             if (fwrite(&row[i].u.basic.text.size, sizeof(size_t), 1, f) != 1) return 0;
             if (row[i].u.basic.text.size &&
                 fwrite(row[i].u.basic.text.data, 1, row[i].u.basic.text.size, f) != row[i].u.basic.text.size) return 0;
@@ -131,7 +131,7 @@ static db_status_t read_row(db_stmt_t *s, FILE *f, db_value_t *row, db_text_bloc
         }
         if ((type < DB_NULL || type > DB_LAST_TYPE) && type != DB_PAIR) return io_error(s);
         row[i].type = (db_type_t)type;
-        if (type == DB_TEXT) {
+        if (db_is_string(type)) {
             if (fread(&n, sizeof(n), 1, f) != 1 || n > DB_NONE - sizeof(*block))
                 return io_error(s);
             row[i].u.basic.text.size = n;

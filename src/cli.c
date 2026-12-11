@@ -77,7 +77,14 @@ static void print_batch(const db_batch_t *batch)
             if (col != 0) putchar('\t');
             vector = &batch->columns[col];
             if (!vector->valid[row]) fputs("NULL", stdout);
-            else if (vector->texts != NULL)
+            else if (vector->type == DB_BINARY) {
+                /* Binary strings print as their literals, X'...'. */
+                size_t i;
+                fputs("X'", stdout);
+                for (i = 0; i < vector->texts[row].size; i++)
+                    printf("%02X", (unsigned)(unsigned char)vector->texts[row].data[i]);
+                putchar('\'');
+            } else if (vector->texts != NULL)
                 print_text(&vector->texts[row]);
             else if (vector->type == DB_BOOLEAN) fputs(vector->integers[row] ? "TRUE" : "FALSE", stdout);
             else printf("%ld", vector->integers[row]);

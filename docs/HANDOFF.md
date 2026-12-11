@@ -1,3 +1,25 @@
+# Continuing from 0.90.0
+
+Binary strings: `DB_BINARY` shares TEXT's representation (u.basic.text,
+u.basic.integer 0). Code that owns, copies, spills, stores or hashes a
+string tests `db_is_string(type)`; code with character semantics still
+tests DB_TEXT, so binary values are refused there by the type checker
+("incompatible scalar expression types"). Column limits reuse
+`char_limit` (octets) and `fixed_char` (BINARY(n)). Function typing:
+scalar.c checks binary operands first for ||, CONCAT, OVERLAY, HEX,
+SUBSTRING, LEFT, RIGHT and the length/trim/position group; runtime
+branches on `args[0].type == DB_BINARY` (octets, no UTF-8 checks).
+db_string_function takes the result type from `ins->result_type`.
+
+Dynamic SQL: `prepare_dynamic` (db.c) runs before parsing and handles
+EXECUTE by preparing the named or immediate text in place; USING values
+come from preparing `VALUES (<span>)`. `dynamic_bound` hides the bound
+parameters from the API. PREPARE and DEALLOCATE are control statements
+(`db_prepared_statement`); names live in `db->prepared`.
+
+Not yet done: schemas, cursors (DECLARE/OPEN/FETCH, WHERE CURRENT OF),
+PSM, arrays, time zones, collations, privileges, octet LIKE for BLOBs.
+
 # Continuing from 0.89.0
 
 Temporary tables: `db_table_t.temporary` (1 GLOBAL, 2 LOCAL, 3 TEMP) and

@@ -58,6 +58,7 @@ typedef struct parser {
     char literal[96];
     size_t literal_size;
     int unicode;                   /* The token is U&'...' (F393) or U&"..." (F392). */
+    int binary;                    /* The token is X'...', a binary string literal. */
     int name_escape;               /* A U&"..." name's escape character. */
     size_t name_end;               /* A U&"..." name ends here, before UESCAPE. */
     const char *replacing;         /* CREATE OR REPLACE VIEW: the view's name. */
@@ -289,6 +290,7 @@ static void advance(parser_t *p)
     p->quoted = 0;
     p->literal_size = 0;
     p->unicode = 0;
+    p->binary = 0;
     p->token = TK_END;
     if (p->position == p->size) { p->end = p->position; return; }
     ch = (unsigned char)p->sql[p->position++];
@@ -300,6 +302,11 @@ static void advance(parser_t *p)
         ch = (unsigned char)p->sql[p->position++];
     } else if ((ch == 'n' || ch == 'N') && p->position < p->size && p->sql[p->position] == '\'')
         ch = (unsigned char)p->sql[p->position++];
+    else if ((ch == 'x' || ch == 'X') && p->position < p->size && p->sql[p->position] == '\'') {
+        /* X'...': a binary string literal (5.3), hexadecimal digits. */
+        p->binary = 1;
+        ch = (unsigned char)p->sql[p->position++];
+    }
     if (name_start(ch)) {
         p->token = TK_NAME;
         while (p->position < p->size &&
@@ -573,6 +580,43 @@ static char *string_literal(parser_t *p, size_t *length)
     return p->status == DB_OK ? text : NULL;
 }
 
+/* X'...' (5.3): pairs of hexadecimal digits, which spaces may separate;
+ * literals separated by a newline continue one another, as for strings. */
+static int binary_literal(parser_t *p, db_value_t *out)
+{
+    char *text, *bytes;
+    size_t size, i, n;
+    int high, digit_value;
+    text = string_literal(p, &size);
+    if (!text) return 0;
+    bytes = (char *)db_arena_alloc(p->stmt, size / 2 + 1);
+    if (!bytes) { p->status = db_alloc_error(p->stmt->db); return 0; }
+    n = 0;
+    high = -1;
+    for (i = 0; i < size; i++) {
+        if (space((unsigned char)text[i]) && high < 0) continue;
+        digit_value = radix_digit((unsigned char)text[i], 16);
+        if (digit_value < 0) {
+            parse_fail(p, DB_SYNTAX, "a binary string literal holds pairs of hexadecimal digits");
+            return 0;
+        }
+        if (high < 0) high = digit_value;
+        else {
+            bytes[n++] = (char)(high * 16 + digit_value);
+            high = -1;
+        }
+    }
+    if (high >= 0) {
+        parse_fail(p, DB_SYNTAX, "a binary string literal holds pairs of hexadecimal digits");
+        return 0;
+    }
+    db_value_clear(out);
+    out->type = DB_BINARY;
+    out->u.basic.text.data = bytes;
+    out->u.basic.text.size = n;
+    return 1;
+}
+
 static char *identifier(parser_t *p)
 {
     char *text;
@@ -801,6 +845,8 @@ static int match_predicate_follows(const parser_t *p);
 static int normal_form(parser_t *p);
 static void chain_clause(parser_t *p);
 static int constraint_enforcement(parser_t *p);
+static void lob_length(parser_t *p);
+static int binary_literal(parser_t *p, db_value_t *out);
 static db_expr_t *match_predicate(parser_t *p, db_expr_t *row, size_t width, size_t offset);
 static int function_call(parser_t *p, db_expr_t *expr);
 static int pattern_call(parser_t *p, db_expr_t *expr);
@@ -808,6 +854,46 @@ static void from_clause(parser_t *p);
 static db_derived_t *view_source(parser_t *p, db_table_t *view, char *name);
 static void through_view(parser_t *p);
 static void view_targets(parser_t *p);
+
+/* BINARY [(n)], BINARY VARYING (n), VARBINARY [(n)], BINARY LARGE OBJECT
+ * [(n K|M|G)], BLOB [(...)] and BYTEA: octet strings, fixed (padded with
+ * X'00') or varying, with a maximum length in octets or none. */
+static void binary_type(parser_t *p, db_column_t *column)
+{
+    int fixed, sized;
+    column->type = DB_BINARY;
+    column->char_limit = -1;
+    column->fixed_char = 0;
+    fixed = sized = 0;
+    if (take_keyword(p, "blob") || take_keyword(p, "bytea")) {
+        if (p->token == TK_LPAREN) lob_length(p);
+        return;
+    }
+    if (take_keyword(p, "varbinary")) sized = 1;
+    else {
+        expect_keyword(p, "binary");
+        if (take_keyword(p, "large")) {
+            expect_keyword(p, "object");
+            if (p->token == TK_LPAREN) lob_length(p);
+            return;
+        }
+        if (take_keyword(p, "varying")) sized = 1;
+        else fixed = 1;
+    }
+    column->fixed_char = fixed;
+    if (fixed) column->char_limit = 1;
+    if (p->status != DB_OK || p->token != TK_LPAREN) return;
+    advance(p);
+    if (p->token != TK_NUMBER || !p->number || p->number > (unsigned long)DB_INTEGER_MAX) {
+        parse_fail(p, DB_RANGE, "binary length must be between 1 and 2147483647");
+        return;
+    }
+    column->char_limit = (long)p->number;
+    advance(p);
+    take_keyword(p, "octets");
+    expect(p, TK_RPAREN);
+    (void)sized;
+}
 
 static int scalar_target_type(parser_t *p, db_column_t *column)
 {
@@ -863,6 +949,8 @@ static int scalar_target_type(parser_t *p, db_column_t *column)
             advance(p);
             expect(p, TK_RPAREN);
         }
+    } else if (keyword(p, "binary") || keyword(p, "varbinary") || keyword(p, "blob") || keyword(p, "bytea")) {
+        binary_type(p, column);
     } else if (take_keyword(p, "integer") || take_keyword(p, "int")) column->type = DB_INTEGER;
     else if (take_keyword(p, "smallint")) { column->type = DB_INTEGER; column->smallint = 1; }
     else if (take_keyword(p, "bigint")) column->type = DB_BIGINT;
@@ -1039,6 +1127,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "typeof", OP_TYPEOF, 1, 1 },
         { "initcap", OP_INITCAP, 1, 1 }, { "translate", OP_TRANSLATE, 3, 3 },
         { "ascii", OP_ASCII, 1, 1 }, { "chr", OP_CHR, 1, 1 }, { "width_bucket", OP_WIDTH_BUCKET, 4, 4 },
+        { "encode", OP_ENCODE, 2, 2 }, { "decode", OP_DECODE, 2, 2 },
         { "hex", OP_HEX, 1, 1 }, { "unhex", OP_UNHEX, 1, 1 },
         { "make_date", OP_MAKE_DATE, 3, 3 }, { "make_time", OP_MAKE_TIME, 3, 4 },
         { "make_timestamp", OP_MAKE_TIMESTAMP, 2, 2 }, { "date_trunc", OP_DATE_TRUNC, 2, 2 },
@@ -1216,7 +1305,9 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         expect_keyword(p,"as");
         if (take_keyword(p,"text")) target.type = DB_TEXT;
         else if (take_keyword(p,"boolean") || take_keyword(p,"bool")) target.type = DB_BOOLEAN;
-        else if (keyword(p, "varchar") || keyword(p, "character") || keyword(p, "char")) column_type(p, &target);
+        else if (keyword(p, "varchar") || keyword(p, "character") || keyword(p, "char") || keyword(p, "nchar") ||
+                 keyword(p, "nvarchar") || keyword(p, "national") || keyword(p, "clob") || keyword(p, "nclob"))
+            column_type(p, &target);
         else if (!scalar_target_type(p,&target) && !(domain = domain_type(p, &target)) && p->status == DB_OK)
             parse_fail(p,DB_SYNTAX,"expected CAST target type");
         expr->value.type = target.type;
@@ -2165,6 +2256,8 @@ static db_expr_t *prefix(parser_t *p)
         text = literal_text(p, &size);
         p->status = db_parse_double(p->stmt->db, text, size, offset, &expr->value);
         advance(p);
+    } else if (p->token == TK_STRING && p->binary) {
+        if (!binary_literal(p, &expr->value)) return NULL;
     } else if (p->token == TK_STRING) {
         expr->value.type = DB_TEXT;
         expr->value.u.basic.text.data = string_literal(p, &expr->value.u.basic.text.size);
@@ -3252,6 +3345,11 @@ static void type_sql(const db_column_t *c, char *out)
         if (c->precision / 16 == c->precision % 16) sprintf(out, "INTERVAL %s", fields[c->precision / 16 % 7]);
         else sprintf(out, "INTERVAL %s TO %s", fields[c->precision / 16 % 7], fields[c->precision % 16 % 7]);
         if (c->precision % 16 == 6) sprintf(out + strlen(out), "(%u)", (unsigned)c->scale);
+        break;
+    case DB_BINARY:
+        if (c->fixed_char && c->char_limit > 0) sprintf(out, "BINARY(%ld)", c->char_limit);
+        else if (c->char_limit > 0) sprintf(out, "VARBINARY(%ld)", c->char_limit);
+        else strcpy(out, "BLOB");
         break;
     default:
         if (c->fixed_char && c->char_limit > 0) sprintf(out, "CHAR(%ld)", c->char_limit);
@@ -4945,7 +5043,7 @@ static void like_clause(parser_t *p)
         if (!defaults || from->domain_default) {
             column.has_default = column.clock_default = column.domain_default = 0;
             db_value_clear(&column.default_value);
-        } else if (column.has_default && column.default_value.type == DB_TEXT) {
+        } else if (column.has_default && db_is_string(column.default_value.type)) {
             column.default_value.u.basic.text.data =
                 db_arena_copy(p->stmt, from->default_value.u.basic.text.data, from->default_value.u.basic.text.size);
             if (!column.default_value.u.basic.text.data) { p->status = db_alloc_error(p->stmt->db); return; }
@@ -5393,6 +5491,7 @@ static db_expr_t *row_field(parser_t *p, assignment_t *row, size_t i, size_t n)
     p->position = mark->position; p->start = mark->start; p->end = mark->end;
     p->token = mark->token; p->number = mark->number; p->quoted = mark->quoted;
     p->unicode = mark->unicode; p->name_escape = mark->name_escape; p->name_end = mark->name_end;
+    p->binary = mark->binary;
     expect(p, TK_LPAREN);
     p->pending_fields = n;
     p->pending_field = i;
@@ -8346,6 +8445,45 @@ static void transaction_statement(parser_t *p)
         s->kind = ST_RELEASE; s->savepoint_name = identifier(p);
     } else if (take_keyword(p, "checkpoint")) s->kind = ST_CHECKPOINT;
     else if (take_keyword(p, "vacuum")) s->kind = ST_VACUUM;
+    else if (take_keyword(p, "prepare")) {
+        /* PREPARE name FROM 'text' (20.6), or AS statement as PostgreSQL
+         * writes it, with an ignored list of parameter types. */
+        size_t size, end;
+        s->kind = ST_PREPARE;
+        s->prepare_name = identifier(p);
+        if (take_keyword(p, "from")) {
+            if (p->status == DB_OK && (p->token != TK_STRING || p->binary)) {
+                parse_fail(p, DB_SYNTAX, "PREPARE ... FROM takes the statement as a string"); return;
+            }
+            if (p->status == DB_OK) s->prepare_text = string_literal(p, &size);
+            if (p->status == DB_OK && s->prepare_text && memchr(s->prepare_text, '\0', size))
+                parse_fail(p, DB_SYNTAX, "a statement cannot contain NUL");
+        } else {
+            if (p->token == TK_LPAREN) {
+                db_column_t ignored;
+                advance(p);
+                while (p->status == DB_OK) {
+                    memset(&ignored, 0, sizeof(ignored));
+                    column_type(p, &ignored);
+                    if (p->token != TK_COMMA) break;
+                    advance(p);
+                }
+                expect(p, TK_RPAREN);
+            }
+            expect_keyword(p, "as");
+            if (p->status != DB_OK) return;
+            for (end = p->size; end > p->start && (space((unsigned char)p->sql[end - 1]) || p->sql[end - 1] == ';'); end--) {}
+            s->prepare_text = db_arena_copy(s, p->sql + p->start, end - p->start);
+            if (!s->prepare_text) { p->status = db_alloc_error(s->db); return; }
+            p->position = p->size;
+            advance(p);
+        }
+    } else if (take_keyword(p, "deallocate")) {
+        /* DEALLOCATE [PREPARE] name | ALL. */
+        take_keyword(p, "prepare");
+        s->kind = ST_DEALLOCATE;
+        if (!take_keyword(p, "all")) s->prepare_name = identifier(p);
+    }
     else parse_fail(p, DB_SYNTAX, "unknown SQL statement");
 }
 
@@ -8563,6 +8701,46 @@ db_status_t db_parse_expression(db_stmt_t *stmt, const char *text, db_expr_t **o
 
 /* Conservative: any identifier token spelled like name counts, including
  * function and type names. A lexical failure also counts. */
+/* EXECUTE IMMEDIATE 'text' (1) or EXECUTE name [USING values] (2) (20.7,
+ * 20.8); 0 for any other statement, -1 with an error. USING's values are
+ * returned as the span [begin, end) of the text. */
+int db_parse_execute(db_stmt_t *scratch, const char *sql, size_t size, char **name, char **text,
+                     size_t *begin, size_t *end)
+{
+    parser_t p;
+    size_t length, at;
+    int kind;
+    memset(&p, 0, sizeof(p));
+    p.stmt = scratch; p.sql = sql; p.size = size;
+    advance(&p);
+    if (p.status != DB_OK || !keyword(&p, "execute")) return 0;
+    advance(&p);
+    *name = *text = NULL;
+    *begin = *end = 0;
+    if (take_keyword(&p, "immediate")) {
+        kind = 1;
+        if (p.status == DB_OK && (p.token != TK_STRING || p.binary))
+            parse_fail(&p, DB_SYNTAX, "EXECUTE IMMEDIATE takes the statement as a string");
+        if (p.status == DB_OK) *text = string_literal(&p, &length);
+        if (p.status == DB_OK && *text && memchr(*text, '\0', length))
+            parse_fail(&p, DB_SYNTAX, "a statement cannot contain NUL");
+    } else {
+        kind = 2;
+        *name = identifier(&p);
+        if (p.status == DB_OK && take_keyword(&p, "using")) {
+            if (p.token == TK_END || p.token == TK_SEMI) parse_fail(&p, DB_SYNTAX, "expected USING values");
+            *begin = p.start;
+            for (at = size; at > p.start && (space((unsigned char)sql[at - 1]) || sql[at - 1] == ';'); at--) {}
+            *end = at;
+            return p.status == DB_OK ? kind : -1;
+        }
+    }
+    if (p.status == DB_OK && p.token == TK_SEMI) advance(&p);
+    if (p.status == DB_OK && p.token != TK_END)
+        parse_fail(&p, DB_SYNTAX, "unsupported clause or extra SQL statement");
+    return p.status == DB_OK ? kind : -1;
+}
+
 int db_text_mentions(db_stmt_t *stmt, const char *text, const char *name)
 {
     parser_t p;

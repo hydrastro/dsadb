@@ -82,6 +82,7 @@ db_status_t db_open(const db_config_t *config, db_t **out)
     db->used = db->peak = sizeof(*db);
     db_memory_init(db);
     ds_vec_init(&db->journal, sizeof(db_change_t), &db->context);
+    ds_vec_init(&db->prepared, sizeof(db_prepared_t), &db->context);
     ds_vec_init(&db->savepoints, sizeof(db_savepoint_t), &db->context);
     db_clear_error(db);
     ds_rh_map_config_init(&map);
@@ -177,6 +178,13 @@ db_status_t db_close(db_t *db)
         db_table_destroy(db, *(db_table_t **)value);
     ds_rh_map_destroy(&db->catalog);
     ds_vec_destroy(&db->journal);
+    while (ds_vec_size(&db->prepared)) {
+        db_prepared_t entry;
+        ds_vec_pop(&db->prepared, &entry);
+        db_free(db, entry.name);
+        db_free(db, entry.text);
+    }
+    ds_vec_destroy(&db->prepared);
     ds_vec_destroy(&db->savepoints);
     db_regex_cache_clear(db);
     db_reader_close(db);
@@ -279,12 +287,154 @@ db_status_t db_statement_new(db_t *db, db_stmt_t **out)
     return DB_OK;
 }
 
+static db_status_t bind_value(db_stmt_t *stmt, size_t index, const db_value_t *value);
+
+static db_prepared_t *find_prepared(db_t *db, const char *name, size_t *at)
+{
+    db_prepared_t *entry;
+    size_t i;
+    for (i = 0; i < ds_vec_size(&db->prepared); i++) {
+        entry = (db_prepared_t *)ds_vec_at(&db->prepared, i);
+        if (!strcmp(entry->name, name)) {
+            if (at) *at = i;
+            return entry;
+        }
+    }
+    return NULL;
+}
+
+/* PREPARE checks its statement by preparing it, then names it, replacing
+ * any statement of that name; DEALLOCATE forgets one name or all. */
+db_status_t db_prepared_statement(db_stmt_t *stmt)
+{
+    db_t *db;
+    db_prepared_t *entry, fresh;
+    db_stmt_t *check;
+    db_status_t status;
+    size_t at;
+    db = stmt->db;
+    if (stmt->kind == ST_DEALLOCATE) {
+        db->prepared_serial++;
+        if (!stmt->prepare_name) {
+            while (ds_vec_size(&db->prepared)) {
+                ds_vec_pop(&db->prepared, &fresh);
+                db_free(db, fresh.name);
+                db_free(db, fresh.text);
+            }
+            return DB_OK;
+        }
+        entry = find_prepared(db, stmt->prepare_name, &at);
+        if (!entry) return db_fail(db, DB_NOT_FOUND, 0, "unknown prepared statement");
+        db_free(db, entry->name);
+        db_free(db, entry->text);
+        ds_vec_erase(&db->prepared, at, NULL);
+        return DB_OK;
+    }
+    if (db->dynamic_depth >= 8) return db_fail(db, DB_LIMIT, 0, "dynamic statements nested too deeply");
+    db->dynamic_depth++;
+    status = db_prepare(db, stmt->prepare_text, &check);
+    db->dynamic_depth--;
+    if (status != DB_OK) return status;
+    db_finalize(check);
+    fresh.name = db_copy(db, stmt->prepare_name, strlen(stmt->prepare_name));
+    fresh.text = db_copy(db, stmt->prepare_text, strlen(stmt->prepare_text));
+    fresh.serial = ++db->prepared_serial;
+    entry = find_prepared(db, stmt->prepare_name, NULL);
+    if (!fresh.name || !fresh.text || (!entry && ds_vec_push(&db->prepared, &fresh) != DS_OK)) {
+        db_free(db, fresh.name);
+        db_free(db, fresh.text);
+        return db_alloc_error(db);
+    }
+    if (entry) {
+        db_free(db, entry->name);
+        db_free(db, entry->text);
+        *entry = fresh;
+    }
+    return DB_OK;
+}
+
+/* EXECUTE IMMEDIATE 'text' and EXECUTE name [USING values] are prepared
+ * as the statement they run: its text, with USING's values bound to its
+ * parameters (evaluated once, as VALUES (...) would). *handled is 0 for
+ * any other statement. */
+static db_status_t prepare_dynamic(db_t *db, const char *sql, size_t size, db_stmt_t **out, int *handled)
+{
+    db_stmt_t *scratch, *values;
+    db_prepared_t *entry;
+    const db_batch_t *batch;
+    char *name, *text, *query;
+    size_t begin, end, i, count;
+    int kind;
+    db_status_t status;
+    *handled = 0;
+    /* Only a statement starting with EXECUTE (after spaces and comments). */
+    for (i = 0; i < size && (sql[i] == ' ' || sql[i] == '\t' || sql[i] == '\n' || sql[i] == '\r'); i++) {}
+    if (i < size && sql[i] != 'e' && sql[i] != 'E' && sql[i] != '-' && sql[i] != '/') return DB_OK;
+    status = db_statement_new(db, &scratch);
+    if (status != DB_OK) { *handled = 1; return status; }
+    kind = db_parse_execute(scratch, sql, size, &name, &text, &begin, &end);
+    if (!kind) { db_finalize(scratch); return DB_OK; }
+    *handled = 1;
+    if (kind < 0) { status = db->error.code; db_finalize(scratch); return status; }
+    if (kind == 2) {
+        entry = find_prepared(db, name, NULL);
+        if (!entry) { db_finalize(scratch); return db_fail(db, DB_NOT_FOUND, 0, "unknown prepared statement"); }
+        text = entry->text;
+    }
+    if (db->dynamic_depth >= 8) {
+        db_finalize(scratch);
+        return db_fail(db, DB_LIMIT, 0, "dynamic statements nested too deeply");
+    }
+    db->dynamic_depth++;
+    status = db_prepare(db, text, out);
+    db->dynamic_depth--;
+    if (status == DB_OK && kind == 1 && db_parameter_count(*out))
+        status = db_fail(db, DB_SYNTAX, 0, "EXECUTE IMMEDIATE takes no parameters");
+    if (status == DB_OK && kind == 2) {
+        (*out)->dynamic_name = db_arena_copy(*out, name, strlen(name));
+        (*out)->dynamic_serial = db->prepared_serial;
+        if (!(*out)->dynamic_name) status = db_alloc_error(db);
+    }
+    if (status == DB_OK && begin < end) {
+        /* USING values: one row of VALUES, bound in order. */
+        query = (char *)db_arena_alloc(scratch, end - begin + 16);
+        if (!query) status = db_alloc_error(db);
+        else {
+            memcpy(query, "VALUES (", 8);
+            memcpy(query + 8, sql + begin, end - begin);
+            memcpy(query + 8 + (end - begin), "\n)", 3);
+            query[end - begin + 11] = '\0';
+            status = db_prepare(db, query, &values);
+        }
+        if (status == DB_OK) {
+            count = db_column_count(values);
+            if (db_parameter_count(values))
+                status = db_fail(db, DB_SYNTAX, begin, "EXECUTE ... USING takes values, not parameters");
+            else if (count != db_parameter_count(*out))
+                status = db_fail(db, DB_SYNTAX, begin, "EXECUTE ... USING needs one value per parameter");
+            if (status == DB_OK) status = db_execute(values);
+            if (status == DB_OK) status = db_next(values, &batch);
+            if (status == DB_ROW) status = DB_OK;
+            for (i = 0; status == DB_OK && i < count; i++) {
+                db_value_t value;
+                status = db_vector_cell(db, &batch->columns[i], 0, &value);
+                if (status == DB_OK) status = bind_value(*out, i + 1, &value);
+            }
+            if (status == DB_OK) (*out)->dynamic_bound = 1;
+            db_finalize(values);
+        }
+    }
+    db_finalize(scratch);
+    if (status != DB_OK && *out) { db_finalize(*out); *out = NULL; }
+    return status;
+}
+
 db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
 {
     db_stmt_t *stmt;
     size_t size;
     db_status_t status;
-    int defining;
+    int defining, handled;
     if (out != NULL) *out = NULL;
     if (db == NULL || sql == NULL || out == NULL) return DB_ERROR;
     db_clear_error(db);
@@ -292,13 +442,16 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     size = 0;
     while (size <= db->config.max_sql_bytes && sql[size] != '\0') size++;
     if (size > db->config.max_sql_bytes) return db_fail(db, DB_LIMIT, size, "SQL size limit exceeded");
+    status = prepare_dynamic(db, sql, size, out, &handled);
+    if (handled) return status;
     status = db_statement_new(db, &stmt);
     if (status != DB_OK) return status;
     /* A stored definition (view, trigger, assertion) sets defining while
      * it is parsed and compiled, nested statements included. */
     defining = db->defining;
     status = db_parse(stmt, sql, size);
-    if (status == DB_OK && db->read_store && (stmt->kind != ST_SELECT || stmt->has_delta))
+    if (status == DB_OK && db->read_store && (stmt->kind != ST_SELECT || stmt->has_delta) &&
+        stmt->kind != ST_PREPARE && stmt->kind != ST_DEALLOCATE)
         status = db_fail(db, DB_STATE, 0, "paged database is read-only");
     if (status == DB_OK) status = db_compile(stmt);
     db->defining = defining;
@@ -336,7 +489,7 @@ size_t db_parameter_count(const db_stmt_t *stmt)
 {
     const db_derived_t *d;
     size_t count;
-    if (!stmt) return 0;
+    if (!stmt || stmt->dynamic_bound) return 0;
     count = ds_vec_size(&stmt->parameters) + db_parameter_count(stmt->insert_source);
     for (d = stmt->sources; d; d = d->next) count += d->parameters;
     return count;
@@ -366,6 +519,7 @@ static db_status_t bind_value(db_stmt_t *stmt, size_t index, const db_value_t *v
     db_derived_t *d;
     if (stmt == NULL) return DB_ERROR;
     db_clear_error(stmt->db);
+    if (stmt->dynamic_bound) return db_fail(stmt->db, DB_RANGE, 0, "parameter index out of range");
     if (stmt->state == ST_RUNNING) return db_fail(stmt->db, DB_BUSY, 0, "reset the cursor before binding");
     if (stmt->insert_source) {
         size_t source_count;
@@ -388,7 +542,7 @@ static db_status_t bind_value(db_stmt_t *stmt, size_t index, const db_value_t *v
     if (index == 0 || index > ds_vec_size(&stmt->parameters))
         return db_fail(stmt->db, DB_RANGE, 0, "parameter index out of range");
     copy = *value;
-    if (copy.type == DB_TEXT) {
+    if (db_is_string(copy.type)) {
         copy.u.basic.text.data = db_copy(stmt->db, value->u.basic.text.data, value->u.basic.text.size);
         if (copy.u.basic.text.data == NULL) return db_alloc_error(stmt->db);
     }
@@ -469,6 +623,16 @@ db_status_t db_bind_boolean(db_stmt_t *stmt, size_t index, int boolean)
     db_value_clear(&value); value.type = DB_BOOLEAN; value.u.basic.integer = boolean != 0;
     return bind_value(stmt, index, &value);
 }
+db_status_t db_bind_blob(db_stmt_t *stmt, size_t index, const void *data, size_t bytes)
+{
+    db_value_t value;
+    if (stmt == NULL) return DB_ERROR;
+    if (data == NULL && bytes != 0) return db_fail(stmt->db, DB_ERROR, 0, "NULL data with nonzero length");
+    db_value_clear(&value); value.type = DB_BINARY;
+    value.u.basic.text.data = (const char *)data; value.u.basic.text.size = bytes;
+    return bind_value(stmt, index, &value);
+}
+
 db_status_t db_bind_text(db_stmt_t *stmt, size_t index, const char *text, size_t bytes)
 {
     db_value_t value;
@@ -485,6 +649,7 @@ db_status_t db_clear_bindings(db_stmt_t *stmt)
     db_derived_t *d;
     db_parameter_t *parameter;
     if (stmt == NULL) return DB_ERROR;
+    if (stmt->dynamic_bound) return DB_OK;
     if (stmt->state == ST_RUNNING) return db_fail(stmt->db, DB_BUSY, 0, "reset the cursor before binding");
     if (stmt->insert_source) {
         db_status_t status;
@@ -944,7 +1109,7 @@ db_status_t db_vector_cell(db_t *db, const db_vector_t *v, size_t i, db_value_t 
     db_value_clear(out);
     if (!v->valid[i]) return DB_OK;
     out->type = v->type;
-    if (v->type == DB_TEXT) out->u.basic.text = v->texts[i];
+    if (db_is_string(v->type)) out->u.basic.text = v->texts[i];
     else if (db_is_temporal(v->type))
         return db_parse_temporal(db, v->texts[i].data, v->texts[i].size, v->type, 0, out);
     else if (db_is_wide(v->type))
@@ -1338,6 +1503,10 @@ static db_status_t check_execution(db_stmt_t *stmt)
     }
     if (stmt->table && stmt->table->detached)
         return db_fail(stmt->db, DB_STATE, 0, "table is no longer in the catalog; prepare again");
+    /* EXECUTE name ran the statements the names had then, nested ones
+     * included: any PREPARE or DEALLOCATE since means preparing again. */
+    if (stmt->dynamic_name && stmt->dynamic_serial != stmt->db->prepared_serial)
+        return db_fail(stmt->db, DB_STATE, 0, "the prepared statement changed; prepare again");
     for (i = 0; i < ds_vec_size(&stmt->sequences); i++)
         if ((*(db_table_t **)ds_vec_at(&stmt->sequences, i))->detached)
             return db_fail(stmt->db, DB_STATE, 0, "sequence is no longer in the catalog; prepare again");
@@ -1532,7 +1701,7 @@ static db_status_t append_rows(db_t *db, db_table_t *t, ds_vec_t *rows, const db
             status = db_vector_cell(db, &batch->columns[j], i, &value);
             if (status != DB_OK) return status;
             column = (db_column_t *)ds_vec_at(&t->columns, j);
-            if (value.type == DB_TEXT) {
+            if (db_is_string(value.type)) {
                 status = db_copy_cell(db, column, &value, &slot.row[j]);
                 if (status != DB_OK) return status;
             } else {
@@ -1595,7 +1764,7 @@ static size_t key_bytes(const db_value_t *v, unsigned char *out)
     b[0] = 1;
     n = 1;
     switch (v->type) {
-    case DB_TEXT:
+    case DB_TEXT: case DB_BINARY:
         for (i = 0; i < v->u.basic.text.size; i++) {
             if (out) out[n] = (unsigned char)v->u.basic.text.data[i];
             n++;
@@ -2163,7 +2332,7 @@ static int same_outer_value(const db_value_t *a, const db_value_t *b)
 {
     if (a->type != b->type) return 0;
     if (a->type == DB_NULL) return 1;
-    if (a->type == DB_TEXT)
+    if (db_is_string(a->type))
         return a->u.basic.text.size == b->u.basic.text.size &&
                !memcmp(a->u.basic.text.data, b->u.basic.text.data, a->u.basic.text.size);
     return db_compare_values(a, b) == 0;
@@ -2187,7 +2356,7 @@ static db_status_t correlate(db_stmt_t *s, db_derived_t *d, const db_value_t *va
     for (i = 0; i < d->correlated; i++) {
         ref = (db_outer_ref_t *)ds_vec_at(&d->query->outer_refs, i);
         copy = values[i];
-        if (copy.type == DB_TEXT) {
+        if (db_is_string(copy.type)) {
             char *data;
             data = (char *)db_alloc(s->db, copy.u.basic.text.size + 1);
             if (!data) return db_alloc_error(s->db);
@@ -2323,7 +2492,7 @@ db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argumen
     if (d->kind == SOURCE_SCALAR) {
         if (count) *out = db_slot(d->table, 0)->row[d->field];
         /* The next outer row replaces the subquery's rows. */
-        if (count && d->correlated && out->type == DB_TEXT && out->u.basic.text.size) {
+        if (count && d->correlated && db_is_string(out->type) && out->u.basic.text.size) {
             char *data;
             data = (char *)db_text_alloc(s, out->u.basic.text.size);
             if (!data) return db_alloc_error(s->db);
@@ -2397,7 +2566,7 @@ db_status_t db_call_function(db_stmt_t *s, const db_instruction_t *ins, const db
     }
     q->clock_value = s->clock_value;
     status = db_eval(q, ((db_projection_t *)ds_vec_at(&q->projections, 0))->program, NULL, out);
-    if (status == DB_OK && out->type == DB_TEXT && out->u.basic.text.size) {
+    if (status == DB_OK && db_is_string(out->type) && out->u.basic.text.size) {
         char *data;
         data = (char *)db_text_alloc(s, out->u.basic.text.size);
         if (data) memcpy(data, out->u.basic.text.data, out->u.basic.text.size);
@@ -3893,7 +4062,7 @@ static db_status_t batch_create(db_stmt_t *stmt)
                 for (j=0; j<capacity; j++) texts[j].data = bytes+j*DB_NUMBER_BUFFER;
                 vector->texts = texts;
             }
-        } else if (vector->type == DB_TEXT) {
+        } else if (db_is_string(vector->type)) {
             if (vector->texts == NULL)
                 vector->texts = (db_text_t *)db_calloc(stmt->db, capacity, sizeof(db_text_t));
             if (vector->texts == NULL) return db_alloc_error(stmt->db);

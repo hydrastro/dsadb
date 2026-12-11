@@ -80,13 +80,15 @@ static db_status_t shape_text(db_stmt_t *s,const db_instruction_t *ins,
     if (ins->op==OP_OVERLAY) part=args[1].u.basic.text;
     else if (ins->index==3) part=args[2].u.basic.text;
     else { part.data=" "; part.size=1; }
-    if (!db_utf8_length(&input,&chars) || !db_utf8_length(&part,&part_chars))
+    chars=input.size; part_chars=part.size;
+    if (args[0].type!=DB_BINARY && (!db_utf8_length(&input,&chars) || !db_utf8_length(&part,&part_chars)))
         return db_fail(s->db,DB_TYPE,ins->offset,"invalid UTF-8");
-    out->type=DB_TEXT;
+    out->type=args[0].type==DB_BINARY ? DB_BINARY : DB_TEXT;
     if (ins->op==OP_OVERLAY) {
         int octets;
-        /* USING OCTETS counts bytes, cutting only between characters. */
-        octets=ins->value.u.basic.integer==1;
+        /* USING OCTETS counts bytes, cutting only between characters; a
+         * binary string has octets only. */
+        octets=ins->value.u.basic.integer==1 || args[0].type==DB_BINARY;
         if (octets) { chars=input.size; part_chars=part.size; }
         pos=args[2].u.basic.integer;
         if (pos<1 || (ins->index==4 && args[3].u.basic.integer<0))
@@ -97,8 +99,9 @@ static db_status_t shape_text(db_stmt_t *s,const db_instruction_t *ins,
         end=start+(needed<chars-start?needed:chars-start);
         if (octets) {
             left=start; right=end;
-            if ((left<input.size && ((unsigned char)input.data[left]&192)==128) ||
-                (right<input.size && ((unsigned char)input.data[right]&192)==128))
+            if (args[0].type!=DB_BINARY &&
+                ((left<input.size && ((unsigned char)input.data[left]&192)==128) ||
+                 (right<input.size && ((unsigned char)input.data[right]&192)==128)))
                 return db_fail(s->db,DB_RANGE,ins->offset,"OVERLAY USING OCTETS would split a character");
         } else { left=boundary(input,start); right=boundary(input,end); }
         if (part.size>=DB_NONE-(input.size-(right-left))) goto limit;
@@ -257,6 +260,107 @@ static db_status_t translate_text(db_stmt_t *s, const db_value_t *args, db_value
 
 /* ASCII (code of the first character), CHR (UTF-8 of a code point) and
  * WIDTH_BUCKET (equal-width histogram bucket, SQL:2023 T621). */
+/* ENCODE(binary, format) and DECODE(text, format), format 'hex' or
+ * 'base64' (RFC 4648 with padding; DECODE skips white space). */
+db_status_t db_codec_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    static const char hex[] = "0123456789abcdef";
+    static const char base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const db_text_t *in, *format;
+    char name[8], *dst;
+    size_t i, n, used;
+    int is_hex, a, b, quantum[4], filled, pad;
+    if (args[0].type == DB_NULL || args[1].type == DB_NULL) return DB_OK;
+    in = &args[0].u.basic.text;
+    format = &args[1].u.basic.text;
+    if (format->size >= sizeof(name)) goto unknown;
+    for (i = 0; i < format->size; i++) {
+        a = (unsigned char)format->data[i];
+        name[i] = (char)(a >= 'A' && a <= 'Z' ? a + 'a' - 'A' : a);
+    }
+    name[format->size] = '\0';
+    is_hex = !strcmp(name, "hex");
+    if (!is_hex && strcmp(name, "base64")) goto unknown;
+    if (ins->op == OP_ENCODE) {
+        if (in->size > (DB_NONE - 4) / 2) goto too_large;
+        n = is_hex ? 2 * in->size : (in->size + 2) / 3 * 4;
+        dst = (char *)db_text_alloc(s, n + 1);
+        if (!dst) return db_alloc_error(s->db);
+        if (is_hex) {
+            for (i = 0; i < in->size; i++) {
+                dst[2 * i] = hex[(unsigned char)in->data[i] >> 4];
+                dst[2 * i + 1] = hex[(unsigned char)in->data[i] & 15];
+            }
+        } else {
+            for (i = used = 0; i < in->size; i += 3) {
+                unsigned long bits;
+                bits = (unsigned long)(unsigned char)in->data[i] << 16;
+                if (i + 1 < in->size) bits |= (unsigned long)(unsigned char)in->data[i + 1] << 8;
+                if (i + 2 < in->size) bits |= (unsigned long)(unsigned char)in->data[i + 2];
+                dst[used++] = base64[(bits >> 18) & 63];
+                dst[used++] = base64[(bits >> 12) & 63];
+                dst[used++] = i + 1 < in->size ? base64[(bits >> 6) & 63] : '=';
+                dst[used++] = i + 2 < in->size ? base64[bits & 63] : '=';
+            }
+        }
+        dst[n] = '\0';
+        out->type = DB_TEXT;
+        out->u.basic.text.data = dst;
+        out->u.basic.text.size = n;
+        return DB_OK;
+    }
+    /* Hex holds two digits an octet, base64 four characters three. */
+    dst = (char *)db_text_alloc(s, (is_hex ? in->size / 2 : in->size / 4 * 3) + 3);
+    if (!dst) return db_alloc_error(s->db);
+    used = 0;
+    if (is_hex) {
+        if (in->size % 2) goto invalid;
+        for (i = 0; i < in->size; i += 2) {
+            a = hex_digit(in->data[i]);
+            b = hex_digit(in->data[i + 1]);
+            if (a < 0 || b < 0) goto invalid;
+            dst[used++] = (char)(a * 16 + b);
+        }
+    } else {
+        filled = pad = 0;
+        for (i = 0; i < in->size; i++) {
+            const char *at;
+            a = (unsigned char)in->data[i];
+            if (a == ' ' || a == '\t' || a == '\n' || a == '\r') continue;
+            if (a == '=') {
+                if (filled < 2) goto invalid;
+                pad++;
+                quantum[filled++] = 0;
+            } else {
+                at = a ? strchr(base64, a) : NULL;
+                if (!at || pad) goto invalid;
+                quantum[filled++] = (int)(at - base64);
+            }
+            if (filled == 4) {
+                unsigned long bits;
+                bits = ((unsigned long)quantum[0] << 18) | ((unsigned long)quantum[1] << 12) |
+                       ((unsigned long)quantum[2] << 6) | (unsigned long)quantum[3];
+                dst[used++] = (char)((bits >> 16) & 255);
+                if (pad < 2) dst[used++] = (char)((bits >> 8) & 255);
+                if (pad < 1) dst[used++] = (char)(bits & 255);
+                filled = 0;
+                if (pad) pad = 3;          /* Nothing may follow the padding. */
+            }
+        }
+        if (filled) goto invalid;
+    }
+    out->type = DB_BINARY;
+    out->u.basic.text.data = dst;
+    out->u.basic.text.size = used;
+    return DB_OK;
+unknown:
+    return db_fail(s->db, DB_RANGE, ins->offset, "unknown encoding: use 'hex' or 'base64'");
+invalid:
+    return db_fail(s->db, DB_RANGE, ins->offset, "invalid encoded binary string");
+too_large:
+    return db_fail(s->db, DB_LIMIT, ins->offset, "encoded binary string too large");
+}
+
 db_status_t db_code_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
 {
     size_t at, i;
@@ -424,7 +528,9 @@ db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins,
             if (!dst) return db_alloc_error(s->db);
         }
     }
-    out->type=DB_TEXT; out->u.basic.text.data=dst?dst:""; out->u.basic.text.size=used;
+    /* Binary operands of || and CONCAT make a binary string. */
+    out->type=ins->result_type==DB_BINARY ? DB_BINARY : DB_TEXT;
+    out->u.basic.text.data=dst?dst:""; out->u.basic.text.size=used;
     return DB_OK;
 invalid_hex:
     return db_fail(s->db,DB_RANGE,ins->offset,"invalid hexadecimal text");

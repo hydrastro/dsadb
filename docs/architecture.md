@@ -94,6 +94,21 @@ the block it reads, unpinned blocks are released above a quarter of the
 limit and before any allocation would fail. Sorting orders pointers to
 records with a stable merge sort and then permutes the records in place.
 
+## Binary strings and dynamic SQL
+
+Binary strings reuse the string value layout instead of adding a second
+payload, so every path that moves strings (rows, spill files, snapshots,
+the live log, result vectors, hash keys) handles them by testing
+`db_is_string`; only operations with character meaning are TEXT-only.
+That keeps the type distinction in the type checker, where the standard
+puts it, and leaves storage formats unchanged: a binary cell is written
+exactly like a text cell under a column whose type byte says BINARY.
+
+EXECUTE is resolved when it is prepared: the result is the named
+statement itself, compiled from its text, so it runs at full speed and
+needs no executor support. The cost is staleness: names can change after
+the EXECUTE was prepared, which a connection-wide serial detects.
+
 ## Temporary tables and column changes
 
 A temporary table is an ordinary catalog table flagged `temporary`. Its

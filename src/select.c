@@ -507,7 +507,7 @@ static db_status_t source_next(db_stmt_t *s, const db_value_t **out)
             db_value_t *v;
             char *text;
             v = &s->hash_view[i];
-            if (v->type != DB_TEXT) continue;
+            if (!db_is_string(v->type)) continue;
             text = (char *)db_text_alloc(s, v->u.basic.text.size + 1);
             if (!text) return db_alloc_error(s->db);
             memcpy(text, v->u.basic.text.data, v->u.basic.text.size);
@@ -674,7 +674,7 @@ static unsigned long tuple_hash(const void *key, void *user)
     width = *(const size_t *)user;
     hash = 0;
     for (i = 0; i < width; i++) {
-        if (cells[i].type == DB_TEXT)
+        if (db_is_string(cells[i].type))
             value = ds_hash_fnv1a32(cells[i].u.basic.text.data, db_text_key_size(&cells[i]));
         else if (db_is_temporal(cells[i].type)) {
             const db_temporal_t *t;
@@ -819,7 +819,7 @@ db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, 
             return db_fail(s->db, DB_RANGE, 0, "COUNT exceeds INTEGER range");
         state->u.basic.integer++;
     } else if ((s->group_cursor || s->hashing_groups || (s->transient_rows && !s->hash_view)) &&
-               value.type == DB_TEXT) {
+               db_is_string(value.type)) {
         char *copy;
         cmp = db_compare_values(&value, state);
         if (state->type == DB_NULL || (agg->kind == AGG_MIN ? cmp < 0 : cmp > 0)) {
@@ -1418,7 +1418,7 @@ static db_status_t hybrid_build(db_stmt_t *s)
         state = (db_value_t *)ds_swiss_map_get(&s->hybrid_map, cells);
         if (!state && !s->group_cursor) {
             for (i = 0, text = 0; i < n; i++)
-                if (cells[i].type == DB_TEXT) text += cells[i].u.basic.text.size + sizeof(db_text_block_t);
+                if (db_is_string(cells[i].type)) text += cells[i].u.basic.text.size + sizeof(db_text_block_t);
             if (used + entry + text > s->sort_memory) {
                 status = open_group_sort(s);
                 if (status != DB_OK) break;
@@ -1593,7 +1593,7 @@ static db_status_t filter_distinct(db_stmt_t *s, db_value_t *values)
     if (s->distinct_filtering != 1) return DB_ROW;
     entry = 2 * (s->result_width * sizeof(db_value_t) + 1);
     for (i = 0, text = 0; i < s->result_width; i++)
-        if (values[i].type == DB_TEXT) text += values[i].u.basic.text.size + sizeof(db_text_block_t);
+        if (db_is_string(values[i].type)) text += values[i].u.basic.text.size + sizeof(db_text_block_t);
     if (s->distinct_bytes + entry + text > s->sort_memory / 2) {
         s->distinct_filtering = 2;
         return DB_ROW;
@@ -1725,7 +1725,7 @@ void db_store_vector_value(db_vector_t *vector, size_t pos, const db_value_t *va
                      db_is_temporal(value->type) ? db_format_temporal(value,(char *)text->data) :
                      value->type == DB_DOUBLE ? db_format_double(value->u.real,(char *)text->data) :
                                                    db_format_number(value,(char *)text->data);
-    } else if (value->type == DB_TEXT) ((db_text_t *)vector->texts)[pos] = value->u.basic.text;
+    } else if (db_is_string(value->type)) ((db_text_t *)vector->texts)[pos] = value->u.basic.text;
     else if (value->type != DB_NULL) ((long *)vector->integers)[pos] = value->u.basic.integer;
 }
 
@@ -1743,7 +1743,7 @@ static db_status_t remember_tie(db_stmt_t *s, const db_value_t *row)
         cell = s->tie_row + key->slot;
         if (cell->type != DB_NULL) continue;
         *cell = row[key->slot];
-        if (cell->type == DB_TEXT) {
+        if (db_is_string(cell->type)) {
             cell->u.basic.text.data = db_copy(s->db, cell->u.basic.text.data, cell->u.basic.text.size);
             if (!cell->u.basic.text.data) return db_alloc_error(s->db);
         }
@@ -1775,7 +1775,7 @@ static db_status_t fetch_hybrid_groups(db_stmt_t *s)
         for (i = 0; i < s->batch.column_count; i++) {
             status = project(s, i, keys, &value);
             if (status != DB_OK) return status;
-            if (value.type == DB_TEXT) {
+            if (db_is_string(value.type)) {
                 status = db_hold_text(s->db, &value, 1, &s->batch_text);
                 if (status != DB_OK) return status;
             }
@@ -1805,7 +1805,7 @@ static db_status_t fetch_groups(db_stmt_t *s)
         for (i = 0; i < s->batch.column_count; i++) {
             status = project(s, i, s->group_cursor->keys, &value);
             if (status != DB_OK) return status;
-            if (value.type == DB_TEXT) {
+            if (db_is_string(value.type)) {
                 status = db_hold_text(s->db, &value, 1, &s->batch_text);
                 if (status != DB_OK) return status;
             }
@@ -1933,7 +1933,7 @@ db_status_t db_fetch_select(db_stmt_t *s)
                     status = project(s, i, row, &value);
                     if (status != DB_OK) return status;
                 }
-                if (s->transient_rows && value.type == DB_TEXT && !s->hash_view) {
+                if (s->transient_rows && db_is_string(value.type) && !s->hash_view) {
                     status = db_hold_text(s->db, &value, 1, &s->batch_text);
                     if (status != DB_OK) return status;
                 }

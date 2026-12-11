@@ -2148,6 +2148,75 @@ static void test_computed_upsert(void)
     close_db(db);
 }
 
+/* 0.91.0 binary strings through the C API: db_bind_blob with NUL octets,
+ * DB_BINARY vectors holding raw octets, keys, sorts, and allocation
+ * failures while binding, inserting and reading. */
+static void test_binary_strings(void)
+{
+    static const char blob[] = {'\0', '\1', '\377', '\0'};
+    db_t *db;
+    db_stmt_t *s;
+    db_config_t config;
+    db_memory_stats_t memory;
+    fault_allocator_t fault;
+    const db_batch_t *batch;
+    db_status_t status;
+    size_t nth, failures;
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE b(k VARBINARY(8) PRIMARY KEY, f BINARY(3), l BLOB)");
+    s = prepare(db, "INSERT INTO b VALUES (?, ?, ?)");
+    CHECK(db_bind_blob(s, 1, blob, 4) == DB_OK && db_bind_blob(s, 2, blob + 1, 2) == DB_OK);
+    CHECK(db_bind_blob(s, 3, NULL, 0) == DB_OK && db_execute(s) == DB_OK);
+    CHECK(db_bind_blob(s, 1, NULL, 1) == DB_ERROR);
+    CHECK(db_bind_text(s, 1, "text", 4) == DB_OK && db_execute(s) == DB_TYPE);
+    CHECK(db_bind_blob(s, 1, blob, 1) == DB_OK && db_execute(s) == DB_OK);
+    db_finalize(s);
+    s = prepare(db, "SELECT k, f, l, OCTET_LENGTH(k) FROM b ORDER BY k DESC");
+    CHECK(db_execute(s) == DB_OK && db_next(s, &batch) == DB_ROW && batch->row_count == 2);
+    CHECK(batch->columns[0].type == DB_BINARY && batch->columns[1].type == DB_BINARY);
+    CHECK(batch->columns[0].texts[0].size == 4 && !memcmp(batch->columns[0].texts[0].data, blob, 4));
+    CHECK(batch->columns[0].texts[1].size == 1 && batch->columns[0].texts[1].data[0] == '\0');
+    CHECK(batch->columns[1].texts[0].size == 3 && !memcmp(batch->columns[1].texts[0].data, "\1\377\0", 3));
+    CHECK(batch->columns[2].valid[0] && batch->columns[2].texts[0].size == 0);
+    CHECK(batch->columns[3].integers[0] == 4 && batch->columns[3].integers[1] == 1);
+    db_finalize(s);
+    scalar(db, "SELECT COUNT(*) FROM b WHERE k > X'00' AND k < X'01'", DB_INTEGER, 1);
+    scalar(db, "SELECT POSITION(X'FF' IN f) FROM b WHERE k = X'00'", DB_INTEGER, 2);
+    expect_error(db, "INSERT INTO b(k) VALUES (X'010203040506070809')", DB_CONSTRAINT);
+    expect_error(db, "SELECT k FROM b WHERE k = 'x'", DB_TYPE);
+    close_db(db);
+    /* Allocation failures: the statement fails whole or succeeds whole. */
+    failures = 0;
+    for (nth = 1; nth < 400; nth++) {
+        memset(&fault, 0, sizeof(fault));
+        db_config_init(&config);
+        config.allocate = fault_allocate; config.release = fault_release;
+        config.allocator_user = &fault;
+        db = open_db(&config);
+        execute(db, "CREATE TABLE b(k VARBINARY(8) PRIMARY KEY, l BLOB)");
+        execute(db, "INSERT INTO b VALUES (X'01', X'AA'), (X'02', X'BBBB')");
+        s = prepare(db, "INSERT INTO b VALUES (?, ? || X'00FF')");
+        fault.calls = 0; fault.fail_at = nth;
+        status = db_bind_blob(s, 1, blob, 3);
+        if (status == DB_OK) status = db_bind_blob(s, 2, blob, 4);
+        if (status == DB_OK) status = db_execute(s);
+        fault.fail_at = 0;
+        CHECK(status == DB_OK || status == DB_NOMEM);
+        db_finalize(s);
+        CHECK(row_count(db, "SELECT k FROM b ORDER BY l DESC") == (status == DB_OK ? 3U : 2U));
+        if (status == DB_OK)
+            scalar(db, "SELECT OCTET_LENGTH(l) FROM b WHERE k = X'0001FF'", DB_INTEGER, 6);
+        db_memory_stats(db, &memory);
+        CHECK(memory.used == fault.bytes);
+        close_db(db);
+        CHECK(fault.blocks == 0 && fault.bytes == 0);
+        if (status == DB_OK) break;
+        failures++;
+    }
+    CHECK(nth < 400 && failures > 3);
+    printf("binary string allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
 static void test_fixed_char(void)
 {
     db_t *db;
@@ -7647,6 +7716,7 @@ int main(void)
     test_varchar_upsert();
     test_computed_upsert();
     test_fixed_char();
+    test_binary_strings();
     test_smallint_and_text_functions();
     test_wide_numeric();
     test_reporting_and_defaults();

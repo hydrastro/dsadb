@@ -259,7 +259,7 @@ db_status_t db_hold_text(db_t *db, db_value_t *cells, size_t width, db_text_bloc
     size_t i, n, size;
     size = 0;
     for (i = 0; i < width; i++) {
-        if (cells[i].type != DB_TEXT) continue;
+        if (!db_is_string(cells[i].type)) continue;
         n = cells[i].u.basic.text.size;
         if (n > DB_NONE - sizeof(*block) - size)
             return db_fail(db, DB_LIMIT, 0, "sort record too large");
@@ -275,7 +275,7 @@ db_status_t db_hold_text(db_t *db, db_value_t *cells, size_t width, db_text_bloc
         dest = (char *)(block + 1);
     }
     for (i = 0; i < width; i++) {
-        if (cells[i].type != DB_TEXT) continue;
+        if (!db_is_string(cells[i].type)) continue;
         n = cells[i].u.basic.text.size;
         if (n) {
             memcpy(dest, cells[i].u.basic.text.data, n);
@@ -315,6 +315,6 @@ void db_value_clear(db_value_t *value)
 
 void db_value_release(db_t *db, db_value_t *value)
 {
-    if (value->type == DB_TEXT) db_free(db, (void *)value->u.basic.text.data);
+    if (db_is_string(value->type)) db_free(db, (void *)value->u.basic.text.data);
     db_value_clear(value);
 }

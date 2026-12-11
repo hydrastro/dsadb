@@ -1,4 +1,4 @@
-# DSA DB 0.90.0
+# DSA DB 0.91.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -43,6 +43,54 @@ every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Binary strings and dynamic SQL
+
+```sql
+CREATE TABLE files (name VARCHAR(100) PRIMARY KEY, digest BINARY(32), body BLOB);
+INSERT INTO files VALUES ('a.txt', X'9F86D081 884C7D65', X'48656C6C6F');
+SELECT name, OCTET_LENGTH(body), SUBSTRING(body FROM 1 FOR 2), ENCODE(digest, 'base64') FROM files;
+SELECT * FROM files WHERE body = DECODE('SGVsbG8=', 'base64');
+
+PREPARE by_name FROM 'SELECT body FROM files WHERE name = ?';
+EXECUTE by_name USING 'a.txt';
+EXECUTE IMMEDIATE 'CREATE INDEX files_digest ON files (digest)';
+DEALLOCATE PREPARE by_name;
+```
+
+Binary strings (SQL:2023 4.3, 6.31): `BINARY(n)` (padded with X'00'),
+`BINARY VARYING(n)` or `VARBINARY(n)`, and `BINARY LARGE OBJECT` or `BLOB`
+(with an optional `(n K|M|G)` length) or `BYTEA`, all one new type,
+`DB_BINARY`. Literals are `X'...'` (hex digit pairs, spaces allowed,
+continued across lines like strings). Binary strings compare octet by
+octet (a prefix sorts first) and work as keys, UNIQUE constraints,
+indexes, join keys, GROUP BY and DISTINCT keys, in sorts that spill, in
+snapshots, the live log and the paged reader. Operations: `||` and
+`CONCAT`, `OCTET_LENGTH` (also `CHAR_LENGTH` and `BIT_LENGTH`),
+`SUBSTRING`, `LEFT`, `RIGHT`, `POSITION`, `OVERLAY`, `TRIM` (X'00' by
+default, or one octet) and `LTRIM`/`RTRIM`/`BTRIM` with a set of octets,
+`HEX`, `ENCODE(b, 'hex' | 'base64')` and `DECODE(text, 'hex' |
+'base64')`, comparisons, IN, BETWEEN, CASE, COALESCE, NULLIF, MIN, MAX,
+COUNT. `CAST` converts between binary types (a cast cuts to the length)
+and between binary strings and text as UTF-8; storing a longer value in a
+column fails unless only X'00' octets are cut. A binary string never
+compares with or combines with text: that is a TYPE error, as in the
+standard. The C API has `db_bind_blob` and `DB_BINARY` vectors of raw
+octets; the Python module binds `bytes`, `bytearray` and `memoryview` as
+binary strings and returns `bytes` (it bound `bytes` as text before); the
+CLI prints binary values as `X'...'`; information_schema reports `binary`,
+`binary varying` and `binary large object`.
+
+Dynamic SQL at the SQL level (20.6 to 20.10): `PREPARE name FROM 'text'`
+(or `PREPARE name [(types)] AS statement`) checks a statement and names
+it for the connection, replacing a statement of that name; `EXECUTE name
+[USING values]` runs it with the values bound to its parameters in order
+(without USING, the parameters are left for the caller to bind); `EXECUTE
+IMMEDIATE 'text'` runs a statement without parameters; `DEALLOCATE
+[PREPARE] name | ALL`. An EXECUTE returns the named statement's rows. Names
+are session state: transactions do not undo them, and an EXECUTE prepared
+before a later PREPARE or DEALLOCATE prepares again (the Python module
+does that by itself). Statements may EXECUTE others up to eight deep.
 
 ### Temporary tables, column type changes, and faster paged probes
 

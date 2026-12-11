@@ -793,7 +793,7 @@ static db_status_t emit_row(db_stmt_t *s, db_derived_t *d, matcher_t *mt, size_t
             }
         } else if (in) value = in[k];
         /* As derived tables do: TEXT is copied, other cells widen in place. */
-        if (value.type == DB_TEXT) {
+        if (db_is_string(value.type)) {
             status = db_copy_cell(s->db, (db_column_t *)ds_vec_at(&t->columns, i), &value, &slot.row[i]);
             if (status != DB_OK) return status;
         } else {
@@ -949,7 +949,7 @@ db_status_t db_match_materialize(db_stmt_t *s, db_derived_t *d)
             for (j = 0; j < width && status == DB_OK; j++) {
                 status = db_vector_cell(s->db, &batch->columns[j], i, &value);
                 if (status != DB_OK) break;
-                if (value.type == DB_TEXT)
+                if (db_is_string(value.type))
                     status = db_copy_cell(s->db, (db_column_t *)ds_vec_at(&m->input_table->columns, j), &value, &row[j]);
                 else {
                     db_widen(&value, ((db_column_t *)ds_vec_at(&m->input_table->columns, j))->type);

@@ -57,11 +57,13 @@ def types(dsadb):
     raises(dsadb, -6, db.execute, "SELECT CAST(? AS INTEGER)", (2**31,))
     raises(dsadb, -6, db.execute, "SELECT ?", (2**70,))
     # Booleans are not integers; bytes bind as text; intervals read back as text.
-    assert db.execute("SELECT ? IS TRUE, ?", (True, b"raw")) == [(True, "raw")]
+    assert db.execute("SELECT ? IS TRUE, ?", (True, b"raw")) == [(True, b"raw")]
     assert db.execute("SELECT INTERVAL '1-2' YEAR TO MONTH, INTERVAL '3 04:05:06' DAY TO SECOND") == \
         [("1-2", "3 04:05:06")]
     # Invalid UTF-8 survives as surrogate escapes.
-    assert db.execute("SELECT ?", (b"\xff\xfe",)) == [("\udcff\udcfe",)]
+    assert db.execute("SELECT ?", (b"\xff\xfe",)) == [(b"\xff\xfe",)]
+    assert db.execute("SELECT ?", (bytearray(b"\x00a"),)) == [(b"\x00a",)]
+    assert db.execute("SELECT ?", (memoryview(b"xyz"),)) == [(b"xyz",)]
     try:
         db.execute("SELECT ?", (object(),))
         raise AssertionError("object bound")
