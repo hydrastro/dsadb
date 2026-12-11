@@ -659,9 +659,10 @@ def fixed(library):
         ("dsadb", "public", "pos_i", "dsadb", "public", "spare_i", "NO", "NO"),
         ("dsadb", "public", "spare_v_check", "dsadb", "public", "spare_v", "NO", "NO")])
     expect(e, "SELECT * FROM information_schema.columns WHERE table_name = 's' ORDER BY ordinal_position", [
-        ("dsadb", "public", "s", "id", 1, None, "NO", "integer", None, 32, 2, 0, None, None, None, None),
+        ("dsadb", "public", "s", "id", 1, None, "NO", "integer", None, 32, 2, 0, None, None, None, None,
+         "NO", None, "NEVER", None),
         ("dsadb", "public", "s", "v", 2, None, "YES", "character varying", 3, None, None, None, None,
-         "dsadb", "public", "spare_v")])
+         "dsadb", "public", "spare_v", "NO", None, "NEVER", None)])
     expect(e, "SELECT COUNT(*) FROM information_schema.tables WHERE table_name LIKE 'spare%'", [(0,)])
     expect(e, "SELECT COUNT(*) FROM information_schema.views WHERE table_name LIKE 'spare%'", [(0,)])
     expect(e, "SELECT COUNT(*) FROM information_schema.routines WHERE routine_name LIKE 'spare%'", [(0,)])

@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.89.0"
+#define DB_VERSION "0.90.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L

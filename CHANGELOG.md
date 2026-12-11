@@ -1,3 +1,54 @@
+# 0.90.0 — temporary tables, column type changes, paged probes
+
+- Temporary tables: `CREATE {GLOBAL | LOCAL} TEMPORARY TABLE`, `CREATE
+  TEMP[ORARY] TABLE`, `DECLARE LOCAL TEMPORARY TABLE [MODULE.]name`, with
+  `ON COMMIT {DELETE | PRESERVE} ROWS` (defaults: DELETE for GLOBAL and
+  LOCAL, PRESERVE for TEMP). Never persisted (snapshot, live log,
+  checkpoint and identity values skip them); a commit that changed only
+  temporary tables writes nothing. DELETE ROWS tables are emptied at
+  COMMIT and after autocommit statements (`db_clear_table`). Views,
+  triggers and assertions cannot read them (`db->defining` during
+  definition), triggers cannot be defined on them, foreign keys cannot
+  join them to permanent tables. `information_schema.tables.table_type`
+  reports GLOBAL or LOCAL TEMPORARY.
+- `ALTER COLUMN ... SET DATA TYPE` (also `TYPE`): values and the default
+  converted by assignment, CAST between kinds (`db_convert_value`,
+  `db_convert_allowed`); CHECK constraints and generated columns
+  recompiled and checked; key, index, foreign key, identity, generated,
+  period and domain columns refused. Journaled (rollback swaps the row
+  versions back) and logged (tag 11, action 5, with the new column
+  definition).
+- `ALTER COLUMN ... DROP EXPRESSION [IF EXISTS]` (action 6).
+- `DROP COLUMN ... RESTRICT | CASCADE`: views and triggers that no longer
+  compile are refused or dropped (a view's `*` depends on every column);
+  CASCADE first drops the CHECK and UNIQUE constraints, indexes and
+  foreign keys using the column. Column changes may now follow dropped
+  constraints and indexes of the same table in a transaction.
+- `CHECK (...) [NOT] ENFORCED` (F492): a NOT ENFORCED condition is stored
+  after the comment `/* NOT ENFORCED */`, parsed but never checked;
+  `information_schema.table_constraints.enforced`. FOREIGN KEY, UNIQUE
+  and PRIMARY KEY accept ENFORCED only.
+- `SET SESSION CHARACTERISTICS AS TRANSACTION ...`: the access mode of
+  later transactions and autocommit statements.
+- Character type spellings: NCHAR, NATIONAL CHAR[ACTER] [VARYING],
+  NVARCHAR, CHAR VARYING, CLOB, NCLOB, CHAR[ACTER] LARGE OBJECT with
+  `(n [K|M|G|T|P] [CHARACTERS|OCTETS])`, `CHARACTERS` widths, `CHARACTER
+  SET` (Unicode sets only).
+- VARCHAR store assignment cuts excess trailing spaces (9.2) instead of
+  failing, like CHAR.
+- `information_schema.columns`: is_identity, identity_generation,
+  is_generated, generation_expression.
+- Paged snapshot reader: primary key join probes through the decoded block
+  cache (`db_disk_probe`), IN lists restricted to their blocks and rows
+  (`block_window`), automatic indexes for correlated subqueries over a
+  copy of the needed columns (`db_disk_copy_rows`), and the ascending
+  top-N stop before a block past the limit (`db_top_n_settled`).
+- Tests: `tests/paged_probes.py` (paged readers with 64 MB and 300 KB
+  budgets against resident copies, three key layouts),
+  `tests/temporary.py` (TEMP tables against SQLite, a model of DELETE
+  ROWS, persistence, restrictions), `tests/ddl_extras.py` (the schema
+  statements above; SET DATA TYPE randomized against CAST).
+
 # 0.89.0 — the complete benchmark, primary key order, faster expressions
 
 - `bench/complete.py` (`nix run .#benchmark-complete`, `make

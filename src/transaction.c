@@ -63,17 +63,66 @@ void db_undo_to(db_t *db, size_t count)
     if (domains) (void)db_domain_refresh(db);
 }
 
+/* Empty the rows of a table outright: ON COMMIT DELETE ROWS, after the
+ * transaction committed. No journal entry; nothing to allocate. */
+void db_clear_table(db_t *db, db_table_t *t)
+{
+    db_unique_t *u;
+    db_index_t *ix;
+    size_t i;
+    for (i = 0; i < ds_vec_size(&t->rows); i++)
+        db_row_destroy(db, db_slot(t, i)->row, ds_vec_size(&t->columns));
+    ds_vec_clear(&t->rows);
+    t->holes = 0;
+    ds_rh_map_clear(&t->index);
+    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
+        if (!u->overlaps) ds_swiss_map_clear(&u->map);
+    }
+    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
+        ix = *(db_index_t **)ds_vec_at(&t->indexes, i);
+        ds_swiss_map_clear(&ix->chains.heads);
+    }
+    db_key_order_drop(db, t);
+}
+
 db_status_t db_finish_transaction(db_t *db)
 {
     db_status_t status;
-    size_t i;
-    if (db->live != NULL && ds_vec_size(&db->journal) != 0) {
+    db_change_t *entry;
+    db_table_t *empty[16];
+    size_t i, j, n, persistent;
+    int overflow;
+    for (i = persistent = 0; i < ds_vec_size(&db->journal); i++)
+        persistent += db_persistent_change((db_change_t *)ds_vec_at(&db->journal, i));
+    if (db->live != NULL && persistent != 0) {
         status = db_live_commit(db);
         if (status != DB_OK) return status;
+    }
+    /* Temporary tables that empty at COMMIT and still exist. Only rows
+     * this transaction wrote can be in them. */
+    n = 0;
+    overflow = 0;
+    for (i = 0; i < ds_vec_size(&db->journal); i++) {
+        entry = (db_change_t *)ds_vec_at(&db->journal, i);
+        if (!entry->table || !entry->table->on_commit_delete || entry->table->detached) continue;
+        for (j = 0; j < n && empty[j] != entry->table; j++) ;
+        if (j < n) continue;
+        if (n == sizeof(empty) / sizeof(empty[0])) { overflow = 1; continue; }
+        empty[n++] = entry->table;
     }
     for (i = 0; i < ds_vec_size(&db->journal); i++)
         db_release_change(db, (db_change_t *)ds_vec_at(&db->journal, i), 1);
     ds_vec_clear(&db->journal);
+    for (i = 0; i < n; i++) db_clear_table(db, empty[i]);
+    if (overflow) {
+        size_t cursor;
+        const void *key;
+        void *value;
+        cursor = 0;
+        while (ds_rh_map_next(&db->catalog, &cursor, &key, &value))
+            if ((*(db_table_t **)value)->on_commit_delete) db_clear_table(db, *(db_table_t **)value);
+    }
     ds_vec_clear(&db->savepoints);
     db->transaction = 0;
     db->read_only = 0;
@@ -102,10 +151,15 @@ db_status_t db_control(db_stmt_t *stmt)
         if (db->transaction) return db_fail(db, DB_STATE, 0, "transaction already active");
         db->transaction = 1;
         db->transaction_serial++;
-        db->read_only = stmt->access_mode == 1;
+        db->read_only = stmt->access_mode ? stmt->access_mode == 1 : db->session_read_only;
         return DB_OK;
     }
     if (stmt->kind == ST_SET_CONSTRAINTS) return db_set_constraints(stmt);
+    if (stmt->kind == ST_SET_TRANSACTION && stmt->session_modes) {
+        /* The default for later transactions, implicit ones included. */
+        if (stmt->access_mode) db->session_read_only = stmt->access_mode == 1;
+        return DB_OK;
+    }
     if (stmt->kind == ST_SET_TRANSACTION) {
         if (!db->transaction) return db_fail(db, DB_STATE, 0, "SET TRANSACTION needs an open transaction");
         if (ds_vec_size(&db->journal))

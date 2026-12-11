@@ -18,7 +18,8 @@ static const info_field_t columns[] = {
     {"is_nullable", DB_TEXT}, {"data_type", DB_TEXT}, {"character_maximum_length", DB_INTEGER},
     {"numeric_precision", DB_INTEGER}, {"numeric_precision_radix", DB_INTEGER},
     {"numeric_scale", DB_INTEGER}, {"datetime_precision", DB_INTEGER}, {"domain_catalog", DB_TEXT},
-    {"domain_schema", DB_TEXT}, {"domain_name", DB_TEXT}
+    {"domain_schema", DB_TEXT}, {"domain_name", DB_TEXT}, {"is_identity", DB_TEXT},
+    {"identity_generation", DB_TEXT}, {"is_generated", DB_TEXT}, {"generation_expression", DB_TEXT}
 };
 static const info_field_t domains[] = {
     {"domain_catalog", DB_TEXT}, {"domain_schema", DB_TEXT}, {"domain_name", DB_TEXT},
@@ -42,7 +43,8 @@ static const info_field_t periods[] = {
 static const info_field_t constraints[] = {
     {"constraint_catalog", DB_TEXT}, {"constraint_schema", DB_TEXT}, {"constraint_name", DB_TEXT},
     {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT}, {"table_name", DB_TEXT},
-    {"constraint_type", DB_TEXT}, {"is_deferrable", DB_TEXT}, {"initially_deferred", DB_TEXT}
+    {"constraint_type", DB_TEXT}, {"is_deferrable", DB_TEXT}, {"initially_deferred", DB_TEXT},
+    {"enforced", DB_TEXT}
 };
 static const info_field_t views[] = {
     {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT}, {"table_name", DB_TEXT},
@@ -274,12 +276,24 @@ static db_status_t default_value(db_t *db, const db_column_t *col, db_value_t *o
 }
 
 static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *values,
-                                   const db_column_t *col, size_t index)
+                                   const db_table_t *table, const db_column_t *col, size_t index)
 {
     char buf[64], *owned;
     db_status_t status;
+    size_t g;
     owned = NULL;
-    memset(values+3, 0, 13*sizeof(*values));
+    memset(values+3, 0, 17*sizeof(*values));
+    values[16] = text_value(table->identity && table->identity_column == index ? "YES" : "NO");
+    if (table->identity && table->identity_column == index)
+        values[17] = text_value(table->identity_always ? "ALWAYS" : "BY DEFAULT");
+    values[18] = text_value("NEVER");
+    for (g = 0; g < ds_vec_size(&table->generated); g++) {
+        const db_generated_t *gen;
+        gen = (const db_generated_t *)ds_vec_at((ds_vec_t *)&table->generated, g);
+        if (gen->column != index) continue;
+        values[18] = text_value("ALWAYS");
+        if (strcmp(gen->text, "ROW START") && strcmp(gen->text, "ROW END")) values[19] = text_value(gen->text);
+    }
     if (col->domain) {
         values[13] = values[0];
         values[14] = values[1];
@@ -446,7 +460,7 @@ static db_status_t describe_trigger(db_t *db, db_table_t *view, db_value_t *v, c
 
 db_status_t db_info_refresh(db_t *db, db_table_t *view)
 {
-    db_value_t v[16];
+    db_value_t v[24];
     db_table_t *table;
     const void *key;
     void *entry;
@@ -512,7 +526,8 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
         } else if (view->info == INFO_TABLES) {
             int updatable;
             updatable = 1;
-            v[3] = text_value(table->view_text ? "VIEW" : "BASE TABLE");
+            v[3] = text_value(table->view_text ? "VIEW" : table->temporary == 1 ? "GLOBAL TEMPORARY" :
+                              table->temporary ? "LOCAL TEMPORARY" : "BASE TABLE");
             status = table->view_text ? db_view_updatable(db, table, &updatable) : DB_OK;
             v[4] = text_value(updatable ? "YES" : "NO");
             if (status == DB_OK) status = append(db, view, v);
@@ -531,7 +546,7 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
         } else if (view->info == INFO_COLUMNS) {
             status = DB_OK;
             for (i = 0; status == DB_OK && i < ds_vec_size(&table->columns); i++)
-                status = describe_column(db, view, v, (db_column_t *)ds_vec_at(&table->columns,i), i);
+                status = describe_column(db, view, v, table, (db_column_t *)ds_vec_at(&table->columns,i), i);
         } else if (view->info == INFO_INDEXES) {
             size_t j;
             status = DB_OK;
@@ -598,7 +613,7 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
             for (i = 0; status == DB_OK && i < ds_vec_size(&table->checks); i++) {
                 check = (db_check_t *)ds_vec_at(&table->checks, i);
                 v[2] = text_value(check->name);
-                v[3] = text_value(check->text);
+                v[3] = text_value(check->text + (db_check_enforced(check->text) ? 0 : DB_NOT_ENFORCED_SIZE));
                 status = append(db, view, v);
             }
         } else {
@@ -606,7 +621,10 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
             status = DB_OK;
             v[3] = v[0]; v[4] = v[1]; v[5] = v[2];
             db_value_clear(&v[8]);
-            if (view->info == INFO_CONSTRAINTS) v[7] = v[8] = text_value("NO");
+            if (view->info == INFO_CONSTRAINTS) {
+                v[7] = v[8] = text_value("NO");
+                v[9] = text_value("YES");
+            }
             if (table->primary != DB_NONE) {
                 col = (db_column_t *)ds_vec_at(&table->columns, table->primary);
                 db_primary_name(table, pk);
@@ -619,7 +637,9 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
                         i < ds_vec_size(&table->checks); i++) {
                 v[2] = text_value(((db_check_t *)ds_vec_at(&table->checks, i))->name);
                 v[6] = text_value("CHECK");
+                if (!db_check_enforced(((db_check_t *)ds_vec_at(&table->checks, i))->text)) v[9] = text_value("NO");
                 status = append(db, view, v);
+                v[9] = text_value("YES");
             }
             for (i = 0; status == DB_OK && i < ds_vec_size(&table->uniques); i++) {
                 db_unique_t *u;

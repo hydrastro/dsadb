@@ -94,6 +94,26 @@ the block it reads, unpinned blocks are released above a quarter of the
 limit and before any allocation would fail. Sorting orders pointers to
 records with a stable merge sort and then permutes the records in place.
 
+## Temporary tables and column changes
+
+A temporary table is an ordinary catalog table flagged `temporary`. Its
+rows use the same journal, so rollback and savepoints need nothing new;
+what differs is persistence and COMMIT. Snapshots and the live log count
+and write only persistent tables, and a commit whose journal holds no
+persistent change skips the log entirely. ON COMMIT DELETE ROWS is applied
+after the journal is released, so the clearing itself is never undone.
+Definitions stored in the catalog (views, triggers, assertions) cannot
+name a temporary table, because they would outlive it.
+
+SET DATA TYPE rebuilds rows like ADD and DROP COLUMN: the new version is
+built completely before the table changes, the change keeps the old one,
+and whichever version loses (old at commit, new at rollback) frees its
+cells of that column. Key columns are excluded so the primary-key map,
+UNIQUE maps and index chains never need rehashing. CHECK constraints and
+generated columns are recompiled against the new layout before the
+statement succeeds. DROP COLUMN finds dependent views and triggers by
+compiling them again after the drop, the same test DROP TABLE uses.
+
 ## Primary key order and expression evaluation
 
 Resident tables find rows by primary key through a hash map, which has

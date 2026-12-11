@@ -284,6 +284,7 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     db_stmt_t *stmt;
     size_t size;
     db_status_t status;
+    int defining;
     if (out != NULL) *out = NULL;
     if (db == NULL || sql == NULL || out == NULL) return DB_ERROR;
     db_clear_error(db);
@@ -293,10 +294,14 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     if (size > db->config.max_sql_bytes) return db_fail(db, DB_LIMIT, size, "SQL size limit exceeded");
     status = db_statement_new(db, &stmt);
     if (status != DB_OK) return status;
+    /* A stored definition (view, trigger, assertion) sets defining while
+     * it is parsed and compiled, nested statements included. */
+    defining = db->defining;
     status = db_parse(stmt, sql, size);
     if (status == DB_OK && db->read_store && (stmt->kind != ST_SELECT || stmt->has_delta))
         status = db_fail(db, DB_STATE, 0, "paged database is read-only");
     if (status == DB_OK) status = db_compile(stmt);
+    db->defining = defining;
     if (status != DB_OK) { db_finalize(stmt); return status; }
     *out = stmt;
     return DB_OK;
@@ -533,6 +538,11 @@ void db_clear_sources(db_stmt_t *stmt)
 
 void db_drop_auto_index(db_stmt_t *s)
 {
+    s->auto_unavailable = 0;
+    if (s->left_copy) {
+        db_table_destroy(s->db, s->left_copy);
+        s->left_copy = NULL;
+    }
     if (!s->auto_slots) return;
     db_free(s->db, s->auto_slots);
     s->auto_slots = NULL;
@@ -597,6 +607,53 @@ static void clear_text_chunks(db_stmt_t *stmt)
         ds_arena_destroy(&chunk->arena,&stmt->db->context);
         db_free(stmt->db,chunk);
     }
+}
+
+/* ALTER COLUMN ... SET DATA TYPE: a stored value as the column's new type.
+ * Within one kind of type (strings, numbers, datetimes) it is assigned as
+ * an INSERT would; across kinds it is CAST first, then assigned, so a
+ * string too long or a number out of range fails rather than shrinks. */
+/* Whether a column's values convert to the type at all: as CAST allows. */
+db_status_t db_convert_allowed(db_stmt_t *scratch, int from, const db_column_t *to)
+{
+    db_instruction_t ins;
+    db_value_t arg;
+    int type;
+    if (from == (int)to->type || (db_is_numeric(from) && db_is_numeric(to->type))) return DB_OK;
+    memset(&ins, 0, sizeof(ins));
+    ins.op = OP_CAST;
+    ins.value.type = to->type;
+    db_value_clear(&arg);
+    arg.type = DB_INTEGER;
+    arg.u.basic.integer = from;
+    if (db_scalar_type(scratch, &ins, &arg, &type) != DB_OK) {
+        db_clear_error(scratch->db);
+        return db_fail(scratch->db, DB_TYPE, 0, "the column's values cannot be converted to that type");
+    }
+    return DB_OK;
+}
+
+db_status_t db_convert_value(db_stmt_t *scratch, const db_column_t *to, const db_value_t *from, db_value_t *out)
+{
+    db_instruction_t ins;
+    db_value_t cast;
+    db_status_t status;
+    db_value_clear(out);
+    if (from->type == DB_NULL || from->type == to->type ||
+        (db_is_numeric(from->type) && db_is_numeric(to->type)) ||
+        (db_is_temporal(from->type) && db_can_assign_type(from->type, to->type)))
+        return db_copy_cell(scratch->db, to, from, out);
+    memset(&ins, 0, sizeof(ins));
+    ins.op = OP_CAST;
+    ins.value.type = to->type;
+    ins.value.u.cast.precision = (unsigned char)to->precision;
+    ins.value.u.cast.scale = (unsigned char)to->scale;
+    ins.value.u.cast.smallint = (unsigned char)to->smallint;
+    db_value_clear(&cast);
+    status = db_scalar(scratch, &ins, from, &cast);
+    if (status == DB_OK) status = db_copy_cell(scratch->db, to, &cast, out);
+    clear_text_chunks(scratch);
+    return status;
 }
 
 /* A value of a domain: NOT NULL, then each CHECK; unknown passes. */
@@ -1178,6 +1235,10 @@ static db_status_t journal_create(db_stmt_t *s, db_change_t *change, int journal
     else
         status = db_create_table(s->db, s->table_name, (const db_column_t *)ds_vec_data(&s->columns),
                                  width, checks, check_count, &change->table);
+    if (status == DB_OK) {
+        change->table->temporary = s->temporary;
+        change->table->on_commit_delete = s->temporary && s->on_commit_delete;
+    }
     if (status == DB_OK && (s->primary_name || s->period_name)) {
         if (s->primary_name)
             change->table->primary_name = db_copy(s->db, s->primary_name, strlen(s->primary_name));
@@ -2381,7 +2442,11 @@ static db_status_t create_function(db_stmt_t *s)
         if (!t) return db_fail(db, DB_NOT_FOUND, 0, "unknown table");
         if ((*t)->sequence || db_is_function(*t) || db_is_trigger(*t) || db_is_domain(*t) || db_is_assertion(*t))
             return db_fail(db, DB_TYPE, 0, "a trigger's table must be a base table");
+        if ((*t)->temporary)
+            return db_fail(db, DB_TYPE, 0, "a view, trigger or assertion cannot read a temporary table");
+        db->defining = 1;
         status = db_trigger_validate(db, s->view_text, *t);
+        db->defining = 0;
         if (status != DB_OK) return status;
     }
     memset(&entry, 0, sizeof(entry));
@@ -2403,7 +2468,9 @@ static db_status_t create_function(db_stmt_t *s)
     else if (db_is_assertion(record->table)) {
         /* The database must satisfy a new assertion. */
         db->has_assertions = 1;
+        db->defining = 1;
         status = db_assertion_holds(db, record->table);
+        db->defining = 0;
     } else if (domain) {
         /* Columns of the domain take its new default; stored values must
          * satisfy constraints it gains. */
@@ -3068,6 +3135,15 @@ static db_status_t write_changes(db_stmt_t *stmt)
         (!stmt->restart_identity || !stmt->table->last_id)) return DB_OK;
     if (stmt->kind == ST_DROP_CONSTRAINT && stmt->if_exists &&
         !db_has_constraint(stmt->table, stmt->constraint_name)) return DB_OK;
+    if (stmt->kind == ST_ALTER_COLUMN && stmt->alter_action == 6 && stmt->if_exists) {
+        /* DROP EXPRESSION IF EXISTS: nothing to do for an ordinary column. */
+        db_table_t **owner;
+        size_t i;
+        owner = (db_table_t **)ds_rh_map_get(&db->catalog, &stmt->table_name);
+        for (i = 0; owner && i < ds_vec_size(&(*owner)->columns); i++)
+            if (!strcmp(((db_column_t *)ds_vec_at(&(*owner)->columns, i))->name, stmt->old_column)) break;
+        if (owner && i < ds_vec_size(&(*owner)->columns) && !db_is_generated(*owner, i)) return DB_OK;
+    }
     memset(&entry, 0, sizeof(entry));
     entry.restart_identity = stmt->restart_identity;
     entry.kind = stmt->kind;
@@ -3210,6 +3286,10 @@ static db_status_t write_changes(db_stmt_t *stmt)
         status = db_finish_transaction(db);
         if (status != DB_OK) db_undo_to(db, 0);
     }
+    /* An unjournaled autocommit change commits here: ON COMMIT DELETE ROWS. */
+    if (status == DB_OK && !db->transaction && stmt->table && stmt->table->on_commit_delete &&
+        !stmt->table->detached && record == &entry)
+        db_clear_table(db, stmt->table);
     return status;
 }
 
@@ -3278,6 +3358,103 @@ static db_status_t cascade_before(db_stmt_t *stmt)
     }
 }
 
+/* One journaled change made by a drop function; popped again on failure. */
+static db_change_t *push_change(db_t *db)
+{
+    db_change_t entry;
+    memset(&entry, 0, sizeof(entry));
+    entry.kind = ST_DROP_CONSTRAINT;
+    if (ds_vec_push(&db->journal, &entry) != DS_OK) return NULL;
+    return (db_change_t *)ds_vec_back(&db->journal);
+}
+
+/* DROP COLUMN ... CASCADE, before the column goes: the CHECK and UNIQUE
+ * constraints, indexes and foreign keys that use the column, here and in
+ * the tables that reference it. The primary key, an identity, a period
+ * or a generated column that uses the column still refuse the drop. */
+static db_status_t cascade_column(db_stmt_t *stmt)
+{
+    db_t *db;
+    db_table_t **found, *t, *other, *saved;
+    db_change_t *record;
+    const char *key;
+    char *saved_name;
+    const void *k;
+    void *v;
+    size_t cursor, i, j, column;
+    int uses;
+    db_status_t status;
+    db = stmt->db;
+    key = stmt->table_name;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+    if (!found || (*found)->view_text) return DB_OK;
+    t = *found;
+    for (column = 0; column < ds_vec_size(&t->columns); column++)
+        if (!strcmp(((db_column_t *)ds_vec_at(&t->columns, column))->name, stmt->old_column)) break;
+    if (column == ds_vec_size(&t->columns)) return DB_OK;
+    /* Foreign keys that reference the column, then this table's own. */
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &k, &v)) {
+        other = *(db_table_t **)v;
+        for (i = 0; i < ds_vec_size(&other->foreign_keys); i++) {
+            db_foreign_key_t *fk;
+            fk = *(db_foreign_key_t **)ds_vec_at(&other->foreign_keys, i);
+            for (uses = 0, j = 0; j < fk->count; j++)
+                if ((fk->parent == t && fk->parent_columns[j] == column) || (other == t && fk->columns[j] == column))
+                    uses = 1;
+            if (!uses) continue;
+            record = push_change(db);
+            if (!record) return db_alloc_error(db);
+            status = db_drop_foreign_key(db, other, i--, record);
+            if (status != DB_OK) { ds_vec_pop(&db->journal, NULL); return status; }
+        }
+    }
+    saved = stmt->table;
+    saved_name = stmt->constraint_name;
+    stmt->table = t;
+    status = DB_OK;
+    for (i = 0; status == DB_OK && i < ds_vec_size(&t->checks); i++) {
+        db_check_t *check;
+        check = (db_check_t *)ds_vec_at(&t->checks, i);
+        db->allocation_error = DB_OK;
+        if (!db_text_mentions(stmt, check->text, stmt->old_column)) continue;
+        if (db->allocation_error != DB_OK) { status = db_alloc_error(db); break; }
+        record = push_change(db);
+        if (!record) { status = db_alloc_error(db); break; }
+        stmt->constraint_name = check->name;
+        status = db_drop_constraint(stmt, record);
+        if (status != DB_OK) ds_vec_pop(&db->journal, NULL);
+        else i--;
+    }
+    for (i = 0; status == DB_OK && i < ds_vec_size(&t->uniques); i++) {
+        db_unique_t *u;
+        u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
+        for (uses = 0, j = 0; j < u->count; j++) if (u->columns[j] == column) uses = 1;
+        if (!uses || u->primary) continue;
+        record = push_change(db);
+        if (!record) { status = db_alloc_error(db); break; }
+        stmt->constraint_name = u->name;
+        status = u->index ? db_drop_index(stmt, record) : db_drop_constraint(stmt, record);
+        if (status != DB_OK) ds_vec_pop(&db->journal, NULL);
+        else i--;
+    }
+    for (i = 0; status == DB_OK && i < ds_vec_size(&t->indexes); i++) {
+        db_index_t *ix;
+        ix = *(db_index_t **)ds_vec_at(&t->indexes, i);
+        for (uses = 0, j = 0; j < ix->count; j++) if (ix->columns[j] == column) uses = 1;
+        if (!uses) continue;
+        record = push_change(db);
+        if (!record) { status = db_alloc_error(db); break; }
+        stmt->constraint_name = ix->name;
+        status = db_drop_index(stmt, record);
+        if (status != DB_OK) ds_vec_pop(&db->journal, NULL);
+        else i--;
+    }
+    stmt->table = saved;
+    stmt->constraint_name = saved_name;
+    return status;
+}
+
 /* Whether a catalog entry needs something the journal entries from mark
  * dropped: a view that no longer compiles, a trigger whose subject went or
  * whose statements no longer compile. Both must mention a dropped name. */
@@ -3299,7 +3476,8 @@ static int dependent(db_t *db, db_table_t *t, size_t mark, const char **dropped)
     db->allocation_error = DB_OK;
     for (i = mark; !mentioned && i < ds_vec_size(&db->journal); i++) {
         e = (db_change_t *)ds_vec_at(&db->journal, i);
-        if (e->kind == ST_DROP && e->table && db_text_mentions(s, t->view_text, e->table->name)) {
+        if ((e->kind == ST_DROP || e->kind == ST_DROP_COLUMN) && e->table &&
+            db_text_mentions(s, t->view_text, e->table->name)) {
             mentioned = 1;
             *dropped = e->table->name;
         }
@@ -3356,6 +3534,11 @@ static db_status_t drop_dependents(db_stmt_t *stmt, size_t mark)
             if (found < 0) return db_alloc_error(db);
         }
         if (!found) return DB_OK;
+        if (stmt->drop_behavior != DROP_CASCADE && stmt->kind == ST_DROP_COLUMN) {
+            sprintf(message, "%s %.63s depends on column %.63s; use DROP COLUMN ... CASCADE",
+                    db_is_trigger(t) ? "trigger" : "view", t->name, stmt->old_column);
+            return db_fail(db, DB_CONSTRAINT, 0, message);
+        }
         if (stmt->drop_behavior != DROP_CASCADE) {
             sprintf(message, "%s %.63s depends on %.63s; use DROP ... CASCADE",
                     db_is_trigger(t) ? "trigger" : "view", t->name, dropped);
@@ -3622,6 +3805,15 @@ static db_status_t execute_changes(db_stmt_t *stmt)
             return db_fail(db, DB_STATE, 0, "the view's INSTEAD OF triggers changed; prepare again");
         if (instead) return execute_instead(stmt);
     }
+    if (stmt->kind == ST_DROP_COLUMN) {
+        /* Views and triggers that need the column are refused or dropped. */
+        implicit = begin_implicit(db);
+        mark = ds_vec_size(&db->journal);
+        status = stmt->drop_behavior == DROP_CASCADE ? cascade_column(stmt) : DB_OK;
+        if (status == DB_OK) status = write_changes(stmt);
+        if (status == DB_OK) status = drop_dependents(stmt, mark);
+        return end_implicit(db, implicit, mark, status);
+    }
     if ((db->has_triggers && ((stmt->kind == ST_DROP && !stmt->drop_sequence) || stmt->kind == ST_RENAME_TABLE)) ||
         (stmt->kind == ST_DROP && stmt->drop_behavior)) {
         char subject[64];
@@ -3833,16 +4025,29 @@ static void unique_slots(db_stmt_t *s)
     s->probe_count = unique;
 }
 
+static int compare_probe_values(const void *a, const void *b)
+{
+    return db_compare_values((const db_value_t *)a, (const db_value_t *)b);
+}
+
 static void probe_membership(db_stmt_t *s)
 {
     db_value_t v;
     size_t i, slot;
     s->probe_count = 0;
+    s->probe_value_count = 0;
+    /* A paged table's blocks are read at the listed keys (block_window). */
+    if (s->table->disk && !s->probe_row_id && !s->probe_values)
+        s->probe_values = (db_value_t *)db_arena_alloc(s, s->probe_keys * sizeof(db_value_t));
     for (i = 0; i < s->probe_keys; i++) {
         v = bound_value(s, s->probe_list[i]);
         slot = probe_slot(s, &v);
-        if (slot != DB_NONE) s->probe_slots[s->probe_count++] = slot;
+        if (slot == DB_NONE) continue;
+        s->probe_slots[s->probe_count++] = slot;
+        if (s->probe_values && s->table->disk && !s->probe_row_id) s->probe_values[s->probe_value_count++] = v;
     }
+    if (s->probe_value_count > 1)
+        qsort(s->probe_values, s->probe_value_count, sizeof(db_value_t), compare_probe_values);
     unique_slots(s);
 }
 
@@ -3925,27 +4130,85 @@ static void advance_key(db_key_t *key)
         if (++key->bytes[i]) break;
 }
 
+/* The rows an automatic index addresses: a paged table's resident copy. */
+static db_table_t *auto_input(db_stmt_t *s)
+{
+    return s->left_copy ? s->left_copy : s->table;
+}
+
 static int compare_auto(const void *a, const void *b, void *user)
 {
     db_stmt_t *s;
     s = (db_stmt_t *)user;
-    return db_compare_values(&db_slot(s->table, *(const size_t *)a)->row[s->auto_column],
-                             &db_slot(s->table, *(const size_t *)b)->row[s->auto_column]);
+    return db_compare_values(&db_slot(auto_input(s), *(const size_t *)a)->row[s->auto_column],
+                             &db_slot(auto_input(s), *(const size_t *)b)->row[s->auto_column]);
+}
+
+/* INTEGER keys: a stable radix sort of (key, slot) pairs by the key's
+ * 32 bits, sign bit flipped, one byte per pass. */
+static db_status_t radix_auto(db_stmt_t *s, size_t *slots, size_t n)
+{
+    unsigned long *keys, *key_scratch;
+    size_t *slot_scratch, count[256], i, pass, total, c;
+    db_table_t *input;
+    input = auto_input(s);
+    keys = (unsigned long *)db_alloc(s->db, 2 * n * sizeof(unsigned long));
+    slot_scratch = (size_t *)db_alloc(s->db, n * sizeof(size_t));
+    if (!keys || !slot_scratch) {
+        db_free(s->db, keys);
+        db_free(s->db, slot_scratch);
+        return db_alloc_error(s->db);
+    }
+    key_scratch = keys + n;
+    for (i = 0; i < n; i++)
+        keys[i] = ((unsigned long)db_slot(input, slots[i])->row[s->auto_column].u.basic.integer ^ 0x80000000UL)
+                  & 0xFFFFFFFFUL;
+    for (pass = 0; pass < 4; pass++) {
+        unsigned long *from_keys, *to_keys;
+        size_t *from_slots, *to_slots;
+        from_keys = pass % 2 ? key_scratch : keys;
+        to_keys = pass % 2 ? keys : key_scratch;
+        from_slots = pass % 2 ? slot_scratch : slots;
+        to_slots = pass % 2 ? slots : slot_scratch;
+        memset(count, 0, sizeof(count));
+        for (i = 0; i < n; i++) count[(from_keys[i] >> (8 * pass)) & 255]++;
+        for (i = total = 0; i < 256; i++) { c = count[i]; count[i] = total; total += c; }
+        for (i = 0; i < n; i++) {
+            c = count[(from_keys[i] >> (8 * pass)) & 255]++;
+            to_keys[c] = from_keys[i];
+            to_slots[c] = from_slots[i];
+        }
+    }
+    db_free(s->db, keys);
+    db_free(s->db, slot_scratch);
+    return DB_OK;
 }
 
 /* Stable: equal keys keep increasing slot order, as a plain scan would. */
 static db_status_t build_auto_index(db_stmt_t *s)
 {
     db_value_t *row;
+    db_table_t *input;
+    db_column_t *column;
     size_t i, n, *slots, *scratch;
-    n = ds_vec_size(&s->table->rows);
+    db_status_t status;
+    if (s->table->disk && !s->left_copy) {
+        status = db_disk_copy_rows(s, &s->left_copy);
+        if (status != DB_OK) return status;
+    }
+    input = auto_input(s);
+    n = ds_vec_size(&input->rows);
     slots = (size_t *)db_alloc(s->db, (n ? n : 1) * sizeof(size_t));
     if (!slots) return db_alloc_error(s->db);
-    for (i = n = 0; i < ds_vec_size(&s->table->rows); i++) {
-        row = db_slot(s->table, i)->row;
+    for (i = n = 0; i < ds_vec_size(&input->rows); i++) {
+        row = db_slot(input, i)->row;
         if (row && row[s->auto_column].type != DB_NULL) slots[n++] = i;
     }
-    if (n > 1) {
+    column = (db_column_t *)ds_vec_at(&s->table->columns, s->auto_column);
+    if (n > 1 && column->type == DB_INTEGER && n > 32) {
+        status = radix_auto(s, slots, n);
+        if (status != DB_OK) { db_free(s->db, slots); return status; }
+    } else if (n > 1) {
         scratch = (size_t *)db_alloc(s->db, n * sizeof(size_t));
         if (!scratch) { db_free(s->db, slots); return db_alloc_error(s->db); }
         ds_merge_sort(slots, n, sizeof(size_t), compare_auto, s, scratch);
@@ -3963,7 +4226,7 @@ static size_t auto_bound(db_stmt_t *s, const db_value_t *value, int after)
     low = 0; high = s->auto_count;
     while (low < high) {
         mid = low + (high - low) / 2;
-        cmp = db_compare_values(&db_slot(s->table, s->auto_slots[mid])->row[s->auto_column], value);
+        cmp = db_compare_values(&db_slot(auto_input(s), s->auto_slots[mid])->row[s->auto_column], value);
         if (cmp < 0 || (after && cmp == 0)) low = mid + 1;
         else high = mid;
     }
@@ -3976,8 +4239,17 @@ static db_status_t probe_auto_index(db_stmt_t *s)
     db_value_t value;
     size_t first;
     db_status_t status;
+    s->range_active = 0;
+    if (s->auto_unavailable) return DB_OK;
     if (!s->auto_slots) {
         status = build_auto_index(s);
+        /* A paged table too large to copy is scanned instead. */
+        if ((status == DB_LIMIT || status == DB_NOMEM) && s->table->disk) {
+            db_clear_error(s->db);
+            if (s->left_copy) { db_table_destroy(s->db, s->left_copy); s->left_copy = NULL; }
+            s->auto_unavailable = 1;
+            return DB_OK;
+        }
         if (status != DB_OK) return status;
     }
     if (s->auto_program) {
@@ -4168,6 +4440,7 @@ static int start_key_cursor(db_stmt_t *s)
     db_value_t lo, hi;
     int usable;
     s->key_cursor = 0;
+    if (s->table->disk) return 0;
     s->range_active = s->probe_exact = 0;
     s->probe_count = 0;
     usable = key_bounds(s, &lo, &hi);
@@ -4451,7 +4724,8 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         stmt->matched = stmt->offset;
     }
     if (stmt->kind >= ST_BEGIN) status = db_control(stmt);
-    else if (stmt->kind != ST_SELECT && stmt->db->read_only) {
+    else if (stmt->kind != ST_SELECT &&
+             (stmt->db->read_only || (!stmt->db->transaction && stmt->db->session_read_only))) {
         status = db_fail(stmt->db, DB_STATE, 0, "cannot write in a READ ONLY transaction");
     } else if (stmt->kind != ST_SELECT) {
         /* Allocate output vectors first: a committed write cannot fail later. */

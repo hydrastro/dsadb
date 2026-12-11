@@ -129,6 +129,11 @@ typedef struct db_check {
     char *name;
     char *text;
 } db_check_t;
+/* A CHECK constraint ... NOT ENFORCED (F492) keeps its condition after this
+ * comment: compiled, stored and shown, but never evaluated. */
+#define DB_NOT_ENFORCED "/* NOT ENFORCED */ "
+#define DB_NOT_ENFORCED_SIZE 19
+#define db_check_enforced(text) (strncmp((text), DB_NOT_ENFORCED, DB_NOT_ENFORCED_SIZE) != 0)
 
 typedef struct db_row_slot {
     db_value_t *row;
@@ -198,6 +203,10 @@ typedef struct db_table {
     size_t holes;                  /* Deleted row slots keep physical ordinals stable. */
     size_t plan_refs;
     int detached;
+    /* A temporary table (SQL:2023 11.3): 1 global, 2 local, 3 TEMP/TEMPORARY.
+     * Its rows and definition live with the connection: never in a
+     * snapshot or the live store. on_commit_delete empties it at COMMIT. */
+    int temporary, on_commit_delete;
     size_t primary;
     char *primary_name;            /* The INTEGER primary key's declared name, or NULL: pk_table. */
     char *period_name;             /* The application-time period (PERIOD FOR), or NULL. */
@@ -718,6 +727,7 @@ typedef struct db_join {
      * columns probes with the expression's value, computed once per
      * prefix into a hidden slot past the joined row's columns. */
     struct db_join_computed *computed;
+    struct db_stmt *probe_scan;    /* Paged primary-key probes through the block cache. */
 } db_join_t;
 
 typedef struct db_join_computed {
@@ -869,7 +879,9 @@ typedef struct db_column_change {
     size_t primary, index;
     db_column_t column;
     db_value_t fill;               /* ADD with a clock default: the value existing rows got. */
-    int rebuilt, action;
+    int rebuilt, action;           /* ALTER: 1 SET DEFAULT ... 4 DROP NOT NULL, 5 SET DATA TYPE, 6 DROP EXPRESSION. */
+    db_generated_t generated;      /* DROP EXPRESSION: the expression, and where it was listed. */
+    size_t generated_at;
 } db_column_change_t;
 
 typedef struct db_change {
@@ -922,6 +934,8 @@ struct db {
     struct db_regex *regex_cache;   /* Compiled patterns, most recent first. */
     unsigned long random;           /* State for unrepeatable TABLESAMPLE seeds. */
     int has_triggers;               /* A trigger may exist; cleared by a scan finding none. */
+    int defining;                   /* Preparing a stored definition: no temporary tables. */
+    int session_read_only;          /* SET SESSION CHARACTERISTICS: transactions are READ ONLY. */
     int has_assertions;             /* An assertion may exist. */
     int trigger_depth;              /* Statements executing within triggers. */
     int execute_depth;              /* db_execute calls in progress. */
@@ -1092,6 +1106,8 @@ struct db_stmt {
     int range_active, count_blocks;
     size_t covered_count;          /* Matched live rows represented by whole page ranges. */
     db_expr_t **probe_list;
+    db_value_t *probe_values;      /* A paged IN list's keys this run, ascending. */
+    size_t probe_value_count;
     db_expr_t *probe_query;        /* Positive key membership or scalar equality. */
     int query_probed;
     size_t probe_keys;
@@ -1102,6 +1118,7 @@ struct db_stmt {
     size_t *point_columns; /* output slots for a single exact primary-key probe */
     int group_all, empty_group, order_all;
     int star, if_not_exists, no_data, default_values, skip_conflict;
+    int temporary, on_commit_delete;   /* CREATE ... TEMPORARY TABLE, ON COMMIT DELETE ROWS. */
     int or_replace;                /* CREATE OR REPLACE VIEW */
     char **conflict_columns;       /* ON CONFLICT (columns) */
     size_t conflict_count;
@@ -1194,6 +1211,7 @@ struct db_stmt {
     int system_versioning;
     int index_unique;              /* CREATE UNIQUE INDEX; its columns are unique_defs[0] */
     int access_mode;               /* START/SET TRANSACTION: 1 READ ONLY, 2 READ WRITE */
+    int session_modes;             /* SET SESSION CHARACTERISTICS AS TRANSACTION. */
     int constraints_deferred;      /* SET CONSTRAINTS ... DEFERRED; names in check_defs[].name */
     db_index_t *index_probe;       /* WHERE equalities cover this index's columns, */
     db_unique_t *unique_probe;     /* or this UNIQUE map's. */
@@ -1209,6 +1227,8 @@ struct db_stmt {
     db_expr_t *auto_value;
     size_t auto_column, auto_count;
     size_t *auto_slots;
+    db_table_t *left_copy;         /* A paged left table's rows for its automatic index. */
+    int auto_unavailable;          /* The copy did not fit: scan pages this execution. */
     /* Computed keys that are constant for one execution, such as
      * `id = ? + 1` or `k = outer.id * 3`, are evaluated when it starts. */
     db_program_t *lookup_program, *auto_program;
@@ -1299,6 +1319,8 @@ int db_key_compare(const db_key_t *a, const db_key_t *b);
 /* keyorder.c: the ordered key view. */
 void db_key_order_note(db_t *db, db_table_t *t, const db_key_t *key);
 void db_key_order_drop(db_t *db, db_table_t *t);
+void db_clear_table(db_t *db, db_table_t *t);
+int db_persistent_change(const db_change_t *change);
 db_status_t db_key_order_ready(db_t *db, db_table_t *t);
 size_t db_key_order_find(const db_table_t *t, const db_value_t *bound, int open, int upper);
 db_status_t db_key_order_check(db_t *db, db_table_t *t);
@@ -1421,6 +1443,8 @@ void db_drop_join_hashes(db_stmt_t *stmt);
 db_status_t db_check_assignments(db_stmt_t *stmt);
 db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending);
 db_status_t db_check_row(db_stmt_t *s, const db_value_t *row);
+db_status_t db_convert_value(db_stmt_t *scratch, const db_column_t *to, const db_value_t *from, db_value_t *out);
+db_status_t db_convert_allowed(db_stmt_t *scratch, int from, const db_column_t *to);
 db_status_t db_return_row(db_stmt_t *s, const db_value_t *row);
 void db_clear_returned(db_stmt_t *s);
 db_status_t db_buffer_batch(db_stmt_t *s, const db_batch_t *batch);
@@ -1698,6 +1722,11 @@ void db_disk_drop(db_t *db, db_table_t *table);
 void db_disk_close(db_stmt_t *s);
 db_status_t db_disk_check(db_t *db, db_table_t *table);
 db_status_t db_disk_join_rows(db_stmt_t *s, db_join_t *join, size_t block);
+db_status_t db_disk_copy_rows(db_stmt_t *s, db_table_t **out);
+int db_top_n_settled(db_stmt_t *s, const db_value_t *next_key);
+db_status_t db_disk_probe(db_stmt_t *s, db_join_t *join, size_t block, const db_value_t *key,
+                          const db_value_t **row, size_t *slot);
+void db_disk_probe_close(db_stmt_t *s, db_join_t *join);
 db_status_t db_disk_next(db_stmt_t *s, const db_value_t **row);
 void db_reader_close(db_t *db);
 void db_close_best(db_stmt_t *s);

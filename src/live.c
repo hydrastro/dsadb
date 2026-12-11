@@ -89,7 +89,7 @@ db_status_t db_live_sequence(db_t *db, db_table_t *owner, const db_sequence_t *s
 {
     ds_page_store_t *wal;
     db_status_t status;
-    if (!db->live || pending_schema(db, owner)) return DB_OK;
+    if (!db->live || owner->temporary || pending_schema(db, owner)) return DB_OK;
     status = wal_open(db);
     if (status != DB_OK) return status;
     wal = &db->live->wal;

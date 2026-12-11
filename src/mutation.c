@@ -37,12 +37,13 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
         if (!db_utf8_length(&source->u.basic.text, &length))
             return db_fail(db, DB_TYPE, 0, "invalid UTF-8 for character column");
         if (column->char_limit > 0 && length > (unsigned long)column->char_limit) {
+            /* Store assignment (9.2): excess spaces are cut, anything else
+             * is right truncation, for CHAR and VARCHAR alike. */
             excess = length - (size_t)column->char_limit;
-            if (!column->fixed_char)
-                return db_fail(db, DB_CONSTRAINT, 0, "VARCHAR character limit exceeded");
             for (i = 0; i < excess; i++)
                 if (source->u.basic.text.data[bytes-1-i] != ' ')
-                    return db_fail(db, DB_CONSTRAINT, 0, "CHAR character limit exceeded");
+                    return db_fail(db, DB_CONSTRAINT, 0, column->fixed_char ? "CHAR character limit exceeded" :
+                                   "VARCHAR character limit exceeded");
             bytes -= excess;
         } else if (column->fixed_char) {
             padding = (size_t)column->char_limit - length;

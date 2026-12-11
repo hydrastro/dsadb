@@ -1,4 +1,4 @@
-# DSA DB 0.89.0
+# DSA DB 0.90.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -43,6 +43,79 @@ every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Temporary tables, column type changes, and faster paged probes
+
+```sql
+CREATE GLOBAL TEMPORARY TABLE work (id INTEGER PRIMARY KEY, v TEXT);   -- emptied at COMMIT
+CREATE TEMP TABLE scratch (k INTEGER) ON COMMIT PRESERVE ROWS;         -- kept until dropped
+DECLARE LOCAL TEMPORARY TABLE MODULE.batch (id INTEGER) ON COMMIT DELETE ROWS;
+ALTER TABLE orders ALTER COLUMN qty SET DATA TYPE BIGINT;              -- values converted
+ALTER TABLE orders ALTER COLUMN total DROP EXPRESSION;                 -- generated -> ordinary
+ALTER TABLE orders DROP COLUMN note CASCADE;                           -- with what uses it
+CREATE TABLE t (a INTEGER, CONSTRAINT soft CHECK (a > 0) NOT ENFORCED);
+SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;
+CREATE TABLE names (n NATIONAL CHARACTER VARYING(40) CHARACTER SET UTF8, body CLOB(10M));
+```
+
+Temporary tables (SQL:2023 11.3, 14.16): `CREATE GLOBAL TEMPORARY`,
+`CREATE LOCAL TEMPORARY`, `CREATE TEMP[ORARY]` and `DECLARE LOCAL
+TEMPORARY TABLE [MODULE.]name`. They live in the connection and are never
+written: snapshots, the live log and checkpoints leave them out, so a
+reopened database does not have them, and changes to them commit without
+a log record. `ON COMMIT DELETE ROWS` (the default for GLOBAL and LOCAL,
+as in the standard) empties the table at every COMMIT, autocommit
+statements included; `ON COMMIT PRESERVE ROWS` (the default for TEMP)
+keeps the rows. Rollback, savepoints, constraints, indexes, identity
+columns and upserts work as for any table. Views, triggers and assertions
+cannot read a temporary table, a trigger cannot be defined on one, and a
+foreign key cannot join a temporary and a permanent table.
+`information_schema.tables` reports `GLOBAL TEMPORARY` or `LOCAL
+TEMPORARY`.
+
+Changing columns: `ALTER COLUMN c SET DATA TYPE t` (or `TYPE t`) converts
+every stored value and the default as an assignment would, CASTing first
+between kinds of type: a string too long for a new VARCHAR, or a number
+out of range, fails the statement and leaves the table as it was; CHECK
+constraints and generated columns are recompiled for the new type and
+must still hold. A column that keys a primary key, UNIQUE constraint,
+index or foreign key, an identity column, a generated column and a period
+column keep their types. `ALTER COLUMN c DROP EXPRESSION [IF EXISTS]`
+turns a generated column into an ordinary one that keeps its values. `DROP
+COLUMN c RESTRICT` (the default) now also refuses a column that a view or
+trigger needs (a view's `*` counts every column it had when created), and
+`DROP COLUMN c CASCADE` drops the CHECK and UNIQUE constraints, indexes,
+foreign keys (here and in referencing tables), views and triggers that use
+the column. All three are journaled: ROLLBACK undoes them, and the live
+log replays them. A transaction may now drop constraints and indexes of a
+table before changing its columns.
+
+`CHECK (...) NOT ENFORCED` keeps a condition in the catalog (and in
+`information_schema.check_constraints`) without evaluating it;
+`information_schema.table_constraints.enforced` says which.
+`information_schema.columns` gained `is_identity`, `identity_generation`,
+`is_generated` and `generation_expression`. `SET SESSION CHARACTERISTICS
+AS TRANSACTION READ ONLY | READ WRITE` sets the access mode of later
+transactions, autocommit statements included (an explicit mode on BEGIN
+or SET TRANSACTION still wins). Character types accept the standard's
+other spellings: `NCHAR`, `NATIONAL CHAR[ACTER] [VARYING]`, `NVARCHAR`,
+`CHAR VARYING`, `CLOB`, `NCLOB`, `CHAR[ACTER] LARGE OBJECT [(n K|M|G)]`,
+a `CHARACTERS` length unit, and `CHARACTER SET` with a Unicode set
+(strings are UTF-8; other sets are refused). Assigning a string with
+excess trailing spaces to a VARCHAR now cuts the spaces, as the
+standard's store assignment does for CHAR and VARCHAR alike, instead of
+failing.
+
+The paged snapshot reader no longer decodes a block per probe. Joins
+probe the right table's primary key through the decoded block cache (a
+binary search in sorted blocks), `IN` lists visit only the blocks and the
+rows of their keys, a correlated subquery over a paged table builds its
+automatic index from a copy of the needed columns, and ORDER BY the key
+with a row limit stops at the first block past the limit. On 10,000 rows
+(complete benchmark, medians): a 10-key IN list 800 → 14 µs, a primary
+key join 43 → 1 µs per probe, a three-way join 26 → 0.4 ms, a self join
+10.5 → 0.3 ms, NOT EXISTS 1.6 s → 15 ms, EXISTS 9.4 → 4 ms; a keyset page
+reads one block.
 
 ### Primary key order, faster expressions, computed join keys
 

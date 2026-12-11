@@ -436,6 +436,18 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
     }
 }
 
+/* Catalog entries a snapshot or the live store keeps: temporary tables
+ * belong to the connection. */
+static size_t persistent_tables(db_t *db)
+{
+    size_t cursor, n;
+    const void *key;
+    void *value;
+    cursor = n = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) n += !(*(db_table_t **)value)->temporary;
+    return n;
+}
+
 db_status_t db_snapshot_encode(db_t *db, ds_page_store_t *store)
 {
     snapshot_stream_t s;
@@ -446,11 +458,12 @@ db_status_t db_snapshot_encode(db_t *db, ds_page_store_t *store)
     memset(&s, 0, sizeof(s)); s.db = db; s.magic = "DSDB";
     rc = ds_pager_init(&s.pager, store, 2, NULL, &db->context);
     if (rc != DS_OK) return db_store_error(db, rc);
-    write_u32(&s, ds_rh_map_size(&db->catalog));
+    write_u32(&s, persistent_tables(db));
     cursor = 0;
     while (s.status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
         db_table_t *table;
         table = *(db_table_t **)value;
+        if (table->temporary) continue;
         write_table(&s, table, ds_vec_size(&table->rows), 1, NULL);
     }
     if (s.status == DB_OK) finish_page(&s, 1);
@@ -1230,7 +1243,12 @@ static int block_wanted(db_stmt_t *s, int use_slots, size_t index)
     db_error_t saved_error;
     db_status_t saved_kind;
     disk = s->table->disk;
-    if (s->page_own || use_slots || s->id_order < 0) return 0;
+    if (s->page_own || s->id_order < 0) return 0;
+    /* An IN list over the primary key reads few blocks, each at its keys,
+     * when a block surely fits the cache: a failed attempt decodes twice. */
+    if (use_slots)
+        return s->probe_list && s->probe_values && s->table->primary != DB_NONE &&
+               ((disk_range_t *)ds_vec_at(&disk->ranges, index))->estimate <= s->db->config.memory_limit / 8;
     if (s->page_key_lower || s->page_key_upper)
         return s->table->primary != DB_NONE && s->scan_end - s->scan_first <= 2;
     if (s->lookup || s->lower_id || s->upper_id || disk->estimate > s->db->config.memory_limit / 4)
@@ -1401,14 +1419,31 @@ static size_t block_bound(const db_disk_block_t *b, const db_value_t *bound, int
     return lo;
 }
 
-/* The rows of a sorted block inside the key window; WHERE still decides. */
+/* The rows of a sorted block inside the key window; WHERE still decides.
+ * For an IN list the window spans the listed keys the block holds. */
 static void block_window(const db_stmt_t *s, db_disk_scan_t *scan)
 {
     const db_disk_block_t *b;
+    const db_value_t *first, *last;
+    size_t i, pk;
     b = scan->block;
     scan->at = 0;
     scan->stop = b->count;
-    if (!b->sorted) return;
+    if (!b->sorted || !b->count) return;
+    if (s->probe_list && s->probe_values) {
+        pk = b->table->primary;
+        first = last = NULL;
+        for (i = 0; i < s->probe_value_count; i++) {
+            if (db_compare_values(&s->probe_values[i], &b->rows[0][pk]) < 0) continue;
+            if (db_compare_values(&s->probe_values[i], &b->rows[b->count - 1][pk]) > 0) break;
+            if (!first) first = &s->probe_values[i];
+            last = &s->probe_values[i];
+        }
+        if (!first) { scan->stop = 0; return; }
+        scan->at = block_bound(b, first, 0);
+        scan->stop = block_bound(b, last, 1);
+        return;
+    }
     if (s->page_key_lower) scan->at = block_bound(b, &s->page_lo_value, s->page_lo_open);
     if (s->page_key_upper) scan->stop = block_bound(b, &s->page_hi_value, !s->page_hi_open);
 }
@@ -1467,6 +1502,10 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
                 index = scan->range++;
             }
             range = (disk_range_t *)ds_vec_at(&disk->ranges, index);
+            /* Blocks in key order: once the top-N set is complete below
+             * this block's keys, the scan is over. */
+            if (!use_slots && s->id_order >= 0 && disk->ordered_keys && range->live_count &&
+                !ds_rh_map_size(&disk->edits) && db_top_n_settled(s, &range->key_min)) return DB_DONE;
             if (index < s->scan_first || index >= s->scan_end || !range->live_count ||
                 key_side(s, range)) continue;
             if (s->count_blocks) {
@@ -1680,6 +1719,100 @@ db_status_t db_disk_join_rows(db_stmt_t *s, db_join_t *join, size_t block)
     copy->last_id = join->table->last_id;
     join->cached_block = block;
     join->paged_rows = copy;
+    return DB_OK;
+}
+
+/* A primary-key probe of a paged join input through the block cache:
+ * DB_ROW with the row, DB_DONE when the block lacks the key, DB_OK when
+ * the cache cannot keep the block and the caller must copy it instead.
+ * The probe keeps its block pinned until the next block or the end. */
+db_status_t db_disk_probe(db_stmt_t *s, db_join_t *join, size_t block, const db_value_t *key,
+                          const db_value_t **row, size_t *slot)
+{
+    db_stmt_t *probe;
+    db_disk_scan_t *scan;
+    db_disk_block_t *b;
+    size_t at, pk;
+    db_status_t status;
+    probe = join->probe_scan;
+    if (!probe) {
+        probe = (db_stmt_t *)db_alloc(s->db, sizeof(*probe));
+        if (!probe) return db_alloc_error(s->db);
+        table_scan(probe, s->db, join->table);
+        join->probe_scan = probe;
+    }
+    scan = probe->disk_scan;
+    if (!scan) {
+        scan = (db_disk_scan_t *)db_calloc(s->db, 1, sizeof(*scan));
+        if (!scan) return db_alloc_error(s->db);
+        scan->stream.db = s->db;
+        scan->stream.magic = s->db->live ? "DSDL" : "DSDB";
+        probe->disk_scan = scan;
+    }
+    if (!scan->block || scan->block->range != block) {
+        block_unpin(s->db, scan);
+        /* A block that might not fit is copied by the caller instead of
+         * being decoded twice. */
+        if (((disk_range_t *)ds_vec_at(&join->table->disk->ranges, block))->estimate >
+            s->db->config.memory_limit / 8) return DB_OK;
+        status = block_load(probe, scan, block, &b);
+        db_add_page_stats(&s->page_stats, &probe->page_stats);
+        memset(&probe->page_stats, 0, sizeof(probe->page_stats));
+        if (status != DB_OK) return status;
+        if (!b) return DB_OK;
+        b->pins++;
+        scan->block = b;
+    }
+    b = scan->block;
+    pk = join->table->primary;
+    if (b->sorted) {
+        at = block_bound(b, key, 0);
+        if (at == b->count || db_compare_values(&b->rows[at][pk], key) != 0) return DB_DONE;
+    } else {
+        for (at = 0; at < b->count && db_compare_values(&b->rows[at][pk], key) != 0; at++) ;
+        if (at == b->count) return DB_DONE;
+    }
+    *row = b->rows[at];
+    *slot = b->slots[at];
+    join->current_id = b->ids[at];
+    return DB_ROW;
+}
+
+void db_disk_probe_close(db_stmt_t *s, db_join_t *join)
+{
+    if (!join->probe_scan) return;
+    db_disk_close(join->probe_scan);
+    db_add_page_stats(&s->page_stats, &join->probe_scan->page_stats);
+    db_free(s->db, join->probe_scan);
+    join->probe_scan = NULL;
+}
+
+/* A resident copy of the statement's paged table: its live rows with the
+ * columns the statement reads, for an automatic index over them. */
+db_status_t db_disk_copy_rows(db_stmt_t *s, db_table_t **out)
+{
+    db_table_t *copy;
+    db_stmt_t scan;
+    const db_value_t *row;
+    db_status_t status;
+    *out = NULL;
+    status = db_make_table(s->db, s->table->name, (const db_column_t *)ds_vec_data(&s->table->columns),
+                           ds_vec_size(&s->table->columns), &copy);
+    if (status != DB_OK) return status;
+    table_scan(&scan, s->db, s->table);
+    memcpy(scan.page_columns, s->page_columns, ds_vec_size(&s->table->columns));
+    scan.page_own = 1;
+    if (copy->primary != DB_NONE) scan.page_columns[copy->primary] = 1;
+    while ((status = db_disk_next(&scan, &row)) == DB_ROW) {
+        status = append_stored_row(s->db, copy, scan.disk_scan->row, scan.left_id);
+        scan.disk_scan->row = NULL;
+        if (status != DB_OK) break;
+    }
+    db_disk_close(&scan);
+    db_add_page_stats(&s->page_stats, &scan.page_stats);
+    if (status != DB_DONE) { db_table_destroy(s->db, copy); return status; }
+    copy->last_id = s->table->last_id;
+    *out = copy;
     return DB_OK;
 }
 
@@ -2353,7 +2486,7 @@ static void write_column_change(snapshot_stream_t *s, db_change_t *entry)
         if (c->action == 1) {
             write_byte(s, col->clock_default);
             if (!col->clock_default) write_cell(s, col, &col->default_value);
-        }
+        } else if (c->action == 5) write_column_def(s, col, col->name);
     }
 }
 
@@ -2382,7 +2515,14 @@ static void read_column_change(snapshot_stream_t *s, int tag)
         def.name = column;
         if (tag == 11) {
             action = read_byte(s);
-            if (s->status == DB_OK && (action < 1 || action > 4)) corrupt(s);
+            if (s->status == DB_OK && (action < 1 || action > 6)) corrupt(s);
+            if (s->status == DB_OK && action == 5) {
+                /* SET DATA TYPE: the column as it became. */
+                char name[64];
+                read_column_def(s, &def, name, domain);
+                def.name = column;
+                if (s->status == DB_OK && (strcmp(name, column) || def.domain)) corrupt(s);
+            }
         }
         if (s->status == DB_OK && action == 1) {
             key = table;
@@ -2462,11 +2602,18 @@ static void write_constraint_change(snapshot_stream_t *s, db_change_t *entry)
 
 /* A plain index made or dropped on a table created in the same
  * transaction: the CREATE TABLE record, written now, already says so. */
+/* A change the live store records: not one to a temporary table. */
+int db_persistent_change(const db_change_t *change)
+{
+    return !change->table || !change->table->temporary;
+}
+
 static int folded(db_t *db, size_t at)
 {
     db_change_t *entry, *other;
     size_t i;
     entry = (db_change_t *)ds_vec_at(&db->journal, at);
+    if (!db_persistent_change(entry)) return 1;
     if ((entry->kind != ST_ADD_CONSTRAINT && entry->kind != ST_DROP_CONSTRAINT) ||
         entry->constraint != DB_CONSTRAINT_INDEX) return 0;
     for (i = 0; i < at; i++) {
@@ -2547,9 +2694,10 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact)
     if (s.write_buffer == NULL) return db_alloc_error(db);
     if (compact) {
         cursor = 0;
-        if (ds_rh_map_size(&db->catalog)) write_u32(&s, ds_rh_map_size(&db->catalog));
+        if (persistent_tables(db)) write_u32(&s, persistent_tables(db));
         while (s.status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
             table = *(db_table_t **)value;
+            if (table->temporary) continue;
             write_byte(&s, 1);
             write_table(&s, table, ds_vec_size(&table->rows), 1, NULL);
         }

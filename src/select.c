@@ -42,6 +42,7 @@ void db_drop_join_hashes(db_stmt_t *s)
         join = (db_join_t *)ds_vec_at(&s->joins, i);
         drop_join_hash(s->db, join);
         db_disk_join_close(s, join);
+        db_disk_probe_close(s, join);
         db_free(s->db, join->right_matches);
         join->right_matches = NULL;
     }
@@ -170,8 +171,9 @@ static db_status_t key_cursor_next(db_stmt_t *s, const db_value_t **row)
 static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
 {
     size_t first, total, i;
+    db_table_t *input;
     if (s->compound) return db_set_next(s, row);
-    if (s->table && s->table->disk) return db_disk_next(s, row);
+    if (s->table && s->table->disk && !(s->left_copy && s->range_active)) return db_disk_next(s, row);
     if (s->key_cursor) return key_cursor_next(s, row);
     if (s->series) {
         db_series_t *g;
@@ -200,7 +202,8 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
         return DB_ROW;
     }
     first = 0;
-    total = s->table ? ds_vec_size(&s->table->rows) : 1;
+    input = s->left_copy ? s->left_copy : s->table;
+    total = input ? ds_vec_size(&input->rows) : 1;
     if (s->probe_list || s->range_active) total=s->probe_count;
     else if (s->lookup) total = s->point_row == DB_NONE ? 0 : 1;
     else if (s->lower_id || s->upper_id) {
@@ -214,9 +217,9 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
         else if (s->id_order < 0) i = first + (total - 1 - s->position);
         else i = first + s->position;
         s->position++;
-        *row = s->table ? db_slot(s->table, i)->row : NULL;
-        if (!s->table || *row) {
-            s->left_id = s->table ? db_slot(s->table, i)->id : 0;
+        *row = input ? db_slot(input, i)->row : NULL;
+        if (!input || *row) {
+            s->left_id = input ? db_slot(input, i)->id : 0;
             return DB_ROW;
         }
     }
@@ -320,6 +323,15 @@ static db_status_t next_candidate(db_stmt_t *s, db_join_t *join,
             if (key->type == DB_NULL) return DB_DONE;
             block = db_disk_key_block(join->table, key);
             if (block == DB_NONE) return DB_DONE;
+            /* The block cache answers without copying the block. */
+            if (!join->streaming && join->kind != JOIN_RIGHT && join->kind != JOIN_FULL) {
+                status = db_disk_probe(s, join, block, key, row, slot);
+                if (status == DB_ROW || status == DB_DONE) {
+                    join->position = 1;
+                    return status;
+                }
+                if (status != DB_OK) return status;
+            }
         }
         if (!join->paged_rows && !join->page_probe) {
             bytes_per_row = join->width * sizeof(db_value_t) + sizeof(db_row_slot_t);
@@ -551,6 +563,19 @@ static void pop_best(db_stmt_t *s, int largest, int emit)
         text->next = s->batch_text;
         s->batch_text = text;
     } else db_free(s->db, text);
+}
+
+/* ORDER BY the primary key, ascending, with a full top-N set whose last
+ * key precedes next_key: no later row in key order can enter the set. */
+int db_top_n_settled(db_stmt_t *s, const db_value_t *next_key)
+{
+    const db_value_t *worst;
+    db_order_t *order;
+    if (s->key_order_plan <= 0 || !s->keep || !s->candidate || ds_min_max_heap_size(&s->best) != s->keep)
+        return 0;
+    order = (db_order_t *)ds_vec_data(&s->order);
+    worst = (const db_value_t *)ds_min_max_heap_peek_max(&s->best) + order->slot;
+    return db_compare_values(worst, next_key) < 0;
 }
 
 void db_close_best(db_stmt_t *s)
@@ -958,14 +983,18 @@ static db_status_t global_group(db_stmt_t *s)
                     agg->kind == AGG_COUNT)
                  : !agg->argument && agg->kind == AGG_COUNT)) {
             db_row_slot_t *slots;
+            db_table_t *input;
             size_t i, first, total, pos;
             long sum, v;
-            int present, probed;
-            slots = (db_row_slot_t *)ds_vec_data(&s->table->rows);
+            int present, probed, paged;
+            /* An automatic index over a paged table addresses its copy. */
+            input = s->left_copy && s->range_active ? s->left_copy : s->table;
+            paged = input->disk != NULL;
+            slots = (db_row_slot_t *)ds_vec_data(&input->rows);
             first = 0;
-            total = s->table->disk ? DB_NONE : ds_vec_size(&s->table->rows);
+            total = paged ? DB_NONE : ds_vec_size(&input->rows);
             probed = s->probe_list || s->range_active;
-            if (s->table->disk) ;
+            if (paged) ;
             else if (probed) total = s->probe_count;
             else if (s->lookup) total = s->point_row == DB_NONE ? 0 : 1;
             else if (s->lower_id || s->upper_id) {
@@ -976,7 +1005,7 @@ static db_status_t global_group(db_stmt_t *s)
             present = agg->kind == AGG_COUNT;
             status = DB_OK;
             for (pos = 0; pos < total; pos++) {
-                if (s->table->disk) {
+                if (paged) {
                     status = db_disk_next(s, &row);
                     if (status != DB_ROW) {
                         if (status == DB_DONE) status = DB_OK;

@@ -1,3 +1,35 @@
+# Continuing from 0.89.0
+
+Temporary tables: `db_table_t.temporary` (1 GLOBAL, 2 LOCAL, 3 TEMP) and
+`on_commit_delete`. Persistence skips them through `persistent_tables`
+(snapshot encode, live compact), `db_persistent_change` (a commit with no
+persistent change writes no live record) and `db_live_sequence`.
+`db_clear_table` (transaction.c) empties a DELETE ROWS table after COMMIT
+(collected from the journal) and after an autocommit write
+(`write_changes`). `db->defining` is set while a view, trigger or
+assertion is parsed or validated; `bind_table` then refuses temporary
+tables. `db_prepare` saves and restores it around nested prepares.
+
+Column changes (catalog.c): `db_alter_columns` action 5 is `change_type`
+(new rows whose cell is converted, the old version kept in the change for
+undo; `db_finish_columns` frees the retired version's cells of the column
+either way) and action 6 `drop_expression` (the `db_generated_t` and its
+position kept in the change). `cascade_column` (db.c) journals the drops
+CASCADE needs before `write_changes`; `drop_dependents` handles views and
+triggers for DROP COLUMN as for DROP TABLE (`dependent` treats
+ST_DROP_COLUMN entries like ST_DROP). NOT ENFORCED checks keep the marker
+`DB_NOT_ENFORCED` in their text; `base_checks` skips them.
+
+Paged reader: `db_disk_probe` (snapshot.c) keeps a probe statement with a
+pinned block per join; `probe_membership` stores sorted probe values for
+IN lists, `block_wanted` and `block_window` use them; `left_copy` holds a
+resident copy of a paged table for automatic indexes (`auto_input`).
+
+Not yet done: schemas, binary strings, SQL-level PREPARE/EXECUTE and
+cursors, PSM, arrays, time zones, collations, privileges; DROP DOMAIN and
+DROP SEQUENCE CASCADE; SET DATA TYPE on key columns; NOT ENFORCED foreign
+keys.
+
 # Continuing from 0.88.0
 
 The complete benchmark is `bench/complete.py`: engines are classes with

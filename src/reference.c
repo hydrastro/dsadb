@@ -255,6 +255,11 @@ db_status_t db_attach_foreign_keys(db_stmt_t *s, db_table_t *t)
             parent = *found;
             if (parent->view_text || parent->sequence)
                 return db_fail(db, DB_CONSTRAINT, def->offset, "a foreign key must reference a base table");
+            /* A permanent row cannot depend on the connection's rows, nor
+             * the reverse: one side would outlive the other. */
+            if (!parent->temporary != !t->temporary)
+                return db_fail(db, DB_CONSTRAINT, def->offset,
+                               "a foreign key cannot join a temporary and a permanent table");
         }
         fk = (db_foreign_key_t *)db_calloc(db, 1, sizeof(*fk));
         if (!fk) return db_alloc_error(db);

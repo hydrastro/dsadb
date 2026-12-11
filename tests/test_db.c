@@ -2163,7 +2163,11 @@ static void test_fixed_char(void)
     scalar(db, "SELECT c=d FROM t WHERE id=1", DB_BOOLEAN, 1);
     scalar(db, "SELECT c LIKE 'a__' FROM t WHERE id=1", DB_BOOLEAN, 1);
     expect_error(db, "UPDATE t SET c='abcd' WHERE id=1", DB_CONSTRAINT);
-    expect_error(db, "UPDATE t SET v='a   ' WHERE id=1", DB_CONSTRAINT);
+    expect_error(db, "UPDATE t SET v='ab c' WHERE id=1", DB_CONSTRAINT);
+    /* Store assignment cuts excess spaces from VARCHAR as from CHAR. */
+    CHECK(execute(db, "UPDATE t SET v='a   ' WHERE id=1") == 1);
+    scalar(db, "SELECT OCTET_LENGTH(v) FROM t WHERE id=1", DB_INTEGER, 3);
+    CHECK(execute(db, "UPDATE t SET v='a' WHERE id=1") == 1);
     expect_error(db, "CREATE TABLE bad(c CHAR(0))", DB_RANGE);
     for (pass=0; pass<2; pass++) {
         db_set_sort_memory(db, (size_t)pass);

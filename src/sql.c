@@ -597,7 +597,8 @@ static char *relation_name(parser_t *p, db_info_kind_t *info)
     if (p->status != DB_OK || p->token != TK_DOT) return schema;
     advance(p);
     name = identifier(p);
-    if (p->status != DB_OK || !strcmp(schema, "public")) return name;
+    /* MODULE names a declared local temporary table (the SQL-client module). */
+    if (p->status != DB_OK || !strcmp(schema, "public") || !strcmp(schema, "module")) return name;
     if (strcmp(schema, "information_schema")) parse_fail(p, DB_NOT_FOUND, "unknown schema");
     else if (!info) parse_fail(p, DB_TYPE, "information_schema is read-only");
     else if (!strcmp(name, "tables")) *info = INFO_TABLES;
@@ -799,6 +800,7 @@ static db_table_t *domain_type(parser_t *p, db_column_t *column);
 static int match_predicate_follows(const parser_t *p);
 static int normal_form(parser_t *p);
 static void chain_clause(parser_t *p);
+static int constraint_enforcement(parser_t *p);
 static db_expr_t *match_predicate(parser_t *p, db_expr_t *row, size_t width, size_t offset);
 static int function_call(parser_t *p, db_expr_t *expr);
 static int pattern_call(parser_t *p, db_expr_t *expr);
@@ -3367,6 +3369,7 @@ static void create_trigger(parser_t *p)
     char *text;
     p->stmt->kind = ST_CREATE;
     p->stmt->no_data = 1;
+    p->stmt->db->defining = 1;
     p->stmt->table_name = relation_name(p, NULL);
     if (p->status != DB_OK) return;
     def = (db_trigger_def_t *)db_alloc(p->stmt->db, sizeof(*def));
@@ -3547,6 +3550,20 @@ static void add_column(parser_t *p, db_column_t *column)
         p->status = db_alloc_error(p->stmt->db);
 }
 
+/* ON COMMIT { DELETE | PRESERVE } ROWS of a temporary table. */
+static void on_commit(parser_t *p)
+{
+    if (!take_keyword(p, "on")) return;
+    if (!p->stmt->temporary) { parse_fail(p, DB_SYNTAX, "ON COMMIT applies to temporary tables"); return; }
+    expect_keyword(p, "commit");
+    if (take_keyword(p, "delete")) p->stmt->on_commit_delete = 1;
+    else {
+        expect_keyword(p, "preserve");
+        p->stmt->on_commit_delete = 0;
+    }
+    expect_keyword(p, "rows");
+}
+
 static void create_as(parser_t *p, int names)
 {
     db_column_t column;
@@ -3563,6 +3580,7 @@ static void create_as(parser_t *p, int names)
         }
         expect(p, TK_RPAREN);
     }
+    on_commit(p);
     expect_keyword(p, "as");
     wrapped = p->token == TK_LPAREN && !has_set_operator(p);
     if (wrapped) advance(p);
@@ -3573,6 +3591,7 @@ static void create_as(parser_t *p, int names)
         p->stmt->no_data = take_keyword(p, "no");
         expect_keyword(p, "data");
     }
+    if (p->status == DB_OK) on_commit(p);
     if (names && ds_vec_size(&p->stmt->columns) != p->stmt->insert_width)
         parse_fail(p, DB_TYPE, "CREATE TABLE AS column count differs from query");
     if (!names) for (i = 0; i < p->stmt->insert_width && p->status == DB_OK; i++) {
@@ -3602,9 +3621,33 @@ static void check_constraint(parser_t *p, char *name, const char *column)
     if (ds_vec_size(&p->stmt->check_defs) == DB_MAX_CHECKS) {
         parse_fail(p, DB_LIMIT, "too many CHECK constraints"); return;
     }
-    def.text = db_arena_copy(p->stmt, p->sql + begin, end - begin);
+    if (constraint_enforcement(p)) def.text = db_arena_copy(p->stmt, p->sql + begin, end - begin);
+    else if (p->status == DB_OK) {
+        /* NOT ENFORCED: the condition, after a comment that says so. */
+        def.text = (char *)db_arena_alloc(p->stmt, DB_NOT_ENFORCED_SIZE + end - begin + 1);
+        if (def.text) {
+            memcpy(def.text, DB_NOT_ENFORCED, DB_NOT_ENFORCED_SIZE);
+            memcpy(def.text + DB_NOT_ENFORCED_SIZE, p->sql + begin, end - begin);
+            def.text[DB_NOT_ENFORCED_SIZE + end - begin] = '\0';
+        }
+    } else return;
     if (!def.text || ds_vec_push(&p->stmt->check_defs, &def) != DS_OK)
         p->status = db_alloc_error(p->stmt->db);
+}
+
+/* [NOT] ENFORCED after a constraint (F492): 1 when enforced. NOT is taken
+ * only before ENFORCED, so a column's NOT NULL can follow. */
+static int constraint_enforcement(parser_t *p)
+{
+    parser_t look;
+    if (take_keyword(p, "enforced")) return 1;
+    if (!keyword(p, "not")) return 1;
+    look = *p;
+    advance(&look);
+    if (!keyword(&look, "enforced")) return 1;
+    advance(&look);
+    *p = look;
+    return 0;
 }
 
 /* CREATE VIEW name [(columns)] AS query: compiled now to fix the column
@@ -3713,6 +3756,7 @@ static void create_view(parser_t *p, int recursive)
     size_t begin, end, i;
     p->stmt->kind = ST_CREATE;
     p->stmt->no_data = 1;
+    p->stmt->db->defining = 1;
     check = NULL;
     if (!p->stmt->or_replace && keyword(p, "if")) {
         advance(p);
@@ -4043,6 +4087,7 @@ static void create_assertion(parser_t *p)
     int deferrable, initially, type;
     p->stmt->kind = ST_CREATE;
     p->stmt->no_data = 1;
+    p->stmt->db->defining = 1;
     p->stmt->table_name = relation_name(p, NULL);
     expect_keyword(p, "check");
     expect(p, TK_LPAREN);
@@ -4183,6 +4228,45 @@ static void alter_domain(parser_t *p)
     domain_finish(p, def);
 }
 
+/* CHARACTER SET name after a character type: strings are UTF-8, so only
+ * the Unicode character sets are accepted. */
+static void character_set(parser_t *p)
+{
+    char *name;
+    if (!keyword(p, "character") && !keyword(p, "charset")) return;
+    if (take_keyword(p, "character")) expect_keyword(p, "set");
+    else advance(p);
+    name = identifier(p);
+    if (p->status != DB_OK) return;
+    if (strcmp(name, "utf8") && strcmp(name, "utf-8") && strcmp(name, "utf8mb4") && strcmp(name, "sql_text") &&
+        strcmp(name, "sql_character") && strcmp(name, "unicode") && strcmp(name, "iso10646"))
+        parse_fail(p, DB_TYPE, "unsupported character set: strings are UTF-8");
+}
+
+/* A large object length, ( n [K | M | G | T | P] [CHARACTERS | OCTETS] ): read by
+ * hand, since 10M is one word here and a numeric literal elsewhere. The
+ * objects are unbounded strings, so the length is checked, not kept. */
+static void lob_length(parser_t *p)
+{
+    size_t at, digits;
+    if (p->token != TK_LPAREN) return;
+    at = p->position;
+    while (at < p->size && space((unsigned char)p->sql[at])) at++;
+    for (digits = 0; at < p->size && digit(p->sql[at]); at++) digits += p->sql[at] != '0' || digits;
+    if (!digits) {
+        parse_fail(p, DB_RANGE, "a large object length is a positive integer");
+        return;
+    }
+    p->position = at;
+    while (at < p->size && space((unsigned char)p->sql[at])) at++;
+    if (at < p->size && strchr("kKmMgGtTpP", p->sql[at]) &&
+        (at + 1 >= p->size || (!name_start((unsigned char)p->sql[at + 1]) && !digit(p->sql[at + 1]))))
+        p->position = at + 1;
+    advance(p);
+    if (take_keyword(p, "characters") || take_keyword(p, "octets")) {}
+    expect(p, TK_RPAREN);
+}
+
 static void column_type(parser_t *p, db_column_t *column)
 {
     if (scalar_target_type(p, column)) {
@@ -4191,10 +4275,44 @@ static void column_type(parser_t *p, db_column_t *column)
             column->precision = DB_QUALIFIER(DB_FIELD_DAY, DB_FIELD_SECOND);
     }
     else if (take_keyword(p, "text")) column->type = DB_TEXT;
-    else if (keyword(p, "varchar") || keyword(p, "character") || keyword(p, "char")) {
-        if (!take_keyword(p, "varchar")) {
+    else if (keyword(p, "clob") || keyword(p, "nclob")) {
+        /* CLOB, NCLOB: character large objects are unbounded strings. */
+        advance(p);
+        column->type = DB_TEXT;
+        column->char_limit = -1;
+        lob_length(p);
+        character_set(p);
+    }
+    else if (keyword(p, "varchar") || keyword(p, "nvarchar") || keyword(p, "character") || keyword(p, "char") ||
+             keyword(p, "nchar") || keyword(p, "national")) {
+        /* NATIONAL CHARACTER, NCHAR and NVARCHAR are the same UTF-8 strings. */
+        if (take_keyword(p, "national")) {
+            if (!take_keyword(p, "character")) expect_keyword(p, "char");
+            column->fixed_char = 1;
+        } else if (!take_keyword(p, "varchar") && !take_keyword(p, "nvarchar")) {
             advance(p);
+            if (take_keyword(p, "large")) {
+                expect_keyword(p, "object");
+                column->type = DB_TEXT;
+                column->char_limit = -1;
+                lob_length(p);
+                character_set(p);
+                return;
+            }
             column->fixed_char = !take_keyword(p, "varying");
+        } else column->fixed_char = 0;
+        if (column->fixed_char && (keyword(p, "varying") || keyword(p, "large"))) {
+            if (take_keyword(p, "large")) {
+                expect_keyword(p, "object");
+                column->type = DB_TEXT;
+                column->char_limit = -1;
+                column->fixed_char = 0;
+                lob_length(p);
+                character_set(p);
+                return;
+            }
+            advance(p);
+            column->fixed_char = 0;
         }
         column->type = DB_TEXT;
         column->char_limit = column->fixed_char ? 1 : -1;
@@ -4206,8 +4324,14 @@ static void column_type(parser_t *p, db_column_t *column)
             }
             column->char_limit = (long)p->number;
             advance(p);
+            if (take_keyword(p, "characters")) {}
+            else if (keyword(p, "octets")) {
+                parse_fail(p, DB_TYPE, "character widths count characters");
+                return;
+            }
             expect(p, TK_RPAREN);
         }
+        character_set(p);
     }
     else if (take_keyword(p, "boolean")) column->type = DB_BOOLEAN;
     else if (!domain_type(p, column) && p->status == DB_OK) parse_fail(p, DB_SYNTAX, "unknown column type");
@@ -4471,6 +4595,10 @@ static void alter_columns(parser_t *p)
             p->stmt->if_column = 1;
         }
         p->stmt->old_column = identifier(p);
+        /* RESTRICT, the default, refuses a column something else uses;
+         * CASCADE drops those constraints, indexes, views and triggers. */
+        if (take_keyword(p, "cascade")) p->stmt->drop_behavior = DROP_CASCADE;
+        else if (take_keyword(p, "restrict")) p->stmt->drop_behavior = DROP_RESTRICT;
         return;
     }
     expect_keyword(p, "alter");
@@ -4499,11 +4627,20 @@ static void alter_columns(parser_t *p)
         }
         return;
     }
-    if (take_keyword(p, "set")) {
+    if (take_keyword(p, "type")) {
+        /* TYPE t: SET DATA TYPE t, as PostgreSQL spells it. */
+        column_type(p, &column);
+        p->stmt->alter_action = 5;
+    } else if (take_keyword(p, "set")) {
         if (take_keyword(p, "default")) {
             p->stmt->alter_action = 1;
             if (clock_keyword(p) != DB_NULL) column.type = clock_keyword(p);
             column_default(p, &column);
+        } else if (take_keyword(p, "data")) {
+            /* SET DATA TYPE t (11.17): stored values converted. */
+            expect_keyword(p, "type");
+            column_type(p, &column);
+            p->stmt->alter_action = 5;
         } else {
             expect_keyword(p, "not");
             expect_keyword(p, "null");
@@ -4512,11 +4649,22 @@ static void alter_columns(parser_t *p)
     } else {
         expect_keyword(p, "drop");
         if (take_keyword(p, "default")) p->stmt->alter_action = 2;
-        else {
+        else if (take_keyword(p, "expression")) {
+            /* DROP EXPRESSION (11.22): a generated column becomes ordinary. */
+            p->stmt->alter_action = 6;
+            if (take_keyword(p, "if")) {
+                expect_keyword(p, "exists");
+                p->stmt->if_exists = 1;
+            }
+        } else {
             expect_keyword(p, "not");
             expect_keyword(p, "null");
             p->stmt->alter_action = 4;
         }
+    }
+    if (p->status == DB_OK && p->stmt->alter_action == 5 && column.domain) {
+        parse_fail(p, DB_TYPE, "SET DATA TYPE takes a data type, not a domain");
+        return;
     }
     add_column(p, &column);
 }
@@ -4602,6 +4750,9 @@ static void foreign_key(parser_t *p, char *name, char *column)
             if (!def.initially_deferred) expect_keyword(p, "immediate");
             if (def.initially_deferred) def.deferrable = 1;
         } else break;
+    }
+    if (p->status == DB_OK && !constraint_enforcement(p) && p->status == DB_OK) {
+        parse_fail(p, DB_SYNTAX, "only a CHECK constraint can be NOT ENFORCED"); return;
     }
     if (p->status != DB_OK) return;
     if (def.initially_deferred && !def.deferrable) {
@@ -5057,6 +5208,9 @@ static void create_table(parser_t *p)
         expect_keyword(p, "versioning");
         p->stmt->system_versioning = 1;
     }
+    if (p->status == DB_OK) on_commit(p);
+    if (p->status == DB_OK && p->stmt->temporary && p->stmt->system_versioning)
+        parse_fail(p, DB_TYPE, "a temporary table cannot be system-versioned");
     if (p->status == DB_OK) system_versioning(p);
 }
 
@@ -8165,6 +8319,12 @@ static void transaction_statement(parser_t *p)
             if (!s->constraints_deferred) expect_keyword(p, "immediate");
             return;
         }
+        if (take_keyword(p, "session")) {
+            /* SET SESSION CHARACTERISTICS AS TRANSACTION modes (19.1). */
+            expect_keyword(p, "characteristics");
+            expect_keyword(p, "as");
+            s->session_modes = 1;
+        }
         expect_keyword(p, "transaction");
         s->kind = ST_SET_TRANSACTION;
         transaction_modes(p);
@@ -8187,6 +8347,21 @@ static void transaction_statement(parser_t *p)
     } else if (take_keyword(p, "checkpoint")) s->kind = ST_CHECKPOINT;
     else if (take_keyword(p, "vacuum")) s->kind = ST_VACUUM;
     else parse_fail(p, DB_SYNTAX, "unknown SQL statement");
+}
+
+/* DECLARE LOCAL TEMPORARY TABLE [MODULE.]name (...) [ON COMMIT ... ROWS]
+ * (14.16): a local temporary table, emptied at COMMIT unless told otherwise. */
+static int declare_temporary(parser_t *p)
+{
+    parser_t q;
+    q = *p;
+    advance(&q);
+    if (!take_keyword(&q, "local") || !take_keyword(&q, "temporary") || !keyword(&q, "table")) return 0;
+    *p = q;
+    p->stmt->temporary = 2;
+    p->stmt->on_commit_delete = 1;
+    create_table(p);
+    return 1;
 }
 
 /* AND [NO] CHAIN (T261): a new transaction with the same access mode. */
@@ -8513,8 +8688,18 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
         else if (take_keyword(&p, "trigger")) create_trigger(&p);
         else if (take_keyword(&p, "sequence")) create_sequence(&p);
         else if (keyword(&p, "index") || keyword(&p, "unique")) create_index(&p);
-        else create_table(&p);
+        else {
+            /* GLOBAL | LOCAL TEMPORARY (11.3), and TEMP or TEMPORARY. */
+            if (take_keyword(&p, "global")) { expect_keyword(&p, "temporary"); stmt->temporary = 1; }
+            else if (take_keyword(&p, "local")) { expect_keyword(&p, "temporary"); stmt->temporary = 2; }
+            else if (take_keyword(&p, "temporary") || take_keyword(&p, "temp")) stmt->temporary = 3;
+            /* The standard empties a temporary table at COMMIT unless told
+             * otherwise; TEMP tables keep their rows, as elsewhere. */
+            stmt->on_commit_delete = stmt->temporary == 1 || stmt->temporary == 2;
+            if (p.status == DB_OK) create_table(&p);
+        }
     }
+    else if (!stmt->explain_only && keyword(&p, "declare") && declare_temporary(&p)) {}
     else if (!stmt->explain_only && take_keyword(&p, "insert")) {
         insert_rows(&p);
         conflict_clause(&p);

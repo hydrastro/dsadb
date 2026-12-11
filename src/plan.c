@@ -744,6 +744,8 @@ static db_status_t bind_table(db_stmt_t *s, char *name, db_info_kind_t info, db_
             return db_fail(s->db, DB_CONSTRAINT, 0, "views cannot be modified");
         if ((*found)->sequence)
             return db_fail(s->db, DB_TYPE, 0, "a sequence is not a table; use NEXT VALUE FOR");
+        if ((*found)->temporary && s->db->defining)
+            return db_fail(s->db, DB_TYPE, 0, "a view, trigger or assertion cannot read a temporary table");
         *out = *found;
     }
     (*out)->plan_refs++;
@@ -1896,6 +1898,7 @@ static db_status_t describe_plan(db_stmt_t *s)
         else
             access = s->probe_row_id ? "ADAPTIVE ROW ID SUBQUERY" : "ADAPTIVE PRIMARY KEY SUBQUERY";
     }
+    if (s->auto_value) access = "SEARCH USING AUTOMATIC INDEX";
     if (s->unique_probe || s->index_probe) {
         const char *name;
         char *text;
@@ -2265,8 +2268,8 @@ static db_status_t plan_auto_index(db_stmt_t *s, db_expr_t *expr)
     db_status_t status;
     if (!expr || !s->correlated_scope || s->auto_value || s->lookup || s->probe_list ||
         s->probe_query || s->key_range || s->lower_id || s->upper_id || !s->table ||
-        s->index_probe || s->unique_probe ||
-        s->table->disk || s->series || s->info || s->left_derived || s->kind != ST_SELECT) return DB_OK;
+        s->index_probe || s->unique_probe || (s->table->disk && (s->count_blocks || s->id_order)) ||
+        s->series || s->info || s->left_derived || s->kind != ST_SELECT) return DB_OK;
     if (expr->op == OP_AND) {
         status = plan_auto_index(s, expr->left);
         return status == DB_OK ? plan_auto_index(s, expr->right) : status;
@@ -2307,7 +2310,7 @@ static void plan_key_order(db_stmt_t *s)
 {
     db_order_t *key;
     db_instruction_t *ins;
-    if (s->kind != ST_SELECT || !s->table || s->table->disk || s->table->primary == DB_NONE ||
+    if (s->kind != ST_SELECT || !s->table || s->table->primary == DB_NONE ||
         s->info || s->series || s->compound || s->values_query || s->left_derived ||
         ds_vec_size(&s->joins) || s->grouped || s->distinct || s->sorted_distinct || s->windowed ||
         s->id_order || s->lookup || s->lookup_row_id || s->probe_list || s->probe_query ||
@@ -2316,6 +2319,8 @@ static void plan_key_order(db_stmt_t *s)
     key = (db_order_t *)ds_vec_at(&s->order, 0);
     ins = single_instruction(order_program(s, key));
     if (!ins || ins->op != OP_COLUMN || ins->index != s->table->primary) return;
+    /* A paged table is read forward, block by block in key order. */
+    if (s->table->disk && (key->descending || !db_disk_keys_ordered(s->table))) return;
     s->key_order_plan = key->descending ? -1 : 1;
 }
 
@@ -3085,6 +3090,8 @@ static db_status_t base_checks(db_stmt_t *s, db_expr_t **exprs)
     n = ds_vec_size(&s->table->checks);
     for (i = 0; i < n; i++) {
         entry.name = ((db_check_t *)ds_vec_at(&s->table->checks, i))->name;
+        /* NOT ENFORCED: parsed above, never checked. */
+        if (!db_check_enforced(((db_check_t *)ds_vec_at(&s->table->checks, i))->text)) continue;
         status = check_program(s, exprs[i], &entry.program);
         if (status != DB_OK) return status;
         if (ds_vec_push(&s->checks, &entry) != DS_OK) return db_alloc_error(s->db);
