@@ -192,6 +192,15 @@ INITIALLY DEFERRED`, then ` CHECK (`, the condition and a closing
 parenthesis. Its one column, `holds`, is BOOLEAN. Readers reject other
 forms; readers before 0.77.0 load it as a view that fails when used.
 
+### Roles and privileges (0.97.0)
+
+No new records. Roles, role authorizations and privilege grants are the
+ordinary tables `.roles` (name, creator), `.members` (role, grantee,
+grantor, admin) and `.grants` (grantee, grantor, kind `T`/`S`/`D`/`F`,
+object key, column or NULL, privilege name, grantable), written and read
+like any table; a name starting with `.` marks a table SQL cannot name.
+A database without them has no roles and no grants.
+
 ### Arrays and multisets (0.96.0)
 
 Column type 64 + t is an array of type t and 96 + t a multiset of type t.

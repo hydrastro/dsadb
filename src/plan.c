@@ -324,7 +324,96 @@ static db_status_t bind_sequence(db_stmt_t *s, db_expr_t *expr)
     if (ds_vec_push(&s->sequences, found) != DS_OK) return db_alloc_error(s->db);
     (*found)->plan_refs++;
     expr->value.u.relation = *found;
+    db_require(s, (*found)->name, NULL, PRIV_USAGE);
     return DB_OK;
+}
+
+/* The catalog key of a FROM item a column was read from: a base table
+ * or a view; NULL for anything else (derived tables, information_schema,
+ * transition tables, series). */
+static const char *source_key(db_stmt_t *s, db_table_t *table, db_derived_t *derived)
+{
+    db_table_t **found;
+    const char *key;
+    if (derived) return derived->view_key;
+    if (!table || !table->name) return NULL;
+    key = table->name;
+    found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+    return found && *found == table ? key : NULL;
+}
+
+/* A column a statement reads needs SELECT on it (12.1); through a view
+ * that a change names, on the view, whose owner needs it of the base. */
+static void require_column(db_stmt_t *s, const db_expr_t *expr)
+{
+    db_join_t *join;
+    db_table_t *table;
+    db_derived_t *derived;
+    const char *key, *name;
+    size_t i, slot, start;
+    /* A row the statement binds for itself (CHECK, generation, WITH CHECK
+     * OPTION) reads nothing for the user; RETURNING does. */
+    if ((s->binding_row && !s->binding_returning) || s->db->internal_auth || s->info || s->series) return;
+    slot = expr->index;
+    table = s->table;
+    derived = s->left_derived;
+    start = 0;
+    if (slot >= s->left_width) {
+        table = NULL;
+        for (i = 0; i < ds_vec_size(&s->joins); i++) {
+            join = (db_join_t *)ds_vec_at(&s->joins, i);
+            if (slot >= join->start && slot < join->start + join->width) {
+                table = join->info ? NULL : join->table;
+                derived = join->derived;
+                start = join->start;
+                break;
+            }
+        }
+    }
+    if (!table || slot - start >= ds_vec_size(&table->columns)) return;
+    key = source_key(s, table, derived);
+    if (!key) return;
+    name = ((db_column_t *)ds_vec_at(&table->columns, slot - start))->name;
+    if (start == 0 && s->view_name && s->kind != ST_SELECT) {
+        db_require(s, s->view_name, NULL, PRIV_SELECT);
+        db_require_as(s, key, name, PRIV_SELECT, s->view_name);
+        return;
+    }
+    db_require(s, key, name, PRIV_SELECT);
+}
+
+/* What changing the target needs: INSERT or UPDATE on each column it
+ * writes, DELETE on it. A change through a view needs it on the view, and
+ * the view's owner needs it on the base table. */
+static void require_change(db_stmt_t *s, int privilege)
+{
+    db_target_t *target;
+    db_upsert_set_t *a;
+    db_column_t *columns;
+    const char *key;
+    size_t i, width;
+    key = s->table_name;
+    if (!key || !s->table || !source_key(s, s->table, NULL)) return;
+    if (s->view_name) {
+        db_require(s, s->view_name, NULL, privilege);
+        db_require_as(s, key, NULL, privilege, s->view_name);
+        for (a = s->upsert; a; a = a->next) db_require(s, s->view_name, NULL, PRIV_UPDATE);
+        return;
+    }
+    if (privilege == PRIV_DELETE) {
+        db_require(s, key, NULL, PRIV_DELETE);
+        return;
+    }
+    width = ds_vec_size(&s->table->columns);
+    columns = (db_column_t *)ds_vec_data(&s->table->columns);
+    if (s->default_values) db_require(s, key, NULL, privilege);
+    else if (!ds_vec_size(&s->targets))
+        for (i = 0; i < width; i++) db_require(s, key, columns[i].name, privilege);
+    for (i = 0; !s->default_values && i < ds_vec_size(&s->targets); i++) {
+        target = (db_target_t *)ds_vec_at(&s->targets, i);
+        if (target->column < width) db_require(s, key, columns[target->column].name, privilege);
+    }
+    for (a = s->upsert; a; a = a->next) db_require(s, key, a->target, PRIV_UPDATE);
 }
 
 static db_status_t outer_reference(db_stmt_t *s, db_expr_t *expr)
@@ -576,7 +665,10 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
             if (status == DB_NOT_FOUND && expr->op == OP_COLUMN && s->correlated_scope)
                 status = outer_reference(s, expr);
             if (status != DB_OK) return status;
-            if (expr->op == OP_COLUMN) mark_page_column(s, expr->index);
+            if (expr->op == OP_COLUMN) {
+                mark_page_column(s, expr->index);
+                require_column(s, expr);
+            }
         }
     }
     ins.result_type = DB_UNKNOWN;
@@ -1709,6 +1801,11 @@ static db_status_t bind_joins(db_stmt_t *s)
         }
         join->start = s->input_width;
         s->input_width += join->width;
+        if (!join->info) {
+            const char *key;
+            key = source_key(s, join->derived ? NULL : join->table, join->derived);
+            if (key) db_require(s, key, NULL, PRIV_SELECT);
+        }
         if (join->lateral_refs) {
             status = bind_lateral(s, join);
             if (status != DB_OK) return status;
@@ -3220,6 +3317,7 @@ static db_status_t compile_merge(db_stmt_t *s)
             if (type != DB_BOOLEAN && type != DB_NULL && type != DB_UNKNOWN)
                 return db_fail(s->db, DB_TYPE, c->offset, "MERGE condition requires BOOLEAN");
         }
+        if (c->action == MERGE_DELETE) db_require(s, s->table_name, NULL, PRIV_DELETE);
         if (c->action != MERGE_UPDATE && c->action != MERGE_INSERT) continue;
         if (c->action == MERGE_INSERT && (c->named ? c->named : width) != c->count)
             return db_fail(s->db, DB_TYPE, c->offset, "VALUES width does not match target columns");
@@ -3238,6 +3336,7 @@ static db_status_t compile_merge(db_stmt_t *s)
             seen[k] = 1;
             c->targets[j] = k;
             col = (db_column_t *)ds_vec_at(&s->table->columns, k);
+            db_require(s, s->table_name, col->name, c->action == MERGE_INSERT ? PRIV_INSERT : PRIV_UPDATE);
             if (c->defaults[j]) {
                 if (col->clock_default) s->uses_clock = 1;
                 continue;
@@ -3292,6 +3391,7 @@ db_status_t db_compile(db_stmt_t *s)
         if (s->kind == ST_SET_ZONE) s->plan = "SET TIME ZONE";
         if (s->kind == ST_SET_AUTHORIZATION) s->plan = "SET AUTHORIZATION";
         if (s->kind == ST_SET_SCHEMA) s->plan = "SET SCHEMA";
+        if (s->kind == ST_AUTHORIZATION) s->plan = "AUTHORIZATION";
         if (s->kind >= ST_DECLARE_CURSOR && s->kind <= ST_MOVE_CURSOR) s->plan = "CURSOR";
         return DB_OK;
     }
@@ -3361,6 +3461,14 @@ db_status_t db_compile(db_stmt_t *s)
         status = bind_targets(s);
         if (status == DB_OK) status = check_identity_writes(s);
         if (status != DB_OK) return status;
+        require_change(s, s->kind == ST_INSERT ? PRIV_INSERT : PRIV_UPDATE);
+    }
+    if (s->kind == ST_DELETE) require_change(s, PRIV_DELETE);
+    /* Reading a FROM item needs SELECT on some column of it. */
+    if (s->kind == ST_SELECT && s->table) {
+        const char *key;
+        key = source_key(s, s->left_derived ? NULL : s->table, s->left_derived);
+        if (key && !s->info && !s->series) db_require(s, key, NULL, PRIV_SELECT);
     }
     /* FOR PORTION OF inserts what is left of the rows: DELETE checks them too. */
     if (s->kind == ST_INSERT || s->kind == ST_UPDATE || s->portion_name) {
@@ -3450,9 +3558,9 @@ db_status_t db_compile(db_stmt_t *s)
      * window phase. */
     for (i = 0; s->returning && i < ds_vec_size(&s->projections); i++) {
         p = (db_projection_t *)ds_vec_at(&s->projections, i);
-        s->binding_row = 1;
+        s->binding_row = s->binding_returning = 1;
         status = program_new(s, p->expr, &p->program, 0, 0);
-        s->binding_row = 0;
+        s->binding_row = s->binding_returning = 0;
         if (status != DB_OK) return status;
     }
     status = bind_predicate(s, s->where, &s->predicate, 0, 0);

@@ -1,4 +1,4 @@
-# DSA DB 0.96.0
+# DSA DB 0.97.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -43,6 +43,82 @@ every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Roles and privileges
+
+```sql
+CREATE SCHEMA shop AUTHORIZATION ann;      -- ann owns shop and what is in it
+CREATE ROLE clerk;                          -- the creator holds it WITH ADMIN OPTION
+GRANT SELECT, INSERT (id, qty) ON stock TO clerk;
+GRANT clerk TO bob;
+GRANT USAGE ON SEQUENCE ticket TO PUBLIC;
+GRANT EXECUTE ON FUNCTION price TO bob WITH GRANT OPTION;
+SET SESSION AUTHORIZATION 'bob';
+SELECT * FROM stock;                        -- 42501: clerk is not enabled yet
+SET ROLE clerk;
+SELECT id, qty FROM stock;                  -- bob, PUBLIC and clerk's privileges
+REVOKE SELECT ON stock FROM clerk CASCADE;  -- RESTRICT (the default) refuses to strand grants
+```
+
+Privileges follow SQL:2023 4.41, 12 and 19.2-19.3. A session acts as
+its user, PUBLIC, and its current role with every role that role
+contains; roles granted to the user are enabled by `SET ROLE`, which
+takes a role granted to the user or to PUBLIC, directly or through
+another role (0P000 otherwise), and `SET ROLE NONE` or `SET SESSION
+AUTHORIZATION` drop it. The database owner `dsadb`, the user a session
+starts as, holds every privilege. A schema's owner (its AUTHORIZATION)
+owns the schema's objects and alone creates, changes or drops objects
+in it, as user or through an enabled role; `public` is `dsadb`'s, and
+only `dsadb` creates a schema for someone else. Temporary tables are
+their session's.
+
+`CREATE ROLE r [WITH ADMIN CURRENT_USER | CURRENT_ROLE]`, `DROP ROLE r`
+(with ADMIN OPTION on r; 2BP01 while r owns a schema), `GRANT r, ... TO
+grantee, ... [WITH ADMIN OPTION] [GRANTED BY CURRENT_USER |
+CURRENT_ROLE]` and `REVOKE [ADMIN OPTION FOR] r FROM ...`. `GRANT
+privileges ON [TABLE] t | SEQUENCE s | DOMAIN d | FUNCTION f | ROUTINE f
+TO grantee, ... [WITH GRANT OPTION] [GRANTED BY ...]`, with SELECT,
+INSERT, UPDATE, DELETE, REFERENCES and TRIGGER on tables and views
+(SELECT, INSERT, UPDATE and REFERENCES also for listed columns), USAGE
+on sequences and domains, EXECUTE on functions, and ALL PRIVILEGES for
+every one the grantor may grant; `REVOKE [GRANT OPTION FOR] ... FROM
+... [RESTRICT | CASCADE]`. A grant needs the privilege WITH GRANT
+OPTION, held by the session, or by the current role with `GRANTED BY
+CURRENT_ROLE`. A grant stays only while a chain of grant options leads
+back to the object's owner: REVOKE RESTRICT fails with 2BP01 if it
+would leave grants without one, CASCADE revokes them, and DROP ROLE
+always does. Dropping an object revokes its privileges and renaming it
+or its columns carries them along, in the same transaction.
+
+Each statement is checked when it runs: SELECT on every column it reads
+(RETURNING and WHERE included), INSERT or UPDATE on the columns it
+writes, DELETE (also for TRUNCATE), what MERGE's actions do, REFERENCES
+on a foreign key's parent columns, TRIGGER on a trigger's table, USAGE
+on the sequences and domains it uses and EXECUTE on the functions it
+calls. A view's query, a function's body, a trigger, an assertion and
+a domain's constraint run with the rights of their schema's owner, so a
+view grants what it shows and no more; a change through a view
+needs the privilege on the view, and the view's owner needs it on the
+table. Missing privileges fail with `DB_DENIED`, SQLSTATE 42501;
+GRANTED BY CURRENT_ROLE without a role with 0L000, an inapplicable
+privilege or a role cycle with 0LP01, and a role named PUBLIC, dsadb,
+NONE or _SYSTEM with 42939. Roles and grants are transactional and
+persist in snapshots, live logs and paged reads.
+
+`information_schema` has `table_privileges`, `column_privileges`,
+`usage_privileges`, `routine_privileges`, `role_table_grants`,
+`applicable_roles`, `enabled_roles` and
+`administrable_role_authorizations`, each with the grants made to or by
+the session's identifiers (all of them for `dsadb`); its other views
+list only objects the session owns or holds a privilege on.
+`with_hierarchy` is YES for SELECT, which covers what WITH HIERARCHY
+OPTION would. An embedded database has no login: `SET SESSION
+AUTHORIZATION` takes any user name, so privileges guard a cooperating
+application's users from each other's mistakes, not from code in the
+same process. Not done: dropping the views and routines a revoked
+privilege leaves without rights (they fail when used instead),
+privileges on character sets, collations and transliterations, and
+UNDER.
 
 ### Arrays and multisets
 
@@ -144,8 +220,8 @@ transaction, as the standard says (17.2): the next `BEGIN`, or the next
 autocommit statement, which is a transaction of its own; inside a
 transaction it changes that transaction, as before. `SET SESSION
 AUTHORIZATION 'name'` and `SET ROLE name | NONE` set what `CURRENT_USER`,
-`SESSION_USER` and `CURRENT_ROLE` report (there are no privileges to
-check yet). `DECLARE c CURSOR FOR stmt` declares a dynamic cursor over a
+`SESSION_USER` and `CURRENT_ROLE` report, and so whose privileges a
+statement has (see Roles and privileges). `DECLARE c CURSOR FOR stmt` declares a dynamic cursor over a
 statement named by `PREPARE`. A `READ ONLY` transaction may still change
 temporary tables, as the standard allows, so cursors open in one.
 

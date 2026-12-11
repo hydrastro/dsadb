@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.96.0"
+#define DB_VERSION "0.97.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -20,7 +20,8 @@ typedef enum db_status {
     DB_ERROR = -1, DB_NOMEM = -2, DB_LIMIT = -3, DB_SYNTAX = -4,
     DB_TYPE = -5, DB_RANGE = -6, DB_NOT_FOUND = -7, DB_CONSTRAINT = -8,
     DB_BUSY = -9, DB_STATE = -10, DB_CANCELLED = -11,
-    DB_IO = -12, DB_CORRUPT = -13, DB_FORMAT = -14, DB_IO_UNCERTAIN = -15
+    DB_IO = -12, DB_CORRUPT = -13, DB_FORMAT = -14, DB_IO_UNCERTAIN = -15,
+    DB_DENIED = -16                /* A privilege is missing (SQLSTATE class 42, 0P, 0L). */
 } db_status_t;
 
 typedef enum db_type {

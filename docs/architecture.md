@@ -110,6 +110,26 @@ LATERAL, correlation, typing and planning from the derived-table code;
 supporting it needed derived tables to read enclosing queries, which the
 standard allowed all along.
 
+## Roles and privileges
+
+Grants are data, not catalog structure: three hidden tables hold roles,
+role authorizations and privilege grants, so the journal makes them
+transactional and snapshots, the live log and the paged reader carry
+them without a format change. Reading them for every check would be
+slow, so a cache keyed by a serial number holds them, and the serial
+moves whenever the tables, the session's identity or an undo could
+change an answer. Checks happen at execution, not at prepare, because
+the same prepared statement may run as different users; each statement
+carries the list of privileges its compilation recorded, and a passing
+check is remembered until the serial moves, so a hot prepared statement
+pays one comparison. Ownership is the schema's: one owner per schema
+keeps the rule simple and matches the standard, where privileges are
+granted by an owner and lost when the chain of grant options back to it
+breaks, which `supported` computes as a fixpoint rather than tracking
+dependencies grant by grant. Stored definitions run with their owner's
+rights because they are reread with their schema as scope, which is
+where the requirement's definer comes from.
+
 ## Schemas
 
 A schema object's catalog key is `schema.name`, a public one's its bare

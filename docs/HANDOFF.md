@@ -1,3 +1,33 @@
+# Continuing from 0.96.0
+
+Authorization is authorization.c. State is three hidden tables
+(`.roles`, `.members`, `.grants`, made by `ensure_tables`); a key that
+starts with `.` is refused by `qualified_name` unless
+`db->internal_auth`, which `internal()` sets while it runs its own SQL.
+`load` reads them into `db->auth` (roles, members, grants vectors) when
+`db->auth_serial` moved; `db_auth_changed` moves it on every change to
+the tables, on SET ROLE / SET SESSION AUTHORIZATION, and in
+`db_undo_to`. The cache owns the strings that `ids_t` sets point to, so
+after any `load` that may reload, recompute the sets (`grant_ids`).
+Identifier sets: `session_ids` (user, PUBLIC, current role and what it
+contains) for statements, `applicable_ids(c, id)` (id, PUBLIC and roles
+granted to either, transitively) for definers, grantors and SET ROLE.
+`holds` is the one question; the owner `dsadb` and the object's
+owner (`owner_of`: the schema's AUTHORIZATION, `dsadb` for public) hold
+everything. Statements record requirements while compiling: sql.c for
+USAGE on domains, EXECUTE, REFERENCES, TRIGGER and TRUNCATE's DELETE;
+plan.c for SELECT on columns (`require_column`, called where OP_COLUMN
+is bound; RETURNING binds with `binding_returning`), INSERT/UPDATE/
+DELETE (`require_change`, views also as `db_require_as` on the base),
+sequences and joins. A requirement recorded while `db->scope_set` is the
+scope schema owner's. db.c's `authorize` checks schema ownership for DDL
+and then `db_check_privileges`, cached in `stmt->auth_checked`.
+`grants_need`/`grants_follow` keep grants with their objects inside the
+statement's transaction. Revocation: `supported` computes the grants
+and memberships reachable from owners (a fixpoint), `abandoned` refuses
+or deletes the rest. Not done: abandoning views/routines, schema
+privileges beyond ownership, a C API that pins the session user.
+
 # Continuing from 0.95.0
 
 Collections: types are `DB_ARRAY + element` and `DB_MULTISET + element`

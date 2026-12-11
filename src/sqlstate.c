@@ -141,6 +141,13 @@ static const sqlstate_rule_t rules[] = {
     { DB_CONSTRAINT, "is used by", "2BP01" },
     { DB_CONSTRAINT, "a foreign key references this", "2BP01" },
     { DB_CONSTRAINT, "is not empty", "2BP01" },
+    { DB_CONSTRAINT, "dependent privileges exist", "2BP01" },
+    { DB_CONSTRAINT, "dependent role authorizations exist", "2BP01" },
+    { DB_CONSTRAINT, "invalid grant operation", "0LP01" },
+    { DB_CONSTRAINT, "the role owns a schema", "2BP01" },
+    { DB_CONSTRAINT, "a role cannot have that name", "42939" },
+    { DB_DENIED, "invalid role specification", "0P000" },
+    { DB_DENIED, "invalid grantor", "0L000" },
     { DB_STATE, "prepare again", "0A000" },
     { DB_LIMIT, "memory budget exceeded", "53200" },
     { DB_LIMIT, "nest", "54001" },
@@ -163,6 +170,7 @@ static const char *defaults(db_status_t code)
     case DB_CANCELLED: return "57014";
     case DB_IO: case DB_IO_UNCERTAIN: return "58030";
     case DB_CORRUPT: case DB_FORMAT: return "XX001";
+    case DB_DENIED: return "42501";
     default: return "XX000";
     }
 }

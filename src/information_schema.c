@@ -22,6 +22,29 @@ static const info_field_t columns[] = {
     {"identity_generation", DB_TEXT}, {"is_generated", DB_TEXT}, {"generation_expression", DB_TEXT},
     {"maximum_cardinality", DB_INTEGER}, {"dtd_identifier", DB_TEXT}
 };
+static const info_field_t table_privileges[] = {
+    {"grantor", DB_TEXT}, {"grantee", DB_TEXT}, {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT},
+    {"table_name", DB_TEXT}, {"privilege_type", DB_TEXT}, {"is_grantable", DB_TEXT}, {"with_hierarchy", DB_TEXT}
+};
+static const info_field_t column_privileges[] = {
+    {"grantor", DB_TEXT}, {"grantee", DB_TEXT}, {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT},
+    {"table_name", DB_TEXT}, {"column_name", DB_TEXT}, {"privilege_type", DB_TEXT}, {"is_grantable", DB_TEXT}
+};
+static const info_field_t usage_privileges[] = {
+    {"grantor", DB_TEXT}, {"grantee", DB_TEXT}, {"object_catalog", DB_TEXT}, {"object_schema", DB_TEXT},
+    {"object_name", DB_TEXT}, {"object_type", DB_TEXT}, {"privilege_type", DB_TEXT}, {"is_grantable", DB_TEXT}
+};
+static const info_field_t routine_privileges[] = {
+    {"grantor", DB_TEXT}, {"grantee", DB_TEXT}, {"specific_catalog", DB_TEXT}, {"specific_schema", DB_TEXT},
+    {"specific_name", DB_TEXT}, {"routine_catalog", DB_TEXT}, {"routine_schema", DB_TEXT},
+    {"routine_name", DB_TEXT}, {"privilege_type", DB_TEXT}, {"is_grantable", DB_TEXT}
+};
+static const info_field_t role_names[] = {
+    {"grantee", DB_TEXT}, {"role_name", DB_TEXT}, {"is_grantable", DB_TEXT}
+};
+static const info_field_t enabled_roles[] = {
+    {"role_name", DB_TEXT}
+};
 static const info_field_t element_types[] = {
     {"object_catalog", DB_TEXT}, {"object_schema", DB_TEXT}, {"object_name", DB_TEXT},
     {"object_type", DB_TEXT}, {"collection_type_identifier", DB_TEXT}, {"data_type", DB_TEXT},
@@ -139,6 +162,17 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     case INFO_DOMAIN_CONSTRAINTS:
         fields = domain_constraints; n = sizeof(domain_constraints)/sizeof(*domain_constraints); break;
     case INFO_ELEMENT_TYPES: fields = element_types; n = sizeof(element_types)/sizeof(*element_types); break;
+    case INFO_TABLE_PRIVILEGES: case INFO_ROLE_TABLE_GRANTS:
+        fields = table_privileges; n = sizeof(table_privileges)/sizeof(*table_privileges); break;
+    case INFO_COLUMN_PRIVILEGES:
+        fields = column_privileges; n = sizeof(column_privileges)/sizeof(*column_privileges); break;
+    case INFO_USAGE_PRIVILEGES:
+        fields = usage_privileges; n = sizeof(usage_privileges)/sizeof(*usage_privileges); break;
+    case INFO_ROUTINE_PRIVILEGES:
+        fields = routine_privileges; n = sizeof(routine_privileges)/sizeof(*routine_privileges); break;
+    case INFO_APPLICABLE_ROLES: case INFO_ADMINISTRABLE_ROLES:
+        fields = role_names; n = sizeof(role_names)/sizeof(*role_names); break;
+    case INFO_ENABLED_ROLES: fields = enabled_roles; n = sizeof(enabled_roles)/sizeof(*enabled_roles); break;
     default: return db_fail(db, DB_ERROR, 0, "invalid catalog view");
     }
     memset(defs, 0, sizeof(defs));
@@ -554,6 +588,106 @@ static db_status_t describe_trigger(db_t *db, db_table_t *view, db_value_t *v, c
     return status;
 }
 
+/* The privilege views: one row per grant the session may see. */
+typedef struct grant_rows {
+    db_table_t *view;
+    const char *roles[64];         /* ROLE_TABLE_GRANTS: the enabled roles. */
+    size_t role_count;
+} grant_rows_t;
+
+static int listed(const grant_rows_t *r, const char *name)
+{
+    size_t i;
+    for (i = 0; i < r->role_count; i++) if (!strcmp(r->roles[i], name)) return 1;
+    return 0;
+}
+
+static db_status_t grant_row(db_t *db, void *user, const char *grantor, const char *grantee, char kind,
+                             const char *object, const char *column, const char *privilege, int grantable)
+{
+    grant_rows_t *r;
+    db_value_t v[10];
+    char schema[64];
+    db_info_kind_t info;
+    r = (grant_rows_t *)user;
+    info = r->view->info;
+    memset(v, 0, sizeof(v));
+    v[0] = text_value(grantor);
+    v[1] = text_value(grantee);
+    v[2] = text_value("dsadb");
+    v[3] = schema_value(object, schema);
+    v[4] = text_value(db_bare_name(object));
+    if (info == INFO_TABLE_PRIVILEGES || info == INFO_ROLE_TABLE_GRANTS) {
+        if (kind != 'T' || column) return DB_OK;
+        if (info == INFO_ROLE_TABLE_GRANTS && !listed(r, grantee) && !listed(r, grantor)) return DB_OK;
+        v[5] = text_value(privilege);
+        v[6] = text_value(grantable ? "YES" : "NO");
+        v[7] = text_value(!strcmp(privilege, "SELECT") ? "YES" : "NO");
+    } else if (info == INFO_COLUMN_PRIVILEGES) {
+        if (kind != 'T' || !column) return DB_OK;
+        v[5] = text_value(column);
+        v[6] = text_value(privilege);
+        v[7] = text_value(grantable ? "YES" : "NO");
+    } else if (info == INFO_USAGE_PRIVILEGES) {
+        if (kind != 'S' && kind != 'D') return DB_OK;
+        v[5] = text_value(kind == 'S' ? "SEQUENCE" : "DOMAIN");
+        v[6] = text_value(privilege);
+        v[7] = text_value(grantable ? "YES" : "NO");
+    } else {
+        if (kind != 'F') return DB_OK;
+        v[5] = v[2];
+        v[6] = v[3];
+        v[7] = v[4];
+        v[8] = text_value(privilege);
+        v[9] = text_value(grantable ? "YES" : "NO");
+    }
+    return append(db, r->view, v);
+}
+
+static db_status_t enabled_role(db_t *db, void *user, const char *grantee, const char *role, int admin)
+{
+    grant_rows_t *r;
+    db_value_t v[3];
+    (void)grantee;
+    (void)admin;
+    r = (grant_rows_t *)user;
+    if (r->view->info == INFO_ROLE_TABLE_GRANTS) {
+        if (r->role_count < 64) r->roles[r->role_count++] = role;
+        return DB_OK;
+    }
+    memset(v, 0, sizeof(v));
+    v[0] = text_value(role);
+    return append(db, r->view, v);
+}
+
+static db_status_t role_row(db_t *db, void *user, const char *grantee, const char *role, int admin)
+{
+    grant_rows_t *r;
+    db_value_t v[3];
+    r = (grant_rows_t *)user;
+    v[0] = text_value(grantee);
+    v[1] = text_value(role);
+    v[2] = text_value(admin ? "YES" : "NO");
+    return append(db, r->view, v);
+}
+
+static db_status_t privilege_view(db_t *db, db_table_t *view)
+{
+    grant_rows_t rows;
+    db_status_t status;
+    rows.view = view;
+    rows.role_count = 0;
+    switch (view->info) {
+    case INFO_APPLICABLE_ROLES: return db_auth_each_role(db, 0, role_row, &rows);
+    case INFO_ADMINISTRABLE_ROLES: return db_auth_each_role(db, 2, role_row, &rows);
+    case INFO_ENABLED_ROLES: return db_auth_each_role(db, 1, enabled_role, &rows);
+    case INFO_ROLE_TABLE_GRANTS:
+        status = db_auth_each_role(db, 1, enabled_role, &rows);
+        return status == DB_OK ? db_auth_each_grant(db, grant_row, &rows) : status;
+    default: return db_auth_each_grant(db, grant_row, &rows);
+    }
+}
+
 db_status_t db_info_refresh(db_t *db, db_table_t *view)
 {
     db_value_t v[24];
@@ -567,6 +701,8 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
         db_row_destroy(db, db_slot(view, i)->row, ds_vec_size(&view->columns));
     ds_vec_clear(&view->rows);
     cursor = 0;
+    if (view->info >= INFO_TABLE_PRIVILEGES && view->info <= INFO_ADMINISTRABLE_ROLES)
+        return privilege_view(db, view);
     v[0] = text_value("dsadb");
     v[1] = text_value("public");
     if (view->info == INFO_SCHEMATA) {
@@ -588,6 +724,10 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
         /* A system-versioned table's history belongs to the table, and an
          * open cursor's rows to the cursor. */
         if (db_history_name(table->name)) continue;
+        /* The hidden tables of roles and privileges, and what the session
+         * may not see. */
+        if (table->name[0] == '.') continue;
+        if (!db_is_schema(table) && !db_auth_visible(db, table)) continue;
         if (table->temporary && !strncmp(table->name, "dsadb cursor ", 13)) continue;
         if (db_is_schema(table)) {
             if (view->info != INFO_SCHEMATA) continue;

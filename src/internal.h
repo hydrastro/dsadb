@@ -166,7 +166,9 @@ typedef enum db_info_kind {
     INFO_NONE, INFO_TABLES, INFO_COLUMNS, INFO_CONSTRAINTS, INFO_KEYS, INFO_CHECKS, INFO_VIEWS,
     INFO_SEQUENCES, INFO_REFERENTIAL, INFO_INDEXES, INFO_ROUTINES, INFO_PARAMETERS, INFO_TRIGGERS,
     INFO_DOMAINS, INFO_DOMAIN_CONSTRAINTS, INFO_ASSERTIONS, INFO_PERIODS, INFO_SCHEMATA,
-    INFO_ELEMENT_TYPES
+    INFO_ELEMENT_TYPES, INFO_TABLE_PRIVILEGES, INFO_COLUMN_PRIVILEGES, INFO_USAGE_PRIVILEGES,
+    INFO_ROUTINE_PRIVILEGES, INFO_ROLE_TABLE_GRANTS, INFO_APPLICABLE_ROLES, INFO_ENABLED_ROLES,
+    INFO_ADMINISTRABLE_ROLES
 } db_info_kind_t;
 
 /* A sequence generator (SQL:2023 T176), standalone or behind an identity
@@ -637,6 +639,7 @@ typedef struct db_search_cycle {
 struct db_match;
 typedef struct db_derived {
     const char *arm_label;         /* Compound query inputs have a cursor, no private table. */
+    const char *view_key;          /* The view this derived table reads, if one. */
     struct db_match *match;        /* MATCH_RECOGNIZE over the query's rows. */
     db_source_kind_t kind;
     db_op_t comparison;
@@ -892,8 +895,46 @@ typedef enum db_kind {
     ST_DROP_CONSTRAINT, ST_CREATE_INDEX, ST_DROP_INDEX, ST_BEGIN, ST_COMMIT, ST_ROLLBACK,
     ST_SAVEPOINT, ST_ROLLBACK_TO, ST_RELEASE, ST_CHECKPOINT, ST_VACUUM, ST_SET_TRANSACTION,
     ST_SET_CONSTRAINTS, ST_PREPARE, ST_DEALLOCATE, ST_SET_ZONE, ST_DECLARE_CURSOR, ST_OPEN_CURSOR,
-    ST_CLOSE_CURSOR, ST_MOVE_CURSOR, ST_SET_AUTHORIZATION, ST_SET_SCHEMA
+    ST_CLOSE_CURSOR, ST_MOVE_CURSOR, ST_SET_AUTHORIZATION, ST_SET_SCHEMA, ST_AUTHORIZATION
 } db_kind_t;
+
+/* Privileges (SQL:2023 12.3): what GRANT names, as bits. */
+enum {
+    PRIV_SELECT = 1, PRIV_INSERT = 2, PRIV_UPDATE = 4, PRIV_DELETE = 8, PRIV_REFERENCES = 16,
+    PRIV_TRIGGER = 32, PRIV_USAGE = 64, PRIV_EXECUTE = 128
+};
+#define PRIV_COUNT 8
+enum { AUTH_GRANT, AUTH_REVOKE, AUTH_CREATE_ROLE, AUTH_DROP_ROLE };
+
+/* GRANT, REVOKE, CREATE ROLE and DROP ROLE (12.2-12.7), as read. */
+typedef struct db_grant_stmt {
+    int action;                    /* AUTH_GRANT ... */
+    int roles;                     /* Of roles, not privileges. */
+    int option;                    /* WITH GRANT or ADMIN OPTION; REVOKE: ... OPTION FOR. */
+    int cascade;                   /* REVOKE ... CASCADE. */
+    int granted_by;                /* 0; 1 CURRENT_USER; 2 CURRENT_ROLE (also CREATE ROLE's WITH ADMIN). */
+    int all;                       /* ALL PRIVILEGES. */
+    char kind;                     /* 'T' table or view, 'S' sequence, 'D' domain, 'F' function. */
+    char *object;                  /* Its catalog key. */
+    size_t count;                  /* Privileges named, each with its columns (none: the object's). */
+    int privileges[PRIV_COUNT];
+    char **columns[PRIV_COUNT];
+    size_t column_counts[PRIV_COUNT];
+    char **names;                  /* Roles granted, revoked, created or dropped. */
+    size_t name_count;
+    char **grantees;               /* Authorization identifiers, or PUBLIC. */
+    size_t grantee_count;
+} db_grant_stmt_t;
+
+/* A privilege a statement needs (12.1): on an object, a column of it (NULL:
+ * the object itself, which for SELECT is any of its columns), for the
+ * session's user and role, or for a stored definition's owner: the owner
+ * of the schema it lives in (definer_schema; NULL for public). */
+typedef struct db_requirement {
+    struct db_requirement *next;
+    const char *object, *column, *definer_schema;
+    int privilege, definer;
+} db_requirement_t;
 
 /* A cursor (14.1-14.5): DECLARE names a query; OPEN runs it into a hidden
  * local temporary table whose ROW_IDs are the row positions, with the
@@ -1003,6 +1044,12 @@ struct db {
     int next_access_mode;           /* SET TRANSACTION outside one: 1 READ ONLY, 2 READ WRITE next. */
     char *session_user;             /* SET SESSION AUTHORIZATION; NULL: "dsadb". */
     char *session_role;             /* SET ROLE; NULL: none. */
+    /* Roles and privileges (authorization.c): kept in hidden tables, read
+     * into a cache that auth_serial invalidates; it changes with every
+     * GRANT, REVOKE, role change, undo, session user or role. */
+    unsigned long auth_serial;
+    struct db_auth_cache *auth;
+    int internal_auth;              /* Running authorization.c's own SQL. */
     /* Schemas (SQL:2023 4.20, 11.1): an object of schema s has the catalog
      * key "s.name", one of public the bare name; schema s itself is the
      * entry "s." (view_text "SCHEMA owner"). Unqualified names look in the
@@ -1307,6 +1354,11 @@ struct db_stmt {
     unsigned long dynamic_serial;
     int dynamic_bound;             /* EXECUTE ... USING bound every parameter: none left. */
     char *cursor_name;             /* Cursor statements, FETCH, and WHERE CURRENT OF. */
+    db_grant_stmt_t *grant;        /* GRANT, REVOKE, CREATE ROLE, DROP ROLE. */
+    db_requirement_t *requirements;  /* The privileges executing it needs... */
+    unsigned long auth_checked;    /* ...known held at this auth_serial (0: not yet). */
+    int auth_failed;               /* Recording a requirement ran out of memory. */
+    int binding_returning;         /* Binding RETURNING, whose columns the user reads. */
     char *cursor_query;
     int cursor_flags;              /* DECLARE: 1 SCROLL, 2 WITH HOLD, 4 FOR UPDATE. */
     int fetch_kind;                /* FETCH and MOVE: FETCH_NEXT ... */
@@ -1769,6 +1821,29 @@ void db_scope_leave(db_t *db, const db_scope_t *saved);
 db_status_t db_create_schema_elements(db_stmt_t *stmt);
 db_status_t db_drop_schema(db_stmt_t *stmt);
 db_status_t db_set_schema(db_t *db, const char *name);
+
+/* authorization.c: roles and privileges. */
+typedef db_status_t (*db_auth_grant_row_t)(db_t *db, void *user, const char *grantor, const char *grantee,
+                                           char kind, const char *object, const char *column,
+                                           const char *privilege, int grantable);
+typedef db_status_t (*db_auth_role_row_t)(db_t *db, void *user, const char *grantee, const char *role, int admin);
+const char *db_privilege_name(int privilege);
+const char *db_current_user(const db_t *db);
+int db_is_owner_user(const char *user);
+const char *db_schema_owner(db_t *db, const char *key);
+void db_auth_destroy(db_t *db);
+void db_auth_changed(db_t *db);
+void db_require(db_stmt_t *s, const char *object, const char *column, int privilege);
+void db_require_as(db_stmt_t *s, const char *object, const char *column, int privilege, const char *key);
+db_status_t db_check_privileges(db_stmt_t *s);
+db_status_t db_check_owner(db_t *db, const char *key);
+db_status_t db_check_role(db_t *db, const char *role);
+db_status_t db_authorization(db_stmt_t *s);
+db_status_t db_auth_rename(db_t *db, const char *object, const char *column, const char *new_name);
+db_status_t db_auth_each_grant(db_t *db, db_auth_grant_row_t row, void *user);
+db_status_t db_auth_each_role(db_t *db, int kind, db_auth_role_row_t row, void *user);
+int db_auth_visible(db_t *db, const db_table_t *t);
+int db_auth_present(db_t *db);
 
 /* collection.c: arrays and multisets. */
 int db_collection_valid(int type, const char *data, size_t size);

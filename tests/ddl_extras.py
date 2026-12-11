@@ -132,7 +132,10 @@ def session_characteristics():
     assert db.execute("SELECT COUNT(*) FROM t") == [(6,)]
     # SET SESSION AUTHORIZATION and SET ROLE name the session's user and role.
     assert db.execute("SELECT CURRENT_USER, SESSION_USER, CURRENT_ROLE") == [("dsadb", "dsadb", None)]
+    db.execute("CREATE ROLE analyst")
+    db.execute("GRANT analyst TO alice")
     db.execute("SET SESSION AUTHORIZATION 'alice'")
+    expect_error(db, "SET ROLE auditor", "DENIED")
     db.execute("SET ROLE analyst")
     assert db.execute("SELECT CURRENT_USER, SESSION_USER, CURRENT_ROLE, SYSTEM_USER") == \
         [("alice", "alice", "analyst", "dsadb")]

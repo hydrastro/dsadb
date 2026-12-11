@@ -1,3 +1,45 @@
+# 0.97.0 — roles and privileges
+
+- Roles and privileges (SQL:2023 4.41, 12.1-12.7, 19.2-19.3): `CREATE
+  ROLE [WITH ADMIN ...]`, `DROP ROLE`, `GRANT`/`REVOKE` of roles (ADMIN
+  OPTION) and of privileges (GRANT OPTION) with `GRANTED BY
+  CURRENT_USER | CURRENT_ROLE` and `RESTRICT | CASCADE`; SELECT, INSERT,
+  UPDATE and REFERENCES on tables, views or listed columns, DELETE and
+  TRIGGER on tables and views, USAGE on sequences and domains, EXECUTE
+  on functions, ALL PRIVILEGES. Grants must rest on a chain of grant
+  options from the object's owner: REVOKE RESTRICT refuses to strand
+  any (2BP01), CASCADE and DROP ROLE revoke the stranded ones.
+- Who holds what: `dsadb`, the session's first user, holds everything;
+  a schema's AUTHORIZATION owns it and its objects, and alone creates,
+  changes and drops objects in it; `public` is `dsadb`'s. A session has
+  its user's, PUBLIC's and its current role's privileges (with the roles
+  that role contains). `SET ROLE` checks the role is applicable to the
+  user (0P000); `SET SESSION AUTHORIZATION` drops the role.
+- Every statement records what it needs while it is compiled
+  (`db_require`; columns read, columns written, DELETE, REFERENCES,
+  TRIGGER, USAGE, EXECUTE) and is checked when it runs, once per change
+  of grants or session (`auth_serial`). Stored definitions — views,
+  function bodies, triggers, assertions, domain constraints — are
+  checked as their schema's owner (definer's rights).
+- New status `DB_DENIED` (-16, SQLSTATE 42501); 0L000 invalid grantor,
+  0LP01 invalid grant operation, 42939 reserved role names.
+- Roles, role authorizations and grants are three hidden tables
+  (`.roles`, `.members`, `.grants`) that only internal SQL may name, so
+  they are transactional and persist in snapshots, live logs and paged
+  reads with no format change. Dropping an object revokes its
+  privileges; renaming it or a column carries them along, atomically
+  with the change.
+- information_schema: `table_privileges`, `column_privileges`,
+  `usage_privileges`, `routine_privileges`, `role_table_grants`,
+  `applicable_roles`, `enabled_roles`,
+  `administrable_role_authorizations`; the other views list only what
+  the session owns or holds a privilege on.
+- `CREATE SCHEMA` takes GRANT schema elements.
+- tests/privileges.py: a model of grants, roles and sessions checked
+  against random workloads (every probe denied or allowed as the model
+  says, every privilege view equal to the model's), plus 261 rule
+  checks; it runs under the sanitizers too.
+
 # 0.96.0 — arrays and multisets
 
 - Collection types (4.10): `type ARRAY[n]` and `type MULTISET` for

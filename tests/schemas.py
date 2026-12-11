@@ -505,7 +505,12 @@ def rules(folder):
                  "CONSTRAINT", "42P07")
     assert db.execute("SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = 'broken'") == [(0,)]
     assert db.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'broken'") == [(0,)]
-    expect_error(db, "CREATE SCHEMA k CREATE TABLE a (x INTEGER) GRANT SELECT ON a TO bob", "SYNTAX", "42601")
+    # GRANT is a schema element too (11.1).
+    db.execute("CREATE SCHEMA g CREATE TABLE a (x INTEGER) GRANT SELECT ON a TO bob")
+    assert db.execute("SELECT table_schema, table_name, grantee FROM information_schema.table_privileges "
+                      "WHERE table_schema = 'g'") == [("g", "a", "bob")]
+    db.execute("DROP SCHEMA g CASCADE")
+    assert db.execute("SELECT COUNT(*) FROM information_schema.table_privileges WHERE table_schema = 'g'") == [(0,)]
     expect_error(db, "CREATE SCHEMA k CREATE SCHEMA j", "SYNTAX", "42601")
     expect_error(db, "CREATE SCHEMA k DEFAULT CHARACTER SET LATIN1", "TYPE", "22021")
     db.execute("CREATE SCHEMA AUTHORIZATION bob")

@@ -49,6 +49,7 @@ const char *db_status_name(db_status_t status)
     case DB_IO_UNCERTAIN: return "IO_UNCERTAIN";
     case DB_CORRUPT: return "CORRUPT";
     case DB_FORMAT: return "FORMAT";
+    case DB_DENIED: return "DENIED";
     default: return "ERROR";
     }
 }
@@ -190,6 +191,7 @@ db_status_t db_close(db_t *db)
     db_free(db, db->session_schema);
     db_free(db, db->session_user);
     db_free(db, db->session_role);
+    db_auth_destroy(db);
     ds_vec_destroy(&db->savepoints);
     db_regex_cache_clear(db);
     db_reader_close(db);
@@ -1930,6 +1932,86 @@ static db_status_t journal_create(db_stmt_t *s, db_change_t *change, int journal
         *(char **)ds_vec_at(&change->items, i) = column->name;
     }
     return DB_OK;
+}
+
+/* Privileges follow their objects: dropping one revokes them, renaming
+ * one or its column carries them along, in the same transaction as the
+ * change (grants_need says which changes, before they run). */
+static int temporary_only(db_stmt_t *stmt);
+
+static int grants_need(db_stmt_t *stmt)
+{
+    if (stmt->kind != ST_DROP && stmt->kind != ST_RENAME_TABLE && stmt->kind != ST_RENAME_COLUMN &&
+        stmt->kind != ST_DROP_COLUMN) return 0;
+    return stmt->table_name && !stmt->drop_schema && !temporary_only(stmt) && db_auth_present(stmt->db);
+}
+
+static db_status_t grants_follow(db_stmt_t *stmt)
+{
+    const char *key;
+    key = stmt->table_name;
+    switch (stmt->kind) {
+    case ST_DROP: return db_auth_rename(stmt->db, key, NULL, NULL);
+    case ST_RENAME_TABLE: return stmt->new_name ? db_auth_rename(stmt->db, key, NULL, stmt->new_name) : DB_OK;
+    case ST_RENAME_COLUMN:
+        return stmt->old_column && stmt->new_name ? db_auth_rename(stmt->db, key, stmt->old_column, stmt->new_name) :
+               DB_OK;
+    case ST_DROP_COLUMN:
+        return stmt->old_column ? db_auth_rename(stmt->db, key, stmt->old_column, NULL) : DB_OK;
+    default: return DB_OK;
+    }
+}
+
+/* Who may run it (12.1): what it reads, writes, calls and uses needs
+ * privileges; creating, changing or dropping an object of a schema needs
+ * the schema, and a schema is created by the database owner or for
+ * oneself. Temporary tables are their session's. */
+static db_status_t authorize(db_stmt_t *stmt)
+{
+    db_t *db;
+    const char *key, *user;
+    db_status_t status;
+    db = stmt->db;
+    if (db->internal_auth) return DB_OK;
+    key = NULL;
+    user = db_current_user(db);
+    switch (stmt->kind) {
+    case ST_CREATE:
+        if (stmt->temporary) break;
+        if (stmt->view_text && !strncmp(stmt->view_text, "SCHEMA ", 7)) {
+            if (!db_is_owner_user(user) && strcmp(stmt->view_text + 7, user))
+                return db_fail(db, DB_DENIED, 0, "permission denied: only the database owner creates a schema for another user");
+            break;
+        }
+        key = stmt->table_name;
+        break;
+    case ST_DROP: case ST_RENAME_TABLE: case ST_RENAME_COLUMN: case ST_ADD_COLUMN: case ST_DROP_COLUMN:
+    case ST_ALTER_COLUMN: case ST_ALTER_SEQUENCE: case ST_ADD_CONSTRAINT: case ST_DROP_CONSTRAINT:
+    case ST_CREATE_INDEX:
+        key = stmt->table_name;
+        break;
+    case ST_DROP_INDEX:
+        if (stmt->constraint_name) {
+            db_table_t *table;
+            db_unique_t *unique;
+            if (db_index_named(db, stmt->constraint_name, &table, &unique) || unique) key = table->name;
+            else if (table) key = table->name;
+        }
+        break;
+    default:
+        break;
+    }
+    if (key) {
+        db_table_t **found;
+        found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+        /* An object that is not there is the statement's own error (or
+         * nothing to do, with IF EXISTS), except for a new one. */
+        if (found ? !(*found)->temporary : stmt->kind == ST_CREATE) {
+            status = db_check_owner(db, key);
+            if (status != DB_OK) return status;
+        }
+    }
+    return db_check_privileges(stmt);
 }
 
 static db_status_t check_execution(db_stmt_t *stmt)
@@ -5519,6 +5601,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         if (status != DB_OK) goto failed;
     }
     status = check_execution(stmt);
+    if (status == DB_OK) status = authorize(stmt);
     if (status != DB_OK) goto failed;
     if (!stmt->explain_only) {
         if (stmt->left_derived) {
@@ -5632,7 +5715,16 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         /* Allocate output vectors first: a committed write cannot fail later. */
         status = stmt->returning ? batch_create(stmt) : DB_OK;
         if (status == DB_OK && stmt->probe_query) status = probe_query(stmt);
-        if (status == DB_OK) status = execute_write(stmt);
+        if (status == DB_OK && grants_need(stmt)) {
+            /* The change and its grants', all or nothing. */
+            size_t mark;
+            int implicit;
+            implicit = begin_implicit(stmt->db);
+            mark = ds_vec_size(&stmt->db->journal);
+            status = execute_write(stmt);
+            if (status == DB_OK) status = grants_follow(stmt);
+            status = end_implicit(stmt->db, implicit, mark, status);
+        } else if (status == DB_OK) status = execute_write(stmt);
         if (stmt->sources) release_guard(stmt);
         if (status == DB_OK && stmt->returning) {
             stmt->state = ST_RUNNING;

@@ -680,6 +680,14 @@ static void info_view(parser_t *p, const char *name, db_info_kind_t *info)
     else if (!strcmp(name, "periods")) *info = INFO_PERIODS;
     else if (!strcmp(name, "schemata")) *info = INFO_SCHEMATA;
     else if (!strcmp(name, "element_types")) *info = INFO_ELEMENT_TYPES;
+    else if (!strcmp(name, "table_privileges")) *info = INFO_TABLE_PRIVILEGES;
+    else if (!strcmp(name, "column_privileges")) *info = INFO_COLUMN_PRIVILEGES;
+    else if (!strcmp(name, "usage_privileges")) *info = INFO_USAGE_PRIVILEGES;
+    else if (!strcmp(name, "routine_privileges")) *info = INFO_ROUTINE_PRIVILEGES;
+    else if (!strcmp(name, "role_table_grants")) *info = INFO_ROLE_TABLE_GRANTS;
+    else if (!strcmp(name, "applicable_roles")) *info = INFO_APPLICABLE_ROLES;
+    else if (!strcmp(name, "enabled_roles")) *info = INFO_ENABLED_ROLES;
+    else if (!strcmp(name, "administrable_role_authorizations")) *info = INFO_ADMINISTRABLE_ROLES;
     else parse_fail(p, DB_NOT_FOUND, "unknown information_schema view");
 }
 
@@ -692,6 +700,10 @@ static char *qualified_name(parser_t *p, db_info_kind_t *info, int *qualified)
     char *first, *second, *third;
     *qualified = 0;
     first = identifier(p);
+    /* The hidden tables of roles and privileges are no statement's. */
+    if (p->status == DB_OK && first && first[0] == '.' && !p->stmt->db->internal_auth) {
+        parse_fail(p, DB_NOT_FOUND, "unknown table"); return NULL;
+    }
     if (p->status != DB_OK || p->token != TK_DOT) return first;
     advance(p);
     second = identifier(p);
@@ -763,6 +775,7 @@ static char *object_name(parser_t *p, int defines)
     int qualified;
     name = qualified_name(p, NULL, &qualified);
     if (p->status != DB_OK || !name) return NULL;
+    if (!qualified && name[0] == '.' && p->stmt->db->internal_auth) return name;
     if (strchr(qualified ? db_bare_name(name) : name, '.')) {
         parse_fail(p, DB_SYNTAX, "a schema object's name cannot contain '.'"); return NULL;
     }
@@ -3477,6 +3490,7 @@ static int function_call(parser_t *p, db_expr_t *expr)
     }
     if (expr->index != def->count) { parse_fail(p, DB_SYNTAX, "wrong number of function arguments"); return 1; }
     depend(p, *found);
+    db_require(p->stmt, (*found)->name, NULL, PRIV_EXECUTE);
     if (p->status != DB_OK) return 1;
     for (end = q.size; end > def->body_start && space((unsigned char)q.sql[end - 1]); end--) {}
     call->body = function_body(p, def, q.sql, end);
@@ -3913,6 +3927,8 @@ static void create_trigger(parser_t *p)
     begin = p->start;
     trigger_definition(p, def);
     end = p->start;
+    /* Its owner needs TRIGGER on the table. */
+    if (p->status == DB_OK) db_require(p->stmt, def->table, NULL, PRIV_TRIGGER);
     if (p->status == DB_OK) {
         memset(&column, 0, sizeof(column));
         column.name = db_arena_copy(p->stmt, def->table, strlen(def->table));
@@ -4427,6 +4443,7 @@ static db_table_t *domain_type(parser_t *p, db_column_t *column)
     column->cardinality = def->type.cardinality;
     column->domain = name;
     depend(p, *found);
+    db_require(p->stmt, (*found)->name, NULL, PRIV_USAGE);
     return p->status == DB_OK ? *found : NULL;
 }
 
@@ -5300,6 +5317,13 @@ static void foreign_key(parser_t *p, char *name, char *column)
             advance(p);
         }
         expect(p, TK_RPAREN);
+    }
+    if (p->status == DB_OK) {
+        /* Referencing needs REFERENCES on the columns (or the key) named. */
+        size_t i;
+        if (!def.parent_count) db_require(p->stmt, def.parent, NULL, PRIV_REFERENCES);
+        for (i = 0; i < def.parent_count; i++)
+            db_require(p->stmt, def.parent, def.parent_columns[i], PRIV_REFERENCES);
     }
     if (take_keyword(p, "match")) {
         def.match_full = take_keyword(p, "full");
@@ -6959,6 +6983,8 @@ static db_derived_t *view_source(parser_t *p, db_table_t *view, char *name)
             p->status = db_fail(p->stmt->db, DB_TYPE, 0, "view query no longer matches its column types");
     }
     if (d->query->uses_clock) p->stmt->uses_clock = 1;
+    d->view_key = db_arena_copy(p->stmt, view->name, strlen(view->name));
+    if (!d->view_key) p->status = db_alloc_error(p->stmt->db);
     return p->status == DB_OK ? d : NULL;
 }
 
@@ -9752,6 +9778,243 @@ static char *schema_name(parser_t *p)
  * is the catalog entry "name."; its elements (CREATE statements, without
  * separators) are kept as text and run in it when the schema is created,
  * in the same transaction. */
+/* ---- roles and privileges (12) ---- */
+
+#define GRANT_LIST 64
+
+static char *grant_text(parser_t *p, const char *text)
+{
+    char *copy;
+    copy = db_arena_copy(p->stmt, text, strlen(text));
+    if (!copy) p->status = db_alloc_error(p->stmt->db);
+    return copy;
+}
+
+/* An authorization identifier, or PUBLIC. */
+static char *grantee_name(parser_t *p)
+{
+    if (p->token == TK_NAME && !p->quoted && keyword(p, "public")) {
+        advance(p);
+        return grant_text(p, "PUBLIC");
+    }
+    return identifier(p);
+}
+
+static int privilege_word(parser_t *p)
+{
+    static const char *const words[PRIV_COUNT] = {
+        "select", "insert", "update", "delete", "references", "trigger", "usage", "execute"
+    };
+    int i;
+    if (p->token != TK_NAME || p->quoted) return 0;
+    for (i = 0; i < PRIV_COUNT; i++) if (keyword(p, words[i])) return 1 << i;
+    return 0;
+}
+
+/* [TABLE] t | SEQUENCE s | DOMAIN d | [SPECIFIC] {FUNCTION | ROUTINE} f [(types)] */
+static void grant_object(parser_t *p, db_grant_stmt_t *g)
+{
+    db_table_t **found, *t;
+    const char *key;
+    int ok;
+    if (take_keyword(p, "sequence")) g->kind = 'S';
+    else if (take_keyword(p, "domain")) g->kind = 'D';
+    else if (take_keyword(p, "function") || take_keyword(p, "routine")) g->kind = 'F';
+    else if (take_keyword(p, "specific")) {
+        if (!take_keyword(p, "function")) expect_keyword(p, "routine");
+        g->kind = 'F';
+    } else {
+        take_keyword(p, "table");
+        g->kind = 'T';
+    }
+    if (p->status != DB_OK) return;
+    g->object = relation_name(p, NULL);
+    if (p->status != DB_OK) return;
+    if (g->kind == 'F' && p->token == TK_LPAREN) {
+        /* One function has a name: its parameter types are not needed. */
+        size_t depth;
+        for (depth = 0; p->status == DB_OK && p->token != TK_END; advance(p)) {
+            if (p->token == TK_LPAREN) depth++;
+            else if (p->token == TK_RPAREN && !--depth) { advance(p); break; }
+        }
+    }
+    key = g->object;
+    found = key ? (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key) : NULL;
+    t = found ? *found : NULL;
+    ok = t && !t->temporary && !db_is_schema(t) && !db_is_trigger(t) && !db_is_assertion(t);
+    if (ok && g->kind == 'T') ok = !t->sequence && !db_is_function(t) && !db_is_domain(t);
+    if (ok && g->kind == 'S') ok = t->sequence != NULL;
+    if (ok && g->kind == 'D') ok = db_is_domain(t);
+    if (ok && g->kind == 'F') ok = db_is_function(t);
+    if (!ok) parse_fail(p, DB_NOT_FOUND, g->kind == 'S' ? "unknown sequence" : g->kind == 'D' ? "unknown domain" :
+                        g->kind == 'F' ? "unknown function" : "unknown table");
+}
+
+/* GRANT privileges ON object TO grantees [WITH GRANT OPTION] [GRANTED BY ...]
+ * GRANT roles TO grantees [WITH ADMIN OPTION] [GRANTED BY ...]
+ * REVOKE [GRANT OPTION FOR | ADMIN OPTION FOR] ... FROM grantees
+ *   [GRANTED BY ...] [RESTRICT | CASCADE]                       (12.2-12.7) */
+static void grant_statement(parser_t *p, int revoke)
+{
+    db_grant_stmt_t *g;
+    char *names[GRANT_LIST];
+    size_t n, i;
+    int words[GRANT_LIST], privileges;
+    g = (db_grant_stmt_t *)db_arena_alloc(p->stmt, sizeof(*g));
+    if (!g) { p->status = db_alloc_error(p->stmt->db); return; }
+    memset(g, 0, sizeof(*g));
+    p->stmt->kind = ST_AUTHORIZATION;
+    p->stmt->grant = g;
+    g->action = revoke ? AUTH_REVOKE : AUTH_GRANT;
+    if (revoke && take_keyword(p, "grant")) {
+        expect_keyword(p, "option");
+        expect_keyword(p, "for");
+        g->option = 1;
+    } else if (revoke && take_keyword(p, "admin")) {
+        expect_keyword(p, "option");
+        expect_keyword(p, "for");
+        g->option = 2;
+    }
+    n = 0;
+    privileges = 0;
+    if (take_keyword(p, "all")) {
+        expect_keyword(p, "privileges");
+        g->all = 1;
+    } else {
+        while (p->status == DB_OK) {
+            if (n == GRANT_LIST) { parse_fail(p, DB_LIMIT, "too many names"); return; }
+            words[n] = privilege_word(p);
+            names[n] = NULL;
+            if (words[n]) {
+                const char *text;
+                size_t size;
+                text = literal_text(p, &size);
+                names[n] = db_arena_copy(p->stmt, text, size);
+                if (!names[n]) { p->status = db_alloc_error(p->stmt->db); return; }
+                for (i = 0; i < size; i++) names[n][i] = (char)lower_ascii((unsigned char)names[n][i]);
+                advance(p);
+                if (p->token == TK_LPAREN) {
+                    /* Column privileges. */
+                    char *columns[DB_MAX_COLUMNS];
+                    size_t count;
+                    if (g->count == PRIV_COUNT) { parse_fail(p, DB_SYNTAX, "a privilege is named twice"); return; }
+                    advance(p);
+                    count = 0;
+                    while (p->status == DB_OK) {
+                        if (count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many columns"); return; }
+                        columns[count++] = identifier(p);
+                        if (p->token != TK_COMMA) break;
+                        advance(p);
+                    }
+                    expect(p, TK_RPAREN);
+                    if (p->status != DB_OK) return;
+                    g->columns[g->count] = (char **)db_arena_alloc(p->stmt, count * sizeof(char *));
+                    if (!g->columns[g->count]) { p->status = db_alloc_error(p->stmt->db); return; }
+                    memcpy(g->columns[g->count], columns, count * sizeof(char *));
+                    g->column_counts[g->count] = count;
+                    words[n] = -words[n];
+                }
+            } else names[n] = identifier(p);
+            if (p->status != DB_OK) return;
+            if (words[n] > 0 && (privileges & words[n])) { parse_fail(p, DB_SYNTAX, "a privilege is named twice"); return; }
+            if (words[n] > 0) privileges |= words[n];
+            if (words[n]) {
+                if (g->count == PRIV_COUNT) { parse_fail(p, DB_SYNTAX, "a privilege is named twice"); return; }
+                g->privileges[g->count++] = words[n] < 0 ? -words[n] : words[n];
+            }
+            n++;
+            if (p->token != TK_COMMA) break;
+            advance(p);
+        }
+    }
+    if (p->status != DB_OK) return;
+    if (take_keyword(p, "on")) {
+        for (i = 0; i < n; i++)
+            if (!words[i]) { parse_fail(p, DB_SYNTAX, "expected a privilege"); return; }
+        grant_object(p, g);
+        if (p->status != DB_OK) return;
+        if (g->all) {
+            /* Every privilege the object has. */
+            static const int all_of[4][7] = {
+                {PRIV_SELECT, PRIV_INSERT, PRIV_UPDATE, PRIV_DELETE, PRIV_REFERENCES, PRIV_TRIGGER, 0},
+                {PRIV_USAGE, 0}, {PRIV_USAGE, 0}, {PRIV_EXECUTE, 0}
+            };
+            const int *list;
+            list = all_of[g->kind == 'T' ? 0 : g->kind == 'S' ? 1 : g->kind == 'D' ? 2 : 3];
+            for (i = 0; list[i]; i++) g->privileges[g->count++] = list[i];
+        }
+        if (g->option == 2) { parse_fail(p, DB_SYNTAX, "ADMIN OPTION is a role's"); return; }
+    } else {
+        if (g->all) { parse_fail(p, DB_SYNTAX, "expected ON"); return; }
+        /* Roles: a privilege's word names a role here. */
+        for (i = 0; i < n; i++)
+            if (words[i] < 0) { parse_fail(p, DB_SYNTAX, "expected ON"); return; }
+        g->roles = 1;
+        g->count = 0;
+        g->names = (char **)db_arena_alloc(p->stmt, (n + 1) * sizeof(char *));
+        if (!g->names) { p->status = db_alloc_error(p->stmt->db); return; }
+        memcpy(g->names, names, n * sizeof(char *));
+        g->name_count = n;
+        if (g->option == 1) { parse_fail(p, DB_SYNTAX, "GRANT OPTION is a privilege's"); return; }
+    }
+    expect_keyword(p, revoke ? "from" : "to");
+    n = 0;
+    while (p->status == DB_OK) {
+        if (n == GRANT_LIST) { parse_fail(p, DB_LIMIT, "too many grantees"); return; }
+        names[n++] = grantee_name(p);
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    if (p->status != DB_OK) return;
+    g->grantees = (char **)db_arena_alloc(p->stmt, n * sizeof(char *));
+    if (!g->grantees) { p->status = db_alloc_error(p->stmt->db); return; }
+    memcpy(g->grantees, names, n * sizeof(char *));
+    g->grantee_count = n;
+    if (!revoke && take_keyword(p, "with")) {
+        if (take_keyword(p, "grant")) {
+            if (g->roles) { parse_fail(p, DB_SYNTAX, "GRANT OPTION is a privilege's"); return; }
+            g->option = 1;
+        } else {
+            expect_keyword(p, "admin");
+            if (p->status == DB_OK && !g->roles) { parse_fail(p, DB_SYNTAX, "ADMIN OPTION is a role's"); return; }
+            g->option = 2;
+        }
+        expect_keyword(p, "option");
+    }
+    if (take_keyword(p, "granted")) {
+        expect_keyword(p, "by");
+        if (take_keyword(p, "current_user")) g->granted_by = 1;
+        else if (take_keyword(p, "current_role")) g->granted_by = 2;
+        else parse_fail(p, DB_SYNTAX, "expected CURRENT_USER or CURRENT_ROLE");
+    }
+    if (revoke) {
+        if (take_keyword(p, "cascade")) g->cascade = 1;
+        else take_keyword(p, "restrict");
+    }
+}
+
+/* CREATE ROLE r [WITH ADMIN {CURRENT_USER | CURRENT_ROLE}], DROP ROLE r. */
+static void role_statement(parser_t *p, int drop)
+{
+    db_grant_stmt_t *g;
+    g = (db_grant_stmt_t *)db_arena_alloc(p->stmt, sizeof(*g));
+    if (!g) { p->status = db_alloc_error(p->stmt->db); return; }
+    memset(g, 0, sizeof(*g));
+    p->stmt->kind = ST_AUTHORIZATION;
+    p->stmt->grant = g;
+    g->action = drop ? AUTH_DROP_ROLE : AUTH_CREATE_ROLE;
+    g->names = (char **)db_arena_alloc(p->stmt, sizeof(char *));
+    if (!g->names) { p->status = db_alloc_error(p->stmt->db); return; }
+    g->names[0] = identifier(p);
+    g->name_count = 1;
+    if (!drop && take_keyword(p, "with")) {
+        expect_keyword(p, "admin");
+        if (take_keyword(p, "current_user")) g->granted_by = 1;
+        else if (take_keyword(p, "current_role")) g->granted_by = 2;
+        else parse_fail(p, DB_SYNTAX, "expected CURRENT_USER or CURRENT_ROLE");
+    }
+}
+
 static void create_schema(parser_t *p)
 {
     db_column_t column;
@@ -9788,9 +10051,8 @@ static void create_schema(parser_t *p)
     elements = NULL;
     count = 0;
     while (p->status == DB_OK && p->token != TK_END && p->token != TK_SEMI) {
-        if (!keyword(p, "create")) {
-            parse_fail(p, DB_SYNTAX, keyword(p, "grant") ? "GRANT is not supported" :
-                       "expected a schema element (CREATE ...)");
+        if (!keyword(p, "create") && !keyword(p, "grant")) {
+            parse_fail(p, DB_SYNTAX, "expected a schema element (CREATE ... or GRANT ...)");
             return;
         }
         begin = p->start;
@@ -9901,10 +10163,13 @@ static void parse_statement(parser_t *pp)
     }
     if (starts_query(&p) || keyword(&p,"values") || p.token == TK_LPAREN)
         read_query(&p);
+    else if (!stmt->explain_only && take_keyword(&p, "grant")) grant_statement(&p, 0);
+    else if (!stmt->explain_only && take_keyword(&p, "revoke")) grant_statement(&p, 1);
     else if (!stmt->explain_only && take_keyword(&p,"truncate")) {
         take_keyword(&p,"table");
         stmt->kind = ST_TRUNCATE;
         stmt->table_name = relation_name(&p, NULL);
+        if (p.status == DB_OK) db_require(stmt, stmt->table_name, NULL, PRIV_DELETE);
         if (take_keyword(&p,"continue")) expect_keyword(&p,"identity");
         else if (take_keyword(&p,"restart")) {
             expect_keyword(&p,"identity");
@@ -9928,6 +10193,8 @@ static void parse_statement(parser_t *pp)
             else take_keyword(&p, "restrict");
         } else if (take_keyword(&p, "schema")) {
             drop_schema(&p);
+        } else if (take_keyword(&p, "role")) {
+            role_statement(&p, 1);
         } else {
             stmt->drop_function = take_keyword(&p, "function");
             if (!stmt->drop_function) stmt->drop_trigger = take_keyword(&p, "trigger");
@@ -9998,6 +10265,7 @@ static void parse_statement(parser_t *pp)
             }
         } else if (take_keyword(&p, "view")) create_view(&p, 0);
         else if (take_keyword(&p, "schema")) create_schema(&p);
+        else if (take_keyword(&p, "role")) role_statement(&p, 0);
         else if (take_keyword(&p, "recursive")) {
             expect_keyword(&p, "view");
             if (p.status == DB_OK) create_view(&p, 1);

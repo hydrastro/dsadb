@@ -20,6 +20,8 @@ void db_undo_to(db_t *db, size_t count)
     db_key_t key;
     int domains;
     domains = 0;
+    /* Undone grants and roles: what the cache holds may be gone. */
+    if (ds_vec_size(&db->journal) > count) db_auth_changed(db);
     while (ds_vec_size(&db->journal) > count) {
         ds_vec_pop(&db->journal, &entry);
         t = entry.table;
@@ -175,18 +177,32 @@ db_status_t db_control(db_stmt_t *stmt)
         return DB_OK;
     }
     if (stmt->kind == ST_SET_SCHEMA) return db_set_schema(db, stmt->cursor_name);
+    if (stmt->kind == ST_AUTHORIZATION) return db_authorization(stmt);
     if (stmt->kind == ST_SET_AUTHORIZATION) {
-        /* SET SESSION AUTHORIZATION and SET ROLE name what CURRENT_USER
-         * and CURRENT_ROLE report; there are no privileges to change. */
+        /* SET SESSION AUTHORIZATION and SET ROLE (19.2, 19.3) change whose
+         * privileges apply: a role must be applicable to the user, and a
+         * new user starts with no role. */
         char **target;
+        char *copy;
+        if (stmt->cursor_flags && stmt->cursor_name) {
+            db_status_t status;
+            status = db_check_role(db, stmt->cursor_name);
+            if (status != DB_OK) return status;
+        }
+        copy = NULL;
+        if (stmt->cursor_name) {
+            copy = db_copy(db, stmt->cursor_name, strlen(stmt->cursor_name));
+            if (!copy) return db_alloc_error(db);
+        }
         target = stmt->cursor_flags ? &db->session_role : &db->session_user;
         db_free(db, *target);
-        *target = NULL;
-        db->resolution_serial++;
-        if (stmt->cursor_name) {
-            *target = db_copy(db, stmt->cursor_name, strlen(stmt->cursor_name));
-            if (!*target) return db_alloc_error(db);
+        *target = copy;
+        if (!stmt->cursor_flags) {
+            db_free(db, db->session_role);
+            db->session_role = NULL;
         }
+        db->resolution_serial++;
+        db_auth_changed(db);
         return DB_OK;
     }
     if (stmt->kind == ST_SET_TRANSACTION) {
