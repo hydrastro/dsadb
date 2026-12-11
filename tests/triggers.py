@@ -417,6 +417,19 @@ def fixed_cases(engine):
     ok("SELECT action_statement FROM information_schema.triggers WHERE trigger_name = 'a5'",
        [("INSERT INTO counts VALUES (1)",)])
     ok("SELECT COUNT(*) FROM information_schema.tables WHERE table_name LIKE 'a_'", [(0,)])
+    # A referential action sets only the referencing columns.
+    ok("CREATE TABLE boss (id INTEGER PRIMARY KEY)")
+    ok("CREATE TABLE crew (id INTEGER PRIMARY KEY, boss INTEGER REFERENCES boss (id) ON DELETE SET NULL "
+       "ON UPDATE CASCADE, pay INTEGER)")
+    ok("CREATE TABLE crew_log (what TEXT)")
+    ok("CREATE TRIGGER crew_pay AFTER UPDATE OF pay ON crew FOR EACH ROW INSERT INTO crew_log VALUES ('pay')")
+    ok("CREATE TRIGGER crew_boss AFTER UPDATE OF boss ON crew FOR EACH ROW INSERT INTO crew_log VALUES ('boss')")
+    ok("INSERT INTO boss VALUES (1), (2)")
+    ok("INSERT INTO crew VALUES (1, 1, 10), (2, 2, 20)")
+    ok("UPDATE boss SET id = 3 WHERE id = 1")
+    ok("DELETE FROM boss WHERE id = 2")
+    ok("UPDATE crew SET pay = 11 WHERE id = 1")
+    ok("SELECT what FROM crew_log", [("boss",), ("boss",), ("pay",)])
     return count[0]
 
 

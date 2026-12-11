@@ -70,6 +70,7 @@ least desirable retained row. All operator buffers use the database allocator.
 | `src/index.c` | Secondary indexes: hash-chained row slots, maintenance, lookups and integrity checks |
 | `src/regex.c` | XQuery regular expressions: parser, Pike VM, backtracking for back-references, the SQL regex functions |
 | `src/unicode_data.c` | Generated Unicode general categories and simple case mappings |
+| `src/unicode_norm.c` | Generated Unicode normalization tables: combining classes, decompositions, composites |
 | `src/interval.c` | INTERVAL types: parsing, formatting, qualifiers, arithmetic and EXTRACT |
 | `src/assertion.c` | Assertions: which ones a change must check, evaluation, deferral |
 | `src/domain.c` | Domains: inherited defaults, refresh after changes and undo, validation, loading |
@@ -183,6 +184,19 @@ RETURNING projections run on every written row and their cells are copied
 into rows the statement owns. Only then is the change published, so a
 failure in either leaves the table and journal unchanged. The statement
 then behaves like a query whose rows are those copies.
+
+## Data change delta tables
+
+A query with `OLD | NEW | FINAL TABLE (data change)` owns the change as a
+child statement that returns all its columns, materialized like any
+derived table when the query executes, so every other FROM item and
+subquery reads the tables afterwards. Because the query must not fail
+after its change is kept, the query runs to the end at execution, in a
+transaction of its own in autocommit, and its rows are copied into the
+statement; any error undoes to the mark taken before the change, and the
+caller fetches the copies. FINAL TABLE remembers the identifiers of the
+rows the change returned and, once its AFTER triggers and referential
+actions have run, compares them with the table.
 
 ## Sequences
 

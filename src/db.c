@@ -265,6 +265,7 @@ db_status_t db_statement_new(db_t *db, db_stmt_t **out)
     ds_vec_init(&stmt->domain_checks, sizeof(db_domain_rules_t), &db->context);
     ds_vec_init(&stmt->domain_rules, sizeof(db_stmt_t *), &db->context);
     ds_vec_init(&stmt->returned, sizeof(db_value_t *), &db->context);
+    ds_vec_init(&stmt->final_ids, sizeof(unsigned long), &db->context);
     ds_vec_init(&stmt->outer_refs, sizeof(db_outer_ref_t), &db->context);
     if (db->temp_directory) {
         stmt->temp_directory = db_arena_copy(stmt, db->temp_directory, strlen(db->temp_directory));
@@ -289,7 +290,7 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     status = db_statement_new(db, &stmt);
     if (status != DB_OK) return status;
     status = db_parse(stmt, sql, size);
-    if (status == DB_OK && db->read_store && stmt->kind != ST_SELECT)
+    if (status == DB_OK && db->read_store && (stmt->kind != ST_SELECT || stmt->has_delta))
         status = db_fail(db, DB_STATE, 0, "paged database is read-only");
     if (status == DB_OK) status = db_compile(stmt);
     if (status != DB_OK) { db_finalize(stmt); return status; }
@@ -625,6 +626,7 @@ static void restart_cursor(db_stmt_t *stmt)
     release_guard(stmt);
     clear_text_chunks(stmt);
     db_clear_returned(stmt);
+    stmt->buffered = 0;
     stmt->batch.row_count = 0;
     stmt->state = ST_READY;
     stmt->position = stmt->matched = stmt->emitted = stmt->changes = 0;
@@ -744,6 +746,7 @@ void db_finalize(db_stmt_t *stmt)
         db_finalize(*(db_stmt_t **)ds_vec_at(&stmt->domain_rules, i));
     ds_vec_destroy(&stmt->domain_rules);
     ds_vec_destroy(&stmt->returned);
+    ds_vec_destroy(&stmt->final_ids);
     for (i = 0; i < ds_vec_size(&stmt->outer_refs); i++)
         db_value_release(db, &((db_outer_ref_t *)ds_vec_at(&stmt->outer_refs, i))->value);
     ds_vec_destroy(&stmt->outer_refs);
@@ -1828,6 +1831,10 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offs
     if (d->recursive) return materialize_recursive(s, d);
     if (d->match) return db_match_materialize(s, d);
     status = db_execute_at(d->query, &s->clock_value);
+    if (status == DB_OK && d->query->delta == DELTA_FINAL) {
+        status = db_check_final(d->query, offset);
+        if (status != DB_OK) db_reset(d->query);
+    }
     if (status != DB_OK) return status;
     d->exists = 0;
     while ((status = db_next(d->query, &batch)) == DB_ROW) {
@@ -2729,6 +2736,11 @@ static db_status_t execute_merge(db_stmt_t *s)
                     db_row_destroy(db, row, width);
                     status = db_alloc_error(db);
                 }
+                /* A delta table's rows; inserts take the next identifiers. */
+                if (status == DB_OK && s->returning && s->delta != DELTA_OLD) {
+                    s->left_id = t->last_id + ds_vec_size(&inserts);
+                    status = db_return_row(s, row);
+                }
                 continue;
             }
             edit.position = pos;
@@ -2740,6 +2752,10 @@ static db_status_t execute_merge(db_stmt_t *s)
                 ds_vec_push(c->action == MERGE_UPDATE ? &updates.items : &deletes.items, &edit) != DS_OK) {
                 db_row_destroy(db, edit.after, width);
                 status = db_alloc_error(db);
+            }
+            if (status == DB_OK && s->returning && (s->delta == DELTA_OLD || c->action == MERGE_UPDATE)) {
+                s->left_id = db_slot(t, pos)->id;
+                status = db_return_row(s, s->delta == DELTA_OLD ? edit.before : edit.after);
             }
         }
     }
@@ -3343,6 +3359,11 @@ static size_t exact_row_slot(db_table_t *table, const db_value_t *bound)
     return db_compare_values(&id, bound) == 0 ? pos : DB_NONE;
 }
 
+size_t db_exact_row_slot(db_table_t *table, const db_value_t *bound)
+{
+    return exact_row_slot(table, bound);
+}
+
 static size_t resident_point_slot(db_stmt_t *s, const db_value_t *value)
 {
     db_key_t key;
@@ -3703,6 +3724,36 @@ static db_status_t start_series(db_stmt_t *s)
     return DB_OK;
 }
 
+static db_status_t fetch_batch(db_stmt_t *stmt, const db_batch_t **out);
+
+/* A query with a data change delta table is one statement: the change and
+ * the query succeed or fail together, in a transaction of their own when
+ * none is open. The whole result is computed here and fetched back. */
+static db_status_t execute_delta(db_stmt_t *stmt, const db_temporal_t *clock)
+{
+    db_t *db;
+    const db_batch_t *batch;
+    db_status_t status;
+    size_t mark;
+    int implicit;
+    db = stmt->db;
+    implicit = begin_implicit(db);
+    mark = ds_vec_size(&db->journal);
+    stmt->delta_running = 1;
+    status = db_execute_at(stmt, clock);
+    stmt->delta_running = 0;
+    while (status == DB_OK && (status = fetch_batch(stmt, &batch)) == DB_ROW) status = db_buffer_batch(stmt, batch);
+    if (status == DB_DONE) status = DB_OK;
+    status = end_implicit(db, implicit, mark, status);
+    if (status != DB_OK) {
+        db_reset(stmt);
+        return status;
+    }
+    stmt->buffered = 1;
+    stmt->state = ST_RUNNING;
+    return DB_OK;
+}
+
 db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
 {
     size_t i;
@@ -3710,6 +3761,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     const db_expr_t *lower, *upper;
     db_status_t status;
     if (stmt == NULL) return DB_ERROR;
+    if (stmt->has_delta && !stmt->delta_running && !stmt->explain_only) return execute_delta(stmt, clock);
     restart_cursor(stmt); db_clear_error(stmt->db);
     if (db_check_usable(stmt->db) != DB_OK) return stmt->db->error.code;
     if (stmt->uses_sample) {
@@ -3960,7 +4012,7 @@ static db_status_t fetch_batch(db_stmt_t *stmt, const db_batch_t **out)
         status = probe_query(stmt);
         if (status != DB_OK) goto failed;
     }
-    if (stmt->returning) status = fetch_returned(stmt);
+    if (stmt->returning || stmt->buffered) status = fetch_returned(stmt);
     else if (stmt->point_columns) status=fetch_point(stmt);
     else if (stmt->values_query && !ds_vec_size(&stmt->order)) status = fetch_values(stmt);
     else status = db_fetch_select(stmt);

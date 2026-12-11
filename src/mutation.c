@@ -301,6 +301,7 @@ db_status_t db_return_row(db_stmt_t *s, const db_value_t *row)
     db_status_t status;
     size_t i, width;
     width = ds_vec_size(&s->projections);
+    if (s->delta == DELTA_FINAL && ds_vec_push(&s->final_ids, &s->left_id) != DS_OK) return db_alloc_error(s->db);
     out = (db_value_t *)db_calloc(s->db, width, sizeof(*out));
     if (!out) return db_alloc_error(s->db);
     if (ds_vec_push(&s->returned, &out) != DS_OK) {
@@ -325,7 +326,55 @@ void db_clear_returned(db_stmt_t *s)
         db_row_destroy(s->db, *(db_value_t **)ds_vec_at(&s->returned, i), width);
     ds_vec_destroy(&s->returned);
     ds_vec_init(&s->returned, sizeof(db_value_t *), &s->db->context);
+    ds_vec_clear(&s->final_ids);
     s->returned_position = 0;
+}
+
+/* Keep a batch of the statement's result (a query with a delta table). */
+db_status_t db_buffer_batch(db_stmt_t *s, const db_batch_t *batch)
+{
+    db_value_t *out, value;
+    db_status_t status;
+    size_t i, j;
+    for (i = 0; i < batch->row_count; i++) {
+        out = (db_value_t *)db_calloc(s->db, batch->column_count, sizeof(*out));
+        if (!out) return db_alloc_error(s->db);
+        if (ds_vec_push(&s->returned, &out) != DS_OK) {
+            db_free(s->db, out);
+            return db_alloc_error(s->db);
+        }
+        for (j = 0; j < batch->column_count; j++) {
+            status = db_vector_cell(s->db, &batch->columns[j], i, &value);
+            if (status == DB_OK) status = own_value(s->db, &value, &out[j]);
+            if (status != DB_OK) return status;
+        }
+    }
+    return DB_OK;
+}
+
+/* FINAL TABLE: the rows the change returned must still be as it left them
+ * after its AFTER triggers and referential actions. */
+db_status_t db_check_final(db_stmt_t *s, size_t offset)
+{
+    db_projection_t *projection;
+    db_value_t id, value, *row;
+    db_row_slot_t *slot;
+    db_status_t status;
+    size_t i, j, position;
+    for (i = 0; i < ds_vec_size(&s->returned); i++) {
+        row = *(db_value_t **)ds_vec_at(&s->returned, i);
+        id = db_row_id_value(*(unsigned long *)ds_vec_at(&s->final_ids, i));
+        position = db_exact_row_slot(s->table, &id);
+        slot = position == DB_NONE ? NULL : db_slot(s->table, position);
+        for (j = 0; slot && j < ds_vec_size(&s->projections); j++) {
+            projection = (db_projection_t *)ds_vec_at(&s->projections, j);
+            status = db_eval(s, projection->program, slot->row, &value);
+            if (status != DB_OK) return status;
+            if (db_compare_values(&value, &row[j])) slot = NULL;
+        }
+        if (!slot) return db_fail(s->db, DB_STATE, offset, "a trigger or referential action changed a row of FINAL TABLE");
+    }
+    return DB_OK;
 }
 
 static db_status_t updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned char *assigned)
@@ -416,7 +465,7 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
         if (DB_INTERRUPTED(stmt->db)) { status = DB_CANCELLED; break; }
         e = (db_edit_t *)ds_vec_at(&change->items, pos);
         stmt->left_id = db_slot(stmt->table, e->position)->id;
-        status = db_return_row(stmt, stmt->kind == ST_DELETE ? e->before : e->after);
+        status = db_return_row(stmt, stmt->kind == ST_DELETE || stmt->delta == DELTA_OLD ? e->before : e->after);
     }
     if (status == DB_OK) status = db_apply_edits(stmt->db, change, 0);
     if (status != DB_OK) db_release_change(stmt->db, change, 0);

@@ -617,6 +617,12 @@ static db_type_t temporal_keyword(const parser_t *p)
     return DB_NULL;
 }
 
+static int session_value(const parser_t *p)
+{
+    return keyword(p, "current_user") || keyword(p, "session_user") || keyword(p, "system_user") ||
+           keyword(p, "current_role") || keyword(p, "current_schema") || keyword(p, "current_catalog");
+}
+
 static db_type_t clock_keyword(const parser_t *p)
 {
     if (keyword(p,"current_date")) return DB_DATE;
@@ -740,6 +746,8 @@ static int temporal_literal(parser_t *p, db_value_t *out)
 static void column_type(parser_t *p, db_column_t *column);
 static db_table_t *domain_type(parser_t *p, db_column_t *column);
 static int match_predicate_follows(const parser_t *p);
+static int normal_form(parser_t *p);
+static void chain_clause(parser_t *p);
 static db_expr_t *match_predicate(parser_t *p, db_expr_t *row, size_t width, size_t offset);
 static int function_call(parser_t *p, db_expr_t *expr);
 static int pattern_call(parser_t *p, db_expr_t *expr);
@@ -1065,6 +1073,21 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         add_arg(expr,&tail,expression(p,0));
         if (take_keyword(p,"for")) add_arg(expr,&tail,expression(p,0));
         expect(p,TK_RPAREN);
+        return 1;
+    }
+    if (!strcmp(expr->name, "normalize")) {
+        /* NORMALIZE(text [, NFC | NFD | NFKC | NFKD]) (SQL:2023 T061). */
+        advance(p);
+        expr->op = OP_NORMALIZE;
+        expr->index = 1;
+        expr->left = expression(p, 0);
+        expr->value.u.basic.integer = 0;
+        if (p->status == DB_OK && p->token == TK_COMMA) {
+            advance(p);
+            expr->value.u.basic.integer = normal_form(p);
+            if (expr->value.u.basic.integer < 0) parse_fail(p, DB_SYNTAX, "expected NFC, NFD, NFKC or NFKD");
+        }
+        expect(p, TK_RPAREN);
         return 1;
     }
     if (!strcmp(expr->name, "trim")) {
@@ -1848,6 +1871,14 @@ static db_expr_t *prefix(parser_t *p)
         expr->value.u.basic.text.data = string_literal(p, &expr->value.u.basic.text.size);
     } else if (temporal_literal(p,&expr->value)) {
         return expr;
+    } else if (session_value(p)) {
+        /* CURRENT_USER and its kin: one embedded user, catalog and schema. */
+        expr->value.type = DB_TEXT;
+        expr->value.u.basic.text.data = keyword(p, "current_catalog") ? "dsadb" :
+                                        keyword(p, "current_schema") ? "public" : "dsadb";
+        expr->value.u.basic.text.size = strlen(expr->value.u.basic.text.data);
+        if (keyword(p, "current_role")) expr->value.type = DB_NULL;
+        advance(p);
     } else if (clock_keyword(p) != DB_NULL) {
         expr->op = OP_CLOCK;
         expr->value.type = clock_keyword(p);
@@ -1997,6 +2028,15 @@ static db_expr_t *prefix(parser_t *p)
         }
     } else parse_fail(p, DB_SYNTAX, "expected expression");
     return expr;
+}
+
+/* NFC, NFD, NFKC or NFKD: 0 to 3, or -1. */
+static int normal_form(parser_t *p)
+{
+    static const char *const forms[] = { "nfc", "nfd", "nfkc", "nfkd" };
+    int i;
+    for (i = 0; i < 4; i++) if (take_keyword(p, forms[i])) return i;
+    return -1;
 }
 
 static int infix(parser_t *p, db_op_t *op)
@@ -2163,6 +2203,23 @@ static db_expr_t *expression(parser_t *p, int minimum)
                 expect_keyword(p, "from");
                 op = negated ? OP_NOT_DISTINCT : OP_DISTINCT;
                 right = expression(p, precedence + 1);
+            } else if (keyword(p, "normalized") || keyword(p, "nfc") || keyword(p, "nfd") || keyword(p, "nfkc") ||
+                       keyword(p, "nfkd")) {
+                /* text IS [NOT] [form] NORMALIZED (SQL:2023 T061). */
+                parent = node(p, OP_IS_NORMALIZED, offset);
+                if (parent == NULL) break;
+                parent->value.u.basic.integer = keyword(p, "normalized") ? 0 : normal_form(p);
+                expect_keyword(p, "normalized");
+                parent->index = 1;
+                parent->left = left;
+                left = parent;
+                if (negated) {
+                    parent = node(p, OP_NOT, offset);
+                    if (parent == NULL) break;
+                    parent->left = left;
+                    left = parent;
+                }
+                continue;
             } else if (take_keyword(p, "true")) op = negated ? OP_IS_NOT_TRUE : OP_IS_TRUE;
             else if (take_keyword(p, "false")) op = negated ? OP_IS_NOT_FALSE : OP_IS_FALSE;
             else if (take_keyword(p, "unknown")) op = negated ? OP_IS_NOT_UNKNOWN : OP_IS_UNKNOWN;
@@ -3284,7 +3341,8 @@ static db_table_t *domain_type(parser_t *p, db_column_t *column)
     return p->status == DB_OK ? *found : NULL;
 }
 
-/* A column of a domain without a DEFAULT of its own takes the domain's. */
+/* ADD COLUMN of a domain without a DEFAULT of its own: the domain's fills
+ * the existing rows. (CREATE TABLE borrows it when it runs.) */
 static void inherit_default(parser_t *p, db_column_t *column)
 {
     db_domain_def_t *def;
@@ -4103,6 +4161,83 @@ static void identity_column(parser_t *p, db_column_t *column)
     p->stmt->identity_column = ds_vec_size(&p->stmt->columns);
 }
 
+/* LIKE source [{INCLUDING | EXCLUDING} {DEFAULTS | CONSTRAINTS | GENERATED
+ * | ALL}] ... (T171, T173): the source's columns with their types, domains
+ * and NOT NULL, and optionally its own defaults, CHECK constraints and
+ * generation expressions. Read now, as the statement is prepared. */
+static void like_clause(parser_t *p)
+{
+    db_table_t **found;
+    db_column_t column, *from;
+    db_check_def_t check;
+    db_generated_def_t gen;
+    const char *key;
+    char *name;
+    size_t i, first;
+    int defaults, constraints, generated, including;
+    name = relation_name(p, NULL);
+    if (p->status != DB_OK) return;
+    key = name;
+    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+    if (!found || (*found)->sequence || db_is_function(*found) || db_is_trigger(*found) ||
+        db_is_domain(*found) || db_is_assertion(*found)) {
+        parse_fail(p, DB_NOT_FOUND, "LIKE needs a table or view"); return;
+    }
+    defaults = constraints = generated = 0;
+    while (keyword(p, "including") || keyword(p, "excluding")) {
+        including = keyword(p, "including");
+        advance(p);
+        if (take_keyword(p, "defaults")) defaults = including;
+        else if (take_keyword(p, "constraints")) constraints = including;
+        else if (take_keyword(p, "generated")) generated = including;
+        else if (take_keyword(p, "all")) defaults = constraints = generated = including;
+        else { parse_fail(p, DB_SYNTAX, "expected DEFAULTS, CONSTRAINTS, GENERATED or ALL"); return; }
+    }
+    first = ds_vec_size(&p->stmt->columns);
+    for (i = 0; p->status == DB_OK && i < ds_vec_size(&(*found)->columns); i++) {
+        from = (db_column_t *)ds_vec_at(&(*found)->columns, i);
+        column = *from;
+        column.primary = 0;
+        column.name = db_arena_copy(p->stmt, from->name, strlen(from->name));
+        column.domain = from->domain ? db_arena_copy(p->stmt, from->domain, strlen(from->domain)) : NULL;
+        if (!column.name || (from->domain && !column.domain)) { p->status = db_alloc_error(p->stmt->db); return; }
+        if (!defaults || from->domain_default) {
+            column.has_default = column.clock_default = column.domain_default = 0;
+            db_value_clear(&column.default_value);
+        } else if (column.has_default && column.default_value.type == DB_TEXT) {
+            column.default_value.u.basic.text.data =
+                db_arena_copy(p->stmt, from->default_value.u.basic.text.data, from->default_value.u.basic.text.size);
+            if (!column.default_value.u.basic.text.data) { p->status = db_alloc_error(p->stmt->db); return; }
+        }
+        add_column(p, &column);
+    }
+    for (i = 0; constraints && p->status == DB_OK && i < ds_vec_size(&(*found)->checks); i++) {
+        db_check_t *source;
+        source = (db_check_t *)ds_vec_at(&(*found)->checks, i);
+        memset(&check, 0, sizeof(check));
+        check.offset = p->start;
+        check.name = db_arena_copy(p->stmt, source->name, strlen(source->name));
+        check.text = db_arena_copy(p->stmt, source->text, strlen(source->text));
+        if (!check.name || !check.text) { p->status = db_alloc_error(p->stmt->db); return; }
+        if (ds_vec_size(&p->stmt->check_defs) == DB_MAX_CHECKS) { parse_fail(p, DB_LIMIT, "too many CHECK constraints"); return; }
+        p->status = db_parse_expression(p->stmt, check.text, &check.expr);
+        if (p->status == DB_OK && ds_vec_push(&p->stmt->check_defs, &check) != DS_OK)
+            p->status = db_alloc_error(p->stmt->db);
+    }
+    for (i = 0; generated && p->status == DB_OK && i < ds_vec_size(&(*found)->generated); i++) {
+        db_generated_t *source;
+        source = (db_generated_t *)ds_vec_at(&(*found)->generated, i);
+        memset(&gen, 0, sizeof(gen));
+        gen.column = first + source->column;
+        gen.offset = p->start;
+        gen.text = db_arena_copy(p->stmt, source->text, strlen(source->text));
+        if (!gen.text) { p->status = db_alloc_error(p->stmt->db); return; }
+        p->status = db_parse_expression(p->stmt, gen.text, &gen.expr);
+        if (p->status == DB_OK && ds_vec_push(&p->stmt->generated_defs, &gen) != DS_OK)
+            p->status = db_alloc_error(p->stmt->db);
+    }
+}
+
 static void create_table(parser_t *p)
 {
     db_column_t column;
@@ -4173,6 +4308,17 @@ static void create_table(parser_t *p)
             }
         }
         if (constraint) { parse_fail(p, DB_SYNTAX, "expected CHECK, UNIQUE, PRIMARY KEY or FOREIGN KEY"); return; }
+        if (keyword(p, "like")) {
+            look = *p;
+            advance(&look);
+            if (look.token == TK_NAME && !keyword(&look, "integer") && look.status == DB_OK) {
+                advance(p);
+                like_clause(p);
+                if (p->status != DB_OK || p->token != TK_COMMA) break;
+                advance(p);
+                continue;
+            }
+        }
         memset(&column, 0, sizeof(column));
         column.name = identifier(p);
         column_type(p, &column);
@@ -4201,7 +4347,6 @@ static void create_table(parser_t *p)
             }
         }
         if (p->status != DB_OK) break;
-        inherit_default(p, &column);
         add_column(p, &column);
         if (p->status != DB_OK) return;
         if (p->token != TK_COMMA) break;
@@ -4295,6 +4440,26 @@ static void insert_rows(parser_t *p)
             parse_fail(p, DB_TYPE, "VALUES rows must have the same width");
         if (p->token != TK_COMMA) break;
         advance(p);
+    }
+}
+
+static void conflict_update(parser_t *p);
+static void merge_statement(parser_t *p);
+
+static void conflict_clause(parser_t *p)
+{
+    if (p->status == DB_OK && p->stmt->view_table && keyword(p, "on"))
+        parse_fail(p, DB_SYNTAX, "ON CONFLICT is not supported through a view");
+    if (p->status == DB_OK && take_keyword(p, "on")) {
+        expect_keyword(p, "conflict");
+        if (p->token == TK_LPAREN) {
+            advance(p);
+            p->stmt->conflict_column = identifier(p);
+            expect(p, TK_RPAREN);
+        }
+        expect_keyword(p, "do");
+        if (take_keyword(p, "nothing")) p->stmt->skip_conflict = 1;
+        else conflict_update(p);
     }
 }
 
@@ -5058,6 +5223,88 @@ static db_derived_t *derived_source(parser_t *p, char **alias, int named, int re
         d->query->plan = plan;
     }
     return d;
+}
+
+/* {OLD | NEW | FINAL} TABLE (data change): a data change delta table. */
+static int delta_follows(const parser_t *p)
+{
+    parser_t look;
+    if (!keyword(p, "old") && !keyword(p, "new") && !keyword(p, "final")) return 0;
+    look = *p;
+    advance(&look);
+    return take_keyword(&look, "table");
+}
+
+/* The data change (INSERT, UPDATE, DELETE or MERGE) is a statement of its
+ * own that returns every column of the rows it changes: as they were
+ * before it for OLD TABLE, as it left them for NEW and FINAL TABLE. It runs
+ * when the enclosing query does, and its rows form a derived table. */
+static db_derived_t *delta_source(parser_t *p, char **alias)
+{
+    db_derived_t *d, **tail;
+    db_stmt_t *outer;
+    db_projection_t projection;
+    char *names[DB_MAX_COLUMNS];
+    size_t n;
+    int which, kind;
+    which = keyword(p, "old") ? DELTA_OLD : keyword(p, "new") ? DELTA_NEW : DELTA_FINAL;
+    advance(p);
+    expect_keyword(p, "table");
+    expect(p, TK_LPAREN);
+    if (p->status != DB_OK) return NULL;
+    if (p->in_function) { parse_fail(p, DB_TYPE, "a function cannot modify SQL data"); return NULL; }
+    if (p->query_depth) {
+        parse_fail(p, DB_SYNTAX, "a delta table must be in the FROM clause of the outermost query");
+        return NULL;
+    }
+    if (++p->queries > 64) { parse_fail(p, DB_LIMIT, "too many nested queries"); return NULL; }
+    d = (db_derived_t *)db_arena_alloc(p->stmt, sizeof(*d));
+    if (!d) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    tail = &p->stmt->sources;
+    while (*tail) tail = &(*tail)->next;
+    *tail = d;
+    d->preceding = ds_vec_size(&p->stmt->parameters);
+    outer = p->stmt;
+    p->status = db_statement_new(outer->db, &d->query);
+    if (p->status != DB_OK) return NULL;
+    p->query_depth++;
+    p->stmt = d->query;
+    if (take_keyword(p, "insert")) {
+        insert_rows(p);
+        conflict_clause(p);
+    } else if (take_keyword(p, "update")) modify_rows(p, ST_UPDATE);
+    else if (take_keyword(p, "delete")) modify_rows(p, ST_DELETE);
+    else if (take_keyword(p, "merge")) merge_statement(p);
+    else parse_fail(p, DB_SYNTAX, "expected INSERT, UPDATE, DELETE or MERGE");
+    kind = p->stmt->kind;
+    if (p->status == DB_OK && (which == DELTA_OLD ? kind == ST_INSERT : kind == ST_DELETE))
+        parse_fail(p, DB_SYNTAX, which == DELTA_OLD ? "OLD TABLE needs UPDATE or DELETE" :
+                   "NEW and FINAL TABLE need INSERT or UPDATE");
+    if (p->status == DB_OK && p->stmt->instead)
+        parse_fail(p, DB_TYPE, "a delta table cannot change a view through INSTEAD OF triggers");
+    if (p->status == DB_OK) {
+        memset(&projection, 0, sizeof(projection));
+        projection.expr = node(p, OP_STAR, p->start);
+        projection.name = "*";
+        p->stmt->star = 1;
+        p->stmt->returning = 1;
+        p->stmt->delta = which;
+        if (projection.expr && ds_vec_push(&p->stmt->projections, &projection) != DS_OK)
+            p->status = db_alloc_error(p->stmt->db);
+    }
+    if (p->status == DB_OK) p->status = db_compile(p->stmt);
+    p->stmt = outer;
+    p->query_depth--;
+    expect(p, TK_RPAREN);
+    if (p->status != DB_OK) return NULL;
+    d->parameters = db_parameter_count(d->query);
+    if (d->query->uses_clock) p->stmt->uses_clock = 1;
+    p->stmt->has_delta = 1;
+    *alias = table_alias(p);
+    if (!*alias) { parse_fail(p, DB_SYNTAX, "derived table requires an alias"); return NULL; }
+    n = derived_names(p, names);
+    if (p->status == DB_OK) p->status = db_derived_schema(d, *alias, names, n);
+    return p->status == DB_OK ? d : NULL;
 }
 
 /* A view reads like a derived table: its stored query is parsed as a
@@ -5993,8 +6240,8 @@ static void from_clause(parser_t *p)
         match_source(p);
         if (p->status != DB_OK) return;
     } else {
-        if (p->token == TK_LPAREN) {
-            s->left_derived = derived_source(p, &s->alias, 0, 0);
+        if (p->token == TK_LPAREN || delta_follows(p)) {
+            s->left_derived = p->token == TK_LPAREN ? derived_source(p, &s->alias, 0, 0) : delta_source(p, &s->alias);
             if (p->status != DB_OK) return;
             s->table_name = s->alias;
         } else {
@@ -6095,8 +6342,8 @@ static void from_clause(parser_t *p)
             join.lateral_refs = outer_operands(p, join.derived, NULL);
             if (p->status != DB_OK) return;
             join.lateral_stale = 1;
-        } else if (p->token == TK_LPAREN) {
-            join.derived = derived_source(p, &join.alias, 0, 0);
+        } else if (p->token == TK_LPAREN || delta_follows(p)) {
+            join.derived = p->token == TK_LPAREN ? derived_source(p, &join.alias, 0, 0) : delta_source(p, &join.alias);
             if (p->status != DB_OK) return;
             join.name = join.alias;
         } else {
@@ -6996,13 +7243,14 @@ static void transaction_statement(parser_t *p)
     } else if (take_keyword(p, "commit") || take_keyword(p, "end")) {
         if (!take_keyword(p, "work")) take_keyword(p, "transaction");
         s->kind = ST_COMMIT;
+        chain_clause(p);
     } else if (take_keyword(p, "rollback")) {
         if (!take_keyword(p, "work")) take_keyword(p, "transaction");
         s->kind = ST_ROLLBACK;
         if (take_keyword(p, "to")) {
             take_keyword(p, "savepoint");
             s->kind = ST_ROLLBACK_TO; s->savepoint_name = identifier(p);
-        }
+        } else chain_clause(p);
     } else if (take_keyword(p, "savepoint")) {
         s->kind = ST_SAVEPOINT; s->savepoint_name = identifier(p);
     } else if (take_keyword(p, "release")) {
@@ -7011,6 +7259,14 @@ static void transaction_statement(parser_t *p)
     } else if (take_keyword(p, "checkpoint")) s->kind = ST_CHECKPOINT;
     else if (take_keyword(p, "vacuum")) s->kind = ST_VACUUM;
     else parse_fail(p, DB_SYNTAX, "unknown SQL statement");
+}
+
+/* AND [NO] CHAIN (T261): a new transaction with the same access mode. */
+static void chain_clause(parser_t *p)
+{
+    if (!take_keyword(p, "and")) return;
+    p->stmt->chain = !take_keyword(p, "no");
+    expect_keyword(p, "chain");
 }
 
 static size_t merge_column(parser_t *p, db_expr_t *expr)
@@ -7245,9 +7501,8 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
                 stmt->if_exists = 1;
             }
             stmt->table_name = relation_name(&p, NULL);
-            if (stmt->drop_domain && take_keyword(&p, "cascade"))
-                parse_fail(&p, DB_SYNTAX, "DROP DOMAIN ... CASCADE is not supported");
-            else if (stmt->drop_domain) take_keyword(&p, "restrict");
+            if (take_keyword(&p, "cascade")) parse_fail(&p, DB_SYNTAX, "DROP ... CASCADE is not supported");
+            else take_keyword(&p, "restrict");
         }
     } else if (!stmt->explain_only && take_keyword(&p, "alter")) {
         if (take_keyword(&p, "domain")) alter_domain(&p);
@@ -7294,19 +7549,7 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
     }
     else if (!stmt->explain_only && take_keyword(&p, "insert")) {
         insert_rows(&p);
-        if (p.status == DB_OK && stmt->view_table && keyword(&p, "on"))
-            parse_fail(&p, DB_SYNTAX, "ON CONFLICT is not supported through a view");
-        if (p.status == DB_OK && take_keyword(&p, "on")) {
-            expect_keyword(&p, "conflict");
-            if (p.token == TK_LPAREN) {
-                advance(&p);
-                stmt->conflict_column = identifier(&p);
-                expect(&p, TK_RPAREN);
-            }
-            expect_keyword(&p, "do");
-            if (take_keyword(&p, "nothing")) stmt->skip_conflict = 1;
-            else conflict_update(&p);
-        }
+        conflict_clause(&p);
     }
     else if (!stmt->explain_only && take_keyword(&p, "update")) modify_rows(&p, ST_UPDATE);
     else if (!stmt->explain_only && take_keyword(&p, "merge")) merge_statement(&p);

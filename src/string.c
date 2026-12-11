@@ -422,3 +422,161 @@ invalid_hex:
 too_large:
     return db_fail(s->db,DB_LIMIT,ins->offset,"string result exceeds host size");
 }
+
+/* ---- Unicode normalization (UAX #15) --------------------------------- */
+
+#define HANGUL_S 0xAC00UL
+#define HANGUL_L 0x1100UL
+#define HANGUL_V 0x1161UL
+#define HANGUL_T 0x11A7UL
+#define HANGUL_COUNT 11172UL
+#define HANGUL_N 588UL                 /* V count 21 times T count 28 */
+
+static int combining_class(unsigned long c)
+{
+    size_t lo, hi, mid;
+    lo = 0;
+    hi = db_ccc_runs;
+    while (hi - lo > 1) {
+        mid = lo + (hi - lo) / 2;
+        if (db_ccc_start[mid] <= c) lo = mid;
+        else hi = mid;
+    }
+    return db_ccc_value[lo];
+}
+
+static int find_char(const unsigned long *chars, size_t count, unsigned long c, size_t *at)
+{
+    size_t lo, hi, mid;
+    lo = 0;
+    hi = count;
+    while (lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        if (chars[mid] < c) lo = mid + 1;
+        else hi = mid;
+    }
+    *at = lo;
+    return lo < count && chars[lo] == c;
+}
+
+/* The full decomposition of c into out (NULL: only count it). */
+static size_t decompose_char(unsigned long c, int compat, unsigned long *out)
+{
+    db_text_t text;
+    size_t i, at, n;
+    if (c >= HANGUL_S && c < HANGUL_S + HANGUL_COUNT) {
+        c -= HANGUL_S;
+        if (out) {
+            out[0] = HANGUL_L + c / HANGUL_N;
+            out[1] = HANGUL_V + c % HANGUL_N / 28;
+            if (c % 28) out[2] = HANGUL_T + c % 28;
+        }
+        return c % 28 ? 3 : 2;
+    }
+    if (compat && find_char(db_compat_char, db_compat_count, c, &i)) {
+        text.data = (const char *)db_compat_pool + db_compat_offset[i];
+        text.size = (size_t)(db_compat_offset[i + 1] - db_compat_offset[i]);
+    } else if (find_char(db_canonical_char, db_canonical_count, c, &i)) {
+        text.data = (const char *)db_canonical_pool + db_canonical_offset[i];
+        text.size = (size_t)(db_canonical_offset[i + 1] - db_canonical_offset[i]);
+    } else {
+        if (out) out[0] = c;
+        return 1;
+    }
+    for (at = n = 0; at < text.size; n++) {
+        c = next_code(&text, &at);
+        if (out) out[n] = c;
+    }
+    return n;
+}
+
+/* The primary composite of a starter and a following character, or 0. */
+static unsigned long compose_pair(unsigned long first, unsigned long second)
+{
+    size_t lo, hi, mid;
+    const db_composite_t *e;
+    if (first >= HANGUL_L && first < HANGUL_L + 19 && second >= HANGUL_V && second < HANGUL_V + 21)
+        return HANGUL_S + ((first - HANGUL_L) * 21 + second - HANGUL_V) * 28;
+    if (first >= HANGUL_S && first < HANGUL_S + HANGUL_COUNT && (first - HANGUL_S) % 28 == 0 &&
+        second > HANGUL_T && second < HANGUL_T + 28)
+        return first + second - HANGUL_T;
+    lo = 0;
+    hi = db_composite_count;
+    while (lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        e = &db_composites[mid];
+        if (e->first < first || (e->first == first && e->second < second)) lo = mid + 1;
+        else hi = mid;
+    }
+    e = &db_composites[lo];
+    return lo < db_composite_count && e->first == first && e->second == second ? e->composite : 0;
+}
+
+/* NORMALIZE(text [, form]) and text IS [form] NORMALIZED: decompose,
+ * order combining marks by class, and compose for NFC and NFKC. */
+db_status_t db_normalize(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *arg, db_value_t *out)
+{
+    const db_text_t *input;
+    unsigned long *codes, c, composite, starter;
+    size_t at, n, count, i, j, kept, starter_at, used;
+    int form, compat, last, cc;
+    char *dst;
+    form = (int)ins->value.u.basic.integer;
+    compat = form >= 2;
+    input = &arg->u.basic.text;
+    db_value_clear(out);
+    if (arg->type == DB_NULL) return DB_OK;
+    if (!db_utf8_length(input, &count))
+        return db_fail(s->db, DB_TYPE, ins->offset, "NORMALIZE needs valid UTF-8 text");
+    for (at = n = 0; at < input->size;) n += decompose_char(next_code(input, &at), compat, NULL);
+    codes = (unsigned long *)db_alloc(s->db, (n + 1) * sizeof(*codes));
+    if (!codes) return db_alloc_error(s->db);
+    for (at = n = 0; at < input->size;) n += decompose_char(next_code(input, &at), compat, codes + n);
+    /* Canonical order: a stable sort of each run of non-starters. */
+    for (i = 1; i < n; i++) {
+        c = codes[i];
+        cc = combining_class(c);
+        for (j = i; cc && j > 0 && combining_class(codes[j - 1]) > cc; j--) codes[j] = codes[j - 1];
+        codes[j] = c;
+    }
+    if (form == 0 || form == 2) {
+        /* Compose each character with the last starter it is not blocked from. */
+        kept = n ? 1 : 0;
+        starter_at = 0;
+        starter = n ? codes[0] : 0;
+        last = 0;                      /* No primary composite starts with a non-starter. */
+        for (i = 1; i < n; i++) {
+            c = codes[i];
+            cc = combining_class(c);
+            composite = compose_pair(starter, c);
+            if (composite && (last < cc || last == 0)) {
+                codes[starter_at] = starter = composite;
+                continue;
+            }
+            if (!cc) {
+                starter_at = kept;
+                starter = c;
+            }
+            last = cc;
+            codes[kept++] = c;
+        }
+        n = kept;
+    }
+    for (i = used = 0; i < n; i++) used += encode_code(codes[i], NULL);
+    if (ins->op == OP_IS_NORMALIZED) {
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = used == input->size;
+        for (i = at = 0; out->u.basic.integer && i < n; i++)
+            if (next_code(input, &at) != codes[i]) out->u.basic.integer = 0;
+        db_free(s->db, codes);
+        return DB_OK;
+    }
+    dst = (char *)db_text_alloc(s, used + 1);
+    if (!dst) { db_free(s->db, codes); return db_alloc_error(s->db); }
+    for (i = used = 0; i < n; i++) used += encode_code(codes[i], dst + used);
+    db_free(s->db, codes);
+    out->type = DB_TEXT;
+    out->u.basic.text.data = dst;
+    out->u.basic.text.size = used;
+    return DB_OK;
+}

@@ -1,3 +1,57 @@
+# 0.80.0 — data change delta tables
+
+- Add `{OLD | NEW | FINAL} TABLE (INSERT | UPDATE | DELETE | MERGE ...)
+  AS name [(columns)]` in the FROM clause of a SELECT statement's
+  outermost query (SQL:2023 7.6, <data change delta table>): the rows the
+  change wrote (NEW), wrote and still holds once its AFTER triggers and
+  referential actions are done (FINAL), or the rows as they were before
+  it (OLD). OLD TABLE takes UPDATE, DELETE and MERGE; NEW and FINAL TABLE
+  INSERT (upserts included), UPDATE and MERGE.
+- The change and the query are one statement: the query's whole result is
+  computed when it executes, in a transaction of its own in autocommit,
+  and read back by db_next; any failure undoes the change. FINAL TABLE
+  fails with DB_STATE when a returned row was changed or removed after the
+  change.
+- MERGE can return the rows it inserts, updates and deletes (for delta
+  tables only); the upsert parse (`ON CONFLICT ...`) is shared.
+- Fix: referential actions marked every column as set, so `UPDATE OF
+  column` triggers fired for any action; they now fire only for the
+  referencing columns.
+- Paged databases refuse queries with delta tables.
+- Compare random changes inside random queries with sqlite3's RETURNING,
+  check MERGE against the rows before and after, and cover placement,
+  prepared statements, persistence and memory limits
+  (tests/delta_tables.py); sweep allocation failures in C;
+  mutation-test the new code.
+
+# 0.79.0 — LIKE, chained transactions and session values
+
+- Add `LIKE source [{INCLUDING | EXCLUDING} {DEFAULTS | CONSTRAINTS |
+  GENERATED | ALL}] ...` in CREATE TABLE (T171, T173): the columns of a
+  table or view with types, domains and NOT NULL, and optionally own
+  defaults, CHECK constraints and generation expressions.
+- Add `COMMIT AND [NO] CHAIN` and `ROLLBACK AND [NO] CHAIN` (T261).
+- Add CURRENT_USER, SESSION_USER, SYSTEM_USER, CURRENT_ROLE,
+  CURRENT_SCHEMA and CURRENT_CATALOG.
+- DROP TABLE, VIEW, SEQUENCE, FUNCTION, TRIGGER, DOMAIN and ASSERTION
+  accept RESTRICT; CASCADE fails with DB_SYNTAX.
+- CREATE TABLE no longer takes a domain's default for its columns when it
+  is parsed: it borrows it when it runs, as before.
+- Test copies of random column definitions through the information schema
+  and the new statements (tests/table_like.py); mutation-test the code.
+
+# 0.78.0 — Unicode normalization
+
+- Add `NORMALIZE(text [, NFC | NFD | NFKC | NFKD])` and `text IS [NOT]
+  [form] NORMALIZED` (SQL:2023 T061, UAX #15). Decompositions are stored
+  in full as UTF-8 pools, combining classes as runs and primary
+  composites as sorted pairs (src/unicode_norm.c, generated from Unicode
+  15.1.0 by scripts/unicode_norm.py); Hangul is algorithmic.
+- Compare every code point in all four forms, and random strings mixing
+  starters, combining marks, Hangul and compatibility characters, with
+  Python's unicodedata (tests/normalize.py); mutation-test the new code
+  and sweep allocation failures in C.
+
 # 0.77.0 — assertions
 
 - Add `CREATE ASSERTION name CHECK (condition) [[NOT] DEFERRABLE]

@@ -80,6 +80,15 @@ db_status_t db_finish_transaction(db_t *db)
     return DB_OK;
 }
 
+/* COMMIT or ROLLBACK AND CHAIN: the next transaction starts at once,
+ * with the access mode of the one that ended. */
+static void chain(db_t *db, int read_only)
+{
+    db->transaction = 1;
+    db->transaction_serial++;
+    db->read_only = read_only;
+}
+
 db_status_t db_control(db_stmt_t *stmt)
 {
     db_t *db;
@@ -108,6 +117,8 @@ db_status_t db_control(db_stmt_t *stmt)
     if (stmt->kind == ST_COMMIT) {
         /* Deferred constraints decide the commit; a violation rolls back. */
         db_status_t status;
+        int read_only;
+        read_only = db->read_only;
         status = db_check_deferred(db, NULL);
         if (status == DB_OK) status = db_check_assertions(db, 0, 1, NULL);
         if (status != DB_OK) {
@@ -117,13 +128,18 @@ db_status_t db_control(db_stmt_t *stmt)
             db->read_only = 0;
             return status;
         }
-        return db_finish_transaction(db);
+        status = db_finish_transaction(db);
+        if (status == DB_OK && stmt->chain) chain(db, read_only);
+        return status;
     }
     if (stmt->kind == ST_ROLLBACK) {
+        int read_only;
+        read_only = db->read_only;
         db_undo_to(db, 0);
         ds_vec_clear(&db->savepoints);
         db->transaction = 0;
         db->read_only = 0;
+        if (stmt->chain) chain(db, read_only);
         return DB_OK;
     }
     if (stmt->kind == ST_SAVEPOINT) {

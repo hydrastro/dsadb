@@ -725,6 +725,10 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
     change.kind = action == REF_CASCADE && deleting ? ST_DELETE : ST_UPDATE;
     change.table = child;
     change.name = child->name;
+    /* An action sets the referencing columns: UPDATE OF triggers on others
+     * do not fire. */
+    for (r = 0; change.kind == ST_UPDATE && r < fk->count; r++)
+        change.assigned[fk->columns[r] / 8] |= (unsigned char)(1 << (fk->columns[r] % 8));
     ds_vec_init(&change.items, sizeof(db_edit_t), &db->context);
     rules = NULL;
     status = DB_OK;

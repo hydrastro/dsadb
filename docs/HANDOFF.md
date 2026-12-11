@@ -1,3 +1,44 @@
+# Continuing from 0.79.0
+
+Delta tables are parsed by `delta_source` (sql.c) into a derived source
+whose query is the data change itself, compiled with `RETURNING *` and
+`delta` set (DELTA_OLD, DELTA_NEW, DELTA_FINAL); OLD TABLE of UPDATE
+returns the before rows (`db_return_row` in mutation.c), MERGE returns
+rows while it stages its actions (`execute_merge`). Placement is enforced
+by `query_depth == 0`: from_clause is reached at depth 0 only through
+select_rows. The outer statement gets `has_delta`; `db_execute_at`
+dispatches it to `execute_delta` (db.c), which runs the query in an
+implicit transaction, keeps every row with `db_buffer_batch` in
+`returned`, and serves them through `fetch_returned` (`buffered`).
+FINAL TABLE keeps the returned rows' identifiers (`final_ids`) and
+`db_check_final` compares them with the table after the change.
+
+Not yet done: delta tables in WITH and set operations (and so the
+PostgreSQL-style data-modifying CTEs), MERGE ... RETURNING as a statement,
+and streaming the result instead of buffering it.
+
+# Continuing from 0.78.0
+
+`like_clause` (sql.c) copies a source's columns into the CREATE TABLE
+statement when it is parsed (text defaults into the statement's arena;
+domain-inherited defaults are dropped so the copy borrows its own). The
+lookahead takes `LIKE name` as the clause unless the name is INTEGER, so
+`like INTEGER` still declares a column named like. COMMIT and ROLLBACK
+AND CHAIN restart the transaction in `chain` (transaction.c), bumping
+`transaction_serial` so SET CONSTRAINTS modes reset.
+
+Not yet done: INCLUDING IDENTITY and INDEXES, DROP ... CASCADE,
+SET SESSION AUTHORIZATION and a configurable user name.
+
+# Continuing from 0.77.0
+
+Normalization is `db_normalize` at the end of src/string.c (OP_NORMALIZE
+and OP_IS_NORMALIZED, the form in the instruction's value); the tables
+come from scripts/unicode_norm.py, which must be rerun with the same
+Python as scripts/unicode_tables.py so both stay at one Unicode version.
+Not yet done: NORMALIZE's result-length argument, and normalization of
+VARCHAR results (the result is TEXT).
+
 # Continuing from 0.76.0
 
 Assertions live in src/assertion.c. `create_assertion` (sql.c) stores the

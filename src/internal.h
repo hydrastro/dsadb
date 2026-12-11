@@ -269,6 +269,9 @@ typedef enum db_op {
     OP_OVERLAPS,
     /* A value cast to a domain: one operand; value.u.rules checks it. */
     OP_DOMAIN,
+    /* NORMALIZE(text) and text IS NORMALIZED; the form in value.u.basic.integer
+     * (0 NFC, 1 NFD, 2 NFKC, 3 NFKD). */
+    OP_NORMALIZE, OP_IS_NORMALIZED,
     /* Row pattern recognition (MATCH_RECOGNIZE), no operands; value.u.pattern
      * locates a row of the match: a column of it, whether it exists, its
      * variable, the match number, or an aggregate over the variable's rows.
@@ -810,6 +813,8 @@ typedef struct db_savepoint {
     char name[64];
     size_t change_count;
 } db_savepoint_t;
+enum { DELTA_NONE, DELTA_OLD, DELTA_NEW, DELTA_FINAL };
+
 typedef enum db_state { ST_READY, ST_RUNNING, ST_DONE, ST_FAILED } db_state_t;
 
 struct db {
@@ -1008,6 +1013,15 @@ struct db_stmt {
     int drop_trigger;              /* DROP TRIGGER */
     int drop_domain;               /* DROP DOMAIN */
     int drop_assertion;            /* DROP ASSERTION */
+    int chain;                     /* COMMIT or ROLLBACK AND CHAIN */
+    /* A data change delta table's statement returns every column of the
+     * rows it changes: DELTA_OLD, DELTA_NEW or DELTA_FINAL, which keeps the
+     * rows' identifiers to check them once the change is done. */
+    int delta;
+    ds_vec_t final_ids;            /* unsigned long */
+    /* A query with delta tables: has_delta; its result is computed when it
+     * executes and read back from returned (buffered). */
+    int has_delta, buffered, delta_running;
     int domain_validate;           /* ALTER DOMAIN: stored values must satisfy the new definition. */
     /* Writes: the target's domain columns, db_domain_rules_t. */
     ds_vec_t domain_checks;
@@ -1246,6 +1260,9 @@ db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending);
 db_status_t db_check_row(db_stmt_t *s, const db_value_t *row);
 db_status_t db_return_row(db_stmt_t *s, const db_value_t *row);
 void db_clear_returned(db_stmt_t *s);
+db_status_t db_buffer_batch(db_stmt_t *s, const db_batch_t *batch);
+db_status_t db_check_final(db_stmt_t *s, size_t offset);
+size_t db_exact_row_slot(db_table_t *table, const db_value_t *bound);
 db_status_t db_set_checks(db_t *db, db_table_t *table, const db_check_t *checks, size_t count);
 void db_destroy_checks(db_t *db, ds_vec_t *checks);
 int db_check_mentions(db_stmt_t *s, const db_table_t *table, const char *column);
@@ -1326,6 +1343,18 @@ extern const unsigned long db_category_start[];
 extern const unsigned char db_category_code[];
 extern const size_t db_category_runs;
 extern const db_case_run_t db_case_lower[], db_case_upper[];
+/* Unicode normalization tables (src/unicode_norm.c). */
+typedef struct db_composite { unsigned long first, second, composite; } db_composite_t;
+extern const unsigned long db_ccc_start[];
+extern const unsigned char db_ccc_value[];
+extern const size_t db_ccc_runs;
+extern const unsigned long db_canonical_char[], db_compat_char[];
+extern const unsigned short db_canonical_offset[], db_compat_offset[];
+extern const unsigned char db_canonical_pool[], db_compat_pool[];
+extern const size_t db_canonical_count, db_compat_count;
+extern const db_composite_t db_composites[];
+extern const size_t db_composite_count;
+db_status_t db_normalize(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *arg, db_value_t *out);
 extern const size_t db_case_lower_runs, db_case_upper_runs;
 int db_unicode_category(unsigned long cp);
 /* Intervals (src/interval.c): u.num holds months or seconds with six places. */

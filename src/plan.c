@@ -89,6 +89,7 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
              x->value.u.row_test.comparison != y->value.u.row_test.comparison)) return 0;
         if ((x->op == OP_ROW_COMPARE || x->op == OP_ANY_VALUES || x->op == OP_ALL_VALUES || x->op == OP_TIMESTAMPADD || x->op == OP_TIMESTAMPDIFF ||
              (x->op >= OP_LIKE_REGEX && x->op <= OP_SAMPLE) || x->op == OP_TRIM || x->op == OP_LTRIM ||
+             x->op == OP_NORMALIZE || x->op == OP_IS_NORMALIZED ||
              x->op == OP_RTRIM) &&
             x->value.u.basic.integer != y->value.u.basic.integer) return 0;
         if (x->op == OP_SUBQUERY && x->value.u.query != y->value.u.query) return 0;
@@ -1681,7 +1682,7 @@ static db_status_t describe_plan(db_stmt_t *s)
            ds_vec_size(&s->order) && !s->sorted_distinct ?
            (adaptive_top_n ? " | SORT (ADAPTIVE TOP-N)" : " | SORT") : "";
     n = strlen(access) + (s->left_filters ? strlen(" | FILTER LEFT INPUT") : 0) + strlen(group) +
-        strlen(window) + strlen(distinct) + strlen(sort) + strlen(" | CHECK | RETURNING") + 1;
+        strlen(window) + strlen(distinct) + strlen(sort) + strlen(" | CHECK | FINAL TABLE") + 1;
     page_build = " | MATERIALIZE PAGED INPUT OR STREAM";
     page_probe = " | PAGE PRIMARY KEY JOIN PROBE";
     for (i = 0; i < ds_vec_size(&s->joins); i++) {
@@ -1698,7 +1699,8 @@ static db_status_t describe_plan(db_stmt_t *s)
     strcpy(s->plan, access);
     for (source = s->sources; source; source = source->next) {
         strcat(s->plan, source->arm_label ? " | " : source->query->function_name ? " | CALL " :
-                        source->match ? " | MATCH_RECOGNIZE " : " | MATERIALIZE ");
+                        source->match ? " | MATCH_RECOGNIZE " : source->query->delta ? " | DATA CHANGE " :
+                        " | MATERIALIZE ");
         strcat(s->plan, source->arm_label ? source->arm_label : source->table->name);
         strcat(s->plan, " [");
         strcat(s->plan, source->query->plan);
@@ -1716,7 +1718,9 @@ static db_status_t describe_plan(db_stmt_t *s)
     strcat(s->plan, distinct);
     strcat(s->plan, sort);
     if (ds_vec_size(&s->checks)) strcat(s->plan, " | CHECK");
-    if (s->returning) strcat(s->plan, " | RETURNING");
+    if (s->returning)
+        strcat(s->plan, s->delta == DELTA_OLD ? " | OLD TABLE" : s->delta == DELTA_NEW ? " | NEW TABLE" :
+                        s->delta == DELTA_FINAL ? " | FINAL TABLE" : " | RETURNING");
     return DB_OK;
 }
 
@@ -2769,7 +2773,8 @@ static db_status_t compile_merge(db_stmt_t *s)
     size_t i, j, k, width;
     int type;
     db_status_t status;
-    s->plan = "MERGE";
+    s->plan = s->delta == DELTA_OLD ? "MERGE | OLD TABLE" : s->delta == DELTA_NEW ? "MERGE | NEW TABLE" :
+              s->delta == DELTA_FINAL ? "MERGE | FINAL TABLE" : "MERGE";
     status = bind_table(s, s->table_name, INFO_NONE, &s->table, &s->left_width);
     if (status != DB_OK) return status;
     width = ds_vec_size(&s->table->columns);
@@ -2816,6 +2821,16 @@ static db_status_t compile_merge(db_stmt_t *s)
     if (status != DB_OK) return status;
     s->stack = (db_value_t *)db_calloc(s->db, s->nodes + 1, sizeof(db_value_t));
     if (!s->stack) return db_alloc_error(s->db);
+    /* The rows of a delta table: every column of the target. */
+    if (s->star) {
+        status = expand_star(s);
+        if (status != DB_OK) return status;
+    }
+    for (i = 0; i < ds_vec_size(&s->projections); i++) {
+        p = (db_projection_t *)ds_vec_at(&s->projections, i);
+        status = program_new(s, p->expr, &p->program, 0, 0);
+        if (status != DB_OK) return status;
+    }
     status = compile_checks(s, check_exprs);
     s->table_version = s->table->version;
     return status;

@@ -274,7 +274,7 @@ def main(folder):
         assert metrics["subquery_candidates"] == "2" and int(metrics["decoded_rows"]) <= 512
         assert abs(int(metrics["total_us"]) - int(metrics["setup_us"]) - int(metrics["fetch_us"])) <= 1
         for sql in ["UPDATE t SET id=5", "DROP TABLE side", "TRUNCATE t", "CHECKPOINT", "VACUUM",
-                    "INSERT INTO t SELECT 0,NULL,1", "BEGIN"]:
+                    "INSERT INTO t SELECT 0,NULL,1", "BEGIN", "SELECT * FROM OLD TABLE (DELETE FROM t) AS d"]:
             run(*location, "--paged", sql=sql, error="STATE")
     # Widen an old physical block into the key space of distant blocks.
     run(*live, sql="UPDATE t SET id=9000, label='moved' WHERE id=2; DELETE FROM t WHERE id=3")

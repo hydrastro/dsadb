@@ -6123,7 +6123,95 @@ static void test_assertions(void)
     expect_error(db, "DROP TABLE u", DB_CONSTRAINT);
     close_db(db);
     CHECK(!fault.blocks && !fault.bytes);
-    printf("assertion allocation failures checked: %lu\n", (unsigned long)failures);
+    db = open_db(&config);
+    execute(db, "CREATE TABLE n(id INT PRIMARY KEY, t TEXT)");
+    execute(db, "INSERT INTO n SELECT x, 'A' || CHR(778) || CHR(54620) || CHR(64257) FROM generate_series(1, 20) AS g(x)");
+    failures += sweep(db, &fault, "SELECT NORMALIZE(t), NORMALIZE(t, NFKD), t IS NFC NORMALIZED FROM n", 0);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("assertion and normalization allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_delta_tables(void)
+{
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    const char *sql;
+    db_memory_stats_t before, after;
+    size_t failures;
+    long id;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, v INT, w TEXT)");
+    execute(db, "CREATE TABLE seen(id INT)");
+    execute(db, "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW INSERT INTO seen VALUES (new.id)");
+    execute(db, "INSERT INTO t SELECT x, x, 'w' || CAST(x AS TEXT) FROM generate_series(1, 40) AS g(x)");
+    /* Allocation failures while changing, checking FINAL TABLE, querying
+     * and keeping the result: a failed statement leaves nothing behind.
+     * Outside a transaction too, once the journal has grown. */
+    execute(db, "BEGIN");
+    execute(db, "INSERT INTO t SELECT id + 100, v, w FROM t WHERE id <= 20");
+    execute(db, "ROLLBACK");
+    failures = sweep(db, &fault, "SELECT COUNT(*), MAX(x.w) FROM FINAL TABLE (INSERT INTO t SELECT id + 100, v, w "
+                                 "FROM t WHERE id <= 20) AS x", 0);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t", DB_INTEGER, 60);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM seen", DB_INTEGER, 60);
+    failures += sweep(db, &fault, "SELECT * FROM OLD TABLE (UPDATE t SET w = w || '!' WHERE id > 100) AS x "
+                                  "ORDER BY id", 1);
+    failures += sweep(db, &fault, "SELECT x.id FROM OLD TABLE (DELETE FROM t WHERE id > 100) AS x", 0);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t", DB_INTEGER, 40);
+    sql = "SELECT * FROM NEW TABLE (MERGE INTO t USING (SELECT x AS k FROM generate_series(35, 45) AS g(x)) AS s "
+          "ON t.id = s.k WHEN MATCHED THEN UPDATE SET v = -v WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.k, 'm')) AS x";
+    execute(db, "BEGIN");
+    execute(db, sql);
+    execute(db, "ROLLBACK");
+    failures += sweep(db, &fault, sql, 0);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t WHERE v < 0", DB_INTEGER, 6);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t", DB_INTEGER, 45);
+    /* The query and the change are one statement. */
+    expect_error(db, "SELECT 1 / 0 FROM FINAL TABLE (INSERT INTO t VALUES (500, 1, 'x')) AS x", DB_RANGE);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t WHERE id = 500", DB_INTEGER, 0);
+    execute(db, "CREATE TRIGGER fix AFTER INSERT ON t FOR EACH ROW WHEN (new.w = 'fix') "
+                "UPDATE t SET v = 0 WHERE id = new.id");
+    expect_error(db, "SELECT * FROM FINAL TABLE (INSERT INTO t VALUES (501, 1, 'fix')) AS x", DB_STATE);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM seen WHERE id = 501", DB_INTEGER, 0);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM NEW TABLE (INSERT INTO t VALUES (501, 1, 'fix')) AS x",
+           DB_INTEGER, 1);
+    scalar(db, "SELECT v FROM t WHERE id = 501", DB_INTEGER, 0);
+    /* Each execution changes again; the rows stay readable after reset. */
+    s = prepare(db, "SELECT x.id FROM FINAL TABLE (INSERT INTO t VALUES (?, ?, 'p')) AS x");
+    for (id = 600; id < 603; id++) {
+        CHECK(db_bind_integer(s, 1, id) == DB_OK && db_bind_integer(s, 2, id) == DB_OK);
+        CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 1);
+        CHECK(b->columns[0].integers[0] == id && db_next(s, &b) == DB_DONE);
+        db_reset(s);
+    }
+    CHECK(db_bind_integer(s, 1, 600) == DB_OK && db_execute(s) == DB_CONSTRAINT);
+    db_finalize(s);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t WHERE w = 'p'", DB_INTEGER, 3);
+    expect_error(db, "SELECT * FROM (SELECT * FROM FINAL TABLE (INSERT INTO t VALUES (700, 1, 'x')) AS x) AS y",
+                 DB_SYNTAX);
+    /* A failure at the implicit commit releases the kept rows at once. */
+    execute(db, "CREATE TABLE few(id INT PRIMARY KEY)");
+    execute(db, "CREATE ASSERTION small CHECK ((SELECT COUNT(*) FROM few) < 4) DEFERRABLE INITIALLY DEFERRED");
+    s = prepare(db, "SELECT * FROM FINAL TABLE (INSERT INTO few SELECT x FROM generate_series(?, ?) AS g(x)) AS x");
+    CHECK(db_bind_integer(s, 1, 1) == DB_OK && db_bind_integer(s, 2, 2) == DB_OK && db_execute(s) == DB_OK);
+    db_reset(s);
+    CHECK(db_bind_integer(s, 1, 3) == DB_OK && db_bind_integer(s, 2, 9) == DB_OK && db_execute(s) == DB_CONSTRAINT);
+    db_memory_stats(db, &before);
+    CHECK(db_execute(s) == DB_CONSTRAINT);
+    db_memory_stats(db, &after);
+    CHECK(after.used == before.used && db_next(s, &b) == DB_STATE);
+    db_finalize(s);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM few", DB_INTEGER, 2);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("delta table allocation failures checked: %lu\n", (unsigned long)failures);
 }
 
 static void test_match_recognize(void)
@@ -6780,6 +6868,7 @@ int main(void)
     test_match_recognize();
     test_domains();
     test_assertions();
+    test_delta_tables();
     test_sequences();
     test_lateral();
     test_ordered_aggregates();
