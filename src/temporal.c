@@ -75,7 +75,8 @@ int db_add_months(long day, double months, long *out)
 
 int db_is_temporal(int type)
 {
-    return type == DB_DATE || type == DB_TIME || type == DB_TIMESTAMP;
+    return type == DB_DATE || type == DB_TIME || type == DB_TIMESTAMP || type == DB_TIME_TZ ||
+           type == DB_TIMESTAMP_TZ;
 }
 
 db_value_t db_temporal_part(db_type_t type, db_temporal_t value)
@@ -83,10 +84,129 @@ db_value_t db_temporal_part(db_type_t type, db_temporal_t value)
     db_value_t result;
     db_value_clear(&result);
     result.type = type;
-    if (type == DB_TIME) value.day = 0;
+    if (db_zoneless(type) == DB_TIME) value.day = 0;
     if (type == DB_DATE) value.second = value.microsecond = 0;
     result.u.temporal = value;
     return result;
+}
+
+static long digits(const char *p, size_t count);
+
+/* Move a datetime by whole minutes. A time of day wraps; a timestamp
+ * changes day and must stay within years 0001 to 9999. */
+static int shift_minutes(db_temporal_t *t, int time_only, long minutes)
+{
+    long seconds, days;
+    seconds = t->second + minutes * 60L;
+    days = seconds >= 0 ? seconds / 86400L : -((86399L - seconds) / 86400L);
+    t->second = seconds - days * 86400L;
+    if (time_only) { t->day = 0; return 1; }
+    t->day += days;
+    return t->day >= 0 && t->day <= DB_LAST_DAY;
+}
+
+/* A value WITH TIME ZONE as the local datetime of its own zone. */
+db_value_t db_zone_local(const db_value_t *v)
+{
+    db_value_t local;
+    local = *v;
+    local.type = db_zoneless(v->type);
+    local.zone = 0;
+    shift_minutes(&local.u.temporal, local.type == DB_TIME, v->zone);
+    return local;
+}
+
+/* The statement's clock (UTC) as a value of type: WITH TIME ZONE, the
+ * instant in the session's zone; otherwise the session's local time. */
+db_value_t db_clock_value(db_t *db, db_type_t type, db_temporal_t utc)
+{
+    db_value_t v;
+    if (db_has_zone(type)) {
+        v = db_temporal_part(type, utc);
+        v.zone = (short)db->session_zone;
+        return v;
+    }
+    if (db->session_zone) shift_minutes(&utc, 0, db->session_zone);
+    return db_temporal_part(type, utc);
+}
+
+/* A local datetime (TIME, TIMESTAMP or DATE) read in a zone of `zone`
+ * minutes: the value WITH TIME ZONE at that instant. */
+db_status_t db_zone_from_local(db_t *db, const db_value_t *local, int zone, size_t offset, db_value_t *out)
+{
+    db_value_t v;
+    v = *local;
+    if (v.type == DB_DATE) v.u.temporal.second = v.u.temporal.microsecond = 0;
+    v.type = v.type == DB_TIME ? DB_TIME_TZ : DB_TIMESTAMP_TZ;
+    v.zone = (short)zone;
+    if (!shift_minutes(&v.u.temporal, v.type == DB_TIME_TZ, -(long)zone))
+        return db_fail(db, DB_RANGE, offset, "datetime arithmetic exceeds years 0001 through 9999");
+    *out = v;
+    return DB_OK;
+}
+
+/* The same instant shown in another zone. */
+db_status_t db_zone_shift(db_t *db, const db_value_t *v, int zone, size_t offset, db_value_t *out)
+{
+    db_value_t local;
+    if (zone < -DB_ZONE_LIMIT || zone > DB_ZONE_LIMIT)
+        return db_fail(db, DB_RANGE, offset, "time zone displacement must be between -14:00 and +14:00");
+    *out = *v;
+    out->zone = (short)zone;
+    local = db_zone_local(out);
+    /* A timestamp shown in another zone must still be a valid local datetime. */
+    if (v->type == DB_TIMESTAMP_TZ && (local.u.temporal.day < 0 || local.u.temporal.day > DB_LAST_DAY))
+        return db_fail(db, DB_RANGE, offset, "datetime arithmetic exceeds years 0001 through 9999");
+    return DB_OK;
+}
+
+/* A displacement written +HH:MM, -HH:MM, +HH, +HHMM, or Z for UTC. */
+static int parse_zone(const char *str, size_t size, int *zone)
+{
+    long hours, minutes;
+    int sign;
+    if (size == 1 && (str[0] == 'Z' || str[0] == 'z')) { *zone = 0; return 1; }
+    if (size < 3 || (str[0] != '+' && str[0] != '-')) return 0;
+    sign = str[0] == '-' ? -1 : 1;
+    hours = digits(str + 1, 2);
+    if (size == 3) minutes = 0;
+    else if (size == 6 && str[3] == ':') minutes = digits(str + 4, 2);
+    else if (size == 5) minutes = digits(str + 3, 2);
+    else return 0;
+    if (hours < 0 || minutes < 0 || minutes > 59 || hours * 60 + minutes > DB_ZONE_LIMIT) return 0;
+    *zone = (int)(sign * (hours * 60 + minutes));
+    return 1;
+}
+
+/* Where a datetime's displacement starts, if it has one: after the time,
+ * a sign, or Z, perhaps after a space. size when there is none. */
+static size_t zone_start(const char *str, size_t size, int dated)
+{
+    size_t i, first;
+    first = dated ? 11 : 0;
+    if (size && (str[size - 1] == 'Z' || str[size - 1] == 'z')) return size - 1;
+    for (i = size; i > first; i--)
+        if (str[i - 1] == '+' || str[i - 1] == '-') return i - 1;
+    return size;
+}
+
+/* A time zone named by text: +HH:MM and its kin, Z, UTC or GMT. */
+int db_zone_text(const char *text, size_t size, int *zone)
+{
+    if (size == 3 && (!memcmp(text, "UTC", 3) || !memcmp(text, "utc", 3) || !memcmp(text, "GMT", 3))) {
+        *zone = 0;
+        return 1;
+    }
+    return parse_zone(text, size, zone);
+}
+
+/* Whether a datetime literal's text ends with a displacement. */
+int db_temporal_zoned(const char *str, size_t size, int dated)
+{
+    size_t at;
+    int zone;
+    at = zone_start(str, size, dated);
+    return at < size && parse_zone(str + at, size - at, &zone);
 }
 
 static long digits(const char *p, size_t count)
@@ -106,6 +226,21 @@ db_status_t db_parse_temporal(db_t *db, const char *str, size_t size,
     db_temporal_t v;
     long fraction;
     size_t i;
+    if (db_has_zone(type)) {
+        /* The local datetime, then its displacement; without one, the
+         * session's time zone. */
+        db_value_t local;
+        db_status_t status;
+        size_t at, end;
+        int zone;
+        at = zone_start(str, size, type == DB_TIMESTAMP_TZ);
+        zone = db->session_zone;
+        if (at < size && !parse_zone(str + at, size - at, &zone)) goto invalid;
+        for (end = at; end > 0 && str[end - 1] == ' '; end--) {}
+        status = db_parse_temporal(db, str, end, db_zoneless(type), offset, &local);
+        if (status != DB_OK) return status;
+        return db_zone_from_local(db, &local, zone, offset, out);
+    }
     memset(&v,0,sizeof(v));
     if (type != DB_TIME) {
         if (size < 10 || str[4] != '-' || str[7] != '-' ||
@@ -150,6 +285,20 @@ size_t db_format_temporal(const db_value_t *v, char *out)
     char *p;
     const db_temporal_t *t;
     long y, m, d;
+    if (db_has_zone(v->type)) {
+        /* The local datetime in the value's zone, then +HH:MM. */
+        db_value_t local;
+        int zone;
+        local = db_zone_local(v);
+        p = out + db_format_temporal(&local, out);
+        zone = v->zone;
+        *p++ = (char)(zone < 0 ? '-' : '+');
+        if (zone < 0) zone = -zone;
+        p = put_digits(p, zone / 60, 2); *p++ = ':';
+        p = put_digits(p, zone % 60, 2);
+        *p = '\0';
+        return (size_t)(p - out);
+    }
     t = &v->u.temporal;
     p = out;
     if (v->type != DB_TIME) {
@@ -186,7 +335,7 @@ db_status_t db_temporal_precision(db_t *db, db_value_t *v, unsigned int precisio
         t->microsecond = 0;
         if (++t->second == 86400) {
             t->second = 0;
-            if (v->type == DB_TIMESTAMP && ++t->day > DB_LAST_DAY)
+            if (db_zoneless(v->type) == DB_TIMESTAMP && ++t->day > DB_LAST_DAY)
                 return db_fail(db,DB_RANGE,offset,"TIMESTAMP rounding exceeds year 9999");
         }
     }
@@ -491,6 +640,40 @@ static void timestamp_diff(db_time_unit_t unit, const db_value_t *args, db_value
     }
 }
 
+/* AT TIME ZONE z (6.33): the same instant in zone z, an INTERVAL HOUR TO
+ * MINUTE or text such as '+02:00' or 'UTC'; AT LOCAL: in the session's
+ * zone. A datetime without a zone is first read in the session's zone. */
+static db_status_t at_zone(db_t *db, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_value_t zoned;
+    db_status_t status;
+    long minutes;
+    int zone;
+    if (args[0].type == DB_NULL || (ins->index == 2 && args[1].type == DB_NULL)) {
+        db_value_clear(out);
+        return DB_OK;
+    }
+    zone = db->session_zone;
+    if (ins->index == 2 && args[1].type == DB_INTERVAL_DT) {
+        if (!db_interval_minutes(&args[1], &minutes) || minutes < -DB_ZONE_LIMIT || minutes > DB_ZONE_LIMIT)
+            return db_fail(db, DB_RANGE, ins->offset, "time zone displacement must be between -14:00 and +14:00");
+        zone = (int)minutes;
+    } else if (ins->index == 2) {
+        const char *text;
+        size_t size;
+        text = args[1].u.basic.text.data;
+        size = args[1].u.basic.text.size;
+        if (!db_zone_text(text, size, &zone))
+            return db_fail(db, DB_RANGE, ins->offset, "invalid time zone displacement");
+    }
+    zoned = args[0];
+    if (!db_has_zone(zoned.type)) {
+        status = db_zone_from_local(db, &args[0], db->session_zone, ins->offset, &zoned);
+        if (status != DB_OK) return status;
+    }
+    return db_zone_shift(db, &zoned, zone, ins->offset, out);
+}
+
 db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
                                  const db_value_t *args, db_value_t *out)
 {
@@ -527,7 +710,27 @@ db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
         return db_temporal_arithmetic(db,OP_ADD,args,args+1,ins->offset,out);
     else if (ins->op == OP_DATE_TRUNC) return truncate_value(db,ins->offset,args,out);
     else if (db_is_interval(args->type)) return db_interval_extract(db,ins->op,args,ins->offset,out);
+    else if (ins->op == OP_TZ_HOUR || ins->op == OP_TZ_MINUTE) {
+        /* The displacement's hours and minutes carry its sign. */
+        long zone;
+        zone = args->zone;
+        out->type = DB_INTEGER;
+        out->u.basic.integer = ins->op == OP_TZ_HOUR ? (zone < 0 ? -(-zone / 60) : zone / 60) :
+                               (zone < 0 ? -(-zone % 60) : zone % 60);
+    } else if (ins->op == OP_AT_ZONE) return at_zone(db, ins, args, out);
+    else if (ins->op == OP_EPOCH && db_has_zone(args->type)) {
+        /* The instant: seconds since 1970-01-01 00:00:00 UTC. */
+        db_value_t utc;
+        utc = *args;
+        utc.type = db_zoneless(args->type);
+        return epoch_seconds(db,&utc,ins->offset,out);
+    }
     else if (ins->op == OP_EPOCH) return epoch_seconds(db,args,ins->offset,out);
+    else if (db_has_zone(args->type)) {
+        db_value_t local;
+        local = db_zone_local(args);
+        extract_field(ins->op,&local.u.temporal,out);
+    }
     else extract_field(ins->op,&args->u.temporal,out);
     return DB_OK;
 }

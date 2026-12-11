@@ -94,6 +94,17 @@ the block it reads, unpinned blocks are released above a quarter of the
 limit and before any allocation would fail. Sorting orders pointers to
 records with a stable merge sort and then permutes the records in place.
 
+## Time zones
+
+A zoned datetime is stored as its UTC instant plus a displacement kept in
+the value header's padding, so ordering, hashing, keys and comparisons,
+which read the instant, needed no change, and only formatting, EXTRACT
+and conversions look at the displacement. Conversions between zoned and
+local values need the session's displacement, which the type checker
+cannot see; they happen only where a statement converts explicitly or
+stores a value, and comparisons between the two kinds are refused rather
+than silently converted.
+
 ## Binary strings and dynamic SQL
 
 Binary strings reuse the string value layout instead of adding a second

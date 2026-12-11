@@ -148,6 +148,10 @@ db_status_t db_control(db_stmt_t *stmt)
     if (stmt->kind == ST_VACUUM) return db_vacuum(db);
     if (stmt->kind == ST_CHECKPOINT) return db_checkpoint(db);
     if (stmt->kind == ST_PREPARE || stmt->kind == ST_DEALLOCATE) return db_prepared_statement(stmt);
+    if (stmt->kind == ST_SET_ZONE) {
+        db->session_zone = stmt->zone_minutes;
+        return DB_OK;
+    }
     if (stmt->kind == ST_BEGIN) {
         if (db->transaction) return db_fail(db, DB_STATE, 0, "transaction already active");
         db->transaction = 1;

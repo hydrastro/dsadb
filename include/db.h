@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.91.0"
+#define DB_VERSION "0.92.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -27,7 +27,8 @@ typedef enum db_type {
     DB_NULL = 0, DB_INTEGER = 1, DB_BOOLEAN = 2, DB_TEXT = 3, DB_BIGINT = 4, DB_DECIMAL = 5,
     DB_DATE = 6, DB_TIME = 7, DB_TIMESTAMP = 8, DB_DOUBLE = 9,
     DB_INTERVAL_YM = 10, DB_INTERVAL_DT = 11,  /* INTERVAL YEAR TO MONTH, INTERVAL DAY TO SECOND */
-    DB_BINARY = 12                             /* BINARY, VARBINARY and BLOB: octet strings */
+    DB_BINARY = 12,                            /* BINARY, VARBINARY and BLOB: octet strings */
+    DB_TIME_TZ = 13, DB_TIMESTAMP_TZ = 14      /* TIME and TIMESTAMP WITH TIME ZONE */
 } db_type_t;
 
 typedef struct db_text {
@@ -38,7 +39,8 @@ typedef struct db_text {
 /* A column vector. NULL entries have valid[i] == 0. INTEGER and BOOLEAN
  * use integers. TEXT, BINARY, BIGINT, DECIMAL, DOUBLE and temporal types
  * use texts; a BINARY view holds the octets themselves (size bytes, which
- * may include NUL bytes).
+ * may include NUL bytes). WITH TIME ZONE views are the local time in the
+ * value's own zone followed by its displacement, +HH:MM or -HH:MM.
  * Temporal views are NUL-terminated ISO dates and/or local times. Wide numeric views
  * are exact, NUL-terminated base-ten strings with the reported scale. DOUBLE
  * views are the shortest base-ten strings that strtod converts back to the
@@ -209,7 +211,9 @@ db_status_t db_bind_integer(db_stmt_t *stmt, size_t parameter, long value);
  * an optional decimal point. No locale conversions or exponent notation. */
 db_status_t db_bind_bigint(db_stmt_t *stmt, size_t parameter, const char *number);
 db_status_t db_bind_decimal(db_stmt_t *stmt, size_t parameter, const char *number);
-/* Temporal bindings accept the same ISO date/time spelling as SQL literals. */
+/* Temporal bindings accept the same ISO date/time spelling as SQL literals;
+ * a time or timestamp ending in a displacement (+HH:MM, -HH:MM, Z) binds
+ * TIME or TIMESTAMP WITH TIME ZONE. */
 db_status_t db_bind_date(db_stmt_t *stmt, size_t parameter, const char *date);
 db_status_t db_bind_time(db_stmt_t *stmt, size_t parameter, const char *time);
 db_status_t db_bind_timestamp(db_stmt_t *stmt, size_t parameter, const char *timestamp);

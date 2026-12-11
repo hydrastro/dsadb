@@ -403,7 +403,7 @@ static db_status_t change_type(db_t *db, db_table_t *t, db_column_change_t *c, c
         return db_fail(db, DB_CONSTRAINT, 0, "column is used by a period");
     if (db_column_referenced(db, t, cell))
         return db_fail(db, DB_CONSTRAINT, 0, "column is used by a FOREIGN KEY constraint");
-    if (col->clock_default && definition->type != col->type)
+    if (col->clock_default && db_zoneless(definition->type) != db_zoneless(col->type))
         return db_fail(db, DB_TYPE, 0, "current time default must match column type");
     next = *col;
     next.type = definition->type;
@@ -628,7 +628,8 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
             db_value_t value;
             db_value_clear(&value);
             status = DB_OK;
-            if (definition->clock_default && definition->type != col->type)
+            if (definition->clock_default && definition->type != col->type &&
+                db_zoneless(col->type) != definition->type)
                 status = db_fail(db, DB_TYPE, 0, "current time default must match column type");
             if (status == DB_OK && !definition->clock_default)
                 status = db_copy_cell(db, col, &definition->default_value, &value);

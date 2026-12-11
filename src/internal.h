@@ -24,7 +24,7 @@
 #define DB_PAIR 30
 #define DB_LAST_DAY 3652058L
 #define DB_PRECISION 38
-#define DB_LAST_TYPE DB_BINARY
+#define DB_LAST_TYPE DB_TIMESTAMP_TZ
 /* Interval fields and qualifiers: start * 16 + end. */
 #define DB_FIELD_YEAR 1
 #define DB_FIELD_MONTH 2
@@ -49,9 +49,16 @@ typedef struct db_temporal {
 typedef struct db_key { unsigned char bytes[8]; } db_key_t;
 /* Values whose payload is u.basic.text: character and binary strings. */
 #define db_is_string(type) ((type) == DB_TEXT || (type) == DB_BINARY)
+/* Datetimes WITH TIME ZONE, and the type without the zone. */
+#define db_has_zone(type) ((type) == DB_TIME_TZ || (type) == DB_TIMESTAMP_TZ)
+#define db_zoneless(type) ((type) == DB_TIME_TZ ? DB_TIME : (type) == DB_TIMESTAMP_TZ ? DB_TIMESTAMP : (type))
+#define DB_ZONE_LIMIT 840
 
 typedef struct db_value {
     db_type_t type;
+    /* TIME and TIMESTAMP WITH TIME ZONE: the displacement in minutes
+     * (-840 to 840); u.temporal holds the UTC instant. Fits beside type. */
+    short zone;
     union {
         struct {
             long integer; /* For TEXT, marks fixed-width CHAR. */
@@ -289,7 +296,9 @@ typedef enum db_op {
     OP_YEAR, OP_MONTH, OP_DAY, OP_QUARTER, OP_DOY, OP_ISODOW, OP_DOW, OP_DECADE, OP_CENTURY, OP_MILLENNIUM,
     OP_WEEK, OP_ISOYEAR,
     OP_HOUR, OP_MINUTE, OP_SECOND, OP_MILLISECOND, OP_MICROSECOND, OP_EPOCH,
+    OP_TZ_HOUR, OP_TZ_MINUTE,      /* EXTRACT TIMEZONE_HOUR and TIMEZONE_MINUTE. */
     OP_MAKE_DATE, OP_MAKE_TIME, OP_MAKE_TIMESTAMP, OP_DATE_TRUNC, OP_TIMESTAMPADD, OP_TIMESTAMPDIFF, OP_LAST_DAY, OP_DAYS_IN_MONTH, OP_LEAP_YEAR,
+    OP_AT_ZONE,                    /* datetime AT TIME ZONE zone (two operands) or AT LOCAL (one). */
     /* XQuery regular expressions (F841-F847), contiguous. Operands: subject,
      * pattern, flags, then per function start, occurrence, group, AFTER or
      * the replacement; value.u.basic.integer holds the mode bits. */
@@ -853,7 +862,7 @@ typedef enum db_kind {
     ST_ADD_COLUMN, ST_DROP_COLUMN, ST_ALTER_COLUMN, ST_MERGE, ST_ALTER_SEQUENCE, ST_ADD_CONSTRAINT,
     ST_DROP_CONSTRAINT, ST_CREATE_INDEX, ST_DROP_INDEX, ST_BEGIN, ST_COMMIT, ST_ROLLBACK,
     ST_SAVEPOINT, ST_ROLLBACK_TO, ST_RELEASE, ST_CHECKPOINT, ST_VACUUM, ST_SET_TRANSACTION,
-    ST_SET_CONSTRAINTS, ST_PREPARE, ST_DEALLOCATE
+    ST_SET_CONSTRAINTS, ST_PREPARE, ST_DEALLOCATE, ST_SET_ZONE
 } db_kind_t;
 
 /* PREPARE name FROM 'text' (20.6): the connection's statement names and
@@ -947,6 +956,7 @@ struct db {
     int has_triggers;               /* A trigger may exist; cleared by a scan finding none. */
     int defining;                   /* Preparing a stored definition: no temporary tables. */
     int session_read_only;          /* SET SESSION CHARACTERISTICS: transactions are READ ONLY. */
+    int session_zone;               /* SET TIME ZONE: minutes east of UTC (0, UTC, by default). */
     ds_vec_t prepared;              /* db_prepared_t: PREPARE's statement names. */
     unsigned long prepared_serial;
     int dynamic_depth;              /* EXECUTE preparing the statement it names. */
@@ -1226,6 +1236,7 @@ struct db_stmt {
     int index_unique;              /* CREATE UNIQUE INDEX; its columns are unique_defs[0] */
     int access_mode;               /* START/SET TRANSACTION: 1 READ ONLY, 2 READ WRITE */
     int session_modes;             /* SET SESSION CHARACTERISTICS AS TRANSACTION. */
+    int zone_minutes;              /* SET TIME ZONE. */
     char *prepare_name;            /* PREPARE and DEALLOCATE (NULL: ALL). */
     char *prepare_text;
     const char *dynamic_name;      /* EXECUTE name: prepared at prepared_serial dynamic_serial. */
@@ -1294,7 +1305,14 @@ int db_unify_types(int *type, int other);
 db_status_t db_eval_values_row(db_stmt_t *s, size_t index, db_value_t *out);
 db_status_t db_values_types(db_stmt_t *s);
 int db_is_temporal(int type);
+db_value_t db_zone_local(const db_value_t *v);
+db_value_t db_clock_value(db_t *db, db_type_t type, db_temporal_t utc);
+int db_temporal_zoned(const char *str, size_t size, int dated);
+int db_zone_text(const char *text, size_t size, int *zone);
+db_status_t db_zone_from_local(db_t *db, const db_value_t *local, int zone, size_t offset, db_value_t *out);
+db_status_t db_zone_shift(db_t *db, const db_value_t *v, int zone, size_t offset, db_value_t *out);
 int db_can_assign_type(int source, int target);
+int db_comparable_types(int a, int b);
 db_status_t db_parse_temporal(db_t *db, const char *str, size_t size,
                               db_type_t type, size_t offset, db_value_t *out);
 size_t db_format_temporal(const db_value_t *v, char *out);
@@ -1577,6 +1595,7 @@ extern const size_t db_case_lower_runs, db_case_upper_runs;
 int db_unicode_category(unsigned long cp);
 /* Intervals (src/interval.c): u.num holds months or seconds with six places. */
 int db_is_interval(int type);
+int db_interval_minutes(const db_value_t *v, long *minutes);
 int db_interval_class(int qualifier);
 size_t db_format_interval(const db_value_t *v, char *out);
 db_status_t db_parse_interval(db_t *db, const char *text, size_t size, int qualifier, size_t offset,

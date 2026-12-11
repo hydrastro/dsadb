@@ -94,6 +94,7 @@ test-python: all $(PYTHON_MODULE)
 	$(PYTHON) tests/ddl_extras.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/binary.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/dynamic.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/time_zones.py $(abspath $(PYTHON_MODULE))
 
 check-headers: | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude -c tests/header.c -o $(BUILD_DIR)/header.o

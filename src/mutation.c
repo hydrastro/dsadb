@@ -3,8 +3,19 @@
 
 int db_can_assign_type(int source, int target)
 {
+    /* A datetime is stored with or without a time zone by converting
+     * through the session's zone (9.2); comparisons do not mix them. */
     return source == target || (db_is_numeric(source) && db_is_numeric(target)) ||
-           (source == DB_DATE && target == DB_TIMESTAMP);
+           (source == DB_DATE && (target == DB_TIMESTAMP || target == DB_TIMESTAMP_TZ)) ||
+           (db_zoneless(source) == db_zoneless(target) && db_is_temporal(source) && db_is_temporal(target));
+}
+
+/* Comparable or unifiable types: assignable one way or the other, and not
+ * one datetime with a time zone and one without. */
+int db_comparable_types(int a, int b)
+{
+    if (db_is_temporal(a) && db_is_temporal(b) && db_has_zone(a) != db_has_zone(b)) return 0;
+    return a == b || db_can_assign_type(a, b) || db_can_assign_type(b, a);
 }
 
 db_status_t db_copy_cell(db_t *db, const db_column_t *column,
@@ -18,7 +29,21 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
         (db_is_wide(source->type) || db_is_wide(column->type) || source->type != column->type))
         return db_numeric_assign(db,column,source,target);
     if (db_is_temporal(source->type) && db_can_assign_type(source->type,column->type)) {
-        *target = db_temporal_part(column->type,source->u.temporal);
+        db_value_t moved;
+        db_status_t status;
+        moved = *source;
+        if (db_has_zone(column->type) && !db_has_zone(source->type)) {
+            /* A local datetime is read in the session's time zone. */
+            status = db_zone_from_local(db, source, db->session_zone, 0, &moved);
+            if (status != DB_OK) return status;
+        } else if (!db_has_zone(column->type) && db_has_zone(source->type)) {
+            /* An instant becomes the session's local datetime. */
+            status = db_zone_shift(db, source, db->session_zone, 0, &moved);
+            if (status != DB_OK) return status;
+            moved = db_zone_local(&moved);
+        }
+        *target = db_temporal_part(column->type,moved.u.temporal);
+        if (db_has_zone(column->type)) target->zone = moved.zone;
         return db_temporal_precision(db,target,column->precision,0);
     }
     if (db_is_interval(column->type) && source->type == column->type) {

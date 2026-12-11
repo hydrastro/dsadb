@@ -1,4 +1,4 @@
-# DSA DB 0.91.0
+# DSA DB 0.92.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -43,6 +43,45 @@ every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Time zones
+
+```sql
+CREATE TABLE events (id INTEGER PRIMARY KEY, at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                     opens TIME WITH TIME ZONE);
+INSERT INTO events (id, at) VALUES (1, TIMESTAMP '2026-03-01 09:15:00-03:30');
+SELECT at AT TIME ZONE INTERVAL '+05:30' HOUR TO MINUTE, at AT TIME ZONE 'UTC',
+       EXTRACT(HOUR FROM at), EXTRACT(TIMEZONE_HOUR FROM at) FROM events;
+SET TIME ZONE INTERVAL '+01:00' HOUR TO MINUTE;
+SELECT CAST(at AS TIMESTAMP), at AT LOCAL FROM events;   -- in the session's zone
+```
+
+`TIME WITH TIME ZONE` and `TIMESTAMP WITH TIME ZONE` (also `TIMETZ` and
+`TIMESTAMPTZ`, with a fractional precision) hold a UTC instant and a
+displacement in whole minutes, -14:00 to +14:00; they show the local time
+of their own zone followed by the displacement, `2026-03-01
+09:15:00-03:30`. A `TIME` or `TIMESTAMP` literal or a bound value that ends
+in a displacement (`+02:00`, `-0530`, `+02`, `Z`) is WITH TIME ZONE; one
+without a displacement read into such a column takes the session's zone.
+Comparisons, keys, GROUP BY, DISTINCT and ORDER BY go by the instant, so
+`12:00+02:00` equals `10:00Z`. `x AT TIME ZONE z` shows the same instant
+in zone z (an `INTERVAL HOUR TO MINUTE`, or text such as `'+05:30'`,
+`'UTC'`, `'Z'`), `x AT LOCAL` in the session's zone; a datetime without a
+zone is first read in the session's zone. `SET TIME ZONE LOCAL | interval |
+'+HH:MM'` sets the session's displacement (LOCAL is UTC here); CAST to and
+from types without a zone, storing into such columns and
+`CURRENT_TIMESTAMP` defaults of zoned columns go through it, and
+`CURRENT_TIMESTAMP`, `LOCALTIMESTAMP` and their kin give the session's
+local time (unchanged with the default UTC). EXTRACT reads the local
+fields, `TIMEZONE_HOUR` and `TIMEZONE_MINUTE` the displacement and EPOCH
+the instant; adding an interval keeps the zone and subtracting two zoned
+values gives the exact interval. Values with and without a time zone do
+not compare or combine without a CAST or AT (a TYPE error), and
+`CURRENT_TIMESTAMP` stays a `TIMESTAMP` without a zone, as it was; write
+`CURRENT_TIMESTAMP AT LOCAL` for the zoned value. Zones are fixed
+displacements: there is no zone database. The C API's `db_bind_time` and
+`db_bind_timestamp` take a trailing displacement, and the Python module
+binds aware `datetime` and `time` values with their offsets.
 
 ### Binary strings and dynamic SQL
 

@@ -3227,6 +3227,7 @@ db_status_t db_compile(db_stmt_t *s)
         if (s->kind == ST_SET_CONSTRAINTS) s->plan = "SET CONSTRAINTS";
         if (s->kind == ST_PREPARE) s->plan = "PREPARE";
         if (s->kind == ST_DEALLOCATE) s->plan = "DEALLOCATE";
+        if (s->kind == ST_SET_ZONE) s->plan = "SET TIME ZONE";
         return DB_OK;
     }
     if (s->kind == ST_ADD_CONSTRAINT || s->kind == ST_DROP_CONSTRAINT || s->kind == ST_CREATE_INDEX ||

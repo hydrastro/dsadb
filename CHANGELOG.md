@@ -1,3 +1,28 @@
+# 0.92.0 — time zones
+
+- `DB_TIME_TZ` and `DB_TIMESTAMP_TZ`: TIME/TIMESTAMP [(p)] WITH TIME ZONE,
+  TIMETZ, TIMESTAMPTZ. u.temporal holds the UTC instant; the displacement
+  in minutes is `db_value_t.zone`, in the padding beside the type (the
+  value stays 32 bytes). Snapshots and the live log write the instant and
+  two bytes of displacement; spill files write the displacement after the
+  instant.
+- Literals and bindings with a displacement are zoned (`db_temporal_zoned`);
+  parsing, formatting (`+HH:MM`), precision and EXTRACT (local fields,
+  TIMEZONE_HOUR, TIMEZONE_MINUTE, EPOCH of the instant).
+- `AT TIME ZONE interval | 'text'` and `AT LOCAL` (OP_AT_ZONE, binding
+  tighter than arithmetic); `SET TIME ZONE LOCAL | interval | 'text'`
+  (`db->session_zone`).
+- Conversions through the session's zone: CAST, store assignment
+  (`db_copy_cell`), clock defaults (`db_clock_value`); `db_can_assign_type`
+  accepts them, `db_comparable_types` keeps comparisons and unification
+  to one kind. Interval arithmetic keeps zones; differences use instants.
+- Keys, hashing and sorting by instant; information_schema reports `time
+  with time zone` and `timestamp with time zone`.
+- Tests: `tests/time_zones.py` (random instants in random zones against
+  Python's datetime: ordering, cross-zone equality, AT TIME ZONE, EXTRACT,
+  session zones, arithmetic, grouping, TIME WITH TIME ZONE, spills, live
+  log, snapshots, paged reader; rules and errors).
+
 # 0.91.0 — binary strings, dynamic SQL
 
 - `DB_BINARY`: BINARY(n), BINARY VARYING(n), VARBINARY(n), BINARY LARGE

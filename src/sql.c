@@ -713,6 +713,14 @@ static db_type_t temporal_keyword(const parser_t *p)
     return DB_NULL;
 }
 
+/* TIMESTAMPTZ and TIMETZ, as PostgreSQL abbreviates WITH TIME ZONE. */
+static db_type_t zoned_keyword(const parser_t *p)
+{
+    if (keyword(p,"timestamptz")) return DB_TIMESTAMP_TZ;
+    if (keyword(p,"timetz")) return DB_TIME_TZ;
+    return DB_NULL;
+}
+
 static int session_value(const parser_t *p)
 {
     return keyword(p, "current_user") || keyword(p, "session_user") || keyword(p, "system_user") ||
@@ -834,6 +842,8 @@ static int temporal_literal(parser_t *p, db_value_t *out)
         size_t size, offset;
         offset = p->start;
         text = string_literal(p, &size);
+        if (text && type != DB_DATE && db_temporal_zoned(text, size, type == DB_TIMESTAMP))
+            type = type == DB_TIME ? DB_TIME_TZ : DB_TIMESTAMP_TZ;
         if (text) p->status = db_parse_temporal(p->stmt->db, text, size, type, offset, out);
     }
     return 1;
@@ -898,6 +908,22 @@ static void binary_type(parser_t *p, db_column_t *column)
 static int scalar_target_type(parser_t *p, db_column_t *column)
 {
     db_type_t temporal;
+    if (zoned_keyword(p) != DB_NULL) {
+        column->type = zoned_keyword(p);
+        column->precision = 6;
+        advance(p);
+        if (p->token == TK_LPAREN) {
+            advance(p);
+            if (p->token != TK_NUMBER || p->number > 6) {
+                parse_fail(p,DB_RANGE,"fractional seconds precision must be 0 through 6");
+                return 1;
+            }
+            column->precision = (unsigned char)p->number;
+            advance(p);
+            expect(p,TK_RPAREN);
+        }
+        return 1;
+    }
     temporal = temporal_keyword(p);
     if (take_keyword(p, "interval")) {
         int qualifier, fraction;
@@ -932,6 +958,17 @@ static int scalar_target_type(parser_t *p, db_column_t *column)
         if (temporal != DB_DATE && take_keyword(p,"without")) {
             expect_keyword(p,"time");
             expect_keyword(p,"zone");
+        } else if (temporal != DB_DATE && keyword(p,"with")) {
+            /* WITH TIME ZONE: an instant with its displacement. */
+            parser_t look;
+            look = *p;
+            advance(&look);
+            if (keyword(&look, "time")) {
+                *p = look;
+                advance(p);
+                expect_keyword(p,"zone");
+                column->type = temporal == DB_TIME ? DB_TIME_TZ : DB_TIMESTAMP_TZ;
+            }
         }
     } else if (take_keyword(p, "double")) {
         take_keyword(p, "precision");
@@ -1198,7 +1235,8 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
             {"dow",OP_DOW}, {"decade",OP_DECADE}, {"century",OP_CENTURY}, {"millennium",OP_MILLENNIUM},
             {"hour",OP_HOUR}, {"minute",OP_MINUTE}, {"second",OP_SECOND},
             {"millisecond",OP_MILLISECOND}, {"milliseconds",OP_MILLISECOND}, {"epoch",OP_EPOCH},
-            {"microsecond",OP_MICROSECOND}, {"microseconds",OP_MICROSECOND}
+            {"microsecond",OP_MICROSECOND}, {"microseconds",OP_MICROSECOND},
+            {"timezone_hour",OP_TZ_HOUR}, {"timezone_minute",OP_TZ_MINUTE}
         };
         advance(p);
         for (i=0; i<sizeof(fields)/sizeof(fields[0]); i++) {
@@ -2591,6 +2629,29 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
             left = period_predicate(p, left);
             continue;
         }
+        if (!negative && minimum <= 80 && keyword(p, "at")) {
+            /* datetime AT TIME ZONE zone | AT LOCAL (6.33), binding tighter
+             * than arithmetic: the zone is a primary. */
+            look = *p;
+            advance(&look);
+            if (keyword(&look, "local") || keyword(&look, "time")) {
+                offset = p->start;
+                *p = look;
+                parent = node(p, OP_AT_ZONE, offset);
+                if (!parent) break;
+                tail = NULL;
+                add_arg(parent, &tail, left);
+                parent->index = 1;
+                if (!take_keyword(p, "local")) {
+                    expect_keyword(p, "time");
+                    expect_keyword(p, "zone");
+                    add_arg(parent, &tail, expression(p, 80));
+                    parent->index = 2;
+                }
+                left = parent;
+                continue;
+            }
+        }
         precedence = infix(p, &op);
         if (precedence < minimum) break;
         offset = p->start;
@@ -2759,7 +2820,7 @@ static void column_default(parser_t *p, db_column_t *column)
         }
         advance(p);
     } else if (!signed_literal && clock_keyword(p) != DB_NULL) {
-        if (column->type != clock_keyword(p)) {
+        if (column->type != clock_keyword(p) && db_zoneless(column->type) != clock_keyword(p)) {
             parse_fail(p,DB_TYPE,"current time default must match column type"); return;
         }
         column->clock_default = 1;
@@ -3341,6 +3402,8 @@ static void type_sql(const db_column_t *c, char *out)
     case DB_DATE: strcpy(out, "DATE"); break;
     case DB_TIME: sprintf(out, "TIME(%u)", (unsigned)c->precision); break;
     case DB_TIMESTAMP: sprintf(out, "TIMESTAMP(%u)", (unsigned)c->precision); break;
+    case DB_TIME_TZ: sprintf(out, "TIME(%u) WITH TIME ZONE", (unsigned)c->precision); break;
+    case DB_TIMESTAMP_TZ: sprintf(out, "TIMESTAMP(%u) WITH TIME ZONE", (unsigned)c->precision); break;
     case DB_INTERVAL_YM: case DB_INTERVAL_DT:
         if (c->precision / 16 == c->precision % 16) sprintf(out, "INTERVAL %s", fields[c->precision / 16 % 7]);
         else sprintf(out, "INTERVAL %s TO %s", fields[c->precision / 16 % 7], fields[c->precision % 16 % 7]);
@@ -8416,6 +8479,35 @@ static void transaction_statement(parser_t *p)
             }
             s->constraints_deferred = take_keyword(p, "deferred");
             if (!s->constraints_deferred) expect_keyword(p, "immediate");
+            return;
+        }
+        if (keyword(p, "time")) {
+            /* SET TIME ZONE LOCAL | interval | 'text' (19.4): the session's
+             * displacement, LOCAL being UTC here. */
+            db_value_t zone;
+            advance(p);
+            expect_keyword(p, "zone");
+            s->kind = ST_SET_ZONE;
+            s->zone_minutes = 0;
+            if (take_keyword(p, "local")) return;
+            if (p->status == DB_OK && p->token == TK_STRING && !p->binary) {
+                char *text;
+                size_t size;
+                text = string_literal(p, &size);
+                if (text && !db_zone_text(text, size, &s->zone_minutes))
+                    parse_fail(p, DB_RANGE, "invalid time zone displacement");
+                return;
+            }
+            if (p->status == DB_OK && !interval_literal(p, &zone)) {
+                parse_fail(p, DB_SYNTAX, "SET TIME ZONE takes LOCAL, an interval or a displacement");
+                return;
+            }
+            if (p->status == DB_OK) {
+                long minutes;
+                if (!db_interval_minutes(&zone, &minutes) || minutes < -DB_ZONE_LIMIT || minutes > DB_ZONE_LIMIT)
+                    parse_fail(p, DB_RANGE, "time zone displacement must be between -14:00 and +14:00");
+                else s->zone_minutes = (int)minutes;
+            }
             return;
         }
         if (take_keyword(p, "session")) {

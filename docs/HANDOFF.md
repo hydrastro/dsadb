@@ -1,3 +1,18 @@
+# Continuing from 0.91.0
+
+Time zones: `db_has_zone`, `db_zoneless`, `db_zone_local` (instant to the
+local datetime of its zone), `db_zone_from_local` (local datetime read in
+a zone), `db_zone_shift` (same instant, other zone) and `db_clock_value`
+in temporal.c. Every path that turns one temporal type into another
+(CAST in scalar.c, `db_copy_cell`) converts through `db->session_zone`
+when the zone-ness differs. Code that tests `type == DB_TIME` or
+`DB_TIMESTAMP` for layout (snapshot cells, precision, key bytes, interval
+arithmetic) now tests `db_zoneless(type)`. Mixed comparisons are refused
+in the type checker (`db_comparable_types`), so runtime comparisons
+never see one zoned and one local operand. CURRENT_TIMESTAMP is still
+zoneless; making it zoned needs implicit conversion in comparisons and
+joins first.
+
 # Continuing from 0.90.0
 
 Binary strings: `DB_BINARY` shares TEXT's representation (u.basic.text,

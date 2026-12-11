@@ -185,11 +185,17 @@ static void write_cell(snapshot_stream_t *s, const db_column_t *column, const db
         db_primary_key(cell, &key);
         write_bytes(s,key.bytes,sizeof(key.bytes)); break;
     }
-    case DB_DATE: case DB_TIME: case DB_TIMESTAMP:
-        if (cell->type != DB_TIME) write_u32(s,(size_t)cell->u.temporal.day);
+    case DB_DATE: case DB_TIME: case DB_TIMESTAMP: case DB_TIME_TZ: case DB_TIMESTAMP_TZ:
+        /* WITH TIME ZONE: the UTC instant, then the displacement in minutes. */
+        if (db_zoneless(cell->type) != DB_TIME) write_u32(s,(size_t)cell->u.temporal.day);
         if (cell->type != DB_DATE) {
             write_u32(s,(size_t)cell->u.temporal.second);
             write_u32(s,(size_t)cell->u.temporal.microsecond);
+        }
+        if (db_has_zone(cell->type)) {
+            buf[0] = (unsigned char)((cell->zone + 32768) >> 8);
+            buf[1] = (unsigned char)((cell->zone + 32768) & 255);
+            write_bytes(s, buf, 2);
         }
         break;
     case DB_DECIMAL:
@@ -342,7 +348,7 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
                           COLUMN_CHECKS : 0));
         if (col->type == DB_DECIMAL || db_is_interval(col->type)) {
             write_byte(s,col->precision); write_byte(s,col->scale);
-        } else if (col->type == DB_TIME || col->type == DB_TIMESTAMP) write_byte(s,col->precision);
+        } else if (db_zoneless(col->type) == DB_TIME || db_zoneless(col->type) == DB_TIMESTAMP) write_byte(s,col->precision);
         if (col->char_limit)
             write_u32(s, col->char_limit > 0 ? (size_t)col->char_limit : 0);
         if (col->domain) { write_name(s, col->domain); write_byte(s, col->domain_default); }
@@ -588,8 +594,8 @@ static void read_cell(snapshot_stream_t *s, const db_column_t *col, db_value_t *
         if (s->status == DB_OK) db_decode_bigint(&key,cell);
         break;
     }
-    case DB_DATE: case DB_TIME: case DB_TIMESTAMP:
-        if (col->type != DB_TIME) {
+    case DB_DATE: case DB_TIME: case DB_TIMESTAMP: case DB_TIME_TZ: case DB_TIMESTAMP_TZ:
+        if (db_zoneless(col->type) != DB_TIME) {
             n = read_u32(s);
             if (n > (unsigned long)DB_LAST_DAY) { corrupt(s); return; }
             cell->u.temporal.day = (long)n;
@@ -605,6 +611,14 @@ static void read_cell(snapshot_stream_t *s, const db_column_t *col, db_value_t *
                 static const unsigned long quantum[] = {1000000,100000,10000,1000,100,10};
                 if (n % quantum[col->precision]) { corrupt(s); return; }
             }
+        }
+        if (db_has_zone(col->type)) {
+            unsigned char zone[2];
+            long minutes;
+            read_bytes(s, zone, 2);
+            minutes = ((long)zone[0] << 8 | zone[1]) - 32768L;
+            if (s->status == DB_OK && (minutes < -DB_ZONE_LIMIT || minutes > DB_ZONE_LIMIT)) { corrupt(s); return; }
+            cell->zone = (short)minutes;
         }
         break;
     case DB_DECIMAL: {
@@ -707,6 +721,8 @@ static void skip_cell(snapshot_stream_t *s, const db_column_t *col)
     case DB_DATE: size = 4; break;
     case DB_TIME: case DB_BIGINT: case DB_DOUBLE: size = 8; break;
     case DB_TIMESTAMP: size = 12; break;
+    case DB_TIME_TZ: size = 10; break;
+    case DB_TIMESTAMP_TZ: size = 14; break;
     default: corrupt(s); return;
     }
     read_bytes(s, NULL, size);
@@ -2250,7 +2266,7 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
             flags &= ~(COLUMN_CHAR | COLUMN_VARCHAR);
         }
         cols[i].precision = cols[i].scale = 0;
-        if (type == DB_TIME || type == DB_TIMESTAMP) {
+        if (db_zoneless(type) == DB_TIME || db_zoneless(type) == DB_TIMESTAMP) {
             cols[i].precision = (unsigned char)read_byte(s);
             if (cols[i].precision > 6) { corrupt(s); return; }
         }
@@ -2425,7 +2441,7 @@ static void write_column_def(snapshot_stream_t *s, const db_column_t *col, const
                (col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0));
     if (col->type == DB_DECIMAL || db_is_interval(col->type)) {
         write_byte(s, col->precision); write_byte(s, col->scale);
-    } else if (col->type == DB_TIME || col->type == DB_TIMESTAMP) write_byte(s, col->precision);
+    } else if (db_zoneless(col->type) == DB_TIME || db_zoneless(col->type) == DB_TIMESTAMP) write_byte(s, col->precision);
     if (col->char_limit) write_u32(s, col->char_limit > 0 ? (size_t)col->char_limit : 0);
     if (col->domain) { write_name(s, col->domain); write_byte(s, col->domain_default); }
 }
@@ -2459,7 +2475,7 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
         col->precision = (unsigned char)read_byte(s);
         col->scale = (unsigned char)read_byte(s);
         if (!valid_qualifier(type, col->precision, col->scale)) corrupt(s);
-    } else if (type == DB_TIME || type == DB_TIMESTAMP) {
+    } else if (db_zoneless(type) == DB_TIME || db_zoneless(type) == DB_TIMESTAMP) {
         col->precision = (unsigned char)read_byte(s);
         if (col->precision > 6) corrupt(s);
     }

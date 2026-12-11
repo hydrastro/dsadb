@@ -131,6 +131,18 @@ static double decimal_text(const char *text)
     return negative ? -value : value;
 }
 
+/* A DAY TO SECOND interval as whole minutes: 0 when it has a fraction. */
+int db_interval_minutes(const db_value_t *v, long *minutes)
+{
+    span_t s;
+    if (v->type != DB_INTERVAL_DT) return 0;
+    get_span(v, &s);
+    if (s.micros || s.seconds > 86400.0 * 2 || s.seconds != (double)(long)s.seconds || (long)s.seconds % 60) return 0;
+    *minutes = (long)s.seconds / 60;
+    if (s.negative) *minutes = -*minutes;
+    return 1;
+}
+
 static double signed_seconds(const span_t *s)
 {
     return s->negative ? -s->seconds : s->seconds;
@@ -463,7 +475,12 @@ int db_interval_arithmetic_type(db_op_t op, int a, int b)
     ib = db_is_interval(b);
     if (op == OP_NEG || op == OP_POS) return ia ? a : -1;
     if (op == OP_SUB && !ia && !ib) {
-        /* TIMESTAMP and TIME differences; DATE - DATE stays a day count. */
+        /* TIMESTAMP and TIME differences; DATE - DATE stays a day count.
+         * Values WITH TIME ZONE subtract their UTC instants. */
+        if (db_has_zone(a) != db_has_zone(b) && a != DB_NULL && b != DB_NULL && a != DB_UNKNOWN && b != DB_UNKNOWN)
+            return -1;
+        a = db_zoneless(a);
+        b = db_zoneless(b);
         if (a == DB_DATE && b == DB_DATE) return -1;
         if ((a == DB_TIME) != (b == DB_TIME)) return -1;
         if (db_is_temporal(a) && db_is_temporal(b)) return DB_INTERVAL_DT;
@@ -480,10 +497,10 @@ int db_interval_arithmetic_type(db_op_t op, int a, int b)
             t = a; a = b; b = t;
             ia = 0; ib = 1;
         } else if (!ib || !db_is_temporal(a)) return -1;
-        /* datetime +/- interval */
-        if (a == DB_TIME) return b == DB_INTERVAL_DT ? DB_TIME : -1;
+        /* datetime +/- interval; WITH TIME ZONE stays so. */
+        if (a == DB_TIME || a == DB_TIME_TZ) return b == DB_INTERVAL_DT ? a : -1;
         if (a == DB_DATE) return b == DB_INTERVAL_YM ? DB_DATE : DB_TIMESTAMP;
-        return DB_TIMESTAMP;
+        return a == DB_TIMESTAMP_TZ ? DB_TIMESTAMP_TZ : DB_TIMESTAMP;
     }
     if (op == OP_MUL) {
         if (ia && (db_is_numeric(b) || b == DB_NULL || b == DB_UNKNOWN)) return a;
@@ -574,8 +591,8 @@ db_status_t db_interval_arithmetic(db_t *db, db_op_t op, const db_value_t *a, co
         db_temporal_t p, q;
         p = a->u.temporal;
         q = b->u.temporal;
-        if (a->type == DB_TIME) p.day = 0;
-        if (b->type == DB_TIME) q.day = 0;
+        if (db_zoneless(a->type) == DB_TIME) p.day = 0;
+        if (db_zoneless(b->type) == DB_TIME) q.day = 0;
         if (a->type == DB_DATE) p.second = p.microsecond = 0;
         if (b->type == DB_DATE) q.second = q.microsecond = 0;
         normalize(&s, (double)(p.day - q.day) * 86400 + (double)(p.second - q.second),
@@ -637,7 +654,7 @@ db_status_t db_interval_arithmetic(db_t *db, db_op_t op, const db_value_t *a, co
             seconds -= days * 86400;
             out->u.temporal.second = (long)seconds;
             out->u.temporal.microsecond = (long)micros;
-            if (out->type == DB_TIME) return DB_OK;
+            if (db_zoneless(out->type) == DB_TIME) return DB_OK;
             days += (double)out->u.temporal.day;
             if (days < 0 || days > DB_LAST_DAY)
                 return db_fail(db, DB_RANGE, offset, "datetime arithmetic exceeds years 0001 through 9999");

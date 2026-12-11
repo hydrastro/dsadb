@@ -213,6 +213,8 @@ static const char *data_type(const db_column_t *col)
     case DB_DATE: return "date";
     case DB_TIME: return "time without time zone";
     case DB_TIMESTAMP: return "timestamp without time zone";
+    case DB_TIME_TZ: return "time with time zone";
+    case DB_TIMESTAMP_TZ: return "timestamp with time zone";
     case DB_INTERVAL_YM: case DB_INTERVAL_DT: return "interval";
     case DB_BINARY: return col->fixed_char ? "binary" : col->char_limit > 0 ? "binary varying" : "binary large object";
     default: return "unknown";
@@ -278,7 +280,7 @@ static db_status_t default_value(db_t *db, const db_column_t *col, db_value_t *o
     else if (value->type == DB_BOOLEAN) *out = text_value(value->u.basic.integer ? "TRUE" : "FALSE");
     else {
         if (db_is_temporal(value->type)) {
-            prefix = value->type == DB_DATE ? "DATE '" : value->type == DB_TIME ? "TIME '" : "TIMESTAMP '";
+            prefix = value->type == DB_DATE ? "DATE '" : db_zoneless(value->type) == DB_TIME ? "TIME '" : "TIMESTAMP '";
             strcpy(buffer, prefix);
             db_format_temporal(value, buffer + strlen(prefix));
             strcat(buffer, "'");

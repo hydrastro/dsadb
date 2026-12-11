@@ -151,7 +151,7 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                 result = DB_BOOLEAN;
             } else if (ins->op >= OP_EQ && ins->op <= OP_NOT_DISTINCT) {
                 if (a != b && a != DB_NULL && b != DB_NULL &&
-                    a != DB_UNKNOWN && b != DB_UNKNOWN && !db_can_assign_type(a,b) && !db_can_assign_type(b,a))
+                    a != DB_UNKNOWN && b != DB_UNKNOWN && !db_comparable_types(a, b))
                     return db_fail(stmt->db, DB_TYPE, ins->offset, "comparison operands have different types");
                 result = DB_BOOLEAN;
             } else if (db_interval_arithmetic_type(ins->op, a, b) >= 0) {
@@ -402,7 +402,7 @@ static db_value_t leaf(db_stmt_t *stmt, const db_instruction_t *ins, const db_va
         db_value_t now;
         db_temporal_t t;
         long step;
-        now = db_temporal_part(ins->value.type, stmt->clock_value);
+        now = db_clock_value(stmt->db, ins->value.type, stmt->clock_value);
         if (ins->index < 1 || ins->index > 7) return now;
         step = quantum[ins->index - 1];
         t = now.u.temporal;

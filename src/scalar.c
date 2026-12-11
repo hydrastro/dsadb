@@ -37,7 +37,7 @@ int db_unify_types(int *type, int other)
 {
     if (other == DB_NULL) return 1;
     if (*type == DB_NULL || *type == DB_UNKNOWN) { *type = other; return 1; }
-    if (db_can_assign_type(*type,other) || db_can_assign_type(other,*type)) {
+    if (db_comparable_types(*type, other)) {
         if (other > *type) *type = other;
         return 1;
     }
@@ -220,8 +220,27 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = op == OP_SECOND || op == OP_EPOCH ? DB_DECIMAL : DB_INTEGER;
         return DB_OK;
     }
+    if (op == OP_TZ_HOUR || op == OP_TZ_MINUTE) {
+        actual = (int)args[0].u.basic.integer;
+        if (actual != DB_NULL && actual != DB_UNKNOWN && !db_has_zone(actual)) goto mismatch;
+        *out = DB_INTEGER;
+        return DB_OK;
+    }
+    if (op == OP_AT_ZONE) {
+        /* datetime AT TIME ZONE interval or text, AT LOCAL: WITH TIME ZONE. */
+        actual = (int)args[0].u.basic.integer;
+        if (actual != DB_NULL && actual != DB_UNKNOWN && !db_is_temporal(actual)) goto mismatch;
+        if (ins->index == 2) {
+            type = (int)args[1].u.basic.integer;
+            if (type != DB_NULL && type != DB_UNKNOWN && type != DB_INTERVAL_DT && type != DB_TEXT) goto mismatch;
+        }
+        *out = db_zoneless(actual) == DB_TIME ? DB_TIME_TZ : DB_TIMESTAMP_TZ;
+        return DB_OK;
+    }
     if (op >= OP_YEAR && op <= OP_EPOCH) {
         actual = (int)args[0].u.basic.integer;
+        /* Fields of a value WITH TIME ZONE are those of its local time. */
+        if (op != OP_EPOCH) actual = db_zoneless(actual);
         if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_TIMESTAMP &&
             (op == OP_EPOCH ? !db_is_temporal(actual) : actual != (op <= OP_ISOYEAR ? DB_DATE : DB_TIME)))
             goto mismatch;
@@ -348,9 +367,11 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
             if (actual!=DB_BOOLEAN && actual!=DB_TEXT && actual!=DB_INTEGER &&
                 actual!=DB_UNKNOWN && actual!=DB_NULL) goto mismatch;
         } else if (db_is_temporal(ins->value.type)) {
+            /* Text, a timestamp (with or without a zone) to any datetime,
+             * a type to itself with or without a zone, a date to a timestamp. */
             if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_TEXT &&
-                actual != (int)ins->value.type && actual != DB_TIMESTAMP &&
-                !(actual == DB_DATE && ins->value.type == DB_TIMESTAMP)) goto mismatch;
+                db_zoneless(actual) != db_zoneless((int)ins->value.type) && db_zoneless(actual) != DB_TIMESTAMP &&
+                !(actual == DB_DATE && db_zoneless((int)ins->value.type) == DB_TIMESTAMP)) goto mismatch;
         } else if (!db_is_numeric(actual) && actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_TEXT)
             goto mismatch;
         *out = ins->value.type;
@@ -1120,7 +1141,24 @@ bad_boolean:
             status = db_parse_temporal(db,args->u.basic.text.data,args->u.basic.text.size,
                                        ins->value.type,ins->offset,out);
             if (status != DB_OK) return status;
-        } else *out = db_temporal_part(ins->value.type,args->u.temporal);
+        } else {
+            /* Into or out of a time zone through the session's zone. */
+            db_value_t moved;
+            db_status_t status;
+            int target;
+            target = (int)ins->value.type;
+            moved = *args;
+            status = DB_OK;
+            if (db_has_zone(target) && !db_has_zone(args->type))
+                status = db_zone_from_local(db, args, db->session_zone, ins->offset, &moved);
+            else if (!db_has_zone(target) && db_has_zone(args->type)) {
+                status = db_zone_shift(db, args, db->session_zone, ins->offset, &moved);
+                moved = db_zone_local(&moved);
+            }
+            if (status != DB_OK) return status;
+            *out = db_temporal_part(ins->value.type, moved.u.temporal);
+            if (db_has_zone(target)) out->zone = moved.zone;
+        }
         return db_temporal_precision(db,out,ins->value.u.cast.precision,ins->offset);
     }
     if (op == OP_CAST) {

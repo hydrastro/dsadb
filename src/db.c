@@ -451,7 +451,7 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     defining = db->defining;
     status = db_parse(stmt, sql, size);
     if (status == DB_OK && db->read_store && (stmt->kind != ST_SELECT || stmt->has_delta) &&
-        stmt->kind != ST_PREPARE && stmt->kind != ST_DEALLOCATE)
+        stmt->kind != ST_PREPARE && stmt->kind != ST_DEALLOCATE && stmt->kind != ST_SET_ZONE)
         status = db_fail(db, DB_STATE, 0, "paged database is read-only");
     if (status == DB_OK) status = db_compile(stmt);
     db->defining = defining;
@@ -579,6 +579,9 @@ static db_status_t bind_formatted(db_stmt_t *s, size_t index, const char *str, d
     db_status_t status;
     if (!s) return DB_ERROR;
     if (!str) return db_fail(s->db, DB_TYPE, 0, "missing formatted binding");
+    /* A time or timestamp with a displacement binds WITH TIME ZONE. */
+    if ((type == DB_TIME || type == DB_TIMESTAMP) && db_temporal_zoned(str, strlen(str), type == DB_TIMESTAMP))
+        type = type == DB_TIME ? DB_TIME_TZ : DB_TIMESTAMP_TZ;
     if (db_is_temporal(type)) status = db_parse_temporal(s->db,str,strlen(str),type,0,&v);
     else status = db_parse_number(s->db,str,strlen(str),0,type,0,&v);
     return status == DB_OK ? bind_value(s,index,&v) : status;
@@ -1218,7 +1221,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
         for (j = 0; j < default_count; j++) {
             slot = defaults[j];
             column = (db_column_t *)ds_vec_at(&table->columns, slot);
-            if (column->clock_default) value = db_temporal_part(column->type,stmt->clock_value);
+            if (column->clock_default) value = db_clock_value(db, column->type, stmt->clock_value);
             else value = column->default_value;
             status = db_copy_cell(db, column, &value, &row[slot]);
             if (status != DB_OK) goto done;
@@ -1809,8 +1812,9 @@ static size_t key_bytes(const db_value_t *v, unsigned char *out)
             long parts[3];
             size_t count;
             count = 0;
-            if (v->type == DB_DATE || v->type == DB_TIMESTAMP) parts[count++] = v->u.temporal.day;
-            if (v->type == DB_TIME || v->type == DB_TIMESTAMP) {
+            /* WITH TIME ZONE orders by the UTC instant. */
+            if (v->type == DB_DATE || db_zoneless(v->type) == DB_TIMESTAMP) parts[count++] = v->u.temporal.day;
+            if (db_zoneless(v->type) == DB_TIME || db_zoneless(v->type) == DB_TIMESTAMP) {
                 parts[count++] = v->u.temporal.second;
                 parts[count++] = v->u.temporal.microsecond;
             }
@@ -2791,7 +2795,7 @@ static db_status_t alter_table_columns(db_stmt_t *stmt, db_change_t *record)
     }
     db_value_clear(&fill);
     if (definition && definition->clock_default && stmt->kind == ST_ADD_COLUMN)
-        fill = db_temporal_part(definition->type, stmt->clock_value);
+        fill = db_clock_value(stmt->db, definition->type, stmt->clock_value);
     else if (definition && definition->has_default && stmt->kind == ST_ADD_COLUMN)
         fill = definition->default_value;
     if (definition && definition->domain && stmt->kind == ST_ADD_COLUMN) {
@@ -2879,7 +2883,7 @@ static db_status_t merge_row(db_stmt_t *s, const db_merge_clause_t *c, const db_
     for (i = 0; i < width; i++) {
         col = (db_column_t *)ds_vec_at(&t->columns, i);
         if (before) values[i] = before[i];
-        else if (col->clock_default) values[i] = db_temporal_part(col->type, s->clock_value);
+        else if (col->clock_default) values[i] = db_clock_value(s->db, col->type, s->clock_value);
         else if (col->has_default) values[i] = col->default_value;
         else db_value_clear(&values[i]);
     }
@@ -2887,7 +2891,7 @@ static db_status_t merge_row(db_stmt_t *s, const db_merge_clause_t *c, const db_
         if (c->defaults[i]) {
             /* DEFAULT: the column's default; identity and keys are generated below. */
             col = (db_column_t *)ds_vec_at(&t->columns, c->targets[i]);
-            if (col->clock_default) values[c->targets[i]] = db_temporal_part(col->type, s->clock_value);
+            if (col->clock_default) values[c->targets[i]] = db_clock_value(s->db, col->type, s->clock_value);
             else if (col->has_default) values[c->targets[i]] = col->default_value;
             else db_value_clear(&values[c->targets[i]]);
             if (before && t->identity && c->targets[i] == t->identity_column) {
