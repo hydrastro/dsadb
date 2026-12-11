@@ -1692,7 +1692,11 @@ static void read_view(snapshot_stream_t *s, const char *name)
     text[size] = '\0';
     if (s->status == DB_OK && memchr(text, 0, size)) corrupt(s);
     if (s->status == DB_OK) s->status = db_create_table(s->db, name, cols, (size_t)width, NULL, 0, &view);
-    if (s->status == DB_OK) { view->view_text = text; text = NULL; }
+    if (s->status == DB_OK) {
+        view->view_text = text;
+        text = NULL;
+        if (db_is_trigger(view)) s->db->has_triggers = 1;
+    }
     else if (s->status == DB_CONSTRAINT) s->status = db_fail(s->db, DB_CORRUPT, 0, "duplicate table in snapshot");
     db_free(s->db, text);
 }

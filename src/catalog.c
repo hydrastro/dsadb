@@ -66,6 +66,7 @@ void db_undo_schema(db_t *db, db_change_t *change)
     if (change->kind == ST_DROP) {
         ds_rh_map_insert(&db->catalog, &table->name, &table);
         table->detached = 0;
+        if (db_is_trigger(table)) db->has_triggers = 1;
     } else if (change->kind == ST_RENAME_TABLE) rename_table(db, table, change->old_name);
     else {
         column = (db_column_t *)ds_vec_at(&table->columns, change->first);
@@ -388,6 +389,8 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
     found = (db_table_t **)ds_rh_map_get(&db->catalog, &name);
     if (!found) return db_fail(db, DB_NOT_FOUND, 0, "unknown table");
     t = *found;
+    if (db_is_function(t)) return db_fail(db, DB_TYPE, 0, "a function is not a table");
+    if (db_is_trigger(t)) return db_fail(db, DB_TYPE, 0, "a trigger is not a table");
     if (t->view_text) return db_fail(db, DB_CONSTRAINT, 0, "views cannot be altered or truncated");
     if (t->disk) return db_fail(db, DB_STATE, 0, "paged database is read-only");
     for (i = 0; i < ds_vec_size(&db->journal); i++) {

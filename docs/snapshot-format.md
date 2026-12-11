@@ -263,6 +263,18 @@ number of columns (1 to 64), then each column's name and type byte, then a
 u32 length from 1 to 1,048,576 and the query text. Views have no rows.
 Older readers reject the zero width.
 
+Since 0.69.0 the same record holds an SQL-invoked function when the text
+starts with `FUNCTION ` followed by the definition from the parameter list
+to the end of the body, for example `FUNCTION (a INTEGER) RETURNS INTEGER
+RETURN a + 1`; the single column is named `result` and has the return
+type. Readers before 0.69.0 load it as a view that fails when used.
+
+Since 0.70.0 a view record whose text starts with `TRIGGER ` is a trigger:
+the text holds the definition from BEFORE or AFTER to the end of the
+action, and the single column, of type INTEGER, is named after the table
+the trigger belongs to (RENAME TABLE renames it). Readers before 0.70.0
+load it as a view that fails when used.
+
 ### CHECK constraints (0.46.0)
 
 Bit 128 of the first column's flag byte announces a CHECK section, written

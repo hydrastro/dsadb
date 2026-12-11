@@ -67,6 +67,7 @@ typedef struct db_value {
         struct db_window_def *window_def; /* Parsed OVER clause. */
         struct db_window *window;         /* Bound window call (OP_WINDOW). */
         struct db_program *program;       /* Phase-one input (OP_SLOT). */
+        struct db_call *call;             /* OP_CALL: an SQL-invoked function. */
     } u;
 } db_value_t;
 
@@ -128,7 +129,7 @@ typedef struct db_row_slot {
 
 typedef enum db_info_kind {
     INFO_NONE, INFO_TABLES, INFO_COLUMNS, INFO_CONSTRAINTS, INFO_KEYS, INFO_CHECKS, INFO_VIEWS,
-    INFO_SEQUENCES, INFO_REFERENTIAL, INFO_INDEXES
+    INFO_SEQUENCES, INFO_REFERENTIAL, INFO_INDEXES, INFO_ROUTINES, INFO_PARAMETERS, INFO_TRIGGERS
 } db_info_kind_t;
 
 /* A sequence generator (SQL:2023 T176), standalone or behind an identity
@@ -252,6 +253,8 @@ typedef enum db_op {
     OP_LIKE_REGEX, OP_OCCURRENCES_REGEX, OP_POSITION_REGEX, OP_SUBSTRING_REGEX, OP_TRANSLATE_REGEX,
     /* TABLESAMPLE (T613): ROW_ID, percentage, REPEATABLE seed or NULL; SYSTEM in value. */
     OP_SAMPLE,
+    /* A user function: operands are its arguments; value.u.call has the body. */
+    OP_CALL,
     OP_PAIR,                       /* Binary set function arguments (Y, X). */
     OP_NEXTVAL, OP_CURRVAL, OP_SETVAL,
     OP_SUBQUERY,
@@ -683,6 +686,7 @@ typedef struct db_change {
     db_column_change_t *shape;
     db_table_t *table;
     size_t first, count;
+    unsigned char assigned[DB_MAX_COLUMNS / 8]; /* UPDATE: SET columns; none means any. */
     const char *name;                /* Table name when this change was made. */
     char *old_name, *new_name;       /* The journal owns the displaced name. */
     db_table_contents_t *retired;    /* Previous storage for TRUNCATE undo. */
@@ -712,6 +716,9 @@ struct db {
     unsigned long transaction_serial; /* Counts BEGINs; scopes SET CONSTRAINTS. */
     struct db_regex *regex_cache;   /* Compiled patterns, most recent first. */
     unsigned long random;           /* State for unrepeatable TABLESAMPLE seeds. */
+    int has_triggers;               /* A trigger may exist; cleared by a scan finding none. */
+    int trigger_depth;              /* Statements executing within triggers. */
+    struct db_transition *transitions; /* Transition tables in scope. */
     int uncertain;
     size_t used;
     size_t foreign_keys;            /* Constraints held by tables, live or dropped. */
@@ -886,12 +893,22 @@ struct db_stmt {
     int identity_fill;             /* INSERT generates the identity column. */
     char *view_text;               /* CREATE VIEW: the stored query source. */
     int drop_view;                 /* DROP VIEW rather than DROP TABLE. */
+    int drop_function;             /* DROP FUNCTION (a view-like catalog entry). */
+    int drop_trigger;              /* DROP TRIGGER */
+    struct db_trigger_set *triggers; /* Triggers firing for this execution. */
+    /* The body of an SQL-invoked function: its parameters are the
+     * statement's parameters, referenced by name. */
+    char *function_name;
+    char **function_names;
+    db_column_t *function_types;
+    size_t function_count;
     int drop_sequence;             /* DROP SEQUENCE */
     db_sequence_def_t *sequence_def; /* CREATE/ALTER SEQUENCE, or the identity column's options. */
     int identity_always, overriding; /* CREATE TABLE identity; INSERT OVERRIDING SYSTEM (1) / USER (2) VALUE */
     size_t identity_column;        /* CREATE TABLE: identity column, or DB_NONE. */
     char *identity_target;         /* ALTER TABLE ... ALTER COLUMN c RESTART: the column. */
     ds_vec_t sequences;            /* db_table_t * of sequences the statement's expressions use. */
+    ds_vec_t definitions;          /* db_table_t * of views and functions expanded by the parser. */
     int alter_action;              /* ALTER COLUMN: SET/DROP DEFAULT, SET/DROP NOT NULL. */
     int if_column;                 /* ADD COLUMN IF NOT EXISTS, DROP COLUMN IF EXISTS. */
     char *constraint_name;         /* ALTER TABLE ... DROP CONSTRAINT, DROP INDEX */
@@ -1201,6 +1218,86 @@ unsigned long db_unicode_upper(unsigned long cp);
 typedef struct db_regex db_regex_t;
 db_status_t db_regex_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
                               db_value_t *out);
+/* SQL-invoked functions (CREATE FUNCTION ... RETURN expr) are catalog
+ * entries whose view_text starts with "FUNCTION ". */
+typedef struct db_call {
+    const char *name;
+    struct db_derived *body;       /* SELECT CAST((body) AS type), parameters bound per call. */
+    db_column_t *types;
+    size_t count;
+    int null_input;                /* RETURNS NULL ON NULL INPUT */
+    int returns;                   /* Result type. */
+} db_call_t;
+int db_is_function(const db_table_t *t);
+/* A stored function's signature, read again for information_schema. */
+typedef struct db_signature {
+    size_t count;
+    char names[DB_MAX_COLUMNS][64];
+    db_column_t types[DB_MAX_COLUMNS];
+    db_column_t returns;
+    const char *body;              /* Within the stored text. */
+    int null_input, deterministic;
+    const char *access;            /* CONTAINS SQL, READS SQL DATA or NO SQL */
+} db_signature_t;
+db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *out);
+
+/* Triggers (SQL:2023 11.49): view-like catalog entries whose text starts
+ * with "TRIGGER " and whose one column is named after the subject table. */
+#define DB_EVENT_INSERT 1
+#define DB_EVENT_DELETE 2
+#define DB_EVENT_UPDATE 4
+#define DB_MAX_TRIGGER_STEPS 64
+#define DB_MAX_TRIGGER_DEPTH 16
+enum { STEP_SQL, STEP_SET, STEP_SIGNAL };
+typedef struct db_trigger_step {
+    int kind;
+    size_t start, end;             /* The statement, or the SET expression. */
+    char target[64];               /* STEP_SET: the NEW column. */
+    char sqlstate[6];
+    char message[128];
+} db_trigger_step_t;
+typedef struct db_trigger_def {
+    int before, row, events;
+    size_t column_count;           /* UPDATE OF columns */
+    char columns[DB_MAX_COLUMNS][64];
+    char table[64];                /* ON table as written */
+    char old_row[64], new_row[64], old_table[64], new_table[64];
+    size_t when_start, when_end;   /* Equal when there is no WHEN. */
+    size_t action_start;           /* The action: a statement or BEGIN ATOMIC. */
+    size_t step_count;
+    db_trigger_step_t steps[DB_MAX_TRIGGER_STEPS];
+} db_trigger_def_t;
+int db_is_trigger(const db_table_t *t);
+/* Parse a stored trigger's text ("TRIGGER ..."); offsets are into text. */
+db_status_t db_trigger_parse(db_t *db, const char *text, db_trigger_def_t *def);
+/* Copy text[start, end) between prefix and suffix, each row variable
+ * reference alias.column becoming CAST(? AS type); map[i] gets
+ * side * DB_MAX_COLUMNS + column for the i-th parameter (side 1: OLD). */
+db_status_t db_trigger_rewrite(db_t *db, const db_trigger_def_t *def, const db_table_t *t, const char *text,
+                               size_t start, size_t end, const char *prefix, const char *suffix,
+                               char **out, unsigned short **map, size_t *count);
+/* Transition tables visible by name while a trigger's statements are compiled. */
+typedef struct db_transition {
+    struct db_transition *next;
+    const char *name;
+    db_table_t *table;
+} db_transition_t;
+db_table_t *db_transition_table(const db_t *db, const char *name);
+struct db_trigger_set;
+db_status_t db_trigger_validate(db_t *db, const char *text, db_table_t *subject);
+db_status_t db_trigger_statement(db_stmt_t *s, int before);
+db_status_t db_trigger_before_row(db_stmt_t *s, int event, const unsigned char *assigned,
+                                  const db_value_t *old_row, db_value_t *new_row);
+db_status_t db_trigger_after(db_stmt_t *s, size_t mark);
+void db_trigger_finish(db_stmt_t *s);
+db_status_t db_trigger_begin(db_stmt_t *s);
+int db_merge_events(const db_stmt_t *s, unsigned char *assigned);
+int db_triggers_possible(db_stmt_t *s);
+int db_trigger_relevant(db_stmt_t *s);
+db_status_t db_bind_cell(db_stmt_t *stmt, size_t index, const db_value_t *value);
+void db_prefix_error(db_t *db, const char *kind, const char *name, size_t offset);
+db_status_t db_call_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
+void db_function_error(db_t *db, const char *name, size_t offset);
 void db_regex_cache_clear(db_t *db);
 db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
                            const db_value_t *args, int *out);

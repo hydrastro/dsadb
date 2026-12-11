@@ -89,6 +89,34 @@ it is processing. The subquery re-executes when those values change. An
 equality between its first table and an outer value is answered from a
 transient sorted index that lives until the enclosing statement finishes.
 
+## SQL-invoked functions
+
+A function is stored as text, like a view, and compiled at every call
+site into a nested statement `SELECT CAST((body) AS type)` whose
+parameters are the function's, bound by name and typed as declared.
+Calling it assigns the arguments to those parameters and evaluates the
+body's expression directly with the nested statement's stack, so a body
+without queries costs about as much as the expression itself. Subqueries
+in the body are ordinary correlated subqueries of that statement: they
+re-execute when a parameter they read changes and are cleared when the
+calling statement finishes. Because definitions are compiled into the
+statements that use them, a statement records the views and functions it
+compiled, and replacing or dropping one detaches the old entry, which the
+statement notices before it runs again.
+
+## Triggers
+
+A trigger is text, like a view, compiled when it fires. References to the
+changed row become typed parameters bound per row, so a trigger's
+statements are ordinary prepared statements, and transition tables are
+private tables visible by name while they are compiled. BEFORE row
+triggers run where rows are built, before generated columns and CHECK.
+AFTER triggers run when the statement's changes are complete: row
+triggers walk the statement's journal entries, so changes made by MERGE,
+upserts and referential actions fire them too. The statement and its
+triggers share one journal mark, inside an implicit transaction when
+autocommit would otherwise commit each nested statement.
+
 ## Writes with RETURNING and CHECK
 
 A write stages its rows first. CHECK programs, compiled from the table's

@@ -47,6 +47,28 @@ static const info_field_t indexes[] = {
     {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT}, {"table_name", DB_TEXT},
     {"index_name", DB_TEXT}, {"is_unique", DB_TEXT}, {"column_name", DB_TEXT}, {"ordinal_position", DB_INTEGER}
 };
+static const info_field_t routines[] = {
+    {"specific_catalog", DB_TEXT}, {"specific_schema", DB_TEXT}, {"specific_name", DB_TEXT},
+    {"routine_catalog", DB_TEXT}, {"routine_schema", DB_TEXT}, {"routine_name", DB_TEXT},
+    {"routine_type", DB_TEXT}, {"data_type", DB_TEXT}, {"character_maximum_length", DB_INTEGER},
+    {"numeric_precision", DB_INTEGER}, {"numeric_scale", DB_INTEGER}, {"routine_body", DB_TEXT},
+    {"routine_definition", DB_TEXT}, {"is_deterministic", DB_TEXT}, {"sql_data_access", DB_TEXT},
+    {"is_null_call", DB_TEXT}
+};
+static const info_field_t parameters[] = {
+    {"specific_catalog", DB_TEXT}, {"specific_schema", DB_TEXT}, {"specific_name", DB_TEXT},
+    {"ordinal_position", DB_INTEGER}, {"parameter_mode", DB_TEXT}, {"parameter_name", DB_TEXT},
+    {"data_type", DB_TEXT}, {"character_maximum_length", DB_INTEGER}, {"numeric_precision", DB_INTEGER},
+    {"numeric_scale", DB_INTEGER}
+};
+static const info_field_t triggers[] = {
+    {"trigger_catalog", DB_TEXT}, {"trigger_schema", DB_TEXT}, {"trigger_name", DB_TEXT},
+    {"event_manipulation", DB_TEXT}, {"event_object_catalog", DB_TEXT}, {"event_object_schema", DB_TEXT},
+    {"event_object_table", DB_TEXT}, {"action_order", DB_INTEGER}, {"action_condition", DB_TEXT},
+    {"action_statement", DB_TEXT}, {"action_orientation", DB_TEXT}, {"action_timing", DB_TEXT},
+    {"action_reference_old_table", DB_TEXT}, {"action_reference_new_table", DB_TEXT},
+    {"action_reference_old_row", DB_TEXT}, {"action_reference_new_row", DB_TEXT}
+};
 static const info_field_t referential[] = {
     {"constraint_catalog", DB_TEXT}, {"constraint_schema", DB_TEXT}, {"constraint_name", DB_TEXT},
     {"unique_constraint_catalog", DB_TEXT}, {"unique_constraint_schema", DB_TEXT},
@@ -70,6 +92,9 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     case INFO_SEQUENCES: fields = sequences; n = sizeof(sequences)/sizeof(*sequences); break;
     case INFO_REFERENTIAL: fields = referential; n = sizeof(referential)/sizeof(*referential); break;
     case INFO_INDEXES: fields = indexes; n = sizeof(indexes)/sizeof(*indexes); break;
+    case INFO_ROUTINES: fields = routines; n = sizeof(routines)/sizeof(*routines); break;
+    case INFO_PARAMETERS: fields = parameters; n = sizeof(parameters)/sizeof(*parameters); break;
+    case INFO_TRIGGERS: fields = triggers; n = sizeof(triggers)/sizeof(*triggers); break;
     default: return db_fail(db, DB_ERROR, 0, "invalid catalog view");
     }
     memset(defs, 0, sizeof(defs));
@@ -231,9 +256,99 @@ static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *value
     return status;
 }
 
+/* Type columns shared by routines and parameters: data_type, then the
+ * character length, numeric precision and scale. */
+static void type_values(const db_column_t *col, db_value_t *v)
+{
+    v[0] = text_value(data_type(col));
+    db_value_clear(&v[1]); db_value_clear(&v[2]); db_value_clear(&v[3]);
+    if (col->char_limit > 0) v[1] = integer_value(col->char_limit);
+    if (db_is_numeric(col->type)) {
+        v[2] = integer_value(col->type == DB_DECIMAL ? col->precision : col->type == DB_DOUBLE ? 53 :
+                             col->type == DB_BIGINT ? 64 : col->smallint ? 16 : 32);
+        v[3] = integer_value(col->scale);
+    }
+}
+
+static db_status_t describe_function(db_t *db, db_table_t *view, db_value_t *v, const db_table_t *f)
+{
+    db_signature_t *sig;
+    db_status_t status;
+    size_t i;
+    sig = (db_signature_t *)db_alloc(db, sizeof(*sig));
+    if (!sig) return db_alloc_error(db);
+    status = db_function_signature(db, f->view_text, sig);
+    if (status != DB_OK) { db_free(db, sig); return status; }
+    if (view->info == INFO_ROUTINES) {
+        v[3] = v[0]; v[4] = v[1]; v[5] = v[2];
+        v[6] = text_value("FUNCTION");
+        type_values(&sig->returns, v + 7);
+        v[11] = text_value("SQL");
+        v[12] = text_value(sig->body);
+        v[13] = text_value(sig->deterministic ? "YES" : "NO");
+        v[14] = text_value(sig->access);
+        v[15] = text_value(sig->null_input ? "YES" : "NO");
+        status = append(db, view, v);
+    }
+    for (i = 0; view->info == INFO_PARAMETERS && status == DB_OK && i < sig->count; i++) {
+        v[3] = integer_value((long)i + 1);
+        v[4] = text_value("IN");
+        v[5] = text_value(sig->names[i]);
+        type_values(&sig->types[i], v + 6);
+        status = append(db, view, v);
+    }
+    db_free(db, sig);
+    return status;
+}
+
+/* One row per event. The action is the text after the condition. */
+static db_status_t describe_trigger(db_t *db, db_table_t *view, db_value_t *v, const db_table_t *t)
+{
+    static const char *const events[] = {"INSERT", "DELETE", "UPDATE"};
+    db_trigger_def_t *def;
+    char *when, *action;
+    size_t i, start;
+    db_status_t status;
+    def = (db_trigger_def_t *)db_alloc(db, sizeof(*def));
+    if (!def) return db_alloc_error(db);
+    status = db_trigger_parse(db, t->view_text, def);
+    when = action = NULL;
+    if (status == DB_OK && def->when_end > def->when_start) {
+        when = db_copy(db, t->view_text + def->when_start, def->when_end - def->when_start);
+        if (!when) status = db_alloc_error(db);
+    }
+    if (status == DB_OK) {
+        action = db_copy(db, t->view_text + def->action_start, strlen(t->view_text + def->action_start));
+        if (!action) status = db_alloc_error(db);
+    }
+    for (i = 0; status == DB_OK && i < 3; i++) {
+        if (!(def->events & (1 << i))) continue;
+        v[3] = text_value(events[i]);
+        v[4] = v[0]; v[5] = v[1];
+        v[6] = text_value(((db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, 0))->name);
+        v[7] = integer_value(1);
+        db_value_clear(&v[8]);
+        if (when) v[8] = text_value(when);
+        v[9] = text_value(action);
+        v[10] = text_value(def->row ? "ROW" : "STATEMENT");
+        v[11] = text_value(def->before ? "BEFORE" : "AFTER");
+        for (start = 0; start < 4; start++) {
+            const char *name;
+            name = start == 0 ? def->old_table : start == 1 ? def->new_table : start == 2 ? def->old_row : def->new_row;
+            db_value_clear(&v[12 + start]);
+            if (*name) v[12 + start] = text_value(name);
+        }
+        status = append(db, view, v);
+    }
+    db_free(db, when);
+    db_free(db, action);
+    db_free(db, def);
+    return status;
+}
+
 db_status_t db_info_refresh(db_t *db, db_table_t *view)
 {
-    db_value_t v[13];
+    db_value_t v[16];
     db_table_t *table;
     const void *key;
     void *entry;
@@ -249,7 +364,15 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
     while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
         table = *(db_table_t **)entry;
         v[2] = text_value(table->name);
-        if (table->sequence) {
+        if (db_is_function(table)) {
+            if (view->info != INFO_ROUTINES && view->info != INFO_PARAMETERS) continue;
+            status = describe_function(db, view, v, table);
+        } else if (db_is_trigger(table)) {
+            if (view->info != INFO_TRIGGERS) continue;
+            status = describe_trigger(db, view, v, table);
+        } else if (view->info == INFO_ROUTINES || view->info == INFO_PARAMETERS || view->info == INFO_TRIGGERS) {
+            continue;
+        } else if (table->sequence) {
             /* Sequences appear only in their own view, with bounds as text. */
             char numbers[4][48];
             const db_sequence_t *seq;

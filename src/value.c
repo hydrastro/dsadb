@@ -113,6 +113,9 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
             result = ins->value.u.program->type;
         } else if (ins->op == OP_OUTER) {
             result = ((db_outer_ref_t *)ds_vec_at(&stmt->outer_refs, ins->index))->type;
+        } else if (ins->op == OP_PARAM && stmt->function_count) {
+            /* A function's parameter has its declared type, like a column. */
+            result = stmt->function_types[ins->index].type;
         } else if (ins->op == OP_PARAM) {
             parameter = (db_parameter_t *)ds_vec_at(&stmt->parameters, ins->index);
             if (bound && !parameter->bound)

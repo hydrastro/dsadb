@@ -48,6 +48,38 @@ db_status_t db_fail(db_t *db, db_status_t code, size_t offset, const char *text)
     return code;
 }
 
+/* An error inside an SQL-invoked function's body: its offsets are in the
+ * body's text, so point at the call and name the function instead. */
+void db_function_error(db_t *db, const char *name, size_t offset)
+{
+    db_prefix_error(db, "function", name, offset);
+}
+
+void db_prefix_error(db_t *db, const char *kind, const char *name, size_t offset)
+{
+    char message[sizeof(db->error.message)];
+    size_t n, i;
+    if (db->error.code == DB_NOMEM || db->error.code == DB_OK) return;
+    strcpy(message, kind);
+    strcat(message, " ");
+    /* A recursive trigger names itself once. */
+    if (strlen(name) < 80) {
+        size_t n0;
+        n0 = strlen(message);
+        strcpy(message + n0, name);
+        strcat(message, ": ");
+        if (!strncmp(db->error.message, message, strlen(message))) return;
+        message[n0] = '\0';
+    }
+    for (n = strlen(message), i = 0; name[i] && n < 80; i++) message[n++] = name[i];
+    message[n++] = ':';
+    message[n++] = ' ';
+    for (i = 0; db->error.message[i] && n < sizeof(message) - 1; i++) message[n++] = db->error.message[i];
+    message[n] = '\0';
+    memcpy(db->error.message, message, n + 1);
+    db->error.offset = offset;
+}
+
 db_status_t db_alloc_error(db_t *db)
 {
     return db_fail(db, db->allocation_error, 0,

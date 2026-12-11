@@ -5495,6 +5495,257 @@ static void test_intervals(void)
     printf("interval allocation failures checked: %lu\n", (unsigned long)failures);
 }
 
+/* Run sql under allocation failures until it succeeds; nothing may leak. */
+static size_t sweep(db_t *db, fault_allocator_t *fault, const char *sql, int transaction)
+{
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t nth, before, failures;
+    failures = 0;
+    if (transaction) {
+        /* Warm up: the journal and catalog keep the capacity they grow to. */
+        execute(db, "BEGIN");
+        execute(db, sql);
+        execute(db, "ROLLBACK");
+    }
+    for (nth = 1; nth < 600; nth++) {
+        before = fault->bytes;
+        if (transaction) execute(db, "BEGIN");
+        fault->calls = 0; fault->fail_at = nth;
+        s = NULL;
+        status = db_prepare(db, sql, &s);
+        if (status == DB_OK) status = db_execute(s);
+        if (status == DB_OK) {
+            while ((status = db_next(s, &b)) == DB_ROW) {}
+            if (status == DB_DONE) status = DB_OK;
+        }
+        fault->fail_at = 0;
+        db_finalize(s);
+        CHECK(status == DB_NOMEM || status == DB_OK);
+        if (transaction) execute(db, "ROLLBACK");
+        /* A change committed outside a transaction keeps its rows. */
+        if (transaction || status != DB_OK) CHECK(before == fault->bytes);
+        if (status == DB_OK) break;
+        failures++;
+    }
+    if (nth >= 600) fprintf(stderr, "sweep stuck: %s (last status %d: %s)\n", sql, (int)status, db_last_error(db)->message);
+    CHECK(nth < 600);
+    return failures;
+}
+
+static void test_sql_functions(void)
+{
+    char dir[] = "/tmp/dsadb-function-XXXXXX", path[160];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s, *t;
+    const db_batch_t *b;
+    const db_error_t *e;
+    size_t failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, v INT, w TEXT)");
+    execute(db, "INSERT INTO t SELECT x, x % 5, 'w' || CAST(x AS TEXT) FROM generate_series(1, 200) AS g(x)");
+    execute(db, "CREATE FUNCTION add(a INT, b INT) RETURNS INT RETURN a + b");
+    execute(db, "CREATE FUNCTION label(k INT) RETURNS VARCHAR(10) READS SQL DATA "
+                "RETURN (SELECT w FROM t WHERE id = k)");
+    execute(db, "CREATE FUNCTION tag(k INT) RETURNS TEXT RETURNS NULL ON NULL INPUT "
+                "RETURN COALESCE(label(k), '-') || '/' || CAST(add(k, 1) AS TEXT)");
+    /* Arguments may be parameters; each binding is assigned to the function's types. */
+    s = prepare(db, "SELECT add(?, v), tag(?) FROM t WHERE id = 7");
+    CHECK(db_bind_integer(s, 1, 40) == DB_OK && db_bind_integer(s, 2, 3) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    CHECK(b->columns[0].integers[0] == 42);
+    CHECK(b->columns[1].texts[0].size == 4 && !memcmp(b->columns[1].texts[0].data, "w3/4", 4));
+    db_reset(s);
+    CHECK(db_bind_null(s, 2) == DB_OK && db_bind_decimal(s, 1, "1.6") == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    CHECK(b->columns[0].integers[0] == 4 && !b->columns[1].valid[0]);
+    db_reset(s);
+    CHECK(db_bind_text(s, 1, "x", 1) == DB_OK);
+    CHECK(db_execute(s) == DB_TYPE);
+    db_finalize(s);
+    /* Errors in a body point at the call and name the function. */
+    execute(db, "CREATE FUNCTION inv(a INT) RETURNS INT RETURN 1000 / a");
+    expect_error(db, "SELECT id, inv(v) FROM t", DB_RANGE);
+    e = db_last_error(db);
+    CHECK(e->offset == 11 && !strcmp(e->message, "function inv: division by zero"));
+    expect_error(db, "CREATE FUNCTION bad(a INT) RETURNS INT RETURN a + nothing", DB_NOT_FOUND);
+    CHECK(db_last_error(db)->offset == 50);
+    /* A prepared call notices a replaced or dropped function, but not a rolled back one. */
+    s = prepare(db, "SELECT CAST(SUM(add(v, 1)) AS INT) FROM t");
+    t = prepare(db, "SELECT tag(id) FROM t WHERE id = 2");
+    CHECK(statement_rows(s) == 1 && statement_rows(t) == 1);
+    execute(db, "BEGIN");
+    execute(db, "CREATE OR REPLACE FUNCTION add(a INT, b INT) RETURNS INT RETURN a - b");
+    CHECK(db_execute(s) == DB_STATE && db_execute(t) == DB_STATE);
+    execute(db, "ROLLBACK");
+    CHECK(statement_rows(s) == 1 && statement_rows(t) == 1);
+    execute(db, "DROP FUNCTION label");
+    CHECK(statement_rows(s) == 1);
+    CHECK(db_execute(t) == DB_STATE);
+    db_finalize(s);
+    db_finalize(t);
+    /* Views too: a statement compiled from a replaced view is stale. */
+    execute(db, "CREATE VIEW small AS SELECT id FROM t WHERE id < 4");
+    s = prepare(db, "SELECT * FROM (SELECT id FROM small) q");
+    CHECK(statement_rows(s) == 3);
+    execute(db, "CREATE OR REPLACE VIEW small AS SELECT id FROM t WHERE id < 3");
+    CHECK(db_execute(s) == DB_STATE);
+    db_finalize(s);
+    CHECK(row_count(db, "SELECT * FROM small") == 2);
+    expect_error(db, "SELECT tag(1)", DB_SYNTAX);
+    execute(db, "CREATE FUNCTION label(k INT) RETURNS VARCHAR(10) RETURN 'L' || CAST(k AS TEXT)");
+    scalar(db, "SELECT tag(5) = 'L5/6'", DB_BOOLEAN, 1);
+    /* Allocation failures while creating, replacing and calling functions. */
+    failures = sweep(db, &fault, "CREATE FUNCTION f2(a INT, b TEXT) RETURNS TEXT RETURN b || CAST(add(a, 1) AS TEXT)", 1);
+    failures += sweep(db, &fault, "CREATE OR REPLACE FUNCTION add(a INT, b INT) RETURNS INT RETURN b + a", 1);
+    failures += sweep(db, &fault, "DROP FUNCTION tag", 1);
+    failures += sweep(db, &fault, "SELECT id, tag(v), add(id, v) FROM t WHERE id < 9 AND add(v, 1) > 2 "
+                                  "ORDER BY tag(id)", 0);
+    failures += sweep(db, &fault, "SELECT * FROM information_schema.routines, information_schema.parameters", 0);
+    scalar(db, "SELECT CAST(SUM(add(id, v)) AS INT) FROM t", DB_INTEGER, 20100 + 400);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    /* Functions survive the log, a checkpoint and reopening. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE k(id INT PRIMARY KEY, n TEXT)");
+    execute(db, "INSERT INTO k VALUES (1, 'one'), (2, 'two')");
+    execute(db, "CREATE FUNCTION name_of(i INT) RETURNS TEXT DETERMINISTIC RETURN (SELECT n FROM k WHERE id = i)");
+    execute(db, "CREATE FUNCTION shout(i INT) RETURNS TEXT RETURN UPPER(name_of(i)) || '!'");
+    execute(db, "BEGIN");
+    execute(db, "CREATE OR REPLACE FUNCTION shout(i INT) RETURNS TEXT RETURN 'no'");
+    execute(db, "ROLLBACK");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    scalar(db, "SELECT shout(2) = 'TWO!'", DB_BOOLEAN, 1);
+    execute(db, "CREATE OR REPLACE FUNCTION shout(i INT) RETURNS TEXT RETURN LOWER(name_of(i)) || '?'");
+    execute(db, "CHECKPOINT");
+    execute(db, "DROP FUNCTION name_of");
+    execute(db, "CREATE FUNCTION name_of(i INT) RETURNS TEXT RETURN 'n' || CAST(i AS TEXT)");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    CHECK(db_integrity_check(db) == DB_OK);
+    scalar(db, "SELECT shout(7) = 'n7?'", DB_BOOLEAN, 1);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.routines", DB_INTEGER, 2);
+    scalar(db, "SELECT is_deterministic = 'NO' FROM information_schema.routines WHERE routine_name = 'name_of'",
+           DB_BOOLEAN, 1);
+    close_db(db);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("SQL-invoked function allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_triggers(void)
+{
+    char dir[] = "/tmp/dsadb-trigger-XXXXXX", path[160];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    const char *sql;
+    size_t failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, v INT, w TEXT)");
+    execute(db, "CREATE TABLE log(what TEXT, id INT, v INT)");
+    execute(db, "CREATE TABLE totals(k INT PRIMARY KEY, n INT)");
+    execute(db, "INSERT INTO totals VALUES (1, 0)");
+    execute(db, "CREATE TRIGGER t_before BEFORE INSERT OR UPDATE ON t FOR EACH ROW "
+                "BEGIN ATOMIC SET new.w = UPPER(COALESCE(new.w, 'none')); SET new.v = COALESCE(new.v, 0); END");
+    execute(db, "CREATE TRIGGER t_after AFTER UPDATE OF v ON t REFERENCING OLD ROW AS o NEW ROW AS n "
+                "FOR EACH ROW WHEN (o.v <> n.v) INSERT INTO log VALUES ('update', n.id, n.v - o.v)");
+    execute(db, "CREATE TRIGGER t_stmt AFTER INSERT ON t REFERENCING NEW TABLE AS added FOR EACH STATEMENT "
+                "UPDATE totals SET n = n + (SELECT COUNT(*) FROM added) WHERE k = 1");
+    /* Parameters of the triggering statement reach the rows triggers see. */
+    s = prepare(db, "INSERT INTO t VALUES (?, ?, ?)");
+    CHECK(db_bind_integer(s, 1, 1) == DB_OK && db_bind_null(s, 2) == DB_OK && db_bind_text(s, 3, "a", 1) == DB_OK);
+    CHECK(db_execute(s) == DB_OK);
+    db_reset(s);
+    CHECK(db_bind_integer(s, 1, 2) == DB_OK && db_bind_integer(s, 2, 5) == DB_OK && db_bind_null(s, 3) == DB_OK);
+    CHECK(db_execute(s) == DB_OK);
+    db_reset(s);
+    /* A trigger created after the statement was prepared still fires. */
+    execute(db, "CREATE TRIGGER t_late AFTER INSERT ON t FOR EACH ROW INSERT INTO log VALUES ('late', new.id, new.v)");
+    CHECK(db_bind_integer(s, 1, 3) == DB_OK && db_bind_integer(s, 2, 7) == DB_OK && db_bind_text(s, 3, "c", 1) == DB_OK);
+    CHECK(db_execute(s) == DB_OK);
+    db_finalize(s);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t WHERE w IN ('A', 'NONE', 'C') AND v IN (0, 5, 7)", DB_INTEGER, 3);
+    scalar(db, "SELECT n FROM totals", DB_INTEGER, 3);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM log WHERE what = 'late'", DB_INTEGER, 1);
+    execute(db, "UPDATE t SET v = v + 10 WHERE id < 3");
+    scalar(db, "SELECT CAST(SUM(v) AS INT) FROM log WHERE what = 'update'", DB_INTEGER, 20);
+    /* Allocation failures while creating, firing and dropping triggers. */
+    sql = "CREATE TRIGGER t_more AFTER DELETE ON t REFERENCING OLD TABLE AS gone "
+          "FOR EACH STATEMENT INSERT INTO log SELECT 'gone', id, v FROM gone";
+    failures = sweep(db, &fault, sql, 1);
+    execute(db, sql);
+    failures += sweep(db, &fault, "INSERT INTO t VALUES (10, 1, 'x'), (11, NULL, NULL)", 1);
+    failures += sweep(db, &fault, "UPDATE t SET v = v * 2, w = w || '!' WHERE id <= 3", 1);
+    failures += sweep(db, &fault, "INSERT INTO t VALUES (20, 2, 'y')", 0);
+    failures += sweep(db, &fault, "DELETE FROM t WHERE id = 20", 0);
+    failures += sweep(db, &fault, "DROP TRIGGER t_after", 1);
+    failures += sweep(db, &fault, "DROP TABLE t", 1);
+    failures += sweep(db, &fault, "ALTER TABLE t RENAME TO u", 1);
+    failures += sweep(db, &fault, "SELECT * FROM information_schema.triggers", 0);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t", DB_INTEGER, 3);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM log WHERE what = 'gone' AND id = 20", DB_INTEGER, 1);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    /* Triggers survive the log, a checkpoint and reopening; what they did is
+     * logged with the statement and replayed, not fired again. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE p(id INT PRIMARY KEY, v INT)");
+    execute(db, "CREATE TABLE audit(id INT, v INT)");
+    execute(db, "CREATE TRIGGER p_audit AFTER INSERT OR UPDATE ON p FOR EACH ROW INSERT INTO audit VALUES (new.id, new.v)");
+    execute(db, "INSERT INTO p VALUES (1, 10), (2, 20)");
+    execute(db, "BEGIN");
+    execute(db, "UPDATE p SET v = v + 1");
+    execute(db, "ROLLBACK");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM audit", DB_INTEGER, 2);
+    execute(db, "ALTER TABLE p RENAME TO q");
+    execute(db, "CHECKPOINT");
+    execute(db, "UPDATE q SET v = 0 WHERE id = 1");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    CHECK(db_integrity_check(db) == DB_OK);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM audit", DB_INTEGER, 3);
+    execute(db, "INSERT INTO q VALUES (3, 30)");
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM audit", DB_INTEGER, 4);
+    execute(db, "DROP TABLE q");
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.triggers", DB_INTEGER, 0);
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.triggers", DB_INTEGER, 0);
+    close_db(db);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("trigger allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
 static void test_sequences(void)
 {
     const char *sql[] = {
@@ -6091,6 +6342,8 @@ int main(void)
     test_search_cycle();
     test_query_extras();
     test_intervals();
+    test_sql_functions();
+    test_triggers();
     test_sequences();
     test_lateral();
     test_ordered_aggregates();

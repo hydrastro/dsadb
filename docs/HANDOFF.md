@@ -1,3 +1,53 @@
+# Continuing from 0.69.0
+
+Triggers live in src/trigger.c. A trigger is a view-like catalog entry
+(`db_is_trigger`: text `TRIGGER ...`, column 0 named after the subject
+table). `trigger_definition` (sql.c) parses the text into a
+`db_trigger_def_t` of offsets; `db_trigger_rewrite` turns each
+`alias.column` of a row variable into `CAST(? AS type)` with a parameter
+map. `execute_write` (db.c) is a wrapper: when `db->has_triggers` and the
+statement's table has triggers or foreign keys (`db_trigger_relevant`),
+it opens an implicit transaction, fires BEFORE STATEMENT triggers, runs
+`write_changes` (the former execute_write) with `stmt->triggers` set so
+`db_trigger_before_row` runs from insert_rows, updated_row, db_mutate,
+upsert_one and merge_row, then `db_trigger_after` walks the journal
+entries since the statement's mark. Journal entries carry `assigned`, the
+SET columns of an UPDATE, for UPDATE OF. Transition tables are private
+tables found through `db->transitions` by `bind_table` and
+`read_relation`. `carry_triggers` drops or renames triggers with their
+table. Beware: firing appends to the journal, so re-fetch entries.
+
+Not yet done: INSTEAD OF triggers on views, BEFORE triggers on referential
+actions, trigger creation order (name order is used), SQL/PSM control
+flow in actions.
+
+# Continuing from 0.68.0
+
+SQL-invoked functions are catalog entries like views: `view_text` holds
+`FUNCTION ` and the definition from the parameter list on, and the one
+column `result` the return type (`db_is_function`). `function_signature`
+(sql.c) parses the stored or new text; `function_body` compiles
+`SELECT CAST((body) AS type)` as a nested statement of the caller, with
+`pending_function` giving `nested_query` the parameters: the body
+statement's `parameters` are the function's, `function_names`,
+`function_types` and `function_name` let plan.c's `function_parameter`
+turn unbound names into OP_PARAM, and value.c types those by declaration.
+Inner queries reach parameters as outer references. `function_call`
+builds an OP_CALL whose `value.u.call` (db_call_t) holds the body; each
+call site re-reads the definition. `db_call_function` (db.c) assigns the
+arguments with `db_copy_cell`, evaluates the body's projection with
+`db_eval` (no execution of the body statement), copies text to the
+caller and clears the body's text; `db_clear_sources` clears a body's
+subqueries with the caller's. `depend` records compiled views and
+functions in `stmt->definitions` (plan_refs), and `check_execution` fails
+when one is detached. `builtin_function` probes `name()` with a throwaway
+parser (`probing`) to refuse built-in names.
+
+Not yet done: SQL/PSM bodies (BEGIN ... END, variables), procedures and
+CALL, overloading by parameter types, table functions, dependency checks
+on DROP (late binding, as for views), `information_schema` view and
+routine usage.
+
 # Continuing from 0.67.0
 
 Intervals live in src/interval.c. Values use u.num: months at scale 0

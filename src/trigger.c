@@ -1,0 +1,582 @@
+#include "internal.h"
+#include <stdio.h>
+
+/* Triggers run as ordinary prepared statements. Each reference to a row
+ * variable (NEW.c, OLD.c) is rewritten as CAST(? AS type), bound per row;
+ * transition tables are private tables visible by name while a trigger's
+ * statements are compiled. A triggering statement collects the catalog's
+ * triggers once, prepares each trigger the first time it fires and frees
+ * everything when it finishes. */
+
+typedef struct step_run {
+    db_stmt_t *stmt;
+    unsigned short *map;
+    size_t params;
+    size_t target;
+} step_run_t;
+
+typedef struct trigger_run {
+    struct trigger_run *next;
+    const char *name;                 /* The catalog entry's name. */
+    db_table_t *entry, *subject;
+    char *text;
+    db_trigger_def_t *def;
+    int prepared;
+    db_stmt_t *when;
+    unsigned short *when_map;
+    size_t when_params;
+    step_run_t steps[DB_MAX_TRIGGER_STEPS];
+    db_table_t *transition[2];        /* OLD TABLE, NEW TABLE */
+    db_transition_t scope[2];
+} trigger_run_t;
+
+struct db_trigger_set {
+    trigger_run_t *runs;              /* Every trigger of the catalog, by name. */
+};
+
+db_table_t *db_transition_table(const db_t *db, const char *name)
+{
+    const db_transition_t *t;
+    for (t = db->transitions; t; t = t->next)
+        if (!strcmp(t->name, name)) return t->table;
+    return NULL;
+}
+
+static void run_free(db_t *db, trigger_run_t *r)
+{
+    size_t i;
+    db_finalize(r->when);
+    db_free(db, r->when_map);
+    if (r->def) {
+        for (i = 0; i < r->def->step_count; i++) {
+            db_finalize(r->steps[i].stmt);
+            db_free(db, r->steps[i].map);
+        }
+    }
+    db_table_destroy(db, r->transition[0]);
+    db_table_destroy(db, r->transition[1]);
+    db_free(db, r->def);
+    db_free(db, r->text);
+    db_free(db, r);
+}
+
+static void set_free(db_t *db, struct db_trigger_set *set)
+{
+    trigger_run_t *r;
+    if (!set) return;
+    while (set->runs) {
+        r = set->runs;
+        set->runs = r->next;
+        run_free(db, r);
+    }
+    db_free(db, set);
+}
+
+static db_status_t run_new(db_t *db, db_table_t *entry, trigger_run_t **out)
+{
+    trigger_run_t *r;
+    const char *subject;
+    db_table_t **found;
+    *out = NULL;
+    r = (trigger_run_t *)db_calloc(db, 1, sizeof(*r));
+    if (!r) return db_alloc_error(db);
+    r->name = entry->name;
+    r->entry = entry;
+    subject = ((db_column_t *)ds_vec_at(&entry->columns, 0))->name;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &subject);
+    r->subject = found ? *found : NULL;
+    *out = r;
+    return DB_OK;
+}
+
+/* A trigger's definition is read once it may fire. */
+static db_status_t loaded(db_t *db, trigger_run_t *r)
+{
+    if (r->def) return DB_OK;
+    r->text = db_copy(db, r->entry->view_text, strlen(r->entry->view_text));
+    r->def = (db_trigger_def_t *)db_alloc(db, sizeof(*r->def));
+    if (!r->text || !r->def) return db_alloc_error(db);
+    return db_trigger_parse(db, r->text, r->def);
+}
+
+/* Every trigger of the catalog, sorted by name: the order they fire in. */
+static db_status_t collect(db_t *db, struct db_trigger_set **out)
+{
+    struct db_trigger_set *set;
+    trigger_run_t *r, **at;
+    size_t cursor;
+    const void *key;
+    void *entry;
+    db_table_t *t;
+    db_status_t status;
+    *out = NULL;
+    set = (struct db_trigger_set *)db_calloc(db, 1, sizeof(*set));
+    if (!set) return db_alloc_error(db);
+    cursor = 0;
+    status = DB_OK;
+    while (status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        t = *(db_table_t **)entry;
+        if (!db_is_trigger(t)) continue;
+        status = run_new(db, t, &r);
+        if (status != DB_OK) break;
+        for (at = &set->runs; *at && strcmp((*at)->name, r->name) < 0; at = &(*at)->next) {}
+        r->next = *at;
+        *at = r;
+    }
+    if (status != DB_OK || !set->runs) {
+        if (status == DB_OK) db->has_triggers = 0;
+        set_free(db, set);
+        return status;
+    }
+    *out = set;
+    return DB_OK;
+}
+
+static int result_type(const db_stmt_t *s)
+{
+    const db_projection_t *p;
+    p = (const db_projection_t *)ds_vec_at((ds_vec_t *)&s->projections, 0);
+    return s->values_query ? p->values_type : p->program->type;
+}
+
+static int column_index(const db_table_t *t, const char *name)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size(&t->columns); i++)
+        if (!strcmp(((db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i))->name, name)) return (int)i;
+    return -1;
+}
+
+static db_status_t transition_table(db_t *db, const db_table_t *t, const char *name, db_table_t **out)
+{
+    db_column_t columns[DB_MAX_COLUMNS];
+    size_t i, width;
+    width = ds_vec_size(&t->columns);
+    for (i = 0; i < width; i++) {
+        columns[i] = *(db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i);
+        columns[i].primary = columns[i].not_null = columns[i].has_default = columns[i].clock_default = 0;
+        db_value_clear(&columns[i].default_value);
+    }
+    return db_make_table(db, name, columns, width, out);
+}
+
+static db_status_t prepare_sql(db_t *db, trigger_run_t *r, size_t start, size_t end, const char *prefix,
+                               const char *suffix, db_stmt_t **stmt, unsigned short **map, size_t *count)
+{
+    char *sql;
+    db_status_t status;
+    status = db_trigger_rewrite(db, r->def, r->subject, r->text, start, end, prefix, suffix, &sql, map, count);
+    if (status != DB_OK) return status;
+    status = db_prepare(db, sql, stmt);
+    db_free(db, sql);
+    return status;
+}
+
+/* Compile the trigger's condition and statements, with its transition
+ * tables in scope, and check what each kind of trigger may do. */
+static db_status_t prepare_run(db_t *db, trigger_run_t *r)
+{
+    db_trigger_def_t *def;
+    db_trigger_step_t *step;
+    step_run_t *run;
+    db_status_t status;
+    size_t i;
+    int side;
+    if (r->prepared) return DB_OK;
+    def = r->def;
+    if (!r->subject) return db_fail(db, DB_NOT_FOUND, 0, "the trigger's table no longer exists");
+    status = DB_OK;
+    for (side = 0; side < 2 && status == DB_OK; side++) {
+        const char *name;
+        name = side ? def->new_table : def->old_table;
+        if (!*name) continue;
+        status = transition_table(db, r->subject, name, &r->transition[side]);
+        if (status != DB_OK) break;
+        r->scope[side].name = name;
+        r->scope[side].table = r->transition[side];
+        r->scope[side].next = db->transitions;
+        db->transitions = &r->scope[side];
+    }
+    if (status == DB_OK && def->when_end > def->when_start) {
+        status = prepare_sql(db, r, def->when_start, def->when_end, "SELECT (", ")", &r->when, &r->when_map,
+                             &r->when_params);
+        if (status == DB_OK && result_type(r->when) != DB_BOOLEAN && result_type(r->when) != DB_NULL)
+            status = db_fail(db, DB_TYPE, 0, "WHEN requires a BOOLEAN condition");
+    }
+    for (i = 0; status == DB_OK && i < def->step_count; i++) {
+        step = &def->steps[i];
+        run = &r->steps[i];
+        if (step->kind == STEP_SIGNAL) continue;
+        if (step->kind == STEP_SET) {
+            int column, type;
+            if (!def->before || !def->row || (def->events & DB_EVENT_DELETE))
+                status = db_fail(db, DB_SYNTAX, 0, "only BEFORE INSERT or UPDATE row triggers set NEW columns");
+            column = status == DB_OK ? column_index(r->subject, step->target) : -1;
+            if (status == DB_OK && column < 0) status = db_fail(db, DB_NOT_FOUND, 0, "unknown column of NEW");
+            if (status == DB_OK && db_is_generated(r->subject, (size_t)column))
+                status = db_fail(db, DB_CONSTRAINT, 0, "a generated column cannot be set");
+            if (status == DB_OK)
+                status = prepare_sql(db, r, step->start, step->end, "SELECT (", ")", &run->stmt, &run->map,
+                                     &run->params);
+            if (status != DB_OK) break;
+            run->target = (size_t)column;
+            type = result_type(run->stmt);
+            if (type != DB_NULL &&
+                !db_can_assign_type(type, ((db_column_t *)ds_vec_at(&r->subject->columns, run->target))->type))
+                status = db_fail(db, DB_TYPE, 0, "SET value type differs from the column");
+            continue;
+        }
+        if (def->before) {
+            status = db_fail(db, DB_SYNTAX, 0, "BEFORE triggers cannot change data");
+            break;
+        }
+        status = prepare_sql(db, r, step->start, step->end, "", "", &run->stmt, &run->map, &run->params);
+        if (status == DB_OK && (run->stmt->returning || db_column_count(run->stmt)))
+            status = db_fail(db, DB_SYNTAX, 0, "a trigger statement cannot return rows");
+    }
+    /* Leave the scope in the reverse order of entering it. */
+    for (side = 1; side >= 0; side--) {
+        if (db->transitions == &r->scope[side]) db->transitions = r->scope[side].next;
+    }
+    if (status == DB_OK) r->prepared = 1;
+    return status;
+}
+
+static db_status_t bind_row(db_stmt_t *s, const unsigned short *map, size_t count,
+                            const db_value_t *new_row, const db_value_t *old_row)
+{
+    db_value_t value;
+    const db_value_t *row;
+    size_t i;
+    db_status_t status;
+    for (i = 0; i < count; i++) {
+        row = map[i] >= DB_MAX_COLUMNS ? old_row : new_row;
+        if (row) value = row[map[i] % DB_MAX_COLUMNS];
+        else db_value_clear(&value);
+        status = db_bind_cell(s, i + 1, &value);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
+/* Run a one-value SELECT; a TEXT result lives until the statement resets. */
+static db_status_t single_value(db_stmt_t *s, db_value_t *out)
+{
+    const db_batch_t *b;
+    db_status_t status;
+    db_value_clear(out);
+    status = db_execute(s);
+    if (status != DB_OK) return status;
+    status = db_next(s, &b);
+    if (status == DB_ROW) return db_vector_cell(s->db, &b->columns[0], 0, out);
+    return status == DB_DONE ? DB_OK : status;
+}
+
+/* One firing: the condition, then each statement in order. A SET sees
+ * the assignments before it. */
+static db_status_t fire(db_t *db, trigger_run_t *r, const db_value_t *old_row, db_value_t *new_row)
+{
+    db_trigger_def_t *def;
+    step_run_t *run;
+    db_value_t value;
+    db_status_t status;
+    size_t i;
+    def = r->def;
+    if (r->when) {
+        status = bind_row(r->when, r->when_map, r->when_params, new_row, old_row);
+        if (status == DB_OK) status = single_value(r->when, &value);
+        db_reset(r->when);
+        if (status != DB_OK) return status;
+        if (value.type != DB_BOOLEAN || !value.u.basic.integer) return DB_OK;
+    }
+    for (i = 0; i < def->step_count; i++) {
+        run = &r->steps[i];
+        if (def->steps[i].kind == STEP_SIGNAL) {
+            char message[192];
+            sprintf(message, "%s (SQLSTATE %s)", def->steps[i].message, def->steps[i].sqlstate);
+            return db_fail(db, DB_CONSTRAINT, 0, message);
+        }
+        status = bind_row(run->stmt, run->map, run->params, new_row, old_row);
+        if (status != DB_OK) return status;
+        if (def->steps[i].kind == STEP_SET) {
+            db_value_t cell;
+            status = single_value(run->stmt, &value);
+            if (status == DB_OK)
+                status = db_copy_cell(db, (db_column_t *)ds_vec_at(&r->subject->columns, run->target), &value, &cell);
+            db_reset(run->stmt);
+            if (status != DB_OK) return status;
+            db_value_release(db, &new_row[run->target]);
+            new_row[run->target] = cell;
+            continue;
+        }
+        status = db_execute(run->stmt);
+        db_reset(run->stmt);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
+static int fires_for_columns(const db_trigger_def_t *def, const db_table_t *t, const unsigned char *assigned)
+{
+    size_t i;
+    int column;
+    if (!def->column_count || !assigned) return 1;
+    for (i = 0; i < DB_MAX_COLUMNS / 8 && !assigned[i]; i++) {}
+    if (i == DB_MAX_COLUMNS / 8) return 1;      /* Columns unknown: any. */
+    for (i = 0; i < def->column_count; i++) {
+        column = column_index(t, def->columns[i]);
+        if (column >= 0 && (assigned[column / 8] & (1 << (column % 8)))) return 1;
+    }
+    return 0;
+}
+
+/* The statement's own events and, for UPDATE, its SET columns. */
+static int statement_events(const db_stmt_t *s, unsigned char *assigned)
+{
+    size_t i;
+    int events;
+    memset(assigned, 0, DB_MAX_COLUMNS / 8);
+    if (s->kind == ST_DELETE) return DB_EVENT_DELETE;
+    if (s->kind == ST_UPDATE) {
+        for (i = 0; i < ds_vec_size(&s->targets); i++) {
+            size_t c;
+            c = ((db_target_t *)ds_vec_at((ds_vec_t *)&s->targets, i))->column;
+            assigned[c / 8] |= (unsigned char)(1 << (c % 8));
+        }
+        return DB_EVENT_UPDATE;
+    }
+    if (s->kind == ST_INSERT) {
+        const db_upsert_set_t *a;
+        events = DB_EVENT_INSERT;
+        if (s->upsert) events |= DB_EVENT_UPDATE;
+        for (a = s->upsert; a; a = a->next) assigned[a->dst / 8] |= (unsigned char)(1 << (a->dst % 8));
+        return events;
+    }
+    return db_merge_events(s, assigned);
+}
+
+db_status_t db_trigger_statement(db_stmt_t *s, int before)
+{
+    trigger_run_t *r;
+    unsigned char assigned[DB_MAX_COLUMNS / 8];
+    db_status_t status;
+    int events;
+    if (!s->triggers) return DB_OK;
+    events = statement_events(s, assigned);
+    for (r = s->triggers->runs; r; r = r->next) {
+        if (r->subject != s->table) continue;
+        status = loaded(s->db, r);
+        if (status != DB_OK) return status;
+        if (r->def->row || r->def->before != before || !(r->def->events & events)) continue;
+        if ((r->def->events & events) == DB_EVENT_UPDATE && !fires_for_columns(r->def, r->subject, assigned))
+            continue;
+        status = prepare_run(s->db, r);
+        if (status == DB_OK) status = fire(s->db, r, NULL, NULL);
+        if (status != DB_OK) {
+            db_prefix_error(s->db, "trigger", r->name, 0);
+            return status;
+        }
+    }
+    return DB_OK;
+}
+
+db_status_t db_trigger_before_row(db_stmt_t *s, int event, const unsigned char *assigned,
+                                  const db_value_t *old_row, db_value_t *new_row)
+{
+    trigger_run_t *r;
+    db_status_t status;
+    if (!s->triggers) return DB_OK;
+    for (r = s->triggers->runs; r; r = r->next) {
+        if (r->subject != s->table) continue;
+        status = loaded(s->db, r);
+        if (status != DB_OK) return status;
+        if (!r->def->row || !r->def->before || !(r->def->events & event)) continue;
+        if (event == DB_EVENT_UPDATE && !fires_for_columns(r->def, r->subject, assigned)) continue;
+        status = prepare_run(s->db, r);
+        if (status == DB_OK) status = fire(s->db, r, old_row, new_row);
+        if (status != DB_OK) {
+            db_prefix_error(s->db, "trigger", r->name, 0);
+            return status;
+        }
+    }
+    return DB_OK;
+}
+
+static int entry_event(const db_change_t *e)
+{
+    return e->kind == ST_INSERT ? DB_EVENT_INSERT : e->kind == ST_UPDATE ? DB_EVENT_UPDATE :
+           e->kind == ST_DELETE ? DB_EVENT_DELETE : 0;
+}
+
+static size_t entry_rows(const db_change_t *e)
+{
+    return e->kind == ST_INSERT ? e->count : ds_vec_size((ds_vec_t *)&e->items);
+}
+
+/* The OLD and NEW rows of an entry's i-th change. */
+static void entry_row(const db_change_t *e, size_t i, db_value_t **old_row, db_value_t **new_row)
+{
+    const db_edit_t *edit;
+    *old_row = *new_row = NULL;
+    if (e->kind == ST_INSERT) {
+        *new_row = ds_vec_size((ds_vec_t *)&e->items) ? *(db_value_t **)ds_vec_at((ds_vec_t *)&e->items, i) :
+                   db_slot(e->table, e->first + i)->row;
+        return;
+    }
+    edit = (const db_edit_t *)ds_vec_at((ds_vec_t *)&e->items, i);
+    *old_row = edit->before;
+    if (e->kind == ST_UPDATE) *new_row = edit->after;
+}
+
+static db_status_t fill_transitions(db_t *db, trigger_run_t *r, size_t mark, size_t end)
+{
+    db_change_t *e;
+    db_value_t *rows[2], *copy;
+    db_row_slot_t slot;
+    db_table_t *t;
+    size_t i, j, k, width;
+    int side;
+    db_status_t status;
+    width = ds_vec_size(&r->subject->columns);
+    for (side = 0; side < 2; side++) {
+        t = r->transition[side];
+        if (!t) continue;
+        for (i = 0; i < ds_vec_size(&t->rows); i++) db_row_destroy(db, db_slot(t, i)->row, width);
+        ds_vec_clear(&t->rows);
+        t->last_id = 0;
+        for (i = mark; i < end; i++) {
+            e = (db_change_t *)ds_vec_at(&db->journal, i);
+            if (e->table != r->subject || !(entry_event(e) & r->def->events)) continue;
+            for (j = 0; j < entry_rows(e); j++) {
+                entry_row(e, j, &rows[0], &rows[1]);
+                if (!rows[side]) continue;
+                copy = (db_value_t *)db_calloc(db, width, sizeof(*copy));
+                if (!copy) return db_alloc_error(db);
+                for (k = 0; k < width; k++) {
+                    status = db_copy_cell(db, (db_column_t *)ds_vec_at(&t->columns, k), &rows[side][k], &copy[k]);
+                    if (status != DB_OK) { db_row_destroy(db, copy, width); return status; }
+                }
+                slot.row = copy;
+                slot.id = ++t->last_id;
+                if (ds_vec_push(&t->rows, &slot) != DS_OK) {
+                    db_row_destroy(db, copy, width);
+                    return db_alloc_error(db);
+                }
+            }
+        }
+    }
+    return DB_OK;
+}
+
+/* AFTER triggers in name order: a row trigger for every row its table's
+ * entries since mark changed, including referential actions, and a
+ * statement trigger once for the statement's own table. Statements the
+ * triggers run add entries after `end`; they fired their own triggers. */
+db_status_t db_trigger_after(db_stmt_t *s, size_t mark)
+{
+    db_t *db;
+    trigger_run_t *r;
+    db_change_t *e;
+    db_value_t *old_row, *new_row;
+    unsigned char assigned[DB_MAX_COLUMNS / 8];
+    size_t end, i, j, count;
+    db_status_t status;
+    int events;
+    if (!s->triggers) return DB_OK;
+    db = s->db;
+    end = ds_vec_size(&db->journal);
+    events = statement_events(s, assigned);
+    status = DB_OK;
+    for (r = s->triggers->runs; r && status == DB_OK; r = r->next) {
+        if (!r->subject) continue;
+        for (i = mark; i < end; i++)
+            if (((db_change_t *)ds_vec_at(&db->journal, i))->table == r->subject) break;
+        if (i == end && r->subject != s->table) continue;
+        status = loaded(db, r);
+        if (status != DB_OK) break;
+        if (r->def->before) continue;
+        if (!r->def->row) {
+            if (r->subject != s->table || !(r->def->events & events)) continue;
+            if ((r->def->events & events) == DB_EVENT_UPDATE && !fires_for_columns(r->def, r->subject, assigned))
+                continue;
+            status = prepare_run(db, r);
+            if (status == DB_OK) status = fill_transitions(db, r, mark, end);
+            if (status == DB_OK) status = fire(db, r, NULL, NULL);
+        } else {
+            int first;
+            first = 1;
+            for (i = mark; i < end && status == DB_OK; i++) {
+                e = (db_change_t *)ds_vec_at(&db->journal, i);
+                if (e->table != r->subject || !(entry_event(e) & r->def->events)) continue;
+                if (e->kind == ST_UPDATE && !fires_for_columns(r->def, r->subject, e->assigned)) continue;
+                if (first) {
+                    status = prepare_run(db, r);
+                    if (status == DB_OK) status = fill_transitions(db, r, mark, end);
+                    first = 0;
+                    /* Preparing can grow the journal too. */
+                    e = (db_change_t *)ds_vec_at(&db->journal, i);
+                }
+                count = entry_rows(e);
+                for (j = 0; status == DB_OK && j < count; j++) {
+                    if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
+                    /* Firing appends to the journal, which may move: find the entry again. */
+                    e = (db_change_t *)ds_vec_at(&db->journal, i);
+                    entry_row(e, j, &old_row, &new_row);
+                    status = fire(db, r, old_row, new_row);
+                }
+            }
+        }
+        if (status != DB_OK && status != DB_CANCELLED) db_prefix_error(db, "trigger", r->name, 0);
+    }
+    return status;
+}
+
+/* The statement's table has triggers, or a referential action may reach one. */
+int db_trigger_relevant(db_stmt_t *s)
+{
+    trigger_run_t *r;
+    if (!s->triggers) return 0;
+    for (r = s->triggers->runs; r; r = r->next)
+        if (r->subject == s->table) return 1;
+    return db_references_involved(s->db, s->table);
+}
+
+int db_triggers_possible(db_stmt_t *s)
+{
+    return s->db->has_triggers && s->table && !s->table->info &&
+           (s->kind == ST_INSERT || s->kind == ST_UPDATE || s->kind == ST_DELETE || s->kind == ST_MERGE);
+}
+
+db_status_t db_trigger_begin(db_stmt_t *s)
+{
+    return collect(s->db, &s->triggers);
+}
+
+void db_trigger_finish(db_stmt_t *s)
+{
+    set_free(s->db, s->triggers);
+    s->triggers = NULL;
+}
+
+/* CREATE TRIGGER compiles every part once, with empty transition tables. */
+db_status_t db_trigger_validate(db_t *db, const char *text, db_table_t *subject)
+{
+    trigger_run_t *r;
+    db_status_t status;
+    size_t i;
+    r = (trigger_run_t *)db_calloc(db, 1, sizeof(*r));
+    if (!r) return db_alloc_error(db);
+    r->name = "";
+    r->subject = subject;
+    r->entry = NULL;
+    r->text = db_copy(db, text, strlen(text));
+    r->def = (db_trigger_def_t *)db_alloc(db, sizeof(*r->def));
+    if (!r->text || !r->def) { run_free(db, r); return db_alloc_error(db); }
+    status = db_trigger_parse(db, r->text, r->def);
+    for (i = 0; status == DB_OK && i < r->def->column_count; i++)
+        if (column_index(subject, r->def->columns[i]) < 0)
+            status = db_fail(db, DB_NOT_FOUND, 0, "unknown UPDATE OF column");
+    if (status == DB_OK) status = prepare_run(db, r);
+    run_free(db, r);
+    return status;
+}

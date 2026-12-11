@@ -318,7 +318,7 @@ void db_clear_returned(db_stmt_t *s)
     s->returned_position = 0;
 }
 
-static db_status_t updated_row(db_stmt_t *stmt, db_edit_t *edit)
+static db_status_t updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned char *assigned)
 {
     db_value_t values[DB_MAX_COLUMNS];
     db_table_t *t;
@@ -339,6 +339,10 @@ static db_status_t updated_row(db_stmt_t *stmt, db_edit_t *edit)
     for (i = 0; i < width; i++) {
         status = db_copy_cell(stmt->db, (db_column_t *)ds_vec_at(&t->columns, i),
                               &values[i], &edit->after[i]);
+        if (status != DB_OK) return status;
+    }
+    if (stmt->triggers) {
+        status = db_trigger_before_row(stmt, DB_EVENT_UPDATE, assigned, edit->before, edit->after);
         if (status != DB_OK) return status;
     }
     if (ds_vec_size(&stmt->generated)) {
@@ -365,6 +369,13 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
     }
     ds_vec_init(&change->items, sizeof(edit), &stmt->db->context);
     status = DB_OK;
+    if (stmt->kind == ST_UPDATE) {
+        size_t i, c;
+        for (i = 0; i < ds_vec_size(&stmt->targets); i++) {
+            c = ((db_target_t *)ds_vec_at(&stmt->targets, i))->column;
+            change->assigned[c / 8] |= (unsigned char)(1 << (c % 8));
+        }
+    }
     for (; pos < end; pos++) {
         if (DB_INTERRUPTED(stmt->db)) { status = DB_CANCELLED; break; }
         edit.position = (stmt->probe_list || stmt->range_active) ? stmt->probe_slots[pos] : pos;
@@ -377,11 +388,15 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
             if (status != DB_OK) break;
             if (predicate.type == DB_NULL || !predicate.u.basic.integer) continue;
         }
+        if (stmt->kind == ST_DELETE && stmt->triggers) {
+            status = db_trigger_before_row(stmt, DB_EVENT_DELETE, NULL, edit.before, NULL);
+            if (status != DB_OK) break;
+        }
         if (ds_vec_push(&change->items, &edit) != DS_OK) {
             status = db_alloc_error(stmt->db); break;
         }
         if (stmt->kind == ST_UPDATE) {
-            status = updated_row(stmt, (db_edit_t *)ds_vec_back(&change->items));
+            status = updated_row(stmt, (db_edit_t *)ds_vec_back(&change->items), change->assigned);
             if (status != DB_OK) break;
         }
     }
@@ -463,11 +478,16 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
     for (assignment = s->upsert; assignment; assignment = assignment->next) {
         status = db_eval(s, assignment->program, input, &values[assignment->dst]);
         if (status != DB_OK) return status;
+        change->assigned[assignment->dst / 8] |= (unsigned char)(1 << (assignment->dst % 8));
     }
     edit.after = (db_value_t *)db_calloc(s->db, width, sizeof(*edit.after));
     if (!edit.after) return db_alloc_error(s->db);
     for (i = 0; i < width; i++) {
         status = db_copy_cell(s->db, &cols[i], &values[i], &edit.after[i]);
+        if (status != DB_OK) { db_row_destroy(s->db, edit.after, width); return status; }
+    }
+    if (s->triggers) {
+        status = db_trigger_before_row(s, DB_EVENT_UPDATE, change->assigned, edit.before, edit.after);
         if (status != DB_OK) { db_row_destroy(s->db, edit.after, width); return status; }
     }
     if (ds_vec_size(&s->generated)) {

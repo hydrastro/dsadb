@@ -1,4 +1,4 @@
-# DSA DB 0.68.0
+# DSA DB 0.70.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -13,6 +13,105 @@ for parallel reads. For remote hosts, see the [network benchmark guide](bench/ne
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Triggers
+
+```sql
+CREATE TRIGGER audit_balance AFTER UPDATE OF balance ON accounts
+  REFERENCING OLD ROW AS o NEW ROW AS n
+  FOR EACH ROW WHEN (o.balance <> n.balance)
+  INSERT INTO audit VALUES (n.id, o.balance, n.balance, CURRENT_TIMESTAMP);
+CREATE TRIGGER normalize BEFORE INSERT OR UPDATE ON accounts FOR EACH ROW
+  BEGIN ATOMIC
+    SET new.owner = UPPER(TRIM(new.owner));
+    SET new.balance = COALESCE(new.balance, 0);
+  END;
+CREATE TRIGGER no_overdraft BEFORE UPDATE ON accounts FOR EACH ROW WHEN (new.balance < 0)
+  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'balance cannot go negative';
+CREATE TRIGGER totals AFTER INSERT ON orders REFERENCING NEW TABLE AS added
+  FOR EACH STATEMENT UPDATE stats SET orders = orders + (SELECT COUNT(*) FROM added);
+DROP TRIGGER totals;
+```
+
+`CREATE TRIGGER name {BEFORE | AFTER} event [OR event ...] ON table
+[REFERENCING ...] [FOR EACH {ROW | STATEMENT}] [WHEN (condition)] action`
+(SQL:2023 T211, T212, T213, T217) runs an action when INSERT, UPDATE
+[OF columns] or DELETE changes a base table. The action is one statement
+or `BEGIN ATOMIC statement; ... END`. Row triggers see the changed row as
+`NEW` and `OLD` unless REFERENCING renames them (`OLD [ROW] [AS] o`,
+`NEW [ROW] [AS] n`); AFTER triggers may also name `OLD TABLE` and
+`NEW TABLE` transition tables, which their statements read like tables.
+Statement triggers are FOR EACH STATEMENT, the default, and fire once per
+statement even when it changes no rows.
+
+BEFORE row triggers run on each proposed row, before generated columns,
+CHECK constraints and keys are checked: `SET new.column = expression`
+changes the row, and `SIGNAL SQLSTATE 'xxxxx' [SET MESSAGE_TEXT =
+'text']` rejects the statement with DB_CONSTRAINT. BEFORE triggers cannot
+change data. AFTER triggers run INSERT, UPDATE, DELETE or MERGE
+statements, or SIGNAL, once the statement's changes and its referential
+actions are done: row triggers for every changed row, including rows that
+cascading foreign keys changed, and statement triggers for the
+statement's own table. Triggers of one timing fire in name order, each for
+all its rows in turn. MERGE fires the triggers of the events its clauses
+cause, and `INSERT ... ON CONFLICT DO UPDATE` runs BEFORE INSERT on every
+proposed row, then BEFORE UPDATE and UPDATE triggers for rows it updates.
+`UPDATE OF columns` fires when the SET list names one of them (referential
+actions count as naming their columns).
+
+Everything a trigger does belongs to the triggering statement: it commits
+or rolls back with it, and in autocommit mode the statement runs in a
+transaction of its own. Triggers may fire other triggers, up to 16 levels
+deep. A trigger is checked when created by compiling its statements, and
+compiled again whenever it fires, so it sees the tables and columns as
+they are then. Trigger names share the namespace of tables. DROP TABLE
+drops the table's triggers and RENAME TABLE keeps them;
+`information_schema.triggers` lists them with one row per event. The CLI
+keeps the semicolons inside `BEGIN ATOMIC ... END` together.
+
+### SQL-invoked functions
+
+```sql
+CREATE FUNCTION net(price DECIMAL(10,2), rate DECIMAL(4,3)) RETURNS DECIMAL(10,2)
+  DETERMINISTIC RETURN price * (1 - rate);
+CREATE FUNCTION customer_name(k INTEGER) RETURNS VARCHAR(40) READS SQL DATA
+  RETURN (SELECT name FROM customers WHERE id = k);
+CREATE OR REPLACE FUNCTION label(k INTEGER) RETURNS TEXT RETURNS NULL ON NULL INPUT
+  RETURN customer_name(k) || ' #' || CAST(k AS TEXT);
+SELECT label(customer_id), SUM(net(price, 0.2)) FROM orders GROUP BY label(customer_id);
+SELECT * FROM information_schema.routines;
+DROP FUNCTION label;
+```
+
+`CREATE [OR REPLACE] FUNCTION name ([IN] param type, ...) RETURNS type
+[characteristics] RETURN expression` (SQL:2023 T321) defines a function
+whose body is one expression over its parameters: CASE, subqueries that
+read tables, calls of other functions and any built-in. The
+characteristics `LANGUAGE SQL`, `[NOT] DETERMINISTIC`, `CONTAINS SQL`,
+`READS SQL DATA`, `NO SQL`, `SPECIFIC name`, `PARAMETER STYLE SQL` and
+`{RETURNS NULL | CALLED} ON NULL INPUT` may come in any order. Arguments
+are assigned to the parameter types as an INSERT assigns to columns
+(numbers convert and round, DATE widens to TIMESTAMP, VARCHAR limits are
+enforced), and the body's value is cast to the return type, which must be
+assignable from it. Inside the body a column of an inner query hides a
+parameter of the same name, and `name.param` names the parameter
+explicitly.
+
+The definition is stored as text, like a view, and compiled at each call
+site, so the body sees the tables, views and functions that exist when the
+calling statement is prepared. A statement prepared before a function or
+view it uses is replaced or dropped fails with DB_STATE and must be
+prepared again; a rolled back replacement leaves it valid. Bodies cannot
+call themselves, use aggregates or window functions at their top level,
+contain parameters, or use NEXTVAL, SETVAL or NEXT VALUE FOR, and CHECK
+constraints and generated columns cannot call functions. A name already
+used by a built-in function or keyword form is refused. Calls work
+anywhere an expression does, including GROUP BY (calls of the same
+function with the same arguments match), window clauses, RETURNING, MERGE
+and recursive queries; each call site counts toward the limit of 64
+nested queries per statement. An error inside a body points at the call
+and names the function. `information_schema.routines` and
+`information_schema.parameters` describe functions and their parameters.
 
 ### Intervals
 

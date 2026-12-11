@@ -1,3 +1,50 @@
+# 0.70.0 — triggers
+
+- Add `CREATE TRIGGER` and `DROP TRIGGER [IF EXISTS]` (SQL:2023 T211–T217
+  without INSTEAD OF): BEFORE and AFTER, INSERT, DELETE and UPDATE [OF
+  columns] events joined with OR, FOR EACH ROW or STATEMENT, WHEN,
+  REFERENCING OLD/NEW ROW and TABLE, and actions of one statement or
+  `BEGIN ATOMIC ... END`: data change statements in AFTER triggers,
+  `SET new.column = ...` in BEFORE row triggers, and `SIGNAL SQLSTATE`.
+- Triggers are view-like catalog entries (text starting with `TRIGGER `,
+  one column named after the table), so they are journaled, logged and
+  checkpointed with no format change. Their statements are prepared when
+  they first fire in a statement, with row variables rewritten as typed
+  parameters and transition tables in a name scope of their own.
+- AFTER row triggers fire from the statement's journal entries, which
+  covers MERGE, upserts and referential actions; BEFORE row triggers run in
+  INSERT, UPDATE, DELETE, MERGE and upsert row construction. A data change
+  that fires triggers outside a transaction runs in an implicit one.
+- Add `information_schema.triggers`; DROP TABLE drops a table's triggers
+  and RENAME TABLE carries them. The CLI no longer splits `BEGIN ATOMIC ...
+  END` at its semicolons.
+- Compare random AFTER row triggers with SQLite and statement triggers'
+  transition tables with SQLite's changed rows (tests/triggers.py),
+  mutation-test the trigger code, and sweep allocation failures and log
+  replay in C.
+
+# 0.69.0 — SQL-invoked functions
+
+- Add `CREATE [OR REPLACE] FUNCTION ... RETURNS type [characteristics]
+  RETURN expression` and `DROP FUNCTION [IF EXISTS]` (SQL:2023 T321
+  without SQL/PSM): parameters of any column type, `[NOT] DETERMINISTIC`,
+  SQL data access, `{RETURNS NULL | CALLED} ON NULL INPUT`. Functions are
+  view-like catalog entries whose text starts with `FUNCTION `, so they are
+  journaled, logged and checkpointed as views are.
+- Each call site compiles the body as a nested statement whose parameters
+  are the function's, typed as declared; the call assigns its arguments
+  and evaluates the body's expression directly, with the body's
+  subqueries correlating on the parameters. Calls match in GROUP BY by
+  function and arguments, name their result column, keep the return
+  type's length, precision and scale, and show as `CALL name` in EXPLAIN.
+- Statements remember the views and functions they compiled and fail with
+  DB_STATE ("prepare again") once one is replaced or dropped. Before,
+  prepared statements kept using a replaced view's old query.
+- Add `information_schema.routines` and `information_schema.parameters`.
+- Compare random functions — nested calls, subqueries, NULL input, every
+  type — with their inline expansion (tests/functions.py), mutation-test
+  the checks, and sweep allocation failures and log replay in C.
+
 # 0.68.0 — intervals
 
 - Add the types `INTERVAL YEAR TO MONTH` (DB_INTERVAL_YM) and `INTERVAL DAY

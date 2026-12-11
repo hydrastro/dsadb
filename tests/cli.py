@@ -21,6 +21,11 @@ cases = [
     ("SELECT 'unterminated;", 1, None),
     ("SELECT 1\x00;SELECT 2", 1, None),
     ("SELECT 1; invalid; SELECT 2;", 1, "expr\n1\n"),
+    # A trigger's BEGIN ATOMIC ... END keeps its semicolons, CASE ... END included.
+    ("CREATE TABLE t(a INT, b TEXT); CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW BEGIN ATOMIC "
+     "SET new.b = CASE WHEN new.a > 0 THEN 'p;' ELSE 'n' END; SET new.a = ABS(new.a); end; "
+     "INSERT INTO t VALUES (-2, NULL), (3, NULL); SELECT a, b FROM t;", 0, "OK 0\nOK 0\nOK 2\na\tb\n2\tn\n3\tp;\n"),
+    ("SELECT 1 AS begin_atomic; SELECT 2 AS \"begin\";", 0, "begin_atomic\n1\nbegin\n2\n"),
 ]
 for sql, code, output in cases:
     result = subprocess.run([binary], input=sql.encode(), capture_output=True, check=False)

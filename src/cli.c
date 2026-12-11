@@ -169,8 +169,40 @@ static int run_statement(db_t *db, const char *sql, int show_stats, query_timeou
     return 1;
 }
 
+/* Words outside quotes and comments: BEGIN ATOMIC ... END (a trigger's
+ * action) keeps its semicolons, with CASE ... END inside it. */
+typedef struct block_state {
+    char word[16];
+    size_t length;
+    int begin, depth, cases;
+} block_state_t;
+
+static void block_word(block_state_t *b)
+{
+    b->word[b->length < sizeof(b->word) ? b->length : sizeof(b->word) - 1] = '\0';
+    if (b->length && b->length < sizeof(b->word)) {
+        if (!strcmp(b->word, "atomic") && b->begin) b->depth++;
+        else if (b->depth && !strcmp(b->word, "case")) b->cases++;
+        else if (b->depth && !strcmp(b->word, "end")) {
+            if (b->cases) b->cases--;
+            else b->depth--;
+        }
+        b->begin = !strcmp(b->word, "begin");
+    }
+    b->length = 0;
+}
+
+static void block_char(block_state_t *b, int ch)
+{
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_') {
+        if (b->length < sizeof(b->word)) b->word[b->length] = (char)(ch >= 'A' && ch <= 'Z' ? ch + 32 : ch);
+        b->length++;
+    } else block_word(b);
+}
+
 static int run_script(db_t *db, const char *argument, int show_stats, query_timeout_t *timeout)
 {
+    block_state_t block;
     char *buffer;
     size_t used;
     size_t position;
@@ -188,6 +220,7 @@ static int run_script(db_t *db, const char *argument, int show_stats, query_time
     quote = comment = meaningful = previous = 0;
     previous_meaningful = 0;
     ok = 1;
+    memset(&block, 0, sizeof(block));
     for (;;) {
         if (argument != NULL) ch = argument[position] != '\0' ? (unsigned char)argument[position++] : EOF;
         else ch = fgetc(stdin);
@@ -201,12 +234,16 @@ static int run_script(db_t *db, const char *argument, int show_stats, query_time
         else if (quote != 0) { if (ch == quote) quote = 0; }
         else if (previous == '-' && ch == '-') { comment = 1; meaningful = previous_meaningful; }
         else if (previous == '/' && ch == '*') { comment = 2; meaningful = previous_meaningful; ch = 0; }
-        else if (ch == '\'' || ch == '"') { quote = ch; meaningful = 1; }
-        else if (ch == ';') {
+        else if (ch == '\'' || ch == '"') { quote = ch; meaningful = 1; block_word(&block); }
+        else if (ch == ';' && (block_word(&block), !block.depth)) {
             buffer[used] = '\0';
             if (meaningful && !run_statement(db, buffer, show_stats, timeout)) { ok = 0; break; }
             used = 0; meaningful = 0;
-        } else if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' && ch != '\f') meaningful = 1;
+            memset(&block, 0, sizeof(block));
+        } else {
+            block_char(&block, ch);
+            if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' && ch != '\f') meaningful = 1;
+        }
         previous = ch;
         previous_meaningful = before;
     }

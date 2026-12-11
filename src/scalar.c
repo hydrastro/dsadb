@@ -69,6 +69,17 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = seq->type;
         return DB_OK;
     }
+    if (op == OP_CALL) {
+        const db_call_t *call;
+        call = ins->value.u.call;
+        for (i = 0; i < call->count; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (actual != DB_NULL && actual != DB_UNKNOWN && !db_can_assign_type(actual, call->types[i].type))
+                return db_fail(s->db, DB_TYPE, ins->offset, "function argument type differs from its parameter");
+        }
+        *out = call->returns;
+        return DB_OK;
+    }
     if (op == OP_SUBQUERY) {
         db_derived_t *d;
         d = ins->value.u.query;
@@ -581,6 +592,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     op = ins->op;
     db_value_clear(out);
     if (op == OP_SUBQUERY) return db_subquery(stmt, ins->value.u.query, args, ins->offset, out);
+    if (op == OP_CALL) return db_call_function(stmt, ins, args, out);
     if (op == OP_NEXTVAL || op == OP_CURRVAL || op == OP_SETVAL) {
         db_table_t *rel;
         db_sequence_t *seq;

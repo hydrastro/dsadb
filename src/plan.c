@@ -92,6 +92,8 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
              x->op == OP_RTRIM) &&
             x->value.u.basic.integer != y->value.u.basic.integer) return 0;
         if (x->op == OP_SUBQUERY && x->value.u.query != y->value.u.query) return 0;
+        /* Call sites have their own bodies: compare the functions. */
+        if (x->op == OP_CALL && strcmp(x->value.u.call->name, y->value.u.call->name)) return 0;
         if (x->op == OP_CLOCK && x->value.type != y->value.type) return 0;
         if ((x->op == OP_CAST || x->op == OP_TRY_CAST) && (x->value.type != y->value.type ||
             x->value.u.cast.precision != y->value.u.cast.precision ||
@@ -285,6 +287,23 @@ static db_status_t outer_reference(db_stmt_t *s, db_expr_t *expr)
     return DB_OK;
 }
 
+/* In an SQL-invoked function's body a name no column binds may be one of
+ * its parameters, unqualified or qualified by the function's name. Inner
+ * queries reach them as outer references, so columns shadow parameters. */
+static db_status_t function_parameter(db_stmt_t *s, db_expr_t *expr)
+{
+    size_t i;
+    if (expr->qualifier && strcmp(expr->qualifier, s->function_name)) return DB_NOT_FOUND;
+    for (i = 0; i < s->function_count; i++)
+        if (!strcmp(s->function_names[i], expr->name)) break;
+    if (i == s->function_count) return DB_NOT_FOUND;
+    db_clear_error(s->db);
+    expr->op = OP_PARAM;
+    expr->index = i;
+    db_value_clear(&expr->value);
+    return DB_OK;
+}
+
 static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
                         size_t depth, int allow_aggregates)
 {
@@ -344,6 +363,8 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
         }
         if (expr->op == OP_COLUMN || expr->op == OP_ROW_ID) {
             status = expr->op == OP_ROW_ID ? bind_row_id(s, expr) : bind_column(s, expr);
+            if (status == DB_NOT_FOUND && expr->op == OP_COLUMN && s->function_count)
+                status = function_parameter(s, expr);
             if (status == DB_NOT_FOUND && expr->op == OP_COLUMN && s->correlated_scope)
                 status = outer_reference(s, expr);
             if (status != DB_OK) return status;
@@ -480,9 +501,16 @@ static db_status_t bind_table(db_stmt_t *s, char *name, db_info_kind_t info, db_
     if (info) {
         status = db_info_table(s->db, info, name, out);
         if (status != DB_OK) return status;
+    } else if ((*out = db_transition_table(s->db, name)) != NULL) {
+        if (s->kind != ST_SELECT && out == &s->table)
+            return db_fail(s->db, DB_TYPE, 0, "a transition table cannot be changed");
     } else {
         found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &name);
         if (!found) return db_fail(s->db, DB_NOT_FOUND, 0, "unknown table");
+        if (db_is_function(*found))
+            return db_fail(s->db, DB_TYPE, 0, "a function is not a table");
+        if (db_is_trigger(*found))
+            return db_fail(s->db, DB_TYPE, 0, "a trigger is not a table");
         if ((*found)->view_text)
             return db_fail(s->db, DB_CONSTRAINT, 0, "views cannot be modified");
         if ((*found)->sequence)
@@ -1587,7 +1615,7 @@ static db_status_t describe_plan(db_stmt_t *s)
     if (!s->plan) return db_alloc_error(s->db);
     strcpy(s->plan, access);
     for (source = s->sources; source; source = source->next) {
-        strcat(s->plan, source->arm_label ? " | " : " | MATERIALIZE ");
+        strcat(s->plan, source->arm_label ? " | " : source->query->function_name ? " | CALL " : " | MATERIALIZE ");
         strcat(s->plan, source->arm_label ? source->arm_label : source->table->name);
         strcat(s->plan, " [");
         strcat(s->plan, source->query->plan);
@@ -2057,6 +2085,8 @@ static db_status_t check_allowed(db_stmt_t *s, const db_expr_t *expr, size_t dep
     if (depth > 4096) return db_fail(s->db, DB_LIMIT, expr->offset, "expression nesting too deep");
     if (expr->op == OP_SUBQUERY)
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot contain a subquery");
+    if (expr->op == OP_CALL)
+        return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot call an SQL-invoked function");
     if (expr->op == OP_PARAM)
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot contain a parameter");
     if (expr->op == OP_AGG || expr->op == OP_WINDOW)
@@ -2648,7 +2678,8 @@ db_status_t db_compile(db_stmt_t *s)
         return DB_OK;
     }
     if (s->kind == ST_CREATE) {
-        s->plan = s->view_text ? "CREATE VIEW" : s->insert_source ? "CREATE TABLE AS" : "CREATE TABLE";
+        s->plan = s->view_text ? (s->insert_source ? "CREATE VIEW" : "CREATE FUNCTION") :
+                  s->insert_source ? "CREATE TABLE AS" : "CREATE TABLE";
         status = ds_vec_size(&s->check_defs) || ds_vec_size(&s->generated_defs) ? create_checks(s) : DB_OK;
         if (status == DB_OK) status = create_uniques(s);
         return status == DB_OK ? create_foreign_keys(s) : status;

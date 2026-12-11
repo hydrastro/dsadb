@@ -256,6 +256,7 @@ db_status_t db_statement_new(db_t *db, db_stmt_t **out)
     ds_vec_init(&stmt->unique_defs, sizeof(db_unique_def_t), &db->context);
     ds_vec_init(&stmt->merge_clauses, sizeof(db_merge_clause_t), &db->context);
     ds_vec_init(&stmt->sequences, sizeof(db_table_t *), &db->context);
+    ds_vec_init(&stmt->definitions, sizeof(db_table_t *), &db->context);
     ds_vec_init(&stmt->generated_defs, sizeof(db_generated_def_t), &db->context);
     ds_vec_init(&stmt->foreign_key_defs, sizeof(db_foreign_key_def_t), &db->context);
     ds_vec_init(&stmt->generated, sizeof(db_generated_program_t), &db->context);
@@ -385,6 +386,11 @@ static db_status_t bind_value(db_stmt_t *stmt, size_t index, const db_value_t *v
     return DB_OK;
 }
 
+db_status_t db_bind_cell(db_stmt_t *stmt, size_t index, const db_value_t *value)
+{
+    return bind_value(stmt, index, value);
+}
+
 db_status_t db_bind_null(db_stmt_t *stmt, size_t index)
 {
     db_value_t value;
@@ -512,6 +518,8 @@ void db_clear_sources(db_stmt_t *stmt)
     for (d = stmt->sources; d; d = d->next) {
         clear_source(stmt->db, d);
         if (d->correlated) db_drop_auto_index(d->query);
+        /* A function body's subqueries ran on the caller's behalf. */
+        if (d->query && d->query->function_name && d->query->sources) db_clear_sources(d->query);
     }
 }
 
@@ -693,6 +701,11 @@ void db_finalize(db_stmt_t *stmt)
             if (!--t->plan_refs && t->detached) db_table_destroy(db, t);
         }
         ds_vec_destroy(&stmt->sequences);
+        for (i = 0; i < ds_vec_size(&stmt->definitions); i++) {
+            t = *(db_table_t **)ds_vec_at(&stmt->definitions, i);
+            if (!--t->plan_refs && t->detached) db_table_destroy(db, t);
+        }
+        ds_vec_destroy(&stmt->definitions);
     }
     ds_vec_destroy(&stmt->checks);
     ds_vec_destroy(&stmt->returned);
@@ -965,6 +978,10 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             if (status != DB_OK) goto done;
             row[table->primary] = value;
         }
+        if (stmt->triggers) {
+            status = db_trigger_before_row(stmt, DB_EVENT_INSERT, NULL, NULL, row);
+            if (status != DB_OK) goto done;
+        }
         if (ds_vec_size(&stmt->generated)) {
             status = db_generate(stmt, row);
             if (status != DB_OK) goto done;
@@ -1182,6 +1199,10 @@ static db_status_t check_execution(db_stmt_t *stmt)
     for (i = 0; i < ds_vec_size(&stmt->sequences); i++)
         if ((*(db_table_t **)ds_vec_at(&stmt->sequences, i))->detached)
             return db_fail(stmt->db, DB_STATE, 0, "sequence is no longer in the catalog; prepare again");
+    /* The statement compiled a view's query or a function's body. */
+    for (i = 0; i < ds_vec_size(&stmt->definitions); i++)
+        if ((*(db_table_t **)ds_vec_at(&stmt->definitions, i))->detached)
+            return db_fail(stmt->db, DB_STATE, 0, "a view or function was replaced or dropped; prepare again");
     if (stmt->table && stmt->table->version != stmt->table_version)
         return db_fail(stmt->db, DB_STATE, 0, "table columns changed; prepare again");
     for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
@@ -1290,6 +1311,7 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
     if (ins->op == OP_COLUMN) in = input_column(s, ins->index);
     if (ins->op == OP_SUBQUERY && ins->value.u.query->kind == SOURCE_SCALAR)
         in = (db_column_t *)ds_vec_at(&ins->value.u.query->table->columns, 0);
+    if (ins->op == OP_CALL) in = (db_column_t *)ds_vec_at(&ins->value.u.call->body->table->columns, 0);
     if (in) {
         out->char_limit = in->char_limit;
         out->fixed_char = in->fixed_char;
@@ -2037,6 +2059,101 @@ db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argumen
     return DB_OK;
 }
 
+/* An SQL-invoked function: assign the arguments to its parameters and
+ * evaluate the body's expression in its own statement, whose subqueries
+ * materialize and correlate as in any query; the caller clears them when
+ * it finishes. The value moves to the caller's row text. */
+db_status_t db_call_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    const db_call_t *call;
+    db_stmt_t *q;
+    db_parameter_t *parameter;
+    db_value_t value;
+    db_status_t status;
+    size_t i;
+    call = ins->value.u.call;
+    q = call->body->query;
+    db_value_clear(out);
+    if (call->null_input)
+        for (i = 0; i < call->count; i++) if (args[i].type == DB_NULL) return DB_OK;
+    for (i = 0; i < call->count; i++) {
+        status = db_copy_cell(s->db, &call->types[i], &args[i], &value);
+        if (status != DB_OK) {
+            db_function_error(s->db, call->name, ins->offset);
+            return status;
+        }
+        /* Parameters are typed as declared, so a new value needs no recheck. */
+        parameter = (db_parameter_t *)ds_vec_at(&q->parameters, i);
+        db_value_release(s->db, &parameter->value);
+        parameter->value = value;
+        parameter->bound = 1;
+    }
+    q->clock_value = s->clock_value;
+    status = db_eval(q, ((db_projection_t *)ds_vec_at(&q->projections, 0))->program, NULL, out);
+    if (status == DB_OK && out->type == DB_TEXT && out->u.basic.text.size) {
+        char *data;
+        data = (char *)db_text_alloc(s, out->u.basic.text.size);
+        if (data) memcpy(data, out->u.basic.text.data, out->u.basic.text.size);
+        else status = db_alloc_error(s->db);
+        out->u.basic.text.data = data;
+    }
+    clear_text_chunks(q);
+    if (status != DB_OK) {
+        db_value_clear(out);
+        if (status != DB_CANCELLED) db_function_error(s->db, call->name, ins->offset);
+    }
+    return status;
+}
+
+/* CREATE [OR REPLACE] FUNCTION: a catalog entry like a view's, its text
+ * checked by compiling the body. Replacing drops the old one first. */
+static db_status_t create_function(db_stmt_t *s)
+{
+    db_t *db;
+    db_change_t entry, *record;
+    db_table_t **found;
+    db_status_t status;
+    size_t mark;
+    db = s->db;
+    mark = ds_vec_size(&db->journal);
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &s->table_name);
+    if (found && (!s->or_replace || !db_is_function(*found)))
+        return db_fail(db, DB_CONSTRAINT, 0, db_is_function(*found) ? "function already exists" :
+                       db_is_trigger(*found) ? "trigger already exists" :
+                       s->or_replace ? "not a function; cannot replace it" : "table already exists");
+    if (!strncmp(s->view_text, "TRIGGER ", 8)) {
+        /* A trigger's table is a base table; its statements must compile. */
+        const char *subject;
+        db_table_t **t;
+        subject = ((db_column_t *)ds_vec_at(&s->columns, 0))->name;
+        t = (db_table_t **)ds_rh_map_get(&db->catalog, &subject);
+        if (!t) return db_fail(db, DB_NOT_FOUND, 0, "unknown table");
+        if ((*t)->view_text || (*t)->sequence) return db_fail(db, DB_TYPE, 0, "a trigger's table must be a base table");
+        status = db_trigger_validate(db, s->view_text, *t);
+        if (status != DB_OK) return status;
+    }
+    memset(&entry, 0, sizeof(entry));
+    if (found) {
+        entry.kind = ST_DROP;
+        if (ds_vec_push(&db->journal, &entry) != DS_OK) return db_alloc_error(db);
+        record = (db_change_t *)ds_vec_back(&db->journal);
+        status = db_edit_schema(db, record, s->table_name, NULL, NULL);
+        if (status != DB_OK) { ds_vec_pop(&db->journal, NULL); return status; }
+    }
+    entry.kind = ST_CREATE;
+    if (ds_vec_push(&db->journal, &entry) != DS_OK) { status = db_alloc_error(db); goto done; }
+    record = (db_change_t *)ds_vec_back(&db->journal);
+    status = journal_create(s, record, 1);
+    if (status != DB_OK) { ds_vec_pop(&db->journal, NULL); goto done; }
+    record->table->view_text = db_copy(db, s->view_text, strlen(s->view_text));
+    if (!record->table->view_text) status = db_alloc_error(db);
+    else if (db_is_trigger(record->table)) db->has_triggers = 1;
+done:
+    if (status == DB_OK && !db->transaction) status = db_finish_transaction(db);
+    if (status != DB_OK) db_undo_to(db, mark);
+    return status;
+}
+
 /* Use the ordinary CREATE and INSERT journal records under one statement
  * mark. A failed source or commit removes both, preserving earlier writes. */
 static db_status_t create_from_query(db_stmt_t *s)
@@ -2053,6 +2170,7 @@ static db_status_t create_from_query(db_stmt_t *s)
         db_table_t **found;
         found = (db_table_t **)ds_rh_map_get(&db->catalog, &s->table_name);
         if (!(*found)->view_text) return db_fail(db, DB_CONSTRAINT, 0, "not a view; cannot replace a table");
+        if (db_is_function(*found)) return db_fail(db, DB_CONSTRAINT, 0, "a function; cannot replace it with a view");
         /* The old view is dropped by its own journal entry, before the new one. */
         memset(&entry, 0, sizeof(entry));
         entry.kind = ST_DROP;
@@ -2183,6 +2301,25 @@ static db_status_t alter_table_columns(db_stmt_t *stmt, db_change_t *record)
 static size_t exact_row_slot(db_table_t *table, const db_value_t *bound);
 
 /* The first WHEN clause of the row's kind whose condition is TRUE. */
+/* The events a MERGE's clauses can cause, and its updates' SET columns. */
+int db_merge_events(const db_stmt_t *s, unsigned char *assigned)
+{
+    const db_merge_clause_t *c;
+    size_t i, j;
+    int events;
+    events = 0;
+    for (i = 0; i < ds_vec_size(&s->merge_clauses); i++) {
+        c = (const db_merge_clause_t *)ds_vec_at((ds_vec_t *)&s->merge_clauses, i);
+        if (c->action == MERGE_INSERT) events |= DB_EVENT_INSERT;
+        else if (c->action == MERGE_DELETE) events |= DB_EVENT_DELETE;
+        else if (c->action == MERGE_UPDATE) {
+            events |= DB_EVENT_UPDATE;
+            for (j = 0; j < c->count; j++) assigned[c->targets[j] / 8] |= (unsigned char)(1 << (c->targets[j] % 8));
+        }
+    }
+    return events;
+}
+
 static db_merge_clause_t *merge_clause(db_stmt_t *s, const db_batch_t *b, size_t r, int matched,
                                        db_status_t *status)
 {
@@ -2241,6 +2378,13 @@ static db_status_t merge_row(db_stmt_t *s, const db_merge_clause_t *c, const db_
     if (!row) return db_alloc_error(s->db);
     for (i = 0; i < width; i++) {
         status = db_copy_cell(s->db, (db_column_t *)ds_vec_at(&t->columns, i), &values[i], &row[i]);
+        if (status != DB_OK) { db_row_destroy(s->db, row, width); return status; }
+    }
+    if (s->triggers) {
+        unsigned char assigned[DB_MAX_COLUMNS / 8];
+        memset(assigned, 0, sizeof(assigned));
+        for (i = 0; i < c->count; i++) assigned[c->targets[i] / 8] |= (unsigned char)(1 << (c->targets[i] % 8));
+        status = db_trigger_before_row(s, before ? DB_EVENT_UPDATE : DB_EVENT_INSERT, assigned, before, row);
         if (status != DB_OK) { db_row_destroy(s->db, row, width); return status; }
     }
     if (ds_vec_size(&s->generated)) {
@@ -2404,6 +2548,7 @@ static db_status_t execute_merge(db_stmt_t *s)
             edit.before = db_slot(t, pos)->row;
             edit.after = NULL;
             if (c->action == MERGE_UPDATE) status = merge_row(s, c, b, r, edit.before, &next_key, &edit.after);
+            else if (s->triggers) status = db_trigger_before_row(s, DB_EVENT_DELETE, NULL, edit.before, NULL);
             if (status == DB_OK &&
                 ds_vec_push(c->action == MERGE_UPDATE ? &updates.items : &deletes.items, &edit) != DS_OK) {
                 db_row_destroy(db, edit.after, width);
@@ -2414,6 +2559,12 @@ static db_status_t execute_merge(db_stmt_t *s)
     if (status == DB_DONE) status = DB_OK;
     db_reset(q);
     db_free(db, touched);
+    {
+        unsigned char all[DB_MAX_COLUMNS / 8];
+        memset(all, 0, sizeof(all));
+        db_merge_events(s, all);
+        memcpy(updates.assigned, all, sizeof(all));
+    }
     changes = ds_vec_size(&updates.items) + ds_vec_size(&deletes.items) + ds_vec_size(&inserts);
     /* Deletes first, so updated and inserted keys may reuse deleted ones. */
     if (status == DB_OK) status = merge_edits(db, &deletes);
@@ -2434,7 +2585,7 @@ static db_status_t execute_merge(db_stmt_t *s)
     return status;
 }
 
-static db_status_t execute_write(db_stmt_t *stmt)
+static db_status_t write_changes(db_stmt_t *stmt)
 {
     db_t *db;
     db_change_t entry, *record;
@@ -2454,6 +2605,7 @@ static db_status_t execute_write(db_stmt_t *stmt)
             return DB_OK;
     }
     if (stmt->kind == ST_CREATE && stmt->insert_source) return create_from_query(stmt);
+    if (stmt->kind == ST_CREATE && stmt->view_text) return create_function(stmt);
     if (stmt->kind == ST_DROP && stmt->if_exists &&
         !ds_rh_map_contains(&db->catalog, &stmt->table_name)) return DB_OK;
     if (stmt->if_column && ds_rh_map_contains(&db->catalog, &stmt->table_name) &&
@@ -2487,12 +2639,20 @@ static db_status_t execute_write(db_stmt_t *stmt)
         const char *problem;
         found = (db_table_t **)ds_rh_map_get(&db->catalog, &stmt->table_name);
         problem = NULL;
-        if (found && stmt->kind == ST_DROP && stmt->drop_view != ((*found)->view_text != NULL))
+        if (found && stmt->kind == ST_DROP && stmt->drop_trigger != db_is_trigger(*found))
+            problem = stmt->drop_trigger ? "not a trigger" : "a trigger; use DROP TRIGGER";
+        else if (found && db_is_trigger(*found) && stmt->kind != ST_DROP)
+            problem = "a trigger is not a table";
+        else if (found && stmt->kind == ST_DROP && stmt->drop_function != db_is_function(*found))
+            problem = stmt->drop_function ? "not a function" : "a function; use DROP FUNCTION";
+        else if (found && stmt->kind == ST_DROP && stmt->drop_view != ((*found)->view_text != NULL))
             problem = stmt->drop_view ? "not a view; use DROP TABLE" : "a view; use DROP VIEW";
         else if (found && stmt->kind == ST_DROP && stmt->drop_sequence != ((*found)->sequence != NULL))
             problem = stmt->drop_sequence ? "not a sequence" : "a sequence; use DROP SEQUENCE";
         else if (found && (*found)->sequence && (stmt->kind == ST_RENAME_COLUMN || stmt->kind == ST_TRUNCATE))
             problem = "a sequence has no columns or rows";
+        else if (found && db_is_function(*found) && stmt->kind != ST_DROP)
+            problem = "a function is not a table";
         else if (found && (*found)->view_text &&
                  (stmt->kind == ST_RENAME_COLUMN || stmt->kind == ST_TRUNCATE))
             problem = "views cannot be altered or truncated";
@@ -2544,6 +2704,119 @@ static db_status_t execute_write(db_stmt_t *stmt)
         status = db_finish_transaction(db);
         if (status != DB_OK) db_undo_to(db, 0);
     }
+    return status;
+}
+
+/* The triggers on a table: DROP TABLE drops them, RENAME TABLE renames
+ * the subject column they carry. Journaled, after the table's own change. */
+static db_status_t carry_triggers(db_stmt_t *stmt, const char *subject)
+{
+    db_t *db;
+    db_change_t entry, *record;
+    char **names;
+    size_t cursor, count, i;
+    const void *key;
+    void *value;
+    db_table_t *t;
+    db_status_t status;
+    db = stmt->db;
+    count = 0;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        t = *(db_table_t **)value;
+        if (db_is_trigger(t) && !strcmp(((db_column_t *)ds_vec_at(&t->columns, 0))->name, subject)) count++;
+    }
+    if (!count) return DB_OK;
+    names = (char **)db_alloc(db, count * sizeof(*names));
+    if (!names) return db_alloc_error(db);
+    count = 0;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        t = *(db_table_t **)value;
+        if (db_is_trigger(t) && !strcmp(((db_column_t *)ds_vec_at(&t->columns, 0))->name, subject))
+            names[count++] = t->name;
+    }
+    status = DB_OK;
+    for (i = 0; i < count && status == DB_OK; i++) {
+        memset(&entry, 0, sizeof(entry));
+        entry.kind = stmt->kind == ST_DROP ? ST_DROP : ST_RENAME_COLUMN;
+        if (ds_vec_push(&db->journal, &entry) != DS_OK) { status = db_alloc_error(db); break; }
+        record = (db_change_t *)ds_vec_back(&db->journal);
+        status = db_edit_schema(db, record, names[i], stmt->kind == ST_DROP ? NULL : subject,
+                                stmt->kind == ST_DROP ? NULL : stmt->new_name);
+        if (status != DB_OK) ds_vec_pop(&db->journal, NULL);
+    }
+    db_free(db, names);
+    return status;
+}
+
+/* Run a statement in a transaction of its own when none is open, so the
+ * changes triggers make commit or roll back with it. */
+static int begin_implicit(db_t *db)
+{
+    if (db->transaction) return 0;
+    db->transaction = 1;
+    db->transaction_serial++;
+    return 1;
+}
+
+static db_status_t end_implicit(db_t *db, int implicit, size_t mark, db_status_t status)
+{
+    if (implicit) {
+        if (status == DB_OK) status = db_check_deferred(db, NULL);
+        if (status == DB_OK) status = db_finish_transaction(db);
+        if (status != DB_OK) {
+            db_undo_to(db, 0);
+            ds_vec_clear(&db->savepoints);
+            db->transaction = 0;
+            db->read_only = 0;
+        }
+    } else if (status != DB_OK) db_undo_to(db, mark);
+    return status;
+}
+
+/* A data change with triggers runs in a transaction of its own when none
+ * is open, so the triggers' changes commit or roll back with it. */
+static db_status_t execute_write(db_stmt_t *stmt)
+{
+    db_t *db;
+    db_status_t status;
+    size_t mark;
+    int implicit;
+    db = stmt->db;
+    if (db->has_triggers && ((stmt->kind == ST_DROP && !stmt->drop_view && !stmt->drop_sequence) ||
+                             stmt->kind == ST_RENAME_TABLE)) {
+        char subject[64];
+        if (strlen(stmt->table_name) >= sizeof(subject)) return write_changes(stmt);
+        strcpy(subject, stmt->table_name);
+        implicit = begin_implicit(db);
+        mark = ds_vec_size(&db->journal);
+        status = write_changes(stmt);
+        if (status == DB_OK && (stmt->kind == ST_RENAME_TABLE || !ds_rh_map_contains(&db->catalog, &stmt->table_name)))
+            status = carry_triggers(stmt, subject);
+        return end_implicit(db, implicit, mark, status);
+    }
+    if (!db_triggers_possible(stmt)) return write_changes(stmt);
+    status = db_trigger_begin(stmt);
+    if (status != DB_OK) return status;
+    if (!db_trigger_relevant(stmt)) {
+        db_trigger_finish(stmt);
+        return write_changes(stmt);
+    }
+    if (db->trigger_depth >= DB_MAX_TRIGGER_DEPTH) {
+        db_trigger_finish(stmt);
+        return db_fail(db, DB_LIMIT, 0, "triggers nested too deeply");
+    }
+    implicit = begin_implicit(db);
+    mark = ds_vec_size(&db->journal);
+    db->trigger_depth++;
+    status = db_trigger_statement(stmt, 1);
+    if (status == DB_OK) status = write_changes(stmt);
+    if (status == DB_OK) status = db_trigger_after(stmt, mark);
+    db->trigger_depth--;
+    db_trigger_finish(stmt);
+    status = end_implicit(db, implicit, mark, status);
+    if (status != DB_OK) stmt->changes = 0;
     return status;
 }
 
