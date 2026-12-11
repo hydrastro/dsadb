@@ -779,6 +779,7 @@ typedef struct disk_range {
     db_value_t key_min, key_max;
     unsigned long live_count;
     unsigned long count, first_slot, first_id, last_id;
+    size_t estimate;               /* Upper bound of the decoded block's bytes. */
 } disk_range_t;
 
 typedef struct db_disk_table {
@@ -786,7 +787,25 @@ typedef struct db_disk_table {
     ds_rh_map_t edits;             /* physical slot -> replacement; page MAX means deleted */
     unsigned long slots;
     int ordered_keys;
+    struct db_disk_block **blocks; /* Decoded copies by range, or NULL. */
+    unsigned char *touched;        /* Ranges a whole-table scan has decoded. */
+    size_t estimate;               /* Sum of the ranges' estimates. */
 } db_disk_table_t;
+
+/* A decoded block: the live rows of one range with their IDs and physical
+ * slots, after edits. Key lookups that select at most two blocks read the
+ * copy again instead of decoding pages; a cursor pins the block it reads. */
+typedef struct db_disk_block {
+    db_table_t *table;
+    size_t range, count, bytes, pins;
+    int sorted;                    /* Primary keys ascend in slot order. */
+    unsigned long *ids, *slots;
+    db_value_t **rows;
+    struct db_disk_block *older, *newer;
+} db_disk_block_t;
+
+/* A block too large for the cache is decoded by each cursor instead. */
+static db_disk_block_t oversized_block;
 
 #define DISK_RANGE_ROWS 256
 
@@ -802,6 +821,9 @@ typedef struct db_disk_scan {
     unsigned long remaining, slot;
     snapshot_ids_t ids;
     db_value_t *row;
+    db_disk_block_t *block;        /* Pinned decoded block being read, or NULL. */
+    size_t at, stop;
+    int pager_ready;
 } db_disk_scan_t;
 
 static disk_location_t bookmark(snapshot_stream_t *stream)
@@ -823,9 +845,57 @@ static void seek_location(snapshot_stream_t *stream, disk_location_t loc)
     else stream->position = loc.offset;
 }
 
+static void block_release(db_t *db, db_disk_block_t *b)
+{
+    size_t i;
+    if (b->newer) b->newer->older = b->older; else db->block_newest = b->older;
+    if (b->older) b->older->newer = b->newer; else db->block_oldest = b->newer;
+    b->table->disk->blocks[b->range] = NULL;
+    db->block_bytes -= b->bytes;
+    for (i = 0; i < b->count; i++) db_row_destroy(db, b->rows[i], ds_vec_size(&b->table->columns));
+    db_free(db, b->rows);
+    db_free(db, b->ids);
+    db_free(db, b->slots);
+    db_free(db, b);
+}
+
+/* Release the least recently used unpinned blocks above the limit. */
+static void block_trim(db_t *db, size_t limit)
+{
+    db_disk_block_t *b, *newer;
+    for (b = db->block_oldest; b && db->block_bytes > limit; b = newer) {
+        newer = b->newer;
+        if (!b->pins) block_release(db, b);
+    }
+}
+
+/* Give unpinned decoded blocks back to the budget until bytes fit. */
+void db_release_blocks(db_t *db, size_t bytes)
+{
+    db_disk_block_t *b, *newer;
+    for (b = db->block_oldest; b && bytes > db->config.memory_limit - db->used; b = newer) {
+        newer = b->newer;
+        if (!b->pins) block_release(db, b);
+    }
+}
+
+static void block_unpin(db_t *db, db_disk_scan_t *scan)
+{
+    if (!scan->block) return;
+    scan->block->pins--;
+    scan->block = NULL;
+    block_trim(db, db->config.memory_limit / 4);
+}
+
 void db_disk_drop(db_t *db, db_table_t *table)
 {
+    size_t i;
     if (!table->disk) return;
+    for (i = 0; table->disk->blocks && i < ds_vec_size(&table->disk->ranges); i++)
+        if (table->disk->blocks[i] && table->disk->blocks[i] != &oversized_block)
+            block_release(db, table->disk->blocks[i]);
+    db_free(db, table->disk->blocks);
+    db_free(db, table->disk->touched);
     ds_vec_destroy(&table->disk->ranges);
     ds_rh_map_destroy(&table->disk->edits);
     db_free(db, table->disk);
@@ -882,6 +952,17 @@ static size_t range_for_slot(db_disk_table_t *disk, unsigned long slot)
     return DB_NONE;
 }
 
+/* Every cell may own a text allocation; the encoded bytes bound the text. */
+static size_t block_estimate(const db_table_t *table, const disk_range_t *range,
+                             disk_location_t end)
+{
+    size_t per_row, encoded;
+    per_row = ds_vec_size(&table->columns) * (sizeof(db_value_t) + 32) + 96;
+    encoded = (size_t)(end.page - range->start.page) * PAYLOAD_BYTES + end.offset - range->start.offset;
+    if (range->count > (DB_NONE - encoded) / per_row) return DB_NONE;
+    return (size_t)range->count * per_row + encoded;
+}
+
 static void index_range(snapshot_stream_t *s, db_table_t *table, unsigned long count,
                         snapshot_ids_t ids)
 {
@@ -907,6 +988,9 @@ static void index_range(snapshot_stream_t *s, db_table_t *table, unsigned long c
             if (table->primary != DB_NONE) include_key(&range, row + table->primary);
             db_row_destroy(s->db, row, ds_vec_size(&table->columns));
         }
+        range.estimate = block_estimate(table, &range, bookmark(s));
+        table->disk->estimate += range.estimate;
+        if (table->disk->estimate < range.estimate) table->disk->estimate = DB_NONE;
         if (ds_vec_push(&table->disk->ranges, &range) != DS_OK) {
             s->status = db_alloc_error(s->db);
             return;
@@ -1077,9 +1161,10 @@ void db_disk_close(db_stmt_t *s)
     db_disk_scan_t *scan;
     scan = s->disk_scan;
     if (!scan) return;
+    block_unpin(s->db, scan);
     db_row_destroy(s->db, scan->row, ds_vec_size(&s->table->columns));
     s->page_stats.page_reads += scan->stream.pager.misses;
-    ds_pager_discard(&scan->stream.pager);
+    if (scan->pager_ready) ds_pager_discard(&scan->stream.pager);
     db_free(s->db, scan->reverse);
     db_free(s->db, scan);
     s->disk_scan = NULL;
@@ -1124,6 +1209,210 @@ static db_status_t count_range(db_stmt_t *s, disk_range_t *range, int *covered)
     return DB_OK;
 }
 
+/* The cursor's two page frames, allocated before its first page read. */
+static db_status_t scan_pager(db_stmt_t *s, db_disk_scan_t *scan)
+{
+    ds_status_t rc;
+    if (scan->pager_ready) return DB_OK;
+    rc = ds_pager_init(&scan->stream.pager, s->db->read_store, 2, NULL, &s->db->context);
+    if (rc != DS_OK) return db_store_error(s->db, rc);
+    scan->pager_ready = 1;
+    return DB_OK;
+}
+
+/* Whether the cursor reads range index from the block cache: key lookups
+ * confined to at most two blocks at once, and forward
+ * scans of a whole table that fits the cache from their second read of a
+ * block, so one-off queries still decode only the rows they consume. */
+static int block_wanted(db_stmt_t *s, int use_slots, size_t index)
+{
+    db_disk_table_t *disk;
+    db_error_t saved_error;
+    db_status_t saved_kind;
+    disk = s->table->disk;
+    if (s->page_own || use_slots || s->id_order < 0) return 0;
+    if (s->page_key_lower || s->page_key_upper)
+        return s->table->primary != DB_NONE && s->scan_end - s->scan_first <= 2;
+    if (s->lookup || s->lower_id || s->upper_id || disk->estimate > s->db->config.memory_limit / 4)
+        return 0;
+    if (!disk->touched) {
+        saved_error = s->db->error;
+        saved_kind = s->db->allocation_error;
+        disk->touched = (unsigned char *)db_calloc(s->db, ds_vec_size(&disk->ranges), 1);
+        if (!disk->touched) {
+            s->db->error = saved_error;
+            s->db->allocation_error = saved_kind;
+            return 0;
+        }
+    }
+    if (disk->touched[index]) return 1;
+    disk->touched[index] = 1;
+    return 0;
+}
+
+static void block_discard(db_t *db, db_disk_block_t *b, size_t width)
+{
+    size_t i;
+    if (!b) return;
+    for (i = 0; i < b->count; i++) db_row_destroy(db, b->rows[i], width);
+    db_free(db, b->rows);
+    db_free(db, b->ids);
+    db_free(db, b->slots);
+    db_free(db, b);
+}
+
+/* The decoded copy of range index, loading it when absent. *out stays NULL
+ * when the copy cannot be kept; the cursor then decodes the pages itself.
+ * Running out of memory here is not an error. */
+static db_status_t block_load(db_stmt_t *s, db_disk_scan_t *scan, size_t index,
+                              db_disk_block_t **out)
+{
+    db_t *db;
+    db_disk_table_t *disk;
+    disk_range_t *range;
+    db_disk_block_t *b;
+    snapshot_stream_t *stream;
+    disk_location_t *edit, resume;
+    db_error_t saved_error;
+    db_status_t saved_kind, status;
+    db_value_t *row;
+    snapshot_ids_t ids;
+    unsigned long slot, id, i;
+    size_t used, limit, width, pk;
+    db = s->db;
+    disk = s->table->disk;
+    stream = &scan->stream;
+    width = ds_vec_size(&s->table->columns);
+    pk = s->table->primary;
+    limit = db->config.memory_limit / 4;
+    *out = NULL;
+    saved_error = db->error;
+    saved_kind = db->allocation_error;
+    if (!disk->blocks) {
+        disk->blocks = (db_disk_block_t **)db_calloc(db, ds_vec_size(&disk->ranges), sizeof(*disk->blocks));
+        if (!disk->blocks) {
+            db->error = saved_error;
+            db->allocation_error = saved_kind;
+            return DB_OK;
+        }
+    }
+    b = disk->blocks[index];
+    if (b == &oversized_block) return DB_OK;
+    if (b) {
+        if (b != db->block_newest) {
+            if (b->older) b->older->newer = b->newer; else db->block_oldest = b->newer;
+            b->newer->older = b->older;
+            b->older = db->block_newest;
+            b->newer = NULL;
+            db->block_newest->newer = b;
+            db->block_newest = b;
+        }
+        *out = b;
+        return DB_OK;
+    }
+    status = scan_pager(s, scan);
+    if (status != DB_OK) return status;
+    range = (disk_range_t *)ds_vec_at(&disk->ranges, index);
+    used = db->used;
+    b = (db_disk_block_t *)db_calloc(db, 1, sizeof(*b));
+    if (b) {
+        b->rows = (db_value_t **)db_alloc(db, range->count * sizeof(*b->rows));
+        b->ids = (unsigned long *)db_alloc(db, range->count * sizeof(*b->ids));
+        b->slots = (unsigned long *)db_alloc(db, range->count * sizeof(*b->slots));
+    }
+    if (!b || !b->rows || !b->ids || !b->slots) {
+        block_discard(db, b, width);
+        db->error = saved_error;
+        db->allocation_error = saved_kind;
+        return DB_OK;
+    }
+    b->table = s->table;
+    b->range = index;
+    b->sorted = 1;
+    seek_location(stream, range->start);
+    ids = range->ids;
+    slot = range->first_slot;
+    for (i = 0; i < range->count && stream->status == DB_OK; i++, slot++) {
+        id = next_id(stream, &ids);
+        if (stream->status != DB_OK) break;
+        row = read_values(stream, s->table);
+        if (!row) break;
+        s->page_stats.base_rows++;
+        edit = (disk_location_t *)ds_rh_map_get(&disk->edits, &slot);
+        if (edit) {
+            db_row_destroy(db, row, width);
+            row = NULL;
+            if (edit->page != U32_MAX_VALUE) {
+                s->page_stats.replacements++;
+                resume = bookmark(stream);
+                seek_location(stream, *edit);
+                row = read_values(stream, s->table);
+                if (!row) break;
+                seek_location(stream, resume);
+                if (stream->status != DB_OK) { db_row_destroy(db, row, width); break; }
+            }
+        }
+        if (!row) continue;
+        if (pk == DB_NONE || (b->count && db_compare_values(&b->rows[b->count - 1][pk], &row[pk]) >= 0))
+            b->sorted = 0;
+        b->rows[b->count] = row;
+        b->ids[b->count] = id;
+        b->slots[b->count] = slot;
+        b->count++;
+        if (db->used - used > limit / 2) {
+            block_discard(db, b, width);
+            disk->blocks[index] = &oversized_block;
+            return DB_OK;
+        }
+    }
+    if (stream->status != DB_OK) {
+        status = stream->status;
+        block_discard(db, b, width);
+        if (status != DB_NOMEM && status != DB_LIMIT) return status;
+        db->error = saved_error;
+        db->allocation_error = saved_kind;
+        stream->status = DB_OK;
+        return DB_OK;
+    }
+    b->bytes = db->used - used;
+    b->older = db->block_newest;
+    if (db->block_newest) db->block_newest->newer = b; else db->block_oldest = b;
+    db->block_newest = b;
+    db->block_bytes += b->bytes;
+    disk->blocks[index] = b;
+    *out = b;
+    return DB_OK;
+}
+
+/* First position whose key is above bound (after) or at least bound. */
+static size_t block_bound(const db_disk_block_t *b, const db_value_t *bound, int after)
+{
+    size_t lo, hi, mid, pk;
+    int cmp;
+    pk = b->table->primary;
+    lo = 0;
+    hi = b->count;
+    while (lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        cmp = db_compare_values(&b->rows[mid][pk], bound);
+        if (cmp < 0 || (after && !cmp)) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+/* The rows of a sorted block inside the key window; WHERE still decides. */
+static void block_window(const db_stmt_t *s, db_disk_scan_t *scan)
+{
+    const db_disk_block_t *b;
+    b = scan->block;
+    scan->at = 0;
+    scan->stop = b->count;
+    if (!b->sorted) return;
+    if (s->page_key_lower) scan->at = block_bound(b, &s->page_lo_value, s->page_lo_open);
+    if (s->page_key_upper) scan->stop = block_bound(b, &s->page_hi_value, !s->page_hi_open);
+}
+
 db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
 {
     db_disk_table_t *disk;
@@ -1131,7 +1420,6 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
     disk_range_t *range;
     disk_location_t *edit, resume;
     snapshot_stream_t *stream;
-    ds_status_t rc;
     db_status_t status;
     unsigned long physical;
     size_t width;
@@ -1146,8 +1434,6 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
         else scan->range = use_slots ? 0 : s->scan_first;
         scan->stream.db = s->db;
         scan->stream.magic = s->db->live ? "DSDL" : "DSDB";
-        rc = ds_pager_init(&scan->stream.pager, s->db->read_store, 2, NULL, &s->db->context);
-        if (rc != DS_OK) { db_free(s->db, scan); return db_store_error(s->db, rc); }
         s->disk_scan = scan;
     }
     stream = &scan->stream;
@@ -1156,6 +1442,17 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
         if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
         db_row_destroy(s->db, scan->row, width);
         scan->row = NULL;
+        if (scan->block) {
+            if (scan->at < scan->stop) {
+                size_t at;
+                at = scan->at++;
+                s->left_id = scan->block->ids[at];
+                scan->slot = scan->block->slots[at] + 1;
+                *out = scan->block->rows[at];
+                return DB_ROW;
+            }
+            block_unpin(s->db, scan);
+        }
         if (!scan->remaining) {
             size_t index;
             if (s->id_order < 0) {
@@ -1184,6 +1481,20 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
                 s->matched += range->live_count;
                 continue;
             }
+            if (block_wanted(s, use_slots, index)) {
+                db_disk_block_t *block;
+                status = block_load(s, scan, index, &block);
+                if (status != DB_OK) return status;
+                if (block) {
+                    s->page_stats.ranges++;
+                    block->pins++;
+                    scan->block = block;
+                    block_window(s, scan);
+                    continue;
+                }
+            }
+            status = scan_pager(s, scan);
+            if (status != DB_OK) return status;
             seek_location(stream, range->start);
             scan->slot = range->first_slot;
             s->page_stats.ranges++;
@@ -1356,6 +1667,7 @@ db_status_t db_disk_join_rows(db_stmt_t *s, db_join_t *join, size_t block)
                 (const db_column_t *)ds_vec_data(&join->table->columns), join->width, &copy);
     if (status != DB_OK) return status;
     join_scan(&scan, s, join, block);
+    scan.page_own = 1;
     if (copy->primary != DB_NONE) scan.page_columns[copy->primary] = 1;
     while ((status = db_disk_next(&scan, &row)) == DB_ROW) {
         status = append_stored_row(s->db, copy, scan.disk_scan->row, scan.left_id);

@@ -96,6 +96,9 @@ void *db_alloc(db_t *db, size_t size)
         return NULL;
     }
     total = size + sizeof(*block);
+    /* Decoded page blocks are a cache: the query's own memory comes first. */
+    if (total > db->config.memory_limit - db->used && db->block_bytes)
+        db_release_blocks(db, total);
     if (total > db->config.memory_limit - db->used) {
         db->allocation_error = DB_LIMIT;
         return NULL;

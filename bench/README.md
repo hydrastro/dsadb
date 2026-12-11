@@ -16,6 +16,12 @@ For process scaling, TCP contention, and Docker/Podman or two-host runs, see [pa
 `make bench` measures CPU time for a prepared primary-key lookup versus a
 forced full scan inside DSADB. Run it when changing the planner or lookup path.
 
+The Python workloads reach DSADB through the compiled `dsadb` module
+(`packages.dsadb-python`, `make python`), which binds, executes and collects
+each statement in one C call, as Python's sqlite3 module does. Set
+`DSADB_ADAPTER=ctypes` to measure the older ctypes adapter instead; each
+query then pays roughly 3 µs of ctypes calls. Rows record the adapter.
+
 `compare.py` measures a warm single-client read workload through each engine's
 normal interface. It checks every result and emits one JSON line per workload
 and repeat. It times each query through fetching its last row, including binds,

@@ -3436,7 +3436,7 @@ static db_status_t instead_collect(db_stmt_t *stmt, ds_vec_t *pending)
 {
     db_t *db;
     db_table_t *t;
-    db_value_t value, values[DB_MAX_COLUMNS];
+    db_value_t values[DB_MAX_COLUMNS];
     db_column_t *column;
     db_target_t *target;
     db_program_t *program;
@@ -3478,9 +3478,10 @@ static db_status_t instead_collect(db_stmt_t *stmt, ds_vec_t *pending)
             item.old_row = db_slot(t, i)->row;
             if (!item.old_row) continue;
             if (stmt->predicate) {
-                status = db_eval(stmt, stmt->predicate, item.old_row, &value);
-                if (status != DB_OK) break;
-                if (value.type == DB_NULL || !value.u.basic.integer) continue;
+                status = db_test(stmt, stmt->predicate, item.old_row);
+                if (status == DB_DONE) { status = DB_OK; continue; }
+                if (status != DB_ROW) break;
+                status = DB_OK;
             }
         }
         if (stmt->kind != ST_DELETE) {
@@ -4021,7 +4022,7 @@ static void probe_key_range(db_stmt_t *s)
     db_value_t lo, hi, swap;
     db_key_t first, last;
     size_t i, count, *slot;
-    int cmp, exact;
+    int cmp, exact, sorted;
     s->range_active = s->probe_exact = 0;
     s->probe_count = 0;
     lo = bound_value(s, s->page_key_lower);
@@ -4044,12 +4045,17 @@ static void probe_key_range(db_stmt_t *s)
         s->probe_slots = (size_t *)db_alloc(s->db, KEY_RANGE_PROBES * sizeof(size_t));
         if (!s->probe_slots) { db_clear_error(s->db); return; }
     }
+    sorted = 1;
     for (i = 0; i < count; i++) {
         slot = (size_t *)ds_rh_map_get(&s->table->index, &first);
-        if (slot) s->probe_slots[s->probe_count++] = *slot;
+        if (slot) {
+            if (s->probe_count && *slot < s->probe_slots[s->probe_count - 1]) sorted = 0;
+            s->probe_slots[s->probe_count++] = *slot;
+        }
         advance_key(&first);
     }
-    if (s->probe_count > 1)
+    /* Keys inserted in order usually occupy ascending slots already. */
+    if (s->probe_count > 1 && !sorted)
         qsort(s->probe_slots, s->probe_count, sizeof(size_t), compare_slots);
     /* Conjunctions may contain additional conditions beyond the chosen bounds. */
     exact = s->where && !(s->group_input && s->having) &&

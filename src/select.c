@@ -5,12 +5,7 @@
 /* All row and text references are borrowed under the statement's read guard. */
 static db_status_t predicate(db_stmt_t *s, db_program_t *p, const db_value_t *row)
 {
-    db_status_t status;
-    db_value_t value;
-    if (!p) return DB_ROW;
-    status = db_eval(s, p, row, &value);
-    if (status != DB_OK) return status;
-    return value.type == DB_BOOLEAN && value.u.basic.integer ? DB_ROW : DB_DONE;
+    return p ? db_test(s, p, row) : DB_ROW;
 }
 
 static db_status_t filter_prefix(db_stmt_t *s, db_stage_filter_t *filters, const db_value_t *row)
@@ -306,6 +301,8 @@ static db_status_t next_candidate(db_stmt_t *s, db_join_t *join,
         }
         if (!join->paged_rows && !join->page_probe) {
             bytes_per_row = join->width * sizeof(db_value_t) + sizeof(db_row_slot_t);
+            if (s->db->block_bytes && db_disk_count(join->table) <= DB_NONE / bytes_per_row)
+                db_release_blocks(s->db, db_disk_count(join->table) * bytes_per_row);
             if (db_disk_count(join->table) > (s->db->config.memory_limit - s->db->used) / bytes_per_row)
                 join->streaming = 1;
         }
@@ -891,45 +888,77 @@ static db_status_t global_group(db_stmt_t *s)
         }
         init_aggregates(s, state);
     }
-    if (!s->series && s->table && !s->predicate && !ds_vec_size(&s->joins) && ds_vec_size(&s->aggregates)==1) {
+    /* One INTEGER aggregate over one table reads the candidate rows
+     * directly: resident slots as left_next chooses them, or page rows; a
+     * WHERE runs through db_test as it would in source_next. */
+    if (!s->series && s->table && !ds_vec_size(&s->joins) && ds_vec_size(&s->aggregates) == 1 &&
+        !(s->table->disk && s->count_blocks)) {
         db_aggregate_t *agg;
+        db_instruction_t *ins;
         agg = (db_aggregate_t *)ds_vec_data(&s->aggregates);
-        if (!s->table->disk && agg->argument && !agg->filter && !agg->distinct &&
-            ds_vec_size(&agg->argument->code) == 1) {
-            db_instruction_t *ins;
-            ins = (db_instruction_t *)ds_vec_data(&agg->argument->code);
-            if (ins->op == OP_COLUMN && ins->result_type == DB_INTEGER &&
-                (agg->kind == AGG_SUM || agg->kind == AGG_MIN || agg->kind == AGG_MAX ||
-                 agg->kind == AGG_COUNT)) {
-                db_row_slot_t *slots;
-                size_t i, n;
-                long total, v;
-                int present;
-                slots = (db_row_slot_t *)ds_vec_data(&s->table->rows);
-                n = ds_vec_size(&s->table->rows);
-                total = 0;
-                present = agg->kind == AGG_COUNT;
-                status = DB_OK;
-                for (i=0; i<n; i++) {
-                    if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
-                    if (!slots[i].row || slots[i].row[ins->index].type == DB_NULL) continue;
-                    v = slots[i].row[ins->index].u.basic.integer;
-                    if (agg->kind == AGG_COUNT || agg->kind == AGG_SUM) {
-                        if (agg->kind == AGG_COUNT) v = 1;
-                        if ((v > 0 && total > DB_INTEGER_MAX-v) ||
-                            (v < 0 && total < DB_INTEGER_MIN-v)) {
-                            status = db_fail(s->db,DB_RANGE,0,"integer aggregate overflow");
-                            break;
-                        }
-                        total += v;
-                    } else if (!present || (agg->kind == AGG_MIN ? v < total : v > total)) total = v;
-                    present = 1;
-                }
-                if (present) { state->type = DB_INTEGER; state->u.basic.integer = total; }
-                if (status == DB_OK) status = finish_group(s,s->null_keys,state);
-                db_free(s->db,state);
-                return status;
+        ins = agg->argument && ds_vec_size(&agg->argument->code) == 1 ?
+              (db_instruction_t *)ds_vec_data(&agg->argument->code) : NULL;
+        if (!agg->filter && !agg->distinct &&
+            (ins ? ins->op == OP_COLUMN && ins->result_type == DB_INTEGER &&
+                   (agg->kind == AGG_SUM || agg->kind == AGG_MIN || agg->kind == AGG_MAX ||
+                    agg->kind == AGG_COUNT)
+                 : !agg->argument && agg->kind == AGG_COUNT)) {
+            db_row_slot_t *slots;
+            size_t i, first, total, pos;
+            long sum, v;
+            int present, probed;
+            slots = (db_row_slot_t *)ds_vec_data(&s->table->rows);
+            first = 0;
+            total = s->table->disk ? DB_NONE : ds_vec_size(&s->table->rows);
+            probed = s->probe_list || s->range_active;
+            if (s->table->disk) ;
+            else if (probed) total = s->probe_count;
+            else if (s->lookup) total = s->point_row == DB_NONE ? 0 : 1;
+            else if (s->lower_id || s->upper_id) {
+                first = s->scan_first;
+                total = s->scan_end - first;
             }
+            sum = 0;
+            present = agg->kind == AGG_COUNT;
+            status = DB_OK;
+            for (pos = 0; pos < total; pos++) {
+                if (s->table->disk) {
+                    status = db_disk_next(s, &row);
+                    if (status != DB_ROW) {
+                        if (status == DB_DONE) status = DB_OK;
+                        break;
+                    }
+                    status = DB_OK;
+                } else {
+                    if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
+                    i = probed ? s->probe_slots[pos] : s->lookup ? s->point_row : first + pos;
+                    row = slots[i].row;
+                    if (!row) continue;
+                    s->left_id = slots[i].id;
+                }
+                if (s->predicate && !s->probe_exact) {
+                    status = db_test(s, s->predicate, row);
+                    if (status == DB_DONE) { status = DB_OK; continue; }
+                    if (status != DB_ROW) break;
+                    status = DB_OK;
+                }
+                if (ins && row[ins->index].type == DB_NULL) continue;
+                v = ins ? row[ins->index].u.basic.integer : 1;
+                if (agg->kind == AGG_COUNT || agg->kind == AGG_SUM) {
+                    if (agg->kind == AGG_COUNT) v = 1;
+                    if ((v > 0 && sum > DB_INTEGER_MAX-v) ||
+                        (v < 0 && sum < DB_INTEGER_MIN-v)) {
+                        status = db_fail(s->db,DB_RANGE,0,"integer aggregate overflow");
+                        break;
+                    }
+                    sum += v;
+                } else if (!present || (agg->kind == AGG_MIN ? v < sum : v > sum)) sum = v;
+                present = 1;
+            }
+            if (present) { state->type = DB_INTEGER; state->u.basic.integer = sum; }
+            if (status == DB_OK) status = finish_group(s,s->null_keys,state);
+            db_free(s->db,state);
+            return status;
         }
     }
     /* DISTINCT aggregates append their value after the (NULL) group keys. */
@@ -1257,11 +1286,12 @@ static db_status_t aggregate_query(db_stmt_t *s)
 static int order_keys(const void *a, const void *b, db_stmt_t *s)
 {
     db_order_t *order;
-    size_t i;
+    size_t i, n;
     int cmp;
     const db_value_t *x, *y;
     order = (db_order_t *)ds_vec_data(&s->order);
-    for (i = 0; i < ds_vec_size(&s->order); i++) {
+    n = ds_vec_size(&s->order);
+    for (i = 0; i < n; i++) {
         x = (const db_value_t *)a + order[i].slot;
         y = (const db_value_t *)b + order[i].slot;
         cmp = db_compare_values(x, y);

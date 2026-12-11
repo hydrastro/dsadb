@@ -1,3 +1,40 @@
+# 0.86.0 — lower latency: Python module, fast filters, cached page blocks
+
+- Add the `dsadb` CPython extension (`make python`, `nix build
+  .#dsadb-python`): `connect()` in memory, on a paged snapshot, a loaded
+  snapshot or a live directory (optionally as a paged reader);
+  `execute`, `executemany`, `changes`, `in_transaction`, `set_clock`,
+  `close`; prepared statements cached by SQL text; Python types both
+  ways. The benchmark adapters use it, or ctypes with
+  `DSADB_ADAPTER=ctypes`.
+- Filters that are conjunctions of up to four INTEGER comparisons,
+  BETWEEN [SYMMETRIC] and IS [NOT] NULL skip the expression interpreter
+  (`db_test`), in SELECT, UPDATE, DELETE and INSTEAD OF collection.
+  Comparisons and arithmetic of two INTEGERs skip the type dispatch.
+- One INTEGER aggregate (COUNT, SUM, MIN, MAX) or COUNT(*) over one
+  resident table reads the candidate rows directly under a WHERE, key
+  ranges, point lookups and index probes.
+- Sorting, grouping and DISTINCT order rows by up to eight INTEGER keys
+  with stable radix passes (`radix_run`) and by other keys with a merge
+  sort of pointers (`db_sort_records`), then move each row once, instead
+  of a byte-wise heap sort of the rows: GROUP BY over 1,000 rows went
+  from 655 to 104 µs.
+- A single INTEGER aggregate over a paged table reads rows straight from
+  the page cursor.
+- Key range probes keep ascending slots unsorted instead of sorting them.
+- Paged readers keep decoded blocks: key lookups confined to two blocks
+  at once, and whole-table scans from a block's second read when the
+  table fits a quarter of the memory limit. Unpinned blocks leave above
+  that quarter or when a query needs the memory. A paged point read went
+  from 41 µs to 0.37 µs.
+- Test the fast paths against SQLite and against the interpreter, the
+  module's types, errors and sources, and paged reads under three memory
+  limits with ordered, shuffled, keyless and text-heavy blocks, reverse
+  scans and live edits (tests/fast_paths.py, tests/python_module.py); the
+  sanitizer runs both. C sweeps fail every allocation of cached reads,
+  hold a block pinned while others load, trim and release, and exhaust
+  the budget mid-decode; fallbacks must leave no error behind.
+
 # 0.85.0 — DROP ... RESTRICT and CASCADE, DEFAULT in MERGE
 
 - `DROP TABLE` and `DROP VIEW ... RESTRICT | CASCADE`: RESTRICT refuses

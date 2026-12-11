@@ -33,6 +33,14 @@ export UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
 
 "${PYTHON:-python3}" tests/paged.py "$project/build/asan/dsadb"
 
+# The Python module, linked with the instrumented library.
+make -j"${JOBS:-2}" BUILD_DIR=build/asan DSA_DIR="$dsa_source" \
+    DSA_LIBS="$dsa_source/build/asan/libdsa.a -lm" \
+    CFLAGS="$sanitizer_flags" LDFLAGS='-fsanitize=address,undefined' python
+module=$(ls "$project"/build/asan/python/dsadb*.so)
+LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/python_module.py "$module" "$project/build/asan/dsadb"
+(cd tests && LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" fast_paths.py "$project/build/asan/libdsadb.so" "$module" "$project/build/asan/dsadb")
+
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/windows.py "$project/build/asan/libdsadb.so"
 (cd tests && LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" recursive.py "$project/build/asan/libdsadb.so")
 (cd tests && LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" doubles.py "$project/build/asan/libdsadb.so")

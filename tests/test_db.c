@@ -1311,6 +1311,8 @@ static void test_relational_allocations(void)
             }
             fault.fail_at = 0;
             CHECK(status == DB_NOMEM || status == DB_DONE);
+            /* A fallback that absorbed the failure leaves no error behind. */
+            if (status == DB_DONE) CHECK(db_last_error(db)->code == DB_OK);
             if (s && status == DB_NOMEM) {
                 CHECK(db_execute(s) == DB_OK && db_next(s, &batch) == DB_ROW);
             }
@@ -1326,6 +1328,199 @@ static void test_relational_allocations(void)
     close_db(db);
     CHECK(!fault.blocks && !fault.bytes);
     printf("relational query allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+/* Decoded page blocks: results stay exact while every allocation of key
+ * lookups, ranges and repeated whole-table scans fails in turn, while the
+ * cache is trimmed by a small limit and released for a query's memory. */
+static long block_query(db_t *db, const char *sql, long key, db_status_t *status)
+{
+    db_stmt_t *s;
+    const db_batch_t *batch;
+    long sum;
+    size_t r, c;
+    sum = 0;
+    *status = db_prepare(db, sql, &s);
+    if (*status != DB_OK) return 0;
+    for (r = 1; *status == DB_OK && r <= db_parameter_count(s); r++)
+        *status = db_bind_integer(s, r, key + 300 * (long)(r - 1));
+    if (*status == DB_OK) *status = db_execute(s);
+    while (*status == DB_OK || *status == DB_ROW) {
+        *status = db_next(s, &batch);
+        if (*status != DB_ROW) break;
+        for (r = 0; r < batch->row_count; r++)
+            for (c = 0; c < batch->column_count; c++) {
+                const db_vector_t *v;
+                v = &batch->columns[c];
+                if (!v->valid[r]) sum += 7;
+                else if (v->type == DB_INTEGER) sum += v->integers[r];
+                else sum += (long)v->texts[r].size;
+            }
+    }
+    db_finalize(s);
+    return sum;
+}
+
+static void test_block_cache(void)
+{
+    static const char *const sql[] = {
+        "SELECT v, s FROM b WHERE id = ?",
+        "SELECT SUM(v), COUNT(s) FROM b WHERE id BETWEEN ? AND ?",
+        "SELECT SUM(v), MAX(s) FROM b",
+        "SELECT SUM(v), MAX(s) FROM b",
+        "SELECT id FROM b WHERE id > ? ORDER BY v DESC, id LIMIT 5",
+        "SELECT COUNT(*) FROM b x JOIN b y ON x.id = y.id WHERE x.id > ?",
+        "SELECT SUM(k), MAX(t) FROM n",
+        "SELECT SUM(k), MAX(t) FROM n WHERE k > ?",
+        "SELECT SUM(v) FROM b",
+        "SELECT COUNT(*) FROM b WHERE v > ?",
+        "SELECT MAX(k) FROM n WHERE k < ?"
+    };
+    static const long keys[] = {5, 700, 1300, 260, 1999};
+    const char *path = "block-cache-test.snap";
+    long expected[sizeof(sql) / sizeof(sql[0])][5], got, sum;
+    db_stmt_t *held, *other;
+    const db_batch_t *batch;
+    db_memory_stats_t memory;
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_status_t status;
+    size_t i, k, nth, failures, limit;
+    char insert[160];
+    db = open_db(NULL);
+    execute(db, "CREATE TABLE b(id INT PRIMARY KEY, v INT, s TEXT)");
+    for (i = 1; i <= 2000; i += 100) {
+        sprintf(insert, "INSERT INTO b SELECT value, value %% 31, REPEAT('x', value %% 23) "
+                        "FROM generate_series(%lu, %lu)", (unsigned long)i, (unsigned long)i + 99);
+        execute(db, insert);
+    }
+    /* A table without a primary key. */
+    execute(db, "CREATE TABLE n(k INT, t TEXT)");
+    execute(db, "INSERT INTO n SELECT value % 97, REPEAT('y', value % 5) FROM generate_series(1, 900)");
+    CHECK(db_save_snapshot(db, path) == DB_OK);
+    for (i = 0; i < sizeof(sql) / sizeof(sql[0]); i++)
+        for (k = 0; k < 5; k++) {
+            expected[i][k] = block_query(db, sql[i], keys[k], &status);
+            CHECK(status == DB_DONE);
+        }
+    close_db(db);
+    failures = 0;
+    /* Generous, trimming and tight limits: every block cached, a few kept,
+     * none worth keeping. Each pass repeats the queries on one reader. */
+    for (limit = 0; limit < 3; limit++) {
+        memset(&fault, 0, sizeof(fault));
+        db_config_init(&config);
+        config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+        if (limit == 1) config.memory_limit = 400000;
+        if (limit == 2) config.memory_limit = 120000;
+        CHECK(db_open_snapshot_reader(&config, path, &db) == DB_OK);
+        for (nth = 1; nth < 2000; nth++) {
+            size_t calls;
+            calls = 0;
+            for (i = 0; i < sizeof(sql) / sizeof(sql[0]); i++)
+                for (k = 0; k < 5; k++) {
+                    fault.calls = 0; fault.fail_at = nth;
+                    got = block_query(db, sql[i], keys[k], &status);
+                    calls += fault.calls;
+                    fault.fail_at = 0;
+                    CHECK(status == DB_DONE || status == DB_NOMEM);
+                    if (status == DB_DONE) {
+                        CHECK(got == expected[i][k]);
+                        CHECK(db_last_error(db)->code == DB_OK);
+                    } else failures++;
+                }
+            /* The same queries again without failures. */
+            for (i = 0; i < sizeof(sql) / sizeof(sql[0]); i++)
+                for (k = 0; k < 5; k++) {
+                    got = block_query(db, sql[i], keys[k], &status);
+                    CHECK(status == DB_DONE && got == expected[i][k]);
+                }
+            if (calls < nth) break;
+            if (nth > 400) nth += nth / 8;
+        }
+        close_db(db);
+        CHECK(!fault.blocks && !fault.bytes);
+    }
+    /* A cursor keeps its block while others load, trim and release blocks:
+     * one row at a time, under a limit whose cache holds about three. */
+    db_config_init(&config);
+    config.batch_rows = 1;
+    config.memory_limit = 600000;
+    CHECK(db_open_snapshot_reader(&config, path, &db) == DB_OK);
+    for (k = 0; k < 3; k++) {
+        held = prepare(db, k == 1 ? "SELECT id, s FROM b WHERE id BETWEEN ? AND ? ORDER BY ROW_ID() DESC" :
+                           "SELECT id, s FROM b WHERE id BETWEEN ? AND ?");
+        CHECK(db_bind_integer(held, 1, 300) == DB_OK && db_bind_integer(held, 2, 500) == DB_OK);
+        CHECK(db_execute(held) == DB_OK);
+        sum = 0;
+        for (i = 0; db_next(held, &batch) == DB_ROW; i++) {
+            long id;
+            id = batch->columns[0].integers[0];
+            CHECK(id == (k == 1 ? 500 - (long)i : 300 + (long)i));
+            CHECK(batch->columns[1].texts[0].size == (size_t)(id % 23));
+            sum += id;
+            if (i % 40 == 0) {
+                /* Load, evict and release other blocks meanwhile. */
+                size_t q;
+                /* Blocks other than the held one, so it ages to the oldest. */
+                for (q = 2; q < 8; q++) {
+                    got = block_query(db, sql[0], (long)q * 256 + 7 + (long)i, &status);
+                    CHECK(status == DB_DONE);
+                }
+                if (k == 2) {
+                    /* Fits only after the cache gives its unpinned blocks back. */
+                    got = block_query(db, "SELECT CHAR_LENGTH(REPEAT('x', 500000))", 0, &status);
+                    CHECK(status == DB_DONE && got == 500000);
+                }
+            }
+        }
+        CHECK(i == 201 && sum == 201L * 400L);
+        db_finalize(held);
+    }
+    /* Cursors left inside a block release it when they finish. */
+    db_memory_stats(db, &memory);
+    for (k = 0; k < 40; k++) {
+        held = prepare(db, "SELECT id FROM b WHERE id BETWEEN ? AND ? LIMIT 1");
+        CHECK(db_bind_integer(held, 1, (long)(k % 8) * 256 + 3) == DB_OK);
+        CHECK(db_bind_integer(held, 2, (long)(k % 8) * 256 + 200) == DB_OK);
+        CHECK(db_execute(held) == DB_OK && db_next(held, &batch) == DB_ROW);
+        other = prepare(db, "SELECT COUNT(*) FROM b WHERE id > ?");
+        CHECK(db_bind_integer(other, 1, (long)k) == DB_OK && db_execute(other) == DB_OK);
+        CHECK(db_next(other, &batch) == DB_ROW);
+        db_finalize(other);
+        db_finalize(held);
+    }
+    {
+        db_memory_stats_t after;
+        db_memory_stats(db, &after);
+        CHECK(after.used <= memory.used + config.memory_limit / 4);
+    }
+    close_db(db);
+    /* A block that would exhaust the budget is decoded by the cursor
+     * instead: hold most of the memory with an open result, then look up. */
+    for (k = 0; k < 2; k++) {
+        static size_t held_bytes;
+        db_config_init(&config);
+        config.batch_rows = 1;
+        config.memory_limit = k ? held_bytes + 30000 : 1 << 24;
+        CHECK(db_open_snapshot_reader(&config, path, &db) == DB_OK);
+        db_set_sort_memory(db, 1 << 24);
+        other = prepare(db, "SELECT v, s FROM b WHERE id = ?");
+        held = prepare(db, "SELECT REPEAT('x', 200000)");
+        CHECK(db_execute(held) == DB_OK && db_next(held, &batch) == DB_ROW);
+        db_memory_stats(db, &memory);
+        if (!k) held_bytes = memory.used;
+        CHECK(db_bind_integer(other, 1, 777) == DB_OK && db_execute(other) == DB_OK);
+        CHECK(db_next(other, &batch) == DB_ROW);
+        CHECK(batch->columns[0].integers[0] == 777 % 31 && batch->columns[1].texts[0].size == 777 % 23);
+        CHECK(db_next(other, &batch) == DB_DONE);
+        db_finalize(other);
+        db_finalize(held);
+        close_db(db);
+    }
+    remove(path);
+    printf("decoded block cache allocation failures checked: %lu\n", (unsigned long)failures);
 }
 
 static void test_bounded_ordering(void)
@@ -7118,6 +7313,7 @@ int main(void)
     test_result_reuse();
     test_relational_cursors();
     test_relational_allocations();
+    test_block_cache();
     test_bounded_ordering();
     test_distinct_budget();
     test_spill_lifetimes();

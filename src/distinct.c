@@ -94,7 +94,7 @@ static db_status_t fold_memory_sum(db_stmt_t *s, db_aggregate_t *agg, db_value_t
     run = agg->distinct_run;
     rows = &run->sort.results;
     count = ds_vec_size(rows);
-    ds_vec_sort(rows, db_compare_order, &run->sort);
+    db_sort_records(s->db, rows, db_compare_order, &run->sort);
     kept = 0;
     for (i = 0; i < count; i++) {
         row = (db_value_t *)ds_vec_at(rows, i);
@@ -108,7 +108,7 @@ static db_status_t fold_memory_sum(db_stmt_t *s, db_aggregate_t *agg, db_value_t
     run->sort.sort_stats.duplicates_removed += count - kept;
     ds_vec_resize(rows, kept, NULL);
     run->keys[0].slot = 1;
-    ds_vec_sort(rows, db_compare_order, &run->sort);
+    db_sort_records(s->db, rows, db_compare_order, &run->sort);
     run->keys[0].slot = 0;
     for (i = 0; i < kept; i++) {
         row = (db_value_t *)ds_vec_at(rows, i);

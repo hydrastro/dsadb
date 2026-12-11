@@ -1,4 +1,4 @@
-# DSA DB 0.85.0
+# DSA DB 0.86.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -13,6 +13,68 @@ for parallel reads. For remote hosts, see the [network benchmark guide](bench/ne
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Latency: the Python module, fast filters and cached page blocks
+
+```python
+import dsadb                                   # make python, or nix build .#dsadb-python
+db = dsadb.connect()                           # in memory
+db = dsadb.connect(snapshot="data.snap")       # paged, read-only
+db = dsadb.connect(load="data.snap")           # snapshot loaded into memory
+db = dsadb.connect(live="dir")                 # live directory; reader=True for a paged view
+db.execute("SELECT v FROM t WHERE id = ?", (7,))   # [(v,)]
+db.executemany("INSERT INTO t VALUES (?, ?)", rows); db.changes
+```
+
+`dsadb` is a CPython extension: one C call binds, executes and collects a
+statement, and prepared statements are cached by SQL text (256 of them).
+Parameters map None, bool, int (BIGINT beyond 32 bits), float, str,
+bytes, Decimal, date, time and datetime; results come back as int, bool,
+str, Decimal (DECIMAL), int (BIGINT), float (DOUBLE PRECISION), and text
+for dates, times and intervals. Errors raise `dsadb.Error` with `code`
+and `status`. `memory_limit` and `sort_memory` set the budgets; a
+connection is not thread-safe. The module is optional and follows
+CPython's C dialect; the engine stays C89. Through ctypes each query paid
+about 3 µs; through the module, a point read costs about 0.35 µs where
+Python's sqlite3 takes about 1 µs.
+
+The engine side:
+
+- A WHERE, ON or HAVING condition that is a conjunction of up to four
+  comparisons, BETWEEN [SYMMETRIC], IS [NOT] NULL of columns, parameters,
+  outer references and literals runs without the expression interpreter
+  while its operands are INTEGERs; anything else uses the interpreter as
+  before, with the same results.
+- A single COUNT, SUM, MIN or MAX of an INTEGER column, or COUNT(*), over
+  one resident table reads the candidate rows directly, also under a
+  WHERE, key ranges, point lookups and index probes.
+- Sorts, grouping and DISTINCT order rows by INTEGER keys (up to eight,
+  DISTINCT's tie-breaking columns included) with stable radix passes, and
+  by other keys with a merge sort of pointers; either way each row then
+  moves once, instead of being heap-sorted byte by byte.
+- The same single INTEGER aggregate over a paged table reads its rows
+  straight from the page cursor.
+- Paged readers keep decoded blocks of 256 rows. A key lookup or range
+  that selects at most two blocks of a table with ordered keys keeps the
+  blocks it decodes and binary-searches them on later reads; a forward
+  scan of a whole table keeps a block from its second read when the
+  table's estimated decoded size fits a quarter of the memory limit, so a
+  one-off query still decodes only the rows it consumes. Unused blocks
+  leave when the cache passes a quarter of the limit, or when a query
+  needs the memory. `base_rows` counts the rows decoded into a block.
+
+Measured here with 10,000 rows, medians against SQLite 3 in memory.
+Native C: point read 0.10 µs (SQLite 0.41), miss 0.08 (0.25), COUNT 0.20
+(0.61), sum scan 25 µs (240), top-N 39 µs (347). Through Python: point
+0.41 µs (1.00), key join 0.52 (1.02), 64-key range count 2.0 (2.2),
+filtered cross join 221 µs (247), scan 22 µs (209), top-N 78 µs (297).
+On a paged snapshot reader a point read went from 41 µs to 0.37 µs, a
+64-row range sum from 42 µs to 3.1 µs and a 1,000-row sum from 30 µs to
+6 µs; GROUP BY over 1,000 resident rows went from 655 µs to 104 µs.
+Still slower than SQLite: GROUP BY and DISTINCT on large paged tables
+(grouping sorts; a hash aggregate would not), top-N over paged rows, and
+durable commits (two page writes and an fsync in DSA's WAL store per
+commit, about 150 µs here against SQLite's 50 µs).
 
 ### DROP ... RESTRICT and CASCADE, DEFAULT in MERGE
 

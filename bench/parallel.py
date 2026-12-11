@@ -19,7 +19,7 @@ import tempfile
 import time
 import uuid
 
-from compare import DsaDb, connect
+from compare import DsaDb, connect, native_module, open_native
 from parallel_report import write_report
 
 READS = ("point", "miss", "hot", "range", "scan", "groups", "distinct", "topn")
@@ -29,7 +29,13 @@ clock = time.perf_counter_ns
 
 def session(stack, engine, cfg, writable=False):
     if engine == "dsadb":
-        if writable:
+        native = native_module()
+        if native is not None:
+            if writable:
+                handle = open_native(native, live_path=cfg["live"], memory_limit=cfg["memory_limit"])
+            else:
+                handle = open_native(native, snapshot=cfg["snapshot"])
+        elif writable:
             handle = DsaDb(cfg["lib"], live_path=cfg["live"], memory_limit=cfg["memory_limit"])
         else:
             handle = DsaDb(cfg["lib"], snapshot=cfg["snapshot"])
@@ -192,6 +198,7 @@ def run_engine(args, folder, engine, output):
                     row = measure(args, cfg, engine, table, kind, workers, repeat)
                     if engine == "dsadb":
                         row["mode"] = "live" if kind in WRITES else "paged snapshot"
+                        row["adapter"] = "dsadb module" if native_module() else "ctypes"
                     else:
                         row["mode"] = "WAL file" if engine == "sqlite" else "client/server"
                     if kind in WRITES:

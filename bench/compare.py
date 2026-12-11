@@ -128,10 +128,36 @@ class DsaDb:
         self.require(self.lib.db_close(self.db), "close")
 
 
+def native_module():
+    """The compiled dsadb module, unless DSADB_ADAPTER=ctypes asks for ctypes."""
+    if os.environ.get("DSADB_ADAPTER") == "ctypes":
+        return None
+    try:
+        import dsadb
+    except ImportError:
+        return None
+    return dsadb
+
+
+def open_native(native, *, live_path=None, snapshot=None, memory_limit=None):
+    options = {}
+    if live_path is not None:
+        options["live"] = os.fspath(live_path)
+    if snapshot is not None:
+        options["snapshot"] = os.fspath(snapshot)
+    if memory_limit is not None:
+        options["memory_limit"] = memory_limit
+    return native.connect(**options)
+
+
 def connect(stack, engine, library, db_path=None):
     if engine == "dsadb":
-        db = stack.enter_context(closing(DsaDb(library, db_path)))
         digest = hashlib.sha256(Path(library).read_bytes()).hexdigest()
+        native = native_module()
+        if native is not None:
+            db = stack.enter_context(closing(open_native(native, live_path=db_path)))
+            return db.execute, "embedded C API via the dsadb Python module, prepared", f"sha256:{digest}"
+        db = stack.enter_context(closing(DsaDb(library, db_path)))
         return db.execute, "embedded C API via ctypes, prepared; single-call integer point lookup", f"sha256:{digest}"
     if engine == "sqlite":
         conn = stack.enter_context(closing(sqlite3.connect(db_path or ":memory:")))

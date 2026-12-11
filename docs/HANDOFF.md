@@ -1,3 +1,34 @@
+# Continuing from 0.85.0
+
+Latency work. `db_test` (value.c) recognizes, on a program's first use,
+a conjunction of up to `DB_FAST_TERMS` comparisons whose operands are
+columns, parameters, outer references or literals, and evaluates it on
+INTEGER operands directly; any other operand type falls back to
+`db_eval` for that row. `predicate()` (select.c), `db_mutate` and
+`instead_collect` call it. The direct aggregate loop in `global_group`
+mirrors `left_next`'s candidate selection, or reads `db_disk_next` for a
+paged table. `radix_run` (spill.c) sorts runs whose keys (DISTINCT's
+tie-breaking columns included) are at most eight INTEGERs with stable
+`ds_radix_sort_keyed` passes; other runs use `db_sort_records`, a
+pointer merge sort; both permute the records once. `ds_vec_sort` swapped
+elements byte by byte.
+
+Paged readers cache decoded blocks (`db_disk_block_t`, snapshot.c): each
+table's `blocks` array points at a block or at `oversized_block`; the
+database keeps an LRU list (`block_newest`, `block_oldest`) and
+`block_bytes`. `block_wanted` decides per range; a scan pins the block it
+reads (`scan->block`, `at`, `stop`) and returns rows borrowed from it.
+`db_alloc` calls `db_release_blocks` before refusing an allocation, and
+the paged join's materialization check does too. Range estimates
+(`disk_range_t.estimate`) bound decoded sizes from encoded bytes.
+Cursors that take ownership of decoded rows set `page_own`.
+
+The Python module (bindings/python) is the only non-C89 code; it links
+the static library. Not yet done: a hash GROUP BY and DISTINCT (grouping
+still sorts), vectorized scans of cached blocks, and WAL commits that
+avoid growing the log file (commit latency is two page writes and an
+fsync in DSA's WAL store).
+
 # Continuing from 0.84.0
 
 DROP behaviors run in `execute_changes` (db.c) inside an implicit

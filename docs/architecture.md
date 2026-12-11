@@ -83,6 +83,17 @@ introduced where ownership or behavior changes. Splitting `db.c` into catalog,
 storage, and execution modules is appropriate when live tables move to persistent pages;
 the public API remains opaque so those internals can evolve.
 
+## Latency paths
+
+Filters run through `db_test`: on first use a program is matched against
+a conjunction of comparisons of leaf operands (column, parameter, outer
+reference, literal); while the operands are INTEGERs the terms are
+evaluated directly, and only TRUE passes, so NULL rejects. Paged readers
+keep decoded blocks in an LRU charged to the memory budget; a cursor pins
+the block it reads, unpinned blocks are released above a quarter of the
+limit and before any allocation would fail. Sorting orders pointers to
+records with a stable merge sort and then permutes the records in place.
+
 ## Correlated subqueries
 
 An expression subquery is its own compiled statement. Names it cannot bind

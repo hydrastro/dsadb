@@ -14,8 +14,12 @@ STRICT_CFLAGS = -std=c89 -pedantic-errors -Wall -Wextra -Werror \
 INCLUDES = -Iinclude -Isrc $(DSA_CFLAGS)
 SOURCES = src/catalog.c src/information_schema.c src/string.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c
 OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
+# The optional Python module follows CPython's C dialect, not C89.
+PYTHON_INCLUDE ?= $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_paths()["include"])' 2>/dev/null)
+PYTHON_SUFFIX ?= $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX") or ".so")' 2>/dev/null)
+PYTHON_MODULE = $(BUILD_DIR)/python/dsadb$(PYTHON_SUFFIX)
 
-.PHONY: all test check-headers test-differential bench clean install deps
+.PHONY: all test check-headers test-differential test-python python bench clean install deps
 all: $(BUILD_DIR)/libdsadb.a $(BUILD_DIR)/libdsadb.so $(BUILD_DIR)/dsadb
 
 $(BUILD_DIR):
@@ -64,6 +68,17 @@ $(BUILD_DIR)/embedded: examples/embedded.c $(BUILD_DIR)/libdsadb.a include/db.h
 $(BUILD_DIR)/bench: bench/lookup.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -o $@ bench/lookup.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
+
+python: $(PYTHON_MODULE)
+
+$(PYTHON_MODULE): bindings/python/dsadb_module.c $(BUILD_DIR)/libdsadb.a include/db.h
+	mkdir -p $(BUILD_DIR)/python
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Wno-missing-field-initializers -Werror -fPIC -shared \
+	  -Iinclude -I$(PYTHON_INCLUDE) $(LDFLAGS) -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
+
+test-python: all $(PYTHON_MODULE)
+	$(PYTHON) tests/python_module.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
+	cd tests && $(PYTHON) fast_paths.py $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 
 check-headers: | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude -c tests/header.c -o $(BUILD_DIR)/header.o
@@ -124,6 +139,7 @@ test-differential: all
 	cd tests && $(PYTHON) drop_behavior.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/cli.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/live_cli.py $(abspath $(BUILD_DIR)/dsadb)
+	$(MAKE) test-python
 
 bench: $(BUILD_DIR)/bench
 	./$(BUILD_DIR)/bench

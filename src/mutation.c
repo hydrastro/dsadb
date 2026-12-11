@@ -451,7 +451,6 @@ static db_status_t portion_bounds(db_stmt_t *s)
 db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
 {
     db_edit_t edit;
-    db_value_t predicate;
     db_status_t status;
     size_t pos, end;
     pos = 0; end = ds_vec_size(&stmt->table->rows);
@@ -485,9 +484,10 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
         if (edit.before == NULL) continue;
         stmt->left_id = db_slot(stmt->table, edit.position)->id;
         if (stmt->predicate != NULL) {
-            status = db_eval(stmt, stmt->predicate, edit.before, &predicate);
-            if (status != DB_OK) break;
-            if (predicate.type == DB_NULL || !predicate.u.basic.integer) continue;
+            status = db_test(stmt, stmt->predicate, edit.before);
+            if (status == DB_DONE) { status = DB_OK; continue; }
+            if (status != DB_ROW) break;
+            status = DB_OK;
         }
         /* FOR PORTION OF changes the rows whose period overlaps the bounds. */
         if (stmt->portion_name &&

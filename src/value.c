@@ -238,6 +238,8 @@ int db_compare_values(const db_value_t *a, const db_value_t *b)
 {
     size_t length, left, right;
     int cmp;
+    if (a->type == DB_INTEGER && b->type == DB_INTEGER)
+        return (a->u.basic.integer > b->u.basic.integer) - (a->u.basic.integer < b->u.basic.integer);
     if (a->type == DB_NULL || b->type == DB_NULL)
         return (a->type != DB_NULL) - (b->type != DB_NULL);
     if (a->type == DB_DOUBLE || b->type == DB_DOUBLE) {
@@ -270,6 +272,24 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
 {
     int comparison;
     db_value_clear(out);
+    /* Two INTEGERs take the same paths as below without the type tests. */
+    if (a->type == DB_INTEGER && b->type == DB_INTEGER && op >= OP_ADD && op <= OP_GE) {
+        if (op >= OP_EQ) {
+            comparison = (a->u.basic.integer > b->u.basic.integer) - (a->u.basic.integer < b->u.basic.integer);
+            out->type = DB_BOOLEAN;
+            switch (op) {
+            case OP_EQ: out->u.basic.integer = comparison == 0; break;
+            case OP_NE: out->u.basic.integer = comparison != 0; break;
+            case OP_LT: out->u.basic.integer = comparison < 0; break;
+            case OP_LE: out->u.basic.integer = comparison <= 0; break;
+            case OP_GT: out->u.basic.integer = comparison > 0; break;
+            default: out->u.basic.integer = comparison >= 0; break;
+            }
+            return DB_OK;
+        }
+        out->type = DB_INTEGER;
+        return arithmetic(db, op, a->u.basic.integer, b->u.basic.integer, offset, &out->u.basic.integer);
+    }
     if (op == OP_DISTINCT || op == OP_NOT_DISTINCT) {
         out->type = DB_BOOLEAN;
         out->u.basic.integer = (db_compare_values(a, b) == 0) == (op == OP_NOT_DISTINCT);
@@ -371,6 +391,111 @@ static db_value_t leaf(db_stmt_t *stmt, const db_instruction_t *ins, const db_va
     if (ins->op == OP_OUTER)
         return ((db_outer_ref_t *)ds_vec_at(&stmt->outer_refs, ins->index))->value;
     return ins->value;
+}
+
+/* Fast filters. A leaf that db_test reads directly: a column of the row,
+ * a bound parameter, an outer reference or a literal. */
+static int fast_leaf_op(int op)
+{
+    return op == OP_COLUMN || op == OP_PARAM || op == OP_OUTER || op == OP_LITERAL;
+}
+
+/* Recognize the term or conjunction ending just before end; return the
+ * code position where it starts, or DB_NONE when the shape is not fast. */
+static size_t fast_parse(db_program_t *p, size_t end)
+{
+    const db_instruction_t *code, *ins;
+    db_fast_term_t *term;
+    size_t start, arity, i;
+    if (!end) return DB_NONE;
+    code = (const db_instruction_t *)ds_vec_data(&p->code);
+    ins = code + end - 1;
+    if (ins->op == OP_AND) {
+        start = fast_parse(p, end - 1);
+        return start == DB_NONE ? DB_NONE : fast_parse(p, start);
+    }
+    if (ins->op >= OP_EQ && ins->op <= OP_GE) arity = 2;
+    else if (ins->op == OP_BETWEEN || ins->op == OP_BETWEEN_SYMMETRIC) arity = 3;
+    else if (ins->op == OP_IS_NULL || ins->op == OP_IS_NOT_NULL) arity = 1;
+    else return DB_NONE;
+    if (end - 1 < arity || p->fast_count == DB_FAST_TERMS) return DB_NONE;
+    start = end - 1 - arity;
+    term = &p->fast[p->fast_count++];
+    term->op = (int)ins->op;
+    for (i = 0; i < arity; i++) {
+        if (!fast_leaf_op((int)code[start + i].op)) return DB_NONE;
+        term->operand[i] = start + i;
+    }
+    return start;
+}
+
+static const db_value_t *fast_value(db_stmt_t *s, const db_parameter_t *params,
+                                    const db_instruction_t *ins, const db_value_t *row)
+{
+    if (ins->op == OP_COLUMN) return row + ins->index;
+    if (ins->op == OP_PARAM) return &params[ins->index].value;
+    if (ins->op == OP_OUTER)
+        return &((db_outer_ref_t *)ds_vec_at(&s->outer_refs, ins->index))->value;
+    return &ins->value;
+}
+
+/* 1 when the term is TRUE, 0 when it is FALSE or UNKNOWN, -1 when an
+ * operand is not an INTEGER and the interpreter must decide. */
+static int fast_term(db_stmt_t *s, const db_parameter_t *params, const db_instruction_t *code,
+                     const db_fast_term_t *t, const db_value_t *row)
+{
+    const db_value_t *a, *b, *c;
+    long x, lo, hi;
+    a = fast_value(s, params, code + t->operand[0], row);
+    if (t->op == OP_IS_NULL) return a->type == DB_NULL;
+    if (t->op == OP_IS_NOT_NULL) return a->type != DB_NULL;
+    b = fast_value(s, params, code + t->operand[1], row);
+    c = t->op == OP_BETWEEN || t->op == OP_BETWEEN_SYMMETRIC ?
+        fast_value(s, params, code + t->operand[2], row) : b;
+    if (a->type == DB_NULL || b->type == DB_NULL || c->type == DB_NULL) return 0;
+    if (a->type != DB_INTEGER || b->type != DB_INTEGER || c->type != DB_INTEGER) return -1;
+    x = a->u.basic.integer;
+    lo = b->u.basic.integer;
+    hi = c->u.basic.integer;
+    switch (t->op) {
+    case OP_EQ: return x == lo;
+    case OP_NE: return x != lo;
+    case OP_LT: return x < lo;
+    case OP_LE: return x <= lo;
+    case OP_GT: return x > lo;
+    case OP_GE: return x >= lo;
+    case OP_BETWEEN_SYMMETRIC:
+        if (lo > hi) { long swap; swap = lo; lo = hi; hi = swap; }
+        return x >= lo && x <= hi;
+    default: return x >= lo && x <= hi;
+    }
+}
+
+db_status_t db_test(db_stmt_t *s, db_program_t *p, const db_value_t *row)
+{
+    const db_instruction_t *code;
+    db_value_t value;
+    db_status_t status;
+    size_t i;
+    int pass;
+    if (!p->fast_state) {
+        p->fast_count = 0;
+        p->fast_state = fast_parse(p, ds_vec_size(&p->code)) == 0 ? 1 : 2;
+    }
+    if (p->fast_state == 1) {
+        const db_parameter_t *params;
+        code = (const db_instruction_t *)ds_vec_data(&p->code);
+        params = (const db_parameter_t *)ds_vec_data(&s->parameters);
+        for (i = 0; i < p->fast_count; i++) {
+            pass = fast_term(s, params, code, &p->fast[i], row);
+            if (pass < 0) break;
+            if (!pass) return DB_DONE;
+        }
+        if (i == p->fast_count) return DB_ROW;
+    }
+    status = db_eval(s, p, row, &value);
+    if (status != DB_OK) return status;
+    return value.type == DB_BOOLEAN && value.u.basic.integer ? DB_ROW : DB_DONE;
 }
 
 /* Only conditional programs need tree traversal. Children share the

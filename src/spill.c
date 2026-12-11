@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "internal.h"
+#include <dsa/algorithms/sort.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -157,11 +158,169 @@ static db_status_t read_row(db_stmt_t *s, FILE *f, db_value_t *row, db_text_bloc
     return DB_ROW;
 }
 
+typedef struct indirect_order {
+    ds_vec_compare_func_t compare;
+    void *user;
+} indirect_order_t;
+
+static int compare_indirect(const void *a, const void *b, void *user)
+{
+    const indirect_order_t *order;
+    order = (const indirect_order_t *)user;
+    return order->compare(*(void *const *)a, *(void *const *)b, order->user);
+}
+
+/* Position i receives the record now at pointers[i]: move each record
+ * once along the permutation's cycles, marking filled positions NULL. */
+static void permute(unsigned char *base, size_t size, void **pointers, size_t n, unsigned char *hold)
+{
+    size_t i, j, next;
+    for (i = 0; i < n; i++) {
+        if (!pointers[i] || pointers[i] == base + i * size) continue;
+        memcpy(hold, base + i * size, size);
+        j = i;
+        for (;;) {
+            next = (size_t)((unsigned char *)pointers[j] - base) / size;
+            pointers[j] = NULL;
+            if (next == i) { memcpy(base + j * size, hold, size); break; }
+            memcpy(base + j * size, base + next * size, size);
+            j = next;
+        }
+    }
+}
+
+/* Sort wide records by sorting pointers to them (a stable merge sort),
+ * then move each record once along the permutation's cycles. Without
+ * memory for the pointers, fall back to the in-place heap sort. */
+void db_sort_records(db_t *db, ds_vec_t *vec, ds_vec_compare_func_t compare, void *user)
+{
+    indirect_order_t order;
+    unsigned char *base, *hold;
+    void **pointers, **scratch;
+    size_t n, size, i;
+    db_error_t saved_error;
+    db_status_t saved_kind;
+    n = ds_vec_size(vec);
+    if (n < 2) return;
+    size = vec->elem_size;
+    saved_error = db->error;
+    saved_kind = db->allocation_error;
+    pointers = n <= DB_NONE / (2 * sizeof(void *)) ?
+               (void **)db_alloc(db, 2 * n * sizeof(void *)) : NULL;
+    hold = pointers ? (unsigned char *)db_alloc(db, size) : NULL;
+    if (!hold) {
+        db_free(db, pointers);
+        db->error = saved_error;
+        db->allocation_error = saved_kind;
+        ds_vec_sort(vec, compare, user);
+        return;
+    }
+    scratch = pointers + n;
+    base = (unsigned char *)ds_vec_data(vec);
+    for (i = 0; i < n; i++) pointers[i] = base + i * size;
+    order.compare = compare;
+    order.user = user;
+    ds_merge_sort(pointers, n, sizeof(void *), compare_indirect, &order, scratch);
+    permute(base, size, pointers, n, hold);
+    db_free(db, hold);
+    db_free(db, pointers);
+}
+
+typedef struct keyed_record {
+    unsigned long key;
+    void *record;
+} keyed_record_t;
+
+static unsigned long record_key(const void *item, void *user)
+{
+    (void)user;
+    return ((const keyed_record_t *)item)->key;
+}
+
+/* INTEGER sort keys: stable radix passes from the last key to the first,
+ * each placing NULLs and direction as db_compare_order does; DISTINCT's
+ * tuple tie-breaker comes last. 0 when a key is not an INTEGER. */
+#define RADIX_KEYS 8
+
+static int radix_run(db_stmt_t *s)
+{
+    db_t *db;
+    db_order_t *order;
+    keyed_record_t *items, *scratch;
+    unsigned char *base, *hold;
+    void **pointers;
+    const db_value_t *v;
+    db_error_t saved_error;
+    db_status_t saved_kind;
+    size_t n, size, i, keys, k, slot[RADIX_KEYS];
+    int descending[RADIX_KEYS], nulls_first[RADIX_KEYS];
+    unsigned long key, top;
+    db = s->db;
+    n = ds_vec_size(&s->results);
+    keys = ds_vec_size(&s->order) + (s->sorted_distinct ? s->result_width : 0);
+    if (sizeof(unsigned long) < 8 || keys > RADIX_KEYS || n < 2 ||
+        n > DB_NONE / (2 * sizeof(keyed_record_t)))
+        return 0;
+    order = (db_order_t *)ds_vec_data(&s->order);
+    for (k = 0; k < keys; k++) {
+        if (k < ds_vec_size(&s->order)) {
+            slot[k] = order[k].slot;
+            descending[k] = order[k].descending;
+            nulls_first[k] = order[k].nulls_first;
+        } else {
+            slot[k] = k - ds_vec_size(&s->order);
+            descending[k] = 0;
+            nulls_first[k] = 1;
+        }
+    }
+    size = s->results.elem_size;
+    base = (unsigned char *)ds_vec_data(&s->results);
+    saved_error = db->error;
+    saved_kind = db->allocation_error;
+    items = (keyed_record_t *)db_alloc(db, 2 * n * sizeof(keyed_record_t));
+    hold = items ? (unsigned char *)db_alloc(db, size) : NULL;
+    if (!hold) {
+        db_free(db, items);
+        db->error = saved_error;
+        db->allocation_error = saved_kind;
+        return 0;
+    }
+    scratch = items + n;
+    for (i = 0; i < n; i++) items[i].record = base + i * size;
+    /* Values map to 1 .. 2^32, NULL below or above them. */
+    top = (unsigned long)DB_INTEGER_MAX - (unsigned long)DB_INTEGER_MIN + 2UL;
+    for (k = keys; k-- > 0;) {
+        for (i = 0; i < n; i++) {
+            v = (const db_value_t *)items[i].record + slot[k];
+            if (v->type == DB_NULL) key = nulls_first[k] ? 0 : top;
+            else if (v->type != DB_INTEGER) break;
+            else {
+                key = (unsigned long)(v->u.basic.integer - DB_INTEGER_MIN) + 1UL;
+                if (descending[k]) key = top - key;
+            }
+            items[i].key = key;
+        }
+        if (i < n) {
+            db_free(db, hold);
+            db_free(db, items);
+            return 0;
+        }
+        ds_radix_sort_keyed(items, n, sizeof(keyed_record_t), record_key, NULL, scratch);
+    }
+    /* Reuse the scratch half as the pointer array. */
+    pointers = (void **)scratch;
+    for (i = 0; i < n; i++) pointers[i] = items[i].record;
+    permute(base, size, pointers, n, hold);
+    db_free(db, hold);
+    db_free(db, items);
+    return 1;
+}
+
 static void sort_run(db_stmt_t *s)
 {
     size_t read, keep, count;
     void *row, *previous;
-    ds_vec_sort(&s->results, db_compare_order, s);
+    if (!radix_run(s)) db_sort_records(s->db, &s->results, db_compare_order, s);
     count = ds_vec_size(&s->results);
     if (!s->sorted_distinct || count < 2) return;
     keep = 1;

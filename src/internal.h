@@ -438,12 +438,26 @@ typedef struct db_operand_links {
     size_t child, sibling;
 } db_operand_links_t;
 
+/* A filter that is a conjunction of up to DB_FAST_TERMS comparisons of
+ * columns, parameters, outer references and literals runs without the
+ * interpreter while its operands are INTEGERs. Each term names the code
+ * positions of its operands; db_test recognizes the shape on first use. */
+#define DB_FAST_TERMS 4
+
+typedef struct db_fast_term {
+    int op;                        /* OP_EQ..OP_GE, OP_BETWEEN[_SYMMETRIC], OP_IS_[NOT_]NULL */
+    size_t operand[3];
+} db_fast_term_t;
+
 typedef struct db_program {
     ds_vec_t code;
     int type;
     int condition;
     int lazy;
     db_operand_links_t *links;
+    int fast_state;                /* 0 unexamined, 1 fast conjunction, 2 interpreted */
+    size_t fast_count;
+    db_fast_term_t fast[DB_FAST_TERMS];
 } db_program_t;
 
 typedef struct db_stage_filter {
@@ -859,6 +873,10 @@ struct db {
     ds_vec_t savepoints;
     struct db_live *live;
     struct ds_page_store *read_store;
+    /* Decoded blocks of page-backed tables, newest first, charged to the
+     * budget and kept below a quarter of the memory limit when unpinned. */
+    struct db_disk_block *block_newest, *block_oldest;
+    size_t block_bytes;
     int transaction;
     int read_only;                  /* The open transaction is READ ONLY. */
     unsigned long transaction_serial; /* Counts BEGINs; scopes SET CONSTRAINTS. */
@@ -996,6 +1014,7 @@ struct db_stmt {
     db_value_t page_lo_value, page_hi_value;
     unsigned char page_columns[DB_MAX_COLUMNS];
     int page_lo_open, page_hi_open, page_key_symmetric;
+    int page_own;                  /* The cursor takes decoded rows: no block cache. */
     size_t scan_first, scan_end;
     char *plan;
     ds_vec_t targets;       /* Named targets, in VALUES order. */
@@ -1401,6 +1420,12 @@ db_status_t db_compile(db_stmt_t *stmt);
 db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound);
 db_status_t db_eval(db_stmt_t *stmt, const db_program_t *program,
                      const db_value_t *row, db_value_t *out);
+/* DB_ROW when a filter program is TRUE for the row, DB_DONE otherwise. */
+db_status_t db_test(db_stmt_t *stmt, db_program_t *program, const db_value_t *row);
+/* Release unpinned decoded page blocks until bytes fit the memory budget. */
+void db_release_blocks(db_t *db, size_t bytes);
+/* Sort a vector of wide records with few record moves. */
+void db_sort_records(db_t *db, ds_vec_t *vec, ds_vec_compare_func_t compare, void *user);
 db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
                       const db_value_t *b, size_t offset, db_value_t *out);
 size_t db_text_key_size(const db_value_t *cell);

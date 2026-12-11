@@ -24,12 +24,15 @@
             filter = path: type: type == "regular" &&
               (pkgs.lib.hasSuffix ".py" path || pkgs.lib.hasSuffix ".sh" path);
           };
+          # The benchmarks use the compiled module; DSADB_ADAPTER=ctypes selects ctypes.
+          modulePath = "export PYTHONPATH=${packages.dsadb-python}/${pkgs.python3.sitePackages}\${PYTHONPATH:+:$PYTHONPATH}";
           parallelBench = python: pkgs.writeShellApplication {
             name = "dsadb-benchmark-parallel";
             runtimeInputs = [ python ];
             text = ''
               export DSADB_BIN=${packages.dsadb}/bin/dsadb
               export DSADB_LIB=${packages.dsadb}/lib/libdsadb.so
+              ${modulePath}
               exec python ${benchScripts}/parallel.py "$@"
             '';
           };
@@ -50,6 +53,7 @@
                 export BENCH_MODE=${mode}
                 export BENCH_SRC=${benchScripts}
                 export DSADB_LIB=${packages.dsadb}/lib/libdsadb.so
+                ${modulePath}
                 ${pkgs.lib.optionalString maria "export MARIADB_BASE=${pkgs.mariadb}"}
                 ${builtins.readFile ./bench/run.sh}
               '';
@@ -72,7 +76,7 @@
 
           dsadb = pkgs.stdenv.mkDerivation {
             pname = "dsadb";
-            version = "0.85.0";
+            version = "0.86.0";
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter = path: type:
@@ -101,6 +105,31 @@
               mainProgram = "dsadb";
             };
           };
+          # import dsadb: the CPython extension, linked with the static library.
+          dsadb-python = pkgs.stdenv.mkDerivation {
+            pname = "python3-dsadb";
+            version = dsadb.version;
+            src = ./bindings/python;
+            strictDeps = true;
+            nativeBuildInputs = [ pkgs.python3 ];
+            dontConfigure = true;
+            buildPhase = ''
+              runHook preBuild
+              suffix=$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
+              include=$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["include"])')
+              $CC -O2 -fPIC -shared -I${dsadb}/include -I"$include" dsadb_module.c \
+                ${dsadb}/lib/libdsadb.a ${dsa}/lib/libdsa.a -lm -o "dsadb$suffix"
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/${pkgs.python3.sitePackages}"
+              cp dsadb*.so "$out/${pkgs.python3.sitePackages}/"
+              runHook postInstall
+            '';
+            meta.platforms = systems;
+          };
+
           nativeBench = pkgs.stdenv.mkDerivation {
             pname = "dsadb-native-benchmark";
             version = dsadb.version;
@@ -140,6 +169,7 @@
             text = ''
               export DSADB_BIN=${packages.dsadb}/bin/dsadb
               export DSADB_LIB=${packages.dsadb}/lib/libdsadb.so
+              ${modulePath}
               export MARIADB_BASE=${pkgs.mariadb}
               export DSADB_SETUP_LOCAL_SERVERS=1
               exec python ${benchScripts}/parallel.py --engines dsadb sqlite postgres mariadb "$@"
