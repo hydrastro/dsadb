@@ -187,6 +187,7 @@ db_status_t db_close(db_t *db)
         db_free(db, entry.text);
     }
     ds_vec_destroy(&db->prepared);
+    db_free(db, db->session_schema);
     db_free(db, db->session_user);
     db_free(db, db->session_role);
     ds_vec_destroy(&db->savepoints);
@@ -352,13 +353,13 @@ static char *quoted(char *out, const char *name)
 /* Drop the hidden table of a cursor closed by COMMIT or ROLLBACK. */
 static void drop_stale(db_t *db, db_cursor_t *c)
 {
-    char sql[160];
+    char sql[256];
     db_error_t saved;
     if (!c->stale || !c->table) return;
     c->stale = 0;
-    if (strlen(c->table) > 120) return;
+    if (strlen(c->table) > 100) return;
     saved = db->error;
-    strcpy(sql, "DROP TABLE IF EXISTS ");
+    strcpy(sql, "DROP TABLE IF EXISTS MODULE.");
     quoted(sql + strlen(sql), c->table);
     if (!db->transaction) run_sql(db, sql);
     db->error = saved;
@@ -470,7 +471,7 @@ static db_status_t prepare_fetch(db_t *db, db_stmt_t *scratch, db_stmt_t **out)
         strcpy(at, number);
         at = quoted(at + strlen(at), c->columns[i]);
     }
-    strcpy(at, " FROM ");
+    strcpy(at, " FROM MODULE.");
     at = quoted(at + strlen(at), c->table);
     strcpy(at, scratch->fetch_kind == FETCH_BACKWARD ?
            " WHERE ROW_ID() BETWEEN ? AND ? ORDER BY ROW_ID() DESC" :
@@ -609,10 +610,10 @@ db_status_t db_cursor_statement(db_stmt_t *stmt)
         c->stale = 1;
         if (db->transaction) {
             /* Dropped now, inside the transaction, so ROLLBACK keeps nothing. */
-            char drop[160];
+            char drop[256];
             c->stale = 0;
-            if (strlen(c->table) > 120) return DB_OK;
-            strcpy(drop, "DROP TABLE IF EXISTS ");
+            if (strlen(c->table) > 100) return DB_OK;
+            strcpy(drop, "DROP TABLE IF EXISTS MODULE.");
             quoted(drop + strlen(drop), c->table);
             return run_sql(db, drop);
         }
@@ -668,12 +669,12 @@ db_status_t db_cursor_statement(db_stmt_t *stmt)
         return db_fail(db, DB_STATE, 0, "a FOR UPDATE cursor needs a query of one table's rows");
     }
     /* A table left by a cursor closed at COMMIT or ROLLBACK goes first. */
-    strcpy(sql, "DROP TABLE IF EXISTS ");
+    strcpy(sql, "DROP TABLE IF EXISTS MODULE.");
     quoted(sql + strlen(sql), c->table);
     status = run_sql(db, sql);
     if (status != DB_OK) { db_free(db, sql); db_free(db, rewritten); return status; }
     at = sql;
-    strcpy(at, "CREATE LOCAL TEMPORARY TABLE ");
+    strcpy(at, "CREATE LOCAL TEMPORARY TABLE MODULE.");
     at = quoted(at + strlen(at), c->table);
     strcpy(at, " (");
     at += 2;
@@ -876,7 +877,7 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     if (status == DB_OK && db->read_store && (stmt->kind != ST_SELECT || stmt->has_delta) &&
         stmt->kind != ST_PREPARE && stmt->kind != ST_DEALLOCATE && stmt->kind != ST_SET_ZONE &&
         stmt->kind != ST_DECLARE_CURSOR && stmt->kind != ST_CLOSE_CURSOR && stmt->kind != ST_MOVE_CURSOR &&
-        stmt->kind != ST_SET_AUTHORIZATION && stmt->kind != ST_SET_TRANSACTION)
+        stmt->kind != ST_SET_AUTHORIZATION && stmt->kind != ST_SET_TRANSACTION && stmt->kind != ST_SET_SCHEMA)
         status = db_fail(db, DB_STATE, 0, "paged database is read-only");
     if (status == DB_OK) status = db_compile(stmt);
     db->defining = defining;
@@ -1518,6 +1519,7 @@ db_status_t db_create_table(db_t *db, const char *name, const db_column_t *colum
         db_table_destroy(db, table);
         return db_alloc_error(db);
     }
+    db_note_name(db, table->name);
     if (out) *out = table;
     return DB_OK;
 }
@@ -1933,6 +1935,9 @@ static db_status_t check_execution(db_stmt_t *stmt)
     }
     if (stmt->table && stmt->table->detached)
         return db_fail(stmt->db, DB_STATE, 0, "table is no longer in the catalog; prepare again");
+    /* Names without a schema may find other objects now. */
+    if (stmt->resolves && stmt->resolution_serial != stmt->db->resolution_serial)
+        return db_fail(stmt->db, DB_STATE, 0, "the default schema or its objects changed; prepare again");
     /* EXECUTE name ran the statements the names had then, nested ones
      * included: any PREPARE or DEALLOCATE since means preparing again. */
     if (stmt->dynamic_name && stmt->dynamic_serial != stmt->db->prepared_serial)
@@ -3014,14 +3019,18 @@ db_status_t db_call_function(db_stmt_t *s, const db_instruction_t *ins, const db
 
 /* CREATE [OR REPLACE] FUNCTION: a catalog entry like a view's, its text
  * checked by compiling the body. Replacing drops the old one first. */
+static int begin_implicit(db_t *db);
+static db_status_t end_implicit(db_t *db, int implicit, size_t mark, db_status_t status);
+
 static db_status_t create_function(db_stmt_t *s)
 {
     db_t *db;
     db_change_t entry, *record;
     db_table_t **found;
+    db_scope_t scope;
     db_status_t status;
     size_t mark;
-    int domain;
+    int domain, implicit;
     db = s->db;
     mark = ds_vec_size(&db->journal);
     domain = !strncmp(s->view_text, "DOMAIN ", 7);
@@ -3029,6 +3038,7 @@ static db_status_t create_function(db_stmt_t *s)
     if (found && (!s->or_replace || (domain ? !db_is_domain(*found) : !db_is_function(*found))))
         return db_fail(db, DB_CONSTRAINT, 0, db_is_function(*found) ? "function already exists" :
                        db_is_trigger(*found) ? "trigger already exists" :
+                       db_is_schema(*found) ? "schema already exists" :
                        db_is_domain(*found) ? "domain already exists" :
                        db_is_assertion(*found) ? "assertion already exists" :
                        s->or_replace ? "not a function; cannot replace it" : "table already exists");
@@ -3040,13 +3050,16 @@ static db_status_t create_function(db_stmt_t *s)
         subject = ((db_column_t *)ds_vec_at(&s->columns, 0))->name;
         t = (db_table_t **)ds_rh_map_get(&db->catalog, &subject);
         if (!t) return db_fail(db, DB_NOT_FOUND, 0, "unknown table");
-        if ((*t)->sequence || db_is_function(*t) || db_is_trigger(*t) || db_is_domain(*t) || db_is_assertion(*t))
+        if ((*t)->sequence || db_is_function(*t) || db_is_trigger(*t) || db_is_domain(*t) || db_is_assertion(*t) ||
+            db_is_schema(*t))
             return db_fail(db, DB_TYPE, 0, "a trigger's table must be a base table");
         if ((*t)->temporary)
             return db_fail(db, DB_TYPE, 0, "a view, trigger or assertion cannot read a temporary table");
+        db_scope_enter(db, &scope, s->table_name);
         db->defining = 1;
         status = db_trigger_validate(db, s->view_text, *t);
         db->defining = 0;
+        db_scope_leave(db, &scope);
         if (status != DB_OK) return status;
     }
     memset(&entry, 0, sizeof(entry));
@@ -3057,6 +3070,8 @@ static db_status_t create_function(db_stmt_t *s)
         status = db_edit_schema(db, record, s->table_name, NULL, NULL);
         if (status != DB_OK) { ds_vec_pop(&db->journal, NULL); return status; }
     }
+    /* A schema's elements run in it, in one transaction with it. */
+    implicit = s->schema_element_count ? begin_implicit(db) : 0;
     entry.kind = ST_CREATE;
     if (ds_vec_push(&db->journal, &entry) != DS_OK) { status = db_alloc_error(db); goto done; }
     record = (db_change_t *)ds_vec_back(&db->journal);
@@ -3071,6 +3086,8 @@ static db_status_t create_function(db_stmt_t *s)
         db->defining = 1;
         status = db_assertion_holds(db, record->table);
         db->defining = 0;
+    } else if (db_is_schema(record->table)) {
+        if (s->schema_element_count) status = db_create_schema_elements(s);
     } else if (domain) {
         /* Columns of the domain take its new default; stored values must
          * satisfy constraints it gains. */
@@ -3078,7 +3095,149 @@ static db_status_t create_function(db_stmt_t *s)
         if (status == DB_OK && s->domain_validate) status = db_domain_validate(db, record->table);
     }
 done:
+    if (implicit) return end_implicit(db, implicit, mark, status);
     if (status == DB_OK && !db->transaction) status = db_finish_transaction(db);
+    if (status != DB_OK) db_undo_to(db, mark);
+    return status;
+}
+
+/* CREATE SCHEMA's elements, in order, in the new schema (11.1): names
+ * they create or read without a schema are the new schema's first. The
+ * caller's transaction undoes the schema with them on failure. */
+db_status_t db_create_schema_elements(db_stmt_t *s)
+{
+    db_scope_t scope;
+    size_t i;
+    db_status_t status;
+    status = DB_OK;
+    db_scope_enter(s->db, &scope, s->table_name);
+    for (i = 0; status == DB_OK && i < s->schema_element_count; i++)
+        status = run_sql(s->db, s->schema_elements[i]);
+    db_scope_leave(s->db, &scope);
+    return status;
+}
+
+/* Whether key names an object of a schema that no longer exists. */
+static int schema_missing(db_t *db, const char *key)
+{
+    size_t n;
+    n = db_schema_length(key);
+    return n && key[n + 1] && !db_schema_exists(db, key, n);
+}
+
+/* The statement that drops one object of a schema, by its key. */
+static char *schema_object_drop(db_t *db, const db_table_t *t)
+{
+    const char *verb;
+    char *sql;
+    verb = db_is_trigger(t) ? "DROP TRIGGER " : db_is_assertion(t) ? "DROP ASSERTION " :
+           db_is_function(t) ? "DROP FUNCTION " : db_is_domain(t) ? "DROP DOMAIN " :
+           t->sequence ? "DROP SEQUENCE " : t->view_text ? "DROP VIEW " : "DROP TABLE ";
+    sql = (char *)db_alloc(db, strlen(verb) + 2 * strlen(t->name) + 16);
+    if (!sql) return NULL;
+    strcpy(sql, verb);
+    quoted(sql + strlen(sql), t->name);
+    if (!strcmp(verb, "DROP VIEW ") || !strcmp(verb, "DROP TABLE ")) strcat(sql, " CASCADE");
+    return sql;
+}
+
+/* Which objects go first: triggers and assertions name tables, views read
+ * them, functions and domains serve them. */
+static int drop_rank(const db_table_t *t)
+{
+    if (db_is_trigger(t) || db_is_assertion(t)) return 0;
+    if (t->view_text && !db_is_function(t) && !db_is_domain(t)) return 1;
+    if (!t->view_text && !t->sequence) return 2;
+    return 3;
+}
+
+/* DROP SCHEMA (11.2): RESTRICT refuses a schema that has objects; CASCADE
+ * drops each as DROP ... CASCADE would, so what depends on it elsewhere
+ * goes too, then the schema, all in one transaction. An object another
+ * still needs (a domain a column has, a table a foreign key references)
+ * waits for a later round; one that never goes fails the statement. */
+db_status_t db_drop_schema(db_stmt_t *stmt)
+{
+    db_t *db;
+    db_table_t **found, *t;
+    db_change_t entry, *record;
+    const void *key;
+    void *value;
+    char **names, *sql, message[160];
+    size_t cursor, count, i, length, mark, left;
+    int implicit, progress, rank;
+    db_status_t status;
+    db = stmt->db;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &stmt->table_name);
+    if (!found || !db_is_schema(*found)) return db_fail(db, DB_NOT_FOUND, 0, "unknown schema");
+    length = strlen(stmt->table_name);
+    count = 0;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        t = *(db_table_t **)value;
+        if (strlen(t->name) > length && !strncmp(t->name, stmt->table_name, length) && !db_history_name(t->name))
+            count++;
+    }
+    if (count && stmt->drop_behavior != DROP_CASCADE) {
+        sprintf(message, "schema %.*s is not empty; use DROP SCHEMA ... CASCADE", (int)(length - 1),
+                stmt->table_name);
+        return db_fail(db, DB_CONSTRAINT, 0, message);
+    }
+    names = count ? (char **)db_calloc(db, count, sizeof(char *)) : NULL;
+    if (count && !names) return db_alloc_error(db);
+    i = 0;
+    cursor = 0;
+    status = DB_OK;
+    while (i < count && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        t = *(db_table_t **)value;
+        if (strlen(t->name) > length && !strncmp(t->name, stmt->table_name, length) && !db_history_name(t->name)) {
+            names[i] = db_copy(db, t->name, strlen(t->name));
+            if (!names[i++]) status = db_alloc_error(db);
+        }
+    }
+    mark = ds_vec_size(&db->journal);
+    implicit = status == DB_OK ? begin_implicit(db) : 0;
+    left = count;
+    while (status == DB_OK && left) {
+        progress = 0;
+        for (rank = 0; status == DB_OK && rank < 4; rank++) {
+            for (i = 0; status == DB_OK && i < count; i++) {
+                if (!names[i]) continue;
+                key = names[i];
+                found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+                if (found && drop_rank(*found) != rank) continue;
+                sql = found ? schema_object_drop(db, *found) : NULL;
+                if (found && !sql) { status = db_alloc_error(db); break; }
+                if (sql) {
+                    status = run_sql(db, sql);
+                    db_free(db, sql);
+                    if (status == DB_NOMEM) break;
+                    if (status != DB_OK) { status = DB_OK; continue; }
+                }
+                /* Dropped now, or already with something it depended on. */
+                db_free(db, names[i]);
+                names[i] = NULL;
+                left--;
+                progress = 1;
+            }
+        }
+        if (status == DB_OK && !progress) status = db->error.code != DB_OK ? db->error.code :
+            db_fail(db, DB_CONSTRAINT, 0, "an object of the schema cannot be dropped");
+    }
+    if (status == DB_OK) {
+        db_clear_error(db);
+        memset(&entry, 0, sizeof(entry));
+        entry.kind = ST_DROP;
+        if (ds_vec_push(&db->journal, &entry) != DS_OK) status = db_alloc_error(db);
+        else {
+            record = (db_change_t *)ds_vec_back(&db->journal);
+            status = db_edit_schema(db, record, stmt->table_name, NULL, NULL);
+            if (status != DB_OK) ds_vec_pop(&db->journal, NULL);
+        }
+    }
+    for (i = 0; i < count; i++) db_free(db, names[i]);
+    db_free(db, names);
+    if (implicit) return end_implicit(db, implicit, mark, status);
     if (status != DB_OK) db_undo_to(db, mark);
     return status;
 }
@@ -3146,6 +3305,7 @@ static db_status_t create_from_query(db_stmt_t *s)
     }
     if (status == DB_OK && ds_rh_map_insert(&db->catalog, &table->name, &table) != DS_OK)
         status = db_alloc_error(db);
+    if (status == DB_OK) db_note_name(db, table->name);
 done:
     db_reset(s->insert_source);
     if (status == DB_OK && !db->transaction) status = db_finish_transaction(db);
@@ -3714,6 +3874,10 @@ static db_status_t write_changes(db_stmt_t *stmt)
     if (status != DB_OK) return status;
     if (stmt->kind == ST_MERGE) return execute_merge(stmt);
     if (stmt->upsert) return insert_rows(stmt, stmt->table, NULL, NULL);
+    /* A statement prepared before its schema was dropped creates nothing. */
+    if ((stmt->kind == ST_CREATE && stmt->table_name && schema_missing(db, stmt->table_name)) ||
+        (stmt->kind == ST_RENAME_TABLE && stmt->new_name && schema_missing(db, stmt->new_name)))
+        return db_fail(db, DB_NOT_FOUND, 0, "unknown schema");
     if (stmt->kind == ST_CREATE && stmt->if_not_exists && ds_rh_map_contains(&db->catalog, &stmt->table_name))
         return DB_OK;
     if (stmt->kind == ST_DROP_INDEX && !stmt->table) return DB_OK;
@@ -3727,6 +3891,7 @@ static db_status_t write_changes(db_stmt_t *stmt)
     if (stmt->kind == ST_CREATE && stmt->view_text) return create_function(stmt);
     if (stmt->kind == ST_DROP && stmt->if_exists &&
         !ds_rh_map_contains(&db->catalog, &stmt->table_name)) return DB_OK;
+    if (stmt->drop_schema) return db_drop_schema(stmt);
     if (stmt->if_column && ds_rh_map_contains(&db->catalog, &stmt->table_name) &&
         has_column(db, stmt->table_name, stmt->kind == ST_ADD_COLUMN ?
                    ((db_column_t *)ds_vec_at(&stmt->columns, 0))->name : stmt->old_column) ==
@@ -3778,7 +3943,7 @@ static db_status_t write_changes(db_stmt_t *stmt)
         problem = NULL;
         function = assertion = NULL;
         if (found && (stmt->kind == ST_DROP || stmt->kind == ST_RENAME_TABLE) && !db_is_assertion(*found) &&
-            !db_is_trigger(*found) && !db_is_function(*found) && !db_is_domain(*found)) {
+            !db_is_trigger(*found) && !db_is_function(*found) && !db_is_domain(*found) && !db_is_schema(*found)) {
             /* Assertions name the tables and views they read. */
             status = db_assertion_user(db, (*found)->name, &assertion);
             if (status != DB_OK) {
@@ -3793,7 +3958,9 @@ static db_status_t write_changes(db_stmt_t *stmt)
                 return status;
             }
         }
-        if (found && stmt->kind == ST_DROP && stmt->drop_trigger != db_is_trigger(*found))
+        if (found && db_is_schema(*found))
+            problem = stmt->kind == ST_DROP ? "a schema; use DROP SCHEMA" : "a schema is not a table";
+        else if (found && stmt->kind == ST_DROP && stmt->drop_trigger != db_is_trigger(*found))
             problem = stmt->drop_trigger ? "not a trigger" : "a trigger; use DROP TRIGGER";
         else if (found && db_is_trigger(*found) && stmt->kind != ST_DROP)
             problem = "a trigger is not a table";
@@ -4069,7 +4236,8 @@ static int dependent(db_t *db, db_table_t *t, size_t mark, const char **dropped)
     int mentioned;
     db_status_t status;
     *dropped = NULL;
-    if (!t->view_text || db_is_function(t) || db_is_domain(t) || db_is_assertion(t) || t->sequence) return 0;
+    if (!t->view_text || db_is_function(t) || db_is_domain(t) || db_is_assertion(t) || db_is_schema(t) ||
+        t->sequence) return 0;
     status = db_statement_new(db, &s);
     if (status != DB_OK) return -1;
     mentioned = 0;
@@ -4097,7 +4265,12 @@ static int dependent(db_t *db, db_table_t *t, size_t mark, const char **dropped)
         }
         db_finalize(s);
         if (!mentioned) return 0;
-        status = db_trigger_validate(db, t->view_text, *subject);
+        {
+            db_scope_t scope;
+            db_scope_enter(db, &scope, t->name);
+            status = db_trigger_validate(db, t->view_text, *subject);
+            db_scope_leave(db, &scope);
+        }
         /* Running out of memory says nothing of the dependency. */
         return status == DB_NOMEM || status == DB_LIMIT ? -1 : status != DB_OK;
     }

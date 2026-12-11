@@ -559,10 +559,15 @@ static void quote_name(char *out, const char *name)
 db_status_t db_rules_statement(db_t *db, db_table_t *t, db_stmt_t **out)
 {
     char sql[300], table[130], column[130];
+    db_scope_t scope;
+    db_status_t status;
     quote_name(table, t->name);
     quote_name(column, ((db_column_t *)ds_vec_at(&t->columns, 0))->name);
     sprintf(sql, "UPDATE %s SET %s = DEFAULT", table, column);
-    return db_prepare(db, sql, out);
+    db_scope_enter(db, &scope, t->name);
+    status = db_prepare(db, sql, out);
+    db_scope_leave(db, &scope);
+    return status;
 }
 
 static db_status_t rules_for(db_t *db, rules_cache_t *cache, db_table_t *t, db_stmt_t **out)

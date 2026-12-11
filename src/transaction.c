@@ -27,6 +27,7 @@ void db_undo_to(db_t *db, size_t count)
         if (t && db_is_domain(t)) domains = 1;
         if (entry.kind == ST_CREATE) {
             ds_rh_map_remove(&db->catalog, &t->name, NULL);
+            db_note_name(db, t->name);
             t->detached = 1;
             if (t->plan_refs == 0) db_table_destroy(db, t);
         } else if (db_schema_edit(entry.kind)) {
@@ -173,6 +174,7 @@ db_status_t db_control(db_stmt_t *stmt)
         db->next_access_mode = stmt->access_mode;
         return DB_OK;
     }
+    if (stmt->kind == ST_SET_SCHEMA) return db_set_schema(db, stmt->cursor_name);
     if (stmt->kind == ST_SET_AUTHORIZATION) {
         /* SET SESSION AUTHORIZATION and SET ROLE name what CURRENT_USER
          * and CURRENT_ROLE report; there are no privileges to change. */
@@ -180,6 +182,7 @@ db_status_t db_control(db_stmt_t *stmt)
         target = stmt->cursor_flags ? &db->session_role : &db->session_user;
         db_free(db, *target);
         *target = NULL;
+        db->resolution_serial++;
         if (stmt->cursor_name) {
             *target = db_copy(db, stmt->cursor_name, strlen(stmt->cursor_name));
             if (!*target) return db_alloc_error(db);

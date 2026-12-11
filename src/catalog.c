@@ -13,6 +13,7 @@ static void rename_table(db_t *db, db_table_t *table, char *name)
     ds_rh_map_remove(&db->catalog, &table->name, NULL);
     table->name = name;
     ds_rh_map_insert(&db->catalog, &table->name, &table);
+    db_note_name(db, name);
 }
 
 db_status_t db_edit_schema(db_t *db, db_change_t *change, const char *name,
@@ -29,6 +30,7 @@ db_status_t db_edit_schema(db_t *db, db_change_t *change, const char *name,
         if (db_referenced_by_other(db, table))
             return db_fail(db, DB_CONSTRAINT, 0, "table is referenced by a foreign key of another table");
         ds_rh_map_remove(&db->catalog, &table->name, NULL);
+        db_note_name(db, table->name);
         table->detached = 1;
         table->plan_refs++; /* A pending drop owns a reference until commit or undo. */
         return DB_OK;
@@ -65,6 +67,7 @@ void db_undo_schema(db_t *db, db_change_t *change)
     table = change->table;
     if (change->kind == ST_DROP) {
         ds_rh_map_insert(&db->catalog, &table->name, &table);
+        db_note_name(db, table->name);
         table->detached = 0;
         if (db_is_trigger(table)) db->has_triggers = 1;
     } else if (change->kind == ST_RENAME_TABLE) rename_table(db, table, change->old_name);

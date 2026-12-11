@@ -1,3 +1,41 @@
+# 0.95.0 — schemas
+
+- Schemas: `CREATE SCHEMA [IF NOT EXISTS] {name [AUTHORIZATION user] |
+  AUTHORIZATION user} [DEFAULT CHARACTER SET set] [element ...]` (11.1),
+  whose CREATE elements run in the new schema in one transaction with it;
+  `DROP SCHEMA [IF EXISTS] name [RESTRICT | CASCADE]` (11.2); `SET SCHEMA`
+  (19.6) and `CURRENT_SCHEMA`; `information_schema.schemata`.
+- Catalog keys: an object of schema s is keyed `s.name`, one of public by
+  its bare name, schema s itself is the entry `s.` (`SCHEMA owner`), so
+  the journal, snapshots, the live log and the paged reader keep schemas
+  without a format change (`schema.c`).
+- Qualified names everywhere a schema object is named (`qualified_name`,
+  `relation_name`, `object_name` in sql.c), columns `s.t.c` and
+  `dsadb.s.t.c`, `s.t.*`, calls `s.f(...)`, domains `s.d`, `NEXT VALUE FOR
+  s.q` and `nextval('s.q')`, triggers `ON s.t`; default aliases, implicit
+  constraint names and result column names use bare names.
+- Unqualified names resolve in the default schema, then public: the
+  session's (SET SCHEMA), or a stored definition's own schema, through
+  `db_scope_enter` at every place a definition is read again (views,
+  function bodies and signatures, triggers, assertions, domains, CHECK
+  and generation expressions, rule statements). WITH queries and
+  transition tables still come first.
+- Statements whose names were resolved through the default schema, or
+  that name a schema, are prepared again after SET SCHEMA or a catalog
+  change in a schema (`resolution_serial`); so are statements reading
+  CURRENT_SCHEMA, CURRENT_USER and kin after SET SCHEMA, SET SESSION
+  AUTHORIZATION or SET ROLE (they returned the old value before).
+- New names cannot contain `.`, which now separates a schema from its
+  object in catalog keys (tests/catalog.py renamed its `"T.1"` table). A
+  table named with a `.` by an earlier version still works, but
+  information_schema reads the part before the `.` as its schema.
+- Cursor tables live in MODULE, so cursors work under any default schema.
+- SQLSTATEs 3F000 (unknown schema), 3D000 (unknown catalog), 42P06
+  (schema exists), 2BP01 (schema not empty).
+- `tests/schemas.py`: 200 random rounds against SQLite with one attached
+  database per schema, reopened from the live log, snapshots and the
+  paged reader; and the rules.
+
 # 0.94.0 — session statements
 
 - `SET TRANSACTION` with no transaction open sets the next transaction's

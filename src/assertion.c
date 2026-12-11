@@ -53,6 +53,7 @@ db_status_t db_assertion_holds(db_t *db, const db_table_t *assertion)
     char *sql, message[120];
     size_t length;
     int deferrable, deferred, holds;
+    db_scope_t scope;
     db_status_t status;
     status = db_assertion_parse(assertion->view_text, &deferrable, &deferred, &condition, &length);
     if (status != DB_OK) return db_fail(db, DB_CORRUPT, 0, "invalid stored assertion");
@@ -61,7 +62,9 @@ db_status_t db_assertion_holds(db_t *db, const db_table_t *assertion)
     memcpy(sql, "SELECT (", 8);
     memcpy(sql + 8, condition, length);
     strcpy(sql + 8 + length, ")");
+    db_scope_enter(db, &scope, assertion->name);
     status = db_prepare(db, sql, &s);
+    db_scope_leave(db, &scope);
     db_free(db, sql);
     if (status != DB_OK) return status;
     holds = 1;
@@ -95,7 +98,7 @@ static int reads(db_t *db, db_stmt_t *s, const char *text, const char *table, in
     cursor = 0;
     while (depth < 16 && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
         t = *(db_table_t **)value;
-        if (t->view_text && !db_is_assertion(t) && !db_is_trigger(t) && !db_is_domain(t) &&
+        if (t->view_text && !db_is_assertion(t) && !db_is_trigger(t) && !db_is_domain(t) && !db_is_schema(t) &&
             db_text_mentions(s, text, t->name) && reads(db, s, t->view_text, table, depth + 1)) return 1;
     }
     return 0;

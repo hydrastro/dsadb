@@ -200,7 +200,7 @@ void db_primary_name(const db_table_t *t, char *out)
     if (t->primary_name) strcpy(out, t->primary_name);
     else {
         strcpy(out, "pk_");
-        strcat(out, t->name);
+        strcat(out, db_bare_name(t->name));
     }
 }
 

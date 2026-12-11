@@ -1,4 +1,4 @@
-# DSA DB 0.94.0
+# DSA DB 0.95.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -43,6 +43,42 @@ every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Schemas
+
+```sql
+CREATE SCHEMA shop AUTHORIZATION ann
+  CREATE TABLE item (id INTEGER PRIMARY KEY, price INTEGER CHECK (price > 0))
+  CREATE TABLE sale (item_id INTEGER REFERENCES item, n INTEGER)
+  CREATE VIEW revenue AS SELECT SUM(price * n) AS total FROM item JOIN sale ON item.id = item_id;
+INSERT INTO shop.item VALUES (1, 5);
+SELECT shop.item.price, dsadb.shop.item.id FROM shop.item;
+SET SCHEMA shop;                 -- unqualified names now look in shop first
+SELECT total FROM revenue;
+SELECT * FROM public.t;          -- and public names stay reachable
+DROP SCHEMA shop CASCADE;        -- RESTRICT (the default) refuses a non-empty schema
+```
+
+Tables, views, sequences, functions, domains, triggers and assertions
+live in schemas (SQL:2023 4.20, 11.1, 11.2, 19.6): `CREATE SCHEMA [IF NOT
+EXISTS] name [AUTHORIZATION user] [DEFAULT CHARACTER SET UTF8]` with
+schema elements that run in the new schema in one transaction with it,
+`DROP SCHEMA name [RESTRICT | CASCADE]`, `SET SCHEMA 'name' | name` and
+`CURRENT_SCHEMA`. Names may be written `[dsadb.][schema.]name` anywhere
+a table, view, sequence, function, domain, trigger or assertion is named,
+and columns as `[dsadb.][schema.]table.column`; `public` is the default
+schema and `MODULE` names declared local temporary tables. An
+unqualified name means the default schema's object if it has one, else
+public's. A stored definition (a view's query, a function's body, a
+trigger, an assertion, a domain) reads its unqualified names in its own
+schema first, from its creation on, whatever the session's default
+schema is when it is used. `DROP SCHEMA ... CASCADE` drops every object
+of the schema as `DROP ... CASCADE` would, including what depends on them
+in other schemas, all or nothing. `information_schema.schemata` lists
+the schemas, and every `information_schema` view reports each object's
+schema. A schema-qualified name has at most 63 bytes in all, and new
+names cannot contain `.`. Prepared statements are prepared again when
+SET SCHEMA or a new schema object may change what their names find.
 
 ### Session statements
 

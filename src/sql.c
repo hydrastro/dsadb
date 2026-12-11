@@ -71,6 +71,8 @@ typedef struct parser {
     db_match_t *pattern;           /* Parsing MEASURES or DEFINE of this MATCH_RECOGNIZE. */
     int match_input;               /* The FROM item is the input of a MATCH_RECOGNIZE. */
     int no_domain;                 /* A domain's own type: built-in types only. */
+    int module_name;               /* DECLARE LOCAL TEMPORARY: names are MODULE's. */
+    int qualified_call;            /* The function's name came with its schema. */
 } parser_t;
 
 /* A function's signature as parsed from CREATE FUNCTION or its stored text. */
@@ -634,17 +636,29 @@ static char *identifier(parser_t *p)
     return text;
 }
 
-static char *relation_name(parser_t *p, db_info_kind_t *info)
+/* "schema.name", the catalog key of name in schema (5.4): at most 63
+ * bytes, like every name a snapshot keeps. */
+static char *schema_key(parser_t *p, const char *schema, size_t length, const char *name)
 {
-    char *schema, *name;
-    schema = identifier(p);
-    if (p->status != DB_OK || p->token != TK_DOT) return schema;
-    advance(p);
-    name = identifier(p);
-    /* MODULE names a declared local temporary table (the SQL-client module). */
-    if (p->status != DB_OK || !strcmp(schema, "public") || !strcmp(schema, "module")) return name;
-    if (strcmp(schema, "information_schema")) parse_fail(p, DB_NOT_FOUND, "unknown schema");
-    else if (!info) parse_fail(p, DB_TYPE, "information_schema is read-only");
+    char *key;
+    size_t n;
+    if (p->status != DB_OK) return NULL;
+    n = strlen(name);
+    if (length + 1 + n > 63) {
+        parse_fail(p, DB_LIMIT, "a schema-qualified name has at most 63 bytes"); return NULL;
+    }
+    key = (char *)db_arena_alloc(p->stmt, length + n + 2);
+    if (!key) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    memcpy(key, schema, length);
+    key[length] = '.';
+    memcpy(key + length + 1, name, n + 1);
+    return key;
+}
+
+/* An information_schema view by name. */
+static void info_view(parser_t *p, const char *name, db_info_kind_t *info)
+{
+    if (!info) parse_fail(p, DB_TYPE, "information_schema is read-only");
     else if (!strcmp(name, "tables")) *info = INFO_TABLES;
     else if (!strcmp(name, "columns")) *info = INFO_COLUMNS;
     else if (!strcmp(name, "table_constraints")) *info = INFO_CONSTRAINTS;
@@ -661,11 +675,176 @@ static char *relation_name(parser_t *p, db_info_kind_t *info)
     else if (!strcmp(name, "domain_constraints")) *info = INFO_DOMAIN_CONSTRAINTS;
     else if (!strcmp(name, "assertions")) *info = INFO_ASSERTIONS;
     else if (!strcmp(name, "periods")) *info = INFO_PERIODS;
+    else if (!strcmp(name, "schemata")) *info = INFO_SCHEMATA;
     else parse_fail(p, DB_NOT_FOUND, "unknown information_schema view");
+}
+
+/* [catalog.][schema.]name (5.4, 6.6): the catalog key of a qualified name,
+ * or, with *qualified 0, the bare name for the caller to resolve, since a
+ * WITH query or a transition table may have it. The catalog is dsadb;
+ * public and MODULE (a declared local temporary table's) name bare keys. */
+static char *qualified_name(parser_t *p, db_info_kind_t *info, int *qualified)
+{
+    char *first, *second, *third;
+    *qualified = 0;
+    first = identifier(p);
+    if (p->status != DB_OK || p->token != TK_DOT) return first;
+    advance(p);
+    second = identifier(p);
+    if (p->status != DB_OK) return NULL;
+    *qualified = 1;
+    if (p->token == TK_DOT) {
+        advance(p);
+        third = identifier(p);
+        if (p->status != DB_OK) return NULL;
+        if (strcmp(first, "dsadb")) { parse_fail(p, DB_NOT_FOUND, "unknown catalog"); return NULL; }
+        first = second;
+        second = third;
+    }
+    if (!strcmp(first, "public") || !strcmp(first, "module")) return second;
+    if (!strcmp(first, "information_schema")) {
+        info_view(p, second, info);
+        return second;
+    }
+    if (!db_schema_exists(p->stmt->db, first, strlen(first))) {
+        parse_fail(p, DB_NOT_FOUND, "unknown schema"); return NULL;
+    }
+    /* Dropping the schema prepares the statement again. */
+    p->stmt->db->resolved_names++;
+    return schema_key(p, first, strlen(first), second);
+}
+
+/* An unqualified name: the default schema's object if it has one, else
+ * public's (4.20: the default schema, then public as a path). */
+static char *resolve_name(parser_t *p, char *name)
+{
+    const char *schema;
+    char key[64];
+    const char *k;
+    char *copy;
+    if (!name || p->status != DB_OK) return name;
+    p->stmt->db->resolved_names++;
+    schema = db_name_schema(p->stmt->db);
+    if (!schema || strlen(schema) + 1 + strlen(name) > 63) return name;
+    strcpy(key, schema);
+    strcat(key, ".");
+    strcat(key, name);
+    k = key;
+    if (!ds_rh_map_contains(&p->stmt->db->catalog, &k)) return name;
+    copy = db_arena_copy(p->stmt, key, strlen(key));
+    if (!copy) p->status = db_alloc_error(p->stmt->db);
+    return copy;
+}
+
+/* The key of an object a statement reads or changes. */
+static char *relation_name(parser_t *p, db_info_kind_t *info)
+{
+    char *name;
+    int qualified;
+    name = qualified_name(p, info, &qualified);
+    return qualified ? name : resolve_name(p, name);
+}
+
+/* The key a CREATE gives its object: an unqualified name goes to the
+ * default schema. A definition kept as text (a view's query, a function's
+ * body, a trigger, an assertion, a domain; defines 1) is read again in the
+ * object's schema whenever it is used, so names inside it look there first
+ * from the start. A table's LIKE, REFERENCES and AS query keep the
+ * statement's scope: they are resolved once. */
+static char *object_name(parser_t *p, int defines)
+{
+    const char *schema;
+    char *name, *copy;
+    size_t n;
+    int qualified;
+    name = qualified_name(p, NULL, &qualified);
+    if (p->status != DB_OK || !name) return NULL;
+    if (strchr(qualified ? db_bare_name(name) : name, '.')) {
+        parse_fail(p, DB_SYNTAX, "a schema object's name cannot contain '.'"); return NULL;
+    }
+    schema = p->module_name ? NULL : db_name_schema(p->stmt->db);
+    /* The key depends on the default schema: SET SCHEMA prepares it again. */
+    if (!qualified) p->stmt->db->resolved_names++;
+    if (!qualified && schema) {
+        if (!db_schema_exists(p->stmt->db, schema, strlen(schema))) {
+            parse_fail(p, DB_NOT_FOUND, "unknown schema"); return NULL;
+        }
+        name = schema_key(p, schema, strlen(schema), name);
+        if (!name) return NULL;
+    }
+    if (!defines) return name;
+    n = db_schema_length(name);
+    copy = NULL;
+    if (n) {
+        copy = db_arena_copy(p->stmt, name, n);
+        if (!copy) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    }
+    p->stmt->db->scope_schema = copy;
+    p->stmt->db->scope_set = 1;
     return name;
 }
 
 static db_expr_t *expression(parser_t *p, int minimum);
+static int function_call(parser_t *p, db_expr_t *expr);
+
+/* The schema part of [catalog.]schema: public (*bare 1) or an existing
+ * schema. */
+static int known_schema(parser_t *p, const char *catalog, const char *schema, int *bare)
+{
+    if (catalog && strcmp(catalog, "dsadb")) { parse_fail(p, DB_NOT_FOUND, "unknown catalog"); return 0; }
+    *bare = !strcmp(schema, "public");
+    if (*bare || db_schema_exists(p->stmt->db, schema, strlen(schema))) return 1;
+    parse_fail(p, DB_NOT_FOUND, "unknown schema");
+    return 0;
+}
+
+/* After qualifier.name and another '.' or '(' (6.6, 6.38): schema.table.
+ * column, catalog.schema.table.column, schema.table.*, or a function
+ * called with its schema, [catalog.]schema.function(...). A column keeps
+ * the table's name as its qualifier, as a FROM item's alias is its bare
+ * name. 0 if no function has the qualified name. */
+static int schema_reference(parser_t *p, db_expr_t *expr)
+{
+    char *parts[4];
+    size_t n;
+    int bare;
+    parts[0] = expr->qualifier;
+    parts[1] = expr->name;
+    n = 2;
+    while (p->status == DB_OK && p->token == TK_DOT) {
+        advance(p);
+        if (p->token == TK_STAR && n <= 3) {
+            /* [catalog.]schema.table.* */
+            advance(p);
+            if (!known_schema(p, n == 3 ? parts[0] : NULL, parts[n - 2], &bare)) return 1;
+            expr->op = OP_STAR;
+            expr->qualifier = parts[n - 1];
+            expr->name = NULL;
+            return 1;
+        }
+        if (n == 4) { parse_fail(p, DB_SYNTAX, "a name has at most four parts"); return 1; }
+        parts[n++] = identifier(p);
+    }
+    if (p->status != DB_OK) return 1;
+    if (p->token == TK_LPAREN) {
+        char *key;
+        if (n > 3) { parse_fail(p, DB_SYNTAX, "a function name has at most three parts"); return 1; }
+        if (!known_schema(p, n == 3 ? parts[0] : NULL, parts[n - 2], &bare)) return 1;
+        key = bare ? parts[n - 1] : schema_key(p, parts[n - 2], strlen(parts[n - 2]), parts[n - 1]);
+        if (!key) return 1;
+        expr->name = key;
+        expr->qualifier = NULL;
+        p->qualified_call = 1;
+        n = (size_t)function_call(p, expr);
+        p->qualified_call = 0;
+        return (int)n;
+    }
+    if (n == 2) return 1;
+    if (!known_schema(p, n == 4 ? parts[0] : NULL, parts[n - 3], &bare)) return 1;
+    expr->qualifier = parts[n - 2];
+    expr->name = parts[n - 1];
+    return 1;
+}
 
 static db_expr_t *node(parser_t *p, db_op_t op, size_t offset)
 {
@@ -860,7 +1039,6 @@ static int constraint_enforcement(parser_t *p);
 static void lob_length(parser_t *p);
 static int binary_literal(parser_t *p, db_value_t *out);
 static db_expr_t *match_predicate(parser_t *p, db_expr_t *row, size_t width, size_t offset);
-static int function_call(parser_t *p, db_expr_t *expr);
 static int pattern_call(parser_t *p, db_expr_t *expr);
 static void from_clause(parser_t *p);
 static db_derived_t *view_source(parser_t *p, db_table_t *view, char *name);
@@ -2187,7 +2365,7 @@ static int sequence_call(parser_t *p, db_expr_t *expr)
         size -= 2;
     } else for (i = 0; i < size; i++) name[i] = (char)lower_ascii((unsigned char)name[i]);
     name[size] = '\0';
-    expr->name = name;
+    expr->name = strchr(name, '.') ? name : resolve_name(p, name);
     tail = NULL;
     if (expr->op == OP_SETVAL) {
         expect(p, TK_COMMA);
@@ -2308,9 +2486,13 @@ static db_expr_t *prefix(parser_t *p)
          * AUTHORIZATION) and role (SET ROLE), one catalog and schema. */
         const char *user;
         user = p->stmt->db->session_user ? p->stmt->db->session_user : "dsadb";
+        /* The value is the session's when the statement is prepared: SET
+         * SCHEMA, SESSION AUTHORIZATION or ROLE prepares it again. */
+        p->stmt->db->resolved_names++;
         expr->value.type = DB_TEXT;
         expr->value.u.basic.text.data = keyword(p, "current_catalog") ? "dsadb" :
-                                        keyword(p, "current_schema") ? "public" :
+                                        keyword(p, "current_schema") ?
+                                        (p->stmt->db->session_schema ? p->stmt->db->session_schema : "public") :
                                         keyword(p, "system_user") ? "dsadb" :
                                         keyword(p, "current_role") && p->stmt->db->session_role ?
                                         p->stmt->db->session_role : user;
@@ -2397,7 +2579,16 @@ static db_expr_t *prefix(parser_t *p)
                 expr->op = OP_STAR;
                 expr->name = NULL;
                 advance(p);
-            } else expr->name = identifier(p);
+            } else {
+                expr->name = identifier(p);
+                if (p->status == DB_OK && (p->token == TK_DOT || p->token == TK_LPAREN)) {
+                    if (!schema_reference(p, expr)) {
+                        if (p->status == DB_OK) parse_fail(p, DB_SYNTAX, "unknown SQL function");
+                        return NULL;
+                    }
+                    return p->status == DB_OK ? expr : NULL;
+                }
+            }
         } else if (p->token == TK_LPAREN && quoted) {
             /* A quoted name can only call an SQL-invoked function. */
             if (function_call(p, expr)) return p->status == DB_OK ? expr : NULL;
@@ -2917,6 +3108,7 @@ static void function_signature(parser_t *p, function_def_t *def)
 static db_derived_t *function_body(parser_t *p, function_def_t *def, const char *sql, size_t end)
 {
     parser_t q;
+    db_scope_t scope;
     db_derived_t *d, **tail;
     char *text;
     size_t body, type;
@@ -2944,9 +3136,11 @@ static db_derived_t *function_body(parser_t *p, function_def_t *def, const char 
     q.in_function = p->in_function;
     q.pending_function = def;
     q.in_function = 1;
+    db_scope_enter(p->stmt->db, &scope, def->name);
     advance(&q);
     nested_query(&q, &d->query, 0);
     if (q.status == DB_OK && q.token != TK_END) q.status = db_fail(p->stmt->db, DB_SYNTAX, 0, "invalid function body");
+    db_scope_leave(p->stmt->db, &scope);
     p->queries = q.queries;
     if (q.status != DB_OK) {
         /* Report the error where it is in the body's own text. */
@@ -3038,6 +3232,7 @@ db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *ou
 db_status_t db_domain_function(db_t *db, const char *domain, const char **function)
 {
     parser_t q;
+    db_scope_t scope;
     function_def_t *def;
     db_stmt_t *stmt;
     db_table_t *t;
@@ -3059,8 +3254,10 @@ db_status_t db_domain_function(db_t *db, const char *domain, const char **functi
         q.stmt = stmt;
         q.sql = t->view_text + 9;
         q.size = strlen(q.sql);
+        db_scope_enter(db, &scope, t->name);
         advance(&q);
         function_signature(&q, def);
+        db_scope_leave(db, &scope);
         used = q.status == DB_OK && def->returns.domain && !strcmp(def->returns.domain, domain);
         for (i = 0; q.status == DB_OK && i < def->count; i++)
             if (def->types[i].domain && !strcmp(def->types[i].domain, domain)) used = 1;
@@ -3083,8 +3280,12 @@ static int function_call(parser_t *p, db_expr_t *expr)
     db_call_t *call;
     db_expr_t *tail;
     parser_t q;
+    db_scope_t scope;
     size_t end;
     if (p->probing) return 0;
+    if (!p->qualified_call && !strchr(expr->name, '.')) expr->name = resolve_name(p, expr->name);
+    p->qualified_call = 0;
+    if (p->status != DB_OK) return 1;
     key = expr->name;
     found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
     if (!found || !db_is_function(*found)) return 0;
@@ -3109,8 +3310,10 @@ static int function_call(parser_t *p, db_expr_t *expr)
     q.stmt = p->stmt;
     q.sql = (*found)->view_text + 9;
     q.size = strlen(q.sql);
+    db_scope_enter(p->stmt->db, &scope, def->name);
     advance(&q);
     function_signature(&q, def);
+    db_scope_leave(p->stmt->db, &scope);
     if (q.status != DB_OK) {
         /* A parameter's domain needs memory to read; anything else is damage. */
         p->status = q.status == DB_NOMEM ? q.status : db_fail(p->stmt->db, DB_CORRUPT, 0, "invalid stored function");
@@ -3302,7 +3505,12 @@ static void trigger_definition(parser_t *p, db_trigger_def_t *def)
         def->events |= event;
     } while (p->status == DB_OK && take_keyword(p, "or"));
     expect_keyword(p, "on");
-    copy_identifier(p, def->table);
+    {
+        /* ON [schema.]table: the table's key (at most 63 bytes). */
+        char *name;
+        name = relation_name(p, NULL);
+        if (p->status == DB_OK && name) strcpy(def->table, name);
+    }
     if (take_keyword(p, "referencing")) {
         int any;
         any = 0;
@@ -3542,7 +3750,7 @@ static void create_trigger(parser_t *p)
     p->stmt->kind = ST_CREATE;
     p->stmt->no_data = 1;
     p->stmt->db->defining = 1;
-    p->stmt->table_name = relation_name(p, NULL);
+    p->stmt->table_name = object_name(p, 1);
     if (p->status != DB_OK) return;
     def = (db_trigger_def_t *)db_alloc(p->stmt->db, sizeof(*def));
     if (!def) { p->status = db_alloc_error(p->stmt->db); return; }
@@ -3609,9 +3817,9 @@ static void create_function(parser_t *p)
     char *text;
     p->stmt->kind = ST_CREATE;
     p->stmt->no_data = 1;
-    p->stmt->table_name = relation_name(p, NULL);
+    p->stmt->table_name = object_name(p, 1);
     if (p->status != DB_OK) return;
-    if (builtin_function(p, p->stmt->table_name)) {
+    if (builtin_function(p, db_bare_name(p->stmt->table_name))) {
         if (p->status == DB_OK) parse_fail(p, DB_CONSTRAINT, "a built-in function has this name");
         return;
     }
@@ -3936,7 +4144,7 @@ static void create_view(parser_t *p, int recursive)
         expect_keyword(p, "exists");
         p->stmt->if_not_exists = 1;
     }
-    p->stmt->table_name = relation_name(p, NULL);
+    p->stmt->table_name = object_name(p, 1);
     if (p->stmt->or_replace) p->replacing = p->stmt->table_name;
     memset(&column, 0, sizeof(column));
     if (p->token == TK_LPAREN) {
@@ -4032,17 +4240,27 @@ static db_table_t *domain_type(parser_t *p, db_column_t *column)
     db_domain_def_t *def;
     const char *key;
     char *name;
+    int qualified;
     if (p->status != DB_OK || p->token != TK_NAME || p->no_domain) return NULL;
     look = *p;
-    name = identifier(&look);
-    if (look.status != DB_OK) return NULL;
+    name = qualified_name(&look, NULL, &qualified);
+    if (look.status != DB_OK) {
+        /* schema.name is no built-in type: its error stands. */
+        if (look.status == DB_NOMEM || qualified) *p = look;
+        return NULL;
+    }
+    if (!qualified) name = resolve_name(&look, name);
+    if (look.status != DB_OK) { *p = look; return NULL; }
     key = name;
     found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
-    if (!found || !db_is_domain(*found)) return NULL;
+    if (!found || !db_is_domain(*found)) {
+        if (qualified) { *p = look; parse_fail(p, DB_NOT_FOUND, "unknown domain"); }
+        return NULL;
+    }
     *p = look;
     def = (db_domain_def_t *)db_arena_alloc(p->stmt, sizeof(*def));
     if (!def) { p->status = db_alloc_error(p->stmt->db); return NULL; }
-    p->status = db_domain_parse(p->stmt, (*found)->view_text, def);
+    p->status = db_domain_parse(p->stmt, (*found)->name, (*found)->view_text, def);
     if (p->status != DB_OK) return NULL;
     column->type = def->type.type;
     column->char_limit = def->type.char_limit;
@@ -4068,7 +4286,7 @@ static void inherit_default(parser_t *p, db_column_t *column)
     if (!found || !db_is_domain(*found)) { parse_fail(p, DB_NOT_FOUND, "unknown domain"); return; }
     def = (db_domain_def_t *)db_arena_alloc(p->stmt, sizeof(*def));
     if (!def) { p->status = db_alloc_error(p->stmt->db); return; }
-    p->status = db_domain_parse(p->stmt, (*found)->view_text, def);
+    p->status = db_domain_parse(p->stmt, (*found)->name, (*found)->view_text, def);
     if (p->status != DB_OK || !def->type.has_default) return;
     column->has_default = column->domain_default = 1;
     column->clock_default = def->type.clock_default;
@@ -4158,9 +4376,13 @@ static void domain_body(parser_t *p, db_domain_def_t *def, const char *domain)
     }
 }
 
-db_status_t db_domain_parse(db_stmt_t *stmt, const char *text, db_domain_def_t *def)
+/* A stored domain's definition, read in the domain's schema (owner is its
+ * key). */
+db_status_t db_domain_parse(db_stmt_t *stmt, const char *owner, const char *text, db_domain_def_t *def)
 {
     parser_t q;
+    db_scope_t scope;
+    db_scope_enter(stmt->db, &scope, owner);
     memset(&q, 0, sizeof(q));
     q.stmt = stmt;
     q.sql = text + 7;
@@ -4168,6 +4390,7 @@ db_status_t db_domain_parse(db_stmt_t *stmt, const char *text, db_domain_def_t *
     advance(&q);
     domain_body(&q, def, NULL);
     if (q.status == DB_OK && q.token != TK_END) parse_fail(&q, DB_CORRUPT, "invalid stored domain");
+    db_scope_leave(stmt->db, &scope);
     return q.status;
 }
 
@@ -4260,7 +4483,7 @@ static void create_assertion(parser_t *p)
     p->stmt->kind = ST_CREATE;
     p->stmt->no_data = 1;
     p->stmt->db->defining = 1;
-    p->stmt->table_name = relation_name(p, NULL);
+    p->stmt->table_name = object_name(p, 1);
     expect_keyword(p, "check");
     expect(p, TK_LPAREN);
     begin = p->start;
@@ -4304,14 +4527,14 @@ static void create_domain(parser_t *p)
     db_domain_def_t *def;
     p->stmt->kind = ST_CREATE;
     p->stmt->no_data = 1;
-    p->stmt->table_name = relation_name(p, NULL);
+    p->stmt->table_name = object_name(p, 1);
     if (p->status != DB_OK) return;
-    if (builtin_type_name(p->stmt->table_name)) {
+    if (builtin_type_name(db_bare_name(p->stmt->table_name))) {
         parse_fail(p, DB_CONSTRAINT, "a built-in type has this name"); return;
     }
     def = (db_domain_def_t *)db_arena_alloc(p->stmt, sizeof(*def));
     if (!def) { p->status = db_alloc_error(p->stmt->db); return; }
-    domain_body(p, def, p->stmt->table_name);
+    domain_body(p, def, db_bare_name(p->stmt->table_name));
     domain_finish(p, def);
 }
 
@@ -4336,7 +4559,7 @@ static void alter_domain(parser_t *p)
     depend(p, *found);
     def = (db_domain_def_t *)db_arena_alloc(p->stmt, sizeof(*def));
     if (!def) { p->status = db_alloc_error(p->stmt->db); return; }
-    if (p->status == DB_OK) p->status = db_domain_parse(p->stmt, (*found)->view_text, def);
+    if (p->status == DB_OK) p->status = db_domain_parse(p->stmt, (*found)->name, (*found)->view_text, def);
     if (p->status != DB_OK) return;
     if (take_keyword(p, "set")) {
         if (take_keyword(p, "default")) {
@@ -4594,7 +4817,7 @@ static void create_sequence(parser_t *p)
         expect_keyword(p, "exists");
         p->stmt->if_not_exists = 1;
     }
-    p->stmt->table_name = relation_name(p, NULL);
+    p->stmt->table_name = object_name(p, 0);
     p->stmt->sequence_def = new_sequence_def(p);
     if (p->stmt->sequence_def) sequence_options(p, p->stmt->sequence_def, 0, 0);
 }
@@ -5133,7 +5356,7 @@ static void like_clause(parser_t *p)
         check.text = db_arena_copy(p->stmt, source->text, strlen(source->text));
         if (!check.name || !check.text) { p->status = db_alloc_error(p->stmt->db); return; }
         if (ds_vec_size(&p->stmt->check_defs) == DB_MAX_CHECKS) { parse_fail(p, DB_LIMIT, "too many CHECK constraints"); return; }
-        p->status = db_parse_expression(p->stmt, check.text, &check.expr);
+        p->status = db_parse_expression(p->stmt, (*found)->name, check.text, &check.expr);
         if (p->status == DB_OK && ds_vec_push(&p->stmt->check_defs, &check) != DS_OK)
             p->status = db_alloc_error(p->stmt->db);
     }
@@ -5147,7 +5370,7 @@ static void like_clause(parser_t *p)
         gen.offset = p->start;
         gen.text = db_arena_copy(p->stmt, source->text, strlen(source->text));
         if (!gen.text) { p->status = db_alloc_error(p->stmt->db); return; }
-        p->status = db_parse_expression(p->stmt, gen.text, &gen.expr);
+        p->status = db_parse_expression(p->stmt, (*found)->name, gen.text, &gen.expr);
         if (p->status == DB_OK && ds_vec_push(&p->stmt->generated_defs, &gen) != DS_OK)
             p->status = db_alloc_error(p->stmt->db);
     }
@@ -5219,7 +5442,7 @@ static void create_table(parser_t *p)
             p->stmt->if_not_exists = 1;
         }
     }
-    p->stmt->table_name = relation_name(p, NULL);
+    p->stmt->table_name = object_name(p, 0);
     if (keyword(p, "as")) { create_as(p, 0); return; }
     expect(p, TK_LPAREN);
     if (p->status == DB_OK && p->token == TK_NAME) {
@@ -5635,7 +5858,7 @@ static void modify_rows(parser_t *p, db_kind_t kind)
             advance(p);
             p->stmt->cursor_name = identifier(p);
             if (p->status == DB_OK)
-                p->status = db_parse_expression(p->stmt, "ROW_ID() = ?", &p->stmt->where);
+                p->status = db_parse_expression(p->stmt, NULL, "ROW_ID() = ?", &p->stmt->where);
             p->stmt->current_of = ds_vec_size(&p->stmt->parameters);
         } else p->stmt->where = expression(p, 0);
     }
@@ -5713,6 +5936,7 @@ static int view_shape(parser_t *p, const char *name, const char *text, const ds_
     const char *key, *alias;
     char *star_qualifier;
     db_info_kind_t info;
+    db_scope_t scope;
     view_shape_t inner;
     db_expr_t *where, *e;
     size_t i, width;
@@ -5731,6 +5955,7 @@ static int view_shape(parser_t *p, const char *name, const char *text, const ds_
     q.query_depth = p->query_depth;
     q.queries = p->queries;
     q.base_columns = 1;
+    db_scope_enter(p->stmt->db, &scope, name);
     advance(&q);
     from = NULL;
     alias = NULL;
@@ -5771,10 +5996,10 @@ static int view_shape(parser_t *p, const char *name, const char *text, const ds_
         found = q.status == DB_OK && !info && key ? (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key) : NULL;
         from = found ? *found : NULL;
         ok = from && !from->sequence && !db_is_function(from) && !db_is_trigger(from) && !db_is_domain(from) &&
-             !db_is_assertion(from) &&
+             !db_is_assertion(from) && !db_is_schema(from) &&
              !db_transition_table(p->stmt->db, key);
         if (ok) alias = table_alias(&q);
-        if (ok && !alias) alias = key;
+        if (ok && !alias) alias = db_bare_name(key);
         if (ok && star_qualifier && strcmp(star_qualifier, alias)) ok = 0;
         if (ok && !from->view_text) out->base = (char *)key;
     }
@@ -5785,6 +6010,7 @@ static int view_shape(parser_t *p, const char *name, const char *text, const ds_
         expect_keyword(&q, "option");
     }
     if (q.status == DB_OK && q.token != TK_END) ok = 0;
+    db_scope_leave(p->stmt->db, &scope);
     p->queries = q.queries;
     if (q.status != DB_OK) {
         /* A shape this reading does not follow is not updatable. */
@@ -6469,6 +6695,7 @@ static db_derived_t *view_source(parser_t *p, db_table_t *view, char *name)
     parser_t q;
     db_derived_t *d, **tail;
     db_column_t *column;
+    db_scope_t scope;
     char *names[DB_MAX_COLUMNS];
     size_t i, n;
     depend(p, view);
@@ -6487,6 +6714,7 @@ static db_derived_t *view_source(parser_t *p, db_table_t *view, char *name)
     q.queries = p->queries;
     q.replacing = p->replacing;
     q.in_function = p->in_function;
+    db_scope_enter(p->stmt->db, &scope, view->name);
     advance(&q);
     nested_query(&q, &d->query, 0);
     if (q.status == DB_OK && take_keyword(&q, "with")) {
@@ -6496,6 +6724,7 @@ static db_derived_t *view_source(parser_t *p, db_table_t *view, char *name)
     }
     if (q.status == DB_OK && q.token != TK_END)
         q.status = db_fail(p->stmt->db, DB_CORRUPT, 0, "invalid stored view query");
+    db_scope_leave(p->stmt->db, &scope);
     p->queries = q.queries;
     p->status = q.status;
     if (p->status != DB_OK) return NULL;
@@ -6518,16 +6747,14 @@ static db_derived_t *view_source(parser_t *p, db_table_t *view, char *name)
 
 static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **source)
 {
-    parser_t look;
     char *name;
     db_derived_t *d;
     db_table_t **found;
     const char *key;
-    look = *p;
-    advance(&look);
-    name = relation_name(p, info);
+    int qualified;
+    name = qualified_name(p, info, &qualified);
     if (p->status != DB_OK || (info && *info)) return name;
-    for (d = p->scope; d && look.token != TK_DOT; d = d->outer) {
+    for (d = p->scope; d && !qualified; d = d->outer) {
         if (!strcmp(name, d->table->name)) {
             *source = d;
             if (d == p->recursion.cte) {
@@ -6537,7 +6764,9 @@ static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **sou
             return name;
         }
     }
-    if (db_transition_table(p->stmt->db, name)) return name;
+    if (!qualified && db_transition_table(p->stmt->db, name)) return name;
+    if (!qualified) name = resolve_name(p, name);
+    if (p->status != DB_OK) return name;
     key = name;
     found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
     if (found && (*found)->view_text && p->replacing && !strcmp(name, p->replacing)) {
@@ -6545,9 +6774,10 @@ static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **sou
         return name;
     }
     if (found && (db_is_function(*found) || db_is_trigger(*found) || db_is_domain(*found) ||
-                  db_is_assertion(*found))) {
+                  db_is_assertion(*found) || db_is_schema(*found))) {
         parse_fail(p, DB_TYPE, db_is_trigger(*found) ? "a trigger is not a table" :
                    db_is_domain(*found) ? "a domain is not a table" :
+                   db_is_schema(*found) ? "a schema is not a table" :
                    db_is_assertion(*found) ? "an assertion is not a table" : "a function is not a table");
         return name;
     }
@@ -7623,7 +7853,7 @@ static void from_clause(parser_t *p)
                 join.info = INFO_NONE;
                 join.name = join.alias;
             }
-            if (!join.alias) join.alias = join.name;
+            if (!join.alias) join.alias = (char *)db_bare_name(join.name);
             if (join.derived && join.derived == p->recursion.cte && p->query_depth == p->recursion.depth + 1)
                 p->recursion.alias = join.alias;
             if (take_keyword(p, "tablesample")) {
@@ -8060,7 +8290,7 @@ static void projection_list(parser_t *p)
             projection.name = projection.expr->name;
             projection.named = projection.expr->op == OP_COLUMN;
         } else if (projection.expr->op == OP_CALL) {
-            projection.name = (char *)projection.expr->value.u.call->name;
+            projection.name = (char *)db_bare_name(projection.expr->value.u.call->name);
         } else projection.name = db_arena_copy(p->stmt, "expr", 4);
         if (p->status != DB_OK) break;
         if (projection.name == NULL || ds_vec_push(&p->stmt->projections, &projection) != DS_OK) {
@@ -8527,6 +8757,17 @@ static void transaction_statement(parser_t *p)
                 return;
             }
         }
+        if (take_keyword(p, "schema")) {
+            /* SET SCHEMA 'name' | name (19.6): the default schema. */
+            s->kind = ST_SET_SCHEMA;
+            if (p->status == DB_OK && p->token == TK_STRING && !p->binary) {
+                size_t size;
+                s->cursor_name = string_literal(p, &size);
+                if (s->cursor_name && (!size || size > 63 || memchr(s->cursor_name, '\0', size)))
+                    parse_fail(p, DB_RANGE, "a schema name has 1 to 63 bytes");
+            } else s->cursor_name = identifier(p);
+            return;
+        }
         if (keyword(p, "time")) {
             /* SET TIME ZONE LOCAL | interval | 'text' (19.4): the session's
              * displacement, LOCAL being UTC here. */
@@ -8646,6 +8887,7 @@ static int declare_temporary(parser_t *p)
     *p = q;
     p->stmt->temporary = 2;
     p->stmt->on_commit_delete = 1;
+    p->module_name = 1;
     create_table(p);
     return 1;
 }
@@ -8871,7 +9113,7 @@ static void merge_statement(parser_t *p)
     expect_keyword(p, "into");
     m->table_name = relation_name(p, NULL);
     m->alias = table_alias(p);
-    if (!m->alias) m->alias = m->table_name;
+    if (!m->alias) m->alias = (char *)db_bare_name(m->table_name);
     expect_keyword(p, "using");
     if (p->status != DB_OK) return;
     p->status = db_statement_new(m->db, &m->insert_source);
@@ -8948,9 +9190,19 @@ static void conflict_update(parser_t *p)
     p->in_conflict = 0;
 }
 
-db_status_t db_parse_expression(db_stmt_t *stmt, const char *text, db_expr_t **out)
+/* A stored CHECK, generation or domain condition of the object keyed owner,
+ * read in its schema; NULL keeps the names' current scope. */
+db_status_t db_parse_expression(db_stmt_t *stmt, const char *owner, const char *text, db_expr_t **out)
 {
     parser_t p;
+    db_scope_t scope;
+    if (owner) {
+        db_status_t status;
+        db_scope_enter(stmt->db, &scope, owner);
+        status = db_parse_expression(stmt, NULL, text, out);
+        db_scope_leave(stmt->db, &scope);
+        return status;
+    }
     memset(&p, 0, sizeof(p));
     p.stmt = stmt; p.sql = text; p.size = strlen(text);
     advance(&p);
@@ -9006,33 +9258,189 @@ int db_text_mentions(db_stmt_t *stmt, const char *text, const char *name)
 {
     parser_t p;
     char *word;
+    const char *bare;
     size_t size;
     memset(&p, 0, sizeof(p));
     p.stmt = stmt; p.sql = text; p.size = strlen(text);
+    /* A schema object's key "s.t" is written t or s.t. */
+    bare = db_bare_name(name);
     advance(&p);
     while (p.status == DB_OK && p.token != TK_END) {
         if (p.token == TK_NAME) {
             word = token_text(&p, &size);
             if (word == NULL) return 1;
             if (size == strlen(name) && !memcmp(word, name, size)) return 1;
+            if (size == strlen(bare) && !memcmp(word, bare, size)) return 1;
         }
         advance(&p);
     }
     return p.status != DB_OK;
 }
 
+static void parse_statement(parser_t *p);
+
+/* A schema's own name: no '.', and none of the names the database keeps. */
+static char *schema_name(parser_t *p)
+{
+    char *name;
+    name = identifier(p);
+    if (p->status != DB_OK) return NULL;
+    if (strchr(name, '.')) { parse_fail(p, DB_SYNTAX, "a schema's name cannot contain '.'"); return NULL; }
+    if (strlen(name) > 62) { parse_fail(p, DB_LIMIT, "a schema's name has at most 62 bytes"); return NULL; }
+    return name;
+}
+
+/* CREATE SCHEMA [IF NOT EXISTS] {name [AUTHORIZATION user] | AUTHORIZATION
+ * user} [DEFAULT CHARACTER SET set] [schema element ...] (11.1). The schema
+ * is the catalog entry "name."; its elements (CREATE statements, without
+ * separators) are kept as text and run in it when the schema is created,
+ * in the same transaction. */
+static void create_schema(parser_t *p)
+{
+    db_column_t column;
+    char *name, *owner, *text, **elements;
+    const char *user;
+    size_t count, begin, end, depth, cases, blocks;
+    p->stmt->kind = ST_CREATE;
+    p->stmt->no_data = 1;
+    if (take_keyword(p, "if")) {
+        expect_keyword(p, "not");
+        expect_keyword(p, "exists");
+        p->stmt->if_not_exists = 1;
+    }
+    owner = NULL;
+    if (take_keyword(p, "authorization")) owner = name = schema_name(p);
+    else {
+        name = schema_name(p);
+        if (take_keyword(p, "authorization")) owner = identifier(p);
+    }
+    if (p->status != DB_OK) return;
+    if (!strcmp(name, "public") || !strcmp(name, "information_schema") || !strcmp(name, "module")) {
+        parse_fail(p, DB_CONSTRAINT, "schema already exists"); return;
+    }
+    if (keyword(p, "default")) {
+        advance(p);
+        character_set(p);
+    }
+    if (p->status != DB_OK) return;
+    p->stmt->table_name = schema_key(p, name, strlen(name), "");
+    if (!p->stmt->table_name) return;
+    p->stmt->table_name[strlen(name) + 1] = '\0';
+    /* Elements: each runs from its CREATE to the next one outside
+     * parentheses, CASE ... END and BEGIN ATOMIC ... END. */
+    elements = NULL;
+    count = 0;
+    while (p->status == DB_OK && p->token != TK_END && p->token != TK_SEMI) {
+        if (!keyword(p, "create")) {
+            parse_fail(p, DB_SYNTAX, keyword(p, "grant") ? "GRANT is not supported" :
+                       "expected a schema element (CREATE ...)");
+            return;
+        }
+        begin = p->start;
+        advance(p);
+        if (keyword(p, "schema")) { parse_fail(p, DB_SYNTAX, "a schema cannot contain a schema"); return; }
+        depth = cases = blocks = 0;
+        while (p->status == DB_OK && p->token != TK_END) {
+            if (p->token == TK_LPAREN) depth++;
+            else if (p->token == TK_RPAREN && depth) depth--;
+            else if (p->token == TK_NAME && !p->quoted) {
+                if (keyword(p, "case")) cases++;
+                else if (keyword(p, "atomic")) blocks++;
+                else if (keyword(p, "end")) {
+                    if (cases) cases--;
+                    else if (blocks) blocks--;
+                } else if (!depth && !cases && !blocks && (keyword(p, "create") || keyword(p, "grant"))) break;
+            } else if (p->token == TK_SEMI && !depth && !cases && !blocks) break;
+            advance(p);
+        }
+        end = p->token == TK_END ? p->size : p->start;
+        if (p->status != DB_OK) return;
+        if (count % 8 == 0) {
+            char **grown;
+            grown = (char **)db_arena_alloc(p->stmt, (count + 8) * sizeof(char *));
+            if (!grown) { p->status = db_alloc_error(p->stmt->db); return; }
+            if (count) memcpy(grown, elements, count * sizeof(char *));
+            elements = grown;
+        }
+        elements[count] = span_text(p, begin, end);
+        if (!elements[count]) return;
+        count++;
+    }
+    p->stmt->schema_elements = elements;
+    p->stmt->schema_element_count = count;
+    user = owner ? owner : p->stmt->db->session_user ? p->stmt->db->session_user : "dsadb";
+    text = (char *)db_arena_alloc(p->stmt, strlen(user) + 8);
+    if (!text) { p->status = db_alloc_error(p->stmt->db); return; }
+    strcpy(text, "SCHEMA ");
+    strcat(text, user);
+    memset(&column, 0, sizeof(column));
+    column.name = "schema_owner";
+    column.type = DB_TEXT;
+    add_column(p, &column);
+    p->stmt->view_text = text;
+}
+
+/* DROP SCHEMA [IF EXISTS] name [RESTRICT | CASCADE] (11.2): RESTRICT, the
+ * default here as in most systems, refuses a schema with objects. */
+static void drop_schema(parser_t *p)
+{
+    char *name;
+    p->stmt->kind = ST_DROP;
+    p->stmt->drop_schema = 1;
+    if (take_keyword(p, "if")) {
+        expect_keyword(p, "exists");
+        p->stmt->if_exists = 1;
+    }
+    name = schema_name(p);
+    if (p->status != DB_OK) return;
+    if (!strcmp(name, "public") || !strcmp(name, "information_schema") || !strcmp(name, "module")) {
+        parse_fail(p, DB_CONSTRAINT, "this schema cannot be dropped"); return;
+    }
+    p->stmt->table_name = schema_key(p, name, strlen(name), "");
+    if (!p->stmt->table_name) return;
+    p->stmt->table_name[strlen(name) + 1] = '\0';
+    if (take_keyword(p, "cascade")) p->stmt->drop_behavior = DROP_CASCADE;
+    else if (take_keyword(p, "restrict")) p->stmt->drop_behavior = DROP_RESTRICT;
+}
+
+/* A CREATE leaves names in its object's schema only for its own text; a
+ * statement of the session resolved through the default schema prepares
+ * again when SET SCHEMA or a new schema object may change what it finds. */
 db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
 {
     parser_t p;
+    db_t *db;
+    const char *scope;
+    unsigned long resolved;
+    int scoped;
+    db = stmt->db;
+    scope = db->scope_schema;
+    scoped = db->scope_set;
+    resolved = db->resolved_names;
     memset(&p, 0, sizeof(p));
     p.stmt = stmt; p.sql = sql; p.size = size;
+    parse_statement(&p);
+    if (!scoped && db->resolved_names != resolved) {
+        stmt->resolves = 1;
+        stmt->resolution_serial = db->resolution_serial;
+    }
+    db->scope_schema = scope;
+    db->scope_set = scoped;
+    return p.status;
+}
+
+static void parse_statement(parser_t *pp)
+{
+#define p (*pp)
+    db_stmt_t *stmt;
+    stmt = pp->stmt;
     advance(&p);
     if (take_keyword(&p, "explain")) {
         if (take_keyword(&p, "analyze")) p.status = db_prepare_profile(stmt);
         else stmt->explain_only = 1;
-        if (p.status != DB_OK) return p.status;
+        if (p.status != DB_OK) return;
         if (!starts_query(&p) && !keyword(&p, "values") && p.token != TK_LPAREN)
-            return db_fail(stmt->db, DB_SYNTAX, p.start, "EXPLAIN requires a query");
+            { p.status = db_fail(stmt->db, DB_SYNTAX, p.start, "EXPLAIN requires a query"); return; }
     }
     if (starts_query(&p) || keyword(&p,"values") || p.token == TK_LPAREN)
         read_query(&p);
@@ -9053,9 +9461,16 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
                 expect_keyword(&p, "exists");
                 stmt->if_exists = 1;
             }
-            stmt->constraint_name = relation_name(&p, NULL);
+            {
+                /* Index names belong to the database: a schema is accepted and ignored. */
+                int qualified;
+                stmt->constraint_name = qualified_name(&p, NULL, &qualified);
+                if (stmt->constraint_name) stmt->constraint_name = (char *)db_bare_name(stmt->constraint_name);
+            }
             if (take_keyword(&p, "cascade")) parse_fail(&p, DB_SYNTAX, "DROP INDEX ... CASCADE is not supported");
             else take_keyword(&p, "restrict");
+        } else if (take_keyword(&p, "schema")) {
+            drop_schema(&p);
         } else {
             stmt->drop_function = take_keyword(&p, "function");
             if (!stmt->drop_function) stmt->drop_trigger = take_keyword(&p, "trigger");
@@ -9101,6 +9516,14 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
             expect_keyword(&p, "to");
         }
         stmt->new_name = identifier(&p);
+        if (p.status == DB_OK && stmt->kind == ST_RENAME_TABLE) {
+            /* A table keeps its schema. */
+            if (strchr(stmt->new_name, '.'))
+                parse_fail(&p, DB_SYNTAX, "a schema object's name cannot contain '.'");
+            else if (db_schema_length(stmt->table_name))
+                stmt->new_name = schema_key(&p, stmt->table_name, db_schema_length(stmt->table_name),
+                                            stmt->new_name);
+        }
         }
         }
     }
@@ -9117,6 +9540,7 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
                 if (p.status == DB_OK) create_view(&p, recursive);
             }
         } else if (take_keyword(&p, "view")) create_view(&p, 0);
+        else if (take_keyword(&p, "schema")) create_schema(&p);
         else if (take_keyword(&p, "recursive")) {
             expect_keyword(&p, "view");
             if (p.status == DB_OK) create_view(&p, 1);
@@ -9157,5 +9581,5 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
     if (p.status == DB_OK && p.token == TK_SEMI) advance(&p);
     if (p.status == DB_OK && p.token != TK_END)
         parse_fail(&p, DB_SYNTAX, "unsupported clause or extra SQL statement");
-    return p.status;
+#undef p
 }

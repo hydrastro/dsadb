@@ -94,6 +94,23 @@ the block it reads, unpinned blocks are released above a quarter of the
 limit and before any allocation would fail. Sorting orders pointers to
 records with a stable merge sort and then permutes the records in place.
 
+## Schemas
+
+A schema object's catalog key is `schema.name`, a public one's its bare
+name, and a schema is itself a catalog entry keyed `schema.` whose
+view_text marks it, like domains and functions. One map keeps every
+lookup, the journal (so DDL in schemas is transactional), snapshots, the
+live log and the paged reader unchanged; the price is that a qualified
+key fits the 63 bytes every stored name has, and that new names cannot
+contain `.`. Name resolution happens while parsing (`relation_name` and
+`object_name`), so the rest of the engine only sees keys. Stored
+definitions are text read again whenever they are used, so they cannot
+remember what their names meant when they were created; instead they
+read their names in their own schema first, and do so from their
+creation on, which keeps the reading stable. The standard would read a
+definition's names in the session's default schema at creation; the two
+agree whenever the definition lives in that schema.
+
 ## Time zones
 
 A zoned datetime is stored as its UTC instant plus a displacement kept in

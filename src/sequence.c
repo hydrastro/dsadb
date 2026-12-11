@@ -233,6 +233,7 @@ db_status_t db_create_sequence(db_t *db, const char *name, const db_sequence_def
         db_table_destroy(db, table);
         return db_alloc_error(db);
     }
+    db_note_name(db, table->name);
     *out = table;
     return DB_OK;
 }

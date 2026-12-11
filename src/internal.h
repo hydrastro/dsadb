@@ -153,7 +153,7 @@ typedef struct db_row_slot {
 typedef enum db_info_kind {
     INFO_NONE, INFO_TABLES, INFO_COLUMNS, INFO_CONSTRAINTS, INFO_KEYS, INFO_CHECKS, INFO_VIEWS,
     INFO_SEQUENCES, INFO_REFERENTIAL, INFO_INDEXES, INFO_ROUTINES, INFO_PARAMETERS, INFO_TRIGGERS,
-    INFO_DOMAINS, INFO_DOMAIN_CONSTRAINTS, INFO_ASSERTIONS, INFO_PERIODS
+    INFO_DOMAINS, INFO_DOMAIN_CONSTRAINTS, INFO_ASSERTIONS, INFO_PERIODS, INFO_SCHEMATA
 } db_info_kind_t;
 
 /* A sequence generator (SQL:2023 T176), standalone or behind an identity
@@ -863,7 +863,7 @@ typedef enum db_kind {
     ST_DROP_CONSTRAINT, ST_CREATE_INDEX, ST_DROP_INDEX, ST_BEGIN, ST_COMMIT, ST_ROLLBACK,
     ST_SAVEPOINT, ST_ROLLBACK_TO, ST_RELEASE, ST_CHECKPOINT, ST_VACUUM, ST_SET_TRANSACTION,
     ST_SET_CONSTRAINTS, ST_PREPARE, ST_DEALLOCATE, ST_SET_ZONE, ST_DECLARE_CURSOR, ST_OPEN_CURSOR,
-    ST_CLOSE_CURSOR, ST_MOVE_CURSOR, ST_SET_AUTHORIZATION
+    ST_CLOSE_CURSOR, ST_MOVE_CURSOR, ST_SET_AUTHORIZATION, ST_SET_SCHEMA
 } db_kind_t;
 
 /* A cursor (14.1-14.5): DECLARE names a query; OPEN runs it into a hidden
@@ -974,6 +974,16 @@ struct db {
     int next_access_mode;           /* SET TRANSACTION outside one: 1 READ ONLY, 2 READ WRITE next. */
     char *session_user;             /* SET SESSION AUTHORIZATION; NULL: "dsadb". */
     char *session_role;             /* SET ROLE; NULL: none. */
+    /* Schemas (SQL:2023 4.20, 11.1): an object of schema s has the catalog
+     * key "s.name", one of public the bare name; schema s itself is the
+     * entry "s." (view_text "SCHEMA owner"). Unqualified names look in the
+     * default schema first, then in public: the session's (SET SCHEMA),
+     * or inside a stored definition, or a CREATE of one, its own. */
+    char *session_schema;           /* SET SCHEMA; NULL: public. */
+    const char *scope_schema;       /* The definition's schema (NULL: public)... */
+    int scope_set;                  /* ...when set; else session_schema. */
+    unsigned long resolution_serial; /* SET SCHEMA or a new object in a schema. */
+    unsigned long resolved_names;   /* Unqualified names resolved so far. */
     ds_vec_t prepared;              /* db_prepared_t: PREPARE's statement names. */
     unsigned long prepared_serial;
     int dynamic_depth;              /* EXECUTE preparing the statement it names. */
@@ -1189,6 +1199,11 @@ struct db_stmt {
     int drop_trigger;              /* DROP TRIGGER */
     int drop_domain;               /* DROP DOMAIN */
     int drop_assertion;            /* DROP ASSERTION */
+    int drop_schema;               /* DROP SCHEMA */
+    char **schema_elements;        /* CREATE SCHEMA: its schema elements' text... */
+    size_t schema_element_count;   /* ...run in the new schema. */
+    int resolves;                  /* An unqualified name was resolved: SET SCHEMA... */
+    unsigned long resolution_serial; /* ...or a new schema object prepares it again. */
     int chain;                     /* COMMIT or ROLLBACK AND CHAIN */
     /* A data change delta table's statement returns every column of the
      * rows it changes: DELTA_OLD, DELTA_NEW or DELTA_FINAL, which keeps the
@@ -1582,7 +1597,7 @@ db_status_t db_query_schema(db_stmt_t *s, char *alias, char **names, size_t coun
 void db_add_page_stats(db_page_scan_stats_t *to, const db_page_scan_stats_t *from);
 db_status_t db_statement_new(db_t *db, db_stmt_t **out);
 db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size);
-db_status_t db_parse_expression(db_stmt_t *stmt, const char *text, db_expr_t **out);
+db_status_t db_parse_expression(db_stmt_t *stmt, const char *owner, const char *text, db_expr_t **out);
 int db_text_mentions(db_stmt_t *stmt, const char *text, const char *name);
 db_status_t db_compile(db_stmt_t *stmt);
 db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound);
@@ -1704,6 +1719,24 @@ int db_is_trigger(const db_table_t *t);
  * ASSERTION {NOT DEFERRABLE | DEFERRABLE INITIALLY IMMEDIATE | DEFERRABLE
  * INITIALLY DEFERRED} CHECK (condition), with one BOOLEAN column, holds. */
 int db_is_assertion(const db_table_t *t);
+
+/* schema.c: schemas, qualified catalog keys and name scopes. */
+typedef struct db_scope {
+    const char *schema;
+    int set;
+    char buffer[64];
+} db_scope_t;
+int db_is_schema(const db_table_t *t);
+const char *db_bare_name(const char *key);
+size_t db_schema_length(const char *key);
+const char *db_name_schema(const db_t *db);
+int db_schema_exists(db_t *db, const char *schema, size_t length);
+void db_note_name(db_t *db, const char *key);
+void db_scope_enter(db_t *db, db_scope_t *saved, const char *key);
+void db_scope_leave(db_t *db, const db_scope_t *saved);
+db_status_t db_create_schema_elements(db_stmt_t *stmt);
+db_status_t db_drop_schema(db_stmt_t *stmt);
+db_status_t db_set_schema(db_t *db, const char *name);
 db_status_t db_assertion_parse(const char *text, int *deferrable, int *deferred, const char **condition,
                                size_t *length);
 db_status_t db_check_assertions(db_t *db, size_t mark, int deferred, const db_table_t *only);
@@ -1727,7 +1760,7 @@ typedef struct db_domain_rules {
     db_stmt_t *rules;
 } db_domain_rules_t;
 int db_is_domain(const db_table_t *t);
-db_status_t db_domain_parse(db_stmt_t *stmt, const char *text, db_domain_def_t *def);
+db_status_t db_domain_parse(db_stmt_t *stmt, const char *owner, const char *text, db_domain_def_t *def);
 char *db_domain_text(db_stmt_t *stmt, const db_domain_def_t *def);
 db_status_t db_domain_rules(db_t *db, db_table_t *domain, db_stmt_t **out);
 db_status_t db_domain_check(db_stmt_t *rules, const db_value_t *value);

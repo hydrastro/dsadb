@@ -176,7 +176,22 @@ static db_status_t prepare_sql(db_t *db, trigger_run_t *r, size_t start, size_t 
 
 /* Compile the trigger's condition and statements, with its transition
  * tables in scope, and check what each kind of trigger may do. */
+static db_status_t prepare_steps(db_t *db, trigger_run_t *r);
+
+/* A trigger's statements read names in its schema; one being validated
+ * has its creator's scope already. */
 static db_status_t prepare_run(db_t *db, trigger_run_t *r)
+{
+    db_scope_t scope;
+    db_status_t status;
+    if (r->prepared || !r->entry) return prepare_steps(db, r);
+    db_scope_enter(db, &scope, r->entry->name);
+    status = prepare_steps(db, r);
+    db_scope_leave(db, &scope);
+    return status;
+}
+
+static db_status_t prepare_steps(db_t *db, trigger_run_t *r)
 {
     db_trigger_def_t *def;
     db_trigger_step_t *step;

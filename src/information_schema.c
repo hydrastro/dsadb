@@ -93,6 +93,11 @@ static const info_field_t triggers[] = {
     {"action_reference_old_table", DB_TEXT}, {"action_reference_new_table", DB_TEXT},
     {"action_reference_old_row", DB_TEXT}, {"action_reference_new_row", DB_TEXT}
 };
+static const info_field_t schemata[] = {
+    {"catalog_name", DB_TEXT}, {"schema_name", DB_TEXT}, {"schema_owner", DB_TEXT},
+    {"default_character_set_catalog", DB_TEXT}, {"default_character_set_schema", DB_TEXT},
+    {"default_character_set_name", DB_TEXT}, {"sql_path", DB_TEXT}
+};
 static const info_field_t referential[] = {
     {"constraint_catalog", DB_TEXT}, {"constraint_schema", DB_TEXT}, {"constraint_name", DB_TEXT},
     {"unique_constraint_catalog", DB_TEXT}, {"unique_constraint_schema", DB_TEXT},
@@ -122,6 +127,7 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     case INFO_DOMAINS: fields = domains; n = sizeof(domains)/sizeof(*domains); break;
     case INFO_ASSERTIONS: fields = assertions; n = sizeof(assertions)/sizeof(*assertions); break;
     case INFO_PERIODS: fields = periods; n = sizeof(periods)/sizeof(*periods); break;
+    case INFO_SCHEMATA: fields = schemata; n = sizeof(schemata)/sizeof(*schemata); break;
     case INFO_DOMAIN_CONSTRAINTS:
         fields = domain_constraints; n = sizeof(domain_constraints)/sizeof(*domain_constraints); break;
     default: return db_fail(db, DB_ERROR, 0, "invalid catalog view");
@@ -153,6 +159,17 @@ static db_value_t integer_value(long n)
     v.type = DB_INTEGER;
     v.u.basic.integer = n;
     return v;
+}
+
+/* The schema of a catalog key, as text kept in buffer (64 bytes). */
+static db_value_t schema_value(const char *key, char *buffer)
+{
+    size_t n;
+    n = db_schema_length(key);
+    if (!n || n > 63) return text_value("public");
+    memcpy(buffer, key, n);
+    buffer[n] = '\0';
+    return text_value(buffer);
 }
 
 /* A stored view keeps its CHECK OPTION after the query. */
@@ -301,7 +318,7 @@ static db_status_t default_value(db_t *db, const db_column_t *col, db_value_t *o
 static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *values,
                                    const db_table_t *table, const db_column_t *col, size_t index)
 {
-    char buf[64], *owned;
+    char buf[64], *owned, domain_schema[64];
     db_status_t status;
     size_t g;
     owned = NULL;
@@ -319,8 +336,8 @@ static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *value
     }
     if (col->domain) {
         values[13] = values[0];
-        values[14] = values[1];
-        values[15] = text_value(col->domain);
+        values[14] = schema_value(col->domain, domain_schema);
+        values[15] = text_value(db_bare_name(col->domain));
     }
     values[3] = text_value(col->name);
     values[4] = integer_value((long)index+1);
@@ -356,7 +373,7 @@ static db_status_t describe_domain(db_t *db, db_table_t *view, db_value_t *v, co
     status = db_statement_new(db, &stmt);
     if (status != DB_OK) return status;
     def = (db_domain_def_t *)db_arena_alloc(stmt, sizeof(*def));
-    status = def ? db_domain_parse(stmt, d->view_text, def) : db_alloc_error(db);
+    status = def ? db_domain_parse(stmt, d->name, d->view_text, def) : db_alloc_error(db);
     if (status == DB_OK && view->info == INFO_DOMAINS) {
         col = (db_column_t *)ds_vec_at((ds_vec_t *)&d->columns, 0);
         memset(v + 3, 0, 8 * sizeof(*v));
@@ -408,11 +425,14 @@ static void type_values(const db_column_t *col, db_value_t *v)
 static db_status_t describe_function(db_t *db, db_table_t *view, db_value_t *v, const db_table_t *f)
 {
     db_signature_t *sig;
+    db_scope_t scope;
     db_status_t status;
     size_t i;
     sig = (db_signature_t *)db_alloc(db, sizeof(*sig));
     if (!sig) return db_alloc_error(db);
+    db_scope_enter(db, &scope, f->name);
     status = db_function_signature(db, f->view_text, sig);
+    db_scope_leave(db, &scope);
     if (status != DB_OK) { db_free(db, sig); return status; }
     if (view->info == INFO_ROUTINES) {
         v[3] = v[0]; v[4] = v[1]; v[5] = v[2];
@@ -441,12 +461,15 @@ static db_status_t describe_trigger(db_t *db, db_table_t *view, db_value_t *v, c
 {
     static const char *const events[] = {"INSERT", "DELETE", "UPDATE"};
     db_trigger_def_t *def;
-    char *when, *action;
+    db_scope_t scope;
+    char *when, *action, subject_schema[64];
     size_t i, start;
     db_status_t status;
     def = (db_trigger_def_t *)db_alloc(db, sizeof(*def));
     if (!def) return db_alloc_error(db);
+    db_scope_enter(db, &scope, t->name);
     status = db_trigger_parse(db, t->view_text, def);
+    db_scope_leave(db, &scope);
     when = action = NULL;
     if (status == DB_OK && def->when_end > def->when_start) {
         when = db_copy(db, t->view_text + def->when_start, def->when_end - def->when_start);
@@ -459,8 +482,9 @@ static db_status_t describe_trigger(db_t *db, db_table_t *view, db_value_t *v, c
     for (i = 0; status == DB_OK && i < 3; i++) {
         if (!(def->events & (1 << i))) continue;
         v[3] = text_value(events[i]);
-        v[4] = v[0]; v[5] = v[1];
-        v[6] = text_value(((db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, 0))->name);
+        v[4] = v[0];
+        v[5] = schema_value(((db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, 0))->name, subject_schema);
+        v[6] = text_value(db_bare_name(((db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, 0))->name));
         v[7] = integer_value(1);
         db_value_clear(&v[8]);
         if (when) v[8] = text_value(when);
@@ -487,7 +511,7 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
     db_table_t *table;
     const void *key;
     void *entry;
-    char pk[70];
+    char pk[70], schema[64], parent_schema[64];
     db_status_t status;
     size_t i, cursor;
     for (i = 0; i < ds_vec_size(&view->rows); i++)
@@ -496,13 +520,42 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
     cursor = 0;
     v[0] = text_value("dsadb");
     v[1] = text_value("public");
+    if (view->info == INFO_SCHEMATA) {
+        /* The schemas the database always has, then those CREATE SCHEMA made. */
+        static const char *const fixed[] = {"information_schema", "public"};
+        for (i = 0; i < 2; i++) {
+            v[1] = text_value(fixed[i]);
+            v[2] = text_value("dsadb");
+            v[3] = v[0];
+            v[4] = text_value("information_schema");
+            v[5] = text_value("UTF8");
+            db_value_clear(&v[6]);
+            status = append(db, view, v);
+            if (status != DB_OK) return status;
+        }
+    }
     while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
         table = *(db_table_t **)entry;
         /* A system-versioned table's history belongs to the table, and an
          * open cursor's rows to the cursor. */
         if (db_history_name(table->name)) continue;
         if (table->temporary && !strncmp(table->name, "dsadb cursor ", 13)) continue;
-        v[2] = text_value(table->name);
+        if (db_is_schema(table)) {
+            if (view->info != INFO_SCHEMATA) continue;
+            v[1] = text_value(table->name);
+            v[1].u.basic.text.size = strlen(table->name) - 1;
+            v[2] = text_value(table->view_text + 7);
+            v[3] = v[0];
+            v[4] = text_value("information_schema");
+            v[5] = text_value("UTF8");
+            db_value_clear(&v[6]);
+            status = append(db, view, v);
+            if (status != DB_OK) return status;
+            continue;
+        }
+        if (view->info == INFO_SCHEMATA) continue;
+        v[1] = schema_value(table->name, schema);
+        v[2] = text_value(db_bare_name(table->name));
         if (db_is_function(table)) {
             if (view->info != INFO_ROUTINES && view->info != INFO_PARAMETERS) continue;
             status = describe_function(db, view, v, table);
@@ -625,7 +678,8 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
                     target = pk;
                 }
                 v[2] = text_value(fk->name);
-                v[3] = v[0]; v[4] = v[1];
+                v[3] = v[0];
+                v[4] = schema_value(fk->parent->name, parent_schema);
                 v[5] = text_value(target);
                 v[6] = text_value(fk->match_full ? "FULL" : "NONE");
                 v[7] = text_value(rule_name(fk->on_update));

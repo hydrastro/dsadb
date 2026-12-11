@@ -91,7 +91,7 @@ db_status_t db_domain_load(db_t *db, db_table_t *domain)
     status = db_statement_new(db, &stmt);
     if (status != DB_OK) return status;
     def = (db_domain_def_t *)db_arena_alloc(stmt, sizeof(*def));
-    status = def ? db_domain_parse(stmt, domain->view_text, def) : db_alloc_error(db);
+    status = def ? db_domain_parse(stmt, domain->name, domain->view_text, def) : db_alloc_error(db);
     if (status == DB_OK && def->type.type != value->type) status = db_fail(db, DB_CORRUPT, 0, "invalid stored domain");
     db_value_clear(&copy);
     if (status == DB_OK && def->type.has_default && !def->type.clock_default)

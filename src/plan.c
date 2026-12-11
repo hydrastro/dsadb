@@ -360,7 +360,7 @@ static db_status_t outer_reference(db_stmt_t *s, db_expr_t *expr)
 static db_status_t function_parameter(db_stmt_t *s, db_expr_t *expr)
 {
     size_t i;
-    if (expr->qualifier && strcmp(expr->qualifier, s->function_name)) return DB_NOT_FOUND;
+    if (expr->qualifier && strcmp(expr->qualifier, db_bare_name(s->function_name))) return DB_NOT_FOUND;
     for (i = 0; i < s->function_count; i++)
         if (!strcmp(s->function_names[i], expr->name)) break;
     if (i == s->function_count) return DB_NOT_FOUND;
@@ -451,7 +451,7 @@ static db_status_t view_rewrite(db_stmt_t *s, db_expr_t *e, size_t depth)
         return db_fail(s->db, DB_LIMIT, e->offset, "expression tree depth limit exceeded");
     if (e->op == OP_ROW_ID) return db_fail(s->db, DB_TYPE, e->offset, "a view has no stored ROW_ID");
     if (e->op == OP_COLUMN && e->name) {
-        if (!e->qualifier || !strcmp(e->qualifier, s->target_alias ? s->target_alias : s->view_name))
+        if (!e->qualifier || !strcmp(e->qualifier, s->target_alias ? s->target_alias : db_bare_name(s->view_name)))
             for (i = 0; i < s->view_count; i++)
                 if (!strcmp(s->view_columns[i].name, e->name)) {
                     next = e->next;
@@ -740,6 +740,8 @@ static db_status_t bind_table(db_stmt_t *s, char *name, db_info_kind_t info, db_
             return db_fail(s->db, DB_TYPE, 0, "a domain is not a table");
         if (db_is_assertion(*found))
             return db_fail(s->db, DB_TYPE, 0, "an assertion is not a table");
+        if (db_is_schema(*found))
+            return db_fail(s->db, DB_TYPE, 0, "a schema is not a table");
         if ((*found)->view_text)
             return db_fail(s->db, DB_CONSTRAINT, 0, "views cannot be modified");
         if ((*found)->sequence)
@@ -2508,7 +2510,7 @@ static db_status_t name_check(db_stmt_t *s, size_t index)
             return db_fail(s->db, DB_CONSTRAINT, def->offset, "duplicate constraint name");
         return DB_OK;
     }
-    sprintf(base, "%.24s_", s->table_name);
+    sprintf(base, "%.24s_", db_bare_name(s->table_name));
     if (def->column) sprintf(base + strlen(base), "%.24s_", def->column);
     strcat(base, "check");
     n = strlen(base);
@@ -2556,7 +2558,7 @@ static db_status_t create_checks(db_stmt_t *s)
     s->stack = (db_value_t *)db_calloc(s->db, s->nodes + 1, sizeof(db_value_t));
     if (!s->stack) return db_alloc_error(s->db);
     mark = ds_vec_size(&s->programs);
-    s->table = &shape; s->alias = s->table_name;
+    s->table = &shape; s->alias = (char *)db_bare_name(s->table_name);
     s->left_width = ds_vec_size(&s->columns);
     status = DB_OK;
     for (i = 0; status == DB_OK && i < ds_vec_size(&s->check_defs); i++) {
@@ -2595,6 +2597,7 @@ static void default_constraint_name(char *base, const char *table, char **column
                                     const char *kind)
 {
     size_t j, length, room;
+    table = db_bare_name(table);
     if (!strcmp(kind, "pk")) {
         sprintf(base, "pk_%.56s", table);
         return;
@@ -2899,7 +2902,7 @@ static db_status_t compile_constraint(db_stmt_t *s)
         s->stack = (db_value_t *)db_calloc(s->db, s->nodes + 1, sizeof(db_value_t));
         if (!s->stack) return db_alloc_error(s->db);
         mark = ds_vec_size(&s->programs);
-        s->alias = s->table_name;
+        s->alias = (char *)db_bare_name(s->table_name);
         status = check_program(s, check->expr, &program);
         for (i = mark; i < ds_vec_size(&s->programs); i++)
             ds_vec_destroy(&(*(db_program_t **)ds_vec_at(&s->programs, i))->code);
@@ -2943,7 +2946,7 @@ static db_status_t parse_checks(db_stmt_t *s, db_expr_t **exprs)
     n = ds_vec_size(&s->table->checks);
     for (i = 0; i < n; i++) {
         check = (db_check_t *)ds_vec_at(&s->table->checks, i);
-        status = db_parse_expression(s, check->text, &exprs[i]);
+        status = db_parse_expression(s, s->table->name, check->text, &exprs[i]);
         if (status != DB_OK) return status;
     }
     for (i = 0; i < ds_vec_size(&s->table->generated); i++) {
@@ -2956,7 +2959,7 @@ static db_status_t parse_checks(db_stmt_t *s, db_expr_t **exprs)
             if (!exprs[n + i]) return db_alloc_error(s->db);
             continue;
         }
-        status = db_parse_expression(s, g->text, &exprs[n + i]);
+        status = db_parse_expression(s, s->table->name, g->text, &exprs[n + i]);
         if (status != DB_OK) return status;
     }
     /* The application-time period starts before it ends. */
@@ -2980,7 +2983,7 @@ static db_status_t parse_checks(db_stmt_t *s, db_expr_t **exprs)
             *out++ = '"';
         }
         *out = '\0';
-        return db_parse_expression(s, text, &s->period_check);
+        return db_parse_expression(s, NULL, text, &s->period_check);
     }
     return DB_OK;
 }
@@ -3027,12 +3030,12 @@ db_status_t db_domain_rules(db_t *db, db_table_t *domain, db_stmt_t **out)
     s->table = domain;
     domain->plan_refs++;
     s->left_width = 1;
-    s->alias = domain->name;
+    s->alias = (char *)db_bare_name(domain->name);
     s->plan = "DOMAIN";
     def = (db_domain_def_t *)db_arena_alloc(s, sizeof(*def));
-    status = def ? db_domain_parse(s, domain->view_text, def) : db_alloc_error(db);
+    status = def ? db_domain_parse(s, domain->name, domain->view_text, def) : db_alloc_error(db);
     for (i = 0; status == DB_OK && i < def->check_count; i++)
-        status = db_parse_expression(s, def->check_texts[i], &exprs[i]);
+        status = db_parse_expression(s, domain->name, def->check_texts[i], &exprs[i]);
     if (status == DB_OK) {
         s->stack = (db_value_t *)db_calloc(db, s->nodes + 1, sizeof(db_value_t));
         if (!s->stack) status = db_alloc_error(db);
@@ -3229,6 +3232,7 @@ db_status_t db_compile(db_stmt_t *s)
         if (s->kind == ST_DEALLOCATE) s->plan = "DEALLOCATE";
         if (s->kind == ST_SET_ZONE) s->plan = "SET TIME ZONE";
         if (s->kind == ST_SET_AUTHORIZATION) s->plan = "SET AUTHORIZATION";
+        if (s->kind == ST_SET_SCHEMA) s->plan = "SET SCHEMA";
         if (s->kind >= ST_DECLARE_CURSOR && s->kind <= ST_MOVE_CURSOR) s->plan = "CURSOR";
         return DB_OK;
     }
@@ -3236,6 +3240,7 @@ db_status_t db_compile(db_stmt_t *s)
         s->kind == ST_DROP_INDEX) return compile_constraint(s);
     if (db_schema_edit(s->kind) || db_column_edit(s->kind)) {
         s->plan = s->kind == ST_DROP ? (s->drop_domain ? "DROP DOMAIN" : s->drop_assertion ? "DROP ASSERTION" :
+                                        s->drop_schema ? "DROP SCHEMA" :
                                         s->drop_view ? "DROP VIEW" :
                                         s->drop_sequence ? "DROP SEQUENCE" :
                                         "DROP TABLE") : "ALTER TABLE";
@@ -3251,7 +3256,8 @@ db_status_t db_compile(db_stmt_t *s)
         return DB_OK;
     }
     if (s->kind == ST_CREATE) {
-        s->plan = s->view_text ? (s->insert_source ? "CREATE VIEW" : !strncmp(s->view_text, "DOMAIN ", 7) ?
+        s->plan = s->view_text ? (s->insert_source ? "CREATE VIEW" : !strncmp(s->view_text, "SCHEMA ", 7) ?
+                                  "CREATE SCHEMA" : !strncmp(s->view_text, "DOMAIN ", 7) ?
                                   (s->or_replace ? "ALTER DOMAIN" : "CREATE DOMAIN") :
                                   !strncmp(s->view_text, "ASSERTION ", 10) ? "CREATE ASSERTION" : "CREATE FUNCTION") :
                   s->insert_source ? "CREATE TABLE AS" : "CREATE TABLE";
@@ -3262,7 +3268,7 @@ db_status_t db_compile(db_stmt_t *s)
         return status == DB_OK ? create_foreign_keys(s) : status;
     }
     if (s->table_name) {
-        if (!s->alias) s->alias = s->table_name;
+        if (!s->alias) s->alias = (char *)db_bare_name(s->table_name);
         if (s->series) {
             db_column_t column;
             memset(&column,0,sizeof(column));

@@ -62,13 +62,13 @@ with tempfile.TemporaryDirectory() as root:
                        ("SELECT ROW_ID(c) FROM t JOIN information_schema.columns c ON TRUE", "TYPE"),
                        ("DROP TABLE information_schema.tables","TYPE"),("SELECT * FROM other.t","NOT_FOUND")]:
         run(live, stmt, code)
-    run(live, "DROP TABLE IF EXISTS missing; CREATE TABLE \"T.1\"(x INTEGER); ALTER TABLE \"T.1\" RENAME TO \"T.2\";")
+    run(live, "DROP TABLE IF EXISTS missing; CREATE TABLE \"T-1\"(x INTEGER); ALTER TABLE \"T-1\" RENAME TO \"T-2\";")
     run([*live, "--save", snapshot], "CHECKPOINT;")
-    assert run(["--load", snapshot], names) == ["table_name", "T.2", "t"]
+    assert run(["--load", snapshot], names) == ["table_name", "T-2", "t"]
     run(live, """CREATE TABLE meta(n TEXT); INSERT INTO meta(n)
         SELECT column_name FROM information_schema.columns WHERE table_name='t';""")
     assert run(live, "TABLE meta ORDER BY n")[1:] == ["day", "daytime", "pk"]
-    run(live,"DROP TABLE t; DROP TABLE \"T.2\"; DROP TABLE meta; VACUUM;")
+    run(live,"DROP TABLE t; DROP TABLE \"T-2\"; DROP TABLE meta; VACUUM;")
     assert run(live, names) == ["table_name"]
 
 def schema_oracle(root):

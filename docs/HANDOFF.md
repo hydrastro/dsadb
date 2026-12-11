@@ -1,3 +1,23 @@
+# Continuing from 0.94.0
+
+Schemas: keys are `schema.name` (public objects keep bare keys) and a
+schema is the entry `schema.` (`db_is_schema`, view_text "SCHEMA
+owner"). schema.c has the helpers: `db_bare_name`, `db_schema_length`,
+`db_schema_exists`, `db_name_schema` (the scope's schema or the
+session's), `db_scope_enter`/`db_scope_leave` (a stored definition's
+schema while it is read), `db_note_name` (bumps `resolution_serial` when
+a schema key enters or leaves the catalog), `db_set_schema`. In sql.c,
+`qualified_name` reads `[catalog.][schema.]name`, `resolve_name` finds an
+unqualified name (default schema, then public), `relation_name` is the
+two for references, `object_name(p, defines)` gives a CREATE its key and,
+for stored definitions, enters the new object's scope until `db_parse`
+restores it. `schema_reference` handles `s.t.c`, `s.t.*` and `s.f(...)`.
+`db_parse_expression` and `db_domain_parse` take the owner's key. DROP
+SCHEMA is `db_drop_schema` (db.c), which drops the objects by generated
+DROP statements in rounds; CREATE SCHEMA's elements run through
+`db_create_schema_elements` in an implicit transaction. Not done: SQL
+paths (PATH), GRANT, a schema per user, ALTER ... SET SCHEMA.
+
 # Continuing from 0.93.0
 
 Session state: `db->next_access_mode` (SET TRANSACTION outside a
