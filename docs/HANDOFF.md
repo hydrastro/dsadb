@@ -1,3 +1,14 @@
+# Continuing from 0.93.0
+
+Session state: `db->next_access_mode` (SET TRANSACTION outside a
+transaction; BEGIN and the write check in `db_execute` read it, and an
+autocommit statement of kind < ST_BEGIN, OPEN or MOVE clears it),
+`db->session_user` and `db->session_role` (ST_SET_AUTHORIZATION, handled
+in `db_control`; `cursor_flags` 1 means SET ROLE). `temporary_only` in
+db.c decides which writes a READ ONLY transaction still allows: CREATE
+TEMPORARY, DML on a temporary table, DROP of one. Triggers and foreign
+keys never join temporary and permanent tables, which keeps that sound.
+
 # Continuing from 0.92.0
 
 Cursors live in `db->cursors` (db.c, "Cursors" section): DECLARE stores

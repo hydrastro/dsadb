@@ -863,7 +863,7 @@ typedef enum db_kind {
     ST_DROP_CONSTRAINT, ST_CREATE_INDEX, ST_DROP_INDEX, ST_BEGIN, ST_COMMIT, ST_ROLLBACK,
     ST_SAVEPOINT, ST_ROLLBACK_TO, ST_RELEASE, ST_CHECKPOINT, ST_VACUUM, ST_SET_TRANSACTION,
     ST_SET_CONSTRAINTS, ST_PREPARE, ST_DEALLOCATE, ST_SET_ZONE, ST_DECLARE_CURSOR, ST_OPEN_CURSOR,
-    ST_CLOSE_CURSOR, ST_MOVE_CURSOR
+    ST_CLOSE_CURSOR, ST_MOVE_CURSOR, ST_SET_AUTHORIZATION
 } db_kind_t;
 
 /* A cursor (14.1-14.5): DECLARE names a query; OPEN runs it into a hidden
@@ -971,6 +971,9 @@ struct db {
     int defining;                   /* Preparing a stored definition: no temporary tables. */
     int session_read_only;          /* SET SESSION CHARACTERISTICS: transactions are READ ONLY. */
     int session_zone;               /* SET TIME ZONE: minutes east of UTC (0, UTC, by default). */
+    int next_access_mode;           /* SET TRANSACTION outside one: 1 READ ONLY, 2 READ WRITE next. */
+    char *session_user;             /* SET SESSION AUTHORIZATION; NULL: "dsadb". */
+    char *session_role;             /* SET ROLE; NULL: none. */
     ds_vec_t prepared;              /* db_prepared_t: PREPARE's statement names. */
     unsigned long prepared_serial;
     int dynamic_depth;              /* EXECUTE preparing the statement it names. */

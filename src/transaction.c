@@ -157,7 +157,9 @@ db_status_t db_control(db_stmt_t *stmt)
         if (db->transaction) return db_fail(db, DB_STATE, 0, "transaction already active");
         db->transaction = 1;
         db->transaction_serial++;
-        db->read_only = stmt->access_mode ? stmt->access_mode == 1 : db->session_read_only;
+        db->read_only = stmt->access_mode ? stmt->access_mode == 1 :
+                        db->next_access_mode ? db->next_access_mode == 1 : db->session_read_only;
+        db->next_access_mode = 0;
         return DB_OK;
     }
     if (stmt->kind == ST_SET_CONSTRAINTS) return db_set_constraints(stmt);
@@ -166,8 +168,25 @@ db_status_t db_control(db_stmt_t *stmt)
         if (stmt->access_mode) db->session_read_only = stmt->access_mode == 1;
         return DB_OK;
     }
+    if (stmt->kind == ST_SET_TRANSACTION && !db->transaction) {
+        /* Outside a transaction: the next transaction's mode (17.2). */
+        db->next_access_mode = stmt->access_mode;
+        return DB_OK;
+    }
+    if (stmt->kind == ST_SET_AUTHORIZATION) {
+        /* SET SESSION AUTHORIZATION and SET ROLE name what CURRENT_USER
+         * and CURRENT_ROLE report; there are no privileges to change. */
+        char **target;
+        target = stmt->cursor_flags ? &db->session_role : &db->session_user;
+        db_free(db, *target);
+        *target = NULL;
+        if (stmt->cursor_name) {
+            *target = db_copy(db, stmt->cursor_name, strlen(stmt->cursor_name));
+            if (!*target) return db_alloc_error(db);
+        }
+        return DB_OK;
+    }
     if (stmt->kind == ST_SET_TRANSACTION) {
-        if (!db->transaction) return db_fail(db, DB_STATE, 0, "SET TRANSACTION needs an open transaction");
         if (ds_vec_size(&db->journal))
             return db_fail(db, DB_STATE, 0, "SET TRANSACTION must come before the transaction's first change");
         if (stmt->access_mode) db->read_only = stmt->access_mode == 1;

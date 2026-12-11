@@ -187,6 +187,8 @@ db_status_t db_close(db_t *db)
         db_free(db, entry.text);
     }
     ds_vec_destroy(&db->prepared);
+    db_free(db, db->session_user);
+    db_free(db, db->session_role);
     ds_vec_destroy(&db->savepoints);
     db_regex_cache_clear(db);
     db_reader_close(db);
@@ -292,6 +294,8 @@ db_status_t db_statement_new(db_t *db, db_stmt_t **out)
 static db_status_t bind_value(db_stmt_t *stmt, size_t index, const db_value_t *value);
 
 /* ---- Cursors -------------------------------------------------------- */
+
+static db_prepared_t *find_prepared(db_t *db, const char *name, size_t *at);
 
 /* 0 when text starts with word, ignoring ASCII case. */
 static int prefix_differs(const char *text, const char *word, size_t n)
@@ -565,8 +569,14 @@ db_status_t db_cursor_statement(db_stmt_t *stmt)
     }
     c = find_cursor(db, stmt->cursor_name, &place);
     if (stmt->kind == ST_DECLARE_CURSOR) {
+        const char *text;
+        db_prepared_t *named;
         if (c) return db_fail(db, DB_CONSTRAINT, 0, "duplicate cursor name");
-        status = db_prepare(db, stmt->cursor_query, &query);
+        /* DECLARE c CURSOR FOR statement: a dynamic cursor over a PREPAREd query. */
+        text = stmt->cursor_query;
+        named = strcspn(text, " \t\n\r(") == strlen(text) ? find_prepared(db, text, NULL) : NULL;
+        if (named) text = named->text;
+        status = db_prepare(db, text, &query);
         if (status != DB_OK) return status;
         width = db_column_count(query);
         if (!width) { db_finalize(query); return db_fail(db, DB_TYPE, 0, "a cursor needs a query"); }
@@ -574,7 +584,7 @@ db_status_t db_cursor_statement(db_stmt_t *stmt)
         if (!c) { db_finalize(query); return db_alloc_error(db); }
         c->columns = (char **)db_calloc(db, width, sizeof(char *));
         c->name = db_copy(db, stmt->cursor_name, strlen(stmt->cursor_name));
-        c->query = db_copy(db, stmt->cursor_query, strlen(stmt->cursor_query));
+        c->query = db_copy(db, text, strlen(text));
         length = strlen(stmt->cursor_name);
         c->table = (char *)db_alloc(db, length + 16);
         if (c->table) { strcpy(c->table, "dsadb cursor "); strcat(c->table, stmt->cursor_name); }
@@ -865,7 +875,8 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     status = db_parse(stmt, sql, size);
     if (status == DB_OK && db->read_store && (stmt->kind != ST_SELECT || stmt->has_delta) &&
         stmt->kind != ST_PREPARE && stmt->kind != ST_DEALLOCATE && stmt->kind != ST_SET_ZONE &&
-        stmt->kind != ST_DECLARE_CURSOR && stmt->kind != ST_CLOSE_CURSOR && stmt->kind != ST_MOVE_CURSOR)
+        stmt->kind != ST_DECLARE_CURSOR && stmt->kind != ST_CLOSE_CURSOR && stmt->kind != ST_MOVE_CURSOR &&
+        stmt->kind != ST_SET_AUTHORIZATION && stmt->kind != ST_SET_TRANSACTION)
         status = db_fail(db, DB_STATE, 0, "paged database is read-only");
     if (status == DB_OK) status = db_compile(stmt);
     db->defining = defining;
@@ -5103,6 +5114,12 @@ db_status_t db_execute(db_stmt_t *stmt)
     status = execute_profiled(stmt);
     stmt->db->execute_depth--;
     if (status != DB_OK && moved) moved->position = position;
+    /* The mode SET TRANSACTION chose lasts for one transaction: an
+     * autocommit statement that would start one (4.41.1) uses it up;
+     * session, dynamic and declaration statements do not. */
+    if (!stmt->db->execute_depth && !stmt->db->transaction &&
+        (stmt->kind < ST_BEGIN || stmt->kind == ST_OPEN_CURSOR || stmt->kind == ST_MOVE_CURSOR))
+        stmt->db->next_access_mode = 0;
     return status;
 }
 
@@ -5171,6 +5188,22 @@ static db_status_t start_series(db_stmt_t *s)
 }
 
 static db_status_t fetch_batch(db_stmt_t *stmt, const db_batch_t **out);
+
+/* A change a READ ONLY transaction may still make (SQL:2023 14.11, 15.x,
+ * 11.3): one to temporary tables, which only this session sees and which
+ * are never stored. Triggers and foreign keys cannot reach past them. */
+static int temporary_only(db_stmt_t *stmt)
+{
+    db_table_t **found;
+    if (stmt->kind == ST_CREATE) return stmt->temporary != 0;
+    if (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE ||
+        stmt->kind == ST_MERGE || stmt->kind == ST_TRUNCATE)
+        return stmt->table && stmt->table->temporary;
+    if (stmt->kind != ST_DROP || stmt->drop_view || stmt->drop_sequence || stmt->drop_function ||
+        stmt->drop_trigger || stmt->drop_domain || stmt->drop_assertion) return 0;
+    found = (db_table_t **)ds_rh_map_get(&stmt->db->catalog, &stmt->table_name);
+    return found ? (*found)->temporary != 0 : stmt->if_exists;
+}
 
 /* A query with a data change delta table is one statement: the change and
  * the query succeed or fail together, in a transaction of their own when
@@ -5332,8 +5365,9 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         stmt->matched = stmt->offset;
     }
     if (stmt->kind >= ST_BEGIN) status = db_control(stmt);
-    else if (stmt->kind != ST_SELECT &&
-             (stmt->db->read_only || (!stmt->db->transaction && stmt->db->session_read_only))) {
+    else if (stmt->kind != ST_SELECT && !temporary_only(stmt) &&
+             (stmt->db->read_only || (!stmt->db->transaction &&
+              (stmt->db->next_access_mode ? stmt->db->next_access_mode == 1 : stmt->db->session_read_only)))) {
         status = db_fail(stmt->db, DB_STATE, 0, "cannot write in a READ ONLY transaction");
     } else if (stmt->kind != ST_SELECT) {
         /* Allocate output vectors first: a committed write cannot fail later. */

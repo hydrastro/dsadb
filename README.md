@@ -1,4 +1,4 @@
-# DSA DB 0.93.0
+# DSA DB 0.94.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -43,6 +43,18 @@ every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Session statements
+
+`SET TRANSACTION` outside a transaction now sets the mode of the next
+transaction, as the standard says (17.2): the next `BEGIN`, or the next
+autocommit statement, which is a transaction of its own; inside a
+transaction it changes that transaction, as before. `SET SESSION
+AUTHORIZATION 'name'` and `SET ROLE name | NONE` set what `CURRENT_USER`,
+`SESSION_USER` and `CURRENT_ROLE` report (there are no privileges to
+check yet). `DECLARE c CURSOR FOR stmt` declares a dynamic cursor over a
+statement named by `PREPARE`. A `READ ONLY` transaction may still change
+temporary tables, as the standard allows, so cursors open in one.
 
 ### Cursors
 

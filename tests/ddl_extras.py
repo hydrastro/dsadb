@@ -100,8 +100,47 @@ def session_characteristics():
     # Only the access mode is remembered; isolation levels are all serializable.
     db.execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED")
     db.execute("INSERT INTO t VALUES (4)")
+    # SET TRANSACTION outside a transaction sets the next one's mode (17.2):
+    # an explicit one, or the next autocommit statement.
+    db.execute("SET TRANSACTION READ ONLY")
+    db.execute("SET TIME ZONE '+01:00'")      # a session statement starts no transaction
+    db.execute("SET TIME ZONE LOCAL")
+    expect_error(db, "INSERT INTO t VALUES (5)", "STATE", "READ ONLY")
+    db.execute("INSERT INTO t VALUES (5)")
+    # A READ ONLY transaction may still change temporary tables (14.11),
+    # so cursors open in one.
+    db.execute("CREATE LOCAL TEMPORARY TABLE scratch (a INTEGER)")
+    db.execute("BEGIN READ ONLY")
+    db.execute("INSERT INTO scratch VALUES (1), (2)")
+    db.execute("UPDATE scratch SET a = a + 10")
+    db.execute("DECLARE ro CURSOR FOR SELECT a FROM scratch ORDER BY a")
+    db.execute("OPEN ro")
+    assert db.execute("FETCH NEXT FROM ro") == [(11,)]
+    db.execute("CLOSE ro")
+    expect_error(db, "INSERT INTO t VALUES (99)", "STATE", "READ ONLY")
+    expect_error(db, "CREATE TABLE never (a INTEGER)", "STATE", "READ ONLY")
+    expect_error(db, "DROP TABLE t", "STATE", "READ ONLY")
+    db.execute("DROP TABLE scratch")
+    db.execute("COMMIT")
+    db.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY")
+    db.execute("BEGIN")
+    expect_error(db, "INSERT INTO t VALUES (6)", "STATE", "READ ONLY")
+    db.execute("ROLLBACK")
+    db.execute("BEGIN")
+    db.execute("INSERT INTO t VALUES (6)")
+    db.execute("COMMIT")
+    assert db.execute("SELECT COUNT(*) FROM t") == [(6,)]
+    # SET SESSION AUTHORIZATION and SET ROLE name the session's user and role.
+    assert db.execute("SELECT CURRENT_USER, SESSION_USER, CURRENT_ROLE") == [("dsadb", "dsadb", None)]
+    db.execute("SET SESSION AUTHORIZATION 'alice'")
+    db.execute("SET ROLE analyst")
+    assert db.execute("SELECT CURRENT_USER, SESSION_USER, CURRENT_ROLE, SYSTEM_USER") == \
+        [("alice", "alice", "analyst", "dsadb")]
+    db.execute("SET ROLE NONE")
+    assert db.execute("SELECT CURRENT_ROLE") == [(None,)]
+    expect_error(db, "SET SESSION AUTHORIZATION ''", "RANGE")
     db.close()
-    return 9
+    return 22
 
 
 def declared_temporary():

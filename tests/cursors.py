@@ -234,6 +234,12 @@ def rules():
     db.execute("DELETE FROM t WHERE CURRENT OF s")
     assert db.execute("SELECT id, v FROM t ORDER BY id") == [(1, "z"), (2, "two"), (4, "z")]
     checks += 6
+    # A dynamic cursor: DECLARE ... CURSOR FOR a prepared statement's name.
+    db.execute("PREPARE listing FROM 'SELECT id FROM t ORDER BY id DESC'")
+    db.execute("DECLARE d SCROLL CURSOR FOR listing")
+    db.execute("OPEN d")
+    assert db.execute("FETCH LAST FROM d") == [(1,)]
+    checks += 1
     # WHERE CURRENT OF binds a hidden parameter; the caller binds the others.
     assert db.execute("FETCH FIRST FROM s") == [("z", 4)]
     db.execute("UPDATE t SET v = ? WHERE CURRENT OF s", ("again",))

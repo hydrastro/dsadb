@@ -1,3 +1,17 @@
+# 0.94.0 — session statements
+
+- `SET TRANSACTION` with no transaction open sets the next transaction's
+  access mode (`db->next_access_mode`), used by the next BEGIN or the
+  next autocommit statement, then forgotten. It was an error.
+- `SET SESSION AUTHORIZATION 'user' | name`, `SET ROLE name | NONE`:
+  CURRENT_USER, SESSION_USER and CURRENT_ROLE report them.
+- `DECLARE c CURSOR FOR stmt` over a PREPAREd statement (dynamic cursors).
+- A READ ONLY transaction may create, change and drop temporary tables
+  (SQL:2023 14.11 and kin: the access mode guards persistent data), so
+  OPEN works in one; it failed with 25006. Only statements that start a
+  transaction use up a mode set by SET TRANSACTION.
+- Tests in `ddl_extras.py` and `cursors.py`.
+
 # 0.93.0 — cursors
 
 - `DECLARE CURSOR` (SENSITIVE/INSENSITIVE/ASENSITIVE, [NO] SCROLL, WITH[OUT]

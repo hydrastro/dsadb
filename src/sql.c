@@ -2304,12 +2304,21 @@ static db_expr_t *prefix(parser_t *p)
     } else if (temporal_literal(p,&expr->value)) {
         return expr;
     } else if (session_value(p)) {
-        /* CURRENT_USER and its kin: one embedded user, catalog and schema. */
+        /* CURRENT_USER and its kin: the session's user (SET SESSION
+         * AUTHORIZATION) and role (SET ROLE), one catalog and schema. */
+        const char *user;
+        user = p->stmt->db->session_user ? p->stmt->db->session_user : "dsadb";
         expr->value.type = DB_TEXT;
         expr->value.u.basic.text.data = keyword(p, "current_catalog") ? "dsadb" :
-                                        keyword(p, "current_schema") ? "public" : "dsadb";
+                                        keyword(p, "current_schema") ? "public" :
+                                        keyword(p, "system_user") ? "dsadb" :
+                                        keyword(p, "current_role") && p->stmt->db->session_role ?
+                                        p->stmt->db->session_role : user;
+        expr->value.u.basic.text.data = db_arena_copy(p->stmt, expr->value.u.basic.text.data,
+                                                      strlen(expr->value.u.basic.text.data));
+        if (!expr->value.u.basic.text.data) { p->status = db_alloc_error(p->stmt->db); return NULL; }
         expr->value.u.basic.text.size = strlen(expr->value.u.basic.text.data);
-        if (keyword(p, "current_role")) expr->value.type = DB_NULL;
+        if (keyword(p, "current_role") && !p->stmt->db->session_role) expr->value.type = DB_NULL;
         advance(p);
     } else if (clock_keyword(p) != DB_NULL) {
         expr->op = OP_CLOCK;
@@ -8496,6 +8505,27 @@ static void transaction_statement(parser_t *p)
             s->constraints_deferred = take_keyword(p, "deferred");
             if (!s->constraints_deferred) expect_keyword(p, "immediate");
             return;
+        }
+        if (keyword(p, "session") || keyword(p, "role")) {
+            /* SET SESSION AUTHORIZATION 'user' | name (19.2), SET ROLE name |
+             * NONE (19.3). */
+            parser_t look;
+            look = *p;
+            advance(&look);
+            if (keyword(p, "role") || keyword(&look, "authorization")) {
+                s->kind = ST_SET_AUTHORIZATION;
+                s->cursor_flags = keyword(p, "role");
+                *p = look;
+                if (!s->cursor_flags) advance(p);
+                if (s->cursor_flags && take_keyword(p, "none")) return;
+                if (p->status == DB_OK && p->token == TK_STRING && !p->binary) {
+                    size_t size;
+                    s->cursor_name = string_literal(p, &size);
+                    if (s->cursor_name && (!size || size > 63 || memchr(s->cursor_name, '\0', size)))
+                        parse_fail(p, DB_RANGE, "a user or role name has 1 to 63 bytes");
+                } else s->cursor_name = identifier(p);
+                return;
+            }
         }
         if (keyword(p, "time")) {
             /* SET TIME ZONE LOCAL | interval | 'text' (19.4): the session's
