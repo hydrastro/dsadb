@@ -52,6 +52,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     int type, test, actual;
     op = ins->op;
     if (op == OP_GROUPING) { *out = DB_INTEGER; return DB_OK; }
+    if (op >= OP_MR_COLUMN && op <= OP_MR_AGG) return db_match_type(s, ins, out);
     if (op == OP_NEXTVAL || op == OP_CURRVAL || op == OP_SETVAL) {
         const db_table_t *rel;
         const db_sequence_t *seq;
@@ -80,12 +81,30 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = call->returns;
         return DB_OK;
     }
+    if (op == OP_OVERLAPS) {
+        int end[2];
+        for (i = 0; i < 2; i++) {
+            int start, finish;
+            start = (int)args[2 * i].u.basic.integer;
+            finish = (int)args[2 * i + 1].u.basic.integer;
+            if (start != DB_NULL && start != DB_UNKNOWN && !db_is_temporal(start)) goto mismatch;
+            end[i] = db_is_interval(finish) ? db_interval_arithmetic_type(OP_ADD, start, finish) : finish;
+            if (end[i] < 0 || (end[i] != DB_NULL && end[i] != DB_UNKNOWN && !db_is_temporal(end[i]))) goto mismatch;
+            type = start;
+            if (!db_unify_types(&type, end[i])) goto mismatch;
+        }
+        type = (int)args[0].u.basic.integer;
+        if (!db_unify_types(&type, (int)args[2].u.basic.integer) || !db_unify_types(&type, end[0]) ||
+            !db_unify_types(&type, end[1])) goto mismatch;
+        *out = DB_BOOLEAN;
+        return DB_OK;
+    }
     if (op == OP_SUBQUERY) {
         db_derived_t *d;
         d = ins->value.u.query;
         db_correlate_types(d, args + (ins->index - d->correlated));
         *out = DB_BOOLEAN;
-        if (d->kind == SOURCE_EXISTS) return DB_OK;
+        if (d->kind == SOURCE_EXISTS || d->kind == SOURCE_UNIQUE) return DB_OK;
         type = ((db_column_t *)ds_vec_at(&d->table->columns, 0))->type;
         if (d->kind == SOURCE_SCALAR) *out = type;
         else if (d->row_width) {
@@ -304,7 +323,9 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         }
         if (!db_unify_types(&type, actual)) goto mismatch;
     }
-    if (op == OP_ABS || op == OP_SIGN || op == OP_MOD) {
+    if (op == OP_ABS && db_is_interval(type)) {
+        *out = type;                       /* ABS of an interval (6.30). */
+    } else if (op == OP_ABS || op == OP_SIGN || op == OP_MOD) {
         if (!db_unify_types(&type, DB_INTEGER)) goto mismatch;
         *out = op == OP_SIGN ? DB_INTEGER : type;
     } else if (op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM ||
@@ -580,6 +601,56 @@ static db_status_t cast_characters(db_stmt_t *stmt, const db_instruction_t *ins,
     return DB_OK;
 }
 
+/* Three-valued comparisons for OVERLAPS: 0 false, 1 true, 2 unknown. */
+static int compare3(const db_value_t *a, const db_value_t *b, int (*test)(int))
+{
+    if (a->type == DB_NULL || b->type == DB_NULL) return 2;
+    return test(db_compare_values(a, b));
+}
+static int is_gt(int c) { return c > 0; }
+static int is_ge(int c) { return c >= 0; }
+static int is_eq(int c) { return c == 0; }
+static int is_ne(int c) { return c != 0; }
+static int and3(int a, int b) { return !a || !b ? 0 : a == 2 || b == 2 ? 2 : 1; }
+static int or3(int a, int b) { return a == 1 || b == 1 ? 1 : a == 2 || b == 2 ? 2 : 0; }
+static int not3(int a) { return a == 2 ? 2 : !a; }
+
+/* SQL:2023 8.14: each period runs from its smaller end; the result is
+ * (S1 > S2 AND NOT (S1 >= T2 AND T1 >= T2)) OR (S2 > S1 AND NOT (S2 >= T1
+ * AND T2 >= T1)) OR (S1 = S2 AND (T1 <> T2 OR T1 = T2)). */
+static db_status_t overlaps(db_t *db, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_value_t s[2], t[2], swap;
+    db_status_t status;
+    int i, r;
+    for (i = 0; i < 2; i++) {
+        s[i] = args[2 * i];
+        t[i] = args[2 * i + 1];
+        if (db_is_interval(t[i].type)) {
+            if (s[i].type == DB_NULL) db_value_clear(&t[i]);
+            else {
+                status = db_interval_arithmetic(db, OP_ADD, &s[i], &args[2 * i + 1], ins->offset, &t[i]);
+                if (status != DB_OK) return status;
+            }
+        }
+        if (s[i].type == DB_NULL || (t[i].type != DB_NULL && db_compare_values(&t[i], &s[i]) < 0)) {
+            swap = s[i]; s[i] = t[i]; t[i] = swap;
+        }
+    }
+    r = or3(or3(and3(compare3(&s[0], &s[1], is_gt),
+                     not3(and3(compare3(&s[0], &t[1], is_ge), compare3(&t[0], &t[1], is_ge)))),
+                and3(compare3(&s[1], &s[0], is_gt),
+                     not3(and3(compare3(&s[1], &t[0], is_ge), compare3(&t[1], &t[0], is_ge))))),
+            and3(compare3(&s[0], &s[1], is_eq),
+                 or3(compare3(&t[0], &t[1], is_ne), compare3(&t[0], &t[1], is_eq))));
+    db_value_clear(out);
+    if (r != 2) {
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = r;
+    }
+    return DB_OK;
+}
+
 db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
                       const db_value_t *args, db_value_t *out)
 {
@@ -592,7 +663,9 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     op = ins->op;
     db_value_clear(out);
     if (op == OP_SUBQUERY) return db_subquery(stmt, ins->value.u.query, args, ins->offset, out);
+    if (op == OP_OVERLAPS) return overlaps(db, ins, args, out);
     if (op == OP_CALL) return db_call_function(stmt, ins, args, out);
+    if (op >= OP_MR_COLUMN && op <= OP_MR_AGG) return db_match_value(stmt, ins, out);
     if (op == OP_NEXTVAL || op == OP_CURRVAL || op == OP_SETVAL) {
         db_table_t *rel;
         db_sequence_t *seq;
@@ -932,6 +1005,10 @@ bad_boolean:
         out->type = DB_INTEGER;
         out->u.basic.integer = db_numeric_compare(args,&zero);
         return DB_OK;
+    }
+    if (op == OP_ABS && db_is_interval(args[0].type)) {
+        if (!args[0].u.num.negative) { *out = args[0]; return DB_OK; }
+        return db_apply(db, OP_NEG, args, args, ins->offset, out);
     }
     if (op == OP_ABS && (db_is_wide(args[0].type) ? args[0].u.num.negative : args[0].u.basic.integer < 0))
         return db_apply(db, OP_NEG, args, args, ins->offset, out);

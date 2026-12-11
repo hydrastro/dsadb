@@ -10,7 +10,7 @@ typedef struct info_field {
 
 static const info_field_t tables[] = {
     {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT}, {"table_name", DB_TEXT},
-    {"table_type", DB_TEXT}
+    {"table_type", DB_TEXT}, {"is_insertable_into", DB_TEXT}
 };
 static const info_field_t columns[] = {
     {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT}, {"table_name", DB_TEXT},
@@ -26,7 +26,9 @@ static const info_field_t constraints[] = {
 };
 static const info_field_t views[] = {
     {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT}, {"table_name", DB_TEXT},
-    {"view_definition", DB_TEXT}, {"check_option", DB_TEXT}, {"is_updatable", DB_TEXT}
+    {"view_definition", DB_TEXT}, {"check_option", DB_TEXT}, {"is_updatable", DB_TEXT},
+    {"is_insertable_into", DB_TEXT}, {"is_trigger_updatable", DB_TEXT}, {"is_trigger_deletable", DB_TEXT},
+    {"is_trigger_insertable_into", DB_TEXT}
 };
 static const info_field_t checks[] = {
     {"constraint_catalog", DB_TEXT}, {"constraint_schema", DB_TEXT}, {"constraint_name", DB_TEXT},
@@ -124,6 +126,23 @@ static db_value_t integer_value(long n)
     v.type = DB_INTEGER;
     v.u.basic.integer = n;
     return v;
+}
+
+/* A stored view keeps its CHECK OPTION after the query. */
+static size_t view_query(const char *text, db_value_t *option)
+{
+    static const char *const suffix[] = {" WITH CASCADED CHECK OPTION", " WITH LOCAL CHECK OPTION"};
+    size_t i, n, k;
+    n = strlen(text);
+    for (i = 0; i < 2; i++) {
+        k = strlen(suffix[i]);
+        if (n > k && !strcmp(text + n - k, suffix[i])) {
+            *option = text_value(i ? "LOCAL" : "CASCADED");
+            return n - k;
+        }
+    }
+    *option = text_value("NONE");
+    return n;
 }
 
 static const char *rule_name(int action)
@@ -331,7 +350,7 @@ static db_status_t describe_trigger(db_t *db, db_table_t *view, db_value_t *v, c
         if (when) v[8] = text_value(when);
         v[9] = text_value(action);
         v[10] = text_value(def->row ? "ROW" : "STATEMENT");
-        v[11] = text_value(def->before ? "BEFORE" : "AFTER");
+        v[11] = text_value(def->before ? "BEFORE" : def->instead ? "INSTEAD OF" : "AFTER");
         for (start = 0; start < 4; start++) {
             const char *name;
             name = start == 0 ? def->old_table : start == 1 ? def->new_table : start == 2 ? def->old_row : def->new_row;
@@ -389,14 +408,24 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
         } else if (view->info == INFO_SEQUENCES) {
             continue;
         } else if (view->info == INFO_TABLES) {
+            int updatable;
+            updatable = 1;
             v[3] = text_value(table->view_text ? "VIEW" : "BASE TABLE");
-            status = append(db, view, v);
+            status = table->view_text ? db_view_updatable(db, table, &updatable) : DB_OK;
+            v[4] = text_value(updatable ? "YES" : "NO");
+            if (status == DB_OK) status = append(db, view, v);
         } else if (view->info == INFO_VIEWS) {
+            int updatable;
             if (!table->view_text) continue;
             v[3] = text_value(table->view_text);
-            v[4] = text_value("NONE");
-            v[5] = text_value("NO");
-            status = append(db, view, v);
+            v[3].u.basic.text.size = view_query(table->view_text, &v[4]);
+            status = db_view_updatable(db, table, &updatable);
+            v[5] = v[6] = text_value(updatable ? "YES" : "NO");
+            for (i = 0; status == DB_OK && i < 3; i++) {
+                static const int events[3] = {DB_EVENT_UPDATE, DB_EVENT_DELETE, DB_EVENT_INSERT};
+                v[7 + i] = text_value(db_view_instead(db, table->name, events[i], &status) ? "YES" : "NO");
+            }
+            if (status == DB_OK) status = append(db, view, v);
         } else if (view->info == INFO_COLUMNS) {
             status = DB_OK;
             for (i = 0; status == DB_OK && i < ds_vec_size(&table->columns); i++)

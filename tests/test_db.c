@@ -3944,7 +3944,10 @@ static void test_views(void)
     expect_error(db, "INSERT INTO pay VALUES ('x', 1)", DB_CONSTRAINT);
     expect_error(db, "TRUNCATE pay", DB_CONSTRAINT);
     expect_error(db, "ALTER TABLE pay RENAME COLUMN total TO sum", DB_CONSTRAINT);
-    expect_error(db, "CREATE VIEW v2 AS SELECT * FROM emp WITH CHECK OPTION", DB_SYNTAX);
+    execute(db, "CREATE VIEW v2 AS SELECT * FROM emp WITH CHECK OPTION");
+    execute(db, "DROP VIEW v2");
+    expect_error(db, "CREATE VIEW v2 AS SELECT dept FROM emp GROUP BY dept WITH CHECK OPTION", DB_CONSTRAINT);
+    expect_error(db, "CREATE VIEW v2 AS SELECT * FROM emp WITH CHECK", DB_SYNTAX);
     expect_error(db, "CREATE VIEW v2(a) AS SELECT id, name FROM emp", DB_TYPE);
     close_db(db);
     CHECK(!fault.blocks && !fault.bytes);
@@ -5746,6 +5749,271 @@ static void test_triggers(void)
     printf("trigger allocation failures checked: %lu\n", (unsigned long)failures);
 }
 
+static void test_updatable_views(void)
+{
+    char dir[] = "/tmp/dsadb-view-XXXXXX", path[160];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s, *t;
+    const db_batch_t *b;
+    size_t failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, v INT, w TEXT DEFAULT 'd')");
+    execute(db, "INSERT INTO t SELECT x, x % 7, 'w' || CAST(x AS TEXT) FROM generate_series(1, 40) AS g(x)");
+    execute(db, "CREATE VIEW low AS SELECT id, v, w FROM t WHERE v < 5");
+    execute(db, "CREATE VIEW lower_checked (k, val, doubled) AS SELECT id, v, v * 2 FROM low AS l "
+                "WHERE l.v > 0 WITH CASCADED CHECK OPTION");
+    /* Parameters bind through the view's columns. */
+    s = prepare(db, "INSERT INTO lower_checked (k, val) VALUES (?, ?)");
+    CHECK(db_bind_integer(s, 1, 100) == DB_OK && db_bind_integer(s, 2, 3) == DB_OK);
+    CHECK(db_execute(s) == DB_OK);
+    db_reset(s);
+    CHECK(db_bind_integer(s, 1, 101) == DB_OK && db_bind_integer(s, 2, 6) == DB_OK);
+    CHECK(db_execute(s) == DB_CONSTRAINT);
+    CHECK(!strcmp(db_last_error(db)->message, "new row violates WITH CHECK OPTION of view low"));
+    db_reset(s);
+    t = prepare(db, "UPDATE lower_checked SET val = val + ? WHERE doubled = ? RETURNING k, doubled");
+    CHECK(db_bind_integer(t, 1, 1) == DB_OK && db_bind_integer(t, 2, 6) == DB_OK);
+    CHECK(db_execute(t) == DB_OK && db_next(t, &b) == DB_ROW && b->row_count == 7);
+    CHECK(b->columns[1].integers[0] == 8);
+    db_reset(t);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t WHERE v = 4", DB_INTEGER, 13);
+    /* Replacing a view below invalidates statements written through it. */
+    execute(db, "BEGIN");
+    execute(db, "CREATE OR REPLACE VIEW low AS SELECT id, v, w FROM t WHERE v < 6");
+    CHECK(db_execute(s) == DB_STATE && db_execute(t) == DB_STATE);
+    execute(db, "ROLLBACK");
+    CHECK(db_bind_integer(s, 1, 102) == DB_OK && db_bind_integer(s, 2, 1) == DB_OK);
+    CHECK(db_execute(s) == DB_OK);
+    db_finalize(s);
+    db_finalize(t);
+    s = prepare(db, "DELETE FROM low WHERE id = 102");
+    execute(db, "DROP VIEW lower_checked");
+    CHECK(db_execute(s) == DB_OK);
+    execute(db, "DROP VIEW low");
+    CHECK(db_execute(s) == DB_STATE);
+    db_finalize(s);
+    execute(db, "CREATE VIEW low AS SELECT id, v, w FROM t WHERE v < 5");
+    execute(db, "CREATE VIEW lower_checked (k, val, doubled) AS SELECT id, v, v * 2 FROM low AS l "
+                "WHERE l.v > 0 WITH LOCAL CHECK OPTION");
+    /* Allocation failures while creating views and writing through them. */
+    failures = sweep(db, &fault, "CREATE VIEW mid AS SELECT k AS id, val FROM lower_checked "
+                                 "WHERE val < 4 WITH CHECK OPTION", 1);
+    execute(db, "CREATE VIEW mid AS SELECT k AS id, val FROM lower_checked WHERE val < 4 WITH CHECK OPTION");
+    failures += sweep(db, &fault, "INSERT INTO mid VALUES (200, 1), (201, 2) RETURNING *", 1);
+    failures += sweep(db, &fault, "UPDATE mid SET val = val + 1 WHERE id IN (SELECT k FROM lower_checked "
+                                  "WHERE doubled = 2) RETURNING id, val", 1);
+    failures += sweep(db, &fault, "DELETE FROM mid WHERE val = 3", 1);
+    failures += sweep(db, &fault, "INSERT INTO lower_checked (k, val) SELECT id + 300, v FROM t WHERE v = 2", 0);
+    failures += sweep(db, &fault, "SELECT * FROM information_schema.views, information_schema.tables", 0);
+    /* CASCADED checks the conditions below it, innermost first. */
+    expect_error(db, "INSERT INTO mid VALUES (202, 7)", DB_CONSTRAINT);
+    CHECK(!strcmp(db_last_error(db)->message, "new row violates WITH CHECK OPTION of view low"));
+    expect_error(db, "INSERT INTO mid VALUES (202, 4)", DB_CONSTRAINT);
+    CHECK(!strcmp(db_last_error(db)->message, "new row violates WITH CHECK OPTION of view mid"));
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t WHERE id > 300", DB_INTEGER, 6);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    /* Check options survive the log, a checkpoint, reopening and snapshots. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE p(id INT PRIMARY KEY, v INT)");
+    execute(db, "CREATE VIEW pos AS SELECT id, v FROM p WHERE v > 0 WITH LOCAL CHECK OPTION");
+    execute(db, "CREATE VIEW small AS SELECT * FROM pos WHERE v < 10 WITH CASCADED CHECK OPTION");
+    execute(db, "INSERT INTO small VALUES (1, 5)");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    expect_error(db, "INSERT INTO small VALUES (2, -5)", DB_CONSTRAINT);
+    CHECK(!strcmp(db_last_error(db)->message, "new row violates WITH CHECK OPTION of view pos"));
+    execute(db, "CHECKPOINT");
+    execute(db, "UPDATE small SET v = v + 1");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    CHECK(db_integrity_check(db) == DB_OK);
+    expect_error(db, "UPDATE small SET v = 10", DB_CONSTRAINT);
+    scalar(db, "SELECT v FROM p WHERE id = 1", DB_INTEGER, 6);
+    scalar(db, "SELECT check_option = 'LOCAL' FROM information_schema.views WHERE table_name = 'pos'",
+           DB_BOOLEAN, 1);
+    sprintf(path, "%s.snap", dir);
+    CHECK(db_save_snapshot(db, path) == DB_OK);
+    close_db(db);
+    CHECK(db_open_snapshot(&config, path, &db) == DB_OK);
+    diagnostic_db = db;
+    expect_error(db, "INSERT INTO small VALUES (3, 30)", DB_CONSTRAINT);
+    execute(db, "INSERT INTO small VALUES (3, 3)");
+    scalar(db, "SELECT check_option = 'CASCADED' FROM information_schema.views WHERE table_name = 'small'",
+           DB_BOOLEAN, 1);
+    CHECK(db_close(db) == DB_OK);
+    CHECK(remove(path) == 0);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("updatable view allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_instead_triggers(void)
+{
+    char dir[] = "/tmp/dsadb-instead-XXXXXX", path[160];
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s, *t;
+    size_t failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, v INT, w TEXT)");
+    execute(db, "CREATE TABLE log(what TEXT, n INT)");
+    execute(db, "INSERT INTO t SELECT x, x % 4, 'w' || CAST(x AS TEXT) FROM generate_series(1, 30) AS g(x)");
+    execute(db, "CREATE VIEW groups AS SELECT v, COUNT(*) AS n, MAX(w) AS top FROM t GROUP BY v");
+    execute(db, "CREATE VIEW plain AS SELECT id, v FROM t");
+    /* Statements prepared before a trigger appears or goes must be prepared again. */
+    s = prepare(db, "INSERT INTO plain VALUES (?, ?)");
+    CHECK(db_bind_integer(s, 1, 100) == DB_OK && db_bind_integer(s, 2, 1) == DB_OK);
+    CHECK(db_execute(s) == DB_OK);
+    db_reset(s);
+    CHECK(db_prepare(db, "DELETE FROM groups WHERE n > ?", &t) == DB_CONSTRAINT && !t);
+    execute(db, "CREATE TRIGGER plain_ins INSTEAD OF INSERT ON plain FOR EACH ROW "
+                "INSERT INTO log VALUES ('plain', new.id)");
+    CHECK(db_bind_integer(s, 1, 101) == DB_OK && db_bind_integer(s, 2, 1) == DB_OK);
+    CHECK(db_execute(s) == DB_STATE);
+    db_finalize(s);
+    s = prepare(db, "INSERT INTO plain VALUES (?, ?)");
+    CHECK(db_bind_integer(s, 1, 101) == DB_OK && db_bind_integer(s, 2, 1) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_changes(s) == 1);
+    db_reset(s);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t WHERE id = 101", DB_INTEGER, 0);
+    scalar(db, "SELECT n FROM log WHERE what = 'plain'", DB_INTEGER, 101);
+    execute(db, "BEGIN");
+    execute(db, "DROP TRIGGER plain_ins");
+    CHECK(db_execute(s) == DB_STATE);
+    execute(db, "ROLLBACK");
+    CHECK(db_bind_integer(s, 1, 102) == DB_OK && db_bind_integer(s, 2, 1) == DB_OK);
+    CHECK(db_execute(s) == DB_OK);
+    db_finalize(s);
+    execute(db, "CREATE TRIGGER groups_del INSTEAD OF DELETE ON groups FOR EACH ROW "
+                "BEGIN ATOMIC DELETE FROM t WHERE v = old.v; INSERT INTO log VALUES (old.top, old.n); END");
+    execute(db, "CREATE TRIGGER groups_upd INSTEAD OF UPDATE ON groups FOR EACH ROW "
+                "UPDATE t SET w = new.top WHERE v = old.v AND w = old.top");
+    /* Each view row the triggers replaced a change for counts as changed. */
+    s = prepare(db, "UPDATE groups SET top = top WHERE v > ?");
+    CHECK(db_bind_integer(s, 1, 0) == DB_OK && db_execute(s) == DB_OK && db_changes(s) == 3);
+    db_finalize(s);
+    /* Allocation failures while creating triggers and changing views through them. */
+    failures = sweep(db, &fault, "CREATE TRIGGER groups_ins INSTEAD OF INSERT ON groups FOR EACH ROW "
+                                 "INSERT INTO t VALUES (new.n, new.v, new.top)", 1);
+    execute(db, "CREATE TRIGGER groups_ins INSTEAD OF INSERT ON groups FOR EACH ROW "
+                "INSERT INTO t VALUES (new.n, new.v, new.top)");
+    failures += sweep(db, &fault, "INSERT INTO groups VALUES (7, 200, 'a'), (8, 201, 'b') RETURNING *", 1);
+    failures += sweep(db, &fault, "INSERT INTO groups (n, v) SELECT id + 300, v FROM t WHERE id < 3", 1);
+    failures += sweep(db, &fault, "UPDATE groups SET top = top || '!' WHERE v < 2 RETURNING v, top", 1);
+    failures += sweep(db, &fault, "DELETE FROM groups WHERE v = 3", 0);
+    failures += sweep(db, &fault, "SELECT * FROM information_schema.views, information_schema.triggers", 0);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t WHERE v = 3", DB_INTEGER, 0);
+    scalar(db, "SELECT n FROM log WHERE what = 'w7'", DB_INTEGER, 7);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    /* INSTEAD OF triggers survive the log, a checkpoint and snapshots. */
+    CHECK(mkdtemp(dir) != NULL);
+    db_config_init(&config);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE p(id INT PRIMARY KEY, v INT)");
+    execute(db, "CREATE VIEW sums AS SELECT SUM(v) AS total FROM p");
+    execute(db, "CREATE TRIGGER sums_ins INSTEAD OF INSERT ON sums FOR EACH ROW "
+                "INSERT INTO p VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM p), new.total)");
+    execute(db, "INSERT INTO sums VALUES (5)");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "INSERT INTO sums VALUES (6)");
+    execute(db, "CHECKPOINT");
+    execute(db, "ALTER TABLE sums RENAME TO totals");
+    close_db(db);
+    CHECK(db_open_live(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    CHECK(db_integrity_check(db) == DB_OK);
+    execute(db, "INSERT INTO totals VALUES (7)");
+    scalar(db, "SELECT CAST(total AS INT) FROM totals", DB_INTEGER, 18);
+    sprintf(path, "%s.snap", dir);
+    CHECK(db_save_snapshot(db, path) == DB_OK);
+    close_db(db);
+    CHECK(db_open_snapshot(&config, path, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "INSERT INTO totals VALUES (8)");
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM p", DB_INTEGER, 4);
+    execute(db, "DROP VIEW totals");
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.triggers", DB_INTEGER, 0);
+    CHECK(db_close(db) == DB_OK);
+    CHECK(remove(path) == 0);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("INSTEAD OF trigger allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_match_recognize(void)
+{
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    size_t failures;
+    const char *sql;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE t(s TEXT, k INT, p INT)");
+    execute(db, "INSERT INTO t SELECT CASE WHEN x % 2 = 0 THEN 'a' ELSE 'b' END, x, (x * 7) % 11 "
+                "FROM generate_series(1, 60) AS g(x)");
+    /* A prepared query matches the current rows at each execution; the
+     * outer statement's parameters filter its output. */
+    s = prepare(db, "SELECT COUNT(*), CAST(SUM(n) AS INT) FROM t MATCH_RECOGNIZE (PARTITION BY s ORDER BY k "
+                    "MEASURES COUNT(*) AS n, LAST(p) AS last_p PATTERN (strt down+ up+) "
+                    "DEFINE down AS p < PREV(p), up AS p > PREV(p)) AS mr WHERE last_p >= ?");
+    CHECK(db_bind_integer(s, 1, 0) == DB_OK && db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    CHECK(b->columns[0].integers[0] > 0);
+    db_reset(s);
+    execute(db, "DELETE FROM t WHERE s = 'b'");
+    CHECK(db_bind_integer(s, 1, 100) == DB_OK && db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    CHECK(b->columns[0].integers[0] == 0);
+    db_finalize(s);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t MATCH_RECOGNIZE (ORDER BY k MEASURES 1 AS one "
+               "ALL ROWS PER MATCH PATTERN (x+) DEFINE x AS TRUE) AS mr", DB_INTEGER, 30);
+    /* Allocation failures while parsing, matching and producing rows. */
+    sql = "SELECT * FROM t MATCH_RECOGNIZE (PARTITION BY s ORDER BY k MEASURES MATCH_NUMBER() AS m, "
+          "CLASSIFIER() AS c, FIRST(x.p) AS f, PREV(LAST(p), 1) AS before_last, SUM(y.p) AS total, "
+          "AVG(p) AS mean, FINAL COUNT(*) AS n ALL ROWS PER MATCH AFTER MATCH SKIP TO NEXT ROW "
+          "PATTERN (PERMUTE(x, y) {- z -}? y*?) SUBSET u = (x, y) "
+          "DEFINE x AS p > 3, y AS y.p >= PREV(y.p) OR COUNT(u.*) < 3, z AS z.p = 0) AS mr ORDER BY k";
+    failures = sweep(db, &fault, sql, 0);
+    failures += sweep(db, &fault, "CREATE VIEW runs AS SELECT * FROM t MATCH_RECOGNIZE (ORDER BY k "
+                                  "MEASURES COUNT(*) AS n, FIRST(k) AS k0 PATTERN (up{2,}) "
+                                  "DEFINE up AS p > PREV(p)) AS mr", 1);
+    execute(db, "CREATE VIEW runs AS SELECT * FROM t MATCH_RECOGNIZE (ORDER BY k MEASURES COUNT(*) AS n, "
+                "FIRST(k) AS k0 PATTERN (up{2,}) DEFINE up AS p > PREV(p)) AS mr");
+    failures += sweep(db, &fault, "SELECT r.n, t.p FROM runs AS r JOIN t ON t.k = r.k0 ORDER BY r.k0", 0);
+    s = prepare(db, sql);
+    CHECK(statement_rows(s) > 0 && statement_rows(s) > 0);
+    db_finalize(s);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("MATCH_RECOGNIZE allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
 static void test_sequences(void)
 {
     const char *sql[] = {
@@ -6344,6 +6612,9 @@ int main(void)
     test_intervals();
     test_sql_functions();
     test_triggers();
+    test_updatable_views();
+    test_instead_triggers();
+    test_match_recognize();
     test_sequences();
     test_lateral();
     test_ordered_aggregates();

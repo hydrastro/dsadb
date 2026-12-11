@@ -76,7 +76,8 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
         arity = ins->op >= OP_ABS ? ins->index :
                 ins->op >= OP_ADD ? 2 : ins->op >= OP_NEG ? 1 : 0;
         if (top < arity) return db_fail(stmt->db, DB_ERROR, 0, "invalid expression program");
-        if (program->links && arity) {
+        if (program->links) {
+            /* Operators without operands, such as pattern references, have no children. */
             child = DB_NONE;
             for (j = top; j > top - arity; j--) {
                 size_t root;

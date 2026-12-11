@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory() as root:
         JOIN information_schema.key_column_usage k USING(table_name)
         JOIN information_schema.table_constraints c ON c.constraint_name=k.constraint_name""")[1:] == [
             "t\tid\tPRIMARY KEY"]
-    assert run(live, "TABLE information_schema.tables")[1:] == ["dsadb\tpublic\tt\tBASE TABLE"]
+    assert run(live, "TABLE information_schema.tables")[1:] == ["dsadb\tpublic\tt\tBASE TABLE\tYES"]
     run(live, """BEGIN; SAVEPOINT keep; DROP TABLE t; CREATE TABLE t(x BOOLEAN);
         INSERT INTO t VALUES(TRUE); ALTER TABLE t RENAME COLUMN x TO y;
         ROLLBACK TO keep; ALTER TABLE t RENAME TO scratch; ROLLBACK TO keep; COMMIT;""")

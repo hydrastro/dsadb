@@ -736,7 +736,10 @@ void db_finalize(db_stmt_t *stmt)
     {
         db_derived_t *d;
         /* Referencing queries borrow earlier definitions' tables. */
-        for (d = stmt->sources; d; d = d->next) db_finalize(d->query);
+        for (d = stmt->sources; d; d = d->next) {
+            db_finalize(d->query);
+            db_match_destroy(db, d->match);
+        }
         for (d = stmt->sources; d; d = d->next) db_table_destroy(db, d->table);
     }
     chunk = stmt->chunks;
@@ -1183,12 +1186,13 @@ static db_status_t check_execution(db_stmt_t *stmt)
         status = check_execution(d->query);
         if (status != DB_OK) return status;
         if (d->arm_label) continue;
-        for (i = 0; i < ds_vec_size(&d->table->columns); i++) {
+        /* MATCH_RECOGNIZE reads its query into a table of the query's shape. */
+        for (i = 0; i < ds_vec_size(&(d->match ? d->match->input_table : d->table)->columns); i++) {
             db_projection_t *p;
             db_column_t *c;
             int type;
             p = (db_projection_t *)ds_vec_at(&d->query->projections, i);
-            c = (db_column_t *)ds_vec_at(&d->table->columns, i);
+            c = (db_column_t *)ds_vec_at(&(d->match ? d->match->input_table : d->table)->columns, i);
             type = d->query->values_query ? p->values_type : p->program->type;
             if (type != DB_NULL && type != (int)c->type)
                 return db_fail(stmt->db, DB_TYPE, 0, "derived column type changed; use CAST");
@@ -1776,6 +1780,7 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offs
     const db_batch_t *batch;
     if (d->ready) return DB_OK;
     if (d->recursive) return materialize_recursive(s, d);
+    if (d->match) return db_match_materialize(s, d);
     status = db_execute_at(d->query, &s->clock_value);
     if (status != DB_OK) return status;
     d->exists = 0;
@@ -1822,6 +1827,53 @@ static size_t query_bound(db_derived_t *d, const db_value_t *key, int upper)
     return lo - d->nulls;
 }
 
+/* UNIQUE (query): true when no two rows without a NULL are equal, found
+ * by sorting those rows on all columns. Returns -1 when out of memory. */
+typedef struct unique_row {
+    const db_value_t *row;
+    size_t width;
+} unique_row_t;
+
+static int compare_unique_rows(const void *a, const void *b)
+{
+    const unique_row_t *x, *y;
+    size_t i;
+    int c;
+    x = (const unique_row_t *)a;
+    y = (const unique_row_t *)b;
+    for (i = 0; i < x->width; i++) {
+        c = db_compare_values(&x->row[i], &y->row[i]);
+        if (c) return c;
+    }
+    return 0;
+}
+
+static int unique_rows(db_derived_t *d)
+{
+    unique_row_t *rows;
+    const db_value_t *row;
+    size_t i, j, n, count, width;
+    int unique;
+    count = ds_vec_size(&d->table->rows);
+    width = ds_vec_size(&d->table->columns);
+    if (count < 2) return 1;
+    rows = (unique_row_t *)db_alloc(d->query->db, count * sizeof(*rows));
+    if (!rows) return -1;
+    for (i = n = 0; i < count; i++) {
+        row = db_slot(d->table, i)->row;
+        for (j = 0; j < width && row[j].type != DB_NULL; j++) {}
+        if (j < width) continue;
+        rows[n].row = row;
+        rows[n++].width = width;
+    }
+    qsort(rows, n, sizeof(*rows), compare_unique_rows);
+    unique = 1;
+    for (i = 1; unique && i < n; i++)
+        if (!compare_unique_rows(&rows[i - 1], &rows[i])) unique = 0;
+    db_free(d->query->db, rows);
+    return unique;
+}
+
 static db_status_t prepare_subquery(db_stmt_t *s, db_derived_t *d, size_t offset)
 {
     size_t count;
@@ -1848,6 +1900,9 @@ static db_status_t prepare_subquery(db_stmt_t *s, db_derived_t *d, size_t offset
                 for (j = 0; j < d->row_width && row[j].type != DB_NULL; j++) {}
                 if (j < d->row_width) d->nulls++;
             }
+        } else if (d->kind == SOURCE_UNIQUE) {
+            d->exists = unique_rows(d);
+            if (d->exists < 0) return db_alloc_error(s->db);
         } else if (d->kind == SOURCE_ANY || d->kind == SOURCE_ALL) {
             count = ds_vec_size(&d->table->rows);
             if (count > 1)
@@ -2033,7 +2088,7 @@ db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argumen
         }
         return DB_OK;
     }
-    if (d->kind == SOURCE_EXISTS) {
+    if (d->kind == SOURCE_EXISTS || d->kind == SOURCE_UNIQUE) {
         out->type = DB_BOOLEAN;
         out->u.basic.integer = d->exists;
         return DB_OK;
@@ -2122,13 +2177,15 @@ static db_status_t create_function(db_stmt_t *s)
                        db_is_trigger(*found) ? "trigger already exists" :
                        s->or_replace ? "not a function; cannot replace it" : "table already exists");
     if (!strncmp(s->view_text, "TRIGGER ", 8)) {
-        /* A trigger's table is a base table; its statements must compile. */
+        /* A trigger's table is a base table, or a view for INSTEAD OF; its
+         * statements must compile. */
         const char *subject;
         db_table_t **t;
         subject = ((db_column_t *)ds_vec_at(&s->columns, 0))->name;
         t = (db_table_t **)ds_rh_map_get(&db->catalog, &subject);
         if (!t) return db_fail(db, DB_NOT_FOUND, 0, "unknown table");
-        if ((*t)->view_text || (*t)->sequence) return db_fail(db, DB_TYPE, 0, "a trigger's table must be a base table");
+        if ((*t)->sequence || db_is_function(*t) || db_is_trigger(*t))
+            return db_fail(db, DB_TYPE, 0, "a trigger's table must be a base table");
         status = db_trigger_validate(db, s->view_text, *t);
         if (status != DB_OK) return status;
     }
@@ -2777,6 +2834,146 @@ static db_status_t end_implicit(db_t *db, int implicit, size_t mark, db_status_t
 
 /* A data change with triggers runs in a transaction of its own when none
  * is open, so the triggers' changes commit or roll back with it. */
+/* A change of rows of the view: compute every OLD and NEW row first, as
+ * the statement's sources must be read before anything is written, then
+ * fire the view's INSTEAD OF triggers for each. UPDATE and DELETE read the
+ * view as the statement's derived table; INSERT builds view rows from its
+ * VALUES or query. */
+typedef struct instead_row {
+    db_value_t *old_row, *new_row;
+} instead_row_t;
+
+static db_status_t instead_collect(db_stmt_t *stmt, ds_vec_t *pending)
+{
+    db_t *db;
+    db_table_t *t;
+    db_value_t value, values[DB_MAX_COLUMNS];
+    db_column_t *column;
+    db_target_t *target;
+    db_program_t *program;
+    const db_batch_t *batch;
+    instead_row_t item;
+    size_t i, j, width, count, source_row, slot;
+    db_status_t status;
+    db = stmt->db;
+    t = stmt->table;
+    width = ds_vec_size(&t->columns);
+    count = stmt->kind != ST_INSERT ? ds_vec_size(&t->rows) :
+            stmt->default_values ? 1 : ds_vec_size(&stmt->write_exprs) / stmt->insert_width;
+    batch = NULL;
+    source_row = 0;
+    status = DB_OK;
+    if (stmt->insert_source) {
+        status = db_execute_at(stmt->insert_source, &stmt->clock_value);
+        for (j = 0; status == DB_OK && j < stmt->insert_width; j++) {
+            target = ds_vec_size(&stmt->targets) ? (db_target_t *)ds_vec_at(&stmt->targets, j) : NULL;
+            column = (db_column_t *)ds_vec_at(&t->columns, target ? target->column : j);
+            if (stmt->insert_source->vectors[j].type != DB_NULL &&
+                !db_can_assign_type(stmt->insert_source->vectors[j].type, column->type))
+                status = db_fail(db, DB_TYPE, 0, "SELECT type differs from INSERT target");
+        }
+    }
+    for (i = 0; status == DB_OK; i++) {
+        if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
+        if (stmt->insert_source) {
+            if (!batch || source_row == batch->row_count) {
+                status = db_next(stmt->insert_source, &batch);
+                if (status == DB_DONE) { status = DB_OK; break; }
+                if (status != DB_ROW) break;
+                status = DB_OK;
+                source_row = 0;
+            }
+        } else if (i == count) break;
+        item.old_row = item.new_row = NULL;
+        if (stmt->kind != ST_INSERT) {
+            item.old_row = db_slot(t, i)->row;
+            if (!item.old_row) continue;
+            if (stmt->predicate) {
+                status = db_eval(stmt, stmt->predicate, item.old_row, &value);
+                if (status != DB_OK) break;
+                if (value.type == DB_NULL || !value.u.basic.integer) continue;
+            }
+        }
+        if (stmt->kind != ST_DELETE) {
+            memset(values, 0, sizeof(values));
+            if (item.old_row) memcpy(values, item.old_row, width * sizeof(values[0]));
+            for (j = 0; status == DB_OK && j < (stmt->kind == ST_UPDATE ? ds_vec_size(&stmt->targets) :
+                                                 stmt->insert_width); j++) {
+                target = ds_vec_size(&stmt->targets) ? (db_target_t *)ds_vec_at(&stmt->targets, j) : NULL;
+                slot = target ? target->column : j;
+                if (batch) status = db_vector_cell(db, &batch->columns[j], source_row, &values[slot]);
+                else {
+                    program = *(db_program_t **)ds_vec_at(&stmt->programs,
+                                                         stmt->kind == ST_UPDATE ? j : i * stmt->insert_width + j);
+                    status = db_eval(stmt, program, item.old_row, &values[slot]);
+                }
+            }
+            if (batch) source_row++;
+            if (status != DB_OK) break;
+            item.new_row = (db_value_t *)db_calloc(db, width, sizeof(*item.new_row));
+            if (!item.new_row) { status = db_alloc_error(db); break; }
+            for (j = 0; status == DB_OK && j < width; j++)
+                status = db_copy_cell(db, (db_column_t *)ds_vec_at(&t->columns, j), &values[j], &item.new_row[j]);
+            if (status != DB_OK) { db_row_destroy(db, item.new_row, width); break; }
+        }
+        if (ds_vec_push(pending, &item) != DS_OK) {
+            if (item.new_row) db_row_destroy(db, item.new_row, width);
+            status = db_alloc_error(db);
+        }
+    }
+    if (stmt->insert_source) db_reset(stmt->insert_source);
+    return status;
+}
+
+static db_status_t instead_rows(db_stmt_t *stmt)
+{
+    db_t *db;
+    ds_vec_t pending;
+    instead_row_t *item;
+    size_t i, width;
+    db_status_t status;
+    db = stmt->db;
+    width = ds_vec_size(&stmt->table->columns);
+    ds_vec_init(&pending, sizeof(instead_row_t), &db->context);
+    status = instead_collect(stmt, &pending);
+    for (i = 0; status == DB_OK && i < ds_vec_size(&pending); i++) {
+        if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
+        item = (instead_row_t *)ds_vec_at(&pending, i);
+        status = db_trigger_instead(stmt, stmt->instead, item->old_row, item->new_row);
+        if (status == DB_OK && stmt->returning)
+            status = db_return_row(stmt, item->new_row ? item->new_row : item->old_row);
+    }
+    if (status == DB_OK) stmt->changes = ds_vec_size(&pending);
+    for (i = 0; i < ds_vec_size(&pending); i++) {
+        item = (instead_row_t *)ds_vec_at(&pending, i);
+        if (item->new_row) db_row_destroy(db, item->new_row, width);
+    }
+    ds_vec_destroy(&pending);
+    return status;
+}
+
+static db_status_t execute_instead(db_stmt_t *stmt)
+{
+    db_t *db;
+    db_status_t status;
+    size_t mark;
+    int implicit;
+    db = stmt->db;
+    if (db->trigger_depth >= DB_MAX_TRIGGER_DEPTH) return db_fail(db, DB_LIMIT, 0, "triggers nested too deeply");
+    status = db_trigger_begin(stmt);
+    if (status != DB_OK) return status;
+    implicit = begin_implicit(db);
+    mark = ds_vec_size(&db->journal);
+    db->trigger_depth++;
+    stmt->changes = 0;
+    status = instead_rows(stmt);
+    db->trigger_depth--;
+    db_trigger_finish(stmt);
+    status = end_implicit(db, implicit, mark, status);
+    if (status != DB_OK) stmt->changes = 0;
+    return status;
+}
+
 static db_status_t execute_write(db_stmt_t *stmt)
 {
     db_t *db;
@@ -2784,7 +2981,17 @@ static db_status_t execute_write(db_stmt_t *stmt)
     size_t mark;
     int implicit;
     db = stmt->db;
-    if (db->has_triggers && ((stmt->kind == ST_DROP && !stmt->drop_view && !stmt->drop_sequence) ||
+    if (stmt->view_table && (stmt->instead || db->has_triggers)) {
+        /* Triggers created or dropped since prepare may change who does it. */
+        int instead;
+        instead = db_view_instead(db, stmt->view_name, stmt->kind == ST_INSERT ? DB_EVENT_INSERT :
+                                  stmt->kind == ST_UPDATE ? DB_EVENT_UPDATE : DB_EVENT_DELETE, &status);
+        if (status != DB_OK) return status;
+        if (instead != (stmt->instead != 0))
+            return db_fail(db, DB_STATE, 0, "the view's INSTEAD OF triggers changed; prepare again");
+        if (instead) return execute_instead(stmt);
+    }
+    if (db->has_triggers && ((stmt->kind == ST_DROP && !stmt->drop_sequence) ||
                              stmt->kind == ST_RENAME_TABLE)) {
         char subject[64];
         if (strlen(stmt->table_name) >= sizeof(subject)) return write_changes(stmt);

@@ -304,6 +304,48 @@ static db_status_t function_parameter(db_stmt_t *s, db_expr_t *expr)
     return DB_OK;
 }
 
+/* In a statement that changes a view, a name is one of the view's
+ * columns and stands for its base-table expression. The expression is
+ * put in place before binding, so the planners see base columns. */
+static db_status_t view_rewrite(db_stmt_t *s, db_expr_t *e, size_t depth)
+{
+    db_expr_t *arg, *next;
+    db_status_t status;
+    size_t i;
+    if (!e || e->base) return DB_OK;
+    if (depth >= s->db->config.max_expression_depth)
+        return db_fail(s->db, DB_LIMIT, e->offset, "expression tree depth limit exceeded");
+    if (e->op == OP_ROW_ID) return db_fail(s->db, DB_TYPE, e->offset, "a view has no stored ROW_ID");
+    if (e->op == OP_COLUMN && e->name) {
+        if (!e->qualifier || !strcmp(e->qualifier, s->view_name))
+            for (i = 0; i < s->view_count; i++)
+                if (!strcmp(s->view_columns[i].name, e->name)) {
+                    next = e->next;
+                    *e = *s->view_columns[i].expr;
+                    e->next = next;
+                    return DB_OK;
+                }
+        return db_fail(s->db, DB_NOT_FOUND, e->offset, "unknown column");
+    }
+    for (arg = e->left; arg; arg = arg->next) {
+        status = view_rewrite(s, arg, depth + 1);
+        if (status != DB_OK) return status;
+    }
+    return view_rewrite(s, e->right, depth + 1);
+}
+
+static db_status_t view_statement(db_stmt_t *s)
+{
+    db_status_t status;
+    size_t i;
+    status = view_rewrite(s, s->where, 0);
+    for (i = 0; status == DB_OK && i < ds_vec_size(&s->write_exprs); i++)
+        status = view_rewrite(s, *(db_expr_t **)ds_vec_at(&s->write_exprs, i), 0);
+    for (i = 0; status == DB_OK && i < ds_vec_size(&s->projections); i++)
+        status = view_rewrite(s, ((db_projection_t *)ds_vec_at(&s->projections, i))->expr, 0);
+    return status;
+}
+
 static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
                         size_t depth, int allow_aggregates)
 {
@@ -311,6 +353,7 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
     db_status_t status;
     if (depth >= s->db->config.max_expression_depth)
         return db_fail(s->db, DB_LIMIT, expr->offset, "expression tree depth limit exceeded");
+
     if (expr->op == OP_STAR)
         return db_fail(s->db, DB_SYNTAX, expr->offset, "wildcard requires a select-list item");
     if (expr->op == OP_WINDOW) {
@@ -414,12 +457,41 @@ int db_same_program(db_program_t *a, db_program_t *b)
     return same_program(a, b);
 }
 
+/* Targets named through a view become the base columns they show; a
+ * computed view column cannot be written. */
+static db_status_t view_targets(db_stmt_t *stmt)
+{
+    db_target_t *target;
+    db_expr_t *expr;
+    size_t i, j;
+    char message[160];
+    for (i = 0; i < ds_vec_size(&stmt->targets); i++) {
+        target = (db_target_t *)ds_vec_at(&stmt->targets, i);
+        for (j = 0; j < stmt->view_count; j++)
+            if (!strcmp(stmt->view_columns[j].name, target->name)) break;
+        if (j == stmt->view_count)
+            return db_fail(stmt->db, DB_NOT_FOUND, target->offset, "unknown target column");
+        expr = stmt->view_columns[j].expr;
+        if (expr->op != OP_COLUMN) {
+            sprintf(message, "column %.48s of view %.48s is not updatable", target->name, stmt->view_name);
+            return db_fail(stmt->db, DB_CONSTRAINT, target->offset, message);
+        }
+        target->name = expr->name;
+    }
+    return DB_OK;
+}
+
 static db_status_t bind_targets(db_stmt_t *stmt)
 {
     size_t i, j, count, width;
     db_column_t *columns;
     db_target_t *target;
     unsigned char assigned[DB_MAX_COLUMNS];
+    db_status_t status;
+    if (stmt->view_columns) {
+        status = view_targets(stmt);
+        if (status != DB_OK) return status;
+    }
     width = ds_vec_size(&stmt->table->columns);
     count = ds_vec_size(&stmt->targets);
     if (stmt->kind == ST_INSERT && (stmt->default_values || (count && count < width))) {
@@ -596,7 +668,11 @@ static db_status_t expand_star(db_stmt_t *s)
                 status = append_column(s, &out, v->column, NULL, v->slot, p->star_edits);
             }
         } else {
-            if (!name || strcmp(s->alias, name) == 0) {
+            if (s->view_columns && (!name || strcmp(s->view_name, name) == 0)) {
+                /* RETURNING * through a view lists the view's columns. */
+                qualifier_found = 1;
+                status = append_columns(s, &out, s->view_table, s->view_name, p->star_edits);
+            } else if (!name || strcmp(s->alias, name) == 0) {
                 qualifier_found = 1;
                 status = append_columns(s, &out, s->table, s->alias, p->star_edits);
             }
@@ -1610,12 +1686,14 @@ static db_status_t describe_plan(db_stmt_t *s)
         if (join->output_filters) n += strlen(" | FILTER JOIN OUTPUT");
     }
     for (source = s->sources; source; source = source->next)
-        n += strlen(" | MATERIALIZE  []") + strlen(source->arm_label ? source->arm_label : source->table->name) + strlen(source->query->plan);
+        n += strlen(" | MATCH_RECOGNIZE  []") + strlen(source->arm_label ? source->arm_label : source->table->name) +
+             strlen(source->query->plan);
     s->plan = (char *)db_arena_alloc(s, n);
     if (!s->plan) return db_alloc_error(s->db);
     strcpy(s->plan, access);
     for (source = s->sources; source; source = source->next) {
-        strcat(s->plan, source->arm_label ? " | " : source->query->function_name ? " | CALL " : " | MATERIALIZE ");
+        strcat(s->plan, source->arm_label ? " | " : source->query->function_name ? " | CALL " :
+                        source->match ? " | MATCH_RECOGNIZE " : " | MATERIALIZE ");
         strcat(s->plan, source->arm_label ? source->arm_label : source->table->name);
         strcat(s->plan, " [");
         strcat(s->plan, source->query->plan);
@@ -2560,12 +2638,13 @@ static db_status_t generated_program(db_stmt_t *s, db_expr_t *expr, size_t colum
     return DB_OK;
 }
 
-static db_status_t compile_checks(db_stmt_t *s, db_expr_t **exprs)
+static db_status_t base_checks(db_stmt_t *s, db_expr_t **exprs)
 {
     db_check_program_t entry;
     db_generated_program_t g;
     size_t i, n;
     db_status_t status;
+    memset(&entry, 0, sizeof(entry));
     n = ds_vec_size(&s->table->checks);
     for (i = 0; i < n; i++) {
         entry.name = ((db_check_t *)ds_vec_at(&s->table->checks, i))->name;
@@ -2580,6 +2659,26 @@ static db_status_t compile_checks(db_stmt_t *s, db_expr_t **exprs)
         if (ds_vec_push(&s->generated, &g) != DS_OK) return db_alloc_error(s->db);
     }
     return DB_OK;
+}
+
+/* The base table's rules, then WITH CHECK OPTION: each view's condition
+ * must hold for the new row, innermost view first. */
+static db_status_t compile_checks(db_stmt_t *s, db_expr_t **exprs)
+{
+    db_check_program_t entry;
+    db_status_t status;
+    size_t i;
+    status = base_checks(s, exprs);
+    memset(&entry, 0, sizeof(entry));
+    entry.view_option = 1;
+    for (i = 0; status == DB_OK && i < s->view_check_count; i++) {
+        entry.name = s->view_checks[i].view;
+        s->binding_row = 1;
+        status = program_new(s, s->view_checks[i].cond, &entry.program, 0, 0);
+        s->binding_row = 0;
+        if (status == DB_OK && ds_vec_push(&s->checks, &entry) != DS_OK) status = db_alloc_error(s->db);
+    }
+    return status;
 }
 
 /* MERGE: bind the target, resolve each clause's columns against it, check
@@ -2705,6 +2804,11 @@ db_status_t db_compile(db_stmt_t *s)
         } else if (s->left_derived) {
             s->table = s->left_derived->table;
             s->left_width = ds_vec_size(&s->table->columns);
+        } else if (s->instead) {
+            /* INSERT through INSTEAD OF triggers builds rows of the view. */
+            s->table = s->view_table;
+            s->table->plan_refs++;
+            s->left_width = ds_vec_size(&s->table->columns);
         } else {
             status = bind_table(s, s->table_name, s->info, &s->table, &s->left_width);
             if (status != DB_OK) return status;
@@ -2736,6 +2840,10 @@ db_status_t db_compile(db_stmt_t *s)
     }
     if (s->star) {
         status = expand_star(s);
+        if (status != DB_OK) return status;
+    }
+    if (s->view_columns) {
+        status = view_statement(s);
         if (status != DB_OK) return status;
     }
     status = expand_all_keys(s);

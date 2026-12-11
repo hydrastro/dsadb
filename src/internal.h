@@ -68,6 +68,7 @@ typedef struct db_value {
         struct db_window *window;         /* Bound window call (OP_WINDOW). */
         struct db_program *program;       /* Phase-one input (OP_SLOT). */
         struct db_call *call;             /* OP_CALL: an SQL-invoked function. */
+        struct db_pattern_ref *pattern;   /* OP_MR_*: which row of the match. */
     } u;
 } db_value_t;
 
@@ -255,6 +256,13 @@ typedef enum db_op {
     OP_SAMPLE,
     /* A user function: operands are its arguments; value.u.call has the body. */
     OP_CALL,
+    /* (start, end or interval) OVERLAPS (start, end or interval): four operands. */
+    OP_OVERLAPS,
+    /* Row pattern recognition (MATCH_RECOGNIZE), no operands; value.u.pattern
+     * locates a row of the match: a column of it, whether it exists, its
+     * variable, the match number, or an aggregate over the variable's rows.
+     * OP_MR_NAV is FIRST, LAST, PREV or NEXT before it is rewritten. */
+    OP_MR_COLUMN, OP_MR_EXISTS, OP_MR_CLASSIFIER, OP_MR_MATCH_NUMBER, OP_MR_AGG, OP_MR_NAV,
     OP_PAIR,                       /* Binary set function arguments (Y, X). */
     OP_NEXTVAL, OP_CURRVAL, OP_SETVAL,
     OP_SUBQUERY,
@@ -294,7 +302,36 @@ typedef struct db_expr {
     size_t index;
     size_t offset;
     size_t window_slot;            /* One-based phase-one slot of a window operand. */
+    int base;                      /* A column of an updatable view's base table. */
+    int final;                     /* FINAL navigation or aggregate in MEASURES. */
 } db_expr_t;
+
+/* A row of a pattern match: rows mapped to the variables in mask, up to
+ * the current row (RUNNING) or the match's end (FINAL); the offset-th from
+ * the first or last of them, then moved by physical rows (PREV/NEXT). */
+typedef struct db_pattern_ref {
+    unsigned long mask;
+    int last, final;
+    size_t offset;
+    long physical;
+    size_t column;                 /* OP_MR_COLUMN */
+    int type;
+    db_aggregate_kind_t kind;      /* OP_MR_AGG */
+    struct db_program *argument;   /* OP_MR_AGG: NULL for COUNT(*) */
+} db_pattern_ref_t;
+
+/* A column of an updatable view that a data change goes through: a base
+ * column when expr is a base-marked OP_COLUMN, otherwise computed. */
+typedef struct db_view_column {
+    const char *name;
+    db_expr_t *expr;
+} db_view_column_t;
+
+/* A view's condition that a new row must satisfy, base-marked. */
+typedef struct db_view_check {
+    const char *view;
+    db_expr_t *cond;
+} db_view_check_t;
 
 /* Window functions. A query with OVER buffers one tuple per input row:
  * the ordinary result cells, then phase-one inputs (arguments, partition
@@ -468,7 +505,7 @@ typedef struct db_join_key {
 /* A nested query owns a private, unindexed result relation. The parent
  * numbers its placeholders in SQL order, interleaved with local ones. */
 typedef enum db_source_kind {
-    SOURCE_TABLE, SOURCE_SCALAR, SOURCE_EXISTS, SOURCE_ANY, SOURCE_ALL
+    SOURCE_TABLE, SOURCE_SCALAR, SOURCE_EXISTS, SOURCE_ANY, SOURCE_ALL, SOURCE_UNIQUE
 } db_source_kind_t;
 
 /* SEARCH and CYCLE clauses of a WITH RECURSIVE query (SQL:2023 7.18,
@@ -482,8 +519,10 @@ typedef struct db_search_cycle {
     db_value_t cycle_value, default_value;
 } db_search_cycle_t;
 
+struct db_match;
 typedef struct db_derived {
     const char *arm_label;         /* Compound query inputs have a cursor, no private table. */
+    struct db_match *match;        /* MATCH_RECOGNIZE over the query's rows. */
     db_source_kind_t kind;
     db_op_t comparison;
     size_t nulls;
@@ -499,6 +538,64 @@ typedef struct db_derived {
     db_table_t *table;
     size_t preceding, parameters;
 } db_derived_t;
+
+/* MATCH_RECOGNIZE (SQL:2016 row pattern recognition, R010). The derived
+ * source's query reads the input rows; ctx compiles DEFINE and MEASURES
+ * over the input's columns; the pattern is a backtracking program. */
+#define DB_MAX_PATTERN_VARS 30
+enum { MATCH_ONE_ROW, MATCH_ALL_ROWS, MATCH_ALL_OMIT_EMPTY, MATCH_ALL_UNMATCHED };
+enum { SKIP_PAST_LAST, SKIP_NEXT_ROW, SKIP_TO_FIRST, SKIP_TO_LAST };
+
+typedef struct db_match_key {
+    size_t column;
+    int descending, nulls_first;
+} db_match_key_t;
+
+struct db_pattern;
+typedef struct db_match {
+    db_stmt_t *ctx;
+    db_table_t *input_table;       /* The input's columns, ctx's table. */
+    size_t partition[DB_MAX_COLUMNS], partition_count;
+    db_match_key_t order[DB_MAX_COLUMNS];
+    size_t order_count;
+    size_t measure_count;
+    db_program_t *measures[DB_MAX_COLUMNS];
+    char *measure_names[DB_MAX_COLUMNS];
+    size_t var_count, subset_count;
+    char var_names[DB_MAX_PATTERN_VARS][64];
+    char subset_names[DB_MAX_PATTERN_VARS][64];
+    unsigned long subset_masks[DB_MAX_PATTERN_VARS];
+    db_program_t *define[DB_MAX_PATTERN_VARS];
+    unsigned char local[DB_MAX_PATTERN_VARS]; /* DEFINE reads only the row and its neighbours. */
+    struct db_pattern *pattern;
+    int rows, skip;
+    unsigned long skip_mask;
+    /* Output columns: an input column, or measure i as DB_NONE - i. */
+    size_t output[2 * DB_MAX_COLUMNS], output_count;
+    size_t stack_size;             /* ctx's stack, grown as expressions are added. */
+} db_match_t;
+
+/* The match being built or reported. Positions are into the partition. */
+typedef struct db_match_state {
+    db_value_t **rows;
+    size_t count;
+    size_t start, end;             /* Mapped rows. */
+    size_t current;                /* RUNNING sees mapped rows up to this one. */
+    unsigned char *classes;        /* Variable of each mapped row, from start. */
+    unsigned long match_number;
+    const db_match_t *match;
+    db_value_t *scratch;           /* Evaluation stack for aggregate arguments. */
+} db_match_state_t;
+
+db_status_t db_pattern_parse(db_t *db, const char *text, size_t size, db_match_t *m, size_t *error_at);
+void db_pattern_free(db_t *db, struct db_pattern *pattern);
+int db_pattern_excludes(const struct db_pattern *pattern);
+db_status_t db_match_materialize(db_stmt_t *s, db_derived_t *d);
+void db_match_destroy(db_t *db, db_match_t *m);
+db_status_t db_match_type(db_stmt_t *s, const db_instruction_t *ins, int *out);
+void db_match_column(const db_match_t *m, size_t measure, db_column_t *out);
+void db_match_locality(db_match_t *m);
+db_status_t db_match_value(db_stmt_t *s, const db_instruction_t *ins, db_value_t *out);
 
 typedef struct db_join {
     db_derived_t *derived;
@@ -629,6 +726,7 @@ typedef struct db_merge_clause {
 typedef struct db_check_program {
     const char *name;
     db_program_t *program;
+    int view_option;               /* A view's WITH CHECK OPTION: only TRUE passes. */
 } db_check_program_t;
 
 typedef struct db_upsert_set {
@@ -895,6 +993,17 @@ struct db_stmt {
     int drop_view;                 /* DROP VIEW rather than DROP TABLE. */
     int drop_function;             /* DROP FUNCTION (a view-like catalog entry). */
     int drop_trigger;              /* DROP TRIGGER */
+    int instead;                   /* The view's INSTEAD OF triggers do it: the event. */
+    struct db_match_state *match_state; /* MATCH_RECOGNIZE: the match being evaluated. */
+    /* INSERT, UPDATE or DELETE through an updatable view: names resolve to
+     * the view's columns, base-marked expressions to the base table's. */
+    db_view_column_t *view_columns;
+    size_t view_count;
+    char *view_name;
+    db_table_t *view_table;
+    db_expr_t *view_where;         /* Every level's condition, base-marked. */
+    db_view_check_t *view_checks;  /* What WITH CHECK OPTION requires, innermost view first. */
+    size_t view_check_count;
     struct db_trigger_set *triggers; /* Triggers firing for this execution. */
     /* The body of an SQL-invoked function: its parameters are the
      * statement's parameters, referenced by name. */
@@ -1240,6 +1349,9 @@ typedef struct db_signature {
     const char *access;            /* CONTAINS SQL, READS SQL DATA or NO SQL */
 } db_signature_t;
 db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *out);
+/* Whether a view is updatable: columns or expressions of one table or
+ * updatable view, with no grouping, DISTINCT or subquery. */
+db_status_t db_view_updatable(db_t *db, const db_table_t *view, int *updatable);
 
 /* Triggers (SQL:2023 11.49): view-like catalog entries whose text starts
  * with "TRIGGER " and whose one column is named after the subject table. */
@@ -1257,7 +1369,7 @@ typedef struct db_trigger_step {
     char message[128];
 } db_trigger_step_t;
 typedef struct db_trigger_def {
-    int before, row, events;
+    int before, instead, row, events;
     size_t column_count;           /* UPDATE OF columns */
     char columns[DB_MAX_COLUMNS][64];
     char table[64];                /* ON table as written */
@@ -1289,6 +1401,9 @@ db_status_t db_trigger_statement(db_stmt_t *s, int before);
 db_status_t db_trigger_before_row(db_stmt_t *s, int event, const unsigned char *assigned,
                                   const db_value_t *old_row, db_value_t *new_row);
 db_status_t db_trigger_after(db_stmt_t *s, size_t mark);
+/* Whether a view has an INSTEAD OF trigger for an event. */
+int db_view_instead(db_t *db, const char *view, int event, db_status_t *status);
+db_status_t db_trigger_instead(db_stmt_t *s, int event, const db_value_t *old_row, db_value_t *new_row);
 void db_trigger_finish(db_stmt_t *s);
 db_status_t db_trigger_begin(db_stmt_t *s);
 int db_merge_events(const db_stmt_t *s, unsigned char *assigned);

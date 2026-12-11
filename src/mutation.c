@@ -259,6 +259,10 @@ db_status_t db_check_row(db_stmt_t *s, const db_value_t *row)
         check = (db_check_program_t *)ds_vec_at(&s->checks, i);
         status = db_eval(s, check->program, row, &result);
         if (status != DB_OK) return status;
+        if (check->view_option && (result.type == DB_NULL || !result.u.basic.integer)) {
+            sprintf(message, "new row violates WITH CHECK OPTION of view %.48s", check->name);
+            return db_fail(s->db, DB_CONSTRAINT, 0, message);
+        }
         if (result.type != DB_NULL && !result.u.basic.integer) {
             sprintf(message, "CHECK constraint failed: %.63s", check->name);
             return db_fail(s->db, DB_CONSTRAINT, 0, message);

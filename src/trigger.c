@@ -94,7 +94,7 @@ static db_status_t loaded(db_t *db, trigger_run_t *r)
 {
     if (r->def) return DB_OK;
     r->text = db_copy(db, r->entry->view_text, strlen(r->entry->view_text));
-    r->def = (db_trigger_def_t *)db_alloc(db, sizeof(*r->def));
+    r->def = (db_trigger_def_t *)db_calloc(db, 1, sizeof(*r->def));
     if (!r->text || !r->def) return db_alloc_error(db);
     return db_trigger_parse(db, r->text, r->def);
 }
@@ -355,6 +355,55 @@ static int statement_events(const db_stmt_t *s, unsigned char *assigned)
     return db_merge_events(s, assigned);
 }
 
+/* Whether one of the view's triggers is INSTEAD OF the event. */
+int db_view_instead(db_t *db, const char *view, int event, db_status_t *status)
+{
+    db_trigger_def_t *def;
+    db_table_t *t;
+    size_t cursor;
+    const void *key;
+    void *entry;
+    int found;
+    *status = DB_OK;
+    def = NULL;
+    found = 0;
+    cursor = 0;
+    while (!found && ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        t = *(db_table_t **)entry;
+        if (!db_is_trigger(t) || strcmp(((db_column_t *)ds_vec_at(&t->columns, 0))->name, view)) continue;
+        if (!def && !(def = (db_trigger_def_t *)db_alloc(db, sizeof(*def)))) {
+            *status = db_alloc_error(db);
+            break;
+        }
+        *status = db_trigger_parse(db, t->view_text, def);
+        if (*status != DB_OK) break;
+        found = def->instead && (def->events & event);
+    }
+    db_free(db, def);
+    return found;
+}
+
+/* A row of the view the statement changes: its INSTEAD OF triggers for
+ * the event, in name order. */
+db_status_t db_trigger_instead(db_stmt_t *s, int event, const db_value_t *old_row, db_value_t *new_row)
+{
+    trigger_run_t *r;
+    db_status_t status;
+    for (r = s->triggers->runs; r; r = r->next) {
+        if (r->subject != s->view_table) continue;
+        status = loaded(s->db, r);
+        if (status != DB_OK) return status;
+        if (!r->def->instead || !(r->def->events & event)) continue;
+        status = prepare_run(s->db, r);
+        if (status == DB_OK) status = fire(s->db, r, old_row, new_row);
+        if (status != DB_OK) {
+            db_prefix_error(s->db, "trigger", r->name, 0);
+            return status;
+        }
+    }
+    return DB_OK;
+}
+
 db_status_t db_trigger_statement(db_stmt_t *s, int before)
 {
     trigger_run_t *r;
@@ -570,9 +619,12 @@ db_status_t db_trigger_validate(db_t *db, const char *text, db_table_t *subject)
     r->subject = subject;
     r->entry = NULL;
     r->text = db_copy(db, text, strlen(text));
-    r->def = (db_trigger_def_t *)db_alloc(db, sizeof(*r->def));
+    r->def = (db_trigger_def_t *)db_calloc(db, 1, sizeof(*r->def));
     if (!r->text || !r->def) { run_free(db, r); return db_alloc_error(db); }
     status = db_trigger_parse(db, r->text, r->def);
+    if (status == DB_OK && r->def->instead != (subject->view_text != NULL))
+        status = db_fail(db, DB_TYPE, 0, r->def->instead ? "an INSTEAD OF trigger's table must be a view" :
+                         "a trigger's table must be a base table");
     for (i = 0; status == DB_OK && i < r->def->column_count; i++)
         if (column_index(subject, r->def->columns[i]) < 0)
             status = db_fail(db, DB_NOT_FOUND, 0, "unknown UPDATE OF column");

@@ -1,3 +1,86 @@
+# 0.74.0 — MATCH_RECOGNIZE
+
+- Add row pattern recognition in FROM (SQL:2016 R010): `MATCH_RECOGNIZE
+  (PARTITION BY ... ORDER BY ... MEASURES ... {ONE ROW | ALL ROWS} PER
+  MATCH ... AFTER MATCH SKIP ... PATTERN (...) SUBSET ... DEFINE ...)`.
+  Patterns compile to a backtracking program (src/match.c) with
+  alternation, grouping, greedy and reluctant quantifiers, anchors,
+  PERMUTE and exclusions, matched in the standard's preference order; an
+  empty iteration of an unbounded repetition is not repeated.
+- DEFINE and MEASURES read pattern variables through FIRST, LAST, PREV,
+  NEXT (also compound), CLASSIFIER, MATCH_NUMBER and COUNT, SUM, AVG, MIN
+  and MAX, with RUNNING and FINAL semantics. They are rewritten into
+  operand-less operators that locate rows of the match being built.
+- ALL ROWS PER MATCH with SHOW or OMIT EMPTY MATCHES or WITH UNMATCHED
+  ROWS; every AFTER MATCH SKIP option. The output is a derived table that
+  joins, groups and can be used in views; EXPLAIN names it.
+- Conditions that read only the tested row and its neighbours are cached
+  per row and variable, which makes failing patterns several times faster.
+- Fix: operators without operands inside CASE and COALESCE got a bogus
+  child link in lazily evaluated programs.
+- Compare random patterns, conditions and measures with an independent
+  Python model (tests/match.py), mutation-test the matcher and parser, and
+  sweep allocation failures in C.
+
+# 0.73.0 — INSTEAD OF triggers
+
+- Add `CREATE TRIGGER ... INSTEAD OF {INSERT | UPDATE | DELETE} ON view`
+  (SQL:2023 T213): row triggers that replace a change to a view, so any
+  view, grouped or joined, can take INSERT, UPDATE and DELETE. UPDATE and
+  DELETE read the view as the statement's derived table and fire for each
+  row their WHERE accepts, with OLD the row and UPDATE's NEW the row with
+  the SET list applied; INSERT builds NEW rows of the view from VALUES or
+  a query. All rows are computed before any trigger fires. RETURNING and
+  the changed-row count work; the statement and its triggers are atomic.
+- A trigger for the event takes precedence over automatic updating. Column
+  lists, FOR EACH STATEMENT and transition tables are refused for INSTEAD
+  OF triggers, and BEFORE and AFTER triggers stay on base tables.
+- DROP VIEW drops a view's triggers; renaming keeps them. Statements
+  prepared through a view fail with `DB_STATE` when an INSTEAD OF trigger
+  for their event appears or goes.
+- `information_schema.triggers` reports `INSTEAD OF`; `information_schema.
+  views` gains `is_trigger_updatable`, `is_trigger_deletable` and
+  `is_trigger_insertable_into`.
+- Fix: a trigger definition whose parse failed before it began (out of
+  memory) was freed with an uninitialized step count.
+- Compare random INSTEAD OF triggers on filtered, grouped and joined views
+  with SQLite (tests/instead.py), mutation-test the new code, and sweep
+  allocation failures, prepared statements and log replay in C.
+
+# 0.72.0 — updatable views and WITH CHECK OPTION
+
+- INSERT, UPDATE and DELETE (with RETURNING) work through views that
+  select columns or expressions from one table or updatable view, with an
+  optional WHERE (SQL:2023 simply updatable views). Names map to the view's base
+  expressions before binding, so index lookups and other plans see base
+  columns; each level's condition joins the WHERE; INSERT without a column
+  list fills the view's columns and others take their defaults; computed
+  columns are read-only. Views over views compose.
+- Add `WITH [CASCADED | LOCAL] CHECK OPTION` (F311-04, F751): new rows
+  must satisfy the conditions the option covers, checked innermost view
+  first as PostgreSQL does, or the statement fails naming the view.
+  The option is stored after the query text, so no format change.
+- `information_schema.views` reports `check_option`, `is_updatable` and a
+  new `is_insertable_into`; `information_schema.tables` gains
+  `is_insertable_into`, and `view_definition` omits the check option.
+- Statements prepared through a view record every view they expanded and
+  fail with `DB_STATE` when one is replaced or dropped.
+- Compare random chains of updatable views, with LOCAL and CASCADED
+  options, against SQLite running the equivalent base-table statements
+  (tests/views.py), mutation-test the view code, and sweep allocation
+  failures and log replay in C.
+
+# 0.71.0 — OVERLAPS and UNIQUE predicates
+
+- Add `(start, end) OVERLAPS (start, end)` for DATE, TIME and TIMESTAMP
+  periods whose ends may be intervals (SQL:2023 8.14, F053), evaluated by
+  the standard's formula under three-valued logic.
+- Add the `UNIQUE (query)` predicate (8.11, F291), plain or correlated:
+  rows without NULLs are sorted on all columns and compared.
+- `ABS` accepts year-month and day-time intervals.
+- Compare OVERLAPS with a Python model and UNIQUE with Python over random
+  tables (tests/predicates.py), and mutation-test both.
+
 # 0.70.0 — triggers
 
 - Add `CREATE TRIGGER` and `DROP TRIGGER [IF EXISTS]` (SQL:2023 T211–T217

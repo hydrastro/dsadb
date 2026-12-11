@@ -1,4 +1,4 @@
-# DSA DB 0.70.0
+# DSA DB 0.74.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -13,6 +13,89 @@ for parallel reads. For remote hosts, see the [network benchmark guide](bench/ne
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### Row pattern recognition (MATCH_RECOGNIZE)
+
+```sql
+SELECT * FROM ticker MATCH_RECOGNIZE (
+  PARTITION BY symbol ORDER BY day
+  MEASURES strt.day AS start_day, LAST(down.day) AS bottom, LAST(up.day) AS end_day,
+           COUNT(*) AS days, AVG(price) AS mean, MATCH_NUMBER() AS match
+  ONE ROW PER MATCH
+  AFTER MATCH SKIP TO LAST up
+  PATTERN (strt down+ up+)
+  DEFINE down AS down.price < PREV(down.price),
+         up AS up.price > PREV(up.price)
+) AS mr;
+
+SELECT symbol, day, price, step, run_length FROM ticker MATCH_RECOGNIZE (
+  PARTITION BY symbol ORDER BY day
+  MEASURES CLASSIFIER() AS step, FINAL COUNT(*) AS run_length
+  ALL ROWS PER MATCH
+  PATTERN (flat{2,}? | PERMUTE(rise, fall) {- noise -}*)
+  SUBSET move = (rise, fall)
+  DEFINE flat AS price = PREV(price), rise AS price > PREV(price),
+         fall AS price < PREV(price), noise AS COUNT(move.*) < 2
+) AS mr;
+```
+
+`table MATCH_RECOGNIZE (...) [AS] name` (SQL:2016 and SQL:2023 R010)
+finds runs of rows that match a regular expression over pattern
+variables, in each partition in ORDER BY order. A variable matches a row
+when its DEFINE condition is true with the row mapped to it; undefined
+variables match any row. PATTERN takes concatenation, `|`, grouping,
+`*`, `+`, `?`, `{n}`, `{n,}`, `{,m}` and `{n,m}`, each reluctant with a
+trailing `?`, the anchors `^` and `$`, `PERMUTE(...)` and exclusion
+`{- ... -}`; alternatives and repetitions are tried in the standard's
+preference order, as by a backtracking regular expression engine.
+`SUBSET u = (a, b)` names a union of variables.
+
+In DEFINE and MEASURES, `a.col` is the column of the last row mapped to
+`a`, and a bare column the last row so far (in DEFINE, the row being
+tested). `FIRST(expr [, n])` and `LAST(expr [, n])` read the n-th row of a
+variable from the start or the end of the match, `PREV(expr [, n])` and
+`NEXT(expr [, n])` move n rows from it, also around FIRST and LAST; an
+expression is NULL when there is no such row. `CLASSIFIER()` gives the
+variable of a row, `MATCH_NUMBER()` numbers the partition's matches, and
+COUNT (also `COUNT(a.*)`), SUM, AVG, MIN and MAX aggregate a variable's
+rows. In MEASURES these see the match up to the row being reported
+(RUNNING) unless marked FINAL, which sees the whole match.
+
+ONE ROW PER MATCH (the default) returns the PARTITION BY columns and the
+measures; ALL ROWS PER MATCH returns every row of every match: the
+PARTITION BY and ORDER BY columns, the measures, then the input's other
+columns. ALL ROWS PER MATCH shows empty matches as one row unless OMIT
+EMPTY MATCHES; WITH UNMATCHED ROWS adds the rows no match covers, with
+NULL measures. AFTER MATCH SKIP PAST LAST ROW (the default), TO NEXT ROW,
+TO FIRST v and TO [LAST] v choose where the next match may start; a skip
+to a variable the match did not use, or back to its first row, fails
+with DB_STATE. Unquoted variable names fold to lower case, so CLASSIFIER
+returns them in lower case. The input is any table, view or derived table
+(the first FROM item, joined with others afterwards); the output is a
+derived table, so it can be filtered, grouped, joined and used in views.
+Conditions that read only the tested row and its neighbours are computed
+once per row and variable; others are evaluated on every attempt, and a
+match attempt stops with DB_LIMIT after four million steps. DEFINE and
+MEASURES take no subqueries, parameters or window functions.
+
+### OVERLAPS and UNIQUE predicates
+
+```sql
+SELECT * FROM bookings a JOIN bookings b ON a.room = b.room AND a.id < b.id
+WHERE (a.starts, a.ends) OVERLAPS (b.starts, b.ends);
+SELECT (TIMESTAMP '2026-01-01 10:00:00', INTERVAL '2' HOUR) OVERLAPS (slot_start, slot_end);
+SELECT dept FROM staff s WHERE UNIQUE (SELECT email FROM staff t WHERE t.dept = s.dept);
+SELECT ABS(TIMESTAMP '2026-01-01 00:00:00' - TIMESTAMP '2026-01-03 12:00:00');   -- 2 12:00:00
+```
+
+`(start, end) OVERLAPS (start, end)` (SQL:2023 8.14, F053) compares two
+periods of DATE, TIME or TIMESTAMP values; either end may be written
+first, or given as an interval from the start. Each period runs from its
+smaller end, and the result follows the standard's definition under
+three-valued logic, so periods that only touch do not overlap and a NULL
+end usually makes the answer unknown. `UNIQUE (query)` (8.11, F291) is
+true when no two rows of the query without NULLs are equal, and may be
+correlated. `ABS` also takes intervals.
 
 ### Triggers
 
@@ -68,6 +151,41 @@ they are then. Trigger names share the namespace of tables. DROP TABLE
 drops the table's triggers and RENAME TABLE keeps them;
 `information_schema.triggers` lists them with one row per event. The CLI
 keeps the semicolons inside `BEGIN ATOMIC ... END` together.
+
+#### INSTEAD OF triggers
+
+```sql
+CREATE VIEW dept_totals AS SELECT dept, SUM(salary) AS total, COUNT(*) AS n
+  FROM emp GROUP BY dept;
+CREATE TRIGGER raise INSTEAD OF UPDATE ON dept_totals FOR EACH ROW
+  UPDATE emp SET salary = salary + (new.total - old.total) / old.n WHERE dept = old.dept;
+CREATE TRIGGER close_dept INSTEAD OF DELETE ON dept_totals
+  DELETE FROM emp WHERE dept = old.dept;
+UPDATE dept_totals SET total = total + 1000 WHERE dept = 'dev';
+DELETE FROM dept_totals WHERE n < 2 RETURNING dept;
+```
+
+`CREATE TRIGGER name INSTEAD OF {INSERT | UPDATE | DELETE} [OR ...] ON
+view [REFERENCING OLD [ROW] AS o NEW [ROW] AS n] [FOR EACH ROW] [WHEN
+(condition)] action` (T213) makes a view take changes of that kind,
+whatever its query: the statement changes nothing itself, and the
+triggers run once for each row of the view it would change. DELETE and
+UPDATE read the view and keep the rows their WHERE accepts, with OLD the
+view's row; UPDATE's NEW is OLD with the SET list applied; INSERT's NEW is
+a row of the view built from VALUES or a query, NULL in columns it does
+not list. Every row is computed before any trigger fires. A trigger for
+the event takes precedence over updating the view automatically; without
+one, a view that is not updatable refuses the change. RETURNING returns
+the NEW rows, or the OLD rows of DELETE, and the statement counts the rows
+the triggers were run for. INSTEAD OF triggers are row triggers on views,
+without transition tables or an UPDATE column list; BEFORE and AFTER
+triggers stay on base tables. DROP VIEW drops a view's triggers and
+renaming it keeps them; `information_schema.triggers` reports the timing
+`INSTEAD OF`, and `information_schema.views` reports
+`is_trigger_updatable`, `is_trigger_deletable` and
+`is_trigger_insertable_into`. A statement prepared before an INSTEAD OF
+trigger for its view and event was created or dropped fails with
+`DB_STATE` and must be prepared again.
 
 ### SQL-invoked functions
 
@@ -660,16 +778,56 @@ A view stores its query text, plus the column names and types it had when
 created. Wherever a view is read (FROM, joins, `TABLE v`, subqueries and
 other views) the query is parsed as a derived table of the reading
 statement, so it sees current data, and names in it resolve in the catalog
-rather than in the reader's WITH clause. A view cannot contain parameters,
-`WITH CHECK OPTION` is not supported, and views are read-only: INSERT,
-UPDATE, DELETE, TRUNCATE and RENAME COLUMN on a view are refused, while
-`ALTER TABLE v RENAME TO w` works. If a base table is dropped or its column
-types change, reading the view reports the problem. Views and tables share
-one namespace; `DROP TABLE` refuses a view and `DROP VIEW` refuses a table.
+rather than in the reader's WITH clause. A view cannot contain parameters.
+TRUNCATE and RENAME COLUMN on a view are refused, while `ALTER TABLE v
+RENAME TO w` works. If a base table is dropped or its column types change,
+reading the view reports the problem. Views and tables share one
+namespace; `DROP TABLE` refuses a view and `DROP VIEW` refuses a table.
 Views are journaled like tables, so they roll back with transactions, and
 they persist in snapshots and the WAL. `information_schema.tables` reports
 `VIEW` as their type. The view's query is evaluated in full whenever it is
 read; predicates of the reading query are not pushed into it yet.
+
+#### Updatable views and WITH CHECK OPTION
+
+```sql
+CREATE VIEW dev (id, name, dept, pay, yearly) AS
+  SELECT id, name, dept, salary, salary * 12 FROM emp WHERE dept = 'dev'
+  WITH CHECK OPTION;
+INSERT INTO dev (id, name, dept, pay) VALUES (7, 'ann', 'dev', 10);
+INSERT INTO dev (id, name, dept, pay) VALUES (8, 'bo', 'ops', 10);  -- fails the check
+UPDATE dev SET pay = pay + 1 WHERE yearly < 200 RETURNING *;
+DELETE FROM dev WHERE name = 'ann';
+SELECT table_name, check_option, is_updatable FROM information_schema.views;
+```
+
+INSERT, UPDATE and DELETE work through a view whose query is `SELECT [ALL]`
+of columns or expressions `FROM` one table or updatable view, with an
+optional alias and WHERE, and no DISTINCT, grouping, aggregate, window
+function, subquery, join, set operation, ORDER BY or FETCH (SQL:2023's
+simply updatable views). The change goes to the base table: names in the
+statement are the view's columns, each standing for the expression it
+shows; the view's conditions, at every level of nesting, join the WHERE of
+UPDATE and DELETE; INSERT without a column list fills the view's columns;
+base columns the view does not show take their defaults. A column that
+shows an expression is read-only ("column x of view v is not updatable"),
+and a view of another shape is refused as "view v is not updatable". The
+base table's constraints, defaults, identity and generated columns and
+triggers apply as usual; ON CONFLICT and MERGE through a view and ROW_ID
+of a view row are not supported. INSTEAD OF triggers (see Triggers) make
+any view take changes.
+
+`WITH [CASCADED | LOCAL] CHECK OPTION` makes every inserted or updated row
+satisfy the view's condition (CASCADED is the default): a row for which it
+is FALSE or unknown fails with "new row violates WITH CHECK OPTION of view
+v", naming the innermost view whose condition fails. CASCADED also checks
+the conditions of every view below; LOCAL checks its own condition and
+the check options of the views below. A view without the option still
+applies the options of the views it is built on. The option is kept after
+the query text, so `view_definition` omits it and `check_option` reports
+`CASCADED`, `LOCAL` or `NONE`; `is_updatable` and `is_insertable_into`
+say whether the view takes changes. A statement prepared through a view
+fails with `DB_STATE` after that view or one below it is replaced.
 
 ### Grouping sets
 

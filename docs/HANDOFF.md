@@ -1,3 +1,83 @@
+# Continuing from 0.73.0
+
+MATCH_RECOGNIZE lives in src/match.c (pattern parser, compiler, matcher,
+output) and sql.c (clause parser and expression rewrite). `from_clause`
+calls `match_follows` (a token lookahead, guarded by a case-insensitive
+search for the keyword) and `match_source`, which parses the first FROM
+item into a nested `SELECT *` statement (the derived source's query, so
+parameters, clocks and finalization work as for derived tables) and then
+`match_clause`. MEASURES are skipped and parsed last, because they name
+variables PATTERN declares; PATTERN's parenthesized text goes to
+`db_pattern_parse`. Expressions are parsed into `m->ctx`, a statement
+whose table is the input's schema, with `p->pattern` enabling FIRST, LAST,
+PREV, NEXT, CLASSIFIER, MATCH_NUMBER, RUNNING and FINAL; `pattern_rewrite`
+turns column references, navigations and aggregates into OP_MR_*
+operators holding a `db_pattern_ref_t` (mask, first or last, offset,
+physical step, final, column). Navigations over expressions are guarded
+by OP_MR_EXISTS inside a CASE. At execution, `db_match_materialize` reads
+the input, sorts it (merge sort), finds matches per partition with the
+backtracking VM (`find_match`, registers for empty-iteration checks,
+choice points on an explicit stack) and writes output rows into the
+derived table; `ctx->match_state` gives the operators the partition, the
+mapping (`classes`) and the RUNNING limit. Aggregate arguments evaluate
+with their own stack (`scratch`).
+
+Not yet done: MATCH_RECOGNIZE in a later FROM item or after a join,
+`PREV` with a non-literal offset, row pattern recognition in windows
+(R020), DISTINCT or ordered aggregates in MEASURES, subqueries in DEFINE.
+
+# Continuing from 0.72.0
+
+INSTEAD OF triggers: `trigger_definition` sets `def->instead` (row only,
+no transition tables or column list); `db_trigger_validate` requires a
+view subject for them and a base table otherwise. `through_view` (sql.c)
+asks `db_view_instead` (trigger.c, a catalog scan that parses the view's
+triggers) whether the event is taken over; if so the statement keeps the
+view name, sets `stmt->instead` to the event and, for UPDATE and DELETE,
+reads the view through `left_derived` (so WHERE, SET and RETURNING bind
+to the view's columns as for a SELECT); INSERT binds to the view's
+catalog entry in db_compile. `execute_write` re-checks the decision
+(DB_STATE when triggers changed) and runs `execute_instead` (db.c):
+`instead_collect` computes every OLD/NEW pair first, then
+`db_trigger_instead` fires the view's triggers per row, in an implicit
+transaction with the trigger depth limit. DROP VIEW now goes through
+`carry_triggers`.
+
+Not yet done: INSTEAD OF triggers on MERGE or ON CONFLICT, statement-level
+BEFORE/AFTER triggers on views, a view's own column defaults for INSERT.
+
+# Continuing from 0.71.0
+
+Updatable views: `through_view` (sql.c) runs when INSERT, UPDATE or DELETE
+names a view. `view_shape` re-parses the stored text with `base_columns`
+set, so every node it makes is base-marked (`db_expr_t.base`), checks the
+simple shape, recurses into a view in FROM and substitutes the inner
+view's expressions into column nodes in place (`rebase`, which also drops
+qualifiers), and collects each level's condition and the ones the check
+option covers (`conds`, `checks`, innermost first). The statement then
+targets the base table with `view_columns` (name to base expression),
+`view_where` (ANDed into the WHERE by modify_rows) and `view_checks`.
+In plan.c, `view_statement` rewrites the statement's own column nodes
+(not base-marked) into the view's expressions before anything binds,
+`view_targets` maps SET and INSERT targets to base columns, RETURNING *
+expands the view's columns, and `compile_checks` adds one
+`db_check_program_t` per check with `view_option`, which db_check_row
+treats as TRUE-only. The check option is stored as a suffix ` WITH
+CASCADED|LOCAL CHECK OPTION` of the view text; `view_source` skips it.
+
+Not yet done: INSTEAD OF triggers, ON CONFLICT and MERGE through views,
+subqueries in an updatable view's WHERE, views over joins (key-preserved
+tables), `information_schema.columns.is_updatable`.
+
+# Continuing from 0.70.0
+
+OVERLAPS parses in `row_compare` (sql.c) into OP_OVERLAPS with four
+operands; `overlaps` (scalar.c) adds interval ends, orders each period and
+applies the standard's formula with three-valued helpers. `UNIQUE (query)`
+is a SOURCE_UNIQUE subquery: `prepare_subquery` (db.c) sorts the
+materialized rows without NULLs (`unique_rows`) and keeps the answer in
+`d->exists`.
+
 # Continuing from 0.69.0
 
 Triggers live in src/trigger.c. A trigger is a view-like catalog entry

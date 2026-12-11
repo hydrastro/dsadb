@@ -63,6 +63,9 @@ typedef struct parser {
     struct function_def *pending_function; /* Parameters for the next nested statement. */
     int in_function;               /* Parsing an SQL-invoked function's body. */
     int probing;                   /* Looking for a built-in name: skip user functions. */
+    int base_columns;              /* Columns read here belong to a view's base table. */
+    db_match_t *pattern;           /* Parsing MEASURES or DEFINE of this MATCH_RECOGNIZE. */
+    int match_input;               /* The FROM item is the input of a MATCH_RECOGNIZE. */
 } parser_t;
 
 /* A function's signature as parsed from CREATE FUNCTION or its stored text. */
@@ -576,6 +579,7 @@ static db_expr_t *node(parser_t *p, db_op_t op, size_t offset)
     p->stmt->nodes++;
     expr->op = op;
     expr->offset = offset;
+    expr->base = p->base_columns;
     return expr;
 }
 
@@ -731,6 +735,11 @@ static int temporal_literal(parser_t *p, db_value_t *out)
 
 static void column_type(parser_t *p, db_column_t *column);
 static int function_call(parser_t *p, db_expr_t *expr);
+static int pattern_call(parser_t *p, db_expr_t *expr);
+static void from_clause(parser_t *p);
+static db_derived_t *view_source(parser_t *p, db_table_t *view, char *name);
+static void through_view(parser_t *p);
+static void view_targets(parser_t *p);
 
 static int scalar_target_type(parser_t *p, db_column_t *column)
 {
@@ -1411,6 +1420,13 @@ static db_expr_t *row_compare(parser_t *p, db_expr_t *first, size_t offset)
     expect(p,TK_RPAREN);
     if (p->status!=DB_OK) return NULL;
     width=expr->index;
+    if (take_keyword(p, "overlaps")) {
+        /* (start, end) OVERLAPS (start, end), either end may be an interval (8.14). */
+        if (width != 2) { parse_fail(p, DB_SYNTAX, "OVERLAPS compares two-element rows"); return NULL; }
+        expr->op = OP_OVERLAPS;
+        tuple_operand(p, expr, &tail, 2);
+        return p->status == DB_OK ? expr : NULL;
+    }
     if (keyword(p, "in") || keyword(p, "not") || keyword(p, "between")) {
         db_expr_t *negation;
         int negative;
@@ -1711,14 +1727,17 @@ static db_expr_t *prefix(parser_t *p)
         if (expr != NULL) expr->left = child;
         return expr;
     }
-    if (keyword(p, "exists")) {
+    if (keyword(p, "exists") || keyword(p, "unique")) {
         parser_t next;
+        int unique;
+        unique = keyword(p, "unique");
         next = *p;
         advance(&next);
         if (next.token == TK_LPAREN) {
             *p = next;
             advance(p);
-            return subquery(p, SOURCE_EXISTS, NULL, OP_EQ, offset);
+            /* UNIQUE (query): no two rows without NULLs are equal (8.11). */
+            return subquery(p, unique ? SOURCE_UNIQUE : SOURCE_EXISTS, NULL, OP_EQ, offset);
         }
     }
     if (p->token == TK_LPAREN) {
@@ -1786,8 +1805,27 @@ static db_expr_t *prefix(parser_t *p)
         }
         advance(p);
     } else if (p->token == TK_NAME) {
+        if (p->pattern && (keyword(p, "running") || keyword(p, "final"))) {
+            parser_t next;
+            next = *p;
+            advance(&next);
+            if (next.token == TK_NAME) {
+                int final;
+                final = keyword(p, "final");
+                advance(p);
+                child = prefix(p);
+                if (!child) return NULL;
+                if (child->op != OP_MR_NAV && child->op != OP_AGG) {
+                    parse_fail(p, DB_SYNTAX, "RUNNING and FINAL apply to navigation and aggregate functions");
+                    return NULL;
+                }
+                child->final = final;
+                return child;
+            }
+        }
         quoted = p->quoted;
         expr->op = OP_COLUMN;
+        expr->base = p->base_columns;
         expr->name = identifier(p);
         if (p->status != DB_OK) return NULL;
         if (p->token == TK_DOT) {
@@ -1816,6 +1854,7 @@ static db_expr_t *prefix(parser_t *p)
                 expect(p, TK_RPAREN);
                 return expr;
             }
+            if (p->pattern && pattern_call(p, expr)) return p->status == DB_OK ? expr : NULL;
             if (sequence_call(p, expr)) {
                 if (p->in_function && expr->op != OP_CURRVAL)
                     parse_fail(p, DB_TYPE, "a function cannot modify SQL data");
@@ -2470,8 +2509,10 @@ static void trigger_definition(parser_t *p, db_trigger_def_t *def)
     int event;
     memset(def, 0, sizeof(*def));
     if (take_keyword(p, "before")) def->before = 1;
-    else if (keyword(p, "instead")) { parse_fail(p, DB_SYNTAX, "INSTEAD OF triggers are not supported"); return; }
-    else expect_keyword(p, "after");
+    else if (take_keyword(p, "instead")) {
+        expect_keyword(p, "of");
+        def->instead = 1;
+    } else expect_keyword(p, "after");
     do {
         if (take_keyword(p, "insert")) event = DB_EVENT_INSERT;
         else if (take_keyword(p, "delete")) event = DB_EVENT_DELETE;
@@ -2513,8 +2554,18 @@ static void trigger_definition(parser_t *p, db_trigger_def_t *def)
         expect_keyword(p, "each");
         if (take_keyword(p, "row")) def->row = 1;
         else expect_keyword(p, "statement");
-    }
+    } else if (def->instead) def->row = 1;
     if (p->status != DB_OK) return;
+    if (def->instead && !def->row) {
+        parse_fail(p, DB_SYNTAX, "INSTEAD OF triggers are row triggers"); return;
+    }
+    if (def->instead && (*def->old_table || *def->new_table)) {
+        parse_fail(p, DB_SYNTAX, "INSTEAD OF triggers have no transition tables"); return;
+    }
+    if (def->instead && def->column_count) {
+        /* The trigger replaces the whole change, whatever it sets. */
+        parse_fail(p, DB_SYNTAX, "INSTEAD OF UPDATE triggers have no column list"); return;
+    }
     if (!def->row && (*def->old_row || *def->new_row)) {
         parse_fail(p, DB_SYNTAX, "OLD and NEW rows belong to FOR EACH ROW triggers"); return;
     }
@@ -2953,13 +3004,31 @@ static void check_constraint(parser_t *p, char *name, const char *column)
 
 /* CREATE VIEW name [(columns)] AS query: compiled now to fix the column
  * names and types; only the query text is stored. */
+/* An updatable view as a data change sees it: each column's base-table
+ * expression (base-marked), the base table, the conjunction of every
+ * level's condition, each level's condition by view (innermost first) and
+ * the ones WITH CHECK OPTION requires; kind is this level's option (0
+ * none, 1 LOCAL, 2 CASCADED). */
+typedef struct view_shape {
+    db_view_column_t *columns;
+    char *base;
+    db_expr_t *where;
+    db_view_check_t *conds, *checks;
+    size_t cond_count, check_count;
+    int kind;
+} view_shape_t;
+static int view_shape(parser_t *p, const char *name, const char *text, const ds_vec_t *columns,
+                      view_shape_t *out, size_t depth);
+
 static void create_view(parser_t *p)
 {
     db_column_t column;
     db_projection_t *projection;
+    const char *check;
     size_t begin, end, i;
     p->stmt->kind = ST_CREATE;
     p->stmt->no_data = 1;
+    check = NULL;
     if (!p->stmt->or_replace && keyword(p, "if")) {
         advance(p);
         expect_keyword(p, "not");
@@ -2985,7 +3054,14 @@ static void create_view(parser_t *p)
     end = p->start;
     p->replacing = NULL;
     if (p->status != DB_OK) return;
-    if (keyword(p, "with")) { parse_fail(p, DB_SYNTAX, "WITH CHECK OPTION is unsupported"); return; }
+    if (take_keyword(p, "with")) {
+        /* WITH [CASCADED | LOCAL] CHECK OPTION: kept after the query text.
+         * With one base table, the two kinds check the same condition. */
+        check = take_keyword(p, "local") ? "LOCAL" : (take_keyword(p, "cascaded"), "CASCADED");
+        expect_keyword(p, "check");
+        expect_keyword(p, "option");
+        if (p->status != DB_OK) return;
+    }
     if (db_parameter_count(p->stmt->insert_source)) {
         parse_fail(p, DB_TYPE, "a view cannot contain parameters"); return;
     }
@@ -3000,8 +3076,19 @@ static void create_view(parser_t *p)
         }
     }
     while (end > begin && space((unsigned char)p->sql[end - 1])) end--;
-    p->stmt->view_text = db_arena_copy(p->stmt, p->sql + begin, end - begin);
-    if (!p->stmt->view_text) p->status = db_alloc_error(p->stmt->db);
+    p->stmt->view_text = (char *)db_arena_alloc(p->stmt, end - begin + 40);
+    if (!p->stmt->view_text) { p->status = db_alloc_error(p->stmt->db); return; }
+    memcpy(p->stmt->view_text, p->sql + begin, end - begin);
+    p->stmt->view_text[end - begin] = '\0';
+    if (check) {
+        view_shape_t shape;
+        strcat(p->stmt->view_text, " WITH ");
+        strcat(p->stmt->view_text, check);
+        strcat(p->stmt->view_text, " CHECK OPTION");
+        if (!view_shape(p, p->stmt->table_name, p->stmt->view_text, &p->stmt->columns, &shape, 0) &&
+            p->status == DB_OK)
+            parse_fail(p, DB_CONSTRAINT, "WITH CHECK OPTION needs an updatable view");
+    }
 }
 
 static void column_type(parser_t *p, db_column_t *column)
@@ -3611,6 +3698,7 @@ static void insert_rows(parser_t *p)
     p->stmt->kind = ST_INSERT;
     expect_keyword(p, "into");
     p->stmt->table_name = relation_name(p, NULL);
+    through_view(p);
     if (p->token == TK_LPAREN) {
         db_target_t target;
         advance(p);
@@ -3637,6 +3725,7 @@ static void insert_rows(parser_t *p)
     }
     if (p->status != DB_OK) return;
     if (starts_query(p) || (keyword(p, "values") && has_set_operator(p))) {
+        view_targets(p);
         query_source(p);
         return;
     }
@@ -3645,6 +3734,7 @@ static void insert_rows(parser_t *p)
         p->stmt->default_values = 1;
         return;
     }
+    view_targets(p);
     expect_keyword(p, "values");
     while (p->status == DB_OK) {
         expect(p, TK_LPAREN);
@@ -3675,6 +3765,7 @@ static void modify_rows(parser_t *p, db_kind_t kind)
     p->stmt->kind = kind;
     if (kind == ST_DELETE) expect_keyword(p, "from");
     p->stmt->table_name = relation_name(p, NULL);
+    through_view(p);
     if (kind == ST_UPDATE) {
         expect_keyword(p, "set");
         while (p->status == DB_OK) {
@@ -3695,6 +3786,277 @@ static void modify_rows(parser_t *p, db_kind_t kind)
         }
     }
     if (take_keyword(p, "where")) p->stmt->where = expression(p, 0);
+    if (p->status == DB_OK && p->stmt->view_where) {
+        /* Only rows the view shows are changed. */
+        if (p->stmt->where) {
+            db_expr_t *both;
+            both = node(p, OP_AND, p->start);
+            if (!both) return;
+            both->left = p->stmt->where;
+            both->right = p->stmt->view_where;
+            p->stmt->where = both;
+        } else p->stmt->where = p->stmt->view_where;
+    }
+}
+
+static int bare_alias(const parser_t *p);
+static char *table_alias(parser_t *p);
+
+#define DB_MAX_VIEW_NESTING 32
+
+/* Columns at one level of an updatable view read its FROM relation: check
+ * their qualifiers and drop them, and when the relation is itself a view
+ * replace each by the expression that view shows. 0: not updatable. */
+static int rebase(db_expr_t *e, const char *alias, const view_shape_t *inner,
+                  const ds_vec_t *inner_columns, size_t depth)
+{
+    db_expr_t *arg, *next;
+    size_t i;
+    if (!e) return 1;
+    if (depth > 4096) return 0;
+    if (e->op == OP_SUBQUERY || e->op == OP_AGG || e->op == OP_WINDOW || e->op == OP_STAR ||
+        e->op == OP_PARAM || e->op == OP_DEFAULT || e->op == OP_OUTER) return 0;
+    if (e->op == OP_COLUMN || e->op == OP_ROW_ID) {
+        if (e->qualifier && strcmp(e->qualifier, alias)) return 0;
+        e->qualifier = NULL;
+        if (!inner) return 1;
+        if (e->op == OP_ROW_ID) return 0;
+        for (i = 0; i < ds_vec_size(inner_columns); i++)
+            if (!strcmp(((db_column_t *)ds_vec_at((ds_vec_t *)inner_columns, i))->name, e->name)) break;
+        if (i == ds_vec_size(inner_columns)) return 0;
+        next = e->next;
+        *e = *inner->columns[i].expr;
+        e->next = next;
+        return 1;
+    }
+    for (arg = e->left; arg; arg = arg->next)
+        if (!rebase(arg, alias, inner, inner_columns, depth + 1)) return 0;
+    return rebase(e->right, alias, inner, inner_columns, depth + 1);
+}
+
+static db_expr_t *both_hold(parser_t *p, db_expr_t *a, db_expr_t *b)
+{
+    db_expr_t *both;
+    if (!a) return b;
+    if (!b) return a;
+    both = node(p, OP_AND, 0);
+    if (!both) return NULL;
+    both->left = a;
+    both->right = b;
+    return both;
+}
+
+/* Parse a stored view as a simply updatable view (SQL:2023): SELECT
+ * [ALL] of columns or expressions FROM one table or updatable view
+ * [[AS] alias] [WHERE condition] [WITH [CASCADED | LOCAL] CHECK OPTION].
+ * columns are the view's own; out receives each column's base-table
+ * expression, every level's condition, and what WITH CHECK OPTION asks of
+ * new rows: CASCADED all conditions below, LOCAL this one and the checks
+ * below. Nested views are recorded as dependencies of the statement. */
+static int view_shape(parser_t *p, const char *name, const char *text, const ds_vec_t *columns,
+                      view_shape_t *out, size_t depth)
+{
+    parser_t q, look;
+    db_table_t **found, *from;
+    const char *key, *alias;
+    char *star_qualifier;
+    db_info_kind_t info;
+    view_shape_t inner;
+    db_expr_t *where, *e;
+    size_t i, width;
+    int ok, star, kind;
+    memset(out, 0, sizeof(*out));
+    memset(&inner, 0, sizeof(inner));
+    if (depth > DB_MAX_VIEW_NESTING) return 0;
+    width = ds_vec_size(columns);
+    out->columns = (db_view_column_t *)db_arena_alloc(p->stmt, (width + 1) * sizeof(*out->columns));
+    if (!out->columns) { p->status = db_alloc_error(p->stmt->db); return 0; }
+    for (i = 0; i < width; i++) out->columns[i].name = ((db_column_t *)ds_vec_at((ds_vec_t *)columns, i))->name;
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = text;
+    q.size = strlen(text);
+    q.query_depth = p->query_depth;
+    q.queries = p->queries;
+    q.base_columns = 1;
+    advance(&q);
+    from = NULL;
+    alias = NULL;
+    where = NULL;
+    kind = 0;
+    ok = take_keyword(&q, "select") && !keyword(&q, "distinct");
+    if (ok) take_keyword(&q, "all");
+    star = ok && q.token == TK_STAR;
+    star_qualifier = NULL;
+    if (star) advance(&q);
+    else if (ok && q.token == TK_NAME) {
+        /* table.* names the one FROM item. */
+        look = q;
+        advance(&look);
+        if (look.token == TK_DOT) {
+            advance(&look);
+            if (look.token == TK_STAR) {
+                star = 1;
+                star_qualifier = identifier(&q);
+                expect(&q, TK_DOT);
+                expect(&q, TK_STAR);
+            }
+        }
+    }
+    for (i = 0; ok && !star && i < width && q.status == DB_OK; i++) {
+        if (i) {
+            if (q.token != TK_COMMA) { ok = 0; break; }
+            advance(&q);
+        }
+        out->columns[i].expr = expression(&q, 0);
+        if (q.status != DB_OK) break;
+        if (take_keyword(&q, "as") || bare_alias(&q)) identifier(&q);
+    }
+    if (ok && q.status == DB_OK) ok = take_keyword(&q, "from");
+    if (ok && q.status == DB_OK) {
+        info = INFO_NONE;
+        key = relation_name(&q, &info);
+        found = q.status == DB_OK && !info && key ? (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key) : NULL;
+        from = found ? *found : NULL;
+        ok = from && !from->sequence && !db_is_function(from) && !db_is_trigger(from) &&
+             !db_transition_table(p->stmt->db, key);
+        if (ok) alias = table_alias(&q);
+        if (ok && !alias) alias = key;
+        if (ok && star_qualifier && strcmp(star_qualifier, alias)) ok = 0;
+        if (ok && !from->view_text) out->base = (char *)key;
+    }
+    if (ok && q.status == DB_OK && take_keyword(&q, "where")) where = expression(&q, 0);
+    if (ok && q.status == DB_OK && take_keyword(&q, "with")) {
+        kind = take_keyword(&q, "local") ? 1 : (take_keyword(&q, "cascaded"), 2);
+        expect_keyword(&q, "check");
+        expect_keyword(&q, "option");
+    }
+    if (q.status == DB_OK && q.token != TK_END) ok = 0;
+    p->queries = q.queries;
+    if (q.status != DB_OK) {
+        /* A shape this reading does not follow is not updatable. */
+        if (q.status == DB_NOMEM || q.status == DB_LIMIT) p->status = q.status;
+        else db_clear_error(p->stmt->db);
+        return 0;
+    }
+    if (!ok) return 0;
+    if (from->view_text) {
+        depend(p, from);
+        if (p->status != DB_OK || !view_shape(p, from->name, from->view_text, &from->columns, &inner, depth + 1))
+            return 0;
+        out->base = inner.base;
+    }
+    if (star) {
+        if (ds_vec_size(&from->columns) != width) return 0;
+        for (i = 0; i < width; i++) {
+            e = node(&q, OP_COLUMN, 0);
+            if (!e) { p->status = q.status; return 0; }
+            e->name = ((db_column_t *)ds_vec_at(&from->columns, i))->name;
+            out->columns[i].expr = e;
+        }
+    }
+    for (i = 0; i < width; i++)
+        if (!rebase(out->columns[i].expr, alias, from->view_text ? &inner : NULL, &from->columns, 0)) return 0;
+    if (!rebase(where, alias, from->view_text ? &inner : NULL, &from->columns, 0)) return 0;
+    out->where = both_hold(&q, where, inner.where);
+    out->kind = kind;
+    if (q.status != DB_OK) { p->status = q.status; return 0; }
+    /* CASCADED checks every condition below too; LOCAL its own and the
+     * checks below; no option only the checks below. */
+    out->conds = (db_view_check_t *)db_arena_alloc(p->stmt, (inner.cond_count + 1) * sizeof(*out->conds));
+    out->checks = (db_view_check_t *)db_arena_alloc(p->stmt, (inner.cond_count + 1) * sizeof(*out->checks));
+    if (!out->conds || !out->checks) { p->status = db_alloc_error(p->stmt->db); return 0; }
+    if (inner.cond_count) memcpy(out->conds, inner.conds, inner.cond_count * sizeof(*out->conds));
+    out->cond_count = inner.cond_count;
+    if (kind == 2) {
+        memcpy(out->checks, out->conds, out->cond_count * sizeof(*out->checks));
+        out->check_count = out->cond_count;
+    } else if (inner.check_count) {
+        memcpy(out->checks, inner.checks, inner.check_count * sizeof(*out->checks));
+        out->check_count = inner.check_count;
+    }
+    if (where) {
+        out->conds[out->cond_count].view = name;
+        out->conds[out->cond_count++].cond = where;
+        if (kind) {
+            out->checks[out->check_count].view = name;
+            out->checks[out->check_count++].cond = where;
+        }
+    }
+    return 1;
+}
+
+/* INSERT, UPDATE or DELETE names a view: change its base table instead. */
+static void through_view(parser_t *p)
+{
+    db_table_t **found, *view;
+    const char *key;
+    view_shape_t shape;
+    char message[96];
+    db_status_t status;
+    int event;
+    key = p->stmt->table_name;
+    found = key ? (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key) : NULL;
+    if (!found || !(*found)->view_text || db_is_function(*found) || db_is_trigger(*found) ||
+        db_transition_table(p->stmt->db, key)) return;
+    view = *found;
+    p->stmt->view_table = view;
+    p->stmt->view_name = p->stmt->table_name;
+    event = p->stmt->kind == ST_INSERT ? DB_EVENT_INSERT : p->stmt->kind == ST_UPDATE ? DB_EVENT_UPDATE :
+            DB_EVENT_DELETE;
+    if (p->stmt->db->has_triggers && db_view_instead(p->stmt->db, key, event, &status)) {
+        /* The view's triggers do the change, row by row of the view. */
+        p->stmt->instead = event;
+        if (p->stmt->kind == ST_INSERT) depend(p, view);
+        else p->stmt->left_derived = view_source(p, view, (char *)key);
+        return;
+    }
+    if (p->stmt->db->has_triggers && status != DB_OK) { p->status = status; return; }
+    depend(p, view);
+    if (p->status != DB_OK) return;
+    if (!view_shape(p, view->name, view->view_text, &view->columns, &shape, 0)) {
+        if (p->status == DB_OK) {
+            sprintf(message, "view %.64s is not updatable", key);
+            parse_fail(p, DB_CONSTRAINT, message);
+        }
+        return;
+    }
+    p->stmt->table_name = shape.base;
+    p->stmt->view_columns = shape.columns;
+    p->stmt->view_count = ds_vec_size(&view->columns);
+    p->stmt->view_where = shape.where;
+    p->stmt->view_checks = shape.checks;
+    p->stmt->view_check_count = shape.check_count;
+}
+
+/* Without a column list, INSERT through a view fills the view's columns. */
+static void view_targets(parser_t *p)
+{
+    db_target_t target;
+    size_t i;
+    if (!p->stmt->view_columns || ds_vec_size(&p->stmt->targets)) return;
+    for (i = 0; i < p->stmt->view_count && p->status == DB_OK; i++) {
+        target.offset = p->start;
+        target.name = (char *)p->stmt->view_columns[i].name;
+        target.column = DB_NONE;
+        if (ds_vec_push(&p->stmt->targets, &target) != DS_OK) p->status = db_alloc_error(p->stmt->db);
+    }
+}
+
+db_status_t db_view_updatable(db_t *db, const db_table_t *view, int *updatable)
+{
+    parser_t p;
+    db_stmt_t *stmt;
+    view_shape_t shape;
+    db_status_t status;
+    status = db_statement_new(db, &stmt);
+    if (status != DB_OK) return status;
+    memset(&p, 0, sizeof(p));
+    p.stmt = stmt;
+    *updatable = view_shape(&p, view->name, view->view_text, &view->columns, &shape, 0);
+    status = p.status;
+    db_finalize(stmt);
+    return status;
 }
 
 static int bare_alias(const parser_t *p)
@@ -3703,7 +4065,7 @@ static int bare_alias(const parser_t *p)
         "from", "where", "group", "having", "order", "limit", "offset",
         "join", "inner", "semi", "anti", "left", "cross", "on", "right", "full", "outer",
         "natural", "using", "union", "intersect", "except", "window", "fetch", "qualify",
-        "returning", "tablesample"
+        "returning", "tablesample", "match_recognize"
     };
     size_t i;
     if (p->token != TK_NAME) return 0;
@@ -3711,7 +4073,8 @@ static int bare_alias(const parser_t *p)
         parser_t next;
         next = *p;
         advance(&next);
-        if (keyword(&next, "data") || keyword(&next, "no")) return 0;
+        if (keyword(&next, "data") || keyword(&next, "no") || keyword(&next, "check") ||
+            keyword(&next, "cascaded") || keyword(&next, "local")) return 0;
     }
     for (i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++)
         if (keyword(p, reserved[i])) return 0;
@@ -3861,6 +4224,8 @@ static db_expr_t *subquery(parser_t *p, db_source_kind_t kind, db_expr_t *arg,
         d->query->existence_only = 1;
         d->query->batch_capacity = 1;
         p->status = db_make_table(p->stmt->db, "EXISTS", NULL, 0, &d->table);
+    } else if (kind == SOURCE_UNIQUE) {
+        p->status = db_derived_schema(d, "UNIQUE", NULL, 0);
     } else {
         if (db_column_count(d->query) != (width ? width : 1)) {
             parse_fail(p, DB_TYPE, width ? "subquery and row widths differ" : "subquery must return one column");
@@ -4164,6 +4529,11 @@ static db_derived_t *view_source(parser_t *p, db_table_t *view, char *name)
     q.in_function = p->in_function;
     advance(&q);
     nested_query(&q, &d->query, 0);
+    if (q.status == DB_OK && take_keyword(&q, "with")) {
+        if (!take_keyword(&q, "cascaded")) take_keyword(&q, "local");
+        expect_keyword(&q, "check");
+        expect_keyword(&q, "option");
+    }
     if (q.status == DB_OK && q.token != TK_END)
         q.status = db_fail(p->stmt->db, DB_CORRUPT, 0, "invalid stored view query");
     p->queries = q.queries;
@@ -4319,62 +4689,798 @@ static db_expr_t *conjoin(parser_t *p, db_expr_t *a, db_expr_t *b)
     return x;
 }
 
+/* ---- MATCH_RECOGNIZE ---- */
+
+/* FIRST, LAST, PREV and NEXT (kind 1 to 4 in index), CLASSIFIER and
+ * MATCH_NUMBER, inside MEASURES and DEFINE. The opening parenthesis is
+ * the current token. */
+static int pattern_call(parser_t *p, db_expr_t *expr)
+{
+    static const char *const navigation[] = {"first", "last", "prev", "next"};
+    size_t kind;
+    if (!strcmp(expr->name, "classifier") || !strcmp(expr->name, "match_number")) {
+        expr->op = expr->name[0] == 'c' ? OP_MR_CLASSIFIER : OP_MR_MATCH_NUMBER;
+        advance(p);
+        expect(p, TK_RPAREN);
+        return 1;
+    }
+    for (kind = 0; kind < 4 && strcmp(expr->name, navigation[kind]); kind++) {}
+    if (kind == 4) return 0;
+    advance(p);
+    expr->op = OP_MR_NAV;
+    expr->index = kind + 1;
+    expr->left = expression(p, 0);
+    if (p->status == DB_OK && p->token == TK_COMMA) {
+        advance(p);
+        expr->right = expression(p, 0);
+    }
+    expect(p, TK_RPAREN);
+    return 1;
+}
+
+static int pattern_mask(const db_match_t *m, const char *name, unsigned long *mask)
+{
+    size_t i;
+    for (i = 0; i < m->var_count; i++)
+        if (!strcmp(m->var_names[i], name)) { *mask = 1UL << i; return 1; }
+    for (i = 0; i < m->subset_count; i++)
+        if (!strcmp(m->subset_names[i], name)) { *mask = m->subset_masks[i]; return 1; }
+    return 0;
+}
+
+/* Compiling checks types on the statement's stack: keep it large enough. */
+static int pattern_stack(parser_t *p, db_match_t *m)
+{
+    db_value_t *grown;
+    if (m->stack_size >= m->ctx->nodes + 1) return 1;
+    grown = (db_value_t *)db_calloc(m->ctx->db, m->ctx->nodes + 1, sizeof(db_value_t));
+    if (!grown) { p->status = db_alloc_error(m->ctx->db); return 0; }
+    db_free(m->ctx->db, m->ctx->stack);
+    m->ctx->stack = grown;
+    m->stack_size = m->ctx->nodes + 1;
+    return 1;
+}
+
+static unsigned long universal_mask(const db_match_t *m)
+{
+    return (1UL << m->var_count) - 1;
+}
+
+static int input_column(const db_match_t *m, const char *name)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size(&m->input_table->columns); i++)
+        if (!strcmp(((db_column_t *)ds_vec_at(&m->input_table->columns, i))->name, name)) return (int)i;
+    return -1;
+}
+
+/* The one pattern variable a navigation or aggregate argument names, if
+ * any; 0 when it names two. */
+static int argument_variable(const db_expr_t *e, const char **found, size_t depth)
+{
+    const db_expr_t *arg;
+    if (!e || depth > 4096) return 1;
+    if ((e->op == OP_COLUMN || e->op == OP_STAR) && e->qualifier) {
+        if (*found && strcmp(*found, e->qualifier)) return 0;
+        *found = e->qualifier;
+    }
+    for (arg = e->left; arg; arg = arg->next)
+        if (!argument_variable(arg, found, depth + 1)) return 0;
+    return argument_variable(e->right, found, depth + 1);
+}
+
+static db_pattern_ref_t *new_ref(parser_t *p, const db_pattern_ref_t *from)
+{
+    db_pattern_ref_t *ref;
+    ref = (db_pattern_ref_t *)db_arena_alloc(p->stmt, sizeof(*ref));
+    if (!ref) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    *ref = *from;
+    return ref;
+}
+
+/* A column of the row the locator names. */
+static db_expr_t *located_column(parser_t *p, db_match_t *m, db_expr_t *e, const db_pattern_ref_t *locator)
+{
+    db_pattern_ref_t *ref;
+    int column;
+    column = input_column(m, e->name);
+    if (column < 0) { p->status = db_fail(p->stmt->db, DB_NOT_FOUND, e->offset, "unknown column"); return NULL; }
+    ref = new_ref(p, locator);
+    if (!ref) return NULL;
+    ref->column = (size_t)column;
+    ref->type = ((db_column_t *)ds_vec_at(&m->input_table->columns, (size_t)column))->type;
+    e->op = OP_MR_COLUMN;
+    e->qualifier = NULL;
+    e->index = 0;
+    e->left = e->right = NULL;
+    db_value_clear(&e->value);
+    e->value.u.pattern = ref;
+    return e;
+}
+
+static int disallowed(parser_t *p, const db_expr_t *e)
+{
+    const char *what;
+    what = e->op == OP_SUBQUERY ? "subqueries are not supported in MATCH_RECOGNIZE" :
+           e->op == OP_WINDOW ? "window functions are not supported in MATCH_RECOGNIZE" :
+           e->op == OP_PARAM ? "parameters are not supported in MATCH_RECOGNIZE" :
+           e->op == OP_ROW_ID ? "ROW_ID is not available in MATCH_RECOGNIZE" :
+           e->op == OP_STAR ? "wildcard requires a select-list item" : NULL;
+    if (!what) return 0;
+    p->status = db_fail(p->stmt->db, e->op == OP_STAR ? DB_SYNTAX : DB_TYPE, e->offset, what);
+    return 1;
+}
+
+/* Inside a navigation: every column and CLASSIFIER reads the located row. */
+static db_expr_t *pattern_locate(parser_t *p, db_match_t *m, db_expr_t *e, const db_pattern_ref_t *locator,
+                                 size_t depth)
+{
+    db_expr_t **link, *next;
+    if (!e || p->status != DB_OK) return e;
+    if (depth > 4096 || disallowed(p, e)) return NULL;
+    if (e->op == OP_MR_NAV || e->op == OP_AGG || e->op == OP_MR_AGG) {
+        p->status = db_fail(p->stmt->db, DB_SYNTAX, e->offset, "pattern navigations cannot be nested here");
+        return NULL;
+    }
+    if (e->op == OP_COLUMN && e->name) return located_column(p, m, e, locator);
+    if (e->op == OP_MR_CLASSIFIER) {
+        e->value.u.pattern = new_ref(p, locator);
+        return e->value.u.pattern ? e : NULL;
+    }
+    for (link = &e->left; *link && p->status == DB_OK; link = &(*link)->next) {
+        next = (*link)->next;
+        *link = pattern_locate(p, m, *link, locator, depth + 1);
+        if (!*link) return NULL;
+        (*link)->next = next;
+    }
+    if (e->right && p->status == DB_OK) e->right = pattern_locate(p, m, e->right, locator, depth + 1);
+    return p->status == DB_OK ? e : NULL;
+}
+
+static int literal_offset(parser_t *p, const db_expr_t *e, size_t *out)
+{
+    if (!e) return 1;
+    if (e->op != OP_LITERAL || e->value.type != DB_INTEGER || e->value.u.basic.integer < 0) {
+        p->status = db_fail(p->stmt->db, DB_TYPE, e->offset, "a navigation offset must be a non-negative integer");
+        return 0;
+    }
+    *out = (size_t)e->value.u.basic.integer;
+    return 1;
+}
+
+/* FIRST, LAST, PREV and NEXT locate one row; an expression of its columns
+ * is NULL when there is no such row. */
+static db_expr_t *pattern_navigation(parser_t *p, db_match_t *m, db_expr_t *e, int measures)
+{
+    db_pattern_ref_t locator;
+    db_expr_t *arg, *guard, *exists, *none;
+    const char *name;
+    size_t kind, offset;
+    memset(&locator, 0, sizeof(locator));
+    kind = e->index;
+    arg = e->left;
+    offset = kind <= 2 ? 0 : 1;
+    if (!literal_offset(p, e->right, &offset)) return NULL;
+    locator.final = e->final;
+    locator.last = 1;
+    if (kind >= 3 && arg && arg->op == OP_MR_NAV && arg->index <= 2) {
+        /* PREV or NEXT of FIRST or LAST: a physical step from a logical row. */
+        locator.last = arg->index == 2;
+        if (!literal_offset(p, arg->right, &locator.offset)) return NULL;
+        locator.final = locator.final || arg->final;
+        arg = arg->left;
+    } else if (kind <= 2) {
+        locator.last = kind == 2;
+        locator.offset = offset;
+    }
+    if (kind >= 3) locator.physical = kind == 3 ? -(long)offset : (long)offset;
+    if (locator.final && !measures) {
+        p->status = db_fail(p->stmt->db, DB_SYNTAX, e->offset, "FINAL is only allowed in MEASURES");
+        return NULL;
+    }
+    name = NULL;
+    if (!argument_variable(arg, &name, 0)) {
+        p->status = db_fail(p->stmt->db, DB_TYPE, e->offset, "a navigation must read one pattern variable");
+        return NULL;
+    }
+    locator.mask = universal_mask(m);
+    if (name && !pattern_mask(m, name, &locator.mask)) {
+        p->status = db_fail(p->stmt->db, DB_NOT_FOUND, e->offset, "unknown pattern variable");
+        return NULL;
+    }
+    arg = pattern_locate(p, m, arg, &locator, 0);
+    if (!arg) return NULL;
+    if (arg->op == OP_MR_COLUMN || arg->op == OP_MR_CLASSIFIER || arg->op == OP_LITERAL) return arg;
+    /* CASE WHEN the row exists THEN the expression END. */
+    guard = node(p, OP_CASE, e->offset);
+    exists = node(p, OP_MR_EXISTS, e->offset);
+    none = node(p, OP_LITERAL, e->offset);
+    if (!guard || !exists || !none) return NULL;
+    exists->value.u.pattern = new_ref(p, &locator);
+    if (!exists->value.u.pattern) return NULL;
+    none->value.type = DB_NULL;
+    guard->left = exists;
+    exists->next = arg;
+    arg->next = none;
+    guard->index = 3;
+    return guard;
+}
+
+static void strip_qualifiers(db_expr_t *e, size_t depth)
+{
+    db_expr_t *arg;
+    if (!e || depth > 4096) return;
+    if (e->op == OP_COLUMN) e->qualifier = NULL;
+    for (arg = e->left; arg; arg = arg->next) strip_qualifiers(arg, depth + 1);
+    strip_qualifiers(e->right, depth + 1);
+}
+
+static int pattern_free_of_navigation(parser_t *p, const db_expr_t *e, size_t depth)
+{
+    const db_expr_t *arg;
+    if (!e) return 1;
+    if (depth > 4096 || disallowed(p, e)) return 0;
+    if (e->op == OP_MR_NAV || e->op == OP_AGG || e->op == OP_MR_CLASSIFIER || e->op == OP_MR_MATCH_NUMBER) {
+        p->status = db_fail(p->stmt->db, DB_SYNTAX, e->offset, "an aggregate argument reads the rows' own columns");
+        return 0;
+    }
+    for (arg = e->left; arg; arg = arg->next)
+        if (!pattern_free_of_navigation(p, arg, depth + 1)) return 0;
+    return pattern_free_of_navigation(p, e->right, depth + 1);
+}
+
+/* COUNT, SUM, AVG, MIN and MAX over the rows mapped to one variable. */
+static db_expr_t *pattern_aggregate(parser_t *p, db_match_t *m, db_expr_t *e, int measures)
+{
+    db_pattern_ref_t ref;
+    db_expr_t *arg;
+    const char *name;
+    int type;
+    memset(&ref, 0, sizeof(ref));
+    if (e->aggregate != AGG_COUNT && e->aggregate != AGG_SUM && e->aggregate != AGG_AVG &&
+        e->aggregate != AGG_MIN && e->aggregate != AGG_MAX) {
+        p->status = db_fail(p->stmt->db, DB_TYPE, e->offset,
+                            "MATCH_RECOGNIZE aggregates are COUNT, SUM, AVG, MIN and MAX");
+        return NULL;
+    }
+    if (e->distinct || e->right || e->value.u.order) {
+        p->status = db_fail(p->stmt->db, DB_TYPE, e->offset,
+                            "DISTINCT, FILTER and ordered aggregates are not supported in MATCH_RECOGNIZE");
+        return NULL;
+    }
+    if (e->final && !measures) {
+        p->status = db_fail(p->stmt->db, DB_SYNTAX, e->offset, "FINAL is only allowed in MEASURES");
+        return NULL;
+    }
+    arg = e->left;
+    name = NULL;
+    if (!argument_variable(arg, &name, 0)) {
+        p->status = db_fail(p->stmt->db, DB_TYPE, e->offset, "an aggregate must read one pattern variable");
+        return NULL;
+    }
+    ref.mask = universal_mask(m);
+    if (name && !pattern_mask(m, name, &ref.mask)) {
+        p->status = db_fail(p->stmt->db, DB_NOT_FOUND, e->offset, "unknown pattern variable");
+        return NULL;
+    }
+    ref.kind = e->aggregate;
+    ref.final = e->final;
+    if (arg && arg->op == OP_STAR) {
+        if (e->aggregate != AGG_COUNT) {
+            p->status = db_fail(p->stmt->db, DB_SYNTAX, e->offset, "wildcard requires COUNT");
+            return NULL;
+        }
+        arg = NULL;
+    }
+    if (arg) {
+        strip_qualifiers(arg, 0);
+        if (!pattern_free_of_navigation(p, arg, 0) || !pattern_stack(p, m)) return NULL;
+        p->status = db_program_new(p->stmt, arg, &ref.argument, 0, 0);
+        if (p->status != DB_OK) return NULL;
+    }
+    p->status = db_aggregate_type(p->stmt->db, ref.kind, ref.argument ? ref.argument->type : DB_INTEGER,
+                                  e->offset, &type);
+    if (p->status != DB_OK) return NULL;
+    ref.type = type;
+    e->op = OP_MR_AGG;
+    e->left = e->right = NULL;
+    e->index = 0;
+    db_value_clear(&e->value);
+    e->value.u.pattern = new_ref(p, &ref);
+    return e->value.u.pattern ? e : NULL;
+}
+
+static db_expr_t *pattern_rewrite(parser_t *p, db_match_t *m, db_expr_t *e, int measures, size_t depth)
+{
+    db_pattern_ref_t locator;
+    db_expr_t **link, *next;
+    if (!e || p->status != DB_OK) return e;
+    if (depth > 4096 || disallowed(p, e)) return NULL;
+    memset(&locator, 0, sizeof(locator));
+    locator.last = 1;
+    locator.mask = universal_mask(m);
+    if (e->op == OP_COLUMN && e->name) {
+        /* A.c is the last row mapped to A; c alone the last row so far. */
+        if (e->qualifier && !pattern_mask(m, e->qualifier, &locator.mask)) {
+            p->status = db_fail(p->stmt->db, DB_NOT_FOUND, e->offset, "unknown pattern variable");
+            return NULL;
+        }
+        return located_column(p, m, e, &locator);
+    }
+    if (e->op == OP_MR_CLASSIFIER) {
+        e->value.u.pattern = new_ref(p, &locator);
+        return e->value.u.pattern ? e : NULL;
+    }
+    if (e->op == OP_MR_MATCH_NUMBER) {
+        if (measures) return e;
+        p->status = db_fail(p->stmt->db, DB_SYNTAX, e->offset, "MATCH_NUMBER is only allowed in MEASURES");
+        return NULL;
+    }
+    if (e->op == OP_MR_NAV) return pattern_navigation(p, m, e, measures);
+    if (e->op == OP_AGG) return pattern_aggregate(p, m, e, measures);
+    for (link = &e->left; *link && p->status == DB_OK; link = &(*link)->next) {
+        next = (*link)->next;
+        *link = pattern_rewrite(p, m, *link, measures, depth + 1);
+        if (!*link) return NULL;
+        (*link)->next = next;
+    }
+    if (e->right && p->status == DB_OK) e->right = pattern_rewrite(p, m, e->right, measures, depth + 1);
+    return p->status == DB_OK ? e : NULL;
+}
+
+/* An expression of MEASURES or DEFINE, compiled over the input's columns. */
+static db_program_t *pattern_program(parser_t *p, db_match_t *m, int measures)
+{
+    db_stmt_t *outer;
+    db_expr_t *e;
+    db_program_t *program;
+    outer = p->stmt;
+    p->stmt = m->ctx;
+    p->pattern = m;
+    e = expression(p, 0);
+    p->pattern = NULL;
+    if (p->status == DB_OK && m->ctx->sources)
+        p->status = db_fail(outer->db, DB_TYPE, 0, "subqueries are not supported in MATCH_RECOGNIZE");
+    if (p->status == DB_OK) e = pattern_rewrite(p, m, e, measures, 0);
+    program = NULL;
+    if (p->status == DB_OK && pattern_stack(p, m)) p->status = db_program_new(m->ctx, e, &program, 0, 0);
+    p->stmt = outer;
+    return p->status == DB_OK ? program : NULL;
+}
+
+/* The next clause of MATCH_RECOGNIZE starts here: a measure may be
+ * named ONE or AFTER, but not followed by what those clauses need. */
+static int clause_start(const parser_t *p)
+{
+    static const char *const heads[][2] = {
+        {"one", "row"}, {"all", "rows"}, {"after", "match"}, {"pattern", "("}, {"subset", ""}, {"define", ""}
+    };
+    parser_t next;
+    size_t i;
+    for (i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
+        if (!keyword(p, heads[i][0])) continue;
+        if (!*heads[i][1]) return 1;
+        next = *p;
+        advance(&next);
+        return heads[i][1][0] == '(' ? next.token == TK_LPAREN : keyword(&next, heads[i][1]);
+    }
+    return 0;
+}
+
+/* Skip one clause: up to the next clause or the closing parenthesis. */
+static void skip_clause(parser_t *p)
+{
+    size_t depth;
+    depth = 0;
+    while (p->status == DB_OK && p->token != TK_END) {
+        if (p->token == TK_LPAREN) depth++;
+        else if (p->token == TK_RPAREN) { if (!depth) return; depth--; }
+        else if (!depth && p->token == TK_NAME && clause_start(p)) return;
+        advance(p);
+    }
+}
+
+static void pattern_clause(parser_t *p, db_match_t *m)
+{
+    size_t open, close, depth, error_at;
+    int quote;
+    db_status_t status;
+    if (p->token != TK_LPAREN) { parse_fail(p, DB_SYNTAX, "expected ( after PATTERN"); return; }
+    open = p->start;
+    depth = 0;
+    quote = 0;
+    for (close = open; close < p->size; close++) {
+        int ch;
+        ch = (unsigned char)p->sql[close];
+        if (quote) { if (ch == quote) quote = 0; continue; }
+        if (ch == '"' || ch == '\'') quote = ch;
+        else if (ch == '(') depth++;
+        else if (ch == ')' && !--depth) break;
+    }
+    if (close == p->size) { parse_fail(p, DB_SYNTAX, "expected ) after the row pattern"); return; }
+    status = db_pattern_parse(p->stmt->db, p->sql + open + 1, close - open - 1, m, &error_at);
+    if (status != DB_OK) {
+        p->status = status;
+        p->stmt->db->error.offset = open + 1 + error_at;
+        return;
+    }
+    p->position = close + 1;
+    advance(p);
+}
+
+static void match_clause(parser_t *p, db_derived_t *d)
+{
+    db_match_t *m;
+    db_stmt_t *s;
+    parser_t measures;
+    char *name, *skip_name;
+    size_t i, width;
+    int have_measures, column_index;
+    unsigned long mask;
+    s = p->stmt;
+    m = (db_match_t *)db_arena_alloc(s, sizeof(*m));
+    if (!m) { p->status = db_alloc_error(s->db); return; }
+    memset(m, 0, sizeof(*m));
+    d->match = m;
+    p->status = db_query_schema(d->query, "match_recognize", NULL, 0, &m->input_table);
+    if (p->status == DB_OK) p->status = db_statement_new(s->db, &m->ctx);
+    if (p->status != DB_OK) return;
+    m->ctx->kind = ST_SELECT;
+    m->ctx->table = m->input_table;
+    m->ctx->alias = m->input_table->name;
+    width = ds_vec_size(&m->input_table->columns);
+    m->ctx->left_width = width;
+    expect(p, TK_LPAREN);
+    if (take_keyword(p, "partition")) {
+        expect_keyword(p, "by");
+        while (p->status == DB_OK) {
+            name = identifier(p);
+            if (p->status != DB_OK) return;
+            column_index = input_column(m, name);
+            if (column_index < 0) { parse_fail(p, DB_NOT_FOUND, "unknown PARTITION BY column"); return; }
+            m->partition[m->partition_count++] = (size_t)column_index;
+            if (p->token != TK_COMMA || m->partition_count == DB_MAX_COLUMNS) break;
+            advance(p);
+        }
+    }
+    if (take_keyword(p, "order")) {
+        expect_keyword(p, "by");
+        while (p->status == DB_OK) {
+            db_match_key_t *key;
+            name = identifier(p);
+            if (p->status != DB_OK) return;
+            column_index = input_column(m, name);
+            if (column_index < 0) { parse_fail(p, DB_NOT_FOUND, "unknown ORDER BY column"); return; }
+            key = &m->order[m->order_count++];
+            key->column = (size_t)column_index;
+            key->descending = take_keyword(p, "desc");
+            if (!key->descending) take_keyword(p, "asc");
+            key->nulls_first = !key->descending;
+            if (take_keyword(p, "nulls")) {
+                key->nulls_first = take_keyword(p, "first");
+                if (!key->nulls_first) expect_keyword(p, "last");
+            }
+            if (p->token != TK_COMMA || m->order_count == DB_MAX_COLUMNS) break;
+            advance(p);
+        }
+    }
+    have_measures = 0;
+    if (take_keyword(p, "measures")) {
+        /* Measures name variables the pattern declares: read them last. */
+        measures = *p;
+        have_measures = 1;
+        skip_clause(p);
+    }
+    m->rows = MATCH_ONE_ROW;
+    if (take_keyword(p, "one")) {
+        expect_keyword(p, "row");
+        expect_keyword(p, "per");
+        expect_keyword(p, "match");
+    } else if (take_keyword(p, "all")) {
+        expect_keyword(p, "rows");
+        expect_keyword(p, "per");
+        expect_keyword(p, "match");
+        m->rows = MATCH_ALL_ROWS;
+        if (take_keyword(p, "show")) {
+            expect_keyword(p, "empty");
+            expect_keyword(p, "matches");
+        } else if (take_keyword(p, "omit")) {
+            expect_keyword(p, "empty");
+            expect_keyword(p, "matches");
+            m->rows = MATCH_ALL_OMIT_EMPTY;
+        } else if (take_keyword(p, "with")) {
+            expect_keyword(p, "unmatched");
+            expect_keyword(p, "rows");
+            m->rows = MATCH_ALL_UNMATCHED;
+        }
+    }
+    m->skip = SKIP_PAST_LAST;
+    skip_name = NULL;
+    if (take_keyword(p, "after")) {
+        expect_keyword(p, "match");
+        expect_keyword(p, "skip");
+        if (take_keyword(p, "past")) {
+            expect_keyword(p, "last");
+            expect_keyword(p, "row");
+        } else {
+            expect_keyword(p, "to");
+            if (take_keyword(p, "next")) {
+                expect_keyword(p, "row");
+                m->skip = SKIP_NEXT_ROW;
+            } else {
+                m->skip = take_keyword(p, "first") ? SKIP_TO_FIRST : (take_keyword(p, "last"), SKIP_TO_LAST);
+                skip_name = identifier(p);
+            }
+        }
+    }
+    expect_keyword(p, "pattern");
+    if (p->status != DB_OK) return;
+    pattern_clause(p, m);
+    if (p->status == DB_OK && take_keyword(p, "subset")) {
+        while (p->status == DB_OK) {
+            name = identifier(p);
+            if (p->status != DB_OK) return;
+            if (pattern_mask(m, name, &mask)) { parse_fail(p, DB_CONSTRAINT, "duplicate pattern variable"); return; }
+            if (m->subset_count == DB_MAX_PATTERN_VARS || strlen(name) > 63) {
+                parse_fail(p, DB_LIMIT, "too many pattern variables"); return;
+            }
+            expect(p, TK_EQ);
+            expect(p, TK_LPAREN);
+            m->subset_masks[m->subset_count] = 0;
+            while (p->status == DB_OK) {
+                char *member;
+                member = identifier(p);
+                if (p->status != DB_OK) return;
+                for (i = 0; i < m->var_count && strcmp(m->var_names[i], member); i++) {}
+                if (i == m->var_count) { parse_fail(p, DB_NOT_FOUND, "a subset lists pattern variables"); return; }
+                m->subset_masks[m->subset_count] |= 1UL << i;
+                if (p->token != TK_COMMA) break;
+                advance(p);
+            }
+            expect(p, TK_RPAREN);
+            strcpy(m->subset_names[m->subset_count++], name);
+            if (p->token != TK_COMMA) break;
+            advance(p);
+        }
+    }
+    expect_keyword(p, "define");
+    while (p->status == DB_OK) {
+        name = identifier(p);
+        if (p->status != DB_OK) return;
+        for (i = 0; i < m->var_count && strcmp(m->var_names[i], name); i++) {}
+        if (i == m->var_count) { parse_fail(p, DB_NOT_FOUND, "DEFINE names a variable the pattern does not use"); return; }
+        if (m->define[i]) { parse_fail(p, DB_CONSTRAINT, "a pattern variable is defined twice"); return; }
+        expect_keyword(p, "as");
+        if (p->status != DB_OK) return;
+        m->define[i] = pattern_program(p, m, 0);
+        if (p->status != DB_OK) return;
+        if (m->define[i]->type != DB_BOOLEAN && m->define[i]->type != DB_NULL) {
+            parse_fail(p, DB_TYPE, "DEFINE requires a BOOLEAN condition"); return;
+        }
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+    if (p->status != DB_OK) return;
+    if (skip_name) {
+        size_t at;
+        at = p->start;
+        if (!pattern_mask(m, skip_name, &m->skip_mask)) {
+            p->status = db_fail(s->db, DB_NOT_FOUND, at, "AFTER MATCH SKIP names an unknown pattern variable");
+            return;
+        }
+    }
+    db_match_locality(m);
+    if (m->rows == MATCH_ALL_UNMATCHED && (m->skip != SKIP_PAST_LAST || db_pattern_excludes(m->pattern))) {
+        parse_fail(p, DB_SYNTAX, "WITH UNMATCHED ROWS needs AFTER MATCH SKIP PAST LAST ROW and no exclusions");
+        return;
+    }
+    if (have_measures) {
+        while (measures.status == DB_OK) {
+            db_program_t *program;
+            if (m->measure_count == DB_MAX_COLUMNS) { parse_fail(&measures, DB_LIMIT, "too many measures"); break; }
+            program = pattern_program(&measures, m, 1);
+            if (measures.status != DB_OK) break;
+            if (!take_keyword(&measures, "as")) {
+                parse_fail(&measures, DB_SYNTAX, "a measure needs a name");
+                break;
+            }
+            name = identifier(&measures);
+            m->measures[m->measure_count] = program;
+            m->measure_names[m->measure_count++] = name;
+            if (measures.token != TK_COMMA) break;
+            advance(&measures);
+        }
+        if (measures.status != DB_OK) { p->status = measures.status; return; }
+    }
+    /* Output: PARTITION BY columns, then for ALL ROWS the ORDER BY columns,
+     * the measures and the other input columns. */
+    {
+        unsigned char used[DB_MAX_COLUMNS];
+        memset(used, 0, sizeof(used));
+        m->output_count = 0;
+        for (i = 0; i < m->partition_count; i++) {
+            if (used[m->partition[i]]) continue;
+            used[m->partition[i]] = 1;
+            m->output[m->output_count++] = m->partition[i];
+        }
+        for (i = 0; m->rows != MATCH_ONE_ROW && i < m->order_count; i++) {
+            if (used[m->order[i].column]) continue;
+            used[m->order[i].column] = 1;
+            m->output[m->output_count++] = m->order[i].column;
+        }
+        for (i = 0; i < m->measure_count; i++) m->output[m->output_count++] = DB_NONE - i;
+        for (i = 0; m->rows != MATCH_ONE_ROW && i < width; i++)
+            if (!used[i]) m->output[m->output_count++] = i;
+        pattern_stack(p, m);
+    }
+}
+
+/* MATCH_RECOGNIZE follows the FROM item that starts here. */
+static int match_follows(const parser_t *p)
+{
+    static const char *const stops[] = {
+        "where", "group", "having", "window", "qualify", "order", "union", "intersect", "except", "limit",
+        "offset", "fetch", "returning", "join", "inner", "left", "right", "full", "cross", "natural", "semi",
+        "anti", "on", "using"
+    };
+    parser_t q;
+    size_t depth, i, k;
+    const char *word;
+    word = "match_recognize";
+    for (i = p->start; i + 15 <= p->size; i++) {
+        for (k = 0; k < 15 && lower_ascii((unsigned char)p->sql[i + k]) == word[k]; k++) {}
+        if (k == 15) break;
+    }
+    if (i + 15 > p->size) return 0;
+    q = *p;
+    depth = 0;
+    while (q.status == DB_OK && q.token != TK_END) {
+        if (q.token == TK_LPAREN) depth++;
+        else if (q.token == TK_RPAREN) { if (!depth) return 0; depth--; }
+        else if (!depth && q.token == TK_COMMA) return 0;
+        else if (!depth && q.token == TK_NAME && !q.quoted) {
+            if (keyword(&q, "match_recognize")) return 1;
+            for (i = 0; i < sizeof(stops) / sizeof(stops[0]); i++) if (keyword(&q, stops[i])) return 0;
+        }
+        advance(&q);
+    }
+    return 0;
+}
+
+/* The FROM item becomes SELECT * FROM item, read by MATCH_RECOGNIZE. */
+static void match_source(parser_t *p)
+{
+    db_stmt_t *s, *input;
+    db_derived_t *d, **tail;
+    db_projection_t projection;
+    db_column_t columns[2 * DB_MAX_COLUMNS];
+    db_match_t *m;
+    char *alias;
+    size_t i, j, k;
+    s = p->stmt;
+    d = (db_derived_t *)db_arena_alloc(s, sizeof(*d));
+    if (!d) { p->status = db_alloc_error(s->db); return; }
+    tail = &s->sources;
+    while (*tail) tail = &(*tail)->next;
+    *tail = d;
+    d->preceding = ds_vec_size(&s->parameters);
+    if (p->query_depth >= 32 || ++p->queries > 64) { parse_fail(p, DB_LIMIT, "too many nested queries"); return; }
+    p->status = db_statement_new(s->db, &d->query);
+    if (p->status != DB_OK) return;
+    input = d->query;
+    p->query_depth++;
+    p->stmt = input;
+    input->kind = ST_SELECT;
+    input->star = 1;
+    memset(&projection, 0, sizeof(projection));
+    projection.name = "*";
+    projection.expr = node(p, OP_STAR, p->start);
+    if (projection.expr && ds_vec_push(&input->projections, &projection) != DS_OK)
+        p->status = db_alloc_error(s->db);
+    p->match_input = 1;
+    if (p->status == DB_OK) from_clause(p);
+    p->match_input = 0;
+    if (p->status == DB_OK && input->sample_filter) input->where = conjoin(p, input->where, input->sample_filter);
+    if (p->status == DB_OK) p->status = db_compile(input);
+    p->stmt = s;
+    p->query_depth--;
+    if (p->status != DB_OK) return;
+    d->parameters = db_parameter_count(input);
+    if (input->uses_clock) s->uses_clock = 1;
+    expect_keyword(p, "match_recognize");
+    if (p->status == DB_OK) match_clause(p, d);
+    if (p->status != DB_OK) return;
+    alias = table_alias(p);
+    if (p->status != DB_OK) return;
+    if (!alias) alias = db_arena_copy(s, "match_recognize", 15);
+    if (!alias) { p->status = db_alloc_error(s->db); return; }
+    m = d->match;
+    if (!m->output_count) {
+        p->status = db_fail(s->db, DB_SYNTAX, 0, "ONE ROW PER MATCH needs PARTITION BY or MEASURES");
+        return;
+    }
+    for (i = 0; i < m->output_count; i++) {
+        k = m->output[i];
+        if (k < DB_NONE - DB_MAX_COLUMNS) columns[i] = *(db_column_t *)ds_vec_at(&m->input_table->columns, k);
+        else db_match_column(m, DB_NONE - k, &columns[i]);
+        for (j = 0; j < i; j++)
+            if (!strcmp(columns[j].name, columns[i].name)) {
+                p->status = db_fail(s->db, DB_CONSTRAINT, 0, "duplicate column name in MATCH_RECOGNIZE output");
+                return;
+            }
+    }
+    p->status = db_make_table(s->db, alias, columns, m->output_count, &d->table);
+    if (p->status != DB_OK) return;
+    s->left_derived = d;
+    s->table_name = alias;
+    s->alias = alias;
+}
+
 static void from_clause(parser_t *p)
 {
     db_stmt_t *s;
     db_join_t join;
     db_expr_t *sample;
+    int input;
     s = p->stmt;
     sample = NULL;
-    if (p->token == TK_LPAREN) {
-        s->left_derived = derived_source(p, &s->alias, 0, 0);
+    input = p->match_input;
+    p->match_input = 0;
+    if (!input && match_follows(p)) {
+        match_source(p);
         if (p->status != DB_OK) return;
-        s->table_name = s->alias;
     } else {
-        db_type_t type;
-        type=keyword(p,"generate_series") ? DB_INTEGER : keyword(p,"generate_dates") ? DB_DATE : DB_NULL;
-        s->table_name=read_relation(p, &s->info, &s->left_derived);
-        if (type!=DB_NULL && p->token==TK_LPAREN) {
-            s->left_derived = NULL;
-            series_source(p,type);
-        }
-    }
-    if (s->series && keyword(p,"with")) {
-        parser_t next;
-        next = *p;
-        advance(&next);
-        if (take_keyword(&next,"ordinality")) {
-            *p = next;
-            s->series->ordinal_name="ordinality";
-        }
-    }
-    if (!s->alias) {
-        s->alias = table_alias(p);
-        if (s->alias && !s->series && p->token == TK_LPAREN) {
-            s->left_derived = renamed_relation(p, s->table_name, s->info, s->alias, s->left_derived);
-            s->info = INFO_NONE;
+        if (p->token == TK_LPAREN) {
+            s->left_derived = derived_source(p, &s->alias, 0, 0);
+            if (p->status != DB_OK) return;
             s->table_name = s->alias;
+        } else {
+            db_type_t type;
+            type=keyword(p,"generate_series") ? DB_INTEGER : keyword(p,"generate_dates") ? DB_DATE : DB_NULL;
+            s->table_name=read_relation(p, &s->info, &s->left_derived);
+            if (type!=DB_NULL && p->token==TK_LPAREN) {
+                s->left_derived = NULL;
+                series_source(p,type);
+            }
+        }
+        if (s->series && keyword(p,"with")) {
+            parser_t next;
+            next = *p;
+            advance(&next);
+            if (take_keyword(&next,"ordinality")) {
+                *p = next;
+                s->series->ordinal_name="ordinality";
+            }
+        }
+        if (!s->alias) {
+            s->alias = table_alias(p);
+            if (s->alias && !s->series && p->token == TK_LPAREN) {
+                s->left_derived = renamed_relation(p, s->table_name, s->info, s->alias, s->left_derived);
+                s->info = INFO_NONE;
+                s->table_name = s->alias;
+                if (p->status != DB_OK) return;
+            }
+        }
+        if (s->left_derived && s->left_derived == p->recursion.cte && p->query_depth == p->recursion.depth + 1)
+            p->recursion.alias = s->alias ? s->alias : s->table_name;
+        if (take_keyword(p, "tablesample")) {
+            s->sample_filter = sample_clause(p, s->alias ? s->alias : s->table_name,
+                                             !s->left_derived && !s->info && !s->series);
             if (p->status != DB_OK) return;
         }
-    }
-    if (s->left_derived && s->left_derived == p->recursion.cte && p->query_depth == p->recursion.depth + 1)
-        p->recursion.alias = s->alias ? s->alias : s->table_name;
-    if (take_keyword(p, "tablesample")) {
-        s->sample_filter = sample_clause(p, s->alias ? s->alias : s->table_name,
-                                         !s->left_derived && !s->info && !s->series);
-        if (p->status != DB_OK) return;
-    }
-    if (s->series && s->alias && p->token==TK_LPAREN) {
-        advance(p);
-        s->series->column=identifier(p);
-        if (s->series->ordinal_name && p->token==TK_COMMA) {
+        if (s->series && s->alias && p->token==TK_LPAREN) {
             advance(p);
-            s->series->ordinal_name=identifier(p);
+            s->series->column=identifier(p);
+            if (s->series->ordinal_name && p->token==TK_COMMA) {
+                advance(p);
+                s->series->ordinal_name=identifier(p);
+            }
+            if (p->status==DB_OK && s->series->ordinal_name &&
+                !strcmp(s->series->column,s->series->ordinal_name))
+                parse_fail(p,DB_TYPE,"duplicate series column name");
+            expect(p,TK_RPAREN);
         }
-        if (p->status==DB_OK && s->series->ordinal_name &&
-            !strcmp(s->series->column,s->series->ordinal_name))
-            parse_fail(p,DB_TYPE,"duplicate series column name");
-        expect(p,TK_RPAREN);
     }
     while (p->status == DB_OK) {
         int comma;
@@ -5616,6 +6722,8 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
     }
     else if (!stmt->explain_only && take_keyword(&p, "insert")) {
         insert_rows(&p);
+        if (p.status == DB_OK && stmt->view_table && keyword(&p, "on"))
+            parse_fail(&p, DB_SYNTAX, "ON CONFLICT is not supported through a view");
         if (p.status == DB_OK && take_keyword(&p, "on")) {
             expect_keyword(&p, "conflict");
             if (p.token == TK_LPAREN) {

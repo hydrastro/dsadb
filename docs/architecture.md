@@ -117,6 +117,36 @@ upserts and referential actions fire them too. The statement and its
 triggers share one journal mark, inside an implicit transaction when
 autocommit would otherwise commit each nested statement.
 
+## Updatable views
+
+A data change through a view is rewritten into one on its base table
+while the statement is parsed and compiled. The view's text is parsed
+again into nodes marked as base-table expressions, nested views are
+substituted level by level, and the statement's own names are replaced by
+those expressions before binding, so every later stage (index lookups,
+CHECK, triggers, RETURNING) sees an ordinary statement on the base table.
+The views' conditions join the WHERE, and the conditions a check option
+covers become CHECK programs that accept only TRUE.
+
+A view with an INSTEAD OF trigger for the event is not rewritten: the
+statement reads the view like a SELECT would (UPDATE and DELETE use it as
+their derived table), computes every OLD and NEW row, and then fires the
+triggers row by row, as ordinary prepared statements with the rows bound
+as parameters.
+
+## Row pattern recognition
+
+MATCH_RECOGNIZE is a derived source whose query reads the input rows;
+materializing it sorts them, matches the pattern partition by partition
+and writes the output rows into the source's table. The pattern is
+compiled into a small backtracking program: variables test their DEFINE
+condition with the row tentatively mapped, splits push choice points in
+preference order, and registers let an unbounded repetition refuse an
+iteration that consumed nothing. DEFINE and MEASURES are ordinary
+programs of a private statement whose pattern operators read the match
+through the statement's match state, so RUNNING and FINAL differ only in
+how far a reference may look.
+
 ## Writes with RETURNING and CHECK
 
 A write stages its rows first. CHECK programs, compiled from the table's

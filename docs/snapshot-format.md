@@ -269,6 +269,10 @@ to the end of the body, for example `FUNCTION (a INTEGER) RETURNS INTEGER
 RETURN a + 1`; the single column is named `result` and has the return
 type. Readers before 0.69.0 load it as a view that fails when used.
 
+Since 0.72.0 a view's text may end with ` WITH CASCADED CHECK OPTION` or
+` WITH LOCAL CHECK OPTION`, exactly so spelled, after the query. Readers
+before 0.72.0 load such a view and fail when it is read.
+
 Since 0.70.0 a view record whose text starts with `TRIGGER ` is a trigger:
 the text holds the definition from BEFORE or AFTER to the end of the
 action, and the single column, of type INTEGER, is named after the table
