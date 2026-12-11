@@ -1,3 +1,25 @@
+# 0.93.0 — cursors
+
+- `DECLARE CURSOR` (SENSITIVE/INSENSITIVE/ASENSITIVE, [NO] SCROLL, WITH[OUT]
+  HOLD, WITH[OUT] RETURN, FOR READ ONLY / FOR UPDATE [OF ...]), `OPEN`,
+  `FETCH` (NEXT, PRIOR, FIRST, LAST, ABSOLUTE n, RELATIVE n, FORWARD
+  [n|ALL], BACKWARD [n|ALL], n, ALL; FROM or IN), `MOVE`, `CLOSE name |
+  ALL`, `UPDATE`/`DELETE ... WHERE CURRENT OF`.
+- OPEN materializes the query into a hidden local temporary table ("dsadb
+  cursor <name>", left out of information_schema) whose ROW_IDs are row
+  positions, with the base table's ROW_ID first for updatable queries
+  (`SELECT ROW_ID(), ...` when that prepares over one stored table).
+  FETCH is prepared as a query over that table with two hidden
+  parameters bound per execution (`bind_cursor`); a FETCH that does not
+  run keeps the position. WHERE CURRENT OF parses as `ROW_ID() = ?` with
+  a hidden parameter.
+- COMMIT closes cursors without HOLD, ROLLBACK all (`db_close_cursors`).
+  SQLSTATEs 34000, 24000, 42P03.
+- Tests: `tests/cursors.py` (random walks with every orientation against
+  a model of the standard's positions, positioned UPDATE and DELETE,
+  states, scrolling, COMMIT/ROLLBACK, WITH HOLD, updatability, cached
+  FETCH statements).
+
 # 0.92.0 — time zones
 
 - `DB_TIME_TZ` and `DB_TIMESTAMP_TZ`: TIME/TIMESTAMP [(p)] WITH TIME ZONE,

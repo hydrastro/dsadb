@@ -1,3 +1,15 @@
+# Continuing from 0.92.0
+
+Cursors live in `db->cursors` (db.c, "Cursors" section): DECLARE stores
+the query and its column names; OPEN runs `CREATE LOCAL TEMPORARY TABLE
+"dsadb cursor <name>" (...) AS query WITH DATA`; `prepare_fetch` (from
+`prepare_dynamic`) builds `SELECT "1" AS name, ... WHERE ROW_ID() BETWEEN ?
+AND ?`; `db_execute` calls `bind_cursor` first for FETCH and WHERE CURRENT
+OF statements. `fetch_range` is the standard's position arithmetic.
+Hidden parameters are excluded from `db_parameter_count` and refused by
+`bind_value`. Cursors are not available on a paged reader (OPEN creates a
+table). Not done: sensitive cursors, FETCH ... INTO host variables, PSM.
+
 # Continuing from 0.91.0
 
 Time zones: `db_has_zone`, `db_zoneless`, `db_zone_local` (instant to the

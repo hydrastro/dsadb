@@ -3228,6 +3228,7 @@ db_status_t db_compile(db_stmt_t *s)
         if (s->kind == ST_PREPARE) s->plan = "PREPARE";
         if (s->kind == ST_DEALLOCATE) s->plan = "DEALLOCATE";
         if (s->kind == ST_SET_ZONE) s->plan = "SET TIME ZONE";
+        if (s->kind >= ST_DECLARE_CURSOR && s->kind <= ST_MOVE_CURSOR) s->plan = "CURSOR";
         return DB_OK;
     }
     if (s->kind == ST_ADD_CONSTRAINT || s->kind == ST_DROP_CONSTRAINT || s->kind == ST_CREATE_INDEX ||

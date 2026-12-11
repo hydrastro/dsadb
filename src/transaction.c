@@ -148,6 +148,7 @@ db_status_t db_control(db_stmt_t *stmt)
     if (stmt->kind == ST_VACUUM) return db_vacuum(db);
     if (stmt->kind == ST_CHECKPOINT) return db_checkpoint(db);
     if (stmt->kind == ST_PREPARE || stmt->kind == ST_DEALLOCATE) return db_prepared_statement(stmt);
+    if (stmt->kind >= ST_DECLARE_CURSOR && stmt->kind <= ST_MOVE_CURSOR) return db_cursor_statement(stmt);
     if (stmt->kind == ST_SET_ZONE) {
         db->session_zone = stmt->zone_minutes;
         return DB_OK;
@@ -188,12 +189,14 @@ db_status_t db_control(db_stmt_t *stmt)
             return status;
         }
         status = db_finish_transaction(db);
+        if (status == DB_OK) db_close_cursors(db, 1);
         if (status == DB_OK && stmt->chain) chain(db, read_only);
         return status;
     }
     if (stmt->kind == ST_ROLLBACK) {
         int read_only;
         read_only = db->read_only;
+        db_close_cursors(db, 0);
         db_undo_to(db, 0);
         ds_vec_clear(&db->savepoints);
         db->transaction = 0;

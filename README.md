@@ -1,4 +1,4 @@
-# DSA DB 0.92.0
+# DSA DB 0.93.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -43,6 +43,37 @@ every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Cursors
+
+```sql
+DECLARE recent SCROLL CURSOR WITH HOLD FOR
+    SELECT id, total FROM orders WHERE total > 100 ORDER BY id FOR UPDATE;
+OPEN recent;
+FETCH NEXT FROM recent;           -- one row
+FETCH FORWARD 10 FROM recent;     -- up to ten rows; FETCH ALL, BACKWARD n, PRIOR, FIRST, LAST
+FETCH ABSOLUTE -1 FROM recent;    -- RELATIVE n too; MOVE takes the same orientations
+UPDATE orders SET total = total * 0.9 WHERE CURRENT OF recent;
+CLOSE recent;
+```
+
+Cursors (SQL:2023 14.1 to 14.6 and 14.11) are session objects. `DECLARE
+name [INSENSITIVE] [[NO] SCROLL] CURSOR [WITH HOLD] FOR query [FOR READ
+ONLY | FOR UPDATE [OF columns]]` checks and names a query; `OPEN` runs it
+and keeps its rows (cursors are insensitive: later changes do not show);
+`FETCH [orientation] [FROM] name` returns the rows the orientation selects
+as a result set and moves the cursor, following the standard's positions
+(before the first row, on a row, after the last); `MOVE` moves without
+returning rows; `CLOSE name | ALL`. Without SCROLL only NEXT and forward
+counts are allowed. COMMIT closes cursors without HOLD and ROLLBACK closes
+every cursor; outside an explicit transaction cursors stay open until
+closed. A cursor over one table's rows (no joins, grouping or DISTINCT) is
+updatable: `UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF`
+change the base row the cursor is on; `FOR UPDATE` makes OPEN insist on
+it. Failures carry the standard's SQLSTATEs (34000 unknown cursor, 24000
+invalid cursor state, 42P03 duplicate). A FETCH is an ordinary prepared
+query over the cursor's rows (kept in a hidden local temporary table), so
+it can be prepared once and executed repeatedly; each execution moves on.
 
 ### Time zones
 

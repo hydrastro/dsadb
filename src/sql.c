@@ -854,6 +854,8 @@ static db_table_t *domain_type(parser_t *p, db_column_t *column);
 static int match_predicate_follows(const parser_t *p);
 static int normal_form(parser_t *p);
 static void chain_clause(parser_t *p);
+static void declare_cursor(parser_t *p);
+static void fetch_orientation(parser_t *p);
 static int constraint_enforcement(parser_t *p);
 static void lob_length(parser_t *p);
 static int binary_literal(parser_t *p, db_value_t *out);
@@ -5613,7 +5615,21 @@ static void modify_rows(parser_t *p, db_kind_t kind)
             advance(p);
         }
     }
-    if (take_keyword(p, "where")) p->stmt->where = expression(p, 0);
+    if (take_keyword(p, "where")) {
+        parser_t look;
+        look = *p;
+        advance(&look);
+        if (keyword(p, "current") && keyword(&look, "of")) {
+            /* WHERE CURRENT OF cursor (14.6, 14.11): the base row under the
+             * cursor, as ROW_ID() = a parameter bound when executed. */
+            *p = look;
+            advance(p);
+            p->stmt->cursor_name = identifier(p);
+            if (p->status == DB_OK)
+                p->status = db_parse_expression(p->stmt, "ROW_ID() = ?", &p->stmt->where);
+            p->stmt->current_of = ds_vec_size(&p->stmt->parameters);
+        } else p->stmt->where = expression(p, 0);
+    }
     if (p->status == DB_OK && p->stmt->view_where) {
         /* Only rows the view shows are changed. */
         if (p->stmt->where) {
@@ -8537,7 +8553,17 @@ static void transaction_statement(parser_t *p)
         s->kind = ST_RELEASE; s->savepoint_name = identifier(p);
     } else if (take_keyword(p, "checkpoint")) s->kind = ST_CHECKPOINT;
     else if (take_keyword(p, "vacuum")) s->kind = ST_VACUUM;
-    else if (take_keyword(p, "prepare")) {
+    else if (take_keyword(p, "open")) {
+        s->kind = ST_OPEN_CURSOR;
+        s->cursor_name = identifier(p);
+    } else if (take_keyword(p, "close")) {
+        /* CLOSE cursor, or CLOSE ALL. */
+        s->kind = ST_CLOSE_CURSOR;
+        if (!take_keyword(p, "all")) s->cursor_name = identifier(p);
+    } else if (take_keyword(p, "move")) {
+        s->kind = ST_MOVE_CURSOR;
+        fetch_orientation(p);
+    } else if (take_keyword(p, "prepare")) {
         /* PREPARE name FROM 'text' (20.6), or AS statement as PostgreSQL
          * writes it, with an ignored list of parameter types. */
         size_t size, end;
@@ -8592,6 +8618,119 @@ static int declare_temporary(parser_t *p)
     p->stmt->on_commit_delete = 1;
     create_table(p);
     return 1;
+}
+
+/* DECLARE name [SENSITIVE | INSENSITIVE | ASENSITIVE] [[NO] SCROLL] CURSOR
+ * [WITH[OUT] HOLD] [WITH[OUT] RETURN] FOR query [FOR READ ONLY | FOR UPDATE
+ * [OF columns]] (14.1). Cursors here are insensitive: OPEN reads them whole. */
+static void declare_cursor(parser_t *p)
+{
+    db_stmt_t *s;
+    size_t begin, end, depth;
+    parser_t look;
+    s = p->stmt;
+    s->kind = ST_DECLARE_CURSOR;
+    s->cursor_name = identifier(p);
+    if (!take_keyword(p, "sensitive") && !take_keyword(p, "insensitive")) take_keyword(p, "asensitive");
+    if (take_keyword(p, "scroll")) s->cursor_flags |= 1;
+    else if (take_keyword(p, "no")) expect_keyword(p, "scroll");
+    expect_keyword(p, "cursor");
+    while (p->status == DB_OK && (keyword(p, "with") || keyword(p, "without"))) {
+        int with;
+        with = keyword(p, "with");
+        advance(p);
+        if (take_keyword(p, "hold")) { if (with) s->cursor_flags |= 2; }
+        else expect_keyword(p, "return");
+    }
+    expect_keyword(p, "for");
+    if (p->status != DB_OK) return;
+    begin = p->start;
+    end = p->size;
+    /* The query runs to a top-level FOR READ ONLY or FOR UPDATE. */
+    for (depth = 0; p->status == DB_OK && p->token != TK_END && p->token != TK_SEMI; advance(p)) {
+        if (p->token == TK_LPAREN) depth++;
+        else if (p->token == TK_RPAREN && depth) depth--;
+        else if (!depth && keyword(p, "for")) {
+            look = *p;
+            advance(&look);
+            if (keyword(&look, "update") || keyword(&look, "read")) { end = p->start; break; }
+        }
+    }
+    if (p->status != DB_OK) return;
+    if (p->token == TK_SEMI || p->token == TK_END) end = p->start;
+    if (keyword(p, "for")) {
+        advance(p);
+        if (take_keyword(p, "update")) {
+            s->cursor_flags |= 4;
+            if (take_keyword(p, "of")) {
+                do { identifier(p); } while (p->status == DB_OK && p->token == TK_COMMA && (advance(p), 1));
+            }
+        } else {
+            expect_keyword(p, "read");
+            expect_keyword(p, "only");
+        }
+    }
+    while (end > begin && space((unsigned char)p->sql[end - 1])) end--;
+    if (end == begin) { parse_fail(p, DB_SYNTAX, "expected a cursor query"); return; }
+    s->cursor_query = db_arena_copy(s, p->sql + begin, end - begin);
+    if (!s->cursor_query) p->status = db_alloc_error(s->db);
+}
+
+/* FETCH and MOVE orientation: NEXT, PRIOR, FIRST, LAST, ABSOLUTE n,
+ * RELATIVE n, FORWARD [n | ALL], BACKWARD [n | ALL], n or ALL, then
+ * [FROM | IN] cursor. */
+static void fetch_orientation(parser_t *p)
+{
+    db_stmt_t *s;
+    int sign;
+    s = p->stmt;
+    s->fetch_kind = FETCH_NEXT;
+    s->fetch_count = 1;
+    if (take_keyword(p, "next")) {}
+    else if (take_keyword(p, "prior")) s->fetch_kind = FETCH_PRIOR;
+    else if (take_keyword(p, "first")) s->fetch_kind = FETCH_FIRST;
+    else if (take_keyword(p, "last")) s->fetch_kind = FETCH_LAST;
+    else if (keyword(p, "absolute") || keyword(p, "relative") || keyword(p, "forward") || keyword(p, "backward") ||
+             keyword(p, "all") || p->token == TK_NUMBER || p->token == TK_MINUS || p->token == TK_PLUS) {
+        if (take_keyword(p, "absolute")) s->fetch_kind = FETCH_ABSOLUTE;
+        else if (take_keyword(p, "relative")) s->fetch_kind = FETCH_RELATIVE;
+        else if (take_keyword(p, "backward")) s->fetch_kind = FETCH_BACKWARD;
+        else { take_keyword(p, "forward"); s->fetch_kind = FETCH_FORWARD; }
+        if ((s->fetch_kind == FETCH_FORWARD || s->fetch_kind == FETCH_BACKWARD) && take_keyword(p, "all"))
+            s->fetch_count = -1;
+        else if (p->token == TK_NUMBER || p->token == TK_MINUS || p->token == TK_PLUS) {
+            sign = p->token == TK_MINUS ? -1 : 1;
+            if (p->token != TK_NUMBER) advance(p);
+            if (p->status == DB_OK && p->token != TK_NUMBER) { parse_fail(p, DB_SYNTAX, "expected a row count"); return; }
+            s->fetch_count = sign * (long)p->number;
+            advance(p);
+            if ((s->fetch_kind == FETCH_FORWARD || s->fetch_kind == FETCH_BACKWARD) && s->fetch_count < 0) {
+                s->fetch_kind = s->fetch_kind == FETCH_FORWARD ? FETCH_BACKWARD : FETCH_FORWARD;
+                s->fetch_count = -s->fetch_count;
+            }
+        } else if (s->fetch_kind != FETCH_FORWARD && s->fetch_kind != FETCH_BACKWARD) {
+            parse_fail(p, DB_SYNTAX, "expected a row number"); return;
+        }
+    }
+    if (!take_keyword(p, "from")) take_keyword(p, "in");
+    s->cursor_name = identifier(p);
+}
+
+/* FETCH ... FROM cursor, prepared as the query that reads its rows: 1 for
+ * a FETCH, 0 for any other statement, -1 with an error. */
+int db_parse_fetch(db_stmt_t *scratch, const char *sql, size_t size)
+{
+    parser_t p;
+    memset(&p, 0, sizeof(p));
+    p.stmt = scratch; p.sql = sql; p.size = size;
+    advance(&p);
+    if (p.status != DB_OK || !keyword(&p, "fetch")) return 0;
+    advance(&p);
+    fetch_orientation(&p);
+    if (p.status == DB_OK && p.token == TK_SEMI) advance(&p);
+    if (p.status == DB_OK && p.token != TK_END)
+        parse_fail(&p, DB_SYNTAX, "unsupported clause or extra SQL statement");
+    return p.status == DB_OK ? 1 : -1;
 }
 
 /* AND [NO] CHAIN (T261): a new transaction with the same access mode. */
@@ -8970,6 +9109,7 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
         }
     }
     else if (!stmt->explain_only && keyword(&p, "declare") && declare_temporary(&p)) {}
+    else if (!stmt->explain_only && take_keyword(&p, "declare")) declare_cursor(&p);
     else if (!stmt->explain_only && take_keyword(&p, "insert")) {
         insert_rows(&p);
         conflict_clause(&p);

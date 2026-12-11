@@ -83,6 +83,7 @@ db_status_t db_open(const db_config_t *config, db_t **out)
     db_memory_init(db);
     ds_vec_init(&db->journal, sizeof(db_change_t), &db->context);
     ds_vec_init(&db->prepared, sizeof(db_prepared_t), &db->context);
+    ds_vec_init(&db->cursors, sizeof(db_cursor_t *), &db->context);
     ds_vec_init(&db->savepoints, sizeof(db_savepoint_t), &db->context);
     db_clear_error(db);
     ds_rh_map_config_init(&map);
@@ -173,6 +174,7 @@ db_status_t db_close(db_t *db)
         }
         db_clear_error(db);
     }
+    db_destroy_cursors(db);
     cursor = 0;
     while (ds_rh_map_next(&db->catalog, &cursor, &key, &value))
         db_table_destroy(db, *(db_table_t **)value);
@@ -289,6 +291,409 @@ db_status_t db_statement_new(db_t *db, db_stmt_t **out)
 
 static db_status_t bind_value(db_stmt_t *stmt, size_t index, const db_value_t *value);
 
+/* ---- Cursors -------------------------------------------------------- */
+
+/* 0 when text starts with word, ignoring ASCII case. */
+static int prefix_differs(const char *text, const char *word, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++) {
+        int a, b;
+        a = (unsigned char)text[i];
+        b = (unsigned char)word[i];
+        if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+        if (a != b) return 1;
+    }
+    return 0;
+}
+
+static db_cursor_t *find_cursor(db_t *db, const char *name, size_t *at)
+{
+    db_cursor_t *c;
+    size_t i;
+    for (i = 0; i < ds_vec_size(&db->cursors); i++) {
+        c = *(db_cursor_t **)ds_vec_at(&db->cursors, i);
+        if (!strcmp(c->name, name)) {
+            if (at) *at = i;
+            return c;
+        }
+    }
+    return NULL;
+}
+
+static db_status_t run_sql(db_t *db, const char *sql)
+{
+    db_stmt_t *s;
+    db_status_t status;
+    status = db_prepare(db, sql, &s);
+    if (status != DB_OK) return status;
+    status = db_execute(s);
+    db_finalize(s);
+    return status;
+}
+
+/* Append a delimited identifier. */
+static char *quoted(char *out, const char *name)
+{
+    *out++ = '"';
+    for (; *name; name++) {
+        if (*name == '"') *out++ = '"';
+        *out++ = *name;
+    }
+    *out++ = '"';
+    *out = '\0';
+    return out;
+}
+
+/* Drop the hidden table of a cursor closed by COMMIT or ROLLBACK. */
+static void drop_stale(db_t *db, db_cursor_t *c)
+{
+    char sql[160];
+    db_error_t saved;
+    if (!c->stale || !c->table) return;
+    c->stale = 0;
+    if (strlen(c->table) > 120) return;
+    saved = db->error;
+    strcpy(sql, "DROP TABLE IF EXISTS ");
+    quoted(sql + strlen(sql), c->table);
+    if (!db->transaction) run_sql(db, sql);
+    db->error = saved;
+}
+
+static void free_cursor(db_t *db, db_cursor_t *c)
+{
+    size_t i;
+    for (i = 0; i < c->width; i++) db_free(db, c->columns[i]);
+    db_free(db, c->columns);
+    db_free(db, c->name);
+    db_free(db, c->query);
+    db_free(db, c->table);
+    db_free(db, c->base);
+    db_free(db, c);
+}
+
+void db_destroy_cursors(db_t *db)
+{
+    while (ds_vec_size(&db->cursors)) {
+        db_cursor_t *c;
+        ds_vec_pop(&db->cursors, &c);
+        free_cursor(db, c);
+    }
+    ds_vec_destroy(&db->cursors);
+}
+
+/* COMMIT closes cursors without HOLD; ROLLBACK closes every cursor. Their
+ * tables are dropped by the next cursor statement outside a transaction. */
+void db_close_cursors(db_t *db, int commit)
+{
+    db_cursor_t *c;
+    size_t i;
+    for (i = 0; i < ds_vec_size(&db->cursors); i++) {
+        c = *(db_cursor_t **)ds_vec_at(&db->cursors, i);
+        if (!c->open || (commit && c->hold)) continue;
+        c->open = 0;
+        c->stale = 1;
+    }
+}
+
+/* Where a FETCH or MOVE leaves the cursor and which rows it reads,
+ * first to last (0 for none) in reading order. */
+static db_status_t fetch_range(db_t *db, db_cursor_t *c, int kind, long count, size_t *first, size_t *last)
+{
+    long n, at, target, step;
+    n = (long)c->count;
+    at = (long)c->position;
+    *first = *last = 0;
+    if (!c->scroll && kind != FETCH_NEXT && kind != FETCH_FORWARD)
+        return db_fail(db, DB_STATE, 0, "cursor is not scrollable: declare it SCROLL");
+    if (kind == FETCH_FORWARD || kind == FETCH_BACKWARD) {
+        step = kind == FETCH_FORWARD ? 1 : -1;
+        if (count == 0) {
+            if (at >= 1 && at <= n) *first = *last = (size_t)at;
+            return DB_OK;
+        }
+        if (count < 0) count = n + 1;
+        target = at + step;
+        if (target < 1 || target > n) {
+            c->position = step > 0 ? (size_t)(n + 1) : 0;
+            return DB_OK;
+        }
+        *first = (size_t)target;
+        if (step > 0) {
+            *last = (size_t)(at + count > n ? n : at + count);
+            c->position = at + count > n ? (size_t)(n + 1) : *last;
+        } else {
+            *last = (size_t)(at - count < 1 ? 1 : at - count);
+            c->position = at - count < 1 ? 0 : *last;
+        }
+        return DB_OK;
+    }
+    target = kind == FETCH_NEXT ? at + 1 : kind == FETCH_PRIOR ? at - 1 : kind == FETCH_FIRST ? 1 :
+             kind == FETCH_LAST ? n : kind == FETCH_RELATIVE ? at + count :
+             count >= 0 ? count : n + 1 + count;
+    if (target < 1) c->position = 0;
+    else if (target > n) c->position = (size_t)(n + 1);
+    else {
+        c->position = (size_t)target;
+        *first = *last = (size_t)target;
+    }
+    return DB_OK;
+}
+
+/* FETCH ... FROM cursor: the query that reads rows first to last of the
+ * cursor's table, bound when it is executed. */
+static db_status_t prepare_fetch(db_t *db, db_stmt_t *scratch, db_stmt_t **out)
+{
+    db_cursor_t *c;
+    char *sql, *at;
+    size_t i, size;
+    db_status_t status;
+    c = find_cursor(db, scratch->cursor_name, NULL);
+    if (!c) return db_fail(db, DB_NOT_FOUND, 0, "unknown cursor");
+    if (!c->open) return db_fail(db, DB_STATE, 0, "cursor is not open");
+    if (!c->scroll && scratch->fetch_kind != FETCH_NEXT && scratch->fetch_kind != FETCH_FORWARD)
+        return db_fail(db, DB_STATE, 0, "cursor is not scrollable: declare it SCROLL");
+    size = 160 + 2 * strlen(c->table);
+    for (i = 0; i < c->width; i++) size += 2 * strlen(c->columns[i]) + 40;
+    sql = (char *)db_alloc(db, size);
+    if (!sql) return db_alloc_error(db);
+    at = sql;
+    strcpy(at, "SELECT ");
+    at += strlen(at);
+    for (i = 0; i < c->width; i++) {
+        char number[40];
+        sprintf(number, "%s\"%lu\" AS ", i ? ", " : "", (unsigned long)(i + 1));
+        strcpy(at, number);
+        at = quoted(at + strlen(at), c->columns[i]);
+    }
+    strcpy(at, " FROM ");
+    at = quoted(at + strlen(at), c->table);
+    strcpy(at, scratch->fetch_kind == FETCH_BACKWARD ?
+           " WHERE ROW_ID() BETWEEN ? AND ? ORDER BY ROW_ID() DESC" :
+           " WHERE ROW_ID() BETWEEN ? AND ? ORDER BY ROW_ID()");
+    status = db_prepare(db, sql, out);
+    db_free(db, sql);
+    if (status != DB_OK) return status;
+    (*out)->cursor_name = db_arena_copy(*out, c->name, strlen(c->name));
+    (*out)->fetch_kind = scratch->fetch_kind;
+    (*out)->fetch_count = scratch->fetch_count;
+    (*out)->cursor_fetch = 1;
+    if (!(*out)->cursor_name) { db_finalize(*out); *out = NULL; return db_alloc_error(db); }
+    return DB_OK;
+}
+
+static db_status_t bind_hidden(db_stmt_t *stmt, size_t index, long value)
+{
+    db_value_t v;
+    db_status_t status;
+    int fetch;
+    size_t current;
+    v = db_row_id_value((unsigned long)value);
+    fetch = stmt->cursor_fetch;
+    current = stmt->current_of;
+    stmt->cursor_fetch = 0;
+    stmt->current_of = 0;
+    status = bind_value(stmt, index, &v);
+    stmt->cursor_fetch = fetch;
+    stmt->current_of = current;
+    return status;
+}
+
+/* Before a FETCH runs, the rows it reads; before a statement WHERE CURRENT
+ * OF a cursor runs, the base row's ROW_ID. */
+static db_status_t bind_cursor(db_stmt_t *stmt)
+{
+    db_t *db;
+    db_cursor_t *c;
+    db_table_t **found;
+    const db_value_t *row;
+    const char *key;
+    size_t first, last;
+    db_status_t status;
+    db = stmt->db;
+    c = find_cursor(db, stmt->cursor_name, NULL);
+    if (!c) return db_fail(db, DB_NOT_FOUND, 0, "unknown cursor");
+    if (!c->open) return db_fail(db, DB_STATE, 0, "cursor is not open");
+    if (stmt->cursor_fetch) {
+        status = fetch_range(db, c, stmt->fetch_kind, stmt->fetch_count, &first, &last);
+        if (status != DB_OK) return status;
+        if (stmt->fetch_kind == FETCH_BACKWARD) { size_t t; t = first; first = last; last = t; }
+        status = bind_hidden(stmt, 1, first ? (long)first : 1);
+        if (status == DB_OK) status = bind_hidden(stmt, 2, first ? (long)last : 0);
+        return status;
+    }
+    if (stmt->current_of != ds_vec_size(&stmt->parameters))
+        return db_fail(db, DB_SYNTAX, 0, "parameters cannot follow WHERE CURRENT OF");
+    if (!c->updatable) return db_fail(db, DB_STATE, 0, "cursor is not updatable");
+    if (!stmt->table_name || strcmp(stmt->table_name, c->base))
+        return db_fail(db, DB_STATE, 0, "the cursor does not read that table");
+    if (c->position < 1 || c->position > c->count) return db_fail(db, DB_STATE, 0, "cursor is not on a row");
+    key = c->table;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+    if (!found || c->position > ds_vec_size(&(*found)->rows)) return db_fail(db, DB_STATE, 0, "cursor is not open");
+    row = db_slot(*found, c->position - 1)->row;
+    if (!row || row[0].type == DB_NULL) return db_fail(db, DB_STATE, 0, "the cursor's row is gone");
+    {
+        db_value_t id;
+        size_t current;
+        id = row[0];
+        current = stmt->current_of;
+        stmt->current_of = 0;
+        status = bind_value(stmt, current, &id);
+        stmt->current_of = current;
+    }
+    return status;
+}
+
+/* DECLARE, OPEN, CLOSE and MOVE. */
+db_status_t db_cursor_statement(db_stmt_t *stmt)
+{
+    db_t *db;
+    db_cursor_t *c;
+    db_stmt_t *query;
+    char *sql, *at, *rewritten;
+    size_t i, width, length, place;
+    db_status_t status;
+    db = stmt->db;
+    for (i = 0; i < ds_vec_size(&db->cursors); i++) drop_stale(db, *(db_cursor_t **)ds_vec_at(&db->cursors, i));
+    if (stmt->kind == ST_CLOSE_CURSOR && !stmt->cursor_name) {
+        for (i = 0; i < ds_vec_size(&db->cursors); i++) {
+            c = *(db_cursor_t **)ds_vec_at(&db->cursors, i);
+            if (c->open) { c->open = 0; c->stale = 1; drop_stale(db, c); }
+        }
+        return DB_OK;
+    }
+    c = find_cursor(db, stmt->cursor_name, &place);
+    if (stmt->kind == ST_DECLARE_CURSOR) {
+        if (c) return db_fail(db, DB_CONSTRAINT, 0, "duplicate cursor name");
+        status = db_prepare(db, stmt->cursor_query, &query);
+        if (status != DB_OK) return status;
+        width = db_column_count(query);
+        if (!width) { db_finalize(query); return db_fail(db, DB_TYPE, 0, "a cursor needs a query"); }
+        c = (db_cursor_t *)db_calloc(db, 1, sizeof(*c));
+        if (!c) { db_finalize(query); return db_alloc_error(db); }
+        c->columns = (char **)db_calloc(db, width, sizeof(char *));
+        c->name = db_copy(db, stmt->cursor_name, strlen(stmt->cursor_name));
+        c->query = db_copy(db, stmt->cursor_query, strlen(stmt->cursor_query));
+        length = strlen(stmt->cursor_name);
+        c->table = (char *)db_alloc(db, length + 16);
+        if (c->table) { strcpy(c->table, "dsadb cursor "); strcat(c->table, stmt->cursor_name); }
+        status = c->columns && c->name && c->query && c->table ? DB_OK : db_alloc_error(db);
+        for (i = 0; status == DB_OK && i < width; i++) {
+            c->columns[i] = db_copy(db, db_column_name(query, i), strlen(db_column_name(query, i)));
+            if (!c->columns[i]) status = db_alloc_error(db);
+            else c->width++;
+        }
+        db_finalize(query);
+        c->scroll = (stmt->cursor_flags & 1) != 0;
+        c->hold = (stmt->cursor_flags & 2) != 0;
+        c->for_update = (stmt->cursor_flags & 4) != 0;
+        if (status == DB_OK && ds_vec_push(&db->cursors, &c) != DS_OK) status = db_alloc_error(db);
+        if (status != DB_OK) free_cursor(db, c);
+        return status;
+    }
+    if (!c) return db_fail(db, DB_NOT_FOUND, 0, "unknown cursor");
+    if (stmt->kind == ST_CLOSE_CURSOR) {
+        if (!c->open) return db_fail(db, DB_STATE, 0, "cursor is not open");
+        c->open = 0;
+        c->stale = 1;
+        if (db->transaction) {
+            /* Dropped now, inside the transaction, so ROLLBACK keeps nothing. */
+            char drop[160];
+            c->stale = 0;
+            if (strlen(c->table) > 120) return DB_OK;
+            strcpy(drop, "DROP TABLE IF EXISTS ");
+            quoted(drop + strlen(drop), c->table);
+            return run_sql(db, drop);
+        }
+        drop_stale(db, c);
+        return DB_OK;
+    }
+    if (stmt->kind == ST_MOVE_CURSOR) {
+        size_t first, last;
+        if (!c->open) return db_fail(db, DB_STATE, 0, "cursor is not open");
+        status = fetch_range(db, c, stmt->fetch_kind, stmt->fetch_count, &first, &last);
+        stmt->changes = first ? (first > last ? first - last : last - first) + 1 : 0;
+        return status;
+    }
+    /* OPEN: the query into the cursor's table, with the base ROW_ID first
+     * when the query reads one table and keeps its rows. */
+    if (c->open) return db_fail(db, DB_STATE, 0, "cursor is already open");
+    length = strlen(c->query) + strlen(c->table) * 2 + c->width * 16 + 200;
+    sql = (char *)db_alloc(db, length);
+    rewritten = (char *)db_alloc(db, strlen(c->query) + 40);
+    if (!sql || !rewritten) { db_free(db, sql); db_free(db, rewritten); return db_alloc_error(db); }
+    db_free(db, c->base);
+    c->base = NULL;
+    c->updatable = 0;
+    {
+        /* SELECT [ALL] list ... becomes SELECT ROW_ID(), list ... */
+        const char *q;
+        q = c->query;
+        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+        if (!prefix_differs(q, "select", 6) && (q[6] == ' ' || q[6] == '\t' || q[6] == '\n')) {
+            const char *rest;
+            rest = q + 6;
+            while (*rest == ' ' || *rest == '\t' || *rest == '\n' || *rest == '\r') rest++;
+            if (prefix_differs(rest, "distinct", 8)) {
+                strcpy(rewritten, "SELECT ROW_ID(), ");
+                if (!prefix_differs(rest, "all", 3) && (rest[3] == ' ' || rest[3] == '\n')) rest += 3;
+                strcat(rewritten, rest);
+                status = db_prepare(db, rewritten, &query);
+                if (status == DB_OK) {
+                    if (query->table && !query->table->view_text && db_column_count(query) == c->width + 1 &&
+                        ds_vec_size(&query->joins) == 0) {
+                        c->base = db_copy(db, query->table->name, strlen(query->table->name));
+                        c->updatable = c->base != NULL;
+                    }
+                    db_finalize(query);
+                }
+                db_clear_error(db);
+            }
+        }
+    }
+    if (c->for_update && !c->updatable) {
+        db_free(db, sql);
+        db_free(db, rewritten);
+        return db_fail(db, DB_STATE, 0, "a FOR UPDATE cursor needs a query of one table's rows");
+    }
+    /* A table left by a cursor closed at COMMIT or ROLLBACK goes first. */
+    strcpy(sql, "DROP TABLE IF EXISTS ");
+    quoted(sql + strlen(sql), c->table);
+    status = run_sql(db, sql);
+    if (status != DB_OK) { db_free(db, sql); db_free(db, rewritten); return status; }
+    at = sql;
+    strcpy(at, "CREATE LOCAL TEMPORARY TABLE ");
+    at = quoted(at + strlen(at), c->table);
+    strcpy(at, " (");
+    at += 2;
+    for (i = 0; i < c->width + (size_t)c->updatable; i++) {
+        char number[32];
+        sprintf(number, "%s\"%lu\"", i ? ", " : "", (unsigned long)(i + 1 - (size_t)c->updatable));
+        strcpy(at, number);
+        at += strlen(at);
+    }
+    strcpy(at, ") ON COMMIT PRESERVE ROWS AS ");
+    strcat(at, c->updatable ? rewritten : c->query);
+    strcat(at, " WITH DATA");
+    db_free(db, rewritten);
+    status = run_sql(db, sql);
+    db_free(db, sql);
+    if (status != DB_OK) return status;
+    {
+        db_table_t **found;
+        const char *key;
+        key = c->table;
+        found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+        c->count = found ? ds_vec_size(&(*found)->rows) - (*found)->holes : 0;
+    }
+    c->open = 1;
+    c->stale = 0;
+    c->position = 0;
+    (void)place;
+    return DB_OK;
+}
+
 static db_prepared_t *find_prepared(db_t *db, const char *name, size_t *at)
 {
     db_prepared_t *entry;
@@ -367,11 +772,19 @@ static db_status_t prepare_dynamic(db_t *db, const char *sql, size_t size, db_st
     int kind;
     db_status_t status;
     *handled = 0;
-    /* Only a statement starting with EXECUTE (after spaces and comments). */
+    /* Only a statement starting with EXECUTE or FETCH (after spaces and comments). */
     for (i = 0; i < size && (sql[i] == ' ' || sql[i] == '\t' || sql[i] == '\n' || sql[i] == '\r'); i++) {}
-    if (i < size && sql[i] != 'e' && sql[i] != 'E' && sql[i] != '-' && sql[i] != '/') return DB_OK;
+    if (i < size && sql[i] != 'e' && sql[i] != 'E' && sql[i] != 'f' && sql[i] != 'F' && sql[i] != '-' &&
+        sql[i] != '/') return DB_OK;
     status = db_statement_new(db, &scratch);
     if (status != DB_OK) { *handled = 1; return status; }
+    kind = db_parse_fetch(scratch, sql, size);
+    if (kind) {
+        *handled = 1;
+        status = kind < 0 ? db->error.code : prepare_fetch(db, scratch, out);
+        db_finalize(scratch);
+        return status;
+    }
     kind = db_parse_execute(scratch, sql, size, &name, &text, &begin, &end);
     if (!kind) { db_finalize(scratch); return DB_OK; }
     *handled = 1;
@@ -451,7 +864,8 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     defining = db->defining;
     status = db_parse(stmt, sql, size);
     if (status == DB_OK && db->read_store && (stmt->kind != ST_SELECT || stmt->has_delta) &&
-        stmt->kind != ST_PREPARE && stmt->kind != ST_DEALLOCATE && stmt->kind != ST_SET_ZONE)
+        stmt->kind != ST_PREPARE && stmt->kind != ST_DEALLOCATE && stmt->kind != ST_SET_ZONE &&
+        stmt->kind != ST_DECLARE_CURSOR && stmt->kind != ST_CLOSE_CURSOR && stmt->kind != ST_MOVE_CURSOR)
         status = db_fail(db, DB_STATE, 0, "paged database is read-only");
     if (status == DB_OK) status = db_compile(stmt);
     db->defining = defining;
@@ -489,8 +903,9 @@ size_t db_parameter_count(const db_stmt_t *stmt)
 {
     const db_derived_t *d;
     size_t count;
-    if (!stmt || stmt->dynamic_bound) return 0;
+    if (!stmt || stmt->dynamic_bound || stmt->cursor_fetch) return 0;
     count = ds_vec_size(&stmt->parameters) + db_parameter_count(stmt->insert_source);
+    if (stmt->current_of) count--;
     for (d = stmt->sources; d; d = d->next) count += d->parameters;
     return count;
 }
@@ -519,7 +934,8 @@ static db_status_t bind_value(db_stmt_t *stmt, size_t index, const db_value_t *v
     db_derived_t *d;
     if (stmt == NULL) return DB_ERROR;
     db_clear_error(stmt->db);
-    if (stmt->dynamic_bound) return db_fail(stmt->db, DB_RANGE, 0, "parameter index out of range");
+    if (stmt->dynamic_bound || stmt->cursor_fetch || (stmt->current_of && index >= stmt->current_of))
+        return db_fail(stmt->db, DB_RANGE, 0, "parameter index out of range");
     if (stmt->state == ST_RUNNING) return db_fail(stmt->db, DB_BUSY, 0, "reset the cursor before binding");
     if (stmt->insert_source) {
         size_t source_count;
@@ -4663,11 +5079,30 @@ static db_status_t execute_profiled(db_stmt_t *stmt);
 db_status_t db_execute(db_stmt_t *stmt)
 {
     db_status_t status;
+    db_cursor_t *moved;
+    size_t position;
     if (!stmt) return execute_statement(stmt);
+    moved = NULL;
+    position = 0;
+    if (stmt->cursor_fetch || stmt->current_of) {
+        db_clear_error(stmt->db);
+        if (stmt->state == ST_RUNNING) db_reset(stmt);
+        if (stmt->cursor_fetch) {
+            /* A FETCH that does not run (prepared again, say) does not move. */
+            moved = find_cursor(stmt->db, stmt->cursor_name, NULL);
+            if (moved) position = moved->position;
+        }
+        status = bind_cursor(stmt);
+        if (status != DB_OK) {
+            if (moved) moved->position = position;
+            return status;
+        }
+    }
     if (!stmt->db->transaction && !stmt->db->execute_depth) stmt->db->version_time_set = 0;
     stmt->db->execute_depth++;
     status = execute_profiled(stmt);
     stmt->db->execute_depth--;
+    if (status != DB_OK && moved) moved->position = position;
     return status;
 }
 

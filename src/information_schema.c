@@ -498,8 +498,10 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
     v[1] = text_value("public");
     while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
         table = *(db_table_t **)entry;
-        /* A system-versioned table's history belongs to the table. */
+        /* A system-versioned table's history belongs to the table, and an
+         * open cursor's rows to the cursor. */
         if (db_history_name(table->name)) continue;
+        if (table->temporary && !strncmp(table->name, "dsadb cursor ", 13)) continue;
         v[2] = text_value(table->name);
         if (db_is_function(table)) {
             if (view->info != INFO_ROUTINES && view->info != INFO_PARAMETERS) continue;

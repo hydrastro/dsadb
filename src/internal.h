@@ -862,8 +862,22 @@ typedef enum db_kind {
     ST_ADD_COLUMN, ST_DROP_COLUMN, ST_ALTER_COLUMN, ST_MERGE, ST_ALTER_SEQUENCE, ST_ADD_CONSTRAINT,
     ST_DROP_CONSTRAINT, ST_CREATE_INDEX, ST_DROP_INDEX, ST_BEGIN, ST_COMMIT, ST_ROLLBACK,
     ST_SAVEPOINT, ST_ROLLBACK_TO, ST_RELEASE, ST_CHECKPOINT, ST_VACUUM, ST_SET_TRANSACTION,
-    ST_SET_CONSTRAINTS, ST_PREPARE, ST_DEALLOCATE, ST_SET_ZONE
+    ST_SET_CONSTRAINTS, ST_PREPARE, ST_DEALLOCATE, ST_SET_ZONE, ST_DECLARE_CURSOR, ST_OPEN_CURSOR,
+    ST_CLOSE_CURSOR, ST_MOVE_CURSOR
 } db_kind_t;
+
+/* A cursor (14.1-14.5): DECLARE names a query; OPEN runs it into a hidden
+ * local temporary table whose ROW_IDs are the row positions, with the
+ * base table's ROW_ID first when the query is updatable; FETCH reads
+ * from it; WHERE CURRENT OF changes the base row under the cursor. */
+typedef struct db_cursor {
+    char *name, *query, *table, *base;
+    char **columns;                /* Output names, in order. */
+    size_t width, count, position; /* Position 0 is before the first row, count + 1 after the last. */
+    int scroll, hold, for_update, open, updatable, stale;
+} db_cursor_t;
+enum { FETCH_NEXT, FETCH_PRIOR, FETCH_FIRST, FETCH_LAST, FETCH_ABSOLUTE, FETCH_RELATIVE,
+       FETCH_FORWARD, FETCH_BACKWARD };
 
 /* PREPARE name FROM 'text' (20.6): the connection's statement names and
  * their SQL. db->prepared_serial changes with every PREPARE and
@@ -960,6 +974,7 @@ struct db {
     ds_vec_t prepared;              /* db_prepared_t: PREPARE's statement names. */
     unsigned long prepared_serial;
     int dynamic_depth;              /* EXECUTE preparing the statement it names. */
+    ds_vec_t cursors;               /* db_cursor_t *: DECLARE CURSOR. */
     int has_assertions;             /* An assertion may exist. */
     int trigger_depth;              /* Statements executing within triggers. */
     int execute_depth;              /* db_execute calls in progress. */
@@ -1242,6 +1257,13 @@ struct db_stmt {
     const char *dynamic_name;      /* EXECUTE name: prepared at prepared_serial dynamic_serial. */
     unsigned long dynamic_serial;
     int dynamic_bound;             /* EXECUTE ... USING bound every parameter: none left. */
+    char *cursor_name;             /* Cursor statements, FETCH, and WHERE CURRENT OF. */
+    char *cursor_query;
+    int cursor_flags;              /* DECLARE: 1 SCROLL, 2 WITH HOLD, 4 FOR UPDATE. */
+    int fetch_kind;                /* FETCH and MOVE: FETCH_NEXT ... */
+    long fetch_count;              /* ABSOLUTE, RELATIVE, FORWARD and BACKWARD count; -1 ALL. */
+    int cursor_fetch;              /* A FETCH: its two hidden parameters bound per execution. */
+    size_t current_of;             /* WHERE CURRENT OF: the hidden parameter's number, or 0. */
     int constraints_deferred;      /* SET CONSTRAINTS ... DEFERRED; names in check_defs[].name */
     db_index_t *index_probe;       /* WHERE equalities cover this index's columns, */
     db_unique_t *unique_probe;     /* or this UNIQUE map's. */
@@ -1485,6 +1507,10 @@ db_status_t db_convert_allowed(db_stmt_t *scratch, int from, const db_column_t *
 db_status_t db_codec_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 int db_parse_execute(db_stmt_t *scratch, const char *sql, size_t size, char **name, char **text,
                      size_t *begin, size_t *end);
+int db_parse_fetch(db_stmt_t *scratch, const char *sql, size_t size);
+db_status_t db_cursor_statement(db_stmt_t *stmt);
+void db_close_cursors(db_t *db, int commit);
+void db_destroy_cursors(db_t *db);
 db_status_t db_prepared_statement(db_stmt_t *stmt);
 db_status_t db_return_row(db_stmt_t *s, const db_value_t *row);
 void db_clear_returned(db_stmt_t *s);
