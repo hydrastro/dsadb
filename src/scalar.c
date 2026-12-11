@@ -125,6 +125,12 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = DB_BOOLEAN;
         if (d->kind == SOURCE_EXISTS || d->kind == SOURCE_UNIQUE) return DB_OK;
         type = ((db_column_t *)ds_vec_at(&d->table->columns, d->field))->type;
+        if (d->kind == SOURCE_ARRAY || d->kind == SOURCE_MULTISET) {
+            if (db_is_collection(type))
+                return db_fail(s->db, DB_TYPE, ins->offset, "a collection's elements cannot be collections");
+            *out = (d->kind == SOURCE_ARRAY ? DB_ARRAY : DB_MULTISET) + (type == DB_UNKNOWN ? DB_NULL : type);
+            return DB_OK;
+        }
         if (d->kind == SOURCE_SCALAR && !d->row_width) *out = type;
         else if (d->row_width) {
             for (i = 0; i < d->row_width; i++) {
@@ -319,6 +325,14 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = DB_INTEGER;
         return DB_OK;
     }
+    if (op >= OP_ARRAY && op <= OP_ARRAY_ASSIGN) return db_collection_type(s, ins, args, out);
+    if (op == OP_PIPE && (db_is_collection((int)args[0].u.basic.integer) ||
+                          db_is_collection((int)args[1].u.basic.integer))) {
+        /* Array concatenation (6.37). */
+        if (!db_collection_concat_type((int)args[0].u.basic.integer, (int)args[1].u.basic.integer, out))
+            return db_fail(s->db, DB_TYPE, ins->offset, "|| concatenates two arrays of one element type");
+        return DB_OK;
+    }
     if (op == OP_PIPE || op == OP_CONCAT || op == OP_OVERLAY || op == OP_HEX) {
         /* Binary strings concatenate, overlay and print as hex (6.31). */
         int binary;
@@ -346,8 +360,18 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         return DB_OK;
     }
     if (op == OP_CAST || op == OP_TRY_CAST) {
-        if (ins->value.type == DB_TEXT) { *out = DB_TEXT; return DB_OK; }
         actual = (int)args[0].u.basic.integer;
+        if (db_is_collection(ins->value.type) || db_is_collection(actual)) {
+            /* A collection casts to a collection of its kind, element by
+             * element (6.13). */
+            if (actual != DB_NULL && actual != DB_UNKNOWN &&
+                (!db_is_collection(ins->value.type) || !db_is_collection(actual) ||
+                 db_is_array(actual) != db_is_array(ins->value.type)))
+                goto mismatch;
+            *out = ins->value.type;
+            return DB_OK;
+        }
+        if (ins->value.type == DB_TEXT) { *out = DB_TEXT; return DB_OK; }
         if (ins->value.type == DB_BINARY || actual == DB_BINARY) {
             /* Binary strings cast to binary strings and, as UTF-8, to and from text. */
             if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_TEXT && actual != DB_BINARY)
@@ -827,6 +851,20 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     db = stmt->db;
     op = ins->op;
     db_value_clear(out);
+    if (op >= OP_ARRAY && op <= OP_ARRAY_ASSIGN) return db_collection_function(stmt, ins, args, out);
+    if (op == OP_PIPE && (db_is_collection(args[0].type) || db_is_collection(args[1].type) ||
+                          db_is_collection(ins->result_type)))
+        return db_collection_concat(stmt, ins, args, out);
+    if ((op == OP_CAST || op == OP_TRY_CAST) && db_is_collection(ins->value.type)) {
+        db_status_t status;
+        status = db_collection_cast(stmt, ins, args, out);
+        if (status != DB_OK && op == OP_TRY_CAST && status != DB_NOMEM) {
+            db_clear_error(db);
+            db_value_clear(out);
+            return DB_OK;
+        }
+        return status;
+    }
     if (op == OP_SUBQUERY) return db_subquery(stmt, ins->value.u.query, args, ins->offset, out);
     if (op == OP_OVERLAPS) return overlaps(db, ins, args, out);
     if (op == OP_PERIOD_PREDICATE) return period_predicate(db, ins, args, out);
@@ -867,10 +905,13 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     if (op==OP_TYPEOF) {
         static const char *const names[]={"null","integer","boolean","text","bigint","decimal","date","time",
                                           "timestamp","double","interval year to month","interval day to second",
-                                          "binary"};
+                                          "binary","time with time zone","timestamp with time zone"};
+        const char *name;
+        name = (size_t)args->type < sizeof(names) / sizeof(names[0]) ? names[args->type] :
+               db_is_array(args->type) ? "array" : db_is_multiset(args->type) ? "multiset" : "unknown";
         out->type=DB_TEXT;
-        out->u.basic.text.data=names[args->type];
-        out->u.basic.text.size=strlen(names[args->type]);
+        out->u.basic.text.data=name;
+        out->u.basic.text.size=strlen(name);
         return DB_OK;
     }
     if (op >= OP_CONCAT && op <= OP_OVERLAY) return db_string_function(stmt,ins,args,out);

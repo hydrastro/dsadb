@@ -130,7 +130,8 @@ static db_status_t read_row(db_stmt_t *s, FILE *f, db_value_t *row, db_text_bloc
             type = DB_TEXT;
             row[i].u.basic.integer = 1;
         }
-        if ((type < DB_NULL || type > DB_LAST_TYPE) && type != DB_PAIR) return io_error(s);
+        if ((type < DB_NULL || type > DB_LAST_TYPE) && type != DB_PAIR && !db_is_collection(type))
+            return io_error(s);
         row[i].type = (db_type_t)type;
         if (db_is_string(type)) {
             if (fread(&n, sizeof(n), 1, f) != 1 || n > DB_NONE - sizeof(*block))

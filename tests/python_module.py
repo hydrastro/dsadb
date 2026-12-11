@@ -69,9 +69,11 @@ def types(dsadb):
         raise AssertionError("object bound")
     except TypeError:
         pass
+    # A list binds as an array, a Counter as a multiset; a dict does not bind.
+    assert db.execute("SELECT ?", ([1],)) == [([1],)]
     try:
-        db.execute("SELECT ?", ([1],))
-        raise AssertionError("list bound")
+        db.execute("SELECT ?", ({1: 2},))
+        raise AssertionError("dict bound")
     except TypeError:
         pass
     raises(dsadb, -6, db.execute, "SELECT ?", (float("nan"),))

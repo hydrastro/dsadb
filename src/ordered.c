@@ -79,7 +79,9 @@ db_status_t db_ordered_inputs(db_stmt_t *s, db_aggregate_t *agg, const db_value_
     return o->extra ? db_eval(s, o->extra, row, &cells[o->count]) : DB_OK;
 }
 
-/* NULL values do not contribute to any ordered aggregate. */
+/* NULL values do not contribute to an ordered aggregate, but for the
+ * rows of ARRAY_AGG (10.9), which become NULL elements: its extra input,
+ * the constant 1, marks a row that FILTER kept. */
 db_status_t db_ordered_add(db_stmt_t *s, db_aggregate_t *agg, const db_value_t *value,
                            const db_value_t *inputs)
 {
@@ -87,7 +89,7 @@ db_status_t db_ordered_add(db_stmt_t *s, db_aggregate_t *agg, const db_value_t *
     db_ordered_run_t *run;
     db_status_t status;
     o = agg->ordered;
-    if (value->type == DB_NULL) return DB_OK;
+    if (value->type == DB_NULL && (agg->kind != AGG_ARRAY_AGG || inputs[o->count].type == DB_NULL)) return DB_OK;
     if (!o->run) {
         status = open_run(s, o);
         if (status != DB_OK) return status;
@@ -181,6 +183,45 @@ static db_status_t finish_listagg(db_stmt_t *s, db_ordered_t *o, db_value_t *out
     out->u.basic.text.data = b.data;
     out->u.basic.text.size = b.size;
     return DB_OK;
+}
+
+/* ARRAY_AGG and COLLECT: the values in order; FUSION: all their elements;
+ * INTERSECTION: the elements every multiset has, as often as each has them. */
+static db_status_t finish_collection(db_stmt_t *s, db_aggregate_t *agg, db_value_t *out)
+{
+    db_ordered_t *o;
+    db_collector_t c;
+    db_value_t common, next;
+    const db_value_t *row;
+    db_status_t status;
+    int type, first;
+    o = agg->ordered;
+    memset(&c, 0, sizeof(c));
+    db_value_clear(&common);
+    first = 1;
+    db_aggregate_type(s->db, agg->kind, agg->argument->type, 0, &type);
+    while ((status = db_sort_next_record(&o->run->sort, &row)) == DB_ROW) {
+        const db_value_t *value;
+        value = &row[o->count + 1];
+        if (agg->kind == AGG_INTERSECTION) {
+            if (first) status = db_collection_intersect(s->db, type, value, value, &common);
+            else {
+                status = db_collection_intersect(s->db, type, &common, value, &next);
+                db_value_release(s->db, &common);
+                common = next;
+            }
+            first = 0;
+        } else if (agg->kind == AGG_FUSION) status = db_collector_add_all(s, &c, value);
+        else status = db_collector_add(s, &c, db_element_type(type), value);
+        if (status != DB_OK) break;
+    }
+    if (status != DB_DONE) {
+        db_free(s->db, c.data);
+        db_value_release(s->db, &common);
+        return status;
+    }
+    if (agg->kind == AGG_INTERSECTION) { *out = common; return DB_OK; }
+    return db_collector_finish(s->db, &c, type, out);
 }
 
 /* The fraction is a direct argument: the same for every row of a group. */
@@ -401,6 +442,7 @@ static db_status_t finish_one(db_stmt_t *s, db_aggregate_t *agg, db_value_t *out
     if (status == DB_OK) status = db_sort_finish(&run->sort);
     if (status == DB_OK) {
         if (agg->kind == AGG_LISTAGG) status = finish_listagg(s, o, out);
+        else if (agg->kind >= AGG_ARRAY_AGG && agg->kind <= AGG_INTERSECTION) status = finish_collection(s, agg, out);
         else if (agg->kind == AGG_MODE) status = finish_mode(s, o, out);
         else if (DB_HYPOTHETICAL(agg->kind)) status = finish_hypothetical(s, agg, out);
         else status = finish_percentile(s, agg, out);

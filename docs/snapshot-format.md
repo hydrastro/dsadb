@@ -192,6 +192,25 @@ INITIALLY DEFERRED`, then ` CHECK (`, the condition and a closing
 parenthesis. Its one column, `holds`, is BOOLEAN. Readers reject other
 forms; readers before 0.77.0 load it as a view that fails when used.
 
+### Arrays and multisets (0.96.0)
+
+Column type 64 + t is an array of type t and 96 + t a multiset of type t.
+The element type's parameters (length, precision and scale, fractional
+precision, interval qualifier) follow as they would for a column of type
+t, then a u32 maximum cardinality (0 for none, at most 1,048,576), then
+the domain, if any. A present cell is a u32 byte length and the value's
+encoding: a little-endian u32 element count, then for each element a tag
+byte (0 NULL, 1 a value, 2 a fixed-length CHARACTER value) and the value:
+8 little-endian bytes for INTEGER and BOOLEAN; a sign byte, a scale byte
+and 19 base-100 digit pairs for BIGINT, DECIMAL and intervals; 8 IEEE
+bytes for DOUBLE PRECISION, with negative zero written as zero; u32 day,
+second and microsecond words for datetimes, then the zone displacement
+plus 32,768 as a u16 for zoned ones; a u32 length and the bytes for
+character and binary strings. A multiset's elements are in ascending
+order, NULLs first. Readers check that the encoding decodes to exactly its
+length with valid elements. ADD COLUMN and SET DATA TYPE records (tags 9
+and 11) use the same column layout. Older readers reject the type codes.
+
 ### Domains (0.75.0)
 
 A column of a domain sets bit 7 (value 128) of its type byte. After the

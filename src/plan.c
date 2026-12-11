@@ -73,6 +73,8 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
                 found = 1;
                 expr->index = start + i;
                 expr->value.type = column->type;
+                /* ARRAY_MAX_CARDINALITY reads the declared maximum. */
+                if (db_is_collection(column->type)) expr->value.u.cast.cardinality = column->cardinality;
             }
         }
         if (source == ds_vec_size(&s->joins)) break;
@@ -543,6 +545,14 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
             status = emit(s, program, arg, depth + 1, allow_aggregates);
             if (status != DB_OK) return status;
             if (expr->op == OP_EXTENDED_CASE && arg == expr->left) s->case_operand = ds_vec_size(&program->code) - 1;
+        }
+        if (expr->op == OP_MAX_CARDINALITY || expr->op == OP_ARRAY_ASSIGN) {
+            /* A column's declared maximum (S403), which also bounds the
+             * positions SET a[i] may assign; an array value's is the
+             * implementation's. */
+            expr->value.u.basic.integer = expr->left && expr->left->op == OP_COLUMN &&
+                                          db_is_collection(expr->left->value.type) ?
+                                          expr->left->value.u.cast.cardinality : 0;
         }
         s->case_operand = outer_case;
         if (expr->right) {
@@ -1573,6 +1583,54 @@ static db_status_t plan_equality(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
 
 /* Each outer reference of a LATERAL query reads the joined prefix: the
  * left input and earlier joins, never this join or later ones. */
+/* The current type of the input row's slot-th column. */
+int db_slot_type(db_stmt_t *s, size_t slot)
+{
+    db_join_t *join;
+    size_t i;
+    if (s->table && slot < s->left_width && slot < ds_vec_size(&s->table->columns))
+        return (int)((db_column_t *)ds_vec_at(&s->table->columns, slot))->type;
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        join = (db_join_t *)ds_vec_at(&s->joins, i);
+        if (join->table && slot >= join->start && slot < join->start + join->width &&
+            slot - join->start < ds_vec_size(&join->table->columns))
+            return (int)((db_column_t *)ds_vec_at(&join->table->columns, slot - join->start))->type;
+    }
+    return DB_UNKNOWN;
+}
+
+/* A derived table that is not LATERAL may still read enclosing queries
+ * (7.6): its names skip this query's FROM clause and become outer
+ * references, to the queries around it. (A function's parameters reach it
+ * so too: the body itself has no FROM clause.) */
+static db_status_t bind_enclosing(db_stmt_t *s, db_expr_t *ref)
+{
+    if (ref->op != OP_COLUMN) return DB_OK;
+    if (!s->correlated_scope) return db_fail(s->db, DB_NOT_FOUND, ref->offset, "unknown column");
+    return outer_reference(s, ref);
+}
+
+/* The first FROM item's references to enclosing queries. */
+static db_status_t bind_left_refs(db_stmt_t *s)
+{
+    db_value_t types[DB_MAX_COLUMNS];
+    db_expr_t *ref;
+    size_t k, n;
+    db_status_t status;
+    n = s->left_derived->correlated;
+    s->left_programs = (db_program_t **)db_arena_alloc(s, (n ? n : 1) * sizeof(*s->left_programs));
+    if (!s->left_programs) return db_alloc_error(s->db);
+    for (k = 0, ref = s->left_refs; ref && k < n; ref = ref->next, k++) {
+        status = bind_enclosing(s, ref);
+        if (status == DB_OK) status = program_new(s, ref, &s->left_programs[k], 0, 0);
+        if (status != DB_OK) return status;
+        db_value_clear(&types[k]);
+        types[k].u.basic.integer = s->left_programs[k]->type;
+    }
+    db_correlate_types(s->left_derived, types);
+    return DB_OK;
+}
+
 static db_status_t bind_lateral(db_stmt_t *s, db_join_t *join)
 {
     db_value_t types[DB_MAX_COLUMNS];
@@ -1584,7 +1642,8 @@ static db_status_t bind_lateral(db_stmt_t *s, db_join_t *join)
     join->lateral = (db_program_t **)db_arena_alloc(s, (n ? n : 1) * sizeof(*join->lateral));
     if (!join->lateral) return db_alloc_error(s->db);
     for (k = 0, ref = join->lateral_refs; ref && k < n; ref = ref->next, k++) {
-        status = program_new(s, ref, &join->lateral[k], 0, 0);
+        status = join->enclosing ? bind_enclosing(s, ref) : DB_OK;
+        if (status == DB_OK) status = program_new(s, ref, &join->lateral[k], 0, 0);
         if (status != DB_OK) return status;
         for (i = 0; i < ds_vec_size(&join->lateral[k]->code); i++) {
             ins = (db_instruction_t *)ds_vec_at(&join->lateral[k]->code, i);
@@ -3311,7 +3370,8 @@ db_status_t db_compile(db_stmt_t *s)
     }
     s->stack = (db_value_t *)db_calloc(s->db, s->nodes + 1, sizeof(db_value_t));
     if (!s->stack) return db_alloc_error(s->db);
-    status = bind_joins(s);
+    status = s->left_refs ? bind_left_refs(s) : DB_OK;
+    if (status == DB_OK) status = bind_joins(s);
     if (status != DB_OK) return status;
     if (s->series) {
         for (i=0;i<3 && s->series->arg[i];i++) {

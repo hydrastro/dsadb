@@ -674,7 +674,8 @@ static unsigned long tuple_hash(const void *key, void *user)
     width = *(const size_t *)user;
     hash = 0;
     for (i = 0; i < width; i++) {
-        if (db_is_string(cells[i].type))
+        if (db_is_collection(cells[i].type)) value = db_collection_hash(&cells[i]);
+        else if (db_is_string(cells[i].type))
             value = ds_hash_fnv1a32(cells[i].u.basic.text.data, db_text_key_size(&cells[i]));
         else if (db_is_temporal(cells[i].type)) {
             const db_temporal_t *t;
@@ -770,16 +771,19 @@ static void init_aggregates(db_stmt_t *s, db_value_t *state)
 
 /* NULL input represents a rejected FILTER or a NULL argument. COUNT(*)
  * uses a non-NULL marker. All input text is borrowed under the read guard. */
+/* The aggregate's argument for row; *included is 0 when FILTER drops it. */
 static db_status_t aggregate_input(db_stmt_t *s, db_aggregate_t *agg,
-                                   const db_value_t *row, db_value_t *value)
+                                   const db_value_t *row, db_value_t *value, int *included)
 {
     db_status_t status;
     db_value_clear(value);
+    *included = 0;
     if (agg->filter) {
         status = predicate(s, agg->filter, row);
         if (status == DB_DONE) return DB_OK;
         if (status != DB_ROW) return status;
     }
+    *included = 1;
     if (agg->argument) return db_eval(s, agg->argument, row, value);
     value->type = DB_INTEGER;
     value->u.basic.integer = 1;
@@ -855,11 +859,12 @@ static db_status_t accumulate(db_stmt_t *s, db_value_t *state, const db_value_t 
     db_value_t value;
     db_status_t status;
     for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+        int included;
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
-        status = aggregate_input(s, agg, row, &value);
+        status = aggregate_input(s, agg, row, &value, &included);
         if (status == DB_OK && agg->ordered) {
             db_value_t inputs[DB_MAX_COLUMNS + 1];
-            if (value.type != DB_NULL) {
+            if (value.type != DB_NULL || (included && agg->kind == AGG_ARRAY_AGG)) {
                 status = db_ordered_inputs(s, agg, row, inputs);
                 if (status == DB_OK) status = db_ordered_add(s, agg, &value, inputs);
             }
@@ -1253,11 +1258,12 @@ static db_status_t group_record(db_stmt_t *s, const db_value_t *row, const db_va
         status = group_value(s, group, row, &cells[i]);
     }
     for (i = 0; i < a && status == DB_OK; i++) {
+        int included;
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
-        status = aggregate_input(s, agg, row, &cells[n+i]);
+        status = aggregate_input(s, agg, row, &cells[n+i], &included);
         if (status != DB_OK || !agg->ordered) continue;
         /* Ordered aggregates also record their sort keys and extra input. */
-        if (cells[n+i].type != DB_NULL)
+        if (cells[n+i].type != DB_NULL || (included && agg->kind == AGG_ARRAY_AGG))
             status = db_ordered_inputs(s, agg, row, &cells[n + a + agg->ordered->extra_offset]);
         else {
             size_t k;

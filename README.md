@@ -1,4 +1,4 @@
-# DSA DB 0.95.0
+# DSA DB 0.96.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -43,6 +43,63 @@ every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Arrays and multisets
+
+```sql
+CREATE TABLE post (id INTEGER PRIMARY KEY, tags VARCHAR(20) ARRAY[8], votes INTEGER MULTISET);
+INSERT INTO post VALUES (1, ARRAY['sql', 'c89'], MULTISET[5, 3, 5]);
+UPDATE post SET tags[3] = 'dsa' WHERE id = 1;            -- extends the array, up to 8
+SELECT tags[1], CARDINALITY(tags), 5 MEMBER OF votes, SET(votes) FROM post;
+SELECT p.id, t.tag, t.n FROM post AS p, UNNEST(p.tags) WITH ORDINALITY AS t(tag, n);
+SELECT ARRAY_AGG(id ORDER BY id), COLLECT(id), FUSION(votes) FROM post;
+SELECT votes MULTISET UNION ALL MULTISET[1] FROM post WHERE MULTISET[5] SUBMULTISET OF votes;
+```
+
+Arrays and multisets of any predefined type are column, domain,
+parameter, function and result types (SQL:2023 4.10): `type ARRAY[n]`,
+whose maximum cardinality n defaults to 1048576, and `type MULTISET`,
+which has none. They are built with `ARRAY[...]`, `MULTISET[...]`,
+`ARRAY(query)` (in the query's order) and `MULTISET(query)`, and read
+with `a[i]` (2202E outside 1 to CARDINALITY), `CARDINALITY`,
+`ARRAY_MAX_CARDINALITY` (the declared maximum), `TRIM_ARRAY`, array
+`||`, and CAST to a collection of the same kind, element by element.
+Storing one converts each element as into a column of its type (22001,
+22003) and then checks the declared maximum (2202F). `UPDATE ... SET
+a[i] = v` and `ON CONFLICT DO UPDATE SET a[i] = v` replace an element,
+extending the array with NULLs; a NULL array or position fails with
+2200E, a position outside 1 to the maximum with 2202E. Multisets have
+`MULTISET UNION`, `INTERSECT` and `EXCEPT` (ALL or DISTINCT), `SET`,
+`ELEMENT` (21000 unless there is one element), `[NOT] MEMBER [OF]`,
+`[NOT] SUBMULTISET [OF]`, `IS [NOT] A SET` and `IS [NOT] EMPTY`. `=` and
+`<>` are three-valued: arrays compare position by position, multisets
+by any pairing of their elements, so `MULTISET[1, NULL] = MULTISET[1,
+2]` is unknown; `<` and kin are refused. GROUP BY, DISTINCT, set
+operations, keys, indexes and ORDER BY treat equal collections as
+duplicates (NULL elements alike; a multiset's order does not count) and
+order them element by element, NULLs and prefixes first.
+
+`UNNEST(c, ...) [WITH ORDINALITY] [AS] t [(names)]` in FROM lists the
+elements of each collection side by side, the shorter ones padded with
+NULLs, then their position; it may read the FROM items before it, as
+LATERAL does (after RIGHT, FULL or NATURAL JOIN only the queries around
+it), and each operand is evaluated once. Without names its columns are
+`unnest` (`unnest1`, `unnest2`, ...) and `ordinality`. A derived table
+may now read the columns of the queries around its FROM clause (7.6), so
+`SELECT id, (SELECT SUM(x) FROM UNNEST(t.a) AS u(x)) FROM t` works, while
+the FROM items beside it stay out of reach unless LATERAL. `ARRAY_AGG(v
+[ORDER BY ...])` keeps NULL elements; `COLLECT(v)` (a multiset),
+`FUSION(m)` and `INTERSECTION(m)` skip NULLs; all take FILTER, and no
+rows give NULL. `information_schema.columns` reports `ARRAY` or
+`MULTISET` with `maximum_cardinality` and `dtd_identifier`, and
+`information_schema.element_types` describes the elements of each
+collection column and domain. The C API binds collections with
+`db_bind_collection` and reads them with `db_collection_size` and
+`db_collection_next`; the Python module binds a list as an array and a
+`collections.Counter` as a multiset, and returns lists (a multiset's
+sorted, NULLs first); the CLI prints `ARRAY[...]` literals. Not done: a
+collection of collections, and `UNNEST(?)` needs a CAST to type its
+parameter.
 
 ### Schemas
 

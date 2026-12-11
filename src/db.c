@@ -1064,6 +1064,27 @@ db_status_t db_bind_blob(db_stmt_t *stmt, size_t index, const void *data, size_t
     return bind_value(stmt, index, &value);
 }
 
+db_status_t db_bind_collection(db_stmt_t *stmt, size_t index, db_type_t type, const db_vector_t *elements,
+                               size_t count)
+{
+    db_value_t *values, packed;
+    size_t i;
+    db_status_t status;
+    if (stmt == NULL) return DB_ERROR;
+    if (!db_is_collection(type) || (count && (!elements || (int)elements->type != (int)db_element_type(type))))
+        return db_fail(stmt->db, DB_TYPE, 0, "a collection binding needs elements of its element type");
+    values = (db_value_t *)db_alloc(stmt->db, (count + 1) * sizeof(*values));
+    if (!values) return db_alloc_error(stmt->db);
+    status = DB_OK;
+    for (i = 0; i < count && status == DB_OK; i++) status = db_vector_cell(stmt->db, elements, i, &values[i]);
+    if (status == DB_OK) status = db_collection_pack(stmt->db, NULL, type, values, count, &packed);
+    db_free(stmt->db, values);
+    if (status != DB_OK) return status;
+    status = bind_value(stmt, index, &packed);
+    db_free(stmt->db, (void *)packed.u.basic.text.data);
+    return status;
+}
+
 db_status_t db_bind_text(db_stmt_t *stmt, size_t index, const char *text, size_t bytes)
 {
     db_value_t value;
@@ -2720,6 +2741,45 @@ static db_status_t prepare_subquery(db_stmt_t *s, db_derived_t *d, size_t offset
  * makes the subquery check its programs again before it next runs. */
 /* Retype the subquery's programs with its outer types and settle result
  * columns whose types depended on them. Errors surface on execution. */
+/* FROM items of q that read its outer references learn their types now. */
+static void retype_nested(db_stmt_t *q)
+{
+    db_value_t types[DB_MAX_COLUMNS];
+    db_join_t *join;
+    size_t i, k;
+    if (q->left_programs) {
+        for (k = 0; k < q->left_derived->correlated; k++) {
+            db_value_clear(&types[k]);
+            types[k].u.basic.integer = q->left_programs[k]->type;
+        }
+        db_correlate_types(q->left_derived, types);
+    }
+    for (i = 0; i < ds_vec_size(&q->joins); i++) {
+        join = (db_join_t *)ds_vec_at(&q->joins, i);
+        if (!join->lateral_refs || !join->lateral) continue;
+        for (k = 0; k < join->derived->correlated; k++) {
+            db_value_clear(&types[k]);
+            types[k].u.basic.integer = join->lateral[k]->type;
+        }
+        db_correlate_types(join->derived, types);
+    }
+}
+
+static int recheck_programs(db_stmt_t *q)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size(&q->programs); i++) {
+        if (db_check_program(q, *(db_program_t **)ds_vec_at(&q->programs, i), 0) != DB_OK) {
+            db_clear_error(q->db);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Types settle from the outside in: a derived table's columns that read
+ * outer references are typed once its enclosing statement types them,
+ * and so are the FROM items inside it that read them further. */
 static void retype_correlated(db_derived_t *d)
 {
     db_stmt_t *q;
@@ -2728,12 +2788,9 @@ static void retype_correlated(db_derived_t *d)
     size_t i;
     int type;
     q = d->query;
-    for (i = 0; i < ds_vec_size(&q->programs); i++) {
-        if (db_check_program(q, *(db_program_t **)ds_vec_at(&q->programs, i), 0) != DB_OK) {
-            db_clear_error(q->db);
-            return;
-        }
-    }
+    if (!recheck_programs(q)) return;
+    retype_nested(q);
+    if (!recheck_programs(q)) return;
     for (i = 0; d->table && i < ds_vec_size(&d->table->columns) && i < ds_vec_size(&q->projections); i++) {
         column = (db_column_t *)ds_vec_at(&d->table->columns, i);
         if ((int)column->type != DB_UNKNOWN) continue;
@@ -2803,6 +2860,21 @@ static db_status_t correlate(db_stmt_t *s, db_derived_t *d, const db_value_t *va
         ref->value = copy;
     }
     return DB_OK;
+}
+
+/* The first FROM item, a derived table reading enclosing queries. */
+static db_status_t enclosed_source(db_stmt_t *s)
+{
+    db_value_t values[DB_MAX_COLUMNS];
+    size_t i;
+    db_status_t status;
+    for (i = 0; i < s->left_derived->correlated; i++) {
+        status = db_eval(s, s->left_programs[i], NULL, &values[i]);
+        if (status != DB_OK) return status;
+    }
+    status = correlate(s, s->left_derived, values);
+    if (status == DB_OK) status = materialize_source(s, s->left_derived, 0);
+    return status;
 }
 
 /* A LATERAL join's input for the current joined prefix. */
@@ -2941,6 +3013,20 @@ db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argumen
         out->type = DB_BOOLEAN;
         out->u.basic.integer = d->exists;
         return DB_OK;
+    }
+    if (d->kind == SOURCE_ARRAY || d->kind == SOURCE_MULTISET) {
+        /* The rows' values, in the query's order (6.38, 6.41). */
+        db_value_t *elements;
+        size_t i;
+        int type;
+        type = ((db_column_t *)ds_vec_at(&d->table->columns, 0))->type;
+        type = (d->kind == SOURCE_ARRAY ? DB_ARRAY : DB_MULTISET) + (type == DB_UNKNOWN ? DB_NULL : type);
+        elements = (db_value_t *)db_alloc(s->db, (count + 1) * sizeof(*elements));
+        if (!elements) return db_alloc_error(s->db);
+        for (i = 0; i < count; i++) elements[i] = db_slot(d->table, i)->row[0];
+        status = db_collection_build(s, offset, type, elements, count, out);
+        db_free(s->db, elements);
+        return status;
     }
     all = d->kind == SOURCE_ALL;
     if (count && argument->type == DB_NULL) return DB_OK;
@@ -5436,7 +5522,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     if (status != DB_OK) goto failed;
     if (!stmt->explain_only) {
         if (stmt->left_derived) {
-            status = materialize_source(stmt, stmt->left_derived, 0);
+            status = stmt->left_programs ? enclosed_source(stmt) : materialize_source(stmt, stmt->left_derived, 0);
             if (status != DB_OK) goto failed;
         }
         if (stmt->info) {

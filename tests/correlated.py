@@ -140,9 +140,15 @@ def main(path):
         assert collections.Counter(normal(actual)) == collections.Counter(expected), (sql, actual, expected)
         for table in ("t", "u"):
             count = check(engine, oracle, "SELECT * FROM %s" % table)
+    # A derived table reads the queries around its FROM clause (7.6).
+    for sql in ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM (SELECT * FROM u WHERE u.t_id = t.id) AS d)",
+                "SELECT id, (SELECT SUM(x) FROM (SELECT x FROM u WHERE u.t_id = t.id) AS d) FROM t",
+                "SELECT id, (SELECT COUNT(*) FROM u, (SELECT t.a AS v) AS d WHERE u.x > d.v) FROM t"):
+        count = check(engine, oracle, sql)
     errors = [
         ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.missing)", "unknown column"),
-        ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM (SELECT * FROM u WHERE u.t_id = t.id) AS d)", "unknown column"),
+        # but not the FROM items beside it.
+        ("SELECT id FROM t, (SELECT * FROM u WHERE u.t_id = t.id) AS d", "unknown column"),
         ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.label = t.a)", "different types"),
     ]
     for sql, fragment in errors:

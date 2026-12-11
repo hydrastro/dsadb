@@ -47,8 +47,19 @@ typedef struct db_temporal {
 } db_temporal_t;
 
 typedef struct db_key { unsigned char bytes[8]; } db_key_t;
-/* Values whose payload is u.basic.text: character and binary strings. */
-#define db_is_string(type) ((type) == DB_TEXT || (type) == DB_BINARY)
+/* Collections (SQL:2023 4.10): an array or multiset of an element type. */
+#define db_is_array(type) ((type) >= DB_ARRAY && (type) < DB_MULTISET)
+#define db_is_multiset(type) ((type) >= DB_MULTISET && (type) < DB_MULTISET + 32)
+#define db_is_collection(type) ((type) >= DB_ARRAY && (type) < DB_MULTISET + 32)
+#define db_element_type(type) ((type) & 31)
+#define DB_MAX_CARDINALITY 1048576L
+/* A column's type, or its elements' for a collection, which declare the
+ * same precision, scale and lengths. */
+#define db_base_type(type) (db_is_collection(type) ? db_element_type(type) : (type))
+#define db_valid_column_type(type) (db_base_type(type) >= DB_INTEGER && db_base_type(type) <= DB_LAST_TYPE)
+/* Values whose payload is u.basic.text: character and binary strings, and
+ * collections, whose payload is their encoding (collection.c). */
+#define db_is_string(type) ((type) == DB_TEXT || (type) == DB_BINARY || db_is_collection(type))
 /* Datetimes WITH TIME ZONE, and the type without the zone. */
 #define db_has_zone(type) ((type) == DB_TIME_TZ || (type) == DB_TIMESTAMP_TZ)
 #define db_zoneless(type) ((type) == DB_TIME_TZ ? DB_TIME : (type) == DB_TIMESTAMP_TZ ? DB_TIMESTAMP : (type))
@@ -72,7 +83,7 @@ typedef struct db_value {
         struct { double y, x; } pair;     /* DB_PAIR */
         struct db_window_key *order;      /* OP_AGG: an ordered aggregate's sort keys. */
         struct db_table *relation;        /* Sequence functions: the bound sequence. */
-        struct { unsigned char precision, scale, smallint, fixed_char; long char_limit; } cast;
+        struct { unsigned char precision, scale, smallint, fixed_char; long char_limit, cardinality; } cast;
         struct db_window_def *window_def; /* Parsed OVER clause. */
         struct db_window *window;         /* Bound window call (OP_WINDOW). */
         struct db_program *program;       /* Phase-one input (OP_SLOT). */
@@ -86,6 +97,7 @@ typedef struct db_column {
     char *name;
     db_type_t type;
     long char_limit; /* 0: binary TEXT, -1: unbounded VARCHAR, >0: code points. */
+    long cardinality; /* A collection: its maximum cardinality; 0: DB_MAX_CARDINALITY. */
     int fixed_char;
     int smallint;
     unsigned char precision, scale;
@@ -153,7 +165,8 @@ typedef struct db_row_slot {
 typedef enum db_info_kind {
     INFO_NONE, INFO_TABLES, INFO_COLUMNS, INFO_CONSTRAINTS, INFO_KEYS, INFO_CHECKS, INFO_VIEWS,
     INFO_SEQUENCES, INFO_REFERENTIAL, INFO_INDEXES, INFO_ROUTINES, INFO_PARAMETERS, INFO_TRIGGERS,
-    INFO_DOMAINS, INFO_DOMAIN_CONSTRAINTS, INFO_ASSERTIONS, INFO_PERIODS, INFO_SCHEMATA
+    INFO_DOMAINS, INFO_DOMAIN_CONSTRAINTS, INFO_ASSERTIONS, INFO_PERIODS, INFO_SCHEMATA,
+    INFO_ELEMENT_TYPES
 } db_info_kind_t;
 
 /* A sequence generator (SQL:2023 T176), standalone or behind an identity
@@ -323,6 +336,16 @@ typedef enum db_op {
      * variable, the match number, or an aggregate over the variable's rows.
      * OP_MR_NAV is FIRST, LAST, PREV or NEXT before it is rewritten. */
     OP_MR_COLUMN, OP_MR_EXISTS, OP_MR_CLASSIFIER, OP_MR_MATCH_NUMBER, OP_MR_AGG, OP_MR_NAV,
+    /* Collections (SQL:2023 4.10), collection.c: the constructors of their
+     * operands; an element by position (OP_ELEMENT_OR_NULL is NULL out of
+     * range, for UNNEST); CARDINALITY; ARRAY_MAX_CARDINALITY (a column's
+     * declared maximum in value.u.basic.integer, or 0); TRIM_ARRAY; the
+     * multiset operators (ALL in value.u.basic.integer); SET; ELEMENT;
+     * MEMBER OF; SUBMULTISET OF; IS A SET; IS EMPTY; and an array with one
+     * element replaced (UPDATE ... SET a[i] = v). Array || array is OP_PIPE. */
+    OP_ARRAY, OP_MULTISET, OP_ELEMENT_AT, OP_ELEMENT_OR_NULL, OP_CARDINALITY, OP_MAX_CARDINALITY,
+    OP_TRIM_ARRAY, OP_MULTISET_UNION, OP_MULTISET_INTERSECT, OP_MULTISET_EXCEPT, OP_MULTISET_SET,
+    OP_MULTISET_ELEMENT, OP_MEMBER_OF, OP_SUBMULTISET, OP_IS_A_SET, OP_IS_EMPTY, OP_ARRAY_ASSIGN,
     OP_PAIR,                       /* Binary set function arguments (Y, X). */
     OP_NEXTVAL, OP_CURRVAL, OP_SETVAL,
     OP_SUBQUERY,
@@ -342,6 +365,9 @@ typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_EVERY
     AGG_REGR_R2, AGG_REGR_AVGX, AGG_REGR_AVGY, AGG_REGR_SXX, AGG_REGR_SYY, AGG_REGR_SXY,
     /* Ordered aggregates buffer and sort each group's inputs (T612, T625). */
     AGG_LISTAGG, AGG_PERCENTILE_CONT, AGG_PERCENTILE_DISC, AGG_MODE,
+    /* Collection aggregates (10.9): ARRAY_AGG (NULLs kept, ORDER BY in its
+     * parentheses), COLLECT, FUSION and INTERSECTION of multisets. */
+    AGG_ARRAY_AGG, AGG_COLLECT, AGG_FUSION, AGG_INTERSECTION,
     /* Hypothetical set functions (T612): the rank of a row of the direct
      * arguments among the group's rows, which sort with it. */
     AGG_HYPOTHETICAL_RANK, AGG_HYPOTHETICAL_DENSE_RANK, AGG_HYPOTHETICAL_PERCENT_RANK,
@@ -592,7 +618,9 @@ typedef struct db_join_key {
 /* A nested query owns a private, unindexed result relation. The parent
  * numbers its placeholders in SQL order, interleaved with local ones. */
 typedef enum db_source_kind {
-    SOURCE_TABLE, SOURCE_SCALAR, SOURCE_EXISTS, SOURCE_ANY, SOURCE_ALL, SOURCE_UNIQUE
+    SOURCE_TABLE, SOURCE_SCALAR, SOURCE_EXISTS, SOURCE_ANY, SOURCE_ALL, SOURCE_UNIQUE,
+    /* ARRAY (query) and MULTISET (query) (6.38, 6.41): the rows' only column. */
+    SOURCE_ARRAY, SOURCE_MULTISET
 } db_source_kind_t;
 
 /* SEARCH and CYCLE clauses of a WITH RECURSIVE query (SQL:2023 7.18,
@@ -734,6 +762,7 @@ typedef struct db_join {
     db_expr_t *lateral_refs;
     db_program_t **lateral;
     int lateral_stale;
+    int enclosing;                 /* Not LATERAL: its references skip this FROM clause. */
     /* An equality between a right column and an expression of earlier
      * columns probes with the expression's value, computed once per
      * prefix into a hidden slot past the joined row's columns. */
@@ -1046,6 +1075,8 @@ struct db_stmt {
     db_set_t *compound;
     db_value_t *set_row;
     db_derived_t *sources, *left_derived;
+    db_expr_t *left_refs;          /* The first FROM item's references to enclosing queries. */
+    db_program_t **left_programs;
     db_series_t *series;
     struct db_disk_scan *disk_scan;
     db_page_scan_stats_t page_stats;
@@ -1587,6 +1618,7 @@ db_status_t db_tuple_map(db_stmt_t *s, ds_swiss_map_t *map, size_t *width, size_
 db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock);
 db_status_t db_vector_cell(db_t *db, const db_vector_t *v, size_t i, db_value_t *out);
 void db_correlate_types(db_derived_t *d, const db_value_t *types);
+int db_slot_type(db_stmt_t *s, size_t slot);
 void db_drop_auto_index(db_stmt_t *s);
 void db_clear_sources(db_stmt_t *stmt);
 db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argument,
@@ -1737,6 +1769,35 @@ void db_scope_leave(db_t *db, const db_scope_t *saved);
 db_status_t db_create_schema_elements(db_stmt_t *stmt);
 db_status_t db_drop_schema(db_stmt_t *stmt);
 db_status_t db_set_schema(db_t *db, const char *name);
+
+/* collection.c: arrays and multisets. */
+int db_collection_valid(int type, const char *data, size_t size);
+size_t db_collection_count(const db_value_t *v);
+db_status_t db_collection_unpack(db_t *db, const db_value_t *c, db_value_t **out, size_t *count);
+db_status_t db_collection_pack(db_t *db, db_stmt_t *arena, int type, db_value_t *elements, size_t count,
+                               db_value_t *out);
+int db_collection_compare(const db_value_t *a, const db_value_t *b);
+unsigned long db_collection_hash(const db_value_t *v);
+db_status_t db_collection_equal(const db_value_t *a, const db_value_t *b, int negate, db_value_t *out);
+int db_collection_comparable(int a, int b);
+int db_collection_assignable(int source, int target);
+int db_collection_concat_type(int a, int b, int *out);
+db_status_t db_collection_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out);
+db_status_t db_collection_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
+                                   db_value_t *out);
+db_status_t db_collection_concat(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
+db_status_t db_collection_build(db_stmt_t *s, size_t offset, int type, db_value_t *elements, size_t count,
+                                db_value_t *out);
+db_status_t db_collection_intersect(db_t *db, int type, const db_value_t *a, const db_value_t *b, db_value_t *out);
+typedef struct db_collector {
+    unsigned char *data;
+    size_t size, capacity, count;
+} db_collector_t;
+db_status_t db_collector_add(db_stmt_t *s, db_collector_t *c, int element, const db_value_t *value);
+db_status_t db_collector_add_all(db_stmt_t *s, db_collector_t *c, const db_value_t *collection);
+db_status_t db_collector_finish(db_t *db, db_collector_t *c, int type, db_value_t *out);
+db_status_t db_collection_cast(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *source, db_value_t *out);
+db_status_t db_collection_assign(db_t *db, const db_column_t *column, const db_value_t *source, db_value_t *target);
 db_status_t db_assertion_parse(const char *text, int *deferrable, int *deferred, const char **condition,
                                size_t *length);
 db_status_t db_check_assertions(db_t *db, size_t mark, int deferred, const db_table_t *only);

@@ -3980,9 +3980,15 @@ static void test_correlated_subqueries(void)
     CHECK(status == DB_DONE && rows == 5);
     db_finalize(s);
 
-    /* FROM items and set-operation arms keep their own scope. */
-    expect_error(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM (SELECT * FROM u WHERE u.t_id = t.id) d)",
-                 DB_NOT_FOUND);
+    /* A derived table reads the queries around its FROM clause (7.6), never
+     * the FROM items beside it unless LATERAL; set-operation arms keep their
+     * own scope. */
+    CHECK(row_count(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM (SELECT * FROM u WHERE u.t_id = t.id) d)") ==
+          row_count(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id)"));
+    CHECK(row_count(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u, (SELECT t.id AS k) d WHERE u.t_id = d.k)") ==
+          row_count(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id)"));
+    expect_error(db, "SELECT id FROM t, (SELECT * FROM u WHERE u.t_id = t.id) d", DB_NOT_FOUND);
+    expect_error(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u, (SELECT u.t_id AS k) d)", DB_NOT_FOUND);
     expect_error(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id "
                      "UNION SELECT 1 FROM u WHERE u.x = t.a)", DB_NOT_FOUND);
     CHECK(row_count(db, "SELECT (SELECT t.a), (SELECT t.a + 1) FROM t") == row_count(db, "SELECT * FROM t"));

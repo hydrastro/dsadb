@@ -21,7 +21,7 @@
 #define CACHE_LIMIT 256
 
 static PyObject *DsadbError;
-static PyObject *decimal_type, *datetime_type, *date_type, *time_type;
+static PyObject *decimal_type, *datetime_type, *date_type, *time_type, *counter_type;
 
 typedef struct {
     PyObject_HEAD
@@ -90,9 +90,133 @@ static void clear_cache(Connection *c)
     if (c->cache) PyDict_Clear(c->cache);
 }
 
+/* The element type a Python value binds as, or -1. */
+static int element_kind(PyObject *v)
+{
+    if (PyBool_Check(v)) return DB_BOOLEAN;
+    if (PyLong_Check(v)) {
+        int overflow;
+        long n;
+        n = PyLong_AsLongAndOverflow(v, &overflow);
+        if (overflow == 0 && n == -1 && PyErr_Occurred()) PyErr_Clear();
+        return !overflow && n >= DB_INTEGER_MIN && n <= DB_INTEGER_MAX ? DB_INTEGER : DB_BIGINT;
+    }
+    if (PyFloat_Check(v)) return DB_DOUBLE;
+    if (PyUnicode_Check(v)) return DB_TEXT;
+    if (PyBytes_Check(v) || PyByteArray_Check(v)) return DB_BINARY;
+    if (PyObject_IsInstance(v, decimal_type) == 1) return DB_DECIMAL;
+    if (PyObject_IsInstance(v, datetime_type) == 1) return DB_TIMESTAMP;
+    if (PyObject_IsInstance(v, date_type) == 1) return DB_DATE;
+    if (PyObject_IsInstance(v, time_type) == 1) return DB_TIME;
+    return -1;
+}
+
+/* A list binds as an array of the one type its elements share (INTEGER
+ * widening to BIGINT, DECIMAL or DOUBLE), each given as a vector would be. */
+/* A list binds as an array; base DB_MULTISET binds a Counter's elements. */
+static int bind_list(db_stmt_t *stmt, size_t i, PyObject *list, db_t *db, int base)
+{
+    Py_ssize_t n, k;
+    PyObject **keep;
+    unsigned char *valid;
+    long *integers;
+    db_text_t *texts;
+    db_vector_t vector;
+    db_status_t status;
+    int type, kind;
+    n = PyList_GET_SIZE(list);
+    type = DB_NULL;
+    for (k = 0; k < n; k++) {
+        PyObject *item;
+        item = PyList_GET_ITEM(list, k);
+        if (item == Py_None) continue;
+        kind = element_kind(item);
+        if (kind < 0 || PyList_Check(item)) {
+            PyErr_Format(PyExc_TypeError, "unsupported array element type: %s", Py_TYPE(item)->tp_name);
+            return -1;
+        }
+        if (type == DB_NULL || type == kind) type = kind;
+        else if ((type == DB_INTEGER || type == DB_BIGINT || type == DB_DECIMAL || type == DB_DOUBLE) &&
+                 (kind == DB_INTEGER || kind == DB_BIGINT || kind == DB_DECIMAL || kind == DB_DOUBLE))
+            type = type == DB_DOUBLE || kind == DB_DOUBLE ? DB_DOUBLE :
+                   type == DB_DECIMAL || kind == DB_DECIMAL ? DB_DECIMAL : DB_BIGINT;
+        else {
+            PyErr_SetString(PyExc_TypeError, "array elements must share one type");
+            return -1;
+        }
+    }
+    valid = (unsigned char *)PyMem_Malloc((size_t)n + 1);
+    integers = (long *)PyMem_Malloc(((size_t)n + 1) * sizeof(long));
+    texts = (db_text_t *)PyMem_Malloc(((size_t)n + 1) * sizeof(db_text_t));
+    keep = (PyObject **)PyMem_Calloc((size_t)n + 1, sizeof(PyObject *));
+    if (!valid || !integers || !texts || !keep) {
+        PyMem_Free(valid); PyMem_Free(integers); PyMem_Free(texts); PyMem_Free(keep);
+        PyErr_NoMemory();
+        return -1;
+    }
+    status = DB_OK;
+    for (k = 0; k < n; k++) {
+        PyObject *item, *text;
+        Py_ssize_t size;
+        const char *data;
+        item = PyList_GET_ITEM(list, k);
+        valid[k] = item != Py_None;
+        integers[k] = 0;
+        texts[k].data = "";
+        texts[k].size = 0;
+        if (item == Py_None) continue;
+        if (type == DB_INTEGER || type == DB_BOOLEAN) { integers[k] = PyLong_AsLong(item); continue; }
+        if (type == DB_BINARY) {
+            texts[k].data = PyBytes_Check(item) ? PyBytes_AS_STRING(item) : PyByteArray_AS_STRING(item);
+            texts[k].size = (size_t)(PyBytes_Check(item) ? PyBytes_GET_SIZE(item) : PyByteArray_GET_SIZE(item));
+            continue;
+        }
+        if (type == DB_TEXT) { text = item; Py_INCREF(text); }
+        else if (type == DB_DOUBLE) {
+            PyObject *real;
+            real = PyNumber_Float(item);
+            text = real ? PyObject_Repr(real) : NULL;
+            Py_XDECREF(real);
+        }
+        else if (type == DB_TIMESTAMP) text = PyObject_CallMethod(item, "isoformat", "s", " ");
+        else if (type == DB_DATE || type == DB_TIME) text = PyObject_CallMethod(item, "isoformat", NULL);
+        else text = PyObject_Str(item);
+        if (!text) { status = DB_ERROR; break; }
+        keep[k] = text;
+        data = PyUnicode_AsUTF8AndSize(text, &size);
+        if (!data) { status = DB_ERROR; break; }
+        texts[k].data = data;
+        texts[k].size = (size_t)size;
+    }
+    if (status == DB_OK) {
+        vector.type = (db_type_t)type;
+        vector.valid = valid;
+        vector.integers = integers;
+        vector.texts = texts;
+        status = db_bind_collection(stmt, i, (db_type_t)(base + type), &vector, (size_t)n);
+        if (status != DB_OK) raise_status(db, status);
+    }
+    for (k = 0; k < n; k++) Py_XDECREF(keep[k]);
+    PyMem_Free(valid); PyMem_Free(integers); PyMem_Free(texts); PyMem_Free(keep);
+    return status == DB_OK ? 0 : -1;
+}
+
 static int bind_one(db_stmt_t *stmt, size_t i, PyObject *v, db_t *db)
 {
     db_status_t status;
+    if (PyList_Check(v)) return bind_list(stmt, i, v, db, DB_ARRAY);
+    if (PyObject_IsInstance(v, counter_type) == 1) {
+        /* collections.Counter: a multiset, each element as often as counted. */
+        PyObject *elements, *list;
+        int result;
+        elements = PyObject_CallMethod(v, "elements", NULL);
+        list = elements ? PySequence_List(elements) : NULL;
+        Py_XDECREF(elements);
+        if (!list) return -1;
+        result = bind_list(stmt, i, list, db, DB_MULTISET);
+        Py_DECREF(list);
+        return result;
+    }
     if (v == Py_None) status = db_bind_null(stmt, i);
     else if (PyBool_Check(v)) status = db_bind_boolean(stmt, i, v == Py_True);
     else if (PyLong_Check(v)) {
@@ -166,10 +290,45 @@ static int bind_one(db_stmt_t *stmt, size_t i, PyObject *v, db_t *db)
     return 0;
 }
 
+static PyObject *cell(const db_vector_t *v, size_t r);
+
+/* An array or multiset: a list of its elements, each converted as a
+ * one-row vector of the element type would be. */
+static PyObject *collection_cell(db_type_t type, const db_text_t *view)
+{
+    PyObject *list, *item;
+    db_vector_t element;
+    db_text_t text;
+    char buffer[DB_ELEMENT_BUFFER];
+    unsigned char valid;
+    size_t offset;
+    long integer;
+    int ok;
+    list = PyList_New(0);
+    if (!list) return NULL;
+    element.type = (db_type_t)(type & 31);
+    element.valid = &valid;
+    element.integers = &integer;
+    element.texts = &text;
+    offset = 0;
+    while (db_collection_next(view, element.type, &offset, &ok, &integer, &text, buffer)) {
+        valid = (unsigned char)ok;
+        item = cell(&element, 0);
+        if (!item || PyList_Append(list, item) < 0) {
+            Py_XDECREF(item);
+            Py_DECREF(list);
+            return NULL;
+        }
+        Py_DECREF(item);
+    }
+    return list;
+}
+
 static PyObject *cell(const db_vector_t *v, size_t r)
 {
     const db_text_t *t;
     if (!v->valid[r]) Py_RETURN_NONE;
+    if (v->type >= DB_ARRAY) return collection_cell(v->type, &v->texts[r]);
     switch (v->type) {
     case DB_INTEGER: return PyLong_FromLong(v->integers[r]);
     case DB_BOOLEAN: return PyBool_FromLong(v->integers[r]);
@@ -666,6 +825,11 @@ PyMODINIT_FUNC PyInit_dsadb(void)
     time_type = PyObject_GetAttrString(decimal, "time");
     Py_DECREF(decimal);
     if (!datetime_type || !date_type || !time_type) { Py_DECREF(m); return NULL; }
+    decimal = PyImport_ImportModule("collections");
+    if (!decimal) { Py_DECREF(m); return NULL; }
+    counter_type = PyObject_GetAttrString(decimal, "Counter");
+    Py_DECREF(decimal);
+    if (!counter_type) { Py_DECREF(m); return NULL; }
     DsadbError = PyErr_NewException("dsadb.Error", NULL, NULL);
     if (!DsadbError) { Py_DECREF(m); return NULL; }
     Py_INCREF(DsadbError);

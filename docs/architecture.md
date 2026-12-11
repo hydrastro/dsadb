@@ -94,6 +94,22 @@ the block it reads, unpinned blocks are released above a quarter of the
 limit and before any allocation would fail. Sorting orders pointers to
 records with a stable merge sort and then permutes the records in place.
 
+## Collections
+
+An array or multiset value is one byte string, its elements encoded one
+after another behind a count, so every part of the engine that stores,
+copies, spills, logs or pages a string already handles collections, and
+only expression evaluation, comparison and store assignment look inside
+(collection.c). Multisets are sorted when built: equality of multisets
+is then a merge of two sorted lists, duplicates are runs, and grouping a
+multiset needs no canonicalization. The standard's predicates over
+collections are three-valued, so equality is computed separately from
+the total order that sorting, keys and grouping use. UNNEST is a
+rewrite into a derived table over `generate_series`, which inherits
+LATERAL, correlation, typing and planning from the derived-table code;
+supporting it needed derived tables to read enclosing queries, which the
+standard allowed all along.
+
 ## Schemas
 
 A schema object's catalog key is `schema.name`, a public one's its bare

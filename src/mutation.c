@@ -5,6 +5,7 @@ int db_can_assign_type(int source, int target)
 {
     /* A datetime is stored with or without a time zone by converting
      * through the session's zone (9.2); comparisons do not mix them. */
+    if (db_is_collection(source) || db_is_collection(target)) return db_collection_assignable(source, target);
     return source == target || (db_is_numeric(source) && db_is_numeric(target)) ||
            (source == DB_DATE && (target == DB_TIMESTAMP || target == DB_TIMESTAMP_TZ)) ||
            (db_zoneless(source) == db_zoneless(target) && db_is_temporal(source) && db_is_temporal(target));
@@ -14,6 +15,7 @@ int db_can_assign_type(int source, int target)
  * one datetime with a time zone and one without. */
 int db_comparable_types(int a, int b)
 {
+    if (db_is_collection(a) || db_is_collection(b)) return db_collection_comparable(a, b);
     if (db_is_temporal(a) && db_is_temporal(b) && db_has_zone(a) != db_has_zone(b)) return 0;
     return a == b || db_can_assign_type(a, b) || db_can_assign_type(b, a);
 }
@@ -50,6 +52,8 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
         *target = *source;
         return db_interval_assign(db, column->precision, column->scale, target, 0);
     }
+    if (db_is_collection(column->type) || db_is_collection(source->type))
+        return db_collection_assign(db, column, source, target);
     if (source->type != DB_NULL && source->type != column->type)
         return db_fail(db, DB_TYPE, 0, "assigned value has wrong type");
     if (column->smallint && source->type == DB_INTEGER &&

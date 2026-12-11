@@ -68,6 +68,47 @@ static void print_join_stats(const db_stmt_t *s)
     }
 }
 
+/* A collection prints as its constructor: ARRAY[1, NULL, 'x'], with each
+ * element as a literal of its type. */
+static void print_collection(db_type_t type, const db_text_t *view)
+{
+    db_type_t element;
+    db_text_t text;
+    char buffer[DB_ELEMENT_BUFFER];
+    size_t offset, i;
+    long integer;
+    int valid, first;
+    element = (db_type_t)(type & 31);
+    fputs(type >= DB_MULTISET ? "MULTISET[" : "ARRAY[", stdout);
+    offset = 0;
+    first = 1;
+    while (db_collection_next(view, element, &offset, &valid, &integer, &text, buffer)) {
+        if (!first) fputs(", ", stdout);
+        first = 0;
+        if (!valid) fputs("NULL", stdout);
+        else if (element == DB_INTEGER) printf("%ld", integer);
+        else if (element == DB_BOOLEAN) fputs(integer ? "TRUE" : "FALSE", stdout);
+        else if (element == DB_BINARY) {
+            fputs("X'", stdout);
+            for (i = 0; i < text.size; i++) printf("%02X", (unsigned)(unsigned char)text.data[i]);
+            putchar('\'');
+        } else if (element == DB_TEXT || element == DB_DATE || element == DB_TIME || element == DB_TIMESTAMP ||
+                   element == DB_TIME_TZ || element == DB_TIMESTAMP_TZ || element == DB_INTERVAL_YM ||
+                   element == DB_INTERVAL_DT) {
+            fputs(element == DB_DATE ? "DATE '" : element == DB_TIME || element == DB_TIME_TZ ? "TIME '" :
+                  element == DB_TIMESTAMP || element == DB_TIMESTAMP_TZ ? "TIMESTAMP '" :
+                  element == DB_TEXT ? "'" : "INTERVAL '", stdout);
+            for (i = 0; i < text.size; i++) {
+                if (text.data[i] == '\'') putchar('\'');
+                putchar(text.data[i]);
+            }
+            fputs(element == DB_INTERVAL_YM ? "' YEAR TO MONTH" : element == DB_INTERVAL_DT ? "' DAY TO SECOND" : "'",
+                  stdout);
+        } else fwrite(text.data, 1, text.size, stdout);
+    }
+    putchar(']');
+}
+
 static void print_batch(const db_batch_t *batch)
 {
     size_t row, col;
@@ -77,6 +118,7 @@ static void print_batch(const db_batch_t *batch)
             if (col != 0) putchar('\t');
             vector = &batch->columns[col];
             if (!vector->valid[row]) fputs("NULL", stdout);
+            else if (vector->type >= DB_ARRAY) print_collection(vector->type, &vector->texts[row]);
             else if (vector->type == DB_BINARY) {
                 /* Binary strings print as their literals, X'...'. */
                 size_t i;

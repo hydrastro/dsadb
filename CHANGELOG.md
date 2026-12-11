@@ -1,3 +1,56 @@
+# 0.96.0 — arrays and multisets
+
+- Collection types (4.10): `type ARRAY[n]` and `type MULTISET` for
+  columns, domains, CAST targets, function parameters and results. A
+  value's type is `DB_ARRAY` or `DB_MULTISET` plus its element type; the
+  value is a portable encoding in `u.basic.text` (count, then a tag and
+  bytes per element; multisets kept sorted), so it is stored, spilled,
+  logged, snapshotted and paged like a string (`collection.c`). Columns
+  record their maximum cardinality (`db_column_t.cardinality`); the
+  snapshot and live formats gain it after the column type.
+- Constructors `ARRAY[...]`, `MULTISET[...]`, `ARRAY(query)`,
+  `MULTISET(query)`; `a[i]`, `CARDINALITY`, `ARRAY_MAX_CARDINALITY` (the
+  declared maximum, NULL or not), `TRIM_ARRAY`, array `||`, element-wise
+  CAST; `MULTISET UNION/INTERSECT/EXCEPT [ALL|DISTINCT]`, `SET`, `ELEMENT`,
+  `MEMBER OF`, `SUBMULTISET OF`, `IS A SET`, `IS EMPTY`.
+- Three-valued `=` and `<>`: arrays by position, multisets by any pairing
+  of their elements (`MULTISET[1, NULL] = MULTISET[1, 2]` is unknown);
+  ordering comparisons refused; grouping, DISTINCT, set operations, keys,
+  indexes and ORDER BY compare collections as values.
+- Store assignment converts each element and checks the maximum
+  (2202F); `SET a[i] = v` in UPDATE and ON CONFLICT DO UPDATE (2200E for
+  a NULL array or position, 2202E outside 1 to the maximum); MERGE
+  refuses it. `ALTER COLUMN ... SET DATA TYPE` keeps the new maximum.
+- `UNNEST(c, ...) [WITH ORDINALITY]` in FROM, read as a derived table
+  over `generate_series` that evaluates each operand once; lateral after
+  a comma, CROSS, INNER or LEFT JOIN, and reading only enclosing queries
+  after RIGHT, FULL or NATURAL JOIN. Errors point into the operands as
+  written.
+- Derived tables in FROM read the columns of enclosing queries (7.6);
+  they reported an unknown column before. The first FROM item's
+  references (`left_refs`) are evaluated when the statement starts, a
+  later item's as LATERAL references that skip the FROM clause
+  (`join.enclosing`). Types that depend on outer references now reach
+  FROM items nested two or more queries deep (`retype_nested`,
+  `db_slot_type`); a nested LATERAL reading two levels out returned
+  untyped columns, which crashed the Python module.
+- Aggregates `ARRAY_AGG(v [ORDER BY ...])`, which keeps NULL elements,
+  `COLLECT`, `FUSION` and `INTERSECTION`, with FILTER.
+- information_schema: `data_type` `ARRAY` or `MULTISET`;
+  `columns.maximum_cardinality` and `columns.dtd_identifier` (two new
+  columns at the end); the `element_types` view.
+- C API: `db_bind_collection`, `db_collection_size`,
+  `db_collection_next`; DB_ARRAY and DB_MULTISET in `db_type_t`. Python:
+  lists bind as arrays (they raised TypeError before) and
+  `collections.Counter` as multisets; collections come back as lists.
+- Fixed: spilled sorts could not read back a collection value; TYPEOF
+  read past its name table for zoned types.
+- SQLSTATEs 2202E, 2200E, 2202F, 21000 for the collection errors.
+- `tests/collection_types.py`: 200 random rounds against a Python model,
+  spilled sorts and reopened databases included, and the rules;
+  `tests/correlated.py` and `test_db.c` now expect derived tables to read
+  enclosing queries.
+
 # 0.95.0 — schemas
 
 - Schemas: `CREATE SCHEMA [IF NOT EXISTS] {name [AUTHORIZATION user] |

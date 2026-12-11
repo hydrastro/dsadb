@@ -4,7 +4,7 @@
 enum token_kind {
     TK_END, TK_NAME, TK_STRING, TK_NUMBER, TK_WIDE, TK_DECIMAL, TK_FLOAT, TK_PARAMETER,
     TK_LPAREN, TK_RPAREN, TK_DOT, TK_COMMA, TK_SEMI, TK_PIPE, TK_PLUS, TK_MINUS,
-    TK_STAR, TK_SLASH, TK_PERCENT, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE
+    TK_STAR, TK_SLASH, TK_PERCENT, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE, TK_LBRACKET, TK_RBRACKET
 };
 
 /* SEARCH and CYCLE clauses as written after a WITH RECURSIVE body. */
@@ -73,6 +73,7 @@ typedef struct parser {
     int no_domain;                 /* A domain's own type: built-in types only. */
     int module_name;               /* DECLARE LOCAL TEMPORARY: names are MODULE's. */
     int qualified_call;            /* The function's name came with its schema. */
+    int unnesting;                 /* UNNEST's reading: c[[n]] is NULL past the end. */
 } parser_t;
 
 /* A function's signature as parsed from CREATE FUNCTION or its stored text. */
@@ -393,6 +394,8 @@ static void advance(parser_t *p)
         case '?': p->token = TK_PARAMETER; break;
         case '(': p->token = TK_LPAREN; break;
         case ')': p->token = TK_RPAREN; break;
+        case '[': p->token = TK_LBRACKET; break;
+        case ']': p->token = TK_RBRACKET; break;
         case ',': p->token = TK_COMMA; break;
         case ';': p->token = TK_SEMI; break;
         case '|':
@@ -676,6 +679,7 @@ static void info_view(parser_t *p, const char *name, db_info_kind_t *info)
     else if (!strcmp(name, "assertions")) *info = INFO_ASSERTIONS;
     else if (!strcmp(name, "periods")) *info = INFO_PERIODS;
     else if (!strcmp(name, "schemata")) *info = INFO_SCHEMATA;
+    else if (!strcmp(name, "element_types")) *info = INFO_ELEMENT_TYPES;
     else parse_fail(p, DB_NOT_FOUND, "unknown information_schema view");
 }
 
@@ -1029,6 +1033,7 @@ static int temporal_literal(parser_t *p, db_value_t *out)
 }
 
 static void column_type(parser_t *p, db_column_t *column);
+static void collection_suffix(parser_t *p, db_column_t *column);
 static db_table_t *domain_type(parser_t *p, db_column_t *column);
 static int match_predicate_follows(const parser_t *p);
 static int normal_form(parser_t *p);
@@ -1373,6 +1378,9 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "atan", OP_ATAN, 1, 1 }, { "atan2", OP_ATAN2, 2, 2 },
         { "sinh", OP_SINH, 1, 1 }, { "cosh", OP_COSH, 1, 1 }, { "tanh", OP_TANH, 1, 1 },
         { "degrees", OP_DEGREES, 1, 1 }, { "radians", OP_RADIANS, 1, 1 },
+        { "cardinality", OP_CARDINALITY, 1, 1 }, { "trim_array", OP_TRIM_ARRAY, 2, 2 },
+        { "array_max_cardinality", OP_MAX_CARDINALITY, 1, 1 }, { "max_cardinality", OP_MAX_CARDINALITY, 1, 1 },
+        { "set", OP_MULTISET_SET, 1, 1 }, { "element", OP_MULTISET_ELEMENT, 1, 1 },
         { "nullif", OP_NULLIF, 2, 2 }, { "coalesce", OP_COALESCE, 2, DB_NONE },
         { "greatest", OP_GREATEST, 2, DB_NONE }, { "least", OP_LEAST, 2, DB_NONE }
     };
@@ -1528,12 +1536,14 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
             column_type(p, &target);
         else if (!scalar_target_type(p,&target) && !(domain = domain_type(p, &target)) && p->status == DB_OK)
             parse_fail(p,DB_SYNTAX,"expected CAST target type");
+        if (!domain) collection_suffix(p, &target);
         expr->value.type = target.type;
         expr->value.u.cast.precision = target.precision;
         expr->value.u.cast.scale = target.scale;
         expr->value.u.cast.smallint = (unsigned char)target.smallint;
         expr->value.u.cast.fixed_char = (unsigned char)target.fixed_char;
         expr->value.u.cast.char_limit = target.char_limit;
+        expr->value.u.cast.cardinality = target.cardinality;
         expect(p,TK_RPAREN);
         if (domain && p->status == DB_OK) {
             /* The cast value must satisfy the domain's constraints. */
@@ -2258,6 +2268,34 @@ static void ordered_aggregate(parser_t *p, db_expr_t *expr)
     keys = NULL;
     listagg = expr->aggregate == AGG_LISTAGG;
     median = !strcmp(expr->name, "median");
+    if (expr->aggregate >= AGG_ARRAY_AGG && expr->aggregate <= AGG_INTERSECTION) {
+        /* ARRAY_AGG (value [ORDER BY keys]), COLLECT (value), FUSION and
+         * INTERSECTION (multiset): the order is the keys', else the rows'. */
+        value = expression(p, 0);
+        if (expr->aggregate == AGG_ARRAY_AGG && take_keyword(p, "order")) {
+            expect_keyword(p, "by");
+            keys = window_keys(p, 1);
+        }
+        expect(p, TK_RPAREN);
+        extra = node(p, OP_LITERAL, expr->offset);
+        if (p->status != DB_OK || !value || !extra) return;
+        extra->value.type = DB_NULL;
+        if (expr->aggregate == AGG_ARRAY_AGG) {
+            extra->value.type = DB_INTEGER;
+            extra->value.u.basic.integer = 1;
+        }
+        value->next = extra;
+        expr->left = value;
+        expr->value.u.order = keys;
+        if (take_filter_clause(p)) {
+            expect_keyword(p, "where");
+            expr->right = expression(p, 0);
+            expect(p, TK_RPAREN);
+        }
+        if (p->status == DB_OK && keyword(p, "over"))
+            parse_fail(p, DB_SYNTAX, "collection aggregates cannot be window functions");
+        return;
+    }
     if (listagg) {
         expr->distinct = take_keyword(p, "distinct");
         if (!expr->distinct) take_keyword(p, "all");
@@ -2572,6 +2610,38 @@ static db_expr_t *prefix(parser_t *p)
         expr->base = p->base_columns;
         expr->name = identifier(p);
         if (p->status != DB_OK) return NULL;
+        if (!quoted && (!strcmp(expr->name, "array") || !strcmp(expr->name, "multiset")) &&
+            (p->token == TK_LBRACKET || p->token == TK_LPAREN)) {
+            /* ARRAY [e, ...] | ARRAY (query), MULTISET [...] | MULTISET (query). */
+            int multiset;
+            multiset = !strcmp(expr->name, "multiset");
+            if (p->token == TK_LPAREN) {
+                parser_t look;
+                look = *p;
+                advance(&look);
+                if (starts_query(&look) || keyword(&look, "values")) {
+                    *p = look;
+                    return subquery(p, multiset ? SOURCE_MULTISET : SOURCE_ARRAY, NULL, OP_EQ, offset);
+                }
+                parse_fail(p, DB_SYNTAX, multiset ? "MULTISET ( takes a query" : "ARRAY ( takes a query");
+                return NULL;
+            }
+            advance(p);
+            expr->op = multiset ? OP_MULTISET : OP_ARRAY;
+            expr->name = NULL;
+            expr->index = 0;
+            if (p->token != TK_RBRACKET) {
+                db_expr_t *tail;
+                tail = NULL;
+                while (p->status == DB_OK) {
+                    add_arg(expr, &tail, expression(p, 0));
+                    if (p->token != TK_COMMA) break;
+                    advance(p);
+                }
+            }
+            expect(p, TK_RBRACKET);
+            return p->status == DB_OK ? expr : NULL;
+        }
         if (p->token == TK_DOT) {
             advance(p);
             expr->qualifier = expr->name;
@@ -2642,6 +2712,10 @@ static db_expr_t *prefix(parser_t *p)
                 expr->aggregate = AGG_PERCENTILE_CONT;
             else if (!strcmp(expr->name, "percentile_disc")) expr->aggregate = AGG_PERCENTILE_DISC;
             else if (!strcmp(expr->name, "mode")) expr->aggregate = AGG_MODE;
+            else if (!strcmp(expr->name, "array_agg")) expr->aggregate = AGG_ARRAY_AGG;
+            else if (!strcmp(expr->name, "collect")) expr->aggregate = AGG_COLLECT;
+            else if (!strcmp(expr->name, "fusion")) expr->aggregate = AGG_FUSION;
+            else if (!strcmp(expr->name, "intersection")) expr->aggregate = AGG_INTERSECTION;
             else if (!binary_set_function(expr)) {
                 if (function_call(p, expr)) return p->status == DB_OK ? expr : NULL;
                 parse_fail(p, DB_SYNTAX, "unknown SQL function"); return NULL;
@@ -2810,6 +2884,7 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
         parse_fail(p, DB_LIMIT, "expression nesting limit exceeded"); return NULL;
     }
     p->depth++;
+    op = OP_LITERAL;
     left = first ? first : prefix(p);
     while (p->status == DB_OK) {
         negative = 0;
@@ -2817,7 +2892,8 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
             look = *p;
             advance(&look);
             if (!keyword(&look, "in") && !keyword(&look, "between") && !keyword(&look, "like") &&
-                !keyword(&look,"ilike") && !keyword(&look, "similar") && !keyword(&look, "like_regex"))
+                !keyword(&look,"ilike") && !keyword(&look, "similar") && !keyword(&look, "like_regex") &&
+                !keyword(&look, "member") && !keyword(&look, "submultiset"))
                 break;
             if (minimum > 40) break;
             negative = 1;
@@ -2830,6 +2906,69 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
         if (minimum <= 40 && !negative && period_predicate_follows(p, left)) {
             left = period_predicate(p, left);
             continue;
+        }
+        if (!negative && p->token == TK_LBRACKET) {
+            /* array [position] (6.24): an element; UNNEST reads c[[n]], any
+             * collection's n-th element or NULL. */
+            int unnest;
+            offset = p->start;
+            advance(p);
+            unnest = p->unnesting && p->token == TK_LBRACKET;
+            if (unnest) advance(p);
+            parent = node(p, unnest ? OP_ELEMENT_OR_NULL : OP_ELEMENT_AT, offset);
+            if (!parent) break;
+            tail = NULL;
+            add_arg(parent, &tail, left);
+            add_arg(parent, &tail, expression(p, 0));
+            expect(p, TK_RBRACKET);
+            if (unnest) expect(p, TK_RBRACKET);
+            left = parent;
+            continue;
+        }
+        if (minimum <= 40 && (keyword(p, "member") || keyword(p, "submultiset"))) {
+            /* value [NOT] MEMBER [OF] multiset (8.16), multiset [NOT]
+             * SUBMULTISET [OF] multiset (8.17). */
+            offset = p->start;
+            op = keyword(p, "member") ? OP_MEMBER_OF : OP_SUBMULTISET;
+            advance(p);
+            take_keyword(p, "of");
+            parent = node(p, op, offset);
+            if (!parent) break;
+            tail = NULL;
+            add_arg(parent, &tail, left);
+            add_arg(parent, &tail, expression(p, 41));
+            left = parent;
+            if (negative) {
+                parent = node(p, OP_NOT, offset);
+                if (!parent) break;
+                parent->left = left;
+                left = parent;
+            }
+            continue;
+        }
+        if (!negative && keyword(p, "multiset")) {
+            /* multiset MULTISET {UNION | EXCEPT} [ALL | DISTINCT] multiset,
+             * MULTISET INTERSECT binding tighter (6.40). */
+            int level;
+            look = *p;
+            advance(&look);
+            op = keyword(&look, "union") ? OP_MULTISET_UNION : keyword(&look, "intersect") ? OP_MULTISET_INTERSECT :
+                 keyword(&look, "except") ? OP_MULTISET_EXCEPT : OP_LITERAL;
+            level = op == OP_MULTISET_INTERSECT ? 47 : 46;
+            if (op != OP_LITERAL && minimum <= level) {
+                offset = p->start;
+                *p = look;
+                advance(p);
+                parent = node(p, op, offset);
+                if (!parent) break;
+                parent->value.u.basic.integer = take_keyword(p, "all");
+                if (!parent->value.u.basic.integer) take_keyword(p, "distinct");
+                tail = NULL;
+                add_arg(parent, &tail, left);
+                add_arg(parent, &tail, expression(p, level + 1));
+                left = parent;
+                continue;
+            }
         }
         if (!negative && minimum <= 80 && keyword(p, "at")) {
             /* datetime AT TIME ZONE zone | AT LOCAL (6.33), binding tighter
@@ -2953,6 +3092,23 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
         if (op == OP_IS_NULL) {
             int negated;
             negated = take_keyword(p, "not");
+            if (keyword(p, "a") || keyword(p, "empty")) {
+                /* multiset IS [NOT] A SET (8.19), IS [NOT] EMPTY (8.20). */
+                parent = node(p, keyword(p, "a") ? OP_IS_A_SET : OP_IS_EMPTY, offset);
+                if (parent == NULL) break;
+                if (take_keyword(p, "a")) expect_keyword(p, "set");
+                else advance(p);
+                parent->index = 1;
+                parent->left = left;
+                left = parent;
+                if (negated) {
+                    parent = node(p, OP_NOT, offset);
+                    if (parent == NULL) break;
+                    parent->left = left;
+                    left = parent;
+                }
+                continue;
+            }
             if (take_keyword(p, "distinct")) {
                 expect_keyword(p, "from");
                 op = negated ? OP_NOT_DISTINCT : OP_DISTINCT;
@@ -4268,6 +4424,7 @@ static db_table_t *domain_type(parser_t *p, db_column_t *column)
     column->smallint = def->type.smallint;
     column->precision = def->type.precision;
     column->scale = def->type.scale;
+    column->cardinality = def->type.cardinality;
     column->domain = name;
     depend(p, *found);
     return p->status == DB_OK ? *found : NULL;
@@ -4662,7 +4819,43 @@ static void lob_length(parser_t *p)
     expect(p, TK_RPAREN);
 }
 
+/* type ARRAY [ '[' n ']' ] or type MULTISET (6.1), and type '[' [n] ']':
+ * a collection of the type just read, with its maximum cardinality. */
+static void collection_suffix(parser_t *p, db_column_t *column)
+{
+    int multiset;
+    if (p->status != DB_OK || (!keyword(p, "array") && !keyword(p, "multiset") && p->token != TK_LBRACKET))
+        return;
+    if (db_is_collection(column->type)) {
+        parse_fail(p, DB_TYPE, "a collection's elements cannot be collections"); return;
+    }
+    multiset = keyword(p, "multiset");
+    if (p->token != TK_LBRACKET) advance(p);
+    column->cardinality = 0;
+    if (!multiset && p->token == TK_LBRACKET) {
+        advance(p);
+        if (p->token != TK_RBRACKET) {
+            if (p->status == DB_OK && (p->token != TK_NUMBER || !p->number ||
+                                       p->number > (unsigned long)DB_MAX_CARDINALITY)) {
+                parse_fail(p, DB_RANGE, "an array's maximum cardinality is 1 to 1048576"); return;
+            }
+            column->cardinality = (long)p->number;
+            advance(p);
+        }
+        expect(p, TK_RBRACKET);
+    }
+    column->type = (db_type_t)((multiset ? DB_MULTISET : DB_ARRAY) + column->type);
+}
+
+static void base_column_type(parser_t *p, db_column_t *column);
+
 static void column_type(parser_t *p, db_column_t *column)
+{
+    base_column_type(p, column);
+    collection_suffix(p, column);
+}
+
+static void base_column_type(parser_t *p, db_column_t *column)
 {
     if (scalar_target_type(p, column)) {
         /* A bare INTERVAL column is INTERVAL DAY TO SECOND. */
@@ -5728,6 +5921,7 @@ typedef struct assignment {
     int multiple, query;
     parser_t mark;                 /* The row subquery's opening parenthesis. */
     db_derived_t *first;           /* Its first copy, whose parameters bind. */
+    db_expr_t *subscript;          /* SET a[i] = v: the position. */
 } assignment_t;
 
 static size_t assignment_targets(parser_t *p, assignment_t *row, char **names, size_t *offsets)
@@ -5738,6 +5932,11 @@ static size_t assignment_targets(parser_t *p, assignment_t *row, char **names, s
     if (p->token != TK_LPAREN) {
         offsets[0] = p->start;
         names[0] = identifier(p);
+        if (p->status == DB_OK && p->token == TK_LBRACKET) {
+            advance(p);
+            row->subscript = expression(p, 0);
+            expect(p, TK_RBRACKET);
+        }
         expect(p, TK_EQ);
         return p->status == DB_OK;
     }
@@ -5759,6 +5958,22 @@ static size_t assignment_targets(parser_t *p, assignment_t *row, char **names, s
     row->multiple = 1;
     row->query = !ctor && (starts_query(p) || keyword(p, "values"));
     return n;
+}
+
+/* SET a[i] = v (14.15): the array a with element i replaced by v. */
+static db_expr_t *element_assignment(parser_t *p, assignment_t *row, char *name, db_expr_t *value, size_t offset)
+{
+    db_expr_t *assign, *column, *tail;
+    if (!row->subscript || !value || p->status != DB_OK) return value;
+    assign = node(p, OP_ARRAY_ASSIGN, offset);
+    column = node(p, OP_COLUMN, offset);
+    if (!assign || !column) return NULL;
+    column->name = name;
+    tail = NULL;
+    add_arg(assign, &tail, column);
+    add_arg(assign, &tail, row->subscript);
+    add_arg(assign, &tail, value);
+    return assign;
 }
 
 /* Before the i-th element of a row value constructor. */
@@ -5833,6 +6048,7 @@ static void modify_rows(parser_t *p, db_kind_t kind)
                 target.name = names[i];
                 expr = row.query ? row_field(p, &row, i, n) :
                        assigned_value(p, &row, i) ? write_expression(p) : NULL;
+                expr = element_assignment(p, &row, names[i], expr, offsets[i]);
                 if (p->status != DB_OK) break;
                 if (ds_vec_size(&p->stmt->targets) == DB_MAX_COLUMNS) {
                     parse_fail(p, DB_LIMIT, "too many assignments"); break;
@@ -6333,7 +6549,8 @@ static db_expr_t *subquery(parser_t *p, db_source_kind_t kind, db_expr_t *arg,
                        width ? "subquery and row widths differ" : "subquery must return one column");
             return NULL;
         }
-        label = kind == SOURCE_SCALAR ? "SCALAR" : kind == SOURCE_ALL ? "ALL" : "ANY";
+        label = kind == SOURCE_SCALAR ? "SCALAR" : kind == SOURCE_ALL ? "ALL" : kind == SOURCE_ARRAY ? "ARRAY" :
+                kind == SOURCE_MULTISET ? "MULTISET" : "ANY";
         if (kind == SOURCE_SCALAR) d->query->batch_capacity = 1;
         names = positional_names(p, columns);
         if (names) p->status = db_derived_schema(d, label, names, columns);
@@ -6837,6 +7054,201 @@ static db_derived_t *renamed_relation(parser_t *p, const char *name, db_info_kin
     if (d->query->uses_clock) p->stmt->uses_clock = 1;
     p->status = db_derived_schema(d, alias, names, n);
     return p->status == DB_OK ? d : NULL;
+}
+
+/* UNNEST ( collection, ... ) next. */
+static int unnest_follows(const parser_t *p)
+{
+    parser_t look;
+    if (!keyword(p, "unnest")) return 0;
+    look = *p;
+    advance(&look);
+    return look.token == TK_LPAREN;
+}
+
+/* Append text, its double quotes doubled when quote is set. */
+static char *append_text(char *at, const char *text, size_t size, int quote)
+{
+    size_t i;
+    if (quote) *at++ = '"';
+    for (i = 0; i < size; i++) {
+        if (quote && text[i] == '"') *at++ = '"';
+        *at++ = text[i];
+    }
+    if (quote) *at++ = '"';
+    *at = '\0';
+    return at;
+}
+
+static char *append_word(char *at, const char *text)
+{
+    return append_text(at, text, strlen(text), 0);
+}
+
+/* Where UNNEST's operands are in the query it is read as, and in the
+ * statement's own text. */
+typedef struct unnest_map {
+    size_t count, start;
+    size_t at[DB_MAX_COLUMNS], begin[DB_MAX_COLUMNS], size[DB_MAX_COLUMNS];
+} unnest_map_t;
+
+static size_t unnest_offset(const unnest_map_t *m, size_t offset)
+{
+    size_t i;
+    for (i = 0; i < m->count; i++)
+        if (offset >= m->at[i] && offset < m->at[i] + m->size[i]) return m->begin[i] + offset - m->at[i];
+    return m->start;
+}
+
+/* Errors in the rewritten query, and its references to other FROM items or
+ * outer queries, point into the operands as the statement wrote them. */
+static void unnest_offsets(db_stmt_t *s, const unnest_map_t *m)
+{
+    db_derived_t *d;
+    db_outer_ref_t *ref;
+    db_program_t *program;
+    db_instruction_t *ins;
+    size_t i, j;
+    for (i = 0; i < ds_vec_size(&s->outer_refs); i++) {
+        ref = (db_outer_ref_t *)ds_vec_at(&s->outer_refs, i);
+        ref->offset = unnest_offset(m, ref->offset);
+    }
+    for (i = 0; i < ds_vec_size(&s->programs); i++) {
+        program = *(db_program_t **)ds_vec_at(&s->programs, i);
+        for (j = 0; j < ds_vec_size(&program->code); j++) {
+            ins = (db_instruction_t *)ds_vec_at(&program->code, j);
+            ins->offset = unnest_offset(m, ins->offset);
+        }
+    }
+    for (d = s->sources; d; d = d->next) if (d->query) unnest_offsets(d->query, m);
+}
+
+/* UNNEST (c1, ...) [WITH ORDINALITY] [[AS] alias [(names)]] (7.6): the
+ * collections' elements side by side, the shorter ones padded with NULLs,
+ * then their position. It is read as the derived table
+ *   (SELECT (c1)[[n]], ..., n FROM generate_series(1, GREATEST(
+ *    COALESCE(CARDINALITY(c1), 0), ..., 0)) AS "unnest positions"(n))
+ * which, like LATERAL, may read the FROM items before it. */
+static db_derived_t *unnest_source(parser_t *p, char **alias)
+{
+    size_t begin[DB_MAX_COLUMNS], end[DB_MAX_COLUMNS], n, depth, start, size, i, width;
+    char *names[DB_MAX_COLUMNS], *text, *at, label[80];
+    unnest_map_t map;
+    parser_t q;
+    db_derived_t *d;
+    int ordinality;
+    start = p->start;
+    advance(p);
+    expect(p, TK_LPAREN);
+    n = depth = 0;
+    begin[0] = p->start;
+    while (p->status == DB_OK && p->token != TK_END) {
+        if (p->token == TK_LPAREN || p->token == TK_LBRACKET) depth++;
+        else if (depth && (p->token == TK_RPAREN || p->token == TK_RBRACKET)) depth--;
+        else if (!depth && (p->token == TK_COMMA || p->token == TK_RPAREN)) {
+            if (n == DB_MAX_COLUMNS - 1) { parse_fail(p, DB_LIMIT, "too many UNNEST operands"); return NULL; }
+            end[n] = p->start;
+            if (end[n] == begin[n]) { parse_fail(p, DB_SYNTAX, "expected an UNNEST operand"); return NULL; }
+            n++;
+            if (p->token == TK_RPAREN) break;
+            advance(p);
+            begin[n] = p->start;
+            continue;
+        }
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+    ordinality = 0;
+    if (keyword(p, "with")) {
+        parser_t look;
+        look = *p;
+        advance(&look);
+        if (keyword(&look, "ordinality")) { *p = look; advance(p); ordinality = 1; }
+    }
+    if (p->status != DB_OK) return NULL;
+    *alias = table_alias(p);
+    width = n + (size_t)ordinality;
+    if (p->status == DB_OK && p->token == TK_LPAREN) {
+        if (derived_names(p, names) != width) {
+            if (p->status == DB_OK) parse_fail(p, DB_SYNTAX, "UNNEST names differ in number from its columns");
+            return NULL;
+        }
+    } else {
+        for (i = 0; i < width; i++) {
+            if (i == n) strcpy(label, "ordinality");
+            else if (n == 1) strcpy(label, "unnest");
+            else sprintf(label, "unnest%lu", (unsigned long)(i + 1));
+            names[i] = db_arena_copy(p->stmt, label, strlen(label));
+            if (!names[i]) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+        }
+    }
+    if (!*alias) *alias = db_arena_copy(p->stmt, "unnest", 6);
+    if (p->status != DB_OK || !*alias) {
+        if (p->status == DB_OK) p->status = db_alloc_error(p->stmt->db);
+        return NULL;
+    }
+    /* Each operand is evaluated once, in a one-row derived table that the
+     * positions read laterally. */
+    size = 400 + 2 * strlen(*alias);
+    for (i = 0; i < n; i++) size += (end[i] - begin[i]) + 120;
+    for (i = 0; i < width; i++) size += 2 * strlen(names[i]) + 4;
+    text = (char *)db_arena_alloc(p->stmt, size);
+    if (!text) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    at = append_word(text, "(SELECT ");
+    for (i = 0; i < n; i++) {
+        sprintf(label, "%s(\"unnest value %lu\")", i ? ", " : "", (unsigned long)(i + 1));
+        at = append_word(at, label);
+        at = append_word(at, "[[\"unnest position\"]]");
+    }
+    if (ordinality) at = append_word(at, ", \"unnest position\"");
+    at = append_word(at, " FROM (SELECT ");
+    map.count = n;
+    map.start = start;
+    for (i = 0; i < n; i++) {
+        at = append_word(at, i ? ", (" : "(");
+        map.at[i] = (size_t)(at - text);
+        map.begin[i] = begin[i];
+        map.size[i] = end[i] - begin[i];
+        at = append_text(at, p->sql + begin[i], end[i] - begin[i], 0);
+        sprintf(label, ") AS \"unnest value %lu\"", (unsigned long)(i + 1));
+        at = append_word(at, label);
+    }
+    at = append_word(at, ") AS \"unnest values\", LATERAL (SELECT \"unnest position\" FROM "
+                         "generate_series(1, GREATEST(");
+    for (i = 0; i < n; i++) {
+        sprintf(label, "COALESCE(CARDINALITY(\"unnest value %lu\"), 0), ", (unsigned long)(i + 1));
+        at = append_word(at, label);
+    }
+    at = append_word(at, "0)) AS \"unnest series\"(\"unnest position\")) AS \"unnest positions\") AS ");
+    at = append_text(at, *alias, strlen(*alias), 1);
+    at = append_word(at, " (");
+    for (i = 0; i < width; i++) {
+        if (i) at = append_word(at, ", ");
+        at = append_text(at, names[i], strlen(names[i]), 1);
+    }
+    append_word(at, ")");
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = text;
+    q.size = strlen(text);
+    q.query_depth = p->query_depth;
+    q.queries = p->queries;
+    q.scope = p->scope;
+    q.replacing = p->replacing;
+    q.in_function = p->in_function;
+    q.correlate = p->correlate;
+    q.unnesting = 1;
+    advance(&q);
+    d = derived_source(&q, alias, 0, 0);
+    if (q.status == DB_OK && q.token != TK_END) parse_fail(&q, DB_SYNTAX, "invalid UNNEST");
+    p->queries = q.queries;
+    if (q.status != DB_OK) {
+        p->stmt->db->error.offset = unnest_offset(&map, p->stmt->db->error.offset);
+        p->status = q.status;
+        return NULL;
+    }
+    unnest_offsets(d->query, &map);
+    return d;
 }
 
 /* A relation name, possibly qualified, then FOR (SYSTEM_TIME). */
@@ -7723,8 +8135,19 @@ static void from_clause(parser_t *p)
         match_source(p);
         if (p->status != DB_OK) return;
     } else {
-        if (p->token == TK_LPAREN || delta_follows(p)) {
-            s->left_derived = p->token == TK_LPAREN ? derived_source(p, &s->alias, 0, 0) : delta_source(p, &s->alias);
+        if (unnest_follows(p) || p->token == TK_LPAREN) {
+            /* A derived table reads no other FROM item here, but may read
+             * the queries around this one. */
+            p->correlate = 1;
+            s->left_derived = p->token == TK_LPAREN ? derived_source(p, &s->alias, 0, 0) : unnest_source(p, &s->alias);
+            p->correlate = 0;
+            if (p->status != DB_OK) return;
+            s->table_name = s->alias;
+            s->left_refs = outer_operands(p, s->left_derived, NULL);
+            if (p->status != DB_OK) return;
+            if (!s->left_derived->correlated) s->left_refs = NULL;
+        } else if (delta_follows(p)) {
+            s->left_derived = delta_source(p, &s->alias);
             if (p->status != DB_OK) return;
             s->table_name = s->alias;
         } else {
@@ -7782,7 +8205,7 @@ static void from_clause(parser_t *p)
         }
     }
     while (p->status == DB_OK) {
-        int comma;
+        int comma, lateral;
         memset(&join, 0, sizeof(join));
         join.probe = join.hash_column = DB_NONE;
         /* A comma-separated FROM item is a CROSS JOIN, evaluated left-deep. */
@@ -7818,7 +8241,27 @@ static void from_clause(parser_t *p)
             return;
         }
         if (!comma) expect_keyword(p, "join");
-        if (take_keyword(p, "lateral")) {
+        lateral = take_keyword(p, "lateral");
+        if (unnest_follows(p)) {
+            /* UNNEST reads the FROM items before it, as LATERAL does, but
+             * after RIGHT, FULL or NATURAL JOIN only the queries around. */
+            int closed;
+            closed = join.kind == JOIN_RIGHT || join.kind == JOIN_FULL || join.natural;
+            if (closed && lateral) {
+                parse_fail(p, DB_SYNTAX, "LATERAL cannot follow RIGHT, FULL or NATURAL JOIN"); return;
+            }
+            p->correlate = 1;
+            join.derived = unnest_source(p, &join.alias);
+            p->correlate = 0;
+            if (p->status != DB_OK) return;
+            join.name = join.alias;
+            join.lateral_refs = outer_operands(p, join.derived, NULL);
+            if (p->status != DB_OK) return;
+            if (join.derived->correlated) {
+                join.lateral_stale = 1;
+                join.enclosing = closed;
+            } else join.lateral_refs = NULL;
+        } else if (lateral) {
             if (p->token != TK_LPAREN) { parse_fail(p, DB_SYNTAX, "LATERAL requires a derived table"); return; }
             if (join.kind == JOIN_RIGHT || join.kind == JOIN_FULL || join.natural) {
                 parse_fail(p, DB_SYNTAX, "LATERAL cannot follow RIGHT, FULL or NATURAL JOIN"); return;
@@ -7832,8 +8275,20 @@ static void from_clause(parser_t *p)
             join.lateral_refs = outer_operands(p, join.derived, NULL);
             if (p->status != DB_OK) return;
             join.lateral_stale = 1;
-        } else if (p->token == TK_LPAREN || delta_follows(p)) {
-            join.derived = p->token == TK_LPAREN ? derived_source(p, &join.alias, 0, 0) : delta_source(p, &join.alias);
+        } else if (p->token == TK_LPAREN) {
+            /* Not LATERAL: the derived table reads the queries around this
+             * one, never the FROM items beside it. */
+            p->correlate = 1;
+            join.derived = derived_source(p, &join.alias, 0, 0);
+            p->correlate = 0;
+            if (p->status != DB_OK) return;
+            join.name = join.alias;
+            join.lateral_refs = outer_operands(p, join.derived, NULL);
+            if (p->status != DB_OK) return;
+            if (join.derived->correlated) join.lateral_stale = join.enclosing = 1;
+            else join.lateral_refs = NULL;
+        } else if (delta_follows(p)) {
+            join.derived = delta_source(p, &join.alias);
             if (p->status != DB_OK) return;
             join.name = join.alias;
         } else if (look_system_time(p)) {
@@ -9060,6 +9515,7 @@ static void merge_action(parser_t *p, db_merge_clause_t *clause)
             size_t offsets[DB_MAX_COLUMNS], n, i;
             assignment_t row;
             n = assignment_targets(p, &row, names, offsets);
+            if (row.subscript) { parse_fail(p, DB_SYNTAX, "MERGE cannot assign an array element"); return; }
             for (i = 0; i < n && p->status == DB_OK; i++) {
                 db_expr_t *value;
                 if (clause->count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many SET targets"); return; }
@@ -9178,6 +9634,7 @@ static void conflict_update(parser_t *p)
             assign->target = names[i];
             assign->expr = row.query ? row_field(p, &row, i, n) :
                            assigned_value(p, &row, i) ? write_expression(p) : NULL;
+            assign->expr = element_assignment(p, &row, names[i], assign->expr, offsets[i]);
             *next = assign;
             next = &assign->next;
         }

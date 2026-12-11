@@ -179,6 +179,12 @@ static void write_cell(snapshot_stream_t *s, const db_column_t *column, const db
 {
     unsigned char buf[4];
     write_byte(s, cell->type != DB_NULL);
+    if (db_is_collection(cell->type)) {
+        /* A collection's encoding is portable as it is (collection.c). */
+        write_u32(s, cell->u.basic.text.size);
+        write_bytes(s, cell->u.basic.text.data, cell->u.basic.text.size);
+        return;
+    }
     switch (cell->type) {
     case DB_BIGINT: {
         db_key_t key;
@@ -218,7 +224,7 @@ static void write_cell(snapshot_stream_t *s, const db_column_t *column, const db
     case DB_TEXT: case DB_BINARY:
         write_u32(s, cell->u.basic.text.size);
         write_bytes(s, cell->u.basic.text.data, cell->u.basic.text.size); break;
-    case DB_NULL: break;
+    case DB_NULL: case DB_ARRAY: case DB_MULTISET: break;
     }
 }
 
@@ -346,11 +352,13 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
                            ds_vec_size(&table->generated) || ds_vec_size(&table->foreign_keys) ||
                            ds_vec_size(&table->indexes) || table->primary_name || table->period_name) ?
                           COLUMN_CHECKS : 0));
-        if (col->type == DB_DECIMAL || db_is_interval(col->type)) {
+        if (db_base_type(col->type) == DB_DECIMAL || db_is_interval(db_base_type(col->type))) {
             write_byte(s,col->precision); write_byte(s,col->scale);
-        } else if (db_zoneless(col->type) == DB_TIME || db_zoneless(col->type) == DB_TIMESTAMP) write_byte(s,col->precision);
+        } else if (db_zoneless(db_base_type(col->type)) == DB_TIME ||
+                   db_zoneless(db_base_type(col->type)) == DB_TIMESTAMP) write_byte(s,col->precision);
         if (col->char_limit)
             write_u32(s, col->char_limit > 0 ? (size_t)col->char_limit : 0);
+        if (db_is_collection(col->type)) write_u32(s, (size_t)col->cardinality);
         if (col->domain) { write_name(s, col->domain); write_byte(s, col->domain_default); }
     }
     for (i = 0; i < width; i++) {
@@ -587,6 +595,12 @@ static void read_cell(snapshot_stream_t *s, const db_column_t *col, db_value_t *
     if (present > 1 || (!present && col->not_null)) { corrupt(s); return; }
     if (!present) return;
     cell->type = col->type;
+    if (db_is_collection(col->type)) {
+        read_text(s, &cell->u.basic.text);
+        if (s->status == DB_OK && !db_collection_valid(col->type, cell->u.basic.text.data, cell->u.basic.text.size))
+            corrupt(s);
+        return;
+    }
     switch (col->type) {
     case DB_BIGINT: {
         db_key_t key;
@@ -693,7 +707,7 @@ static void read_cell(snapshot_stream_t *s, const db_column_t *col, db_value_t *
              (col->fixed_char && cell->u.basic.text.size != (unsigned long)col->char_limit)))
             corrupt(s);
         break;
-    case DB_NULL: corrupt(s); break;
+    case DB_NULL: case DB_ARRAY: case DB_MULTISET: corrupt(s); break;
     }
 }
 
@@ -707,7 +721,7 @@ static void skip_cell(snapshot_stream_t *s, const db_column_t *col)
     present = read_byte(s);
     if (!present) return;
     if (present != 1) { corrupt(s); return; }
-    switch (col->type) {
+    switch (db_is_collection(col->type) ? DB_TEXT : col->type) {
     case DB_TEXT: case DB_BINARY:
         bytes = read_u32(s);
         if (bytes > (size_t)-1) { corrupt(s); return; }
@@ -2172,7 +2186,7 @@ static void read_view(snapshot_stream_t *s, const char *name)
     for (i = 0; i < width && s->status == DB_OK; i++) {
         read_name(s, names[i]);
         cols[i].type = (db_type_t)read_byte(s);
-        if (cols[i].type > DB_LAST_TYPE) { corrupt(s); return; }
+        if (cols[i].type != DB_NULL && !db_valid_column_type(cols[i].type)) { corrupt(s); return; }
         for (j = 0; j < i; j++)
             if (!strcmp(names[i], names[j])) { corrupt(s); return; }
         cols[i].name = names[i];
@@ -2253,36 +2267,44 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
         cols[i].has_default = cols[i].clock_default || (flags & COLUMN_DEFAULT) != 0;
         flags &= ~(COLUMN_CLOCK_DEFAULT | COLUMN_DEFAULT);
         cols[i].smallint = (flags & COLUMN_SMALLINT) != 0;
-        if (cols[i].smallint && type != DB_INTEGER) { corrupt(s); return; }
+        if (cols[i].smallint && db_base_type(type) != DB_INTEGER) { corrupt(s); return; }
         flags &= ~COLUMN_SMALLINT;
         cols[i].char_limit = 0;
         cols[i].fixed_char = (flags & COLUMN_CHAR) != 0;
         if (flags & (COLUMN_CHAR | COLUMN_VARCHAR)) {
             unsigned long limit;
-            if (!db_is_string(type) || (cols[i].fixed_char && (flags & COLUMN_VARCHAR))) { corrupt(s); return; }
+            if ((db_base_type(type) != DB_TEXT && db_base_type(type) != DB_BINARY) ||
+                (cols[i].fixed_char && (flags & COLUMN_VARCHAR))) { corrupt(s); return; }
             limit = read_u32(s);
             if (limit > DB_INTEGER_MAX || (cols[i].fixed_char && !limit)) { corrupt(s); return; }
             cols[i].char_limit = limit ? (long)limit : -1;
             flags &= ~(COLUMN_CHAR | COLUMN_VARCHAR);
         }
         cols[i].precision = cols[i].scale = 0;
-        if (db_zoneless(type) == DB_TIME || db_zoneless(type) == DB_TIMESTAMP) {
+        if (!db_valid_column_type(type)) { corrupt(s); return; }
+        if (db_zoneless(db_base_type(type)) == DB_TIME || db_zoneless(db_base_type(type)) == DB_TIMESTAMP) {
             cols[i].precision = (unsigned char)read_byte(s);
             if (cols[i].precision > 6) { corrupt(s); return; }
         }
-        if (type == DB_DECIMAL) {
+        if (db_base_type(type) == DB_DECIMAL) {
             cols[i].precision = (unsigned char)read_byte(s);
             cols[i].scale = (unsigned char)read_byte(s);
             if (!cols[i].precision || cols[i].precision > DB_PRECISION ||
                 cols[i].scale > cols[i].precision) { corrupt(s); return; }
         }
-        if (db_is_interval(type)) {
+        if (db_is_interval(db_base_type(type))) {
             cols[i].precision = (unsigned char)read_byte(s);
             cols[i].scale = (unsigned char)read_byte(s);
-            if (!valid_qualifier(type, cols[i].precision, cols[i].scale)) { corrupt(s); return; }
+            if (!valid_qualifier(db_base_type(type), cols[i].precision, cols[i].scale)) { corrupt(s); return; }
+        }
+        if (db_is_collection(type)) {
+            unsigned long cardinality;
+            cardinality = read_u32(s);
+            if (cardinality > (unsigned long)DB_MAX_CARDINALITY) { corrupt(s); return; }
+            cols[i].cardinality = (long)cardinality;
         }
         if (cols[i].domain) read_domain(s, &cols[i]);
-        if (type < DB_INTEGER || type > DB_LAST_TYPE || (flags != 0 && flags != 1 && flags != 3) ||
+        if (!db_valid_column_type(type) || (flags != 0 && flags != 1 && flags != 3) ||
             (flags == 3 && ((type != DB_INTEGER && type != DB_BIGINT) || primary))) { corrupt(s); return; }
         for (j = 0; j < i; j++)
             if (strcmp(names[i], names[j]) == 0) { corrupt(s); return; }
@@ -2439,10 +2461,12 @@ static void write_column_def(snapshot_stream_t *s, const db_column_t *col, const
                (col->fixed_char ? COLUMN_CHAR : col->char_limit ? COLUMN_VARCHAR : 0) |
                (col->smallint ? COLUMN_SMALLINT : 0) |
                (col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0));
-    if (col->type == DB_DECIMAL || db_is_interval(col->type)) {
+    if (db_base_type(col->type) == DB_DECIMAL || db_is_interval(db_base_type(col->type))) {
         write_byte(s, col->precision); write_byte(s, col->scale);
-    } else if (db_zoneless(col->type) == DB_TIME || db_zoneless(col->type) == DB_TIMESTAMP) write_byte(s, col->precision);
+    } else if (db_zoneless(db_base_type(col->type)) == DB_TIME ||
+               db_zoneless(db_base_type(col->type)) == DB_TIMESTAMP) write_byte(s, col->precision);
     if (col->char_limit) write_u32(s, col->char_limit > 0 ? (size_t)col->char_limit : 0);
+    if (db_is_collection(col->type)) write_u32(s, (size_t)col->cardinality);
     if (col->domain) { write_name(s, col->domain); write_byte(s, col->domain_default); }
 }
 
@@ -2456,7 +2480,7 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
     if (s->status != DB_OK) return;
     if (type & COLUMN_DOMAIN) col->domain = domain;
     type &= ~COLUMN_DOMAIN;
-    if (type < DB_INTEGER || type > DB_LAST_TYPE || (flags & 2)) { corrupt(s); return; }
+    if (!db_valid_column_type(type) || (flags & 2)) { corrupt(s); return; }
     col->name = name;
     col->type = (db_type_t)type;
     col->not_null = flags & 1;
@@ -2464,7 +2488,8 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
     col->clock_default = (flags & COLUMN_CLOCK_DEFAULT) != 0;
     col->has_default = col->clock_default || (flags & COLUMN_DEFAULT) != 0;
     col->fixed_char = (flags & COLUMN_CHAR) != 0;
-    if ((col->smallint && type != DB_INTEGER) || (col->clock_default && !db_is_temporal(type))) {
+    type = db_base_type(type);
+    if ((col->smallint && type != DB_INTEGER) || (col->clock_default && !db_is_temporal(col->type))) {
         corrupt(s); return;
     }
     if (type == DB_DECIMAL) {
@@ -2480,10 +2505,15 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
         if (col->precision > 6) corrupt(s);
     }
     if (flags & (COLUMN_CHAR | COLUMN_VARCHAR)) {
-        if (!db_is_string(type)) { corrupt(s); return; }
+        if (type != DB_TEXT && type != DB_BINARY) { corrupt(s); return; }
         limit = read_u32(s);
         if (limit > DB_INTEGER_MAX || (col->fixed_char && !limit)) { corrupt(s); return; }
         col->char_limit = limit ? (long)limit : -1;
+    }
+    if (db_is_collection(col->type)) {
+        limit = read_u32(s);
+        if (limit > (unsigned long)DB_MAX_CARDINALITY) { corrupt(s); return; }
+        col->cardinality = (long)limit;
     }
     if (col->domain) read_domain(s, col);
 }

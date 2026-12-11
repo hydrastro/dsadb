@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.95.0"
+#define DB_VERSION "0.96.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -28,7 +28,10 @@ typedef enum db_type {
     DB_DATE = 6, DB_TIME = 7, DB_TIMESTAMP = 8, DB_DOUBLE = 9,
     DB_INTERVAL_YM = 10, DB_INTERVAL_DT = 11,  /* INTERVAL YEAR TO MONTH, INTERVAL DAY TO SECOND */
     DB_BINARY = 12,                            /* BINARY, VARBINARY and BLOB: octet strings */
-    DB_TIME_TZ = 13, DB_TIMESTAMP_TZ = 14      /* TIME and TIMESTAMP WITH TIME ZONE */
+    DB_TIME_TZ = 13, DB_TIMESTAMP_TZ = 14,     /* TIME and TIMESTAMP WITH TIME ZONE */
+    /* Collections: DB_ARRAY + t is an array of t, DB_MULTISET + t a
+     * multiset of t (t is DB_NULL for an empty constructor's elements). */
+    DB_ARRAY = 64, DB_MULTISET = 96
 } db_type_t;
 
 typedef struct db_text {
@@ -45,7 +48,8 @@ typedef struct db_text {
  * are exact, NUL-terminated base-ten strings with the reported scale. DOUBLE
  * views are the shortest base-ten strings that strtod converts back to the
  * same IEEE 754 binary64 value. Interval views are [-]Y-M for year-month and
- * [-][D ]HH:MM:SS[.ffffff] for day-time intervals. The unused pointer is NULL. */
+ * [-][D ]HH:MM:SS[.ffffff] for day-time intervals. A collection's view is
+ * an encoding read with db_collection_next. The unused pointer is NULL. */
 typedef struct db_vector {
     db_type_t type;
     const unsigned char *valid;
@@ -174,6 +178,17 @@ db_status_t db_visit_snapshot_stats(const db_config_t *config, const char *path,
     void *user, db_memory_stats_t *memory);
 /* Close discards an open transaction. BUSY leaves a handle with outstanding statements alive. */
 db_status_t db_close(db_t *db);
+/* Elements of a collection's view (a vector of type DB_ARRAY + t or
+ * DB_MULTISET + t), in order: start with *offset 0; each call reads the
+ * element at *offset, advances it and returns 1, or returns 0 after the
+ * last. The element is given as a vector of type t would give it: *valid,
+ * then *integer (INTEGER and BOOLEAN) or *text, which points into the
+ * view (TEXT, BINARY) or into buffer (other types). */
+#define DB_ELEMENT_BUFFER 64
+size_t db_collection_size(const db_text_t *view);
+int db_collection_next(const db_text_t *view, db_type_t element_type, size_t *offset, int *valid,
+                       long *integer, db_text_t *text, char buffer[DB_ELEMENT_BUFFER]);
+
 const db_error_t *db_last_error(const db_t *db);
 void db_memory_stats(const db_t *db, db_memory_stats_t *out);
 /* Logical GROUP BY, ORDER BY and SELECT DISTINCT run size for future prepares. Zero keeps sorts in memory. */
@@ -225,6 +240,11 @@ db_status_t db_bind_text(db_stmt_t *stmt, size_t parameter,
 /* A binary string (BINARY, VARBINARY, BLOB): bytes octets, copied. */
 db_status_t db_bind_blob(db_stmt_t *stmt, size_t parameter,
                          const void *data, size_t bytes);
+/* Bind an array (DB_ARRAY + t) or multiset (DB_MULTISET + t) of count
+ * elements given as a vector of type t, the way results are returned:
+ * valid[i], then integers (INTEGER and BOOLEAN) or texts (other types). */
+db_status_t db_bind_collection(db_stmt_t *stmt, size_t parameter, db_type_t type,
+                               const db_vector_t *elements, size_t count);
 db_status_t db_clear_bindings(db_stmt_t *stmt);
 
 /* execute restarts the statement and retains bindings and compatible result

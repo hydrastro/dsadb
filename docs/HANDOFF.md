@@ -1,3 +1,26 @@
+# Continuing from 0.95.0
+
+Collections: types are `DB_ARRAY + element` and `DB_MULTISET + element`
+(`db_is_array`, `db_is_multiset`, `db_element_type`; element 0 means not
+yet known, as in `ARRAY[]`). `db_is_string` includes them, so payload
+ownership, spills and hashing follow strings; anything that needs the
+elements goes through collection.c: `db_collection_unpack` / `_pack`
+(multisets are sorted when packed), `_compare` (ORDER BY, keys),
+`_equal` (three-valued), `_hash`, `_assign` (store assignment, with the
+column's `cardinality`), `_cast`, `_function` (every OP_ARRAY ..
+OP_ARRAY_ASSIGN), and the collector used by the aggregates
+(ordered.c, `finish_collection`). ARRAY_AGG's extra input is the
+constant 1 so a NULL element survives where FILTER's NULL does not.
+UNNEST is `unnest_source` in sql.c: it rewrites itself into a derived
+table and parses that with a sub-parser (`unnesting` makes `c[[n]]`
+OP_ELEMENT_OR_NULL), mapping offsets back with `unnest_offsets`. Derived
+tables read enclosing queries: the first FROM item's outer references are
+`stmt->left_refs`/`left_programs` (bound by `bind_left_refs`, evaluated by
+`enclosed_source` before materializing), a later one's are lateral
+references with `join.enclosing` set, so `bind_enclosing` sends them
+past the FROM clause. Not done: collections of collections, row types,
+UNNEST typing a bare parameter, collation of string elements.
+
 # Continuing from 0.94.0
 
 Schemas: keys are `schema.name` (public objects keep bare keys) and a

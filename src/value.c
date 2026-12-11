@@ -19,6 +19,18 @@ db_status_t db_aggregate_type(db_t *db, db_aggregate_kind_t kind, int result,
         *out = kind <= AGG_HYPOTHETICAL_DENSE_RANK ? DB_BIGINT : DB_DOUBLE;
         return DB_OK;
     }
+    if (kind == AGG_ARRAY_AGG || kind == AGG_COLLECT) {
+        if (db_is_collection(result) || result == DB_PAIR)
+            return db_fail(db, DB_TYPE, offset, "a collection's elements cannot be collections");
+        *out = (kind == AGG_ARRAY_AGG ? DB_ARRAY : DB_MULTISET) + (result == DB_UNKNOWN ? DB_NULL : result);
+        return DB_OK;
+    }
+    if (kind == AGG_FUSION || kind == AGG_INTERSECTION) {
+        if (!db_is_multiset(result) && result != DB_NULL && result != DB_UNKNOWN)
+            return db_fail(db, DB_TYPE, offset, "FUSION and INTERSECTION aggregate multisets");
+        *out = db_is_multiset(result) ? result : DB_MULTISET;
+        return DB_OK;
+    }
     if (kind == AGG_LISTAGG) {
         if (!accepts(result, DB_TEXT)) return db_fail(db, DB_TYPE, offset, "LISTAGG requires character input");
         *out = DB_TEXT;
@@ -106,6 +118,8 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
         else if (ins->op == OP_SET_FIELD) result = stmt->compound->types[ins->index];
         else if (ins->op == OP_COLUMN || ins->op == OP_ROW_ID) {
             result = ins->value.type;
+            /* A derived column typed by later correlation (db_correlate_types). */
+            if (result == DB_UNKNOWN && ins->op == OP_COLUMN) result = db_slot_type(stmt, ins->index);
         } else if (ins->op == OP_GROUP) {
             db_group_key_t *group;
             group = (db_group_key_t *)ds_vec_at(&stmt->groups, ins->index);
@@ -153,6 +167,8 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                 if (a != b && a != DB_NULL && b != DB_NULL &&
                     a != DB_UNKNOWN && b != DB_UNKNOWN && !db_comparable_types(a, b))
                     return db_fail(stmt->db, DB_TYPE, ins->offset, "comparison operands have different types");
+                if ((db_is_collection(a) || db_is_collection(b)) && ins->op >= OP_LT && ins->op <= OP_GE)
+                    return db_fail(stmt->db, DB_TYPE, ins->offset, "arrays and multisets compare only for equality");
                 result = DB_BOOLEAN;
             } else if (db_interval_arithmetic_type(ins->op, a, b) >= 0) {
                 result = db_interval_arithmetic_type(ins->op, a, b);
@@ -262,6 +278,7 @@ int db_compare_values(const db_value_t *a, const db_value_t *b)
         return (x > y) - (x < y);
     }
     if (db_is_wide(a->type) || db_is_wide(b->type) || db_is_interval(a->type)) return db_numeric_compare(a,b);
+    if (db_is_collection(a->type)) return db_collection_compare(a, b);
     if (db_is_temporal(a->type)) {
         if (a->u.temporal.day != b->u.temporal.day)
             return a->u.temporal.day < b->u.temporal.day ? -1 : 1;
@@ -368,6 +385,8 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
             return db_fail(db, DB_RANGE, offset, "INTEGER overflow");
         out->type = DB_INTEGER;
         out->u.basic.integer = op == OP_NEG ? -a->u.basic.integer : a->u.basic.integer;
+    } else if ((op == OP_EQ || op == OP_NE) && db_is_collection(a->type)) {
+        return db_collection_equal(a, b, op == OP_NE, out);
     } else if (op >= OP_EQ && op <= OP_GE) {
         comparison = db_compare_values(a, b);
         out->type = DB_BOOLEAN;

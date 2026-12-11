@@ -176,8 +176,8 @@ static db_status_t check_schema(db_t *db, db_table_t *table)
         return db_fail(db, DB_CORRUPT, 0, "invalid table metadata");
     for (i = 0; i < width; i++) {
         column = (db_column_t *)ds_vec_at(&table->columns, i);
-        if (!column->name || !*column->name || column->type < DB_INTEGER ||
-            column->type > DB_LAST_TYPE || column->primary != (i == table->primary) ||
+        if (!column->name || !*column->name || !db_valid_column_type(column->type) ||
+            column->primary != (i == table->primary) ||
             (column->primary && (!column->not_null ||
              (column->type != DB_INTEGER && column->type != DB_BIGINT))))
             return db_fail(db, DB_CORRUPT, 0, "invalid column metadata");
@@ -415,6 +415,7 @@ static db_status_t change_type(db_t *db, db_table_t *t, db_column_change_t *c, c
     next.precision = definition->precision;
     next.scale = definition->scale;
     next.smallint = definition->smallint;
+    next.cardinality = definition->cardinality;
     db_value_clear(&next.default_value);
     status = db_statement_new(db, &scratch);
     if (status != DB_OK) return status;

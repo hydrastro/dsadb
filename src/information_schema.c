@@ -19,7 +19,15 @@ static const info_field_t columns[] = {
     {"numeric_precision", DB_INTEGER}, {"numeric_precision_radix", DB_INTEGER},
     {"numeric_scale", DB_INTEGER}, {"datetime_precision", DB_INTEGER}, {"domain_catalog", DB_TEXT},
     {"domain_schema", DB_TEXT}, {"domain_name", DB_TEXT}, {"is_identity", DB_TEXT},
-    {"identity_generation", DB_TEXT}, {"is_generated", DB_TEXT}, {"generation_expression", DB_TEXT}
+    {"identity_generation", DB_TEXT}, {"is_generated", DB_TEXT}, {"generation_expression", DB_TEXT},
+    {"maximum_cardinality", DB_INTEGER}, {"dtd_identifier", DB_TEXT}
+};
+static const info_field_t element_types[] = {
+    {"object_catalog", DB_TEXT}, {"object_schema", DB_TEXT}, {"object_name", DB_TEXT},
+    {"object_type", DB_TEXT}, {"collection_type_identifier", DB_TEXT}, {"data_type", DB_TEXT},
+    {"character_maximum_length", DB_INTEGER}, {"numeric_precision", DB_INTEGER},
+    {"numeric_precision_radix", DB_INTEGER}, {"numeric_scale", DB_INTEGER},
+    {"datetime_precision", DB_INTEGER}, {"maximum_cardinality", DB_INTEGER}
 };
 static const info_field_t domains[] = {
     {"domain_catalog", DB_TEXT}, {"domain_schema", DB_TEXT}, {"domain_name", DB_TEXT},
@@ -130,6 +138,7 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     case INFO_SCHEMATA: fields = schemata; n = sizeof(schemata)/sizeof(*schemata); break;
     case INFO_DOMAIN_CONSTRAINTS:
         fields = domain_constraints; n = sizeof(domain_constraints)/sizeof(*domain_constraints); break;
+    case INFO_ELEMENT_TYPES: fields = element_types; n = sizeof(element_types)/sizeof(*element_types); break;
     default: return db_fail(db, DB_ERROR, 0, "invalid catalog view");
     }
     memset(defs, 0, sizeof(defs));
@@ -220,6 +229,8 @@ static db_status_t append(db_t *db, db_table_t *view, const db_value_t *values)
 
 static const char *data_type(const db_column_t *col)
 {
+    if (db_is_array(col->type)) return "ARRAY";
+    if (db_is_multiset(col->type)) return "MULTISET";
     switch (col->type) {
     case DB_INTEGER: return col->smallint ? "smallint" : "integer";
     case DB_BOOLEAN: return "boolean";
@@ -318,11 +329,11 @@ static db_status_t default_value(db_t *db, const db_column_t *col, db_value_t *o
 static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *values,
                                    const db_table_t *table, const db_column_t *col, size_t index)
 {
-    char buf[64], *owned, domain_schema[64];
+    char buf[64], *owned, domain_schema[64], number[24];
     db_status_t status;
     size_t g;
     owned = NULL;
-    memset(values+3, 0, 17*sizeof(*values));
+    memset(values+3, 0, 19*sizeof(*values));
     values[16] = text_value(table->identity && table->identity_column == index ? "YES" : "NO");
     if (table->identity && table->identity_column == index)
         values[17] = text_value(table->identity_always ? "ALWAYS" : "BY DEFAULT");
@@ -343,7 +354,7 @@ static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *value
     values[4] = integer_value((long)index+1);
     values[6] = text_value(col->not_null ? "NO" : "YES");
     values[7] = text_value(data_type(col));
-    if (col->char_limit > 0) values[8] = integer_value(col->char_limit);
+    if (col->char_limit > 0 && !db_is_collection(col->type)) values[8] = integer_value(col->char_limit);
     if (db_is_numeric(col->type)) {
         values[9] = integer_value(col->type == DB_DECIMAL ? col->precision :
                                   col->type == DB_DOUBLE ? 53 :
@@ -353,10 +364,43 @@ static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *value
     }
     if (db_is_temporal(col->type)) values[12] = integer_value(col->precision);
     if (col->type == DB_INTERVAL_DT) values[12] = integer_value(col->scale);
+    if (db_is_collection(col->type))
+        values[20] = integer_value(col->cardinality ? (long)col->cardinality : DB_MAX_CARDINALITY);
+    sprintf(number, "%lu", (unsigned long)index + 1);
+    values[21] = text_value(number);
     status = col->domain_default ? DB_OK : default_value(db, col, &values[5], buf, &owned);
     if (status == DB_OK) status = append(db, view, values);
     db_free(db, owned);
     return status;
+}
+
+/* An element_types row: the element type of a column's or a domain's
+ * collection type, which collection_type_identifier names as
+ * dtd_identifier does (the column's position; a domain's is 1). */
+static db_status_t describe_element(db_t *db, db_table_t *view, db_value_t *v, const db_column_t *col,
+                                    const char *object_type, size_t index)
+{
+    db_column_t element;
+    char number[24];
+    if (!db_is_collection(col->type)) return DB_OK;
+    element = *col;
+    element.type = (db_type_t)db_element_type(col->type);
+    memset(v + 3, 0, 9 * sizeof(*v));
+    v[3] = text_value(object_type);
+    sprintf(number, "%lu", (unsigned long)index + 1);
+    v[4] = text_value(number);
+    v[5] = text_value(data_type(&element));
+    if (element.char_limit > 0) v[6] = integer_value(element.char_limit);
+    if (db_is_numeric(element.type)) {
+        v[7] = integer_value(element.type == DB_DECIMAL ? element.precision : element.type == DB_DOUBLE ? 53 :
+                             element.type == DB_BIGINT ? 64 : element.smallint ? 16 : 32);
+        v[8] = integer_value(element.type == DB_DECIMAL ? 10 : 2);
+        v[9] = integer_value(element.scale);
+    }
+    if (db_is_temporal(element.type)) v[10] = integer_value(element.precision);
+    if (element.type == DB_INTERVAL_DT) v[10] = integer_value(element.scale);
+    v[11] = integer_value(col->cardinality ? (long)col->cardinality : DB_MAX_CARDINALITY);
+    return append(db, view, v);
 }
 
 /* A domain: its type, default and nullability, or its CHECK constraints
@@ -374,11 +418,16 @@ static db_status_t describe_domain(db_t *db, db_table_t *view, db_value_t *v, co
     if (status != DB_OK) return status;
     def = (db_domain_def_t *)db_arena_alloc(stmt, sizeof(*def));
     status = def ? db_domain_parse(stmt, d->name, d->view_text, def) : db_alloc_error(db);
+    if (status == DB_OK && view->info == INFO_ELEMENT_TYPES) {
+        status = describe_element(db, view, v, &def->type, "DOMAIN", 0);
+        db_finalize(stmt);
+        return status;
+    }
     if (status == DB_OK && view->info == INFO_DOMAINS) {
         col = (db_column_t *)ds_vec_at((ds_vec_t *)&d->columns, 0);
         memset(v + 3, 0, 8 * sizeof(*v));
         v[3] = text_value(data_type(col));
-        if (col->char_limit > 0) v[4] = integer_value(col->char_limit);
+        if (col->char_limit > 0 && !db_is_collection(col->type)) v[4] = integer_value(col->char_limit);
         if (db_is_numeric(col->type)) {
             v[5] = integer_value(col->type == DB_DECIMAL ? col->precision : col->type == DB_DOUBLE ? 53 :
                                  col->type == DB_BIGINT ? 64 : col->smallint ? 16 : 32);
@@ -414,7 +463,7 @@ static void type_values(const db_column_t *col, db_value_t *v)
 {
     v[0] = text_value(data_type(col));
     db_value_clear(&v[1]); db_value_clear(&v[2]); db_value_clear(&v[3]);
-    if (col->char_limit > 0) v[1] = integer_value(col->char_limit);
+    if (col->char_limit > 0 && !db_is_collection(col->type)) v[1] = integer_value(col->char_limit);
     if (db_is_numeric(col->type)) {
         v[2] = integer_value(col->type == DB_DECIMAL ? col->precision : col->type == DB_DOUBLE ? 53 :
                              col->type == DB_BIGINT ? 64 : col->smallint ? 16 : 32);
@@ -578,7 +627,8 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
             }
             status = append(db, view, v);
         } else if (db_is_domain(table)) {
-            if (view->info != INFO_DOMAINS && view->info != INFO_DOMAIN_CONSTRAINTS && view->info != INFO_CHECKS)
+            if (view->info != INFO_DOMAINS && view->info != INFO_DOMAIN_CONSTRAINTS && view->info != INFO_CHECKS &&
+                view->info != INFO_ELEMENT_TYPES)
                 continue;
             status = describe_domain(db, view, v, table);
         } else if (view->info == INFO_ROUTINES || view->info == INFO_PARAMETERS || view->info == INFO_TRIGGERS ||
@@ -625,6 +675,10 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
             status = DB_OK;
             for (i = 0; status == DB_OK && i < ds_vec_size(&table->columns); i++)
                 status = describe_column(db, view, v, table, (db_column_t *)ds_vec_at(&table->columns,i), i);
+        } else if (view->info == INFO_ELEMENT_TYPES) {
+            status = DB_OK;
+            for (i = 0; status == DB_OK && i < ds_vec_size(&table->columns); i++)
+                status = describe_element(db, view, v, (db_column_t *)ds_vec_at(&table->columns, i), "TABLE", i);
         } else if (view->info == INFO_INDEXES) {
             size_t j;
             status = DB_OK;
