@@ -1836,6 +1836,7 @@ static db_status_t describe_plan(db_stmt_t *s)
         else if (s->group_input == DB_GROUP_SINGLE_ROW) group = " | SINGLE ROW GROUP";
         else if (s->group_input == DB_GROUP_LEFT_RUN) group = " | STREAM LEFT GROUP";
         else if (!s->sort_memory) group = " | HASH GROUP";
+        else if (db_hybrid_grouping(s)) group = " | HYBRID HASH GROUP";
         else if (!s->distinct && !ds_vec_size(&s->order)) group = " | SORT GROUP STREAM";
         else group = " | SORT GROUP";
     }

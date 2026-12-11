@@ -1969,7 +1969,7 @@ static void test_external_aggregates(void)
     CHECK(stats.method == DB_SORT_EXTERNAL && stats.input_rows == 5000 && stats.merge_passes > 1);
     db_finalize(s);
     s = prepare(db, "SELECT a.i*50+b.i AS k,COUNT(*) FROM numbers a CROSS JOIN numbers b GROUP BY k");
-    CHECK(strstr(db_explain(s), "SORT GROUP STREAM") != NULL);
+    CHECK(strstr(db_explain(s), "HYBRID HASH GROUP") != NULL);
     CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
     db_cancel(s);
     CHECK(db_next(s, &b) == DB_CANCELLED);
@@ -4494,6 +4494,7 @@ static void test_syntax_extras(void)
 {
     fault_allocator_t fault;
     db_config_t config;
+    const db_batch_t *batch;
     db_t *db;
     char sql[2048], nested[1024], part[64];
     unsigned long failures;
@@ -4521,12 +4522,24 @@ static void test_syntax_extras(void)
         "OVERLAY('ab\xc3\xa9' PLACING 'x' FROM 1 FOR 1 USING OCTETS), CHAR_LENGTH('ab\xc3\xa9' USING OCTETS)",
         "SELECT t.id, c FROM NEW TABLE (UPDATE t SET c = 'n' WHERE id < 3)",
         "SELECT id FROM OLD TABLE (UPDATE t SET c = 'r' WHERE id < 3)",
-        "SELECT SINH(1), COSH(1), TANH(1), CURRENT_TIMESTAMP(3), UNKNOWN /* a /* b */ */"
+        "SELECT SINH(1), COSH(1), TANH(1), CURRENT_TIMESTAMP(3), UNKNOWN /* a /* b */ */",
+        /* Hybrid hash grouping: groups that fit, groups that spill, sorted output. */
+        "SELECT g, MIN(y), MAX(y), COUNT(*), AVG(x) FROM h GROUP BY g HAVING COUNT(*) > 1",
+        "SELECT y || CAST(x AS VARCHAR(3)), MAX(y), SUM(id) FROM h GROUP BY y || CAST(x AS VARCHAR(3)), id % 37",
+        "SELECT g, COUNT(*) FROM h GROUP BY g ORDER BY 2 DESC LIMIT 2",
+        "SELECT DISTINCT y, id % 50 FROM h ORDER BY 2, 1"
     };
     db_config_init(&config);
     db = open_db(&config);
     /* Comments nest; UNKNOWN is the null BOOLEAN. */
+    /* SQLSTATE: from the failure, "00000" after a success. */
+    expect_error(db, "SELECT 1 / 0", DB_RANGE);
+    CHECK(!strcmp(db_last_error(db)->sqlstate, "22012"));
+    expect_error(db, "SELECT * FROM missing_table", DB_NOT_FOUND);
+    CHECK(!strcmp(db_last_error(db)->sqlstate, "42P01"));
     scalar(db, "SELECT 1 /* a /* b */ c */ + 1", DB_INTEGER, 2);
+    CHECK(!strcmp(db_last_error(db)->sqlstate, "00000"));
+    CHECK(!strcmp(db_status_sqlstate(DB_SYNTAX), "42601") && !strcmp(db_status_sqlstate(DB_NOMEM), "53200"));
     expect_error(db, "SELECT 1 /* a /* b */", DB_SYNTAX);
     scalar(db, "SELECT UNKNOWN IS NULL AND (TRUE OR UNKNOWN)", DB_BOOLEAN, 1);
     scalar(db, "SELECT NOT UNKNOWN", DB_NULL, 0);
@@ -4587,6 +4600,28 @@ static void test_syntax_extras(void)
         sprintf(sql, "INSERT INTO u VALUES (%lu, %lu, %lu)", (unsigned long)(i * 2), (unsigned long)(i % 3),
                 (unsigned long)(i % 2));
         execute(db, sql);
+    }
+    {
+        /* Few groups never reach the group sort, and computed keys leave
+         * no per-row text behind. */
+        db_stmt_t *s;
+        db_sort_stats_t stats;
+        db_memory_stats_t before, after;
+        s = prepare(db, "SELECT g, COUNT(*), MAX(y) FROM h GROUP BY g");
+        CHECK(strstr(db_explain(s), "HYBRID HASH GROUP") != NULL);
+        CHECK(db_execute(s) == DB_OK);
+        while (db_next(s, &batch) == DB_ROW) {}
+        db_group_sort_stats(s, &stats);
+        CHECK(stats.method == DB_SORT_NONE && stats.input_rows == 0);
+        db_finalize(s);
+        db_memory_stats(db, &before);
+        s = prepare(db, "SELECT REPEAT(COALESCE(y, 'n'), 300) || CAST(g AS VARCHAR(2)), COUNT(*) FROM h "
+                        "GROUP BY REPEAT(COALESCE(y, 'n'), 300) || CAST(g AS VARCHAR(2))");
+        CHECK(db_execute(s) == DB_OK);
+        while (db_next(s, &batch) == DB_ROW) {}
+        db_memory_stats(db, &after);
+        CHECK(after.peak - before.used < 60000);
+        db_finalize(s);
     }
     failures = 0;
     for (i = 0; i < sizeof(sweeps) / sizeof(sweeps[0]); i++) failures += allocation_sweep(db, &fault, sweeps[i]);

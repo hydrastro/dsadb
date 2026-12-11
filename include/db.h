@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.87.0"
+#define DB_VERSION "0.88.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -58,6 +58,7 @@ typedef struct db_error {
     db_status_t code;
     size_t offset;                 /* Zero-based SQL byte offset. */
     char message[192];
+    char sqlstate[6];              /* SQLSTATE: class and subclass, "00000" on success. */
 } db_error_t;
 
 /* allocate must provide malloc-compatible alignment. Set both callbacks
@@ -181,6 +182,8 @@ void db_group_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out);
 /* Aggregate argument sort totals, including SUM replay passes. */
 void db_distinct_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out);
 const char *db_status_name(db_status_t status);
+/* The SQLSTATE class a status reports when no message refines it. */
+const char *db_status_sqlstate(db_status_t status);
 
 /* Exactly one statement, with an optional trailing semicolon/comments.
  * The statement owns a copy of all SQL data it retains. */

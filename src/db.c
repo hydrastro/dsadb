@@ -78,7 +78,7 @@ db_status_t db_open(const db_config_t *config, db_t **out)
     memset(db, 0, sizeof(*db));
     db->config = chosen;
     db->sort_memory = chosen.memory_limit / 8;
-    if (db->sort_memory > 1048576UL) db->sort_memory = 1048576UL;
+    if (db->sort_memory > 67108864UL) db->sort_memory = 67108864UL;
     db->used = db->peak = sizeof(*db);
     db_memory_init(db);
     ds_vec_init(&db->journal, sizeof(db_change_t), &db->context);
@@ -561,6 +561,7 @@ static void release_guard(db_stmt_t *stmt)
         db_drop_join_hashes(stmt);
         if (stmt->candidate && stmt->keep) db_close_best(stmt);
         ds_vec_destroy(&stmt->results);
+        db_close_distinct_filter(stmt);
         if (stmt->candidate) {
             if (stmt->distinct && !stmt->sorted_distinct) ds_swiss_map_destroy(&stmt->output_set);
             db_free(stmt->db, stmt->candidate);

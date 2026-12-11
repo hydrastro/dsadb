@@ -1012,11 +1012,23 @@ struct db_stmt {
     struct db_group_cursor *group_cursor;
     size_t aggregate_key_width;
     db_text_block_t *run_text, *batch_text;
+    int hashing_groups;            /* Hybrid hash grouping is reading its input. */
+    /* Hybrid hash grouping: groups in a map (phase 1), then the group sort
+     * (phase 2), then done (3); 0 before it starts. */
+    ds_swiss_map_t hybrid_map;
+    db_text_block_t *hybrid_text;
+    size_t hybrid_width, hybrid_cursor;
+    int hybrid_phase;
     size_t run_text_bytes;
     int owns_heap_text;
     db_value_t *tie_row;
     ds_min_max_heap_t best;
     ds_swiss_map_t output_set;
+    /* A sorted DISTINCT first drops repeats it finds in a bounded set. */
+    ds_swiss_map_t distinct_filter;
+    db_text_block_t *distinct_text;
+    size_t distinct_bytes;
+    int distinct_filtering;        /* 1 while the set takes new rows, 2 once full. */
     db_value_t *candidate;
     int distinct, grouped, materialized;
     db_group_input_t group_input;
@@ -1359,6 +1371,12 @@ db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, 
 db_status_t db_visible_start(db_stmt_t *s);
 db_status_t db_visible_join(db_stmt_t *s, db_join_t *join);
 int db_using_lookup(db_stmt_t *s, db_expr_t *expr, db_status_t *status);
+void db_close_distinct_filter(db_stmt_t *s);
+/* GROUP BY by hybrid hashing within the sort memory budget (select.c). */
+int db_hybrid_grouping(const db_stmt_t *s);
+/* SQLSTATE of a failure from its status and message (sqlstate.c). */
+void db_classify_error(db_error_t *e);
+db_status_t db_fail_state(db_t *db, const char *sqlstate, db_status_t code, size_t offset, const char *text);
 db_status_t db_visible_lookup(db_stmt_t *s, db_expr_t *expr);
 db_status_t db_join_add_key(db_stmt_t *s, db_join_t *join, size_t left, size_t right,
                             int nulls_match, size_t merged, db_type_t merged_type);

@@ -36,6 +36,7 @@ void db_config_init(db_config_t *config)
 void db_clear_error(db_t *db)
 {
     if (db->error.code != DB_OK) memset(&db->error, 0, sizeof(db->error));
+    if (db->error.sqlstate[0] != '0') memcpy(db->error.sqlstate, "00000", 6);
     db->allocation_error = DB_NOMEM;
 }
 
@@ -45,6 +46,7 @@ db_status_t db_fail(db_t *db, db_status_t code, size_t offset, const char *text)
     db->error.offset = offset;
     strncpy(db->error.message, text, sizeof(db->error.message) - 1);
     db->error.message[sizeof(db->error.message) - 1] = '\0';
+    db_classify_error(&db->error);
     return code;
 }
 

@@ -437,7 +437,7 @@ static db_status_t source_next(db_stmt_t *s, const db_value_t **out)
 {
     db_status_t status;
     do {
-        if (s->group_cursor || (s->transient_rows && !s->hash_view)) db_rewind_text(s);
+        if (s->group_cursor || s->hashing_groups || (s->transient_rows && !s->hash_view)) db_rewind_text(s);
         status = s->joined_row ? joined_next(s, out) : left_next(s, out);
         if (status != DB_ROW) return status;
         if (s->probe_exact) return DB_ROW;
@@ -546,11 +546,16 @@ static db_status_t store_result(db_stmt_t *s, db_value_t *values)
 }
 
 /* Phase two of a window query hands each completed output tuple here. */
+static db_status_t filter_distinct(db_stmt_t *s, db_value_t *values);
+
 db_status_t db_emit_window_row(db_stmt_t *s, db_value_t *values)
 {
     db_status_t status;
     if (s->distinct && !s->sorted_distinct) {
         status = admit(s, &s->output_set, values);
+        if (status != DB_ROW) return status == DB_DONE ? DB_OK : status;
+    } else if (s->distinct_filtering) {
+        status = filter_distinct(s, values);
         if (status != DB_ROW) return status == DB_DONE ? DB_OK : status;
     }
     return store_result(s, values);
@@ -568,13 +573,16 @@ static db_status_t append_result(db_stmt_t *s, const db_value_t *row)
     if (s->values_query) status = db_eval_values_row(s, s->position, values);
     else status = project_list(s, row, values);
     if (status != DB_OK) return status;
-    if ((s->transient_rows || s->has_ordered) && s->grouped && !s->keep &&
+    if ((s->transient_rows || s->has_ordered || db_hybrid_grouping(s)) && s->grouped && !s->keep &&
         !s->sorted_distinct && !ds_vec_size(&s->order)) {
         status = db_hold_text(s->db, values, s->result_width, &s->run_text);
         if (status != DB_OK) return status;
     }
     if (s->distinct && !s->sorted_distinct) {
         status = admit(s, &s->output_set, values);
+        if (status != DB_ROW) return status == DB_DONE ? DB_OK : status;
+    } else if (s->distinct_filtering) {
+        status = filter_distinct(s, values);
         if (status != DB_ROW) return status == DB_DONE ? DB_OK : status;
     }
     for (i = 0; i < ds_vec_size(&s->order); i++) {
@@ -740,7 +748,8 @@ db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, 
         if (state->u.basic.integer == DB_INTEGER_MAX)
             return db_fail(s->db, DB_RANGE, 0, "COUNT exceeds INTEGER range");
         state->u.basic.integer++;
-    } else if ((s->group_cursor || (s->transient_rows && !s->hash_view)) && value.type == DB_TEXT) {
+    } else if ((s->group_cursor || s->hashing_groups || (s->transient_rows && !s->hash_view)) &&
+               value.type == DB_TEXT) {
         char *copy;
         cmp = db_compare_values(&value, state);
         if (state->type == DB_NULL || (agg->kind == AGG_MIN ? cmp < 0 : cmp > 0)) {
@@ -1080,12 +1089,15 @@ static void clear_group_values(db_stmt_t *s, db_group_cursor_t *g)
             db_value_release(s->db, &g->state[i]);
 }
 
+static void hybrid_close(db_stmt_t *s);
+
 void db_close_groups(db_stmt_t *s)
 {
     size_t i;
     db_group_cursor_t *g;
     db_aggregate_t *agg;
     s->aggregate_values = NULL;
+    hybrid_close(s);
     for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
         db_distinct_close(s, agg);
@@ -1109,16 +1121,14 @@ void db_close_groups(db_stmt_t *s)
     s->group_cursor = NULL;
 }
 
-static db_status_t open_groups(db_stmt_t *s)
+/* The group cursor; unless groups come in order, its sort of rows by key. */
+static db_status_t open_group_sort(db_stmt_t *s)
 {
     db_group_cursor_t *g;
     db_stmt_t *sort;
     db_order_t order;
-    db_group_key_t *group;
-    db_aggregate_t *agg;
     db_value_t *cells;
-    const db_value_t *row;
-    size_t n, a, i, ordinal;
+    size_t n, a, i;
     db_status_t status;
     g = (db_group_cursor_t *)db_calloc(s->db, 1, sizeof(*g));
     if (!g) return db_alloc_error(s->db);
@@ -1145,40 +1155,64 @@ static db_status_t open_groups(db_stmt_t *s)
         order.slot = i == n ? n + a + s->ordered_width : i;
         if (ds_vec_push(&sort->order, &order) != DS_OK) status = db_alloc_error(s->db);
     }
-    ordinal = 0;
-    while (status == DB_OK && (status = source_next(s, &row)) == DB_ROW) {
-        status = DB_OK;
-        for (i = 0; i < n && status == DB_OK; i++) {
-            group = (db_group_key_t *)ds_vec_at(&s->groups, i);
-            status = group_value(s, group, row, &cells[i]);
-        }
-        for (i = 0; i < a && status == DB_OK; i++) {
-            agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
-            status = aggregate_input(s, agg, row, &cells[n+i]);
-            if (status != DB_OK || !agg->ordered) continue;
-            /* Ordered aggregates also record their sort keys and extra input. */
-            if (cells[n+i].type != DB_NULL)
-                status = db_ordered_inputs(s, agg, row, &cells[n + a + agg->ordered->extra_offset]);
-            else {
-                size_t k;
-                for (k = 0; k <= agg->ordered->count; k++)
-                    db_value_clear(&cells[n + a + agg->ordered->extra_offset + k]);
-            }
-        }
-        if (status != DB_OK) break;
-        if (ordinal > (size_t)LONG_MAX) {
-            status = db_fail(s->db, DB_LIMIT, 0, "group input ordinal exceeds host range");
-            break;
-        }
-        cells[n + a + s->ordered_width].type = DB_INTEGER;
-        cells[n + a + s->ordered_width].u.basic.integer = (long)ordinal++;
-        status = db_sort_append(sort, cells);
+    return status;
+}
+
+/* Append a source row's keys (given, or computed when keys is NULL) and
+ * aggregate inputs to the group sort. */
+static db_status_t group_record(db_stmt_t *s, const db_value_t *row, const db_value_t *keys, size_t *ordinal)
+{
+    db_group_cursor_t *g;
+    db_group_key_t *group;
+    db_aggregate_t *agg;
+    db_value_t *cells;
+    size_t n, a, i;
+    db_status_t status;
+    g = s->group_cursor;
+    cells = g->sort.candidate;
+    n = ds_vec_size(&s->groups);
+    a = ds_vec_size(&s->aggregates);
+    status = DB_OK;
+    if (keys) memcpy(cells, keys, n * sizeof(*cells));
+    for (i = 0; !keys && i < n && status == DB_OK; i++) {
+        group = (db_group_key_t *)ds_vec_at(&s->groups, i);
+        status = group_value(s, group, row, &cells[i]);
     }
+    for (i = 0; i < a && status == DB_OK; i++) {
+        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        status = aggregate_input(s, agg, row, &cells[n+i]);
+        if (status != DB_OK || !agg->ordered) continue;
+        /* Ordered aggregates also record their sort keys and extra input. */
+        if (cells[n+i].type != DB_NULL)
+            status = db_ordered_inputs(s, agg, row, &cells[n + a + agg->ordered->extra_offset]);
+        else {
+            size_t k;
+            for (k = 0; k <= agg->ordered->count; k++)
+                db_value_clear(&cells[n + a + agg->ordered->extra_offset + k]);
+        }
+    }
+    if (status != DB_OK) return status;
+    if (*ordinal > (size_t)LONG_MAX) return db_fail(s->db, DB_LIMIT, 0, "group input ordinal exceeds host range");
+    cells[n + a + s->ordered_width].type = DB_INTEGER;
+    cells[n + a + s->ordered_width].u.basic.integer = (long)(*ordinal)++;
+    return db_sort_append(&g->sort, cells);
+}
+
+static db_status_t open_groups(db_stmt_t *s)
+{
+    const db_value_t *row;
+    size_t ordinal;
+    db_status_t status;
+    status = open_group_sort(s);
+    if (status != DB_OK || s->group_input) return status;
+    ordinal = 0;
+    while (status == DB_OK && (status = source_next(s, &row)) == DB_ROW)
+        status = group_record(s, row, NULL, &ordinal);
     if (status == DB_DONE) {
         db_drop_join_hashes(s);
-        status = db_sort_finish(sort);
+        status = db_sort_finish(&s->group_cursor->sort);
     }
-    s->group_sort_stats = sort->sort_stats;
+    s->group_sort_stats = s->group_cursor->sort.sort_stats;
     return status;
 }
 
@@ -1265,6 +1299,127 @@ static db_status_t next_group(db_stmt_t *s)
     }
 }
 
+/* Grouping by hashing within the sort memory budget: when a query needs
+ * no per-group sort (ordered or DISTINCT aggregates) and its groups do not
+ * arrive in order. */
+int db_hybrid_grouping(const db_stmt_t *s)
+{
+    size_t i;
+    if (!s->sort_memory || s->group_input || s->has_ordered || s->null_keys || !ds_vec_size(&s->groups))
+        return 0;
+    for (i = 0; i < ds_vec_size(&s->aggregates); i++)
+        if (((const db_aggregate_t *)ds_vec_at((ds_vec_t *)&s->aggregates, i))->distinct) return 0;
+    return 1;
+}
+
+/* Hybrid hash aggregation. Groups enter a map while its estimated size
+ * fits the sort memory budget; after that, rows of groups the map lacks go
+ * to the group sort and fold there, as in sorted grouping. The map owns
+ * its keys' text and its TEXT extrema until the statement closes its
+ * groups; output copies what it keeps. */
+static db_status_t hybrid_build(db_stmt_t *s)
+{
+    db_value_t cells[DB_MAX_COLUMNS + 1], *state;
+    const db_value_t *row;
+    db_group_key_t *groups;
+    size_t i, n, used, entry, text, ordinal;
+    db_status_t status;
+    n = ds_vec_size(&s->groups);
+    groups = (db_group_key_t *)ds_vec_data(&s->groups);
+    s->hybrid_width = n;
+    status = db_tuple_map(s, &s->hybrid_map, &s->hybrid_width, s->aggregate_state_bytes);
+    if (status != DB_OK) return status;
+    s->hybrid_phase = 1;
+    s->hybrid_cursor = 0;
+    /* A slot of a map at most half full, and its share of the control bytes. */
+    entry = 2 * (n * sizeof(db_value_t) + s->aggregate_state_bytes + 1);
+    used = ordinal = 0;
+    s->hashing_groups = 1;
+    while ((status = source_next(s, &row)) == DB_ROW) {
+        for (i = 0; i < n; i++) {
+            status = group_value(s, &groups[i], row, &cells[i]);
+            if (status != DB_OK) break;
+        }
+        if (status != DB_OK) break;
+        state = (db_value_t *)ds_swiss_map_get(&s->hybrid_map, cells);
+        if (!state && !s->group_cursor) {
+            for (i = 0, text = 0; i < n; i++)
+                if (cells[i].type == DB_TEXT) text += cells[i].u.basic.text.size + sizeof(db_text_block_t);
+            if (used + entry + text > s->sort_memory) {
+                status = open_group_sort(s);
+                if (status != DB_OK) break;
+            } else {
+                status = db_hold_text(s->db, cells, n, &s->hybrid_text);
+                if (status != DB_OK) break;
+                state = (db_value_t *)ds_swiss_map_emplace(&s->hybrid_map, cells, NULL);
+                if (!state) { status = db_alloc_error(s->db); break; }
+                init_aggregates(s, state);
+                used += entry + text;
+            }
+        }
+        status = state ? accumulate(s, state, row, cells) : group_record(s, row, cells, &ordinal);
+        if (status != DB_OK) break;
+    }
+    s->hashing_groups = 0;
+    if (status != DB_DONE) return status;
+    db_drop_join_hashes(s);
+    if (!s->group_cursor) return DB_OK;
+    status = db_sort_finish(&s->group_cursor->sort);
+    s->group_sort_stats = s->group_cursor->sort.sort_stats;
+    return status;
+}
+
+/* The next group that passes HAVING: the map's, then the sorted rest. */
+static db_status_t hybrid_next(db_stmt_t *s, const db_value_t **keys)
+{
+    const void *stored_key;
+    void *stored_value;
+    db_status_t status;
+    while (s->hybrid_phase == 1) {
+        if (!ds_swiss_map_next(&s->hybrid_map, &s->hybrid_cursor, &stored_key, &stored_value)) {
+            s->hybrid_phase = s->group_cursor ? 2 : 3;
+            break;
+        }
+        finish_averages(s, (db_value_t *)stored_value);
+        s->aggregate_values = (db_value_t *)stored_value;
+        status = predicate(s, s->having_predicate, (const db_value_t *)stored_key);
+        if (status == DB_ROW) { *keys = (const db_value_t *)stored_key; return DB_ROW; }
+        if (status != DB_DONE) return status;
+    }
+    if (s->hybrid_phase != 2) return DB_DONE;
+    status = next_group(s);
+    if (status == DB_ROW) *keys = s->group_cursor->keys;
+    else if (status == DB_DONE) s->hybrid_phase = 3;
+    return status;
+}
+
+static void hybrid_close(db_stmt_t *s)
+{
+    const void *stored_key;
+    void *stored_value;
+    size_t cursor, i;
+    if (!s->hybrid_phase) return;
+    cursor = 0;
+    while (ds_swiss_map_next(&s->hybrid_map, &cursor, &stored_key, &stored_value))
+        for (i = 0; i < ds_vec_size(&s->aggregates); i++)
+            db_value_release(s->db, &((db_value_t *)stored_value)[i]);
+    ds_swiss_map_destroy(&s->hybrid_map);
+    db_free_text(s->db, &s->hybrid_text);
+    s->hybrid_phase = 0;
+    s->hashing_groups = 0;
+}
+
+/* Grouped output that must be sorted or windowed: every group, in turn. */
+static db_status_t hybrid_groups(db_stmt_t *s)
+{
+    const db_value_t *keys;
+    db_status_t status;
+    status = hybrid_build(s);
+    while (status == DB_OK && (status = hybrid_next(s, &keys)) == DB_ROW)
+        status = append_result(s, keys);
+    return status == DB_DONE ? DB_OK : status;
+}
+
 static db_status_t aggregate_query(db_stmt_t *s)
 {
     db_status_t status;
@@ -1272,6 +1427,7 @@ static db_status_t aggregate_query(db_stmt_t *s)
     if (status == DB_OK) {
         if (!ds_vec_size(&s->groups) || s->null_keys) status = global_group(s);
         else if (!s->sort_memory && !s->group_input && !s->has_ordered) status = hash_groups(s);
+        else if (db_hybrid_grouping(s)) status = hybrid_groups(s);
         else {
             status = open_groups(s);
             while (status == DB_OK && (status = next_group(s)) == DB_ROW)
@@ -1329,7 +1485,50 @@ static db_status_t setup_output(db_stmt_t *s)
         ds_min_max_heap_init(&s->best, bytes, db_compare_order, s, &s->db->context);
     /* DISTINCT queries have no hidden sort keys, so result_width is the key width. */
     if (s->distinct && !s->sorted_distinct) return db_tuple_map(s, &s->output_set, &s->result_width, 0);
+    if (s->distinct && s->sorted_distinct && !s->distinct_filtering) {
+        db_status_t status;
+        status = db_tuple_map(s, &s->distinct_filter, &s->result_width, 0);
+        if (status != DB_OK) return status;
+        s->distinct_filtering = 1;
+    }
     return DB_OK;
+}
+
+void db_close_distinct_filter(db_stmt_t *s)
+{
+    if (!s->distinct_filtering) return;
+    ds_swiss_map_destroy(&s->distinct_filter);
+    db_free_text(s->db, &s->distinct_text);
+    s->distinct_bytes = 0;
+    s->distinct_filtering = 0;
+}
+
+/* DB_DONE for a row the set has seen. While the set fits half the sort
+ * memory, new rows enter it with their text; after that they pass to the
+ * sort, which removes their repeats. Rows the set holds never reach the
+ * sort twice, and rows it lacks never enter it later. */
+static db_status_t filter_distinct(db_stmt_t *s, db_value_t *values)
+{
+    size_t i, entry, text;
+    if (ds_swiss_map_get(&s->distinct_filter, values)) {
+        /* Counted as the sort would count it. */
+        s->sort_stats.input_rows++;
+        s->sort_stats.duplicates_removed++;
+        return DB_DONE;
+    }
+    if (s->distinct_filtering != 1) return DB_ROW;
+    entry = 2 * (s->result_width * sizeof(db_value_t) + 1);
+    for (i = 0, text = 0; i < s->result_width; i++)
+        if (values[i].type == DB_TEXT) text += values[i].u.basic.text.size + sizeof(db_text_block_t);
+    if (s->distinct_bytes + entry + text > s->sort_memory / 2) {
+        s->distinct_filtering = 2;
+        return DB_ROW;
+    }
+    if (db_hold_text(s->db, values, s->result_width, &s->distinct_text) != DB_OK ||
+        !ds_swiss_map_emplace(&s->distinct_filter, values, NULL))
+        return db_alloc_error(s->db);
+    s->distinct_bytes += entry + text;
+    return DB_ROW;
 }
 
 /* A single sort column can reject rows before copying their projections.
@@ -1396,6 +1595,7 @@ static db_status_t materialize(db_stmt_t *s)
     const db_value_t *row;
     db_status_t status;
     size_t skipped, col;
+    int unsorted;
     if (s->values_query) {
         size_t count;
         count = ds_vec_size(&s->programs) / s->result_width;
@@ -1419,9 +1619,15 @@ static db_status_t materialize(db_stmt_t *s)
     if (status != DB_OK) return status;
     db_drop_join_hashes(s);
     if (s->distinct && !s->sorted_distinct) ds_swiss_map_destroy(&s->output_set);
+    /* Rows the filter took whole are already distinct: unordered, unspilled
+     * output needs no sort. */
+    unsorted = s->distinct_filtering == 1 && !ds_vec_size(&s->order) && !s->spill;
+    db_close_distinct_filter(s);
     if (s->keep) {
         for (skipped = 0; skipped < s->offset && !ds_min_max_heap_is_empty(&s->best); skipped++)
             pop_best(s, 0, 0);
+    } else if (unsorted) {
+        s->sort_stats.method = DB_SORT_MEMORY;
     } else if (s->sorted_distinct || ds_vec_size(&s->order)) {
         status = db_sort_finish(s);
         if (status != DB_OK) return status;
@@ -1470,6 +1676,40 @@ static db_status_t remember_tie(db_stmt_t *s, const db_value_t *row)
 
 /* With no output sort or DISTINCT, publish each group directly to the
  * caller. OFFSET counts groups that pass HAVING, including across batches. */
+static db_status_t hybrid_build(db_stmt_t *s);
+static db_status_t hybrid_next(db_stmt_t *s, const db_value_t **keys);
+
+/* Groups to the batch as hybrid grouping finds them. */
+static db_status_t fetch_hybrid_groups(db_stmt_t *s)
+{
+    const db_value_t *keys;
+    db_status_t status;
+    db_value_t value;
+    size_t i;
+    if (!s->hybrid_phase) {
+        status = hybrid_build(s);
+        if (status != DB_OK) return status;
+    }
+    while (s->emitted < s->limit && s->batch.row_count < s->batch_capacity) {
+        status = hybrid_next(s, &keys);
+        if (status == DB_DONE) break;
+        if (status != DB_ROW) return status;
+        if (s->matched++ < s->offset) continue;
+        for (i = 0; i < s->batch.column_count; i++) {
+            status = project(s, i, keys, &value);
+            if (status != DB_OK) return status;
+            if (value.type == DB_TEXT) {
+                status = db_hold_text(s->db, &value, 1, &s->batch_text);
+                if (status != DB_OK) return status;
+            }
+            db_store_vector_value(&s->vectors[i], s->batch.row_count, &value);
+        }
+        s->emitted++;
+        s->batch.row_count++;
+    }
+    return s->batch.row_count ? DB_ROW : DB_DONE;
+}
+
 static db_status_t fetch_groups(db_stmt_t *s)
 {
     db_status_t status;
@@ -1560,7 +1800,7 @@ db_status_t db_fetch_select(db_stmt_t *s)
     }
     if ((s->sort_memory || s->group_input || s->has_ordered) && ds_vec_size(&s->groups) && !s->distinct &&
         !ds_vec_size(&s->order) && !s->windowed && !s->null_keys)
-        return fetch_groups(s);
+        return db_hybrid_grouping(s) ? fetch_hybrid_groups(s) : fetch_groups(s);
     if (!s->candidate && (s->distinct || ds_vec_size(&s->order) || s->windowed)) {
         status = setup_output(s);
         if (status != DB_OK) return status;

@@ -47,6 +47,28 @@ static PyObject *raise_status(db_t *db, db_status_t status)
         PyObject_SetAttrString(exc, "status", code);
         Py_DECREF(code);
     }
+    code = PyUnicode_FromString(e && e->code == status && e->sqlstate[0] ? e->sqlstate : db_status_sqlstate(status));
+    if (code) {
+        PyObject_SetAttrString(exc, "sqlstate", code);
+        Py_DECREF(code);
+    }
+    PyErr_SetObject(DsadbError, exc);
+    Py_DECREF(exc);
+    return NULL;
+}
+
+/* A failure the module finds itself: DB_STATE with its own SQLSTATE. */
+static PyObject *raise_module(const char *sqlstate, const char *message)
+{
+    PyObject *exc, *value;
+    exc = PyObject_CallFunction(DsadbError, "s", message);
+    if (!exc) return NULL;
+    value = PyLong_FromLong((long)DB_STATE);
+    if (value) { PyObject_SetAttrString(exc, "code", value); Py_DECREF(value); }
+    value = PyUnicode_FromString(db_status_name(DB_STATE));
+    if (value) { PyObject_SetAttrString(exc, "status", value); Py_DECREF(value); }
+    value = PyUnicode_FromString(sqlstate);
+    if (value) { PyObject_SetAttrString(exc, "sqlstate", value); Py_DECREF(value); }
     PyErr_SetObject(DsadbError, exc);
     Py_DECREF(exc);
     return NULL;
@@ -177,7 +199,7 @@ static db_stmt_t *statement(Connection *c, PyObject *sql)
 static int check_open(Connection *c)
 {
     if (c->db) return 0;
-    PyErr_SetString(DsadbError, "the connection is closed");
+    raise_module("08003", "the connection is closed");
     return -1;
 }
 
@@ -204,7 +226,10 @@ static PyObject *run(Connection *c, db_stmt_t *stmt, PyObject *params, int colle
         seq = PySequence_Fast(params, "parameters must be a sequence");
         if (!seq) return NULL;
         if ((size_t)PySequence_Fast_GET_SIZE(seq) != n) {
-            PyErr_Format(DsadbError, "expected %zu parameters, got %zd", n, PySequence_Fast_GET_SIZE(seq));
+            char message[96];
+            sprintf(message, "expected %lu parameters, got %ld", (unsigned long)n,
+                    (long)PySequence_Fast_GET_SIZE(seq));
+            raise_module("07001", message);
             Py_DECREF(seq);
             return NULL;
         }
@@ -215,7 +240,9 @@ static PyObject *run(Connection *c, db_stmt_t *stmt, PyObject *params, int colle
             }
         Py_DECREF(seq);
     } else if (n) {
-        PyErr_Format(DsadbError, "expected %zu parameters, got 0", n);
+        char message[64];
+        sprintf(message, "expected %lu parameters, got 0", (unsigned long)n);
+        raise_module("07001", message);
         return NULL;
     }
     status = db_execute(stmt);
@@ -439,6 +466,8 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
                 if (code) { PyObject_SetAttrString(exc, "code", code); Py_DECREF(code); }
                 code = PyUnicode_FromString(db_status_name(status));
                 if (code) { PyObject_SetAttrString(exc, "status", code); Py_DECREF(code); }
+                code = PyUnicode_FromString(db_status_sqlstate(status));
+                if (code) { PyObject_SetAttrString(exc, "sqlstate", code); Py_DECREF(code); }
                 PyErr_SetObject(DsadbError, exc);
                 Py_DECREF(exc);
             }

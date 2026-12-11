@@ -1,3 +1,24 @@
+# 0.88.0 — SQLSTATE codes, hybrid hash grouping
+
+- SQLSTATE for every failure (SQL:2023 24.1): `db_error_t.sqlstate`,
+  `db_status_sqlstate`, `dsadb.Error.sqlstate` and the CLI's error line.
+  Codes come from the status and the failure's message (`sqlstate.c`);
+  `SIGNAL SQLSTATE` in triggers reports its own code (`db_fail_state`).
+- Hybrid hash aggregation: GROUP BY without ordered or DISTINCT aggregates
+  hashes groups within the sort memory target and sorts only the rows of
+  groups that do not fit (`hybrid_build`, `hybrid_next`), streaming groups
+  when no ORDER BY or DISTINCT applies. EXPLAIN shows `HYBRID HASH GROUP`.
+- A sorted DISTINCT drops repeats in a bounded set first (counted in the
+  sort statistics as removed duplicates) and skips its sort when the set
+  held every row and no ORDER BY applies.
+- The default sort target is capped at 64 MiB instead of 1 MiB.
+- The Python module raises its own failures (parameter counts, a closed
+  connection) as `dsadb.Error` with `code`, `status` and `sqlstate`.
+- Tests: `tests/sqlstate.py`, `tests/grouping_budget.py` (GROUP BY and
+  DISTINCT against SQLite under budgets from one byte to unbounded, on
+  resident tables, joins and paged snapshots) and allocation-failure
+  sweeps of the new paths.
+
 # 0.87.0 — extended CASE, row values, hypothetical set functions
 
 - Extended simple CASE (F262, F263): WHEN operands that are predicates on

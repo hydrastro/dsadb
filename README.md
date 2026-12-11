@@ -1,4 +1,4 @@
-# DSA DB 0.87.0
+# DSA DB 0.88.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -13,6 +13,49 @@ for parallel reads. For remote hosts, see the [network benchmark guide](bench/ne
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### SQLSTATE codes and hash grouping within the sort budget
+
+```python
+try:
+    db.execute("INSERT INTO t VALUES (1, 'dup')")
+except dsadb.Error as e:
+    e.status, e.sqlstate                 # ('CONSTRAINT', '23505')
+```
+
+```c
+if (db_execute(stmt) != DB_OK) puts(db_last_error(db)->sqlstate);   /* "22012" ... */
+```
+
+Every failure now reports an SQLSTATE (SQL:2023 24.1): `db_error_t` has a
+`sqlstate` field ("00000" after a success), `db_status_sqlstate` gives a
+status's class, the Python module's `dsadb.Error` has `sqlstate`, and the
+CLI prints the code after the status name (`RANGE 22012 at byte 8:
+division by zero`). Standard subclasses are used where the standard has
+one: cardinality 21000, string truncation 22001, numeric range 22003,
+datetime format and overflow 22007 and 22008, division by zero 22012, cast
+22018, regular expressions 2201B, read-only transaction 25006, savepoints
+3B001, WITH CHECK OPTION 44000, among others. Integrity and catalog
+failures use the implementation-defined subclasses PostgreSQL made
+familiar: 23502 NOT NULL, 23503 foreign key, 23505 unique, 23514 check,
+23P01 overlapping periods, 42601 syntax, 42P01 unknown table, 42703 unknown
+column, 42803 grouping, 2BP01 dependent objects. A trigger's `SIGNAL
+SQLSTATE 'xxxxx'` reports its own code. The module's own failures report
+07001 (parameter count) and 08003 (closed connection).
+
+GROUP BY no longer sorts every input row under the sort memory target.
+Groups enter a hash map while it fits the target; once it is full, rows
+of groups it lacks go to the group sort, which spills as before, and those
+groups fold after the map's groups (hybrid hash aggregation). Grouping
+with few groups now costs one pass over the input. A sorted DISTINCT
+first drops the repeats it finds in a bounded set and, when the set held
+every row and there is no ORDER BY, skips the sort. The default sort
+target is still an eighth of the memory limit but is capped at 64 MiB
+instead of 1 MiB. Measured through Python on 10,000 rows against SQLite
+in memory: GROUP BY over 100 groups 1.3 ms (SQLite 1.8 ms), over 50 TEXT
+keys 1.3 ms (2.9), over 5,000 groups 4.4 ms (4.5), DISTINCT over 100
+values 0.77 ms (0.80); before, the same GROUP BYs took 5 to 10 ms while
+their sorts spilled.
 
 ### Extended CASE, row values, hypothetical set functions and more syntax
 
@@ -2586,11 +2629,15 @@ with a small finite window can stream through a bounded hash set. An ordinary
 small ordered limit uses the DSA min-max heap when its window fits.
 
 The default run target is one eighth of the configured database memory limit,
-capped at 1 MiB. It counts packed cells, including hidden order keys, and owned TEXT bytes. A single record can exceed the run target. With a
-positive target, GROUP BY sorts evaluated input keys and aggregate arguments.
-Unordered GROUP BY without SELECT DISTINCT returns each completed group
-directly to the caller. HAVING filters the groups before OFFSET and LIMIT.
-The first fetch still scans and sorts the input.
+capped at 64 MiB (2 MiB for the default 16 MiB limit). It counts packed cells, including hidden order keys, and owned TEXT bytes. A single record can exceed the run target. With a
+positive target, GROUP BY hashes groups while they fit the target (`HYBRID
+HASH GROUP`) and sorts the input rows of the groups that do not; queries
+with ordered or DISTINCT aggregates sort evaluated input keys and aggregate
+arguments. Unordered GROUP BY without SELECT DISTINCT returns each
+completed group directly to the caller. HAVING filters the groups before
+OFFSET and LIMIT. The first fetch still scans the input. A sorted DISTINCT
+first drops repeats found in a set kept within half the target, and skips
+its sort when that set held every row and no ORDER BY applies.
 
 COUNT(DISTINCT) removes duplicates within and across sorted runs.
 SUM(DISTINCT) retains the earliest occurrence of each value and adds the

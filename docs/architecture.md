@@ -94,6 +94,21 @@ the block it reads, unpinned blocks are released above a quarter of the
 limit and before any allocation would fail. Sorting orders pointers to
 records with a stable merge sort and then permutes the records in place.
 
+## Hybrid grouping and SQLSTATE
+
+GROUP BY under a sort memory target hashes groups into a map while its
+estimated size fits the target. When the map is full it stops taking new
+groups: rows of groups already in it still fold there, and rows of other
+groups go to the group sort. Groups in the map and groups in the sort are
+therefore disjoint, so the output is the map's groups followed by the
+sorted groups. The map owns its keys' text and its TEXT extrema, so the
+text arena can be rewound for every input row. A sorted DISTINCT uses the
+same idea with a set of output rows in front of its sort.
+
+Failures carry an SQLSTATE derived in one place from the status and the
+message (sqlstate.c), so the many sites that call `db_fail` need not each
+choose a code.
+
 ## Extended CASE and row subqueries
 
 A simple CASE whose WHEN operands are predicates is `OP_EXTENDED_CASE`:

@@ -12,8 +12,8 @@ static void report_error(db_t *db)
 {
     const db_error_t *error;
     error = db_last_error(db);
-    fprintf(stderr, "%s at byte %lu: %s\n", db_status_name(error->code),
-            (unsigned long)error->offset, error->message);
+    fprintf(stderr, "%s %s at byte %lu: %s\n", db_status_name(error->code),
+            error->sqlstate[0] ? error->sqlstate : "XX000", (unsigned long)error->offset, error->message);
 }
 
 static void print_text(const db_text_t *text)

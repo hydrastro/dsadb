@@ -1,3 +1,27 @@
+# Continuing from 0.87.0
+
+SQLSTATE: `db_fail` (memory.c) calls `db_classify_error` (sqlstate.c),
+which picks the first rule whose status matches and whose fragment the
+message contains (case-insensitively), else the status's default class.
+Messages are therefore part of the contract: a reworded message may change
+its code; `tests/sqlstate.py` pins the important ones. `db_fail_state`
+sets an explicit code.
+
+Grouping: `db_hybrid_grouping` (select.c) decides; `hybrid_build` fills
+`s->hybrid_map` (keys' text in `hybrid_text`, TEXT extrema owned through
+`db_fold_value` while `hashing_groups` is set, which also rewinds the text
+arena per row) and, once the estimated size passes `sort_memory`, opens
+the group sort (`open_group_sort`) and appends rows (`group_record`);
+`hybrid_next` walks the map and then `next_group`; `fetch_hybrid_groups`
+streams, `hybrid_groups` materializes for ORDER BY, DISTINCT and windows;
+`hybrid_close` (from `db_close_groups`) frees the map. DISTINCT:
+`filter_distinct` and `db_close_distinct_filter`; `materialize` skips
+`db_sort_finish` when the filter held every row (`unsorted`).
+
+Not yet done: hash DISTINCT aggregates within the budget, subquery
+flattening (COUNT over a DISTINCT derived table materializes it), paged
+top-N, schemas, temporary tables.
+
 # Continuing from 0.86.0
 
 Syntax work, mostly in sql.c. `case_expr` starts every simple CASE as

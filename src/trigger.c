@@ -296,7 +296,7 @@ static db_status_t fire(db_t *db, trigger_run_t *r, const db_value_t *old_row, d
         if (def->steps[i].kind == STEP_SIGNAL) {
             char message[192];
             sprintf(message, "%s (SQLSTATE %s)", def->steps[i].message, def->steps[i].sqlstate);
-            return db_fail(db, DB_CONSTRAINT, 0, message);
+            return db_fail_state(db, def->steps[i].sqlstate, DB_CONSTRAINT, 0, message);
         }
         status = bind_row(run->stmt, run->map, run->params, new_row, old_row);
         if (status != DB_OK) return status;
