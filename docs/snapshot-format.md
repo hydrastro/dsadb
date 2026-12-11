@@ -151,6 +151,31 @@ actual timestamp selected by the writer, including in WAL records. Older
 schema encodings retain their original byte layout.
 
 
+### Application-time periods (0.82.0)
+
+Bit 29 of the constraint count word announces the table's application-time
+period, written after the INTEGER primary key's name: the period's name,
+then one byte for the start column's number and one for the end column's.
+Readers check that both are columns of the table, distinct, NOT NULL, both
+DATE or both TIMESTAMP of one fractional precision, and that no column has
+the period's name. Bit 3 of a UNIQUE entry's flag byte (table records and
+WAL tag 13) marks a WITHOUT OVERLAPS key, whose stored columns are the key
+columns without the period; it excludes bit 1 (an index), and the table
+must have a period. Readers do not recheck the rows' periods. Older
+readers reject both bits.
+
+### Primary keys (0.81.0)
+
+Bit 2 of a UNIQUE entry's NULLS NOT DISTINCT byte (in table records and
+WAL tag 13) marks the table's primary key; it excludes bit 1 (an index).
+Readers check that a table has at most one primary key, counting an
+INTEGER PRIMARY KEY column, and that the key's columns are NOT NULL; WAL
+replay also checks that no stored row holds NULL in them, and makes the
+columns NOT NULL. Bit 28 of the constraint count word announces the
+INTEGER primary key's declared name, written as a name after the indexes;
+the table must have an INTEGER primary key column. Older readers reject
+both.
+
 ### Assertions (0.77.0)
 
 A view record whose text starts with `ASSERTION ` is an assertion: then

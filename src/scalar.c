@@ -88,6 +88,18 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = call->returns;
         return DB_OK;
     }
+    if (op == OP_PERIOD) return db_fail(s->db, DB_SYNTAX, ins->offset, "a PERIOD value needs a period predicate");
+    if (op == OP_PERIOD_PREDICATE) {
+        /* Datetimes of one kind on both sides; DATE compares with TIMESTAMP. */
+        type = DB_NULL;
+        for (i = 0; i < ins->index; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_DATE && actual != DB_TIMESTAMP)
+                return db_fail(s->db, DB_TYPE, ins->offset, "a period predicate compares dates or timestamps");
+        }
+        *out = DB_BOOLEAN;
+        return DB_OK;
+    }
     if (op == OP_OVERLAPS) {
         int end[2];
         for (i = 0; i < 2; i++) {
@@ -658,6 +670,37 @@ static db_status_t overlaps(db_t *db, const db_instruction_t *ins, const db_valu
     return DB_OK;
 }
 
+static int is_le(int c) { return c <= 0; }
+static int is_lt(int c) { return c < 0; }
+
+/* Half-open periods [start, end): 0 false, 1 true, 2 unknown. */
+static db_status_t period_predicate(db_t *db, const db_instruction_t *ins, const db_value_t *a, db_value_t *out)
+{
+    int flags, r;
+    flags = (int)ins->value.u.basic.integer;
+    if (((flags & PERIOD_LEFT_VALUE) && compare3(&a[0], &a[1], is_ge) == 1) ||
+        ((flags & PERIOD_RIGHT_VALUE) && compare3(&a[2], &a[3], is_ge) == 1))
+        return db_fail(db, DB_RANGE, ins->offset, "invalid period value: the start must precede the end");
+    switch (flags & PERIOD_RELATION) {
+    case PERIOD_OVERLAPS: r = and3(compare3(&a[0], &a[3], is_lt), compare3(&a[2], &a[1], is_lt)); break;
+    case PERIOD_EQUALS: r = and3(compare3(&a[0], &a[2], is_eq), compare3(&a[1], &a[3], is_eq)); break;
+    case PERIOD_CONTAINS:
+        r = (flags & PERIOD_POINT) ? and3(compare3(&a[0], &a[2], is_le), compare3(&a[2], &a[1], is_lt)) :
+            and3(compare3(&a[0], &a[2], is_le), compare3(&a[3], &a[1], is_le));
+        break;
+    case PERIOD_PRECEDES: r = compare3(&a[1], &a[2], is_le); break;
+    case PERIOD_SUCCEEDS: r = compare3(&a[0], &a[3], is_ge); break;
+    case PERIOD_IMMEDIATELY_PRECEDES: r = compare3(&a[1], &a[2], is_eq); break;
+    default: r = compare3(&a[0], &a[3], is_eq); break;
+    }
+    db_value_clear(out);
+    if (r != 2) {
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = r;
+    }
+    return DB_OK;
+}
+
 db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
                       const db_value_t *args, db_value_t *out)
 {
@@ -671,6 +714,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     db_value_clear(out);
     if (op == OP_SUBQUERY) return db_subquery(stmt, ins->value.u.query, args, ins->offset, out);
     if (op == OP_OVERLAPS) return overlaps(db, ins, args, out);
+    if (op == OP_PERIOD_PREDICATE) return period_predicate(db, ins, args, out);
     if (op == OP_CALL) return db_call_function(stmt, ins, args, out);
     if (op == OP_NORMALIZE || op == OP_IS_NORMALIZED) return db_normalize(stmt, ins, args, out);
     if (op == OP_DOMAIN) {

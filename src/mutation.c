@@ -253,7 +253,7 @@ db_status_t db_check_row(db_stmt_t *s, const db_value_t *row)
     db_check_program_t *check;
     db_value_t result;
     db_status_t status;
-    char message[96];
+    char message[112];
     size_t i;
     for (i = 0; i < ds_vec_size(&s->domain_checks); i++) {
         const db_domain_rules_t *d;
@@ -266,7 +266,8 @@ db_status_t db_check_row(db_stmt_t *s, const db_value_t *row)
         status = db_eval(s, check->program, row, &result);
         if (status != DB_OK) return status;
         if (check->view_option && (result.type == DB_NULL || !result.u.basic.integer)) {
-            sprintf(message, "new row violates WITH CHECK OPTION of view %.48s", check->name);
+            if (check->view_option == 2) sprintf(message, "period %.63s must start before it ends", check->name);
+            else sprintf(message, "new row violates WITH CHECK OPTION of view %.48s", check->name);
             return db_fail(s->db, DB_CONSTRAINT, 0, message);
         }
         if (result.type != DB_NULL && !result.u.basic.integer) {
@@ -393,6 +394,13 @@ static db_status_t updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned 
         status = db_eval(stmt, program, edit->before, &values[target->column]);
         if (status != DB_OK) return status;
     }
+    /* FOR PORTION OF: the row keeps the part of its period inside the bounds. */
+    if (stmt->portion_name) {
+        if (db_compare_values(&values[t->period_start], &stmt->portion_values[0]) < 0)
+            values[t->period_start] = stmt->portion_values[0];
+        if (db_compare_values(&stmt->portion_values[1], &values[t->period_end]) < 0)
+            values[t->period_end] = stmt->portion_values[1];
+    }
     edit->after = (db_value_t *)db_calloc(stmt->db, width, sizeof(*edit->after));
     if (edit->after == NULL) return db_alloc_error(stmt->db);
     for (i = 0; i < width; i++) {
@@ -411,6 +419,27 @@ static db_status_t updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned 
     return DB_HAS_CHECKS(stmt) ? db_check_row(stmt, edit->after) : DB_OK;
 }
 
+/* FOR PORTION OF: the bounds as values of the period's columns, FROM
+ * before TO. */
+static db_status_t portion_bounds(db_stmt_t *s)
+{
+    const db_column_t *col;
+    db_value_t value;
+    db_status_t status;
+    size_t i;
+    col = (const db_column_t *)ds_vec_at(&s->table->columns, s->table->period_start);
+    for (i = 0; i < 2; i++) {
+        status = db_eval(s, s->portion_programs[i], NULL, &value);
+        if (status != DB_OK) return status;
+        if (value.type == DB_NULL) break;
+        status = db_copy_cell(s->db, col, &value, &s->portion_values[i]);
+        if (status != DB_OK) return status;
+    }
+    if (i < 2 || db_compare_values(&s->portion_values[0], &s->portion_values[1]) >= 0)
+        return db_fail(s->db, DB_RANGE, s->portion_offset, "invalid FOR PORTION OF bounds: FROM must precede TO");
+    return DB_OK;
+}
+
 db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
 {
     db_edit_t edit;
@@ -427,15 +456,20 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
         end = stmt->scan_end;
     }
     ds_vec_init(&change->items, sizeof(edit), &stmt->db->context);
-    status = DB_OK;
+    status = stmt->portion_name ? portion_bounds(stmt) : DB_OK;
     if (stmt->kind == ST_UPDATE) {
         size_t i, c;
         for (i = 0; i < ds_vec_size(&stmt->targets); i++) {
             c = ((db_target_t *)ds_vec_at(&stmt->targets, i))->column;
             change->assigned[c / 8] |= (unsigned char)(1 << (c % 8));
         }
+        /* FOR PORTION OF may narrow the period. */
+        for (i = 0; stmt->portion_name && i < 2; i++) {
+            c = i ? stmt->table->period_end : stmt->table->period_start;
+            change->assigned[c / 8] |= (unsigned char)(1 << (c % 8));
+        }
     }
-    for (; pos < end; pos++) {
+    for (; status == DB_OK && pos < end; pos++) {
         if (DB_INTERRUPTED(stmt->db)) { status = DB_CANCELLED; break; }
         edit.position = (stmt->probe_list || stmt->range_active) ? stmt->probe_slots[pos] : pos;
         edit.before = db_slot(stmt->table, edit.position)->row;
@@ -447,6 +481,10 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
             if (status != DB_OK) break;
             if (predicate.type == DB_NULL || !predicate.u.basic.integer) continue;
         }
+        /* FOR PORTION OF changes the rows whose period overlaps the bounds. */
+        if (stmt->portion_name &&
+            (db_compare_values(&edit.before[stmt->table->period_start], &stmt->portion_values[1]) >= 0 ||
+             db_compare_values(&stmt->portion_values[0], &edit.before[stmt->table->period_end]) >= 0)) continue;
         if (stmt->kind == ST_DELETE && stmt->triggers) {
             status = db_trigger_before_row(stmt, DB_EVENT_DELETE, NULL, edit.before, NULL);
             if (status != DB_OK) break;
@@ -489,12 +527,16 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
     change->table = t;
     change->name = t->name;
     change->count = 1;
-    db_primary_key(&(*incoming)[t->primary],&key);
-    hit = (size_t *)ds_rh_map_get(&t->index, &key);
+    if (t->primary != DB_NONE) db_primary_key(&(*incoming)[t->primary], &key);
+    /* The conflict target: the INTEGER key or a UNIQUE map. */
+    hit = s->conflict_unique ? db_unique_find(*(db_unique_t **)ds_vec_at(&t->uniques, s->conflict_unique - 1), *incoming) :
+          (size_t *)ds_rh_map_get(&t->index, &key);
     if (!hit) {
         db_row_slot_t slot;
         if (t->last_id == DB_ROW_ID_MAX)
             return db_fail(s->db, DB_LIMIT, 0, "table row ID space exhausted");
+        if (t->primary != DB_NONE && ds_rh_map_contains(&t->index, &key))
+            return db_fail(s->db, DB_CONSTRAINT, 0, "duplicate primary key");
         slot.row = *incoming;
         slot.id = t->last_id + 1;
         change->kind = ST_INSERT;
@@ -502,19 +544,19 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
         ds_vec_init(&change->items, sizeof(*incoming), &s->db->context);
         if (ds_vec_push(&change->items, incoming) != DS_OK ||
             ds_vec_push(&t->rows, &slot) != DS_OK) return db_alloc_error(s->db);
-        if (ds_rh_map_insert(&t->index, &key, &pos) != DS_OK) {
+        if (t->primary != DB_NONE && ds_rh_map_insert(&t->index, &key, &pos) != DS_OK) {
             ds_vec_pop(&t->rows, NULL);
             return db_alloc_error(s->db);
         }
         if (ds_vec_size(&t->uniques) || ds_vec_size(&t->indexes)) {
             status = db_unique_insert(s->db, t, slot.row, pos);
             if (status != DB_OK) {
-                ds_rh_map_remove(&t->index, &key, NULL);
+                if (t->primary != DB_NONE) ds_rh_map_remove(&t->index, &key, NULL);
                 ds_vec_pop(&t->rows, NULL);
                 return status;
             }
         }
-        db_note_key(t, &key);
+        if (t->primary != DB_NONE) db_note_key(t, &key);
         t->last_id = slot.id;
         *incoming = NULL; /* The table now owns this pending row. */
         return DB_OK;

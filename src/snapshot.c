@@ -338,7 +338,8 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
                    (col->smallint ? COLUMN_SMALLINT : 0) | (col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0) |
                    (!i && (ds_vec_size(&table->checks) || ds_vec_size(&table->uniques) || table->identity ||
                            ds_vec_size(&table->generated) || ds_vec_size(&table->foreign_keys) ||
-                           ds_vec_size(&table->indexes)) ? COLUMN_CHECKS : 0));
+                           ds_vec_size(&table->indexes) || table->primary_name || table->period_name) ?
+                          COLUMN_CHECKS : 0));
         if (col->type == DB_DECIMAL || db_is_interval(col->type)) {
             write_byte(s,col->precision); write_byte(s,col->scale);
         } else if (col->type == DB_TIME || col->type == DB_TIMESTAMP) write_byte(s,col->precision);
@@ -351,14 +352,16 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
         if (col->has_default && !col->clock_default) write_cell(s, col, &col->default_value);
     }
     if (ds_vec_size(&table->checks) || ds_vec_size(&table->uniques) || table->identity ||
-        ds_vec_size(&table->generated) || ds_vec_size(&table->foreign_keys) || ds_vec_size(&table->indexes)) {
+        ds_vec_size(&table->generated) || ds_vec_size(&table->foreign_keys) || ds_vec_size(&table->indexes) ||
+        table->primary_name || table->period_name) {
         db_check_t *check;
         db_unique_t *u;
         size_t j;
         write_u32(s, ds_vec_size(&table->checks) | (ds_vec_size(&table->uniques) << 16) |
                      (table->identity ? 1UL << 24 : 0) | (ds_vec_size(&table->generated) ? 1UL << 25 : 0) |
                      (ds_vec_size(&table->foreign_keys) ? 1UL << 26 : 0) |
-                     (ds_vec_size(&table->indexes) ? 1UL << 27 : 0));
+                     (ds_vec_size(&table->indexes) ? 1UL << 27 : 0) | (table->primary_name ? 1UL << 28 : 0) |
+                     (table->period_name ? 1UL << 29 : 0));
         for (i = 0; i < ds_vec_size(&table->checks); i++) {
             check = (db_check_t *)ds_vec_at(&table->checks, i);
             write_name(s, check->name);
@@ -368,7 +371,7 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
         for (i = 0; i < ds_vec_size(&table->uniques); i++) {
             u = *(db_unique_t **)ds_vec_at(&table->uniques, i);
             write_name(s, u->name);
-            write_byte(s, u->nulls_not_distinct | (u->index << 1));
+            write_byte(s, u->nulls_not_distinct | (u->index << 1) | (u->primary << 2) | (u->overlaps << 3));
             write_byte(s, (int)u->count);
             for (j = 0; j < u->count; j++) write_byte(s, (int)u->columns[j]);
         }
@@ -413,6 +416,12 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
                 write_byte(s, (int)ix->count);
                 for (j = 0; j < ix->count; j++) write_byte(s, (int)ix->columns[j]);
             }
+        }
+        if (table->primary_name) write_name(s, table->primary_name);
+        if (table->period_name) {
+            write_name(s, table->period_name);
+            write_byte(s, (int)table->period_start);
+            write_byte(s, (int)table->period_end);
         }
     }
     write_u32(s, live);
@@ -1537,7 +1546,7 @@ static size_t read_foreign_keys(snapshot_stream_t *s, stored_foreign_t *keys, in
 
 typedef struct stored_unique {
     char name[64];
-    int nulls_not_distinct, index;
+    int nulls_not_distinct, index, primary, overlaps;
     size_t count, columns[DB_MAX_COLUMNS];
 } stored_unique_t;
 
@@ -1581,7 +1590,7 @@ static size_t read_checks(snapshot_stream_t *s, db_check_t *checks, char names[]
     *unique_count = (size_t)((word >> 16) & 0xFFUL);
     *has_identity = (int)(word >> 24);
     if ((!count && !*unique_count && !*has_identity) || count > DB_MAX_CHECKS ||
-        *unique_count > DB_MAX_UNIQUES || *has_identity > 15) {
+        *unique_count > DB_MAX_UNIQUES || *has_identity > 63) {
         corrupt(s); return 0;
     }
     for (i = 0; i < count; i++) {
@@ -1604,10 +1613,14 @@ static size_t read_checks(snapshot_stream_t *s, db_check_t *checks, char names[]
         uniques[i].nulls_not_distinct = read_byte(s);
         uniques[i].count = (size_t)read_byte(s);
         if (s->status != DB_OK) break;
-        if (uniques[i].nulls_not_distinct > 3 || !uniques[i].count || uniques[i].count > (size_t)width) {
+        /* 1 NULLS NOT DISTINCT, 2 an index, 4 the primary key, 8 WITHOUT OVERLAPS. */
+        if (uniques[i].nulls_not_distinct > 15 || ((uniques[i].nulls_not_distinct & 2) &&
+            (uniques[i].nulls_not_distinct & 12)) || !uniques[i].count || uniques[i].count > (size_t)width) {
             corrupt(s); break;
         }
-        uniques[i].index = uniques[i].nulls_not_distinct >> 1;
+        uniques[i].overlaps = uniques[i].nulls_not_distinct >> 3;
+        uniques[i].primary = (uniques[i].nulls_not_distinct >> 2) & 1;
+        uniques[i].index = (uniques[i].nulls_not_distinct >> 1) & 1;
         uniques[i].nulls_not_distinct &= 1;
         for (j = 0; j < uniques[i].count && s->status == DB_OK; j++) {
             uniques[i].columns[j] = (size_t)read_byte(s);
@@ -1728,7 +1741,7 @@ static void read_view(snapshot_stream_t *s, const char *name)
 
 static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
 {
-    char name[64], names[DB_MAX_COLUMNS][64], check_names[DB_MAX_CHECKS][64];
+    char name[64], names[DB_MAX_COLUMNS][64], check_names[DB_MAX_CHECKS][64], primary_name[64], period_name[64];
     char domains[DB_MAX_COLUMNS][64];
     db_column_t cols[DB_MAX_COLUMNS];
     db_check_t checks[DB_MAX_CHECKS];
@@ -1742,8 +1755,9 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
     stored_foreign_t foreign[DB_MAX_FOREIGN_KEYS];
     stored_index_t indexes[DB_MAX_INDEXES];
     int width, i, j, type, flags, primary, has_checks, has_identity, identity_always;
-    size_t check_count, generated_count, generated_loaded, foreign_count, index_count, k;
+    size_t check_count, generated_count, generated_loaded, foreign_count, index_count, k, period_start, period_end;
     memset(cols, 0, sizeof(cols));
+    period_start = period_end = 0;
     has_checks = 0; check_count = 0; unique_count = 0; has_identity = 0;
     identity_column = 0; identity_always = 0; generated_count = generated_loaded = 0; foreign_count = 0;
     index_count = 0;
@@ -1839,17 +1853,49 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
     }
     if ((has_identity & 4) && s->status == DB_OK) foreign_count = read_foreign_keys(s, foreign, width);
     if ((has_identity & 8) && s->status == DB_OK) index_count = read_indexes(s, indexes, width);
+    /* Bit 28: the INTEGER primary key's declared name. */
+    if ((has_identity & 16) && s->status == DB_OK) {
+        read_name(s, primary_name);
+        if (!primary) corrupt(s);
+    }
+    /* Bit 29: the application-time period, its name and columns. */
+    if ((has_identity & 32) && s->status == DB_OK) {
+        read_name(s, period_name);
+        period_start = (size_t)read_byte(s);
+        period_end = (size_t)read_byte(s);
+        if (s->status == DB_OK && (period_start >= (size_t)width || period_end >= (size_t)width ||
+            period_start == period_end || !cols[period_start].not_null || !cols[period_end].not_null ||
+            (cols[period_start].type != DB_DATE && cols[period_start].type != DB_TIMESTAMP) ||
+            cols[period_start].type != cols[period_end].type ||
+            cols[period_start].precision != cols[period_end].precision)) corrupt(s);
+        for (i = 0; s->status == DB_OK && i < width; i++) if (!strcmp(names[i], period_name)) corrupt(s);
+    }
+    for (k = 0; s->status == DB_OK && k < unique_count; k++) {
+        if (uniques[k].overlaps && !(has_identity & 32)) corrupt(s);
+        if (!uniques[k].primary) continue;
+        if (primary++) corrupt(s);
+        for (j = 0; j < (int)uniques[k].count; j++)
+            if (!cols[uniques[k].columns[j]].not_null) corrupt(s);
+    }
     rows = read_u32(s);
     ids.previous = 0;
     ids.maximum = ids.explicit_ids ? read_u32(s) : rows;
     if (rows > ids.maximum) corrupt(s);
     if (s->status == DB_OK)
         s->status = db_create_table(s->db, name, cols, (size_t)width, checks, check_count, &table);
-    for (i = 0; s->status == DB_OK && i < (int)unique_count; i++) {
+    for (i = 0; s->status == DB_OK && i < (int)unique_count; i++)
         s->status = db_unique_add(s->db, table, uniques[i].name, uniques[i].columns, uniques[i].count,
-                                  uniques[i].nulls_not_distinct);
-        if (s->status == DB_OK)
-            (*(db_unique_t **)ds_vec_at(&table->uniques, (size_t)i))->index = uniques[i].index;
+                                  uniques[i].nulls_not_distinct | (uniques[i].index << 1) |
+                                  (uniques[i].primary << 2) | (uniques[i].overlaps << 3));
+    if (s->status == DB_OK && (has_identity & 16)) {
+        table->primary_name = db_copy(s->db, primary_name, strlen(primary_name));
+        if (!table->primary_name) s->status = db_alloc_error(s->db);
+    }
+    if (s->status == DB_OK && (has_identity & 32)) {
+        table->period_name = db_copy(s->db, period_name, strlen(period_name));
+        if (!table->period_name) s->status = db_alloc_error(s->db);
+        table->period_start = period_start;
+        table->period_end = period_end;
     }
     for (k = 0; s->status == DB_OK && k < index_count; k++) {
         db_index_t *ix;
@@ -2077,7 +2123,7 @@ static void write_constraint_change(snapshot_stream_t *s, db_change_t *entry)
         u = *(db_unique_t **)ds_vec_at(&entry->items, 0);
         write_name(s, u->name);
         if (!add) return;
-        write_byte(s, u->nulls_not_distinct | (u->index << 1));
+        write_byte(s, u->nulls_not_distinct | (u->index << 1) | (u->primary << 2) | (u->overlaps << 3));
         write_byte(s, (int)u->count);
         for (j = 0; j < u->count; j++) write_byte(s, (int)u->columns[j]);
     } else if (entry->constraint == DB_CONSTRAINT_INDEX) {
@@ -2443,7 +2489,7 @@ static void read_constraint_change(snapshot_stream_t *s, int tag)
         if (kind == DB_CONSTRAINT_FOREIGN) read_name(s, parent);
         else if (kind == DB_CONSTRAINT_UNIQUE) flags = read_byte(s);
         count = (size_t)read_byte(s);
-        if (s->status == DB_OK && (!count || count > width || flags > 3)) corrupt(s);
+        if (s->status == DB_OK && (!count || count > width || flags > 15 || ((flags & 2) && (flags & 12)))) corrupt(s);
         for (j = 0; s->status == DB_OK && j < count; j++) {
             columns[j] = (size_t)read_byte(s);
             if (columns[j] >= width) corrupt(s);

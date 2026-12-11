@@ -338,14 +338,20 @@ static int statement_events(const db_stmt_t *s, unsigned char *assigned)
     size_t i;
     int events;
     memset(assigned, 0, DB_MAX_COLUMNS / 8);
-    if (s->kind == ST_DELETE) return DB_EVENT_DELETE;
+    /* FOR PORTION OF inserts the rows' leftovers, and may narrow the period. */
+    events = s->portion_name ? DB_EVENT_INSERT : 0;
+    if (s->kind == ST_DELETE) return events | DB_EVENT_DELETE;
     if (s->kind == ST_UPDATE) {
         for (i = 0; i < ds_vec_size(&s->targets); i++) {
             size_t c;
             c = ((db_target_t *)ds_vec_at((ds_vec_t *)&s->targets, i))->column;
             assigned[c / 8] |= (unsigned char)(1 << (c % 8));
         }
-        return DB_EVENT_UPDATE;
+        if (s->portion_name) {
+            assigned[s->table->period_start / 8] |= (unsigned char)(1 << (s->table->period_start % 8));
+            assigned[s->table->period_end / 8] |= (unsigned char)(1 << (s->table->period_end % 8));
+        }
+        return events | DB_EVENT_UPDATE;
     }
     if (s->kind == ST_INSERT) {
         const db_upsert_set_t *a;

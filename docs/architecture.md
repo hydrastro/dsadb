@@ -176,6 +176,34 @@ programs of a private statement whose pattern operators read the match
 through the statement's match state, so RUNNING and FINAL differ only in
 how far a reference may look.
 
+## Keys
+
+The INTEGER primary key keeps its hash map from key to row slot, which
+point reads, joins, generated keys and upserts use directly. Every other
+key, a composite or non-integer primary key included, is a UNIQUE map
+from the key's cells to the row slot, kept in step with the rows by the
+same staging that writes them; the primary key is one of those maps with
+a flag, and its columns are NOT NULL, so NULL keys never reach it.
+
+## Periods
+
+A table's application-time period is a name and two column numbers
+(`period_name`, `period_start`, `period_end`). Its start < end rule is a
+CHECK compiled from text at prepare time, like stored CHECKs. A period
+name is resolved only as a period predicate operand: the parser turns it
+into the two columns with `period_part` set, and binding maps them to
+the table's columns by name, alias and join. A WITHOUT OVERLAPS key is a
+UNIQUE entry flagged `overlaps` with no map: a statement that inserts or
+updates rows of a table with such keys is journaled, and when it is done
+`db_check_overlaps` chains the written rows by key and makes one pass
+over the table, so the cost is one scan per statement and key.
+
+UPDATE and DELETE FOR PORTION OF are ordinary changes with a filter on
+the period and, for UPDATE, narrowed periods. What lies outside the bounds
+is inserted after the change, in the same statement, as one more journal
+entry: undo, the WAL, triggers and the later constraint checks treat the
+leftovers as inserted rows.
+
 ## Writes with RETURNING and CHECK
 
 A write stages its rows first. CHECK programs, compiled from the table's

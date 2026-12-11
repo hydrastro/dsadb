@@ -8,6 +8,7 @@
 static int unique_key(const db_unique_t *u, const db_value_t *row, db_value_t *key)
 {
     size_t i;
+    if (u->overlaps) return 0;
     for (i = 0; i < u->count; i++) {
         key[i] = row[u->columns[i]];
         if (key[i].type == DB_NULL && !u->nulls_not_distinct) return 0;
@@ -18,12 +19,13 @@ static int unique_key(const db_unique_t *u, const db_value_t *row, db_value_t *k
 static db_status_t violation(db_t *db, const db_unique_t *u)
 {
     char message[128];
-    sprintf(message, "duplicate key violates UNIQUE constraint %.63s", u->name);
+    sprintf(message, "duplicate key violates %s constraint %.63s", u->primary ? "PRIMARY KEY" : "UNIQUE", u->name);
     return db_fail(db, DB_CONSTRAINT, 0, message);
 }
 
+/* flags: 1 NULLS NOT DISTINCT, 2 a UNIQUE index, 4 the PRIMARY KEY. */
 db_status_t db_unique_add(db_t *db, db_table_t *t, const char *name, const size_t *columns,
-                          size_t count, int nulls_not_distinct)
+                          size_t count, int flags)
 {
     db_unique_t *u;
     db_status_t status;
@@ -31,7 +33,10 @@ db_status_t db_unique_add(db_t *db, db_table_t *t, const char *name, const size_
     if (!u) return db_alloc_error(db);
     u->count = count;
     memcpy(u->columns, columns, count * sizeof(*columns));
-    u->nulls_not_distinct = nulls_not_distinct;
+    u->nulls_not_distinct = flags & 1;
+    u->index = (flags >> 1) & 1;
+    u->primary = (flags >> 2) & 1;
+    u->overlaps = (flags >> 3) & 1;
     u->name = db_copy(db, name, strlen(name));
     status = u->name ? db_tuple_map_db(db, &u->map, &u->count, sizeof(size_t)) : db_alloc_error(db);
     if (status == DB_OK && ds_vec_push(&t->uniques, &u) != DS_OK) {
@@ -43,6 +48,160 @@ db_status_t db_unique_add(db_t *db, db_table_t *t, const char *name, const size_
         db_free(db, u);
     }
     return status;
+}
+
+/* A PRIMARY KEY other than one INTEGER column is a UNIQUE map so flagged. */
+db_unique_t *db_unique_primary(const db_table_t *t)
+{
+    db_unique_t *u;
+    size_t i;
+    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (u->primary) return u;
+    }
+    return NULL;
+}
+
+/* The slot holding the row's key, or NULL; NULL keys match nothing
+ * unless NULLS NOT DISTINCT. */
+size_t *db_unique_find(db_unique_t *u, const db_value_t *row)
+{
+    db_value_t key[DB_MAX_COLUMNS];
+    return unique_key(u, row, key) ? (size_t *)ds_swiss_map_get(&u->map, key) : NULL;
+}
+
+int db_has_primary(const db_table_t *t)
+{
+    return t->primary != DB_NONE || db_unique_primary(t);
+}
+
+int db_has_overlaps(const db_table_t *t)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size(&t->uniques); i++)
+        if ((*(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i))->overlaps) return 1;
+    return 0;
+}
+
+static int overlap_key(const db_unique_t *u, const db_value_t *row, db_value_t *key)
+{
+    size_t i;
+    for (i = 0; i < u->count; i++) {
+        key[i] = row[u->columns[i]];
+        if (key[i].type == DB_NULL && !u->nulls_not_distinct) return 0;
+    }
+    return 1;
+}
+
+/* WITHOUT OVERLAPS: the rows at `written` (every row when NULL) against
+ * the rows with the same key, whose periods [start, end) must not
+ * overlap theirs. The written rows are chained by key, then one pass over
+ * the table meets each of them. */
+db_status_t db_overlaps_check(db_t *db, db_table_t *t, const db_unique_t *u, const size_t *written, size_t count)
+{
+    ds_swiss_map_t heads;
+    db_value_t key[DB_MAX_COLUMNS], *row, *other;
+    size_t *next, *head, i, w, pos, at, width;
+    db_status_t status;
+    bool inserted;
+    char message[160];
+    if (!written) count = ds_vec_size(&t->rows);
+    if (!count) return DB_OK;
+    width = u->count;
+    status = db_tuple_map_db(db, &heads, &width, sizeof(size_t));
+    if (status != DB_OK) return status;
+    next = (size_t *)db_alloc(db, count * sizeof(*next));
+    if (!next) {
+        ds_swiss_map_destroy(&heads);
+        return db_alloc_error(db);
+    }
+    for (i = 0; status == DB_OK && i < count; i++) {
+        row = db_slot(t, written ? written[i] : i)->row;
+        if (!row || !overlap_key(u, row, key)) continue;
+        head = (size_t *)ds_swiss_map_emplace(&heads, key, &inserted);
+        if (!head) { status = db_alloc_error(db); break; }
+        next[i] = inserted ? DB_NONE : *head;
+        *head = i;
+    }
+    for (pos = 0; status == DB_OK && pos < ds_vec_size(&t->rows); pos++) {
+        row = db_slot(t, pos)->row;
+        if (!row || !overlap_key(u, row, key)) continue;
+        head = (size_t *)ds_swiss_map_get(&heads, key);
+        for (w = head ? *head : DB_NONE; w != DB_NONE; w = next[w]) {
+            at = written ? written[w] : w;
+            if (at == pos) continue;
+            other = db_slot(t, at)->row;
+            if (db_compare_values(&row[t->period_start], &other[t->period_end]) < 0 &&
+                db_compare_values(&other[t->period_start], &row[t->period_end]) < 0) {
+                sprintf(message, "overlapping periods of one key violate %s constraint %.63s",
+                        u->primary ? "PRIMARY KEY" : "UNIQUE", u->name);
+                status = db_fail(db, DB_CONSTRAINT, 0, message);
+                break;
+            }
+        }
+    }
+    db_free(db, next);
+    ds_swiss_map_destroy(&heads);
+    return status;
+}
+
+/* After a statement: the rows its journal entries from `mark` inserted or
+ * updated, table by table, against the tables' WITHOUT OVERLAPS keys. */
+db_status_t db_check_overlaps(db_t *db, size_t mark)
+{
+    db_change_t *e, *f;
+    db_table_t *t;
+    db_unique_t *u;
+    ds_vec_t written;
+    size_t i, j, k, n;
+    db_status_t status;
+    status = DB_OK;
+    ds_vec_init(&written, sizeof(size_t), &db->context);
+    n = ds_vec_size(&db->journal);
+    for (i = mark; status == DB_OK && i < n; i++) {
+        e = (db_change_t *)ds_vec_at(&db->journal, i);
+        t = e->table;
+        if ((e->kind != ST_INSERT && e->kind != ST_UPDATE) || !db_has_overlaps(t)) continue;
+        /* Each table once, at its first entry. */
+        for (j = mark; j < i; j++) {
+            f = (db_change_t *)ds_vec_at(&db->journal, j);
+            if (f->table == t && (f->kind == ST_INSERT || f->kind == ST_UPDATE)) break;
+        }
+        if (j < i) continue;
+        ds_vec_clear(&written);
+        for (j = i; status == DB_OK && j < n; j++) {
+            f = (db_change_t *)ds_vec_at(&db->journal, j);
+            if (f->table != t) continue;
+            if (f->kind == ST_INSERT)
+                for (k = 0; status == DB_OK && k < f->count; k++) {
+                    size_t at;
+                    at = f->first + k;
+                    if (ds_vec_push(&written, &at) != DS_OK) status = db_alloc_error(db);
+                }
+            else if (f->kind == ST_UPDATE)
+                for (k = 0; status == DB_OK && k < ds_vec_size(&f->items); k++)
+                    if (ds_vec_push(&written, &((db_edit_t *)ds_vec_at(&f->items, k))->position) != DS_OK)
+                        status = db_alloc_error(db);
+        }
+        /* NULL means every row to db_overlaps_check: nothing written, nothing to check. */
+        for (k = 0; status == DB_OK && ds_vec_size(&written) && k < ds_vec_size(&t->uniques); k++) {
+            u = *(db_unique_t **)ds_vec_at(&t->uniques, k);
+            if (u->overlaps)
+                status = db_overlaps_check(db, t, u, (const size_t *)ds_vec_data(&written), ds_vec_size(&written));
+        }
+    }
+    ds_vec_destroy(&written);
+    return status;
+}
+
+/* The INTEGER primary key's name: declared, or pk_table. */
+void db_primary_name(const db_table_t *t, char *out)
+{
+    if (t->primary_name) strcpy(out, t->primary_name);
+    else {
+        strcpy(out, "pk_");
+        strcat(out, t->name);
+    }
 }
 
 /* The integrity check: each map holds exactly the keys of the stored rows. */

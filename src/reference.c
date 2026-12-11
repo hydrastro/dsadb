@@ -133,7 +133,8 @@ static db_unique_t *referenced_unique(const db_foreign_key_t *fk, const db_table
     size_t i, j, k;
     for (i = 0; i < ds_vec_size(&parent->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&parent->uniques, i);
-        if (u->count != fk->count) continue;
+        /* A WITHOUT OVERLAPS key is unique only with its period. */
+        if (u->count != fk->count || u->overlaps) continue;
         for (j = 0; j < u->count; j++) {
             for (k = 0; k < fk->count && fk->parent_columns[k] != u->columns[j]; k++) {}
             if (k == fk->count) break;
@@ -266,10 +267,14 @@ db_status_t db_attach_foreign_keys(db_stmt_t *s, db_table_t *t)
         fk->initially_deferred = def->initially_deferred;
         status = DB_OK;
         if (!def->parent_count) {
-            if (parent->primary == DB_NONE)
-                status = db_fail(db, DB_CONSTRAINT, def->offset, "referenced table has no primary key");
-            else if (def->count != 1)
+            db_unique_t *key;
+            key = db_unique_primary(parent);
+            if (!db_has_primary(parent) || (key && key->overlaps))
+                status = db_fail(db, DB_CONSTRAINT, def->offset, key ? "a foreign key cannot reference a WITHOUT OVERLAPS key" :
+                                 "referenced table has no primary key");
+            else if (def->count != (key ? key->count : 1))
                 status = db_fail(db, DB_CONSTRAINT, def->offset, "foreign key and primary key widths differ");
+            else if (key) memcpy(fk->parent_columns, key->columns, key->count * sizeof(*key->columns));
             else fk->parent_columns[0] = parent->primary;
         } else if (def->parent_count != def->count)
             status = db_fail(db, DB_CONSTRAINT, def->offset, "number of referencing and referenced columns differ");
@@ -654,7 +659,7 @@ static db_status_t child_candidates(db_t *db, db_table_t *child, const db_foreig
     }
     for (i = 0; !ix && !u && i < ds_vec_size(&child->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&child->uniques, i);
-        if (!same_columns(u->columns, u->count, fk, order)) u = NULL;
+        if (u->overlaps || !same_columns(u->columns, u->count, fk, order)) u = NULL;
     }
     if ((!ix && !u) || child->disk) return DB_OK;
     *scan = 0;

@@ -1,3 +1,78 @@
+# 0.83.0 — UPDATE and DELETE FOR PORTION OF, correlation names
+
+- Add `UPDATE t FOR PORTION OF period FROM start TO end SET ...` and
+  `DELETE FROM t FOR PORTION OF period FROM start TO end` (SQL:2011 T181):
+  rows meeting the WHERE clause whose period overlaps [start, end) are
+  narrowed to it and updated, or deleted, and the parts of their periods
+  outside the bounds are inserted back with the old values.
+- Leftovers go through BEFORE INSERT triggers, generated columns, CHECK
+  constraints, keys, foreign keys and AFTER INSERT triggers; the statement
+  fires INSERT statement triggers and UPDATE OF triggers on the period's
+  columns. Counts, RETURNING and delta tables report the changed rows
+  only.
+- Bounds are constant expressions (parameters allowed) of the period's
+  type, read once per execution; NULL or start >= end is DB_RANGE. SET
+  cannot assign the period's columns; views are refused.
+- Add correlation names to UPDATE and DELETE: `UPDATE t [AS] x SET ...`,
+  `DELETE FROM t [AS] x ...`, through views and INSTEAD OF triggers too.
+- Compare random FOR PORTION OF statements, with and without a WITHOUT
+  OVERLAPS key, with a Python model (tests/portions.py), and test
+  triggers, keys, rollback, parameters and persistence, allocation
+  failures in C and mutation testing.
+
+# 0.82.0 — application-time periods and WITHOUT OVERLAPS
+
+- Add `PERIOD FOR name (start, end)` to CREATE TABLE (SQL:2011 T181): two
+  DATE columns or two TIMESTAMP columns of one precision, made NOT NULL,
+  with start < end checked on every insert and update. At most one per
+  table; its columns cannot be dropped or made nullable, and DROP COLUMN of
+  other columns keeps it (and its undo puts it back).
+- Add `WITHOUT OVERLAPS` as the last part of a PRIMARY KEY or UNIQUE
+  constraint, in CREATE TABLE and ALTER TABLE ADD CONSTRAINT: rows with
+  equal key columns must have periods that do not overlap. Each INSERT,
+  UPDATE and MERGE is checked when complete, referential actions included;
+  ADD CONSTRAINT checks the rows already there. Foreign keys and ON
+  CONFLICT targets cannot use such keys.
+- Add the period predicates (T502): OVERLAPS, EQUALS, CONTAINS (a period
+  or a point), PRECEDES, SUCCEEDS, IMMEDIATELY PRECEDES and IMMEDIATELY
+  SUCCEEDS between a period name, `alias.name`, or `PERIOD (start, end)`,
+  with half-open semantics and UNKNOWN for NULL bounds. `PERIOD (a, b)`
+  with a >= b is a range error.
+- Add `information_schema.periods`.
+- Storage: bit 29 of the constraint word announces the period (its name,
+  start and end column numbers) after the INTEGER key's name, and bit 3 of
+  a UNIQUE entry's flag byte marks WITHOUT OVERLAPS (table images and WAL
+  tag 13). Older readers reject both.
+- Behaviour change: `contains`, `equals`, `precedes`, `succeeds`,
+  `immediately` and `overlaps` after a column name now start a period
+  predicate; a column named like a period predicate keyword needs quotes
+  in that position.
+- Test the predicates against a Python model and WITHOUT OVERLAPS keys
+  against a model of random inserts, updates and deletes
+  (tests/periods.py), with persistence, stored-image checks, allocation
+  failures in C and mutation tests of the new code.
+
+# 0.81.0 — primary keys of any type, upserts on any key
+
+- PRIMARY KEY accepts any columns of any types, as a column or table
+  constraint (E141-03): a key other than one INTEGER or BIGINT column is a
+  UNIQUE map flagged as the primary key, and its columns are NOT NULL.
+  `CONSTRAINT name` names the key, INTEGER keys included.
+- Add `ALTER TABLE ... ADD [CONSTRAINT name] PRIMARY KEY (columns)`, which
+  makes the columns NOT NULL (undone on rollback), and DROP CONSTRAINT of
+  such keys; DROP NOT NULL refuses key columns.
+- `REFERENCES table` without columns references any primary key.
+- `ON CONFLICT (columns)` takes a column list naming the integer key or any
+  UNIQUE constraint or index; DO UPDATE without a target needs a primary
+  key. PRIMARY KEY violations name the constraint.
+- Storage: bit 2 of a UNIQUE entry's flag byte marks the primary key, and
+  bit 28 of the constraint word announces the INTEGER key's name after the
+  indexes (table images and WAL tag 13). Older readers reject both.
+- Compare random statements on composite and TEXT keys, upserts and a
+  cascading composite foreign key with SQLite (tests/primary_keys.py),
+  test persistence and stored-image checks, sweep allocation failures in
+  C, and mutation-test the new code.
+
 # 0.80.0 — data change delta tables
 
 - Add `{OLD | NEW | FINAL} TABLE (INSERT | UPDATE | DELETE | MERGE ...)

@@ -1830,7 +1830,8 @@ static void test_sql_extensions(void)
     expect_error(db, "SELECT 'x' LIKE 'x!' ESCAPE '!'", DB_RANGE);
     expect_error(db, "SELECT 1 IN ()", DB_SYNTAX);
     expect_error(db, "SELECT COALESCE(1)", DB_SYNTAX);
-    expect_error(db, "CREATE TABLE bad(v TEXT,PRIMARY KEY(v))", DB_CONSTRAINT);
+    execute(db, "CREATE TABLE textkey(v TEXT,PRIMARY KEY(v))");
+    expect_error(db, "INSERT INTO textkey VALUES('a'),('a')", DB_CONSTRAINT);
     expect_error(db, "CREATE TABLE bad(v INT,PRIMARY KEY(x))", DB_NOT_FOUND);
     expect_error(db, "CREATE TABLE bad(v INT PRIMARY KEY,PRIMARY KEY(v))", DB_CONSTRAINT);
     execute(db, "CREATE TABLE a(id INT,b BOOLEAN,PRIMARY KEY(id))");
@@ -4719,7 +4720,7 @@ static void test_constraint_changes(void)
     expect_error(db, "ALTER TABLE p DROP CONSTRAINT missing", DB_NOT_FOUND);
     expect_error(db, "ALTER TABLE p DROP CONSTRAINT pu CASCADE", DB_SYNTAX);
     execute(db, "ALTER TABLE p DROP CONSTRAINT IF EXISTS missing");
-    expect_error(db, "ALTER TABLE p ADD PRIMARY KEY (u)", DB_SYNTAX);
+    expect_error(db, "ALTER TABLE p ADD PRIMARY KEY (u)", DB_CONSTRAINT);
     execute(db, "BEGIN");
     execute(db, "CREATE TABLE fresh(a INT)");
     expect_error(db, "ALTER TABLE fresh ADD CHECK (a > 0)", DB_STATE);
@@ -6214,6 +6215,120 @@ static void test_delta_tables(void)
     printf("delta table allocation failures checked: %lu\n", (unsigned long)failures);
 }
 
+static void test_primary_keys(void)
+{
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    size_t failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    failures = sweep(db, &fault, "CREATE TABLE k(a INT, b TEXT, v INT, CONSTRAINT kk PRIMARY KEY (b, a))", 1);
+    execute(db, "CREATE TABLE k(a INT, b TEXT, v INT, CONSTRAINT kk PRIMARY KEY (b, a))");
+    execute(db, "INSERT INTO k SELECT x, 'w' || CAST(x % 7 AS TEXT), x FROM generate_series(1, 50) AS g(x)");
+    execute(db, "CREATE TABLE r(a INT, b TEXT, FOREIGN KEY (b, a) REFERENCES k ON UPDATE CASCADE)");
+    execute(db, "INSERT INTO r SELECT a, b FROM k WHERE a < 10");
+    failures += sweep(db, &fault, "INSERT INTO k SELECT x, 'w' || CAST(x % 7 AS TEXT), 0 FROM generate_series(40, 60) "
+                                  "AS g(x) ON CONFLICT (a, b) DO UPDATE SET v = k.v + excluded.a", 1);
+    failures += sweep(db, &fault, "UPDATE k SET a = a + 100 WHERE a < 5", 1);
+    expect_error(db, "INSERT INTO k VALUES (1, 'w1', 0)", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO k VALUES (NULL, 'w1', 0)", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE k DROP CONSTRAINT kk", DB_CONSTRAINT);
+    execute(db, "DROP TABLE r");
+    failures += sweep(db, &fault, "ALTER TABLE k DROP CONSTRAINT kk", 1);
+    execute(db, "ALTER TABLE k DROP CONSTRAINT kk");
+    failures += sweep(db, &fault, "ALTER TABLE k ADD PRIMARY KEY (a, v)", 1);
+    execute(db, "ALTER TABLE k ADD PRIMARY KEY (a, v)");
+    expect_error(db, "ALTER TABLE k ADD PRIMARY KEY (b)", DB_CONSTRAINT);
+    /* Errors point at the PRIMARY KEY clause. */
+    expect_error(db, "ALTER TABLE k ADD PRIMARY KEY (b, b)", DB_CONSTRAINT);
+    CHECK(db_last_error(db)->offset == 18);
+    expect_error(db, "CREATE TABLE e(a TEXT, b TEXT, PRIMARY KEY (b, a, b))", DB_CONSTRAINT);
+    CHECK(db_last_error(db)->offset == 31);
+    expect_error(db, "CREATE TABLE e(a TEXT, b TEXT, UNIQUE (a), c TEXT CONSTRAINT k PRIMARY KEY, CONSTRAINT k CHECK (a > b))",
+                 DB_CONSTRAINT);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.table_constraints "
+               "WHERE table_name = 'k' AND constraint_type = 'PRIMARY KEY'", DB_INTEGER, 1);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("primary key allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_periods(void)
+{
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    size_t failures;
+    const char *sql;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    sql = "CREATE TABLE b(room INT, s DATE, f DATE, v INT, PERIOD FOR p (s, f), PRIMARY KEY (room, p WITHOUT OVERLAPS))";
+    failures = sweep(db, &fault, sql, 1);
+    execute(db, sql);
+    execute(db, "INSERT INTO b SELECT x % 10, DATE '2020-01-01' + x, DATE '2020-01-01' + x + 1, x "
+                "FROM generate_series(1, 60) AS g(x)");
+    sql = "INSERT INTO b SELECT x, DATE '2021-01-01' + x, DATE '2021-01-01' + x + 3, 0 FROM generate_series(1, 20) AS g(x)";
+    execute(db, "BEGIN");
+    execute(db, sql);
+    execute(db, "ROLLBACK");
+    failures += sweep(db, &fault, sql, 0);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM b", DB_INTEGER, 80);
+    failures += sweep(db, &fault, "UPDATE b SET s = s - 1 WHERE v > 0 AND v < 10", 1);
+    expect_error(db, "UPDATE b SET s = s - 10 WHERE v = 15", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO b VALUES (1, DATE '2020-01-02', DATE '2020-01-02', 0)", DB_CONSTRAINT);
+    failures += sweep(db, &fault, "SELECT COUNT(*) FROM b AS x, b AS y WHERE x.p OVERLAPS y.p AND x.room < y.room "
+                                  "AND PERIOD (x.s, x.f + 1) CONTAINS DATE '2020-02-01'", 0);
+    execute(db, "CREATE TABLE l(k INT, s DATE, f DATE, PERIOD FOR q (s, f))");
+    execute(db, "INSERT INTO l SELECT x % 5, DATE '2020-01-01' + x, DATE '2020-01-02' + x FROM generate_series(1, 40) AS g(x)");
+    failures += sweep(db, &fault, "ALTER TABLE l ADD CONSTRAINT lk UNIQUE (k, q WITHOUT OVERLAPS)", 1);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM information_schema.periods", DB_INTEGER, 2);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("period allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_portions(void)
+{
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    size_t failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE b(room INT, guest TEXT, s DATE, f DATE, n INT GENERATED ALWAYS AS (f - s), "
+                "PERIOD FOR p (s, f), PRIMARY KEY (room, p WITHOUT OVERLAPS), CHECK (n > 0))");
+    execute(db, "CREATE TABLE log(what TEXT, room INT)");
+    execute(db, "CREATE TRIGGER bi BEFORE INSERT ON b FOR EACH ROW SET NEW.guest = NEW.guest || '+'");
+    execute(db, "CREATE TRIGGER ai AFTER INSERT ON b FOR EACH ROW INSERT INTO log VALUES ('ai', NEW.room)");
+    execute(db, "INSERT INTO b (room, guest, s, f) SELECT x, 'g' || CAST(x AS TEXT), DATE '2020-01-01', "
+                "DATE '2020-03-01' FROM generate_series(1, 30) AS g(x)");
+    failures = sweep(db, &fault, "UPDATE b FOR PORTION OF p FROM DATE '2020-01-10' TO DATE '2020-01-20' "
+                                 "SET guest = 'new' WHERE room < 4", 1);
+    failures += sweep(db, &fault, "DELETE FROM b FOR PORTION OF p FROM DATE '2020-02-01' TO DATE '2020-02-02' "
+                                  "WHERE room > 27 RETURNING room, s, f", 1);
+    failures += sweep(db, &fault, "SELECT COUNT(*) FROM OLD TABLE (UPDATE b FOR PORTION OF p FROM DATE '2020-01-05' "
+                                  "TO DATE '2020-01-06' SET guest = 'x' WHERE room = 7) AS o", 1);
+    failures += sweep(db, &fault, "UPDATE b AS x SET guest = x.guest || '!' WHERE x.room = 3", 1);
+    /* Autocommit: a failure undoes the change and its leftovers. */
+    failures += sweep(db, &fault, "UPDATE b FOR PORTION OF p FROM DATE '2020-01-15' TO DATE '2020-01-16' "
+                                  "SET guest = 'y' WHERE room = 5", 0);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM b WHERE room = 5", DB_INTEGER, 3);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM b", DB_INTEGER, 32);
+    expect_error(db, "UPDATE b FOR PORTION OF p FROM DATE '2020-01-15' TO DATE '2020-01-15' SET guest = 'z'", DB_RANGE);
+    expect_error(db, "UPDATE b FOR PORTION OF p FROM DATE '2020-01-01' TO DATE '2020-01-02' SET room = 6 "
+                     "WHERE room = 5", DB_CONSTRAINT);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("FOR PORTION OF allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
 static void test_match_recognize(void)
 {
     db_config_t config;
@@ -6869,6 +6984,9 @@ int main(void)
     test_domains();
     test_assertions();
     test_delta_tables();
+    test_primary_keys();
+    test_periods();
+    test_portions();
     test_sequences();
     test_lateral();
     test_ordered_aggregates();

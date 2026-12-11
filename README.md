@@ -1,4 +1,4 @@
-# DSA DB 0.80.0
+# DSA DB 0.83.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -13,6 +13,123 @@ for parallel reads. For remote hosts, see the [network benchmark guide](bench/ne
 
 
 An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+
+### UPDATE and DELETE FOR PORTION OF, and correlation names
+
+```sql
+UPDATE products FOR PORTION OF valid_at FROM DATE '2023-09-01' TO DATE '2025-03-01'
+   SET price = 12.00
+ WHERE product_no = 5;                 -- one row becomes three: before, changed, after
+DELETE FROM products FOR PORTION OF valid_at FROM DATE '2021-08-01' TO DATE '2023-09-01'
+ WHERE product_no = 5;
+UPDATE accounts AS a SET balance = a.balance + 1
+ WHERE EXISTS (SELECT 1 FROM bonus AS b WHERE b.id = a.id);
+DELETE FROM log l WHERE l.at < DATE '2020-01-01' RETURNING l.id;
+```
+
+`FOR PORTION OF period FROM start TO end` after the table of an UPDATE or
+DELETE (SQL:2011 T181) changes only the history between the bounds. The
+rows it changes are those that meet the WHERE clause and whose period
+overlaps [start, end): UPDATE narrows each to the bounds and applies SET to
+it, DELETE removes it. The parts of each old period before `start` and
+after `end` are inserted again as new rows with the old values, the
+"leftovers". The bounds are read once, when the statement executes: they
+may use parameters and functions but no columns or subqueries, and have
+the period's type (a DATE also bounds a TIMESTAMP period). A NULL bound,
+or `start` not before `end`, is a range error. SET cannot assign the
+period's columns, and the target must be a table, not a view.
+
+Leftovers are inserted as INSERT inserts rows: BEFORE INSERT row triggers,
+generated columns, CHECK constraints, keys and foreign keys, then AFTER
+INSERT row triggers; such a statement also fires INSERT statement
+triggers, and UPDATE OF triggers on the period's columns. The row count,
+RETURNING and delta tables report the changed rows only. Leftovers copy
+every column, so a key without the period, such as an INTEGER PRIMARY KEY,
+refuses them; use `PRIMARY KEY (key, period WITHOUT OVERLAPS)`.
+
+UPDATE and DELETE take a correlation name, `UPDATE t [AS] name` and
+`DELETE FROM t [AS] name` (after FOR PORTION OF), which then names the
+target everywhere in the statement instead of the table's name, views and
+INSTEAD OF triggers included.
+
+### Application-time periods and WITHOUT OVERLAPS
+
+```sql
+CREATE TABLE booking (
+    room INTEGER, guest TEXT, arrive DATE, leave DATE,
+    PERIOD FOR stay (arrive, leave),
+    PRIMARY KEY (room, stay WITHOUT OVERLAPS));          -- one guest per room at a time
+
+INSERT INTO booking VALUES (7, 'ada', DATE '2024-05-01', DATE '2024-05-04'),
+                           (7, 'bob', DATE '2024-05-04', DATE '2024-05-06');  -- meets, no overlap
+SELECT room FROM booking WHERE stay CONTAINS DATE '2024-05-03';
+SELECT a.guest, b.guest FROM booking AS a, booking AS b
+ WHERE a.stay IMMEDIATELY PRECEDES b.stay;
+SELECT * FROM booking WHERE stay OVERLAPS PERIOD (DATE '2024-05-02', DATE '2024-05-05');
+ALTER TABLE rates ADD CONSTRAINT one_rate UNIQUE (room, valid WITHOUT OVERLAPS);
+SELECT * FROM information_schema.periods;
+```
+
+`PERIOD FOR name (start, end)` in CREATE TABLE (an application-time
+period, feature T181 of SQL:2011 and later) names two columns of one type, both DATE or both
+TIMESTAMP of one precision, as the half-open interval [start, end). The
+columns become NOT NULL, and every row must have start < end (a "period
+name must start before it ends" constraint error). A table has at most one
+application-time period; its name is not a column's name. The period's
+columns cannot be dropped or made nullable; other columns can.
+
+A key with `period WITHOUT OVERLAPS` last, in `PRIMARY KEY (...)` or
+`UNIQUE (...)`, in CREATE TABLE or ALTER TABLE ADD CONSTRAINT, allows
+rows with equal key columns as long as their periods do not overlap. It
+is checked once each statement is complete, including referential
+actions and MERGE, so rows may trade periods within one statement. NULL
+key columns never conflict unless the key says NULLS NOT DISTINCT. Such
+a key cannot be referenced by a foreign key or used as an ON CONFLICT
+target, and an INTEGER PRIMARY KEY with WITHOUT OVERLAPS is a composite
+key, not the table's integer key.
+
+Period predicates (T502) compare a period named by the table (`p` or `alias.p`) or `PERIOD (start, end)` with another period:
+`OVERLAPS`, `EQUALS`, `CONTAINS`, `PRECEDES`, `SUCCEEDS`,
+`IMMEDIATELY PRECEDES` and `IMMEDIATELY SUCCEEDS`. `CONTAINS` also takes
+a single date or timestamp. All intervals are half-open: [a, b) PRECEDES
+[c, d) when b <= c, and IMMEDIATELY PRECEDES when b = c. A NULL bound
+gives UNKNOWN, and `PERIOD (start, end)` with start >= end is a range
+error. A period name is not a value: it is valid only in these predicates.
+`information_schema.periods` lists every period with its start and end
+columns.
+
+### Primary keys of any type, and upserts on any key
+
+```sql
+CREATE TABLE stock (shop INTEGER, sku TEXT, qty INTEGER, PRIMARY KEY (shop, sku));
+CREATE TABLE days (day DATE CONSTRAINT days_key PRIMARY KEY, note TEXT);
+CREATE TABLE moves (shop INTEGER, sku TEXT, FOREIGN KEY (shop, sku) REFERENCES stock);  -- the primary key
+
+INSERT INTO stock VALUES (1, 'a', 5)
+    ON CONFLICT (shop, sku) DO UPDATE SET qty = stock.qty + excluded.qty;
+INSERT INTO accounts (email, n) VALUES ('x@y', 1)
+    ON CONFLICT (email) DO UPDATE SET n = accounts.n + 1;               -- any UNIQUE constraint
+
+ALTER TABLE log ADD CONSTRAINT log_key PRIMARY KEY (at, seq);
+ALTER TABLE log DROP CONSTRAINT log_key;
+```
+
+A primary key (E141-03) may have any columns of any comparable types:
+one INTEGER or BIGINT column is the table's integer key, as before, and
+any other key is kept as a UNIQUE map flagged as the primary key. Its
+columns are NOT NULL; `CONSTRAINT name` names either kind (default
+`pk_table`). `ALTER TABLE ... ADD [CONSTRAINT name] PRIMARY KEY (columns)`
+checks that the table has no primary key and no NULLs in the columns, and
+makes them NOT NULL (undone with the change); DROP CONSTRAINT removes such
+a key and leaves the columns NOT NULL. An INTEGER key cannot be dropped.
+`REFERENCES table` without columns references the primary key, whatever
+its width, and the information schema reports `PRIMARY KEY` with the
+key's name.
+
+`ON CONFLICT (columns)` names the integer key or any UNIQUE constraint or
+UNIQUE index over exactly those columns, in any order; `DO UPDATE` without
+a target uses the primary key. As in PostgreSQL, rows with NULL in the
+target never conflict, and another key the row violates is an error.
 
 ### Data change delta tables
 
@@ -2080,9 +2197,9 @@ validated target. No C11 atomics, compiler TLS, variable-length arrays, or
 
 | Area | Implemented subset |
 | --- | --- |
-| Schema | `INTERVAL YEAR TO MONTH`/`INTERVAL DAY TO SECOND` with qualifiers, `CREATE SEQUENCE`/`ALTER SEQUENCE`/`DROP SEQUENCE`, identity columns, `FOREIGN KEY`/`REFERENCES` with referential actions, `ALTER TABLE ... ADD/DROP CONSTRAINT`, `CREATE [UNIQUE] INDEX`/`DROP INDEX`, `CREATE TABLE`, `CREATE TABLE AS` from SELECT, TABLE or VALUES with optional `WITH [NO] DATA`, up to 64 columns, `INTEGER`/`INT`, `SMALLINT`, `BIGINT`, `DECIMAL`/`NUMERIC`, `TEXT`, `VARCHAR`, `CHAR`, `BOOLEAN`, `NOT NULL`, one integer `PRIMARY KEY` declared inline or as a table constraint, `IF NOT EXISTS` |
+| Schema | `INTERVAL YEAR TO MONTH`/`INTERVAL DAY TO SECOND` with qualifiers, `CREATE SEQUENCE`/`ALTER SEQUENCE`/`DROP SEQUENCE`, identity columns, `FOREIGN KEY`/`REFERENCES` with referential actions, `ALTER TABLE ... ADD/DROP CONSTRAINT`, `CREATE [UNIQUE] INDEX`/`DROP INDEX`, `CREATE TABLE`, `CREATE TABLE AS` from SELECT, TABLE or VALUES with optional `WITH [NO] DATA`, up to 64 columns, `INTEGER`/`INT`, `SMALLINT`, `BIGINT`, `DECIMAL`/`NUMERIC`, `TEXT`, `VARCHAR`, `CHAR`, `BOOLEAN`, `NOT NULL`, a `PRIMARY KEY` of any columns declared inline or as a table constraint, `PERIOD FOR` application-time periods, `WITHOUT OVERLAPS` keys, `IF NOT EXISTS` |
 | Writes | `INSERT INTO table [(col, ...)] VALUES (...)`, multiple rows, `INSERT … SELECT`, `DEFAULT VALUES`, `ON CONFLICT` with `DO NOTHING` or `DO UPDATE SET … [WHERE …]`, anonymous `?` bindings |
-| Mutations | `UPDATE table SET col=expr [, ...] [WHERE predicate]`, `DELETE FROM table [WHERE predicate]`, `MERGE INTO … USING … ON … WHEN [NOT] MATCHED …`, `RETURNING` |
+| Mutations | `UPDATE table [FOR PORTION OF period FROM x TO y] [[AS] name] SET col=expr [, ...] [WHERE predicate]`, `DELETE FROM table [FOR PORTION OF period FROM x TO y] [[AS] name] [WHERE predicate]`, `MERGE INTO … USING … ON … WHEN [NOT] MATCHED …`, `RETURNING` |
 | Transactions | `START TRANSACTION`, `BEGIN`, `SET TRANSACTION` (isolation level, `READ ONLY`/`READ WRITE`), `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE` |
 | Live storage | Durable autocommit, explicit grouped commit, DSA WAL recovery, automatic and explicit `CHECKPOINT` |
 | Reads | WITH and WITH RECURSIVE, derived tables in FROM and JOIN, expression projections, `*`, `alias.*`, qualified names, table and column aliases, `WHERE`, `SELECT DISTINCT`, literal or bound `LIMIT`/`OFFSET`, `LIMIT ALL`, `OFFSET … ROWS FETCH FIRST/NEXT … ROWS ONLY/WITH TIES` |
@@ -2091,7 +2208,7 @@ validated target. No C11 atomics, compiler TLS, variable-length arrays, or
 | Ordering | Multi-key `ORDER BY` with expressions, output names or one-based ordinals, `ASC`/`DESC`, `NULLS FIRST`/`NULLS LAST` |
 | Windows | Ranking, offset, value and aggregate window functions, `PARTITION BY`, `ROWS`/`RANGE`/`GROUPS` frames with `EXCLUDE`, named `WINDOW` definitions, `QUALIFY` |
 | Expressions | Parentheses, unary `+`/`-`, `+ - * /`, `= <> != < <= > >=`, `AND OR NOT`, `IS [NOT] NULL` |
-| Predicates | `[NOT] BETWEEN`, `[NOT] IN` with a nonempty expression list, `[NOT] LIKE` with optional `ESCAPE`, `[NOT] SIMILAR TO`, `[NOT] LIKE_REGEX` with `FLAG` |
+| Predicates | period predicates (`OVERLAPS`, `EQUALS`, `CONTAINS`, `[IMMEDIATELY] PRECEDES`, `[IMMEDIATELY] SUCCEEDS`), `[NOT] BETWEEN`, `[NOT] IN` with a nonempty expression list, `[NOT] LIKE` with optional `ESCAPE`, `[NOT] SIMILAR TO`, `[NOT] LIKE_REGEX` with `FLAG` |
 | Conditional expressions | Searched and simple `CASE`, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST` |
 | Scalar functions | `ABS`, `SIGN`, `MOD`, remainder operator `%`, `TRIM`, `LTRIM`, `RTRIM`, `OCTET_LENGTH`, `CHAR_LENGTH`/`CHARACTER_LENGTH`, `SUBSTRING`, `POSITION`, `OCCURRENCES_REGEX`, `POSITION_REGEX`, `SUBSTRING_REGEX`, `TRANSLATE_REGEX` and the `REGEXP_` forms |
 | Literals | Integers with `0x`/`0o`/`0b` prefixes and `_` separators, decimals, `1e3` approximate numbers, `TRUE`, `FALSE`, `NULL`, single-quoted text with doubled quotes and newline continuation, `U&'…'` with `UESCAPE`, `N'…'`, `DATE`/`TIME`/`TIMESTAMP` literals |

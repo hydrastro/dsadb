@@ -1,6 +1,39 @@
 #include "internal.h"
 #include <stdio.h>
 
+/* A period name: the start or end column (period_part 1 or 2) of the
+ * period of a FROM item the qualifier allows. 0 when none has it. */
+static int find_period(db_stmt_t *s, db_expr_t *expr, int bind)
+{
+    size_t source, start;
+    db_table_t *table;
+    db_join_t *join;
+    const char *alias;
+    size_t column;
+    int found;
+    found = 0;
+    table = s->table;
+    alias = s->alias;
+    start = 0;
+    for (source = 0; table; source++) {
+        if (alias && (!expr->qualifier || !strcmp(expr->qualifier, alias)) && table->period_name &&
+            !strcmp(table->period_name, expr->name)) {
+            found++;
+            column = expr->period_part == 1 ? table->period_start : table->period_end;
+            if (bind) {
+                expr->index = start + column;
+                expr->value.type = ((db_column_t *)ds_vec_at(&table->columns, column))->type;
+            }
+        }
+        if (source == ds_vec_size(&s->joins)) break;
+        join = (db_join_t *)ds_vec_at(&s->joins, source);
+        table = join->table;
+        alias = join->hidden ? NULL : join->alias;
+        start = join->start;
+    }
+    return found;
+}
+
 static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
 {
     size_t source, i, start;
@@ -13,6 +46,11 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
         return db_fail(s->db, DB_NOT_FOUND, expr->offset, "column unavailable in VALUES");
     /* Expanded unqualified stars already carry a bound slot and type. */
     if (!expr->name) return DB_OK;
+    if (expr->period_part) {
+        found = find_period(s, expr, 1);
+        return found == 1 ? DB_OK : db_fail(s->db, found ? DB_TYPE : DB_NOT_FOUND, expr->offset,
+                                            found ? "ambiguous period" : "unknown period");
+    }
     if (s->has_named_joins && !expr->qualifier) return db_visible_lookup(s, expr);
     table = s->table;
     alias = s->alias;
@@ -89,7 +127,7 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
              x->value.u.row_test.comparison != y->value.u.row_test.comparison)) return 0;
         if ((x->op == OP_ROW_COMPARE || x->op == OP_ANY_VALUES || x->op == OP_ALL_VALUES || x->op == OP_TIMESTAMPADD || x->op == OP_TIMESTAMPDIFF ||
              (x->op >= OP_LIKE_REGEX && x->op <= OP_SAMPLE) || x->op == OP_TRIM || x->op == OP_LTRIM ||
-             x->op == OP_NORMALIZE || x->op == OP_IS_NORMALIZED ||
+             x->op == OP_NORMALIZE || x->op == OP_IS_NORMALIZED || x->op == OP_PERIOD_PREDICATE ||
              x->op == OP_RTRIM) &&
             x->value.u.basic.integer != y->value.u.basic.integer) return 0;
         if (x->op == OP_SUBQUERY && x->value.u.query != y->value.u.query) return 0;
@@ -267,7 +305,7 @@ static db_status_t outer_reference(db_stmt_t *s, db_expr_t *expr)
     size_t i;
     for (i = 0; i < ds_vec_size(&s->outer_refs); i++) {
         other = (db_outer_ref_t *)ds_vec_at(&s->outer_refs, i);
-        if (strcmp(other->name, expr->name)) continue;
+        if (strcmp(other->name, expr->name) || other->period_part != expr->period_part) continue;
         if ((other->qualifier == NULL) != (expr->qualifier == NULL)) continue;
         if (other->qualifier && strcmp(other->qualifier, expr->qualifier)) continue;
         break;
@@ -279,6 +317,7 @@ static db_status_t outer_reference(db_stmt_t *s, db_expr_t *expr)
         ref.name = expr->name;
         ref.qualifier = expr->qualifier;
         ref.offset = expr->offset;
+        ref.period_part = expr->period_part;
         ref.type = DB_UNKNOWN;
         if (ds_vec_push(&s->outer_refs, &ref) != DS_OK) return db_alloc_error(s->db);
     }
@@ -309,6 +348,46 @@ static db_status_t function_parameter(db_stmt_t *s, db_expr_t *expr)
 /* In a statement that changes a view, a name is one of the view's
  * columns and stands for its base-table expression. The expression is
  * put in place before binding, so the planners see base columns. */
+/* FOR PORTION OF names the table's application-time period, whose columns
+ * the statement sets itself. */
+static db_status_t portion_period(db_stmt_t *s)
+{
+    db_target_t *target;
+    db_table_t *t;
+    size_t i;
+    t = s->table;
+    if (!t->period_name || strcmp(t->period_name, s->portion_name))
+        return db_fail(s->db, DB_NOT_FOUND, s->portion_offset, "unknown period");
+    for (i = 0; i < ds_vec_size(&s->targets); i++) {
+        target = (db_target_t *)ds_vec_at(&s->targets, i);
+        if (target->column == t->period_start || target->column == t->period_end)
+            return db_fail(s->db, DB_CONSTRAINT, target->offset, "FOR PORTION OF cannot set the period's columns");
+    }
+    return DB_OK;
+}
+
+/* A bound of FOR PORTION OF: read once, from no row, assignable to the
+ * period's columns. */
+static db_status_t portion_bound(db_stmt_t *s, size_t which)
+{
+    db_program_t *program;
+    db_instruction_t *code;
+    db_column_t *col;
+    size_t i;
+    db_status_t status;
+    status = program_new(s, s->portion_bounds[which], &program, 0, 0);
+    if (status != DB_OK) return status;
+    code = (db_instruction_t *)ds_vec_data(&program->code);
+    for (i = 0; i < ds_vec_size(&program->code); i++)
+        if (code[i].op == OP_COLUMN || code[i].op == OP_ROW_ID || code[i].op == OP_SUBQUERY)
+            return db_fail(s->db, DB_TYPE, code[i].offset, "FOR PORTION OF bounds cannot read rows");
+    col = (db_column_t *)ds_vec_at(&s->table->columns, s->table->period_start);
+    if (program->type != DB_NULL && program->type != DB_UNKNOWN && !db_can_assign_type(program->type, col->type))
+        return db_fail(s->db, DB_TYPE, s->portion_bounds[which]->offset, "FOR PORTION OF bounds have the period's type");
+    s->portion_programs[which] = program;
+    return DB_OK;
+}
+
 static db_status_t view_rewrite(db_stmt_t *s, db_expr_t *e, size_t depth)
 {
     db_expr_t *arg, *next;
@@ -319,7 +398,7 @@ static db_status_t view_rewrite(db_stmt_t *s, db_expr_t *e, size_t depth)
         return db_fail(s->db, DB_LIMIT, e->offset, "expression tree depth limit exceeded");
     if (e->op == OP_ROW_ID) return db_fail(s->db, DB_TYPE, e->offset, "a view has no stored ROW_ID");
     if (e->op == OP_COLUMN && e->name) {
-        if (!e->qualifier || !strcmp(e->qualifier, s->view_name))
+        if (!e->qualifier || !strcmp(e->qualifier, s->target_alias ? s->target_alias : s->view_name))
             for (i = 0; i < s->view_count; i++)
                 if (!strcmp(s->view_columns[i].name, e->name)) {
                     next = e->next;
@@ -393,6 +472,17 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
         db_expr_t *arg;
         if (expr->op == OP_COALESCE || expr->op == OP_CASE || expr->op == OP_SIMPLE_CASE)
             program->lazy = 1;
+        if (expr->op == OP_PERIOD_PREDICATE && (expr->value.u.basic.integer & PERIOD_MAYBE_POINT)) {
+            /* p CONTAINS name: a period, or else a column holding a point. */
+            arg = expr->left->next->next;
+            expr->value.u.basic.integer &= ~PERIOD_MAYBE_POINT;
+            if (!find_period(s, arg, 0)) {
+                arg->period_part = 0;
+                arg->next = NULL;
+                expr->index = 3;
+                expr->value.u.basic.integer |= PERIOD_POINT;
+            }
+        }
         for (arg = expr->left; arg; arg = arg->next) {
             status = emit(s, program, arg, depth + 1, allow_aggregates);
             if (status != DB_OK) return status;
@@ -483,6 +573,8 @@ static db_status_t view_targets(db_stmt_t *stmt)
     return DB_OK;
 }
 
+static db_status_t conflict_target(db_stmt_t *s);
+
 static db_status_t bind_targets(db_stmt_t *stmt)
 {
     size_t i, j, count, width;
@@ -500,16 +592,12 @@ static db_status_t bind_targets(db_stmt_t *stmt)
         columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
         for (j=0; j<width; j++) if (columns[j].clock_default) stmt->uses_clock = 1;
     }
-    if (stmt->conflict_column) {
-        columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
-        if (stmt->table->primary == DB_NONE ||
-            strcmp(stmt->conflict_column, columns[stmt->table->primary].name))
-            return db_fail(stmt->db, DB_CONSTRAINT, 0, "conflict target must be the primary key");
+    if (stmt->conflict_count || stmt->upsert) {
+        status = conflict_target(stmt);
+        if (status != DB_OK) return status;
     }
     if (stmt->upsert) {
         db_upsert_set_t *a;
-        if (stmt->table->primary == DB_NONE)
-            return db_fail(stmt->db, DB_CONSTRAINT, 0, "upsert requires an INTEGER primary key");
         columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
         memset(assigned, 0, sizeof(assigned));
         for (a = stmt->upsert; a; a = a->next) {
@@ -1995,7 +2083,7 @@ static db_status_t plan_index(db_stmt_t *s)
     index_equalities(s, s->where, values);
     for (i = 0; !s->unique_probe && i < ds_vec_size(&s->table->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&s->table->uniques, i);
-        if (covered(values, u->columns, u->count)) s->unique_probe = u;
+        if (!u->overlaps && covered(values, u->columns, u->count)) s->unique_probe = u;
     }
     for (i = 0; !s->unique_probe && i < ds_vec_size(&s->table->indexes); i++) {
         ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
@@ -2305,6 +2393,7 @@ static int constraint_name_taken(db_stmt_t *s, const char *name, size_t uniques)
 {
     size_t i;
     db_unique_def_t *u;
+    if (s->primary_name && !strcmp(s->primary_name, name)) return 1;
     if (check_name_taken(s, name, ds_vec_size(&s->check_defs))) return 1;
     for (i = 0; i < uniques; i++) {
         u = (db_unique_def_t *)ds_vec_at(&s->unique_defs, i);
@@ -2319,6 +2408,10 @@ static void default_constraint_name(char *base, const char *table, char **column
                                     const char *kind)
 {
     size_t j, length, room;
+    if (!strcmp(kind, "pk")) {
+        sprintf(base, "pk_%.56s", table);
+        return;
+    }
     sprintf(base, "%.24s", table);
     room = 59 - 1 - strlen(kind);
     for (j = 0; j < count; j++) {
@@ -2329,6 +2422,50 @@ static void default_constraint_name(char *base, const char *table, char **column
     }
     strcat(base, "_");
     strcat(base, kind);
+}
+
+/* ON CONFLICT (columns) names the INTEGER primary key or a UNIQUE map
+ * over exactly those columns. DO UPDATE without it takes the primary key. */
+static db_status_t conflict_target(db_stmt_t *s)
+{
+    db_table_t *t;
+    db_unique_t *u;
+    db_column_t *column;
+    unsigned char wanted[DB_MAX_COLUMNS];
+    size_t i, j, k;
+    t = s->table;
+    if (!s->conflict_count) {
+        u = db_unique_primary(t);
+        if (u && u->overlaps) u = NULL;
+        for (i = 0; u && *(db_unique_t **)ds_vec_at(&t->uniques, i) != u; i++) {}
+        if (t->primary == DB_NONE && !u)
+            return db_fail(s->db, DB_CONSTRAINT, 0, "DO UPDATE needs a conflict target or a primary key");
+        s->conflict_unique = t->primary != DB_NONE ? 0 : i + 1;
+        return DB_OK;
+    }
+    memset(wanted, 0, sizeof(wanted));
+    for (j = 0; j < s->conflict_count; j++) {
+        for (k = 0; k < ds_vec_size(&t->columns); k++) {
+            column = (db_column_t *)ds_vec_at(&t->columns, k);
+            if (!strcmp(column->name, s->conflict_columns[j])) break;
+        }
+        if (k == ds_vec_size(&t->columns)) return db_fail(s->db, DB_NOT_FOUND, 0, "unknown conflict target column");
+        wanted[k] = 1;
+    }
+    if (s->conflict_count == 1 && t->primary != DB_NONE && wanted[t->primary]) {
+        s->conflict_unique = 0;
+        return DB_OK;
+    }
+    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
+        if (u->count != s->conflict_count || u->overlaps) continue;
+        for (j = 0; j < u->count && wanted[u->columns[j]]; j++) {}
+        if (j == u->count) {
+            s->conflict_unique = i + 1;
+            return DB_OK;
+        }
+    }
+    return db_fail(s->db, DB_CONSTRAINT, 0, "no PRIMARY KEY or UNIQUE constraint matches the conflict target");
 }
 
 /* Resolve UNIQUE columns and name the constraints table_col_key. */
@@ -2349,15 +2486,22 @@ static db_status_t create_uniques(db_stmt_t *s)
             if (k == ds_vec_size(&s->columns))
                 return db_fail(s->db, DB_NOT_FOUND, u->offset, "unknown UNIQUE column");
             for (n = 0; n < j; n++)
-                if (u->index[n] == k) return db_fail(s->db, DB_CONSTRAINT, u->offset, "duplicate UNIQUE column");
+                if (u->index[n] == k)
+                    return db_fail(s->db, DB_CONSTRAINT, u->offset, u->primary ? "duplicate PRIMARY KEY column" :
+                                   "duplicate UNIQUE column");
             u->index[j] = k;
+        }
+        if (u->overlaps) {
+            if (!s->period_name || strcmp(u->overlaps, s->period_name))
+                return db_fail(s->db, DB_NOT_FOUND, u->offset, "WITHOUT OVERLAPS names the table's period");
+            if (!u->count) return db_fail(s->db, DB_CONSTRAINT, u->offset, "WITHOUT OVERLAPS needs another key column");
         }
         if (u->name) {
             if (constraint_name_taken(s, u->name, i))
                 return db_fail(s->db, DB_CONSTRAINT, u->offset, "duplicate constraint name");
             continue;
         }
-        default_constraint_name(base, s->table_name, u->columns, u->count, "key");
+        default_constraint_name(base, s->table_name, u->columns, u->count, u->primary ? "pk" : "key");
         n = strlen(base);
         strcpy(name, base);
         for (suffix = 1; constraint_name_taken(s, name, ds_vec_size(&s->unique_defs)); suffix++) {
@@ -2436,13 +2580,7 @@ static int alter_name_taken(db_t *db, const db_table_t *t, const char *name)
 {
     db_table_t *owner;
     db_unique_t *u;
-    char pk[70];
-    if (db_has_constraint(t, name)) return 1;
-    if (db_index_named(db, name, &owner, &u) || u) return 1;
-    if (t->primary == DB_NONE) return 0;
-    strcpy(pk, "pk_");
-    strcat(pk, t->name);
-    return !strcmp(pk, name);
+    return db_has_constraint(t, name) || db_index_named(db, name, &owner, &u) || u;
 }
 
 static db_status_t alter_constraint_name(db_stmt_t *s, char **name, char **columns, size_t count,
@@ -2586,8 +2724,14 @@ static db_status_t compile_constraint(db_stmt_t *s)
         u = (db_unique_def_t *)ds_vec_at(&s->unique_defs, 0);
         if (ds_vec_size(&t->uniques) == DB_MAX_UNIQUES)
             return db_fail(s->db, DB_LIMIT, u->offset, "too many UNIQUE constraints");
-        status = alter_columns_index(s, u->columns, u->index, u->count, u->offset, "UNIQUE");
-        return status == DB_OK ? alter_constraint_name(s, &u->name, u->columns, u->count, "key", u->offset) : status;
+        if (u->overlaps && (!t->period_name || strcmp(u->overlaps, t->period_name)))
+            return db_fail(s->db, DB_NOT_FOUND, u->offset, "WITHOUT OVERLAPS names the table's period");
+        if (u->overlaps && !u->count)
+            return db_fail(s->db, DB_CONSTRAINT, u->offset, "WITHOUT OVERLAPS needs another key column");
+        status = alter_columns_index(s, u->columns, u->index, u->count, u->offset,
+                                     u->primary ? "PRIMARY KEY" : "UNIQUE");
+        return status == DB_OK ? alter_constraint_name(s, &u->name, u->columns, u->count, u->primary ? "pk" : "key",
+                                                       u->offset) : status;
     }
     f = (db_foreign_key_def_t *)ds_vec_at(&s->foreign_key_defs, 0);
     if (ds_vec_size(&t->foreign_keys) == DB_MAX_FOREIGN_KEYS)
@@ -2619,6 +2763,29 @@ static db_status_t parse_checks(db_stmt_t *s, db_expr_t **exprs)
         status = db_parse_expression(s, ((db_generated_t *)ds_vec_at(&s->table->generated, i))->text,
                                      &exprs[n + i]);
         if (status != DB_OK) return status;
+    }
+    /* The application-time period starts before it ends. */
+    if (s->table->period_name) {
+        const char *names[2];
+        char *text, *out;
+        size_t k;
+        names[0] = ((db_column_t *)ds_vec_at(&s->table->columns, s->table->period_start))->name;
+        names[1] = ((db_column_t *)ds_vec_at(&s->table->columns, s->table->period_end))->name;
+        text = (char *)db_arena_alloc(s, 2 * (2 * 63 + 2) + 4);
+        if (!text) return db_alloc_error(s->db);
+        out = text;
+        for (k = 0; k < 2; k++) {
+            const char *c;
+            if (k) { strcpy(out, " < "); out += 3; }
+            *out++ = '"';
+            for (c = names[k]; *c; c++) {
+                if (*c == '"') *out++ = '"';
+                *out++ = *c;
+            }
+            *out++ = '"';
+        }
+        *out = '\0';
+        return db_parse_expression(s, text, &s->period_check);
     }
     return DB_OK;
 }
@@ -2750,6 +2917,14 @@ static db_status_t compile_checks(db_stmt_t *s, db_expr_t **exprs)
     size_t i;
     status = base_checks(s, exprs);
     memset(&entry, 0, sizeof(entry));
+    if (status == DB_OK && s->period_check) {
+        entry.name = s->table->period_name;
+        entry.view_option = 2;
+        s->binding_row = 1;
+        status = program_new(s, s->period_check, &entry.program, 0, 0);
+        s->binding_row = 0;
+        if (status == DB_OK && ds_vec_push(&s->checks, &entry) != DS_OK) status = db_alloc_error(s->db);
+    }
     entry.view_option = 1;
     for (i = 0; status == DB_OK && i < s->view_check_count; i++) {
         entry.name = s->view_checks[i].view;
@@ -2875,6 +3050,8 @@ db_status_t db_compile(db_stmt_t *s)
                                   !strncmp(s->view_text, "ASSERTION ", 10) ? "CREATE ASSERTION" : "CREATE FUNCTION") :
                   s->insert_source ? "CREATE TABLE AS" : "CREATE TABLE";
         status = ds_vec_size(&s->check_defs) || ds_vec_size(&s->generated_defs) ? create_checks(s) : DB_OK;
+        if (status == DB_OK && s->primary_name && check_name_taken(s, s->primary_name, ds_vec_size(&s->check_defs)))
+            status = db_fail(s->db, DB_CONSTRAINT, 0, "duplicate constraint name");
         if (status == DB_OK) status = create_uniques(s);
         return status == DB_OK ? create_foreign_keys(s) : status;
     }
@@ -2913,7 +3090,11 @@ db_status_t db_compile(db_stmt_t *s)
         status = bind_targets(s);
         if (status == DB_OK) status = check_identity_writes(s);
         if (status != DB_OK) return status;
-        status = parse_checks(s, check_exprs);
+    }
+    /* FOR PORTION OF inserts what is left of the rows: DELETE checks them too. */
+    if (s->kind == ST_INSERT || s->kind == ST_UPDATE || s->portion_name) {
+        status = s->portion_name ? portion_period(s) : DB_OK;
+        if (status == DB_OK) status = parse_checks(s, check_exprs);
         if (status != DB_OK) return status;
     }
     s->stack = (db_value_t *)db_calloc(s->db, s->nodes + 1, sizeof(db_value_t));
@@ -2982,8 +3163,12 @@ db_status_t db_compile(db_stmt_t *s)
         status = db_check_assignments(s);
         if (status != DB_OK) return status;
     }
-    if (s->kind == ST_INSERT || s->kind == ST_UPDATE) {
+    if (s->kind == ST_INSERT || s->kind == ST_UPDATE || s->portion_name) {
         status = compile_checks(s, check_exprs);
+        if (status != DB_OK) return status;
+    }
+    for (i = 0; s->portion_name && i < 2; i++) {
+        status = portion_bound(s, i);
         if (status != DB_OK) return status;
     }
     /* Writers index their VALUES and SET programs from the start of

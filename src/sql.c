@@ -565,6 +565,7 @@ static char *relation_name(parser_t *p, db_info_kind_t *info)
     else if (!strcmp(name, "domains")) *info = INFO_DOMAINS;
     else if (!strcmp(name, "domain_constraints")) *info = INFO_DOMAIN_CONSTRAINTS;
     else if (!strcmp(name, "assertions")) *info = INFO_ASSERTIONS;
+    else if (!strcmp(name, "periods")) *info = INFO_PERIODS;
     else parse_fail(p, DB_NOT_FOUND, "unknown information_schema view");
     return name;
 }
@@ -1060,6 +1061,17 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         expect_keyword(p,"from");
         expr->left = expression(p,0);
         expect(p,TK_RPAREN);
+        return 1;
+    }
+    if (!strcmp(expr->name, "period")) {
+        /* PERIOD (start, end): a period value, in a period predicate. */
+        advance(p);
+        expr->op = OP_PERIOD;
+        tail = NULL;
+        add_arg(expr, &tail, expression(p, 0));
+        expect(p, TK_COMMA);
+        add_arg(expr, &tail, expression(p, 0));
+        expect(p, TK_RPAREN);
         return 1;
     }
     if (!strcmp(expr->name,"overlay")) {
@@ -2068,6 +2080,72 @@ static int infix(parser_t *p, db_op_t *op)
     return -1;
 }
 
+/* A period predicate (SQL:2011): a period name or PERIOD (start, end) on
+ * the left, then OVERLAPS, EQUALS, CONTAINS, [IMMEDIATELY] PRECEDES or
+ * [IMMEDIATELY] SUCCEEDS. */
+static int period_predicate_follows(const parser_t *p, const db_expr_t *left)
+{
+    return left && (left->op == OP_PERIOD || left->op == OP_COLUMN) &&
+           (keyword(p, "overlaps") || keyword(p, "equals") || keyword(p, "contains") || keyword(p, "precedes") ||
+            keyword(p, "succeeds") || keyword(p, "immediately"));
+}
+
+/* A side's start and end: PERIOD (a, b)'s operands, or a period name as
+ * two column references bound to the period's columns. */
+static int period_operand(parser_t *p, db_expr_t *predicate, db_expr_t **tail, db_expr_t *side)
+{
+    db_expr_t *part;
+    int k;
+    if (side->op == OP_PERIOD) {
+        part = side->left->next;
+        add_arg(predicate, tail, side->left);
+        add_arg(predicate, tail, part);
+        return 1;
+    }
+    for (k = 1; k <= 2; k++) {
+        part = node(p, OP_COLUMN, side->offset);
+        if (!part) return 0;
+        part->name = side->name;
+        part->qualifier = side->qualifier;
+        part->period_part = k;
+        add_arg(predicate, tail, part);
+    }
+    return 0;
+}
+
+static db_expr_t *period_predicate(parser_t *p, db_expr_t *left)
+{
+    db_expr_t *expr, *right, *tail;
+    int relation, flags;
+    expr = node(p, OP_PERIOD_PREDICATE, p->start);
+    if (!expr) return NULL;
+    relation = take_keyword(p, "overlaps") ? PERIOD_OVERLAPS : take_keyword(p, "equals") ? PERIOD_EQUALS :
+               take_keyword(p, "contains") ? PERIOD_CONTAINS : take_keyword(p, "precedes") ? PERIOD_PRECEDES :
+               take_keyword(p, "succeeds") ? PERIOD_SUCCEEDS : -1;
+    if (relation < 0) {
+        expect_keyword(p, "immediately");
+        relation = take_keyword(p, "precedes") ? PERIOD_IMMEDIATELY_PRECEDES : PERIOD_IMMEDIATELY_SUCCEEDS;
+        if (relation == PERIOD_IMMEDIATELY_SUCCEEDS) expect_keyword(p, "succeeds");
+    }
+    right = expression(p, 41);
+    if (p->status != DB_OK) return NULL;
+    tail = NULL;
+    flags = relation;
+    if (period_operand(p, expr, &tail, left)) flags |= PERIOD_LEFT_VALUE;
+    if (right->op == OP_PERIOD || right->op == OP_COLUMN) {
+        if (period_operand(p, expr, &tail, right)) flags |= PERIOD_RIGHT_VALUE;
+        else if (relation == PERIOD_CONTAINS) flags |= PERIOD_MAYBE_POINT;
+    } else if (relation == PERIOD_CONTAINS) {
+        add_arg(expr, &tail, right);
+        flags |= PERIOD_POINT;
+    } else {
+        parse_fail(p, DB_SYNTAX, "expected a period");
+        return NULL;
+    }
+    expr->value.u.basic.integer = flags;
+    return p->status == DB_OK ? expr : NULL;
+}
+
 static db_expr_t *expression(parser_t *p, int minimum)
 {
     db_expr_t *left;
@@ -2098,6 +2176,10 @@ static db_expr_t *expression(parser_t *p, int minimum)
         }
         if (minimum <= 40 && !negative && match_predicate_follows(p)) {
             left = match_predicate(p, left, 1, p->start);
+            continue;
+        }
+        if (minimum <= 40 && !negative && period_predicate_follows(p, left)) {
+            left = period_predicate(p, left);
             continue;
         }
         precedence = infix(p, &op);
@@ -3825,6 +3907,35 @@ static int identity_alteration(parser_t *p)
 }
 
 static void unique_constraint(parser_t *p, char *name, char *column);
+static void primary_key(parser_t *p, char *name, char **columns, size_t count, size_t offset, char *overlaps);
+
+/* (name [, name ...]) into at most DB_MAX_COLUMNS names. With overlaps,
+ * a last `period WITHOUT OVERLAPS` names the period there instead. */
+static size_t name_list(parser_t *p, char **names, const char *what, char **overlaps)
+{
+    size_t count;
+    char message[64], *name;
+    expect(p, TK_LPAREN);
+    for (count = 0; p->status == DB_OK; ) {
+        if (count == DB_MAX_COLUMNS) {
+            sprintf(message, "too many %s columns", what);
+            parse_fail(p, DB_LIMIT, message);
+            return 0;
+        }
+        name = identifier(p);
+        if (overlaps && take_keyword(p, "without")) {
+            expect_keyword(p, "overlaps");
+            *overlaps = name;
+            if (p->token != TK_RPAREN) parse_fail(p, DB_SYNTAX, "WITHOUT OVERLAPS ends the key");
+            break;
+        }
+        names[count++] = name;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+    return count;
+}
 static void foreign_key(parser_t *p, char *name, char *column);
 
 /* CREATE [UNIQUE] INDEX [[IF NOT EXISTS] name] ON table [USING HASH]
@@ -3876,8 +3987,16 @@ static void add_constraint(parser_t *p)
     if (take_keyword(p, "check")) check_constraint(p, name, NULL);
     else if (take_keyword(p, "unique")) unique_constraint(p, name, NULL);
     else if (take_keyword(p, "foreign")) foreign_key(p, name, NULL);
-    else if (keyword(p, "primary")) parse_fail(p, DB_SYNTAX, "a PRIMARY KEY is declared by CREATE TABLE");
-    else parse_fail(p, DB_SYNTAX, "expected CHECK, UNIQUE or FOREIGN KEY");
+    else if (keyword(p, "primary")) {
+        char *columns[DB_MAX_COLUMNS], *overlaps;
+        size_t count, offset;
+        offset = p->start;
+        overlaps = NULL;
+        advance(p);
+        expect_keyword(p, "key");
+        count = name_list(p, columns, "PRIMARY KEY", &overlaps);
+        primary_key(p, name, columns, count, offset, overlaps);
+    } else parse_fail(p, DB_SYNTAX, "expected CHECK, UNIQUE, PRIMARY KEY or FOREIGN KEY");
 }
 
 static void alter_columns(parser_t *p)
@@ -4078,6 +4197,50 @@ static void foreign_key(parser_t *p, char *name, char *column)
     if (ds_vec_push(&p->stmt->foreign_key_defs, &def) != DS_OK) p->status = db_alloc_error(p->stmt->db);
 }
 
+/* The period's columns: two different columns, both DATE or both
+ * TIMESTAMP of one precision, made NOT NULL; no column has its name. */
+static void period_definition(parser_t *p)
+{
+    db_column_t *columns[2], *column;
+    size_t i, k, found[2];
+    for (k = 0; k < 2; k++) {
+        columns[k] = NULL;
+        for (i = 0; i < ds_vec_size(&p->stmt->columns); i++) {
+            column = (db_column_t *)ds_vec_at(&p->stmt->columns, i);
+            if (!strcmp(column->name, p->stmt->period_name)) {
+                parse_fail(p, DB_CONSTRAINT, "a period and a column have the same name"); return;
+            }
+            if (!strcmp(column->name, p->stmt->period_columns[k])) { columns[k] = column; found[k] = i; }
+        }
+        if (!columns[k]) { parse_fail(p, DB_NOT_FOUND, "unknown period column"); return; }
+    }
+    if (found[0] == found[1]) { parse_fail(p, DB_CONSTRAINT, "a period needs two different columns"); return; }
+    if ((columns[0]->type != DB_DATE && columns[0]->type != DB_TIMESTAMP) || columns[0]->type != columns[1]->type ||
+        columns[0]->precision != columns[1]->precision) {
+        parse_fail(p, DB_TYPE, "period columns must be both DATE or both TIMESTAMP of one precision"); return;
+    }
+    columns[0]->not_null = columns[1]->not_null = 1;
+    p->stmt->period_start = found[0];
+    p->stmt->period_end = found[1];
+}
+
+/* A PRIMARY KEY other than one INTEGER column: a UNIQUE so flagged. */
+static void primary_key(parser_t *p, char *name, char **columns, size_t count, size_t offset, char *overlaps)
+{
+    db_unique_def_t def;
+    memset(&def, 0, sizeof(def));
+    def.name = name;
+    def.offset = offset;
+    def.primary = 1;
+    def.overlaps = overlaps;
+    def.count = count;
+    memcpy(def.columns, columns, count * sizeof(*columns));
+    if (ds_vec_size(&p->stmt->unique_defs) == DB_MAX_UNIQUES) {
+        parse_fail(p, DB_LIMIT, "too many UNIQUE constraints"); return;
+    }
+    if (ds_vec_push(&p->stmt->unique_defs, &def) != DS_OK) p->status = db_alloc_error(p->stmt->db);
+}
+
 /* UNIQUE [NULLS [NOT] DISTINCT] [(columns)]; a column constraint names its
  * own column. */
 static void unique_constraint(parser_t *p, char *name, char *column)
@@ -4091,16 +4254,7 @@ static void unique_constraint(parser_t *p, char *name, char *column)
         expect_keyword(p, "distinct");
     }
     if (column) def.columns[def.count++] = column;
-    else {
-        expect(p, TK_LPAREN);
-        while (p->status == DB_OK) {
-            if (def.count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many UNIQUE columns"); return; }
-            def.columns[def.count++] = identifier(p);
-            if (p->token != TK_COMMA) break;
-            advance(p);
-        }
-        expect(p, TK_RPAREN);
-    }
+    else def.count = name_list(p, def.columns, "UNIQUE", &def.overlaps);
     if (p->status != DB_OK) return;
     if (ds_vec_size(&p->stmt->unique_defs) == DB_MAX_UNIQUES) {
         parse_fail(p, DB_LIMIT, "too many UNIQUE constraints"); return;
@@ -4242,11 +4396,12 @@ static void create_table(parser_t *p)
 {
     db_column_t column;
     db_column_t *previous;
-    size_t i;
+    size_t i, j, primary_count, primary_offset;
     int primary;
-    char *primary_column, *constraint;
+    char *primary_columns[DB_MAX_COLUMNS], *primary_constraint, *primary_overlaps, *constraint;
     parser_t look;
-    primary_column = NULL;
+    primary_count = primary_offset = 0;
+    primary_constraint = primary_overlaps = NULL;
     p->stmt->kind = ST_CREATE;
     p->stmt->identity_column = DB_NONE;
     expect_keyword(p, "table");
@@ -4296,13 +4451,35 @@ static void create_table(parser_t *p)
             look = *p;
             advance(&look);
             if (take_keyword(&look, "key")) {
+                primary_offset = p->start;
                 *p = look;
                 if (primary) { parse_fail(p, DB_CONSTRAINT, "multiple primary keys"); return; }
                 primary = 1;
-                expect(p, TK_LPAREN);
-                primary_column = identifier(p);
-                expect(p, TK_RPAREN);
+                primary_constraint = constraint;
+                primary_count = name_list(p, primary_columns, "PRIMARY KEY", &primary_overlaps);
                 if (p->token != TK_COMMA) break;
+                advance(p);
+                continue;
+            }
+        }
+        if (keyword(p, "period")) {
+            look = *p;
+            advance(&look);
+            if (take_keyword(&look, "for")) {
+                /* PERIOD FOR name (start, end): the application-time period. */
+                if (constraint) { parse_fail(p, DB_SYNTAX, "a period has no constraint name"); return; }
+                if (p->stmt->period_name) {
+                    parse_fail(p, DB_CONSTRAINT, "a table has at most one application-time period"); return;
+                }
+                *p = look;
+                if (keyword(p, "system_time")) { parse_fail(p, DB_SYNTAX, "SYSTEM_TIME periods are not supported"); return; }
+                p->stmt->period_name = identifier(p);
+                expect(p, TK_LPAREN);
+                p->stmt->period_columns[0] = identifier(p);
+                expect(p, TK_COMMA);
+                p->stmt->period_columns[1] = identifier(p);
+                expect(p, TK_RPAREN);
+                if (p->status != DB_OK || p->token != TK_COMMA) break;
                 advance(p);
                 continue;
             }
@@ -4336,11 +4513,17 @@ static void create_table(parser_t *p)
                 if (column.not_null) parse_fail(p, DB_SYNTAX, "conflicting NULL and NOT NULL");
             } else if (take_keyword(p, "not")) {
                 expect_keyword(p, "null"); column.not_null = 1;
-            } else if (take_keyword(p, "primary")) {
+            } else if (keyword(p, "primary")) {
+                size_t offset;
+                offset = p->start;
+                advance(p);
                 expect_keyword(p, "key");
-                if (primary || (column.type != DB_INTEGER && column.type != DB_BIGINT))
-                    parse_fail(p, DB_CONSTRAINT, "one INTEGER primary key is supported");
-                column.primary = column.not_null = primary = 1;
+                if (primary) parse_fail(p, DB_CONSTRAINT, "multiple primary keys");
+                primary = column.not_null = 1;
+                if (column.type == DB_INTEGER || column.type == DB_BIGINT) {
+                    column.primary = 1;
+                    p->stmt->primary_name = constraint;
+                } else primary_key(p, constraint, &column.name, 1, offset, NULL);
             } else {
                 if (constraint) parse_fail(p, DB_SYNTAX, "expected a column constraint");
                 break;
@@ -4352,19 +4535,26 @@ static void create_table(parser_t *p)
         if (p->token != TK_COMMA) break;
         advance(p);
     }
-    if (p->status == DB_OK && primary_column) {
+    /* PRIMARY KEY (columns): one INTEGER column is the table's integer key,
+     * any other key a UNIQUE map flagged as the primary key. Its columns
+     * are NOT NULL. */
+    previous = NULL;
+    for (j = 0; p->status == DB_OK && j < primary_count; j++) {
         for (i = 0; i < ds_vec_size(&p->stmt->columns); i++) {
             previous = (db_column_t *)ds_vec_at(&p->stmt->columns, i);
-            if (strcmp(primary_column, previous->name)) continue;
-            if (previous->type != DB_INTEGER && previous->type != DB_BIGINT) {
-                parse_fail(p, DB_CONSTRAINT, "primary key requires INTEGER"); return;
-            }
-            previous->primary = previous->not_null = 1;
-            break;
+            if (!strcmp(primary_columns[j], previous->name)) break;
         }
-        if (i == ds_vec_size(&p->stmt->columns))
-            parse_fail(p, DB_NOT_FOUND, "unknown primary key column");
+        if (i == ds_vec_size(&p->stmt->columns)) { parse_fail(p, DB_NOT_FOUND, "unknown primary key column"); return; }
+        previous->not_null = 1;
+        if (primary_count == 1 && !primary_overlaps && (previous->type == DB_INTEGER || previous->type == DB_BIGINT)) {
+            previous->primary = 1;
+            p->stmt->primary_name = primary_constraint;
+        } else if (j == primary_count - 1)
+            primary_key(p, primary_constraint, primary_columns, primary_count, primary_offset, primary_overlaps);
     }
+    if (p->status == DB_OK && primary && !primary_count && primary_overlaps)
+        primary_key(p, primary_constraint, primary_columns, 0, primary_offset, primary_overlaps);
+    if (p->status == DB_OK && p->stmt->period_name) period_definition(p);
     expect(p, TK_RPAREN);
 }
 
@@ -4453,14 +4643,32 @@ static void conflict_clause(parser_t *p)
     if (p->status == DB_OK && take_keyword(p, "on")) {
         expect_keyword(p, "conflict");
         if (p->token == TK_LPAREN) {
-            advance(p);
-            p->stmt->conflict_column = identifier(p);
-            expect(p, TK_RPAREN);
+            p->stmt->conflict_columns = (char **)db_arena_alloc(p->stmt, DB_MAX_COLUMNS * sizeof(char *));
+            if (!p->stmt->conflict_columns) { p->status = db_alloc_error(p->stmt->db); return; }
+            p->stmt->conflict_count = name_list(p, p->stmt->conflict_columns, "conflict target", NULL);
         }
         expect_keyword(p, "do");
         if (take_keyword(p, "nothing")) p->stmt->skip_conflict = 1;
         else conflict_update(p);
     }
+}
+
+static int bare_alias(const parser_t *p);
+
+/* FOR PORTION OF period FROM point TO point, after UPDATE's or DELETE's
+ * table: the bounds are read when the statement executes. */
+static void portion_clause(parser_t *p)
+{
+    advance(p);
+    expect_keyword(p, "portion");
+    expect_keyword(p, "of");
+    if (p->status != DB_OK) return;
+    p->stmt->portion_offset = p->start;
+    p->stmt->portion_name = identifier(p);
+    expect_keyword(p, "from");
+    if (p->status == DB_OK) p->stmt->portion_bounds[0] = expression(p, 0);
+    expect_keyword(p, "to");
+    if (p->status == DB_OK) p->stmt->portion_bounds[1] = expression(p, 0);
 }
 
 static void modify_rows(parser_t *p, db_kind_t kind)
@@ -4470,7 +4678,19 @@ static void modify_rows(parser_t *p, db_kind_t kind)
     p->stmt->kind = kind;
     if (kind == ST_DELETE) expect_keyword(p, "from");
     p->stmt->table_name = relation_name(p, NULL);
+    if (p->status == DB_OK && keyword(p, "for")) portion_clause(p);
+    /* A correlation name: UPDATE t [AS] x SET, DELETE FROM t [AS] x. */
+    if (p->status == DB_OK &&
+        (take_keyword(p, "as") || (bare_alias(p) && !keyword(p, "set"))))
+        p->stmt->target_alias = identifier(p);
     through_view(p);
+    if (p->status == DB_OK && p->stmt->portion_name && p->stmt->view_table) {
+        p->status = db_fail(p->stmt->db, DB_CONSTRAINT, p->stmt->portion_offset,
+                            "FOR PORTION OF needs a table, not a view");
+        return;
+    }
+    /* Through a view, names qualified by it are rewritten to its table's. */
+    if (p->status == DB_OK && p->stmt->target_alias) p->stmt->alias = p->stmt->target_alias;
     if (kind == ST_UPDATE) {
         expect_keyword(p, "set");
         while (p->status == DB_OK) {
@@ -4504,7 +4724,6 @@ static void modify_rows(parser_t *p, db_kind_t kind)
     }
 }
 
-static int bare_alias(const parser_t *p);
 static char *table_alias(parser_t *p);
 
 #define DB_MAX_VIEW_NESTING 32
@@ -4894,6 +5113,7 @@ static db_expr_t *outer_operands(parser_t *p, db_derived_t *d, db_expr_t *arg)
         column = node(p, OP_COLUMN, ref->offset);
         if (!column) return NULL;
         column->name = db_arena_copy(p->stmt, ref->name, strlen(ref->name));
+        column->period_part = ref->period_part;
         if (ref->qualifier)
             column->qualifier = db_arena_copy(p->stmt, ref->qualifier, strlen(ref->qualifier));
         if (!column->name || (ref->qualifier && !column->qualifier)) {

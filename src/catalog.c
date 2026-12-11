@@ -460,6 +460,8 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
             status = db_fail(db, DB_CONSTRAINT, 0, "cannot drop an identity column");
         else if (db_is_generated(t, i))
             status = db_fail(db, DB_CONSTRAINT, 0, "cannot drop a generated column");
+        else if (t->period_name && (i == t->period_start || i == t->period_end))
+            status = db_fail(db, DB_CONSTRAINT, 0, "column is used by a period");
         else if (db_column_referenced(db, t, i))
             status = db_fail(db, DB_CONSTRAINT, 0, "column is used by a FOREIGN KEY constraint");
         if (status == DB_OK) {
@@ -470,6 +472,10 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
             if (status == DB_OK) db_index_shift(t, c->index, -1);
             if (status == DB_OK) db_foreign_key_shift(db, t, c->index, -1);
             if (status == DB_OK && t->identity && t->identity_column > c->index) t->identity_column--;
+            if (status == DB_OK && t->period_name) {
+                if (t->period_start > c->index) t->period_start--;
+                if (t->period_end > c->index) t->period_end--;
+            }
             for (g = 0; status == DB_OK && g < ds_vec_size(&t->generated); g++)
                 if (((db_generated_t *)ds_vec_at(&t->generated, g))->column > c->index)
                     ((db_generated_t *)ds_vec_at(&t->generated, g))->column--;
@@ -514,7 +520,18 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
             }
             col->not_null = 1;
         } else {
-            if (col->primary) { db_free(db, c); return db_fail(db, DB_CONSTRAINT, 0, "primary key columns are NOT NULL"); }
+            db_unique_t *key;
+            size_t k;
+            key = db_unique_primary(t);
+            for (k = 0; key && k < key->count && key->columns[k] != c->index; k++) {}
+            if (col->primary || (key && k < key->count)) {
+                db_free(db, c);
+                return db_fail(db, DB_CONSTRAINT, 0, "primary key columns are NOT NULL");
+            }
+            if (t->period_name && (c->index == t->period_start || c->index == t->period_end)) {
+                db_free(db, c);
+                return db_fail(db, DB_CONSTRAINT, 0, "period columns are NOT NULL");
+            }
             col->not_null = 0;
         }
     }
@@ -539,6 +556,10 @@ void db_undo_columns(db_t *db, db_change_t *change)
         if (change->kind == ST_DROP_COLUMN) db_index_shift(t, c->index, 1);
         if (change->kind == ST_DROP_COLUMN) db_foreign_key_shift(db, t, c->index, 1);
         if (change->kind == ST_DROP_COLUMN && t->identity && t->identity_column >= c->index) t->identity_column++;
+        if (change->kind == ST_DROP_COLUMN && t->period_name) {
+            if (t->period_start >= c->index) t->period_start++;
+            if (t->period_end >= c->index) t->period_end++;
+        }
         if (change->kind == ST_DROP_COLUMN) {
             size_t g;
             for (g = 0; g < ds_vec_size(&t->generated); g++)

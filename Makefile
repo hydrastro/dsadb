@@ -117,6 +117,9 @@ test-differential: all
 	cd tests && $(PYTHON) normalize.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	cd tests && $(PYTHON) table_like.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	cd tests && $(PYTHON) delta_tables.py $(abspath $(BUILD_DIR)/libdsadb.so)
+	cd tests && $(PYTHON) primary_keys.py $(abspath $(BUILD_DIR)/libdsadb.so)
+	cd tests && $(PYTHON) periods.py $(abspath $(BUILD_DIR)/libdsadb.so)
+	cd tests && $(PYTHON) portions.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/cli.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/live_cli.py $(abspath $(BUILD_DIR)/dsadb)
 

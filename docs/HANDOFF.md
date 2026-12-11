@@ -1,3 +1,56 @@
+# Continuing from 0.82.0
+
+FOR PORTION OF is parsed by `portion_clause` (sql.c) into `portion_name`
+and `portion_bounds`; `portion_period` and `portion_bound` (plan.c) check
+the period, the SET targets and the bounds, and DELETE compiles the
+table's CHECKs and generated columns for the leftovers. `db_mutate`
+evaluates the bounds once (`portion_bounds` in mutation.c), skips rows
+whose period does not overlap them and narrows updated rows in
+`updated_row`. `write_changes` journals such statements and calls
+`portion_leftovers` (db.c) after the change and before foreign keys and
+WITHOUT OVERLAPS checks; the leftovers are published by `merge_inserts`
+as one INSERT entry, which AFTER triggers and the WAL see like any other.
+Correlation names set `target_alias`, used as the statement's alias and
+by `view_rewrite`.
+
+Not yet done: FOR PORTION OF in MERGE, temporal foreign keys, system
+versioning.
+
+# Continuing from 0.81.0
+
+Periods live on the table (`period_name`, `period_start`, `period_end`,
+set by `period_definition` in sql.c and copied by `journal_create`).
+`parse_checks` (plan.c) adds `"start" < "end"` as `period_check`, which
+`compile_checks` pushes with `view_option = 2` for its message. Period
+predicates are OP_PERIOD_PREDICATE nodes over four operands, each pair a
+period (two OP_COLUMN nodes with `period_part` 1 and 2, bound by
+`find_period`), an OP_PERIOD constructor, or a point; `period_predicate`
+in scalar.c evaluates them. A name that may be a point or a period
+(`x CONTAINS y`) is resolved at bind time (PERIOD_MAYBE_POINT).
+WITHOUT OVERLAPS keys are `db_unique_t` with `overlaps` and no map
+entries (`unique_key` returns 0 for them); `db_overlaps_check` checks
+given rows (or all, for ADD CONSTRAINT and replay) and `db_check_overlaps`
+collects a statement's written rows from its journal entries.
+
+Not yet done: FOR PORTION OF in UPDATE and DELETE, temporal foreign keys
+(`PERIOD` in REFERENCES), SYSTEM_TIME periods and system versioning, and
+an index for WITHOUT OVERLAPS checks (each check scans the table).
+
+# Continuing from 0.80.0
+
+A primary key that is not one INTEGER column is a `db_unique_t` with
+`primary` set (`db_unique_primary`, `db_has_primary` in unique.c);
+`t->primary` remains the integer key and `t->primary_name` its declared
+name. CREATE TABLE resolves `PRIMARY KEY (columns)` at the end of the
+column list (`create_table` in sql.c); ALTER TABLE ADD PRIMARY KEY is
+`add_unique` (constraint.c), which records the columns it made NOT NULL in
+the entry's `assigned` bits for undo. `conflict_target` (plan.c) resolves
+ON CONFLICT columns to `conflict_unique` (0 for the integer key), and
+`upsert_one` (mutation.c) looks keys up with `db_unique_find`.
+
+Not yet done: DEFERRABLE keys, and converting a key to or from the INTEGER
+fast path.
+
 # Continuing from 0.79.0
 
 Delta tables are parsed by `delta_source` (sql.c) into a derived source

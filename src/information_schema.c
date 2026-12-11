@@ -35,6 +35,10 @@ static const info_field_t assertions[] = {
     {"constraint_catalog", DB_TEXT}, {"constraint_schema", DB_TEXT}, {"constraint_name", DB_TEXT},
     {"is_deferrable", DB_TEXT}, {"initially_deferred", DB_TEXT}
 };
+static const info_field_t periods[] = {
+    {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT}, {"table_name", DB_TEXT},
+    {"period_name", DB_TEXT}, {"start_column_name", DB_TEXT}, {"end_column_name", DB_TEXT}
+};
 static const info_field_t constraints[] = {
     {"constraint_catalog", DB_TEXT}, {"constraint_schema", DB_TEXT}, {"constraint_name", DB_TEXT},
     {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT}, {"table_name", DB_TEXT},
@@ -115,6 +119,7 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     case INFO_TRIGGERS: fields = triggers; n = sizeof(triggers)/sizeof(*triggers); break;
     case INFO_DOMAINS: fields = domains; n = sizeof(domains)/sizeof(*domains); break;
     case INFO_ASSERTIONS: fields = assertions; n = sizeof(assertions)/sizeof(*assertions); break;
+    case INFO_PERIODS: fields = periods; n = sizeof(periods)/sizeof(*periods); break;
     case INFO_DOMAIN_CONSTRAINTS:
         fields = domain_constraints; n = sizeof(domain_constraints)/sizeof(*domain_constraints); break;
     default: return db_fail(db, DB_ERROR, 0, "invalid catalog view");
@@ -550,6 +555,14 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
                     status = append(db, view, v);
                 }
             }
+        } else if (view->info == INFO_PERIODS) {
+            status = DB_OK;
+            if (table->period_name) {
+                v[3] = text_value(table->period_name);
+                v[4] = text_value(((db_column_t *)ds_vec_at(&table->columns, table->period_start))->name);
+                v[5] = text_value(((db_column_t *)ds_vec_at(&table->columns, table->period_end))->name);
+                status = append(db, view, v);
+            }
         } else if (view->info == INFO_REFERENTIAL) {
             db_foreign_key_t *fk;
             const char *target;
@@ -559,8 +572,7 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
                 if (!fk->parent) continue;
                 target = db_foreign_key_target(fk);
                 if (!target) {
-                    strcpy(pk, "pk_");
-                    strcat(pk, fk->parent->name);
+                    db_primary_name(fk->parent, pk);
                     target = pk;
                 }
                 v[2] = text_value(fk->name);
@@ -588,7 +600,7 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
             if (view->info == INFO_CONSTRAINTS) v[7] = v[8] = text_value("NO");
             if (table->primary != DB_NONE) {
                 col = (db_column_t *)ds_vec_at(&table->columns, table->primary);
-                strcpy(pk, "pk_"); strcat(pk, table->name);
+                db_primary_name(table, pk);
                 v[2] = text_value(pk);
                 v[6] = text_value(view->info == INFO_KEYS ? col->name : "PRIMARY KEY");
                 if (view->info == INFO_KEYS) v[7] = integer_value(1);
@@ -607,7 +619,7 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
                 if (u->index) continue;
                 v[2] = text_value(u->name);
                 if (view->info == INFO_CONSTRAINTS) {
-                    v[6] = text_value("UNIQUE");
+                    v[6] = text_value(u->primary ? "PRIMARY KEY" : "UNIQUE");
                     status = append(db, view, v);
                     continue;
                 }

@@ -28,7 +28,12 @@ static db_foreign_key_t *foreign_at(const db_table_t *t, size_t i)
 /* Constraints only: CREATE UNIQUE INDEX makes a UNIQUE map that is not one. */
 int db_has_constraint(const db_table_t *t, const char *name)
 {
+    char pk[72];
     size_t i;
+    if (t->primary != DB_NONE) {
+        db_primary_name(t, pk);
+        if (!strcmp(pk, name)) return 1;
+    }
     for (i = 0; i < ds_vec_size(&t->checks); i++) if (!strcmp(check_at(t, i)->name, name)) return 1;
     for (i = 0; i < ds_vec_size(&t->uniques); i++)
         if (!unique_at(t, i)->index && !strcmp(unique_at(t, i)->name, name)) return 1;
@@ -93,6 +98,33 @@ static db_status_t add_check(db_stmt_t *s, db_change_t *change)
     return DB_OK;
 }
 
+/* The first stored row with NULL in one of the columns, as its column. */
+static int key_has_null(db_table_t *t, const size_t *columns, size_t count, size_t *column)
+{
+    db_value_t *row;
+    size_t pos, i;
+    for (pos = 0; pos < ds_vec_size(&t->rows); pos++) {
+        row = db_slot(t, pos)->row;
+        for (i = 0; row && i < count; i++)
+            if (row[columns[i]].type == DB_NULL) { *column = columns[i]; return 1; }
+    }
+    return 0;
+}
+
+/* A PRIMARY KEY makes its columns NOT NULL. ADD notes the columns it
+ * changed in the entry's `assigned`, so undo restores them. */
+static void primary_not_null(db_table_t *t, const db_unique_t *u, db_change_t *change)
+{
+    db_column_t *col;
+    size_t i;
+    for (i = 0; u->primary && i < u->count; i++) {
+        col = (db_column_t *)ds_vec_at(&t->columns, u->columns[i]);
+        if (col->not_null) continue;
+        col->not_null = 1;
+        if (change) change->assigned[u->columns[i] / 8] |= (unsigned char)(1 << (u->columns[i] % 8));
+    }
+}
+
 static db_status_t add_unique(db_stmt_t *s, db_change_t *change)
 {
     db_t *db;
@@ -100,15 +132,24 @@ static db_status_t add_unique(db_stmt_t *s, db_change_t *change)
     db_unique_def_t *def;
     db_unique_t *u;
     db_status_t status;
+    size_t column;
+    char message[128];
     db = s->db;
     t = s->table;
     def = (db_unique_def_t *)ds_vec_at(&s->unique_defs, 0);
+    if (def->primary && db_has_primary(t)) return db_fail(db, DB_CONSTRAINT, 0, "the table already has a primary key");
+    if (def->primary && key_has_null(t, def->index, def->count, &column)) {
+        sprintf(message, "primary key column %.63s contains NULL values",
+                ((db_column_t *)ds_vec_at(&t->columns, column))->name);
+        return db_fail(db, DB_CONSTRAINT, 0, message);
+    }
     ds_vec_init(&change->items, sizeof(db_unique_t *), &db->context);
     if (ds_vec_reserve(&change->items, 1) != DS_OK) return db_alloc_error(db);
-    status = db_unique_add(db, t, def->name, def->index, def->count, def->nulls_not_distinct);
+    status = db_unique_add(db, t, def->name, def->index, def->count,
+                           def->nulls_not_distinct | (def->primary << 2) | (def->overlaps ? 8 : 0));
     if (status != DB_OK) { ds_vec_destroy(&change->items); return status; }
     u = unique_at(t, ds_vec_size(&t->uniques) - 1);
-    status = db_unique_fill(db, t, u);
+    status = u->overlaps ? db_overlaps_check(db, t, u, NULL, 0) : db_unique_fill(db, t, u);
     if (status != DB_OK) {
         ds_vec_pop(&t->uniques, NULL);
         db_unique_free(db, u);
@@ -117,6 +158,7 @@ static db_status_t add_unique(db_stmt_t *s, db_change_t *change)
     }
     ds_vec_push(&change->items, &u);
     change->constraint = DB_CONSTRAINT_UNIQUE;
+    primary_not_null(t, u, change);
     t->version = ++db->layout_epoch;
     return DB_OK;
 }
@@ -163,7 +205,7 @@ db_status_t db_drop_constraint(db_stmt_t *s, db_change_t *change)
     db_t *db;
     db_table_t *t;
     const char *name;
-    char pk[70];
+    char pk[72];
     size_t i;
     db_status_t status;
     db = s->db;
@@ -190,7 +232,8 @@ db_status_t db_drop_constraint(db_stmt_t *s, db_change_t *change)
         u = unique_at(t, i);
         if (u->index || strcmp(u->name, name)) continue;
         if (db_unique_referenced(db, t, u))
-            return db_fail(db, DB_CONSTRAINT, 0, "a foreign key references this UNIQUE constraint");
+            return db_fail(db, DB_CONSTRAINT, 0, u->primary ? "a foreign key references this PRIMARY KEY" :
+                           "a foreign key references this UNIQUE constraint");
         ds_vec_init(&change->items, sizeof(db_unique_t *), &db->context);
         if (ds_vec_reserve(&change->items, 1) != DS_OK) return db_alloc_error(db);
         ds_vec_erase(&t->uniques, i, NULL);
@@ -212,10 +255,9 @@ db_status_t db_drop_constraint(db_stmt_t *s, db_change_t *change)
         change->first = i;
         return DB_OK;
     }
-    strcpy(pk, "pk_");
-    strcat(pk, t->name);
+    if (t->primary != DB_NONE) db_primary_name(t, pk);
     if (t->primary != DB_NONE && !strcmp(pk, name))
-        return db_fail(db, DB_CONSTRAINT, 0, "the primary key cannot be dropped");
+        return db_fail(db, DB_CONSTRAINT, 0, "an INTEGER primary key cannot be dropped");
     return db_fail(db, DB_NOT_FOUND, 0, "unknown constraint");
 }
 
@@ -315,8 +357,11 @@ void db_undo_constraint(db_t *db, db_change_t *change)
             db_free(db, check.text);
         } else if (change->constraint == DB_CONSTRAINT_UNIQUE) {
             db_unique_t *u;
+            size_t i;
             ds_vec_pop(&t->uniques, &u);
             db_unique_free(db, u);
+            for (i = 0; i < ds_vec_size(&t->columns); i++)
+                if (change->assigned[i / 8] & (1 << (i % 8))) ((db_column_t *)ds_vec_at(&t->columns, i))->not_null = 0;
         } else if (change->constraint == DB_CONSTRAINT_INDEX) {
             db_index_t *ix;
             ds_vec_pop(&t->indexes, &ix);
@@ -389,17 +434,21 @@ db_status_t db_replay_constraint(db_t *db, db_table_t *t, int kind, const char *
     }
     if (kind == DB_CONSTRAINT_UNIQUE) {
         db_unique_t *u;
+        size_t column;
         if (ds_vec_size(&t->uniques) == DB_MAX_UNIQUES) return db_fail(db, DB_CORRUPT, 0, "too many stored UNIQUEs");
-        status = db_unique_add(db, t, name, columns, count, flags & 1);
+        if ((flags & 4) && (db_has_primary(t) || key_has_null(t, columns, count, &column)))
+            return db_fail(db, DB_CORRUPT, 0, "invalid stored primary key");
+        if ((flags & 8) && !t->period_name) return db_fail(db, DB_CORRUPT, 0, "invalid stored WITHOUT OVERLAPS");
+        status = db_unique_add(db, t, name, columns, count, flags & 15);
         if (status != DB_OK) return status;
         u = unique_at(t, ds_vec_size(&t->uniques) - 1);
-        u->index = (flags >> 1) & 1;
-        status = db_unique_fill(db, t, u);
+        status = u->overlaps ? db_overlaps_check(db, t, u, NULL, 0) : db_unique_fill(db, t, u);
         if (status != DB_OK) {
             ds_vec_pop(&t->uniques, NULL);
             db_unique_free(db, u);
             return status == DB_CONSTRAINT ? db_fail(db, DB_CORRUPT, 0, "stored rows violate a UNIQUE") : status;
         }
+        primary_not_null(t, u, NULL);
         t->version = ++db->layout_epoch;
         return DB_OK;
     }

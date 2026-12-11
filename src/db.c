@@ -140,6 +140,8 @@ void db_table_destroy(db_t *db, db_table_t *table)
     ds_rh_map_destroy(&table->index);
     ds_vec_destroy(&table->rows);
     ds_vec_destroy(&table->columns);
+    db_free(db, table->period_name);
+    db_free(db, table->primary_name);
     db_free(db, table->name);
     db_free(db, table);
 }
@@ -801,6 +803,7 @@ db_status_t db_make_table(db_t *db, const char *name, const db_column_t *columns
     table = (db_table_t *)db_calloc(db, 1, sizeof(*table));
     if (table == NULL) return db_alloc_error(db);
     table->primary = DB_NONE;
+    table->period_start = table->period_end = DB_NONE;
     ds_vec_init(&table->columns, sizeof(db_column_t), &db->context);
     ds_vec_init(&table->rows, sizeof(db_row_slot_t), &db->context);
     ds_vec_init(&table->checks, sizeof(db_check_t), &db->context);
@@ -1165,10 +1168,25 @@ static db_status_t journal_create(db_stmt_t *s, db_change_t *change, int journal
     else
         status = db_create_table(s->db, s->table_name, (const db_column_t *)ds_vec_data(&s->columns),
                                  width, checks, check_count, &change->table);
+    if (status == DB_OK && (s->primary_name || s->period_name)) {
+        if (s->primary_name)
+            change->table->primary_name = db_copy(s->db, s->primary_name, strlen(s->primary_name));
+        if (s->period_name) {
+            change->table->period_name = db_copy(s->db, s->period_name, strlen(s->period_name));
+            change->table->period_start = s->period_start;
+            change->table->period_end = s->period_end;
+        }
+        if ((s->primary_name && !change->table->primary_name) || (s->period_name && !change->table->period_name)) {
+            status = db_alloc_error(s->db);
+            ds_rh_map_remove(&s->db->catalog, &change->table->name, NULL);
+            db_table_destroy(s->db, change->table);
+        }
+    }
     for (i = 0; status == DB_OK && i < ds_vec_size(&s->unique_defs); i++) {
         db_unique_def_t *u;
         u = (db_unique_def_t *)ds_vec_at(&s->unique_defs, i);
-        status = db_unique_add(s->db, change->table, u->name, u->index, u->count, u->nulls_not_distinct);
+        status = db_unique_add(s->db, change->table, u->name, u->index, u->count,
+                               u->nulls_not_distinct | (u->primary << 2) | (u->overlaps ? 8 : 0));
         if (status != DB_OK && !s->insert_source) {
             ds_rh_map_remove(&s->db->catalog, &change->table->name, NULL);
             db_table_destroy(s->db, change->table);
@@ -2675,6 +2693,53 @@ static db_status_t merge_inserts(db_stmt_t *s, ds_vec_t *rows)
     return DB_OK;
 }
 
+/* UPDATE or DELETE ... FOR PORTION OF: what lies outside the bounds of
+ * each changed row's period, [start, FROM) and [TO, end), is inserted as
+ * rows with the old values, after the change at `mark`, as INSERT does:
+ * BEFORE INSERT triggers, generated columns, then the constraints. */
+static db_status_t portion_leftovers(db_stmt_t *stmt, size_t mark)
+{
+    db_t *db;
+    db_table_t *t;
+    db_change_t *e;
+    db_edit_t *edit;
+    ds_vec_t rows;
+    db_value_t *row;
+    const db_value_t *cell;
+    size_t i, side, c, width, replaced;
+    db_status_t status;
+    db = stmt->db;
+    t = stmt->table;
+    width = ds_vec_size(&t->columns);
+    e = (db_change_t *)ds_vec_at(&db->journal, mark);
+    ds_vec_init(&rows, sizeof(db_value_t *), &db->context);
+    status = DB_OK;
+    for (i = 0; status == DB_OK && i < ds_vec_size(&e->items); i++) {
+        edit = (db_edit_t *)ds_vec_at(&e->items, i);
+        for (side = 0; status == DB_OK && side < 2; side++) {
+            if (side ? db_compare_values(&stmt->portion_values[1], &edit->before[t->period_end]) >= 0 :
+                       db_compare_values(&edit->before[t->period_start], &stmt->portion_values[0]) >= 0) continue;
+            /* Before the bounds the row ends at FROM; after them it starts at TO. */
+            replaced = side ? t->period_start : t->period_end;
+            row = (db_value_t *)db_calloc(db, width, sizeof(*row));
+            if (!row) { status = db_alloc_error(db); break; }
+            for (c = 0; status == DB_OK && c < width; c++) {
+                cell = c == replaced ? &stmt->portion_values[side] : &edit->before[c];
+                status = db_copy_cell(db, (db_column_t *)ds_vec_at(&t->columns, c), cell, &row[c]);
+            }
+            if (status == DB_OK && ds_vec_push(&rows, &row) != DS_OK) status = db_alloc_error(db);
+            if (status != DB_OK) { db_row_destroy(db, row, width); break; }
+            if (stmt->triggers) status = db_trigger_before_row(stmt, DB_EVENT_INSERT, NULL, NULL, row);
+            if (status == DB_OK && ds_vec_size(&stmt->generated)) status = db_generate(stmt, row);
+            if (status == DB_OK && DB_HAS_CHECKS(stmt)) status = db_check_row(stmt, row);
+        }
+    }
+    if (status == DB_OK) status = merge_inserts(stmt, &rows);
+    for (i = 0; i < ds_vec_size(&rows); i++) db_row_destroy(db, *(db_value_t **)ds_vec_at(&rows, i), width);
+    ds_vec_destroy(&rows);
+    return status;
+}
+
 /* One pass over `source LEFT JOIN target`, staging every action, then
  * updates, deletes and inserts as journal entries under one mark. */
 static db_status_t execute_merge(db_stmt_t *s)
@@ -2774,6 +2839,7 @@ static db_status_t execute_merge(db_stmt_t *s)
     if (status == DB_OK) status = merge_edits(db, &updates);
     if (status == DB_OK) status = merge_inserts(s, &inserts);
     if (status == DB_OK && db_references_involved(db, t)) status = db_enforce_references(db, mark);
+    if (status == DB_OK) status = db_check_overlaps(db, mark);
     if (status == DB_OK && !db->transaction) status = db_finish_transaction(db);
     if (status != DB_OK) db_undo_to(db, mark);
     else s->changes = changes;
@@ -2794,7 +2860,7 @@ static db_status_t write_changes(db_stmt_t *stmt)
     db_change_t entry, *record;
     db_status_t status;
     size_t mark;
-    int references;
+    int references, overlaps, portion;
     db = stmt->db;
     if (stmt->kind == ST_MERGE) return execute_merge(stmt);
     if (stmt->upsert) return insert_rows(stmt, stmt->table, NULL, NULL);
@@ -2832,8 +2898,12 @@ static db_status_t write_changes(db_stmt_t *stmt)
      * failure must undo the statement: journal it even in autocommit. */
     references = (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE) &&
                  db_references_involved(db, stmt->table);
+    /* So do WITHOUT OVERLAPS keys, checked when the change is complete. */
+    overlaps = (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE) && db_has_overlaps(stmt->table);
+    /* And FOR PORTION OF, whose leftovers follow the change. */
+    portion = stmt->portion_name != NULL;
     mark = ds_vec_size(&db->journal);
-    if (db->transaction || db->live != NULL || references) {
+    if (db->transaction || db->live != NULL || references || overlaps || portion) {
         if (ds_vec_push(&db->journal, &entry) != DS_OK) return db_alloc_error(db);
         record = (db_change_t *)ds_vec_back(&db->journal);
     }
@@ -2931,8 +3001,10 @@ static db_status_t write_changes(db_stmt_t *stmt)
         if (record != &entry) ds_vec_pop(&db->journal, NULL);
         return DB_OK;
     }
-    if (references) {
-        status = db_enforce_references(db, mark);
+    if (references || overlaps || portion) {
+        status = portion ? portion_leftovers(stmt, mark) : DB_OK;
+        if (status == DB_OK && references) status = db_enforce_references(db, mark);
+        if (status == DB_OK) status = db_check_overlaps(db, mark);
         if (status != DB_OK) {
             db_undo_to(db, mark);
             stmt->changes = 0;
@@ -2940,7 +3012,7 @@ static db_status_t write_changes(db_stmt_t *stmt)
         }
     }
     if (record == &entry) db_release_change(db, record, 1);
-    if ((db->live != NULL || references) && !db->transaction) {
+    if ((db->live != NULL || references || overlaps || portion) && !db->transaction) {
         status = db_finish_transaction(db);
         if (status != DB_OK) db_undo_to(db, 0);
     }

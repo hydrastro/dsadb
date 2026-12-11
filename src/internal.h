@@ -101,6 +101,8 @@ typedef struct db_unique {
     size_t columns[DB_MAX_COLUMNS];
     int nulls_not_distinct;
     int index;                     /* Made by CREATE UNIQUE INDEX, not a constraint. */
+    int primary;                   /* The PRIMARY KEY, unless one INTEGER column (primary). */
+    int overlaps;                  /* WITHOUT OVERLAPS the table's period: no map, checked after writes. */
     ds_swiss_map_t map;
 } db_unique_t;
 
@@ -137,7 +139,7 @@ typedef struct db_row_slot {
 typedef enum db_info_kind {
     INFO_NONE, INFO_TABLES, INFO_COLUMNS, INFO_CONSTRAINTS, INFO_KEYS, INFO_CHECKS, INFO_VIEWS,
     INFO_SEQUENCES, INFO_REFERENTIAL, INFO_INDEXES, INFO_ROUTINES, INFO_PARAMETERS, INFO_TRIGGERS,
-    INFO_DOMAINS, INFO_DOMAIN_CONSTRAINTS, INFO_ASSERTIONS
+    INFO_DOMAINS, INFO_DOMAIN_CONSTRAINTS, INFO_ASSERTIONS, INFO_PERIODS
 } db_info_kind_t;
 
 /* A sequence generator (SQL:2023 T176), standalone or behind an identity
@@ -197,6 +199,9 @@ typedef struct db_table {
     size_t plan_refs;
     int detached;
     size_t primary;
+    char *primary_name;            /* The INTEGER primary key's declared name, or NULL: pk_table. */
+    char *period_name;             /* The application-time period (PERIOD FOR), or NULL. */
+    size_t period_start, period_end;
     ds_rh_map_t index;             /* Eight-byte signed key -> size_t row position. */
     ds_vec_t checks;               /* db_check_t, in declaration order. */
     /* Largest primary key ever stored, for keys an INSERT omits. It only
@@ -269,6 +274,10 @@ typedef enum db_op {
     OP_OVERLAPS,
     /* A value cast to a domain: one operand; value.u.rules checks it. */
     OP_DOMAIN,
+    /* PERIOD (start, end), only inside a period predicate; and a period
+     * predicate: the start and end of each side (or start, end and a point
+     * for CONTAINS), value.u.basic.integer the relation and flags below. */
+    OP_PERIOD, OP_PERIOD_PREDICATE,
     /* NORMALIZE(text) and text IS NORMALIZED; the form in value.u.basic.integer
      * (0 NFC, 1 NFD, 2 NFKC, 3 NFKD). */
     OP_NORMALIZE, OP_IS_NORMALIZED,
@@ -318,6 +327,7 @@ typedef struct db_expr {
     size_t window_slot;            /* One-based phase-one slot of a window operand. */
     int base;                      /* A column of an updatable view's base table. */
     int final;                     /* FINAL navigation or aggregate in MEASURES. */
+    int period_part;               /* OP_COLUMN naming a period: 1 its start, 2 its end. */
 } db_expr_t;
 
 /* A row of a pattern match: rows mapped to the variables in mask, up to
@@ -681,6 +691,7 @@ typedef struct db_outer_ref {
     char *qualifier;
     size_t offset;
     int type;
+    int period_part;               /* A period's start or end, as in db_expr_t. */
     db_value_t value;              /* Owned copy of the current outer value. */
 } db_outer_ref_t;
 
@@ -720,7 +731,8 @@ typedef struct db_unique_def {
     char *columns[DB_MAX_COLUMNS];
     size_t index[DB_MAX_COLUMNS];
     size_t count, offset;
-    int nulls_not_distinct;
+    int nulls_not_distinct, primary;
+    char *overlaps;                /* period WITHOUT OVERLAPS */
 } db_unique_def_t;
 
 /* MERGE runs one query, `source LEFT JOIN target ON condition`, whose
@@ -814,6 +826,14 @@ typedef struct db_savepoint {
     size_t change_count;
 } db_savepoint_t;
 enum { DELTA_NONE, DELTA_OLD, DELTA_NEW, DELTA_FINAL };
+enum {
+    PERIOD_OVERLAPS, PERIOD_EQUALS, PERIOD_CONTAINS, PERIOD_PRECEDES, PERIOD_SUCCEEDS,
+    PERIOD_IMMEDIATELY_PRECEDES, PERIOD_IMMEDIATELY_SUCCEEDS,
+    PERIOD_RELATION = 15,
+    PERIOD_LEFT_VALUE = 16, PERIOD_RIGHT_VALUE = 32, /* PERIOD (a, b): a must precede b. */
+    PERIOD_POINT = 64,                              /* CONTAINS a point in time */
+    PERIOD_MAYBE_POINT = 128                        /* CONTAINS name: a period or a column */
+};
 
 typedef enum db_state { ST_READY, ST_RUNNING, ST_DONE, ST_FAILED } db_state_t;
 
@@ -988,7 +1008,9 @@ struct db_stmt {
     int group_all, empty_group, order_all;
     int star, if_not_exists, no_data, default_values, skip_conflict;
     int or_replace;                /* CREATE OR REPLACE VIEW */
-    char *conflict_column;
+    char **conflict_columns;       /* ON CONFLICT (columns) */
+    size_t conflict_count;
+    size_t conflict_unique;        /* 0: the INTEGER primary key; else the UNIQUE map at index - 1 */
     db_upsert_set_t *upsert;
     db_expr_t *upsert_where;
     db_program_t *upsert_predicate;
@@ -1058,6 +1080,19 @@ struct db_stmt {
     int alter_action;              /* ALTER COLUMN: SET/DROP DEFAULT, SET/DROP NOT NULL. */
     int if_column;                 /* ADD COLUMN IF NOT EXISTS, DROP COLUMN IF EXISTS. */
     char *constraint_name;         /* ALTER TABLE ... DROP CONSTRAINT, DROP INDEX */
+    char *primary_name;            /* CREATE TABLE: the INTEGER primary key's declared name */
+    char *period_name;             /* CREATE TABLE: PERIOD FOR name (start, end) */
+    char *period_columns[2];
+    size_t period_start, period_end;
+    db_expr_t *period_check;       /* Writes: the period's start < end, as a CHECK. */
+    /* UPDATE or DELETE ... FOR PORTION OF name FROM bound TO bound: the
+     * period, its bounds, their programs and their values when executing. */
+    char *portion_name;
+    size_t portion_offset;
+    db_expr_t *portion_bounds[2];
+    struct db_program *portion_programs[2];
+    db_value_t portion_values[2];
+    char *target_alias;            /* UPDATE t [AS] name, DELETE FROM t [AS] name */
     int index_unique;              /* CREATE UNIQUE INDEX; its columns are unique_defs[0] */
     int access_mode;               /* START/SET TRANSACTION: 1 READ ONLY, 2 READ WRITE */
     int constraints_deferred;      /* SET CONSTRAINTS ... DEFERRED; names in check_defs[].name */
@@ -1543,7 +1578,14 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view);
 int db_schema_edit(db_kind_t kind);
 int db_column_edit(db_kind_t kind);
 db_status_t db_unique_add(db_t *db, db_table_t *t, const char *name, const size_t *columns,
-                          size_t count, int nulls_not_distinct);
+                          size_t count, int flags);
+db_unique_t *db_unique_primary(const db_table_t *t);
+size_t *db_unique_find(db_unique_t *u, const db_value_t *row);
+int db_has_overlaps(const db_table_t *t);
+db_status_t db_overlaps_check(db_t *db, db_table_t *t, const db_unique_t *u, const size_t *written, size_t count);
+db_status_t db_check_overlaps(db_t *db, size_t mark);
+int db_has_primary(const db_table_t *t);
+void db_primary_name(const db_table_t *t, char *out);
 void db_unique_destroy(db_t *db, db_table_t *t);
 db_status_t db_unique_check(db_t *db, db_table_t *t, ds_vec_t *pending, int skip);
 db_status_t db_unique_reserve(db_t *db, db_table_t *t, size_t extra);
