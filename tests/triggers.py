@@ -247,12 +247,16 @@ def fixed_cases(engine):
     ok("SELECT COUNT(*) FROM fired", [(0,)])
     ok("UPDATE acct SET balance = balance WHERE id = 2")
     ok("SELECT COUNT(*) FROM fired", [(1,)])
-    # AFTER triggers of one event fire in name order; each sees the others' work.
+    # AFTER triggers of one event fire in the order they were created
+    # (T218), whatever their names; each sees the others' work.
     ok("CREATE TABLE seq (n INTEGER)")
-    ok("CREATE TRIGGER z_last AFTER DELETE ON acct FOR EACH ROW INSERT INTO seq SELECT COUNT(*) * 10 FROM seq")
-    ok("CREATE TRIGGER b_first AFTER DELETE ON acct FOR EACH ROW INSERT INTO seq VALUES (1)")
+    ok("CREATE TRIGGER z_first AFTER DELETE ON acct FOR EACH ROW INSERT INTO seq VALUES (1)")
+    ok("CREATE TRIGGER b_last AFTER DELETE ON acct FOR EACH ROW INSERT INTO seq SELECT COUNT(*) * 10 FROM seq")
     ok("DELETE FROM acct WHERE id = 2")
     ok("SELECT n FROM seq ORDER BY n", [(1,), (10,)])
+    ok("SELECT trigger_name, action_order FROM information_schema.triggers "
+       "WHERE event_object_table = 'acct' AND event_manipulation = 'DELETE' ORDER BY action_order",
+       [("z_first", 1), ("b_last", 2)])
     # Transition rows default to NEW and OLD; REFERENCING renames them.
     ok("CREATE TRIGGER a4 AFTER UPDATE ON acct REFERENCING OLD ROW AS before_row NEW ROW AS after_row "
        "FOR EACH ROW INSERT INTO audit VALUES (4, 'update', after_row.id, before_row.balance, after_row.balance)")

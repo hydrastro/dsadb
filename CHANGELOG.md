@@ -1,3 +1,85 @@
+# 0.99.3 — SQL/CLI, table functions, result sets, correlated set operations, dynamic SQL in procedures, trigger order
+
+- The Call-Level Interface (ISO/IEC 9075-3) over the C API, in its own
+  library `libdsadb-cli.a` (header `sqlcli.h`; `make install` installs
+  both): handles; SQLConnect to an in-memory database, a live directory
+  (or a read-only reader of one) or a snapshot; prepared and direct
+  execution; input parameters bound to C buffers, read at each
+  execution and converted to the parameter's SQL type; result columns
+  described, bound and fetched, SQLGetData in pieces; the standard's
+  conversion SQLSTATEs; diagnostics records; autocommit off with
+  SQLEndTran; SQLGetInfo, SQLGetFunctions; SQLTables, SQLColumns and
+  SQLPrimaryKeys as queries of information_schema.
+- `db_column_type`: a prepared statement's result column type.
+- Named arguments in CALL (T521): `CALL p(1, c => NULL, b => 'z')`,
+  positional ones first; an unknown name is 42704, a parameter given
+  twice or a positional argument after a named one 42601.
+- SQL-schema statements in procedures (T651): CREATE, DROP, ALTER, GRANT
+  and REVOKE in a procedure's body; such a body's statements compile
+  when they run, as the objects they name may not exist before. They
+  need MODIFIES SQL DATA, and a function still cannot contain them.
+- SQL-dynamic statements in routines (T652): `EXECUTE IMMEDIATE value`
+  prepares the value's text in the routine's scope and runs it once; a
+  query is 42601, transaction control 2D000, a NULL statement 22004, and
+  the routine's data access indication applies.
+- Cyclically dependent routines (T655): a compound body may call a
+  function or procedure that does not exist yet; the call resolves when
+  it runs (42883 or 42704 then if it still does not). Mutual recursion
+  stops at the 32-level nesting limit (54001). Functions with a RETURN
+  expression body still need what they call to exist.
+- Triggers of one event and timing fire in the order they were created
+  (T218), not by name: CREATE TRIGGER stores its creation order as a
+  comment after TRIGGER in the stored text (one past the latest), which
+  snapshots and live directories keep; triggers stored before have order
+  0 and fire first, by name. information_schema.triggers.action_order
+  gives each trigger's place among its table's triggers of the same
+  event, timing and orientation.
+- Table functions (T326): `CREATE FUNCTION f(...) RETURNS TABLE (name
+  type, ...) RETURN TABLE (query)` (or `RETURN query`), read in FROM as
+  `TABLE (f(args)) [AS] alias [(names)]` or `f(args)`. The arguments may
+  read the FROM items before the call, as LATERAL does (after RIGHT,
+  FULL or NATURAL JOIN only the queries around); the body runs again
+  only when they change. Each argument is assigned to its parameter and
+  each row to RETURNS TABLE, so types convert and lengths are checked;
+  RETURNS NULL ON NULL INPUT makes a NULL argument an empty table. A
+  table function called as a value is 42804. information_schema.routines
+  gives data_type TABLE, and parameters lists the columns as OUT, as
+  PostgreSQL does. A body is one query; an SQL/PSM body is refused.
+- Result sets (T471): a procedure declared `DYNAMIC RESULT SETS n`
+  returns the cursors declared `WITH RETURN [TO CALLER | TO CLIENT]`
+  that are still open as it ends, what it has not fetched of each, in
+  the order they opened and at most n of them. After db_execute of the
+  CALL the first is the statement's result (after the OUT parameters'
+  row, when there are OUT parameters); `db_next_result` moves to the
+  next one, and DB_DONE says there is none. SQLMoreResults steps through
+  them in SQL/CLI, the shell prints each, and the Python module's
+  `results(sql, params)` returns every result as a list of row lists.
+  A CALL inside a routine closes those it receives.
+  information_schema.routines.max_dynamic_result_sets gives n.
+- SQL-server modules (P001): `CREATE MODULE name [NAMES ARE ...]
+  [SCHEMA ...] [PATH ...] {[DECLARE] PROCEDURE ...; | FUNCTION ...;}...
+  END MODULE` creates its routines in the module's schema, all or
+  nothing, each remembering its module; they are called as any routine,
+  but are replaced or dropped only with the module. `DROP MODULE name
+  [RESTRICT | CASCADE]` drops them with it (RESTRICT refuses while a view
+  or routine still uses one). information_schema.modules lists modules,
+  and routines gains module_catalog, module_schema and module_name. The
+  shell keeps a module whole up to END MODULE. Module-level temporary
+  tables are not supported.
+- Enhanced seconds precision (F555): literal fractions past the sixth
+  digit round to the microsecond (carrying into the seconds and the
+  day), as precisions above 6 are not kept.
+- Set operation inputs may read the queries around the compound: an
+  `EXISTS (SELECT ... UNION SELECT ...)` or a scalar subquery over
+  INTERSECT or EXCEPT now correlates, as do grouping-set queries and
+  recursive arms; before, any outer name in an input was 42703.
+- A derived table in a function's body reads the function's parameters,
+  and one in a routine's statement the routine's variables (before,
+  42703).
+- sql_parts describes what of Part 3 there is; tests/sqlcli.c (also
+  under the sanitizers) covers it, a live directory across connections
+  included.
+
 # 0.99.2 — latency
 
 Every case of the complete benchmark at 10,000 rows now runs faster in

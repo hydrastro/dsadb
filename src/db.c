@@ -999,8 +999,19 @@ size_t db_parameter_count(const db_stmt_t *stmt)
     for (d = stmt->sources; d; d = d->next) count += d->parameters;
     return count;
 }
+/* The result set a CALL reads now, when one of its dynamic result sets. */
+static const db_result_set_t *current_result(const db_stmt_t *stmt)
+{
+    const db_result_set_t *rs;
+    size_t i;
+    if (!stmt->result_index) return NULL;
+    for (rs = stmt->result_sets, i = 1; rs && i < stmt->result_index; rs = rs->next) i++;
+    return rs;
+}
+
 size_t db_column_count(const db_stmt_t *stmt)
 {
+    if (stmt != NULL && stmt->result_index) return current_result(stmt)->width;
     if (stmt == NULL || (stmt->kind != ST_SELECT && !stmt->returning)) return 0;
     if (stmt->profile) return PROFILE_COLUMNS;
     return stmt->explain_only ? 1 : ds_vec_size(&stmt->projections);
@@ -1009,10 +1020,23 @@ const char *db_column_name(const db_stmt_t *stmt, size_t column)
 {
     db_projection_t *projection;
     if (stmt == NULL || column >= db_column_count(stmt)) return NULL;
+    if (stmt->result_index) return current_result(stmt)->names[column];
     if (stmt->profile) return profile_names[column];
     if (stmt->explain_only) return "plan";
     projection = (db_projection_t *)ds_vec_at((ds_vec_t *)&stmt->projections, column);
     return projection->name;
+}
+db_type_t db_column_type(const db_stmt_t *stmt, size_t column)
+{
+    db_projection_t *projection;
+    int type;
+    if (stmt == NULL || column >= db_column_count(stmt)) return DB_NULL;
+    if (stmt->result_index) return current_result(stmt)->types[column];
+    if (stmt->profile) return column && column != 13 ? DB_BIGINT : DB_TEXT;
+    if (stmt->explain_only) return DB_TEXT;
+    projection = (db_projection_t *)ds_vec_at((ds_vec_t *)&stmt->projections, column);
+    type = stmt->values_query ? projection->values_type : projection->program->type;
+    return type == DB_UNKNOWN ? DB_NULL : (db_type_t)type;
 }
 const char *db_explain(const db_stmt_t *stmt) { return stmt != NULL ? stmt->plan : NULL; }
 size_t db_changes(const db_stmt_t *stmt) { return stmt != NULL ? stmt->changes : 0; }
@@ -1437,6 +1461,11 @@ static void reset_statement(db_stmt_t *stmt, int keep)
 {
     db_call_t *call;
     if (stmt == NULL) return;
+    if (stmt->result_sets) {
+        db_result_sets_free(stmt->db, stmt->result_sets);
+        stmt->result_sets = NULL;
+        stmt->result_count = stmt->result_index = stmt->result_row = 0;
+    }
     for (call = stmt->psm_calls; call; call = call->next_psm) db_function_cache_free(stmt->db, call);
     restart_cursor(stmt);
     if (stmt->key_range) {
@@ -2177,7 +2206,8 @@ static db_status_t check_execution(db_stmt_t *stmt)
     for (d = stmt->sources; d && !stmt->explain_only; d = d->next) {
         status = check_execution(d->query);
         if (status != DB_OK) return status;
-        if (d->arm_label) continue;
+        /* A table function's rows are assigned to its declared columns. */
+        if (d->arm_label || d->call || d->call_arguments) continue;
         /* MATCH_RECOGNIZE reads its query into a table of the query's shape. */
         for (i = 0; i < ds_vec_size(&(d->match ? d->match->input_table : d->table)->columns); i++) {
             db_projection_t *p;
@@ -2457,9 +2487,13 @@ static db_status_t derived_row(void *user, const db_value_t *values)
     column = (db_column_t *)DB_VDATA(&t->columns);
     for (j = 0; j < width; j++) {
         value = values[j];
-        if (db_is_string(value.type)) {
+        if (db_is_string(value.type) || (sink->d->call && value.type != DB_NULL)) {
+            /* A table function's rows are assigned to its RETURNS TABLE. */
             status = db_copy_cell(sink->db, &column[j], &value, &slot.row[j]);
-            if (status != DB_OK) return status;
+            if (status != DB_OK) {
+                if (sink->d->call) db_function_error(sink->db, sink->d->call->name, sink->offset);
+                return status;
+            }
         } else {
             if (value.type != column[j].type && value.type != DB_NULL) db_widen(&value, (int)column[j].type);
             slot.row[j] = value;
@@ -2490,12 +2524,13 @@ static void union_arms(db_set_t *node, db_stmt_t **arms, size_t *count)
     union_arms(node->right, arms, count);
 }
 
-static db_status_t run_arm(db_stmt_t *s, db_stmt_t *arm, db_table_t *t, ds_vec_t *rows)
+static db_status_t run_arm(db_stmt_t *s, db_stmt_t *owner, db_stmt_t *arm, db_table_t *t, ds_vec_t *rows)
 {
     const db_batch_t *batch;
     db_page_scan_stats_t pages;
     db_status_t status;
-    status = db_execute_at(arm, &s->clock_value);
+    status = db_correlate_arm(owner, arm);
+    if (status == DB_OK) status = db_execute_at(arm, &s->clock_value);
     if (status != DB_OK) return status;
     while ((status = db_next(arm, &batch)) == DB_ROW) {
         status = append_rows(s->db, t, rows, batch);
@@ -2882,9 +2917,10 @@ static db_status_t materialize_recursive(db_stmt_t *s, db_derived_t *d)
     }
     /* Consumers, including the arms, read the working table directly. */
     d->ready = 1;
-    status = cap ? run_arm(s, arms[0], t, &fresh) : DB_OK;
+    status = cap ? run_arm(s, d->query, arms[0], t, &fresh) : DB_OK;
     if (status == DB_OK && cap && count == 2 && !d->search && !ds_vec_size(&t->rows)) {
-        status = db_execute_at(arms[1], &s->clock_value);
+        status = db_correlate_arm(d->query, arms[1]);
+        if (status == DB_OK) status = db_execute_at(arms[1], &s->clock_value);
         if (status == DB_OK && streaming_arm(arms[1], t)) {
             status = stream_recursive(s, d, arms[1], &fresh, &seen, cap);
             destroy_slots(s->db, &fresh, width, 0);
@@ -2955,7 +2991,7 @@ static db_status_t materialize_recursive(db_stmt_t *s, db_derived_t *d)
         }
         ds_vec_clear(&fresh);
         if (ds_vec_size(&result) >= cap) break;
-        for (i = 1; i < count && status == DB_OK; i++) status = run_arm(s, arms[i], t, &fresh);
+        for (i = 1; i < count && status == DB_OK; i++) status = run_arm(s, d->query, arms[i], t, &fresh);
     }
     destroy_slots(s->db, &fresh, width, 0);
     ds_vec_destroy(&fresh);
@@ -3030,6 +3066,47 @@ static db_status_t keep_versions(db_stmt_t *s, db_derived_t *d)
     return DB_OK;
 }
 
+/* A table function's arguments, assigned to its parameters as a scalar
+ * call assigns them; empty when RETURNS NULL ON NULL INPUT meets a NULL. */
+static db_status_t bind_table_call(db_stmt_t *s, db_derived_t *d, size_t offset, int *empty)
+{
+    const db_call_t *call;
+    db_derived_t *a;
+    db_parameter_t *parameter;
+    db_value_t args[DB_MAX_COLUMNS], value;
+    db_status_t status;
+    size_t i;
+    call = d->call;
+    a = d->call_args;
+    *empty = 0;
+    status = DB_OK;
+    if (a) {
+        a->query->clock_value = s->clock_value;
+        for (i = 0; status == DB_OK && i < call->count; i++)
+            status = db_eval(a->query, ((db_projection_t *)ds_vec_at(&a->query->projections, i))->program, NULL,
+                             &args[i]);
+    }
+    for (i = 0; status == DB_OK && i < call->count; i++) {
+        if (call->null_input && args[i].type == DB_NULL) { *empty = 1; break; }
+        status = db_copy_cell(s->db, &call->types[i], &args[i], &value);
+        if (status == DB_OK && call->domains && call->domains[i]) {
+            status = db_domain_check(call->domains[i], &value);
+            if (status != DB_OK) db_value_release(s->db, &value);
+        }
+        if (status != DB_OK) break;
+        parameter = (db_parameter_t *)ds_vec_at(&d->query->parameters, i);
+        db_value_release(s->db, &parameter->value);
+        parameter->value = value;
+        parameter->bound = 1;
+    }
+    if (a) {
+        clear_text_chunks(a->query);
+        a->ready = 1;
+    }
+    if (status != DB_OK && status != DB_CANCELLED) db_function_error(s->db, call->name, offset);
+    return status;
+}
+
 static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offset)
 {
     db_status_t status;
@@ -3039,6 +3116,12 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offs
     if (d->ready) return DB_OK;
     if (d->recursive) return materialize_recursive(s, d);
     if (d->match) return db_match_materialize(s, d);
+    if (d->call) {
+        int empty;
+        status = bind_table_call(s, d, offset, &empty);
+        if (status != DB_OK) return status;
+        if (empty) { d->ready = 1; return DB_OK; }
+    }
     status = db_execute_at(d->query, &s->clock_value);
     if (status == DB_OK && d->query->delta == DELTA_FINAL) {
         status = db_check_final(d->query, offset);
@@ -3297,11 +3380,49 @@ static void retype_correlated(db_derived_t *d)
     }
 }
 
+/* A compound's inputs that read its outer references learn their types,
+ * and then the compound's columns. */
+static void retype_compound(db_derived_t *d)
+{
+    db_value_t types[DB_MAX_COLUMNS];
+    db_stmt_t *q;
+    db_derived_t *a;
+    db_column_t *column;
+    db_projection_t *p;
+    size_t i, k;
+    int type;
+    q = d->query;
+    if (!recheck_programs(q)) return;
+    for (a = q->sources; a; a = a->next) {
+        if (!a->arm_programs) continue;
+        for (k = 0; k < a->correlated; k++) {
+            db_value_clear(&types[k]);
+            types[k].u.basic.integer = a->arm_programs[k]->type;
+        }
+        db_correlate_types(a, types);
+    }
+    if (db_set_types(q, q->compound) != DB_OK) { db_clear_error(q->db); return; }
+    if (!recheck_programs(q)) return;
+    for (i = 0; d->table && i < ds_vec_size(&d->table->columns) && i < ds_vec_size(&q->projections); i++) {
+        column = (db_column_t *)ds_vec_at(&d->table->columns, i);
+        if ((int)column->type != DB_UNKNOWN) continue;
+        p = (db_projection_t *)ds_vec_at(&q->projections, i);
+        type = p->program->type;
+        if (type != DB_UNKNOWN && type != DB_NULL && type != DB_PAIR) {
+            column->type = (db_type_t)type;
+            if (type == DB_DECIMAL) column->precision = 0;
+            if (db_is_temporal(type) && type != DB_DATE) column->precision = 6;
+        }
+    }
+}
+
 void db_correlate_types(db_derived_t *d, const db_value_t *types)
 {
     db_outer_ref_t *ref;
     size_t i;
     int type, changed;
+    /* A table function's columns are declared; its arguments' types settle. */
+    if (d->call_args) { db_correlate_types(d->call_args, types); return; }
     changed = 0;
     for (i = 0; i < d->correlated; i++) {
         ref = (db_outer_ref_t *)ds_vec_at(&d->query->outer_refs, i);
@@ -3312,6 +3433,7 @@ void db_correlate_types(db_derived_t *d, const db_value_t *types)
         changed = 1;
     }
     if (changed && !d->query->compound) retype_correlated(d);
+    else if (changed) retype_compound(d);
 }
 
 static int same_outer_value(const db_value_t *a, const db_value_t *b)
@@ -3331,6 +3453,14 @@ static db_status_t correlate(db_stmt_t *s, db_derived_t *d, const db_value_t *va
     db_outer_ref_t *ref;
     db_value_t copy;
     size_t i;
+    if (d->call_args) {
+        /* New argument values run the table function's body again. */
+        db_status_t status;
+        if (!d->ready) d->call_args->ready = 0;
+        status = correlate(s, d->call_args, values);
+        if (status == DB_OK && !d->call_args->ready) clear_source(s->db, d);
+        return status;
+    }
     if (d->ready) {
         for (i = 0; i < d->correlated; i++) {
             ref = (db_outer_ref_t *)ds_vec_at(&d->query->outer_refs, i);
@@ -3353,6 +3483,24 @@ static db_status_t correlate(db_stmt_t *s, db_derived_t *d, const db_value_t *va
         ref->value = copy;
     }
     return DB_OK;
+}
+
+/* A set operation's input that reads names around the compound: their
+ * current values, before it runs. */
+db_status_t db_correlate_arm(db_stmt_t *owner, db_stmt_t *arm)
+{
+    db_value_t values[DB_MAX_COLUMNS];
+    db_derived_t *d;
+    size_t i;
+    db_status_t status;
+    for (d = owner->sources; d && d->query != arm; d = d->next) {}
+    if (!d || !d->arm_programs) return DB_OK;
+    for (i = 0; i < d->correlated; i++) {
+        status = db_eval(owner, d->arm_programs[i], NULL, &values[i]);
+        if (status != DB_OK) return status;
+    }
+    d->ready = 0;
+    return correlate(owner, d, values);
 }
 
 /* The first FROM item, a derived table reading enclosing queries. */
@@ -3672,9 +3820,16 @@ static db_status_t create_function(db_stmt_t *s)
                        db_is_function(*found) ? "function already exists" :
                        db_is_trigger(*found) ? "trigger already exists" :
                        db_is_schema(*found) ? "schema already exists" :
+                       db_is_module(*found) ? "module already exists" :
                        db_is_domain(*found) ? "domain already exists" :
                        db_is_assertion(*found) ? "assertion already exists" :
                        s->or_replace ? "not a function; cannot replace it" : "table already exists");
+    if (found && db_is_function(*found)) {
+        /* A module's routine changes with its module. */
+        char module[64];
+        if (db_routine_module(*found, module) && (!db->defining_module || strcmp(module, db->defining_module)))
+            return db_fail(db, DB_CONSTRAINT, 0, "a module's routine is replaced or dropped with its module");
+    }
     if (!strncmp(s->view_text, "TRIGGER ", 8)) {
         /* A trigger's table is a base table, or a view for INSTEAD OF; its
          * statements must compile. */
@@ -3684,7 +3839,7 @@ static db_status_t create_function(db_stmt_t *s)
         t = (db_table_t **)ds_rh_map_get(&db->catalog, &subject);
         if (!t) return db_fail(db, DB_NOT_FOUND, 0, "unknown table");
         if ((*t)->sequence || db_is_function(*t) || db_is_trigger(*t) || db_is_domain(*t) || db_is_assertion(*t) ||
-            db_is_schema(*t))
+            db_is_schema(*t) || db_is_module(*t))
             return db_fail(db, DB_TYPE, 0, "a trigger's table must be a base table");
         if ((*t)->temporary)
             return db_fail(db, DB_TYPE, 0, "a view, trigger or assertion cannot read a temporary table");
@@ -3726,6 +3881,13 @@ static db_status_t create_function(db_stmt_t *s)
         db->defining = 0;
     } else if (db_is_schema(record->table)) {
         if (s->schema_element_count) status = db_create_schema_elements(s);
+    } else if (db_is_module(record->table)) {
+        /* Its routines, in its schema, each marked as the module's. */
+        const char *saved;
+        saved = db->defining_module;
+        db->defining_module = record->table->name;
+        status = db_create_schema_elements(s);
+        db->defining_module = saved;
     } else if (domain) {
         /* Columns of the domain take its new default; stored values must
          * satisfy constraints it gains. */
@@ -3769,7 +3931,7 @@ static char *schema_object_drop(db_t *db, const db_table_t *t)
     const char *verb;
     char *sql;
     verb = db_is_trigger(t) ? "DROP TRIGGER " : db_is_assertion(t) ? "DROP ASSERTION " :
-           db_is_procedure(t) ? "DROP PROCEDURE " :
+           db_is_module(t) ? "DROP MODULE " : db_is_procedure(t) ? "DROP PROCEDURE " :
            db_is_function(t) ? "DROP FUNCTION " : db_is_domain(t) ? "DROP DOMAIN " :
            t->sequence ? "DROP SEQUENCE " : t->view_text ? "DROP VIEW " : "DROP TABLE ";
     sql = (char *)db_alloc(db, strlen(verb) + 2 * strlen(t->name) + 16);
@@ -3865,6 +4027,68 @@ db_status_t db_drop_schema(db_stmt_t *stmt)
     }
     if (status == DB_OK) {
         db_clear_error(db);
+        memset(&entry, 0, sizeof(entry));
+        entry.kind = ST_DROP;
+        if (ds_vec_push(&db->journal, &entry) != DS_OK) status = db_alloc_error(db);
+        else {
+            record = (db_change_t *)ds_vec_back(&db->journal);
+            status = db_edit_schema(db, record, stmt->table_name, NULL, NULL);
+            if (status != DB_OK) ds_vec_pop(&db->journal, NULL);
+        }
+    }
+    for (i = 0; i < count; i++) db_free(db, names[i]);
+    db_free(db, names);
+    if (implicit) return end_implicit(db, implicit, mark, status);
+    if (status != DB_OK) db_undo_to(db, mark);
+    return status;
+}
+
+/* DROP MODULE (SQL/PSM P001): its routines, RESTRICT refusing when
+ * something still uses one, then the module, all or nothing. */
+db_status_t db_drop_module(db_stmt_t *stmt)
+{
+    db_t *db;
+    db_table_t **found, *t;
+    db_change_t entry, *record;
+    const void *key;
+    void *value;
+    char **names, *sql, module[64];
+    const char *saved;
+    size_t cursor, count, i, mark;
+    int implicit;
+    db_status_t status;
+    db = stmt->db;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &stmt->table_name);
+    if (!found) return stmt->if_exists ? DB_OK : db_fail(db, DB_NOT_FOUND, 0, "unknown module");
+    if (!db_is_module(*found)) return db_fail(db, DB_CONSTRAINT, 0, "not a module");
+    count = 0;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        t = *(db_table_t **)value;
+        if (db_routine_module(t, module) && !strcmp(module, stmt->table_name)) count++;
+    }
+    names = count ? (char **)db_calloc(db, count, sizeof(char *)) : NULL;
+    if (count && !names) return db_alloc_error(db);
+    status = DB_OK;
+    i = 0;
+    cursor = 0;
+    while (status == DB_OK && i < count && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        t = *(db_table_t **)value;
+        if (!db_routine_module(t, module) || strcmp(module, stmt->table_name)) continue;
+        sql = (char *)db_alloc(db, 2 * strlen(t->name) + 40);
+        if (!sql) { status = db_alloc_error(db); break; }
+        strcpy(sql, db_is_procedure(t) ? "DROP PROCEDURE " : "DROP FUNCTION ");
+        quoted(sql + strlen(sql), t->name);
+        if (stmt->drop_behavior == DROP_RESTRICT) strcat(sql, " RESTRICT");
+        names[i++] = sql;
+    }
+    mark = ds_vec_size(&db->journal);
+    implicit = status == DB_OK ? begin_implicit(db) : 0;
+    saved = db->dropping_module;
+    db->dropping_module = stmt->table_name;
+    for (i = 0; status == DB_OK && i < count; i++) status = run_sql(db, names[i]);
+    db->dropping_module = saved;
+    if (status == DB_OK) {
         memset(&entry, 0, sizeof(entry));
         entry.kind = ST_DROP;
         if (ds_vec_push(&db->journal, &entry) != DS_OK) status = db_alloc_error(db);
@@ -4531,6 +4755,7 @@ static db_status_t write_changes(db_stmt_t *stmt)
     if (stmt->kind == ST_DROP && stmt->if_exists &&
         !ds_rh_map_contains(&db->catalog, &stmt->table_name)) return DB_OK;
     if (stmt->drop_schema) return db_drop_schema(stmt);
+    if (stmt->drop_module) return db_drop_module(stmt);
     if (stmt->if_column && ds_rh_map_contains(&db->catalog, &stmt->table_name) &&
         has_column(db, stmt->table_name, stmt->kind == ST_ADD_COLUMN ?
                    ((db_column_t *)ds_vec_at(&stmt->columns, 0))->name : stmt->old_column) ==
@@ -4584,7 +4809,8 @@ static db_status_t write_changes(db_stmt_t *stmt)
         problem = NULL;
         function = assertion = NULL;
         if (found && (stmt->kind == ST_DROP || stmt->kind == ST_RENAME_TABLE) && !db_is_assertion(*found) &&
-            !db_is_trigger(*found) && !db_is_function(*found) && !db_is_domain(*found) && !db_is_schema(*found)) {
+            !db_is_trigger(*found) && !db_is_function(*found) && !db_is_domain(*found) && !db_is_schema(*found) &&
+            !db_is_module(*found)) {
             /* Assertions name the tables and views they read. */
             status = db_assertion_user(db, (*found)->name, &assertion);
             if (status != DB_OK) {
@@ -4601,6 +4827,13 @@ static db_status_t write_changes(db_stmt_t *stmt)
         }
         if (found && db_is_schema(*found))
             problem = stmt->kind == ST_DROP ? "a schema; use DROP SCHEMA" : "a schema is not a table";
+        else if (found && db_is_module(*found))
+            problem = stmt->kind == ST_DROP ? "a module; use DROP MODULE" : "a module is not a table";
+        else if (found && stmt->kind == ST_DROP && db_is_function(*found) && !db->dropping_module) {
+            char module[64];
+            if (db_routine_module(*found, module)) problem = "a module's routine is replaced or dropped with its module";
+        }
+        if (problem) {}
         else if (found && stmt->kind == ST_DROP && stmt->drop_trigger != db_is_trigger(*found))
             problem = stmt->drop_trigger ? "not a trigger" : "a trigger; use DROP TRIGGER";
         else if (found && db_is_trigger(*found) && stmt->kind != ST_DROP)
@@ -4881,7 +5114,7 @@ static int dependent(db_t *db, db_table_t *t, size_t mark, const char **dropped)
     db_status_t status;
     *dropped = NULL;
     if (!t->view_text || db_is_function(t) || db_is_domain(t) || db_is_assertion(t) || db_is_schema(t) ||
-        t->sequence) return 0;
+        db_is_module(t) || t->sequence) return 0;
     status = db_statement_new(db, &s);
     if (status != DB_OK) return -1;
     mentioned = 0;
@@ -5324,6 +5557,85 @@ static db_status_t batch_create(db_stmt_t *stmt)
             if (vector->integers == NULL) return db_alloc_error(stmt->db);
         }
     }
+    return DB_OK;
+}
+
+/* A dynamic result set's rows, a batch at a time, from the rows the
+ * procedure left: they stay the statement's until it resets. */
+static db_status_t result_batch(db_stmt_t *stmt, const db_batch_t **out)
+{
+    const db_result_set_t *rs;
+    db_vector_t *vector;
+    size_t i, j, n, capacity;
+    rs = current_result(stmt);
+    capacity = stmt->db->config.batch_rows ? stmt->db->config.batch_rows : 1;
+    if (stmt->vectors && (stmt->vector_count != rs->width || stmt->vector_capacity != capacity))
+        release_vectors(stmt);
+    if (!stmt->vectors && rs->width) {
+        stmt->vectors = (db_vector_t *)db_calloc(stmt->db, rs->width, sizeof(*stmt->vectors));
+        if (!stmt->vectors) return db_alloc_error(stmt->db);
+        stmt->vector_count = rs->width;
+        stmt->vector_capacity = capacity;
+    }
+    for (i = 0; i < rs->width; i++) {
+        vector = &stmt->vectors[i];
+        if (vector->type != rs->types[i]) {
+            db_free(stmt->db, (void *)vector->integers);
+            db_free(stmt->db, (void *)vector->texts);
+            vector->integers = NULL;
+            vector->texts = NULL;
+        }
+        vector->type = rs->types[i];
+        if (!vector->valid) vector->valid = (unsigned char *)db_calloc(stmt->db, capacity, 1);
+        if (!vector->valid) return db_alloc_error(stmt->db);
+        if (db_is_wide(vector->type) || db_is_temporal(vector->type) || vector->type == DB_DOUBLE ||
+            db_is_interval(vector->type)) {
+            if (!vector->texts) {
+                db_text_t *texts;
+                char *bytes;
+                texts = (db_text_t *)db_calloc(stmt->db, capacity, sizeof(*texts) + DB_NUMBER_BUFFER);
+                if (!texts) return db_alloc_error(stmt->db);
+                bytes = (char *)(texts + capacity);
+                for (j = 0; j < capacity; j++) texts[j].data = bytes + j * DB_NUMBER_BUFFER;
+                vector->texts = texts;
+            }
+        } else if (db_is_string(vector->type)) {
+            if (!vector->texts) vector->texts = (db_text_t *)db_calloc(stmt->db, capacity, sizeof(db_text_t));
+            if (!vector->texts) return db_alloc_error(stmt->db);
+        } else if (vector->type != DB_NULL) {
+            if (!vector->integers) vector->integers = (long *)db_calloc(stmt->db, capacity, sizeof(long));
+            if (!vector->integers) return db_alloc_error(stmt->db);
+        }
+    }
+    for (n = 0; n < capacity && stmt->result_row < rs->count; n++, stmt->result_row++)
+        for (j = 0; j < rs->width; j++) db_store_vector_value(&stmt->vectors[j], n, &rs->rows[stmt->result_row][j]);
+    stmt->batch.columns = stmt->vectors;
+    stmt->batch.column_count = rs->width;
+    stmt->batch.row_count = n;
+    if (!n) {
+        stmt->state = ST_DONE;
+        return DB_DONE;
+    }
+    *out = &stmt->batch;
+    return DB_ROW;
+}
+
+db_status_t db_next_result(db_stmt_t *stmt)
+{
+    if (stmt == NULL) return DB_ERROR;
+    db_clear_error(stmt->db);
+    if (stmt->kind != ST_CALL || (stmt->state != ST_RUNNING && stmt->state != ST_DONE) ||
+        stmt->result_index >= stmt->result_count) {
+        if (stmt->kind == ST_CALL && stmt->state == ST_RUNNING) {
+            release_guard(stmt);
+            stmt->state = ST_DONE;
+        }
+        return DB_DONE;
+    }
+    if (!stmt->result_index) release_guard(stmt);
+    stmt->result_index++;
+    stmt->result_row = 0;
+    stmt->state = ST_RUNNING;
     return DB_OK;
 }
 
@@ -6267,6 +6579,12 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
             stmt->state = ST_RUNNING;
             return DB_OK;
         }
+        if (status == DB_OK && stmt->result_count) {
+            /* No OUT parameters: the first result set is read first. */
+            stmt->result_index = 1;
+            stmt->state = ST_RUNNING;
+            return DB_OK;
+        }
     } else if (stmt->kind >= ST_BEGIN) status = db_control(stmt);
     else if (stmt->kind != ST_SELECT && !temporary_only(stmt) &&
              (stmt->db->read_only || (!stmt->db->transaction &&
@@ -6591,6 +6909,7 @@ static db_status_t fetch_batch(db_stmt_t *stmt, const db_batch_t **out)
     if (stmt->cancelled) {
         status = db_fail(stmt->db, DB_CANCELLED, 0, "query cancelled"); goto failed;
     }
+    if (stmt->result_index) return result_batch(stmt, out);
     if (!stmt->grouped && !stmt->distinct && !ds_vec_size(&stmt->order) &&
         !ds_vec_size(&stmt->joins) && !stmt->windowed) clear_text_chunks(stmt);
     stmt->batch.row_count = 0;

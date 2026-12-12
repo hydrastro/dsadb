@@ -12,7 +12,7 @@ make -C "$dsa_source" -j"${JOBS:-2}" BUILD_DIR=build/asan \
 make -j"${JOBS:-2}" BUILD_DIR=build/asan DSA_DIR="$dsa_source" \
     DSA_LIBS="$dsa_source/build/asan/libdsa.a -lm" \
     CFLAGS="$sanitizer_flags" LDFLAGS='-fsanitize=address,undefined' \
-    all check-headers build/asan/test-sort-io build/asan/test-db build/asan/test-snapshot-io build/asan/test-live-io build/asan/test-wal-crash build/asan/embedded
+    all check-headers build/asan/test-sort-io build/asan/test-db build/asan/test-snapshot-io build/asan/test-live-io build/asan/test-wal-crash build/asan/embedded build/asan/test-sqlcli
 export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=1:halt_on_error=1}
 export UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
 ./build/asan/test-db
@@ -20,6 +20,7 @@ export UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
 ./build/asan/test-snapshot-io
 ./build/asan/test-live-io
 ./build/asan/test-wal-crash
+./build/asan/test-sqlcli
 ./build/asan/dsadb < examples/demo.sql
 ./build/asan/embedded
 "${PYTHON:-python3}" tests/cli.py "$project/build/asan/dsadb"

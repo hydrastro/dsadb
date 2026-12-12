@@ -115,6 +115,21 @@ quarter of the limit and before any allocation would fail. Sorting uses
 radix passes for INTEGER keys and otherwise a stable merge sort of
 pointers, then permutes the records in place.
 
+## SQL/CLI
+
+src/sqlcli.c is a client of db.h only, in its own library: Part 3's
+routine names would otherwise meet an ODBC driver manager's. A statement
+handle holds one prepared statement, its parameter and column bindings
+(arrays grown on demand), the current batch from db_next and a row
+within it, and SQLGetData's column and offset. Parameters are bound to
+the engine at SQLExecute, after checking that every one is bound (07002),
+by the C type and the declared SQL type. Without autocommit the CLI runs
+START TRANSACTION before a statement that does not control transactions
+itself, so the engine's own transaction state is the CLI's. Catalog
+functions run information_schema queries assembled from pieces (C89
+limits a string literal to 509 characters). Diagnostics are per handle,
+cleared by each call.
+
 ## Collections
 
 An array or multiset value is one byte string, its elements encoded one
@@ -145,7 +160,11 @@ conditions of IF, CASE and loops are one compiled CASE expression each,
 so their evaluation, laziness and three-valued logic are the engine's.
 Queries a loop or cursor reads are materialized when opened, which gives
 the insensitive cursor semantics without keeping readers open across the
-statements the loop runs.
+statements the loop runs. The same materialized rows make the procedure's
+result sets: a WITH RETURN cursor still open at its block's end moves, with
+its columns' names and types, to the CALL statement, which then serves
+them as batches like any query's; nothing reads the tables after the
+procedure has returned.
 
 ## Roles and privileges
 
@@ -300,6 +319,9 @@ subquery node in the enclosing statement, which evaluates them with the row
 it is processing. The subquery re-executes when those values change. An
 equality between its first table and an outer value is answered from a
 transient sorted index that lives until the enclosing statement finishes.
+A set operation's inputs correlate the same way: each input's outer names
+are bound in the compound's statement, which computes their values before
+the input runs.
 
 ## SQL-invoked functions
 
@@ -315,6 +337,12 @@ calling statement finishes. Because definitions are compiled into the
 statements that use them, a statement records the views and functions it
 compiled, and replacing or dropping one detaches the old entry, which the
 statement notices before it runs again.
+
+A table function's body is a query compiled the same way into a derived
+table of the calling statement, its columns those of RETURNS TABLE. Its
+arguments are a one-row query of their own whose outer names become the
+FROM item's lateral references; when they change, the arguments are
+evaluated, assigned to the parameters, and the body materializes again.
 
 ## Domains
 

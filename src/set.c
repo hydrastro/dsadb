@@ -63,7 +63,8 @@ static db_status_t input_next(db_stmt_t *s, db_set_t *node)
         if (remaining < node->input->batch_capacity) node->input->batch_capacity = remaining;
     }
     if (!node->opened) {
-        status = db_execute_at(node->input, &s->clock_value);
+        status = db_correlate_arm(s, node->input);
+        if (status == DB_OK) status = db_execute_at(node->input, &s->clock_value);
         if (status != DB_OK) return status;
         node->opened = 1;
     }

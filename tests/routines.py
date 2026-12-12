@@ -857,9 +857,12 @@ def rules(folder):
     fails("CREATE PROCEDURE e5() BEGIN SELECT 1; END", "42601")
     fails("CREATE PROCEDURE e6() BEGIN DECLARE x INTEGER; DECLARE x INTEGER; END", "42710")
     fails("CREATE PROCEDURE e7() BEGIN COMMIT; END", "42601")
-    fails("CREATE PROCEDURE e8() BEGIN CREATE TABLE z (a INTEGER); END", "42601")
+    fails("CREATE FUNCTION e8() RETURNS INTEGER BEGIN CREATE TABLE z (a INTEGER); RETURN 1; END", "42601")
     fails("CREATE PROCEDURE e9() BEGIN INSERT INTO nowhere VALUES (1); END", "42P01")
-    fails("CREATE PROCEDURE e10(OUT r INTEGER) BEGIN CALL inc2(1, 2); END", "42704")
+    # A routine called that does not exist yet resolves when the call runs (T655).
+    ok("CREATE PROCEDURE e10(OUT r INTEGER) BEGIN CALL inc2(1, 2); END")
+    fails("CALL e10(NULL)", "42704")
+    ok("DROP PROCEDURE e10")
     fails("CREATE PROCEDURE e11() BEGIN SIGNAL SQLSTATE '00000'; END", "42601")
     fails("CREATE PROCEDURE e12() BEGIN SELECT 1, 2 INTO x FROM acct; END", "42704")
     fails("CREATE PROCEDURE transfer() BEGIN END", "42710")
@@ -1048,6 +1051,224 @@ def rules(folder):
     out = subprocess.run([CLI], input=script, capture_output=True, text=True, timeout=60)
     assert out.returncode == 0 and out.stdout.strip().endswith("12"), (out.stdout, out.stderr)
     checks[0] += 1
+    # Named arguments (T521): after the positional ones, in any order.
+    ok("CREATE PROCEDURE label(IN a INTEGER, IN b VARCHAR(10), OUT c VARCHAR(30)) "
+       "BEGIN SET c = CAST(a AS VARCHAR(10)) || '-' || b; END")
+    ok("CALL label(1, 'x', NULL)", [("1-x",)])
+    ok("CALL label(b => 'y', a => 2, c => NULL)", [("2-y",)])
+    ok("CALL label(3, c => NULL, b => 'z')", [("3-z",)])
+    ok("CALL label(?, c => NULL, b => ?)", [("4-w",)], (4, "w"))
+    ok("CALL label(\"B\" => 'q', a => 5, c => NULL)".replace('\"B\"', "b"), [("5-q",)])
+    fails("CALL label(a => 1, 'x', NULL)", "42601")
+    fails("CALL label(a => 1, a => 2, c => NULL)", "42601")
+    fails("CALL label(1, a => 2, c => NULL)", "42601")
+    fails("CALL label(z => 1, b => 'x', c => NULL)", "42704")
+    fails("CALL label(\"A\" => 1, b => 'x', c => NULL)", "42704")
+    fails("CALL label(a => 1, c => NULL)", "42804")
+    # SQL-schema statements in procedures (T651): the body's statements
+    # compile when they run, so they may name what it creates.
+    ok("""CREATE PROCEDURE build(IN n INTEGER) BEGIN
+            DECLARE i INTEGER DEFAULT 0;
+            CREATE TABLE built (x INTEGER PRIMARY KEY, y INTEGER);
+            WHILE i < n DO
+              SET i = i + 1;
+              EXECUTE IMMEDIATE 'INSERT INTO built (x) VALUES (' || CAST(i AS VARCHAR(5)) || ')';
+            END WHILE;
+            UPDATE built SET y = x * 10;
+            CREATE VIEW built_sum AS SELECT SUM(y) AS s FROM built;
+          END""")
+    ok("CALL build(4)")
+    ok("SELECT s FROM built_sum", [(100,)])
+    fails("CALL build(2)", "42P07")
+    ok("SELECT COUNT(*) FROM built", [(4,)])
+    # The failed CALL left nothing behind: it is atomic.
+    ok("""CREATE PROCEDURE rebuild() BEGIN
+            DROP VIEW built_sum; DROP TABLE built;
+            CREATE TABLE built (z VARCHAR(5)); INSERT INTO built VALUES ('new');
+          END""")
+    ok("CALL rebuild()")
+    ok("SELECT z FROM built", [("new",)])
+    ok("START TRANSACTION")
+    ok("INSERT INTO built VALUES ('kept')")
+    fails("CALL build(1)", "42P07")
+    ok("SELECT COUNT(*) FROM built", [(2,)])
+    ok("ROLLBACK")
+    fails("CREATE FUNCTION mkf() RETURNS INTEGER BEGIN CREATE TABLE q (x INTEGER); RETURN 1; END", "42601")
+    ok("CREATE PROCEDURE ro() READS SQL DATA BEGIN CREATE TABLE q (x INTEGER); END")
+    fails("CALL ro()", "2F002")
+    # Dynamic statements (T652).
+    ok("CREATE PROCEDURE dyn(IN q VARCHAR(100)) BEGIN EXECUTE IMMEDIATE q; END")
+    ok("CALL dyn('INSERT INTO built VALUES (''dyn'')')")
+    ok("CALL dyn(?)", None, ("UPDATE built SET z = UPPER(z)",))
+    ok("SELECT z FROM built ORDER BY z", [("DYN",), ("NEW",)])
+    ok("CALL dyn('CREATE TABLE made (k INTEGER)')")
+    ok("SELECT COUNT(*) FROM made", [(0,)])
+    fails("CALL dyn('COMMIT')", "2D000")
+    fails("CALL dyn('SELECT 1')", "42601")
+    fails("CALL dyn(NULL)", "22004")
+    fails("CALL dyn('SELEKT 1')", "42601")
+    ok("CREATE PROCEDURE dyn_ro(IN q VARCHAR(100)) READS SQL DATA BEGIN EXECUTE IMMEDIATE q; END")
+    fails("CALL dyn_ro('DELETE FROM built')", "2F002")
+    ok("SELECT COUNT(*) FROM built", [(2,)])
+    # Cyclically dependent routines (T655): either may come first.
+    ok("""CREATE FUNCTION is_even(n INTEGER) RETURNS BOOLEAN BEGIN
+            IF n = 0 THEN RETURN TRUE; END IF; RETURN is_odd(n - 1); END""")
+    fails("SELECT is_even(2)", "42883")
+    ok("""CREATE FUNCTION is_odd(n INTEGER) RETURNS BOOLEAN BEGIN
+            IF n = 0 THEN RETURN FALSE; END IF; RETURN is_even(n - 1); END""")
+    ok("SELECT is_even(10), is_odd(7), is_even(3), is_odd(0)", [(True, True, False, False)])
+    ok("CREATE TABLE trail (v INTEGER)")
+    ok("""CREATE PROCEDURE ping(IN n INTEGER) BEGIN
+            INSERT INTO trail VALUES (n); IF n > 0 THEN CALL pong(n - 1); END IF; END""")
+    ok("""CREATE PROCEDURE pong(IN n INTEGER) BEGIN
+            INSERT INTO trail VALUES (-n); IF n > 0 THEN CALL ping(n - 1); END IF; END""")
+    ok("CALL ping(5)")
+    ok("SELECT v FROM trail ORDER BY ABS(v) DESC", [(5,), (-4,), (3,), (-2,), (1,), (0,)])
+    # Unbounded mutual recursion meets the nesting limit.
+    fails("CALL ping(100)", "54001")
+    ok("SELECT COUNT(*) FROM trail", [(6,)])
+    fails("CREATE FUNCTION inline_later(n INTEGER) RETURNS INTEGER RETURN not_yet(n)", "42883")
+    # Table functions (T326): RETURNS TABLE, read in FROM.
+    ok("CREATE TABLE emp (id INTEGER PRIMARY KEY, name VARCHAR(20), dept INTEGER, pay DECIMAL(10,2))")
+    ok("INSERT INTO emp VALUES (1, 'ada', 10, 100.50), (2, 'bob', 10, 200), (3, 'cy', 20, 300), (4, 'di', 30, 50)")
+    ok("CREATE TABLE dept (id INTEGER, title VARCHAR(10))")
+    ok("INSERT INTO dept VALUES (10, 'eng'), (20, 'ops'), (30, 'art'), (40, 'law')")
+    ok("""CREATE FUNCTION staff(d INTEGER) RETURNS TABLE (who VARCHAR(20), wage DECIMAL(10,2))
+          READS SQL DATA RETURN TABLE (SELECT name, pay FROM emp WHERE dept = d)""")
+    ok("SELECT * FROM TABLE (staff(10)) AS s ORDER BY who", [("ada", D("100.50")), ("bob", D("200.00"))])
+    ok("SELECT who FROM staff(20)", [("cy",)])
+    ok("SELECT staff.wage FROM staff(30)", [(D("50.00"),)])
+    ok("SELECT x.a FROM staff(?) AS x (a, b) ORDER BY 1", [("ada",), ("bob",)], (10,))
+    # The arguments read the FROM items before the call, as LATERAL does.
+    ok("SELECT d.title, s.who FROM dept AS d, staff(d.id) AS s ORDER BY 1, 2",
+       [("art", "di"), ("eng", "ada"), ("eng", "bob"), ("ops", "cy")])
+    ok("SELECT d.title, s.who FROM dept AS d LEFT JOIN staff(d.id) AS s ON TRUE ORDER BY 1, 2",
+       [("art", "di"), ("eng", "ada"), ("eng", "bob"), ("law", None), ("ops", "cy")])
+    ok("SELECT d.title, (SELECT COUNT(*) FROM staff(d.id)) FROM dept AS d ORDER BY 1",
+       [("art", 1), ("eng", 2), ("law", 0), ("ops", 1)])
+    ok("SELECT COUNT(*) FROM staff((SELECT MIN(dept) FROM emp))", [(2,)])
+    fails("SELECT * FROM dept AS d FULL JOIN staff(d.id) AS s ON TRUE", "42703")
+    fails("SELECT staff(10)", "42804")
+    fails("SELECT * FROM staff(1, 2)", "42601")
+    fails("SELECT * FROM staff('x')", "42804")
+    ok("SELECT data_type FROM information_schema.routines WHERE routine_name = 'staff'", [("TABLE",)])
+    ok("SELECT parameter_mode, parameter_name FROM information_schema.parameters "
+       "WHERE specific_name = 'staff' ORDER BY ordinal_position", [("IN", "d"), ("OUT", "who"), ("OUT", "wage")])
+    # The rows are assigned to RETURNS TABLE: types convert, lengths are checked.
+    ok("CREATE FUNCTION short_names(d INTEGER) RETURNS TABLE (n VARCHAR(2)) RETURN SELECT name FROM emp WHERE dept = d")
+    ok("SELECT * FROM short_names(20)", [("cy",)])
+    fails("SELECT * FROM short_names(10)", "22001")
+    fails("CREATE FUNCTION wrong_type(d INTEGER) RETURNS TABLE (n INTEGER) RETURN SELECT name FROM emp", "42804")
+    fails("CREATE FUNCTION wrong_width(d INTEGER) RETURNS TABLE (n INTEGER, m INTEGER) RETURN SELECT id FROM emp",
+          "42804")
+    fails("CREATE FUNCTION psm_table(d INTEGER) RETURNS TABLE (n INTEGER) BEGIN RETURN 1; END", "42601")
+    fails("CREATE FUNCTION twice(d INTEGER) RETURNS TABLE (n INTEGER, n INTEGER) RETURN SELECT 1, 2", "42710")
+    # Set operation inputs, derived tables and other table functions read
+    # the parameters.
+    ok("""CREATE FUNCTION two(a INTEGER, b INTEGER) RETURNS TABLE (n VARCHAR(20))
+          RETURN SELECT name FROM emp WHERE dept = a UNION SELECT x.name FROM (SELECT name FROM emp WHERE dept = b) AS x""")
+    ok("SELECT * FROM two(10, 30) ORDER BY 1", [("ada",), ("bob",), ("di",)])
+    ok("CREATE FUNCTION via(d INTEGER) RETURNS TABLE (w VARCHAR(20)) RETURN SELECT who FROM staff(d)")
+    ok("SELECT d.title, v.w FROM dept AS d, via(d.id) AS v WHERE d.id > 10 ORDER BY 1",
+       [("art", "di"), ("ops", "cy")])
+    ok("""CREATE FUNCTION squares(n INTEGER) RETURNS TABLE (i INTEGER, sq BIGINT)
+          RETURN SELECT x, x * x FROM generate_series(1, n) AS g(x)""")
+    ok("SELECT SUM(sq) FROM squares(10)", [(385,)])
+    ok("""CREATE FUNCTION strict_rows(n INTEGER) RETURNS TABLE (i INTEGER) RETURNS NULL ON NULL INPUT
+          RETURN SELECT i FROM squares(n)""")
+    ok("SELECT COUNT(*) FROM strict_rows(NULL)", [(0,)])
+    ok("SELECT COUNT(*) FROM strict_rows(4)", [(4,)])
+    ok("CREATE FUNCTION pairs() RETURNS TABLE (a INTEGER, b VARCHAR(5)) RETURN TABLE (VALUES (1, 'one'), (2, 'two'))")
+    ok("SELECT b FROM pairs() ORDER BY a DESC", [("two",), ("one",)])
+    fails("CREATE OR REPLACE FUNCTION pairs() RETURNS TABLE (a INTEGER, b VARCHAR(5)) RETURN SELECT * FROM pairs()",
+          "42000")
+    # In routines, with the routine's variables as arguments.
+    ok("CREATE TABLE heads (d INTEGER, n INTEGER)")
+    ok("""CREATE PROCEDURE head_count(IN d INTEGER) BEGIN
+            DECLARE n INTEGER DEFAULT 0;
+            FOR r AS SELECT who FROM staff(d) DO SET n = n + 1; END FOR;
+            INSERT INTO heads VALUES (d, n);
+          END""")
+    ok("CALL head_count(10)")
+    ok("CALL head_count(40)")
+    ok("SELECT * FROM heads ORDER BY d", [(10, 2), (40, 0)])
+    ok("CREATE VIEW crew AS SELECT d.title, s.who FROM dept AS d, staff(d.id) AS s")
+    ok("SELECT COUNT(*) FROM crew", [(4,)])
+    fails("DROP FUNCTION staff RESTRICT", "42000")
+    # Result sets (T471): WITH RETURN cursors still open as the procedure
+    # ends, in the order they opened, as many as DYNAMIC RESULT SETS.
+    def results(sql, want, args=()):
+        got = db.results(sql, args) if args else db.results(sql)
+        assert got == want, (sql, got, want)
+        checks[0] += 1
+    ok("""CREATE PROCEDURE report(IN d INTEGER) READS SQL DATA DYNAMIC RESULT SETS 2 BEGIN
+            DECLARE people CURSOR WITH RETURN FOR SELECT name FROM emp WHERE dept = d ORDER BY name;
+            DECLARE totals CURSOR WITH RETURN TO CALLER FOR
+              SELECT dept, COUNT(*) AS n FROM emp GROUP BY dept ORDER BY dept;
+            DECLARE kept CURSOR FOR SELECT 1;
+            OPEN totals; OPEN kept; OPEN people;
+          END""")
+    results("CALL report(10)", [[(10, 2), (20, 1), (30, 1)], [("ada",), ("bob",)]])
+    results("CALL report(?)", [[(10, 2), (20, 1), (30, 1)], [("di",)]], (30,))
+    ok("CALL report(20)", [(10, 2), (20, 1), (30, 1)])
+    ok("""CREATE PROCEDURE rest(OUT first_name VARCHAR(20)) DYNAMIC RESULT SETS 1 BEGIN
+            DECLARE c CURSOR WITH RETURN FOR SELECT name FROM emp ORDER BY id;
+            OPEN c; FETCH c INTO first_name;
+          END""")
+    results("CALL rest(NULL)", [[("ada",)], [("bob",), ("cy",), ("di",)]])
+    ok("""CREATE PROCEDURE closed() DYNAMIC RESULT SETS 1 BEGIN
+            DECLARE c CURSOR WITH RETURN FOR SELECT name FROM emp; OPEN c; CLOSE c; END""")
+    results("CALL closed()", [])
+    ok("""CREATE PROCEDURE one_of_two() DYNAMIC RESULT SETS 1 BEGIN
+            DECLARE a CURSOR WITH RETURN FOR SELECT 'a'; DECLARE b CURSOR WITH RETURN FOR SELECT 'b';
+            OPEN b; OPEN a; END""")
+    results("CALL one_of_two()", [[("b",)]])
+    ok("""CREATE PROCEDURE no_sets() BEGIN
+            DECLARE a CURSOR WITH RETURN FOR SELECT 'a'; OPEN a; END""")
+    results("CALL no_sets()", [])
+    ok("""CREATE PROCEDURE nested(OUT n VARCHAR(20)) DYNAMIC RESULT SETS 1 BEGIN
+            CALL report(10); CALL rest(n);
+            BEGIN DECLARE c CURSOR WITH RETURN FOR SELECT n || '!' AS shout; OPEN c; END;
+          END""")
+    results("CALL nested(NULL)", [[("ada",)], [("ada!",)]])
+    ok("""CREATE PROCEDURE failing() DYNAMIC RESULT SETS 1 BEGIN
+            DECLARE a CURSOR WITH RETURN FOR SELECT 'a'; OPEN a; SIGNAL SQLSTATE '45000'; END""")
+    fails("CALL failing()", "45000")
+    fails("CREATE PROCEDURE too_many() DYNAMIC RESULT SETS 65 BEGIN END", "42601")
+    ok("SELECT max_dynamic_result_sets FROM information_schema.routines WHERE routine_name = 'report'", [(2,)])
+    # SQL-server modules (P001): routines created and dropped together.
+    ok("""CREATE MODULE payroll NAMES ARE UTF8
+            PROCEDURE raise_pay(IN d INTEGER, IN pct INTEGER) MODIFIES SQL DATA BEGIN
+              IF pct <= 0 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'a raise is positive'; END IF;
+              UPDATE emp SET pay = pay * (100 + pct) / 100 WHERE dept = d;
+            END;
+            DECLARE FUNCTION payroll_total(d INTEGER) RETURNS DECIMAL(10,2) READS SQL DATA
+              RETURN (SELECT SUM(pay) FROM emp WHERE dept = d);
+            FUNCTION grade(p DECIMAL(10,2)) RETURNS VARCHAR(4) BEGIN
+              CASE WHEN p >= 200 THEN RETURN 'high'; ELSE RETURN 'low'; END CASE;
+            END;
+          END MODULE""")
+    ok("CALL raise_pay(10, 10)")
+    ok("SELECT payroll_total(10), grade(payroll_total(10)), grade(1)", [(D("330.55"), "high", "low")])
+    fails("CALL raise_pay(10, 0)", "45000")
+    ok("SELECT module_name FROM information_schema.modules", [("payroll",)])
+    ok("SELECT routine_name FROM information_schema.routines WHERE module_name = 'payroll' ORDER BY 1",
+       [("grade",), ("payroll_total",), ("raise_pay",)])
+    fails("DROP FUNCTION grade", "42000")
+    fails("CREATE OR REPLACE FUNCTION grade(p DECIMAL(10,2)) RETURNS VARCHAR(4) RETURN 'x'", "42000")
+    fails("SELECT * FROM payroll", "42804")
+    ok("CREATE VIEW totals AS SELECT payroll_total(10) AS t")
+    fails("DROP MODULE payroll RESTRICT", "42000")
+    ok("DROP VIEW totals")
+    ok("DROP MODULE payroll RESTRICT")
+    fails("SELECT grade(1)", "42883")
+    ok("SELECT COUNT(*) FROM information_schema.modules", [(0,)])
+    # A module whose routine does not compile leaves nothing behind.
+    fails("CREATE MODULE broken FUNCTION ok_one() RETURNS INTEGER RETURN 1; "
+          "FUNCTION bad_one() RETURNS INTEGER RETURN no_such(); END MODULE", "42883")
+    fails("SELECT ok_one()", "42883")
+    fails("CREATE MODULE empty END MODULE", "42601")
+    ok("DROP MODULE IF EXISTS empty")
     return checks[0]
 
 

@@ -245,7 +245,16 @@ def scalars(dsadb):
     assert db.execute("SELECT at FROM stamped") == [("2024-03-01 00:00:00",)]
     raises(dsadb, db, "SELECT CURRENT_TIMESTAMP(7)", code=-4)
     raises(dsadb, db, "SELECT CURRENT_DATE(1)", code=-4)
-    return checks + 13
+    # Literal fractions past microseconds round (F555), carrying into the
+    # seconds, the day, and around midnight for TIME.
+    got = db.execute("SELECT TIMESTAMP '2020-01-01 00:00:00.1234567', TIMESTAMP '2020-01-01 00:00:00.1234564', "
+                     "TIMESTAMP '2020-12-31 23:59:59.99999950', TIME '01:02:03.123456789', "
+                     "TIME '23:59:59.9999996', CAST(TIME '01:02:03.5' AS TIME(0))")
+    assert got == [("2020-01-01 00:00:00.123457", "2020-01-01 00:00:00.123456", "2021-01-01 00:00:00",
+                    "01:02:03.123457", "00:00:00", "01:02:04")], got
+    raises(dsadb, db, "SELECT TIME '01:02:03.1234567x'", code=-6)
+    raises(dsadb, db, "SELECT TIMESTAMP '9999-12-31 23:59:59.9999999'", code=-6)
+    return checks + 16
 
 
 def nth_from_last(dsadb, rng):

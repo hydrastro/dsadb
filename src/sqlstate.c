@@ -16,6 +16,8 @@ typedef struct sqlstate_rule {
 static const sqlstate_rule_t rules[] = {
     /* Cardinality, data and integrity, whatever the status. */
     { DB_OK, "returned multiple rows", "21000" },
+    { DB_STATE, "a routine cannot end or start transactions", "2D000" },
+    { DB_OK, "execute immediate of a null statement", "22004" },
     { DB_OK, "cannot change a target row twice", "21000" },
     { DB_OK, "division by zero", "22012" },
     { DB_OK, "character limit exceeded", "22001" },

@@ -737,7 +737,18 @@ def latency_paths(dsadb, rng):
                 ("SELECT COUNT(*) FROM t WHERE EXISTS (SELECT 1 FROM o WHERE o.item = t.a + 1)", []),
                 ("SELECT COUNT(*) FROM t WHERE a IS NOT NULL AND NOT EXISTS (SELECT 1 FROM o WHERE o.item = t.id - 1)",
                  []),
-                ("SELECT COUNT(*) FROM t WHERE EXISTS (SELECT 1 FROM o WHERE o.note = t.s)", [])]:
+                ("SELECT COUNT(*) FROM t WHERE EXISTS (SELECT 1 FROM o WHERE o.note = t.s)", []),
+                # Set operation inputs read the queries around the compound.
+                ("SELECT COUNT(*) FROM t WHERE EXISTS (SELECT 1 FROM o WHERE o.item = t.a "
+                 "UNION SELECT 1 FROM o WHERE o.qty = t.b)", []),
+                ("SELECT id, (SELECT COUNT(*) FROM (SELECT item FROM o WHERE o.item < t.a "
+                 "UNION SELECT qty FROM o WHERE o.qty > t.b) AS u) FROM t ORDER BY id", []),
+                ("SELECT COUNT(*) FROM t WHERE t.a IN (SELECT item FROM o WHERE o.qty > t.b EXCEPT SELECT qty FROM o)",
+                 []),
+                ("SELECT COUNT(*) FROM t WHERE EXISTS (SELECT item FROM o WHERE o.qty = t.c INTERSECT SELECT t.a)", []),
+                ("SELECT id, (SELECT SUM(x) FROM (SELECT qty AS x FROM o WHERE o.item = t.a UNION ALL "
+                 "SELECT t.b WHERE t.b > ? UNION ALL SELECT qty FROM o WHERE o.item = t.c) AS u) FROM t ORDER BY id",
+                 [q])]:
             want = oracle.execute(sql, params).fetchall()
             got = db.execute(sql, params)
             assert got == want, (sql, params, rows[:8], got[:5], want[:5])

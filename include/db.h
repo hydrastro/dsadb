@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.99.2"
+#define DB_VERSION "0.99.3"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -212,6 +212,9 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out);
 size_t db_parameter_count(const db_stmt_t *stmt);
 size_t db_column_count(const db_stmt_t *stmt);
 const char *db_column_name(const db_stmt_t *stmt, size_t column);
+/* The type db_next's vector for the column will have; DB_NULL when no
+ * value fixes it yet (SELECT ?, before the parameter is bound). */
+db_type_t db_column_type(const db_stmt_t *stmt, size_t column);
 const char *db_explain(const db_stmt_t *stmt);
 size_t db_join_count(const db_stmt_t *stmt);
 /* Number of forward page scans opened by this join during its last execution. */
@@ -258,6 +261,12 @@ db_status_t db_execute(db_stmt_t *stmt);
  * read ("YYYY-MM-DD HH:MM:SS[.ffffff]"), or with NULL use the system's. */
 db_status_t db_set_clock(db_t *db, const char *timestamp);
 db_status_t db_next(db_stmt_t *stmt, const db_batch_t **out);
+/* After CALL of a procedure that returns result sets (T471), the next one
+ * becomes the statement's result: column count, names, types and next
+ * read it. The first is current after db_execute unless the procedure has
+ * OUT parameters, whose one-row result comes first. DB_DONE when no
+ * result set is left. */
+db_status_t db_next_result(db_stmt_t *stmt);
 /* Bind an INTEGER key and consume a direct one-column INTEGER result by primary key or ROW_ID.
  * DB_ROW includes nullable hits (*valid == 0). DB_DONE means no result.
  * Successful calls leave the cursor exhausted and release its read guard. */

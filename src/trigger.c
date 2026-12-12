@@ -99,7 +99,48 @@ static db_status_t loaded(db_t *db, trigger_run_t *r)
     return db_trigger_parse(db, r->text, r->def);
 }
 
-/* Every trigger of the catalog, sorted by name: the order they fire in. */
+/* A stored trigger's creation order: the number in the comment after
+ * TRIGGER, 0 for a trigger stored before there was one. */
+unsigned long db_trigger_order(const char *text)
+{
+    unsigned long n;
+    size_t i;
+    if (strncmp(text, "TRIGGER /*", 10)) return 0;
+    n = 0;
+    for (i = 10; text[i] >= '0' && text[i] <= '9' && n < 100000000UL; i++) n = n * 10 + (unsigned long)(text[i] - '0');
+    return text[i] == '*' ? n : 0;
+}
+
+/* One past the latest trigger's creation order. */
+unsigned long db_trigger_next_order(db_t *db)
+{
+    size_t cursor;
+    const void *key;
+    void *entry;
+    unsigned long latest, n;
+    latest = 0;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        const db_table_t *t;
+        t = *(db_table_t **)entry;
+        if (!db_is_trigger(t)) continue;
+        n = db_trigger_order(t->view_text);
+        if (n > latest) latest = n;
+    }
+    return latest + 1;
+}
+
+/* Whether a fires before b: creation order, then name for triggers
+ * stored without one. */
+static int fires_before(const trigger_run_t *a, const trigger_run_t *b)
+{
+    unsigned long x, y;
+    x = db_trigger_order(a->entry->view_text);
+    y = db_trigger_order(b->entry->view_text);
+    return x != y ? x < y : strcmp(a->name, b->name) < 0;
+}
+
+/* Every trigger of the catalog, in the order they fire in. */
 static db_status_t collect(db_t *db, struct db_trigger_set **out)
 {
     struct db_trigger_set *set;
@@ -119,7 +160,7 @@ static db_status_t collect(db_t *db, struct db_trigger_set **out)
         if (!db_is_trigger(t)) continue;
         status = run_new(db, t, &r);
         if (status != DB_OK) break;
-        for (at = &set->runs; *at && strcmp((*at)->name, r->name) < 0; at = &(*at)->next) {}
+        for (at = &set->runs; *at && fires_before(*at, r); at = &(*at)->next) {}
         r->next = *at;
         *at = r;
     }

@@ -1,3 +1,56 @@
+# Continuing from 0.99.2
+
+SQL/CLI: src/sqlcli.c and include/sqlcli.h, built as libdsadb-cli.a and
+tested by tests/sqlcli.c (in `make test` and scripts/sanitize.sh). To add
+a routine: declare it in sqlcli.h with Part 3's name and codes (ISO data
+type codes such as SQL_BIGINT 25 and SQL_VARBINARY 61, not ODBC's),
+implement it over db.h, list it in `supported_functions`, and test it.
+Missing: descriptor handles (SQLGetDescField and the like), SQLPutData
+and SQL_NEED_DATA, scrollable cursors, output parameters, SQLStatistics
+and SQLForeignKeys.
+
+Table functions (T326): `function_source` (sql.c) reads a call in FROM;
+`table_body` compiles the stored body's query as a derived source whose
+statement has the function's parameters (as a scalar function's body
+does) and whose table has the RETURNS TABLE columns. `d->call` holds the
+parameter types and domains; `d->call_args` is a one-row query of the
+arguments, read as UNNEST reads its operands, and its outer references
+are the FROM item's lateral (or enclosing) references. At run time
+`correlate` forwards to call_args and clears the body when the values
+change; `materialize_source` calls `bind_table_call` (evaluate the
+arguments, assign them to the parameters) and `derived_row` assigns each
+row to the declared columns. `check_execution` skips both sources'
+column type check.
+
+Modules (P001): `create_module` (sql.c) splits the module into its
+routines with `routine_end` and keeps them as `schema_elements`
+("CREATE PROCEDURE ..."), which db.c's create path runs as CREATE SCHEMA
+runs its elements, with `db->defining_module` set so `routine_text`
+stores "/*MODULE key*/ " after FUNCTION or PROCEDURE (read back by
+`db_routine_module`). `db_drop_module` drops the marked routines with
+`db->dropping_module` set, then the entry; the DROP and OR REPLACE paths
+refuse a marked routine otherwise. A new kind of catalog entry needs its
+`db_is_*` added wherever the others are listed (grep db_is_schema).
+
+Result sets (T471): a PSM cursor node's `with_return`; routine.c's
+`run_block` turns such a cursor, open as its block ends, into a
+`db_result_set_t` (`keep_result`: the rows from `next` on, with the
+names and types `open_cursor` took from its query), and `db_call` hands
+them to the CALL statement (`hand_results`: by `serial`, the order they
+opened, at most `result_sets`). db.c: `stmt->result_sets`,
+`result_index` (0 is the statement's own result, the OUT row),
+`result_row`; `current_result`, `result_batch` (vectors of the set's
+types), `db_next_result`; `reset_statement` frees them. A CALL inside a
+routine discards them (`run_call` reads only the OUT row).
+
+Set operation inputs are parsed with `p->correlate` set: their outer
+references become `d->arm_refs`, bound in the compound's statement by
+`bind_arm_refs` (plan.c, through `bind_enclosing`, which also resolves a
+function's parameters and a routine's variables) and evaluated before
+each input runs (`db_correlate_arm`, from set.c's input_next and the
+recursive CTE's run_arm). `retype_compound` types the inputs once the
+compound's own outer references have types.
+
 # Continuing from 0.99.1
 
 Latency: each fast path keeps the general path as its fallback and is
@@ -622,8 +675,8 @@ tables found through `db->transitions` by `bind_table` and
 table. Beware: firing appends to the journal, so re-fetch entries.
 
 Not yet done: INSTEAD OF triggers on views, BEFORE triggers on referential
-actions, trigger creation order (name order is used), SQL/PSM control
-flow in actions.
+actions, SQL/PSM control flow in actions. (Creation order came in
+0.99.3: a `/*n*/` comment after TRIGGER in the stored text.)
 
 # Continuing from 0.68.0
 

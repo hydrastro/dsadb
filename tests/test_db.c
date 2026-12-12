@@ -2442,7 +2442,9 @@ static void test_temporal(void)
         scalar(db,"SELECT COUNT(DISTINCT DATE_TRUNC('second', k)) FROM t",DB_INTEGER,2);
     }
     expect_error(db,"SELECT DATE '1900-02-29'",DB_RANGE);
-    expect_error(db,"SELECT CAST('12:00:00.1234567' AS TIME)",DB_RANGE);
+    /* Fractions past microseconds round (F555). */
+    scalar(db,"SELECT CAST('12:00:00.1234567' AS TIME) = TIME '12:00:00.123457'",DB_BOOLEAN,1);
+    expect_error(db,"SELECT CAST('12:00:00.1234567z' AS TIME)",DB_RANGE);
     expect_error(db,"SELECT TIMESTAMPADD(DAY,-1,DATE '0001-01-01')",DB_RANGE);
     expect_error(db,"SELECT CAST(TIMESTAMP '9999-12-31 23:59:59.9' AS TIMESTAMP(0))",DB_RANGE);
     expect_error(db,"SELECT EXTRACT(YEAR FROM TIME '10:00:00')",DB_TYPE);
@@ -3987,16 +3989,23 @@ static void test_correlated_subqueries(void)
     db_finalize(s);
 
     /* A derived table reads the queries around its FROM clause (7.6), never
-     * the FROM items beside it unless LATERAL; set-operation arms keep their
-     * own scope. */
+     * the FROM items beside it unless LATERAL; set-operation arms read the
+     * queries around the compound. */
     CHECK(row_count(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM (SELECT * FROM u WHERE u.t_id = t.id) d)") ==
           row_count(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id)"));
     CHECK(row_count(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u, (SELECT t.id AS k) d WHERE u.t_id = d.k)") ==
           row_count(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id)"));
     expect_error(db, "SELECT id FROM t, (SELECT * FROM u WHERE u.t_id = t.id) d", DB_NOT_FOUND);
     expect_error(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u, (SELECT u.t_id AS k) d)", DB_NOT_FOUND);
+    CHECK(row_count(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id "
+                        "UNION SELECT 1 FROM u WHERE u.x = t.a)") ==
+          row_count(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id OR u.x = t.a)"));
+    CHECK(row_count(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id "
+                        "INTERSECT SELECT 1 FROM u WHERE u.x = t.a)") ==
+          row_count(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id) "
+                        "AND EXISTS (SELECT 1 FROM u WHERE u.x = t.a)"));
     expect_error(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id "
-                     "UNION SELECT 1 FROM u WHERE u.x = t.a)", DB_NOT_FOUND);
+                     "UNION SELECT 1 FROM u WHERE u.x = t.nothing)", DB_NOT_FOUND);
     CHECK(row_count(db, "SELECT (SELECT t.a), (SELECT t.a + 1) FROM t") == row_count(db, "SELECT * FROM t"));
     expect_error(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.label = t.a)", DB_TYPE);
     expect_error(db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.nothing)", DB_NOT_FOUND);

@@ -197,7 +197,9 @@ static int run_statement(db_t *db, const char *sql, int show_stats, query_timeou
     status = db_execute(stmt);
     if (status != DB_OK) { report_error(db); db_finalize(stmt); return 0; }
     if (db_column_count(stmt) == 0) printf("OK %lu\n", (unsigned long)db_changes(stmt));
-    else {
+    /* A CALL may return result sets after it: each with its heading. */
+    do {
+        if (!db_column_count(stmt)) continue;
         for (col = 0; col < db_column_count(stmt); col++)
             printf("%s%s", col == 0 ? "" : "\t", db_column_name(stmt, col));
         putchar('\n');
@@ -205,7 +207,7 @@ static int run_statement(db_t *db, const char *sql, int show_stats, query_timeou
             print_batch(batch);
         }
         if (status != DB_DONE) { report_error(db); db_finalize(stmt); return 0; }
-    }
+    } while (db_next_result(stmt) == DB_OK);
     if (show_stats & 1) print_sort_stats(stmt);
     if (show_stats & 2) print_join_stats(stmt);
     if ((show_stats & 4) && db_column_count(stmt)) {
@@ -226,6 +228,7 @@ typedef struct block_state {
     char word[16];
     size_t length;
     int words, create, routine, depth, cases, ended;
+    int module, after_end;         /* CREATE MODULE: 1 until END MODULE, then 2. */
 } block_state_t;
 
 static void block_word(block_state_t *b)
@@ -235,8 +238,11 @@ static void block_word(block_state_t *b)
     w = b->word;
     if (b->length && b->length < sizeof(b->word)) {
         if (!b->words) b->create = !strcmp(w, "create");
+        else if (b->words == 1 && b->create && !strcmp(w, "module")) b->module = 1;
         else if (b->words < 4 && b->create &&
                  (!strcmp(w, "procedure") || !strcmp(w, "function") || !strcmp(w, "trigger"))) b->routine = 1;
+        if (b->module == 1 && b->after_end && !strcmp(w, "module")) b->module = 2;
+        b->after_end = !strcmp(w, "end");
         b->words++;
         if (b->ended == 2) {
             b->ended = 0;
@@ -260,6 +266,7 @@ static void block_word(block_state_t *b)
 static int block_open(block_state_t *b)
 {
     block_word(b);
+    if (b->module) return b->module == 1;
     if (b->ended == 1 && b->depth) b->depth--;
     b->ended = 0;
     return b->depth != 0;

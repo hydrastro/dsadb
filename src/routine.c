@@ -36,6 +36,9 @@ typedef struct rows {
     db_value_t **row;
     size_t count, width, next;
     int open;
+    unsigned long serial;          /* The order it opened in, for result sets. */
+    char **names;                  /* A WITH RETURN cursor's column names and types. */
+    db_type_t *types;
 } rows_t;
 
 typedef struct run {
@@ -56,6 +59,8 @@ typedef struct run {
     char user[64];                 /* The condition SIGNAL just raised, if declared without SQLSTATE. */
     db_value_t result;             /* A function's RETURN value. */
     int returned, busy;
+    unsigned long opened;          /* Cursors opened so far: their order. */
+    db_result_set_t *results;      /* WITH RETURN cursors left open, newest first. */
     char keybuf[72];
     db_routine_t routine;          /* What r points to, for a cached function. */
 } run_t;
@@ -126,7 +131,61 @@ static void rows_clear(db_t *db, rows_t *r)
         db_free(db, r->row[i]);
     }
     db_free(db, r->row);
+    for (i = 0; r->names && i < r->width; i++) db_free(db, r->names[i]);
+    db_free(db, r->names);
+    db_free(db, r->types);
     memset(r, 0, sizeof(*r));
+}
+
+void db_result_sets_free(db_t *db, db_result_set_t *list)
+{
+    db_result_set_t *next;
+    size_t i, j;
+    for (; list; list = next) {
+        next = list->next;
+        for (i = 0; i < list->count; i++) {
+            for (j = 0; j < list->width; j++) db_value_release(db, &list->rows[i][j]);
+            db_free(db, list->rows[i]);
+        }
+        db_free(db, list->rows);
+        for (i = 0; list->names && i < list->width; i++) db_free(db, list->names[i]);
+        db_free(db, list->names);
+        db_free(db, list->types);
+        db_free(db, list);
+    }
+}
+
+/* A WITH RETURN cursor open as its block ends: what the procedure has not
+ * fetched of it becomes a result set, in the run's list. */
+static db_status_t keep_result(db_t *db, rows_t *r, db_result_set_t **list)
+{
+    db_result_set_t *rs;
+    size_t i, j;
+    rs = (db_result_set_t *)db_calloc(db, 1, sizeof(*rs));
+    if (!rs) return db_alloc_error(db);
+    rs->width = r->width;
+    rs->serial = r->serial;
+    rs->names = r->names;
+    rs->types = r->types;
+    r->names = NULL;
+    r->types = NULL;
+    rs->count = r->count - r->next;
+    rs->rows = (db_value_t **)db_calloc(db, rs->count ? rs->count : 1, sizeof(*rs->rows));
+    if (!rs->rows) {
+        rs->count = 0;
+        db_result_sets_free(db, rs);
+        return db_alloc_error(db);
+    }
+    for (i = 0; i < r->count; i++) {
+        if (i >= r->next) { rs->rows[i - r->next] = r->row[i]; continue; }
+        for (j = 0; j < r->width; j++) db_value_release(db, &r->row[i][j]);
+        db_free(db, r->row[i]);
+    }
+    db_free(db, r->row);
+    memset(r, 0, sizeof(*r));
+    rs->next = *list;
+    *list = rs;
+    return DB_OK;
 }
 
 /* ---- conditions --------------------------------------------------------- */
@@ -287,8 +346,13 @@ static db_status_t access_check(run_t *x, const db_stmt_t *s, int reads);
 
 static int changes_data(const db_stmt_t *s)
 {
+    /* SQL-schema statements too: they need MODIFIES SQL DATA (T651). */
     return s->kind == ST_INSERT || s->kind == ST_UPDATE || s->kind == ST_DELETE || s->kind == ST_MERGE ||
-           s->kind == ST_TRUNCATE;
+           s->kind == ST_TRUNCATE || s->kind == ST_CREATE || s->kind == ST_DROP || s->kind == ST_RENAME_TABLE ||
+           s->kind == ST_RENAME_COLUMN || s->kind == ST_ADD_COLUMN || s->kind == ST_DROP_COLUMN ||
+           s->kind == ST_ALTER_COLUMN || s->kind == ST_ALTER_SEQUENCE || s->kind == ST_ADD_CONSTRAINT ||
+           s->kind == ST_DROP_CONSTRAINT || s->kind == ST_CREATE_INDEX || s->kind == ST_DROP_INDEX ||
+           s->kind == ST_AUTHORIZATION;
 }
 
 /* What the routine's SQL-data access indication allows (11.60). */
@@ -337,6 +401,9 @@ static db_status_t prepare_node(run_t *x, db_psm_t *n)
         return status;
     case PSM_VARIABLE:
         if (n->start == n->end) return DB_OK;
+        return prepare_text(x, n->scope, text_of(x, "SELECT (", n->start, n->end, ")", 0, 0, ""), &n->stmt);
+    case PSM_EXECUTE:
+        /* The statement's text: run per execution by run_dynamic. */
         return prepare_text(x, n->scope, text_of(x, "SELECT (", n->start, n->end, ")", 0, 0, ""), &n->stmt);
     case PSM_RETURN:
         status = prepare_text(x, n->scope, text_of(x, "SELECT (", n->start, n->end, ")", 0, 0, ""), &n->stmt);
@@ -662,10 +729,26 @@ static db_status_t open_cursor(run_t *x, db_psm_t *cursor)
 {
     rows_t *r;
     db_status_t status;
+    size_t i;
+    const char *name;
     r = &x->cursors[cursor->cursor_slot];
     if (r->open) return fail_state(x, "24000", DB_STATE, "invalid cursor state: the cursor is open");
     status = prepare_node(x, cursor);
     if (status == DB_OK) status = read_rows(x, cursor->stmt, r);
+    if (status != DB_OK) return status;
+    r->serial = ++x->opened;
+    if (!cursor->with_return || x->r->function) return DB_OK;
+    /* A result set describes its columns as the query does. */
+    r->names = (char **)db_calloc(x->db, r->width ? r->width : 1, sizeof(char *));
+    r->types = (db_type_t *)db_calloc(x->db, r->width ? r->width : 1, sizeof(db_type_t));
+    if (!r->names || !r->types) status = db_alloc_error(x->db);
+    for (i = 0; status == DB_OK && i < r->width; i++) {
+        name = db_column_name(cursor->stmt, i);
+        r->types[i] = db_column_type(cursor->stmt, i);
+        r->names[i] = db_copy(x->db, name ? name : "", strlen(name ? name : ""));
+        if (!r->names[i]) status = db_alloc_error(x->db);
+    }
+    if (status != DB_OK) rows_clear(x->db, r);
     return status;
 }
 
@@ -715,6 +798,46 @@ static db_status_t run_for(run_t *x, db_psm_t *n)
     return status;
 }
 
+/* EXECUTE IMMEDIATE (T652): the value's text, prepared in the routine's
+ * scope and run once. A query, or a statement that ends or starts a
+ * transaction, is refused as the static forms are. */
+static db_status_t run_dynamic(run_t *x, db_psm_t *n)
+{
+    db_value_t value;
+    db_stmt_t *s;
+    db_status_t status;
+    char *sql;
+    status = single_value(x, n->stmt, &value);
+    if (status != DB_OK) return status;
+    if (value.type != DB_TEXT) {
+        db_value_release(x->db, &value);
+        return db_fail(x->db, DB_TYPE, 0, value.type == DB_NULL ? "EXECUTE IMMEDIATE of a null statement" :
+                                                              "EXECUTE IMMEDIATE takes a character string");
+    }
+    sql = (char *)db_alloc(x->db, value.u.basic.text.size + 1);
+    if (!sql) {
+        db_value_release(x->db, &value);
+        return db_alloc_error(x->db);
+    }
+    memcpy(sql, value.u.basic.text.data, value.u.basic.text.size);
+    sql[value.u.basic.text.size] = '\0';
+    db_value_release(x->db, &value);
+    status = prepare_text(x, n->scope, sql, &s);
+    if (status != DB_OK) return status;
+    if (db_column_count(s)) status = db_fail(x->db, DB_SYNTAX, 0, "a query in a routine needs INTO or a cursor");
+    else if (s->kind == ST_BEGIN || s->kind == ST_COMMIT || s->kind == ST_ROLLBACK || s->kind == ST_SAVEPOINT ||
+             s->kind == ST_ROLLBACK_TO || s->kind == ST_RELEASE || s->kind == ST_SET_TRANSACTION ||
+             s->kind == ST_CHECKPOINT || s->kind == ST_VACUUM)
+        status = db_fail(x->db, DB_STATE, 0, "a routine cannot end or start transactions");
+    if (status == DB_OK) status = access_check(x, s, 1);
+    if (status == DB_OK) {
+        status = db_execute(s);
+        x->row_count = status == DB_OK ? db_changes(s) : 0;
+    }
+    db_finalize(s);
+    return status;
+}
+
 static db_status_t run_call(run_t *x, db_psm_t *n)
 {
     const db_batch_t *batch;
@@ -724,7 +847,8 @@ static db_status_t run_call(run_t *x, db_psm_t *n)
     size_t i;
     s = n->stmt;
     status = db_execute(s);
-    if (status != DB_OK || !db_column_count(s)) { db_reset(s); return status; }
+    /* The OUT arguments' row; result sets returned to a routine close. */
+    if (status != DB_OK || !s->returning) { db_reset(s); return status; }
     do status = db_next(s, &batch);
     while (status == DB_ROW && !batch->row_count);
     for (i = 0; status == DB_ROW && i < db_column_count(s); i++) {
@@ -750,6 +874,8 @@ static db_status_t leaf(run_t *x, db_psm_t *n)
         x->row_count = status == DB_OK ? db_changes(n->stmt) : 0;
         db_reset(n->stmt);
         return status;
+    case PSM_EXECUTE:
+        return run_dynamic(x, n);
     case PSM_SET:
         if (!n->flag) {
             status = single_value(x, n->stmt, &value);
@@ -807,9 +933,14 @@ static db_status_t run_block(run_t *x, db_psm_t *n)
     x->blocks[x->block_count++] = n;
     status = run_list(x, n->body);
     x->block_count--;
-    /* Its cursors close as it ends. */
-    for (d = n->body; d; d = d->next)
-        if (d->kind == PSM_CURSOR) rows_clear(x->db, &x->cursors[d->cursor_slot]);
+    /* Its cursors close as it ends, but a WITH RETURN cursor still open
+     * then becomes a result set of the procedure. */
+    for (d = n->body; d; d = d->next) {
+        if (d->kind != PSM_CURSOR) continue;
+        if (status == DB_OK && d->with_return && x->cursors[d->cursor_slot].open && !x->r->function)
+            status = keep_result(x->db, &x->cursors[d->cursor_slot], &x->results);
+        rows_clear(x->db, &x->cursors[d->cursor_slot]);
+    }
     if (x->control && x->target == n && (x->control == LEAVING || x->control == EXITING)) x->control = 0;
     return status;
 }
@@ -893,12 +1024,27 @@ static db_status_t run_list(run_t *x, db_psm_t *n)
 
 /* Compile every statement in the order it would run, FOR loops before
  * their bodies, so CREATE PROCEDURE reports what would fail. */
+/* A routine the statement calls that does not exist yet: routines may
+ * depend on each other cyclically (T655), so the call resolves when the
+ * statement runs. */
+static int later_routine(const db_t *db)
+{
+    return !strcmp(db->error.sqlstate, "42883") ||
+           (db->error.code == DB_NOT_FOUND && strstr(db->error.message, "unknown procedure") != NULL);
+}
+
 static db_status_t check_list(run_t *x, db_psm_t *n)
 {
     db_status_t status;
     size_t i;
     for (; n; n = n->next) {
-        status = prepare_node(x, n);
+        /* A body that changes the schema compiles its statements as they
+         * run: what they name may not exist yet. */
+        status = x->r->changes_schema ? DB_OK : prepare_node(x, n);
+        if (status != DB_OK && later_routine(x->db)) {
+            db_clear_error(x->db);
+            status = DB_OK;
+        }
         if (status != DB_OK) return status;
         if (n->kind == PSM_FETCH && n->target->stmt && db_column_count(n->target->stmt) != n->target_count)
             return db_fail(x->db, DB_SYNTAX, 0, "FETCH needs one variable per column");
@@ -926,6 +1072,31 @@ static void run_free(run_t *x)
     for (i = 0; i < x->frame.count; i++) db_value_release(x->db, &x->frame.values[i]);
     db_free(x->db, x->frame.values);
     db_free(x->db, x->frame.types);
+    db_result_sets_free(x->db, x->results);
+    x->results = NULL;
+}
+
+/* The procedure's result sets go to its CALL statement in the order their
+ * cursors opened, as many as DYNAMIC RESULT SETS allows; the rest close. */
+static void hand_results(run_t *x, db_stmt_t *s)
+{
+    db_result_set_t *sorted, *rs, **at;
+    size_t kept;
+    sorted = NULL;
+    while (x->results) {
+        rs = x->results;
+        x->results = rs->next;
+        for (at = &sorted; *at && (*at)->serial < rs->serial; at = &(*at)->next) {}
+        rs->next = *at;
+        *at = rs;
+    }
+    for (kept = 0, at = &sorted; *at && kept < x->r->result_sets; at = &(*at)->next) kept++;
+    db_result_sets_free(x->db, *at);
+    *at = NULL;
+    db_result_sets_free(x->db, s->result_sets);
+    s->result_sets = sorted;
+    s->result_count = kept;
+    s->result_index = s->result_row = 0;
 }
 
 void db_routine_free(db_t *db, db_routine_t *r)
@@ -994,6 +1165,26 @@ db_status_t db_call_prepare(db_stmt_t *s)
     if (r.count != s->call_count) {
         db_routine_free(s->db, &r);
         return db_fail(s->db, DB_TYPE, 0, "wrong number of arguments for the procedure");
+    }
+    /* Named arguments (T521) take their parameters' positions; the parser
+     * checked that they follow the positional ones and differ. */
+    if (s->call_arg_names) {
+        db_expr_t *ordered[DB_MAX_COLUMNS];
+        size_t j, k;
+        for (j = 0; j < r.count; j++) ordered[j] = NULL;
+        for (k = 0; k < s->call_count; k++) {
+            if (!s->call_arg_names[k]) { ordered[k] = s->call_args[k]; continue; }
+            for (j = 0; j < r.count && strcmp(r.names[j], s->call_arg_names[k]); j++) {}
+            if (j == r.count || ordered[j]) {
+                db_routine_free(s->db, &r);
+                return db_fail(s->db, j == r.count ? DB_NOT_FOUND : DB_SYNTAX, 0,
+                               j == r.count ? "the procedure has no parameter of that name" :
+                                              "a parameter is given twice");
+            }
+            ordered[j] = s->call_args[k];
+        }
+        memcpy(s->call_args, ordered, r.count * sizeof(*ordered));
+        s->call_arg_names = NULL;
     }
     if (!s->stack) s->stack = (db_value_t *)db_calloc(s->db, s->nodes + 2, sizeof(db_value_t));
     if (!s->stack) { db_routine_free(s->db, &r); return db_alloc_error(s->db); }
@@ -1079,6 +1270,7 @@ db_status_t db_call(db_stmt_t *s)
     db->call_depth--;
     if (status != DB_OK && status != DB_NOMEM) db_prefix_error(db, "procedure", db_bare_name(key), 0);
     if (status == DB_OK && s->returning) status = db_return_row(s, NULL);
+    if (status == DB_OK && x->results) hand_results(x, s);
     db->frame = frame;
     if (x->r) run_free(x);
     db_routine_free(db, r);

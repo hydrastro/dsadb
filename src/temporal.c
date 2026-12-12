@@ -225,7 +225,8 @@ db_status_t db_parse_temporal(db_t *db, const char *str, size_t size,
 {
     db_temporal_t v;
     long fraction;
-    size_t i;
+    size_t i, n;
+    int up;
     if (db_has_zone(type)) {
         /* The local datetime, then its displacement; without one, the
          * session's time zone. */
@@ -255,16 +256,28 @@ db_status_t db_parse_temporal(db_t *db, const char *str, size_t size,
         } else if (size) goto invalid;
     }
     if (type != DB_DATE) {
-        if (size < 8 || size > 15 || str[2] != ':' || str[5] != ':') goto invalid;
+        if (size < 8 || size > 40 || str[2] != ':' || str[5] != ':') goto invalid;
         fraction = 0;
+        up = 0;
         if (size > 8) {
+            /* Microseconds; digits past the sixth round (F555). */
             if (size == 9 || str[8] != '.') goto invalid;
-            fraction = digits(str+9,size-9);
+            n = size - 9 > 6 ? 6 : size - 9;
+            fraction = digits(str+9,n);
             if (fraction < 0) goto invalid;
-            for (i = size; i < 15; i++) fraction *= 10;
+            for (i = n; i < 6; i++) fraction *= 10;
+            for (i = 15; i < size; i++) if (str[i] < '0' || str[i] > '9') goto invalid;
+            up = size > 15 && str[15] >= '5';
         }
         if (!encode_time(digits(str,2),digits(str+3,2),digits(str+6,2),fraction,&v))
             goto invalid;
+        if (up && ++v.microsecond == 1000000) {
+            v.microsecond = 0;
+            if (++v.second == 86400) {
+                v.second = 0;
+                if (type == DB_TIMESTAMP && ++v.day > DB_LAST_DAY) goto invalid;
+            }
+        }
     }
     *out = db_temporal_part(type,v);
     return DB_OK;

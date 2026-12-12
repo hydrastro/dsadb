@@ -486,6 +486,43 @@ static PyObject *run(Connection *c, db_stmt_t *stmt, PyObject *params, int colle
         return raise_failure(c, status);
     }
     c->changes = db_changes(stmt);
+    if (collect == 2) {
+        /* Every result: a CALL's OUT parameters' row, then its result sets. */
+        PyObject *all, *one;
+        all = PyList_New(0);
+        if (!all) { db_reset(stmt); return NULL; }
+        do {
+            if (!db_column_count(stmt)) continue;
+            one = PyList_New(0);
+            if (!one || PyList_Append(all, one) < 0) {
+                Py_XDECREF(one);
+                Py_DECREF(all);
+                db_reset(stmt);
+                return NULL;
+            }
+            Py_DECREF(one);
+            while ((status = db_next(stmt, &batch)) == DB_ROW) {
+                for (r = 0; r < batch->row_count; r++) {
+                    row = PyTuple_New((Py_ssize_t)batch->column_count);
+                    if (!row) { Py_DECREF(all); db_reset(stmt); return NULL; }
+                    for (k = 0; k < batch->column_count; k++) {
+                        value = cell(&batch->columns[k], r);
+                        if (!value) { Py_DECREF(row); Py_DECREF(all); db_reset(stmt); return NULL; }
+                        PyTuple_SET_ITEM(row, (Py_ssize_t)k, value);
+                    }
+                    if (PyList_Append(one, row) < 0) { Py_DECREF(row); Py_DECREF(all); db_reset(stmt); return NULL; }
+                    Py_DECREF(row);
+                }
+            }
+            if (status != DB_DONE) {
+                Py_DECREF(all);
+                db_reset(stmt);
+                return raise_failure(c, status);
+            }
+        } while (db_next_result(stmt) == DB_OK);
+        db_reset(stmt);
+        return all;
+    }
     rows = collect ? PyList_New(0) : NULL;
     if (collect && !rows) return NULL;
     while ((status = db_next(stmt, &batch)) == DB_ROW) {
@@ -538,6 +575,15 @@ static PyObject *Connection_execute(Connection *c, PyObject *args)
     if (!PyArg_ParseTuple(args, "U|O:execute", &sql, &params)) return NULL;
     if (check_open(c) < 0) return NULL;
     return run_cached(c, sql, params, 1);
+}
+
+static PyObject *Connection_results(Connection *c, PyObject *args)
+{
+    PyObject *sql, *params;
+    params = NULL;
+    if (!PyArg_ParseTuple(args, "U|O:results", &sql, &params)) return NULL;
+    if (check_open(c) < 0) return NULL;
+    return run_cached(c, sql, params, 2);
 }
 
 static PyObject *Connection_executemany(Connection *c, PyObject *args)
@@ -707,6 +753,9 @@ static void Connection_dealloc(Connection *c)
 static PyMethodDef Connection_methods[] = {
     {"execute", (PyCFunction)Connection_execute, METH_VARARGS,
      "execute(sql, params=()) -> list of tuples"},
+    {"results", (PyCFunction)Connection_results, METH_VARARGS,
+     "Run one statement and return each of its results as a list of rows: a CALL's OUT parameters' "
+     "row first, if it has OUT parameters, then the result sets its procedure returns."},
     {"executemany", (PyCFunction)Connection_executemany, METH_VARARGS,
      "executemany(sql, sequence_of_params)"},
     {"close", (PyCFunction)Connection_close, METH_NOARGS, "Finalize statements and close."},

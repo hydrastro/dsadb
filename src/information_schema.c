@@ -108,7 +108,8 @@ static const info_field_t routines[] = {
     {"routine_type", DB_TEXT}, {"data_type", DB_TEXT}, {"character_maximum_length", DB_INTEGER},
     {"numeric_precision", DB_INTEGER}, {"numeric_scale", DB_INTEGER}, {"routine_body", DB_TEXT},
     {"routine_definition", DB_TEXT}, {"is_deterministic", DB_TEXT}, {"sql_data_access", DB_TEXT},
-    {"is_null_call", DB_TEXT}
+    {"is_null_call", DB_TEXT}, {"max_dynamic_result_sets", DB_INTEGER},
+    {"module_catalog", DB_TEXT}, {"module_schema", DB_TEXT}, {"module_name", DB_TEXT}
 };
 static const info_field_t parameters[] = {
     {"specific_catalog", DB_TEXT}, {"specific_schema", DB_TEXT}, {"specific_name", DB_TEXT},
@@ -138,6 +139,10 @@ static const info_field_t sql_implementation_info[] = {
 };
 static const info_field_t sql_sizing[] = {
     {"sizing_id", DB_INTEGER}, {"sizing_name", DB_TEXT}, {"supported_value", DB_INTEGER}, {"comments", DB_TEXT}
+};
+static const info_field_t modules[] = {
+    {"module_catalog", DB_TEXT}, {"module_schema", DB_TEXT}, {"module_name", DB_TEXT},
+    {"module_definition", DB_TEXT}
 };
 static const info_field_t schemata[] = {
     {"catalog_name", DB_TEXT}, {"schema_name", DB_TEXT}, {"schema_owner", DB_TEXT},
@@ -170,6 +175,7 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     case INFO_ROUTINES: fields = routines; n = sizeof(routines)/sizeof(*routines); break;
     case INFO_PARAMETERS: fields = parameters; n = sizeof(parameters)/sizeof(*parameters); break;
     case INFO_TRIGGERS: fields = triggers; n = sizeof(triggers)/sizeof(*triggers); break;
+    case INFO_MODULES: fields = modules; n = sizeof(modules)/sizeof(*modules); break;
     case INFO_DOMAINS: fields = domains; n = sizeof(domains)/sizeof(*domains); break;
     case INFO_ASSERTIONS: fields = assertions; n = sizeof(assertions)/sizeof(*assertions); break;
     case INFO_PERIODS: fields = periods; n = sizeof(periods)/sizeof(*periods); break;
@@ -527,6 +533,7 @@ static void type_values(const db_column_t *col, db_value_t *v)
 
 static db_status_t describe_function(db_t *db, db_table_t *view, db_value_t *v, const db_table_t *f)
 {
+    char module[64], module_schema[64];
     db_signature_t *sig;
     db_scope_t scope;
     db_status_t status;
@@ -541,12 +548,22 @@ static db_status_t describe_function(db_t *db, db_table_t *view, db_value_t *v, 
         v[3] = v[0]; v[4] = v[1]; v[5] = v[2];
         v[6] = text_value(sig->procedure ? "PROCEDURE" : "FUNCTION");
         type_values(&sig->returns, v + 7);
-        if (sig->procedure) for (i = 7; i < 11; i++) db_value_clear(&v[i]);
+        if (sig->procedure || sig->table) for (i = 7; i < 11; i++) db_value_clear(&v[i]);
+        if (sig->table) v[7] = text_value("TABLE");
         v[11] = text_value("SQL");
         v[12] = text_value(sig->body);
         v[13] = text_value(sig->deterministic ? "YES" : "NO");
         v[14] = text_value(sig->access);
         v[15] = text_value(sig->null_input ? "YES" : "NO");
+        v[16] = integer_value((long)sig->result_sets);
+        db_value_clear(&v[17]);
+        db_value_clear(&v[18]);
+        db_value_clear(&v[19]);
+        if (db_routine_module(f, module)) {
+            v[17] = v[0];
+            v[18] = schema_value(module, module_schema);
+            v[19] = text_value(db_bare_name(module));
+        }
         status = append(db, view, v);
     }
     for (i = 0; view->info == INFO_PARAMETERS && status == DB_OK && i < sig->count; i++) {
@@ -556,11 +573,55 @@ static db_status_t describe_function(db_t *db, db_table_t *view, db_value_t *v, 
         type_values(&sig->types[i], v + 6);
         status = append(db, view, v);
     }
+    /* A table function's columns follow, as OUT (as PostgreSQL lists them). */
+    for (i = 0; view->info == INFO_PARAMETERS && status == DB_OK && i < sig->table_count; i++) {
+        v[3] = integer_value((long)(sig->count + i) + 1);
+        v[4] = text_value("OUT");
+        v[5] = text_value(sig->table_names[i]);
+        type_values(&sig->table_types[i], v + 6);
+        status = append(db, view, v);
+    }
     db_free(db, sig);
     return status;
 }
 
 /* One row per event. The action is the text after the condition. */
+/* The trigger's place among its table's triggers of the same event,
+ * timing and orientation, in the order they fire (T218). */
+static db_status_t action_order(db_t *db, const db_table_t *t, const db_trigger_def_t *def, int event, long *out)
+{
+    db_trigger_def_t *other;
+    db_scope_t scope;
+    size_t cursor;
+    const void *key;
+    void *entry;
+    unsigned long mine, theirs;
+    db_status_t status;
+    other = (db_trigger_def_t *)db_alloc(db, sizeof(*other));
+    if (!other) return db_alloc_error(db);
+    mine = db_trigger_order(t->view_text);
+    *out = 1;
+    status = DB_OK;
+    cursor = 0;
+    while (status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        const db_table_t *u;
+        u = *(db_table_t **)entry;
+        if (u == t || !db_is_trigger(u) ||
+            strcmp(((db_column_t *)ds_vec_at((ds_vec_t *)&u->columns, 0))->name,
+                   ((db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, 0))->name)) continue;
+        theirs = db_trigger_order(u->view_text);
+        if (theirs > mine || (theirs == mine && strcmp(u->name, t->name) > 0)) continue;
+        db_scope_enter(db, &scope, u->name);
+        status = db_trigger_parse(db, u->view_text, other);
+        db_scope_leave(db, &scope);
+        if (status == DB_OK && (other->events & event) && other->before == def->before &&
+            other->instead == def->instead && other->row == def->row)
+            (*out)++;
+    }
+    db_free(db, other);
+    return status;
+}
+
 static db_status_t describe_trigger(db_t *db, db_table_t *view, db_value_t *v, const db_table_t *t)
 {
     static const char *const events[] = {"INSERT", "DELETE", "UPDATE"};
@@ -589,7 +650,13 @@ static db_status_t describe_trigger(db_t *db, db_table_t *view, db_value_t *v, c
         v[4] = v[0];
         v[5] = schema_value(((db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, 0))->name, subject_schema);
         v[6] = text_value(db_bare_name(((db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, 0))->name));
-        v[7] = integer_value(1);
+        {
+            long order;
+            order = 1;
+            status = action_order(db, t, def, 1 << i, &order);
+            if (status != DB_OK) break;
+            v[7] = integer_value(order);
+        }
         db_value_clear(&v[8]);
         if (when) v[8] = text_value(when);
         v[9] = text_value(action);
@@ -912,7 +979,7 @@ static const feature_t features[] = {
     {"F481", "", "Expanded NULL predicate", 1, NULL},
     {"F491", "", "Constraint management", 1, NULL},
     {"F531", "", "Temporary tables", 1, NULL},
-    {"F555", "", "Enhanced seconds precision", 0, "fractional seconds go to microseconds"},
+    {"F555", "", "Enhanced seconds precision", 1, "TIME(p) and TIMESTAMP(p) to 6; longer literal fractions round"},
     {"F561", "", "Full value expressions", 1, NULL},
     {"F571", "", "Truth value tests", 1, NULL},
     {"F591", "", "Derived tables", 1, NULL},
@@ -939,7 +1006,7 @@ static const feature_t features[] = {
     {"F863", "", "Nested OFFSET in query expression", 1, NULL},
     {"F866", "", "FETCH FIRST clause: PERCENT option", 1, NULL},
     {"F867", "", "FETCH FIRST clause: WITH TIES option", 1, NULL},
-    {"P001", "", "Stored modules", 0, NULL},
+    {"P001", "", "Stored modules", 1, NULL},
     {"P002", "", "Computational completeness", 1, NULL},
     {"P003", "", "Information Schema views", 1, NULL},
     {"P005", "", "Qualified SQL variable references", 1, NULL},
@@ -985,7 +1052,7 @@ static const feature_t features[] = {
     {"T212", "", "Enhanced trigger capability", 1, NULL},
     {"T213", "", "INSTEAD OF triggers", 1, NULL},
     {"T217", "", "TRIGGER privilege", 1, NULL},
-    {"T218", "", "Multiple triggers for the same event executed in the order created", 0, "triggers of one timing fire in name order"},
+    {"T218", "", "Multiple triggers for the same event executed in the order created", 1, NULL},
     {"T241", "", "START TRANSACTION statement", 1, NULL},
     {"T261", "", "Chained transactions", 1, NULL},
     {"T271", "", "Savepoints", 1, NULL},
@@ -1001,7 +1068,7 @@ static const feature_t features[] = {
     {"T321", "06", "ROUTINES view", 1, NULL},
     {"T321", "07", "PARAMETERS view", 1, NULL},
     {"T325", "", "Qualified SQL parameter references", 1, NULL},
-    {"T326", "", "Table functions", 0, NULL},
+    {"T326", "", "Table functions", 1, NULL},
     {"T331", "", "Basic roles", 1, NULL},
     {"T332", "", "Extended roles", 1, NULL},
     {"T341", "", "Overloading of SQL-invoked functions and procedures", 0, NULL},
@@ -1012,11 +1079,11 @@ static const feature_t features[] = {
     {"T434", "", "GROUP BY DISTINCT", 1, NULL},
     {"T441", "", "ABS and MOD functions", 1, NULL},
     {"T461", "", "Symmetric BETWEEN predicate", 1, NULL},
-    {"T471", "", "Result sets return value", 0, NULL},
+    {"T471", "", "Result sets return value", 1, NULL},
     {"T491", "", "LATERAL derived table", 1, NULL},
     {"T495", "", "Combined data change and retrieval", 1, NULL},
     {"T501", "", "Enhanced EXISTS predicate", 1, NULL},
-    {"T521", "", "Named arguments in CALL statement", 0, NULL},
+    {"T521", "", "Named arguments in CALL statement", 1, NULL},
     {"T551", "", "Optional key words for default syntax", 1, NULL},
     {"T581", "", "Regular expression substring function", 1, NULL},
     {"T591", "", "UNIQUE constraints of possibly null columns", 1, NULL},
@@ -1036,9 +1103,10 @@ static const feature_t features[] = {
     {"T625", "", "LISTAGG", 1, NULL},
     {"T631", "", "IN predicate with one list element", 1, NULL},
     {"T641", "", "Multiple column assignment", 1, NULL},
-    {"T651", "", "SQL-schema statements in SQL routines", 0, NULL},
-    {"T652", "", "SQL-dynamic statements in SQL routines", 0, NULL},
-    {"T655", "", "Cyclically dependent routines", 0, NULL},
+    {"T651", "", "SQL-schema statements in SQL routines", 1, "in procedures; a function changes nothing"},
+    {"T652", "", "SQL-dynamic statements in SQL routines", 1, "EXECUTE IMMEDIATE"},
+    {"T655", "", "Cyclically dependent routines", 1, "routines with compound bodies: a call of a routine "
+     "that does not exist yet resolves when it runs"},
     {"T661", "", "Non-decimal integer literals", 1, NULL},
     {"T662", "", "Underscores in numeric literals", 1, NULL},
     {"T811", "", "Basic SQL/JSON constructor functions", 0, NULL},
@@ -1049,7 +1117,8 @@ static const feature_t features[] = {
 static const struct { const char *id, *name; int supported; const char *comment; } parts[] = {
     {"1", "Framework (SQL/Framework)", 0, NULL},
     {"2", "Foundation (SQL/Foundation)", 0, "most of it; see sql_features"},
-    {"3", "Call-Level Interface (SQL/CLI)", 0, "a C API of its own instead"},
+    {"3", "Call-Level Interface (SQL/CLI)", 0, "libdsadb-cli: handles, parameters, columns, fetch, "
+     "diagnostics, transactions, Tables/Columns/PrimaryKeys; no descriptors or data at execution"},
     {"4", "Persistent Stored Modules (SQL/PSM)", 0, "routines and their statements; no SQL modules"},
     {"9", "Management of External Data (SQL/MED)", 0, NULL},
     {"10", "Object Language Bindings (SQL/OLB)", 0, NULL},
@@ -1256,9 +1325,13 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
                 view->info != INFO_ELEMENT_TYPES)
                 continue;
             status = describe_domain(db, view, v, table);
+        } else if (db_is_module(table)) {
+            if (view->info != INFO_MODULES) continue;
+            v[3] = text_value(table->view_text + 7);
+            status = append(db, view, v);
         } else if (view->info == INFO_ROUTINES || view->info == INFO_PARAMETERS || view->info == INFO_TRIGGERS ||
                    view->info == INFO_DOMAINS || view->info == INFO_DOMAIN_CONSTRAINTS ||
-                   view->info == INFO_ASSERTIONS) {
+                   view->info == INFO_ASSERTIONS || view->info == INFO_MODULES) {
             continue;
         } else if (table->sequence) {
             /* Sequences appear only in their own view, with bounds as text. */

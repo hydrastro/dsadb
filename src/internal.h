@@ -168,7 +168,7 @@ typedef enum db_info_kind {
     INFO_DOMAINS, INFO_DOMAIN_CONSTRAINTS, INFO_ASSERTIONS, INFO_PERIODS, INFO_SCHEMATA,
     INFO_ELEMENT_TYPES, INFO_TABLE_PRIVILEGES, INFO_COLUMN_PRIVILEGES, INFO_USAGE_PRIVILEGES,
     INFO_ROUTINE_PRIVILEGES, INFO_ROLE_TABLE_GRANTS, INFO_APPLICABLE_ROLES, INFO_ENABLED_ROLES,
-    INFO_ADMINISTRABLE_ROLES,
+    INFO_ADMINISTRABLE_ROLES, INFO_MODULES,
     INFO_SQL_FEATURES, INFO_SQL_PARTS, INFO_SQL_IMPLEMENTATION_INFO, INFO_SQL_SIZING
 } db_info_kind_t;
 
@@ -710,6 +710,17 @@ typedef struct db_derived {
     unsigned char *int_bits;
     long int_base;
     unsigned long int_span;
+    /* A table function's rows (T326): the query is its body, whose
+     * parameters the call's arguments bind when it is materialized; the
+     * arguments are call_args's one row, NULL without arguments. */
+    struct db_call *call;
+    struct db_derived *call_args;
+    int call_arguments;            /* This is a call's call_args: a query, no table. */
+    /* A set operation's input that reads the queries around the compound,
+     * the function's parameters or the routine's variables: those names,
+     * and their programs in the compound's statement. */
+    struct db_expr *arm_refs;
+    struct db_program **arm_programs;
 } db_derived_t;
 
 /* Whether x is among d's INTEGER keys, when d->int_bits holds them. */
@@ -1098,6 +1109,8 @@ struct db {
     unsigned long random;           /* State for unrepeatable TABLESAMPLE seeds. */
     int has_triggers;               /* A trigger may exist; cleared by a scan finding none. */
     int defining;                   /* Preparing a stored definition: no temporary tables. */
+    const char *defining_module;    /* CREATE MODULE: the module its routines belong to. */
+    const char *dropping_module;    /* DROP MODULE: the module whose routines may go. */
     int session_read_only;          /* SET SESSION CHARACTERISTICS: transactions are READ ONLY. */
     int session_zone;               /* SET TIME ZONE: minutes east of UTC (0, UTC, by default). */
     int next_access_mode;           /* SET TRANSACTION outside one: 1 READ ONLY, 2 READ WRITE next. */
@@ -1188,6 +1201,11 @@ typedef struct db_set {
 } db_set_t;
 
 struct db_stmt {
+    /* A CALL's dynamic result sets (T471), in the order their cursors
+     * opened: result_index 0 is the statement's own result (its OUT
+     * parameters' row), i > 0 the i-th set, read from result_row on. */
+    struct db_result_set *result_sets;
+    size_t result_count, result_index, result_row;
     db_set_t *compound;
     db_value_t *set_row;
     db_derived_t *sources, *left_derived;
@@ -1367,6 +1385,7 @@ struct db_stmt {
     int drop_domain;               /* DROP DOMAIN */
     int drop_assertion;            /* DROP ASSERTION */
     int drop_schema;               /* DROP SCHEMA */
+    int drop_module;               /* DROP MODULE */
     char **schema_elements;        /* CREATE SCHEMA: its schema elements' text... */
     size_t schema_element_count;   /* ...run in the new schema. */
     int resolves;                  /* An unqualified name was resolved: SET SCHEMA... */
@@ -1459,6 +1478,7 @@ struct db_stmt {
     /* CALL: the procedure, its arguments, and the OUT values it returns. */
     char *call_name;
     db_expr_t **call_args;
+    char **call_arg_names;         /* A named argument's parameter, NULL for a positional one. */
     db_program_t **call_programs;
     size_t call_count;
     size_t *call_outs;             /* Per OUT column: the parameter it returns. */
@@ -1793,6 +1813,7 @@ void db_clear_sources(db_stmt_t *stmt);
 db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argument,
                         size_t offset, db_value_t *out);
 db_status_t db_derived_schema(db_derived_t *d, char *alias, char **names, size_t count);
+db_status_t db_correlate_arm(db_stmt_t *owner, db_stmt_t *arm);
 db_status_t db_query_schema(db_stmt_t *s, char *alias, char **names, size_t count,
                             db_table_t **out);
 void db_add_page_stats(db_page_scan_stats_t *to, const db_page_scan_stats_t *from);
@@ -1904,6 +1925,11 @@ typedef struct db_signature {
     const char *access;            /* CONTAINS SQL, READS SQL DATA or NO SQL */
     int procedure;                 /* A procedure: modes, and no result. */
     int modes[DB_MAX_COLUMNS];
+    size_t result_sets;            /* A procedure's DYNAMIC RESULT SETS. */
+    int table;                     /* A table function: its rows' columns. */
+    size_t table_count;
+    char table_names[DB_MAX_COLUMNS][64];
+    db_column_t table_types[DB_MAX_COLUMNS];
 } db_signature_t;
 db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *out);
 /* Whether a view is updatable: columns or expressions of one table or
@@ -1937,6 +1963,8 @@ typedef struct db_trigger_def {
     db_trigger_step_t steps[DB_MAX_TRIGGER_STEPS];
 } db_trigger_def_t;
 int db_is_trigger(const db_table_t *t);
+unsigned long db_trigger_order(const char *text);
+unsigned long db_trigger_next_order(db_t *db);
 
 /* Assertions (SQL:2023 F521): a view-like catalog entry whose text is
  * ASSERTION {NOT DEFERRABLE | DEFERRABLE INITIALLY IMMEDIATE | DEFERRABLE
@@ -1950,6 +1978,11 @@ typedef struct db_scope {
     char buffer[64];
 } db_scope_t;
 int db_is_schema(const db_table_t *t);
+/* SQL-server modules (SQL/PSM P001): "MODULE " entries; their routines'
+ * texts name them in a comment after FUNCTION or PROCEDURE. */
+int db_is_module(const db_table_t *t);
+int db_routine_module(const db_table_t *t, char *out);
+db_status_t db_drop_module(db_stmt_t *stmt);
 const char *db_bare_name(const char *key);
 size_t db_schema_length(const char *key);
 const char *db_name_schema(const db_t *db);
@@ -2016,7 +2049,7 @@ typedef struct db_frame {
 enum {
     PSM_BLOCK, PSM_SQL, PSM_SET, PSM_SELECT_INTO, PSM_IF, PSM_CASE, PSM_LOOP, PSM_WHILE, PSM_REPEAT,
     PSM_FOR, PSM_LEAVE, PSM_ITERATE, PSM_SIGNAL, PSM_RESIGNAL, PSM_CALL, PSM_OPEN, PSM_FETCH, PSM_CLOSE,
-    PSM_DIAGNOSTICS, PSM_HANDLER, PSM_CURSOR, PSM_VARIABLE, PSM_CONDITION, PSM_RETURN
+    PSM_DIAGNOSTICS, PSM_HANDLER, PSM_CURSOR, PSM_VARIABLE, PSM_CONDITION, PSM_RETURN, PSM_EXECUTE
 };
 
 typedef struct db_psm {
@@ -2050,6 +2083,7 @@ typedef struct db_psm {
     size_t *spans;                 /* IF and CASE: each branch's condition span. */
     size_t number;                 /* GET DIAGNOSTICS CONDITION n. */
     struct db_psm *chain;          /* Every node of the routine, for cleanup. */
+    int with_return;               /* A cursor declared WITH RETURN (T471). */
 } db_psm_t;
 
 typedef struct db_routine {
@@ -2067,11 +2101,26 @@ typedef struct db_routine {
     struct db_stmt *owner;         /* Owns the parse's names and types. */
     db_psm_t *nodes;               /* All of them, through chain. */
     int function;                  /* A function: RETURN gives its value. */
+    int changes_schema;            /* Schema statements in the body (T651): its statements compile
+                                    * when they run, as the objects they name may not exist before. */
     db_column_t returns;
     size_t returns_count;          /* RETURN statements in the body. */
+    size_t result_sets;            /* DYNAMIC RESULT SETS: the most it returns. */
 } db_routine_t;
 
 int db_is_procedure(const db_table_t *t);
+/* A procedure's dynamic result set (T471): what was left of a WITH RETURN
+ * cursor as the procedure ended, which the CALL statement then returns. */
+#define DB_MAX_RESULT_SETS 64
+typedef struct db_result_set {
+    struct db_result_set *next;
+    size_t width, count;
+    char **names;
+    db_type_t *types;
+    db_value_t **rows;
+    unsigned long serial;          /* The order its cursor opened in. */
+} db_result_set_t;
+void db_result_sets_free(db_t *db, db_result_set_t *list);
 /* The value of a routine's variable: its frame's slot, or NULL. */
 const db_value_t *db_variable(const db_t *db, size_t slot);
 /* Read a stored procedure: its signature, and its body when body. */

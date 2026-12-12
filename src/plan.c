@@ -882,6 +882,8 @@ static db_status_t bind_table(db_stmt_t *s, char *name, db_info_kind_t info, db_
             return db_fail(s->db, DB_TYPE, 0, "an assertion is not a table");
         if (db_is_schema(*found))
             return db_fail(s->db, DB_TYPE, 0, "a schema is not a table");
+        if (db_is_module(*found))
+            return db_fail(s->db, DB_TYPE, 0, "a module is not a table");
         if ((*found)->view_text)
             return db_fail(s->db, DB_CONSTRAINT, 0, "views cannot be modified");
         if ((*found)->sequence)
@@ -1780,13 +1782,19 @@ int db_slot_type(db_stmt_t *s, size_t slot)
 
 /* A derived table that is not LATERAL may still read enclosing queries
  * (7.6): its names skip this query's FROM clause and become outer
- * references, to the queries around it. (A function's parameters reach it
- * so too: the body itself has no FROM clause.) */
+ * references, to the queries around it; or they are the parameters of the
+ * function whose body this is, or the variables of the routine whose
+ * statement this is. */
 static db_status_t bind_enclosing(db_stmt_t *s, db_expr_t *ref)
 {
+    db_status_t status;
     if (ref->op != OP_COLUMN) return DB_OK;
-    if (!s->correlated_scope) return db_fail(s->db, DB_NOT_FOUND, ref->offset, "unknown column");
-    return outer_reference(s, ref);
+    status = DB_NOT_FOUND;
+    if (s->function_count) status = function_parameter(s, ref);
+    if (status == DB_NOT_FOUND && s->correlated_scope) status = outer_reference(s, ref);
+    if (status == DB_NOT_FOUND && s->routine_scope) status = routine_variable(s, ref);
+    if (status == DB_NOT_FOUND) return db_fail(s->db, DB_NOT_FOUND, ref->offset, "unknown column");
+    return status;
 }
 
 /* The first FROM item's references to enclosing queries. */
@@ -1807,6 +1815,32 @@ static db_status_t bind_left_refs(db_stmt_t *s)
         types[k].u.basic.integer = s->left_programs[k]->type;
     }
     db_correlate_types(s->left_derived, types);
+    return DB_OK;
+}
+
+/* Set operation inputs that read names around the compound: their values,
+ * computed in the compound's statement before each input runs. */
+static db_status_t bind_arm_refs(db_stmt_t *s)
+{
+    db_value_t types[DB_MAX_COLUMNS];
+    db_derived_t *d;
+    db_expr_t *ref;
+    size_t k, n;
+    db_status_t status;
+    for (d = s->sources; d; d = d->next) {
+        if (!d->arm_label || !d->arm_refs) continue;
+        n = d->correlated;
+        d->arm_programs = (db_program_t **)db_arena_alloc(s, (n ? n : 1) * sizeof(*d->arm_programs));
+        if (!d->arm_programs) return db_alloc_error(s->db);
+        for (k = 0, ref = d->arm_refs; ref && k < n; ref = ref->next, k++) {
+            status = bind_enclosing(s, ref);
+            if (status == DB_OK) status = program_new(s, ref, &d->arm_programs[k], 0, 0);
+            if (status != DB_OK) return status;
+            db_value_clear(&types[k]);
+            types[k].u.basic.integer = d->arm_programs[k]->type;
+        }
+        db_correlate_types(d, types);
+    }
     return DB_OK;
 }
 
@@ -2194,16 +2228,18 @@ static db_status_t describe_plan(db_stmt_t *s)
         if (join->output_filters) n += strlen(" | FILTER JOIN OUTPUT");
     }
     for (source = s->sources; source; source = source->next)
-        n += strlen(" | MATCH_RECOGNIZE  []") + strlen(source->arm_label ? source->arm_label : source->table->name) +
+        n += strlen(" | MATCH_RECOGNIZE  []") +
+             strlen(source->arm_label ? source->arm_label : source->call_arguments ? "" : source->table->name) +
              strlen(source->query->plan);
     s->plan = (char *)db_arena_alloc(s, n);
     if (!s->plan) return db_alloc_error(s->db);
     strcpy(s->plan, access);
     for (source = s->sources; source; source = source->next) {
-        strcat(s->plan, source->arm_label ? " | " : source->query->function_name ? " | CALL " :
+        strcat(s->plan, source->arm_label ? " | " : source->call_arguments ? " | ARGUMENTS" :
+                        source->query->function_name ? " | CALL " :
                         source->match ? " | MATCH_RECOGNIZE " : source->query->delta ? " | DATA CHANGE " :
                         " | MATERIALIZE ");
-        strcat(s->plan, source->arm_label ? source->arm_label : source->table->name);
+        strcat(s->plan, source->arm_label ? source->arm_label : source->call_arguments ? "" : source->table->name);
         strcat(s->plan, " [");
         strcat(s->plan, source->query->plan);
         strcat(s->plan, "]");
@@ -3580,6 +3616,7 @@ db_status_t db_compile(db_stmt_t *s)
     if (!s->stack) return db_alloc_error(s->db);
     status = s->left_refs ? bind_left_refs(s) : DB_OK;
     if (status == DB_OK) status = bind_joins(s);
+    if (status == DB_OK && s->compound) status = bind_arm_refs(s);
     if (status != DB_OK) return status;
     if (s->series) {
         for (i=0;i<3 && s->series->arg[i];i++) {

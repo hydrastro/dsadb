@@ -91,6 +91,13 @@ typedef struct function_def {
     int procedure;                 /* CREATE PROCEDURE: modes, no RETURNS. */
     int compound;                  /* A function whose body is SQL/PSM, not RETURN value. */
     int modes[DB_MAX_COLUMNS];     /* 1 IN, 2 OUT, 3 INOUT */
+    /* RETURNS TABLE (name type, ...): a table function (T326), its body
+     * RETURN [TABLE] (query). */
+    int table;
+    size_t table_count;
+    char **table_names;
+    db_column_t *table_types;
+    size_t result_sets;            /* DYNAMIC RESULT SETS n: a procedure's at most (T471). */
 } function_def_t;
 static void procedure_signature(parser_t *p, function_def_t *def);
 
@@ -681,6 +688,7 @@ static void info_view(parser_t *p, const char *name, db_info_kind_t *info)
     else if (!strcmp(name, "routines")) *info = INFO_ROUTINES;
     else if (!strcmp(name, "parameters")) *info = INFO_PARAMETERS;
     else if (!strcmp(name, "triggers")) *info = INFO_TRIGGERS;
+    else if (!strcmp(name, "modules")) *info = INFO_MODULES;
     else if (!strcmp(name, "domains")) *info = INFO_DOMAINS;
     else if (!strcmp(name, "domain_constraints")) *info = INFO_DOMAIN_CONSTRAINTS;
     else if (!strcmp(name, "assertions")) *info = INFO_ASSERTIONS;
@@ -3235,6 +3243,36 @@ static void read_query(parser_t *p);
 static void query_head(parser_t *p);
 static void nested_query(parser_t *p, db_stmt_t **out, int arm);
 
+/* RETURNS TABLE (name type, ...): the columns of a table function's rows. */
+static void table_columns(parser_t *p, function_def_t *def)
+{
+    db_column_t *column;
+    size_t i;
+    advance(p);
+    def->table = 1;
+    def->table_names = (char **)db_arena_alloc(p->stmt, DB_MAX_COLUMNS * sizeof(char *));
+    def->table_types = (db_column_t *)db_arena_alloc(p->stmt, DB_MAX_COLUMNS * sizeof(db_column_t));
+    if (!def->table_names || !def->table_types) { p->status = db_alloc_error(p->stmt->db); return; }
+    expect(p, TK_LPAREN);
+    while (p->status == DB_OK) {
+        if (def->table_count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many table function columns"); return; }
+        def->table_names[def->table_count] = identifier(p);
+        if (p->status != DB_OK) return;
+        for (i = 0; i < def->table_count; i++)
+            if (!strcmp(def->table_names[i], def->table_names[def->table_count])) {
+                parse_fail(p, DB_CONSTRAINT, "duplicate table function column name"); return;
+            }
+        column = &def->table_types[def->table_count];
+        column_type(p, column);
+        column->name = def->table_names[def->table_count];
+        def->table_count++;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+    def->returns.type = DB_NULL;
+}
+
 /* (params) RETURNS type [characteristics] RETURN, up to the body. */
 static void function_signature(parser_t *p, function_def_t *def)
 {
@@ -3258,7 +3296,8 @@ static void function_signature(parser_t *p, function_def_t *def)
     expect(p, TK_RPAREN);
     expect_keyword(p, "returns");
     def->returns_start = p->start;
-    column_type(p, &def->returns);
+    if (keyword(p, "table")) table_columns(p, def);
+    else column_type(p, &def->returns);
     def->returns_end = p->start;
     while (p->status == DB_OK) {
         if (take_keyword(p, "language")) expect_keyword(p, "sql");
@@ -3360,6 +3399,98 @@ static db_derived_t *function_body(parser_t *p, function_def_t *def, const char 
     return p->status == DB_OK ? d : NULL;
 }
 
+/* A table function's body (T326): the query after RETURN [TABLE], in sql
+ * up to size, a nested statement whose parameters are the function's and
+ * which each call binds. Its columns are as many as RETURNS TABLE names,
+ * each assignable to its column's type. */
+static db_derived_t *table_body(parser_t *p, function_def_t *def, const char *sql, size_t size,
+                                char *alias, char **names, size_t given)
+{
+    parser_t q;
+    db_scope_t scope;
+    db_derived_t *d, **tail;
+    db_column_t columns[DB_MAX_COLUMNS];
+    size_t i, width;
+    int type, paren;
+    d = (db_derived_t *)db_arena_alloc(p->stmt, sizeof(*d));
+    d->call = (db_call_t *)db_arena_alloc(p->stmt, sizeof(*d->call));
+    if (!d || !d->call) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    tail = &p->stmt->sources;
+    while (*tail) tail = &(*tail)->next;
+    *tail = d;
+    d->preceding = ds_vec_size(&p->stmt->parameters);
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = sql;
+    q.size = size;
+    q.position = def->body_start;
+    q.query_depth = p->query_depth;
+    q.queries = p->queries;
+    q.replacing = p->replacing;
+    q.pending_function = def;
+    q.in_function = 1;
+    db_scope_enter(p->stmt->db, &scope, def->name);
+    advance(&q);
+    paren = 0;
+    if (keyword(&q, "table") || q.token == TK_LPAREN) {
+        /* RETURN TABLE (query) or RETURN (query): the query within, when
+         * the parentheses hold all of it; TABLE name alone is an explicit
+         * table. */
+        parser_t look;
+        size_t depth;
+        look = q;
+        if (keyword(&look, "table")) advance(&look);
+        if (look.token == TK_LPAREN) {
+            parser_t inner;
+            inner = look;
+            for (depth = 0; look.status == DB_OK && look.token != TK_END; advance(&look)) {
+                if (look.token == TK_LPAREN) depth++;
+                else if (look.token == TK_RPAREN && !--depth) break;
+            }
+            if (look.status == DB_OK && look.token == TK_RPAREN) {
+                advance(&look);
+                if (look.status == DB_OK && look.token == TK_END) {
+                    q = inner;
+                    advance(&q);
+                    paren = 1;
+                }
+            }
+            if (look.status != DB_OK) db_clear_error(p->stmt->db);
+        }
+    }
+    nested_query(&q, &d->query, 0);
+    if (paren) expect(&q, TK_RPAREN);
+    if (q.status == DB_OK && q.token != TK_END) parse_fail(&q, DB_SYNTAX, "invalid function body");
+    db_scope_leave(p->stmt->db, &scope);
+    p->queries = q.queries;
+    if (q.status != DB_OK) { p->status = q.status; return NULL; }
+    d->parameters = 0;             /* Each call binds them, not the caller. */
+    d->kind = SOURCE_TABLE;
+    width = db_column_count(d->query);
+    if (width != def->table_count) {
+        parse_fail(p, DB_TYPE, "a table function's query has a different number of columns than RETURNS TABLE");
+        return NULL;
+    }
+    for (i = 0; i < width; i++) {
+        type = (int)db_column_type(d->query, i);
+        if (type != DB_NULL && type != DB_UNKNOWN && type != DB_PAIR &&
+            !db_can_assign_type(type, def->table_types[i].type)) {
+            parse_fail(p, DB_TYPE, "function body type differs from its return type");
+            return NULL;
+        }
+    }
+    /* The rows are of the declared columns, renamed as the call says. */
+    for (i = 0; i < width; i++) {
+        columns[i] = def->table_types[i];
+        columns[i].name = given ? names[i] : def->table_names[i];
+        columns[i].domain = NULL;
+        columns[i].not_null = columns[i].has_default = columns[i].clock_default = 0;
+    }
+    p->status = db_make_table(p->stmt->db, alias, columns, width, &d->table);
+    d->call->name = def->name;
+    return p->status == DB_OK ? d : NULL;
+}
+
 /* The statement compiled this view or function: replacing or dropping it
  * detaches the entry, which the statement notices before it runs again. */
 static void depend(parser_t *p, db_table_t *t)
@@ -3416,6 +3547,15 @@ db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *ou
         out->returns = def->returns;
         out->returns.name = NULL;
         out->returns.domain = NULL;
+        out->result_sets = def->result_sets;
+        out->table = def->table;
+        out->table_count = def->table_count;
+        for (i = 0; i < def->table_count; i++) {
+            strcpy(out->table_names[i], def->table_names[i]);
+            out->table_types[i] = def->table_types[i];
+            out->table_types[i].name = out->table_names[i];
+            out->table_types[i].domain = NULL;
+        }
         out->body = q.sql + def->body_start;
         out->null_input = def->null_input;
         out->deterministic = def->deterministic;
@@ -3518,6 +3658,10 @@ static int function_call(parser_t *p, db_expr_t *expr)
     if (q.status != DB_OK) {
         /* A parameter's domain needs memory to read; anything else is damage. */
         p->status = q.status == DB_NOMEM ? q.status : db_fail(p->stmt->db, DB_CORRUPT, 0, "invalid stored function");
+        return 1;
+    }
+    if (def->table) {
+        p->status = db_fail(p->stmt->db, DB_TYPE, expr->offset, "a table function is read in FROM, as TABLE (f (...))");
         return 1;
     }
     if (expr->index != def->count) { parse_fail(p, DB_SYNTAX, "wrong number of function arguments"); return 1; }
@@ -3982,11 +4126,21 @@ static void create_trigger(parser_t *p)
     db_free(p->stmt->db, def);
     if (p->status != DB_OK) return;
     while (end > begin && space((unsigned char)p->sql[end - 1])) end--;
-    text = (char *)db_arena_alloc(p->stmt, end - begin + 9);
-    if (!text) { p->status = db_alloc_error(p->stmt->db); return; }
-    memcpy(text, "TRIGGER ", 8);
-    memcpy(text + 8, p->sql + begin, end - begin);
-    text[8 + end - begin] = '\0';
+    /* Triggers of one event fire in the order they were created (T218):
+     * the order, one past the latest, is a comment after TRIGGER, which
+     * the stored definition's parse skips. */
+    {
+        char order[32];
+        size_t n;
+        sprintf(order, "/*%lu*/ ", db_trigger_next_order(p->stmt->db));
+        n = strlen(order);
+        text = (char *)db_arena_alloc(p->stmt, end - begin + 9 + n);
+        if (!text) { p->status = db_alloc_error(p->stmt->db); return; }
+        memcpy(text, "TRIGGER ", 8);
+        memcpy(text + 8, order, n);
+        memcpy(text + 8 + n, p->sql + begin, end - begin);
+        text[8 + n + end - begin] = '\0';
+    }
     p->stmt->view_text = text;
 }
 
@@ -4020,6 +4174,44 @@ static int builtin_function(parser_t *p, const char *name)
     return known;
 }
 
+/* A routine's stored text: prefix, then, when a module defines it, a
+ * comment naming the module (P001), then the definition from begin to
+ * end. *mark: the comment's length. */
+static char *routine_text(parser_t *p, const char *prefix, size_t begin, size_t end, size_t *mark)
+{
+    const char *module;
+    char *text;
+    size_t n;
+    module = p->stmt->db->defining_module;
+    n = strlen(prefix);
+    *mark = module ? strlen(module) + 12 : 0;
+    text = (char *)db_arena_alloc(p->stmt, n + *mark + end - begin + 1);
+    if (!text) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    memcpy(text, prefix, n);
+    if (module) {
+        memcpy(text + n, "/*MODULE ", 9);
+        memcpy(text + n + 9, module, strlen(module));
+        memcpy(text + n + 9 + strlen(module), "*/ ", 3);
+    }
+    memcpy(text + n + *mark, p->sql + begin, end - begin);
+    text[n + *mark + end - begin] = '\0';
+    return text;
+}
+
+/* The module a stored routine belongs to (its name into out), or 0. */
+int db_routine_module(const db_table_t *t, char *out)
+{
+    const char *at, *close;
+    if (!db_is_function(t)) return 0;
+    at = t->view_text + (db_is_procedure(t) ? 10 : 9);
+    if (strncmp(at, "/*MODULE ", 9)) return 0;
+    close = strstr(at + 9, "*/");
+    if (!close || close - (at + 9) >= 64) return 0;
+    memcpy(out, at + 9, (size_t)(close - (at + 9)));
+    out[close - (at + 9)] = '\0';
+    return 1;
+}
+
 /* CREATE [OR REPLACE] FUNCTION name ([IN] p type, ...) RETURNS type
  * [characteristics] RETURN expression (SQL:2023 11.60). The definition is
  * kept as text, like a view's query, and checked by compiling its body. */
@@ -4044,18 +4236,19 @@ static void create_function(parser_t *p)
     def->name = p->stmt->table_name;
     begin = p->start;
     function_signature(p, def);
+    if (p->status == DB_OK && def->table && def->compound) {
+        parse_fail(p, DB_SYNTAX, "a table function's body is RETURN TABLE (query)"); return;
+    }
     if (p->status == DB_OK && def->compound) {
         /* An SQL/PSM body: its syntax now, its statements when it is created. */
         db_routine_t *r;
         db_status_t status;
+        size_t mark;
         p->replacing = NULL;
         end = p->size;
         while (end > begin && (space((unsigned char)p->sql[end - 1]) || p->sql[end - 1] == ';')) end--;
-        text = (char *)db_arena_alloc(p->stmt, end - begin + 10);
-        if (!text) { p->status = db_alloc_error(p->stmt->db); return; }
-        memcpy(text, "FUNCTION ", 9);
-        memcpy(text + 9, p->sql + begin, end - begin);
-        text[9 + end - begin] = '\0';
+        text = routine_text(p, "FUNCTION ", begin, end, &mark);
+        if (!text) return;
         r = (db_routine_t *)db_alloc(p->stmt->db, sizeof(*r));
         if (!r) { p->status = db_alloc_error(p->stmt->db); return; }
         status = db_routine_parse(p->stmt->db, text, 1, r);
@@ -4063,7 +4256,7 @@ static void create_function(parser_t *p)
         db_free(p->stmt->db, r);
         if (status != DB_OK) {
             p->status = status;
-            if (p->stmt->db->error.offset >= 9) p->stmt->db->error.offset += begin - 9;
+            if (p->stmt->db->error.offset >= 9 + mark) p->stmt->db->error.offset += begin - 9 - mark;
             return;
         }
         while (p->status == DB_OK && p->token != TK_END) advance(p);
@@ -4084,19 +4277,32 @@ static void create_function(parser_t *p)
     end = p->token == TK_END ? p->size : p->start;
     while (end > def->body_start && space((unsigned char)p->sql[end - 1])) end--;
     if (end == def->body_start) { parse_fail(p, DB_SYNTAX, "expected a function body"); return; }
-    body = function_body(p, def, p->sql, end);
-    p->replacing = NULL;
-    if (!body) return;
-    memset(&column, 0, sizeof(column));
-    column = def->returns;
-    column.name = "result";
-    column.domain = NULL;
-    add_column(p, &column);
-    text = (char *)db_arena_alloc(p->stmt, end - begin + 10);
-    if (!text) { p->status = db_alloc_error(p->stmt->db); return; }
-    memcpy(text, "FUNCTION ", 9);
-    memcpy(text + 9, p->sql + begin, end - begin);
-    text[9 + end - begin] = '\0';
+    if (def->table) {
+        /* The rows' columns are the entry's. */
+        size_t i;
+        body = table_body(p, def, p->sql, end, (char *)db_bare_name(def->name), NULL, 0);
+        p->replacing = NULL;
+        if (!body) return;
+        for (i = 0; i < def->table_count && p->status == DB_OK; i++) {
+            column = def->table_types[i];
+            column.domain = NULL;
+            add_column(p, &column);
+        }
+    } else {
+        body = function_body(p, def, p->sql, end);
+        p->replacing = NULL;
+        if (!body) return;
+        memset(&column, 0, sizeof(column));
+        column = def->returns;
+        column.name = "result";
+        column.domain = NULL;
+        add_column(p, &column);
+    }
+    {
+        size_t mark;
+        text = routine_text(p, "FUNCTION ", begin, end, &mark);
+        if (!text) return;
+    }
     p->stmt->view_text = text;
 }
 static void search_projections(parser_t *p);
@@ -6313,7 +6519,7 @@ static int view_shape(parser_t *p, const char *name, const char *text, const ds_
         found = q.status == DB_OK && !info && key ? (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key) : NULL;
         from = found ? *found : NULL;
         ok = from && !from->sequence && !db_is_function(from) && !db_is_trigger(from) && !db_is_domain(from) &&
-             !db_is_assertion(from) && !db_is_schema(from) &&
+             !db_is_assertion(from) && !db_is_schema(from) && !db_is_module(from) &&
              !db_transition_table(p->stmt->db, key);
         if (ok) alias = table_alias(&q);
         if (ok && !alias) alias = db_bare_name(key);
@@ -7095,10 +7301,11 @@ static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **sou
         return name;
     }
     if (found && (db_is_function(*found) || db_is_trigger(*found) || db_is_domain(*found) ||
-                  db_is_assertion(*found) || db_is_schema(*found))) {
+                  db_is_assertion(*found) || db_is_schema(*found) || db_is_module(*found))) {
         parse_fail(p, DB_TYPE, db_is_trigger(*found) ? "a trigger is not a table" :
                    db_is_domain(*found) ? "a domain is not a table" :
                    db_is_schema(*found) ? "a schema is not a table" :
+                   db_is_module(*found) ? "a module is not a table" :
                    db_is_assertion(*found) ? "an assertion is not a table" : "a function is not a table");
         return name;
     }
@@ -7352,6 +7559,238 @@ static db_derived_t *unnest_source(parser_t *p, char **alias)
         return NULL;
     }
     unnest_offsets(d->query, &map);
+    return d;
+}
+
+/* Whether a stored function returns a table: FUNCTION name (...) RETURNS
+ * TABLE (...). */
+static int returns_table(parser_t *p, const char *text)
+{
+    parser_t q;
+    size_t depth;
+    if (strncmp(text, "FUNCTION ", 9)) return 0;
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = text + 9;
+    q.size = strlen(q.sql);
+    advance(&q);
+    while (q.status == DB_OK && q.token != TK_LPAREN && q.token != TK_END) advance(&q);
+    for (depth = 0; q.status == DB_OK && q.token != TK_END; advance(&q)) {
+        if (q.token == TK_LPAREN) depth++;
+        else if (q.token == TK_RPAREN && !--depth) break;
+    }
+    advance(&q);
+    if (!take_keyword(&q, "returns") || !keyword(&q, "table")) return 0;
+    advance(&q);
+    return q.status == DB_OK && q.token == TK_LPAREN;
+}
+
+/* The catalog entry of the table function a FROM item calls, name (...)
+ * or TABLE (name (...)); NULL if it calls none. */
+static db_table_t *table_function_follows(parser_t *p)
+{
+    parser_t look;
+    db_info_kind_t info;
+    db_table_t **found;
+    const char *key;
+    char *name;
+    int qualified;
+    if (p->token != TK_NAME) return NULL;
+    look = *p;
+    if (keyword(&look, "table")) {
+        advance(&look);
+        if (look.token != TK_LPAREN) return NULL;
+        advance(&look);
+        if (look.token != TK_NAME) return NULL;
+    }
+    {
+        /* name [. name ...] ( before anything is read. */
+        parser_t scan;
+        scan = look;
+        advance(&scan);
+        while (scan.status == DB_OK && scan.token == TK_DOT) {
+            advance(&scan);
+            if (scan.token != TK_NAME) return NULL;
+            advance(&scan);
+        }
+        if (scan.status != DB_OK || scan.token != TK_LPAREN) return NULL;
+    }
+    info = INFO_NONE;
+    name = qualified_name(&look, &info, &qualified);
+    if (look.status == DB_OK && !qualified) name = resolve_name(&look, name);
+    if (look.status != DB_OK) {
+        /* Memory runs out for the statement; any other error is the
+         * relation's, which reading it reports. */
+        if (look.status == DB_NOMEM) p->status = look.status;
+        else db_clear_error(p->stmt->db);
+        return NULL;
+    }
+    if (info || !name) return NULL;
+    key = name;
+    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+    if (!found || !db_is_function(*found) || db_is_procedure(*found) || !returns_table(p, (*found)->view_text))
+        return NULL;
+    return *found;
+}
+
+/* A table function's call in FROM (T326): name (args) or TABLE (name
+ * (args)) [[AS] alias [(names)]]. The body's query is the derived table;
+ * its parameters are bound from the arguments each time it is
+ * materialized. The arguments are a one-row query of their own, read
+ * as UNNEST reads its operands: like LATERAL, they may read the FROM
+ * items before this one. refs: the arguments' outer references. */
+static db_derived_t *function_source(parser_t *p, db_table_t *entry, char **alias, db_expr_t **refs)
+{
+    size_t begin[DB_MAX_COLUMNS], end[DB_MAX_COLUMNS], n, depth, start, size, i, given;
+    char *names[DB_MAX_COLUMNS], *text, *at;
+    function_def_t *def;
+    db_derived_t *d, *a;
+    db_call_t *call;
+    db_scope_t scope;
+    unnest_map_t map;
+    parser_t q;
+    int table_form;
+    *refs = NULL;
+    start = p->start;
+    table_form = keyword(p, "table");
+    if (table_form) { advance(p); expect(p, TK_LPAREN); }
+    while (p->status == DB_OK && p->token != TK_LPAREN) advance(p);
+    expect(p, TK_LPAREN);
+    n = depth = 0;
+    begin[0] = p->start;
+    while (p->status == DB_OK && p->token != TK_END && !(p->token == TK_RPAREN && !depth && !n && begin[0] == p->start)) {
+        if (p->token == TK_LPAREN || p->token == TK_LBRACKET) depth++;
+        else if (depth && (p->token == TK_RPAREN || p->token == TK_RBRACKET)) depth--;
+        else if (!depth && (p->token == TK_COMMA || p->token == TK_RPAREN)) {
+            if (n == DB_MAX_COLUMNS - 1) { parse_fail(p, DB_LIMIT, "too many function arguments"); return NULL; }
+            end[n] = p->start;
+            if (end[n] == begin[n]) { parse_fail(p, DB_SYNTAX, "expected a function argument"); return NULL; }
+            n++;
+            if (p->token == TK_RPAREN) break;
+            advance(p);
+            begin[n] = p->start;
+            continue;
+        }
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+    if (table_form) expect(p, TK_RPAREN);
+    if (p->status != DB_OK) return NULL;
+    *alias = table_alias(p);
+    given = 0;
+    if (p->status == DB_OK && *alias && p->token == TK_LPAREN) given = derived_names(p, names);
+    if (p->status == DB_OK && !*alias) {
+        *alias = db_arena_copy(p->stmt, db_bare_name(entry->name), strlen(db_bare_name(entry->name)));
+        if (!*alias) p->status = db_alloc_error(p->stmt->db);
+    }
+    if (p->status != DB_OK) return NULL;
+    if (p->replacing && !strcmp(p->replacing, entry->name)) {
+        parse_fail(p, DB_CONSTRAINT, "a function cannot call itself"); return NULL;
+    }
+    /* The definition, read again so each call has its own body. */
+    def = (function_def_t *)db_arena_alloc(p->stmt, sizeof(*def));
+    if (!def) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    def->name = entry->name;
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = entry->view_text + 9;
+    q.size = strlen(q.sql);
+    db_scope_enter(p->stmt->db, &scope, def->name);
+    advance(&q);
+    function_signature(&q, def);
+    db_scope_leave(p->stmt->db, &scope);
+    if (q.status != DB_OK) {
+        p->status = q.status == DB_NOMEM ? q.status : db_fail(p->stmt->db, DB_CORRUPT, 0, "invalid stored function");
+        return NULL;
+    }
+    if (n != def->count) {
+        p->status = db_fail(p->stmt->db, DB_SYNTAX, start, "wrong number of function arguments"); return NULL;
+    }
+    if (given && given != def->table_count) {
+        p->status = db_fail(p->stmt->db, DB_SYNTAX, start, "column names differ in number from the function's columns");
+        return NULL;
+    }
+    depend(p, entry);
+    db_require(p->stmt, entry->name, NULL, PRIV_EXECUTE);
+    if (p->status != DB_OK) return NULL;
+    d = table_body(p, def, q.sql, q.size, *alias, names, given);
+    if (!d) {
+        if (p->status != DB_NOMEM) db_function_error(p->stmt->db, entry->name, start);
+        return NULL;
+    }
+    /* Each argument is assigned to its parameter, as for a scalar call. */
+    call = d->call;
+    call->name = db_arena_copy(p->stmt, entry->name, strlen(entry->name));
+    call->types = (db_column_t *)db_arena_alloc(p->stmt, (def->count + 1) * sizeof(db_column_t));
+    if (!call->name || !call->types) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    memcpy(call->types, def->types, def->count * sizeof(db_column_t));
+    for (i = 0; i < def->count; i++) {
+        db_table_t **domain;
+        db_stmt_t *rules;
+        const char *key;
+        if (!def->types[i].domain) continue;
+        if (!call->domains) {
+            call->domains = (db_stmt_t **)db_arena_alloc(p->stmt, def->count * sizeof(db_stmt_t *));
+            if (!call->domains) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+        }
+        key = def->types[i].domain;
+        domain = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+        if (!domain || !db_is_domain(*domain)) { parse_fail(p, DB_NOT_FOUND, "unknown domain"); return NULL; }
+        p->status = db_domain_rules(p->stmt->db, *domain, &rules);
+        if (p->status != DB_OK) return NULL;
+        if (ds_vec_push(&p->stmt->domain_rules, &rules) != DS_OK) {
+            db_finalize(rules);
+            p->status = db_alloc_error(p->stmt->db);
+            return NULL;
+        }
+        call->domains[i] = rules;
+    }
+    call->count = def->count;
+    call->null_input = def->null_input;
+    if (d->query->uses_clock) p->stmt->uses_clock = 1;
+    if (!n) return d;
+    /* The arguments: (SELECT (a1), (a2), ...), positions mapped back. */
+    size = 32;
+    for (i = 0; i < n; i++) size += end[i] - begin[i] + 6;
+    text = (char *)db_arena_alloc(p->stmt, size);
+    if (!text) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    at = append_word(text, "(SELECT ");
+    map.count = n;
+    map.start = start;
+    for (i = 0; i < n; i++) {
+        at = append_word(at, i ? ", (" : "(");
+        map.at[i] = (size_t)(at - text);
+        map.begin[i] = begin[i];
+        map.size[i] = end[i] - begin[i];
+        at = append_text(at, p->sql + begin[i], end[i] - begin[i], 0);
+        at = append_word(at, ")");
+    }
+    append_word(at, ")");
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = text;
+    q.size = strlen(text);
+    q.query_depth = p->query_depth;
+    q.queries = p->queries;
+    q.scope = p->scope;
+    q.replacing = p->replacing;
+    q.in_function = p->in_function;
+    q.correlate = p->correlate;
+    advance(&q);
+    expect(&q, TK_LPAREN);
+    a = child_source(&q, 0);
+    if (q.status == DB_OK && q.token != TK_END) parse_fail(&q, DB_SYNTAX, "invalid function arguments");
+    p->queries = q.queries;
+    if (q.status != DB_OK) {
+        p->stmt->db->error.offset = unnest_offset(&map, p->stmt->db->error.offset);
+        p->status = q.status;
+        return NULL;
+    }
+    unnest_offsets(a->query, &map);
+    *refs = outer_operands(p, a, NULL);
+    a->call_arguments = 1;
+    d->call_args = a;
+    d->correlated = a->correlated;
     return d;
 }
 
@@ -8239,7 +8678,19 @@ static void from_clause(parser_t *p)
         match_source(p);
         if (p->status != DB_OK) return;
     } else {
-        if (unnest_follows(p) || p->token == TK_LPAREN) {
+        db_table_t *function;
+        function = table_function_follows(p);
+        if (p->status != DB_OK) return;
+        if (function) {
+            /* Its arguments read no other FROM item here, but may read
+             * the queries around this one. */
+            p->correlate = 1;
+            s->left_derived = function_source(p, function, &s->alias, &s->left_refs);
+            p->correlate = 0;
+            if (p->status != DB_OK) return;
+            s->table_name = s->alias;
+            if (!s->left_derived->correlated) s->left_refs = NULL;
+        } else if (unnest_follows(p) || p->token == TK_LPAREN) {
             /* A derived table reads no other FROM item here, but may read
              * the queries around this one. */
             p->correlate = 1;
@@ -8310,6 +8761,7 @@ static void from_clause(parser_t *p)
     }
     while (p->status == DB_OK) {
         int comma, lateral;
+        db_table_t *function;
         memset(&join, 0, sizeof(join));
         join.probe = join.hash_column = DB_NONE;
         /* A comma-separated FROM item is a CROSS JOIN, evaluated left-deep. */
@@ -8346,7 +8798,27 @@ static void from_clause(parser_t *p)
         }
         if (!comma) expect_keyword(p, "join");
         lateral = take_keyword(p, "lateral");
-        if (unnest_follows(p)) {
+        function = p->status == DB_OK ? table_function_follows(p) : NULL;
+        if (p->status != DB_OK) return;
+        if (function) {
+            /* Its arguments read the FROM items before it, as LATERAL
+             * does, but after RIGHT, FULL or NATURAL JOIN only the
+             * queries around. */
+            int closed;
+            closed = join.kind == JOIN_RIGHT || join.kind == JOIN_FULL || join.natural;
+            if (closed && lateral) {
+                parse_fail(p, DB_SYNTAX, "LATERAL cannot follow RIGHT, FULL or NATURAL JOIN"); return;
+            }
+            p->correlate = 1;
+            join.derived = function_source(p, function, &join.alias, &join.lateral_refs);
+            p->correlate = 0;
+            if (p->status != DB_OK) return;
+            join.name = join.alias;
+            if (join.derived->correlated) {
+                join.lateral_stale = 1;
+                join.enclosing = closed;
+            } else join.lateral_refs = NULL;
+        } else if (unnest_follows(p)) {
             /* UNNEST reads the FROM items before it, as LATERAL does, but
              * after RIGHT, FULL or NATURAL JOIN only the queries around. */
             int closed;
@@ -9028,12 +9500,19 @@ static db_set_t *set_expression(parser_t *p, int minimum, const char *label)
     size_t i, by_count;
     char *by[DB_MAX_COLUMNS];
     int precedence, all, matched;
+    /* An input may read what the compound may: the queries around it, the
+     * function's parameters, the routine's variables. */
+    p->correlate = 1;
     if (p->token == TK_LPAREN) {
         advance(p);
         d = child_source(p, 0);
     } else d = child_source(p, 1);
+    p->correlate = 0;
     if (!d) return NULL;
     d->arm_label = label;
+    d->arm_refs = outer_operands(p, d, NULL);
+    if (p->status != DB_OK) return NULL;
+    if (!d->correlated) d->arm_refs = NULL;
     left = set_node(p, db_column_count(d->query));
     if (!left) return NULL;
     left->input = d->query;
@@ -9150,9 +9629,15 @@ static void grouping_query(parser_t *p)
     p->grouping.count = 1;
     p->grouping.depth = p->query_depth + 1;
     left = NULL;
+    p->correlate = 1;
     first = d = child_source(p, 1);
+    p->correlate = 0;
     if (d && (d->query->windowed || d->query->distinct))
         parse_fail(p, DB_SYNTAX, "window functions and DISTINCT are unsupported with grouping sets");
+    if (d && p->status == DB_OK) {
+        d->arm_refs = outer_operands(p, d, NULL);
+        if (!d->correlated) d->arm_refs = NULL;
+    }
     if (d && p->status == DB_OK) {
         d->arm_label = "GROUPING SET";
         left = set_node(p, db_column_count(d->query));
@@ -9163,9 +9648,14 @@ static void grouping_query(parser_t *p)
         p->position = start.position; p->start = start.start; p->end = start.end;
         p->token = start.token; p->number = start.number; p->quoted = start.quoted;
         p->grouping.arm = i;
+        p->correlate = 1;
         d = child_source(p, 1);
+        p->correlate = 0;
         if (!d) break;
         if (p->position != end) { parse_fail(p, DB_ERROR, "grouping set arms differ"); break; }
+        d->arm_refs = outer_operands(p, d, NULL);
+        if (p->status != DB_OK) break;
+        if (!d->correlated) d->arm_refs = NULL;
         d->arm_label = "GROUPING SET";
         d->clone_of = first;
         d->parameters = 0;
@@ -9919,7 +10409,7 @@ static void grant_object(parser_t *p, db_grant_stmt_t *g)
     key = g->object;
     found = key ? (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key) : NULL;
     t = found ? *found : NULL;
-    ok = t && !t->temporary && !db_is_schema(t) && !db_is_trigger(t) && !db_is_assertion(t);
+    ok = t && !t->temporary && !db_is_schema(t) && !db_is_trigger(t) && !db_is_assertion(t) && !db_is_module(t);
     if (ok && g->kind == 'T') ok = !t->sequence && !db_is_function(t) && !db_is_domain(t);
     if (ok && g->kind == 'S') ok = t->sequence != NULL;
     if (ok && g->kind == 'D') ok = db_is_domain(t);
@@ -10249,9 +10739,10 @@ static void procedure_signature(parser_t *p, function_def_t *def)
         else if (take_keyword(p, "parameter")) { expect_keyword(p, "style"); expect_keyword(p, "sql"); }
         else if (take_keyword(p, "dynamic")) {
             expect_keyword(p, "result"); expect_keyword(p, "sets");
-            if (p->status == DB_OK && (p->token != TK_NUMBER || p->number != 0)) {
-                parse_fail(p, DB_SYNTAX, "a procedure returns no result sets"); return;
+            if (p->status == DB_OK && (p->token != TK_NUMBER || p->number > DB_MAX_RESULT_SETS)) {
+                parse_fail(p, DB_SYNTAX, "DYNAMIC RESULT SETS takes a count up to 64"); return;
             }
+            def->result_sets = (size_t)p->number;
             advance(p);
         } else if (take_keyword(p, "new") || take_keyword(p, "old")) {
             expect_keyword(p, "savepoint"); expect_keyword(p, "level");
@@ -10640,8 +11131,15 @@ static db_psm_t *psm_declare(psm_parse_t *m, db_psm_t *block)
         }
         expect_keyword(p, "cursor");
         while (p->status == DB_OK && (keyword(p, "with") || keyword(p, "without"))) {
+            int with;
+            with = keyword(p, "with");
             advance(p);
-            if (!take_keyword(p, "hold")) expect_keyword(p, "return");
+            if (take_keyword(p, "hold")) continue;
+            expect_keyword(p, "return");
+            /* WITH RETURN [TO CALLER | TO CLIENT]: a result set of the
+             * procedure when it is open as the procedure ends (T471). */
+            n->with_return = with;
+            if (with && take_keyword(p, "to") && !take_keyword(p, "caller")) expect_keyword(p, "client");
         }
         expect_keyword(p, "for");
         if (p->status != DB_OK) return NULL;
@@ -11061,7 +11559,23 @@ static db_psm_t *psm_statement(psm_parse_t *m)
         m->r->returns_count++;
     } else if (keyword(p, "create") || keyword(p, "drop") || keyword(p, "alter") || keyword(p, "grant") ||
                keyword(p, "revoke")) {
-        parse_fail(p, DB_SYNTAX, "a routine cannot contain schema statements"); return NULL;
+        /* SQL-schema statements in procedures (T651); a function changes
+         * nothing, its schema included. */
+        if (m->r->function) {
+            parse_fail(p, DB_SYNTAX, "a function cannot contain schema statements"); return NULL;
+        }
+        n->end = scan_span(p, 0, 1);
+        m->r->changes_schema = 1;
+    } else if (keyword(p, "execute")) {
+        /* EXECUTE IMMEDIATE value: a statement made at run time (T652). */
+        advance(p);
+        if (!take_keyword(p, "immediate")) {
+            parse_fail(p, DB_SYNTAX, "a routine runs dynamic SQL with EXECUTE IMMEDIATE"); return NULL;
+        }
+        n->kind = PSM_EXECUTE;
+        n->start = p->start;
+        n->end = scan_span(p, 0, 1);
+        if (p->status == DB_OK && n->end == n->start) { parse_fail(p, DB_SYNTAX, "expected a statement"); return NULL; }
     } else if (keyword(p, "commit") || keyword(p, "rollback") || keyword(p, "start") || keyword(p, "savepoint") ||
                keyword(p, "release")) {
         parse_fail(p, DB_SYNTAX, "a routine cannot end or start transactions"); return NULL;
@@ -11103,6 +11617,7 @@ db_status_t db_routine_parse(db_t *db, const char *text, int body, db_routine_t 
         for (i = 0; i < def->count; i++) def->modes[i] = 1;
     } else procedure_signature(&q, def);
     out->count = def->count;
+    out->result_sets = def->result_sets;
     out->access = def->access;
     out->deterministic = def->deterministic;
     for (i = 0; i < def->count; i++) {
@@ -11154,7 +11669,7 @@ static void create_procedure(parser_t *p)
 {
     db_column_t column;
     char *text;
-    size_t begin, end;
+    size_t begin, end, mark;
     db_routine_t *r;
     db_status_t status;
     p->stmt->kind = ST_CREATE;
@@ -11164,11 +11679,8 @@ static void create_procedure(parser_t *p)
     begin = p->start;
     end = p->size;
     while (end > begin && (space((unsigned char)p->sql[end - 1]) || p->sql[end - 1] == ';')) end--;
-    text = (char *)db_arena_alloc(p->stmt, end - begin + 11);
-    if (!text) { p->status = db_alloc_error(p->stmt->db); return; }
-    memcpy(text, "PROCEDURE ", 10);
-    memcpy(text + 10, p->sql + begin, end - begin);
-    text[10 + end - begin] = '\0';
+    text = routine_text(p, "PROCEDURE ", begin, end, &mark);
+    if (!text) return;
     /* The syntax now; db_procedure_check compiles it when it runs. */
     r = (db_routine_t *)db_alloc(p->stmt->db, sizeof(*r));
     if (!r) { p->status = db_alloc_error(p->stmt->db); return; }
@@ -11177,7 +11689,7 @@ static void create_procedure(parser_t *p)
     db_free(p->stmt->db, r);
     if (status != DB_OK) {
         p->status = status;
-        if (p->stmt->db->error.offset >= 10) p->stmt->db->error.offset += begin - 10;
+        if (p->stmt->db->error.offset >= 10 + mark) p->stmt->db->error.offset += begin - 10 - mark;
         return;
     }
     while (p->status == DB_OK && p->token != TK_END) advance(p);
@@ -11188,14 +11700,140 @@ static void create_procedure(parser_t *p)
     p->stmt->view_text = text;
 }
 
-/* CALL name (arguments) (SQL:2023 15.1) */
+/* A module's catalog entry: "MODULE " and the text after its name. */
+int db_is_module(const db_table_t *t)
+{
+    return t->view_text && !strncmp(t->view_text, "MODULE ", 7);
+}
+
+/* The ';' that ends one of a module's routines: outside parentheses,
+ * BEGIN ... END blocks and CASE ... END; END IF, END LOOP, END WHILE,
+ * END REPEAT and END FOR close statements that opened no block. */
+static size_t routine_end(parser_t *p)
+{
+    parser_t look;
+    size_t depth, blocks;
+    depth = blocks = 0;
+    while (p->status == DB_OK && p->token != TK_END) {
+        if (p->token == TK_LPAREN) depth++;
+        else if (p->token == TK_RPAREN && depth) depth--;
+        else if (p->token == TK_NAME && !p->quoted && !depth) {
+            if (keyword(p, "begin") || keyword(p, "case")) blocks++;
+            else if (keyword(p, "end")) {
+                look = *p;
+                advance(&look);
+                if (keyword(&look, "if") || keyword(&look, "loop") || keyword(&look, "while") ||
+                    keyword(&look, "repeat") || keyword(&look, "for")) *p = look;
+                else {
+                    if (keyword(&look, "case")) *p = look;
+                    if (!blocks) break;
+                    blocks--;
+                }
+            }
+        } else if (p->token == TK_SEMI && !depth && !blocks) break;
+        advance(p);
+    }
+    return p->start;
+}
+
+/* CREATE MODULE name [NAMES ARE charset] [SCHEMA name] [PATH name, ...]
+ * {[DECLARE] {PROCEDURE | FUNCTION} ...;}... END MODULE (SQL/PSM P001).
+ * Its routines are created with it, in its schema, each marked as the
+ * module's; DROP MODULE drops them with it. */
+static void create_module(parser_t *p)
+{
+    db_column_t column;
+    char **elements, **grown, *text;
+    size_t begin, start, end, count;
+    p->stmt->kind = ST_CREATE;
+    p->stmt->no_data = 1;
+    p->stmt->table_name = object_name(p, 1);
+    if (p->status != DB_OK) return;
+    if (strstr(p->stmt->table_name, "*/")) { parse_fail(p, DB_SYNTAX, "a module's name cannot contain */"); return; }
+    begin = p->start;
+    for (;;) {
+        if (take_keyword(p, "names")) {
+            expect_keyword(p, "are");
+            identifier(p);
+        } else if (take_keyword(p, "schema")) identifier(p);
+        else if (take_keyword(p, "path")) {
+            identifier(p);
+            while (p->status == DB_OK && p->token == TK_COMMA) {
+                advance(p);
+                identifier(p);
+            }
+        } else break;
+        if (p->status != DB_OK) return;
+    }
+    elements = NULL;
+    count = 0;
+    while (p->status == DB_OK && !keyword(p, "end")) {
+        if (p->token == TK_END) { parse_fail(p, DB_SYNTAX, "expected END MODULE"); return; }
+        take_keyword(p, "declare");
+        if (keyword(p, "local") || keyword(p, "global") || keyword(p, "temporary")) {
+            parse_fail(p, DB_SYNTAX, "a module's temporary tables are not supported"); return;
+        }
+        if (!keyword(p, "procedure") && !keyword(p, "function")) {
+            parse_fail(p, DB_SYNTAX, "a module contains procedures and functions"); return;
+        }
+        start = p->start;
+        end = routine_end(p);
+        if (p->status != DB_OK) return;
+        if (p->token != TK_SEMI) { parse_fail(p, DB_SYNTAX, "a module's routine ends with ;"); return; }
+        if (count % 8 == 0) {
+            grown = (char **)db_arena_alloc(p->stmt, (count + 8) * sizeof(char *));
+            if (!grown) { p->status = db_alloc_error(p->stmt->db); return; }
+            if (count) memcpy(grown, elements, count * sizeof(char *));
+            elements = grown;
+        }
+        text = (char *)db_arena_alloc(p->stmt, end - start + 8);
+        if (!text) { p->status = db_alloc_error(p->stmt->db); return; }
+        memcpy(text, "CREATE ", 7);
+        memcpy(text + 7, p->sql + start, end - start);
+        text[7 + end - start] = '\0';
+        elements[count++] = text;
+        advance(p);
+    }
+    expect_keyword(p, "end");
+    expect_keyword(p, "module");
+    if (p->status != DB_OK) return;
+    if (!count) { parse_fail(p, DB_SYNTAX, "a module needs a procedure or function"); return; }
+    end = p->token == TK_END ? p->size : p->start;
+    while (end > begin && (space((unsigned char)p->sql[end - 1]) || p->sql[end - 1] == ';')) end--;
+    text = (char *)db_arena_alloc(p->stmt, end - begin + 8);
+    if (!text) { p->status = db_alloc_error(p->stmt->db); return; }
+    memcpy(text, "MODULE ", 7);
+    memcpy(text + 7, p->sql + begin, end - begin);
+    text[7 + end - begin] = '\0';
+    p->stmt->view_text = text;
+    p->stmt->schema_elements = elements;
+    p->stmt->schema_element_count = count;
+    memset(&column, 0, sizeof(column));
+    column.name = "module";
+    column.type = DB_INTEGER;
+    add_column(p, &column);
+}
+
+/* Whether the name token is followed by =>: a named argument. */
+static int named_argument(const parser_t *p)
+{
+    size_t at;
+    if (p->token != TK_NAME) return 0;
+    for (at = p->position; at < p->size && (p->sql[at] == ' ' || p->sql[at] == '\t' || p->sql[at] == '\n' ||
+                                             p->sql[at] == '\r'); at++) {}
+    return at + 1 < p->size && p->sql[at] == '=' && p->sql[at + 1] == '>';
+}
+
+/* CALL name (arguments) (SQL:2023 15.1), positional arguments first,
+ * then any named ones (name => value, T521). */
 static void call_statement(parser_t *p)
 {
     db_stmt_t *s;
     db_table_t **found;
     const char *key;
     db_expr_t *args[DB_MAX_COLUMNS];
-    size_t n;
+    char *names[DB_MAX_COLUMNS];
+    size_t n, i;
     s = p->stmt;
     s->kind = ST_CALL;
     s->call_name = relation_name(p, NULL);
@@ -11209,6 +11847,20 @@ static void call_statement(parser_t *p)
     n = 0;
     while (p->status == DB_OK && p->token != TK_RPAREN) {
         if (n == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many arguments"); return; }
+        names[n] = NULL;
+        if (named_argument(p)) {
+            names[n] = identifier(p);
+            if (!names[n]) return;
+            for (i = 0; i < n; i++)
+                if (names[i] && !strcmp(names[i], names[n])) {
+                    parse_fail(p, DB_SYNTAX, "an argument is named twice"); return;
+                }
+            expect(p, TK_EQ);
+            expect(p, TK_GT);
+            if (p->status != DB_OK) return;
+        } else if (n && names[n - 1]) {
+            parse_fail(p, DB_SYNTAX, "a positional argument follows a named one"); return;
+        }
         args[n] = expression(p, 0);
         if (!args[n]) return;
         n++;
@@ -11218,8 +11870,10 @@ static void call_statement(parser_t *p)
     expect(p, TK_RPAREN);
     if (p->status != DB_OK) return;
     s->call_args = (db_expr_t **)db_arena_alloc(s, (n ? n : 1) * sizeof(*s->call_args));
-    if (!s->call_args) { p->status = db_alloc_error(s->db); return; }
+    s->call_arg_names = (char **)db_arena_alloc(s, (n ? n : 1) * sizeof(*s->call_arg_names));
+    if (!s->call_args || !s->call_arg_names) { p->status = db_alloc_error(s->db); return; }
     memcpy(s->call_args, args, n * sizeof(*args));
+    memcpy(s->call_arg_names, names, n * sizeof(*names));
     s->call_count = n;
 }
 
@@ -11291,6 +11945,17 @@ static void parse_statement(parser_t *pp)
             else take_keyword(&p, "restrict");
         } else if (take_keyword(&p, "schema")) {
             drop_schema(&p);
+        } else if (take_keyword(&p, "module")) {
+            /* DROP MODULE name [RESTRICT | CASCADE]: with its routines. */
+            stmt->kind = ST_DROP;
+            stmt->drop_module = stmt->drop_view = 1;
+            if (take_keyword(&p, "if")) {
+                expect_keyword(&p, "exists");
+                stmt->if_exists = 1;
+            }
+            stmt->table_name = relation_name(&p, NULL);
+            if (take_keyword(&p, "cascade")) stmt->drop_behavior = DROP_CASCADE;
+            else if (take_keyword(&p, "restrict")) stmt->drop_behavior = DROP_RESTRICT;
         } else if (take_keyword(&p, "role")) {
             role_statement(&p, 1);
         } else {
@@ -11375,6 +12040,7 @@ static void parse_statement(parser_t *pp)
         else if (take_keyword(&p, "assertion")) create_assertion(&p);
         else if (take_keyword(&p, "function")) create_function(&p);
         else if (take_keyword(&p, "procedure")) create_procedure(&p);
+        else if (take_keyword(&p, "module")) create_module(&p);
         else if (take_keyword(&p, "trigger")) create_trigger(&p);
         else if (take_keyword(&p, "sequence")) create_sequence(&p);
         else if (keyword(&p, "index") || keyword(&p, "unique")) create_index(&p);

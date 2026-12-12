@@ -1,4 +1,4 @@
-# DSA DB 0.99.2
+# DSA DB 0.99.3
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -44,6 +44,139 @@ a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
 
+### Table functions
+
+```sql
+CREATE FUNCTION staff(d INTEGER)
+  RETURNS TABLE (who VARCHAR(20), wage DECIMAL(10,2))
+  READS SQL DATA
+  RETURN TABLE (SELECT name, pay FROM emp WHERE dept = d);
+
+SELECT * FROM TABLE (staff(10)) AS s;
+SELECT d.title, s.who FROM dept AS d, staff(d.id) AS s;      -- per department
+SELECT d.title, s.who FROM dept AS d LEFT JOIN staff(d.id) AS s ON TRUE;
+```
+
+A function that `RETURNS TABLE (...)` (T326) is read in FROM, as
+`TABLE (f(args))` or `f(args)`, with an optional alias and column names
+(the function's name and columns otherwise). Its arguments may read the
+FROM items before the call, as LATERAL does, and its body runs again
+only when they change. Arguments are assigned to the parameters and rows
+to the declared columns, so types convert and lengths are checked; with
+RETURNS NULL ON NULL INPUT a NULL argument gives no rows. The body is one
+query (`RETURN TABLE (query)` or `RETURN query`); it may use set
+operations, derived tables and other table functions over the
+parameters. information_schema.routines shows data_type `TABLE`, and
+information_schema.parameters lists the columns as OUT.
+
+Set operation inputs read the queries around the compound too:
+`EXISTS (SELECT ... WHERE x = t.a UNION SELECT ... WHERE y = t.b)`
+correlates, as do INTERSECT, EXCEPT, grouping sets and recursive arms.
+
+### Modules
+
+```sql
+CREATE MODULE payroll
+  PROCEDURE raise_pay(IN d INTEGER, IN pct INTEGER) MODIFIES SQL DATA
+    UPDATE emp SET pay = pay * (100 + pct) / 100 WHERE dept = d;
+  FUNCTION payroll_total(d INTEGER) RETURNS DECIMAL(10,2) READS SQL DATA
+    RETURN (SELECT SUM(pay) FROM emp WHERE dept = d);
+END MODULE;
+CALL raise_pay(10, 5);
+DROP MODULE payroll RESTRICT;
+```
+
+A module (SQL/PSM P001) creates its procedures and functions together, in
+its schema, and they are called like any routine; DROP MODULE drops them
+together (RESTRICT refuses while something still uses one), and they
+cannot be dropped or replaced one by one. information_schema.modules and
+routines.module_name describe them.
+
+### Result sets from procedures
+
+```sql
+CREATE PROCEDURE report(IN d INTEGER) READS SQL DATA DYNAMIC RESULT SETS 2
+BEGIN
+  DECLARE totals CURSOR WITH RETURN FOR
+    SELECT dept, COUNT(*) AS n FROM emp GROUP BY dept ORDER BY dept;
+  DECLARE people CURSOR WITH RETURN FOR
+    SELECT name FROM emp WHERE dept = d ORDER BY name;
+  OPEN totals;
+  OPEN people;
+END;
+CALL report(10);            -- two results: totals, then people
+```
+
+A procedure returns the WITH RETURN cursors still open as it ends (T471),
+in the order they opened and at most as many as DYNAMIC RESULT SETS says,
+each from the first row it has not fetched. In C, the first is the CALL
+statement's result after `db_execute` (after the OUT parameters' row,
+when there are OUT parameters), and `db_next_result(stmt)` moves to the
+next until it returns DB_DONE; SQL/CLI's SQLMoreResults does the same, the
+shell prints them one after another, and in Python
+`db.results("CALL report(10)")` returns a list of row lists.
+
+### Named arguments, schema and dynamic statements in procedures
+
+```sql
+CREATE PROCEDURE build(IN n INTEGER) BEGIN
+  DECLARE i INTEGER DEFAULT 0;
+  CREATE TABLE built (x INTEGER PRIMARY KEY, y INTEGER);
+  WHILE i < n DO
+    SET i = i + 1;
+    EXECUTE IMMEDIATE 'INSERT INTO built (x) VALUES (' || CAST(i AS VARCHAR(5)) || ')';
+  END WHILE;
+  UPDATE built SET y = x * 10;
+END;
+CALL build(n => 4);
+```
+
+CALL takes named arguments (`name => value`, T521) after any positional
+ones. A procedure's body may contain SQL-schema statements (T651); its
+statements then compile when they run, since what they name may not
+exist before. `EXECUTE IMMEDIATE value` (T652) runs a statement built at
+run time in the routine's scope: not a query (42601), not transaction
+control (2D000), not NULL (22004), and within the routine's data access
+indication (schema statements need MODIFIES SQL DATA; functions contain
+none). Routines with compound bodies may call each other in cycles
+(T655): a call of a routine not created yet resolves when it runs.
+
+### SQL/CLI
+
+```c
+#include <sqlcli.h>                  /* cc app.c -ldsadb-cli -ldsadb -ldsa -lm */
+SQLHENV env; SQLHDBC dbc; SQLHSTMT stmt; SQLINTEGER id, n; SQLCHAR name[32];
+SQLAllocHandle(SQL_HANDLE_ENV, SQL_NULL_HANDLE, &env);
+SQLAllocHandle(SQL_HANDLE_DBC, env, &dbc);
+SQLConnect(dbc, (SQLCHAR *)"live:/var/lib/app", SQL_NTS, NULL, 0, NULL, 0);
+SQLAllocHandle(SQL_HANDLE_STMT, dbc, &stmt);
+SQLPrepare(stmt, (SQLCHAR *)"SELECT name FROM t WHERE id = ?", SQL_NTS);
+SQLBindParameter(stmt, 1, SQL_PARAM_INPUT, SQL_C_INTEGER, SQL_INTEGER, 0, 0, &id, 0, NULL);
+SQLBindCol(stmt, 1, SQL_C_CHAR, name, sizeof(name), &n);
+id = 7; SQLExecute(stmt);
+while (SQLFetch(stmt) != SQL_NO_DATA) puts((char *)name);
+```
+
+The Call-Level Interface of ISO/IEC 9075-3 over the C API, in its own
+library (`libdsadb-cli.a`, `include/sqlcli.h`), as its routine names are
+the standard's: environment, connection and statement handles;
+SQLConnect (a server name of `:memory:`, `live:DIR`, `reader:DIR`,
+`snapshot:FILE`, `paged:FILE`, or a live directory); SQLPrepare,
+SQLExecute and SQLExecDirect; input parameters bound to C buffers read at
+each execution (CHAR, INTEGER, SMALLINT, DOUBLE, REAL, BIT and BINARY
+buffers to any SQL type, with SQL_NTS and SQL_NULL_DATA indicators);
+SQLNumResultCols, SQLDescribeCol and SQLColAttribute; SQLBindCol,
+SQLFetch and forward-only SQLFetchScroll; SQLGetData in pieces;
+conversions with the standard's SQLSTATEs (01004 truncation, 01S07
+fractional truncation, 22002, 22003, 22018); SQLRowCount; SQLGetDiagRec,
+SQLGetDiagField and SQLError with the engine's SQLSTATEs; autocommit off
+(statements then run in a transaction SQLEndTran ends; disconnecting with
+it open is 25000); SQLGetInfo and SQLGetFunctions; and the catalog
+functions SQLTables, SQLColumns and SQLPrimaryKeys over information_schema.
+Not provided: descriptor handles, data at execution (SQLPutData),
+scrollable cursors, output parameters. `db_column_type` gives a prepared
+result column's type for SQLDescribeCol. tests/sqlcli.c checks it.
+
 ### Latency against SQLite, PostgreSQL and MariaDB
 
 `bench/complete.py --rows 10000` (73 read and write cases, plus durable
@@ -84,8 +217,8 @@ subfeatures by their identifiers (E011, F312, T321-04 ...) with whether
 this version supports them: all of Core SQL and some 130 optional
 features are marked supported, and a feature only when all of its listed
 subfeatures are; the notable gaps (collations, distinct and structured
-types, row types, routine overloading, SQL modules, table functions,
-JSON, XML) are listed as unsupported. `sql_parts` gives the parts of the
+types, row types, routine overloading, SQL modules, JSON, XML) are
+listed as unsupported. `sql_parts` gives the parts of the
 standard, `sql_implementation_info` the DBMS name and version,
 identifier case, default isolation and null collation, and `sql_sizing`
 the limits (identifiers of 63 bytes, 64 columns in a table or a select
@@ -1326,8 +1459,8 @@ change data. AFTER triggers run INSERT, UPDATE, DELETE or MERGE
 statements, or SIGNAL, once the statement's changes and its referential
 actions are done: row triggers for every changed row, including rows that
 cascading foreign keys changed, and statement triggers for the
-statement's own table. Triggers of one timing fire in name order, each for
-all its rows in turn. MERGE fires the triggers of the events its clauses
+statement's own table. Triggers of one timing fire in the order they
+were created (name order until 0.99.3), each for all its rows in turn. MERGE fires the triggers of the events its clauses
 cause, and `INSERT ... ON CONFLICT DO UPDATE` runs BEFORE INSERT on every
 proposed row, then BEFORE UPDATE and UPDATE triggers for rows it updates.
 `UPDATE OF columns` fires when the SET list names one of them (referential

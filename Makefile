@@ -20,7 +20,7 @@ PYTHON_SUFFIX ?= $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_con
 PYTHON_MODULE = $(BUILD_DIR)/python/dsadb$(PYTHON_SUFFIX)
 
 .PHONY: all test check-headers test-differential test-python python bench bench-complete clean install deps
-all: $(BUILD_DIR)/libdsadb.a $(BUILD_DIR)/libdsadb.so $(BUILD_DIR)/dsadb
+all: $(BUILD_DIR)/libdsadb.a $(BUILD_DIR)/libdsadb.so $(BUILD_DIR)/dsadb $(BUILD_DIR)/libdsadb-cli.a
 
 $(BUILD_DIR):
 	mkdir -p $@
@@ -35,6 +35,18 @@ $(BUILD_DIR)/libdsadb.a: $(OBJECTS)
 
 $(BUILD_DIR)/libdsadb.so: $(OBJECTS)
 	$(CC) $(LDFLAGS) -shared -o $@ $^ $(DSA_LIBS)
+
+# SQL/CLI (ISO/IEC 9075-3) routines: a library of their own, as their
+# names are the standard's (SQLConnect, SQLFetch, ...).
+$(BUILD_DIR)/sqlcli.o: src/sqlcli.c include/sqlcli.h include/db.h Makefile | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -fPIC -Iinclude -c $< -o $@
+
+$(BUILD_DIR)/libdsadb-cli.a: $(BUILD_DIR)/sqlcli.o
+	$(AR) rcs $@ $^
+
+$(BUILD_DIR)/test-sqlcli: tests/sqlcli.c $(BUILD_DIR)/libdsadb-cli.a $(BUILD_DIR)/libdsadb.a include/sqlcli.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -o $@ tests/sqlcli.c $(BUILD_DIR)/libdsadb-cli.a $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
 
 $(BUILD_DIR)/dsadb: src/cli.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
@@ -105,8 +117,9 @@ test-python: all $(PYTHON_MODULE)
 check-headers: | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude -c tests/header.c -o $(BUILD_DIR)/header.o
 
-test: all check-headers $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-db $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash $(BUILD_DIR)/embedded
+test: all check-headers $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-db $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash $(BUILD_DIR)/embedded $(BUILD_DIR)/test-sqlcli
 	./$(BUILD_DIR)/test-db
+	./$(BUILD_DIR)/test-sqlcli
 	./$(BUILD_DIR)/test-sort-io
 	./$(BUILD_DIR)/test-snapshot-io
 	./$(BUILD_DIR)/test-live-io
@@ -176,6 +189,8 @@ install: all
 	install -m 0755 $(BUILD_DIR)/libdsadb.so $(DESTDIR)$(PREFIX)/lib/libdsadb.so
 	install -m 0644 $(BUILD_DIR)/libdsadb.a $(DESTDIR)$(PREFIX)/lib/libdsadb.a
 	install -m 0644 include/db.h $(DESTDIR)$(PREFIX)/include/db.h
+	install -m 0644 $(BUILD_DIR)/libdsadb-cli.a $(DESTDIR)$(PREFIX)/lib/libdsadb-cli.a
+	install -m 0644 include/sqlcli.h $(DESTDIR)$(PREFIX)/include/sqlcli.h
 
 clean:
 	rm -rf $(BUILD_DIR)
