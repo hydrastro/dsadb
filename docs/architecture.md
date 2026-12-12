@@ -85,14 +85,35 @@ the public API remains opaque so those internals can evolve.
 
 ## Latency paths
 
-Filters run through `db_test`: on first use a program is matched against
-a conjunction of comparisons of leaf operands (column, parameter, outer
-reference, literal); while the operands are INTEGERs the terms are
-evaluated directly, and only TRUE passes, so NULL rejects. Paged readers
-keep decoded blocks in an LRU charged to the memory budget; a cursor pins
-the block it reads, unpinned blocks are released above a quarter of the
-limit and before any allocation would fail. Sorting orders pointers to
-records with a stable merge sort and then permutes the records in place.
+Filters run through `db_test`. On first use `fast_examine` matches the
+program against fast terms (comparisons, BETWEEN, IS [NOT] NULL, LIKE,
+uncorrelated IN, arithmetic of two leaves, SUBSTRING/UPPER/LOWER of
+leaves, under AND, OR and NOT) and records the predicate's shape. The
+commonest shapes (`fast_simple`) are decided in `db_test` itself from
+operands resolved then: 1 column vs parameter or literal, 4 column
+BETWEEN two of them, 5 leaf op leaf vs leaf; `db_test_program` takes 2
+(LIKE a parsed literal pattern), 3 (IN over a query's INTEGER bits) and
+every other fast term, and hands anything else, including every error,
+to the interpreter. Only TRUE passes, so NULL rejects. The shape fields
+are a few bytes, as every program carries them: memory-budget tests
+depend on program size.
+
+INTEGER expressions compile to register programs (`db_reg_run`); the
+aggregate loops call them directly. `accumulate` decides each
+aggregate's shape once (`aggregate_shape`): COUNT(*), and COUNT, SUM,
+MIN and MAX of an INTEGER column, fold inline. `global_group` and
+`joined_next` iterate a resident table's slots themselves when the scan
+is plain (`plain_scan`), applying the filter per slot, as `left_next`
+and `source_next` would. The top-N set (`best_*` in select.c) pools
+tuples and heaps their slots. Single-row INSERT (`fast_insert`) and
+unjournaled UPDATE (`mutate_in_place`) check at run time that nothing
+(triggers, checks, indexes, keys, a disk table) needs the general path.
+
+Paged readers keep decoded blocks in an LRU charged to the memory budget;
+a cursor pins the block it reads, unpinned blocks are released above a
+quarter of the limit and before any allocation would fail. Sorting uses
+radix passes for INTEGER keys and otherwise a stable merge sort of
+pointers, then permutes the records in place.
 
 ## Collections
 

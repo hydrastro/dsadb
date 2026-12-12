@@ -481,6 +481,33 @@ static db_status_t check_set(db_t *db, checker_t *k, db_set_t *set, int depth)
     return status;
 }
 
+static int set_incomplete(const db_set_t *set, int depth);
+
+/* Whether s or a statement inside it could not record a requirement. */
+static int incomplete(const db_stmt_t *s, int depth)
+{
+    const db_derived_t *d;
+    if (!s || depth > 64) return 0;
+    if (s->auth_failed) return 1;
+    for (d = s->sources; d; d = d->next)
+        if (incomplete(d->query, depth + 1)) return 1;
+    return incomplete(s->insert_source, depth + 1) || set_incomplete(s->compound, depth + 1);
+}
+
+static int set_incomplete(const db_set_t *set, int depth)
+{
+    if (!set || depth > 64) return 0;
+    return incomplete(set->input, depth + 1) || set_incomplete(set->left, depth + 1) ||
+           set_incomplete(set->right, depth + 1);
+}
+
+/* After compiling: a requirement that could not be recorded fails the
+ * statement now, as the allocation failure it is, rather than every run. */
+db_status_t db_requirements_recorded(db_stmt_t *s)
+{
+    return incomplete(s, 0) ? db_alloc_error(s->db) : DB_OK;
+}
+
 /* Before a statement runs: every privilege it needs is held. A statement
  * that passed keeps passing until auth_serial changes. */
 db_status_t db_check_privileges(db_stmt_t *s)

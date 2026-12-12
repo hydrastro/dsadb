@@ -4,7 +4,6 @@
 #include "db.h"
 #include <dsa/core/allocators.h>
 #include <dsa/structures/vec.h>
-#include <dsa/structures/min_max_heap.h>
 #include <dsa/structures/swiss_map.h>
 #include <dsa/structures/rh_map.h>
 #include <limits.h>
@@ -256,6 +255,12 @@ typedef struct db_table {
     ds_vec_t foreign_keys;         /* db_foreign_key_t *, this table as the child. */
     ds_vec_t indexes;              /* db_index_t * */
     struct db_key_order *key_order; /* Ordered key view (keyorder.c), or NULL. */
+    /* A derived table whose rows all come from blocks freed together
+     * (db.c): the blocks, the free room in the newest, and its size. */
+    int rows_in_blocks;
+    void *row_blocks;
+    char *row_cursor;
+    size_t row_room, row_block_bytes;
 } db_table_t;
 
 /* The INTEGER primary keys of a resident table in ascending order, built
@@ -518,11 +523,19 @@ typedef struct db_operand_links {
  * columns, parameters, outer references and literals runs without the
  * interpreter while its operands are INTEGERs. Each term names the code
  * positions of its operands; db_test recognizes the shape on first use. */
-#define DB_FAST_TERMS 4
+#define DB_FAST_TERMS 16
 
 typedef struct db_fast_term {
-    int op;                        /* OP_EQ..OP_GE, OP_BETWEEN[_SYMMETRIC], OP_IS_[NOT_]NULL */
+    int op;                        /* OP_EQ..OP_GE, OP_BETWEEN[_SYMMETRIC], OP_IS_[NOT_]NULL: operands are
+                                    * code positions; OP_AND, OP_OR, OP_NOT: terms */
     size_t operand[3];
+    int wild;                      /* A comparison reading an outer reference or a variable. */
+    int computed;                  /* EQ .. GE with a computed operand; operand[k] is its last code
+                                    * position and kind[k] says what it is (value.c). */
+    unsigned char kind[2];
+    /* LIKE with a literal pattern: its shape, parsed once (value.c). */
+    unsigned char like_shape;
+    size_t like_x, like_y;
 } db_fast_term_t;
 
 typedef struct db_program {
@@ -531,10 +544,27 @@ typedef struct db_program {
     int condition;
     int lazy;
     db_operand_links_t *links;
-    int fast_state;                /* 0 unexamined, 1 fast conjunction, 2 interpreted */
+    int fast_state;                /* 0 unexamined, 1 fast predicate, 2 interpreted */
+    size_t fast_root;              /* The predicate's top term. */
     int int_state;                 /* 0 unexamined, 1 INTEGER program, 2 general */
     size_t fast_count;
     db_fast_term_t fast[DB_FAST_TERMS];
+    /* A predicate that is one comparison, or an AND or OR of comparisons
+     * only: its op (OP_AND for one) and the comparisons, in order. */
+    int fast_chain;
+    int fast_eager;                /* Arithmetic may fail: every term runs, as the interpreter runs them. */
+    int fast_simple;               /* One comparison of a column with a parameter or literal. */
+    /* The leaves of a fast_simple shape (value.c), each a column (kind 0),
+     * a parameter (1) or a literal's code position (2); the outcome when
+     * the left side is less, equal or greater; shape 5's operator. Small,
+     * as every program carries them. */
+    unsigned char simple_kind[3], simple_pass[3], simple_arith;
+    unsigned int simple_leaf[3];
+    size_t fast_leaf_count;
+    size_t fast_leaves[DB_FAST_TERMS];
+    /* An INTEGER program compiled to register operations (value.c): 0
+     * until tried, then the code, or the program itself when it cannot be. */
+    void *regs;
 } db_program_t;
 
 typedef struct db_stage_filter {
@@ -576,6 +606,10 @@ typedef struct db_aggregate {
     db_program_t *argument;        /* NULL for COUNT(*). */
     db_program_t *filter;
     struct db_ordered *ordered;    /* LISTAGG and the ordered-set functions. */
+    /* How accumulate folds a row (select.c): 0 until decided, then one of
+     * its AGG_FAST shapes; fast_column is the INTEGER column it reads. */
+    int fast;
+    size_t fast_column;
 } db_aggregate_t;
 
 /* An ordered aggregate sorts (keys..., ordinal, value, extra) per group.
@@ -669,7 +703,20 @@ typedef struct db_derived {
     db_expr_t *system_bounds[2];
     struct db_program *system_programs[2];
     size_t system_start, system_end;
+    /* ANY and ALL over INTEGERs only: the sorted non-NULL values. */
+    long *int_keys;
+    size_t int_count;
+    /* The same keys as bits from int_base, when they span few values. */
+    unsigned char *int_bits;
+    long int_base;
+    unsigned long int_span;
 } db_derived_t;
+
+/* Whether x is among d's INTEGER keys, when d->int_bits holds them. */
+#define db_int_member(d, x) \
+    ((x) >= (d)->int_base && (unsigned long)(x) - (unsigned long)(d)->int_base < (d)->int_span && \
+     ((d)->int_bits[((unsigned long)(x) - (unsigned long)(d)->int_base) / 8] & \
+      (1U << (((unsigned long)(x) - (unsigned long)(d)->int_base) % 8))))
 
 enum { SYSTEM_TIME_NONE, SYSTEM_TIME_AS_OF, SYSTEM_TIME_FROM, SYSTEM_TIME_BETWEEN, SYSTEM_TIME_ALL };
 enum { DROP_RESTRICT = 1, DROP_CASCADE = 2 };
@@ -776,6 +823,7 @@ typedef struct db_join {
      * prefix into a hidden slot past the joined row's columns. */
     struct db_join_computed *computed;
     struct db_stmt *probe_scan;    /* Paged primary-key probes through the block cache. */
+    int keys_decide;               /* ON is the one equality its probe matches exactly. */
 } db_join_t;
 
 typedef struct db_join_computed {
@@ -993,6 +1041,10 @@ typedef struct db_column_change {
     size_t generated_at;
 } db_column_change_t;
 
+/* Size classes of reused blocks: 16-byte steps up to 512 bytes. */
+#define DB_BLOCK_CLASSES 32
+#define DB_BLOCK_CACHE_LIMIT 1048576
+
 typedef struct db_change {
     db_kind_t kind;
     db_column_change_t *shape;
@@ -1005,6 +1057,8 @@ typedef struct db_change {
     int restart_identity, full_table_image;
     int constraint;                  /* ADD/DROP CONSTRAINT: DB_CONSTRAINT_CHECK, ... */
     ds_vec_t items;                 /* db_edit_t for UPDATE/DELETE, row pointers for live INSERT */
+    int keys_kept;                  /* UPDATE: no edit can change a primary key. */
+    int unjournaled;                /* Nothing reads the change after it is applied. */
     db_sequence_t *saved;           /* ALTER SEQUENCE and identity changes: the prior state. */
 } db_change_t;
 
@@ -1084,6 +1138,11 @@ struct db {
     struct db_transition *transitions; /* Transition tables in scope. */
     int uncertain;
     size_t used;
+    /* Released small blocks kept for reuse, by size class (memory.c),
+     * when the default allocator serves: rows and their versions come
+     * and go in the thousands. Not counted in used. */
+    void *block_cache[DB_BLOCK_CLASSES];
+    size_t block_cache_bytes;
     size_t foreign_keys;            /* Constraints held by tables, live or dropped. */
     size_t peak;
     size_t statements;
@@ -1198,9 +1257,18 @@ struct db_stmt {
     size_t hybrid_width, hybrid_cursor;
     int hybrid_phase;
     size_t run_text_bytes;
+    char *run_cursor;                /* Free room in the newest run_text block. */
+    size_t run_room;
     int owns_heap_text;
     db_value_t *tie_row;
-    ds_min_max_heap_t best;
+    /* The top-N set: its tuples in a pool, a binary max-heap of their
+     * pool slots ordered by the ORDER BY and then by arrival, and once the
+     * input ends the same slots sorted ascending, read from best_next. */
+    char *best_pool;
+    size_t *best_heap;
+    unsigned long *best_seq;
+    size_t best_count, best_room, best_bytes, best_next;
+    unsigned long best_arrivals;
     ds_swiss_map_t output_set;
     /* A sorted DISTINCT first drops repeats it finds in a bounded set. */
     ds_swiss_map_t distinct_filter;
@@ -1223,6 +1291,7 @@ struct db_stmt {
     db_value_t page_lo_value, page_hi_value;
     unsigned char page_columns[DB_MAX_COLUMNS];
     int page_lo_open, page_hi_open, page_key_symmetric;
+    int range_decides;             /* The WHERE is exactly the primary key bounds above. */
     int page_own;                  /* The cursor takes decoded rows: no block cache. */
     size_t scan_first, scan_end;
     char *plan;
@@ -1252,6 +1321,11 @@ struct db_stmt {
     int query_probed;
     size_t probe_keys;
     int probe_row_id, probe_exact;
+    /* INSERT ... VALUES of one row into a plain table (db.c fast_insert):
+     * 0 unexamined, 1 that shape, 2 not, for the table's version. */
+    int fast_insert;
+    unsigned long fast_insert_version;
+    int where_checked;             /* joined_next applied the WHERE to the row it returned. */
     size_t *probe_slots, probe_count;
     size_t point_row;
     int integer_point_api;
@@ -1279,6 +1353,10 @@ struct db_stmt {
      * change is published, and serves the owned copies as the result. */
     int returning;
     ds_vec_t returned;             /* db_value_t *, result_width cells each */
+    /* An UPDATE in place (mutation.c): the new values of the SET columns,
+     * row by row, and the rows' slots, until they are written. */
+    db_value_t *update_cells;
+    size_t *update_slots, update_room;
     int auto_key;                  /* INSERT omits the INTEGER primary key. */
     int identity_fill;             /* INSERT generates the identity column. */
     char *view_text;               /* CREATE VIEW: the stored query source. */
@@ -1371,6 +1449,13 @@ struct db_stmt {
      * nested statements share them, function and view bodies do not. */
     const struct db_psm_var *routine_scope;
     struct db_call *psm_calls;     /* Calls of SQL/PSM functions, whose caches reset with it. */
+    int plain_scan;                /* 0 not yet known, 1 a whole resident table in slot order, 2 another scan. */
+    int order_done;                /* The key cursor reads rows in the ORDER BY order: stream them. */
+    /* A streaming SELECT may hand each output row to a sink instead of
+     * the batch: DB_OK to go on, DB_DONE to stop, or an error. */
+    db_status_t (*sink)(void *user, const db_value_t *values);
+    void *sink_user;
+    size_t vector_count, vector_capacity; /* The result vectors kept across executions. */
     /* CALL: the procedure, its arguments, and the OUT values it returns. */
     char *call_name;
     db_expr_t **call_args;
@@ -1404,6 +1489,9 @@ struct db_stmt {
     size_t *auto_slots;
     db_table_t *left_copy;         /* A paged left table's rows for its automatic index. */
     int auto_unavailable;          /* The copy did not fit: scan pages this execution. */
+    /* The index holds exactly the rows passing every other WHERE term, and
+     * the query is a plain EXISTS: a key's presence answers it (db.c). */
+    int auto_exact;
     /* Computed keys that are constant for one execution, such as
      * `id = ? + 1` or `k = outer.id * 3`, are evaluated when it starts. */
     db_program_t *lookup_program, *auto_program;
@@ -1426,6 +1514,8 @@ struct db_stmt {
     size_t window_base, window_width;
     ds_vec_t window_rows;          /* window_width cells per buffered row */
     db_text_block_t *window_text;
+    char *window_cursor;            /* Free room in the newest window_text block. */
+    size_t window_room;
     db_value_t *stack;
     db_vector_t *vectors;
     db_batch_t batch;
@@ -1450,6 +1540,8 @@ int db_unify_types(int *type, int other);
 db_status_t db_eval_values_row(db_stmt_t *s, size_t index, db_value_t *out);
 db_status_t db_values_types(db_stmt_t *s);
 int db_is_temporal(int type);
+#define db_is_temporal(type) ((type) == DB_DATE || (type) == DB_TIME || (type) == DB_TIMESTAMP || \
+                             (type) == DB_TIME_TZ || (type) == DB_TIMESTAMP_TZ)
 db_value_t db_zone_local(const db_value_t *v);
 db_value_t db_clock_value(db_t *db, db_type_t type, db_temporal_t utc);
 int db_temporal_zoned(const char *str, size_t size, int dated);
@@ -1484,6 +1576,8 @@ db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
                                  const db_value_t *args, db_value_t *out);
 int db_is_numeric(int type);
 int db_is_wide(int type);
+#define db_is_wide(type) ((type) == DB_BIGINT || (type) == DB_DECIMAL)
+#define db_is_numeric(type) ((type) == DB_INTEGER || db_is_wide(type) || (type) == DB_DOUBLE)
 void db_widen(db_value_t *value, int type);
 db_status_t db_parse_number(db_t *db, const char *str, size_t size, int negative,
                             db_type_t type, size_t offset, db_value_t *out);
@@ -1660,6 +1754,7 @@ db_status_t db_alloc_error(db_t *db);
 void *db_alloc(db_t *db, size_t size);
 void *db_calloc(db_t *db, size_t count, size_t size);
 void db_free(db_t *db, void *pointer);
+void db_flush_block_cache(db_t *db);
 char *db_copy(db_t *db, const char *text, size_t size);
 void db_memory_init(db_t *db);
 void *db_arena_alloc(db_stmt_t *stmt, size_t size);
@@ -1709,8 +1804,23 @@ db_status_t db_compile(db_stmt_t *stmt);
 db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound);
 db_status_t db_eval(db_stmt_t *stmt, const db_program_t *program,
                      const db_value_t *row, db_value_t *out);
+db_status_t db_eval_program(db_stmt_t *stmt, const db_program_t *program,
+                            const db_value_t *row, db_value_t *out);
 /* DB_ROW when a filter program is TRUE for the row, DB_DONE otherwise. */
 db_status_t db_test(db_stmt_t *stmt, db_program_t *program, const db_value_t *row);
+db_status_t db_test_program(db_stmt_t *s, db_program_t *p, const db_value_t *row);
+/* 0 when row fails program's filter whatever its outer references hold. */
+int db_may_pass(db_stmt_t *stmt, db_program_t *program, const db_value_t *row);
+int db_must_pass(db_stmt_t *stmt, db_program_t *program, const db_value_t *row);
+int db_auto_filter_exact(db_program_t *program, size_t column, size_t slot);
+int db_exists_indexable(const db_derived_t *d);
+int db_auto_exists(const db_derived_t *d, const db_value_t *key);
+/* Drop a program's compiled form, which its types no longer match. */
+void db_program_uncompile(db_t *db, db_program_t *program);
+/* Run a compiled INTEGER program: 1 with the value or *status an error,
+ * 0 when the general interpreter must evaluate it. */
+int db_reg_run(db_stmt_t *s, const db_program_t *p, const void *compiled, const db_value_t *row,
+               long *out, unsigned char *out_type, db_status_t *status);
 /* Row comparison: 1 TRUE, 0 FALSE, -1 UNKNOWN. */
 int db_row_test(const db_value_t *left, const db_value_t *right, size_t width, db_op_t comparison);
 /* Release unpinned decoded page blocks until bytes fit the memory budget. */
@@ -1745,6 +1855,7 @@ extern const size_t db_case_lower_runs, db_case_upper_runs;
 int db_unicode_category(unsigned long cp);
 /* Intervals (src/interval.c): u.num holds months or seconds with six places. */
 int db_is_interval(int type);
+#define db_is_interval(type) ((type) == DB_INTERVAL_YM || (type) == DB_INTERVAL_DT)
 int db_interval_minutes(const db_value_t *v, long *minutes);
 int db_interval_class(int qualifier);
 size_t db_format_interval(const db_value_t *v, char *out);
@@ -1864,9 +1975,24 @@ void db_auth_changed(db_t *db);
 void db_require(db_stmt_t *s, const char *object, const char *column, int privilege);
 void db_require_as(db_stmt_t *s, const char *object, const char *column, int privilege, const char *key);
 db_status_t db_check_privileges(db_stmt_t *s);
+db_status_t db_requirements_recorded(db_stmt_t *s);
 db_status_t db_check_owner(db_t *db, const char *key);
 db_status_t db_check_role(db_t *db, const char *role);
 db_status_t db_authorization(db_stmt_t *s);
+
+/* The hash of an integral numeric value that fits in a long, whatever its
+ * type: INTEGER, BIGINT, DECIMAL with a zero fraction or DOUBLE. */
+#define DB_LONG_HASH(v) ((((unsigned long)(v)) ^ (((unsigned long)(v)) >> 16 >> 16)) & 0xFFFFFFFFUL)
+
+/* A sort record for radix passes (spill.c): its key and where it is. */
+typedef struct db_keyed {
+    unsigned long key;
+    void *record;
+} db_keyed_t;
+
+/* A DSA vector's fields, read without a call in the hottest loops. */
+#define DB_VSIZE(v) ((v)->size)
+#define DB_VDATA(v) ((void *)(v)->data)
 
 /* SQL/PSM (SQL:2023 Part 4): SQL-invoked procedures, compound statements
  * and their control statements (routine.c; parsed by sql.c). A routine's
@@ -1951,6 +2077,8 @@ const db_value_t *db_variable(const db_t *db, size_t slot);
 /* Read a stored procedure: its signature, and its body when body. */
 db_status_t db_routine_parse(db_t *db, const char *text, int body, db_routine_t *out);
 void db_routine_label(db_routine_t *r, const char *name);
+/* db_reset that keeps the result vectors for an internal re-execution. */
+void db_reset_keep(db_stmt_t *stmt);
 void db_routine_free(db_t *db, db_routine_t *r);
 /* Prepare SQL whose free names may be the scope's variables. */
 db_status_t db_prepare_scoped(db_t *db, const char *sql, const db_psm_var_t *scope, db_stmt_t **out);
@@ -2067,6 +2195,17 @@ void db_regex_cache_clear(db_t *db);
 db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
                            const db_value_t *args, int *out);
 db_status_t db_hold_text(db_t *db, db_value_t *cells, size_t width, db_text_block_t **owner);
+/* Sort records whose rows hold their keys at slot[0..keys): stable radix
+ * passes in the order db_compare_values gives INTEGERs and strings of up
+ * to six bytes, NULLs as nulls_first asks; 0 for any other key value. */
+int db_radix_keys(db_keyed_t *items, size_t n, db_keyed_t *scratch, const size_t *slot,
+                  const int *descending, const int *nulls_first, size_t keys);
+/* As db_hold_text into s->run_text, bump-allocated from shared blocks. */
+db_status_t db_hold_run_text(db_stmt_t *s, db_value_t *cells, size_t width);
+/* As db_hold_text, from blocks of 4 KiB or more: *cursor and *room keep
+ * the newest block's free part, *bytes (if given) counts what is held. */
+db_status_t db_hold_text_bump(db_t *db, db_value_t *cells, size_t width, db_text_block_t **owner,
+                              char **cursor, size_t *room, size_t *bytes);
 void db_free_text(db_t *db, db_text_block_t **owner);
 void db_rewind_text(db_stmt_t *s);
 size_t db_disk_boundary(db_table_t *table, const db_value_t *bound, int upper, int open);
@@ -2097,6 +2236,7 @@ db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins, const 
 db_status_t db_scalar(db_stmt_t *s, const db_instruction_t *ins,
                       const db_value_t *args, db_value_t *out);
 void db_value_clear(db_value_t *value);
+#define db_value_clear(value) memset((value), 0, sizeof(db_value_t))
 void db_value_release(db_t *db, db_value_t *value);
 db_status_t db_make_table(db_t *db, const char *name, const db_column_t *columns,
                           size_t width, db_table_t **out);
@@ -2139,6 +2279,7 @@ db_status_t db_create_table(db_t *db, const char *name, const db_column_t *colum
                             db_table_t **out);
 db_value_t db_row_id_value(unsigned long id);
 db_row_slot_t *db_slot(db_table_t *table, size_t position);
+#define db_slot(table, position) ((db_row_slot_t *)(table)->rows.data + (position))
 void db_row_destroy(db_t *db, db_value_t *row, size_t width);
 void db_table_destroy(db_t *db, db_table_t *table);
 

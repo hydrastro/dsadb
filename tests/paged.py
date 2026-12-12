@@ -236,7 +236,7 @@ def main(folder):
                "GROUP BY a.id HAVING ROW_ID(a)=256")
         proc = run(*location, "--paged", *budget, "--scan-stats", sql=sql)
         assert proc.stdout.splitlines()[1:] == ["256\tedited twice\t1"]
-        assert counter(proc, "base_rows") <= 512
+        assert counter(proc, "base_rows") <= 512, proc.stderr
         for mode in ("RIGHT", "FULL"):
             sql = (f"SELECT g.value,t.id,ROW_ID(t) FROM generate_series(255,259) g {mode} "
                    "JOIN t ON g.value=t.id AND t.id<>258")

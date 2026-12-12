@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -105,6 +106,8 @@ db_status_t db_live_sequence(db_t *db, db_table_t *owner, const db_sequence_t *s
     return DB_OK;
 }
 
+static void log_shrink(db_t *db, int on);
+
 db_status_t db_checkpoint(db_t *db)
 {
     ds_status_t rc;
@@ -118,7 +121,9 @@ db_status_t db_checkpoint(db_t *db)
     if (db->readers) return db_fail(db, DB_BUSY, 0, "finish read cursors before checkpoint");
     status = wal_open(db);
     if (status != DB_OK) return status;
+    log_shrink(db, 1);
     rc = ds_wal_store_checkpoint(&db->live->wal);
+    log_shrink(db, 0);
     return rc == DS_OK ? DB_OK : db_store_error(db, rc);
 }
 
@@ -224,6 +229,147 @@ static db_status_t attach(db_t *db, ds_page_store_t *store, int *fd)
     return DB_OK;
 }
 
+/* The log keeps its blocks. A log restart after a checkpoint truncates it
+ * logically only, and the file grows in zeroed runs of LOG_GROWTH pages,
+ * so commits overwrite blocks the file already has: a sync then skips the
+ * file system's allocation and size updates, about a third of an
+ * appending sync's time here. Reading past the logical end, as recovery
+ * does after a reopen, is safe: DSA's WAL ends the log at the first page
+ * that is not a checksummed group header of the current epoch and
+ * transaction, which zeros, older epochs' pages and DSA DB's own pages
+ * (they begin with their magic) are not. */
+#define LOG_GROWTH 256UL
+
+typedef struct reuse_log {
+    ds_page_store_t inner;          /* The POSIX store; it owns the descriptor. */
+    db_t *db;
+    int fd;
+    unsigned long count, physical;  /* Logical pages, and pages the file holds. */
+    int shrink;                     /* An explicit CHECKPOINT: truncation frees blocks. */
+} reuse_log_t;
+
+static char log_zeros[65536];
+
+/* Zeros from the file's end to the end of the run holding page. A full
+ * device leaves the file to grow by the page alone; another failure fails
+ * the write, as a failed page write would. Zeros only ever cover pages
+ * this handle has not written: the log writes at most one run ahead. */
+static ds_status_t log_grow(reuse_log_t *r, unsigned long page)
+{
+    unsigned long end;
+    off_t at, stop;
+    size_t n;
+    ssize_t done;
+    end = (page / LOG_GROWTH + 1) * LOG_GROWTH;
+    at = (off_t)r->physical * (off_t)DB_PAGE_BYTES;
+    stop = (off_t)end * (off_t)DB_PAGE_BYTES;
+    if (stop / (off_t)DB_PAGE_BYTES != (off_t)end) return DS_OK;
+    while (at < stop) {
+        n = stop - at < (off_t)sizeof(log_zeros) ? (size_t)(stop - at) : sizeof(log_zeros);
+        done = pwrite(r->fd, log_zeros, n, at);
+        if (done < 0 && errno == EINTR) continue;
+        if (done < 0 && errno == ENOSPC) return DS_OK;
+        if (done <= 0) return DS_ERR_IO;
+        at += done;
+    }
+    r->physical = end;
+    return DS_OK;
+}
+
+static ds_status_t log_read(void *impl, unsigned long page, void *buf)
+{
+    reuse_log_t *r;
+    r = (reuse_log_t *)impl;
+    if (page >= r->count) {
+        memset(buf, 0, DB_PAGE_BYTES);
+        return DS_OK;
+    }
+    return ds_page_store_read(&r->inner, page, buf);
+}
+
+static ds_status_t log_write(void *impl, unsigned long page, const void *buf)
+{
+    reuse_log_t *r;
+    ds_status_t rc;
+    r = (reuse_log_t *)impl;
+    /* The superblocks (pages 0 and 1) never grow the file. */
+    if (page >= r->physical && page >= 2) {
+        rc = log_grow(r, page);
+        if (rc != DS_OK) return rc;
+    }
+    rc = ds_page_store_write(&r->inner, page, buf);
+    if (rc != DS_OK) return rc;
+    if (page >= r->count) r->count = page + 1;
+    if (page >= r->physical) r->physical = page + 1;
+    return DS_OK;
+}
+
+static ds_status_t log_sync(void *impl)
+{
+    return ds_page_store_sync(&((reuse_log_t *)impl)->inner);
+}
+
+static unsigned long log_count(const void *impl)
+{
+    return ((const reuse_log_t *)impl)->count;
+}
+
+/* Pages past the old end must read as zeros: a longer log gets them. An
+ * explicit CHECKPOINT or VACUUM gives the blocks back to the system. */
+static ds_status_t log_truncate(void *impl, unsigned long pages)
+{
+    reuse_log_t *r;
+    unsigned long page, held;
+    ds_status_t rc;
+    r = (reuse_log_t *)impl;
+    if (r->shrink && pages < r->physical) {
+        held = ds_page_store_count(&r->inner);
+        rc = ds_page_store_truncate(&r->inner, pages);
+        if (rc != DS_OK) return rc;
+        if (held > pages) r->physical = pages;
+    }
+    for (page = r->count; page < pages && page < r->physical; page++) {
+        rc = ds_page_store_write(&r->inner, page, log_zeros);
+        if (rc != DS_OK) return rc;
+    }
+    r->count = pages;
+    return DS_OK;
+}
+
+static void log_close(void *impl)
+{
+    reuse_log_t *r;
+    r = (reuse_log_t *)impl;
+    ds_page_store_close(&r->inner);
+    db_free(r->db, r);
+}
+
+static const ds_page_store_ops_t reuse_log_ops = {
+    "dsadb_log", DS_PAGE_STORE_DURABLE_SYNC, log_read, log_write, log_sync, log_count, log_truncate, log_close
+};
+
+static void log_shrink(db_t *db, int on)
+{
+    if (db->live->log.ops == &reuse_log_ops) ((reuse_log_t *)db->live->log.impl)->shrink = on;
+}
+
+static db_status_t attach_log(db_t *db, ds_page_store_t *store, int *fd)
+{
+    reuse_log_t *r;
+    db_status_t status;
+    r = (reuse_log_t *)db_alloc(db, sizeof(*r));
+    if (!r) return db_alloc_error(db);
+    r->db = db;
+    r->fd = *fd;
+    status = attach(db, &r->inner, fd);
+    if (status != DB_OK) { db_free(db, r); return status; }
+    r->count = r->physical = ds_page_store_count(&r->inner);
+    store->ops = &reuse_log_ops;
+    store->impl = r;
+    store->page_size = DB_PAGE_BYTES;
+    return DB_OK;
+}
+
 static db_status_t open_stores(db_t *db, int creating)
 {
     struct db_live *live;
@@ -245,7 +391,7 @@ static db_status_t open_stores(db_t *db, int creating)
         status = DB_CORRUPT; goto done;
     }
     status = attach(db, &live->data, &data_fd);
-    if (status == DB_OK) status = attach(db, &live->log, &log_fd);
+    if (status == DB_OK) status = attach_log(db, &live->log, &log_fd);
     if (status == DB_OK) status = wal_open(db);
     /* A recovered commit marker may have survived an earlier failed sync
      * only in the kernel cache. Establish durability before serving it. */

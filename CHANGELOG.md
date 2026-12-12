@@ -1,3 +1,66 @@
+# 0.99.2 — latency
+
+Every case of the complete benchmark at 10,000 rows now runs faster in
+DSADB than in SQLite, PostgreSQL 16 and MariaDB 10.11
+(`bench/complete.py --rows 10000`, median latencies through Python);
+geometric means of the ratios: reads 3.4x, 8.4x and 12.6x; writes 1.9x,
+98x and 69x; durable commits 1.4x, 8.9x and 5.8x.
+
+- Filters: a WHERE, ON or HAVING condition that is one comparison of a
+  column with a parameter or literal, a column BETWEEN two of them, a
+  comparison of two leaves' INTEGER arithmetic with a third, column
+  LIKE a literal pattern, or column IN an uncorrelated query's INTEGERs
+  is decided in `db_test` from operands resolved once (`fast_simple`);
+  conjunctions and disjunctions of comparisons, arithmetic on leaves and
+  SUBSTRING, UPPER and LOWER of ASCII text run as fast terms; anything
+  else, and every error, goes to the interpreter as before.
+- Expressions: INTEGER programs compile to register operations, and a
+  program of one operation, NULLIF, CASE and COALESCE run there.
+- LIKE: a literal pattern is parsed once into exact, prefix/suffix and
+  infix shapes. Fixed: `_` matched one byte rather than one character
+  of non-binary strings.
+- IN and = ANY over an uncorrelated query's INTEGERs: the values are
+  sorted once and, when they span at most 65,536, also kept as bits; a
+  lone column IN such a query is decided from the bits in db_test.
+- Correlated EXISTS whose query filters one table by column = outer value
+  and other fast comparisons is answered from the query's automatic index
+  once it is built and exact, without running the query; such a query
+  cannot raise an error, so AND and OR may skip it (NOT EXISTS over
+  10,000 rows: 4.7 ms to 0.44 ms; PostgreSQL 1.15 ms).
+- Fast terms compare BIGINTs that fit a long (ROW_NUMBER, COUNT).
+- Aggregates: COUNT(*), and COUNT, SUM, MIN and MAX of INTEGER columns
+  fold inline; a global aggregate over a resident table reads its slots
+  in one loop; one aggregate of an INTEGER expression folds without the
+  operator pipeline; high-cardinality grouping presizes its map.
+- Joins: one INTEGER key probes an open-addressed table; a final
+  nested-loop join over a resident table and a filtered left table run
+  tight loops.
+- Sorting: radix passes for INTEGER keys (window partitions too), a
+  merge sort of pointers otherwise; top-N keeps a slot heap of pooled
+  tuples and, when ORDER BY starts with a column, rejects rows before
+  projecting them.
+- Writes: single-row INSERT VALUES into a plain table takes a short path
+  and joins the previous INSERT's journal change, in live databases too
+  (autocommit commits or undoes as the general path does); UPDATE
+  without triggers, checks, unique keys or indexes computes new values
+  and then writes in place; journals grow geometrically; small blocks
+  are reused; large blocks grow with realloc.
+- Durable commits: `dsadb.wal` keeps its blocks. DSA's WAL restart after
+  a checkpoint truncates it logically, and it grows in zeroed runs, so a
+  commit's sync overwrites allocated blocks instead of growing the file
+  (a one-row commit: about 145 us to 75 us here). An explicit CHECKPOINT
+  or VACUUM shrinks it. tests/live_io.c injects faults into a store's
+  first commit (the log's growth included) and into autocommit inserts.
+- Windows: rows already in window order skip the sort; plain-column
+  inputs are read directly; INTEGER programs read window, group, slot and
+  output cells and aggregates (val - LAG(val), SUM(a) * 2).
+- Derived tables, recursive queries and key-ordered scans stream rows
+  into their consumers; derived rows are carved from blocks.
+- Python module: executemany looks its statement up once.
+- tests/fast_paths.py compares each path with SQLite or with the
+  interpreter: random predicates, aggregates, joins, top-N, IN queries,
+  insert, update and savepoint scripts, and errors.
+
 # 0.99.1 — conformance metadata
 
 - information_schema views of conformance (SQL:2023 Part 11):

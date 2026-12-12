@@ -447,6 +447,20 @@ db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins,
         /* Non-ASCII UTF-8 maps by code point; other bytes keep the ASCII rules. */
         for (i=0; i<input.size && !((unsigned char)input.data[i]&0x80); i++) {}
         if (i<input.size && db_utf8_length(&input,&chars)) return unicode_case(s,ins,&input,out);
+        if (op!=OP_INITCAP) {
+            /* The same mapping as the general loop below, in one pass. */
+            dst=input.size ? (char *)db_text_alloc(s,input.size+1) : NULL;
+            if (input.size && !dst) return db_alloc_error(s->db);
+            for (i=0;i<input.size;i++) {
+                a=(unsigned char)input.data[i];
+                if (op==OP_LOWER && a>='A' && a<='Z') a+='a'-'A';
+                if (op==OP_UPPER && a>='a' && a<='z') a-='a'-'A';
+                dst[i]=(char)a;
+            }
+            out->type=ins->result_type==DB_BINARY ? DB_BINARY : DB_TEXT;
+            out->u.basic.text.data=dst?dst:""; out->u.basic.text.size=input.size;
+            return DB_OK;
+        }
     }
     dst=NULL;
     used=0;

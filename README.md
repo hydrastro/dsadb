@@ -1,4 +1,4 @@
-# DSA DB 0.99.1
+# DSA DB 0.99.2
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -43,6 +43,31 @@ every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Latency against SQLite, PostgreSQL and MariaDB
+
+`bench/complete.py --rows 10000` (73 read and write cases, plus durable
+commits), DSADB in memory and as a live directory against SQLite in
+memory and in WAL mode (synchronous=FULL), PostgreSQL 16 and MariaDB
+10.11 on a local socket, all through Python. DSADB was faster in every
+case against each of them; the geometric means of the median-latency
+ratios:
+
+| DSADB against | reads (67 cases) | writes | durable commits |
+| --- | --- | --- | --- |
+| SQLite | 3.4x | 1.9x | 1.4x |
+| PostgreSQL | 8.4x | 98x | 8.9x |
+| MariaDB | 12.6x | 69x | 5.8x |
+
+A durable one-row commit took 78 µs (SQLite 106, PostgreSQL 195,
+MariaDB 303); a 100-row transaction 178 µs (243, 5694, 1530). The
+closest cases, within run-to-run noise of 10-20% on this machine, were
+100-row transactions against SQLite and high-cardinality grouping. The
+paths behind this (fast filters, register programs, inline aggregates,
+EXISTS answered from automatic indexes, a log that reuses its blocks, and
+the rest) are listed in [CHANGELOG.md](CHANGELOG.md) under 0.99.2 and in
+[docs/architecture.md](docs/architecture.md); tests/fast_paths.py checks
+each against SQLite or the general path.
 
 ### Conformance metadata
 
@@ -780,10 +805,9 @@ filtered cross join 221 µs (247), scan 22 µs (209), top-N 78 µs (297).
 On a paged snapshot reader a point read went from 41 µs to 0.37 µs, a
 64-row range sum from 42 µs to 3.1 µs and a 1,000-row sum from 30 µs to
 6 µs; GROUP BY over 1,000 resident rows went from 655 µs to 104 µs.
-Still slower than SQLite: GROUP BY and DISTINCT on large paged tables
-(grouping sorts; a hash aggregate would not), top-N over paged rows, and
-durable commits (two page writes and an fsync in DSA's WAL store per
-commit, about 150 µs here against SQLite's 50 µs).
+Still slower than SQLite then: GROUP BY and DISTINCT on large paged
+tables (grouping sorts; a hash aggregate would not), top-N over paged
+rows, and durable commits (since 0.99.2 faster; see above).
 
 ### DROP ... RESTRICT and CASCADE, DEFAULT in MERGE
 

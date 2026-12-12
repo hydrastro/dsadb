@@ -9,8 +9,10 @@ int db_utf8_length(const db_text_t *text, size_t *count)
     size_t i, n, length;
     unsigned int lead, k, continuation;
     p = (const unsigned char *)text->data;
-    i = length = 0;
     n = text->size;
+    /* ASCII, the common case, a byte at a time. */
+    for (i = 0; i < n && p[i] < 128; i++) {}
+    length = i;
     while (i < n) {
         lead = p[i++];
         if (lead < 128) k = 0;
@@ -517,17 +519,22 @@ static db_status_t sample(db_stmt_t *s, const db_instruction_t *ins, const db_va
     return DB_OK;
 }
 
-/* SQL TEXT is a counted byte string. Backtrack only to the most recent
- * percent wildcard. A separate pattern pass validates escapes even when
- * a literal mismatch would otherwise end the search early. */
+/* SQL TEXT is a counted byte string of UTF-8. Backtrack only to the most
+ * recent percent wildcard. A separate pattern pass validates escapes even
+ * when a literal mismatch would otherwise end the search early. An
+ * underscore matches one character: a lead byte and its continuation
+ * bytes (one byte of a binary string), and a percent's next try starts at
+ * the next character. Literal bytes match bytes, which in valid UTF-8
+ * cannot match from inside a character. */
 static db_status_t like(db_t *db, const db_instruction_t *ins,
                         const db_value_t *args, db_value_t *out)
 {
     db_text_t value, pattern;
     size_t v, p, retry, star;
-    int escaped, esc, ch, actual;
+    int escaped, esc, ch, actual, chars;
     value = args[0].u.basic.text;
     pattern = args[1].u.basic.text;
+    chars = args[0].type != DB_BINARY;
     esc = -1;
     if (ins->index == 3) {
         if (args[2].u.basic.text.size != 1)
@@ -551,7 +558,12 @@ static db_status_t like(db_t *db, const db_instruction_t *ins,
                 if (ch >= 'A' && ch <= 'Z') ch += 'a'-'A';
                 if (actual >= 'A' && actual <= 'Z') actual += 'a'-'A';
             }
-            if ((!escaped && ch == '_') || ch == actual) {
+            if (!escaped && ch == '_') {
+                v++;
+                while (chars && v < value.size && ((unsigned char)value.data[v] & 192U) == 128U) v++;
+                continue;
+            }
+            if (ch == actual) {
                 v++;
                 continue;
             }
@@ -559,6 +571,8 @@ static db_status_t like(db_t *db, const db_instruction_t *ins,
         if (star == DB_NONE) return DB_OK;
         p = star;
         v = ++retry;
+        while (chars && v < value.size && ((unsigned char)value.data[v] & 192U) == 128U) v++;
+        retry = v;
     }
     while (p < pattern.size && pattern.data[p] == '%' && esc != '%') p++;
     out->u.basic.integer = p == pattern.size;
@@ -851,6 +865,11 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     db = stmt->db;
     op = ins->op;
     db_value_clear(out);
+    if (op == OP_SUBSTRING || op == OP_LIKE || op == OP_ILIKE) {
+        /* Common string functions, NULL on a NULL argument as below. */
+        for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
+        return op == OP_SUBSTRING ? substring(db, ins, args, out) : like(db, ins, args, out);
+    }
     if (op >= OP_ARRAY && op <= OP_ARRAY_ASSIGN) return db_collection_function(stmt, ins, args, out);
     if (op == OP_PIPE && (db_is_collection(args[0].type) || db_is_collection(args[1].type) ||
                           db_is_collection(ins->result_type)))

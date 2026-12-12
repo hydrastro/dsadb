@@ -25,6 +25,11 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
 {
     size_t bytes, length, padding, excess, i;
     char *data;
+    if (source->type == DB_INTEGER && column->type == DB_INTEGER && !column->smallint) {
+        /* The common case, as the general path below takes it. */
+        *target = *source;
+        return DB_OK;
+    }
     if (source->type == DB_NULL && column->not_null)
         return db_fail(db, DB_CONSTRAINT, 0, "NOT NULL constraint failed");
     if (db_is_numeric(source->type) && db_is_numeric(column->type) &&
@@ -166,10 +171,20 @@ void db_release_change(db_t *db, db_change_t *change, int keep_after)
     } else if (change->kind == ST_ADD_CONSTRAINT || change->kind == ST_DROP_CONSTRAINT) {
         db_finish_constraint(db, change, keep_after);
     } else if (change->kind == ST_UPDATE || change->kind == ST_DELETE) {
+        size_t j, width;
+        db_value_t *gone, *kept;
+        width = ds_vec_size(&change->table->columns);
         for (i = 0; i < ds_vec_size(&change->items); i++) {
             edit = (db_edit_t *)ds_vec_at(&change->items, i);
-            db_row_destroy(db, keep_after ? edit->before : edit->after,
-                           ds_vec_size(&change->table->columns));
+            gone = keep_after ? edit->before : edit->after;
+            kept = keep_after ? edit->after : edit->before;
+            if (!gone) continue;
+            /* An UPDATE's unchanged strings are shared by both versions
+             * (updated_row): the version that stays keeps them. */
+            for (j = 0; j < width; j++)
+                if (!kept || !db_is_string(gone[j].type) || gone[j].u.basic.text.data != kept[j].u.basic.text.data)
+                    db_value_release(db, &gone[j]);
+            db_free(db, gone);
         }
     }
     if (change->items.data != NULL) ds_vec_destroy(&change->items);
@@ -233,6 +248,19 @@ static db_status_t unique_edits(db_t *db, db_table_t *t, db_edit_t *edits, size_
     return DB_OK;
 }
 
+/* An UPDATE that leaves a row's primary key as it was needs no index work:
+ * the key keeps its slot. Any other edit takes its old key out first. */
+static int same_key(const db_table_t *t, const db_edit_t *edit)
+{
+    db_key_t a, b;
+    const db_value_t *x, *y;
+    if (!edit->before || !edit->after) return 0;
+    x = &edit->before[t->primary];
+    y = &edit->after[t->primary];
+    if (x->type == DB_INTEGER && y->type == DB_INTEGER) return x->u.basic.integer == y->u.basic.integer;
+    return db_primary_key(x, &a) && db_primary_key(y, &b) && db_key_compare(&a, &b) == 0;
+}
+
 db_status_t db_apply_edits(db_t *db, db_change_t *change, int reverse)
 {
     db_table_t *t;
@@ -247,17 +275,21 @@ db_status_t db_apply_edits(db_t *db, db_change_t *change, int reverse)
         status = unique_edits(db, t, edits, n, reverse);
         if (status != DB_OK) return status;
     }
-    if (t->primary != DB_NONE) {
+    if (t->primary != DB_NONE && !change->keys_kept) {
         for (i = 0; i < n; i++)
-            change_key(db, t, reverse ? edits[i].after : edits[i].before, NULL, edits[i].position, 0);
+            if (!same_key(t, &edits[i]))
+                change_key(db, t, reverse ? edits[i].after : edits[i].before, NULL, edits[i].position, 0);
         for (i = 0; i < n; i++) {
+            if (same_key(t, &edits[i])) continue;
             rc = change_key(db, t, reverse ? edits[i].before : edits[i].after,
                             reverse ? edits[i].after : edits[i].before, edits[i].position, 1);
             if (rc != DS_OK) {
                 for (j = 0; j < i; j++)
-                    change_key(db, t, reverse ? edits[j].before : edits[j].after, NULL, edits[j].position, 0);
+                    if (!same_key(t, &edits[j]))
+                        change_key(db, t, reverse ? edits[j].before : edits[j].after, NULL, edits[j].position, 0);
                 for (j = 0; j < n; j++)
-                    change_key(db, t, reverse ? edits[j].after : edits[j].before, NULL, edits[j].position, 1);
+                    if (!same_key(t, &edits[j]))
+                        change_key(db, t, reverse ? edits[j].after : edits[j].before, NULL, edits[j].position, 1);
                 if (ds_vec_size(&t->uniques) || ds_vec_size(&t->indexes))
                     (void)unique_edits(db, t, edits, n, !reverse);
                 if (rc == DS_EXISTS) return db_fail(db, DB_CONSTRAINT, 0, "duplicate primary key");
@@ -447,22 +479,49 @@ db_status_t db_check_final(db_stmt_t *s, size_t offset)
     return DB_OK;
 }
 
+/* A cell the UPDATE leaves alone already fits its column: copy it as is.
+ * Without triggers, which may replace cells of the new version, its
+ * string is shared with the old version (db_release_change). */
+static db_status_t clone_cell(db_t *db, const db_value_t *source, db_value_t *target, int share)
+{
+    char *data;
+    size_t n;
+    *target = *source;
+    if (!db_is_string(source->type) || share) return DB_OK;
+    n = source->u.basic.text.size;
+    data = (char *)db_alloc(db, n + 1);
+    if (!data) {
+        db_value_clear(target);
+        return db_alloc_error(db);
+    }
+    if (n) memcpy(data, source->u.basic.text.data, n);
+    data[n] = '\0';
+    target->u.basic.text.data = data;
+    return DB_OK;
+}
+
 static db_status_t updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned char *assigned)
 {
     db_value_t values[DB_MAX_COLUMNS];
     db_table_t *t;
-    db_target_t *target;
-    db_program_t *program;
+    const db_target_t *targets;
+    db_program_t **programs;
+    db_column_t *columns;
     db_status_t status;
-    size_t i, width;
-    t = stmt->table; width = ds_vec_size(&t->columns);
+    size_t i, width, count;
+    int generated, share;
+    t = stmt->table;
+    width = DB_VSIZE(&t->columns);
+    columns = (db_column_t *)DB_VDATA(&t->columns);
+    generated = DB_VSIZE(&t->generated) != 0;
+    targets = (const db_target_t *)DB_VDATA(&stmt->targets);
+    programs = (db_program_t **)DB_VDATA(&stmt->programs);
+    count = DB_VSIZE(&stmt->targets);
     memcpy(values, edit->before, width * sizeof(values[0]));
-    for (i = 0; i < ds_vec_size(&stmt->targets); i++) {
-        target = (db_target_t *)ds_vec_at(&stmt->targets, i);
+    for (i = 0; i < count; i++) {
         /* SET generated = DEFAULT: computed below. */
-        if (ds_vec_size(&t->generated) && db_is_generated(t, target->column)) continue;
-        program = *(db_program_t **)ds_vec_at(&stmt->programs, i);
-        status = db_eval(stmt, program, edit->before, &values[target->column]);
+        if (generated && db_is_generated(t, targets[i].column)) continue;
+        status = db_eval(stmt, programs[i], edit->before, &values[targets[i].column]);
         if (status != DB_OK) return status;
     }
     /* FOR PORTION OF: the row keeps the part of its period inside the bounds. */
@@ -472,12 +531,22 @@ static db_status_t updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned 
         if (db_compare_values(&stmt->portion_values[1], &values[t->period_end]) < 0)
             values[t->period_end] = stmt->portion_values[1];
     }
-    edit->after = (db_value_t *)db_calloc(stmt->db, width, sizeof(*edit->after));
+    edit->after = (db_value_t *)db_alloc(stmt->db, width * sizeof(*edit->after));
     if (edit->after == NULL) return db_alloc_error(stmt->db);
+    share = !stmt->triggers;
     for (i = 0; i < width; i++) {
-        status = db_copy_cell(stmt->db, (db_column_t *)ds_vec_at(&t->columns, i),
-                              &values[i], &edit->after[i]);
-        if (status != DB_OK) return status;
+        if (!(assigned[i / 8] & (1 << (i % 8))) && !(generated && db_is_generated(t, i))) {
+            if (share || !db_is_string(values[i].type)) {
+                edit->after[i] = values[i];
+                continue;
+            }
+            status = clone_cell(stmt->db, &values[i], &edit->after[i], 0);
+        } else status = db_copy_cell(stmt->db, &columns[i], &values[i], &edit->after[i]);
+        if (status != DB_OK) {
+            /* The row is released with its cells: the rest are empty. */
+            for (; i < width; i++) db_value_clear(&edit->after[i]);
+            return status;
+        }
     }
     if (stmt->triggers) {
         status = db_trigger_before_row(stmt, DB_EVENT_UPDATE, assigned, edit->before, edit->after);
@@ -511,6 +580,107 @@ static db_status_t portion_bounds(db_stmt_t *s)
     return DB_OK;
 }
 
+/* An UPDATE no one reads the old rows of (unjournaled, no triggers, no
+ * RETURNING or delta table, no checks, generated columns, unique keys,
+ * indexes or periods, keys kept) writes its rows in place: first every
+ * new value, so that SET and WHERE read the rows as they were and an
+ * error changes nothing, then the writes. */
+static int update_in_place(const db_stmt_t *stmt, const db_change_t *change)
+{
+    const db_table_t *t;
+    t = stmt->table;
+    return stmt->kind == ST_UPDATE && change->unjournaled && change->keys_kept && !stmt->triggers &&
+           !stmt->returning && !stmt->portion_name && stmt->delta == DELTA_NONE && !DB_HAS_CHECKS(stmt) &&
+           !ds_vec_size(&stmt->generated) && !ds_vec_size(&t->generated) && !ds_vec_size(&t->uniques) &&
+           !ds_vec_size(&t->indexes) && !t->disk && ds_vec_size(&stmt->targets) <= DB_MAX_COLUMNS;
+}
+
+static db_status_t room_for_updates(db_stmt_t *stmt, size_t rows, size_t count)
+{
+    db_value_t *cells;
+    size_t *slots, room;
+    if (rows <= stmt->update_room) return DB_OK;
+    room = stmt->update_room ? stmt->update_room * 2 : 64;
+    if (room < rows) room = rows;
+    if (room > DB_NONE / sizeof(db_value_t) / (count ? count : 1)) return db_fail(stmt->db, DB_LIMIT, 0, "too many updated rows");
+    cells = (db_value_t *)db_alloc(stmt->db, room * (count ? count : 1) * sizeof(*cells));
+    slots = (size_t *)db_alloc(stmt->db, room * sizeof(*slots));
+    if (!cells || !slots) {
+        db_free(stmt->db, cells);
+        db_free(stmt->db, slots);
+        return db_alloc_error(stmt->db);
+    }
+    if (stmt->update_room) {
+        memcpy(cells, stmt->update_cells, stmt->update_room * count * sizeof(*cells));
+        memcpy(slots, stmt->update_slots, stmt->update_room * sizeof(*slots));
+    }
+    db_free(stmt->db, stmt->update_cells);
+    db_free(stmt->db, stmt->update_slots);
+    stmt->update_cells = cells;
+    stmt->update_slots = slots;
+    stmt->update_room = room;
+    return DB_OK;
+}
+
+static db_status_t mutate_in_place(db_stmt_t *stmt, size_t pos, size_t end)
+{
+    db_table_t *t;
+    const db_target_t *targets;
+    db_program_t **programs;
+    db_column_t *columns;
+    db_value_t value, *row, *cells;
+    db_status_t status;
+    size_t count, n, i, k, slot;
+    t = stmt->table;
+    columns = (db_column_t *)DB_VDATA(&t->columns);
+    targets = (const db_target_t *)DB_VDATA(&stmt->targets);
+    programs = (db_program_t **)DB_VDATA(&stmt->programs);
+    count = DB_VSIZE(&stmt->targets);
+    n = 0;
+    status = DB_OK;
+    for (; pos < end; pos++) {
+        if (DB_INTERRUPTED(stmt->db)) { status = DB_CANCELLED; break; }
+        slot = (stmt->probe_list || stmt->range_active) ? stmt->probe_slots[pos] : pos;
+        row = db_slot(t, slot)->row;
+        if (!row) continue;
+        stmt->left_id = db_slot(t, slot)->id;
+        if (stmt->predicate != NULL && !(stmt->range_active && stmt->range_decides)) {
+            status = db_test(stmt, stmt->predicate, row);
+            if (status == DB_DONE) { status = DB_OK; continue; }
+            if (status != DB_ROW) break;
+            status = DB_OK;
+        }
+        status = room_for_updates(stmt, n + 1, count);
+        if (status != DB_OK) break;
+        cells = stmt->update_cells + n * count;
+        for (i = 0; i < count; i++) {
+            status = db_eval(stmt, programs[i], row, &value);
+            if (status == DB_OK) status = db_copy_cell(stmt->db, &columns[targets[i].column], &value, &cells[i]);
+            if (status != DB_OK) {
+                for (k = 0; k < i; k++) db_value_release(stmt->db, &cells[k]);
+                break;
+            }
+        }
+        if (status != DB_OK) break;
+        stmt->update_slots[n++] = slot;
+    }
+    if (status != DB_OK) {
+        for (k = 0; k < n * count; k++) db_value_release(stmt->db, &stmt->update_cells[k]);
+        return status;
+    }
+    /* Every value is ready: write them. */
+    for (k = 0; k < n; k++) {
+        row = db_slot(t, stmt->update_slots[k])->row;
+        cells = stmt->update_cells + k * count;
+        for (i = 0; i < count; i++) {
+            db_value_release(stmt->db, &row[targets[i].column]);
+            row[targets[i].column] = cells[i];
+        }
+    }
+    stmt->changes = n;
+    return DB_OK;
+}
+
 db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
 {
     db_edit_t edit;
@@ -526,6 +696,10 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
         end = stmt->scan_end;
     }
     ds_vec_init(&change->items, sizeof(edit), &stmt->db->context);
+    /* A key range bounds the edits; reserving it keeps the pushes cheap. */
+    if (end > pos && end - pos <= 4096 && (stmt->lookup || stmt->lower_id || stmt->upper_id ||
+                                            stmt->probe_list || stmt->range_active))
+        (void)ds_vec_reserve(&change->items, end - pos);
     status = stmt->portion_name ? portion_bounds(stmt) : DB_OK;
     if (stmt->kind == ST_UPDATE) {
         size_t i, c;
@@ -538,6 +712,16 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
             c = i ? stmt->table->period_end : stmt->table->period_start;
             change->assigned[c / 8] |= (unsigned char)(1 << (c % 8));
         }
+        /* Keys stay unless SET, a trigger or a generated column can move them. */
+        c = stmt->table->primary;
+        change->keys_kept = c != DB_NONE && ds_vec_size(&stmt->targets) && !stmt->triggers &&
+                            !ds_vec_size(&stmt->table->generated) &&
+                            !(change->assigned[c / 8] & (1 << (c % 8)));
+        if (status == DB_OK && update_in_place(stmt, change)) {
+            /* No edits: the rows change where they are. */
+            ds_vec_destroy(&change->items);
+            return mutate_in_place(stmt, pos, end);
+        }
     }
     for (; status == DB_OK && pos < end; pos++) {
         if (DB_INTERRUPTED(stmt->db)) { status = DB_CANCELLED; break; }
@@ -546,7 +730,8 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
         edit.after = NULL;
         if (edit.before == NULL) continue;
         stmt->left_id = db_slot(stmt->table, edit.position)->id;
-        if (stmt->predicate != NULL) {
+        /* Slots of a key range the WHERE is exactly satisfy it. */
+        if (stmt->predicate != NULL && !(stmt->range_active && stmt->range_decides)) {
             status = db_test(stmt, stmt->predicate, edit.before);
             if (status == DB_DONE) { status = DB_OK; continue; }
             if (status != DB_ROW) break;
@@ -560,12 +745,15 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
             status = db_trigger_before_row(stmt, DB_EVENT_DELETE, NULL, edit.before, NULL);
             if (status != DB_OK) break;
         }
-        if (ds_vec_push(&change->items, &edit) != DS_OK) {
-            status = db_alloc_error(stmt->db); break;
-        }
-        if (stmt->kind == ST_UPDATE) {
-            status = updated_row(stmt, (db_edit_t *)ds_vec_back(&change->items), change->assigned);
-            if (status != DB_OK) break;
+        {
+            db_edit_t *kept;
+            kept = (db_edit_t *)ds_vec_emplace(&change->items);
+            if (!kept) { status = db_alloc_error(stmt->db); break; }
+            *kept = edit;
+            if (stmt->kind == ST_UPDATE) {
+                status = updated_row(stmt, kept, change->assigned);
+                if (status != DB_OK) break;
+            }
         }
     }
     /* RETURNING reads the rows before the edits are published. */

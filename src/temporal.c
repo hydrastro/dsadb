@@ -73,7 +73,7 @@ int db_add_months(long day, double months, long *out)
     return encode_date(y, m, d < last ? d : last, out);
 }
 
-int db_is_temporal(int type)
+int (db_is_temporal)(int type)
 {
     return type == DB_DATE || type == DB_TIME || type == DB_TIMESTAMP || type == DB_TIME_TZ ||
            type == DB_TIMESTAMP_TZ;

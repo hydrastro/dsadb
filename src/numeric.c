@@ -106,8 +106,8 @@ static void divide(const magnitude_t *a, const magnitude_t *b, magnitude_t *q, m
     trim(q);
 }
 
-int db_is_wide(int type) { return type == DB_BIGINT || type == DB_DECIMAL; }
-int db_is_numeric(int type) { return type == DB_INTEGER || db_is_wide(type) || type == DB_DOUBLE; }
+int (db_is_wide)(int type) { return type == DB_BIGINT || type == DB_DECIMAL; }
+int (db_is_numeric)(int type) { return type == DB_INTEGER || db_is_wide(type) || type == DB_DOUBLE; }
 
 static void unpack(const db_value_t *v, magnitude_t *a, int *negative, int *scale)
 {
@@ -344,6 +344,8 @@ static unsigned long double_hash(double value)
     magnitude_t a;
     int neg, scale, point;
     if (value == 0.0) return 0;
+    if (floor(value) == value && value >= (double)LONG_MIN && value < -(double)LONG_MIN)
+        return DB_LONG_HASH((long)value);
     if (fabs(value) < 1e38 && floor(value) == value) {
         sprintf(text, "%.0f", value);
     } else db_format_double(value, text);
@@ -365,9 +367,25 @@ static unsigned long double_hash(double value)
 unsigned long db_numeric_hash(const db_value_t *v)
 {
     magnitude_t a;
-    int neg, scale;
+    int neg, scale, i;
+    unsigned long n;
+    if (v->type == DB_INTEGER) return DB_LONG_HASH(v->u.basic.integer);
     if (v->type == DB_DOUBLE) return double_hash(v->u.real);
     unpack(v,&a,&neg,&scale);
+    /* An integral value within a long hashes as the INTEGER would. */
+    for (i = 0; i < scale && i < a.n && !a.d[i]; i++) {}
+    if (i == scale || i >= a.n) {
+        n = 0;
+        for (i = a.n; i-- > scale;) {
+            if (n > (ULONG_MAX - a.d[i]) / 10) break;
+            n = n * 10 + a.d[i];
+        }
+        if (i < scale || a.n <= scale) {
+            if (!neg && n <= (unsigned long)LONG_MAX) return DB_LONG_HASH((long)n);
+            if (neg && n && n - 1 <= (unsigned long)LONG_MAX) return DB_LONG_HASH(-(long)(n - 1) - 1);
+            if (neg && !n) return DB_LONG_HASH(0L);
+        }
+    }
     return magnitude_hash(&a, neg, scale);
 }
 
@@ -817,16 +835,28 @@ void db_bitwise(db_op_t op, const db_value_t *left, const db_value_t *right, db_
     }
 }
 
+/* The maps mix the hash themselves: the key's halves folded suffice. */
+static unsigned long key_half(const unsigned char *b)
+{
+    return (unsigned long)b[0] | ((unsigned long)b[1] << 8) | ((unsigned long)b[2] << 16) |
+           ((unsigned long)b[3] << 24);
+}
+
 static unsigned long key_hash(const void *key, void *user)
 {
+    const unsigned char *b;
     (void)user;
-    return ds_hash_fnv1a32(key,sizeof(db_key_t));
+    b = ((const db_key_t *)key)->bytes;
+    return (key_half(b) ^ (key_half(b + 4) * 0x9E3779B1UL)) & 0xFFFFFFFFUL;
 }
 
 static bool key_equal(const void *a, const void *b, void *user)
 {
+    const unsigned char *x, *y;
     (void)user;
-    return memcmp(a,b,sizeof(db_key_t)) == 0;
+    x = ((const db_key_t *)a)->bytes;
+    y = ((const db_key_t *)b)->bytes;
+    return key_half(x) == key_half(y) && key_half(x + 4) == key_half(y + 4);
 }
 
 void db_key_config(db_t *db, ds_rh_map_config_t *config)
@@ -908,12 +938,18 @@ db_status_t db_math_function(db_t *db, const db_instruction_t *ins, const db_val
 /* Keys are eight-byte little-endian two's complement integers. */
 int db_key_compare(const db_key_t *a, const db_key_t *b)
 {
-    int i, x, y;
-    for (i = 7; i >= 0; i--) {
-        x = a->bytes[i]; y = b->bytes[i];
-        if (i == 7) { x ^= 128; y ^= 128; }
-        if (x != y) return x < y ? -1 : 1;
-    }
+    unsigned long x, y;
+    /* The high halves with the sign bit flipped, then the low halves. */
+    x = ((unsigned long)(a->bytes[7] ^ 128) << 24) | ((unsigned long)a->bytes[6] << 16) |
+        ((unsigned long)a->bytes[5] << 8) | a->bytes[4];
+    y = ((unsigned long)(b->bytes[7] ^ 128) << 24) | ((unsigned long)b->bytes[6] << 16) |
+        ((unsigned long)b->bytes[5] << 8) | b->bytes[4];
+    if (x != y) return x < y ? -1 : 1;
+    x = ((unsigned long)a->bytes[3] << 24) | ((unsigned long)a->bytes[2] << 16) |
+        ((unsigned long)a->bytes[1] << 8) | a->bytes[0];
+    y = ((unsigned long)b->bytes[3] << 24) | ((unsigned long)b->bytes[2] << 16) |
+        ((unsigned long)b->bytes[1] << 8) | b->bytes[0];
+    if (x != y) return x < y ? -1 : 1;
     return 0;
 }
 

@@ -204,19 +204,7 @@ static int bind_list(db_stmt_t *stmt, size_t i, PyObject *list, db_t *db, int ba
 static int bind_one(db_stmt_t *stmt, size_t i, PyObject *v, db_t *db)
 {
     db_status_t status;
-    if (PyList_Check(v)) return bind_list(stmt, i, v, db, DB_ARRAY);
-    if (PyObject_IsInstance(v, counter_type) == 1) {
-        /* collections.Counter: a multiset, each element as often as counted. */
-        PyObject *elements, *list;
-        int result;
-        elements = PyObject_CallMethod(v, "elements", NULL);
-        list = elements ? PySequence_List(elements) : NULL;
-        Py_XDECREF(elements);
-        if (!list) return -1;
-        result = bind_list(stmt, i, list, db, DB_MULTISET);
-        Py_DECREF(list);
-        return result;
-    }
+    /* Scalars first: the collection checks below cost more. */
     if (v == Py_None) status = db_bind_null(stmt, i);
     else if (PyBool_Check(v)) status = db_bind_boolean(stmt, i, v == Py_True);
     else if (PyLong_Check(v)) {
@@ -253,6 +241,19 @@ static int bind_one(db_stmt_t *stmt, size_t i, PyObject *v, db_t *db)
         if (PyObject_GetBuffer(v, &view, PyBUF_SIMPLE) < 0) return -1;
         status = db_bind_blob(stmt, i, view.buf, (size_t)view.len);
         PyBuffer_Release(&view);
+    }
+    else if (PyList_Check(v)) return bind_list(stmt, i, v, db, DB_ARRAY);
+    else if (PyObject_IsInstance(v, counter_type) == 1) {
+        /* collections.Counter: a multiset, each element as often as counted. */
+        PyObject *elements, *list;
+        int result;
+        elements = PyObject_CallMethod(v, "elements", NULL);
+        list = elements ? PySequence_List(elements) : NULL;
+        Py_XDECREF(elements);
+        if (!list) return -1;
+        result = bind_list(stmt, i, list, db, DB_MULTISET);
+        Py_DECREF(list);
+        return result;
     }
     else if (PyObject_IsInstance(v, decimal_type) == 1) {
         PyObject *text;
@@ -541,20 +542,39 @@ static PyObject *Connection_execute(Connection *c, PyObject *args)
 
 static PyObject *Connection_executemany(Connection *c, PyObject *args)
 {
-    PyObject *sql, *seq, *it, *params, *result;
+    PyObject *sql, *seq, *it, *params, *result, *capsule;
+    db_stmt_t *stmt;
     size_t total;
+    int retry;
     if (!PyArg_ParseTuple(args, "UO:executemany", &sql, &seq)) return NULL;
     if (check_open(c) < 0) return NULL;
     it = PyObject_GetIter(seq);
     if (!it) return NULL;
     total = 0;
+    capsule = NULL;
+    stmt = NULL;
     while ((params = PyIter_Next(it)) != NULL) {
-        result = run_cached(c, sql, params, 0);
+        /* The statement looked up once, and held (the iterator may run
+         * other statements that evict it from the cache); prepared again
+         * by run_cached only when a run finds it stale. */
+        if (!capsule) {
+            stmt = statement(c, sql);
+            capsule = stmt ? PyDict_GetItemWithError(c->cache, sql) : NULL;
+            if (!capsule) { Py_DECREF(params); Py_DECREF(it); return NULL; }
+            Py_INCREF(capsule);
+        }
+        retry = 0;
+        result = run(c, stmt, params, 0, &retry);
+        if (!result && retry) {
+            Py_CLEAR(capsule);
+            result = run_cached(c, sql, params, 0);
+        }
         Py_DECREF(params);
-        if (!result) { Py_DECREF(it); return NULL; }
+        if (!result) { Py_XDECREF(capsule); Py_DECREF(it); return NULL; }
         Py_DECREF(result);
         total += c->changes;
     }
+    Py_XDECREF(capsule);
     Py_DECREF(it);
     if (PyErr_Occurred()) return NULL;
     c->changes = total;

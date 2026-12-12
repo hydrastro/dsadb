@@ -449,6 +449,19 @@ db_status_t db_window_type(db_stmt_t *s, const db_instruction_t *ins, int *out)
 /* ------------------------------------------------------------------ */
 /* Phase one                                                            */
 
+/* A column read directly, as db_eval reads one; anything else evaluated. */
+static db_status_t window_value(db_stmt_t *s, const db_program_t *p, const db_value_t *row, db_value_t *out)
+{
+    const db_instruction_t *ins;
+    ins = (const db_instruction_t *)DB_VDATA(&p->code);
+    if (DB_VSIZE(&p->code) == 1 && ins->op == OP_COLUMN &&
+        ((int)row[ins->index].type == ins->result_type || row[ins->index].type == DB_NULL)) {
+        *out = row[ins->index];
+        return DB_OK;
+    }
+    return db_eval(s, p, row, out);
+}
+
 db_status_t db_window_add(db_stmt_t *s, const db_value_t *row)
 {
     db_value_t *tuple;
@@ -463,17 +476,19 @@ db_status_t db_window_add(db_stmt_t *s, const db_value_t *row)
     status = DB_OK;
     for (i = 0; i < ds_vec_size(&s->projections) && status == DB_OK; i++) {
         p = (db_projection_t *)ds_vec_at(&s->projections, i);
-        if (!p->window) status = db_eval(s, p->program, row, &tuple[i]);
+        if (!p->window) status = window_value(s, p->program, row, &tuple[i]);
     }
     for (i = 0; i < ds_vec_size(&s->order) && status == DB_OK; i++) {
         key = (db_order_t *)ds_vec_at(&s->order, i);
-        if (key->program && !key->window) status = db_eval(s, key->program, row, &tuple[key->slot]);
+        if (key->program && !key->window) status = window_value(s, key->program, row, &tuple[key->slot]);
     }
     for (i = 0; i < ds_vec_size(&s->window_inputs) && status == DB_OK; i++) {
         input = (db_window_input_t *)ds_vec_at(&s->window_inputs, i);
-        status = db_eval(s, input->program, row, &tuple[input->slot]);
+        status = window_value(s, input->program, row, &tuple[input->slot]);
     }
-    if (status == DB_OK) status = db_hold_text(s->db, tuple, s->window_width, &s->window_text);
+    if (status == DB_OK)
+        status = db_hold_text_bump(s->db, tuple, s->window_width, &s->window_text, &s->window_cursor,
+                                   &s->window_room, NULL);
     if (status != DB_OK) ds_vec_pop(&s->window_rows, NULL);
     return status;
 }
@@ -481,6 +496,8 @@ db_status_t db_window_add(db_stmt_t *s, const db_value_t *row)
 void db_window_close(db_stmt_t *s)
 {
     db_free_text(s->db, &s->window_text);
+    s->window_cursor = NULL;
+    s->window_room = 0;
     ds_vec_destroy(&s->window_rows);
 }
 
@@ -1243,6 +1260,67 @@ static db_status_t emit_row(db_stmt_t *s, db_value_t *row)
     return db_emit_window_row(s, s->candidate);
 }
 
+/* Whether the rows already arrive in the window's order, as a scan in key
+ * order gives ORDER BY the key: then the stable sort keeps them so. */
+static int in_window_order(const window_ctx_t *c, size_t n)
+{
+    const db_value_t *x, *y;
+    size_t i, k;
+    int cmp;
+    for (i = 1; i < n; i++) {
+        for (k = 0; k < c->sort->keys; k++) {
+            x = &c->rows[(i - 1) * c->width + c->sort->slots[k]];
+            y = &c->rows[i * c->width + c->sort->slots[k]];
+            if (x->type == DB_INTEGER && y->type == DB_INTEGER) {
+                if (x->u.basic.integer == y->u.basic.integer) continue;
+                cmp = x->u.basic.integer < y->u.basic.integer ? -1 : 1;
+                if (c->sort->descending[k]) cmp = -cmp;
+                if (cmp > 0) return 0;
+                break;
+            }
+            cmp = compare_keys(c->rows, c->width, c->sort, i - 1, i, k, k + 1);
+            if (cmp > 0) return 0;
+            if (cmp < 0) break;
+        }
+    }
+    return 1;
+}
+
+/* The stable order compare_positions gives, by radix passes when the
+ * keys allow (db_radix_keys); 0 to sort by comparisons instead. */
+#define RADIX_WINDOW_KEYS 8
+static int radix_window(const window_ctx_t *c, size_t *perm, size_t n)
+{
+    db_keyed_t *items;
+    db_error_t saved_error;
+    db_status_t saved_kind;
+    int descending[RADIX_WINDOW_KEYS], nulls_first[RADIX_WINDOW_KEYS], done;
+    size_t i, k;
+    if (n >= 2 && in_window_order(c, n)) {
+        for (i = 0; i < n; i++) perm[i] = i;
+        return 1;
+    }
+    if (n < 2 || c->sort->keys > RADIX_WINDOW_KEYS || n > DB_NONE / (2 * sizeof(*items))) return 0;
+    for (k = 0; k < c->sort->keys; k++) {
+        descending[k] = c->sort->descending[k];
+        nulls_first[k] = c->sort->nulls_first[k];
+    }
+    saved_error = c->s->db->error;
+    saved_kind = c->s->db->allocation_error;
+    items = (db_keyed_t *)db_alloc(c->s->db, 2 * n * sizeof(*items));
+    if (!items) {
+        c->s->db->error = saved_error;
+        c->s->db->allocation_error = saved_kind;
+        return 0;
+    }
+    for (i = 0; i < n; i++) items[i].record = c->rows + i * c->width;
+    done = db_radix_keys(items, n, items + n, c->sort->slots, descending, nulls_first, c->sort->keys);
+    if (done)
+        for (i = 0; i < n; i++) perm[i] = (size_t)((const db_value_t *)items[i].record - c->rows) / c->width;
+    db_free(c->s->db, items);
+    return done;
+}
+
 db_status_t db_window_finish(db_stmt_t *s)
 {
     window_ctx_t c;
@@ -1280,7 +1358,8 @@ db_status_t db_window_finish(db_stmt_t *s)
         c.sort = index == DB_NONE ? NULL : *(db_window_sort_t **)ds_vec_at(&s->window_sorts, index);
         if (c.sort) {
             for (i = 0; i < n; i++) perm[i] = i;
-            ds_merge_sort(perm, n, sizeof(size_t), compare_positions, &c, scratch);
+            if (!radix_window(&c, perm, n))
+                ds_merge_sort(perm, n, sizeof(size_t), compare_positions, &c, scratch);
         }
         status = sort_windows(&c, index, n, perm, group_of, group_start);
     }

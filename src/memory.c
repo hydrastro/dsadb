@@ -89,6 +89,25 @@ db_status_t db_alloc_error(db_t *db)
                                          "allocation failed");
 }
 
+/* Blocks of the default allocator up to 512 bytes, header included,
+ * round up to a 16-byte class; released ones wait in the class's list
+ * (linked through the header) until the cache holds a megabyte. */
+#define BLOCK_CLASS(total) (((total) + 15) / 16 - 1)
+
+void db_flush_block_cache(db_t *db)
+{
+    db_allocation_t *block;
+    size_t k;
+    for (k = 0; k < DB_BLOCK_CLASSES; k++) {
+        while (db->block_cache[k]) {
+            block = (db_allocation_t *)db->block_cache[k];
+            db->block_cache[k] = block->align_pointer;
+            db->config.release(block, db->config.allocator_user);
+        }
+    }
+    db->block_cache_bytes = 0;
+}
+
 void *db_alloc(db_t *db, size_t size)
 {
     db_allocation_t *block;
@@ -98,6 +117,20 @@ void *db_alloc(db_t *db, size_t size)
         return NULL;
     }
     total = size + sizeof(*block);
+    if (total <= DB_BLOCK_CLASSES * 16 && db->config.allocate == default_allocate) {
+        size_t k;
+        k = BLOCK_CLASS(total);
+        total = (k + 1) * 16;
+        block = (db_allocation_t *)db->block_cache[k];
+        if (block && total <= db->config.memory_limit - db->used) {
+            db->block_cache[k] = block->align_pointer;
+            db->block_cache_bytes -= total;
+            block->info.bytes = total;
+            db->used += total;
+            if (db->used > db->peak) db->peak = db->used;
+            return block + 1;
+        }
+    }
     /* Decoded page blocks are a cache: the query's own memory comes first. */
     if (total > db->config.memory_limit - db->used && db->block_bytes)
         db_release_blocks(db, total);
@@ -119,9 +152,20 @@ void *db_alloc(db_t *db, size_t size)
 void db_free(db_t *db, void *pointer)
 {
     db_allocation_t *block;
+    size_t bytes;
     if (pointer == NULL) return;
     block = (db_allocation_t *)pointer - 1;
-    db->used -= block->info.bytes;
+    bytes = block->info.bytes;
+    db->used -= bytes;
+    if (bytes <= DB_BLOCK_CLASSES * 16 && !(bytes & 15) && db->config.allocate == default_allocate &&
+        db->block_cache_bytes + bytes <= DB_BLOCK_CACHE_LIMIT) {
+        size_t k;
+        k = BLOCK_CLASS(bytes);
+        block->align_pointer = db->block_cache[k];
+        db->block_cache[k] = block;
+        db->block_cache_bytes += bytes;
+        return;
+    }
     db->config.release(block, db->config.allocator_user);
 }
 
@@ -172,11 +216,34 @@ static void *context_realloc(void *pointer, size_t size, void *user)
     db_t *db;
     db_allocation_t *old;
     void *next;
-    size_t old_size;
+    size_t old_size, total, old_total;
     db = (db_t *)user;
     if (pointer == NULL) return db_alloc(db, size);
     old = (db_allocation_t *)pointer - 1;
     old_size = old->info.bytes - sizeof(*old);
+    total = size + sizeof(*old);
+    old_total = old->info.bytes;
+    /* A large block of the default allocator grows with realloc, which
+     * can extend or remap it without copying. The budget still admits it
+     * only as if both copies existed, as the copying path below does. */
+    if (db->config.allocate == default_allocate && old_total > DB_BLOCK_CLASSES * 16 && size >= old_size &&
+        total > size) {
+        db_allocation_t *grown;
+        if (total > db->config.memory_limit - db->used && db->block_bytes) db_release_blocks(db, total);
+        if (total > db->config.memory_limit - db->used) {
+            db->allocation_error = DB_LIMIT;
+            return NULL;
+        }
+        grown = (db_allocation_t *)realloc(old, total);
+        if (grown == NULL) {
+            db->allocation_error = DB_NOMEM;
+            return NULL;
+        }
+        grown->info.bytes = total;
+        db->used += total - old_total;
+        if (db->used + old_total > db->peak) db->peak = db->used + old_total;
+        return grown + 1;
+    }
     /* Charge peak overlap too: a growth cannot temporarily exceed budget. */
     next = db_alloc(db, size);
     if (next == NULL) return NULL;
@@ -286,6 +353,53 @@ db_status_t db_hold_text(db_t *db, db_value_t *cells, size_t width, db_text_bloc
     return DB_OK;
 }
 
+db_status_t db_hold_run_text(db_stmt_t *s, db_value_t *cells, size_t width)
+{
+    return db_hold_text_bump(s->db, cells, width, &s->run_text, &s->run_cursor, &s->run_room, &s->run_text_bytes);
+}
+
+db_status_t db_hold_text_bump(db_t *db, db_value_t *cells, size_t width, db_text_block_t **owner,
+                              char **cursor, size_t *room, size_t *bytes)
+{
+    db_text_block_t *block;
+    char *dest;
+    size_t i, n, size, chunk, strings;
+    size = strings = 0;
+    for (i = 0; i < width; i++) {
+        if (!db_is_string(cells[i].type)) continue;
+        strings++;
+        n = cells[i].u.basic.text.size;
+        if (n > DB_NONE - sizeof(*block) - size)
+            return db_fail(db, DB_LIMIT, 0, "sort record too large");
+        size += n;
+    }
+    if (!strings) return DB_OK;
+    if (size > *room) {
+        chunk = size > 4096 ? size : 4096;
+        block = (db_text_block_t *)db_alloc(db, sizeof(*block) + chunk);
+        if (!block) return db_alloc_error(db);
+        block->next = *owner;
+        block->size = chunk;
+        *owner = block;
+        *cursor = (char *)(block + 1);
+        *room = chunk;
+        if (bytes) *bytes += chunk;
+    }
+    dest = *cursor;
+    *cursor += size;
+    *room -= size;
+    for (i = 0; i < width; i++) {
+        if (!db_is_string(cells[i].type)) continue;
+        n = cells[i].u.basic.text.size;
+        if (n) {
+            memcpy(dest, cells[i].u.basic.text.data, n);
+            cells[i].u.basic.text.data = dest;
+            dest += n;
+        } else cells[i].u.basic.text.data = "";
+    }
+    return DB_OK;
+}
+
 void *db_text_alloc(db_stmt_t *s, size_t size)
 {
     return arena_alloc(s,&s->text_chunks,size);
@@ -308,7 +422,7 @@ char *db_arena_copy(db_stmt_t *stmt, const char *text, size_t size)
     return copy;
 }
 
-void db_value_clear(db_value_t *value)
+void (db_value_clear)(db_value_t *value)
 {
     memset(value, 0, sizeof(*value));
 }

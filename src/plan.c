@@ -252,6 +252,8 @@ static db_status_t bind_aggregate(db_stmt_t *s, db_expr_t *expr, size_t depth)
     aggregate.argument = NULL;
     aggregate.filter = NULL;
     aggregate.ordered = NULL;
+    aggregate.fast = 0;
+    aggregate.fast_column = 0;
     if (expr->left) {
         status = program_new(s, expr->left, &aggregate.argument, 0, depth + 1);
         if (status != DB_OK) return status;
@@ -1538,6 +1540,55 @@ static void plan_page_key(db_stmt_t *s, db_expr_t *expr)
     }
 }
 
+/* Whether the conjuncts of expr are exactly the primary key comparisons
+ * that set the page key bounds: one lower and one upper at most, each
+ * the bound plan_page_key took. Rows inside the bounds then satisfy it. */
+static int key_terms(const db_stmt_t *s, const db_expr_t *expr, int *lower, int *upper)
+{
+    const db_expr_t *column, *bound;
+    int reversed, less;
+    if (expr->op == OP_AND)
+        return key_terms(s, expr->left, lower, upper) && key_terms(s, expr->right, lower, upper);
+    column = expr->left;
+    if (!column) return 0;
+    if (expr->op == OP_BETWEEN) {
+        if (column->op != OP_COLUMN || column->index != s->table->primary) return 0;
+        if (column->next != s->page_key_lower || column->next->next != s->page_key_upper) return 0;
+        ++*lower;
+        ++*upper;
+        return 1;
+    }
+    if (expr->op != OP_EQ && expr->op != OP_NOT_DISTINCT && (expr->op < OP_LT || expr->op > OP_GE)) return 0;
+    reversed = is_bound_value(column);
+    bound = reversed ? column : expr->right;
+    if (reversed) column = expr->right;
+    if (!column || column->op != OP_COLUMN || column->index != s->table->primary) return 0;
+    if (expr->op == OP_EQ || expr->op == OP_NOT_DISTINCT) {
+        if (bound != s->page_key_lower || bound != s->page_key_upper) return 0;
+        ++*lower;
+        ++*upper;
+        return 1;
+    }
+    less = expr->op == OP_LT || expr->op == OP_LE;
+    if (less != reversed) {
+        if (bound != s->page_key_upper) return 0;
+        ++*upper;
+    } else {
+        if (bound != s->page_key_lower) return 0;
+        ++*lower;
+    }
+    return 1;
+}
+
+static int plan_range_decides(const db_stmt_t *s)
+{
+    int lower, upper;
+    if (!s->where || !s->table || s->table->primary == DB_NONE || s->page_key_symmetric ||
+        (!s->page_key_lower && !s->page_key_upper)) return 0;
+    lower = upper = 0;
+    return key_terms(s, s->where, &lower, &upper) && lower <= 1 && upper <= 1;
+}
+
 /* An expression a join can compute from its prefix: earlier columns,
  * literals and deterministic operators, no parameters or subqueries. */
 static int prefix_expression(const db_expr_t *expr, size_t start, size_t depth)
@@ -1855,6 +1906,10 @@ static db_status_t bind_joins(db_stmt_t *s)
         if (status != DB_OK) return status;
         status = plan_equality(s, join, join->on);
         if (status != DB_OK) return status;
+        /* A hash or key probe of INTEGERs finds exactly the rows a lone
+         * equality accepts (joined_next checks the types). */
+        join->keys_decide = join->on && join->on->op == OP_EQ && join->key_count == 1 && !join->natural &&
+                            !join->using_columns;
         if (join->lateral_refs) {
             /* The right input changes with each prefix: scan it. */
             join->probe = join->hash_column = DB_NONE;
@@ -2062,6 +2117,11 @@ void db_plan_select_window(db_stmt_t *s)
         !s->limit || s->limit == DB_NONE || s->offset > DB_NONE - s->limit)
         return;
     window = s->limit + s->offset;
+    /* A window that holds a large share of a resident table's rows sorts
+     * them all instead: a heap that size costs more than the sort. */
+    if (window > 128 && s->table && !s->table->disk && !ds_vec_size(&s->joins) && !s->compound &&
+        window > (ds_vec_size(&s->table->rows) - s->table->holes) / 4)
+        return;
     if (!s->sort_memory || window <= s->sort_memory / s->results.elem_size)
         s->keep = window;
 }
@@ -3687,6 +3747,8 @@ db_status_t db_compile(db_stmt_t *s)
         if (status == DB_OK) status = plan_membership(s, s->having);
         if (status != DB_OK) return status;
     }
+    /* After HAVING, which can move the bounds: still the WHERE's own? */
+    s->range_decides = !s->preserves_right && plan_range_decides(s);
     plan_query_probes(s, s->where);
     if (s->group_input) plan_query_probes(s, s->having);
     if (!s->probe_query) plan_key_range(s, 0);

@@ -83,6 +83,8 @@ void db_sort_close(db_stmt_t *s)
     db_sort_release_batch(s);
     db_free_text(s->db, &s->run_text);
     s->run_text_bytes = 0;
+    s->run_cursor = NULL;
+    s->run_room = 0;
     if (!s->spill) return;
     for (i = 0; i < 4; i++)
         if (s->spill->tape[i]) fclose(s->spill->tape[i]);
@@ -229,21 +231,86 @@ void db_sort_records(db_t *db, ds_vec_t *vec, ds_vec_compare_func_t compare, voi
     db_free(db, pointers);
 }
 
-typedef struct keyed_record {
-    unsigned long key;
-    void *record;
-} keyed_record_t;
+typedef db_keyed_t keyed_record_t;
 
-static unsigned long record_key(const void *item, void *user)
+/* A stable LSD radix sort of the records by key, one byte per pass:
+ * every byte's counts come from one read, and bytes all records share
+ * take no pass. Keys are 64-bit here (radix_run checks). */
+static void radix_records(keyed_record_t *items, size_t n, keyed_record_t *scratch)
 {
-    (void)user;
-    return ((const keyed_record_t *)item)->key;
+    size_t counts[8][256], *count, i, pass, sum, c;
+    keyed_record_t *from, *to, *swap;
+    unsigned long key;
+    unsigned int shift;
+    memset(counts, 0, sizeof(counts));
+    for (i = 0; i < n; i++) {
+        key = items[i].key;
+        for (pass = 0; pass < 8; pass++) counts[pass][(key >> (8 * pass)) & 255]++;
+    }
+    from = items;
+    to = scratch;
+    for (pass = 0; pass < 8; pass++) {
+        count = counts[pass];
+        shift = (unsigned int)(8 * pass);
+        if (count[(from[0].key >> shift) & 255] == n) continue;
+        for (i = sum = 0; i < 256; i++) { c = count[i]; count[i] = sum; sum += c; }
+        for (i = 0; i < n; i++) to[count[(from[i].key >> shift) & 255]++] = from[i];
+        swap = from; from = to; to = swap;
+    }
+    if (from != items) memcpy(items, from, n * sizeof(*items));
 }
 
-/* INTEGER sort keys: stable radix passes from the last key to the first,
- * each placing NULLs and direction as db_compare_order does; DISTINCT's
- * tuple tie-breaker comes last. 0 when a key is not an INTEGER. */
+/* INTEGER and short string sort keys: stable radix passes from the last
+ * key to the first, each placing NULLs and direction as db_compare_order
+ * does; DISTINCT's tuple tie-breaker comes last. A string of at most six
+ * bytes (CHAR without its trailing spaces) keys as its bytes, zero
+ * padded, then its length: the order db_compare_values gives. 0 when a
+ * key is of another type or a longer string. */
 #define RADIX_KEYS 8
+
+int db_radix_keys(db_keyed_t *items, size_t n, db_keyed_t *scratch, const size_t *slot,
+                  const int *descending, const int *nulls_first, size_t keys)
+{
+    const db_value_t *v;
+    unsigned long key, top;
+    size_t i, k;
+    if (sizeof(unsigned long) < 8) return 0;
+    for (k = keys; k-- > 0;) {
+        int type;
+        /* Values map to 1 .. 2^32 (INTEGER) or 1 .. 2^56 (strings), NULL
+         * below or above them. */
+        type = DB_INTEGER;
+        for (i = 0; i < n; i++) {
+            v = (const db_value_t *)items[i].record + slot[k];
+            if (v->type != DB_NULL) { type = (int)v->type; break; }
+        }
+        top = type == DB_INTEGER ? (unsigned long)DB_INTEGER_MAX - (unsigned long)DB_INTEGER_MIN + 2UL :
+              (1UL << 28 << 28) + 1UL;
+        for (i = 0; i < n; i++) {
+            v = (const db_value_t *)items[i].record + slot[k];
+            if (v->type == DB_NULL) key = nulls_first[k] ? 0 : top;
+            else if (v->type == DB_INTEGER && type == DB_INTEGER) {
+                key = (unsigned long)(v->u.basic.integer - DB_INTEGER_MIN) + 1UL;
+                if (descending[k]) key = top - key;
+            } else if ((v->type == DB_TEXT || v->type == DB_BINARY) && (int)v->type == type) {
+                const unsigned char *bytes;
+                size_t length, j;
+                bytes = (const unsigned char *)v->u.basic.text.data;
+                length = v->u.basic.text.size;
+                if (v->type == DB_TEXT && v->u.basic.integer) while (length && bytes[length - 1] == ' ') length--;
+                if (length > 6) break;
+                key = 0;
+                for (j = 0; j < 6; j++) key = (key << 8) | (j < length ? bytes[j] : 0);
+                key = (key << 8) | length;
+                key = descending[k] ? top - 1 - key : key + 1;
+            } else break;
+            items[i].key = key;
+        }
+        if (i < n) return 0;
+        radix_records(items, n, scratch);
+    }
+    return 1;
+}
 
 static int radix_run(db_stmt_t *s)
 {
@@ -252,12 +319,10 @@ static int radix_run(db_stmt_t *s)
     keyed_record_t *items, *scratch;
     unsigned char *base, *hold;
     void **pointers;
-    const db_value_t *v;
     db_error_t saved_error;
     db_status_t saved_kind;
     size_t n, size, i, keys, k, slot[RADIX_KEYS];
     int descending[RADIX_KEYS], nulls_first[RADIX_KEYS];
-    unsigned long key, top;
     db = s->db;
     n = ds_vec_size(&s->results);
     keys = ds_vec_size(&s->order) + (s->sorted_distinct ? s->result_width : 0);
@@ -290,25 +355,10 @@ static int radix_run(db_stmt_t *s)
     }
     scratch = items + n;
     for (i = 0; i < n; i++) items[i].record = base + i * size;
-    /* Values map to 1 .. 2^32, NULL below or above them. */
-    top = (unsigned long)DB_INTEGER_MAX - (unsigned long)DB_INTEGER_MIN + 2UL;
-    for (k = keys; k-- > 0;) {
-        for (i = 0; i < n; i++) {
-            v = (const db_value_t *)items[i].record + slot[k];
-            if (v->type == DB_NULL) key = nulls_first[k] ? 0 : top;
-            else if (v->type != DB_INTEGER) break;
-            else {
-                key = (unsigned long)(v->u.basic.integer - DB_INTEGER_MIN) + 1UL;
-                if (descending[k]) key = top - key;
-            }
-            items[i].key = key;
-        }
-        if (i < n) {
-            db_free(db, hold);
-            db_free(db, items);
-            return 0;
-        }
-        ds_radix_sort_keyed(items, n, sizeof(keyed_record_t), record_key, NULL, scratch);
+    if (!db_radix_keys(items, n, scratch, slot, descending, nulls_first, keys)) {
+        db_free(db, hold);
+        db_free(db, items);
+        return 0;
     }
     /* Reuse the scratch half as the pointer array. */
     pointers = (void **)scratch;
@@ -374,21 +424,20 @@ static db_status_t flush_run(db_stmt_t *s)
     ds_vec_clear(&s->results);
     db_free_text(s->db, &s->run_text);
     s->run_text_bytes = 0;
+    s->run_cursor = NULL;
+    s->run_room = 0;
     return DB_OK;
 }
 
 static db_status_t append_owned(db_stmt_t *s, const db_value_t *values)
 {
     db_value_t *row;
-    db_text_block_t *before;
     db_status_t status;
     row = (db_value_t *)ds_vec_emplace(&s->results);
     if (!row) return db_alloc_error(s->db);
     memcpy(row, values, s->results.elem_size);
-    before = s->run_text;
-    status = db_hold_text(s->db, row, s->result_width, &s->run_text);
+    status = db_hold_run_text(s, row, s->result_width);
     if (status != DB_OK) ds_vec_pop(&s->results, NULL);
-    else if (before != s->run_text) s->run_text_bytes += s->run_text->size;
     return status;
 }
 

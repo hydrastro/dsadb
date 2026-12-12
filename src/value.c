@@ -84,6 +84,9 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
     db_instruction_t *ins;
     db_parameter_t *parameter;
     db_aggregate_t *aggregate;
+    db_program_uncompile(stmt->db, program);
+    /* Types decide the fast predicate's shape too: examine it again. */
+    program->fast_state = 0;
     top = 0;
     for (i = 0; i < ds_vec_size(&program->code); i++) {
         ins = (db_instruction_t *)ds_vec_at(&program->code, i);
@@ -264,6 +267,29 @@ size_t db_text_key_size(const db_value_t *cell)
     return n;
 }
 
+/* A BIGINT or an INTEGER as a long, when it fits: 0 otherwise. */
+static int exact_long(const db_value_t *v, long *out)
+{
+    unsigned long n;
+    int i;
+    if (v->type == DB_INTEGER) { *out = v->u.basic.integer; return 1; }
+    if (v->type != DB_BIGINT || v->u.num.scale) return 0;
+    /* Most values are small: their high pairs are zero a word at a time. */
+    i = DB_PRECISION / 2 - 1;
+    while (i >= (int)sizeof(unsigned long)) {
+        unsigned long word;
+        memcpy(&word, v->u.num.pair + i + 1 - sizeof(word), sizeof(word));
+        if (word) break;
+        i -= (int)sizeof(word);
+    }
+    for (; i >= 0 && !v->u.num.pair[i]; i--) {}
+    if (i >= (int)sizeof(long) - 1) return 0;   /* Two digits a pair: up to 2(sizeof(long)-1) digits fit. */
+    n = 0;
+    for (; i >= 0; i--) n = n * 100 + v->u.num.pair[i];
+    *out = v->u.num.negative ? -(long)n : (long)n;
+    return 1;
+}
+
 /* Bound operands have a common type. NULL sorts below all non-NULL values. */
 int db_compare_values(const db_value_t *a, const db_value_t *b)
 {
@@ -271,6 +297,31 @@ int db_compare_values(const db_value_t *a, const db_value_t *b)
     int cmp;
     if (a->type == DB_INTEGER && b->type == DB_INTEGER)
         return (a->u.basic.integer > b->u.basic.integer) - (a->u.basic.integer < b->u.basic.integer);
+    if ((a->type == DB_BIGINT || b->type == DB_BIGINT) && (a->type == DB_BIGINT || a->type == DB_INTEGER) &&
+        (b->type == DB_BIGINT || b->type == DB_INTEGER)) {
+        long x, y;
+        if (exact_long(a, &x) && exact_long(b, &y)) return (x > y) - (x < y);
+    }
+    if (a->type == DB_TEXT && b->type == DB_TEXT) {
+        const unsigned char *x, *y;
+        size_t i;
+        x = (const unsigned char *)a->u.basic.text.data;
+        y = (const unsigned char *)b->u.basic.text.data;
+        left = a->u.basic.text.size;
+        right = b->u.basic.text.size;
+        /* CHAR values compare without their trailing spaces. */
+        if (a->u.basic.integer) while (left && x[left - 1] == ' ') left--;
+        if (b->u.basic.integer) while (right && y[right - 1] == ' ') right--;
+        length = left < right ? left : right;
+        if (length > 16) {
+            cmp = memcmp(x, y, length);
+            if (cmp != 0) return (cmp > 0) - (cmp < 0);
+        } else {
+            for (i = 0; i < length; i++)
+                if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+        }
+        return (left > right) - (left < right);
+    }
     if (a->type == DB_NULL || b->type == DB_NULL)
         return (a->type != DB_NULL) - (b->type != DB_NULL);
     if (a->type == DB_DOUBLE || b->type == DB_DOUBLE) {
@@ -321,6 +372,20 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
         }
         out->type = DB_INTEGER;
         return arithmetic(db, op, a->u.basic.integer, b->u.basic.integer, offset, &out->u.basic.integer);
+    }
+    /* So do two strings compared. */
+    if (a->type == DB_TEXT && b->type == DB_TEXT && op >= OP_EQ && op <= OP_GE) {
+        comparison = db_compare_values(a, b);
+        out->type = DB_BOOLEAN;
+        switch (op) {
+        case OP_EQ: out->u.basic.integer = comparison == 0; break;
+        case OP_NE: out->u.basic.integer = comparison != 0; break;
+        case OP_LT: out->u.basic.integer = comparison < 0; break;
+        case OP_LE: out->u.basic.integer = comparison <= 0; break;
+        case OP_GT: out->u.basic.integer = comparison > 0; break;
+        default: out->u.basic.integer = comparison >= 0; break;
+        }
+        return DB_OK;
     }
     if (op == OP_DISTINCT || op == OP_NOT_DISTINCT) {
         out->type = DB_BOOLEAN;
@@ -442,7 +507,7 @@ static db_value_t leaf(db_stmt_t *stmt, const db_instruction_t *ins, const db_va
     if (ins->op == OP_ROW_START) return db_temporal_part(DB_TIMESTAMP, stmt->db->version_time);
     if (ins->op == OP_AGG) return stmt->aggregate_values[ins->index];
     if (ins->op == OP_PARAM)
-        return ((db_parameter_t *)ds_vec_at(&stmt->parameters, ins->index))->value;
+        return ((db_parameter_t *)DB_VDATA(&stmt->parameters))[ins->index].value;
     if (ins->op == OP_OUTER)
         return ((db_outer_ref_t *)ds_vec_at(&stmt->outer_refs, ins->index))->value;
     if (ins->op == OP_VARIABLE) return *db_variable(stmt->db, ins->index);
@@ -457,32 +522,218 @@ static int fast_leaf_op(int op)
     return op == OP_COLUMN || op == OP_PARAM || op == OP_OUTER || op == OP_LITERAL || op == OP_VARIABLE;
 }
 
-/* Recognize the term or conjunction ending just before end; return the
- * code position where it starts, or DB_NONE when the shape is not fast. */
-static size_t fast_parse(db_program_t *p, size_t end)
+/* INTEGER arithmetic a fast comparison may compute: two leaves, they and
+ * the operator declared INTEGER. A retyped program (db_check_program) is
+ * examined again. */
+static int fast_arithmetic_op(const db_instruction_t *ins)
+{
+    return ins->result_type == DB_INTEGER && ins[-1].result_type == DB_INTEGER &&
+           ins[-2].result_type == DB_INTEGER &&
+           (ins->op == OP_ADD || ins->op == OP_SUB || ins->op == OP_MUL || ins->op == OP_DIV || ins->op == OP_REM ||
+            (ins->op == OP_MOD && ins->index == 2));
+}
+
+/* The shapes of LIKE patterns matched directly: exact text; a prefix and
+ * a suffix around one run of percents (x, y: where the run starts and
+ * ends); %infix% (x, y: the infix). Patterns with '_' or other percents
+ * go to the interpreter. */
+enum { LIKE_OTHER, LIKE_EXACT, LIKE_AROUND, LIKE_INFIX };
+
+static unsigned char like_parse(const char *p, size_t m, size_t *x, size_t *y)
+{
+    size_t i, first, last, lo, hi;
+    first = last = DB_NONE;
+    for (i = 0; i < m; i++) {
+        if (p[i] == '_') return LIKE_OTHER;
+        if (p[i] == '%') {
+            if (first == DB_NONE) first = i;
+            last = i;
+        }
+    }
+    if (first == DB_NONE) return LIKE_EXACT;
+    for (i = first; i <= last; i++) if (p[i] != '%') break;
+    if (i > last) {
+        *x = first;
+        *y = last;
+        return LIKE_AROUND;
+    }
+    if (first != 0 || last != m - 1) return LIKE_OTHER;
+    for (lo = first; lo < m && p[lo] == '%'; lo++) {}
+    for (hi = last + 1; hi > lo && p[hi - 1] == '%'; hi--) {}
+    for (i = lo; i < hi; i++) if (p[i] == '%') return LIKE_OTHER;
+    *x = lo;
+    *y = hi;
+    return LIKE_INFIX;
+}
+
+static int like_match(unsigned char shape, size_t x, size_t y, const char *v, size_t n, const char *p, size_t m)
+{
+    size_t i, j, k;
+    if (shape == LIKE_EXACT) return n == m && (!n || !memcmp(v, p, n));
+    if (shape == LIKE_AROUND) {
+        k = m - y - 1;
+        return n >= x + k && (!x || !memcmp(v, p, x)) && (!k || !memcmp(v + n - k, p + y + 1, k));
+    }
+    /* %infix%: the first byte finds candidates; the rest compares inline. */
+    k = y - x;
+    if (k > n) return 0;
+    if (!k) return 1;
+    for (i = 0; i + k <= n; i++) {
+        if (v[i] != p[x]) continue;
+        for (j = 1; j < k && v[i + j] == p[x + j]; j++) {}
+        if (j == k) return 1;
+    }
+    return 0;
+}
+
+enum { FAST_LEAF, FAST_ARITH, FAST_TEXT };
+
+/* The operand of a comparison ending just before end: a leaf; INTEGER
+ * arithmetic of two leaves; or SUBSTRING (in characters), UPPER or LOWER
+ * of leaves, giving TEXT. Its first code position, or DB_NONE. */
+static size_t fast_operand_start(const db_instruction_t *code, size_t end, unsigned char *kind)
+{
+    const db_instruction_t *ins;
+    size_t arity, i;
+    if (!end) return DB_NONE;
+    ins = code + end - 1;
+    if (fast_leaf_op((int)ins->op)) {
+        *kind = FAST_LEAF;
+        return end - 1;
+    }
+    if (ins->op == OP_SUBSTRING && (ins->index == 2 || ins->index == 3) && ins->value.u.basic.integer != 1 &&
+        ins->result_type == DB_TEXT) {
+        arity = ins->index;
+        *kind = FAST_TEXT;
+    } else if ((ins->op == OP_UPPER || ins->op == OP_LOWER) && ins->index == 1 && ins->result_type == DB_TEXT) {
+        arity = 1;
+        *kind = FAST_TEXT;
+    } else if (ins->op == OP_ADD || ins->op == OP_SUB || ins->op == OP_MUL || ins->op == OP_DIV ||
+               ins->op == OP_REM || (ins->op == OP_MOD && ins->index == 2)) {
+        arity = 2;
+        *kind = FAST_ARITH;
+    } else return DB_NONE;
+    if (end - 1 < arity) return DB_NONE;
+    for (i = 1; i <= arity; i++)
+        if (!fast_leaf_op((int)code[end - 1 - i].op)) return DB_NONE;
+    if (*kind == FAST_ARITH && !fast_arithmetic_op(ins)) return DB_NONE;
+    return end - 1 - arity;
+}
+
+/* Recognize the predicate ending just before end: AND, OR and NOT over
+ * comparisons of leaves. Return the code position where it starts, or
+ * DB_NONE when the shape is not fast; *node is its term. */
+static size_t fast_parse(db_program_t *p, size_t end, size_t *node)
 {
     const db_instruction_t *code, *ins;
     db_fast_term_t *term;
-    size_t start, arity, i;
-    if (!end) return DB_NONE;
+    size_t start, arity, i, left, right;
+    if (!end || p->links) return DB_NONE;
     code = (const db_instruction_t *)ds_vec_data(&p->code);
     ins = code + end - 1;
-    if (ins->op == OP_AND) {
-        start = fast_parse(p, end - 1);
-        return start == DB_NONE ? DB_NONE : fast_parse(p, start);
+    if (ins->op == OP_AND || ins->op == OP_OR || ins->op == OP_NOT) {
+        start = fast_parse(p, end - 1, &right);
+        left = right;
+        if (start != DB_NONE && ins->op != OP_NOT) start = fast_parse(p, start, &left);
+        if (start == DB_NONE || p->fast_count == DB_FAST_TERMS) return DB_NONE;
+        *node = p->fast_count;
+        term = &p->fast[p->fast_count++];
+        term->op = (int)ins->op;
+        term->operand[0] = left;
+        term->operand[1] = right;
+        term->wild = 0;
+        term->computed = 0;
+        return start;
+    }
+    if (ins->op == OP_SUBQUERY && ins->index == 1 && ins->value.u.query->kind == SOURCE_EXISTS) {
+        /* EXISTS correlated by one value through a column equality: its
+         * automatic index answers once built and exact (db_auto_exists).
+         * The query cannot raise an error, so skipping it is unobservable. */
+        if (ins->value.u.query->correlated != 1 || end < 2 || p->fast_count == DB_FAST_TERMS ||
+            !fast_leaf_op((int)code[end - 2].op) || !db_exists_indexable(ins->value.u.query)) return DB_NONE;
+        *node = p->fast_count;
+        term = &p->fast[p->fast_count++];
+        term->op = OP_SUBQUERY;
+        term->operand[0] = end - 2;
+        term->operand[1] = end - 1;
+        term->wild = 1;
+        term->computed = 0;
+        return end - 2;
+    }
+    if (ins->op == OP_SUBQUERY && ins->index == 1) {
+        /* x = ANY (query) and the like, uncorrelated: the materialized
+         * rows decide without the interpreter. */
+        const db_derived_t *d;
+        d = ins->value.u.query;
+        if ((d->kind != SOURCE_ANY && d->kind != SOURCE_ALL) || d->row_width || d->correlated || d->match_type ||
+            end < 2 || p->fast_count == DB_FAST_TERMS || !fast_leaf_op((int)code[end - 2].op)) return DB_NONE;
+        *node = p->fast_count;
+        term = &p->fast[p->fast_count++];
+        term->op = OP_SUBQUERY;
+        term->operand[0] = end - 2;
+        term->operand[1] = end - 1;
+        term->wild = 1;
+        term->computed = 0;
+        return end - 2;
+    }
+    if (ins->op >= OP_EQ && ins->op <= OP_GE) {
+        /* Operands computed from leaves: INTEGER arithmetic (x % 2 = 0,
+         * a + b = c), or SUBSTRING, UPPER or LOWER compared for equality
+         * with a leaf. */
+        size_t operand[2], pos;
+        unsigned char kind[2];
+        int k;
+        pos = end - 1;
+        for (k = 1; k >= 0; k--) {
+            size_t from;
+            from = fast_operand_start(code, pos, &kind[k]);
+            if (from == DB_NONE) return DB_NONE;
+            operand[k] = pos - 1;
+            pos = from;
+        }
+        if (kind[0] != FAST_LEAF || kind[1] != FAST_LEAF) {
+            if ((kind[0] == FAST_TEXT || kind[1] == FAST_TEXT) &&
+                ((ins->op != OP_EQ && ins->op != OP_NE) || (kind[0] != FAST_LEAF && kind[1] != FAST_LEAF)))
+                return DB_NONE;
+            if (p->fast_count == DB_FAST_TERMS) return DB_NONE;
+            *node = p->fast_count;
+            term = &p->fast[p->fast_count++];
+            term->op = (int)ins->op;
+            term->wild = 0;
+            term->computed = 1;
+            /* Computations can fail: run every term, as the interpreter does. */
+            p->fast_eager = 1;
+            for (i = pos; i < end - 1; i++)
+                if (code[i].op == OP_OUTER || code[i].op == OP_VARIABLE) term->wild = 1;
+            for (k = 0; k < 2; k++) {
+                term->operand[k] = operand[k];
+                term->kind[k] = kind[k];
+            }
+            return pos;
+        }
     }
     if (ins->op >= OP_EQ && ins->op <= OP_GE) arity = 2;
+    else if (ins->op == OP_LIKE && ins->index == 2) arity = 2;
     else if (ins->op == OP_BETWEEN || ins->op == OP_BETWEEN_SYMMETRIC) arity = 3;
     else if (ins->op == OP_IS_NULL || ins->op == OP_IS_NOT_NULL) arity = 1;
     else return DB_NONE;
     if (end - 1 < arity || p->fast_count == DB_FAST_TERMS) return DB_NONE;
     start = end - 1 - arity;
+    *node = p->fast_count;
     term = &p->fast[p->fast_count++];
     term->op = (int)ins->op;
+    term->wild = 0;
+    term->computed = 0;
+    term->like_shape = LIKE_OTHER;
     for (i = 0; i < arity; i++) {
         if (!fast_leaf_op((int)code[start + i].op)) return DB_NONE;
         term->operand[i] = start + i;
+        if (code[start + i].op == OP_OUTER || code[start + i].op == OP_VARIABLE) term->wild = 1;
     }
+    if (ins->op == OP_LIKE && code[start + 1].op == OP_LITERAL && code[start + 1].value.type == DB_TEXT &&
+        !code[start + 1].value.u.basic.integer)
+        term->like_shape = like_parse(code[start + 1].value.u.basic.text.data, code[start + 1].value.u.basic.text.size,
+                                      &term->like_x, &term->like_y);
     return start;
 }
 
@@ -497,21 +748,301 @@ static const db_value_t *fast_value(db_stmt_t *s, const db_parameter_t *params,
     return &ins->value;
 }
 
-/* 1 when the term is TRUE, 0 when it is FALSE or UNKNOWN, -1 when an
- * operand is not an INTEGER and the interpreter must decide. */
+/* A comparison: 1 TRUE, 0 FALSE, 2 UNKNOWN, -1 when the operands are not
+ * two INTEGERs or two strings of one type and the interpreter must decide. */
+#define FAST_VALUE(s, params, ins, row) \
+    ((ins)->op == OP_COLUMN ? (row) + (ins)->index : (ins)->op == OP_LITERAL ? &(ins)->value : \
+     (ins)->op == OP_PARAM ? &(params)[(ins)->index].value : fast_value(s, params, ins, row))
+
+int db_fast_term_rest(db_stmt_t *s, const db_parameter_t *params, const db_instruction_t *code,
+                      const db_fast_term_t *t, const db_value_t *row, const db_value_t *a);
+
+/* C89 leaves the rounding of negative quotients to the compiler; native
+ * division serves only when it truncates toward zero, as SQL requires. */
+#define TRUNCATING_DIVISION (-7 / 2 == -3 && -7 % 2 == -1)
+
+/* leaf op leaf for an arithmetic comparison, its operands' and its own
+ * declared types INTEGER (fast_parse checked): 1 with the value in *out,
+ * 2 for NULL, -1 when the interpreter must decide (another type, or an
+ * error to raise). */
+static int fast_compute(db_stmt_t *s, const db_parameter_t *params, const db_instruction_t *ins,
+                        const db_value_t *row, long *out)
+{
+    const db_value_t *x, *y;
+    long a, b, r;
+    x = FAST_VALUE(s, params, ins - 2, row);
+    y = FAST_VALUE(s, params, ins - 1, row);
+    if (x->type != DB_INTEGER || y->type != DB_INTEGER) {
+        /* NULL arithmetic is NULL, unless the other side is not an INTEGER. */
+        if ((x->type != DB_NULL && x->type != DB_INTEGER) || (y->type != DB_NULL && y->type != DB_INTEGER))
+            return -1;
+        return 2;
+    }
+    a = x->u.basic.integer;
+    b = y->u.basic.integer;
+    switch (ins->op) {
+#if LONG_MAX > 2147483647L
+    case OP_ADD: r = a + b; break;
+    case OP_SUB: r = a - b; break;
+    case OP_MUL: r = a * b; break;
+#endif
+    case OP_DIV:
+        if (!TRUNCATING_DIVISION || b == 0 || (a == DB_INTEGER_MIN && b == -1)) return -1;
+        r = a / b;
+        break;
+    case OP_REM: case OP_MOD:
+        if (!TRUNCATING_DIVISION || b == 0 || b == -1) return -1;
+        r = a % b;
+        break;
+    default: return -1;
+    }
+    if (r < DB_INTEGER_MIN || r > DB_INTEGER_MAX) return -1;
+    *out = r;
+    return 1;
+}
+
+/* A comparison whose operands are leaves or leaf op leaf. Both operands
+ * are evaluated, as the interpreter evaluates them, before NULL decides. */
+static int fast_arithmetic(db_stmt_t *s, const db_parameter_t *params, const db_instruction_t *code,
+                           const db_fast_term_t *t, const db_value_t *row)
+{
+    const db_value_t *x;
+    long v[2];
+    int k, r, null;
+    null = 0;
+    for (k = 0; k < 2; k++) {
+        if (t->kind[k] == FAST_ARITH) {
+            r = fast_compute(s, params, code + t->operand[k], row, &v[k]);
+            if (r < 0) return -1;
+            null |= r == 2;
+        } else {
+            x = FAST_VALUE(s, params, code + t->operand[k], row);
+            if (x->type == DB_INTEGER) v[k] = x->u.basic.integer;
+            else if (x->type == DB_NULL) null = 1;
+            else return -1;
+        }
+    }
+    if (null) return 2;
+    switch (t->op) {
+    case OP_EQ: return v[0] == v[1];
+    case OP_NE: return v[0] != v[1];
+    case OP_LT: return v[0] < v[1];
+    case OP_LE: return v[0] <= v[1];
+    case OP_GT: return v[0] > v[1];
+    default: return v[0] >= v[1];
+    }
+}
+
+/* SUBSTRING, UPPER or LOWER of ASCII TEXT, = or <> a TEXT leaf, as the
+ * functions and the comparison compute it: NULL for a NULL argument, the
+ * function's errors (a negative length) and any other input to the
+ * interpreter. */
+static int fast_text(db_stmt_t *s, const db_parameter_t *params, const db_instruction_t *code,
+                     const db_fast_term_t *t, const db_value_t *row)
+{
+    const db_instruction_t *fn;
+    const db_value_t *x, *other, *arg;
+    const unsigned char *p, *q;
+    size_t n, i, start, end;
+    int side, eq;
+    side = t->kind[0] == FAST_TEXT ? 0 : 1;
+    fn = code + t->operand[side];
+    other = FAST_VALUE(s, params, code + t->operand[1 - side], row);
+    for (i = fn->index; i > 0; i--)
+        if (FAST_VALUE(s, params, fn - i, row)->type == DB_NULL) return 2;
+    x = FAST_VALUE(s, params, fn - fn->index, row);
+    if (x->type != DB_TEXT || x->u.basic.integer) return -1;
+    p = (const unsigned char *)x->u.basic.text.data;
+    n = x->u.basic.text.size;
+    for (i = 0; i < n; i++)
+        if (p[i] & 0x80) return -1;
+    start = 0;
+    end = n;
+    if (fn->op == OP_SUBSTRING) {
+        long first;
+        unsigned long count, missing;
+        arg = FAST_VALUE(s, params, fn - fn->index + 1, row);
+        if (arg->type != DB_INTEGER) return -1;
+        first = arg->u.basic.integer;
+        if (first > 1) start = (unsigned long)(first - 1) < n ? (size_t)(first - 1) : n;
+        if (fn->index == 3) {
+            arg = FAST_VALUE(s, params, fn - 1, row);
+            if (arg->type != DB_INTEGER || arg->u.basic.integer < 0) return -1;
+            count = (unsigned long)arg->u.basic.integer;
+            if (first < 1) {
+                missing = 1UL - (unsigned long)first;
+                count = count > missing ? count - missing : 0;
+            }
+            if (count < end - start) end = start + (size_t)count;
+        }
+    }
+    if (other->type == DB_NULL) return 2;
+    if (other->type != DB_TEXT || other->u.basic.integer) return -1;
+    q = (const unsigned char *)other->u.basic.text.data;
+    eq = other->u.basic.text.size == end - start;
+    if (eq && fn->op == OP_SUBSTRING) eq = !memcmp(p + start, q, end - start);
+    else if (eq) {
+        for (i = 0; i < n; i++) {
+            unsigned int c;
+            c = p[i];
+            if (fn->op == OP_UPPER && c >= 'a' && c <= 'z') c -= 'a' - 'A';
+            else if (fn->op == OP_LOWER && c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if (c != q[i]) { eq = 0; break; }
+        }
+    }
+    return t->op == OP_EQ ? eq : !eq;
+}
+
+/* Two INTEGERs here; any other term in db_fast_term_rest. */
 static int fast_term(db_stmt_t *s, const db_parameter_t *params, const db_instruction_t *code,
                      const db_fast_term_t *t, const db_value_t *row)
 {
-    const db_value_t *a, *b, *c;
+    const db_value_t *a, *b;
+    const db_instruction_t *ia, *ib;
+    long x, y;
+    if (t->computed)
+        return t->kind[0] == FAST_TEXT || t->kind[1] == FAST_TEXT ? fast_text(s, params, code, t, row) :
+               fast_arithmetic(s, params, code, t, row);
+    ia = code + t->operand[0];
+    a = FAST_VALUE(s, params, ia, row);
+    if (t->op >= OP_EQ && t->op <= OP_GE && a->type == DB_INTEGER) {
+        ib = code + t->operand[1];
+        b = FAST_VALUE(s, params, ib, row);
+        if (b->type == DB_INTEGER) {
+            x = a->u.basic.integer;
+            y = b->u.basic.integer;
+            switch (t->op) {
+            case OP_EQ: return x == y;
+            case OP_NE: return x != y;
+            case OP_LT: return x < y;
+            case OP_LE: return x <= y;
+            case OP_GT: return x > y;
+            default: return x >= y;
+            }
+        }
+    } else if (t->op == OP_BETWEEN && a->type == DB_INTEGER) {
+        const db_value_t *c;
+        ib = code + t->operand[1];
+        b = FAST_VALUE(s, params, ib, row);
+        ib = code + t->operand[2];
+        c = FAST_VALUE(s, params, ib, row);
+        if (b->type == DB_INTEGER && c->type == DB_INTEGER)
+            return a->u.basic.integer >= b->u.basic.integer && a->u.basic.integer <= c->u.basic.integer;
+    } else if ((t->op == OP_EQ || t->op == OP_NE) && a->type == DB_TEXT && !a->u.basic.integer) {
+        /* Unpadded strings are equal when their bytes are. */
+        ib = code + t->operand[1];
+        b = FAST_VALUE(s, params, ib, row);
+        if (b->type == DB_TEXT && !b->u.basic.integer) {
+            const unsigned char *p, *q;
+            size_t n, i;
+            n = a->u.basic.text.size;
+            x = n == b->u.basic.text.size;
+            if (x && n) {
+                p = (const unsigned char *)a->u.basic.text.data;
+                q = (const unsigned char *)b->u.basic.text.data;
+                if (n > 16) x = !memcmp(p, q, n);
+                else for (i = 0; i < n; i++) if (p[i] != q[i]) { x = 0; break; }
+            }
+            return t->op == OP_EQ ? (int)x : !x;
+        }
+    }
+    return db_fast_term_rest(s, params, code, t, row, a);
+}
+
+/* LIKE without ESCAPE, as like() matches bytes: an exact, prefix,
+ * suffix or infix pattern directly; -1 for any other. */
+static int fast_like(const db_value_t *a, const db_value_t *b)
+{
+    unsigned char shape;
+    size_t x, y;
+    if (a->type == DB_NULL || b->type == DB_NULL) return 2;
+    if (a->type != DB_TEXT || b->type != DB_TEXT) return -1;
+    x = y = 0;
+    shape = like_parse(b->u.basic.text.data, b->u.basic.text.size, &x, &y);
+    if (shape == LIKE_OTHER) return -1;
+    return like_match(shape, x, y, a->u.basic.text.data, a->u.basic.text.size,
+                      b->u.basic.text.data, b->u.basic.text.size);
+}
+
+int db_fast_term_rest(db_stmt_t *s, const db_parameter_t *params, const db_instruction_t *code,
+                      const db_fast_term_t *t, const db_value_t *row, const db_value_t *a)
+{
+    const db_value_t *b, *c;
     long x, lo, hi;
-    a = fast_value(s, params, code + t->operand[0], row);
     if (t->op == OP_IS_NULL) return a->type == DB_NULL;
+    if (t->op == OP_LIKE) {
+        if (t->like_shape) {
+            /* A literal pattern, parsed when the predicate was examined. */
+            const db_value_t *b;
+            if (a->type == DB_NULL) return 2;
+            if (a->type != DB_TEXT) return -1;
+            b = &code[t->operand[1]].value;
+            return like_match(t->like_shape, t->like_x, t->like_y, a->u.basic.text.data, a->u.basic.text.size,
+                              b->u.basic.text.data, b->u.basic.text.size);
+        }
+        return fast_like(a, fast_value(s, params, code + t->operand[1], row));
+    }
     if (t->op == OP_IS_NOT_NULL) return a->type != DB_NULL;
+    if (t->op == OP_SUBQUERY) {
+        db_value_t result;
+        const db_instruction_t *ins;
+        ins = code + t->operand[1];
+        if (ins->value.u.query->kind == SOURCE_EXISTS) return db_auto_exists(ins->value.u.query, a);
+        db_value_clear(&result);
+        /* An error repeats in the interpreter, which reports it. */
+        if (db_subquery(s, ins->value.u.query, a, ins->offset, &result) != DB_OK) return -1;
+        return result.type == DB_BOOLEAN ? (int)result.u.basic.integer : 2;
+    }
     b = fast_value(s, params, code + t->operand[1], row);
     c = t->op == OP_BETWEEN || t->op == OP_BETWEEN_SYMMETRIC ?
         fast_value(s, params, code + t->operand[2], row) : b;
-    if (a->type == DB_NULL || b->type == DB_NULL || c->type == DB_NULL) return 0;
-    if (a->type != DB_INTEGER || b->type != DB_INTEGER || c->type != DB_INTEGER) return -1;
+    if (a->type == DB_NULL || b->type == DB_NULL || c->type == DB_NULL) return 2;
+#define AS_LONG(v, out) ((v)->type == DB_INTEGER ? (*(out) = (v)->u.basic.integer, 1) : exact_long(v, out))
+    if ((a->type == DB_BIGINT || b->type == DB_BIGINT || c->type == DB_BIGINT) &&
+        AS_LONG(a, &x) && AS_LONG(b, &lo) && (c == b ? (hi = lo, 1) : AS_LONG(c, &hi))) {
+#undef AS_LONG
+        /* BIGINTs that fit a long (ROW_NUMBER, COUNT) compare as
+         * db_compare_values compares them. */
+        switch (t->op) {
+        case OP_EQ: return x == lo;
+        case OP_NE: return x != lo;
+        case OP_LT: return x < lo;
+        case OP_LE: return x <= lo;
+        case OP_GT: return x > lo;
+        case OP_GE: return x >= lo;
+        case OP_BETWEEN_SYMMETRIC:
+            if (lo > hi) { long swap; swap = lo; lo = hi; hi = swap; }
+            return x >= lo && x <= hi;
+        case OP_BETWEEN: return x >= lo && x <= hi;
+        default: return -1;
+        }
+    }
+    if (a->type != DB_INTEGER || b->type != DB_INTEGER || c->type != DB_INTEGER) {
+        /* Strings compare as the interpreter compares them. */
+        if (a->type != DB_TEXT || b->type != DB_TEXT || c->type != DB_TEXT) return -1;
+        if ((t->op == OP_EQ || t->op == OP_NE) && !a->u.basic.integer && !b->u.basic.integer) {
+            /* Unpadded strings are equal when their bytes are. */
+            x = a->u.basic.text.size == b->u.basic.text.size &&
+                (!a->u.basic.text.size || !memcmp(a->u.basic.text.data, b->u.basic.text.data, a->u.basic.text.size));
+            return t->op == OP_EQ ? (int)x : !x;
+        }
+        x = db_compare_values(a, b);
+        lo = 0;
+        hi = c == b ? 0 : db_compare_values(a, c);
+        if (t->op == OP_BETWEEN_SYMMETRIC && db_compare_values(b, c) > 0) {
+            long swap;
+            swap = x; x = hi; hi = swap;
+        }
+        switch (t->op) {
+        case OP_EQ: return x == 0;
+        case OP_NE: return x != 0;
+        case OP_LT: return x < 0;
+        case OP_LE: return x <= 0;
+        case OP_GT: return x > 0;
+        case OP_GE: return x >= 0;
+        default: return x >= 0 && hi <= 0;
+        }
+    }
     x = a->u.basic.integer;
     lo = b->u.basic.integer;
     hi = c->u.basic.integer;
@@ -529,27 +1060,379 @@ static int fast_term(db_stmt_t *s, const db_parameter_t *params, const db_instru
     }
 }
 
+/* Three-valued logic over the terms: comparisons cannot fail, so AND and
+ * OR may stop at a deciding operand. Arithmetic can (a zero divisor, an
+ * overflow), and the interpreter evaluates every operand: an eager
+ * predicate runs every term, and any the fast path cannot finish hands
+ * the whole predicate back, so errors are raised as the interpreter
+ * raises them. */
+static int fast_node(db_stmt_t *s, const db_parameter_t *params, const db_instruction_t *code,
+                     const db_fast_term_t *terms, size_t n, const db_value_t *row, int eager)
+{
+    const db_fast_term_t *t;
+    int a, b, decide;
+    t = &terms[n];
+    if (t->op == OP_AND || t->op == OP_OR) {
+        decide = t->op == OP_OR;
+        a = fast_node(s, params, code, terms, t->operand[0], row, eager);
+        if (a < 0 || (a == decide && !eager)) return a;
+        b = fast_node(s, params, code, terms, t->operand[1], row, eager);
+        if (b < 0 || b == decide) return b;
+        if (a == decide) return a;
+        return a == 2 || b == 2 ? 2 : a;
+    }
+    if (t->op == OP_NOT) {
+        a = fast_node(s, params, code, terms, t->operand[0], row, eager);
+        return a < 0 || a == 2 ? a : !a;
+    }
+    return fast_term(s, params, code, t, row);
+}
+
+/* Collect the comparisons under nested op nodes; 0 when another node
+ * (NOT, or the other connective) is in the way. */
+static int chain_leaves(db_program_t *p, size_t n, int op)
+{
+    const db_fast_term_t *t;
+    t = &p->fast[n];
+    if (t->op == OP_AND || t->op == OP_OR) {
+        if (t->op != op) return 0;
+        return chain_leaves(p, t->operand[0], op) && chain_leaves(p, t->operand[1], op);
+    }
+    if (t->op == OP_NOT) return 0;
+    p->fast_leaves[p->fast_leaf_count++] = n;
+    return 1;
+}
+
+/* A column, parameter or literal as a fast_simple shape reads it. */
+static int simple_leaf(db_program_t *p, const db_instruction_t *code, size_t pos, int k)
+{
+    if (code[pos].op == OP_COLUMN || code[pos].op == OP_PARAM) {
+        p->simple_kind[k] = code[pos].op == OP_COLUMN ? 0 : 1;
+        p->simple_leaf[k] = (unsigned int)code[pos].index;
+        return code[pos].index <= UINT_MAX;
+    }
+    p->simple_kind[k] = 2;
+    p->simple_leaf[k] = (unsigned int)pos;
+    return code[pos].op == OP_LITERAL && pos <= UINT_MAX;
+}
+
+static void simple_outcomes(db_program_t *p, int op)
+{
+    p->simple_pass[0] = op == OP_NE || op == OP_LT || op == OP_LE;
+    p->simple_pass[1] = op == OP_EQ || op == OP_LE || op == OP_GE;
+    p->simple_pass[2] = op == OP_NE || op == OP_GT || op == OP_GE;
+}
+
+/* Recognize p's predicate once: the term tree, and the chain shape. */
+static void fast_examine(db_program_t *p)
+{
+    int op;
+    p->fast_count = 0;
+    p->fast_chain = 0;
+    p->fast_eager = 0;
+    p->fast_simple = 0;
+    p->fast_leaf_count = 0;
+    p->fast_state = fast_parse(p, ds_vec_size(&p->code), &p->fast_root) == 0 ? 1 : 2;
+    if (p->fast_state != 1) return;
+    op = p->fast[p->fast_root].op == OP_OR ? OP_OR : OP_AND;
+    if (chain_leaves(p, p->fast_root, op)) p->fast_chain = op;
+    else p->fast_leaf_count = 0;
+    if (p->fast_leaf_count == 1) {
+        const db_fast_term_t *t;
+        const db_instruction_t *code;
+        t = &p->fast[p->fast_leaves[0]];
+        code = (const db_instruction_t *)DB_VDATA(&p->code);
+        p->fast_simple = t->op >= OP_EQ && t->op <= OP_GE && !t->computed && code[t->operand[0]].op == OP_COLUMN &&
+                         code[t->operand[1]].op != OP_COLUMN && simple_leaf(p, code, t->operand[0], 0) &&
+                         simple_leaf(p, code, t->operand[1], 1);
+        if (p->fast_simple) simple_outcomes(p, t->op);
+        /* Two leaves' INTEGER arithmetic compared with a third leaf. */
+        if (t->op >= OP_EQ && t->op <= OP_GE && t->computed && t->kind[0] != FAST_TEXT && t->kind[1] != FAST_TEXT &&
+            (t->kind[0] == FAST_ARITH) != (t->kind[1] == FAST_ARITH)) {
+            size_t at;
+            int k;
+            k = t->kind[0] == FAST_ARITH ? 0 : 1;
+            at = t->operand[k];
+            if (simple_leaf(p, code, at - 2, 0) && simple_leaf(p, code, at - 1, 1) &&
+                simple_leaf(p, code, t->operand[1 - k], 2) && code[at].op <= 255) {
+                p->fast_simple = 5;
+                p->simple_arith = (unsigned char)code[at].op;
+                simple_outcomes(p, t->op);
+                if (k) {
+                    /* leaf op computed: the computed value compares mirrored. */
+                    unsigned char swap;
+                    swap = p->simple_pass[0];
+                    p->simple_pass[0] = p->simple_pass[2];
+                    p->simple_pass[2] = swap;
+                }
+            }
+        }
+        /* column BETWEEN two parameters or literals, in that order. */
+        if (t->op == OP_BETWEEN && code[t->operand[0]].op == OP_COLUMN && code[t->operand[1]].op != OP_COLUMN &&
+            code[t->operand[2]].op != OP_COLUMN && simple_leaf(p, code, t->operand[0], 0) &&
+            simple_leaf(p, code, t->operand[1], 1) && simple_leaf(p, code, t->operand[2], 2)) p->fast_simple = 4;
+        /* column LIKE a literal pattern of a shape like_match takes. */
+        if (t->op == OP_LIKE && t->like_shape && code[t->operand[0]].op == OP_COLUMN) p->fast_simple = 2;
+        /* column IN an uncorrelated query: its INTEGERs as bits. */
+        if (t->op == OP_SUBQUERY && code[t->operand[0]].op == OP_COLUMN &&
+            code[t->operand[1]].value.u.query->kind == SOURCE_ANY &&
+            code[t->operand[1]].value.u.query->comparison == OP_EQ) p->fast_simple = 3;
+    }
+}
+
+/* An AND or OR of comparisons, without recursion. */
+static int fast_chain(db_stmt_t *s, const db_parameter_t *params, const db_program_t *p, const db_value_t *row)
+{
+    const db_instruction_t *code;
+    size_t i;
+    int r, x, decide;
+    code = (const db_instruction_t *)DB_VDATA(&p->code);
+    decide = p->fast_chain == OP_OR;
+    r = !decide;
+    for (i = 0; i < p->fast_leaf_count; i++) {
+        x = fast_term(s, params, code, &p->fast[p->fast_leaves[i]], row);
+        if (x == decide) {
+            if (!p->fast_eager) return x;
+            r = x;
+        } else if (x < 0) {
+            if (p->fast_eager) return -1;
+            r = -1;
+        } else if (x == 2 && r != decide && r >= 0) r = 2;
+    }
+    return r;
+}
+
+/* As fast_node, with every term that reads an outer reference or a
+ * variable a wildcard (3) that may take any value: 0 when the row fails
+ * whatever the wildcards hold, 2 when it can be UNKNOWN at best. */
+static int wild_node(db_stmt_t *s, const db_parameter_t *params, const db_instruction_t *code,
+                     const db_fast_term_t *terms, size_t n, const db_value_t *row)
+{
+    const db_fast_term_t *t;
+    int a, b;
+    t = &terms[n];
+    if (t->op == OP_AND || t->op == OP_OR) {
+        a = wild_node(s, params, code, terms, t->operand[0], row);
+        if (a == (t->op == OP_OR)) return a;
+        b = wild_node(s, params, code, terms, t->operand[1], row);
+        if (b == (t->op == OP_OR)) return b;
+        if (t->op == OP_AND) return a == 2 || b == 2 ? 2 : a == 3 || b == 3 ? 3 : 1;
+        return a == 3 || b == 3 ? 3 : a == 2 || b == 2 ? 2 : 0;
+    }
+    if (t->op == OP_NOT) {
+        a = wild_node(s, params, code, terms, t->operand[0], row);
+        return a == 0 ? 1 : a == 1 ? 0 : a;
+    }
+    if (t->wild) return 3;
+    a = fast_term(s, params, code, t, row);
+    return a < 0 ? 3 : a;
+}
+
+int db_may_pass(db_stmt_t *s, db_program_t *p, const db_value_t *row)
+{
+    int pass;
+    if (!p->fast_state) fast_examine(p);
+    /* Rows an eager predicate drops might raise its errors: keep them. */
+    if (p->fast_state != 1 || p->fast_eager) return 1;
+    if (p->fast_chain == OP_AND) {
+        /* Every comparison without a wildcard must hold. */
+        const db_instruction_t *code;
+        const db_fast_term_t *t;
+        size_t i;
+        code = (const db_instruction_t *)DB_VDATA(&p->code);
+        for (i = 0; i < p->fast_leaf_count; i++) {
+            t = &p->fast[p->fast_leaves[i]];
+            if (t->wild) continue;
+            pass = fast_term(s, (const db_parameter_t *)DB_VDATA(&s->parameters), code, t, row);
+            if (pass == 0 || pass == 2) return 0;
+        }
+        return 1;
+    }
+    pass = wild_node(s, (const db_parameter_t *)DB_VDATA(&s->parameters),
+                     (const db_instruction_t *)DB_VDATA(&p->code), p->fast, p->fast_root, row);
+    return pass == 1 || pass == 3;
+}
+
+/* Whether p is an AND of fast comparisons in which the only term reading
+ * outside the row is column = the outer slot: db_must_pass then decides
+ * the others for a row exactly, or says it cannot. */
+int db_auto_filter_exact(db_program_t *p, size_t column, size_t slot)
+{
+    const db_instruction_t *code, *a, *b;
+    const db_fast_term_t *t;
+    size_t i, wild;
+    if (!p) return 0;
+    if (!p->fast_state) fast_examine(p);
+    if (p->fast_state != 1 || p->fast_eager || p->fast_chain != OP_AND) return 0;
+    code = (const db_instruction_t *)DB_VDATA(&p->code);
+    for (i = wild = 0; i < p->fast_leaf_count; i++) {
+        t = &p->fast[p->fast_leaves[i]];
+        if (!t->wild) continue;
+        if (wild++ || t->op != OP_EQ || t->computed) return 0;
+        a = code + t->operand[0];
+        b = code + t->operand[1];
+        if (a->op != OP_COLUMN) { const db_instruction_t *swap = a; a = b; b = swap; }
+        if (a->op != OP_COLUMN || a->index != column || b->op != OP_OUTER || b->index != slot) return 0;
+    }
+    return wild == 1;
+}
+
+/* For a program db_auto_filter_exact accepts: 1 when every term but the
+ * outer equality holds for row, 0 when one does not, -1 when one is
+ * undecided here (another type: the interpreter would decide). */
+int db_must_pass(db_stmt_t *s, db_program_t *p, const db_value_t *row)
+{
+    const db_instruction_t *code;
+    const db_fast_term_t *t;
+    size_t i;
+    int pass, undecided;
+    code = (const db_instruction_t *)DB_VDATA(&p->code);
+    undecided = 0;
+    for (i = 0; i < p->fast_leaf_count; i++) {
+        t = &p->fast[p->fast_leaves[i]];
+        if (t->wild) continue;
+        pass = fast_term(s, (const db_parameter_t *)DB_VDATA(&s->parameters), code, t, row);
+        if (pass == 0 || pass == 2) return 0;
+        if (pass < 0) undecided = 1;
+    }
+    return undecided ? -1 : 1;
+}
+
+/* Leaf k of a fast_simple shape: a parameter or a literal (kind 1 or 2). */
+#define SIMPLE_OPERAND(k) (p->simple_kind[k] == 1 ? \
+                           &((const db_parameter_t *)DB_VDATA(&s->parameters))[p->simple_leaf[k]].value : \
+                           &((const db_instruction_t *)DB_VDATA(&p->code))[p->simple_leaf[k]].value)
+
 db_status_t db_test(db_stmt_t *s, db_program_t *p, const db_value_t *row)
+{
+    if (p->fast_simple == 1) {
+        const db_value_t *a, *b;
+        a = row + p->simple_leaf[0];
+        b = SIMPLE_OPERAND(1);
+        if (a->type == DB_INTEGER && b->type == DB_INTEGER) {
+            long x, y;
+            x = a->u.basic.integer;
+            y = b->u.basic.integer;
+            return p->simple_pass[(x > y) - (x < y) + 1] ? DB_ROW : DB_DONE;
+        }
+        /* Unpadded strings are equal when their bytes are: = and <> only. */
+        if (p->simple_pass[0] == p->simple_pass[2] && a->type == DB_TEXT && b->type == DB_TEXT &&
+            !a->u.basic.integer && !b->u.basic.integer) {
+            const unsigned char *x, *y;
+            size_t n, i;
+            int eq;
+            n = a->u.basic.text.size;
+            eq = n == b->u.basic.text.size;
+            if (eq && n) {
+                /* Words, then bytes: no call, so no frame for the others. */
+                x = (const unsigned char *)a->u.basic.text.data;
+                y = (const unsigned char *)b->u.basic.text.data;
+                i = 0;
+                if (x[0] == y[0])
+                    while (i + sizeof(unsigned long) <= n) {
+                        unsigned long u, v;
+                        memcpy(&u, x + i, sizeof(u));
+                        memcpy(&v, y + i, sizeof(v));
+                        if (u != v) break;
+                        i += sizeof(u);
+                    }
+                while (i < n && x[i] == y[i]) i++;
+                eq = i == n;
+            }
+            return eq == p->simple_pass[1] ? DB_ROW : DB_DONE;
+        }
+    } else if (p->fast_simple == 4) {
+        const db_value_t *a, *b, *c;
+        a = row + p->simple_leaf[0];
+        b = SIMPLE_OPERAND(1);
+        c = SIMPLE_OPERAND(2);
+        if (a->type == DB_INTEGER && b->type == DB_INTEGER && c->type == DB_INTEGER)
+            return b->u.basic.integer <= a->u.basic.integer && a->u.basic.integer <= c->u.basic.integer ?
+                   DB_ROW : DB_DONE;
+    } else if (p->fast_simple == 5) {
+        /* As fast_compute computes it: overflow, a zero divisor and the
+         * like go to the interpreter, which raises the error. */
+        const db_value_t *x, *y, *z;
+        long a, b, r;
+        int ok;
+        x = p->simple_kind[0] ? SIMPLE_OPERAND(0) : row + p->simple_leaf[0];
+        y = p->simple_kind[1] ? SIMPLE_OPERAND(1) : row + p->simple_leaf[1];
+        z = p->simple_kind[2] ? SIMPLE_OPERAND(2) : row + p->simple_leaf[2];
+        if (x->type == DB_INTEGER && y->type == DB_INTEGER && z->type == DB_INTEGER) {
+            a = x->u.basic.integer;
+            b = y->u.basic.integer;
+            r = 0;
+            ok = 0;
+            switch (p->simple_arith) {
+#if LONG_MAX > 2147483647L
+            case OP_ADD: r = a + b; ok = 1; break;
+            case OP_SUB: r = a - b; ok = 1; break;
+            case OP_MUL: r = a * b; ok = 1; break;
+#endif
+            case OP_DIV:
+                ok = TRUNCATING_DIVISION && b != 0 && !(a == DB_INTEGER_MIN && b == -1);
+                if (ok) r = a / b;
+                break;
+            case OP_REM: case OP_MOD:
+                ok = TRUNCATING_DIVISION && b != 0 && b != -1;
+                if (ok) r = a % b;
+                break;
+            default: break;
+            }
+            if (ok && r >= DB_INTEGER_MIN && r <= DB_INTEGER_MAX) {
+                b = z->u.basic.integer;
+                return p->simple_pass[(r > b) - (r < b) + 1] ? DB_ROW : DB_DONE;
+            }
+        }
+    }
+    return db_test_program(s, p, row);
+}
+
+#undef SIMPLE_OPERAND
+
+/* Extern so that db_test stays a small frame for its common case. */
+db_status_t db_test_program(db_stmt_t *s, db_program_t *p, const db_value_t *row)
 {
     const db_instruction_t *code;
     db_value_t value;
     db_status_t status;
-    size_t i;
     int pass;
-    if (!p->fast_state) {
-        p->fast_count = 0;
-        p->fast_state = fast_parse(p, ds_vec_size(&p->code)) == 0 ? 1 : 2;
-    }
-    if (p->fast_state == 1) {
-        const db_parameter_t *params;
-        code = (const db_instruction_t *)ds_vec_data(&p->code);
-        params = (const db_parameter_t *)ds_vec_data(&s->parameters);
-        for (i = 0; i < p->fast_count; i++) {
-            pass = fast_term(s, params, code, &p->fast[i], row);
-            if (pass < 0) break;
-            if (!pass) return DB_DONE;
+    if (p->fast_simple == 3) {
+        const db_fast_term_t *t;
+        const db_derived_t *d;
+        const db_value_t *a;
+        code = (const db_instruction_t *)DB_VDATA(&p->code);
+        t = &p->fast[p->fast_leaves[0]];
+        d = code[t->operand[1]].value.u.query;
+        a = row + code[t->operand[0]].index;
+        /* Without a match the answer is FALSE or UNKNOWN: no row. */
+        if (d->ready && d->int_bits && a->type == DB_INTEGER)
+            return db_int_member(d, a->u.basic.integer) ? DB_ROW : DB_DONE;
+    } else if (p->fast_simple == 2) {
+        const db_fast_term_t *t;
+        const db_value_t *a, *b;
+        code = (const db_instruction_t *)DB_VDATA(&p->code);
+        t = &p->fast[p->fast_leaves[0]];
+        a = row + code[t->operand[0]].index;
+        if (a->type == DB_TEXT) {
+            b = &code[t->operand[1]].value;
+            return like_match(t->like_shape, t->like_x, t->like_y, a->u.basic.text.data, a->u.basic.text.size,
+                              b->u.basic.text.data, b->u.basic.text.size) ? DB_ROW : DB_DONE;
         }
-        if (i == p->fast_count) return DB_ROW;
+    }
+    if (!p->fast_state) fast_examine(p);
+    if (p->fast_state == 1) {
+        if (p->fast_leaf_count == 1)
+            pass = fast_term(s, (const db_parameter_t *)DB_VDATA(&s->parameters),
+                             (const db_instruction_t *)DB_VDATA(&p->code), &p->fast[p->fast_leaves[0]], row);
+        else if (p->fast_chain)
+            pass = fast_chain(s, (const db_parameter_t *)DB_VDATA(&s->parameters), p, row);
+        else {
+            code = (const db_instruction_t *)DB_VDATA(&p->code);
+            pass = fast_node(s, (const db_parameter_t *)DB_VDATA(&s->parameters), code, p->fast, p->fast_root, row,
+                             p->fast_eager);
+        }
+        if (pass >= 0) return pass == 1 ? DB_ROW : DB_DONE;
     }
     status = db_eval(s, p, row, &value);
     if (status != DB_OK) return status;
@@ -660,13 +1543,14 @@ static db_status_t eval_branch(db_stmt_t *s, const db_program_t *p, const db_val
  * both evaluate the same operations in the same order, and evaluation has
  * no other effects, so starting over is safe. */
 #define INTEGER_STACK 32
-/* C89 leaves the rounding of negative quotients to the compiler; native
- * division serves only when it truncates toward zero, as SQL requires. */
-#define TRUNCATING_DIVISION (-7 / 2 == -3 && -7 % 2 == -1)
 
 static int integer_op(db_op_t op, size_t arity, int lazy)
 {
     if (op == OP_COLUMN || op == OP_LITERAL || op == OP_PARAM || op == OP_OUTER || op == OP_VARIABLE) return 1;
+    /* Cells of the row being evaluated, as db_eval reads them, and the
+     * group's aggregates. */
+    if (op == OP_SET_FIELD || op == OP_GROUP || op == OP_WINDOW || op == OP_SLOT || op == OP_OUTPUT ||
+        op == OP_AGG) return 1;
     if ((op >= OP_NEG && op <= OP_IS_NOT_UNKNOWN) || (op >= OP_ADD && op <= OP_GE) ||
         op == OP_AND || op == OP_OR) return 1;
     if (lazy && (op == OP_CASE || op == OP_SIMPLE_CASE || op == OP_COALESCE)) return 1;
@@ -700,8 +1584,10 @@ static int integer_leaf(db_stmt_t *s, const db_instruction_t *ins, const db_valu
                         long *v, unsigned char *t)
 {
     const db_value_t *x;
-    if (ins->op == OP_COLUMN) x = row + ins->index;
-    else if (ins->op == OP_PARAM) x = &((const db_parameter_t *)ds_vec_data(&s->parameters))[ins->index].value;
+    if (ins->op == OP_COLUMN || ins->op == OP_SET_FIELD || ins->op == OP_GROUP || ins->op == OP_WINDOW ||
+        ins->op == OP_SLOT || ins->op == OP_OUTPUT) x = row + ins->index;
+    else if (ins->op == OP_AGG) x = s->aggregate_values + ins->index;
+    else if (ins->op == OP_PARAM) x = &((const db_parameter_t *)DB_VDATA(&s->parameters))[ins->index].value;
     else if (ins->op == OP_OUTER) x = &((const db_outer_ref_t *)ds_vec_data(&s->outer_refs))[ins->index].value;
     else if (ins->op == OP_VARIABLE) x = db_variable(s->db, ins->index);
     else x = &ins->value;
@@ -859,6 +1745,13 @@ static int integer_range(db_stmt_t *s, const db_instruction_t *code, size_t firs
                 continue;
             }
         }
+        if (ins->op == OP_MOD && ins->index == 2 && t[top - 1] == DB_INTEGER && t[top - 2] == DB_INTEGER &&
+            ins->result_type == DB_INTEGER && TRUNCATING_DIVISION && v[top - 1] != 0 && v[top - 1] != -1) {
+            /* MOD of two INTEGERs, which cannot overflow here. */
+            top--;
+            v[top - 1] %= v[top];
+            continue;
+        }
         arity = ins->op < OP_ADD ? 1 : ins->op < OP_ABS ? 2 : ins->index;
         top -= arity;
         if (!integer_apply(s, ins, &v[top], &t[top], status)) return 0;
@@ -931,6 +1824,507 @@ static int integer_node(db_stmt_t *s, const db_program_t *p, const db_value_t *r
 
 /* 1 when *out holds the result or *status an error; 0 when the general
  * interpreter must evaluate the program. */
+/* INTEGER programs compiled once to register operations: each operator
+ * reads its operands (registers, columns, parameters or literals)
+ * directly, CASE and COALESCE become jumps, and the common operators on
+ * two INTEGERs run inline. Every other step is integer_apply's, and the
+ * checks are integer_range's and integer_node's, so the results, errors
+ * and hand-backs to the general interpreter are theirs. The leaves' and
+ * operators' declared types are checked when compiling, so a retyped
+ * program (db_check_program) compiles again.
+ *
+ * A comparison that only decides a WHEN jumps itself; a THEN value moves
+ * and jumps in one step; and an operator on two leaves that code run on
+ * every path already computed reads that register instead. */
+enum { RM_REG, RM_COLUMN, RM_CONST, RM_PARAM, RM_LEAF };
+enum {
+    RC_UNARY, RC_BINARY, RC_MOVE, RC_MOVE_JUMP, RC_JUMP_FALSE, RC_JUMP_UNEQUAL, RC_JUMP_NOT_NULL, RC_JUMP,
+    RC_CHECK, RC_CMP_JUMP,
+    /* Two INTEGERs whose result has the operator's declared type, inline;
+     * other operands as RC_BINARY. */
+    RC_ADD, RC_SUB, RC_MUL, RC_DIV, RC_REM, RC_EQ, RC_NE, RC_LT, RC_LE, RC_GT, RC_GE,
+    RC_NULLIF                      /* NULLIF of INTEGERs, as integer_apply computes it. */
+};
+#define REG_LIMIT 64
+#define REG_SHARED 16
+
+typedef struct db_reg_operand {
+    unsigned char mode;
+    unsigned char type;            /* RM_CONST: the literal's type. */
+    unsigned char want;            /* RM_COLUMN, RM_PARAM: the type a non-NULL value must have. */
+    size_t index;                  /* Register, column or parameter. */
+    size_t pc;                     /* RM_LEAF: the leaf's instruction. */
+    long value;                    /* RM_CONST. */
+} db_reg_operand_t;
+
+typedef struct db_reg_op {
+    unsigned char code;
+    unsigned char compare;         /* RC_CMP_JUMP: RC_EQ .. RC_GE, or RC_BINARY. */
+    size_t pc;                     /* The operation's instruction. */
+    size_t dst, target;
+    db_reg_operand_t a, b;
+} db_reg_op_t;
+
+typedef struct db_reg_program {
+    size_t count;
+    size_t result;                 /* The register holding the value. */
+    db_reg_op_t ops[REG_LIMIT];
+} db_reg_program_t;
+
+typedef struct db_reg_build {
+    const db_program_t *p;
+    const db_instruction_t *code;
+    db_reg_program_t *rp;
+    size_t registers;
+    int failed;
+    int level;                     /* Inside how many conditional parts. */
+    size_t shared[REG_SHARED], shared_count; /* Ops every path runs. */
+} db_reg_build_t;
+
+static size_t reg_emit(db_reg_build_t *b, unsigned char code, size_t pc, int value)
+{
+    db_reg_op_t *op;
+    if (b->rp->count == REG_LIMIT || (value && b->registers == REG_LIMIT)) { b->failed = 1; return 0; }
+    op = &b->rp->ops[b->rp->count];
+    memset(op, 0, sizeof(*op));
+    op->code = code;
+    op->pc = pc;
+    op->dst = value ? b->registers++ : 0;
+    return b->rp->count++;
+}
+
+static db_reg_operand_t reg_register(size_t index)
+{
+    db_reg_operand_t o;
+    memset(&o, 0, sizeof(o));
+    o.mode = RM_REG;
+    o.index = index;
+    return o;
+}
+
+static db_reg_operand_t reg_leaf(db_reg_build_t *b, size_t pc)
+{
+    const db_instruction_t *ins;
+    db_reg_operand_t o;
+    ins = b->code + pc;
+    memset(&o, 0, sizeof(o));
+    o.pc = pc;
+    o.index = ins->index;
+    /* No value has type 255: then only NULL passes, as in integer_range. */
+    o.want = (unsigned char)(ins->result_type == DB_INTEGER || ins->result_type == DB_BOOLEAN ?
+                             ins->result_type : 255);
+    if (ins->op == OP_COLUMN || ins->op == OP_SET_FIELD || ins->op == OP_GROUP || ins->op == OP_WINDOW ||
+        ins->op == OP_SLOT || ins->op == OP_OUTPUT) o.mode = RM_COLUMN;
+    else if (ins->op == OP_PARAM) o.mode = RM_PARAM;
+    else if (ins->op == OP_LITERAL) {
+        /* integer_leaf and integer_range would hand any other literal back. */
+        if ((ins->value.type != DB_NULL && ins->value.type != DB_INTEGER && ins->value.type != DB_BOOLEAN) ||
+            (ins->value.type != DB_NULL && (int)ins->value.type != ins->result_type)) b->failed = 1;
+        o.mode = RM_CONST;
+        o.type = (unsigned char)ins->value.type;
+        o.value = ins->value.u.basic.integer;
+    } else o.mode = RM_LEAF;
+    return o;
+}
+
+static int reg_same_leaf(const db_reg_operand_t *x, const db_reg_operand_t *y)
+{
+    if (x->mode != y->mode || x->mode == RM_REG) return 0;
+    if (x->mode == RM_CONST) return x->type == y->type && x->value == y->value;
+    if (x->mode == RM_LEAF) return x->pc == y->pc;
+    return x->index == y->index && x->want == y->want;
+}
+
+/* An operator on its operands, which the caller compiled. */
+static db_reg_operand_t reg_operator(db_reg_build_t *b, size_t pc, const db_reg_operand_t *args, size_t n)
+{
+    const db_instruction_t *ins;
+    const db_reg_op_t *seen;
+    size_t op, i;
+    unsigned char code;
+    if (n < 1 || n > 2) { b->failed = 1; return reg_register(0); }
+    ins = b->code + pc;
+    code = n == 1 ? RC_UNARY : RC_BINARY;
+    if (n == 2 && ins->op >= OP_EQ && ins->op <= OP_GE && ins->result_type == DB_BOOLEAN)
+        code = (unsigned char)(RC_EQ + (ins->op - OP_EQ));
+    else if (n == 2 && ins->result_type == DB_INTEGER) {
+        switch (ins->op) {
+#if LONG_MAX > 2147483647L
+        case OP_ADD: code = RC_ADD; break;
+        case OP_SUB: code = RC_SUB; break;
+        case OP_MUL: code = RC_MUL; break;
+#endif
+        case OP_DIV: code = RC_DIV; break;
+        case OP_REM: code = RC_REM; break;
+        case OP_MOD: if (ins->index == 2) code = RC_REM; break;
+        case OP_NULLIF: if (ins->index == 2) code = RC_NULLIF; break;
+        default: break;
+        }
+    }
+    /* The same operator on the same leaves, computed on every path. */
+    for (i = 0; n == 2 && i < b->shared_count; i++) {
+        seen = &b->rp->ops[b->shared[i]];
+        if (seen->code == code && b->code[seen->pc].op == ins->op &&
+            b->code[seen->pc].result_type == ins->result_type && b->code[seen->pc].index == ins->index &&
+            reg_same_leaf(&seen->a, &args[0]) && reg_same_leaf(&seen->b, &args[1]))
+            return reg_register(seen->dst);
+    }
+    op = reg_emit(b, code, pc, 1);
+    if (b->failed) return reg_register(0);
+    b->rp->ops[op].a = args[0];
+    if (n == 2) b->rp->ops[op].b = args[1];
+    if (n == 2 && !b->level && args[0].mode != RM_REG && args[1].mode != RM_REG &&
+        b->shared_count < REG_SHARED) b->shared[b->shared_count++] = op;
+    return reg_register(b->rp->ops[op].dst);
+}
+
+/* Postfix code[first..last] without CASE or COALESCE. */
+static db_reg_operand_t reg_range(db_reg_build_t *b, size_t first, size_t last)
+{
+    db_reg_operand_t stack[INTEGER_STACK];
+    const db_instruction_t *ins;
+    size_t i, top, arity;
+    top = 0;
+    for (i = first; i <= last && !b->failed; i++) {
+        ins = b->code + i;
+        if (ins->op < OP_NEG) {
+            if (top == INTEGER_STACK) { b->failed = 1; break; }
+            stack[top++] = reg_leaf(b, i);
+            continue;
+        }
+        arity = ins->op < OP_ADD ? 1 : ins->op < OP_ABS ? 2 : ins->index;
+        if (arity < 1 || arity > 2 || top < arity) { b->failed = 1; break; }
+        top -= arity;
+        stack[top] = reg_operator(b, i, &stack[top], arity);
+        top++;
+    }
+    if (b->failed || top != 1) { b->failed = 1; return reg_register(0); }
+    return stack[0];
+}
+
+static size_t reg_move(db_reg_build_t *b, size_t dst, db_reg_operand_t from, size_t pc, unsigned char code)
+{
+    size_t op;
+    op = reg_emit(b, code, pc, 0);
+    if (b->failed) return 0;
+    b->rp->ops[op].dst = dst;
+    b->rp->ops[op].a = from;
+    return op;
+}
+
+static int reg_shared(const db_reg_build_t *b, size_t op)
+{
+    size_t i;
+    for (i = 0; i < b->shared_count; i++) if (b->shared[i] == op) return 1;
+    return 0;
+}
+
+/* A WHEN condition: its comparison jumps when it is not TRUE. Returns
+ * the jump, whose target the caller sets. */
+static size_t reg_when(db_reg_build_t *b, db_reg_operand_t value, size_t count, size_t pc)
+{
+    db_reg_op_t *last;
+    size_t jump;
+    last = b->rp->count > count ? &b->rp->ops[b->rp->count - 1] : NULL;
+    if (last && value.mode == RM_REG && last->dst == value.index && !reg_shared(b, b->rp->count - 1) &&
+        ((last->code >= RC_EQ && last->code <= RC_GE) ||
+         (last->code == RC_BINARY && b->code[last->pc].op >= OP_EQ && b->code[last->pc].op <= OP_GE))) {
+        last->compare = last->code;
+        last->code = RC_CMP_JUMP;
+        return b->rp->count - 1;
+    }
+    jump = reg_emit(b, RC_JUMP_FALSE, pc, 0);
+    if (!b->failed) b->rp->ops[jump].a = value;
+    return jump;
+}
+
+/* The subtree at pc, as integer_node walks it. */
+static db_reg_operand_t reg_node(db_reg_build_t *b, size_t pc, size_t depth)
+{
+    const db_operand_links_t *links;
+    const db_instruction_t *ins;
+    db_reg_operand_t args[2], test, value;
+    size_t child, arm, result, jump, ends[REG_LIMIT], n, i, count;
+    links = b->p->links;
+    if (b->failed || depth > 32) { b->failed = 1; return reg_register(0); }
+    if (links[pc].plain) return reg_range(b, links[pc].first, pc);
+    ins = b->code + pc;
+    child = links[pc].child;
+    if (ins->op == OP_CASE || ins->op == OP_SIMPLE_CASE || ins->op == OP_COALESCE) {
+        if (b->registers == REG_LIMIT) { b->failed = 1; return reg_register(0); }
+        result = b->registers++;
+        n = 0;
+        if (ins->op == OP_COALESCE) {
+            for (; child != DB_NONE && !b->failed; child = links[child].sibling) {
+                value = reg_node(b, child, depth + 1);
+                reg_move(b, result, value, child, RC_MOVE);
+                jump = reg_emit(b, RC_JUMP_NOT_NULL, pc, 0);
+                if (b->failed) break;
+                b->rp->ops[jump].a = reg_register(result);
+                ends[n++] = jump;
+                /* The other arguments run only when this one is NULL. */
+                if (n == 1) b->level++;
+            }
+        } else {
+            test = reg_register(0);
+            if (ins->op == OP_SIMPLE_CASE) {
+                test = reg_node(b, child, depth + 1);
+                child = child == DB_NONE ? DB_NONE : links[child].sibling;
+            }
+            while (!b->failed && child != DB_NONE && (arm = links[child].sibling) != DB_NONE) {
+                count = b->rp->count;
+                value = reg_node(b, child, depth + 1);
+                if (ins->op == OP_CASE) jump = reg_when(b, value, count, pc);
+                else {
+                    jump = reg_emit(b, RC_JUMP_UNEQUAL, pc, 0);
+                    if (!b->failed) { b->rp->ops[jump].a = test; b->rp->ops[jump].b = value; }
+                }
+                if (b->failed) break;
+                /* Past the first test, code runs on some paths only. */
+                if (!n) b->level++;
+                value = reg_node(b, arm, depth + 1);
+                i = reg_move(b, result, value, arm, RC_MOVE_JUMP);
+                if (b->failed) break;
+                ends[n++] = i;
+                b->rp->ops[jump].target = b->rp->count;
+                child = links[arm].sibling;
+            }
+            if (child == DB_NONE) b->failed = 1;
+            else if (!b->failed) {
+                if (!n) b->level++;
+                value = reg_node(b, child, depth + 1);
+                reg_move(b, result, value, child, RC_MOVE);
+            }
+        }
+        if (n) b->level--;
+        for (i = 0; i < n && !b->failed; i++) b->rp->ops[ends[i]].target = b->rp->count;
+        i = reg_emit(b, RC_CHECK, pc, 0);
+        if (!b->failed) b->rp->ops[i].a = reg_register(result);
+        return reg_register(result);
+    }
+    for (n = 0; child != DB_NONE && !b->failed; n++, child = links[child].sibling) {
+        if (n == 2) { b->failed = 1; break; }
+        args[n] = reg_node(b, child, depth + 1);
+    }
+    if (b->failed) return reg_register(0);
+    return reg_operator(b, pc, args, n);
+}
+
+/* Compile p once; NULL when it does not fit. The code is built on the
+ * stack and kept at its own size. */
+static db_reg_program_t *reg_compile(db_stmt_t *s, db_program_t *p)
+{
+    db_reg_build_t b;
+    db_reg_program_t work, *kept;
+    db_reg_operand_t result;
+    db_error_t saved_error;
+    db_status_t saved_kind;
+    size_t n, bytes;
+    if (p->regs) return p->regs == (void *)p ? NULL : (db_reg_program_t *)p->regs;
+    p->regs = p;
+    n = ds_vec_size(&p->code);
+    if (n < 2) return NULL;
+    b.p = p;
+    b.code = (const db_instruction_t *)DB_VDATA(&p->code);
+    b.rp = &work;
+    work.count = 0;
+    b.registers = 0;
+    b.failed = 0;
+    b.level = 0;
+    b.shared_count = 0;
+    result = p->links ? reg_node(&b, n - 1, 0) : reg_range(&b, 0, n - 1);
+    if (!b.failed && result.mode != RM_REG) {
+        size_t op;
+        if (b.registers == REG_LIMIT) b.failed = 1;
+        else {
+            op = reg_move(&b, b.registers++, result, n - 1, RC_MOVE);
+            if (!b.failed) result = reg_register(work.ops[op].dst);
+        }
+    }
+    if (b.failed) return NULL;
+    work.result = result.index;
+    bytes = sizeof(work) - (REG_LIMIT - work.count) * sizeof(work.ops[0]);
+    saved_error = s->db->error;
+    saved_kind = s->db->allocation_error;
+    kept = (db_reg_program_t *)db_alloc(s->db, bytes);
+    if (!kept) {
+        s->db->error = saved_error;
+        s->db->allocation_error = saved_kind;
+        return NULL;
+    }
+    memcpy(kept, &work, bytes);
+    p->regs = kept;
+    return kept;
+}
+
+void db_program_uncompile(db_t *db, db_program_t *p)
+{
+    if (p->regs && p->regs != (void *)p) db_free(db, p->regs);
+    p->regs = NULL;
+}
+
+/* An operand as integer_leaf reads a leaf, with integer_range's check of
+ * its type against the leaf's declared one. */
+#define REG_LOAD(o, VAL, TYP) do { \
+        const db_value_t *x_; \
+        if ((o)->mode == RM_REG) { VAL = v[(o)->index]; TYP = t[(o)->index]; break; } \
+        if ((o)->mode == RM_CONST) { VAL = (o)->value; TYP = (o)->type; break; } \
+        if ((o)->mode == RM_COLUMN) x_ = row + (o)->index; \
+        else if ((o)->mode == RM_PARAM) x_ = &params[(o)->index].value; \
+        else { \
+            if (!integer_leaf(s, code + (o)->pc, row, &VAL, &TYP)) return 0; \
+            if (TYP != DB_NULL && TYP != (o)->want) return 0; \
+            break; \
+        } \
+        TYP = (unsigned char)x_->type; \
+        VAL = x_->u.basic.integer; \
+        if (TYP != DB_NULL && TYP != (o)->want) return 0; \
+    } while (0)
+
+#define REG_INTS(op) \
+    REG_LOAD(&(op)->a, a, ta); \
+    REG_LOAD(&(op)->b, b, tb); \
+    if (ta != DB_INTEGER || tb != DB_INTEGER) goto binary
+
+#define REG_SET(op, value, type) do { v[(op)->dst] = (value); t[(op)->dst] = (type); } while (0)
+
+int db_reg_run(db_stmt_t *s, const db_program_t *p, const void *compiled, const db_value_t *row,
+               long *out, unsigned char *out_type, db_status_t *status)
+{
+    const db_reg_program_t *rp;
+    long v[REG_LIMIT], a, b, r, args[2];
+    unsigned char t[REG_LIMIT], ta, tb, types[2];
+    const db_instruction_t *code;
+    const db_parameter_t *params;
+    const db_reg_op_t *op, *end;
+    rp = (const db_reg_program_t *)compiled;
+    code = (const db_instruction_t *)DB_VDATA(&p->code);
+    params = (const db_parameter_t *)DB_VDATA(&s->parameters);
+    end = rp->ops + rp->count;
+    for (op = rp->ops; op < end; op++) {
+        switch (op->code) {
+        case RC_EQ: REG_INTS(op); REG_SET(op, a == b, DB_BOOLEAN); continue;
+        case RC_NE: REG_INTS(op); REG_SET(op, a != b, DB_BOOLEAN); continue;
+        case RC_LT: REG_INTS(op); REG_SET(op, a < b, DB_BOOLEAN); continue;
+        case RC_LE: REG_INTS(op); REG_SET(op, a <= b, DB_BOOLEAN); continue;
+        case RC_GT: REG_INTS(op); REG_SET(op, a > b, DB_BOOLEAN); continue;
+        case RC_GE: REG_INTS(op); REG_SET(op, a >= b, DB_BOOLEAN); continue;
+#if LONG_MAX > 2147483647L
+        /* INTEGERs are 32-bit: a wider long holds any sum or product. */
+        case RC_ADD:
+            REG_INTS(op);
+            r = a + b;
+            if (r < DB_INTEGER_MIN || r > DB_INTEGER_MAX) goto binary;
+            REG_SET(op, r, DB_INTEGER);
+            continue;
+        case RC_SUB:
+            REG_INTS(op);
+            r = a - b;
+            if (r < DB_INTEGER_MIN || r > DB_INTEGER_MAX) goto binary;
+            REG_SET(op, r, DB_INTEGER);
+            continue;
+        case RC_MUL:
+            REG_INTS(op);
+            r = a * b;
+            if (r < DB_INTEGER_MIN || r > DB_INTEGER_MAX) goto binary;
+            REG_SET(op, r, DB_INTEGER);
+            continue;
+#endif
+        case RC_DIV:
+            REG_INTS(op);
+            if (!TRUNCATING_DIVISION || b == 0 || (a == DB_INTEGER_MIN && b == -1)) goto binary;
+            REG_SET(op, a / b, DB_INTEGER);
+            continue;
+        case RC_REM:
+            REG_INTS(op);
+            if (!TRUNCATING_DIVISION || b == 0 || b == -1) goto binary;
+            REG_SET(op, a % b, DB_INTEGER);
+            continue;
+        case RC_CMP_JUMP:
+            REG_LOAD(&op->a, a, ta);
+            REG_LOAD(&op->b, b, tb);
+            if (ta == DB_INTEGER && tb == DB_INTEGER && op->compare != RC_BINARY) {
+                switch (op->compare) {
+                case RC_EQ: r = a == b; break;
+                case RC_NE: r = a != b; break;
+                case RC_LT: r = a < b; break;
+                case RC_LE: r = a <= b; break;
+                case RC_GT: r = a > b; break;
+                default: r = a >= b; break;
+                }
+            } else {
+                args[0] = a; args[1] = b;
+                types[0] = ta; types[1] = tb;
+                if (!integer_apply(s, code + op->pc, args, types, status)) return 0;
+                if (*status != DB_OK) return 1;
+                r = types[0] == DB_BOOLEAN && args[0];
+            }
+            if (!r) op = rp->ops + op->target - 1;
+            continue;
+        case RC_NULLIF:
+            REG_LOAD(&op->a, a, ta);
+            REG_LOAD(&op->b, b, tb);
+            if (ta != DB_NULL && tb != DB_NULL) {
+                if (ta != tb) return 0;
+                if (a == b) ta = DB_NULL;
+            }
+            if (ta != DB_NULL && ta != DB_INTEGER) return 0;
+            REG_SET(op, a, ta);
+            continue;
+        case RC_BINARY:
+            REG_LOAD(&op->a, a, ta);
+            REG_LOAD(&op->b, b, tb);
+        binary:
+            args[0] = a; args[1] = b;
+            types[0] = ta; types[1] = tb;
+            if (!integer_apply(s, code + op->pc, args, types, status)) return 0;
+            if (*status != DB_OK) return 1;
+            REG_SET(op, args[0], types[0]);
+            continue;
+        case RC_UNARY:
+            REG_LOAD(&op->a, a, ta);
+            args[0] = a;
+            types[0] = ta;
+            if (!integer_apply(s, code + op->pc, args, types, status)) return 0;
+            if (*status != DB_OK) return 1;
+            REG_SET(op, args[0], types[0]);
+            continue;
+        case RC_MOVE:
+            REG_LOAD(&op->a, a, ta);
+            REG_SET(op, a, ta);
+            continue;
+        case RC_MOVE_JUMP:
+            REG_LOAD(&op->a, a, ta);
+            REG_SET(op, a, ta);
+            op = rp->ops + op->target - 1;
+            continue;
+        case RC_JUMP_FALSE:
+            REG_LOAD(&op->a, a, ta);
+            if (!(ta == DB_BOOLEAN && a)) op = rp->ops + op->target - 1;
+            continue;
+        case RC_JUMP_UNEQUAL:
+            REG_LOAD(&op->a, a, ta);
+            REG_LOAD(&op->b, b, tb);
+            if (ta != DB_NULL && tb != DB_NULL && ta != tb) return 0;
+            if (!(ta != DB_NULL && tb != DB_NULL && a == b)) op = rp->ops + op->target - 1;
+            continue;
+        case RC_JUMP_NOT_NULL:
+            if (t[op->a.index] != DB_NULL) op = rp->ops + op->target - 1;
+            continue;
+        case RC_JUMP:
+            op = rp->ops + op->target - 1;
+            continue;
+        default: /* RC_CHECK */
+            ta = t[op->a.index];
+            if (ta != DB_NULL && (int)ta != code[op->pc].result_type) return 0;
+            continue;
+        }
+    }
+    *out = v[rp->result];
+    *out_type = t[rp->result];
+    return 1;
+}
+
 static int eval_integer(db_stmt_t *s, const db_program_t *p, const db_value_t *row,
                         db_value_t *out, db_status_t *status)
 {
@@ -938,11 +2332,15 @@ static int eval_integer(db_stmt_t *s, const db_program_t *p, const db_value_t *r
     unsigned char t;
     size_t n;
     int done;
+    const db_reg_program_t *rp;
     *status = DB_OK;
     n = ds_vec_size(&p->code);
-    done = p->links ? integer_node(s, p, row, n - 1, &v, &t, status) :
-           integer_range(s, (const db_instruction_t *)ds_vec_data((ds_vec_t *)&p->code), 0, n - 1, row,
-                         &v, &t, status);
+    rp = p->regs == (void *)p ? NULL : p->regs ? (const db_reg_program_t *)p->regs :
+         reg_compile(s, (db_program_t *)p);
+    if (rp) done = db_reg_run(s, p, rp, row, &v, &t, status);
+    else done = p->links ? integer_node(s, p, row, n - 1, &v, &t, status) :
+                integer_range(s, (const db_instruction_t *)ds_vec_data((ds_vec_t *)&p->code), 0, n - 1, row,
+                              &v, &t, status);
     if (!done || *status != DB_OK) return done;
     db_value_clear(out);
     if (t != DB_NULL) {
@@ -952,21 +2350,118 @@ static int eval_integer(db_stmt_t *s, const db_program_t *p, const db_value_t *r
     return 1;
 }
 
+/* One INTEGER operation on two leaves, the usual computed key or
+ * expression, as db_reg_run computes it but without its frame: 1 when
+ * done, 0 to run the program (a NULL, another type, an error to raise). */
+static int reg_single(db_stmt_t *s, const db_reg_op_t *op, const db_value_t *row, db_value_t *out)
+{
+    const db_reg_operand_t *o;
+    const db_value_t *x;
+    long v[2], r;
+    int k;
+    for (k = 0; k < 2; k++) {
+        o = k ? &op->b : &op->a;
+        if (o->mode == RM_CONST) {
+            if (o->type != DB_INTEGER) return 0;
+            v[k] = o->value;
+            continue;
+        }
+        if (o->mode == RM_COLUMN) x = row + o->index;
+        else if (o->mode == RM_PARAM) x = &((const db_parameter_t *)DB_VDATA(&s->parameters))[o->index].value;
+        else return 0;
+        if (x->type != DB_INTEGER || o->want != DB_INTEGER) return 0;
+        v[k] = x->u.basic.integer;
+    }
+    switch (op->code) {
+#if LONG_MAX > 2147483647L
+    case RC_ADD: r = v[0] + v[1]; break;
+    case RC_SUB: r = v[0] - v[1]; break;
+    case RC_MUL: r = v[0] * v[1]; break;
+#endif
+    case RC_DIV:
+        if (!TRUNCATING_DIVISION || !v[1] || (v[0] == DB_INTEGER_MIN && v[1] == -1)) return 0;
+        r = v[0] / v[1];
+        break;
+    case RC_REM:
+        if (!TRUNCATING_DIVISION || !v[1] || v[1] == -1) return 0;
+        r = v[0] % v[1];
+        break;
+    default: return 0;
+    }
+    if (r < DB_INTEGER_MIN || r > DB_INTEGER_MAX) return 0;
+    db_value_clear(out);
+    out->type = DB_INTEGER;
+    out->u.basic.integer = r;
+    return 1;
+}
+
+/* A lone column or other leaf, the most common program, without the
+ * general interpreter's frame. */
 db_status_t db_eval(db_stmt_t *stmt, const db_program_t *program,
                      const db_value_t *row, db_value_t *out)
 {
-    size_t i;
+    const db_instruction_t *ins;
+    const db_value_t *x;
+    if (DB_VSIZE(&program->code) != 1) {
+        if (program->regs && program->regs != (const void *)program) {
+            /* A compiled INTEGER program, as eval_integer runs it. */
+            const db_reg_program_t *rp;
+            long v;
+            unsigned char t;
+            db_status_t status;
+            rp = (const db_reg_program_t *)program->regs;
+            if (rp->count == 1 && rp->ops[0].code >= RC_ADD && rp->ops[0].code <= RC_REM &&
+                reg_single(stmt, rp->ops, row, out)) return DB_OK;
+            status = DB_OK;
+            if (db_reg_run(stmt, program, program->regs, row, &v, &t, &status)) {
+                if (status != DB_OK) return status;
+                db_value_clear(out);
+                if (t != DB_NULL) {
+                    out->type = (db_type_t)t;
+                    out->u.basic.integer = v;
+                }
+                return DB_OK;
+            }
+        }
+        return db_eval_program(stmt, program, row, out);
+    }
+    ins = (const db_instruction_t *)DB_VDATA(&program->code);
+    switch (ins->op) {
+    case OP_COLUMN: case OP_SET_FIELD: case OP_GROUP: case OP_WINDOW: case OP_SLOT: case OP_OUTPUT:
+        x = row + ins->index;
+        break;
+    case OP_AGG:
+        x = stmt->aggregate_values + ins->index;
+        break;
+    case OP_PARAM:
+        x = &((const db_parameter_t *)DB_VDATA(&stmt->parameters))[ins->index].value;
+        break;
+    case OP_LITERAL:
+        x = &ins->value;
+        break;
+    default:
+        return db_eval_program(stmt, program, row, out);
+    }
+    *out = *x;
+    if ((int)out->type != ins->result_type && out->type != DB_NULL) db_widen(out, ins->result_type);
+    return DB_OK;
+}
+
+db_status_t db_eval_program(db_stmt_t *stmt, const db_program_t *program,
+                            const db_value_t *row, db_value_t *out)
+{
+    size_t i, n;
     size_t top;
-    db_instruction_t *ins;
+    db_instruction_t *ins, *code;
     db_value_t a;
     db_value_t b;
     db_value_t result;
     db_status_t status;
-    if (ds_vec_size(&program->code) == 1) {
-        ins = (db_instruction_t *)ds_vec_data((ds_vec_t *)&program->code);
+    if (DB_VSIZE(&program->code) == 1) {
+        ins = (db_instruction_t *)DB_VDATA(&program->code);
         if (ins->op < OP_NEG) {
-            *out = leaf(stmt,ins,row);
-            db_widen(out,ins->result_type);
+            *out = leaf(stmt, ins, row);
+            if ((int)out->type != ins->result_type && out->type != DB_NULL) db_widen(out, ins->result_type);
             return DB_OK;
         }
     }
@@ -977,21 +2472,35 @@ db_status_t db_eval(db_stmt_t *stmt, const db_program_t *program,
     if (program->links)
         return eval_branch(stmt, program, row, ds_vec_size(&program->code)-1, 0, out);
     top = 0;
-    for (i = 0; i < ds_vec_size(&program->code); i++) {
-        ins = (db_instruction_t *)ds_vec_at((ds_vec_t *)&program->code, i);
-        if (ins->op < OP_NEG) result = leaf(stmt, ins, row);
-        else if (ins->op >= OP_ABS) {
-            top -= ins->index;
-            status = db_scalar(stmt, ins, &stmt->stack[top], &result);
+    code = (db_instruction_t *)DB_VDATA(&program->code);
+    n = DB_VSIZE(&program->code);
+    (void)a;
+    (void)b;
+    for (i = 0; i < n; i++) {
+        db_value_t *slot;
+        ins = code + i;
+        /* Leaves land on the stack directly; operators read their
+         * operands there and return through a separate value. */
+        if (ins->op == OP_COLUMN) stmt->stack[top] = row[ins->index];
+        else if (ins->op == OP_LITERAL) stmt->stack[top] = ins->value;
+        else if (ins->op < OP_NEG) stmt->stack[top] = leaf(stmt, ins, row);
+        else {
+            if (ins->op >= OP_ABS) {
+                top -= ins->index;
+                status = db_scalar(stmt, ins, &stmt->stack[top], &result);
+            } else if (ins->op >= OP_ADD) {
+                top -= 2;
+                status = db_apply(stmt->db, ins->op, &stmt->stack[top], &stmt->stack[top + 1], ins->offset, &result);
+            } else {
+                top -= 1;
+                status = db_apply(stmt->db, ins->op, &stmt->stack[top], &stmt->stack[top], ins->offset, &result);
+            }
             if (status != DB_OK) return status;
-        } else {
-            b = stmt->stack[--top];
-            a = ins->op >= OP_ADD ? stmt->stack[--top] : b;
-            status = db_apply(stmt->db, ins->op, &a, &b, ins->offset, &result);
-            if (status != DB_OK) return status;
+            stmt->stack[top] = result;
         }
-        db_widen(&result,ins->result_type);
-        stmt->stack[top++] = result;
+        /* Most results already have their type: widen only the others. */
+        slot = &stmt->stack[top++];
+        if ((int)slot->type != ins->result_type && slot->type != DB_NULL) db_widen(slot, ins->result_type);
     }
     *out = stmt->stack[0];
     return DB_OK;

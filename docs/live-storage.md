@@ -74,6 +74,19 @@ threshold is 1024 WAL pages. A checkpoint failure after a successful log
 commit leaves the acknowledged transaction recoverable through the WAL.
 Manual CHECKPOINT reports its own outcome.
 
+`dsadb.wal` keeps its blocks (live.c, `reuse_log_t`, a page store over
+DSA's POSIX store). The log restart that follows an automatic checkpoint
+truncates it logically, and the file grows in zeroed runs of 256 pages,
+so a commit overwrites blocks the file already has: its sync skips the
+file system's block allocation and size update, which made an appending
+commit about three times slower here. An explicit CHECKPOINT or VACUUM
+truncates the file. Pages past the logical end are safe to read back at
+recovery: DSA's WAL ends the log at the first page that is not a
+checksummed group header of the current epoch and transaction, which
+zeros, older epochs' pages and DSA DB's own pages are not. A full device
+during growth leaves the file to grow by the written page alone; any
+other failed growth fails the write like a failed page write.
+
 ## Capacity and recovery cost
 
 A small transaction uses at least one logical 4096-byte page. Grouping writes

@@ -23,15 +23,118 @@ typedef struct db_join_hash {
     ds_swiss_map_t heads;          /* Key -> first one-based row slot. */
     size_t key_width;
     size_t *next;                  /* One-based links, zero terminates a chain. */
+    /* A lone key whose stored values are all INTEGERs: an open-addressed
+     * table answers INTEGER probes, and heads is filled from it only when
+     * a probe of another type needs the general comparison. */
+    long *int_keys;
+    size_t *int_heads;             /* One-based first slots; zero is empty. */
+    unsigned long int_mask;
+    int general;                   /* heads holds every key. */
 } db_join_hash_t;
 
 static void drop_join_hash(db_t *db, db_join_t *join)
 {
     if (!join->hash) return;
-    ds_swiss_map_destroy(&join->hash->heads);
+    if (join->hash->general) ds_swiss_map_destroy(&join->hash->heads);
     db_free(db, join->hash->next);
+    db_free(db, join->hash->int_keys);
+    db_free(db, join->hash->int_heads);
     db_free(db, join->hash);
     join->hash = NULL;
+}
+
+static db_table_t *join_input(db_join_t *join)
+{
+    return join->paged_rows ? join->paged_rows : join->table;
+}
+
+/* INTEGERs are 32-bit, so the low word identifies the key. */
+static unsigned long int_bucket(long key, unsigned long mask)
+{
+    unsigned long h;
+    h = (unsigned long)key & 0xFFFFFFFFUL;
+    h ^= h >> 16;
+    h = (h * 0x45D9F3BUL) & 0xFFFFFFFFUL;
+    h ^= h >> 16;
+    return h & mask;
+}
+
+/* The one-based head slot for key, or zero. */
+static size_t int_find(const db_join_hash_t *hash, long key)
+{
+    unsigned long b;
+    for (b = int_bucket(key, hash->int_mask); hash->int_heads[b]; b = (b + 1) & hash->int_mask)
+        if (hash->int_keys[b] == key) return hash->int_heads[b];
+    return 0;
+}
+
+/* The INTEGER table when every stored key is an INTEGER or a NULL that
+ * matches nothing: DB_OK with it built, DB_DONE to use the general map. */
+static db_status_t build_int_hash(db_stmt_t *s, db_join_t *join, db_join_hash_t *hash)
+{
+    const db_value_t *cell;
+    db_table_t *input;
+    size_t i, count, total;
+    unsigned long size, b;
+    if (join->key_count != 1 || join->keys->nulls_match) return DB_DONE;
+    input = join_input(join);
+    total = DB_VSIZE(&input->rows);
+    count = 0;
+    for (i = 0; i < total; i++) {
+        const db_value_t *row;
+        row = db_slot(input, i)->row;
+        if (!row) continue;
+        cell = row + join->keys->right;
+        if (cell->type == DB_INTEGER) count++;
+        else if (cell->type != DB_NULL) return DB_DONE;
+    }
+    for (size = 16; size < count * 2; size *= 2)
+        if (size > (unsigned long)(DB_NONE / 4 / sizeof(long))) return DB_DONE;
+    hash->int_keys = (long *)db_alloc(s->db, size * sizeof(long));
+    hash->int_heads = (size_t *)db_calloc(s->db, size, sizeof(size_t));
+    if (!hash->int_keys || !hash->int_heads) return db_alloc_error(s->db);
+    hash->int_mask = size - 1;
+    /* Reverse insertion leaves each head at the key's first row. */
+    i = total;
+    while (i) {
+        const db_value_t *row;
+        long key;
+        if (!(i & 1023) && DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+        i--;
+        row = db_slot(input, i)->row;
+        if (!row) continue;
+        cell = row + join->keys->right;
+        if (cell->type != DB_INTEGER) continue;
+        key = cell->u.basic.integer;
+        for (b = int_bucket(key, hash->int_mask); hash->int_heads[b] && hash->int_keys[b] != key;
+             b = (b + 1) & hash->int_mask) {}
+        if (hash->next) hash->next[i] = hash->int_heads[b];
+        hash->int_keys[b] = key;
+        hash->int_heads[b] = i + 1;
+    }
+    return DB_OK;
+}
+
+/* heads from the INTEGER table, for a probe whose type needs the general
+ * comparison; the duplicate chains are already linked. */
+static db_status_t general_heads(db_stmt_t *s, db_join_hash_t *hash)
+{
+    db_value_t key;
+    size_t *head;
+    unsigned long b;
+    bool inserted;
+    if (db_tuple_map(s, &hash->heads, &hash->key_width, sizeof(*head)) != DB_OK) return s->db->error.code;
+    hash->general = 1;
+    for (b = 0; b <= hash->int_mask; b++) {
+        if (!hash->int_heads[b]) continue;
+        db_value_clear(&key);
+        key.type = DB_INTEGER;
+        key.u.basic.integer = hash->int_keys[b];
+        head = (size_t *)ds_swiss_map_emplace(&hash->heads, &key, &inserted);
+        if (!head) return db_alloc_error(s->db);
+        *head = hash->int_heads[b];
+    }
+    return DB_OK;
 }
 
 void db_drop_join_hashes(db_stmt_t *s)
@@ -65,11 +168,6 @@ static const db_value_t *hash_key(const db_join_t *join, const db_value_t *row,
     return cells;
 }
 
-static db_table_t *join_input(db_join_t *join)
-{
-    return join->paged_rows ? join->paged_rows : join->table;
-}
-
 static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
 {
     db_join_hash_t *hash;
@@ -82,16 +180,26 @@ static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
     join->hash = hash;
     if (!hash) return db_alloc_error(s->db);
     hash->key_width = join->key_count;
-    if (db_tuple_map(s, &hash->heads, &hash->key_width, sizeof(*head)) != DB_OK)
-        return s->db->error.code;
     i = ds_vec_size(&join_input(join)->rows);
-    if (!i) return DB_OK;
     /* For an existence test on the hash key alone any representative
      * proves the match. Residual ON conditions still need duplicate chains. */
-    if (!join->hidden || (join->on && join->on->op != OP_EQ && join->on->op != OP_NOT_DISTINCT)) {
+    if (i && (!join->hidden || (join->on && join->on->op != OP_EQ && join->on->op != OP_NOT_DISTINCT))) {
         hash->next = (size_t *)db_calloc(s->db, i, sizeof(*hash->next));
         if (!hash->next) return db_alloc_error(s->db);
     }
+    if (i) {
+        db_status_t status;
+        status = build_int_hash(s, join, hash);
+        if (status != DB_DONE) return status;
+        db_free(s->db, hash->int_keys);
+        db_free(s->db, hash->int_heads);
+        hash->int_keys = NULL;
+        hash->int_heads = NULL;
+    }
+    if (db_tuple_map(s, &hash->heads, &hash->key_width, sizeof(*head)) != DB_OK)
+        return s->db->error.code;
+    hash->general = 1;
+    if (!i) return DB_OK;
     /* Reverse insertion preserves scan order within a duplicate-key chain. */
     while (i) {
         if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
@@ -117,9 +225,13 @@ static db_value_t *right_candidate(db_join_t *join, const db_value_t *row, size_
     if (join->hash) {
         if (join->position == DB_NONE) return NULL;
         i = join->position;
-        if (!i) {
+        if (!i && join->hash->int_heads && row[join->keys->left].type == DB_INTEGER) {
+            join->stats.hash_probes++;
+            i = int_find(join->hash, row[join->keys->left].u.basic.integer);
+            if (!i) return NULL;
+        } else if (!i) {
             tuple = hash_key(join, row, 0, cells);
-            if (!tuple) return NULL;
+            if (!tuple || !join->hash->general) return NULL;
             join->stats.hash_probes++;
             hit = (size_t *)ds_swiss_map_get(&join->hash->heads, tuple);
             if (!hit) return NULL;
@@ -172,6 +284,31 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
 {
     size_t first, total, i;
     db_table_t *input;
+    if (s->plain_scan != 2) {
+        /* A whole resident table in slot order: the common scan, decided
+         * once per execution, reading the slots directly. */
+        if (!s->plain_scan)
+            s->plain_scan = !s->compound && s->table && !s->table->disk && !s->key_cursor && !s->series &&
+                            !s->probe_list && !s->range_active && !s->lookup && !s->lower_id && !s->upper_id &&
+                            s->id_order >= 0 ? 1 : 2;
+        if (s->plain_scan == 1) {
+            const db_row_slot_t *slots;
+            input = s->left_copy ? s->left_copy : s->table;
+            slots = (const db_row_slot_t *)DB_VDATA(&input->rows);
+            total = DB_VSIZE(&input->rows);
+            while (s->position < total) {
+                const db_row_slot_t *slot;
+                if (!(s->position & 255) && DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+                slot = &slots[s->position++];
+                if (slot->row) {
+                    *row = slot->row;
+                    s->left_id = slot->id;
+                    return DB_ROW;
+                }
+            }
+            return DB_DONE;
+        }
+    }
     if (s->compound) return db_set_next(s, row);
     if (s->table && s->table->disk && !(s->left_copy && s->range_active)) return db_disk_next(s, row);
     if (s->key_cursor) return key_cursor_next(s, row);
@@ -360,6 +497,14 @@ static db_status_t next_candidate(db_stmt_t *s, db_join_t *join,
         } else if (status != DB_OK) return status;
         else join->stats.hash_builds++;
     }
+    if (join->hash && !join->hash->general && !join->position) {
+        const db_value_t *probe;
+        probe = s->joined_row + join->keys->left;
+        if (probe->type != DB_INTEGER && probe->type != DB_NULL) {
+            status = general_heads(s, join->hash);
+            if (status != DB_OK) return status;
+        }
+    }
     *row = right_candidate(join, s->joined_row, slot);
     if (!*row) return DB_DONE;
     join->current_id = db_slot(join_input(join), *slot)->id;
@@ -399,17 +544,45 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
     for (;;) {
         if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
         if (s->join_depth == s->join_floor) {
-            status = left_next(s, &row);
+            if (s->plain_scan == 1 && s->left_filters && !s->left_filters->next && !s->profile &&
+                !s->limit_left_id) {
+                /* A resident left table in slot order under one filter:
+                 * the rows it rejects pass without a call per row. */
+                const db_row_slot_t *slots, *cell;
+                db_table_t *input;
+                size_t total;
+                input = s->left_copy ? s->left_copy : s->table;
+                slots = (const db_row_slot_t *)DB_VDATA(&input->rows);
+                total = DB_VSIZE(&input->rows);
+                status = DB_DONE;
+                row = NULL;
+                while (s->position < total) {
+                    if (!(s->position & 255) && DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+                    cell = &slots[s->position++];
+                    if (!cell->row) continue;
+                    s->left_id = cell->id;
+                    status = db_test(s, s->left_filters->program, cell->row);
+                    if (status == DB_ROW) {
+                        row = cell->row;
+                        break;
+                    }
+                    if (status != DB_DONE) return status;
+                }
+            } else {
+                status = left_next(s, &row);
+                if (status == DB_ROW) {
+                    if (s->limit_left_id && s->left_id != s->limit_left_id) {
+                        s->ties_done = 1;
+                        return DB_DONE;
+                    }
+                    if (s->left_filters) {
+                        status = filter_prefix(s, s->left_filters, row);
+                        if (status == DB_DONE) continue;
+                        if (status != DB_ROW) return status;
+                    }
+                }
+            }
             if (status == DB_ROW) {
-                if (s->limit_left_id && s->left_id != s->limit_left_id) {
-                    s->ties_done = 1;
-                    return DB_DONE;
-                }
-                if (s->left_filters) {
-                    status = filter_prefix(s, s->left_filters, row);
-                    if (status == DB_DONE) continue;
-                    if (status != DB_ROW) return status;
-                }
                 memcpy(s->joined_row, row, s->left_width * sizeof(*row));
             } else {
                 if (status != DB_DONE || !s->preserves_right) return status;
@@ -419,9 +592,52 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
             }
             s->join_depth++;
         }
-        join = (db_join_t *)ds_vec_at(&s->joins, s->join_depth - 1);
+        join = (db_join_t *)DB_VDATA(&s->joins) + (s->join_depth - 1);
         dest = s->joined_row + join->start;
         row = NULL;
+        if ((join->kind == JOIN_INNER || join->kind == JOIN_CROSS) && s->join_depth == DB_VSIZE(&s->joins) &&
+            join->probe == DB_NONE && !join->hash && (join->hash_column == DB_NONE || join->scan_only) &&
+            !join->lateral_refs && !join->computed && !join->natural && !join->using_columns &&
+            !join->output_filters && !join->table->disk && !join->paged_rows && !join->extended) {
+            /* The last join scans a resident table: a tight loop over its
+             * rows, applying the ON condition and, when nothing else runs
+             * between rows, the WHERE. */
+            const db_row_slot_t *slots;
+            int where;
+            where = s->predicate && !s->probe_exact && !s->hash_view && !s->group_cursor && !s->hashing_groups &&
+                    !s->transient_rows;
+            slots = (const db_row_slot_t *)DB_VDATA(&join->table->rows);
+            while (join->position < DB_VSIZE(&join->table->rows)) {
+                const db_row_slot_t *candidate;
+                candidate = &slots[join->position++];
+                if (!candidate->row) continue;
+                if (!(join->position & 255) && DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+                join->stats.candidates++;
+                memcpy(dest, candidate->row, join->width * sizeof(*dest));
+                /* ROW_ID() of this input reads the candidate's. */
+                join->current_id = candidate->id;
+                if (join->predicate) {
+                    status = predicate(s, join->predicate, s->joined_row);
+                    if (status == DB_DONE) continue;
+                    if (status != DB_ROW) return status;
+                }
+                join->stats.matches++;
+                join->matched = 1;
+                if (where) {
+                    status = predicate(s, s->predicate, s->joined_row);
+                    if (status == DB_DONE) continue;
+                    if (status != DB_ROW) return status;
+                    s->where_checked = 1;
+                }
+                *out = s->joined_row;
+                return DB_ROW;
+            }
+            join->position = 0;
+            join->matched = join->extended = 0;
+            join->lateral_stale = 1;
+            s->join_depth--;
+            continue;
+        }
         if (join->lateral_stale && join->lateral_refs) {
             status = db_lateral_source(s, join);
             if (status != DB_OK) return status;
@@ -442,7 +658,14 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
             if ((join->natural || join->using_columns) && !join->hash &&
                 !named_keys_match(join, s->joined_row, row)) continue;
             memcpy(dest, row, join->width * sizeof(*row));
-            status = predicate(s, join->predicate, s->joined_row);
+            /* The probe matched equal keys; for two INTEGERs that is the
+             * equality's answer. Other types (arrays with NULL elements,
+             * padded text) keep the ON condition's own verdict. */
+            status = join->keys_decide && !join->scan_only && !join->table->disk &&
+                     (join->hash || (join->probe != DB_NONE && join->hash_column == DB_NONE)) &&
+                     s->joined_row[join->keys->left].type == DB_INTEGER &&
+                     dest[join->keys->right].type == DB_INTEGER ? DB_ROW :
+                     predicate(s, join->predicate, s->joined_row);
             if (status == DB_DONE) continue;
             if (status != DB_ROW) return status;
             if (join->kind == JOIN_RIGHT || join->kind == JOIN_FULL) {
@@ -469,20 +692,20 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
             join->extended = 1;
             join->current_id = 0;
         } else {
-            db_disk_join_close(s, join);
+            if (join->page_reader) db_disk_join_close(s, join);
             join->position = 0;
             join->matched = join->extended = 0;
             join->lateral_stale = 1;
             s->join_depth--;
             continue;
         }
-        fill_merged_keys(join, s->joined_row);
+        if (join->natural || join->using_columns) fill_merged_keys(join, s->joined_row);
         if (join->output_filters) {
             status = filter_prefix(s, join->output_filters, s->joined_row);
             if (status == DB_DONE) continue;
             if (status != DB_ROW) return status;
         }
-        if (s->join_depth == ds_vec_size(&s->joins)) {
+        if (s->join_depth == DB_VSIZE(&s->joins)) {
             *out = s->joined_row;
             return DB_ROW;
         }
@@ -497,7 +720,11 @@ static db_status_t source_next(db_stmt_t *s, const db_value_t **out)
         if (s->group_cursor || s->hashing_groups || (s->transient_rows && !s->hash_view)) db_rewind_text(s);
         status = s->joined_row ? joined_next(s, out) : left_next(s, out);
         if (status != DB_ROW) return status;
-        if (s->probe_exact) return DB_ROW;
+        if (s->probe_exact || (s->range_active && s->range_decides && !s->joined_row)) return DB_ROW;
+        if (s->where_checked) {
+            s->where_checked = 0;
+            return DB_ROW;
+        }
         status = predicate(s, s->predicate, *out);
     } while (status == DB_DONE);
     if (status == DB_ROW && s->hash_view) {
@@ -521,7 +748,7 @@ static db_status_t source_next(db_stmt_t *s, const db_value_t **out)
 static db_status_t project(db_stmt_t *s, size_t i, const db_value_t *row, db_value_t *out)
 {
     db_projection_t *p;
-    p = (db_projection_t *)ds_vec_at(&s->projections, i);
+    p = (db_projection_t *)DB_VDATA(&s->projections) + i;
     return db_eval(s, p->program, row, out);
 }
 
@@ -529,7 +756,7 @@ static db_status_t project_list(db_stmt_t *s, const db_value_t *row, db_value_t 
 {
     size_t i;
     db_status_t status;
-    for (i = 0; i < ds_vec_size(&s->projections); i++) {
+    for (i = 0; i < DB_VSIZE(&s->projections); i++) {
         status = project(s, i, row, &values[i]);
         if (status != DB_OK) return status;
     }
@@ -545,19 +772,165 @@ static db_status_t admit(db_stmt_t *s, ds_swiss_map_t *set, const db_value_t *tu
     return status == DS_OK ? DB_ROW : db_alloc_error(s->db);
 }
 
-/* A grouped top-N tuple carries its text allocation after the packed cells.
- * Eviction releases it; fetching transfers ownership to the public batch. */
-static void pop_best(db_stmt_t *s, int largest, int emit)
+/* The top-N set. A grouped top-N tuple carries its text allocation after
+ * the packed cells: eviction releases it, and fetching hands it to the
+ * public batch. Swapping pool slots rather than tuples keeps each heap
+ * step to one word, and a full set replaces its largest tuple in place. */
+static char *best_tuple(const db_stmt_t *s, size_t slot)
 {
-    const void *item;
+    return s->best_pool + slot * s->best_bytes;
+}
+
+static int order_keys(const void *a, const void *b, db_stmt_t *s);
+
+/* The ORDER BY, then arrival: ties leave in the order they came. A top-N
+ * set never sorts DISTINCT output, so the keys alone order it. */
+static int best_compare(db_stmt_t *s, size_t a, size_t b)
+{
+    const db_value_t *x, *y, *p, *q;
+    const db_order_t *order;
+    size_t i, n;
+    int cmp;
+    x = (const db_value_t *)best_tuple(s, a);
+    y = (const db_value_t *)best_tuple(s, b);
+    order = (const db_order_t *)DB_VDATA(&s->order);
+    n = DB_VSIZE(&s->order);
+    /* INTEGER keys inline; any other pair takes order_keys from the start. */
+    for (i = 0; i < n; i++) {
+        p = x + order[i].slot;
+        q = y + order[i].slot;
+        if (p->type != DB_INTEGER || q->type != DB_INTEGER) {
+            cmp = order_keys(x, y, s);
+            if (cmp) return cmp;
+            break;
+        }
+        if (p->u.basic.integer != q->u.basic.integer) {
+            cmp = p->u.basic.integer < q->u.basic.integer ? -1 : 1;
+            return order[i].descending ? -cmp : cmp;
+        }
+    }
+    return s->best_seq[a] < s->best_seq[b] ? -1 : s->best_seq[a] > s->best_seq[b];
+}
+
+static void best_sift_down(db_stmt_t *s, size_t i, size_t n)
+{
+    size_t child, item;
+    item = s->best_heap[i];
+    for (;;) {
+        child = 2 * i + 1;
+        if (child >= n) break;
+        if (child + 1 < n && best_compare(s, s->best_heap[child + 1], s->best_heap[child]) > 0) child++;
+        if (best_compare(s, s->best_heap[child], item) <= 0) break;
+        s->best_heap[i] = s->best_heap[child];
+        i = child;
+    }
+    s->best_heap[i] = item;
+}
+
+/* heap[0] replaced: Floyd's way, the larger children rise along one path
+ * to a leaf (one comparison a level), then the newcomer climbs back to
+ * its place, which is usually near the bottom. */
+static void best_replace_top(db_stmt_t *s, size_t n)
+{
+    size_t i, child, parent, item;
+    item = s->best_heap[0];
+    i = 0;
+    while ((child = 2 * i + 1) < n) {
+        if (child + 1 < n && best_compare(s, s->best_heap[child + 1], s->best_heap[child]) > 0) child++;
+        s->best_heap[i] = s->best_heap[child];
+        i = child;
+    }
+    while (i) {
+        parent = (i - 1) / 2;
+        if (best_compare(s, s->best_heap[parent], item) >= 0) break;
+        s->best_heap[i] = s->best_heap[parent];
+        i = parent;
+    }
+    s->best_heap[i] = item;
+}
+
+static void best_sift_up(db_stmt_t *s, size_t i)
+{
+    size_t parent, item;
+    item = s->best_heap[i];
+    while (i) {
+        parent = (i - 1) / 2;
+        if (best_compare(s, s->best_heap[parent], item) >= 0) break;
+        s->best_heap[i] = s->best_heap[parent];
+        i = parent;
+    }
+    s->best_heap[i] = item;
+}
+
+/* The largest tuple of the set. */
+static const void *heap_worst(db_stmt_t *s)
+{
+    return best_tuple(s, s->best_heap[0]);
+}
+
+static db_text_block_t *best_text(db_stmt_t *s, size_t slot)
+{
     db_text_block_t *text;
     text = NULL;
-    if (s->owns_heap_text) {
-        item = largest ? ds_min_max_heap_peek_max(&s->best) : ds_min_max_heap_peek_min(&s->best);
-        memcpy(&text, (const char *)item + s->results.elem_size, sizeof(text));
+    if (s->owns_heap_text) memcpy(&text, best_tuple(s, slot) + s->results.elem_size, sizeof(text));
+    return text;
+}
+
+static db_status_t grow_best(db_stmt_t *s)
+{
+    size_t room;
+    char *pool;
+    size_t *heap;
+    unsigned long *seq;
+    room = s->best_room ? s->best_room * 2 : 16;
+    if (room > s->keep || room < s->best_room) room = s->keep;
+    if (room > DB_NONE / s->best_bytes) return db_fail(s->db, DB_LIMIT, 0, "top-N set too large");
+    pool = (char *)db_alloc(s->db, room * s->best_bytes);
+    heap = (size_t *)db_alloc(s->db, room * sizeof(*heap));
+    seq = (unsigned long *)db_alloc(s->db, room * sizeof(*seq));
+    if (!pool || !heap || !seq) {
+        db_free(s->db, pool);
+        db_free(s->db, heap);
+        db_free(s->db, seq);
+        return db_alloc_error(s->db);
     }
-    if (largest) ds_min_max_heap_pop_max(&s->best, NULL);
-    else ds_min_max_heap_pop_min(&s->best, emit ? s->candidate : NULL);
+    if (s->best_count) {
+        memcpy(pool, s->best_pool, s->best_count * s->best_bytes);
+        memcpy(heap, s->best_heap, s->best_count * sizeof(*heap));
+        memcpy(seq, s->best_seq, s->best_count * sizeof(*seq));
+    }
+    db_free(s->db, s->best_pool);
+    db_free(s->db, s->best_heap);
+    db_free(s->db, s->best_seq);
+    s->best_pool = pool;
+    s->best_heap = heap;
+    s->best_seq = seq;
+    s->best_room = room;
+    return DB_OK;
+}
+
+/* After the input: the slots in ascending order, read from best_next. */
+static void sort_best(db_stmt_t *s)
+{
+    size_t n, top;
+    for (n = s->best_count; n > 1; n--) {
+        top = s->best_heap[0];
+        s->best_heap[0] = s->best_heap[n - 1];
+        s->best_heap[n - 1] = top;
+        best_sift_down(s, 0, n - 1);
+    }
+    s->best_next = 0;
+}
+
+/* The next tuple in order: into the candidate with its text for the batch,
+ * or dropped for OFFSET. */
+static void pop_best(db_stmt_t *s, int emit)
+{
+    db_text_block_t *text;
+    size_t slot;
+    slot = s->best_heap[s->best_next++];
+    text = best_text(s, slot);
+    if (emit) memcpy(s->candidate, best_tuple(s, slot), s->best_bytes);
     if (!text) return;
     if (emit) {
         text->next = s->batch_text;
@@ -571,18 +944,25 @@ int db_top_n_settled(db_stmt_t *s, const db_value_t *next_key)
 {
     const db_value_t *worst;
     db_order_t *order;
-    if (s->key_order_plan <= 0 || !s->keep || !s->candidate || ds_min_max_heap_size(&s->best) != s->keep)
+    if (s->key_order_plan <= 0 || !s->keep || !s->candidate || s->best_count != s->keep)
         return 0;
     order = (db_order_t *)ds_vec_data(&s->order);
-    worst = (const db_value_t *)ds_min_max_heap_peek_max(&s->best) + order->slot;
+    worst = (const db_value_t *)heap_worst(s) + order->slot;
     return db_compare_values(worst, next_key) < 0;
 }
 
 void db_close_best(db_stmt_t *s)
 {
-    if (s->owns_heap_text)
-        while (!ds_min_max_heap_is_empty(&s->best)) pop_best(s, 1, 0);
-    ds_min_max_heap_destroy(&s->best);
+    size_t i;
+    for (i = s->best_next; i < s->best_count; i++) db_free(s->db, best_text(s, s->best_heap[i]));
+    db_free(s->db, s->best_pool);
+    db_free(s->db, s->best_heap);
+    db_free(s->db, s->best_seq);
+    s->best_pool = NULL;
+    s->best_heap = NULL;
+    s->best_seq = NULL;
+    s->best_count = s->best_room = s->best_next = 0;
+    s->best_arrivals = 0;
 }
 
 /* Retain a completed result tuple in the output operator. */
@@ -591,26 +971,43 @@ static db_status_t store_result(db_stmt_t *s, db_value_t *values)
     if (s->keep) {
         db_text_block_t *text;
         db_status_t status;
+        size_t slot;
         text = NULL;
         s->sort_stats.method = DB_SORT_TOP_N;
         s->sort_stats.input_rows++;
-        if (ds_min_max_heap_size(&s->best) == s->keep) {
-            if (db_compare_order(values, ds_min_max_heap_peek_max(&s->best), s) >= 0) return DB_OK;
-            pop_best(s, 1, 0);
+        if (s->best_count == s->keep) {
+            if (order_keys(values, heap_worst(s), s) >= 0) return DB_OK;
+        } else if (s->best_count == s->best_room) {
+            status = grow_best(s);
+            if (status != DB_OK) return status;
         }
         if (s->owns_heap_text) {
             status = db_hold_text(s->db, values, s->result_width, &text);
             if (status != DB_OK) return status;
             memcpy((char *)values + s->results.elem_size, &text, sizeof(text));
         }
-        if (ds_min_max_heap_push(&s->best, values) != DS_OK) {
-            db_free(s->db, text);
-            return db_alloc_error(s->db);
+        if (s->best_count == s->keep) {
+            /* The newcomer takes the largest tuple's slot. */
+            slot = s->best_heap[0];
+            db_free(s->db, best_text(s, slot));
+            memcpy(best_tuple(s, slot), values, s->best_bytes);
+            s->best_seq[slot] = s->best_arrivals++;
+            best_replace_top(s, s->best_count);
+        } else {
+            slot = s->best_count;
+            memcpy(best_tuple(s, slot), values, s->best_bytes);
+            s->best_seq[slot] = s->best_arrivals++;
+            s->best_heap[s->best_count++] = slot;
+            best_sift_up(s, slot);
         }
     } else if (s->sorted_distinct || ds_vec_size(&s->order)) {
         return db_sort_append(s, values);
-    } else if (s->candidate && ds_vec_push(&s->results, values) != DS_OK) {
-        return db_alloc_error(s->db);
+    } else if (s->candidate) {
+        /* values is never inside results: emplace and copy. */
+        void *placed;
+        placed = ds_vec_emplace(&s->results);
+        if (!placed) return db_alloc_error(s->db);
+        memcpy(placed, values, s->results.elem_size);
     }
     return DB_OK;
 }
@@ -638,6 +1035,30 @@ static db_status_t append_result(db_stmt_t *s, const db_value_t *row)
     size_t i;
     db_status_t status;
     if (s->windowed) return db_window_add(s, row);
+    if (s->keep && !s->values_query && !(s->distinct && !s->sorted_distinct) && !s->distinct_filtering &&
+        DB_VSIZE(&s->order) && s->best_count == s->keep) {
+        /* A full top-N heap: most rows lose to its worst on the first key
+         * alone, so compare that before projecting anything. */
+        const db_value_t *worst;
+        db_value_t first;
+        int cmp;
+        key = (db_order_t *)DB_VDATA(&s->order);
+        status = key->program ? db_eval(s, key->program, row, &first) :
+                 key->slot < DB_VSIZE(&s->projections) ? project(s, key->slot, row, &first) : DB_DONE;
+        if (status == DB_OK) {
+            worst = (const db_value_t *)heap_worst(s) + key->slot;
+            if (first.type == DB_INTEGER && worst->type == DB_INTEGER)
+                cmp = first.u.basic.integer < worst->u.basic.integer ? -1 : first.u.basic.integer > worst->u.basic.integer;
+            else cmp = db_compare_values(&first, worst);
+            if (cmp && (first.type == DB_NULL || worst->type == DB_NULL)) cmp = key->nulls_first ? cmp : -cmp;
+            else if (key->descending) cmp = -cmp;
+            if (cmp > 0) {
+                s->sort_stats.method = DB_SORT_TOP_N;
+                s->sort_stats.input_rows++;
+                return DB_OK;
+            }
+        } else if (status != DB_DONE) return status;
+    }
     values = s->candidate ? s->candidate : (db_value_t *)ds_vec_emplace(&s->results);
     if (!values) return db_alloc_error(s->db);
     if (s->values_query) status = db_eval_values_row(s, s->position, values);
@@ -645,7 +1066,7 @@ static db_status_t append_result(db_stmt_t *s, const db_value_t *row)
     if (status != DB_OK) return status;
     if ((s->transient_rows || s->has_ordered || db_hybrid_grouping(s)) && s->grouped && !s->keep &&
         !s->sorted_distinct && !ds_vec_size(&s->order)) {
-        status = db_hold_text(s->db, values, s->result_width, &s->run_text);
+        status = db_hold_run_text(s, values, s->result_width);
         if (status != DB_OK) return status;
     }
     if (s->distinct && !s->sorted_distinct) {
@@ -665,6 +1086,10 @@ static db_status_t append_result(db_stmt_t *s, const db_value_t *row)
     return store_result(s, values);
 }
 
+/* Equal cells hash alike, whatever their types: every map built on this
+ * hash mixes it again (DSA maps do), so a cheap fold of the cells will do. */
+#define TUPLE_FOLD(h, v) (((((h) ^ (v)) * 0x9E3779B1UL) + 0x7F4A7C15UL) & 0xFFFFFFFFUL)
+
 static unsigned long tuple_hash(const void *key, void *user)
 {
     const db_value_t *cells;
@@ -674,22 +1099,19 @@ static unsigned long tuple_hash(const void *key, void *user)
     width = *(const size_t *)user;
     hash = 0;
     for (i = 0; i < width; i++) {
-        if (db_is_collection(cells[i].type)) value = db_collection_hash(&cells[i]);
+        if (cells[i].type == DB_INTEGER) value = DB_LONG_HASH(cells[i].u.basic.integer);
+        else if (db_is_collection(cells[i].type)) value = db_collection_hash(&cells[i]);
         else if (db_is_string(cells[i].type))
             value = ds_hash_fnv1a32(cells[i].u.basic.text.data, db_text_key_size(&cells[i]));
         else if (db_is_temporal(cells[i].type)) {
             const db_temporal_t *t;
             t = &cells[i].u.temporal;
-            value = ds_hash_combine32((unsigned long)t->day,(unsigned long)t->second);
-            value = ds_hash_combine32(value,(unsigned long)t->microsecond);
-            hash = ds_hash_combine32(hash,ds_hash_combine32(cells[i].type == DB_TIME ? DB_TIME : DB_TIMESTAMP,value));
-            continue;
-        } else if (db_is_numeric(cells[i].type) || db_is_interval(cells[i].type)) {
+            value = TUPLE_FOLD(TUPLE_FOLD((unsigned long)t->day, (unsigned long)t->second),
+                               (unsigned long)t->microsecond);
+        } else if (db_is_numeric(cells[i].type) || db_is_interval(cells[i].type))
             value = db_numeric_hash(&cells[i]);
-            hash = ds_hash_combine32(hash, ds_hash_combine32(DB_INTEGER,value));
-            continue;
-        } else value = cells[i].type == DB_NULL ? 0UL : (unsigned long)cells[i].u.basic.integer;
-        hash = ds_hash_combine32(hash, ds_hash_combine32((unsigned long)cells[i].type, value));
+        else value = cells[i].type == DB_NULL ? 0UL : (unsigned long)cells[i].u.basic.integer;
+        hash = TUPLE_FOLD(hash, value & 0xFFFFFFFFUL);
     }
     return hash;
 }
@@ -811,6 +1233,21 @@ db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, 
     db_value_t sum;
     db_status_t status;
     int cmp;
+    /* SUM of INTEGERs that stays in range: the common case, directly. */
+    if (agg->kind == AGG_SUM && value.type == DB_INTEGER && state->type == DB_INTEGER &&
+        !(value.u.basic.integer > 0 && state->u.basic.integer > DB_INTEGER_MAX - value.u.basic.integer) &&
+        !(value.u.basic.integer < 0 && state->u.basic.integer < DB_INTEGER_MIN - value.u.basic.integer)) {
+        state->u.basic.integer += value.u.basic.integer;
+        return DB_OK;
+    }
+    /* So are MIN and MAX of INTEGERs, as the comparison below decides. */
+    if ((agg->kind == AGG_MIN || agg->kind == AGG_MAX) && value.type == DB_INTEGER &&
+        (state->type == DB_INTEGER || state->type == DB_NULL)) {
+        if (state->type == DB_NULL ||
+            (agg->kind == AGG_MIN ? value.u.basic.integer < state->u.basic.integer :
+                                    value.u.basic.integer > state->u.basic.integer)) *state = value;
+        return DB_OK;
+    }
     if (agg->kind == AGG_AVG)
         return db_average_add(s->db, average_state(agg, state), &value, agg->distinct);
     if (DB_PAIR_AGGREGATE(agg->kind))
@@ -851,6 +1288,30 @@ db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, 
     return DB_OK;
 }
 
+enum { AGG_FAST_NONE = 1, AGG_FAST_COUNT_ROWS, AGG_FAST_COUNT, AGG_FAST_MIN, AGG_FAST_MAX, AGG_FAST_SUM };
+
+/* COUNT(*), or COUNT, MIN, MAX or SUM of an INTEGER column, plainly. */
+static void aggregate_shape(db_aggregate_t *agg)
+{
+    const db_instruction_t *ins;
+    agg->fast = AGG_FAST_NONE;
+    if (agg->filter || agg->ordered || agg->distinct) return;
+    if (!agg->argument) {
+        if (agg->kind == AGG_COUNT) agg->fast = AGG_FAST_COUNT_ROWS;
+        return;
+    }
+    ins = (const db_instruction_t *)DB_VDATA(&agg->argument->code);
+    if (DB_VSIZE(&agg->argument->code) != 1 || ins->op != OP_COLUMN || ins->result_type != DB_INTEGER) return;
+    agg->fast_column = ins->index;
+    switch (agg->kind) {
+    case AGG_COUNT: agg->fast = AGG_FAST_COUNT; break;
+    case AGG_MIN: agg->fast = AGG_FAST_MIN; break;
+    case AGG_MAX: agg->fast = AGG_FAST_MAX; break;
+    case AGG_SUM: agg->fast = AGG_FAST_SUM; break;
+    default: break;
+    }
+}
+
 static db_status_t accumulate(db_stmt_t *s, db_value_t *state, const db_value_t *row,
                               db_value_t *keys)
 {
@@ -858,9 +1319,62 @@ static db_status_t accumulate(db_stmt_t *s, db_value_t *state, const db_value_t 
     db_aggregate_t *agg;
     db_value_t value;
     db_status_t status;
-    for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+    for (i = 0; i < DB_VSIZE(&s->aggregates); i++) {
         int included;
-        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        agg = (db_aggregate_t *)DB_VDATA(&s->aggregates) + i;
+        if (!agg->fast) aggregate_shape(agg);
+        if (agg->fast == AGG_FAST_COUNT_ROWS) {
+            if (state[i].u.basic.integer != DB_INTEGER_MAX) {
+                state[i].u.basic.integer++;
+                continue;
+            }
+        } else if (agg->fast != AGG_FAST_NONE) {
+            /* As db_fold_value folds INTEGERs, while COUNT and SUM stay in
+             * range; NULLs are skipped. */
+            const db_value_t *x;
+            db_value_t *st;
+            long v, w;
+            x = row + agg->fast_column;
+            st = &state[i];
+            if (x->type == DB_NULL) continue;
+            if (x->type == DB_INTEGER && (st->type == DB_INTEGER || st->type == DB_NULL)) {
+                v = x->u.basic.integer;
+                w = st->u.basic.integer;
+                if (agg->fast == AGG_FAST_MIN) {
+                    if (st->type == DB_NULL || v < w) *st = *x;
+                    continue;
+                }
+                if (agg->fast == AGG_FAST_MAX) {
+                    if (st->type == DB_NULL || v > w) *st = *x;
+                    continue;
+                }
+                if (agg->fast == AGG_FAST_COUNT) {
+                    if (w != DB_INTEGER_MAX) {
+                        st->u.basic.integer = w + 1;
+                        continue;
+                    }
+                } else if (st->type == DB_NULL) {
+                    *st = *x;
+                    continue;
+                } else if (!(v > 0 && w > DB_INTEGER_MAX - v) && !(v < 0 && w < DB_INTEGER_MIN - v)) {
+                    st->u.basic.integer = w + v;
+                    continue;
+                }
+            }
+        }
+        if (!agg->filter && !agg->ordered && !agg->distinct && agg->argument) {
+            /* The plain aggregate of an argument: fold its non-NULL values. */
+            status = db_eval(s, agg->argument, row, &value);
+            if (status != DB_OK) return status;
+            if (value.type == DB_NULL) continue;
+            if (agg->kind == AGG_COUNT && state[i].u.basic.integer != DB_INTEGER_MAX) {
+                state[i].u.basic.integer++;
+                continue;
+            }
+            status = db_fold_value(s, agg, &state[i], value);
+            if (status != DB_OK) return status;
+            continue;
+        }
         status = aggregate_input(s, agg, row, &value, &included);
         if (status == DB_OK && agg->ordered) {
             db_value_t inputs[DB_MAX_COLUMNS + 1];
@@ -982,6 +1496,72 @@ static db_status_t global_group(db_stmt_t *s)
         agg = (db_aggregate_t *)ds_vec_data(&s->aggregates);
         ins = agg->argument && ds_vec_size(&agg->argument->code) == 1 ?
               (db_instruction_t *)ds_vec_data(&agg->argument->code) : NULL;
+        if (!agg->filter && !agg->distinct && !agg->ordered && agg->argument && !ins &&
+            agg->argument->type == DB_INTEGER && !s->transient_rows && !s->group_cursor &&
+            (agg->kind == AGG_SUM || agg->kind == AGG_MIN || agg->kind == AGG_MAX || agg->kind == AGG_COUNT ||
+             agg->kind == AGG_AVG)) {
+            /* An INTEGER expression: the same rows, its value folded as
+             * accumulate folds it, without the row-by-row operator calls. */
+            db_row_slot_t *slots;
+            db_table_t *input;
+            db_value_t value;
+            size_t i, first, total, pos;
+            int probed, paged;
+            input = s->left_copy && s->range_active ? s->left_copy : s->table;
+            paged = input->disk != NULL;
+            slots = (db_row_slot_t *)ds_vec_data(&input->rows);
+            first = 0;
+            total = paged ? DB_NONE : ds_vec_size(&input->rows);
+            probed = s->probe_list || s->range_active;
+            if (paged) ;
+            else if (probed) total = s->probe_count;
+            else if (s->lookup) total = s->point_row == DB_NONE ? 0 : 1;
+            else if (s->lower_id || s->upper_id) {
+                first = s->scan_first;
+                total = s->scan_end - first;
+            }
+            status = DB_OK;
+            for (pos = 0; pos < total; pos++) {
+                if (paged) {
+                    status = db_disk_next(s, &row);
+                    if (status != DB_ROW) {
+                        if (status == DB_DONE) status = DB_OK;
+                        break;
+                    }
+                    status = DB_OK;
+                } else {
+                    if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
+                    i = probed ? s->probe_slots[pos] : s->lookup ? s->point_row : first + pos;
+                    row = slots[i].row;
+                    if (!row) continue;
+                    s->left_id = slots[i].id;
+                }
+                if (s->predicate && !s->probe_exact && !(s->range_active && s->range_decides)) {
+                    status = db_test(s, s->predicate, row);
+                    if (status == DB_DONE) { status = DB_OK; continue; }
+                    if (status != DB_ROW) break;
+                    status = DB_OK;
+                }
+                status = db_eval(s, agg->argument, row, &value);
+                if (status != DB_OK) break;
+                if (value.type == DB_NULL) continue;
+                if (agg->kind == AGG_COUNT && state->u.basic.integer != DB_INTEGER_MAX) {
+                    state->u.basic.integer++;
+                    continue;
+                }
+                if (agg->kind == AGG_SUM && value.type == DB_INTEGER && state->type == DB_INTEGER &&
+                    !(value.u.basic.integer > 0 && state->u.basic.integer > DB_INTEGER_MAX - value.u.basic.integer) &&
+                    !(value.u.basic.integer < 0 && state->u.basic.integer < DB_INTEGER_MIN - value.u.basic.integer)) {
+                    state->u.basic.integer += value.u.basic.integer;
+                    continue;
+                }
+                status = db_fold_value(s, agg, state, value);
+                if (status != DB_OK) break;
+            }
+            if (status == DB_OK) status = finish_group(s, s->null_keys, state);
+            db_free(s->db, state);
+            return status;
+        }
         if (!agg->filter && !agg->distinct &&
             (ins ? ins->op == OP_COLUMN && ins->result_type == DB_INTEGER &&
                    (agg->kind == AGG_SUM || agg->kind == AGG_MIN || agg->kind == AGG_MAX ||
@@ -1051,10 +1631,39 @@ static db_status_t global_group(db_stmt_t *s)
     }
     /* DISTINCT aggregates append their value after the (NULL) group keys. */
     memset(keys, 0, (ds_vec_size(&s->groups) + 1) * sizeof(keys[0]));
-    while ((status = source_next(s, &row)) == DB_ROW) {
-        status = accumulate(s, state, row, keys);
-        if (status != DB_OK) break;
-    }
+    if (!s->compound && s->table && !s->table->disk && !s->key_cursor && !s->series && !s->probe_list &&
+        !s->range_active && !s->lookup && !s->lower_id && !s->upper_id && s->id_order >= 0 &&
+        !s->joined_row && !s->group_cursor && !s->hashing_groups && !s->transient_rows && !s->hash_view) {
+        /* A whole resident table in slot order, as left_next and
+         * source_next would deliver it, without a call per row. */
+        const db_row_slot_t *slots;
+        db_table_t *input;
+        size_t total;
+        input = s->left_copy ? s->left_copy : s->table;
+        slots = (const db_row_slot_t *)DB_VDATA(&input->rows);
+        total = DB_VSIZE(&input->rows);
+        status = DB_DONE;
+        while (s->position < total) {
+            const db_row_slot_t *slot;
+            if (!(s->position & 255) && DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
+            slot = &slots[s->position++];
+            if (!slot->row) continue;
+            row = slot->row;
+            s->left_id = slot->id;
+            if (s->predicate) {
+                status = db_test(s, s->predicate, row);
+                if (status == DB_DONE) continue;
+                if (status != DB_ROW) break;
+            }
+            status = accumulate(s, state, row, keys);
+            if (status != DB_OK) break;
+            status = DB_DONE;
+        }
+    } else
+        while ((status = source_next(s, &row)) == DB_ROW) {
+            status = accumulate(s, state, row, keys);
+            if (status != DB_OK) break;
+        }
     if (status == DB_DONE) {
         status = db_distinct_finish(s, state);
         if (status == DB_OK) status = db_ordered_finish(s, state);
@@ -1397,12 +2006,32 @@ int db_hybrid_grouping(const db_stmt_t *s)
  * to the group sort and fold there, as in sorted grouping. The map owns
  * its keys' text and its TEXT extrema until the statement closes its
  * groups; output copies what it keeps. */
+/* After the first rows of a scan of a resident table: when they started
+ * many groups, size the map for the whole input now rather than doubling
+ * through it, within the grouping budget. */
+static void presize_groups(db_stmt_t *s, size_t entry, size_t used)
+{
+    size_t groups, slots, scanned;
+    double expect;
+    if (!s->table || s->table->disk || DB_VSIZE(&s->joins) || s->compound || s->plain_scan != 1) return;
+    groups = ds_swiss_map_size(&s->hybrid_map);
+    scanned = s->position;
+    slots = DB_VSIZE(&s->table->rows);
+    if (groups < 256 || !scanned || scanned >= slots || used > s->sort_memory) return;
+    expect = (double)groups * (double)slots / (double)scanned;
+    if (expect > (double)((s->sort_memory - used) / entry + groups))
+        expect = (double)((s->sort_memory - used) / entry + groups);
+    /* A failed reservation leaves the map growing as before. */
+    if (expect > (double)groups && ds_swiss_map_reserve(&s->hybrid_map, (size_t)expect) != DS_OK)
+        db_clear_error(s->db);
+}
+
 static db_status_t hybrid_build(db_stmt_t *s)
 {
     db_value_t cells[DB_MAX_COLUMNS + 1], *state;
     const db_value_t *row;
     db_group_key_t *groups;
-    size_t i, n, used, entry, text, ordinal;
+    size_t i, n, used, entry, text, ordinal, seen;
     db_status_t status;
     n = ds_vec_size(&s->groups);
     groups = (db_group_key_t *)ds_vec_data(&s->groups);
@@ -1413,14 +2042,31 @@ static db_status_t hybrid_build(db_stmt_t *s)
     s->hybrid_cursor = 0;
     /* A slot of a map at most half full, and its share of the control bytes. */
     entry = 2 * (n * sizeof(db_value_t) + s->aggregate_state_bytes + 1);
-    used = ordinal = 0;
+    used = ordinal = seen = 0;
     s->hashing_groups = 1;
     while ((status = source_next(s, &row)) == DB_ROW) {
+        int strings;
+        strings = 0;
         for (i = 0; i < n; i++) {
             status = group_value(s, &groups[i], row, &cells[i]);
             if (status != DB_OK) break;
+            strings |= db_is_string(cells[i].type);
         }
         if (status != DB_OK) break;
+        if (++seen == 1024 && !s->group_cursor) presize_groups(s, entry, used);
+        if (!strings && !s->group_cursor && used + entry <= s->sort_memory) {
+            /* Keys without text need no copy: one probe finds or adds. */
+            bool inserted;
+            state = (db_value_t *)ds_swiss_map_emplace(&s->hybrid_map, cells, &inserted);
+            if (!state) { status = db_alloc_error(s->db); break; }
+            if (inserted) {
+                init_aggregates(s, state);
+                used += entry;
+            }
+            status = accumulate(s, state, row, cells);
+            if (status != DB_OK) break;
+            continue;
+        }
         state = (db_value_t *)ds_swiss_map_get(&s->hybrid_map, cells);
         if (!state && !s->group_cursor) {
             for (i = 0, text = 0; i < n; i++)
@@ -1525,11 +2171,16 @@ static int order_keys(const void *a, const void *b, db_stmt_t *s)
     size_t i, n;
     int cmp;
     const db_value_t *x, *y;
-    order = (db_order_t *)ds_vec_data(&s->order);
-    n = ds_vec_size(&s->order);
+    order = (db_order_t *)DB_VDATA(&s->order);
+    n = DB_VSIZE(&s->order);
     for (i = 0; i < n; i++) {
         x = (const db_value_t *)a + order[i].slot;
         y = (const db_value_t *)b + order[i].slot;
+        if (x->type == DB_INTEGER && y->type == DB_INTEGER) {
+            if (x->u.basic.integer == y->u.basic.integer) continue;
+            cmp = x->u.basic.integer < y->u.basic.integer ? -1 : 1;
+            return order[i].descending ? -cmp : cmp;
+        }
         cmp = db_compare_values(x, y);
         if (cmp == 0) continue;
         if (x->type == DB_NULL || y->type == DB_NULL)
@@ -1561,8 +2212,12 @@ static db_status_t setup_output(db_stmt_t *s)
     bytes = s->results.elem_size + (s->owns_heap_text ? sizeof(db_text_block_t *) : 0);
     s->candidate = (db_value_t *)db_alloc(s->db, bytes);
     if (!s->candidate) return db_alloc_error(s->db);
-    if (s->keep)
-        ds_min_max_heap_init(&s->best, bytes, db_compare_order, s, &s->db->context);
+    s->best_pool = NULL;
+    s->best_heap = NULL;
+    s->best_seq = NULL;
+    s->best_count = s->best_room = s->best_next = 0;
+    s->best_arrivals = 0;
+    s->best_bytes = bytes;
     /* DISTINCT queries have no hidden sort keys, so result_width is the key width. */
     if (s->distinct && !s->sorted_distinct) return db_tuple_map(s, &s->output_set, &s->result_width, 0);
     if (s->distinct && s->sorted_distinct && !s->distinct_filtering) {
@@ -1621,8 +2276,9 @@ static size_t top_column(db_stmt_t *s)
     db_program_t *program;
     db_instruction_t *ins;
     db_projection_t *projections;
-    if (s->series || !s->keep || !s->table || s->table->disk || s->distinct || s->predicate || s->with_ties ||
-        s->windowed || s->key_cursor || ds_vec_size(&s->joins) || ds_vec_size(&s->order) != 1) return DB_NONE;
+    if (s->series || !s->keep || !s->table || s->table->disk || s->distinct || s->with_ties ||
+        s->windowed || s->key_cursor || s->transient_rows || ds_vec_size(&s->joins) || !ds_vec_size(&s->order) ||
+        s->probe_list || s->range_active || s->lookup || s->lower_id || s->upper_id) return DB_NONE;
     projections = (db_projection_t *)ds_vec_data(&s->projections);
     for (i=0; i<ds_vec_size(&s->projections); i++) {
         program = projections[i].program;
@@ -1635,37 +2291,52 @@ static size_t top_column(db_stmt_t *s)
     return ds_vec_size(&program->code)==1 && ins->op==OP_COLUMN ? ins->index : DB_NONE;
 }
 
+/* A top-N over one table ordered first by a column: a row whose first key
+ * comes after the set's last one cannot enter (nor, with one key, can one
+ * that ties it: earlier rows win ties), so the scan compares that cell
+ * before anything else, after the WHERE as source_next applies it. */
 static db_status_t scan_top_column(db_stmt_t *s, size_t col)
 {
     db_order_t *order;
     db_row_slot_t *slots;
     const db_value_t *limit, *v, *row;
     size_t i,n;
-    int cmp;
+    int cmp, more;
     db_status_t status;
     slots = (db_row_slot_t *)ds_vec_data(&s->table->rows);
     n = ds_vec_size(&s->table->rows);
     order = (db_order_t *)ds_vec_data(&s->order);
+    more = ds_vec_size(&s->order) > 1;
     limit = NULL;
     for (i=0; i<n; i++) {
-        if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+        if (!(i & 255) && DB_INTERRUPTED(s->db)) return DB_CANCELLED;
         row = slots[i].row;
         if (!row) continue;
+        if (s->predicate) {
+            s->left_id = slots[i].id;
+            status = db_test(s, s->predicate, row);
+            if (status == DB_DONE) continue;
+            if (status != DB_ROW) return status;
+        }
         v = row + col;
         if (limit) {
-            if (v->type==DB_NULL || limit->type==DB_NULL) {
+            if (v->type == DB_INTEGER && limit->type == DB_INTEGER) {
+                cmp = v->u.basic.integer < limit->u.basic.integer ? -1 : v->u.basic.integer > limit->u.basic.integer;
+                if (order->descending) cmp = -cmp;
+            } else if (v->type==DB_NULL || limit->type==DB_NULL) {
                 cmp = (v->type!=DB_NULL) - (limit->type!=DB_NULL);
                 if (!order->nulls_first) cmp = -cmp;
             } else {
                 cmp = db_compare_values(v,limit);
                 if (order->descending) cmp = -cmp;
             }
-            if (cmp >= 0) { s->sort_stats.input_rows++; continue; }
+            if (cmp > 0 || (cmp == 0 && !more)) { s->sort_stats.input_rows++; continue; }
         }
+        s->left_id = slots[i].id;
         status = append_result(s,row);
         if (status != DB_OK) return status;
-        if (ds_min_max_heap_size(&s->best)==s->keep)
-            limit = (const db_value_t *)ds_min_max_heap_peek_max(&s->best) + order->slot;
+        if (s->best_count == s->keep)
+            limit = (const db_value_t *)heap_worst(s) + order->slot;
     }
     return DB_OK;
 }
@@ -1676,6 +2347,8 @@ static db_status_t materialize(db_stmt_t *s)
     db_status_t status;
     size_t skipped, col;
     int unsorted;
+    /* A top-N set left from an earlier run of a kept output starts over. */
+    if (s->keep && (s->best_count || s->best_next)) db_close_best(s);
     if (s->values_query) {
         size_t count;
         count = ds_vec_size(&s->programs) / s->result_width;
@@ -1694,7 +2367,7 @@ static db_status_t materialize(db_stmt_t *s)
             if (status != DB_OK) return status;
             /* Rows arrive in the order of the leading, unique sort key:
              * none after a full top-N set can enter it. */
-            if (s->key_cursor && ds_min_max_heap_size(&s->best) == s->keep) break;
+            if (s->key_cursor && s->best_count == s->keep) break;
         }
         if (status == DB_DONE) status = DB_OK;
     }
@@ -1707,8 +2380,9 @@ static db_status_t materialize(db_stmt_t *s)
     unsorted = s->distinct_filtering == 1 && !ds_vec_size(&s->order) && !s->spill;
     db_close_distinct_filter(s);
     if (s->keep) {
-        for (skipped = 0; skipped < s->offset && !ds_min_max_heap_is_empty(&s->best); skipped++)
-            pop_best(s, 0, 0);
+        sort_best(s);
+        for (skipped = 0; skipped < s->offset && s->best_next < s->best_count; skipped++)
+            pop_best(s, 0);
     } else if (unsorted) {
         s->sort_stats.method = DB_SORT_MEMORY;
     } else if (s->sorted_distinct || ds_vec_size(&s->order)) {
@@ -1763,6 +2437,21 @@ static db_status_t hybrid_build(db_stmt_t *s);
 static db_status_t hybrid_next(db_stmt_t *s, const db_value_t **keys);
 
 /* Groups to the batch as hybrid grouping finds them. */
+/* A group's output row to the sink, which copies what it keeps. */
+static db_status_t sink_group(db_stmt_t *s, const db_value_t *keys)
+{
+    db_value_t values[DB_MAX_COLUMNS];
+    db_status_t status;
+    size_t i;
+    for (i = 0; i < s->batch.column_count; i++) {
+        status = project(s, i, keys, &values[i]);
+        if (status != DB_OK) return status;
+    }
+    status = s->sink(s->sink_user, values);
+    if (status == DB_OK) s->emitted++;
+    return status;
+}
+
 static db_status_t fetch_hybrid_groups(db_stmt_t *s)
 {
     const db_value_t *keys;
@@ -1778,6 +2467,11 @@ static db_status_t fetch_hybrid_groups(db_stmt_t *s)
         if (status == DB_DONE) break;
         if (status != DB_ROW) return status;
         if (s->matched++ < s->offset) continue;
+        if (s->sink) {
+            status = sink_group(s, keys);
+            if (status != DB_OK) return status;
+            continue;
+        }
         for (i = 0; i < s->batch.column_count; i++) {
             status = project(s, i, keys, &value);
             if (status != DB_OK) return status;
@@ -1808,6 +2502,11 @@ static db_status_t fetch_groups(db_stmt_t *s)
         if (status == DB_DONE) break;
         if (status != DB_ROW) return status;
         if (s->matched++ < s->offset) continue;
+        if (s->sink) {
+            status = sink_group(s, s->group_cursor->keys);
+            if (status != DB_OK) return status;
+            continue;
+        }
         for (i = 0; i < s->batch.column_count; i++) {
             status = project(s, i, s->group_cursor->keys, &value);
             if (status != DB_OK) return status;
@@ -1884,11 +2583,12 @@ db_status_t db_fetch_select(db_stmt_t *s)
     if ((s->sort_memory || s->group_input || s->has_ordered) && ds_vec_size(&s->groups) && !s->distinct &&
         !ds_vec_size(&s->order) && !s->windowed && !s->null_keys)
         return db_hybrid_grouping(s) ? fetch_hybrid_groups(s) : fetch_groups(s);
-    if (!s->candidate && (s->distinct || ds_vec_size(&s->order) || s->windowed)) {
+    if (!s->candidate && !s->order_done && (s->distinct || ds_vec_size(&s->order) || s->windowed)) {
         status = setup_output(s);
         if (status != DB_OK) return status;
     }
-    if (!s->materialized && (s->grouped || s->sorted_distinct || ds_vec_size(&s->order) || s->windowed)) {
+    if (!s->materialized && !s->order_done &&
+        (s->grouped || s->sorted_distinct || ds_vec_size(&s->order) || s->windowed)) {
         status = materialize(s);
         if (status != DB_OK) return status;
         if (s->percent) {
@@ -1900,8 +2600,8 @@ db_status_t db_fetch_select(db_stmt_t *s)
     while ((s->with_ties || s->emitted < s->limit) && s->batch.row_count < s->batch_capacity) {
         if (s->materialized) {
             if (s->keep) {
-                if (ds_min_max_heap_is_empty(&s->best)) break;
-                pop_best(s, 0, 1);
+                if (s->best_next >= s->best_count) break;
+                pop_best(s, 1);
                 row = s->candidate;
             } else if (s->spill) {
                 status = db_sort_read(s);
@@ -1917,12 +2617,38 @@ db_status_t db_fetch_select(db_stmt_t *s)
                 status = remember_tie(s, row);
                 if (status != DB_OK) return status;
             }
+            if (s->sink) {
+                status = s->sink(s->sink_user, row);
+                if (status != DB_OK) return status;
+                s->emitted++;
+                continue;
+            }
             for (i = 0; i < s->batch.column_count; i++)
                 db_store_vector_value(&s->vectors[i], s->batch.row_count, &row[i]);
         } else {
             status = source_next(s, &row);
             if (status == DB_DONE) break;
             if (status != DB_ROW) return status;
+            if (s->order_done) {
+                /* The top-N the key order makes: counted as the heap counts. */
+                s->sort_stats.method = DB_SORT_TOP_N;
+                s->sort_stats.input_rows++;
+            }
+            if (s->sink && !s->distinct && !s->offset && !s->with_ties) {
+                db_value_t values[DB_MAX_COLUMNS];
+                for (i = 0; i < s->batch.column_count; i++) {
+                    status = project(s, i, row, &values[i]);
+                    if (status != DB_OK) return status;
+                }
+                status = s->sink(s->sink_user, values);
+                if (status != DB_OK) return status;
+                /* The sink copied the row: its computed text can go, as
+                 * fetch_batch lets it go between batches without joins. */
+                if (!ds_vec_size(&s->joins)) db_rewind_text(s);
+                s->emitted++;
+                if (s->emitted >= s->limit) break;
+                continue;
+            }
             if (s->distinct) {
                 status = project_list(s, row, s->candidate);
                 if (status != DB_OK) return status;

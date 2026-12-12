@@ -1,3 +1,18 @@
+# Continuing from 0.99.1
+
+Latency: each fast path keeps the general path as its fallback and is
+compared against it, or against SQLite, by tests/fast_paths.py; extend
+that file with each new path. To measure: `make python`, then
+`bench/complete.py --rows 10000 --engines dsadb sqlite` (or a case at a
+time with callgrind on a small C harness). Shapes are decided once and
+cached: `program->fast_state`/`fast_simple` (value.c, reset by
+db_check_program), `aggregate->fast` (select.c), `derived->int_keys` and
+`int_bits` (db.c, freed by clear_source). Keep new per-program fields
+small: tests/paged.py runs joins under a 128 KiB budget, and larger
+programs push them onto a slower plan. Weakest cases now: recursive
+CTEs, 64-key range counts over the hash primary key (each key probed),
+and expressions with more than one operation in a filter.
+
 # Continuing from 0.99.0
 
 Conformance views: `features[]` in information_schema.c is the

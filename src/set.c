@@ -32,7 +32,7 @@ static void close_input(db_stmt_t *s, db_set_t *node)
     if (!node->opened) return;
     db_page_scan_stats(node->input, &pages);
     db_add_page_stats(&s->page_stats, &pages);
-    db_reset(node->input);
+    db_reset_keep(node->input);
     node->opened = 0;
     node->batch = NULL;
 }

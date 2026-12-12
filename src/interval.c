@@ -19,7 +19,7 @@ typedef struct span {
     long micros;                   /* 0 to 999999. */
 } span_t;
 
-int db_is_interval(int type)
+int (db_is_interval)(int type)
 {
     return type == DB_INTERVAL_YM || type == DB_INTERVAL_DT;
 }

@@ -45,16 +45,17 @@ with tempfile.TemporaryDirectory() as tmp:
     for member in ("dsadb.pages", "dsadb.wal"):
         assert b"STATE" in run("--save", live / member, expected=1).stderr
     # Wait until the first process has written to its WAL while its stdin
-    # stays open. The second process must see the held exclusive lock.
+    # stays open. The second process must see the held exclusive lock. The
+    # log reuses its blocks, so the write shows in its bytes, not its size.
     wal = live / "dsadb.wal"
-    before = wal.stat().st_size
+    before = hashlib.sha256(wal.read_bytes()).digest()
     proc = subprocess.Popen([binary, "--database", live], stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         proc.stdin.write(b"UPDATE t SET n=n WHERE id=1;\n")
         proc.stdin.flush()
         until = time.monotonic() + 10
-        while wal.stat().st_size == before:
+        while hashlib.sha256(wal.read_bytes()).digest() == before:
             assert proc.poll() is None and time.monotonic() < until
             time.sleep(.01)
         assert b"BUSY" in run("--database", live, "-e", "SELECT 1", expected=1).stderr
@@ -107,11 +108,15 @@ with tempfile.TemporaryDirectory() as tmp:
               "COMMIT;")
     run("--database", big, input_data=script.encode())
     size = (big / "dsadb.pages").stat().st_size
-    assert size > 4 * 1024 * 1024 and (big / "dsadb.wal").stat().st_size == 8192
+    # The automatic checkpoint copied the pages home. The log keeps its
+    # blocks for later commits; an explicit CHECKPOINT gives them back.
+    assert size > 4 * 1024 * 1024 and (big / "dsadb.wal").stat().st_size % 4096 == 0
+    run("--database", big, "-e", "CHECKPOINT")
+    assert (big / "dsadb.pages").stat().st_size == size and (big / "dsadb.wal").stat().st_size == 8192
     assert run("--database", big, "-e", "SELECT s FROM payload WHERE k=83").stdout == b"s\n" + large.encode() + b"\n"
     run("--database", big, "-e", "UPDATE payload SET s='small' WHERE k=83")
     assert (big / "dsadb.pages").stat().st_size == size
-    assert (big / "dsadb.wal").stat().st_size == 4 * 4096
+    assert (big / "dsadb.wal").stat().st_size >= 4 * 4096
     assert run("--database", big, "-e", "SELECT s FROM payload WHERE k=83").stdout == b"s\nsmall\n"
     run("--database", big, "-e", "DELETE FROM payload WHERE k<83; VACUUM")
     assert (big / "dsadb.pages").stat().st_size == 4096

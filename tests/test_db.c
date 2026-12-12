@@ -2022,6 +2022,12 @@ static void test_sql_extensions(void)
     scalar(db, "SELECT SIGN(-17)%2", DB_INTEGER, -1);
     scalar(db, "SELECT OCTET_LENGTH(LTRIM(RTRIM('  ab  ')))", DB_INTEGER, 2);
     scalar(db, "SELECT 'ABC' NOT LIKE 'a%'", DB_BOOLEAN, 1);
+    /* An underscore is one character, of any length in UTF-8. */
+    scalar(db, "SELECT '\xc3\x9cn\xc3\xaf' LIKE '___'", DB_BOOLEAN, 1);
+    scalar(db, "SELECT '\xc3\x9cn\xc3\xaf' LIKE '_____'", DB_BOOLEAN, 0);
+    scalar(db, "SELECT 'a\xc3\x9c' LIKE '%_'", DB_BOOLEAN, 1);
+    scalar(db, "SELECT 'x\xc3\xb1y' LIKE 'x_y'", DB_BOOLEAN, 1);
+    scalar(db, "SELECT 'x\xc3\xb1y\xc3\xb1y' LIKE '%_y_y'", DB_BOOLEAN, 1);
     expect_error(db, "SELECT ABS(-2147483648)", DB_RANGE);
     expect_error(db, "SELECT MOD(1,0)", DB_RANGE);
     expect_error(db, "SELECT 1 IN (NULL,'x')", DB_TYPE);

@@ -12,7 +12,7 @@
     exit(EXIT_FAILURE); } } while (0)
 
 enum fault { COUNT, FAIL_BEFORE, STOP_BEFORE, STOP_AFTER };
-enum operation { BOOTSTRAP, COMMIT_TX, CHECKPOINT_DB, VACUUM_DB };
+enum operation { BOOTSTRAP, FIRST_COMMIT, AUTO_INSERT, COMMIT_TX, CHECKPOINT_DB, VACUUM_DB };
 static int armed, boundary, target;
 static enum fault action;
 static const char directory[] = "live";
@@ -108,11 +108,27 @@ static db_t *open_db(void)
     return db;
 }
 
+/* The first commit of a new store grows the log by a zeroed run first. */
+static void first_stage(db_t *db)
+{
+    static char large[9000];
+    db_stmt_t *s;
+    CHECK(sql(db, "BEGIN") == DB_OK);
+    CHECK(sql(db, "CREATE TABLE accounts(id INT PRIMARY KEY, n INT)") == DB_OK);
+    CHECK(sql(db, "INSERT INTO accounts VALUES (1,150),(3,300)") == DB_OK);
+    CHECK(sql(db, "CREATE TABLE receipts(note TEXT)") == DB_OK);
+    memset(large, 'x', sizeof(large)); large[31] = '\0';
+    CHECK(db_prepare(db, "INSERT INTO receipts VALUES (?)", &s) == DB_OK);
+    CHECK(db_bind_text(s, 1, large, sizeof(large)) == DB_OK);
+    CHECK(db_execute(s) == DB_OK); db_finalize(s);
+}
+
 static void baseline(enum operation op)
 {
     db_t *db;
     if (op == BOOTSTRAP) return;
     db = open_db();
+    if (op == FIRST_COMMIT) { CHECK(db_close(db) == DB_OK); return; }
     CHECK(sql(db, "BEGIN") == DB_OK);
     CHECK(sql(db, "CREATE TABLE accounts(id INT PRIMARY KEY, n INT)") == DB_OK);
     CHECK(sql(db, "INSERT INTO accounts VALUES (1,100),(2,200)") == DB_OK);
@@ -129,19 +145,34 @@ static void child_run(enum operation op)
 {
     db_t *db;
     db_stmt_t *s;
+    const db_batch_t *b;
     db_status_t status;
     int seen;
     db = NULL;
     if (op != BOOTSTRAP) db = open_db();
     if (op == COMMIT_TX) stage(db);
+    if (op == FIRST_COMMIT) first_stage(db);
+    if (op == AUTO_INSERT) CHECK(db_prepare(db, "INSERT INTO accounts VALUES (?, 300)", &s) == DB_OK &&
+                                 db_bind_integer(s, 1, 3) == DB_OK);
     armed = 1;
     if (op == BOOTSTRAP) status = db_open_live(NULL, directory, &db);
-    else if (op == COMMIT_TX) status = sql(db, "COMMIT");
+    else if (op == AUTO_INSERT) { status = db_execute(s); armed = 0; db_finalize(s); }
+    else if (op == COMMIT_TX || op == FIRST_COMMIT) status = sql(db, "COMMIT");
     else if (op == VACUUM_DB) status = db_vacuum(db);
     else status = db_checkpoint(db);
     armed = 0; seen = boundary;
     if (action == COUNT) CHECK(status == DB_OK);
-    if (action == FAIL_BEFORE && op == COMMIT_TX) {
+    if (action == FAIL_BEFORE && op == AUTO_INSERT) {
+        /* Undone in memory unless the sync's outcome is unknown. */
+        CHECK(status == DB_IO || status == DB_IO_UNCERTAIN);
+        if (status == DB_IO) {
+            CHECK(!db_in_transaction(db));
+            CHECK(db_prepare(db, "SELECT COUNT(*) FROM accounts", &s) == DB_OK && db_execute(s) == DB_OK);
+            CHECK(db_next(s, &b) == DB_ROW && b->columns[0].integers[0] == 2);
+            db_finalize(s);
+        }
+    }
+    if (action == FAIL_BEFORE && (op == COMMIT_TX || op == FIRST_COMMIT)) {
         if (status == DB_IO_UNCERTAIN) {
             CHECK(db_prepare(db, "SELECT 1", &s) == DB_IO_UNCERTAIN && s == NULL);
             CHECK(db_checkpoint(db) == DB_IO_UNCERTAIN);
@@ -175,6 +206,48 @@ static int verify(enum operation op, int expected)
         if (op == BOOTSTRAP) {
             CHECK(sql(db, "BEGIN") == DB_OK && sql(db, "ROLLBACK") == DB_OK);
             CHECK(db_close(db) == DB_OK); continue;
+        }
+        if (op == AUTO_INSERT) {
+            CHECK(db_prepare(db, "SELECT id,n FROM accounts ORDER BY id", &s) == DB_OK);
+            CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+            CHECK(b->row_count == (size_t)(expected ? 3 : 2));
+            CHECK(b->columns[0].integers[0] == 1 && b->columns[1].integers[0] == 100);
+            CHECK(b->columns[0].integers[1] == 2 && b->columns[1].integers[1] == 200);
+            if (expected) CHECK(b->columns[0].integers[2] == 3 && b->columns[1].integers[2] == 300);
+            db_finalize(s);
+            if (i == 0) CHECK(db_checkpoint(db) == DB_OK);
+            CHECK(db_close(db) == DB_OK);
+            continue;
+        }
+        if (op == FIRST_COMMIT) {
+            /* All of the first transaction, or nothing of it. */
+            rc = db_prepare(db, "SELECT id,n FROM accounts", &s);
+            after_state = rc == DB_OK;
+            CHECK(after_state == expected);
+            if (after_state) {
+                CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 2);
+                CHECK(b->columns[0].integers[0] == 1 && b->columns[1].integers[0] == 150);
+                CHECK(b->columns[0].integers[1] == 3 && b->columns[1].integers[1] == 300);
+                db_finalize(s);
+            } else CHECK(rc == DB_NOT_FOUND);
+            rc = db_prepare(db, "SELECT note FROM receipts", &s);
+            if (after_state) {
+                CHECK(rc == DB_OK && db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+                CHECK(b->row_count == 1 && b->columns[0].texts[0].size == 9000);
+                db_finalize(s);
+            } else CHECK(rc == DB_NOT_FOUND);
+            /* Commits after recovery land on the reused blocks. */
+            CHECK(sql(db, "CREATE TABLE later(v INT)") == DB_OK);
+            CHECK(sql(db, "INSERT INTO later VALUES (9)") == DB_OK);
+            if (i == 0) CHECK(db_checkpoint(db) == DB_OK);
+            CHECK(db_close(db) == DB_OK);
+            db = open_db();
+            CHECK(db_prepare(db, "SELECT v FROM later", &s) == DB_OK);
+            CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->columns[0].integers[0] == 9);
+            db_finalize(s);
+            CHECK(sql(db, "DROP TABLE later") == DB_OK);
+            CHECK(db_close(db) == DB_OK);
+            continue;
         }
         CHECK(db_prepare(db, "SELECT id,n FROM accounts", &s) == DB_OK);
         CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 2);
@@ -213,7 +286,7 @@ static int trial(enum operation op, enum fault how, int which, int total)
     new_state = how == COUNT || op >= CHECKPOINT_DB;
     /* In this process-exit model the kernel retains a written commit
      * marker. The final two commit operations are marker write and fsync. */
-    if (op == COMMIT_TX && how != COUNT)
+    if ((op == COMMIT_TX || op == FIRST_COMMIT || op == AUTO_INSERT) && how != COUNT)
         new_state = which == total || (which == total - 1 && how == STOP_AFTER);
     verify(op, new_state);
     CHECK(unlink("live/dsadb.pages") == 0 && unlink("live/dsadb.wal") == 0);
