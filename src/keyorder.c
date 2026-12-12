@@ -90,7 +90,7 @@ static db_status_t build(db_t *db, db_table_t *t)
     ds_vec_init(&o->pending, sizeof(db_key_t), &db->context);
     o->version = t->version;
     t->key_order = o;
-    if (ds_vec_reserve(&o->keys, ds_rh_map_size(&t->index)) != DS_OK) {
+    if (ds_vec_reserve(&o->keys, db_keymap_size(&t->index)) != DS_OK) {
         db_key_order_drop(db, t);
         return db_alloc_error(db);
     }
@@ -153,7 +153,7 @@ db_status_t db_key_order_ready(db_t *db, db_table_t *t)
     size_t live;
     db_status_t status;
     o = t->key_order;
-    live = ds_rh_map_size(&t->index);
+    live = db_keymap_size(&t->index);
     if (o && (o->version != t->version ||
               ds_vec_size(&o->keys) + ds_vec_size(&o->pending) > live + live / 2 + PENDING_FLOOR)) {
         db_key_order_drop(db, t);

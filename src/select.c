@@ -246,7 +246,7 @@ static db_value_t *right_candidate(db_join_t *join, const db_value_t *row, size_
         if (join->position || row[join->probe].type == DB_NULL) return NULL;
         join->position = 1;
         if (!db_primary_key(&row[join->probe],&key)) return NULL;
-        hit = (size_t *)ds_rh_map_get(&join_input(join)->index, &key);
+        hit = db_keymap_get(&join_input(join)->index, &key);
         if (!hit) return NULL;
         *slot = *hit;
         return db_slot(join_input(join), *hit)->row;
@@ -271,7 +271,7 @@ static db_status_t key_cursor_next(db_stmt_t *s, const db_value_t **row)
         k = s->key_cursor > 0 ? s->key_first + s->position : s->key_end - 1 - s->position;
         s->position++;
         keys = (const db_key_t *)ds_vec_data(&s->table->key_order->keys);
-        slot = (size_t *)ds_rh_map_get(&s->table->index, &keys[k]);
+        slot = db_keymap_get(&s->table->index, &keys[k]);
         if (!slot) continue;
         *row = db_slot(s->table, *slot)->row;
         s->left_id = db_slot(s->table, *slot)->id;
@@ -1134,8 +1134,18 @@ static int tuple_compare(const db_value_t *a, const db_value_t *b, size_t count)
 
 static bool tuple_equal(const void *a, const void *b, void *user)
 {
-    return tuple_compare((const db_value_t *)a, (const db_value_t *)b,
-                         *(const size_t *)user) == 0;
+    const db_value_t *x, *y;
+    size_t i, width;
+    x = (const db_value_t *)a;
+    y = (const db_value_t *)b;
+    width = *(const size_t *)user;
+    for (i = 0; i < width; i++) {
+        /* INTEGERs, the usual keys, directly; the rest as db_compare_values. */
+        if (x[i].type == DB_INTEGER && y[i].type == DB_INTEGER) {
+            if (x[i].u.basic.integer != y[i].u.basic.integer) return false;
+        } else if (db_compare_values(&x[i], &y[i])) return false;
+    }
+    return true;
 }
 
 db_status_t db_tuple_map(db_stmt_t *s, ds_swiss_map_t *map, size_t *width, size_t payload)
@@ -2031,7 +2041,7 @@ static db_status_t hybrid_build(db_stmt_t *s)
     db_value_t cells[DB_MAX_COLUMNS + 1], *state;
     const db_value_t *row;
     db_group_key_t *groups;
-    size_t i, n, used, entry, text, ordinal, seen;
+    size_t i, n, used, entry, text, ordinal, seen, made;
     db_status_t status;
     n = ds_vec_size(&s->groups);
     groups = (db_group_key_t *)ds_vec_data(&s->groups);
@@ -2042,7 +2052,7 @@ static db_status_t hybrid_build(db_stmt_t *s)
     s->hybrid_cursor = 0;
     /* A slot of a map at most half full, and its share of the control bytes. */
     entry = 2 * (n * sizeof(db_value_t) + s->aggregate_state_bytes + 1);
-    used = ordinal = seen = 0;
+    used = ordinal = seen = made = 0;
     s->hashing_groups = 1;
     while ((status = source_next(s, &row)) == DB_ROW) {
         int strings;
@@ -2055,13 +2065,18 @@ static db_status_t hybrid_build(db_stmt_t *s)
         if (status != DB_OK) break;
         if (++seen == 1024 && !s->group_cursor) presize_groups(s, entry, used);
         if (!strings && !s->group_cursor && used + entry <= s->sort_memory) {
-            /* Keys without text need no copy: one probe finds or adds. */
+            /* Keys without text need no copy: one probe finds or adds.
+             * Emplace stages a copy of the key first, so while most rows
+             * find their group a lookup comes first. */
             bool inserted;
-            state = (db_value_t *)ds_swiss_map_emplace(&s->hybrid_map, cells, &inserted);
+            state = 2 * made < seen ? (db_value_t *)ds_swiss_map_get(&s->hybrid_map, cells) : NULL;
+            inserted = 0;
+            if (!state) state = (db_value_t *)ds_swiss_map_emplace(&s->hybrid_map, cells, &inserted);
             if (!state) { status = db_alloc_error(s->db); break; }
             if (inserted) {
                 init_aggregates(s, state);
                 used += entry;
+                made++;
             }
             status = accumulate(s, state, row, cells);
             if (status != DB_OK) break;

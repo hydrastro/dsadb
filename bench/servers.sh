@@ -38,6 +38,11 @@ if [[ $engine == postgres || $engine == both ]]; then
     export PG_DSN="host=$work dbname=postgres"
 fi
 if [[ $engine == mariadb || $engine == both ]]; then
+    # The installation prefix: from the environment (the flake sets it), or
+    # the directory above the one holding mariadbd.
+    if [[ -z ${MARIADB_BASE:-} ]]; then
+        MARIADB_BASE=$(dirname "$(dirname "$(command -v mariadbd)")")
+    fi
     maria_options=()
     if [[ $BENCH_MODE == durable || $BENCH_MODE == scaling || $BENCH_MODE == complete ]]; then maria_options+=(--innodb-flush-log-at-trx-commit=1 --sync-binlog=1); fi
     mariadb-install-db --no-defaults --basedir="$MARIADB_BASE" --datadir="$storage/maria" --auth-root-authentication-method=normal > "$results/maria-init.log"

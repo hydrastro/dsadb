@@ -154,7 +154,7 @@ def named(engine, oracle):
 def errors(engine):
     cases = [
         ("CREATE TABLE e1(a INTEGER CHECK (a))", "BOOLEAN"),
-        ("CREATE TABLE e2(a INTEGER CHECK (a > (SELECT 1)))", "subquery"),
+        ("CREATE TABLE e2(a INTEGER CHECK (a > (SELECT CAST(? AS INTEGER))))", "parameter"),
         ("CREATE TABLE e3(a INTEGER CHECK (a > ?))", "parameter"),
         ("CREATE TABLE e4(a INTEGER CHECK (count(a) > 0))", "aggregate"),
         ("CREATE TABLE e5(a DATE CHECK (a < CURRENT_DATE))", "clock"),

@@ -594,6 +594,14 @@ def run_reads(args, recorder, engines, data, reference):
             random.Random(case.name).shuffle(order)
             order.sort(key=lambda e: e is not reference)
             expected, source = None, None
+            # Each engine runs in rounds, the engines taking turns, so that
+            # background work (a server's flushing, another process) falls
+            # on every engine alike rather than on one engine's window.
+            rounds = max(1, args.rounds)
+            budget = args.seconds / rounds
+            min_ops = max(1, -(-args.min_ops // rounds))
+            max_ops = max(1, args.max_ops // rounds)
+            measured = []
             for engine in order:
                 record = dict(section=section, case=case.name, engine=engine.name, family=engine.family,
                               storage=engine.storage, rows=data.n, sql=case.text(engine))
@@ -601,8 +609,8 @@ def run_reads(args, recorder, engines, data, reference):
                     recorder.add(status="unsupported", detail="not offered by this engine", **record)
                     continue
                 try:
-                    latencies, results = time_case(engine, case.text(engine), params_list, args.seconds,
-                                                   args.min_ops, args.max_ops)
+                    latencies, results = time_case(engine, case.text(engine), params_list, budget,
+                                                   min_ops, max_ops)
                 except Exception as error:
                     rollback(engine)
                     if engine.timed_out(error):
@@ -624,8 +632,25 @@ def run_reads(args, recorder, engines, data, reference):
                         recorder.add(status="mismatch", detail=detail[:400], **record)
                         say("    MISMATCH %s on %s: %s" % (case.name, engine.name, detail[:200]))
                         continue
-                recorder.add(verified_against=source if source != engine.name else None, **record,
-                             **stats(latencies))
+                measured.append([engine, record, latencies])
+            for turn in range(1, rounds if measured else 1):
+                shift = turn % len(measured)
+                for entry in measured[shift:] + measured[:shift]:
+                    engine, record, latencies = entry
+                    if latencies is None:
+                        continue
+                    try:
+                        latencies.extend(time_case(engine, case.text(engine), params_list, budget,
+                                                   min_ops, max_ops)[0])
+                    except Exception as error:
+                        rollback(engine)
+                        recorder.add(status="error", detail=("%s: %s" % (type(error).__name__, error))[:400],
+                                     **record)
+                        entry[2] = None
+            for engine, record, latencies in measured:
+                if latencies is not None:
+                    recorder.add(verified_against=source if source != engine.name else None, **record,
+                                 **stats(latencies))
 
 
 def rollback(engine):
@@ -652,14 +677,18 @@ def run_writes(args, recorder, engines, data):
     ops = args.write_ops
     w = data.write_rows
     finals, signatures = {}, {}
-    for engine in engines:
-        if engine.readonly:
-            continue
-        base = dict(section="write", engine=engine.name, family=engine.family, storage=engine.storage, rows=data.n)
-        rng = random.Random("%s/%d/writes" % (args.seed, data.n))
-        keys = [rng.randrange(w) for _ in range(ops)]
-        fresh = list(range(10_000_000, 10_000_000 + ops))
-        plans = [
+    writers = [engine for engine in engines if not engine.readonly]
+    rng = random.Random("%s/%d/writes" % (args.seed, data.n))
+    keys = [rng.randrange(w) for _ in range(ops)]
+    fresh = list(range(10_000_000, 10_000_000 + ops))
+
+    def plans(engine):
+        def transaction(i):
+            engine.begin()
+            engine.executemany("INSERT INTO cb_wtab VALUES (?, ?, ?)",
+                               [(40_000_000 + i * 100 + k, k, "t") for k in range(100)])
+            engine.commit()
+        return [
             ("insert_autocommit", lambda i: engine.execute("INSERT INTO cb_wtab VALUES (?, ?, ?)",
                                                           (fresh[i], i, "x%d" % i))),
             ("update_by_key", lambda i: engine.execute("UPDATE cb_wtab SET a = a + 1 WHERE id = ?", (keys[i],))),
@@ -670,44 +699,58 @@ def run_writes(args, recorder, engines, data):
                                                           (fresh[i], 7, "y%d" % i)))),
             ("upsert", lambda i: engine.execute(upsert_sql(engine), (keys[i] if i % 2 else 20_000_000 + i, i, "u"))),
             ("merge", lambda i: engine.execute(MERGE_SQL, (keys[i] if i % 2 else 30_000_000 + i, i))),
-            ("transaction_100_rows", None),
+            ("transaction_100_rows", transaction),
         ]
-        statuses = []
-        for name, step in plans:
-            record = dict(base, case=name)
+
+    steps = {engine.name: plans(engine) for engine in writers}
+    statuses = {engine.name: [] for engine in writers}
+    rounds = max(1, args.rounds)
+    for index, (name, _) in enumerate(steps[writers[0].name] if writers else []):
+        count = ops if name != "transaction_100_rows" else max(3 * rounds, ops // 20)
+        latencies = {}
+        for engine in writers:
+            record = dict(section="write", engine=engine.name, family=engine.family, storage=engine.storage,
+                          rows=data.n, case=name)
             if name == "merge" and (engine.family in ("sqlite", "mariadb") or
                                     (engine.family == "postgres" and getattr(engine, "major", 0) < 15)):
                 recorder.add(status="unsupported", detail="no MERGE statement", **record)
-                statuses.append("unsupported")
+                statuses[engine.name].append("unsupported")
                 continue
-            statuses.append(None)
-            try:
-                latencies = []
-                count = ops if name != "transaction_100_rows" else max(3, ops // 20)
-                for i in range(count):
-                    start = clock()
-                    if step is not None:
+            statuses[engine.name].append(None)
+            latencies[engine.name] = (engine, record, [])
+        # The engines take turns, a share of the statements each, so that
+        # background work falls on all of them alike.
+        active = list(latencies.values())
+        for turn in range(rounds):
+            first, last = turn * count // rounds, (turn + 1) * count // rounds
+            shift = turn % len(active) if active else 0
+            for engine, record, times in active[shift:] + active[:shift]:
+                if times is None or statuses[engine.name][-1] == "error":
+                    continue
+                step = steps[engine.name][index][1]
+                try:
+                    for i in range(first, last):
+                        start = clock()
                         step(i)
-                    else:
-                        engine.begin()
-                        engine.executemany("INSERT INTO cb_wtab VALUES (?, ?, ?)",
-                                           [(40_000_000 + i * 100 + k, k, "t") for k in range(100)])
-                        engine.commit()
-                    latencies.append(clock() - start)
-                result = stats(latencies)
-                if name == "transaction_100_rows":
-                    result["rows_per_second"] = result["ops_per_second"] * 100
-                recorder.add(**record, **result)
-            except Exception as error:
-                rollback(engine)
-                statuses[-1] = "error"
-                recorder.add(status="error", detail=("%s: %s" % (type(error).__name__, error))[:400], **record)
-                say("    error %s on %s: %s" % (name, engine.name, str(error)[:160]))
+                        times.append(clock() - start)
+                except Exception as error:
+                    rollback(engine)
+                    statuses[engine.name][-1] = "error"
+                    recorder.add(status="error", detail=("%s: %s" % (type(error).__name__, error))[:400], **record)
+                    say("    error %s on %s: %s" % (name, engine.name, str(error)[:160]))
+        for engine, record, times in active:
+            if statuses[engine.name][-1] == "error" or not times:
+                continue
+            result = stats(times)
+            if name == "transaction_100_rows":
+                result["rows_per_second"] = result["ops_per_second"] * 100
+            recorder.add(**record, **result)
+    for engine in writers:
         try:
             finals[engine.name] = normalize(engine.execute("SELECT COUNT(*), SUM(a), SUM(id % 1000) FROM cb_wtab"))
         except Exception as error:
             finals[engine.name] = str(error)
-        signatures[engine.name] = tuple(statuses)
+        signatures[engine.name] = tuple(statuses[engine.name])
     # Engines that ran the same statements must end in the same state.
     for name, final in finals.items():
         peers = [other for other in finals if other != name and signatures[other] == signatures[name]]
@@ -1319,6 +1362,8 @@ def main():
     parser.add_argument("--sections", nargs="+", default=list(SECTIONS), choices=SECTIONS)
     parser.add_argument("--seconds", type=float, default=0.25, help="time budget per case and engine")
     parser.add_argument("--min-ops", type=int, default=5)
+    parser.add_argument("--rounds", type=int, default=3,
+                        help="turns each engine takes per case, the engines alternating (default 3)")
     parser.add_argument("--max-ops", type=int, default=3000)
     parser.add_argument("--write-ops", type=int, default=300)
     parser.add_argument("--durable-ops", type=int, default=200)

@@ -3855,7 +3855,7 @@ static void test_returning_and_checks(void)
     db = open_db(NULL);
     expect_error(db, "CREATE TABLE bad(a INT CHECK (a))", DB_TYPE);
     expect_error(db, "CREATE TABLE bad(a INT CHECK (a > ?))", DB_TYPE);
-    expect_error(db, "CREATE TABLE bad(a INT CHECK (a > (SELECT 1)))", DB_TYPE);
+    expect_error(db, "CREATE TABLE bad(a INT CHECK (a > (SELECT CAST(? AS INTEGER))))", DB_TYPE);
     expect_error(db, "CREATE TABLE bad(a INT CHECK (bad.a > 1))", DB_TYPE);
     expect_error(db, "CREATE TABLE bad(a INT CHECK (ROW_ID() > 1))", DB_TYPE);
     expect_error(db, "CREATE TABLE bad(a INT, CONSTRAINT c CHECK (a > 1), CONSTRAINT c CHECK (a < 5))",
@@ -5313,7 +5313,8 @@ static void test_constraint_changes(void)
     expect_error(db, "ALTER TABLE p ADD CONSTRAINT big CHECK (v > 5)", DB_CONSTRAINT);
     expect_error(db, "ALTER TABLE p ADD CONSTRAINT pv CHECK (v > 0)", DB_CONSTRAINT);
     expect_error(db, "ALTER TABLE p ADD CONSTRAINT pk_p CHECK (v > 0)", DB_CONSTRAINT);
-    expect_error(db, "ALTER TABLE p ADD CHECK (v > (SELECT 1))", DB_TYPE);
+    /* A CHECK's subquery (F671) is checked over the rows there are. */
+    expect_error(db, "ALTER TABLE p ADD CHECK (v > (SELECT 1000))", DB_CONSTRAINT);
     expect_error(db, "ALTER TABLE p ADD CHECK (v)", DB_TYPE);
     expect_error(db, "ALTER TABLE p ADD UNIQUE (missing)", DB_NOT_FOUND);
     expect_error(db, "ALTER TABLE c ADD FOREIGN KEY (pid) REFERENCES p(u, v)", DB_CONSTRAINT);

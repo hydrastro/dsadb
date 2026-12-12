@@ -1,4 +1,4 @@
-# DSA DB 0.99.3
+# DSA DB 0.99.6
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -44,6 +44,154 @@ a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
 
+### Format models
+
+```sql
+SELECT TO_CHAR(TIMESTAMP '2026-12-12 13:05:09', 'FMDay, DDth FMMonth YYYY HH12:MI AM');
+-- Saturday, 12th December 2026 01:05 PM
+SELECT TO_CHAR(DATE '2026-12-12', 'IYYY-"W"IW-ID "day" DDD "Q"Q');   -- 2026-W50-6 day 346 Q4
+SELECT TO_CHAR(1234567.891, 'FM9,999,999.00'),                      -- 1,234,567.89
+       TO_CHAR(-42, 'S000'), TO_CHAR(-7, '9999PR');                 -- -042, <   7>
+SELECT TO_DATE('12/12/2026', 'DD/MM/YYYY'),                         -- 2026-12-12
+       TO_TIMESTAMP('2026-12-12 13:05', 'YYYY-MM-DD HH24:MI'),
+       TO_NUMBER('-1,234.50', 'S9,999.99');                         -- -1234.50
+```
+
+Oracle's and PostgreSQL's format models. For datetimes: YYYY, YYY, YY,
+Y, IYYY, MM, MONTH, MON, DD, DDD, D, ID, DAY, DY (each name in the case
+it is written: MONTH, Month or month), IW, WW, Q, J, CC, HH24, HH12, HH,
+MI, SS, SSSS, MS, US, FF1 to FF6, AM/PM and A.M./P.M., TZH, TZM and OF;
+FM turns padding off and on, TH or th adds an ordinal suffix, and
+"quoted" text is copied. For numbers: 9 and 0, `.` or D, `,` or G, S
+(at either end), MI, PL, SG, PR and FM; a number too wide for its model
+prints as #s. TO_DATE and TO_TIMESTAMP read the same fields back: text
+that does not match the model is 22007, an impossible date 22008
+(`TO_DATE('31/02/2026', 'DD/MM/YYYY')`). tests/formats.py compares 4,500
+values with Python's datetime and decimal.
+
+### UUIDs
+
+```sql
+CREATE TABLE accounts (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), name VARCHAR(20));
+INSERT INTO accounts (name) VALUES ('ada'), ('grace');   -- each row its own id
+```
+
+`UUID` is PostgreSQL's type name for VARCHAR(36). `DEFAULT
+GEN_RANDOM_UUID()` (or `UUID()`, `UUID_GENERATE_V4()`) on any character
+column of 36 or more gives each row a version 4 UUID of its own, whether
+the INSERT leaves the column out, writes DEFAULT, or comes through
+INSERT ... SELECT, MERGE or an upsert; ADD COLUMN gives every existing
+row its own. information_schema shows the default as
+`GEN_RANDOM_UUID()`.
+
+### PIVOT and UNPIVOT
+
+```sql
+SELECT * FROM sales PIVOT (SUM(amount) FOR quarter IN ('Q1', 'Q2', 'Q3'));
+SELECT * FROM (SELECT region, quarter, amount FROM sales)
+  PIVOT (SUM(amount) AS total, COUNT(*) AS n FOR quarter IN ('Q1' AS q1, 'Q2' AS q2));
+SELECT * FROM readings UNPIVOT (value FOR sensor IN (t1, t2, t3 AS 'outside'));
+SELECT * FROM wide UNPIVOT INCLUDE NULLS ((lo, hi) FOR band IN ((a_lo, a_hi) AS 'a', (b_lo, b_hi) AS 'b'));
+```
+
+PIVOT follows the FROM items it reads (the first ones, joined by JOIN):
+the columns the clause does not name group the rows, and each aggregate
+gives one column per IN value, its rows those whose FOR column equals the
+value. A single aggregate's columns take the values' names (a string's
+characters, `AS name`, or SQL Server's bare and bracketed names, which are
+values too); several take `value_aggregate`. An aggregate may keep its
+FILTER; `FOR (a, b) IN ((1, 'x') AS ax, ...)` compares rows. UNPIVOT makes
+one row per input row and IN item, the item's literal (by default its
+column names, joined by `_`) in the FOR column and its columns in the
+value columns; rows whose values are all NULL are left out unless
+INCLUDE NULLS. The result is a derived table named by the alias after the
+clause, else by the FROM item's; it joins, nests and takes WHERE, GROUP
+BY and ORDER BY like any other. The clause cannot contain parameters
+(the FROM items can).
+
+### Materialized views
+
+```sql
+CREATE MATERIALIZED VIEW totals AS
+  SELECT region, SUM(amount) AS total FROM sales GROUP BY region;
+CREATE INDEX totals_region ON totals (region);
+REFRESH MATERIALIZED VIEW totals;
+CREATE MATERIALIZED VIEW later (r, t) AS SELECT region, amount FROM sales WITH NO DATA;
+DROP MATERIALIZED VIEW IF EXISTS later;
+```
+
+A materialized view keeps its query's rows as a table of its name, read
+and indexed like one; `REFRESH` runs the query again in place of the
+rows (`WITH NO DATA` empties it), and nothing else changes it (INSERT,
+UPDATE, DELETE, MERGE, TRUNCATE, ALTER TABLE and DROP TABLE fail with
+42809). CREATE, REFRESH and DROP each commit or roll back as one, inside
+a transaction or as their own; the query is read in the view's schema
+and with the session's privileges each time. information_schema.tables
+lists the view as `MATERIALIZED VIEW`. The definition lives in a hidden
+table, so snapshots, live databases and readers keep it. Not done:
+incremental refresh, and dependencies (dropping a table the query reads
+leaves the rows; REFRESH then fails).
+
+### COMMENT ON
+
+```sql
+COMMENT ON TABLE orders IS 'one row per order';
+COMMENT ON COLUMN orders.total IS 'in cents';
+COMMENT ON FUNCTION net(INTEGER) IS 'after tax';
+COMMENT ON INDEX orders_day IS NULL;              -- removes it
+SELECT object_name, object_type, column_name, comment FROM information_schema.comments;
+```
+
+Tables, views, materialized views, columns, schemas, sequences,
+functions and procedures, triggers, domains and indexes take a comment,
+set by the owner of the object's schema. Comments follow renames, go
+with drops and with ROLLBACK, persist like the catalog, and show in
+`information_schema.comments` (an extension: the standard has no
+comments), `SHOW TABLES` and `DESCRIBE`.
+
+### Statements from other engines
+
+```sql
+SHOW TABLES;  SHOW TABLES FROM shop LIKE 'o%';  SHOW SCHEMAS;
+DESCRIBE orders;  SHOW COLUMNS FROM orders;  SHOW INDEXES FROM orders;
+CREATE DATABASE shop;  USE shop;  DROP DATABASE shop;      -- schemas
+CREATE TABLE t (id INTEGER AUTO_INCREMENT PRIMARY KEY, v TEXT);
+CREATE TABLE u (id SERIAL PRIMARY KEY, n BIGINT);
+INSERT INTO t VALUES (DEFAULT, 'a');                        -- numbered
+INSERT IGNORE INTO t VALUES (1, 'b');  INSERT OR IGNORE INTO t VALUES (1, 'b');
+REPLACE INTO t VALUES (1, 'c');        INSERT OR REPLACE INTO t VALUES (1, 'c');
+INSERT INTO stock VALUES (1, 5) ON DUPLICATE KEY UPDATE qty = stock.qty + VALUES(qty);
+BEGIN; LOCK TABLE t IN EXCLUSIVE MODE NOWAIT; SELECT * FROM t WHERE id = 1 FOR UPDATE SKIP LOCKED; COMMIT;
+```
+
+Functions people reach for: `MD5(s)` gives hex text and `SHA256(s)` a
+binary string (`HEX(SHA256(s))` for text); `RANDOM()` and `RAND()` a
+DOUBLE in [0, 1); `GEN_RANDOM_UUID()`, `UUID()` and `UUID_GENERATE_V4()`
+a random version 4 UUID; `NOW()` is CURRENT_TIMESTAMP, `STRPOS(s, t)`
+and `INSTR(s, t)` are POSITION(t IN s), `DATE_PART('year', d)` is
+EXTRACT(YEAR FROM d).
+
+SHOW and DESCRIBE are queries of information_schema (DESCRIBE's columns:
+name, type, nullability, default, key, identity or generation, comment;
+an unknown table is 42P01); `SHOW search_path`, `SHOW TRANSACTION
+ISOLATION LEVEL` and `SHOW server_version` answer too. A database is a
+schema: CREATE DATABASE creates one, USE sets it, DROP DATABASE drops it
+with its objects. AUTO_INCREMENT (MySQL) and AUTOINCREMENT (SQLite) name
+the numbering an INTEGER or BIGINT primary key has already; elsewhere
+they are 42601. DEFAULT for such a key numbers the row as leaving it out
+does; NULL is still 23502. SERIAL, BIGSERIAL and SMALLSERIAL are identity
+columns BY DEFAULT, as in PostgreSQL. INSERT IGNORE and INSERT OR IGNORE
+skip rows whose key is taken (ON CONFLICT DO NOTHING); REPLACE and
+INSERT OR REPLACE replace them, every column from the new row (defaults
+for the ones it leaves out) but identity and generated columns; ON
+DUPLICATE KEY UPDATE is DO UPDATE on the primary key, with VALUES(c)
+the value proposed for c. A transaction already holds every lock, as one
+writer runs at a time: LOCK TABLE (any mode, NOWAIT, in a transaction:
+25P01 outside one), MySQL's LOCK TABLES and UNLOCK TABLES, and the
+locking clauses of queries (FOR UPDATE, NO KEY UPDATE, SHARE and KEY
+SHARE, with OF, NOWAIT or SKIP LOCKED, and LOCK IN SHARE MODE) check
+their tables and wait for nothing.
+
 ### Table functions
 
 ```sql
@@ -72,6 +220,37 @@ information_schema.parameters lists the columns as OUT.
 Set operation inputs read the queries around the compound too:
 `EXISTS (SELECT ... WHERE x = t.a UNION SELECT ... WHERE y = t.b)`
 correlates, as do INTERSECT, EXCEPT, grouping sets and recursive arms.
+
+### Overloaded routines
+
+```sql
+CREATE FUNCTION describe(x INTEGER) RETURNS VARCHAR(20) RETURN 'integer';
+CREATE FUNCTION describe(x VARCHAR(20)) RETURNS VARCHAR(20) RETURN 'text';
+CREATE FUNCTION describe(x INTEGER, y INTEGER) RETURNS VARCHAR(20) RETURN 'pair';
+SELECT describe(1), describe('a'), describe(1, 2);
+DROP FUNCTION describe(VARCHAR(20));
+```
+
+Functions may share a name when their parameters differ, procedures when
+their parameter counts differ (T341). A call takes the overload its
+arguments' types fit best, CALL the procedure with as many parameters;
+DROP names the parameter types (or the specific name, `name#n`) when the
+name is overloaded.
+
+### Subqueries in CHECK
+
+```sql
+CREATE TABLE items (id INTEGER PRIMARY KEY,
+                    code VARCHAR(5) CHECK (code IN (SELECT code FROM codes)));
+ALTER TABLE tree ADD CONSTRAINT rooted
+  CHECK (parent IS NULL OR EXISTS (SELECT 1 FROM tree AS t WHERE t.id = tree.parent));
+```
+
+A CHECK may read other rows and tables (F671). It is checked as each data
+change statement ends: over its whole table when the statement changed a
+table the condition reads, over the added rows when the statement only
+added rows to the table; a violation (23514) undoes the statement. Tables
+such a CHECK reads cannot be dropped or renamed while it does.
 
 ### Modules
 
@@ -179,28 +358,36 @@ result column's type for SQLDescribeCol. tests/sqlcli.c checks it.
 
 ### Latency against SQLite, PostgreSQL and MariaDB
 
-`bench/complete.py --rows 10000` (73 read and write cases, plus durable
-commits), DSADB in memory and as a live directory against SQLite in
-memory and in WAL mode (synchronous=FULL), PostgreSQL 16 and MariaDB
-10.11 on a local socket, all through Python. DSADB was faster in every
-case against each of them; the geometric means of the median-latency
-ratios:
+`bench/complete.py --rows 10000` (81 cases: 67 reads, 7 writes, durable
+commits and the native C harness), DSADB in memory and as a live
+directory against SQLite in memory and in WAL mode (synchronous=FULL),
+PostgreSQL 16 and MariaDB 10.11 on a local socket, all through Python.
+DSADB was faster in all 225 comparisons; the geometric means of the
+median-latency ratios:
 
-| DSADB against | reads (67 cases) | writes | durable commits |
-| --- | --- | --- | --- |
-| SQLite | 3.4x | 1.9x | 1.4x |
-| PostgreSQL | 8.4x | 98x | 8.9x |
-| MariaDB | 12.6x | 69x | 5.8x |
+| DSADB against | reads (67 cases) | writes | durable commits | native C |
+| --- | --- | --- | --- | --- |
+| SQLite | 3.2x | 1.9x | 2.1x | 6.7x |
+| PostgreSQL | 8.4x | 126x | 10.7x | |
+| MariaDB | 13.4x | 98x | 4.3x | |
 
-A durable one-row commit took 78 µs (SQLite 106, PostgreSQL 195,
-MariaDB 303); a 100-row transaction 178 µs (243, 5694, 1530). The
-closest cases, within run-to-run noise of 10-20% on this machine, were
-100-row transactions against SQLite and high-cardinality grouping. The
-paths behind this (fast filters, register programs, inline aggregates,
-EXISTS answered from automatic indexes, a log that reuses its blocks, and
-the rest) are listed in [CHANGELOG.md](CHANGELOG.md) under 0.99.2 and in
-[docs/architecture.md](docs/architecture.md); tests/fast_paths.py checks
-each against SQLite or the general path.
+A durable one-row commit took 58 µs (SQLite 126, PostgreSQL 151, MariaDB
+133); a durable 100-row transaction 112 µs (223, 4875, 892). The closest
+cases were high-cardinality grouping against PostgreSQL (0.80 of its
+latency) and 100-row transactions against SQLite (0.76). Each engine
+runs a case in three turns, the engines alternating (`--rounds`), so
+that a server's background flushing or another process on the machine
+falls on every engine alike rather than on one engine's window.
+
+Counted in instructions (callgrind, 10,000 rows), DSADB does the same
+work with 2 to 10 times fewer than SQLite: a CASE over every row takes
+326 per row against 703, `COALESCE(NULLIF(...))` 278 against 676, a
+GROUP BY of 100 groups 524 against 2,395. The paths behind this (fast
+filters, register programs, branch-free CASE and COALESCE, inline
+aggregates, EXISTS answered from automatic indexes, a log that reuses
+its blocks, and the rest) are listed in [CHANGELOG.md](CHANGELOG.md) and
+in [docs/architecture.md](docs/architecture.md); tests/fast_paths.py and
+tests/expressions.py check them against SQLite or the general path.
 
 ### Conformance metadata
 

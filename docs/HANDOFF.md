@@ -1,3 +1,86 @@
+# Continuing from 0.99.5
+
+Format models are src/format.c (`db_format_function`, ops OP_TO_CHAR,
+OP_TO_DATE, OP_TO_TIMESTAMP, OP_TO_NUMBER after the digest ops);
+temporal.c exports `db_encode_date`/`db_decode_date` for it. A UUID
+default is a DB_TEXT column with `clock_default` set
+(`db_uuid_default`); `db_computed_default` (db.c) fills it wherever a
+default is computed, and catalog.c's rebuild gives each existing row
+its own when ADD COLUMN or SET DEFAULT adds one.
+
+Register programs (value.c, `reg_compile`/`db_reg_run`): an operand is
+`base[mode] + offset` (registers, row, the code array for literals,
+parameters), so reading one is the same whatever its kind; leaves other
+than columns, parameters and literals become RC_LEAF loads where they
+occur. `db_reg_run` writes the value itself and returns DB_DONE to hand
+the program back to the interpreter. `b->rtype` records each register's
+type when known, so a CASE/COALESCE whose values all have the result's
+type emits no RC_CHECK. `reg_select_case`/`reg_select_coalesce` rewrite
+a CASE or COALESCE whose later tests and values need no ops into
+RC_SEQ..RC_SSAME/RC_IFNULL selects (ELSE first, then the WHENs from the
+last), which run every test and pick without a jump; any code between
+the jumps keeps the jumping form. tests/expressions.py is the check.
+`db_eval` itself only handles lone leaves; `db_eval_compound` the rest.
+
+Hash grouping (`hybrid_build`, select.c) looks a key up before emplacing
+it while fewer than half the rows so far made a new group (DSA's emplace
+stages a copy of the key on every call); `tuple_equal` compares INTEGER
+cells directly.
+
+The benchmark (bench/complete.py) measures each read case in
+`--rounds` turns per engine, alternating, and the write workloads plan
+by plan with the engines taking turns, so noise on this kind of shared
+machine falls on all engines; compare runs by their medians, and use
+callgrind instruction counts per row (a C harness that runs a query N
+and 0 times) to judge an optimization.
+
+# Continuing from 0.99.4
+
+PIVOT and UNPIVOT (sql.c, before `from_clause`): `pivot_follows` looks
+past the first FROM items for the keyword (stopping at commas and
+clauses); `pivot_source` compiles those items as "SELECT * FROM items"
+for their columns, then writes the query the clause stands for into a
+`text_buffer_t` (`pivot_query`: GROUP BY the unnamed columns and one
+`agg(...) FILTER (WHERE for = value)` per value and aggregate;
+`unpivot_query`: a CROSS JOIN LATERAL (VALUES ...) with the item
+literals) and compiles it with a sub-parser as a derived source. A
+single base table without parameters is read as written and the column
+query is dropped; otherwise it stays a named source ("pivot input",
+reachable through `q.scope`). `bare_alias` refuses PIVOT, UNPIVOT, FOR
+and LOCK IN as aliases; `system_time_next` makes FROM items take FOR
+only for FOR SYSTEM_TIME (queries end with FOR UPDATE etc.).
+
+Materialized views (src/matview.c) and comments (src/comment.c) keep
+their data in hidden tables (".matviews", ".comments", reachable only
+with `internal_auth`, as authorization.c's ".roles"), so transactions,
+snapshots, live logs and readers handle them already. Both run as
+statement kinds ST_MATVIEW and ST_COMMENT through the implicit
+transaction block in db.c's execute; their SQL is built with the shared
+`db_sql_text_t` helpers and run by `db_sql_run` (internal or as the
+session). `db_matview_guard` (called after every parse) refuses changes
+to a view's table unless `db->matview_writes` is set (REFRESH, DROP
+MATERIALIZED VIEW, DROP SCHEMA). `db_comment_need`/`db_comment_follow`
+run beside `grants_follow`. information_schema.comments is INFO_COMMENTS.
+
+The INTEGER primary key's index is a `db_keymap_t` (src/keymap.c), not
+a bare `ds_rh_map_t`: up to DB_KEY_RUNS runs (arrays of positions for
+keys first..first+count-1, DB_NONE for a hole) and a Robin Hood map for
+the rest. A key lives in one place; a run's hole may cover a key the map
+holds, so lookups fall back to the map. Every `t->index` access goes
+through db_keymap_*; `db_keymap_restore` is for undo (no new or longer
+run, so no allocation); `reserve_keys` reserves only the map's share.
+Keys outside 0..2^31-1 always go to the map.
+
+SHOW, DESCRIBE (`show_statement`) and the compatibility statements are
+rewrites in sql.c: SHOW builds an information_schema query and parses it
+in the statement's place; USE is SET SCHEMA; CREATE/DROP DATABASE are
+the schema statements; INSERT IGNORE sets `skip_conflict`; REPLACE
+builds the upsert list (`replace_rows`); ON DUPLICATE KEY UPDATE parses
+with `p->duplicate_key` (VALUES(c) is excluded.c). LOCK is ST_LOCK, a
+control statement. DEFAULT for an INTEGER primary key binds as a NULL
+literal with zone DB_DEFAULT_KEY that insert_rows numbers
+(`stmt->default_key`).
+
 # Continuing from 0.99.2
 
 SQL/CLI: src/sqlcli.c and include/sqlcli.h, built as libdsadb-cli.a and
@@ -21,6 +104,16 @@ change; `materialize_source` calls `bind_table_call` (evaluate the
 arguments, assign them to the parameters) and `derived_row` assigns each
 row to the declared columns. `check_execution` skips both sources'
 column type check.
+
+Overloading (T341): overloads are catalog entries keyed name#2 ...
+name#32 (`db_overload_key`, `db_routine_name_length`), probed only once
+`db->overloads` is set (by CREATE of an overload, or a snapshot with
+one). db.c's `overload_key` picks CREATE's key, `drop_overload` DROP's;
+sql.c's `function_call` compiles each fitting overload with
+`routine_call` and chains them (`call->overload`, `first_overload`);
+scalar.c's `db_overload` picks one when the call is typed and points the
+instruction at it. routine.c's `db_call_prepare` picks a procedure by
+argument count and rewrites `call_name`.
 
 Modules (P001): `create_module` (sql.c) splits the module into its
 routines with `routine_end` and keeps them as `schema_elements`

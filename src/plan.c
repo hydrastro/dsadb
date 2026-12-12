@@ -138,7 +138,8 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
             x->value.u.basic.integer != y->value.u.basic.integer) return 0;
         if (x->op == OP_SUBQUERY && x->value.u.query != y->value.u.query) return 0;
         /* Call sites have their own bodies: compare the functions. */
-        if (x->op == OP_CALL && strcmp(x->value.u.call->name, y->value.u.call->name)) return 0;
+        if (x->op == OP_CALL && x->value.u.call != y->value.u.call &&
+            strcmp(x->value.u.call->name, y->value.u.call->name)) return 0;
         if (x->op == OP_DOMAIN && strcmp(x->value.u.rules->domain_name, y->value.u.rules->domain_name)) return 0;
         if (x->op == OP_CLOCK && x->value.type != y->value.type) return 0;
         if ((x->op == OP_CAST || x->op == OP_TRY_CAST) && (x->value.type != y->value.type ||
@@ -2326,6 +2327,17 @@ static void bind_default(db_stmt_t *s, db_expr_t *expr, size_t slot)
         expr->op = OP_NEXTVAL;
         expr->index = 0;
         expr->value.u.relation = s->table;
+    } else if (s->kind == ST_INSERT && !s->binding_upsert && column->primary && !column->has_default &&
+               slot == s->table->primary) {
+        /* The INTEGER primary key's DEFAULT numbers the row as leaving the
+         * key out does: a marked NULL the INSERT replaces. */
+        expr->op = OP_LITERAL;
+        db_value_clear(&expr->value);
+        expr->value.zone = DB_DEFAULT_KEY;
+        s->default_key = 1;
+    } else if (db_uuid_default(column)) {
+        expr->op = OP_UUID;
+        expr->index = 0;
     } else if (column->clock_default) {
         expr->op = OP_CLOCK;
         expr->value.type = column->type;
@@ -2735,7 +2747,7 @@ static db_status_t check_allowed(db_stmt_t *s, const db_expr_t *expr, size_t dep
     db_status_t status;
     if (!expr) return DB_OK;
     if (depth > 4096) return db_fail(s->db, DB_LIMIT, expr->offset, "expression nesting too deep");
-    if (expr->op == OP_SUBQUERY)
+    if (expr->op == OP_SUBQUERY && !s->check_subqueries)
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot contain a subquery");
     if (expr->op == OP_CALL)
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot call an SQL-invoked function");
@@ -2745,11 +2757,16 @@ static db_status_t check_allowed(db_stmt_t *s, const db_expr_t *expr, size_t dep
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot contain an aggregate or window function");
     if (expr->op == OP_CLOCK)
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot read the clock");
+    if (expr->op == OP_RANDOM || expr->op == OP_UUID)
+        return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot use a random value");
     if (expr->op == OP_NEXTVAL || expr->op == OP_CURRVAL || expr->op == OP_SETVAL)
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot use a sequence");
     if (expr->op == OP_ROW_ID)
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot read ROW_ID");
-    if (expr->op == OP_COLUMN && expr->qualifier)
+    /* A subquery's CHECK may name its own table, to reach past the
+     * subquery's names (its table cannot be renamed then). */
+    if (expr->op == OP_COLUMN && expr->qualifier &&
+        !(s->check_subqueries && s->alias && !strcmp(expr->qualifier, s->alias)))
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK columns must be unqualified");
     if (expr->op == OP_DOMAIN)
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot cast to a domain");
@@ -2764,6 +2781,7 @@ static db_status_t check_program(db_stmt_t *s, db_expr_t *expr, db_program_t **o
 {
     db_status_t status;
     status = check_allowed(s, expr, 0);
+    s->check_subqueries = 0;
     if (status != DB_OK) return status;
     s->binding_row = 1;
     status = program_new(s, expr, out, 0, 0);
@@ -2851,6 +2869,9 @@ static db_status_t create_checks(db_stmt_t *s)
     status = DB_OK;
     for (i = 0; status == DB_OK && i < ds_vec_size(&s->check_defs); i++) {
         def = (db_check_def_t *)ds_vec_at(&s->check_defs, i);
+        /* A subquery is checked per statement, over the whole table (F671). */
+        s->check_subqueries = def->subquery;
+        if (def->subquery) s->db->has_assertions = 1;
         status = check_program(s, def->expr, &program);
     }
     for (i = 0; status == DB_OK && i < ds_vec_size(&s->generated_defs); i++) {
@@ -3191,6 +3212,8 @@ static db_status_t compile_constraint(db_stmt_t *s)
         if (!s->stack) return db_alloc_error(s->db);
         mark = ds_vec_size(&s->programs);
         s->alias = (char *)db_bare_name(s->table_name);
+        s->check_subqueries = check->subquery;
+        if (check->subquery) s->db->has_assertions = 1;
         status = check_program(s, check->expr, &program);
         for (i = mark; i < ds_vec_size(&s->programs); i++)
             ds_vec_destroy(&(*(db_program_t **)ds_vec_at(&s->programs, i))->code);
@@ -3234,6 +3257,8 @@ static db_status_t parse_checks(db_stmt_t *s, db_expr_t **exprs)
     n = ds_vec_size(&s->table->checks);
     for (i = 0; i < n; i++) {
         check = (db_check_t *)ds_vec_at(&s->table->checks, i);
+        /* A subquery's CHECK is the statement's, not each row's (F671). */
+        if (db_check_subquery(check->text)) { exprs[i] = NULL; continue; }
         status = db_parse_expression(s, s->table->name, check->text, &exprs[i]);
         if (status != DB_OK) return status;
     }
@@ -3381,8 +3406,9 @@ static db_status_t base_checks(db_stmt_t *s, db_expr_t **exprs)
     n = ds_vec_size(&s->table->checks);
     for (i = 0; i < n; i++) {
         entry.name = ((db_check_t *)ds_vec_at(&s->table->checks, i))->name;
-        /* NOT ENFORCED: parsed above, never checked. */
-        if (!db_check_enforced(((db_check_t *)ds_vec_at(&s->table->checks, i))->text)) continue;
+        /* NOT ENFORCED: parsed above, never checked; a subquery's: as the
+         * statement ends. */
+        if (!exprs[i] || !db_check_enforced(((db_check_t *)ds_vec_at(&s->table->checks, i))->text)) continue;
         status = check_program(s, exprs[i], &entry.program);
         if (status != DB_OK) return status;
         if (ds_vec_push(&s->checks, &entry) != DS_OK) return db_alloc_error(s->db);
@@ -3517,6 +3543,10 @@ db_status_t db_compile(db_stmt_t *s)
         s->plan = "CALL";
         return db_call_prepare(s);
     }
+    if (s->kind == ST_MATVIEW || s->kind == ST_COMMENT) {
+        s->plan = s->kind == ST_COMMENT ? "COMMENT" : "MATERIALIZED VIEW";
+        return DB_OK;
+    }
     if (s->kind >= ST_BEGIN) {
         s->plan = s->kind == ST_CHECKPOINT ? "CHECKPOINT" :
                   s->kind == ST_VACUUM ? "VACUUM" : "TRANSACTION CONTROL";
@@ -3528,6 +3558,7 @@ db_status_t db_compile(db_stmt_t *s)
         if (s->kind == ST_SET_AUTHORIZATION) s->plan = "SET AUTHORIZATION";
         if (s->kind == ST_SET_SCHEMA) s->plan = "SET SCHEMA";
         if (s->kind == ST_AUTHORIZATION) s->plan = "AUTHORIZATION";
+        if (s->kind == ST_LOCK) s->plan = "LOCK TABLE";
         if (s->kind >= ST_DECLARE_CURSOR && s->kind <= ST_MOVE_CURSOR) s->plan = "CURSOR";
         return DB_OK;
     }

@@ -779,9 +779,9 @@ static db_status_t append_stored_row(db_t *db, db_table_t *table, db_value_t *ro
         return db_alloc_error(db);
     }
     if (table->primary != DB_NONE) {
-        if (!db_primary_key(&row[table->primary], &key) || ds_rh_map_contains(&table->index, &key))
+        if (!db_primary_key(&row[table->primary], &key) || db_keymap_contains(&table->index, &key))
             return db_fail(db, DB_CORRUPT, 0, "invalid or duplicate stored primary key");
-        if (ds_rh_map_insert(&table->index, &key, &pos) != DS_OK)
+        if (db_keymap_insert(&table->index, &key, pos) != DS_OK)
             return db_alloc_error(db);
         db_note_key(db, table, &key);
     }
@@ -2089,6 +2089,8 @@ static size_t read_checks(snapshot_stream_t *s, db_check_t *checks, char names[]
         checks[i].text[size] = '\0';
         if (s->status != DB_OK) return i + 1;
         if (memchr(checks[i].text, 0, size)) { corrupt(s); return i + 1; }
+        /* A subquery's CHECK is checked as statements end (F671). */
+        if (db_check_subquery(checks[i].text)) s->db->has_assertions = 1;
     }
     for (i = 0; i < *unique_count && s->status == DB_OK; i++) {
         read_name(s, uniques[i].name);
@@ -2204,6 +2206,7 @@ static void read_view(snapshot_stream_t *s, const char *name)
         view->view_text = text;
         text = NULL;
         if (db_is_trigger(view)) s->db->has_triggers = 1;
+        if (db_is_function(view) && db_routine_name_length(view->name) != strlen(view->name)) s->db->overloads = 1;
         if (db_is_assertion(view)) {
             const char *condition;
             size_t length;
@@ -2261,7 +2264,7 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
             flags &= ~COLUMN_CHECKS;
         }
         cols[i].clock_default = (flags & COLUMN_CLOCK_DEFAULT) != 0;
-        if (cols[i].clock_default && ((flags & COLUMN_DEFAULT) || !db_is_temporal(type))) {
+        if (cols[i].clock_default && ((flags & COLUMN_DEFAULT) || (!db_is_temporal(type) && type != DB_TEXT))) {
             corrupt(s); return;
         }
         cols[i].has_default = cols[i].clock_default || (flags & COLUMN_DEFAULT) != 0;
@@ -2489,7 +2492,8 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
     col->has_default = col->clock_default || (flags & COLUMN_DEFAULT) != 0;
     col->fixed_char = (flags & COLUMN_CHAR) != 0;
     type = db_base_type(type);
-    if ((col->smallint && type != DB_INTEGER) || (col->clock_default && !db_is_temporal(col->type))) {
+    if ((col->smallint && type != DB_INTEGER) ||
+        (col->clock_default && !db_is_temporal(col->type) && col->type != DB_TEXT)) {
         corrupt(s); return;
     }
     if (type == DB_DECIMAL) {

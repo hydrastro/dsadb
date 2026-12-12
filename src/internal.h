@@ -16,6 +16,8 @@
 
 #define DB_NONE ((size_t)-1)
 #define DB_MAX_COLUMNS 64
+/* A NULL literal's zone: DEFAULT for an INTEGER primary key, numbered. */
+#define DB_DEFAULT_KEY 1
 #define DB_MAX_CHECKS 64
 #define DB_UNKNOWN 31
 /* Internal: the (Y, X) argument pair of a binary set function, as two
@@ -155,6 +157,16 @@ typedef struct db_check {
 #define DB_NOT_ENFORCED "/* NOT ENFORCED */ "
 #define DB_NOT_ENFORCED_SIZE 19
 #define db_check_enforced(text) (strncmp((text), DB_NOT_ENFORCED, DB_NOT_ENFORCED_SIZE) != 0)
+/* A CHECK with a subquery (F671) keeps its condition after this comment
+ * (and after NOT ENFORCED's): a statement that changes the table, or a
+ * table the condition names, checks it over the whole table as it ends. */
+#define DB_SUBQUERY_CHECK "/* SUBQUERY */ "
+#define DB_SUBQUERY_CHECK_SIZE 15
+#define db_check_condition(text) ((text) + (db_check_enforced(text) ? 0 : DB_NOT_ENFORCED_SIZE) + \
+    (strncmp((text) + (db_check_enforced(text) ? 0 : DB_NOT_ENFORCED_SIZE), DB_SUBQUERY_CHECK, \
+             DB_SUBQUERY_CHECK_SIZE) ? 0 : DB_SUBQUERY_CHECK_SIZE))
+#define db_check_subquery(text) (!strncmp((text) + (db_check_enforced(text) ? 0 : DB_NOT_ENFORCED_SIZE), \
+                                          DB_SUBQUERY_CHECK, DB_SUBQUERY_CHECK_SIZE))
 
 typedef struct db_row_slot {
     db_value_t *row;
@@ -168,7 +180,7 @@ typedef enum db_info_kind {
     INFO_DOMAINS, INFO_DOMAIN_CONSTRAINTS, INFO_ASSERTIONS, INFO_PERIODS, INFO_SCHEMATA,
     INFO_ELEMENT_TYPES, INFO_TABLE_PRIVILEGES, INFO_COLUMN_PRIVILEGES, INFO_USAGE_PRIVILEGES,
     INFO_ROUTINE_PRIVILEGES, INFO_ROLE_TABLE_GRANTS, INFO_APPLICABLE_ROLES, INFO_ENABLED_ROLES,
-    INFO_ADMINISTRABLE_ROLES, INFO_MODULES,
+    INFO_ADMINISTRABLE_ROLES, INFO_MODULES, INFO_COMMENTS,
     INFO_SQL_FEATURES, INFO_SQL_PARTS, INFO_SQL_IMPLEMENTATION_INFO, INFO_SQL_SIZING
 } db_info_kind_t;
 
@@ -218,6 +230,23 @@ typedef struct db_foreign_key {
     int mode_deferred;             /* ... DEFERRED (1) or IMMEDIATE (0). */
 } db_foreign_key_t;
 
+/* An INTEGER primary key's row positions (keymap.c): runs of keys in
+ * order, read by subtraction, and a map for the rest. */
+#define DB_KEY_RUNS 16
+#define DB_KEY_GAP 64
+typedef struct db_key_run {
+    unsigned long first;           /* The key of slots[0]. */
+    size_t count, capacity;
+    size_t *slots;                 /* A row position, or DB_NONE. */
+} db_key_run_t;
+
+typedef struct db_keymap {
+    ds_rh_map_t map;               /* Keys no run holds. */
+    db_key_run_t runs[DB_KEY_RUNS];
+    size_t run_count, size;
+    struct db *db;
+} db_keymap_t;
+
 typedef struct db_table {
     db_info_kind_t info;
     char *name;
@@ -236,7 +265,7 @@ typedef struct db_table {
     char *primary_name;            /* The INTEGER primary key's declared name, or NULL: pk_table. */
     char *period_name;             /* The application-time period (PERIOD FOR), or NULL. */
     size_t period_start, period_end;
-    ds_rh_map_t index;             /* Eight-byte signed key -> size_t row position. */
+    db_keymap_t index;             /* Eight-byte signed key -> size_t row position. */
     ds_vec_t checks;               /* db_check_t, in declaration order. */
     /* Largest primary key ever stored, for keys an INSERT omits. It only
      * grows, and it is rebuilt from the stored keys when a database opens. */
@@ -314,6 +343,8 @@ typedef enum db_op {
     OP_GCD, OP_LCM, OP_POWER, OP_FACTORIAL, OP_CONCAT, OP_PIPE, OP_CONCAT_WS, OP_UPPER, OP_LOWER, OP_REPEAT, OP_REVERSE, OP_REPLACE, OP_SPLIT_PART, OP_HEX, OP_UNHEX, OP_INITCAP, OP_TRANSLATE, OP_LPAD, OP_RPAD, OP_OVERLAY, OP_TYPEOF, OP_TRY_CAST,
     OP_ASCII, OP_CHR, OP_WIDTH_BUCKET, OP_ENCODE, OP_DECODE,
     OP_BITAND, OP_BITOR, OP_BITXOR, OP_BITNOT, OP_BIT_COUNT,
+    OP_RANDOM, OP_UUID, OP_MD5, OP_SHA256, /* digest.c */
+    OP_TO_CHAR, OP_TO_DATE, OP_TO_TIMESTAMP, OP_TO_NUMBER, /* format.c */
     /* DOUBLE PRECISION functions, contiguous from OP_SQRT to OP_PI. */
     OP_SQRT, OP_CBRT, OP_EXP, OP_LN, OP_LOG10, OP_LOG, OP_SIN, OP_COS, OP_TAN, OP_COT,
     OP_ASIN, OP_ACOS, OP_ATAN, OP_ATAN2, OP_SINH, OP_COSH, OP_TANH, OP_DEGREES, OP_RADIANS, OP_PI,
@@ -883,6 +914,7 @@ typedef struct db_check_def {
     const char *column;            /* Column constraint owner, for naming. */
     db_expr_t *expr;
     size_t offset;
+    int subquery;                  /* Its condition has a subquery (F671). */
 } db_check_def_t;
 
 typedef struct db_generated_def {
@@ -959,7 +991,8 @@ typedef enum db_kind {
     ST_DROP_CONSTRAINT, ST_CREATE_INDEX, ST_DROP_INDEX, ST_BEGIN, ST_COMMIT, ST_ROLLBACK,
     ST_SAVEPOINT, ST_ROLLBACK_TO, ST_RELEASE, ST_CHECKPOINT, ST_VACUUM, ST_SET_TRANSACTION,
     ST_SET_CONSTRAINTS, ST_PREPARE, ST_DEALLOCATE, ST_SET_ZONE, ST_DECLARE_CURSOR, ST_OPEN_CURSOR,
-    ST_CLOSE_CURSOR, ST_MOVE_CURSOR, ST_SET_AUTHORIZATION, ST_SET_SCHEMA, ST_AUTHORIZATION, ST_CALL
+    ST_CLOSE_CURSOR, ST_MOVE_CURSOR, ST_SET_AUTHORIZATION, ST_SET_SCHEMA, ST_AUTHORIZATION, ST_CALL,
+    ST_LOCK, ST_MATVIEW, ST_COMMENT
 } db_kind_t;
 
 /* Privileges (SQL:2023 12.3): what GRANT names, as bits. */
@@ -1029,7 +1062,7 @@ typedef struct db_edit {
 
 typedef struct db_table_contents {
     ds_vec_t rows;
-    ds_rh_map_t index;
+    db_keymap_t index;
     size_t holes;
     unsigned long last_id;
     ds_swiss_map_t *unique_maps;    /* TRUNCATE: the UNIQUE maps of these rows. */
@@ -1109,6 +1142,7 @@ struct db {
     unsigned long random;           /* State for unrepeatable TABLESAMPLE seeds. */
     int has_triggers;               /* A trigger may exist; cleared by a scan finding none. */
     int defining;                   /* Preparing a stored definition: no temporary tables. */
+    int overloads;                  /* Some routine has overloads (T341): name#2, name#3, ... */
     const char *defining_module;    /* CREATE MODULE: the module its routines belong to. */
     const char *dropping_module;    /* DROP MODULE: the module whose routines may go. */
     int session_read_only;          /* SET SESSION CHARACTERISTICS: transactions are READ ONLY. */
@@ -1163,6 +1197,9 @@ struct db {
     db_progress_fn progress;
     void *progress_user;
     size_t progress_interval, progress_remaining;
+    int matview_writes;            /* A materialized view's own statements are running. */
+    unsigned long random_state[4];  /* RANDOM() and UUIDs: xoshiro128**, 32-bit words. */
+    int random_seeded;
     size_t sort_memory;
     char *temp_directory;
     db_status_t allocation_error;
@@ -1376,6 +1413,12 @@ struct db_stmt {
     db_value_t *update_cells;
     size_t *update_slots, update_room;
     int auto_key;                  /* INSERT omits the INTEGER primary key. */
+    int default_key;               /* VALUES writes DEFAULT into the INTEGER primary key. */
+    int lock_any;                  /* LOCK TABLES or UNLOCK TABLES: outside a transaction too. */
+    int matview_action;            /* ST_MATVIEW: 1 CREATE, 2 REFRESH, 3 DROP. */
+    char *matview_columns;         /* CREATE MATERIALIZED VIEW name (columns): the list's text. */
+    int comment_kind;              /* COMMENT ON: DB_COMMENT_TABLE, ... */
+    char *comment_text;            /* COMMENT ON ... IS: NULL removes the comment. */
     int identity_fill;             /* INSERT generates the identity column. */
     char *view_text;               /* CREATE VIEW: the stored query source. */
     int drop_view;                 /* DROP VIEW rather than DROP TABLE. */
@@ -1386,6 +1429,11 @@ struct db_stmt {
     int drop_assertion;            /* DROP ASSERTION */
     int drop_schema;               /* DROP SCHEMA */
     int drop_module;               /* DROP MODULE */
+    int check_subqueries;          /* Validating a CHECK that may contain subqueries (F671). */
+    /* DROP FUNCTION name (types) or DROP SPECIFIC FUNCTION key (T341). */
+    int drop_specific, drop_typed;
+    size_t drop_type_count;
+    db_column_t *drop_types;
     char **schema_elements;        /* CREATE SCHEMA: its schema elements' text... */
     size_t schema_element_count;   /* ...run in the new schema. */
     int resolves;                  /* An unqualified name was resolved: SET SCHEMA... */
@@ -1559,6 +1607,59 @@ db_time_unit_t db_time_unit(const char *text, size_t length);
 int db_unify_types(int *type, int other);
 db_status_t db_eval_values_row(db_stmt_t *s, size_t index, db_value_t *out);
 db_status_t db_values_types(db_stmt_t *s);
+/* SQL text built on the heap, for statements an object runs of its own. */
+typedef struct db_sql_text {
+    db_t *db;
+    char *data;
+    size_t size, capacity;
+    int failed;
+} db_sql_text_t;
+void db_sql_add(db_sql_text_t *b, const char *text, size_t n);
+void db_sql_put(db_sql_text_t *b, const char *text);
+void db_sql_quoted(db_sql_text_t *b, const char *text, char quote);
+void db_sql_qualified(db_sql_text_t *b, const char *key);
+db_status_t db_sql_run(db_t *db, const char *sql, int internal,
+                       db_status_t (*row)(db_t *, const db_batch_t *, size_t, void *), void *user);
+db_status_t db_sql_run_text(db_t *db, db_sql_text_t *b, int internal,
+                            db_status_t (*row)(db_t *, const db_batch_t *, size_t, void *), void *user);
+ds_status_t db_keymap_init(db_keymap_t *m, struct db *db);
+void db_keymap_destroy(db_keymap_t *m);
+void db_keymap_clear(db_keymap_t *m);
+size_t *db_keymap_get(const db_keymap_t *m, const db_key_t *key);
+int db_keymap_contains(const db_keymap_t *m, const db_key_t *key);
+size_t *db_keymap_emplace(db_keymap_t *m, const db_key_t *key, bool *inserted);
+ds_status_t db_keymap_insert(db_keymap_t *m, const db_key_t *key, size_t position);
+ds_status_t db_keymap_restore(db_keymap_t *m, const db_key_t *key, size_t position);
+ds_status_t db_keymap_remove(db_keymap_t *m, const db_key_t *key, size_t *out);
+size_t db_keymap_size(const db_keymap_t *m);
+ds_rh_map_t *db_keymap_map(db_keymap_t *m, size_t extra, size_t *needed);
+db_status_t db_digest_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
+                               db_value_t *out);
+int db_encode_date(long y, long m, long d, long *ordinal);
+void db_decode_date(long ordinal, long *year, long *month, long *day);
+db_status_t db_format_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
+void db_uuid_format(db_t *db, char *out);
+db_status_t db_uuid_value(db_stmt_t *s, db_value_t *out);
+/* A default computed per row (clock_default): the clock's for a datetime
+ * column, a new UUID for a character column (DEFAULT GEN_RANDOM_UUID()). */
+#define db_uuid_default(col) ((col)->clock_default && (col)->type == DB_TEXT)
+db_status_t db_computed_default(db_stmt_t *s, const db_column_t *col, db_value_t *out);
+db_status_t db_matview(db_stmt_t *s);
+enum {
+    DB_COMMENT_TABLE = 1, DB_COMMENT_VIEW, DB_COMMENT_MATVIEW, DB_COMMENT_COLUMN, DB_COMMENT_SCHEMA,
+    DB_COMMENT_SEQUENCE, DB_COMMENT_ROUTINE, DB_COMMENT_TRIGGER, DB_COMMENT_DOMAIN, DB_COMMENT_INDEX
+};
+typedef db_status_t (*db_comment_row_t)(db_t *db, const char *kind, const char *object, const char *column,
+                                        const char *text, void *user);
+db_status_t db_comment(db_stmt_t *s);
+int db_comment_need(db_stmt_t *s);
+db_status_t db_comment_follow(db_stmt_t *s);
+db_status_t db_comment_forget_schema(db_t *db, const char *schema_key);
+db_status_t db_comment_each(db_t *db, db_comment_row_t row, void *user);
+db_status_t db_check_owner(db_t *db, const char *key);
+db_status_t db_matview_guard(db_stmt_t *s);
+int db_is_matview(db_t *db, const char *key);
+db_status_t db_matview_forget_schema(db_t *db, const char *schema_key);
 int db_is_temporal(int type);
 #define db_is_temporal(type) ((type) == DB_DATE || (type) == DB_TIME || (type) == DB_TIMESTAMP || \
                              (type) == DB_TIME_TZ || (type) == DB_TIMESTAMP_TZ)
@@ -1838,10 +1939,13 @@ int db_exists_indexable(const db_derived_t *d);
 int db_auto_exists(const db_derived_t *d, const db_value_t *key);
 /* Drop a program's compiled form, which its types no longer match. */
 void db_program_uncompile(db_t *db, db_program_t *program);
-/* Run a compiled INTEGER program: 1 with the value or *status an error,
- * 0 when the general interpreter must evaluate it. */
-int db_reg_run(db_stmt_t *s, const db_program_t *p, const void *compiled, const db_value_t *row,
-               long *out, unsigned char *out_type, db_status_t *status);
+/* db_eval of a program of more than one instruction. */
+db_status_t db_eval_compound(db_stmt_t *stmt, const db_program_t *program,
+                             const db_value_t *row, db_value_t *out);
+/* Run a compiled INTEGER program into *out: DB_OK or an error, or
+ * DB_DONE, leaving *out, when the general interpreter must evaluate it. */
+db_status_t db_reg_run(db_stmt_t *s, const db_program_t *p, const void *compiled, const db_value_t *row,
+                       db_value_t *out);
 /* Row comparison: 1 TRUE, 0 FALSE, -1 UNKNOWN. */
 int db_row_test(const db_value_t *left, const db_value_t *right, size_t width, db_op_t comparison);
 /* Release unpinned decoded page blocks until bytes fit the memory budget. */
@@ -1912,7 +2016,12 @@ typedef struct db_call {
     db_column_t result;            /* The declared result. */
     struct db_run *cache;          /* PSM: the compiled routine, until the statement resets. */
     struct db_call *next_psm;      /* The statement's other PSM calls. */
+    /* Overloads that take as many arguments (T341): the next one, and the
+     * first, which typing chooses among. */
+    struct db_call *overload, *first_overload;
 } db_call_t;
+/* The overload of a call the argument types (args' integers) fit best. */
+const db_call_t *db_overload(const db_call_t *call, const db_value_t *args);
 int db_is_function(const db_table_t *t);
 /* A stored function's signature, read again for information_schema. */
 typedef struct db_signature {
@@ -2109,6 +2218,11 @@ typedef struct db_routine {
 } db_routine_t;
 
 int db_is_procedure(const db_table_t *t);
+/* Overloading (T341): a routine's first overload has its name as key, the
+ * others name#2 ... name#32, their specific names. */
+#define DB_MAX_OVERLOADS 32
+int db_overload_key(const char *name, unsigned n, char *out);
+size_t db_routine_name_length(const char *key);
 /* A procedure's dynamic result set (T471): what was left of a WITH RETURN
  * cursor as the procedure ended, which the CALL statement then returns. */
 #define DB_MAX_RESULT_SETS 64
@@ -2178,6 +2292,10 @@ db_status_t db_check_assertions(db_t *db, size_t mark, int deferred, const db_ta
 db_status_t db_assertion_holds(db_t *db, const db_table_t *assertion);
 int db_assertion_deferred(const db_t *db, const db_table_t *assertion);
 db_status_t db_assertion_user(db_t *db, const char *table, const char **assertion);
+/* A CHECK with a subquery that names table, of another table: its name. */
+db_status_t db_check_user(db_t *db, const char *table, int self, const char **check);
+/* Whether t's CHECK with a subquery holds for every row. */
+db_status_t db_table_check_holds(db_t *db, const db_table_t *t, const db_check_t *check);
 
 /* Domains (F251): a catalog entry like a view's whose text is
  * DOMAIN type [DEFAULT literal] [NOT NULL] { CONSTRAINT "name" CHECK (cond) }

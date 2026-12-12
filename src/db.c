@@ -190,7 +190,7 @@ void db_table_destroy(db_t *db, db_table_t *table)
     ds_vec_destroy(&table->generated);
     db_foreign_keys_destroy(db, table);
     db_indexes_destroy(db, table);
-    ds_rh_map_destroy(&table->index);
+    db_keymap_destroy(&table->index);
     ds_vec_destroy(&table->rows);
     ds_vec_destroy(&table->columns);
     db_free(db, table->period_name);
@@ -926,6 +926,7 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
      * it is parsed and compiled, nested statements included. */
     defining = db->defining;
     status = db_parse(stmt, sql, size);
+    if (status == DB_OK) status = db_matview_guard(stmt);
     if (status == DB_OK && db->read_store && (stmt->kind != ST_SELECT || stmt->has_delta) &&
         stmt->kind != ST_PREPARE && stmt->kind != ST_DEALLOCATE && stmt->kind != ST_SET_ZONE &&
         stmt->kind != ST_DECLARE_CURSOR && stmt->kind != ST_CLOSE_CURSOR && stmt->kind != ST_MOVE_CURSOR &&
@@ -953,6 +954,7 @@ db_status_t db_prepare_scoped(db_t *db, const char *sql, const db_psm_var_t *sco
     stmt->routine_scope = scope;
     defining = db->defining;
     status = db_parse(stmt, sql, strlen(sql));
+    if (status == DB_OK) status = db_matview_guard(stmt);
     /* A procedure reads a paged database; it cannot change it. */
     if (status == DB_OK && db->read_store && ((stmt->kind != ST_SELECT && stmt->kind != ST_CALL) || stmt->has_delta))
         status = db_fail(db, DB_STATE, 0, "paged database is read-only");
@@ -1638,7 +1640,6 @@ db_status_t db_make_table(db_t *db, const char *name, const db_column_t *columns
 {
     db_table_t *table;
     db_column_t column;
-    ds_rh_map_config_t config;
     size_t i;
     db_status_t status;
     table = (db_table_t *)db_calloc(db, 1, sizeof(*table));
@@ -1652,8 +1653,7 @@ db_status_t db_make_table(db_t *db, const char *name, const db_column_t *columns
     ds_vec_init(&table->generated, sizeof(db_generated_t), &db->context);
     ds_vec_init(&table->foreign_keys, sizeof(db_foreign_key_t *), &db->context);
     ds_vec_init(&table->indexes, sizeof(db_index_t *), &db->context);
-    db_key_config(db,&config);
-    if (ds_rh_map_init(&table->index, &config, 0) != DS_OK) goto failed;
+    if (db_keymap_init(&table->index, db) != DS_OK) goto failed;
     table->name = db_copy(db, name, strlen(name));
     if (table->name == NULL) goto failed;
     for (i = 0; i < width; i++) {
@@ -1743,18 +1743,24 @@ db_status_t db_vector_cell(db_t *db, const db_vector_t *v, size_t i, db_value_t 
  * map's own limit. */
 static int reserve_keys(db_t *db, db_table_t *t, size_t needed)
 {
-    size_t capacity, roomy;
-    capacity = ds_rh_map_capacity(&t->index);
+    size_t capacity, roomy, held;
+    ds_rh_map_t *map;
+    /* Keys in order go to runs, which grow as they need; the map's share
+     * is reserved early. */
+    held = db_keymap_size(&t->index);
+    map = db_keymap_map(&t->index, needed > held ? needed - held : 0, &needed);
+    if (!needed) return 1;
+    capacity = ds_rh_map_capacity(map);
     if (needed <= capacity / 8 * 5) return 1;
     roomy = needed < DB_NONE / 2 ? needed + needed / 2 : needed;
-    if (ds_rh_map_reserve(&t->index, roomy) == DS_OK) return 1;
+    if (ds_rh_map_reserve(map, roomy) == DS_OK) return 1;
     if (needed <= capacity - capacity / 8) {
         /* No room to grow early: the map still takes the key. */
         db_clear_error(db);
         return 1;
     }
     if (db->allocation_error != DB_LIMIT || roomy == needed) return 0;
-    return ds_rh_map_reserve(&t->index, needed) == DS_OK;
+    return ds_rh_map_reserve(map, needed) == DS_OK;
 }
 
 /* Grow a table's row vector geometrically, so that single-row INSERTs do
@@ -1771,6 +1777,13 @@ static int reserve_rows(db_t *db, db_table_t *t, size_t needed)
     if (ds_vec_reserve(&t->rows, capacity) == DS_OK) return 1;
     if (capacity == needed || db->allocation_error != DB_LIMIT) return 0;
     return ds_vec_reserve(&t->rows, needed) == DS_OK;
+}
+
+db_status_t db_computed_default(db_stmt_t *s, const db_column_t *col, db_value_t *out)
+{
+    if (db_uuid_default(col)) return db_uuid_value(s, out);
+    *out = db_clock_value(s->db, col->type, s->clock_value);
+    return DB_OK;
 }
 
 static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *record,
@@ -1856,8 +1869,10 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
         for (j = 0; j < default_count; j++) {
             slot = defaults[j];
             column = (db_column_t *)ds_vec_at(&table->columns, slot);
-            if (column->clock_default) value = db_clock_value(db, column->type, stmt->clock_value);
-            else value = column->default_value;
+            if (column->clock_default) {
+                status = db_computed_default(stmt, column, &value);
+                if (status != DB_OK) goto done;
+            } else value = column->default_value;
             status = db_copy_cell(db, column, &value, &row[slot]);
             if (status != DB_OK) goto done;
         }
@@ -1874,6 +1889,16 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             column = (db_column_t *)ds_vec_at(&table->columns, slot);
             /* A generated column's DEFAULT: computed below, NOT NULL then. */
             if (ds_vec_size(&table->generated) && db_is_generated(table, slot)) continue;
+            if (stmt->default_key && slot == table->primary && value.type == DB_NULL &&
+                value.zone == DB_DEFAULT_KEY) {
+                /* After every key stored so far, this statement's included. */
+                if (table->has_key_high && db_key_compare(&table->key_high, &next_key) > 0)
+                    next_key = table->key_high;
+                status = db_next_key(db, table, &next_key, &value);
+                if (status != DB_OK) goto done;
+                row[slot] = value;
+                continue;
+            }
             if (infer_scale && infer_scale[slot] && value.type == DB_DECIMAL) {
                 /* Keep the exact coefficient until the common scale is known. */
                 if (value.u.num.scale > column->scale) column->scale = value.u.num.scale;
@@ -1884,6 +1909,12 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             }
         }
         if (batch) source_row++;
+        if (stmt->default_key && row[table->primary].type != DB_NULL) {
+            /* A DEFAULT key of a later row comes after this row's. */
+            db_key_t given;
+            db_primary_key(&row[table->primary], &given);
+            if (db_key_compare(&given, &next_key) > 0) next_key = given;
+        }
         if (stmt->identity_fill) {
             column = (db_column_t *)ds_vec_at(&table->columns, table->identity_column);
             db_value_release(db, &row[table->identity_column]);
@@ -1912,7 +1943,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
         if (stmt->upsert) continue;
         if (table->primary != DB_NONE) {
             db_primary_key(&row[table->primary],&key);
-            if (ds_rh_map_contains(&table->index, &key) || (!single && ds_rh_map_contains(&keys, &key))) {
+            if (db_keymap_contains(&table->index, &key) || (!single && ds_rh_map_contains(&keys, &key))) {
                 if (stmt->skip_conflict) {
                     ds_vec_pop(&pending, NULL);
                     db_row_destroy(db, row, width);
@@ -1954,7 +1985,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
     }
     position = ds_vec_size(&table->rows);
     if (!reserve_rows(db, table, position + count) ||
-        (table->primary != DB_NONE && !reserve_keys(db, table, ds_rh_map_size(&table->index) + count))) {
+        (table->primary != DB_NONE && !reserve_keys(db, table, db_keymap_size(&table->index) + count))) {
         status = db_alloc_error(db); goto done;
     }
     status = db_unique_reserve(db, table, count);
@@ -1965,9 +1996,12 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             row = *(db_value_t **)ds_vec_at(&pending, i);
             db_primary_key(&row[table->primary],&key);
             j = position + i;
-            ds_status = ds_rh_map_insert(&table->index, &key, &j);
+            ds_status = db_keymap_insert(&table->index, &key, j);
             if (ds_status != DS_OK) {
-                status = db_fail(db, DB_ERROR, 0, "reserved index insertion failed"); goto done;
+                /* A run of keys may need memory; what was put in comes out below. */
+                status = ds_status == DS_ERR_ALLOC ? db_alloc_error(db) :
+                         db_fail(db, DB_ERROR, 0, "reserved index insertion failed");
+                goto done;
             }
             db_note_key(db, table, &key);
             published++;
@@ -1996,7 +2030,7 @@ done:
         for (i = 0; i < published; i++) {
             row = *(db_value_t **)ds_vec_at(&pending, i);
             db_primary_key(&row[table->primary],&key);
-            ds_rh_map_remove(&table->index, &key, NULL);
+            db_keymap_remove(&table->index, &key, NULL);
         }
     }
     rows_destroy(db, &pending, width);
@@ -3367,6 +3401,8 @@ static void retype_correlated(db_derived_t *d)
     if (!recheck_programs(q)) return;
     retype_nested(q);
     if (!recheck_programs(q)) return;
+    /* A VALUES query's columns unify its rows' types, outer ones now known. */
+    if (q->values_query && db_values_types(q) != DB_OK) { db_clear_error(q->db); return; }
     for (i = 0; d->table && i < ds_vec_size(&d->table->columns) && i < ds_vec_size(&q->projections); i++) {
         column = (db_column_t *)ds_vec_at(&d->table->columns, i);
         if ((int)column->type != DB_UNKNOWN) continue;
@@ -3801,6 +3837,126 @@ db_status_t db_call_function(db_stmt_t *s, const db_instruction_t *ins, const db
 static int begin_implicit(db_t *db);
 static db_status_t end_implicit(db_t *db, int implicit, size_t mark, db_status_t status);
 
+/* Whether two routines have the same parameters (T341): procedures as
+ * many, functions as many of the same types. */
+static int same_parameters(const db_signature_t *a, const db_signature_t *b)
+{
+    size_t i;
+    if (a->procedure != b->procedure || a->count != b->count) return 0;
+    for (i = 0; !a->procedure && i < a->count; i++)
+        if (a->types[i].type != b->types[i].type) return 0;
+    return 1;
+}
+
+/* DROP FUNCTION or PROCEDURE name [(types)] with overloads (T341): the
+ * one of the kind with these parameters, or the only one of the kind;
+ * table_name NULL when IF EXISTS finds none. */
+static db_status_t drop_overload(db_stmt_t *s)
+{
+    db_t *db;
+    db_signature_t *sig;
+    db_table_t **entry;
+    db_scope_t scope;
+    char key[64], chosen[64];
+    const char *k;
+    size_t i;
+    unsigned n, matches;
+    db_status_t status;
+    db = s->db;
+    if (!db->overloads && !s->drop_typed) return DB_OK;
+    sig = (db_signature_t *)db_alloc(db, sizeof(*sig));
+    if (!sig) return db_alloc_error(db);
+    status = DB_OK;
+    matches = 0;
+    chosen[0] = '\0';
+    for (n = 1; status == DB_OK && n <= DB_MAX_OVERLOADS; n++) {
+        if (n == 1) k = s->table_name;
+        else if (db->overloads && db_overload_key(s->table_name, n, key)) k = key;
+        else break;
+        entry = (db_table_t **)ds_rh_map_get(&db->catalog, &k);
+        if (!entry || !db_is_function(*entry) || db_is_procedure(*entry) != s->drop_procedure) continue;
+        if (s->drop_typed) {
+            db_scope_enter(db, &scope, (*entry)->name);
+            status = db_function_signature(db, (*entry)->view_text, sig);
+            db_scope_leave(db, &scope);
+            if (status != DB_OK || sig->count != s->drop_type_count) continue;
+            for (i = 0; i < sig->count && sig->types[i].type == s->drop_types[i].type; i++) {}
+            if (i < sig->count) continue;
+        }
+        if (!matches++) strcpy(chosen, k);
+    }
+    db_free(db, sig);
+    if (status != DB_OK) return status;
+    if (matches > 1) return db_fail(db, DB_CONSTRAINT, 0, "the routine is overloaded: name its parameter types");
+    if (!matches) {
+        if (s->if_exists) { s->table_name = NULL; return DB_OK; }
+        return s->drop_typed ? db_fail(db, DB_NOT_FOUND, 0, "no routine of the name takes these parameters") : DB_OK;
+    }
+    s->table_name = db_arena_copy(s, chosen, strlen(chosen));
+    return s->table_name ? DB_OK : db_alloc_error(db);
+}
+
+/* CREATE of a routine whose name a routine has (T341): the routine with
+ * the same parameters is the one OR REPLACE replaces, and CREATE finds
+ * taken; any other makes a new overload, name#n. */
+static db_status_t overload_key(db_stmt_t *s, db_table_t ***found)
+{
+    db_t *db;
+    db_signature_t *mine, *theirs;
+    db_table_t **entry;
+    db_scope_t scope;
+    char key[64];
+    const char *k;
+    unsigned n, spare;
+    db_status_t status;
+    db = s->db;
+    mine = (db_signature_t *)db_alloc(db, sizeof(*mine));
+    theirs = (db_signature_t *)db_alloc(db, sizeof(*theirs));
+    if (!mine || !theirs) {
+        db_free(db, mine);
+        db_free(db, theirs);
+        return db_alloc_error(db);
+    }
+    db_scope_enter(db, &scope, s->table_name);
+    status = db_function_signature(db, s->view_text, mine);
+    db_scope_leave(db, &scope);
+    spare = 0;
+    for (n = 1; status == DB_OK && n <= DB_MAX_OVERLOADS; n++) {
+        if (n == 1) k = s->table_name;
+        else if (db_overload_key(s->table_name, n, key)) k = key;
+        else break;
+        entry = (db_table_t **)ds_rh_map_get(&db->catalog, &k);
+        if (!entry) {
+            if (!spare && n > 1) spare = n;
+            continue;
+        }
+        if (!db_is_function(*entry)) continue;
+        db_scope_enter(db, &scope, (*entry)->name);
+        status = db_function_signature(db, (*entry)->view_text, theirs);
+        db_scope_leave(db, &scope);
+        if (status == DB_OK && same_parameters(mine, theirs)) {
+            *found = entry;
+            if (n > 1) {
+                s->table_name = db_arena_copy(s, key, strlen(key));
+                if (!s->table_name) status = db_alloc_error(db);
+            }
+            db_free(db, mine);
+            db_free(db, theirs);
+            return status;
+        }
+    }
+    if (status == DB_OK && !spare) status = db_fail(db, DB_LIMIT, 0, "too many overloads of the routine");
+    if (status == DB_OK && db_overload_key(s->table_name, spare, key)) {
+        s->table_name = db_arena_copy(s, key, strlen(key));
+        if (!s->table_name) status = db_alloc_error(db);
+        *found = NULL;
+        db->overloads = 1;
+    }
+    db_free(db, mine);
+    db_free(db, theirs);
+    return status;
+}
+
 static db_status_t create_function(db_stmt_t *s)
 {
     db_t *db;
@@ -3814,6 +3970,12 @@ static db_status_t create_function(db_stmt_t *s)
     mark = ds_vec_size(&db->journal);
     domain = !strncmp(s->view_text, "DOMAIN ", 7);
     found = (db_table_t **)ds_rh_map_get(&db->catalog, &s->table_name);
+    if (found && db_is_function(*found) &&
+        (!strncmp(s->view_text, "FUNCTION ", 9) || !strncmp(s->view_text, "PROCEDURE ", 10))) {
+        /* Overloading (T341): which routine of the name this is. */
+        status = overload_key(s, &found);
+        if (status != DB_OK) return status;
+    }
     if (found && (!s->or_replace || (domain ? !db_is_domain(*found) : !db_is_function(*found) ||
                   db_is_procedure(*found) != !strncmp(s->view_text, "PROCEDURE ", 10))))
         return db_fail(db, DB_CONSTRAINT, 0, db_is_procedure(*found) ? "procedure already exists" :
@@ -3999,6 +4161,7 @@ db_status_t db_drop_schema(db_stmt_t *stmt)
     mark = ds_vec_size(&db->journal);
     implicit = status == DB_OK ? begin_implicit(db) : 0;
     left = count;
+    db->matview_writes++;
     while (status == DB_OK && left) {
         progress = 0;
         for (rank = 0; status == DB_OK && rank < 4; rank++) {
@@ -4025,6 +4188,9 @@ db_status_t db_drop_schema(db_stmt_t *stmt)
         if (status == DB_OK && !progress) status = db->error.code != DB_OK ? db->error.code :
             db_fail(db, DB_CONSTRAINT, 0, "an object of the schema cannot be dropped");
     }
+    db->matview_writes--;
+    if (status == DB_OK && count) status = db_matview_forget_schema(db, stmt->table_name);
+    if (status == DB_OK) status = db_comment_forget_schema(db, stmt->table_name);
     if (status == DB_OK) {
         db_clear_error(db);
         memset(&entry, 0, sizeof(entry));
@@ -4244,8 +4410,12 @@ static db_status_t alter_table_columns(db_stmt_t *stmt, db_change_t *record)
             return db_fail(stmt->db, DB_CONSTRAINT, 0, "column is used by a generated column");
     }
     db_value_clear(&fill);
-    if (definition && definition->clock_default && stmt->kind == ST_ADD_COLUMN)
-        fill = db_clock_value(stmt->db, definition->type, stmt->clock_value);
+    if (definition && definition->clock_default && stmt->kind == ST_ADD_COLUMN) {
+        /* A UUID default: rebuild gives each row its own. */
+        db_status_t status;
+        status = db_computed_default(stmt, definition, &fill);
+        if (status != DB_OK) return status;
+    }
     else if (definition && definition->has_default && stmt->kind == ST_ADD_COLUMN)
         fill = definition->default_value;
     if (definition && definition->domain && stmt->kind == ST_ADD_COLUMN) {
@@ -4333,16 +4503,20 @@ static db_status_t merge_row(db_stmt_t *s, const db_merge_clause_t *c, const db_
     for (i = 0; i < width; i++) {
         col = (db_column_t *)ds_vec_at(&t->columns, i);
         if (before) values[i] = before[i];
-        else if (col->clock_default) values[i] = db_clock_value(s->db, col->type, s->clock_value);
-        else if (col->has_default) values[i] = col->default_value;
+        else if (col->clock_default) {
+            status = db_computed_default(s, col, &values[i]);
+            if (status != DB_OK) return status;
+        } else if (col->has_default) values[i] = col->default_value;
         else db_value_clear(&values[i]);
     }
     for (i = 0; i < c->count; i++) {
         if (c->defaults[i]) {
             /* DEFAULT: the column's default; identity and keys are generated below. */
             col = (db_column_t *)ds_vec_at(&t->columns, c->targets[i]);
-            if (col->clock_default) values[c->targets[i]] = db_clock_value(s->db, col->type, s->clock_value);
-            else if (col->has_default) values[c->targets[i]] = col->default_value;
+            if (col->clock_default) {
+                status = db_computed_default(s, col, &values[c->targets[i]]);
+                if (status != DB_OK) return status;
+            } else if (col->has_default) values[c->targets[i]] = col->default_value;
             else db_value_clear(&values[c->targets[i]]);
             if (before && t->identity && c->targets[i] == t->identity_column) {
                 status = db_sequence_next(s->db, t, t->identity, &values[t->identity_column]);
@@ -4426,7 +4600,7 @@ db_status_t db_publish_rows(db_t *db, db_table_t *t, ds_vec_t *rows)
         for (i = 0; status == DB_OK && i < count; i++) {
             row = *(db_value_t **)ds_vec_at(rows, i);
             db_primary_key(&row[t->primary], &key);
-            if (ds_rh_map_contains(&t->index, &key) || ds_rh_map_contains(&keys, &key))
+            if (db_keymap_contains(&t->index, &key) || ds_rh_map_contains(&keys, &key))
                 status = db_fail(db, DB_CONSTRAINT, 0, "duplicate primary key");
             else if (ds_rh_map_insert(&keys, &key, &i) != DS_OK) status = db_alloc_error(db);
         }
@@ -4440,10 +4614,26 @@ db_status_t db_publish_rows(db_t *db, db_table_t *t, ds_vec_t *rows)
     if (count > DB_ROW_ID_MAX - t->last_id) return db_fail(db, DB_LIMIT, 0, "row count overflow");
     position = ds_vec_size(&t->rows);
     if (!reserve_rows(db, t, position + count) ||
-        (t->primary != DB_NONE && !reserve_keys(db, t, ds_rh_map_size(&t->index) + count)))
+        (t->primary != DB_NONE && !reserve_keys(db, t, db_keymap_size(&t->index) + count)))
         return db_alloc_error(db);
     status = db_unique_reserve(db, t, count);
     if (status != DB_OK) return status;
+    /* The keys before the rows: a run of keys may need memory. */
+    for (i = 0; t->primary != DB_NONE && i < count; i++) {
+        ds_status_t ds_status;
+        row = *(db_value_t **)ds_vec_at(rows, i);
+        db_primary_key(&row[t->primary], &key);
+        ds_status = db_keymap_insert(&t->index, &key, position + i);
+        if (ds_status != DS_OK) {
+            while (i-- > 0) {
+                row = *(db_value_t **)ds_vec_at(rows, i);
+                db_primary_key(&row[t->primary], &key);
+                db_keymap_remove(&t->index, &key, NULL);
+            }
+            return ds_status == DS_ERR_ALLOC ? db_alloc_error(db) :
+                   db_fail(db, DB_ERROR, 0, "reserved index insertion failed");
+        }
+    }
     ds_vec_resize(&t->rows, position + count, NULL);
     for (i = 0; i < count; i++) {
         db_row_slot_t *slot;
@@ -4452,10 +4642,7 @@ db_status_t db_publish_rows(db_t *db, db_table_t *t, ds_vec_t *rows)
         slot->row = row;
         slot->id = ++t->last_id;
         if (t->primary != DB_NONE) {
-            size_t at;
-            at = position + i;
             db_primary_key(&row[t->primary], &key);
-            ds_rh_map_insert(&t->index, &key, &at);
             db_note_key(db, t, &key);
         }
         db_unique_publish(t, row, position + i);
@@ -4801,18 +4988,29 @@ static db_status_t write_changes(db_stmt_t *stmt)
         if (ds_vec_push(&db->journal, &entry) != DS_OK) return db_alloc_error(db);
         record = (db_change_t *)ds_vec_back(&db->journal);
     }
+    if (stmt->kind == ST_DROP && stmt->drop_function && !stmt->drop_specific) {
+        /* Overloads (T341): the routine the name and types mean. */
+        status = drop_overload(stmt);
+        if (status != DB_OK || !stmt->table_name) {
+            if (record != &entry) ds_vec_pop(&db->journal, NULL);
+            return status;
+        }
+    }
     if (db_schema_edit(stmt->kind) || stmt->kind == ST_TRUNCATE) {
         db_table_t **found;
-        const char *problem, *user, *column, *function, *assertion;
+        const char *problem, *user, *column, *function, *assertion, *check_user;
         char message[256];
         found = (db_table_t **)ds_rh_map_get(&db->catalog, &stmt->table_name);
         problem = NULL;
-        function = assertion = NULL;
+        function = assertion = check_user = NULL;
         if (found && (stmt->kind == ST_DROP || stmt->kind == ST_RENAME_TABLE) && !db_is_assertion(*found) &&
             !db_is_trigger(*found) && !db_is_function(*found) && !db_is_domain(*found) && !db_is_schema(*found) &&
             !db_is_module(*found)) {
-            /* Assertions name the tables and views they read. */
+            /* Assertions name the tables and views they read, and so do
+             * other tables' CHECKs with subqueries. */
             status = db_assertion_user(db, (*found)->name, &assertion);
+            if (status == DB_OK && !assertion)
+                status = db_check_user(db, (*found)->name, stmt->kind == ST_RENAME_TABLE, &check_user);
             if (status != DB_OK) {
                 if (record != &entry) ds_vec_pop(&db->journal, NULL);
                 return status;
@@ -4853,6 +5051,10 @@ static db_status_t write_changes(db_stmt_t *stmt)
             problem = "an assertion is not a table";
         else if (assertion) {
             sprintf(message, "%.63s is used by assertion %.63s", (*found)->name, assertion);
+            problem = message;
+        }
+        else if (check_user) {
+            sprintf(message, "%.63s is used by CHECK constraint %.63s", (*found)->name, check_user);
             problem = message;
         }
         else if (found && stmt->kind == ST_DROP && stmt->drop_view != ((*found)->view_text != NULL))
@@ -5725,7 +5927,7 @@ static size_t resident_point_slot(db_stmt_t *s, const db_value_t *value)
     size_t *slot;
     if (s->lookup_row_id) return exact_row_slot(s->table, value);
     if (!db_primary_key(value, &key)) return DB_NONE;
-    slot = (size_t *)ds_rh_map_get(&s->table->index, &key);
+    slot = db_keymap_get(&s->table->index, &key);
     return slot ? *slot : DB_NONE;
 }
 
@@ -5743,7 +5945,7 @@ static size_t probe_slot(db_stmt_t *s, const db_value_t *v)
     }
     if (!db_primary_key(v, &key)) return DB_NONE;
     if (s->table->disk) return db_disk_key_block(s->table, v);
-    slot = (size_t *)ds_rh_map_get(&s->table->index, &key);
+    slot = db_keymap_get(&s->table->index, &key);
     return slot ? *slot : DB_NONE;
 }
 
@@ -6160,13 +6362,13 @@ static void slice_key_range(db_stmt_t *s, const db_value_t *lo, const db_value_t
     t = s->table;
     if (db_key_order_ready(s->db, t) != DB_OK) { db_clear_error(s->db); return; }
     key_positions(s, lo, hi, &first, &end);
-    live = ds_rh_map_size(&t->index);
+    live = db_keymap_size(&t->index);
     if (end - first > KEY_RANGE_PROBES && end - first > live / 2) return;
     if (!reserve_key_slots(s, end - first)) return;
     keys = (const db_key_t *)ds_vec_data(&t->key_order->keys);
     sorted = 1;
     for (i = first; i < end; i++) {
-        slot = (size_t *)ds_rh_map_get(&t->index, &keys[i]);
+        slot = db_keymap_get(&t->index, &keys[i]);
         if (!slot) continue;
         if (s->probe_count && *slot < s->probe_slots[s->probe_count - 1]) sorted = 0;
         s->probe_slots[s->probe_count++] = *slot;
@@ -6205,7 +6407,7 @@ static void probe_key_range(db_stmt_t *s)
     if (count && !reserve_key_slots(s, KEY_RANGE_PROBES)) return;
     sorted = 1;
     for (i = 0; i < count; i++) {
-        slot = (size_t *)ds_rh_map_get(&s->table->index, &first);
+        slot = db_keymap_get(&s->table->index, &first);
         if (slot) {
             if (s->probe_count && *slot < s->probe_slots[s->probe_count - 1]) sorted = 0;
             s->probe_slots[s->probe_count++] = *slot;
@@ -6585,6 +6787,14 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
             stmt->state = ST_RUNNING;
             return DB_OK;
         }
+    } else if (stmt->kind == ST_MATVIEW || stmt->kind == ST_COMMENT) {
+        /* Its statements commit or roll back together. */
+        size_t mark;
+        int implicit;
+        implicit = begin_implicit(stmt->db);
+        mark = ds_vec_size(&stmt->db->journal);
+        status = stmt->kind == ST_COMMENT ? db_comment(stmt) : db_matview(stmt);
+        status = end_implicit(stmt->db, implicit, mark, status);
     } else if (stmt->kind >= ST_BEGIN) status = db_control(stmt);
     else if (stmt->kind != ST_SELECT && !temporary_only(stmt) &&
              (stmt->db->read_only || (!stmt->db->transaction &&
@@ -6594,14 +6804,17 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         /* Allocate output vectors first: a committed write cannot fail later. */
         status = stmt->returning ? batch_create(stmt) : DB_OK;
         if (status == DB_OK && stmt->probe_query) status = probe_query(stmt);
-        if (status == DB_OK && grants_need(stmt)) {
-            /* The change and its grants', all or nothing. */
+        if (status == DB_OK && (grants_need(stmt) || db_comment_need(stmt))) {
+            /* The change and its grants' and comments', all or nothing. */
             size_t mark;
-            int implicit;
+            int implicit, grants, comments;
+            grants = grants_need(stmt);
+            comments = db_comment_need(stmt);
             implicit = begin_implicit(stmt->db);
             mark = ds_vec_size(&stmt->db->journal);
             status = execute_write(stmt);
-            if (status == DB_OK) status = grants_follow(stmt);
+            if (status == DB_OK && grants) status = grants_follow(stmt);
+            if (status == DB_OK && comments) status = db_comment_follow(stmt);
             status = end_implicit(stmt->db, implicit, mark, status);
         } else if (status == DB_OK) status = execute_write(stmt);
         if (stmt->sources) release_guard(stmt);
@@ -6637,6 +6850,7 @@ static int fast_insert_shape(db_stmt_t *stmt)
     t = stmt->table;
     if (stmt->kind != ST_INSERT || !t || !stmt->table_name || stmt->insert_source || stmt->default_values ||
         stmt->upsert || stmt->returning || stmt->skip_conflict || stmt->identity_fill || stmt->auto_key ||
+        stmt->default_key ||
         stmt->triggers || stmt->view_table || stmt->portion_name || stmt->has_delta || stmt->delta ||
         stmt->sources || stmt->left_derived || stmt->uses_clock || stmt->uses_sample || stmt->probe_query ||
         stmt->explain_only || DB_HAS_CHECKS(stmt) || ds_vec_size(&stmt->generated) ||
@@ -6779,9 +6993,9 @@ static db_status_t fast_insert(db_stmt_t *stmt)
     }
     if (!reserve_rows(db, t, position + 1)) goto memory;
     if (t->primary != DB_NONE) {
-        if (!reserve_keys(db, t, ds_rh_map_size(&t->index) + 1)) goto memory;
+        if (!reserve_keys(db, t, db_keymap_size(&t->index) + 1)) goto memory;
         db_primary_key(&row[t->primary], &key);
-        hit = (size_t *)ds_rh_map_emplace(&t->index, &key, &inserted);
+        hit = db_keymap_emplace(&t->index, &key, &inserted);
         if (!hit) goto memory;
         if (!inserted) {
             status = db_fail(db, DB_CONSTRAINT, 0, "duplicate primary key");

@@ -118,6 +118,8 @@ static int changed(db_t *db, size_t mark, db_stmt_t *s, const char *text)
     return 0;
 }
 
+static db_status_t check_tables(db_t *db, size_t mark, db_stmt_t *s);
+
 /* deferred 0: the immediate assertions after a statement whose changes
  * start at journal entry mark; 1: the deferred ones at COMMIT; with only,
  * that assertion (SET CONSTRAINTS ... IMMEDIATE). */
@@ -138,7 +140,130 @@ db_status_t db_check_assertions(db_t *db, size_t mark, int deferred, const db_ta
         if (!db_is_assertion(t) || (only ? t != only : db_assertion_deferred(db, t) != deferred)) continue;
         if (changed(db, mark, s, t->view_text)) status = db_assertion_holds(db, t);
     }
+    if (status == DB_OK && !deferred && !only) status = check_tables(db, mark, s);
     db_finalize(s);
+    return status;
+}
+
+/* A CHECK with a subquery (F671): no row of t makes it false; with hi,
+ * no row whose ROW_ID is from lo to hi. */
+static db_status_t rows_hold(db_t *db, const db_table_t *t, const db_check_t *check, unsigned long lo,
+                             unsigned long hi)
+{
+    db_stmt_t *s;
+    const db_batch_t *batch;
+    const char *condition, *bare, *c;
+    char *sql, *at, message[120];
+    db_scope_t scope;
+    db_status_t status;
+    int holds;
+    condition = db_check_condition(check->text);
+    bare = db_bare_name(t->name);
+    sql = (char *)db_alloc(db, strlen(condition) + 2 * strlen(bare) + 120);
+    if (!sql) return db_alloc_error(db);
+    at = sql;
+    strcpy(at, "SELECT NOT EXISTS (SELECT 1 FROM \"");
+    at += strlen(at);
+    for (c = bare; *c; c++) {
+        if (*c == '"') *at++ = '"';
+        *at++ = *c;
+    }
+    if (hi) sprintf(at, "\" WHERE ROW_ID() BETWEEN %lu AND %lu AND NOT (", lo, hi);
+    else strcpy(at, "\" WHERE NOT (");
+    strcat(at, condition);
+    strcat(at, "))");
+    db_scope_enter(db, &scope, t->name);
+    status = db_prepare(db, sql, &s);
+    db_scope_leave(db, &scope);
+    db_free(db, sql);
+    if (status != DB_OK) return status;
+    holds = 1;
+    status = db_execute(s);
+    if (status == DB_OK) status = db_next(s, &batch);
+    if (status == DB_ROW) {
+        holds = !batch->columns[0].valid[0] || batch->columns[0].integers[0];
+        status = DB_OK;
+    } else if (status == DB_DONE) status = DB_OK;
+    db_finalize(s);
+    if (status == DB_OK && !holds) {
+        sprintf(message, "CHECK constraint failed: %.63s", check->name);
+        status = db_fail(db, DB_CONSTRAINT, 0, message);
+    }
+    return status;
+}
+
+db_status_t db_table_check_holds(db_t *db, const db_table_t *t, const db_check_t *check)
+{
+    return rows_hold(db, t, check, 0, 0);
+}
+
+/* After changes that only added rows to t, and changed nothing the
+ * condition reads, the rows added are all that can make it false. */
+static db_status_t added_rows_hold(db_t *db, size_t mark, const db_table_t *t, const db_check_t *check, int *done)
+{
+    db_change_t *entry;
+    const db_row_slot_t *first, *last;
+    size_t i;
+    db_status_t status;
+    *done = 0;
+    for (i = mark; i < ds_vec_size(&db->journal); i++) {
+        entry = (db_change_t *)ds_vec_at(&db->journal, i);
+        if (entry->table != t) continue;
+        if (entry->kind != ST_INSERT || !entry->count || entry->first + entry->count > ds_vec_size(&t->rows))
+            return DB_OK;
+    }
+    status = DB_OK;
+    for (i = mark; status == DB_OK && i < ds_vec_size(&db->journal); i++) {
+        entry = (db_change_t *)ds_vec_at(&db->journal, i);
+        if (entry->table != t) continue;
+        first = db_slot((db_table_t *)t, entry->first);
+        last = db_slot((db_table_t *)t, entry->first + entry->count - 1);
+        status = first->row && last->row && first->id <= last->id ? rows_hold(db, t, check, first->id, last->id) :
+                 rows_hold(db, t, check, 0, 0);
+    }
+    *done = 1;
+    return status;
+}
+
+/* Whether the changes from journal entry mark on wrote t's rows. */
+static int wrote(db_t *db, size_t mark, const db_table_t *t)
+{
+    db_change_t *entry;
+    size_t i;
+    for (i = mark; i < ds_vec_size(&db->journal); i++) {
+        entry = (db_change_t *)ds_vec_at(&db->journal, i);
+        if ((entry->kind == ST_INSERT || entry->kind == ST_UPDATE || entry->kind == ST_DELETE ||
+             entry->kind == ST_TRUNCATE) && entry->table == t) return 1;
+    }
+    return 0;
+}
+
+/* The CHECKs with subqueries of tables a statement changed, or whose
+ * conditions read a table it changed. */
+static db_status_t check_tables(db_t *db, size_t mark, db_stmt_t *s)
+{
+    db_table_t *t;
+    const db_check_t *check;
+    size_t cursor, i;
+    const void *key;
+    void *value;
+    db_status_t status;
+    status = DB_OK;
+    cursor = 0;
+    while (status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        t = *(db_table_t **)value;
+        if (t->view_text || !ds_vec_size(&t->checks)) continue;
+        for (i = 0; status == DB_OK && i < ds_vec_size(&t->checks); i++) {
+            check = (const db_check_t *)ds_vec_at(&t->checks, i);
+            if (!db_check_enforced(check->text) || !db_check_subquery(check->text)) continue;
+            if (changed(db, mark, s, check->text)) status = db_table_check_holds(db, t, check);
+            else if (wrote(db, mark, t)) {
+                int done;
+                status = added_rows_hold(db, mark, t, check, &done);
+                if (status == DB_OK && !done) status = db_table_check_holds(db, t, check);
+            }
+        }
+    }
     return status;
 }
 
@@ -166,6 +291,39 @@ db_status_t db_assertion_user(db_t *db, const char *table, const char **assertio
     db_finalize(s);
     if (db->allocation_error != DB_OK) {
         *assertion = NULL;
+        return db_alloc_error(db);
+    }
+    return DB_OK;
+}
+
+/* DROP or RENAME of a table another table's CHECK with a subquery names;
+ * with self, RENAME, its own CHECKs too. */
+db_status_t db_check_user(db_t *db, const char *table, int self, const char **check)
+{
+    db_stmt_t *s;
+    db_table_t *t;
+    const db_check_t *c;
+    size_t cursor, i;
+    const void *key;
+    void *value;
+    db_status_t status;
+    *check = NULL;
+    if (!db->has_assertions) return DB_OK;
+    status = db_statement_new(db, &s);
+    if (status != DB_OK) return status;
+    db->allocation_error = DB_OK;
+    cursor = 0;
+    while (!*check && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        t = *(db_table_t **)value;
+        if (t->view_text || (!self && !strcmp(t->name, table))) continue;
+        for (i = 0; !*check && i < ds_vec_size(&t->checks); i++) {
+            c = (const db_check_t *)ds_vec_at(&t->checks, i);
+            if (db_check_subquery(c->text) && db_text_mentions(s, c->text, db_bare_name(table))) *check = c->name;
+        }
+    }
+    db_finalize(s);
+    if (db->allocation_error != DB_OK) {
+        *check = NULL;
         return db_alloc_error(db);
     }
     return DB_OK;

@@ -205,13 +205,14 @@ static ds_status_t change_key(db_t *db, db_table_t *t, const db_value_t *row, co
     db_primary_key(&row[t->primary],&key);
     if (add) {
         ds_status_t rc;
-        rc = ds_rh_map_insert(&t->index, &key, &pos);
+        /* add 2: a key the index held before, put back without allocating. */
+        rc = add == 2 ? db_keymap_restore(&t->index, &key, pos) : db_keymap_insert(&t->index, &key, pos);
         if (rc == DS_OK && (!other || !db_primary_key(&other[t->primary], &previous) ||
                             db_key_compare(&key, &previous) != 0))
             db_note_key(db, t, &key);
         return rc;
     }
-    return ds_rh_map_remove(&t->index, &key, NULL);
+    return db_keymap_remove(&t->index, &key, NULL);
 }
 
 /* Remove the old version of every edited row from the UNIQUE maps, then
@@ -282,14 +283,14 @@ db_status_t db_apply_edits(db_t *db, db_change_t *change, int reverse)
         for (i = 0; i < n; i++) {
             if (same_key(t, &edits[i])) continue;
             rc = change_key(db, t, reverse ? edits[i].before : edits[i].after,
-                            reverse ? edits[i].after : edits[i].before, edits[i].position, 1);
+                            reverse ? edits[i].after : edits[i].before, edits[i].position, reverse ? 2 : 1);
             if (rc != DS_OK) {
                 for (j = 0; j < i; j++)
                     if (!same_key(t, &edits[j]))
                         change_key(db, t, reverse ? edits[j].before : edits[j].after, NULL, edits[j].position, 0);
                 for (j = 0; j < n; j++)
                     if (!same_key(t, &edits[j]))
-                        change_key(db, t, reverse ? edits[j].after : edits[j].before, NULL, edits[j].position, 1);
+                        change_key(db, t, reverse ? edits[j].after : edits[j].before, NULL, edits[j].position, 2);
                 if (ds_vec_size(&t->uniques) || ds_vec_size(&t->indexes))
                     (void)unique_edits(db, t, edits, n, !reverse);
                 if (rc == DS_EXISTS) return db_fail(db, DB_CONSTRAINT, 0, "duplicate primary key");
@@ -789,12 +790,12 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
     if (t->primary != DB_NONE) db_primary_key(&(*incoming)[t->primary], &key);
     /* The conflict target: the INTEGER key or a UNIQUE map. */
     hit = s->conflict_unique ? db_unique_find(*(db_unique_t **)ds_vec_at(&t->uniques, s->conflict_unique - 1), *incoming) :
-          (size_t *)ds_rh_map_get(&t->index, &key);
+          db_keymap_get(&t->index, &key);
     if (!hit) {
         db_row_slot_t slot;
         if (t->last_id == DB_ROW_ID_MAX)
             return db_fail(s->db, DB_LIMIT, 0, "table row ID space exhausted");
-        if (t->primary != DB_NONE && ds_rh_map_contains(&t->index, &key))
+        if (t->primary != DB_NONE && db_keymap_contains(&t->index, &key))
             return db_fail(s->db, DB_CONSTRAINT, 0, "duplicate primary key");
         slot.row = *incoming;
         slot.id = t->last_id + 1;
@@ -803,14 +804,14 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
         ds_vec_init(&change->items, sizeof(*incoming), &s->db->context);
         if (ds_vec_push(&change->items, incoming) != DS_OK ||
             ds_vec_push(&t->rows, &slot) != DS_OK) return db_alloc_error(s->db);
-        if (t->primary != DB_NONE && ds_rh_map_insert(&t->index, &key, &pos) != DS_OK) {
+        if (t->primary != DB_NONE && db_keymap_insert(&t->index, &key, pos) != DS_OK) {
             ds_vec_pop(&t->rows, NULL);
             return db_alloc_error(s->db);
         }
         if (ds_vec_size(&t->uniques) || ds_vec_size(&t->indexes)) {
             status = db_unique_insert(s->db, t, slot.row, pos);
             if (status != DB_OK) {
-                if (t->primary != DB_NONE) ds_rh_map_remove(&t->index, &key, NULL);
+                if (t->primary != DB_NONE) db_keymap_remove(&t->index, &key, NULL);
                 ds_vec_pop(&t->rows, NULL);
                 return status;
             }

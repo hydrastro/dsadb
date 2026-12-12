@@ -98,8 +98,11 @@ to the interpreter. Only TRUE passes, so NULL rejects. The shape fields
 are a few bytes, as every program carries them: memory-budget tests
 depend on program size.
 
-INTEGER expressions compile to register programs (`db_reg_run`); the
-aggregate loops call them directly. `accumulate` decides each
+INTEGER expressions compile to register programs (`db_reg_run`): each
+operand is an offset from one of four bases (registers, row, literals,
+parameters), comparisons that decide a WHEN jump themselves, and a CASE
+or COALESCE whose later tests and values need no code of their own
+becomes branch-free selects. The aggregate loops call them directly. `accumulate` decides each
 aggregate's shape once (`aggregate_shape`): COUNT(*), and COUNT, SUM,
 MIN and MAX of an INTEGER column, fold inline. `global_group` and
 `joined_next` iterate a resident table's slots themselves when the scan

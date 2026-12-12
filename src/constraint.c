@@ -77,7 +77,8 @@ static db_status_t add_check(db_stmt_t *s, db_change_t *change)
         ds_vec_destroy(&change->items);
         return db_alloc_error(db);
     }
-    /* The table's own UPDATE compiles every CHECK, the new one included. */
+    /* The table's own UPDATE compiles every CHECK, the new one included;
+     * one with a subquery is checked over the whole table (F671). */
     status = db_rules_statement(db, t, &rules);
     for (pos = 0; status == DB_OK && pos < ds_vec_size(&t->rows); pos++) {
         if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
@@ -85,6 +86,8 @@ static db_status_t add_check(db_stmt_t *s, db_change_t *change)
         if (row) status = db_check_row(rules, row);
     }
     db_finalize(rules);
+    if (status == DB_OK && db_check_enforced(check.text) && db_check_subquery(check.text))
+        status = db_table_check_holds(db, t, &check);
     if (status != DB_OK) {
         ds_vec_pop(&t->checks, NULL);
         db_free(db, check.name);

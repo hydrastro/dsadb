@@ -413,7 +413,7 @@ static int parent_has(const db_foreign_key_t *fk, const db_value_t *key)
     parent = fk->parent;
     if (is_primary(fk, parent)) {
         if (!db_primary_key(&key[0], &pk)) return 0;
-        return ds_rh_map_contains(&parent->index, &pk);
+        return db_keymap_contains(&parent->index, &pk);
     }
     u = referenced_unique(fk, parent);
     if (!u) return 0;

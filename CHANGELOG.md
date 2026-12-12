@@ -1,3 +1,154 @@
+# 0.99.6 — format models, UUIDs, branch-free CASE, faster grouping
+
+- Format models (Oracle's and PostgreSQL's): `TO_CHAR(datetime, fmt)`
+  with YYYY, YYY, YY, Y, IYYY, MM, MONTH/Month/month, MON/Mon/mon, DD,
+  DDD, D, ID, DAY/Day/day, DY/Dy/dy, IW, WW, Q, J, CC, HH24, HH12, HH, MI,
+  SS, SSSS, MS, US, FF1-FF6, AM/PM and A.M./P.M., TZH, TZM and OF, the FM
+  prefix, the TH/th suffix and "quoted text"; `TO_CHAR(number, fmt)` with
+  9, 0, . and D, , and G, S, MI, PL, SG, PR and FM (too wide a number is
+  #s); `TO_DATE` and `TO_TIMESTAMP(text, fmt)` reading those fields
+  (22007 when the text does not match, 22008 for an impossible date);
+  `TO_NUMBER(text, fmt)`. tests/formats.py compares 4,500 values with
+  Python's datetime and decimal.
+- `DEFAULT GEN_RANDOM_UUID()` (or `UUID()`, `UUID_GENERATE_V4()`) on a
+  character column of 36 or more: each row gets a UUID of its own,
+  whether an INSERT leaves the column out, writes DEFAULT, or comes
+  through INSERT ... SELECT, MERGE or an upsert; ALTER TABLE ADD COLUMN
+  gives every existing row its own, and ALTER COLUMN SET DEFAULT and
+  domains take it too. information_schema shows `GEN_RANDOM_UUID()`;
+  snapshots and live databases keep it.
+- `UUID` as a type name (PostgreSQL's), in columns and CAST: VARCHAR(36),
+  so `id UUID PRIMARY KEY DEFAULT gen_random_uuid()` works as written.
+- Register programs read every operand at an offset from one of four
+  bases (the registers, the row, the code's literals, the parameters)
+  instead of branching on its kind; other leaves load into a register
+  where they occur. A comparison that decides a WHEN has an opcode per
+  operator, and a CASE or COALESCE whose values are already computed no
+  longer checks their type again. A CASE whose tests past the first and
+  whose values need no code of their own, and a COALESCE whose later
+  arguments need none, run without data-dependent jumps: every test
+  runs and the result takes the first TRUE one's value with a
+  branch-free select. `SUM(CASE ...)` over 10,000 rows: 364
+  instructions a row to 326 and steady medians (SQLite 703);
+  `SUM(COALESCE(NULLIF(...)))` 334 to 278 (SQLite 676).
+- `db_eval` keeps its frame small for lone leaves, the usual program,
+  and hands other programs to `db_eval_compound`.
+- Hash grouping: equal INTEGER keys compare directly, and while most
+  rows find an existing group a lookup comes before the emplace (which
+  stages a copy of the key): GROUP BY a 100-value column 740
+  instructions a row to 524.
+- tests/expressions.py: random CASE, simple CASE, COALESCE and NULLIF
+  expressions compared with SQLite row by row, aggregated and as filters
+  (9,000 statements), and near the INTEGER edges, where DSADB must agree
+  unless it reports the overflow the standard requires.
+- bench/complete.py runs each read case in turns (`--rounds`, 3 by
+  default), the engines alternating, and each write workload with the
+  engines taking turns over its statements, so that background work on
+  the machine falls on every engine alike; bench/servers.sh finds
+  MariaDB's base directory from mariadbd when `MARIADB_BASE` is unset.
+  With the four engines at 10,000 rows DSADB was faster in all 225
+  comparisons.
+
+# 0.99.5 — PIVOT and UNPIVOT, materialized views, COMMENT ON, statements from other engines, primary key runs
+
+- PIVOT and UNPIVOT after the FROM items they read (Oracle's and SQL
+  Server's syntax): `FROM t PIVOT (SUM(x) [AS name], ... FOR c IN (v [AS
+  name], ...))` groups by the columns the clause does not name, one
+  column per value (value_aggregate with several aggregates), an
+  aggregate's FILTER kept; `FOR (c1, c2) IN ((v1, v2) AS n, ...)` pivots
+  on a row of columns, and SQL Server's bare and bracketed names are
+  values. `UNPIVOT [INCLUDE | EXCLUDE NULLS] (v FOR name IN (c1 [AS
+  'lit'], ...))` turns columns into rows, several value columns at
+  once with `(v1, v2) FOR n IN ((a, b), ...)`. The clause becomes a
+  derived table: a single table is read as written, other inputs once.
+  tests/pivot.py compares 2,606 queries with SQLite's GROUP BY and UNION
+  ALL spellings.
+- Materialized views: `CREATE MATERIALIZED VIEW [IF NOT EXISTS] name
+  [(columns)] AS query [WITH [NO] DATA]`, `REFRESH MATERIALIZED VIEW
+  [CONCURRENTLY] name [WITH [NO] DATA]`, `DROP MATERIALIZED VIEW [IF
+  EXISTS] name [CASCADE | RESTRICT]`. The rows are a table's (indexes
+  allowed); only these statements change it (42809 otherwise), each all
+  or nothing, the query read in the view's schema with the session's
+  privileges. information_schema.tables reports `MATERIALIZED VIEW`.
+  tests/matviews.py checks random changes, refreshes, rollbacks and
+  reopened snapshots against a model.
+- `COMMENT ON {TABLE | VIEW | MATERIALIZED VIEW | COLUMN | SCHEMA |
+  SEQUENCE | FUNCTION | PROCEDURE | ROUTINE | TRIGGER | DOMAIN | INDEX}
+  name IS 'text' | NULL`, by the object's schema owner; comments follow
+  renames, go with drops, and are listed by `information_schema.comments`
+  (not the standard's), `SHOW TABLES` and `DESCRIBE`.
+- What users of other engines type: `SHOW TABLES [FROM schema] [LIKE
+  p]`, `SHOW [FULL] COLUMNS FROM t`, `DESCRIBE t`, `SHOW INDEXES FROM t`,
+  `SHOW SCHEMAS`/`DATABASES`, `SHOW search_path`, `SHOW TRANSACTION
+  ISOLATION LEVEL`, `SHOW server_version` (queries of information_schema);
+  `CREATE DATABASE`, `DROP DATABASE` (CASCADE) and `USE` for schemas;
+  `AUTO_INCREMENT`/`AUTOINCREMENT` on an INTEGER PRIMARY KEY; `SERIAL`,
+  `BIGSERIAL`, `SMALLSERIAL` (identity BY DEFAULT); `INSERT IGNORE`,
+  `INSERT OR IGNORE`, `REPLACE INTO`, `INSERT OR REPLACE` and `ON
+  DUPLICATE KEY UPDATE ... VALUES(c)`; `LOCK TABLE ... IN mode MODE
+  [NOWAIT]` (in a transaction, 25P01 outside), `LOCK TABLES`/`UNLOCK
+  TABLES`; `FOR UPDATE | NO KEY UPDATE | SHARE | KEY SHARE [OF t]
+  [NOWAIT | SKIP LOCKED]` and `LOCK IN SHARE MODE` on queries. One writer
+  runs at a time, so a transaction already holds every lock: these wait
+  for nothing. tests/compat.py compares 3,600 OR IGNORE/OR REPLACE
+  writes with SQLite.
+- Functions: `MD5(s)` (hex text) and `SHA256(s)` (a binary string), of
+  a character or binary string's bytes; `RANDOM()`/`RAND()` (a DOUBLE in
+  [0, 1), 53 random bits from xoshiro128**, seeded per database);
+  `GEN_RANDOM_UUID()`, `UUID()` and `UUID_GENERATE_V4()` (a version 4
+  UUID as text); `NOW()` (CURRENT_TIMESTAMP); `STRPOS(s, t)` and
+  `INSTR(s, t)` (POSITION(t IN s)); `DATE_PART('field', x)` (EXTRACT).
+  CHECK refuses random values (42804).
+- `DEFAULT` for an INTEGER primary key in VALUES numbers the row as
+  leaving the key out does, after any key an earlier row of the
+  statement gave.
+- Fixed: `LATERAL (VALUES (t.a), (t.b))` with bare outer columns failed
+  with "derived column type changed"; their types now settle with the
+  outer row's.
+- INTEGER primary keys that arrive in order (numbered by the table,
+  loaded in order, counted up by the application) are kept in runs:
+  arrays of row positions read by subtraction, up to 16 of them, a key
+  up to 64 past a run's end extending it. Other keys stay in the Robin
+  Hood map. Appending and probing such keys touch memory in order: a
+  100-row transaction into a 300,000-row table takes about half the time
+  it did, and the index of 1,000,000 keys in order takes 8 MB instead of
+  about 56 MB. Undo puts keys back without allocating. tests/keymap.py
+  runs random inserts, deletes, key updates, upserts, savepoints and
+  reopenings over keys that make runs, holes and gaps against a model.
+- Python: `executemany` arms a connection's timeout once for the call
+  rather than per row.
+
+# 0.99.4 — subqueries in CHECK, overloading
+
+- Overloading of functions and procedures (T341): functions of one name
+  with different parameter types or counts, procedures with different
+  parameter counts, and a function and a procedure of one name. A call
+  compiles every function of the name that takes as many arguments, and
+  typing it picks the one the arguments' types fit best (the same type,
+  then a wider number, then another type an assignment accepts); none
+  fitting is 42883. CALL picks the procedure by its argument count.
+  CREATE of a routine with the same parameters as one of its name is
+  42723 (or replaces it with OR REPLACE); otherwise it becomes a new
+  overload, whose specific name is name#n (information_schema shows
+  routine_name and specific_name). `DROP FUNCTION name (types)` and
+  `DROP SPECIFIC FUNCTION "name#n"` drop one; DROP of an overloaded name
+  without types is 42725. EXECUTE privileges are the routine's, for all
+  its overloads.
+
+- CHECK constraints may contain subqueries (F671): `CHECK (code IN
+  (SELECT code FROM codes))`, `CHECK (parent IS NULL OR EXISTS (SELECT 1
+  FROM tree AS t WHERE t.id = tree.parent))`. Such a CHECK is the
+  statement's: when an INSERT, UPDATE, DELETE, MERGE or TRUNCATE ends, it
+  holds for every row of its table if the statement changed a table the
+  condition names, or for the rows the statement added when it only
+  added rows to the table itself (so single-row inserts stay cheap); a
+  violation (23514) undoes the statement. ALTER TABLE ADD CONSTRAINT
+  checks the rows there are. The condition may name its own table to
+  reach past the subquery's names; such a table cannot be renamed, and a
+  table another table's CHECK reads cannot be dropped or renamed (2BP01).
+  A CHECK on a table being created can read only tables that exist.
+  tests/subquery_checks.py runs random changes against a model.
+
 # 0.99.3 — SQL/CLI, table functions, result sets, correlated set operations, dynamic SQL in procedures, trigger order
 
 - The Call-Level Interface (ISO/IEC 9075-3) over the C API, in its own

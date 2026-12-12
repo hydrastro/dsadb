@@ -1,5 +1,6 @@
 #include "internal.h"
 #include <math.h>
+#include <stddef.h>
 
 static int accepts(int actual, int wanted)
 {
@@ -1833,17 +1834,29 @@ static int integer_node(db_stmt_t *s, const db_program_t *p, const db_value_t *r
  * operators' declared types are checked when compiling, so a retyped
  * program (db_check_program) compiles again.
  *
- * A comparison that only decides a WHEN jumps itself; a THEN value moves
- * and jumps in one step; and an operator on two leaves that code run on
- * every path already computed reads that register instead. */
+ * Every operand is a value at a byte offset from one of four bases (the
+ * registers, the row, the code for literals and the parameters), so
+ * reading one does not depend on its kind; other leaves load into a
+ * register where they occur. A comparison that only decides a WHEN jumps
+ * itself; a THEN value moves and jumps in one step; and an operator on
+ * two leaves that code run on every path already computed reads that
+ * register instead. */
 enum { RM_REG, RM_COLUMN, RM_CONST, RM_PARAM, RM_LEAF };
 enum {
     RC_UNARY, RC_BINARY, RC_MOVE, RC_MOVE_JUMP, RC_JUMP_FALSE, RC_JUMP_UNEQUAL, RC_JUMP_NOT_NULL, RC_JUMP,
-    RC_CHECK, RC_CMP_JUMP,
+    RC_CHECK, RC_CMP_JUMP, RC_LEAF,
     /* Two INTEGERs whose result has the operator's declared type, inline;
      * other operands as RC_BINARY. */
     RC_ADD, RC_SUB, RC_MUL, RC_DIV, RC_REM, RC_EQ, RC_NE, RC_LT, RC_LE, RC_GT, RC_GE,
-    RC_NULLIF                      /* NULLIF of INTEGERs, as integer_apply computes it. */
+    RC_NULLIF,                     /* NULLIF of INTEGERs, as integer_apply computes it. */
+    /* A comparison of two INTEGERs that jumps when it is not TRUE; other
+     * operands as RC_CMP_JUMP. */
+    RC_JEQ, RC_JNE, RC_JLT, RC_JLE, RC_JGT, RC_JGE,
+    /* Branch-free CASE and COALESCE: the register takes operand c when
+     * the comparison of a and b is TRUE (RC_SCMP through integer_apply),
+     * when a is TRUE, when a and b are equal (a simple CASE), or when
+     * the register is NULL. */
+    RC_SEQ, RC_SNE, RC_SLT, RC_SLE, RC_SGT, RC_SGE, RC_SCMP, RC_STRUE, RC_SSAME, RC_IFNULL
 };
 #define REG_LIMIT 64
 #define REG_SHARED 16
@@ -1851,18 +1864,19 @@ enum {
 typedef struct db_reg_operand {
     unsigned char mode;
     unsigned char type;            /* RM_CONST: the literal's type. */
-    unsigned char want;            /* RM_COLUMN, RM_PARAM: the type a non-NULL value must have. */
+    unsigned char want;            /* RM_COLUMN, RM_PARAM, RM_LEAF: the type a non-NULL value must have. */
+    unsigned char check;           /* RM_COLUMN, RM_PARAM: the value's type is checked against want. */
     size_t index;                  /* Register, column or parameter. */
-    size_t pc;                     /* RM_LEAF: the leaf's instruction. */
+    size_t pc;                     /* RM_CONST, RM_LEAF: the leaf's instruction. */
+    size_t offset;                 /* The value's byte offset from its kind's base. */
     long value;                    /* RM_CONST. */
 } db_reg_operand_t;
 
 typedef struct db_reg_op {
     unsigned char code;
-    unsigned char compare;         /* RC_CMP_JUMP: RC_EQ .. RC_GE, or RC_BINARY. */
     size_t pc;                     /* The operation's instruction. */
     size_t dst, target;
-    db_reg_operand_t a, b;
+    db_reg_operand_t a, b, c;
 } db_reg_op_t;
 
 typedef struct db_reg_program {
@@ -1879,6 +1893,9 @@ typedef struct db_reg_build {
     int failed;
     int level;                     /* Inside how many conditional parts. */
     size_t shared[REG_SHARED], shared_count; /* Ops every path runs. */
+    /* Per register: the type its values have when not NULL, or 0. */
+    unsigned char rtype[REG_LIMIT];
+    db_reg_op_t scratch[REG_LIMIT]; /* reg_select's copy of a CASE. */
 } db_reg_build_t;
 
 static size_t reg_emit(db_reg_build_t *b, unsigned char code, size_t pc, int value)
@@ -1890,6 +1907,7 @@ static size_t reg_emit(db_reg_build_t *b, unsigned char code, size_t pc, int val
     op->code = code;
     op->pc = pc;
     op->dst = value ? b->registers++ : 0;
+    if (value) b->rtype[op->dst] = 0;
     return b->rp->count++;
 }
 
@@ -1899,6 +1917,7 @@ static db_reg_operand_t reg_register(size_t index)
     memset(&o, 0, sizeof(o));
     o.mode = RM_REG;
     o.index = index;
+    o.offset = index * sizeof(db_value_t);
     return o;
 }
 
@@ -1914,17 +1933,47 @@ static db_reg_operand_t reg_leaf(db_reg_build_t *b, size_t pc)
     o.want = (unsigned char)(ins->result_type == DB_INTEGER || ins->result_type == DB_BOOLEAN ?
                              ins->result_type : 255);
     if (ins->op == OP_COLUMN || ins->op == OP_SET_FIELD || ins->op == OP_GROUP || ins->op == OP_WINDOW ||
-        ins->op == OP_SLOT || ins->op == OP_OUTPUT) o.mode = RM_COLUMN;
-    else if (ins->op == OP_PARAM) o.mode = RM_PARAM;
-    else if (ins->op == OP_LITERAL) {
+        ins->op == OP_SLOT || ins->op == OP_OUTPUT) {
+        o.mode = RM_COLUMN;
+        o.check = 1;
+        o.offset = ins->index * sizeof(db_value_t);
+    } else if (ins->op == OP_PARAM) {
+        o.mode = RM_PARAM;
+        o.check = 1;
+        o.offset = ins->index * sizeof(db_parameter_t) + offsetof(db_parameter_t, value);
+    } else if (ins->op == OP_LITERAL) {
         /* integer_leaf and integer_range would hand any other literal back. */
         if ((ins->value.type != DB_NULL && ins->value.type != DB_INTEGER && ins->value.type != DB_BOOLEAN) ||
             (ins->value.type != DB_NULL && (int)ins->value.type != ins->result_type)) b->failed = 1;
         o.mode = RM_CONST;
         o.type = (unsigned char)ins->value.type;
         o.value = ins->value.u.basic.integer;
-    } else o.mode = RM_LEAF;
+        o.offset = pc * sizeof(db_instruction_t) + offsetof(db_instruction_t, value);
+    } else {
+        /* Any other leaf loads into a register where it occurs. */
+        size_t op;
+        o.mode = RM_LEAF;
+        op = reg_emit(b, RC_LEAF, pc, 1);
+        if (b->failed) return reg_register(0);
+        b->rp->ops[op].a = o;
+        if (o.want != 255) b->rtype[b->rp->ops[op].dst] = o.want;
+        return reg_register(b->rp->ops[op].dst);
+    }
     return o;
+}
+
+/* An operand whose INTEGER value needs no check against its declared type. */
+static int reg_plain(const db_reg_operand_t *o)
+{
+    return !o->check || o->want == DB_INTEGER;
+}
+
+/* An operand whose values are NULL or of the type. */
+static int reg_typed(const db_reg_build_t *b, const db_reg_operand_t *o, int type)
+{
+    if (o->mode == RM_CONST) return o->type == DB_NULL || (int)o->type == type;
+    if (o->mode == RM_REG) return (int)b->rtype[o->index] == type;
+    return o->check && (int)o->want == type;
 }
 
 static int reg_same_leaf(const db_reg_operand_t *x, const db_reg_operand_t *y)
@@ -1945,7 +1994,8 @@ static db_reg_operand_t reg_operator(db_reg_build_t *b, size_t pc, const db_reg_
     if (n < 1 || n > 2) { b->failed = 1; return reg_register(0); }
     ins = b->code + pc;
     code = n == 1 ? RC_UNARY : RC_BINARY;
-    if (n == 2 && ins->op >= OP_EQ && ins->op <= OP_GE && ins->result_type == DB_BOOLEAN)
+    if (n == 2 && (!reg_plain(&args[0]) || !reg_plain(&args[1]))) {
+    } else if (n == 2 && ins->op >= OP_EQ && ins->op <= OP_GE && ins->result_type == DB_BOOLEAN)
         code = (unsigned char)(RC_EQ + (ins->op - OP_EQ));
     else if (n == 2 && ins->result_type == DB_INTEGER) {
         switch (ins->op) {
@@ -1971,6 +2021,8 @@ static db_reg_operand_t reg_operator(db_reg_build_t *b, size_t pc, const db_reg_
     }
     op = reg_emit(b, code, pc, 1);
     if (b->failed) return reg_register(0);
+    /* The inline operators yield their declared type, as integer_apply does. */
+    if (code >= RC_ADD && code <= RC_NULLIF) b->rtype[b->rp->ops[op].dst] = (unsigned char)ins->result_type;
     b->rp->ops[op].a = args[0];
     if (n == 2) b->rp->ops[op].b = args[1];
     if (n == 2 && !b->level && args[0].mode != RM_REG && args[1].mode != RM_REG &&
@@ -2029,13 +2081,73 @@ static size_t reg_when(db_reg_build_t *b, db_reg_operand_t value, size_t count, 
     if (last && value.mode == RM_REG && last->dst == value.index && !reg_shared(b, b->rp->count - 1) &&
         ((last->code >= RC_EQ && last->code <= RC_GE) ||
          (last->code == RC_BINARY && b->code[last->pc].op >= OP_EQ && b->code[last->pc].op <= OP_GE))) {
-        last->compare = last->code;
-        last->code = RC_CMP_JUMP;
+        last->code = (unsigned char)(last->code == RC_BINARY ? RC_CMP_JUMP : RC_JEQ + (last->code - RC_EQ));
         return b->rp->count - 1;
     }
     jump = reg_emit(b, RC_JUMP_FALSE, pc, 0);
     if (!b->failed) b->rp->ops[jump].a = value;
     return jump;
+}
+
+/* A CASE whose tests past the first and whose values need no code of
+ * their own: every test reads values already computed, so each runs on
+ * every row and the result takes the first TRUE one's value without a
+ * data-dependent jump. jumps[i] is the i-th test, its value's move
+ * follows it, and the ELSE value's move is the last operation. */
+static void reg_select_case(db_reg_build_t *b, const size_t *jumps, size_t n, size_t result)
+{
+    db_reg_op_t *ops, *sel;
+    size_t first, i, k;
+    unsigned char code;
+    ops = b->rp->ops;
+    first = jumps[0];
+    if (!n || b->rp->count != first + 2 * n + 1) return;
+    for (i = 0; i < n; i++) {
+        code = ops[jumps[i]].code;
+        if (jumps[i] != first + 2 * i || ops[jumps[i] + 1].code != RC_MOVE_JUMP ||
+            !((code >= RC_JEQ && code <= RC_JGE) || code == RC_CMP_JUMP || code == RC_JUMP_FALSE ||
+              code == RC_JUMP_UNEQUAL)) return;
+    }
+    if (ops[first + 2 * n].code != RC_MOVE) return;
+    memcpy(b->scratch, ops + first, (2 * n + 1) * sizeof(ops[0]));
+    /* The ELSE value, then the WHENs from the last: the first TRUE one
+     * moves its value last. */
+    ops[first] = b->scratch[2 * n];
+    for (k = 0; k < n; k++) {
+        i = n - 1 - k;
+        sel = &ops[first + 1 + k];
+        *sel = b->scratch[2 * i];
+        code = sel->code;
+        sel->code = (unsigned char)(code >= RC_JEQ && code <= RC_JGE ? RC_SEQ + (code - RC_JEQ) :
+                                    code == RC_CMP_JUMP ? RC_SCMP : code == RC_JUMP_FALSE ? RC_STRUE : RC_SSAME);
+        sel->dst = result;
+        sel->target = 0;
+        sel->c = b->scratch[2 * i + 1].a;
+    }
+    b->rp->count = first + 1 + n;
+}
+
+/* A COALESCE whose arguments past the first need no code of their own:
+ * each later one fills the register while it is NULL. ends[i] is the
+ * jump after the i-th argument's move. */
+static void reg_select_coalesce(db_reg_build_t *b, const size_t *ends, size_t n, size_t result)
+{
+    db_reg_op_t *ops, *fill;
+    size_t i, first;
+    ops = b->rp->ops;
+    first = ends[0];
+    if (n < 2 || b->rp->count != first + 2 * n - 1) return;
+    for (i = 1; i < n; i++)
+        if (ends[i] != first + 2 * i || ops[ends[i] - 1].code != RC_MOVE) return;
+    for (i = 1; i < n; i++) {
+        fill = &ops[first + i - 1];
+        *fill = ops[ends[i] - 1];
+        fill->c = fill->a;
+        fill->code = RC_IFNULL;
+        fill->dst = result;
+        fill->target = 0;
+    }
+    b->rp->count = first + n - 1;
 }
 
 /* The subtree at pc, as integer_node walks it. */
@@ -2044,7 +2156,8 @@ static db_reg_operand_t reg_node(db_reg_build_t *b, size_t pc, size_t depth)
     const db_operand_links_t *links;
     const db_instruction_t *ins;
     db_reg_operand_t args[2], test, value;
-    size_t child, arm, result, jump, ends[REG_LIMIT], n, i, count;
+    size_t child, arm, result, jump, ends[REG_LIMIT], jumps[REG_LIMIT], n, i, count;
+    int typed;
     links = b->p->links;
     if (b->failed || depth > 32) { b->failed = 1; return reg_register(0); }
     if (links[pc].plain) return reg_range(b, links[pc].first, pc);
@@ -2053,10 +2166,14 @@ static db_reg_operand_t reg_node(db_reg_build_t *b, size_t pc, size_t depth)
     if (ins->op == OP_CASE || ins->op == OP_SIMPLE_CASE || ins->op == OP_COALESCE) {
         if (b->registers == REG_LIMIT) { b->failed = 1; return reg_register(0); }
         result = b->registers++;
+        b->rtype[result] = 0;
         n = 0;
+        /* Whether every value the result takes has its type already. */
+        typed = 1;
         if (ins->op == OP_COALESCE) {
             for (; child != DB_NONE && !b->failed; child = links[child].sibling) {
                 value = reg_node(b, child, depth + 1);
+                typed &= reg_typed(b, &value, ins->result_type);
                 reg_move(b, result, value, child, RC_MOVE);
                 jump = reg_emit(b, RC_JUMP_NOT_NULL, pc, 0);
                 if (b->failed) break;
@@ -2083,8 +2200,10 @@ static db_reg_operand_t reg_node(db_reg_build_t *b, size_t pc, size_t depth)
                 /* Past the first test, code runs on some paths only. */
                 if (!n) b->level++;
                 value = reg_node(b, arm, depth + 1);
+                typed &= reg_typed(b, &value, ins->result_type);
                 i = reg_move(b, result, value, arm, RC_MOVE_JUMP);
                 if (b->failed) break;
+                jumps[n] = jump;
                 ends[n++] = i;
                 b->rp->ops[jump].target = b->rp->count;
                 child = links[arm].sibling;
@@ -2093,13 +2212,19 @@ static db_reg_operand_t reg_node(db_reg_build_t *b, size_t pc, size_t depth)
             else if (!b->failed) {
                 if (!n) b->level++;
                 value = reg_node(b, child, depth + 1);
+                typed &= reg_typed(b, &value, ins->result_type);
                 reg_move(b, result, value, child, RC_MOVE);
             }
         }
         if (n) b->level--;
         for (i = 0; i < n && !b->failed; i++) b->rp->ops[ends[i]].target = b->rp->count;
-        i = reg_emit(b, RC_CHECK, pc, 0);
-        if (!b->failed) b->rp->ops[i].a = reg_register(result);
+        if (!b->failed && ins->op == OP_COALESCE) reg_select_coalesce(b, ends, n, result);
+        else if (!b->failed) reg_select_case(b, jumps, n, result);
+        if (!typed) {
+            i = reg_emit(b, RC_CHECK, pc, 0);
+            if (!b->failed) b->rp->ops[i].a = reg_register(result);
+        }
+        b->rtype[result] = (unsigned char)ins->result_type;
         return reg_register(result);
     }
     for (n = 0; child != DB_NONE && !b->failed; n++, child = links[child].sibling) {
@@ -2163,166 +2288,211 @@ void db_program_uncompile(db_t *db, db_program_t *p)
     p->regs = NULL;
 }
 
-/* An operand as integer_leaf reads a leaf, with integer_range's check of
- * its type against the leaf's declared one. */
-#define REG_LOAD(o, VAL, TYP) do { \
-        const db_value_t *x_; \
-        if ((o)->mode == RM_REG) { VAL = v[(o)->index]; TYP = t[(o)->index]; break; } \
-        if ((o)->mode == RM_CONST) { VAL = (o)->value; TYP = (o)->type; break; } \
-        if ((o)->mode == RM_COLUMN) x_ = row + (o)->index; \
-        else if ((o)->mode == RM_PARAM) x_ = &params[(o)->index].value; \
-        else { \
-            if (!integer_leaf(s, code + (o)->pc, row, &VAL, &TYP)) return 0; \
-            if (TYP != DB_NULL && TYP != (o)->want) return 0; \
-            break; \
-        } \
-        TYP = (unsigned char)x_->type; \
-        VAL = x_->u.basic.integer; \
-        if (TYP != DB_NULL && TYP != (o)->want) return 0; \
+/* An operand's value, at its offset from its kind's base. */
+#define REG_AT(o) ((const db_value_t *)(base[(o)->mode] + (o)->offset))
+/* integer_range's check of a leaf's type against its declared one. */
+#define REG_CHECKED(o, x) (!(o)->check || (x)->type == DB_NULL || (int)(x)->type == (int)(o)->want)
+#define REG_PUT(op, VAL, TYP) do { \
+        db_value_t *r_ = regs + (op)->dst; \
+        r_->type = (db_type_t)(TYP); \
+        r_->u.basic.integer = (VAL); \
     } while (0)
-
+/* Both operands as INTEGERs in a and b; other values take the general
+ * step after the switch. */
 #define REG_INTS(op) \
-    REG_LOAD(&(op)->a, a, ta); \
-    REG_LOAD(&(op)->b, b, tb); \
-    if (ta != DB_INTEGER || tb != DB_INTEGER) goto binary
+    x = REG_AT(&(op)->a); \
+    y = REG_AT(&(op)->b); \
+    if (x->type != DB_INTEGER || y->type != DB_INTEGER) break; \
+    a = x->u.basic.integer; \
+    b = y->u.basic.integer
+#define REG_GO(op) (op = rp->ops + (op)->target - 1)
 
-#define REG_SET(op, value, type) do { v[(op)->dst] = (value); t[(op)->dst] = (type); } while (0)
-
-int db_reg_run(db_stmt_t *s, const db_program_t *p, const void *compiled, const db_value_t *row,
-               long *out, unsigned char *out_type, db_status_t *status)
+db_status_t db_reg_run(db_stmt_t *s, const db_program_t *p, const void *compiled, const db_value_t *row,
+                       db_value_t *out)
 {
     const db_reg_program_t *rp;
-    long v[REG_LIMIT], a, b, r, args[2];
-    unsigned char t[REG_LIMIT], ta, tb, types[2];
+    db_value_t regs[REG_LIMIT], *d;
+    const char *base[4];
+    const db_value_t *x, *y, *z;
+    long a, b, args[2], m;
+    unsigned char types[2];
+    int take;
     const db_instruction_t *code;
-    const db_parameter_t *params;
     const db_reg_op_t *op, *end;
+    db_status_t status;
+#if LONG_MAX > 2147483647L
+    long r;
+#endif
     rp = (const db_reg_program_t *)compiled;
     code = (const db_instruction_t *)DB_VDATA(&p->code);
-    params = (const db_parameter_t *)DB_VDATA(&s->parameters);
+    base[RM_REG] = (const char *)regs;
+    base[RM_COLUMN] = (const char *)row;
+    base[RM_CONST] = (const char *)code;
+    base[RM_PARAM] = (const char *)DB_VDATA(&s->parameters);
     end = rp->ops + rp->count;
     for (op = rp->ops; op < end; op++) {
         switch (op->code) {
-        case RC_EQ: REG_INTS(op); REG_SET(op, a == b, DB_BOOLEAN); continue;
-        case RC_NE: REG_INTS(op); REG_SET(op, a != b, DB_BOOLEAN); continue;
-        case RC_LT: REG_INTS(op); REG_SET(op, a < b, DB_BOOLEAN); continue;
-        case RC_LE: REG_INTS(op); REG_SET(op, a <= b, DB_BOOLEAN); continue;
-        case RC_GT: REG_INTS(op); REG_SET(op, a > b, DB_BOOLEAN); continue;
-        case RC_GE: REG_INTS(op); REG_SET(op, a >= b, DB_BOOLEAN); continue;
+        case RC_JEQ: REG_INTS(op); if (a != b) REG_GO(op); continue;
+        case RC_JNE: REG_INTS(op); if (a == b) REG_GO(op); continue;
+        case RC_JLT: REG_INTS(op); if (a >= b) REG_GO(op); continue;
+        case RC_JLE: REG_INTS(op); if (a > b) REG_GO(op); continue;
+        case RC_JGT: REG_INTS(op); if (a <= b) REG_GO(op); continue;
+        case RC_JGE: REG_INTS(op); if (a < b) REG_GO(op); continue;
+        case RC_EQ: REG_INTS(op); REG_PUT(op, a == b, DB_BOOLEAN); continue;
+        case RC_NE: REG_INTS(op); REG_PUT(op, a != b, DB_BOOLEAN); continue;
+        case RC_LT: REG_INTS(op); REG_PUT(op, a < b, DB_BOOLEAN); continue;
+        case RC_LE: REG_INTS(op); REG_PUT(op, a <= b, DB_BOOLEAN); continue;
+        case RC_GT: REG_INTS(op); REG_PUT(op, a > b, DB_BOOLEAN); continue;
+        case RC_GE: REG_INTS(op); REG_PUT(op, a >= b, DB_BOOLEAN); continue;
 #if LONG_MAX > 2147483647L
         /* INTEGERs are 32-bit: a wider long holds any sum or product. */
         case RC_ADD:
             REG_INTS(op);
             r = a + b;
-            if (r < DB_INTEGER_MIN || r > DB_INTEGER_MAX) goto binary;
-            REG_SET(op, r, DB_INTEGER);
+            if (r < DB_INTEGER_MIN || r > DB_INTEGER_MAX) break;
+            REG_PUT(op, r, DB_INTEGER);
             continue;
         case RC_SUB:
             REG_INTS(op);
             r = a - b;
-            if (r < DB_INTEGER_MIN || r > DB_INTEGER_MAX) goto binary;
-            REG_SET(op, r, DB_INTEGER);
+            if (r < DB_INTEGER_MIN || r > DB_INTEGER_MAX) break;
+            REG_PUT(op, r, DB_INTEGER);
             continue;
         case RC_MUL:
             REG_INTS(op);
             r = a * b;
-            if (r < DB_INTEGER_MIN || r > DB_INTEGER_MAX) goto binary;
-            REG_SET(op, r, DB_INTEGER);
+            if (r < DB_INTEGER_MIN || r > DB_INTEGER_MAX) break;
+            REG_PUT(op, r, DB_INTEGER);
             continue;
 #endif
         case RC_DIV:
             REG_INTS(op);
-            if (!TRUNCATING_DIVISION || b == 0 || (a == DB_INTEGER_MIN && b == -1)) goto binary;
-            REG_SET(op, a / b, DB_INTEGER);
+            if (!TRUNCATING_DIVISION || b == 0 || (a == DB_INTEGER_MIN && b == -1)) break;
+            REG_PUT(op, a / b, DB_INTEGER);
             continue;
         case RC_REM:
             REG_INTS(op);
-            if (!TRUNCATING_DIVISION || b == 0 || b == -1) goto binary;
-            REG_SET(op, a % b, DB_INTEGER);
-            continue;
-        case RC_CMP_JUMP:
-            REG_LOAD(&op->a, a, ta);
-            REG_LOAD(&op->b, b, tb);
-            if (ta == DB_INTEGER && tb == DB_INTEGER && op->compare != RC_BINARY) {
-                switch (op->compare) {
-                case RC_EQ: r = a == b; break;
-                case RC_NE: r = a != b; break;
-                case RC_LT: r = a < b; break;
-                case RC_LE: r = a <= b; break;
-                case RC_GT: r = a > b; break;
-                default: r = a >= b; break;
-                }
-            } else {
-                args[0] = a; args[1] = b;
-                types[0] = ta; types[1] = tb;
-                if (!integer_apply(s, code + op->pc, args, types, status)) return 0;
-                if (*status != DB_OK) return 1;
-                r = types[0] == DB_BOOLEAN && args[0];
-            }
-            if (!r) op = rp->ops + op->target - 1;
+            if (!TRUNCATING_DIVISION || b == 0 || b == -1) break;
+            REG_PUT(op, a % b, DB_INTEGER);
             continue;
         case RC_NULLIF:
-            REG_LOAD(&op->a, a, ta);
-            REG_LOAD(&op->b, b, tb);
-            if (ta != DB_NULL && tb != DB_NULL) {
-                if (ta != tb) return 0;
-                if (a == b) ta = DB_NULL;
+            x = REG_AT(&op->a);
+            y = REG_AT(&op->b);
+            if (x->type == DB_INTEGER && y->type == DB_INTEGER) {
+                if (x->u.basic.integer == y->u.basic.integer) REG_PUT(op, 0, DB_NULL);
+                else REG_PUT(op, x->u.basic.integer, DB_INTEGER);
+                continue;
             }
-            if (ta != DB_NULL && ta != DB_INTEGER) return 0;
-            REG_SET(op, a, ta);
-            continue;
-        case RC_BINARY:
-            REG_LOAD(&op->a, a, ta);
-            REG_LOAD(&op->b, b, tb);
-        binary:
-            args[0] = a; args[1] = b;
-            types[0] = ta; types[1] = tb;
-            if (!integer_apply(s, code + op->pc, args, types, status)) return 0;
-            if (*status != DB_OK) return 1;
-            REG_SET(op, args[0], types[0]);
-            continue;
-        case RC_UNARY:
-            REG_LOAD(&op->a, a, ta);
-            args[0] = a;
-            types[0] = ta;
-            if (!integer_apply(s, code + op->pc, args, types, status)) return 0;
-            if (*status != DB_OK) return 1;
-            REG_SET(op, args[0], types[0]);
+            if (!REG_CHECKED(&op->a, x) || !REG_CHECKED(&op->b, y)) return DB_DONE;
+            types[0] = (unsigned char)x->type;
+            if (x->type != DB_NULL && y->type != DB_NULL) {
+                if (x->type != y->type) return DB_DONE;
+                if (x->u.basic.integer == y->u.basic.integer) types[0] = DB_NULL;
+            }
+            if (types[0] != DB_NULL && types[0] != DB_INTEGER) return DB_DONE;
+            REG_PUT(op, x->u.basic.integer, types[0]);
             continue;
         case RC_MOVE:
-            REG_LOAD(&op->a, a, ta);
-            REG_SET(op, a, ta);
+            x = REG_AT(&op->a);
+            if (!REG_CHECKED(&op->a, x)) return DB_DONE;
+            REG_PUT(op, x->u.basic.integer, x->type);
             continue;
         case RC_MOVE_JUMP:
-            REG_LOAD(&op->a, a, ta);
-            REG_SET(op, a, ta);
-            op = rp->ops + op->target - 1;
+            x = REG_AT(&op->a);
+            if (!REG_CHECKED(&op->a, x)) return DB_DONE;
+            REG_PUT(op, x->u.basic.integer, x->type);
+            REG_GO(op);
             continue;
         case RC_JUMP_FALSE:
-            REG_LOAD(&op->a, a, ta);
-            if (!(ta == DB_BOOLEAN && a)) op = rp->ops + op->target - 1;
+            x = REG_AT(&op->a);
+            if (!REG_CHECKED(&op->a, x)) return DB_DONE;
+            if (!(x->type == DB_BOOLEAN && x->u.basic.integer)) REG_GO(op);
             continue;
         case RC_JUMP_UNEQUAL:
-            REG_LOAD(&op->a, a, ta);
-            REG_LOAD(&op->b, b, tb);
-            if (ta != DB_NULL && tb != DB_NULL && ta != tb) return 0;
-            if (!(ta != DB_NULL && tb != DB_NULL && a == b)) op = rp->ops + op->target - 1;
+            x = REG_AT(&op->a);
+            y = REG_AT(&op->b);
+            if (!REG_CHECKED(&op->a, x) || !REG_CHECKED(&op->b, y)) return DB_DONE;
+            if (x->type != DB_NULL && y->type != DB_NULL && x->type != y->type) return DB_DONE;
+            if (!(x->type != DB_NULL && y->type != DB_NULL && x->u.basic.integer == y->u.basic.integer))
+                REG_GO(op);
             continue;
         case RC_JUMP_NOT_NULL:
-            if (t[op->a.index] != DB_NULL) op = rp->ops + op->target - 1;
+            if (regs[op->a.index].type != DB_NULL) REG_GO(op);
             continue;
         case RC_JUMP:
-            op = rp->ops + op->target - 1;
+            REG_GO(op);
             continue;
-        default: /* RC_CHECK */
-            ta = t[op->a.index];
-            if (ta != DB_NULL && (int)ta != code[op->pc].result_type) return 0;
+        case RC_CHECK:
+            x = regs + op->a.index;
+            if (x->type != DB_NULL && (int)x->type != code[op->pc].result_type) return DB_DONE;
+            continue;
+        case RC_LEAF:
+            if (!integer_leaf(s, code + op->a.pc, row, &a, &types[0])) return DB_DONE;
+            if (types[0] != DB_NULL && types[0] != op->a.want) return DB_DONE;
+            REG_PUT(op, a, types[0]);
+            continue;
+        case RC_SEQ: REG_INTS(op); take = a == b; goto pick;
+        case RC_SNE: REG_INTS(op); take = a != b; goto pick;
+        case RC_SLT: REG_INTS(op); take = a < b; goto pick;
+        case RC_SLE: REG_INTS(op); take = a <= b; goto pick;
+        case RC_SGT: REG_INTS(op); take = a > b; goto pick;
+        case RC_SGE: REG_INTS(op); take = a >= b; goto pick;
+        case RC_STRUE:
+            x = REG_AT(&op->a);
+            if (!REG_CHECKED(&op->a, x)) return DB_DONE;
+            take = x->type == DB_BOOLEAN && x->u.basic.integer;
+            goto pick;
+        case RC_SSAME:
+            x = REG_AT(&op->a);
+            y = REG_AT(&op->b);
+            if (!REG_CHECKED(&op->a, x) || !REG_CHECKED(&op->b, y)) return DB_DONE;
+            if (x->type != DB_NULL && y->type != DB_NULL && x->type != y->type) return DB_DONE;
+            take = x->type != DB_NULL && y->type != DB_NULL && x->u.basic.integer == y->u.basic.integer;
+            goto pick;
+        case RC_IFNULL:
+            take = regs[op->dst].type == DB_NULL;
+            goto pick;
+        default: /* RC_UNARY, RC_BINARY, RC_CMP_JUMP, RC_SCMP */
+            break;
+        }
+        /* The general step: integer_apply on operands integer_range has
+         * checked; a comparison deciding a WHEN jumps unless TRUE. */
+        x = REG_AT(&op->a);
+        if (!REG_CHECKED(&op->a, x)) return DB_DONE;
+        args[0] = x->u.basic.integer;
+        types[0] = (unsigned char)x->type;
+        if (op->code != RC_UNARY) {
+            y = REG_AT(&op->b);
+            if (!REG_CHECKED(&op->b, y)) return DB_DONE;
+            args[1] = y->u.basic.integer;
+            types[1] = (unsigned char)y->type;
+        }
+        status = DB_OK;
+        if (!integer_apply(s, code + op->pc, args, types, &status)) return DB_DONE;
+        if (status != DB_OK) return status;
+        if (op->code < RC_SEQ) {
+            if (op->code == RC_CMP_JUMP || op->code >= RC_JEQ) {
+                if (!(types[0] == DB_BOOLEAN && args[0])) REG_GO(op);
+            } else REG_PUT(op, args[0], types[0]);
             continue;
         }
+        take = types[0] == DB_BOOLEAN && args[0];
+    pick:
+        /* The register takes c's value when take is 1, without a jump. */
+        z = REG_AT(&op->c);
+        if (!REG_CHECKED(&op->c, z)) return DB_DONE;
+        d = regs + op->dst;
+        m = -(long)take;
+        d->u.basic.integer = (z->u.basic.integer & m) | (d->u.basic.integer & ~m);
+        d->type = (db_type_t)(((int)z->type & (int)m) | ((int)d->type & ~(int)m));
     }
-    *out = v[rp->result];
-    *out_type = t[rp->result];
-    return 1;
+    x = regs + rp->result;
+    db_value_clear(out);
+    if (x->type != DB_NULL) {
+        out->type = x->type;
+        out->u.basic.integer = x->u.basic.integer;
+    }
+    return DB_OK;
 }
 
 static int eval_integer(db_stmt_t *s, const db_program_t *p, const db_value_t *row,
@@ -2337,8 +2507,15 @@ static int eval_integer(db_stmt_t *s, const db_program_t *p, const db_value_t *r
     n = ds_vec_size(&p->code);
     rp = p->regs == (void *)p ? NULL : p->regs ? (const db_reg_program_t *)p->regs :
          reg_compile(s, (db_program_t *)p);
-    if (rp) done = db_reg_run(s, p, rp, row, &v, &t, status);
-    else done = p->links ? integer_node(s, p, row, n - 1, &v, &t, status) :
+    if (rp) {
+        *status = db_reg_run(s, p, rp, row, out);
+        if (*status == DB_DONE) {
+            *status = DB_OK;
+            return 0;
+        }
+        return 1;
+    }
+    done = p->links ? integer_node(s, p, row, n - 1, &v, &t, status) :
                 integer_range(s, (const db_instruction_t *)ds_vec_data((ds_vec_t *)&p->code), 0, n - 1, row,
                               &v, &t, status);
     if (!done || *status != DB_OK) return done;
@@ -2397,34 +2574,30 @@ static int reg_single(db_stmt_t *s, const db_reg_op_t *op, const db_value_t *row
 
 /* A lone column or other leaf, the most common program, without the
  * general interpreter's frame. */
+/* A program of more than one instruction: compiled INTEGER code as
+ * eval_integer runs it, else the interpreter. Apart from db_eval, whose
+ * lone leaves then need no frame of this size. */
+db_status_t db_eval_compound(db_stmt_t *stmt, const db_program_t *program,
+                             const db_value_t *row, db_value_t *out)
+{
+    if (program->regs && program->regs != (const void *)program) {
+        const db_reg_program_t *rp;
+        db_status_t status;
+        rp = (const db_reg_program_t *)program->regs;
+        if (rp->count == 1 && rp->ops[0].code >= RC_ADD && rp->ops[0].code <= RC_REM &&
+            reg_single(stmt, rp->ops, row, out)) return DB_OK;
+        status = db_reg_run(stmt, program, rp, row, out);
+        if (status != DB_DONE) return status;
+    }
+    return db_eval_program(stmt, program, row, out);
+}
+
 db_status_t db_eval(db_stmt_t *stmt, const db_program_t *program,
                      const db_value_t *row, db_value_t *out)
 {
     const db_instruction_t *ins;
     const db_value_t *x;
-    if (DB_VSIZE(&program->code) != 1) {
-        if (program->regs && program->regs != (const void *)program) {
-            /* A compiled INTEGER program, as eval_integer runs it. */
-            const db_reg_program_t *rp;
-            long v;
-            unsigned char t;
-            db_status_t status;
-            rp = (const db_reg_program_t *)program->regs;
-            if (rp->count == 1 && rp->ops[0].code >= RC_ADD && rp->ops[0].code <= RC_REM &&
-                reg_single(stmt, rp->ops, row, out)) return DB_OK;
-            status = DB_OK;
-            if (db_reg_run(stmt, program, program->regs, row, &v, &t, &status)) {
-                if (status != DB_OK) return status;
-                db_value_clear(out);
-                if (t != DB_NULL) {
-                    out->type = (db_type_t)t;
-                    out->u.basic.integer = v;
-                }
-                return DB_OK;
-            }
-        }
-        return db_eval_program(stmt, program, row, out);
-    }
+    if (DB_VSIZE(&program->code) != 1) return db_eval_compound(stmt, program, row, out);
     ins = (const db_instruction_t *)DB_VDATA(&program->code);
     switch (ins->op) {
     case OP_COLUMN: case OP_SET_FIELD: case OP_GROUP: case OP_WINDOW: case OP_SLOT: case OP_OUTPUT:

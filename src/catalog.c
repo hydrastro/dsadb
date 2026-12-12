@@ -80,8 +80,7 @@ void db_undo_schema(db_t *db, db_change_t *change)
 db_status_t db_truncate_table(db_t *db, db_change_t *change)
 {
     db_table_contents_t *old;
-    ds_rh_map_config_t config;
-    ds_rh_map_t index;
+    db_keymap_t index;
     db_table_t *t;
     t = change->table;
     if (db_referenced_by_other(db, t))
@@ -93,13 +92,12 @@ db_status_t db_truncate_table(db_t *db, db_change_t *change)
     }
     old = (db_table_contents_t *)db_alloc(db, sizeof(*old));
     if (!old) goto failed;
-    db_key_config(db, &config);
-    if (ds_rh_map_init(&index, &config, 0) != DS_OK) {
+    if (db_keymap_init(&index, db) != DS_OK) {
         db_free(db, old);
         goto failed;
     }
     if (db_unique_swap_empty(db, t, &old->unique_maps) != DB_OK) {
-        ds_rh_map_destroy(&index);
+        db_keymap_destroy(&index);
         db_free(db, old);
         goto failed;
     }
@@ -107,7 +105,7 @@ db_status_t db_truncate_table(db_t *db, db_change_t *change)
     old->index_count = ds_vec_size(&t->indexes);
     if (db_index_swap_empty(db, t, &old->index_chains) != DB_OK) {
         db_unique_restore(db, t, old->unique_maps, old->unique_count, 0);
-        ds_rh_map_destroy(&index);
+        db_keymap_destroy(&index);
         db_free(db, old);
         goto failed;
     }
@@ -148,7 +146,7 @@ void db_finish_truncate(db_t *db, db_change_t *change, int commit)
             db_row_destroy(db, slot->row, ds_vec_size(&t->columns));
         }
         ds_vec_destroy(&old->rows);
-        ds_rh_map_destroy(&old->index);
+        db_keymap_destroy(&old->index);
         db_unique_restore(db, t, old->unique_maps, old->unique_count, 1);
         db_index_restore(db, t, old->index_chains, old->index_count, 1);
     } else {
@@ -156,7 +154,7 @@ void db_finish_truncate(db_t *db, db_change_t *change, int commit)
         db_index_restore(db, t, old->index_chains, old->index_count, 0);
         /* Later inserts have been undone before this journal entry. */
         ds_vec_destroy(&t->rows);
-        ds_rh_map_destroy(&t->index);
+        db_keymap_destroy(&t->index);
         t->rows = old->rows;
         t->index = old->index;
         t->last_id = old->last_id;
@@ -216,11 +214,11 @@ static db_status_t check_resident_rows(db_t *db, db_table_t *table)
         if (table->primary == DB_NONE) continue;
         if (!db_primary_key(&slot->row[table->primary], &key))
             return db_fail(db, DB_CORRUPT, 0, "invalid primary key");
-        position = (size_t *)ds_rh_map_get(&table->index, &key);
+        position = db_keymap_get(&table->index, &key);
         if (!position || *position != i)
             return db_fail(db, DB_CORRUPT, 0, "primary key points to the wrong row");
     }
-    if (holes != table->holes || ds_rh_map_size(&table->index) !=
+    if (holes != table->holes || db_keymap_size(&table->index) !=
         (table->primary == DB_NONE ? 0 : count - holes))
         return db_fail(db, DB_CORRUPT, 0, "row or primary-key index count mismatch");
     return db_key_order_check(db, table);
@@ -353,8 +351,18 @@ static db_status_t rebuild(db_t *db, db_table_t *t, db_column_change_t *c, int a
                 slot.row[add || j < cell ? j : j - 1] = old->row[j];
             }
             if (add) {
+                db_value_t fresh;
+                char uuid[37];
                 col = (db_column_t *)ds_vec_back(&columns);
-                status = db_copy_cell(db, col, fill, &slot.row[width]);
+                fresh = *fill;
+                if (db_uuid_default(col)) {
+                    /* DEFAULT GEN_RANDOM_UUID(): a UUID of its own per row. */
+                    db_uuid_format(db, uuid);
+                    fresh.type = DB_TEXT;
+                    fresh.u.basic.text.data = uuid;
+                    fresh.u.basic.text.size = 36;
+                }
+                status = db_copy_cell(db, col, &fresh, &slot.row[width]);
                 if (status != DB_OK) {
                     db_free(db, slot.row);
                     free_rows(db, &rows, width, 0);
@@ -632,7 +640,10 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
             db_value_t value;
             db_value_clear(&value);
             status = DB_OK;
-            if (definition->clock_default && definition->type != col->type &&
+            if (definition->clock_default && definition->type == DB_TEXT) {
+                if (col->type != DB_TEXT || (col->char_limit > 0 && col->char_limit < 36))
+                    status = db_fail(db, DB_TYPE, 0, "a UUID default needs a character column of 36 or more");
+            } else if (definition->clock_default && definition->type != col->type &&
                 db_zoneless(col->type) != definition->type)
                 status = db_fail(db, DB_TYPE, 0, "current time default must match column type");
             if (status == DB_OK && !definition->clock_default)

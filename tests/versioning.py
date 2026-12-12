@@ -380,7 +380,7 @@ def fixed(library):
     case("SELECT COUNT(*) FROM account FOR SYSTEM_TIME BETWEEN %s OR %s" % (lit(1), lit(2)), "expected SQL keyword")
     case("SELECT COUNT(*) FROM account FOR SYSTEM_TIME BETWEEN %s AND %s AND TRUE" % (lit(1), lit(2)),
          "unsupported clause")
-    case("SELECT COUNT(*) FROM account FOR PORTION OF validity", "expected SQL keyword")
+    case("SELECT COUNT(*) FROM account FOR PORTION OF validity", "unsupported clause")
     case("CREATE TABLE plain (a INTEGER)", [])
     case("SELECT COUNT(*) FROM plain JOIN account FOR SYSTEM_TIME AS OF TIMESTAMP '2024-01-01 00:00:00' + "
          "CAST(ROW_ID(plain) AS INTEGER) * INTERVAL '1' SECOND ON TRUE", "FOR SYSTEM_TIME bounds cannot read rows")

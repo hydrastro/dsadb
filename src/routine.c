@@ -1159,12 +1159,39 @@ db_status_t db_call_prepare(db_stmt_t *s)
     size_t i, outs;
     key = s->call_name;
     found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
-    if (!found || !db_is_procedure(*found)) return db_fail(s->db, DB_NOT_FOUND, 0, "unknown procedure");
-    status = db_routine_parse(s->db, (*found)->view_text, 0, &r);
-    if (status != DB_OK) return status;
-    if (r.count != s->call_count) {
-        db_routine_free(s->db, &r);
-        return db_fail(s->db, DB_TYPE, 0, "wrong number of arguments for the procedure");
+    if ((!found || !db_is_procedure(*found)) && !s->db->overloads)
+        return db_fail(s->db, DB_NOT_FOUND, 0, "unknown procedure");
+    status = found && db_is_procedure(*found) ? db_routine_parse(s->db, (*found)->view_text, 0, &r) : DB_NOT_FOUND;
+    if (status != DB_OK && status != DB_NOT_FOUND) return status;
+    if (status == DB_NOT_FOUND || r.count != s->call_count) {
+        /* Overloads (T341): procedures of the name differ in how many
+         * parameters they take. */
+        char overload[64];
+        unsigned n;
+        if (status == DB_OK) db_routine_free(s->db, &r);
+        status = DB_NOT_FOUND;
+        for (n = 2; s->db->overloads && n <= DB_MAX_OVERLOADS && status == DB_NOT_FOUND; n++) {
+            if (!db_overload_key(s->call_name, n, overload)) break;
+            key = overload;
+            found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+            if (!found || !db_is_procedure(*found)) continue;
+            status = db_routine_parse(s->db, (*found)->view_text, 0, &r);
+            if (status != DB_OK) return status;
+            if (r.count == s->call_count) {
+                s->call_name = db_arena_copy(s, overload, strlen(overload));
+                if (!s->call_name) { db_routine_free(s->db, &r); return db_alloc_error(s->db); }
+            } else {
+                db_routine_free(s->db, &r);
+                status = DB_NOT_FOUND;
+            }
+        }
+        if (status != DB_OK) {
+            key = s->call_name;
+            found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+            return found && db_is_procedure(*found) ?
+                db_fail(s->db, DB_TYPE, 0, "wrong number of arguments for the procedure") :
+                db_fail(s->db, DB_NOT_FOUND, 0, "unknown procedure");
+        }
     }
     /* Named arguments (T521) take their parameters' positions; the parser
      * checked that they follow the positional ones and differ. */

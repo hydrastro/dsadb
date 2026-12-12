@@ -142,7 +142,10 @@ def fixed(engine):
         ("SELECT 1 MATCH (1, 2)", (-4, "MATCH needs a table subquery")),
         ("SELECT 1 + 1 MATCH (SELECT a FROM t), 2 * 2 MATCH (SELECT a FROM t)", [(True, False)]),
         ("SELECT 1 MATCH UNIQUE", -4),
-        ("CREATE TABLE c (x INTEGER CHECK (x MATCH (SELECT a FROM t)))", -5),
+        # A CHECK may use MATCH over another table (F671).
+        ("CREATE TABLE c (x INTEGER CHECK (x MATCH (SELECT a FROM t)))", []),
+        ("INSERT INTO c VALUES (NULL), ((SELECT MIN(a) FROM t))", []),
+        ("INSERT INTO c VALUES (-12345)", -8),
     ]
     for sql, expected in cases:
         got = engine.run(sql)

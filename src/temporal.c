@@ -50,6 +50,16 @@ static void decode_date(long ordinal, long *year, long *month, long *day)
     *day = ordinal + 1;
 }
 
+int db_encode_date(long y, long m, long d, long *ordinal)
+{
+    return encode_date(y, m, d, ordinal);
+}
+
+void db_decode_date(long ordinal, long *year, long *month, long *day)
+{
+    decode_date(ordinal, year, month, day);
+}
+
 static int encode_time(long h, long m, long s, long us, db_temporal_t *v)
 {
     if (h < 0 || h > 23 || m < 0 || m > 59 || s < 0 || s > 59 ||

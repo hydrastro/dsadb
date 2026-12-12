@@ -55,7 +55,7 @@ void db_undo_to(db_t *db, size_t count)
                 t->last_id--;
                 if (t->primary != DB_NONE) {
                     db_primary_key(&slot.row[t->primary],&key);
-                    ds_rh_map_remove(&t->index, &key, NULL);
+                    db_keymap_remove(&t->index, &key, NULL);
                 }
                 if (slot.row) db_unique_remove(t, slot.row, ds_vec_size(&t->rows));
                 db_row_destroy(db, slot.row, ds_vec_size(&t->columns));
@@ -77,7 +77,7 @@ void db_clear_table(db_t *db, db_table_t *t)
         db_row_destroy(db, db_slot(t, i)->row, ds_vec_size(&t->columns));
     ds_vec_clear(&t->rows);
     t->holes = 0;
-    ds_rh_map_clear(&t->index);
+    db_keymap_clear(&t->index);
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
         if (!u->overlaps) ds_swiss_map_clear(&u->map);
@@ -177,6 +177,12 @@ db_status_t db_control(db_stmt_t *stmt)
         return DB_OK;
     }
     if (stmt->kind == ST_SET_SCHEMA) return db_set_schema(db, stmt->cursor_name);
+    if (stmt->kind == ST_LOCK) {
+        /* PostgreSQL's LOCK holds until the transaction ends: it needs one. */
+        if (!db->transaction && !stmt->lock_any)
+            return db_fail_state(db, "25P01", DB_STATE, 0, "LOCK TABLE can only be used in transaction blocks");
+        return DB_OK;
+    }
     if (stmt->kind == ST_AUTHORIZATION) return db_authorization(stmt);
     if (stmt->kind == ST_SET_AUTHORIZATION) {
         /* SET SESSION AUTHORIZATION and SET ROLE (19.2, 19.3) change whose

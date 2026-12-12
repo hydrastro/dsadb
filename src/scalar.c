@@ -46,6 +46,49 @@ int db_unify_types(int *type, int other)
     return other == DB_UNKNOWN || *type == other;
 }
 
+/* How far an argument's type is from a parameter's (T341): 0 the same,
+ * then wider numbers, then other types an assignment accepts; -1 when an
+ * assignment does not. */
+static int numeric_rank(int type)
+{
+    return type == DB_INTEGER ? 1 : type == DB_BIGINT ? 2 : type == DB_DECIMAL ? 3 : 4;
+}
+
+static int type_distance(int actual, int formal)
+{
+    if (actual == DB_NULL || actual == DB_UNKNOWN) return 1;
+    if (actual == formal) return 0;
+    if (!db_can_assign_type(actual, formal)) return -1;
+    if (db_is_numeric(actual) && db_is_numeric(formal))
+        return numeric_rank(formal) > numeric_rank(actual) ? 1 + numeric_rank(formal) - numeric_rank(actual) :
+                                                             8 + numeric_rank(actual) - numeric_rank(formal);
+    return 6;
+}
+
+const db_call_t *db_overload(const db_call_t *call, const db_value_t *args)
+{
+    const db_call_t *c, *best;
+    size_t i;
+    int score, best_score, d;
+    if (!call->first_overload || !call->first_overload->overload) return call;
+    best = NULL;
+    best_score = 0;
+    for (c = call->first_overload; c; c = c->overload) {
+        score = 0;
+        for (i = 0; i < c->count; i++) {
+            d = type_distance((int)args[i].u.basic.integer, (int)c->types[i].type);
+            if (d < 0) break;
+            score += d;
+        }
+        if (i < c->count) continue;
+        if (!best || score < best_score) {
+            best = c;
+            best_score = score;
+        }
+    }
+    return best;
+}
+
 db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
                            const db_value_t *args, int *out)
 {
@@ -81,7 +124,10 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     }
     if (op == OP_CALL) {
         const db_call_t *call;
-        call = ins->value.u.call;
+        /* Overloads (T341): the one the argument types fit best. */
+        call = db_overload(ins->value.u.call, args);
+        if (!call) return db_fail(s->db, DB_NOT_FOUND, ins->offset, "no overload of the function takes these arguments");
+        ((db_instruction_t *)ins)->value.u.call = (db_call_t *)call;
         for (i = 0; i < call->count; i++) {
             actual = (int)args[i].u.basic.integer;
             if (actual != DB_NULL && actual != DB_UNKNOWN && !db_can_assign_type(actual, call->types[i].type))
@@ -179,6 +225,26 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         if (actual != DB_DATE && actual != DB_TIMESTAMP && actual != DB_NULL && actual != DB_UNKNOWN)
             goto mismatch;
         *out = op == OP_LAST_DAY ? DB_DATE : op == OP_LEAP_YEAR ? DB_BOOLEAN : DB_INTEGER;
+        return DB_OK;
+    }
+    if (op >= OP_TO_CHAR && op <= OP_TO_NUMBER) {
+        actual = (int)args[0].u.basic.integer;
+        type = (int)args[1].u.basic.integer;
+        if (type != DB_TEXT && type != DB_NULL && type != DB_UNKNOWN) goto mismatch;
+        if (op == OP_TO_CHAR ? !db_is_temporal(actual) && !db_is_numeric(actual) && actual != DB_NULL &&
+                               actual != DB_UNKNOWN
+                             : actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN)
+            goto mismatch;
+        *out = op == OP_TO_CHAR ? DB_TEXT : op == OP_TO_DATE ? DB_DATE : op == OP_TO_TIMESTAMP ? DB_TIMESTAMP :
+               DB_DECIMAL;
+        return DB_OK;
+    }
+    if (op == OP_RANDOM || op == OP_UUID || op == OP_MD5 || op == OP_SHA256) {
+        if (op == OP_MD5 || op == OP_SHA256) {
+            actual = (int)args->u.basic.integer;
+            if (actual != DB_TEXT && actual != DB_BINARY && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
+        }
+        *out = op == OP_RANDOM ? DB_DOUBLE : op == OP_SHA256 ? DB_BINARY : DB_TEXT;
         return DB_OK;
     }
     if ((op >= OP_SQRT && op <= OP_PI) || op == OP_PAIR) {
@@ -1035,6 +1101,9 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
     if (op >= OP_LIKE_REGEX && op <= OP_TRANSLATE_REGEX) return db_regex_function(stmt, ins, args, out);
     if (op >= OP_SQRT && op <= OP_PI) return db_math_function(db, ins, args, out);
+    if (op == OP_RANDOM || op == OP_UUID || op == OP_MD5 || op == OP_SHA256)
+        return db_digest_function(stmt, ins, args, out);
+    if (op >= OP_TO_CHAR && op <= OP_TO_NUMBER) return db_format_function(stmt, ins, args, out);
     if (op == OP_PAIR) {
         out->type = (db_type_t)DB_PAIR;
         out->u.pair.y = db_to_double(&args[0]);

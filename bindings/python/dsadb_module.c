@@ -31,6 +31,7 @@ typedef struct {
     double timeout;                /* seconds per statement; 0: none */
     struct timespec deadline;
     int timed_out;
+    int armed;                     /* executemany: one deadline for the call */
 } Connection;
 
 static PyObject *raise_status(db_t *db, db_status_t status)
@@ -478,7 +479,7 @@ static PyObject *run(Connection *c, db_stmt_t *stmt, PyObject *params, int colle
         raise_module("07001", message);
         return NULL;
     }
-    arm_timeout(c);
+    if (!c->armed) arm_timeout(c);
     status = db_execute(stmt);
     if (status != DB_OK) {
         db_reset(stmt);
@@ -599,6 +600,10 @@ static PyObject *Connection_executemany(Connection *c, PyObject *args)
     total = 0;
     capsule = NULL;
     stmt = NULL;
+    /* The timeout bounds the whole call, as one deadline: reading the
+     * clock once per row would cost more than a small INSERT. */
+    arm_timeout(c);
+    c->armed = 1;
     while ((params = PyIter_Next(it)) != NULL) {
         /* The statement looked up once, and held (the iterator may run
          * other statements that evict it from the cache); prepared again
@@ -606,7 +611,7 @@ static PyObject *Connection_executemany(Connection *c, PyObject *args)
         if (!capsule) {
             stmt = statement(c, sql);
             capsule = stmt ? PyDict_GetItemWithError(c->cache, sql) : NULL;
-            if (!capsule) { Py_DECREF(params); Py_DECREF(it); return NULL; }
+            if (!capsule) { c->armed = 0; Py_DECREF(params); Py_DECREF(it); return NULL; }
             Py_INCREF(capsule);
         }
         retry = 0;
@@ -616,10 +621,11 @@ static PyObject *Connection_executemany(Connection *c, PyObject *args)
             result = run_cached(c, sql, params, 0);
         }
         Py_DECREF(params);
-        if (!result) { Py_XDECREF(capsule); Py_DECREF(it); return NULL; }
+        if (!result) { c->armed = 0; Py_XDECREF(capsule); Py_DECREF(it); return NULL; }
         Py_DECREF(result);
         total += c->changes;
     }
+    c->armed = 0;
     Py_XDECREF(capsule);
     Py_DECREF(it);
     if (PyErr_Occurred()) return NULL;
@@ -853,6 +859,7 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
     c->changes = 0;
     c->timeout = 0;
     c->timed_out = 0;
+    c->armed = 0;
     c->cache = PyDict_New();
     if (!c->cache) { Py_DECREF(c); return NULL; }
     if (set_timeout(c, timeout) < 0) { Py_DECREF(c); return NULL; }

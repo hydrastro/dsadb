@@ -59,9 +59,16 @@ void db_function_error(db_t *db, const char *name, size_t offset)
 
 void db_prefix_error(db_t *db, const char *kind, const char *name, size_t offset)
 {
-    char message[sizeof(db->error.message)];
+    char message[sizeof(db->error.message)], routine[64];
     size_t n, i;
     if (db->error.code == DB_NOMEM || db->error.code == DB_OK) return;
+    /* An overload is named as its routine. */
+    n = db_routine_name_length(name);
+    if (n < strlen(name) && n < sizeof(routine)) {
+        memcpy(routine, name, n);
+        routine[n] = '\0';
+        name = routine;
+    }
     strcpy(message, kind);
     strcat(message, " ");
     /* A recursive trigger names itself once. */

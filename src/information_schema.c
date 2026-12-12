@@ -144,6 +144,10 @@ static const info_field_t modules[] = {
     {"module_catalog", DB_TEXT}, {"module_schema", DB_TEXT}, {"module_name", DB_TEXT},
     {"module_definition", DB_TEXT}
 };
+static const info_field_t comment_fields[] = {
+    {"object_catalog", DB_TEXT}, {"object_schema", DB_TEXT}, {"object_name", DB_TEXT},
+    {"object_type", DB_TEXT}, {"column_name", DB_TEXT}, {"comment", DB_TEXT}
+};
 static const info_field_t schemata[] = {
     {"catalog_name", DB_TEXT}, {"schema_name", DB_TEXT}, {"schema_owner", DB_TEXT},
     {"default_character_set_catalog", DB_TEXT}, {"default_character_set_schema", DB_TEXT},
@@ -176,6 +180,7 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     case INFO_PARAMETERS: fields = parameters; n = sizeof(parameters)/sizeof(*parameters); break;
     case INFO_TRIGGERS: fields = triggers; n = sizeof(triggers)/sizeof(*triggers); break;
     case INFO_MODULES: fields = modules; n = sizeof(modules)/sizeof(*modules); break;
+    case INFO_COMMENTS: fields = comment_fields; n = sizeof(comment_fields)/sizeof(*comment_fields); break;
     case INFO_DOMAINS: fields = domains; n = sizeof(domains)/sizeof(*domains); break;
     case INFO_ASSERTIONS: fields = assertions; n = sizeof(assertions)/sizeof(*assertions); break;
     case INFO_PERIODS: fields = periods; n = sizeof(periods)/sizeof(*periods); break;
@@ -320,7 +325,7 @@ static db_status_t default_value(db_t *db, const db_column_t *col, db_value_t *o
     size_t i, bytes;
     if (!col->has_default) return DB_OK;
     if (col->clock_default) {
-        *out = text_value(col->type == DB_DATE ? "CURRENT_DATE" :
+        *out = text_value(col->type == DB_TEXT ? "GEN_RANDOM_UUID()" : col->type == DB_DATE ? "CURRENT_DATE" :
                           col->type == DB_TIME ? "CURRENT_TIME" : "CURRENT_TIMESTAMP");
         return DB_OK;
     }
@@ -546,6 +551,8 @@ static db_status_t describe_function(db_t *db, db_table_t *view, db_value_t *v, 
     if (status != DB_OK) { db_free(db, sig); return status; }
     if (view->info == INFO_ROUTINES) {
         v[3] = v[0]; v[4] = v[1]; v[5] = v[2];
+        /* An overload's specific name is its key, name#n (T341). */
+        v[5].u.basic.text.size = db_routine_name_length(db_bare_name(f->name));
         v[6] = text_value(sig->procedure ? "PROCEDURE" : "FUNCTION");
         type_values(&sig->returns, v + 7);
         if (sig->procedure || sig->table) for (i = 7; i < 11; i++) db_value_clear(&v[i]);
@@ -986,7 +993,7 @@ static const feature_t features[] = {
     {"F641", "", "Row and table constructors", 1, NULL},
     {"F651", "", "Catalog name qualifiers", 1, NULL},
     {"F661", "", "Simple tables", 1, NULL},
-    {"F671", "", "Subqueries in CHECK", 0, NULL},
+    {"F671", "", "Subqueries in CHECK", 1, "checked as statements end, over the rows they could affect"},
     {"F690", "", "Collation support", 0, NULL},
     {"F701", "", "Referential update actions", 1, NULL},
     {"F711", "", "ALTER domain", 1, NULL},
@@ -1071,7 +1078,8 @@ static const feature_t features[] = {
     {"T326", "", "Table functions", 1, NULL},
     {"T331", "", "Basic roles", 1, NULL},
     {"T332", "", "Extended roles", 1, NULL},
-    {"T341", "", "Overloading of SQL-invoked functions and procedures", 0, NULL},
+    {"T341", "", "Overloading of SQL-invoked functions and procedures", 1,
+     "functions by parameter types, procedures by parameter count; overloads' specific names are name#n"},
     {"T351", "", "Bracketed comments", 1, NULL},
     {"T431", "", "Extended grouping capabilities", 1, NULL},
     {"T432", "", "Nested and concatenated GROUPING SETS", 1, NULL},
@@ -1241,6 +1249,57 @@ static db_status_t conformance_view(db_t *db, db_table_t *view)
     }
 }
 
+/* information_schema.comments (not the standard's): COMMENT ON's text for
+ * each object the session may see, the column's for a column. */
+static db_status_t comment_row(db_t *db, const char *kind, const char *object, const char *column,
+                               const char *text, void *user)
+{
+    db_table_t *view, **found, *t, *owner;
+    db_unique_t *unique;
+    db_value_t v[6];
+    char schema[64], name[64];
+    const char *type, *key;
+    size_t n;
+    view = (db_table_t *)user;
+    v[0] = text_value("dsadb");
+    if (!strcmp(kind, "INDEX")) {
+        owner = NULL;
+        unique = NULL;
+        if (!(db_index_named(db, object, &owner, &unique) || unique) || !owner || !db_auth_visible(db, owner))
+            return DB_OK;
+        v[1] = schema_value(owner->name, schema);
+        v[2] = text_value(object);
+        type = "INDEX";
+    } else {
+        key = object;
+        found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+        t = found ? *found : NULL;
+        n = strlen(object);
+        if ((t && db_is_schema(t)) || !strcmp(object, "public.")) {
+            if (n > 64) return DB_OK;
+            memcpy(name, object, n - 1);
+            name[n - 1] = '\0';
+            v[1] = text_value(name);
+            v[2] = v[1];
+            type = "SCHEMA";
+        } else {
+            if (!t || !db_auth_visible(db, t)) return DB_OK;
+            v[1] = schema_value(t->name, schema);
+            v[2] = text_value(db_bare_name(t->name));
+            if (db_is_function(t) && strchr(db_bare_name(t->name), '#'))
+                v[2].u.basic.text.size = (size_t)(strchr(db_bare_name(t->name), '#') - db_bare_name(t->name));
+            type = column[0] ? "COLUMN" : t->sequence ? "SEQUENCE" : db_is_function(t) ? "ROUTINE" :
+                   db_is_trigger(t) ? "TRIGGER" : db_is_domain(t) ? "DOMAIN" : t->view_text ? "VIEW" :
+                   db_is_matview(db, t->name) ? "MATERIALIZED VIEW" : "TABLE";
+        }
+    }
+    v[3] = text_value(type);
+    db_value_clear(&v[4]);
+    if (column[0]) v[4] = text_value(column);
+    v[5] = text_value(text);
+    return append(db, view, v);
+}
+
 db_status_t db_info_refresh(db_t *db, db_table_t *view)
 {
     db_value_t v[24];
@@ -1257,6 +1316,7 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
     if (view->info >= INFO_TABLE_PRIVILEGES && view->info <= INFO_ADMINISTRABLE_ROLES)
         return privilege_view(db, view);
     if (view->info >= INFO_SQL_FEATURES && view->info <= INFO_SQL_SIZING) return conformance_view(db, view);
+    if (view->info == INFO_COMMENTS) return db_comment_each(db, comment_row, view);
     v[0] = text_value("dsadb");
     v[1] = text_value("public");
     if (view->info == INFO_SCHEMATA) {
@@ -1354,6 +1414,11 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
             updatable = 1;
             v[3] = text_value(table->view_text ? "VIEW" : table->temporary == 1 ? "GLOBAL TEMPORARY" :
                               table->temporary ? "LOCAL TEMPORARY" : "BASE TABLE");
+            if (!table->view_text && !table->temporary && db_is_matview(db, table->name)) {
+                /* Not the standard's: its rows can only be refreshed. */
+                v[3] = text_value("MATERIALIZED VIEW");
+                updatable = 0;
+            }
             status = table->view_text ? db_view_updatable(db, table, &updatable) : DB_OK;
             v[4] = text_value(updatable ? "YES" : "NO");
             if (status == DB_OK) status = append(db, view, v);
@@ -1444,7 +1509,7 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
             for (i = 0; status == DB_OK && i < ds_vec_size(&table->checks); i++) {
                 check = (db_check_t *)ds_vec_at(&table->checks, i);
                 v[2] = text_value(check->name);
-                v[3] = text_value(check->text + (db_check_enforced(check->text) ? 0 : DB_NOT_ENFORCED_SIZE));
+                v[3] = text_value(db_check_condition(check->text));
                 status = append(db, view, v);
             }
         } else {
