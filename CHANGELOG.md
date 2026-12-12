@@ -1,3 +1,28 @@
+# 0.99.0 — functions with SQL/PSM bodies
+
+- `CREATE FUNCTION ... RETURNS type [characteristics] <SQL/PSM
+  statement>`: a function body may be a compound statement (or any
+  SQL/PSM statement) with `RETURN value` statements, besides the inlined
+  `RETURN value` form. Calls run the routine interpreter with the
+  arguments assigned to the parameters; the RETURN value is assigned to
+  the result type; no RETURN fails with 2F005; CREATE FUNCTION compiles
+  every statement and refuses a body without RETURN.
+- Each call site keeps the compiled function until its statement resets
+  (`db_call_t.cache`, freed by `db_reset`), so per-row calls cost a few
+  microseconds; a busy cache (recursion) gets a fresh run.
+- Functions change no data: CREATE FUNCTION refuses data change
+  statements, and while one runs, data changes fail with 2F002 even in
+  procedures it calls (`db->function_depth`, checked in
+  check_execution). CALL is no longer blocked by open readers; what it
+  runs is checked statement by statement.
+- Fixed (from 0.97.0): when recording a privilege a nested query needs
+  ran out of memory, only the outermost statement's failure was noticed,
+  so the statement could run unchecked; every nested statement's is now.
+  The C allocation sweeps found it.
+- tests/routines.py runs every random program as a function too, alone
+  and once per row of a query, and adds function rules (recursion,
+  handlers, 2F005, 2F002, privileges, persistence, the CLI).
+
 # 0.98.0 — procedures and SQL/PSM
 
 - SQL-invoked procedures (SQL:2023 11.60, 11.62, 15.1): `CREATE [OR

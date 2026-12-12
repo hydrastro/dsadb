@@ -89,6 +89,7 @@ typedef struct function_def {
     int null_input, deterministic;
     const char *access;
     int procedure;                 /* CREATE PROCEDURE: modes, no RETURNS. */
+    int compound;                  /* A function whose body is SQL/PSM, not RETURN value. */
     int modes[DB_MAX_COLUMNS];     /* 1 IN, 2 OUT, 3 INOUT */
 } function_def_t;
 static void procedure_signature(parser_t *p, function_def_t *def);
@@ -3274,7 +3275,12 @@ static void function_signature(parser_t *p, function_def_t *def)
         else if (take_keyword(p, "parameter")) { expect_keyword(p, "style"); expect_keyword(p, "sql"); }
         else break;
     }
-    expect_keyword(p, "return");
+    /* RETURN value, inlined where it is called; or an SQL/PSM statement
+     * with RETURN statements, which the routine interpreter runs. */
+    if (p->status == DB_OK && !take_keyword(p, "return")) {
+        if (p->token == TK_END) { parse_fail(p, DB_SYNTAX, "expected a function body"); return; }
+        def->compound = 1;
+    }
     def->body_start = p->start;
 }
 
@@ -3515,8 +3521,18 @@ static int function_call(parser_t *p, db_expr_t *expr)
     db_require(p->stmt, (*found)->name, NULL, PRIV_EXECUTE);
     if (p->status != DB_OK) return 1;
     for (end = q.size; end > def->body_start && space((unsigned char)q.sql[end - 1]); end--) {}
-    call->body = function_body(p, def, q.sql, end);
-    if (!call->body) {
+    call->psm = def->compound;
+    call->result = def->returns;
+    call->result.domain = NULL;
+    call->result.name = "result";
+    if (call->psm) {
+        /* Run by routine.c at each call, compiled once per execution of
+         * the statement; the statement frees it as it resets. */
+        call->next_psm = p->stmt->psm_calls;
+        p->stmt->psm_calls = call;
+    }
+    if (!call->psm) call->body = function_body(p, def, q.sql, end);
+    if (!call->psm && !call->body) {
         /* The stored body no longer compiles: name the function at the call. */
         db_function_error(p->stmt->db, expr->name, expr->offset);
         return 1;
@@ -3550,7 +3566,7 @@ static int function_call(parser_t *p, db_expr_t *expr)
     call->null_input = def->null_input;
     call->returns = def->returns.type;
     /* The body reads the caller's clock. */
-    if (call->body->query->uses_clock) p->stmt->uses_clock = 1;
+    if (call->body && call->body->query->uses_clock) p->stmt->uses_clock = 1;
     expr->op = OP_CALL;
     expr->value.u.call = call;
     return 1;
@@ -4024,6 +4040,37 @@ static void create_function(parser_t *p)
     def->name = p->stmt->table_name;
     begin = p->start;
     function_signature(p, def);
+    if (p->status == DB_OK && def->compound) {
+        /* An SQL/PSM body: its syntax now, its statements when it is created. */
+        db_routine_t *r;
+        db_status_t status;
+        p->replacing = NULL;
+        end = p->size;
+        while (end > begin && (space((unsigned char)p->sql[end - 1]) || p->sql[end - 1] == ';')) end--;
+        text = (char *)db_arena_alloc(p->stmt, end - begin + 10);
+        if (!text) { p->status = db_alloc_error(p->stmt->db); return; }
+        memcpy(text, "FUNCTION ", 9);
+        memcpy(text + 9, p->sql + begin, end - begin);
+        text[9 + end - begin] = '\0';
+        r = (db_routine_t *)db_alloc(p->stmt->db, sizeof(*r));
+        if (!r) { p->status = db_alloc_error(p->stmt->db); return; }
+        status = db_routine_parse(p->stmt->db, text, 1, r);
+        if (status == DB_OK) db_routine_free(p->stmt->db, r);
+        db_free(p->stmt->db, r);
+        if (status != DB_OK) {
+            p->status = status;
+            if (p->stmt->db->error.offset >= 9) p->stmt->db->error.offset += begin - 9;
+            return;
+        }
+        while (p->status == DB_OK && p->token != TK_END) advance(p);
+        memset(&column, 0, sizeof(column));
+        column = def->returns;
+        column.name = "result";
+        column.domain = NULL;
+        add_column(p, &column);
+        p->stmt->view_text = text;
+        return;
+    }
     for (depth = 0; p->status == DB_OK && p->token != TK_END && !(p->token == TK_SEMI && !depth); advance(p)) {
         if (p->token == TK_LPAREN) depth++;
         else if (p->token == TK_RPAREN && depth) depth--;
@@ -11001,7 +11048,13 @@ static db_psm_t *psm_statement(psm_parse_t *m)
                keyword(p, "truncate")) {
         n->end = scan_span(p, 0, 1);
     } else if (keyword(p, "return")) {
-        parse_fail(p, DB_SYNTAX, "RETURN ends a function; a procedure uses LEAVE"); return NULL;
+        if (!m->r->function) { parse_fail(p, DB_SYNTAX, "RETURN ends a function; a procedure uses LEAVE"); return NULL; }
+        advance(p);
+        n->kind = PSM_RETURN;
+        n->start = p->start;
+        n->end = scan_span(p, 0, 1);
+        if (p->status == DB_OK && n->end == n->start) { parse_fail(p, DB_SYNTAX, "expected a value"); return NULL; }
+        m->r->returns_count++;
     } else if (keyword(p, "create") || keyword(p, "drop") || keyword(p, "alter") || keyword(p, "grant") ||
                keyword(p, "revoke")) {
         parse_fail(p, DB_SYNTAX, "a routine cannot contain schema statements"); return NULL;
@@ -11034,10 +11087,17 @@ db_status_t db_routine_parse(db_t *db, const char *text, int body, db_routine_t 
     q.stmt = out->owner;
     q.sql = text;
     q.size = strlen(text);
-    q.position = 10;
+    out->function = !strncmp(text, "FUNCTION ", 9);
+    q.position = out->function ? 9 : 10;
     out->text = text;
     advance(&q);
-    procedure_signature(&q, def);
+    if (out->function) {
+        function_signature(&q, def);
+        out->returns = def->returns;
+        /* RETURN value is inlined where it is called: no body here. */
+        if (!def->compound) body = 0;
+        for (i = 0; i < def->count; i++) def->modes[i] = 1;
+    } else procedure_signature(&q, def);
     out->count = def->count;
     out->access = def->access;
     out->deterministic = def->deterministic;
@@ -11064,7 +11124,9 @@ db_status_t db_routine_parse(db_t *db, const char *text, int body, db_routine_t 
         else out->body = psm_statement(&m);
         if (q.status == DB_OK && q.token == TK_SEMI) advance(&q);
         if (q.status == DB_OK && q.token != TK_END)
-            q.status = db_fail(db, DB_SYNTAX, q.start, "a procedure body is one statement; use BEGIN ... END");
+            q.status = db_fail(db, DB_SYNTAX, q.start, "a routine body is one statement; use BEGIN ... END");
+        if (q.status == DB_OK && out->function && !out->returns_count)
+            q.status = db_fail(db, DB_SYNTAX, 0, "a function needs a RETURN statement");
     }
     if (q.status != DB_OK) {
         status = q.status;

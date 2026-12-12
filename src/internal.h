@@ -1058,6 +1058,7 @@ struct db {
      * and how deep CALLs nest. */
     struct db_frame *frame;
     size_t call_depth;
+    int function_depth;            /* Running SQL/PSM functions, which cannot change data. */
     /* Schemas (SQL:2023 4.20, 11.1): an object of schema s has the catalog
      * key "s.name", one of public the bare name; schema s itself is the
      * entry "s." (view_text "SCHEMA owner"). Unqualified names look in the
@@ -1368,6 +1369,7 @@ struct db_stmt {
     /* SQL/PSM: names no column binds may be these variables (routine.c);
      * nested statements share them, function and view bodies do not. */
     const struct db_psm_var *routine_scope;
+    struct db_call *psm_calls;     /* Calls of SQL/PSM functions, whose caches reset with it. */
     /* CALL: the procedure, its arguments, and the OUT values it returns. */
     char *call_name;
     db_expr_t **call_args;
@@ -1773,6 +1775,10 @@ typedef struct db_call {
     int null_input;                /* RETURNS NULL ON NULL INPUT */
     int returns;                   /* Result type. */
     struct db_stmt **domains;      /* Per parameter: a domain's rules, or NULL. */
+    int psm;                       /* An SQL/PSM body: routine.c runs it, body is NULL. */
+    db_column_t result;            /* The declared result. */
+    struct db_run *cache;          /* PSM: the compiled routine, until the statement resets. */
+    struct db_call *next_psm;      /* The statement's other PSM calls. */
 } db_call_t;
 int db_is_function(const db_table_t *t);
 /* A stored function's signature, read again for information_schema. */
@@ -1933,6 +1939,9 @@ typedef struct db_routine {
     size_t slots, cursors;
     struct db_stmt *owner;         /* Owns the parse's names and types. */
     db_psm_t *nodes;               /* All of them, through chain. */
+    int function;                  /* A function: RETURN gives its value. */
+    db_column_t returns;
+    size_t returns_count;          /* RETURN statements in the body. */
 } db_routine_t;
 
 int db_is_procedure(const db_table_t *t);
@@ -1946,6 +1955,9 @@ void db_routine_free(db_t *db, db_routine_t *r);
 db_status_t db_prepare_scoped(db_t *db, const char *sql, const db_psm_var_t *scope, db_stmt_t **out);
 /* CREATE PROCEDURE: check the body compiles; CALL: run it. */
 db_status_t db_procedure_check(db_t *db, const char *key, const char *text);
+/* Call an SQL/PSM function with converted arguments; out is the caller's. */
+db_status_t db_function_run(db_stmt_t *s, struct db_call *call, db_value_t *args, db_value_t *out);
+void db_function_cache_free(db_t *db, struct db_call *call);
 db_status_t db_call(db_stmt_t *s);
 db_status_t db_call_prepare(db_stmt_t *s);
 db_status_t db_auth_rename(db_t *db, const char *object, const char *column, const char *new_name);

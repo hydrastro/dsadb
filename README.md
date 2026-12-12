@@ -1,4 +1,4 @@
-# DSA DB 0.98.0
+# DSA DB 0.99.0
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -43,6 +43,43 @@ every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Functions with SQL/PSM bodies
+
+```sql
+CREATE FUNCTION fib(n INTEGER) RETURNS BIGINT DETERMINISTIC
+BEGIN
+  DECLARE a BIGINT DEFAULT 0;
+  DECLARE b BIGINT DEFAULT 1;
+  DECLARE t BIGINT;
+  WHILE n > 0 DO
+    SET t = a + b; SET a = b; SET b = t; SET n = n - 1;
+  END WHILE;
+  RETURN a;
+END;
+CREATE FUNCTION owner_of(k INTEGER) RETURNS VARCHAR(20) READS SQL DATA
+BEGIN
+  DECLARE o VARCHAR(20);
+  DECLARE CONTINUE HANDLER FOR NOT FOUND SET o = 'nobody';
+  SELECT owner INTO o FROM accounts WHERE id = k;
+  RETURN o;
+END;
+SELECT id, fib(id), owner_of(id) FROM accounts WHERE owner_of(id) <> 'nobody';
+```
+
+A function's body may be any SQL/PSM statement instead of `RETURN
+value` (SQL:2023 Part 4): everything a procedure body may hold, except
+changes to data, plus `RETURN value`, which ends it. Such a function is
+called anywhere an expression may be (select lists, WHERE, GROUP BY,
+ORDER BY, VALUES, SET, other routines), once per row; its arguments are
+assigned to the parameters' types, its RETURN value to the result type
+(22001, 22003), and a call that ends without RETURN fails with 2F005.
+It may call itself and procedures; neither may change data while it
+runs (2F002, also when CREATE FUNCTION sees a data change). Each call
+site compiles the body once per execution of its statement and reuses
+it for every row, so a function over a large table costs a few
+microseconds a call. `RETURN value` bodies are still inlined into the
+calling statement, as before.
 
 ### Procedures and SQL/PSM
 
@@ -130,9 +167,8 @@ privileges of the procedure's schema owner. Triggers may CALL
 procedures. Procedures are catalog entries like functions, listed in
 `information_schema.routines` (`PROCEDURE`) and `parameters` with
 `parameter_mode`; the CLI keeps the semicolons of a body together. Not
-done: SQL functions with compound bodies, dynamic result sets, savepoint
-levels, scrollable cursors in routines, and SQLWARNING conditions, which
-nothing raises yet.
+done: dynamic result sets, savepoint levels, scrollable cursors in
+routines, and SQLWARNING conditions, which nothing raises yet.
 
 ### Roles and privileges
 
@@ -1310,7 +1346,8 @@ DROP FUNCTION label;
 
 `CREATE [OR REPLACE] FUNCTION name ([IN] param type, ...) RETURNS type
 [characteristics] RETURN expression` (SQL:2023 T321) defines a function
-whose body is one expression over its parameters: CASE, subqueries that
+whose body is one expression over its parameters (see Functions with
+SQL/PSM bodies for the others): CASE, subqueries that
 read tables, calls of other functions and any built-in. The
 characteristics `LANGUAGE SQL`, `[NOT] DETERMINISTIC`, `CONTAINS SQL`,
 `READS SQL DATA`, `NO SQL`, `SPECIFIC name`, `PARAMETER STYLE SQL` and

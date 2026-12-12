@@ -54,9 +54,13 @@ typedef struct run {
     db_psm_t *blocks[64];          /* Blocks being run, innermost last. */
     size_t block_count;
     char user[64];                 /* The condition SIGNAL just raised, if declared without SQLSTATE. */
+    db_value_t result;             /* A function's RETURN value. */
+    int returned, busy;
+    char keybuf[72];
+    db_routine_t routine;          /* What r points to, for a cached function. */
 } run_t;
 
-enum { LEAVING = 1, ITERATING, EXITING };
+enum { LEAVING = 1, ITERATING, EXITING, RETURNING };
 
 static db_status_t run_list(run_t *x, db_psm_t *n);
 static db_status_t run_statement(run_t *x, db_psm_t *n);
@@ -274,6 +278,13 @@ static int starts_word(const char *text, const char *word)
              (text[i] >= '0' && text[i] <= '9'));
 }
 
+static int starts_word(const char *text, const char *word);
+static int changes_data(const db_stmt_t *s);
+
+/* What the routine's SQL-data access indication allows (11.60); a
+ * function changes no data. */
+static db_status_t access_check(run_t *x, const db_stmt_t *s, int reads);
+
 static int changes_data(const db_stmt_t *s)
 {
     return s->kind == ST_INSERT || s->kind == ST_UPDATE || s->kind == ST_DELETE || s->kind == ST_MERGE ||
@@ -285,6 +296,8 @@ static db_status_t access_check(run_t *x, const db_stmt_t *s, int reads)
 {
     const char *access;
     access = x->r->access;
+    if (x->r->function && changes_data(s))
+        return fail_state(x, "2F002", DB_STATE, "modifying SQL-data not permitted: a function changes no data");
     if (!access || !strcmp(access, "MODIFIES SQL DATA")) return DB_OK;
     if (changes_data(s)) return fail_state(x, "2F002", DB_STATE, "modifying SQL-data not permitted");
     if (reads && strcmp(access, "READS SQL DATA") && (s->table || s->sources || ds_vec_size(&s->joins)))
@@ -325,6 +338,16 @@ static db_status_t prepare_node(run_t *x, db_psm_t *n)
     case PSM_VARIABLE:
         if (n->start == n->end) return DB_OK;
         return prepare_text(x, n->scope, text_of(x, "SELECT (", n->start, n->end, ")", 0, 0, ""), &n->stmt);
+    case PSM_RETURN:
+        status = prepare_text(x, n->scope, text_of(x, "SELECT (", n->start, n->end, ")", 0, 0, ""), &n->stmt);
+        if (status == DB_OK) {
+            int type;
+            type = ((db_projection_t *)ds_vec_at(&n->stmt->projections, 0))->program->type;
+            if (type != DB_NULL && type != DB_UNKNOWN && !db_can_assign_type(type, x->r->returns.type))
+                status = db_fail(x->db, DB_TYPE, 0, "RETURN value type differs from the function's");
+        }
+        if (status == DB_OK) status = access_check(x, n->stmt, 1);
+        return status;
     case PSM_SIGNAL: case PSM_RESIGNAL:
         if (n->start == n->end) return DB_OK;
         return prepare_text(x, n->scope, text_of(x, "SELECT CAST((", n->start, n->end, ") AS VARCHAR(180))", 0, 0, ""),
@@ -761,6 +784,14 @@ static db_status_t leaf(run_t *x, db_psm_t *n)
         return DB_OK;
     case PSM_DIAGNOSTICS:
         return set_diagnostics(x, n);
+    case PSM_RETURN:
+        db_value_release(x->db, &x->result);
+        status = single_value(x, n->stmt, &x->result);
+        if (status != DB_OK) return status;
+        x->returned = 1;
+        x->control = RETURNING;
+        x->target = NULL;
+        return DB_OK;
     default:
         return DB_OK;
     }
@@ -938,7 +969,8 @@ db_status_t db_procedure_check(db_t *db, const char *key, const char *text)
     db->frame = frame;
     if (x.r) run_free(&x);
     db_routine_free(db, &r);
-    if (status != DB_OK) db_prefix_error(db, "procedure", db_bare_name(key), 0);
+    if (status != DB_OK)
+        db_prefix_error(db, strncmp(text, "FUNCTION ", 9) ? "procedure" : "function", db_bare_name(key), 0);
     return status;
 }
 
@@ -1052,5 +1084,94 @@ db_status_t db_call(db_stmt_t *s)
     db_routine_free(db, r);
     db_free(db, r);
     db_free(db, x);
+    return status;
+}
+
+/* ---- SQL/PSM functions -------------------------------------------------- */
+
+/* A call site keeps its function's compiled routine until its statement
+ * resets: one parse and compile per execution, not one per row. */
+void db_function_cache_free(db_t *db, db_call_t *call)
+{
+    run_t *x;
+    x = (run_t *)call->cache;
+    if (!x) return;
+    call->cache = NULL;
+    if (x->r) run_free(x);
+    db_routine_free(db, &x->routine);
+    db_value_release(db, &x->result);
+    db_free(db, x);
+}
+
+static void run_reset(run_t *x)
+{
+    size_t i;
+    for (i = 0; i < x->frame.count; i++) db_value_release(x->db, &x->frame.values[i]);
+    for (i = 0; x->cursors && i < x->r->cursors; i++) rows_clear(x->db, &x->cursors[i]);
+    db_value_release(x->db, &x->result);
+    x->control = 0;
+    x->target = NULL;
+    x->returned = 0;
+    x->handling = 0;
+    x->block_count = 0;
+    x->row_count = 0;
+    x->user[0] = '\0';
+    memset(&x->current, 0, sizeof(x->current));
+}
+
+db_status_t db_function_run(db_stmt_t *s, db_call_t *call, db_value_t *args, db_value_t *out)
+{
+    db_t *db;
+    db_table_t **found;
+    const char *key;
+    run_t *x;
+    db_frame_t *frame;
+    db_status_t status;
+    size_t i;
+    db = s->db;
+    db_value_clear(out);
+    if (db->call_depth >= 32) return db_fail(db, DB_LIMIT, 0, "routine calls nest too deeply");
+    x = (run_t *)call->cache;
+    if (x && !x->busy) run_reset(x);
+    else {
+        key = call->name;
+        found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+        if (!found || !db_is_function(*found) || db_is_procedure(*found))
+            return db_fail(db, DB_NOT_FOUND, 0, "unknown function");
+        x = (run_t *)db_calloc(db, 1, sizeof(*x));
+        if (!x) return db_alloc_error(db);
+        status = run_new(db, (*found)->name, (*found)->view_text, &x->routine, x);
+        if (status == DB_OK && !x->r->body) status = db_fail(db, DB_CORRUPT, 0, "not an SQL/PSM function");
+        if (status != DB_OK) {
+            if (x->r) run_free(x);
+            db_routine_free(db, &x->routine);
+            db_free(db, x);
+            return status;
+        }
+        strcpy(x->keybuf, (*found)->name);
+        x->key = x->keybuf;
+        if (!call->cache) call->cache = (struct db_run *)x;
+    }
+    x->busy = 1;
+    status = DB_OK;
+    for (i = 0; status == DB_OK && i < x->r->count; i++) status = assign(x, param_var(x->r, i), &args[i]);
+    frame = db->frame;
+    db->frame = &x->frame;
+    db->call_depth++;
+    db->function_depth++;
+    if (status == DB_OK) status = run_statement(x, x->r->body);
+    db->function_depth--;
+    db->call_depth--;
+    db->frame = frame;
+    if (status == DB_OK && !x->returned)
+        status = fail_state(x, "2F005", DB_STATE, "function executed no return statement");
+    if (status == DB_OK && x->result.type != DB_NULL) status = db_copy_cell(db, &call->result, &x->result, out);
+    x->busy = 0;
+    if ((struct db_run *)x != call->cache) {
+        run_free(x);
+        db_routine_free(db, &x->routine);
+        db_value_release(db, &x->result);
+        db_free(db, x);
+    }
     return status;
 }

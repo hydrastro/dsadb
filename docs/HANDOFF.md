@@ -1,3 +1,15 @@
+# Continuing from 0.98.0
+
+SQL/PSM functions: function_signature sets `compound` when no RETURN
+follows the characteristics; such a function is stored like any other
+("FUNCTION ..."), checked at CREATE by db_procedure_check, and its call
+sites are OP_CALL with `call->psm` (no inlined body; `call->result`
+types it). db_call_function converts the arguments and calls
+`db_function_run` (routine.c), which reuses `call->cache` (a run_t with
+compiled nodes) or builds one; `run_reset` clears it between calls and
+`db_function_cache_free` runs from db_reset through `stmt->psm_calls`.
+RETURN is PSM_RETURN: it stores `x->result` and unwinds with RETURNING.
+
 # Continuing from 0.97.0
 
 Procedures: catalog entries whose view_text starts with "PROCEDURE "

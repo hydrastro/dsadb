@@ -68,6 +68,12 @@ class Iterate(Leave):
     pass
 
 
+class Return(Exception):
+    def __init__(self, value):
+        Exception.__init__(self)
+        self.value = value
+
+
 class ExitBlock(Exception):
     def __init__(self, block):
         Exception.__init__(self)
@@ -284,6 +290,9 @@ class Machine:
             self.assign(s[1], None if v is None else c_mod(v * 2, 997))
         elif kind == "signal":
             raise SqlError(s[1])
+        elif kind == "return":
+            values = [self.lookup(n)[n] for n in ("p2", "o1", "o2", "h")]
+            raise Return(",".join("N" if v is None else str(v) for v in values))
         elif kind == "leave":
             raise Leave(s[1])
         elif kind == "iterate":
@@ -503,7 +512,31 @@ def sql_statement(s, indent):
         return "%sSIGNAL SQLSTATE '%s'" % (pad, s[1])
     if kind in ("leave", "iterate"):
         return "%s%s %s" % (pad, kind.upper(), s[1])
+    if kind == "return":
+        return pad + "RETURN " + " || ',' || ".join(
+            "COALESCE(CAST(%s AS VARCHAR(12)), 'N')" % n for n in ("p2", "o1", "o2", "h"))
     raise AssertionError(kind)
+
+
+def as_function(program):
+    """The same program as a function: OUT parameters become variables and
+    the block ends by returning them; an EXIT from it returns nothing."""
+    block = program
+    return ("block", block[1] + [("o1", None), ("o2", None), ("h", None)], block[2], block[3] + [("return",)])
+
+
+def expected_function(program, p1, p2):
+    m = Machine()
+    m.scopes.append({"p1": p1, "p2": p2, ("gen", "p1"): p1})
+    try:
+        m.statement(program)
+    except Return as r:
+        return r.value
+    except SqlError as error:
+        return error.state
+    except ExitBlock:
+        pass
+    return "2F005"
 
 
 def expected(program, p1, p2):
@@ -552,6 +585,30 @@ def workload(rng, rounds):
                 failures += 1
             calls += 1
             assert got == want, (got, want, p1, p2, text)
+        # The same program as a function, called alone and once per row.
+        function = as_function(program)
+        text = ("CREATE OR REPLACE FUNCTION genf(p1 INTEGER, p2 INTEGER) RETURNS VARCHAR(80)\n" +
+                sql_statement(function, 0).replace("gen.p1", "genf.p1"))
+        db.execute(text)
+        p1 = rng.choice([None, -2, 0, 1, 3, 5])
+        p2 = rng.choice([None, -1, 0, 2, 4])
+        want = expected_function(function, p1, p2)
+        try:
+            got = db.execute("SELECT genf(?, ?)", (p1, p2))[0][0]
+        except dsadb.Error as error:
+            got = error.sqlstate
+            failures += 1
+        calls += 1
+        assert got == want, (got, want, p1, p2, text)
+        wants = [(k, expected_function(function, k - 2, w)) for k, w in sorted(TABLE.items())]
+        errors = set(w for _, w in wants if "," not in w)
+        try:
+            got = db.execute("SELECT k, genf(k - 2, w) FROM tab ORDER BY k")
+            assert not errors and got == wants, (got, wants, text)
+        except dsadb.Error as error:
+            assert error.sqlstate in errors, (error.sqlstate, wants, text)
+            failures += 1
+        calls += len(wants)
     return calls, failures
 
 
@@ -895,6 +952,63 @@ def rules(folder):
     ok("DROP SCHEMA ps CASCADE")
     fails("CALL ps.fill(1)", "3F000")
 
+    # Functions with SQL/PSM bodies: RETURN, recursion, handlers; queries
+    # call them per row; they change no data, directly or by CALL.
+    ok("""CREATE FUNCTION fibf(n INTEGER) RETURNS BIGINT DETERMINISTIC BEGIN
+            DECLARE a BIGINT DEFAULT 0; DECLARE b BIGINT DEFAULT 1; DECLARE t BIGINT;
+            IF n < 0 THEN SIGNAL SQLSTATE '22003' SET MESSAGE_TEXT = 'negative'; END IF;
+            WHILE n > 0 DO SET t = a + b; SET a = b; SET b = t; SET n = n - 1; END WHILE;
+            RETURN a;
+          END""")
+    ok("SELECT fibf(0), fibf(1), fibf(50), fibf(NULL)", [(0, 1, 12586269025, 0)])
+    fails("SELECT fibf(-1)", "22003")
+    ok("CREATE FUNCTION rfact(n INTEGER) RETURNS BIGINT BEGIN IF n <= 1 THEN RETURN 1; END IF; "
+       "RETURN n * rfact(n - 1); END")
+    ok("SELECT rfact(20)", [(2432902008176640000,)])
+    ok("""CREATE FUNCTION owner_of(k INTEGER) RETURNS VARCHAR(20) READS SQL DATA BEGIN
+            DECLARE o VARCHAR(20) DEFAULT '?';
+            DECLARE CONTINUE HANDLER FOR NOT FOUND SET o = 'nobody';
+            SELECT owner INTO o FROM acct WHERE id = k;
+            RETURN o;
+          END""")
+    ok("SELECT owner_of(id), owner_of(id + 10) FROM acct ORDER BY id", [("ann", "nobody"), ("bob", "nobody")])
+    ok("SELECT id FROM acct WHERE owner_of(id) = 'bob'", [(2,)])
+    ok("CREATE FUNCTION halfway(x INTEGER) RETURNS INTEGER BEGIN IF x > 0 THEN RETURN 1; END IF; END")
+    fails("SELECT halfway(0)", "2F005")
+    fails("SELECT halfway(n) FROM (VALUES (1), (0)) AS v(n)", "2F005")
+    ok("SELECT halfway(n) FROM (VALUES (1), (2)) AS v(n)", [(1,), (1,)])
+    ok("CREATE FUNCTION nulls(x INTEGER) RETURNS INTEGER RETURNS NULL ON NULL INPUT BEGIN RETURN 7; END")
+    ok("SELECT nulls(NULL), nulls(1)", [(None, 7)])
+    ok("CREATE FUNCTION short(s VARCHAR(10)) RETURNS VARCHAR(4) BEGIN RETURN s || s; END")
+    ok("SELECT short('ab')", [("abab",)])
+    fails("SELECT short('abc')", "22001")
+    fails("CREATE FUNCTION writes() RETURNS INTEGER BEGIN DELETE FROM acct; RETURN 1; END", "2F002")
+    ok("CREATE FUNCTION calls_writer() RETURNS INTEGER BEGIN CALL modifier(); RETURN 1; END")
+    fails("SELECT calls_writer()", "2F002")
+    ok("CREATE FUNCTION calls_reader() RETURNS INTEGER BEGIN DECLARE n INTEGER; CALL reader(n); RETURN n; END")
+    ok("SELECT calls_reader() FROM acct", [(2,), (2,)])
+    fails("CREATE FUNCTION noreturn() RETURNS INTEGER BEGIN DECLARE x INTEGER; SET x = 1; END", "42601")
+    fails("CREATE FUNCTION badtype() RETURNS INTEGER BEGIN RETURN 'x'; END", "42804")
+    fails("CREATE PROCEDURE returns_p() BEGIN RETURN 1; END", "42601")
+    fails("CREATE FUNCTION outp(OUT x INTEGER) RETURNS INTEGER BEGIN RETURN 1; END", "42601")
+    ok("CREATE TABLE scores (s INTEGER)")
+    ok("INSERT INTO scores VALUES (fibf(10)), (rfact(3))")
+    ok("UPDATE scores SET s = fibf(s / 11) WHERE s > 50")
+    ok("SELECT s FROM scores ORDER BY s", [(5,), (6,)])
+    ok("SELECT routine_type, data_type, routine_definition LIKE 'BEGIN%' FROM information_schema.routines "
+       "WHERE routine_name = 'fibf'", [("FUNCTION", "bigint", True)])
+    ok("SET SESSION AUTHORIZATION 'zed'")
+    fails("SELECT owner_of(1)", "42501")
+    ok("SET SESSION AUTHORIZATION 'dsadb'")
+    ok("GRANT EXECUTE ON FUNCTION owner_of TO zed")
+    ok("SET SESSION AUTHORIZATION 'zed'")
+    ok("SELECT owner_of(1)", [("ann",)])
+    fails("SELECT owner FROM acct", "42501")
+    ok("SET SESSION AUTHORIZATION 'dsadb'")
+    ok("DROP FUNCTION short")
+    fails("SELECT short('a')", "42883")
+    ok("DROP TABLE scores")
+
     # Everything persists: live log, snapshot, paged reader.
     live = os.path.join(folder, "routines-live")
     kept = dsadb.connect(live=live)
@@ -902,7 +1016,9 @@ def rules(folder):
                 "CREATE PROCEDURE add_rows(IN n INTEGER, OUT total INTEGER) BEGIN DECLARE i INTEGER DEFAULT 0; "
                 "WHILE i < n DO SET i = i + 1; INSERT INTO t VALUES (i); END WHILE; "
                 "SELECT SUM(a) INTO total FROM t; END",
-                "CREATE PROCEDURE total(OUT n INTEGER) READS SQL DATA BEGIN SELECT SUM(a) INTO n FROM t; END"]:
+                "CREATE PROCEDURE total(OUT n INTEGER) READS SQL DATA BEGIN SELECT SUM(a) INTO n FROM t; END",
+                "CREATE FUNCTION twice_sum() RETURNS INTEGER BEGIN DECLARE n INTEGER; CALL total(n); "
+                "RETURN 2 * n; END"]:
         kept.execute(sql)
     assert kept.execute("CALL add_rows(3, NULL)") == [(6,)]
     snap = os.path.join(folder, "routines.snap")
@@ -910,20 +1026,25 @@ def rules(folder):
     kept.close()
     for opened in (dsadb.connect(live=live), dsadb.connect(load=snap)):
         assert opened.execute("CALL add_rows(1, NULL)") == [(7,)]
+        assert opened.execute("SELECT twice_sum()") == [(14,)]
         opened.close()
     paged = dsadb.connect(snapshot=snap)
-    assert paged.execute("SELECT routine_type FROM information_schema.routines") == [("PROCEDURE",), ("PROCEDURE",)]
+    assert sorted(paged.execute("SELECT routine_type FROM information_schema.routines")) == \
+        [("FUNCTION",), ("PROCEDURE",), ("PROCEDURE",)]
     assert paged.execute("CALL total(NULL)") == [(6,)]
+    assert paged.execute("SELECT twice_sum()") == [(12,)]
     expect_error(paged, "CALL add_rows(1, NULL)", "25006")
     paged.close()
     checks[0] += 5
 
     # The CLI keeps a procedure's semicolons together.
-    script = ("CREATE TABLE c (a INTEGER);\n"
+    script = ("CREATE FUNCTION sq(x INTEGER) RETURNS INTEGER\nBEGIN\n  DECLARE y INTEGER;\n  SET y = x * x;\n"
+              "  IF y > 100 THEN RETURN 100; END IF;\n  RETURN y;\nEND;\n"
+              "CREATE TABLE c (a INTEGER);\n"
               "CREATE PROCEDURE p(IN n INTEGER)\nBEGIN\n  DECLARE i INTEGER DEFAULT 0;\n"
               "  l: LOOP\n    SET i = i + 1;\n    IF i > n THEN LEAVE l; END IF;\n"
               "    CASE WHEN MOD(i, 2) = 0 THEN INSERT INTO c VALUES (i); ELSE BEGIN END; END CASE;\n"
-              "  END LOOP l;\nEND;\nCALL p(6);\nSELECT SUM(a) FROM c;\n")
+              "  END LOOP l;\nEND;\nCALL p(6);\nSELECT SUM(a) + sq(0) FROM c;\n")
     out = subprocess.run([CLI], input=script, capture_output=True, text=True, timeout=60)
     assert out.returncode == 0 and out.stdout.strip().endswith("12"), (out.stdout, out.stderr)
     checks[0] += 1
@@ -943,7 +1064,7 @@ def main():
     calls, failures = workload(rng, int(os.environ.get("DSADB_ROUNDS", "300")))
     with tempfile.TemporaryDirectory() as folder:
         checked = rules(folder)
-    print("routines: %d calls of random procedures compared with the model (%d failed as predicted), "
+    print("routines: %d calls of random procedures and functions compared with the model (%d failed as predicted), "
           "%d rule checks" % (calls, failures, checked))
 
 

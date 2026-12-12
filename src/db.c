@@ -1360,7 +1360,9 @@ static void restart_cursor(db_stmt_t *stmt)
 void db_reset(db_stmt_t *stmt)
 {
     size_t i;
+    db_call_t *call;
     if (stmt == NULL) return;
+    for (call = stmt->psm_calls; call; call = call->next_psm) db_function_cache_free(stmt->db, call);
     restart_cursor(stmt);
     if (stmt->key_range) {
         db_free(stmt->db, stmt->probe_slots);
@@ -2086,7 +2088,13 @@ static db_status_t check_execution(db_stmt_t *stmt)
         if (join->table->version != join->table_version)
             return db_fail(stmt->db, DB_STATE, 0, "table columns changed; prepare again");
     }
-    if (stmt->kind != ST_SELECT && stmt->db->readers != 0)
+    /* Inside an SQL/PSM function, whatever runs it, nothing changes data. */
+    if (stmt->db->function_depth && (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE ||
+        stmt->kind == ST_MERGE || stmt->kind == ST_TRUNCATE))
+        return db_fail_state(stmt->db, "2F002", DB_STATE, 0,
+                             "modifying SQL-data not permitted: a function changes no data");
+    /* CALL itself writes nothing; what it runs is checked in turn. */
+    if (stmt->kind != ST_SELECT && stmt->kind != ST_CALL && stmt->db->readers != 0)
         return db_fail(stmt->db, DB_BUSY, 0, "active read cursors block writes; reset or finalize them");
     if (!stmt->binding_types_valid) {
         if (stmt->compound) {
@@ -2186,7 +2194,9 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
     if (ins->op == OP_COLUMN) in = input_column(s, ins->index);
     if (ins->op == OP_SUBQUERY && ins->value.u.query->kind == SOURCE_SCALAR)
         in = (db_column_t *)ds_vec_at(&ins->value.u.query->table->columns, ins->value.u.query->field);
-    if (ins->op == OP_CALL) in = (db_column_t *)ds_vec_at(&ins->value.u.call->body->table->columns, 0);
+    if (ins->op == OP_CALL)
+        in = ins->value.u.call->psm ? &ins->value.u.call->result :
+             (db_column_t *)ds_vec_at(&ins->value.u.call->body->table->columns, 0);
     if (in) {
         out->char_limit = in->char_limit;
         out->fixed_char = in->fixed_char;
@@ -3170,10 +3180,37 @@ db_status_t db_call_function(db_stmt_t *s, const db_instruction_t *ins, const db
     db_status_t status;
     size_t i;
     call = ins->value.u.call;
-    q = call->body->query;
     db_value_clear(out);
     if (call->null_input)
         for (i = 0; i < call->count; i++) if (args[i].type == DB_NULL) return DB_OK;
+    if (call->psm) {
+        /* SQL/PSM: the arguments as the parameters' types, then the body. */
+        db_value_t values[DB_MAX_COLUMNS];
+        status = DB_OK;
+        for (i = 0; i < call->count; i++) db_value_clear(&values[i]);
+        for (i = 0; status == DB_OK && i < call->count; i++) {
+            if (args[i].type != DB_NULL) status = db_copy_cell(s->db, &call->types[i], &args[i], &values[i]);
+            if (status == DB_OK && call->domains && call->domains[i])
+                status = db_domain_check(call->domains[i], &values[i]);
+        }
+        if (status == DB_OK) status = db_function_run(s, (db_call_t *)call, values, &value);
+        for (i = 0; i < call->count; i++) db_value_release(s->db, &values[i]);
+        if (status == DB_OK) {
+            *out = value;
+            if (db_is_string(value.type)) {
+                char *data;
+                data = value.u.basic.text.size ? (char *)db_text_alloc(s, value.u.basic.text.size) : NULL;
+                if (value.u.basic.text.size && !data) status = db_alloc_error(s->db);
+                else if (data) memcpy(data, value.u.basic.text.data, value.u.basic.text.size);
+                out->u.basic.text.data = data ? data : (char *)"";
+                db_value_release(s->db, &value);
+                if (status != DB_OK) db_value_clear(out);
+            }
+        }
+        if (status != DB_OK && status != DB_CANCELLED) db_function_error(s->db, call->name, ins->offset);
+        return status;
+    }
+    q = call->body->query;
     for (i = 0; i < call->count; i++) {
         status = db_copy_cell(s->db, &call->types[i], &args[i], &value);
         if (status != DB_OK) {
@@ -3276,7 +3313,7 @@ static db_status_t create_function(db_stmt_t *s)
     record->table->view_text = db_copy(db, s->view_text, strlen(s->view_text));
     if (!record->table->view_text) status = db_alloc_error(db);
     else if (db_is_trigger(record->table)) db->has_triggers = 1;
-    else if (db_is_procedure(record->table)) {
+    else if (db_is_function(record->table) && !domain) {
         /* Its statements must compile; it may call itself. */
         db->defining = 1;
         status = db_procedure_check(db, record->table->name, record->table->view_text);

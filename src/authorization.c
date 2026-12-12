@@ -455,6 +455,9 @@ static db_status_t check_statement(db_t *db, checker_t *k, db_stmt_t *s, int dep
     db_derived_t *d;
     db_status_t status;
     if (!s || depth > 64) return DB_OK;
+    /* A nested statement that could not record a requirement is no
+     * better checked than the statement itself. */
+    if (s->auth_failed) return db_alloc_error(db);
     for (r = s->requirements; r; r = r->next) {
         status = check_one(db, k, r);
         if (status != DB_OK) return status;
