@@ -100,6 +100,7 @@ test-python: all $(PYTHON_MODULE)
 	$(PYTHON) tests/collection_types.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/privileges.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/routines.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/conformance.py $(abspath $(PYTHON_MODULE))
 
 check-headers: | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude -c tests/header.c -o $(BUILD_DIR)/header.o

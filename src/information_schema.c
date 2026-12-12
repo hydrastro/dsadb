@@ -124,6 +124,21 @@ static const info_field_t triggers[] = {
     {"action_reference_old_table", DB_TEXT}, {"action_reference_new_table", DB_TEXT},
     {"action_reference_old_row", DB_TEXT}, {"action_reference_new_row", DB_TEXT}
 };
+static const info_field_t sql_features[] = {
+    {"feature_id", DB_TEXT}, {"feature_name", DB_TEXT}, {"sub_feature_id", DB_TEXT}, {"sub_feature_name", DB_TEXT},
+    {"is_supported", DB_TEXT}, {"is_verified_by", DB_TEXT}, {"comments", DB_TEXT}
+};
+static const info_field_t sql_parts[] = {
+    {"feature_id", DB_TEXT}, {"feature_name", DB_TEXT}, {"is_supported", DB_TEXT}, {"is_verified_by", DB_TEXT},
+    {"comments", DB_TEXT}
+};
+static const info_field_t sql_implementation_info[] = {
+    {"implementation_info_id", DB_TEXT}, {"implementation_info_name", DB_TEXT}, {"integer_value", DB_INTEGER},
+    {"character_value", DB_TEXT}, {"comments", DB_TEXT}
+};
+static const info_field_t sql_sizing[] = {
+    {"sizing_id", DB_INTEGER}, {"sizing_name", DB_TEXT}, {"supported_value", DB_INTEGER}, {"comments", DB_TEXT}
+};
 static const info_field_t schemata[] = {
     {"catalog_name", DB_TEXT}, {"schema_name", DB_TEXT}, {"schema_owner", DB_TEXT},
     {"default_character_set_catalog", DB_TEXT}, {"default_character_set_schema", DB_TEXT},
@@ -173,6 +188,11 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     case INFO_APPLICABLE_ROLES: case INFO_ADMINISTRABLE_ROLES:
         fields = role_names; n = sizeof(role_names)/sizeof(*role_names); break;
     case INFO_ENABLED_ROLES: fields = enabled_roles; n = sizeof(enabled_roles)/sizeof(*enabled_roles); break;
+    case INFO_SQL_FEATURES: fields = sql_features; n = sizeof(sql_features)/sizeof(*sql_features); break;
+    case INFO_SQL_PARTS: fields = sql_parts; n = sizeof(sql_parts)/sizeof(*sql_parts); break;
+    case INFO_SQL_IMPLEMENTATION_INFO:
+        fields = sql_implementation_info; n = sizeof(sql_implementation_info)/sizeof(*sql_implementation_info); break;
+    case INFO_SQL_SIZING: fields = sql_sizing; n = sizeof(sql_sizing)/sizeof(*sql_sizing); break;
     default: return db_fail(db, DB_ERROR, 0, "invalid catalog view");
     }
     memset(defs, 0, sizeof(defs));
@@ -689,6 +709,469 @@ static db_status_t privilege_view(db_t *db, db_table_t *view)
     }
 }
 
+
+/* ---- conformance (SQL:2023 Part 11: SQL_FEATURES, SQL_PARTS, SQL_SIZING,
+ * SQL_IMPLEMENTATION_INFO) ----------------------------------------------- */
+
+typedef struct feature {
+    const char *id, *sub, *name;
+    int supported;
+    const char *comment;
+} feature_t;
+
+/* What this version supports: a feature only when all of it is. */
+static const feature_t features[] = {
+    {"B011", "", "Embedded Ada", 0, NULL},
+    {"B012", "", "Embedded C", 0, "the C API is a call-level interface, not embedded SQL"},
+    {"B021", "", "Direct SQL", 1, "the CLI and db_prepare run SQL statements directly"},
+    {"E011", "", "Numeric data types", 1, NULL},
+    {"E011", "01", "INTEGER and SMALLINT data types", 1, NULL},
+    {"E011", "02", "REAL, DOUBLE PRECISION, and FLOAT data types", 1, NULL},
+    {"E011", "03", "DECIMAL and NUMERIC data types", 1, NULL},
+    {"E011", "04", "Arithmetic operators", 1, NULL},
+    {"E011", "05", "Numeric comparison", 1, NULL},
+    {"E011", "06", "Implicit casting among the numeric data types", 1, NULL},
+    {"E021", "", "Character string types", 1, NULL},
+    {"E021", "01", "CHARACTER data type", 1, NULL},
+    {"E021", "02", "CHARACTER VARYING data type", 1, NULL},
+    {"E021", "03", "Character literals", 1, NULL},
+    {"E021", "04", "CHARACTER_LENGTH function", 1, NULL},
+    {"E021", "05", "OCTET_LENGTH function", 1, NULL},
+    {"E021", "06", "SUBSTRING function", 1, NULL},
+    {"E021", "07", "Character concatenation", 1, NULL},
+    {"E021", "08", "UPPER and LOWER functions", 1, NULL},
+    {"E021", "09", "TRIM function", 1, NULL},
+    {"E021", "10", "Implicit casting among the fixed-length and variable-length character string types", 1, NULL},
+    {"E021", "11", "POSITION function", 1, NULL},
+    {"E021", "12", "Character comparison", 1, NULL},
+    {"E031", "", "Identifiers", 1, NULL},
+    {"E031", "01", "Delimited identifiers", 1, NULL},
+    {"E031", "02", "Lower case identifiers", 1, NULL},
+    {"E031", "03", "Trailing underscore", 1, NULL},
+    {"E051", "", "Basic query specification", 1, NULL},
+    {"E051", "01", "SELECT DISTINCT", 1, NULL},
+    {"E051", "02", "GROUP BY clause", 1, NULL},
+    {"E051", "04", "GROUP BY can contain columns not in select list", 1, NULL},
+    {"E051", "05", "Select list items can be renamed", 1, NULL},
+    {"E051", "06", "HAVING clause", 1, NULL},
+    {"E051", "07", "Qualified * in select list", 1, NULL},
+    {"E051", "08", "Correlation names in the FROM clause", 1, NULL},
+    {"E051", "09", "Rename columns in the FROM clause", 1, NULL},
+    {"E061", "", "Basic predicates and search conditions", 1, NULL},
+    {"E061", "01", "Comparison predicate", 1, NULL},
+    {"E061", "02", "BETWEEN predicate", 1, NULL},
+    {"E061", "03", "IN predicate with list of values", 1, NULL},
+    {"E061", "04", "LIKE predicate", 1, NULL},
+    {"E061", "05", "LIKE predicate: ESCAPE clause", 1, NULL},
+    {"E061", "06", "NULL predicate", 1, NULL},
+    {"E061", "07", "Quantified comparison predicate", 1, NULL},
+    {"E061", "08", "EXISTS predicate", 1, NULL},
+    {"E061", "09", "Subqueries in comparison predicate", 1, NULL},
+    {"E061", "11", "Subqueries in IN predicate", 1, NULL},
+    {"E061", "12", "Subqueries in quantified comparison predicate", 1, NULL},
+    {"E061", "13", "Correlated subqueries", 1, NULL},
+    {"E061", "14", "Search condition", 1, NULL},
+    {"E071", "", "Basic query expressions", 1, NULL},
+    {"E071", "01", "UNION DISTINCT table operator", 1, NULL},
+    {"E071", "02", "UNION ALL table operator", 1, NULL},
+    {"E071", "03", "EXCEPT DISTINCT table operator", 1, NULL},
+    {"E071", "05", "Columns combined via table operators need not have exactly the same data type", 1, NULL},
+    {"E071", "06", "Table operators in subqueries", 1, NULL},
+    {"E081", "", "Basic Privileges", 1, NULL},
+    {"E081", "01", "SELECT privilege", 1, NULL},
+    {"E081", "02", "DELETE privilege", 1, NULL},
+    {"E081", "03", "INSERT privilege at the table level", 1, NULL},
+    {"E081", "04", "UPDATE privilege at the table level", 1, NULL},
+    {"E081", "05", "UPDATE privilege at the column level", 1, NULL},
+    {"E081", "06", "REFERENCES privilege at the table level", 1, NULL},
+    {"E081", "07", "REFERENCES privilege at the column level", 1, NULL},
+    {"E081", "08", "WITH GRANT OPTION", 1, NULL},
+    {"E081", "09", "USAGE privilege", 1, NULL},
+    {"E081", "10", "EXECUTE privilege", 1, NULL},
+    {"E091", "", "Set functions", 1, NULL},
+    {"E091", "01", "AVG", 1, NULL},
+    {"E091", "02", "COUNT", 1, NULL},
+    {"E091", "03", "MAX", 1, NULL},
+    {"E091", "04", "MIN", 1, NULL},
+    {"E091", "05", "SUM", 1, NULL},
+    {"E091", "06", "ALL quantifier", 1, NULL},
+    {"E091", "07", "DISTINCT quantifier", 1, NULL},
+    {"E101", "", "Basic data manipulation", 1, NULL},
+    {"E101", "01", "INSERT statement", 1, NULL},
+    {"E101", "03", "Searched UPDATE statement", 1, NULL},
+    {"E101", "04", "Searched DELETE statement", 1, NULL},
+    {"E111", "", "Single row SELECT statement", 1, "in SQL routines"},
+    {"E121", "", "Basic cursor support", 1, NULL},
+    {"E121", "01", "DECLARE CURSOR", 1, NULL},
+    {"E121", "02", "ORDER BY columns need not be in select list", 1, NULL},
+    {"E121", "03", "Value expressions in ORDER BY clause", 1, NULL},
+    {"E121", "04", "OPEN statement", 1, NULL},
+    {"E121", "06", "Positioned UPDATE statement", 1, NULL},
+    {"E121", "07", "Positioned DELETE statement", 1, NULL},
+    {"E121", "08", "CLOSE statement", 1, NULL},
+    {"E121", "10", "FETCH statement: implicit NEXT", 1, NULL},
+    {"E121", "17", "WITH HOLD cursors", 1, NULL},
+    {"E131", "", "Null value support (nulls in lieu of values)", 1, NULL},
+    {"E141", "", "Basic integrity constraints", 1, NULL},
+    {"E141", "01", "NOT NULL constraints", 1, NULL},
+    {"E141", "02", "UNIQUE constraint of NOT NULL columns", 1, NULL},
+    {"E141", "03", "PRIMARY KEY constraints", 1, NULL},
+    {"E141", "04", "Basic FOREIGN KEY constraint with the NO ACTION default for both referential delete action and referential update action", 1, NULL},
+    {"E141", "06", "CHECK constraint", 1, NULL},
+    {"E141", "07", "Column defaults", 1, NULL},
+    {"E141", "08", "NOT NULL inferred on PRIMARY KEY", 1, NULL},
+    {"E141", "10", "Names in a foreign key can be specified in any order", 1, NULL},
+    {"E151", "", "Transaction support", 1, NULL},
+    {"E151", "01", "COMMIT statement", 1, NULL},
+    {"E151", "02", "ROLLBACK statement", 1, NULL},
+    {"E152", "", "Basic SET TRANSACTION statement", 1, NULL},
+    {"E152", "01", "SET TRANSACTION statement: ISOLATION LEVEL SERIALIZABLE clause", 1, NULL},
+    {"E152", "02", "SET TRANSACTION statement: READ ONLY and READ WRITE clauses", 1, NULL},
+    {"E153", "", "Updatable queries with subqueries", 1, NULL},
+    {"E161", "", "SQL comments using leading double minus", 1, NULL},
+    {"E171", "", "SQLSTATE support", 1, NULL},
+    {"F031", "", "Basic schema manipulation", 1, NULL},
+    {"F031", "01", "CREATE TABLE statement to create persistent base tables", 1, NULL},
+    {"F031", "02", "CREATE VIEW statement", 1, NULL},
+    {"F031", "03", "GRANT statement", 1, NULL},
+    {"F031", "04", "ALTER TABLE statement: ADD COLUMN clause", 1, NULL},
+    {"F031", "13", "DROP TABLE statement: RESTRICT clause", 1, NULL},
+    {"F031", "16", "DROP VIEW statement: RESTRICT clause", 1, NULL},
+    {"F031", "19", "REVOKE statement: RESTRICT clause", 1, NULL},
+    {"F032", "", "CASCADE drop behavior", 1, NULL},
+    {"F033", "", "ALTER TABLE statement: DROP COLUMN clause", 1, NULL},
+    {"F034", "", "Extended REVOKE statement", 1, NULL},
+    {"F041", "", "Basic joined table", 1, NULL},
+    {"F041", "01", "Inner join (but not necessarily the INNER keyword)", 1, NULL},
+    {"F041", "02", "INNER keyword", 1, NULL},
+    {"F041", "03", "LEFT OUTER JOIN", 1, NULL},
+    {"F041", "04", "RIGHT OUTER JOIN", 1, NULL},
+    {"F041", "05", "Outer joins can be nested", 1, NULL},
+    {"F041", "07", "The inner table in a left or right outer join can also be used in an inner join", 1, NULL},
+    {"F041", "08", "All comparison operators are supported (rather than just =)", 1, NULL},
+    {"F051", "", "Basic date and time", 1, NULL},
+    {"F051", "01", "DATE data type (including support of DATE literal)", 1, NULL},
+    {"F051", "02", "TIME data type (including support of TIME literal) with fractional seconds precision of at least 0", 1, NULL},
+    {"F051", "03", "TIMESTAMP data type (including support of TIMESTAMP literal) with fractional seconds precision of at least 0 and 6", 1, NULL},
+    {"F051", "04", "Comparison predicate on DATE, TIME, and TIMESTAMP data types", 1, NULL},
+    {"F051", "05", "Explicit CAST between datetime types and character string types", 1, NULL},
+    {"F051", "06", "CURRENT_DATE", 1, NULL},
+    {"F051", "07", "LOCALTIME", 1, NULL},
+    {"F051", "08", "LOCALTIMESTAMP", 1, NULL},
+    {"F052", "", "Intervals and datetime arithmetic", 1, NULL},
+    {"F053", "", "OVERLAPS predicate", 1, NULL},
+    {"F081", "", "UNION and EXCEPT in views", 1, NULL},
+    {"F131", "", "Grouped operations", 1, NULL},
+    {"F171", "", "Multiple schemas per user", 1, NULL},
+    {"F191", "", "Referential delete actions", 1, NULL},
+    {"F200", "", "TRUNCATE TABLE statement", 1, NULL},
+    {"F201", "", "CAST function", 1, NULL},
+    {"F202", "", "TRUNCATE TABLE: identity column restart option", 1, NULL},
+    {"F221", "", "Explicit defaults", 1, NULL},
+    {"F222", "", "INSERT statement: DEFAULT VALUES clause", 1, NULL},
+    {"F251", "", "Domain support", 1, NULL},
+    {"F261", "", "CASE expression", 1, NULL},
+    {"F261", "01", "Simple CASE", 1, NULL},
+    {"F261", "02", "Searched CASE", 1, NULL},
+    {"F261", "03", "NULLIF", 1, NULL},
+    {"F261", "04", "COALESCE", 1, NULL},
+    {"F262", "", "Extended CASE expression", 1, NULL},
+    {"F271", "", "Compound character literals", 1, NULL},
+    {"F281", "", "LIKE enhancements", 1, NULL},
+    {"F291", "", "UNIQUE predicate", 1, NULL},
+    {"F292", "", "UNIQUE null treatment", 1, NULL},
+    {"F301", "", "CORRESPONDING in query expressions", 1, NULL},
+    {"F302", "", "INTERSECT table operator", 1, NULL},
+    {"F304", "", "EXCEPT ALL table operator", 1, NULL},
+    {"F311", "", "Schema definition statement", 1, NULL},
+    {"F311", "01", "CREATE SCHEMA", 1, NULL},
+    {"F311", "02", "CREATE TABLE for persistent base tables", 1, NULL},
+    {"F311", "03", "CREATE VIEW", 1, NULL},
+    {"F311", "04", "CREATE VIEW: WITH CHECK OPTION", 1, NULL},
+    {"F311", "05", "GRANT statement", 1, NULL},
+    {"F312", "", "MERGE statement", 1, NULL},
+    {"F313", "", "Enhanced MERGE statement", 1, NULL},
+    {"F314", "", "MERGE statement with DELETE branch", 1, NULL},
+    {"F321", "", "User authorization", 1, NULL},
+    {"F381", "", "Extended schema manipulation", 1, NULL},
+    {"F382", "", "Alter column data type", 1, NULL},
+    {"F383", "", "Set column not null clause", 1, NULL},
+    {"F391", "", "Long identifiers", 1, NULL},
+    {"F392", "", "Unicode escapes in identifiers", 1, NULL},
+    {"F393", "", "Unicode escapes in literals", 1, NULL},
+    {"F401", "", "Extended joined table", 1, NULL},
+    {"F401", "01", "NATURAL JOIN", 1, NULL},
+    {"F401", "02", "FULL OUTER JOIN", 1, NULL},
+    {"F401", "04", "CROSS JOIN", 1, NULL},
+    {"F411", "", "Time zone specification", 1, NULL},
+    {"F421", "", "National character", 1, NULL},
+    {"F431", "", "Read-only scrollable cursors", 1, NULL},
+    {"F441", "", "Extended set function support", 1, NULL},
+    {"F442", "", "Mixed column references in set functions", 1, NULL},
+    {"F471", "", "Scalar subquery values", 1, NULL},
+    {"F481", "", "Expanded NULL predicate", 1, NULL},
+    {"F491", "", "Constraint management", 1, NULL},
+    {"F531", "", "Temporary tables", 1, NULL},
+    {"F555", "", "Enhanced seconds precision", 0, "fractional seconds go to microseconds"},
+    {"F561", "", "Full value expressions", 1, NULL},
+    {"F571", "", "Truth value tests", 1, NULL},
+    {"F591", "", "Derived tables", 1, NULL},
+    {"F641", "", "Row and table constructors", 1, NULL},
+    {"F651", "", "Catalog name qualifiers", 1, NULL},
+    {"F661", "", "Simple tables", 1, NULL},
+    {"F671", "", "Subqueries in CHECK", 0, NULL},
+    {"F690", "", "Collation support", 0, NULL},
+    {"F701", "", "Referential update actions", 1, NULL},
+    {"F711", "", "ALTER domain", 1, NULL},
+    {"F721", "", "Deferrable constraints", 1, NULL},
+    {"F741", "", "Referential MATCH types", 1, NULL},
+    {"F751", "", "View CHECK enhancements", 1, NULL},
+    {"F761", "", "Session management", 1, NULL},
+    {"F791", "", "Insensitive cursors", 1, NULL},
+    {"F850", "", "Top-level ORDER BY in query expression", 1, NULL},
+    {"F851", "", "ORDER BY in subqueries", 1, NULL},
+    {"F855", "", "Nested ORDER BY in query expression", 1, NULL},
+    {"F856", "", "Nested FETCH FIRST in query expression", 1, NULL},
+    {"F857", "", "Top-level FETCH FIRST in query expression", 1, NULL},
+    {"F858", "", "FETCH FIRST in subqueries", 1, NULL},
+    {"F861", "", "Top-level OFFSET in query expression", 1, NULL},
+    {"F862", "", "OFFSET in subqueries", 1, NULL},
+    {"F863", "", "Nested OFFSET in query expression", 1, NULL},
+    {"F866", "", "FETCH FIRST clause: PERCENT option", 1, NULL},
+    {"F867", "", "FETCH FIRST clause: WITH TIES option", 1, NULL},
+    {"P001", "", "Stored modules", 0, NULL},
+    {"P002", "", "Computational completeness", 1, NULL},
+    {"P003", "", "Information Schema views", 1, NULL},
+    {"P005", "", "Qualified SQL variable references", 1, NULL},
+    {"R010", "", "Row pattern recognition: FROM clause", 1, NULL},
+    {"S011", "", "Distinct data types", 0, NULL},
+    {"S023", "", "Basic structured types", 0, NULL},
+    {"S051", "", "Create table of type", 0, NULL},
+    {"S091", "", "Basic array support", 1, NULL},
+    {"S095", "", "Array constructors by query", 1, NULL},
+    {"S096", "", "Optional array bounds", 1, NULL},
+    {"S097", "", "Array element assignment", 1, NULL},
+    {"S098", "", "ARRAY_AGG", 1, NULL},
+    {"S271", "", "Basic multiset support", 1, NULL},
+    {"S275", "", "Advanced multiset support", 1, NULL},
+    {"S301", "", "Enhanced UNNEST", 1, NULL},
+    {"S403", "", "ARRAY_MAX_CARDINALITY", 1, NULL},
+    {"S404", "", "TRIM_ARRAY", 1, NULL},
+    {"T031", "", "BOOLEAN data type", 1, NULL},
+    {"T041", "", "Basic LOB data type support", 0, NULL},
+    {"T041", "01", "BLOB data type", 1, NULL},
+    {"T041", "02", "CLOB data type", 1, NULL},
+    {"T041", "05", "LOB locator: non-holdable", 0, NULL},
+    {"T051", "", "Row types", 0, NULL},
+    {"T071", "", "BIGINT data type", 1, NULL},
+    {"T121", "", "WITH (excluding RECURSIVE) in query expression", 1, NULL},
+    {"T122", "", "WITH (excluding RECURSIVE) in subquery", 1, NULL},
+    {"T131", "", "Recursive query", 1, NULL},
+    {"T132", "", "Recursive query in subquery", 1, NULL},
+    {"T141", "", "SIMILAR predicate", 1, NULL},
+    {"T151", "", "DISTINCT predicate", 1, NULL},
+    {"T152", "", "DISTINCT predicate with negation", 1, NULL},
+    {"T171", "", "LIKE clause in table definition", 1, NULL},
+    {"T172", "", "AS subquery clause in table definition", 1, NULL},
+    {"T174", "", "Identity columns", 1, NULL},
+    {"T175", "", "Generated columns", 1, NULL},
+    {"T176", "", "Sequence generator support", 1, NULL},
+    {"T177", "", "Sequence generator support: simple restart option", 1, NULL},
+    {"T178", "", "Identity columns: simple restart option", 1, NULL},
+    {"T180", "", "System-versioned tables", 1, NULL},
+    {"T181", "", "Application-time period tables", 1, NULL},
+    {"T200", "", "Trigger DDL", 1, NULL},
+    {"T211", "", "Basic trigger capability", 1, NULL},
+    {"T212", "", "Enhanced trigger capability", 1, NULL},
+    {"T213", "", "INSTEAD OF triggers", 1, NULL},
+    {"T217", "", "TRIGGER privilege", 1, NULL},
+    {"T218", "", "Multiple triggers for the same event executed in the order created", 0, "triggers of one timing fire in name order"},
+    {"T241", "", "START TRANSACTION statement", 1, NULL},
+    {"T261", "", "Chained transactions", 1, NULL},
+    {"T271", "", "Savepoints", 1, NULL},
+    {"T272", "", "Enhanced savepoint management", 1, NULL},
+    {"T281", "", "SELECT privilege with column granularity", 1, NULL},
+    {"T312", "", "OVERLAY function", 1, NULL},
+    {"T321", "", "Basic SQL-invoked routines", 1, NULL},
+    {"T321", "01", "User-defined functions with no overloading", 1, NULL},
+    {"T321", "02", "User-defined stored procedures with no overloading", 1, NULL},
+    {"T321", "03", "Function invocation", 1, NULL},
+    {"T321", "04", "CALL statement", 1, NULL},
+    {"T321", "05", "RETURN statement", 1, NULL},
+    {"T321", "06", "ROUTINES view", 1, NULL},
+    {"T321", "07", "PARAMETERS view", 1, NULL},
+    {"T325", "", "Qualified SQL parameter references", 1, NULL},
+    {"T326", "", "Table functions", 0, NULL},
+    {"T331", "", "Basic roles", 1, NULL},
+    {"T332", "", "Extended roles", 1, NULL},
+    {"T341", "", "Overloading of SQL-invoked functions and procedures", 0, NULL},
+    {"T351", "", "Bracketed comments", 1, NULL},
+    {"T431", "", "Extended grouping capabilities", 1, NULL},
+    {"T432", "", "Nested and concatenated GROUPING SETS", 1, NULL},
+    {"T433", "", "Multiargument GROUPING function", 1, NULL},
+    {"T434", "", "GROUP BY DISTINCT", 1, NULL},
+    {"T441", "", "ABS and MOD functions", 1, NULL},
+    {"T461", "", "Symmetric BETWEEN predicate", 1, NULL},
+    {"T471", "", "Result sets return value", 0, NULL},
+    {"T491", "", "LATERAL derived table", 1, NULL},
+    {"T495", "", "Combined data change and retrieval", 1, NULL},
+    {"T501", "", "Enhanced EXISTS predicate", 1, NULL},
+    {"T521", "", "Named arguments in CALL statement", 0, NULL},
+    {"T551", "", "Optional key words for default syntax", 1, NULL},
+    {"T581", "", "Regular expression substring function", 1, NULL},
+    {"T591", "", "UNIQUE constraints of possibly null columns", 1, NULL},
+    {"T611", "", "Elementary OLAP operations", 1, NULL},
+    {"T612", "", "Advanced OLAP operations", 1, NULL},
+    {"T613", "", "Sampling", 1, NULL},
+    {"T614", "", "NTILE function", 1, NULL},
+    {"T615", "", "LEAD and LAG functions", 1, NULL},
+    {"T616", "", "Null treatment option for LEAD and LAG functions", 1, NULL},
+    {"T617", "", "FIRST_VALUE and LAST_VALUE functions", 1, NULL},
+    {"T618", "", "NTH_VALUE function", 1, NULL},
+    {"T620", "", "WINDOW clause: GROUPS option", 1, NULL},
+    {"T621", "", "Enhanced numeric functions", 1, NULL},
+    {"T622", "", "Trigonometric functions", 1, NULL},
+    {"T623", "", "General logarithm functions", 1, NULL},
+    {"T624", "", "Common logarithm functions", 1, NULL},
+    {"T625", "", "LISTAGG", 1, NULL},
+    {"T631", "", "IN predicate with one list element", 1, NULL},
+    {"T641", "", "Multiple column assignment", 1, NULL},
+    {"T651", "", "SQL-schema statements in SQL routines", 0, NULL},
+    {"T652", "", "SQL-dynamic statements in SQL routines", 0, NULL},
+    {"T655", "", "Cyclically dependent routines", 0, NULL},
+    {"T661", "", "Non-decimal integer literals", 1, NULL},
+    {"T662", "", "Underscores in numeric literals", 1, NULL},
+    {"T811", "", "Basic SQL/JSON constructor functions", 0, NULL},
+    {"T821", "", "Basic SQL/JSON query operators", 0, NULL},
+    {"X010", "", "XML type", 0, NULL},
+};
+
+static const struct { const char *id, *name; int supported; const char *comment; } parts[] = {
+    {"1", "Framework (SQL/Framework)", 0, NULL},
+    {"2", "Foundation (SQL/Foundation)", 0, "most of it; see sql_features"},
+    {"3", "Call-Level Interface (SQL/CLI)", 0, "a C API of its own instead"},
+    {"4", "Persistent Stored Modules (SQL/PSM)", 0, "routines and their statements; no SQL modules"},
+    {"9", "Management of External Data (SQL/MED)", 0, NULL},
+    {"10", "Object Language Bindings (SQL/OLB)", 0, NULL},
+    {"11", "Information and Definition Schema (SQL/Schemata)", 0, "most views; see sql_features"},
+    {"13", "Routines and Types Using the Java Programming Language (SQL/JRT)", 0, NULL},
+    {"14", "XML-Related Specifications (SQL/XML)", 0, NULL},
+    {"15", "Multi-Dimensional Arrays (SQL/MDA)", 0, NULL},
+    {"16", "Property Graph Queries (SQL/PGQ)", 0, NULL}
+};
+
+static db_value_t yes_no(int yes)
+{
+    return text_value(yes ? "YES" : "NO");
+}
+
+static db_status_t conformance_view(db_t *db, db_table_t *view)
+{
+    db_value_t v[7];
+    char version[24];
+    unsigned a, b, c;
+    size_t i;
+    db_status_t status;
+    status = DB_OK;
+    memset(v, 0, sizeof(v));
+    switch (view->info) {
+    case INFO_SQL_FEATURES:
+        for (i = 0; status == DB_OK && i < sizeof(features) / sizeof(*features); i++) {
+            const feature_t *f;
+            f = &features[i];
+            v[0] = text_value(f->id);
+            /* A sub-feature's row repeats its feature's name. */
+            if (f->sub[0]) {
+                size_t j;
+                for (j = i; j > 0 && !strcmp(features[j - 1].id, f->id); j--) {}
+                v[1] = text_value(!features[j].sub[0] ? features[j].name : "");
+                v[3] = text_value(f->name);
+            } else {
+                v[1] = text_value(f->name);
+                v[3] = text_value("");
+            }
+            v[2] = text_value(f->sub);
+            v[4] = yes_no(f->supported);
+            db_value_clear(&v[5]);
+            db_value_clear(&v[6]);
+            if (f->comment) v[6] = text_value(f->comment);
+            status = append(db, view, v);
+        }
+        return status;
+    case INFO_SQL_PARTS:
+        for (i = 0; status == DB_OK && i < sizeof(parts) / sizeof(*parts); i++) {
+            v[0] = text_value(parts[i].id);
+            v[1] = text_value(parts[i].name);
+            v[2] = yes_no(parts[i].supported);
+            db_value_clear(&v[3]);
+            db_value_clear(&v[4]);
+            if (parts[i].comment) v[4] = text_value(parts[i].comment);
+            status = append(db, view, v);
+        }
+        return status;
+    case INFO_SQL_IMPLEMENTATION_INFO: {
+        static const struct { const char *id, *name; long integer; const char *text, *comment; } info[] = {
+            {"10003", "CATALOG NAME", -1, "Y", "the one catalog is dsadb"},
+            {"17", "DBMS NAME", -1, "DSA DB", NULL},
+            {"18", "DBMS VERSION", -1, NULL, NULL},
+            {"26", "DEFAULT TRANSACTION ISOLATION", 8, NULL, "SERIALIZABLE"},
+            {"28", "IDENTIFIER CASE", 2, NULL, "unquoted identifiers are folded to lower case"},
+            {"46", "TRANSACTION CAPABLE", 2, NULL, "data changes and schema changes alike"},
+            {"85", "NULL COLLATION", 1, NULL, "nulls sort before other values"}
+        };
+        a = b = c = 0;
+        sscanf(DB_VERSION, "%u.%u.%u", &a, &b, &c);
+        sprintf(version, "%02u.%02u.%04u", a % 100, b % 100, c % 10000);
+        for (i = 0; status == DB_OK && i < sizeof(info) / sizeof(*info); i++) {
+            v[0] = text_value(info[i].id);
+            v[1] = text_value(info[i].name);
+            db_value_clear(&v[2]);
+            db_value_clear(&v[3]);
+            db_value_clear(&v[4]);
+            if (info[i].integer >= 0) v[2] = integer_value(info[i].integer);
+            if (info[i].text) v[3] = text_value(info[i].text);
+            if (!strcmp(info[i].id, "18")) v[3] = text_value(version);
+            if (info[i].comment) v[4] = text_value(info[i].comment);
+            status = append(db, view, v);
+        }
+        return status;
+    }
+    default: {
+        /* SQL_SIZING: 0 means no fixed limit. */
+        struct { long id; const char *name; long value; const char *comment; } sizing[] = {
+            {34, "MAXIMUM CATALOG NAME LENGTH", 63, NULL},
+            {30, "MAXIMUM COLUMN NAME LENGTH", 63, NULL},
+            {97, "MAXIMUM COLUMNS IN GROUP BY", 0, NULL},
+            {99, "MAXIMUM COLUMNS IN ORDER BY", 0, NULL},
+            {100, "MAXIMUM COLUMNS IN SELECT", DB_MAX_COLUMNS, NULL},
+            {101, "MAXIMUM COLUMNS IN TABLE", DB_MAX_COLUMNS, NULL},
+            {1, "MAXIMUM CONCURRENT ACTIVITIES", 0, NULL},
+            {31, "MAXIMUM CURSOR NAME LENGTH", 63, NULL},
+            {0, "MAXIMUM DRIVER CONNECTIONS", -1, "an embedded library; no driver"},
+            {10005, "MAXIMUM IDENTIFIER LENGTH", 63, NULL},
+            {32, "MAXIMUM SCHEMA NAME LENGTH", 63, "a schema and an object name together hold at most 63 bytes"},
+            {20000, "MAXIMUM STATEMENT OCTETS", 0, "db_config_t.max_sql_bytes"},
+            {35, "MAXIMUM TABLE NAME LENGTH", 63, NULL},
+            {106, "MAXIMUM TABLES IN SELECT", 0, NULL},
+            {107, "MAXIMUM USER NAME LENGTH", 63, NULL},
+            {25003, "MAXIMUM CURRENT ROLE LENGTH", 63, NULL},
+            {25004, "MAXIMUM SESSION USER LENGTH", 63, NULL}
+        };
+        sizing[11].value = (long)db->config.max_sql_bytes;
+        for (i = 0; status == DB_OK && i < sizeof(sizing) / sizeof(*sizing); i++) {
+            v[0] = integer_value(sizing[i].id);
+            v[1] = text_value(sizing[i].name);
+            db_value_clear(&v[2]);
+            db_value_clear(&v[3]);
+            if (sizing[i].value >= 0) v[2] = integer_value(sizing[i].value);
+            if (sizing[i].comment) v[3] = text_value(sizing[i].comment);
+            status = append(db, view, v);
+        }
+        return status;
+    }
+    }
+}
+
 db_status_t db_info_refresh(db_t *db, db_table_t *view)
 {
     db_value_t v[24];
@@ -704,6 +1187,7 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
     cursor = 0;
     if (view->info >= INFO_TABLE_PRIVILEGES && view->info <= INFO_ADMINISTRABLE_ROLES)
         return privilege_view(db, view);
+    if (view->info >= INFO_SQL_FEATURES && view->info <= INFO_SQL_SIZING) return conformance_view(db, view);
     v[0] = text_value("dsadb");
     v[1] = text_value("public");
     if (view->info == INFO_SCHEMATA) {

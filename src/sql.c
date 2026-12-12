@@ -695,6 +695,10 @@ static void info_view(parser_t *p, const char *name, db_info_kind_t *info)
     else if (!strcmp(name, "applicable_roles")) *info = INFO_APPLICABLE_ROLES;
     else if (!strcmp(name, "enabled_roles")) *info = INFO_ENABLED_ROLES;
     else if (!strcmp(name, "administrable_role_authorizations")) *info = INFO_ADMINISTRABLE_ROLES;
+    else if (!strcmp(name, "sql_features")) *info = INFO_SQL_FEATURES;
+    else if (!strcmp(name, "sql_parts")) *info = INFO_SQL_PARTS;
+    else if (!strcmp(name, "sql_implementation_info")) *info = INFO_SQL_IMPLEMENTATION_INFO;
+    else if (!strcmp(name, "sql_sizing")) *info = INFO_SQL_SIZING;
     else parse_fail(p, DB_NOT_FOUND, "unknown information_schema view");
 }
 

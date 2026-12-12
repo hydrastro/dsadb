@@ -1,3 +1,12 @@
+# Continuing from 0.99.0
+
+Conformance views: `features[]` in information_schema.c is the
+supported-features table (feature rows first, then their subfeatures,
+contiguous); update it with each feature, and add a probe for it to
+tests/conformance.py. `conformance_view` fills sql_features, sql_parts,
+sql_implementation_info and sql_sizing (INFO_SQL_FEATURES ..
+INFO_SQL_SIZING, after the privilege views' range).
+
 # Continuing from 0.98.0
 
 SQL/PSM functions: function_signature sets `compound` when no RETURN

@@ -1,3 +1,16 @@
+# 0.99.1 — conformance metadata
+
+- information_schema views of conformance (SQL:2023 Part 11):
+  `sql_features` (feature and subfeature identifiers and names, whether
+  supported, comments), `sql_parts`, `sql_implementation_info` (DBMS
+  NAME, DBMS VERSION from DB_VERSION, IDENTIFIER CASE, TRANSACTION
+  CAPABLE, DEFAULT TRANSACTION ISOLATION, NULL COLLATION, CATALOG NAME)
+  and `sql_sizing` (the limits, the statement size from the database's
+  configuration). The data is a table in information_schema.c.
+- tests/conformance.py: the views' consistency, a probe statement for
+  supported features, and statements that must fail for some unsupported
+  ones.
+
 # 0.99.0 — functions with SQL/PSM bodies
 
 - `CREATE FUNCTION ... RETURNS type [characteristics] <SQL/PSM

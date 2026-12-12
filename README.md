@@ -1,4 +1,4 @@
-# DSA DB 0.99.0
+# DSA DB 0.99.1
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -43,6 +43,30 @@ every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Conformance metadata
+
+```sql
+SELECT feature_id, sub_feature_id, feature_name, sub_feature_name
+  FROM information_schema.sql_features WHERE is_supported = 'NO';
+SELECT * FROM information_schema.sql_parts;
+SELECT * FROM information_schema.sql_implementation_info;   -- DBMS NAME, DBMS VERSION, ...
+SELECT * FROM information_schema.sql_sizing;                -- identifier and column limits
+```
+
+`information_schema.sql_features` lists the SQL:2023 features and
+subfeatures by their identifiers (E011, F312, T321-04 ...) with whether
+this version supports them: all of Core SQL and some 130 optional
+features are marked supported, and a feature only when all of its listed
+subfeatures are; the notable gaps (collations, distinct and structured
+types, row types, routine overloading, SQL modules, table functions,
+JSON, XML) are listed as unsupported. `sql_parts` gives the parts of the
+standard, `sql_implementation_info` the DBMS name and version,
+identifier case, default isolation and null collation, and `sql_sizing`
+the limits (identifiers of 63 bytes, 64 columns in a table or a select
+list, the statement size the database was opened with). tests/conformance.py
+runs a statement for supported features it names and checks that some
+unsupported ones fail.
 
 ### Functions with SQL/PSM bodies
 
