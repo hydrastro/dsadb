@@ -183,6 +183,7 @@ void db_table_destroy(db_t *db, db_table_t *table)
     db_destroy_checks(db, &table->checks);
     db_unique_destroy(db, table);
     db_free(db, table->view_text);
+    db_free(db, table->enum_labels);
     db_free(db, table->sequence);
     db_free(db, table->identity);
     for (i = 0; i < ds_vec_size(&table->generated); i++)
@@ -1262,11 +1263,24 @@ static void clear_source(db_t *db, db_derived_t *d)
 
 /* The enclosing statement finished: its tables may change before the
  * next execution, so the subqueries' automatic indexes go too. */
+static void memo_clear(db_t *db, db_derived_t *d)
+{
+    if (d->memo) {
+        ds_swiss_map_destroy(d->memo);
+        db_free(db, d->memo);
+        d->memo = NULL;
+    }
+    db_free_text(db, &d->memo_text);
+    d->memo_hits = d->memo_misses = 0;
+    if (d->memo_state < 3) d->memo_state = 0;
+}
+
 void db_clear_sources(db_stmt_t *stmt)
 {
     db_derived_t *d;
     for (d = stmt->sources; d; d = d->next) {
         clear_source(stmt->db, d);
+        memo_clear(stmt->db, d);
         if (d->correlated) db_drop_auto_index(d->query);
         /* A function body's subqueries ran on the caller's behalf. */
         if (d->query && d->query->function_name && d->query->sources) db_clear_sources(d->query);
@@ -1431,6 +1445,7 @@ static void restart_cursor(db_stmt_t *stmt)
     stmt->state = ST_READY;
     stmt->position = stmt->matched = stmt->emitted = stmt->changes = 0;
     stmt->plain_scan = 0;
+    stmt->leading_state = 0;
     stmt->order_done = 0;
     stmt->point_row = DB_NONE; stmt->cancelled = 0;
     stmt->covered_count = stmt->filtered_prefixes = 0;
@@ -2382,6 +2397,11 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
         group = (db_group_key_t *)ds_vec_at(&s->groups, ins->index);
         ins = (db_instruction_t *)ds_vec_back(&group->program->code);
     }
+    if (ins->op == OP_ENUM) {
+        /* The column is of the enumerated type. */
+        out->labels = ins->value.u.basic.text.data;
+        if (ins - 1 >= (db_instruction_t *)ds_vec_data(&p->program->code)) ins--;
+    }
     if (ins->op == OP_COLLATE) {
         /* The column takes the collation, implicitly (6.31), and the
          * operand's length. */
@@ -2661,31 +2681,43 @@ static size_t key_bytes(const db_value_t *v, unsigned char *out)
     return n;
 }
 
-/* Upper-case hex of a key over the given columns, then '/'. */
-static size_t hex_key(const db_value_t *row, const size_t *columns, size_t count, char *out)
+/* Upper-case hex of a key over the given columns, then '/'. A column
+ * flagged DB_SEARCH_DESC has its bytes inverted, which reverses the order
+ * of prefix-free keys; NULL's byte (0, or 2 to follow the others) makes it
+ * come first or, flagged DB_SEARCH_NULLS_LAST, last. */
+static size_t hex_key(const db_value_t *row, const size_t *columns, size_t count, const unsigned char *flags,
+                      char *out)
 {
     static const char hex[] = "0123456789ABCDEF";
-    unsigned char bytes[64];
+    unsigned char bytes[64], flip;
     size_t i, j, n, used;
     used = 0;
     for (i = 0; i < count; i++) {
+        flip = flags && (flags[i] & DB_SEARCH_DESC) ? 0xFF : 0;
         n = key_bytes(&row[columns[i]], NULL);
         if (n <= sizeof(bytes)) {
             key_bytes(&row[columns[i]], bytes);
-            if (out) for (j = 0; j < n; j++) { out[used + 2 * j] = hex[bytes[j] >> 4]; out[used + 2 * j + 1] = hex[bytes[j] & 15]; }
+            if (flags && row[columns[i]].type == DB_NULL &&
+                !(flags[i] & DB_SEARCH_NULLS_LAST) != !(flags[i] & DB_SEARCH_DESC)) bytes[0] = 2;
+            if (out) for (j = 0; j < n; j++) {
+                out[used + 2 * j] = hex[(bytes[j] ^ flip) >> 4];
+                out[used + 2 * j + 1] = hex[(bytes[j] ^ flip) & 15];
+            }
         } else if (out) {
             /* Long text: escape on the fly. */
             const db_text_t *t;
             size_t at;
+            unsigned char c;
             t = &row[columns[i]].u.basic.text;
             at = used;
-            out[at++] = '0'; out[at++] = '1';
+            out[at++] = hex[(1 ^ flip) >> 4]; out[at++] = hex[(1 ^ flip) & 15];
             for (j = 0; j < t->size; j++) {
-                out[at++] = hex[(unsigned char)t->data[j] >> 4];
-                out[at++] = hex[(unsigned char)t->data[j] & 15];
-                if (!t->data[j]) { out[at++] = 'F'; out[at++] = 'F'; }
+                c = (unsigned char)((unsigned char)t->data[j] ^ flip);
+                out[at++] = hex[c >> 4];
+                out[at++] = hex[c & 15];
+                if (!t->data[j]) { out[at++] = hex[(0xFF ^ flip) >> 4]; out[at++] = hex[(0xFF ^ flip) & 15]; }
             }
-            out[at++] = '0'; out[at++] = '0'; out[at++] = '0'; out[at++] = '0';
+            for (j = 0; j < 4; j++) out[at++] = hex[flip & 15];
         }
         used += 2 * n;
     }
@@ -2717,14 +2749,14 @@ static db_status_t search_row(db_t *db, const db_search_cycle_t *x, db_value_t *
     int found;
     if (x->search) {
         parent = row[x->seq];
-        n = hex_key(row, x->by, x->by_count, NULL);
+        n = hex_key(row, x->by, x->by_count, x->by_flags, NULL);
         if (x->search == 1) {
             size = (parent.type == DB_TEXT ? parent.u.basic.text.size : 0);
             if (n > DB_NONE / 2 - size) return db_fail(db, DB_LIMIT, 0, "SEARCH sequence is too long");
             data = (char *)db_alloc(db, size + n + 1);
             if (!data) return db_alloc_error(db);
             if (size) memcpy(data, parent.u.basic.text.data, size);
-            hex_key(row, x->by, x->by_count, data + size);
+            hex_key(row, x->by, x->by_count, x->by_flags, data + size);
             size += n;
         } else {
             static const char hex[] = "0123456789ABCDEF";
@@ -2742,7 +2774,7 @@ static db_status_t search_row(db_t *db, const db_search_cycle_t *x, db_value_t *
             if (!data) return db_alloc_error(db);
             for (at = 0; at < 8; at++) data[at] = hex[(depth >> (28 - 4 * at)) & 15];
             data[8] = '/';
-            hex_key(row, x->by, x->by_count, data + 9);
+            hex_key(row, x->by, x->by_count, x->by_flags, data + 9);
         }
         data[size] = '\0';
         db_value_release(db, &row[x->seq]);
@@ -2753,14 +2785,14 @@ static db_status_t search_row(db_t *db, const db_search_cycle_t *x, db_value_t *
     }
     if (x->mark != DB_NONE) {
         parent = row[x->path];
-        n = hex_key(row, x->cycle, x->cycle_count, NULL);
+        n = hex_key(row, x->cycle, x->cycle_count, NULL, NULL);
         size = parent.type == DB_TEXT ? parent.u.basic.text.size : 0;
         if (n > DB_NONE / 2 - size) return db_fail(db, DB_LIMIT, 0, "CYCLE path is too long");
         data = (char *)db_alloc(db, size + n + 1);
         if (!data) return db_alloc_error(db);
         if (size) memcpy(data, parent.u.basic.text.data, size);
         key = data + size;
-        hex_key(row, x->cycle, x->cycle_count, key);
+        hex_key(row, x->cycle, x->cycle_count, NULL, key);
         data[size + n] = '\0';
         /* A cycle: the key is already an element of the parent's path. */
         found = 0;
@@ -3161,10 +3193,16 @@ static void tag_derived(db_derived_t *d)
     n = ds_vec_size(&d->table->rows);
     for (c = 0; c < ds_vec_size(&d->table->columns); c++) {
         column = (db_column_t *)ds_vec_at(&d->table->columns, c);
-        if (!column->collation || column->type != DB_TEXT) continue;
+        if (column->type != DB_TEXT || (!column->collation && !column->labels)) continue;
         for (i = 0; i < n; i++) {
             row = db_slot(d->table, i)->row;
-            if (row && row[c].type == DB_TEXT) row[c].zone = (short)(DB_COLLATE_TAG | column->collation);
+            if (!row || row[c].type != DB_TEXT) continue;
+            if (column->labels) {
+                /* Labels keep their positions. */
+                long position;
+                position = db_enum_position(column->labels, &row[c].u.basic.text);
+                if (position >= 0) row[c].zone = (short)(DB_ENUM_TAG | position);
+            } else row[c].zone = (short)(DB_COLLATE_TAG | column->collation);
         }
     }
 }
@@ -3240,6 +3278,17 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offs
         if (status != DB_OK) return status;
     }
     tag_derived(d);
+    if (d->loop_column) {
+        size_t i;
+        db_value_t *row;
+        for (i = 0; i < ds_vec_size(&d->table->rows); i++) {
+            row = db_slot(d->table, i)->row;
+            if (row && row[d->loop_column - 1].type == DB_BOOLEAN && row[d->loop_column - 1].u.basic.integer) {
+                clear_source(s->db, d);
+                return db_fail_state(s->db, "22000", DB_CONSTRAINT, offset, "CONNECT BY loop in user data");
+            }
+        }
+    }
     d->ready = 1;
     return DB_OK;
 }
@@ -3527,6 +3576,105 @@ static int same_outer_value(const db_value_t *a, const db_value_t *b)
     return db_compare_values(a, b) == 0;
 }
 
+/* A query whose programs call nothing that may give another value for the
+ * same inputs: no RANDOM, UUIDs, sequences or SQL-invoked routines. */
+static int deterministic_query(const db_stmt_t *q, size_t depth)
+{
+    const db_program_t *program;
+    const db_instruction_t *code;
+    const db_derived_t *d;
+    size_t i, j, n;
+    if (!q || depth > 16) return 0;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&q->programs); i++) {
+        program = *(db_program_t **)ds_vec_at((ds_vec_t *)&q->programs, i);
+        code = (const db_instruction_t *)DB_VDATA(&program->code);
+        n = DB_VSIZE(&program->code);
+        for (j = 0; j < n; j++) {
+            if (code[j].op == OP_RANDOM || code[j].op == OP_UUID || code[j].op == OP_NEXTVAL ||
+                code[j].op == OP_CURRVAL || code[j].op == OP_SETVAL || code[j].op == OP_CALL) return 0;
+            if (code[j].op == OP_SUBQUERY && !deterministic_query(code[j].value.u.query->query, depth + 1)) return 0;
+        }
+    }
+    for (d = q->sources; d; d = d->next)
+        if (d->call || !deterministic_query(d->query, depth + 1)) return 0;
+    return 1;
+}
+
+/* A statement that calls no SQL-invoked routine, which might change the
+ * tables a subquery reads between two of its rows. */
+static int calls_nothing(const db_stmt_t *q)
+{
+    const db_program_t *program;
+    const db_instruction_t *code;
+    size_t i, j, n;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&q->programs); i++) {
+        program = *(db_program_t **)ds_vec_at((ds_vec_t *)&q->programs, i);
+        code = (const db_instruction_t *)DB_VDATA(&program->code);
+        n = DB_VSIZE(&program->code);
+        for (j = 0; j < n; j++) if (code[j].op == OP_CALL) return 0;
+    }
+    return 1;
+}
+
+/* Outer values that name their result: equal ones are the same value. */
+static int memo_keys(const db_value_t *values, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++) {
+        if (values[i].type == DB_TEXT ? values[i].zone || values[i].u.basic.integer :
+            values[i].type != DB_INTEGER && values[i].type != DB_BIGINT && values[i].type != DB_NULL &&
+            values[i].type != DB_BOOLEAN && values[i].type != DB_DATE) return 0;
+    }
+    return 1;
+}
+
+/* An earlier result for these outer values, when the subquery is
+ * deterministic and its outer values repeat often enough to pay. */
+static db_status_t memo_find(db_stmt_t *s, db_derived_t *d, const db_value_t *values, db_value_t *out, int *hit)
+{
+    db_value_t *found;
+    db_status_t status;
+    *hit = 0;
+    if (d->memo_state >= 2 || !memo_keys(values, d->correlated)) return DB_OK;
+    if (!d->memo_state) {
+        /* Only a query's: a write's subqueries may read what it changes. */
+        if (s->kind != ST_SELECT || !calls_nothing(s) || !deterministic_query(d->query, 0)) {
+            d->memo_state = 3;
+            return DB_OK;
+        }
+        d->memo = (ds_swiss_map_t *)db_alloc(s->db, sizeof(*d->memo));
+        if (!d->memo) return db_alloc_error(s->db);
+        status = db_tuple_map_db(s->db, d->memo, &d->correlated, sizeof(db_value_t));
+        if (status != DB_OK) { db_free(s->db, d->memo); d->memo = NULL; return status; }
+        d->memo_state = 1;
+    }
+    found = (db_value_t *)ds_swiss_map_get(d->memo, values);
+    if (found) {
+        *out = *found;
+        d->memo_hits++;
+        *hit = 1;
+        return DB_OK;
+    }
+    /* Mostly new values: the map costs more than it saves. */
+    if (++d->memo_misses > 512 && d->memo_hits < d->memo_misses) d->memo_state = 2;
+    return DB_OK;
+}
+
+static db_status_t memo_keep(db_stmt_t *s, db_derived_t *d, const db_value_t *values, const db_value_t *result)
+{
+    db_value_t key[DB_MAX_COLUMNS], value;
+    db_status_t status;
+    if (d->memo_state != 1 || !memo_keys(values, d->correlated) || ds_swiss_map_size(d->memo) >= 65536 ||
+        (db_is_string(result->type) && result->u.basic.text.size > 4096)) return DB_OK;
+    memcpy(key, values, d->correlated * sizeof(*key));
+    value = *result;
+    status = db_hold_text(s->db, key, d->correlated, &d->memo_text);
+    if (status == DB_OK) status = db_hold_text(s->db, &value, 1, &d->memo_text);
+    if (status != DB_OK) return status;
+    if (ds_swiss_map_insert(d->memo, key, &value) != DS_OK) return db_alloc_error(s->db);
+    return DB_OK;
+}
+
 /* Re-execute a correlated subquery only when its outer values change.
  * The subquery owns copies, so its OP_OUTER leaves outlive the outer row. */
 static db_status_t correlate(db_stmt_t *s, db_derived_t *d, const db_value_t *values)
@@ -3696,11 +3844,21 @@ db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argumen
 {
     db_status_t status;
     db_value_t tagged;
+    const db_value_t *outer;
     size_t count, valid, matches;
-    int all;
+    int all, memo;
+    memo = 0;
+    outer = NULL;
     if (d->correlated) {
-        status = correlate(s, d, argument + (d->row_width ? d->row_width :
-                                             d->kind == SOURCE_ANY || d->kind == SOURCE_ALL ? 1 : 0));
+        outer = argument + (d->row_width ? d->row_width : d->kind == SOURCE_ANY || d->kind == SOURCE_ALL ? 1 : 0);
+        if (((d->kind == SOURCE_SCALAR && !d->row_width) || d->kind == SOURCE_EXISTS) && !d->match_type) {
+            /* Outer values seen before, not just the last ones: their result. */
+            int hit;
+            status = memo_find(s, d, outer, out, &hit);
+            if (status != DB_OK || hit) return status;
+            memo = d->memo_state == 1;
+        }
+        status = correlate(s, d, outer);
         if (status != DB_OK) return status;
     }
     status = prepare_subquery(s, d, offset);
@@ -3730,12 +3888,12 @@ db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argumen
             memcpy(data, out->u.basic.text.data, out->u.basic.text.size);
             out->u.basic.text.data = data;
         }
-        return DB_OK;
+        return memo ? memo_keep(s, d, outer, out) : DB_OK;
     }
     if (d->kind == SOURCE_EXISTS || d->kind == SOURCE_UNIQUE) {
         out->type = DB_BOOLEAN;
         out->u.basic.integer = d->exists;
-        return DB_OK;
+        return memo ? memo_keep(s, d, outer, out) : DB_OK;
     }
     if (d->kind == SOURCE_ARRAY || d->kind == SOURCE_MULTISET) {
         /* The rows' values, in the query's order (6.38, 6.41). */
@@ -3753,7 +3911,7 @@ db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argumen
     }
     all = d->kind == SOURCE_ALL;
     if (count && argument->type == DB_NULL) return DB_OK;
-    if (argument->type == DB_TEXT && (argument->zone || d->sorted_collation)) {
+    if (argument->type == DB_TEXT && (db_collation_tag(argument) || d->sorted_collation)) {
         int tag, want;
         tag = db_collation_tag(argument);
         want = tag ? tag & 0x7F : ((db_column_t *)ds_vec_at(&d->table->columns, 0))->collation;
@@ -6140,9 +6298,15 @@ static int compare_auto(const void *a, const void *b, void *user)
 {
     db_stmt_t *s;
     db_value_t x, y;
+    const db_value_t *p, *q;
+    size_t i;
+    int cmp;
     s = (db_stmt_t *)user;
-    return db_compare_values(auto_cell(s, &db_slot(auto_input(s), *(const size_t *)a)->row[s->auto_column], &x),
-                             auto_cell(s, &db_slot(auto_input(s), *(const size_t *)b)->row[s->auto_column], &y));
+    p = db_slot(auto_input(s), *(const size_t *)a)->row;
+    q = db_slot(auto_input(s), *(const size_t *)b)->row;
+    cmp = db_compare_values(auto_cell(s, &p[s->auto_column], &x), auto_cell(s, &q[s->auto_column], &y));
+    for (i = 0; !cmp && i < s->auto_extra; i++) cmp = db_compare_values(&p[s->auto_columns[i]], &q[s->auto_columns[i]]);
+    return cmp;
 }
 
 /* The collation `column = value` compares under: an explicit one, else
@@ -6160,7 +6324,7 @@ static int auto_wanted(const db_stmt_t *s, const db_value_t *value)
 
 /* INTEGER keys: a stable radix sort of (key, slot) pairs by the key's
  * 32 bits, sign bit flipped, one byte per pass. */
-static db_status_t radix_auto(db_stmt_t *s, size_t *slots, size_t n)
+static db_status_t radix_auto(db_stmt_t *s, size_t *slots, size_t n, size_t column)
 {
     unsigned long *keys, *key_scratch;
     size_t *slot_scratch, count[256], i, pass, total, c;
@@ -6175,7 +6339,7 @@ static db_status_t radix_auto(db_stmt_t *s, size_t *slots, size_t n)
     }
     key_scratch = keys + n;
     for (i = 0; i < n; i++)
-        keys[i] = ((unsigned long)db_slot(input, slots[i])->row[s->auto_column].u.basic.integer ^ 0x80000000UL)
+        keys[i] = ((unsigned long)db_slot(input, slots[i])->row[column].u.basic.integer ^ 0x80000000UL)
                   & 0xFFFFFFFFUL;
     for (pass = 0; pass < 4; pass++) {
         unsigned long *from_keys, *to_keys;
@@ -6198,6 +6362,15 @@ static db_status_t radix_auto(db_stmt_t *s, size_t *slots, size_t n)
     return DB_OK;
 }
 
+/* The further keys of the automatic index are INTEGER columns. */
+static int auto_integers(const db_stmt_t *s)
+{
+    size_t k;
+    for (k = 0; k < s->auto_extra; k++)
+        if (((db_column_t *)ds_vec_at((ds_vec_t *)&s->table->columns, s->auto_columns[k]))->type != DB_INTEGER) return 0;
+    return 1;
+}
+
 /* A plain EXISTS query on one table whose automatic index decides it:
  * existence alone is fetched (db_fetch_select), and nothing but the
  * index's key and the other WHERE terms can drop a row. */
@@ -6206,7 +6379,7 @@ static int exists_shape(const db_stmt_t *q)
     return q->existence_only && q->kind == ST_SELECT && q->table && !ds_vec_size(&q->joins) && !q->compound &&
            !q->left_derived && !q->series && !q->info && !q->grouped && !q->distinct && !q->values_query &&
            !q->windowed && !ds_vec_size(&q->aggregates) && !q->limit_parameter && !q->offset_parameter &&
-           !q->percent && !q->offset && q->limit && !q->sample_filter && q->auto_value &&
+           !q->percent && !q->offset && q->limit && !q->sample_filter && q->auto_value && !q->auto_extra &&
            q->auto_value->op == OP_OUTER && !q->auto_program &&
            ((db_column_t *)ds_vec_at(&q->table->columns, q->auto_column))->type == DB_INTEGER;
 }
@@ -6267,16 +6440,26 @@ static db_status_t build_auto_index(db_stmt_t *s)
     exact = filter && exists_shape(s) && db_auto_filter_exact(filter, s->auto_column, s->auto_value->index);
     for (i = n = 0; i < ds_vec_size(&input->rows); i++) {
         int pass;
+        size_t k;
         row = db_slot(input, i)->row;
         if (!row || row[s->auto_column].type == DB_NULL) continue;
+        /* An equality never holds for NULL. */
+        for (k = 0; k < s->auto_extra && row[s->auto_columns[k]].type != DB_NULL; k++) {}
+        if (k < s->auto_extra) continue;
         pass = !filter ? 1 : exact ? db_must_pass(s, filter, row) : db_may_pass(s, filter, row);
         if (pass < 0) exact = 0;
         if (pass) slots[n++] = i;
     }
     column = (db_column_t *)ds_vec_at(&s->table->columns, s->auto_column);
     s->auto_collation = column->type == DB_TEXT ? column->collation : 0;
-    if (n > 1 && column->type == DB_INTEGER && n > 32) {
-        status = radix_auto(s, slots, n);
+    if (n > 32 && column->type == DB_INTEGER && auto_integers(s)) {
+        /* Stable passes from the last key to the first sort by all. */
+        size_t k;
+        for (k = s->auto_extra; k > 0; k--) {
+            status = radix_auto(s, slots, n, s->auto_columns[k - 1]);
+            if (status != DB_OK) { db_free(s->db, slots); return status; }
+        }
+        status = radix_auto(s, slots, n, s->auto_column);
         if (status != DB_OK) { db_free(s->db, slots); return status; }
     } else if (n > 1) {
         scratch = (size_t *)db_alloc(s->db, n * sizeof(size_t));
@@ -6290,16 +6473,31 @@ static db_status_t build_auto_index(db_stmt_t *s)
     return DB_OK;
 }
 
-static size_t auto_bound(db_stmt_t *s, const db_value_t *value, int after)
+/* The first slot whose keys are at or (after set) past values[0 ..
+ * width - 1], the first key's and then the further ones'. */
+static size_t auto_bound(db_stmt_t *s, const db_value_t *values, size_t width, int after)
 {
-    size_t low, high, mid;
+    size_t low, high, mid, k;
     db_value_t copy;
+    const db_value_t *row;
     int cmp;
     low = 0; high = s->auto_count;
     while (low < high) {
+        const db_value_t *x, *y;
         mid = low + (high - low) / 2;
-        cmp = db_compare_values(auto_cell(s, &db_slot(auto_input(s), s->auto_slots[mid])->row[s->auto_column], &copy),
-                                value);
+        row = db_slot(auto_input(s), s->auto_slots[mid])->row;
+        x = &row[s->auto_column];
+        /* INTEGERs, the usual keys, directly. */
+        if (x->type == DB_INTEGER && values[0].type == DB_INTEGER)
+            cmp = (x->u.basic.integer > values[0].u.basic.integer) - (x->u.basic.integer < values[0].u.basic.integer);
+        else cmp = db_compare_values(auto_cell(s, x, &copy), &values[0]);
+        for (k = 1; !cmp && k < width; k++) {
+            x = &row[s->auto_columns[k - 1]];
+            y = &values[k];
+            cmp = x->type == DB_INTEGER && y->type == DB_INTEGER ?
+                  (x->u.basic.integer > y->u.basic.integer) - (x->u.basic.integer < y->u.basic.integer) :
+                  db_compare_values(x, y);
+        }
         if (cmp < 0 || (after && cmp == 0)) low = mid + 1;
         else high = mid;
     }
@@ -6309,8 +6507,8 @@ static size_t auto_bound(db_stmt_t *s, const db_value_t *value, int after)
 /* The residual WHERE still runs on each candidate. */
 static db_status_t probe_auto_index(db_stmt_t *s)
 {
-    db_value_t value;
-    size_t first;
+    db_value_t value, values[4];
+    size_t first, width, k;
     db_status_t status;
     s->range_active = 0;
     if (s->auto_unavailable) return DB_OK;
@@ -6349,9 +6547,21 @@ static db_status_t probe_auto_index(db_stmt_t *s)
     s->probe_count = 0;
     s->probe_slots = s->auto_slots;
     if (value.type == DB_NULL) return DB_OK;
-    first = auto_bound(s, &value, 0);
+    /* The further keys narrow the range while their values compare as the
+     * stored cells do; a string under a collation stops them. */
+    values[0] = value;
+    for (width = 1; width <= s->auto_extra; width++) {
+        k = width - 1;
+        if (s->auto_programs[k]) {
+            status = db_eval(s, s->auto_programs[k], NULL, &values[width]);
+            if (status != DB_OK) return status;
+        } else values[width] = bound_value(s, s->auto_values[k]);
+        if (values[width].type == DB_NULL) return DB_OK;
+        if (values[width].type == DB_TEXT && values[width].zone) break;
+    }
+    first = auto_bound(s, values, width, 0);
     s->probe_slots = s->auto_slots + first;
-    s->probe_count = auto_bound(s, &value, 1) - first;
+    s->probe_count = auto_bound(s, values, width, 1) - first;
     return DB_OK;
 }
 

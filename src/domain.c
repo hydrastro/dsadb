@@ -17,6 +17,49 @@ static db_column_t *domain_value(db_t *db, const char *name)
     return (db_column_t *)ds_vec_at(&(*found)->columns, 0);
 }
 
+long db_enum_position(const char *labels, const db_text_t *text)
+{
+    const char *at;
+    size_t n;
+    long position;
+    if (!labels) return -1;
+    for (at = labels, position = 0; *at; at += n + 1, position++) {
+        n = strlen(at);
+        if (n == text->size && !memcmp(at, text->data, n)) return position;
+    }
+    return -1;
+}
+
+/* The labels of an enumerated domain, read from its definition the first
+ * time they are asked for. */
+const char *db_enum_labels(db_t *db, const char *name)
+{
+    db_table_t **found, *t;
+    db_stmt_t *scratch;
+    db_domain_def_t def;
+    db_error_t saved;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &name);
+    if (!found || !db_is_domain(*found)) return NULL;
+    t = *found;
+    if (t->enum_read) return t->enum_labels;
+    if (!strstr(t->view_text, " ENUM (")) { t->enum_read = 1; return NULL; }
+    saved = db->error;
+    if (db_statement_new(db, &scratch) != DB_OK) { db->error = saved; return NULL; }
+    memset(&def, 0, sizeof(def));
+    if (db_domain_parse(scratch, t->name, t->view_text, &def) == DB_OK && def.labels) {
+        size_t size;
+        const char *at;
+        for (at = def.labels; *at; at += strlen(at) + 1) {}
+        size = (size_t)(at - def.labels) + 1;
+        t->enum_labels = (char *)db_alloc(db, size);
+        if (t->enum_labels) memcpy(t->enum_labels, def.labels, size);
+    }
+    db_finalize(scratch);
+    db->error = saved;
+    t->enum_read = t->enum_labels != NULL;
+    return t->enum_labels;
+}
+
 int db_has_domain_columns(const db_table_t *t)
 {
     size_t i;

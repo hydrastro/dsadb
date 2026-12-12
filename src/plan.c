@@ -74,17 +74,59 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
                 expr->index = start + i;
                 expr->value.type = column->type;
                 expr->collation = column->type == DB_TEXT ? column->collation : 0;
+                expr->labels = column->type != DB_TEXT ? NULL : column->labels ? column->labels :
+                               column->domain ? db_enum_labels(s->db, column->domain) : NULL;
+                if (expr->labels && !column->labels) {
+                    /* ALTER TYPE replaces the domain: prepare again. */
+                    db_table_t **domain;
+                    const char *key;
+                    key = column->domain;
+                    domain = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+                    if (domain) {
+                        if (ds_vec_push(&s->definitions, domain) != DS_OK) return db_alloc_error(s->db);
+                        (*domain)->plan_refs++;
+                    }
+                }
                 /* ARRAY_MAX_CARDINALITY reads the declared maximum. */
                 if (db_is_collection(column->type)) expr->value.u.cast.cardinality = column->cardinality;
             }
         }
-        if (source == ds_vec_size(&s->joins)) break;
+        if (source == ds_vec_size(&s->joins) || (s->join_scope && source == s->join_scope)) break;
         join = (db_join_t *)ds_vec_at(&s->joins, source);
         table = join->table;
         alias = join->hidden ? NULL : join->alias;
         start = join->start;
     }
     return found ? DB_OK : db_fail(s->db, DB_NOT_FOUND, expr->offset, "unknown column");
+}
+
+/* The FROM item an unbound column reference reads, as bind_column finds
+ * it (0 the first, k its k-th join); DB_NONE when no item or more than one
+ * has the column. */
+static size_t column_source(const db_stmt_t *s, const db_expr_t *expr)
+{
+    const db_table_t *table;
+    const db_join_t *join;
+    const char *alias;
+    size_t source, i, found;
+    if (expr->op != OP_COLUMN || !expr->name || expr->period_part) return DB_NONE;
+    found = DB_NONE;
+    table = s->table;
+    alias = s->alias;
+    for (source = 0; table; source++) {
+        if (alias && (!expr->qualifier || !strcmp(expr->qualifier, alias))) {
+            for (i = 0; i < ds_vec_size((ds_vec_t *)&table->columns); i++) {
+                if (strcmp(((db_column_t *)ds_vec_at((ds_vec_t *)&table->columns, i))->name, expr->name)) continue;
+                if (found != DB_NONE) return DB_NONE;
+                found = source;
+            }
+        }
+        if (source == ds_vec_size((ds_vec_t *)&s->joins)) break;
+        join = (const db_join_t *)ds_vec_at((ds_vec_t *)&s->joins, source);
+        table = join->table;
+        alias = join->hidden ? NULL : join->alias;
+    }
+    return found;
 }
 
 static db_status_t bind_row_id(db_stmt_t *s, db_expr_t *expr)
@@ -109,7 +151,7 @@ static db_status_t bind_row_id(db_stmt_t *s, db_expr_t *expr)
     }
     for (i = 0; i < ds_vec_size(&s->joins); i++) {
         join = (db_join_t *)ds_vec_at(&s->joins, i);
-        if (!join->table) break;
+        if (!join->table || (s->join_scope && i >= s->join_scope)) break;
         if (!join->hidden && !strcmp(expr->qualifier, join->alias)) {
             if (join->info || join->derived)
                 return db_fail(s->db, DB_TYPE, expr->offset, "source has no stored ROW_ID");
@@ -609,13 +651,161 @@ static db_status_t view_statement(db_stmt_t *s)
     return status;
 }
 
+/* An enumerated type's labels the operand's values are, or NULL. A
+ * column is bound to a copy to find out. */
+static const char *operand_labels(db_stmt_t *s, const db_expr_t *expr)
+{
+    db_expr_t copy;
+    db_error_t saved;
+    if (expr->op == OP_DOMAIN) return db_enum_labels(s->db, expr->value.u.rules->domain_name);
+    if (expr->op != OP_COLUMN || !expr->name || s->kind == ST_INSERT) return NULL;
+    copy = *expr;
+    saved = s->db->error;
+    if (bind_column(s, &copy) != DB_OK) {
+        s->db->error = saved;
+        return NULL;
+    }
+    return copy.labels;
+}
+
+static size_t labels_size(const char *labels)
+{
+    const char *at;
+    for (at = labels; *at; at += strlen(at) + 1) {}
+    return (size_t)(at - labels) + 1;
+}
+
+/* OP_ENUM over the value on top: its position among the labels. */
+static db_status_t push_enum(db_stmt_t *s, db_program_t *program, const char *labels, size_t offset)
+{
+    db_instruction_t ins, *last;
+    size_t size;
+    /* A literal that is no label fails as the statement is prepared. */
+    last = ds_vec_size(&program->code) ? (db_instruction_t *)ds_vec_back(&program->code) : NULL;
+    if (last && last->op == OP_LITERAL && last->value.type == DB_TEXT &&
+        db_enum_position(labels, &last->value.u.basic.text) < 0)
+        return db_fail_state(s->db, "22P02", DB_TYPE, last->offset, "invalid input value for enum");
+    memset(&ins, 0, sizeof(ins));
+    size = labels_size(labels);
+    ins.result_type = DB_UNKNOWN;
+    ins.op = OP_ENUM;
+    ins.index = 1;
+    ins.offset = offset;
+    ins.value.type = DB_TEXT;
+    ins.value.u.basic.text.data = (const char *)db_arena_copy(s, labels, size);
+    ins.value.u.basic.text.size = size;
+    if (!ins.value.u.basic.text.data) return db_alloc_error(s->db);
+    return ds_vec_push(&program->code, &ins) == DS_OK ? DB_OK : db_alloc_error(s->db);
+}
+
 static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
-                        size_t depth, int allow_aggregates)
+                        size_t depth, int allow_aggregates);
+
+/* A comparison with a label of an enumerated type: the other operand is a
+ * label of the type too, so positions decide (and a string that is no
+ * label is 22P02). */
+static db_status_t emit_enum_comparison(db_stmt_t *s, db_program_t *program, db_expr_t *expr, const char *left,
+                                        const char *right, size_t depth, int allow_aggregates)
 {
     db_instruction_t ins;
     db_status_t status;
+    const char *labels;
+    labels = left ? left : right;
+    if (left && right && (labels_size(left) != labels_size(right) || memcmp(left, right, labels_size(left))))
+        return db_fail_state(s->db, "42883", DB_TYPE, expr->offset, "labels of different enumerated types");
+    status = emit(s, program, expr->left, depth + 1, allow_aggregates);
+    if (status == DB_OK && !left) status = push_enum(s, program, labels, expr->offset);
+    if (status == DB_OK) status = emit(s, program, expr->right, depth + 1, allow_aggregates);
+    if (status == DB_OK && !right) status = push_enum(s, program, labels, expr->offset);
+    if (status != DB_OK) return status;
+    ins.result_type = DB_UNKNOWN;
+    ins.op = expr->op;
+    ins.value = expr->value;
+    ins.index = expr->index;
+    ins.offset = expr->offset;
+    return ds_vec_push(&program->code, &ins) == DS_OK ? DB_OK : db_alloc_error(s->db);
+}
+
+/* An expression that runs a subquery somewhere. */
+static int reads_subquery(const db_expr_t *expr, size_t depth)
+{
+    const db_expr_t *arg;
+    if (!expr || depth > 64) return expr != NULL;
+    if (expr->op == OP_SUBQUERY) return 1;
+    for (arg = expr->left; arg; arg = arg->next) if (reads_subquery(arg, depth + 1)) return 1;
+    return expr->right && reads_subquery(expr->right, depth + 1);
+}
+
+static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
+                             size_t depth, int allow_aggregates);
+
+static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
+                        size_t depth, int allow_aggregates)
+{
+    db_status_t status;
+    int left, right;
     if (depth >= s->db->config.max_expression_depth)
         return db_fail(s->db, DB_LIMIT, expr->offset, "expression tree depth limit exceeded");
+    if ((expr->op != OP_AND && expr->op != OP_OR) || !expr->left || !expr->right || expr->left->next)
+        return emit_node(s, program, expr, depth, allow_aggregates);
+    left = reads_subquery(expr->left, 0);
+    right = reads_subquery(expr->right, 0);
+    if (!left && !right) return emit_node(s, program, expr, depth, allow_aggregates);
+    /* A subquery runs only when the other side leaves the result open:
+     * that side first, and the connective marked (index 1) to stop once
+     * it is decided (eval_node). Programs without subqueries evaluate
+     * every operand, as the INTEGER evaluator does. */
+    program->lazy = 1;
+    if (left && !right) {
+        db_expr_t *swap;
+        swap = expr->left;
+        expr->left = expr->right;
+        expr->right = swap;
+    }
+    status = emit_node(s, program, expr, depth, allow_aggregates);
+    if (status == DB_OK)
+        ((db_instruction_t *)ds_vec_at(&program->code, ds_vec_size(&program->code) - 1))->index = 1;
+    return status;
+}
+
+static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
+                             size_t depth, int allow_aggregates)
+{
+    db_instruction_t ins;
+    db_status_t status;
+    if (((expr->op >= OP_EQ && expr->op <= OP_GE) || expr->op == OP_DISTINCT || expr->op == OP_NOT_DISTINCT) &&
+        expr->left && expr->right && !expr->left->next) {
+        const char *left, *right;
+        left = operand_labels(s, expr->left);
+        right = operand_labels(s, expr->right);
+        if (left || right) return emit_enum_comparison(s, program, expr, left, right, depth, allow_aggregates);
+    }
+    if ((expr->op == OP_BETWEEN || expr->op == OP_BETWEEN_SYMMETRIC || expr->op == OP_GREATEST ||
+         expr->op == OP_LEAST || expr->op == OP_NULLIF || expr->op == OP_IN || expr->op == OP_ANY_VALUES ||
+         expr->op == OP_ALL_VALUES) && expr->left && !expr->right) {
+        /* Every operand of the type's when one is: a label each. */
+        const char *labels, *own[64];
+        db_expr_t *arg;
+        size_t n;
+        labels = NULL;
+        for (arg = expr->left, n = 0; arg && n < 64; arg = arg->next, n++) {
+            own[n] = operand_labels(s, arg);
+            if (own[n] && !labels) labels = own[n];
+        }
+        if (labels && !arg) {
+            for (arg = expr->left, n = 0; arg; arg = arg->next, n++) {
+                status = emit(s, program, arg, depth + 1, allow_aggregates);
+                if (status == DB_OK && !own[n]) status = push_enum(s, program, labels, expr->offset);
+                if (status != DB_OK) return status;
+            }
+            ins.result_type = DB_UNKNOWN;
+            ins.op = expr->op;
+            ins.value = expr->value;
+            ins.index = expr->index;
+            ins.offset = expr->offset;
+            return ds_vec_push(&program->code, &ins) == DS_OK ? DB_OK : db_alloc_error(s->db);
+        }
+    }
 
     if (expr->op == OP_STAR)
         return db_fail(s->db, DB_SYNTAX, expr->offset, "wildcard requires a select-list item");
@@ -725,6 +915,14 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
         ins.index = 1;
         ins.value.u.basic.integer = expr->collation;
         if (ds_vec_push(&program->code, &ins) != DS_OK) return db_alloc_error(s->db);
+    }
+    /* A column of an enumerated type, or a cast to one: its labels'
+     * positions order them. */
+    if (expr->op == OP_COLUMN && expr->labels) return push_enum(s, program, expr->labels, expr->offset);
+    if (expr->op == OP_DOMAIN) {
+        const char *labels;
+        labels = db_enum_labels(s->db, expr->value.u.rules->domain_name);
+        if (labels) return push_enum(s, program, labels, expr->offset);
     }
     return DB_OK;
 }
@@ -944,9 +1142,11 @@ static db_status_t append_column(db_stmt_t *s, ds_vec_t *out, db_column_t *colum
 
 static db_status_t append_columns(db_stmt_t *s, ds_vec_t *out, db_table_t *table, char *alias, db_star_edit_t *edits)
 {
-    size_t i;
+    size_t i, n;
     db_status_t status;
-    for (i = 0; i < ds_vec_size(&table->columns); i++) {
+    /* A hierarchical query's derived table lists only its item's columns. */
+    n = table->star_columns ? table->star_columns : ds_vec_size(&table->columns);
+    for (i = 0; i < n; i++) {
         status = append_column(s, out, (db_column_t *)ds_vec_at(&table->columns, i), alias, i, edits);
         if (status != DB_OK) return status;
     }
@@ -1908,70 +2108,221 @@ static void place_computed_keys(db_stmt_t *s)
     }
 }
 
+/* A join's table or derived table, its place in the joined row and the
+ * privilege to read it. */
+static db_status_t bind_join_table(db_stmt_t *s, size_t i)
+{
+    db_join_t *join, *earlier;
+    size_t j;
+    db_status_t status;
+    join = (db_join_t *)ds_vec_at(&s->joins, i);
+    if (strcmp(s->alias, join->alias) == 0)
+        return db_fail(s->db, DB_TYPE, 0, "duplicate table qualifier");
+    for (j = 0; j < i; j++) {
+        earlier = (db_join_t *)ds_vec_at(&s->joins, j);
+        if (!earlier->hidden && strcmp(earlier->alias, join->alias) == 0)
+            return db_fail(s->db, DB_TYPE, 0, "duplicate table qualifier");
+    }
+    if (join->derived) {
+        join->table = join->derived->table;
+        join->width = ds_vec_size(&join->table->columns);
+    } else {
+        status = bind_table(s, join->name, join->info, &join->table, &join->width);
+        if (status != DB_OK) return status;
+    }
+    join->start = s->input_width;
+    s->input_width += join->width;
+    if (!join->info) {
+        const char *key;
+        key = source_key(s, join->derived ? NULL : join->table, join->derived);
+        if (key) db_require(s, key, NULL, PRIV_SELECT);
+    }
+    return DB_OK;
+}
+
+/* A join's LATERAL references and ON condition, and its keys. */
+static db_status_t bind_join_condition(db_stmt_t *s, size_t i)
+{
+    db_join_t *join;
+    size_t prefix_columns;
+    db_status_t status;
+    join = (db_join_t *)ds_vec_at(&s->joins, i);
+    if (join->lateral_refs) {
+        status = bind_lateral(s, join);
+        if (status != DB_OK) return status;
+    }
+    prefix_columns = ds_vec_size(&s->visible);
+    if (s->has_named_joins) {
+        status = db_visible_join(s, join);
+        if (status != DB_OK) return status;
+    }
+    status = bind_predicate(s, join->on, &join->predicate, 0, 0);
+    if (status != DB_OK) return status;
+    status = plan_equality(s, join, join->on);
+    if (status != DB_OK) return status;
+    /* A hash or key probe of INTEGERs finds exactly the rows a lone
+     * equality accepts (joined_next checks the types). */
+    join->keys_decide = join->on && join->on->op == OP_EQ && join->key_count == 1 && !join->natural &&
+                        !join->using_columns;
+    if (join->lateral_refs) {
+        /* The right input changes with each prefix: scan it. */
+        join->probe = join->hash_column = DB_NONE;
+        join->scan_only = 1;
+    }
+    if (join->kind == JOIN_SEMI || join->kind == JOIN_ANTI) {
+        join->hidden = 1;
+        ds_vec_resize(&s->visible, prefix_columns, NULL);
+    }
+    if (join->table->disk) {
+        s->transient_rows = 1;
+        join->page_probe = join->probe != DB_NONE && join->hash_column == DB_NONE &&
+                           db_disk_keys_ordered(join->table);
+    }
+    return DB_OK;
+}
+
+/* The FROM item every column reference of an unbound expression reads,
+ * when it is an expression prefix_expression would accept: DB_NONE - 1
+ * when it reads none, DB_NONE when more than one or another shape. */
+static size_t expr_source(const db_stmt_t *s, const db_expr_t *expr, size_t depth)
+{
+    const db_expr_t *arg;
+    size_t source, other;
+    if (!expr || depth > 32) return DB_NONE;
+    if (expr->op == OP_COLUMN) return column_source(s, expr);
+    if (expr->op == OP_LITERAL) return DB_NONE - 1;
+    if (expr->op < OP_NEG || expr->op > OP_OR || expr->op == OP_AND ||
+        (expr->op >= OP_IS_NULL && expr->op <= OP_IS_NOT_UNKNOWN)) {
+        if (expr->op != OP_CAST && expr->op != OP_ABS && expr->op != OP_MOD && expr->op != OP_CONCAT &&
+            expr->op != OP_PIPE && expr->op != OP_UPPER && expr->op != OP_LOWER && expr->op != OP_COALESCE)
+            return DB_NONE;
+    }
+    source = DB_NONE - 1;
+    for (arg = expr->left; ; arg = arg->next) {
+        if (!arg) {
+            if (!expr->right || arg == expr->right) break;
+            arg = expr->right;
+        }
+        other = expr_source(s, arg, depth + 1);
+        if (other == DB_NONE) return DB_NONE;
+        if (other != DB_NONE - 1) {
+            if (source != DB_NONE - 1 && source != other) return DB_NONE;
+            source = other;
+        }
+        if (arg == expr->right) break;
+    }
+    return source;
+}
+
+static db_expr_t *and_node(db_stmt_t *s, db_expr_t *left, db_expr_t *right)
+{
+    db_expr_t *expr;
+    if (!left) return right;
+    expr = (db_expr_t *)db_arena_alloc(s, sizeof(*expr));
+    if (!expr) return NULL;
+    memset(expr, 0, sizeof(*expr));
+    expr->op = OP_AND;
+    expr->offset = left->offset;
+    expr->left = left;
+    expr->right = right;
+    return expr;
+}
+
+/* WHERE a.x = b.y over an inner or comma join is the join's ON condition,
+ * where it becomes the join's key: `FROM a, b WHERE a.x = b.y` runs as a
+ * hash join. A conjunct moves to the later item's join when no RIGHT or
+ * FULL join follows it, which could bring back rows WHERE rejects. */
+static db_status_t join_where_keys(db_stmt_t *s)
+{
+    db_expr_t *conjuncts[64], *stack[64], *expr, *rest;
+    db_join_t *join;
+    size_t count, depth, i, a, b, last_outer, moved;
+    if (!s->where || s->kind != ST_SELECT || s->preserves_right) return DB_OK;
+    last_outer = 0;
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        join = (db_join_t *)ds_vec_at(&s->joins, i);
+        if (join->kind == JOIN_RIGHT || join->kind == JOIN_FULL) last_outer = i + 1;
+    }
+    /* The top-level conjuncts, left to right. */
+    count = depth = 0;
+    stack[depth++] = s->where;
+    while (depth) {
+        expr = stack[--depth];
+        if (expr->op == OP_AND && depth + 2 <= 64) {
+            stack[depth++] = expr->right;
+            stack[depth++] = expr->left;
+        } else if (count < 64) conjuncts[count++] = expr;
+        else return DB_OK;
+    }
+    moved = 0;
+    for (i = 0; i < count; i++) {
+        expr = conjuncts[i];
+        if (expr->op != OP_EQ) continue;
+        /* Two columns, or a column and an expression of another item's
+         * columns (a computed key). */
+        if (expr->left->op != OP_COLUMN && expr->right->op != OP_COLUMN) continue;
+        a = expr->left->op == OP_COLUMN ? column_source(s, expr->left) : expr_source(s, expr->left, 0);
+        b = expr->right->op == OP_COLUMN ? column_source(s, expr->right) : expr_source(s, expr->right, 0);
+        if (a >= DB_NONE - 1 || b >= DB_NONE - 1 || a == b) continue;
+        if (a < b) a = b;
+        if (last_outer > a) continue;
+        join = (db_join_t *)ds_vec_at(&s->joins, a - 1);
+        if ((join->kind != JOIN_CROSS && join->kind != JOIN_INNER) || join->lateral_refs || join->natural ||
+            join->using_columns || join->hidden) continue;
+        join->on = and_node(s, join->on, expr);
+        if (!join->on) return db_alloc_error(s->db);
+        join->kind = JOIN_INNER;
+        conjuncts[i] = NULL;
+        moved++;
+    }
+    if (!moved) return DB_OK;
+    rest = NULL;
+    for (i = 0; i < count; i++) {
+        if (!conjuncts[i]) continue;
+        rest = and_node(s, rest, conjuncts[i]);
+        if (!rest) return db_alloc_error(s->db);
+    }
+    s->where = rest;
+    return DB_OK;
+}
+
 static db_status_t bind_joins(db_stmt_t *s)
 {
-    size_t i, j, prefix_columns;
-    db_join_t *join, *earlier;
+    size_t i;
+    db_join_t *join;
     db_status_t status;
+    int promote;
     s->input_width = s->left_width;
     s->transient_rows = s->compound || (s->table && s->table->disk);
     if (s->has_named_joins) {
         status = db_visible_start(s);
         if (status != DB_OK) return status;
     }
-    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+    /* With every join's table known first, WHERE's equalities between
+     * them can become join keys; each ON still sees only the items
+     * before it (join_scope). */
+    promote = s->where && s->kind == ST_SELECT && !s->has_named_joins && ds_vec_size(&s->joins);
+    for (i = 0; promote && i < ds_vec_size(&s->joins); i++) {
         join = (db_join_t *)ds_vec_at(&s->joins, i);
-        if (strcmp(s->alias, join->alias) == 0)
-            return db_fail(s->db, DB_TYPE, 0, "duplicate table qualifier");
-        for (j = 0; j < i; j++) {
-            earlier = (db_join_t *)ds_vec_at(&s->joins, j);
-            if (!earlier->hidden && strcmp(earlier->alias, join->alias) == 0)
-                return db_fail(s->db, DB_TYPE, 0, "duplicate table qualifier");
-        }
-        if (join->derived) {
-            join->table = join->derived->table;
-            join->width = ds_vec_size(&join->table->columns);
-        } else {
-            status = bind_table(s, join->name, join->info, &join->table, &join->width);
+        if (join->lateral_refs) promote = 0;
+    }
+    if (promote) {
+        for (i = 0; i < ds_vec_size(&s->joins); i++) {
+            status = bind_join_table(s, i);
             if (status != DB_OK) return status;
         }
-        join->start = s->input_width;
-        s->input_width += join->width;
-        if (!join->info) {
-            const char *key;
-            key = source_key(s, join->derived ? NULL : join->table, join->derived);
-            if (key) db_require(s, key, NULL, PRIV_SELECT);
+        status = join_where_keys(s);
+        for (i = 0; status == DB_OK && i < ds_vec_size(&s->joins); i++) {
+            s->join_scope = i + 1;
+            status = bind_join_condition(s, i);
         }
-        if (join->lateral_refs) {
-            status = bind_lateral(s, join);
-            if (status != DB_OK) return status;
-        }
-        prefix_columns = ds_vec_size(&s->visible);
-        if (s->has_named_joins) {
-            status = db_visible_join(s, join);
-            if (status != DB_OK) return status;
-        }
-        status = bind_predicate(s, join->on, &join->predicate, 0, 0);
+        s->join_scope = 0;
         if (status != DB_OK) return status;
-        status = plan_equality(s, join, join->on);
-        if (status != DB_OK) return status;
-        /* A hash or key probe of INTEGERs finds exactly the rows a lone
-         * equality accepts (joined_next checks the types). */
-        join->keys_decide = join->on && join->on->op == OP_EQ && join->key_count == 1 && !join->natural &&
-                            !join->using_columns;
-        if (join->lateral_refs) {
-            /* The right input changes with each prefix: scan it. */
-            join->probe = join->hash_column = DB_NONE;
-            join->scan_only = 1;
-        }
-        if (join->kind == JOIN_SEMI || join->kind == JOIN_ANTI) {
-            join->hidden = 1;
-            ds_vec_resize(&s->visible, prefix_columns, NULL);
-        }
-        if (join->table->disk) {
-            s->transient_rows = 1;
-            join->page_probe = join->probe != DB_NONE && join->hash_column == DB_NONE &&
-                               db_disk_keys_ordered(join->table);
+    } else {
+        for (i = 0; i < ds_vec_size(&s->joins); i++) {
+            status = bind_join_table(s, i);
+            if (status == DB_OK) status = bind_join_condition(s, i);
+            if (status != DB_OK) return status;
         }
     }
     if (ds_vec_size(&s->joins)) {
@@ -2586,7 +2937,7 @@ static db_status_t plan_auto_index(db_stmt_t *s, db_expr_t *expr)
 {
     db_expr_t *column, *outer;
     db_status_t status;
-    if (!expr || !s->correlated_scope || s->auto_value || s->lookup || s->probe_list ||
+    if (!expr || !s->correlated_scope || (s->auto_value && s->auto_extra == 3) || s->lookup || s->probe_list ||
         s->probe_query || s->key_range || s->lower_id || s->upper_id || !s->table ||
         s->index_probe || s->unique_probe || (s->table->disk && (s->count_blocks || s->id_order)) ||
         s->series || s->info || s->left_derived || s->kind != ST_SELECT) return DB_OK;
@@ -2599,6 +2950,22 @@ static db_status_t plan_auto_index(db_stmt_t *s, db_expr_t *expr)
     if (column->op != OP_COLUMN) { column = expr->right; outer = expr->left; }
     if (column->op != OP_COLUMN || column->index >= s->left_width ||
         !constant_tree(outer, 0) || !has_outer(outer)) return DB_OK;
+    if (s->auto_value) {
+        /* Another column's equality narrows the same probe. */
+        size_t i;
+        db_column_t *col;
+        col = (db_column_t *)ds_vec_at(&s->table->columns, column->index);
+        if (column->index == s->auto_column || (col->type == DB_TEXT && col->collation)) return DB_OK;
+        for (i = 0; i < s->auto_extra; i++) if (s->auto_columns[i] == column->index) return DB_OK;
+        s->auto_programs[s->auto_extra] = NULL;
+        if (outer->op != OP_OUTER) {
+            status = program_new(s, outer, &s->auto_programs[s->auto_extra], 0, 0);
+            if (status != DB_OK) return status;
+        }
+        s->auto_columns[s->auto_extra] = column->index;
+        s->auto_values[s->auto_extra++] = outer;
+        return DB_OK;
+    }
     if (outer->op != OP_OUTER) {
         status = program_new(s, outer, &s->auto_program, 0, 0);
         if (status != DB_OK) return status;
@@ -3761,6 +4128,29 @@ db_status_t db_compile(db_stmt_t *s)
         if (status != DB_OK) return status;
     }
     status = bind_predicate(s, s->where, &s->predicate, 0, 0);
+    if (status == DB_OK && s->predicate && s->where->op == OP_AND && reads_subquery(s->where, 0)) {
+        /* The conjuncts without subqueries, as a cheap test first. */
+        db_expr_t *stack[64], *expr, *cheap;
+        size_t depth, kept, all;
+        cheap = NULL;
+        depth = kept = all = 0;
+        stack[depth++] = s->where;
+        while (depth && status == DB_OK) {
+            expr = stack[--depth];
+            if (expr->op == OP_AND && depth + 2 <= 64) {
+                stack[depth++] = expr->right;
+                stack[depth++] = expr->left;
+                continue;
+            }
+            all++;
+            if (reads_subquery(expr, 0)) continue;
+            cheap = and_node(s, cheap, expr);
+            if (!cheap) status = db_alloc_error(s->db);
+            kept++;
+        }
+        if (status == DB_OK && cheap && kept < all)
+            status = bind_predicate(s, cheap, &s->predicate->prefilter, 0, 0);
+    }
     if (status == DB_OK) status = bind_predicate(s, s->having, &s->having_predicate, 1, 0);
     if (status != DB_OK) return status;
     s->result_width = ds_vec_size(&s->projections);

@@ -116,7 +116,24 @@ typedef struct db_column {
     int domain_default;
     /* Its collation (SQL:2023 F690): DB_COLLATE_* below, 0 the default. */
     int collation;
+    /* An enumerated type's labels, in order, each ending in NUL, then an
+     * empty one (a derived table's column; a table's comes from its
+     * domain, db_enum_labels). Not owned. */
+    const char *labels;
 } db_column_t;
+
+/* Enumerated types (CREATE TYPE ... AS ENUM): a label read from a column of
+ * the type carries its position in zone (DB_ENUM_TAG | position), so
+ * labels compare in the order the type declares them. */
+#define DB_ENUM_TAG 0x2000
+#define DB_ENUM_LABELS 0x1FFF
+/* A value's position + 1 among its type's labels, 0 when untagged. */
+#define db_enum_tag(v) ((v)->type == DB_TEXT && ((v)->zone & 0x6000) == DB_ENUM_TAG ? \
+                        (int)((v)->zone & DB_ENUM_LABELS) + 1 : 0)
+/* The labels of an enumerated domain, NULL for another domain or none. */
+const char *db_enum_labels(db_t *db, const char *domain);
+/* The position of text among labels, or -1. */
+long db_enum_position(const char *labels, const db_text_t *text);
 
 /* Collations (src/collate.c). A character string compared under a
  * collation other than the default carries it in zone: DB_COLLATE_TAG,
@@ -288,6 +305,7 @@ typedef struct db_table {
     db_info_kind_t info;
     char *name;
     ds_vec_t columns;
+    size_t star_columns;           /* When set, * lists only the first ones (CONNECT BY's). */
     struct db_disk_table *disk;    /* Page ranges and sparse edits on a paged reader. */
     ds_vec_t rows;                 /* db_row_slot_t, in increasing ID order. */
     unsigned long last_id;
@@ -309,6 +327,8 @@ typedef struct db_table {
     db_key_t key_high;
     int has_key_high;
     char *view_text;               /* A view: its query, expanded where it is read. */
+    char *enum_labels;             /* An enumerated domain's labels (db_enum_labels), once read. */
+    int enum_read;
     unsigned long version;         /* Changes when the column layout changes. */
     unsigned long mode_serial;     /* An assertion: SET CONSTRAINTS in transaction mode_serial: */
     int mode_deferred;             /* ... DEFERRED (1) or IMMEDIATE (0). */
@@ -380,6 +400,7 @@ typedef enum db_op {
     OP_GCD, OP_LCM, OP_POWER, OP_FACTORIAL, OP_CONCAT, OP_PIPE, OP_CONCAT_WS, OP_UPPER, OP_LOWER, OP_REPEAT, OP_REVERSE, OP_REPLACE, OP_SPLIT_PART, OP_HEX, OP_UNHEX, OP_INITCAP, OP_TRANSLATE, OP_LPAD, OP_RPAD, OP_OVERLAY, OP_TYPEOF, OP_TRY_CAST,
     /* expr COLLATE name: one operand; value.u.basic.integer the tag. */
     OP_COLLATE,
+    OP_ENUM,                       /* A label of the enumerated type whose labels are value's text. */
     OP_ASCII, OP_CHR, OP_WIDTH_BUCKET, OP_ENCODE, OP_DECODE,
     OP_BITAND, OP_BITOR, OP_BITXOR, OP_BITNOT, OP_BIT_COUNT,
     OP_RANDOM, OP_UUID, OP_MD5, OP_SHA256, /* digest.c */
@@ -486,6 +507,7 @@ typedef struct db_expr {
     int period_part;               /* OP_COLUMN naming a period: 1 its start, 2 its end. */
     int from_last;                 /* NTH_VALUE ... FROM LAST. */
     int collation;                 /* OP_COLUMN bound to a column with a collation. */
+    const char *labels;            /* OP_COLUMN bound to a column of an enumerated type. */
 } db_expr_t;
 
 /* A row of a pattern match: rows mapped to the variables in mask, up to
@@ -620,6 +642,9 @@ typedef struct db_program {
     int type;
     int condition;
     int lazy;
+    /* A WHERE with subqueries: its conjuncts without one, tested first
+     * (db_test), so a row they reject runs no subquery. */
+    struct db_program *prefilter;
     db_operand_links_t *links;
     int fast_state;                /* 0 unexamined, 1 fast predicate, 2 interpreted */
     size_t fast_root;              /* The predicate's top term. */
@@ -745,9 +770,12 @@ typedef enum db_source_kind {
 /* SEARCH and CYCLE clauses of a WITH RECURSIVE query (SQL:2023 7.18,
  * T131-T133). The arms return the parent row's sequence, mark and path in
  * the trailing columns; materialization replaces them with the row's own. */
+#define DB_SEARCH_DESC 1
+#define DB_SEARCH_NULLS_LAST 2
 typedef struct db_search_cycle {
     int search;                    /* 0, 1 depth first, 2 breadth first. */
     size_t by[DB_MAX_COLUMNS], by_count;
+    unsigned char by_flags[DB_MAX_COLUMNS]; /* DB_SEARCH_DESC, DB_SEARCH_NULLS_LAST */
     size_t cycle[DB_MAX_COLUMNS], cycle_count;
     size_t seq, mark, path;        /* Column positions, or DB_NONE. */
     db_value_t cycle_value, default_value;
@@ -783,6 +811,16 @@ typedef struct db_derived {
     size_t system_start, system_end;
     /* ANY and ALL: the collation the rows are sorted under (F690). */
     int sorted_collation;
+    /* A hierarchical query's: 1 + the column marking a CONNECT BY loop,
+     * an error when a row has it TRUE; 0 for none. */
+    size_t loop_column;
+    /* A correlated scalar or EXISTS subquery's results by outer values,
+     * for one execution of the enclosing statement (db.c, memo_find).
+     * memo_state: 0 untried, 1 in use, 2 off this execution, 3 never. */
+    ds_swiss_map_t *memo;
+    db_text_block_t *memo_text;
+    size_t memo_hits, memo_misses;
+    int memo_state;
     /* ANY and ALL over INTEGERs only: the sorted non-NULL values. */
     long *int_keys;
     size_t int_count;
@@ -1297,6 +1335,18 @@ typedef struct db_set {
     db_text_block_t *text;
 } db_set_t;
 
+/* A predicate's leading comparison of a column with an INTEGER constant. */
+typedef struct db_leading {
+    size_t column;
+    long value;
+    unsigned char pass[3];         /* Outcome by sign of cell - value, plus one. */
+    int decides;                   /* A passing INTEGER cell passes the predicate. */
+    /* Unless ranged is 0: the passing cells x are those with x - low <= span,
+     * in unsigned arithmetic. */
+    int ranged;
+    unsigned long low, span;
+} db_leading_t;
+
 struct db_stmt {
     /* A CALL's dynamic result sets (T471), in the order their cursors
      * opened: result_index 0 is the statement's own result (its OUT
@@ -1338,6 +1388,7 @@ struct db_stmt {
     char *alias;
     ds_vec_t visible;              /* Unqualified columns while binding named joins. */
     int has_named_joins;
+    size_t join_scope;             /* While a join's ON binds: the joins its names see; 0 all. */
     ds_vec_t joins;                /* Left-deep FROM list of db_join_t. */
     db_expr_t *having;
     db_program_t *having_predicate;
@@ -1579,6 +1630,11 @@ struct db_stmt {
     const struct db_psm_var *routine_scope;
     struct db_call *psm_calls;     /* Calls of SQL/PSM functions, whose caches reset with it. */
     int plain_scan;                /* 0 not yet known, 1 a whole resident table in slot order, 2 another scan. */
+    /* For a plain scan, decided with it: 1 when the WHERE (or, joined, the
+     * left input's filter) leads with lead, a comparison the scan applies
+     * itself to skip rows; 2 when not. */
+    int leading_state;
+    db_leading_t lead;
     int order_done;                /* The key cursor reads rows in the ORDER BY order: stream them. */
     /* A streaming SELECT may hand each output row to a sink instead of
      * the batch: DB_OK to go on, DB_DONE to stop, or an error. */
@@ -1619,6 +1675,11 @@ struct db_stmt {
     /* The collation the slots are sorted under (F690); the column is the
      * equality's left operand when auto_column_left. */
     int auto_collation, auto_column_left;
+    /* Further correlated equalities on other columns (not strings under a
+     * collation): the slots sort by all the keys, the first one first. */
+    size_t auto_extra, auto_columns[3];
+    db_expr_t *auto_values[3];
+    db_program_t *auto_programs[3];
     size_t *auto_slots;
     db_table_t *left_copy;         /* A paged left table's rows for its automatic index. */
     int auto_unavailable;          /* The copy did not fit: scan pages this execution. */
@@ -2006,6 +2067,7 @@ db_status_t db_eval_program(db_stmt_t *stmt, const db_program_t *program,
                             const db_value_t *row, db_value_t *out);
 /* DB_ROW when a filter program is TRUE for the row, DB_DONE otherwise. */
 db_status_t db_test(db_stmt_t *stmt, db_program_t *program, const db_value_t *row);
+int db_test_leading(db_stmt_t *s, db_program_t *p, db_leading_t *out);
 db_status_t db_test_program(db_stmt_t *s, db_program_t *p, const db_value_t *row);
 /* 0 when row fails program's filter whatever its outer references hold. */
 int db_may_pass(db_stmt_t *stmt, db_program_t *program, const db_value_t *row);
@@ -2385,6 +2447,10 @@ db_status_t db_table_check_holds(db_t *db, const db_table_t *t, const db_check_t
 typedef struct db_domain_def {
     db_column_t type;              /* The data type and the default; name NULL. */
     char *type_text, *default_text;
+    /* An enumerated type's labels (as db_column_t.labels), its ( ... ) list
+     * as written, and 1 + the CHECK its labels imply, which is not stored. */
+    char *labels, *enum_text;
+    size_t enum_check;
     int not_null;
     size_t check_count;
     char *check_names[DB_MAX_DOMAIN_CHECKS], *check_texts[DB_MAX_DOMAIN_CHECKS];

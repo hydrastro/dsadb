@@ -1,3 +1,42 @@
+# 0.99.8 — CONNECT BY, enumerated types, joins written in WHERE, memoized subqueries, faster filtered scans
+
+- Oracle's hierarchical queries: START WITH, CONNECT BY [NOCYCLE] with
+  PRIOR, LEVEL, ORDER SIBLINGS BY (ASC/DESC, NULLS FIRST/LAST),
+  SYS_CONNECT_BY_PATH, CONNECT_BY_ROOT, CONNECT_BY_ISLEAF,
+  CONNECT_BY_ISCYCLE and the loop error (22000). A recursive WITH query
+  with SEARCH DEPTH FIRST and CYCLE underneath. tests/hierarchical.py
+  compares 300 random forests with a model of Oracle's rules.
+- Enumerated types: CREATE TYPE ... AS ENUM, labels ordered as
+  declared in comparisons, sorts, MIN/MAX, grouping, BETWEEN, IN and
+  GREATEST/LEAST; ALTER TYPE ... ADD VALUE [BEFORE | AFTER]; DROP TYPE;
+  MySQL's inline ENUM(...) column type. tests/enums.py.
+- DUAL, when no table has the name.
+- SEARCH DEPTH/BREADTH FIRST BY columns take ASC or DESC and NULLS FIRST
+  or LAST.
+- Equalities in WHERE over comma, CROSS and INNER joins become join
+  keys (hash joins and primary-key probes instead of nested loops):
+  `FROM a, b WHERE a.id = b.parent` over 10,000 rows 1,265 ms to 0.8 ms.
+- Correlated scalar and EXISTS subqueries of a query remember their
+  results by outer values within one execution when they are
+  deterministic and the values repeat.
+- Automatic indexes of correlated subqueries key on every equality with
+  the outer row (up to four), radix-sorted when they are INTEGERs.
+- Filtered scans: when a WHERE (or the filter of a join's left input)
+  must pass a comparison or BETWEEN of a column with INTEGER parameters
+  or literals, the scan applies it to the cells itself and skips the
+  rows it rejects, for plain scans, COUNT(*), aggregates without groups
+  and joins. `COUNT(*) WHERE day = ?` over 20,000 rows 184 µs to 82 µs,
+  `SELECT id ... WHERE day = ?` 214 µs to 73 µs.
+- A WHERE with subqueries tests its conjuncts without one first, and an
+  AND or OR with a subquery operand evaluates the other operand first
+  and stops when it decides: `WHERE o.day = ? AND EXISTS (...)` runs
+  the subquery for the matching rows only (3.7 ms to 0.12 ms; SQLite
+  takes 0.24 ms). tests/scans.py compares random predicates, joins,
+  aggregates and subqueries over tables with NULLs, holes and INTEGER
+  extremes with SQLite.
+- `EXPLAIN (ANALYZE, VERBOSE, BUFFERS, FORMAT TEXT, ...)` and `EXPLAIN
+  VERBOSE`; `VACUUM [FULL] [ANALYZE] [(options)] [table [(columns)], ...]`.
+
 # 0.99.7 — collations, statements from other engines
 
 - Collations (SQL:2023 F690): `COLLATE name` on columns, domains, ALTER

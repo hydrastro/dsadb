@@ -8,10 +8,33 @@ enum token_kind {
     TK_COLON, TK_AT
 };
 
+/* Oracle's hierarchical query clauses, found ahead of the select list:
+ * the text of each clause, and each PRIOR c, CONNECT_BY_ROOT c and
+ * SYS_CONNECT_BY_PATH (x, s) outside START WITH and CONNECT BY, which
+ * read columns the hierarchy adds (see hierarchy_from). */
+#define HIER_ITEMS 32
+enum { HIER_PRIOR = 1, HIER_ROOT, HIER_PATH };
+typedef struct hier_item {
+    size_t start, end;                 /* The operator with its operand. */
+    size_t operand, operand_end;       /* The column, or the path's value. */
+    size_t separator, separator_end;   /* The path's separator literal. */
+    int kind;
+} hier_item_t;
+typedef struct hierarchy {
+    size_t from, from_end, where, where_end;
+    size_t start_with, start_with_end, connect, connect_end;
+    size_t clauses, clauses_end;       /* START WITH and CONNECT BY, skipped after WHERE. */
+    size_t siblings_at, siblings, siblings_end; /* ORDER SIBLINGS BY and its list. */
+    int nocycle, isleaf, iscycle;
+    size_t count;
+    hier_item_t items[HIER_ITEMS];
+} hierarchy_t;
+
 /* SEARCH and CYCLE clauses as written after a WITH RECURSIVE body. */
 typedef struct search_cycle_parse {
     int search, cycle;
     char *by[DB_MAX_COLUMNS], *cols[DB_MAX_COLUMNS];
+    unsigned char by_flags[DB_MAX_COLUMNS];
     size_t by_count, count;
     char *seq, *mark, *path;
     db_value_t to, otherwise;
@@ -79,6 +102,8 @@ typedef struct parser {
     int unnesting;                 /* UNNEST's reading: c[[n]] is NULL past the end. */
     int closed;                    /* A view's query: no routine variables. */
     int top;                       /* SELECT TOP: 1, or 2 with PERCENT or WITH TIES. */
+    hierarchy_t *hier;             /* The query's CONNECT BY, while its clauses parse. */
+    hierarchy_t *hier_tail;        /* The last query's, for ORDER [SIBLINGS] BY. */
 } parser_t;
 
 /* A function's signature as parsed from CREATE FUNCTION or its stored text. */
@@ -2799,6 +2824,17 @@ static int binary_set_function(db_expr_t *expr)
     return 0;
 }
 
+/* The hierarchical query's PRIOR, CONNECT_BY_ROOT or SYS_CONNECT_BY_PATH
+ * at the current token, or NULL. */
+static const hier_item_t *hier_at(const parser_t *p)
+{
+    size_t i;
+    if (!p->hier || p->token != TK_NAME || p->quoted) return NULL;
+    for (i = 0; i < p->hier->count; i++)
+        if (p->hier->items[i].start == p->start) return &p->hier->items[i];
+    return NULL;
+}
+
 static db_expr_t *prefix(parser_t *p)
 {
     db_expr_t *expr;
@@ -2953,6 +2989,18 @@ static db_expr_t *prefix(parser_t *p)
         }
         advance(p);
     } else if (p->token == TK_NAME) {
+        const hier_item_t *item;
+        item = hier_at(p);
+        if (item) {
+            /* A column the hierarchy adds for it (hierarchy_from). */
+            char name[32];
+            sprintf(name, "dsadb item %u", (unsigned)(item - p->hier->items));
+            expr->op = OP_COLUMN;
+            expr->name = db_arena_copy(p->stmt, name, strlen(name));
+            if (!expr->name) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+            while (p->status == DB_OK && p->token != TK_END && p->start < item->end) advance(p);
+            return expr;
+        }
         if (p->pattern && (keyword(p, "running") || keyword(p, "final"))) {
             parser_t next;
             next = *p;
@@ -5298,6 +5346,58 @@ static void domain_check(parser_t *p, db_domain_def_t *def, char *name, const ch
     if (p->status == DB_OK) def->check_count++;
 }
 
+/* ENUM ('label', ...) of an enumerated type: the labels, and the CHECK
+ * (VALUE IN (...)) they imply, kept out of the stored text. */
+static void enum_clause(parser_t *p, db_domain_def_t *def)
+{
+    char *labels, *text;
+    size_t begin, end, size, used, n, i, count;
+    const char *at;
+    if (def->check_count == DB_MAX_DOMAIN_CHECKS) { parse_fail(p, DB_LIMIT, "too many domain constraints"); return; }
+    begin = p->start;
+    expect(p, TK_LPAREN);
+    size = 0;
+    labels = NULL;
+    used = count = 0;
+    while (p->status == DB_OK) {
+        if (p->token != TK_STRING || p->binary) { parse_fail(p, DB_SYNTAX, "an enum label is a character string literal"); return; }
+        text = string_literal(p, &n);
+        if (p->status != DB_OK) return;
+        if (!n || n > 63) { parse_fail(p, DB_RANGE, "an enum label has 1 to 63 bytes"); return; }
+        if (memchr(text, 0, n)) { parse_fail(p, DB_RANGE, "an enum label has no NUL"); return; }
+        for (at = labels, i = 0; at && i < count; at += strlen(at) + 1, i++)
+            if (strlen(at) == n && !memcmp(at, text, n)) { parse_fail(p, DB_CONSTRAINT, "duplicate enum label"); return; }
+        if (count == DB_ENUM_LABELS) { parse_fail(p, DB_LIMIT, "too many enum labels"); return; }
+        if (used + n + 2 > size) {
+            char *grown;
+            size = (used + n + 2) * 2;
+            grown = (char *)db_arena_alloc(p->stmt, size);
+            if (!grown) { p->status = db_alloc_error(p->stmt->db); return; }
+            if (used) memcpy(grown, labels, used);
+            labels = grown;
+        }
+        memcpy(labels + used, text, n);
+        used += n;
+        labels[used++] = '\0';
+        labels[used] = '\0';
+        count++;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    end = p->end;
+    expect(p, TK_RPAREN);
+    if (p->status != DB_OK) return;
+    def->labels = labels;
+    def->enum_text = span_text(p, begin, end);
+    text = (char *)db_arena_alloc(p->stmt, end - begin + 10);
+    if (!def->enum_text || !text) { p->status = db_alloc_error(p->stmt->db); return; }
+    strcpy(text, "VALUE IN ");
+    strcat(text, def->enum_text);
+    def->check_names[def->check_count] = (char *)"enum_label";
+    def->check_texts[def->check_count++] = text;
+    def->enum_check = def->check_count;
+}
+
 /* [AS] type {DEFAULT literal | [CONSTRAINT name] {NOT NULL | NULL | CHECK (condition)}} */
 static void domain_body(parser_t *p, db_domain_def_t *def, const char *domain)
 {
@@ -5312,6 +5412,7 @@ static void domain_body(parser_t *p, db_domain_def_t *def, const char *domain)
     column_type(p, &def->type);
     p->no_domain--;
     def->type_text = span_text(p, begin, p->start);
+    if (p->status == DB_OK && def->type.type == DB_TEXT && take_keyword(p, "enum")) enum_clause(p, def);
     while (p->status == DB_OK && p->token != TK_END && p->token != TK_SEMI) {
         name = NULL;
         if (take_keyword(p, "constraint")) {
@@ -5368,6 +5469,7 @@ char *db_domain_text(db_stmt_t *stmt, const db_domain_def_t *def)
     const char *c;
     char *text, *at;
     size = 8 + strlen(def->type_text);
+    if (def->enum_text) size += 6 + strlen(def->enum_text);
     if (def->type.collation) size += 12 + strlen(db_collation_name(def->type.collation));
     if (def->default_text) size += 9 + strlen(def->default_text);
     if (def->not_null) size += 9;
@@ -5377,6 +5479,10 @@ char *db_domain_text(db_stmt_t *stmt, const db_domain_def_t *def)
     if (!text) return NULL;
     strcpy(text, "DOMAIN ");
     strcat(text, def->type_text);
+    if (def->enum_text) {
+        strcat(text, " ENUM ");
+        strcat(text, def->enum_text);
+    }
     if (def->type.collation) {
         strcat(text, " COLLATE \"");
         strcat(text, db_collation_name(def->type.collation));
@@ -5385,6 +5491,8 @@ char *db_domain_text(db_stmt_t *stmt, const db_domain_def_t *def)
     if (def->default_text) { strcat(text, " DEFAULT "); strcat(text, def->default_text); }
     if (def->not_null) strcat(text, " NOT NULL");
     for (i = 0; i < def->check_count; i++) {
+        /* The labels' own CHECK comes back with ENUM. */
+        if (def->enum_check == i + 1) continue;
         strcat(text, " CONSTRAINT \"");
         at = text + strlen(text);
         for (c = def->check_names[i]; *c; c++) {
@@ -5495,6 +5603,34 @@ static void create_assertion(parser_t *p)
 }
 
 /* CREATE DOMAIN name [AS] type ...: a catalog entry like a view's. */
+/* CREATE TYPE name AS ENUM ('label', ...): a domain over VARCHAR(63)
+ * whose values are the labels, ordered as listed. */
+static void create_type(parser_t *p)
+{
+    db_domain_def_t *def;
+    p->stmt->kind = ST_CREATE;
+    p->stmt->no_data = 1;
+    p->stmt->table_name = object_name(p, 1);
+    if (p->status != DB_OK) return;
+    if (builtin_type_name(db_bare_name(p->stmt->table_name))) {
+        parse_fail(p, DB_CONSTRAINT, "a built-in type has this name"); return;
+    }
+    expect_keyword(p, "as");
+    if (p->status == DB_OK && !take_keyword(p, "enum")) {
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, p->start, "CREATE TYPE takes AS ENUM (labels)");
+        return;
+    }
+    def = (db_domain_def_t *)db_arena_alloc(p->stmt, sizeof(*def));
+    if (!def) { p->status = db_alloc_error(p->stmt->db); return; }
+    memset(def, 0, sizeof(*def));
+    def->type.type = DB_TEXT;
+    def->type.char_limit = 63;
+    def->type_text = db_arena_copy(p->stmt, "VARCHAR(63)", 11);
+    if (!def->type_text) { p->status = db_alloc_error(p->stmt->db); return; }
+    enum_clause(p, def);
+    domain_finish(p, def);
+}
+
 static void create_domain(parser_t *p)
 {
     db_domain_def_t *def;
@@ -5565,6 +5701,9 @@ static void alter_domain(parser_t *p)
             if (!take_keyword(p, "restrict")) take_keyword(p, "cascade");
             if (p->status != DB_OK) return;
             for (i = 0; i < def->check_count; i++) if (!strcmp(def->check_names[i], name)) break;
+            if (def->enum_check && i + 1 == def->enum_check) {
+                parse_fail(p, DB_CONSTRAINT, "an enumerated type keeps its labels' constraint"); return;
+            }
             if (i == def->check_count && !p->stmt->if_exists) {
                 parse_fail(p, DB_NOT_FOUND, "unknown domain constraint"); return;
             }
@@ -5593,6 +5732,107 @@ static void alter_domain(parser_t *p)
         if (i == def->check_count) { parse_fail(p, DB_NOT_FOUND, "unknown domain constraint"); return; }
         def->check_names[i] = other;
     } else parse_fail(p, DB_SYNTAX, "expected SET, DROP, ADD or RENAME");
+    domain_finish(p, def);
+}
+
+/* ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'label' [{BEFORE | AFTER}
+ * 'label']: the enumerated type with one more label. */
+static void alter_type(parser_t *p)
+{
+    db_domain_def_t *def;
+    db_table_t **found;
+    const char *key, *at;
+    char *label, *other, *labels, *text, *out;
+    size_t n, other_size, size, position, i, count, used;
+    int after, exists;
+    p->stmt->kind = ST_CREATE;
+    p->stmt->no_data = 1;
+    p->stmt->or_replace = 1;
+    p->stmt->table_name = relation_name(p, NULL);
+    if (p->status != DB_OK) return;
+    key = p->stmt->table_name;
+    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+    if (!found || !db_is_domain(*found)) { parse_fail(p, DB_NOT_FOUND, "unknown type"); return; }
+    depend(p, *found);
+    def = (db_domain_def_t *)db_arena_alloc(p->stmt, sizeof(*def));
+    if (!def) { p->status = db_alloc_error(p->stmt->db); return; }
+    p->status = db_domain_parse(p->stmt, (*found)->name, (*found)->view_text, def);
+    if (p->status != DB_OK) return;
+    if (!def->labels) { parse_fail(p, DB_TYPE, "the type is not an enumerated type"); return; }
+    expect_keyword(p, "add");
+    expect_keyword(p, "value");
+    exists = 0;
+    if (take_keyword(p, "if")) {
+        expect_keyword(p, "not");
+        expect_keyword(p, "exists");
+        exists = 1;
+    }
+    if (p->status != DB_OK) return;
+    if (p->token != TK_STRING) { parse_fail(p, DB_SYNTAX, "an enum label is a character string literal"); return; }
+    label = string_literal(p, &n);
+    if (p->status != DB_OK) return;
+    if (!n || n > 63 || memchr(label, 0, n)) { parse_fail(p, DB_RANGE, "an enum label has 1 to 63 bytes"); return; }
+    for (at = def->labels, count = 0; *at; at += strlen(at) + 1, count++)
+        if (strlen(at) == n && !memcmp(at, label, n)) {
+            if (exists) { domain_finish(p, def); return; }
+            p->status = db_fail_state(p->stmt->db, "42710", DB_CONSTRAINT, p->start, "the enum label exists");
+            return;
+        }
+    position = count;
+    after = 0;
+    if (keyword(p, "before") || keyword(p, "after")) {
+        after = keyword(p, "after");
+        advance(p);
+        if (p->token != TK_STRING) { parse_fail(p, DB_SYNTAX, "an enum label is a character string literal"); return; }
+        other = string_literal(p, &other_size);
+        if (p->status != DB_OK) return;
+        for (at = def->labels, i = 0; *at; at += strlen(at) + 1, i++)
+            if (strlen(at) == other_size && !memcmp(at, other, other_size)) break;
+        if (!*at) { parse_fail(p, DB_NOT_FOUND, "unknown enum label"); return; }
+        position = i + (after ? 1 : 0);
+    }
+    if (count == DB_ENUM_LABELS) { parse_fail(p, DB_LIMIT, "too many enum labels"); return; }
+    /* The labels again, the new one in place, and their ( ... ) list. */
+    for (at = def->labels; *at; at += strlen(at) + 1) {}
+    size = (size_t)(at - def->labels) + n + 2;
+    labels = (char *)db_arena_alloc(p->stmt, size);
+    text = (char *)db_arena_alloc(p->stmt, 2 * size + 4 * (count + 1) + 8);
+    if (!labels || !text) { p->status = db_alloc_error(p->stmt->db); return; }
+    used = 0;
+    out = text;
+    *out++ = '(';
+    for (at = def->labels, i = 0; i <= count; i++) {
+        const char *word;
+        size_t length;
+        if (i == position) { word = label; length = n; }
+        else { word = at; length = strlen(at); at += length + 1; }
+        memcpy(labels + used, word, length);
+        used += length;
+        labels[used++] = '\0';
+        if (i) { *out++ = ','; *out++ = ' '; }
+        *out++ = '\'';
+        {
+            size_t k;
+            for (k = 0; k < length; k++) {
+                *out++ = word[k];
+                if (word[k] == '\'') *out++ = '\'';
+            }
+        }
+        *out++ = '\'';
+    }
+    labels[used] = '\0';
+    *out++ = ')';
+    *out = '\0';
+    def->labels = labels;
+    def->enum_text = text;
+    if (def->enum_check) {
+        char *check;
+        check = (char *)db_arena_alloc(p->stmt, strlen(text) + 10);
+        if (!check) { p->status = db_alloc_error(p->stmt->db); return; }
+        strcpy(check, "VALUE IN ");
+        strcat(check, text);
+        def->check_texts[def->enum_check - 1] = check;
+    }
     domain_finish(p, def);
 }
 
@@ -6628,6 +6868,42 @@ static void create_table(parser_t *p)
             column.smallint = keyword(p, "smallserial");
             advance(p);
             identity_generator(p, &column, 0);
+        } else if (keyword(p, "enum")) {
+            /* MySQL's ENUM ('label', ...): a VARCHAR(63) whose values are
+             * the labels, checked by CHECK (column IN (...)). */
+            db_domain_def_t labels;
+            parser_t q;
+            char *text, *at;
+            const char *c;
+            advance(p);
+            memset(&labels, 0, sizeof(labels));
+            enum_clause(p, &labels);
+            column.type = DB_TEXT;
+            column.char_limit = 63;
+            memset(&q, 0, sizeof(q));
+            q.stmt = p->stmt;
+            text = p->status == DB_OK && column.name ?
+                   (char *)db_arena_alloc(p->stmt, 2 * strlen(column.name) + strlen(labels.enum_text) + 16) : NULL;
+            if (p->status == DB_OK && !text) p->status = db_alloc_error(p->stmt->db);
+            if (p->status == DB_OK) {
+                at = text;
+                *at++ = '(';
+                *at++ = '"';
+                for (c = column.name; *c; c++) {
+                    *at++ = *c;
+                    if (*c == '"') *at++ = '"';
+                }
+                strcpy(at, "\" IN ");
+                strcat(at, labels.enum_text);
+                strcat(at, ")");
+                q.sql = text;
+                q.size = strlen(q.sql);
+                q.query_depth = p->query_depth;
+                q.queries = p->queries;
+                advance(&q);
+                check_constraint(&q, NULL, column.name);
+                p->status = q.status;
+            }
         } else column_type(p, &column);
         while (p->status == DB_OK) {
             constraint = NULL;
@@ -7314,6 +7590,13 @@ static int bare_alias(const parser_t *p)
         if (keyword(&next, "data") || keyword(&next, "no") || keyword(&next, "check") ||
             keyword(&next, "cascaded") || keyword(&next, "local")) return 0;
     }
+    /* START WITH and CONNECT BY of a hierarchical query. */
+    if (keyword(p, "start") || keyword(p, "connect")) {
+        parser_t next;
+        next = *p;
+        advance(&next);
+        if (keyword(&next, keyword(p, "start") ? "with" : "by")) return 0;
+    }
     for (i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++)
         if (keyword(p, reserved[i])) return 0;
     return 1;
@@ -7574,7 +7857,23 @@ static void search_cycle(parser_t *p, search_cycle_parse_t *sc)
         else { expect_keyword(p, "breadth"); sc->search = 2; }
         expect_keyword(p, "first");
         expect_keyword(p, "by");
-        name_sequence(p, sc->by, &sc->by_count);
+        /* Each column may take ASC or DESC and NULLS FIRST or LAST (an
+         * extension: ascending with NULLs first otherwise). */
+        do {
+            int descending, last;
+            if (sc->by_count && p->token == TK_COMMA) advance(p);
+            if (sc->by_count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many columns"); return; }
+            sc->by[sc->by_count] = identifier(p);
+            descending = take_keyword(p, "desc");
+            if (!descending) take_keyword(p, "asc");
+            last = 0;
+            if (take_keyword(p, "nulls")) {
+                if (take_keyword(p, "last")) last = 1;
+                else expect_keyword(p, "first");
+            }
+            sc->by_flags[sc->by_count++] = (unsigned char)((descending ? DB_SEARCH_DESC : 0) |
+                                                           (last ? DB_SEARCH_NULLS_LAST : 0));
+        } while (p->status == DB_OK && p->token == TK_COMMA);
         expect_keyword(p, "set");
         sc->seq = identifier(p);
     }
@@ -7683,7 +7982,10 @@ static void bind_search_cycle(parser_t *p, db_derived_t *d, search_cycle_parse_t
             }
         }
         if (j) x->cycle_count = count;
-        else x->by_count = count;
+        else {
+            x->by_count = count;
+            memcpy(x->by_flags, sc->by_flags, sizeof(x->by_flags));
+        }
     }
     d->search = x;
 }
@@ -7911,6 +8213,37 @@ static db_derived_t *view_source(parser_t *p, db_table_t *view, char *name)
     return p->status == DB_OK ? d : NULL;
 }
 
+/* Oracle's and MySQL's DUAL, when no table has the name: one row, its
+ * column DUMMY 'X'. */
+static db_derived_t *dual_source(parser_t *p, char *name)
+{
+    static const char text[] = "SELECT CAST('X' AS VARCHAR(1)) AS dummy";
+    parser_t q;
+    db_derived_t *d, **tail;
+    d = (db_derived_t *)db_arena_alloc(p->stmt, sizeof(*d));
+    if (!d) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    tail = &p->stmt->sources;
+    while (*tail) tail = &(*tail)->next;
+    *tail = d;
+    d->preceding = ds_vec_size(&p->stmt->parameters);
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = text;
+    q.size = sizeof(text) - 1;
+    q.query_depth = p->query_depth;
+    q.queries = p->queries;
+    q.in_function = p->in_function;
+    q.closed = 1;
+    advance(&q);
+    nested_query(&q, &d->query, 0);
+    p->queries = q.queries;
+    p->status = q.status;
+    if (p->status != DB_OK) return NULL;
+    d->parameters = 0;
+    p->status = db_derived_schema(d, name, NULL, 0);
+    return p->status == DB_OK ? d : NULL;
+}
+
 static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **source)
 {
     char *name;
@@ -7949,6 +8282,7 @@ static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **sou
         return name;
     }
     if (found && (*found)->view_text) *source = view_source(p, *found, name);
+    else if (!found && !qualified && !strcmp(name, "dual")) *source = dual_source(p, name);
     return name;
 }
 
@@ -10555,8 +10889,20 @@ static size_t window_count(parser_t *p, size_t *parameter)
 
 static void query_tail(parser_t *p)
 {
+    hierarchy_t *hier;
     int limited, top;
-    if (take_keyword(p, "order")) order_clause(p);
+    hier = p->hier_tail;
+    p->hier_tail = NULL;
+    if (hier && hier->siblings_at && p->start == hier->siblings_at) {
+        /* ORDER SIBLINGS BY: the hierarchy's own order (hierarchy_from). */
+        while (p->status == DB_OK && p->token != TK_END && p->start < hier->siblings_end) advance(p);
+    } else if (take_keyword(p, "order")) {
+        hierarchy_t *saved;
+        saved = p->hier;
+        p->hier = hier;
+        order_clause(p);
+        p->hier = saved;
+    }
     top = p->top;
     p->top = 0;
     if (top == 2 && !ds_vec_size(&p->stmt->order)) {
@@ -10740,8 +11086,609 @@ static void top_clause(parser_t *p)
     }
 }
 
+/* ---- CONNECT BY -------------------------------------------------------- */
+
+/* Oracle's hierarchical queries: SELECT ... FROM item [WHERE c] [START WITH
+ * c] CONNECT BY [NOCYCLE] c [ORDER SIBLINGS BY ...]. The FROM item becomes
+ * a derived table whose query is a recursive WITH query: its anchor the
+ * rows START WITH selects (all rows without it), its recursive arm the
+ * rows CONNECT BY joins to a row already found, PRIOR naming that row's
+ * columns. SEARCH DEPTH FIRST gives Oracle's order (siblings by ORDER
+ * SIBLINGS BY, else by the PRIOR columns) and CYCLE on the PRIOR columns
+ * stops a loop (an error without NOCYCLE). Its columns are the item's,
+ * then LEVEL, CONNECT_BY_ISLEAF and CONNECT_BY_ISCYCLE, then one for each
+ * PRIOR c, CONNECT_BY_ROOT c and SYS_CONNECT_BY_PATH (x, s) the query
+ * reads (hier_at); * lists only the item's. WHERE then filters the rows. */
+
+static int hier_next_is(const parser_t *q, const char *word)
+{
+    parser_t look;
+    look = *q;
+    advance(&look);
+    return look.status == DB_OK && look.token == TK_NAME && !look.quoted && keyword(&look, word);
+}
+
+/* PRIOR c, CONNECT_BY_ROOT c or SYS_CONNECT_BY_PATH (x, 's') at q; q ends
+ * on its last token. Another shape is left for the parser to reject. */
+static void hier_item(parser_t *q, hierarchy_t *h)
+{
+    hier_item_t item;
+    parser_t look;
+    size_t depth;
+    memset(&item, 0, sizeof(item));
+    item.start = q->start;
+    item.kind = keyword(q, "prior") ? HIER_PRIOR : keyword(q, "connect_by_root") ? HIER_ROOT : HIER_PATH;
+    look = *q;
+    advance(&look);
+    if (item.kind != HIER_PATH) {
+        parser_t dot;
+        if (look.token != TK_NAME) return;
+        item.operand = look.start;
+        item.end = item.operand_end = look.end;
+        dot = look;
+        advance(&dot);
+        if (dot.token == TK_DOT) {
+            advance(&dot);
+            if (dot.token != TK_NAME) return;
+            item.end = item.operand_end = dot.end;
+            look = dot;
+        }
+    } else {
+        if (look.token != TK_LPAREN) return;
+        advance(&look);
+        item.operand = look.start;
+        depth = 0;
+        while (look.status == DB_OK && look.token != TK_END && (depth || look.token != TK_COMMA)) {
+            if (look.token == TK_LPAREN) depth++;
+            else if (look.token == TK_RPAREN) {
+                if (!depth) return;
+                depth--;
+            }
+            advance(&look);
+        }
+        if (look.token != TK_COMMA) return;
+        item.operand_end = look.start;
+        advance(&look);
+        if (look.token != TK_STRING) return;
+        item.separator = look.start;
+        item.separator_end = look.end;
+        advance(&look);
+        if (look.token != TK_RPAREN) return;
+        item.end = look.end;
+    }
+    if (look.status != DB_OK || h->count == HIER_ITEMS) return;
+    h->items[h->count++] = item;
+    *q = look;
+}
+
+/* The query specification's hierarchical clauses, read ahead from the
+ * select list to its end; NULL without CONNECT BY. */
+static hierarchy_t *hierarchy_scan(parser_t *p)
+{
+    hierarchy_t h, *out;
+    parser_t q;
+    size_t depth, i, k, *close;
+    int clause, next;
+    /* Most queries have no CONNECT BY: look for the word first. */
+    for (i = p->start; i + 7 <= p->size; i++) {
+        for (k = 0; k < 7 && lower_ascii((unsigned char)p->sql[i + k]) == "connect"[k]; k++) {}
+        if (k == 7) break;
+    }
+    if (i + 7 > p->size) return NULL;
+    memset(&h, 0, sizeof(h));
+    q = *p;
+    depth = 0;
+    /* 0 the select list, 1 FROM, 2 WHERE, 3 START WITH, 4 CONNECT BY, 5 a
+     * later clause, 6 ORDER SIBLINGS BY's list. */
+    clause = 0;
+    close = NULL;
+    while (q.status == DB_OK && q.token != TK_END && q.token != TK_SEMI) {
+        if (q.token == TK_LPAREN) depth++;
+        else if (q.token == TK_RPAREN) {
+            if (!depth) break;
+            depth--;
+        } else if (q.token == TK_NAME && !q.quoted) {
+            size_t at;
+            at = q.start;
+            next = -1;
+            if (!depth) {
+                if (keyword(&q, "union") || keyword(&q, "intersect") || keyword(&q, "except")) break;
+                if (!clause && keyword(&q, "from")) next = 1;
+                else if (clause == 1 && keyword(&q, "where")) next = 2;
+                else if (clause && clause < 5 && keyword(&q, "start") && hier_next_is(&q, "with")) {
+                    advance(&q);
+                    next = 3;
+                } else if (clause && clause < 5 && keyword(&q, "connect") && hier_next_is(&q, "by")) {
+                    advance(&q);
+                    if (hier_next_is(&q, "nocycle")) {
+                        advance(&q);
+                        h.nocycle = 1;
+                    }
+                    next = 4;
+                } else if (clause && keyword(&q, "order") && hier_next_is(&q, "siblings")) {
+                    advance(&q);
+                    if (!hier_next_is(&q, "by")) break;
+                    advance(&q);
+                    h.siblings_at = at;
+                    next = 6;
+                } else if (clause && (keyword(&q, "group") || keyword(&q, "having") || keyword(&q, "window") ||
+                                      keyword(&q, "qualify") || keyword(&q, "order") || keyword(&q, "limit") ||
+                                      keyword(&q, "offset") || keyword(&q, "fetch"))) next = 5;
+            }
+            if (next >= 0) {
+                if (close) *close = at;
+                close = NULL;
+                if ((clause == 3 || clause == 4) && next != 3 && next != 4) h.clauses_end = at;
+                if ((next == 3 || next == 4) && !h.clauses) h.clauses = at;
+                if ((next == 3 && h.start_with) || (next == 4 && h.connect)) return NULL;
+                if (next == 1) { h.from = q.end; close = &h.from_end; }
+                else if (next == 2) { h.where = q.end; close = &h.where_end; }
+                else if (next == 3) { h.start_with = q.end; close = &h.start_with_end; }
+                else if (next == 4) { h.connect = q.end; close = &h.connect_end; }
+                else if (next == 6) { h.siblings = q.end; close = &h.siblings_end; }
+                clause = next;
+            } else if (clause != 3 && clause != 4 &&
+                       (keyword(&q, "prior") || keyword(&q, "connect_by_root") || keyword(&q, "sys_connect_by_path")))
+                hier_item(&q, &h);
+            else if (keyword(&q, "connect_by_isleaf")) h.isleaf = 1;
+            else if (keyword(&q, "connect_by_iscycle")) h.iscycle = 1;
+        }
+        advance(&q);
+    }
+    if (close) *close = q.start;
+    if (clause == 3 || clause == 4) h.clauses_end = q.start;
+    if (!h.connect || !h.from) return NULL;
+    out = (hierarchy_t *)db_arena_alloc(p->stmt, sizeof(*out));
+    if (!out) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    *out = h;
+    return out;
+}
+
+/* The text from start to end, its parameters counted. */
+static size_t hier_parameters(const parser_t *p, size_t start, size_t end)
+{
+    parser_t q;
+    size_t n;
+    if (start >= end) return 0;
+    q = *p;
+    q.position = start;
+    q.hier = NULL;
+    advance(&q);
+    for (n = 0; q.status == DB_OK && q.token != TK_END && q.start < end; advance(&q)) n += q.token == TK_PARAMETER;
+    return n;
+}
+
+/* Copy the text from start to end into b, writing each PRIOR c as the
+ * found row's column and LEVEL as the new row's level (prior set) or 1.
+ * The columns PRIOR names are flagged in used. */
+static void hier_condition(parser_t *p, text_buffer_t *b, size_t start, size_t end, char **names, size_t n,
+                           int prior, unsigned char *used)
+{
+    parser_t q;
+    size_t copied, i;
+    char number[24];
+    char *name;
+    q = *p;
+    q.position = start;
+    q.hier = NULL;
+    advance(&q);
+    copied = start;
+    text_add(b, "(", 1);
+    while (q.status == DB_OK && q.token != TK_END && q.start < end) {
+        if (q.token == TK_NAME && !q.quoted && keyword(&q, "prior")) {
+            size_t at;
+            at = q.start;
+            if (!prior) {
+                p->status = db_fail_state(p->stmt->db, "42601", DB_SYNTAX, at, "PRIOR belongs in CONNECT BY");
+                return;
+            }
+            advance(&q);
+            if (q.token != TK_NAME) break;
+            name = token_text(&q, NULL);
+            {
+                parser_t dot;
+                dot = q;
+                advance(&dot);
+                if (dot.token == TK_DOT) {
+                    advance(&dot);
+                    if (dot.token != TK_NAME) break;
+                    q = dot;
+                    name = token_text(&q, NULL);
+                }
+            }
+            if (!name) { p->status = q.status; return; }
+            for (i = 0; i < n && strcmp(names[i], name); i++) {}
+            if (i == n) {
+                p->status = db_fail_state(p->stmt->db, "42703", DB_NOT_FOUND, at, "PRIOR takes a column of the FROM item");
+                return;
+            }
+            used[i] = 1;
+            text_add(b, p->sql + copied, at - copied);
+            sprintf(number, "%u", (unsigned)i);
+            text_put(b, "\"dsadb parent\".\"dsadb ");
+            text_put(b, number);
+            text_put(b, "\"");
+            copied = q.end;
+        } else if (q.token == TK_NAME && !q.quoted && keyword(&q, "level")) {
+            parser_t next;
+            next = q;
+            advance(&next);
+            if (next.token != TK_LPAREN && next.token != TK_DOT) {
+                text_add(b, p->sql + copied, q.start - copied);
+                text_put(b, prior ? "(\"dsadb parent\".\"dsadb level\" + 1)" : "1");
+                copied = q.end;
+            }
+        } else if (q.token == TK_NAME && !q.quoted &&
+                   (keyword(&q, "connect_by_root") || keyword(&q, "sys_connect_by_path") ||
+                    keyword(&q, "connect_by_isleaf") || keyword(&q, "connect_by_iscycle"))) {
+            p->status = db_fail_state(p->stmt->db, "42601", DB_SYNTAX, q.start,
+                                      "START WITH and CONNECT BY take PRIOR and LEVEL only");
+            return;
+        }
+        advance(&q);
+    }
+    if (q.status != DB_OK) { p->status = q.status; return; }
+    text_add(b, p->sql + copied, end > copied ? end - copied : 0);
+    text_add(b, ")", 1);
+}
+
+/* The FROM item's column named by a PRIOR or CONNECT_BY_ROOT operand. */
+static size_t hier_column(parser_t *p, const hier_item_t *item, char **names, size_t n)
+{
+    parser_t q;
+    char *name;
+    size_t i;
+    q = *p;
+    q.position = item->operand;
+    q.hier = NULL;
+    advance(&q);
+    name = token_text(&q, NULL);
+    if (name && q.end < item->operand_end) {
+        advance(&q);
+        advance(&q);
+        name = token_text(&q, NULL);
+    }
+    if (!name) { p->status = q.status != DB_OK ? q.status : db_alloc_error(p->stmt->db); return DB_NONE; }
+    for (i = 0; i < n && strcmp(names[i], name); i++) {}
+    if (i == n) p->status = db_fail_state(p->stmt->db, "42703", DB_NOT_FOUND, item->operand,
+                                          "the operand is not a column of the FROM item");
+    return i;
+}
+
+/* ORDER SIBLINGS BY's keys, each ", (key)", their SEARCH order in
+ * orders (" ASC NULLS LAST" and so on, Oracle's defaults); their number. */
+static size_t hier_siblings(parser_t *p, const hierarchy_t *h, text_buffer_t *keys, const char **orders)
+{
+    parser_t look, word;
+    size_t count, item_start, item_end, depth, inner;
+    int descending, last, nulls;
+    if (!h->siblings) return 0;
+    look = *p;
+    look.hier = NULL;
+    look.position = h->siblings;
+    advance(&look);
+    item_start = h->siblings;
+    depth = count = 0;
+    while (p->status == DB_OK) {
+        if (look.status != DB_OK) { p->status = look.status; break; }
+        last = look.token == TK_END || look.start >= h->siblings_end;
+        if (!last && look.token == TK_LPAREN) depth++;
+        else if (!last && look.token == TK_RPAREN && depth) depth--;
+        else if (last || (!depth && look.token == TK_COMMA)) {
+            item_end = last ? h->siblings_end : look.start;
+            descending = 0;
+            nulls = 0;
+            word = *p;
+            word.hier = NULL;
+            word.position = item_start;
+            advance(&word);
+            inner = 0;
+            /* A trailing ASC or DESC, then NULLS FIRST or LAST. */
+            while (word.status == DB_OK && word.token != TK_END && word.start < item_end) {
+                if (word.token == TK_LPAREN) inner++;
+                else if (word.token == TK_RPAREN && inner) inner--;
+                else if (!inner && word.token == TK_NAME && !word.quoted &&
+                         (keyword(&word, "asc") || keyword(&word, "desc") || keyword(&word, "nulls"))) {
+                    size_t at;
+                    at = word.start;
+                    if (!keyword(&word, "nulls")) {
+                        descending = keyword(&word, "desc");
+                        advance(&word);
+                    }
+                    if (word.start < item_end && word.token == TK_NAME && keyword(&word, "nulls")) {
+                        advance(&word);
+                        nulls = keyword(&word, "last") ? 2 : 1;
+                    }
+                    item_end = at;
+                    break;
+                }
+                advance(&word);
+            }
+            if (count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many ORDER SIBLINGS BY keys"); return count; }
+            /* Oracle's NULLs: last ascending, first descending. */
+            if (!nulls) nulls = descending ? 1 : 2;
+            orders[count] = descending ? (nulls == 2 ? " DESC NULLS LAST" : " DESC NULLS FIRST") :
+                                         (nulls == 2 ? " ASC NULLS LAST" : " ASC NULLS FIRST");
+            text_put(keys, ", (");
+            text_add(keys, p->sql + item_start, item_end - item_start);
+            text_put(keys, ")");
+            count++;
+            if (last) break;
+            item_start = look.end;
+        }
+        advance(&look);
+    }
+    return count;
+}
+
+/* A list of "dsadb <prefix><i>" names, i from 0 to n, each where it is
+ * flagged (all without flags), each preceded by ", " after the first
+ * unless lead is set. */
+static size_t hier_names(text_buffer_t *b, const char *prefix, size_t n, const unsigned char *flags, int lead)
+{
+    char number[24];
+    size_t i, written;
+    for (i = written = 0; i < n; i++) {
+        if (flags && !flags[i]) continue;
+        sprintf(number, "%u", (unsigned)i);
+        text_put(b, written || lead ? ", \"dsadb " : "\"dsadb ");
+        text_put(b, prefix);
+        text_put(b, number);
+        text_put(b, "\"");
+        written++;
+    }
+    return written;
+}
+
+/* FROM's one item in a hierarchical query: the derived table above. */
+static void hierarchy_from(parser_t *p)
+{
+    static const char *const pseudo[] = { "level", "connect_by_isleaf", "connect_by_iscycle" };
+    hierarchy_t *h;
+    db_stmt_t *s, *input;
+    db_derived_t probe, *out, **tail;
+    db_projection_t projection;
+    text_buffer_t b, keys;
+    parser_t q;
+    char *names[DB_MAX_COLUMNS], *alias, *text, number[24];
+    const char *orders[DB_MAX_COLUMNS];
+    unsigned char used[DB_MAX_COLUMNS];
+    size_t n, i, j, siblings, offset, start_params, connect_params;
+    int loop;
+    h = p->hier;
+    s = p->stmt;
+    offset = p->start;
+    /* The item's columns and name, from SELECT * FROM item. */
+    if (p->query_depth >= 32 || ++p->queries > 64) { parse_fail(p, DB_LIMIT, "too many nested queries"); return; }
+    p->status = db_statement_new(s->db, &input);
+    if (p->status != DB_OK) return;
+    p->query_depth++;
+    p->stmt = input;
+    input->kind = ST_SELECT;
+    input->star = 1;
+    memset(&projection, 0, sizeof(projection));
+    projection.name = "*";
+    projection.expr = node(p, OP_STAR, p->start);
+    if (projection.expr && ds_vec_push(&input->projections, &projection) != DS_OK)
+        p->status = db_alloc_error(s->db);
+    if (p->status == DB_OK) from_clause(p);
+    if (p->status == DB_OK && (ds_vec_size(&input->joins) || p->start < h->from_end))
+        p->status = db_fail_state(s->db, "0A000", DB_TYPE, offset,
+                                  "CONNECT BY reads one table, view or derived table");
+    if (p->status == DB_OK && db_parameter_count(input))
+        p->status = db_fail_state(s->db, "0A000", DB_TYPE, offset, "a hierarchical query's FROM item takes no parameters");
+    if (p->status == DB_OK) p->status = db_compile(input);
+    p->stmt = s;
+    p->query_depth--;
+    alias = NULL;
+    n = 0;
+    memset(&probe, 0, sizeof(probe));
+    probe.query = input;
+    if (p->status == DB_OK) p->status = db_derived_schema(&probe, (char *)"dsadb input", NULL, 0);
+    if (p->status == DB_OK) {
+        const char *name;
+        name = input->alias ? input->alias : input->table_name ? db_bare_name(input->table_name) : "dsadb input";
+        alias = db_arena_copy(s, name, strlen(name));
+        if (!alias) p->status = db_alloc_error(s->db);
+        n = ds_vec_size(&probe.table->columns);
+        for (i = 0; p->status == DB_OK && i < n; i++) {
+            name = ((db_column_t *)ds_vec_at(&probe.table->columns, i))->name;
+            names[i] = db_arena_copy(s, name, strlen(name));
+            if (!names[i]) p->status = db_alloc_error(s->db);
+            for (j = 0; p->status == DB_OK && j < sizeof(pseudo) / sizeof(pseudo[0]); j++)
+                if (!strcmp(names[i], pseudo[j]))
+                    p->status = db_fail_state(s->db, "42701", DB_CONSTRAINT, offset,
+                                              "a hierarchical query's FROM item has a column named as a pseudocolumn");
+        }
+    }
+    if (probe.table) db_table_destroy(s->db, probe.table);
+    db_finalize(input);
+    if (p->status != DB_OK) return;
+    if (n + 4 + h->count + 1 > DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many columns in a hierarchical query"); return; }
+    /* Parameters keep their places only where the text is read once and
+     * in order. */
+    start_params = hier_parameters(p, h->start_with, h->start_with_end);
+    connect_params = hier_parameters(p, h->connect, h->connect_end);
+    for (i = 0; i < h->count; i++)
+        if (h->items[i].kind == HIER_PATH && hier_parameters(p, h->items[i].operand, h->items[i].separator_end)) break;
+    if (i < h->count || hier_parameters(p, h->siblings, h->siblings_end) ||
+        ((start_params || connect_params) && hier_parameters(p, h->where, h->where_end)) ||
+        (start_params && connect_params && h->connect < h->start_with)) {
+        p->status = db_fail_state(s->db, "0A000", DB_TYPE, offset,
+                                  "a hierarchical query takes parameters in START WITH and CONNECT BY, or in WHERE");
+        return;
+    }
+    memset(&keys, 0, sizeof(keys));
+    keys.db = s->db;
+    siblings = hier_siblings(p, h, &keys, orders);
+    memset(&b, 0, sizeof(b));
+    b.db = s->db;
+    memset(used, 0, sizeof(used));
+    /* WITH RECURSIVE "dsadb hierarchy" (the item's columns, the level,
+     * the items, the sibling keys) AS (anchor UNION ALL recursive arm). */
+    text_put(&b, "WITH RECURSIVE \"dsadb hierarchy\" (");
+    hier_names(&b, "", n, NULL, 0);
+    text_put(&b, ", \"dsadb level\"");
+    hier_names(&b, "item ", h->count, NULL, 1);
+    hier_names(&b, "sibling ", siblings, NULL, 1);
+    text_put(&b, ") AS (SELECT ");
+    text_quoted(&b, alias, '"');
+    text_put(&b, ".*, 1");
+    for (i = 0; i < h->count && p->status == DB_OK; i++) {
+        const hier_item_t *item;
+        item = &h->items[i];
+        text_put(&b, ", ");
+        if (item->kind == HIER_PATH) {
+            text_add(&b, p->sql + item->separator, item->separator_end - item->separator);
+            text_put(&b, " || COALESCE(CAST((");
+            text_add(&b, p->sql + item->operand, item->operand_end - item->operand);
+            text_put(&b, ") AS TEXT), '')");
+            continue;
+        }
+        j = hier_column(p, item, names, n);
+        if (p->status != DB_OK) break;
+        /* PRIOR c of a root is NULL, of c's type. */
+        if (item->kind == HIER_PRIOR) text_put(&b, "CASE WHEN 1 = 0 THEN ");
+        text_quoted(&b, alias, '"');
+        text_put(&b, ".");
+        text_quoted(&b, names[j], '"');
+        if (item->kind == HIER_PRIOR) text_put(&b, " END");
+    }
+    text_add(&b, keys.data ? keys.data : "", keys.size);
+    text_put(&b, " FROM ");
+    text_add(&b, p->sql + h->from, h->from_end - h->from);
+    if (h->start_with && p->status == DB_OK) {
+        text_put(&b, " WHERE ");
+        hier_condition(p, &b, h->start_with, h->start_with_end, names, n, 0, used);
+    }
+    text_put(&b, " UNION ALL SELECT ");
+    text_quoted(&b, alias, '"');
+    text_put(&b, ".*, \"dsadb parent\".\"dsadb level\" + 1");
+    for (i = 0; i < h->count && p->status == DB_OK; i++) {
+        const hier_item_t *item;
+        item = &h->items[i];
+        text_put(&b, ", \"dsadb parent\".\"dsadb ");
+        if (item->kind == HIER_PRIOR) {
+            j = hier_column(p, item, names, n);
+            sprintf(number, "%u", (unsigned)j);
+            text_put(&b, number);
+            text_put(&b, "\"");
+            continue;
+        }
+        sprintf(number, "%u", (unsigned)i);
+        text_put(&b, "item ");
+        text_put(&b, number);
+        text_put(&b, "\"");
+        if (item->kind == HIER_PATH) {
+            text_put(&b, " || ");
+            text_add(&b, p->sql + item->separator, item->separator_end - item->separator);
+            text_put(&b, " || COALESCE(CAST((");
+            text_add(&b, p->sql + item->operand, item->operand_end - item->operand);
+            text_put(&b, ") AS TEXT), '')");
+        }
+    }
+    text_add(&b, keys.data ? keys.data : "", keys.size);
+    db_free(s->db, keys.data);
+    text_put(&b, " FROM \"dsadb hierarchy\" AS \"dsadb parent\", ");
+    text_add(&b, p->sql + h->from, h->from_end - h->from);
+    text_put(&b, " WHERE ");
+    if (p->status == DB_OK) hier_condition(p, &b, h->connect, h->connect_end, names, n, 1, used);
+    if (p->status != DB_OK || keys.failed) {
+        if (p->status == DB_OK) p->status = db_alloc_error(s->db);
+        db_free(s->db, b.data);
+        return;
+    }
+    /* Depth first, siblings by their keys, else by the PRIOR columns. */
+    text_put(&b, ") SEARCH DEPTH FIRST BY ");
+    for (i = 0; i < siblings; i++) {
+        sprintf(number, "%u", (unsigned)i);
+        text_put(&b, i ? ", \"dsadb sibling " : "\"dsadb sibling ");
+        text_put(&b, number);
+        text_put(&b, "\"");
+        text_put(&b, orders[i]);
+    }
+    if (!siblings && !hier_names(&b, "", n, used, 0)) text_put(&b, "\"dsadb 0\"");
+    text_put(&b, " SET \"dsadb order\"");
+    /* A row whose PRIOR columns repeat an ancestor's closes a loop. */
+    loop = 0;
+    for (i = 0; i < n; i++) loop |= used[i];
+    if (loop) {
+        text_put(&b, " CYCLE ");
+        hier_names(&b, "", n, used, 0);
+        text_put(&b, " SET \"dsadb cycle\" USING \"dsadb path\"");
+    }
+    text_put(&b, " SELECT ");
+    for (i = 0; i < n; i++) {
+        sprintf(number, "%u", (unsigned)i);
+        text_put(&b, "\"dsadb ");
+        text_put(&b, number);
+        text_put(&b, "\" AS ");
+        text_quoted(&b, names[i], '"');
+        text_put(&b, ", ");
+    }
+    text_put(&b, "\"dsadb level\" AS \"level\"");
+    /* In depth-first order a row's children follow it, one level down. */
+    if (h->isleaf)
+        text_put(&b, ", CASE WHEN LEAD(\"dsadb level\") OVER (ORDER BY \"dsadb order\") > \"dsadb level\" "
+                     "THEN 0 ELSE 1 END AS \"connect_by_isleaf\"");
+    else text_put(&b, ", 0 AS \"connect_by_isleaf\"");
+    if (loop && h->iscycle)
+        text_put(&b, ", CASE WHEN EXISTS (SELECT 1 FROM \"dsadb hierarchy\" AS \"dsadb child\" WHERE "
+                     "\"dsadb child\".\"dsadb cycle\" AND \"dsadb child\".\"dsadb level\" = \"dsadb h\".\"dsadb level\" + 1 "
+                     "AND STARTS_WITH(\"dsadb child\".\"dsadb order\", \"dsadb h\".\"dsadb order\")) "
+                     "THEN 1 ELSE 0 END AS \"connect_by_iscycle\"");
+    else text_put(&b, ", 0 AS \"connect_by_iscycle\"");
+    hier_names(&b, "item ", h->count, NULL, 1);
+    if (loop && !h->nocycle) text_put(&b, ", \"dsadb cycle\" AS \"dsadb loop\"");
+    text_put(&b, " FROM \"dsadb hierarchy\" AS \"dsadb h\"");
+    if (loop && h->nocycle) text_put(&b, " WHERE NOT \"dsadb h\".\"dsadb cycle\"");
+    text_put(&b, " ORDER BY \"dsadb h\".\"dsadb order\"");
+    text = b.failed || !b.data ? NULL : db_arena_copy(s, b.data, b.size);
+    db_free(s->db, b.data);
+    if (!text) { p->status = db_alloc_error(s->db); return; }
+    /* Compiled like a derived table in the item's place. */
+    out = (db_derived_t *)db_arena_alloc(s, sizeof(*out));
+    if (!out) { p->status = db_alloc_error(s->db); return; }
+    tail = &s->sources;
+    while (*tail) tail = &(*tail)->next;
+    *tail = out;
+    out->preceding = ds_vec_size(&s->parameters);
+    memset(&q, 0, sizeof(q));
+    q.stmt = s;
+    q.sql = text;
+    q.size = strlen(text);
+    q.query_depth = p->query_depth;
+    q.queries = p->queries;
+    q.scope = p->scope;
+    q.replacing = p->replacing;
+    q.in_function = p->in_function;
+    advance(&q);
+    nested_query(&q, &out->query, 0);
+    if (q.status == DB_OK && q.token != TK_END) q.status = db_fail(s->db, DB_SYNTAX, 0, "invalid CONNECT BY");
+    p->queries = q.queries;
+    p->status = q.status;
+    if (p->status != DB_OK) {
+        /* Its errors point at the clauses, not at the generated text. */
+        if (p->status != DB_NOMEM) s->db->error.offset = h->clauses;
+        return;
+    }
+    out->parameters = db_parameter_count(out->query);
+    if (out->query->uses_clock) s->uses_clock = 1;
+    p->status = db_derived_schema(out, alias, NULL, 0);
+    if (p->status != DB_OK) return;
+    out->table->star_columns = n;
+    if (loop && !h->nocycle) out->loop_column = n + 3 + h->count + 1;
+    s->left_derived = out;
+    s->table_name = alias;
+    s->alias = alias;
+}
+
 static void select_rows(parser_t *p)
 {
+    hierarchy_t *saved;
+    saved = p->hier;
+    p->hier = hierarchy_scan(p);
+    if (p->status != DB_OK) { p->hier = saved; return; }
     p->stmt->kind = ST_SELECT;
     p->stmt->distinct = take_keyword(p, "distinct");
     if (!p->stmt->distinct) take_keyword(p, "all");
@@ -10755,14 +11702,22 @@ static void select_rows(parser_t *p)
         }
     }
     projection_list(p);
-    if (take_keyword(p, "from")) from_clause(p);
+    if (take_keyword(p, "from")) {
+        if (p->hier) hierarchy_from(p);
+        else from_clause(p);
+    }
     if (take_keyword(p, "where")) p->stmt->where = expression(p, 0);
+    /* START WITH and CONNECT BY went into the FROM item's query. */
+    if (p->hier && p->status == DB_OK && p->start == p->hier->clauses)
+        while (p->status == DB_OK && p->token != TK_END && p->start < p->hier->clauses_end) advance(p);
     if (p->stmt->sample_filter && p->status == DB_OK)
         p->stmt->where = conjoin(p, p->stmt->where, p->stmt->sample_filter);
     if (take_keyword(p, "group")) group_clause(p);
     if (take_keyword(p, "having")) p->stmt->having = expression(p, 0);
     if (take_keyword(p, "window")) window_clause(p);
     if (take_keyword(p, "qualify")) p->stmt->qualify = expression(p, 0);
+    p->hier_tail = p->hier;
+    p->hier = saved;
 }
 
 static void table_query(parser_t *p)
@@ -11286,7 +12241,37 @@ static void transaction_statement(parser_t *p)
         take_keyword(p, "savepoint");
         s->kind = ST_RELEASE; s->savepoint_name = identifier(p);
     } else if (take_keyword(p, "checkpoint")) s->kind = ST_CHECKPOINT;
-    else if (take_keyword(p, "vacuum")) s->kind = ST_VACUUM;
+    else if (take_keyword(p, "vacuum")) {
+        /* VACUUM [FULL] [FREEZE] [VERBOSE] [ANALYZE] [(options)] [table [(columns)], ...]:
+         * the database's own compaction; the options and tables change nothing. */
+        s->kind = ST_VACUUM;
+        if (p->token == TK_LPAREN) {
+            size_t depth;
+            depth = 0;
+            do {
+                if (p->token == TK_LPAREN) depth++;
+                else if (p->token == TK_RPAREN) depth--;
+                advance(p);
+            } while (p->status == DB_OK && depth && p->token != TK_END);
+        }
+        while (take_keyword(p, "full") || take_keyword(p, "freeze") || take_keyword(p, "verbose") ||
+               take_keyword(p, "analyze") || take_keyword(p, "analyse")) {}
+        while (p->status == DB_OK && p->token == TK_NAME) {
+            char *table;
+            table = relation_name(p, NULL);
+            if (p->status != DB_OK) break;
+            if (!ds_rh_map_contains(&p->stmt->db->catalog, (const void *)&table)) {
+                parse_fail(p, DB_NOT_FOUND, "unknown table");
+                break;
+            }
+            if (p->token == TK_LPAREN) {
+                while (p->status == DB_OK && p->token != TK_RPAREN && p->token != TK_END) advance(p);
+                expect(p, TK_RPAREN);
+            }
+            if (p->token != TK_COMMA) break;
+            advance(p);
+        }
+    }
     else if (take_keyword(p, "open")) {
         s->kind = ST_OPEN_CURSOR;
         s->cursor_name = identifier(p);
@@ -13953,7 +14938,45 @@ static void parse_statement(parser_t *pp)
     stmt = pp->stmt;
     advance(&p);
     if (take_keyword(&p, "explain")) {
-        if (take_keyword(&p, "analyze")) p.status = db_prepare_profile(stmt);
+        int analyze;
+        analyze = 0;
+        if (p.token == TK_LPAREN) {
+            /* PostgreSQL's (option [value], ...): ANALYZE runs the query;
+             * VERBOSE, COSTS, BUFFERS, TIMING, SUMMARY, SETTINGS, WAL and
+             * FORMAT TEXT change nothing here. */
+            parser_t look;
+            look = p;
+            advance(&look);
+            if (look.token == TK_NAME && !starts_query(&look) && !keyword(&look, "values")) {
+                p = look;
+                while (p.status == DB_OK) {
+                    int on;
+                    if (p.token != TK_NAME) { parse_fail(&p, DB_SYNTAX, "expected an EXPLAIN option"); return; }
+                    if (keyword(&p, "analyze") || keyword(&p, "analyse")) analyze = 1;
+                    else if (keyword(&p, "format")) {
+                        advance(&p);
+                        if (!keyword(&p, "text")) { parse_fail(&p, DB_SYNTAX, "EXPLAIN gives FORMAT TEXT only"); return; }
+                    } else if (!keyword(&p, "verbose") && !keyword(&p, "costs") && !keyword(&p, "buffers") &&
+                               !keyword(&p, "timing") && !keyword(&p, "summary") && !keyword(&p, "settings") &&
+                               !keyword(&p, "wal") && !keyword(&p, "generic_plan") && !keyword(&p, "memory")) {
+                        parse_fail(&p, DB_SYNTAX, "unknown EXPLAIN option"); return;
+                    }
+                    on = keyword(&p, "analyze") || keyword(&p, "analyse");
+                    advance(&p);
+                    if (keyword(&p, "true") || keyword(&p, "on") || p.token == TK_NUMBER) advance(&p);
+                    else if (keyword(&p, "false") || keyword(&p, "off")) {
+                        if (on) analyze = 0;
+                        advance(&p);
+                    }
+                    if (p.token != TK_COMMA) break;
+                    advance(&p);
+                }
+                expect(&p, TK_RPAREN);
+                if (p.status != DB_OK) return;
+            }
+        } else if (take_keyword(&p, "analyze") || take_keyword(&p, "analyse")) analyze = 1;
+        take_keyword(&p, "verbose");
+        if (analyze) p.status = db_prepare_profile(stmt);
         else stmt->explain_only = 1;
         if (p.status != DB_OK) return;
         if (!starts_query(&p) && !keyword(&p, "values") && p.token != TK_LPAREN)
@@ -14024,7 +15047,8 @@ static void parse_statement(parser_t *pp)
             if (!stmt->drop_function && take_keyword(&p, "procedure")) stmt->drop_function = stmt->drop_procedure = 1;
             if (stmt->drop_specific && !stmt->drop_function) expect_keyword(&p, "function");
             if (!stmt->drop_function) stmt->drop_trigger = take_keyword(&p, "trigger");
-            if (!stmt->drop_function && !stmt->drop_trigger) stmt->drop_domain = take_keyword(&p, "domain");
+            if (!stmt->drop_function && !stmt->drop_trigger)
+                stmt->drop_domain = take_keyword(&p, "domain") || take_keyword(&p, "type");
             if (!stmt->drop_function && !stmt->drop_trigger && !stmt->drop_domain)
                 stmt->drop_assertion = take_keyword(&p, "assertion");
             stmt->drop_view = stmt->drop_function || stmt->drop_trigger || stmt->drop_domain ||
@@ -14076,6 +15100,7 @@ static void parse_statement(parser_t *pp)
         }
     } else if (!stmt->explain_only && take_keyword(&p, "alter")) {
         if (take_keyword(&p, "domain")) alter_domain(&p);
+        else if (take_keyword(&p, "type")) alter_type(&p);
         else if (take_keyword(&p, "role")) alter_role(&p, 0);
         else if (take_keyword(&p, "user")) alter_role(&p, 1);
         else if (take_keyword(&p, "sequence")) {
@@ -14136,6 +15161,7 @@ static void parse_statement(parser_t *pp)
             if (p.status == DB_OK) create_view(&p, 1);
         }
         else if (take_keyword(&p, "domain")) create_domain(&p);
+        else if (take_keyword(&p, "type")) create_type(&p);
         else if (take_keyword(&p, "assertion")) create_assertion(&p);
         else if (take_keyword(&p, "function")) create_function(&p);
         else if (take_keyword(&p, "procedure")) create_procedure(&p);

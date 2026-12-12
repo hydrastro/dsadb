@@ -432,6 +432,9 @@ READ_CASES = [
                                 "WHERE i.grp = ?", lambda r, d: (r.randrange(100),)),
     Case("join", "cross_filtered", "SELECT COUNT(*) FROM cb_groups a CROSS JOIN cb_groups b "
                                    "WHERE a.weight + b.weight = ?", lambda r, d: (r.randrange(200),)),
+    Case("join", "implicit_join", "SELECT g.label, SUM(o.qty) FROM cb_orders o, cb_items i, cb_groups g "
+                                  "WHERE i.id = o.item AND g.g = i.grp AND o.day = ? GROUP BY g.label",
+         lambda r, d: (r.randrange(365),)),
     # subqueries and CTEs
     Case("subquery", "exists", "SELECT COUNT(*) FROM cb_groups g WHERE EXISTS "
                                "(SELECT 1 FROM cb_items i WHERE i.grp = g.g AND i.val < ?)",
@@ -442,6 +445,12 @@ READ_CASES = [
                                     "(SELECT g FROM cb_groups WHERE weight > ?)", lambda r, d: (r.randrange(100),)),
     Case("subquery", "scalar_correlated", "SELECT g.g, (SELECT COUNT(*) FROM cb_items i WHERE i.grp = g.g) "
                                           "FROM cb_groups g WHERE g.g < ?", lambda r, d: (r.randrange(1, 11),)),
+    Case("subquery", "correlated_repeat", "SELECT COUNT(*) FROM cb_items i WHERE i.id < 300 AND i.val = "
+                                          "(SELECT MAX(j.val) FROM cb_items j WHERE j.grp = i.grp AND j.cat = ?)",
+         lambda r, d: ("c%d" % r.randrange(10),)),
+    Case("subquery", "exists_two_keys", "SELECT COUNT(*) FROM cb_orders o WHERE o.day = ? AND EXISTS "
+                                        "(SELECT 1 FROM cb_items i WHERE i.id = o.item AND i.grp = o.qty)",
+         lambda r, d: (r.randrange(365),)),
     Case("subquery", "derived_table", "SELECT COUNT(*), SUM(c) FROM (SELECT grp, COUNT(*) AS c FROM cb_items "
                                       "GROUP BY grp) AS q WHERE c > ?", lambda r, d: (d.n // 100 - r.randrange(5),)),
     Case("subquery", "cte", "WITH big AS (SELECT grp, SUM(val) AS s FROM cb_items GROUP BY grp) "

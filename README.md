@@ -1,4 +1,4 @@
-# DSA DB 0.99.7
+# DSA DB 0.99.8
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -43,6 +43,112 @@ every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Enumerated types
+
+```sql
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+CREATE TABLE person (name TEXT, current_mood mood);
+INSERT INTO person VALUES ('Moe', 'happy'), ('Larry', 'sad'), ('Curly', 'ok');
+SELECT name FROM person WHERE current_mood > 'sad' ORDER BY current_mood;   -- Curly, Moe
+ALTER TYPE mood ADD VALUE 'ecstatic' AFTER 'happy';
+INSERT INTO person VALUES ('Joe', 'angry');                                -- 23514
+CREATE TABLE shirts (name TEXT, size ENUM('small', 'medium', 'large'));     -- MySQL
+```
+
+PostgreSQL's enumerated types: a value is one of the labels (1 to 63
+bytes each), and labels compare and sort in the order the type lists
+them: ORDER BY, MIN and MAX, GROUP BY, window orders, BETWEEN, IN,
+GREATEST and LEAST, comparisons between columns of the type, and with
+strings and parameters, which must be labels (22P02 when not). Labels of
+two different types do not compare (42883). `ALTER TYPE ... ADD VALUE
+[IF NOT EXISTS] 'label' [BEFORE | AFTER 'label']` adds one; DROP TYPE
+drops an unused type. The type is a domain over VARCHAR(63), so CAST,
+information_schema.domains, live databases and snapshots treat it as
+one. MySQL's column type `ENUM('a', 'b')` is a VARCHAR(63) checked to
+hold a label; its values sort as strings. tests/enums.py compares random
+types and rows with a Python model.
+
+### Hierarchical queries (CONNECT BY)
+
+```sql
+SELECT LPAD(' ', 2 * (LEVEL - 1)) || ename AS chart, SYS_CONNECT_BY_PATH(ename, '/') AS path,
+       CONNECT_BY_ROOT ename AS top, PRIOR ename AS boss, CONNECT_BY_ISLEAF AS leaf
+FROM emp
+START WITH mgr IS NULL
+CONNECT BY PRIOR empno = mgr
+ORDER SIBLINGS BY ename;
+SELECT ename FROM emp START WITH ename = 'adams' CONNECT BY empno = PRIOR mgr;   -- up the chain
+SELECT LEVEL FROM DUAL CONNECT BY LEVEL <= 10;                                    -- 1 to 10
+SELECT empno, CONNECT_BY_ISCYCLE FROM emp START WITH empno = 1 CONNECT BY NOCYCLE PRIOR empno = mgr;
+```
+
+Oracle's hierarchical queries. START WITH picks the roots (every row
+without it); CONNECT BY joins each row found to its children, with
+PRIOR naming the found row's columns and LEVEL the depth (`CONNECT BY
+PRIOR id = parent AND LEVEL <= 3`). Rows come depth first, siblings in
+ORDER SIBLINGS BY's order (ASC or DESC, NULLs last ascending and first
+descending as in Oracle, or NULLS FIRST/LAST), else by the PRIOR
+columns. WHERE filters the rows after the walk. LEVEL, PRIOR c,
+CONNECT_BY_ROOT c, SYS_CONNECT_BY_PATH(x, 's'), CONNECT_BY_ISLEAF and
+CONNECT_BY_ISCYCLE work in the select list and the later clauses. A row
+whose PRIOR columns repeat an ancestor's is a loop: an error (SQLSTATE
+22000) unless NOCYCLE, which stops there and sets CONNECT_BY_ISCYCLE on
+the row above it. The FROM item is one table, view or derived table;
+parameters may appear in START WITH and CONNECT BY, or in WHERE. The
+query becomes a recursive WITH query with SEARCH DEPTH FIRST and CYCLE,
+whose recursive step is a hash join: 10,000 rows in a tree take 27 ms.
+DUAL is Oracle's and MySQL's one-row table when no table has the name.
+SEARCH DEPTH FIRST BY columns of recursive queries also take ASC or DESC
+and NULLS FIRST or LAST. tests/hierarchical.py compares 300 random
+forests, some with loops, with a Python model of Oracle's rules.
+
+### Joins written in WHERE, and repeated correlated subqueries
+
+```sql
+SELECT c.name, SUM(o.total) FROM customer c, orders o WHERE o.customer_id = c.id GROUP BY c.name;
+SELECT p.name FROM product p WHERE p.price = (SELECT MAX(price) FROM product q WHERE q.category = p.category);
+```
+
+An equality in WHERE between the columns of two FROM items joined by a
+comma (or CROSS or INNER JOIN), or between a column and an expression of
+another item's columns, is that join's key, as if written in ON: such a
+join is now a hash join or a primary-key probe instead of a nested loop
+(a 10,000-row self-join in 0.8 ms instead of 1.3 s). It stays in WHERE
+when a RIGHT or FULL join follows, which could bring back rows WHERE
+rejects. A correlated scalar or EXISTS subquery in a query remembers its
+result for each set of outer values within one execution, when it calls
+nothing that could change from row to row (RANDOM, sequences, routines)
+and its outer values repeat often enough: the query above over 10,000
+products in 100 categories runs the subquery 100 times (67 ms to 1.6 ms).
+A correlated subquery's equalities with the outer row (`b.y = a.x AND
+b.z = a.z`) all narrow one automatic index, sorted by every key, so the
+order they are written in no longer matters (40 ms or 9 ms before, 8 ms
+now). EXPLAIN takes PostgreSQL's options in parentheses (`EXPLAIN
+(ANALYZE, BUFFERS) SELECT ...`), and VACUUM its tables and options.
+
+### Filtered scans, and subqueries in WHERE
+
+```sql
+SELECT COUNT(*) FROM orders WHERE day = ?;
+SELECT id, total FROM orders WHERE day BETWEEN ? AND ? AND status <> 'void';
+SELECT COUNT(*) FROM orders o WHERE o.day = ? AND EXISTS (SELECT 1 FROM item i WHERE i.id = o.item AND i.grp = o.qty);
+```
+
+When a row must pass a comparison of a column with an INTEGER parameter
+or literal (`=`, `<>`, `<`, `<=`, `>`, `>=` or BETWEEN, alone or as a
+conjunct of an AND) for WHERE to pass it, a scan of a table in memory
+compares the cells itself and skips the rows it rejects without running
+the rest of the predicate: in plain scans, COUNT(*), aggregates without
+GROUP BY, GROUP BY input and the left input of joins. Over 20,000 rows
+`COUNT(*) WHERE day = ?` went from 184 µs to 82 µs and `SELECT id ...
+WHERE day = ?` from 214 µs to 73 µs. A WHERE with subqueries tests its
+conjuncts without one first, and an AND or OR with a subquery operand
+evaluates its other operand first and stops when that decides, so the
+EXISTS above runs only for the rows of that day (3.7 ms to 0.04 ms).
+tests/scans.py compares random predicates, joins, aggregates and
+subqueries over tables with NULLs, deleted and updated rows and INTEGER
+extremes with SQLite.
 
 ### Collations
 
@@ -448,23 +554,27 @@ result column's type for SQLDescribeCol. tests/sqlcli.c checks it.
 
 ### Latency against SQLite, PostgreSQL and MariaDB
 
-`bench/complete.py --rows 10000` (81 cases: 67 reads, 7 writes, durable
+`bench/complete.py --rows 10000` (84 cases: 70 reads, 7 writes, durable
 commits and the native C harness), DSADB in memory and as a live
 directory against SQLite in memory and in WAL mode (synchronous=FULL),
 PostgreSQL 16 and MariaDB 10.11 on a local socket, all through Python.
-DSADB was faster in all 225 comparisons; the geometric means of the
+DSADB was faster in all 240 comparisons; the geometric means of the
 median-latency ratios:
 
-| DSADB against | reads (67 cases) | writes | durable commits | native C |
+| DSADB against | reads (70 cases) | writes | durable commits | native C |
 | --- | --- | --- | --- | --- |
-| SQLite | 3.2x | 1.9x | 2.1x | 6.7x |
-| PostgreSQL | 8.4x | 126x | 10.7x | |
-| MariaDB | 13.4x | 98x | 4.3x | |
+| SQLite | 4.2x | 2.1x | 1.7x | 6.1x |
+| PostgreSQL | 10.4x | 111x | 9.8x | |
+| MariaDB | 17.0x | 79x | 3.7x | |
 
-A durable one-row commit took 58 µs (SQLite 126, PostgreSQL 151, MariaDB
-133); a durable 100-row transaction 112 µs (223, 4875, 892). The closest
-cases were high-cardinality grouping against PostgreSQL (0.80 of its
-latency) and 100-row transactions against SQLite (0.76). Each engine
+A durable one-row commit took 57 µs (SQLite 103, PostgreSQL 142, MariaDB
+126); a durable 100-row transaction 122 µs (186, 4675, 768). The closest
+cases were 100-row transactions against SQLite (0.80 of its latency),
+`COALESCE(NULLIF(...))` over every row and a recursive walk of a tree
+against SQLite (0.74 each). A count of orders on one day that have a
+matching item (`WHERE o.day = ? AND EXISTS (...)`), the one case 0.99.7
+lost (3.7 ms against SQLite's 0.24 ms), takes 0.04 ms: the subquery now
+runs only for the rows of that day. Each engine
 runs a case in three turns, the engines alternating (`--rounds`), so
 that a server's background flushing or another process on the machine
 falls on every engine alike rather than on one engine's window.

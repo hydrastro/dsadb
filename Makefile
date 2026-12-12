@@ -121,6 +121,9 @@ test-python: all $(PYTHON_MODULE)
 	$(PYTHON) tests/formats.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/expressions.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/collations.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/hierarchical.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/enums.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/scans.py $(abspath $(PYTHON_MODULE))
 
 check-headers: | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude -c tests/header.c -o $(BUILD_DIR)/header.o

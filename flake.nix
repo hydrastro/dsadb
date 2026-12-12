@@ -76,7 +76,7 @@
 
           dsadb = pkgs.stdenv.mkDerivation {
             pname = "dsadb";
-            version = "0.99.7";
+            version = "0.99.8";
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter = path: type:

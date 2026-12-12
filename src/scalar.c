@@ -96,11 +96,13 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     size_t i, first;
     int type, test, actual;
     op = ins->op;
-    if (op == OP_COLLATE) {
-        /* COLLATE applies to character strings (11.4, 6.31). */
+    if (op == OP_COLLATE || op == OP_ENUM) {
+        /* COLLATE applies to character strings (11.4, 6.31), and an
+         * enumerated type's labels are strings. */
         actual = (int)args[0].u.basic.integer;
         if (actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN)
-            return db_fail(s->db, DB_TYPE, ins->offset, "COLLATE applies to character strings");
+            return db_fail(s->db, DB_TYPE, ins->offset, op == OP_ENUM ? "an enumerated type compares with strings" :
+                           "COLLATE applies to character strings");
         *out = DB_TEXT;
         return DB_OK;
     }
@@ -1010,6 +1012,16 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         /* expr COLLATE name: the value under the collation. */
         *out = args[0];
         if (out->type == DB_TEXT) out->zone = (short)(DB_COLLATE_TAG | ins->value.u.basic.integer);
+        return DB_OK;
+    }
+    if (op == OP_ENUM) {
+        /* A label of the type: its position, which orders it. */
+        long position;
+        *out = args[0];
+        if (out->type != DB_TEXT) return DB_OK;
+        position = db_enum_position(ins->value.u.basic.text.data, &out->u.basic.text);
+        if (position < 0) return db_fail_state(db, "22P02", DB_TYPE, ins->offset, "invalid input value for enum");
+        out->zone = (short)(DB_ENUM_TAG | position);
         return DB_OK;
     }
     if (op == OP_SUBSTRING || op == OP_LIKE || op == OP_ILIKE) {

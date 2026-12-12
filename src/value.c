@@ -334,8 +334,10 @@ int db_compare_mixed(const db_value_t *a, const db_value_t *b)
         const unsigned char *x, *y;
         size_t i;
         if (a->zone | b->zone) {
-            /* A collation other than the default. */
+            /* Labels of an enumerated type compare by position; others
+             * under a collation other than the default. */
             int collation;
+            if (db_enum_tag(a) && db_enum_tag(b)) return (db_enum_tag(a) > db_enum_tag(b)) - (db_enum_tag(a) < db_enum_tag(b));
             collation = db_collate_pick(db_collation_tag(a), db_collation_tag(b));
             if (collation) return db_collate_compare(collation, a, b);
         }
@@ -1169,6 +1171,13 @@ static void fast_examine(db_program_t *p)
     p->fast_simple = 0;
     p->fast_leaf_count = 0;
     p->fast_state = fast_parse(p, ds_vec_size(&p->code), &p->fast_root) == 0 ? 1 : 2;
+    if (p->prefilter) {
+        if (!p->prefilter->fast_state) fast_examine(p->prefilter);
+        if (p->prefilter->fast_simple == 1) p->fast_simple = 6;
+        /* The interpreter runs with the prefilter first. */
+        p->fast_state = 2;
+        return;
+    }
     if (p->fast_state != 1) return;
     op = p->fast[p->fast_root].op == OP_OR ? OP_OR : OP_AND;
     if (chain_leaves(p, p->fast_root, op)) p->fast_chain = op;
@@ -1385,6 +1394,21 @@ db_status_t db_test(db_stmt_t *s, db_program_t *p, const db_value_t *row)
         if (a->type == DB_INTEGER && b->type == DB_INTEGER && c->type == DB_INTEGER)
             return b->u.basic.integer <= a->u.basic.integer && a->u.basic.integer <= c->u.basic.integer ?
                    DB_ROW : DB_DONE;
+    } else if (p->fast_simple == 6) {
+        /* The prefilter is a fast_simple 1 shape: rows it rejects run
+         * nothing else. */
+        const db_program_t *q;
+        const db_value_t *a, *b;
+        q = p->prefilter;
+        a = row + q->simple_leaf[0];
+        b = q->simple_kind[1] == 1 ? &((const db_parameter_t *)DB_VDATA(&s->parameters))[q->simple_leaf[1]].value :
+            &((const db_instruction_t *)DB_VDATA(&q->code))[q->simple_leaf[1]].value;
+        if (a->type == DB_INTEGER && b->type == DB_INTEGER) {
+            long x, y;
+            x = a->u.basic.integer;
+            y = b->u.basic.integer;
+            if (!q->simple_pass[(x > y) - (x < y) + 1]) return DB_DONE;
+        }
     } else if (p->fast_simple == 5) {
         /* As fast_compute computes it: overflow, a zero divisor and the
          * like go to the interpreter, which raises the error. */
@@ -1426,6 +1450,116 @@ db_status_t db_test(db_stmt_t *s, db_program_t *p, const db_value_t *row)
 
 #undef SIMPLE_OPERAND
 
+/* A parameter's or a literal's value. */
+static const db_value_t *constant_operand(db_stmt_t *s, const db_instruction_t *ins)
+{
+    if (ins->op == OP_PARAM) return &((const db_parameter_t *)DB_VDATA(&s->parameters))[ins->index].value;
+    return ins->op == OP_LITERAL ? &ins->value : NULL;
+}
+
+/* lead for column op y, with the outcomes by sign of cell - y. */
+static int lead_comparison(db_leading_t *out, size_t column, long y, const unsigned char *pass, int decides)
+{
+    long low, high;
+    int below, equal, above;
+    out->column = column;
+    out->value = y;
+    memcpy(out->pass, pass, 3);
+    out->decides = decides;
+    below = pass[0];
+    equal = pass[1];
+    above = pass[2];
+    out->ranged = !(below && above) && !(!below && !equal && y == LONG_MAX) && !(!above && !equal && y == LONG_MIN);
+    low = below ? LONG_MIN : equal ? y : y < LONG_MAX ? y + 1 : 0;
+    high = above ? LONG_MAX : equal ? y : y > LONG_MIN ? y - 1 : 0;
+    out->low = (unsigned long)low;
+    out->span = (unsigned long)high - (unsigned long)low;
+    return 1;
+}
+
+/* lead for column BETWEEN low AND high, both INTEGERs. */
+static int lead_between(db_leading_t *out, size_t column, long low, long high, int decides)
+{
+    static const unsigned char never[3] = {0, 0, 0};
+    if (low > high) {
+        /* No INTEGER passes: an empty range, as pass says. */
+        lead_comparison(out, column, 0, never, decides);
+        out->ranged = 0;
+        return 1;
+    }
+    lead_comparison(out, column, low, never, decides);
+    out->pass[0] = 0;
+    out->pass[1] = out->pass[2] = 1;      /* Unused when ranged. */
+    out->ranged = 1;
+    out->low = (unsigned long)low;
+    out->span = (unsigned long)high - (unsigned long)low;
+    return 1;
+}
+
+/* A comparison of a column with an INTEGER parameter or literal that a
+ * row must pass for p to pass it: p's only one (decides is then 1: an
+ * INTEGER cell it passes passes p), a conjunct of an AND of comparisons,
+ * or one of the prefilter's. 0 when p has none now. */
+int db_test_leading(db_stmt_t *s, db_program_t *p, db_leading_t *out)
+{
+    const db_instruction_t *code;
+    const db_value_t *b, *c;
+    size_t i;
+    if (!p->fast_state) fast_examine(p);
+    if (p->prefilter) {
+        if (!db_test_leading(s, p->prefilter, out)) return 0;
+        out->decides = 0;
+        return 1;
+    }
+    code = (const db_instruction_t *)DB_VDATA(&p->code);
+    if (p->fast_simple == 1 || p->fast_simple == 4) {
+        b = p->simple_kind[1] == 1 ? &((const db_parameter_t *)DB_VDATA(&s->parameters))[p->simple_leaf[1]].value :
+            &code[p->simple_leaf[1]].value;
+        if (b->type != DB_INTEGER) return 0;
+        if (p->fast_simple == 1) return lead_comparison(out, p->simple_leaf[0], b->u.basic.integer, p->simple_pass, 1);
+        c = p->simple_kind[2] == 1 ? &((const db_parameter_t *)DB_VDATA(&s->parameters))[p->simple_leaf[2]].value :
+            &code[p->simple_leaf[2]].value;
+        if (c->type != DB_INTEGER) return 0;
+        return lead_between(out, p->simple_leaf[0], b->u.basic.integer, c->u.basic.integer, 1);
+    }
+    /* Under fast_eager every term runs, for the errors it may raise. */
+    if (p->fast_state != 1 || p->fast_chain != OP_AND || p->fast_eager) return 0;
+    for (i = 0; i < p->fast_leaf_count; i++) {
+        const db_fast_term_t *t;
+        const db_instruction_t *x, *y;
+        unsigned char pass[3];
+        int op;
+        t = &p->fast[p->fast_leaves[i]];
+        if (t->computed || t->wild) continue;
+        if (t->op == OP_BETWEEN) {
+            x = &code[t->operand[0]];
+            b = constant_operand(s, &code[t->operand[1]]);
+            c = constant_operand(s, &code[t->operand[2]]);
+            if (x->op != OP_COLUMN || !b || !c || b->type != DB_INTEGER || c->type != DB_INTEGER) continue;
+            return lead_between(out, x->index, b->u.basic.integer, c->u.basic.integer, 0);
+        }
+        if (t->op < OP_EQ || t->op > OP_GE) continue;
+        x = &code[t->operand[0]];
+        y = &code[t->operand[1]];
+        op = t->op;
+        if (x->op != OP_COLUMN) {
+            /* constant op column: column op' constant. */
+            const db_instruction_t *swap;
+            swap = x;
+            x = y;
+            y = swap;
+            op = op == OP_LT ? OP_GT : op == OP_GT ? OP_LT : op == OP_LE ? OP_GE : op == OP_GE ? OP_LE : op;
+        }
+        b = constant_operand(s, y);
+        if (x->op != OP_COLUMN || !b || b->type != DB_INTEGER) continue;
+        pass[0] = op == OP_NE || op == OP_LT || op == OP_LE;
+        pass[1] = op == OP_EQ || op == OP_LE || op == OP_GE;
+        pass[2] = op == OP_NE || op == OP_GT || op == OP_GE;
+        return lead_comparison(out, x->index, b->u.basic.integer, pass, 0);
+    }
+    return 0;
+}
+
 /* Extern so that db_test stays a small frame for its common case. */
 db_status_t db_test_program(db_stmt_t *s, db_program_t *p, const db_value_t *row)
 {
@@ -1433,6 +1567,11 @@ db_status_t db_test_program(db_stmt_t *s, db_program_t *p, const db_value_t *row
     db_value_t value;
     db_status_t status;
     int pass;
+    if (p->prefilter) {
+        /* The conjuncts without subqueries decide most rows. */
+        status = db_test(s, p->prefilter, row);
+        if (status != DB_ROW) return status;
+    }
     if (p->fast_simple == 3) {
         const db_fast_term_t *t;
         const db_derived_t *d;
@@ -1522,6 +1661,8 @@ static short result_collation(const db_instruction_t *ins, const db_value_t *arg
 {
     size_t i;
     int tag, pick;
+    /* A label chosen among the operands keeps its type's position. */
+    if ((zone & 0x6000) == DB_ENUM_TAG) return zone;
     switch (ins->op) {
     case OP_COLLATE: return zone;
     case OP_PIPE: case OP_CONCAT: case OP_CONCAT_WS: case OP_UPPER: case OP_LOWER: case OP_SUBSTRING:
@@ -1575,6 +1716,14 @@ static db_status_t eval_node(db_stmt_t *s, const db_program_t *p, const db_value
         status = eval_branch(s, p, row, child, base+n, &value);
         if (status != DB_OK) return status;
         if (ins->op == OP_COALESCE && value.type != DB_NULL) { *out = value; return DB_OK; }
+        if ((ins->op == OP_AND || ins->op == OP_OR) && ins->index && value.type == DB_BOOLEAN &&
+            (value.u.basic.integer != 0) == (ins->op == OP_OR)) {
+            /* FALSE AND x, TRUE OR x: x stays unread. */
+            db_value_clear(out);
+            out->type = DB_BOOLEAN;
+            out->u.basic.integer = ins->op == OP_OR;
+            return DB_OK;
+        }
         args[n++] = value;
         child = p->links[child].sibling;
     }

@@ -1,3 +1,75 @@
+# Continuing from 0.99.7
+
+CONNECT BY is a parse-time rewrite (sql.c, "CONNECT BY" section):
+`select_rows` runs `hierarchy_scan` ahead of the select list, which
+finds the clauses at depth 0 and records each PRIOR c, CONNECT_BY_ROOT c
+and SYS_CONNECT_BY_PATH (x, s) outside START WITH/CONNECT BY as a
+`hier_item_t` by text offset. `prefix` turns an item into a column
+reference ("dsadb item <i>"); `hierarchy_from` replaces the FROM item by
+a derived table whose generated query is WITH RECURSIVE "dsadb
+hierarchy" with SEARCH DEPTH FIRST (sibling keys from ORDER SIBLINGS BY,
+or the PRIOR columns) and CYCLE on the PRIOR columns; its columns are the
+item's, level, connect_by_isleaf, connect_by_iscycle, the items and, without
+NOCYCLE, "dsadb loop", which materialize_source turns into the 22000 loop
+error (`db_derived_t.loop_column`). `db_table_t.star_columns` keeps * to
+the item's columns. START WITH and CONNECT BY are skipped after WHERE;
+`query_tail` skips ORDER SIBLINGS BY (`p->hier_tail`). SEARCH BY columns
+take DESC (bytes inverted in `hex_key`) and NULLS FIRST/LAST.
+
+Joins: `bind_joins` (plan.c) binds every join's table first when WHERE
+may hold join keys, then `join_where_keys` moves each WHERE conjunct
+`col = col` or `col = expr` (expr of one other item, `expr_source`) into
+the later item's comma, CROSS or INNER join as its ON (unless a RIGHT or
+FULL join follows); ON conditions then bind with `s->join_scope` limiting
+the items they see. `column_source` resolves a name as bind_column does,
+without binding it.
+
+Enumerated types are domains over VARCHAR(63) whose stored text says
+`ENUM ('a', ...)` (`enum_clause`, sql.c), which implies a CHECK the text
+does not store (`db_domain_def_t.enum_check`). A column of the type binds
+with `expr->labels` (`db_enum_labels`, domain.c, cached on the domain's
+table entry, and the statement depends on the domain); `emit` follows
+its OP_COLUMN with OP_ENUM, which puts the label's position in zone
+(DB_ENUM_TAG), and `db_compare_mixed` compares two tagged values by
+position. Comparisons, BETWEEN, IN, GREATEST, LEAST and NULLIF with an
+operand of the type put OP_ENUM over the others (`operand_labels`,
+`emit_enum_comparison`), so a string that is no label is 22P02 (a
+literal one as the statement is prepared). Derived tables keep a
+column's labels (`result_column`, `tag_derived`); spilled rows keep any
+string's zone; byte-wise fast paths leave tagged strings to the
+interpreter.
+
+Correlated scalar and EXISTS subqueries keep results by outer values in
+`d->memo` (db.c `memo_find`/`memo_keep`) within one execution of a query
+(`db_clear_sources` clears it), only for INTEGER, BIGINT, DATE, BOOLEAN,
+NULL or plain-text outer values, when `deterministic_query` holds for the
+subquery and the query calls no routines, and stops after 512 misses
+with fewer hits. Automatic indexes take up to three further correlated
+equalities (`auto_extra`), radix-sorted when all INTEGER.
+
+Filtered scans: `db_test_leading` (value.c) finds a comparison or
+BETWEEN of a column with INTEGER parameters or literals that a row must
+pass for a predicate to pass it: the whole predicate (fast_simple 1 or 4;
+`decides` is then set), a conjunct of a fast AND chain without
+fast_eager, or one of the prefilter's. It fills `db_leading_t` with the
+passing range (`low`, `span`, unsigned) or the outcome table `pass`.
+`leading_next` (select.c) walks slots to the next row the comparison
+passes or cannot decide (a cell of another type), a chunk of 4096 at a
+time between interrupt checks. `s->leading_state` (reset with
+`plain_scan`) decides it once per execution: `left_next` uses it for the
+WHERE of a plain single-table scan (setting `where_checked` when it
+decides), `joined_next` for a single left filter, and the global
+aggregate and COUNT(*) loops for their WHERE.
+
+WHERE with subqueries: `prepare` binds the conjuncts without one as
+`predicate->prefilter`, which `db_test_program` tests first (`db_test`
+inlines it as fast_simple 6 when it is a fast_simple 1 shape). `emit`
+puts the subquery-free operand of an AND or OR first when the other has
+a subquery and marks the connective (index 1): `eval_node` then stops
+once the first operand decides. Unmarked connectives still evaluate
+every operand, as the INTEGER evaluator does, so errors stay the same
+on both paths (tests/evaluation.py).
+
 # Continuing from 0.99.6
 
 Collations (F690) ride on the values: a TEXT value whose `zone` is

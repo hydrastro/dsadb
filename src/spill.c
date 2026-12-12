@@ -100,8 +100,10 @@ static int write_row(FILE *f, const db_value_t *row, size_t width)
     for (i = 0; i < width; i++) {
         int tag;
         tag = row[i].type == DB_TEXT && row[i].u.basic.integer ? FIXED_CHAR_TAG : (int)row[i].type;
-        if (db_collation_tag(&row[i])) {
-            if (fputc(COLLATED_TAG, f) == EOF || fputc(db_collation_tag(&row[i]), f) == EOF) return 0;
+        if (row[i].type == DB_TEXT && row[i].zone) {
+            /* A collation's or an enumerated type's tag. */
+            if (fputc(COLLATED_TAG, f) == EOF || fputc((row[i].zone >> 8) & 0xFF, f) == EOF ||
+                fputc(row[i].zone & 0xFF, f) == EOF) return 0;
         }
         if (fputc(tag, f) == EOF) return 0;
         if (db_is_string(row[i].type)) {
@@ -134,11 +136,12 @@ static db_status_t read_row(db_stmt_t *s, FILE *f, db_value_t *row, db_text_bloc
         if (i) type = fgetc(f);
         db_value_clear(&row[i]);
         if (type == COLLATED_TAG) {
-            int collation;
-            collation = fgetc(f);
+            int high, low;
+            high = fgetc(f);
+            low = fgetc(f);
             type = fgetc(f);
-            if (collation == EOF || type == EOF) return io_error(s);
-            row[i].zone = (short)(DB_COLLATE_TAG | collation);
+            if (high == EOF || low == EOF || type == EOF) return io_error(s);
+            row[i].zone = (short)((high << 8) | low);
         }
         if (type == FIXED_CHAR_TAG) {
             type = DB_TEXT;
@@ -304,8 +307,7 @@ int db_radix_keys(db_keyed_t *items, size_t n, db_keyed_t *scratch, const size_t
             else if (v->type == DB_INTEGER && type == DB_INTEGER) {
                 key = (unsigned long)(v->u.basic.integer - DB_INTEGER_MIN) + 1UL;
                 if (descending[k]) key = top - key;
-            } else if ((v->type == DB_TEXT || v->type == DB_BINARY) && (int)v->type == type &&
-                       !db_collation_tag(v)) {
+            } else if ((v->type == DB_TEXT || v->type == DB_BINARY) && (int)v->type == type && !v->zone) {
                 /* Bytes order a string only under the default collation. */
                 const unsigned char *bytes;
                 size_t length, j;

@@ -107,7 +107,16 @@ aggregate's shape once (`aggregate_shape`): COUNT(*), and COUNT, SUM,
 MIN and MAX of an INTEGER column, fold inline. `global_group` and
 `joined_next` iterate a resident table's slots themselves when the scan
 is plain (`plain_scan`), applying the filter per slot, as `left_next`
-and `source_next` would. The top-N set (`best_*` in select.c) pools
+and `source_next` would. Before that, a plain scan asks `db_test_leading`
+once per execution for a comparison of a column with INTEGER constants
+that every passing row must pass (the predicate itself, a conjunct of an
+AND chain, or one of the prefilter's) and `leading_next` skips, a chunk
+of slots at a time, the rows whose INTEGER cell it rejects, with a range
+test (`low`, `span`) when the passing values form one interval: the rest
+of the predicate runs only for the rows it passes or cannot decide. A
+WHERE with subqueries keeps its subquery-free conjuncts as a prefilter
+tested first, and AND or OR over a subquery operand evaluates the other
+operand first and stops once it decides. The top-N set (`best_*` in select.c) pools
 tuples and heaps their slots. Single-row INSERT (`fast_insert`) and
 unjournaled UPDATE (`mutate_in_place`) check at run time that nothing
 (triggers, checks, indexes, keys, a disk table) needs the general path.

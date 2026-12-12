@@ -282,6 +282,40 @@ static db_status_t key_cursor_next(db_stmt_t *s, const db_value_t **row)
     return DB_DONE;
 }
 
+/* From slots[i] to stop: the first row that the leading comparison
+ * passes or leaves to db_test (a cell of another type), else stop. */
+static size_t leading_next(const db_leading_t *lead, const db_row_slot_t *slots, size_t i, size_t stop)
+{
+    const unsigned char *pass;
+    size_t column;
+    long x, y;
+    pass = lead->pass;
+    column = lead->column;
+    y = lead->value;
+    if (lead->ranged) {
+        const db_row_slot_t *at, *end;
+        const db_value_t *a;
+        unsigned long low, span;
+        low = lead->low;
+        span = lead->span;
+        for (at = slots + i, end = slots + stop; at < end; at++) {
+            if (!at->row) continue;
+            a = at->row + column;
+            if (a->type != DB_INTEGER || (unsigned long)a->u.basic.integer - low <= span) break;
+        }
+        return (size_t)(at - slots);
+    }
+    for (; i < stop; i++) {
+        const db_value_t *a;
+        if (!slots[i].row) continue;
+        a = slots[i].row + column;
+        if (a->type != DB_INTEGER) return i;
+        x = a->u.basic.integer;
+        if (pass[(x > y) - (x < y) + 1]) return i;
+    }
+    return stop;
+}
+
 static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
 {
     size_t first, total, i;
@@ -298,6 +332,27 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
             input = s->left_copy ? s->left_copy : s->table;
             slots = (const db_row_slot_t *)DB_VDATA(&input->rows);
             total = DB_VSIZE(&input->rows);
+            if (!s->leading_state && !s->joined_row)
+                s->leading_state = s->predicate && !s->probe_exact && !s->profile &&
+                                   db_test_leading(s, s->predicate, &s->lead) ? 1 : 2;
+            if (s->leading_state == 1 && !s->joined_row) {
+                /* Rows the WHERE's leading comparison rejects, unread. */
+                while (s->position < total) {
+                    size_t stop;
+                    if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+                    stop = total - s->position > 4096 ? s->position + 4096 : total;
+                    i = leading_next(&s->lead, slots, s->position, stop);
+                    s->position = i;
+                    if (i == stop) continue;
+                    s->position++;
+                    *row = slots[i].row;
+                    s->left_id = slots[i].id;
+                    /* An INTEGER cell it passes passes a WHERE it decides. */
+                    if (s->lead.decides && slots[i].row[s->lead.column].type == DB_INTEGER) s->where_checked = 1;
+                    return DB_ROW;
+                }
+                return DB_DONE;
+            }
             while (s->position < total) {
                 const db_row_slot_t *slot;
                 if (!(s->position & 255) && DB_INTERRUPTED(s->db)) return DB_CANCELLED;
@@ -582,11 +637,30 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
                 total = DB_VSIZE(&input->rows);
                 status = DB_DONE;
                 row = NULL;
+                if (!s->leading_state)
+                    s->leading_state = db_test_leading(s, s->left_filters->program, &s->lead) ? 1 : 2;
                 while (s->position < total) {
-                    if (!(s->position & 255) && DB_INTERRUPTED(s->db)) return DB_CANCELLED;
-                    cell = &slots[s->position++];
-                    if (!cell->row) continue;
-                    s->left_id = cell->id;
+                    if (s->leading_state == 1) {
+                        /* Rows the filter's leading comparison rejects, unread. */
+                        size_t stop, at;
+                        if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+                        stop = total - s->position > 4096 ? s->position + 4096 : total;
+                        at = leading_next(&s->lead, slots, s->position, stop);
+                        s->position = at;
+                        if (at == stop) continue;
+                        cell = &slots[s->position++];
+                        s->left_id = cell->id;
+                        if (s->lead.decides && cell->row[s->lead.column].type == DB_INTEGER) {
+                            row = cell->row;
+                            status = DB_ROW;
+                            break;
+                        }
+                    } else {
+                        if (!(s->position & 255) && DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+                        cell = &slots[s->position++];
+                        if (!cell->row) continue;
+                        s->left_id = cell->id;
+                    }
                     status = db_test(s, s->left_filters->program, cell->row);
                     if (status == DB_ROW) {
                         row = cell->row;
@@ -1633,6 +1707,54 @@ static db_status_t global_group(db_stmt_t *s)
             sum = 0;
             present = agg->kind == AGG_COUNT;
             status = DB_OK;
+            if (!paged && !probed && !s->lookup && !ins) {
+                /* COUNT(*) over a slot range: a test per row and nothing else. */
+                db_program_t *test;
+                db_leading_t lead;
+                size_t end;
+                test = s->predicate && !s->probe_exact ? s->predicate : NULL;
+                end = first + total;
+                if (test && db_test_leading(s, test, &lead)) {
+                    /* column op constant: rows it rejects cost a compare. */
+                    i = first;
+                    while (i < end) {
+                        size_t stop;
+                        if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
+                        stop = end - i > 4096 ? i + 4096 : end;
+                        i = leading_next(&lead, slots, i, stop);
+                        if (i == stop) continue;
+                        row = slots[i].row;
+                        if (lead.decides && row[lead.column].type == DB_INTEGER) {
+                            sum++;
+                            i++;
+                            continue;
+                        }
+                        s->left_id = slots[i++].id;
+                        status = db_test(s, test, row);
+                        if (status == DB_ROW) sum++;
+                        else if (status != DB_DONE) break;
+                        status = DB_OK;
+                    }
+                    end = 0;
+                }
+                for (i = first; i < end; i++) {
+                    if (!(i & 255) && DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
+                    row = slots[i].row;
+                    if (!row) continue;
+                    if (test) {
+                        s->left_id = slots[i].id;
+                        status = db_test(s, test, row);
+                        if (status != DB_ROW) {
+                            if (status != DB_DONE) break;
+                            status = DB_OK;
+                            continue;
+                        }
+                        status = DB_OK;
+                    }
+                    sum++;
+                }
+                total = 0;
+            }
             for (pos = 0; pos < total; pos++) {
                 if (paged) {
                     status = db_disk_next(s, &row);
@@ -1687,17 +1809,37 @@ static db_status_t global_group(db_stmt_t *s)
         slots = (const db_row_slot_t *)DB_VDATA(&input->rows);
         total = DB_VSIZE(&input->rows);
         status = DB_DONE;
+        if (!s->leading_state)
+            s->leading_state = s->predicate && !s->profile && db_test_leading(s, s->predicate, &s->lead) ? 1 : 2;
         while (s->position < total) {
             const db_row_slot_t *slot;
-            if (!(s->position & 255) && DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
-            slot = &slots[s->position++];
-            if (!slot->row) continue;
-            row = slot->row;
-            s->left_id = slot->id;
-            if (s->predicate) {
-                status = db_test(s, s->predicate, row);
-                if (status == DB_DONE) continue;
-                if (status != DB_ROW) break;
+            if (s->leading_state == 1) {
+                /* Rows the WHERE's leading comparison rejects, unread. */
+                size_t stop, at;
+                if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
+                stop = total - s->position > 4096 ? s->position + 4096 : total;
+                at = leading_next(&s->lead, slots, s->position, stop);
+                s->position = at;
+                if (at == stop) continue;
+                slot = &slots[s->position++];
+                row = slot->row;
+                s->left_id = slot->id;
+                if (!s->lead.decides || row[s->lead.column].type != DB_INTEGER) {
+                    status = db_test(s, s->predicate, row);
+                    if (status == DB_DONE) continue;
+                    if (status != DB_ROW) break;
+                }
+            } else {
+                if (!(s->position & 255) && DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
+                slot = &slots[s->position++];
+                if (!slot->row) continue;
+                row = slot->row;
+                s->left_id = slot->id;
+                if (s->predicate) {
+                    status = db_test(s, s->predicate, row);
+                    if (status == DB_DONE) continue;
+                    if (status != DB_ROW) break;
+                }
             }
             status = accumulate(s, state, row, keys);
             if (status != DB_OK) break;
