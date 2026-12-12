@@ -1,4 +1,4 @@
-# DSA DB 0.99.8
+# DSA DB 0.99.9
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -43,6 +43,94 @@ every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Vectors
+
+```sql
+CREATE TABLE items (id INTEGER PRIMARY KEY, embedding VECTOR(3));
+INSERT INTO items VALUES (1, '[1, 2, 3]'), (2, '[4, 5, 6]');
+SELECT id FROM items ORDER BY embedding <-> '[3, 1, 2]' LIMIT 5;
+SELECT id, embedding <=> ? AS distance FROM items WHERE embedding <-> ? < 0.5;
+CREATE INDEX ON items USING hnsw (embedding vector_l2_ops);
+```
+
+pgvector's vectors: a VECTOR(n) column is a DOUBLE PRECISION ARRAY[n]
+and takes the text form '[1, 2, 3]' (or '{1, 2, 3}'), an array, or a
+list from the Python module. `<->` is the L2 (Euclidean) distance, `<=>`
+the cosine distance, `<#>` the negative inner product and `<+>` the L1
+distance, between any two arrays of numbers or such strings; the
+functions L2_DISTANCE, COSINE_DISTANCE, INNER_PRODUCT, L1_DISTANCE,
+VECTOR_DIMS, VECTOR_NORM and L2_NORMALIZE take them too. The operators
+bind more tightly than comparisons and less than `+`, as in PostgreSQL.
+A nearest-neighbour query reads every row and keeps the k best: exact,
+and 1.5 ms for the 10 nearest of 10,000 128-dimensional vectors. HNSW
+and IVFFlat index definitions (with their operator classes and
+parameters) are accepted and build an ordinary index, so the search
+stays exact. Vectors of different dimensions, or with a NULL element,
+are an error; a cosine distance with a zero vector is NULL. Between two
+operands that are not arrays, `<=>` is MySQL's NULL-safe equality.
+
+### DISTINCT ON
+
+```sql
+SELECT DISTINCT ON (customer_id) customer_id, id, total FROM orders ORDER BY customer_id, placed_at DESC;
+```
+
+PostgreSQL's DISTINCT ON keeps the first row of each group of rows whose
+expressions are equal (NULLs equal), first by the query's ORDER BY;
+without ORDER BY, any row of each group. The expressions and the ORDER BY
+may name output columns or positions, and the ORDER BY need not begin
+with the expressions (PostgreSQL requires it). Underneath it is
+`QUALIFY ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...) = 1`.
+
+### UPDATE ... FROM and DELETE ... USING
+
+```sql
+UPDATE accounts SET balance = balance + p.amount FROM payments p WHERE p.account_id = accounts.id AND p.day = ?;
+DELETE FROM sessions s USING users u WHERE u.id = s.user_id AND u.disabled;
+UPDATE accounts a JOIN payments p ON p.account_id = a.id SET a.balance = a.balance + p.amount;
+```
+
+PostgreSQL's joined UPDATE and DELETE, and MySQL's UPDATE of joined
+tables: a target row changes when some row of the other items joins it
+under WHERE, an UPDATE taking the values of the first such row.
+Triggers, RETURNING, views, transactions and the change count are an
+ordinary UPDATE's or DELETE's. A SET target may name its table or alias
+(`SET a.balance = ...`), in UPDATE, MERGE and ON CONFLICT. Underneath,
+`SET (c, ...) = (SELECT e, ... FROM items WHERE w FETCH FIRST 1 ROW ONLY)
+WHERE EXISTS (SELECT ... FROM items WHERE w)`, whose parameters bind once.
+
+### Set-returning functions in the select list
+
+```sql
+SELECT id, UNNEST(tags) AS tag FROM posts;
+SELECT GENERATE_SERIES(1, 10);
+SELECT day, GENERATE_SERIES(1, quantity) AS unit FROM orders WHERE day = ?;
+```
+
+UNNEST, GENERATE_SERIES and STRING_TO_TABLE as an item of the select
+list repeat each row of the FROM items once for each of their values, as
+a LATERAL FROM item does. One per select list, as a whole item, outside
+grouped and windowed queries.
+
+### Other engines' functions and syntax
+
+MySQL's LOCATE, UCASE, LCASE, SPACE, CHAR, DATABASE, CURDATE, CURTIME,
+SYSDATE, ISNULL(x), UNIX_TIMESTAMP, FROM_UNIXTIME, SHA1, SHA2, CRC32,
+DATE_FORMAT and STR_TO_DATE (their % formats become format models); SQL
+Server's LEN, CHARINDEX, GETDATE, SYSDATETIME, NEWID, ISNULL(x, y) and
+EOMONTH; PostgreSQL's LOG2, DIV, PG_TYPEOF, QUOTE_LITERAL,
+QUOTE_NULLABLE, TO_TIMESTAMP(seconds), STATEMENT_TIMESTAMP and
+TRANSACTION_TIMESTAMP; SQLite's UNIXEPOCH; and VERSION() and SCHEMA().
+PostgreSQL's E'\n' strings and $$dollar-quoted$$ (or $tag$...$tag$)
+strings; `CREATE FUNCTION f(x INT) RETURNS INT AS $$ SELECT x + 1 $$
+LANGUAGE SQL IMMUTABLE STRICT` with `$1` for the first parameter; SET
+search_path TO ..., SET timezone TO ... and the session settings drivers
+send (client_encoding, application_name, SET NAMES, ...); CREATE
+UNLOGGED TABLE and table options (WITH (fillfactor = 70), TABLESPACE,
+ENGINE=InnoDB, DEFAULT CHARSET=..., WITHOUT ROWID, STRICT, ...); WITH
+name AS [NOT] MATERIALIZED (...). tests/dialects.py checks them against
+Python.
 
 ### Enumerated types
 

@@ -501,6 +501,14 @@ static db_status_t function_parameter(db_stmt_t *s, db_expr_t *expr)
     if (expr->qualifier && strcmp(expr->qualifier, db_bare_name(s->function_name))) return DB_NOT_FOUND;
     for (i = 0; i < s->function_count; i++)
         if (!strcmp(s->function_names[i], expr->name)) break;
+    if (i == s->function_count && expr->name[0] == '$' && !expr->qualifier) {
+        /* $n: the n-th parameter (PostgreSQL). */
+        const char *c;
+        size_t n;
+        n = 0;
+        for (c = expr->name + 1; *c >= '0' && *c <= '9' && n <= s->function_count; c++) n = n * 10 + (size_t)(*c - '0');
+        if (!*c && n >= 1 && n <= s->function_count) i = n - 1;
+    }
     if (i == s->function_count) return DB_NOT_FOUND;
     db_clear_error(s->db);
     expr->op = OP_PARAM;
@@ -3946,7 +3954,7 @@ db_status_t db_compile(db_stmt_t *s)
         if (s->kind == ST_AUTHORIZATION) s->plan = "AUTHORIZATION";
         if (s->kind == ST_LOCK) s->plan = "LOCK TABLE";
         if (s->kind == ST_MAINTENANCE) s->plan = s->cursor_flags == 1 ? "CLUSTER" : s->cursor_flags == 2 ? "OPTIMIZE" :
-                                                 "ANALYZE";
+                                                 s->cursor_flags == 3 ? "SET" : "ANALYZE";
         if (s->kind >= ST_DECLARE_CURSOR && s->kind <= ST_MOVE_CURSOR) s->plan = "CURSOR";
         return DB_OK;
     }

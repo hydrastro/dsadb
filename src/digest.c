@@ -1,8 +1,10 @@
 #include "internal.h"
+#include <stdio.h>
 #include <time.h>
 
-/* MD5 (RFC 1321) and SHA-256 (FIPS 180-4) of a string's bytes, RANDOM()
- * and a version 4 UUID. Words are unsigned long masked to 32 bits, so
+/* MD5 (RFC 1321), SHA-1 and SHA-256 (FIPS 180-4) and CRC-32 (ISO 3309,
+ * as zlib and MySQL compute it) of a string's bytes, RANDOM() and a
+ * version 4 UUID. Words are unsigned long masked to 32 bits, so
  * the code is the same with C89's 32-bit and LP64's 64-bit longs. */
 
 #define W32(x) ((x) & 0xFFFFFFFFUL)
@@ -144,6 +146,74 @@ static void sha256(const unsigned char *data, size_t size, unsigned char out[32]
     for (i = 0; i < 32; i++) out[i] = (unsigned char)(h[i / 4] >> (24 - 8 * (i % 4)));
 }
 
+/* ---- SHA-1 -------------------------------------------------------------- */
+
+static void sha1_block(unsigned long h[5], const unsigned char *b)
+{
+    unsigned long w[80], a, bb, c, d, e, f, k, t;
+    int i;
+    for (i = 0; i < 16; i++)
+        w[i] = ((unsigned long)b[4 * i] << 24) | ((unsigned long)b[4 * i + 1] << 16) |
+               ((unsigned long)b[4 * i + 2] << 8) | (unsigned long)b[4 * i + 3];
+    for (i = 16; i < 80; i++) w[i] = ROTL(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    a = h[0]; bb = h[1]; c = h[2]; d = h[3]; e = h[4];
+    for (i = 0; i < 80; i++) {
+        if (i < 20) { f = (bb & c) | (W32(~bb) & d); k = 0x5a827999UL; }
+        else if (i < 40) { f = bb ^ c ^ d; k = 0x6ed9eba1UL; }
+        else if (i < 60) { f = (bb & c) | (bb & d) | (c & d); k = 0x8f1bbcdcUL; }
+        else { f = bb ^ c ^ d; k = 0xca62c1d6UL; }
+        t = W32(ROTL(a, 5) + f + e + k + w[i]);
+        e = d;
+        d = c;
+        c = ROTL(bb, 30);
+        bb = a;
+        a = t;
+    }
+    h[0] = W32(h[0] + a); h[1] = W32(h[1] + bb); h[2] = W32(h[2] + c); h[3] = W32(h[3] + d);
+    h[4] = W32(h[4] + e);
+}
+
+static void sha1(const unsigned char *data, size_t size, unsigned char out[20])
+{
+    unsigned long h[5];
+    unsigned char block[64];
+    size_t i, rest;
+    unsigned long bits_low, bits_high;
+    h[0] = 0x67452301UL; h[1] = 0xefcdab89UL; h[2] = 0x98badcfeUL; h[3] = 0x10325476UL; h[4] = 0xc3d2e1f0UL;
+    for (i = 0; i + 64 <= size; i += 64) sha1_block(h, data + i);
+    rest = size - i;
+    memset(block, 0, sizeof(block));
+    if (rest) memcpy(block, data + i, rest);
+    block[rest] = 0x80;
+    if (rest >= 56) {
+        sha1_block(h, block);
+        memset(block, 0, sizeof(block));
+    }
+    bits_low = W32((unsigned long)size << 3);
+    bits_high = W32((unsigned long)(size >> 29));
+    for (i = 0; i < 4; i++) {
+        block[63 - i] = (unsigned char)(bits_low >> (8 * i));
+        block[59 - i] = (unsigned char)(bits_high >> (8 * i));
+    }
+    sha1_block(h, block);
+    for (i = 0; i < 20; i++) out[i] = (unsigned char)(h[i / 4] >> (24 - 8 * (i % 4)));
+}
+
+/* CRC-32, reflected, polynomial 0xEDB88320, bit by bit. */
+static unsigned long crc32(const unsigned char *data, size_t size)
+{
+    unsigned long crc;
+    size_t i;
+    int k;
+    crc = 0xFFFFFFFFUL;
+    for (i = 0; i < size; i++) {
+        crc ^= data[i];
+        for (k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320UL & (0UL - (crc & 1UL)));
+        crc = W32(crc);
+    }
+    return W32(~crc);
+}
+
 /* ---- random numbers ----------------------------------------------------- */
 
 /* xoshiro128** (Blackman and Vigna): four 32-bit words, seeded once per
@@ -232,18 +302,27 @@ db_status_t db_digest_function(db_stmt_t *s, const db_instruction_t *ins, const 
     }
     if (ins->op == OP_UUID) return db_uuid_value(s, out);
     if (args[0].type == DB_NULL) return DB_OK;
-    if (ins->op == OP_MD5) {
-        md5((const unsigned char *)args[0].u.basic.text.data, args[0].u.basic.text.size, sum);
-        dst = (char *)db_text_alloc(s, 33);
+    if (ins->op == OP_CRC32) {
+        /* An unsigned 32-bit sum: a BIGINT. */
+        char digits[32];
+        sprintf(digits, "%lu", crc32((const unsigned char *)args[0].u.basic.text.data, args[0].u.basic.text.size));
+        return db_parse_number(s->db, digits, strlen(digits), 0, DB_BIGINT, 0, out);
+    }
+    if (ins->op == OP_MD5 || ins->op == OP_SHA1) {
+        size_t n;
+        n = ins->op == OP_MD5 ? 16 : 20;
+        if (ins->op == OP_MD5) md5((const unsigned char *)args[0].u.basic.text.data, args[0].u.basic.text.size, sum);
+        else sha1((const unsigned char *)args[0].u.basic.text.data, args[0].u.basic.text.size, sum);
+        dst = (char *)db_text_alloc(s, 2 * n + 1);
         if (!dst) return db_alloc_error(s->db);
-        for (i = 0; i < 16; i++) {
+        for (i = 0; i < n; i++) {
             dst[2 * i] = hex[sum[i] >> 4];
             dst[2 * i + 1] = hex[sum[i] & 15];
         }
-        dst[32] = '\0';
+        dst[2 * n] = '\0';
         out->type = DB_TEXT;
         out->u.basic.text.data = dst;
-        out->u.basic.text.size = 32;
+        out->u.basic.text.size = 2 * n;
         return DB_OK;
     }
     sha256((const unsigned char *)args[0].u.basic.text.data, args[0].u.basic.text.size, sum);

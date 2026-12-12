@@ -451,6 +451,8 @@ int db_collection_comparable(int a, int b)
 int db_collection_assignable(int source, int target)
 {
     int es, et;
+    /* A string '[1, 2, 3]' to an array of numbers: a vector (vector.c). */
+    if (source == DB_TEXT && db_is_array(target) && db_is_numeric(db_element_type(target))) return 1;
     if (!db_is_collection(source) || !db_is_collection(target) || db_is_array(source) != db_is_array(target))
         return 0;
     es = db_element_type(source);
@@ -1169,15 +1171,28 @@ db_status_t db_collection_cast(db_stmt_t *s, const db_instruction_t *ins, const 
 db_status_t db_collection_assign(db_t *db, const db_column_t *column, const db_value_t *source, db_value_t *target)
 {
     db_column_t element;
-    db_value_t *elements, *stored;
+    db_value_t *elements, *stored, parsed;
     size_t count, i, limit;
     db_status_t status;
     db_value_clear(target);
     if (source->type == DB_NULL) return DB_OK;
     if (!db_collection_assignable(source->type, column->type))
         return db_fail(db, DB_TYPE, 0, "assigned value has wrong type");
+    db_value_clear(&parsed);
+    if (source->type == DB_TEXT) {
+        status = db_vector_text(db, source, column->type, &parsed);
+        if (status != DB_OK) return status;
+        source = &parsed;
+    }
     status = db_collection_unpack(db, source, &elements, &count);
-    if (status != DB_OK) return status;
+    if (status != DB_OK) {
+        if (parsed.type != DB_NULL) db_free(db, (void *)parsed.u.basic.text.data);
+        return status;
+    }
+    if (parsed.type != DB_NULL) {
+        /* The elements are DOUBLEs, not borrowing the parsed text. */
+        db_free(db, (void *)parsed.u.basic.text.data);
+    }
     limit = column->cardinality ? (size_t)column->cardinality : (size_t)DB_MAX_CARDINALITY;
     if (count > limit) {
         db_free(db, elements);

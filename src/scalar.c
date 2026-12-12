@@ -268,12 +268,12 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
                DB_DECIMAL;
         return DB_OK;
     }
-    if (op == OP_RANDOM || op == OP_UUID || op == OP_MD5 || op == OP_SHA256) {
-        if (op == OP_MD5 || op == OP_SHA256) {
+    if (op == OP_RANDOM || op == OP_UUID || op == OP_MD5 || op == OP_SHA256 || op == OP_SHA1 || op == OP_CRC32) {
+        if (op != OP_RANDOM && op != OP_UUID) {
             actual = (int)args->u.basic.integer;
             if (actual != DB_TEXT && actual != DB_BINARY && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
         }
-        *out = op == OP_RANDOM ? DB_DOUBLE : op == OP_SHA256 ? DB_BINARY : DB_TEXT;
+        *out = op == OP_RANDOM ? DB_DOUBLE : op == OP_SHA256 ? DB_BINARY : op == OP_CRC32 ? DB_BIGINT : DB_TEXT;
         return DB_OK;
     }
     if ((op >= OP_SQRT && op <= OP_PI) || op == OP_PAIR) {
@@ -423,6 +423,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         return DB_OK;
     }
     if (op >= OP_ARRAY && op <= OP_ARRAY_ASSIGN) return db_collection_type(s, ins, args, out);
+    if (op >= OP_L2_DISTANCE && op <= OP_L2_NORMALIZE) return db_vector_type(s, ins, args, out);
     if (op == OP_PIPE && (db_is_collection((int)args[0].u.basic.integer) ||
                           db_is_collection((int)args[1].u.basic.integer))) {
         /* Array concatenation (6.37). */
@@ -1030,6 +1031,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         return op == OP_SUBSTRING ? substring(db, ins, args, out) : collated_like(stmt, ins, args, out);
     }
     if (op >= OP_ARRAY && op <= OP_ARRAY_ASSIGN) return db_collection_function(stmt, ins, args, out);
+    if (op >= OP_L2_DISTANCE && op <= OP_L2_NORMALIZE) return db_vector_function(stmt, ins, args, out);
     if (op == OP_PIPE && (db_is_collection(args[0].type) || db_is_collection(args[1].type) ||
                           db_is_collection(ins->result_type)))
         return db_collection_concat(stmt, ins, args, out);
@@ -1194,7 +1196,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
     if (op >= OP_LIKE_REGEX && op <= OP_TRANSLATE_REGEX) return db_regex_function(stmt, ins, args, out);
     if (op >= OP_SQRT && op <= OP_PI) return db_math_function(db, ins, args, out);
-    if (op == OP_RANDOM || op == OP_UUID || op == OP_MD5 || op == OP_SHA256)
+    if (op == OP_RANDOM || op == OP_UUID || op == OP_MD5 || op == OP_SHA256 || op == OP_SHA1 || op == OP_CRC32)
         return db_digest_function(stmt, ins, args, out);
     if (op >= OP_TO_CHAR && op <= OP_TO_HEX) return db_format_function(stmt, ins, args, out);
     if (op == OP_PAIR) {

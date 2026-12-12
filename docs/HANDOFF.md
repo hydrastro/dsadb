@@ -1,3 +1,54 @@
+# Continuing from 0.99.8
+
+Most of 0.99.9 is parse-time rewriting in sql.c, read again by a
+sub-parser (`q = *p` with `q.sql` set to generated text) into the same
+statement. Parameters must keep their textual order: a rewrite that
+would read a `?` twice or out of order refuses it (0A000), or, for
+UPDATE ... FROM, marks the second copy of a subquery `clone_of` the
+first with `parameters = 0`, as row subqueries already did.
+
+- DISTINCT ON: `distinct_on_list` keeps the list's text; `select_rows`
+  hands it to `query_tail` when an ORDER BY of this statement follows
+  (`p->tail_stmt`, set by `read_query`), else applies it at once;
+  `distinct_on_qualify` writes `ROW_NUMBER() OVER (PARTITION BY ... ORDER
+  BY ...) = 1` into `s->qualify`, mapping positions and output names to
+  the select item's text (`db_projection_t.text_start/end`,
+  `db_order_t.text_start/end`).
+- UPDATE ... FROM, DELETE ... USING, MySQL's UPDATE t JOIN u ...:
+  `joined_scan` finds the spans, `joined_items` turns MySQL's joins into
+  FROM items and an ON condition, `joined_rows` writes the standard
+  statement and parses it with `modify_rows`, then sets the EXISTS
+  query's `clone_of`. `assignment_column` lets a SET target name its
+  table, alias or MERGE target (`p->merge_target`).
+- `check_execution` (db.c) settles a correlated derived column typed
+  DB_UNKNOWN at prepare (a parameter in its select list) at the first
+  run and retypes the reading programs.
+- `compat_call` (sql.c): other engines' functions as templates where
+  "$k" is the k-th argument, used once (`macro_substitute`); DATE_FORMAT
+  and STR_TO_DATE turn a literal MySQL format into a format model
+  (`mysql_format`). SHA1 and CRC32 are digest.c ops.
+- The lexer reads E'...' (`p->escapes`, decoded by `escaped_text`),
+  $tag$...$tag$ (`p->dollar`) and `$n` as a name, which
+  `function_parameter` (plan.c) maps to the n-th parameter.
+  `postgres_function` rewrites PostgreSQL's CREATE FUNCTION (AS body,
+  LANGUAGE, IMMUTABLE/STABLE/VOLATILE, STRICT, ...) into the standard form
+  before `create_function` reads it.
+- SET search_path/timezone/other settings, table options
+  (`table_option`), UNLOGGED and WITH ... [NOT] MATERIALIZED are parse
+  only; ignored settings are ST_MAINTENANCE with `cursor_flags` 3.
+- Set-returning select items: `srf_projection` replaces the item by the
+  column v of a LATERAL item "dsadb srf" that `srf_from` adds to FROM
+  (GENERATE_SERIES inside a derived table, STRING_TO_TABLE as UNNEST of
+  STRING_TO_ARRAY).
+- vector.c: the vector ops (after OP_ARRAY_ASSIGN), typed by
+  `db_vector_type`, run by `db_vector_function`, which reads arrays of
+  DOUBLEs in place (`plain_doubles`, `double_at`). `vector_literal`
+  (sql.c) folds a '[...]' operand of an operator into an array literal
+  at prepare. `db_collection_assignable` lets TEXT assign to arrays of
+  numbers (`db_collection_assign` parses it with `db_vector_text`).
+  VECTOR(n) is a column type in `scalar_target_type`; index methods
+  other than HASH and BTREE build the ordinary index.
+
 # Continuing from 0.99.7
 
 CONNECT BY is a parse-time rewrite (sql.c, "CONNECT BY" section):

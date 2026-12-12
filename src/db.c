@@ -2265,8 +2265,20 @@ static db_status_t check_execution(db_stmt_t *stmt)
             p = (db_projection_t *)ds_vec_at(&d->query->projections, i);
             c = (db_column_t *)ds_vec_at(&(d->match ? d->match->input_table : d->table)->columns, i);
             type = d->query->values_query ? p->values_type : p->program->type;
-            if (type != DB_NULL && type != (int)c->type)
+            if (type != DB_NULL && type != (int)c->type) {
+                if ((int)c->type == DB_UNKNOWN && type != DB_UNKNOWN && type != DB_PAIR) {
+                    /* A correlated query's column whose type waited on its
+                     * parameters (`SELECT x + ? ... WHERE y = outer.y`)
+                     * settles at the first run; the programs reading it
+                     * are typed again below. */
+                    c->type = (db_type_t)type;
+                    if (type == DB_DECIMAL) c->precision = 0;
+                    if (db_is_temporal(type) && type != DB_DATE) c->precision = 6;
+                    stmt->binding_types_valid = 0;
+                    continue;
+                }
                 return db_fail(stmt->db, DB_TYPE, 0, "derived column type changed; use CAST");
+            }
         }
     }
     if (stmt->table && stmt->table->detached)

@@ -403,7 +403,7 @@ typedef enum db_op {
     OP_ENUM,                       /* A label of the enumerated type whose labels are value's text. */
     OP_ASCII, OP_CHR, OP_WIDTH_BUCKET, OP_ENCODE, OP_DECODE,
     OP_BITAND, OP_BITOR, OP_BITXOR, OP_BITNOT, OP_BIT_COUNT,
-    OP_RANDOM, OP_UUID, OP_MD5, OP_SHA256, /* digest.c */
+    OP_RANDOM, OP_UUID, OP_MD5, OP_SHA256, OP_SHA1, OP_CRC32, /* digest.c */
     OP_TO_CHAR, OP_TO_DATE, OP_TO_TIMESTAMP, OP_TO_NUMBER, OP_TO_HEX, /* format.c */
     /* DOUBLE PRECISION functions, contiguous from OP_SQRT to OP_PI. */
     OP_SQRT, OP_CBRT, OP_EXP, OP_LN, OP_LOG10, OP_LOG, OP_SIN, OP_COS, OP_TAN, OP_COT,
@@ -455,6 +455,11 @@ typedef enum db_op {
     /* PostgreSQL's STRING_TO_ARRAY, ARRAY_TO_STRING and ARRAY_POSITION. */
     OP_STRING_TO_ARRAY, OP_ARRAY_TO_STRING, OP_ARRAY_POSITION,
     OP_ARRAY_ASSIGN,
+    /* Vectors (vector.c): <->, <=>, <#> and INNER_PRODUCT, <+>, the
+     * operator <=> (cosine distance, or MySQL's NULL-safe equality), and
+     * VECTOR_DIMS, VECTOR_NORM and L2_NORMALIZE. */
+    OP_L2_DISTANCE, OP_COSINE_DISTANCE, OP_NEG_INNER_PRODUCT, OP_INNER_PRODUCT, OP_L1_DISTANCE,
+    OP_SPACESHIP, OP_VECTOR_DIMS, OP_VECTOR_NORM, OP_L2_NORMALIZE,
     OP_PAIR,                       /* Binary set function arguments (Y, X). */
     OP_NEXTVAL, OP_CURRVAL, OP_SETVAL,
     OP_SUBQUERY,
@@ -734,6 +739,7 @@ typedef struct db_order {
     int descending;
     int nulls_first;
     int window;                    /* The program runs after window evaluation. */
+    size_t text_start, text_end;   /* The expression's SQL text, for DISTINCT ON. */
 } db_order_t;
 
 typedef struct db_using_column {
@@ -976,6 +982,7 @@ typedef struct db_projection {
     int named;                     /* Explicit or inherited column name. */
     int window;                    /* The program reads the window tuple. */
     db_program_t *program;
+    size_t text_start, text_end;   /* The expression's SQL text, for DISTINCT ON. */
 } db_projection_t;
 
 typedef struct db_parameter {
@@ -2429,6 +2436,9 @@ db_status_t db_collector_add_all(db_stmt_t *s, db_collector_t *c, const db_value
 db_status_t db_collector_finish(db_t *db, db_collector_t *c, int type, db_value_t *out);
 db_status_t db_collection_cast(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *source, db_value_t *out);
 db_status_t db_collection_assign(db_t *db, const db_column_t *column, const db_value_t *source, db_value_t *target);
+db_status_t db_vector_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out);
+db_status_t db_vector_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
+db_status_t db_vector_text(db_t *db, const db_value_t *text, int type, db_value_t *out);
 db_status_t db_assertion_parse(const char *text, int *deferrable, int *deferred, const char **condition,
                                size_t *length);
 db_status_t db_check_assertions(db_t *db, size_t mark, int deferred, const db_table_t *only);

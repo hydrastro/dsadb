@@ -497,7 +497,7 @@ def fixed(library):
     case("UPDATE base t SET b = (SELECT COUNT(*) FROM other WHERE other.a <= t.a) WHERE t.a > 1", [])
     case("SELECT a, b FROM base ORDER BY a", [(1, 11), (2, 1), (3, 2)])
     case("UPDATE base AS t SET b = 0 WHERE base.a = 1", "unknown column")
-    case("UPDATE base AS t SET t.b = 0", "expected")
+    case("UPDATE base AS t SET base.b = 0", "SET target")
     case("DELETE FROM base AS t WHERE t.a IN (SELECT a FROM other) RETURNING t.a, t.b", [(1, 11), (3, 2)])
     case("DELETE FROM base t", [])
     case("SELECT COUNT(*) FROM base", [(0,)])

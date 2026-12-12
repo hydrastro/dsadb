@@ -1,3 +1,49 @@
+# 0.99.9 — DISTINCT ON, UPDATE ... FROM, vectors, other engines' functions and syntax
+
+- PostgreSQL's SELECT DISTINCT ON (expressions): the first row of each
+  group by the ORDER BY (which need not begin with the expressions;
+  positions and output names allowed), as a window query underneath.
+  tests/distinct_on.py compares random queries with a model.
+- UPDATE ... FROM items and DELETE ... USING items (PostgreSQL), and
+  MySQL's UPDATE t JOIN u ON ... SET ... and UPDATE t, u SET ...: a
+  target row changes when a row of the items joins it (an UPDATE takes
+  the first such row's values); parameters, RETURNING, triggers and
+  views as for any UPDATE or DELETE. SET targets may name their table or
+  its alias (`SET t.a = 1`), in UPDATE, MERGE and ON CONFLICT.
+  tests/joined_writes.py compares 1,200 random statements with SQLite.
+- A correlated subquery whose column type waits on its parameters
+  (`SET a = (SELECT x + ? FROM u WHERE u.k = t.id)`) settles the type at
+  its first run instead of failing with "derived column type changed".
+- Other engines' functions: LOG2, DIV, LEN, LOCATE, CHARINDEX, UCASE,
+  LCASE, SPACE, CHAR, DATABASE, SCHEMA, VERSION, CURDATE, CURTIME,
+  GETDATE, SYSDATETIME, SYSDATE, NEWID, ISNULL (one and two arguments),
+  PG_TYPEOF, EOMONTH, UNIX_TIMESTAMP, UNIXEPOCH, FROM_UNIXTIME,
+  TO_TIMESTAMP(seconds), STATEMENT_TIMESTAMP, TRANSACTION_TIMESTAMP,
+  SHA1, SHA2 (256), CRC32, QUOTE_LITERAL, QUOTE_NULLABLE, and MySQL's
+  DATE_FORMAT and STR_TO_DATE with their % formats.
+- PostgreSQL's E'...' strings (backslash escapes) and dollar-quoted
+  strings ($$...$$, $tag$...$tag$); CREATE FUNCTION ... AS $$ query $$
+  LANGUAGE SQL [IMMUTABLE | STABLE | VOLATILE] [STRICT] ..., with $n
+  for the n-th parameter.
+- SET search_path TO ..., SET timezone TO ..., and other engines'
+  session settings (SET name TO | = value, SET NAMES, SET CHARACTER SET)
+  accepted; CREATE UNLOGGED TABLE and table options (WITH (...),
+  TABLESPACE, WITHOUT OIDS, ENGINE=, [DEFAULT] CHARSET=, COLLATE=,
+  AUTO_INCREMENT=, COMMENT=, WITHOUT ROWID, STRICT); WITH name AS [NOT]
+  MATERIALIZED (...).
+- UNNEST, GENERATE_SERIES and STRING_TO_TABLE as select-list items: each
+  row of the FROM items repeats for each value (a LATERAL item
+  underneath). tests/dialects.py.
+- Vectors as pgvector has them: VECTOR(n) columns (DOUBLE PRECISION
+  ARRAY[n]) that take '[1, 2, 3]' strings, arrays and lists; <-> (L2),
+  <=> (cosine), <#> (negative inner product) and <+> (L1) distances, also
+  as L2_DISTANCE, COSINE_DISTANCE, INNER_PRODUCT and L1_DISTANCE;
+  VECTOR_DIMS, VECTOR_NORM, L2_NORMALIZE; CREATE INDEX ... USING hnsw |
+  ivfflat (column opclass) WITH (...) accepted, the search staying exact.
+  The 10 nearest of 10,000 128-dimensional vectors in 1.5 ms. Between
+  operands that are no arrays, <=> is MySQL's NULL-safe equality.
+  tests/vectors.py compares the distances with Python's math.
+
 # 0.99.8 — CONNECT BY, enumerated types, joins written in WHERE, memoized subqueries, faster filtered scans
 
 - Oracle's hierarchical queries: START WITH, CONNECT BY [NOCYCLE] with

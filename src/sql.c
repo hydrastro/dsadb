@@ -5,7 +5,8 @@ enum token_kind {
     TK_END, TK_NAME, TK_STRING, TK_NUMBER, TK_WIDE, TK_DECIMAL, TK_FLOAT, TK_PARAMETER,
     TK_LPAREN, TK_RPAREN, TK_DOT, TK_COMMA, TK_SEMI, TK_PIPE, TK_PLUS, TK_MINUS,
     TK_STAR, TK_SLASH, TK_PERCENT, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE, TK_LBRACKET, TK_RBRACKET,
-    TK_COLON, TK_AT
+    TK_COLON, TK_AT,
+    TK_L2, TK_SPACESHIP, TK_NEG_IP, TK_L1   /* <-> <=> <#> <+> */
 };
 
 /* Oracle's hierarchical query clauses, found ahead of the select list:
@@ -83,6 +84,8 @@ typedef struct parser {
     size_t literal_size;
     int unicode;                   /* The token is U&'...' (F393) or U&"..." (F392). */
     int binary;                    /* The token is X'...', a binary string literal. */
+    int escapes;                   /* The token is E'...', with backslash escapes (PostgreSQL). */
+    size_t dollar;                 /* The token is $tag$...$tag$: the delimiter's length. */
     int name_escape;               /* A U&"..." name's escape character. */
     size_t name_end;               /* A U&"..." name ends here, before UESCAPE. */
     const char *replacing;         /* CREATE OR REPLACE VIEW: the view's name. */
@@ -104,7 +107,65 @@ typedef struct parser {
     int top;                       /* SELECT TOP: 1, or 2 with PERCENT or WITH TIES. */
     hierarchy_t *hier;             /* The query's CONNECT BY, while its clauses parse. */
     hierarchy_t *hier_tail;        /* The last query's, for ORDER [SIBLINGS] BY. */
+    struct distinct_on *distinct_on; /* The last query's DISTINCT ON, for its ORDER BY. */
+    db_stmt_t *tail_stmt;          /* read_query's statement: its ORDER BY is query_tail's. */
+    db_stmt_t *merge_target;       /* MERGE's statement while its WHEN clauses parse. */
+    struct srf_item *srf;          /* The select list being read takes a set-returning call. */
 } parser_t;
+
+/* SELECT DISTINCT ON (expressions): the query's statement and the
+ * expressions' text, which becomes QUALIFY ROW_NUMBER() OVER (PARTITION BY
+ * them ORDER BY the query's ORDER BY) = 1 once ORDER BY has been read. */
+typedef struct distinct_on {
+    db_stmt_t *stmt;
+    size_t start, end;
+} distinct_on_t;
+
+/* Text built for a statement read again (rewrites), and for stored text. */
+typedef struct text_buffer {
+    db_t *db;
+    char *data;
+    size_t size, capacity;
+    int failed;
+} text_buffer_t;
+
+static void text_add(text_buffer_t *b, const char *text, size_t n)
+{
+    char *grown;
+    size_t want;
+    if (b->failed) return;
+    if (n > DB_NONE / 4 || b->size > DB_NONE / 4) { b->failed = 1; return; }
+    if (b->size + n + 1 > b->capacity) {
+        want = b->capacity ? b->capacity : 256;
+        while (want < b->size + n + 1) want *= 2;
+        grown = (char *)db_alloc(b->db, want);
+        if (!grown) { b->failed = 1; return; }
+        if (b->size) memcpy(grown, b->data, b->size);
+        db_free(b->db, b->data);
+        b->data = grown;
+        b->capacity = want;
+    }
+    memcpy(b->data + b->size, text, n);
+    b->size += n;
+    b->data[b->size] = '\0';
+}
+
+static void text_put(text_buffer_t *b, const char *text)
+{
+    text_add(b, text, strlen(text));
+}
+
+/* A delimited identifier ("), or a character string literal ('). */
+static void text_quoted(text_buffer_t *b, const char *text, char quote)
+{
+    const char *at;
+    text_add(b, &quote, 1);
+    for (at = text; *at; at++) {
+        text_add(b, at, 1);
+        if (*at == quote) text_add(b, at, 1);
+    }
+    text_add(b, &quote, 1);
+}
 
 /* A function's signature as parsed from CREATE FUNCTION or its stored text. */
 typedef struct function_def {
@@ -335,9 +396,44 @@ static void advance(parser_t *p)
     p->literal_size = 0;
     p->unicode = 0;
     p->binary = 0;
+    p->escapes = 0;
+    p->dollar = 0;
     p->token = TK_END;
     if (p->position == p->size) { p->end = p->position; return; }
     ch = (unsigned char)p->sql[p->position++];
+    if (ch == '$' && p->position < p->size && digit((unsigned char)p->sql[p->position])) {
+        /* $n: a function's n-th parameter (PostgreSQL), a name. */
+        while (p->position < p->size && digit((unsigned char)p->sql[p->position])) p->position++;
+        p->token = TK_NAME;
+        p->end = p->position;
+        return;
+    }
+    if (ch == '$') {
+        /* PostgreSQL's dollar quoting: $$...$$ or $tag$...$tag$, the text
+         * between taken as it is. */
+        size_t tag, at;
+        tag = p->position;
+        while (tag < p->size && (name_start((unsigned char)p->sql[tag]) || (tag > p->position &&
+               digit((unsigned char)p->sql[tag])))) tag++;
+        if (tag < p->size && p->sql[tag] == '$') {
+            size_t length;
+            length = tag + 1 - p->start;
+            for (at = tag + 1; at + length <= p->size; at++)
+                if (p->sql[at] == '$' && !memcmp(p->sql + at, p->sql + p->start, length)) break;
+            if (at + length > p->size) { parse_fail(p, DB_SYNTAX, "unterminated dollar-quoted string"); return; }
+            p->dollar = length;
+            p->quoted = 1;
+            p->token = TK_STRING;
+            p->position = at + length;
+            p->end = p->position;
+            return;
+        }
+    }
+    if ((ch == 'e' || ch == 'E') && p->position < p->size && p->sql[p->position] == '\'') {
+        /* E'...': backslash escapes (PostgreSQL). */
+        p->escapes = 1;
+        ch = (unsigned char)p->sql[p->position++];
+    }
     /* U&'...' and U&"..." Unicode escapes (F393, F392) and N'...' national literals. */
     if ((ch == 'u' || ch == 'U') && p->position + 1 < p->size && p->sql[p->position] == '&' &&
         (p->sql[p->position + 1] == '\'' || p->sql[p->position + 1] == '"')) {
@@ -365,6 +461,10 @@ static void advance(parser_t *p)
                 parse_fail(p, DB_SYNTAX, "unterminated quoted value"); return;
             }
             ch = (unsigned char)p->sql[p->position++];
+            if (ch == '\\' && p->escapes) {
+                if (p->position < p->size) p->position++;
+                continue;
+            }
             if (ch == quote) {
                 if (p->position < p->size && p->sql[p->position] == quote)
                     p->position++;
@@ -454,7 +554,14 @@ static void advance(parser_t *p)
         case '=': p->token = TK_EQ; break;
         case '<':
             p->token = TK_LT;
-            if (p->position < p->size && p->sql[p->position] == '=') {
+            if (p->position + 1 < p->size && p->sql[p->position + 1] == '>' &&
+                (p->sql[p->position] == '-' || p->sql[p->position] == '=' || p->sql[p->position] == '#' ||
+                 p->sql[p->position] == '+')) {
+                /* pgvector's distance operators, and MySQL's <=>. */
+                p->token = p->sql[p->position] == '-' ? TK_L2 : p->sql[p->position] == '=' ? TK_SPACESHIP :
+                           p->sql[p->position] == '#' ? TK_NEG_IP : TK_L1;
+                p->position += 2;
+            } else if (p->position < p->size && p->sql[p->position] == '=') {
                 p->token = TK_LE; p->position++;
             } else if (p->position < p->size && p->sql[p->position] == '>') {
                 p->token = TK_NE; p->position++;
@@ -523,6 +630,80 @@ static void expect(parser_t *p, enum token_kind token)
 
 static void unicode_escapes(parser_t *p, char *text, size_t *length, int escape, size_t offset);
 
+/* E'...' (PostgreSQL): \b \f \n \r \t, \ooo octal, \xhh hexadecimal,
+ * \uXXXX and \UXXXXXXXX code points; a backslash before any other
+ * character keeps that character. A doubled quote is a quote. */
+static char *escaped_text(parser_t *p, char *text, size_t *length)
+{
+    size_t i, n, end, k;
+    unsigned long code;
+    int newline;
+    char ch;
+    i = p->start + 2;
+    end = p->end;
+    n = 0;
+    while (i < end) {
+        ch = p->sql[i];
+        if (ch == '\'') {
+            if (i + 1 < end && p->sql[i + 1] == '\'') { text[n++] = '\''; i += 2; continue; }
+            /* A continued segment after white space with a newline. */
+            i = separator_end(p->sql, end, i + 1, &newline) + 1;
+            continue;
+        }
+        if (ch != '\\' || i + 1 >= end) { text[n++] = ch; i++; continue; }
+        ch = p->sql[++i];
+        i++;
+        if (ch == 'b') text[n++] = '\b';
+        else if (ch == 'f') text[n++] = '\f';
+        else if (ch == 'n') text[n++] = '\n';
+        else if (ch == 'r') text[n++] = '\r';
+        else if (ch == 't') text[n++] = '\t';
+        else if (ch >= '0' && ch <= '7') {
+            code = (unsigned long)(ch - '0');
+            for (k = 0; k < 2 && i < end && p->sql[i] >= '0' && p->sql[i] <= '7'; k++, i++)
+                code = code * 8 + (unsigned long)(p->sql[i] - '0');
+            text[n++] = (char)(code & 0xFF);
+        } else if (ch == 'x' && i < end && radix_digit((unsigned char)p->sql[i], 16) >= 0) {
+            code = 0;
+            for (k = 0; k < 2 && i < end && radix_digit((unsigned char)p->sql[i], 16) >= 0; k++, i++)
+                code = code * 16 + (unsigned long)radix_digit((unsigned char)p->sql[i], 16);
+            text[n++] = (char)code;
+        } else if (ch == 'u' || ch == 'U') {
+            size_t digits;
+            digits = ch == 'u' ? 4 : 8;
+            code = 0;
+            for (k = 0; k < digits; k++, i++) {
+                if (i >= end || radix_digit((unsigned char)p->sql[i], 16) < 0) {
+                    parse_fail(p, DB_SYNTAX, "invalid Unicode escape");
+                    return NULL;
+                }
+                code = code * 16 + (unsigned long)radix_digit((unsigned char)p->sql[i], 16);
+            }
+            if (!code || code > 0x10FFFFUL || (code >= 0xD800UL && code <= 0xDFFFUL)) {
+                parse_fail(p, DB_SYNTAX, "invalid Unicode escape");
+                return NULL;
+            }
+            if (code < 0x80UL) text[n++] = (char)code;
+            else if (code < 0x800UL) {
+                text[n++] = (char)(0xC0 | (code >> 6));
+                text[n++] = (char)(0x80 | (code & 0x3F));
+            } else if (code < 0x10000UL) {
+                text[n++] = (char)(0xE0 | (code >> 12));
+                text[n++] = (char)(0x80 | ((code >> 6) & 0x3F));
+                text[n++] = (char)(0x80 | (code & 0x3F));
+            } else {
+                text[n++] = (char)(0xF0 | (code >> 18));
+                text[n++] = (char)(0x80 | ((code >> 12) & 0x3F));
+                text[n++] = (char)(0x80 | ((code >> 6) & 0x3F));
+                text[n++] = (char)(0x80 | (code & 0x3F));
+            }
+        } else text[n++] = ch;
+    }
+    text[n] = '\0';
+    if (length != NULL) *length = n;
+    return text;
+}
+
 static char *token_text(parser_t *p, size_t *length)
 {
     char *text;
@@ -538,6 +719,15 @@ static char *token_text(parser_t *p, size_t *length)
         if (length != NULL) *length = n;
         return text;
     }
+    if (p->dollar) {
+        /* $tag$text$tag$: the text as written. */
+        n = p->end - p->start - 2 * p->dollar;
+        memcpy(text, p->sql + p->start + p->dollar, n);
+        text[n] = '\0';
+        if (length != NULL) *length = n;
+        return text;
+    }
+    if (p->escapes) return escaped_text(p, text, length);
     /* Skip a U& or N prefix; join continued segments; undouble quotes. */
     for (i = p->start; p->sql[i] != '\'' && p->sql[i] != '"'; i++) {}
     quote = p->sql[i++];
@@ -1158,6 +1348,23 @@ static void binary_type(parser_t *p, db_column_t *column)
 static int scalar_target_type(parser_t *p, db_column_t *column)
 {
     db_type_t temporal;
+    if (keyword(p, "vector") && !p->quoted) {
+        /* pgvector's VECTOR [(dimensions)]: DOUBLE PRECISION ARRAY[n]. */
+        advance(p);
+        column->type = (db_type_t)(DB_ARRAY + DB_DOUBLE);
+        column->cardinality = 16000;
+        if (p->token == TK_LPAREN) {
+            advance(p);
+            if (p->status == DB_OK && (p->token != TK_NUMBER || !p->number || p->number > 16000)) {
+                parse_fail(p, DB_RANGE, "a vector has 1 to 16000 dimensions");
+                return 1;
+            }
+            column->cardinality = (long)p->number;
+            advance(p);
+            expect(p, TK_RPAREN);
+        }
+        return 1;
+    }
     if (zoned_keyword(p) != DB_NULL) {
         column->type = zoned_keyword(p);
         column->precision = 6;
@@ -1526,6 +1733,204 @@ static db_expr_t *unary_call(parser_t *p, db_op_t op, db_expr_t *operand, size_t
  * SQL Server's DATEADD and DATEDIFF, MySQL's DATEDIFF, DATE_ADD,
  * DATE_SUB, DAYOFWEEK, WEEKDAY, DAYNAME and MONTHNAME. 1 when the name
  * was one of them. */
+/* Arguments of the call whose ( is current, counted ahead. */
+static size_t call_arguments(const parser_t *p)
+{
+    parser_t look;
+    size_t depth, n;
+    look = *p;
+    advance(&look);
+    if (look.token == TK_RPAREN) return 0;
+    depth = 0;
+    n = 1;
+    while (look.status == DB_OK && look.token != TK_END) {
+        if (look.token == TK_LPAREN || look.token == TK_LBRACKET) depth++;
+        else if (look.token == TK_RPAREN || look.token == TK_RBRACKET) {
+            if (!depth) break;
+            depth--;
+        } else if (!depth && look.token == TK_COMMA) n++;
+        advance(&look);
+    }
+    return n;
+}
+
+/* Put argument k where the template says "$k" (once each). */
+static int macro_substitute(db_expr_t *e, db_expr_t **args, size_t n, unsigned char *used, size_t depth)
+{
+    db_expr_t *next;
+    size_t k;
+    if (depth > 64) return 0;
+    for (; e; e = e->next) {
+        if (e->op == OP_COLUMN && !e->qualifier && e->name && e->name[0] == '$' && e->name[1] >= '1' &&
+            e->name[1] <= '9' && !e->name[2]) {
+            k = (size_t)(e->name[1] - '1');
+            if (k >= n || used[k]) return 0;
+            used[k] = 1;
+            next = e->next;
+            *e = *args[k];
+            e->next = next;
+            continue;
+        }
+        if (!macro_substitute(e->left, args, n, used, depth + 1)) return 0;
+        if (e->right && !macro_substitute(e->right, args, n, used, depth + 1)) return 0;
+    }
+    return 1;
+}
+
+/* MySQL's DATE_FORMAT and STR_TO_DATE format: the format model TO_CHAR
+ * and TO_TIMESTAMP read (format.c). *timed when it has time fields. */
+static char *mysql_format(parser_t *p, const char *format, int *timed)
+{
+    static const struct { char c; const char *model; int time; } map[] = {
+        {'Y', "YYYY", 0}, {'y', "YY", 0}, {'m', "MM", 0}, {'c', "FMMM", 0}, {'d', "DD", 0}, {'e', "FMDD", 0},
+        {'H', "HH24", 1}, {'k', "FMHH24", 1}, {'h', "HH12", 1}, {'I', "HH12", 1}, {'l', "FMHH12", 1},
+        {'i', "MI", 1}, {'s', "SS", 1}, {'S', "SS", 1}, {'f', "US", 1}, {'p', "AM", 1},
+        {'M', "FMMonth", 0}, {'b', "Mon", 0}, {'W', "FMDay", 0}, {'a', "Dy", 0}, {'j', "DDD", 0},
+        {'T', "HH24:MI:SS", 1}, {'r', "HH12:MI:SS AM", 1}
+    };
+    text_buffer_t b;
+    const char *c;
+    char *out;
+    size_t i;
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    *timed = 0;
+    for (c = format; *c; c++) {
+        if (*c == '%' && c[1]) {
+            c++;
+            if (*c == '%') { text_put(&b, "%"); continue; }
+            for (i = 0; i < sizeof(map) / sizeof(map[0]) && map[i].c != *c; i++) {}
+            if (i == sizeof(map) / sizeof(map[0])) {
+                db_free(p->stmt->db, b.data);
+                p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, p->start,
+                                          "unsupported MySQL format specifier");
+                return NULL;
+            }
+            text_put(&b, map[i].model);
+            if (map[i].time) *timed = 1;
+        } else if ((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9')) {
+            /* Letters and digits are text in a format model when quoted. */
+            text_put(&b, "\"");
+            text_add(&b, c, 1);
+            text_put(&b, "\"");
+        } else text_add(&b, c, 1);
+    }
+    if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return NULL; }
+    out = db_arena_copy(p->stmt, b.data ? b.data : "", b.size);
+    db_free(p->stmt->db, b.data);
+    if (!out) p->status = db_alloc_error(p->stmt->db);
+    return out;
+}
+
+/* Other engines' functions written in standard SQL. In a template "$k"
+ * stands for the k-th argument, which it uses once: the arguments are
+ * read where they are written, so their parameters keep their places. */
+static int compat_call(parser_t *p, db_expr_t *expr)
+{
+    static const struct { const char *name; size_t count; const char *body; } macros[] = {
+        { "log2", 1, "LOG(2, \"$1\")" },
+        { "div", 2, "(\"$1\" DIV \"$2\")" },
+        { "len", 1, "CHAR_LENGTH(RTRIM(\"$1\"))" },
+        { "locate", 2, "POSITION(\"$1\" IN \"$2\")" },
+        { "charindex", 2, "POSITION(\"$1\" IN \"$2\")" },
+        { "ucase", 1, "UPPER(\"$1\")" }, { "lcase", 1, "LOWER(\"$1\")" },
+        { "space", 1, "REPEAT(' ', \"$1\")" },
+        { "char", 1, "CHR(\"$1\")" },
+        { "database", 0, "CURRENT_SCHEMA" }, { "schema", 0, "CURRENT_SCHEMA" },
+        { "version", 0, "'DSA DB " DB_VERSION "'" },
+        { "curdate", 0, "CURRENT_DATE" },
+        { "curtime", 0, "LOCALTIME" },
+        { "getdate", 0, "LOCALTIMESTAMP" }, { "sysdatetime", 0, "LOCALTIMESTAMP" },
+        { "sysdate", 0, "LOCALTIMESTAMP" },
+        { "statement_timestamp", 0, "CURRENT_TIMESTAMP" }, { "transaction_timestamp", 0, "CURRENT_TIMESTAMP" },
+        { "newid", 0, "UUID()" },
+        { "isnull", 1, "(\"$1\" IS NULL)" }, { "isnull", 2, "COALESCE(\"$1\", \"$2\")" },
+        { "pg_typeof", 1, "TYPEOF(\"$1\")" },
+        { "eomonth", 1, "LAST_DAY(\"$1\")" }, { "eomonth", 2, "LAST_DAY(ADD_MONTHS(\"$1\", \"$2\"))" },
+        { "unix_timestamp", 0, "CAST(EXTRACT(EPOCH FROM LOCALTIMESTAMP) AS BIGINT)" },
+        { "unix_timestamp", 1, "CAST(EXTRACT(EPOCH FROM \"$1\") AS BIGINT)" },
+        { "unixepoch", 0, "CAST(EXTRACT(EPOCH FROM LOCALTIMESTAMP) AS BIGINT)" },
+        { "unixepoch", 1, "CAST(EXTRACT(EPOCH FROM \"$1\") AS BIGINT)" },
+        { "from_unixtime", 1, "(TIMESTAMP '1970-01-01 00:00:00' + \"$1\" * INTERVAL '1' SECOND)" },
+        { "to_timestamp", 1, "(TIMESTAMP '1970-01-01 00:00:00' + \"$1\" * INTERVAL '1' SECOND)" },
+        { "sha2", 2, "CASE WHEN \"$2\" IN (0, 256) THEN ENCODE(SHA256(\"$1\"), 'hex') END" },
+        { "quote_literal", 1, "('''' || REPLACE(CAST(\"$1\" AS VARCHAR(65535)), '''', '''''') || '''')" },
+        { "quote_nullable", 1,
+          "COALESCE('''' || REPLACE(CAST(\"$1\" AS VARCHAR(65535)), '''', '''''') || '''', 'NULL')" },
+        { "date_format", 2, NULL }, { "str_to_date", 2, NULL }
+    };
+    db_expr_t *args[9], *tree, *next;
+    unsigned char used[9];
+    const char *body;
+    char *made;
+    parser_t q;
+    size_t i, n;
+    if (p->token != TK_LPAREN) return 0;
+    for (i = 0; i < sizeof(macros) / sizeof(macros[0]) && strcmp(macros[i].name, expr->name); i++) {}
+    if (i == sizeof(macros) / sizeof(macros[0])) return 0;
+    n = call_arguments(p);
+    for (; i < sizeof(macros) / sizeof(macros[0]) && !strcmp(macros[i].name, expr->name); i++)
+        if (macros[i].count == n) break;
+    if (i == sizeof(macros) / sizeof(macros[0]) || strcmp(macros[i].name, expr->name)) return 0;
+    body = macros[i].body;
+    made = NULL;
+    advance(p);
+    for (i = 0; i < n && p->status == DB_OK; i++) {
+        if (i) expect(p, TK_COMMA);
+        if (p->status != DB_OK) break;
+        if (!body && i == 1) {
+            /* A MySQL format: a string literal, rewritten as a format model. */
+            char *format, *model, *at;
+            const char *c;
+            int timed;
+            if (p->token != TK_STRING || p->binary) {
+                p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, p->start,
+                                          "the format is a string literal");
+                return 1;
+            }
+            format = token_text(p, NULL);
+            if (!format) return 1;
+            model = mysql_format(p, format, &timed);
+            if (!model) return 1;
+            advance(p);
+            made = (char *)db_arena_alloc(p->stmt, strlen(model) * 2 + 48);
+            if (!made) { p->status = db_alloc_error(p->stmt->db); return 1; }
+            strcpy(made, !strcmp(expr->name, "date_format") ? "TO_CHAR(\"$1\", '" :
+                         timed ? "TO_TIMESTAMP(\"$1\", '" : "TO_DATE(\"$1\", '");
+            at = made + strlen(made);
+            for (c = model; *c; c++) {
+                *at++ = *c;
+                if (*c == '\'') *at++ = '\'';
+            }
+            strcpy(at, "')");
+            continue;
+        }
+        args[i] = expression(p, 0);
+    }
+    expect(p, TK_RPAREN);
+    if (p->status != DB_OK) return 1;
+    if (!body) {
+        body = made;
+        n = 1;
+    }
+    q = *p;
+    q.sql = body;
+    q.size = strlen(body);
+    q.position = 0;
+    advance(&q);
+    tree = expression(&q, 0);
+    if (q.status == DB_OK && q.token != TK_END) parse_fail(&q, DB_ERROR, "invalid compatibility template");
+    if (q.status != DB_OK) { p->status = q.status; return 1; }
+    memset(used, 0, sizeof(used));
+    if (!macro_substitute(tree, args, n, used, 0)) { parse_fail(p, DB_ERROR, "invalid compatibility template"); return 1; }
+    for (i = 0; i < n; i++)
+        if (!used[i]) { parse_fail(p, DB_ERROR, "invalid compatibility template"); return 1; }
+    next = expr->next;
+    *expr = *tree;
+    expr->next = next;
+    return 1;
+}
+
 static int foreign_call(parser_t *p, db_expr_t *expr)
 {
     db_expr_t *tail, *first, *second, *arg, *next, *test, *operand;
@@ -1728,6 +2133,11 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "random", OP_RANDOM, 0, 0 }, { "rand", OP_RANDOM, 0, 0 },
         { "gen_random_uuid", OP_UUID, 0, 0 }, { "uuid", OP_UUID, 0, 0 }, { "uuid_generate_v4", OP_UUID, 0, 0 },
         { "md5", OP_MD5, 1, 1 }, { "sha256", OP_SHA256, 1, 1 },
+        { "sha1", OP_SHA1, 1, 1 }, { "sha", OP_SHA1, 1, 1 }, { "crc32", OP_CRC32, 1, 1 },
+        { "l2_distance", OP_L2_DISTANCE, 2, 2 }, { "cosine_distance", OP_COSINE_DISTANCE, 2, 2 },
+        { "inner_product", OP_INNER_PRODUCT, 2, 2 }, { "negative_inner_product", OP_NEG_INNER_PRODUCT, 2, 2 },
+        { "l1_distance", OP_L1_DISTANCE, 2, 2 }, { "vector_dims", OP_VECTOR_DIMS, 1, 1 },
+        { "vector_norm", OP_VECTOR_NORM, 1, 1 }, { "l2_normalize", OP_L2_NORMALIZE, 1, 1 },
         { "to_char", OP_TO_CHAR, 2, 2 }, { "to_date", OP_TO_DATE, 2, 2 },
         { "to_timestamp", OP_TO_TIMESTAMP, 2, 2 }, { "to_number", OP_TO_NUMBER, 2, 2 },
         { "to_hex", OP_TO_HEX, 1, 1 }, { "add_months", OP_ADD_MONTHS, 2, 2 },
@@ -1759,6 +2169,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
     };
     db_expr_t *tail;
     size_t i;
+    if (compat_call(p, expr)) return 1;
     if (foreign_call(p, expr)) return 1;
     if (!strcmp(expr->name,"timestampadd") || !strcmp(expr->name,"timestampdiff")) {
         db_time_unit_t unit;
@@ -3188,10 +3599,40 @@ static int normal_form(parser_t *p)
     return -1;
 }
 
+/* A string literal operand of a vector operator that reads as a vector
+ * ('[1, 2, 3]'): that vector, read once as the statement is prepared. */
+static void vector_literal(parser_t *p, db_expr_t *e)
+{
+    db_value_t parsed;
+    const char *at;
+    char *copy;
+    size_t i;
+    if (!e || p->status != DB_OK || e->op != OP_LITERAL || e->value.type != DB_TEXT) return;
+    at = e->value.u.basic.text.data;
+    for (i = 0; i < e->value.u.basic.text.size && (at[i] == ' ' || at[i] == '\t' || at[i] == '\n'); i++) {}
+    if (i == e->value.u.basic.text.size || (at[i] != '[' && at[i] != '{')) return;
+    db_value_clear(&parsed);
+    if (db_vector_text(p->stmt->db, &e->value, DB_ARRAY + DB_DOUBLE, &parsed) != DB_OK) {
+        /* Left to the operator, which raises the error as it runs. */
+        db_clear_error(p->stmt->db);
+        return;
+    }
+    copy = db_arena_copy(p->stmt, parsed.u.basic.text.data, parsed.u.basic.text.size);
+    db_free(p->stmt->db, (void *)parsed.u.basic.text.data);
+    if (!copy) { p->status = db_alloc_error(p->stmt->db); return; }
+    e->value.type = (db_type_t)(DB_ARRAY + DB_DOUBLE);
+    e->value.u.basic.text.data = copy;
+    e->value.u.basic.text.size = parsed.u.basic.text.size;
+}
+
 static int infix(parser_t *p, db_op_t *op)
 {
     switch (p->token) {
     case TK_PIPE: *op = OP_PIPE; return 45;
+    case TK_L2: *op = OP_L2_DISTANCE; return 45;
+    case TK_SPACESHIP: *op = OP_SPACESHIP; return 45;
+    case TK_NEG_IP: *op = OP_NEG_INNER_PRODUCT; return 45;
+    case TK_L1: *op = OP_L1_DISTANCE; return 45;
     case TK_PLUS: *op = OP_ADD; return 50;
     case TK_MINUS: *op = OP_SUB; return 50;
     case TK_STAR: *op = OP_MUL; return 60;
@@ -3563,12 +4004,17 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
             }
             continue;
         }
-        if (op == OP_PIPE) {
+        if (op == OP_PIPE || op == OP_L2_DISTANCE || op == OP_SPACESHIP || op == OP_NEG_INNER_PRODUCT ||
+            op == OP_L1_DISTANCE) {
             parent = node(p,op,offset);
             if (!parent) break;
             tail = NULL;
             add_arg(parent,&tail,left);
             add_arg(parent,&tail,expression(p,precedence+1));
+            if (op != OP_PIPE) {
+                vector_literal(p, parent->left);
+                if (parent->left) vector_literal(p, parent->left->next);
+            }
             left = parent;
             continue;
         }
@@ -4734,6 +5180,177 @@ int db_routine_module(const db_table_t *t, char *out)
     return 1;
 }
 
+static int followed_by(const parser_t *p, enum token_kind token, const char *word);
+
+/* PostgreSQL's CREATE FUNCTION ... AS 'body' | $$body$$ [LANGUAGE SQL]
+ * [IMMUTABLE | STABLE | VOLATILE] [STRICT] ..., or its characteristics
+ * with a standard RETURN body: the statement written as SQL:2023's (the
+ * name onwards), IMMUTABLE as DETERMINISTIC, STRICT as RETURNS NULL ON
+ * NULL INPUT, a query body as RETURN (query), the rest of PostgreSQL's
+ * characteristics dropped. NULL when the statement needs no rewriting. */
+static char *postgres_function(parser_t *p)
+{
+    parser_t look;
+    text_buffer_t b, traits;
+    size_t depth, head_end, body_start, body_end;
+    char *body, *out;
+    int foreign, returns_seen, in_head;
+    look = *p;
+    depth = 0;
+    foreign = 0;
+    returns_seen = 0;
+    in_head = 1;
+    head_end = DB_NONE;
+    body = NULL;
+    body_start = body_end = DB_NONE;
+    memset(&b, 0, sizeof(b));
+    memset(&traits, 0, sizeof(traits));
+    b.db = traits.db = p->stmt->db;
+    while (look.status == DB_OK && look.token != TK_END && look.token != TK_SEMI) {
+        int word;
+        word = !depth && look.token == TK_NAME && !look.quoted;
+        if (look.token == TK_LPAREN) { depth++; advance(&look); continue; }
+        if (look.token == TK_RPAREN) { if (depth) depth--; advance(&look); continue; }
+        if (!word) {
+            advance(&look);
+            continue;
+        }
+        if (!returns_seen) {
+            if (keyword(&look, "returns")) returns_seen = 1;
+            advance(&look);
+            continue;
+        }
+        if (in_head) {
+            /* The result type ends where a characteristic or the body starts. */
+            if (keyword(&look, "language") || keyword(&look, "immutable") || keyword(&look, "stable") ||
+                keyword(&look, "volatile") || keyword(&look, "strict") || keyword(&look, "leakproof") ||
+                keyword(&look, "parallel") || keyword(&look, "cost") || keyword(&look, "rows") ||
+                keyword(&look, "security") || keyword(&look, "external") || keyword(&look, "as") ||
+                keyword(&look, "deterministic") || keyword(&look, "not") || keyword(&look, "contains") ||
+                keyword(&look, "reads") || keyword(&look, "modifies") || keyword(&look, "no") ||
+                keyword(&look, "called") || keyword(&look, "specific") || keyword(&look, "parameter") ||
+                keyword(&look, "return") || keyword(&look, "begin") ||
+                (keyword(&look, "returns") && followed_by(&look, TK_END, "null"))) {
+                in_head = 0;
+                head_end = look.start;
+            } else {
+                advance(&look);
+                continue;
+            }
+        }
+        if (keyword(&look, "return") || keyword(&look, "begin")) {
+            if (!foreign) goto none;
+            body_start = look.start;
+            body_end = DB_NONE;
+            break;
+        }
+        if (take_keyword(&look, "as")) {
+            if (look.token != TK_STRING) goto none;
+            body = token_text(&look, NULL);
+            if (!body) { p->status = look.status; goto none; }
+            foreign = 1;
+            advance(&look);
+            continue;
+        }
+        if (take_keyword(&look, "language")) {
+            if (!keyword(&look, "sql")) {
+                p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, look.start,
+                                          "a function's language is SQL (SQL/PSM bodies run as SQL)");
+                goto none;
+            }
+            advance(&look);
+            continue;
+        }
+        if (take_keyword(&look, "immutable")) { text_put(&traits, " DETERMINISTIC"); foreign = 1; continue; }
+        if (keyword(&look, "stable") || keyword(&look, "volatile")) {
+            advance(&look);
+            text_put(&traits, " NOT DETERMINISTIC");
+            foreign = 1;
+            continue;
+        }
+        if (take_keyword(&look, "strict")) { text_put(&traits, " RETURNS NULL ON NULL INPUT"); foreign = 1; continue; }
+        if (take_keyword(&look, "leakproof") || take_keyword(&look, "external")) { foreign = 1; continue; }
+        if (keyword(&look, "not") && followed_by(&look, TK_END, "leakproof")) {
+            advance(&look);
+            advance(&look);
+            foreign = 1;
+            continue;
+        }
+        if (take_keyword(&look, "parallel") || take_keyword(&look, "cost") || take_keyword(&look, "rows")) {
+            advance(&look);
+            foreign = 1;
+            continue;
+        }
+        if (take_keyword(&look, "security")) { advance(&look); foreign = 1; continue; }
+        /* A standard characteristic, kept as written. */
+        {
+            size_t from;
+            from = look.start;
+            if (take_keyword(&look, "not")) advance(&look);
+            else if (take_keyword(&look, "contains") || take_keyword(&look, "no")) advance(&look);
+            else if (take_keyword(&look, "reads") || take_keyword(&look, "modifies")) { advance(&look); advance(&look); }
+            else if (take_keyword(&look, "returns") || take_keyword(&look, "called")) {
+                while (look.status == DB_OK && look.token == TK_NAME && !keyword(&look, "input")) advance(&look);
+                advance(&look);
+            } else if (take_keyword(&look, "specific")) advance(&look);
+            else if (take_keyword(&look, "parameter")) { advance(&look); advance(&look); }
+            else advance(&look);
+            text_put(&traits, " ");
+            text_add(&traits, p->sql + from, look.start - from);
+        }
+    }
+    if (look.status != DB_OK) { p->status = look.status; goto none; }
+    if (!foreign || head_end == DB_NONE) goto none;
+    text_add(&b, p->sql + p->start, head_end - p->start);
+    text_add(&b, traits.data ? traits.data : "", traits.size);
+    db_free(p->stmt->db, traits.data);
+    text_put(&b, " ");
+    if (body) {
+        const char *at;
+        size_t n;
+        parser_t q;
+        int query, several;
+        at = body;
+        while (*at && space((unsigned char)*at)) at++;
+        n = strlen(at);
+        while (n && (space((unsigned char)at[n - 1]) || at[n - 1] == ';')) n--;
+        /* One statement: no ; outside its strings and parentheses. */
+        memset(&q, 0, sizeof(q));
+        q.stmt = p->stmt;
+        q.sql = at;
+        q.size = n;
+        advance(&q);
+        query = keyword(&q, "select") || keyword(&q, "with") || keyword(&q, "values");
+        several = 0;
+        while (q.status == DB_OK && q.token != TK_END) {
+            if (q.token == TK_SEMI) several = 1;
+            advance(&q);
+        }
+        if (several) {
+            db_free(p->stmt->db, b.data);
+            p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, p->start,
+                                      "a function body of several statements is written as BEGIN ATOMIC ... END");
+            return NULL;
+        }
+        if (query) {
+            text_put(&b, "RETURN (");
+            text_add(&b, at, n);
+            text_put(&b, ")");
+        } else text_add(&b, at, n);
+        /* What follows the statement stays. */
+        text_add(&b, p->sql + look.start, p->size - look.start);
+    } else text_add(&b, p->sql + body_start, p->size - body_start);
+    (void)body_end;
+    if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return NULL; }
+    out = db_arena_copy(p->stmt, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!out) p->status = db_alloc_error(p->stmt->db);
+    return out;
+none:
+    db_free(p->stmt->db, traits.data);
+    return NULL;
+}
+
 /* CREATE [OR REPLACE] FUNCTION name ([IN] p type, ...) RETURNS type
  * [characteristics] RETURN expression (SQL:2023 11.60). The definition is
  * kept as text, like a view's query, and checked by compiling its body. */
@@ -4746,6 +5363,15 @@ static void create_function(parser_t *p)
     char *text;
     p->stmt->kind = ST_CREATE;
     p->stmt->no_data = 1;
+    text = postgres_function(p);
+    if (p->status != DB_OK) return;
+    if (text) {
+        /* Read on in the rewritten text. */
+        p->sql = text;
+        p->size = strlen(text);
+        p->position = 0;
+        advance(p);
+    }
     p->stmt->table_name = object_name(p, 1);
     if (p->status != DB_OK) return;
     if (builtin_function(p, db_bare_name(p->stmt->table_name))) {
@@ -6147,14 +6773,22 @@ static void create_index(parser_t *p)
     expect_keyword(p, "on");
     p->stmt->table_name = relation_name(p, NULL);
     if (take_keyword(p, "using")) {
-        if (!take_keyword(p, "hash") && !take_keyword(p, "btree"))
-            parse_fail(p, DB_SYNTAX, "expected HASH or BTREE");
+        /* PostgreSQL's other methods (pgvector's HNSW and IVFFlat among
+         * them) build the same index: a search for the nearest vectors
+         * reads every row, and finds them exactly. */
+        if (!take_keyword(p, "hash") && !take_keyword(p, "btree") && !take_keyword(p, "hnsw") &&
+            !take_keyword(p, "ivfflat") && !take_keyword(p, "gist") && !take_keyword(p, "gin") &&
+            !take_keyword(p, "brin") && !take_keyword(p, "spgist"))
+            parse_fail(p, DB_SYNTAX, "expected HASH, BTREE, HNSW, IVFFLAT, GIST, GIN, BRIN or SPGIST");
     }
     def.offset = p->start;
     expect(p, TK_LPAREN);
     while (p->status == DB_OK) {
         if (def.count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many index columns"); return; }
         def.columns[def.count++] = identifier(p);
+        /* An operator class (vector_l2_ops, text_pattern_ops, ...). */
+        if (p->status == DB_OK && p->token == TK_NAME && !keyword(p, "asc") && !keyword(p, "desc") &&
+            !keyword(p, "nulls") && !keyword(p, "collate")) advance(p);
         if (!take_keyword(p, "asc")) take_keyword(p, "desc");
         if (take_keyword(p, "nulls")) {
             if (!take_keyword(p, "first")) expect_keyword(p, "last");
@@ -6741,6 +7375,60 @@ static void system_versioning(parser_t *p)
         parse_fail(p, DB_LIMIT, "a system-versioned table's name has at most 55 bytes");
 }
 
+/* After CREATE TABLE's elements: WITH SYSTEM VERSIONING, ON COMMIT, and
+ * other engines' storage options, which change nothing here:
+ * PostgreSQL's WITH (parameter = value, ...), WITHOUT OIDS and TABLESPACE
+ * name; MySQL's ENGINE, [DEFAULT] CHARSET or CHARACTER SET, COLLATE,
+ * ROW_FORMAT, AUTO_INCREMENT and COMMENT, each [=] value; SQLite's
+ * WITHOUT ROWID and STRICT. 1 when one was read. */
+static int table_option(parser_t *p)
+{
+    if (keyword(p, "on")) {
+        on_commit(p);
+        return p->status == DB_OK;
+    }
+    if (take_keyword(p, "with")) {
+        if (p->token == TK_LPAREN) {
+            size_t depth;
+            depth = 0;
+            do {
+                if (p->token == TK_LPAREN) depth++;
+                else if (p->token == TK_RPAREN) depth--;
+                advance(p);
+            } while (p->status == DB_OK && depth && p->token != TK_END);
+            return p->status == DB_OK;
+        }
+        expect_keyword(p, "system");
+        expect_keyword(p, "versioning");
+        p->stmt->system_versioning = 1;
+        return p->status == DB_OK;
+    }
+    if (take_keyword(p, "without")) {
+        if (!take_keyword(p, "oids")) expect_keyword(p, "rowid");
+        return p->status == DB_OK;
+    }
+    if (take_keyword(p, "strict")) return 1;
+    if (take_keyword(p, "tablespace")) {
+        identifier(p);
+        return p->status == DB_OK;
+    }
+    if (take_keyword(p, "default")) {
+        if (!keyword(p, "charset") && !keyword(p, "character") && !keyword(p, "collate")) {
+            parse_fail(p, DB_SYNTAX, "expected CHARSET or COLLATE");
+            return 0;
+        }
+    }
+    if (keyword(p, "engine") || keyword(p, "charset") || keyword(p, "character") || keyword(p, "collate") ||
+        keyword(p, "row_format") || keyword(p, "auto_increment") || keyword(p, "comment")) {
+        if (take_keyword(p, "character")) expect_keyword(p, "set");
+        else advance(p);
+        if (p->token == TK_EQ) advance(p);
+        if (p->status == DB_OK && p->token != TK_END && p->token != TK_SEMI) advance(p);
+        return p->status == DB_OK;
+    }
+    return 0;
+}
+
 static void create_table(parser_t *p)
 {
     db_column_t column;
@@ -6991,12 +7679,7 @@ static void create_table(parser_t *p)
     }
     if (p->status == DB_OK && p->stmt->period_name) period_definition(p);
     expect(p, TK_RPAREN);
-    if (p->status == DB_OK && take_keyword(p, "with")) {
-        expect_keyword(p, "system");
-        expect_keyword(p, "versioning");
-        p->stmt->system_versioning = 1;
-    }
-    if (p->status == DB_OK) on_commit(p);
+    while (p->status == DB_OK && table_option(p)) {}
     if (p->status == DB_OK && p->stmt->temporary && p->stmt->system_versioning)
         parse_fail(p, DB_TYPE, "a temporary table cannot be system-versioned");
     if (p->status == DB_OK) system_versioning(p);
@@ -7133,6 +7816,30 @@ typedef struct assignment {
     db_expr_t *subscript;          /* SET a[i] = v: the position. */
 } assignment_t;
 
+/* A SET target's column. MySQL's and SQL Server's t.c, or alias.c, name
+ * the target table's column c. */
+static char *assignment_column(parser_t *p)
+{
+    char *name;
+    const char *table, *bare;
+    const db_stmt_t *s;
+    name = identifier(p);
+    if (!name || p->status != DB_OK || p->token != TK_DOT) return name;
+    s = p->merge_target ? p->merge_target : p->stmt;
+    table = s->table_name;
+    bare = table ? strrchr(table, '.') : NULL;
+    bare = bare ? bare + 1 : table;
+    if (!(s->target_alias && !strcmp(name, s->target_alias)) &&
+        !(s->alias && !strcmp(name, s->alias)) &&
+        !(table && !s->target_alias && (!strcmp(name, table) || !strcmp(name, bare)))) {
+        p->status = db_fail_state(p->stmt->db, "42703", DB_NOT_FOUND, p->start,
+                                  "a SET target is a column of the changed table");
+        return NULL;
+    }
+    advance(p);
+    return identifier(p);
+}
+
 static size_t assignment_targets(parser_t *p, assignment_t *row, char **names, size_t *offsets)
 {
     size_t n;
@@ -7140,7 +7847,7 @@ static size_t assignment_targets(parser_t *p, assignment_t *row, char **names, s
     memset(row, 0, sizeof(*row));
     if (p->token != TK_LPAREN) {
         offsets[0] = p->start;
-        names[0] = identifier(p);
+        names[0] = assignment_column(p);
         if (p->status == DB_OK && p->token == TK_LBRACKET) {
             advance(p);
             row->subscript = expression(p, 0);
@@ -7154,7 +7861,7 @@ static size_t assignment_targets(parser_t *p, assignment_t *row, char **names, s
     while (p->status == DB_OK) {
         if (n == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many assignments"); return 0; }
         offsets[n] = p->start;
-        names[n++] = identifier(p);
+        names[n++] = assignment_column(p);
         if (p->token != TK_COMMA) break;
         advance(p);
     }
@@ -7225,10 +7932,366 @@ static db_expr_t *row_field(parser_t *p, assignment_t *row, size_t i, size_t n)
     return expr;
 }
 
+/* Text spans of UPDATE ... FROM and DELETE ... USING. */
+typedef struct joined_spans {
+    size_t target_start, target_end, set_start, set_end;
+    size_t from_start, from_end, where_start, where_end, resume;
+    /* MySQL's UPDATE t JOIN u ON c SET ... and UPDATE t, u SET ...: the
+     * target ends at first_end, the joined items follow it to target_end. */
+    int multi;
+    size_t first_end;
+} joined_spans_t;
+
+static int join_word(const parser_t *p)
+{
+    return keyword(p, "join") || keyword(p, "inner") || keyword(p, "cross") || keyword(p, "left") ||
+           keyword(p, "right") || keyword(p, "full") || keyword(p, "natural") || keyword(p, "straight_join");
+}
+
+/* The statement from the target on (after UPDATE, or at DELETE's FROM):
+ * 1 with the spans when UPDATE has a FROM list after SET (or MySQL's
+ * joined targets) or DELETE a USING list, 0 when it has not, -1 on an
+ * error. */
+static int joined_scan(parser_t *p, db_kind_t kind, joined_spans_t *s)
+{
+    parser_t look;
+    size_t depth;
+    int phase, after_distinct, mark;
+    memset(s, 0, sizeof(*s));
+    look = *p;
+    if (kind == ST_DELETE) {
+        if (!keyword(&look, "from")) return 0;
+        advance(&look);
+    }
+    s->target_start = look.start;
+    depth = 0;
+    phase = 0;
+    after_distinct = 0;
+    mark = 0;
+    while (look.status == DB_OK && look.token != TK_END && look.token != TK_SEMI) {
+        int word;
+        if (mark) {
+            /* The first token of the next part. */
+            if (phase == 1) s->set_start = look.start;
+            else if (phase == 2) s->from_start = look.start;
+            else s->where_start = look.start;
+            mark = 0;
+        }
+        word = !depth && look.token == TK_NAME && !look.quoted;
+        if (look.token == TK_LPAREN || look.token == TK_LBRACKET) depth++;
+        else if (look.token == TK_RPAREN || look.token == TK_RBRACKET) {
+            if (!depth) break;
+            depth--;
+        } else if (word && keyword(&look, "returning")) break;
+        else if (phase == 0 && kind == ST_UPDATE && !depth && !s->multi &&
+                 (look.token == TK_COMMA || (word && join_word(&look)))) {
+            if (keyword(&look, "left") || keyword(&look, "right") || keyword(&look, "full") ||
+                keyword(&look, "natural")) {
+                p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, look.start,
+                                          "an UPDATE of joined tables takes inner joins");
+                return -1;
+            }
+            s->multi = 1;
+            s->first_end = look.start;
+        } else if (phase == 0 && s->multi && look.token == TK_PARAMETER) {
+            p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, look.start,
+                                      "the joins of an UPDATE take no parameters");
+            return -1;
+        } else if (word && phase == 0 && kind == ST_UPDATE && keyword(&look, "set")) {
+            s->target_end = look.start;
+            phase = 1;
+            mark = 1;
+        } else if (word && phase == 0 && kind == ST_DELETE && keyword(&look, "using")) {
+            s->target_end = look.start;
+            phase = 2;
+            mark = 1;
+        } else if (word && phase == 0 && kind == ST_DELETE && keyword(&look, "where")) return 0;
+        else if (word && phase == 1 && !s->multi && keyword(&look, "from") && !after_distinct) {
+            s->set_end = look.start;
+            phase = 2;
+            mark = 1;
+        } else if (word && phase == 1 && keyword(&look, "where")) {
+            if (!s->multi) return 0;
+            s->set_end = look.start;
+            phase = 3;
+            mark = 1;
+        } else if (word && phase == 2 && keyword(&look, "where")) {
+            s->from_end = look.start;
+            phase = 3;
+            mark = 1;
+        } else if (word && phase == 3 && keyword(&look, "current")) {
+            parser_t next;
+            next = look;
+            advance(&next);
+            if (keyword(&next, "of")) {
+                p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, look.start,
+                                          "WHERE CURRENT OF with a FROM or USING list");
+                return -1;
+            }
+        }
+        after_distinct = word && keyword(&look, "distinct");
+        advance(&look);
+    }
+    if (look.status != DB_OK) { p->status = look.status; return -1; }
+    s->resume = look.start;
+    if (s->multi) {
+        if (phase == 0) return 0;
+        if (phase == 1) s->set_end = s->resume;
+        else s->where_end = s->resume;
+        return 1;
+    }
+    if (phase < 2) return 0;
+    if (phase == 2) s->from_end = s->resume;
+    else s->where_end = s->resume;
+    if (mark || s->from_start >= s->from_end) {
+        parse_fail(p, DB_SYNTAX, kind == ST_UPDATE ? "UPDATE ... FROM needs a table" : "DELETE ... USING needs a table");
+        return -1;
+    }
+    return 1;
+}
+
+/* MySQL's joined targets after the first: the FROM list's text, and the
+ * first join's ON condition, which joins the target, as a condition. */
+static void joined_items(parser_t *p, const joined_spans_t *s, text_buffer_t *from, text_buffer_t *on)
+{
+    parser_t q;
+    size_t depth, item, item_end, on_start, on_end;
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = p->sql;
+    q.size = s->target_end;
+    q.position = s->first_end;
+    advance(&q);
+    if (q.token == TK_COMMA) {
+        advance(&q);
+        text_add(from, p->sql + q.start, s->target_end - q.start);
+        return;
+    }
+    take_keyword(&q, "inner");
+    take_keyword(&q, "cross");
+    if (!take_keyword(&q, "join") && !take_keyword(&q, "straight_join")) {
+        parse_fail(p, DB_SYNTAX, "expected JOIN");
+        return;
+    }
+    item = q.start;
+    item_end = on_start = on_end = DB_NONE;
+    depth = 0;
+    while (q.status == DB_OK && q.token != TK_END) {
+        if (q.token == TK_LPAREN) depth++;
+        else if (q.token == TK_RPAREN && depth) depth--;
+        else if (!depth && item_end == DB_NONE && keyword(&q, "on")) {
+            item_end = q.start;
+            advance(&q);
+            on_start = q.start;
+            continue;
+        } else if (!depth && (q.token == TK_COMMA || (q.token == TK_NAME && !q.quoted && join_word(&q)))) {
+            if (item_end == DB_NONE) item_end = q.start;
+            else if (on_end == DB_NONE) on_end = q.start;
+            break;
+        }
+        advance(&q);
+    }
+    if (item_end == DB_NONE) item_end = s->target_end;
+    if (on_start != DB_NONE && on_end == DB_NONE) on_end = s->target_end;
+    text_add(from, p->sql + item, item_end - item);
+    if (on_end != DB_NONE && on_end < s->target_end) {
+        /* The later joins keep their own conditions. */
+        if (p->sql[on_end] != ',') text_put(from, " ");
+        text_add(from, p->sql + on_end, s->target_end - on_end);
+    } else if (on_start == DB_NONE && item_end < s->target_end) {
+        if (p->sql[item_end] != ',') text_put(from, " ");
+        text_add(from, p->sql + item_end, s->target_end - item_end);
+    }
+    if (on_start != DB_NONE) text_add(on, p->sql + on_start, on_end - on_start);
+}
+
+/* SET c = e, (c, d) = (e, f), ...: each column's text and value's text. */
+static int joined_assignments(parser_t *p, const joined_spans_t *s, text_buffer_t *columns, text_buffer_t *values)
+{
+    parser_t q;
+    size_t depth, item, equals, n;
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = p->sql;
+    q.size = s->set_end;
+    q.position = s->set_start;
+    advance(&q);
+    n = 0;
+    while (q.status == DB_OK && q.token != TK_END) {
+        size_t column_end, value_start, value_end;
+        item = q.start;
+        equals = DB_NONE;
+        depth = 0;
+        while (q.status == DB_OK && q.token != TK_END && (depth || q.token != TK_COMMA)) {
+            if (q.token == TK_LPAREN || q.token == TK_LBRACKET) depth++;
+            else if (q.token == TK_RPAREN || q.token == TK_RBRACKET) depth--;
+            else if (!depth && q.token == TK_EQ && equals == DB_NONE) equals = q.start;
+            if (!depth && equals != DB_NONE && q.start > equals && keyword(&q, "default")) {
+                p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, q.start,
+                                          "DEFAULT in UPDATE with a FROM list");
+                return 0;
+            }
+            advance(&q);
+        }
+        value_end = q.token == TK_END ? s->set_end : q.start;
+        if (equals == DB_NONE) { parse_fail(p, DB_SYNTAX, "expected = in SET"); return 0; }
+        column_end = equals;
+        value_start = equals + 1;
+        if (p->sql[item] == '(') {
+            /* (c, d) = (e, f): each value its column's. */
+            parser_t v;
+            v = q;
+            v.size = value_end;
+            v.position = value_start;
+            advance(&v);
+            if (v.token != TK_LPAREN) {
+                p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, value_start,
+                                          "a row of columns with a FROM list takes a row of values");
+                return 0;
+            }
+            advance(&v);
+            if (keyword(&v, "select") || keyword(&v, "with") || keyword(&v, "values")) {
+                p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, value_start,
+                                          "a row of columns with a FROM list takes a row of values");
+                return 0;
+            }
+            /* Columns and values without their parentheses. */
+            while (item < column_end && p->sql[item] != '(') item++;
+            item++;
+            while (column_end > item && p->sql[column_end - 1] != ')') column_end--;
+            column_end--;
+            while (value_start < value_end && p->sql[value_start] != '(') value_start++;
+            value_start++;
+            while (value_end > value_start && p->sql[value_end - 1] != ')') value_end--;
+            value_end--;
+        }
+        if (n) {
+            text_put(columns, ", ");
+            text_put(values, ", ");
+        }
+        text_add(columns, p->sql + item, column_end - item);
+        text_add(values, p->sql + value_start, value_end - value_start);
+        n++;
+        if (q.token == TK_COMMA) advance(&q);
+    }
+    if (q.status != DB_OK) p->status = q.status;
+    return p->status == DB_OK ? (int)(n ? n : 1) : 0;
+}
+
+static void modify_rows(parser_t *p, db_kind_t kind);
+
+/* The joined rows' query: FROM items [WHERE (on) AND (w)]. */
+static void joined_query(parser_t *p, const joined_spans_t *s, const text_buffer_t *from, const text_buffer_t *on,
+                         text_buffer_t *b)
+{
+    int where;
+    text_put(b, " FROM ");
+    text_add(b, from->data ? from->data : "", from->size);
+    where = s->where_end > s->where_start;
+    if (on->size) {
+        text_put(b, " WHERE (");
+        text_add(b, on->data, on->size);
+        text_put(b, ")");
+    }
+    if (where) {
+        text_put(b, on->size ? " AND (" : " WHERE (");
+        text_add(b, p->sql + s->where_start, s->where_end - s->where_start);
+        text_put(b, ")");
+    }
+}
+
+/* UPDATE t SET c = e, ... FROM items [WHERE w] and DELETE FROM t USING
+ * items [WHERE w] (PostgreSQL's joined forms; MySQL's UPDATE t JOIN u ON
+ * c SET ... and UPDATE t, u SET ... alike) read as UPDATE t SET (c, ...)
+ * = (SELECT e, ... FROM items WHERE w FETCH FIRST 1 ROW ONLY) WHERE
+ * EXISTS (SELECT e, ... FROM items WHERE w) and DELETE FROM t WHERE
+ * EXISTS (SELECT 1 FROM items WHERE w): a row of t changes when some row
+ * of the items joins it, an UPDATE taking the first such row's values.
+ * The EXISTS query binds the first query's parameters (clone_of), so the
+ * parameters keep their places. 1 when the statement had the form. */
+static int joined_rows(parser_t *p, db_kind_t kind)
+{
+    joined_spans_t s;
+    text_buffer_t b, columns, values, from, on;
+    parser_t q;
+    db_derived_t *before, *d, *first;
+    int found, n;
+    found = joined_scan(p, kind, &s);
+    if (found <= 0) return found < 0;
+    memset(&b, 0, sizeof(b));
+    memset(&columns, 0, sizeof(columns));
+    memset(&values, 0, sizeof(values));
+    memset(&from, 0, sizeof(from));
+    memset(&on, 0, sizeof(on));
+    b.db = columns.db = values.db = from.db = on.db = p->stmt->db;
+    if (s.multi) joined_items(p, &s, &from, &on);
+    else text_add(&from, p->sql + s.from_start, s.from_end - s.from_start);
+    n = 0;
+    if (p->status == DB_OK && kind == ST_UPDATE) n = joined_assignments(p, &s, &columns, &values);
+    if (p->status == DB_OK && kind == ST_DELETE) {
+        text_put(&b, "FROM ");
+        text_add(&b, p->sql + s.target_start, s.target_end - s.target_start);
+        text_put(&b, " WHERE EXISTS (SELECT 1");
+        joined_query(p, &s, &from, &on, &b);
+        text_put(&b, ")");
+    } else if (p->status == DB_OK) {
+        text_add(&b, p->sql + s.target_start, (s.multi ? s.first_end : s.target_end) - s.target_start);
+        text_put(&b, " SET (");
+        text_add(&b, columns.data ? columns.data : "", columns.size);
+        text_put(&b, ") = (SELECT ");
+        text_add(&b, values.data ? values.data : "", values.size);
+        joined_query(p, &s, &from, &on, &b);
+        text_put(&b, " FETCH FIRST 1 ROW ONLY) WHERE EXISTS (SELECT ");
+        text_add(&b, values.data ? values.data : "", values.size);
+        joined_query(p, &s, &from, &on, &b);
+        text_put(&b, ")");
+    }
+    db_free(p->stmt->db, columns.data);
+    db_free(p->stmt->db, values.data);
+    db_free(p->stmt->db, from.data);
+    db_free(p->stmt->db, on.data);
+    if (p->status == DB_OK && (b.failed || columns.failed || values.failed || from.failed || on.failed))
+        p->status = db_alloc_error(p->stmt->db);
+    if (p->status != DB_OK) { db_free(p->stmt->db, b.data); return 1; }
+    for (before = p->stmt->sources; before && before->next; before = before->next) {}
+    q = *p;
+    q.sql = (const char *)db_arena_copy(p->stmt, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!q.sql) { p->status = db_alloc_error(p->stmt->db); return 1; }
+    q.size = b.size;
+    q.position = 0;
+    advance(&q);
+    modify_rows(&q, kind);
+    if (q.status == DB_OK && q.token != TK_END) parse_fail(&q, DB_SYNTAX, "invalid joined UPDATE or DELETE");
+    p->status = q.status;
+    p->queries = q.queries;
+    if (p->status != DB_OK) return 1;
+    if (kind == ST_UPDATE) {
+        /* The EXISTS query: the first new source after the SET query and
+         * its clones. */
+        d = before ? before->next : p->stmt->sources;
+        first = NULL;
+        for (; d; d = d->next) {
+            if (d->clone_of) continue;
+            if (!first) first = d;
+            else {
+                d->clone_of = first;
+                d->parameters = 0;
+                break;
+            }
+        }
+        if (!d) { parse_fail(p, DB_ERROR, "joined UPDATE lost its EXISTS query"); return 1; }
+        (void)n;
+    }
+    while (p->status == DB_OK && p->token != TK_END && p->start < s.resume) advance(p);
+    return 1;
+}
+
 static void modify_rows(parser_t *p, db_kind_t kind)
 {
     db_target_t target;
     db_expr_t *expr;
+    if (joined_rows(p, kind)) return;
     p->stmt->kind = kind;
     if (kind == ST_DELETE) expect_keyword(p, "from");
     p->stmt->table_name = relation_name(p, NULL);
@@ -8002,6 +9065,9 @@ static db_derived_t *derived_source(parser_t *p, char **alias, int named, int re
     if (named) {
         n = derived_names(p, names);
         expect_keyword(p, "as");
+        /* PostgreSQL's [NOT] MATERIALIZED: a WITH query is read once either way. */
+        if (keyword(p, "not") && followed_by(p, TK_END, "materialized")) advance(p);
+        take_keyword(p, "materialized");
     }
     if (p->status != DB_OK) return NULL;
     expect(p, TK_LPAREN);
@@ -9651,51 +10717,6 @@ static void match_source(parser_t *p)
 /* ---- PIVOT and UNPIVOT ------------------------------------------------- */
 
 /* Generated SQL text, grown on the heap. */
-typedef struct text_buffer {
-    db_t *db;
-    char *data;
-    size_t size, capacity;
-    int failed;
-} text_buffer_t;
-
-static void text_add(text_buffer_t *b, const char *text, size_t n)
-{
-    char *grown;
-    size_t want;
-    if (b->failed) return;
-    if (n > DB_NONE / 4 || b->size > DB_NONE / 4) { b->failed = 1; return; }
-    if (b->size + n + 1 > b->capacity) {
-        want = b->capacity ? b->capacity : 256;
-        while (want < b->size + n + 1) want *= 2;
-        grown = (char *)db_alloc(b->db, want);
-        if (!grown) { b->failed = 1; return; }
-        if (b->size) memcpy(grown, b->data, b->size);
-        db_free(b->db, b->data);
-        b->data = grown;
-        b->capacity = want;
-    }
-    memcpy(b->data + b->size, text, n);
-    b->size += n;
-    b->data[b->size] = '\0';
-}
-
-static void text_put(text_buffer_t *b, const char *text)
-{
-    text_add(b, text, strlen(text));
-}
-
-/* A delimited identifier ("), or a character string literal ('). */
-static void text_quoted(text_buffer_t *b, const char *text, char quote)
-{
-    const char *at;
-    text_add(b, &quote, 1);
-    for (at = text; *at; at++) {
-        text_add(b, at, 1);
-        if (*at == quote) text_add(b, at, 1);
-    }
-    text_add(b, &quote, 1);
-}
-
 /* PIVOT ( or UNPIVOT [INCLUDE | EXCLUDE] NULLS ( comes next. */
 static int pivot_keyword(const parser_t *p)
 {
@@ -10844,7 +11865,9 @@ static void order_clause(parser_t *p)
         if (!ds_vec_size(&p->stmt->order) && take_keyword(p, "all"))
             p->stmt->order_all = 1;
         else {
+            key.text_start = p->start;
             key.expr = expression(p, 0);
+            key.text_end = p->start;
             if (!key.expr) return;
         }
         key.descending = take_keyword(p, "desc");
@@ -10887,12 +11910,178 @@ static size_t window_count(parser_t *p, size_t *parameter)
     return count;
 }
 
+/* DISTINCT ON (expressions), ON next: the list's text, for query_tail.
+ * The text is read again there, so it takes no parameters (which would
+ * then be counted twice) and no subqueries. */
+static distinct_on_t *distinct_on_list(parser_t *p)
+{
+    distinct_on_t *on;
+    size_t depth;
+    advance(p);
+    expect(p, TK_LPAREN);
+    if (p->status != DB_OK) return NULL;
+    on = (distinct_on_t *)db_arena_alloc(p->stmt, sizeof(*on));
+    if (!on) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    on->stmt = p->stmt;
+    on->start = p->start;
+    depth = 0;
+    while (p->status == DB_OK) {
+        if (p->token == TK_END) { parse_fail(p, DB_SYNTAX, "DISTINCT ON list is not closed"); return NULL; }
+        if (p->token == TK_PARAMETER || keyword(p, "select") || keyword(p, "values") || keyword(p, "with")) {
+            p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, p->start,
+                                      "DISTINCT ON takes no parameters or subqueries");
+            return NULL;
+        }
+        if (p->token == TK_LPAREN) depth++;
+        else if (p->token == TK_RPAREN) {
+            if (!depth) break;
+            depth--;
+        }
+        advance(p);
+    }
+    on->end = p->start;
+    if (on->end == on->start) parse_fail(p, DB_SYNTAX, "DISTINCT ON needs an expression");
+    expect(p, TK_RPAREN);
+    return p->status == DB_OK ? on : NULL;
+}
+
+/* An item of a DISTINCT ON list or ORDER BY, as the window reads it: a
+ * position or an output name is that select-list expression's text. */
+static void distinct_item(parser_t *p, db_stmt_t *s, size_t start, size_t end, text_buffer_t *b)
+{
+    parser_t q;
+    db_projection_t *projection;
+    size_t i, n;
+    memset(&q, 0, sizeof(q));
+    q.stmt = s;
+    q.sql = p->sql;
+    q.size = end;
+    q.position = start;
+    advance(&q);
+    projection = NULL;
+    n = ds_vec_size(&s->projections);
+    if (q.token == TK_NUMBER) {
+        unsigned long number;
+        number = q.number;
+        advance(&q);
+        if (q.token == TK_END) {
+            if (number < 1 || number > n) {
+                p->status = db_fail_state(p->stmt->db, "42P10", DB_SYNTAX, start,
+                                          "DISTINCT ON or ORDER BY position is not in the select list");
+                return;
+            }
+            projection = (db_projection_t *)ds_vec_at(&s->projections, number - 1);
+        }
+    } else if (q.token == TK_NAME) {
+        char *name;
+        name = identifier(&q);
+        if (q.token != TK_END) name = NULL;
+        for (i = 0; name && i < n; i++) {
+            db_projection_t *candidate;
+            candidate = (db_projection_t *)ds_vec_at(&s->projections, i);
+            if (candidate->named && candidate->name && !strcmp(candidate->name, name)) {
+                projection = candidate;
+                break;
+            }
+        }
+    }
+    if (projection && projection->expr && projection->expr->op == OP_STAR) {
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, start, "DISTINCT ON or ORDER BY position names *");
+        return;
+    }
+    text_add(b, "(", 1);
+    if (projection) text_add(b, p->sql + projection->text_start, projection->text_end - projection->text_start);
+    else text_add(b, p->sql + start, end - start);
+    text_add(b, ")", 1);
+}
+
+/* SELECT DISTINCT ON (e, ...) ... ORDER BY o, ...: the first row of each
+ * group of equal e by the ORDER BY, as QUALIFY ROW_NUMBER() OVER
+ * (PARTITION BY e, ... ORDER BY o, ...) = 1 (PostgreSQL's DISTINCT ON;
+ * the ORDER BY need not begin with e). Without ORDER BY any row. */
+static void distinct_on_qualify(parser_t *p, distinct_on_t *on)
+{
+    text_buffer_t b;
+    parser_t q;
+    db_expr_t *condition;
+    db_stmt_t *s;
+    size_t depth, from, i;
+    s = on->stmt;
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    text_put(&b, "ROW_NUMBER() OVER (PARTITION BY ");
+    /* The list's items, split at its top-level commas. */
+    memset(&q, 0, sizeof(q));
+    q.stmt = s;
+    q.sql = p->sql;
+    q.size = on->end;
+    q.position = on->start;
+    advance(&q);
+    from = q.start;
+    depth = 0;
+    while (q.status == DB_OK && p->status == DB_OK) {
+        if (q.token == TK_END || (!depth && q.token == TK_COMMA)) {
+            size_t last;
+            last = q.token == TK_END ? on->end : q.start;
+            if (from > on->start) text_put(&b, ", ");
+            distinct_item(p, s, from, last, &b);
+            if (q.token == TK_END) break;
+            advance(&q);
+            from = q.start;
+            continue;
+        }
+        if (q.token == TK_LPAREN) depth++;
+        else if (q.token == TK_RPAREN && depth) depth--;
+        advance(&q);
+    }
+    if (s == p->stmt && ds_vec_size(&s->order) && !s->order_all) {
+        text_put(&b, " ORDER BY ");
+        for (i = 0; i < ds_vec_size(&s->order) && p->status == DB_OK; i++) {
+            db_order_t *key;
+            size_t k;
+            key = (db_order_t *)ds_vec_at(&s->order, i);
+            for (k = key->text_start; k < key->text_end; k++)
+                if (p->sql[k] == '?' || (k + 1 < key->text_end && p->sql[k] == '$' &&
+                                         p->sql[k + 1] >= '0' && p->sql[k + 1] <= '9')) break;
+            if (k < key->text_end) {
+                p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, key->text_start,
+                                          "ORDER BY of DISTINCT ON takes no parameters");
+                break;
+            }
+            if (i) text_put(&b, ", ");
+            distinct_item(p, s, key->text_start, key->text_end, &b);
+            text_put(&b, key->descending ? " DESC" : " ASC");
+            text_put(&b, key->nulls_first ? " NULLS FIRST" : " NULLS LAST");
+        }
+    }
+    text_put(&b, ") = 1");
+    if (b.failed && p->status == DB_OK) p->status = db_alloc_error(p->stmt->db);
+    if (p->status != DB_OK) { db_free(p->stmt->db, b.data); return; }
+    /* Read as a condition of the query's own statement. */
+    q = *p;
+    q.stmt = s;
+    q.sql = (const char *)db_arena_copy(s, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!q.sql) { p->status = db_alloc_error(p->stmt->db); return; }
+    q.size = b.size;
+    q.position = 0;
+    q.distinct_on = NULL;
+    advance(&q);
+    condition = expression(&q, 0);
+    if (q.status == DB_OK && q.token != TK_END) parse_fail(&q, DB_SYNTAX, "invalid DISTINCT ON");
+    if (q.status != DB_OK) { p->status = q.status; return; }
+    s->qualify = s->qualify ? conjoin(p, s->qualify, condition) : condition;
+}
+
 static void query_tail(parser_t *p)
 {
     hierarchy_t *hier;
+    distinct_on_t *on;
     int limited, top;
     hier = p->hier_tail;
     p->hier_tail = NULL;
+    on = p->distinct_on;
+    p->distinct_on = NULL;
     if (hier && hier->siblings_at && p->start == hier->siblings_at) {
         /* ORDER SIBLINGS BY: the hierarchy's own order (hierarchy_from). */
         while (p->status == DB_OK && p->token != TK_END && p->start < hier->siblings_end) advance(p);
@@ -10903,6 +12092,9 @@ static void query_tail(parser_t *p)
         order_clause(p);
         p->hier = saved;
     }
+    /* An ORDER BY of a set operation leaves an operand's DISTINCT ON
+     * without an order: any row (distinct_on_qualify). */
+    if (on && p->status == DB_OK) distinct_on_qualify(p, on);
     top = p->top;
     p->top = 0;
     if (top == 2 && !ds_vec_size(&p->stmt->order)) {
@@ -11023,14 +12215,166 @@ static void star_modifiers(parser_t *p, db_projection_t *projection)
     }
 }
 
+/* A set-returning function in the select list (PostgreSQL's UNNEST,
+ * GENERATE_SERIES and STRING_TO_TABLE), as the whole of an item: its call
+ * becomes a LATERAL FROM item ("dsadb srf", one column v) that the item
+ * reads, so each row of the other items repeats for each of its rows. */
+typedef struct srf_item {
+    size_t start, end;             /* The call's text. */
+    int kind;                      /* 1 UNNEST, 2 GENERATE_SERIES, 3 STRING_TO_TABLE. */
+    int parameters;                /* The call has parameters. */
+} srf_item_t;
+
+static int srf_name(const parser_t *p)
+{
+    if (p->token != TK_NAME || p->quoted) return 0;
+    return keyword(p, "unnest") ? 1 : keyword(p, "generate_series") ? 2 : keyword(p, "string_to_table") ? 3 : 0;
+}
+
+/* The item at p, when it is a set-returning call alone: 1 with its
+ * projection reading the lateral item, 0 when it is not, -1 on an error. */
+static int srf_projection(parser_t *p, srf_item_t *srf, db_projection_t *projection)
+{
+    parser_t look;
+    size_t depth, start;
+    int kind, parameters;
+    kind = srf_name(p);
+    if (!kind || !followed_by(p, TK_LPAREN, NULL)) return 0;
+    look = *p;
+    start = look.start;
+    advance(&look);
+    depth = 0;
+    parameters = 0;
+    do {
+        if (look.token == TK_LPAREN) depth++;
+        else if (look.token == TK_RPAREN) depth--;
+        else if (look.token == TK_PARAMETER) parameters = 1;
+        else if (look.token == TK_END) return 0;
+        advance(&look);
+    } while (look.status == DB_OK && depth);
+    if (look.status != DB_OK) return 0;
+    /* Alone: an alias, the next item or the end of the list follows. */
+    if (!(look.token == TK_COMMA || look.token == TK_END || look.token == TK_SEMI || look.token == TK_RPAREN ||
+          keyword(&look, "as") || keyword(&look, "from") || keyword(&look, "where") || keyword(&look, "order") ||
+          keyword(&look, "limit") || keyword(&look, "union") || keyword(&look, "intersect") ||
+          keyword(&look, "except") || keyword(&look, "fetch") || keyword(&look, "offset") ||
+          (look.token == TK_NAME && bare_alias(&look)))) {
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, start,
+                                  "a set-returning function is a whole item of the select list");
+        return -1;
+    }
+    if (srf->kind) {
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, start,
+                                  "one set-returning function per select list");
+        return -1;
+    }
+    srf->start = start;
+    srf->end = look.start;
+    srf->kind = kind;
+    srf->parameters = parameters;
+    *p = look;
+    projection->expr = node(p, OP_COLUMN, start);
+    if (!projection->expr) return -1;
+    projection->expr->qualifier = "dsadb srf";
+    projection->expr->name = "v";
+    if (take_keyword(p, "as") || bare_alias(p)) {
+        projection->name = identifier(p);
+        projection->named = 1;
+    } else projection->name = kind == 1 ? "unnest" : kind == 2 ? "generate_series" : "string_to_table";
+    return p->status == DB_OK ? 1 : -1;
+}
+
+static int has_op(const db_expr_t *e, db_op_t op, size_t depth)
+{
+    for (; e && depth < 256; e = e->next) {
+        if (e->op == op) return 1;
+        if (has_op(e->left, op, depth + 1) || has_op(e->right, op, depth + 1)) return 1;
+    }
+    return 0;
+}
+
+/* FROM's items (or none) and the set-returning call as a LATERAL item. */
+static void srf_from(parser_t *p, const srf_item_t *srf, int from)
+{
+    text_buffer_t b;
+    parser_t q, look;
+    size_t depth, start, end;
+    int parameters;
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    start = end = p->start;
+    parameters = 0;
+    if (from) {
+        /* The FROM clause ends at the next clause of this query. */
+        look = *p;
+        depth = 0;
+        while (look.status == DB_OK && look.token != TK_END && look.token != TK_SEMI) {
+            if (look.token == TK_LPAREN) depth++;
+            else if (look.token == TK_RPAREN) {
+                if (!depth) break;
+                depth--;
+            } else if (look.token == TK_PARAMETER) parameters = 1;
+            else if (!depth && look.token == TK_NAME && !look.quoted &&
+                     (keyword(&look, "where") || keyword(&look, "group") || keyword(&look, "having") ||
+                      keyword(&look, "window") || keyword(&look, "qualify") || keyword(&look, "order") ||
+                      keyword(&look, "limit") || keyword(&look, "offset") || keyword(&look, "fetch") ||
+                      keyword(&look, "union") || keyword(&look, "intersect") || keyword(&look, "except") ||
+                      keyword(&look, "for"))) break;
+            advance(&look);
+        }
+        if (look.status != DB_OK) { p->status = look.status; return; }
+        end = look.start;
+        if (parameters && srf->parameters) {
+            /* Read after FROM's, the call's parameters would change places. */
+            p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, srf->start,
+                                      "a set-returning function in the select list takes no parameters here");
+            return;
+        }
+        text_add(&b, p->sql + start, end - start);
+        text_put(&b, ", LATERAL ");
+    }
+    if (srf->kind == 2) {
+        text_put(&b, "(SELECT \"dsadb g\".v FROM ");
+        text_add(&b, p->sql + srf->start, srf->end - srf->start);
+        text_put(&b, " AS \"dsadb g\"(v))");
+    } else if (srf->kind == 3) {
+        /* STRING_TO_TABLE(text, delimiter): UNNEST(STRING_TO_ARRAY(...)). */
+        size_t open;
+        for (open = srf->start; p->sql[open] != '('; open++) {}
+        text_put(&b, "UNNEST(STRING_TO_ARRAY");
+        text_add(&b, p->sql + open, srf->end - open);
+        text_put(&b, ")");
+    } else text_add(&b, p->sql + srf->start, srf->end - srf->start);
+    text_put(&b, " AS \"dsadb srf\"(v)");
+    if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return; }
+    q = *p;
+    q.sql = db_arena_copy(p->stmt, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!q.sql) { p->status = db_alloc_error(p->stmt->db); return; }
+    q.size = strlen(q.sql);
+    q.position = 0;
+    advance(&q);
+    from_clause(&q);
+    if (q.status == DB_OK && q.token != TK_END) parse_fail(&q, DB_SYNTAX, "invalid set-returning function");
+    p->status = q.status;
+    p->queries = q.queries;
+    while (p->status == DB_OK && p->token != TK_END && p->start < end) advance(p);
+}
+
 static void projection_list(parser_t *p)
 {
     db_projection_t projection;
     while (p->status == DB_OK) {
+        int srf;
         memset(&projection, 0, sizeof(projection));
-        projection.expr = expression(p, 0);
+        projection.text_start = p->start;
+        srf = p->srf ? srf_projection(p, p->srf, &projection) : 0;
+        if (srf < 0) break;
+        if (!srf) projection.expr = expression(p, 0);
+        projection.text_end = p->start;
         if (p->status != DB_OK) break;
-        if (projection.expr->op == OP_STAR) {
+        if (srf) {}
+        else if (projection.expr->op == OP_STAR) {
             p->stmt->star = 1;
             projection.name = "*";
             star_modifiers(p, &projection);
@@ -11686,12 +13030,20 @@ static void hierarchy_from(parser_t *p)
 static void select_rows(parser_t *p)
 {
     hierarchy_t *saved;
+    distinct_on_t *on;
+    srf_item_t srf, *outer_srf;
+    on = NULL;
+    memset(&srf, 0, sizeof(srf));
     saved = p->hier;
     p->hier = hierarchy_scan(p);
     if (p->status != DB_OK) { p->hier = saved; return; }
     p->stmt->kind = ST_SELECT;
     p->stmt->distinct = take_keyword(p, "distinct");
     if (!p->stmt->distinct) take_keyword(p, "all");
+    else if (keyword(p, "on") && followed_by(p, TK_LPAREN, NULL)) {
+        on = distinct_on_list(p);
+        p->stmt->distinct = 0;
+    }
     if (keyword(p, "top")) {
         parser_t look;
         look = *p;
@@ -11701,23 +13053,54 @@ static void select_rows(parser_t *p)
             top_clause(p);
         }
     }
+    outer_srf = p->srf;
+    p->srf = &srf;
     projection_list(p);
+    p->srf = outer_srf;
+    if (srf.kind && p->hier && p->status == DB_OK)
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, srf.start,
+                                  "a set-returning function in a hierarchical query's select list");
     if (take_keyword(p, "from")) {
         if (p->hier) hierarchy_from(p);
+        else if (srf.kind) srf_from(p, &srf, 1);
         else from_clause(p);
-    }
+    } else if (srf.kind && p->status == DB_OK) srf_from(p, &srf, 0);
     if (take_keyword(p, "where")) p->stmt->where = expression(p, 0);
     /* START WITH and CONNECT BY went into the FROM item's query. */
     if (p->hier && p->status == DB_OK && p->start == p->hier->clauses)
         while (p->status == DB_OK && p->token != TK_END && p->start < p->hier->clauses_end) advance(p);
     if (p->stmt->sample_filter && p->status == DB_OK)
         p->stmt->where = conjoin(p, p->stmt->where, p->stmt->sample_filter);
-    if (take_keyword(p, "group")) group_clause(p);
+    if (take_keyword(p, "group")) {
+        group_clause(p);
+        if (srf.kind && p->status == DB_OK) srf.kind = -1;
+    }
     if (take_keyword(p, "having")) p->stmt->having = expression(p, 0);
     if (take_keyword(p, "window")) window_clause(p);
     if (take_keyword(p, "qualify")) p->stmt->qualify = expression(p, 0);
+    if (srf.kind && p->status == DB_OK) {
+        /* PostgreSQL expands the rows after grouping and windows; here
+         * the call joins the rows before them. */
+        size_t i;
+        int grouped;
+        grouped = srf.kind < 0 || p->stmt->having != NULL;
+        for (i = 0; i < ds_vec_size(&p->stmt->projections) && !grouped; i++) {
+            const db_expr_t *e;
+            e = ((db_projection_t *)ds_vec_at(&p->stmt->projections, i))->expr;
+            grouped = has_op(e, OP_AGG, 0) || has_op(e, OP_WINDOW, 0);
+        }
+        if (grouped)
+            p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, srf.start,
+                                      "a set-returning function in the select list of a grouped or windowed query");
+    }
     p->hier_tail = p->hier;
     p->hier = saved;
+    /* Its ORDER BY, when one follows, decides which row of each group is
+     * kept (query_tail); before a set operator, or without one, any row. */
+    if (on && p->status == DB_OK) {
+        if (keyword(p, "order") && p->tail_stmt == p->stmt) p->distinct_on = on;
+        else distinct_on_qualify(p, on);
+    }
 }
 
 static void table_query(parser_t *p)
@@ -12072,9 +13455,11 @@ static void compound_outputs(parser_t *p)
 static void read_query(parser_t *p)
 {
     db_derived_t *saved, *d;
+    db_stmt_t *tail;
     char *name;
     int recursive;
     saved = p->scope;
+    tail = p->tail_stmt;
     if (take_keyword(p, "with")) {
         recursive = take_keyword(p, "recursive");
         while (p->status == DB_OK) {
@@ -12093,11 +13478,13 @@ static void read_query(parser_t *p)
         }
     }
     if (p->status == DB_OK) {
+        p->tail_stmt = p->stmt;
         if (p->token == TK_LPAREN || has_set_operator(p)) compound_query(p);
         else if (has_grouping_sets(p)) grouping_query(p);
         else query_head(p);
         if (p->status == DB_OK) query_tail(p);
     }
+    p->tail_stmt = tail;
     p->scope = saved;
 }
 
@@ -12174,6 +13561,67 @@ static void transaction_statement(parser_t *p)
                 } else s->cursor_name = identifier(p);
                 return;
             }
+        }
+        if (keyword(p, "local") || (keyword(p, "session") && !followed_by(p, TK_END, "characteristics"))) advance(p);
+        if (keyword(p, "search_path") || keyword(p, "timezone") || keyword(p, "time_zone")) {
+            /* PostgreSQL's SET search_path TO s, ... (the first schema but
+             * "$user" and pg_catalog becomes the default) and SET timezone
+             * TO 'zone' (SET TIME ZONE). */
+            int zone;
+            zone = !keyword(p, "search_path");
+            advance(p);
+            if (!take_keyword(p, "to") && p->token == TK_EQ) advance(p);
+            if (zone) {
+                s->kind = ST_SET_ZONE;
+                s->zone_minutes = 0;
+                if (take_keyword(p, "local") || take_keyword(p, "default")) return;
+                if (p->status == DB_OK && p->token == TK_STRING && !p->binary) {
+                    char *text;
+                    size_t size;
+                    text = string_literal(p, &size);
+                    if (text && !db_zone_text(text, size, &s->zone_minutes))
+                        parse_fail(p, DB_RANGE, "invalid time zone displacement");
+                    return;
+                }
+                parse_fail(p, DB_SYNTAX, "SET timezone takes a displacement or UTC");
+                return;
+            }
+            s->kind = ST_SET_SCHEMA;
+            while (p->status == DB_OK) {
+                char *name;
+                if (p->token == TK_STRING && !p->binary) {
+                    size_t size;
+                    name = string_literal(p, &size);
+                } else name = identifier(p);
+                if (p->status != DB_OK) return;
+                if (!s->cursor_name && strcmp(name, "$user") && strcmp(name, "pg_catalog")) s->cursor_name = name;
+                if (p->token != TK_COMMA) break;
+                advance(p);
+            }
+            if (p->status == DB_OK && !s->cursor_name) {
+                s->kind = ST_MAINTENANCE;
+                s->cursor_flags = 3;
+            }
+            return;
+        }
+        if (keyword(p, "names") || keyword(p, "charset") ||
+            (keyword(p, "character") && followed_by(p, TK_END, "set"))) {
+            /* MySQL's SET NAMES and SET CHARACTER SET: text is UTF-8 here. */
+            while (p->status == DB_OK && p->token != TK_END && p->token != TK_SEMI) advance(p);
+            s->kind = ST_MAINTENANCE;
+            s->cursor_flags = 3;
+            return;
+        }
+        if (p->token == TK_NAME && !p->quoted && (followed_by(p, TK_EQ, NULL) || followed_by(p, TK_END, "to"))) {
+            /* SET name TO | = value: a PostgreSQL or MySQL session setting
+             * (client_encoding, application_name, statement_timeout, ...),
+             * accepted with nothing to change. */
+            advance(p);
+            if (!take_keyword(p, "to")) expect(p, TK_EQ);
+            while (p->status == DB_OK && p->token != TK_END && p->token != TK_SEMI) advance(p);
+            s->kind = ST_MAINTENANCE;
+            s->cursor_flags = 3;
+            return;
         }
         if (take_keyword(p, "schema")) {
             /* SET SCHEMA 'name' | name (19.6): the default schema. */
@@ -12587,6 +14035,7 @@ static void merge_statement(parser_t *p)
         rid->qualifier = join.alias;
         merge_column(p, rid);
     }
+    p->merge_target = m;
     while (p->status == DB_OK && take_keyword(p, "when")) {
         memset(&clause, 0, sizeof(clause));
         clause.offset = p->start;
@@ -12602,6 +14051,7 @@ static void merge_statement(parser_t *p)
         }
         if (ds_vec_push(&m->merge_clauses, &clause) != DS_OK) p->status = db_alloc_error(m->db);
     }
+    p->merge_target = NULL;
     if (p->status == DB_OK && !ds_vec_size(&m->merge_clauses))
         parse_fail(p, DB_SYNTAX, "MERGE needs a WHEN clause");
     p->stmt = m;
@@ -15174,6 +16624,8 @@ static void parse_statement(parser_t *pp)
             if (take_keyword(&p, "global")) { expect_keyword(&p, "temporary"); stmt->temporary = 1; }
             else if (take_keyword(&p, "local")) { expect_keyword(&p, "temporary"); stmt->temporary = 2; }
             else if (take_keyword(&p, "temporary") || take_keyword(&p, "temp")) stmt->temporary = 3;
+            /* PostgreSQL's UNLOGGED: every table is logged here. */
+            else if (!take_keyword(&p, "unlogged")) take_keyword(&p, "logged");
             /* The standard empties a temporary table at COMMIT unless told
              * otherwise; TEMP tables keep their rows, as elsewhere. */
             stmt->on_commit_delete = stmt->temporary == 1 || stmt->temporary == 2;
