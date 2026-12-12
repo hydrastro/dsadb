@@ -27,6 +27,8 @@ static db_status_t io_error(db_stmt_t *s)
  * EOF inside a run always signals an I/O error. */
 #define RUN_END 255
 #define FIXED_CHAR_TAG 254
+/* A string under a collation (F690): its tag byte follows. */
+#define COLLATED_TAG 253
 
 static db_status_t new_tape(db_stmt_t *s, FILE **out)
 {
@@ -98,6 +100,9 @@ static int write_row(FILE *f, const db_value_t *row, size_t width)
     for (i = 0; i < width; i++) {
         int tag;
         tag = row[i].type == DB_TEXT && row[i].u.basic.integer ? FIXED_CHAR_TAG : (int)row[i].type;
+        if (db_collation_tag(&row[i])) {
+            if (fputc(COLLATED_TAG, f) == EOF || fputc(db_collation_tag(&row[i]), f) == EOF) return 0;
+        }
         if (fputc(tag, f) == EOF) return 0;
         if (db_is_string(row[i].type)) {
             if (fwrite(&row[i].u.basic.text.size, sizeof(size_t), 1, f) != 1) return 0;
@@ -128,6 +133,13 @@ static db_status_t read_row(db_stmt_t *s, FILE *f, db_value_t *row, db_text_bloc
     for (i = 0; i < s->result_width; i++) {
         if (i) type = fgetc(f);
         db_value_clear(&row[i]);
+        if (type == COLLATED_TAG) {
+            int collation;
+            collation = fgetc(f);
+            type = fgetc(f);
+            if (collation == EOF || type == EOF) return io_error(s);
+            row[i].zone = (short)(DB_COLLATE_TAG | collation);
+        }
         if (type == FIXED_CHAR_TAG) {
             type = DB_TEXT;
             row[i].u.basic.integer = 1;
@@ -292,7 +304,9 @@ int db_radix_keys(db_keyed_t *items, size_t n, db_keyed_t *scratch, const size_t
             else if (v->type == DB_INTEGER && type == DB_INTEGER) {
                 key = (unsigned long)(v->u.basic.integer - DB_INTEGER_MIN) + 1UL;
                 if (descending[k]) key = top - key;
-            } else if ((v->type == DB_TEXT || v->type == DB_BINARY) && (int)v->type == type) {
+            } else if ((v->type == DB_TEXT || v->type == DB_BINARY) && (int)v->type == type &&
+                       !db_collation_tag(v)) {
+                /* Bytes order a string only under the default collation. */
                 const unsigned char *bytes;
                 size_t length, j;
                 bytes = (const unsigned char *)v->u.basic.text.data;

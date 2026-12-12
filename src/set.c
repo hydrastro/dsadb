@@ -11,6 +11,7 @@ db_status_t db_set_types(db_stmt_t *s, db_set_t *node)
         for (i = 0; i < node->width; i++) {
             p = (db_projection_t *)ds_vec_at(&node->input->projections, i);
             node->types[i] = node->input->values_query ? p->values_type : p->program->type;
+            node->collations[i] = (unsigned char)(node->input->values_query ? 0 : db_program_collation(p->program));
         }
         return DB_OK;
     }
@@ -19,6 +20,8 @@ db_status_t db_set_types(db_stmt_t *s, db_set_t *node)
     status = db_set_types(s, node->right);
     if (status != DB_OK) return status;
     for (i = 0; i < node->width; i++) {
+        node->collations[i] = node->left->collations[node->left_map ? node->left_map[i] : i];
+        if (!node->collations[i]) node->collations[i] = node->right->collations[node->right_map ? node->right_map[i] : i];
         node->types[i] = node->left->types[node->left_map ? node->left_map[i] : i];
         if (!db_unify_types(&node->types[i], node->right->types[node->right_map ? node->right_map[i] : i]))
             return db_fail(s->db, DB_TYPE, 0, "incompatible set operation column types");
@@ -113,7 +116,11 @@ static db_status_t operand(db_stmt_t *s, db_set_t *node, db_set_t *child)
         for (i = 0; i < node->width; i++) moved[i] = s->set_row[map[i]];
         memcpy(s->set_row, moved, node->width * sizeof(*moved));
     }
-    for (i = 0; i < node->width; i++) db_widen(s->set_row + i, node->types[i]);
+    for (i = 0; i < node->width; i++) {
+        db_widen(s->set_row + i, node->types[i]);
+        if (node->collations[i] && s->set_row[i].type == DB_TEXT)
+            s->set_row[i].zone = (short)(DB_COLLATE_TAG | node->collations[i]);
+    }
     return DB_ROW;
 }
 

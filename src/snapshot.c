@@ -28,7 +28,8 @@ enum column_flags {
     COLUMN_SMALLINT = 16,
     COLUMN_DEFAULT = 32,
     COLUMN_CLOCK_DEFAULT = 64,
-    COLUMN_CHECKS = 128            /* First column only: CHECK sources follow defaults. */
+    COLUMN_CHECKS = 128,           /* First column only: CHECK sources follow defaults. */
+    COLUMN_COLLATED = 128          /* A change log's column only: its collation byte follows. */
 };
 #define COLUMN_DOMAIN 128          /* In the type byte: a domain name and a byte follow the column. */
 #define CHECK_TEXT_LIMIT 1048576UL
@@ -328,6 +329,15 @@ static void parent_columns_at(snapshot_stream_t *s, const db_foreign_key_t *fk, 
     }
 }
 
+/* Columns under a collation other than the default (F690). */
+static size_t collated_columns(const db_table_t *table)
+{
+    size_t i, n;
+    for (i = n = 0; i < ds_vec_size(&table->columns); i++)
+        n += ((db_column_t *)ds_vec_at((ds_vec_t *)&table->columns, i))->collation != 0;
+    return n;
+}
+
 static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, int full_image,
                         db_change_t *creation)
 {
@@ -350,7 +360,8 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
                    (col->smallint ? COLUMN_SMALLINT : 0) | (col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0) |
                    (!i && (ds_vec_size(&table->checks) || ds_vec_size(&table->uniques) || table->identity ||
                            ds_vec_size(&table->generated) || ds_vec_size(&table->foreign_keys) ||
-                           ds_vec_size(&table->indexes) || table->primary_name || table->period_name) ?
+                           ds_vec_size(&table->indexes) || table->primary_name || table->period_name ||
+                           collated_columns(table)) ?
                           COLUMN_CHECKS : 0));
         if (db_base_type(col->type) == DB_DECIMAL || db_is_interval(db_base_type(col->type))) {
             write_byte(s,col->precision); write_byte(s,col->scale);
@@ -367,7 +378,7 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
     }
     if (ds_vec_size(&table->checks) || ds_vec_size(&table->uniques) || table->identity ||
         ds_vec_size(&table->generated) || ds_vec_size(&table->foreign_keys) || ds_vec_size(&table->indexes) ||
-        table->primary_name || table->period_name) {
+        table->primary_name || table->period_name || collated_columns(table)) {
         db_check_t *check;
         db_unique_t *u;
         size_t j;
@@ -375,7 +386,7 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
                      (table->identity ? 1UL << 24 : 0) | (ds_vec_size(&table->generated) ? 1UL << 25 : 0) |
                      (ds_vec_size(&table->foreign_keys) ? 1UL << 26 : 0) |
                      (ds_vec_size(&table->indexes) ? 1UL << 27 : 0) | (table->primary_name ? 1UL << 28 : 0) |
-                     (table->period_name ? 1UL << 29 : 0));
+                     (table->period_name ? 1UL << 29 : 0) | (collated_columns(table) ? 1UL << 30 : 0));
         for (i = 0; i < ds_vec_size(&table->checks); i++) {
             check = (db_check_t *)ds_vec_at(&table->checks, i);
             write_name(s, check->name);
@@ -436,6 +447,16 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
             write_name(s, table->period_name);
             write_byte(s, (int)table->period_start);
             write_byte(s, (int)table->period_end);
+        }
+        if (collated_columns(table)) {
+            /* Bit 30: the collated columns, each with its collation. */
+            write_byte(s, (int)collated_columns(table));
+            for (i = 0; i < width; i++) {
+                col = (db_column_t *)ds_vec_at(&table->columns, i);
+                if (!col->collation) continue;
+                write_byte(s, (int)i);
+                write_byte(s, col->collation);
+            }
         }
     }
     write_u32(s, live);
@@ -2072,7 +2093,7 @@ static size_t read_checks(snapshot_stream_t *s, db_check_t *checks, char names[]
     *unique_count = (size_t)((word >> 16) & 0xFFUL);
     *has_identity = (int)(word >> 24);
     if ((!count && !*unique_count && !*has_identity) || count > DB_MAX_CHECKS ||
-        *unique_count > DB_MAX_UNIQUES || *has_identity > 63) {
+        *unique_count > DB_MAX_UNIQUES || *has_identity > 127) {
         corrupt(s); return 0;
     }
     for (i = 0; i < count; i++) {
@@ -2363,6 +2384,22 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
             cols[period_start].precision != cols[period_end].precision)) corrupt(s);
         for (i = 0; s->status == DB_OK && i < width; i++) if (!strcmp(names[i], period_name)) corrupt(s);
     }
+    /* Bit 30: collated columns, in increasing order. */
+    if ((has_identity & 64) && s->status == DB_OK) {
+        size_t n, column, last;
+        int collation;
+        n = (size_t)read_byte(s);
+        if (!n || n > (size_t)width) corrupt(s);
+        for (k = 0, last = 0; s->status == DB_OK && k < n; k++) {
+            column = (size_t)read_byte(s);
+            collation = read_byte(s);
+            if (s->status != DB_OK) break;
+            if (column >= (size_t)width || (k && column <= last) || collation <= 0 ||
+                collation >= DB_COLLATIONS || db_base_type(cols[column].type) != DB_TEXT) { corrupt(s); break; }
+            cols[column].collation = collation;
+            last = column;
+        }
+    }
     for (k = 0; s->status == DB_OK && k < unique_count; k++) {
         if (uniques[k].overlaps && !(has_identity & 32)) corrupt(s);
         if (!uniques[k].primary) continue;
@@ -2463,7 +2500,9 @@ static void write_column_def(snapshot_stream_t *s, const db_column_t *col, const
     write_byte(s, col->not_null | (col->primary << 1) |
                (col->fixed_char ? COLUMN_CHAR : col->char_limit ? COLUMN_VARCHAR : 0) |
                (col->smallint ? COLUMN_SMALLINT : 0) |
-               (col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0));
+               (col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0) |
+               (col->collation ? COLUMN_COLLATED : 0));
+    if (col->collation) write_byte(s, col->collation);
     if (db_base_type(col->type) == DB_DECIMAL || db_is_interval(db_base_type(col->type))) {
         write_byte(s, col->precision); write_byte(s, col->scale);
     } else if (db_zoneless(db_base_type(col->type)) == DB_TIME ||
@@ -2492,6 +2531,11 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
     col->has_default = col->clock_default || (flags & COLUMN_DEFAULT) != 0;
     col->fixed_char = (flags & COLUMN_CHAR) != 0;
     type = db_base_type(type);
+    if (flags & COLUMN_COLLATED) {
+        col->collation = read_byte(s);
+        if (s->status != DB_OK) return;
+        if (col->collation <= 0 || col->collation >= DB_COLLATIONS || type != DB_TEXT) { corrupt(s); return; }
+    }
     if ((col->smallint && type != DB_INTEGER) ||
         (col->clock_default && !db_is_temporal(col->type) && col->type != DB_TEXT)) {
         corrupt(s); return;

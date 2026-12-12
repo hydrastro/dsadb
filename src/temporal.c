@@ -663,6 +663,97 @@ static void timestamp_diff(db_time_unit_t unit, const db_value_t *args, db_value
     }
 }
 
+/* Oracle's ADD_MONTHS: the date n months on, its time kept; the last day
+ * of a month, or a day past the end of the new month, becomes the new
+ * month's last day. */
+static db_status_t add_months(db_t *db, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_temporal_t v;
+    long y, m, d, total, months;
+    v = args[0].u.temporal;
+    decode_date(v.day, &y, &m, &d);
+    months = args[1].u.basic.integer;
+    if (months > 120000L || months < -120000L) goto range;
+    total = y * 12 + (m - 1) + months;
+    if (total < 12 || total > 9999L * 12 + 11) goto range;
+    if (d == month_days(y, (int)m) || d > month_days(total / 12, (int)(total % 12 + 1)))
+        d = month_days(total / 12, (int)(total % 12 + 1));
+    if (!encode_date(total / 12, total % 12 + 1, d, &v.day)) goto range;
+    *out = db_temporal_part(args[0].type, v);
+    return DB_OK;
+range:
+    return db_fail(db, DB_RANGE, ins->offset, "ADD_MONTHS exceeds years 0001 through 9999");
+}
+
+/* Oracle's MONTHS_BETWEEN (a, b): whole months when the days of the month
+ * are equal or both last days, else the difference with the rest in 31sts
+ * of a month. */
+static void months_between(const db_value_t *args, db_value_t *out)
+{
+    long y1, m1, d1, y2, m2, d2;
+    double months;
+    const db_temporal_t *a, *b;
+    a = &args[0].u.temporal;
+    b = &args[1].u.temporal;
+    decode_date(a->day, &y1, &m1, &d1);
+    decode_date(b->day, &y2, &m2, &d2);
+    months = (double)((y1 - y2) * 12 + (m1 - m2));
+    if (d1 != d2 && !(d1 == month_days(y1, (int)m1) && d2 == month_days(y2, (int)m2)))
+        months += ((double)(d1 - d2) + ((double)(a->second - b->second) +
+                                        (double)(a->microsecond - b->microsecond) / 1e6) / 86400.0) / 31.0;
+    db_value_clear(out);
+    out->type = DB_DOUBLE;
+    out->u.real = months;
+}
+
+/* SQL Server's DATEDIFF (unit, a, b): the boundaries of the unit between
+ * a and b, so one second before midnight to midnight is a day. Weeks
+ * begin on Sunday. */
+static void datediff(db_time_unit_t unit, const db_value_t *args, db_value_t *out)
+{
+    const db_temporal_t *start, *end;
+    long y1, m1, d1, y2, m2, d2, days, part, high, low, per;
+    int negative;
+    negative = db_compare_values(args, args + 1) > 0;
+    start = &args[negative ? 1 : 0].u.temporal;
+    end = &args[negative ? 0 : 1].u.temporal;
+    db_value_clear(out);
+    out->type = DB_BIGINT;
+    if (unit <= UNIT_MONTH || unit == UNIT_WEEK) {
+        decode_date(start->day, &y1, &m1, &d1);
+        decode_date(end->day, &y2, &m2, &d2);
+        part = unit == UNIT_YEAR ? y2 - y1 : unit == UNIT_QUARTER ? (y2 * 4 + (m2 - 1) / 3) - (y1 * 4 + (m1 - 1) / 3) :
+               unit == UNIT_MONTH ? (y2 * 12 + m2) - (y1 * 12 + m1) : (end->day + 1) / 7 - (start->day + 1) / 7;
+        append_units(&out->u.num, 1, part);
+    } else {
+        days = end->day - start->day;
+        if (unit == UNIT_DAY) append_units(&out->u.num, 1, days);
+        else if (unit == UNIT_HOUR || unit == UNIT_MINUTE) {
+            per = unit == UNIT_HOUR ? 3600 : 60;
+            part = end->second / per - start->second / per;
+            if (part < 0) { part += 86400 / per; days--; }
+            append_units(&out->u.num, 1, days);
+            append_units(&out->u.num, 86400 / per, part);
+        } else {
+            /* Seconds, then the fraction's milliseconds or microseconds. */
+            high = end->second - start->second;
+            per = unit == UNIT_MILLISECOND ? 1000 : unit == UNIT_MICROSECOND ? 1000000 : 1;
+            low = per == 1000 ? end->microsecond / 1000 - start->microsecond / 1000 :
+                  per == 1000000 ? end->microsecond - start->microsecond : 0;
+            if (low < 0) { low += per; high--; }
+            if (high < 0) { high += 86400; days--; }
+            append_units(&out->u.num, 1, days);
+            append_units(&out->u.num, 86400, high);
+            if (per > 1) append_units(&out->u.num, per, low);
+        }
+    }
+    if (negative) {
+        size_t i;
+        for (i = 0; i < sizeof(out->u.num.pair); i++)
+            if (out->u.num.pair[i]) { out->u.num.negative = 1; break; }
+    }
+}
+
 /* AT TIME ZONE z (6.33): the same instant in zone z, an INTERVAL HOUR TO
  * MINUTE or text such as '+02:00' or 'UTC'; AT LOCAL: in the session's
  * zone. A datetime without a zone is first read in the session's zone. */
@@ -716,6 +807,15 @@ db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
         return DB_OK;
     }
     if (ins->op == OP_TIMESTAMPADD) return timestamp_add(db,ins,args,out);
+    if (ins->op == OP_ADD_MONTHS) return add_months(db, ins, args, out);
+    if (ins->op == OP_MONTHS_BETWEEN) {
+        months_between(args, out);
+        return DB_OK;
+    }
+    if (ins->op == OP_DATEDIFF) {
+        datediff((db_time_unit_t)ins->value.u.basic.integer, args, out);
+        return DB_OK;
+    }
     if (ins->op == OP_TIMESTAMPDIFF) {
         timestamp_diff((db_time_unit_t)ins->value.u.basic.integer,args,out);
         return DB_OK;

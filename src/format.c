@@ -603,9 +603,50 @@ static db_status_t parse_number(db_stmt_t *s, const db_text_t *in, const db_text
     return db_parse_number(s->db, digits, n, negative, DB_DECIMAL, 0, out);
 }
 
+/* PostgreSQL's TO_HEX: lowercase hexadecimal, a negative INTEGER as its
+ * 32-bit two's complement and a negative BIGINT as its 64-bit one. */
+static db_status_t to_hex(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *x, db_value_t *out)
+{
+    static const char digits[] = "0123456789abcdef";
+    unsigned long n;
+    char buffer[32], *text;
+    size_t used;
+    int i;
+    if (x->type == DB_INTEGER) {
+        n = (unsigned long)x->u.basic.integer & 0xFFFFFFFFUL;
+    } else {
+        /* The BIGINT's digit pairs, from the most significant. */
+        n = 0;
+        for (i = DB_PRECISION / 2 - 1; i >= 0; i--) {
+            if (n > (~0UL - 99) / 100) goto range;
+            n = n * 100 + x->u.num.pair[i];
+        }
+        if (x->u.num.negative && n) {
+            if (sizeof(unsigned long) < 8) goto range;
+            n = ~n + 1;
+        }
+    }
+    used = 0;
+    do {
+        buffer[used++] = digits[n & 15];
+        n >>= 4;
+    } while (n);
+    text = (char *)db_text_alloc(s, used + 1);
+    if (!text) return db_alloc_error(s->db);
+    for (i = 0; i < (int)used; i++) text[i] = buffer[used - 1 - i];
+    text[used] = '\0';
+    out->type = DB_TEXT;
+    out->u.basic.text.data = text;
+    out->u.basic.text.size = used;
+    return DB_OK;
+range:
+    return db_fail(s->db, DB_RANGE, ins->offset, "TO_HEX value out of range");
+}
+
 db_status_t db_format_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
 {
     db_value_clear(out);
+    if (ins->op == OP_TO_HEX) return args[0].type == DB_NULL ? DB_OK : to_hex(s, ins, &args[0], out);
     if (args[0].type == DB_NULL || args[1].type == DB_NULL) return DB_OK;
     if (ins->op == OP_TO_CHAR) {
         if (db_is_temporal(args[0].type)) return format_datetime(s, &args[0], &args[1].u.basic.text, out);

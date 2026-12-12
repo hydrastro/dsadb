@@ -1,3 +1,44 @@
+# 0.99.7 — collations, statements from other engines
+
+- Collations (SQL:2023 F690): `COLLATE name` on columns, domains, ALTER
+  COLUMN TYPE, ADD COLUMN and expressions, with UCS_BASIC (the default),
+  NOCASE, NOACCENT, RTRIM and UNICODE, and other engines' names for them
+  (`"C"`, `POSIX`, `BINARY`, `utf8mb4_general_ci`, `und-u-ks-level2`,
+  `case_insensitive`, ...). A comparison takes an explicit collation,
+  else its left operand's, else its right operand's; string functions
+  keep their argument's. Comparisons, ORDER BY, DISTINCT, GROUP BY, MIN
+  and MAX, hash and nested-loop joins, IN, ANY, ALL and EXISTS,
+  correlated subqueries and their automatic indexes, set operations,
+  window partitions, CASE, LIKE (folded under NOCASE and NOACCENT),
+  UNIQUE constraints, primary keys, ON CONFLICT and foreign keys all
+  follow it; sorts that spill keep it. `CREATE COLLATION name FROM
+  collation` and PostgreSQL's `(provider = icu, locale = ...,
+  deterministic = ...)`, `DROP COLLATION [IF EXISTS]`;
+  information_schema.collations, character_sets,
+  collation_character_set_applicability and columns.collation_name.
+  Live databases, snapshots and the paged reader keep columns'
+  collations. tests/collations.py compares ASCII text under NOCASE,
+  RTRIM and BINARY with SQLite (2,100 rows, 47 query shapes) and Unicode
+  text under NOCASE, NOACCENT and UNICODE with Python models.
+- `x::type`; the type names int2, int4, int8, tinyint, mediumint,
+  timestamptz and timetz.
+- `SELECT TOP n [PERCENT] [WITH TIES]`; `DIV` and `MOD` operators.
+- Oracle's DECODE (NULL matches NULL), ADD_MONTHS and MONTHS_BETWEEN;
+  SQL Server's DATEADD and DATEDIFF (boundaries crossed); MySQL's
+  DATEDIFF(a, b), DATE_ADD, DATE_SUB, ADDDATE, SUBDATE, DAYOFWEEK,
+  WEEKDAY, DAYOFMONTH, WEEKOFYEAR, DAYNAME and MONTHNAME; TO_HEX.
+- CONCAT and CONCAT_WS of values of any type, and `||` with one string
+  side.
+- GENERATE_SERIES of dates and timestamps by an interval.
+- PostgreSQL's STRING_TO_ARRAY, ARRAY_TO_STRING, ARRAY_POSITION,
+  ARRAY_LENGTH, ARRAY_UPPER, ARRAY_LOWER, ARRAY_APPEND, ARRAY_PREPEND and
+  ARRAY_CAT.
+- CREATE USER, DROP USER, ALTER USER and ALTER ROLE (`'name'@'host'`,
+  IF [NOT] EXISTS, login options accepted); ANALYZE, CLUSTER and OPTIMIZE
+  TABLE; CREATE INDEX CONCURRENTLY ... INCLUDE (...) WITH (...).
+- tests/compat.py compares DATEDIFF, ADD_MONTHS, MONTHS_BETWEEN, TO_HEX
+  and TOP with Python models.
+
 # 0.99.6 — format models, UUIDs, branch-free CASE, faster grouping
 
 - Format models (Oracle's and PostgreSQL's): `TO_CHAR(datetime, fmt)`

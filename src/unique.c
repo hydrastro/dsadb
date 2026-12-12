@@ -5,6 +5,28 @@
  * Callers keep the maps in step with the primary-key map: entries are
  * removed while a slot still holds the row they were made from. */
 
+void db_unique_tag(const db_unique_t *u, db_value_t *key)
+{
+    size_t i;
+    if (!u->collated) return;
+    for (i = 0; i < u->count; i++)
+        if (u->collations[i] && key[i].type == DB_TEXT) key[i].zone = (short)(DB_COLLATE_TAG | u->collations[i]);
+}
+
+/* The key cells under the columns' collations, so that strings equal
+ * under them are one key (F690). */
+static void unique_collations(db_unique_t *u, const db_table_t *t)
+{
+    db_column_t *col;
+    size_t i;
+    u->collated = 0;
+    for (i = 0; i < u->count; i++) {
+        col = (db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, u->columns[i]);
+        u->collations[i] = (unsigned char)(col->type == DB_TEXT ? col->collation : 0);
+        if (u->collations[i]) u->collated = 1;
+    }
+}
+
 static int unique_key(const db_unique_t *u, const db_value_t *row, db_value_t *key)
 {
     size_t i;
@@ -13,6 +35,7 @@ static int unique_key(const db_unique_t *u, const db_value_t *row, db_value_t *k
         key[i] = row[u->columns[i]];
         if (key[i].type == DB_NULL && !u->nulls_not_distinct) return 0;
     }
+    if (u->collated) db_unique_tag(u, key);
     return 1;
 }
 
@@ -37,6 +60,7 @@ db_status_t db_unique_add(db_t *db, db_table_t *t, const char *name, const size_
     u->index = (flags >> 1) & 1;
     u->primary = (flags >> 2) & 1;
     u->overlaps = (flags >> 3) & 1;
+    unique_collations(u, t);
     u->name = db_copy(db, name, strlen(name));
     status = u->name ? db_tuple_map_db(db, &u->map, &u->count, sizeof(size_t)) : db_alloc_error(db);
     if (status == DB_OK && ds_vec_push(&t->uniques, &u) != DS_OK) {
@@ -239,6 +263,7 @@ db_status_t db_unique_fill(db_t *db, db_table_t *t, db_unique_t *u)
     db_value_t key[DB_MAX_COLUMNS], *row;
     size_t pos;
     ds_status_t rc;
+    unique_collations(u, t);
     if (ds_swiss_map_reserve(&u->map, ds_vec_size(&t->rows) - t->holes) != DS_OK) return db_alloc_error(db);
     for (pos = 0; pos < ds_vec_size(&t->rows); pos++) {
         row = db_slot(t, pos)->row;

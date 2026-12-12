@@ -149,6 +149,27 @@ LATERAL, correlation, typing and planning from the derived-table code;
 supporting it needed derived tables to read enclosing queries, which the
 standard allowed all along.
 
+## Collations
+
+A collation travels with the value rather than the plan: a string's
+spare `zone` field (used only by zoned datetimes otherwise) holds a tag
+naming the collation and whether COLLATE was written. One comparison
+routine then serves every operator, sort, hash and key, and the
+standard's derivation rules reduce to "explicit, else left, else right"
+at the moment two tagged values meet. Stored cells carry no tags, so a
+collation change never rewrites rows and the snapshot format only
+records the column's collation; the plan re-tags a collated column
+where it reads it (an OP_COLLATE after the OP_COLUMN), and the handful
+of paths that read cells without a program (hash join keys, foreign-key
+and UNIQUE maps, automatic indexes, materialized subquery rows, set
+operation rows) tag them themselves. Secondary indexes stay
+byte-ordered and are not used for collated columns, which keeps index
+maintenance and the paged format unchanged; UNIQUE maps, which must
+decide duplicates under the collation, hash tagged keys. Fast paths that
+compare bytes (the radix sort, fast filter terms, INTEGER registers)
+check the tag and defer to the interpreter, so text under the default
+collation pays nothing.
+
 ## Procedures
 
 A procedure is stored as text, like a view or a function, and read again

@@ -96,6 +96,14 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     size_t i, first;
     int type, test, actual;
     op = ins->op;
+    if (op == OP_COLLATE) {
+        /* COLLATE applies to character strings (11.4, 6.31). */
+        actual = (int)args[0].u.basic.integer;
+        if (actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN)
+            return db_fail(s->db, DB_TYPE, ins->offset, "COLLATE applies to character strings");
+        *out = DB_TEXT;
+        return DB_OK;
+    }
     if (op == OP_GROUPING) { *out = DB_INTEGER; return DB_OK; }
     if (op == OP_DOMAIN) { *out = (int)args[0].u.basic.integer; return DB_OK; }
     if (op == OP_NORMALIZE || op == OP_IS_NORMALIZED) {
@@ -225,6 +233,25 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         if (actual != DB_DATE && actual != DB_TIMESTAMP && actual != DB_NULL && actual != DB_UNKNOWN)
             goto mismatch;
         *out = op == OP_LAST_DAY ? DB_DATE : op == OP_LEAP_YEAR ? DB_BOOLEAN : DB_INTEGER;
+        return DB_OK;
+    }
+    if (op == OP_TO_HEX) {
+        actual = (int)args[0].u.basic.integer;
+        if (actual != DB_INTEGER && actual != DB_BIGINT && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
+        *out = DB_TEXT;
+        return DB_OK;
+    }
+    if (op == OP_ADD_MONTHS || op == OP_MONTHS_BETWEEN || op == OP_DATEDIFF) {
+        for (i = 0; i < 2; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (actual == DB_NULL || actual == DB_UNKNOWN) continue;
+            if (op == OP_ADD_MONTHS && i == 1) {
+                if (actual != DB_INTEGER) goto mismatch;
+            } else if (actual != DB_DATE && actual != DB_TIMESTAMP) goto mismatch;
+        }
+        actual = (int)args[0].u.basic.integer;
+        *out = op == OP_MONTHS_BETWEEN ? DB_DOUBLE : op == OP_DATEDIFF ? DB_BIGINT :
+               actual == DB_TIMESTAMP ? DB_TIMESTAMP : DB_DATE;
         return DB_OK;
     }
     if (op >= OP_TO_CHAR && op <= OP_TO_NUMBER) {
@@ -416,6 +443,25 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
             *out = op == OP_HEX ? DB_TEXT : DB_BINARY;
             return DB_OK;
         }
+    }
+    if (op == OP_PIPE && ((int)args[0].u.basic.integer == DB_TEXT) != ((int)args[1].u.basic.integer == DB_TEXT)) {
+        /* PostgreSQL's text || value: the other side as CAST (x AS TEXT). */
+        actual = (int)args[(int)args[0].u.basic.integer == DB_TEXT ? 1 : 0].u.basic.integer;
+        if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_BINARY && !db_is_collection(actual) &&
+            actual != DB_PAIR) {
+            *out = DB_TEXT;
+            return DB_OK;
+        }
+    }
+    if (op == OP_CONCAT || op == OP_CONCAT_WS) {
+        /* CONCAT and CONCAT_WS take any values, as CAST (x AS TEXT) writes
+         * them; NULLs are left out. */
+        for (i = 0; i < ins->index; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (db_is_collection(actual) || actual == DB_PAIR) goto mismatch;
+        }
+        *out = DB_TEXT;
+        return DB_OK;
     }
     if (op >= OP_CONCAT && op <= OP_OVERLAY) {
         for (i=0;i<ins->index;i++) {
@@ -920,6 +966,35 @@ static db_status_t period_predicate(db_t *db, const db_instruction_t *ins, const
     return DB_OK;
 }
 
+/* Under a case- or accent-insensitive collation both sides of LIKE match
+ * folded, the escape character too (F690). */
+static db_status_t collated_like(db_stmt_t *stmt, const db_instruction_t *ins,
+                                 const db_value_t *args, db_value_t *out)
+{
+    db_value_t folded[3];
+    db_text_t escape;
+    db_status_t status;
+    int collation;
+    if (args[0].type != DB_TEXT || args[1].type != DB_TEXT || !(args[0].zone | args[1].zone))
+        return like(stmt->db, ins, args, out);
+    collation = db_collate_pick(db_collation_tag(&args[0]), db_collation_tag(&args[1]));
+    if (!db_collate_folds(collation)) return like(stmt->db, ins, args, out);
+    folded[0] = args[0];
+    folded[1] = args[1];
+    if (ins->index == 3) {
+        folded[2] = args[2];
+        if (args[2].type == DB_TEXT && args[2].u.basic.text.size == 1) {
+            status = db_collate_fold(stmt, collation, &args[2].u.basic.text, &escape);
+            if (status != DB_OK) return status;
+            if (escape.size == 1) folded[2].u.basic.text = escape;
+        }
+    }
+    status = db_collate_fold(stmt, collation, &args[0].u.basic.text, &folded[0].u.basic.text);
+    if (status == DB_OK) status = db_collate_fold(stmt, collation, &args[1].u.basic.text, &folded[1].u.basic.text);
+    if (status != DB_OK) return status;
+    return like(stmt->db, ins, folded, out);
+}
+
 db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
                       const db_value_t *args, db_value_t *out)
 {
@@ -931,10 +1006,16 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     db = stmt->db;
     op = ins->op;
     db_value_clear(out);
+    if (op == OP_COLLATE) {
+        /* expr COLLATE name: the value under the collation. */
+        *out = args[0];
+        if (out->type == DB_TEXT) out->zone = (short)(DB_COLLATE_TAG | ins->value.u.basic.integer);
+        return DB_OK;
+    }
     if (op == OP_SUBSTRING || op == OP_LIKE || op == OP_ILIKE) {
         /* Common string functions, NULL on a NULL argument as below. */
         for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
-        return op == OP_SUBSTRING ? substring(db, ins, args, out) : like(db, ins, args, out);
+        return op == OP_SUBSTRING ? substring(db, ins, args, out) : collated_like(stmt, ins, args, out);
     }
     if (op >= OP_ARRAY && op <= OP_ARRAY_ASSIGN) return db_collection_function(stmt, ins, args, out);
     if (op == OP_PIPE && (db_is_collection(args[0].type) || db_is_collection(args[1].type) ||
@@ -1103,7 +1184,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     if (op >= OP_SQRT && op <= OP_PI) return db_math_function(db, ins, args, out);
     if (op == OP_RANDOM || op == OP_UUID || op == OP_MD5 || op == OP_SHA256)
         return db_digest_function(stmt, ins, args, out);
-    if (op >= OP_TO_CHAR && op <= OP_TO_NUMBER) return db_format_function(stmt, ins, args, out);
+    if (op >= OP_TO_CHAR && op <= OP_TO_HEX) return db_format_function(stmt, ins, args, out);
     if (op == OP_PAIR) {
         out->type = (db_type_t)DB_PAIR;
         out->u.pair.y = db_to_double(&args[0]);
@@ -1328,7 +1409,7 @@ bad_boolean:
         return DB_OK;
     }
     if (op == OP_POSITION) return text_position(db, ins, args, out);
-    if (op == OP_ILIKE || op == OP_LIKE) return like(db, ins, args, out);
+    if (op == OP_ILIKE || op == OP_LIKE) return collated_like(stmt, ins, args, out);
     if (op == OP_SUBSTRING_SIMILAR) {
         if (args[2].u.basic.text.size != 1)
             return db_fail(db, DB_RANGE, ins->offset, "SUBSTRING SIMILAR ESCAPE requires one byte");

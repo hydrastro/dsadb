@@ -73,6 +73,7 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
                 found = 1;
                 expr->index = start + i;
                 expr->value.type = column->type;
+                expr->collation = column->type == DB_TEXT ? column->collation : 0;
                 /* ARRAY_MAX_CARDINALITY reads the declared maximum. */
                 if (db_is_collection(column->type)) expr->value.u.cast.cardinality = column->cardinality;
             }
@@ -132,6 +133,7 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
             (x->value.u.row_test.width != y->value.u.row_test.width ||
              x->value.u.row_test.comparison != y->value.u.row_test.comparison)) return 0;
         if ((x->op == OP_ROW_COMPARE || x->op == OP_ANY_VALUES || x->op == OP_ALL_VALUES || x->op == OP_TIMESTAMPADD || x->op == OP_TIMESTAMPDIFF ||
+             x->op == OP_COLLATE || x->op == OP_DATEDIFF ||
              (x->op >= OP_LIKE_REGEX && x->op <= OP_SAMPLE) || x->op == OP_TRIM || x->op == OP_LTRIM ||
              x->op == OP_NORMALIZE || x->op == OP_IS_NORMALIZED || x->op == OP_PERIOD_PREDICATE ||
              x->op == OP_RTRIM || x->op == OP_POSITION || x->op == OP_SUBSTRING || x->op == OP_OVERLAY) &&
@@ -715,6 +717,15 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
     ins.index = expr->index;
     ins.offset = expr->offset;
     if (ds_vec_push(&program->code, &ins) != DS_OK) return db_alloc_error(s->db);
+    if (expr->op == OP_COLUMN && expr->collation) {
+        /* A column with a collation: its values compare under it (an
+         * implicit collation, 6.31). */
+        memset(&ins.value, 0, sizeof(ins.value));
+        ins.op = OP_COLLATE;
+        ins.index = 1;
+        ins.value.u.basic.integer = expr->collation;
+        if (ds_vec_push(&program->code, &ins) != DS_OK) return db_alloc_error(s->db);
+    }
     return DB_OK;
 }
 
@@ -1402,7 +1413,7 @@ static db_status_t plan_join_filters(db_stmt_t *s)
 /* Every conjunct must hold. A lookup can narrow candidates while the
  * complete predicate still checks residual conditions and LEFT JOIN matches. */
 db_status_t db_join_add_key(db_stmt_t *s, db_join_t *join, size_t left, size_t right,
-                            int nulls_match, size_t merged, db_type_t merged_type)
+                            int nulls_match, size_t merged, db_type_t merged_type, int collation)
 {
     db_join_key_t *key;
     mark_page_column(s, left);
@@ -1426,6 +1437,7 @@ db_status_t db_join_add_key(db_stmt_t *s, db_join_t *join, size_t left, size_t r
     key->nulls_match = nulls_match;
     key->merged = merged;
     key->merged_type = merged_type;
+    key->collation = collation;
     key->next = join->keys;
     join->keys = key;
     join->key_count++;
@@ -1635,7 +1647,8 @@ static db_status_t plan_computed_key(db_stmt_t *s, db_join_t *join, db_expr_t *e
     join->computed = computed;
     /* The hidden slots follow every join's columns: numbered after binding. */
     computed->slot = s->computed_slots++;
-    return db_join_add_key(s, join, DB_NONE - 1 - computed->slot, column->index - join->start, 0, DB_NONE, DB_NULL);
+    return db_join_add_key(s, join, DB_NONE - 1 - computed->slot, column->index - join->start, 0, DB_NONE, DB_NULL,
+                           column->collation);
 }
 
 static db_status_t plan_comparison(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
@@ -1678,7 +1691,8 @@ static db_status_t plan_comparison(db_stmt_t *s, db_join_t *join, db_expr_t *exp
     if (column->index < join->start) { column = expr->right; key = expr->left; }
     if (key->index >= join->start || column->index < join->start) return DB_OK;
     return db_join_add_key(s, join, key->index, column->index - join->start,
-                           expr->op == OP_NOT_DISTINCT, DB_NONE, DB_NULL);
+                           expr->op == OP_NOT_DISTINCT, DB_NONE, DB_NULL,
+                           key->collation ? key->collation : column->collation);
 }
 
 
@@ -2549,7 +2563,11 @@ static db_status_t plan_index(db_stmt_t *s)
     }
     for (i = 0; !s->unique_probe && i < ds_vec_size(&s->table->indexes); i++) {
         ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
-        if (covered(values, ix->columns, ix->count) && (!s->index_probe || ix->count > s->index_probe->count))
+        /* An index holds values as they are: none for a collated column. */
+        for (j = 0; j < ix->count; j++)
+            if (((db_column_t *)ds_vec_at(&s->table->columns, ix->columns[j]))->collation) break;
+        if (j == ix->count && covered(values, ix->columns, ix->count) &&
+            (!s->index_probe || ix->count > s->index_probe->count))
             s->index_probe = ix;
     }
     if (!s->unique_probe && !s->index_probe) return DB_OK;
@@ -2587,6 +2605,7 @@ static db_status_t plan_auto_index(db_stmt_t *s, db_expr_t *expr)
     }
     s->auto_column = column->index;
     s->auto_value = outer;
+    s->auto_column_left = column == expr->left;
     return DB_OK;
 }
 
@@ -3543,8 +3562,8 @@ db_status_t db_compile(db_stmt_t *s)
         s->plan = "CALL";
         return db_call_prepare(s);
     }
-    if (s->kind == ST_MATVIEW || s->kind == ST_COMMENT) {
-        s->plan = s->kind == ST_COMMENT ? "COMMENT" : "MATERIALIZED VIEW";
+    if (s->kind == ST_MATVIEW || s->kind == ST_COMMENT || s->kind == ST_COLLATION) {
+        s->plan = s->kind == ST_COMMENT ? "COMMENT" : s->kind == ST_COLLATION ? "COLLATION" : "MATERIALIZED VIEW";
         return DB_OK;
     }
     if (s->kind >= ST_BEGIN) {
@@ -3559,6 +3578,8 @@ db_status_t db_compile(db_stmt_t *s)
         if (s->kind == ST_SET_SCHEMA) s->plan = "SET SCHEMA";
         if (s->kind == ST_AUTHORIZATION) s->plan = "AUTHORIZATION";
         if (s->kind == ST_LOCK) s->plan = "LOCK TABLE";
+        if (s->kind == ST_MAINTENANCE) s->plan = s->cursor_flags == 1 ? "CLUSTER" : s->cursor_flags == 2 ? "OPTIMIZE" :
+                                                 "ANALYZE";
         if (s->kind >= ST_DECLARE_CURSOR && s->kind <= ST_MOVE_CURSOR) s->plan = "CURSOR";
         return DB_OK;
     }
@@ -3645,11 +3666,9 @@ db_status_t db_compile(db_stmt_t *s)
     }
     s->stack = (db_value_t *)db_calloc(s->db, s->nodes + 1, sizeof(db_value_t));
     if (!s->stack) return db_alloc_error(s->db);
-    status = s->left_refs ? bind_left_refs(s) : DB_OK;
-    if (status == DB_OK) status = bind_joins(s);
-    if (status == DB_OK && s->compound) status = bind_arm_refs(s);
-    if (status != DB_OK) return status;
     if (s->series) {
+        /* The bounds first: GENERATE_SERIES of DATEs or TIMESTAMPs yields
+         * their type, which the joins and projections then read. */
         for (i=0;i<3 && s->series->arg[i];i++) {
             size_t j;
             db_instruction_t *code;
@@ -3661,7 +3680,17 @@ db_status_t db_compile(db_stmt_t *s)
                     return db_fail(s->db,DB_TYPE,code[j].offset,"series bounds must be independent of input rows");
             s->series->program[i]=program;
         }
+        if (s->series->type == DB_INTEGER &&
+            (s->series->program[0]->type == DB_DATE || s->series->program[0]->type == DB_TIMESTAMP)) {
+            s->series->type = (db_type_t)s->series->program[0]->type;
+            ((db_column_t *)ds_vec_at(&s->table->columns, 0))->type = s->series->type;
+            s->series->temporal = 1;
+        }
     }
+    status = s->left_refs ? bind_left_refs(s) : DB_OK;
+    if (status == DB_OK) status = bind_joins(s);
+    if (status == DB_OK && s->compound) status = bind_arm_refs(s);
+    if (status != DB_OK) return status;
     if (s->star) {
         status = expand_star(s);
         if (status != DB_OK) return status;

@@ -1,3 +1,44 @@
+# Continuing from 0.99.6
+
+Collations (F690) ride on the values: a TEXT value whose `zone` is
+`DB_COLLATE_TAG | collation` (`DB_COLLATE_EXPLICIT` set for COLLATE
+written in the query) compares under that collation in
+`db_compare_values`, which picks an explicit tag, else the left
+operand's, else the right's (`db_collate_pick`); `tuple_hash` hashes
+tagged strings with `db_collate_hash`, so every tuple map (grouping,
+DISTINCT, set operations, hash joins) follows. string.c has the rules
+(`collate_reader`, `db_collate_compare`, `db_collate_fold` for LIKE);
+collate.c has the names, CREATE/DROP COLLATION (the hidden table
+".collations" maps a name to one of the five built-ins) and the
+information_schema enumeration. Tags are set by OP_COLLATE: an explicit
+one from the parser, and an implicit one that plan.c's `emit` adds after
+an OP_COLUMN of a collated column (`db_expr_t.collation`, set when a
+name binds). Programs whose result keeps an argument's tag call
+`result_collation` (value.c). Stored cells never carry tags
+(`db_copy_cell` clears them); materialized subqueries get their
+columns' tags back (`tag_derived`), set operations tag each row from
+their arms' projections (`db_set_t.collations`), spilled rows write the
+tag, and UNIQUE maps tag keys with their columns' collations
+(`db_unique_tag`). Places that read raw cells tag them: hash join keys
+(`db_join_key_t.collation`), foreign-key lookups (`tag_parent_keys`,
+reference.c), automatic indexes of correlated subqueries (sorted under
+the collation the probe needs, `auto_wanted`), and ANY/ALL over a
+subquery (`sort_subquery` re-sorts when the operand's collation differs).
+Secondary indexes hold raw values: plan_index skips an index with a
+collated column, `db_index_key_usable` refuses tagged keys, a UNIQUE
+probe whose key has another collation scans, and the radix sort and
+fast filter terms leave tagged strings to the interpreter. Snapshots
+keep a table's collated columns in bit 30 of its constraint word, and
+change-log column definitions with flag 128 and a collation byte.
+
+The compatibility batch is mostly sql.c rewriting into existing ops
+(`foreign_call`, `cast_target`, `top_clause`, `maintenance_statement`),
+with new ops OP_TO_HEX (format.c), OP_ADD_MONTHS, OP_MONTHS_BETWEEN and
+OP_DATEDIFF (temporal.c), and OP_STRING_TO_ARRAY, OP_ARRAY_TO_STRING and
+OP_ARRAY_POSITION (collection.c). GENERATE_SERIES of dates and
+timestamps types its column from the compiled first argument and steps
+with `db_series_step` (db_apply OP_ADD).
+
 # Continuing from 0.99.5
 
 Format models are src/format.c (`db_format_function`, ops OP_TO_CHAR,

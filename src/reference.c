@@ -421,6 +421,7 @@ static int parent_has(const db_foreign_key_t *fk, const db_value_t *key)
         for (k = 0; fk->parent_columns[k] != u->columns[j]; k++) {}
         tuple[j] = key[k];
     }
+    db_unique_tag(u, tuple);
     return ds_swiss_map_contains(&u->map, tuple);
 }
 
@@ -626,6 +627,30 @@ static db_status_t acted_row(db_t *db, db_table_t *child, const db_foreign_key_t
     return DB_OK;
 }
 
+/* Keys compare under the parent key's collations (F690). */
+static void tag_parent_keys(const db_foreign_key_t *fk, db_value_t *key)
+{
+    db_column_t *col;
+    size_t j;
+    if (!fk->parent) return;
+    for (j = 0; j < fk->count; j++) {
+        if (key[j].type != DB_TEXT) continue;
+        col = (db_column_t *)ds_vec_at(&fk->parent->columns, fk->parent_columns[j]);
+        if (col->collation) key[j].zone = (short)(DB_COLLATE_TAG | col->collation);
+    }
+}
+
+/* 1 when the parent key compares as the referencing columns do. */
+static int same_collations(const db_table_t *child, const db_foreign_key_t *fk)
+{
+    size_t j;
+    if (!fk->parent) return 1;
+    for (j = 0; j < fk->count; j++)
+        if (((db_column_t *)ds_vec_at((ds_vec_t *)&fk->parent->columns, fk->parent_columns[j]))->collation !=
+            ((db_column_t *)ds_vec_at((ds_vec_t *)&child->columns, fk->columns[j]))->collation) return 0;
+    return 1;
+}
+
 static int slot_order(const void *a, const void *b)
 {
     size_t x, y;
@@ -664,14 +689,18 @@ static db_status_t child_candidates(db_t *db, db_table_t *child, const db_foreig
     ix = NULL;
     u = NULL;
     for (i = 0; !ix && i < ds_vec_size(&child->indexes); i++) {
+        size_t c;
         ix = *(db_index_t **)ds_vec_at(&child->indexes, i);
         if (!same_columns(ix->columns, ix->count, fk, order)) ix = NULL;
+        /* An index holds values as they are: not for collated columns. */
+        for (c = 0; ix && c < ix->count; c++)
+            if (((db_column_t *)ds_vec_at(&child->columns, ix->columns[c]))->collation) ix = NULL;
     }
     for (i = 0; !ix && !u && i < ds_vec_size(&child->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&child->uniques, i);
         if (u->overlaps || !same_columns(u->columns, u->count, fk, order)) u = NULL;
     }
-    if ((!ix && !u) || child->disk) return DB_OK;
+    if ((!ix && !u) || child->disk || !same_collations(child, fk)) return DB_OK;
     *scan = 0;
     capacity = count + 16;
     slots = (size_t *)db_alloc(db, capacity * sizeof(size_t));
@@ -680,6 +709,7 @@ static db_status_t child_candidates(db_t *db, db_table_t *child, const db_foreig
         for (j = 0; j < fk->count; j++) key[j] = keys[2 * r * fk->count + order[j]];
         slot = NULL;
         if (u) {
+            db_unique_tag(u, key);
             slot = (size_t *)ds_swiss_map_get(&u->map, key);
             found = slot != NULL;
         } else found = db_index_find(ix, child, key, NULL, 0);
@@ -729,7 +759,10 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
         return db_alloc_error(db);
     }
     for (r = 0; r < count; r++) {
-        rc = ds_swiss_map_insert(&removed, keys + 2 * r * fk->count, &r);
+        db_value_t tagged[DB_MAX_COLUMNS];
+        memcpy(tagged, keys + 2 * r * fk->count, fk->count * sizeof(*tagged));
+        tag_parent_keys(fk, tagged);
+        rc = ds_swiss_map_insert(&removed, tagged, &r);
         if (rc != DS_OK && rc != DS_EXISTS) {
             ds_swiss_map_destroy(&removed);
             return db_alloc_error(db);
@@ -759,6 +792,7 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
         pos = scan ? at : candidates[at];
         slot = db_slot(child, pos);
         if (!slot->row || row_key(fk, slot->row, 1, key) <= 0) continue;
+        tag_parent_keys(fk, key);
         hit = (size_t *)ds_swiss_map_get(&removed, key);
         if (!hit) continue;
         if (action == REF_NO_ACTION || action == REF_RESTRICT) { status = parent_violation(db, fk, child); break; }

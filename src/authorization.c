@@ -641,7 +641,10 @@ static db_status_t create_role(db_stmt_t *s, struct db_auth_cache *c)
     db = s->db;
     name = s->grant->names[0];
     if (reserved_name(name)) return db_fail(db, DB_CONSTRAINT, 0, "a role cannot have that name");
-    if (find_role(c, name)) return db_fail(db, DB_CONSTRAINT, 0, "role already exists");
+    if (find_role(c, name)) {
+        if (s->grant->if_exists) return DB_OK;
+        return db_fail(db, DB_CONSTRAINT, 0, "role already exists");
+    }
     status = DB_OK;
     creator = grantor_of(db, s->grant->granted_by, &status);
     if (status != DB_OK) return status;
@@ -689,7 +692,7 @@ static db_status_t drop_role(db_stmt_t *s, struct db_auth_cache *c)
     db_status_t status;
     db = s->db;
     name = s->grant->names[0];
-    if (!find_role(c, name)) return db_fail(db, DB_NOT_FOUND, 0, "unknown role");
+    if (!find_role(c, name)) return s->grant->if_exists ? DB_OK : db_fail(db, DB_NOT_FOUND, 0, "unknown role");
     session_ids(db, c, &ids);
     if (!administers(c, &ids, name))
         return db_fail(db, DB_DENIED, 0, "permission denied: dropping a role needs its ADMIN OPTION");
@@ -1116,6 +1119,10 @@ db_status_t db_authorization(db_stmt_t *s)
         switch (s->grant->action) {
         case AUTH_CREATE_ROLE: status = create_role(s, c); break;
         case AUTH_DROP_ROLE: status = drop_role(s, c); break;
+        case AUTH_CHECK_ROLE:
+            status = find_role(c, s->grant->names[0]) || s->grant->if_exists ? DB_OK :
+                     db_fail(s->db, DB_NOT_FOUND, 0, "unknown role");
+            break;
         case AUTH_GRANT: status = s->grant->roles ? grant_roles(s, c) : grant_privileges(s, c); break;
         default: status = revoke(s); break;
         }

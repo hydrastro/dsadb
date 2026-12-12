@@ -2382,6 +2382,13 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
         group = (db_group_key_t *)ds_vec_at(&s->groups, ins->index);
         ins = (db_instruction_t *)ds_vec_back(&group->program->code);
     }
+    if (ins->op == OP_COLLATE) {
+        /* The column takes the collation, implicitly (6.31), and the
+         * operand's length. */
+        out->collation = (int)(ins->value.u.basic.integer & 0x7F);
+        if (ins - 1 >= (db_instruction_t *)ds_vec_data(&p->program->code) &&
+            ((ins - 1)->op == OP_COLUMN || (ins - 1)->op == OP_CAST)) ins--;
+    }
     in = NULL;
     if (ins->op == OP_COLUMN) in = input_column(s, ins->index);
     if (ins->op == OP_SUBQUERY && ins->value.u.query->kind == SOURCE_SCALAR)
@@ -3141,6 +3148,42 @@ static db_status_t bind_table_call(db_stmt_t *s, db_derived_t *d, size_t offset,
     return status;
 }
 
+static int compare_subquery_rows(const void *a, const void *b);
+
+/* A subquery's strings compare under its columns' collations (F690):
+ * its rows hold them tagged. */
+static void tag_derived(db_derived_t *d)
+{
+    db_column_t *column;
+    db_value_t *row;
+    size_t c, i, n;
+    if (!d->table) return;
+    n = ds_vec_size(&d->table->rows);
+    for (c = 0; c < ds_vec_size(&d->table->columns); c++) {
+        column = (db_column_t *)ds_vec_at(&d->table->columns, c);
+        if (!column->collation || column->type != DB_TEXT) continue;
+        for (i = 0; i < n; i++) {
+            row = db_slot(d->table, i)->row;
+            if (row && row[c].type == DB_TEXT) row[c].zone = (short)(DB_COLLATE_TAG | column->collation);
+        }
+    }
+}
+
+/* ANY and ALL compare `argument op value` under the argument's explicit
+ * collation, else its own, else the column's: rows sort under it. */
+static void sort_subquery(db_derived_t *d, int collation)
+{
+    db_value_t *row;
+    size_t i, count;
+    count = ds_vec_size(&d->table->rows);
+    for (i = 0; i < count; i++) {
+        row = db_slot(d->table, i)->row;
+        if (row->type == DB_TEXT) row->zone = (short)(collation ? DB_COLLATE_TAG | collation : 0);
+    }
+    if (count > 1) qsort(ds_vec_data(&d->table->rows), count, sizeof(db_row_slot_t), compare_subquery_rows);
+    d->sorted_collation = collation;
+}
+
 static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offset)
 {
     db_status_t status;
@@ -3196,6 +3239,7 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offs
         status = keep_versions(s, d);
         if (status != DB_OK) return status;
     }
+    tag_derived(d);
     d->ready = 1;
     return DB_OK;
 }
@@ -3312,6 +3356,7 @@ static db_status_t prepare_subquery(db_stmt_t *s, db_derived_t *d, size_t offset
             if (d->exists < 0) return db_alloc_error(s->db);
         } else if (d->kind == SOURCE_ANY || d->kind == SOURCE_ALL) {
             count = ds_vec_size(&d->table->rows);
+            d->sorted_collation = ((db_column_t *)ds_vec_at(&d->table->columns, 0))->collation;
             if (count > 1)
                 qsort(ds_vec_data(&d->table->rows), count, sizeof(db_row_slot_t), compare_subquery_rows);
             d->nulls = 0;
@@ -3598,7 +3643,7 @@ static db_status_t row_membership(db_derived_t *d, const db_value_t *argument, d
     for (i = 0; i < count; i++) {
         row = db_slot(d->table, i)->row;
         for (j = 0; j < w; j++)
-            if (row[j].type != DB_NULL && argument[j].type != DB_NULL && db_compare_values(&row[j], &argument[j]))
+            if (row[j].type != DB_NULL && argument[j].type != DB_NULL && db_compare_values(&argument[j], &row[j]))
                 break;
         if (j < w) continue;
         for (j = 0; j < w && row[j].type != DB_NULL && argument[j].type != DB_NULL; j++) {}
@@ -3639,7 +3684,7 @@ static db_status_t row_match(db_derived_t *d, const db_value_t *argument, db_val
     for (i = matches = 0; i < count && matches < 2; i++) {
         row = db_slot(d->table, i)->row;
         for (j = 0; j < w; j++)
-            if (argument[j].type != DB_NULL && db_compare_values(&row[j], &argument[j])) break;
+            if (argument[j].type != DB_NULL && db_compare_values(&argument[j], &row[j])) break;
         if (j == w) matches++;
     }
     out->u.basic.integer = d->match_unique ? matches == 1 : matches != 0;
@@ -3650,6 +3695,7 @@ db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argumen
                         size_t offset, db_value_t *out)
 {
     db_status_t status;
+    db_value_t tagged;
     size_t count, valid, matches;
     int all;
     if (d->correlated) {
@@ -3707,6 +3753,15 @@ db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argumen
     }
     all = d->kind == SOURCE_ALL;
     if (count && argument->type == DB_NULL) return DB_OK;
+    if (argument->type == DB_TEXT && (argument->zone || d->sorted_collation)) {
+        int tag, want;
+        tag = db_collation_tag(argument);
+        want = tag ? tag & 0x7F : ((db_column_t *)ds_vec_at(&d->table->columns, 0))->collation;
+        if (want != d->sorted_collation) sort_subquery(d, want);
+        tagged = *argument;
+        tagged.zone = (short)(want ? DB_COLLATE_TAG | want : 0);
+        argument = &tagged;
+    }
     valid = count - d->nulls;
     if (d->int_bits && argument->type == DB_INTEGER && d->comparison == OP_EQ && !all) {
         matches = db_int_member(d, argument->u.basic.integer);
@@ -6072,12 +6127,35 @@ static db_table_t *auto_input(db_stmt_t *s)
     return s->left_copy ? s->left_copy : s->table;
 }
 
+/* A key cell as the automatic index compares it: under its collation. */
+static const db_value_t *auto_cell(const db_stmt_t *s, const db_value_t *cell, db_value_t *copy)
+{
+    if (!s->auto_collation || cell->type != DB_TEXT) return cell;
+    *copy = *cell;
+    copy->zone = (short)(DB_COLLATE_TAG | s->auto_collation);
+    return copy;
+}
+
 static int compare_auto(const void *a, const void *b, void *user)
 {
     db_stmt_t *s;
+    db_value_t x, y;
     s = (db_stmt_t *)user;
-    return db_compare_values(&db_slot(auto_input(s), *(const size_t *)a)->row[s->auto_column],
-                             &db_slot(auto_input(s), *(const size_t *)b)->row[s->auto_column]);
+    return db_compare_values(auto_cell(s, &db_slot(auto_input(s), *(const size_t *)a)->row[s->auto_column], &x),
+                             auto_cell(s, &db_slot(auto_input(s), *(const size_t *)b)->row[s->auto_column], &y));
+}
+
+/* The collation `column = value` compares under: an explicit one, else
+ * the left operand's, else the right's. */
+static int auto_wanted(const db_stmt_t *s, const db_value_t *value)
+{
+    int column, tag;
+    column = ((db_column_t *)ds_vec_at((ds_vec_t *)&s->table->columns, s->auto_column))->collation;
+    if (column) column |= 0x100;
+    tag = db_collation_tag(value);
+    if (tag & DB_COLLATE_EXPLICIT) return tag & 0x7F;
+    if (s->auto_column_left) return column ? column & 0x7F : tag & 0x7F;
+    return tag ? tag & 0x7F : column & 0x7F;
 }
 
 /* INTEGER keys: a stable radix sort of (key, slot) pairs by the key's
@@ -6196,6 +6274,7 @@ static db_status_t build_auto_index(db_stmt_t *s)
         if (pass) slots[n++] = i;
     }
     column = (db_column_t *)ds_vec_at(&s->table->columns, s->auto_column);
+    s->auto_collation = column->type == DB_TEXT ? column->collation : 0;
     if (n > 1 && column->type == DB_INTEGER && n > 32) {
         status = radix_auto(s, slots, n);
         if (status != DB_OK) { db_free(s->db, slots); return status; }
@@ -6214,11 +6293,13 @@ static db_status_t build_auto_index(db_stmt_t *s)
 static size_t auto_bound(db_stmt_t *s, const db_value_t *value, int after)
 {
     size_t low, high, mid;
+    db_value_t copy;
     int cmp;
     low = 0; high = s->auto_count;
     while (low < high) {
         mid = low + (high - low) / 2;
-        cmp = db_compare_values(&db_slot(auto_input(s), s->auto_slots[mid])->row[s->auto_column], value);
+        cmp = db_compare_values(auto_cell(s, &db_slot(auto_input(s), s->auto_slots[mid])->row[s->auto_column], &copy),
+                                value);
         if (cmp < 0 || (after && cmp == 0)) low = mid + 1;
         else high = mid;
     }
@@ -6248,6 +6329,21 @@ static db_status_t probe_auto_index(db_stmt_t *s)
         status = db_eval(s, s->auto_program, NULL, &value);
         if (status != DB_OK) return status;
     } else value = bound_value(s, s->auto_value);
+    if (value.type == DB_TEXT && (s->auto_collation || value.zone)) {
+        /* Strings compare under the equality's collation: sort under it. */
+        int want;
+        want = auto_wanted(s, &value);
+        if (want != s->auto_collation && s->auto_count > 1) {
+            size_t *scratch;
+            s->auto_collation = want;
+            scratch = (size_t *)db_alloc(s->db, s->auto_count * sizeof(size_t));
+            if (!scratch) return db_alloc_error(s->db);
+            ds_merge_sort(s->auto_slots, s->auto_count, sizeof(size_t), compare_auto, s, scratch);
+            db_free(s->db, scratch);
+        }
+        s->auto_collation = want;
+        value.zone = (short)(want ? DB_COLLATE_TAG | want : 0);
+    }
     s->range_active = 1;
     s->probe_exact = 0;
     s->probe_count = 0;
@@ -6281,6 +6377,13 @@ static db_status_t probe_index(db_stmt_t *s)
     s->range_active = 1;
     for (i = 0; i < count; i++) if (key[i].type == DB_NULL) return DB_OK;
     if (s->unique_probe) {
+        /* The map finds keys under the columns' collations, no other. */
+        for (i = 0; i < count; i++)
+            if (db_collation_tag(&key[i]) && (db_collation_tag(&key[i]) & 0x7F) != s->unique_probe->collations[i]) {
+                s->range_active = 0;
+                return DB_OK;
+            }
+        db_unique_tag(s->unique_probe, key);
         slot = (const size_t *)ds_swiss_map_get(&s->unique_probe->map, key);
         if (slot) s->index_slots[s->probe_count++] = *slot;
         return DB_OK;
@@ -6552,6 +6655,75 @@ static db_status_t execute_profiled(db_stmt_t *stmt)
     return DB_OK;
 }
 
+db_status_t db_series_step(db_stmt_t *s, db_series_t *g, db_value_t *next)
+{
+    db_status_t rc;
+    rc = db_apply(s->db, OP_ADD, &g->value, &g->interval, 0, next);
+    if (rc != DB_OK) return rc;
+    if (g->type == DB_DATE && next->type == DB_TIMESTAMP) {
+        if (next->u.temporal.second || next->u.temporal.microsecond)
+            return db_fail(s->db, DB_TYPE, 0, "a series of dates steps by whole days");
+        next->type = DB_DATE;
+    }
+    db_widen(next, g->type);
+    return DB_OK;
+}
+
+/* GENERATE_SERIES (start, stop[, step]) of DATEs or TIMESTAMPs: a DATE
+ * series steps by days (an INTEGER, 1 by default) or by an interval, a
+ * TIMESTAMP series by an interval. */
+static db_status_t start_temporal_series(db_stmt_t *s, db_series_t *g)
+{
+    db_value_t v[3], next;
+    db_status_t rc;
+    size_t i;
+    int empty;
+    empty = 0;
+    db_value_clear(&v[2]);
+    v[2].type = DB_INTEGER;
+    v[2].u.basic.integer = 1;
+    for (i = 0; i < 3 && g->program[i]; i++) {
+        rc = db_eval(s, g->program[i], NULL, &v[i]);
+        if (rc != DB_OK) return rc;
+        if (v[i].type == DB_NULL) empty = 1;
+        else if (i < 2 && v[i].type != DB_DATE && v[i].type != DB_TIMESTAMP)
+            return db_fail(s->db, DB_TYPE, 0, "invalid series argument type");
+        else if (i < 2) db_widen(&v[i], g->type);
+    }
+    g->done = empty;
+    if (empty) return DB_OK;
+    if (v[2].type == DB_INTEGER && g->type == DB_DATE) {
+        /* Days, as GENERATE_DATES steps. */
+        g->temporal = 0;
+        g->current = v[0].u.temporal.day;
+        g->stop = v[1].u.temporal.day;
+        g->step = v[2].u.basic.integer;
+        if (!g->step) return db_fail(s->db, DB_RANGE, 0, "series step cannot be zero");
+        g->done = g->step > 0 ? g->current > g->stop : g->current < g->stop;
+        g->temporal = 1;
+        g->direction = 0;
+        return DB_OK;
+    }
+    if (!db_is_interval(v[2].type))
+        return db_fail(s->db, DB_TYPE, 0, "a series of datetimes steps by an interval");
+    g->value = v[0];
+    g->limit = v[1];
+    g->interval = v[2];
+    rc = db_series_step(s, g, &next);
+    if (rc == DB_TYPE) return rc;
+    if (rc != DB_OK) {
+        /* No second value: the first alone, when it is within the bound. */
+        db_clear_error(s->db);
+        g->direction = 1;
+    } else {
+        g->direction = db_compare_values(&next, &g->value);
+        if (!g->direction) return db_fail(s->db, DB_RANGE, 0, "series step cannot be zero");
+    }
+    g->done = g->direction > 0 ? db_compare_values(&g->value, &g->limit) > 0 :
+                                 db_compare_values(&g->value, &g->limit) < 0;
+    return DB_OK;
+}
+
 static db_status_t start_series(db_stmt_t *s)
 {
     db_series_t *g;
@@ -6563,6 +6735,7 @@ static db_status_t start_series(db_stmt_t *s)
     g=s->series;
     db_value_clear(&g->cell[1]);
     g->cell[1].type=DB_BIGINT;
+    if (g->temporal) return start_temporal_series(s, g);
     args[0]=args[1]=0; args[2]=1;
     empty=0;
     for (i=0;i<3 && g->program[i];i++) {
@@ -6787,13 +6960,14 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
             stmt->state = ST_RUNNING;
             return DB_OK;
         }
-    } else if (stmt->kind == ST_MATVIEW || stmt->kind == ST_COMMENT) {
+    } else if (stmt->kind == ST_MATVIEW || stmt->kind == ST_COMMENT || stmt->kind == ST_COLLATION) {
         /* Its statements commit or roll back together. */
         size_t mark;
         int implicit;
         implicit = begin_implicit(stmt->db);
         mark = ds_vec_size(&stmt->db->journal);
-        status = stmt->kind == ST_COMMENT ? db_comment(stmt) : db_matview(stmt);
+        status = stmt->kind == ST_COMMENT ? db_comment(stmt) :
+                 stmt->kind == ST_COLLATION ? db_collation_statement(stmt) : db_matview(stmt);
         status = end_implicit(stmt->db, implicit, mark, status);
     } else if (stmt->kind >= ST_BEGIN) status = db_control(stmt);
     else if (stmt->kind != ST_SELECT && !temporary_only(stmt) &&

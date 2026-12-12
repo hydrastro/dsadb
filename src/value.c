@@ -291,8 +291,35 @@ static int exact_long(const db_value_t *v, long *out)
     return 1;
 }
 
-/* Bound operands have a common type. NULL sorts below all non-NULL values. */
+/* Bound operands have a common type. NULL sorts below all non-NULL values.
+ * INTEGERs and plain strings, the usual operands, compare here without a
+ * stack frame; db_compare_mixed takes the rest. */
 int db_compare_values(const db_value_t *a, const db_value_t *b)
+{
+    const unsigned char *x, *y;
+    size_t length, left, right, i;
+    if (a->type == DB_INTEGER && b->type == DB_INTEGER)
+        return (a->u.basic.integer > b->u.basic.integer) - (a->u.basic.integer < b->u.basic.integer);
+    /* VARCHAR under the default collation: one test. */
+    if (a->type != DB_TEXT || b->type != DB_TEXT || ((long)(a->zone | b->zone) | a->u.basic.integer | b->u.basic.integer))
+        return db_compare_mixed(a, b);
+    x = (const unsigned char *)a->u.basic.text.data;
+    y = (const unsigned char *)b->u.basic.text.data;
+    left = a->u.basic.text.size;
+    right = b->u.basic.text.size;
+    length = left < right ? left : right;
+    if (length > 16) {
+        int cmp;
+        cmp = memcmp(x, y, length);
+        if (cmp != 0) return (cmp > 0) - (cmp < 0);
+    } else {
+        for (i = 0; i < length; i++)
+            if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    }
+    return (left > right) - (left < right);
+}
+
+int db_compare_mixed(const db_value_t *a, const db_value_t *b)
 {
     size_t length, left, right;
     int cmp;
@@ -306,6 +333,12 @@ int db_compare_values(const db_value_t *a, const db_value_t *b)
     if (a->type == DB_TEXT && b->type == DB_TEXT) {
         const unsigned char *x, *y;
         size_t i;
+        if (a->zone | b->zone) {
+            /* A collation other than the default. */
+            int collation;
+            collation = db_collate_pick(db_collation_tag(a), db_collation_tag(b));
+            if (collation) return db_collate_compare(collation, a, b);
+        }
         x = (const unsigned char *)a->u.basic.text.data;
         y = (const unsigned char *)b->u.basic.text.data;
         left = a->u.basic.text.size;
@@ -878,7 +911,8 @@ static int fast_text(db_stmt_t *s, const db_parameter_t *params, const db_instru
         }
     }
     if (other->type == DB_NULL) return 2;
-    if (other->type != DB_TEXT || other->u.basic.integer) return -1;
+    /* A collation decides tagged strings (F690): the interpreter's. */
+    if (other->type != DB_TEXT || other->u.basic.integer || (x->zone | other->zone)) return -1;
     q = (const unsigned char *)other->u.basic.text.data;
     eq = other->u.basic.text.size == end - start;
     if (eq && fn->op == OP_SUBSTRING) eq = !memcmp(p + start, q, end - start);
@@ -933,7 +967,7 @@ static int fast_term(db_stmt_t *s, const db_parameter_t *params, const db_instru
         /* Unpadded strings are equal when their bytes are. */
         ib = code + t->operand[1];
         b = FAST_VALUE(s, params, ib, row);
-        if (b->type == DB_TEXT && !b->u.basic.integer) {
+        if (b->type == DB_TEXT && !b->u.basic.integer && !(a->zone | b->zone)) {
             const unsigned char *p, *q;
             size_t n, i;
             n = a->u.basic.text.size;
@@ -957,7 +991,7 @@ static int fast_like(const db_value_t *a, const db_value_t *b)
     unsigned char shape;
     size_t x, y;
     if (a->type == DB_NULL || b->type == DB_NULL) return 2;
-    if (a->type != DB_TEXT || b->type != DB_TEXT) return -1;
+    if (a->type != DB_TEXT || b->type != DB_TEXT || (a->zone | b->zone)) return -1;
     x = y = 0;
     shape = like_parse(b->u.basic.text.data, b->u.basic.text.size, &x, &y);
     if (shape == LIKE_OTHER) return -1;
@@ -976,7 +1010,7 @@ int db_fast_term_rest(db_stmt_t *s, const db_parameter_t *params, const db_instr
             /* A literal pattern, parsed when the predicate was examined. */
             const db_value_t *b;
             if (a->type == DB_NULL) return 2;
-            if (a->type != DB_TEXT) return -1;
+            if (a->type != DB_TEXT || a->zone) return -1;
             b = &code[t->operand[1]].value;
             return like_match(t->like_shape, t->like_x, t->like_y, a->u.basic.text.data, a->u.basic.text.size,
                               b->u.basic.text.data, b->u.basic.text.size);
@@ -1021,7 +1055,8 @@ int db_fast_term_rest(db_stmt_t *s, const db_parameter_t *params, const db_instr
     if (a->type != DB_INTEGER || b->type != DB_INTEGER || c->type != DB_INTEGER) {
         /* Strings compare as the interpreter compares them. */
         if (a->type != DB_TEXT || b->type != DB_TEXT || c->type != DB_TEXT) return -1;
-        if ((t->op == OP_EQ || t->op == OP_NE) && !a->u.basic.integer && !b->u.basic.integer) {
+        if ((t->op == OP_EQ || t->op == OP_NE) && !a->u.basic.integer && !b->u.basic.integer &&
+            !(a->zone | b->zone)) {
             /* Unpadded strings are equal when their bytes are. */
             x = a->u.basic.text.size == b->u.basic.text.size &&
                 (!a->u.basic.text.size || !memcmp(a->u.basic.text.data, b->u.basic.text.data, a->u.basic.text.size));
@@ -1479,6 +1514,31 @@ static db_status_t extended_case(db_stmt_t *s, const db_program_t *p, const db_v
     return eval_branch(s, p, row, child, base, out);
 }
 
+/* The collation a character string result carries (6.31, 9.5): COLLATE's
+ * own; the operands' strongest for operators that keep their operands'
+ * characters (concatenation, substrings, case mapping, trims, choices
+ * among them); none for the rest. */
+static short result_collation(const db_instruction_t *ins, const db_value_t *args, size_t n, short zone)
+{
+    size_t i;
+    int tag, pick;
+    switch (ins->op) {
+    case OP_COLLATE: return zone;
+    case OP_PIPE: case OP_CONCAT: case OP_CONCAT_WS: case OP_UPPER: case OP_LOWER: case OP_SUBSTRING:
+    case OP_TRIM: case OP_LTRIM: case OP_RTRIM: case OP_REPLACE: case OP_LPAD: case OP_RPAD: case OP_LEFT:
+    case OP_RIGHT: case OP_REVERSE: case OP_REPEAT: case OP_INITCAP: case OP_TRANSLATE: case OP_OVERLAY:
+    case OP_NULLIF: case OP_GREATEST: case OP_LEAST: case OP_NORMALIZE: case OP_SPLIT_PART:
+        pick = 0;
+        for (i = 0; i < n; i++) {
+            tag = db_collation_tag(&args[i]);
+            if (tag && (!pick || ((tag & DB_COLLATE_EXPLICIT) && !(pick & DB_COLLATE_EXPLICIT)))) pick = tag;
+        }
+        return pick ? (short)(DB_COLLATE_TAG | pick) : 0;
+    default:
+        return 0;
+    }
+}
+
 static db_status_t eval_node(db_stmt_t *s, const db_program_t *p, const db_value_t *row,
                                size_t pc, size_t base, db_value_t *out)
 {
@@ -1519,8 +1579,10 @@ static db_status_t eval_node(db_stmt_t *s, const db_program_t *p, const db_value
         child = p->links[child].sibling;
     }
     if (ins->op == OP_COALESCE) { db_value_clear(out); return DB_OK; }
-    if (ins->op >= OP_ABS) return db_scalar(s, ins, args, out);
-    return db_apply(s->db, ins->op, args, &args[n-1], ins->offset, out);
+    status = ins->op >= OP_ABS ? db_scalar(s, ins, args, out) :
+             db_apply(s->db, ins->op, args, &args[n-1], ins->offset, out);
+    if (status == DB_OK && out->type == DB_TEXT) out->zone = result_collation(ins, args, n, out->zone);
+    return status;
 }
 
 static db_status_t eval_branch(db_stmt_t *s, const db_program_t *p, const db_value_t *row,
@@ -2574,6 +2636,14 @@ static int reg_single(db_stmt_t *s, const db_reg_op_t *op, const db_value_t *row
 
 /* A lone column or other leaf, the most common program, without the
  * general interpreter's frame. */
+int db_program_collation(const db_program_t *program)
+{
+    const db_instruction_t *last;
+    if (!program || !DB_VSIZE(&program->code)) return 0;
+    last = (const db_instruction_t *)DB_VDATA(&program->code) + DB_VSIZE(&program->code) - 1;
+    return last->op == OP_COLLATE ? (int)(last->value.u.basic.integer & 0x7F) : 0;
+}
+
 /* A program of more than one instruction: compiled INTEGER code as
  * eval_integer runs it, else the interpreter. Apart from db_eval, whose
  * lone leaves then need no frame of this size. */
@@ -2669,6 +2739,10 @@ db_status_t db_eval_program(db_stmt_t *stmt, const db_program_t *program,
                 status = db_apply(stmt->db, ins->op, &stmt->stack[top], &stmt->stack[top], ins->offset, &result);
             }
             if (status != DB_OK) return status;
+            if (result.type == DB_TEXT)
+                result.zone = result_collation(ins, &stmt->stack[top],
+                                               ins->op >= OP_ABS ? ins->index : ins->op >= OP_ADD ? 2 : 1,
+                                               result.zone);
             stmt->stack[top] = result;
         }
         /* Most results already have their type: widen only the others. */

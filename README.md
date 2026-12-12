@@ -1,4 +1,4 @@
-# DSA DB 0.99.6
+# DSA DB 0.99.7
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -43,6 +43,96 @@ every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Collations
+
+```sql
+CREATE TABLE people (id INTEGER PRIMARY KEY, email VARCHAR(80) COLLATE NOCASE UNIQUE, city TEXT COLLATE NOACCENT);
+INSERT INTO people VALUES (1, 'Ada@example.com', 'Zürich');
+INSERT INTO people VALUES (2, 'ADA@EXAMPLE.COM', 'Bern');      -- 23505: the same email under NOCASE
+SELECT id FROM people WHERE city = 'zurich';                   -- 1
+SELECT id FROM people WHERE email LIKE 'ada@%';                -- 1: LIKE folds under NOCASE
+SELECT name FROM staff ORDER BY name COLLATE UNICODE;          -- a, A, á, b, B ...
+SELECT 'a' COLLATE "C" < 'B', 'ab  ' COLLATE RTRIM = 'ab';     -- FALSE, TRUE
+CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+CREATE DOMAIN tag AS VARCHAR(20) COLLATE ci;
+```
+
+Five collations: `UCS_BASIC` (the default: code point order, also
+`"C"`, `POSIX`, `BINARY`, `DEFAULT`, `utf8mb4_bin`), `NOCASE` (case
+folded, as SQLite's NOCASE for ASCII and Unicode's simple case mapping
+beyond it; `case_insensitive`, `und-u-ks-level2`, `utf8mb4_0900_as_ci`),
+`NOACCENT` (canonical decomposition without combining marks, case
+folded; `utf8mb4_0900_ai_ci`, `utf8mb4_general_ci`, `und-u-ks-level1`),
+`RTRIM` (trailing spaces ignored, PAD SPACE) and `UNICODE` (letters,
+then accents, then case with lowercase first, then code points: a
+deterministic order for people; `und`, `unicode`). A column, a
+domain, `ALTER COLUMN ... TYPE ... COLLATE` and `ADD COLUMN` take one;
+`expr COLLATE name` gives an expression one explicitly. A comparison
+uses an explicit collation, else its left operand's, else its right
+operand's (a column without one does not override the other side's, as
+in PostgreSQL); string functions that return their argument's text
+(`||`, CONCAT, UPPER, SUBSTRING, TRIM, REPLACE, ...) keep it, and views,
+derived tables and WITH queries pass a column's on. Everything that
+compares strings follows it: `=` and `<`, ORDER BY, DISTINCT, GROUP BY,
+MIN and MAX, joins, IN and EXISTS, set operations, window partitions,
+CASE, LIKE (case- and accent-insensitive collations fold both sides),
+UNIQUE constraints and primary keys, ON CONFLICT and foreign keys (under
+the parent key's). Indexes over a collated column are not used for
+lookups; UNIQUE maps are kept under the collation, so a primary key under
+NOCASE still finds rows in one probe. `CREATE COLLATION name FROM
+existing`, `(LOCALE = ..., DETERMINISTIC = ...)` with the ICU locales
+these stand for, and `DROP COLLATION [IF EXISTS]`;
+information_schema.collations, character_sets and
+collation_character_set_applicability list them, and columns.collation_name
+names a column's. Live databases, snapshots and the paged reader keep
+them. tests/collations.py compares 2,100 rows of ASCII text under NOCASE,
+RTRIM and BINARY with SQLite through 47 query shapes, and Unicode text
+under NOCASE, NOACCENT and UNICODE with Python models of the rules.
+
+### More statements from other engines
+
+```sql
+SELECT price::INTEGER, '2026-12-12'::DATE + 1;                        -- PostgreSQL casts
+SELECT TOP 3 name FROM staff ORDER BY wage DESC;                       -- SQL Server; TOP 10 PERCENT, WITH TIES
+SELECT 17 DIV 5, 17 MOD 5;                                            -- 3, 2
+SELECT DECODE(grade, 'A', 'top', 'B', 'good', 'other') FROM marks;     -- Oracle
+SELECT DATEADD(month, 1, d), DATEDIFF(day, a, b), ADD_MONTHS(d, -1),
+       MONTHS_BETWEEN(a, b), DATE_ADD(d, INTERVAL '2' DAY), DAYNAME(d), WEEKDAY(d) FROM t;
+SELECT CONCAT('n=', 42, ' at ', CURRENT_DATE), TO_HEX(255);            -- n=42 at 2026-12-12, ff
+SELECT * FROM GENERATE_SERIES(DATE '2026-01-01', DATE '2026-12-01', INTERVAL '1' MONTH) AS g(d);
+SELECT STRING_TO_ARRAY('a,b', ','), ARRAY_TO_STRING(ARRAY[1, 2], '-'), ARRAY_POSITION(ARRAY[5, 6], 6),
+       ARRAY_APPEND(ARRAY[1], 2), ARRAY_LENGTH(ARRAY[1, 2], 1);
+CREATE USER 'ana'@'localhost' IDENTIFIED BY 'x';  ALTER ROLE ana WITH LOGIN;  DROP USER IF EXISTS ana;
+CREATE INDEX CONCURRENTLY t_a ON t (a) INCLUDE (b) WITH (fillfactor = 90);
+ANALYZE t;  CLUSTER t;  OPTIMIZE TABLE t;
+```
+
+`x::type` is CAST(x AS type), with the type names int2, int4, int8,
+tinyint, mediumint, timestamptz and timetz. `TOP n [PERCENT] [WITH
+TIES]` after SELECT is FETCH FIRST (WITH TIES needs ORDER BY; TOP with
+LIMIT, OFFSET or FETCH is 42601). DIV is integer division truncated
+toward zero and MOD the remainder. DECODE with three or more arguments
+compares as IS NOT DISTINCT FROM, so a NULL search matches NULL (with
+two it is PostgreSQL's decode of encoded text). SQL Server's DATEADD and
+DATEDIFF count boundaries crossed (weeks start on Sunday), MySQL's
+DATEDIFF(a, b) counts days, Oracle's ADD_MONTHS keeps a month's last day
+the last day, and MONTHS_BETWEEN gives whole months when both days are
+the same or both are last days, else a fraction over 31 days. DATE_ADD
+and ADDDATE add an interval as `+` does (a DATE and a day interval give
+a TIMESTAMP, as in PostgreSQL), DATE_SUB and SUBDATE subtract one;
+DAYOFWEEK (Sunday 1), WEEKDAY (Monday 0), DAYOFMONTH, WEEKOFYEAR,
+DAYNAME and MONTHNAME are MySQL's. CONCAT
+and CONCAT_WS take values of any type as text, as does `||` with one
+string side. TO_HEX is two's complement for negative numbers (32 bits
+for INTEGER, 64 for BIGINT). GENERATE_SERIES also counts dates and
+timestamps by an interval (dates by whole days). CREATE USER, DROP USER
+and ALTER USER/ROLE are the role statements (`'name'@'host'` names the
+role; login options are accepted and ignored). ANALYZE, CLUSTER and
+OPTIMIZE TABLE check their tables and have nothing to do; INCLUDE
+columns must exist, and CONCURRENTLY and WITH options are accepted.
+tests/compat.py compares 3,600 writes with SQLite and the date
+functions, TO_HEX and TOP with Python.
 
 ### Format models
 

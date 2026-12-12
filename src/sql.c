@@ -5,7 +5,7 @@ enum token_kind {
     TK_END, TK_NAME, TK_STRING, TK_NUMBER, TK_WIDE, TK_DECIMAL, TK_FLOAT, TK_PARAMETER,
     TK_LPAREN, TK_RPAREN, TK_DOT, TK_COMMA, TK_SEMI, TK_PIPE, TK_PLUS, TK_MINUS,
     TK_STAR, TK_SLASH, TK_PERCENT, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE, TK_LBRACKET, TK_RBRACKET,
-    TK_COLON
+    TK_COLON, TK_AT
 };
 
 /* SEARCH and CYCLE clauses as written after a WITH RECURSIVE body. */
@@ -78,6 +78,7 @@ typedef struct parser {
     int qualified_call;            /* The function's name came with its schema. */
     int unnesting;                 /* UNNEST's reading: c[[n]] is NULL past the end. */
     int closed;                    /* A view's query: no routine variables. */
+    int top;                       /* SELECT TOP: 1, or 2 with PERCENT or WITH TIES. */
 } parser_t;
 
 /* A function's signature as parsed from CREATE FUNCTION or its stored text. */
@@ -414,6 +415,7 @@ static void advance(parser_t *p)
         case ',': p->token = TK_COMMA; break;
         case ';': p->token = TK_SEMI; break;
         case ':': p->token = TK_COLON; break;
+        case '@': p->token = TK_AT; break;
         case '|':
             if (p->position < p->size && p->sql[p->position]=='|') {
                 p->position++; p->token=TK_PIPE;
@@ -692,6 +694,9 @@ static void info_view(parser_t *p, const char *name, db_info_kind_t *info)
     else if (!strcmp(name, "triggers")) *info = INFO_TRIGGERS;
     else if (!strcmp(name, "modules")) *info = INFO_MODULES;
     else if (!strcmp(name, "comments")) *info = INFO_COMMENTS;
+    else if (!strcmp(name, "collations")) *info = INFO_COLLATIONS;
+    else if (!strcmp(name, "character_sets")) *info = INFO_CHARACTER_SETS;
+    else if (!strcmp(name, "collation_character_set_applicability")) *info = INFO_COLLATION_APPLICABILITY;
     else if (!strcmp(name, "domains")) *info = INFO_DOMAINS;
     else if (!strcmp(name, "domain_constraints")) *info = INFO_DOMAIN_CONSTRAINTS;
     else if (!strcmp(name, "assertions")) *info = INFO_ASSERTIONS;
@@ -1208,9 +1213,13 @@ static int scalar_target_type(parser_t *p, db_column_t *column)
         }
     } else if (keyword(p, "binary") || keyword(p, "varbinary") || keyword(p, "blob") || keyword(p, "bytea")) {
         binary_type(p, column);
-    } else if (take_keyword(p, "integer") || take_keyword(p, "int")) column->type = DB_INTEGER;
-    else if (take_keyword(p, "smallint")) { column->type = DB_INTEGER; column->smallint = 1; }
-    else if (take_keyword(p, "bigint")) column->type = DB_BIGINT;
+    } else if (take_keyword(p, "integer") || take_keyword(p, "int") || take_keyword(p, "int4") ||
+               take_keyword(p, "mediumint")) column->type = DB_INTEGER;
+    else if (take_keyword(p, "smallint") || take_keyword(p, "int2") || take_keyword(p, "tinyint")) {
+        /* PostgreSQL's INT2 and MySQL's TINYINT: SMALLINT. */
+        column->type = DB_INTEGER;
+        column->smallint = 1;
+    } else if (take_keyword(p, "bigint") || take_keyword(p, "int8")) column->type = DB_BIGINT;
     else if (take_keyword(p, "decimal") || take_keyword(p, "numeric")) {
         column->type = DB_DECIMAL;
         column->precision = DB_PRECISION;
@@ -1367,6 +1376,300 @@ static int length_units(parser_t *p)
     return 0;
 }
 
+/* A collation's name after COLLATE: an identifier, quoted or not, or a
+ * string, schema-qualified or not (the schema is not checked); -1 and an
+ * error (42704) when no collation has the name. */
+static int collation_clause(parser_t *p)
+{
+    char *name;
+    size_t offset;
+    int collation;
+    offset = p->start;
+    if (p->token == TK_STRING && !p->binary) {
+        name = token_text(p, NULL);
+        advance(p);
+    } else {
+        name = identifier(p);
+        while (p->status == DB_OK && p->token == TK_DOT) {
+            advance(p);
+            name = identifier(p);
+        }
+    }
+    if (p->status != DB_OK || !name) return -1;
+    collation = db_collation_find(p->stmt->db, name);
+    if (collation < 0) {
+        p->status = db_fail_state(p->stmt->db, "42704", DB_NOT_FOUND, offset, "unknown collation");
+        return -1;
+    }
+    return collation;
+}
+
+/* COLLATE name after a column's or domain's type: the type must be a
+ * character string. */
+static void column_collation(parser_t *p, db_column_t *column, size_t offset)
+{
+    int collation;
+    collation = collation_clause(p);
+    if (collation < 0) return;
+    if (column->type != DB_TEXT) {
+        p->status = db_fail_state(p->stmt->db, "42804", DB_TYPE, offset, "COLLATE applies to character strings");
+        return;
+    }
+    column->collation = collation;
+}
+
+/* The target of CAST (x AS type) or x::type into expr, an OP_CAST or
+ * OP_TRY_CAST node whose operand is parsed: the type, then the closing
+ * parenthesis when close is set. A domain makes expr OP_DOMAIN over the
+ * cast, which must satisfy the domain's constraints. */
+static void cast_target(parser_t *p, db_expr_t *expr, int close)
+{
+    db_column_t target;
+    db_table_t *domain;
+    memset(&target,0,sizeof(target));
+    domain = NULL;
+    if (take_keyword(p,"text")) target.type = DB_TEXT;
+    else if (take_keyword(p,"boolean") || take_keyword(p,"bool")) target.type = DB_BOOLEAN;
+    else if (keyword(p, "varchar") || keyword(p, "character") || keyword(p, "char") || keyword(p, "nchar") ||
+             keyword(p, "nvarchar") || keyword(p, "national") || keyword(p, "clob") || keyword(p, "nclob") ||
+             keyword(p, "uuid"))
+        column_type(p, &target);
+    else if (!scalar_target_type(p,&target) && !(domain = domain_type(p, &target)) && p->status == DB_OK)
+        parse_fail(p,DB_SYNTAX,"expected CAST target type");
+    if (!domain) collection_suffix(p, &target);
+    expr->value.type = target.type;
+    expr->value.u.cast.precision = target.precision;
+    expr->value.u.cast.scale = target.scale;
+    expr->value.u.cast.smallint = (unsigned char)target.smallint;
+    expr->value.u.cast.fixed_char = (unsigned char)target.fixed_char;
+    expr->value.u.cast.char_limit = target.char_limit;
+    expr->value.u.cast.cardinality = target.cardinality;
+    if (close) expect(p,TK_RPAREN);
+    if (domain && p->status == DB_OK) {
+        db_expr_t *cast;
+        db_stmt_t *rules;
+        if (expr->op == OP_TRY_CAST) { parse_fail(p, DB_TYPE, "TRY_CAST cannot target a domain"); return; }
+        cast = node(p, OP_CAST, expr->offset);
+        if (!cast) return;
+        *cast = *expr;
+        cast->next = NULL;
+        p->status = db_domain_rules(p->stmt->db, domain, &rules);
+        if (p->status != DB_OK) return;
+        if (ds_vec_push(&p->stmt->domain_rules, &rules) != DS_OK) {
+            db_finalize(rules);
+            p->status = db_alloc_error(p->stmt->db);
+            return;
+        }
+        expr->op = OP_DOMAIN;
+        expr->index = 1;
+        expr->left = cast;
+        db_value_clear(&expr->value);
+        expr->value.u.rules = rules;
+    }
+}
+
+/* A datepart of SQL Server's DATEADD and DATEDIFF: a unit's name or its
+ * abbreviation; UNIT_INVALID otherwise. */
+static db_time_unit_t datepart_unit(const parser_t *p)
+{
+    static const struct { const char *name; db_time_unit_t unit; } parts[] = {
+        {"yy", UNIT_YEAR}, {"yyyy", UNIT_YEAR}, {"qq", UNIT_QUARTER}, {"q", UNIT_QUARTER},
+        {"mm", UNIT_MONTH}, {"m", UNIT_MONTH}, {"wk", UNIT_WEEK}, {"ww", UNIT_WEEK},
+        {"dd", UNIT_DAY}, {"d", UNIT_DAY}, {"dy", UNIT_DAY}, {"y", UNIT_DAY}, {"dayofyear", UNIT_DAY},
+        {"hh", UNIT_HOUR}, {"mi", UNIT_MINUTE}, {"n", UNIT_MINUTE}, {"ss", UNIT_SECOND}, {"s", UNIT_SECOND},
+        {"ms", UNIT_MILLISECOND}, {"mcs", UNIT_MICROSECOND}
+    };
+    size_t i;
+    if (p->token != TK_NAME || p->quoted) return UNIT_INVALID;
+    for (i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
+        if (keyword(p, parts[i].name)) return parts[i].unit;
+    return db_time_unit(p->sql + p->start, p->end - p->start);
+}
+
+/* A node applying op to one operand, as a one-argument function. */
+static db_expr_t *unary_call(parser_t *p, db_op_t op, db_expr_t *operand, size_t offset)
+{
+    db_expr_t *call, *tail;
+    call = node(p, op, offset);
+    if (!call || !operand) return NULL;
+    tail = NULL;
+    add_arg(call, &tail, operand);
+    return call;
+}
+
+/* Calls spelled in other engines' ways, rewritten here: Oracle's DECODE,
+ * SQL Server's DATEADD and DATEDIFF, MySQL's DATEDIFF, DATE_ADD,
+ * DATE_SUB, DAYOFWEEK, WEEKDAY, DAYNAME and MONTHNAME. 1 when the name
+ * was one of them. */
+static int foreign_call(parser_t *p, db_expr_t *expr)
+{
+    db_expr_t *tail, *first, *second, *arg, *next, *test, *operand;
+    db_time_unit_t unit;
+    parser_t look;
+    if (!strcmp(expr->name, "decode")) {
+        /* DECODE (x, search, result, ..., [default]): the first search
+         * IS NOT DISTINCT FROM x gives its result, so NULL finds NULL.
+         * Two arguments are PostgreSQL's DECODE (text, format). */
+        expr->op = OP_DECODE;
+        tail = NULL;
+        arg_list(p, expr, &tail);
+        if (p->status != DB_OK || expr->index == 2) return 1;
+        if (expr->index < 3) { parse_fail(p, DB_SYNTAX, "wrong scalar function argument count"); return 1; }
+        first = expr->left;
+        next = first->next;
+        first->next = NULL;
+        expr->op = OP_EXTENDED_CASE;
+        expr->left = NULL;
+        expr->index = 0;
+        tail = NULL;
+        add_arg(expr, &tail, first);
+        while (next && p->status == DB_OK) {
+            arg = next;
+            next = arg->next;
+            arg->next = NULL;
+            if (!next) { add_arg(expr, &tail, arg); return 1; }
+            test = node(p, OP_NOT_DISTINCT, arg->offset);
+            operand = node(p, OP_CASE_VALUE, arg->offset);
+            if (!test || !operand) return 1;
+            test->left = operand;
+            test->right = arg;
+            add_arg(expr, &tail, test);
+            arg = next;
+            next = arg->next;
+            arg->next = NULL;
+            add_arg(expr, &tail, arg);
+        }
+        add_arg(expr, &tail, node(p, OP_LITERAL, expr->offset));
+        return 1;
+    }
+    if (!strcmp(expr->name, "dateadd") || !strcmp(expr->name, "datediff")) {
+        advance(p);
+        unit = datepart_unit(p);
+        look = *p;
+        advance(&look);
+        tail = NULL;
+        if (unit != UNIT_INVALID && look.token == TK_COMMA) {
+            /* DATEADD (part, n, d) is TIMESTAMPADD; DATEDIFF (part, a, b)
+             * counts part's boundaries from a to b. */
+            *p = look;
+            advance(p);
+            expr->op = !strcmp(expr->name, "dateadd") ? OP_TIMESTAMPADD : OP_DATEDIFF;
+            expr->value.u.basic.integer = unit;
+            add_arg(expr, &tail, expression(p, 0));
+            expect(p, TK_COMMA);
+            add_arg(expr, &tail, expression(p, 0));
+            expect(p, TK_RPAREN);
+            return 1;
+        }
+        if (!strcmp(expr->name, "dateadd")) { parse_fail(p, DB_SYNTAX, "expected a datepart"); return 1; }
+        /* MySQL's DATEDIFF (a, b): the days from b to a. */
+        first = node(p, OP_CAST, p->start);
+        if (!first) return 1;
+        first->index = 1;
+        first->left = expression(p, 0);
+        first->value.type = DB_DATE;
+        expect(p, TK_COMMA);
+        second = node(p, OP_CAST, p->start);
+        if (!second) return 1;
+        second->index = 1;
+        second->left = expression(p, 0);
+        second->value.type = DB_DATE;
+        expect(p, TK_RPAREN);
+        expr->op = OP_SUB;
+        expr->left = first;
+        expr->right = second;
+        return 1;
+    }
+    if (!strcmp(expr->name, "date_add") || !strcmp(expr->name, "date_sub") || !strcmp(expr->name, "adddate") ||
+        !strcmp(expr->name, "subdate")) {
+        /* DATE_ADD (d, INTERVAL ...) is d + INTERVAL ...; a number is days. */
+        expr->op = expr->name[0] == 'a' || expr->name[5] == 'a' ? OP_ADD : OP_SUB;
+        advance(p);
+        expr->left = expression(p, 0);
+        expect(p, TK_COMMA);
+        expr->right = expression(p, 0);
+        expect(p, TK_RPAREN);
+        return 1;
+    }
+    if (!strcmp(expr->name, "dayofweek") || !strcmp(expr->name, "weekday")) {
+        /* DAYOFWEEK: 1 for Sunday to 7; WEEKDAY: 0 for Monday to 6. */
+        int week;
+        week = !strcmp(expr->name, "dayofweek");
+        advance(p);
+        expr->op = week ? OP_ADD : OP_SUB;
+        expr->left = unary_call(p, week ? OP_DOW : OP_ISODOW, expression(p, 0), expr->offset);
+        expr->right = node(p, OP_LITERAL, expr->offset);
+        if (expr->right) {
+            expr->right->value.type = DB_INTEGER;
+            expr->right->value.u.basic.integer = 1;
+        }
+        expect(p, TK_RPAREN);
+        return 1;
+    }
+    if (!strcmp(expr->name, "array_length") || !strcmp(expr->name, "array_upper") ||
+        !strcmp(expr->name, "array_lower")) {
+        /* PostgreSQL's (array, 1): NULLIF (CARDINALITY (a), 0), and 1 or NULL
+         * for the lower bound; arrays here have one dimension. */
+        db_expr_t *count, *zero;
+        int lower;
+        lower = !strcmp(expr->name, "array_lower");
+        advance(p);
+        count = unary_call(p, OP_CARDINALITY, expression(p, 0), expr->offset);
+        expect(p, TK_COMMA);
+        if (p->status == DB_OK && (p->token != TK_NUMBER || p->number != 1)) {
+            parse_fail(p, DB_SYNTAX, "arrays have one dimension: the dimension must be 1"); return 1;
+        }
+        advance(p);
+        expect(p, TK_RPAREN);
+        if (lower) count = unary_call(p, OP_SIGN, count, expr->offset);
+        zero = node(p, OP_LITERAL, expr->offset);
+        if (!zero || !count) return 1;
+        zero->value.type = DB_INTEGER;
+        zero->value.u.basic.integer = 0;
+        expr->op = OP_NULLIF;
+        tail = NULL;
+        add_arg(expr, &tail, count);
+        add_arg(expr, &tail, zero);
+        return 1;
+    }
+    if (!strcmp(expr->name, "array_append") || !strcmp(expr->name, "array_prepend") ||
+        !strcmp(expr->name, "array_cat")) {
+        /* a || ARRAY[x], ARRAY[x] || a and a || b. */
+        int kind;
+        kind = !strcmp(expr->name, "array_append") ? 0 : !strcmp(expr->name, "array_prepend") ? 1 : 2;
+        advance(p);
+        first = expression(p, 0);
+        expect(p, TK_COMMA);
+        second = expression(p, 0);
+        expect(p, TK_RPAREN);
+        if (p->status != DB_OK) return 1;
+        if (kind == 0) second = unary_call(p, OP_ARRAY, second, expr->offset);
+        if (kind == 1) first = unary_call(p, OP_ARRAY, first, expr->offset);
+        expr->op = OP_PIPE;
+        tail = NULL;
+        add_arg(expr, &tail, first);
+        add_arg(expr, &tail, second);
+        return 1;
+    }
+    if (!strcmp(expr->name, "dayname") || !strcmp(expr->name, "monthname")) {
+        /* The name in English, as TO_CHAR (d, 'FMDay') or 'FMMonth'. */
+        advance(p);
+        expr->op = OP_TO_CHAR;
+        tail = NULL;
+        add_arg(expr, &tail, expression(p, 0));
+        second = node(p, OP_LITERAL, expr->offset);
+        if (second) {
+            second->value.type = DB_TEXT;
+            second->value.u.basic.text.data = expr->name[0] == 'd' ? "FMDay" : "FMMonth";
+            second->value.u.basic.text.size = expr->name[0] == 'd' ? 5 : 7;
+        }
+        add_arg(expr, &tail, second);
+        expect(p, TK_RPAREN);
+        return 1;
+    }
+    return 0;
+}
+
 static int scalar_call(parser_t *p, db_expr_t *expr)
 {
     static const struct { const char *name; db_op_t op; size_t lo, hi; } funcs[] = {
@@ -1402,6 +1705,11 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "md5", OP_MD5, 1, 1 }, { "sha256", OP_SHA256, 1, 1 },
         { "to_char", OP_TO_CHAR, 2, 2 }, { "to_date", OP_TO_DATE, 2, 2 },
         { "to_timestamp", OP_TO_TIMESTAMP, 2, 2 }, { "to_number", OP_TO_NUMBER, 2, 2 },
+        { "to_hex", OP_TO_HEX, 1, 1 }, { "add_months", OP_ADD_MONTHS, 2, 2 },
+        { "months_between", OP_MONTHS_BETWEEN, 2, 2 }, { "dayofmonth", OP_DAY, 1, 1 },
+        { "weekofyear", OP_WEEK, 1, 1 },
+        { "string_to_array", OP_STRING_TO_ARRAY, 2, 3 }, { "array_to_string", OP_ARRAY_TO_STRING, 2, 3 },
+        { "array_position", OP_ARRAY_POSITION, 2, 3 },
         { "round", OP_ROUND, 1, 2 }, { "trunc", OP_TRUNC, 1, 2 },
         { "truncate", OP_TRUNC, 1, 2 }, { "floor", OP_FLOOR, 1, 1 },
         { "ceil", OP_CEIL, 1, 1 }, { "ceiling", OP_CEIL, 1, 1 },
@@ -1426,6 +1734,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
     };
     db_expr_t *tail;
     size_t i;
+    if (foreign_call(p, expr)) return 1;
     if (!strcmp(expr->name,"timestampadd") || !strcmp(expr->name,"timestampdiff")) {
         db_time_unit_t unit;
         expr->op = !strcmp(expr->name,"timestampadd") ? OP_TIMESTAMPADD : OP_TIMESTAMPDIFF;
@@ -1612,54 +1921,12 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         return 1;
     }
     if (!strcmp(expr->name, "cast") || !strcmp(expr->name,"try_cast")) {
-        db_column_t target;
-        db_table_t *domain;
-        memset(&target,0,sizeof(target));
-        domain = NULL;
         expr->op = !strcmp(expr->name,"cast") ? OP_CAST : OP_TRY_CAST;
         expr->index = 1;
         advance(p);
         expr->left = expression(p,0);
         expect_keyword(p,"as");
-        if (take_keyword(p,"text")) target.type = DB_TEXT;
-        else if (take_keyword(p,"boolean") || take_keyword(p,"bool")) target.type = DB_BOOLEAN;
-        else if (keyword(p, "varchar") || keyword(p, "character") || keyword(p, "char") || keyword(p, "nchar") ||
-                 keyword(p, "nvarchar") || keyword(p, "national") || keyword(p, "clob") || keyword(p, "nclob") ||
-                 keyword(p, "uuid"))
-            column_type(p, &target);
-        else if (!scalar_target_type(p,&target) && !(domain = domain_type(p, &target)) && p->status == DB_OK)
-            parse_fail(p,DB_SYNTAX,"expected CAST target type");
-        if (!domain) collection_suffix(p, &target);
-        expr->value.type = target.type;
-        expr->value.u.cast.precision = target.precision;
-        expr->value.u.cast.scale = target.scale;
-        expr->value.u.cast.smallint = (unsigned char)target.smallint;
-        expr->value.u.cast.fixed_char = (unsigned char)target.fixed_char;
-        expr->value.u.cast.char_limit = target.char_limit;
-        expr->value.u.cast.cardinality = target.cardinality;
-        expect(p,TK_RPAREN);
-        if (domain && p->status == DB_OK) {
-            /* The cast value must satisfy the domain's constraints. */
-            db_expr_t *cast;
-            db_stmt_t *rules;
-            if (expr->op == OP_TRY_CAST) { parse_fail(p, DB_TYPE, "TRY_CAST cannot target a domain"); return 1; }
-            cast = node(p, OP_CAST, expr->offset);
-            if (!cast) return 1;
-            *cast = *expr;
-            cast->next = NULL;
-            p->status = db_domain_rules(p->stmt->db, domain, &rules);
-            if (p->status != DB_OK) return 1;
-            if (ds_vec_push(&p->stmt->domain_rules, &rules) != DS_OK) {
-                db_finalize(rules);
-                p->status = db_alloc_error(p->stmt->db);
-                return 1;
-            }
-            expr->op = OP_DOMAIN;
-            expr->index = 1;
-            expr->left = cast;
-            db_value_clear(&expr->value);
-            expr->value.u.rules = rules;
-        }
+        cast_target(p, expr, 1);
         return 1;
     }
     if (!strcmp(expr->name, "substring") || !strcmp(expr->name, "position")) {
@@ -3077,6 +3344,36 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
                 continue;
             }
         }
+        if (!negative && keyword(p, "collate")) {
+            /* value COLLATE name (6.31): an explicit collation, binding
+             * tighter than any operator. */
+            int collation;
+            offset = p->start;
+            advance(p);
+            collation = collation_clause(p);
+            if (collation < 0) break;
+            parent = node(p, OP_COLLATE, offset);
+            if (!parent) break;
+            tail = NULL;
+            add_arg(parent, &tail, left);
+            parent->value.u.basic.integer = collation | DB_COLLATE_EXPLICIT;
+            left = parent;
+            continue;
+        }
+        if (!negative && p->token == TK_COLON && p->end < p->size && p->sql[p->end] == ':') {
+            /* PostgreSQL's x::type, CAST (x AS type), binding tighter than
+             * any operator. */
+            offset = p->start;
+            advance(p);
+            advance(p);
+            parent = node(p, OP_CAST, offset);
+            if (!parent) break;
+            parent->index = 1;
+            parent->left = left;
+            cast_target(p, parent, 0);
+            left = parent;
+            continue;
+        }
         if (!negative && minimum <= 80 && keyword(p, "at")) {
             /* datetime AT TIME ZONE zone | AT LOCAL (6.33), binding tighter
              * than arithmetic: the zone is a primary. */
@@ -3097,6 +3394,37 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
                     parent->index = 2;
                 }
                 left = parent;
+                continue;
+            }
+        }
+        if (!negative && minimum <= 60 && (keyword(p, "div") || keyword(p, "mod"))) {
+            /* MySQL's a DIV b, TRUNC (a / b), and a MOD b, MOD (a, b): only
+             * where an operand follows, so DIV and MOD stay names. */
+            int division;
+            look = *p;
+            advance(&look);
+            if (look.token == TK_NUMBER || look.token == TK_DECIMAL || look.token == TK_FLOAT ||
+                look.token == TK_PARAMETER || look.token == TK_LPAREN || look.token == TK_MINUS ||
+                look.token == TK_PLUS || look.token == TK_STRING ||
+                (look.token == TK_NAME && !keyword(&look, "from") && !keyword(&look, "where") &&
+                 !keyword(&look, "as") && !keyword(&look, "order") && !keyword(&look, "group"))) {
+                division = keyword(p, "div");
+                offset = p->start;
+                *p = look;
+                right = expression(p, 61);
+                parent = node(p, division ? OP_DIV : OP_MOD, offset);
+                if (!parent || !right) break;
+                tail = NULL;
+                add_arg(parent, &tail, left);
+                add_arg(parent, &tail, right);
+                left = parent;
+                if (division) {
+                    parent = node(p, OP_TRUNC, offset);
+                    if (!parent) break;
+                    tail = NULL;
+                    add_arg(parent, &tail, left);
+                    left = parent;
+                }
                 continue;
             }
         }
@@ -4848,7 +5176,7 @@ int db_is_domain(const db_table_t *t)
 static const char *const builtin_types[] = {
     "integer", "int", "smallint", "bigint", "decimal", "numeric", "real", "float", "float4", "float8",
     "double", "text", "varchar", "char", "character", "boolean", "bool", "date", "time", "timestamp", "uuid",
-    "interval"
+    "interval", "int2", "int4", "int8", "tinyint", "mediumint", "timestamptz", "timetz"
 };
 
 /* Source text from begin to end, without trailing blanks. */
@@ -4900,6 +5228,7 @@ static db_table_t *domain_type(parser_t *p, db_column_t *column)
     column->precision = def->type.precision;
     column->scale = def->type.scale;
     column->cardinality = def->type.cardinality;
+    column->collation = def->type.collation;
     column->domain = name;
     depend(p, *found);
     db_require(p->stmt, (*found)->name, NULL, PRIV_USAGE);
@@ -5004,7 +5333,12 @@ static void domain_body(parser_t *p, db_domain_def_t *def, const char *domain)
             if (def->not_null) parse_fail(p, DB_SYNTAX, "conflicting NULL and NOT NULL");
             nullable = 1;
         } else if (take_keyword(p, "check")) domain_check(p, def, name, domain);
-        else if (keyword(p, "collate")) parse_fail(p, DB_SYNTAX, "COLLATE is not supported");
+        else if (keyword(p, "collate")) {
+            size_t at;
+            at = p->start;
+            advance(p);
+            column_collation(p, &def->type, at);
+        }
         else parse_fail(p, DB_SYNTAX, "expected DEFAULT, NOT NULL, NULL or CHECK");
     }
 }
@@ -5034,6 +5368,7 @@ char *db_domain_text(db_stmt_t *stmt, const db_domain_def_t *def)
     const char *c;
     char *text, *at;
     size = 8 + strlen(def->type_text);
+    if (def->type.collation) size += 12 + strlen(db_collation_name(def->type.collation));
     if (def->default_text) size += 9 + strlen(def->default_text);
     if (def->not_null) size += 9;
     for (i = 0; i < def->check_count; i++)
@@ -5042,6 +5377,11 @@ char *db_domain_text(db_stmt_t *stmt, const db_domain_def_t *def)
     if (!text) return NULL;
     strcpy(text, "DOMAIN ");
     strcat(text, def->type_text);
+    if (def->type.collation) {
+        strcat(text, " COLLATE \"");
+        strcat(text, db_collation_name(def->type.collation));
+        strcat(text, "\"");
+    }
     if (def->default_text) { strcat(text, " DEFAULT "); strcat(text, def->default_text); }
     if (def->not_null) strcat(text, " NOT NULL");
     for (i = 0; i < def->check_count; i++) {
@@ -5555,6 +5895,7 @@ static void create_index(parser_t *p)
     p->stmt->kind = ST_CREATE_INDEX;
     p->stmt->index_unique = take_keyword(p, "unique");
     expect_keyword(p, "index");
+    take_keyword(p, "concurrently");
     memset(&def, 0, sizeof(def));
     if (take_keyword(p, "if")) {
         expect_keyword(p, "not");
@@ -5582,6 +5923,40 @@ static void create_index(parser_t *p)
         advance(p);
     }
     expect(p, TK_RPAREN);
+    if (take_keyword(p, "include")) {
+        /* INCLUDE (columns): a covering index's payload. Every column of a
+         * row is at hand already, so the columns are only checked. */
+        const char *key;
+        db_table_t **found;
+        db_column_t *col;
+        char *name;
+        size_t i, offset;
+        key = p->stmt->table_name;
+        found = key ? (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key) : NULL;
+        expect(p, TK_LPAREN);
+        while (p->status == DB_OK) {
+            offset = p->start;
+            name = identifier(p);
+            if (p->status != DB_OK) return;
+            for (i = 0; found && i < ds_vec_size(&(*found)->columns); i++) {
+                col = (db_column_t *)ds_vec_at(&(*found)->columns, i);
+                if (!strcmp(col->name, name)) break;
+            }
+            if (found && i == ds_vec_size(&(*found)->columns)) {
+                p->status = db_fail(p->stmt->db, DB_NOT_FOUND, offset, "unknown column");
+                return;
+            }
+            if (p->token != TK_COMMA) break;
+            advance(p);
+        }
+        expect(p, TK_RPAREN);
+    }
+    if (take_keyword(p, "with")) {
+        /* WITH (storage_parameter = value, ...): accepted. */
+        expect(p, TK_LPAREN);
+        while (p->status == DB_OK && p->token != TK_RPAREN && p->token != TK_END) advance(p);
+        expect(p, TK_RPAREN);
+    }
     if (p->status == DB_OK && ds_vec_push(&p->stmt->unique_defs, &def) != DS_OK)
         p->status = db_alloc_error(p->stmt->db);
 }
@@ -5629,7 +6004,12 @@ static void alter_columns(parser_t *p)
         column_type(p, &column);
         while (p->status == DB_OK) {
             if (take_keyword(p, "default")) column_default(p, &column);
-            else if (take_keyword(p, "null")) {
+            else if (keyword(p, "collate")) {
+                size_t at;
+                at = p->start;
+                advance(p);
+                column_collation(p, &column, at);
+            } else if (take_keyword(p, "null")) {
                 if (column.not_null) parse_fail(p, DB_SYNTAX, "conflicting NULL and NOT NULL");
             } else if (take_keyword(p, "not")) {
                 expect_keyword(p, "null");
@@ -5699,6 +6079,12 @@ static void alter_columns(parser_t *p)
     if (take_keyword(p, "type")) {
         /* TYPE t: SET DATA TYPE t, as PostgreSQL spells it. */
         column_type(p, &column);
+        if (keyword(p, "collate")) {
+            size_t at;
+            at = p->start;
+            advance(p);
+            column_collation(p, &column, at);
+        }
         p->stmt->alter_action = 5;
     } else if (take_keyword(p, "set")) {
         if (take_keyword(p, "default")) {
@@ -5711,6 +6097,12 @@ static void alter_columns(parser_t *p)
             /* SET DATA TYPE t (11.17): stored values converted. */
             expect_keyword(p, "type");
             column_type(p, &column);
+            if (keyword(p, "collate")) {
+                size_t at;
+                at = p->start;
+                advance(p);
+                column_collation(p, &column, at);
+            }
             p->stmt->alter_action = 5;
         } else {
             expect_keyword(p, "not");
@@ -6254,7 +6646,12 @@ static void create_table(parser_t *p)
                 continue;
             }
             if (take_keyword(p, "default")) column_default(p, &column);
-            else if (keyword(p, "generated") && column.domain) {
+            else if (keyword(p, "collate")) {
+                size_t at;
+                at = p->start;
+                advance(p);
+                column_collation(p, &column, at);
+            } else if (keyword(p, "generated") && column.domain) {
                 parse_fail(p, DB_TYPE, "a generated or identity column cannot have a domain type");
             } else if (take_keyword(p, "generated")) identity_column(p, &column);
             else if (take_keyword(p, "check")) check_constraint(p, constraint, column.name);
@@ -10158,8 +10555,16 @@ static size_t window_count(parser_t *p, size_t *parameter)
 
 static void query_tail(parser_t *p)
 {
-    int limited;
+    int limited, top;
     if (take_keyword(p, "order")) order_clause(p);
+    top = p->top;
+    p->top = 0;
+    if (top == 2 && !ds_vec_size(&p->stmt->order)) {
+        parse_fail(p, DB_SYNTAX, "TOP with PERCENT or WITH TIES requires ORDER BY"); return;
+    }
+    if (top && (keyword(p, "limit") || keyword(p, "fetch") || keyword(p, "offset"))) {
+        parse_fail(p, DB_SYNTAX, "TOP cannot be combined with LIMIT, OFFSET or FETCH"); return;
+    }
     limited = take_keyword(p, "limit");
     if (limited && !take_keyword(p, "all"))
         p->stmt->limit = window_count(p, &p->stmt->limit_parameter);
@@ -10307,11 +10712,48 @@ static void projection_list(parser_t *p)
     }
 }
 
+/* SQL Server's TOP n [PERCENT] [WITH TIES], or TOP (n): FETCH FIRST. */
+static void top_clause(parser_t *p)
+{
+    parser_t look;
+    int parenthesized;
+    parenthesized = p->token == TK_LPAREN;
+    if (parenthesized) advance(p);
+    look = *p;
+    advance(&look);
+    if (parenthesized && look.token == TK_RPAREN) advance(&look);
+    p->top = 1;
+    if (keyword(&look, "percent")) {
+        if (p->token != TK_NUMBER && p->token != TK_DECIMAL && p->token != TK_FLOAT &&
+            p->token != TK_PARAMETER) {
+            parse_fail(p, DB_SYNTAX, "TOP PERCENT takes a number or a parameter"); return;
+        }
+        p->stmt->percent = prefix(p);
+        p->top = 2;
+    } else p->stmt->limit = window_count(p, &p->stmt->limit_parameter);
+    if (parenthesized) expect(p, TK_RPAREN);
+    if (p->top == 2) expect_keyword(p, "percent");
+    if (take_keyword(p, "with")) {
+        expect_keyword(p, "ties");
+        p->stmt->with_ties = 1;
+        p->top = 2;
+    }
+}
+
 static void select_rows(parser_t *p)
 {
     p->stmt->kind = ST_SELECT;
     p->stmt->distinct = take_keyword(p, "distinct");
     if (!p->stmt->distinct) take_keyword(p, "all");
+    if (keyword(p, "top")) {
+        parser_t look;
+        look = *p;
+        advance(&look);
+        if (look.token == TK_NUMBER || look.token == TK_LPAREN || look.token == TK_PARAMETER) {
+            *p = look;
+            top_clause(p);
+        }
+    }
     projection_list(p);
     if (take_keyword(p, "from")) from_clause(p);
     if (take_keyword(p, "where")) p->stmt->where = expression(p, 0);
@@ -11570,7 +12012,40 @@ static void grant_statement(parser_t *p, int revoke)
 }
 
 /* CREATE ROLE r [WITH ADMIN {CURRENT_USER | CURRENT_ROLE}], DROP ROLE r. */
-static void role_statement(parser_t *p, int drop)
+/* A role or user name: an identifier, or MySQL's 'name'@'host' (a
+ * string, the host part ignored). */
+static char *user_name(parser_t *p)
+{
+    char *name;
+    if (p->token == TK_STRING && !p->binary) {
+        name = token_text(p, NULL);
+        advance(p);
+    } else name = identifier(p);
+    if (p->status == DB_OK && p->token == TK_AT) {
+        advance(p);
+        if (p->token == TK_STRING || p->token == TK_NAME) advance(p);
+        else parse_fail(p, DB_SYNTAX, "expected a host name");
+    }
+    return name;
+}
+
+/* Login attributes of PostgreSQL's CREATE and ALTER ROLE or USER (LOGIN,
+ * PASSWORD 'x', VALID UNTIL ..., CONNECTION LIMIT n, ...) and MySQL's
+ * (IDENTIFIED BY 'x', ACCOUNT LOCK, ...): accepted and not kept, as an
+ * embedded database has no logins. */
+static void login_options(parser_t *p)
+{
+    while (p->status == DB_OK && p->token != TK_END && p->token != TK_SEMI) {
+        if (keyword(p, "rename")) {
+            parse_fail(p, DB_SYNTAX, "roles cannot be renamed"); return;
+        }
+        advance(p);
+    }
+}
+
+/* CREATE ROLE, DROP ROLE (drop 1), and CREATE USER, DROP USER (user 1),
+ * which are roles here. */
+static void role_statement_as(parser_t *p, int drop, int user)
 {
     db_grant_stmt_t *g;
     g = (db_grant_stmt_t *)db_arena_alloc(p->stmt, sizeof(*g));
@@ -11581,13 +12056,182 @@ static void role_statement(parser_t *p, int drop)
     g->action = drop ? AUTH_DROP_ROLE : AUTH_CREATE_ROLE;
     g->names = (char **)db_arena_alloc(p->stmt, sizeof(char *));
     if (!g->names) { p->status = db_alloc_error(p->stmt->db); return; }
-    g->names[0] = identifier(p);
+    if (take_keyword(p, "if")) {
+        if (!drop) expect_keyword(p, "not");
+        expect_keyword(p, "exists");
+        g->if_exists = 1;
+    }
+    g->names[0] = user ? user_name(p) : identifier(p);
     g->name_count = 1;
-    if (!drop && take_keyword(p, "with")) {
-        expect_keyword(p, "admin");
-        if (take_keyword(p, "current_user")) g->granted_by = 1;
-        else if (take_keyword(p, "current_role")) g->granted_by = 2;
-        else parse_fail(p, DB_SYNTAX, "expected CURRENT_USER or CURRENT_ROLE");
+    if (drop) return;
+    if (keyword(p, "with")) {
+        parser_t look;
+        look = *p;
+        advance(&look);
+        if (keyword(&look, "admin")) {
+            *p = look;
+            advance(p);
+            if (take_keyword(p, "current_user")) g->granted_by = 1;
+            else if (take_keyword(p, "current_role")) g->granted_by = 2;
+            else parse_fail(p, DB_SYNTAX, "expected CURRENT_USER or CURRENT_ROLE");
+            return;
+        }
+    }
+    login_options(p);
+}
+
+static void role_statement(parser_t *p, int drop)
+{
+    role_statement_as(p, drop, 0);
+}
+
+/* ALTER ROLE or USER name options: the role must exist; its options are
+ * login attributes, which are not kept. */
+static void alter_role(parser_t *p, int user)
+{
+    db_grant_stmt_t *g;
+    g = (db_grant_stmt_t *)db_arena_alloc(p->stmt, sizeof(*g));
+    if (!g) { p->status = db_alloc_error(p->stmt->db); return; }
+    memset(g, 0, sizeof(*g));
+    p->stmt->kind = ST_AUTHORIZATION;
+    p->stmt->grant = g;
+    g->action = AUTH_CHECK_ROLE;
+    g->names = (char **)db_arena_alloc(p->stmt, sizeof(char *));
+    if (!g->names) { p->status = db_alloc_error(p->stmt->db); return; }
+    if (take_keyword(p, "if")) {
+        expect_keyword(p, "exists");
+        g->if_exists = 1;
+    }
+    g->names[0] = user ? user_name(p) : identifier(p);
+    g->name_count = 1;
+    login_options(p);
+}
+
+/* CREATE COLLATION [IF NOT EXISTS] name {FROM existing | FOR charset FROM
+ * existing [NO PAD | PAD SPACE] | (LOCALE = '...', DETERMINISTIC = b,
+ * PROVIDER = p, ...)} (action 1) and DROP COLLATION [IF EXISTS] name
+ * [CASCADE | RESTRICT] (action 2). A created collation names one of the
+ * built-in ones; PostgreSQL's ICU locales name the one that compares
+ * as they do. */
+static void collation_statement(parser_t *p, int action)
+{
+    db_stmt_t *s;
+    char *name, *locale, *option;
+    size_t offset;
+    int base, deterministic;
+    s = p->stmt;
+    s->kind = ST_COLLATION;
+    s->collation_action = action;
+    if (take_keyword(p, "if")) {
+        if (action == 1) expect_keyword(p, "not");
+        expect_keyword(p, "exists");
+        if (action == 1) s->if_not_exists = 1;
+        else s->if_exists = 1;
+    }
+    name = identifier(p);
+    while (p->status == DB_OK && p->token == TK_DOT) {
+        advance(p);
+        name = identifier(p);
+    }
+    s->table_name = name;
+    if (p->status != DB_OK) return;
+    if (action == 2) {
+        if (!take_keyword(p, "cascade")) take_keyword(p, "restrict");
+        return;
+    }
+    base = -1;
+    if (take_keyword(p, "for")) {
+        /* The character set: UTF-8, whatever it is called. */
+        identifier(p);
+        while (p->status == DB_OK && p->token == TK_DOT) {
+            advance(p);
+            identifier(p);
+        }
+        expect_keyword(p, "from");
+        base = collation_clause(p);
+        if (take_keyword(p, "pad")) {
+            expect_keyword(p, "space");
+            if (base == DB_COLLATE_DEFAULT) base = DB_COLLATE_RTRIM;
+        } else if (take_keyword(p, "no")) expect_keyword(p, "pad");
+    } else if (take_keyword(p, "from")) base = collation_clause(p);
+    else {
+        locale = NULL;
+        deterministic = 1;
+        offset = p->start;
+        expect(p, TK_LPAREN);
+        while (p->status == DB_OK) {
+            option = identifier(p);
+            expect(p, TK_EQ);
+            if (p->status != DB_OK) return;
+            if (!strcmp(option, "deterministic")) {
+                if (take_keyword(p, "false") || take_keyword(p, "off")) deterministic = 0;
+                else if (!take_keyword(p, "true") && !take_keyword(p, "on")) {
+                    parse_fail(p, DB_SYNTAX, "DETERMINISTIC takes TRUE or FALSE"); return;
+                }
+            } else {
+                char *value;
+                value = NULL;
+                if (p->token == TK_STRING && !p->binary) value = token_text(p, NULL);
+                else if (p->token == TK_NAME) value = identifier(p);
+                else { parse_fail(p, DB_SYNTAX, "expected an option value"); return; }
+                if (p->token == TK_STRING) advance(p);
+                if (!strcmp(option, "locale") || !strcmp(option, "lc_collate")) locale = value;
+            }
+            if (p->token != TK_COMMA) break;
+            advance(p);
+        }
+        expect(p, TK_RPAREN);
+        if (p->status != DB_OK) return;
+        if (!locale) { parse_fail(p, DB_SYNTAX, "CREATE COLLATION needs FROM or a LOCALE"); return; }
+        base = db_collation_locale(locale, deterministic);
+        if (base < 0) {
+            p->status = db_fail_state(s->db, "42704", DB_NOT_FOUND, offset, "no collation compares as that locale");
+            return;
+        }
+    }
+    s->collation_base = base;
+}
+
+/* ANALYZE [VERBOSE] [TABLE] [t [(columns)], ...] (PostgreSQL, MySQL and
+ * SQLite), CLUSTER [VERBOSE] [t [USING index]] (PostgreSQL) and OPTIMIZE
+ * TABLE t, ... (MySQL). Statistics and physical order mean nothing to
+ * tables held in memory: the tables are checked and nothing else runs. */
+static void maintenance_statement(parser_t *p)
+{
+    db_table_t **found;
+    const char *key;
+    char *name;
+    size_t offset;
+    int kind;
+    kind = take_keyword(p, "cluster") ? 1 : take_keyword(p, "optimize") ? 2 : 0;
+    if (!kind && !take_keyword(p, "analyze")) expect_keyword(p, "analyse");
+    p->stmt->kind = ST_MAINTENANCE;
+    p->stmt->cursor_flags = kind;
+    take_keyword(p, "verbose");
+    if (kind == 2) expect_keyword(p, "table");
+    else take_keyword(p, "table");
+    while (p->status == DB_OK && p->token != TK_END && p->token != TK_SEMI) {
+        offset = p->start;
+        name = relation_name(p, NULL);
+        if (p->status != DB_OK) return;
+        key = name;
+        found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+        if (!found || (*found)->sequence || (*found)->view_text) {
+            p->status = db_fail(p->stmt->db, DB_NOT_FOUND, offset, "unknown table");
+            return;
+        }
+        db_require(p->stmt, name, NULL, PRIV_SELECT);
+        if (p->token == TK_LPAREN && !kind) {
+            /* ANALYZE t (columns). */
+            do {
+                advance(p);
+                identifier(p);
+            } while (p->status == DB_OK && p->token == TK_COMMA);
+            expect(p, TK_RPAREN);
+        }
+        if (kind == 1 && take_keyword(p, "using")) identifier(p);
+        if (kind == 1 || p->token != TK_COMMA) break;
+        advance(p);
     }
 }
 
@@ -13369,6 +14013,10 @@ static void parse_statement(parser_t *pp)
             else if (take_keyword(&p, "restrict")) stmt->drop_behavior = DROP_RESTRICT;
         } else if (take_keyword(&p, "role")) {
             role_statement(&p, 1);
+        } else if (take_keyword(&p, "user")) {
+            role_statement_as(&p, 1, 1);
+        } else if (take_keyword(&p, "collation")) {
+            collation_statement(&p, 2);
         } else {
             /* DROP SPECIFIC {FUNCTION | PROCEDURE} key: one overload (T341). */
             stmt->drop_specific = take_keyword(&p, "specific");
@@ -13428,6 +14076,8 @@ static void parse_statement(parser_t *pp)
         }
     } else if (!stmt->explain_only && take_keyword(&p, "alter")) {
         if (take_keyword(&p, "domain")) alter_domain(&p);
+        else if (take_keyword(&p, "role")) alter_role(&p, 0);
+        else if (take_keyword(&p, "user")) alter_role(&p, 1);
         else if (take_keyword(&p, "sequence")) {
             stmt->kind = ST_ALTER_SEQUENCE;
             stmt->table_name = relation_name(&p, NULL);
@@ -13479,6 +14129,8 @@ static void parse_statement(parser_t *pp)
         }
         else if (take_keyword(&p, "schema") || take_keyword(&p, "database")) create_schema(&p);
         else if (take_keyword(&p, "role")) role_statement(&p, 0);
+        else if (take_keyword(&p, "user")) role_statement_as(&p, 0, 1);
+        else if (take_keyword(&p, "collation")) collation_statement(&p, 1);
         else if (take_keyword(&p, "recursive")) {
             expect_keyword(&p, "view");
             if (p.status == DB_OK) create_view(&p, 1);
@@ -13537,6 +14189,9 @@ static void parse_statement(parser_t *pp)
         expect_keyword(&p, "view");
         if (p.status == DB_OK) matview_statement(&p, 2);
     }
+    else if (!stmt->explain_only && (keyword(&p, "analyze") || keyword(&p, "analyse") || keyword(&p, "cluster") ||
+                                     keyword(&p, "optimize")))
+        maintenance_statement(&p);
     else if (!stmt->explain_only && keyword(&p, "lock")) lock_statement(&p);
     else if (!stmt->explain_only && keyword(&p, "unlock")) lock_statement(&p);
     else if (!stmt->explain_only) transaction_statement(&p);

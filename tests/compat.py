@@ -1,8 +1,14 @@
 """Statements other engines' users write: SHOW and DESCRIBE, AUTO_INCREMENT
 and SERIAL, DEFAULT for an INTEGER primary key, INSERT IGNORE and OR
 IGNORE, REPLACE and OR REPLACE, ON DUPLICATE KEY UPDATE, LOCK TABLE and
-LOCK TABLES, FOR UPDATE and FOR SHARE, CREATE DATABASE and USE. Random
-writes in the SQLite spellings are compared with SQLite."""
+LOCK TABLES, FOR UPDATE and FOR SHARE, CREATE DATABASE and USE, x::type,
+TOP, DIV and MOD, DECODE, the date functions of SQL Server, MySQL and
+Oracle, CONCAT of any values, ANALYZE and CLUSTER, CREATE USER, INCLUDE,
+GENERATE_SERIES of dates and PostgreSQL's array functions. Random writes
+in the SQLite spellings are compared with SQLite; DATEDIFF, ADD_MONTHS,
+MONTHS_BETWEEN, TO_HEX and TOP are compared with Python on random
+values."""
+import datetime
 import glob
 import importlib.util
 import os
@@ -287,6 +293,183 @@ def rules():
     same(db, "SELECT describe, lock FROM show", [])
 
 
+def month_end(y, m):
+    """The last day of month m (1 to 12) of year y."""
+    return (datetime.date(y + m // 12, m % 12 + 1, 1) - datetime.timedelta(days=1)).day
+
+
+def model_datediff(unit, a, b):
+    """SQL Server's DATEDIFF: the unit's boundaries from a to b."""
+    if unit == "year":
+        return b.year - a.year
+    if unit == "quarter":
+        return (b.year * 4 + (b.month - 1) // 3) - (a.year * 4 + (a.month - 1) // 3)
+    if unit == "month":
+        return (b.year * 12 + b.month) - (a.year * 12 + a.month)
+    if unit == "week":
+        # Weeks begin on Sunday; 0001-01-01, ordinal 1, is a Monday.
+        return b.date().toordinal() // 7 - a.date().toordinal() // 7
+    epoch = datetime.datetime(1, 1, 1)
+    us = {"day": 86400 * 10 ** 6, "hour": 3600 * 10 ** 6, "minute": 60 * 10 ** 6, "second": 10 ** 6,
+          "millisecond": 1000, "microsecond": 1}[unit]
+    ta = (a - epoch) // datetime.timedelta(microseconds=1)
+    tb = (b - epoch) // datetime.timedelta(microseconds=1)
+    return tb // us - ta // us
+
+
+def model_add_months(d, n):
+    """Oracle's ADD_MONTHS: a month's last day stays the last day."""
+    total = d.year * 12 + d.month - 1 + n
+    y, m = total // 12, total % 12 + 1
+    day = d.day
+    if day == month_end(d.year, d.month) or day > month_end(y, m):
+        day = month_end(y, m)
+    return datetime.date(y, m, day)
+
+
+def model_months_between(a, b):
+    months = (a.year - b.year) * 12 + (a.month - b.month)
+    if a.day == b.day or (a.day == month_end(a.year, a.month) and b.day == month_end(b.year, b.month)):
+        return float(months)
+    seconds = (a.hour * 3600 + a.minute * 60 + a.second) - (b.hour * 3600 + b.minute * 60 + b.second)
+    return months + ((a.day - b.day) + seconds / 86400.0) / 31.0
+
+
+def random_moment(rng):
+    y, m = rng.randrange(1990, 2040), rng.randrange(1, 13)
+    return datetime.datetime(y, m, rng.randrange(1, month_end(y, m) + 1), rng.randrange(24), rng.randrange(60),
+                             rng.randrange(60), rng.randrange(1000) * 1000 * rng.randrange(2))
+
+
+def compared(seed):
+    """Date functions, TO_HEX and TOP against models written here."""
+    global checks
+    rng = random.Random(seed)
+    db = dsadb.connect()
+    for _ in range(150):
+        a, b = random_moment(rng), random_moment(rng)
+        if rng.random() < 0.3:
+            b = a + datetime.timedelta(seconds=rng.randrange(-200000, 200000))
+        unit = rng.choice(["year", "quarter", "month", "week", "day", "hour", "minute", "second", "millisecond"])
+        got = db.execute("SELECT DATEDIFF(%s, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP))" % unit,
+                         (a.isoformat(" "), b.isoformat(" ")))[0][0]
+        assert got == model_datediff(unit, a, b), (unit, a, b, got, model_datediff(unit, a, b))
+        d = a.date().replace(day=rng.choice([a.day, min(29, month_end(a.year, a.month)),
+                                             min(30, month_end(a.year, a.month)), month_end(a.year, a.month)]))
+        n = rng.randrange(-40, 41)
+        got = db.execute("SELECT ADD_MONTHS(CAST(? AS DATE), ?)", (d.isoformat(), n))[0][0]
+        assert got == model_add_months(d, n).isoformat(), (d, n, got)
+        got = db.execute("SELECT MONTHS_BETWEEN(CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP))",
+                         (a.replace(microsecond=0).isoformat(" "), b.replace(microsecond=0).isoformat(" ")))[0][0]
+        want = model_months_between(a.replace(microsecond=0), b.replace(microsecond=0))
+        assert abs(got - want) < 1e-9, (a, b, got, want)
+        v = rng.randrange(-2 ** 31, 2 ** 31)
+        assert db.execute("SELECT TO_HEX(?)", (v,))[0][0] == "%x" % (v & 0xFFFFFFFF)
+        checks += 4
+    db.execute("CREATE TABLE tp (id INTEGER PRIMARY KEY, g INTEGER)")
+    db.executemany("INSERT INTO tp VALUES (?, ?)", [(i, rng.randrange(8)) for i in range(60)])
+    for _ in range(40):
+        n = rng.randrange(0, 70)
+        same(db, "SELECT TOP %d id FROM tp ORDER BY g, id" % n,
+             db.execute("SELECT id FROM tp ORDER BY g, id FETCH FIRST %d ROWS ONLY" % n))
+        same(db, "SELECT TOP (%d) WITH TIES g FROM tp ORDER BY g" % n,
+             db.execute("SELECT g FROM tp ORDER BY g FETCH FIRST %d ROWS WITH TIES" % n) if n else [])
+        pct = rng.randrange(0, 101)
+        same(db, "SELECT TOP %d PERCENT id FROM tp ORDER BY id" % pct,
+             db.execute("SELECT id FROM tp ORDER BY id FETCH FIRST %d PERCENT ROWS ONLY" % pct))
+
+
+def extensions():
+    db = dsadb.connect()
+    # x::type and PostgreSQL's type names.
+    same(db, "SELECT '12'::INTEGER + 1, 3.7::int, '2026-12-12'::date, 1::text || 'x', '7'::varchar(3)",
+         [(13, 4, "2026-12-12", "1x", "7")])
+    same(db, "SELECT '5'::int4 + '6'::int8 + '1'::int2 + '2'::tinyint, -2::integer", [(14, -2)])
+    # DIV and MOD, and the names stay names.
+    same(db, "SELECT 7 DIV 2, -7 DIV 2, 7 MOD 3, 2 + 7 MOD 3 * 2", [(3, -3, 1, 4)])
+    db.execute("CREATE TABLE dm (div INTEGER, mod INTEGER)")
+    db.execute("INSERT INTO dm VALUES (8, 3)")
+    same(db, "SELECT div DIV mod, div MOD mod, div, mod FROM dm", [(2, 2, 8, 3)])
+    # TOP.
+    fails(db, "SELECT TOP 1 WITH TIES div FROM dm", "42601")
+    fails(db, "SELECT TOP 1 div FROM dm LIMIT 1", "42601")
+    same(db, "SELECT top FROM (SELECT 1 AS top) AS x", [(1,)])
+    # DECODE: NULL finds NULL; two arguments are PostgreSQL's DECODE.
+    same(db, "SELECT DECODE(2, 5, 'five', 'other'), DECODE(NULL, NULL, 'null', 'x'), DECODE(3, 1, 'one', 2, 'two')",
+         [("other", "null", None)])
+    same(db, "SELECT DECODE('6869', 'hex')", [(b"hi",)])
+    # Date functions.
+    same(db, "SELECT DATEADD(DAY, 3, DATE '2026-01-01'), DATEADD(mm, 1, DATE '2026-01-31'), "
+             "DATEDIFF(year, DATE '2025-12-31', DATE '2026-01-01')", [("2026-01-04", "2026-02-28", 1)])
+    same(db, "SELECT DATEDIFF(DATE '2026-12-12', DATE '2026-01-01'), DATE_ADD(DATE '2026-01-31', INTERVAL '1' MONTH), "
+             "ADDDATE(DATE '2026-01-01', 10), SUBDATE(DATE '2026-01-11', 10)",
+         [(345, "2026-02-28", "2026-01-11", "2026-01-01")])
+    same(db, "SELECT ADD_MONTHS(DATE '2026-02-28', 1), DAYOFWEEK(DATE '2026-12-12'), WEEKDAY(DATE '2026-12-12'), "
+             "DAYOFMONTH(DATE '2026-12-12'), WEEKOFYEAR(DATE '2026-12-12'), DAYNAME(DATE '2026-12-12'), "
+             "MONTHNAME(DATE '2026-12-12')", [("2026-03-31", 7, 5, 12, 50, "Saturday", "December")])
+    fails(db, "SELECT DATEADD(fortnight, 1, DATE '2026-01-01')", "42601")
+    fails(db, "SELECT ADD_MONTHS(DATE '9999-12-01', 1)", "22003")
+    same(db, "SELECT TO_HEX(255), TO_HEX(-1), TO_HEX(CAST(-1 AS BIGINT)), TO_HEX(0)",
+         [("ff", "ffffffff", "ffffffffffffffff", "0")])
+    # CONCAT and CONCAT_WS of any values; text || value.
+    same(db, "SELECT CONCAT('a', 1, NULL, 2.5, TRUE, DATE '2026-12-12'), CONCAT_WS('-', 'a', NULL, 'b', 3), "
+             "CONCAT_WS(NULL, 'a'), 'a' || 1, 2 || 'b', 'c' || NULL", [("a12.5TRUE2026-12-12", "a-b-3", None, "a1", "2b", None)])
+    same(db, "SELECT CONCAT(X'0102', X'03')", [(b"\x01\x02\x03",)])
+    fails(db, "SELECT 1 || 2", "42804")
+    # ANALYZE, CLUSTER, OPTIMIZE TABLE: checked, nothing to do.
+    db.execute("CREATE TABLE mt (id INTEGER PRIMARY KEY, a VARCHAR(10), b INTEGER)")
+    for sql in ("ANALYZE", "ANALYZE mt", "ANALYZE VERBOSE mt (id, a)", "ANALYZE TABLE mt", "CLUSTER mt",
+                "CLUSTER VERBOSE mt USING mt_pkey", "OPTIMIZE TABLE mt"):
+        same(db, sql, [])
+    fails(db, "ANALYZE nosuch", "42P01")
+    # CREATE, ALTER and DROP USER are roles.
+    for sql in ("CREATE USER alice", "CREATE USER IF NOT EXISTS alice", "CREATE USER bob WITH LOGIN PASSWORD 'x'",
+                "CREATE USER 'carol'@'localhost' IDENTIFIED BY 'pw'", "CREATE ROLE dave WITH LOGIN",
+                "ALTER USER alice WITH PASSWORD 'y'", "ALTER USER 'carol'@'%' IDENTIFIED BY 'z'",
+                "GRANT SELECT ON mt TO alice", "DROP USER bob", "DROP USER IF EXISTS bob", "DROP ROLE IF EXISTS zed"):
+        same(db, sql, [])
+    same(db, "SELECT role_name FROM information_schema.applicable_roles ORDER BY 1",
+         [("alice",), ("carol",), ("dave",)])
+    fails(db, "ALTER ROLE nobody WITH LOGIN", "42704")
+    fails(db, "CREATE USER alice", "42710")
+    # INCLUDE, CONCURRENTLY and storage parameters.
+    same(db, "CREATE INDEX mi1 ON mt (b) INCLUDE (a)", [])
+    same(db, "CREATE UNIQUE INDEX CONCURRENTLY mi2 ON mt (a) INCLUDE (b, id) WITH (fillfactor = 70)", [])
+    fails(db, "CREATE INDEX mi3 ON mt (b) INCLUDE (nosuch)", "42703")
+    # GENERATE_SERIES of dates and timestamps.
+    same(db, "SELECT * FROM GENERATE_SERIES(DATE '2026-01-30', DATE '2026-02-01', INTERVAL '1' DAY) AS g(d)",
+         [("2026-01-30",), ("2026-01-31",), ("2026-02-01",)])
+    same(db, "SELECT * FROM GENERATE_SERIES(DATE '2026-01-01', DATE '2027-01-01', INTERVAL '5' MONTH) AS g(d)",
+         [("2026-01-01",), ("2026-06-01",), ("2026-11-01",)])
+    same(db, "SELECT * FROM GENERATE_SERIES(TIMESTAMP '2026-01-01 03:00:00', TIMESTAMP '2026-01-01 00:00:00', "
+             "INTERVAL '-90' MINUTE) WITH ORDINALITY AS g(t, n)",
+         [("2026-01-01 03:00:00", 1), ("2026-01-01 01:30:00", 2), ("2026-01-01 00:00:00", 3)])
+    same(db, "SELECT COUNT(*) FROM GENERATE_SERIES(DATE '2026-01-01', DATE '2026-12-31', INTERVAL '1' DAY) AS g(d)",
+         [(365,)])
+    same(db, "SELECT * FROM GENERATE_SERIES(DATE '9999-12-30', DATE '9999-12-31', INTERVAL '1' DAY) AS g(d)",
+         [("9999-12-30",), ("9999-12-31",)])
+    fails(db, "SELECT * FROM GENERATE_SERIES(DATE '2026-01-01', DATE '2026-01-03', INTERVAL '12' HOUR) AS g(d)", "42804")
+    fails(db, "SELECT * FROM GENERATE_SERIES(TIMESTAMP '2026-01-01 00:00:00', TIMESTAMP '2026-01-02 00:00:00') AS g(d)",
+          "42804")
+    # PostgreSQL's array functions.
+    same(db, "SELECT STRING_TO_ARRAY('a,b,,c', ','), STRING_TO_ARRAY('héllo', NULL), STRING_TO_ARRAY('abc', ''), "
+             "STRING_TO_ARRAY('', ','), STRING_TO_ARRAY('a,x,b', ',', 'x')",
+         [(["a", "b", "", "c"], ["h", "é", "l", "l", "o"], ["abc"], [], ["a", None, "b"])])
+    same(db, "SELECT ARRAY_TO_STRING(ARRAY[1, NULL, 3], '-'), ARRAY_TO_STRING(ARRAY[1, NULL, 3], '-', '*')",
+         [("1-3", "1-*-3")])
+    same(db, "SELECT ARRAY_POSITION(ARRAY[5, 6, 5], 5), ARRAY_POSITION(ARRAY[5, 6, 5], 5, 2), "
+             "ARRAY_POSITION(ARRAY[1, NULL], NULL), ARRAY_POSITION(ARRAY[1], 9)", [(1, 3, 2, None)])
+    same(db, "SELECT ARRAY_LENGTH(ARRAY[1, 2, 3], 1), ARRAY_UPPER(ARRAY[1, 2], 1), ARRAY_LOWER(ARRAY[1, 2], 1), "
+             "ARRAY_LENGTH(TRIM_ARRAY(ARRAY[1], 1), 1), ARRAY_LOWER(TRIM_ARRAY(ARRAY[1], 1), 1)",
+         [(3, 2, 1, None, None)])
+    same(db, "SELECT ARRAY_APPEND(ARRAY[1, 2], 3), ARRAY_PREPEND(0, ARRAY[1, 2]), ARRAY_CAT(ARRAY[1], ARRAY[2, 3])",
+         [([1, 2, 3], [0, 1, 2], [1, 2, 3])])
+    fails(db, "SELECT ARRAY_LENGTH(ARRAY[1], 2)", "42601")
+
+
 total = sum(random_writes(seed) for seed in range(30))
 rules()
+for seed in range(4):
+    compared(seed)
+extensions()
 print("compatibility: %d writes compared with SQLite, %d rule checks" % (total, checks))

@@ -69,7 +69,9 @@ typedef struct db_key { unsigned char bytes[8]; } db_key_t;
 typedef struct db_value {
     db_type_t type;
     /* TIME and TIMESTAMP WITH TIME ZONE: the displacement in minutes
-     * (-840 to 840); u.temporal holds the UTC instant. Fits beside type. */
+     * (-840 to 840); u.temporal holds the UTC instant. Fits beside type.
+     * A character string under a collation other than the default: its
+     * collation tag (DB_COLLATE_TAG, below), 0 otherwise. */
     short zone;
     union {
         struct {
@@ -112,7 +114,36 @@ typedef struct db_column {
      * of the domain replaces (db_domain_refresh). */
     char *domain;
     int domain_default;
+    /* Its collation (SQL:2023 F690): DB_COLLATE_* below, 0 the default. */
+    int collation;
 } db_column_t;
+
+/* Collations (src/collate.c). A character string compared under a
+ * collation other than the default carries it in zone: DB_COLLATE_TAG,
+ * DB_COLLATE_EXPLICIT for a COLLATE clause, and the collation. Values in
+ * tables carry none; a column's references put its collation on. */
+enum {
+    DB_COLLATE_DEFAULT,            /* UCS_BASIC: code points. */
+    DB_COLLATE_NOCASE,             /* Canonical decomposition, case folded. */
+    DB_COLLATE_NOACCENT,           /* ... and without combining marks. */
+    DB_COLLATE_RTRIM,              /* Code points without trailing spaces. */
+    DB_COLLATE_UNICODE,            /* Letters, then accents, then case, then code points. */
+    DB_COLLATIONS
+};
+#define DB_COLLATE_TAG 0x5C00
+#define DB_COLLATE_EXPLICIT 0x80
+/* A value's collation tag (collation | explicit), 0 for none. */
+#define db_collation_tag(v) ((v)->type == DB_TEXT && ((v)->zone & 0x7F00) == DB_COLLATE_TAG ? \
+                             (int)((v)->zone & 0xFF) : 0)
+/* The collation two tagged values compare under: an explicit one, else
+ * the first operand's, else the second's. */
+int db_collate_pick(int left, int right);
+int db_collate_compare(int collation, const db_value_t *a, const db_value_t *b);
+unsigned long db_collate_hash(int collation, const db_value_t *v);
+/* A copy of text folded for LIKE under the collation, or 0 when LIKE
+ * reads it as it is. */
+int db_collate_folds(int collation);
+db_status_t db_collate_fold(db_stmt_t *s, int collation, const db_text_t *in, db_text_t *out);
 
 /* UNIQUE: a DSA Swiss map from the key tuple to the row position. With
  * NULLS DISTINCT (the default) a key containing NULL is not stored. Map
@@ -127,7 +158,12 @@ typedef struct db_unique {
     int primary;                   /* The PRIMARY KEY, unless one INTEGER column (primary). */
     int overlaps;                  /* WITHOUT OVERLAPS the table's period: no map, checked after writes. */
     ds_swiss_map_t map;
+    /* The columns' collations: key cells compare and hash under them. */
+    unsigned char collations[DB_MAX_COLUMNS];
+    int collated;
 } db_unique_t;
+/* Put a unique constraint's collations on the key cells of a probe. */
+void db_unique_tag(const db_unique_t *u, db_value_t *key);
 
 /* A secondary index (CREATE INDEX, src/index.c): the hash of a row's key
  * cells maps to the newest slot with that hash, and the slots of one hash
@@ -181,6 +217,7 @@ typedef enum db_info_kind {
     INFO_ELEMENT_TYPES, INFO_TABLE_PRIVILEGES, INFO_COLUMN_PRIVILEGES, INFO_USAGE_PRIVILEGES,
     INFO_ROUTINE_PRIVILEGES, INFO_ROLE_TABLE_GRANTS, INFO_APPLICABLE_ROLES, INFO_ENABLED_ROLES,
     INFO_ADMINISTRABLE_ROLES, INFO_MODULES, INFO_COMMENTS,
+    INFO_COLLATIONS, INFO_CHARACTER_SETS, INFO_COLLATION_APPLICABILITY,
     INFO_SQL_FEATURES, INFO_SQL_PARTS, INFO_SQL_IMPLEMENTATION_INFO, INFO_SQL_SIZING
 } db_info_kind_t;
 
@@ -341,10 +378,12 @@ typedef enum db_op {
     OP_ROW_COMPARE, OP_ROW_ANY, OP_ROW_ALL, OP_ROW_BETWEEN, OP_ROW_BETWEEN_SYMMETRIC, OP_ANY_VALUES, OP_ALL_VALUES, OP_IN, OP_BETWEEN, OP_BETWEEN_SYMMETRIC, OP_ILIKE, OP_LIKE, OP_SIMILAR, OP_SUBSTRING_SIMILAR, OP_SUBSTRING, OP_POSITION, OP_CAST, OP_ROUND, OP_TRUNC, OP_FLOOR, OP_CEIL,
     OP_LEFT, OP_RIGHT, OP_STARTS_WITH, OP_ENDS_WITH, OP_BITS,
     OP_GCD, OP_LCM, OP_POWER, OP_FACTORIAL, OP_CONCAT, OP_PIPE, OP_CONCAT_WS, OP_UPPER, OP_LOWER, OP_REPEAT, OP_REVERSE, OP_REPLACE, OP_SPLIT_PART, OP_HEX, OP_UNHEX, OP_INITCAP, OP_TRANSLATE, OP_LPAD, OP_RPAD, OP_OVERLAY, OP_TYPEOF, OP_TRY_CAST,
+    /* expr COLLATE name: one operand; value.u.basic.integer the tag. */
+    OP_COLLATE,
     OP_ASCII, OP_CHR, OP_WIDTH_BUCKET, OP_ENCODE, OP_DECODE,
     OP_BITAND, OP_BITOR, OP_BITXOR, OP_BITNOT, OP_BIT_COUNT,
     OP_RANDOM, OP_UUID, OP_MD5, OP_SHA256, /* digest.c */
-    OP_TO_CHAR, OP_TO_DATE, OP_TO_TIMESTAMP, OP_TO_NUMBER, /* format.c */
+    OP_TO_CHAR, OP_TO_DATE, OP_TO_TIMESTAMP, OP_TO_NUMBER, OP_TO_HEX, /* format.c */
     /* DOUBLE PRECISION functions, contiguous from OP_SQRT to OP_PI. */
     OP_SQRT, OP_CBRT, OP_EXP, OP_LN, OP_LOG10, OP_LOG, OP_SIN, OP_COS, OP_TAN, OP_COT,
     OP_ASIN, OP_ACOS, OP_ATAN, OP_ATAN2, OP_SINH, OP_COSH, OP_TANH, OP_DEGREES, OP_RADIANS, OP_PI,
@@ -354,6 +393,9 @@ typedef enum db_op {
     OP_HOUR, OP_MINUTE, OP_SECOND, OP_MILLISECOND, OP_MICROSECOND, OP_EPOCH,
     OP_TZ_HOUR, OP_TZ_MINUTE,      /* EXTRACT TIMEZONE_HOUR and TIMEZONE_MINUTE. */
     OP_MAKE_DATE, OP_MAKE_TIME, OP_MAKE_TIMESTAMP, OP_DATE_TRUNC, OP_TIMESTAMPADD, OP_TIMESTAMPDIFF, OP_LAST_DAY, OP_DAYS_IN_MONTH, OP_LEAP_YEAR,
+    /* Oracle's ADD_MONTHS and MONTHS_BETWEEN; SQL Server's DATEDIFF, which
+     * counts the unit's boundaries crossed (the unit in value). */
+    OP_ADD_MONTHS, OP_MONTHS_BETWEEN, OP_DATEDIFF,
     OP_AT_ZONE,                    /* datetime AT TIME ZONE zone (two operands) or AT LOCAL (one). */
     /* XQuery regular expressions (F841-F847), contiguous. Operands: subject,
      * pattern, flags, then per function start, occurrence, group, AFTER or
@@ -388,7 +430,10 @@ typedef enum db_op {
      * element replaced (UPDATE ... SET a[i] = v). Array || array is OP_PIPE. */
     OP_ARRAY, OP_MULTISET, OP_ELEMENT_AT, OP_ELEMENT_OR_NULL, OP_CARDINALITY, OP_MAX_CARDINALITY,
     OP_TRIM_ARRAY, OP_MULTISET_UNION, OP_MULTISET_INTERSECT, OP_MULTISET_EXCEPT, OP_MULTISET_SET,
-    OP_MULTISET_ELEMENT, OP_MEMBER_OF, OP_SUBMULTISET, OP_IS_A_SET, OP_IS_EMPTY, OP_ARRAY_ASSIGN,
+    OP_MULTISET_ELEMENT, OP_MEMBER_OF, OP_SUBMULTISET, OP_IS_A_SET, OP_IS_EMPTY,
+    /* PostgreSQL's STRING_TO_ARRAY, ARRAY_TO_STRING and ARRAY_POSITION. */
+    OP_STRING_TO_ARRAY, OP_ARRAY_TO_STRING, OP_ARRAY_POSITION,
+    OP_ARRAY_ASSIGN,
     OP_PAIR,                       /* Binary set function arguments (Y, X). */
     OP_NEXTVAL, OP_CURRVAL, OP_SETVAL,
     OP_SUBQUERY,
@@ -440,6 +485,7 @@ typedef struct db_expr {
     int final;                     /* FINAL navigation or aggregate in MEASURES. */
     int period_part;               /* OP_COLUMN naming a period: 1 its start, 2 its end. */
     int from_last;                 /* NTH_VALUE ... FROM LAST. */
+    int collation;                 /* OP_COLUMN bound to a column with a collation. */
 } db_expr_t;
 
 /* A row of a pattern match: rows mapped to the variables in mask, up to
@@ -685,6 +731,7 @@ typedef struct db_join_key {
     size_t merged;                 /* Coalesced or widened output slot, if any. */
     db_type_t merged_type;
     int nulls_match;
+    int collation;                 /* The columns compare under it: hash cells carry it. */
 } db_join_key_t;
 
 /* A nested query owns a private, unindexed result relation. The parent
@@ -734,6 +781,8 @@ typedef struct db_derived {
     db_expr_t *system_bounds[2];
     struct db_program *system_programs[2];
     size_t system_start, system_end;
+    /* ANY and ALL: the collation the rows are sorted under (F690). */
+    int sorted_collation;
     /* ANY and ALL over INTEGERs only: the sorted non-NULL values. */
     long *int_keys;
     size_t int_count;
@@ -992,7 +1041,9 @@ typedef enum db_kind {
     ST_SAVEPOINT, ST_ROLLBACK_TO, ST_RELEASE, ST_CHECKPOINT, ST_VACUUM, ST_SET_TRANSACTION,
     ST_SET_CONSTRAINTS, ST_PREPARE, ST_DEALLOCATE, ST_SET_ZONE, ST_DECLARE_CURSOR, ST_OPEN_CURSOR,
     ST_CLOSE_CURSOR, ST_MOVE_CURSOR, ST_SET_AUTHORIZATION, ST_SET_SCHEMA, ST_AUTHORIZATION, ST_CALL,
-    ST_LOCK, ST_MATVIEW, ST_COMMENT
+    ST_LOCK, ST_MATVIEW, ST_COMMENT,
+    ST_MAINTENANCE,                /* ANALYZE, CLUSTER, OPTIMIZE TABLE: checked, nothing to do. */
+    ST_COLLATION                   /* CREATE COLLATION, DROP COLLATION. */
 } db_kind_t;
 
 /* Privileges (SQL:2023 12.3): what GRANT names, as bits. */
@@ -1001,7 +1052,7 @@ enum {
     PRIV_TRIGGER = 32, PRIV_USAGE = 64, PRIV_EXECUTE = 128
 };
 #define PRIV_COUNT 8
-enum { AUTH_GRANT, AUTH_REVOKE, AUTH_CREATE_ROLE, AUTH_DROP_ROLE };
+enum { AUTH_GRANT, AUTH_REVOKE, AUTH_CREATE_ROLE, AUTH_DROP_ROLE, AUTH_CHECK_ROLE };
 
 /* GRANT, REVOKE, CREATE ROLE and DROP ROLE (12.2-12.7), as read. */
 typedef struct db_grant_stmt {
@@ -1021,6 +1072,7 @@ typedef struct db_grant_stmt {
     size_t name_count;
     char **grantees;               /* Authorization identifiers, or PUBLIC. */
     size_t grantee_count;
+    int if_exists;                 /* CREATE ... IF NOT EXISTS, DROP ... IF EXISTS. */
 } db_grant_stmt_t;
 
 /* A privilege a statement needs (12.1): on an object, a column of it (NULL:
@@ -1215,7 +1267,14 @@ typedef struct db_series {
     long current, stop, step;
     int done;
     db_value_t cell[2];
+    /* GENERATE_SERIES of dates or timestamps by an interval: the next
+     * value, the bound and the step, and 1 ascending or -1 descending. */
+    int temporal, direction;
+    db_value_t value, limit, interval;
 } db_series_t;
+/* The series' next value, value + interval, as the series' type: a DATE
+ * series' steps must be whole days. 0 past the datetime range. */
+db_status_t db_series_step(db_stmt_t *s, db_series_t *g, db_value_t *next);
 
 typedef enum db_set_op {
     SET_INPUT, SET_UNION, SET_INTERSECT, SET_EXCEPT
@@ -1229,6 +1288,7 @@ typedef struct db_set {
     db_stmt_t *input;
     size_t width;
     int *types;
+    unsigned char collations[DB_MAX_COLUMNS]; /* Columns compare and dedupe under them. */
     /* Execution state. Each leaf holds at most one borrowed input batch. */
     const db_batch_t *batch;
     size_t position;
@@ -1418,6 +1478,8 @@ struct db_stmt {
     int matview_action;            /* ST_MATVIEW: 1 CREATE, 2 REFRESH, 3 DROP. */
     char *matview_columns;         /* CREATE MATERIALIZED VIEW name (columns): the list's text. */
     int comment_kind;              /* COMMENT ON: DB_COMMENT_TABLE, ... */
+    int collation_action;          /* ST_COLLATION: 1 CREATE, 2 DROP. */
+    int collation_base;            /* CREATE COLLATION: the collation it names. */
     char *comment_text;            /* COMMENT ON ... IS: NULL removes the comment. */
     int identity_fill;             /* INSERT generates the identity column. */
     char *view_text;               /* CREATE VIEW: the stored query source. */
@@ -1554,6 +1616,9 @@ struct db_stmt {
      * key, stably sorted by key, built once per enclosing execution. */
     db_expr_t *auto_value;
     size_t auto_column, auto_count;
+    /* The collation the slots are sorted under (F690); the column is the
+     * equality's left operand when auto_column_left. */
+    int auto_collation, auto_column_left;
     size_t *auto_slots;
     db_table_t *left_copy;         /* A paged left table's rows for its automatic index. */
     int auto_unavailable;          /* The copy did not fit: scan pages this execution. */
@@ -1652,6 +1717,14 @@ enum {
 typedef db_status_t (*db_comment_row_t)(db_t *db, const char *kind, const char *object, const char *column,
                                         const char *text, void *user);
 db_status_t db_comment(db_stmt_t *s);
+/* Collations by name (src/collate.c): -1 for an unknown name. */
+const char *db_collation_name(int collation);
+int db_collation_builtin(const char *name);
+int db_collation_find(db_t *db, const char *name);
+int db_collation_locale(const char *locale, int deterministic);
+db_status_t db_collation_statement(db_stmt_t *s);
+size_t db_collation_count(db_t *db);
+int db_collation_entry(db_t *db, size_t i, const char **name, size_t *size, int *collation);
 int db_comment_need(db_stmt_t *s);
 db_status_t db_comment_follow(db_stmt_t *s);
 db_status_t db_comment_forget_schema(db_t *db, const char *schema_key);
@@ -1832,9 +1905,12 @@ void db_classify_error(db_error_t *e);
 db_status_t db_fail_state(db_t *db, const char *sqlstate, db_status_t code, size_t offset, const char *text);
 db_status_t db_visible_lookup(db_stmt_t *s, db_expr_t *expr);
 db_status_t db_join_add_key(db_stmt_t *s, db_join_t *join, size_t left, size_t right,
-                            int nulls_match, size_t merged, db_type_t merged_type);
+                            int nulls_match, size_t merged, db_type_t merged_type, int collation);
 void db_close_groups(db_stmt_t *s);
 int db_compare_values(const db_value_t *a, const db_value_t *b);
+/* db_compare_values for operands other than two INTEGERs or two plain
+ * strings. */
+int db_compare_mixed(const db_value_t *a, const db_value_t *b);
 db_status_t db_fetch_select(db_stmt_t *stmt);
 void db_drop_join_hashes(db_stmt_t *stmt);
 db_status_t db_check_assignments(db_stmt_t *stmt);
@@ -1939,6 +2015,8 @@ int db_exists_indexable(const db_derived_t *d);
 int db_auto_exists(const db_derived_t *d, const db_value_t *key);
 /* Drop a program's compiled form, which its types no longer match. */
 void db_program_uncompile(db_t *db, db_program_t *program);
+/* The collation a program's values carry when it ends in COLLATE, else 0. */
+int db_program_collation(const db_program_t *program);
 /* db_eval of a program of more than one instruction. */
 db_status_t db_eval_compound(db_stmt_t *stmt, const db_program_t *program,
                              const db_value_t *row, db_value_t *out);
@@ -1955,6 +2033,9 @@ void db_sort_records(db_t *db, ds_vec_t *vec, ds_vec_compare_func_t compare, voi
 db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
                       const db_value_t *b, size_t offset, db_value_t *out);
 size_t db_text_key_size(const db_value_t *cell);
+/* A value's text as CAST (x AS TEXT) writes it; buffer (DB_NUMBER_BUFFER
+ * bytes) holds what does not point into the value. */
+db_text_t db_text_form(const db_value_t *x, char *buffer);
 int db_utf8_length(const db_text_t *text, size_t *count);
 
 /* Unicode data (src/unicode_data.c) and regular expressions (src/regex.c). */

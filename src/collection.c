@@ -510,6 +510,27 @@ db_status_t db_collection_type(db_stmt_t *s, const db_instruction_t *ins, const 
         if (!integral(b)) return db_fail(s->db, DB_TYPE, ins->offset, "TRIM_ARRAY removes an integer number of elements");
         *out = a;
         return DB_OK;
+    case OP_STRING_TO_ARRAY:
+        for (i = 0; i < ins->index; i++)
+            if (known((int)args[i].u.basic.integer) && (int)args[i].u.basic.integer != DB_TEXT)
+                return db_fail(s->db, DB_TYPE, ins->offset, "STRING_TO_ARRAY takes character strings");
+        *out = DB_ARRAY + DB_TEXT;
+        return DB_OK;
+    case OP_ARRAY_TO_STRING:
+        if (known(a) && !db_is_collection(a)) goto not_collection;
+        for (i = 1; i < ins->index; i++)
+            if (known((int)args[i].u.basic.integer) && (int)args[i].u.basic.integer != DB_TEXT)
+                return db_fail(s->db, DB_TYPE, ins->offset, "ARRAY_TO_STRING takes character string separators");
+        *out = DB_TEXT;
+        return DB_OK;
+    case OP_ARRAY_POSITION:
+        if (known(a) && !db_is_array(a)) return db_fail(s->db, DB_TYPE, ins->offset, "ARRAY_POSITION needs an array");
+        if (known(a) && known(b) && db_element_type(a) != DB_NULL && !db_comparable_types(b, db_element_type(a)))
+            return db_fail(s->db, DB_TYPE, ins->offset, "ARRAY_POSITION compares values of different types");
+        if (ins->index > 2 && !integral((int)args[2].u.basic.integer))
+            return db_fail(s->db, DB_TYPE, ins->offset, "an array position is an integer");
+        *out = DB_INTEGER;
+        return DB_OK;
     case OP_ARRAY_ASSIGN:
         if (known(a) && !db_is_array(a)) return db_fail(s->db, DB_TYPE, ins->offset, "only an array element can be assigned");
         if (!integral(b)) return db_fail(s->db, DB_TYPE, ins->offset, "an array position is an integer");
@@ -769,6 +790,159 @@ db_status_t db_collector_finish(db_t *db, db_collector_t *c, int type, db_value_
     return status;
 }
 
+/* STRING_TO_ARRAY (text, separator [, null text]): the pieces between
+ * separators; a NULL separator splits into characters and an empty one
+ * keeps the text whole; pieces equal to the null text are NULL. */
+static db_status_t string_to_array(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
+                                   db_value_t *out)
+{
+    const char *text, *sep;
+    size_t size, n, i, count, start, width;
+    db_value_t *parts;
+    db_status_t status;
+    int pass;
+    if (args[0].type == DB_NULL) return DB_OK;
+    text = args[0].u.basic.text.data;
+    size = args[0].u.basic.text.size;
+    sep = args[1].type == DB_NULL ? NULL : args[1].u.basic.text.data;
+    n = args[1].type == DB_NULL ? 0 : args[1].u.basic.text.size;
+    parts = NULL;
+    count = 0;
+    for (pass = 0; pass < 2; pass++) {
+        count = 0;
+        if (size) {
+            start = 0;
+            for (i = 0; i <= size; ) {
+                if (!sep) {
+                    /* One UTF-8 character. */
+                    if (i == size) break;
+                    width = 1;
+                    while (i + width < size && ((unsigned char)text[i + width] & 0xC0) == 0x80) width++;
+                    if (parts) {
+                        db_value_clear(&parts[count]);
+                        parts[count].type = DB_TEXT;
+                        parts[count].u.basic.text.data = text + i;
+                        parts[count].u.basic.text.size = width;
+                    }
+                    count++;
+                    i += width;
+                    continue;
+                }
+                if (i < size && n && i + n <= size && !memcmp(text + i, sep, n)) {
+                    if (parts) {
+                        db_value_clear(&parts[count]);
+                        parts[count].type = DB_TEXT;
+                        parts[count].u.basic.text.data = text + start;
+                        parts[count].u.basic.text.size = i - start;
+                    }
+                    count++;
+                    i += n;
+                    start = i;
+                    continue;
+                }
+                if (i == size) {
+                    if (parts) {
+                        db_value_clear(&parts[count]);
+                        parts[count].type = DB_TEXT;
+                        parts[count].u.basic.text.data = text + start;
+                        parts[count].u.basic.text.size = size - start;
+                    }
+                    count++;
+                    break;
+                }
+                i++;
+            }
+        }
+        if (pass) break;
+        parts = (db_value_t *)db_alloc(s->db, (count + 1) * sizeof(*parts));
+        if (!parts) return db_alloc_error(s->db);
+    }
+    if (ins->index > 2 && args[2].type != DB_NULL)
+        for (i = 0; i < count; i++)
+            if (parts[i].u.basic.text.size == args[2].u.basic.text.size &&
+                !memcmp(parts[i].u.basic.text.data, args[2].u.basic.text.data, args[2].u.basic.text.size))
+                db_value_clear(&parts[i]);
+    status = db_collection_pack(s->db, s, DB_ARRAY + DB_TEXT, parts, count, out);
+    db_free(s->db, parts);
+    if (status != DB_OK) s->db->error.offset = ins->offset;
+    return status;
+}
+
+/* ARRAY_TO_STRING (array, separator [, null text]): the elements as text
+ * between separators; NULL elements are left out, or the null text. */
+static db_status_t array_to_string(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
+                                   db_value_t *out)
+{
+    db_value_t *elements;
+    size_t count, i, used;
+    char buffer[DB_NUMBER_BUFFER], *data;
+    db_text_t piece;
+    db_status_t status;
+    int pass, joined;
+    if (args[0].type == DB_NULL || args[1].type == DB_NULL) return DB_OK;
+    status = db_collection_unpack(s->db, &args[0], &elements, &count);
+    if (status != DB_OK) return status;
+    data = NULL;
+    used = 0;
+    for (pass = 0; pass < 2; pass++) {
+        used = 0;
+        joined = 0;
+        for (i = 0; i < count; i++) {
+            if (elements[i].type == DB_NULL) {
+                if (ins->index < 3 || args[2].type == DB_NULL) continue;
+                piece = args[2].u.basic.text;
+            } else piece = db_text_form(&elements[i], buffer);
+            if (joined) {
+                if (data) memcpy(data + used, args[1].u.basic.text.data, args[1].u.basic.text.size);
+                used += args[1].u.basic.text.size;
+            }
+            if (data && piece.size) memcpy(data + used, piece.data, piece.size);
+            used += piece.size;
+            joined = 1;
+        }
+        if (pass) break;
+        data = (char *)db_text_alloc(s, used + 1);
+        if (!data) { db_free(s->db, elements); return db_alloc_error(s->db); }
+    }
+    data[used] = '\0';
+    db_free(s->db, elements);
+    out->type = DB_TEXT;
+    out->u.basic.text.data = data;
+    out->u.basic.text.size = used;
+    return DB_OK;
+}
+
+/* ARRAY_POSITION (array, value [, start]): the first position from start
+ * whose element IS NOT DISTINCT FROM value; NULL when there is none. */
+static db_status_t array_position(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
+                                  db_value_t *out)
+{
+    db_value_t *elements;
+    size_t count, i, first;
+    long start;
+    int ok;
+    db_status_t status;
+    if (args[0].type == DB_NULL || (ins->index > 2 && args[2].type == DB_NULL)) return DB_OK;
+    first = 0;
+    if (ins->index > 2) {
+        start = integer_of(&args[2], &ok);
+        if (!ok) return db_fail(s->db, DB_RANGE, ins->offset, "array position out of range");
+        first = start > 1 ? (size_t)(start - 1) : 0;
+    }
+    status = db_collection_unpack(s->db, &args[0], &elements, &count);
+    if (status != DB_OK) return status;
+    for (i = first; i < count; i++) {
+        if (args[1].type == DB_NULL ? elements[i].type == DB_NULL :
+            elements[i].type != DB_NULL && !db_compare_values(&elements[i], &args[1])) {
+            out->type = DB_INTEGER;
+            out->u.basic.integer = (long)(i + 1);
+            break;
+        }
+    }
+    db_free(s->db, elements);
+    return DB_OK;
+}
+
 db_status_t db_collection_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
                                    db_value_t *out)
 {
@@ -781,6 +955,9 @@ db_status_t db_collection_function(db_stmt_t *s, const db_instruction_t *ins, co
     db = s->db;
     db_value_clear(out);
     type = ins->result_type;
+    if (ins->op == OP_STRING_TO_ARRAY) return string_to_array(s, ins, args, out);
+    if (ins->op == OP_ARRAY_TO_STRING) return array_to_string(s, ins, args, out);
+    if (ins->op == OP_ARRAY_POSITION) return array_position(s, ins, args, out);
     if (ins->op == OP_ARRAY || ins->op == OP_MULTISET) {
         elements = (db_value_t *)db_alloc(db, (ins->index + 1) * sizeof(*elements));
         if (!elements) return db_alloc_error(db);

@@ -424,6 +424,8 @@ static db_status_t change_type(db_t *db, db_table_t *t, db_column_change_t *c, c
     next.scale = definition->scale;
     next.smallint = definition->smallint;
     next.cardinality = definition->cardinality;
+    /* The new type's collation: the one given, else the default. */
+    next.collation = db_base_type(definition->type) == DB_TEXT ? definition->collation : 0;
     db_value_clear(&next.default_value);
     status = db_statement_new(db, &scratch);
     if (status != DB_OK) return status;

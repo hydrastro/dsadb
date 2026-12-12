@@ -20,7 +20,21 @@ static const info_field_t columns[] = {
     {"numeric_scale", DB_INTEGER}, {"datetime_precision", DB_INTEGER}, {"domain_catalog", DB_TEXT},
     {"domain_schema", DB_TEXT}, {"domain_name", DB_TEXT}, {"is_identity", DB_TEXT},
     {"identity_generation", DB_TEXT}, {"is_generated", DB_TEXT}, {"generation_expression", DB_TEXT},
-    {"maximum_cardinality", DB_INTEGER}, {"dtd_identifier", DB_TEXT}
+    {"maximum_cardinality", DB_INTEGER}, {"dtd_identifier", DB_TEXT},
+    {"collation_catalog", DB_TEXT}, {"collation_schema", DB_TEXT}, {"collation_name", DB_TEXT}
+};
+static const info_field_t collations[] = {
+    {"collation_catalog", DB_TEXT}, {"collation_schema", DB_TEXT}, {"collation_name", DB_TEXT},
+    {"pad_attribute", DB_TEXT}
+};
+static const info_field_t character_sets[] = {
+    {"character_set_catalog", DB_TEXT}, {"character_set_schema", DB_TEXT}, {"character_set_name", DB_TEXT},
+    {"character_repertoire", DB_TEXT}, {"form_of_use", DB_TEXT}, {"default_collate_catalog", DB_TEXT},
+    {"default_collate_schema", DB_TEXT}, {"default_collate_name", DB_TEXT}
+};
+static const info_field_t applicability[] = {
+    {"collation_catalog", DB_TEXT}, {"collation_schema", DB_TEXT}, {"collation_name", DB_TEXT},
+    {"character_set_catalog", DB_TEXT}, {"character_set_schema", DB_TEXT}, {"character_set_name", DB_TEXT}
 };
 static const info_field_t table_privileges[] = {
     {"grantor", DB_TEXT}, {"grantee", DB_TEXT}, {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT},
@@ -181,6 +195,9 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     case INFO_TRIGGERS: fields = triggers; n = sizeof(triggers)/sizeof(*triggers); break;
     case INFO_MODULES: fields = modules; n = sizeof(modules)/sizeof(*modules); break;
     case INFO_COMMENTS: fields = comment_fields; n = sizeof(comment_fields)/sizeof(*comment_fields); break;
+    case INFO_COLLATIONS: fields = collations; n = sizeof(collations)/sizeof(*collations); break;
+    case INFO_CHARACTER_SETS: fields = character_sets; n = sizeof(character_sets)/sizeof(*character_sets); break;
+    case INFO_COLLATION_APPLICABILITY: fields = applicability; n = sizeof(applicability)/sizeof(*applicability); break;
     case INFO_DOMAINS: fields = domains; n = sizeof(domains)/sizeof(*domains); break;
     case INFO_ASSERTIONS: fields = assertions; n = sizeof(assertions)/sizeof(*assertions); break;
     case INFO_PERIODS: fields = periods; n = sizeof(periods)/sizeof(*periods); break;
@@ -398,7 +415,13 @@ static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *value
     db_status_t status;
     size_t g;
     owned = NULL;
-    memset(values+3, 0, 19*sizeof(*values));
+    memset(values+3, 0, 22*sizeof(*values));
+    if (col->collation) {
+        /* The column's collation, when not the default (F690). */
+        values[22] = values[0];
+        values[23] = text_value("information_schema");
+        values[24] = text_value(db_collation_name(col->collation));
+    }
     values[16] = text_value(table->identity && table->identity_column == index ? "YES" : "NO");
     if (table->identity && table->identity_column == index)
         values[17] = text_value(table->identity_always ? "ALWAYS" : "BY DEFAULT");
@@ -994,7 +1017,9 @@ static const feature_t features[] = {
     {"F651", "", "Catalog name qualifiers", 1, NULL},
     {"F661", "", "Simple tables", 1, NULL},
     {"F671", "", "Subqueries in CHECK", 1, "checked as statements end, over the rows they could affect"},
-    {"F690", "", "Collation support", 0, NULL},
+    {"F690", "", "Collation support", 1,
+     "COLLATE on columns, domains and expressions; CREATE and DROP COLLATION; UCS_BASIC, NOCASE, NOACCENT, "
+     "RTRIM and UNICODE"},
     {"F701", "", "Referential update actions", 1, NULL},
     {"F711", "", "ALTER domain", 1, NULL},
     {"F721", "", "Deferrable constraints", 1, NULL},
@@ -1300,9 +1325,49 @@ static db_status_t comment_row(db_t *db, const char *kind, const char *object, c
     return append(db, view, v);
 }
 
+/* COLLATIONS and COLLATION_CHARACTER_SET_APPLICABILITY: the built-in
+ * collations, then those CREATE COLLATION made; CHARACTER_SETS: UTF8. */
+static db_status_t collation_view(db_t *db, db_table_t *view)
+{
+    db_value_t v[8];
+    const char *name;
+    size_t i, size;
+    int collation;
+    db_status_t status;
+    memset(v, 0, sizeof(v));
+    v[0] = text_value("dsadb");
+    v[1] = text_value("information_schema");
+    if (view->info == INFO_CHARACTER_SETS) {
+        v[2] = text_value("UTF8");
+        v[3] = text_value("UCS");
+        v[4] = text_value("UTF8");
+        v[5] = v[0];
+        v[6] = v[1];
+        v[7] = text_value("UCS_BASIC");
+        return append(db, view, v);
+    }
+    for (i = 0; i < db_collation_count(db); i++) {
+        if (!db_collation_entry(db, i, &name, &size, &collation)) continue;
+        v[1] = text_value(i < DB_COLLATIONS ? "information_schema" : "public");
+        db_value_clear(&v[2]);
+        v[2].type = DB_TEXT;
+        v[2].u.basic.text.data = name;
+        v[2].u.basic.text.size = size;
+        if (view->info == INFO_COLLATIONS) v[3] = text_value(collation == DB_COLLATE_RTRIM ? "PAD SPACE" : "NO PAD");
+        else {
+            v[3] = v[0];
+            v[4] = text_value("information_schema");
+            v[5] = text_value("UTF8");
+        }
+        status = append(db, view, v);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
 db_status_t db_info_refresh(db_t *db, db_table_t *view)
 {
-    db_value_t v[24];
+    db_value_t v[32];
     db_table_t *table;
     const void *key;
     void *entry;
@@ -1317,6 +1382,7 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
         return privilege_view(db, view);
     if (view->info >= INFO_SQL_FEATURES && view->info <= INFO_SQL_SIZING) return conformance_view(db, view);
     if (view->info == INFO_COMMENTS) return db_comment_each(db, comment_row, view);
+    if (view->info >= INFO_COLLATIONS && view->info <= INFO_COLLATION_APPLICABILITY) return collation_view(db, view);
     v[0] = text_value("dsadb");
     v[1] = text_value("public");
     if (view->info == INFO_SCHEMATA) {

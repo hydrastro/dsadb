@@ -177,6 +177,7 @@ db_status_t db_control(db_stmt_t *stmt)
         return DB_OK;
     }
     if (stmt->kind == ST_SET_SCHEMA) return db_set_schema(db, stmt->cursor_name);
+    if (stmt->kind == ST_MAINTENANCE) return DB_OK;
     if (stmt->kind == ST_LOCK) {
         /* PostgreSQL's LOCK holds until the transaction ends: it needs one. */
         if (!db->transaction && !stmt->lock_any)

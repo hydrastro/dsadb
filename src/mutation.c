@@ -116,6 +116,7 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
     if (padding) memset(data + bytes, ' ', padding);
     data[bytes + padding] = '\0';
     target->type = DB_TEXT;
+    target->zone = 0;              /* The column's collation applies, not the value's. */
     target->u.basic.integer = column->fixed_char;
     target->u.basic.text.data = data;
     target->u.basic.text.size = bytes + padding;

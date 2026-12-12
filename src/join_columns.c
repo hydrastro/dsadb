@@ -50,6 +50,7 @@ int db_using_lookup(db_stmt_t *s, db_expr_t *expr, db_status_t *status)
             if (item->column && !strcmp(item->name, expr->name)) {
                 expr->index = item->slot;
                 expr->value.type = item->column->type;
+                expr->collation = item->column->type == DB_TEXT ? item->column->collation : 0;
                 *status = DB_OK;
                 return 1;
             }
@@ -67,6 +68,7 @@ db_status_t db_visible_lookup(db_stmt_t *s, db_expr_t *expr)
     if (status == DB_OK) {
         expr->index = v->slot;
         expr->value.type = v->column->type;
+        expr->collation = v->column->type == DB_TEXT ? v->column->collation : 0;
     }
     return status;
 }
@@ -98,7 +100,8 @@ static db_status_t merge_column(db_stmt_t *s, db_join_t *join, ds_vec_t *out,
         return db_fail(s->db, DB_TYPE, offset, "incompatible types in named join columns");
     used[right] = 1;
     if (join->kind == JOIN_SEMI || join->kind == JOIN_ANTI)
-        return db_join_add_key(s, join, left->slot, right, 0, DB_NONE, DB_NULL);
+        return db_join_add_key(s, join, left->slot, right, 0, DB_NONE, DB_NULL,
+                               left->column->collation ? left->column->collation : column->collation);
     merged = *left;
     left->merged = 1;
     slot = DB_NONE;
@@ -110,7 +113,8 @@ static db_status_t merge_column(db_stmt_t *s, db_join_t *join, ds_vec_t *out,
         merged.slot = join->start + right;
         merged.column = column;
     }
-    status = db_join_add_key(s, join, left->slot, right, 0, slot, merged.column->type);
+    status = db_join_add_key(s, join, left->slot, right, 0, slot, merged.column->type,
+                             left->column->collation ? left->column->collation : column->collation);
     if (status != DB_OK) return status;
     return ds_vec_push(out, &merged) == DS_OK ? DB_OK : db_alloc_error(s->db);
 }

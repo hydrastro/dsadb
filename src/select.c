@@ -162,8 +162,10 @@ static const db_value_t *hash_key(const db_join_t *join, const db_value_t *row,
     for (key = join->keys; key; key = key->next) {
         cell = row + (build ? key->right : key->left);
         if (!key->nulls_match && cell->type == DB_NULL) return NULL;
-        if (join->key_count == 1) return cell;
-        cells[n++] = *cell;
+        if (join->key_count == 1 && !key->collation) return cell;
+        cells[n] = *cell;
+        if (key->collation && cells[n].type == DB_TEXT) cells[n].zone = (short)(DB_COLLATE_TAG | key->collation);
+        n++;
     }
     return cells;
 }
@@ -317,6 +319,30 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
         if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
         g=s->series;
         if (g->done) return DB_DONE;
+        if (g->temporal && g->direction) {
+            /* Dates or timestamps by an interval. */
+            db_value_t next;
+            g->cell[0] = g->value;
+            if (g->ordinal_name) {
+                size_t k;
+                unsigned char *digits;
+                digits=g->cell[1].u.num.pair;
+                for (k=0;k<sizeof(g->cell[1].u.num.pair);k++) {
+                    if (++digits[k]<100) break;
+                    digits[k]=0;
+                }
+            }
+            *row = g->cell;
+            if (db_series_step(s, g, &next) != DB_OK) {
+                db_clear_error(s->db);
+                g->done = 1;
+            } else {
+                g->value = next;
+                g->done = g->direction > 0 ? db_compare_values(&g->value, &g->limit) > 0 :
+                                             db_compare_values(&g->value, &g->limit) < 0;
+            }
+            return DB_ROW;
+        }
         g->cell[0].type=g->type;
         if (g->type==DB_DATE) g->cell[0].u.temporal.day=g->current;
         else g->cell[0].u.basic.integer=g->current;
@@ -1102,7 +1128,8 @@ static unsigned long tuple_hash(const void *key, void *user)
         if (cells[i].type == DB_INTEGER) value = DB_LONG_HASH(cells[i].u.basic.integer);
         else if (db_is_collection(cells[i].type)) value = db_collection_hash(&cells[i]);
         else if (db_is_string(cells[i].type))
-            value = ds_hash_fnv1a32(cells[i].u.basic.text.data, db_text_key_size(&cells[i]));
+            value = db_collation_tag(&cells[i]) ? db_collate_hash(db_collation_tag(&cells[i]), &cells[i]) :
+                    ds_hash_fnv1a32(cells[i].u.basic.text.data, db_text_key_size(&cells[i]));
         else if (db_is_temporal(cells[i].type)) {
             const db_temporal_t *t;
             t = &cells[i].u.temporal;
@@ -1140,9 +1167,16 @@ static bool tuple_equal(const void *a, const void *b, void *user)
     y = (const db_value_t *)b;
     width = *(const size_t *)user;
     for (i = 0; i < width; i++) {
-        /* INTEGERs, the usual keys, directly; the rest as db_compare_values. */
+        /* INTEGERs and plain strings, the usual keys, directly; the rest
+         * as db_compare_values. */
         if (x[i].type == DB_INTEGER && y[i].type == DB_INTEGER) {
             if (x[i].u.basic.integer != y[i].u.basic.integer) return false;
+        } else if (x[i].type == DB_TEXT && y[i].type == DB_TEXT &&
+                   !((long)(x[i].zone | y[i].zone) | x[i].u.basic.integer | y[i].u.basic.integer)) {
+            size_t n;
+            n = x[i].u.basic.text.size;
+            if (n != y[i].u.basic.text.size ||
+                (n && memcmp(x[i].u.basic.text.data, y[i].u.basic.text.data, n))) return false;
         } else if (db_compare_values(&x[i], &y[i])) return false;
     }
     return true;

@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <dsa/algorithms/hash.h>
 
 /* A sizing pass precedes allocation for variable-size byte operations. */
 static int append(char *dst, size_t *used, db_text_t part)
@@ -7,6 +8,21 @@ static int append(char *dst, size_t *used, db_text_t part)
     if (dst && part.size) memcpy(dst+*used,part.data,part.size);
     *used += part.size;
     return 1;
+}
+
+/* CONCAT's and CONCAT_WS's text of any value, as CAST (x AS TEXT) writes
+ * it: buffer holds what does not point into the value. */
+db_text_t db_text_form(const db_value_t *x, char *buffer)
+{
+    db_text_t t;
+    if (x->type == DB_TEXT || x->type == DB_BINARY) return x->u.basic.text;
+    t.data = buffer;
+    if (x->type == DB_BOOLEAN) t.data = x->u.basic.integer ? "TRUE" : "FALSE";
+    t.size = x->type == DB_BOOLEAN ? (x->u.basic.integer ? 4 : 5) :
+             db_is_interval(x->type) ? db_format_interval(x, buffer) :
+             db_is_temporal(x->type) ? db_format_temporal(x, buffer) :
+             x->type == DB_DOUBLE ? db_format_double(x->u.real, buffer) : db_format_number(x, buffer);
+    return t;
 }
 
 static size_t locate(db_text_t source, db_text_t needle, size_t start)
@@ -467,11 +483,14 @@ db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins,
     for (pass=0;pass<2;pass++) {
         used=0;
         if (op==OP_CONCAT || op==OP_PIPE || op==OP_CONCAT_WS) {
+            char buffer[DB_NUMBER_BUFFER], separator[DB_NUMBER_BUFFER];
+            db_text_t between;
             joined=0;
+            between = op==OP_CONCAT_WS ? db_text_form(args, separator) : input;
             for (i=op==OP_CONCAT_WS?1:0;i<ins->index;i++) {
                 if (args[i].type==DB_NULL) continue;
-                if (joined && op==OP_CONCAT_WS && !append(dst,&used,input)) goto too_large;
-                if (!append(dst,&used,args[i].u.basic.text)) goto too_large;
+                if (joined && op==OP_CONCAT_WS && !append(dst,&used,between)) goto too_large;
+                if (!append(dst,&used,db_text_form(&args[i], buffer))) goto too_large;
                 joined=1;
             }
         } else if (op==OP_REPLACE) {
@@ -707,5 +726,170 @@ db_status_t db_normalize(db_stmt_t *s, const db_instruction_t *ins, const db_val
     out->type = DB_TEXT;
     out->u.basic.text.data = dst;
     out->u.basic.text.size = used;
+    return DB_OK;
+}
+
+/* Collations (SQL:2023 F690). Text is read one code point at a time, its
+ * canonical decomposition expanded, case folded for NOCASE, combining
+ * marks dropped for NOACCENT. UNICODE compares that letter by letter,
+ * then with the marks, then by case (lowercase first), then by code
+ * point, so only identical strings are equal. */
+#define READ_FOLD 1
+#define READ_STRIP 2
+#define READ_CASE 4                     /* Each letter's case: 1 uppercase, 0 otherwise. */
+
+typedef struct collate_reader {
+    db_text_t text;
+    size_t at, count, next;
+    unsigned long pending[32];          /* The current character's decomposition. */
+    int mode;
+} collate_reader_t;
+
+static void reader_open(collate_reader_t *r, const db_text_t *text, int mode)
+{
+    r->text = *text;
+    r->at = r->count = r->next = 0;
+    r->mode = mode;
+}
+
+static int reader_next(collate_reader_t *r, unsigned long *out)
+{
+    unsigned long c;
+    for (;;) {
+        if (r->next < r->count) {
+            c = r->pending[r->next++];
+            if ((r->mode & READ_STRIP) && combining_class(c)) continue;
+            if (r->mode & READ_CASE) *out = db_unicode_lower(c) != c;
+            else *out = r->mode & READ_FOLD ? db_unicode_lower(c) : c;
+            return 1;
+        }
+        if (r->at >= r->text.size) return 0;
+        c = next_code(&r->text, &r->at);
+        if (c < 0x80) {
+            /* ASCII has no decomposition and no marks. */
+            if (r->mode & READ_CASE) *out = c >= 'A' && c <= 'Z';
+            else *out = (r->mode & READ_FOLD) && c >= 'A' && c <= 'Z' ? c + 32 : c;
+            return 1;
+        }
+        r->count = decompose_char(c, 0, r->pending);
+        r->next = 0;
+    }
+}
+
+static int compare_read(const db_text_t *a, const db_text_t *b, int mode)
+{
+    collate_reader_t x, y;
+    unsigned long p, q;
+    int more_a, more_b;
+    reader_open(&x, a, mode);
+    reader_open(&y, b, mode);
+    for (;;) {
+        more_a = reader_next(&x, &p);
+        more_b = reader_next(&y, &q);
+        if (!more_a || !more_b) return more_a - more_b;
+        if (p != q) return p < q ? -1 : 1;
+    }
+}
+
+static int compare_bytes(const db_text_t *a, const db_text_t *b)
+{
+    size_t n;
+    int c;
+    n = a->size < b->size ? a->size : b->size;
+    c = n ? memcmp(a->data, b->data, n) : 0;
+    if (c) return c < 0 ? -1 : 1;
+    return (a->size > b->size) - (a->size < b->size);
+}
+
+/* The text a collation reads: CHAR values and RTRIM without trailing spaces. */
+static db_text_t collated_text(int collation, const db_value_t *v)
+{
+    db_text_t t;
+    t = v->u.basic.text;
+    if (v->u.basic.integer || collation == DB_COLLATE_RTRIM)
+        while (t.size && t.data[t.size - 1] == ' ') t.size--;
+    return t;
+}
+
+int db_collate_pick(int left, int right)
+{
+    if (left & DB_COLLATE_EXPLICIT) return left & 0x7F;
+    if (right & DB_COLLATE_EXPLICIT) return right & 0x7F;
+    return (left ? left : right) & 0x7F;
+}
+
+int db_collate_compare(int collation, const db_value_t *a, const db_value_t *b)
+{
+    db_text_t x, y;
+    int c;
+    collation &= 0x7F;
+    x = collated_text(collation, a);
+    y = collated_text(collation, b);
+    switch (collation) {
+    case DB_COLLATE_NOCASE: return compare_read(&x, &y, READ_FOLD);
+    case DB_COLLATE_NOACCENT: return compare_read(&x, &y, READ_FOLD | READ_STRIP);
+    case DB_COLLATE_UNICODE:
+        c = compare_read(&x, &y, READ_FOLD | READ_STRIP);
+        if (!c) c = compare_read(&x, &y, READ_FOLD);
+        if (!c) c = compare_read(&x, &y, READ_CASE);
+        return c ? c : compare_bytes(&x, &y);
+    default: return compare_bytes(&x, &y);
+    }
+}
+
+unsigned long db_collate_hash(int collation, const db_value_t *v)
+{
+    collate_reader_t r;
+    db_text_t t;
+    unsigned long hash, c;
+    collation &= 0x7F;
+    t = collated_text(collation, v);
+    if (collation != DB_COLLATE_NOCASE && collation != DB_COLLATE_NOACCENT)
+        return ds_hash_fnv1a32(t.data, t.size);
+    reader_open(&r, &t, collation == DB_COLLATE_NOCASE ? READ_FOLD : READ_FOLD | READ_STRIP);
+    hash = 2166136261UL;
+    while (reader_next(&r, &c)) {
+        hash = ((hash ^ (c & 0xFFUL)) * 16777619UL) & 0xFFFFFFFFUL;
+        hash = ((hash ^ (c >> 8)) * 16777619UL) & 0xFFFFFFFFUL;
+    }
+    return hash;
+}
+
+int db_collate_folds(int collation)
+{
+    collation &= 0x7F;
+    return collation == DB_COLLATE_NOCASE || collation == DB_COLLATE_NOACCENT;
+}
+
+/* LIKE under NOCASE reads each character lowercased; under NOACCENT also
+ * decomposed without its marks, so one character stays one character. */
+db_status_t db_collate_fold(db_stmt_t *s, int collation, const db_text_t *in, db_text_t *out)
+{
+    collate_reader_t r;
+    unsigned long c;
+    size_t used, at;
+    char *data;
+    int pass;
+    collation &= 0x7F;
+    data = NULL;
+    used = 0;
+    for (pass = 0; pass < 2; pass++) {
+        used = 0;
+        if (collation == DB_COLLATE_NOACCENT) {
+            reader_open(&r, in, READ_FOLD | READ_STRIP);
+            while (reader_next(&r, &c)) used += encode_code(c, data ? data + used : NULL);
+        } else {
+            for (at = 0; at < in->size;) {
+                c = db_unicode_lower(next_code(in, &at));
+                used += encode_code(c, data ? data + used : NULL);
+            }
+        }
+        if (pass) break;
+        data = (char *)db_text_alloc(s, used + 1);
+        if (!data) return db_alloc_error(s->db);
+    }
+    data[used] = '\0';
+    out->data = data;
+    out->size = used;
     return DB_OK;
 }

@@ -392,7 +392,10 @@ int db_index_key_usable(const db_table_t *t, const size_t *columns, size_t count
     int a, b;
     for (j = 0; j < count; j++) {
         if (key[j].type == DB_NULL) continue;
+        /* The index holds values as they are: no other collation finds them. */
+        if (db_collation_tag(&key[j])) return 0;
         col = (db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, columns[j]);
+        if (col->type == DB_TEXT && col->collation) return 0;
         a = col->type;
         b = key[j].type;
         if (a == b) continue;
