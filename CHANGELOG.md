@@ -1,3 +1,38 @@
+# 0.99.11 — Row-level security, SQLite and MySQL triggers, newer compilers
+
+- Builds with newer GCC (14 and 15, as NixOS has them): TO_DATE read a
+  variable a two-digit year had not set when the year did not parse,
+  which they refuse under -Werror. That and every other variable a
+  compiler could see as possibly read before being set are initialized,
+  and the code builds without warnings at -O2 with Nix's hardening flags
+  (_FORTIFY_SOURCE=3, stack protector), at -O3 and at -Os; error
+  messages are copied without strncpy.
+- Row-level security, PostgreSQL's: `ALTER TABLE t {ENABLE | DISABLE |
+  FORCE | NO FORCE} ROW LEVEL SECURITY`, `CREATE POLICY name ON t [AS
+  {PERMISSIVE | RESTRICTIVE}] [FOR {ALL | SELECT | INSERT | UPDATE |
+  DELETE}] [TO role, ...] [USING (condition)] [WITH CHECK (condition)]`,
+  `ALTER POLICY` (RENAME TO, TO, USING, WITH CHECK) and `DROP POLICY [IF
+  EXISTS]`. For a user who neither owns the table (unless FORCE) nor is
+  the database owner, a SELECT, and every other statement's reads of the
+  table (joins, subqueries, views, INSERT ... SELECT, COPY), see only the
+  rows the policies of the command and the user's roles let through: any
+  permissive policy's USING, and every restrictive one's; none at all
+  without a permissive policy. UPDATE and DELETE change only such rows
+  (with SELECT's policies too when the statement has a WHERE), and the
+  new rows of INSERT, UPDATE and COPY must pass the policies' WITH CHECK
+  (USING where a policy has none), else 42501. Policies are rows of
+  hidden tables: transactions, snapshots and the live store keep them;
+  DROP TABLE drops them and RENAME carries them. Statements are prepared
+  again when the session's user or the policies change.
+  tests/row_security.py compares random policies and statements by four
+  users with a model of PostgreSQL's rules.
+- Triggers as SQLite and MySQL write them: `BEGIN ... END` without
+  ATOMIC, no FOR EACH clause (a row trigger when its body reads NEW.x or
+  OLD.x, as SQLite's always are), and `WHEN condition` without
+  parentheses.
+- `SET SESSION AUTHORIZATION DEFAULT` returns to the database owner;
+  `GRANT ALL ON ...` without PRIVILEGES.
+
 # 0.99.10 — COPY and LOAD DATA, MySQL dumps, full-text search, faster recursion and grouping
 
 - PostgreSQL's COPY: `COPY table [(columns)] FROM 'file' [WITH] (options)

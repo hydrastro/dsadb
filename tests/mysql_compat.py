@@ -251,6 +251,29 @@ def views(dsadb):
     return 2
 
 
+def triggers(dsadb):
+    """Triggers as SQLite and MySQL write them."""
+    db = dsadb.connect()
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT)")
+    db.execute("CREATE TABLE log (msg TEXT)")
+    db.execute("CREATE TRIGGER t_ins AFTER INSERT ON t BEGIN INSERT INTO log VALUES ('ins ' || new.b); END")
+    db.execute("CREATE TRIGGER t_del AFTER DELETE ON t WHEN old.a > 1 BEGIN INSERT INTO log VALUES ('del ' || old.b); END")
+    db.execute("CREATE TRIGGER t_stmt AFTER INSERT ON t BEGIN INSERT INTO log VALUES ('stmt'); END")
+    db.execute("CREATE TRIGGER t_up BEFORE INSERT ON t FOR EACH ROW SET NEW.b = upper(NEW.b)")
+    db.execute("CREATE TRIGGER t_two AFTER UPDATE ON t FOR EACH ROW BEGIN INSERT INTO log VALUES ('u1'); "
+               "INSERT INTO log VALUES ('u2 ' || NEW.a); END")
+    db.execute("INSERT INTO t VALUES (9, 1, 'q'), (10, 5, 'r')")
+    db.execute("UPDATE t SET a = a + 1 WHERE id = 9")
+    db.execute("DELETE FROM t WHERE id >= 9")
+    rows = [r[0] for r in db.execute("SELECT msg FROM log")]
+    assert rows == ["ins Q", "ins R", "stmt", "u1", "u2 2", "del Q", "del R"], rows
+    kinds = db.execute("SELECT trigger_name, action_orientation, action_condition FROM information_schema.triggers "
+                       "ORDER BY 1")
+    assert kinds == [("t_del", "ROW", "old.a > 1"), ("t_ins", "ROW", None), ("t_stmt", "STATEMENT", None),
+                     ("t_two", "ROW", None), ("t_up", "ROW", None)], kinds
+    return 2
+
+
 def untyped(dsadb):
     """Each query with quoted strings, against the same query with typed
     literals."""
@@ -525,6 +548,7 @@ def main():
     checks += comments_and_modes(dsadb)
     checks += foreign_keys(dsadb)
     checks += views(dsadb)
+    checks += triggers(dsadb)
     checks += untyped(dsadb)
     checks += dump(cli)
     print("MySQL dialect and untyped literal checks passed: %d" % checks)

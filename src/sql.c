@@ -111,6 +111,7 @@ typedef struct parser {
     db_stmt_t *tail_stmt;          /* read_query's statement: its ORDER BY is query_tail's. */
     db_stmt_t *merge_target;       /* MERGE's statement while its WHEN clauses parse. */
     struct srf_item *srf;          /* The select list being read takes a set-returning call. */
+    const char *rls_skip;          /* A row security policy's own query: its table read whole. */
 } parser_t;
 
 /* SELECT DISTINCT ON (expressions): the query's statement and the
@@ -5056,6 +5057,22 @@ static void trigger_definition(parser_t *p, db_trigger_def_t *def)
         if (take_keyword(p, "row")) def->row = 1;
         else expect_keyword(p, "statement");
     } else if (def->instead) def->row = 1;
+    else if (!*def->old_table && !*def->new_table && p->status == DB_OK) {
+        /* No FOR EACH clause, as SQLite writes its triggers: a body that
+         * reads NEW.column or OLD.column needs the row, so it is a row
+         * trigger; otherwise a statement trigger, as SQL has it. */
+        parser_t look;
+        look = *p;
+        while (look.status == DB_OK && look.token != TK_END) {
+            if (look.token == TK_NAME && !look.quoted && (keyword(&look, "new") || keyword(&look, "old")) &&
+                followed_by(&look, TK_DOT, NULL)) {
+                def->row = 1;
+                break;
+            }
+            advance(&look);
+        }
+        if (look.status != DB_OK) db_clear_error(p->stmt->db);
+    }
     if (p->status != DB_OK) return;
     if (def->instead && !def->row) {
         parse_fail(p, DB_SYNTAX, "INSTEAD OF triggers are row triggers"); return;
@@ -5083,19 +5100,33 @@ static void trigger_definition(parser_t *p, db_trigger_def_t *def)
         if (def->events != DB_EVENT_INSERT) strcpy(def->old_row, "old");
     }
     if (take_keyword(p, "when")) {
-        expect(p, TK_LPAREN);
-        def->when_start = p->start;
-        def->when_end = scan_span(p, 0, 0);
-        expect(p, TK_RPAREN);
-        if (p->status == DB_OK && def->when_end == def->when_start) {
-            parse_fail(p, DB_SYNTAX, "expected a condition"); return;
+        /* WHEN (condition), or SQLite's WHEN condition. */
+        parser_t look;
+        look = *p;
+        if (look.token == TK_LPAREN) {
+            advance(&look);
+            def->when_start = look.start;
+            def->when_end = scan_span(&look, 0, 0);
+            expect(&look, TK_RPAREN);
+        }
+        if (p->token == TK_LPAREN && look.status == DB_OK && def->when_end > def->when_start &&
+            look.token == TK_NAME && !look.quoted) {
+            *p = look;
+        } else {
+            if (look.status != DB_OK) db_clear_error(p->stmt->db);
+            def->when_start = p->start;
+            if (!expression(p, 0)) return;
+            def->when_end = p->start;
+            while (def->when_end > def->when_start && space((unsigned char)p->sql[def->when_end - 1]))
+                def->when_end--;
         }
     }
     if (p->status != DB_OK) return;
     def->action_start = p->start;
     if (keyword(p, "begin")) {
+        /* BEGIN ATOMIC ... END; SQLite and MySQL write BEGIN ... END. */
         advance(p);
-        expect_keyword(p, "atomic");
+        take_keyword(p, "atomic");
         while (p->status == DB_OK && !keyword(p, "end")) {
             if (p->token == TK_END) { parse_fail(p, DB_SYNTAX, "expected END"); return; }
             trigger_step(p, def, 1);
@@ -6352,7 +6383,7 @@ static void domain_finish(parser_t *p, db_domain_def_t *def)
 {
     db_column_t column;
     db_table_t *probe;
-    db_stmt_t *rules;
+    db_stmt_t *rules = NULL;
     char *text;
     if (p->status != DB_OK) return;
     text = db_domain_text(p->stmt, def);
@@ -8213,6 +8244,8 @@ static db_expr_t *write_expression(parser_t *p)
     return expression(p, 0);
 }
 
+static void row_security_write(parser_t *p, int command, int reads);
+
 static void insert_rows(parser_t *p)
 {
     db_expr_t *expr;
@@ -8221,6 +8254,7 @@ static void insert_rows(parser_t *p)
     expect_keyword(p, "into");
     p->stmt->table_name = relation_name(p, NULL);
     through_view(p);
+    row_security_write(p, DB_RLS_INSERT, 0);
     if (p->token == TK_LPAREN) {
         db_target_t target;
         advance(p);
@@ -8873,7 +8907,7 @@ static int mysql_delete(parser_t *p)
     parser_t look, q;
     text_buffer_t b;
     char *target;
-    size_t items_start, items_end, where_start, where_end, name_start, name_end, depth;
+    size_t items_start = 0, items_end = 0, where_start = 0, where_end = 0, name_start = 0, name_end = 0, depth;
     int using, found;
     look = *p;
     using = take_keyword(&look, "from");
@@ -8949,6 +8983,105 @@ static int mysql_delete(parser_t *p)
     return 1;
 }
 
+/* A policy expression's columns are its table's: through a view they
+ * are not the view's names. */
+static void base_columns(db_expr_t *e, int depth)
+{
+    db_expr_t *a;
+    if (!e || depth > 256) return;
+    if (e->op == OP_COLUMN) e->base = 1;
+    for (a = e->left; a; a = a->next) base_columns(a, depth + 1);
+    if (e->right) base_columns(e->right, depth + 1);
+}
+
+/* A row security condition (src/policy.c) as an expression of this
+ * statement. */
+static db_expr_t *policy_expression(parser_t *p, const char *text)
+{
+    parser_t q;
+    db_expr_t *e;
+    char *copy;
+    if (p->status != DB_OK || !text) return NULL;
+    copy = db_arena_copy(p->stmt, text, strlen(text));
+    if (!copy) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = copy;
+    q.size = strlen(copy);
+    q.query_depth = p->query_depth;
+    q.queries = p->queries;
+    q.in_function = p->in_function;
+    q.closed = 1;
+    q.rls_skip = p->stmt->table_name;
+    advance(&q);
+    e = expression(&q, 0);
+    if (q.status == DB_OK && q.token != TK_END)
+        q.status = db_fail(p->stmt->db, DB_SYNTAX, 0, "invalid row security policy");
+    p->queries = q.queries;
+    p->status = q.status;
+    if (p->status != DB_OK) return NULL;
+    if (p->stmt->view_table) base_columns(e, 0);
+    return e;
+}
+
+static void and_where(parser_t *p, db_expr_t *e)
+{
+    db_expr_t *both;
+    if (!e || p->status != DB_OK) return;
+    if (!p->stmt->where) { p->stmt->where = e; return; }
+    both = node(p, OP_AND, p->start);
+    if (!both) return;
+    both->left = p->stmt->where;
+    both->right = e;
+    p->stmt->where = both;
+}
+
+/* INSERT, UPDATE and DELETE on a table row security limits for the
+ * session: only rows it may change change (with SELECT's policies too when
+ * the statement reads the table), and new rows pass WITH CHECK (42501). */
+static void row_security_write(parser_t *p, int command, int reads)
+{
+    db_t *db;
+    char *visible, *accepted, *selecting, *unused;
+    db_view_check_t *checks;
+    db_expr_t *e;
+    db = p->stmt->db;
+    if (p->status != DB_OK || !db_rls_present(db) || !p->stmt->table_name || p->stmt->instead) return;
+    db->resolved_names++;
+    p->status = db_rls_conditions(db, p->stmt->table_name, command, &visible, &accepted);
+    if (p->status != DB_OK || !visible) {
+        db_free(db, visible);
+        db_free(db, accepted);
+        return;
+    }
+    if (command != DB_RLS_INSERT) {
+        and_where(p, policy_expression(p, visible));
+        if (reads && p->status == DB_OK) {
+            p->status = db_rls_conditions(db, p->stmt->table_name, DB_RLS_SELECT, &selecting, &unused);
+            db_free(db, unused);
+            if (p->status == DB_OK && selecting) and_where(p, policy_expression(p, selecting));
+            db_free(db, selecting);
+        }
+    }
+    if (command != DB_RLS_DELETE && p->status == DB_OK) {
+        e = policy_expression(p, accepted);
+        checks = e ? (db_view_check_t *)db_arena_alloc(p->stmt, (p->stmt->view_check_count + 1) * sizeof(*checks)) :
+                 NULL;
+        if (e && !checks) p->status = db_alloc_error(db);
+        if (checks) {
+            if (p->stmt->view_check_count)
+                memcpy(checks, p->stmt->view_checks, p->stmt->view_check_count * sizeof(*checks));
+            checks[p->stmt->view_check_count].view = db_bare_name(p->stmt->table_name);
+            checks[p->stmt->view_check_count].cond = e;
+            checks[p->stmt->view_check_count].policy = 1;
+            p->stmt->view_checks = checks;
+            p->stmt->view_check_count++;
+        }
+    }
+    db_free(db, visible);
+    db_free(db, accepted);
+}
+
 static void modify_rows(parser_t *p, db_kind_t kind)
 {
     db_target_t target;
@@ -9012,16 +9145,21 @@ static void modify_rows(parser_t *p, db_kind_t kind)
             p->stmt->current_of = ds_vec_size(&p->stmt->parameters);
         } else p->stmt->where = expression(p, 0);
     }
-    if (p->status == DB_OK && p->stmt->view_where) {
-        /* Only rows the view shows are changed. */
-        if (p->stmt->where) {
-            db_expr_t *both;
-            both = node(p, OP_AND, p->start);
-            if (!both) return;
-            both->left = p->stmt->where;
-            both->right = p->stmt->view_where;
-            p->stmt->where = both;
-        } else p->stmt->where = p->stmt->view_where;
+    {
+        int reads;
+        reads = p->stmt->where != NULL;
+        if (p->status == DB_OK && p->stmt->view_where) {
+            /* Only rows the view shows are changed. */
+            if (p->stmt->where) {
+                db_expr_t *both;
+                both = node(p, OP_AND, p->start);
+                if (!both) return;
+                both->left = p->stmt->where;
+                both->right = p->stmt->view_where;
+                p->stmt->where = both;
+            } else p->stmt->where = p->stmt->view_where;
+        }
+        row_security_write(p, kind == ST_UPDATE ? DB_RLS_UPDATE : DB_RLS_DELETE, reads);
     }
 }
 
@@ -9224,6 +9362,7 @@ static void through_view(parser_t *p)
     char message[96];
     db_status_t status;
     int event;
+    status = DB_OK;
     key = p->stmt->table_name;
     found = key ? (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key) : NULL;
     if (!found || !(*found)->view_text || db_is_function(*found) || db_is_trigger(*found) ||
@@ -9972,6 +10111,64 @@ static db_derived_t *dual_source(parser_t *p, char *name)
     return p->status == DB_OK ? d : NULL;
 }
 
+/* A table row security limits for the session: read as the derived
+ * table (SELECT * FROM t WHERE visible), its own query reading t whole.
+ * NULL, without an error, when the table is not limited. */
+static db_derived_t *policy_source(parser_t *p, db_table_t *t, char *name)
+{
+    parser_t q;
+    db_derived_t *d, **tail;
+    db_sql_text_t b;
+    db_t *db;
+    char *visible, *accepted, *text;
+    db = p->stmt->db;
+    (void)t;
+    p->status = db_rls_conditions(db, name, DB_RLS_SELECT, &visible, &accepted);
+    db_free(db, accepted);
+    if (p->status != DB_OK || !visible) return NULL;
+    if (db->rls_depth >= 8) {
+        db_free(db, visible);
+        p->status = db_fail_state(db, "42P17", DB_STATE, p->start, "infinite recursion in row security policies");
+        return NULL;
+    }
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    db_sql_put(&b, "SELECT * FROM ");
+    db_sql_qualified(&b, name);
+    db_sql_put(&b, " WHERE ");
+    db_sql_put(&b, visible);
+    db_free(db, visible);
+    text = b.failed ? NULL : db_arena_copy(p->stmt, b.data, b.size);
+    db_free(db, b.data);
+    d = text ? (db_derived_t *)db_arena_alloc(p->stmt, sizeof(*d)) : NULL;
+    if (!d) { p->status = db_alloc_error(db); return NULL; }
+    tail = &p->stmt->sources;
+    while (*tail) tail = &(*tail)->next;
+    *tail = d;
+    d->preceding = ds_vec_size(&p->stmt->parameters);
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = text;
+    q.size = strlen(text);
+    q.query_depth = p->query_depth;
+    q.queries = p->queries;
+    q.in_function = p->in_function;
+    q.closed = 1;
+    q.rls_skip = name;
+    db->rls_depth++;
+    advance(&q);
+    nested_query(&q, &d->query, 0);
+    db->rls_depth--;
+    if (q.status == DB_OK && q.token != TK_END)
+        q.status = db_fail(db, DB_SYNTAX, 0, "invalid row security policy");
+    p->queries = q.queries;
+    p->status = q.status;
+    if (p->status != DB_OK) return NULL;
+    d->parameters = 0;
+    p->status = db_derived_schema(d, name, NULL, 0);
+    return p->status == DB_OK ? d : NULL;
+}
+
 static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **source)
 {
     char *name;
@@ -10011,6 +10208,12 @@ static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **sou
     }
     if (found && (*found)->view_text) *source = view_source(p, *found, name);
     else if (!found && !qualified && !strcmp(name, "dual")) *source = dual_source(p, name);
+    else if (found && !(*found)->info && db_rls_present(p->stmt->db)) {
+        /* Row security: prepared again when the session or the policies
+         * change; read as (SELECT * FROM t WHERE visible) when it limits. */
+        p->stmt->db->resolved_names++;
+        if (!p->rls_skip || strcmp(p->rls_skip, name)) *source = policy_source(p, *found, name);
+    }
     return name;
 }
 
@@ -14321,6 +14524,9 @@ static void transaction_statement(parser_t *p)
                 *p = look;
                 if (!s->cursor_flags) advance(p);
                 if (s->cursor_flags && take_keyword(p, "none")) return;
+                /* PostgreSQL's SET SESSION AUTHORIZATION DEFAULT: the
+                 * session's own user again, the database owner here. */
+                if (!s->cursor_flags && take_keyword(p, "default")) return;
                 if (p->status == DB_OK && p->token == TK_STRING && !p->binary) {
                     size_t size;
                     s->cursor_name = string_literal(p, &size);
@@ -14503,7 +14709,7 @@ static void transaction_statement(parser_t *p)
     } else if (take_keyword(p, "prepare")) {
         /* PREPARE name FROM 'text' (20.6), or AS statement as PostgreSQL
          * writes it, with an ignored list of parameter types. */
-        size_t size, end;
+        size_t size = 0, end;
         s->kind = ST_PREPARE;
         s->prepare_name = identifier(p);
         if (take_keyword(p, "from")) {
@@ -14926,7 +15132,7 @@ int db_parse_execute(db_stmt_t *scratch, const char *sql, size_t size, char **na
                      size_t *begin, size_t *end)
 {
     parser_t p;
-    size_t length, at;
+    size_t length = 0, at;
     int kind;
     memset(&p, 0, sizeof(p));
     p.stmt = scratch; p.sql = sql; p.size = size;
@@ -15101,7 +15307,8 @@ static void grant_statement(parser_t *p, int revoke)
     n = 0;
     privileges = 0;
     if (take_keyword(p, "all")) {
-        expect_keyword(p, "privileges");
+        /* PostgreSQL and MySQL write ALL alone. */
+        take_keyword(p, "privileges");
         g->all = 1;
     } else {
         while (p->status == DB_OK) {
@@ -17479,6 +17686,130 @@ static void call_statement(parser_t *p)
     s->call_count = n;
 }
 
+/* An expression in parentheses after USING or WITH CHECK: its text. */
+static char *policy_text(parser_t *p)
+{
+    size_t start, end;
+    expect(p, TK_LPAREN);
+    if (p->status != DB_OK) return NULL;
+    start = p->start;
+    if (!expression(p, 0)) return NULL;
+    end = p->start;
+    expect(p, TK_RPAREN);
+    while (end > start && space((unsigned char)p->sql[end - 1])) end--;
+    return p->status == DB_OK ? db_arena_copy(p->stmt, p->sql + start, end - start) : NULL;
+}
+
+/* CREATE POLICY name ON table [AS {PERMISSIVE | RESTRICTIVE}] [FOR {ALL |
+ * SELECT | INSERT | UPDATE | DELETE}] [TO role, ...] [USING (condition)]
+ * [WITH CHECK (condition)]; ALTER POLICY name ON table {RENAME TO name |
+ * [TO role, ...] [USING (...)] [WITH CHECK (...)]}; DROP POLICY [IF
+ * EXISTS] name ON table (src/policy.c). */
+static void policy_statement(parser_t *p, int action)
+{
+    db_stmt_t *s;
+    text_buffer_t roles;
+    static const char *const commands[] = {"all", "select", "insert", "update", "delete"};
+    int i;
+    s = p->stmt;
+    s->kind = ST_POLICY;
+    s->policy_action = action;
+    if (action == 3 && take_keyword(p, "if")) {
+        expect_keyword(p, "exists");
+        s->if_exists = 1;
+    }
+    s->policy_name = identifier(p);
+    expect_keyword(p, "on");
+    s->table_name = relation_name(p, NULL);
+    if (p->status != DB_OK) return;
+    if (action == 3) {
+        if (!take_keyword(p, "cascade")) take_keyword(p, "restrict");
+        return;
+    }
+    if (action == 2 && take_keyword(p, "rename")) {
+        expect_keyword(p, "to");
+        s->new_name = identifier(p);
+        return;
+    }
+    if (action == 1 && take_keyword(p, "as")) {
+        if (take_keyword(p, "restrictive")) s->policy_restrictive = 1;
+        else expect_keyword(p, "permissive");
+    }
+    if (action == 1 && take_keyword(p, "for")) {
+        for (i = 0; i < 5 && !keyword(p, commands[i]); i++) {}
+        if (i == 5) { parse_fail(p, DB_SYNTAX, "expected ALL, SELECT, INSERT, UPDATE or DELETE"); return; }
+        advance(p);
+        s->policy_command = i;
+    }
+    if (take_keyword(p, "to")) {
+        memset(&roles, 0, sizeof(roles));
+        roles.db = s->db;
+        while (p->status == DB_OK) {
+            if (roles.size) text_put(&roles, ",");
+            if (take_keyword(p, "public")) text_put(&roles, "PUBLIC");
+            else if (keyword(p, "current_user") || keyword(p, "session_user") || keyword(p, "current_role")) {
+                /* The role the session has now, as PostgreSQL resolves it. */
+                const char *who;
+                who = keyword(p, "current_role") && s->db->session_role ? s->db->session_role :
+                      db_current_user(s->db);
+                advance(p);
+                text_quoted(&roles, who, '"');
+            } else {
+                char *name;
+                name = identifier(p);
+                if (name) text_quoted(&roles, name, '"');
+            }
+            if (p->token != TK_COMMA) break;
+            advance(p);
+        }
+        if (p->status == DB_OK && (roles.failed || !roles.data)) p->status = db_alloc_error(s->db);
+        if (p->status == DB_OK) s->policy_roles = db_arena_copy(s, roles.data, roles.size);
+        db_free(roles.db, roles.data);
+        if (p->status == DB_OK && !s->policy_roles) p->status = db_alloc_error(s->db);
+    }
+    if (p->status == DB_OK && take_keyword(p, "using")) s->policy_using = policy_text(p);
+    if (p->status == DB_OK && keyword(p, "with")) {
+        advance(p);
+        expect_keyword(p, "check");
+        if (p->status == DB_OK) s->policy_check = policy_text(p);
+    }
+    if (p->status != DB_OK) return;
+    if (action == 1 && s->policy_command == 2 && s->policy_using)
+        parse_fail(p, DB_SYNTAX, "only WITH CHECK applies to INSERT policies");
+    else if (action == 1 && (s->policy_command == 1 || s->policy_command == 4) && s->policy_check)
+        parse_fail(p, DB_SYNTAX, "WITH CHECK does not apply to SELECT or DELETE policies");
+}
+
+/* ALTER TABLE t {ENABLE | DISABLE | FORCE | NO FORCE} ROW LEVEL SECURITY. */
+static int row_security_follows(const parser_t *p)
+{
+    parser_t look;
+    look = *p;
+    if (!keyword(&look, "enable") && !keyword(&look, "disable") && !keyword(&look, "force") &&
+        !keyword(&look, "no"))
+        return 0;
+    if (keyword(&look, "no")) {
+        advance(&look);
+        if (!keyword(&look, "force")) return 0;
+    }
+    advance(&look);
+    return keyword(&look, "row");
+}
+
+static void alter_row_security(parser_t *p)
+{
+    p->stmt->kind = ST_POLICY;
+    p->stmt->policy_action = take_keyword(p, "enable") ? 4 : take_keyword(p, "disable") ? 5 :
+                             take_keyword(p, "force") ? 6 : 7;
+    if (p->stmt->policy_action == 7) {
+        expect_keyword(p, "no");
+        expect_keyword(p, "force");
+    }
+    expect_keyword(p, "row");
+    expect_keyword(p, "level");
+    expect_keyword(p, "security");
+}
+
 /* Whether text, case aside, holds word as a whole word. */
 static int has_word(const char *text, size_t size, const char *word)
 {
@@ -18096,7 +18427,8 @@ static void parse_statement(parser_t *pp)
         }
     }
     else if (!stmt->explain_only && take_keyword(&p, "drop")) {
-        if (take_keyword(&p, "index")) {
+        if (take_keyword(&p, "policy")) policy_statement(&p, 3);
+        else if (take_keyword(&p, "index")) {
             stmt->kind = ST_DROP_INDEX;
             if (take_keyword(&p, "if")) {
                 expect_keyword(&p, "exists");
@@ -18195,7 +18527,8 @@ static void parse_statement(parser_t *pp)
             } else if (take_keyword(&p, "restrict")) stmt->drop_behavior = DROP_RESTRICT;
         }
     } else if (!stmt->explain_only && take_keyword(&p, "alter")) {
-        if (take_keyword(&p, "domain")) alter_domain(&p);
+        if (take_keyword(&p, "policy")) policy_statement(&p, 2);
+        else if (take_keyword(&p, "domain")) alter_domain(&p);
         else if (take_keyword(&p, "type")) alter_type(&p);
         else if (take_keyword(&p, "role")) alter_role(&p, 0);
         else if (take_keyword(&p, "user")) alter_role(&p, 1);
@@ -18207,7 +18540,8 @@ static void parse_statement(parser_t *pp)
         } else {
         expect_keyword(&p, "table");
         stmt->table_name = relation_name(&p, NULL);
-        if (keyword(&p, "add") || keyword(&p, "drop") || keyword(&p, "alter") ||
+        if (row_security_follows(&p)) alter_row_security(&p);
+        else if (keyword(&p, "add") || keyword(&p, "drop") || keyword(&p, "alter") ||
             ((keyword(&p, "disable") || keyword(&p, "enable")) && followed_by(&p, TK_END, "keys")))
             alter_columns(&p);
         else {
@@ -18256,6 +18590,7 @@ static void parse_statement(parser_t *pp)
         else if (take_keyword(&p, "role")) role_statement(&p, 0);
         else if (take_keyword(&p, "user")) role_statement_as(&p, 0, 1);
         else if (take_keyword(&p, "collation")) collation_statement(&p, 1);
+        else if (take_keyword(&p, "policy")) policy_statement(&p, 1);
         else if (take_keyword(&p, "recursive")) {
             expect_keyword(&p, "view");
             if (p.status == DB_OK) create_view(&p, 1);

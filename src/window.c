@@ -194,7 +194,7 @@ static db_status_t bind_sort(db_stmt_t *s, const db_window_def_t *def, size_t *o
 {
     size_t slots[2 * DB_MAX_COLUMNS];
     unsigned char descending[2 * DB_MAX_COLUMNS], nulls_first[2 * DB_MAX_COLUMNS];
-    size_t keys, partitions, i;
+    size_t keys, partitions = 0, i;
     const db_window_key_t *key;
     db_window_sort_t *sort;
     db_status_t status;

@@ -358,6 +358,7 @@ static db_status_t fire(db_t *db, trigger_run_t *r, const db_value_t *old_row, d
         if (status != DB_OK) return status;
         if (def->steps[i].kind == STEP_SET) {
             db_value_t cell;
+            db_value_clear(&cell);
             status = single_value(run->stmt, &value);
             if (status == DB_OK)
                 status = db_copy_cell(db, (db_column_t *)ds_vec_at(&r->subject->columns, run->target), &value, &cell);

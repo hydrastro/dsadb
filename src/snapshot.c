@@ -2185,7 +2185,7 @@ static void read_view(snapshot_stream_t *s, const char *name)
 {
     char names[DB_MAX_COLUMNS][64];
     db_column_t cols[DB_MAX_COLUMNS];
-    db_table_t *view;
+    db_table_t *view = NULL;
     unsigned long size;
     int width, i, j;
     char *text;
@@ -2253,7 +2253,7 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
     db_check_t checks[DB_MAX_CHECKS];
     stored_unique_t uniques[DB_MAX_UNIQUES];
     size_t unique_count, identity_column;
-    db_table_t *table;
+    db_table_t *table = NULL;
     unsigned long rows, id;
     snapshot_ids_t ids;
     db_sequence_t identity;

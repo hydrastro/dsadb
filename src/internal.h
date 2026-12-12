@@ -559,6 +559,7 @@ typedef struct db_view_column {
 typedef struct db_view_check {
     const char *view;
     db_expr_t *cond;
+    int policy;                    /* A row security policy's WITH CHECK: view names the table. */
 } db_view_check_t;
 
 /* Window functions. A query with OVER buffers one tuple per input row:
@@ -968,6 +969,16 @@ db_status_t db_copy_write(db_stmt_t *s);
 db_status_t db_mysql_rewrite(db_t *db, const char *sql, size_t size, char **out);
 /* FOREIGN_KEY_CHECKS = 1: the foreign keys that waited, added. */
 db_status_t db_pending_keys(db_t *db);
+/* Row-level security (src/policy.c). */
+db_status_t db_policy(db_stmt_t *s);
+db_status_t db_policy_follow(db_t *db, const char *key, const char *new_key);
+db_status_t db_rls_conditions(db_t *db, const char *key, int command, char **visible, char **accepted);
+int db_rls_present(db_t *db);
+int db_session_holds(db_t *db, const char *name);
+#define DB_RLS_SELECT 1
+#define DB_RLS_INSERT 2
+#define DB_RLS_UPDATE 3
+#define DB_RLS_DELETE 4
 
 void db_copy_defaults(db_copy_t *c, int format);
 void db_match_destroy(db_t *db, db_match_t *m);
@@ -1154,7 +1165,8 @@ typedef enum db_kind {
     ST_LOCK, ST_MATVIEW, ST_COMMENT,
     ST_MAINTENANCE,                /* ANALYZE, CLUSTER, OPTIMIZE TABLE: checked, nothing to do. */
     ST_COLLATION,                  /* CREATE COLLATION, DROP COLLATION. */
-    ST_COPY_OUT                    /* COPY ... TO, SELECT ... INTO OUTFILE: copy_query's rows to a file. */
+    ST_COPY_OUT,                   /* COPY ... TO, SELECT ... INTO OUTFILE: copy_query's rows to a file. */
+    ST_POLICY                      /* CREATE, ALTER, DROP POLICY; ALTER TABLE ... ROW LEVEL SECURITY. */
 } db_kind_t;
 
 /* Privileges (SQL:2023 12.3): what GRANT names, as bits. */
@@ -1325,6 +1337,8 @@ struct db {
      * the checks are on again. */
     int foreign_checks_off;
     ds_vec_t pending_keys;
+    unsigned long rls_serial;       /* Policies changed: statements reading them are prepared again. */
+    int rls_depth;                  /* Policy queries being parsed inside one another. */
     /* SQL/PSM: the running routine's variables, which OP_VARIABLE reads,
      * and how deep CALLs nest. */
     struct db_frame *frame;
@@ -1790,6 +1804,12 @@ struct db_stmt {
      * ALTER TABLE ... ADD statements, kept for later. */
     char **deferred_keys;
     size_t deferred_key_count;
+    /* ST_POLICY: 1 CREATE, 2 ALTER, 3 DROP POLICY; 4 ENABLE, 5 DISABLE,
+     * 6 FORCE, 7 NO FORCE ROW LEVEL SECURITY. policy_command indexes ALL,
+     * SELECT, INSERT, UPDATE, DELETE; policy_roles is a list of quoted
+     * names; the expressions are their SQL text. */
+    int policy_action, policy_command, policy_restrictive;
+    char *policy_name, *policy_roles, *policy_using, *policy_check;
     int explain_only;
     struct db_profile *profile;
     int read_guard;

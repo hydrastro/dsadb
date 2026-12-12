@@ -1,4 +1,4 @@
-# DSA DB 0.99.10
+# DSA DB 0.99.11
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -43,6 +43,28 @@ every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Row-level security
+
+```sql
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY mine ON docs USING (owner = CURRENT_USER);
+CREATE POLICY readable ON docs FOR SELECT USING (NOT secret);
+CREATE POLICY hours ON docs AS RESTRICTIVE TO staff USING (EXTRACT(HOUR FROM LOCALTIME) BETWEEN 8 AND 18);
+CREATE POLICY add ON docs FOR INSERT WITH CHECK (owner = CURRENT_USER);
+```
+
+PostgreSQL's row security. Users other than the table's owner (and the
+database owner, who is never limited) read only the rows the policies
+for their command and roles let through: those any permissive policy's
+USING accepts and every restrictive policy's accepts, and none when no
+permissive policy applies. Every read of the table counts (joins,
+subqueries, views, INSERT ... SELECT, COPY ... TO); UPDATE and DELETE
+change only such rows; new rows from INSERT, UPDATE and COPY ... FROM
+must pass WITH CHECK (USING when a policy has no WITH CHECK), else
+42501. `FORCE ROW LEVEL SECURITY` limits the table's owner too. ALTER
+POLICY and DROP POLICY change them; they are kept in hidden tables, so
+ROLLBACK, snapshots and the live store keep them.
 
 ### Loading MySQL dumps
 

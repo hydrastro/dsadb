@@ -348,6 +348,8 @@ db_status_t db_generate(db_stmt_t *s, db_value_t *row)
     db_value_t value, cell;
     size_t i;
     db_status_t status;
+    db_value_clear(&value);
+    db_value_clear(&cell);
     for (i = 0; i < ds_vec_size(&s->generated); i++) {
         g = (db_generated_program_t *)ds_vec_at(&s->generated, i);
         /* A row start reads the transaction's time, read once. */
@@ -385,6 +387,10 @@ db_status_t db_check_row(db_stmt_t *s, const db_value_t *row)
         status = db_eval(s, check->program, row, &result);
         if (status != DB_OK) return status;
         if (check->view_option && (result.type == DB_NULL || !result.u.basic.integer)) {
+            if (check->view_option == 3) {
+                sprintf(message, "new row violates row-level security policy for table %.48s", check->name);
+                return db_fail_state(s->db, "42501", DB_DENIED, 0, message);
+            }
             if (check->view_option == 2) sprintf(message, "period %.63s must start before it ends", check->name);
             else sprintf(message, "new row violates WITH CHECK OPTION of view %.48s", check->name);
             return db_fail(s->db, DB_CONSTRAINT, 0, message);

@@ -48,7 +48,7 @@ int db_assertion_deferred(const db_t *db, const db_table_t *assertion)
 db_status_t db_assertion_holds(db_t *db, const db_table_t *assertion)
 {
     db_stmt_t *s;
-    const db_batch_t *batch;
+    const db_batch_t *batch = NULL;
     const char *condition;
     char *sql, message[120];
     size_t length;
@@ -151,7 +151,7 @@ static db_status_t rows_hold(db_t *db, const db_table_t *t, const db_check_t *ch
                              unsigned long hi)
 {
     db_stmt_t *s;
-    const db_batch_t *batch;
+    const db_batch_t *batch = NULL;
     const char *condition, *bare, *c;
     char *sql, *at, message[120];
     db_scope_t scope;

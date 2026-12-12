@@ -106,8 +106,14 @@ static void add_diag(handle_t *h, const char *sqlstate, SQLINTEGER native, const
     memcpy(d->sqlstate, sqlstate, 5);
     d->sqlstate[5] = '\0';
     d->native = native;
-    strncpy(d->message, message, sizeof(d->message) - 1);
-    d->message[sizeof(d->message) - 1] = '\0';
+    {
+        /* Bounded by hand: strncpy draws truncation warnings. */
+        size_t n;
+        n = strlen(message);
+        if (n > sizeof(d->message) - 1) n = sizeof(d->message) - 1;
+        memcpy(d->message, message, n);
+        d->message[n] = '\0';
+    }
 }
 
 static SQLRETURN fail(handle_t *h, const char *sqlstate, const char *message)

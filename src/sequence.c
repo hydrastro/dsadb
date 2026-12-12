@@ -112,6 +112,7 @@ static db_status_t reserve(db_t *db, db_table_t *owner, db_sequence_t *seq)
     db_sequence_t logged;
     db_status_t status;
     int ascending;
+    db_value_clear(&ahead);
     if (!db->live) return DB_OK;
     ascending = sign(&seq->increment) > 0;
     if (seq->has_reserved && (ascending ? db_compare_values(&seq->current, &seq->reserved) <= 0 :

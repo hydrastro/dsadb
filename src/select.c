@@ -2396,7 +2396,7 @@ static db_status_t hybrid_build(db_stmt_t *s)
         if (status != DB_OK) break;
         if (++seen == 1024 && !s->group_cursor) presize_groups(s, entry, used);
         if (s->int_groups) {
-            int added;
+            int added = 0;
             state = used + entry <= s->sort_memory ? int_group(s, cells, &added, &status) : NULL;
             if (status != DB_OK) break;
             if (state) {

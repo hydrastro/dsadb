@@ -835,9 +835,9 @@ db_status_t db_prepared_statement(db_stmt_t *stmt)
  * any other statement. */
 static db_status_t prepare_dynamic(db_t *db, const char *sql, size_t size, db_stmt_t **out, int *handled)
 {
-    db_stmt_t *scratch, *values;
+    db_stmt_t *scratch = NULL, *values = NULL;
     db_prepared_t *entry;
-    const db_batch_t *batch;
+    const db_batch_t *batch = NULL;
     char *name, *text, *query;
     size_t begin, end, i, count;
     int kind;
@@ -2295,6 +2295,20 @@ static db_status_t on_update_follow(db_stmt_t *stmt)
         db_free(db, b.data);
     }
     return status;
+}
+
+/* DROP TABLE and RENAME TO: the table's row security goes or follows. */
+static int policies_need(db_stmt_t *stmt)
+{
+    return (stmt->kind == ST_DROP || stmt->kind == ST_RENAME_TABLE) && stmt->table_name && !stmt->drop_schema &&
+           db_rls_present(stmt->db);
+}
+
+static db_status_t policies_follow(db_stmt_t *stmt)
+{
+    /* RENAME TO's new name is already the table's key, its schema kept. */
+    if (stmt->kind == ST_DROP) return db_policy_follow(stmt->db, stmt->table_name, NULL);
+    return stmt->new_name ? db_policy_follow(stmt->db, stmt->table_name, stmt->new_name) : DB_OK;
 }
 
 static int on_update_need(db_stmt_t *stmt)
@@ -4139,6 +4153,7 @@ db_status_t db_call_function(db_stmt_t *s, const db_instruction_t *ins, const db
     size_t i;
     call = ins->value.u.call;
     db_value_clear(out);
+    db_value_clear(&value);
     if (call->null_input)
         for (i = 0; i < call->count; i++) if (args[i].type == DB_NULL) return DB_OK;
     if (call->psm) {
@@ -5741,7 +5756,7 @@ static int dependent(db_t *db, db_table_t *t, size_t mark, const char **dropped)
 static db_status_t drop_dependents(db_stmt_t *stmt, size_t mark)
 {
     db_t *db;
-    db_table_t *t;
+    db_table_t *t = NULL;
     db_change_t entry, *record;
     const char *dropped;
     const void *k;
@@ -7331,14 +7346,16 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
             stmt->state = ST_RUNNING;
             return DB_OK;
         }
-    } else if (stmt->kind == ST_MATVIEW || stmt->kind == ST_COMMENT || stmt->kind == ST_COLLATION) {
+    } else if (stmt->kind == ST_MATVIEW || stmt->kind == ST_COMMENT || stmt->kind == ST_COLLATION ||
+               stmt->kind == ST_POLICY) {
         /* Its statements commit or roll back together. */
         size_t mark;
         int implicit;
         implicit = begin_implicit(stmt->db);
         mark = ds_vec_size(&stmt->db->journal);
         status = stmt->kind == ST_COMMENT ? db_comment(stmt) :
-                 stmt->kind == ST_COLLATION ? db_collation_statement(stmt) : db_matview(stmt);
+                 stmt->kind == ST_COLLATION ? db_collation_statement(stmt) :
+                 stmt->kind == ST_POLICY ? db_policy(stmt) : db_matview(stmt);
         status = end_implicit(stmt->db, implicit, mark, status);
     } else if (stmt->kind == ST_COPY_OUT) status = db_copy_write(stmt);
     else if (stmt->kind >= ST_BEGIN) status = db_control(stmt);
@@ -7350,14 +7367,16 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         /* Allocate output vectors first: a committed write cannot fail later. */
         status = stmt->returning ? batch_create(stmt) : DB_OK;
         if (status == DB_OK && stmt->probe_query) status = probe_query(stmt);
-        if (status == DB_OK && (grants_need(stmt) || db_comment_need(stmt) || on_update_need(stmt))) {
-            /* The change and its grants', comments' and triggers', all or
-             * nothing. */
+        if (status == DB_OK && (grants_need(stmt) || db_comment_need(stmt) || on_update_need(stmt) ||
+                                policies_need(stmt))) {
+            /* The change and its grants', comments', policies' and
+             * triggers', all or nothing. */
             size_t mark;
-            int implicit, grants, comments, triggers;
+            int implicit, grants, comments, triggers, policies;
             grants = grants_need(stmt);
             comments = db_comment_need(stmt);
             triggers = on_update_need(stmt);
+            policies = policies_need(stmt);
             implicit = begin_implicit(stmt->db);
             mark = ds_vec_size(&stmt->db->journal);
             status = execute_write(stmt);
@@ -7365,6 +7384,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
             if (status == DB_OK && comments) status = db_comment_follow(stmt);
             if (status == DB_OK && triggers && stmt->on_update_count) status = on_update_follow(stmt);
             if (status == DB_OK && triggers && stmt->deferred_key_count) status = defer_keys(stmt);
+            if (status == DB_OK && policies) status = policies_follow(stmt);
             status = end_implicit(stmt->db, implicit, mark, status);
         } else if (status == DB_OK) status = execute_write(stmt);
         if (stmt->sources) release_guard(stmt);

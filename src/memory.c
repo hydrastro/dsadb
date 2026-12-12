@@ -44,8 +44,14 @@ db_status_t db_fail(db_t *db, db_status_t code, size_t offset, const char *text)
 {
     db->error.code = code;
     db->error.offset = offset;
-    strncpy(db->error.message, text, sizeof(db->error.message) - 1);
-    db->error.message[sizeof(db->error.message) - 1] = '\0';
+    {
+        /* Bounded by hand (the text may be the message itself). */
+        size_t n;
+        n = strlen(text);
+        if (n > sizeof(db->error.message) - 1) n = sizeof(db->error.message) - 1;
+        memmove(db->error.message, text, n);
+        db->error.message[n] = '\0';
+    }
     db_classify_error(&db->error);
     return code;
 }

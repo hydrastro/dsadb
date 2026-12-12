@@ -292,6 +292,23 @@ static void applicable_ids(const struct db_auth_cache *c, const char *id, ids_t 
     contained(c, ids, 0);
 }
 
+/* Whether name is the session's user, PUBLIC, or a role the session's
+ * role or user holds (a policy's TO list, src/policy.c). */
+int db_session_holds(db_t *db, const char *name)
+{
+    struct db_auth_cache *c;
+    ids_t ids;
+    if (!strcmp(name, "PUBLIC") || !strcmp(name, db_current_user(db))) return 1;
+    if (load(db, &c) != DB_OK) {
+        db_clear_error(db);
+        return 0;
+    }
+    session_ids(db, c, &ids);
+    if (has_id(&ids, name)) return 1;
+    applicable_ids(c, db_current_user(db), &ids);
+    return has_id(&ids, name);
+}
+
 /* The owner of the schema of key: the database owner for public and for
  * MODULE's temporary tables. */
 static const char *owner_of(db_t *db, const char *key)
@@ -997,7 +1014,7 @@ static db_status_t supported(db_t *db, struct db_auth_cache *c, unsigned char **
 static db_status_t abandoned(db_t *db, int cascade)
 {
     struct db_auth_cache *c;
-    unsigned char *grants, *members;
+    unsigned char *grants = NULL, *members = NULL;
     char sql[800];
     size_t i;
     db_status_t status;
@@ -1102,7 +1119,7 @@ static db_status_t revoke(db_stmt_t *s)
  * transaction or in one of their own. */
 db_status_t db_authorization(db_stmt_t *s)
 {
-    struct db_auth_cache *c;
+    struct db_auth_cache *c = NULL;
     db_t *db;
     size_t mark;
     int implicit;

@@ -2547,6 +2547,7 @@ static db_reg_operand_t reg_node(db_reg_build_t *b, size_t pc, size_t depth)
     db_reg_operand_t args[2], test, value;
     size_t child, arm, result, jump, ends[REG_LIMIT], jumps[REG_LIMIT], n, i, count;
     int typed;
+    ends[0] = jumps[0] = 0;
     links = b->p->links;
     if (b->failed || depth > 32) { b->failed = 1; return reg_register(0); }
     if (links[pc].plain) return reg_range(b, links[pc].first, pc);

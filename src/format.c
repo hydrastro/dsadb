@@ -453,6 +453,7 @@ static int read_digits(const char *s, size_t size, size_t *i, int max, long *out
 {
     long v;
     int k, negative;
+    *out = 0;
     while (*i < size && s[*i] == ' ') (*i)++;
     negative = *i < size && s[*i] == '-' && max >= 4;
     if (negative) (*i)++;
@@ -468,6 +469,7 @@ static int read_name(const char *s, size_t size, size_t *i, const char *const *n
 {
     int k;
     size_t len, j;
+    *out = 0;
     for (k = 0; k < count; k++) {
         len = abbreviated ? 3 : strlen(names[k]);
         for (j = 0; j < len && *i + j < size; j++) {
@@ -495,6 +497,7 @@ static db_status_t parse_datetime(db_stmt_t *s, const db_text_t *in, const db_te
     t = in->data; m = in->size;
     year = 1; month = 1; day = 1; doy = 0;
     hour = minute = second = micro = 0;
+    value = ordinal = 0;
     pm = -1;
     twelve = 0;
     ok = 1;
@@ -508,7 +511,7 @@ static db_status_t parse_datetime(db_stmt_t *s, const db_text_t *in, const db_te
         if (starts(f, n, i, "YYYY")) { ok = read_digits(t, m, &j, 4, &year); i += 4; }
         else if (starts(f, n, i, "YY")) {
             ok = read_digits(t, m, &j, 2, &value);
-            year = value < 70 ? 2000 + value : 1900 + value;
+            if (ok) year = value < 70 ? 2000 + value : 1900 + value;
             i += 2;
         } else if (starts(f, n, i, "MONTH")) { ok = read_name(t, m, &j, month_names, 12, 0, &value); month = value + 1; i += 5; }
         else if (starts(f, n, i, "MON")) { ok = read_name(t, m, &j, month_names, 12, 1, &value); month = value + 1; i += 3; }
