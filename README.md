@@ -1,4 +1,4 @@
-# DSA DB 0.99.9
+# DSA DB 0.99.10
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -43,6 +43,104 @@ every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Loading MySQL dumps
+
+```sh
+mysqldump shop > shop.sql
+dsadb --database shopdb < shop.sql
+```
+
+A mysqldump file loads as it is written. Its executable comments
+(`/*!40101 ... */`, up to version 5.7.99) are read as SQL; its `SET
+SQL_MODE=...` turns on MySQL's string syntax for the session (backslash
+escapes, "double-quoted" strings, `_binary '...'`, `0x41`, `b'101'`,
+`#` comments) until the dump restores the mode; `SET
+FOREIGN_KEY_CHECKS=0` makes the foreign keys of the tables it creates
+wait for the tables they reference, which are created later in name
+order, and adds them, checking the rows, when the dump turns the checks
+back on. MySQL's types (DATETIME, TINYTEXT .. LONGTEXT, LONGBLOB, JSON,
+YEAR, BIT(n), SET, INT(11), UNSIGNED, ZEROFILL, CHARACTER SET latin1,
+MySQL's collations), quoted defaults (`DEFAULT '0.00'`), ON UPDATE
+CURRENT_TIMESTAMP (a trigger named `table_column_on_update`), KEY,
+UNIQUE KEY, FULLTEXT KEY, CREATE ALGORITHM=... DEFINER=... VIEW, LOCK
+TABLES, ALTER TABLE ... DISABLE KEYS and backquoted names are read too.
+PostgreSQL's `SET standard_conforming_strings = off` reads backslash
+escapes the same way. The MySQL syntax is rewritten into standard SQL
+before it is parsed, so views and routines are stored in standard SQL.
+
+### SHOW CREATE TABLE
+
+```sql
+SHOW CREATE TABLE orders;   -- 'orders', 'CREATE TABLE "orders" (...);\nCREATE INDEX ...'
+SHOW CREATE VIEW big_orders;
+```
+
+The table's definition as this engine's SQL, which makes the same table
+again: columns (types, collations, defaults, identity and generated
+columns, NOT NULL), constraints (PRIMARY KEY, UNIQUE, CHECK, FOREIGN KEY
+with actions), periods and system versioning, then a CREATE INDEX for
+each index, separated by `;` and a new line.
+
+### Strings read as other types
+
+```sql
+SELECT * FROM orders WHERE created >= '2024-01-01' AND total > '99.50' AND paid = 'yes';
+UPDATE orders SET shipped = '2024-03-01 10:00:00' WHERE id IN ('7', '8');
+```
+
+A quoted string with no type of its own takes the type of what it meets,
+as PostgreSQL's unknown-typed literals do: compared with a number,
+BOOLEAN, datetime or interval column or expression (=, <, IN, BETWEEN,
+and COALESCE, NULLIF, GREATEST, LEAST), in arithmetic with a number, or
+assigned to such a column in INSERT, UPDATE, upserts and DEFAULT. A
+string that does not read as that type is an error (22P02 for numbers),
+not a false comparison.
+
+### Full-text search
+
+```sql
+CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, tsv TSVECTOR);
+INSERT INTO notes VALUES (1, 'The quick brown foxes', to_tsvector('english', 'The quick brown foxes'));
+SELECT id, ts_rank(tsv, q) FROM notes, to_tsquery('english', 'fox & (quick | slow)') AS q WHERE tsv @@ q;
+SELECT * FROM notes WHERE to_tsvector('english', body) @@ websearch_to_tsquery('english', '"brown fox" -dog');
+SELECT id, MATCH (body) AGAINST ('+quick -slow' IN BOOLEAN MODE) FROM notes;
+```
+
+PostgreSQL's text search with the `english` and `simple` configurations:
+to_tsvector (PostgreSQL's parser, the Snowball English stemmer and its
+stop words), to_tsquery, plainto_tsquery, phraseto_tsquery,
+websearch_to_tsquery, `@@`, ts_rank and ts_rank_cd, setweight, strip,
+and tsvector and tsquery values; its results equal PostgreSQL 16's on the
+documents and queries of tests/fts_postgres16.txt. MySQL's MATCH ...
+AGAINST in natural language and boolean mode. The searches read every
+row: FULLTEXT and GIN indexes are accepted and do not narrow them.
+
+### COPY, LOAD DATA and INTO OUTFILE
+
+```sql
+COPY orders TO '/tmp/orders.csv' (FORMAT csv, HEADER);
+COPY (SELECT id, total FROM orders WHERE total > 100) TO '/tmp/big.txt';
+COPY orders FROM '/tmp/orders.csv' (FORMAT csv, HEADER MATCH, ON_ERROR ignore) WHERE total > 0;
+LOAD DATA INFILE '/tmp/orders.tsv' REPLACE INTO TABLE orders IGNORE 1 LINES (id, total);
+SELECT * FROM orders INTO OUTFILE '/tmp/o.csv' FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"';
+```
+
+PostgreSQL's COPY in its text and CSV formats, with DELIMITER, NULL,
+HEADER [MATCH], QUOTE, ESCAPE, FORCE_QUOTE, FORCE_NOT_NULL, FORCE_NULL,
+ON_ERROR and ENCODING 'UTF8' (also spelled the pre-9.0 way, `WITH CSV
+HEADER`), and MySQL's LOAD DATA INFILE and SELECT ... INTO OUTFILE or
+INTO DUMPFILE with FIELDS TERMINATED BY, [OPTIONALLY] ENCLOSED BY,
+ESCAPED BY, LINES STARTING BY and TERMINATED BY, IGNORE n LINES, REPLACE
+and IGNORE. COPY ... FROM is an INSERT: columns not listed take their
+defaults, generated columns compute, identity columns take the file's
+values, and checks, keys and triggers apply; a row that does not
+convert fails the whole file, naming its line and column, unless
+ON_ERROR ignore skips it. Values are written as PostgreSQL writes them
+(booleans t and f, binary strings as \x and hex digits, arrays as
+{1,2,NULL}) and read in those forms and PostgreSQL's boolean words. Only
+the database owner reads and writes files; STDIN, STDOUT, PROGRAM and
+the binary format are not supported.
 
 ### Vectors
 
@@ -89,11 +187,16 @@ with the expressions (PostgreSQL requires it). Underneath it is
 UPDATE accounts SET balance = balance + p.amount FROM payments p WHERE p.account_id = accounts.id AND p.day = ?;
 DELETE FROM sessions s USING users u WHERE u.id = s.user_id AND u.disabled;
 UPDATE accounts a JOIN payments p ON p.account_id = a.id SET a.balance = a.balance + p.amount;
+DELETE s FROM sessions s LEFT JOIN users u ON u.id = s.user_id WHERE u.id IS NULL;
 ```
 
-PostgreSQL's joined UPDATE and DELETE, and MySQL's UPDATE of joined
-tables: a target row changes when some row of the other items joins it
-under WHERE, an UPDATE taking the values of the first such row.
+PostgreSQL's joined UPDATE and DELETE, and MySQL's UPDATE and DELETE of
+joined tables: a target row changes when some row of the other items
+joins it under WHERE, an UPDATE taking the values of the first such row.
+MySQL's `DELETE t FROM items` and `DELETE FROM t USING items` (items
+naming t, with any joins) delete the rows of t that the joined rows hold,
+as `DELETE FROM t WHERE ROW_ID() IN (SELECT ROW_ID(t) FROM items ...)`;
+one target table.
 Triggers, RETURNING, views, transactions and the change count are an
 ordinary UPDATE's or DELETE's. A SET target may name its table or alias
 (`SET a.balance = ...`), in UPDATE, MERGE and ON CONFLICT. Underneath,
@@ -2251,6 +2354,16 @@ Indexed columns cannot be dropped. Index names are unique in the database.
 Prepared statements that read through an index are prepared again after
 DROP INDEX; existing ones keep working after CREATE INDEX and use it once
 prepared again.
+
+MySQL's spellings are read too: `KEY name (columns)`, `INDEX`, `UNIQUE
+KEY`, `FULLTEXT KEY` and `SPATIAL KEY` inside CREATE TABLE, `ALTER TABLE
+... ADD INDEX | KEY | UNIQUE INDEX` and `DROP INDEX | KEY name`, prefix
+lengths (`name(20)`, which index the whole value) and `USING BTREE`
+before or after the columns. A MySQL index name already used by another
+table's index becomes `table_name`. Indexes on expressions and partial
+indexes (`CREATE INDEX ... ON t (lower(email)) WHERE active`) are
+accepted and index nothing, so queries read the table; UNIQUE ones of
+either kind are refused (0A000), since they would constrain.
 
 ### Changing constraints
 

@@ -86,6 +86,7 @@ db_status_t db_open(const db_config_t *config, db_t **out)
     ds_vec_init(&db->prepared, sizeof(db_prepared_t), &db->context);
     ds_vec_init(&db->cursors, sizeof(db_cursor_t *), &db->context);
     ds_vec_init(&db->savepoints, sizeof(db_savepoint_t), &db->context);
+    ds_vec_init(&db->pending_keys, sizeof(char *), &db->context);
     db_clear_error(db);
     ds_rh_map_config_init(&map);
     map.key_size = sizeof(char *); map.value_size = sizeof(db_table_t *);
@@ -238,6 +239,12 @@ db_status_t db_close(db_t *db)
         db_free(db, entry.text);
     }
     ds_vec_destroy(&db->prepared);
+    while (ds_vec_size(&db->pending_keys)) {
+        char *text;
+        ds_vec_pop(&db->pending_keys, &text);
+        db_free(db, text);
+    }
+    ds_vec_destroy(&db->pending_keys);
     db_free(db, db->session_schema);
     db_free(db, db->session_user);
     db_free(db, db->session_role);
@@ -1555,6 +1562,7 @@ void db_finalize(db_stmt_t *stmt)
     release_vectors(stmt);
     db_clear_bindings(stmt);
     db_finalize(stmt->insert_source);
+    db_finalize(stmt->copy_query);
     for (i = 0; i < ds_vec_size(&stmt->programs); i++) {
         program = *(db_program_t **)ds_vec_at(&stmt->programs, i);
         if (program->regs && program->regs != (void *)program) db_free(db, program->regs);
@@ -2108,8 +2116,16 @@ static db_status_t journal_create(db_stmt_t *s, db_change_t *change, int journal
     for (i = 0; status == DB_OK && i < ds_vec_size(&s->unique_defs); i++) {
         db_unique_def_t *u;
         u = (db_unique_def_t *)ds_vec_at(&s->unique_defs, i);
+        if (u->index_kind == 1) {
+            /* A MySQL INDEX or KEY: a secondary index. */
+            db_index_t *ix;
+            status = ds_vec_reserve(&change->table->indexes, ds_vec_size(&change->table->indexes) + 1) == DS_OK ?
+                     db_index_new(s->db, change->table, u->name, u->index, u->count, &ix) : db_alloc_error(s->db);
+            if (status == DB_OK) ds_vec_push(&change->table->indexes, &ix);
+        } else
         status = db_unique_add(s->db, change->table, u->name, u->index, u->count,
-                               u->nulls_not_distinct | (u->primary << 2) | (u->overlaps ? 8 : 0));
+                               u->nulls_not_distinct | (u->primary << 2) | (u->overlaps ? 8 : 0) |
+                               (u->index_kind == 2 ? 2 : 0));
         if (status != DB_OK && !s->insert_source) {
             ds_rh_map_remove(&s->db->catalog, &change->table->name, NULL);
             db_table_destroy(s->db, change->table);
@@ -2192,6 +2208,121 @@ static db_status_t grants_follow(db_stmt_t *stmt)
         return stmt->old_column ? db_auth_rename(stmt->db, key, stmt->old_column, NULL) : DB_OK;
     default: return DB_OK;
     }
+}
+
+/* MySQL's ON UPDATE CURRENT_TIMESTAMP, after CREATE TABLE or ADD COLUMN
+ * made the table: for each such column a BEFORE UPDATE trigger, named
+ * <table>_<column>_on_update, that sets it to the time of the statement
+ * when the update changes another column and leaves it unassigned. */
+static db_status_t on_update_follow(db_stmt_t *stmt)
+{
+    db_t *db;
+    db_table_t **found, *table;
+    const db_column_t *col;
+    const char *key;
+    db_sql_text_t b;
+    char name[160], *candidate;
+    size_t i, j, width, schema, others;
+    unsigned long suffix;
+    db_status_t status;
+    db = stmt->db;
+    key = stmt->table_name;
+    found = key ? (db_table_t **)ds_rh_map_get(&db->catalog, &key) : NULL;
+    if (!found) return DB_OK;
+    table = *found;
+    width = ds_vec_size(&table->columns);
+    schema = db_schema_length(key);
+    status = DB_OK;
+    for (i = 0; status == DB_OK && i < stmt->on_update_count; i++) {
+        others = 0;
+        for (j = 0; j < width; j++) {
+            col = (const db_column_t *)ds_vec_at(&table->columns, j);
+            if (strcmp(col->name, stmt->on_update[i])) others++;
+        }
+        if (!others) continue;
+        /* A free name in the table's schema. */
+        candidate = NULL;
+        for (suffix = 1; suffix < 1000 && !candidate; suffix++) {
+            const char *probe;
+            char full[260];
+            if (suffix == 1) sprintf(name, "%.60s_%.60s_on_update", db_bare_name(key), stmt->on_update[i]);
+            else sprintf(name, "%.60s_%.60s_on_update_%lu", db_bare_name(key), stmt->on_update[i], suffix);
+            if (schema) {
+                memcpy(full, key, schema + 1);
+                strcpy(full + schema + 1, name);
+            } else strcpy(full, name);
+            probe = full;
+            if (!ds_rh_map_get(&db->catalog, &probe)) candidate = name;
+        }
+        if (!candidate) return db_fail(db, DB_CONSTRAINT, 0, "no free name for the ON UPDATE trigger");
+        memset(&b, 0, sizeof(b));
+        b.db = db;
+        db_sql_put(&b, "CREATE TRIGGER ");
+        if (schema) {
+            char part[64];
+            memcpy(part, key, schema < 63 ? schema : 63);
+            part[schema < 63 ? schema : 63] = '\0';
+            db_sql_quoted(&b, part, '"');
+            db_sql_put(&b, ".");
+        }
+        db_sql_quoted(&b, candidate, '"');
+        db_sql_put(&b, " BEFORE UPDATE ON ");
+        db_sql_qualified(&b, key);
+        db_sql_put(&b, " REFERENCING OLD ROW AS \"o\" NEW ROW AS \"n\" FOR EACH ROW WHEN ((");
+        for (j = 0, others = 0; j < width; j++) {
+            col = (const db_column_t *)ds_vec_at(&table->columns, j);
+            if (!strcmp(col->name, stmt->on_update[i])) continue;
+            if (others++) db_sql_put(&b, ", ");
+            db_sql_put(&b, "\"n\".");
+            db_sql_quoted(&b, col->name, '"');
+        }
+        db_sql_put(&b, others == 1 ? ", NULL) IS DISTINCT FROM (" : ") IS DISTINCT FROM (");
+        for (j = 0, others = 0; j < width; j++) {
+            col = (const db_column_t *)ds_vec_at(&table->columns, j);
+            if (!strcmp(col->name, stmt->on_update[i])) continue;
+            if (others++) db_sql_put(&b, ", ");
+            db_sql_put(&b, "\"o\".");
+            db_sql_quoted(&b, col->name, '"');
+        }
+        db_sql_put(&b, others == 1 ? ", NULL) AND \"n\"." : ") AND \"n\".");
+        db_sql_quoted(&b, stmt->on_update[i], '"');
+        db_sql_put(&b, " IS NOT DISTINCT FROM \"o\".");
+        db_sql_quoted(&b, stmt->on_update[i], '"');
+        db_sql_put(&b, ") SET \"n\".");
+        db_sql_quoted(&b, stmt->on_update[i], '"');
+        db_sql_put(&b, stmt->on_update_zoned[i] ? " = CURRENT_TIMESTAMP" : " = LOCALTIMESTAMP");
+        status = db_sql_run_text(db, &b, 0, NULL, NULL);
+        db_free(db, b.data);
+    }
+    return status;
+}
+
+static int on_update_need(db_stmt_t *stmt)
+{
+    return (stmt->on_update_count && (stmt->kind == ST_CREATE || stmt->kind == ST_ADD_COLUMN)) ||
+           (stmt->deferred_key_count && stmt->kind == ST_CREATE);
+}
+
+/* CREATE TABLE while FOREIGN_KEY_CHECKS = 0: its foreign keys wait. */
+static db_status_t defer_keys(db_stmt_t *stmt)
+{
+    db_t *db;
+    char *entry;
+    size_t i, a, b;
+    db = stmt->db;
+    for (i = 0; i < stmt->deferred_key_count; i++) {
+        a = strlen(stmt->table_name);
+        b = strlen(stmt->deferred_keys[i]);
+        entry = (char *)db_alloc(db, a + b + 2);
+        if (!entry) return db_alloc_error(db);
+        memcpy(entry, stmt->table_name, a + 1);
+        memcpy(entry + a + 1, stmt->deferred_keys[i], b + 1);
+        if (ds_vec_push(&db->pending_keys, &entry) != DS_OK) {
+            db_free(db, entry);
+            return db_alloc_error(db);
+        }
+    }
+    return DB_OK;
 }
 
 /* Who may run it (12.1): what it reads, writes, calls and uses needs
@@ -2856,9 +2987,26 @@ static int marked_cycle(const db_search_cycle_t *x, const db_value_t *row)
 /* After its execution starts: an arm that only scans the working table,
  * a whole resident table in slot order with nothing that waits for the
  * end of its input, can read rows appended while it runs. */
+/* Joins after the working table may stream too when each reads a base
+ * table that stays as it is: its hash, built at the first probe, serves
+ * every row the queue gains, and no join waits for the end of its left
+ * input (as RIGHT and FULL do). */
+static int static_joins(const db_stmt_t *arm, const db_table_t *t)
+{
+    const db_join_t *j;
+    size_t i;
+    for (i = 0; i < ds_vec_size(&arm->joins); i++) {
+        j = (const db_join_t *)ds_vec_at((ds_vec_t *)&arm->joins, i);
+        if ((j->kind != JOIN_INNER && j->kind != JOIN_CROSS && j->kind != JOIN_LEFT) || j->table == t ||
+            j->derived || j->info != INFO_NONE || !j->table || j->table->disk || j->lateral_refs ||
+            j->computed || j->natural || j->using_columns) return 0;
+    }
+    return 1;
+}
+
 static int streaming_arm(const db_stmt_t *arm, const db_table_t *t)
 {
-    return arm->table == t && !arm->compound && !ds_vec_size(&arm->joins) && !arm->grouped &&
+    return arm->table == t && arm->recursive_refs <= 1 && !arm->compound && static_joins(arm, t) && !arm->grouped &&
            !arm->distinct && !ds_vec_size(&arm->order) && !arm->windowed && !arm->values_query &&
            !arm->existence_only && !arm->returning && !arm->buffered && !arm->point_columns &&
            !arm->probe_query && !arm->offset && arm->limit == DB_NONE && !arm->keep &&
@@ -3243,6 +3391,7 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offs
     if (d->ready) return DB_OK;
     if (d->recursive) return materialize_recursive(s, d);
     if (d->match) return db_match_materialize(s, d);
+    if (d->file) return db_copy_read(s, d);
     if (d->call) {
         int empty;
         status = bind_table_call(s, d, offset, &empty);
@@ -7191,7 +7340,8 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         status = stmt->kind == ST_COMMENT ? db_comment(stmt) :
                  stmt->kind == ST_COLLATION ? db_collation_statement(stmt) : db_matview(stmt);
         status = end_implicit(stmt->db, implicit, mark, status);
-    } else if (stmt->kind >= ST_BEGIN) status = db_control(stmt);
+    } else if (stmt->kind == ST_COPY_OUT) status = db_copy_write(stmt);
+    else if (stmt->kind >= ST_BEGIN) status = db_control(stmt);
     else if (stmt->kind != ST_SELECT && !temporary_only(stmt) &&
              (stmt->db->read_only || (!stmt->db->transaction &&
               (stmt->db->next_access_mode ? stmt->db->next_access_mode == 1 : stmt->db->session_read_only)))) {
@@ -7200,17 +7350,21 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         /* Allocate output vectors first: a committed write cannot fail later. */
         status = stmt->returning ? batch_create(stmt) : DB_OK;
         if (status == DB_OK && stmt->probe_query) status = probe_query(stmt);
-        if (status == DB_OK && (grants_need(stmt) || db_comment_need(stmt))) {
-            /* The change and its grants' and comments', all or nothing. */
+        if (status == DB_OK && (grants_need(stmt) || db_comment_need(stmt) || on_update_need(stmt))) {
+            /* The change and its grants', comments' and triggers', all or
+             * nothing. */
             size_t mark;
-            int implicit, grants, comments;
+            int implicit, grants, comments, triggers;
             grants = grants_need(stmt);
             comments = db_comment_need(stmt);
+            triggers = on_update_need(stmt);
             implicit = begin_implicit(stmt->db);
             mark = ds_vec_size(&stmt->db->journal);
             status = execute_write(stmt);
             if (status == DB_OK && grants) status = grants_follow(stmt);
             if (status == DB_OK && comments) status = db_comment_follow(stmt);
+            if (status == DB_OK && triggers && stmt->on_update_count) status = on_update_follow(stmt);
+            if (status == DB_OK && triggers && stmt->deferred_key_count) status = defer_keys(stmt);
             status = end_implicit(stmt->db, implicit, mark, status);
         } else if (status == DB_OK) status = execute_write(stmt);
         if (stmt->sources) release_guard(stmt);
@@ -7696,4 +7850,49 @@ db_status_t db_lookup_integer(db_stmt_t *s, long key, long *value, int *valid)
     *valid = hit.valid;
     *value = hit.value;
     return hit.found ? DB_ROW : DB_DONE;
+}
+
+/* FOREIGN_KEY_CHECKS = 1: each waiting foreign key added, in the order
+ * the tables were created; existing rows are checked as ALTER TABLE ...
+ * ADD checks them. One that fails stays waiting, with those after it. */
+db_status_t db_pending_keys(db_t *db)
+{
+    char *text;
+    const char *key;
+    db_status_t status;
+    while (ds_vec_size(&db->pending_keys)) {
+        /* The table's key, a NUL, then the statement. */
+        text = *(char **)ds_vec_at(&db->pending_keys, 0);
+        key = text;
+        status = ds_rh_map_get(&db->catalog, &key) ? db_sql_run(db, text + strlen(text) + 1, 0, NULL, NULL) : DB_OK;
+        if (status != DB_OK) return status;
+        ds_vec_erase(&db->pending_keys, 0, NULL);
+        db_free(db, text);
+    }
+    return DB_OK;
+}
+
+#undef db_prepare
+
+/* The public entry: MySQL's executable comments, and the escapes and
+ * quoting the session's mode asks for, rewritten into standard SQL. */
+db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
+{
+    char *text;
+    size_t size;
+    db_status_t status;
+    if (out != NULL) *out = NULL;
+    if (db == NULL || sql == NULL || out == NULL) return DB_ERROR;
+    size = 0;
+    while (size <= db->config.max_sql_bytes && sql[size] != '\0') size++;
+    if (size > db->config.max_sql_bytes) {
+        db_clear_error(db);
+        return db_fail(db, DB_LIMIT, size, "SQL size limit exceeded");
+    }
+    status = db_mysql_rewrite(db, sql, size, &text);
+    if (status != DB_OK) return status;
+    if (!text) return db_prepare_sql(db, sql, out);
+    status = db_prepare_sql(db, text, out);
+    db_free(db, text);
+    return status;
 }

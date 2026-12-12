@@ -106,6 +106,43 @@ def main(path):
         compared = check(engine, oracle,
             "WITH RECURSIVE dist(n, d) AS (SELECT %d, 0 UNION SELECT e.dst, d.d + 1 FROM dist d JOIN edges e "
             "ON e.src = d.n WHERE d.d < %d) SELECT n, MIN(d) FROM dist GROUP BY n" % (start, nodes))
+        # Arms that join the working table to tables: written either way
+        # round, comma joins, LEFT JOIN and further joins after it.
+        compared = check(engine, oracle,
+            "WITH RECURSIVE reach(n) AS (SELECT %d UNION SELECT e.dst FROM edges e, reach r WHERE e.src = r.n "
+            "AND e.dst <> %d) SELECT n FROM reach" % (start, rng.randrange(nodes)))
+        compared = check(engine, oracle,
+            "WITH RECURSIVE reach(n, k) AS (SELECT %d, 0 UNION SELECT f.dst, r.k + 1 FROM reach r JOIN edges e "
+            "ON e.src = r.n JOIN edges f ON f.src = e.dst WHERE r.k < 5) SELECT n, k FROM reach" % start)
+        compared = check(engine, oracle,
+            "WITH RECURSIVE reach(n, m) AS (SELECT %d, 0 UNION SELECT e.dst, COALESCE(m.x, -1) FROM reach r "
+            "JOIN edges e ON e.src = r.n LEFT JOIN nums m ON m.x = e.dst + 2) SELECT n, m FROM reach" % start)
+        compared = check(engine, oracle,
+            "WITH RECURSIVE reach(n) AS (SELECT %d UNION SELECT (r.n + m.x) %% %d FROM nums m CROSS JOIN reach r) "
+            "SELECT n FROM reach" % (start, nodes))
+        compared = check(engine, oracle,
+            "WITH RECURSIVE reach(n) AS (SELECT %d UNION ALL SELECT e.dst FROM edges AS e INNER JOIN reach "
+            "ON reach.n = e.src LIMIT %d) SELECT COUNT(*) FROM reach" % (start, rng.randrange(1, 30)))
+        compared = check(engine, oracle,
+            "WITH RECURSIVE reach(n) AS (SELECT src FROM edges WHERE dst = %d UNION SELECT e.dst FROM edges e "
+            "JOIN reach r ON e.src = r.n UNION SELECT r.n + 100 FROM reach r WHERE r.n < 100) "
+            "SELECT n FROM reach" % start)
+    # A long chain: the queue grows while the arm reads it.
+    assert engine.run("DELETE FROM edges") == []
+    oracle.execute("DELETE FROM edges")
+    for first in range(0, 3000, 500):
+        values = ", ".join("(%d, %d)" % (k, k + 1) for k in range(first, first + 500))
+        assert engine.run("INSERT INTO edges VALUES " + values) == []
+        oracle.execute("INSERT INTO edges VALUES " + values)
+    assert engine.run("INSERT INTO edges VALUES (3000, 0)") == []
+    oracle.execute("INSERT INTO edges VALUES (3000, 0)")
+    for start in (0, 1500, 2999):
+        compared = check(engine, oracle,
+            "WITH RECURSIVE reach(n) AS (SELECT %d UNION SELECT e.dst FROM edges e JOIN reach r ON e.src = r.n) "
+            "SELECT COUNT(*), SUM(n), MIN(n), MAX(n) FROM reach" % start)
+        compared = check(engine, oracle,
+            "WITH RECURSIVE reach(n, d) AS (SELECT %d, 0 UNION ALL SELECT e.dst, d + 1 FROM edges e JOIN reach r "
+            "ON e.src = r.n WHERE d < 2500) SELECT COUNT(*), MAX(d) FROM reach" % start)
     for sql, code in [
         ("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r UNION SELECT n FROM r) SELECT * FROM r", -4),
         ("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n FROM r ORDER BY 1) SELECT * FROM r", -4),

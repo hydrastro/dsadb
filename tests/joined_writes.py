@@ -1,5 +1,6 @@
 """UPDATE ... FROM and DELETE ... USING (PostgreSQL's joined forms, and
-MySQL's UPDATE t JOIN u ON c SET ...): a
+MySQL's UPDATE t JOIN u ON c SET ..., DELETE t FROM t [LEFT] JOIN u ...
+and DELETE FROM t USING t JOIN u ...): a
 target row changes when a row of the FROM (USING) items joins it under
 WHERE, an UPDATE taking that row's values. Random tables and statements
 (one or two FROM items, joins and derived tables among them, aliases,
@@ -45,7 +46,7 @@ def contents(engine, table):
 def statement(rng):
     """(dsadb SQL, SQLite SQL, parameters, kind)."""
     p = []
-    shape = rng.randint(0, 6)
+    shape = rng.randint(0, 9)
     alias = rng.choice(["t", "z"])
     target = "t" if alias == "t" else "t AS z"
     cond = []
@@ -84,6 +85,27 @@ def statement(rng):
         sql = ("UPDATE %s SET a = q.m FROM (SELECT k, MAX(z) AS m FROM w GROUP BY k) AS q "
                "WHERE q.k = %s.b%s" % (target, alias, "".join(" AND " + c for c in cond)))
         return sql, sql, p_cond, "update"
+    if shape >= 7:
+        # MySQL's DELETE t FROM t JOIN u ..., LEFT JOIN ... IS NULL, and
+        # DELETE FROM t USING t JOIN u ...: SQLite deletes the rows whose
+        # ids the join returns.
+        kind = rng.choice(["JOIN", "LEFT JOIN"]) if shape != 9 else "JOIN"
+        on = "u.k = %s.b" % alias
+        if cond and rng.random() < 0.5:
+            on += " AND " + cond.pop(0)
+            p_on, p_cond = p_cond[:1] if "?" in on else [], p_cond[1:] if "?" in on else p_cond
+        else:
+            p_on = []
+        if kind == "LEFT JOIN" and rng.random() < 0.6:
+            cond = ["u.k IS NULL"] + cond
+        where = (" WHERE " + " AND ".join(cond)) if cond else ""
+        items = "%s %s u ON %s%s" % (target, kind, on, where)
+        if shape == 9:
+            sql = "DELETE FROM %s USING %s" % (alias, items)
+        else:
+            sql = "DELETE %s%s FROM %s" % (alias, rng.choice(["", ".*"]), items)
+        lite = "DELETE FROM t WHERE id IN (SELECT %s.id FROM %s)" % (alias, items)
+        return sql, lite, p_on + p_cond, "mysql_delete"
     # DELETE ... USING
     where = " AND ".join(["u.k = %s.b" % alias] + cond)
     sql = "DELETE FROM %s USING u WHERE %s" % (target, where)
@@ -114,7 +136,7 @@ def check_round(seed):
             lite.execute("INSERT INTO %s VALUES (%s)" % (table, marks), row)
     for _ in range(8):
         sql, lite_sql, params, kind = statement(rng)
-        returning = rng.random() < 0.4
+        returning = rng.random() < 0.4 and kind != "mysql_delete"
         alias = "z" if "t AS z" in sql else "t"
         if returning:
             sql += " RETURNING %s.id, %s.a" % (alias, alias)

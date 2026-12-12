@@ -512,7 +512,7 @@ def rules(folder):
     db.execute("DROP SCHEMA g CASCADE")
     assert db.execute("SELECT COUNT(*) FROM information_schema.table_privileges WHERE table_schema = 'g'") == [(0,)]
     expect_error(db, "CREATE SCHEMA k CREATE SCHEMA j", "SYNTAX", "42601")
-    expect_error(db, "CREATE SCHEMA k DEFAULT CHARACTER SET LATIN1", "TYPE", "22021")
+    expect_error(db, "CREATE SCHEMA k DEFAULT CHARACTER SET EBCDIC", "TYPE", "22021")
     db.execute("CREATE SCHEMA AUTHORIZATION bob")
     db.execute("CREATE SCHEMA k DEFAULT CHARACTER SET UTF8")
     assert db.execute("SELECT schema_name, schema_owner FROM information_schema.schemata "

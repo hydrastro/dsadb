@@ -68,6 +68,9 @@ static int row_hash(const db_index_t *ix, const db_value_t *row, unsigned long *
 {
     db_value_t cells[DB_MAX_COLUMNS];
     size_t j;
+    /* An index of expressions only (the columns it keeps are none): it
+     * holds no rows. */
+    if (!ix->count) return 0;
     for (j = 0; j < ix->count; j++) {
         cells[j] = row[ix->columns[j]];
         if (cells[j].type == DB_NULL) return 0;

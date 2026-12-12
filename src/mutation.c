@@ -59,6 +59,22 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
     }
     if (db_is_collection(column->type) || db_is_collection(source->type))
         return db_collection_assign(db, column, source, target);
+    if (source->type == DB_BINARY && (db->text_mode & DB_TEXT_MYSQL) && source->u.basic.text.size <= 8 &&
+        (column->type == DB_INTEGER || column->type == DB_BIGINT)) {
+        /* MySQL's bit values, as its dumps write them (_binary '\1'): the
+         * bytes as a big-endian number. */
+        db_value_t number;
+        unsigned long bits;
+        bits = 0;
+        for (i = 0; i < source->u.basic.text.size; i++)
+            bits = (bits << 8) | (unsigned char)source->u.basic.text.data[i];
+        if (bits > (unsigned long)LONG_MAX) return db_fail(db, DB_RANGE, 0, "bit value out of range");
+        memset(&number, 0, sizeof(number));
+        number.type = DB_INTEGER;
+        number.u.basic.integer = (long)bits;
+        db_widen(&number, DB_BIGINT);
+        return db_copy_cell(db, column, &number, target);
+    }
     if (source->type != DB_NULL && source->type != column->type)
         return db_fail(db, DB_TYPE, 0, "assigned value has wrong type");
     if (column->smallint && source->type == DB_INTEGER &&

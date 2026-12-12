@@ -2195,12 +2195,164 @@ int db_hybrid_grouping(const db_stmt_t *s)
 /* After the first rows of a scan of a resident table: when they started
  * many groups, size the map for the whole input now rather than doubling
  * through it, within the grouping budget. */
+/* GROUP BY one key whose values are INTEGERs: an open-addressed table of
+ * the key words finds each group's entry. Entries keep the swiss map's
+ * layout, the key cell and then the aggregate states, densely in the
+ * order the groups first appear. A key of another type, or a group that
+ * would pass the memory budget, moves the groups into the swiss map,
+ * which goes on from there. */
+typedef struct db_int_groups {
+    long *keys;
+    size_t *slots;                 /* Entry + 1; 0 is empty. */
+    unsigned long mask;            /* Table size - 1, or 0 before the first key. */
+    unsigned char *entries;
+    size_t count, capacity, stride, offset;
+    size_t null_entry;             /* The NULL group's entry + 1, or 0. */
+} db_int_groups_t;
+
+static void int_groups_free(db_stmt_t *s)
+{
+    db_int_groups_t *g;
+    g = s->int_groups;
+    if (!g) return;
+    db_free(s->db, g->keys);
+    db_free(s->db, g->slots);
+    db_free(s->db, g->entries);
+    db_free(s->db, g);
+    s->int_groups = NULL;
+}
+
+/* A table of at least `keys` keys at most half full, and room for as many
+ * entries. */
+static db_status_t int_groups_reserve(db_stmt_t *s, size_t keys)
+{
+    db_int_groups_t *g;
+    unsigned char *entries;
+    long *table;
+    size_t *slots, size, i, j;
+    const db_value_t *key;
+    g = s->int_groups;
+    if (keys > g->capacity) {
+        if (keys > DB_NONE / g->stride) return db_fail(s->db, DB_LIMIT, 0, "too many groups");
+        entries = (unsigned char *)db_alloc(s->db, keys * g->stride);
+        if (!entries) return db_alloc_error(s->db);
+        if (g->count) memcpy(entries, g->entries, g->count * g->stride);
+        db_free(s->db, g->entries);
+        g->entries = entries;
+        g->capacity = keys;
+    }
+    for (size = 64; size < 2 * keys; size *= 2) {
+        if (size > DB_NONE / 4 / sizeof(*slots)) return db_fail(s->db, DB_LIMIT, 0, "too many groups");
+    }
+    if (size <= (size_t)g->mask + 1 && g->mask) return DB_OK;
+    table = (long *)db_alloc(s->db, size * sizeof(*table));
+    slots = (size_t *)db_calloc(s->db, size, sizeof(*slots));
+    if (!table || !slots) {
+        db_free(s->db, table);
+        db_free(s->db, slots);
+        return db_alloc_error(s->db);
+    }
+    for (i = 0; i < g->count; i++) {
+        key = (const db_value_t *)(g->entries + i * g->stride);
+        if (key->type != DB_INTEGER) continue;
+        j = int_bucket(key->u.basic.integer, (unsigned long)(size - 1));
+        while (slots[j]) j = (j + 1) & (size - 1);
+        table[j] = key->u.basic.integer;
+        slots[j] = i + 1;
+    }
+    db_free(s->db, g->keys);
+    db_free(s->db, g->slots);
+    g->keys = table;
+    g->slots = slots;
+    g->mask = (unsigned long)(size - 1);
+    return DB_OK;
+}
+
+static db_status_t int_groups_open(db_stmt_t *s)
+{
+    db_int_groups_t *g;
+    g = (db_int_groups_t *)db_calloc(s->db, 1, sizeof(*g));
+    if (!g) return db_alloc_error(s->db);
+    g->offset = (sizeof(db_value_t) + 15) / 16 * 16;
+    g->stride = (g->offset + s->aggregate_state_bytes + 15) / 16 * 16;
+    s->int_groups = g;
+    return DB_OK;
+}
+
+/* The states of an INTEGER or NULL key's group, made when new (*added);
+ * NULL when the key needs the swiss map, or on an error (status). */
+static db_value_t *int_group(db_stmt_t *s, const db_value_t *key, int *added, db_status_t *status)
+{
+    db_int_groups_t *g;
+    unsigned char *entry;
+    size_t j;
+    long k;
+    g = s->int_groups;
+    *added = 0;
+    j = 0;
+    k = 0;
+    if (key->type == DB_INTEGER) {
+        k = key->u.basic.integer;
+        if (g->mask) {
+            j = int_bucket(k, g->mask);
+            while (g->slots[j]) {
+                if (g->keys[j] == k) return (db_value_t *)(g->entries + (g->slots[j] - 1) * g->stride + g->offset);
+                j = (j + 1) & g->mask;
+            }
+        }
+    } else if (key->type == DB_NULL) {
+        if (g->null_entry) return (db_value_t *)(g->entries + (g->null_entry - 1) * g->stride + g->offset);
+    } else return NULL;
+    if (g->count == g->capacity || (key->type == DB_INTEGER && 2 * (g->count + 1) > (size_t)g->mask + 1)) {
+        *status = int_groups_reserve(s, g->count < 32 ? 64 : 2 * g->count);
+        if (*status != DB_OK) return NULL;
+        if (key->type == DB_INTEGER) {
+            j = int_bucket(k, g->mask);
+            while (g->slots[j]) j = (j + 1) & g->mask;
+        }
+    }
+    entry = g->entries + g->count * g->stride;
+    memcpy(entry, key, sizeof(*key));
+    if (key->type == DB_INTEGER) {
+        g->keys[j] = k;
+        g->slots[j] = g->count + 1;
+    } else g->null_entry = g->count + 1;
+    g->count++;
+    *added = 1;
+    return (db_value_t *)(entry + g->offset);
+}
+
+/* The groups move into the swiss map, which takes over. */
+static db_status_t int_groups_spill(db_stmt_t *s)
+{
+    db_int_groups_t *g;
+    unsigned char *entry;
+    void *state;
+    size_t i;
+    g = s->int_groups;
+    for (i = 0; i < g->count; i++) {
+        entry = g->entries + i * g->stride;
+        state = ds_swiss_map_emplace(&s->hybrid_map, entry, NULL);
+        if (!state) {
+            /* The groups not moved yet still need their states released. */
+            memmove(g->entries, entry, (g->count - i) * g->stride);
+            g->count -= i;
+            g->mask = 0;
+            return db_alloc_error(s->db);
+        }
+        memcpy(state, entry + g->offset, s->aggregate_state_bytes);
+    }
+    g->count = 0;
+    int_groups_free(s);
+    return DB_OK;
+}
+
 static void presize_groups(db_stmt_t *s, size_t entry, size_t used)
 {
     size_t groups, slots, scanned;
     double expect;
     if (!s->table || s->table->disk || DB_VSIZE(&s->joins) || s->compound || s->plain_scan != 1) return;
-    groups = ds_swiss_map_size(&s->hybrid_map);
+    groups = s->int_groups ? s->int_groups->count : ds_swiss_map_size(&s->hybrid_map);
     scanned = s->position;
     slots = DB_VSIZE(&s->table->rows);
     if (groups < 256 || !scanned || scanned >= slots || used > s->sort_memory) return;
@@ -2208,7 +2360,9 @@ static void presize_groups(db_stmt_t *s, size_t entry, size_t used)
     if (expect > (double)((s->sort_memory - used) / entry + groups))
         expect = (double)((s->sort_memory - used) / entry + groups);
     /* A failed reservation leaves the map growing as before. */
-    if (expect > (double)groups && ds_swiss_map_reserve(&s->hybrid_map, (size_t)expect) != DS_OK)
+    if (expect > (double)groups && s->int_groups) {
+        if (int_groups_reserve(s, (size_t)expect) != DB_OK) db_clear_error(s->db);
+    } else if (expect > (double)groups && ds_swiss_map_reserve(&s->hybrid_map, (size_t)expect) != DS_OK)
         db_clear_error(s->db);
 }
 
@@ -2230,6 +2384,7 @@ static db_status_t hybrid_build(db_stmt_t *s)
     entry = 2 * (n * sizeof(db_value_t) + s->aggregate_state_bytes + 1);
     used = ordinal = seen = made = 0;
     s->hashing_groups = 1;
+    if (n == 1 && int_groups_open(s) != DB_OK) db_clear_error(s->db);
     while ((status = source_next(s, &row)) == DB_ROW) {
         int strings;
         strings = 0;
@@ -2240,6 +2395,23 @@ static db_status_t hybrid_build(db_stmt_t *s)
         }
         if (status != DB_OK) break;
         if (++seen == 1024 && !s->group_cursor) presize_groups(s, entry, used);
+        if (s->int_groups) {
+            int added;
+            state = used + entry <= s->sort_memory ? int_group(s, cells, &added, &status) : NULL;
+            if (status != DB_OK) break;
+            if (state) {
+                if (added) {
+                    init_aggregates(s, state);
+                    used += entry;
+                    made++;
+                }
+                status = accumulate(s, state, row, cells);
+                if (status != DB_OK) break;
+                continue;
+            }
+            status = int_groups_spill(s);
+            if (status != DB_OK) break;
+        }
         if (!strings && !s->group_cursor && used + entry <= s->sort_memory) {
             /* Keys without text need no copy: one probe finds or adds.
              * Emplace stages a copy of the key first, so while most rows
@@ -2293,7 +2465,16 @@ static db_status_t hybrid_next(db_stmt_t *s, const db_value_t **keys)
     void *stored_value;
     db_status_t status;
     while (s->hybrid_phase == 1) {
-        if (!ds_swiss_map_next(&s->hybrid_map, &s->hybrid_cursor, &stored_key, &stored_value)) {
+        if (s->int_groups) {
+            unsigned char *entry;
+            if (s->hybrid_cursor >= s->int_groups->count) {
+                s->hybrid_phase = s->group_cursor ? 2 : 3;
+                break;
+            }
+            entry = s->int_groups->entries + s->hybrid_cursor++ * s->int_groups->stride;
+            stored_key = entry;
+            stored_value = entry + s->int_groups->offset;
+        } else if (!ds_swiss_map_next(&s->hybrid_map, &s->hybrid_cursor, &stored_key, &stored_value)) {
             s->hybrid_phase = s->group_cursor ? 2 : 3;
             break;
         }
@@ -2315,6 +2496,15 @@ static void hybrid_close(db_stmt_t *s)
     const void *stored_key;
     void *stored_value;
     size_t cursor, i;
+    if (!s->hybrid_phase && !s->int_groups) return;
+    if (s->int_groups) {
+        for (cursor = 0; cursor < s->int_groups->count; cursor++) {
+            stored_value = s->int_groups->entries + cursor * s->int_groups->stride + s->int_groups->offset;
+            for (i = 0; i < ds_vec_size(&s->aggregates); i++)
+                db_value_release(s->db, &((db_value_t *)stored_value)[i]);
+        }
+        int_groups_free(s);
+    }
     if (!s->hybrid_phase) return;
     cursor = 0;
     while (ds_swiss_map_next(&s->hybrid_map, &cursor, &stored_key, &stored_value))

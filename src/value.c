@@ -75,6 +75,165 @@ db_status_t db_aggregate_type(db_t *db, db_aggregate_kind_t kind, int result,
     return DB_OK;
 }
 
+/* A quoted string's value as type: a number reads as the literal it
+ * spells, so '1.50' stays exact; other types as CAST reads text. */
+db_status_t db_untyped_value(db_t *db, const db_value_t *text, int type, db_value_t *out, size_t offset)
+{
+    const char *at, *end, *c;
+    db_column_t column;
+    db_stmt_t *scratch;
+    db_status_t status;
+    memset(out, 0, sizeof(*out));
+    at = text->u.basic.text.data;
+    end = at + text->u.basic.text.size;
+    if (db_is_numeric(type)) {
+        int negative, dot, exponent, digits;
+        while (at < end && (*at == ' ' || *at == '\t' || *at == '\n' || *at == '\r')) at++;
+        while (end > at && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\n' || end[-1] == '\r')) end--;
+        negative = at < end && *at == '-';
+        if (at < end && (*at == '-' || *at == '+')) at++;
+        dot = exponent = digits = 0;
+        for (c = at; c < end; c++) {
+            if (*c >= '0' && *c <= '9') digits++;
+            else if (*c == '.' && !dot && !exponent) dot = 1;
+            else if ((*c == 'e' || *c == 'E') && digits && !exponent) {
+                exponent = 1;
+                if (c + 1 < end && (c[1] == '+' || c[1] == '-')) c++;
+                if (c + 1 == end) break;
+            } else break;
+        }
+        if (c != end || !digits)
+            return db_fail_state(db, "22P02", DB_TYPE, offset, "invalid input syntax for a number");
+        if (exponent) {
+            status = db_parse_double(db, at, (size_t)(end - at), offset, out);
+            if (status == DB_OK && negative && out->u.real != 0.0) out->u.real = -out->u.real;
+            return status;
+        }
+        if (!dot && digits <= 18) {
+            long value;
+            value = 0;
+            for (c = at; c < end; c++) value = value * 10 + (*c - '0');
+            if (negative) value = -value;
+            out->type = DB_INTEGER;
+            out->u.basic.integer = value;
+            /* A BIGINT keeps its digits in the wide form. */
+            if (value < DB_INTEGER_MIN || value > DB_INTEGER_MAX) db_widen(out, DB_BIGINT);
+            return DB_OK;
+        }
+        return db_parse_number(db, at, (size_t)(end - at), negative, DB_DECIMAL, offset, out);
+    }
+    if (type == DB_BOOLEAN) {
+        /* PostgreSQL's words: t, true, y, yes, on, 1 and f, false, n,
+         * no, off, 0. */
+        static const char *const words[] = {"t", "true", "y", "yes", "on", "1", "f", "false", "n", "no", "off", "0"};
+        char word[8];
+        size_t n, k;
+        while (at < end && (*at == ' ' || *at == '\t' || *at == '\n' || *at == '\r')) at++;
+        while (end > at && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\n' || end[-1] == '\r')) end--;
+        n = (size_t)(end - at);
+        if (n < sizeof(word)) {
+            for (k = 0; k < n; k++) word[k] = (char)(at[k] >= 'A' && at[k] <= 'Z' ? at[k] + 32 : at[k]);
+            word[n] = '\0';
+            for (k = 0; k < sizeof(words) / sizeof(words[0]); k++)
+                if (!strcmp(word, words[k])) {
+                    out->type = DB_BOOLEAN;
+                    out->u.basic.integer = k < 6;
+                    return DB_OK;
+                }
+        }
+    }
+    memset(&column, 0, sizeof(column));
+    column.type = type;
+    if (db_zoneless(type) == DB_TIME || db_zoneless(type) == DB_TIMESTAMP) column.precision = 6;
+    if (db_is_interval(type)) {
+        /* A bare interval, reading '1 day 2 hours' as well. */
+        column.scale = 6;
+        if (type == db_interval_class(DB_QUALIFIER(DB_FIELD_YEAR, DB_FIELD_MONTH)))
+            column.precision = DB_QUALIFIER(DB_FIELD_YEAR, DB_FIELD_MONTH);
+    }
+    status = db_statement_new(db, &scratch);
+    if (status != DB_OK) return status;
+    status = db_convert_value(scratch, &column, text, out);
+    if ((status == DB_TYPE || status == DB_RANGE) && db_zoneless(type) == DB_TIMESTAMP) {
+        /* '2024-01-01' as a TIMESTAMP: its midnight, as PostgreSQL reads it. */
+        db_column_t day;
+        db_value_t date;
+        memset(&day, 0, sizeof(day));
+        day.type = DB_DATE;
+        db_value_clear(&date);
+        if (db_convert_value(scratch, &day, text, &date) == DB_OK) {
+            db_clear_error(db);
+            status = db_convert_value(scratch, &column, &date, out);
+        }
+    }
+    db_finalize(scratch);
+    if (status != DB_OK) db->error.offset = offset;
+    return status;
+}
+
+static int coercible(int type)
+{
+    return db_is_numeric(type) || type == DB_BOOLEAN || db_is_temporal(type) || db_is_interval(type);
+}
+
+/* Whether the code at root is a quoted string with no type. */
+static int untyped_at(const db_program_t *program, size_t root)
+{
+    const db_instruction_t *ins;
+    if (root >= ds_vec_size(&program->code)) return 0;
+    ins = (const db_instruction_t *)ds_vec_at((ds_vec_t *)&program->code, root);
+    return ins->op == OP_LITERAL && ins->index == DB_UNTYPED_LITERAL && ins->value.type == DB_TEXT;
+}
+
+/* The untyped string at root read as type, in place; *slot its type. */
+static db_status_t coerce_at(db_stmt_t *stmt, db_program_t *program, size_t root, int type, int *slot)
+{
+    db_instruction_t *ins;
+    db_value_t typed;
+    db_status_t status;
+    ins = (db_instruction_t *)ds_vec_at(&program->code, root);
+    status = db_untyped_value(stmt->db, &ins->value, type, &typed, ins->offset);
+    if (status != DB_OK) return status;
+    ins->value = typed;
+    ins->index = 0;
+    ins->result_type = typed.type;
+    *slot = typed.type;
+    return DB_OK;
+}
+
+/* A variadic operator's operands, on the stack from first: IN, BETWEEN,
+ * COALESCE, NULLIF, GREATEST and LEAST read untyped strings as the type
+ * of their first typed operand (the tested value, for IN and BETWEEN). */
+static db_status_t coerce_operands(db_stmt_t *stmt, db_program_t *program, const db_instruction_t *ins,
+                                   size_t first)
+{
+    size_t k, n;
+    int anchor, type;
+    db_status_t status;
+    if (ins->op != OP_IN && ins->op != OP_BETWEEN && ins->op != OP_BETWEEN_SYMMETRIC && ins->op != OP_COALESCE &&
+        ins->op != OP_NULLIF && ins->op != OP_GREATEST && ins->op != OP_LEAST && ins->op != OP_ANY_VALUES &&
+        ins->op != OP_ALL_VALUES)
+        return DB_OK;
+    n = ins->index;
+    anchor = DB_NULL;
+    for (k = 0; k < n && anchor == DB_NULL; k++) {
+        type = (int)stmt->stack[first + k].u.basic.integer;
+        if (coercible(type) && !untyped_at(program, stmt->stack[first + k].u.basic.text.size)) anchor = type;
+        else if (type == DB_TEXT && !untyped_at(program, stmt->stack[first + k].u.basic.text.size)) return DB_OK;
+    }
+    if (anchor == DB_NULL) return DB_OK;
+    for (k = 0; k < n; k++) {
+        type = (int)stmt->stack[first + k].u.basic.integer;
+        if (type == DB_TEXT && untyped_at(program, stmt->stack[first + k].u.basic.text.size)) {
+            int slot;
+            status = coerce_at(stmt, program, stmt->stack[first + k].u.basic.text.size, anchor, &slot);
+            if (status != DB_OK) return status;
+            stmt->stack[first + k].u.basic.integer = slot;
+        }
+    }
+    return DB_OK;
+}
+
 db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
 {
     size_t i;
@@ -116,6 +275,8 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
         if (ins->op >= OP_ABS) {
             db_status_t status;
             top -= arity;
+            status = coerce_operands(stmt, program, ins, top);
+            if (status != DB_OK) return status;
             status = db_scalar_type(stmt, ins, &stmt->stack[top], &result);
             if (status != DB_OK) return status;
         } else if (ins->op == OP_LITERAL || ins->op == OP_CLOCK || ins->op == OP_ROW_START) result = ins->value.type;
@@ -156,12 +317,29 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                 return db_fail(stmt->db, DB_STATE, ins->offset, "parameter is not bound");
             result = bound ? (int)parameter->value.type : DB_UNKNOWN;
         } else {
+            size_t right_root, left_root;
             if (top == 0) return db_fail(stmt->db, DB_ERROR, 0, "invalid expression program");
+            right_root = stmt->stack[top - 1].u.basic.text.size;
             b = (int)stmt->stack[--top].u.basic.integer;
             a = b;
+            left_root = right_root;
             if (ins->op >= OP_ADD) {
                 if (top == 0) return db_fail(stmt->db, DB_ERROR, 0, "invalid expression program");
+                left_root = stmt->stack[top - 1].u.basic.text.size;
                 a = (int)stmt->stack[--top].u.basic.integer;
+            }
+            if (ins->op >= OP_ADD && ins->op <= OP_NOT_DISTINCT && a != b) {
+                /* A quoted string beside a typed operand takes its type:
+                 * any of them in a comparison, a number in arithmetic. */
+                int compare;
+                db_status_t status;
+                compare = ins->op >= OP_EQ;
+                status = DB_OK;
+                if (a == DB_TEXT && (compare ? coercible(b) : db_is_numeric(b)) && untyped_at(program, left_root))
+                    status = coerce_at(stmt, program, left_root, b, &a);
+                else if (b == DB_TEXT && (compare ? coercible(a) : db_is_numeric(a)) && untyped_at(program, right_root))
+                    status = coerce_at(stmt, program, right_root, a, &b);
+                if (status != DB_OK) return status;
             }
             if (ins->op == OP_IS_NULL || ins->op == OP_IS_NOT_NULL) result = DB_BOOLEAN;
             else if ((ins->op >= OP_IS_TRUE && ins->op <= OP_IS_NOT_UNKNOWN) ||

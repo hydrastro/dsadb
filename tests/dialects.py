@@ -211,6 +211,21 @@ def rules():
     fails(db, "SELECT a, GENERATE_SERIES(1, a) FROM t GROUP BY a", "0A000")
     fails(db, "SELECT COUNT(*), UNNEST(ARRAY[1]) FROM t", "0A000")
     fails(db, "SELECT GENERATE_SERIES(1, ?) FROM (SELECT * FROM t WHERE id = ?) AS z", "0A000", (2, 1))
+    # GENERATE_SERIES after other FROM items reads them (PostgreSQL's implicit LATERAL).
+    db.execute("CREATE TABLE gs (id INTEGER PRIMARY KEY, n INTEGER)")
+    db.execute("INSERT INTO gs VALUES (1, 2), (2, 0), (3, 3)")
+    want = [(1, 1), (1, 2), (3, 1), (3, 2), (3, 3)]
+    same(db, "SELECT gs.id, g.value FROM gs, GENERATE_SERIES(1, gs.n) AS g ORDER BY 1, 2", want)
+    same(db, "SELECT gs.id, g.x FROM gs CROSS JOIN GENERATE_SERIES(1, gs.n) AS g(x) ORDER BY 1, 2", want)
+    same(db, "SELECT gs.id, g.x FROM gs JOIN LATERAL GENERATE_SERIES(1, gs.n) AS g(x) ON TRUE ORDER BY 1, 2", want)
+    same(db, "SELECT gs.id, g.x FROM gs LEFT JOIN LATERAL GENERATE_SERIES(1, gs.n) AS g(x) ON TRUE ORDER BY 1, 2",
+         [(1, 1), (1, 2), (2, None), (3, 1), (3, 2), (3, 3)])
+    same(db, "SELECT gs.id, generate_series.value FROM gs, GENERATE_SERIES(?, gs.n) ORDER BY 1, 2",
+         [(1, 2), (3, 2), (3, 3)], (2,))
+    same(db, "SELECT COUNT(*) FROM gs, GENERATE_SERIES(1, 3) g, GENERATE_SERIES(1, g.value) h", [(18,)])
+    same(db, "SELECT gs.id, g.value FROM gs RIGHT JOIN GENERATE_SERIES(1, 3) g ON g.value = gs.n ORDER BY 2",
+         [(None, 1), (1, 2), (3, 3)])
+    fails(db, "SELECT * FROM gs FULL JOIN LATERAL GENERATE_SERIES(1, 2) g ON TRUE", "42601")
 
 
 def srf_round(seed):

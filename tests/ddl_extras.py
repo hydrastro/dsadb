@@ -71,7 +71,10 @@ def character_types():
         assert value == expected, (spelling, value)
         if width:
             expect_error(db, "INSERT INTO %s VALUES ('abcdefgh')" % name, "", "limit")
-    expect_error(db, "CREATE TABLE bad1 (v VARCHAR(3) CHARACTER SET LATIN1)", "TYPE", "UTF-8")
+    # MySQL's character sets are read as UTF-8, which holds their
+    # characters; an unknown one is refused.
+    db.execute("CREATE TABLE latin (v VARCHAR(3) CHARACTER SET LATIN1)")
+    expect_error(db, "CREATE TABLE bad1 (v VARCHAR(3) CHARACTER SET EBCDIC)", "TYPE", "UTF-8")
     expect_error(db, "CREATE TABLE bad2 (v VARCHAR(3 OCTETS))", "TYPE", "characters")
     expect_error(db, "CREATE TABLE bad3 (v NATIONAL VARCHAR(3))", "SYNTAX")
     db.close()

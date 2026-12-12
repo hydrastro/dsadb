@@ -5,6 +5,11 @@ int db_in_transaction(const db_t *db)
     return db != NULL && db->transaction;
 }
 
+int db_string_escapes(const db_t *db)
+{
+    return db == NULL ? 0 : db->text_mode & (DB_TEXT_BACKSLASH | DB_TEXT_DQUOTE);
+}
+
 db_status_t db_check_usable(db_t *db)
 {
     if (db->uncertain)
@@ -177,7 +182,19 @@ db_status_t db_control(db_stmt_t *stmt)
         return DB_OK;
     }
     if (stmt->kind == ST_SET_SCHEMA) return db_set_schema(db, stmt->cursor_name);
-    if (stmt->kind == ST_MAINTENANCE) return DB_OK;
+    if (stmt->kind == ST_MAINTENANCE) {
+        /* SET sql_mode, standard_conforming_strings, FOREIGN_KEY_CHECKS. */
+        if (stmt->set_text_mode) db->text_mode = stmt->set_text_mode - 1;
+        if (stmt->set_foreign_checks == 2) db->foreign_checks_off = 1;
+        else if (stmt->set_foreign_checks == 1 && db->foreign_checks_off) {
+            db_status_t status;
+            db->foreign_checks_off = 0;
+            status = db_pending_keys(db);
+            if (status != DB_OK) db->foreign_checks_off = 1;
+            return status;
+        }
+        return DB_OK;
+    }
     if (stmt->kind == ST_LOCK) {
         /* PostgreSQL's LOCK holds until the transaction ends: it needs one. */
         if (!db->transaction && !stmt->lock_any)

@@ -50,12 +50,36 @@ static int same_name(const char *a, const char *b)
     return !*a && !*b;
 }
 
-/* A built-in collation by any of its names, or -1. */
+static int ends_with(const char *name, size_t n, const char *suffix)
+{
+    size_t k;
+    k = strlen(suffix);
+    return n > k && same_name(name + n - k, suffix);
+}
+
+/* A built-in collation by any of its names, or -1. MySQL's names are
+ * charset_language_suffix: _bin and _cs compare code points, _as_ci
+ * folds case, any other _ci folds case and accents. */
 int db_collation_builtin(const char *name)
 {
-    size_t i;
+    static const char *const charsets[] = {
+        "utf8mb4_", "utf8mb3_", "utf8_", "latin1_", "latin2_", "ascii_", "ucs2_", "utf16_", "utf16le_",
+        "utf32_", "cp1250_", "cp1251_", "cp1252_", "cp850_", "greek_", "hebrew_", "koi8r_", "big5_", "gbk_",
+        "sjis_", "euckr_"
+    };
+    size_t i, n, k;
     for (i = 0; i < sizeof(aliases) / sizeof(aliases[0]); i++)
         if (same_name(name, aliases[i].name)) return aliases[i].collation;
+    n = strlen(name);
+    for (i = 0; i < sizeof(charsets) / sizeof(charsets[0]); i++) {
+        k = strlen(charsets[i]);
+        if (n <= k) continue;
+        for (k = 0; charsets[i][k] && lower_ascii_char((unsigned char)name[k]) == charsets[i][k]; k++) {}
+        if (charsets[i][k]) continue;
+        if (ends_with(name, n, "_bin") || ends_with(name, n, "_cs")) return DB_COLLATE_DEFAULT;
+        if (ends_with(name, n, "_as_ci")) return DB_COLLATE_NOCASE;
+        if (ends_with(name, n, "_ci")) return DB_COLLATE_NOACCENT;
+    }
     return -1;
 }
 

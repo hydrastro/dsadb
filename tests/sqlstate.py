@@ -79,7 +79,9 @@ CASES = [
     ("SELECT nope(1)", "SYNTAX", "42883"),
     ("SELEC 1", "SYNTAX", "42601"),
     ("SELECT (1", "SYNTAX", "42601"),
-    ("SELECT 'a' + 1", "TYPE", "42804"),
+    ("SELECT CAST('a' AS VARCHAR(1)) + 1", "TYPE", "42804"),
+    # A quoted string beside a number is read as one, as PostgreSQL does.
+    ("SELECT 'a' + 1", "TYPE", "22P02"),
     ("SELECT v, COUNT(*) FROM p GROUP BY s", "TYPE", "42803"),
     ("SELECT * FROM p WHERE SUM(v) > 1", "TYPE", "42803"),
     ("SELECT * FROM p ORDER BY 9", "RANGE", "42P10"),

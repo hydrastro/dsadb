@@ -164,7 +164,10 @@ static void test_expressions(void)
     expect_error(db, "SELECT 65536 * 65536", DB_RANGE);
     expect_error(db, "SELECT 1/0", DB_RANGE);
     expect_error(db, "SELECT 1 + TRUE", DB_TYPE);
-    expect_error(db, "SELECT '1' = 1", DB_TYPE);
+    /* A quoted string beside a number reads as one (an untyped literal);
+     * a typed string does not. */
+    expect_error(db, "SELECT CAST('1' AS VARCHAR(5)) = 1", DB_TYPE);
+    expect_error(db, "SELECT 'x' = 1", DB_TYPE);
     expect_error(db, "SELECT 1 WHERE 1", DB_TYPE);
     expect_error(db, "SELECT NOT 1", DB_TYPE);
     expect_error(db, "SELECT *", DB_TYPE);

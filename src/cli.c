@@ -294,11 +294,13 @@ static int run_script(db_t *db, const char *argument, int show_stats, query_time
     int before;
     int previous_meaningful;
     int ok;
+    int escaped;
+    int opened;
     unsigned long depth;
     buffer = (char *)malloc(INPUT_LIMIT + 1);
     if (buffer == NULL) { fputs("cannot allocate input buffer\n", stderr); return 0; }
     used = position = 0;
-    quote = comment = meaningful = previous = 0;
+    quote = comment = meaningful = previous = escaped = opened = 0;
     previous_meaningful = 0;
     depth = 0;
     ok = 1;
@@ -313,15 +315,26 @@ static int run_script(db_t *db, const char *argument, int show_stats, query_time
         before = meaningful;
         if (comment == 1) { if (ch == '\n') comment = 0; }
         else if (comment == 2) {
-            /* Bracketed comments nest. */
+            /* Bracketed comments nest. MySQL's executable comment, slash
+             * star bang, holds SQL: the statement has content. */
+            if (opened && ch == '!' && depth == 1) meaningful = 1;
+            opened = 0;
             if (previous == '/' && ch == '*') { depth++; ch = 0; }
             else if (previous == '*' && ch == '/' && !--depth) { comment = 0; ch = 0; }
             else if (previous == '*' && ch == '/') ch = 0;
         }
-        else if (quote != 0) { if (ch == quote) quote = 0; }
+        else if (quote != 0) {
+            /* After SET sql_mode (MySQL) a backslash escapes the next
+             * character of a string. */
+            if (escaped) escaped = 0;
+            else if (ch == '\\' && quote != '`' && (db_string_escapes(db) & 1)) escaped = 1;
+            else if (ch == quote) quote = 0;
+        }
         else if (previous == '-' && ch == '-') { comment = 1; meaningful = previous_meaningful; }
-        else if (previous == '/' && ch == '*') { comment = 2; depth = 1; meaningful = previous_meaningful; ch = 0; }
-        else if (ch == '\'' || ch == '"') { quote = ch; meaningful = 1; block_word(&block); }
+        else if (previous == '/' && ch == '*') {
+            comment = 2; depth = 1; meaningful = previous_meaningful; ch = 0; opened = 1;
+        }
+        else if (ch == '\'' || ch == '"' || ch == '`') { quote = ch; meaningful = 1; block_word(&block); }
         else if (ch == ';' && !block_open(&block)) {
             buffer[used] = '\0';
             if (meaningful && !run_statement(db, buffer, show_stats, timeout)) { ok = 0; break; }

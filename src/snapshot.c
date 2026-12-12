@@ -2069,7 +2069,7 @@ static size_t read_indexes(snapshot_stream_t *s, stored_index_t *indexes, int wi
         read_name(s, indexes[i].name);
         indexes[i].count = (size_t)read_byte(s);
         if (s->status != DB_OK) break;
-        if (!indexes[i].count || indexes[i].count > (size_t)width) { corrupt(s); break; }
+        if (indexes[i].count > (size_t)width) { corrupt(s); break; }
         for (j = 0; j < indexes[i].count && s->status == DB_OK; j++) {
             indexes[i].columns[j] = (size_t)read_byte(s);
             if (indexes[i].columns[j] >= (size_t)width) corrupt(s);

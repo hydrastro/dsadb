@@ -1,0 +1,340 @@
+/* A table's definition as SQL (SHOW CREATE TABLE): CREATE TABLE with its
+ * columns (types, collations, defaults, generated and identity columns,
+ * NOT NULL), its constraints (PRIMARY KEY, UNIQUE, CHECK, FOREIGN KEY),
+ * its period and system versioning, then CREATE INDEX for its indexes.
+ * The text is this engine's SQL and reads back as the same table. */
+#include "internal.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static void put_name(db_sql_text_t *b, const char *name)
+{
+    db_sql_quoted(b, name, '"');
+}
+
+/* A catalog key as a name: "schema"."name" for another schema's. */
+static void put_key(db_sql_text_t *b, const char *key)
+{
+    size_t n;
+    n = db_schema_length(key);
+    if (n) {
+        char schema[64];
+        memcpy(schema, key, n < 63 ? n : 63);
+        schema[n < 63 ? n : 63] = '\0';
+        put_name(b, schema);
+        db_sql_put(b, ".");
+    }
+    put_name(b, db_bare_name(key));
+}
+
+static void put_scalar_type(db_sql_text_t *b, const db_column_t *c, int type)
+{
+    static const char *const fields[] = {"", "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"};
+    char out[96];
+    switch (type) {
+    case DB_INTEGER: strcpy(out, c->smallint ? "SMALLINT" : "INTEGER"); break;
+    case DB_BIGINT: strcpy(out, "BIGINT"); break;
+    case DB_BOOLEAN: strcpy(out, "BOOLEAN"); break;
+    case DB_DOUBLE: strcpy(out, "DOUBLE PRECISION"); break;
+    case DB_DECIMAL:
+        if (c->precision) sprintf(out, "DECIMAL(%u, %u)", (unsigned)c->precision, (unsigned)c->scale);
+        else strcpy(out, "DECIMAL");
+        break;
+    case DB_DATE: strcpy(out, "DATE"); break;
+    case DB_TIME: sprintf(out, "TIME(%u)", (unsigned)c->precision); break;
+    case DB_TIMESTAMP: sprintf(out, "TIMESTAMP(%u)", (unsigned)c->precision); break;
+    case DB_TIME_TZ: sprintf(out, "TIME(%u) WITH TIME ZONE", (unsigned)c->precision); break;
+    case DB_TIMESTAMP_TZ: sprintf(out, "TIMESTAMP(%u) WITH TIME ZONE", (unsigned)c->precision); break;
+    case DB_INTERVAL_YM: case DB_INTERVAL_DT:
+        if (!c->precision) strcpy(out, "INTERVAL");
+        else if (c->precision / 16 == c->precision % 16) sprintf(out, "INTERVAL %s", fields[c->precision / 16 % 7]);
+        else sprintf(out, "INTERVAL %s TO %s", fields[c->precision / 16 % 7], fields[c->precision % 16 % 7]);
+        if (c->precision && c->precision % 16 == 6) sprintf(out + strlen(out), "(%u)", (unsigned)c->scale);
+        break;
+    case DB_BINARY:
+        if (c->fixed_char && c->char_limit > 0) sprintf(out, "BINARY(%ld)", c->char_limit);
+        else if (c->char_limit > 0) sprintf(out, "VARBINARY(%ld)", c->char_limit);
+        else strcpy(out, "BLOB");
+        break;
+    default:
+        if (c->fixed_char && c->char_limit > 0) sprintf(out, "CHAR(%ld)", c->char_limit);
+        else if (c->char_limit > 0) sprintf(out, "VARCHAR(%ld)", c->char_limit);
+        else if (c->char_limit < 0) strcpy(out, "VARCHAR");
+        else strcpy(out, "TEXT");
+        break;
+    }
+    db_sql_put(b, out);
+}
+
+static void put_type(db_sql_text_t *b, const db_column_t *c)
+{
+    char out[48];
+    if (c->domain) {
+        put_key(b, c->domain);
+        return;
+    }
+    put_scalar_type(b, c, db_base_type(c->type));
+    if (db_is_multiset(c->type)) db_sql_put(b, " MULTISET");
+    else if (db_is_array(c->type)) {
+        if (c->cardinality) {
+            sprintf(out, " ARRAY[%ld]", c->cardinality);
+            db_sql_put(b, out);
+        } else db_sql_put(b, " ARRAY");
+    }
+}
+
+/* A stored value as a literal of its type. */
+static db_status_t put_literal(db_t *db, db_sql_text_t *b, const db_column_t *c, const db_value_t *v)
+{
+    db_stmt_t *scratch;
+    db_column_t text;
+    db_value_t out;
+    db_status_t status;
+    char number[64];
+    if (v->type == DB_NULL) {
+        db_sql_put(b, "NULL");
+        return DB_OK;
+    }
+    if (v->type == DB_BOOLEAN) {
+        db_sql_put(b, v->u.basic.integer ? "TRUE" : "FALSE");
+        return DB_OK;
+    }
+    if (v->type == DB_INTEGER) {
+        sprintf(number, "%ld", v->u.basic.integer);
+        db_sql_put(b, number);
+        return DB_OK;
+    }
+    if (v->type == DB_TEXT) {
+        char *copy;
+        copy = db_copy(db, v->u.basic.text.data, v->u.basic.text.size);
+        if (!copy) return db_alloc_error(db);
+        db_sql_quoted(b, copy, '\'');
+        db_free(db, copy);
+        return DB_OK;
+    }
+    if (v->type == DB_BINARY) {
+        static const char digits[] = "0123456789ABCDEF";
+        char pair[2];
+        size_t i;
+        db_sql_put(b, "X'");
+        for (i = 0; i < v->u.basic.text.size; i++) {
+            pair[0] = digits[(unsigned char)v->u.basic.text.data[i] >> 4];
+            pair[1] = digits[(unsigned char)v->u.basic.text.data[i] & 15];
+            db_sql_add(b, pair, 2);
+        }
+        db_sql_put(b, "'");
+        return DB_OK;
+    }
+    /* Others through their text: DECIMAL and DOUBLE as numbers, datetimes
+     * and intervals as typed literals. */
+    memset(&text, 0, sizeof(text));
+    text.type = DB_TEXT;
+    text.char_limit = -1;
+    status = db_statement_new(db, &scratch);
+    if (status != DB_OK) return status;
+    db_value_clear(&out);
+    status = db_convert_value(scratch, &text, v, &out);
+    db_finalize(scratch);
+    if (status != DB_OK) return status;
+    if (db_is_temporal(v->type) || db_is_interval(v->type) || db_is_collection(v->type)) {
+        if (v->type == DB_DATE) db_sql_put(b, "DATE ");
+        else if (db_zoneless(v->type) == DB_TIME) db_sql_put(b, db_has_zone(v->type) ? "TIME WITH TIME ZONE " : "TIME ");
+        else if (db_zoneless(v->type) == DB_TIMESTAMP)
+            db_sql_put(b, db_has_zone(v->type) ? "TIMESTAMP WITH TIME ZONE " : "TIMESTAMP ");
+        if (db_is_interval(v->type) || db_is_collection(v->type)) {
+            db_sql_put(b, "CAST(");
+            db_sql_quoted(b, out.u.basic.text.data, '\'');
+            db_sql_put(b, " AS ");
+            put_type(b, c);
+            db_sql_put(b, ")");
+        } else db_sql_quoted(b, out.u.basic.text.data, '\'');
+    } else db_sql_add(b, out.u.basic.text.data, out.u.basic.text.size);
+    db_value_release(db, &out);
+    return DB_OK;
+}
+
+static void put_columns(db_sql_text_t *b, const db_table_t *t, const size_t *columns, size_t count)
+{
+    size_t j;
+    db_sql_put(b, "(");
+    for (j = 0; j < count; j++) {
+        if (j) db_sql_put(b, ", ");
+        put_name(b, ((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, columns[j]))->name);
+    }
+    db_sql_put(b, ")");
+}
+
+static const char *action(int a)
+{
+    switch (a) {
+    case REF_RESTRICT: return "RESTRICT";
+    case REF_CASCADE: return "CASCADE";
+    case REF_SET_NULL: return "SET NULL";
+    case REF_SET_DEFAULT: return "SET DEFAULT";
+    default: return "NO ACTION";
+    }
+}
+
+static const db_generated_t *generated_of(const db_table_t *t, size_t column)
+{
+    const db_generated_t *g;
+    size_t i;
+    for (i = 0; i < ds_vec_size(&t->generated); i++) {
+        g = (const db_generated_t *)ds_vec_at((ds_vec_t *)&t->generated, i);
+        if (g->column == column) return g;
+    }
+    return NULL;
+}
+
+db_status_t db_table_ddl(db_t *db, const char *key, const db_table_t *t, db_sql_text_t *b)
+{
+    const db_column_t *c;
+    const db_generated_t *g;
+    const db_unique_t *u;
+    const db_check_t *check;
+    const db_foreign_key_t *f;
+    const db_index_t *x;
+    char pk[72], number[96];
+    size_t i, width, start, end;
+    int versioned;
+    db_status_t status;
+    width = ds_vec_size(&t->columns);
+    versioned = db_versioned(t, &start, &end);
+    db_sql_put(b, t->temporary == 1 ? "CREATE GLOBAL TEMPORARY TABLE " : t->temporary == 2 ?
+               "CREATE LOCAL TEMPORARY TABLE " : t->temporary ? "CREATE TEMPORARY TABLE " : "CREATE TABLE ");
+    put_key(b, key);
+    db_sql_put(b, " (");
+    for (i = 0; i < width; i++) {
+        c = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i);
+        db_sql_put(b, i ? ",\n  " : "\n  ");
+        put_name(b, c->name);
+        db_sql_put(b, " ");
+        put_type(b, c);
+        if (c->collation && !c->domain) {
+            db_sql_put(b, " COLLATE ");
+            db_sql_put(b, db_collation_name(c->collation));
+        }
+        g = generated_of(t, i);
+        if (g && g->text && !strcmp(g->text, "ROW START")) db_sql_put(b, " GENERATED ALWAYS AS ROW START");
+        else if (g && g->text && !strcmp(g->text, "ROW END")) db_sql_put(b, " GENERATED ALWAYS AS ROW END");
+        else if (g && g->text) {
+            db_sql_put(b, " GENERATED ALWAYS AS (");
+            db_sql_put(b, g->text);
+            db_sql_put(b, ")");
+        }
+        if (t->identity && t->identity_column == i) {
+            db_sql_put(b, t->identity_always ? " GENERATED ALWAYS AS IDENTITY" : " GENERATED BY DEFAULT AS IDENTITY");
+            sprintf(number, " (START WITH %ld INCREMENT BY %ld)", t->identity->start.u.basic.integer,
+                    t->identity->increment.u.basic.integer);
+            db_sql_put(b, number);
+        } else if (c->has_default && !c->domain_default) {
+            db_sql_put(b, " DEFAULT ");
+            if (c->clock_default) {
+                db_sql_put(b, c->type == DB_DATE ? "CURRENT_DATE" : c->type == DB_TIME ? "LOCALTIME" :
+                           c->type == DB_TIME_TZ ? "CURRENT_TIME" : c->type == DB_TIMESTAMP ? "LOCALTIMESTAMP" :
+                           c->type == DB_TIMESTAMP_TZ ? "CURRENT_TIMESTAMP" : "GEN_RANDOM_UUID()");
+            } else {
+                status = put_literal(db, b, c, &c->default_value);
+                if (status != DB_OK) return status;
+            }
+        }
+        if (c->not_null && !c->primary) db_sql_put(b, " NOT NULL");
+    }
+    if (t->primary != DB_NONE) {
+        db_primary_name(t, pk);
+        db_sql_put(b, ",\n  CONSTRAINT ");
+        put_name(b, pk);
+        db_sql_put(b, " PRIMARY KEY ");
+        put_columns(b, t, &t->primary, 1);
+    }
+    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+        u = *(const db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (u->index) continue;
+        db_sql_put(b, ",\n  CONSTRAINT ");
+        put_name(b, u->name);
+        db_sql_put(b, u->primary ? " PRIMARY KEY " : u->nulls_not_distinct ? " UNIQUE NULLS NOT DISTINCT " : " UNIQUE ");
+        if (u->overlaps && t->period_name) {
+            size_t j;
+            db_sql_put(b, "(");
+            for (j = 0; j < u->count; j++) {
+                put_name(b, ((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, u->columns[j]))->name);
+                db_sql_put(b, ", ");
+            }
+            put_name(b, t->period_name);
+            db_sql_put(b, " WITHOUT OVERLAPS)");
+        } else put_columns(b, t, u->columns, u->count);
+    }
+    for (i = 0; i < ds_vec_size(&t->checks); i++) {
+        check = (const db_check_t *)ds_vec_at((ds_vec_t *)&t->checks, i);
+        db_sql_put(b, ",\n  CONSTRAINT ");
+        put_name(b, check->name);
+        db_sql_put(b, " CHECK (");
+        db_sql_put(b, db_check_condition(check->text));
+        db_sql_put(b, db_check_enforced(check->text) ? ")" : ") NOT ENFORCED");
+    }
+    for (i = 0; i < ds_vec_size(&t->foreign_keys); i++) {
+        f = *(const db_foreign_key_t **)ds_vec_at((ds_vec_t *)&t->foreign_keys, i);
+        db_sql_put(b, ",\n  CONSTRAINT ");
+        put_name(b, f->name);
+        db_sql_put(b, " FOREIGN KEY ");
+        put_columns(b, t, f->columns, f->count);
+        db_sql_put(b, " REFERENCES ");
+        if (f->parent) {
+            put_key(b, f->parent->name);
+            db_sql_put(b, " ");
+            put_columns(b, f->parent, f->parent_columns, f->count);
+        } else if (f->parent_name) put_key(b, f->parent_name);
+        if (f->match_full) db_sql_put(b, " MATCH FULL");
+        if (f->on_delete != REF_NO_ACTION) {
+            db_sql_put(b, " ON DELETE ");
+            db_sql_put(b, action(f->on_delete));
+        }
+        if (f->on_update != REF_NO_ACTION) {
+            db_sql_put(b, " ON UPDATE ");
+            db_sql_put(b, action(f->on_update));
+        }
+        if (f->deferrable) db_sql_put(b, f->initially_deferred ? " DEFERRABLE INITIALLY DEFERRED" : " DEFERRABLE");
+    }
+    if (t->period_name) {
+        db_sql_put(b, ",\n  PERIOD FOR ");
+        put_name(b, t->period_name);
+        db_sql_put(b, " ");
+        {
+            size_t pair[2];
+            pair[0] = t->period_start;
+            pair[1] = t->period_end;
+            put_columns(b, t, pair, 2);
+        }
+    }
+    if (versioned) {
+        size_t pair[2];
+        pair[0] = start;
+        pair[1] = end;
+        db_sql_put(b, ",\n  PERIOD FOR SYSTEM_TIME ");
+        put_columns(b, t, pair, 2);
+    }
+    db_sql_put(b, "\n)");
+    if (versioned) db_sql_put(b, " WITH SYSTEM VERSIONING");
+    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+        u = *(const db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (!u->index) continue;
+        db_sql_put(b, ";\nCREATE UNIQUE INDEX ");
+        put_name(b, u->name);
+        db_sql_put(b, " ON ");
+        put_key(b, key);
+        db_sql_put(b, " ");
+        put_columns(b, t, u->columns, u->count);
+    }
+    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
+        x = *(const db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i);
+        if (!x->count) continue;
+        db_sql_put(b, ";\nCREATE INDEX ");
+        put_name(b, x->name);
+        db_sql_put(b, " ON ");
+        put_key(b, key);
+        db_sql_put(b, " ");
+        put_columns(b, t, x->columns, x->count);
+    }
+    return b->failed ? db_alloc_error(db) : DB_OK;
+}

@@ -10,6 +10,12 @@
 #include <string.h>
 #include <stdlib.h>
 
+/* Inside the engine, db_prepare is the plain one: SQL the engine writes
+ * itself is standard. The public db_prepare first rewrites MySQL's text
+ * conventions the session asked for (src/mysql.c). */
+#define db_prepare db_prepare_sql
+db_status_t db_prepare_sql(db_t *db, const char *sql, db_stmt_t **out);
+
 #if LONG_MAX < 2147483647L || LONG_MIN >= (-2147483647L)
 #error "dsadb requires long to represent the full signed 32-bit SQL INTEGER range"
 #endif
@@ -460,6 +466,11 @@ typedef enum db_op {
      * VECTOR_DIMS, VECTOR_NORM and L2_NORMALIZE. */
     OP_L2_DISTANCE, OP_COSINE_DISTANCE, OP_NEG_INNER_PRODUCT, OP_INNER_PRODUCT, OP_L1_DISTANCE,
     OP_SPACESHIP, OP_VECTOR_DIMS, OP_VECTOR_NORM, OP_L2_NORMALIZE,
+    /* Full-text search (fts.c): TO_TSVECTOR ... STRIP, @@, CAST to
+     * tsvector and tsquery, and MySQL's MATCH ... AGAINST. */
+    OP_TO_TSVECTOR, OP_TO_TSQUERY, OP_PLAINTO_TSQUERY, OP_PHRASETO_TSQUERY, OP_WEBSEARCH_TO_TSQUERY,
+    OP_TSVECTOR_IN, OP_TSQUERY_IN, OP_TS_MATCH, OP_TS_RANK, OP_SETWEIGHT, OP_STRIP, OP_TS_HEADLINE,
+    OP_MATCH_AGAINST,
     OP_PAIR,                       /* Binary set function arguments (Y, X). */
     OP_NEXTVAL, OP_CURRVAL, OP_SETVAL,
     OP_SUBQUERY,
@@ -513,7 +524,15 @@ typedef struct db_expr {
     int from_last;                 /* NTH_VALUE ... FROM LAST. */
     int collation;                 /* OP_COLUMN bound to a column with a collation. */
     const char *labels;            /* OP_COLUMN bound to a column of an enumerated type. */
+    /* OP_LITERAL: a quoted string with no type of its own (PostgreSQL's
+     * unknown literal), which a comparison with a number, BOOLEAN,
+     * datetime or interval, or an assignment to such a column, reads as
+     * that type. Its instruction's index is DB_UNTYPED_LITERAL. */
+    int untyped;
 } db_expr_t;
+#define DB_UNTYPED_LITERAL ((size_t)-2)
+/* A quoted string's value as a type t: numbers keep their own exactness. */
+db_status_t db_untyped_value(db_t *db, const db_value_t *text, int type, db_value_t *out, size_t offset);
 
 /* A row of a pattern match: rows mapped to the variables in mask, up to
  * the current row (RUNNING) or the match's end (FINAL); the offset-th from
@@ -839,6 +858,9 @@ typedef struct db_derived {
      * arguments are call_args's one row, NULL without arguments. */
     struct db_call *call;
     struct db_derived *call_args;
+    /* COPY ... FROM, LOAD DATA: the rows come from this file (copy.c),
+     * typed as the query's columns, which the query only declares. */
+    struct db_copy *file;
     int call_arguments;            /* This is a call's call_args: a query, no table. */
     /* A set operation's input that reads the queries around the compound,
      * the function's parameters or the routine's variables: those names,
@@ -908,6 +930,46 @@ db_status_t db_pattern_parse(db_t *db, const char *text, size_t size, db_match_t
 void db_pattern_free(db_t *db, struct db_pattern *pattern);
 int db_pattern_excludes(const struct db_pattern *pattern);
 db_status_t db_match_materialize(db_stmt_t *s, db_derived_t *d);
+
+/* COPY (PostgreSQL), LOAD DATA and SELECT ... INTO OUTFILE (MySQL): rows
+ * as lines of a text file (copy.c). */
+#define DB_COPY_TEXT 0             /* PostgreSQL's text format. */
+#define DB_COPY_CSV 1
+#define DB_COPY_MYSQL 2            /* MySQL's FIELDS and LINES. */
+typedef struct db_copy {
+    char *path;
+    int format;
+    int header;                    /* 1 a header line; 2 HEADER MATCH: its names must match. */
+    char *delimiter, *line_end, *line_start;
+    size_t delimiter_size, line_end_size, line_start_size;
+    int quote, escape;             /* A byte, or -1 for none. */
+    int optionally;                /* MySQL's OPTIONALLY ENCLOSED BY: strings only. */
+    int dump;                      /* INTO DUMPFILE: one row's values, nothing between. */
+    char *null_text;
+    size_t null_size;
+    size_t skip_lines;             /* MySQL's IGNORE n LINES. */
+    int on_error_ignore;           /* ON_ERROR ignore: rows that do not convert are skipped. */
+    /* FORCE_QUOTE, FORCE_NOT_NULL and FORCE_NULL (CSV): column names, or
+     * all columns with the _all flags. */
+    char **force_quote, **force_not_null, **force_null;
+    size_t force_quote_count, force_not_null_count, force_null_count;
+    int force_quote_all, force_not_null_all, force_null_all;
+    size_t skipped;                /* Rows ON_ERROR ignore skipped. */
+} db_copy_t;
+db_status_t db_copy_read(db_stmt_t *s, db_derived_t *d);
+db_status_t db_copy_write(db_stmt_t *s);
+/* The session's text conventions (db->text_mode): backslash escapes in
+ * strings, "..." as strings, and MySQL's other forms (src/mysql.c). */
+#define DB_TEXT_BACKSLASH 1
+#define DB_TEXT_DQUOTE 2
+#define DB_TEXT_MYSQL 4
+/* sql rewritten into standard SQL in *out (db_alloc'd), or NULL when it
+ * needs no rewriting. */
+db_status_t db_mysql_rewrite(db_t *db, const char *sql, size_t size, char **out);
+/* FOREIGN_KEY_CHECKS = 1: the foreign keys that waited, added. */
+db_status_t db_pending_keys(db_t *db);
+
+void db_copy_defaults(db_copy_t *c, int format);
 void db_match_destroy(db_t *db, db_match_t *m);
 db_status_t db_match_type(db_stmt_t *s, const db_instruction_t *ins, int *out);
 void db_match_column(const db_match_t *m, size_t measure, db_column_t *out);
@@ -1041,6 +1103,9 @@ typedef struct db_unique_def {
     size_t count, offset;
     int nulls_not_distinct, primary;
     char *overlaps;                /* period WITHOUT OVERLAPS */
+    /* CREATE TABLE's MySQL index definitions: 1 an INDEX or KEY (a
+     * secondary index), 2 a UNIQUE INDEX or KEY (a UNIQUE index). */
+    int index_kind;
 } db_unique_def_t;
 
 /* MERGE runs one query, `source LEFT JOIN target ON condition`, whose
@@ -1088,7 +1153,8 @@ typedef enum db_kind {
     ST_CLOSE_CURSOR, ST_MOVE_CURSOR, ST_SET_AUTHORIZATION, ST_SET_SCHEMA, ST_AUTHORIZATION, ST_CALL,
     ST_LOCK, ST_MATVIEW, ST_COMMENT,
     ST_MAINTENANCE,                /* ANALYZE, CLUSTER, OPTIMIZE TABLE: checked, nothing to do. */
-    ST_COLLATION                   /* CREATE COLLATION, DROP COLLATION. */
+    ST_COLLATION,                  /* CREATE COLLATION, DROP COLLATION. */
+    ST_COPY_OUT                    /* COPY ... TO, SELECT ... INTO OUTFILE: copy_query's rows to a file. */
 } db_kind_t;
 
 /* Privileges (SQL:2023 12.3): what GRANT names, as bits. */
@@ -1253,6 +1319,12 @@ struct db {
     unsigned long auth_serial;
     struct db_auth_cache *auth;
     int internal_auth;              /* Running authorization.c's own SQL. */
+    int text_mode;                  /* DB_TEXT_*: SET sql_mode, standard_conforming_strings. */
+    /* SET FOREIGN_KEY_CHECKS = 0: the foreign keys of tables created
+     * meanwhile wait, each an ALTER TABLE ... ADD statement (char *), until
+     * the checks are on again. */
+    int foreign_checks_off;
+    ds_vec_t pending_keys;
     /* SQL/PSM: the running routine's variables, which OP_VARIABLE reads,
      * and how deep CALLs nest. */
     struct db_frame *frame;
@@ -1376,6 +1448,9 @@ struct db_stmt {
     int uses_clock;
     int uses_sample;               /* Draw a TABLESAMPLE seed per execution. */
     int binding_types_valid, values_query, existence_only;
+    /* A recursive arm: how often it names its WITH query (FROM and
+     * subqueries); one that names it in FROM alone can stream. */
+    size_t recursive_refs;
     size_t batch_capacity;
     db_temporal_t clock_value;
     db_chunk_t *chunks, *text_chunks;
@@ -1429,6 +1504,7 @@ struct db_stmt {
     db_text_block_t *hybrid_text;
     size_t hybrid_width, hybrid_cursor;
     int hybrid_phase;
+    struct db_int_groups *int_groups; /* Hybrid groups of one INTEGER key (select.c), or NULL. */
     size_t run_text_bytes;
     char *run_cursor;                /* Free room in the newest run_text block. */
     size_t run_room;
@@ -1698,6 +1774,22 @@ struct db_stmt {
     db_program_t *lookup_program, *auto_program;
     size_t returned_position;
     db_stmt_t *insert_source;     /* Source parameters precede conflict parameters. */
+    db_stmt_t *copy_query;         /* ST_COPY_OUT: the rows to write, and how (copy). */
+    struct db_copy *copy;
+    /* CREATE TABLE and ADD COLUMN: MySQL's ON UPDATE CURRENT_TIMESTAMP
+     * columns, each set by a BEFORE UPDATE trigger made after the table;
+     * on_update_zoned: the column has a time zone (CURRENT_TIMESTAMP, not
+     * LOCALTIMESTAMP). */
+    char **on_update;
+    unsigned char *on_update_zoned;
+    size_t on_update_count;
+    /* SET sql_mode, standard_conforming_strings: the text mode + 1;
+     * FOREIGN_KEY_CHECKS: 1 on, 2 off; 0 for no change. */
+    int set_text_mode, set_foreign_checks;
+    /* CREATE TABLE while FOREIGN_KEY_CHECKS = 0: its foreign keys as
+     * ALTER TABLE ... ADD statements, kept for later. */
+    char **deferred_keys;
+    size_t deferred_key_count;
     int explain_only;
     struct db_profile *profile;
     int read_guard;
@@ -1748,6 +1840,8 @@ typedef struct db_sql_text {
     int failed;
 } db_sql_text_t;
 void db_sql_add(db_sql_text_t *b, const char *text, size_t n);
+/* The table's definition as SQL that makes it again (src/ddl.c). */
+db_status_t db_table_ddl(db_t *db, const char *key, const db_table_t *t, db_sql_text_t *b);
 void db_sql_put(db_sql_text_t *b, const char *text);
 void db_sql_quoted(db_sql_text_t *b, const char *text, char quote);
 void db_sql_qualified(db_sql_text_t *b, const char *key);
@@ -2438,6 +2532,8 @@ db_status_t db_collection_cast(db_stmt_t *s, const db_instruction_t *ins, const 
 db_status_t db_collection_assign(db_t *db, const db_column_t *column, const db_value_t *source, db_value_t *target);
 db_status_t db_vector_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out);
 db_status_t db_vector_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
+db_status_t db_fts_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out);
+db_status_t db_fts_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 db_status_t db_vector_text(db_t *db, const db_value_t *text, int type, db_value_t *out);
 db_status_t db_assertion_parse(const char *text, int *deferrable, int *deferred, const char **condition,
                                size_t *length);

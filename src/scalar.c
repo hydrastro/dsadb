@@ -424,6 +424,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     }
     if (op >= OP_ARRAY && op <= OP_ARRAY_ASSIGN) return db_collection_type(s, ins, args, out);
     if (op >= OP_L2_DISTANCE && op <= OP_L2_NORMALIZE) return db_vector_type(s, ins, args, out);
+    if (op >= OP_TO_TSVECTOR && op <= OP_MATCH_AGAINST) return db_fts_type(s, ins, args, out);
     if (op == OP_PIPE && (db_is_collection((int)args[0].u.basic.integer) ||
                           db_is_collection((int)args[1].u.basic.integer))) {
         /* Array concatenation (6.37). */
@@ -1004,7 +1005,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     db_op_t op;
     size_t i, start, end;
     int unknown, cmp;
-    db_value_t lower, upper;
+    db_value_t lower, upper, trimmed;
     db_t *db;
     db = stmt->db;
     op = ins->op;
@@ -1032,6 +1033,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     }
     if (op >= OP_ARRAY && op <= OP_ARRAY_ASSIGN) return db_collection_function(stmt, ins, args, out);
     if (op >= OP_L2_DISTANCE && op <= OP_L2_NORMALIZE) return db_vector_function(stmt, ins, args, out);
+    if (op >= OP_TO_TSVECTOR && op <= OP_MATCH_AGAINST) return db_fts_function(stmt, ins, args, out);
     if (op == OP_PIPE && (db_is_collection(args[0].type) || db_is_collection(args[1].type) ||
                           db_is_collection(ins->result_type)))
         return db_collection_concat(stmt, ins, args, out);
@@ -1265,18 +1267,35 @@ numeric_range:
         return DB_OK;
     }
     if (op >= OP_YEAR) return db_temporal_function(db,ins,args,out);
+    if (op == OP_CAST && args->type == DB_TEXT && ins->value.type != DB_TEXT && ins->value.type != DB_BINARY) {
+        /* A character string loses its leading and trailing spaces before
+         * it is read as a number, datetime, interval or boolean (6.13). */
+        const char *data;
+        size_t size;
+        data = args->u.basic.text.data;
+        size = args->u.basic.text.size;
+        if (size && (data[0] == ' ' || data[size - 1] == ' ')) {
+            while (size && *data == ' ') { data++; size--; }
+            while (size && data[size - 1] == ' ') size--;
+            trimmed = *args;
+            trimmed.u.basic.text.data = data;
+            trimmed.u.basic.text.size = size;
+            args = &trimmed;
+        }
+    }
     if (op == OP_CAST && ins->value.type == DB_BOOLEAN) {
         long bit;
         if (args->type==DB_TEXT) {
-            char word[6];
+            char word[8];
             size_t n=args->u.basic.text.size;
-            if (n>5) goto bad_boolean;
+            if (n>7) goto bad_boolean;
             for (i=0;i<n;i++) {
                 int c=(unsigned char)args->u.basic.text.data[i];
                 word[i]=(char)(c>='A' && c<='Z' ? c+'a'-'A' : c);
             }
             if ((n==4 && !memcmp(word,"true",4)) || (n==1 && word[0]=='1')) bit=1;
             else if ((n==5 && !memcmp(word,"false",5)) || (n==1 && word[0]=='0')) bit=0;
+            else if (n==7 && !memcmp(word,"unknown",7)) return DB_OK;
             else goto bad_boolean;
         } else {
             bit=args->u.basic.integer;

@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.99.9"
+#define DB_VERSION "0.99.10"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -125,6 +125,11 @@ db_status_t db_open_live(const db_config_t *config, const char *directory, db_t 
 db_status_t db_seed_live(const db_config_t *config, const char *directory,
                          const char *snapshot_path, db_t **out);
 int db_in_transaction(const db_t *db);
+/* Whether the session reads backslash escapes in '...' strings (after SET
+ * sql_mode, as MySQL does, or SET standard_conforming_strings = off), and
+ * "..." as strings: what a client splitting statements at ';' needs.
+ * Bit 1: backslashes; bit 2: double-quoted strings. */
+int db_string_escapes(const db_t *db);
 db_status_t db_checkpoint(db_t *db);
 /* Repack committed rows and reclaim live database history. */
 db_status_t db_vacuum(db_t *db);

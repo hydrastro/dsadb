@@ -912,7 +912,8 @@ static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *exp
     ins.result_type = DB_UNKNOWN;
     ins.op = expr->op;
     ins.value = expr->value;
-    ins.index = expr->index;
+    ins.index = expr->op == OP_LITERAL && expr->untyped && expr->value.type == DB_TEXT ? DB_UNTYPED_LITERAL :
+                expr->index;
     ins.offset = expr->offset;
     if (ds_vec_push(&program->code, &ins) != DS_OK) return db_alloc_error(s->db);
     if (expr->op == OP_COLUMN && expr->collation) {
@@ -932,6 +933,26 @@ static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *exp
         labels = db_enum_labels(s->db, expr->value.u.rules->domain_name);
         if (labels) return push_enum(s, program, labels, expr->offset);
     }
+    return DB_OK;
+}
+
+/* A quoted string assigned to a column of a number, BOOLEAN, datetime or
+ * interval type: read as that type, as PostgreSQL and MySQL take
+ * INSERT ... VALUES ('2024-01-01'). */
+static db_status_t untyped_assignment(db_stmt_t *s, db_expr_t *expr, size_t slot)
+{
+    db_column_t *column;
+    db_value_t typed;
+    db_status_t status;
+    if (!s->table || slot >= ds_vec_size(&s->table->columns) || expr->value.type != DB_TEXT) return DB_OK;
+    column = (db_column_t *)ds_vec_at(&s->table->columns, slot);
+    if (column->domain || !(db_is_numeric(column->type) || column->type == DB_BOOLEAN ||
+                            db_is_temporal(column->type) || db_is_interval(column->type)))
+        return DB_OK;
+    status = db_untyped_value(s->db, &expr->value, column->type, &typed, expr->offset);
+    if (status != DB_OK) return status;
+    expr->value = typed;
+    expr->untyped = 0;
     return DB_OK;
 }
 
@@ -1531,10 +1552,41 @@ static db_status_t bind_grouping(db_stmt_t *s)
     return bind_group_output(s, s->having_predicate);
 }
 
+/* MySQL's MATCH ... AGAINST as a condition, alone or under AND, OR and
+ * NOT: its relevance above zero. */
+static db_status_t match_truth(db_stmt_t *s, db_expr_t *e)
+{
+    db_expr_t *score, *zero;
+    db_status_t status;
+    if (!e) return DB_OK;
+    if (e->op == OP_AND || e->op == OP_OR) {
+        status = match_truth(s, e->left);
+        return status == DB_OK ? match_truth(s, e->right) : status;
+    }
+    if (e->op == OP_NOT) return match_truth(s, e->left);
+    if (e->op != OP_MATCH_AGAINST) return DB_OK;
+    score = (db_expr_t *)db_arena_alloc(s, sizeof(*score));
+    zero = (db_expr_t *)db_arena_alloc(s, sizeof(*zero));
+    if (!score || !zero) return db_alloc_error(s->db);
+    *score = *e;
+    score->next = NULL;
+    memset(zero, 0, sizeof(*zero));
+    zero->op = OP_LITERAL;
+    zero->offset = e->offset;
+    zero->value.type = DB_INTEGER;
+    e->op = OP_GT;
+    e->left = score;
+    e->right = zero;
+    e->index = 0;
+    return DB_OK;
+}
+
 static db_status_t bind_predicate(db_stmt_t *s, db_expr_t *expr, db_program_t **out, int aggregates, size_t depth)
 {
     db_status_t status;
     if (!expr) return DB_OK;
+    status = match_truth(s, expr);
+    if (status != DB_OK) return status;
     status = program_new(s, expr, out, aggregates, depth);
     if (status != DB_OK) return status;
     (*out)->condition = 1;
@@ -2925,7 +2977,7 @@ static db_status_t plan_index(db_stmt_t *s)
         /* An index holds values as they are: none for a collated column. */
         for (j = 0; j < ix->count; j++)
             if (((db_column_t *)ds_vec_at(&s->table->columns, ix->columns[j]))->collation) break;
-        if (j == ix->count && covered(values, ix->columns, ix->count) &&
+        if (j == ix->count && ix->count && covered(values, ix->columns, ix->count) &&
             (!s->index_probe || ix->count > s->index_probe->count))
             s->index_probe = ix;
     }
@@ -3281,6 +3333,8 @@ static db_status_t create_checks(db_stmt_t *s)
     return status;
 }
 
+static int index_name_taken(db_stmt_t *s, const char *name);
+
 static int constraint_name_taken(db_stmt_t *s, const char *name, size_t uniques)
 {
     size_t i;
@@ -3289,7 +3343,8 @@ static int constraint_name_taken(db_stmt_t *s, const char *name, size_t uniques)
     if (check_name_taken(s, name, ds_vec_size(&s->check_defs))) return 1;
     for (i = 0; i < uniques; i++) {
         u = (db_unique_def_t *)ds_vec_at(&s->unique_defs, i);
-        if (u->name && !strcmp(u->name, name)) return 1;
+        /* A plain index (MySQL's KEY) is not a constraint. */
+        if (u->name && u->index_kind != 1 && !strcmp(u->name, name)) return 1;
     }
     return 0;
 }
@@ -3377,12 +3432,30 @@ static db_status_t create_uniques(db_stmt_t *s)
                 if (!strcmp(column->name, u->columns[j])) break;
             }
             if (k == ds_vec_size(&s->columns))
-                return db_fail(s->db, DB_NOT_FOUND, u->offset, "unknown UNIQUE column");
+                return db_fail(s->db, DB_NOT_FOUND, u->offset, u->index_kind == 1 ? "unknown index column" :
+                               "unknown UNIQUE column");
             for (n = 0; n < j; n++)
                 if (u->index[n] == k)
                     return db_fail(s->db, DB_CONSTRAINT, u->offset, u->primary ? "duplicate PRIMARY KEY column" :
-                                   "duplicate UNIQUE column");
+                                   u->index_kind == 1 ? "duplicate index column" : "duplicate UNIQUE column");
             u->index[j] = k;
+        }
+        if (u->index_kind) {
+            /* MySQL's index names belong to their table; here indexes
+             * share one name space, so a taken name gets a number. */
+            if (u->name && !index_name_taken(s, u->name) && !constraint_name_taken(s, u->name, i)) continue;
+            if (u->name) sprintf(base, "%.28s_%.28s", db_bare_name(s->table_name), u->name);
+            else default_constraint_name(base, s->table_name, u->columns, u->count, u->index_kind == 1 ? "idx" : "key");
+            n = strlen(base);
+            strcpy(name, base);
+            for (suffix = 2; index_name_taken(s, name) || constraint_name_taken(s, name, ds_vec_size(&s->unique_defs));
+                 suffix++) {
+                strcpy(name, base);
+                sprintf(name + n, "%lu", suffix);
+            }
+            u->name = db_arena_copy(s, name, strlen(name));
+            if (!u->name) return db_alloc_error(s->db);
+            continue;
         }
         if (u->overlaps) {
             if (!s->period_name || strcmp(u->overlaps, s->period_name))
@@ -3483,7 +3556,10 @@ static db_status_t alter_constraint_name(db_stmt_t *s, char **name, char **colum
     size_t n;
     unsigned long suffix;
     if (*name) {
-        if (alter_name_taken(s->db, s->table, *name))
+        /* A CHECK or FOREIGN KEY constraint makes no index: an index may
+         * have its name, as MySQL's KEY fk (col) beside CONSTRAINT fk. */
+        if (strcmp(kind, "key") && strcmp(kind, "pk") ? db_has_constraint(s->table, *name) :
+            alter_name_taken(s->db, s->table, *name))
             return db_fail(s->db, DB_CONSTRAINT, offset, "duplicate constraint name");
         return DB_OK;
     }
@@ -3534,7 +3610,7 @@ static int index_name_taken(db_stmt_t *s, const char *name)
     db_unique_t *u;
     if (db_index_named(s->db, name, &owner, &u) || u) return 1;
     if (ds_rh_map_contains(&s->db->catalog, &name)) return 1;
-    return db_has_constraint(s->table, name);
+    return s->table && db_has_constraint(s->table, name);
 }
 
 static db_status_t compile_index(db_stmt_t *s)
@@ -3956,6 +4032,7 @@ db_status_t db_compile(db_stmt_t *s)
         if (s->kind == ST_MAINTENANCE) s->plan = s->cursor_flags == 1 ? "CLUSTER" : s->cursor_flags == 2 ? "OPTIMIZE" :
                                                  s->cursor_flags == 3 ? "SET" : "ANALYZE";
         if (s->kind >= ST_DECLARE_CURSOR && s->kind <= ST_MOVE_CURSOR) s->plan = "CURSOR";
+        if (s->kind == ST_COPY_OUT) s->plan = "COPY";
         return DB_OK;
     }
     if (s->kind == ST_ADD_CONSTRAINT || s->kind == ST_DROP_CONSTRAINT || s->kind == ST_CREATE_INDEX ||
@@ -4089,12 +4166,16 @@ db_status_t db_compile(db_stmt_t *s)
     }
     for (i = 0; i < ds_vec_size(&s->write_exprs); i++) {
         expr = *(db_expr_t **)ds_vec_at(&s->write_exprs, i);
-        if (expr->op == OP_DEFAULT) {
+        if (expr->op == OP_DEFAULT || (expr->op == OP_LITERAL && expr->untyped && s->table)) {
             size_t slot;
             slot = s->kind == ST_UPDATE ? i : i % s->insert_width;
             if (ds_vec_size(&s->targets))
                 slot = ((db_target_t *)ds_vec_at(&s->targets, slot))->column;
-            bind_default(s, expr, slot);
+            if (expr->op == OP_DEFAULT) bind_default(s, expr, slot);
+            else {
+                status = untyped_assignment(s, expr, slot);
+                if (status != DB_OK) return status;
+            }
         }
         status = program_new(s, expr, &program, 0, 0);
         if (status != DB_OK) return status;
@@ -4104,6 +4185,10 @@ db_status_t db_compile(db_stmt_t *s)
         s->binding_upsert = 1;
         for (assignment = s->upsert; assignment; assignment = assignment->next) {
             if (assignment->expr->op == OP_DEFAULT) bind_default(s, assignment->expr, assignment->dst);
+            else if (assignment->expr->op == OP_LITERAL && assignment->expr->untyped) {
+                status = untyped_assignment(s, assignment->expr, assignment->dst);
+                if (status != DB_OK) return status;
+            }
             status = program_new(s, assignment->expr, &assignment->program, 0, 0);
             if (status != DB_OK) return status;
         }

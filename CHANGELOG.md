@@ -1,3 +1,115 @@
+# 0.99.10 — COPY and LOAD DATA, MySQL dumps, full-text search, faster recursion and grouping
+
+- PostgreSQL's COPY: `COPY table [(columns)] FROM 'file' [WITH] (options)
+  [WHERE condition]` and `COPY {table [(columns)] | (query)} TO 'file'`,
+  in the text and CSV formats, with DELIMITER, NULL, HEADER [MATCH],
+  QUOTE, ESCAPE, FORCE_QUOTE, FORCE_NOT_NULL, FORCE_NULL, ON_ERROR
+  {stop | ignore} and ENCODING 'UTF8', and the options' spelling before
+  PostgreSQL 9.0 (`WITH CSV HEADER DELIMITER ';'`). MySQL's LOAD DATA
+  [LOCAL] INFILE ... [REPLACE | IGNORE] INTO TABLE with FIELDS
+  TERMINATED BY, [OPTIONALLY] ENCLOSED BY, ESCAPED BY, LINES STARTING BY
+  and TERMINATED BY, IGNORE n LINES and a column list, and SELECT ...
+  INTO OUTFILE and INTO DUMPFILE. COPY ... FROM is an INSERT: defaults,
+  generated and identity columns, checks, keys and triggers apply, a bad
+  row fails the whole file with its line and column named (or is
+  skipped with ON_ERROR ignore), and ROLLBACK takes it back. Files are
+  the database owner's to read and write. tests/copy_files.py round-trips
+  random tables through every format with random options and reads the
+  files with Python's csv module and models of the formats.
+- MySQL's DELETE t FROM t JOIN u ON ... [WHERE ...] and DELETE FROM t
+  USING t JOIN u ON ...: the rows of t that the join returns (LEFT JOIN
+  ... WHERE u.k IS NULL included), as DELETE FROM t WHERE ROW_ID() IN
+  (SELECT ROW_ID(t) FROM ...). One target table; LOW_PRIORITY and QUICK
+  accepted. tests/joined_writes.py compares them with SQLite.
+- WITH RECURSIVE arms that join the working table to tables (`FROM edges
+  e JOIN reach r ON e.src = r.n`, either way round, comma joins, LEFT
+  JOIN and further joins) read the working table as it grows and hash
+  each table once, instead of joining every iteration's rows afresh:
+  a tree walk over 2,047 nodes went from 340 to 30 microseconds. An arm
+  that names its WITH query in a subquery too still iterates.
+- GROUP BY one INTEGER key groups through an open-addressed table of
+  the key words, groups in the order they first appear: 10,000 groups
+  of 10,000 rows in half the time.
+- CAST of a character string to a number, datetime, interval or boolean
+  ignores leading and trailing spaces (SQL:2023 6.13); CAST('unknown' AS
+  BOOLEAN) is NULL.
+- GENERATE_SERIES after other FROM items reads them, as in PostgreSQL
+  (`FROM t, GENERATE_SERIES(1, t.n) AS g`): a LATERAL item underneath.
+- Quoted strings with no type of their own, as PostgreSQL reads them: a
+  string compared with a number, BOOLEAN, datetime or interval (`WHERE
+  created > '2024-01-01'`, `n IN ('1', '2')`, `d BETWEEN '2024-01-01'
+  AND '2024-12-31'`), added to or multiplied by a number, beside one in
+  COALESCE, NULLIF, GREATEST or LEAST, or assigned to such a column
+  (INSERT ... VALUES, UPDATE ... SET, ON CONFLICT and ON DUPLICATE KEY
+  UPDATE, DEFAULT) takes that type. A number keeps its exactness ('1.50'
+  is DECIMAL), a date-only string beside a TIMESTAMP is its midnight, and
+  BOOLEAN reads t, yes, on, 1 and their opposites; a string that is not
+  one is 22P02 or the datetime's error. A typed string (a column, a CAST,
+  a concatenation) still compares only with strings.
+- Full-text search, PostgreSQL's and MySQL's. to_tsvector with the
+  english (Snowball stemmer and PostgreSQL's stop words) and simple
+  configurations, and PostgreSQL's default parser's tokens (URLs, hosts,
+  e-mail addresses, file paths, versions, signed and decimal numbers,
+  hyphenated words with their parts; tags and entities skipped);
+  to_tsquery (& | ! <-> <n> prefixes :* and weights), plainto_tsquery,
+  phraseto_tsquery and websearch_to_tsquery; the @@ operator, ts_rank
+  and ts_rank_cd with normalizations, setweight, strip, and the tsvector
+  and tsquery types (as text, with casts). tests/fts.py compares 85
+  documents and 120 queries with PostgreSQL 16's results
+  (tests/fts_postgres16.txt): vectors, queries and matches are equal,
+  ranks to 2e-5. MySQL's MATCH (columns) AGAINST ('words' [IN NATURAL
+  LANGUAGE MODE | IN BOOLEAN MODE]) with + - * "phrases" ( ) > < ~, as a
+  score or a condition; FULLTEXT indexes are accepted, and the search
+  reads every row.
+- MySQL's dumps load as mysqldump writes them, through the command line
+  tool or the API:
+  - executable comments (`/*!40101 ... */` up to version 5.7.99; newer
+    ones and MariaDB's `/*M!...*/` stay comments), and a statement of
+    nothing but comments is an empty statement, as in PostgreSQL;
+  - `SET sql_mode = '...'` turns on MySQL's strings (backslash escapes,
+    "double-quoted" strings unless ANSI_QUOTES, none of it with
+    NO_BACKSLASH_ESCAPES), `#` comments, the `_binary` and `_utf8mb4`
+    introducers, `0x41` and `b'101'`; `SET sql_mode = @saved` or DEFAULT
+    turns them off. They are rewritten into standard SQL before parsing,
+    so a view stored meanwhile reads the same afterwards. PostgreSQL's
+    `SET standard_conforming_strings = off` reads backslash escapes;
+  - `SET FOREIGN_KEY_CHECKS = 0`: the foreign keys of tables created
+    meanwhile wait, as ALTER TABLE ... ADD statements, for the tables
+    they reference (dumps create tables in name order) and are added,
+    checking the rows, when the checks are turned back on;
+  - column types: DATETIME (whole seconds unless DATETIME(n)),
+    TINYTEXT to LONGTEXT, TINYBLOB to LONGBLOB, JSON (text), YEAR, BIT(n)
+    (a BIGINT; mysqldump's `_binary '\1'` bit values convert), SET(...)
+    (text), display widths (INT(11), FLOAT(7,4)), UNSIGNED (an unsigned
+    INT takes BIGINT), SIGNED and ZEROFILL, CHARACTER SET latin1, ascii
+    and MySQL's other sets (stored as UTF-8) and MySQL's collation names
+    by suffix (_bin, _cs, _as_ci, _ci);
+  - ON UPDATE CURRENT_TIMESTAMP: a BEFORE UPDATE trigger, named
+    table_column_on_update, sets the column when an UPDATE changes
+    another column and leaves it unchanged;
+  - KEY name (columns) beside CONSTRAINT name FOREIGN KEY: an index and a
+    constraint may share a name; ALTER TABLE ... DISABLE KEYS and ENABLE
+    KEYS; CREATE ALGORITHM = ... DEFINER = ... SQL SECURITY ... VIEW;
+    SET @variables, @@system variables and several assignments in one
+    SET; SET time_zone = @saved.
+  tests/mysql_compat.py loads a mysqldump file through the command line
+  tool and checks each piece, ON UPDATE against a model of MySQL's rule.
+- SHOW CREATE TABLE t and SHOW CREATE VIEW v (MySQL): the name and the
+  SQL that makes it again: columns with their types, collations,
+  defaults, identity and generated columns and NOT NULL; PRIMARY KEY,
+  UNIQUE, CHECK (NOT ENFORCED kept) and FOREIGN KEY constraints with
+  their actions and deferrability; periods, WITHOUT OVERLAPS and system
+  versioning; then CREATE INDEX for the table's indexes.
+  tests/show_create.py makes 150 random databases again from the text
+  and compares the texts and information_schema.
+- MySQL's index syntax: KEY and INDEX (with FULLTEXT and SPATIAL) inside
+  CREATE TABLE, UNIQUE KEY and UNIQUE INDEX, prefix lengths (`name(20)`,
+  indexed whole), USING BTREE or HASH before or after the columns, ALTER
+  TABLE ... ADD {INDEX | KEY | UNIQUE INDEX | FULLTEXT} and DROP {INDEX |
+  KEY}; backquoted identifiers. Indexes on expressions and partial
+  indexes (`CREATE INDEX ... WHERE ...`) are accepted and index nothing:
+  the queries read the table. A UNIQUE one of either kind is 0A000.
+
 # 0.99.9 — DISTINCT ON, UPDATE ... FROM, vectors, other engines' functions and syntax
 
 - PostgreSQL's SELECT DISTINCT ON (expressions): the first row of each
