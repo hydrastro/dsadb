@@ -1,4 +1,4 @@
-# DSA DB 0.99.11
+# DSA DB 0.99.12
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -43,6 +43,44 @@ every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
 mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+
+### Partitioned tables
+
+```sql
+CREATE TABLE events (id INTEGER, at DATE NOT NULL, body TEXT) PARTITION BY RANGE (at);
+CREATE TABLE events_2024 PARTITION OF events FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
+CREATE TABLE events_2025 PARTITION OF events FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+CREATE TABLE events_rest PARTITION OF events DEFAULT;
+INSERT INTO events VALUES (1, '2024-05-01', 'a');        -- read back from events_2024 too
+ALTER TABLE events DETACH PARTITION events_2024;          -- a table of its own, with its rows
+DROP TABLE events_rest;                                   -- and its rows
+```
+
+PostgreSQL's declarative partitioning by RANGE (several columns,
+MINVALUE and MAXVALUE), LIST (NULL included) and HASH (MODULUS and
+REMAINDER), with DEFAULT partitions, ATTACH and DETACH. The partitioned
+table stores every row; each partition is a view of the rows within its
+bound, so writes through it are checked against the bound and writes to
+the table must find a partition (23514). There is no partition pruning
+to gain: queries of a partition filter the table. MySQL's PARTITION BY
+clauses (RANGE, LIST, HASH, KEY, COLUMNS) are read as written and their
+bounds enforced, with ALTER TABLE ... DROP and TRUNCATE PARTITION.
+
+### Foreign tables
+
+```sql
+CREATE EXTENSION file_fdw;
+CREATE SERVER files FOREIGN DATA WRAPPER file_fdw;
+CREATE FOREIGN TABLE prices (sku TEXT, price NUMERIC(10,2)) SERVER files
+  OPTIONS (filename '/data/prices.csv', format 'csv', header 'true');
+SELECT p.sku, p.price FROM prices p JOIN items i USING (sku);   -- reads the file now
+ALTER FOREIGN TABLE prices OPTIONS (SET filename '/data/prices-2026.csv');
+```
+
+SQL/MED's foreign tables with PostgreSQL's file_fdw: a CSV or text file
+read as a table with COPY's options each time a statement reads it,
+never written. Wrappers, servers and user mappings are kept as
+PostgreSQL keeps them, so dumps that make them load.
 
 ### Row-level security
 

@@ -956,6 +956,7 @@ typedef struct db_copy {
     size_t force_quote_count, force_not_null_count, force_null_count;
     int force_quote_all, force_not_null_all, force_null_all;
     size_t skipped;                /* Rows ON_ERROR ignore skipped. */
+    int foreign;                   /* A foreign table's file: read by whoever may read the table. */
 } db_copy_t;
 db_status_t db_copy_read(db_stmt_t *s, db_derived_t *d);
 db_status_t db_copy_write(db_stmt_t *s);
@@ -969,6 +970,31 @@ db_status_t db_copy_write(db_stmt_t *s);
 db_status_t db_mysql_rewrite(db_t *db, const char *sql, size_t size, char **out);
 /* FOREIGN_KEY_CHECKS = 1: the foreign keys that waited, added. */
 db_status_t db_pending_keys(db_t *db);
+/* SQL/MED foreign tables (src/foreign.c). */
+db_status_t db_foreign(db_stmt_t *s);
+db_status_t db_foreign_follow(db_stmt_t *s);
+db_status_t db_foreign_source(db_t *db, const char *key, char **file, char **options);
+db_status_t db_foreign_server(db_t *db, const char *server, int *file);
+db_status_t db_foreign_options(db_t *db, const char *kind, const char *name, char **written);
+db_status_t db_foreign_table_options(db_t *db, const char *key, char **server, char **written);
+int db_foreign_present(db_t *db);
+int db_is_foreign_table(db_t *db, const char *key);
+/* Partitioned tables (src/partition.c). */
+#define DB_PARTITION_OF 1
+#define DB_PARTITION_ATTACH 2
+#define DB_PARTITION_DETACH 3
+#define DB_PARTITION_DROP 4
+#define DB_PARTITION_TRUNCATE 5
+db_status_t db_partition(db_stmt_t *s);
+db_status_t db_partition_table(db_stmt_t *s);
+db_status_t db_partition_follow(db_stmt_t *s);
+db_status_t db_partition_membership(db_t *db, const char *key, char **out);
+db_status_t db_partition_drop_views(db_t *db, const char *parent);
+int db_partitions_present(db_t *db);
+int db_is_partitioned(db_t *db, const char *key);
+int db_is_partition(db_t *db, const char *key);
+/* SQL for a column's type, as CAST(x AS type) takes it. */
+void db_column_type_sql(const db_column_t *c, char *out);
 /* Row-level security (src/policy.c). */
 db_status_t db_policy(db_stmt_t *s);
 db_status_t db_policy_follow(db_t *db, const char *key, const char *new_key);
@@ -1166,7 +1192,10 @@ typedef enum db_kind {
     ST_MAINTENANCE,                /* ANALYZE, CLUSTER, OPTIMIZE TABLE: checked, nothing to do. */
     ST_COLLATION,                  /* CREATE COLLATION, DROP COLLATION. */
     ST_COPY_OUT,                   /* COPY ... TO, SELECT ... INTO OUTFILE: copy_query's rows to a file. */
-    ST_POLICY                      /* CREATE, ALTER, DROP POLICY; ALTER TABLE ... ROW LEVEL SECURITY. */
+    ST_POLICY,                     /* CREATE, ALTER, DROP POLICY; ALTER TABLE ... ROW LEVEL SECURITY. */
+    ST_PARTITION,                  /* PARTITION OF, ATTACH, DETACH; DROP and TRUNCATE of a partition. */
+    ST_FOREIGN,                    /* CREATE and DROP FOREIGN DATA WRAPPER, SERVER, USER MAPPING. */
+    ST_DROP_LIST                   /* DROP TABLE a, b, ...: each dropped, all or nothing. */
 } db_kind_t;
 
 /* Privileges (SQL:2023 12.3): what GRANT names, as bits. */
@@ -1810,6 +1839,34 @@ struct db_stmt {
      * names; the expressions are their SQL text. */
     int policy_action, policy_command, policy_restrictive;
     char *policy_name, *policy_roles, *policy_using, *policy_check;
+    /* Partitioning (src/partition.c). CREATE TABLE ... PARTITION BY: the
+     * strategy and the key columns' text. ST_PARTITION: the action
+     * (DB_PARTITION_*), the partitioned table, the bound (as written; its
+     * kind 1 range, 2 list, 3 hash; DEFAULT) and its values' SQL texts.
+     * MySQL's partitions: their names, where each one's values start,
+     * whether each is MAXVALUE's whole range; one name for ALTER TABLE ...
+     * {DROP | TRUNCATE} PARTITION. drop_partitions: DROP TABLE of a
+     * partitioned table, whose partitions' views go first. */
+    char *partition_strategy, *partition_keys, *partition_parent, *partition_bound;
+    int partition_action, partition_kind, partition_default, drop_partitions;
+    char **partition_values;
+    size_t partition_value_count;
+    char **mysql_partition_names;
+    size_t *mysql_partition_first;
+    unsigned char *mysql_partition_default;
+    size_t mysql_partition_count;
+    char *mysql_partition_name;
+    /* SQL/MED (src/foreign.c): ST_FOREIGN's action (1 CREATE, 2 DROP) and
+     * object (kind WRAPPER, SERVER or MAPPING); CREATE FOREIGN TABLE
+     * (foreign_table): the server, COPY's options for the file, its name. */
+    int foreign_action, foreign_table;
+    const char *foreign_kind;
+    char *foreign_name, *foreign_parent, *foreign_options, *foreign_file, *foreign_written;
+    const char *foreign_handler;
+    /* ST_DROP_LIST: the names, and what they are ("TABLE", "VIEW", ...). */
+    char **drop_list;
+    size_t drop_list_count;
+    const char *drop_verb;
     int explain_only;
     struct db_profile *profile;
     int read_guard;
@@ -1860,6 +1917,10 @@ typedef struct db_sql_text {
     int failed;
 } db_sql_text_t;
 void db_sql_add(db_sql_text_t *b, const char *text, size_t n);
+/* SHOW CREATE TABLE of partitioned tables and partitions (src/partition.c). */
+db_status_t db_partition_clause(db_t *db, const char *key, db_sql_text_t *b);
+db_status_t db_foreign_ddl(db_t *db, const char *key, db_sql_text_t *b);
+db_status_t db_partition_show(db_t *db, const char *key, db_sql_text_t *b, int *found);
 /* The table's definition as SQL that makes it again (src/ddl.c). */
 db_status_t db_table_ddl(db_t *db, const char *key, const db_table_t *t, db_sql_text_t *b);
 void db_sql_put(db_sql_text_t *b, const char *text);

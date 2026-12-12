@@ -667,7 +667,7 @@ db_status_t db_copy_read(db_stmt_t *s, db_derived_t *d)
     data = NULL;
     size = 0;
     t->rows_in_blocks = 0;
-    if (!db_is_owner_user(db_current_user(db)))
+    if (!c->foreign && !db_is_owner_user(db_current_user(db)))
         return db_fail_state(db, "42501", DB_DENIED, 0, "COPY from a file needs the database owner");
     status = read_file(db, c->path, &data, &size);
     if (status != DB_OK) return status;

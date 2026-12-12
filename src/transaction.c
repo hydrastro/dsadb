@@ -23,13 +23,19 @@ void db_undo_to(db_t *db, size_t count)
     db_table_t *t;
     db_row_slot_t slot;
     db_key_t key;
-    int domains;
-    domains = 0;
+    int domains, resolved;
+    domains = resolved = 0;
     /* Undone grants and roles: what the cache holds may be gone. */
     if (ds_vec_size(&db->journal) > count) db_auth_changed(db);
     while (ds_vec_size(&db->journal) > count) {
         ds_vec_pop(&db->journal, &entry);
         t = entry.table;
+        /* Undone policies, partitions or foreign tables: statements that
+         * read them are prepared again. */
+        if (t && t->name[0] == '.' && !resolved &&
+            (!strcmp(t->name, ".policies") || !strcmp(t->name, ".row_security") ||
+             !strcmp(t->name, ".partitions") || !strcmp(t->name, ".foreign")))
+            resolved = 1;
         /* Columns borrow their domain's default from the domain's entry. */
         if (t && db_is_domain(t)) domains = 1;
         if (entry.kind == ST_CREATE) {
@@ -69,6 +75,7 @@ void db_undo_to(db_t *db, size_t count)
         db_release_change(db, &entry, 0);
     }
     if (domains) (void)db_domain_refresh(db);
+    if (resolved) db->resolution_serial++;
 }
 
 /* Empty the rows of a table outright: ON COMMIT DELETE ROWS, after the

@@ -1278,11 +1278,36 @@ static int temporal_literal(parser_t *p, db_value_t *out)
 {
     db_type_t type;
     parser_t next;
+    int zoned;
     if (interval_literal(p, out)) return 1;
+    /* TIME and TIMESTAMP literals; WITH TIME ZONE, WITHOUT TIME ZONE, or
+     * PostgreSQL's TIMETZ and TIMESTAMPTZ, say which. */
+    zoned = 0;
     type = temporal_keyword(p);
+    if (type == DB_NULL && zoned_keyword(p) != DB_NULL) {
+        type = zoned_keyword(p) == DB_TIME_TZ ? DB_TIME : DB_TIMESTAMP;
+        zoned = 1;
+    }
     if (type == DB_NULL) return 0;
     next = *p;
     advance(&next);
+    if ((type == DB_TIME || type == DB_TIMESTAMP) && !zoned && (keyword(&next, "with") || keyword(&next, "without"))) {
+        parser_t look;
+        int with;
+        look = next;
+        with = keyword(&look, "with");
+        advance(&look);
+        if (keyword(&look, "time")) {
+            advance(&look);
+            if (keyword(&look, "zone")) {
+                advance(&look);
+                if (look.token == TK_STRING) {
+                    next = look;
+                    zoned = with ? 1 : -1;
+                }
+            }
+        }
+    }
     if (next.status != DB_OK || next.token != TK_STRING) return 0;
     *p = next;
     {
@@ -1290,7 +1315,8 @@ static int temporal_literal(parser_t *p, db_value_t *out)
         size_t size, offset;
         offset = p->start;
         text = string_literal(p, &size);
-        if (text && type != DB_DATE && db_temporal_zoned(text, size, type == DB_TIMESTAMP))
+        if (text && type != DB_DATE &&
+            (zoned > 0 || (!zoned && db_temporal_zoned(text, size, type == DB_TIMESTAMP))))
             type = type == DB_TIME ? DB_TIME_TZ : DB_TIMESTAMP_TZ;
         if (text) p->status = db_parse_temporal(p->stmt->db, text, size, type, offset, out);
     }
@@ -7937,6 +7963,255 @@ static int table_option(parser_t *p)
     return 0;
 }
 
+void db_column_type_sql(const db_column_t *c, char *out)
+{
+    type_sql(c, out);
+}
+
+/* A growing array of the arena: room for one more of size bytes. */
+static void *arena_grow(parser_t *p, void *items, size_t count, size_t size)
+{
+    void *grown;
+    if (count % 8) return items;
+    grown = db_arena_alloc(p->stmt, (count + 8) * size);
+    if (!grown) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    if (count) memcpy(grown, items, count * size);
+    return grown;
+}
+
+/* One bound value's SQL text: MINVALUE, MAXVALUE and NULL as those words. */
+static void partition_value(parser_t *p, int ranges)
+{
+    db_stmt_t *s;
+    char *text;
+    size_t start;
+    s = p->stmt;
+    s->partition_values = (char **)arena_grow(p, s->partition_values, s->partition_value_count, sizeof(char *));
+    if (!s->partition_values) return;
+    if (ranges && (keyword(p, "minvalue") || keyword(p, "maxvalue"))) {
+        text = keyword(p, "minvalue") ? "MINVALUE" : "MAXVALUE";
+        advance(p);
+    } else if (keyword(p, "null") && (followed_by(p, TK_COMMA, NULL) || followed_by(p, TK_RPAREN, NULL))) {
+        text = "NULL";
+        advance(p);
+    } else {
+        start = p->start;
+        if (!expression(p, 0)) return;
+        text = db_arena_copy(s, p->sql + start, p->start - start);
+        if (!text) { p->status = db_alloc_error(s->db); return; }
+        while (*text && space((unsigned char)text[strlen(text) - 1])) text[strlen(text) - 1] = '\0';
+    }
+    s->partition_values[s->partition_value_count++] = text;
+}
+
+static void partition_values(parser_t *p, int ranges)
+{
+    expect(p, TK_LPAREN);
+    while (p->status == DB_OK) {
+        partition_value(p, ranges);
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+}
+
+/* FOR VALUES FROM (...) TO (...) | IN (...) | WITH (MODULUS m, REMAINDER
+ * r), or DEFAULT. */
+static void partition_bound(parser_t *p)
+{
+    db_stmt_t *s;
+    size_t start, end;
+    s = p->stmt;
+    start = p->start;
+    if (take_keyword(p, "default")) s->partition_default = 1;
+    else {
+        expect_keyword(p, "for");
+        expect_keyword(p, "values");
+        if (take_keyword(p, "from")) {
+            s->partition_kind = 1;
+            partition_values(p, 1);
+            expect_keyword(p, "to");
+            partition_values(p, 1);
+        } else if (take_keyword(p, "in")) {
+            s->partition_kind = 2;
+            partition_values(p, 0);
+        } else if (take_keyword(p, "with")) {
+            s->partition_kind = 3;
+            expect(p, TK_LPAREN);
+            expect_keyword(p, "modulus");
+            partition_value(p, 0);
+            expect(p, TK_COMMA);
+            expect_keyword(p, "remainder");
+            partition_value(p, 0);
+            expect(p, TK_RPAREN);
+        } else parse_fail(p, DB_SYNTAX, "expected FROM, IN or WITH after FOR VALUES");
+    }
+    end = p->token == TK_END ? p->size : p->start;
+    while (end > start && space((unsigned char)p->sql[end - 1])) end--;
+    if (p->status == DB_OK) {
+        s->partition_bound = db_arena_copy(s, p->sql + start, end - start);
+        if (!s->partition_bound) p->status = db_alloc_error(s->db);
+    }
+}
+
+/* CREATE TABLE name PARTITION OF parent {FOR VALUES ... | DEFAULT}. */
+static void partition_of_clause(parser_t *p)
+{
+    db_stmt_t *s;
+    s = p->stmt;
+    advance(p);
+    advance(p);
+    s->kind = ST_PARTITION;
+    s->partition_action = DB_PARTITION_OF;
+    s->partition_parent = relation_name(p, NULL);
+    if (p->status == DB_OK && p->token == TK_LPAREN) {
+        p->status = db_fail_state(s->db, "0A000", DB_SYNTAX, p->start, "a partition's own column options are not supported");
+        return;
+    }
+    if (p->status == DB_OK) partition_bound(p);
+    if (p->status == DB_OK && keyword(p, "partition"))
+        p->status = db_fail_state(s->db, "0A000", DB_SYNTAX, p->start, "partitions of partitions are not supported");
+}
+
+/* PARTITION BY {RANGE | LIST | HASH | KEY} [COLUMNS] (keys) [PARTITIONS n]
+ * [(PARTITION name VALUES {LESS THAN (...) | LESS THAN MAXVALUE | IN
+ * (...)}, ...)]: PostgreSQL's, and MySQL's with its partitions inline. */
+static void partition_by(parser_t *p)
+{
+    db_stmt_t *s;
+    text_buffer_t keys;
+    size_t start, count, i, previous;
+    int strategy, mysql;
+    s = p->stmt;
+    advance(p);
+    advance(p);
+    take_keyword(p, "linear");
+    strategy = take_keyword(p, "range") ? 1 : take_keyword(p, "list") ? 2 :
+               take_keyword(p, "hash") ? 3 : take_keyword(p, "key") ? 4 : 0;
+    if (!strategy) { parse_fail(p, DB_SYNTAX, "expected RANGE, LIST, HASH or KEY"); return; }
+    mysql = take_keyword(p, "columns") || strategy == 4;
+    if (strategy == 4 && take_keyword(p, "algorithm")) {
+        expect(p, TK_EQ);
+        if (p->token == TK_NUMBER) advance(p);
+    }
+    memset(&keys, 0, sizeof(keys));
+    keys.db = s->db;
+    count = 0;
+    expect(p, TK_LPAREN);
+    while (p->status == DB_OK && p->token != TK_RPAREN) {
+        if (keys.size) text_put(&keys, ", ");
+        if (p->token == TK_NAME && (followed_by(p, TK_COMMA, NULL) || followed_by(p, TK_RPAREN, NULL))) {
+            char *name;
+            name = identifier(p);
+            if (name) text_quoted(&keys, name, '"');
+        } else {
+            start = p->start;
+            if (!expression(p, 0)) break;
+            text_add(&keys, p->sql + start, p->start - start);
+            while (keys.size && space((unsigned char)keys.data[keys.size - 1])) keys.data[--keys.size] = '\0';
+        }
+        count++;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+    if (p->status == DB_OK && keys.failed) p->status = db_alloc_error(s->db);
+    if (p->status == DB_OK && !count && strategy != 4) parse_fail(p, DB_SYNTAX, "a partitioned table needs a key");
+    if (p->status == DB_OK && take_keyword(p, "partitions")) {
+        mysql = 1;
+        if (p->token == TK_NUMBER) advance(p);
+        else parse_fail(p, DB_SYNTAX, "expected a number of partitions");
+    }
+    if (p->status == DB_OK && keyword(p, "subpartition")) {
+        p->status = db_fail_state(s->db, "0A000", DB_SYNTAX, p->start, "subpartitions are not supported");
+    }
+    if (p->status == DB_OK && strategy >= 3 && (mysql || p->token == TK_LPAREN)) {
+        /* MySQL's HASH and KEY partitions (PARTITIONS n, or a list of
+         * names) hold any row: nothing to keep. PostgreSQL's HASH takes
+         * its partitions by PARTITION OF. */
+        if (p->token == TK_LPAREN) {
+            size_t depth;
+            depth = 0;
+            do {
+                if (p->token == TK_LPAREN) depth++;
+                else if (p->token == TK_RPAREN) depth--;
+                advance(p);
+            } while (p->status == DB_OK && depth && p->token != TK_END);
+        }
+        db_free(keys.db, keys.data);
+        return;
+    }
+    if (p->status == DB_OK) {
+        s->partition_strategy = strategy == 1 ? "RANGE" : strategy == 2 ? "LIST" : "HASH";
+        s->partition_keys = db_arena_copy(s, keys.data, keys.size);
+        if (!s->partition_keys) p->status = db_alloc_error(s->db);
+    }
+    db_free(keys.db, keys.data);
+    if (p->status != DB_OK || p->token != TK_LPAREN) return;
+    /* MySQL's partitions: RANGE's LESS THAN bounds become FROM the last
+     * partition's bound TO this one's. */
+    advance(p);
+    previous = DB_NONE;
+    while (p->status == DB_OK) {
+        size_t first;
+        expect_keyword(p, "partition");
+        s->mysql_partition_names = (char **)arena_grow(p, s->mysql_partition_names, s->mysql_partition_count,
+                                                      sizeof(char *));
+        s->mysql_partition_first = (size_t *)arena_grow(p, s->mysql_partition_first, s->mysql_partition_count,
+                                                       sizeof(size_t));
+        s->mysql_partition_default = (unsigned char *)arena_grow(p, s->mysql_partition_default,
+                                                                s->mysql_partition_count, 1);
+        if (p->status != DB_OK) return;
+        s->mysql_partition_names[s->mysql_partition_count] = identifier(p);
+        s->mysql_partition_default[s->mysql_partition_count] = 0;
+        first = s->partition_value_count;
+        s->mysql_partition_first[s->mysql_partition_count] = first;
+        expect_keyword(p, "values");
+        if (strategy == 1) {
+            size_t from;
+            expect_keyword(p, "less");
+            expect_keyword(p, "than");
+            from = s->partition_value_count;
+            for (i = 0; i < count && p->status == DB_OK; i++) {
+                s->partition_values = (char **)arena_grow(p, s->partition_values, s->partition_value_count,
+                                                          sizeof(char *));
+                if (!s->partition_values) return;
+                s->partition_values[s->partition_value_count++] =
+                    previous == DB_NONE ? "MINVALUE" : s->partition_values[previous + i];
+            }
+            if (take_keyword(p, "maxvalue")) {
+                for (i = 0; i < count && p->status == DB_OK; i++) {
+                    s->partition_values = (char **)arena_grow(p, s->partition_values, s->partition_value_count,
+                                                              sizeof(char *));
+                    if (!s->partition_values) return;
+                    s->partition_values[s->partition_value_count++] = "MAXVALUE";
+                }
+            } else partition_values(p, 1);
+            previous = from + count;
+            if (p->status == DB_OK && s->partition_value_count != from + 2 * count)
+                parse_fail(p, DB_SYNTAX, "a range bound has a value for each key column");
+        } else if (strategy == 2) {
+            expect_keyword(p, "in");
+            partition_values(p, 0);
+        } else {
+            parse_fail(p, DB_SYNTAX, "HASH partitions take no VALUES"); return;
+        }
+        /* ENGINE, COMMENT and the other partition options. */
+        while (p->status == DB_OK && p->token == TK_NAME && !keyword(p, "partition")) {
+            advance(p);
+            if (p->token == TK_EQ) advance(p);
+            if (p->token == TK_NAME || p->token == TK_STRING || p->token == TK_NUMBER) advance(p);
+        }
+        s->mysql_partition_count++;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+}
+
+static void foreign_table_tail(parser_t *p);
+static void foreign_refuse(parser_t *p, const char *verb);
+
 static void create_table(parser_t *p)
 {
     db_column_t column;
@@ -7961,7 +8236,13 @@ static void create_table(parser_t *p)
         }
     }
     p->stmt->table_name = object_name(p, 0);
+    if (p->stmt->foreign_table && (keyword(p, "as") || keyword(p, "partition"))) {
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, p->start,
+                                  "a foreign table has columns and a server, not a query or a parent");
+        return;
+    }
     if (keyword(p, "as")) { create_as(p, 0); return; }
+    if (keyword(p, "partition") && followed_by(p, TK_END, "of")) { partition_of_clause(p); return; }
     expect(p, TK_LPAREN);
     if (p->status == DB_OK && p->token == TK_NAME) {
         look = *p;
@@ -8230,7 +8511,19 @@ static void create_table(parser_t *p)
     }
     if (p->status == DB_OK && p->stmt->period_name) period_definition(p);
     expect(p, TK_RPAREN);
+    if (p->status == DB_OK && p->stmt->foreign_table) {
+        /* CREATE FOREIGN TABLE t (columns) SERVER s [OPTIONS (...)]. */
+        if (p->stmt->temporary) parse_fail(p, DB_SYNTAX, "a foreign table cannot be temporary");
+        else foreign_table_tail(p);
+        return;
+    }
+    if (p->status == DB_OK && keyword(p, "partition") && followed_by(p, TK_END, "by")) partition_by(p);
     while (p->status == DB_OK && table_option(p)) {}
+    if (p->status == DB_OK && !p->stmt->partition_keys && !p->stmt->mysql_partition_count &&
+        keyword(p, "partition") && followed_by(p, TK_END, "by"))
+        partition_by(p);
+    if (p->status == DB_OK && p->stmt->partition_keys && p->stmt->temporary)
+        parse_fail(p, DB_SYNTAX, "a temporary table cannot be partitioned");
     if (p->status == DB_OK && p->stmt->temporary && p->stmt->system_versioning)
         parse_fail(p, DB_TYPE, "a temporary table cannot be system-versioned");
     if (p->status == DB_OK) system_versioning(p);
@@ -8245,6 +8538,7 @@ static db_expr_t *write_expression(parser_t *p)
 }
 
 static void row_security_write(parser_t *p, int command, int reads);
+static void partition_write(parser_t *p);
 
 static void insert_rows(parser_t *p)
 {
@@ -8253,8 +8547,10 @@ static void insert_rows(parser_t *p)
     p->stmt->kind = ST_INSERT;
     expect_keyword(p, "into");
     p->stmt->table_name = relation_name(p, NULL);
+    foreign_refuse(p, "insert into");
     through_view(p);
     row_security_write(p, DB_RLS_INSERT, 0);
+    partition_write(p);
     if (p->token == TK_LPAREN) {
         db_target_t target;
         advance(p);
@@ -9082,6 +9378,32 @@ static void row_security_write(parser_t *p, int command, int reads)
     db_free(db, accepted);
 }
 
+/* A row written to a partitioned table must fall in some partition
+ * (23514), unless a DEFAULT partition takes the rest. */
+static void partition_write(parser_t *p)
+{
+    db_t *db;
+    db_view_check_t *checks;
+    db_expr_t *e;
+    char *cond;
+    db = p->stmt->db;
+    if (p->status != DB_OK || !db_partitions_present(db) || !p->stmt->table_name || p->stmt->instead) return;
+    db->resolved_names++;
+    p->status = db_partition_membership(db, p->stmt->table_name, &cond);
+    if (p->status != DB_OK || !cond) return;
+    e = policy_expression(p, cond);
+    db_free(db, cond);
+    checks = e ? (db_view_check_t *)db_arena_alloc(p->stmt, (p->stmt->view_check_count + 1) * sizeof(*checks)) : NULL;
+    if (e && !checks) p->status = db_alloc_error(db);
+    if (!checks) return;
+    if (p->stmt->view_check_count) memcpy(checks, p->stmt->view_checks, p->stmt->view_check_count * sizeof(*checks));
+    checks[p->stmt->view_check_count].view = db_bare_name(p->stmt->table_name);
+    checks[p->stmt->view_check_count].cond = e;
+    checks[p->stmt->view_check_count].policy = 2;
+    p->stmt->view_checks = checks;
+    p->stmt->view_check_count++;
+}
+
 static void modify_rows(parser_t *p, db_kind_t kind)
 {
     db_target_t target;
@@ -9090,6 +9412,7 @@ static void modify_rows(parser_t *p, db_kind_t kind)
     p->stmt->kind = kind;
     if (kind == ST_DELETE) expect_keyword(p, "from");
     p->stmt->table_name = relation_name(p, NULL);
+    foreign_refuse(p, kind == ST_DELETE ? "delete from" : "update");
     if (p->status == DB_OK && keyword(p, "for")) portion_clause(p);
     /* A correlation name: UPDATE t [AS] x SET, DELETE FROM t [AS] x. */
     if (p->status == DB_OK &&
@@ -9160,6 +9483,7 @@ static void modify_rows(parser_t *p, db_kind_t kind)
             } else p->stmt->where = p->stmt->view_where;
         }
         row_security_write(p, kind == ST_UPDATE ? DB_RLS_UPDATE : DB_RLS_DELETE, reads);
+        if (kind == ST_UPDATE) partition_write(p);
     }
 }
 
@@ -10169,6 +10493,8 @@ static db_derived_t *policy_source(parser_t *p, db_table_t *t, char *name)
     return p->status == DB_OK ? d : NULL;
 }
 
+static db_derived_t *foreign_source(parser_t *p, char *name);
+
 static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **source)
 {
     char *name;
@@ -10208,7 +10534,12 @@ static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **sou
     }
     if (found && (*found)->view_text) *source = view_source(p, *found, name);
     else if (!found && !qualified && !strcmp(name, "dual")) *source = dual_source(p, name);
-    else if (found && !(*found)->info && db_rls_present(p->stmt->db)) {
+    else if (found && !(*found)->info && db_foreign_present(p->stmt->db) &&
+             (!p->rls_skip || strcmp(p->rls_skip, name)) && db_is_foreign_table(p->stmt->db, name)) {
+        /* A foreign table reads its file, as the statement runs. */
+        p->stmt->db->resolved_names++;
+        *source = foreign_source(p, name);
+    } else if (found && !(*found)->info && db_rls_present(p->stmt->db)) {
         /* Row security: prepared again when the session or the policies
          * change; read as (SELECT * FROM t WHERE visible) when it limits. */
         p->stmt->db->resolved_names++;
@@ -14985,6 +15316,7 @@ static void merge_statement(parser_t *p)
     m->kind = ST_MERGE;
     expect_keyword(p, "into");
     m->table_name = relation_name(p, NULL);
+    foreign_refuse(p, "merge into");
     m->alias = table_alias(p);
     if (!m->alias) m->alias = (char *)db_bare_name(m->table_name);
     expect_keyword(p, "using");
@@ -16017,6 +16349,492 @@ static void copy_query(parser_t *p, db_copy_t *c, const char *text)
     }
     s->kind = ST_COPY_OUT;
     s->copy = c;
+}
+
+/* SQL/MED's generic options: OPTIONS ([ADD | SET | DROP] name ['value'], ...),
+ * kept as written ("name 'value', ...") and, for a file wrapper's foreign
+ * table, as COPY's options. */
+#define FOREIGN_OPTIONS 24
+
+typedef struct foreign_list {
+    char *names[FOREIGN_OPTIONS], *values[FOREIGN_OPTIONS];
+    size_t count;
+} foreign_list_t;
+
+static void foreign_option_list(parser_t *p, foreign_list_t *list, int altering)
+{
+    char message[120], *name, *value;
+    size_t size, i;
+    int action;
+    expect(p, TK_LPAREN);
+    while (p->status == DB_OK) {
+        action = 0;
+        if (altering && (keyword(p, "set") || keyword(p, "drop") || keyword(p, "add")) &&
+            followed_by(p, TK_NAME, NULL)) {
+            action = keyword(p, "set") ? 1 : keyword(p, "drop") ? 2 : 0;
+            advance(p);
+        }
+        name = identifier(p);
+        if (p->status != DB_OK) return;
+        value = NULL;
+        if (action != 2) {
+            if (p->token != TK_STRING || p->binary) {
+                parse_fail(p, DB_SYNTAX, "an option's value is a character string");
+                return;
+            }
+            value = string_literal(p, &size);
+            if (!value) return;
+        }
+        for (i = 0; i < list->count && strcmp(list->names[i], name); i++) {}
+        if (action == 0 && i < list->count) {
+            sprintf(message, "option \"%.60s\" provided more than once", name);
+            p->status = db_fail_state(p->stmt->db, "42710", DB_CONSTRAINT, p->start, message);
+            return;
+        }
+        if (action != 0 && i == list->count) {
+            sprintf(message, "option \"%.60s\" not found", name);
+            p->status = db_fail_state(p->stmt->db, "42704", DB_NOT_FOUND, p->start, message);
+            return;
+        }
+        if (action == 2) {
+            list->count--;
+            for (; i < list->count; i++) {
+                list->names[i] = list->names[i + 1];
+                list->values[i] = list->values[i + 1];
+            }
+        } else if (action == 1) list->values[i] = value;
+        else if (list->count == FOREIGN_OPTIONS) {
+            parse_fail(p, DB_LIMIT, "too many options");
+            return;
+        } else {
+            list->names[list->count] = name;
+            list->values[list->count++] = value;
+        }
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+}
+
+/* The options as written, for the catalog: NULL when there are none. */
+static char *foreign_written(parser_t *p, const foreign_list_t *list)
+{
+    text_buffer_t b;
+    char *out;
+    size_t i;
+    if (p->status != DB_OK || !list->count) return NULL;
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    for (i = 0; i < list->count; i++) {
+        if (i) text_put(&b, ", ");
+        text_quoted(&b, list->names[i], '"');
+        text_put(&b, " ");
+        text_quoted(&b, list->values[i], '\'');
+    }
+    out = b.failed ? NULL : db_arena_copy(p->stmt, b.data, b.size);
+    db_free(b.db, b.data);
+    if (!out) p->status = db_alloc_error(p->stmt->db);
+    return out;
+}
+
+/* The options the catalog keeps, read back. */
+static void foreign_stored(parser_t *p, const char *text, foreign_list_t *list)
+{
+    parser_t q;
+    char *wrapped;
+    size_t n;
+    memset(list, 0, sizeof(*list));
+    if (p->status != DB_OK || !text) return;
+    n = strlen(text);
+    wrapped = (char *)db_arena_alloc(p->stmt, n + 3);
+    if (!wrapped) { p->status = db_alloc_error(p->stmt->db); return; }
+    wrapped[0] = '(';
+    memcpy(wrapped + 1, text, n);
+    wrapped[n + 1] = ')';
+    wrapped[n + 2] = '\0';
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = wrapped;
+    q.size = n + 2;
+    advance(&q);
+    foreign_option_list(&q, list, 0);
+    p->status = q.status;
+}
+
+static int option_boolean(const char *value, int *out)
+{
+    static const char *const yes[] = {"true", "on", "yes", "t", "y", "1"};
+    static const char *const no[] = {"false", "off", "no", "f", "n", "0"};
+    size_t i;
+    for (i = 0; i < 6; i++) {
+        if (!ascii_differ(value, yes[i])) { *out = 1; return 1; }
+        if (!ascii_differ(value, no[i])) { *out = 0; return 1; }
+    }
+    return 0;
+}
+
+/* A file wrapper's table options (PostgreSQL's file_fdw) as COPY's:
+ * *copy "(FORMAT csv, HEADER true, ...)", checked as COPY checks them, and
+ * *file the file's name. */
+static void foreign_file_options(parser_t *p, const foreign_list_t *list, char **copy, char **file)
+{
+    text_buffer_t b;
+    char message[160];
+    const char *name, *value;
+    size_t i;
+    int flag;
+    db_t *db;
+    db = p->stmt->db;
+    *copy = *file = NULL;
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    text_put(&b, "(");
+    for (i = 0; i < list->count && p->status == DB_OK; i++) {
+        name = list->names[i];
+        value = list->values[i];
+        if (!strcmp(name, "filename")) {
+            *file = (char *)value;
+            continue;
+        }
+        if (!strcmp(name, "program")) {
+            p->status = db_fail_state(db, "0A000", DB_SYNTAX, p->start, "file_fdw's program option is not supported");
+            break;
+        }
+        if (!strcmp(name, "log_verbosity")) continue;
+        if (b.size > 1) text_put(&b, ", ");
+        if (!strcmp(name, "format")) {
+            if (!strcmp(value, "binary"))
+                p->status = db_fail_state(db, "0A000", DB_SYNTAX, p->start, "COPY's binary format is not supported");
+            else if (strcmp(value, "csv") && strcmp(value, "text")) {
+                sprintf(message, "COPY format \"%.60s\" not recognized", value);
+                p->status = db_fail_state(db, "22023", DB_SYNTAX, p->start, message);
+            }
+            text_put(&b, "FORMAT ");
+            text_put(&b, value);
+        } else if (!strcmp(name, "header")) {
+            text_put(&b, "HEADER ");
+            if (!ascii_differ(value, "match")) text_put(&b, "MATCH");
+            else if (option_boolean(value, &flag)) text_put(&b, flag ? "true" : "false");
+            else p->status = db_fail_state(db, "22023", DB_SYNTAX, p->start,
+                                           "header requires a Boolean value or \"match\"");
+        } else if (!strcmp(name, "on_error")) {
+            if (strcmp(value, "stop") && strcmp(value, "ignore")) {
+                sprintf(message, "COPY ON_ERROR \"%.60s\" not recognized", value);
+                p->status = db_fail_state(db, "22023", DB_SYNTAX, p->start, message);
+            }
+            text_put(&b, "ON_ERROR ");
+            text_put(&b, value);
+        } else if (!strcmp(name, "delimiter") || !strcmp(name, "quote") || !strcmp(name, "escape") ||
+                   !strcmp(name, "null") || !strcmp(name, "encoding")) {
+            text_put(&b, name);
+            text_put(&b, " ");
+            text_quoted(&b, value, '\'');
+        } else {
+            sprintf(message, "invalid option \"%.60s\"", name);
+            p->status = db_fail_state(db, "HV00D", DB_SYNTAX, p->start, message);
+        }
+    }
+    if (b.size == 1) text_put(&b, "FORMAT text");
+    text_put(&b, ")");
+    if (p->status == DB_OK && b.failed) p->status = db_alloc_error(db);
+    if (p->status == DB_OK && !*file)
+        p->status = db_fail_state(db, "HV002", DB_SYNTAX, p->start,
+                                  "either filename or program is required for file_fdw foreign tables");
+    if (p->status == DB_OK) {
+        /* Checked now as COPY would, not first when read. */
+        parser_t q;
+        copy_parse_t o;
+        memset(&o, 0, sizeof(o));
+        o.format = -1;
+        o.header = -1;
+        memset(&q, 0, sizeof(q));
+        q.stmt = p->stmt;
+        q.sql = db_arena_copy(p->stmt, b.data, b.size);
+        if (!q.sql) p->status = db_alloc_error(db);
+        else {
+            q.size = b.size;
+            advance(&q);
+            copy_option_list(&q, &o);
+            if (q.status == DB_OK) copy_settings(&q, &o, 0);
+            p->status = q.status;
+            *copy = (char *)q.sql;
+        }
+    }
+    db_free(db, b.data);
+}
+
+/* A foreign table, read: the derived table (SELECT * FROM t WHERE FALSE)
+ * whose rows db_copy_read takes from the file with COPY's options. */
+static db_derived_t *foreign_source(parser_t *p, char *name)
+{
+    parser_t q;
+    db_derived_t *d, **tail;
+    db_sql_text_t b;
+    copy_parse_t o;
+    db_copy_t *c;
+    db_t *db;
+    char *file, *options, *text;
+    db = p->stmt->db;
+    p->status = db_foreign_source(db, name, &file, &options);
+    if (p->status != DB_OK) return NULL;
+    memset(&o, 0, sizeof(o));
+    o.format = -1;
+    o.header = -1;
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = db_arena_copy(p->stmt, options ? options : "(FORMAT text)", options ? strlen(options) : 13);
+    c = NULL;
+    if (q.sql) {
+        q.size = strlen(q.sql);
+        advance(&q);
+        copy_option_list(&q, &o);
+        c = q.status == DB_OK ? copy_settings(&q, &o, 0) : NULL;
+        p->status = q.status;
+        if (c) {
+            c->path = db_arena_copy(p->stmt, file, strlen(file));
+            c->foreign = 1;
+            if (!c->path) p->status = db_alloc_error(db);
+        }
+    } else p->status = db_alloc_error(db);
+    db_free(db, file);
+    db_free(db, options);
+    if (p->status != DB_OK) return NULL;
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    db_sql_put(&b, "SELECT * FROM ");
+    db_sql_qualified(&b, name);
+    db_sql_put(&b, " WHERE FALSE");
+    text = b.failed ? NULL : db_arena_copy(p->stmt, b.data, b.size);
+    db_free(db, b.data);
+    d = text ? (db_derived_t *)db_arena_alloc(p->stmt, sizeof(*d)) : NULL;
+    if (!d) { p->status = db_alloc_error(db); return NULL; }
+    tail = &p->stmt->sources;
+    while (*tail) tail = &(*tail)->next;
+    *tail = d;
+    d->preceding = ds_vec_size(&p->stmt->parameters);
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = text;
+    q.size = strlen(text);
+    q.query_depth = p->query_depth;
+    q.queries = p->queries;
+    q.in_function = p->in_function;
+    q.closed = 1;
+    q.rls_skip = name;
+    advance(&q);
+    nested_query(&q, &d->query, 0);
+    p->queries = q.queries;
+    p->status = q.status;
+    if (p->status != DB_OK) return NULL;
+    d->parameters = 0;
+    p->status = db_derived_schema(d, name, NULL, 0);
+    if (p->status != DB_OK) return NULL;
+    d->file = c;
+    return d;
+}
+
+/* INSERT, UPDATE, DELETE, MERGE and TRUNCATE of a foreign table: its file
+ * is read, never written (0A000, as PostgreSQL's file_fdw). */
+static void foreign_refuse(parser_t *p, const char *verb)
+{
+    char message[160];
+    db_t *db;
+    db = p->stmt->db;
+    if (p->status != DB_OK || !p->stmt->table_name || !db_foreign_present(db)) return;
+    db->resolved_names++;
+    if (!db_is_foreign_table(db, p->stmt->table_name)) return;
+    sprintf(message, "cannot %s foreign table \"%.60s\"", verb, db_bare_name(p->stmt->table_name));
+    p->status = db_fail_state(db, "0A000", DB_SYNTAX, p->start, message);
+}
+
+/* SERVER s [OPTIONS (...)] after CREATE FOREIGN TABLE's columns. */
+static void foreign_table_tail(parser_t *p)
+{
+    foreign_list_t list;
+    db_stmt_t *s;
+    char message[120];
+    int file;
+    s = p->stmt;
+    expect_keyword(p, "server");
+    s->foreign_parent = identifier(p);
+    memset(&list, 0, sizeof(list));
+    if (p->status == DB_OK && take_keyword(p, "options")) foreign_option_list(p, &list, 0);
+    if (p->status != DB_OK) return;
+    p->status = db_foreign_server(s->db, s->foreign_parent, &file);
+    if (p->status == DB_OK && file < 0) {
+        sprintf(message, "server \"%.60s\" does not exist", s->foreign_parent);
+        p->status = db_fail_state(s->db, "42704", DB_NOT_FOUND, p->start, message);
+    }
+    if (p->status == DB_OK && file) foreign_file_options(p, &list, &s->foreign_options, &s->foreign_file);
+    if (p->status == DB_OK) s->foreign_written = foreign_written(p, &list);
+}
+
+/* ALTER FOREIGN TABLE t OPTIONS ([ADD | SET | DROP] ...): the file or how
+ * it is read changes. */
+static void foreign_table_options(parser_t *p)
+{
+    foreign_list_t list;
+    db_stmt_t *s;
+    char *server, *written;
+    int file;
+    s = p->stmt;
+    p->status = db_foreign_table_options(s->db, s->table_name, &server, &written);
+    if (p->status != DB_OK) return;
+    s->foreign_parent = server ? db_arena_copy(s, server, strlen(server)) : NULL;
+    foreign_stored(p, written, &list);
+    db_free(s->db, server);
+    db_free(s->db, written);
+    if (p->status == DB_OK && server && !s->foreign_parent) p->status = db_alloc_error(s->db);
+    if (p->status == DB_OK) foreign_option_list(p, &list, 1);
+    if (p->status == DB_OK) p->status = db_foreign_server(s->db, s->foreign_parent ? s->foreign_parent : "", &file);
+    if (p->status == DB_OK && file > 0) foreign_file_options(p, &list, &s->foreign_options, &s->foreign_file);
+    if (p->status == DB_OK) s->foreign_written = foreign_written(p, &list);
+    s->kind = ST_FOREIGN;
+    s->foreign_action = 3;
+    s->foreign_kind = "TABLE";
+    s->foreign_name = s->table_name;
+}
+
+/* CREATE FOREIGN DATA WRAPPER, CREATE SERVER, CREATE USER MAPPING and their
+ * DROP; ALTER SERVER and ALTER USER MAPPING ... OPTIONS. */
+static void foreign_statement(parser_t *p, int action, const char *kind)
+{
+    foreign_list_t list;
+    db_stmt_t *s;
+    char *written;
+    s = p->stmt;
+    s->kind = ST_FOREIGN;
+    s->foreign_action = action;
+    s->foreign_kind = kind;
+    memset(&list, 0, sizeof(list));
+    if (action != 3 && take_keyword(p, "if")) {
+        if (action == 1) {
+            expect_keyword(p, "not");
+            s->if_not_exists = 1;
+        } else s->if_exists = 1;
+        expect_keyword(p, "exists");
+    }
+    if (!strcmp(kind, "MAPPING")) {
+        /* FOR user SERVER server: named user@server. */
+        text_buffer_t name;
+        char *user, *server;
+        expect_keyword(p, "for");
+        if (take_keyword(p, "current_user") || take_keyword(p, "user") || take_keyword(p, "session_user") ||
+            take_keyword(p, "current_role"))
+            user = (char *)db_current_user(s->db);
+        else if (take_keyword(p, "public")) user = "PUBLIC";
+        else user = identifier(p);
+        expect_keyword(p, "server");
+        server = identifier(p);
+        if (p->status != DB_OK) return;
+        memset(&name, 0, sizeof(name));
+        name.db = s->db;
+        text_put(&name, user ? user : "");
+        text_put(&name, "@");
+        text_put(&name, server);
+        s->foreign_name = name.failed ? NULL : db_arena_copy(s, name.data, name.size);
+        db_free(name.db, name.data);
+        if (!s->foreign_name) { p->status = db_alloc_error(s->db); return; }
+        s->foreign_parent = server;
+    } else {
+        s->foreign_name = identifier(p);
+        if (p->status != DB_OK) return;
+    }
+    if (action == 2) {
+        if (!take_keyword(p, "cascade")) take_keyword(p, "restrict");
+        else s->drop_behavior = DROP_CASCADE;
+        return;
+    }
+    if (action == 3) {
+        /* ALTER: the options kept, changed. */
+        p->status = db_foreign_options(s->db, kind, s->foreign_name, &written);
+        if (p->status != DB_OK) return;
+        foreign_stored(p, written, &list);
+        db_free(s->db, written);
+        if (p->status != DB_OK) return;
+    }
+    while (p->status == DB_OK && p->token == TK_NAME) {
+        if (action == 1 && strcmp(kind, "MAPPING") && (take_keyword(p, "handler") || take_keyword(p, "validator"))) {
+            char *function;
+            function = identifier(p);
+            if (function && !strcmp(kind, "WRAPPER") && !s->foreign_handler && strstr(function, "handler"))
+                s->foreign_handler = function;
+        } else if (action == 1 && !strcmp(kind, "WRAPPER") && take_keyword(p, "no")) {
+            if (!take_keyword(p, "handler")) expect_keyword(p, "validator");
+        } else if (action == 1 && (keyword(p, "type") || keyword(p, "version")) && !strcmp(kind, "SERVER")) {
+            advance(p);
+            if (p->token == TK_STRING) advance(p);
+            else parse_fail(p, DB_SYNTAX, "expected a character string");
+        } else if (action == 1 && !strcmp(kind, "SERVER") && take_keyword(p, "foreign")) {
+            expect_keyword(p, "data");
+            expect_keyword(p, "wrapper");
+            s->foreign_parent = identifier(p);
+        } else if (take_keyword(p, "options")) foreign_option_list(p, &list, action == 3);
+        else break;
+    }
+    if (p->status == DB_OK && action == 1 && !strcmp(kind, "SERVER") && !s->foreign_parent)
+        parse_fail(p, DB_SYNTAX, "a server needs FOREIGN DATA WRAPPER");
+    if (p->status == DB_OK) s->foreign_written = foreign_written(p, &list);
+}
+
+/* CREATE EXTENSION [IF NOT EXISTS] name [WITH] [SCHEMA s] [VERSION v]
+ * [CASCADE], and DROP EXTENSION: file_fdw is the file wrapper; the others
+ * named here are built in already. */
+static void extension_statement(parser_t *p, int create)
+{
+    static const char *const built_in[] = {
+        "plpgsql", "pgcrypto", "uuid-ossp", "vector", "pgvector", "citext", "unaccent", "fuzzystrmatch",
+        "btree_gin", "btree_gist", "pg_stat_statements", "tablefunc", "intarray", "pg_trgm"
+    };
+    db_stmt_t *s;
+    char *name, message[120];
+    size_t i;
+    int exists;
+    s = p->stmt;
+    exists = 0;
+    if (take_keyword(p, "if")) {
+        if (create) expect_keyword(p, "not");
+        expect_keyword(p, "exists");
+        exists = 1;
+    }
+    if (p->token == TK_STRING && !p->binary) {
+        size_t size;
+        name = string_literal(p, &size);
+    } else name = identifier(p);
+    if (p->status != DB_OK) return;
+    if (create) {
+        take_keyword(p, "with");
+        while (p->status == DB_OK && p->token == TK_NAME) {
+            if (take_keyword(p, "schema")) identifier(p);
+            else if (take_keyword(p, "version")) {
+                if (p->token == TK_STRING || p->token == TK_NAME) advance(p);
+            } else if (!take_keyword(p, "cascade")) break;
+        }
+    } else {
+        while (p->status == DB_OK && p->token == TK_COMMA) { advance(p); identifier(p); }
+        if (take_keyword(p, "cascade")) s->drop_behavior = DROP_CASCADE;
+        else take_keyword(p, "restrict");
+    }
+    if (p->status != DB_OK) return;
+    if (!strcmp(name, "file_fdw")) {
+        /* Its wrapper, which a DROP takes with its servers and tables. */
+        s->kind = ST_FOREIGN;
+        s->foreign_action = create ? 1 : 2;
+        s->foreign_kind = "WRAPPER";
+        s->foreign_name = name;
+        s->foreign_handler = "file_fdw_handler";
+        s->if_not_exists = create && exists;
+        s->if_exists = !create && exists;
+        return;
+    }
+    for (i = 0; i < sizeof(built_in) / sizeof(built_in[0]) && strcmp(name, built_in[i]); i++) {}
+    if (i == sizeof(built_in) / sizeof(built_in[0]) && create) {
+        sprintf(message, "extension \"%.60s\" is not available", name);
+        p->status = db_fail_state(s->db, "0A000", DB_SYNTAX, p->start, message);
+        return;
+    }
+    s->kind = ST_MAINTENANCE;
+    s->cursor_flags = 3;
 }
 
 /* COPY table [(columns)] FROM 'file' [[WITH] (options)] [WHERE condition]
@@ -18270,6 +19088,28 @@ static void show_statement(parser_t *p)
         offset = p->start;
         name = relation_name(p, NULL);
         if (p->status != DB_OK) return;
+        if (!view && db_partitions_present(p->stmt->db)) {
+            /* A partition: CREATE TABLE ... PARTITION OF, not its view. */
+            db_sql_text_t ddl;
+            int partition;
+            memset(&ddl, 0, sizeof(ddl));
+            ddl.db = p->stmt->db;
+            partition = 0;
+            p->status = db_partition_show(p->stmt->db, name, &ddl, &partition);
+            if (p->status == DB_OK && partition) {
+                if (ddl.failed) p->status = db_alloc_error(p->stmt->db);
+                else {
+                    text_put(&b, "SELECT ");
+                    text_quoted(&b, db_bare_name(name), '\'');
+                    text_put(&b, " AS \"Table\", ");
+                    text_quoted(&b, ddl.data, '\'');
+                    text_put(&b, " AS \"Create Table\"");
+                }
+            }
+            db_free(ddl.db, ddl.data);
+            if (p->status != DB_OK) return;
+            if (partition) goto shown;
+        }
         key = name;
         found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
         if (!found || (*found)->sequence || db_is_function(*found) || db_is_trigger(*found) ||
@@ -18301,6 +19141,7 @@ static void show_statement(parser_t *p)
             db_free(ddl.db, ddl.data);
             if (p->status != DB_OK) return;
         }
+    shown: ;
     } else if (take_keyword(p, "search_path") || take_keyword(p, "schema")) {
         text_put(&b, "SELECT CURRENT_SCHEMA AS search_path");
     } else if (take_keyword(p, "server_version")) {
@@ -18419,6 +19260,12 @@ static void parse_statement(parser_t *pp)
         take_keyword(&p,"table");
         stmt->kind = ST_TRUNCATE;
         stmt->table_name = relation_name(&p, NULL);
+        foreign_refuse(&p, "truncate");
+        if (p.status == DB_OK && db_is_partition(stmt->db, stmt->table_name)) {
+            /* A partition's rows are its parent's within its bound. */
+            stmt->kind = ST_PARTITION;
+            stmt->partition_action = DB_PARTITION_TRUNCATE;
+        }
         if (p.status == DB_OK) db_require(stmt, stmt->table_name, NULL, PRIV_DELETE);
         if (take_keyword(&p,"continue")) expect_keyword(&p,"identity");
         else if (take_keyword(&p,"restart")) {
@@ -18428,6 +19275,17 @@ static void parse_statement(parser_t *pp)
     }
     else if (!stmt->explain_only && take_keyword(&p, "drop")) {
         if (take_keyword(&p, "policy")) policy_statement(&p, 3);
+        else if (keyword(&p, "foreign") && followed_by(&p, TK_END, "data")) {
+            advance(&p);
+            advance(&p);
+            expect_keyword(&p, "wrapper");
+            if (p.status == DB_OK) foreign_statement(&p, 2, "WRAPPER");
+        } else if (take_keyword(&p, "server")) foreign_statement(&p, 2, "SERVER");
+        else if (keyword(&p, "user") && followed_by(&p, TK_END, "mapping")) {
+            advance(&p);
+            advance(&p);
+            foreign_statement(&p, 2, "MAPPING");
+        } else if (take_keyword(&p, "extension")) extension_statement(&p, 0);
         else if (take_keyword(&p, "index")) {
             stmt->kind = ST_DROP_INDEX;
             if (take_keyword(&p, "if")) {
@@ -18482,13 +19340,61 @@ static void parse_statement(parser_t *pp)
             stmt->drop_view = stmt->drop_function || stmt->drop_trigger || stmt->drop_domain ||
                               stmt->drop_assertion || take_keyword(&p, "view");
             if (!stmt->drop_view) stmt->drop_sequence = take_keyword(&p, "sequence");
-            if (!stmt->drop_view && !stmt->drop_sequence) expect_keyword(&p, "table");
+            if (!stmt->drop_view && !stmt->drop_sequence) {
+                stmt->foreign_table = take_keyword(&p, "foreign");
+                expect_keyword(&p, "table");
+            }
             stmt->kind = ST_DROP;
             if (take_keyword(&p, "if")) {
                 expect_keyword(&p, "exists");
                 stmt->if_exists = 1;
             }
             stmt->table_name = relation_name(&p, NULL);
+            if (p.status == DB_OK && p.token == TK_COMMA && !stmt->drop_function && !stmt->drop_trigger &&
+                !stmt->drop_domain && !stmt->drop_assertion) {
+                /* DROP TABLE a, b, ...: each in turn, all or nothing. */
+                char *names[DB_MAX_COLUMNS];
+                size_t n;
+                n = 0;
+                names[n++] = stmt->table_name;
+                while (p.status == DB_OK && p.token == TK_COMMA) {
+                    advance(&p);
+                    if (n == DB_MAX_COLUMNS) { parse_fail(&p, DB_LIMIT, "too many names"); break; }
+                    names[n++] = relation_name(&p, NULL);
+                }
+                stmt->drop_list = p.status == DB_OK ? (char **)db_arena_alloc(stmt, n * sizeof(char *)) : NULL;
+                if (p.status == DB_OK && !stmt->drop_list) p.status = db_alloc_error(stmt->db);
+                if (p.status == DB_OK) {
+                    memcpy(stmt->drop_list, names, n * sizeof(char *));
+                    stmt->drop_list_count = n;
+                    stmt->kind = ST_DROP_LIST;
+                    stmt->drop_verb = stmt->foreign_table ? "FOREIGN TABLE" : stmt->drop_view ? "VIEW" :
+                                      stmt->drop_sequence ? "SEQUENCE" : "TABLE";
+                }
+            } else if (p.status == DB_OK && !stmt->drop_view && !stmt->drop_sequence &&
+                (stmt->foreign_table || db_foreign_present(stmt->db))) {
+                /* DROP FOREIGN TABLE for foreign tables, DROP TABLE for the others. */
+                const char *key;
+                char message[160];
+                int foreign;
+                key = stmt->table_name;
+                stmt->db->resolved_names++;
+                foreign = db_is_foreign_table(stmt->db, key);
+                if (foreign != stmt->foreign_table && ds_rh_map_contains(&stmt->db->catalog, &key)) {
+                    sprintf(message, foreign ? "\"%.60s\" is not a table; use DROP FOREIGN TABLE" :
+                            "\"%.60s\" is not a foreign table", db_bare_name(key));
+                    p.status = db_fail_state(stmt->db, "42809", DB_TYPE, p.start, message);
+                }
+            }
+            if (p.status == DB_OK && stmt->kind == ST_DROP && !stmt->drop_view && !stmt->drop_sequence &&
+                db_partitions_present(stmt->db)) {
+                /* DROP TABLE of a partition deletes its rows; of a
+                 * partitioned table, its partitions go with it. */
+                if (db_is_partition(stmt->db, stmt->table_name)) {
+                    stmt->kind = ST_PARTITION;
+                    stmt->partition_action = DB_PARTITION_DROP;
+                } else if (db_is_partitioned(stmt->db, stmt->table_name)) stmt->drop_partitions = 1;
+            }
             if (p.status == DB_OK && stmt->drop_function && !stmt->drop_specific && p.token == TK_LPAREN) {
                 /* name (types): the overload with these parameters (T341). */
                 advance(&p);
@@ -18531,16 +19437,65 @@ static void parse_statement(parser_t *pp)
         else if (take_keyword(&p, "domain")) alter_domain(&p);
         else if (take_keyword(&p, "type")) alter_type(&p);
         else if (take_keyword(&p, "role")) alter_role(&p, 0);
-        else if (take_keyword(&p, "user")) alter_role(&p, 1);
+        else if (keyword(&p, "user") && followed_by(&p, TK_END, "mapping")) {
+            advance(&p);
+            advance(&p);
+            foreign_statement(&p, 3, "MAPPING");
+        } else if (take_keyword(&p, "user")) alter_role(&p, 1);
+        else if (take_keyword(&p, "server")) foreign_statement(&p, 3, "SERVER");
+        else if (keyword(&p, "foreign") && followed_by(&p, TK_END, "data")) {
+            advance(&p);
+            advance(&p);
+            expect_keyword(&p, "wrapper");
+            if (p.status == DB_OK) foreign_statement(&p, 3, "WRAPPER");
+        }
         else if (take_keyword(&p, "sequence")) {
             stmt->kind = ST_ALTER_SEQUENCE;
             stmt->table_name = relation_name(&p, NULL);
             stmt->sequence_def = new_sequence_def(&p);
             if (stmt->sequence_def) sequence_options(&p, stmt->sequence_def, 1, 0);
         } else {
+        int foreign;
+        foreign = take_keyword(&p, "foreign");
         expect_keyword(&p, "table");
+        if (foreign && take_keyword(&p, "if")) {
+            expect_keyword(&p, "exists");
+            stmt->if_exists = 1;
+        }
         stmt->table_name = relation_name(&p, NULL);
-        if (row_security_follows(&p)) alter_row_security(&p);
+        if (p.status == DB_OK && foreign && !db_is_foreign_table(stmt->db, stmt->table_name)) {
+            char message[160];
+            sprintf(message, "\"%.60s\" is not a foreign table", db_bare_name(stmt->table_name));
+            p.status = db_fail_state(stmt->db, "42809", DB_TYPE, p.start, message);
+        }
+        if (p.status == DB_OK && foreign && keyword(&p, "options")) {
+            advance(&p);
+            foreign_table_options(&p);
+        } else if ((keyword(&p, "attach") || keyword(&p, "detach")) && followed_by(&p, TK_END, "partition")) {
+            /* ALTER TABLE parent {ATTACH PARTITION t {FOR VALUES ... |
+             * DEFAULT} | DETACH PARTITION t [CONCURRENTLY | FINALIZE]}. */
+            int attach;
+            attach = take_keyword(&p, "attach");
+            if (!attach) advance(&p);
+            advance(&p);
+            stmt->kind = ST_PARTITION;
+            stmt->partition_action = attach ? DB_PARTITION_ATTACH : DB_PARTITION_DETACH;
+            stmt->partition_parent = stmt->table_name;
+            stmt->table_name = relation_name(&p, NULL);
+            if (p.status == DB_OK && attach) partition_bound(&p);
+            else if (p.status == DB_OK && !take_keyword(&p, "concurrently")) take_keyword(&p, "finalize");
+        } else if ((keyword(&p, "drop") || keyword(&p, "truncate")) && followed_by(&p, TK_END, "partition")) {
+            /* MySQL's ALTER TABLE t {DROP | TRUNCATE} PARTITION p. */
+            int drop;
+            drop = take_keyword(&p, "drop");
+            if (!drop) advance(&p);
+            advance(&p);
+            stmt->kind = ST_PARTITION;
+            stmt->partition_action = drop ? DB_PARTITION_DROP : DB_PARTITION_TRUNCATE;
+            stmt->mysql_partition_name = identifier(&p);
+            if (p.status == DB_OK && p.token == TK_COMMA)
+                p.status = db_fail_state(stmt->db, "0A000", DB_SYNTAX, p.start, "one partition at a time");
+        } else if (row_security_follows(&p)) alter_row_security(&p);
         else if (keyword(&p, "add") || keyword(&p, "drop") || keyword(&p, "alter") ||
             ((keyword(&p, "disable") || keyword(&p, "enable")) && followed_by(&p, TK_END, "keys")))
             alter_columns(&p);
@@ -18588,9 +19543,25 @@ static void parse_statement(parser_t *pp)
         }
         else if (take_keyword(&p, "schema") || take_keyword(&p, "database")) create_schema(&p);
         else if (take_keyword(&p, "role")) role_statement(&p, 0);
-        else if (take_keyword(&p, "user")) role_statement_as(&p, 0, 1);
+        else if (keyword(&p, "user") && followed_by(&p, TK_END, "mapping")) {
+            advance(&p);
+            advance(&p);
+            foreign_statement(&p, 1, "MAPPING");
+        } else if (take_keyword(&p, "user")) role_statement_as(&p, 0, 1);
         else if (take_keyword(&p, "collation")) collation_statement(&p, 1);
         else if (take_keyword(&p, "policy")) policy_statement(&p, 1);
+        else if (keyword(&p, "foreign") && followed_by(&p, TK_END, "data")) {
+            advance(&p);
+            advance(&p);
+            expect_keyword(&p, "wrapper");
+            if (p.status == DB_OK) foreign_statement(&p, 1, "WRAPPER");
+        } else if (keyword(&p, "foreign") && followed_by(&p, TK_END, "table")) {
+            /* CREATE FOREIGN TABLE: a table's columns, its file's rows. */
+            advance(&p);
+            stmt->foreign_table = 1;
+            create_table(&p);
+        } else if (take_keyword(&p, "server")) foreign_statement(&p, 1, "SERVER");
+        else if (take_keyword(&p, "extension")) extension_statement(&p, 1);
         else if (take_keyword(&p, "recursive")) {
             expect_keyword(&p, "view");
             if (p.status == DB_OK) create_view(&p, 1);

@@ -2311,6 +2311,69 @@ static db_status_t policies_follow(db_stmt_t *stmt)
     return stmt->new_name ? db_policy_follow(stmt->db, stmt->table_name, stmt->new_name) : DB_OK;
 }
 
+/* CREATE TABLE ... PARTITION BY, and DROP, RENAME and column changes of
+ * a partitioned table or a partition. */
+static int partitions_need(db_stmt_t *stmt)
+{
+    if (stmt->kind == ST_CREATE) return stmt->partition_strategy != NULL;
+    if (stmt->kind != ST_DROP && stmt->kind != ST_RENAME_TABLE && stmt->kind != ST_ADD_COLUMN &&
+        stmt->kind != ST_DROP_COLUMN && stmt->kind != ST_RENAME_COLUMN && stmt->kind != ST_ALTER_COLUMN)
+        return 0;
+    return stmt->table_name && db_partitions_present(stmt->db) &&
+           (db_is_partitioned(stmt->db, stmt->table_name) ||
+            (stmt->kind == ST_RENAME_TABLE && db_is_partition(stmt->db, stmt->table_name)));
+}
+
+/* DROP TABLE a, b, ...: each as DROP TABLE name would, as the session. */
+static db_status_t drop_list(db_stmt_t *stmt)
+{
+    db_sql_text_t b;
+    db_status_t status;
+    size_t i;
+    memset(&b, 0, sizeof(b));
+    b.db = stmt->db;
+    status = DB_OK;
+    for (i = 0; i < stmt->drop_list_count && status == DB_OK; i++) {
+        b.size = 0;
+        db_sql_put(&b, "DROP ");
+        db_sql_put(&b, stmt->drop_verb);
+        db_sql_put(&b, stmt->if_exists ? " IF EXISTS " : " ");
+        db_sql_qualified(&b, stmt->drop_list[i]);
+        if (stmt->drop_behavior == DROP_CASCADE) db_sql_put(&b, " CASCADE");
+        else if (stmt->drop_behavior == DROP_RESTRICT) db_sql_put(&b, " RESTRICT");
+        status = b.failed ? db_alloc_error(stmt->db) : db_sql_run(stmt->db, b.data, 0, NULL, NULL);
+    }
+    db_free(stmt->db, b.data);
+    return status;
+}
+
+/* CREATE and DROP FOREIGN TABLE, and RENAME of a foreign table. */
+static int foreign_need(db_stmt_t *stmt)
+{
+    if (stmt->kind == ST_CREATE || stmt->kind == ST_DROP) return stmt->foreign_table;
+    return stmt->kind == ST_RENAME_TABLE && db_foreign_present(stmt->db) &&
+           db_is_foreign_table(stmt->db, stmt->table_name);
+}
+
+static db_status_t foreign_follow(db_stmt_t *stmt)
+{
+    db_table_t **found;
+    const char *key;
+    if (stmt->kind == ST_CREATE) {
+        /* Its file's rows are the table's: no key can hold for them. */
+        if (!db_is_owner_user(db_current_user(stmt->db)))
+            return db_fail_state(stmt->db, "42501", DB_DENIED, 0, "only the database owner can create foreign tables");
+        key = stmt->table_name;
+        found = (db_table_t **)ds_rh_map_get(&stmt->db->catalog, &key);
+        if (found && (db_has_primary(*found) || ds_vec_size(&(*found)->uniques) ||
+                      ds_vec_size(&(*found)->foreign_keys)))
+            return db_fail_state(stmt->db, "42809", DB_TYPE, 0,
+                                 "primary key, unique and foreign key constraints are not supported on foreign tables");
+        if (!found) return DB_OK;
+    }
+    return db_foreign_follow(stmt);
+}
+
 static int on_update_need(db_stmt_t *stmt)
 {
     return (stmt->on_update_count && (stmt->kind == ST_CREATE || stmt->kind == ST_ADD_COLUMN)) ||
@@ -4484,12 +4547,14 @@ static char *schema_object_drop(db_t *db, const db_table_t *t)
     verb = db_is_trigger(t) ? "DROP TRIGGER " : db_is_assertion(t) ? "DROP ASSERTION " :
            db_is_module(t) ? "DROP MODULE " : db_is_procedure(t) ? "DROP PROCEDURE " :
            db_is_function(t) ? "DROP FUNCTION " : db_is_domain(t) ? "DROP DOMAIN " :
-           t->sequence ? "DROP SEQUENCE " : t->view_text ? "DROP VIEW " : "DROP TABLE ";
+           t->sequence ? "DROP SEQUENCE " : t->view_text ? "DROP VIEW " :
+           db_is_foreign_table(db, t->name) ? "DROP FOREIGN TABLE " : "DROP TABLE ";
     sql = (char *)db_alloc(db, strlen(verb) + 2 * strlen(t->name) + 16);
     if (!sql) return NULL;
     strcpy(sql, verb);
     quoted(sql + strlen(sql), t->name);
-    if (!strcmp(verb, "DROP VIEW ") || !strcmp(verb, "DROP TABLE ")) strcat(sql, " CASCADE");
+    if (!strcmp(verb, "DROP VIEW ") || !strcmp(verb, "DROP TABLE ") || !strcmp(verb, "DROP FOREIGN TABLE "))
+        strcat(sql, " CASCADE");
     return sql;
 }
 
@@ -7347,7 +7412,8 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
             return DB_OK;
         }
     } else if (stmt->kind == ST_MATVIEW || stmt->kind == ST_COMMENT || stmt->kind == ST_COLLATION ||
-               stmt->kind == ST_POLICY) {
+               stmt->kind == ST_POLICY || stmt->kind == ST_PARTITION || stmt->kind == ST_FOREIGN ||
+               stmt->kind == ST_DROP_LIST) {
         /* Its statements commit or roll back together. */
         size_t mark;
         int implicit;
@@ -7355,7 +7421,9 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         mark = ds_vec_size(&stmt->db->journal);
         status = stmt->kind == ST_COMMENT ? db_comment(stmt) :
                  stmt->kind == ST_COLLATION ? db_collation_statement(stmt) :
-                 stmt->kind == ST_POLICY ? db_policy(stmt) : db_matview(stmt);
+                 stmt->kind == ST_POLICY ? db_policy(stmt) : stmt->kind == ST_PARTITION ? db_partition(stmt) :
+                 stmt->kind == ST_FOREIGN ? db_foreign(stmt) : stmt->kind == ST_DROP_LIST ? drop_list(stmt) :
+                 db_matview(stmt);
         status = end_implicit(stmt->db, implicit, mark, status);
     } else if (stmt->kind == ST_COPY_OUT) status = db_copy_write(stmt);
     else if (stmt->kind >= ST_BEGIN) status = db_control(stmt);
@@ -7368,23 +7436,32 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         status = stmt->returning ? batch_create(stmt) : DB_OK;
         if (status == DB_OK && stmt->probe_query) status = probe_query(stmt);
         if (status == DB_OK && (grants_need(stmt) || db_comment_need(stmt) || on_update_need(stmt) ||
-                                policies_need(stmt))) {
-            /* The change and its grants', comments', policies' and
-             * triggers', all or nothing. */
+                                policies_need(stmt) || partitions_need(stmt) || foreign_need(stmt))) {
+            /* The change and its grants', comments', policies', triggers'
+             * and partitions', all or nothing. */
             size_t mark;
-            int implicit, grants, comments, triggers, policies;
+            int implicit, grants, comments, triggers, policies, partitions, foreign;
             grants = grants_need(stmt);
             comments = db_comment_need(stmt);
             triggers = on_update_need(stmt);
             policies = policies_need(stmt);
+            partitions = partitions_need(stmt);
+            foreign = foreign_need(stmt);
             implicit = begin_implicit(stmt->db);
             mark = ds_vec_size(&stmt->db->journal);
-            status = execute_write(stmt);
+            status = DB_OK;
+            /* A partitioned table's partitions (views of it) go first. */
+            if (stmt->kind == ST_DROP && stmt->drop_partitions)
+                status = db_partition_drop_views(stmt->db, stmt->table_name);
+            if (status == DB_OK) status = execute_write(stmt);
             if (status == DB_OK && grants) status = grants_follow(stmt);
             if (status == DB_OK && comments) status = db_comment_follow(stmt);
             if (status == DB_OK && triggers && stmt->on_update_count) status = on_update_follow(stmt);
             if (status == DB_OK && triggers && stmt->deferred_key_count) status = defer_keys(stmt);
             if (status == DB_OK && policies) status = policies_follow(stmt);
+            if (status == DB_OK && partitions)
+                status = stmt->kind == ST_CREATE ? db_partition_table(stmt) : db_partition_follow(stmt);
+            if (status == DB_OK && foreign) status = foreign_follow(stmt);
             status = end_implicit(stmt->db, implicit, mark, status);
         } else if (status == DB_OK) status = execute_write(stmt);
         if (stmt->sources) release_guard(stmt);

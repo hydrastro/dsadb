@@ -3910,7 +3910,7 @@ static db_status_t compile_checks(db_stmt_t *s, db_expr_t **exprs)
         if (status == DB_OK && ds_vec_push(&s->checks, &entry) != DS_OK) status = db_alloc_error(s->db);
     }
     for (i = 0; status == DB_OK && i < s->view_check_count; i++) {
-        entry.view_option = s->view_checks[i].policy ? 3 : 1;
+        entry.view_option = s->view_checks[i].policy == 2 ? 4 : s->view_checks[i].policy ? 3 : 1;
         entry.name = s->view_checks[i].view;
         s->binding_row = 1;
         status = program_new(s, s->view_checks[i].cond, &entry.program, 0, 0);
@@ -4013,9 +4013,11 @@ db_status_t db_compile(db_stmt_t *s)
         s->plan = "CALL";
         return db_call_prepare(s);
     }
-    if (s->kind == ST_MATVIEW || s->kind == ST_COMMENT || s->kind == ST_COLLATION || s->kind == ST_POLICY) {
+    if (s->kind == ST_MATVIEW || s->kind == ST_COMMENT || s->kind == ST_COLLATION || s->kind == ST_POLICY ||
+        s->kind == ST_PARTITION || s->kind == ST_FOREIGN || s->kind == ST_DROP_LIST) {
         s->plan = s->kind == ST_COMMENT ? "COMMENT" : s->kind == ST_COLLATION ? "COLLATION" :
-                  s->kind == ST_POLICY ? "POLICY" : "MATERIALIZED VIEW";
+                  s->kind == ST_POLICY ? "POLICY" : s->kind == ST_PARTITION ? "PARTITION" :
+                  s->kind == ST_FOREIGN ? "FOREIGN DATA" : s->kind == ST_DROP_LIST ? "DROP" : "MATERIALIZED VIEW";
         return DB_OK;
     }
     if (s->kind >= ST_BEGIN) {

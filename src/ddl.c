@@ -202,7 +202,8 @@ db_status_t db_table_ddl(db_t *db, const char *key, const db_table_t *t, db_sql_
     width = ds_vec_size(&t->columns);
     versioned = db_versioned(t, &start, &end);
     db_sql_put(b, t->temporary == 1 ? "CREATE GLOBAL TEMPORARY TABLE " : t->temporary == 2 ?
-               "CREATE LOCAL TEMPORARY TABLE " : t->temporary ? "CREATE TEMPORARY TABLE " : "CREATE TABLE ");
+               "CREATE LOCAL TEMPORARY TABLE " : t->temporary ? "CREATE TEMPORARY TABLE " :
+               db_is_foreign_table(db, key) ? "CREATE FOREIGN TABLE " : "CREATE TABLE ");
     put_key(b, key);
     db_sql_put(b, " (");
     for (i = 0; i < width; i++) {
@@ -316,6 +317,9 @@ db_status_t db_table_ddl(db_t *db, const char *key, const db_table_t *t, db_sql_
     }
     db_sql_put(b, "\n)");
     if (versioned) db_sql_put(b, " WITH SYSTEM VERSIONING");
+    status = db_partition_clause(db, key, b);
+    if (status == DB_OK && db_foreign_present(db)) status = db_foreign_ddl(db, key, b);
+    if (status != DB_OK) return status;
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(const db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
         if (!u->index) continue;

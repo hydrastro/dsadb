@@ -387,12 +387,21 @@ db_status_t db_check_row(db_stmt_t *s, const db_value_t *row)
         status = db_eval(s, check->program, row, &result);
         if (status != DB_OK) return status;
         if (check->view_option && (result.type == DB_NULL || !result.u.basic.integer)) {
+            if (check->view_option == 4) {
+                sprintf(message, "no partition of relation %.48s found for row", check->name);
+                return db_fail_state(s->db, "23514", DB_CONSTRAINT, 0, message);
+            }
             if (check->view_option == 3) {
                 sprintf(message, "new row violates row-level security policy for table %.48s", check->name);
                 return db_fail_state(s->db, "42501", DB_DENIED, 0, message);
             }
             if (check->view_option == 2) sprintf(message, "period %.63s must start before it ends", check->name);
-            else sprintf(message, "new row violates WITH CHECK OPTION of view %.48s", check->name);
+            else if (db_partitions_present(s->db) && db_is_partition(s->db, check->name)) {
+                /* A partition's view: its bound, as PostgreSQL words it. */
+                sprintf(message, "new row for relation %.48s violates partition constraint",
+                        db_bare_name(check->name));
+                return db_fail_state(s->db, "23514", DB_CONSTRAINT, 0, message);
+            } else sprintf(message, "new row violates WITH CHECK OPTION of view %.48s", check->name);
             return db_fail(s->db, DB_CONSTRAINT, 0, message);
         }
         if (result.type != DB_NULL && !result.u.basic.integer) {

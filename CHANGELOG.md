@@ -1,3 +1,60 @@
+# 0.99.12 — Partitioned tables, foreign tables
+
+- Partitioned tables, PostgreSQL's: `CREATE TABLE t (...) PARTITION BY
+  {RANGE | LIST | HASH} (columns)`, `CREATE TABLE p PARTITION OF t FOR
+  VALUES FROM (...) TO (...)` (MINVALUE and MAXVALUE, several columns),
+  `FOR VALUES IN (..., NULL)`, `FOR VALUES WITH (MODULUS m, REMAINDER
+  r)` and `DEFAULT`; `ALTER TABLE t ATTACH PARTITION p FOR VALUES ...`
+  and `DETACH PARTITION p`; DROP TABLE and TRUNCATE of a partition. The
+  partitioned table holds every partition's rows and a partition is a
+  view of them within its bound, so a query reads either; rows written
+  to the table must fall in a partition (23514, "no partition of
+  relation ... found for row") unless a DEFAULT partition takes the rest,
+  and rows written through a partition must stay within its bound (an
+  UPDATE through the table moves rows between partitions). Overlapping
+  bounds, empty ranges, a second DEFAULT and hash moduli that do not
+  divide one another are refused (42P17). DETACH makes the partition a
+  table of its own with its rows; ATTACH checks a table's rows against
+  the bound and moves them in. A column added to the partitioned table
+  appears in its partitions; RENAME carries them; DROP TABLE drops them.
+  MySQL's `PARTITION BY RANGE [COLUMNS] (expression) (PARTITION p VALUES
+  LESS THAN (...) | LESS THAN MAXVALUE, ...)`, `LIST [COLUMNS]` with
+  `VALUES IN`, `HASH` and `KEY ... PARTITIONS n` load as written (their
+  bounds are kept; their partitions are not views), with `ALTER TABLE t
+  {DROP | TRUNCATE} PARTITION p`. SHOW CREATE TABLE shows a partitioned
+  table's PARTITION BY and a partition's PARTITION OF.
+  tests/partitions.py compares random partitions and writes with a
+  model.
+- SQL/MED foreign tables over files, PostgreSQL's file_fdw: `CREATE
+  EXTENSION file_fdw` (or `CREATE FOREIGN DATA WRAPPER file_fdw`),
+  `CREATE SERVER s FOREIGN DATA WRAPPER file_fdw`, `CREATE FOREIGN TABLE
+  t (columns) SERVER s OPTIONS (filename '...', format 'csv', header
+  'true', delimiter, quote, escape, null, encoding, on_error)`. A foreign
+  table reads its file, with COPY's reader, each time a statement reads
+  it, so a query, a join, a view or an `INSERT ... SELECT` sees the
+  file as it is then; writes are refused (0A000). The options are
+  checked when the table is made (HV002, HV00D, 22023); `ALTER FOREIGN
+  TABLE t OPTIONS (ADD | SET | DROP ...)` changes them, and `ALTER
+  SERVER` and `ALTER USER MAPPING` theirs. `CREATE USER MAPPING`, `DROP
+  ... [CASCADE]` of wrappers, servers, mappings and foreign tables
+  (2BP01 without CASCADE when something depends on it), SHOW CREATE TABLE
+  (`CREATE FOREIGN TABLE ... SERVER ... OPTIONS (...)`) and
+  information_schema.tables (`FOREIGN`). Only the database owner makes
+  wrappers, servers and foreign tables; a user granted SELECT on one
+  reads it. Tables of another wrapper's servers are kept but not read
+  (55000). `CREATE EXTENSION` of extensions whose features are built in
+  (pgcrypto, uuid-ossp, vector, citext, pg_trgm, ...) does nothing.
+  tests/foreign_tables.py compares random files and options with a
+  model.
+- `DROP TABLE a, b, ...` (and VIEW, SEQUENCE, FOREIGN TABLE): each name
+  in turn, all or nothing.
+- Typed literals `TIMESTAMP WITH TIME ZONE '...'`, `TIME WITH TIME ZONE
+  '...'`, `TIMESTAMP WITHOUT TIME ZONE '...'`, and PostgreSQL's
+  `TIMESTAMPTZ '...'` and `TIMETZ '...'`.
+- A statement prepared inside a transaction that is rolled back is
+  prepared again when it reads policies or partitions the rollback took
+  back.
+
 # 0.99.11 — Row-level security, SQLite and MySQL triggers, newer compilers
 
 - Builds with newer GCC (14 and 15, as NixOS has them): TO_DATE read a

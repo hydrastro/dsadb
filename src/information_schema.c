@@ -1484,6 +1484,10 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
                 /* Not the standard's: its rows can only be refreshed. */
                 v[3] = text_value("MATERIALIZED VIEW");
                 updatable = 0;
+            } else if (!table->view_text && !table->temporary && db_is_foreign_table(db, table->name)) {
+                /* PostgreSQL's: a foreign table, read from its file. */
+                v[3] = text_value("FOREIGN");
+                updatable = 0;
             }
             status = table->view_text ? db_view_updatable(db, table, &updatable) : DB_OK;
             v[4] = text_value(updatable ? "YES" : "NO");
