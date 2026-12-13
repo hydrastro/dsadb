@@ -145,6 +145,7 @@ db_status_t db_finish_transaction(db_t *db)
     ds_vec_clear(&db->savepoints);
     db->transaction = 0;
     db->read_only = 0;
+    db_settings_end(db, 1);
     return DB_OK;
 }
 
@@ -199,7 +200,13 @@ db_status_t db_control(db_stmt_t *stmt)
         return db_check_owner(db, stmt->table_name);
     }
     if (stmt->kind == ST_MAINTENANCE) {
-        /* SET sql_mode, standard_conforming_strings, FOREIGN_KEY_CHECKS. */
+        /* SET sql_mode, standard_conforming_strings, FOREIGN_KEY_CHECKS,
+         * and engine settings (SET, RESET). */
+        int i;
+        if (stmt->reset_settings)
+            for (i = 0; i < DB_SETTING_COUNT; i++) db_setting_assign(db, i, db_setting_default(i), 0);
+        for (i = 0; i < stmt->set_count; i++)
+            db_setting_assign(db, stmt->set_which[i], stmt->set_value[i], stmt->set_local);
         if (stmt->set_text_mode) db->text_mode = stmt->set_text_mode - 1;
         if (stmt->set_foreign_checks == 2) db->foreign_checks_off = 1;
         else if (stmt->set_foreign_checks == 1 && db->foreign_checks_off) {
@@ -264,6 +271,7 @@ db_status_t db_control(db_stmt_t *stmt)
             ds_vec_clear(&db->savepoints);
             db->transaction = 0;
             db->read_only = 0;
+            db_settings_end(db, 0);
             return status;
         }
         status = db_finish_transaction(db);
@@ -279,6 +287,7 @@ db_status_t db_control(db_stmt_t *stmt)
         ds_vec_clear(&db->savepoints);
         db->transaction = 0;
         db->read_only = 0;
+        db_settings_end(db, 0);
         if (stmt->chain) chain(db, read_only);
         return DB_OK;
     }

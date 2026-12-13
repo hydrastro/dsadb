@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""dsadb --serve: PostgreSQL's protocol, checked with psycopg and psql.
+
+Simple and extended queries, every type in text and binary, parameters
+($n, typed and untyped), prepared statements, command tags, errors with
+their SQLSTATE, failed transaction blocks, multi-statement queries as one
+transaction, COPY FROM STDIN and TO STDOUT, sessions of their own (SET,
+search_path), a transaction block holding the database while others
+wait, disconnects and the idle-in-transaction timeout, group commit of
+concurrent writers that survives a restart, and psql and pgbench when
+installed.
+
+Usage: server.py DSADB_CLI
+"""
+import datetime
+import decimal
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+CHECKS = [0]
+
+
+def check(got, want, context):
+    CHECKS[0] += 1
+    assert got == want, (context, got, want)
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class Server:
+    def __init__(self, program, directory=None, extra=()):
+        self.port = free_port()
+        self.socket_dir = tempfile.mkdtemp(prefix="dsadb-sock-")
+        args = [program]
+        if directory:
+            args += ["--database", directory]
+        args += ["--serve", "--port", str(self.port), "--socket-dir", self.socket_dir] + list(extra)
+        self.process = subprocess.Popen(args, stderr=subprocess.PIPE, text=True)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
+                return
+            except OSError:
+                time.sleep(0.05)
+        raise RuntimeError("server did not start")
+
+    def dsn(self, **extra):
+        text = "host=127.0.0.1 port=%d user=tester dbname=db" % self.port
+        for k, v in extra.items():
+            text += " %s=%s" % (k, v)
+        return text
+
+    def stop(self):
+        self.process.terminate()
+        _, err = self.process.communicate(timeout=20)
+        shutil.rmtree(self.socket_dir, ignore_errors=True)
+        check(self.process.returncode, 0, err)
+        return err
+
+
+def types_and_parameters(psycopg, server):
+    conn = psycopg.connect(server.dsn())
+    cur = conn.cursor()
+    cur.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, at DATE, ok BOOLEAN, x DOUBLE PRECISION, "
+                "n NUMERIC(12,3), ts TIMESTAMP, tz TIMESTAMP WITH TIME ZONE, tm TIME, big BIGINT, raw BYTEA, "
+                "small SMALLINT)")
+    check(cur.statusmessage, "CREATE TABLE", "tag")
+    row = (1, "one", datetime.date(2024, 1, 2), True, 1.5, decimal.Decimal("-12345.678"),
+           datetime.datetime(2024, 1, 2, 3, 4, 5, 250000),
+           datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc), datetime.time(13, 14, 15, 500),
+           9000000000, b"\x00\x01\xff\\", -7)
+    cur.execute("INSERT INTO t VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)", row)
+    check(cur.statusmessage, "INSERT 0 1", "insert tag")
+    cur.execute("INSERT INTO t (id) VALUES (2)")
+    conn.commit()
+    for binary in (False, True):
+        c = conn.cursor(binary=binary)
+        c.execute("SELECT * FROM t WHERE id = %s", (1,))
+        got = c.fetchone()
+        check(got[:7] + got[8:], row[:7] + row[8:], ("row", binary))
+        check(got[7].astimezone(datetime.timezone.utc), row[7], ("timestamptz", binary))
+        c.execute("SELECT * FROM t WHERE id = %s", (2,))
+        check(c.fetchone(), (2,) + (None,) * 11, ("nulls", binary))
+        c.execute("SELECT %s::integer + %s, %s || 'x', %s::date + 1", (40, 2, "ab", datetime.date(2024, 2, 28)))
+        check(c.fetchone(), (42, "abx", datetime.date(2024, 2, 29)), ("expressions", binary))
+    # Untyped text parameters read as the column's type.
+    cur.execute("SELECT id FROM t WHERE at = %s", ("2024-01-02",))
+    check(cur.fetchall(), [(1,)], "untyped date")
+    cur.execute("SELECT id FROM t WHERE ok = %s AND x > %s", ("true", "1.25"))
+    check(cur.fetchall(), [(1,)], "untyped boolean and double")
+    cur.execute("SELECT id FROM t ORDER BY id LIMIT %s OFFSET %s", (1, 1))
+    check(cur.fetchall(), [(2,)], "LIMIT parameter")
+    cur.execute("SELECT %s, %s, %s", (None, "x", 3))
+    check(cur.fetchone(), (None, "x", 3), "NULL parameter")
+    cur.executemany("INSERT INTO t (id, name) VALUES (%s, %s)", [(i, "n%d" % i) for i in range(10, 60)])
+    cur.execute("UPDATE t SET name = name || '!' WHERE id >= %s", (50,))
+    check(cur.statusmessage, "UPDATE 10", "update tag")
+    check(cur.rowcount, 10, "rowcount")
+    cur.execute("DELETE FROM t WHERE id >= 55")
+    check(cur.statusmessage, "DELETE 5", "delete tag")
+    cur.execute("SELECT count(*) FROM t")
+    check(cur.statusmessage, "SELECT 1", "select tag")
+    check(cur.fetchone(), (47,), "count")
+    # Prepared statements, used again.
+    for i in range(3):
+        cur.execute("SELECT name FROM t WHERE id = %s", (10 + i,), prepare=True)
+        check(cur.fetchone(), ("n%d" % (10 + i),), "prepared")
+    # Arrays and intervals in text.
+    cur.execute("SELECT ARRAY[1, 2, NULL], ARRAY['a b', 'c\"d'], INTERVAL '1-2' YEAR TO MONTH, "
+                "INTERVAL '3 04:05:06.5' DAY TO SECOND")
+    a, b, ym, dt = cur.fetchone()
+    check((a, b), ([1, 2, None], ["a b", 'c"d']), "arrays")
+    check(dt, datetime.timedelta(days=3, hours=4, minutes=5, seconds=6.5), "interval")
+    conn.commit()
+    conn.close()
+
+
+def errors_and_blocks(psycopg, server):
+    conn = psycopg.connect(server.dsn())
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT * FROM missing")
+        raise AssertionError("no error")
+    except psycopg.errors.UndefinedTable as e:
+        check(e.sqlstate, "42P01", "undefined table")
+    conn.rollback()
+    try:
+        cur.execute("SELECT 1/0")
+    except psycopg.errors.DivisionByZero as e:
+        check(e.sqlstate, "22012", "division by zero")
+    conn.rollback()
+    # An error in a block fails it until ROLLBACK.
+    cur.execute("INSERT INTO t (id) VALUES (500)")
+    try:
+        cur.execute("INSERT INTO t (id) VALUES (500)")
+    except psycopg.errors.UniqueViolation as e:
+        check(e.sqlstate, "23505", "duplicate")
+    try:
+        cur.execute("SELECT 1")
+        raise AssertionError("block not failed")
+    except psycopg.errors.InFailedSqlTransaction as e:
+        check(e.sqlstate, "25P02", "failed block")
+    conn.rollback()
+    cur.execute("SELECT count(*) FROM t WHERE id = 500")
+    check(cur.fetchone(), (0,), "rolled back")
+    conn.commit()
+    # Savepoints undo the failure.
+    conn.autocommit = True
+    cur.execute("BEGIN")
+    cur.execute("INSERT INTO t (id) VALUES (501)")
+    cur.execute("SAVEPOINT s")
+    try:
+        cur.execute("INSERT INTO t (id) VALUES (501)")
+    except psycopg.errors.UniqueViolation:
+        pass
+    cur.execute("ROLLBACK TO SAVEPOINT s")
+    cur.execute("INSERT INTO t (id) VALUES (502)")
+    cur.execute("COMMIT")
+    check(cur.statusmessage, "COMMIT", "commit tag")
+    cur.execute("SELECT id FROM t WHERE id > 500 ORDER BY id")
+    check(cur.fetchall(), [(501,), (502,)], "savepoint")
+    # COMMIT of a failed block is a ROLLBACK.
+    cur.execute("BEGIN")
+    cur.execute("INSERT INTO t (id) VALUES (503)")
+    try:
+        cur.execute("SELECT * FROM missing")
+    except psycopg.errors.UndefinedTable:
+        pass
+    cur.execute("COMMIT")
+    check(cur.statusmessage, "ROLLBACK", "commit of failed block")
+    cur.execute("SELECT count(*) FROM t WHERE id = 503")
+    check(cur.fetchone(), (0,), "failed block gone")
+    # Several statements in one query: one transaction.
+    try:
+        cur.execute("INSERT INTO t (id) VALUES (600); INSERT INTO t (id) VALUES (600)")
+    except psycopg.errors.UniqueViolation:
+        pass
+    cur.execute("SELECT count(*) FROM t WHERE id = 600")
+    check(cur.fetchone(), (0,), "multi-statement atomic")
+    cur.execute("INSERT INTO t (id) VALUES (601); INSERT INTO t (id) VALUES (602)")
+    cur.execute("SELECT count(*) FROM t WHERE id IN (601, 602)")
+    check(cur.fetchone(), (2,), "multi-statement committed")
+    conn.close()
+
+
+def copy(psycopg, server):
+    conn = psycopg.connect(server.dsn(), autocommit=True)
+    cur = conn.cursor()
+    cur.execute("CREATE TABLE c (id INTEGER PRIMARY KEY, v TEXT)")
+    with cur.copy("COPY c (id, v) FROM STDIN") as cp:
+        for i in range(1000):
+            cp.write_row((i, "v%d" % i))
+    check(cur.statusmessage, "COPY 1000", "copy in")
+    cur.execute("SELECT count(*), sum(id) FROM c")
+    check(cur.fetchone(), (1000, 499500), "copied rows")
+    lines = []
+    with cur.copy("COPY (SELECT id, v FROM c WHERE id < 3 ORDER BY id) TO STDOUT") as cp:
+        for row in cp.rows():
+            lines.append(row)
+    check(lines, [("0", "v0"), ("1", "v1"), ("2", "v2")], "copy out")
+    try:
+        with cur.copy("COPY c (id, v) FROM STDIN") as cp:
+            cp.write_row((5, "dup"))
+    except psycopg.errors.UniqueViolation:
+        pass
+    cur.execute("SELECT count(*) FROM c")
+    check(cur.fetchone(), (1000,), "failed copy left nothing")
+    conn.close()
+
+
+def sessions(psycopg, server):
+    a = psycopg.connect(server.dsn(), autocommit=True)
+    b = psycopg.connect(server.dsn(), autocommit=True)
+    a.execute("SET synchronous_commit = off")
+    check(a.execute("SHOW synchronous_commit").fetchone(), ("off",), "a's setting")
+    check(b.execute("SHOW synchronous_commit").fetchone(), ("on",), "b's own")
+    a.execute("CREATE SCHEMA sa")
+    a.execute("SET SCHEMA 'sa'")
+    a.execute("CREATE TABLE only_a (x INTEGER)")
+    check(b.execute("SELECT count(*) FROM information_schema.tables WHERE table_name = 'only_a'").fetchone(), (1,),
+          "the table exists")
+    try:
+        b.execute("SELECT * FROM only_a")
+        raise AssertionError("b sees a's schema")
+    except psycopg.errors.UndefinedTable:
+        pass
+    a.execute("INSERT INTO only_a VALUES (1)")
+    check(a.execute("SELECT count(*) FROM only_a").fetchone(), (1,), "a's schema")
+    a.execute("PREPARE q AS SELECT 7")
+    try:
+        b.execute("EXECUTE q")
+        raise AssertionError("b sees a's PREPARE")
+    except psycopg.Error:
+        pass
+    check(a.execute("EXECUTE q").fetchone(), (7,), "a's PREPARE")
+    a.close()
+    b.close()
+
+
+def holding(psycopg, server):
+    """A transaction block holds the database: others wait for its end."""
+    a = psycopg.connect(server.dsn(), autocommit=True)
+    b = psycopg.connect(server.dsn(), autocommit=True)
+    a.execute("CREATE TABLE h (id INTEGER PRIMARY KEY, v INTEGER)")
+    a.execute("INSERT INTO h VALUES (1, 0)")
+    a.execute("BEGIN")
+    a.execute("UPDATE h SET v = 1 WHERE id = 1")
+    seen = []
+
+    def reader():
+        seen.append(b.execute("SELECT v FROM h WHERE id = 1").fetchone()[0])
+
+    t = threading.Thread(target=reader)
+    t.start()
+    time.sleep(0.3)
+    check(seen, [], "the other waits")
+    a.execute("UPDATE h SET v = 2 WHERE id = 1")
+    a.execute("COMMIT")
+    t.join(10)
+    check(seen, [2], "it read the committed value")
+    # A connection that goes away in a block: rolled back, the others go on.
+    c = psycopg.connect(server.dsn(), autocommit=True)
+    c.execute("BEGIN")
+    c.execute("UPDATE h SET v = 99 WHERE id = 1")
+    c.close()
+    check(b.execute("SELECT v FROM h WHERE id = 1").fetchone(), (2,), "dropped connection rolled back")
+    a.close()
+    b.close()
+
+
+def idle_timeout(psycopg, program):
+    server = Server(program, extra=["--idle-transaction-timeout", "500"])
+    try:
+        a = psycopg.connect(server.dsn(), autocommit=True)
+        b = psycopg.connect(server.dsn(), autocommit=True)
+        a.execute("CREATE TABLE i (x INTEGER)")
+        a.execute("BEGIN")
+        a.execute("INSERT INTO i VALUES (1)")
+        start = time.time()
+        check(b.execute("SELECT count(*) FROM i").fetchone(), (0,), "rolled back after the timeout")
+        check(time.time() - start < 5, True, "the timeout freed the database")
+        try:
+            a.execute("SELECT 1")
+            raise AssertionError("the idle connection survived")
+        except psycopg.Error:
+            pass
+        b.close()
+    finally:
+        server.stop()
+
+
+def group_commit(psycopg, program, root):
+    """Concurrent commits share syncs, and every acknowledged one survives."""
+    directory = os.path.join(root, "group")
+    server = Server(program, directory)
+    try:
+        conn = psycopg.connect(server.dsn(), autocommit=True)
+        conn.execute("CREATE TABLE g (id INTEGER PRIMARY KEY, worker INTEGER)")
+        conn.close()
+        done = []
+
+        def worker(w):
+            c = psycopg.connect(server.dsn(), autocommit=True)
+            for i in range(200):
+                c.execute("INSERT INTO g VALUES (%s, %s)", (w * 1000 + i, w))
+            c.close()
+            done.append(w)
+
+        threads = [threading.Thread(target=worker, args=(w,)) for w in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        check(len(done), 8, "workers finished")
+    finally:
+        server.stop()
+    server = Server(program, directory)
+    try:
+        conn = psycopg.connect(server.dsn())
+        check(conn.execute("SELECT count(*), count(DISTINCT worker) FROM g").fetchone(), (1600, 8), "durable")
+        conn.close()
+    finally:
+        server.stop()
+
+
+def psql_and_pgbench(server):
+    psql = shutil.which("psql") or "/usr/lib/postgresql/16/bin/psql"
+    if not os.path.exists(psql):
+        return
+    run = subprocess.run([psql, "-h", server.socket_dir, "-p", str(server.port), "-X", "-A", "-t", "-c",
+                          "SELECT 1 + 1; SELECT 'a' || 'b'"], capture_output=True, text=True, timeout=30)
+    check((run.returncode, run.stdout.split()), (0, ["2", "ab"]), run.stderr)
+    script = "CREATE TABLE q (id INTEGER PRIMARY KEY, v TEXT);\n\\copy q FROM stdin\n1\tone\n2\ttwo\n\\.\n" \
+             "SELECT count(*) FROM q;\n"
+    run = subprocess.run([psql, "-h", "127.0.0.1", "-p", str(server.port), "-X", "-A", "-t", "-v",
+                          "ON_ERROR_STOP=1"], input=script, capture_output=True, text=True, timeout=30)
+    check((run.returncode, run.stdout.split()[-1]), (0, "2"), run.stderr)
+    pgbench = os.path.join(os.path.dirname(psql), "pgbench")
+    if os.path.exists(pgbench):
+        run = subprocess.run([pgbench, "-h", "127.0.0.1", "-p", str(server.port), "-i", "-s", "1", "-q"],
+                             capture_output=True, text=True, timeout=120)
+        check(run.returncode, 0, run.stderr)
+        run = subprocess.run([pgbench, "-h", "127.0.0.1", "-p", str(server.port), "-c", "4", "-j", "2", "-t", "50",
+                              "-n"], capture_output=True, text=True, timeout=120)
+        check((run.returncode, "number of failed transactions: 0" in run.stdout), (0, True), run.stdout + run.stderr)
+
+
+def main():
+    program = os.path.abspath(sys.argv[1])
+    try:
+        import psycopg
+    except ImportError:
+        psycopg = None
+    with tempfile.TemporaryDirectory() as root:
+        server = Server(program, os.path.join(root, "live"))
+        try:
+            if psycopg:
+                types_and_parameters(psycopg, server)
+                errors_and_blocks(psycopg, server)
+                copy(psycopg, server)
+                sessions(psycopg, server)
+                holding(psycopg, server)
+            psql_and_pgbench(server)
+        finally:
+            server.stop()
+        if psycopg:
+            idle_timeout(psycopg, program)
+            group_commit(psycopg, program, root)
+    print("server: %d checks passed%s" % (CHECKS[0], "" if psycopg else " (psycopg missing: protocol checks skipped)"))
+
+
+if __name__ == "__main__":
+    main()

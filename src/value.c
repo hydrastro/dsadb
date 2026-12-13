@@ -186,6 +186,21 @@ static int untyped_at(const db_program_t *program, size_t root)
     return ins->op == OP_LITERAL && ins->index == DB_UNTYPED_LITERAL && ins->value.type == DB_TEXT;
 }
 
+/* Preparing (no values bound): a parameter beside an operand of a known
+ * type wants that type, as a quoted string there would take it. */
+static void parameter_wants(db_stmt_t *stmt, const db_program_t *program, size_t root, int type)
+{
+    const db_instruction_t *ins;
+    db_parameter_t *parameter;
+    if (type == DB_NULL || type == DB_UNKNOWN || type == DB_PAIR || stmt->function_count ||
+        root >= ds_vec_size(&program->code))
+        return;
+    ins = (const db_instruction_t *)ds_vec_at((ds_vec_t *)&program->code, root);
+    if (ins->op != OP_PARAM || ins->index >= ds_vec_size(&stmt->parameters)) return;
+    parameter = (db_parameter_t *)ds_vec_at(&stmt->parameters, ins->index);
+    if (parameter->wanted == DB_NULL) parameter->wanted = type;
+}
+
 /* The untyped string at root read as type, in place; *slot its type. */
 static db_status_t coerce_at(db_stmt_t *stmt, db_program_t *program, size_t root, int type, int *slot)
 {
@@ -223,6 +238,9 @@ static db_status_t coerce_operands(db_stmt_t *stmt, db_program_t *program, const
         else if (type == DB_TEXT && !untyped_at(program, stmt->stack[first + k].u.basic.text.size)) return DB_OK;
     }
     if (anchor == DB_NULL) return DB_OK;
+    for (k = 0; k < n; k++)
+        if ((int)stmt->stack[first + k].u.basic.integer == DB_UNKNOWN)
+            parameter_wants(stmt, program, stmt->stack[first + k].u.basic.text.size, anchor);
     for (k = 0; k < n; k++) {
         type = (int)stmt->stack[first + k].u.basic.integer;
         if (type == DB_TEXT && untyped_at(program, stmt->stack[first + k].u.basic.text.size)) {
@@ -335,6 +353,8 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                 int compare;
                 db_status_t status;
                 compare = ins->op >= OP_EQ;
+                if (a == DB_UNKNOWN) parameter_wants(stmt, program, left_root, b);
+                else if (b == DB_UNKNOWN) parameter_wants(stmt, program, right_root, a);
                 status = DB_OK;
                 if (a == DB_TEXT && (compare ? coercible(b) : db_is_numeric(b)) && untyped_at(program, left_root))
                     status = coerce_at(stmt, program, left_root, b, &a);

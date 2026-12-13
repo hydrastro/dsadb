@@ -45,6 +45,9 @@ typedef struct snapshot_stream {
     unsigned long pages_seen;
     size_t position;
     size_t used;
+    /* The page's format: 2 when segments may start inside it, as a live
+     * database's small commits share their last page. */
+    unsigned long version;
     db_status_t status;
 } snapshot_stream_t;
 
@@ -81,10 +84,10 @@ static void finish_page(snapshot_stream_t *s, int writing)
     if (s->page == NULL) return;
     if (writing) {
         memcpy(s->page, s->magic, 4);
-        put32(s->page + 4, 1);
+        put32(s->page + 4, s->version == 2 ? 2 : 1);
         put32(s->page + 8, s->number);
         put32(s->page + 12, (unsigned long)s->position);
-        put32(s->page + CRC_OFFSET, ds_crc32(0, s->page, CRC_OFFSET));
+        put32(s->page + CRC_OFFSET, db_crc32(0, s->page, CRC_OFFSET));
     }
     if (s->append_store != NULL)
         rc = ds_page_store_write(s->append_store, s->number, s->page);
@@ -109,6 +112,7 @@ static void write_bytes(snapshot_stream_t *s, const void *input, size_t size)
                 s->number = s->pages_seen;
                 memset(s->write_buffer, 0, DB_PAGE_BYTES);
                 s->page = s->write_buffer;
+                s->version = 1;
             } else {
                 rc = ds_pager_new(&s->pager, &s->number, &page);
                 if (rc != DS_OK) { s->status = db_store_error(s->db, rc); return; }
@@ -535,10 +539,12 @@ static void read_page(snapshot_stream_t *s)
     if (rc != DS_OK) { s->status = db_store_error(s->db, rc); return; }
     s->page = (unsigned char *)page;
     if (memcmp(s->page, s->magic, 4) != 0 ||
-        get32(s->page + CRC_OFFSET) != ds_crc32(0, s->page, CRC_OFFSET)) {
+        get32(s->page + CRC_OFFSET) != db_crc32(0, s->page, CRC_OFFSET)) {
         corrupt(s); return;
     }
-    if (get32(s->page + 4) != 1) {
+    /* Format 2 (segments sharing a page) is a live store's alone. */
+    s->version = get32(s->page + 4);
+    if (s->version != 1 && (s->version != 2 || memcmp(s->magic, "DSDL", 4) != 0)) {
         s->status = db_fail(s->db, DB_FORMAT, 0, "unsupported snapshot version"); return;
     }
     used = get32(s->page + 12);
@@ -2860,6 +2866,38 @@ static void write_changes(snapshot_stream_t *s)
     }
 }
 
+/* The page buffer of a live store's segments, kept between commits. */
+static unsigned char *tail_buffer(db_t *db)
+{
+    if (!db->delta_tail) db->delta_tail = (unsigned char *)db_alloc(db, DB_PAGE_BYTES);
+    return db->delta_tail;
+}
+
+/* A segment continues the store's last page while it has room: a small
+ * commit then adds its bytes rather than a page, which keeps the file
+ * and the pages a checkpoint copies home in proportion to the data.
+ * Any page that cannot be read back as a segment page starts anew. */
+static void resume_tail(snapshot_stream_t *s)
+{
+    unsigned char *b;
+    unsigned long last, used, version;
+    if (s->pages_seen == 0) return;
+    last = s->pages_seen - 1;
+    b = s->write_buffer;
+    /* The buffer still holds the page the last segment wrote. */
+    if (!s->db->delta_tail_valid || s->db->delta_tail_number != last) {
+        if (ds_page_store_read(s->append_store, last, b) != DS_OK) return;
+        if (memcmp(b, s->magic, 4) != 0 || get32(b + CRC_OFFSET) != db_crc32(0, b, CRC_OFFSET)) return;
+    }
+    version = get32(b + 4);
+    used = get32(b + 12);
+    if ((version != 1 && version != 2) || get32(b + 8) != last || used == 0 || used + 64 > PAYLOAD_BYTES) return;
+    s->page = b;
+    s->number = last;
+    s->position = (size_t)used;
+    s->version = 2;
+}
+
 static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact)
 {
     snapshot_stream_t s;
@@ -2871,8 +2909,10 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact)
     memset(&s, 0, sizeof(s));
     s.db = db; s.magic = "DSDL"; s.append_store = wal;
     s.pages_seen = compact ? 0 : ds_page_store_count(wal);
-    s.write_buffer = (unsigned char *)db_alloc(db, DB_PAGE_BYTES);
+    s.write_buffer = tail_buffer(db);
     if (s.write_buffer == NULL) return db_alloc_error(db);
+    if (!compact) resume_tail(&s);
+    db->delta_tail_valid = 0;
     if (compact) {
         cursor = 0;
         if (persistent_tables(db)) write_u32(&s, persistent_tables(db));
@@ -2884,10 +2924,13 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact)
         }
     } else write_changes(&s);
     if (s.status == DB_OK) finish_page(&s, 1);
-    db_free(db, s.write_buffer);
     if (compact && s.status == DB_OK) {
         rc = ds_page_store_truncate(wal, s.pages_seen);
         if (rc != DS_OK) return db_store_error(db, rc);
+    }
+    if (s.status == DB_OK && s.pages_seen) {
+        db->delta_tail_valid = 1;
+        db->delta_tail_number = s.number;
     }
     return s.status;
 }
@@ -2899,15 +2942,20 @@ db_status_t db_sequence_log(db_t *db, ds_page_store_t *wal, const db_table_t *ow
     memset(&s, 0, sizeof(s));
     s.db = db; s.magic = "DSDL"; s.append_store = wal;
     s.pages_seen = ds_page_store_count(wal);
-    s.write_buffer = (unsigned char *)db_alloc(db, DB_PAGE_BYTES);
+    s.write_buffer = tail_buffer(db);
     if (s.write_buffer == NULL) return db_alloc_error(db);
+    resume_tail(&s);
+    db->delta_tail_valid = 0;
     write_u32(&s, 1);
     write_byte(&s, 12);
     write_name(&s, owner->name);
     write_byte(&s, owner->sequence ? 0 : 1 + owner->identity_always);
     write_sequence_state(&s, seq);
     if (s.status == DB_OK) finish_page(&s, 1);
-    db_free(db, s.write_buffer);
+    if (s.status == DB_OK) {
+        db->delta_tail_valid = 1;
+        db->delta_tail_number = s.number;
+    }
     return s.status;
 }
 
@@ -3176,7 +3224,7 @@ db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal)
     memset(&s, 0, sizeof(s)); s.db = db; s.magic = "DSDL";
     rc = ds_pager_init(&s.pager, wal, 2, NULL, &db->context);
     if (rc != DS_OK) return db_store_error(db, rc);
-    while (s.status == DB_OK && s.pages_seen < ds_pager_page_count(&s.pager)) {
+    while (s.status == DB_OK && (s.pages_seen < ds_pager_page_count(&s.pager) || s.position != s.used)) {
         records = read_u32(&s);
         if (!records) corrupt(&s);
         while (records != 0 && s.status == DB_OK) {
@@ -3192,11 +3240,15 @@ db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal)
             else corrupt(&s);
             records--;
         }
-        if (s.position != s.used) corrupt(&s);
         /* A compacted segment may list a child before its parent, or a
          * column before its domain. */
         if (s.status == DB_OK) s.status = db_resolve_references(db);
         if (s.status == DB_OK) s.status = db_domain_refresh(db);
+        /* The next segment may start in this page only in format 2. */
+        if (s.status == DB_OK && s.position != s.used) {
+            if (s.version != 2) corrupt(&s);
+            continue;
+        }
         finish_page(&s, 0);
         s.position = s.used = 0;
     }

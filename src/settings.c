@@ -1,0 +1,218 @@
+/* Engine settings: the switches between the two sides of a trade-off.
+ * SET, SHOW, RESET, current_setting and set_config read and change them
+ * for a connection; db_set_setting and db_get_setting from C. Each has a
+ * default a build can change, as -DDSADB_DEFAULT_SYNCHRONOUS_COMMIT=0. */
+#include "internal.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <string.h>
+
+#ifndef DSADB_DEFAULT_SYNCHRONOUS_COMMIT
+#define DSADB_DEFAULT_SYNCHRONOUS_COMMIT 1
+#endif
+#ifndef DSADB_DEFAULT_CHECKPOINT_PAGES
+#define DSADB_DEFAULT_CHECKPOINT_PAGES 1024
+#endif
+#ifndef DSADB_DEFAULT_WAL_WRITER_DELAY
+#define DSADB_DEFAULT_WAL_WRITER_DELAY 200
+#endif
+
+#define SETTING_BOOL 0
+#define SETTING_INT 1
+
+typedef struct setting_def {
+    const char *name;
+    int kind;
+    long minimum, maximum, initial;
+    const char *description;
+} setting_def_t;
+
+static const setting_def_t settings[DB_SETTING_COUNT] = {
+    { "synchronous_commit", SETTING_BOOL, 0, 1, DSADB_DEFAULT_SYNCHRONOUS_COMMIT,
+      "on: a commit returns once its log is synced; off: it returns at once, the log synced at the next "
+      "checkpoint, synchronous commit or close (a system crash can lose those commits, not consistency)" },
+    { "checkpoint_pages", SETTING_INT, 0, 1L << 30, DSADB_DEFAULT_CHECKPOINT_PAGES,
+      "a live database checkpoints after a commit once its log holds this many 4096-byte pages; 0 only on "
+      "CHECKPOINT" },
+    { "wal_writer_delay", SETTING_INT, 0, 86400000L, DSADB_DEFAULT_WAL_WRITER_DELAY,
+      "milliseconds: with synchronous_commit off, a commit still syncs the log once the last sync is this old, "
+      "which bounds the commits a crash can lose; 0 never by time" }
+};
+
+void db_settings_init(db_t *db)
+{
+    size_t i;
+    for (i = 0; i < DB_SETTING_COUNT; i++) db->settings[i] = settings[i].initial;
+}
+
+static int same_name(const char *a, const char *b, size_t size)
+{
+    size_t i;
+    for (i = 0; i < size; i++)
+        if (!b[i] || tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return 0;
+    return !b[size];
+}
+
+int db_setting_find(const char *name, size_t size)
+{
+    int i;
+    for (i = 0; i < DB_SETTING_COUNT; i++)
+        if (same_name(name, settings[i].name, size)) return i;
+    return -1;
+}
+
+const char *db_setting_name(int which)
+{
+    return which >= 0 && which < DB_SETTING_COUNT ? settings[which].name : NULL;
+}
+
+const char *db_setting_description(int which)
+{
+    return which >= 0 && which < DB_SETTING_COUNT ? settings[which].description : NULL;
+}
+
+long db_setting_default(int which)
+{
+    return settings[which].initial;
+}
+
+/* A value's text as its setting reads it; 0 when it reads none. */
+int db_setting_parse(int which, const char *text, size_t size, long *out)
+{
+    const setting_def_t *d;
+    long value;
+    size_t i;
+    d = &settings[which];
+    while (size && isspace((unsigned char)*text)) text++, size--;
+    while (size && isspace((unsigned char)text[size - 1])) size--;
+    if (d->kind == SETTING_BOOL) {
+        if (same_name(text, "on", size) || same_name(text, "true", size) || same_name(text, "yes", size) ||
+            same_name(text, "1", size)) *out = 1;
+        else if (same_name(text, "off", size) || same_name(text, "false", size) || same_name(text, "no", size) ||
+                 same_name(text, "0", size)) *out = 0;
+        else return 0;
+        return 1;
+    }
+    if (!size || size > 10) return 0;
+    for (i = 0, value = 0; i < size; i++) {
+        if (!isdigit((unsigned char)text[i])) return 0;
+        value = value * 10 + (text[i] - '0');
+    }
+    if (value < d->minimum || value > d->maximum) return 0;
+    *out = value;
+    return 1;
+}
+
+/* The setting's current value as SHOW reads it, into out (32 bytes do). */
+void db_setting_text(const db_t *db, int which, char *out, size_t room)
+{
+    if (settings[which].kind == SETTING_BOOL) {
+        strncpy(out, db->settings[which] ? "on" : "off", room);
+        out[room - 1] = '\0';
+        return;
+    }
+    if (room >= 24) sprintf(out, "%ld", db->settings[which]);
+    else if (room) out[0] = '\0';
+}
+
+db_status_t db_set_setting(db_t *db, const char *name, const char *value)
+{
+    int which;
+    long parsed;
+    if (!db || !name || !value) return DB_ERROR;
+    db_clear_error(db);
+    which = db_setting_find(name, strlen(name));
+    if (which < 0) return db_fail(db, DB_NOT_FOUND, 0, "unrecognized configuration parameter");
+    if (!db_setting_parse(which, value, strlen(value), &parsed))
+        return db_fail(db, DB_RANGE, 0, "invalid value for parameter");
+    db->settings[which] = parsed;
+    return DB_OK;
+}
+
+db_status_t db_get_setting(db_t *db, const char *name, char *out, size_t size)
+{
+    int which;
+    if (!db || !name || !out || !size) return DB_ERROR;
+    db_clear_error(db);
+    which = db_setting_find(name, strlen(name));
+    if (which < 0) return db_fail(db, DB_NOT_FOUND, 0, "unrecognized configuration parameter");
+    db_setting_text(db, which, out, size);
+    return DB_OK;
+}
+
+/* SET (local 0) or SET LOCAL (1). In a transaction a rollback undoes
+ * either, and SET LOCAL's value ends with the transaction; outside one,
+ * SET LOCAL changes nothing, as PostgreSQL's. */
+void db_setting_assign(db_t *db, int which, long value, int local)
+{
+    unsigned bit;
+    bit = 1u << which;
+    if (!db->transaction) {
+        if (!local) db->settings[which] = value;
+        return;
+    }
+    if (!(db->settings_changed & bit)) {
+        db->settings_changed |= bit;
+        db->settings_before[which] = db->settings_after[which] = db->settings[which];
+    }
+    db->settings[which] = value;
+    if (!local) db->settings_after[which] = value;
+}
+
+/* The transaction ended: SET's values stay after a commit. */
+void db_settings_end(db_t *db, int committed)
+{
+    int i;
+    if (!db->settings_changed) return;
+    for (i = 0; i < DB_SETTING_COUNT; i++)
+        if (db->settings_changed & (1u << i))
+            db->settings[i] = committed ? db->settings_after[i] : db->settings_before[i];
+    db->settings_changed = 0;
+}
+
+static db_status_t setting_result(db_stmt_t *s, const char *text, db_value_t *out)
+{
+    size_t size;
+    char *copy;
+    size = strlen(text);
+    copy = (char *)db_text_alloc(s, size + 1);
+    if (!copy) return db_alloc_error(s->db);
+    memcpy(copy, text, size + 1);
+    db_value_clear(out);
+    out->type = DB_TEXT;
+    out->u.basic.text.data = copy;
+    out->u.basic.text.size = size;
+    return DB_OK;
+}
+
+/* current_setting(name [, missing_ok]) and set_config(name, value,
+ * is_local). Names that are no engine setting: set_config's value (the
+ * PostgreSQL settings a dump sets mean nothing here), and
+ * current_setting's error unless missing_ok. */
+db_status_t db_setting_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_t *db;
+    char text[32];
+    int which;
+    long value;
+    db = s->db;
+    which = db_setting_find(args[0].u.basic.text.data, args[0].u.basic.text.size);
+    if (ins->op == OP_CURRENT_SETTING) {
+        if (which < 0) {
+            if (ins->index == 2 && args[1].u.basic.integer) return DB_OK;
+            return db_fail(db, DB_NOT_FOUND, 0, "unrecognized configuration parameter");
+        }
+        db_setting_text(db, which, text, sizeof(text));
+        return setting_result(s, text, out);
+    }
+    if (which < 0) {
+        *out = args[1];
+        return DB_OK;
+    }
+    if (!db_setting_parse(which, args[1].u.basic.text.data, args[1].u.basic.text.size, &value))
+        return db_fail(db, DB_RANGE, 0, "invalid value for parameter");
+    db_setting_assign(db, which, value, args[2].type == DB_BOOLEAN && args[2].u.basic.integer);
+    db_setting_text(db, which, text, sizeof(text));
+    return setting_result(s, text, out);
+}

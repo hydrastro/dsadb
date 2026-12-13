@@ -1,0 +1,2835 @@
+/* dsadb --serve: PostgreSQL's frontend/backend protocol (3.0) over TCP and
+ * a Unix socket, so psql, libpq, psycopg, JDBC and the rest connect to a
+ * database here.
+ *
+ * One thread and one database. Connections take turns, each in a session
+ * of its own (SET's values, the schema, PREPARE's names); a connection in
+ * a transaction block, or reading a result it suspended, holds the
+ * database until it ends, the others waiting. Commits run with the sync
+ * owed (db_set_group_commit) and one sync pays for all the commits of a
+ * round, whose replies wait for it: group commit, a sync shared by every
+ * connection that committed meanwhile.
+ *
+ * Simple and extended queries (Parse, Bind, Describe, Execute, Sync,
+ * Close, Flush) with $n parameters in text or binary, results in text or
+ * binary, COPY FROM STDIN and TO STDOUT, and PostgreSQL's errors: an
+ * error in a transaction block fails it until ROLLBACK. Authentication
+ * is trust; no TLS (an SSLRequest is answered N). */
+#define _POSIX_C_SOURCE 200809L
+#include "server.h"
+#include "script.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_MESSAGE (1UL << 30)
+#define READ_CHUNK 65536
+#define ROUND_MESSAGES 4096
+
+/* ---- buffers ---------------------------------------------------------- */
+
+typedef struct buffer {
+    unsigned char *data;
+    size_t used, capacity;
+    int failed;
+} buffer_t;
+
+static int reserve(buffer_t *b, size_t more)
+{
+    size_t want;
+    unsigned char *grown;
+    if (b->failed) return 0;
+    if (b->used + more <= b->capacity) return 1;
+    want = b->capacity ? b->capacity : 4096;
+    while (want < b->used + more) want *= 2;
+    grown = (unsigned char *)realloc(b->data, want);
+    if (!grown) { b->failed = 1; return 0; }
+    b->data = grown;
+    b->capacity = want;
+    return 1;
+}
+
+static void put_bytes(buffer_t *b, const void *data, size_t size)
+{
+    if (!size || !reserve(b, size)) return;
+    memcpy(b->data + b->used, data, size);
+    b->used += size;
+}
+
+static void put_byte(buffer_t *b, int c)
+{
+    unsigned char ch;
+    ch = (unsigned char)c;
+    put_bytes(b, &ch, 1);
+}
+
+static void put_int16(buffer_t *b, long v)
+{
+    unsigned char x[2];
+    x[0] = (unsigned char)((unsigned long)v >> 8);
+    x[1] = (unsigned char)v;
+    put_bytes(b, x, 2);
+}
+
+static void put_int32(buffer_t *b, long v)
+{
+    unsigned char x[4];
+    unsigned long u;
+    u = (unsigned long)v;
+    x[0] = (unsigned char)(u >> 24); x[1] = (unsigned char)(u >> 16);
+    x[2] = (unsigned char)(u >> 8); x[3] = (unsigned char)u;
+    put_bytes(b, x, 4);
+}
+
+static void put_string(buffer_t *b, const char *s)
+{
+    put_bytes(b, s, strlen(s) + 1);
+}
+
+static void set_int32(unsigned char *p, unsigned long u)
+{
+    p[0] = (unsigned char)(u >> 24); p[1] = (unsigned char)(u >> 16);
+    p[2] = (unsigned char)(u >> 8); p[3] = (unsigned char)u;
+}
+
+static unsigned long get_int32(const unsigned char *p)
+{
+    return ((unsigned long)p[0] << 24) | ((unsigned long)p[1] << 16) | ((unsigned long)p[2] << 8) | p[3];
+}
+
+static long get_int32_signed(const unsigned char *p)
+{
+    unsigned long u;
+    u = get_int32(p);
+    return u & 0x80000000UL ? -(long)((~u & 0xFFFFFFFFUL) + 1) : (long)u;
+}
+
+static int get_int16(const unsigned char *p)
+{
+    int v;
+    v = (p[0] << 8) | p[1];
+    return v & 0x8000 ? v - 0x10000 : v;
+}
+
+/* A message: its type byte, then a length patched by finish. */
+static size_t begin(buffer_t *b, int type)
+{
+    size_t at;
+    put_byte(b, type);
+    at = b->used;
+    put_int32(b, 0);
+    return at;
+}
+
+static void finish(buffer_t *b, size_t at)
+{
+    if (!b->failed) set_int32(b->data + at, (unsigned long)(b->used - at));
+}
+
+/* ---- 64-bit integers as big-endian bytes (C89 has no long long) ------- */
+
+static void be64_set(unsigned char b[8], long v)
+{
+    unsigned long u;
+    int i, negative;
+    negative = v < 0;
+    u = negative ? (unsigned long)(-(v + 1)) : (unsigned long)v;
+    for (i = 7; i >= 0; i--) {
+        b[i] = (unsigned char)(u & 0xFF);
+        u = i > 4 ? u >> 8 : (i == 4 ? (sizeof(unsigned long) > 4 ? u >> 8 : 0) : u >> 8);
+    }
+    if (negative) for (i = 0; i < 8; i++) b[i] = (unsigned char)~b[i];
+}
+
+/* b = b * m + a, modulo 2^64 (m, a below 2^16 each step). */
+static void be64_mul_add(unsigned char b[8], unsigned long m, unsigned long a)
+{
+    int i;
+    unsigned long carry;
+    carry = a;
+    for (i = 7; i >= 0; i--) {
+        carry += (unsigned long)b[i] * m;
+        b[i] = (unsigned char)(carry & 0xFF);
+        carry >>= 8;
+    }
+}
+
+static void be64_add(unsigned char b[8], const unsigned char c[8])
+{
+    int i;
+    unsigned carry;
+    carry = 0;
+    for (i = 7; i >= 0; i--) {
+        carry += (unsigned)b[i] + c[i];
+        b[i] = (unsigned char)(carry & 0xFF);
+        carry >>= 8;
+    }
+}
+
+static void be64_negate(unsigned char b[8])
+{
+    int i;
+    for (i = 0; i < 8; i++) b[i] = (unsigned char)~b[i];
+    be64_mul_add(b, 1, 1);
+}
+
+/* Decimal digits (optional sign) to b; 0 when not an integer. */
+static int be64_parse(unsigned char b[8], const char *s, size_t n)
+{
+    size_t i;
+    int negative;
+    memset(b, 0, 8);
+    i = 0;
+    negative = n && s[0] == '-';
+    if (n && (s[0] == '-' || s[0] == '+')) i++;
+    if (i == n) return 0;
+    for (; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        be64_mul_add(b, 10, (unsigned long)(s[i] - '0'));
+    }
+    if (negative) be64_negate(b);
+    return 1;
+}
+
+/* b as signed decimal text into out (24 bytes). */
+static void be64_text(const unsigned char in[8], char *out)
+{
+    unsigned char b[8];
+    char digits[24];
+    int n, i, negative, zero;
+    unsigned rem;
+    memcpy(b, in, 8);
+    negative = b[0] & 0x80;
+    if (negative) be64_negate(b);
+    n = 0;
+    do {
+        rem = 0;
+        zero = 1;
+        for (i = 0; i < 8; i++) {
+            unsigned cur;
+            cur = (rem << 8) | b[i];
+            b[i] = (unsigned char)(cur / 10);
+            rem = cur % 10;
+            if (b[i]) zero = 0;
+        }
+        digits[n++] = (char)('0' + rem);
+    } while (!zero);
+    i = 0;
+    if (negative) out[i++] = '-';
+    while (n) out[i++] = digits[--n];
+    out[i] = '\0';
+}
+
+/* ---- dates ------------------------------------------------------------- */
+
+/* Days from 1970-01-01 (Howard Hinnant's days_from_civil). */
+static long days_from_civil(long y, long m, long d)
+{
+    long era, yoe, doy, doe;
+    y -= m <= 2;
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = y - era * 400;
+    doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+static void civil_from_days(long z, long *y, long *m, long *d)
+{
+    long era, doe, yoe, doy, mp;
+    z += 719468;
+    era = (z >= 0 ? z : z - 146096) / 146097;
+    doe = z - era * 146097;
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    *y = yoe + era * 400;
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp = (5 * doy + 2) / 153;
+    *d = doy - (153 * mp + 2) / 5 + 1;
+    *m = mp + (mp < 10 ? 3 : -9);
+    *y += *m <= 2;
+}
+
+#define PG_EPOCH_DAYS 10957L   /* 2000-01-01 from 1970-01-01 */
+
+static long digits_at(const char *s, size_t n, size_t *i, int count)
+{
+    long v;
+    int k;
+    v = 0;
+    for (k = 0; k < count && *i < n && s[*i] >= '0' && s[*i] <= '9'; k++) v = v * 10 + (s[(*i)++] - '0');
+    return v;
+}
+
+/* "[-]YYYY-MM-DD": days from 2000-01-01. */
+static int parse_date(const char *s, size_t n, size_t *i, long *days)
+{
+    long y, m, d;
+    int negative;
+    negative = *i < n && s[*i] == '-';
+    if (negative) (*i)++;
+    y = digits_at(s, n, i, 9);
+    if (*i >= n || s[*i] != '-') return 0;
+    (*i)++;
+    m = digits_at(s, n, i, 2);
+    if (*i >= n || s[*i] != '-') return 0;
+    (*i)++;
+    d = digits_at(s, n, i, 2);
+    if (negative) y = -y;
+    *days = days_from_civil(y, m, d) - PG_EPOCH_DAYS;
+    return 1;
+}
+
+/* "HH:MM:SS[.ffffff]": microseconds as hi * 10^6 + lo. */
+static int parse_clock(const char *s, size_t n, size_t *i, long *seconds, long *micros)
+{
+    long h, mi, se, f;
+    int k;
+    h = digits_at(s, n, i, 2);
+    if (*i >= n || s[*i] != ':') return 0;
+    (*i)++;
+    mi = digits_at(s, n, i, 2);
+    if (*i >= n || s[*i] != ':') return 0;
+    (*i)++;
+    se = digits_at(s, n, i, 2);
+    f = 0;
+    if (*i < n && s[*i] == '.') {
+        (*i)++;
+        for (k = 0; k < 6; k++) f = f * 10 + (*i < n && s[*i] >= '0' && s[*i] <= '9' ? s[(*i)++] - '0' : 0);
+        while (*i < n && s[*i] >= '0' && s[*i] <= '9') (*i)++;
+    }
+    *seconds = (h * 60 + mi) * 60 + se;
+    *micros = f;
+    return 1;
+}
+
+/* "+HH[:MM[:SS]]": seconds east. */
+static int parse_zone(const char *s, size_t n, size_t *i, long *east)
+{
+    long h, m, sec;
+    int sign;
+    if (*i >= n || (s[*i] != '+' && s[*i] != '-')) return 0;
+    sign = s[*i] == '-' ? -1 : 1;
+    (*i)++;
+    h = digits_at(s, n, i, 2);
+    m = sec = 0;
+    if (*i < n && s[*i] == ':') { (*i)++; m = digits_at(s, n, i, 2); }
+    if (*i < n && s[*i] == ':') { (*i)++; sec = digits_at(s, n, i, 2); }
+    *east = sign * ((h * 60 + m) * 60 + sec);
+    return 1;
+}
+
+/* days * 86400 * 10^6 + seconds * 10^6 + micros into b. */
+static void micros_be64(unsigned char b[8], long days, long seconds, long micros)
+{
+    unsigned char t[8];
+    be64_set(b, days);
+    be64_mul_add(b, 86400, 0);
+    be64_set(t, seconds);
+    be64_add(b, t);
+    be64_mul_add(b, 1000, 0);
+    be64_mul_add(b, 1000, 0);
+    be64_set(t, micros);
+    be64_add(b, t);
+}
+
+/* b (microseconds) as days, seconds of the day and microseconds. */
+static void be64_micros(const unsigned char in[8], long *days, long *seconds, long *micros)
+{
+    unsigned char b[8];
+    char text[24];
+    int negative;
+    long q, r, i, n;
+    /* Split through decimal text: |b| = D * 86400000000 + rest. */
+    memcpy(b, in, 8);
+    negative = b[0] & 0x80;
+    if (negative) be64_negate(b);
+    be64_text(b, text);
+    n = (long)strlen(text);
+    /* Long division of the decimal string by 86400000000 in steps. */
+    q = 0;
+    r = 0;
+    {
+        /* r < 86400000000 needs more than 32 bits: keep it as two parts,
+         * microseconds below 10^6 and seconds above. */
+        long rs, ru;
+        rs = ru = 0;
+        for (i = 0; i < n; i++) {
+            int digit;
+            digit = text[i] - '0';
+            /* (rs * 10^6 + ru) * 10 + digit */
+            ru = ru * 10 + digit;
+            rs = rs * 10 + ru / 1000000L;
+            ru %= 1000000L;
+            q = q * 10 + rs / 86400L;
+            rs %= 86400L;
+        }
+        r = rs;
+        *micros = ru;
+    }
+    *days = q;
+    *seconds = r;
+    if (negative) {
+        /* -(q days + r s + u us) = -(q+1) days + (86400 - r - 1) s + (10^6 - u) us */
+        if (*micros) { *micros = 1000000L - *micros; r++; }
+        if (r) { *seconds = 86400L - r; q++; } else *seconds = 0;
+        *days = -q;
+    }
+}
+
+/* ---- types ------------------------------------------------------------- */
+
+typedef struct pg_type {
+    int type;                /* db_type_t */
+    unsigned long oid, array;
+    int size;
+} pg_type_t;
+
+static const pg_type_t pg_types[] = {
+    { DB_INTEGER, 23, 1007, 4 }, { DB_BOOLEAN, 16, 1000, 1 }, { DB_TEXT, 25, 1009, -1 },
+    { DB_BIGINT, 20, 1016, 8 }, { DB_DECIMAL, 1700, 1231, -1 }, { DB_DATE, 1082, 1182, 4 },
+    { DB_TIME, 1083, 1183, 8 }, { DB_TIMESTAMP, 1114, 1115, 8 }, { DB_DOUBLE, 701, 1022, 8 },
+    { DB_INTERVAL_YM, 1186, 1187, 16 }, { DB_INTERVAL_DT, 1186, 1187, 16 }, { DB_BINARY, 17, 1001, -1 },
+    { DB_TIME_TZ, 1266, 1270, 12 }, { DB_TIMESTAMP_TZ, 1184, 1185, 8 }
+};
+
+static unsigned long type_oid(int type, int *size)
+{
+    size_t i;
+    int element;
+    *size = -1;
+    if (type >= DB_ARRAY) {
+        element = type >= DB_MULTISET ? type - DB_MULTISET : type - DB_ARRAY;
+        for (i = 0; i < sizeof(pg_types) / sizeof(pg_types[0]); i++)
+            if (pg_types[i].type == element) return pg_types[i].array;
+        return 1009;
+    }
+    for (i = 0; i < sizeof(pg_types) / sizeof(pg_types[0]); i++)
+        if (pg_types[i].type == type) {
+            *size = pg_types[i].size;
+            return pg_types[i].oid;
+        }
+    return 25;
+}
+
+/* ---- statements and portals ------------------------------------------- */
+
+typedef struct statement {
+    struct statement *next;
+    char *name;
+    char *sql;                      /* As prepared: $n rewritten to ?. */
+    db_stmt_t *stmt;                /* NULL for an empty query. */
+    int params;                     /* The largest $n. */
+    int *occurrence;                /* Of each ? (engine parameter), its n. */
+    int occurrences;
+    unsigned long *oids;            /* Declared by Parse, per $n (0: none). */
+    int busy;                       /* A portal of it is suspended. */
+} statement_t;
+
+typedef struct portal {
+    struct portal *next;
+    char *name;
+    statement_t *source;
+    db_stmt_t *stmt;                /* The source's, or a copy while it is busy. */
+    int own;                        /* stmt is the portal's own copy. */
+    short *formats;                 /* Result formats per column (0 text, 1 binary). */
+    int format_count;
+    int started, done, suspended;
+    const db_batch_t *batch;        /* A batch read, and the next row of it. */
+    size_t row;
+    unsigned long rows;             /* Rows sent so far. */
+} portal_t;
+
+/* ---- connections ------------------------------------------------------- */
+
+typedef struct client {
+    struct client *next;
+    int fd;
+    buffer_t in;
+    size_t consumed;
+    buffer_t out;
+    size_t sent;
+    buffer_t held;                  /* Replies waiting for the round's sync. */
+    int startup, closing, skipping, failed;
+    db_session_t *session;
+    statement_t *statements;
+    portal_t *portals;
+    char user[64];
+    char application[64];
+    long pid, secret;
+    time_t active;                  /* Last message, for idle_transaction_ms. */
+    /* COPY FROM STDIN: the data goes to a file, then the statement runs. */
+    FILE *copy;
+    char copy_path[64];
+    char *copy_sql;
+    size_t copy_at;
+    int copy_simple;                /* The COPY came in a simple query. */
+    char *rest;                     /* A simple query's statements after the COPY. */
+    int copy_error;                 /* Writing the data failed: the COPY fails at its end. */
+} client_t;
+
+typedef struct server {
+    db_t *db;
+    db_server_options_t options;
+    int listeners[2];
+    int listener_count;
+    char socket_path[200];
+    client_t *clients;
+    client_t *owner;                /* Holds the database: a transaction or a suspended result. */
+    long next_pid;
+} server_t;
+
+static volatile sig_atomic_t stopping;
+
+static void on_signal(int sig)
+{
+    (void)sig;
+    stopping = 1;
+}
+
+static char *copy_text(const char *s, size_t n)
+{
+    char *t;
+    t = (char *)malloc(n + 1);
+    if (!t) return NULL;
+    memcpy(t, s, n);
+    t[n] = '\0';
+    return t;
+}
+
+/* ---- replies ----------------------------------------------------------- */
+
+static void send_error_fields(client_t *c, const char *severity, const char *sqlstate, const char *message,
+                              long position)
+{
+    size_t at;
+    char number[24];
+    at = begin(&c->held, 'E');
+    put_byte(&c->held, 'S'); put_string(&c->held, severity);
+    put_byte(&c->held, 'V'); put_string(&c->held, severity);
+    put_byte(&c->held, 'C'); put_string(&c->held, sqlstate);
+    put_byte(&c->held, 'M'); put_string(&c->held, message);
+    if (position > 0) {
+        sprintf(number, "%ld", position);
+        put_byte(&c->held, 'P'); put_string(&c->held, number);
+    }
+    put_byte(&c->held, 0);
+    finish(&c->held, at);
+}
+
+static void send_db_error(server_t *s, client_t *c, const char *sql)
+{
+    const db_error_t *e;
+    long position;
+    e = db_last_error(s->db);
+    position = 0;
+    if (sql && e->offset && e->offset < strlen(sql)) {
+        /* Characters, not bytes. */
+        size_t i;
+        for (i = 0; i <= e->offset; i++)
+            if (((unsigned char)sql[i] & 0xC0) != 0x80) position++;
+    }
+    send_error_fields(c, "ERROR", e->sqlstate[0] ? e->sqlstate : db_status_sqlstate(e->code),
+                      e->message[0] ? e->message : db_status_name(e->code), position);
+    if (s->options.verbose) fprintf(stderr, "dsadb: connection %ld: %s: %s\n", c->pid, e->sqlstate, e->message);
+}
+
+static void ready(server_t *s, client_t *c)
+{
+    size_t at;
+    at = begin(&c->held, 'Z');
+    put_byte(&c->held, !db_in_transaction(s->db) || s->owner != c ? 'I' : c->failed ? 'E' : 'T');
+    finish(&c->held, at);
+}
+
+static void command_complete(client_t *c, const char *tag)
+{
+    size_t at;
+    at = begin(&c->held, 'C');
+    put_string(&c->held, tag);
+    finish(&c->held, at);
+}
+
+static void simple_message(client_t *c, int type)
+{
+    size_t at;
+    at = begin(&c->held, type);
+    finish(&c->held, at);
+}
+
+/* ---- SQL text ---------------------------------------------------------- */
+
+/* Past white space and comments from i. */
+static size_t skip_space(const char *sql, size_t n, size_t i)
+{
+    for (;;) {
+        while (i < n && (sql[i] == ' ' || sql[i] == '\t' || sql[i] == '\n' || sql[i] == '\r' || sql[i] == '\f')) i++;
+        if (i + 1 < n && sql[i] == '-' && sql[i + 1] == '-') {
+            while (i < n && sql[i] != '\n') i++;
+        } else if (i + 1 < n && sql[i] == '/' && sql[i + 1] == '*') {
+            int depth;
+            depth = 1;
+            i += 2;
+            while (i < n && depth) {
+                if (i + 1 < n && sql[i] == '/' && sql[i + 1] == '*') { depth++; i += 2; }
+                else if (i + 1 < n && sql[i] == '*' && sql[i + 1] == '/') { depth--; i += 2; }
+                else i++;
+            }
+        } else return i;
+    }
+}
+
+/* The word at i, lower case, into w (size 32); its end. */
+static size_t word_at(const char *sql, size_t n, size_t i, char *w)
+{
+    size_t k;
+    k = 0;
+    while (i < n && ((sql[i] >= 'a' && sql[i] <= 'z') || (sql[i] >= 'A' && sql[i] <= 'Z') || sql[i] == '_')) {
+        if (k < 31) w[k++] = (char)(sql[i] >= 'A' && sql[i] <= 'Z' ? sql[i] + 32 : sql[i]);
+        i++;
+    }
+    w[k] = '\0';
+    return i;
+}
+
+/* The first words of a statement, lower case. */
+static void first_words(const char *sql, size_t n, char w[3][32])
+{
+    size_t i;
+    int k;
+    i = 0;
+    for (k = 0; k < 3; k++) {
+        i = skip_space(sql, n, i);
+        i = word_at(sql, n, i, w[k]);
+    }
+}
+
+/* The end of a dollar quote's tag at i ($tag$), or 0. */
+static size_t dollar_tag(const char *sql, size_t n, size_t i)
+{
+    size_t k;
+    if (sql[i] != '$') return 0;
+    for (k = i + 1; k < n && ((sql[k] >= 'a' && sql[k] <= 'z') || (sql[k] >= 'A' && sql[k] <= 'Z') ||
+                              (sql[k] >= '0' && sql[k] <= '9' && k > i + 1) || sql[k] == '_'); k++) {}
+    return k < n && sql[k] == '$' ? k + 1 : 0;
+}
+
+/* Where the statement starting at i ends: past its semicolon, or n. *end
+ * is where its text ends (the semicolon itself excluded). Quotes, dollar
+ * quotes, comments and BEGIN ... END blocks keep their semicolons. */
+static size_t statement_end(const char *sql, size_t n, size_t i, size_t *end)
+{
+    script_block_t block;
+    memset(&block, 0, sizeof(block));
+    while (i < n) {
+        char ch;
+        ch = sql[i];
+        if (ch == '\'' || ch == '"') {
+            int escapes;
+            escapes = ch == '\'' && i > 0 && (sql[i - 1] == 'E' || sql[i - 1] == 'e') &&
+                      (i < 2 || !((sql[i - 2] >= 'a' && sql[i - 2] <= 'z') || (sql[i - 2] >= 'A' && sql[i - 2] <= 'Z') ||
+                                  sql[i - 2] == '_' || (sql[i - 2] >= '0' && sql[i - 2] <= '9')));
+            script_block_word(&block);
+            for (i++; i < n; i++) {
+                if (escapes && sql[i] == '\\') { i++; continue; }
+                if (sql[i] == ch) {
+                    if (i + 1 < n && sql[i + 1] == ch) { i++; continue; }
+                    break;
+                }
+            }
+            i++;
+            continue;
+        }
+        if (ch == '$') {
+            size_t tag;
+            tag = dollar_tag(sql, n, i);
+            if (tag) {
+                size_t length, k;
+                length = tag - i;
+                script_block_word(&block);
+                for (k = tag; k + length <= n; k++)
+                    if (sql[k] == '$' && !memcmp(sql + k, sql + i, length)) break;
+                i = k + length <= n ? k + length : n;
+                continue;
+            }
+        }
+        if ((ch == '-' && i + 1 < n && sql[i + 1] == '-') || (ch == '/' && i + 1 < n && sql[i + 1] == '*')) {
+            script_block_word(&block);
+            i = skip_space(sql, n, i);
+            continue;
+        }
+        if (ch == ';' && !script_block_open(&block)) {
+            *end = i;
+            return i + 1;
+        }
+        script_block_char(&block, ch);
+        i++;
+    }
+    *end = n;
+    return n;
+}
+
+/* $n placeholders become ?; occurrence[k] is the n of the k-th. Quotes,
+ * dollar quotes and comments are left as they are. */
+static char *rewrite_parameters(const char *sql, size_t n, int **occurrence, int *count, int *largest)
+{
+    char *out;
+    size_t i, o;
+    int capacity;
+    out = (char *)malloc(n + 1);
+    *occurrence = NULL;
+    *count = *largest = 0;
+    capacity = 0;
+    if (!out) return NULL;
+    for (i = o = 0; i < n; ) {
+        char ch;
+        ch = sql[i];
+        if (ch == '\'' || ch == '"') {
+            size_t start;
+            start = i;
+            for (i++; i < n; i++) {
+                if (sql[i] == '\\' && ch == '\'' && start > 0 && (sql[start - 1] == 'E' || sql[start - 1] == 'e')) {
+                    i++;
+                    continue;
+                }
+                if (sql[i] == ch) {
+                    if (i + 1 < n && sql[i + 1] == ch) { i++; continue; }
+                    break;
+                }
+            }
+            if (i < n) i++;
+            memcpy(out + o, sql + start, i - start);
+            o += i - start;
+            continue;
+        }
+        if (ch == '$' && i + 1 < n && sql[i + 1] >= '0' && sql[i + 1] <= '9' &&
+            !(i > 0 && ((sql[i - 1] >= 'a' && sql[i - 1] <= 'z') || (sql[i - 1] >= 'A' && sql[i - 1] <= 'Z') ||
+                        sql[i - 1] == '_' || (sql[i - 1] >= '0' && sql[i - 1] <= '9')))) {
+            long number;
+            number = 0;
+            for (i++; i < n && sql[i] >= '0' && sql[i] <= '9'; i++)
+                if (number < 100000) number = number * 10 + (sql[i] - '0');
+            if (*count == capacity) {
+                int *grown;
+                capacity = capacity ? capacity * 2 : 8;
+                grown = (int *)realloc(*occurrence, (size_t)capacity * sizeof(int));
+                if (!grown) { free(out); free(*occurrence); *occurrence = NULL; return NULL; }
+                *occurrence = grown;
+            }
+            (*occurrence)[(*count)++] = (int)number;
+            if (number > *largest) *largest = (int)number;
+            out[o++] = '?';
+            continue;
+        }
+        if (ch == '$') {
+            size_t tag;
+            tag = dollar_tag(sql, n, i);
+            if (tag) {
+                size_t length, k, end;
+                length = tag - i;
+                for (k = tag; k + length <= n; k++)
+                    if (sql[k] == '$' && !memcmp(sql + k, sql + i, length)) break;
+                end = k + length <= n ? k + length : n;
+                memcpy(out + o, sql + i, end - i);
+                o += end - i;
+                i = end;
+                continue;
+            }
+        }
+        if ((ch == '-' && i + 1 < n && sql[i + 1] == '-') || (ch == '/' && i + 1 < n && sql[i + 1] == '*')) {
+            size_t end;
+            end = skip_space(sql, n, i);
+            memcpy(out + o, sql + i, end - i);
+            o += end - i;
+            i = end;
+            continue;
+        }
+        out[o++] = ch;
+        i++;
+    }
+    out[o] = '\0';
+    return out;
+}
+
+/* Transaction control, and what runs only outside a transaction. */
+static int controls_transaction(char w[3][32])
+{
+    return !strcmp(w[0], "begin") || !strcmp(w[0], "start") || !strcmp(w[0], "commit") || !strcmp(w[0], "end") ||
+           !strcmp(w[0], "rollback") || !strcmp(w[0], "abort") || !strcmp(w[0], "savepoint") ||
+           !strcmp(w[0], "release") || !strcmp(w[0], "vacuum") || !strcmp(w[0], "checkpoint") ||
+           (!strcmp(w[0], "prepare") && !strcmp(w[1], "transaction"));
+}
+
+/* In a failed transaction block: what may still run. */
+static int ends_failed_block(char w[3][32])
+{
+    return !strcmp(w[0], "rollback") || !strcmp(w[0], "abort") || !strcmp(w[0], "commit") || !strcmp(w[0], "end");
+}
+
+/* The command tag: CREATE TABLE, DROP INDEX, ... from the text when the
+ * engine names none. */
+static void text_tag(char w[3][32], char *tag)
+{
+    const char *first;
+    size_t k;
+    first = w[0];
+    if (!strcmp(first, "create") || !strcmp(first, "drop") || !strcmp(first, "alter")) {
+        const char *second;
+        second = w[1];
+        if (!strcmp(second, "or")) second = "function";   /* CREATE OR REPLACE x: rare beyond these */
+        if (!strcmp(second, "unique")) second = "index";
+        if (!strcmp(second, "temp") || !strcmp(second, "temporary") || !strcmp(second, "unlogged") ||
+            !strcmp(second, "global") || !strcmp(second, "local")) second = w[2][0] ? w[2] : "table";
+        if (!strcmp(second, "materialized")) second = "materialized view";
+        sprintf(tag, "%.31s %.31s", first, second);
+    } else if (!strcmp(first, "start")) strcpy(tag, "start transaction");
+    else if (!strcmp(first, "end")) strcpy(tag, "commit");
+    else if (!strcmp(first, "abort")) strcpy(tag, "rollback");
+    else if (!strcmp(first, "truncate")) strcpy(tag, "truncate table");
+    else if (!strcmp(first, "refresh")) strcpy(tag, "refresh materialized view");
+    else if (!strcmp(first, "discard")) sprintf(tag, "discard %.31s", w[1][0] ? w[1] : "all");
+    else if (!strcmp(first, "reset")) strcpy(tag, "reset");
+    else strcpy(tag, first[0] ? first : "select");
+    for (k = 0; tag[k]; k++) if (tag[k] >= 'a' && tag[k] <= 'z') tag[k] = (char)(tag[k] - 32);
+}
+
+/* ---- values ------------------------------------------------------------ */
+
+static int needs_array_quotes(const char *s, size_t n)
+{
+    size_t i;
+    if (!n || (n == 4 && (s[0] == 'N' || s[0] == 'n') && (s[1] == 'U' || s[1] == 'u') &&
+               (s[2] == 'L' || s[2] == 'l') && (s[3] == 'L' || s[3] == 'l')))
+        return 1;
+    for (i = 0; i < n; i++)
+        if (s[i] == '"' || s[i] == '\\' || s[i] == '{' || s[i] == '}' || s[i] == ',' || s[i] == ' ' ||
+            s[i] == '\t' || s[i] == '\n' || s[i] == '\r')
+            return 1;
+    return 0;
+}
+
+/* An interval view as PostgreSQL prints it ("postgres" style). */
+static void interval_text(buffer_t *b, int type, const char *s, size_t n)
+{
+    char out[96];
+    size_t i;
+    int negative;
+    i = 0;
+    negative = n && s[0] == '-';
+    if (negative) i++;
+    out[0] = '\0';
+    if (type == DB_INTERVAL_YM) {
+        long y, m;
+        y = digits_at(s, n, &i, 12);
+        if (i < n && s[i] == '-') i++;
+        m = digits_at(s, n, &i, 4);
+        if (y) sprintf(out, "%s%ld year%s", negative ? "-" : "", y, y == 1 ? "" : "s");
+        if (m) sprintf(out + strlen(out), "%s%s%ld mon%s", y ? " " : "", negative ? "-" : "", m, m == 1 ? "" : "s");
+        if (!y && !m) strcpy(out, "00:00:00");
+        put_bytes(b, out, strlen(out));
+        return;
+    }
+    {
+        long days;
+        size_t mark, clock;
+        mark = i;
+        days = digits_at(s, n, &i, 12);
+        if (i < n && s[i] == ' ') {
+            i++;
+            clock = i;
+        } else {
+            days = 0;
+            clock = mark;
+        }
+        if (days) sprintf(out, "%s%ld day%s", negative ? "-" : "", days, days == 1 ? "" : "s");
+        put_bytes(b, out, strlen(out));
+        /* The clock part unless it is zero beside days. */
+        if (!days || strspn(s + clock, "0:.") != n - clock) {
+            if (days) put_byte(b, ' ');
+            if (negative) put_byte(b, '-');
+            put_bytes(b, s + clock, n - clock);
+        }
+    }
+}
+
+static void scalar_text(buffer_t *b, int type, long integer, const char *text, size_t size)
+{
+    char number[32];
+    size_t i;
+    static const char hex[] = "0123456789abcdef";
+    switch (type) {
+    case DB_INTEGER:
+        sprintf(number, "%ld", integer);
+        put_bytes(b, number, strlen(number));
+        break;
+    case DB_BOOLEAN:
+        put_byte(b, integer ? 't' : 'f');
+        break;
+    case DB_BINARY:
+        put_bytes(b, "\\x", 2);
+        if (reserve(b, size * 2)) {
+            for (i = 0; i < size; i++) {
+                b->data[b->used++] = (unsigned char)hex[((const unsigned char *)text)[i] >> 4];
+                b->data[b->used++] = (unsigned char)hex[((const unsigned char *)text)[i] & 15];
+            }
+        }
+        break;
+    case DB_INTERVAL_YM: case DB_INTERVAL_DT:
+        interval_text(b, type, text, size);
+        break;
+    case DB_TIMESTAMP_TZ: case DB_TIME_TZ:
+        /* +HH:00 as PostgreSQL writes it, +HH. */
+        if (size >= 6 && (text[size - 6] == '+' || text[size - 6] == '-') && text[size - 3] == ':' &&
+            text[size - 2] == '0' && text[size - 1] == '0')
+            size -= 3;
+        put_bytes(b, text, size);
+        break;
+    default:
+        put_bytes(b, text, size);
+    }
+}
+
+static void value_text(buffer_t *b, int type, long integer, const db_text_t *view);
+
+static void array_text(buffer_t *b, int type, const db_text_t *view)
+{
+    int element, valid, first;
+    size_t offset;
+    long integer;
+    db_text_t text;
+    char scratch[DB_ELEMENT_BUFFER];
+    element = type >= DB_MULTISET ? type - DB_MULTISET : type - DB_ARRAY;
+    put_byte(b, '{');
+    offset = 0;
+    first = 1;
+    while (db_collection_next(view, (db_type_t)element, &offset, &valid, &integer, &text, scratch)) {
+        if (!first) put_byte(b, ',');
+        first = 0;
+        if (!valid) { put_bytes(b, "NULL", 4); continue; }
+        if (element >= DB_ARRAY) { array_text(b, element, &text); continue; }
+        {
+            buffer_t one;
+            memset(&one, 0, sizeof(one));
+            scalar_text(&one, element, integer, text.data, text.size);
+            if (one.failed) b->failed = 1;
+            else if (needs_array_quotes((const char *)one.data, one.used)) {
+                size_t i;
+                put_byte(b, '"');
+                for (i = 0; i < one.used; i++) {
+                    if (one.data[i] == '"' || one.data[i] == '\\') put_byte(b, '\\');
+                    put_byte(b, one.data[i]);
+                }
+                put_byte(b, '"');
+            } else put_bytes(b, one.data, one.used);
+            free(one.data);
+        }
+    }
+    put_byte(b, '}');
+}
+
+static void value_text(buffer_t *b, int type, long integer, const db_text_t *view)
+{
+    if (type >= DB_ARRAY) array_text(b, type, view);
+    else scalar_text(b, type, integer, view ? view->data : NULL, view ? view->size : 0);
+}
+
+static int little_endian(void)
+{
+    unsigned int one;
+    one = 1;
+    return *(unsigned char *)&one == 1;
+}
+
+/* NUMERIC's binary form: base 10000 digits around the point. */
+static int numeric_binary(buffer_t *b, const char *s, size_t n)
+{
+    char integer_part[96], fraction[96];
+    size_t i, ni, nf;
+    int negative, groups[96], count, weight, k, dscale, lead;
+    i = 0;
+    negative = n && s[0] == '-';
+    if (n && (s[0] == '-' || s[0] == '+')) i++;
+    ni = nf = 0;
+    while (i < n && s[i] >= '0' && s[i] <= '9' && ni < sizeof(integer_part) - 1) integer_part[ni++] = s[i++];
+    if (i < n && s[i] == '.') i++;
+    while (i < n && s[i] >= '0' && s[i] <= '9' && nf < sizeof(fraction) - 1) fraction[nf++] = s[i++];
+    if (i != n) return 0;
+    dscale = (int)nf;
+    /* Integer digits in groups from the point leftwards. */
+    lead = 0;
+    while (lead < (int)ni && integer_part[lead] == '0') lead++;
+    count = 0;
+    {
+        int digits, first;
+        digits = (int)ni - lead;
+        first = digits % 4 ? digits % 4 : 4;
+        weight = digits ? (digits + 3) / 4 - 1 : -1;
+        for (k = lead; k < (int)ni; ) {
+            int g, take;
+            take = k == lead ? first : 4;
+            for (g = 0; take--; k++) g = g * 10 + (integer_part[k] - '0');
+            groups[count++] = g;
+        }
+    }
+    for (k = 0; k < (int)nf; k += 4) {
+        int g, j;
+        for (g = 0, j = 0; j < 4; j++) g = g * 10 + (k + j < (int)nf ? fraction[k + j] - '0' : 0);
+        groups[count++] = g;
+    }
+    /* Leading zero groups (a value below one) and trailing ones go. */
+    k = 0;
+    if (weight < 0) {
+        while (k < count && groups[k] == 0) { k++; weight--; }
+    }
+    while (count > k && groups[count - 1] == 0) count--;
+    if (count == k) weight = 0;
+    put_int32(b, 8 + 2 * (count - k));
+    put_int16(b, count - k);
+    put_int16(b, weight);
+    put_int16(b, count == k ? 0 : negative ? 0x4000 : 0);
+    put_int16(b, dscale);
+    for (; k < count; k++) put_int16(b, groups[k]);
+    return 1;
+}
+
+/* A value in binary; 0 when its type has none here. */
+static int value_binary(buffer_t *b, int type, long integer, const db_text_t *view)
+{
+    unsigned char x[8];
+    size_t i, n;
+    const char *s;
+    s = view ? view->data : NULL;
+    n = view ? view->size : 0;
+    switch (type) {
+    case DB_INTEGER:
+        put_int32(b, 4);
+        put_int32(b, integer);
+        return 1;
+    case DB_BOOLEAN:
+        put_int32(b, 1);
+        put_byte(b, integer != 0);
+        return 1;
+    case DB_TEXT: case DB_BINARY:
+        put_int32(b, (long)n);
+        put_bytes(b, s, n);
+        return 1;
+    case DB_BIGINT:
+        if (!be64_parse(x, s, n)) return 0;
+        put_int32(b, 8);
+        put_bytes(b, x, 8);
+        return 1;
+    case DB_DOUBLE: {
+        double d;
+        unsigned char raw[sizeof(double)];
+        char text[64];
+        if (n >= sizeof(text) || sizeof(double) != 8) return 0;
+        memcpy(text, s, n);
+        text[n] = '\0';
+        d = strtod(text, NULL);
+        memcpy(raw, &d, 8);
+        put_int32(b, 8);
+        for (i = 0; i < 8; i++) put_byte(b, raw[little_endian() ? 7 - i : i]);
+        return 1;
+    }
+    case DB_DECIMAL:
+        return numeric_binary(b, s, n);
+    case DB_DATE: {
+        long days;
+        i = 0;
+        if (!parse_date(s, n, &i, &days)) return 0;
+        put_int32(b, 4);
+        put_int32(b, days);
+        return 1;
+    }
+    case DB_TIME: {
+        long seconds, micros;
+        i = 0;
+        if (!parse_clock(s, n, &i, &seconds, &micros)) return 0;
+        micros_be64(x, 0, seconds, micros);
+        put_int32(b, 8);
+        put_bytes(b, x, 8);
+        return 1;
+    }
+    case DB_TIME_TZ: {
+        long seconds, micros, east;
+        i = 0;
+        if (!parse_clock(s, n, &i, &seconds, &micros) || !parse_zone(s, n, &i, &east)) return 0;
+        micros_be64(x, 0, seconds, micros);
+        put_int32(b, 12);
+        put_bytes(b, x, 8);
+        put_int32(b, -east);
+        return 1;
+    }
+    case DB_TIMESTAMP: case DB_TIMESTAMP_TZ: {
+        long days, seconds, micros, east;
+        i = 0;
+        if (!parse_date(s, n, &i, &days) || i >= n || (s[i] != ' ' && s[i] != 'T')) return 0;
+        i++;
+        if (!parse_clock(s, n, &i, &seconds, &micros)) return 0;
+        east = 0;
+        if (type == DB_TIMESTAMP_TZ && !parse_zone(s, n, &i, &east)) return 0;
+        seconds -= east;
+        micros_be64(x, days, seconds, micros);
+        put_int32(b, 8);
+        put_bytes(b, x, 8);
+        return 1;
+    }
+    case DB_INTERVAL_YM: {
+        long y, m;
+        int negative;
+        i = 0;
+        negative = n && s[0] == '-';
+        if (negative) i++;
+        y = digits_at(s, n, &i, 12);
+        if (i < n && s[i] == '-') i++;
+        m = digits_at(s, n, &i, 4);
+        put_int32(b, 16);
+        memset(x, 0, 8);
+        put_bytes(b, x, 8);
+        put_int32(b, 0);
+        put_int32(b, (negative ? -1 : 1) * (y * 12 + m));
+        return 1;
+    }
+    case DB_INTERVAL_DT: {
+        long days, seconds, micros;
+        int negative;
+        size_t mark;
+        i = 0;
+        negative = n && s[0] == '-';
+        if (negative) i++;
+        mark = i;
+        days = digits_at(s, n, &i, 12);
+        if (i < n && s[i] == ' ') i++;
+        else { days = 0; i = mark; }
+        if (!parse_clock(s, n, &i, &seconds, &micros)) return 0;
+        micros_be64(x, 0, seconds, micros);
+        if (negative) be64_negate(x);
+        put_int32(b, 16);
+        put_bytes(b, x, 8);
+        put_int32(b, negative ? -days : days);
+        put_int32(b, 0);
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
+/* ---- parameters -------------------------------------------------------- */
+
+static int text_oid(unsigned long oid)
+{
+    return oid == 0 || oid == 25 || oid == 1043 || oid == 1042 || oid == 19 || oid == 705 || oid == 114 ||
+           oid == 3802 || oid == 2950;
+}
+
+static unsigned long wanted_oid(statement_t *st, int number)
+{
+    int k, size;
+    if (st->oids && number <= st->params && st->oids[number - 1]) return st->oids[number - 1];
+    for (k = 0; k < st->occurrences; k++)
+        if (st->occurrence[k] == number) {
+            int type;
+            type = (int)db_parameter_type(st->stmt, (size_t)k + 1);
+            return type == DB_NULL ? 25 : type_oid(type, &size);
+        }
+    return 25;
+}
+
+/* A bytea parameter's text: \x hex, or escapes. */
+static unsigned char *bytea_text(const char *s, size_t n, size_t *out)
+{
+    unsigned char *b;
+    size_t i, o;
+    b = (unsigned char *)malloc(n + 1);
+    if (!b) return NULL;
+    o = 0;
+    if (n >= 2 && s[0] == '\\' && s[1] == 'x') {
+        for (i = 2; i + 1 < n; i += 2) {
+            int hi, lo;
+            hi = s[i] <= '9' ? s[i] - '0' : (s[i] | 32) - 'a' + 10;
+            lo = s[i + 1] <= '9' ? s[i + 1] - '0' : (s[i + 1] | 32) - 'a' + 10;
+            b[o++] = (unsigned char)(hi * 16 + lo);
+        }
+    } else {
+        for (i = 0; i < n; i++) {
+            if (s[i] == '\\' && i + 1 < n && s[i + 1] == '\\') { b[o++] = '\\'; i++; }
+            else if (s[i] == '\\' && i + 3 < n) {
+                b[o++] = (unsigned char)(((s[i + 1] - '0') << 6) | ((s[i + 2] - '0') << 3) | (s[i + 3] - '0'));
+                i += 3;
+            } else b[o++] = (unsigned char)s[i];
+        }
+    }
+    *out = o;
+    return b;
+}
+
+/* One value for engine parameter index (from one), as the client sent it. */
+static db_status_t bind_one(db_stmt_t *stmt, size_t index, unsigned long oid, int format, const unsigned char *data,
+                            long length)
+{
+    const char *s;
+    size_t n;
+    char text[96];
+    if (length < 0) return db_bind_null(stmt, index);
+    s = (const char *)data;
+    n = (size_t)length;
+    if (format == 1) {
+        /* Binary: the type's own bytes, read into its text. */
+        switch (oid) {
+        case 16:
+            return length == 1 ? db_bind_boolean(stmt, index, data[0] != 0) : DB_TYPE;
+        case 21:
+            return length == 2 ? db_bind_integer(stmt, index, get_int16(data)) : DB_TYPE;
+        case 23:
+            return length == 4 ? db_bind_integer(stmt, index, get_int32_signed(data)) : DB_TYPE;
+        case 20:
+            if (length != 8) return DB_TYPE;
+            be64_text(data, text);
+            return db_bind_bigint(stmt, index, text);
+        case 700: case 701: {
+            unsigned char raw[8];
+            double d;
+            int i;
+            if (length == 4) {
+                float f;
+                for (i = 0; i < 4; i++) raw[i] = data[little_endian() ? 3 - i : i];
+                memcpy(&f, raw, 4);
+                d = f;
+            } else if (length == 8) {
+                for (i = 0; i < 8; i++) raw[i] = data[little_endian() ? 7 - i : i];
+                memcpy(&d, raw, 8);
+            } else return DB_TYPE;
+            return db_bind_double(stmt, index, d);
+        }
+        case 17:
+            return db_bind_blob(stmt, index, data, n);
+        case 1082: {
+            long y, m, d;
+            if (length != 4) return DB_TYPE;
+            civil_from_days(get_int32_signed(data) + PG_EPOCH_DAYS, &y, &m, &d);
+            sprintf(text, "%04ld-%02ld-%02ld", y, m, d);
+            return db_bind_date(stmt, index, text);
+        }
+        case 1114: case 1184: {
+            long days, seconds, micros, y, m, d;
+            if (length != 8) return DB_TYPE;
+            be64_micros(data, &days, &seconds, &micros);
+            civil_from_days(days + PG_EPOCH_DAYS, &y, &m, &d);
+            sprintf(text, "%04ld-%02ld-%02ld %02ld:%02ld:%02ld.%06ld%s", y, m, d, seconds / 3600, seconds / 60 % 60,
+                    seconds % 60, micros, oid == 1184 ? "+00:00" : "");
+            return db_bind_timestamp(stmt, index, text);
+        }
+        case 1083: {
+            long days, seconds, micros;
+            if (length != 8) return DB_TYPE;
+            be64_micros(data, &days, &seconds, &micros);
+            sprintf(text, "%02ld:%02ld:%02ld.%06ld", seconds / 3600, seconds / 60 % 60, seconds % 60, micros);
+            return db_bind_time(stmt, index, text);
+        }
+        case 1700: {
+            int count, weight, sign, dscale, k, digit;
+            char *t;
+            size_t o;
+            db_status_t status;
+            if (length < 8) return DB_TYPE;
+            count = get_int16(data);
+            weight = get_int16(data + 2);
+            sign = get_int16(data + 4) & 0xFFFF;
+            dscale = get_int16(data + 6);
+            if (count < 0 || length != 8 + 2 * count || dscale < 0) return DB_TYPE;
+            t = (char *)malloc((size_t)(count + weight + 4) * 4 + (size_t)dscale + 16);
+            if (!t) return DB_NOMEM;
+            o = 0;
+            if (sign == 0x4000) t[o++] = '-';
+            if (weight < 0) t[o++] = '0';
+            for (k = 0; k <= weight; k++) {
+                digit = k < count ? get_int16(data + 8 + 2 * k) : 0;
+                o += (size_t)sprintf(t + o, k ? "%04d" : "%d", digit);
+            }
+            if (dscale > 0) {
+                int written;
+                t[o++] = '.';
+                written = 0;
+                for (k = weight + 1; written < dscale; k++) {
+                    char group[8];
+                    int j;
+                    digit = k >= 0 && k < count ? get_int16(data + 8 + 2 * k) : 0;
+                    sprintf(group, "%04d", digit);
+                    for (j = 0; j < 4 && written < dscale; j++, written++) t[o++] = group[j];
+                }
+            }
+            t[o] = '\0';
+            status = db_bind_decimal(stmt, index, t);
+            free(t);
+            return status;
+        }
+        case 25: case 1043: case 1042: case 19: case 705: case 114: case 0:
+            return db_bind_text(stmt, index, s, n);
+        case 2950:
+            if (length != 16) return DB_TYPE;
+            sprintf(text, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", data[0], data[1],
+                    data[2], data[3], data[4], data[5], data[6], data[7], data[8], data[9], data[10], data[11],
+                    data[12], data[13], data[14], data[15]);
+            return db_bind_text(stmt, index, text, 36);
+        default:
+            return DB_TYPE;
+        }
+    }
+    if (text_oid(oid)) return db_bind_untyped(stmt, index, s, n);
+    if (oid == 17) {
+        unsigned char *bytes;
+        size_t size;
+        db_status_t status;
+        bytes = bytea_text(s, n, &size);
+        if (!bytes) return DB_NOMEM;
+        status = db_bind_blob(stmt, index, bytes, size);
+        free(bytes);
+        return status;
+    }
+    if (oid == 21 || oid == 23 || oid == 20) {
+        unsigned char x[8];
+        if (n < sizeof(text) && be64_parse(x, s, n)) {
+            memcpy(text, s, n);
+            text[n] = '\0';
+            if (n <= 9 || (oid != 20 && n <= 10)) return db_bind_integer(stmt, index, strtol(text, NULL, 10));
+            return db_bind_bigint(stmt, index, text);
+        }
+        return db_bind_untyped(stmt, index, s, n);
+    }
+    if (oid == 1184 || oid == 1266) {
+        /* +HH as +HH:00, as the engine reads displacements. */
+        if (n + 3 < sizeof(text) && n >= 3 && (s[n - 3] == '+' || s[n - 3] == '-')) {
+            memcpy(text, s, n);
+            memcpy(text + n, ":00", 4);
+            return oid == 1184 ? db_bind_timestamp(stmt, index, text) : db_bind_time(stmt, index, text);
+        }
+    }
+    if (n < sizeof(text)) {
+        memcpy(text, s, n);
+        text[n] = '\0';
+        switch (oid) {
+        case 16: {
+            char c0;
+            c0 = n ? (char)(s[0] | 32) : 0;
+            if (c0 == 't' || c0 == 'y' || c0 == '1' || (c0 == 'o' && n > 1 && (s[1] | 32) == 'n'))
+                return db_bind_boolean(stmt, index, 1);
+            if (c0 == 'f' || c0 == 'n' || c0 == '0' || c0 == 'o') return db_bind_boolean(stmt, index, 0);
+            return db_bind_untyped(stmt, index, s, n);
+        }
+        case 700: case 701: {
+            char *end;
+            double d;
+            d = strtod(text, &end);
+            if (*end) return db_bind_untyped(stmt, index, s, n);
+            return db_bind_double(stmt, index, d);
+        }
+        case 1700: return db_bind_decimal(stmt, index, text);
+        case 1082: return db_bind_date(stmt, index, text);
+        case 1083: return db_bind_time(stmt, index, text);
+        case 1114: case 1184: return db_bind_timestamp(stmt, index, text);
+        default: break;
+        }
+    }
+    return db_bind_untyped(stmt, index, s, n);
+}
+
+/* ---- results ----------------------------------------------------------- */
+
+static void row_description(client_t *c, db_stmt_t *stmt, const short *formats, int format_count)
+{
+    size_t at, i, columns;
+    columns = db_column_count(stmt);
+    at = begin(&c->held, 'T');
+    put_int16(&c->held, (long)columns);
+    for (i = 0; i < columns; i++) {
+        int type, size, format;
+        unsigned long oid;
+        type = (int)db_column_type(stmt, i);
+        oid = type == DB_NULL ? 25 : type_oid(type, &size);
+        if (type == DB_NULL) size = -1;
+        format = format_count == 1 ? formats[0] : (int)i < format_count ? formats[i] : 0;
+        put_string(&c->held, db_column_name(stmt, i));
+        put_int32(&c->held, 0);
+        put_int16(&c->held, 0);
+        put_int32(&c->held, (long)oid);
+        put_int16(&c->held, size);
+        put_int32(&c->held, -1);
+        put_int16(&c->held, format);
+    }
+    finish(&c->held, at);
+}
+
+/* One row of batch as a DataRow; 0 when a binary format is not to be had. */
+static int data_row(client_t *c, const db_batch_t *batch, size_t r, const short *formats, int format_count)
+{
+    size_t at, k, start;
+    start = c->held.used;
+    at = begin(&c->held, 'D');
+    put_int16(&c->held, (long)batch->column_count);
+    for (k = 0; k < batch->column_count; k++) {
+        const db_vector_t *v;
+        int format;
+        long integer;
+        v = &batch->columns[k];
+        format = format_count == 1 ? formats[0] : (int)k < format_count ? formats[k] : 0;
+        if (!v->valid[r]) { put_int32(&c->held, -1); continue; }
+        integer = v->integers ? v->integers[r] : 0;
+        if (format == 1) {
+            if (!value_binary(&c->held, (int)v->type, integer, v->texts ? &v->texts[r] : NULL)) {
+                c->held.used = start;
+                return 0;
+            }
+        } else {
+            size_t mark;
+            mark = c->held.used;
+            put_int32(&c->held, 0);
+            value_text(&c->held, (int)v->type, integer, v->texts ? &v->texts[r] : NULL);
+            if (!c->held.failed) set_int32(c->held.data + mark, (unsigned long)(c->held.used - mark - 4));
+        }
+    }
+    finish(&c->held, at);
+    return 1;
+}
+
+static void complete_tag(client_t *c, db_stmt_t *stmt, const char *sql, unsigned long rows)
+{
+    char words[3][32], tag[96];
+    const char *engine;
+    first_words(sql, strlen(sql), words);
+    engine = db_command_tag(stmt);
+    if (engine && !strcmp(engine, "SELECT")) {
+        if (!strcmp(words[0], "show")) strcpy(tag, "SHOW");
+        else if (!strcmp(words[0], "explain")) strcpy(tag, "EXPLAIN");
+        else if (!strcmp(words[0], "fetch") || !strcmp(words[0], "move"))
+            sprintf(tag, "%s %lu", words[0][0] == 'f' ? "FETCH" : "MOVE", rows);
+        else if (!strcmp(words[0], "create")) sprintf(tag, "SELECT %lu", (unsigned long)db_changes(stmt));
+        else sprintf(tag, "SELECT %lu", rows);
+    } else if (engine && !strcmp(engine, "INSERT"))
+        sprintf(tag, "INSERT 0 %lu", (unsigned long)db_changes(stmt));
+    else if (engine && (!strcmp(engine, "UPDATE") || !strcmp(engine, "DELETE") || !strcmp(engine, "MERGE")))
+        sprintf(tag, "%s %lu", engine, (unsigned long)db_changes(stmt));
+    else if (engine && !strcmp(engine, "ROLLBACK") && !strcmp(words[0], "release")) strcpy(tag, "RELEASE");
+    else if (engine && strcmp(engine, "SET")) {
+        if (!strcmp(words[0], "start")) strcpy(tag, "START TRANSACTION");
+        else strcpy(tag, engine);
+    } else if (!strcmp(words[0], "copy")) sprintf(tag, "COPY %lu", (unsigned long)db_changes(stmt));
+    else text_tag(words, tag);
+    command_complete(c, tag);
+}
+
+/* ---- the database's holder -------------------------------------------- */
+
+static void use_session(server_t *s, client_t *c)
+{
+    if (s->owner != c) (void)db_session_use(s->db, c->session);
+}
+
+static int suspended_portal(client_t *c)
+{
+    portal_t *p;
+    for (p = c->portals; p; p = p->next)
+        if (p->suspended) return 1;
+    return 0;
+}
+
+/* After a client's statement: it holds the database while a transaction
+ * or a suspended result of its own is open. */
+static void settle_owner(server_t *s, client_t *c)
+{
+    if (db_in_transaction(s->db) || suspended_portal(c) || c->copy) {
+        s->owner = c;
+        return;
+    }
+    if (s->owner == c) s->owner = NULL;
+    c->failed = 0;
+}
+
+/* An error in a transaction block fails it, as PostgreSQL's do. */
+static void statement_failed(server_t *s, client_t *c)
+{
+    if (db_in_transaction(s->db)) c->failed = 1;
+}
+
+/* ---- running statements ------------------------------------------------ */
+
+static void free_statement(server_t *s, statement_t *st)
+{
+    (void)s;
+    if (st->stmt) db_finalize(st->stmt);
+    free(st->name);
+    free(st->sql);
+    free(st->occurrence);
+    free(st->oids);
+    free(st);
+}
+
+static void close_portal(portal_t *p)
+{
+    if (p->stmt && p->own) db_finalize(p->stmt);
+    else if (p->stmt && (p->started && !p->done)) db_reset(p->stmt);
+    if (p->source && p->suspended) p->source->busy = 0;
+    free(p->name);
+    free(p->formats);
+    free(p);
+}
+
+static void drop_portal(client_t *c, const char *name)
+{
+    portal_t **at, *p;
+    for (at = &c->portals; *at; at = &(*at)->next)
+        if (!strcmp((*at)->name, name)) {
+            p = *at;
+            *at = p->next;
+            close_portal(p);
+            return;
+        }
+}
+
+static void drop_portals_of(client_t *c, statement_t *st)
+{
+    portal_t **at, *p;
+    for (at = &c->portals; *at; ) {
+        if ((*at)->source == st) {
+            p = *at;
+            *at = p->next;
+            close_portal(p);
+        } else at = &(*at)->next;
+    }
+}
+
+/* Outside a transaction block, results end at Sync: the portals close. */
+static void close_open_portals(client_t *c)
+{
+    portal_t **at, *p;
+    for (at = &c->portals; *at; ) {
+        if ((*at)->started && !(*at)->done) {
+            p = *at;
+            *at = p->next;
+            close_portal(p);
+        } else at = &(*at)->next;
+    }
+}
+
+static statement_t *find_statement(client_t *c, const char *name)
+{
+    statement_t *st;
+    for (st = c->statements; st; st = st->next)
+        if (!strcmp(st->name, name)) return st;
+    return NULL;
+}
+
+static void drop_statement(server_t *s, client_t *c, const char *name)
+{
+    statement_t **at, *st;
+    for (at = &c->statements; *at; at = &(*at)->next)
+        if (!strcmp((*at)->name, name)) {
+            st = *at;
+            *at = st->next;
+            drop_portals_of(c, st);
+            free_statement(s, st);
+            return;
+        }
+}
+
+/* Prepare again after a change of the catalog made the statement stale. */
+static int stale(db_t *db)
+{
+    const db_error_t *e;
+    e = db_last_error(db);
+    return e->code == DB_STATE && strstr(e->message, "prepare again") != NULL;
+}
+
+/* COPY ... FROM STDIN or TO STDOUT: where STDIN/STDOUT is, or 0. */
+static int copy_target(const char *sql, size_t n, size_t *at, int *in)
+{
+    char w[32];
+    size_t i;
+    int quote, words, from;
+    i = skip_space(sql, n, 0);
+    i = word_at(sql, n, i, w);
+    if (strcmp(w, "copy")) return 0;
+    words = from = 0;
+    quote = 0;
+    while (i < n) {
+        if (quote) { if (sql[i] == quote) quote = 0; i++; continue; }
+        if (sql[i] == '\'' || sql[i] == '"') { quote = sql[i++]; continue; }
+        if ((sql[i] >= 'a' && sql[i] <= 'z') || (sql[i] >= 'A' && sql[i] <= 'Z')) {
+            size_t start;
+            start = i;
+            i = word_at(sql, n, i, w);
+            words++;
+            if (from == 1 && !strcmp(w, "stdin")) { *at = start; *in = 1; return 1; }
+            if (from == 2 && !strcmp(w, "stdout")) { *at = start; *in = 0; return 1; }
+            from = !strcmp(w, "from") ? 1 : !strcmp(w, "to") ? 2 : 0;
+            continue;
+        }
+        i++;
+    }
+    (void)words;
+    return 0;
+}
+
+/* The COPY statement with the file's path in place of STDIN or STDOUT. */
+static char *copy_statement(const char *sql, size_t at, int in, const char *path)
+{
+    char *t;
+    size_t n, word;
+    n = strlen(sql);
+    word = in ? 5 : 6;
+    t = (char *)malloc(n + strlen(path) + 4);
+    if (!t) return NULL;
+    memcpy(t, sql, at);
+    sprintf(t + at, "'%s'%s", path, sql + at + word);
+    return t;
+}
+
+static int run_sql_text(server_t *s, client_t *c, const char *sql);
+
+/* The fields of the first line COPY wrote: tabs, or commas outside
+ * quotes for CSV. */
+static int copy_csv(const char *sql)
+{
+    char w[32];
+    size_t i, n;
+    n = strlen(sql);
+    for (i = 0; i < n; ) {
+        if ((sql[i] >= 'a' && sql[i] <= 'z') || (sql[i] >= 'A' && sql[i] <= 'Z')) {
+            i = word_at(sql, n, i, w);
+            if (!strcmp(w, "csv")) return 1;
+        } else i++;
+    }
+    return 0;
+}
+
+static int copy_columns(const char *path, const char *sql)
+{
+    FILE *f;
+    int ch, fields, quote, csv;
+    csv = copy_csv(sql);
+    f = fopen(path, "rb");
+    if (!f) return 0;
+    fields = 0;
+    quote = 0;
+    while ((ch = fgetc(f)) != EOF) {
+        if (!fields) fields = 1;
+        if (csv && ch == '"') quote = !quote;
+        else if (!quote && ch == (csv ? ',' : '\t')) fields++;
+        else if (!quote && ch == '\n') break;
+    }
+    fclose(f);
+    return fields;
+}
+
+/* COPY TO STDOUT: the statement writes a file, which goes out as CopyData. */
+static int copy_out(server_t *s, client_t *c, const char *sql, size_t at)
+{
+    char path[] = "/tmp/dsadb-copy-XXXXXX";
+    char *statement;
+    int fd, ok;
+    db_stmt_t *stmt;
+    FILE *f;
+    unsigned long rows;
+    fd = mkstemp(path);
+    if (fd < 0) {
+        send_error_fields(c, "ERROR", "58030", "cannot make a temporary file for COPY", 0);
+        return 0;
+    }
+    close(fd);
+    statement = copy_statement(sql, at, 0, path);
+    ok = 0;
+    if (statement && db_prepare(s->db, statement, &stmt) == DB_OK) {
+        if (db_execute(stmt) == DB_OK) {
+            size_t mark;
+            char chunk[65536];
+            size_t got;
+            int columns;
+            ok = 1;
+            rows = (unsigned long)db_changes(stmt);
+            columns = copy_columns(path, sql);
+            mark = begin(&c->held, 'H');
+            put_byte(&c->held, 0);
+            put_int16(&c->held, columns);
+            {
+                int k;
+                for (k = 0; k < columns; k++) put_int16(&c->held, 0);
+            }
+            finish(&c->held, mark);
+            /* A CopyData message a row, as PostgreSQL sends them. */
+            f = fopen(path, "rb");
+            {
+                int csv, quote;
+                size_t open_at;
+                csv = copy_csv(sql);
+                quote = 0;
+                open_at = 0;
+                while (f && (got = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+                    size_t k;
+                    for (k = 0; k < got; k++) {
+                        if (!open_at) open_at = begin(&c->held, 'd');
+                        put_byte(&c->held, chunk[k]);
+                        if (csv && chunk[k] == '"') quote = !quote;
+                        else if (chunk[k] == '\n' && !quote) {
+                            finish(&c->held, open_at);
+                            open_at = 0;
+                        }
+                    }
+                }
+                if (open_at) finish(&c->held, open_at);
+            }
+            if (f) fclose(f);
+            simple_message(c, 'c');
+            {
+                char tag[48];
+                sprintf(tag, "COPY %lu", rows);
+                command_complete(c, tag);
+            }
+        } else {
+            send_db_error(s, c, statement);
+            statement_failed(s, c);
+        }
+        db_finalize(stmt);
+    } else if (statement) {
+        send_db_error(s, c, statement);
+        statement_failed(s, c);
+    }
+    free(statement);
+    unlink(path);
+    return ok;
+}
+
+/* COPY FROM STDIN: CopyInResponse; the data then comes as CopyData. */
+static int copy_in_start(server_t *s, client_t *c, const char *sql, size_t at, int simple, const char *rest)
+{
+    int fd;
+    size_t mark;
+    (void)s;
+    strcpy(c->copy_path, "/tmp/dsadb-copy-XXXXXX");
+    fd = mkstemp(c->copy_path);
+    if (fd < 0) {
+        send_error_fields(c, "ERROR", "58030", "cannot make a temporary file for COPY", 0);
+        return 0;
+    }
+    c->copy = fdopen(fd, "wb");
+    if (!c->copy) {
+        close(fd);
+        unlink(c->copy_path);
+        send_error_fields(c, "ERROR", "58030", "cannot write COPY data", 0);
+        return 0;
+    }
+    c->copy_sql = copy_text(sql, strlen(sql));
+    c->copy_at = at;
+    c->copy_simple = simple;
+    c->rest = rest ? copy_text(rest, strlen(rest)) : NULL;
+    mark = begin(&c->held, 'G');
+    put_byte(&c->held, 0);
+    put_int16(&c->held, 0);
+    finish(&c->held, mark);
+    s->owner = c;
+    return 1;
+}
+
+static void copy_in_end(server_t *s, client_t *c, int done, const char *failure)
+{
+    char *statement;
+    int ok;
+    ok = c->copy && fclose(c->copy) == 0;
+    c->copy = NULL;
+    c->copy_error = 0;
+    statement = NULL;
+    if (!done) send_error_fields(c, "ERROR", "57014", failure ? failure : "COPY from stdin failed", 0);
+    else if (!ok) send_error_fields(c, "ERROR", "58030", "cannot write COPY data", 0);
+    else {
+        db_stmt_t *stmt;
+        statement = copy_statement(c->copy_sql, c->copy_at, 1, c->copy_path);
+        if (statement && db_prepare(s->db, statement, &stmt) == DB_OK) {
+            if (db_execute(stmt) == DB_OK) {
+                char tag[48];
+                sprintf(tag, "COPY %lu", (unsigned long)db_changes(stmt));
+                command_complete(c, tag);
+            } else {
+                send_db_error(s, c, statement);
+                statement_failed(s, c);
+                done = 0;
+            }
+            db_finalize(stmt);
+        } else {
+            send_db_error(s, c, statement);
+            statement_failed(s, c);
+            done = 0;
+        }
+    }
+    if (!done) statement_failed(s, c);
+    free(statement);
+    unlink(c->copy_path);
+    free(c->copy_sql);
+    c->copy_sql = NULL;
+    settle_owner(s, c);
+    if (c->copy_simple) {
+        char *rest;
+        rest = c->rest;
+        c->rest = NULL;
+        if (done && rest && *rest) {
+            if (run_sql_text(s, c, rest)) {
+                free(rest);
+                return;     /* Another COPY: it ends the query later. */
+            }
+        }
+        free(rest);
+        ready(s, c);
+    } else if (!done) c->skipping = 1;
+}
+
+/* One statement of a simple query; 1 when it succeeded. *copying when it
+ * started a COPY FROM STDIN, which ends the query later. */
+static int simple_statement(server_t *s, client_t *c, const char *sql, const char *rest, int *copying)
+{
+    db_stmt_t *stmt;
+    const db_batch_t *batch;
+    db_status_t status;
+    char words[3][32];
+    unsigned long rows;
+    size_t at;
+    int in, retried;
+    *copying = 0;
+    first_words(sql, strlen(sql), words);
+    if (c->failed) {
+        if (!ends_failed_block(words)) {
+            send_error_fields(c, "ERROR", "25P02",
+                              "current transaction is aborted, commands ignored until end of transaction block", 0);
+            return 0;
+        }
+        if (!strcmp(words[0], "commit") || !strcmp(words[0], "end")) {
+            /* COMMIT of a failed block rolls it back. */
+            if (db_prepare(s->db, "ROLLBACK", &stmt) == DB_OK) {
+                (void)db_execute(stmt);
+                db_finalize(stmt);
+            }
+            c->failed = 0;
+            command_complete(c, "ROLLBACK");
+            settle_owner(s, c);
+            return 1;
+        }
+    }
+    if (copy_target(sql, strlen(sql), &at, &in)) {
+        int ok;
+        if (!in) {
+            ok = copy_out(s, c, sql, at);
+            settle_owner(s, c);
+            return ok;
+        }
+        ok = copy_in_start(s, c, sql, at, 1, rest);
+        if (ok) *copying = 1;
+        else statement_failed(s, c);
+        return ok;
+    }
+    retried = 0;
+again:
+    status = db_prepare(s->db, sql, &stmt);
+    if (status != DB_OK) {
+        send_db_error(s, c, sql);
+        statement_failed(s, c);
+        settle_owner(s, c);
+        return 0;
+    }
+    status = db_execute(stmt);
+    if (status != DB_OK) {
+        if (!retried && stale(s->db)) {
+            db_finalize(stmt);
+            retried = 1;
+            goto again;
+        }
+        send_db_error(s, c, sql);
+        db_finalize(stmt);
+        statement_failed(s, c);
+        settle_owner(s, c);
+        return 0;
+    }
+    rows = 0;
+    do {
+        if (!db_column_count(stmt)) continue;
+        row_description(c, stmt, NULL, 0);
+        while ((status = db_next(stmt, &batch)) == DB_ROW) {
+            size_t r;
+            for (r = 0; r < batch->row_count; r++) data_row(c, batch, r, NULL, 0);
+            rows += (unsigned long)batch->row_count;
+        }
+        if (status != DB_DONE) {
+            send_db_error(s, c, sql);
+            db_finalize(stmt);
+            statement_failed(s, c);
+            settle_owner(s, c);
+            return 0;
+        }
+    } while (db_next_result(stmt) == DB_OK);
+    complete_tag(c, stmt, sql, rows);
+    db_finalize(stmt);
+    if (!strcmp(words[0], "rollback") || !strcmp(words[0], "abort")) c->failed = 0;
+    settle_owner(s, c);
+    return 1;
+}
+
+/* A simple query's statements from text. 1 when a COPY FROM STDIN is
+ * waiting for data (ReadyForQuery then comes when it ends). */
+static int run_sql_text(server_t *s, client_t *c, const char *sql)
+{
+    size_t n, i, end, next;
+    int ok, copying, any, implicit, count;
+    char words[3][32];
+    n = strlen(sql);
+    /* Several statements outside a block: one implicit transaction, unless
+     * one of them is transaction control. */
+    count = 0;
+    implicit = 1;
+    for (i = 0; i < n; i = next) {
+        next = statement_end(sql, n, i, &end);
+        if (skip_space(sql, end, i) == end) continue;
+        count++;
+        first_words(sql + i, end - i, words);
+        {
+            size_t where;
+            int direction;
+            if (controls_transaction(words) || copy_target(sql + i, end - i, &where, &direction)) implicit = 0;
+        }
+    }
+    implicit = implicit && count > 1 && !db_in_transaction(s->db);
+    if (implicit) {
+        db_stmt_t *begin_stmt;
+        if (db_prepare(s->db, "BEGIN", &begin_stmt) == DB_OK) {
+            (void)db_execute(begin_stmt);
+            db_finalize(begin_stmt);
+        }
+    }
+    any = 0;
+    ok = 1;
+    for (i = 0; i < n && ok; i = next) {
+        char *one;
+        next = statement_end(sql, n, i, &end);
+        if (skip_space(sql, end, i) == end) continue;
+        any = 1;
+        one = copy_text(sql + i, end - i);
+        if (!one) {
+            send_error_fields(c, "FATAL", "53200", "out of memory", 0);
+            c->closing = 1;
+            return 0;
+        }
+        ok = simple_statement(s, c, one, sql + next, &copying);
+        free(one);
+        if (copying) return 1;
+    }
+    if (implicit) {
+        db_stmt_t *end_stmt;
+        if (db_prepare(s->db, ok ? "COMMIT" : "ROLLBACK", &end_stmt) == DB_OK) {
+            if (db_execute(end_stmt) != DB_OK && ok) {
+                send_db_error(s, c, "COMMIT");
+                ok = 0;
+            }
+            db_finalize(end_stmt);
+        }
+        c->failed = 0;
+        settle_owner(s, c);
+    }
+    if (!any) simple_message(c, 'I');
+    return 0;
+}
+
+/* ---- the extended protocol --------------------------------------------- */
+
+static int prepare_statement(server_t *s, client_t *c, statement_t *st)
+{
+    db_status_t status;
+    status = db_prepare(s->db, st->sql, &st->stmt);
+    if (status != DB_OK) {
+        st->stmt = NULL;
+        send_db_error(s, c, st->sql);
+        statement_failed(s, c);
+        return 0;
+    }
+    return 1;
+}
+
+static void parse_message(server_t *s, client_t *c, const unsigned char *body, size_t size)
+{
+    const char *name, *query;
+    size_t i, end, next, n;
+    int count, k;
+    statement_t *st;
+    char words[3][32];
+    name = (const char *)body;
+    i = strlen(name) + 1;
+    if (i >= size) goto malformed;
+    query = (const char *)body + i;
+    i += strlen(query) + 1;
+    if (i + 2 > size) goto malformed;
+    count = get_int16(body + i);
+    i += 2;
+    if (count < 0 || i + 4 * (size_t)count > size) goto malformed;
+    n = strlen(query);
+    first_words(query, n, words);
+    if (c->failed && !ends_failed_block(words)) {
+        send_error_fields(c, "ERROR", "25P02",
+                          "current transaction is aborted, commands ignored until end of transaction block", 0);
+        c->skipping = 1;
+        return;
+    }
+    next = statement_end(query, n, 0, &end);
+    if (skip_space(query, n, next) != n && next < n) {
+        send_error_fields(c, "ERROR", "42601", "cannot insert multiple commands into a prepared statement", 0);
+        c->skipping = 1;
+        return;
+    }
+    if (name[0] && find_statement(c, name)) {
+        char message[128];
+        sprintf(message, "prepared statement \"%.60s\" already exists", name);
+        send_error_fields(c, "ERROR", "42P05", message, 0);
+        c->skipping = 1;
+        return;
+    }
+    if (!name[0]) drop_statement(s, c, "");
+    st = (statement_t *)calloc(1, sizeof(*st));
+    if (!st) goto memory;
+    st->name = copy_text(name, strlen(name));
+    st->sql = rewrite_parameters(query, end, &st->occurrence, &st->occurrences, &st->params);
+    if (!st->name || !st->sql) { free_statement(s, st); goto memory; }
+    if (count > st->params) st->params = count;
+    if (st->params) {
+        st->oids = (unsigned long *)calloc((size_t)st->params, sizeof(unsigned long));
+        if (!st->oids) { free_statement(s, st); goto memory; }
+        for (k = 0; k < count; k++) st->oids[k] = get_int32(body + i + 4 * (size_t)k);
+    }
+    if (skip_space(st->sql, strlen(st->sql), 0) != strlen(st->sql) && !prepare_statement(s, c, st)) {
+        free_statement(s, st);
+        c->skipping = 1;
+        settle_owner(s, c);
+        return;
+    }
+    st->next = c->statements;
+    c->statements = st;
+    simple_message(c, '1');
+    return;
+malformed:
+    send_error_fields(c, "ERROR", "08P01", "malformed Parse message", 0);
+    c->skipping = 1;
+    return;
+memory:
+    send_error_fields(c, "ERROR", "53200", "out of memory", 0);
+    c->skipping = 1;
+}
+
+static void bind_message(server_t *s, client_t *c, const unsigned char *body, size_t size)
+{
+    const char *portal_name, *statement_name;
+    size_t i;
+    int formats, values, results, k;
+    const unsigned char *format_at;
+    statement_t *st;
+    portal_t *p;
+    db_status_t status;
+    portal_name = (const char *)body;
+    i = strlen(portal_name) + 1;
+    if (i >= size) goto malformed;
+    statement_name = (const char *)body + i;
+    i += strlen(statement_name) + 1;
+    if (i + 2 > size) goto malformed;
+    st = find_statement(c, statement_name);
+    if (!st) {
+        char message[128];
+        sprintf(message, "prepared statement \"%.60s\" does not exist", statement_name);
+        send_error_fields(c, "ERROR", "26000", message, 0);
+        c->skipping = 1;
+        return;
+    }
+    formats = get_int16(body + i);
+    i += 2;
+    if (formats < 0 || i + 2 * (size_t)formats + 2 > size) goto malformed;
+    format_at = body + i;
+    i += 2 * (size_t)formats;
+    values = get_int16(body + i);
+    i += 2;
+    if (values != st->params) {
+        char message[160];
+        sprintf(message, "bind message supplies %d parameters, but prepared statement \"%.60s\" requires %d", values,
+                statement_name, st->params);
+        send_error_fields(c, "ERROR", "08P01", message, 0);
+        c->skipping = 1;
+        return;
+    }
+    if (portal_name[0] == '\0') drop_portal(c, "");
+    else {
+        for (p = c->portals; p; p = p->next)
+            if (!strcmp(p->name, portal_name)) {
+                send_error_fields(c, "ERROR", "42P03", "portal already exists", 0);
+                c->skipping = 1;
+                return;
+            }
+    }
+    p = (portal_t *)calloc(1, sizeof(*p));
+    if (!p) goto memory;
+    p->name = copy_text(portal_name, strlen(portal_name));
+    p->source = st;
+    if (!p->name) { free(p); goto memory; }
+    if (st->stmt && st->busy) {
+        /* Its statement is reading a suspended result: a copy of its own. */
+        if (db_prepare(s->db, st->sql, &p->stmt) != DB_OK) {
+            send_db_error(s, c, st->sql);
+            close_portal(p);
+            c->skipping = 1;
+            return;
+        }
+        p->own = 1;
+    } else {
+        p->stmt = st->stmt;
+        if (p->stmt) db_reset(p->stmt);
+    }
+    /* The values: each $n to every ? it became. */
+    {
+        const unsigned char **data;
+        long *lengths;
+        data = (const unsigned char **)calloc((size_t)values + 1, sizeof(*data));
+        lengths = (long *)calloc((size_t)values + 1, sizeof(*lengths));
+        if (!data || !lengths) { free(data); free(lengths); close_portal(p); goto memory; }
+        for (k = 0; k < values; k++) {
+            if (i + 4 > size) { free(data); free(lengths); close_portal(p); goto malformed; }
+            lengths[k] = get_int32_signed(body + i);
+            i += 4;
+            data[k] = body + i;
+            if (lengths[k] > 0) {
+                if (i + (size_t)lengths[k] > size) { free(data); free(lengths); close_portal(p); goto malformed; }
+                i += (size_t)lengths[k];
+            }
+        }
+        status = DB_OK;
+        for (k = 0; p->stmt && k < st->occurrences && status == DB_OK; k++) {
+            int number, format;
+            number = st->occurrence[k];
+            if (number < 1 || number > values) {
+                status = DB_RANGE;
+                break;
+            }
+            format = formats == 0 ? 0 : formats == 1 ? get_int16(format_at) : get_int16(format_at + 2 * (number - 1));
+            status = bind_one(p->stmt, (size_t)k + 1, wanted_oid(st, number), format, data[number - 1],
+                              lengths[number - 1]);
+        }
+        free(data);
+        free(lengths);
+        if (status != DB_OK) {
+            if (db_last_error(s->db)->code != DB_OK) send_db_error(s, c, st->sql);
+            else send_error_fields(c, "ERROR", "22P02", "invalid parameter value", 0);
+            statement_failed(s, c);
+            close_portal(p);
+            c->skipping = 1;
+            return;
+        }
+    }
+    if (i + 2 > size) { close_portal(p); goto malformed; }
+    results = get_int16(body + i);
+    i += 2;
+    if (results < 0 || i + 2 * (size_t)results > size) { close_portal(p); goto malformed; }
+    if (results) {
+        p->formats = (short *)malloc((size_t)results * sizeof(short));
+        if (!p->formats) { close_portal(p); goto memory; }
+        for (k = 0; k < results; k++) p->formats[k] = (short)get_int16(body + i + 2 * (size_t)k);
+        p->format_count = results;
+    }
+    p->next = c->portals;
+    c->portals = p;
+    simple_message(c, '2');
+    return;
+malformed:
+    send_error_fields(c, "ERROR", "08P01", "malformed Bind message", 0);
+    c->skipping = 1;
+    return;
+memory:
+    send_error_fields(c, "ERROR", "53200", "out of memory", 0);
+    c->skipping = 1;
+}
+
+static portal_t *find_portal(client_t *c, const char *name)
+{
+    portal_t *p;
+    for (p = c->portals; p; p = p->next)
+        if (!strcmp(p->name, name)) return p;
+    return NULL;
+}
+
+static void describe_message(server_t *s, client_t *c, const unsigned char *body, size_t size)
+{
+    const char *name;
+    (void)s;
+    if (size < 2) {
+        send_error_fields(c, "ERROR", "08P01", "malformed Describe message", 0);
+        c->skipping = 1;
+        return;
+    }
+    name = (const char *)body + 1;
+    if (body[0] == 'S') {
+        statement_t *st;
+        size_t at;
+        int k;
+        st = find_statement(c, name);
+        if (!st) {
+            send_error_fields(c, "ERROR", "26000", "prepared statement does not exist", 0);
+            c->skipping = 1;
+            return;
+        }
+        at = begin(&c->held, 't');
+        put_int16(&c->held, st->params);
+        for (k = 1; k <= st->params; k++) put_int32(&c->held, (long)wanted_oid(st, k));
+        finish(&c->held, at);
+        if (st->stmt && db_column_count(st->stmt)) row_description(c, st->stmt, NULL, 0);
+        else simple_message(c, 'n');
+    } else {
+        portal_t *p;
+        p = find_portal(c, name);
+        if (!p) {
+            send_error_fields(c, "ERROR", "34000", "portal does not exist", 0);
+            c->skipping = 1;
+            return;
+        }
+        if (p->stmt && db_column_count(p->stmt)) {
+            if (!p->started) (void)db_describe(p->stmt);
+            row_description(c, p->stmt, p->formats, p->format_count);
+        } else simple_message(c, 'n');
+    }
+}
+
+static void execute_message(server_t *s, client_t *c, const unsigned char *body, size_t size)
+{
+    const char *name;
+    portal_t *p;
+    long limit;
+    db_status_t status;
+    const char *sql;
+    char words[3][32];
+    name = (const char *)body;
+    if (strlen(name) + 5 > size) {
+        send_error_fields(c, "ERROR", "08P01", "malformed Execute message", 0);
+        c->skipping = 1;
+        return;
+    }
+    limit = get_int32_signed(body + strlen(name) + 1);
+    p = find_portal(c, name);
+    if (!p) {
+        send_error_fields(c, "ERROR", "34000", "portal does not exist", 0);
+        c->skipping = 1;
+        return;
+    }
+    if (!p->stmt) {
+        simple_message(c, 'I');
+        return;
+    }
+    sql = p->source->sql;
+    first_words(sql, strlen(sql), words);
+    if (c->failed && !ends_failed_block(words)) {
+        send_error_fields(c, "ERROR", "25P02",
+                          "current transaction is aborted, commands ignored until end of transaction block", 0);
+        c->skipping = 1;
+        return;
+    }
+    if (c->failed && (!strcmp(words[0], "commit") || !strcmp(words[0], "end"))) {
+        db_stmt_t *rollback;
+        if (db_prepare(s->db, "ROLLBACK", &rollback) == DB_OK) {
+            (void)db_execute(rollback);
+            db_finalize(rollback);
+        }
+        c->failed = 0;
+        command_complete(c, "ROLLBACK");
+        settle_owner(s, c);
+        return;
+    }
+    if (p->done) {
+        /* Its rows were all sent: PostgreSQL completes it again, empty. */
+        complete_tag(c, p->stmt, sql, 0);
+        return;
+    }
+    if (!p->started) {
+        status = db_execute(p->stmt);
+        if (status != DB_OK && stale(s->db) && !p->own) {
+            /* The catalog changed under it: prepare again and rebind. */
+            send_db_error(s, c, sql);
+            statement_failed(s, c);
+            c->skipping = 1;
+            if (p->source->stmt) {
+                db_finalize(p->source->stmt);
+                p->source->stmt = NULL;
+                (void)db_prepare(s->db, p->source->sql, &p->source->stmt);
+                p->stmt = NULL;
+            }
+            settle_owner(s, c);
+            return;
+        }
+        if (status != DB_OK) {
+            send_db_error(s, c, sql);
+            statement_failed(s, c);
+            c->skipping = 1;
+            p->done = 1;
+            settle_owner(s, c);
+            return;
+        }
+        p->started = 1;
+    }
+    if (db_column_count(p->stmt)) {
+        unsigned long sent;
+        sent = 0;
+        for (;;) {
+            if (!p->batch || p->row >= p->batch->row_count) {
+                status = db_next(p->stmt, &p->batch);
+                p->row = 0;
+                if (status == DB_DONE) {
+                    p->batch = NULL;
+                    break;
+                }
+                if (status != DB_ROW) {
+                    p->batch = NULL;
+                    send_db_error(s, c, sql);
+                    statement_failed(s, c);
+                    c->skipping = 1;
+                    p->done = 1;
+                    p->suspended = 0;
+                    p->source->busy = 0;
+                    settle_owner(s, c);
+                    return;
+                }
+            }
+            if (limit > 0 && sent == (unsigned long)limit) {
+                simple_message(c, 's');
+                p->suspended = 1;
+                if (!p->own) p->source->busy = 1;
+                settle_owner(s, c);
+                return;
+            }
+            if (!data_row(c, p->batch, p->row, p->formats, p->format_count)) {
+                send_error_fields(c, "ERROR", "0A000", "binary format is not supported for this column type", 0);
+                c->skipping = 1;
+                p->done = 1;
+                db_reset(p->stmt);
+                settle_owner(s, c);
+                return;
+            }
+            p->row++;
+            sent++;
+            p->rows++;
+        }
+    }
+    p->done = 1;
+    p->suspended = 0;
+    if (!p->own) p->source->busy = 0;
+    complete_tag(c, p->stmt, sql, p->rows);
+    if (!strcmp(words[0], "rollback") || !strcmp(words[0], "abort")) c->failed = 0;
+    settle_owner(s, c);
+}
+
+static void close_message(server_t *s, client_t *c, const unsigned char *body, size_t size)
+{
+    if (size < 2) {
+        send_error_fields(c, "ERROR", "08P01", "malformed Close message", 0);
+        c->skipping = 1;
+        return;
+    }
+    if (body[0] == 'S') drop_statement(s, c, (const char *)body + 1);
+    else drop_portal(c, (const char *)body + 1);
+    settle_owner(s, c);
+    simple_message(c, '3');
+}
+
+/* ---- startup ----------------------------------------------------------- */
+
+static void parameter_status(client_t *c, const char *name, const char *value)
+{
+    size_t at;
+    at = begin(&c->held, 'S');
+    put_string(&c->held, name);
+    put_string(&c->held, value);
+    finish(&c->held, at);
+}
+
+/* The startup packet; 0 to close the connection. */
+static int startup_message(server_t *s, client_t *c, const unsigned char *body, size_t size)
+{
+    unsigned long code;
+    size_t i, at;
+    if (size < 4) return 0;
+    code = get_int32(body);
+    if (code == 80877103UL || code == 80877104UL) {
+        /* SSLRequest, GSSENCRequest: neither here. */
+        put_byte(&c->held, 'N');
+        return 1;
+    }
+    if (code == 80877102UL) return 0;   /* CancelRequest: nothing runs to cancel. */
+    if (code >> 16 != 3) {
+        send_error_fields(c, "FATAL", "08P01", "unsupported frontend protocol", 0);
+        c->closing = 1;
+        return 1;
+    }
+    strcpy(c->user, "dsadb");
+    c->application[0] = '\0';
+    for (i = 4; i < size && body[i]; ) {
+        const char *key, *value;
+        key = (const char *)body + i;
+        i += strlen(key) + 1;
+        if (i >= size) break;
+        value = (const char *)body + i;
+        i += strlen(value) + 1;
+        if (!strcmp(key, "user")) {
+            strncpy(c->user, value, sizeof(c->user) - 1);
+            c->user[sizeof(c->user) - 1] = '\0';
+        } else if (!strcmp(key, "application_name")) {
+            strncpy(c->application, value, sizeof(c->application) - 1);
+            c->application[sizeof(c->application) - 1] = '\0';
+        }
+    }
+    if ((code & 0xFFFF) != 0) {
+        /* A newer minor version: offer 3.0. */
+        at = begin(&c->held, 'v');
+        put_int32(&c->held, 0);
+        put_int32(&c->held, 0);
+        finish(&c->held, at);
+    }
+    if (db_session_new(s->db, &c->session) != DB_OK) {
+        send_error_fields(c, "FATAL", "53200", "out of memory", 0);
+        c->closing = 1;
+        return 1;
+    }
+    at = begin(&c->held, 'R');
+    put_int32(&c->held, 0);
+    finish(&c->held, at);
+    parameter_status(c, "server_version", "16.0 (DSA DB " DB_VERSION ")");
+    parameter_status(c, "server_encoding", "UTF8");
+    parameter_status(c, "client_encoding", "UTF8");
+    parameter_status(c, "DateStyle", "ISO, MDY");
+    parameter_status(c, "IntervalStyle", "postgres");
+    parameter_status(c, "TimeZone", "UTC");
+    parameter_status(c, "integer_datetimes", "on");
+    parameter_status(c, "standard_conforming_strings", "on");
+    parameter_status(c, "is_superuser", "on");
+    parameter_status(c, "session_authorization", c->user);
+    parameter_status(c, "application_name", c->application);
+    parameter_status(c, "default_transaction_read_only", "off");
+    parameter_status(c, "in_hot_standby", "off");
+    at = begin(&c->held, 'K');
+    put_int32(&c->held, c->pid);
+    put_int32(&c->held, c->secret);
+    finish(&c->held, at);
+    c->startup = 0;
+    ready(s, c);
+    if (s->options.verbose) fprintf(stderr, "dsadb: connection %ld: user %s\n", c->pid, c->user);
+    return 1;
+}
+
+/* ---- one connection's messages ----------------------------------------- */
+
+static void release_held(client_t *c)
+{
+    if (!c->held.used) return;
+    put_bytes(&c->out, c->held.data, c->held.used);
+    c->held.used = 0;
+}
+
+/* Handles the complete messages read; 0 when the connection is to close. */
+static int handle_messages(server_t *s, client_t *c, int *budget)
+{
+    while (*budget > 0 && !c->closing) {
+        size_t available, length, header;
+        const unsigned char *p;
+        int type;
+        /* Another connection holds the database: only startup goes on. */
+        if (s->owner && s->owner != c && !c->startup) return 1;
+        available = c->in.used - c->consumed;
+        p = c->in.data + c->consumed;
+        header = c->startup ? 4 : 5;
+        if (available < header) return 1;
+        length = get_int32(c->startup ? p : p + 1);
+        if (length < 4 || length > MAX_MESSAGE) {
+            send_error_fields(c, "FATAL", "08P01", "invalid message length", 0);
+            c->closing = 1;
+            return 1;
+        }
+        if (available < length + header - 4) return 1;
+        type = c->startup ? 0 : p[0];
+        (*budget)--;
+        c->active = time(NULL);
+        if (c->startup) {
+            if (!startup_message(s, c, p + 4, length - 4)) return 0;
+            c->consumed += length;
+            continue;
+        }
+        c->consumed += length + 1;
+        p += 5;
+        length -= 4;
+        use_session(s, c);
+        if (c->copy) {
+            /* COPY FROM STDIN: its data, its end or its failure. */
+            if (type == 'd') {
+                if (!c->copy_error && fwrite(p, 1, length, c->copy) != length) c->copy_error = 1;
+            } else if (type == 'c') copy_in_end(s, c, !c->copy_error, c->copy_error ? "cannot write COPY data" : NULL);
+            else if (type == 'f') copy_in_end(s, c, 0, (const char *)p);
+            else if (type == 'X') return 0;
+            else if (type != 'H' && type != 'S') {
+                copy_in_end(s, c, 0, "unexpected message during COPY");
+            }
+            continue;
+        }
+        if (type == 'X') return 0;
+        if (c->skipping && type != 'S') continue;
+        switch (type) {
+        case 'Q': {
+            char *sql;
+            sql = copy_text((const char *)p, length ? strlen((const char *)p) : 0);
+            if (!sql) {
+                send_error_fields(c, "FATAL", "53200", "out of memory", 0);
+                c->closing = 1;
+                break;
+            }
+            close_open_portals(c);
+            if (!run_sql_text(s, c, sql)) ready(s, c);
+            free(sql);
+            break;
+        }
+        case 'P': parse_message(s, c, p, length); break;
+        case 'B': bind_message(s, c, p, length); break;
+        case 'D': describe_message(s, c, p, length); break;
+        case 'E': execute_message(s, c, p, length); break;
+        case 'C': close_message(s, c, p, length); break;
+        case 'H': break;
+        case 'S':
+            c->skipping = 0;
+            if (!db_in_transaction(s->db) || s->owner != c) close_open_portals(c);
+            settle_owner(s, c);
+            ready(s, c);
+            break;
+        case 'F':
+            send_error_fields(c, "ERROR", "0A000", "function calls by the protocol are not supported", 0);
+            break;
+        default:
+            send_error_fields(c, "FATAL", "08P01", "invalid frontend message type", 0);
+            c->closing = 1;
+            break;
+        }
+        /* With no sync owed, a reply needs no wait. */
+        if (!db_sync_owed(s->db)) release_held(c);
+    }
+    return 1;
+}
+
+/* ---- the loop ---------------------------------------------------------- */
+
+static int listen_tcp(server_t *s)
+{
+    struct addrinfo hints, *found, *a;
+    char port[16];
+    int fd, one;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    sprintf(port, "%d", s->options.port);
+    if (getaddrinfo(s->options.host, port, &hints, &found) != 0) return -1;
+    fd = -1;
+    for (a = found; a; a = a->ai_next) {
+        fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (fd < 0) continue;
+        one = 1;
+        (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (bind(fd, a->ai_addr, a->ai_addrlen) == 0 && listen(fd, 128) == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(found);
+    return fd;
+}
+
+static int listen_unix(server_t *s)
+{
+    struct sockaddr_un address;
+    int fd;
+    memset(&address, 0, sizeof(address));
+    address.sun_family = AF_UNIX;
+    if (strlen(s->options.socket_directory) + 24 >= sizeof(address.sun_path)) return -1;
+    sprintf(s->socket_path, "%s/.s.PGSQL.%d", s->options.socket_directory, s->options.port);
+    strcpy(address.sun_path, s->socket_path);
+    (void)unlink(s->socket_path);
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(fd, 128) != 0) {
+        close(fd);
+        return -1;
+    }
+    (void)chmod(s->socket_path, 0777);
+    return fd;
+}
+
+static void set_nonblocking(int fd)
+{
+    int flags;
+    flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static void accept_client(server_t *s, int listener)
+{
+    int fd, one, count;
+    client_t *c;
+    fd = accept(listener, NULL, NULL);
+    if (fd < 0) return;
+    for (count = 0, c = s->clients; c; c = c->next) count++;
+    if (count >= s->options.max_connections) {
+        close(fd);
+        return;
+    }
+    set_nonblocking(fd);
+    one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    c = (client_t *)calloc(1, sizeof(*c));
+    if (!c) {
+        close(fd);
+        return;
+    }
+    c->fd = fd;
+    c->startup = 1;
+    c->pid = ++s->next_pid;
+    c->secret = (long)((unsigned long)rand() & 0x7FFFFFFFUL);
+    c->active = time(NULL);
+    c->next = s->clients;
+    s->clients = c;
+}
+
+static void free_client(server_t *s, client_t *c)
+{
+    statement_t *st;
+    portal_t *p;
+    if (s->owner == c) {
+        /* Its transaction ends with it. */
+        db_stmt_t *rollback;
+        if (c->copy) {
+            fclose(c->copy);
+            c->copy = NULL;
+            unlink(c->copy_path);
+        }
+        while ((p = c->portals)) {
+            c->portals = p->next;
+            close_portal(p);
+        }
+        if (db_in_transaction(s->db) && db_prepare(s->db, "ROLLBACK", &rollback) == DB_OK) {
+            (void)db_execute(rollback);
+            db_finalize(rollback);
+        }
+        s->owner = NULL;
+    }
+    while ((p = c->portals)) {
+        c->portals = p->next;
+        close_portal(p);
+    }
+    while ((st = c->statements)) {
+        c->statements = st->next;
+        free_statement(s, st);
+    }
+    if (c->session) {
+        if (s->owner == NULL) (void)db_session_use(s->db, NULL);
+        if (db_session_free(s->db, c->session) != DB_OK && s->options.verbose)
+            fprintf(stderr, "dsadb: connection %ld: session still in use\n", c->pid);
+    }
+    free(c->copy_sql);
+    free(c->rest);
+    free(c->in.data);
+    free(c->out.data);
+    free(c->held.data);
+    close(c->fd);
+    if (s->options.verbose) fprintf(stderr, "dsadb: connection %ld closed\n", c->pid);
+    free(c);
+}
+
+/* Writes what it can; 0 on a broken connection. */
+static int flush_client(client_t *c)
+{
+    while (c->sent < c->out.used) {
+        ssize_t n;
+        n = write(c->fd, c->out.data + c->sent, c->out.used - c->sent);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 1;
+        if (n <= 0) return 0;
+        c->sent += (size_t)n;
+    }
+    c->out.used = c->sent = 0;
+    return 1;
+}
+
+/* Reads what is there; 0 when the peer closed or failed. */
+static int read_client(client_t *c)
+{
+    for (;;) {
+        ssize_t n;
+        if (c->consumed && c->consumed == c->in.used) c->in.used = c->consumed = 0;
+        else if (c->consumed > 1048576) {
+            memmove(c->in.data, c->in.data + c->consumed, c->in.used - c->consumed);
+            c->in.used -= c->consumed;
+            c->consumed = 0;
+        }
+        if (!reserve(&c->in, READ_CHUNK)) return 0;
+        n = read(c->fd, c->in.data + c->in.used, c->in.capacity - c->in.used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 1;
+        if (n <= 0) return 0;
+        c->in.used += (size_t)n;
+        if ((size_t)n < READ_CHUNK) return 1;
+    }
+}
+
+void db_server_options_init(db_server_options_t *options)
+{
+    memset(options, 0, sizeof(*options));
+    options->host = "127.0.0.1";
+    options->port = 5432;
+    options->socket_directory = "/tmp";
+    options->max_connections = 1000;
+    options->idle_transaction_ms = 0;
+}
+
+int db_serve(db_t *db, const db_server_options_t *options)
+{
+    server_t server;
+    struct pollfd *fds;
+    size_t capacity;
+    int k;
+    memset(&server, 0, sizeof(server));
+    server.db = db;
+    server.options = *options;
+    if (server.options.max_connections <= 0) server.options.max_connections = 1000;
+    if (server.options.host) {
+        int fd;
+        fd = listen_tcp(&server);
+        if (fd < 0) {
+            fprintf(stderr, "dsadb: cannot listen on %s:%d: %s\n", server.options.host, server.options.port,
+                    strerror(errno));
+            return 1;
+        }
+        server.listeners[server.listener_count++] = fd;
+    }
+    if (server.options.socket_directory) {
+        int fd;
+        fd = listen_unix(&server);
+        if (fd < 0) {
+            fprintf(stderr, "dsadb: cannot listen on %s/.s.PGSQL.%d: %s\n", server.options.socket_directory,
+                    server.options.port, strerror(errno));
+            for (k = 0; k < server.listener_count; k++) close(server.listeners[k]);
+            return 1;
+        }
+        server.listeners[server.listener_count++] = fd;
+    }
+    if (!server.listener_count) {
+        fputs("dsadb: nothing to listen on\n", stderr);
+        return 1;
+    }
+    for (k = 0; k < server.listener_count; k++) set_nonblocking(server.listeners[k]);
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    signal(SIGPIPE, SIG_IGN);
+    srand((unsigned)time(NULL));
+    db_set_group_commit(db, 1);
+    fprintf(stderr, "dsadb: serving%s%s%s on port %d\n", server.options.host ? " " : "",
+            server.options.host ? server.options.host : "", server.options.socket_directory ? " and a Unix socket" : "",
+            server.options.port);
+    capacity = 0;
+    fds = NULL;
+    while (!stopping) {
+        client_t *c, **at;
+        size_t n;
+        int pending, budget;
+        /* The round: every connection's complete messages, the database's
+         * holder alone while there is one. */
+        pending = 0;
+        for (c = server.clients; c; c = c->next) {
+            budget = ROUND_MESSAGES;
+            if (!c->closing && !handle_messages(&server, c, &budget)) c->closing = 2;
+            if (budget == 0) pending = 1;
+        }
+        if (db_sync_owed(db)) {
+            /* One sync for the commits of the round; then their replies. */
+            if (db_sync(db) != DB_OK) {
+                for (c = server.clients; c; c = c->next)
+                    if (c->held.used) {
+                        c->held.used = 0;
+                        send_error_fields(c, "PANIC", "58030", "could not sync the log; the database stopped", 0);
+                        c->closing = 1;
+                    }
+                stopping = 1;
+            }
+        }
+        for (c = server.clients; c; c = c->next) {
+            release_held(c);
+            if (c->out.failed || c->in.failed) c->closing = 2;
+            if (c->out.used && !flush_client(c)) c->closing = 2;
+        }
+        /* Idle in a transaction block too long: rolled back and closed. */
+        if (server.owner && server.options.idle_transaction_ms > 0 &&
+            (time(NULL) - server.owner->active) * 1000L >= server.options.idle_transaction_ms) {
+            c = server.owner;
+            send_error_fields(c, "FATAL", "25P03", "terminating connection due to idle-in-transaction timeout", 0);
+            release_held(c);
+            (void)flush_client(c);
+            c->closing = 2;
+        }
+        for (at = &server.clients; *at; ) {
+            c = *at;
+            if (c->closing == 2 || (c->closing == 1 && !c->out.used)) {
+                *at = c->next;
+                free_client(&server, c);
+            } else at = &c->next;
+        }
+        n = (size_t)server.listener_count;
+        for (c = server.clients; c; c = c->next) n++;
+        if (n > capacity) {
+            struct pollfd *grown;
+            grown = (struct pollfd *)realloc(fds, n * 2 * sizeof(*fds));
+            if (!grown) break;
+            fds = grown;
+            capacity = n * 2;
+        }
+        for (k = 0; k < server.listener_count; k++) {
+            fds[k].fd = server.listeners[k];
+            fds[k].events = POLLIN;
+            fds[k].revents = 0;
+        }
+        n = (size_t)server.listener_count;
+        for (c = server.clients; c; c = c->next, n++) {
+            fds[n].fd = c->fd;
+            fds[n].events = (short)((c->closing ? 0 : POLLIN) | (c->out.used ? POLLOUT : 0));
+            fds[n].revents = 0;
+        }
+        if (poll(fds, (nfds_t)n, pending ? 0 : 1000) < 0 && errno != EINTR) break;
+        n = (size_t)server.listener_count;
+        for (c = server.clients; c; c = c->next, n++) {
+            if (fds[n].revents & (POLLIN | POLLHUP | POLLERR))
+                if (!read_client(c)) c->closing = c->out.used ? 1 : 2;
+            if ((fds[n].revents & POLLOUT) && !flush_client(c)) c->closing = 2;
+        }
+        for (k = 0; k < server.listener_count; k++)
+            if (fds[k].revents & POLLIN) accept_client(&server, server.listeners[k]);
+    }
+    while (server.clients) {
+        client_t *c;
+        c = server.clients;
+        server.clients = c->next;
+        free_client(&server, c);
+    }
+    (void)db_session_use(db, NULL);
+    (void)db_sync(db);
+    db_set_group_commit(db, 0);
+    for (k = 0; k < server.listener_count; k++) close(server.listeners[k]);
+    if (server.socket_path[0]) (void)unlink(server.socket_path);
+    free(fds);
+    fputs("dsadb: stopped\n", stderr);
+    return 0;
+}

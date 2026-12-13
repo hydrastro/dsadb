@@ -1,0 +1,130 @@
+# Roadmap: closing every gap
+
+Version 1.1 led the established engines on latency for a database that
+fits in memory and is used by one process. Measured against the textbook
+DBMS architecture (query manager, access methods, buffer manager,
+reliability, transactions and concurrency control), it lacks the parts
+that let PostgreSQL, InnoDB, SQLite or DuckDB handle more data, more
+writers, more processes and analytical scans. This document lists every
+gap and the order of work.
+
+## Principle: both sides of every trade-off
+
+Where established systems make opposite choices (row or column storage,
+embedded or client/server, durable or fast commits), DSA DB offers both
+and lets the user choose per database, table, session or build: a runtime
+setting (`SET name = value`, a table option, a server flag) or a compile
+flag (`-DDSADB_...`). Defaults keep the current behavior, so existing
+programs do not change.
+
+| Trade-off | Systems on each side | Switch | Default | Phase |
+| --- | --- | --- | --- | --- |
+| Embedded or isolated server | SQLite / PostgreSQL | `dsadb --serve` (PostgreSQL wire protocol, 1.2) or the library | embedded | 1 |
+| Row or column storage | PostgreSQL, InnoDB / DuckDB, ClickHouse | `CREATE TABLE ... WITH (columnar)`, `SET columnar_scans` | row | 3 |
+| Durable or fast commit | `synchronous_commit` in PostgreSQL, `synchronous` in SQLite | `SET synchronous_commit = on/off`, `wal_writer_delay` (1.2) | on | 1 |
+| Many clients, one writer | VoltDB / PostgreSQL, InnoDB | server: whole transactions in turn, group commit (1.2); snapshot readers, validated writers | serial | 1, 2 |
+| Checkpoints inline or spread out | SQLite / PostgreSQL | `SET checkpoint_pages` (1.2); `SET checkpoint_mode = inline/incremental` | inline | 1, 3 |
+| Resident or paged data | in-memory engines / buffer pools | `buffer_pool_size` (0 keeps every row resident) | resident | 3 |
+| Rule-based or cost-based joins | written order / System R search | `SET join_reorder = on/off` | off until proven | 2 |
+| One thread or parallel scans | SQLite / PostgreSQL, DuckDB | `-DDSADB_THREADS`, `SET parallel_workers` | one | 3 |
+| Plain or compressed pages | most / InnoDB, ClickHouse | `SET page_compression = none/lz4` | none | 4 |
+| Plain or encrypted files | most / SQLCipher, TDE | `-DDSADB_CRYPTO` and a key | plain | 4 |
+
+## Gaps by component
+
+### Query manager
+
+- Statistics: `ANALYZE` collects row counts, null fractions, distinct
+  counts (DSA's `hyperloglog`), most common values (`count_min_sketch`)
+  and equi-depth histograms.
+- A cost model and join reordering: exhaustive search over inner joins up
+  to about ten relations, greedy above; outer joins and LATERAL keep their
+  constraints.
+- Merge join, and correlated subqueries rewritten into joins.
+- Vectorized execution over column batches (with the columnar mirror) and
+  parallel scans and aggregates (phase 3).
+
+### Access methods (primary and secondary structures)
+
+- On-disk B+ trees (DSA's `paged_btree`, `bplus_tree`) as clustered
+  primary structures and as secondary indexes; ordered access on more than
+  an index's first column; index-only scans.
+- Dynamic hashing on disk (`extendible_hash`, `linear_hash_map`), bitmap
+  indexes (`roaring`), spatial indexes (`rtree`), block min/max maps for
+  columnar data.
+
+### Buffer manager
+
+- A buffer pool over DSA's `pager` with a replacement policy
+  (`replacement`, `sieve_cache`): fix/unfix, dirty pages, a database larger
+  than memory, and an open that reads pages on demand instead of
+  rebuilding every row.
+
+### Reliability manager
+
+- Checkpoints that do not stall a commit; restart time bounded by the log
+  since the last checkpoint.
+- Point-in-time recovery (archived log segments replayed to a time) and
+  incremental backups; encryption and compression of pages.
+
+### Transactions and concurrency control
+
+- Today: one exclusive lock on the database, the degenerate strict 2PL;
+  every schedule is serial.
+- Server mode: transactions of many clients run whole, in turn; commits
+  that arrive together share one sync (group commit).
+- Snapshot readers (multiversion rows): reads beside the writer. With one
+  writer, snapshot isolation's anomalies (write skew, the read-only
+  anomaly) cannot occur, so the schedules stay serializable without lock
+  tables or deadlock detection.
+- Optimistic validation for interactive transactions that overlap, if
+  measurements show the need. A lock manager with deadlock detection
+  (wait-for graph; Obermarck's algorithm across sites) only if
+  multi-writer locking is ever added.
+
+### Distribution and operation
+
+- A server speaking the PostgreSQL protocol, so psql, psycopg, JDBC and
+  other drivers connect unchanged; authentication and TLS.
+- Replication by streaming the log to read-only replicas, then failover.
+- Two-phase commit (`PREPARE TRANSACTION`), a change stream, LISTEN and
+  NOTIFY.
+- Statistics views: per table (scans, rows read and written) and per
+  statement (calls, time, rows).
+
+## Phases
+
+| Phase | Release | Work |
+| --- | --- | --- |
+| 1 | 1.2 | Settings registry and `synchronous_commit`; server mode with the PostgreSQL protocol, sessions and group commit; small commits sharing pages (done) |
+| 2 | 1.3 | Concurrent transactions in the server (snapshot readers beside the writer, then validated overlapping writers); `pg_catalog` views for drivers and psql's `\d`; statistics, cost-based join order, merge join |
+| 3 | 1.4 | Buffer pool and on-disk B+ trees (data larger than memory, an open that reads on demand); incremental checkpoints; columnar mirror with vectorized scans; parallel scans |
+| 4 | 1.5 | Replication; point-in-time recovery and incremental backup; compression; encryption; two-phase commit; change stream; authentication and TLS |
+
+## Progress
+
+1.2 delivered phase 1 but the columnar mirror, which moved to phase 3:
+pgbench showed the server's one loss to PostgreSQL is TPC-B with several
+clients (2,176 against 3,105 transactions per second at four), where a
+transaction block holds the database through its client's round trips.
+Concurrent transactions therefore come first in phase 2.
+
+- `SET`/`SET LOCAL`/`RESET`/`SHOW`, `current_setting`, `set_config`,
+  `db_set_setting`, `--set`; `synchronous_commit`, `wal_writer_delay` and
+  `checkpoint_pages`, with checkpoints the engine runs after its commits.
+- `dsadb --serve`: simple and extended queries, text and binary values,
+  COPY, failed blocks, sessions (`db_session_*`), group commit
+  (`db_set_group_commit`, `db_sync`), the idle-in-transaction timeout.
+- Parameters typed by their use (`db_parameter_type`, `db_bind_untyped`)
+  and results typed before running (`db_describe`).
+- Commits continue the store's last page (format 2 of live pages); CRC-32
+  eight bytes a step.
+
+## Acceptance gates
+
+Every feature ships with differential tests against an engine without it
+(or a reference database), the whole suite under AddressSanitizer and
+UndefinedBehaviorSanitizer, fault injection where it touches storage, and
+a benchmark against the engines on the other side of its trade-off. A
+switch is not the default until it wins its benchmark without a
+regression elsewhere.

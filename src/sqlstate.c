@@ -102,6 +102,8 @@ static const sqlstate_rule_t rules[] = {
     { DB_RANGE, "date arithmetic", "22008" },
     { DB_RANGE, "chr requires", "22023" },
     { DB_RANGE, "sequence", "22023" },
+    { DB_RANGE, "invalid value for parameter", "22023" },
+    { DB_NOT_FOUND, "unrecognized configuration parameter", "42704" },
     { DB_RANGE, "array element error", "2202E" },
     { DB_RANGE, "null value in array target", "2200E" },
     { DB_RANGE, "cardinality violation", "21000" },

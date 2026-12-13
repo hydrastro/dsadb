@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "db.h"
+#include "script.h"
+#include "server.h"
 #include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -222,66 +224,6 @@ static int run_statement(db_t *db, const char *sql, int show_stats, query_timeou
     return 1;
 }
 
-/* Words outside quotes and comments: in CREATE PROCEDURE, FUNCTION or
- * TRIGGER, BEGIN ... END keeps its semicolons, with CASE ... END and the
- * statements that end in END IF, END LOOP, END WHILE, END REPEAT, END FOR
- * and END CASE inside it. */
-typedef struct block_state {
-    char word[16];
-    size_t length;
-    int words, create, routine, depth, cases, ended;
-    int module, after_end;         /* CREATE MODULE: 1 until END MODULE, then 2. */
-} block_state_t;
-
-static void block_word(block_state_t *b)
-{
-    const char *w;
-    b->word[b->length < sizeof(b->word) ? b->length : sizeof(b->word) - 1] = '\0';
-    w = b->word;
-    if (b->length && b->length < sizeof(b->word)) {
-        if (!b->words) b->create = !strcmp(w, "create");
-        else if (b->words == 1 && b->create && !strcmp(w, "module")) b->module = 1;
-        else if (b->words < 4 && b->create &&
-                 (!strcmp(w, "procedure") || !strcmp(w, "function") || !strcmp(w, "trigger"))) b->routine = 1;
-        if (b->module == 1 && b->after_end && !strcmp(w, "module")) b->module = 2;
-        b->after_end = !strcmp(w, "end");
-        b->words++;
-        if (b->ended == 2) {
-            b->ended = 0;
-            if (!strcmp(w, "case")) { b->length = 0; return; }
-        } else if (b->ended == 1) {
-            b->ended = 0;
-            if (strcmp(w, "if") && strcmp(w, "loop") && strcmp(w, "while") && strcmp(w, "repeat") &&
-                strcmp(w, "for") && b->depth) b->depth--;
-        }
-        if (b->routine && !strcmp(w, "begin")) b->depth++;
-        else if (b->depth && !strcmp(w, "case")) b->cases++;
-        else if (b->depth && !strcmp(w, "end")) {
-            if (b->cases) { b->cases--; b->ended = 2; }
-            else b->ended = 1;
-        }
-    } else if (b->length) b->words++;
-    b->length = 0;
-}
-
-/* At a semicolon: whether a block is still open. */
-static int block_open(block_state_t *b)
-{
-    block_word(b);
-    if (b->module) return b->module == 1;
-    if (b->ended == 1 && b->depth) b->depth--;
-    b->ended = 0;
-    return b->depth != 0;
-}
-
-static void block_char(block_state_t *b, int ch)
-{
-    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_') {
-        if (b->length < sizeof(b->word)) b->word[b->length] = (char)(ch >= 'A' && ch <= 'Z' ? ch + 32 : ch);
-        b->length++;
-    } else block_word(b);
-}
-
 /* The script's characters, from -e's text or standard input. */
 typedef struct source {
     const char *argument;
@@ -412,7 +354,7 @@ static int read_delimiter(const char *buffer, size_t used, char *out, size_t siz
 static int run_script(db_t *db, const char *argument, int show_stats, query_timeout_t *timeout)
 {
     source_t in;
-    block_state_t block;
+    script_block_t block;
     char *buffer, *grown;
     char delimiter[16];
     size_t used, capacity, delimiter_length;
@@ -500,10 +442,10 @@ static int run_script(db_t *db, const char *argument, int show_stats, query_time
             comment = 2; depth = 1; meaningful = previous_meaningful; ch = 0; opened = 1;
         }
         else if ((ch == ' ' || ch == '\t') && delimiter_command(buffer, used)) command = 1;
-        else if (ch == '\'' || ch == '"' || ch == '`') { quote = ch; meaningful = 1; block_word(&block); }
+        else if (ch == '\'' || ch == '"' || ch == '`') { quote = ch; meaningful = 1; script_block_word(&block); }
         else if (delimiter_length != 1 || delimiter[0] != ';' ?
                  used >= delimiter_length && !memcmp(buffer + used - delimiter_length, delimiter, delimiter_length) :
-                 ch == ';' && !block_open(&block)) {
+                 ch == ';' && !script_block_open(&block)) {
             /* The terminator ends the statement; ";" not inside a block. */
             size_t at;
             buffer[used - delimiter_length] = '\0';
@@ -513,7 +455,7 @@ static int run_script(db_t *db, const char *argument, int show_stats, query_time
             used = 0; meaningful = 0;
             memset(&block, 0, sizeof(block));
         } else {
-            block_char(&block, ch);
+            script_block_char(&block, ch);
             if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' && ch != '\f') meaningful = 1;
         }
         previous = ch;
@@ -573,7 +515,14 @@ int main(int argc, char **argv)
     int memory_set, show_memory, paged, integrity, dump;
     int ok, i, sort_set, show_stats;
     const char *temp_directory;
+    const char *setting[16];
+    size_t settings;
+    db_server_options_t serve;
+    int serving;
     db_config_init(&config);
+    settings = 0;
+    db_server_options_init(&serve);
+    serving = 0;
     /* A script, a dump's included, may hold the largest statements. */
     config.max_sql_bytes = INPUT_LIMIT;
     config.max_expression_nodes = 65536;
@@ -594,6 +543,10 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--join-stats") == 0) { show_stats |= 2; continue; }
         if (!strcmp(argv[i], "--paged") && !paged) { paged = 1; continue; }
         if (!strcmp(argv[i], "--memory-stats")) { show_memory = 1; continue; }
+        if (!strcmp(argv[i], "--serve")) { serving = 1; continue; }
+        if (!strcmp(argv[i], "--verbose")) { serve.verbose = 1; continue; }
+        if (!strcmp(argv[i], "--no-tcp")) { serve.host = NULL; continue; }
+        if (!strcmp(argv[i], "--no-socket")) { serve.socket_directory = NULL; continue; }
         if (i + 1 == argc) goto usage;
         if (strcmp(argv[i], "-e") == 0 && argument == NULL) argument = argv[++i];
         else if (!strcmp(argv[i], "--timeout-ms")) {
@@ -603,6 +556,23 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--load") == 0 && load_path == NULL) load_path = argv[++i];
         else if (strcmp(argv[i], "--save") == 0 && save_path == NULL) save_path = argv[++i];
         else if (strcmp(argv[i], "--temp-dir") == 0 && !temp_directory) temp_directory = argv[++i];
+        else if (!strcmp(argv[i], "--host")) serve.host = argv[++i];
+        else if (!strcmp(argv[i], "--port")) {
+            size_t port;
+            if (!parse_bytes(argv[++i], &port) || port == 0 || port > 65535) goto usage;
+            serve.port = (int)port;
+        } else if (!strcmp(argv[i], "--socket-dir")) serve.socket_directory = argv[++i];
+        else if (!strcmp(argv[i], "--max-connections")) {
+            size_t count;
+            if (!parse_bytes(argv[++i], &count) || count == 0 || count > 100000) goto usage;
+            serve.max_connections = (int)count;
+        } else if (!strcmp(argv[i], "--idle-transaction-timeout")) {
+            size_t ms;
+            if (!parse_bytes(argv[++i], &ms)) goto usage;
+            serve.idle_transaction_ms = (long)ms;
+        }
+        else if (!strcmp(argv[i], "--set") && settings < sizeof(setting) / sizeof(setting[0]) &&
+                 strchr(argv[i + 1], '=')) setting[settings++] = argv[++i];
         else if (strcmp(argv[i], "--sort-memory") == 0 && !sort_set) {
             if (!parse_bytes(argv[++i], &sort_memory)) goto usage;
             sort_set = 1;
@@ -617,7 +587,7 @@ int main(int argc, char **argv)
         } else goto usage;
     }
     if (visit_path) {
-        if (timeout.milliseconds || integrity || dump || paged || argument || directory || load_path || save_path || sort_set || temp_directory || show_stats)
+        if (timeout.milliseconds || integrity || dump || paged || argument || directory || load_path || save_path || sort_set || temp_directory || show_stats || settings)
             goto usage;
         if (!visit_table) puts("table\tcolumns\trows");
         status = db_visit_snapshot_stats(&config, visit_path, visit_table,
@@ -628,6 +598,17 @@ int main(int argc, char **argv)
         if (status != DB_OK) fprintf(stderr, "%s: snapshot scan failed for %s\n",
                                      db_status_name(status), visit_path);
         return status == DB_OK ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (serving && !memory_set) {
+        /* A server's database may use half the machine's memory. */
+        long pages, size;
+        pages = sysconf(_SC_PHYS_PAGES);
+        size = sysconf(_SC_PAGE_SIZE);
+        if (pages > 0 && size > 0) {
+            size_t half;
+            half = (size_t)pages / 2 * (size_t)size;
+            if (half > config.memory_limit) config.memory_limit = half;
+        }
     }
     if (paged) {
         if ((!directory && !load_path) || (directory && load_path) || save_path) goto usage;
@@ -644,6 +625,27 @@ int main(int argc, char **argv)
     if (sort_set) db_set_sort_memory(db, sort_memory);
     if (temp_directory && db_set_temp_directory(db, temp_directory) != DB_OK) {
         report_error(db); db_close(db); return EXIT_FAILURE;
+    }
+    /* --set name=value: an engine setting, as SET name = value. */
+    for (i = 0; i < (int)settings; i++) {
+        char name[64];
+        size_t length;
+        length = (size_t)(strchr(setting[i], '=') - setting[i]);
+        if (length >= sizeof(name)) length = sizeof(name) - 1;
+        memcpy(name, setting[i], length);
+        name[length] = '\0';
+        if (db_set_setting(db, name, setting[i] + length + 1) != DB_OK) {
+            report_error(db); db_close(db); return EXIT_FAILURE;
+        }
+    }
+    if (serving) {
+        /* --serve: PostgreSQL's protocol until SIGINT or SIGTERM. */
+        int failed;
+        if (argument || dump || integrity || save_path || paged) { db_close(db); goto usage; }
+        failed = db_serve(db, &serve);
+        status = db_close(db);
+        if (status != DB_OK) fprintf(stderr, "%s: closing the database\n", db_status_name(status));
+        return failed || status != DB_OK ? EXIT_FAILURE : EXIT_SUCCESS;
     }
     if (timeout.milliseconds) db_set_progress_handler(db, 128, timeout_elapsed, &timeout);
     /* --dump and --integrity-check alone read no script. */
@@ -668,6 +670,9 @@ int main(int argc, char **argv)
     db_close(db);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 usage:
-    fputs("usage: dsadb [--timeout-ms MS] [--memory-limit BYTES] [--memory-stats] [--integrity-check] [--dump] [--paged] [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--sort-stats] [--join-stats] [--scan-stats] [-e 'SQL; ...'] | [--memory-limit BYTES] [--memory-stats] (--list-snapshot FILE | --scan-snapshot FILE TABLE) | --version\n", stderr);
+    fputs("usage: dsadb [--timeout-ms MS] [--memory-limit BYTES] [--memory-stats] [--integrity-check] [--dump] [--paged] [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--set NAME=VALUE]...\n", stderr);
+    fputs("             [--sort-stats] [--join-stats] [--scan-stats] [-e 'SQL; ...']\n", stderr);
+    fputs("       dsadb [--database DIR | --load FILE] [--set NAME=VALUE]... --serve [--host ADDR] [--port N] [--socket-dir DIR] [--no-tcp] [--no-socket] [--max-connections N] [--idle-transaction-timeout MS] [--verbose]\n", stderr);
+    fputs("       dsadb [--memory-limit BYTES] [--memory-stats] (--list-snapshot FILE | --scan-snapshot FILE TABLE) | --version\n", stderr);
     return EXIT_FAILURE;
 }

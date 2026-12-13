@@ -644,8 +644,11 @@ static PyObject *Connection_close(Connection *c, PyObject *unused)
     if (!c->db) Py_RETURN_NONE;
     clear_cache(c);
     status = db_close(c->db);
-    if (status != DB_OK) return raise_status(c->db, status);
+    if (status == DB_BUSY || status == DB_ERROR) return raise_status(c->db, status);
     c->db = NULL;
+    if (status != DB_OK)
+        return raise_module(db_status_sqlstate(status),
+                            "closed, but the log sync of commits made with synchronous_commit off failed");
     Py_RETURN_NONE;
 }
 

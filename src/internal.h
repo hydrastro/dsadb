@@ -491,6 +491,7 @@ typedef enum db_op {
     OP_MATCH_AGAINST,
     /* Spatial functions (spatial.c): OP_ST_GEOMFROMTEXT to OP_MBR_EQUALS. */
     OP_SET_CONFIG,                 /* PostgreSQL's set_config(name, value, local): the value. */
+    OP_CURRENT_SETTING,            /* current_setting(name [, missing_ok]): an engine setting's text. */
     /* PostgreSQL's x op ANY (array) and x op ALL (array): two operands,
      * the comparison in value.u.basic.integer. */
     OP_ANY_ARRAY, OP_ALL_ARRAY,
@@ -1125,6 +1126,10 @@ typedef struct db_projection {
 typedef struct db_parameter {
     int bound;
     db_value_t value;
+    /* The type the parameter's use asks for, when preparing learns one
+     * (a column it is compared with or assigned to): db_parameter_type,
+     * and what db_bind_untyped reads text as. DB_NULL: none known. */
+    int wanted;
 } db_parameter_t;
 
 /* An outer reference of a correlated subquery: the enclosing statement
@@ -1368,6 +1373,25 @@ enum {
 
 typedef enum db_state { ST_READY, ST_RUNNING, ST_DONE, ST_FAILED } db_state_t;
 
+/* Engine settings (settings.c): each a switch of a trade-off. */
+enum {
+    DB_SETTING_SYNCHRONOUS_COMMIT,
+    DB_SETTING_CHECKPOINT_PAGES,
+    DB_SETTING_WAL_WRITER_DELAY,
+    DB_SETTING_COUNT
+};
+unsigned long db_crc32(unsigned long crc, const void *data, size_t size);
+void db_settings_init(db_t *db);
+int db_setting_find(const char *name, size_t size);
+const char *db_setting_name(int which);
+const char *db_setting_description(int which);
+long db_setting_default(int which);
+int db_setting_parse(int which, const char *text, size_t size, long *out);
+void db_setting_text(const db_t *db, int which, char *out, size_t room);
+void db_setting_assign(db_t *db, int which, long value, int local);
+void db_sessions_close(db_t *db);
+void db_settings_end(db_t *db, int committed);
+
 struct db {
     db_config_t config;
     ds_context_t context;
@@ -1403,6 +1427,23 @@ struct db {
     struct db_auth_cache *auth;
     int internal_auth;              /* Running authorization.c's own SQL. */
     int text_mode;                  /* DB_TEXT_*: SET sql_mode, standard_conforming_strings. */
+    long settings[DB_SETTING_COUNT]; /* settings.c */
+    /* A live store's last page as the last segment wrote it (snapshot.c):
+     * the next small commit continues it without reading it back. */
+    unsigned char *delta_tail;
+    unsigned long delta_tail_number;
+    int delta_tail_valid;
+    /* session.c: the session statements run in (NULL: the handle's own),
+     * and the handle's own state while another is in use. */
+    db_session_t *current_session, *home_session;
+    /* db_set_group_commit: commits that would sync leave it owed, for
+     * db_sync to pay once for all of them. */
+    int group_commit, sync_owed;
+    /* The settings this transaction changed (bits by setting): their
+     * values when it started, and the values a commit keeps (SET; SET
+     * LOCAL's end with the transaction). */
+    unsigned settings_changed;
+    long settings_before[DB_SETTING_COUNT], settings_after[DB_SETTING_COUNT];
     /* SET FOREIGN_KEY_CHECKS = 0: the foreign keys of tables created
      * meanwhile wait, each an ALTER TABLE ... ADD statement (char *), until
      * the checks are on again. */
@@ -1907,6 +1948,10 @@ struct db_stmt {
     /* SET sql_mode, standard_conforming_strings: the text mode + 1;
      * FOREIGN_KEY_CHECKS: 1 on, 2 off; 0 for no change. */
     int set_text_mode, set_foreign_checks;
+    /* SET or RESET of engine settings (settings.c): which and the value;
+     * reset_settings: RESET ALL. */
+    int set_count, set_which[4], reset_settings, set_local;
+    long set_value[4];
     /* CREATE TABLE while FOREIGN_KEY_CHECKS = 0: its foreign keys as
      * ALTER TABLE ... ADD statements, kept for later. */
     char **deferred_keys;
@@ -2350,7 +2395,8 @@ db_status_t db_control(db_stmt_t *stmt);
 db_status_t db_finish_transaction(db_t *db);
 void db_undo_to(db_t *db, size_t count);
 db_status_t db_live_commit(db_t *db);
-void db_live_close(db_t *db);
+/* 0, or -1 when commits synchronous_commit off left unsynced failed to sync. */
+int db_live_close(db_t *db);
 db_status_t db_check_usable(db_t *db);
 void db_clear_error(db_t *db);
 db_status_t db_fail(db_t *db, db_status_t code, size_t offset, const char *text);
@@ -2901,6 +2947,7 @@ void db_reader_close(db_t *db);
 void db_close_best(db_stmt_t *s);
 void *db_text_alloc(db_stmt_t *s, size_t size);
 db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
+db_status_t db_setting_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 db_status_t db_scalar(db_stmt_t *s, const db_instruction_t *ins,
                       const db_value_t *args, db_value_t *out);
 void db_value_clear(db_value_t *value);

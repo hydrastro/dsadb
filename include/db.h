@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "1.1.0"
+#define DB_VERSION "1.2.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -134,6 +134,15 @@ int db_in_transaction(const db_t *db);
  * Bit 1: backslashes; bit 2: double-quoted strings. */
 int db_string_escapes(const db_t *db);
 db_status_t db_checkpoint(db_t *db);
+/* Makes every commit durable: syncs the log of the commits SET
+ * synchronous_commit = off left unsynced (one sync for many commits). */
+db_status_t db_sync(db_t *db);
+/* Group commit: with on, a commit that synchronous_commit would have
+ * synced returns without the sync and leaves it owed (db_sync_owed);
+ * the caller holds its acknowledgment until one db_sync pays for every
+ * commit since, as a server does for the commits that arrive together. */
+void db_set_group_commit(db_t *db, int on);
+int db_sync_owed(const db_t *db);
 /* Repack committed rows and reclaim live database history. */
 db_status_t db_vacuum(db_t *db);
 /* Validate the current catalog, row IDs, live counts and primary keys.
@@ -192,7 +201,9 @@ db_status_t db_visit_snapshot(const db_config_t *config, const char *path,
 db_status_t db_visit_snapshot_stats(const db_config_t *config, const char *path,
     const char *table, db_snapshot_table_fn on_table, db_snapshot_row_fn on_row,
     void *user, db_memory_stats_t *memory);
-/* Close discards an open transaction. BUSY leaves a handle with outstanding statements alive. */
+/* Close discards an open transaction. BUSY leaves a handle with outstanding statements alive.
+ * IO_UNCERTAIN: closed, but commits that synchronous_commit off left
+ * unsynced failed to sync, so they may not survive a system crash. */
 db_status_t db_close(db_t *db);
 /* Elements of a collection's view (a vector of type DB_ARRAY + t or
  * DB_MULTISET + t), in order: start with *offset 0; each call reads the
@@ -220,6 +231,20 @@ void db_distinct_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out);
 /* The library's version: DB_VERSION as the library was built. A program
  * built against another header can tell by comparing the two. */
 const char *db_version(void);
+/* Engine settings, as SET and SHOW name them (synchronous_commit,
+ * checkpoint_pages): DB_NOT_FOUND for an unknown name, DB_RANGE for a
+ * value it does not take. out receives SHOW's text. */
+db_status_t db_set_setting(db_t *db, const char *name, const char *value);
+db_status_t db_get_setting(db_t *db, const char *name, char *out, size_t size);
+/* Sessions: one database serving several connections in turn. A session
+ * keeps what SET, SET TIME ZONE, SET SCHEMA, SET SESSION AUTHORIZATION,
+ * SET ROLE, PREPARE and DECLARE CURSOR leave for later statements; use
+ * switches between transactions (DB_STATE inside one), NULL back to the
+ * handle's own. Free sessions before closing the handle. */
+typedef struct db_session db_session_t;
+db_status_t db_session_new(db_t *db, db_session_t **out);
+db_status_t db_session_use(db_t *db, db_session_t *session);
+db_status_t db_session_free(db_t *db, db_session_t *session);
 const char *db_status_name(db_status_t status);
 /* The SQLSTATE class a status reports when no message refines it. */
 const char *db_status_sqlstate(db_status_t status);
@@ -234,6 +259,14 @@ const char *db_column_name(const db_stmt_t *stmt, size_t column);
  * value fixes it yet (SELECT ?, before the parameter is bound). */
 db_type_t db_column_type(const db_stmt_t *stmt, size_t column);
 const char *db_explain(const db_stmt_t *stmt);
+/* PostgreSQL's command tag for the statement's kind ("SELECT", "INSERT",
+ * "UPDATE", "DELETE", "MERGE", "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT",
+ * "RELEASE", "VACUUM", "CHECKPOINT", "SET", ...); NULL for the rest, whose
+ * tag is their first words (CREATE TABLE, DROP INDEX, ...). */
+const char *db_command_tag(const db_stmt_t *stmt);
+/* Fixes the result columns' types under the values bound, without running
+ * the statement, so db_column_type knows them (SELECT ? + 1 once bound). */
+db_status_t db_describe(db_stmt_t *stmt);
 size_t db_join_count(const db_stmt_t *stmt);
 /* Number of forward page scans opened by this join during its last execution. */
 size_t db_join_stream_scans(const db_stmt_t *stmt, size_t stage);
@@ -268,6 +301,14 @@ db_status_t db_bind_blob(db_stmt_t *stmt, size_t parameter,
 db_status_t db_bind_collection(db_stmt_t *stmt, size_t parameter, db_type_t type,
                                const db_vector_t *elements, size_t count);
 db_status_t db_clear_bindings(db_stmt_t *stmt);
+/* The type a parameter's use asks for, as preparing learns it from a
+ * column it is compared with, assigned to or computed with; DB_NULL when
+ * nothing fixes it (SELECT ?). */
+db_type_t db_parameter_type(const db_stmt_t *stmt, size_t parameter);
+/* Text with no type of its own, read as the type the parameter wants the
+ * way a quoted string in its place would be ('42' as an INTEGER, '2024-
+ * 01-02' as a DATE), else bound as text: PostgreSQL's unknown parameters. */
+db_status_t db_bind_untyped(db_stmt_t *stmt, size_t parameter, const char *text, size_t bytes);
 
 /* execute restarts the statement and retains bindings and compatible result
  * buffers. Repeated reads can reuse those buffers; reset/finalize frees them.

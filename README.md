@@ -1,4 +1,4 @@
-# DSA DB 1.1.0
+# DSA DB 1.2.0
 
 An embedded relational database in strict C89, built on
 [hydrastro/dsa](https://github.com/hydrastro/dsa): one library that keeps
@@ -36,24 +36,25 @@ commits and the native C harness) runs DSADB in memory and as a live
 directory against SQLite in memory and in WAL mode (synchronous=FULL),
 PostgreSQL 16 and MariaDB 10.11 on a local socket, all through Python.
 DSADB was faster in all 264 comparisons; the geometric means of the
-median-latency ratios (1.1.0):
+median-latency ratios (1.2.0; durable commits from a run of that section
+alone, as the full run's fsyncs were slowed by the servers' background
+work for every engine):
 
 | DSADB against | reads (78 cases) | writes | durable commits | native C |
 | --- | --- | --- | --- | --- |
-| SQLite | 4.2x | 2.1x | 2.0x | 7.0x |
-| PostgreSQL | 12.6x | 102x | 9.7x | |
-| MariaDB | 21.8x | 84x | 3.0x | |
+| SQLite | 4.3x | 1.9x | 1.8x | 7.0x |
+| PostgreSQL | 14.1x | 192x | 11.2x | |
+| MariaDB | 22.9x | 128x | 4.1x | |
 
 The reads include eight text searches, each engine with its own index
-(GIN, FTS5, FULLTEXT): DSADB answered them 1.15x to 2.65x faster than
-SQLite's FTS5 and 4.8x to 709x faster than PostgreSQL's GIN. Ratios move
-with the machine from run to run (between the last two runs SQLite's
-native C timings moved by about 25%, DSADB's by under 3%), and durable
-commits, which wait for fsync, vary most: a one-row commit took 65 µs
-(SQLite in WAL mode 146, PostgreSQL 178, MariaDB 114), a 100-row
-transaction 181 µs (315, 6118, 920); over the last five releases the
-one-row commit took 63 to 84 µs against SQLite's 107 to 170. The
-four-engine scaling benchmark measures throughput and p95 latency by
+(GIN, FTS5, FULLTEXT). A durable one-row commit took 48 µs (SQLite in
+WAL mode 101, PostgreSQL 148, MariaDB 128) and a 100-row transaction 116
+µs (179, 4,710, 715); ratios move with the machine from run to run, and
+durable commits, which wait for fsync, move most (the full run measured
+88 and 213 µs; over the last six releases the one-row commit took 48 to
+88 µs against SQLite's 101 to 170). Over the server, against PostgreSQL
+with pgbench, see [A server](#a-server-postgresqls-protocol-dsadb---serve).
+The four-engine scaling benchmark measures throughput and p95 latency by
 worker count:
 
 ```sh
@@ -66,6 +67,91 @@ shared snapshot for parallel reads. For remote hosts, see the [network
 benchmark guide](bench/network/README.md).
 
 ## Features
+
+### A server: PostgreSQL's protocol (`dsadb --serve`)
+
+The `dsadb` program serves a database over PostgreSQL's
+frontend/backend protocol, so psql, libpq, psycopg, pgbench, JDBC and
+the other PostgreSQL clients and drivers connect to it:
+
+```sh
+./build/dsadb --database shopdb --serve --port 5433            # TCP on 127.0.0.1 and /tmp/.s.PGSQL.5433
+psql -h 127.0.0.1 -p 5433 -c "SELECT count(*) FROM orders"
+pgbench -h 127.0.0.1 -p 5433 -i -s 10 && pgbench -h 127.0.0.1 -p 5433 -c 16 -T 30
+```
+
+Simple and extended queries (Parse, Bind, Describe, Execute, Sync, Close,
+Flush, pipelines), `$n` parameters in text or binary (a parameter with no
+declared type is read as the type its use asks for, as a quoted string in
+its place would be: a column it is compared with or assigned to, a
+LIMIT), results in text or binary for every type (numeric, dates and
+timestamps, intervals, bytea, arrays in text), command tags with their
+row counts, PostgreSQL's errors with their SQLSTATE, and its transaction
+rules: an error in a transaction block fails the block until ROLLBACK
+(COMMIT of a failed block rolls it back), and several statements in one
+simple query run as one transaction. `COPY ... FROM STDIN` and `TO
+STDOUT` (psql's `\copy`, pgbench's loading, psycopg's `copy()`) work.
+
+One thread serves every connection. Each connection has a session of its
+own (`db_session_new`/`db_session_use`): its SETs, time zone, schema,
+user and role, PREPAREd statements and cursors. A connection in a
+transaction block, or reading a result it suspended, holds the database
+until it ends, the others waiting; `--idle-transaction-timeout MS` rolls
+back and closes one that idles in a block. Commits run with their sync
+owed (`db_set_group_commit`) and one `db_sync` pays for all the commits
+of a round, whose replies wait for it: group commit. `--host`, `--port`,
+`--socket-dir`, `--no-tcp`, `--no-socket` and `--max-connections` place
+it; a server's database may use half the machine's memory unless
+`--memory-limit` says otherwise. Authentication is trust and there is no
+TLS (an SSLRequest is answered N): serve it on a trusted network.
+
+pgbench against PostgreSQL 16 (both on this 2-core VM, pgbench there
+too, scale 1, 5 s runs, transactions per second):
+
+| workload | clients | DSA DB | PostgreSQL 16 |
+| --- | --- | --- | --- |
+| select-only (`-S`) | 1 / 4 / 16 | 20,818 / 47,599 / 73,803 | 11,749 / 46,763 / 49,786 |
+| select-only, prepared (`-S -M prepared`) | 1 / 4 | 23,936 / 68,439 | 18,479 / 67,412 |
+| one-row UPDATE, autocommit, durable | 1 / 4 / 16 | 6,062 / 13,341 / 17,136 | 4,721 / 11,876 / 16,214 |
+| TPC-B (`BEGIN`, five statements, `END`) | 1 / 4 / 16 | 1,857 / 2,176 / 2,152 | 1,569 / 3,105 / 1,688 |
+
+TPC-B with four clients is the one loss: a transaction block holds the
+database through its clients' round trips, where PostgreSQL's row locks
+let other transactions run. Concurrent transactions are the next step of
+the [roadmap](docs/roadmap.md).
+
+### Settings: SET, SHOW and RESET of what the engine trades off
+
+The engine's switches are settings, for a connection: `SET name =
+value`, `SET LOCAL` (to the end of the transaction), `RESET name | ALL`,
+`SHOW name | ALL`, `current_setting(name [, missing_ok])`,
+`set_config(name, value, is_local)`, `db_set_setting`/`db_get_setting`
+from C, `--set name=value` on the command line. A rollback undoes a SET
+made in its transaction, as PostgreSQL's does. A build changes a default
+with `-DDSADB_DEFAULT_<NAME>=value`.
+
+| setting | default | what it switches |
+| --- | --- | --- |
+| `synchronous_commit` | on | off: a commit returns once its log is written, synced at the next checkpoint, synchronous commit or close, or once the last sync is `wal_writer_delay` old: a system crash can lose those commits, never consistency (a killed process loses none) |
+| `wal_writer_delay` | 200 | milliseconds: with synchronous_commit off, the most a crash can lose of an active database's commits |
+| `checkpoint_pages` | 1024 | a live database checkpoints after a commit once its log holds this many 4 KB pages; 0 only on CHECKPOINT |
+
+With synchronous_commit off a one-row commit through the Python module
+took 15 µs at the median (on: 53 to 64 µs, the fsync's). `db_sync`
+makes every commit durable at once; `db_set_group_commit` leaves the
+syncs owed to it, which is how the server commits.
+
+### Small commits share pages
+
+A commit's changes now continue the last page of the live store while it
+has room, so 3,000 one-row commits take an 86 KB data file (1.1: 10.5
+MB, a page each) and a checkpoint copies home the few pages they share
+rather than one per commit: the longest commit, the one that runs the
+checkpoint, went from 12.8 ms to under 4 ms, and the mean one-row commit
+with synchronous_commit off from 45 to 20 µs. The pages' CRC-32 is
+computed eight bytes a step (2 µs a page, against 10 µs a byte at a
+time). A directory written by 1.1 opens and takes the new commits; 1.1
+cannot open one written since (`unsupported snapshot version`).
 
 ### The complete benchmark
 
@@ -4136,6 +4222,14 @@ The API is in [include/db.h](include/db.h). The basic lifecycle is:
 
 `db_set_clock()` fixes the UTC clock that CURRENT_TIMESTAMP and system
 versioning read, or with NULL returns to the system's.
+`db_set_setting()`/`db_get_setting()` change and read the engine's
+settings (`synchronous_commit`, ...); `db_sync()` makes every commit
+durable and `db_set_group_commit()` leaves the syncs owed to it. One
+handle serves several connections in turn with `db_session_new()`,
+`db_session_use()` and `db_session_free()`. A program that receives text
+with no type of its own binds it with `db_bind_untyped()`, read as the
+type `db_parameter_type()` reports for the parameter's use;
+`db_describe()` types the results under the values bound.
 
 ```c
 db_stmt_t *stmt;
@@ -4299,6 +4393,11 @@ disk, durability, concurrency, or network costs. Use
 [bench/README.md](bench/README.md) shows how to run the shared warm read
 workload against DSADB, SQLite, PostgreSQL and MariaDB on NixOS.
 
-See [docs/architecture.md](docs/architecture.md) for the module boundaries and
-milestones. The next storage work is reading
-table/index pages on demand so the working database can exceed the memory budget.
+`tests/server.py` checks `dsadb --serve` with psycopg, psql and pgbench
+when they are installed (without psycopg it runs the psql checks alone);
+pgbench against PostgreSQL is in [A server](#a-server-postgresqls-protocol-dsadb---serve).
+
+See [docs/architecture.md](docs/architecture.md) for the module boundaries
+and [docs/roadmap.md](docs/roadmap.md) for the gaps still open and their
+order: concurrent transactions in the server, `pg_catalog`, statistics and
+join order, then a buffer pool for data larger than memory.

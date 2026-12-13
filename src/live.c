@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define DATA_NAME "dsadb.pages"
@@ -20,29 +21,44 @@ struct db_live {
     ds_page_store_t data, log, wal;
 };
 
-/* The directory descriptor is also the lifetime of the exclusive flock. */
-void db_live_close(db_t *db)
+static ds_status_t log_flush(db_t *db);
+
+/* The directory descriptor is also the lifetime of the exclusive flock.
+ * Commits that synchronous_commit off left unsynced are synced first. */
+int db_live_close(db_t *db)
 {
     struct db_live *live;
+    int failed;
     live = db->live;
-    if (live == NULL) return;
+    if (live == NULL) return 0;
+    failed = log_flush(db) != DS_OK;
     ds_page_store_close(&live->wal);
     ds_page_store_close(&live->log);
     ds_page_store_close(&live->data);
     if (live->directory >= 0) (void)close(live->directory);
     db_free(db, live);
     db->live = NULL;
+    return failed ? -1 : 0;
 }
 
 static db_status_t wal_open(db_t *db)
 {
     struct db_live *live;
     ds_status_t rc;
+    ds_wal_store_config_t config;
     live = db->live;
     if (live->wal.ops != NULL) return DB_OK;
-    rc = ds_page_store_wal(&live->wal, &live->data, &live->log, NULL, &db->context);
+    /* The engine checkpoints (checkpoint_pages): after a lazy commit the
+     * log must be synced before any page goes home. */
+    ds_wal_store_config_init(&config);
+    config.checkpoint_pages = 0;
+    db->delta_tail_valid = 0;
+    rc = ds_page_store_wal(&live->wal, &live->data, &live->log, &config, &db->context);
     return rc == DS_OK ? DB_OK : db_store_error(db, rc);
 }
+
+static ds_status_t commit_sync(db_t *db, int lazy);
+static void auto_checkpoint(db_t *db);
 
 static db_status_t write_live(db_t *db, int compact)
 {
@@ -57,10 +73,11 @@ static db_status_t write_live(db_t *db, int compact)
         ds_page_store_close(wal);
         return status;
     }
-    if (ds_page_store_sync(wal) != DS_OK) {
+    if (commit_sync(db, !compact) != DS_OK) {
         db->uncertain = 1;
         return db_check_usable(db);
     }
+    auto_checkpoint(db);
     return DB_OK;
 }
 
@@ -99,10 +116,11 @@ db_status_t db_live_sequence(db_t *db, db_table_t *owner, const db_sequence_t *s
         ds_page_store_close(wal);
         return status;
     }
-    if (ds_page_store_sync(wal) != DS_OK) {
+    if (commit_sync(db, 1) != DS_OK) {
         db->uncertain = 1;
         return db_check_usable(db);
     }
+    auto_checkpoint(db);
     return DB_OK;
 }
 
@@ -121,10 +139,41 @@ db_status_t db_checkpoint(db_t *db)
     if (db->readers) return db_fail(db, DB_BUSY, 0, "finish read cursors before checkpoint");
     status = wal_open(db);
     if (status != DB_OK) return status;
+    /* Write-ahead: the log is durable before any page goes home. */
+    if (log_flush(db) != DS_OK) {
+        db->uncertain = 1;
+        return db_check_usable(db);
+    }
     log_shrink(db, 1);
     rc = ds_wal_store_checkpoint(&db->live->wal);
     log_shrink(db, 0);
     return rc == DS_OK ? DB_OK : db_store_error(db, rc);
+}
+
+/* Every commit durable now: the log of those synchronous_commit off left
+ * unsynced is synced. A server syncs once for the commits of a batch. */
+db_status_t db_sync(db_t *db)
+{
+    if (db == NULL) return DB_ERROR;
+    db_clear_error(db);
+    if (db->live == NULL || db->read_store) return DB_OK;
+    if (db_check_usable(db) != DB_OK) return db->error.code;
+    db->sync_owed = 0;
+    if (log_flush(db) != DS_OK) {
+        db->uncertain = 1;
+        return db_check_usable(db);
+    }
+    return DB_OK;
+}
+
+void db_set_group_commit(db_t *db, int on)
+{
+    if (db) db->group_commit = on != 0;
+}
+
+int db_sync_owed(const db_t *db)
+{
+    return db && db->sync_owed;
 }
 
 static void pack_slots(db_table_t *table)
@@ -246,6 +295,10 @@ typedef struct reuse_log {
     int fd;
     unsigned long count, physical;  /* Logical pages, and pages the file holds. */
     int shrink;                     /* An explicit CHECKPOINT: truncation frees blocks. */
+    /* synchronous_commit off: a sync only marks the log unsynced, and
+     * synced is when a sync last reached the disk. */
+    int lazy, unsynced;
+    struct timespec synced;
 } reuse_log_t;
 
 static char log_zeros[65536];
@@ -313,17 +366,31 @@ static ds_status_t log_write(void *impl, unsigned long page, const void *buf)
 static ds_status_t log_sync(void *impl)
 {
     reuse_log_t *r;
+    ds_status_t rc;
     r = (reuse_log_t *)impl;
+    if (r->lazy) {
+        r->unsynced = 1;
+        return DS_OK;
+    }
 #if defined(_POSIX_SYNCHRONIZED_IO) && _POSIX_SYNCHRONIZED_IO > 0
     {
-        int rc;
-        do { rc = fdatasync(r->fd); } while (rc < 0 && errno == EINTR);
-        if (rc == 0) return DS_OK;
+        int done;
+        do { done = fdatasync(r->fd); } while (done < 0 && errno == EINTR);
+        if (done == 0) {
+            r->unsynced = 0;
+            (void)clock_gettime(CLOCK_MONOTONIC, &r->synced);
+            return DS_OK;
+        }
         /* A descriptor or file system without fdatasync: fsync instead. */
         if (errno != EINVAL && errno != ENOSYS) return DS_ERR_IO;
     }
 #endif
-    return ds_page_store_sync(&r->inner);
+    rc = ds_page_store_sync(&r->inner);
+    if (rc == DS_OK) {
+        r->unsynced = 0;
+        (void)clock_gettime(CLOCK_MONOTONIC, &r->synced);
+    }
+    return rc;
 }
 
 static unsigned long log_count(const void *impl)
@@ -370,6 +437,68 @@ static void log_shrink(db_t *db, int on)
     if (db->live->log.ops == &reuse_log_ops) ((reuse_log_t *)db->live->log.impl)->shrink = on;
 }
 
+static reuse_log_t *reuse_of(db_t *db)
+{
+    return db->live && db->live->log.ops == &reuse_log_ops ? (reuse_log_t *)db->live->log.impl : NULL;
+}
+
+/* Syncs the commits synchronous_commit off left unsynced. */
+static ds_status_t log_flush(db_t *db)
+{
+    reuse_log_t *r;
+    r = reuse_of(db);
+    if (!r || !r->unsynced) return DS_OK;
+    return log_sync(r);
+}
+
+/* A commit's sync: lazy under synchronous_commit off, unless the last
+ * real sync is older than wal_writer_delay. A real sync also makes the
+ * earlier lazy commits durable: they are in the same file before it. */
+static ds_status_t commit_sync(db_t *db, int may_wait)
+{
+    reuse_log_t *r;
+    ds_status_t rc;
+    r = reuse_of(db);
+    if (r && may_wait && db->group_commit && db->settings[DB_SETTING_SYNCHRONOUS_COMMIT]) {
+        /* Group commit: the sync is owed, and db_sync pays it. */
+        r->lazy = 1;
+        rc = ds_page_store_sync(&db->live->wal);
+        r->lazy = 0;
+        if (rc == DS_OK && r->unsynced) db->sync_owed = 1;
+        return rc;
+    }
+    if (!r || !may_wait || db->settings[DB_SETTING_SYNCHRONOUS_COMMIT])
+        return ds_page_store_sync(&db->live->wal);
+    r->lazy = 1;
+    rc = ds_page_store_sync(&db->live->wal);
+    r->lazy = 0;
+    if (rc == DS_OK && r->unsynced && db->settings[DB_SETTING_WAL_WRITER_DELAY] > 0) {
+        struct timespec now;
+        long elapsed;
+        (void)clock_gettime(CLOCK_MONOTONIC, &now);
+        elapsed = (long)(now.tv_sec - r->synced.tv_sec) * 1000L + (now.tv_nsec - r->synced.tv_nsec) / 1000000L;
+        if (elapsed >= db->settings[DB_SETTING_WAL_WRITER_DELAY]) rc = log_sync(r);
+    }
+    return rc;
+}
+
+/* checkpoint_pages: a checkpoint once the log has grown to the setting.
+ * The commit has succeeded either way: a checkpoint that fails leaves
+ * the log as it was, to try again after the next commit. */
+static void auto_checkpoint(db_t *db)
+{
+    ds_wal_store_stats_t stats;
+    long limit;
+    limit = db->settings[DB_SETTING_CHECKPOINT_PAGES];
+    if (limit <= 0 || db->live->wal.ops == NULL) return;
+    if (ds_wal_store_stats(&db->live->wal, &stats) != DS_OK || stats.log_pages < (unsigned long)limit) return;
+    if (log_flush(db) != DS_OK) {
+        db->uncertain = 1;
+        return;
+    }
+    (void)ds_wal_store_checkpoint(&db->live->wal);
+}
+
 static db_status_t attach_log(db_t *db, ds_page_store_t *store, int *fd)
 {
     reuse_log_t *r;
@@ -381,6 +510,8 @@ static db_status_t attach_log(db_t *db, ds_page_store_t *store, int *fd)
     status = attach(db, &r->inner, fd);
     if (status != DB_OK) { db_free(db, r); return status; }
     r->count = r->physical = ds_page_store_count(&r->inner);
+    r->lazy = r->unsynced = 0;
+    (void)clock_gettime(CLOCK_MONOTONIC, &r->synced);
     store->ops = &reuse_log_ops;
     store->impl = r;
     store->page_size = DB_PAGE_BYTES;

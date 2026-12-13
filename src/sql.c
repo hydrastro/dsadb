@@ -2308,6 +2308,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "ts_rank_cd", OP_TS_RANK, 2, 4 }, { "setweight", OP_SETWEIGHT, 2, 2 }, { "strip", OP_STRIP, 1, 1 },
         { "ts_headline", OP_TS_HEADLINE, 2, 4 },
         { "set_config", OP_SET_CONFIG, 3, 3 },
+        { "current_setting", OP_CURRENT_SETTING, 1, 2 },
         { "st_geomfromtext", OP_ST_GEOMFROMTEXT, 1, 2 }, { "st_geometryfromtext", OP_ST_GEOMFROMTEXT, 1, 2 },
         { "st_geomfromewkt", OP_ST_GEOMFROMTEXT, 1, 1 }, { "st_wkttosql", OP_ST_GEOMFROMTEXT, 1, 1 },
         { "st_pointfromtext", OP_ST_POINTFROMTEXT, 1, 2 }, { "st_linefromtext", OP_ST_LINEFROMTEXT, 1, 2 },
@@ -13663,6 +13664,7 @@ static size_t window_count(parser_t *p, size_t *parameter)
     db_parameter_t slot;
     if (p->token == TK_PARAMETER) {
         memset(&slot, 0, sizeof(slot));
+        slot.wanted = DB_INTEGER;
         if (ds_vec_push(&p->stmt->parameters, &slot) != DS_OK)
             p->status = db_alloc_error(p->stmt->db);
         *parameter = ds_vec_size(&p->stmt->parameters);
@@ -15369,7 +15371,10 @@ static void transaction_statement(parser_t *p)
                 return;
             }
         }
-        if (keyword(p, "local") || (keyword(p, "session") && !followed_by(p, TK_END, "characteristics"))) advance(p);
+        if (keyword(p, "local") || (keyword(p, "session") && !followed_by(p, TK_END, "characteristics"))) {
+            s->set_local = keyword(p, "local");
+            advance(p);
+        }
         if (keyword(p, "search_path") || keyword(p, "timezone") || keyword(p, "time_zone")) {
             /* PostgreSQL's SET search_path TO s, ... (the first schema but
              * "$user" and pg_catalog becomes the default) and SET timezone
@@ -15498,7 +15503,28 @@ static void transaction_statement(parser_t *p)
         take_keyword(p, "savepoint");
         s->kind = ST_RELEASE; s->savepoint_name = identifier(p);
     } else if (take_keyword(p, "checkpoint")) s->kind = ST_CHECKPOINT;
-    else if (take_keyword(p, "vacuum")) {
+    else if (take_keyword(p, "reset")) {
+        /* RESET name | ALL: an engine setting, or every one, to its
+         * default (settings.c); other names, as SET does them, change
+         * nothing. */
+        s->kind = ST_MAINTENANCE;
+        s->cursor_flags = 3;
+        if (take_keyword(p, "all")) s->reset_settings = 1;
+        else if (p->token == TK_NAME) {
+            char *name;
+            size_t size;
+            int which;
+            name = token_text(p, &size);
+            if (!name) return;
+            which = db_setting_find(name, size);
+            advance(p);
+            if (which >= 0) {
+                s->set_which[0] = which;
+                s->set_value[0] = db_setting_default(which);
+                s->set_count = 1;
+            }
+        } else parse_fail(p, DB_SYNTAX, "expected a parameter name or ALL after RESET");
+    } else if (take_keyword(p, "vacuum")) {
         /* VACUUM [FULL] [FREEZE] [VERBOSE] [ANALYZE] [(options)] [table [(columns)], ...]:
          * the database's own compaction; the options and tables change nothing. */
         s->kind = ST_VACUUM;
@@ -19293,12 +19319,13 @@ static void session_assignments(parser_t *p)
     db_stmt_t *s;
     char *name;
     size_t depth;
-    int setting;
+    int setting, local, which;
     s = p->stmt;
     s->kind = ST_MAINTENANCE;
     s->cursor_flags = 3;
     while (p->status == DB_OK) {
         setting = 1;
+        local = 0;
         if (p->token == TK_AT) {
             /* A user variable: nothing here reads it. */
             advance(p);
@@ -19311,13 +19338,53 @@ static void session_assignments(parser_t *p)
                 advance(p);
             }
         } else if ((keyword(p, "session") || keyword(p, "global") || keyword(p, "local") || keyword(p, "persist")) &&
-                   followed_by(p, TK_NAME, NULL))
+                   followed_by(p, TK_NAME, NULL)) {
+            local = keyword(p, "local");
             advance(p);
+        }
         name = identifier(p);
         if (p->status != DB_OK) return;
         if (p->token == TK_COLON) advance(p);   /* := */
         if (!take_keyword(p, "to")) expect(p, TK_EQ);
         if (p->status != DB_OK) return;
+        which = setting ? db_setting_find(name, strlen(name)) : -1;
+        if (which >= 0) {
+            /* An engine setting (settings.c), for the connection. */
+            char *text;
+            size_t size;
+            long value;
+            if (local) s->set_local = 1;
+            if (s->set_count == 4) {
+                parse_fail(p, DB_LIMIT, "at most four engine settings in one SET");
+                return;
+            }
+            if (take_keyword(p, "default")) value = db_setting_default(which);
+            else {
+                if (p->token == TK_STRING && !p->binary) text = string_literal(p, &size);
+                else if (p->token == TK_NAME || p->token == TK_NUMBER || p->token == TK_WIDE ||
+                         p->token == TK_DECIMAL || p->token == TK_FLOAT) {
+                    text = token_text(p, &size);
+                    advance(p);
+                } else if (p->token == TK_MINUS) {
+                    /* No setting takes a negative value. */
+                    parse_fail(p, DB_RANGE, "invalid value for parameter");
+                    return;
+                } else {
+                    parse_fail(p, DB_SYNTAX, "expected a value for the parameter");
+                    return;
+                }
+                if (!text) return;
+                if (!db_setting_parse(which, text, size, &value)) {
+                    parse_fail(p, DB_RANGE, "invalid value for parameter");
+                    return;
+                }
+            }
+            s->set_which[s->set_count] = which;
+            s->set_value[s->set_count++] = value;
+            if (p->token != TK_COMMA) return;
+            advance(p);
+            continue;
+        }
         if (setting && !strcmp(name, "sql_mode")) {
             int mode;
             mode = 0;
@@ -19789,6 +19856,30 @@ static void show_statement(parser_t *p)
         text_put(&b, "SELECT CURRENT_SCHEMA AS search_path");
     } else if (take_keyword(p, "server_version")) {
         text_put(&b, "SELECT '" DB_VERSION "' AS server_version");
+    } else if (take_keyword(p, "all")) {
+        /* The engine settings, as PostgreSQL's SHOW ALL lists its own. */
+        int i;
+        text_put(&b, "SELECT name, setting, description FROM (VALUES ");
+        for (i = 0; i < DB_SETTING_COUNT; i++) {
+            if (i) text_put(&b, ", ");
+            text_put(&b, "('");
+            text_put(&b, db_setting_name(i));
+            text_put(&b, "', current_setting('");
+            text_put(&b, db_setting_name(i));
+            text_put(&b, "'), ");
+            text_quoted(&b, db_setting_description(i), '\'');
+            text_put(&b, ")");
+        }
+        text_put(&b, ") AS settings(name, setting, description) ORDER BY name");
+    } else if (p->token == TK_NAME && !p->quoted &&
+               db_setting_find(p->sql + p->start, p->end - p->start) >= 0) {
+        int which;
+        which = db_setting_find(p->sql + p->start, p->end - p->start);
+        advance(p);
+        text_put(&b, "SELECT current_setting('");
+        text_put(&b, db_setting_name(which));
+        text_put(&b, "') AS ");
+        text_put(&b, db_setting_name(which));
     } else if (take_keyword(p, "transaction")) {
         expect_keyword(p, "isolation");
         expect_keyword(p, "level");
@@ -19901,8 +19992,35 @@ static void parse_statement(parser_t *pp)
     else if (!stmt->explain_only && take_keyword(&p, "revoke")) grant_statement(&p, 1);
     else if (!stmt->explain_only && take_keyword(&p,"truncate")) {
         take_keyword(&p,"table");
+        take_keyword(&p,"only");
         stmt->kind = ST_TRUNCATE;
         stmt->table_name = relation_name(&p, NULL);
+        if (p.status == DB_OK && p.token == TK_COMMA) {
+            /* TRUNCATE a, b, ...: each in turn, all or nothing. */
+            char *names[DB_MAX_COLUMNS];
+            size_t n;
+            n = 0;
+            names[n++] = stmt->table_name;
+            while (p.status == DB_OK && p.token == TK_COMMA) {
+                advance(&p);
+                if (n == DB_MAX_COLUMNS) { parse_fail(&p, DB_LIMIT, "too many names"); break; }
+                names[n++] = relation_name(&p, NULL);
+            }
+            stmt->drop_list = p.status == DB_OK ? (char **)db_arena_alloc(stmt, n * sizeof(char *)) : NULL;
+            if (p.status == DB_OK && !stmt->drop_list) p.status = db_alloc_error(stmt->db);
+            if (p.status == DB_OK) {
+                memcpy(stmt->drop_list, names, n * sizeof(char *));
+                stmt->drop_list_count = n;
+                stmt->kind = ST_DROP_LIST;
+                stmt->drop_verb = "TRUNCATE";
+            }
+            if (take_keyword(&p,"continue")) expect_keyword(&p,"identity");
+            else if (take_keyword(&p,"restart")) {
+                expect_keyword(&p,"identity");
+                stmt->restart_identity = 1;
+            }
+            if (!take_keyword(&p, "restrict")) take_keyword(&p, "cascade");
+        } else
         foreign_refuse(&p, "truncate");
         if (p.status == DB_OK && db_is_partition(stmt->db, stmt->table_name)) {
             /* A partition's rows are its parent's within its bound. */
@@ -19910,10 +20028,13 @@ static void parse_statement(parser_t *pp)
             stmt->partition_action = DB_PARTITION_TRUNCATE;
         }
         if (p.status == DB_OK) db_require(stmt, stmt->table_name, NULL, PRIV_DELETE);
-        if (take_keyword(&p,"continue")) expect_keyword(&p,"identity");
-        else if (take_keyword(&p,"restart")) {
-            expect_keyword(&p,"identity");
-            stmt->restart_identity = 1;
+        if (stmt->kind != ST_DROP_LIST) {
+            if (take_keyword(&p,"continue")) expect_keyword(&p,"identity");
+            else if (take_keyword(&p,"restart")) {
+                expect_keyword(&p,"identity");
+                stmt->restart_identity = 1;
+            }
+            if (!take_keyword(&p, "restrict")) take_keyword(&p, "cascade");
         }
     }
     else if (!stmt->explain_only && take_keyword(&p, "drop")) {

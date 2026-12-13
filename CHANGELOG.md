@@ -1,3 +1,62 @@
+# 1.2.0 — A server, settings, group commit, small commits that share pages
+
+- `dsadb --serve`: PostgreSQL's frontend/backend protocol over TCP and a
+  Unix socket, so psql, libpq, psycopg, pgbench, JDBC and other drivers
+  connect. Simple and extended queries (Parse, Bind, Describe, Execute,
+  Sync, Close, Flush, pipelines), `$n` parameters and results in text or
+  binary for every type, command tags with row counts, errors with their
+  SQLSTATE, failed transaction blocks (until ROLLBACK; COMMIT of one rolls
+  it back), multi-statement queries as one transaction, `COPY ... FROM
+  STDIN` and `TO STDOUT`. One thread; a session per connection; a
+  transaction block or a suspended result holds the database while the
+  other connections wait (`--idle-transaction-timeout`); commits of a
+  round share one sync (group commit). Against PostgreSQL 16 with pgbench
+  on a 2-core VM: select-only 20,818/47,599/73,803 transactions per second
+  at 1/4/16 clients (PostgreSQL 11,749/46,763/49,786), durable one-row
+  updates 6,062/13,341/17,136 (4,721/11,876/16,214), TPC-B 1,857/2,176/
+  2,152 (1,569/3,105/1,688): TPC-B at four clients is the one loss.
+- Sessions: `db_session_new`, `db_session_use`, `db_session_free` keep a
+  connection's SETs, time zone, schema, user and role, PREPAREd statements
+  and cursors.
+- Settings: `SET`, `SET LOCAL`, `RESET name | ALL`, `SHOW name | ALL`,
+  `current_setting(name [, missing_ok])`, `set_config(name, value,
+  is_local)` (it now changes engine settings), `db_set_setting`,
+  `db_get_setting`, the CLI's `--set name=value`, compile-time defaults
+  (`-DDSADB_DEFAULT_<NAME>`). A rollback undoes a SET made in its
+  transaction. `synchronous_commit` (off: a commit returns once its log is
+  written, synced at the next checkpoint, synchronous commit or close or
+  once the last sync is `wal_writer_delay` milliseconds old),
+  `wal_writer_delay` and `checkpoint_pages` (the engine now runs the
+  checkpoints after its commits, syncing a lazily written log first).
+  One-row commits through the Python module: 15 µs at the median with
+  synchronous_commit off, 53 to 64 µs on.
+- `db_sync` makes every commit durable; `db_set_group_commit` leaves the
+  syncs of commits owed to one `db_sync` (`db_sync_owed`).
+- Small commits share pages: a commit continues the live store's last
+  page while it has room (live page format 2). 3,000 one-row commits take
+  86 KB instead of 10.5 MB, a checkpoint copies the few shared pages home
+  (the longest commit, the checkpoint's, from 12.8 ms to under 4 ms) and
+  the mean lazy commit fell from 45 to 20 µs. 1.1 directories open and
+  take the new commits; 1.1 cannot open a directory 1.2 has written.
+- Page checksums eight bytes a step (slicing-by-8 CRC-32, identical
+  values): 2 µs a 4 KB page against 10.
+- Parameters typed by their use: `db_parameter_type` reports the type a
+  parameter's column, comparison, arithmetic, IN list, BETWEEN or LIMIT
+  asks for, and `db_bind_untyped` reads text as that type the way a quoted
+  string there would be (PostgreSQL's unknown parameters). `db_describe`
+  types a statement's results under its bound values without running it.
+  `db_command_tag` names a statement's PostgreSQL command tag.
+- `TRUNCATE [TABLE] [ONLY] a, b, ...` (pgbench's), and `TRUNCATE ...
+  RESTRICT | CASCADE` accepted.
+- `db_close` reports DB_IO_UNCERTAIN when lazily written commits failed to
+  sync at close; the Python module no longer reads a closed handle then.
+- Benchmark (`bench/complete.py --rows 10000`): faster in all 264
+  comparisons; geometric means against SQLite 4.3x reads, 1.9x writes,
+  7.0x native, against PostgreSQL 14.1x and 192x, against MariaDB 22.9x
+  and 128x. Durable commits (that section alone): one row 48 µs (SQLite
+  WAL 101, PostgreSQL 148, MariaDB 128), 100 rows 116 µs (179, 4,710,
+  715).
+
 # 1.1.0 — More queries through indexes, inverted text indexes
 
 - Text searches through indexes. An index on `to_tsvector(...)` (or

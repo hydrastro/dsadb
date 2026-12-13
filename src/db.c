@@ -86,6 +86,7 @@ db_status_t db_open(const db_config_t *config, db_t **out)
     db->sort_memory = chosen.memory_limit / 8;
     if (db->sort_memory > 67108864UL) db->sort_memory = 67108864UL;
     db->used = db->peak = sizeof(*db);
+    db_settings_init(db);
     db_memory_init(db);
     ds_vec_init(&db->journal, sizeof(db_change_t), &db->context);
     ds_vec_init(&db->prepared, sizeof(db_prepared_t), &db->context);
@@ -213,9 +214,11 @@ db_status_t db_close(db_t *db)
     const void *key;
     void *value;
     db_config_t config;
+    int unsynced;
     if (db == NULL) return DB_ERROR;
     if (db->statements != 0) return db_fail(db, DB_BUSY, 0, "finalize statements before closing");
     db_undo_to(db, 0);
+    db_sessions_close(db);
     /* A clean close logs exact sequence states, so reopening does not skip
      * the unused part of a reservation. Failure only leaves that gap. */
     if (db->live && !db->uncertain && !db->read_store) {
@@ -258,12 +261,14 @@ db_status_t db_close(db_t *db)
     ds_vec_destroy(&db->savepoints);
     db_regex_cache_clear(db);
     db_reader_close(db);
-    db_live_close(db);
+    unsynced = db_live_close(db);
+    db_free(db, db->delta_tail);
     db_free(db, db->temp_directory);
     db_flush_block_cache(db);
     config = db->config;
     config.release(db, config.allocator_user);
-    return DB_OK;
+    /* Commits synchronous_commit off left unsynced may not be durable. */
+    return unsynced ? DB_IO_UNCERTAIN : DB_OK;
 }
 
 const db_error_t *db_last_error(const db_t *db) { return db != NULL ? &db->error : NULL; }
@@ -1115,6 +1120,90 @@ static db_status_t bind_value(db_stmt_t *stmt, size_t index, const db_value_t *v
 db_status_t db_bind_cell(db_stmt_t *stmt, size_t index, const db_value_t *value)
 {
     return bind_value(stmt, index, value);
+}
+
+/* The parameter numbered index (from one) as bind_value finds it. */
+static const db_parameter_t *public_parameter(const db_stmt_t *stmt, size_t index)
+{
+    const db_derived_t *d;
+    if (!stmt || stmt->dynamic_bound || stmt->cursor_fetch || (stmt->current_of && index >= stmt->current_of))
+        return NULL;
+    if (stmt->insert_source) {
+        size_t source_count;
+        source_count = db_parameter_count(stmt->insert_source);
+        if (index <= source_count) return public_parameter(stmt->insert_source, index);
+        index -= source_count;
+    }
+    for (d = stmt->sources; d && index > d->preceding; d = d->next) {
+        if (index - d->preceding <= d->parameters) return public_parameter(d->query, index - d->preceding);
+        index -= d->parameters;
+    }
+    if (index == 0 || index > ds_vec_size((ds_vec_t *)&stmt->parameters)) return NULL;
+    return (const db_parameter_t *)ds_vec_at((ds_vec_t *)&stmt->parameters, index - 1);
+}
+
+const char *db_command_tag(const db_stmt_t *stmt)
+{
+    if (!stmt) return NULL;
+    switch (stmt->kind) {
+    case ST_SELECT: return "SELECT";
+    case ST_INSERT: return "INSERT";
+    case ST_UPDATE: return "UPDATE";
+    case ST_DELETE: return "DELETE";
+    case ST_MERGE: return "MERGE";
+    case ST_TRUNCATE: return "TRUNCATE TABLE";
+    case ST_BEGIN: return "BEGIN";
+    case ST_COMMIT: return "COMMIT";
+    case ST_ROLLBACK: case ST_ROLLBACK_TO: return "ROLLBACK";
+    case ST_SAVEPOINT: return "SAVEPOINT";
+    case ST_RELEASE: return "RELEASE";
+    case ST_CHECKPOINT: return "CHECKPOINT";
+    case ST_VACUUM: return "VACUUM";
+    case ST_CALL: return "CALL";
+    case ST_LOCK: return "LOCK TABLE";
+    case ST_PREPARE: return "PREPARE";
+    case ST_DEALLOCATE: return "DEALLOCATE";
+    case ST_DECLARE_CURSOR: return "DECLARE CURSOR";
+    case ST_CLOSE_CURSOR: return "CLOSE CURSOR";
+    case ST_COMMENT: return "COMMENT";
+    case ST_SET_TRANSACTION: case ST_SET_ZONE: case ST_SET_AUTHORIZATION: case ST_SET_SCHEMA: return "SET";
+    case ST_SET_CONSTRAINTS: return "SET CONSTRAINTS";
+    default: return NULL;
+    }
+}
+
+db_type_t db_parameter_type(const db_stmt_t *stmt, size_t parameter)
+{
+    const db_parameter_t *p;
+    p = public_parameter(stmt, parameter);
+    return p && p->wanted != DB_UNKNOWN && p->wanted != DB_PAIR ? (db_type_t)p->wanted : DB_NULL;
+}
+
+/* Text read as the type the parameter wants, the way a quoted string in
+ * its place would be: a number, BOOLEAN, datetime or interval; else the
+ * text itself. */
+db_status_t db_bind_untyped(db_stmt_t *stmt, size_t parameter, const char *text, size_t bytes)
+{
+    const db_parameter_t *p;
+    db_value_t value, typed;
+    db_status_t status;
+    int type;
+    if (stmt == NULL) return DB_ERROR;
+    if (text == NULL && bytes != 0) return db_fail(stmt->db, DB_ERROR, 0, "NULL text with nonzero length");
+    db_value_clear(&value);
+    value.type = DB_TEXT;
+    value.u.basic.text.data = text;
+    value.u.basic.text.size = bytes;
+    p = public_parameter(stmt, parameter);
+    type = p ? p->wanted : DB_NULL;
+    if (!(db_is_numeric(type) || type == DB_BOOLEAN || db_is_temporal(type) || db_is_interval(type)))
+        return bind_value(stmt, parameter, &value);
+    db_clear_error(stmt->db);
+    status = db_untyped_value(stmt->db, &value, type, &typed, 0);
+    if (status != DB_OK) return status;
+    status = bind_value(stmt, parameter, &typed);
+    db_value_release(stmt->db, &typed);
+    return status;
 }
 
 db_status_t db_bind_null(db_stmt_t *stmt, size_t index)
@@ -2362,6 +2451,13 @@ static db_status_t drop_list(db_stmt_t *stmt)
     status = DB_OK;
     for (i = 0; i < stmt->drop_list_count && status == DB_OK; i++) {
         b.size = 0;
+        if (!strcmp(stmt->drop_verb, "TRUNCATE")) {
+            db_sql_put(&b, "TRUNCATE TABLE ");
+            db_sql_qualified(&b, stmt->drop_list[i]);
+            if (stmt->restart_identity) db_sql_put(&b, " RESTART IDENTITY");
+            status = b.failed ? db_alloc_error(stmt->db) : db_sql_run(stmt->db, b.data, 0, NULL, NULL);
+            continue;
+        }
         db_sql_put(&b, "DROP ");
         db_sql_put(&b, stmt->drop_verb);
         db_sql_put(&b, stmt->if_exists ? " IF EXISTS " : " ");
@@ -2481,10 +2577,11 @@ static db_status_t authorize(db_stmt_t *stmt)
     return db_check_privileges(stmt);
 }
 
+static db_status_t check_binding_types(db_stmt_t *stmt);
+
 static db_status_t check_execution(db_stmt_t *stmt)
 {
     size_t i;
-    db_program_t *program;
     db_status_t status;
     db_derived_t *d;
     for (d = stmt->sources; d && !stmt->explain_only; d = d->next) {
@@ -2552,6 +2649,15 @@ static db_status_t check_execution(db_stmt_t *stmt)
     /* CALL itself writes nothing; what it runs is checked in turn. */
     if (stmt->kind != ST_SELECT && stmt->kind != ST_CALL && stmt->db->readers != 0)
         return db_fail(stmt->db, DB_BUSY, 0, "active read cursors block writes; reset or finalize them");
+    return check_binding_types(stmt);
+}
+
+/* The types of the values bound: the program's and the results'. */
+static db_status_t check_binding_types(db_stmt_t *stmt)
+{
+    db_program_t *program;
+    db_status_t status;
+    size_t i;
     if (!stmt->binding_types_valid) {
         if (stmt->compound) {
             status = db_set_types(stmt, stmt->compound);
@@ -2573,6 +2679,40 @@ static db_status_t check_execution(db_stmt_t *stmt)
         stmt->binding_types_valid = 1;
     }
     return DB_OK;
+}
+
+static db_status_t describe_sources(db_stmt_t *stmt, size_t depth)
+{
+    db_derived_t *d;
+    db_status_t status;
+    if (depth > 32) return DB_OK;
+    for (d = stmt->sources; d; d = d->next)
+        if (d->query) {
+            status = describe_sources(d->query, depth + 1);
+            if (status != DB_OK) return status;
+        }
+    if (stmt->insert_source) {
+        status = describe_sources(stmt->insert_source, depth + 1);
+        if (status != DB_OK) return status;
+    }
+    return check_binding_types(stmt);
+}
+
+/* Results' types under the values bound, without running the statement. */
+db_status_t db_describe(db_stmt_t *stmt)
+{
+    size_t i;
+    if (!stmt) return DB_ERROR;
+    db_clear_error(stmt->db);
+    if (stmt->kind != ST_SELECT && stmt->kind != ST_INSERT && stmt->kind != ST_UPDATE && stmt->kind != ST_DELETE &&
+        stmt->kind != ST_MERGE)
+        return DB_OK;
+    for (i = 1; i <= db_parameter_count(stmt); i++) {
+        const db_parameter_t *p;
+        p = public_parameter(stmt, i);
+        if (p && !p->bound) return DB_OK;
+    }
+    return describe_sources(stmt, 0);
 }
 
 /* Type modifiers belong to the result. Keys, defaults and NOT NULL belong
@@ -3874,7 +4014,8 @@ static int deterministic_query(const db_stmt_t *q, size_t depth)
         n = DB_VSIZE(&program->code);
         for (j = 0; j < n; j++) {
             if (code[j].op == OP_RANDOM || code[j].op == OP_UUID || code[j].op == OP_NEXTVAL ||
-                code[j].op == OP_CURRVAL || code[j].op == OP_SETVAL || code[j].op == OP_CALL) return 0;
+                code[j].op == OP_CURRVAL || code[j].op == OP_SETVAL || code[j].op == OP_CALL ||
+                code[j].op == OP_SET_CONFIG || code[j].op == OP_CURRENT_SETTING) return 0;
             if (code[j].op == OP_SUBQUERY && !deterministic_query(code[j].value.u.query->query, depth + 1)) return 0;
         }
     }
@@ -6029,6 +6170,7 @@ static db_status_t end_implicit(db_t *db, int implicit, size_t mark, db_status_t
             ds_vec_clear(&db->savepoints);
             db->transaction = 0;
             db->read_only = 0;
+            db_settings_end(db, 0);
         }
     } else if (status != DB_OK) db_undo_to(db, mark);
     return status;

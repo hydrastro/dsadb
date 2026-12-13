@@ -954,6 +954,20 @@ static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *exp
     return DB_OK;
 }
 
+/* A parameter assigned to a column: the column's type is the one it
+ * wants (db_parameter_type, db_bind_untyped). */
+static void parameter_assignment(db_stmt_t *s, const db_expr_t *expr, size_t slot)
+{
+    db_column_t *column;
+    db_parameter_t *parameter;
+    if (!s->table || slot >= ds_vec_size(&s->table->columns) || s->function_count ||
+        expr->index >= ds_vec_size(&s->parameters))
+        return;
+    column = (db_column_t *)ds_vec_at(&s->table->columns, slot);
+    parameter = (db_parameter_t *)ds_vec_at(&s->parameters, expr->index);
+    if (parameter->wanted == DB_NULL) parameter->wanted = (int)column->type;
+}
+
 /* A quoted string assigned to a column of a number, BOOLEAN, datetime or
  * interval type: read as that type, as PostgreSQL and MySQL take
  * INSERT ... VALUES ('2024-01-01'). */
@@ -1781,7 +1795,7 @@ static int constant_tree(const db_expr_t *expr, size_t depth)
     if (!expr || depth > 64) return 0;
     if (expr->op == OP_LITERAL || expr->op == OP_PARAM || expr->op == OP_OUTER || expr->op == OP_VARIABLE) return 1;
     if (expr->op < OP_NEG || expr->op == OP_SUBQUERY || expr->op == OP_NEXTVAL || expr->op == OP_CURRVAL ||
-        expr->op == OP_SETVAL) return 0;
+        expr->op == OP_SETVAL || expr->op == OP_SET_CONFIG) return 0;
     for (arg = expr->left; arg; arg = arg->next)
         if (!constant_tree(arg, depth + 1)) return 0;
     return !expr->right || constant_tree(expr->right, depth + 1);
@@ -3212,7 +3226,7 @@ static int computed_bound(const db_expr_t *expr, size_t depth)
     if (is_bound_value(expr)) return 1;
     if (expr->op < OP_NEG || expr->op == OP_SUBQUERY || expr->op == OP_NEXTVAL || expr->op == OP_CURRVAL ||
         expr->op == OP_SETVAL || expr->op == OP_RANDOM || expr->op == OP_UUID || expr->op == OP_CALL ||
-        expr->op == OP_SAMPLE || expr->op == OP_AGG || expr->op == OP_GROUP) return 0;
+        expr->op == OP_SAMPLE || expr->op == OP_AGG || expr->op == OP_GROUP || expr->op == OP_SET_CONFIG) return 0;
     for (arg = expr->left; arg; arg = arg->next)
         if (!computed_bound(arg, depth + 1)) return 0;
     return !expr->right || computed_bound(expr->right, depth + 1);
@@ -4785,12 +4799,14 @@ db_status_t db_compile(db_stmt_t *s)
     }
     for (i = 0; i < ds_vec_size(&s->write_exprs); i++) {
         expr = *(db_expr_t **)ds_vec_at(&s->write_exprs, i);
-        if (expr->op == OP_DEFAULT || (expr->op == OP_LITERAL && expr->untyped && s->table)) {
+        if (expr->op == OP_DEFAULT || (expr->op == OP_LITERAL && expr->untyped && s->table) ||
+            (expr->op == OP_PARAM && s->table)) {
             size_t slot;
             slot = s->kind == ST_UPDATE ? i : i % s->insert_width;
             if (ds_vec_size(&s->targets))
                 slot = ((db_target_t *)ds_vec_at(&s->targets, slot))->column;
-            status = expr->op == OP_DEFAULT ? bind_default(s, expr, slot) : untyped_assignment(s, expr, slot);
+            if (expr->op == OP_PARAM) parameter_assignment(s, expr, slot);
+            else status = expr->op == OP_DEFAULT ? bind_default(s, expr, slot) : untyped_assignment(s, expr, slot);
             if (status != DB_OK) return status;
         }
         status = program_new(s, expr, &program, 0, 0);
@@ -4806,7 +4822,7 @@ db_status_t db_compile(db_stmt_t *s)
             } else if (assignment->expr->op == OP_LITERAL && assignment->expr->untyped) {
                 status = untyped_assignment(s, assignment->expr, assignment->dst);
                 if (status != DB_OK) return status;
-            }
+            } else if (assignment->expr->op == OP_PARAM) parameter_assignment(s, assignment->expr, assignment->dst);
             status = program_new(s, assignment->expr, &assignment->program, 0, 0);
             if (status != DB_OK) return status;
         }

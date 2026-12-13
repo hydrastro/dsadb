@@ -274,9 +274,20 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = DB_BOOLEAN;
         return DB_OK;
     }
+    if (op == OP_CURRENT_SETTING) {
+        actual = (int)args[0].u.basic.integer;
+        if (actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
+        if (ins->index == 2) {
+            actual = (int)args[1].u.basic.integer;
+            if (actual != DB_BOOLEAN && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
+        }
+        *out = DB_TEXT;
+        return DB_OK;
+    }
     if (op == OP_SET_CONFIG) {
         /* pg_dump's set_config('search_path', '', false): names here are
-         * qualified anyway, so the setting changes nothing; its value. */
+         * qualified anyway, so the setting changes nothing; its value.
+         * An engine setting changes (settings.c). */
         for (i = 0; i < 2; i++) {
             actual = (int)args[i].u.basic.integer;
             if (actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
@@ -1274,10 +1285,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     if (op >= OP_SQRT && op <= OP_PI) return db_math_function(db, ins, args, out);
     if (op == OP_RANDOM || op == OP_UUID || op == OP_MD5 || op == OP_SHA256 || op == OP_SHA1 || op == OP_CRC32)
         return db_digest_function(stmt, ins, args, out);
-    if (op == OP_SET_CONFIG) {
-        *out = args[1];
-        return DB_OK;
-    }
+    if (op == OP_SET_CONFIG || op == OP_CURRENT_SETTING) return db_setting_function(stmt, ins, args, out);
     if (op >= OP_TO_CHAR && op <= OP_TO_HEX) return db_format_function(stmt, ins, args, out);
     if (op == OP_PAIR) {
         out->type = (db_type_t)DB_PAIR;

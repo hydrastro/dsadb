@@ -2,7 +2,7 @@
 
 | Dependency | Pinned source | Use |
 | --- | --- | --- |
-| DSA | https://github.com/hydrastro/dsa/tree/89d67ce1417fa0e2f115034e9b329c5fc9841486 | Allocation context/arenas, vectors, Swiss catalog, Robin Hood indexes, inverted indexes (text search), pager, POSIX file store, WAL, fault store and CRC-32 |
+| DSA | https://github.com/hydrastro/dsa/tree/89d67ce1417fa0e2f115034e9b329c5fc9841486 | Allocation context/arenas, vectors, Swiss catalog, Robin Hood indexes, inverted indexes (text search), pager, POSIX file store, WAL (with its CRC-32C) and fault store; page CRC-32s are the engine's own (`src/crc.c`, identical values) |
 | nixpkgs | https://github.com/NixOS/nixpkgs/tree/3109eaae18e09d0b8aef23dc2579e7d94b8d4b4e | Nix build and development packages |
 
 The DSA revision is identical in `flake.nix`, `flake.lock` and `scripts/fetch-dsa.sh`.
@@ -10,6 +10,12 @@ Sources are fetched rather than copied into this archive. Upstream DSA's
 `LICENSE` at that revision is headed **DO WHATEVER LICENSE**, granting use
 without restrictions or conditions and disclaiming warranties. Consult the
 checked-out license for its full text; it is not an MIT license.
+
+## Optional test tools
+
+`tests/server.py` uses psycopg 3, psql and pgbench when they are present
+(PostgreSQL's client programs); the server follows PostgreSQL's documented
+frontend/backend protocol 3.0 and contains no PostgreSQL code.
 
 ## PostgreSQL-derived code
 
