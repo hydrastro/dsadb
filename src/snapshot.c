@@ -960,7 +960,7 @@ static void block_trim(db_t *db, size_t limit)
 void db_release_blocks(db_t *db, size_t bytes)
 {
     db_disk_block_t *b, *newer;
-    for (b = db->block_oldest; b && bytes > db->config.memory_limit - db->used; b = newer) {
+    for (b = db->block_oldest; b && bytes > db_memory_room(db); b = newer) {
         newer = b->newer;
         if (!b->pins) block_release(db, b);
     }

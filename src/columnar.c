@@ -1,0 +1,665 @@
+/* Column mirrors: a table's INTEGER columns as arrays, built when an
+ * aggregate query scans the table and kept while the table is unchanged
+ * (its write serial, layout, row count and holes). A query of COUNT(*),
+ * COUNT, SUM, MIN, MAX and AVG of columns over one table, filtered by a
+ * WHERE of comparisons between a column (or a column modulo a constant)
+ * and constants or parameters, joined by AND, and grouped by at most one
+ * such column, runs over the arrays a column at a time: no row is read.
+ * Anything else takes the row path, as does every query with SET
+ * columnar_scans = off.
+ *
+ * A write makes the mirror stale; the next query builds the columns it
+ * reads again, in one pass over the rows, about what one scan of them
+ * costs. When builds in a row each answer a single query (a write comes
+ * between every two queries), the table goes back to the row path until
+ * two queries meet with no write between them. */
+#include "internal.h"
+
+#include <string.h>
+
+typedef struct mirror_column {
+    int built, failed;             /* failed: a value that is no INTEGER. */
+    long *values;
+    unsigned char *valid;
+    long low, high;                /* The valid values' range, when any is. */
+    size_t count;                  /* Valid values. */
+} mirror_column_t;
+
+struct db_column_mirror {
+    unsigned long serial, version, last_id;
+    size_t rows, holes;
+    int ready;                     /* live[] and the stamps are the table's. */
+    unsigned long uses;            /* Queries this build answered. */
+    unsigned waste;                /* Builds in a row that answered one query. */
+    unsigned long skipped;         /* Write serial + 1 at the last query sent to the row path. */
+    struct db_column_mirror *next, *prev; /* The db's mirrors. */
+    size_t bytes;                  /* Of arrays, as db->mirror_bytes counts them. */
+    unsigned char *live;
+    unsigned char *mask;           /* Scratch: the rows a WHERE keeps. */
+    void *scratch;                 /* Scratch for callers, scratch_bytes long. */
+    size_t scratch_bytes;
+    mirror_column_t columns[DB_MAX_COLUMNS];
+};
+
+/* Arrays the mirror holds, counted in db->mirror_bytes. */
+static void *mirror_alloc(db_t *db, struct db_column_mirror *m, size_t bytes)
+{
+    void *p;
+    if (!bytes) bytes = 1;
+    p = db_alloc(db, bytes);
+    if (p) {
+        m->bytes += bytes;
+        db->mirror_bytes += bytes;
+    }
+    return p;
+}
+
+static void mirror_free(db_t *db, struct db_column_mirror *m, void *p, size_t bytes)
+{
+    if (!p) return;
+    if (!bytes) bytes = 1;
+    db_free(db, p);
+    m->bytes -= bytes;
+    db->mirror_bytes -= bytes;
+}
+
+static void drop_columns(db_t *db, struct db_column_mirror *m)
+{
+    size_t i;
+    db->mirror_bytes -= m->bytes;
+    m->bytes = 0;
+    for (i = 0; i < DB_MAX_COLUMNS; i++) {
+        db_free(db, m->columns[i].values);
+        db_free(db, m->columns[i].valid);
+        m->columns[i].values = NULL;
+        m->columns[i].valid = NULL;
+        m->columns[i].built = m->columns[i].failed = 0;
+    }
+    db_free(db, m->live);
+    db_free(db, m->mask);
+    db_free(db, m->scratch);
+    m->live = m->mask = NULL;
+    m->scratch = NULL;
+    m->scratch_bytes = 0;
+    m->ready = 0;
+}
+
+void db_mirror_free(db_t *db, db_table_t *t)
+{
+    struct db_column_mirror *m;
+    m = t->mirror;
+    if (!m) return;
+    drop_columns(db, m);
+    if (m->prev) m->prev->next = m->next;
+    else db->mirrors = m->next;
+    if (m->next) m->next->prev = m->prev;
+    db_free(db, m);
+    t->mirror = NULL;
+}
+
+/* An allocation would pass the memory limit: the mirrors' arrays go,
+ * unless a query is reading one. */
+void db_release_mirrors(db_t *db)
+{
+    struct db_column_mirror *m;
+    if (db->mirror_pins) return;
+    for (m = db->mirrors; m; m = m->next) drop_columns(db, m);
+}
+
+/* The row path's interrupt checks, a step a row, for `steps` rows at
+ * once: the progress handler and the statement timeout run as often. */
+static int interrupted(db_t *db, size_t steps)
+{
+    if (!db->progress_interval) return 0;
+    while (steps >= db->progress_remaining) {
+        steps -= db->progress_remaining;
+        db->progress_remaining = 0;
+        if (db_progress_stop(db)) return 1;
+        if (!db->progress_interval) return 0;
+    }
+    db->progress_remaining -= steps;
+    return 0;
+}
+
+static int mirror_current(const db_table_t *t, const struct db_column_mirror *m)
+{
+    return m->serial == t->write_serial && m->version == t->version && m->rows == ds_vec_size(&t->rows) &&
+           m->holes == t->holes && m->last_id == t->last_id;
+}
+
+/* The table's mirror, current, with every listed column built: 1; 0 when
+ * the query takes the row path (writes between queries, memory, a value
+ * that is no INTEGER); -1 when the build was interrupted (the error set). */
+static int mirror_prepare(db_t *db, db_table_t *t, const size_t *columns, size_t count)
+{
+    struct db_column_mirror *m;
+    const db_row_slot_t *slots;
+    size_t i, j, k, n, missing[DB_MAX_COLUMNS];
+    int ok, stopped;
+    m = t->mirror;
+    if (!m) {
+        m = (struct db_column_mirror *)db_calloc(db, 1, sizeof(*m));
+        if (!m) return 0;
+        m->next = db->mirrors;
+        if (m->next) m->next->prev = m;
+        db->mirrors = m;
+        t->mirror = m;
+    }
+    if (m->ready && !mirror_current(t, m)) {
+        /* Stale: was the build worth making? */
+        if (m->uses <= 1) {
+            if (m->waste < 100) m->waste++;
+        } else m->waste = 0;
+        drop_columns(db, m);
+    }
+    n = ds_vec_size(&t->rows);
+    slots = (const db_row_slot_t *)ds_vec_data((ds_vec_t *)&t->rows);
+    if (!m->ready) {
+        if (m->waste >= 2) {
+            if (m->skipped != t->write_serial + 1) {
+                m->skipped = t->write_serial + 1;
+                return 0;
+            }
+            m->waste = 0;
+        }
+        m->skipped = 0;
+        m->live = (unsigned char *)mirror_alloc(db, m, n);
+        m->mask = m->live ? (unsigned char *)mirror_alloc(db, m, n) : NULL;
+        if (!m->live || !m->mask) {
+            drop_columns(db, m);
+            return 0;
+        }
+        for (i = 0; i < n; i++) m->live[i] = slots[i].row != NULL;
+        m->serial = t->write_serial;
+        m->version = t->version;
+        m->rows = n;
+        m->holes = t->holes;
+        m->last_id = t->last_id;
+        m->uses = 0;
+        m->ready = 1;
+    }
+    /* The columns not built yet: one pass over the rows builds them all. */
+    k = 0;
+    for (i = 0; i < count; i++) {
+        if (columns[i] >= DB_MAX_COLUMNS || m->columns[columns[i]].failed) return 0;
+        if (m->columns[columns[i]].built) continue;
+        for (j = 0; j < k && missing[j] != columns[i]; j++) continue;
+        if (j == k) missing[k++] = columns[i];
+    }
+    if (!k) {
+        m->uses++;
+        return 1;
+    }
+    ok = 1;
+    for (j = 0; j < k && ok; j++) {
+        mirror_column_t *c;
+        c = &m->columns[missing[j]];
+        c->count = 0;
+        c->low = c->high = 0;
+        c->values = (long *)mirror_alloc(db, m, n * sizeof(long));
+        c->valid = c->values ? (unsigned char *)mirror_alloc(db, m, n) : NULL;
+        ok = c->values && c->valid;
+    }
+    stopped = 0;
+    if (ok) {
+        for (i = 0; i < n; i++) {
+            const db_value_t *row;
+            if (!(i & 4095) && i && interrupted(db, 4096)) {
+                stopped = 1;
+                break;
+            }
+            row = slots[i].row;
+            for (j = 0; j < k; j++) {
+                mirror_column_t *c;
+                const db_value_t *v;
+                c = &m->columns[missing[j]];
+                if (!row) {
+                    c->values[i] = 0;
+                    c->valid[i] = 0;
+                    continue;
+                }
+                v = &row[missing[j]];
+                if (v->type == DB_INTEGER) {
+                    long x;
+                    x = v->u.basic.integer;
+                    c->values[i] = x;
+                    c->valid[i] = 1;
+                    if (!c->count++) c->low = c->high = x;
+                    else if (x < c->low) c->low = x;
+                    else if (x > c->high) c->high = x;
+                } else if (v->type == DB_NULL) {
+                    c->values[i] = 0;
+                    c->valid[i] = 0;
+                } else {
+                    c->failed = 1;
+                    break;
+                }
+            }
+            if (j < k) break;
+        }
+        if (i == n && interrupted(db, n & 4095)) stopped = 1;
+        else if (i == n) {
+            for (j = 0; j < k; j++) m->columns[missing[j]].built = 1;
+            m->uses++;
+            return 1;
+        }
+    }
+    for (j = 0; j < k; j++) {
+        mirror_column_t *c;
+        c = &m->columns[missing[j]];
+        mirror_free(db, m, c->values, n * sizeof(long));
+        mirror_free(db, m, c->valid, n);
+        c->values = NULL;
+        c->valid = NULL;
+    }
+    return stopped ? -1 : 0;
+}
+
+/* ---- the WHERE as comparisons ------------------------------------------- */
+
+#define MAX_TERMS 16
+
+typedef struct term {
+    size_t column;
+    long modulo;                   /* 0: the column itself. */
+    int op;                        /* OP_EQ .. OP_GE */
+    long value;
+} term_t;
+
+typedef struct node {
+    int kind;                      /* 0 column, 1 constant, 2 column % k, 3 conjunction */
+    size_t column;
+    long value, modulo;
+    size_t first, count;           /* kind 3: terms[first .. first + count) */
+} node_t;
+
+static int constant_of(const db_stmt_t *s, const db_instruction_t *ins, long *out)
+{
+    const db_value_t *v;
+    if (ins->op == OP_LITERAL) v = &ins->value;
+    else {
+        const db_parameter_t *p;
+        if (ins->index >= ds_vec_size((ds_vec_t *)&s->parameters)) return 0;
+        p = (const db_parameter_t *)ds_vec_at((ds_vec_t *)&s->parameters, ins->index);
+        if (!p->bound) return 0;
+        v = &p->value;
+    }
+    if (v->type != DB_INTEGER) return 0;
+    *out = v->u.basic.integer;
+    return 1;
+}
+
+static int flip(int op)
+{
+    switch (op) {
+    case OP_LT: return OP_GT;
+    case OP_LE: return OP_GE;
+    case OP_GT: return OP_LT;
+    case OP_GE: return OP_LE;
+    default: return op;
+    }
+}
+
+/* The predicate's terms, all of which a row must pass; 0 when the
+ * predicate is not such a conjunction. */
+static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, size_t *count)
+{
+    node_t stack[MAX_TERMS * 3];
+    size_t top, i, n, used;
+    const db_instruction_t *code;
+    code = (const db_instruction_t *)ds_vec_data((ds_vec_t *)&p->code);
+    n = ds_vec_size((ds_vec_t *)&p->code);
+    top = used = 0;
+    for (i = 0; i < n; i++) {
+        const db_instruction_t *ins;
+        ins = &code[i];
+        if (top >= sizeof(stack) / sizeof(stack[0])) return 0;
+        switch (ins->op) {
+        case OP_COLUMN:
+            if (ins->result_type != DB_INTEGER || ins->index >= DB_MAX_COLUMNS) return 0;
+            stack[top].kind = 0;
+            stack[top].column = ins->index;
+            stack[top].modulo = 0;
+            top++;
+            break;
+        case OP_LITERAL: case OP_PARAM:
+            if (!constant_of(s, ins, &stack[top].value)) return 0;
+            stack[top].kind = 1;
+            top++;
+            break;
+        case OP_REM:
+            if (top < 2 || stack[top - 2].kind != 0 || stack[top - 1].kind != 1 || stack[top - 1].value == 0)
+                return 0;
+            stack[top - 2].kind = 2;
+            stack[top - 2].modulo = stack[top - 1].value;
+            top--;
+            break;
+        case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: {
+            node_t *a, *b;
+            int op;
+            if (top < 2 || used == MAX_TERMS) return 0;
+            a = &stack[top - 2];
+            b = &stack[top - 1];
+            op = ins->op;
+            if (a->kind == 1 && (b->kind == 0 || b->kind == 2)) {
+                node_t t;
+                t = *a;
+                *a = *b;
+                *b = t;
+                op = flip(op);
+            }
+            if ((a->kind != 0 && a->kind != 2) || b->kind != 1) return 0;
+            terms[used].column = a->column;
+            terms[used].modulo = a->kind == 2 ? a->modulo : 0;
+            terms[used].op = op;
+            terms[used].value = b->value;
+            a->kind = 3;
+            a->first = used++;
+            a->count = 1;
+            top--;
+            break;
+        }
+        case OP_BETWEEN: {
+            node_t *x, *lo, *hi;
+            if (ins->index != 3 || top < 3 || used + 2 > MAX_TERMS) return 0;
+            x = &stack[top - 3];
+            lo = &stack[top - 2];
+            hi = &stack[top - 1];
+            if ((x->kind != 0 && x->kind != 2) || lo->kind != 1 || hi->kind != 1) return 0;
+            terms[used].column = terms[used + 1].column = x->column;
+            terms[used].modulo = terms[used + 1].modulo = x->kind == 2 ? x->modulo : 0;
+            terms[used].op = OP_GE;
+            terms[used].value = lo->value;
+            terms[used + 1].op = OP_LE;
+            terms[used + 1].value = hi->value;
+            x->kind = 3;
+            x->first = used;
+            x->count = 2;
+            used += 2;
+            top -= 2;
+            break;
+        }
+        case OP_AND:
+            /* Terms are made in order: two conjunctions side by side are
+             * contiguous. */
+            if (top < 2 || stack[top - 2].kind != 3 || stack[top - 1].kind != 3 ||
+                stack[top - 2].first + stack[top - 2].count != stack[top - 1].first)
+                return 0;
+            stack[top - 2].count += stack[top - 1].count;
+            top--;
+            break;
+        default:
+            return 0;
+        }
+    }
+    if (top != 1 || stack[0].kind != 3) return 0;
+    *count = used;
+    return 1;
+}
+
+static void apply_term(const term_t *t, const mirror_column_t *c, unsigned char *mask, size_t n)
+{
+    const long *v;
+    const unsigned char *ok;
+    long k, m;
+    size_t i;
+    v = c->values;
+    ok = c->valid;
+    k = t->value;
+    m = t->modulo;
+    for (i = 0; i < n; i++) mask[i] &= ok[i];
+    if (m) {
+        switch (t->op) {
+        case OP_EQ: for (i = 0; i < n; i++) mask[i] &= (unsigned char)(v[i] % m == k); break;
+        case OP_NE: for (i = 0; i < n; i++) mask[i] &= (unsigned char)(v[i] % m != k); break;
+        case OP_LT: for (i = 0; i < n; i++) mask[i] &= (unsigned char)(v[i] % m < k); break;
+        case OP_LE: for (i = 0; i < n; i++) mask[i] &= (unsigned char)(v[i] % m <= k); break;
+        case OP_GT: for (i = 0; i < n; i++) mask[i] &= (unsigned char)(v[i] % m > k); break;
+        default: for (i = 0; i < n; i++) mask[i] &= (unsigned char)(v[i] % m >= k); break;
+        }
+        return;
+    }
+    switch (t->op) {
+    case OP_EQ: for (i = 0; i < n; i++) mask[i] &= (unsigned char)(v[i] == k); break;
+    case OP_NE: for (i = 0; i < n; i++) mask[i] &= (unsigned char)(v[i] != k); break;
+    case OP_LT: for (i = 0; i < n; i++) mask[i] &= (unsigned char)(v[i] < k); break;
+    case OP_LE: for (i = 0; i < n; i++) mask[i] &= (unsigned char)(v[i] <= k); break;
+    case OP_GT: for (i = 0; i < n; i++) mask[i] &= (unsigned char)(v[i] > k); break;
+    default: for (i = 0; i < n; i++) mask[i] &= (unsigned char)(v[i] >= k); break;
+    }
+}
+
+/* ---- aggregates ---------------------------------------------------------- */
+
+/* A SUM of INTEGERs in INTEGER range, as the row path keeps it: past
+ * the range, the row path's error. */
+static db_status_t sum_column(db_stmt_t *s, db_value_t *state, const mirror_column_t *c, const unsigned char *mask,
+                              size_t n)
+{
+    size_t i;
+    long w;
+    int any;
+    any = 0;
+    w = 0;
+    for (i = 0; i < n; i++) {
+        long v;
+        if (!(mask[i] & c->valid[i])) continue;
+        v = c->values[i];
+        if ((v > 0 && w > DB_INTEGER_MAX - v) || (v < 0 && w < DB_INTEGER_MIN - v))
+            return db_fail(s->db, DB_RANGE, 0, "integer aggregate overflow");
+        w += v;
+        any = 1;
+    }
+    if (any) {
+        db_value_clear(state);
+        state->type = DB_INTEGER;
+        state->u.basic.integer = w;
+    }
+    return DB_OK;
+}
+
+/* A table of the catalog, under its own name: its writes go through the
+ * statements that keep the stamps. Derived tables, CTEs and transition
+ * tables are filled again, and sorted, as their queries run. */
+static int catalog_table(db_t *db, const db_table_t *t)
+{
+    db_table_t **found;
+    if (!t->name || t->detached) return 0;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &t->name);
+    return found && *found == t;
+}
+
+/* The statement's table, when its rows can be read through the mirror:
+ * one resident table of the catalog, read whole (no key, range or probe). */
+static int mirror_table(const db_stmt_t *s)
+{
+    const db_table_t *t;
+    t = s->table;
+    return s->db->settings[DB_SETTING_COLUMNAR_SCANS] && t && ds_vec_size(&t->rows) >= 64 &&
+           catalog_table(s->db, t) && !t->disk && !t->info && !t->view_text && !s->series && !s->compound &&
+           !s->key_cursor && s->id_order >= 0 &&
+           !ds_vec_size((ds_vec_t *)&s->joins) && !s->lookup && !s->probe_list && !s->range_active && !s->lower_id &&
+           !s->upper_id && !s->left_copy && !s->transient_rows && !s->group_cursor && ds_vec_size(&t->rows) >= 64;
+}
+
+/* A column db_columnar_mask prepared, with the range of its values
+ * (*count of them). */
+int db_columnar_column(db_stmt_t *s, size_t column, const long **values, const unsigned char **valid)
+{
+    const struct db_column_mirror *m;
+    m = s->table->mirror;
+    if (column >= DB_MAX_COLUMNS || !m || !m->ready || !m->columns[column].built) return 0;
+    *values = m->columns[column].values;
+    *valid = m->columns[column].valid;
+    return 1;
+}
+
+int db_columnar_range(db_stmt_t *s, size_t column, long *low, long *high, size_t *count)
+{
+    const struct db_column_mirror *m;
+    m = s->table->mirror;
+    if (column >= DB_MAX_COLUMNS || !m || !m->ready || !m->columns[column].built) return 0;
+    *low = m->columns[column].low;
+    *high = m->columns[column].high;
+    *count = m->columns[column].count;
+    return 1;
+}
+
+/* Scratch the mirror keeps for its callers, at least `bytes` long, until
+ * the next call or the mirror's next build; NULL without memory. */
+void *db_columnar_scratch(db_stmt_t *s, size_t bytes)
+{
+    struct db_column_mirror *m;
+    m = s->table->mirror;
+    if (!m || !m->ready) return NULL;
+    if (m->scratch_bytes < bytes) {
+        mirror_free(s->db, m, m->scratch, m->scratch_bytes);
+        m->scratch = NULL;
+        m->scratch_bytes = 0;
+        m->scratch = mirror_alloc(s->db, m, bytes);
+        if (!m->scratch) {
+            db_clear_error(s->db);
+            return NULL;
+        }
+        m->scratch_bytes = bytes ? bytes : 1;
+    }
+    return m->scratch;
+}
+
+/* The rows the WHERE keeps, a byte each (the mirror's, until its next
+ * use), with the WHERE's columns and `columns` mirrored; DB_DONE when the
+ * table or the WHERE is not one the mirror answers. */
+db_status_t db_columnar_mask(db_stmt_t *s, const size_t *columns, size_t count, const unsigned char **out,
+                             size_t *rows)
+{
+    term_t terms[MAX_TERMS];
+    size_t terms_count, i, n, wanted[DB_MAX_COLUMNS + MAX_TERMS];
+    struct db_column_mirror *m;
+    if (!mirror_table(s) || count > DB_MAX_COLUMNS) return DB_DONE;
+    terms_count = 0;
+    if (s->predicate && !compile(s, s->predicate, terms, &terms_count)) return DB_DONE;
+    for (i = 0; i < count; i++) wanted[i] = columns[i];
+    for (i = 0; i < terms_count; i++) wanted[count + i] = terms[i].column;
+    switch (mirror_prepare(s->db, s->table, wanted, count + terms_count)) {
+    case 1: break;
+    case 0: db_clear_error(s->db); return DB_DONE;
+    default: return DB_CANCELLED;
+    }
+    m = s->table->mirror;
+    n = m->rows;
+    *rows = n;
+    /* The rows the query reads, as the row path would count them. */
+    if (interrupted(s->db, n)) return DB_CANCELLED;
+    if (!terms_count) {
+        *out = m->live;
+        return DB_OK;
+    }
+    memcpy(m->mask, m->live, n);
+    for (i = 0; i < terms_count; i++) apply_term(&terms[i], &m->columns[terms[i].column], m->mask, n);
+    *out = m->mask;
+    return DB_OK;
+}
+
+/* DB_DONE when the query is not one the mirror answers. */
+db_status_t db_columnar_aggregate(db_stmt_t *s, db_value_t *state)
+{
+    db_t *db;
+    db_table_t *t;
+    size_t n, i, k, used, columns[DB_MAX_COLUMNS];
+    const unsigned char *mask;
+    db_status_t status;
+    db = s->db;
+    t = s->table;
+    if (!mirror_table(s) || !ds_vec_size(&s->aggregates) || ds_vec_size(&t->rows) >= (size_t)DB_INTEGER_MAX)
+        return DB_DONE;
+    for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+        db_aggregate_t *agg;
+        const db_instruction_t *ins;
+        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        if (agg->filter || agg->ordered || agg->distinct) return DB_DONE;
+        if (!agg->argument) {
+            if (agg->kind != AGG_COUNT) return DB_DONE;
+            continue;
+        }
+        ins = (const db_instruction_t *)ds_vec_data(&agg->argument->code);
+        if (ds_vec_size(&agg->argument->code) != 1 || ins->op != OP_COLUMN || ins->result_type != DB_INTEGER ||
+            ins->index >= DB_MAX_COLUMNS)
+            return DB_DONE;
+        if (agg->kind != AGG_COUNT && agg->kind != AGG_SUM && agg->kind != AGG_MIN && agg->kind != AGG_MAX &&
+            agg->kind != AGG_AVG)
+            return DB_DONE;
+    }
+    /* Every column the query reads, mirrored. */
+    used = 0;
+    for (i = 0; i < ds_vec_size(&s->aggregates) && used < DB_MAX_COLUMNS; i++) {
+        db_aggregate_t *agg;
+        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        if (agg->argument) columns[used++] = ((const db_instruction_t *)ds_vec_data(&agg->argument->code))->index;
+    }
+    if (i < ds_vec_size(&s->aggregates)) return DB_DONE;
+    status = db_columnar_mask(s, columns, used, &mask, &n);
+    if (status != DB_OK) return status;
+    for (i = 0; i < ds_vec_size(&s->aggregates) && status == DB_OK; i++) {
+        db_aggregate_t *agg;
+        const mirror_column_t *c;
+        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        if (!agg->argument) {
+            long rows;
+            rows = 0;
+            for (k = 0; k < n; k++) rows += mask[k];
+            state[i].type = DB_INTEGER;
+            state[i].u.basic.integer = rows > DB_INTEGER_MAX ? DB_INTEGER_MAX : rows;
+            continue;
+        }
+        c = &t->mirror->columns[((const db_instruction_t *)ds_vec_data(&agg->argument->code))->index];
+        if (agg->kind == AGG_COUNT) {
+            long rows;
+            rows = 0;
+            for (k = 0; k < n; k++) rows += mask[k] & c->valid[k];
+            state[i].type = DB_INTEGER;
+            state[i].u.basic.integer = rows > DB_INTEGER_MAX ? DB_INTEGER_MAX : rows;
+        } else if (agg->kind == AGG_SUM) status = sum_column(s, &state[i], c, mask, n);
+        else if (agg->kind == AGG_AVG && sizeof(long) >= 8) {
+            /* The exact total (62 bits at most), added as the row path's
+             * fold adds the values one at a time. */
+            long total;
+            unsigned long rows;
+            total = 0;
+            rows = 0;
+            for (k = 0; k < n; k++) {
+                unsigned char keep;
+                keep = (unsigned char)(mask[k] & c->valid[k]);
+                total += keep ? c->values[k] : 0;
+                rows += keep;
+            }
+            status = db_average_total(s, agg, &state[i], total, rows);
+        } else if (agg->kind == AGG_AVG) {
+            db_value_t x;
+            db_value_clear(&x);
+            x.type = DB_INTEGER;
+            for (k = 0; k < n && status == DB_OK; k++) {
+                if (!(mask[k] & c->valid[k])) continue;
+                x.u.basic.integer = c->values[k];
+                status = db_fold_value(s, agg, &state[i], x);
+            }
+        } else {
+            int any, max;
+            long best;
+            any = 0;
+            best = 0;
+            max = agg->kind == AGG_MAX;
+            for (k = 0; k < n; k++) {
+                if (!(mask[k] & c->valid[k])) continue;
+                if (!any || (max ? c->values[k] > best : c->values[k] < best)) best = c->values[k];
+                any = 1;
+            }
+            if (any) {
+                db_value_clear(&state[i]);
+                state[i].type = DB_INTEGER;
+                state[i].u.basic.integer = best;
+            }
+        }
+    }
+    (void)db;
+    return status;
+}

@@ -20,6 +20,9 @@
 #ifndef DSADB_DEFAULT_STATEMENT_TIMEOUT
 #define DSADB_DEFAULT_STATEMENT_TIMEOUT 0
 #endif
+#ifndef DSADB_DEFAULT_COLUMNAR_SCANS
+#define DSADB_DEFAULT_COLUMNAR_SCANS 1
+#endif
 
 #define SETTING_BOOL 0
 #define SETTING_INT 1
@@ -42,7 +45,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "milliseconds: with synchronous_commit off, a commit still syncs the log once the last sync is this old, "
       "which bounds the commits a crash can lose; 0 never by time" },
     { "statement_timeout", SETTING_INT, 0, 86400000L, DSADB_DEFAULT_STATEMENT_TIMEOUT,
-      "milliseconds of processor time a statement may run before it is cancelled (57014); 0 without limit" }
+      "milliseconds of processor time a statement may run before it is cancelled (57014); 0 without limit" },
+    { "columnar_scans", SETTING_BOOL, 0, 1, DSADB_DEFAULT_COLUMNAR_SCANS,
+      "on: aggregates over one table read its INTEGER columns as arrays kept while the table is unchanged; "
+      "off: every scan reads rows" }
 };
 
 void db_settings_init(db_t *db)

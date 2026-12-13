@@ -287,6 +287,7 @@ db_status_t db_apply_edits(db_t *db, db_change_t *change, int reverse)
     ds_status_t rc;
     db_status_t status;
     t = change->table;
+    t->write_serial++;
     edits = (db_edit_t *)ds_vec_data(&change->items);
     n = ds_vec_size(&change->items);
     if (ds_vec_size(&t->uniques) || ds_vec_size(&t->indexes)) {

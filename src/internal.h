@@ -334,6 +334,10 @@ typedef struct db_table {
     /* pg_stat_user_tables: reads by scan and by index since open, rows
      * read by scans, and the committed rows inserted, updated, deleted. */
     unsigned long stat_scans, stat_index_scans, stat_scanned, stat_inserted, stat_updated, stat_deleted;
+    /* Changes with every write to the rows; the column mirror built from
+     * them (columnar.c) is current while it is the same. */
+    unsigned long write_serial;
+    struct db_column_mirror *mirror;
     char *name;
     ds_vec_t columns;
     size_t star_columns;           /* When set, * lists only the first ones (CONNECT BY's). */
@@ -1386,6 +1390,7 @@ enum {
     DB_SETTING_CHECKPOINT_PAGES,
     DB_SETTING_WAL_WRITER_DELAY,
     DB_SETTING_STATEMENT_TIMEOUT,
+    DB_SETTING_COLUMNAR_SCANS,
     DB_SETTING_COUNT
 };
 unsigned long db_crc32(unsigned long crc, const void *data, size_t size);
@@ -1414,6 +1419,16 @@ struct db {
      * budget and kept below a quarter of the memory limit when unpinned. */
     struct db_disk_block *block_newest, *block_oldest;
     size_t block_bytes;
+    /* Column mirrors (columnar.c): a cache as the blocks are, given back
+     * when an allocation would pass the memory limit, unless pinned by
+     * the query reading one. */
+    struct db_column_mirror *mirrors;
+    size_t mirror_bytes;
+    int mirror_pins;
+    /* While ROLLBACK is read and run, allocations may pass the memory
+     * limit by DB_MEMORY_RESERVE: a transaction that filled the budget
+     * can still end. */
+    int memory_reserve;
     int transaction;
     int read_only;                  /* The open transaction is READ ONLY. */
     unsigned long transaction_serial; /* Counts BEGINs; scopes SET CONSTRAINTS. */
@@ -2425,6 +2440,19 @@ int db_progress_stop(db_t *db);
 #define DB_INTERRUPTED(db) ((db)->progress_interval && --(db)->progress_remaining == 0 && db_progress_stop(db))
 void db_progress_reconfigure(db_t *db);
 void db_count_change(const db_change_t *entry);
+/* columnar.c */
+db_status_t db_columnar_aggregate(db_stmt_t *s, db_value_t *state);
+db_status_t db_average_total(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, long total, unsigned long count);
+int db_columnar_column(db_stmt_t *s, size_t column, const long **values, const unsigned char **valid);
+db_status_t db_columnar_mask(db_stmt_t *s, const size_t *columns, size_t count, const unsigned char **out,
+                             size_t *rows);
+int db_columnar_range(db_stmt_t *s, size_t column, long *low, long *high, size_t *count);
+void *db_columnar_scratch(db_stmt_t *s, size_t bytes);
+void db_release_mirrors(db_t *db);
+#define DB_MEMORY_RESERVE 262144UL
+size_t db_memory_room(const db_t *db);
+int db_ends_transaction(const char *sql);
+void db_mirror_free(db_t *db, db_table_t *t);
 db_status_t db_prepare_profile(db_stmt_t *s);
 /* Window functions (window.c). */
 int db_window_function(const char *name, db_window_fn_t *fn, size_t *lo, size_t *hi);

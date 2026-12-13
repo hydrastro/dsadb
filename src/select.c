@@ -593,7 +593,7 @@ static db_status_t next_candidate(db_stmt_t *s, db_join_t *join,
             bytes_per_row = join->width * sizeof(db_value_t) + sizeof(db_row_slot_t);
             if (s->db->block_bytes && db_disk_count(join->table) <= DB_NONE / bytes_per_row)
                 db_release_blocks(s->db, db_disk_count(join->table) * bytes_per_row);
-            if (db_disk_count(join->table) > (s->db->config.memory_limit - s->db->used) / bytes_per_row)
+            if (db_disk_count(join->table) > db_memory_room(s->db) / bytes_per_row)
                 join->streaming = 1;
         }
         if (!join->streaming) {
@@ -1654,6 +1654,16 @@ static db_status_t global_group(db_stmt_t *s)
         }
         init_aggregates(s, state);
     }
+    /* Aggregates of INTEGER columns over one table: the column mirror. */
+    s->db->mirror_pins++;
+    status = db_columnar_aggregate(s, state);
+    s->db->mirror_pins--;
+    if (status != DB_DONE) {
+        if (status == DB_OK) status = finish_group(s, s->null_keys, state);
+        db_free(s->db, state);
+        return status;
+    }
+    init_aggregates(s, state);
     /* One INTEGER aggregate over one table reads the candidate rows
      * directly: resident slots as left_next chooses them, or page rows; a
      * WHERE runs through db_test as it would in source_next. */
@@ -1936,6 +1946,274 @@ static db_status_t group_value(db_stmt_t *s, const db_group_key_t *key, const db
     return db_eval(s, key->program, row, out);
 }
 
+/* AVG's state from the INTEGER total and count of its inputs, as adding
+ * them one at a time leaves it: the decimal sum is exact. */
+db_status_t db_average_total(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, long total, unsigned long count)
+{
+    db_value_t v;
+    db_average_t *avg;
+    db_status_t status;
+    if (!count) return DB_OK;
+    db_value_clear(&v);
+    v.type = DB_INTEGER;
+    v.u.basic.integer = total;
+    avg = average_state(agg, state);
+    status = db_average_add(s->db, avg, &v, 0);
+    if (status == DB_OK) avg->count += count - 1;
+    return status;
+}
+
+/* GROUP BY one INTEGER column, or such a column modulo a constant, of one
+ * resident table, with COUNT, SUM, MIN, MAX and AVG of INTEGER columns
+ * (no FILTER, DISTINCT or ORDER BY): the groups folded from the column
+ * mirror's arrays, an aggregate at a time. Entries are laid out as
+ * int_groups lays them out (the key cell first, the states at offset,
+ * stride bytes apart), in the order the groups first appear, as the row
+ * path makes them; fewer than `most` groups. DB_DONE when the query is not
+ * one this answers, or when a SUM leaves the INTEGER range (the row path
+ * then folds it as it does). */
+#define COLUMNAR_GROUPS 65536
+static db_status_t columnar_group_entries(db_stmt_t *s, size_t stride, size_t offset, size_t most,
+                                          unsigned char **out, size_t *groups, size_t *null_entry)
+{
+    db_group_key_t *group;
+    const db_instruction_t *code;
+    const long *keys, *values;
+    const unsigned char *key_valid, *valid, *mask;
+    unsigned char *entries, *has;
+    unsigned int *row_group;       /* A row's entry + 1; 0: the WHERE drops it. */
+    size_t *entry_of, n, i, a, aggregates, column, count, span, null_e, seen, wanted[DB_MAX_COLUMNS];
+    long low, high, modulo, *acc;
+    unsigned long *tally;
+    db_status_t status;
+    if (ds_vec_size(&s->groups) != 1 || s->null_keys || !(-7 % 2 == -1 && -7 / 2 == -3)) return DB_DONE;
+    group = (db_group_key_t *)ds_vec_data(&s->groups);
+    if (group->nulled || !group->program) return DB_DONE;
+    code = (const db_instruction_t *)ds_vec_data(&group->program->code);
+    modulo = 0;
+    if (ds_vec_size(&group->program->code) == 1 && code[0].op == OP_COLUMN && code[0].result_type == DB_INTEGER)
+        column = code[0].index;
+    else if (ds_vec_size(&group->program->code) == 3 && code[0].op == OP_COLUMN &&
+             code[0].result_type == DB_INTEGER && code[1].op == OP_LITERAL && code[1].value.type == DB_INTEGER &&
+             code[1].value.u.basic.integer != 0 && code[2].op == OP_REM) {
+        column = code[0].index;
+        modulo = code[1].value.u.basic.integer;
+    } else return DB_DONE;
+    aggregates = ds_vec_size(&s->aggregates);
+    if (aggregates >= DB_MAX_COLUMNS) return DB_DONE;
+    wanted[0] = column;
+    for (a = 0; a < aggregates; a++) {
+        db_aggregate_t *agg;
+        const db_instruction_t *ins;
+        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, a);
+        wanted[a + 1] = column;
+        if (agg->filter || agg->ordered || agg->distinct) return DB_DONE;
+        if (!agg->argument) {
+            if (agg->kind != AGG_COUNT) return DB_DONE;
+            continue;
+        }
+        ins = (const db_instruction_t *)ds_vec_data(&agg->argument->code);
+        if (ds_vec_size(&agg->argument->code) != 1 || ins->op != OP_COLUMN || ins->result_type != DB_INTEGER)
+            return DB_DONE;
+        /* AVG's total takes 62 bits. */
+        if (agg->kind != AGG_COUNT && agg->kind != AGG_SUM && agg->kind != AGG_MIN && agg->kind != AGG_MAX &&
+            (agg->kind != AGG_AVG || sizeof(long) < 8))
+            return DB_DONE;
+        wanted[a + 1] = ins->index;
+    }
+    status = db_columnar_mask(s, wanted, aggregates + 1, &mask, &n);
+    if (status != DB_OK) return status;
+    /* COUNTs below the INTEGER range's end, as the row path keeps them. */
+    if (n >= (size_t)DB_INTEGER_MAX || !db_columnar_column(s, column, &keys, &key_valid) ||
+        !db_columnar_range(s, column, &low, &high, &seen))
+        return DB_DONE;
+    /* The keys' span, from the column's range: an entry index each, when
+     * dense enough. A remainder keeps the sign of the column's value, and
+     * a magnitude below the divisor's and the value's. */
+    if (modulo && seen) {
+        long r;
+        r = (long)((modulo < 0 ? 0UL - (unsigned long)modulo : (unsigned long)modulo) - 1UL);
+        low = low >= 0 ? 0 : (low > -r ? low : -r);
+        high = high <= 0 ? 0 : (high < r ? high : r);
+    }
+    /* high - low as an unsigned difference: exact, as 0 <= high - low. */
+    span = 0;
+    if (seen) {
+        if ((unsigned long)high - (unsigned long)low >= COLUMNAR_GROUPS) span = COLUMNAR_GROUPS + 1;
+        else span = (size_t)((unsigned long)high - (unsigned long)low) + 1;
+    }
+    if (span > COLUMNAR_GROUPS || span > 4 * n + 64) return DB_DONE;
+    row_group = (unsigned int *)db_columnar_scratch(s, (n ? n : 1) * sizeof(unsigned int));
+    entry_of = row_group ? (size_t *)db_calloc(s->db, span + 1, sizeof(size_t)) : NULL;
+    if (!entry_of) {
+        db_clear_error(s->db);
+        return DB_DONE;
+    }
+    /* Entries in order of first appearance; the NULL group's too. */
+    count = 0;
+    null_e = 0;
+    for (i = 0; i < n; i++) {
+        size_t d;
+        if (!mask[i]) {
+            row_group[i] = 0;
+            continue;
+        }
+        if (!key_valid[i]) {
+            if (!null_e) null_e = ++count;
+            row_group[i] = (unsigned int)null_e;
+            continue;
+        }
+        d = (size_t)((unsigned long)(modulo ? keys[i] % modulo : keys[i]) - (unsigned long)low);
+        if (!entry_of[d]) entry_of[d] = ++count;
+        row_group[i] = (unsigned int)entry_of[d];
+    }
+    /* The scan keeps its groups in order while room for one more group
+     * remains, checked at every row: fewer than `most`, to be sure. */
+    if (count >= most) {
+        db_free(s->db, entry_of);
+        return DB_DONE;
+    }
+    entries = (unsigned char *)db_calloc(s->db, count ? count : 1, stride);
+    acc = (long *)db_alloc(s->db, (count + 1) * sizeof(long));
+    tally = (unsigned long *)db_alloc(s->db, (count + 1) * sizeof(unsigned long));
+    has = (unsigned char *)db_alloc(s->db, count + 1);
+    if (!entries || !acc || !tally || !has) {
+        db_free(s->db, entries);
+        db_free(s->db, acc);
+        db_free(s->db, tally);
+        db_free(s->db, has);
+        db_free(s->db, entry_of);
+        db_clear_error(s->db);
+        return DB_DONE;
+    }
+    for (i = 0; i < span; i++)
+        if (entry_of[i]) {
+            db_value_t *key;
+            key = (db_value_t *)(entries + (entry_of[i] - 1) * stride);
+            db_value_clear(key);
+            key->type = DB_INTEGER;
+            key->u.basic.integer = low + (long)i;
+        }
+    db_free(s->db, entry_of);
+    if (null_e) db_value_clear((db_value_t *)(entries + (null_e - 1) * stride));
+    for (i = 0; i < count; i++) init_aggregates(s, (db_value_t *)(entries + i * stride + offset));
+    /* An aggregate at a time, into arrays by entry + 1 (0 takes the rows
+     * the WHERE drops), then into the states. */
+    status = DB_OK;
+    for (a = 0; a < aggregates && status == DB_OK; a++) {
+        db_aggregate_t *agg;
+        size_t e;
+        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, a);
+        values = NULL;
+        valid = NULL;
+        if (agg->argument)
+            db_columnar_column(s, ((const db_instruction_t *)ds_vec_data(&agg->argument->code))->index, &values,
+                               &valid);
+        memset(tally, 0, (count + 1) * sizeof(unsigned long));
+        memset(acc, 0, (count + 1) * sizeof(long));
+        memset(has, 0, count + 1);
+        if (agg->kind == AGG_COUNT && !valid) {
+            for (i = 0; i < n; i++) tally[row_group[i]]++;
+        } else if (agg->kind == AGG_COUNT) {
+            for (i = 0; i < n; i++) tally[row_group[i]] += valid[i];
+        } else if (agg->kind == AGG_AVG) {
+            /* NULLs are mirrored as 0: they add nothing. */
+            for (i = 0; i < n; i++) {
+                acc[row_group[i]] += values[i];
+                tally[row_group[i]] += valid[i];
+            }
+        } else if (agg->kind == AGG_SUM) {
+            for (i = 0; i < n; i++) {
+                long v, w;
+                e = row_group[i];
+                if (!e || !valid[i]) continue;
+                v = values[i];
+                w = acc[e];
+                if (has[e] && ((v > 0 && w > DB_INTEGER_MAX - v) || (v < 0 && w < DB_INTEGER_MIN - v))) {
+                    status = DB_DONE;
+                    break;
+                }
+                acc[e] = w + v;
+                has[e] = 1;
+            }
+        } else {
+            int max;
+            max = agg->kind == AGG_MAX;
+            for (i = 0; i < n; i++) {
+                long v;
+                e = row_group[i];
+                if (!e || !valid[i]) continue;
+                v = values[i];
+                if (!has[e] || (max ? v > acc[e] : v < acc[e])) {
+                    acc[e] = v;
+                    has[e] = 1;
+                }
+            }
+        }
+        for (e = 1; e <= count && status == DB_OK; e++) {
+            db_value_t *st;
+            st = (db_value_t *)(entries + (e - 1) * stride + offset) + a;
+            if (agg->kind == AGG_COUNT) st->u.basic.integer = (long)tally[e];
+            else if (agg->kind == AGG_AVG) status = db_average_total(s, agg, st, acc[e], tally[e]);
+            else if (has[e]) {
+                st->type = DB_INTEGER;
+                st->u.basic.integer = acc[e];
+            }
+        }
+    }
+    db_free(s->db, acc);
+    db_free(s->db, tally);
+    db_free(s->db, has);
+    if (status != DB_OK) {
+        for (i = 0; i < count; i++)
+            for (a = 0; a < aggregates; a++)
+                db_value_release(s->db, (db_value_t *)(entries + i * stride + offset) + a);
+        db_free(s->db, entries);
+        return status;
+    }
+    *out = entries;
+    *groups = count;
+    *null_entry = null_e;
+    return DB_OK;
+}
+
+/* hash_groups' groups from the column mirror: the map, filled in the
+ * order the groups first appear, read as hash_groups reads it. */
+static db_status_t columnar_hash_groups(db_stmt_t *s)
+{
+    ds_swiss_map_t map;
+    unsigned char *entries;
+    size_t count, null_e, i, offset, stride, one, cursor, width;
+    const void *stored_key;
+    void *stored_value;
+    db_status_t status;
+    width = s->aggregate_state_bytes;
+    offset = (sizeof(db_value_t) + 15) / 16 * 16;
+    stride = (offset + width + 15) / 16 * 16;
+    s->db->mirror_pins++;
+    status = columnar_group_entries(s, stride, offset, (size_t)-1, &entries, &count, &null_e);
+    s->db->mirror_pins--;
+    if (status != DB_OK) return status;
+    one = 1;
+    status = db_tuple_map(s, &map, &one, width);
+    if (status != DB_OK) {
+        db_free(s->db, entries);
+        return status;
+    }
+    for (i = 0; i < count && status == DB_OK; i++) {
+        void *slot;
+        slot = ds_swiss_map_emplace(&map, entries + i * stride, NULL);
+        if (!slot) status = db_alloc_error(s->db);
+        else memcpy(slot, entries + i * stride + offset, width);
+    }
+    db_free(s->db, entries);
+    cursor = 0;
+    while (status == DB_OK && ds_swiss_map_next(&map, &cursor, &stored_key, &stored_value))
+        status = finish_group(s, (const db_value_t *)stored_key, (db_value_t *)stored_value);
+    ds_swiss_map_destroy(&map);
+    return status;
+}
+
 static db_status_t hash_groups(db_stmt_t *s)
 {
     ds_swiss_map_t map;
@@ -1946,6 +2224,8 @@ static db_status_t hash_groups(db_stmt_t *s)
     const void *stored_key;
     void *stored_value;
     db_status_t status;
+    status = columnar_hash_groups(s);
+    if (status != DB_DONE) return status;
     n = ds_vec_size(&s->groups);
     groups = (db_group_key_t *)ds_vec_data(&s->groups);
     status = db_tuple_map(s, &map, &n, s->aggregate_state_bytes);
@@ -2435,6 +2715,29 @@ static db_status_t hybrid_build(db_stmt_t *s)
     used = ordinal = seen = made = 0;
     s->hashing_groups = 1;
     if (n == 1 && int_groups_open(s) != DB_OK) db_clear_error(s->db);
+    if (s->int_groups && !s->group_cursor) {
+        /* From the column mirror, when every group fits the budget as the
+         * scan below would keep them. */
+        unsigned char *entries;
+        size_t count, null_e;
+        s->db->mirror_pins++;
+        status = columnar_group_entries(s, s->int_groups->stride, s->int_groups->offset, s->sort_memory / entry,
+                                        &entries, &count, &null_e);
+        s->db->mirror_pins--;
+        if (status == DB_OK) {
+            db_free(s->db, s->int_groups->entries);
+            s->int_groups->entries = entries;
+            s->int_groups->count = s->int_groups->capacity = count;
+            s->int_groups->null_entry = null_e;
+            s->hashing_groups = 0;
+            db_drop_join_hashes(s);
+            return DB_OK;
+        }
+        if (status != DB_DONE) {
+            s->hashing_groups = 0;
+            return status;
+        }
+    }
     while ((status = source_next(s, &row)) == DB_ROW) {
         int strings;
         strings = 0;

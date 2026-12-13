@@ -1,3 +1,32 @@
+# 1.4.0 — Column mirrors, and a benchmark of random keys
+
+- Column mirrors: aggregate queries over one table (`COUNT`, `SUM`,
+  `MIN`, `MAX`, `AVG` of INTEGER columns, a WHERE of comparisons joined
+  by AND, `GROUP BY` one column or a column modulo a constant) read
+  arrays of the columns, built on the first such query and kept until a
+  write; the same results and group order as the row path. At 1,000,000
+  rows a SUM took 0.79 ms against 18.5 on rows, a GROUP BY of 100 groups
+  8.4 against 47.9; at 10,000 rows, 9.5 µs against 29 and 38 against
+  272.
+- `SET columnar_scans = on | off` (default on;
+  `-DDSADB_DEFAULT_COLUMNAR_SCANS`). Writes between every two aggregate
+  queries send a table back to rows until queries meet with no write
+  between them; mirrors are freed when an allocation would pass the
+  memory limit, and the progress handler and `statement_timeout`
+  interrupt their passes.
+- `ROLLBACK` and `ROLLBACK TO SAVEPOINT` run at the memory limit (a
+  256 KB reserve past it while they are read and run).
+- Memory checks no longer wrap when use stands above the limit.
+- The complete benchmark draws its keys at random: every read operation
+  binds fresh parameters, writes insert and update random ids, the
+  native harness looks up random keys. 264 comparisons against SQLite,
+  PostgreSQL and MariaDB, all faster, every result agreeing; geometric
+  means against SQLite 4.9x for reads, 1.75x for writes, 2.25x for
+  durable commits (61 µs for one row, against 107). The randomized run
+  found a mirror read from a derived table its query fills again (a
+  window function's subquery): mirrors are now kept for tables of the
+  catalog only.
+
 # 1.3.0 — What PostgreSQL's drivers and tools ask for
 
 - PostgreSQL's regular expression operators: `~`, `~*`, `!~`, `!~*`.

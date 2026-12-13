@@ -121,6 +121,16 @@ void db_flush_block_cache(db_t *db)
     db->block_cache_bytes = 0;
 }
 
+/* The bytes allocations may still take: none past the limit, but for the
+ * reserve a ROLLBACK may use. */
+size_t db_memory_room(const db_t *db)
+{
+    size_t limit;
+    limit = db->config.memory_limit;
+    if (db->memory_reserve) limit = limit > DB_NONE - DB_MEMORY_RESERVE ? DB_NONE : limit + DB_MEMORY_RESERVE;
+    return db->used >= limit ? 0 : limit - db->used;
+}
+
 void *db_alloc(db_t *db, size_t size)
 {
     db_allocation_t *block;
@@ -135,7 +145,7 @@ void *db_alloc(db_t *db, size_t size)
         k = BLOCK_CLASS(total);
         total = (k + 1) * 16;
         block = (db_allocation_t *)db->block_cache[k];
-        if (block && total <= db->config.memory_limit - db->used) {
+        if (block && total <= db_memory_room(db)) {
             db->block_cache[k] = block->align_pointer;
             db->block_cache_bytes -= total;
             block->info.bytes = total;
@@ -145,9 +155,9 @@ void *db_alloc(db_t *db, size_t size)
         }
     }
     /* Decoded page blocks are a cache: the query's own memory comes first. */
-    if (total > db->config.memory_limit - db->used && db->block_bytes)
-        db_release_blocks(db, total);
-    if (total > db->config.memory_limit - db->used) {
+    if (total > db_memory_room(db) && db->block_bytes) db_release_blocks(db, total);
+    if (total > db_memory_room(db) && db->mirror_bytes) db_release_mirrors(db);
+    if (total > db_memory_room(db)) {
         db->allocation_error = DB_LIMIT;
         return NULL;
     }
@@ -242,8 +252,9 @@ static void *context_realloc(void *pointer, size_t size, void *user)
     if (db->config.allocate == default_allocate && old_total > DB_BLOCK_CLASSES * 16 && size >= old_size &&
         total > size) {
         db_allocation_t *grown;
-        if (total > db->config.memory_limit - db->used && db->block_bytes) db_release_blocks(db, total);
-        if (total > db->config.memory_limit - db->used) {
+        if (total > db_memory_room(db) && db->block_bytes) db_release_blocks(db, total);
+        if (total > db_memory_room(db) && db->mirror_bytes) db_release_mirrors(db);
+        if (total > db_memory_room(db)) {
             db->allocation_error = DB_LIMIT;
             return NULL;
         }

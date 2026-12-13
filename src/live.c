@@ -181,6 +181,7 @@ static void pack_slots(db_table_t *table)
     size_t read, write;
     db_key_t key;
     db_row_slot_t *rows;
+    table->write_serial++;
     if (!table->holes) return;
     rows = (db_row_slot_t *)ds_vec_data(&table->rows);
     write = 0;

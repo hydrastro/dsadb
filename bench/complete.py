@@ -305,7 +305,8 @@ class Data:
         self.node_rows = [(k,) for k in range(self.nodes)]
         self.edges = [(k, c) for k in range(self.nodes) for c in (2 * k + 1, 2 * k + 2) if c < self.nodes]
         self.write_rows = min(n, 20_000)
-        self.wtab = [(i, 0, "w%d" % i) for i in range(self.write_rows)]
+        # Even ids: the writes insert odd ones, at random places among them.
+        self.wtab = [(2 * i, 0, "w%d" % i) for i in range(self.write_rows)]
         # Documents of 8 to 30 words, the words Zipf-distributed, drawn
         # apart so the other tables stay as before.
         text_rng = random.Random(seed * 7919 + n)
@@ -623,24 +624,27 @@ def say(message):
     print(message, file=sys.stderr, flush=True)
 
 
-def time_case(engine, sql, params_list, budget_s, min_ops, max_ops, keep=3):
+def time_case(engine, sql, params_list, budget_s, min_ops, max_ops, keep=3, offset=0):
     """Warm up once, then run until both min_ops and the time budget are met.
 
-    Statements slower than the budget lower min_ops so that a case costs
-    about 8 budgets at most. Returns the latencies and the results of the
-    warm-up and of the first keep - 1 timed runs: one per parameter set
-    params_list[0:keep], for verification."""
+    Every operation takes the next parameter set of params_list, drawn at
+    random over the whole data set (the same sequence for every engine),
+    from offset on: no small set of keys is repeated. Statements slower
+    than the budget lower min_ops so that a case costs about 8 budgets at
+    most. Returns the latencies and the results of the warm-up and of the
+    first keep - 1 timed runs: one per parameter set params_list[offset:
+    offset + keep], for verification."""
     execute = engine.execute
     budget = int(budget_s * 1e9)
     start = clock()
-    results = [execute(sql, params_list[0])]
+    results = [execute(sql, params_list[offset % len(params_list)])]
     warm = clock() - start
     needed = min_ops if warm * min_ops <= 8 * budget else max(1, min(min_ops, 3, 8 * budget // max(1, warm)))
     latencies = []
     deadline = clock() + budget
     i = 0
     while len(latencies) < max_ops:
-        params = params_list[i % len(params_list)]
+        params = params_list[(offset + i) % len(params_list)]
         start = clock()
         rows = execute(sql, params)
         latencies.append(clock() - start)
@@ -664,7 +668,11 @@ def run_reads(args, recorder, engines, data, reference):
                                  status="skipped", detail="result larger than --max-fetch-rows")
                 continue
             rng = random.Random("%s/%d/%s" % (args.seed, data.n, case.name))
-            params_list = [case.params(rng, data) for _ in range(64)]
+            # A fresh random parameter set for every operation of every
+            # round (the same sequence for every engine).
+            rounds = max(1, args.rounds)
+            per_round = max(1, args.max_ops // rounds) + 1
+            params_list = [case.params(rng, data) for _ in range(per_round * rounds)]
             # The reference engine runs first; the first engine to answer
             # sets the expected results the others must match.
             order = engines[:]
@@ -718,7 +726,7 @@ def run_reads(args, recorder, engines, data, reference):
                         continue
                     try:
                         latencies.extend(time_case(engine, case.text(engine), params_list, budget,
-                                                   min_ops, max_ops)[0])
+                                                   min_ops, max_ops, offset=turn * per_round)[0])
                     except Exception as error:
                         rollback(engine)
                         recorder.add(status="error", detail=("%s: %s" % (type(error).__name__, error))[:400],
@@ -756,26 +764,34 @@ def run_writes(args, recorder, engines, data):
     finals, signatures = {}, {}
     writers = [engine for engine in engines if not engine.readonly]
     rng = random.Random("%s/%d/writes" % (args.seed, data.n))
-    keys = [rng.randrange(w) for _ in range(ops)]
-    fresh = list(range(10_000_000, 10_000_000 + ops))
+    # Existing rows have even ids: updates pick them at random; inserts,
+    # upserts, MERGE and the transactions take odd ids at random places
+    # between them, each once.
+    keys = [2 * rng.randrange(w) for _ in range(ops)]
+    transactions = max(3 * max(1, args.rounds), ops // 20)
+    needed = ops + ops + ops + 100 * transactions
+    odd = [2 * k + 1 for k in rng.sample(range(max(w, needed)), needed)]
+    fresh, upserted, merged, batches = odd[:ops], odd[ops:2 * ops], odd[2 * ops:3 * ops], odd[3 * ops:]
+    reinsert = fresh[:]
+    rng.shuffle(reinsert)
 
     def plans(engine):
         def transaction(i):
             engine.begin()
             engine.executemany("INSERT INTO cb_wtab VALUES (?, ?, ?)",
-                               [(40_000_000 + i * 100 + k, k, "t") for k in range(100)])
+                               [(batches[i * 100 + k], k, "t") for k in range(100)])
             engine.commit()
         return [
             ("insert_autocommit", lambda i: engine.execute("INSERT INTO cb_wtab VALUES (?, ?, ?)",
                                                           (fresh[i], i, "x%d" % i))),
             ("update_by_key", lambda i: engine.execute("UPDATE cb_wtab SET a = a + 1 WHERE id = ?", (keys[i],))),
             ("update_range_100", lambda i: engine.execute("UPDATE cb_wtab SET a = a + 1 WHERE id BETWEEN ? AND ?",
-                                                         (keys[i], keys[i] + 99))),
-            ("delete_reinsert", lambda i: (engine.execute("DELETE FROM cb_wtab WHERE id = ?", (fresh[i],)),
+                                                         (keys[i], keys[i] + 198))),
+            ("delete_reinsert", lambda i: (engine.execute("DELETE FROM cb_wtab WHERE id = ?", (reinsert[i],)),
                                            engine.execute("INSERT INTO cb_wtab VALUES (?, ?, ?)",
-                                                          (fresh[i], 7, "y%d" % i)))),
-            ("upsert", lambda i: engine.execute(upsert_sql(engine), (keys[i] if i % 2 else 20_000_000 + i, i, "u"))),
-            ("merge", lambda i: engine.execute(MERGE_SQL, (keys[i] if i % 2 else 30_000_000 + i, i))),
+                                                          (reinsert[i], 7, "y%d" % i)))),
+            ("upsert", lambda i: engine.execute(upsert_sql(engine), (keys[i] if i % 2 else upserted[i], i, "u"))),
+            ("merge", lambda i: engine.execute(MERGE_SQL, (keys[i] if i % 2 else merged[i], i))),
             ("transaction_100_rows", transaction),
         ]
 
@@ -783,7 +799,7 @@ def run_writes(args, recorder, engines, data):
     statuses = {engine.name: [] for engine in writers}
     rounds = max(1, args.rounds)
     for index, (name, _) in enumerate(steps[writers[0].name] if writers else []):
-        count = ops if name != "transaction_100_rows" else max(3 * rounds, ops // 20)
+        count = ops if name != "transaction_100_rows" else transactions
         latencies = {}
         for engine in writers:
             record = dict(section="write", engine=engine.name, family=engine.family, storage=engine.storage,
@@ -872,18 +888,22 @@ def run_durable(args, recorder, module, root):
             engine.execute("CREATE TABLE cb_durable (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, "
                            "b VARCHAR(16) NOT NULL)%s" % suffix)
             detail = durability_settings(engine)
+            # Random ids, each once: rows land at random places.
+            batches = max(3, args.durable_ops // 10)
+            ids = random.Random("%s/durable" % args.seed).sample(range(10 * (args.durable_ops + 100 * batches)),
+                                                                 args.durable_ops + 100 * batches)
             latencies = []
             for i in range(args.durable_ops):
                 start = clock()
-                engine.execute("INSERT INTO cb_durable VALUES (?, ?, ?)", (i, i, "d%d" % i))
+                engine.execute("INSERT INTO cb_durable VALUES (?, ?, ?)", (ids[i], i, "d%d" % i))
                 latencies.append(clock() - start)
             recorder.add(case="commit_1_row", detail=detail, **base, **stats(latencies))
             latencies = []
-            for b in range(max(3, args.durable_ops // 10)):
+            for b in range(batches):
                 start = clock()
                 engine.begin()
                 engine.executemany("INSERT INTO cb_durable VALUES (?, ?, ?)",
-                                   [(1_000_000 + b * 100 + k, k, "b") for k in range(100)])
+                                   [(ids[args.durable_ops + b * 100 + k], k, "b") for k in range(100)])
                 engine.commit()
                 latencies.append(clock() - start)
             result = stats(latencies)

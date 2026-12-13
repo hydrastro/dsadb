@@ -20,7 +20,7 @@ programs do not change.
 | Trade-off | Systems on each side | Switch | Default | Phase |
 | --- | --- | --- | --- | --- |
 | Embedded or isolated server | SQLite / PostgreSQL | `dsadb --serve` (PostgreSQL wire protocol, 1.2) or the library | embedded | 1 |
-| Row or column storage | PostgreSQL, InnoDB / DuckDB, ClickHouse | `CREATE TABLE ... WITH (columnar)`, `SET columnar_scans` | row | 3 |
+| Row or column storage | PostgreSQL, InnoDB / DuckDB, ClickHouse | column mirrors with `SET columnar_scans` (1.4); `CREATE TABLE ... WITH (columnar)` | mirrors on | 3 |
 | Durable or fast commit | `synchronous_commit` in PostgreSQL, `synchronous` in SQLite | `SET synchronous_commit = on/off`, `wal_writer_delay` (1.2) | on | 1 |
 | Many clients, one writer | VoltDB / PostgreSQL, InnoDB | server: whole transactions in turn, group commit (1.2); snapshot readers, validated writers | serial | 1, 2 |
 | Checkpoints inline or spread out | SQLite / PostgreSQL | `SET checkpoint_pages` (1.2); `SET checkpoint_mode = inline/incremental` | inline | 1, 3 |
@@ -129,6 +129,18 @@ server-side cursors. Still open in phase 2: concurrent transactions,
 `pg_class`/`pg_attribute`/`pg_type` with the `::regclass` and
 `OPERATOR(...)` syntax psql's `\d` uses, per-statement statistics, and
 statistics with join order.
+
+1.4 brought phase 3's column mirror forward: arrays of a table's INTEGER
+columns, built by the first aggregate query that reads them and kept
+until a write, answer COUNT, SUM, MIN, MAX and AVG with a WHERE of ANDed
+comparisons and GROUP BY one column, a column at a time
+(`columnar_scans`). Small writes keep their cost: a write marks the
+arrays stale, the next query rebuilds what it reads in one pass, and a
+table whose writes come between every two queries goes back to rows. The
+arrays are a cache the memory limit reclaims. Next in phase 3 for them:
+DOUBLE and DECIMAL columns, OR and IN lists, joins probing a mirrored
+table, and a mirror kept current by the writes themselves instead of
+rebuilt. The benchmark now draws its keys at random.
 
 ## Design: concurrent transactions
 

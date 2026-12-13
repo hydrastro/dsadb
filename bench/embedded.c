@@ -115,7 +115,7 @@ static const char *queries[] = {
 static void measure(int kind, const int top[TOP])
 {
     int i, j, r, n, key;
-    unsigned long checksum;
+    unsigned long checksum, rng;
     long expected;
     double start, elapsed, total, times[2000];
     result_t result;
@@ -125,8 +125,11 @@ static void measure(int kind, const int top[TOP])
     for (r = 0; r < 3; r++) {
         checksum = 0;
         total = 0;
+        /* A random key each time (the same sequence for every engine). */
+        rng = 2463534242UL + (unsigned long)r * 7919UL + (unsigned long)kind;
         for (i = -10; i < n; i++) {
-            key = ((i + 10) * 7919) % ROWS;
+            rng = (rng * 1103515245UL + 12345UL) & 0xFFFFFFFFUL;
+            key = (int)((rng >> 8) % (unsigned long)ROWS);
             result.count = 0;
             start = now();
             if (kind == 0 || kind == 4) bind(s, 1, kind == 4 ? key + ROWS : key);

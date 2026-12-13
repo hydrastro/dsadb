@@ -1,4 +1,4 @@
-# DSA DB 1.3.0
+# DSA DB 1.4.0
 
 An embedded relational database in strict C89, built on
 [hydrastro/dsa](https://github.com/hydrastro/dsa): one library that keeps
@@ -34,25 +34,27 @@ the document. [CHANGELOG.md](CHANGELOG.md) has every release.
 `bench/complete.py --rows 10000` (92 cases: 78 reads, 7 writes, durable
 commits and the native C harness) runs DSADB in memory and as a live
 directory against SQLite in memory and in WAL mode (synchronous=FULL),
-PostgreSQL 16 and MariaDB 10.11 on a local socket, all through Python.
-DSADB was faster in all 264 comparisons; the geometric means of the
-median-latency ratios (1.2.0; durable commits from a run of that section
-alone, as the full run's fsyncs were slowed by the servers' background
-work for every engine):
+PostgreSQL 16 and MariaDB 10.11 on a local socket, all through Python,
+every operation with keys drawn at random. DSADB was faster in all 264
+comparisons, and every result agreed across the engines; the geometric
+means of the median-latency ratios (1.4.0):
 
 | DSADB against | reads (78 cases) | writes | durable commits | native C |
 | --- | --- | --- | --- | --- |
-| SQLite | 4.3x | 1.9x | 1.8x | 7.0x |
-| PostgreSQL | 14.1x | 192x | 11.2x | |
-| MariaDB | 22.9x | 128x | 4.1x | |
+| SQLite | 4.9x | 1.75x | 2.25x | 8.3x |
+| PostgreSQL | 14.7x | 88x | 8.2x | |
+| MariaDB | 24.6x | 66x | 3.2x | |
 
 The reads include eight text searches, each engine with its own index
-(GIN, FTS5, FULLTEXT). A durable one-row commit took 48 µs (SQLite in
-WAL mode 101, PostgreSQL 148, MariaDB 128) and a 100-row transaction 116
-µs (179, 4,710, 715); ratios move with the machine from run to run, and
-durable commits, which wait for fsync, move most (the full run measured
-88 and 213 µs; over the last six releases the one-row commit took 48 to
-88 µs against SQLite's 101 to 170). Over the server, against PostgreSQL
+(GIN, FTS5, FULLTEXT); the closest case is a phrase search (702 µs
+against SQLite's 822). A durable one-row commit took 61 µs (SQLite in
+WAL mode 107, PostgreSQL 129, MariaDB 123) and a 100-row transaction 143
+µs (411, 4,472, 732). Ratios move with the machine from run to run, and
+durable commits, which wait for fsync, move most (over the last seven
+releases the one-row commit took 48 to 88 µs against SQLite's 101 to
+170). The write ratios against the servers are lower than 1.3's (88x
+against PostgreSQL, 192x before) because writes now touch random rows
+rather than the same few. Over the server, against PostgreSQL
 with pgbench, see [A server](#a-server-postgresqls-protocol-dsadb---serve).
 The four-engine scaling benchmark measures throughput and p95 latency by
 worker count:
@@ -67,6 +69,56 @@ shared snapshot for parallel reads. For remote hosts, see the [network
 benchmark guide](bench/network/README.md).
 
 ## Features
+
+### Column mirrors: aggregates a column at a time
+
+An aggregate query over one table can run over arrays of the table's
+INTEGER columns instead of its rows, as a column store reads them. The
+first such query builds an array for each column it reads, in one pass
+over the rows; the queries after it read only the arrays, a column at a
+time, until a write changes the table. `SET columnar_scans = off` (or a
+build with `-DDSADB_DEFAULT_COLUMNAR_SCANS=0`) keeps every query on rows.
+
+What the arrays answer: `COUNT(*)`, and `COUNT`, `SUM`, `MIN`, `MAX` and
+`AVG` of INTEGER columns; a WHERE of comparisons (`=`, `<>`, `<`, `<=`,
+`>`, `>=`, `BETWEEN`) between a column, or a column modulo a constant,
+and constants or parameters, joined by AND; `GROUP BY` one INTEGER
+column or such a column modulo a constant, with HAVING, ORDER BY, LIMIT
+and cursors over the groups. Anything else (joins, OR, other
+expressions, DOUBLE or TEXT columns, DISTINCT or FILTER, tables of fewer
+than 64 rows) runs on rows as before. The results are the same either
+way, the groups in the same order, and a SUM past the INTEGER range fails
+as it does on rows; a randomized test compares the two paths after
+inserts, updates, deletes, rollbacks, savepoints, cascades, VACUUM,
+ALTER TABLE and reopening, with each grouping strategy.
+
+Median times through the Python module, a table of `id`, `grp` (100
+values) and `val` (1,000 values), on rows and on the arrays:
+
+| query | 10,000 rows | 1,000,000 rows |
+| --- | --- | --- |
+| `SELECT SUM(val)` | 29 µs, 9.5 µs | 18.5 ms, 0.79 ms |
+| `COUNT(*) WHERE val < 1000` | 36 µs, 17 µs | 20.3 ms, 1.5 ms |
+| `COUNT(*) WHERE val % 2 = 1` | 59 µs, 39 µs | 24.2 ms, 4.3 ms |
+| `MIN(val), MAX(val), COUNT(*) WHERE grp < 50` | 72 µs, 28 µs | 18.2 ms, 3.8 ms |
+| `SUM(val) WHERE grp = 7 AND val > 500` | 176 µs, 21 µs | 26.3 ms, 2.8 ms |
+| `grp, COUNT(*), SUM(val) GROUP BY grp` | 272 µs, 38 µs | 47.9 ms, 8.4 ms |
+| `val % 7, COUNT(*), SUM(grp) GROUP BY val % 7` | 418 µs, 51 µs | 52.0 ms, 8.5 ms |
+| `grp, AVG(val), MIN(val), MAX(val) WHERE val < 500 GROUP BY grp` | 552 µs, 127 µs | 61.4 ms, 11.7 ms |
+
+The trade-off with small writes: a write makes the arrays stale, and the
+next aggregate query builds the columns it reads again, in one pass,
+about what one scan of the rows costs. When a write comes between every
+two aggregate queries, the table goes back to rows until two queries
+meet with no write between them, so that pattern costs what it did
+before (an insert, then a SUM of 1,000,000 rows: 21.6 ms with mirrors on, 21.5 off). The arrays are a cache under the memory
+limit: an allocation that would pass the limit frees them first, so as
+many rows fit with mirrors as without. The progress handler and
+`statement_timeout` interrupt the array passes as they do a scan.
+
+At the memory limit, `ROLLBACK` (and `ROLLBACK TO SAVEPOINT`) now always
+runs, with a small reserve past the limit: before, a transaction whose
+INSERT filled the budget could not be rolled back.
 
 ### What PostgreSQL's drivers and tools ask for
 
@@ -162,6 +214,8 @@ with `-DDSADB_DEFAULT_<NAME>=value`.
 | `synchronous_commit` | on | off: a commit returns once its log is written, synced at the next checkpoint, synchronous commit or close, or once the last sync is `wal_writer_delay` old: a system crash can lose those commits, never consistency (a killed process loses none) |
 | `wal_writer_delay` | 200 | milliseconds: with synchronous_commit off, the most a crash can lose of an active database's commits |
 | `checkpoint_pages` | 1024 | a live database checkpoints after a commit once its log holds this many 4 KB pages; 0 only on CHECKPOINT |
+| `statement_timeout` | 0 | milliseconds of processor time a statement may run before it is cancelled (57014); 0: no limit |
+| `columnar_scans` | on | off: aggregate queries read rows, never the [column mirrors](#column-mirrors-aggregates-a-column-at-a-time) |
 
 With synchronous_commit off a one-row commit through the Python module
 took 15 µs at the median (on: 53 to 64 µs, the fsync's). `db_sync`
@@ -209,7 +263,11 @@ harness. Every read result is checked against the reference engine and
 every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
 The summary gives DSADB's speed relative to each engine as the geometric
-mean of the median-latency ratios. See [bench/README.md](bench/README.md).
+mean of the median-latency ratios. Keys are drawn at random (1.4): every
+read operation binds fresh parameters (a point lookup reads a different
+row each time, ranges and pages start at random places), and the writes
+insert and update random ids among the existing ones, so no engine is
+measured on one cached row. See [bench/README.md](bench/README.md).
 
 ### Partitioned tables
 

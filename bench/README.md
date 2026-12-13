@@ -32,14 +32,21 @@ Sections (`--sections`): `load`, `key`, `scan`, `group`, `distinct`,
 `sort`, `join`, `subquery`, `window`, `set`, `string`, `text`, `write`,
 `durable`, `concurrency`, `open`, `native`. Reads run 78 cases at each
 `--rows` scale; each case warms up, then runs until `--min-ops` and the
-`--seconds` budget are met (slow statements run fewer times), with
-parameters drawn from a seeded sequence that every engine shares. The
-warm-up's and the first runs' results are compared with the first engine
-that answered; values are compared after canonicalization (integral
-decimals and floats as integers, booleans as 0 and 1). Writes run the
-same fixed operations on each engine and then compare `COUNT(*)`,
-`SUM(a)` and `SUM(id % 1000)` between engines that ran the same
-statements (MERGE is skipped where the engine has none). Durable commits
+`--seconds` budget are met (slow statements run fewer times). Access is
+random: every operation draws fresh parameters (keys, ranges, filter
+values) uniformly over the whole data set from a seeded sequence that
+every engine shares, so no small set of keys is repeated and caches do
+not flatter anyone. The warm-up's and the first runs' results are
+compared with the first engine that answered; values are compared after
+canonicalization (integral decimals and floats as integers, booleans as
+0 and 1). Writes are random too: the write table holds even ids, updates
+pick existing rows at random, and inserts, upserts, MERGE, deletes and
+reinserts, and the 100-row transactions take odd ids at random places
+between them, each once; the engines then compare `COUNT(*)`, `SUM(a)`
+and `SUM(id % 1000)` between engines that ran the same statements
+(MERGE is skipped where the engine has none). Durable commits insert
+rows at random ids. The native C harness draws a random key for every
+point query. Durable commits
 use a DSADB live directory, SQLite in WAL mode with `synchronous=FULL`,
 PostgreSQL defaults and MariaDB with `innodb_flush_log_at_trx_commit=1`
 and `sync_binlog=1`. Concurrency spawns 1, 2, 4 (and 8 on larger hosts)

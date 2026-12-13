@@ -178,6 +178,7 @@ void db_table_destroy(db_t *db, db_table_t *table)
     size_t i;
     db_column_t *column;
     if (table == NULL) return;
+    db_mirror_free(db, table);
     destroy_rows(db, table);
     for (i = 0; i < ds_vec_size(&table->columns); i++) {
         column = (db_column_t *)ds_vec_at(&table->columns, i);
@@ -5336,6 +5337,7 @@ db_status_t db_publish_rows(db_t *db, db_table_t *t, ds_vec_t *rows)
     change.items = *rows;
     ds_vec_push(&db->journal, &change);
     ds_vec_init(rows, sizeof(db_value_t *), &db->context);
+    t->write_serial++;
     return DB_OK;
 }
 
@@ -5591,7 +5593,26 @@ static db_status_t follow_history(db_stmt_t *stmt, db_table_t *history)
     return status;
 }
 
+static db_status_t written_changes(db_stmt_t *stmt);
+
 static db_status_t write_changes(db_stmt_t *stmt)
+{
+    db_t *db;
+    db_status_t status;
+    int rows;
+    db = stmt->db;
+    if (stmt->kind != ST_INSERT && stmt->kind != ST_UPDATE && stmt->kind != ST_DELETE && stmt->kind != ST_MERGE)
+        db->ddl_serial++;
+    /* The rows change: the table's mirror is stale before, and after. */
+    rows = stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE ||
+           stmt->kind == ST_MERGE || stmt->kind == ST_TRUNCATE;
+    if (stmt->table) stmt->table->write_serial++;
+    status = written_changes(stmt);
+    if (rows && stmt->table) stmt->table->write_serial++;
+    return status;
+}
+
+static db_status_t written_changes(db_stmt_t *stmt)
 {
     db_t *db;
     db_change_t entry, *record;
@@ -5600,8 +5621,6 @@ static db_status_t write_changes(db_stmt_t *stmt)
     int references, overlaps, portion, versions;
     db_table_t *history;
     db = stmt->db;
-    if (stmt->kind != ST_INSERT && stmt->kind != ST_UPDATE && stmt->kind != ST_DELETE && stmt->kind != ST_MERGE)
-        db->ddl_serial++;
     status = versioning_rules(stmt, &history);
     if (status != DB_OK) return status;
     if (stmt->kind == ST_MERGE) return execute_merge(stmt);
@@ -7770,7 +7789,11 @@ db_status_t db_execute(db_stmt_t *stmt)
     }
     if (!stmt->db->transaction && !stmt->db->execute_depth) stmt->db->version_time_set = 0;
     stmt->db->execute_depth++;
-    status = execute_profiled(stmt);
+    if (stmt->kind == ST_ROLLBACK || stmt->kind == ST_ROLLBACK_TO) {
+        stmt->db->memory_reserve++;
+        status = execute_profiled(stmt);
+        stmt->db->memory_reserve--;
+    } else status = execute_profiled(stmt);
     stmt->db->execute_depth--;
     if (status != DB_OK && moved) moved->position = position;
     /* The mode SET TRANSACTION chose lasts for one transaction: an
@@ -8306,6 +8329,8 @@ static db_status_t fast_insert(db_stmt_t *stmt)
         DB_VSIZE(&t->generated) || DB_VSIZE(&t->uniques) || DB_VSIZE(&t->checks) || DB_VSIZE(&t->indexes) ||
         DB_VSIZE(&t->foreign_keys) || db_has_overlaps(t) || db_references_involved(db, t))
         return DB_DONE;
+    /* The rows change: a column mirror is stale. */
+    t->write_serial++;
     /* restart_cursor, for a statement that holds nothing from its last run. */
     if (stmt->read_guard || stmt->text_chunks || stmt->buffered || DB_VSIZE(&stmt->returned) ||
         DB_VSIZE(&stmt->final_ids))
@@ -8700,13 +8725,42 @@ db_status_t db_pending_keys(db_t *db)
 
 /* The public entry: MySQL's executable comments, and the escapes and
  * quoting the session's mode asks for, rewritten into standard SQL. */
+/* ROLLBACK (to a savepoint, too) or ABORT: what the memory reserve is
+ * for. */
+int db_ends_transaction(const char *sql)
+{
+    static const char *const words[] = {"ROLLBACK", "ABORT"};
+    size_t i, k;
+    while (*sql == ' ' || *sql == '\t' || *sql == '\n' || *sql == '\r') sql++;
+    for (i = 0; i < 2; i++) {
+        for (k = 0; words[i][k] && (sql[k] == words[i][k] || sql[k] == words[i][k] + ('a' - 'A')); k++) continue;
+        if (!words[i][k] && !((sql[k] >= 'a' && sql[k] <= 'z') || (sql[k] >= 'A' && sql[k] <= 'Z') ||
+                              (sql[k] >= '0' && sql[k] <= '9') || sql[k] == '_'))
+            return 1;
+    }
+    return 0;
+}
+
+static db_status_t prepare_text(db_t *db, const char *sql, db_stmt_t **out);
+
 db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
+{
+    db_status_t status;
+    int reserve;
+    if (out != NULL) *out = NULL;
+    if (db == NULL || sql == NULL || out == NULL) return DB_ERROR;
+    reserve = db_ends_transaction(sql);
+    db->memory_reserve += reserve;
+    status = prepare_text(db, sql, out);
+    db->memory_reserve -= reserve;
+    return status;
+}
+
+static db_status_t prepare_text(db_t *db, const char *sql, db_stmt_t **out)
 {
     char *text;
     size_t size;
     db_status_t status;
-    if (out != NULL) *out = NULL;
-    if (db == NULL || sql == NULL || out == NULL) return DB_ERROR;
     size = 0;
     while (size <= db->config.max_sql_bytes && sql[size] != '\0') size++;
     if (size > db->config.max_sql_bytes) {

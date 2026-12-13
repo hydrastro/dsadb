@@ -33,6 +33,7 @@ void db_undo_to(db_t *db, size_t count)
     while (ds_vec_size(&db->journal) > count) {
         ds_vec_pop(&db->journal, &entry);
         t = entry.table;
+        if (t) t->write_serial++;
         /* Undone policies, partitions or foreign tables: statements that
          * read them are prepared again. */
         if (t && t->name[0] == '.' && !resolved &&
@@ -88,6 +89,7 @@ void db_clear_table(db_t *db, db_table_t *t)
     db_unique_t *u;
     db_index_t *ix;
     size_t i;
+    t->write_serial++;
     for (i = 0; i < ds_vec_size(&t->rows); i++)
         db_row_destroy(db, db_slot(t, i)->row, ds_vec_size(&t->columns));
     ds_vec_clear(&t->rows);
