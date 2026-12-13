@@ -403,6 +403,23 @@ void db_unique_remove(db_table_t *t, const db_value_t *row, size_t position)
     db_index_unlink(t, row, position);
 }
 
+/* Do rows a and b share a key: the primary key, or a UNIQUE one's? */
+int db_unique_same_key(const db_table_t *t, const db_value_t *a, const db_value_t *b)
+{
+    db_unique_t *u;
+    db_value_t x[DB_MAX_COLUMNS], y[DB_MAX_COLUMNS];
+    db_key_t ka, kb;
+    size_t i;
+    if (t->primary != DB_NONE && db_primary_key(&a[t->primary], &ka) && db_primary_key(&b[t->primary], &kb) &&
+        db_key_compare(&ka, &kb) == 0)
+        return 1;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (unique_key(u, a, x) && unique_key(u, b, y) && u->map.config.equal(x, y, u->map.config.user)) return 1;
+    }
+    return 0;
+}
+
 void db_unique_repoint(db_table_t *t, const db_value_t *row, size_t from, size_t to)
 {
     db_unique_t *u;

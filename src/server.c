@@ -485,6 +485,13 @@ typedef struct client {
     size_t channel_count;
     buffer_t pending;               /* channel NUL payload NUL, ... */
     int rolled_back;                /* The statement that ended the block was a ROLLBACK. */
+    /* Concurrent transactions: an open transaction parks in the session
+     * while other connections run. A statement that must wait for another
+     * transaction (a row it locked) leaves its message unread (busy) until
+     * that transaction ends; a simple query resumes at the statement. */
+    struct client *waits_for;
+    int in_transaction, busy, implicit_open;
+    size_t resume;                  /* A simple query's statement offset + 1. */
 } client_t;
 
 typedef struct server {
@@ -494,8 +501,11 @@ typedef struct server {
     int listener_count;
     char socket_path[200];
     client_t *clients;
-    client_t *owner;                /* Holds the database: a transaction or a suspended result. */
+    /* Holds the database: a transaction that cannot park (it changed the
+     * schema, say, or is SERIALIZABLE), a suspended result or a COPY. */
+    client_t *owner;
     long next_pid;
+    int woken;                      /* A waiting connection can go on: no sleep before the next round. */
 } server_t;
 
 static volatile sig_atomic_t stopping;
@@ -557,7 +567,7 @@ static void ready(server_t *s, client_t *c)
 {
     size_t at;
     at = begin(&c->held, 'Z');
-    put_byte(&c->held, !db_in_transaction(s->db) || s->owner != c ? 'I' : c->failed ? 'E' : 'T');
+    put_byte(&c->held, !db_in_transaction(s->db) ? 'I' : c->failed ? 'E' : 'T');
     finish(&c->held, at);
 }
 
@@ -1439,9 +1449,53 @@ static void complete_tag(client_t *c, db_stmt_t *stmt, const char *sql, unsigned
 
 /* ---- the database's holder -------------------------------------------- */
 
-static void use_session(server_t *s, client_t *c)
+/* The connection's session in use (its parked transaction back); 0 when
+ * the switch failed (memory) and the message must wait. */
+static int use_session(server_t *s, client_t *c)
 {
-    if (s->owner != c) (void)db_session_use(s->db, c->session);
+    return db_session_use(s->db, c->session) == DB_OK;
+}
+
+/* A transaction ended (or its connection did): who waited for it runs. */
+static void wake_waiters(server_t *s, client_t *c)
+{
+    client_t *w;
+    for (w = s->clients; w; w = w->next)
+        if (w->waits_for == c) {
+            w->waits_for = NULL;
+            s->woken = 1;
+        }
+}
+
+/* A statement failed with DB_BUSY: another session's transaction holds
+ * what it needs. 1: the connection waits for it, and the message runs
+ * again once it ends; 0: no wait (an unknown holder, or a deadlock,
+ * whose error is sent), and the statement failed. */
+static int must_wait(server_t *s, client_t *c)
+{
+    db_session_t *holder;
+    client_t *h, *k;
+    size_t steps, count;
+    holder = db_lock_holder(s->db);
+    if (!holder) return 0;
+    for (h = s->clients; h && h->session != holder; h = h->next) continue;
+    if (!h || h == c) return 0;
+    for (count = 0, k = s->clients; k; k = k->next) count++;
+    /* Waits for one that waits, at the end, for this one: a deadlock. */
+    for (k = h, steps = 0; k && steps <= count; k = k->waits_for, steps++)
+        if (k == c) {
+            send_error_fields(c, "ERROR", "40P01", "deadlock detected", 0);
+            return -1;
+        }
+    if (s->owner == c) {
+        /* It holds the database: the other transaction cannot run. */
+        send_error_fields(c, "ERROR", "40P01", "deadlock detected", 0);
+        return -1;
+    }
+    c->waits_for = h;
+    c->busy = 1;
+    if (s->options.verbose) fprintf(stderr, "dsadb: connection %ld waits for connection %ld\n", c->pid, h->pid);
+    return 1;
 }
 
 static int suspended_portal(client_t *c)
@@ -1458,11 +1512,15 @@ static void end_notifies(server_t *s, client_t *c, int committed);
 
 static void settle_owner(server_t *s, client_t *c)
 {
-    if (db_in_transaction(s->db) || suspended_portal(c) || c->copy) {
+    c->in_transaction = db_in_transaction(s->db);
+    if ((c->in_transaction && db_session_pinned(s->db)) || suspended_portal(c) || c->copy) {
         s->owner = c;
         return;
     }
     if (s->owner == c) s->owner = NULL;
+    /* An open transaction that parks: others run beside it. */
+    if (c->in_transaction) return;
+    wake_waiters(s, c);
     /* The block ended: committed unless it had failed or rolled back. */
     if (c->pending.used) end_notifies(s, c, !c->failed && !c->rolled_back);
     c->failed = 0;
@@ -1598,7 +1656,7 @@ static void notify_statement(server_t *s, client_t *c, const char *sql)
             }
         }
         payload[o] = '\0';
-        if (db_in_transaction(s->db) && s->owner == c) {
+        if (db_in_transaction(s->db)) {
             put_bytes(&c->pending, channel, strlen(channel) + 1);
             put_bytes(&c->pending, payload, o + 1);
         } else deliver(s, c, channel, payload);
@@ -1975,8 +2033,11 @@ static void copy_in_end(server_t *s, client_t *c, int done, const char *failure)
 }
 
 /* One statement of a simple query; 1 when it succeeded. *copying when it
- * started a COPY FROM STDIN, which ends the query later. */
-static int simple_statement(server_t *s, client_t *c, const char *sql, const char *rest, int *copying)
+ * started a COPY FROM STDIN, which ends the query later. -1 when it must
+ * wait for another transaction (resumable: the query can run again from
+ * it), having changed nothing. */
+static int simple_statement(server_t *s, client_t *c, const char *sql, const char *rest, int *copying,
+                            int resumable)
 {
     db_stmt_t *stmt;
     const db_batch_t *batch;
@@ -2033,13 +2094,16 @@ again:
     }
     status = db_execute(stmt);
     if (status != DB_OK) {
+        int wait;
         if (!retried && stale(s->db)) {
             db_finalize(stmt);
             retried = 1;
             goto again;
         }
-        send_db_error(s, c, sql);
+        wait = status == DB_BUSY && resumable ? must_wait(s, c) : 0;
         db_finalize(stmt);
+        if (wait > 0) return -1;
+        if (!wait) send_db_error(s, c, sql);
         statement_failed(s, c);
         settle_owner(s, c);
         return 0;
@@ -2074,38 +2138,69 @@ again:
 
 /* A simple query's statements from text. 1 when a COPY FROM STDIN is
  * waiting for data (ReadyForQuery then comes when it ends). */
+static int run_sql_text_from(server_t *s, client_t *c, const char *sql, int resumable);
+
+/* One statement for certain: no semicolon but, perhaps, a last one. A
+ * semicolon in a literal, a comment or a routine's body takes the full
+ * splitter, which knows them. */
+static int one_statement(const char *sql, size_t n)
+{
+    const char *semi;
+    semi = (const char *)memchr(sql, ';', n);
+    if (!semi) return 1;
+    for (semi++; semi < sql + n; semi++)
+        if (*semi != ' ' && *semi != '\t' && *semi != '\n' && *semi != '\r') return 0;
+    return 1;
+}
+
 static int run_sql_text(server_t *s, client_t *c, const char *sql)
 {
-    size_t n, i, end, next;
-    int ok, copying, any, implicit, count;
+    return run_sql_text_from(s, c, sql, 0);
+}
+
+/* resumable: the query is a message that can be read again: a statement
+ * that must wait ends the handling (busy, no ReadyForQuery yet), and the
+ * message comes back to resume at that statement (c->resume). */
+static int run_sql_text_from(server_t *s, client_t *c, const char *sql, int resumable)
+{
+    size_t n, i, end, next, start;
+    int ok, copying, any, implicit, count, resuming;
     char words[3][32];
     n = strlen(sql);
-    /* Several statements outside a block: one implicit transaction, unless
-     * one of them is transaction control. */
-    count = 0;
-    implicit = 1;
-    for (i = 0; i < n; i = next) {
-        next = statement_end(sql, n, i, &end);
-        if (skip_space(sql, end, i) == end) continue;
-        count++;
-        first_words(sql + i, end - i, words);
-        {
-            size_t where;
-            int direction;
-            if (controls_transaction(words) || copy_target(sql + i, end - i, &where, &direction)) implicit = 0;
+    /* c->resume: the statement's offset + 1, 0 for a new query. */
+    resuming = resumable && c->resume;
+    start = resuming ? c->resume - 1 : 0;
+    c->resume = 0;
+    if (resuming) implicit = c->implicit_open;
+    else if (one_statement(sql, n)) implicit = 0;
+    else {
+        /* Several statements outside a block: one implicit transaction,
+         * unless one of them is transaction control. */
+        count = 0;
+        implicit = 1;
+        for (i = 0; i < n; i = next) {
+            next = statement_end(sql, n, i, &end);
+            if (skip_space(sql, end, i) == end) continue;
+            count++;
+            first_words(sql + i, end - i, words);
+            {
+                size_t where;
+                int direction;
+                if (controls_transaction(words) || copy_target(sql + i, end - i, &where, &direction)) implicit = 0;
+            }
+        }
+        implicit = implicit && count > 1 && !db_in_transaction(s->db);
+        if (implicit) {
+            db_stmt_t *begin_stmt;
+            if (db_prepare(s->db, "BEGIN", &begin_stmt) == DB_OK) {
+                (void)db_execute(begin_stmt);
+                db_finalize(begin_stmt);
+            }
         }
     }
-    implicit = implicit && count > 1 && !db_in_transaction(s->db);
-    if (implicit) {
-        db_stmt_t *begin_stmt;
-        if (db_prepare(s->db, "BEGIN", &begin_stmt) == DB_OK) {
-            (void)db_execute(begin_stmt);
-            db_finalize(begin_stmt);
-        }
-    }
-    any = 0;
+    any = resuming;
     ok = 1;
-    for (i = 0; i < n && ok; i = next) {
+    for (i = start; i < n && ok; i = next) {
         char *one;
         next = statement_end(sql, n, i, &end);
         if (skip_space(sql, end, i) == end) continue;
@@ -2116,8 +2211,15 @@ static int run_sql_text(server_t *s, client_t *c, const char *sql)
             c->closing = 1;
             return 0;
         }
-        ok = simple_statement(s, c, one, sql + next, &copying);
+        ok = simple_statement(s, c, one, sql + next, &copying, resumable);
         free(one);
+        if (ok < 0) {
+            /* Waits for another transaction: again from here, later. */
+            c->resume = i + 1;
+            c->implicit_open = implicit;
+            settle_owner(s, c);
+            return 1;
+        }
         if (copying) return 1;
     }
     if (implicit) {
@@ -2589,6 +2691,23 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
     }
     if (!p->started) {
         status = db_execute(p->stmt);
+        if (status == DB_BUSY) {
+            int wait;
+            /* Another transaction holds a row it needs: the Execute runs
+             * again once that one ends; a deadlock fails it. */
+            wait = must_wait(s, c);
+            if (wait > 0) {
+                settle_owner(s, c);
+                return;
+            }
+            if (wait < 0) {
+                statement_failed(s, c);
+                c->skipping = 1;
+                p->done = 1;
+                settle_owner(s, c);
+                return;
+            }
+        }
         if (status != DB_OK && stale(s->db) && !p->own) {
             /* The catalog changed under it: prepare again and rebind. */
             send_db_error(s, c, sql);
@@ -2778,11 +2897,12 @@ static void release_held(client_t *c)
 static int handle_messages(server_t *s, client_t *c, int *budget)
 {
     while (*budget > 0 && !c->closing) {
-        size_t available, length, header;
+        size_t available, length, header, start;
         const unsigned char *p;
         int type;
-        /* Another connection holds the database: only startup goes on. */
-        if (s->owner && s->owner != c && !c->startup) return 1;
+        /* Another connection holds the database, or a transaction this one
+         * waits for is open: only startup goes on. */
+        if (!c->startup && ((s->owner && s->owner != c) || c->waits_for)) return 1;
         available = c->in.used - c->consumed;
         p = c->in.data + c->consumed;
         header = c->startup ? 4 : 5;
@@ -2802,10 +2922,15 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
             c->consumed += length;
             continue;
         }
+        start = c->consumed;
         c->consumed += length + 1;
         p += 5;
         length -= 4;
-        use_session(s, c);
+        if (!use_session(s, c)) {
+            /* Its transaction could not come back (memory): later. */
+            c->consumed = start;
+            return 1;
+        }
         if (c->copy) {
             /* COPY FROM STDIN: its data, its end or its failure. */
             if (type == 'd') {
@@ -2830,7 +2955,7 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
                 break;
             }
             close_open_portals(c);
-            if (!run_sql_text(s, c, sql)) ready(s, c);
+            if (!run_sql_text_from(s, c, sql, 1)) ready(s, c);
             free(sql);
             break;
         }
@@ -2842,7 +2967,7 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
         case 'H': break;
         case 'S':
             c->skipping = 0;
-            if (!db_in_transaction(s->db) || s->owner != c) close_open_portals(c);
+            if (!db_in_transaction(s->db)) close_open_portals(c);
             settle_owner(s, c);
             ready(s, c);
             break;
@@ -2853,6 +2978,14 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
             send_error_fields(c, "FATAL", "08P01", "invalid frontend message type", 0);
             c->closing = 1;
             break;
+        }
+        if (c->busy) {
+            /* A statement waits for another transaction: the message is
+             * read again when that one ends. */
+            c->busy = 0;
+            c->consumed = start;
+            if (!db_sync_owed(s->db)) release_held(c);
+            return 1;
         }
         /* With no sync owed, a reply needs no wait. */
         if (!db_sync_owed(s->db)) release_held(c);
@@ -2973,10 +3106,13 @@ static void free_client(server_t *s, client_t *c)
         free_statement(s, st);
     }
     if (c->session) {
+        /* Away from its session (its transaction parks there), which then
+         * goes with its transaction. */
         if (s->owner == NULL) (void)db_session_use(s->db, NULL);
         if (db_session_free(s->db, c->session) != DB_OK && s->options.verbose)
             fprintf(stderr, "dsadb: connection %ld: session still in use\n", c->pid);
     }
+    wake_waiters(s, c);
     while (c->channel_count) free(c->channels[--c->channel_count]);
     free(c->channels);
     free(c->pending.data);
@@ -3112,14 +3248,15 @@ int db_serve(db_t *db, const db_server_options_t *options)
             if (c->out.used && !flush_client(c)) c->closing = 2;
         }
         /* Idle in a transaction block too long: rolled back and closed. */
-        if (server.owner && server.options.idle_transaction_ms > 0 &&
-            (time(NULL) - server.owner->active) * 1000L >= server.options.idle_transaction_ms) {
-            c = server.owner;
-            send_error_fields(c, "FATAL", "25P03", "terminating connection due to idle-in-transaction timeout", 0);
-            release_held(c);
-            (void)flush_client(c);
-            c->closing = 2;
-        }
+        if (server.options.idle_transaction_ms > 0)
+            for (c = server.clients; c; c = c->next) {
+                if ((c != server.owner && !c->in_transaction) || c->waits_for || c->closing) continue;
+                if ((time(NULL) - c->active) * 1000L < server.options.idle_transaction_ms) continue;
+                send_error_fields(c, "FATAL", "25P03", "terminating connection due to idle-in-transaction timeout", 0);
+                release_held(c);
+                (void)flush_client(c);
+                c->closing = 2;
+            }
         for (at = &server.clients; *at; ) {
             c = *at;
             if (c->closing == 2 || (c->closing == 1 && !c->out.used)) {
@@ -3147,6 +3284,8 @@ int db_serve(db_t *db, const db_server_options_t *options)
             fds[n].events = (short)((c->closing ? 0 : POLLIN) | (c->out.used ? POLLOUT : 0));
             fds[n].revents = 0;
         }
+        if (server.woken) pending = 1;
+        server.woken = 0;
         if (poll(fds, (nfds_t)n, pending ? 0 : 1000) < 0 && errno != EINTR) break;
         n = (size_t)server.listener_count;
         for (c = server.clients; c; c = c->next, n++) {

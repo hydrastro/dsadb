@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "1.4.0"
+#define DB_VERSION "1.5.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -236,15 +236,30 @@ const char *db_version(void);
  * value it does not take. out receives SHOW's text. */
 db_status_t db_set_setting(db_t *db, const char *name, const char *value);
 db_status_t db_get_setting(db_t *db, const char *name, char *out, size_t size);
-/* Sessions: one database serving several connections in turn. A session
- * keeps what SET, SET TIME ZONE, SET SCHEMA, SET SESSION AUTHORIZATION,
- * SET ROLE, PREPARE and DECLARE CURSOR leave for later statements; use
- * switches between transactions (DB_STATE inside one), NULL back to the
- * handle's own. Free sessions before closing the handle. */
+/* Sessions: one database serving several connections. A session keeps
+ * what SET, SET TIME ZONE, SET SCHEMA, SET SESSION AUTHORIZATION, SET
+ * ROLE, PREPARE and DECLARE CURSOR leave for later statements, and its
+ * open transaction: use parks the current session's transaction (READ
+ * COMMITTED: its row changes leave the tables while others run, and the
+ * rows it wrote stay locked) and brings the other session's back. A
+ * transaction that cannot park (one that changed the schema or a table
+ * with foreign keys, REPEATABLE READ or SERIALIZABLE, more than 1,024
+ * rows, an open cursor) keeps the database: use fails with DB_BUSY. A
+ * statement that would change a row a parked transaction locked, or add
+ * a key one of its rows holds, is undone and fails with DB_BUSY (55P03):
+ * db_lock_holder names the session to wait for, after whose COMMIT or
+ * ROLLBACK the statement can run again. While transactions are parked,
+ * schema changes wait for them the same way. NULL is the handle's own
+ * session. Freeing a session rolls back its parked transaction. */
 typedef struct db_session db_session_t;
 db_status_t db_session_new(db_t *db, db_session_t **out);
 db_status_t db_session_use(db_t *db, db_session_t *session);
 db_status_t db_session_free(db_t *db, db_session_t *session);
+db_session_t *db_lock_holder(db_t *db);
+/* The current session's transaction cannot park (see above); 0 outside one. */
+int db_session_pinned(db_t *db);
+/* A session (not the current one) has a parked transaction. */
+int db_session_in_transaction(const db_session_t *session);
 const char *db_status_name(db_status_t status);
 /* The SQLSTATE class a status reports when no message refines it. */
 const char *db_status_sqlstate(db_status_t status);

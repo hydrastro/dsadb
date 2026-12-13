@@ -6203,6 +6203,7 @@ static int begin_implicit(db_t *db)
     if (db->transaction) return 0;
     db->transaction = 1;
     db->transaction_serial++;
+    db->pinned = db->doomed = 0;
     return 1;
 }
 
@@ -7758,12 +7759,51 @@ static void count_reads(db_stmt_t *stmt)
     }
 }
 
+/* Statements whose rows other sessions' parked transactions may hold. */
+static int writes_rows(const db_stmt_t *stmt)
+{
+    return stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE || stmt->kind == ST_MERGE;
+}
+
+/* A transaction whose changes could not return after it parked
+ * (concurrency.c): ROLLBACK ends it; COMMIT ends it as a rollback, with
+ * the error; anything else fails. DB_DONE: ROLLBACK, to run. */
+static db_status_t doomed_statement(db_stmt_t *stmt)
+{
+    db_t *db;
+    db = stmt->db;
+    if (stmt->kind == ST_ROLLBACK) return DB_DONE;
+    if (stmt->kind == ST_COMMIT) {
+        db_undo_to(db, 0);
+        ds_vec_clear(&db->savepoints);
+        db->transaction = 0;
+        db->read_only = 0;
+        db->doomed = 0;
+        db_settings_end(db, 0);
+    }
+    return db_fail_state(db, "40001", DB_CONSTRAINT, 0,
+                         "could not serialize access due to concurrent update; the transaction must roll back");
+}
+
 db_status_t db_execute(db_stmt_t *stmt)
 {
     db_status_t status;
     db_cursor_t *moved;
-    size_t position;
+    size_t position, mark;
+    int implicit;
+    db_t *db;
     if (!stmt) return execute_statement(stmt);
+    db = stmt->db;
+    /* Beside other sessions' parked transactions (concurrency.c). */
+    if (db->transaction && db->doomed && !db->execute_depth) {
+        status = doomed_statement(stmt);
+        if (status != DB_DONE) return status;
+    }
+    if (db->parked && !db_txn_concurrent(stmt)) {
+        db->lock_holder = db_txn_any_parked(db);
+        return db_fail_state(db, "55P03", DB_BUSY, 0, "waits for other sessions' transactions to end");
+    }
+    db->lock_holder = NULL;
     if (!stmt->db->function_depth && (stmt->db->progress_interval || stmt->db->settings[DB_SETTING_STATEMENT_TIMEOUT])) {
         /* statement_timeout counts from here (clock() only when it is set:
          * it is a system call). */
@@ -7788,6 +7828,10 @@ db_status_t db_execute(db_stmt_t *stmt)
         }
     }
     if (!stmt->db->transaction && !stmt->db->execute_depth) stmt->db->version_time_set = 0;
+    /* A write beside parked transactions runs in a transaction of its
+     * own, so a conflict can undo it. */
+    implicit = db->parked && !db->execute_depth && writes_rows(stmt) && begin_implicit(db);
+    mark = ds_vec_size(&db->journal);
     stmt->db->execute_depth++;
     if (stmt->kind == ST_ROLLBACK || stmt->kind == ST_ROLLBACK_TO) {
         stmt->db->memory_reserve++;
@@ -7795,6 +7839,10 @@ db_status_t db_execute(db_stmt_t *stmt)
         stmt->db->memory_reserve--;
     } else status = execute_profiled(stmt);
     stmt->db->execute_depth--;
+    if (status == DB_OK && db->parked && !db->execute_depth && db->transaction && writes_rows(stmt) &&
+        ds_vec_size(&db->journal) > mark)
+        status = db_txn_conflicts(db, mark);
+    if (implicit) status = end_implicit(db, 1, 0, status);
     if (status != DB_OK && moved) moved->position = position;
     /* The mode SET TRANSACTION chose lasts for one transaction: an
      * autocommit statement that would start one (4.41.1) uses it up;
@@ -8282,7 +8330,9 @@ static db_change_t *insert_to_extend(db_t *db, db_table_t *t, size_t position)
     db_change_t *last;
     size_t n;
     n = DB_VSIZE(&db->journal);
-    if (!n) return NULL;
+    /* Beside parked transactions each statement keeps a change of its
+     * own, which a conflict undoes (concurrency.c). */
+    if (!n || db->parked) return NULL;
     if (DB_VSIZE(&db->savepoints) &&
         ((db_savepoint_t *)DB_VDATA(&db->savepoints) + DB_VSIZE(&db->savepoints) - 1)->change_count > n - 1)
         return NULL;

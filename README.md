@@ -1,4 +1,4 @@
-# DSA DB 1.4.0
+# DSA DB 1.5.0
 
 An embedded relational database in strict C89, built on
 [hydrastro/dsa](https://github.com/hydrastro/dsa): one library that keeps
@@ -69,6 +69,48 @@ shared snapshot for parallel reads. For remote hosts, see the [network
 benchmark guide](bench/network/README.md).
 
 ## Features
+
+### Transactions side by side: READ COMMITTED
+
+Sessions (`db_session_new`, `db_session_use`, and every connection of
+`dsadb --serve`) run their transactions side by side. While another
+session runs, an open transaction is parked: its changes leave the tables
+(its inserted rows' slots stay as holes, keeping their row ids) and wait
+in its session, so the others read the committed rows, and its changes
+come back, in order, when its session runs again. A statement therefore
+sees what was committed when it began, and its own transaction's
+changes: PostgreSQL's default, READ COMMITTED.
+
+What a parked transaction wrote stays its own until it ends. A statement
+that would update or delete a row it updated or deleted, or add a key
+one of the rows it wrote holds (a primary key or UNIQUE key, any version
+it wrote), is undone and fails with DB_BUSY, SQLSTATE 55P03, and
+`db_lock_holder` names the session to wait for; the server waits and
+runs the statement again after that transaction's COMMIT or ROLLBACK, as
+PostgreSQL's row locks do. Two transactions waiting for each other: the
+second to ask fails with 40P01 (deadlock detected) and the other goes on.
+A statement outside a transaction that writes beside parked ones runs in
+a transaction of its own, so it can be checked and undone.
+
+Some transactions keep the database until they end, the other sessions
+waiting (`db_session_use` fails with DB_BUSY): REPEATABLE READ and
+SERIALIZABLE ones (`BEGIN ISOLATION LEVEL ...`), which see no other
+commit; one that changed the schema, ran `LOCK TABLE`, or wrote a table
+that foreign keys or WITHOUT OVERLAPS keys involve; one of more than
+1,024 rows; one with an open cursor; any in a database with assertions.
+While transactions are parked, statements that change the schema wait
+for them. A transaction whose changes could not come back (a key taken
+meanwhile, which the holds prevent) is doomed: its statements fail with
+40001 until ROLLBACK.
+
+The live store logs commits that overlapped: a transaction that commits
+while another, begun earlier, still holds slots before its own logs them
+as holes, which the other's commit fills; replay gives back the same rows
+in the same slot order (`tests/concurrency.py` checks every statement
+against a model of the committed rows and each session's changes, and
+the slot order after reopening). pgbench's TPC-B with four clients went
+from 2,658 to 4,338 transactions per second against PostgreSQL's 3,338
+(see [the server](#a-server-postgresqls-protocol-dsadb---serve)).
 
 ### Column mirrors: aggregates a column at a time
 
@@ -173,10 +215,16 @@ STDOUT` (psql's `\copy`, pgbench's loading, psycopg's `copy()`) work.
 
 One thread serves every connection. Each connection has a session of its
 own (`db_session_new`/`db_session_use`): its SETs, time zone, schema,
-user and role, PREPAREd statements and cursors. A connection in a
-transaction block, or reading a result it suspended, holds the database
-until it ends, the others waiting; `--idle-transaction-timeout MS` rolls
-back and closes one that idles in a block. Commits run with their sync
+user and role, PREPAREd statements, cursors and open transaction.
+Transaction blocks run side by side, READ COMMITTED as PostgreSQL's
+default (see [Transactions side by
+side](#transactions-side-by-side-read-committed)): a statement that needs
+a row another open block wrote waits for that block's end, a deadlock
+fails one of the two (40P01), and a simple query whose second statement
+waits resumes there. A SERIALIZABLE or REPEATABLE READ block, one that
+changed the schema, and a connection reading a result it suspended hold
+the database until they end; `--idle-transaction-timeout MS` rolls back
+and closes a connection that idles in a block. Commits run with their sync
 owed (`db_set_group_commit`) and one `db_sync` pays for all the commits
 of a round, whose replies wait for it: group commit. `--host`, `--port`,
 `--socket-dir`, `--no-tcp`, `--no-socket` and `--max-connections` place
@@ -184,20 +232,26 @@ it; a server's database may use half the machine's memory unless
 `--memory-limit` says otherwise. Authentication is trust and there is no
 TLS (an SSLRequest is answered N): serve it on a trusted network.
 
-pgbench against PostgreSQL 16 (both on this 2-core VM, pgbench there
-too, scale 1, 5 s runs, transactions per second):
+pgbench against PostgreSQL 16 (1.5.0; both on this 2-core VM, pgbench
+there too, scale 1, live and durable, the median of three 5 s runs,
+transactions per second):
 
 | workload | clients | DSA DB | PostgreSQL 16 |
 | --- | --- | --- | --- |
-| select-only (`-S`) | 1 / 4 / 16 | 20,818 / 47,599 / 73,803 | 11,749 / 46,763 / 49,786 |
-| select-only, prepared (`-S -M prepared`) | 1 / 4 | 23,936 / 68,439 | 18,479 / 67,412 |
-| one-row UPDATE, autocommit, durable | 1 / 4 / 16 | 6,062 / 13,341 / 17,136 | 4,721 / 11,876 / 16,214 |
-| TPC-B (`BEGIN`, five statements, `END`) | 1 / 4 / 16 | 1,857 / 2,176 / 2,152 | 1,569 / 3,105 / 1,688 |
+| TPC-B (`BEGIN`, five statements, `END`) | 1 / 4 / 16 | 2,464 / 4,338 / 3,027 | 2,119 / 3,338 / 2,483 |
+| TPC-B, prepared (`-M prepared`) | 1 / 4 / 16 | 2,888 / 4,814 / 4,064 | 2,496 / 3,876 / 2,789 |
+| simple update (`-N`: no hot rows) | 1 / 4 / 16 | 3,277 / 6,477 / 8,545 | 2,811 / 7,111 / 7,922 |
+| select-only (`-S`) | 1 / 4 / 16 | 22,891 / 60,497 / 83,791 | 17,091 / 93,928 / 67,136 |
 
-TPC-B with four clients is the one loss: a transaction block holds the
-database through its clients' round trips, where PostgreSQL's row locks
-let other transactions run. Concurrent transactions are the next step of
-the [roadmap](docs/roadmap.md).
+Before 1.5 a transaction block held the database through its client's
+round trips, and TPC-B with four clients lost: 1.4.1's server, measured
+the same day, ran 2,658 transactions per second there, and 3,580 of the
+simple update. Two losses remain, both at four clients with no row that
+every transaction writes: PostgreSQL's four processes use both of the
+machine's cores, where one thread serves every DSA DB connection (with
+sixteen clients PostgreSQL's processes contend, and DSA DB leads again).
+Reading and writing on more than one core is on the
+[roadmap](docs/roadmap.md).
 
 ### Settings: SET, SHOW and RESET of what the engine trades off
 

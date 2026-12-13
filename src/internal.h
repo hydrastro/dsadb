@@ -1429,6 +1429,18 @@ struct db {
      * limit by DB_MEMORY_RESERVE: a transaction that filled the budget
      * can still end. */
     int memory_reserve;
+    /* concurrency.c: transactions parked in sessions (their owners), the
+     * slots they updated or deleted (row_lock_t to owner), the keys of the
+     * rows they wrote (key_hold_t), and the owner a DB_BUSY statement
+     * waits for. The open transaction is pinned when it cannot park, and
+     * doomed when its changes could not return. */
+    size_t parked;
+    ds_vec_t parked_owners;
+    ds_swiss_map_t row_locks;
+    ds_vec_t key_holds;
+    int row_locks_ready;
+    const void *lock_holder;
+    int pinned, doomed;
     int transaction;
     int read_only;                  /* The open transaction is READ ONLY. */
     unsigned long transaction_serial; /* Counts BEGINs; scopes SET CONSTRAINTS. */
@@ -1865,6 +1877,7 @@ struct db_stmt {
     char *index_parts_text;
     size_t index_expr_begin, index_expr_end, index_parts_count;
     int access_mode;               /* START/SET TRANSACTION: 1 READ ONLY, 2 READ WRITE */
+    int isolation;                 /* ... ISOLATION LEVEL: 1 READ [UN]COMMITTED, 2 REPEATABLE READ, 3 SERIALIZABLE */
     int session_modes;             /* SET SESSION CHARACTERISTICS AS TRANSACTION. */
     int zone_minutes;              /* SET TIME ZONE. */
     char *prepare_name;            /* PREPARE and DEALLOCATE (NULL: ALL). */
@@ -2449,6 +2462,17 @@ db_status_t db_columnar_mask(db_stmt_t *s, const size_t *columns, size_t count, 
 int db_columnar_range(db_stmt_t *s, size_t column, long *low, long *high, size_t *count);
 void *db_columnar_scratch(db_stmt_t *s, size_t bytes);
 void db_release_mirrors(db_t *db);
+/* concurrency.c */
+int db_txn_parkable(db_t *db);
+db_status_t db_txn_park(db_t *db, const void *owner);
+db_status_t db_txn_unpark(db_t *db, const void *owner);
+void db_txn_discard(db_t *db, ds_vec_t *journal);
+void db_txn_forget(db_t *db, const void *owner, ds_vec_t *journal);
+db_status_t db_txn_conflicts(db_t *db, size_t mark);
+int db_txn_concurrent(const db_stmt_t *stmt);
+const void *db_txn_any_parked(db_t *db);
+void db_txn_close(db_t *db);
+int db_unique_same_key(const db_table_t *t, const db_value_t *a, const db_value_t *b);
 #define DB_MEMORY_RESERVE 262144UL
 size_t db_memory_room(const db_t *db);
 int db_ends_transaction(const char *sql);

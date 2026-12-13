@@ -15346,17 +15346,22 @@ static void read_query(parser_t *p)
 }
 
 /* Transaction modes: ISOLATION LEVEL ..., READ ONLY | READ WRITE and
- * [NOT] DEFERRABLE, comma separated. Every level is accepted: one writer
- * at a time makes each transaction serializable. */
+ * [NOT] DEFERRABLE, comma separated. A transaction of one session is
+ * serializable; beside other sessions' transactions, READ COMMITTED parks
+ * while they run, and REPEATABLE READ and SERIALIZABLE keep the database
+ * (concurrency.c). */
 static void transaction_modes(parser_t *p)
 {
     while (p->status == DB_OK && p->token != TK_END && p->token != TK_SEMI) {
         if (take_keyword(p, "isolation")) {
             expect_keyword(p, "level");
-            if (take_keyword(p, "serializable")) {}
-            else if (take_keyword(p, "repeatable")) expect_keyword(p, "read");
-            else if (take_keyword(p, "read")) {
+            if (take_keyword(p, "serializable")) p->stmt->isolation = 3;
+            else if (take_keyword(p, "repeatable")) {
+                expect_keyword(p, "read");
+                p->stmt->isolation = 2;
+            } else if (take_keyword(p, "read")) {
                 if (!take_keyword(p, "committed")) expect_keyword(p, "uncommitted");
+                p->stmt->isolation = 1;
             } else { parse_fail(p, DB_SYNTAX, "expected an isolation level"); return; }
         } else if (take_keyword(p, "read")) {
             if (take_keyword(p, "only")) p->stmt->access_mode = 1;

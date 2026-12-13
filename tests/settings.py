@@ -356,13 +356,19 @@ def killed(module_path, dsadb, root):
         child = subprocess.Popen([sys.executable, "-c", CHILD, module_path, directory,
                                   str(rng.choice((0, 4, 16, 1024)))],
                                  stdout=subprocess.PIPE, text=True)
+        # Killed after a number of acknowledged commits, not after a time:
+        # a slow machine (a loaded build sandbox, a disk whose syncs take
+        # milliseconds) commits as many before the kill, which then lands
+        # at a random point of the commits that follow.
+        target = rng.randint(12, 80)
         acknowledged = -1
-        deadline = time.time() + rng.uniform(0.2, 0.8)
-        while time.time() < deadline:
+        deadline = time.time() + 300
+        while acknowledged < target and time.time() < deadline:
             line = child.stdout.readline()
             if not line:
                 break
             acknowledged = int(line)
+        time.sleep(rng.uniform(0, 0.02))
         os.kill(child.pid, signal.SIGKILL)
         child.wait()
         for line in child.stdout:

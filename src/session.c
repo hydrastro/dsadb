@@ -1,9 +1,10 @@
 /* Sessions: what a connection keeps between its statements (SET's values,
  * the time zone, the access mode, the schema, the user and role, PREPARE's
- * names and the cursors), so one database serves several connections in
- * turn, as dsadb --serve does. The handle's own state is a session too:
- * the one db_session_use(db, NULL) returns to. Temporary tables stay the
- * database's. */
+ * names and the cursors) and its open transaction, so one database serves
+ * several connections, as dsadb --serve does. The handle's own state is a
+ * session too: the one db_session_use(db, NULL) returns to. Temporary
+ * tables stay the database's. A transaction parks in its session while
+ * another runs (concurrency.c). */
 #include "internal.h"
 
 #include <string.h>
@@ -13,6 +14,13 @@ struct db_session {
     int session_read_only, session_zone, next_access_mode, text_mode, foreign_checks_off;
     char *session_user, *session_role, *session_schema;
     ds_vec_t prepared, cursors;
+    /* Its transaction, parked: its changes out of the tables. */
+    int transaction, read_only, doomed;
+    ds_vec_t journal, savepoints;
+    unsigned settings_changed;
+    long settings_before[DB_SETTING_COUNT], settings_after[DB_SETTING_COUNT];
+    db_temporal_t version_time;
+    int version_time_set;
 };
 
 /* A session as a new connection's: the settings' defaults, no SETs. */
@@ -23,6 +31,8 @@ static void blank(db_t *db, db_session_t *s)
     for (i = 0; i < DB_SETTING_COUNT; i++) s->settings[i] = db_setting_default(i);
     ds_vec_init(&s->prepared, sizeof(db_prepared_t), &db->context);
     ds_vec_init(&s->cursors, sizeof(db_cursor_t *), &db->context);
+    ds_vec_init(&s->journal, sizeof(db_change_t), &db->context);
+    ds_vec_init(&s->savepoints, sizeof(db_savepoint_t), &db->context);
 }
 
 db_status_t db_session_new(db_t *db, db_session_t **out)
@@ -72,20 +82,67 @@ static void load(db_t *db, db_session_t *s)
     ds_vec_init(&s->cursors, sizeof(db_cursor_t *), &db->context);
 }
 
+/* The open transaction (parked) moves into s; the handle has none. */
+static void save_transaction(db_t *db, db_session_t *s)
+{
+    s->transaction = db->transaction;
+    s->read_only = db->read_only;
+    s->doomed = db->doomed;
+    ds_vec_destroy(&s->journal);
+    ds_vec_destroy(&s->savepoints);
+    s->journal = db->journal;
+    s->savepoints = db->savepoints;
+    ds_vec_init(&db->journal, sizeof(db_change_t), &db->context);
+    ds_vec_init(&db->savepoints, sizeof(db_savepoint_t), &db->context);
+    s->settings_changed = db->settings_changed;
+    memcpy(s->settings_before, db->settings_before, sizeof(s->settings_before));
+    memcpy(s->settings_after, db->settings_after, sizeof(s->settings_after));
+    s->version_time = db->version_time;
+    s->version_time_set = db->version_time_set;
+    db->transaction = db->read_only = db->doomed = db->pinned = 0;
+    db->settings_changed = 0;
+    db->version_time_set = 0;
+}
+
+static void load_transaction(db_t *db, db_session_t *s)
+{
+    db->transaction = s->transaction;
+    db->read_only = s->read_only;
+    db->doomed = s->doomed;
+    db->pinned = 0;
+    ds_vec_destroy(&db->journal);
+    ds_vec_destroy(&db->savepoints);
+    db->journal = s->journal;
+    db->savepoints = s->savepoints;
+    ds_vec_init(&s->journal, sizeof(db_change_t), &db->context);
+    ds_vec_init(&s->savepoints, sizeof(db_savepoint_t), &db->context);
+    db->settings_changed = s->settings_changed;
+    memcpy(db->settings_before, s->settings_before, sizeof(db->settings_before));
+    memcpy(db->settings_after, s->settings_after, sizeof(db->settings_after));
+    db->version_time = s->version_time;
+    db->version_time_set = s->version_time_set;
+    s->transaction = s->read_only = s->doomed = 0;
+    s->settings_changed = 0;
+    s->version_time_set = 0;
+}
+
 static int same_text(const char *a, const char *b)
 {
     return a == b || (a && b && !strcmp(a, b));
 }
 
-/* Makes session (NULL: the handle's own) the one statements run in. Not
- * inside a transaction: its changes belong to the session that began it. */
+/* Makes session (NULL: the handle's own) the one statements run in. An
+ * open transaction parks in the session that leaves, unless it cannot
+ * (DB_BUSY); the arriving session's parked transaction returns. */
 db_status_t db_session_use(db_t *db, db_session_t *session)
 {
     db_session_t *from, *to;
+    db_status_t status;
     if (!db) return DB_ERROR;
     db_clear_error(db);
     if (session == db->current_session) return DB_OK;
-    if (db->transaction) return db_fail(db, DB_STATE, 0, "a session changes only between transactions");
+    if (db->transaction && !db_txn_parkable(db))
+        return db_fail_state(db, "55P03", DB_BUSY, 0, "another session's transaction holds the database until it ends");
     if (!db->home_session) {
         db->home_session = (db_session_t *)db_alloc(db, sizeof(*db->home_session));
         if (!db->home_session) return db_alloc_error(db);
@@ -93,11 +150,18 @@ db_status_t db_session_use(db_t *db, db_session_t *session)
     }
     from = db->current_session ? db->current_session : db->home_session;
     to = session ? session : db->home_session;
+    if (db->transaction) {
+        status = db_txn_park(db, from);
+        if (status != DB_OK) return status;
+    }
     ds_vec_destroy(&from->prepared);
     ds_vec_destroy(&from->cursors);
     save(db, from);
+    save_transaction(db, from);
     load(db, to);
+    load_transaction(db, to);
     db->current_session = session;
+    if (db->transaction) (void)db_txn_unpark(db, to);
     /* Statements resolve names and privileges again under another schema
      * or user; PREPARE's names are another set. */
     if (!same_text(from->session_schema, db->session_schema) || !same_text(from->session_user, db->session_user) ||
@@ -112,6 +176,9 @@ db_status_t db_session_use(db_t *db, db_session_t *session)
 static void release(db_t *db, db_session_t *s)
 {
     ds_vec_t keep;
+    if (s->transaction) db_txn_forget(db, s, &s->journal);
+    ds_vec_destroy(&s->journal);
+    ds_vec_destroy(&s->savepoints);
     while (ds_vec_size(&s->prepared)) {
         db_prepared_t entry;
         ds_vec_pop(&s->prepared, &entry);
@@ -129,7 +196,18 @@ static void release(db_t *db, db_session_t *s)
     db_free(db, s);
 }
 
-/* Frees a session the handle is not using. */
+int db_session_pinned(db_t *db)
+{
+    return db && db->transaction && !db_txn_parkable(db);
+}
+
+int db_session_in_transaction(const db_session_t *session)
+{
+    return session && session->transaction;
+}
+
+/* Frees a session the handle is not using; its parked transaction rolls
+ * back. */
 db_status_t db_session_free(db_t *db, db_session_t *session)
 {
     if (!db) return DB_ERROR;
@@ -147,9 +225,14 @@ void db_sessions_close(db_t *db)
     if (db->current_session) {
         db->transaction = 0;
         (void)db_session_use(db, NULL);
+        /* The handle's own transaction, parked meanwhile, ends too. */
+        db_undo_to(db, 0);
+        ds_vec_clear(&db->savepoints);
+        db->transaction = 0;
     }
     if (db->home_session) {
         release(db, db->home_session);
         db->home_session = NULL;
     }
+    db_txn_close(db);
 }

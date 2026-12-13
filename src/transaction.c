@@ -23,12 +23,21 @@ void db_undo_to(db_t *db, size_t count)
     db_table_t *t;
     db_row_slot_t slot;
     db_key_t key;
+    size_t n;
     int domains, resolved;
     domains = resolved = 0;
-    /* Undone grants and roles: what the cache holds may be gone. */
-    if (ds_vec_size(&db->journal) > count) {
-        db_auth_changed(db);
-        db->ddl_serial++;
+    /* Undone grants and roles (rows of hidden tables) or schema changes:
+     * what the caches hold may be gone. Rows of the user's tables alone
+     * change neither. */
+    for (n = count; n < ds_vec_size(&db->journal); n++) {
+        const db_change_t *e;
+        e = (const db_change_t *)ds_vec_at(&db->journal, n);
+        if ((e->kind != ST_INSERT && e->kind != ST_UPDATE && e->kind != ST_DELETE) || !e->table ||
+            e->table->name[0] == '.') {
+            db_auth_changed(db);
+            db->ddl_serial++;
+            break;
+        }
     }
     while (ds_vec_size(&db->journal) > count) {
         ds_vec_pop(&db->journal, &entry);
@@ -65,14 +74,35 @@ void db_undo_to(db_t *db, size_t count)
         } else if (entry.kind == ST_UPDATE || entry.kind == ST_DELETE) {
             (void)db_apply_edits(db, &entry, 1);
         } else if (entry.kind == ST_INSERT) {
-            while (ds_vec_size(&t->rows) > entry.first) {
+            size_t end;
+            end = entry.first + (entry.count ? entry.count : ds_vec_size(&entry.items));
+            if (ds_vec_size(&t->rows) > end && end > entry.first) {
+                /* Slots of other sessions' transactions follow (concurrency.c):
+                 * these become holes and keep their ids. */
+                size_t p;
+                for (p = entry.first; p < end; p++) {
+                    db_row_slot_t *held;
+                    held = db_slot(t, p);
+                    if (!held->row) continue;
+                    if (t->primary != DB_NONE) {
+                        db_primary_key(&held->row[t->primary], &key);
+                        db_keymap_remove(&t->index, &key, NULL);
+                    }
+                    db_unique_remove(t, held->row, p);
+                    db_row_destroy(db, held->row, ds_vec_size(&t->columns));
+                    held->row = NULL;
+                    t->holes++;
+                }
+                t->write_serial++;
+            } else while (ds_vec_size(&t->rows) > entry.first) {
                 ds_vec_pop(&t->rows, &slot);
                 t->last_id--;
-                if (t->primary != DB_NONE) {
+                if (t->primary != DB_NONE && slot.row) {
                     db_primary_key(&slot.row[t->primary],&key);
                     db_keymap_remove(&t->index, &key, NULL);
                 }
                 if (slot.row) db_unique_remove(t, slot.row, ds_vec_size(&t->rows));
+                else if (t->holes) t->holes--;
                 db_row_destroy(db, slot.row, ds_vec_size(&t->columns));
             }
         }
@@ -170,6 +200,7 @@ static void chain(db_t *db, int read_only)
     db->transaction = 1;
     db->transaction_serial++;
     db->read_only = read_only;
+    db->pinned = db->doomed = 0;
 }
 
 db_status_t db_control(db_stmt_t *stmt)
@@ -191,6 +222,10 @@ db_status_t db_control(db_stmt_t *stmt)
         if (db->transaction) return db_fail(db, DB_STATE, 0, "transaction already active");
         db->transaction = 1;
         db->transaction_serial++;
+        db->doomed = 0;
+        /* REPEATABLE READ and SERIALIZABLE see no other session's commit:
+         * the transaction keeps the database (concurrency.c). */
+        db->pinned = stmt->isolation >= 2;
         db->read_only = stmt->access_mode ? stmt->access_mode == 1 :
                         db->next_access_mode ? db->next_access_mode == 1 : db->session_read_only;
         db->next_access_mode = 0;
@@ -233,9 +268,11 @@ db_status_t db_control(db_stmt_t *stmt)
         return DB_OK;
     }
     if (stmt->kind == ST_LOCK) {
-        /* PostgreSQL's LOCK holds until the transaction ends: it needs one. */
+        /* PostgreSQL's LOCK holds until the transaction ends: it needs one,
+         * and keeps the database (concurrency.c). */
         if (!db->transaction && !stmt->lock_any)
             return db_fail_state(db, "25P01", DB_STATE, 0, "LOCK TABLE can only be used in transaction blocks");
+        if (db->transaction) db->pinned = 1;
         return DB_OK;
     }
     if (stmt->kind == ST_AUTHORIZATION) return db_authorization(stmt);
@@ -270,6 +307,7 @@ db_status_t db_control(db_stmt_t *stmt)
         if (ds_vec_size(&db->journal))
             return db_fail(db, DB_STATE, 0, "SET TRANSACTION must come before the transaction's first change");
         if (stmt->access_mode) db->read_only = stmt->access_mode == 1;
+        if (stmt->isolation) db->pinned = stmt->isolation >= 2;
         return DB_OK;
     }
     if (!db->transaction) return db_fail(db, DB_STATE, 0, "no active transaction");

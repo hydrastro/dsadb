@@ -22,7 +22,7 @@ programs do not change.
 | Embedded or isolated server | SQLite / PostgreSQL | `dsadb --serve` (PostgreSQL wire protocol, 1.2) or the library | embedded | 1 |
 | Row or column storage | PostgreSQL, InnoDB / DuckDB, ClickHouse | column mirrors with `SET columnar_scans` (1.4); `CREATE TABLE ... WITH (columnar)` | mirrors on | 3 |
 | Durable or fast commit | `synchronous_commit` in PostgreSQL, `synchronous` in SQLite | `SET synchronous_commit = on/off`, `wal_writer_delay` (1.2) | on | 1 |
-| Many clients, one writer | VoltDB / PostgreSQL, InnoDB | server: whole transactions in turn, group commit (1.2); snapshot readers, validated writers | serial | 1, 2 |
+| Many clients, one writer | VoltDB / PostgreSQL, InnoDB | server: group commit (1.2); READ COMMITTED blocks side by side with row locks (1.5); `BEGIN ISOLATION LEVEL SERIALIZABLE` holds the database | READ COMMITTED | 1, 2 |
 | Checkpoints inline or spread out | SQLite / PostgreSQL | `SET checkpoint_pages` (1.2); `SET checkpoint_mode = inline/incremental` | inline | 1, 3 |
 | Resident or paged data | in-memory engines / buffer pools | `buffer_pool_size` (0 keeps every row resident) | resident | 3 |
 | Rule-based or cost-based joins | written order / System R search | `SET join_reorder = on/off` | off until proven | 2 |
@@ -141,6 +141,24 @@ arrays are a cache the memory limit reclaims. Next in phase 3 for them:
 DOUBLE and DECIMAL columns, OR and IN lists, joins probing a mirrored
 table, and a mirror kept current by the writes themselves instead of
 rebuilt. The benchmark now draws its keys at random.
+
+1.5 closed phase 2's largest gap, the one benchmark the server lost:
+transactions of different sessions now run side by side. Rather than
+row versions everywhere (the design below), a transaction parks while
+another session runs: its changes leave the tables and wait in its
+session, so readers see committed rows (READ COMMITTED), and the slots
+it updated or deleted and the keys of the rows it wrote stay locked
+until it ends; a statement that touches them is undone and waits, and
+the server runs it again (deadlocks: 40P01). The live store logs the
+slots of transactions still open as holes. pgbench's TPC-B with four
+clients went from 2,658 to 4,338 transactions per second, against
+PostgreSQL's 3,338. Left in phase 2: REPEATABLE READ and SERIALIZABLE
+side by side (snapshots, then SSI's read sets; today they hold the
+database), foreign-key tables in parked transactions (key-share locks
+on parents), and the parked transaction's size limit (1,024 rows).
+Next in phase 3: more than one core (PostgreSQL's processes lead
+pgbench's select-only and simple-update runs with four clients on two
+cores).
 
 ## Design: concurrent transactions
 

@@ -16,6 +16,7 @@ Usage: server.py DSADB_CLI
 import datetime
 import decimal
 import os
+import random
 import shutil
 import socket
 import subprocess
@@ -298,34 +299,199 @@ def drivers(psycopg, server):
 
 
 def holding(psycopg, server):
-    """A transaction block holds the database: others wait for its end."""
+    """Transaction blocks run side by side (READ COMMITTED): a reader sees
+    the committed row at once; a writer of a row another open block wrote
+    waits for its end, then works on the committed row; a deadlock fails
+    one of the two (40P01); a schema change waits for the open blocks; a
+    SERIALIZABLE block holds the database; a dropped connection rolls
+    back."""
     a = psycopg.connect(server.dsn(), autocommit=True)
     b = psycopg.connect(server.dsn(), autocommit=True)
     a.execute("CREATE TABLE h (id INTEGER PRIMARY KEY, v INTEGER)")
-    a.execute("INSERT INTO h VALUES (1, 0)")
+    a.execute("INSERT INTO h VALUES (1, 0), (2, 0)")
     a.execute("BEGIN")
     a.execute("UPDATE h SET v = 1 WHERE id = 1")
+    check(b.execute("SELECT v FROM h WHERE id = 1").fetchone(), (0,), "a reader sees the committed row")
+    b.execute("UPDATE h SET v = 5 WHERE id = 2")
+    check(a.execute("SELECT v FROM h ORDER BY id").fetchall(), [(1,), (5,)], "the block sees its row and the commit")
+    done = []
+
+    def writer():
+        b.execute("UPDATE h SET v = v + 10 WHERE id = 1")
+        done.append(b.execute("SELECT v FROM h WHERE id = 1").fetchone()[0])
+
+    t = threading.Thread(target=writer)
+    t.start()
+    time.sleep(0.3)
+    check(done, [], "a writer of the same row waits")
+    a.execute("UPDATE h SET v = 2 WHERE id = 1")
+    a.execute("COMMIT")
+    t.join(10)
+    check(done, [12], "it ran after the commit, on the committed row")
+    # Each waits for the other's row: one of them fails (whichever asks
+    # second), rolls back, and the other goes on and commits.
+    a.execute("BEGIN")
+    b.execute("BEGIN")
+    a.execute("UPDATE h SET v = v + 1 WHERE id = 1")
+    b.execute("UPDATE h SET v = v + 1 WHERE id = 2")
+    errors = []
+
+    def crosses(conn, name, row):
+        try:
+            conn.execute("UPDATE h SET v = v + 1 WHERE id = %d" % row)
+            conn.execute("COMMIT")
+        except psycopg.Error as e:
+            errors.append(e.sqlstate)
+            conn.execute("ROLLBACK")
+
+    threads = [threading.Thread(target=crosses, args=(a, "a", 2)), threading.Thread(target=crosses, args=(b, "b", 1))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    check(errors, ["40P01"], "deadlock detected, one victim")
+    check(b.execute("SELECT v FROM h ORDER BY id").fetchall(), [(13,), (6,)], "the survivor committed")
+    # A schema change waits for the open block.
+    a.execute("BEGIN")
+    a.execute("UPDATE h SET v = 0 WHERE id = 1")
+    created = []
+
+    def ddl():
+        b.execute("CREATE TABLE h2 (x INTEGER)")
+        created.append(1)
+
+    t = threading.Thread(target=ddl)
+    t.start()
+    time.sleep(0.3)
+    check(created, [], "a schema change waits for open blocks")
+    a.execute("COMMIT")
+    t.join(10)
+    check(created, [1], "and runs after them")
+    # SERIALIZABLE sees no other commit: it holds the database.
+    a.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+    a.execute("UPDATE h SET v = 7 WHERE id = 2")
     seen = []
 
     def reader():
-        seen.append(b.execute("SELECT v FROM h WHERE id = 1").fetchone()[0])
+        seen.append(b.execute("SELECT v FROM h WHERE id = 2").fetchone()[0])
 
     t = threading.Thread(target=reader)
     t.start()
     time.sleep(0.3)
-    check(seen, [], "the other waits")
-    a.execute("UPDATE h SET v = 2 WHERE id = 1")
+    check(seen, [], "a SERIALIZABLE block holds the database")
     a.execute("COMMIT")
     t.join(10)
-    check(seen, [2], "it read the committed value")
+    check(seen, [7], "the reader ran after it")
     # A connection that goes away in a block: rolled back, the others go on.
     c = psycopg.connect(server.dsn(), autocommit=True)
     c.execute("BEGIN")
     c.execute("UPDATE h SET v = 99 WHERE id = 1")
     c.close()
-    check(b.execute("SELECT v FROM h WHERE id = 1").fetchone(), (2,), "dropped connection rolled back")
+    check(b.execute("SELECT v FROM h WHERE id = 1").fetchone(), (0,), "dropped connection rolled back")
+    b.execute("UPDATE h SET v = 3 WHERE id = 1")
+    check(a.execute("SELECT v FROM h WHERE id = 1").fetchone(), (3,), "its lock went with it")
     a.close()
     b.close()
+
+
+def resumed_query(psycopg, server):
+    """A simple query of two statements whose second waits for another
+    block: it resumes there once that block ends, the first not run
+    twice, and the two commit together (an implicit transaction)."""
+    a = psycopg.connect(server.dsn(), autocommit=True)
+    b = psycopg.connect(server.dsn(), autocommit=True)
+    a.execute("CREATE TABLE rq (id INTEGER PRIMARY KEY, v INTEGER)")
+    a.execute("INSERT INTO rq VALUES (1, 0), (2, 0)")
+    a.execute("BEGIN")
+    a.execute("UPDATE rq SET v = 100 WHERE id = 1")
+    done = []
+
+    def both():
+        b.execute("UPDATE rq SET v = v + 1 WHERE id = 2; UPDATE rq SET v = v + 1 WHERE id = 1")
+        done.append(1)
+
+    t = threading.Thread(target=both)
+    t.start()
+    time.sleep(0.3)
+    check(done, [], "the query waits at its second statement")
+    check(a.execute("SELECT v FROM rq WHERE id = 2").fetchone(), (0,), "its first is not committed yet")
+    a.execute("COMMIT")
+    t.join(10)
+    check(done, [1], "it resumed")
+    check(a.execute("SELECT id, v FROM rq ORDER BY id").fetchall(), [(1, 101), (2, 1)], "each statement ran once")
+    a.close()
+    b.close()
+
+
+def transfers(psycopg, program, root):
+    """Connections move money between accounts in blocks, side by side:
+    deadlocks and serialization failures retry; the total holds, every
+    committed transfer is logged once, and a restart replays the same."""
+    directory = os.path.join(root, "transfers")
+    server = Server(program, directory)
+    try:
+        setup = psycopg.connect(server.dsn(), autocommit=True)
+        setup.execute("CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INTEGER)")
+        setup.execute("CREATE TABLE xlog (n INTEGER PRIMARY KEY, src INTEGER, dst INTEGER, amount INTEGER)")
+        setup.execute("INSERT INTO acct SELECT g, 1000 FROM generate_series(1, 12) AS t(g)")
+        counter = [0]
+        lock = threading.Lock()
+        committed = []
+        retried = [0]
+        failures = []
+
+        def worker(seed):
+            rng = random.Random(seed)
+            conn = psycopg.connect(server.dsn(), autocommit=True)
+            try:
+                for _ in range(60):
+                    src, dst = rng.sample(range(1, 13), 2)
+                    amount = rng.randint(1, 50)
+                    with lock:
+                        counter[0] += 1
+                        n = counter[0]
+                    while True:
+                        try:
+                            conn.execute("BEGIN")
+                            conn.execute("UPDATE acct SET bal = bal - %d WHERE id = %d" % (amount, src))
+                            conn.execute("UPDATE acct SET bal = bal + %d WHERE id = %d" % (amount, dst))
+                            conn.execute("INSERT INTO xlog VALUES (%d, %d, %d, %d)" % (n, src, dst, amount))
+                            conn.execute("COMMIT")
+                            with lock:
+                                committed.append(n)
+                            break
+                        except psycopg.Error as e:
+                            if e.sqlstate not in ("40P01", "40001"):
+                                failures.append((e.sqlstate, str(e)))
+                                return
+                            conn.execute("ROLLBACK")
+                            with lock:
+                                retried[0] += 1
+            finally:
+                conn.close()
+
+        threads = [threading.Thread(target=worker, args=(k,)) for k in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(120)
+        check(failures, [], "no other errors")
+        check(len(committed), 300, "every transfer committed")
+        check(setup.execute("SELECT SUM(bal), COUNT(*) FROM acct").fetchone(), (12000, 12), "the total holds")
+        check(setup.execute("SELECT COUNT(*) FROM xlog").fetchone(), (300,), "logged once each")
+        expected = setup.execute("SELECT id, bal FROM acct ORDER BY id").fetchall()
+        rows = setup.execute("SELECT n, src, dst, amount FROM xlog").fetchall()
+        setup.close()
+    finally:
+        server.stop()
+    server = Server(program, directory)
+    try:
+        conn = psycopg.connect(server.dsn(), autocommit=True)
+        check(conn.execute("SELECT id, bal FROM acct ORDER BY id").fetchall(), expected, "the balances after a restart")
+        check(conn.execute("SELECT n, src, dst, amount FROM xlog").fetchall(), rows, "the log in slot order after a restart")
+        conn.close()
+    finally:
+        server.stop()
 
 
 def idle_timeout(psycopg, program):
@@ -333,12 +499,15 @@ def idle_timeout(psycopg, program):
     try:
         a = psycopg.connect(server.dsn(), autocommit=True)
         b = psycopg.connect(server.dsn(), autocommit=True)
-        a.execute("CREATE TABLE i (x INTEGER)")
+        a.execute("CREATE TABLE i (x INTEGER PRIMARY KEY)")
         a.execute("BEGIN")
         a.execute("INSERT INTO i VALUES (1)")
         start = time.time()
-        check(b.execute("SELECT count(*) FROM i").fetchone(), (0,), "rolled back after the timeout")
-        check(time.time() - start < 5, True, "the timeout freed the database")
+        check(b.execute("SELECT count(*) FROM i").fetchone(), (0,), "a reader does not wait")
+        # A writer of the same key waits until the timeout ends the block.
+        b.execute("INSERT INTO i VALUES (1)")
+        check(time.time() - start < 5, True, "the timeout freed the key")
+        check(b.execute("SELECT count(*) FROM i").fetchone(), (1,), "the idle block rolled back")
         try:
             a.execute("SELECT 1")
             raise AssertionError("the idle connection survived")
@@ -421,12 +590,14 @@ def main():
                 sessions(psycopg, server)
                 drivers(psycopg, server)
                 holding(psycopg, server)
+                resumed_query(psycopg, server)
             psql_and_pgbench(server)
         finally:
             server.stop()
         if psycopg:
             idle_timeout(psycopg, program)
             group_commit(psycopg, program, root)
+            transfers(psycopg, program, root)
     print("server: %d checks passed%s" % (CHECKS[0], "" if psycopg else " (psycopg missing: protocol checks skipped)"))
 
 

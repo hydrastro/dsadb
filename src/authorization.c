@@ -1129,7 +1129,10 @@ db_status_t db_authorization(db_stmt_t *s)
         return db_fail(db, DB_STATE, 0, "cannot write in a READ ONLY transaction");
     mark = ds_vec_size(&db->journal);
     implicit = !db->transaction;
-    if (implicit) db->transaction = 1;
+    if (implicit) {
+        db->transaction = 1;
+        db->pinned = db->doomed = 0;
+    }
     status = ensure_tables(db);
     if (status == DB_OK) status = load(db, &c);
     if (status == DB_OK) {

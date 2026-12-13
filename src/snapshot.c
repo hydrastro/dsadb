@@ -838,6 +838,42 @@ static void read_row(snapshot_stream_t *s, db_table_t *table, unsigned long id)
     if (row) s->status = append_stored_row(s->db, table, row, id);
 }
 
+/* A row into a hole an earlier commit left for it (concurrency.c). */
+static void fill_row(snapshot_stream_t *s, db_table_t *table, size_t position)
+{
+    db_value_t *row;
+    db_row_slot_t *slot;
+    db_key_t key;
+    row = read_values(s, table);
+    if (!row) return;
+    slot = db_slot(table, position);
+    if (slot->row || !table->holes) {
+        db_row_destroy(s->db, row, ds_vec_size(&table->columns));
+        corrupt(s);
+        return;
+    }
+    if (table->primary != DB_NONE) {
+        if (!db_primary_key(&row[table->primary], &key) || db_keymap_contains(&table->index, &key) ||
+            db_keymap_insert(&table->index, &key, position) != DS_OK) {
+            db_row_destroy(s->db, row, ds_vec_size(&table->columns));
+            s->status = db_fail(s->db, DB_CORRUPT, 0, "invalid or duplicate stored primary key");
+            return;
+        }
+        db_note_key(s->db, table, &key);
+    }
+    if (ds_vec_size(&table->uniques) || ds_vec_size(&table->indexes)) {
+        s->status = db_unique_insert(s->db, table, row, position);
+        if (s->status != DB_OK) {
+            if (table->primary != DB_NONE) db_keymap_remove(&table->index, &key, NULL);
+            db_row_destroy(s->db, row, ds_vec_size(&table->columns));
+            if (s->status == DB_CONSTRAINT) s->status = db_fail(s->db, DB_CORRUPT, 0, "duplicate stored UNIQUE key");
+            return;
+        }
+    }
+    slot->row = row;
+    table->holes--;
+}
+
 typedef struct snapshot_ids {
     unsigned long previous, maximum;
     int explicit_ids;
@@ -3000,8 +3036,34 @@ static void read_insert(snapshot_stream_t *s)
     if (s->status != DB_OK) return;
     key = name;
     found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
-    if (found == NULL || first != ((*found)->disk ? (*found)->disk->slots : ds_vec_size(&(*found)->rows)) || !count) {
+    if (found == NULL || !count || ((*found)->disk && first != (*found)->disk->slots)) {
         corrupt(s); return;
+    }
+    if (!(*found)->disk && first != ds_vec_size(&(*found)->rows)) {
+        /* Transactions that overlapped (concurrency.c): the slots of one
+         * still open when another committed were holes in between, their
+         * ids given in slot order; its own commit fills them later. */
+        db_table_t *t;
+        size_t size;
+        t = *found;
+        size = ds_vec_size(&t->rows);
+        if (first < size) {
+            if (count > size - first) { corrupt(s); return; }
+            while (count != 0 && s->status == DB_OK) {
+                fill_row(s, t, (size_t)first++);
+                count--;
+            }
+            return;
+        }
+        if (first - size > DB_ROW_ID_MAX - t->last_id - count) { corrupt(s); return; }
+        while (size < first) {
+            db_row_slot_t hole;
+            hole.row = NULL;
+            hole.id = ++t->last_id;
+            if (ds_vec_push(&t->rows, &hole) != DS_OK) { s->status = db_alloc_error(s->db); return; }
+            t->holes++;
+            size++;
+        }
     }
     if (count > DB_ROW_ID_MAX - (*found)->last_id) { corrupt(s); return; }
     if ((*found)->disk) {

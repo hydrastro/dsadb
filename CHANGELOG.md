@@ -1,3 +1,53 @@
+# 1.5.0 — Transactions side by side
+
+- Sessions run their transactions side by side, READ COMMITTED: while
+  another session runs, an open transaction parks (its row changes leave
+  the tables, its inserted rows' slots stay as holes with their ids) and
+  returns, in order, when its session runs again.
+- What a parked transaction wrote stays its own: a statement that updates
+  or deletes one of its rows, or adds a key one of its rows holds, is
+  undone and fails with DB_BUSY (55P03); `db_lock_holder` names the
+  session to wait for. `db_session_pinned`, `db_session_in_transaction`.
+- REPEATABLE READ and SERIALIZABLE (now told apart from READ COMMITTED),
+  schema changes, `LOCK TABLE`, tables with foreign keys or WITHOUT
+  OVERLAPS keys, more than 1,024 rows, open cursors and assertions keep
+  the database for their transaction; while transactions are parked,
+  schema changes wait for them. A transaction whose changes cannot come
+  back is doomed (40001).
+- The live store's commits of overlapping transactions log the slots
+  another still holds as holes, filled by its commit; replay gives the
+  same slot order. A rolled back insert followed by others' rows leaves
+  holes instead of reusing ids.
+- The server: blocks run side by side; a statement that waits leaves its
+  message unread until the holder's block ends (a simple query resumes at
+  the statement that waited); deadlocks fail with 40P01; NOTIFY in any
+  block waits for its COMMIT; the idle-in-transaction timeout covers
+  every open block. A query of one statement skips the SQL splitter.
+- pgbench against PostgreSQL 16, scale 1, durable: TPC-B 2,464 / 4,338 /
+  3,027 transactions per second with 1 / 4 / 16 clients (PostgreSQL
+  2,119 / 3,338 / 2,483; 1.4.1's server 2,490 / 2,658 / 2,670); with
+  four clients and no hot row PostgreSQL's processes use both cores and
+  lead (simple update 6,477 against 7,111, select-only 60,497 against
+  93,928).
+- Undoing rows of the user's tables no longer invalidates the privilege
+  cache and stored-text statements (only grants' and schema changes'
+  undo does).
+- `tests/concurrency.py`: three sessions' random statements against a
+  model of READ COMMITTED with row locks and key holds, savepoints,
+  upserts, deadlocks, and reopening; `tests/server.py`: blocks side by
+  side, deadlocks, resumed queries, concurrent transfers and a restart.
+
+# 1.4.1 — A test that waited for a slow machine
+
+- The killed-process check of `tests/settings.py` killed its child after
+  0.2 to 0.8 seconds and required more than ten acknowledged commits by
+  then; in a loaded build sandbox, on a disk whose syncs take
+  milliseconds, the child had not made them, and `nix build` (and `nix
+  run .#benchmark-*`, which build the package) failed in its check phase.
+  The child is now killed after a random number of acknowledged commits
+  (12 to 80), at a random point of those that follow. No change to the
+  library.
+
 # 1.4.0 — Column mirrors, and a benchmark of random keys
 
 - Column mirrors: aggregate queries over one table (`COUNT`, `SUM`,
