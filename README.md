@@ -1,4 +1,4 @@
-# DSA DB 0.99.15
+# DSA DB 0.99.16
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -79,6 +79,28 @@ and comments, in an order a new database accepts. The command-line tool
 also reads MySQL's `DELIMITER` lines, so mysqldump's routines and
 triggers load. Large dumps want `--memory-limit`.
 
+### Indexes on expressions, and UNIQUE indexes with WHERE
+
+```sql
+CREATE UNIQUE INDEX users_email ON users (lower(email));
+SELECT * FROM users WHERE lower(email) = 'ann@example.com';  -- SEARCH USING UNIQUE KEY users_email
+CREATE UNIQUE INDEX one_live_name ON items (name) WHERE NOT deleted;
+ALTER TABLE orders ADD COLUMN total_cents BIGINT GENERATED ALWAYS AS (qty * price_cents) STORED;
+```
+
+An index may have one expression among its parts. Its value is kept in
+a hidden generated column, computed by every write, so the index is as
+current as any other; equalities on the expression use it (EXPLAIN shows
+it), a UNIQUE one enforces it, and statements never see the column
+(`SELECT *`, INSERT without a column list, MERGE, views, information_schema,
+SHOW CREATE TABLE and dumps, which show the index as it was written). A
+UNIQUE index with WHERE constrains only the rows its condition keeps. An
+ordinary index on more than one expression, or on an expression whose
+type a column could round (DECIMAL, intervals), is accepted on its plain
+columns as before; a system-versioned table takes no expression index.
+`ALTER TABLE ... ADD COLUMN ... GENERATED ALWAYS AS (expr)` computes the
+column for the rows already there, and generated columns can be dropped.
+
 ### Loading PostgreSQL dumps
 
 ```sh
@@ -103,8 +125,7 @@ and `<> ALL` over any array do. `ALTER ... OWNER TO` is accepted for
 every object: objects belong to their schema's owner here, and `ALTER
 SCHEMA s OWNER TO r` changes that owner. `ALTER TABLE ONLY` is
 `ALTER TABLE`. Not loaded: PL/pgSQL functions, PostgreSQL's own types
-(`jsonb` is kept as text), intervals mixing months with days, and
-expression indexes, which are accepted without being built.
+(`jsonb` is kept as text) and intervals mixing months with days.
 
 ### Spatial functions
 
@@ -2476,10 +2497,10 @@ KEY`, `FULLTEXT KEY` and `SPATIAL KEY` inside CREATE TABLE, `ALTER TABLE
 ... ADD INDEX | KEY | UNIQUE INDEX` and `DROP INDEX | KEY name`, prefix
 lengths (`name(20)`, which index the whole value) and `USING BTREE`
 before or after the columns. A MySQL index name already used by another
-table's index becomes `table_name`. Indexes on expressions and partial
-indexes (`CREATE INDEX ... ON t (lower(email)) WHERE active`) are
-accepted and index nothing, so queries read the table; UNIQUE ones of
-either kind are refused (0A000), since they would constrain.
+table's index becomes `table_name`. An index on an expression, and a
+UNIQUE index with WHERE, work as "Indexes on expressions" describes; an
+ordinary index with WHERE indexes every row, which serves the same
+queries.
 
 ### Changing constraints
 

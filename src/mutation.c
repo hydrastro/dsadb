@@ -334,11 +334,17 @@ int db_is_generated(const db_table_t *t, size_t column)
 
 int db_generated_mentions(db_stmt_t *s, const db_table_t *t, const char *column)
 {
+    const db_generated_t *g;
     size_t i;
-    for (i = 0; i < ds_vec_size(&t->generated); i++)
-        if (db_text_mentions(s, ((db_generated_t *)ds_vec_at((ds_vec_t *)&t->generated, i))->text, column))
-            return 1;
-    return 0;
+    int found;
+    found = 0;
+    for (i = 0; i < ds_vec_size(&t->generated); i++) {
+        g = (const db_generated_t *)ds_vec_at((ds_vec_t *)&t->generated, i);
+        if (!db_text_mentions(s, g->text, column)) continue;
+        if (!db_hidden_column((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, g->column))) return 1;
+        found = 2;
+    }
+    return found;
 }
 
 /* Compute the generated columns of an owned row from its other columns. */
@@ -366,6 +372,30 @@ db_status_t db_generate(db_stmt_t *s, db_value_t *row)
         row[g->column] = cell;
     }
     return DB_OK;
+}
+
+/* The one generated column `column` of an owned row, as db_generate
+ * computes it; the row's other cells stay as they are. */
+db_status_t db_generate_column(db_stmt_t *s, db_value_t *row, size_t column)
+{
+    db_generated_program_t *g;
+    db_value_t value, cell;
+    size_t i;
+    db_status_t status;
+    for (i = 0; i < ds_vec_size(&s->generated); i++) {
+        g = (db_generated_program_t *)ds_vec_at(&s->generated, i);
+        if (g->column != column) continue;
+        db_value_clear(&value);
+        db_value_clear(&cell);
+        status = db_eval(s, g->program, row, &value);
+        if (status == DB_OK)
+            status = db_copy_cell(s->db, (db_column_t *)ds_vec_at(&s->table->columns, column), &value, &cell);
+        if (status != DB_OK) return status;
+        db_value_release(s->db, &row[column]);
+        row[column] = cell;
+        return DB_OK;
+    }
+    return db_fail(s->db, DB_ERROR, 0, "the generated column has no program");
 }
 
 /* NULL (unknown) satisfies a CHECK constraint, as in SQL:2023. */

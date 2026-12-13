@@ -2507,6 +2507,8 @@ static db_status_t check_execution(db_stmt_t *stmt)
     /* Names without a schema may find other objects now. */
     if (stmt->resolves && stmt->resolution_serial != stmt->db->resolution_serial)
         return db_fail(stmt->db, DB_STATE, 0, "the default schema or its objects changed; prepare again");
+    if (stmt->catalog_text && stmt->ddl_serial != stmt->db->ddl_serial)
+        return db_fail(stmt->db, DB_STATE, 0, "the catalog changed; prepare again");
     /* EXECUTE name ran the statements the names had then, nested ones
      * included: any PREPARE or DEALLOCATE since means preparing again. */
     if (stmt->dynamic_name && stmt->dynamic_serial != stmt->db->prepared_serial)
@@ -4895,7 +4897,8 @@ static db_status_t alter_table_columns(db_stmt_t *stmt, db_change_t *record)
         if (found && db_check_mentions(stmt, *found, stmt->old_column))
             return db_fail(stmt->db, DB_CONSTRAINT, 0, "column is used by a CHECK constraint");
         if (found && db_generated_mentions(stmt, *found, stmt->old_column))
-            return db_fail(stmt->db, DB_CONSTRAINT, 0, "column is used by a generated column");
+            return db_fail(stmt->db, DB_CONSTRAINT, 0, db_generated_mentions(stmt, *found, stmt->old_column) == 2 ?
+                           "column is used by an index on an expression" : "column is used by a generated column");
     }
     db_value_clear(&fill);
     if (definition && definition->clock_default == 1 && stmt->kind == ST_ADD_COLUMN) {
@@ -4930,8 +4933,21 @@ static db_status_t alter_table_columns(db_stmt_t *stmt, db_change_t *record)
         }
     }
     if (!definition || !definition->clock_default || stmt->kind != ST_ADD_COLUMN) db_value_clear(&fill);
-    return db_alter_columns(stmt->db, record, stmt->table_name, stmt->old_column, definition,
-                            stmt->alter_action, fill.type != DB_NULL ? &fill : NULL);
+    {
+        db_status_t status;
+        status = db_alter_columns(stmt->db, record, stmt->table_name, stmt->old_column, definition,
+                                  stmt->alter_action, fill.type != DB_NULL ? &fill : NULL);
+        if (status == DB_OK && stmt->kind == ST_ADD_COLUMN && ds_vec_size(&stmt->generated_defs)) {
+            status = db_add_generated(stmt->db, record,
+                                      ((db_generated_def_t *)ds_vec_at(&stmt->generated_defs, 0))->text);
+            if (status != DB_OK) {
+                /* The added column goes again, with its expression. */
+                db_undo_columns(stmt->db, record);
+                db_finish_columns(stmt->db, record, 0);
+            }
+        }
+        return status;
+    }
 }
 
 static size_t exact_row_slot(db_table_t *table, const db_value_t *bound);
@@ -5408,6 +5424,8 @@ static db_status_t write_changes(db_stmt_t *stmt)
     int references, overlaps, portion, versions;
     db_table_t *history;
     db = stmt->db;
+    if (stmt->kind != ST_INSERT && stmt->kind != ST_UPDATE && stmt->kind != ST_DELETE && stmt->kind != ST_MERGE)
+        db->ddl_serial++;
     status = versioning_rules(stmt, &history);
     if (status != DB_OK) return status;
     if (stmt->kind == ST_MERGE) return execute_merge(stmt);
@@ -5571,7 +5589,8 @@ static db_status_t write_changes(db_stmt_t *stmt)
         else if (found && stmt->kind == ST_RENAME_COLUMN && db_check_mentions(stmt, *found, stmt->old_column))
             problem = "column is used by a CHECK constraint";
         else if (found && stmt->kind == ST_RENAME_COLUMN && db_generated_mentions(stmt, *found, stmt->old_column))
-            problem = "column is used by a generated column";
+            problem = db_generated_mentions(stmt, *found, stmt->old_column) == 2 ?
+                      "column is used by an index on an expression" : "column is used by a generated column";
         if (problem) {
             if (record != &entry) ds_vec_pop(&db->journal, NULL);
             return db_fail(db, DB_CONSTRAINT, 0, problem);
@@ -7082,6 +7101,8 @@ static db_status_t execute_statement(db_stmt_t *stmt)
         if (db_check_usable(stmt->db) != DB_OK) return stmt->db->error.code;
         if (stmt->table->detached)
             return db_fail(stmt->db, DB_STATE, 0, "table is no longer in the catalog; prepare again");
+        if (stmt->table->version != stmt->table_version)
+            return db_fail(stmt->db, DB_STATE, 0, "table columns changed; prepare again");
         key = bound_value(stmt, stmt->lookup);
         stmt->point_row = resident_point_slot(stmt, &key);
         stmt->db->readers++;
@@ -7484,7 +7505,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         }
     } else if (stmt->kind == ST_MATVIEW || stmt->kind == ST_COMMENT || stmt->kind == ST_COLLATION ||
                stmt->kind == ST_POLICY || stmt->kind == ST_PARTITION || stmt->kind == ST_FOREIGN ||
-               stmt->kind == ST_DROP_LIST || stmt->kind == ST_OWNED) {
+               stmt->kind == ST_DROP_LIST || stmt->kind == ST_OWNED || stmt->kind == ST_EXPR_INDEX) {
         /* Its statements commit or roll back together. */
         size_t mark;
         int implicit;
@@ -7494,7 +7515,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
                  stmt->kind == ST_COLLATION ? db_collation_statement(stmt) :
                  stmt->kind == ST_POLICY ? db_policy(stmt) : stmt->kind == ST_PARTITION ? db_partition(stmt) :
                  stmt->kind == ST_FOREIGN ? db_foreign(stmt) : stmt->kind == ST_DROP_LIST ? drop_list(stmt) :
-                 stmt->kind == ST_OWNED ? db_owned(stmt) :
+                 stmt->kind == ST_OWNED ? db_owned(stmt) : stmt->kind == ST_EXPR_INDEX ? db_expression_index(stmt) :
                  db_matview(stmt);
         status = end_implicit(stmt->db, implicit, mark, status);
     } else if (stmt->kind == ST_COPY_OUT) status = db_copy_write(stmt);
@@ -7509,11 +7530,11 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         if (status == DB_OK && stmt->probe_query) status = probe_query(stmt);
         if (status == DB_OK && (grants_need(stmt) || db_comment_need(stmt) || on_update_need(stmt) ||
                                 policies_need(stmt) || partitions_need(stmt) || foreign_need(stmt) ||
-                                db_owned_need(stmt))) {
+                                db_owned_need(stmt) || db_index_expression_need(stmt))) {
             /* The change and its grants', comments', policies', triggers'
              * and partitions', all or nothing. */
             size_t mark;
-            int implicit, grants, comments, triggers, policies, partitions, foreign, owned;
+            int implicit, grants, comments, triggers, policies, partitions, foreign, owned, expressions;
             grants = grants_need(stmt);
             comments = db_comment_need(stmt);
             triggers = on_update_need(stmt);
@@ -7521,6 +7542,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
             partitions = partitions_need(stmt);
             foreign = foreign_need(stmt);
             owned = db_owned_need(stmt);
+            expressions = db_index_expression_need(stmt);
             implicit = begin_implicit(stmt->db);
             mark = ds_vec_size(&stmt->db->journal);
             status = DB_OK;
@@ -7537,6 +7559,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
                 status = stmt->kind == ST_CREATE ? db_partition_table(stmt) : db_partition_follow(stmt);
             if (status == DB_OK && foreign) status = foreign_follow(stmt);
             if (status == DB_OK && owned) status = db_owned_follow(stmt);
+            if (status == DB_OK && expressions) status = db_index_expression_follow(stmt);
             status = end_implicit(stmt->db, implicit, mark, status);
         } else if (status == DB_OK) status = execute_write(stmt);
         if (stmt->sources) release_guard(stmt);

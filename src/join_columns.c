@@ -11,6 +11,7 @@ static db_status_t append_table(db_stmt_t *s, ds_vec_t *out, db_table_t *table,
     for (i = 0; i < ds_vec_size(&table->columns); i++) {
         if (used && used[i]) continue;
         v.column = (db_column_t *)ds_vec_at(&table->columns, i);
+        if (db_hidden_column(v.column)) continue;
         v.slot = start + i;
         if (ds_vec_push(out, &v) != DS_OK) return db_alloc_error(s->db);
     }

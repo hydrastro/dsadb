@@ -188,6 +188,28 @@ static void put_columns(db_sql_text_t *b, const db_table_t *t, const size_t *col
     db_sql_put(b, ")");
 }
 
+/* An index's parts: its columns, or for an expression index the parts
+ * and condition it was made with. */
+static db_status_t put_index_parts(db_t *db, db_sql_text_t *b, const db_table_t *t, const char *name,
+                                   const size_t *columns, size_t count)
+{
+    char *text;
+    size_t j;
+    db_status_t status;
+    for (j = 0; j < count; j++)
+        if (db_hidden_column((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, columns[j]))) break;
+    if (j == count) {
+        put_columns(b, t, columns, count);
+        return DB_OK;
+    }
+    status = db_index_expression_text(db, name, &text);
+    if (status != DB_OK) return status;
+    if (!text) return db_fail(db, DB_CORRUPT, 0, "an expression index lost its definition");
+    db_sql_put(b, text);
+    db_free(db, text);
+    return DB_OK;
+}
+
 static const char *action(int a)
 {
     switch (a) {
@@ -308,6 +330,8 @@ static db_status_t table_ddl(db_t *db, const char *key, const db_table_t *t, db_
     db_sql_put(b, " (");
     for (i = 0; i < width; i++) {
         c = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i);
+        /* An expression index's column: its CREATE INDEX makes it. */
+        if (db_hidden_column(c)) continue;
         db_sql_put(b, i ? ",\n  " : "\n  ");
         put_name(b, c->name);
         db_sql_put(b, " ");
@@ -423,7 +447,8 @@ indexes:
         db_sql_put(b, " ON ");
         put_key(b, key);
         db_sql_put(b, " ");
-        put_columns(b, t, u->columns, u->count);
+        status = put_index_parts(db, b, t, u->name, u->columns, u->count);
+        if (status != DB_OK) return status;
         if (!(parts & DB_DDL_TABLE)) db_sql_put(b, ";\n");
     }
     for (i = 0; (parts & DB_DDL_INDEXES) && i < ds_vec_size(&t->indexes); i++) {
@@ -434,7 +459,8 @@ indexes:
         db_sql_put(b, " ON ");
         put_key(b, key);
         db_sql_put(b, " ");
-        put_columns(b, t, x->columns, x->count);
+        status = put_index_parts(db, b, t, x->name, x->columns, x->count);
+        if (status != DB_OK) return status;
         if (!(parts & DB_DDL_TABLE)) db_sql_put(b, ";\n");
     }
     return b->failed ? db_alloc_error(db) : DB_OK;

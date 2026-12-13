@@ -26,7 +26,10 @@ void db_undo_to(db_t *db, size_t count)
     int domains, resolved;
     domains = resolved = 0;
     /* Undone grants and roles: what the cache holds may be gone. */
-    if (ds_vec_size(&db->journal) > count) db_auth_changed(db);
+    if (ds_vec_size(&db->journal) > count) {
+        db_auth_changed(db);
+        db->ddl_serial++;
+    }
     while (ds_vec_size(&db->journal) > count) {
         ds_vec_pop(&db->journal, &entry);
         t = entry.table;

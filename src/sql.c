@@ -3530,6 +3530,28 @@ static db_expr_t *prefix(parser_t *p)
             advance(p);
             return expr;
         }
+        if (op == OP_NEG && (p->token == TK_NUMBER || p->token == TK_DECIMAL)) {
+            /* -5, -1.25: a negative literal, which a key lookup can use. */
+            parser_t look;
+            look = *p;
+            advance(&look);
+            if (look.token != TK_COLON && look.token != TK_LBRACKET && !keyword(&look, "collate") &&
+                !keyword(&look, "at")) {
+                expr = node(p, OP_LITERAL, offset);
+                if (!expr) return NULL;
+                if (p->token == TK_NUMBER) {
+                    expr->value.type = DB_INTEGER;
+                    expr->value.u.basic.integer = -(long)p->number;
+                } else {
+                    const char *text;
+                    size_t size;
+                    text = literal_text(p, &size);
+                    p->status = db_parse_number(p->stmt->db, text, size, 1, DB_DECIMAL, offset, &expr->value);
+                }
+                advance(p);
+                return expr;
+            }
+        }
         child = expression(p, op == OP_NOT ? 30 : 70);
         expr = node(p, op, offset);
         if (expr != NULL) expr->left = child;
@@ -6115,6 +6137,9 @@ static void add_column(parser_t *p, db_column_t *column)
     if (ds_vec_size(&p->stmt->columns) == DB_MAX_COLUMNS) {
         parse_fail(p, DB_LIMIT, "column limit exceeded"); return;
     }
+    if (column->name && column->name[0] == '.' && !p->stmt->db->internal_auth) {
+        parse_fail(p, DB_SYNTAX, "a column's name cannot begin with '.'"); return;
+    }
     for (i = 0; i < ds_vec_size(&p->stmt->columns); i++) {
         previous = (db_column_t *)ds_vec_at(&p->stmt->columns, i);
         if (!strcmp(previous->name, column->name)) {
@@ -7478,9 +7503,18 @@ static void index_parts(parser_t *p, db_unique_def_t *def, size_t *expressions)
                 expect(p, TK_RPAREN);
             }
         } else {
+            size_t begin;
+            begin = p->start;
             if (!expression(p, 0)) return;
+            if (!*expressions) {
+                /* The first expression and its place: CREATE INDEX builds it. */
+                p->stmt->index_expr_begin = begin;
+                p->stmt->index_expr_end = p->start;
+                p->stmt->index_expression_at = def->count;
+            }
             (*expressions)++;
         }
+        p->stmt->index_parts_count++;
         /* An operator class (vector_l2_ops, text_pattern_ops, ...). */
         if (p->status == DB_OK && p->token == TK_NAME && !keyword(p, "asc") && !keyword(p, "desc") &&
             !keyword(p, "nulls") && !keyword(p, "collate")) advance(p);
@@ -7558,7 +7592,7 @@ static void mysql_index(parser_t *p, db_unique_def_t *def)
 static void create_index(parser_t *p)
 {
     db_unique_def_t def;
-    size_t expressions;
+    size_t expressions, parts_begin, parts_end;
     p->stmt->kind = ST_CREATE_INDEX;
     p->stmt->index_unique = take_keyword(p, "unique");
     /* MySQL's FULLTEXT and SPATIAL indexes: ordinary ones here. */
@@ -7577,8 +7611,11 @@ static void create_index(parser_t *p)
     p->stmt->table_name = relation_name(p, NULL);
     if (take_keyword(p, "using")) index_method(p);
     if (p->status != DB_OK) return;
+    parts_begin = p->start;
+    p->stmt->index_parts_count = 0;
     index_parts(p, &def, &expressions);
     if (p->status != DB_OK) return;
+    parts_end = p->start;
     index_options(p);
     if (take_keyword(p, "include")) {
         /* INCLUDE (columns): a covering index's payload. Every column of a
@@ -7616,20 +7653,38 @@ static void create_index(parser_t *p)
     }
     if (p->status == DB_OK && take_keyword(p, "tablespace")) identifier(p);
     if (p->status == DB_OK && keyword(p, "where")) {
-        /* A partial index: the whole table is indexed, which finds the same
-         * rows; a UNIQUE one would constrain fewer. */
-        if (p->stmt->index_unique) {
-            p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, p->start,
-                                      "a UNIQUE index with WHERE is not supported");
-            return;
-        }
+        /* A partial index: an ordinary one indexes the whole table, which
+         * finds the same rows; a UNIQUE one constrains the rows the
+         * condition keeps (exprindex.c). */
+        size_t begin, end;
         advance(p);
+        begin = p->start;
         if (!expression(p, 0)) return;
+        end = p->token == TK_END ? p->size : p->start;
+        while (end > begin && space((unsigned char)p->sql[end - 1])) end--;
+        if (p->stmt->index_unique) {
+            p->stmt->index_where = span_text(p, begin, end);
+            if (!p->stmt->index_where) return;
+        }
     }
-    if (p->status == DB_OK && expressions && p->stmt->index_unique) {
+    if (p->status == DB_OK && expressions > 1 && p->stmt->index_unique) {
         p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, def.offset,
-                                  "a UNIQUE index on expressions is not supported");
+                                  "a UNIQUE index on more than one expression is not supported");
         return;
+    }
+    if (p->status == DB_OK && (expressions == 1 || p->stmt->index_where)) {
+        /* One expression, or a UNIQUE ... WHERE: a hidden generated column
+         * holds the key the index needs. */
+        size_t end;
+        if (expressions == 1) {
+            end = p->stmt->index_expr_end;
+            while (end > p->stmt->index_expr_begin && space((unsigned char)p->sql[end - 1])) end--;
+            p->stmt->index_expression = span_text(p, p->stmt->index_expr_begin, end);
+            if (!p->stmt->index_expression) return;
+        }
+        p->stmt->index_parts_text = span_text(p, parts_begin, parts_end);
+        if (!p->stmt->index_parts_text) return;
+        p->stmt->kind = ST_EXPR_INDEX;
     }
     if (p->status == DB_OK && ds_vec_push(&p->stmt->unique_defs, &def) != DS_OK)
         p->status = db_alloc_error(p->stmt->db);
@@ -7733,10 +7788,47 @@ static void alter_columns(parser_t *p)
             } else if (take_keyword(p, "not")) {
                 expect_keyword(p, "null");
                 column.not_null = 1;
+            } else if (keyword(p, "generated") || (keyword(p, "as") && followed_by(p, TK_LPAREN, NULL))) {
+                /* GENERATED ALWAYS AS (expr) [STORED], or MySQL's AS (expr)
+                 * [STORED | VIRTUAL]: computed for the rows there now, then
+                 * by every write. */
+                db_generated_def_t def;
+                size_t begin, end;
+                if (ds_vec_size(&p->stmt->generated_defs)) { parse_fail(p, DB_SYNTAX, "duplicate generation clause"); return; }
+                if (column.domain) { parse_fail(p, DB_TYPE, "a generated or identity column cannot have a domain type"); return; }
+                if (take_keyword(p, "generated")) {
+                    expect_keyword(p, "always");
+                    expect_keyword(p, "as");
+                    if (p->status == DB_OK && keyword(p, "identity")) {
+                        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, p->start,
+                                                  "ADD COLUMN ... AS IDENTITY: add the column, then ALTER COLUMN ... "
+                                                  "ADD GENERATED ... AS IDENTITY");
+                        return;
+                    }
+                } else advance(p);
+                memset(&def, 0, sizeof(def));
+                def.offset = p->start;
+                expect(p, TK_LPAREN);
+                begin = p->start;
+                def.expr = expression(p, 0);
+                end = p->start;
+                expect(p, TK_RPAREN);
+                if (!take_keyword(p, "stored")) take_keyword(p, "virtual");
+                if (p->status != DB_OK) return;
+                while (end > begin && space((unsigned char)p->sql[end - 1])) end--;
+                def.text = db_arena_copy(p->stmt, p->sql + begin, end - begin);
+                if (!def.text || ds_vec_push(&p->stmt->generated_defs, &def) != DS_OK) {
+                    p->status = db_alloc_error(p->stmt->db);
+                    return;
+                }
             } else if (keyword(p, "primary") || keyword(p, "check") || keyword(p, "constraint") ||
                        keyword(p, "unique") || keyword(p, "references")) {
-                parse_fail(p, DB_SYNTAX, "ADD COLUMN supports DEFAULT and NOT NULL constraints");
+                parse_fail(p, DB_SYNTAX, "ADD COLUMN supports DEFAULT, NOT NULL and generation clauses");
             } else break;
+        }
+        if (p->status == DB_OK && ds_vec_size(&p->stmt->generated_defs) && column.has_default) {
+            parse_fail(p, DB_SYNTAX, "a generated column takes no DEFAULT");
+            return;
         }
         inherit_default(p, &column);
         if (column.clock_default) p->stmt->uses_clock = 1;
@@ -8205,6 +8297,7 @@ static void like_clause(parser_t *p)
     first = ds_vec_size(&p->stmt->columns);
     for (i = 0; p->status == DB_OK && i < ds_vec_size(&(*found)->columns); i++) {
         from = (db_column_t *)ds_vec_at(&(*found)->columns, i);
+        if (db_hidden_column(from)) continue;
         column = *from;
         column.primary = 0;
         column.name = db_arena_copy(p->stmt, from->name, strlen(from->name));
@@ -10041,11 +10134,16 @@ static int view_shape(parser_t *p, const char *name, const char *text, const ds_
         out->base = inner.base;
     }
     if (star) {
-        if (ds_vec_size(&from->columns) != width) return 0;
-        for (i = 0; i < width; i++) {
+        /* The columns statements see, in order. */
+        size_t k, visible;
+        for (k = visible = 0; k < ds_vec_size(&from->columns); k++)
+            visible += !db_hidden_column((db_column_t *)ds_vec_at(&from->columns, k));
+        if (visible != width) return 0;
+        for (i = k = 0; i < width; i++, k++) {
+            while (db_hidden_column((db_column_t *)ds_vec_at(&from->columns, k))) k++;
             e = node(&q, OP_COLUMN, 0);
             if (!e) { p->status = q.status; return 0; }
-            e->name = ((db_column_t *)ds_vec_at(&from->columns, i))->name;
+            e->name = ((db_column_t *)ds_vec_at(&from->columns, k))->name;
             out->columns[i].expr = e;
         }
     }
@@ -19660,6 +19758,9 @@ static void show_statement(parser_t *p)
             return;
         }
         db_require(p->stmt, name, NULL, PRIV_SELECT);
+        /* The text is the catalog's now: a schema change prepares it again. */
+        p->stmt->catalog_text = 1;
+        p->stmt->ddl_serial = p->stmt->db->ddl_serial;
         {
             db_sql_text_t ddl;
             memset(&ddl, 0, sizeof(ddl));
@@ -20078,6 +20179,10 @@ static void parse_statement(parser_t *pp)
             expect_keyword(&p, "to");
         }
         stmt->new_name = identifier(&p);
+        if (p.status == DB_OK && stmt->kind == ST_RENAME_COLUMN && !stmt->db->internal_auth &&
+            (stmt->new_name[0] == '.' || stmt->old_column[0] == '.'))
+            parse_fail(&p, DB_NOT_FOUND, stmt->old_column[0] == '.' ? "unknown column" :
+                       "a column's name cannot begin with '.'");
         if (p.status == DB_OK && stmt->kind == ST_RENAME_TABLE) {
             /* A table keeps its schema. */
             if (strchr(stmt->new_name, '.'))

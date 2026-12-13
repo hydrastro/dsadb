@@ -1,3 +1,45 @@
+# 0.99.16 — Indexes on expressions
+
+- `CREATE [UNIQUE] INDEX ... ON t (a, lower(b))`: one expression among an
+  index's parts is built. A hidden generated column (named `.ix<n>`,
+  which no statement can name) holds the expression's value, so every
+  write keeps it and the index current; the planner reads an equality on
+  the same expression over the same columns as one on the column (EXPLAIN
+  shows SEARCH USING INDEX or UNIQUE KEY), and a UNIQUE index enforces
+  uniqueness of the values, case-insensitive emails for one. SELECT *,
+  INSERT and MERGE without a column list, views over the table,
+  partitions, CREATE TABLE AS, LIKE, NATURAL JOIN, information_schema and
+  dumps leave the column out; SHOW CREATE TABLE and dumps write the index
+  as it was made, and information_schema.indexes lists the expression part
+  with a NULL column name, as MySQL's SHOW INDEX does. DROP INDEX drops
+  the column. Ordinary indexes on more than one expression, or on an
+  expression of a type a column could round, are accepted on their plain
+  columns as before.
+- `CREATE UNIQUE INDEX ... WHERE condition`: rows the condition leaves out
+  are not constrained (a hidden column of the condition joins the key).
+- `ALTER TABLE ... ADD COLUMN c type GENERATED ALWAYS AS (expr) [STORED]`
+  (and MySQL's `AS (expr) [STORED | VIRTUAL]`) computes the column for
+  the rows already there, logged so a reopened database computes it
+  again; `ALTER TABLE ... DROP COLUMN` drops a generated column, and undo
+  restores it.
+- Negative number literals (`a = -5`) are literals, so key and index
+  lookups use them.
+- Fixes: a prepared primary-key lookup (the Python module caches them)
+  read the table's old layout after ADD or DROP COLUMN, and could crash;
+  a prepared SHOW CREATE TABLE showed the table as it was when prepared.
+- tests/expression_indexes.py: generated columns added and dropped,
+  expression and partial unique indexes, the hidden column's invisibility,
+  20 random rounds comparing indexed lookups with an unindexed copy while
+  rows change, and the database reopened from its log, a checkpoint, a
+  snapshot and its own dump.
+- README: the MySQL paragraph no longer says indexes on expressions and
+  partial indexes index nothing.
+- Removes two scratch databases an interrupted tests/live_io.c run left in
+  the tree, committed by accident in 0.99.13; `.gitignore` keeps them out.
+- Benchmark (10,000 rows, quiet machine): 240 of 240 median-latency
+  comparisons won; durable commits 77.0 µs for one row against SQLite
+  WAL's 167.1 (2.17×), 131.5 µs for a hundred against 261.4.
+
 # 0.99.15 — PostgreSQL dumps load
 
 - pg_dump's plain format loads through the command line tool: psql
@@ -52,9 +94,6 @@
 - SHOW CREATE TABLE and dumps print the primary key first and leave out
   NOT NULL on its columns, so a table made from its text prints the same
   text whether the key came with CREATE TABLE or ALTER TABLE.
-- Benchmark (10,000 rows, quiet machine): 240 of 240 median-latency
-  comparisons won; durable commits 85.8 µs for one row against SQLite
-  WAL's 120.3 (1.40×), 144.5 µs for a hundred against 288.5.
 
 # 0.99.14 — Spatial functions
 

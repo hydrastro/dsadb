@@ -447,6 +447,37 @@ static db_status_t default_value(db_t *db, const db_column_t *col, db_value_t *o
     return DB_OK;
 }
 
+/* An index's key part as information_schema.indexes lists it: a column's
+ * name, NULL for an expression (as MySQL's SHOW INDEX has it), and 0 for
+ * the hidden part that keeps a UNIQUE ... WHERE's condition. */
+static int index_part(const db_table_t *t, size_t column, db_value_t *out)
+{
+    const db_column_t *col;
+    const db_generated_t *g;
+    size_t i, n;
+    col = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, column);
+    db_value_clear(out);
+    if (!db_hidden_column(col)) {
+        *out = text_value(col->name);
+        return 1;
+    }
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->generated); i++) {
+        g = (const db_generated_t *)ds_vec_at((ds_vec_t *)&t->generated, i);
+        if (g->column != column) continue;
+        n = strlen(g->text);
+        if (!strncmp(g->text, "CASE WHEN (", 11) && n > 15 && !strcmp(g->text + n - 15, ") THEN TRUE END")) return 0;
+    }
+    return 1;
+}
+
+/* A column's position among the columns statements see. */
+static size_t visible_ordinal(const db_table_t *t, size_t index)
+{
+    size_t i, n;
+    for (i = n = 0; i < index; i++) n += !db_hidden_column((db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i));
+    return n;
+}
+
 static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *values,
                                    const db_table_t *table, const db_column_t *col, size_t index)
 {
@@ -478,7 +509,7 @@ static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *value
         values[15] = text_value(db_bare_name(col->domain));
     }
     values[3] = text_value(col->name);
-    values[4] = integer_value((long)index+1);
+    values[4] = integer_value((long)visible_ordinal(table, index) + 1);
     values[6] = text_value(col->not_null ? "NO" : "YES");
     values[7] = text_value(data_type(col));
     if (col->char_limit > 0 && !db_is_collection(col->type)) values[8] = integer_value(col->char_limit);
@@ -1545,23 +1576,28 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
             if (status == DB_OK) status = append(db, view, v);
         } else if (view->info == INFO_COLUMNS) {
             status = DB_OK;
-            for (i = 0; status == DB_OK && i < ds_vec_size(&table->columns); i++)
+            for (i = 0; status == DB_OK && i < ds_vec_size(&table->columns); i++) {
+                if (db_hidden_column((db_column_t *)ds_vec_at(&table->columns, i))) continue;
                 status = describe_column(db, view, v, table, (db_column_t *)ds_vec_at(&table->columns,i), i);
+            }
         } else if (view->info == INFO_ELEMENT_TYPES) {
             status = DB_OK;
-            for (i = 0; status == DB_OK && i < ds_vec_size(&table->columns); i++)
-                status = describe_element(db, view, v, (db_column_t *)ds_vec_at(&table->columns, i), "TABLE", i);
+            for (i = 0; status == DB_OK && i < ds_vec_size(&table->columns); i++) {
+                if (db_hidden_column((db_column_t *)ds_vec_at(&table->columns, i))) continue;
+                status = describe_element(db, view, v, (db_column_t *)ds_vec_at(&table->columns, i), "TABLE",
+                                          visible_ordinal(table, i));
+            }
         } else if (view->info == INFO_INDEXES) {
-            size_t j;
+            size_t j, part;
             status = DB_OK;
             for (i = 0; status == DB_OK && i < ds_vec_size(&table->uniques); i++) {
                 db_unique_t *u;
                 u = *(db_unique_t **)ds_vec_at(&table->uniques, i);
                 v[3] = text_value(u->name);
                 v[4] = text_value("YES");
-                for (j = 0; status == DB_OK && j < u->count; j++) {
-                    v[5] = text_value(((db_column_t *)ds_vec_at(&table->columns, u->columns[j]))->name);
-                    v[6] = integer_value((long)j + 1);
+                for (j = part = 0; status == DB_OK && j < u->count; j++) {
+                    if (!index_part(table, u->columns[j], &v[5])) continue;
+                    v[6] = integer_value((long)++part);
                     status = append(db, view, v);
                 }
             }
@@ -1570,9 +1606,9 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
                 ix = *(db_index_t **)ds_vec_at(&table->indexes, i);
                 v[3] = text_value(ix->name);
                 v[4] = text_value("NO");
-                for (j = 0; status == DB_OK && j < ix->count; j++) {
-                    v[5] = text_value(((db_column_t *)ds_vec_at(&table->columns, ix->columns[j]))->name);
-                    v[6] = integer_value((long)j + 1);
+                for (j = part = 0; status == DB_OK && j < ix->count; j++) {
+                    if (!index_part(table, ix->columns[j], &v[5])) continue;
+                    v[6] = integer_value((long)++part);
                     status = append(db, view, v);
                 }
             }

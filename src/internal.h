@@ -1218,7 +1218,8 @@ typedef enum db_kind {
     ST_PARTITION,                  /* PARTITION OF, ATTACH, DETACH; DROP and TRUNCATE of a partition. */
     ST_FOREIGN,                    /* CREATE and DROP FOREIGN DATA WRAPPER, SERVER, USER MAPPING. */
     ST_DROP_LIST,                  /* DROP TABLE a, b, ...: each dropped, all or nothing. */
-    ST_OWNED                       /* ALTER SEQUENCE ... OWNED BY (owned.c). */
+    ST_OWNED,                      /* ALTER SEQUENCE ... OWNED BY (owned.c). */
+    ST_EXPR_INDEX                  /* CREATE INDEX on an expression (exprindex.c). */
 } db_kind_t;
 
 /* Privileges (SQL:2023 12.3): what GRANT names, as bits. */
@@ -1307,7 +1308,9 @@ typedef struct db_column_change {
     size_t primary, index;
     db_column_t column;
     db_value_t fill;               /* ADD with a clock default: the value existing rows got. */
-    int rebuilt, action;           /* ALTER: 1 SET DEFAULT ... 4 DROP NOT NULL, 5 SET DATA TYPE, 6 DROP EXPRESSION. */
+    int rebuilt, action;           /* ALTER: 1 SET DEFAULT ... 4 DROP NOT NULL, 5 SET DATA TYPE, 6 DROP EXPRESSION;
+                                    * ADD: 7 with a generation expression (generated_at);
+                                    * DROP: 8 of a generated column, its expression kept. */
     db_generated_t generated;      /* DROP EXPRESSION: the expression, and where it was listed. */
     size_t generated_at;
 } db_column_change_t;
@@ -1406,6 +1409,7 @@ struct db {
     int scope_set;                  /* ...when set; else session_schema. */
     unsigned long resolution_serial; /* SET SCHEMA or a new object in a schema. */
     unsigned long resolved_names;   /* Unqualified names resolved so far. */
+    unsigned long ddl_serial;       /* Counts schema changes and undone changes. */
     ds_vec_t prepared;              /* db_prepared_t: PREPARE's statement names. */
     unsigned long prepared_serial;
     int dynamic_depth;              /* EXECUTE preparing the statement it names. */
@@ -1701,6 +1705,8 @@ struct db_stmt {
     size_t schema_element_count;   /* ...run in the new schema. */
     int resolves;                  /* An unqualified name was resolved: SET SCHEMA... */
     unsigned long resolution_serial; /* ...or a new schema object prepares it again. */
+    int catalog_text;              /* Its text was read from the catalog (SHOW CREATE TABLE): */
+    unsigned long ddl_serial;      /* ...a schema change since prepares it again. */
     int chain;                     /* COMMIT or ROLLBACK AND CHAIN */
     /* A data change delta table's statement returns every column of the
      * rows it changes: DELTA_OLD, DELTA_NEW or DELTA_FINAL, which keeps the
@@ -1765,6 +1771,14 @@ struct db_stmt {
     char *system_columns[2];
     int system_versioning;
     int index_unique;              /* CREATE UNIQUE INDEX; its columns are unique_defs[0] */
+    /* CREATE INDEX on one expression, or CREATE UNIQUE INDEX ... WHERE
+     * (ST_EXPR_INDEX, exprindex.c): the expression's text and place among
+     * the key parts, the condition's text, and "(parts)" as written. */
+    char *index_expression;
+    size_t index_expression_at;
+    char *index_where;
+    char *index_parts_text;
+    size_t index_expr_begin, index_expr_end, index_parts_count;
     int access_mode;               /* START/SET TRANSACTION: 1 READ ONLY, 2 READ WRITE */
     int session_modes;             /* SET SESSION CHARACTERISTICS AS TRANSACTION. */
     int zone_minutes;              /* SET TIME ZONE. */
@@ -1989,6 +2003,11 @@ db_status_t db_uuid_value(db_stmt_t *s, db_value_t *out);
  * or with clock_default 2 the next value of a sequence. */
 #define db_uuid_default(col) ((col)->clock_default == 1 && (col)->type == DB_TEXT)
 #define db_sequence_default(col) ((col)->clock_default == 2)
+/* A hidden column: the stored value of an index's expression (index.c's
+ * expression indexes), named ".ix<n>". Statements cannot name it, and
+ * SELECT *, INSERT without a column list, information_schema, SHOW
+ * CREATE TABLE and dumps leave it out. */
+#define db_hidden_column(col) ((col)->name[0] == '.')
 /* PostgreSQL's array literal text, '{a,"b c",NULL}', as a value of the
  * collection column col's type, packed in arena's text memory. */
 db_status_t db_collection_literal(db_stmt_t *arena, const db_column_t *col, const char *text, size_t size,
@@ -2015,6 +2034,13 @@ db_status_t db_owned_each(db_t *db, db_owned_row_t row, void *user);
 /* The table whose identity column PostgreSQL's sequence name key names
  * (its SEQUENCE NAME, or table_column_seq), or NULL. */
 db_table_t *db_identity_sequence(db_t *db, const char *key);
+/* Indexes on an expression and UNIQUE ... WHERE (exprindex.c). */
+db_status_t db_expression_index(db_stmt_t *s);
+int db_index_expression_need(db_stmt_t *s);
+db_status_t db_index_expression_follow(db_stmt_t *s);
+/* The parts and condition an expression index was made with, owned, or
+ * NULL for another index. */
+db_status_t db_index_expression_text(db_t *db, const char *name, char **out);
 /* Collations by name (src/collate.c): -1 for an unknown name. */
 const char *db_collation_name(int collation);
 int db_collation_builtin(const char *name);
@@ -2138,6 +2164,9 @@ db_status_t db_unique_verify(db_t *db, db_table_t *t);
 enum { DB_CONSTRAINT_CHECK, DB_CONSTRAINT_UNIQUE, DB_CONSTRAINT_FOREIGN, DB_CONSTRAINT_INDEX,
        DB_CONSTRAINT_IDENTITY };
 db_status_t db_add_constraint(db_stmt_t *s, db_change_t *change);
+/* ADD COLUMN ... GENERATED ALWAYS AS (text), after db_alter_columns. */
+db_status_t db_add_generated(db_t *db, db_change_t *change, const char *text);
+db_status_t db_generate_column(db_stmt_t *s, db_value_t *row, size_t column);
 db_status_t db_create_index(db_stmt_t *s, db_change_t *change);
 db_status_t db_drop_index(db_stmt_t *s, db_change_t *change);
 db_status_t db_drop_constraint(db_stmt_t *s, db_change_t *change);

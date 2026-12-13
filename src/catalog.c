@@ -517,6 +517,42 @@ static db_status_t drop_expression(db_t *db, db_table_t *t, db_column_change_t *
     return db_fail(db, DB_CONSTRAINT, 0, "column is not a generated column");
 }
 
+/* ADD COLUMN ... GENERATED ALWAYS AS (text), after db_alter_columns added
+ * the column with NULL cells: the expression joins the table's, and each
+ * existing row's cell is computed. Undo removes both with the column. */
+db_status_t db_add_generated(db_t *db, db_change_t *change, const char *text)
+{
+    db_table_t *t;
+    db_column_change_t *c;
+    db_generated_t stored;
+    db_stmt_t *rules;
+    db_value_t *row;
+    db_status_t status;
+    size_t i;
+    t = change->table;
+    c = change->shape;
+    if (!t || !c || change->kind != ST_ADD_COLUMN) return db_fail(db, DB_ERROR, 0, "no column was added");
+    if (ds_vec_size(&t->generated) == DB_MAX_COLUMNS) return db_fail(db, DB_LIMIT, 0, "too many generated columns");
+    stored.column = c->index;
+    stored.text = db_copy(db, text, strlen(text));
+    if (!stored.text || ds_vec_push(&t->generated, &stored) != DS_OK) {
+        db_free(db, stored.text);
+        return db_alloc_error(db);
+    }
+    c->action = 7;
+    c->generated_at = ds_vec_size(&t->generated) - 1;
+    t->version = ++db->layout_epoch;
+    rules = NULL;
+    status = db_rules_statement(db, t, &rules);
+    for (i = 0; status == DB_OK && i < ds_vec_size(&t->rows); i++) {
+        if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
+        row = db_slot(t, i)->row;
+        if (row) status = db_generate_column(rules, row, c->index);
+    }
+    if (rules) db_finalize(rules);
+    return status;
+}
+
 /* ADD COLUMN, DROP COLUMN and ALTER COLUMN on a table that no other entry
  * of the current transaction touches. Statements prepared earlier must be
  * prepared again: the table's layout version changes. */
@@ -615,8 +651,6 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
         else if (db_index_uses(t, i)) status = db_fail(db, DB_CONSTRAINT, 0, "column is used by an index");
         else if (t->identity && t->identity_column == i)
             status = db_fail(db, DB_CONSTRAINT, 0, "cannot drop an identity column");
-        else if (db_is_generated(t, i))
-            status = db_fail(db, DB_CONSTRAINT, 0, "cannot drop a generated column");
         else if (t->period_name && (i == t->period_start || i == t->period_end))
             status = db_fail(db, DB_CONSTRAINT, 0, "column is used by a period");
         else if (db_column_referenced(db, t, i))
@@ -624,7 +658,26 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
         if (status == DB_OK) {
             size_t g;
             c->column = *col;
-            status = rebuild(db, t, c, 0, NULL);
+            /* A generated column's expression goes with it, kept for undo. */
+            for (g = 0; g < ds_vec_size(&t->generated); g++) {
+                db_generated_t *gen;
+                gen = (db_generated_t *)ds_vec_at(&t->generated, g);
+                if (gen->column != c->index) continue;
+                if (!strcmp(gen->text, "ROW START") || !strcmp(gen->text, "ROW END")) {
+                    status = db_fail(db, DB_CONSTRAINT, 0, "cannot drop a system-time period column");
+                    break;
+                }
+                c->generated = *gen;
+                c->generated_at = g;
+                c->action = 8;
+                ds_vec_erase(&t->generated, g, NULL);
+                break;
+            }
+            if (status == DB_OK) status = rebuild(db, t, c, 0, NULL);
+            if (status != DB_OK && c->action == 8) {
+                (void)ds_vec_insert(&t->generated, c->generated_at, &c->generated);
+                c->action = 0;
+            }
             if (status == DB_OK) db_unique_shift(t, c->index, -1);
             if (status == DB_OK) db_index_shift(t, c->index, -1);
             if (status == DB_OK) db_foreign_key_shift(db, t, c->index, -1);
@@ -737,6 +790,13 @@ void db_undo_columns(db_t *db, db_change_t *change)
     db_column_t *col;
     t = change->table;
     c = change->shape;
+    if (change->kind == ST_ADD_COLUMN && c->action == 7 && c->generated_at < ds_vec_size(&t->generated)) {
+        /* The added column's expression, listed last. */
+        db_generated_t g;
+        ds_vec_erase(&t->generated, c->generated_at, &g);
+        db_free(db, g.text);
+        c->action = 0;
+    }
     if (c->rebuilt) {
         columns = t->columns; rows = t->rows;
         t->columns = c->columns; t->rows = c->rows; t->primary = c->primary;
@@ -754,6 +814,11 @@ void db_undo_columns(db_t *db, db_change_t *change)
             for (g = 0; g < ds_vec_size(&t->generated); g++)
                 if (((db_generated_t *)ds_vec_at(&t->generated, g))->column >= c->index)
                     ((db_generated_t *)ds_vec_at(&t->generated, g))->column++;
+            if (c->action == 8) {
+                /* The dropped generated column's expression, back in place. */
+                (void)ds_vec_insert(&t->generated, c->generated_at, &c->generated);
+                c->action = 0;
+            }
         }
     } else if (c->action == 6) {
         ds_vec_insert(&t->generated, c->generated_at, &c->generated);
@@ -807,6 +872,7 @@ void db_finish_columns(db_t *db, db_change_t *change, int commit)
                 db_free(db, c->column.name);
                 db_free(db, c->column.domain);
                 if (db_sequence_default(&c->column)) db_free(db, c->column.sequence);
+                if (c->action == 8) db_free(db, c->generated.text);
                 if (!c->column.domain_default) db_value_release(db, &c->column.default_value);
             } else free_rows(db, &c->rows, 0, 1);
         }

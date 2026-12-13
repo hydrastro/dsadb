@@ -2603,12 +2603,19 @@ static void write_column_change(snapshot_stream_t *s, db_change_t *entry)
     db_column_t *col;
     c = entry->shape;
     col = (db_column_t *)ds_vec_at(&entry->table->columns, c->index);
-    write_byte(s, entry->kind == ST_ADD_COLUMN ? 9 : entry->kind == ST_DROP_COLUMN ? 10 : 11);
+    /* Tag 15: ADD COLUMN with a generation expression, after tag 9's parts. */
+    write_byte(s, entry->kind == ST_ADD_COLUMN ? (c->action == 7 ? 15 : 9) : entry->kind == ST_DROP_COLUMN ? 10 : 11);
     write_name(s, entry->name);
     if (entry->kind == ST_ADD_COLUMN) {
         write_column_def(s, &c->column, c->column.name);
         if (c->column.clock_default) write_cell(s, &c->column, &c->fill);
         else if (c->column.has_default) write_cell(s, &c->column, &c->column.default_value);
+        if (c->action == 7) {
+            const char *text;
+            text = ((db_generated_t *)ds_vec_at(&entry->table->generated, c->generated_at))->text;
+            write_u32(s, strlen(text));
+            write_bytes(s, text, strlen(text));
+        }
     } else if (entry->kind == ST_DROP_COLUMN) write_name(s, c->column.name);
     else {
         write_name(s, c->column.name);
@@ -2627,7 +2634,7 @@ static void write_column_change(snapshot_stream_t *s, db_change_t *entry)
 
 static void read_column_change(snapshot_stream_t *s, int tag)
 {
-    char table[64], column[64], domain[64], sequence[64];
+    char table[64], column[64], domain[64], sequence[64], *generated;
     db_column_t def, *target;
     db_change_t change;
     db_value_t fill;
@@ -2638,13 +2645,28 @@ static void read_column_change(snapshot_stream_t *s, int tag)
     memset(&change, 0, sizeof(change));
     memset(&def, 0, sizeof(def));
     db_value_clear(&fill);
-    change.kind = tag == 9 ? ST_ADD_COLUMN : tag == 10 ? ST_DROP_COLUMN : ST_ALTER_COLUMN;
+    generated = NULL;
+    change.kind = tag == 9 || tag == 15 ? ST_ADD_COLUMN : tag == 10 ? ST_DROP_COLUMN : ST_ALTER_COLUMN;
     action = 0;
     read_name(s, table);
-    if (tag == 9) {
+    if (tag == 9 || tag == 15) {
         read_column_def(s, &def, column, domain, sequence);
         if (s->status == DB_OK && def.has_default)
             read_cell(s, &def, def.clock_default ? &fill : &def.default_value);
+        if (s->status == DB_OK && tag == 15) {
+            unsigned long size;
+            size = read_u32(s);
+            if (s->status == DB_OK && (!size || size > CHECK_TEXT_LIMIT)) corrupt(s);
+            if (s->status == DB_OK) {
+                generated = (char *)db_alloc(s->db, size + 1);
+                if (!generated) s->status = db_alloc_error(s->db);
+                else {
+                    read_bytes(s, generated, size);
+                    generated[size] = '\0';
+                    if (s->status == DB_OK && memchr(generated, 0, size)) corrupt(s);
+                }
+            }
+        }
     } else {
         read_name(s, column);
         def.name = column;
@@ -2687,6 +2709,14 @@ static void read_column_change(snapshot_stream_t *s, int tag)
     if (s->status == DB_OK)
         s->status = db_alter_columns(s->db, &change, table, column, &def, action,
                                      fill.type != DB_NULL ? &fill : NULL);
+    if (s->status == DB_OK && generated) {
+        s->status = db_add_generated(s->db, &change, generated);
+        if (s->status != DB_OK) {
+            db_undo_columns(s->db, &change);
+            db_finish_columns(s->db, &change, 0);
+        }
+    }
+    db_free(s->db, generated);
     if (s->status == DB_OK) db_release_change(s->db, &change, 1);
     else if (s->status == DB_NOT_FOUND || s->status == DB_CONSTRAINT || s->status == DB_STATE)
         s->status = db_fail(s->db, DB_CORRUPT, 0, "invalid stored column change");
@@ -3155,7 +3185,7 @@ db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal)
             else if (tag == 3 || tag == 4) read_edits(&s, tag == 3 ? ST_UPDATE : ST_DELETE);
             else if (tag >= 5 && tag <= 7) read_schema_edit(&s, tag);
             else if (tag == 8) read_truncate(&s);
-            else if (tag >= 9 && tag <= 11) read_column_change(&s, tag);
+            else if ((tag >= 9 && tag <= 11) || tag == 15) read_column_change(&s, tag);
             else if (tag == 12) read_sequence_change(&s);
             else if (tag == 13 || tag == 14) read_constraint_change(&s, tag);
             else corrupt(&s);

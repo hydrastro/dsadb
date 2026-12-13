@@ -103,6 +103,7 @@ static void expect_error(db_t *db, const char *sql, db_status_t expected)
         }
         db_finalize(stmt);
     }
+    if (status != expected) fprintf(stderr, "expected status %d, got %d: %s\n", (int)expected, (int)status, sql);
     CHECK(status == expected);
     CHECK(db_last_error(db)->code == expected);
 }
@@ -5027,7 +5028,11 @@ static void test_generated_columns(void)
     expect_error(db, "MERGE INTO p USING (SELECT 1 AS id) AS s ON p.id = s.id WHEN MATCHED THEN "
                      "UPDATE SET tag = 'x'", DB_CONSTRAINT);
     expect_error(db, "ALTER TABLE p DROP COLUMN qty", DB_CONSTRAINT);
-    expect_error(db, "ALTER TABLE p DROP COLUMN total", DB_CONSTRAINT);
+    /* A generated column can be dropped, and the drop undone. */
+    execute(db, "BEGIN");
+    execute(db, "ALTER TABLE p DROP COLUMN total");
+    execute(db, "ROLLBACK");
+    scalar(db, "SELECT total = 2 FROM p WHERE id = 3", DB_BOOLEAN, 1);
     expect_error(db, "ALTER TABLE p RENAME COLUMN price TO cost", DB_CONSTRAINT);
     expect_error(db, "ALTER TABLE p ALTER COLUMN total SET DEFAULT 1", DB_CONSTRAINT);
     expect_error(db, "CREATE TABLE bad(a INT, b INT GENERATED ALWAYS AS (b + 1))", DB_TYPE);

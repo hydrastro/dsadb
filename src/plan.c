@@ -46,6 +46,9 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
         return db_fail(s->db, DB_NOT_FOUND, expr->offset, "column unavailable in VALUES");
     /* Expanded unqualified stars already carry a bound slot and type. */
     if (!expr->name) return DB_OK;
+    /* An index's hidden column: the engine's own statements only. */
+    if (expr->name[0] == '.' && !s->db->internal_auth)
+        return db_fail(s->db, DB_NOT_FOUND, expr->offset, "unknown column");
     if (expr->period_part) {
         found = find_period(s, expr, 1);
         return found == 1 ? DB_OK : db_fail(s->db, found ? DB_TYPE : DB_NOT_FOUND, expr->offset,
@@ -1081,7 +1084,7 @@ static db_status_t bind_targets(db_stmt_t *stmt)
         memset(assigned, 0, sizeof(assigned));
         for (a = stmt->upsert; a; a = a->next) {
             for (a->dst = 0; a->dst < width && strcmp(columns[a->dst].name,a->target); a->dst++) {}
-            if (a->dst == width)
+            if (a->dst == width || (db_hidden_column(&columns[a->dst]) && !stmt->db->internal_auth))
                 return db_fail(stmt->db, DB_NOT_FOUND, 0, "unknown upsert column");
             if (assigned[a->dst])
                 return db_fail(stmt->db, DB_CONSTRAINT, 0, "duplicate upsert target");
@@ -1099,6 +1102,24 @@ static db_status_t bind_targets(db_stmt_t *stmt)
         }
         return DB_OK;
     }
+    if (stmt->kind == ST_INSERT && !count) {
+        /* Without a column list, the columns a statement can see. */
+        size_t visible;
+        columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
+        for (j = visible = 0; j < width; j++) visible += !db_hidden_column(&columns[j]);
+        if (visible != width && stmt->insert_width == visible) {
+            db_target_t t;
+            for (j = 0; j < width; j++) {
+                if (db_hidden_column(&columns[j])) continue;
+                t.name = columns[j].name;
+                t.column = j;
+                t.offset = 0;
+                if (ds_vec_push(&stmt->targets, &t) != DS_OK) return db_alloc_error(stmt->db);
+            }
+            count = visible;
+        } else if (visible != width)
+            return db_fail(stmt->db, DB_TYPE, 0, "VALUES width does not match target columns");
+    }
     if (stmt->kind == ST_INSERT && stmt->insert_width != (count ? count : width))
         return db_fail(stmt->db, DB_TYPE, 0, "VALUES width does not match target columns");
     if (count == 0) {
@@ -1111,7 +1132,7 @@ static db_status_t bind_targets(db_stmt_t *stmt)
         target = (db_target_t *)ds_vec_at(&stmt->targets, i);
         for (j = 0; j < width; j++)
             if (strcmp(columns[j].name, target->name) == 0) break;
-        if (j == width)
+        if (j == width || (db_hidden_column(&columns[j]) && !stmt->db->internal_auth))
             return db_fail(stmt->db, DB_NOT_FOUND, target->offset, "unknown target column");
         if (assigned[j])
             return db_fail(stmt->db, DB_CONSTRAINT, target->offset, "duplicate target column");
@@ -1214,6 +1235,7 @@ static db_status_t append_columns(db_stmt_t *s, ds_vec_t *out, db_table_t *table
     /* A hierarchical query's derived table lists only its item's columns. */
     n = table->star_columns ? table->star_columns : ds_vec_size(&table->columns);
     for (i = 0; i < n; i++) {
+        if (db_hidden_column((db_column_t *)ds_vec_at(&table->columns, i))) continue;
         status = append_column(s, out, (db_column_t *)ds_vec_at(&table->columns, i), alias, i, edits);
         if (status != DB_OK) return status;
     }
@@ -2975,20 +2997,95 @@ static void plan_query_probes(db_stmt_t *s, db_expr_t *expr)
 
 /* Equalities between a column of the scanned table and a value fixed for
  * one execution, from the top-level conjuncts of WHERE. */
-static void index_equalities(db_stmt_t *s, db_expr_t *expr, db_expr_t **values)
+/* An expression index's key: its hidden column and the expression the
+ * column stores, as parsed from the column's generation text. */
+typedef struct hidden_key {
+    size_t column;
+    db_expr_t *expr;
+} hidden_key_t;
+
+/* The keys of the table's expression indexes. */
+static size_t hidden_keys(db_stmt_t *s, hidden_key_t *keys)
+{
+    const db_generated_t *g;
+    db_expr_t *e;
+    size_t i, n;
+    for (i = n = 0; i < ds_vec_size(&s->table->generated) && n < DB_MAX_COLUMNS; i++) {
+        g = (const db_generated_t *)ds_vec_at(&s->table->generated, i);
+        if (!db_hidden_column((db_column_t *)ds_vec_at(&s->table->columns, g->column))) continue;
+        if (db_parse_expression(s, s->table->name, g->text, &e) != DB_OK) {
+            db_clear_error(s->db);
+            continue;
+        }
+        keys[n].column = g->column;
+        keys[n++].expr = e;
+    }
+    return n;
+}
+
+/* Whether a bound WHERE operand computes what an unbound expression does:
+ * the same operators and literals over the same columns of the table,
+ * none of them under a collation (the index holds values as they are). */
+static int same_tree(const db_stmt_t *s, const db_expr_t *a, const db_expr_t *b, size_t depth)
+{
+    const db_expr_t *x, *y;
+    const db_column_t *column;
+    if (!a || !b) return a == b;
+    if (depth > 64 || a->op != b->op) return 0;
+    if (a->op == OP_COLUMN) {
+        if (a->index >= s->left_width || a->index >= ds_vec_size(&s->table->columns) || a->collation ||
+            !b->name || (b->qualifier && strcmp(b->qualifier, db_bare_name(s->table->name)))) return 0;
+        column = (const db_column_t *)ds_vec_at((ds_vec_t *)&s->table->columns, a->index);
+        return !strcmp(column->name, b->name) && !column->collation;
+    }
+    if (a->op == OP_LITERAL) {
+        if (a->value.type != b->value.type || a->untyped != b->untyped) return 0;
+        if (db_is_string(a->value.type))
+            return a->value.u.basic.text.size == b->value.u.basic.text.size &&
+                   !memcmp(a->value.u.basic.text.data, b->value.u.basic.text.data, a->value.u.basic.text.size);
+        return a->value.type == DB_NULL || !db_compare_values(&a->value, &b->value);
+    }
+    if (a->op < OP_NEG || a->op == OP_SUBQUERY || a->op == OP_CALL || a->index != b->index ||
+        a->value.type != b->value.type) return 0;
+    if (a->op == OP_CAST || a->op == OP_TRY_CAST) {
+        if (a->value.u.cast.precision != b->value.u.cast.precision || a->value.u.cast.scale != b->value.u.cast.scale ||
+            a->value.u.cast.smallint != b->value.u.cast.smallint ||
+            a->value.u.cast.fixed_char != b->value.u.cast.fixed_char ||
+            a->value.u.cast.char_limit != b->value.u.cast.char_limit ||
+            a->value.u.cast.cardinality != b->value.u.cast.cardinality) return 0;
+    } else if (a->value.u.basic.integer != b->value.u.basic.integer) return 0;
+    for (x = a->left, y = b->left; x || y; x = x->next, y = y->next)
+        if (!x || !y || !same_tree(s, x, y, depth + 1)) return 0;
+    return same_tree(s, a->right, b->right, depth + 1);
+}
+
+static void index_equalities(db_stmt_t *s, db_expr_t *expr, db_expr_t **values, const hidden_key_t *keys,
+                             size_t key_count)
 {
     db_expr_t *column, *value;
+    size_t k;
     if (!expr) return;
     if (expr->op == OP_AND) {
-        index_equalities(s, expr->left, values);
-        index_equalities(s, expr->right, values);
+        index_equalities(s, expr->left, values, keys, key_count);
+        index_equalities(s, expr->right, values, keys, key_count);
         return;
     }
     if (expr->op != OP_EQ) return;
     column = expr->left;
     value = expr->right;
     if (column->op != OP_COLUMN) { column = expr->right; value = expr->left; }
-    if (column->op != OP_COLUMN || column->index >= s->left_width || !is_bound_value(value)) return;
+    if (column->op != OP_COLUMN) {
+        /* An expression index's expression = value. */
+        for (k = 0; k < key_count; k++) {
+            if (values[keys[k].column]) continue;
+            if (is_bound_value(expr->right) && same_tree(s, expr->left, keys[k].expr, 0))
+                values[keys[k].column] = expr->right;
+            else if (is_bound_value(expr->left) && same_tree(s, expr->right, keys[k].expr, 0))
+                values[keys[k].column] = expr->left;
+        }
+        return;
+    }
+    if (column->index >= s->left_width || !is_bound_value(value)) return;
     if (!values[column->index]) values[column->index] = value;
 }
 
@@ -3004,16 +3101,18 @@ static int covered(db_expr_t **values, const size_t *columns, size_t count)
 static db_status_t plan_index(db_stmt_t *s)
 {
     db_expr_t *values[DB_MAX_COLUMNS];
+    hidden_key_t keys[DB_MAX_COLUMNS];
     db_unique_t *u;
     db_index_t *ix;
     const size_t *columns;
-    size_t i, j, count;
+    size_t i, j, count, key_count;
     if (!s->where || !s->table || s->table->disk || s->info || s->series || s->left_derived || s->lookup ||
         s->lookup_row_id || s->probe_list || s->probe_query || s->key_range || s->lower_id || s->upper_id ||
         s->preserves_right || s->kind == ST_INSERT || s->left_width > DB_MAX_COLUMNS ||
         (!ds_vec_size(&s->table->uniques) && !ds_vec_size(&s->table->indexes))) return DB_OK;
     memset(values, 0, sizeof(values));
-    index_equalities(s, s->where, values);
+    key_count = ds_vec_size(&s->table->generated) ? hidden_keys(s, keys) : 0;
+    index_equalities(s, s->where, values, keys, key_count);
     for (i = 0; !s->unique_probe && i < ds_vec_size(&s->table->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&s->table->uniques, i);
         if (!u->overlaps && covered(values, u->columns, u->count)) s->unique_probe = u;
@@ -3980,7 +4079,7 @@ static db_status_t compile_merge(db_stmt_t *s)
     db_column_t *col;
     db_expr_t *check_exprs[DB_MAX_CHECKS + DB_MAX_COLUMNS];
     unsigned char seen[DB_MAX_COLUMNS];
-    size_t i, j, k, width;
+    size_t i, j, k, width, visible;
     int type;
     db_status_t status;
     s->plan = s->delta == DELTA_OLD ? "MERGE | OLD TABLE" : s->delta == DELTA_NEW ? "MERGE | NEW TABLE" :
@@ -3998,15 +4097,25 @@ static db_status_t compile_merge(db_stmt_t *s)
         }
         if (c->action == MERGE_DELETE) db_require(s, s->table_name, NULL, PRIV_DELETE);
         if (c->action != MERGE_UPDATE && c->action != MERGE_INSERT) continue;
-        if (c->action == MERGE_INSERT && (c->named ? c->named : width) != c->count)
+        /* Without names, the values go to the columns statements see. */
+        for (k = visible = 0; k < width; k++)
+            visible += !db_hidden_column((db_column_t *)ds_vec_at(&s->table->columns, k));
+        if (c->action == MERGE_INSERT && (c->named ? c->named : visible) != c->count)
             return db_fail(s->db, DB_TYPE, c->offset, "VALUES width does not match target columns");
         memset(seen, 0, sizeof(seen));
         for (j = 0; j < c->count; j++) {
             if (c->named) {
                 for (k = 0; k < width; k++)
-                    if (!strcmp(((db_column_t *)ds_vec_at(&s->table->columns, k))->name, c->names[j])) break;
+                    if (!db_hidden_column((db_column_t *)ds_vec_at(&s->table->columns, k)) &&
+                        !strcmp(((db_column_t *)ds_vec_at(&s->table->columns, k))->name, c->names[j])) break;
                 if (k == width) return db_fail(s->db, DB_NOT_FOUND, c->offset, "unknown target column");
-            } else k = j;
+            } else {
+                size_t n;
+                for (k = n = 0; k < width; k++) {
+                    if (db_hidden_column((db_column_t *)ds_vec_at(&s->table->columns, k))) continue;
+                    if (n++ == j) break;
+                }
+            }
             if (seen[k]) return db_fail(s->db, DB_CONSTRAINT, c->offset, "duplicate target column");
             if (!c->defaults[j] && s->table->identity && s->table->identity_always && k == s->table->identity_column)
                 return db_fail(s->db, DB_CONSTRAINT, c->offset, "a GENERATED ALWAYS identity column takes only DEFAULT");
@@ -4065,11 +4174,13 @@ db_status_t db_compile(db_stmt_t *s)
         return db_call_prepare(s);
     }
     if (s->kind == ST_MATVIEW || s->kind == ST_COMMENT || s->kind == ST_COLLATION || s->kind == ST_POLICY ||
-        s->kind == ST_PARTITION || s->kind == ST_FOREIGN || s->kind == ST_DROP_LIST || s->kind == ST_OWNED) {
+        s->kind == ST_PARTITION || s->kind == ST_FOREIGN || s->kind == ST_DROP_LIST || s->kind == ST_OWNED ||
+        s->kind == ST_EXPR_INDEX) {
         s->plan = s->kind == ST_COMMENT ? "COMMENT" : s->kind == ST_COLLATION ? "COLLATION" :
                   s->kind == ST_POLICY ? "POLICY" : s->kind == ST_PARTITION ? "PARTITION" :
                   s->kind == ST_FOREIGN ? "FOREIGN DATA" : s->kind == ST_DROP_LIST ? "DROP" :
-                  s->kind == ST_OWNED ? "ALTER SEQUENCE" : "MATERIALIZED VIEW";
+                  s->kind == ST_OWNED ? "ALTER SEQUENCE" : s->kind == ST_EXPR_INDEX ? "CREATE INDEX" :
+                  "MATERIALIZED VIEW";
         return DB_OK;
     }
     if (s->kind >= ST_BEGIN) {
