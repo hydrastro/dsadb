@@ -1,3 +1,67 @@
+# 1.7.0 — Passwords, psql's \d, and pg_stat_statements
+
+- The server asks for passwords: `--auth scram-sha-256` (PostgreSQL's
+  default since 14: RFC 5802 and 7677, channel binding off), `password`
+  (in the clear), `md5` (SCRAM, as PostgreSQL's does with SCRAM
+  verifiers), `trust` (the default); `--auth-local` for the Unix socket.
+  A connection that authenticates is its role: privileges apply, `SET
+  SESSION AUTHORIZATION` to another user needs the owner's login (42501),
+  `RESET SESSION AUTHORIZATION` returns to the login. Failures are alike
+  (28P01) for a wrong password, no password, an expired one or no such
+  role (made-up keys and a name-derived salt, as PostgreSQL's); NOLOGIN
+  roles are refused (28000); connections that do not authenticate within
+  a minute close. A warning when trust listens beyond the loopback.
+- Roles keep their logins in a hidden table ".logins": `PASSWORD 'x'`,
+  `PASSWORD NULL`, `LOGIN`, `NOLOGIN`, `VALID UNTIL`, MySQL's
+  `IDENTIFIED BY`, on CREATE and ALTER ROLE or USER (`CURRENT_USER`,
+  `SESSION_USER`, `CURRENT_ROLE` too) and on the owner `dsadb`. Only the
+  owner sets them, but for a role's own password. The password is kept as
+  PostgreSQL's SCRAM-SHA-256 verifier (4,096 iterations, SASLprep for
+  non-ASCII passwords); a verifier or md5 hash given as the password is
+  kept as it is, so pg_authid's verifiers log in unchanged. Dumps write
+  `ALTER ROLE ... WITH LOGIN PASSWORD 'SCRAM-SHA-256$...'`.
+- `db_session_login`, `db_login_start`, `db_login_scram`,
+  `db_login_password`, `db_login_free`: the same checks for other servers.
+- `RESET ROLE` and `RESET SESSION AUTHORIZATION`.
+- pg_catalog for psql's `\d` family and drivers' introspection:
+  `pg_class`, `pg_attribute`, `pg_type`, `pg_index`, `pg_constraint`,
+  `pg_attrdef`, `pg_am`, `pg_roles`, `pg_authid`, `pg_user`, `pg_shadow`,
+  `pg_auth_members`, `pg_description`, `pg_proc`, `pg_collation`,
+  `pg_sequence`, `pg_tablespace`, `pg_language`, `pg_enum`, `pg_indexes`,
+  `pg_matviews`, `pg_sequences`, and empty `pg_inherits`, `pg_policy`,
+  `pg_trigger`, `pg_statistic_ext`, `pg_publication*`, `pg_depend`,
+  `pg_rewrite`, `pg_extension`; `pg_database` and `pg_namespace` with
+  PostgreSQL 16's columns. Functions: `format_type`, `pg_get_expr`,
+  `pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_viewdef`,
+  `pg_get_function_result`, `pg_get_function_arguments`,
+  `pg_encoding_to_char`, `obj_description`, `col_description`,
+  `pg_get_userbyid`, `pg_table_is_visible`, `pg_*_is_visible`,
+  `pg_table_size`, `pg_relation_size`, `pg_total_relation_size`,
+  `pg_indexes_size`, `pg_size_pretty`, `pg_get_serial_sequence`,
+  `quote_ident`, `current_schemas`, `has_*_privilege`. Casts to
+  `regclass`, `regtype`, `regnamespace`, `regrole`, `regproc`, `oid`,
+  `name` and `pg_catalog.`-qualified types; `OPERATOR(schema.op)`; bare
+  `pg_*` names; `pg_catalog.f(...)` in FROM; a function in FROM as a row
+  (`WITH ORDINALITY`); a one-column function's alias as its value; an
+  untyped `'{...}'` compared with an array.
+- `pg_stat_statements` and `pg_stat_statements_reset()`: executions, rows
+  and times (min, max, mean, standard deviation, total) per statement
+  text an application prepares, the server's simple queries by shape;
+  failures and the engine's own statements are not counted. Setting
+  `track_statements`: off embedded, on in `dsadb --serve`.
+- pgbench against PostgreSQL 16 (pg_stat_statements on): TPC-B 2,715 /
+  4,962 / 3,763 with 1 / 4 / 16 clients (PostgreSQL 2,120 / 3,042 /
+  2,260), simple update 3,374 / 7,290 / 10,277 (2,769 / 6,631 / 7,087),
+  select-only 26,455 / 81,553 / 105,586 (16,864 / 88,799 / 69,302).
+- `pg_table_is_visible` of an oid that names nothing is NULL, as
+  PostgreSQL's.
+- `tests/logins.py`: a SCRAM client written from the RFCs against the
+  library, random roles, passwords (SASLprep cases), verifiers, md5
+  hashes, VALID UNTIL, rollbacks, malformed messages, reopening and dumps;
+  `tests/server.py`: SCRAM and password logins through libpq and psycopg,
+  privileges of logged-in roles, the catalog through queries and psql's
+  `\d` commands, pg_stat_statements.
+
 # 1.6.0 — Simple queries at prepared speed; stores that compact themselves
 
 - The server prepares a simple query once per shape: integer and string

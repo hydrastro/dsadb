@@ -261,9 +261,45 @@ typedef enum db_info_kind {
     INFO_SQL_FEATURES, INFO_SQL_PARTS, INFO_SQL_IMPLEMENTATION_INFO, INFO_SQL_SIZING,
     /* pg_catalog's views that drivers read (information_schema.c). */
     INFO_PG_CURSORS, INFO_PG_SETTINGS, INFO_PG_DATABASE, INFO_PG_NAMESPACE, INFO_PG_TABLES, INFO_PG_VIEWS,
-    INFO_PG_STAT_TABLES
+    INFO_PG_STAT_TABLES,
+    /* pg_catalog's relations psql and introspection read (pg_catalog.c). */
+    INFO_PG_CLASS, INFO_PG_ATTRIBUTE, INFO_PG_TYPE, INFO_PG_INDEX, INFO_PG_CONSTRAINT, INFO_PG_ATTRDEF,
+    INFO_PG_AM, INFO_PG_ROLES, INFO_PG_AUTHID, INFO_PG_USER, INFO_PG_SHADOW, INFO_PG_AUTH_MEMBERS,
+    INFO_PG_INHERITS, INFO_PG_DESCRIPTION, INFO_PG_POLICY, INFO_PG_TRIGGER, INFO_PG_PROC, INFO_PG_COLLATION,
+    INFO_PG_SEQUENCE, INFO_PG_TABLESPACE, INFO_PG_LANGUAGE, INFO_PG_ENUM, INFO_PG_STATISTIC_EXT,
+    INFO_PG_PUBLICATION, INFO_PG_PUBLICATION_REL, INFO_PG_PUBLICATION_NAMESPACE, INFO_PG_DEPEND,
+    INFO_PG_REWRITE, INFO_PG_EXTENSION, INFO_PG_INDEXES, INFO_PG_MATVIEWS, INFO_PG_SEQUENCES,
+    INFO_PG_STAT_STATEMENTS
 } db_info_kind_t;
 db_info_kind_t db_pg_catalog_view(const char *name);
+typedef struct db_info_field {
+    const char *name;
+    db_type_t type;
+} db_info_field_t;
+/* pg_catalog.c: the relations' kinds, fields and rows, and the functions. */
+db_info_kind_t db_pg_catalog_kind(const char *name);
+int db_pg_catalog_fields(db_info_kind_t kind, const db_info_field_t **fields, size_t *count);
+struct db_table;
+db_status_t db_pg_catalog_rows(db_t *db, struct db_table *view);
+enum {
+    PGF_FORMAT_TYPE, PGF_GET_EXPR, PGF_GET_INDEXDEF, PGF_GET_CONSTRAINTDEF, PGF_GET_VIEWDEF,
+    PGF_FUNCTION_RESULT, PGF_FUNCTION_ARGUMENTS, PGF_ENCODING_TO_CHAR, PGF_OBJ_DESCRIPTION,
+    PGF_COL_DESCRIPTION, PGF_GET_USERBYID, PGF_TABLE_IS_VISIBLE, PGF_IS_VISIBLE, PGF_FALSE, PGF_SAME,
+    PGF_RELATION_SIZE, PGF_INDEXES_SIZE, PGF_SIZE_PRETTY, PGF_NULL_TEXT, PGF_SERIAL_SEQUENCE,
+    PGF_REGCLASS, PGF_REGTYPE, PGF_REGNAMESPACE, PGF_REGROLE, PGF_REGPROC, PGF_QUOTE_IDENT,
+    PGF_STAT_STATEMENTS_RESET
+};
+/* A pg_catalog function's code for name with args arguments, or -1; its result type. */
+int db_pg_function(const char *name, size_t args);
+int db_pg_function_type(int code);
+struct db_stmt;
+struct db_instruction;
+db_status_t db_pg_function_call(struct db_stmt *s, const struct db_instruction *ins, const db_value_t *args,
+                                db_value_t *out);
+/* 'name'::regclass (kind PGF_REGCLASS, PGF_REGTYPE, ...): its oid. */
+db_status_t db_pg_lookup_oid(db_t *db, int kind, const char *name, long *out);
+long db_pg_name_oid(const char *name);
+long db_pg_role_oid(const char *name);
 
 /* A sequence generator (SQL:2023 T176), standalone or behind an identity
  * column (T174). Numbers are BIGINT values; next values are not undone by
@@ -503,6 +539,7 @@ typedef enum db_op {
     /* Spatial functions (spatial.c): OP_ST_GEOMFROMTEXT to OP_MBR_EQUALS. */
     OP_SET_CONFIG,                 /* PostgreSQL's set_config(name, value, local): the value. */
     OP_CURRENT_SETTING,            /* current_setting(name [, missing_ok]): an engine setting's text. */
+    OP_PG_CATALOG,                 /* A pg_catalog function (pg_catalog.c); value: its PGF_ code. */
     /* PostgreSQL's x op ANY (array) and x op ALL (array): two operands,
      * the comparison in value.u.basic.integer. */
     OP_ANY_ARRAY, OP_ALL_ARRAY,
@@ -1281,6 +1318,14 @@ typedef struct db_grant_stmt {
     char **grantees;               /* Authorization identifiers, or PUBLIC. */
     size_t grantee_count;
     int if_exists;                 /* CREATE ... IF NOT EXISTS, DROP ... IF EXISTS. */
+    /* CREATE and ALTER ROLE or USER's login attributes (login.c). */
+    int user;                      /* CREATE USER: LOGIN unless NOLOGIN. */
+    int login;                     /* 0 not said, 1 LOGIN, 2 NOLOGIN. */
+    int password_given;            /* PASSWORD 'x' or PASSWORD NULL (password NULL). */
+    char *password;
+    int valid_given;               /* VALID UNTIL 'time' (valid_until). */
+    char *valid_until;
+    int current;                   /* ALTER ROLE CURRENT_USER or SESSION_USER (1), CURRENT_ROLE (2). */
 } db_grant_stmt_t;
 
 /* A privilege a statement needs (12.1): on an object, a column of it (NULL:
@@ -1392,8 +1437,22 @@ enum {
     DB_SETTING_STATEMENT_TIMEOUT,
     DB_SETTING_COLUMNAR_SCANS,
     DB_SETTING_COMPACT_RATIO,
+    DB_SETTING_TRACK_STATEMENTS,
     DB_SETTING_COUNT
 };
+/* pg_stat_statements (stats.c): each statement text an application
+ * prepared, its executions, time (ms) and rows. */
+typedef struct db_query_stats {
+    char *query;
+    size_t size;
+    unsigned long hash;
+    long userid;
+    unsigned long calls, rows;
+    double total, minimum, maximum, squares;
+} db_query_stats_t;
+db_query_stats_t *db_query_stats_entry(db_t *db, const char *text, size_t size);
+void db_query_stats_reset(db_t *db);
+void db_query_stats_free(db_t *db);
 unsigned long db_crc32(unsigned long crc, const void *data, size_t size);
 void db_settings_init(db_t *db);
 int db_setting_find(const char *name, size_t size);
@@ -1459,6 +1518,13 @@ struct db {
     int session_zone;               /* SET TIME ZONE: minutes east of UTC (0, UTC, by default). */
     int next_access_mode;           /* SET TRANSACTION outside one: 1 READ ONLY, 2 READ WRITE next. */
     char *session_user;             /* SET SESSION AUTHORIZATION; NULL: "dsadb". */
+    char *login_user;               /* db_session_login's user; NULL: none (embedded). */
+    /* pg_stat_statements: entries, and an index of them by hash (stats.c). */
+    db_query_stats_t *query_stats;
+    size_t query_stats_count, query_stats_capacity;
+    size_t *query_stats_index;
+    size_t query_stats_slots;
+    unsigned long query_stats_generation;
     char *session_role;             /* SET ROLE; NULL: none. */
     /* Roles and privileges (authorization.c): kept in hidden tables, read
      * into a cache that auth_serial invalidates; it changes with every
@@ -1597,6 +1663,14 @@ typedef struct db_leading {
 } db_leading_t;
 
 struct db_stmt {
+    /* pg_stat_statements: the text an application prepared (track_statements),
+     * and its entry while the generation holds. */
+    char *stat_text;
+    size_t stat_size;
+    size_t stat_entry;
+    unsigned long stat_generation;
+    double stat_ms;                 /* The current execution's time so far. */
+    int stat_open;
     /* A CALL's dynamic result sets (T471), in the order their cursors
      * opened: result_index 0 is the statement's own result (its OUT
      * parameters' row), i > 0 the i-th set, read from result_row on. */
@@ -2582,6 +2656,30 @@ extern const size_t db_canonical_count, db_compat_count;
 extern const db_composite_t db_composites[];
 extern const size_t db_composite_count;
 db_status_t db_normalize(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *arg, db_value_t *out);
+/* Digests for logins (digest.c, login.c). */
+void db_sha256_compress(unsigned long h[8], const unsigned char *block);
+void db_md5_digest(const unsigned char *data, size_t size, unsigned char out[16]);
+unsigned long db_random32(db_t *db);
+/* A password's stored form: a SCRAM-SHA-256 verifier (or the verifier or
+ * md5 hash given as the password, kept as it is). */
+db_status_t db_password_verifier(db_t *db, const char *password, char *out, size_t capacity);
+/* VALID UNTIL's text as kept: infinity, -infinity or a timestamp with time zone. */
+db_status_t db_valid_until(db_t *db, const char *text, char *out, size_t capacity);
+/* The hidden ".logins" row of a role (authorization.c): 1 with its
+ * verifier (NULL: none), LOGIN and VALID UNTIL text (NULL: none), copies
+ * the caller frees; 0 when it has none; -1 on an error. */
+int db_login_row(db_t *db, const char *role, char **verifier, int *can_login, char **valid_until);
+/* Whether name is a role (not the owner, not PUBLIC). */
+int db_role_exists(db_t *db, const char *name);
+size_t db_role_count(db_t *db);
+const char *db_role_name(db_t *db, size_t i);
+db_status_t db_role_members_each(db_t *db, db_status_t (*row)(db_t *, const char *, const char *, const char *, int,
+                                                              void *), void *user);
+char *db_matview_text(db_t *db, const char *key);
+/* information_schema.c's, for pg_catalog.c. */
+db_status_t db_info_append(db_t *db, struct db_table *view, const db_value_t *values);
+db_status_t db_info_default(db_t *db, const db_column_t *col, db_value_t *out, char *buffer, char **owned);
+long db_pg_type_oid(const db_column_t *c, long *typmod);
 extern const size_t db_case_lower_runs, db_case_upper_runs;
 int db_unicode_category(unsigned long cp);
 /* Intervals (src/interval.c): u.num holds months or seconds with six places. */

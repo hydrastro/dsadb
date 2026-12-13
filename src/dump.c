@@ -417,6 +417,25 @@ static void roles(dump_t *d)
         put(d, CELL(rows, i, 2) && strcmp(CELL(rows, i, 2), "0") ? " WITH ADMIN OPTION;\n" : ";\n");
     }
     rows_free(d->db, &rows);
+    /* Logins: the password's verifier, never the password, as
+     * PostgreSQL's pg_dumpall writes it. */
+    select_rows(d, ".logins", "SELECT role, CASE WHEN can_login THEN 1 ELSE 0 END, verifier, valid_until "
+                "FROM \".logins\" ORDER BY role", &rows);
+    for (i = 0; d->status == DB_OK && i < rows.count; i++) {
+        put(d, "ALTER ROLE ");
+        put_name(d, CELL(rows, i, 0));
+        put(d, CELL(rows, i, 1) && strcmp(CELL(rows, i, 1), "0") ? " WITH LOGIN" : " WITH NOLOGIN");
+        if (CELL(rows, i, 2)) {
+            put(d, " PASSWORD ");
+            put_text_literal(d, CELL(rows, i, 2), strlen(CELL(rows, i, 2)));
+        }
+        if (CELL(rows, i, 3)) {
+            put(d, " VALID UNTIL ");
+            put_text_literal(d, CELL(rows, i, 3), strlen(CELL(rows, i, 3)));
+        }
+        put(d, ";\n");
+    }
+    rows_free(d->db, &rows);
     flush(d);
 }
 

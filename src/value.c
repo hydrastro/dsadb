@@ -174,7 +174,8 @@ db_status_t db_untyped_value(db_t *db, const db_value_t *text, int type, db_valu
 
 static int coercible(int type)
 {
-    return db_is_numeric(type) || type == DB_BOOLEAN || db_is_temporal(type) || db_is_interval(type);
+    return db_is_numeric(type) || type == DB_BOOLEAN || db_is_temporal(type) || db_is_interval(type) ||
+           db_is_array(type);
 }
 
 /* Whether the code at root is a quoted string with no type. */
@@ -208,7 +209,14 @@ static db_status_t coerce_at(db_stmt_t *stmt, db_program_t *program, size_t root
     db_value_t typed;
     db_status_t status;
     ins = (db_instruction_t *)ds_vec_at(&program->code, root);
-    status = db_untyped_value(stmt->db, &ins->value, type, &typed, ins->offset);
+    if (db_is_array(type)) {
+        /* '{1,2}' beside an array: PostgreSQL's array text. */
+        db_column_t column;
+        memset(&column, 0, sizeof(column));
+        column.type = type;
+        status = db_collection_literal(stmt, &column, ins->value.u.basic.text.data, ins->value.u.basic.text.size,
+                                       &typed);
+    } else status = db_untyped_value(stmt->db, &ins->value, type, &typed, ins->offset);
     if (status != DB_OK) return status;
     ins->value = typed;
     ins->index = 0;

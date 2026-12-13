@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <ctype.h>
 #include <stdio.h>
 
 enum token_kind {
@@ -602,6 +603,8 @@ static void advance(parser_t *p)
     if (p->unicode && p->token == TK_NAME) unicode_name(p);
 }
 
+static int followed_by(const parser_t *p, enum token_kind token, const char *word);
+
 static int keyword(const parser_t *p, const char *word)
 {
     size_t i;
@@ -962,6 +965,17 @@ static char *qualified_name(parser_t *p, db_info_kind_t *info, int *qualified)
     /* The hidden tables of roles and privileges are no statement's. */
     if (p->status == DB_OK && first && first[0] == '.' && !p->stmt->db->internal_auth) {
         parse_fail(p, DB_NOT_FOUND, "unknown table"); return NULL;
+    }
+    if (p->status == DB_OK && p->token != TK_DOT && info && first && !strncmp(first, "pg_", 3) &&
+        !ds_rh_map_contains(&p->stmt->db->catalog, &first)) {
+        /* PostgreSQL searches pg_catalog first: pg_class is pg_catalog.pg_class. */
+        db_info_kind_t kind;
+        kind = db_pg_catalog_view(first);
+        if (kind != INFO_NONE) {
+            *info = kind;
+            *qualified = 1;
+            return first;
+        }
     }
     if (p->status != DB_OK || p->token != TK_DOT) return first;
     advance(p);
@@ -1765,8 +1779,66 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
 {
     db_column_t target;
     db_table_t *domain;
+    int reg;
     memset(&target,0,sizeof(target));
     domain = NULL;
+    /* PostgreSQL's pg_catalog.type names the type. */
+    if (keyword(p, "pg_catalog") && followed_by(p, TK_DOT, NULL)) {
+        advance(p);
+        advance(p);
+    }
+    reg = keyword(p, "regclass") ? PGF_REGCLASS : keyword(p, "regtype") ? PGF_REGTYPE :
+          keyword(p, "regnamespace") ? PGF_REGNAMESPACE : keyword(p, "regrole") ? PGF_REGROLE :
+          keyword(p, "regproc") || keyword(p, "regprocedure") ? PGF_REGPROC : -1;
+    if (reg >= 0 && (expr->op == OP_CAST || expr->op == OP_TRY_CAST) && expr->left) {
+        /* oid alias types: a quoted name is the oid of what it names; an
+         * oid otherwise reads as the name (as regclass's output is). */
+        db_expr_t *operand;
+        operand = expr->left;
+        advance(p);
+        if (close) expect(p, TK_RPAREN);
+        if (p->status != DB_OK) return;
+        if (operand->op == OP_LITERAL && operand->value.type == DB_TEXT) {
+            char name[200];
+            size_t n, i, w;
+            long oid;
+            n = operand->value.u.basic.text.size;
+            if (n >= sizeof(name)) n = sizeof(name) - 1;
+            for (i = w = 0; i < n; i++)
+                if (operand->value.u.basic.text.data[i] != '"') name[w++] = operand->value.u.basic.text.data[i];
+            name[w] = '\0';
+            p->status = db_pg_lookup_oid(p->stmt->db, reg, name, &oid);
+            if (p->status != DB_OK) return;
+            expr->op = OP_LITERAL;
+            expr->left = NULL;
+            expr->index = 0;
+            expr->untyped = 0;
+            db_value_clear(&expr->value);
+            expr->value.type = DB_INTEGER;
+            expr->value.u.basic.integer = oid;
+            /* Cast on to text, it reads as the name again. */
+            expr->name = reg == PGF_REGCLASS ? (char *)"dsadb regclass" : reg == PGF_REGTYPE ? (char *)"dsadb regtype" :
+                         reg == PGF_REGNAMESPACE ? (char *)"dsadb regnamespace" :
+                         reg == PGF_REGROLE ? (char *)"dsadb regrole" : (char *)"dsadb regproc";
+            return;
+        }
+        expr->op = OP_PG_CATALOG;
+        expr->index = 1;
+        db_value_clear(&expr->value);
+        expr->value.u.basic.integer = reg;
+        return;
+    }
+    if (keyword(p, "oid") || keyword(p, "xid") || keyword(p, "cid") || keyword(p, "regoper")) {
+        advance(p);
+        target.type = DB_INTEGER;
+        goto made;
+    }
+    if (keyword(p, "name") || (keyword(p, "char") && p->quoted)) {
+        advance(p);
+        target.type = DB_TEXT;
+        target.char_limit = -1;
+        goto made;
+    }
     if ((keyword(p, "tsvector") || keyword(p, "tsquery")) && !p->quoted && expr->op == OP_CAST) {
         /* PostgreSQL's text search types: the text form, checked and
          * written as PostgreSQL writes it. */
@@ -1784,7 +1856,22 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
         column_type(p, &target);
     else if (!scalar_target_type(p,&target) && !(domain = domain_type(p, &target)) && p->status == DB_OK)
         parse_fail(p,DB_SYNTAX,"expected CAST target type");
+made:
     if (!domain) collection_suffix(p, &target);
+    if (target.type == DB_TEXT && expr->op == OP_CAST && expr->left && expr->left->op == OP_LITERAL &&
+        expr->left->name && !strncmp(expr->left->name, "dsadb reg", 9) && !expr->left->next) {
+        /* 'name'::regclass::text: the name, as regclass writes it. */
+        const char *kind;
+        kind = expr->left->name + 9;
+        expr->op = OP_PG_CATALOG;
+        expr->index = 1;
+        db_value_clear(&expr->value);
+        expr->value.u.basic.integer = !strcmp(kind, "class") ? PGF_REGCLASS : !strcmp(kind, "type") ? PGF_REGTYPE :
+                                      !strcmp(kind, "namespace") ? PGF_REGNAMESPACE :
+                                      !strcmp(kind, "role") ? PGF_REGROLE : PGF_REGPROC;
+        if (close) expect(p, TK_RPAREN);
+        return;
+    }
     expr->value.type = target.type;
     expr->value.u.cast.precision = target.precision;
     expr->value.u.cast.scale = target.scale;
@@ -1956,8 +2043,15 @@ static int compat_call(parser_t *p, db_expr_t *expr)
         { "version", 0, "'DSA DB " DB_VERSION "'" },
         { "current_database", 0, "'dsadb'" }, { "current_catalog", 0, "'dsadb'" },
         { "pg_backend_pid", 0, "0" },
-        { "pg_table_is_visible", 1, "CASE WHEN \"$1\" IS NULL THEN NULL ELSE TRUE END" },
-        { "pg_get_userbyid", 1, "CASE WHEN \"$1\" IS NULL THEN NULL ELSE 'dsadb' END" },
+        { "current_schemas", 1, "CASE WHEN \"$1\" THEN ARRAY['pg_catalog', CURRENT_SCHEMA] "
+          "ELSE ARRAY[CURRENT_SCHEMA] END" },
+        { "pg_my_temp_schema", 0, "0" },
+        { "pg_is_other_temp_schema", 1, "(\"$1\" < 0)" },
+        { "has_table_privilege", 2, "(\"$1\" IS NOT NULL AND \"$2\" IS NOT NULL)" },
+        { "has_schema_privilege", 2, "(\"$1\" IS NOT NULL AND \"$2\" IS NOT NULL)" },
+        { "has_database_privilege", 2, "(\"$1\" IS NOT NULL AND \"$2\" IS NOT NULL)" },
+        { "pg_postmaster_start_time", 0, "CURRENT_TIMESTAMP" },
+        { "inet_server_addr", 0, "CAST(NULL AS VARCHAR)" }, { "inet_server_port", 0, "CAST(NULL AS INTEGER)" },
         { "curdate", 0, "CURRENT_DATE" },
         { "curtime", 0, "LOCALTIME" },
         { "getdate", 0, "LOCALTIMESTAMP" }, { "sysdatetime", 0, "LOCALTIMESTAMP" },
@@ -2284,6 +2378,46 @@ static void match_against(parser_t *p, db_expr_t *expr)
     mode->next = query;
     query->next = columns;
     expr->index = count + 2;
+}
+
+/* A pg_catalog function's name at the token (in FROM, a row of its value). */
+static int pg_function_named(const parser_t *p)
+{
+    char name[64];
+    size_t n, k;
+    n = p->end - p->start;
+    if (n >= sizeof(name)) return 0;
+    for (k = 0; k < n; k++) name[k] = (char)tolower((unsigned char)p->sql[p->start + k]);
+    name[n] = '\0';
+    for (k = 0; k < 4; k++)
+        if (db_pg_function(name, k) >= 0) return 1;
+    return 0;
+}
+
+/* pg_catalog's functions (pg_catalog.c), by name: format_type,
+ * pg_get_indexdef, pg_get_constraintdef, ... */
+static int pg_catalog_call(parser_t *p, db_expr_t *expr)
+{
+    db_expr_t *tail;
+    int code;
+    if (db_pg_function(expr->name, 0) < 0 && db_pg_function(expr->name, 1) < 0 && db_pg_function(expr->name, 2) < 0 &&
+        db_pg_function(expr->name, 3) < 0)
+        return 0;
+    expr->op = OP_PG_CATALOG;
+    tail = NULL;
+    if (followed_by(p, TK_RPAREN, NULL)) {
+        advance(p);
+        advance(p);
+    } else arg_list(p, expr, &tail);
+    if (p->status != DB_OK) return 1;
+    code = db_pg_function(expr->name, expr->index);
+    if (code < 0) {
+        parse_fail(p, DB_SYNTAX, "wrong argument count for a pg_catalog function");
+        return 1;
+    }
+    db_value_clear(&expr->value);
+    expr->value.u.basic.integer = code;
+    return 1;
 }
 
 static int scalar_call(parser_t *p, db_expr_t *expr)
@@ -3834,6 +3968,7 @@ static db_expr_t *prefix(parser_t *p)
                     parse_fail(p, DB_TYPE, "a function cannot modify SQL data");
                 return p->status == DB_OK ? expr : NULL;
             }
+            if (pg_catalog_call(p, expr)) return p->status == DB_OK ? expr : NULL;
             if (scalar_call(p, expr)) return expr;
             if (window_call(p, expr)) return p->status == DB_OK ? expr : NULL;
             expr->op = OP_AGG;
@@ -13276,7 +13411,9 @@ static void from_clause(parser_t *p)
                 join.lateral_stale = 1;
                 join.enclosing = closed;
             } else join.lateral_refs = NULL;
-        } else if ((keyword(p, "generate_series") || keyword(p, "generate_dates")) && !p->quoted &&
+        } else if ((keyword(p, "generate_series") || keyword(p, "generate_dates") ||
+                    (p->token == TK_NAME && !p->quoted && !strncmp(p->sql + p->start, "pg_", 3) &&
+                     p->end - p->start < 64 && pg_function_named(p))) && !p->quoted &&
                    followed_by(p, TK_LPAREN, NULL)) {
             /* GENERATE_SERIES after other FROM items reads them, as in
              * PostgreSQL: LATERAL (SELECT value FROM GENERATE_SERIES (...))
@@ -13302,9 +13439,24 @@ static void from_clause(parser_t *p)
             call_end = look.start;
             memset(&b, 0, sizeof(b));
             b.db = p->stmt->db;
-            text_put(&b, "(SELECT \"dsadb g\".value FROM ");
-            text_add(&b, p->sql + call_start, call_end - call_start);
-            text_put(&b, " AS \"dsadb g\")");
+            if (!keyword(p, "generate_series") && !keyword(p, "generate_dates")) {
+                /* PostgreSQL's function in FROM: its one value, a row,
+                 * [WITH ORDINALITY] numbered. */
+                text_put(&b, "(SELECT ");
+                text_add(&b, p->sql + call_start, call_end - call_start);
+                text_put(&b, " AS value");
+                while (p->status == DB_OK && p->start < call_end) advance(p);
+                if (keyword(p, "with") && followed_by(p, TK_END, "ordinality")) {
+                    advance(p);
+                    advance(p);
+                    text_put(&b, ", CAST(1 AS BIGINT) AS ordinality");
+                }
+                text_put(&b, ")");
+            } else {
+                text_put(&b, "(SELECT \"dsadb g\".value FROM ");
+                text_add(&b, p->sql + call_start, call_end - call_start);
+                text_put(&b, " AS \"dsadb g\")");
+            }
             while (p->status == DB_OK && p->start < call_end) advance(p);
             if (!keyword(p, "as") && !bare_alias(p)) text_put(&b, " AS generate_series");
             if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return; }
@@ -15559,7 +15711,18 @@ static void transaction_statement(parser_t *p)
         take_keyword(p, "savepoint");
         s->kind = ST_RELEASE; s->savepoint_name = identifier(p);
     } else if (take_keyword(p, "checkpoint")) s->kind = ST_CHECKPOINT;
-    else if (take_keyword(p, "reset")) {
+    else if (keyword(p, "reset") && (followed_by(p, TK_END, "role") ||
+                                     (followed_by(p, TK_END, "session") && !followed_by(p, TK_END, "characteristics")))) {
+        /* RESET ROLE: SET ROLE NONE; RESET SESSION AUTHORIZATION: back to
+         * the session's own user (its login on a server). */
+        advance(p);
+        s->kind = ST_SET_AUTHORIZATION;
+        s->cursor_flags = take_keyword(p, "role");
+        if (!s->cursor_flags) {
+            expect_keyword(p, "session");
+            expect_keyword(p, "authorization");
+        }
+    } else if (take_keyword(p, "reset")) {
         /* RESET name | ALL: an engine setting, or every one, to its
          * default (settings.c); other names, as SET does them, change
          * nothing. */
@@ -16388,15 +16551,60 @@ static int view_options(parser_t *p)
     return seen;
 }
 
-/* Login attributes of PostgreSQL's CREATE and ALTER ROLE or USER (LOGIN,
- * PASSWORD 'x', VALID UNTIL ..., CONNECTION LIMIT n, ...) and MySQL's
- * (IDENTIFIED BY 'x', ACCOUNT LOCK, ...): accepted and not kept, as an
- * embedded database has no logins. */
-static void login_options(parser_t *p)
+/* Login attributes of PostgreSQL's CREATE and ALTER ROLE or USER and of
+ * MySQL's: LOGIN, NOLOGIN, [ENCRYPTED] PASSWORD 'x' or NULL, IDENTIFIED BY
+ * 'x' and VALID UNTIL 'time' are kept (authorization.c, login.c); the
+ * others (SUPERUSER, CREATEDB, CONNECTION LIMIT n, IN ROLE ..., ACCOUNT
+ * LOCK, SET name = value, ...) are accepted and not kept. */
+static void login_options(parser_t *p, db_grant_stmt_t *g)
 {
     while (p->status == DB_OK && p->token != TK_END && p->token != TK_SEMI) {
         if (keyword(p, "rename")) {
             parse_fail(p, DB_SYNTAX, "roles cannot be renamed"); return;
+        }
+        if (keyword(p, "set") || keyword(p, "reset")) {
+            /* ALTER ROLE ... SET name = value: a role's settings, not kept. */
+            while (p->status == DB_OK && p->token != TK_END && p->token != TK_SEMI) advance(p);
+            return;
+        }
+        if (take_keyword(p, "login")) { g->login = 1; continue; }
+        if (take_keyword(p, "nologin")) { g->login = 2; continue; }
+        if (keyword(p, "valid") && followed_by(p, TK_END, "until")) {
+            advance(p);
+            advance(p);
+            if (p->token != TK_STRING) { parse_fail(p, DB_SYNTAX, "expected a time after VALID UNTIL"); return; }
+            g->valid_until = token_text(p, NULL);
+            g->valid_given = 1;
+            advance(p);
+            continue;
+        }
+        if (keyword(p, "encrypted") && followed_by(p, TK_END, "password")) advance(p);
+        if (keyword(p, "unencrypted") && followed_by(p, TK_END, "password")) {
+            parse_fail(p, DB_SYNTAX, "UNENCRYPTED PASSWORD is no longer supported"); return;
+        }
+        if (take_keyword(p, "password")) {
+            if (p->token == TK_STRING) {
+                g->password = token_text(p, NULL);
+                g->password_given = 1;
+                advance(p);
+            } else if (take_keyword(p, "null")) {
+                g->password = NULL;
+                g->password_given = 1;
+            }
+            continue;   /* MySQL's PASSWORD EXPIRE, HISTORY, REUSE ...: not kept. */
+        }
+        if (take_keyword(p, "identified")) {
+            /* MySQL: IDENTIFIED BY 'x' | IDENTIFIED WITH plugin [BY 'x' | AS 'hash']. */
+            if (take_keyword(p, "with")) {
+                if (p->token != TK_END && p->token != TK_SEMI) advance(p);
+                if (!take_keyword(p, "by")) continue;
+            } else if (!take_keyword(p, "by")) continue;
+            if (p->token == TK_STRING) {
+                g->password = token_text(p, NULL);
+                g->password_given = 1;
+                advance(p);
+            }
+            continue;
         }
         advance(p);
     }
@@ -16422,6 +16630,7 @@ static void role_statement_as(parser_t *p, int drop, int user)
     }
     g->names[0] = user ? user_name(p) : identifier(p);
     g->name_count = 1;
+    g->user = user;
     if (drop) return;
     if (keyword(p, "with")) {
         parser_t look;
@@ -16436,7 +16645,7 @@ static void role_statement_as(parser_t *p, int drop, int user)
             return;
         }
     }
-    login_options(p);
+    login_options(p, g);
 }
 
 static void role_statement(parser_t *p, int drop)
@@ -16461,9 +16670,13 @@ static void alter_role(parser_t *p, int user)
         expect_keyword(p, "exists");
         g->if_exists = 1;
     }
-    g->names[0] = user ? user_name(p) : identifier(p);
+    if (keyword(p, "current_user") || keyword(p, "session_user") || keyword(p, "current_role")) {
+        g->current = keyword(p, "current_role") ? 2 : 1;
+        advance(p);
+        g->names[0] = (char *)"";
+    } else g->names[0] = user ? user_name(p) : identifier(p);
     g->name_count = 1;
-    login_options(p);
+    login_options(p, g);
 }
 
 /* CREATE COLLATION [IF NOT EXISTS] name {FROM existing | FOR charset FROM
@@ -19978,6 +20191,79 @@ static void show_statement(parser_t *p)
     read_query(p);
 }
 
+/* PostgreSQL's OPERATOR(schema.op) syntax, as psql writes its catalog
+ * queries: the operator itself, padded with spaces so offsets stay; and
+ * pg_catalog.f( of a function, f( (a table function in FROM too). A copy
+ * when there is one; sql otherwise. */
+static const char *operator_syntax(db_stmt_t *stmt, const char *sql, size_t size)
+{
+    char *copy;
+    size_t i, j, k, op, op_end;
+    char quote;
+    copy = NULL;
+    quote = 0;
+    for (i = 0; i + 8 < size; i++) {
+        char c;
+        c = sql[i];
+        if (quote) {
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '\'' || c == '"') {
+            quote = c;
+            continue;
+        }
+        if ((c == 'p' || c == 'P') && i + 11 < size && (!i || !(isalnum((unsigned char)sql[i - 1]) || sql[i - 1] == '_' ||
+                                                             sql[i - 1] == '.'))) {
+            for (k = 0; k < 11 && tolower((unsigned char)sql[i + k]) == "pg_catalog."[k]; k++) continue;
+            if (k == 11) {
+                j = i + 11;
+                while (j < size && (isalnum((unsigned char)sql[j]) || sql[j] == '_')) j++;
+                k = j;
+                while (k < size && isspace((unsigned char)sql[k])) k++;
+                if (j > i + 11 && k < size && sql[k] == '(') {
+                    if (!copy) {
+                        copy = (char *)db_arena_alloc(stmt, size + 1);
+                        if (!copy) return sql;
+                        memcpy(copy, sql, size);
+                        copy[size] = '\0';
+                    }
+                    memset(copy + i, ' ', 11);
+                    i = j - 1;
+                    continue;
+                }
+            }
+        }
+        if ((c != 'o' && c != 'O') || (i && (isalnum((unsigned char)sql[i - 1]) || sql[i - 1] == '_'))) continue;
+        for (k = 0; k < 8 && tolower((unsigned char)sql[i + k]) == "operator"[k]; k++) continue;
+        if (k < 8) continue;
+        j = i + 8;
+        while (j < size && isspace((unsigned char)sql[j])) j++;
+        if (j >= size || sql[j] != '(') continue;
+        j++;
+        while (j < size && isspace((unsigned char)sql[j])) j++;
+        k = j;
+        while (k < size && (isalnum((unsigned char)sql[k]) || sql[k] == '_')) k++;
+        if (k < size && sql[k] == '.' && k > j) j = k + 1;
+        while (j < size && isspace((unsigned char)sql[j])) j++;
+        op = j;
+        while (j < size && strchr("+-*/<>=~!@#%^&|`?", sql[j])) j++;
+        op_end = j;
+        while (j < size && isspace((unsigned char)sql[j])) j++;
+        if (op_end == op || j >= size || sql[j] != ')') continue;
+        if (!copy) {
+            copy = (char *)db_arena_alloc(stmt, size + 1);
+            if (!copy) return sql;
+            memcpy(copy, sql, size);
+            copy[size] = '\0';
+        }
+        memset(copy + i, ' ', j + 1 - i);
+        memcpy(copy + i, sql + op, op_end - op);
+        i = j;
+    }
+    return copy ? copy : sql;
+}
+
 db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
 {
     parser_t p;
@@ -19985,6 +20271,7 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
     const char *scope;
     unsigned long resolved;
     int scoped;
+    if (size > 8 && size < 1000000) sql = operator_syntax(stmt, sql, size);
     db = stmt->db;
     scope = db->scope_schema;
     scoped = db->scope_set;

@@ -26,6 +26,9 @@
 #ifndef DSADB_DEFAULT_COMPACT_RATIO
 #define DSADB_DEFAULT_COMPACT_RATIO 2
 #endif
+#ifndef DSADB_DEFAULT_TRACK_STATEMENTS
+#define DSADB_DEFAULT_TRACK_STATEMENTS 0
+#endif
 
 #define SETTING_BOOL 0
 #define SETTING_INT 1
@@ -54,7 +57,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "off: every scan reads rows" },
     { "compact_ratio", SETTING_INT, 0, 1000, DSADB_DEFAULT_COMPACT_RATIO,
       "a live database rewrites its store as its rows (VACUUM) after a commit once the rows its log changed "
-      "since the last rewrite outnumber its live rows this many times (and 65536); 0 only on VACUUM" }
+      "since the last rewrite outnumber its live rows this many times (and 65536); 0 only on VACUUM" },
+    { "track_statements", SETTING_BOOL, 0, 1, DSADB_DEFAULT_TRACK_STATEMENTS,
+      "on: each statement an application prepares counts its executions, time and rows in pg_stat_statements; "
+      "off: none is counted" }
 };
 
 void db_settings_init(db_t *db)

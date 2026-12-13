@@ -172,6 +172,14 @@ connections that log in, then psql's `\d` and per-statement statistics
 (pg_stat_statements); and serving connections on more than one core, the
 two cells pgbench still finds within 3% at four clients.
 
+1.7 made the server one a team can put on a network: SCRAM-SHA-256
+passwords as PostgreSQL's default authentication, roles that log in and
+keep their privileges, PostgreSQL's verifiers carried over by dumps; psql's
+`\d` commands over a pg_catalog built from the engine's own catalog; and
+pg_stat_statements, fed by the shape cache. Next: TLS (behind a build
+flag, with OpenSSL), more cores for the server, and REPEATABLE READ and
+SERIALIZABLE side by side.
+
 ## Design: concurrent transactions
 
 pgbench's TPC-B measures the gap: with four clients PostgreSQL ran 3,105

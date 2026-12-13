@@ -100,6 +100,28 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
         alias = join->hidden ? NULL : join->alias;
         start = join->start;
     }
+    if (!found && !expr->qualifier) {
+        /* PostgreSQL's FROM generate_series(...) s: the alias of a
+         * function of one column names its value too. */
+        table = s->table;
+        alias = s->alias;
+        start = 0;
+        for (source = 0; table && !found; source++) {
+            if (alias && !strcmp(alias, expr->name) && ds_vec_size(&table->columns) == 1 &&
+                (!strcmp(((db_column_t *)ds_vec_at(&table->columns, 0))->name, "value") ||
+                 !strcmp(((db_column_t *)ds_vec_at(&table->columns, 0))->name, "unnest"))) {
+                column = (db_column_t *)ds_vec_at(&table->columns, 0);
+                found = 1;
+                expr->index = start;
+                expr->value.type = column->type;
+            }
+            if (source == ds_vec_size(&s->joins) || (s->join_scope && source == s->join_scope)) break;
+            join = (db_join_t *)ds_vec_at(&s->joins, source);
+            table = join->table;
+            alias = join->hidden ? NULL : join->alias;
+            start = join->start;
+        }
+    }
     return found ? DB_OK : db_fail(s->db, DB_NOT_FOUND, expr->offset, "unknown column");
 }
 

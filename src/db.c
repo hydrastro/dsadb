@@ -257,6 +257,8 @@ db_status_t db_close(db_t *db)
     ds_vec_destroy(&db->pending_keys);
     db_free(db, db->session_schema);
     db_free(db, db->session_user);
+    db_free(db, db->login_user);
+    db_query_stats_free(db);
     db_free(db, db->session_role);
     db_auth_destroy(db);
     ds_vec_destroy(&db->savepoints);
@@ -1602,8 +1604,11 @@ static void reset_statement(db_stmt_t *stmt, int keep)
     }
 }
 
+static void stat_close(db_stmt_t *s);
+
 void db_reset(db_stmt_t *stmt)
 {
+    if (stmt && stmt->stat_open) stat_close(stmt);
     reset_statement(stmt, 0);
 }
 
@@ -1680,6 +1685,7 @@ void db_finalize(db_stmt_t *stmt)
     db_program_t *program;
     size_t i;
     if (stmt == NULL) return;
+    if (stmt->stat_open) stat_close(stmt);
     db = stmt->db;
     db_reset(stmt);
     release_vectors(stmt);
@@ -7785,7 +7791,65 @@ static db_status_t doomed_statement(db_stmt_t *stmt)
                          "could not serialize access due to concurrent update; the transaction must roll back");
 }
 
+/* pg_stat_statements (stats.c): the entry of an application's statement. */
+static db_query_stats_t *stat_entry(db_stmt_t *s)
+{
+    db_t *db;
+    db_query_stats_t *e;
+    db = s->db;
+    if (s->stat_generation == db->query_stats_generation + 1 && s->stat_entry < db->query_stats_count)
+        return &db->query_stats[s->stat_entry];
+    e = db_query_stats_entry(db, s->stat_text, s->stat_size);
+    if (!e) return NULL;
+    s->stat_entry = (size_t)(e - db->query_stats);
+    s->stat_generation = db->query_stats_generation + 1;
+    return e;
+}
+
+/* An execution ends: its whole time counts toward the least, the most
+ * and the deviation. */
+static void stat_close(db_stmt_t *s)
+{
+    db_query_stats_t *e;
+    if (!s->stat_open) return;
+    s->stat_open = 0;
+    if (s->stat_generation != s->db->query_stats_generation + 1 || s->stat_entry >= s->db->query_stats_count) return;
+    e = &s->db->query_stats[s->stat_entry];
+    if (e->calls <= 1 || s->stat_ms < e->minimum) e->minimum = s->stat_ms;
+    if (s->stat_ms > e->maximum) e->maximum = s->stat_ms;
+    e->squares += s->stat_ms * s->stat_ms;
+}
+
+static double stat_ms(const struct timespec *a, const struct timespec *b)
+{
+    return (double)(b->tv_sec - a->tv_sec) * 1000.0 + (double)(b->tv_nsec - a->tv_nsec) / 1000000.0;
+}
+
+static db_status_t execute_statement_tracked(db_stmt_t *stmt);
+
 db_status_t db_execute(db_stmt_t *stmt)
+{
+    struct timespec begin, end;
+    db_status_t status;
+    db_query_stats_t *e;
+    if (!stmt || !stmt->stat_text || stmt->db->execute_depth || !stmt->db->settings[DB_SETTING_TRACK_STATEMENTS] ||
+        clock_gettime(CLOCK_MONOTONIC, &begin) != 0)
+        return execute_statement_tracked(stmt);
+    stat_close(stmt);
+    status = execute_statement_tracked(stmt);
+    /* Failed or waiting statements are not counted (PostgreSQL's way). */
+    if (status != DB_OK || clock_gettime(CLOCK_MONOTONIC, &end) != 0) return status;
+    e = stat_entry(stmt);
+    if (!e) return status;
+    stmt->stat_ms = stat_ms(&begin, &end);
+    stmt->stat_open = 1;
+    e->calls++;
+    e->total += stmt->stat_ms;
+    if (status == DB_OK) e->rows += (unsigned long)db_changes(stmt);
+    return status;
+}
+
+static db_status_t execute_statement_tracked(db_stmt_t *stmt)
 {
     db_status_t status;
     db_cursor_t *moved;
@@ -8614,7 +8678,28 @@ failed:
 
 /* Profile the ordinary fetch path, including any blocking operators. The
  * caller receives a single independent row after the read guard is released. */
+static db_status_t next_profiled(db_stmt_t *s, const db_batch_t **out);
+
 db_status_t db_next(db_stmt_t *s, const db_batch_t **out)
+{
+    struct timespec begin, end;
+    db_status_t status;
+    if (!s || !s->stat_open || clock_gettime(CLOCK_MONOTONIC, &begin) != 0) return next_profiled(s, out);
+    status = next_profiled(s, out);
+    if (clock_gettime(CLOCK_MONOTONIC, &end) == 0 && s->stat_generation == s->db->query_stats_generation + 1 &&
+        s->stat_entry < s->db->query_stats_count) {
+        db_query_stats_t *e;
+        double ms;
+        e = &s->db->query_stats[s->stat_entry];
+        ms = stat_ms(&begin, &end);
+        e->total += ms;
+        s->stat_ms += ms;
+        if (status == DB_ROW && out && *out) e->rows += (unsigned long)(*out)->row_count;
+    }
+    return status;
+}
+
+static db_status_t next_profiled(db_stmt_t *s, const db_batch_t **out)
 {
     db_profile_t *p;
     const db_batch_t *batch;
@@ -8809,6 +8894,23 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     db->memory_reserve += reserve;
     status = prepare_text(db, sql, out);
     db->memory_reserve -= reserve;
+    if (status == DB_OK && *out && db->settings[DB_SETTING_TRACK_STATEMENTS] && !db->execute_depth) {
+        /* pg_stat_statements counts it under its text. */
+        size_t size;
+        while (*sql == ' ' || *sql == '\t' || *sql == '\n' || *sql == '\r') sql++;
+        size = strlen(sql);
+        while (size && (sql[size - 1] == ' ' || sql[size - 1] == '\t' || sql[size - 1] == '\n' ||
+                        sql[size - 1] == '\r' || sql[size - 1] == ';'))
+            size--;
+        /* A long text counts under its first 4 KB. */
+        if (size > 4096) size = 4096;
+        (*out)->stat_text = (char *)db_arena_alloc(*out, size + 1);
+        if ((*out)->stat_text) {
+            memcpy((*out)->stat_text, sql, size);
+            (*out)->stat_text[size] = '\0';
+            (*out)->stat_size = size;
+        }
+    }
     return status;
 }
 

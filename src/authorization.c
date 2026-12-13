@@ -8,7 +8,10 @@
  *   ".roles"   (name, creator)
  *   ".members" (role, grantee, grantor, admin)       role authorizations
  *   ".grants"  (grantee, grantor, kind, object, col, privilege, grantable)
- * A cache of the three answers every check; auth_serial invalidates it.
+ *   ".logins"  (role, verifier, can_login, valid_until)  CREATE and ALTER
+ *              ROLE's PASSWORD (a SCRAM-SHA-256 verifier, login.c), LOGIN
+ *              and VALID UNTIL; the owner's password too
+ * A cache of the first three answers every check; auth_serial invalidates it.
  *
  * The database owner, dsadb (SYSTEM_USER), holds every privilege, as a
  * superuser would; other users have what they own and what is granted to
@@ -21,6 +24,7 @@
 #define HIDDEN_ROLES "\".roles\""
 #define HIDDEN_MEMBERS "\".members\""
 #define HIDDEN_GRANTS "\".grants\""
+#define HIDDEN_LOGINS "\".logins\""
 
 static const char *const privilege_names[PRIV_COUNT] = {
     "SELECT", "INSERT", "UPDATE", "DELETE", "REFERENCES", "TRIGGER", "USAGE", "EXECUTE"
@@ -630,6 +634,206 @@ static db_status_t change(db_t *db, const char *sql)
     return status;
 }
 
+/* ---- logins (login.c checks them) ------------------------------------- */
+
+typedef struct login_found {
+    int found, can_login;
+    char *verifier, *valid_until;
+} login_found_t;
+
+static db_status_t login_row(db_t *db, const db_batch_t *b, size_t r, void *user)
+{
+    login_found_t *f;
+    db_status_t status;
+    f = (login_found_t *)user;
+    status = DB_OK;
+    f->found = 1;
+    f->verifier = text_of(db, &b->columns[0], r, &status);
+    f->can_login = b->columns[1].valid[r] && b->columns[1].integers[r] != 0;
+    f->valid_until = text_of(db, &b->columns[2], r, &status);
+    return status;
+}
+
+int db_login_row(db_t *db, const char *role, char **verifier, int *can_login, char **valid_until)
+{
+    char sql[300];
+    login_found_t f;
+    *verifier = *valid_until = NULL;
+    *can_login = 0;
+    if (!role || strlen(role) > 63 || !hidden_exists(db, ".logins")) return 0;
+    memset(&f, 0, sizeof(f));
+    strcpy(sql, "SELECT verifier, can_login, valid_until FROM " HIDDEN_LOGINS " WHERE role = ");
+    literal(sql, role);
+    if (internal(db, sql, login_row, &f) != DB_OK) {
+        db_free(db, f.verifier);
+        db_free(db, f.valid_until);
+        return -1;
+    }
+    *verifier = f.verifier;
+    *valid_until = f.valid_until;
+    *can_login = f.can_login;
+    return f.found;
+}
+
+size_t db_role_count(db_t *db)
+{
+    struct db_auth_cache *c;
+    if (!hidden_exists(db, ".roles")) return 0;
+    if (load(db, &c) != DB_OK) {
+        db_clear_error(db);
+        return 0;
+    }
+    return ds_vec_size(&c->roles);
+}
+
+/* The i-th role (db_role_count first; valid until the roles change). */
+const char *db_role_name(db_t *db, size_t i)
+{
+    return ((auth_role_t *)ds_vec_at(&db->auth->roles, i))->name;
+}
+
+db_status_t db_role_members_each(db_t *db, db_status_t (*row)(db_t *, const char *, const char *, const char *, int,
+                                                              void *), void *user)
+{
+    struct db_auth_cache *c;
+    db_status_t status;
+    size_t i;
+    if (!hidden_exists(db, ".members")) return DB_OK;
+    status = load(db, &c);
+    for (i = 0; status == DB_OK && i < ds_vec_size(&c->members); i++) {
+        const auth_member_t *m;
+        m = (const auth_member_t *)ds_vec_at(&c->members, i);
+        if (!strcmp(m->grantor, "_SYSTEM")) continue;
+        status = row(db, m->role, m->grantee, m->grantor, m->admin, user);
+    }
+    return status;
+}
+
+int db_role_exists(db_t *db, const char *name)
+{
+    struct db_auth_cache *c;
+    if (!name || !hidden_exists(db, ".roles")) return 0;
+    if (load(db, &c) != DB_OK) {
+        db_clear_error(db);
+        return 0;
+    }
+    return find_role(c, name) != NULL;
+}
+
+/* PASSWORD, LOGIN or NOLOGIN, VALID UNTIL of CREATE (created) or ALTER
+ * ROLE name. Only the database owner sets them, but for a role's own
+ * PASSWORD; CREATE USER's LOGIN is implied. */
+static db_status_t apply_login(db_t *db, const db_grant_stmt_t *g, const char *name, int created)
+{
+    char sql[1024], verifier[256], valid[80], *old_verifier, *old_valid;
+    const char *user;
+    int found, can_login, first;
+    db_status_t status;
+    if (!(created && g->user) && !g->login && !g->password_given && !g->valid_given) return DB_OK;
+    user = db_current_user(db);
+    if (!db_is_owner_user(user) && (g->login || g->valid_given || (g->password_given && strcmp(user, name))))
+        return db_fail_state(db, "42501", DB_DENIED, 0,
+                             "permission denied: only the database owner sets another role's login");
+    if (g->valid_given && g->valid_until && strlen(g->valid_until) > 60)
+        return db_fail(db, DB_CONSTRAINT, 0, "VALID UNTIL is too long");
+    if (g->valid_given && g->valid_until) {
+        status = db_valid_until(db, g->valid_until, valid, sizeof(valid));
+        if (status != DB_OK) return status;
+    }
+    if (!hidden_exists(db, ".logins")) {
+        status = internal(db, "CREATE TABLE " HIDDEN_LOGINS " (role VARCHAR(63) PRIMARY KEY, verifier VARCHAR(255), "
+                          "can_login BOOLEAN, valid_until VARCHAR(64))", NULL, NULL);
+        if (status != DB_OK) return status;
+    }
+    found = db_login_row(db, name, &old_verifier, &can_login, &old_valid);
+    db_free(db, old_verifier);
+    db_free(db, old_valid);
+    if (found < 0) return db->error.code != DB_OK ? db->error.code : DB_ERROR;
+    verifier[0] = '\0';
+    if (g->password_given && g->password) {
+        status = db_password_verifier(db, g->password, verifier, sizeof(verifier));
+        if (status != DB_OK) return status;
+    }
+    if (!found) {
+        can_login = g->login ? g->login == 1 : created && g->user;
+        if (db_is_owner_user(name)) can_login = 1;
+        strcpy(sql, "INSERT INTO " HIDDEN_LOGINS " VALUES (");
+        literal(sql, name);
+        strcat(sql, ", ");
+        literal(sql, verifier[0] ? verifier : NULL);
+        strcat(sql, can_login ? ", TRUE, " : ", FALSE, ");
+        literal(sql, g->valid_given && g->valid_until ? valid : NULL);
+        strcat(sql, ")");
+    } else {
+        first = 1;
+        strcpy(sql, "UPDATE " HIDDEN_LOGINS " SET ");
+        if (g->password_given) {
+            strcat(sql, "verifier = ");
+            literal(sql, verifier[0] ? verifier : NULL);
+            first = 0;
+        }
+        if (g->login && !db_is_owner_user(name)) {
+            strcat(sql, first ? "can_login = " : ", can_login = ");
+            strcat(sql, g->login == 1 ? "TRUE" : "FALSE");
+            first = 0;
+        }
+        if (g->valid_given) {
+            strcat(sql, first ? "valid_until = " : ", valid_until = ");
+            literal(sql, g->valid_until ? valid : NULL);
+            first = 0;
+        }
+        if (first) return DB_OK;
+        strcat(sql, " WHERE role = ");
+        literal(sql, name);
+    }
+    status = internal(db, sql, NULL, NULL);
+    memset(sql, 0, sizeof(sql));
+    memset(verifier, 0, sizeof(verifier));
+    return status;
+}
+
+db_status_t db_session_login(db_t *db, const char *user)
+{
+    char *copy, *login;
+    char *verifier, *valid_until;
+    int can_login, found;
+    if (!db || !user || !*user || strlen(user) > 63) return DB_ERROR;
+    db_clear_error(db);
+    if (db->transaction) return db_fail(db, DB_STATE, 0, "a login comes before any transaction");
+    if (!db_is_owner_user(user)) {
+        if (!db_role_exists(db, user)) {
+            char message[120];
+            sprintf(message, "role \"%.60s\" does not exist", user);
+            return db_fail_state(db, "28000", DB_NOT_FOUND, 0, message);
+        }
+        found = db_login_row(db, user, &verifier, &can_login, &valid_until);
+        db_free(db, verifier);
+        db_free(db, valid_until);
+        if (found < 0) return db->error.code != DB_OK ? db->error.code : DB_ERROR;
+        if (found && !can_login) {
+            char message[120];
+            sprintf(message, "role \"%.60s\" is not permitted to log in", user);
+            return db_fail_state(db, "28000", DB_DENIED, 0, message);
+        }
+    }
+    login = db_copy(db, user, strlen(user));
+    copy = db_is_owner_user(user) ? NULL : db_copy(db, user, strlen(user));
+    if (!login || (!copy && !db_is_owner_user(user))) {
+        db_free(db, login);
+        db_free(db, copy);
+        return db_alloc_error(db);
+    }
+    db_free(db, db->login_user);
+    db->login_user = login;
+    db_free(db, db->session_user);
+    db->session_user = copy;
+    db_free(db, db->session_role);
+    db->session_role = NULL;
+    db->resolution_serial++;
+    db_auth_changed(db);
+    return DB_OK;
+}
+
 static const char *grantor_of(db_t *db, int granted_by, db_status_t *status)
 {
     if (granted_by == 2) {
@@ -678,7 +882,9 @@ static db_status_t create_role(db_stmt_t *s, struct db_auth_cache *c)
     strcat(sql, ", ");
     literal(sql, creator);
     strcat(sql, ", '_SYSTEM', TRUE)");
-    return change(db, sql);
+    status = change(db, sql);
+    if (status == DB_OK) status = apply_login(db, s->grant, name, 1);
+    return status;
 }
 
 /* Whether ids may grant role: the database owner, or a holder of it WITH
@@ -736,6 +942,11 @@ static db_status_t drop_role(db_stmt_t *s, struct db_auth_cache *c)
         strcpy(sql, "DELETE FROM " HIDDEN_GRANTS " WHERE grantee = ");
         literal(sql, name);
         strcat(sql, " OR grantor = ");
+        literal(sql, name);
+        status = change(db, sql);
+    }
+    if (status == DB_OK && hidden_exists(db, ".logins")) {
+        strcpy(sql, "DELETE FROM " HIDDEN_LOGINS " WHERE role = ");
         literal(sql, name);
         status = change(db, sql);
     }
@@ -1139,10 +1350,18 @@ db_status_t db_authorization(db_stmt_t *s)
         switch (s->grant->action) {
         case AUTH_CREATE_ROLE: status = create_role(s, c); break;
         case AUTH_DROP_ROLE: status = drop_role(s, c); break;
-        case AUTH_CHECK_ROLE:
-            status = find_role(c, s->grant->names[0]) || s->grant->if_exists ? DB_OK :
-                     db_fail(s->db, DB_NOT_FOUND, 0, "unknown role");
+        case AUTH_CHECK_ROLE: {
+            /* ALTER ROLE: CURRENT_USER and SESSION_USER are the user,
+             * CURRENT_ROLE the role; the owner is a role here. */
+            const char *name;
+            name = s->grant->names[0];
+            if (s->grant->current == 2) name = db->session_role;
+            else if (s->grant->current) name = db_current_user(db);
+            if (!name) status = db_fail(s->db, DB_NOT_FOUND, 0, "no current role");
+            else if (find_role(c, name) || db_is_owner_user(name)) status = apply_login(db, s->grant, name, 0);
+            else status = s->grant->if_exists ? DB_OK : db_fail(s->db, DB_NOT_FOUND, 0, "unknown role");
             break;
+        }
         case AUTH_GRANT: status = s->grant->roles ? grant_roles(s, c) : grant_privileges(s, c); break;
         default: status = revoke(s); break;
         }

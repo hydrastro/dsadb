@@ -274,6 +274,10 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = DB_BOOLEAN;
         return DB_OK;
     }
+    if (op == OP_PG_CATALOG) {
+        *out = db_pg_function_type((int)ins->value.u.basic.integer);
+        return DB_OK;
+    }
     if (op == OP_CURRENT_SETTING) {
         actual = (int)args[0].u.basic.integer;
         if (actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
@@ -1280,12 +1284,15 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         }
         return DB_OK;
     }
+    if (op == OP_PG_CATALOG && ins->index && args[0].type != DB_NULL)
+        return db_pg_function_call(stmt, ins, args, out);   /* format_type(oid, NULL) has a value. */
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
     if (op >= OP_LIKE_REGEX && op <= OP_TRANSLATE_REGEX) return db_regex_function(stmt, ins, args, out);
     if (op >= OP_SQRT && op <= OP_PI) return db_math_function(db, ins, args, out);
     if (op == OP_RANDOM || op == OP_UUID || op == OP_MD5 || op == OP_SHA256 || op == OP_SHA1 || op == OP_CRC32)
         return db_digest_function(stmt, ins, args, out);
     if (op == OP_SET_CONFIG || op == OP_CURRENT_SETTING) return db_setting_function(stmt, ins, args, out);
+    if (op == OP_PG_CATALOG) return db_pg_function_call(stmt, ins, args, out);
     if (op >= OP_TO_CHAR && op <= OP_TO_HEX) return db_format_function(stmt, ins, args, out);
     if (op == OP_PAIR) {
         out->type = (db_type_t)DB_PAIR;

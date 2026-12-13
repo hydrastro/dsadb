@@ -1,4 +1,4 @@
-# DSA DB 1.6.0
+# DSA DB 1.7.0
 
 An embedded relational database in strict C89, built on
 [hydrastro/dsa](https://github.com/hydrastro/dsa): one library that keeps
@@ -69,6 +69,65 @@ shared snapshot for parallel reads. For remote hosts, see the [network
 benchmark guide](bench/network/README.md).
 
 ## Features
+
+### Passwords (SCRAM-SHA-256), psql's `\d`, and pg_stat_statements
+
+`dsadb --serve --auth scram-sha-256` asks every connection for its
+password the way PostgreSQL 14 and later do by default, with SCRAM-SHA-256
+(RFC 5802 and 7677): psql, libpq, psycopg, JDBC and the other drivers log
+in unchanged, and the password never crosses the wire. `--auth password`
+takes it in the clear (over a Unix socket or a trusted network), `md5`
+asks for SCRAM as PostgreSQL's does, and `--auth-local METHOD` sets the
+Unix socket apart (say `trust` there, passwords over TCP). Without
+`--auth` the server trusts every connection as before, and says so when
+it listens on an address other than the loopback.
+
+Passwords belong to roles: `CREATE USER alice PASSWORD 'x'`, `CREATE ROLE
+bob LOGIN PASSWORD 'y' VALID UNTIL '2027-01-01'`, `ALTER ROLE ... [NO]LOGIN`,
+`ALTER USER CURRENT_USER PASSWORD 'z'`, MySQL's `IDENTIFIED BY 'x'`, and
+`ALTER ROLE dsadb PASSWORD 'w'` for the database owner, the superuser.
+What is kept is PostgreSQL's verifier (`SCRAM-SHA-256$4096:salt$key:key`),
+never the password: a dump writes it as `ALTER ROLE ... PASSWORD
+'SCRAM-SHA-256$...'`, and a verifier taken from PostgreSQL's pg_authid
+logs in here with the same password (non-ASCII passwords are normalized
+with SASLprep, as libpq does). A connection that logs in becomes its role:
+its privileges apply (GRANT, REVOKE, row-level security), `SET SESSION
+AUTHORIZATION` to another user needs the owner's login (42501), `RESET
+SESSION AUTHORIZATION` comes back to the login, and a NOLOGIN role cannot
+connect (28000). A wrong password, a role without one, a VALID UNTIL in
+the past and a name that is no role all fail alike (28P01, `password
+authentication failed`), and a connection that has not authenticated
+within a minute is closed. With trust, a name that is a role runs as that
+role and any other name as the owner, as before. TLS is not there yet: use
+SCRAM, or a socket, until it is.
+
+psql's `\d` family works against the server: `\d`, `\dt[+]`, `\d table`
+(columns, types, defaults, indexes, check and foreign-key constraints,
+"Referenced by"), `\d+` with comments, `\di`, `\dv`, `\ds`, `\d sequence`,
+`\dn[+]`, `\du`, `\l`, `\df`, `\dp`. Behind them is a `pg_catalog`
+made from the database's own catalog when a query reads it: `pg_class`,
+`pg_attribute`, `pg_type`, `pg_index`, `pg_constraint`, `pg_attrdef`,
+`pg_proc`, `pg_roles` (`pg_authid` and `pg_shadow` for the owner only),
+`pg_user`, `pg_auth_members`, `pg_description`, `pg_am`, `pg_collation`,
+`pg_sequence`, `pg_enum`, `pg_indexes`, `pg_matviews`, `pg_sequences`
+and the rest psql names, with stable oids; the functions over them
+(`format_type`, `pg_get_indexdef`, `pg_get_constraintdef`,
+`pg_get_expr`, `pg_get_viewdef`, `pg_get_function_arguments`,
+`obj_description`, `col_description`, `pg_get_serial_sequence`,
+`pg_size_pretty`, `pg_table_size`, `quote_ident`, ...); `'orders'::regclass`
+and `oid::regclass`, `regtype`, `regnamespace`, `OPERATOR(pg_catalog.~)`,
+`COLLATE pg_catalog.default`, a bare `pg_class` for `pg_catalog.pg_class`,
+an array column compared with `'{...}'`, and functions in FROM (`FROM
+generate_series(1, n) s` names its value `s` too).
+
+`pg_stat_statements` counts each statement an application prepares (the
+server's simple queries by shape, so `WHERE id = 1` and `WHERE id = 2`
+are one): `calls`, `rows`, `total_exec_time`, `min_exec_time`,
+`max_exec_time`, `mean_exec_time`, `stddev_exec_time` (milliseconds),
+`queryid`, `userid`; `pg_stat_statements_reset()` empties it. The
+setting `track_statements` turns it on, as `dsadb --serve` does (an
+embedded database keeps its memory to itself unless asked). A statement that fails is
+not counted, nor are the engine's own.
 
 ### Simple queries at the speed of prepared ones, and stores that compact themselves
 
@@ -207,7 +266,9 @@ INSERT filled the budget could not be rolled back.
   also `SHOW TIME ZONE`), `DateStyle`, `standard_conforming_strings`,
   `client_encoding`, `transaction_isolation`, `max_identifier_length`
   and the like. `current_database()`, `pg_backend_pid()`,
-  `pg_table_is_visible()` and `pg_get_userbyid()` exist.
+  `pg_table_is_visible()` and `pg_get_userbyid()` exist; since 1.7 the
+  rest of the catalog psql's `\d` reads (see
+  [Passwords](#passwords-scram-sha-256-psqls-d-and-pg_stat_statements)).
 - `SET statement_timeout = ms`: a statement that runs longer (in
   processor time) is cancelled with SQLSTATE 57014 and the next one runs.
 - Over the server: `LISTEN channel`, `UNLISTEN channel | *` and `NOTIFY
@@ -254,37 +315,44 @@ changed the schema, and a connection reading a result it suspended hold
 the database until they end; `--idle-transaction-timeout MS` rolls back
 and closes a connection that idles in a block. Commits run with their sync
 owed (`db_set_group_commit`) and one `db_sync` pays for all the commits
-of a round, whose replies wait for it: group commit. `--host`, `--port`,
+of a round, whose replies wait for it: group commit. `--auth
+scram-sha-256` (or `password`) asks for passwords and logs each
+connection in as its role (see
+[Passwords](#passwords-scram-sha-256-psqls-d-and-pg_stat_statements)).
+`--host`, `--port`,
 `--socket-dir`, `--no-tcp`, `--no-socket` and `--max-connections` place
 it, and `--no-shapes` turns off the [shape
 cache](#simple-queries-at-the-speed-of-prepared-ones-and-stores-that-compact-themselves); a server's database may use half the machine's memory unless
-`--memory-limit` says otherwise. Authentication is trust and there is no
-TLS (an SSLRequest is answered N): serve it on a trusted network.
+`--memory-limit` says otherwise. There is no TLS yet (an SSLRequest is
+answered N): with SCRAM the password never crosses the wire, but the
+queries do, so serve it on a trusted network or a socket.
 
-pgbench against PostgreSQL 16 (1.6.0; both on this 2-core VM, pgbench
-there too with a thread per client, scale 1, live and durable, the
-median of three 5 s runs, transactions per second):
+pgbench against PostgreSQL 16 (1.7.0, with pg_stat_statements on; both
+on this 2-core VM, pgbench there too with a thread per client, scale 1,
+live and durable, the median of three 5 s runs, transactions per second):
 
 | workload | clients | DSA DB | PostgreSQL 16 |
 | --- | --- | --- | --- |
-| TPC-B (`BEGIN`, five statements, `END`) | 1 / 4 / 16 | 2,491 / 4,393 / 3,380 | 1,963 / 2,965 / 2,163 |
-| TPC-B, prepared (`-M prepared`) | 1 / 4 / 16 | 2,695 / 4,659 / 3,119 | 2,503 / 3,835 / 2,772 |
-| simple update (`-N`: no hot rows) | 1 / 4 / 16 | 3,238 / 6,697 / 7,871 | 2,790 / 6,867 / 7,335 |
-| select-only (`-S`) | 1 / 4 / 16 | 24,303 / 87,490 / 121,213 | 17,104 / 89,320 / 70,816 |
+| TPC-B (`BEGIN`, five statements, `END`) | 1 / 4 / 16 | 2,715 / 4,962 / 3,763 | 2,120 / 3,042 / 2,260 |
+| TPC-B, prepared (`-M prepared`) | 1 / 4 / 16 | 2,799 / 5,208 / 3,922 | 2,439 / 3,762 / 2,760 |
+| simple update (`-N`: no hot rows) | 1 / 4 / 16 | 3,374 / 7,290 / 10,277 | 2,769 / 6,631 / 7,087 |
+| select-only (`-S`) | 1 / 4 / 16 | 26,455 / 81,553 / 105,586 | 16,864 / 88,799 / 69,302 |
 
-Two cells are within 3% of PostgreSQL's, both at four clients with no
-row that every transaction writes: the machine's two cores are shared by
-pgbench's four threads and, on PostgreSQL's side, its four processes,
-where one thread serves every DSA DB connection and gets a smaller share
-(it spent 62% of its time in the kernel's reads and writes, one of each
-a transaction). With pgbench on two threads, the machine's cores, DSA DB
-led all twelve cells: select-only 25,878 / 92,531 / 162,997 against
-16,307 / 51,391 / 56,840, simple update 3,383 / 7,275 / 10,247 against
-2,140 / 6,057 / 7,437, TPC-B 2,623 / 4,885 / 3,585 against 1,866 / 3,644
-/ 2,248. Serving connections on more than one core is on the
-[roadmap](docs/roadmap.md). Before 1.5 a transaction block held the
-database through its client's round trips, and TPC-B with four clients
-lost (1.4.1: 2,658).
+One cell is PostgreSQL's: select-only with four clients, where the
+machine's two cores are shared by pgbench's four threads and, on
+PostgreSQL's side, its four processes, while one thread serves every DSA
+DB connection and gets a smaller share (it spent 62% of its time in the
+kernel's reads and writes, one of each a transaction). With pgbench on two
+threads, the machine's cores, DSA DB led all twelve cells (1.6.0, the same
+day): select-only 25,878 / 92,531 / 162,997 against 16,307 / 51,391 /
+56,840, simple update 3,383 / 7,275 / 10,247 against 2,140 / 6,057 /
+7,437, TPC-B 2,623 / 4,885 / 3,585 against 1,866 / 3,644 / 2,248.
+pg_stat_statements cost nothing measurable here (select-only with 4 / 16
+clients: 84,754 / 100,986 with it, 84,689 / 106,762 without, 1.6.0
+82,777 / 102,230, run back to back). Serving connections on more than one
+core is on the [roadmap](docs/roadmap.md). Before 1.5 a transaction
+block held the database through its client's round trips, and TPC-B with
+four clients lost (1.4.1: 2,658).
 
 ### Settings: SET, SHOW and RESET of what the engine trades off
 
@@ -303,6 +371,7 @@ with `-DDSADB_DEFAULT_<NAME>=value`.
 | `checkpoint_pages` | 1024 | a live database checkpoints after a commit once its log holds this many 4 KB pages; 0 only on CHECKPOINT |
 | `statement_timeout` | 0 | milliseconds of processor time a statement may run before it is cancelled (57014); 0: no limit |
 | `columnar_scans` | on | off: aggregate queries read rows, never the [column mirrors](#column-mirrors-aggregates-a-column-at-a-time) |
+| `track_statements` | off (a server: on) | on: pg_stat_statements counts each statement an application prepares |
 | `compact_ratio` | 2 | a live database rewrites its store after a commit once its log holds more than this many changes per live row, plus 65,536 (the server: at a moment with no transaction open); 0: only on VACUUM |
 
 With synchronous_commit off a one-row commit through the Python module

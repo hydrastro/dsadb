@@ -12,7 +12,7 @@
 struct db_session {
     long settings[DB_SETTING_COUNT];
     int session_read_only, session_zone, next_access_mode, text_mode, foreign_checks_off;
-    char *session_user, *session_role, *session_schema;
+    char *session_user, *session_role, *session_schema, *login_user;
     ds_vec_t prepared, cursors;
     /* Its transaction, parked: its changes out of the tables. */
     int transaction, read_only, doomed;
@@ -70,6 +70,7 @@ static void save(db_t *db, db_session_t *s)
     s->session_user = db->session_user;
     s->session_role = db->session_role;
     s->session_schema = db->session_schema;
+    s->login_user = db->login_user;
     s->prepared = db->prepared;
     s->cursors = db->cursors;
 }
@@ -86,9 +87,10 @@ static void load(db_t *db, db_session_t *s)
     db->session_user = s->session_user;
     db->session_role = s->session_role;
     db->session_schema = s->session_schema;
+    db->login_user = s->login_user;
     db->prepared = s->prepared;
     db->cursors = s->cursors;
-    s->session_user = s->session_role = s->session_schema = NULL;
+    s->session_user = s->session_role = s->session_schema = s->login_user = NULL;
     ds_vec_init(&s->prepared, sizeof(db_prepared_t), &db->context);
     ds_vec_init(&s->cursors, sizeof(db_cursor_t *), &db->context);
 }
@@ -204,6 +206,7 @@ static void release(db_t *db, db_session_t *s)
     db_free(db, s->session_user);
     db_free(db, s->session_role);
     db_free(db, s->session_schema);
+    db_free(db, s->login_user);
     db_free(db, s);
 }
 

@@ -499,12 +499,19 @@ typedef struct client {
     struct shape_entry *shapes;
     size_t shape_count;
     unsigned long shape_tick;
+    /* Authentication: the method asked for (DB_AUTH_PASSWORD or
+     * DB_AUTH_SCRAM, 0 once done), the SCRAM step, and a login whose
+     * session logs in once the database is free (login_pending). */
+    int local;                      /* Came through the Unix socket. */
+    int auth, scram_step, login_pending, strict_login;
+    db_login_t *login;
 } client_t;
 
 typedef struct server {
     db_t *db;
     db_server_options_t options;
     int listeners[2];
+    int listener_local[2];
     int listener_count;
     char socket_path[200];
     client_t *clients;
@@ -3201,9 +3208,151 @@ static void parameter_status(client_t *c, const char *name, const char *value)
     finish(&c->held, at);
 }
 
+int db_server_auth_method(const char *name)
+{
+    if (!strcmp(name, "trust")) return DB_AUTH_TRUST;
+    if (!strcmp(name, "password")) return DB_AUTH_PASSWORD;
+    if (!strcmp(name, "md5") || !strcmp(name, "scram-sha-256")) return DB_AUTH_SCRAM;
+    return -1;
+}
+
+/* The connection's session logs in as its user, and the startup ends:
+ * AuthenticationOk, the parameters, the key, ReadyForQuery. With trust
+ * (not strict), a user who is no role runs as the owner, as before 1.7. */
+static void finish_startup(server_t *s, client_t *c)
+{
+    size_t at;
+    db_status_t status;
+    int superuser;
+    c->login_pending = 0;
+    superuser = 1;
+    status = db_session_login(s->db, c->user);
+    if (status == DB_OK) superuser = !strcmp(c->user, "dsadb");
+    else if (status != DB_NOT_FOUND || c->strict_login) {
+        const db_error_t *e;
+        e = db_last_error(s->db);
+        send_error_fields(c, "FATAL", e->sqlstate[0] ? e->sqlstate : "28000", e->message, 0);
+        c->closing = 1;
+        return;
+    }
+    at = begin(&c->held, 'R');
+    put_int32(&c->held, 0);
+    finish(&c->held, at);
+    parameter_status(c, "server_version", "16.0 (DSA DB " DB_VERSION ")");
+    parameter_status(c, "server_encoding", "UTF8");
+    parameter_status(c, "client_encoding", "UTF8");
+    parameter_status(c, "DateStyle", "ISO, MDY");
+    parameter_status(c, "IntervalStyle", "postgres");
+    parameter_status(c, "TimeZone", "UTC");
+    parameter_status(c, "integer_datetimes", "on");
+    parameter_status(c, "standard_conforming_strings", "on");
+    parameter_status(c, "is_superuser", superuser ? "on" : "off");
+    parameter_status(c, "session_authorization", c->user);
+    parameter_status(c, "application_name", c->application);
+    parameter_status(c, "default_transaction_read_only", "off");
+    parameter_status(c, "in_hot_standby", "off");
+    at = begin(&c->held, 'K');
+    put_int32(&c->held, c->pid);
+    put_int32(&c->held, c->secret);
+    finish(&c->held, at);
+    ready(s, c);
+    if (s->options.verbose) fprintf(stderr, "dsadb: connection %ld: user %s\n", c->pid, c->user);
+}
+
+static void auth_failed(server_t *s, client_t *c)
+{
+    const db_error_t *e;
+    e = db_last_error(s->db);
+    if (e->code == DB_SYNTAX) send_error_fields(c, "FATAL", "08P01", e->message, 0);
+    else {
+        char message[120];
+        sprintf(message, "password authentication failed for user \"%.60s\"", c->user);
+        send_error_fields(c, "FATAL", "28P01", message, 0);
+    }
+    if (s->options.verbose)
+        fprintf(stderr, "dsadb: connection %ld: authentication of %s failed: %s\n", c->pid, c->user, e->message);
+    c->closing = 1;
+}
+
+/* A PasswordMessage, SASLInitialResponse or SASLResponse ('p'). */
+static void auth_message(server_t *s, client_t *c, unsigned char *body, size_t size)
+{
+    char reply[600];
+    size_t at, n;
+    int done;
+    db_status_t status;
+    if (!c->login && db_login_start(s->db, c->user, &c->login) != DB_OK) {
+        send_error_fields(c, "FATAL", "XX000", db_last_error(s->db)->message, 0);
+        c->closing = 1;
+        return;
+    }
+    done = 0;
+    if (c->auth == DB_AUTH_PASSWORD) {
+        if (!size || body[size - 1]) {
+            send_error_fields(c, "FATAL", "08P01", "invalid password packet", 0);
+            c->closing = 1;
+            return;
+        }
+        status = db_login_password(c->login, (const char *)body);
+        memset(body, 0, size);
+        if (status != DB_OK) {
+            auth_failed(s, c);
+            return;
+        }
+        done = 1;
+    } else if (c->scram_step == 0) {
+        /* The mechanism, the length of the client's first message, it. */
+        long length;
+        for (n = 0; n < size && body[n]; n++) continue;
+        if (n >= size || size - n - 1 < 4) {
+            send_error_fields(c, "FATAL", "08P01", "invalid SASL packet", 0);
+            c->closing = 1;
+            return;
+        }
+        if (strcmp((const char *)body, "SCRAM-SHA-256")) {
+            send_error_fields(c, "FATAL", "28000", "client selected an invalid SASL authentication mechanism", 0);
+            c->closing = 1;
+            return;
+        }
+        length = (long)get_int32(body + n + 1);
+        if (length < 0 || (size_t)length != size - n - 5) {
+            send_error_fields(c, "FATAL", "08P01", "invalid SASL packet", 0);
+            c->closing = 1;
+            return;
+        }
+        status = db_login_scram(c->login, (const char *)body + n + 5, (size_t)length, reply, sizeof(reply), &done);
+        if (status != DB_OK) {
+            auth_failed(s, c);
+            return;
+        }
+        at = begin(&c->held, 'R');
+        put_int32(&c->held, 11);
+        put_bytes(&c->held, reply, strlen(reply));
+        finish(&c->held, at);
+        c->scram_step = 1;
+        return;
+    } else {
+        status = db_login_scram(c->login, (const char *)body, size, reply, sizeof(reply), &done);
+        if (status != DB_OK || !done) {
+            auth_failed(s, c);
+            return;
+        }
+        at = begin(&c->held, 'R');
+        put_int32(&c->held, 12);
+        put_bytes(&c->held, reply, strlen(reply));
+        finish(&c->held, at);
+    }
+    db_login_free(c->login);
+    c->login = NULL;
+    c->auth = 0;
+    c->strict_login = 1;
+    finish_startup(s, c);
+}
+
 /* The startup packet; 0 to close the connection. */
 static int startup_message(server_t *s, client_t *c, const unsigned char *body, size_t size)
 {
+    int method;
     unsigned long code;
     size_t i, at;
     if (size < 4) return 0;
@@ -3248,29 +3397,21 @@ static int startup_message(server_t *s, client_t *c, const unsigned char *body, 
         c->closing = 1;
         return 1;
     }
-    at = begin(&c->held, 'R');
-    put_int32(&c->held, 0);
-    finish(&c->held, at);
-    parameter_status(c, "server_version", "16.0 (DSA DB " DB_VERSION ")");
-    parameter_status(c, "server_encoding", "UTF8");
-    parameter_status(c, "client_encoding", "UTF8");
-    parameter_status(c, "DateStyle", "ISO, MDY");
-    parameter_status(c, "IntervalStyle", "postgres");
-    parameter_status(c, "TimeZone", "UTC");
-    parameter_status(c, "integer_datetimes", "on");
-    parameter_status(c, "standard_conforming_strings", "on");
-    parameter_status(c, "is_superuser", "on");
-    parameter_status(c, "session_authorization", c->user);
-    parameter_status(c, "application_name", c->application);
-    parameter_status(c, "default_transaction_read_only", "off");
-    parameter_status(c, "in_hot_standby", "off");
-    at = begin(&c->held, 'K');
-    put_int32(&c->held, c->pid);
-    put_int32(&c->held, c->secret);
-    finish(&c->held, at);
     c->startup = 0;
-    ready(s, c);
-    if (s->options.verbose) fprintf(stderr, "dsadb: connection %ld: user %s\n", c->pid, c->user);
+    method = c->local && s->options.auth_local >= 0 ? s->options.auth_local : s->options.auth;
+    if (method == DB_AUTH_TRUST) {
+        /* The session logs in once the database is free (handle_messages). */
+        c->login_pending = 1;
+        return 1;
+    }
+    c->auth = method;
+    at = begin(&c->held, 'R');
+    if (method == DB_AUTH_SCRAM) {
+        put_int32(&c->held, 10);
+        put_string(&c->held, "SCRAM-SHA-256");
+        put_byte(&c->held, 0);
+    } else put_int32(&c->held, 3);
+    finish(&c->held, at);
     return 1;
 }
 
@@ -3295,6 +3436,11 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
          * would start a transaction: only startup goes on. */
         if (!c->startup && ((s->owner && s->owner != c) || c->waits_for || (s->draining && !c->in_transaction)))
             return 1;
+        if (c->login_pending) {
+            if (!use_session(s, c)) return 1;
+            finish_startup(s, c);
+            continue;
+        }
         available = c->in.used - c->consumed;
         p = c->in.data + c->consumed;
         header = c->startup ? 4 : 5;
@@ -3322,6 +3468,15 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
             /* Its transaction could not come back (memory): later. */
             c->consumed = start;
             return 1;
+        }
+        if (c->auth) {
+            if (type == 'p') auth_message(s, c, (unsigned char *)p, length);
+            else if (type == 'X') c->closing = 1;
+            else {
+                send_error_fields(c, "FATAL", "08P01", "expected a password response", 0);
+                c->closing = 1;
+            }
+            continue;
         }
         if (c->copy) {
             /* COPY FROM STDIN: its data, its end or its failure. */
@@ -3439,7 +3594,7 @@ static void set_nonblocking(int fd)
     if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-static void accept_client(server_t *s, int listener)
+static void accept_client(server_t *s, int listener, int local)
 {
     int fd, one, count;
     client_t *c;
@@ -3460,6 +3615,7 @@ static void accept_client(server_t *s, int listener)
     }
     c->fd = fd;
     c->startup = 1;
+    c->local = local;
     c->pid = ++s->next_pid;
     c->secret = (long)((unsigned long)rand() & 0x7FFFFFFFUL);
     c->active = time(NULL);
@@ -3472,6 +3628,10 @@ static void free_client(server_t *s, client_t *c)
     statement_t *st;
     portal_t *p;
     shapes_free(c);
+    if (c->login) {
+        db_login_free(c->login);
+        c->login = NULL;
+    }
     if (s->owner == c) {
         /* Its transaction ends with it. */
         db_stmt_t *rollback;
@@ -3564,6 +3724,8 @@ void db_server_options_init(db_server_options_t *options)
     options->max_connections = 1000;
     options->idle_transaction_ms = 0;
     options->shapes = 1;
+    options->auth = DB_AUTH_TRUST;
+    options->auth_local = -1;
 }
 
 int db_serve(db_t *db, const db_server_options_t *options)
@@ -3584,6 +3746,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
                     strerror(errno));
             return 1;
         }
+        server.listener_local[server.listener_count] = 0;
         server.listeners[server.listener_count++] = fd;
     }
     if (server.options.socket_directory) {
@@ -3595,6 +3758,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
             for (k = 0; k < server.listener_count; k++) close(server.listeners[k]);
             return 1;
         }
+        server.listener_local[server.listener_count] = 1;
         server.listeners[server.listener_count++] = fd;
     }
     if (!server.listener_count) {
@@ -3614,6 +3778,10 @@ int db_serve(db_t *db, const db_server_options_t *options)
                 tcp && server.options.socket_directory ? " and " : "",
                 server.options.socket_directory ? "a Unix socket in " : "",
                 server.options.socket_directory ? server.options.socket_directory : "", server.options.port);
+        if (tcp && server.options.auth == DB_AUTH_TRUST && strcmp(server.options.host, "127.0.0.1") &&
+            strcmp(server.options.host, "localhost") && strcmp(server.options.host, "::1"))
+            fprintf(stderr, "dsadb: warning: trust authentication on %s: whoever reaches the port connects as "
+                    "any user (--auth scram-sha-256 asks for passwords)\n", server.options.host);
     }
     capacity = 0;
     fds = NULL;
@@ -3646,6 +3814,15 @@ int db_serve(db_t *db, const db_server_options_t *options)
             if (c->out.failed || c->in.failed) c->closing = 2;
             if (c->out.used && !flush_client(c)) c->closing = 2;
         }
+        /* A connection that has not authenticated within a minute is
+         * closed (PostgreSQL's authentication_timeout). */
+        for (c = server.clients; c; c = c->next)
+            if ((c->startup || c->auth) && !c->closing && time(NULL) - c->active >= 60) {
+                send_error_fields(c, "FATAL", "08006", "canceling authentication due to timeout", 0);
+                release_held(c);
+                (void)flush_client(c);
+                c->closing = 2;
+            }
         /* Idle in a transaction block too long: rolled back and closed. */
         if (server.options.idle_transaction_ms > 0)
             for (c = server.clients; c; c = c->next) {
@@ -3709,6 +3886,10 @@ int db_serve(db_t *db, const db_server_options_t *options)
                 pending = 1;
             }
         }
+        /* A trusted connection that logs in once the database is free. */
+        for (c = server.clients; c && !pending; c = c->next)
+            if (c->login_pending && !c->closing && !(server.owner && server.owner != c) && !server.draining)
+                pending = 1;
         if (server.woken) pending = 1;
         server.woken = 0;
         if (poll(fds, (nfds_t)n, pending ? 0 : 1000) < 0 && errno != EINTR) break;
@@ -3719,7 +3900,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
             if ((fds[n].revents & POLLOUT) && !flush_client(c)) c->closing = 2;
         }
         for (k = 0; k < server.listener_count; k++)
-            if (fds[k].revents & POLLIN) accept_client(&server, server.listeners[k]);
+            if (fds[k].revents & POLLIN) accept_client(&server, server.listeners[k], server.listener_local[k]);
     }
     while (server.clients) {
         client_t *c;

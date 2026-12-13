@@ -571,6 +571,17 @@ int main(int argc, char **argv)
             size_t ms;
             if (!parse_bytes(argv[++i], &ms)) goto usage;
             serve.idle_transaction_ms = (long)ms;
+        } else if (!strcmp(argv[i], "--auth") || !strcmp(argv[i], "--auth-local")) {
+            int method;
+            method = db_server_auth_method(argv[i + 1]);
+            if (method < 0) {
+                fprintf(stderr, "dsadb: unknown authentication method %s (trust, password, md5, scram-sha-256)\n",
+                        argv[i + 1]);
+                return 2;
+            }
+            if (!strcmp(argv[i], "--auth")) serve.auth = method;
+            else serve.auth_local = method;
+            i++;
         }
         else if (!strcmp(argv[i], "--set") && settings < sizeof(setting) / sizeof(setting[0]) &&
                  strchr(argv[i + 1], '=')) setting[settings++] = argv[++i];
@@ -627,6 +638,8 @@ int main(int argc, char **argv)
     if (temp_directory && db_set_temp_directory(db, temp_directory) != DB_OK) {
         report_error(db); db_close(db); return EXIT_FAILURE;
     }
+    /* A server counts its statements (pg_stat_statements) unless --set says not to. */
+    if (serving) (void)db_set_setting(db, "track_statements", "on");
     /* --set name=value: an engine setting, as SET name = value. */
     for (i = 0; i < (int)settings; i++) {
         char name[64];
@@ -673,7 +686,7 @@ int main(int argc, char **argv)
 usage:
     fputs("usage: dsadb [--timeout-ms MS] [--memory-limit BYTES] [--memory-stats] [--integrity-check] [--dump] [--paged] [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--set NAME=VALUE]...\n", stderr);
     fputs("             [--sort-stats] [--join-stats] [--scan-stats] [-e 'SQL; ...']\n", stderr);
-    fputs("       dsadb [--database DIR | --load FILE] [--set NAME=VALUE]... --serve [--host ADDR] [--port N] [--socket-dir DIR] [--no-tcp] [--no-socket] [--max-connections N] [--idle-transaction-timeout MS] [--no-shapes] [--verbose]\n", stderr);
+    fputs("       dsadb [--database DIR | --load FILE] [--set NAME=VALUE]... --serve [--host ADDR] [--port N] [--socket-dir DIR] [--no-tcp] [--no-socket] [--max-connections N] [--idle-transaction-timeout MS] [--auth METHOD] [--auth-local METHOD] [--no-shapes] [--verbose]\n", stderr);
     fputs("       dsadb [--memory-limit BYTES] [--memory-stats] (--list-snapshot FILE | --scan-snapshot FILE TABLE) | --version\n", stderr);
     return EXIT_FAILURE;
 }

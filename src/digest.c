@@ -146,6 +146,16 @@ static void sha256(const unsigned char *data, size_t size, unsigned char out[32]
     for (i = 0; i < 32; i++) out[i] = (unsigned char)(h[i / 4] >> (24 - 8 * (i % 4)));
 }
 
+void db_sha256_compress(unsigned long h[8], const unsigned char *block)
+{
+    sha256_block(h, block);
+}
+
+void db_md5_digest(const unsigned char *data, size_t size, unsigned char out[16])
+{
+    md5(data, size, out);
+}
+
 /* ---- SHA-1 -------------------------------------------------------------- */
 
 static void sha1_block(unsigned long h[5], const unsigned char *b)
@@ -246,6 +256,11 @@ static unsigned long next32(db_t *db)
     s[2] ^= t;
     s[3] = ROTL(s[3], 11);
     return result;
+}
+
+unsigned long db_random32(db_t *db)
+{
+    return next32(db);
 }
 
 /* A version 4 UUID's 36 characters and a terminating NUL. */

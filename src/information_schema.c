@@ -3,10 +3,7 @@
 
 /* A private table per bound source lets ordinary joins and sorters borrow
  * cells under their existing cursor lifetime rules. Refresh it on execute. */
-typedef struct info_field {
-    const char *name;
-    db_type_t type;
-} info_field_t;
+typedef db_info_field_t info_field_t;
 
 static const info_field_t tables[] = {
     {"table_catalog", DB_TEXT}, {"table_schema", DB_TEXT}, {"table_name", DB_TEXT},
@@ -185,10 +182,13 @@ static const info_field_t pg_settings[] = {
 };
 static const info_field_t pg_database[] = {
     {"oid", DB_INTEGER}, {"datname", DB_TEXT}, {"datdba", DB_INTEGER}, {"encoding", DB_INTEGER},
-    {"datcollate", DB_TEXT}, {"datctype", DB_TEXT}, {"datistemplate", DB_BOOLEAN}, {"datallowconn", DB_BOOLEAN}
+    {"datcollate", DB_TEXT}, {"datctype", DB_TEXT}, {"datistemplate", DB_BOOLEAN}, {"datallowconn", DB_BOOLEAN},
+    {"datlocprovider", DB_TEXT}, {"datconnlimit", DB_INTEGER}, {"datfrozenxid", DB_INTEGER},
+    {"datminmxid", DB_INTEGER}, {"dattablespace", DB_INTEGER}, {"daticulocale", DB_TEXT},
+    {"daticurules", DB_TEXT}, {"datcollversion", DB_TEXT}, {"datacl", DB_ARRAY + DB_TEXT}
 };
 static const info_field_t pg_namespace[] = {
-    {"oid", DB_INTEGER}, {"nspname", DB_TEXT}, {"nspowner", DB_INTEGER}
+    {"oid", DB_INTEGER}, {"nspname", DB_TEXT}, {"nspowner", DB_INTEGER}, {"nspacl", DB_ARRAY + DB_TEXT}
 };
 static const info_field_t pg_tables[] = {
     {"schemaname", DB_TEXT}, {"tablename", DB_TEXT}, {"tableowner", DB_TEXT}, {"tablespace", DB_TEXT},
@@ -213,7 +213,7 @@ db_info_kind_t db_pg_catalog_view(const char *name)
     if (!strcmp(name, "pg_tables")) return INFO_PG_TABLES;
     if (!strcmp(name, "pg_views")) return INFO_PG_VIEWS;
     if (!strcmp(name, "pg_stat_user_tables") || !strcmp(name, "pg_stat_all_tables")) return INFO_PG_STAT_TABLES;
-    return INFO_NONE;
+    return db_pg_catalog_kind(name);
 }
 
 db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_table_t **out)
@@ -270,7 +270,9 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     case INFO_PG_TABLES: fields = pg_tables; n = sizeof(pg_tables)/sizeof(*pg_tables); break;
     case INFO_PG_VIEWS: fields = pg_views; n = sizeof(pg_views)/sizeof(*pg_views); break;
     case INFO_PG_STAT_TABLES: fields = pg_stat_tables; n = sizeof(pg_stat_tables)/sizeof(*pg_stat_tables); break;
-    default: return db_fail(db, DB_ERROR, 0, "invalid catalog view");
+    default:
+        if (db_pg_catalog_fields(info, &fields, &n)) break;
+        return db_fail(db, DB_ERROR, 0, "invalid catalog view");
     }
     memset(defs, 0, sizeof(defs));
     for (i = 0; i < n; i++) {
@@ -1521,7 +1523,7 @@ static long name_oid(const char *name)
 
 static db_status_t pg_catalog_view(db_t *db, db_table_t *view)
 {
-    db_value_t v[16];
+    db_value_t v[20];
     db_status_t status;
     size_t i, cursor;
     const void *key;
@@ -1578,6 +1580,14 @@ static db_status_t pg_catalog_view(db_t *db, db_table_t *view)
         v[5] = text_value("C");
         v[6] = boolean_value(0);
         v[7] = boolean_value(1);
+        v[8] = text_value("c");
+        v[9] = integer_value(-1);
+        v[10] = v[11] = integer_value(0);
+        v[12] = integer_value(1663);
+        db_value_clear(&v[13]);
+        db_value_clear(&v[14]);
+        db_value_clear(&v[15]);
+        db_value_clear(&v[16]);
         return append(db, view, v);
     }
     if (view->info == INFO_PG_NAMESPACE) {
@@ -1587,6 +1597,7 @@ static db_status_t pg_catalog_view(db_t *db, db_table_t *view)
             v[0] = integer_value(numbers[i]);
             v[1] = text_value(fixed[i]);
             v[2] = integer_value(10);
+            db_value_clear(&v[3]);
             status = append(db, view, v);
         }
     }
@@ -1602,7 +1613,8 @@ static db_status_t pg_catalog_view(db_t *db, db_table_t *view)
             v[0] = integer_value(name_oid(table->name));
             v[1] = text_value(table->name);
             v[1].u.basic.text.size = strlen(table->name) - 1;
-            v[2] = integer_value(10);
+            v[2] = integer_value(db_pg_role_oid(table->view_text + 7));
+            db_value_clear(&v[3]);
             status = append(db, view, v);
             continue;
         }
@@ -1660,6 +1672,7 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
     if (view->info >= INFO_SQL_FEATURES && view->info <= INFO_SQL_SIZING) return conformance_view(db, view);
     if (view->info == INFO_COMMENTS) return db_comment_each(db, comment_row, view);
     if (view->info >= INFO_COLLATIONS && view->info <= INFO_COLLATION_APPLICABILITY) return collation_view(db, view);
+    if (view->info >= INFO_PG_CLASS) return db_pg_catalog_rows(db, view);
     if (view->info >= INFO_PG_CURSORS) return pg_catalog_view(db, view);
     v[0] = text_value("dsadb");
     v[1] = text_value("public");
@@ -1931,4 +1944,20 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
         if (status != DB_OK) return status;
     }
     return DB_OK;
+}
+
+/* For pg_catalog.c. */
+db_status_t db_info_append(db_t *db, db_table_t *view, const db_value_t *values)
+{
+    return append(db, view, values);
+}
+
+long db_pg_name_oid(const char *name)
+{
+    return name_oid(name);
+}
+
+db_status_t db_info_default(db_t *db, const db_column_t *col, db_value_t *out, char *buffer, char **owned)
+{
+    return default_value(db, col, out, buffer, owned);
 }

@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "1.6.0"
+#define DB_VERSION "1.7.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -264,6 +264,32 @@ int db_compaction_due(db_t *db);
 db_status_t db_compact(db_t *db);
 /* The current session's transaction cannot park (see above); 0 outside one. */
 int db_session_pinned(db_t *db);
+/* A server authenticated user for the current session: the database owner
+ * (dsadb) or a role, which becomes the session's user with that role's
+ * privileges. SET SESSION AUTHORIZATION to another user then needs the
+ * login to be the owner's (42501), and RESET SESSION AUTHORIZATION comes
+ * back to it. DB_NOT_FOUND: no such role; DB_DENIED: the role is NOLOGIN
+ * (28000). Outside a transaction. */
+db_status_t db_session_login(db_t *db, const char *user);
+
+/* Password logins, for servers: SCRAM-SHA-256 (RFC 5802 and 7677), as
+ * PostgreSQL's protocol carries it, or a password sent as it is, checked
+ * against the verifier CREATE or ALTER ROLE ... PASSWORD stored (the
+ * password itself is never kept). A user who cannot log in with a
+ * password (no such role, no password, past VALID UNTIL) still gets a
+ * login, which fails at its end as a wrong password would. */
+typedef struct db_login db_login_t;
+db_status_t db_login_start(db_t *db, const char *user, db_login_t **out);
+/* SCRAM: in is the client's message (client-first, then client-final),
+ * out receives the server's (server-first, then server-final) as text.
+ * *done becomes 1 once the client's proof is right: send out, then log
+ * the session in. A wrong proof: DB_DENIED; a malformed message:
+ * DB_SYNTAX. */
+db_status_t db_login_scram(db_login_t *login, const char *in, size_t size, char *out, size_t capacity,
+                           int *done);
+/* A password sent as it is (PostgreSQL's password method): DB_OK or DB_DENIED. */
+db_status_t db_login_password(db_login_t *login, const char *password);
+void db_login_free(db_login_t *login);
 /* A session (not the current one) has a parked transaction. */
 int db_session_in_transaction(const db_session_t *session);
 const char *db_status_name(db_status_t status);

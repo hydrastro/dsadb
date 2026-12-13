@@ -447,7 +447,7 @@ def drivers(dsadb):
     db.execute("SET TIME ZONE '+05:30'")
     check(db.execute("SELECT current_setting('TimeZone')"), [("+05:30",)], "the session's zone")
     check(db.execute("SHOW standard_conforming_strings"), [("on",)], "strings")
-    check(db.execute("SELECT current_database(), pg_backend_pid(), pg_table_is_visible(1)"), [("dsadb", 0, True)],
+    check(db.execute("SELECT current_database(), pg_backend_pid(), pg_table_is_visible(1)"), [("dsadb", 0, None)],
           "functions")
     try:
         db.execute("SHOW no_such_parameter")

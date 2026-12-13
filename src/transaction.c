@@ -282,14 +282,24 @@ db_status_t db_control(db_stmt_t *stmt)
          * new user starts with no role. */
         char **target;
         char *copy;
+        const char *name;
         if (stmt->cursor_flags && stmt->cursor_name) {
             db_status_t status;
             status = db_check_role(db, stmt->cursor_name);
             if (status != DB_OK) return status;
         }
+        name = stmt->cursor_name;
+        if (!stmt->cursor_flags && db->login_user) {
+            /* A server's login: another user needs the owner's login, as
+             * PostgreSQL's needs a superuser's; RESET comes back to it. */
+            if (!name) name = db_is_owner_user(db->login_user) ? NULL : db->login_user;
+            else if (!db_is_owner_user(db->login_user) && strcmp(name, db->login_user))
+                return db_fail_state(db, "42501", DB_DENIED, 0, "permission denied to set session authorization");
+            if (name && db_is_owner_user(name)) name = NULL;
+        }
         copy = NULL;
-        if (stmt->cursor_name) {
-            copy = db_copy(db, stmt->cursor_name, strlen(stmt->cursor_name));
+        if (name) {
+            copy = db_copy(db, name, strlen(name));
             if (!copy) return db_alloc_error(db);
         }
         target = stmt->cursor_flags ? &db->session_role : &db->session_user;

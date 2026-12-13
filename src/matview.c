@@ -146,6 +146,23 @@ static db_status_t lookup(db_t *db, const char *key, definition_t *d)
     return status;
 }
 
+char *db_matview_text(db_t *db, const char *key)
+{
+    definition_t d;
+    db_error_t saved;
+    if (!key || !hidden_present(db)) return NULL;
+    saved = db->error;
+    if (lookup(db, key, &d) != DB_OK) {
+        db->error = saved;
+        return NULL;
+    }
+    if (!d.found) {
+        db_free(db, d.query);
+        return NULL;
+    }
+    return d.query;
+}
+
 int db_is_matview(db_t *db, const char *key)
 {
     definition_t d;

@@ -494,6 +494,89 @@ def transfers(psycopg, program, root):
         server.stop()
 
 
+def authentication(psycopg, program, root):
+    """--auth scram-sha-256 over TCP and trust over the socket: passwords
+    checked with SCRAM (libpq's own client), roles' privileges applied to
+    the sessions that log in, SET SESSION AUTHORIZATION refused to them;
+    then --auth password."""
+    directory = os.path.join(root, "auth")
+    server = Server(program, directory, extra=["--auth", "scram-sha-256", "--auth-local", "trust"])
+
+    def tcp(user, password, **extra):
+        return psycopg.connect(host="127.0.0.1", port=server.port, user=user, password=password, dbname="db",
+                               autocommit=True, **extra)
+
+    def refused(user, password, text):
+        try:
+            tcp(user, password).close()
+        except psycopg.OperationalError as e:
+            check(text in str(e), True, ("refused", user, str(e)))
+            return
+        raise AssertionError(("logged in", user, password))
+
+    try:
+        owner = psycopg.connect(host=server.socket_dir, port=server.port, user="dsadb", dbname="db", autocommit=True)
+        owner.execute("CREATE TABLE ledger (id INTEGER PRIMARY KEY, amount INTEGER)")
+        owner.execute("INSERT INTO ledger VALUES (1, 10), (2, 20)")
+        owner.execute("CREATE USER alice PASSWORD 'wonder land'")
+        owner.execute("CREATE ROLE bob LOGIN PASSWORD 'bu\u00efld'")
+        owner.execute("CREATE ROLE carol PASSWORD 'c'")
+        owner.execute("CREATE USER old PASSWORD 'o' VALID UNTIL '2001-01-01'")
+        owner.execute("GRANT SELECT ON ledger TO alice")
+        refused("dsadb", "anything", "password authentication failed")
+        owner.execute("ALTER ROLE dsadb PASSWORD 'own'")
+        conn = tcp("alice", "wonder land")
+        check(conn.execute("SELECT current_user, sum(amount) FROM ledger").fetchone(), ("alice", 30), "alice reads")
+        check(conn.info.parameter_status("is_superuser"), "off", "alice is no superuser")
+        try:
+            conn.execute("INSERT INTO ledger VALUES (3, 30)")
+            raise AssertionError("alice wrote")
+        except psycopg.errors.InsufficientPrivilege:
+            pass
+        try:
+            conn.execute("SET SESSION AUTHORIZATION dsadb")
+            raise AssertionError("alice became the owner")
+        except psycopg.errors.InsufficientPrivilege:
+            pass
+        conn.execute("ALTER USER CURRENT_USER PASSWORD 'new one'")
+        conn.close()
+        refused("alice", "wonder land", "password authentication failed")
+        tcp("alice", "new one").close()
+        check(tcp("bob", "bu\u00efld").execute("SELECT session_user").fetchone(), ("bob",), "bob (SASLprep)")
+        refused("bob", "build", "password authentication failed")
+        refused("carol", "c", "not permitted to log in")
+        refused("old", "o", "password authentication failed")
+        refused("nobody", "x", "password authentication failed")
+        check(tcp("dsadb", "own").execute("SELECT count(*) FROM ledger").fetchone(), (2,), "the owner")
+        # Trust over the socket: a role's privileges; a name that is no role runs as the owner.
+        sock = psycopg.connect(host=server.socket_dir, port=server.port, user="alice", dbname="db", autocommit=True)
+        try:
+            sock.execute("DELETE FROM ledger")
+            raise AssertionError("alice deleted over the socket")
+        except psycopg.errors.InsufficientPrivilege:
+            pass
+        sock.close()
+        refused_sock = None
+        try:
+            psycopg.connect(host=server.socket_dir, port=server.port, user="carol", dbname="db").close()
+        except psycopg.OperationalError as e:
+            refused_sock = str(e)
+        check(refused_sock is not None and "not permitted to log in" in refused_sock, True, "NOLOGIN over trust")
+        owner.execute("ALTER ROLE alice NOLOGIN")
+        refused("alice", "new one", "not permitted to log in")
+        owner.execute("DROP ROLE old")
+        owner.close()
+    finally:
+        server.stop()
+    server = Server(program, directory, extra=["--auth", "password"])
+    try:
+        check(tcp("bob", "bu\u00efld").execute("SELECT current_user").fetchone(), ("bob",), "the password method")
+        refused("bob", "wrong", "password authentication failed")
+        check(tcp("dsadb", "own").execute("SELECT count(*) FROM ledger").fetchone(), (2,), "the owner again")
+    finally:
+        server.stop()
+
+
 def rewrites(psycopg, program, root):
     """--set values are every connection's; a store due for a rewrite is
     rewritten while connections keep transactions open (the server waits
@@ -607,6 +690,108 @@ def group_commit(psycopg, program, root):
         server.stop()
 
 
+def catalog(psycopg, program, root):
+    """pg_catalog as psql's \\d commands and drivers' introspection read it."""
+    server = Server(program, os.path.join(root, "catalog"))
+    try:
+        conn = psycopg.connect(server.dsn(), autocommit=True)
+        for sql in ("CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, "
+                    "email VARCHAR(100) UNIQUE, created DATE DEFAULT CURRENT_DATE)",
+                    "CREATE TABLE orders (id BIGINT PRIMARY KEY, customer INTEGER REFERENCES customers(id) "
+                    "ON DELETE CASCADE, total NUMERIC(10,2) CHECK (total >= 0), note TEXT)",
+                    "CREATE INDEX orders_customer ON orders (customer)",
+                    "CREATE VIEW big_orders AS SELECT * FROM orders WHERE total > 100",
+                    "CREATE SCHEMA app", "CREATE TABLE app.settings (k TEXT PRIMARY KEY, v TEXT)",
+                    "CREATE SEQUENCE tickets", "CREATE USER alice",
+                    "CREATE FUNCTION add_tax(amount NUMERIC(10,2), rate DOUBLE PRECISION) RETURNS NUMERIC(10,2) "
+                    "RETURN amount * (1 + rate)",
+                    "COMMENT ON TABLE customers IS 'people who buy'",
+                    "COMMENT ON COLUMN customers.email IS 'where receipts go'"):
+            conn.execute(sql)
+        q = lambda sql, *a: conn.execute(sql, a or None).fetchall()
+        check(q("SELECT c.relname, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'v', 'S') ORDER BY 1"),
+              [("big_orders", "v"), ("customers", "r"), ("orders", "r"), ("tickets", "S")], "pg_class")
+        check(q("SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull, a.atthasdef "
+                "FROM pg_catalog.pg_attribute a WHERE a.attrelid = 'orders'::regclass AND a.attnum > 0 "
+                "AND NOT a.attisdropped ORDER BY a.attnum"),
+              [("id", "bigint", True, False), ("customer", "integer", False, False),
+               ("total", "numeric(10,2)", False, False), ("note", "text", False, False)], "pg_attribute")
+        check(q("SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint "
+                "WHERE conrelid = 'orders'::regclass ORDER BY contype, conname"),
+              [("orders_total_check", "c", "CHECK (total >= 0)"),
+               ("orders_customer_fkey", "f", "FOREIGN KEY (customer) REFERENCES customers(id) ON DELETE CASCADE"),
+               ("pk_orders", "p", "PRIMARY KEY (id)")], "pg_constraint")
+        check(q("SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'customers' ORDER BY 1"),
+              [("customers_email_key", "CREATE UNIQUE INDEX customers_email_key ON customers USING btree (email)"),
+               ("pk_customers", "CREATE UNIQUE INDEX pk_customers ON customers USING btree (id)")], "pg_indexes")
+        check(q("SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d WHERE d.adrelid = 'customers'::regclass"),
+              [("CURRENT_DATE",)], "pg_attrdef")
+        check(q("SELECT obj_description('customers'::regclass, 'pg_class'), "
+                "col_description('customers'::regclass, 3)"), [("people who buy", "where receipts go")],
+              "descriptions")
+        check(q("SELECT rolname, rolcanlogin, rolsuper FROM pg_roles ORDER BY 1"),
+              [("alice", True, False), ("dsadb", True, True)], "pg_roles")
+        check(q("SELECT 'app.settings'::regclass::text, 'orders'::regclass = (SELECT oid FROM pg_class "
+                "WHERE relname = 'orders')"), [("app.settings", True)], "regclass")
+        check(q("SELECT proname, pg_get_function_arguments(oid), pg_get_function_result(oid) FROM pg_proc"),
+              [("add_tax", "amount numeric, rate double precision", "numeric")], "pg_proc")
+        check(q("SELECT n.nspname FROM pg_namespace n WHERE n.nspname OPERATOR(pg_catalog.~) '^(app)$' "
+                "COLLATE pg_catalog.default"), [("app",)], "OPERATOR() and COLLATE")
+        # pg_stat_statements: simple queries by shape, prepared ones by text.
+        conn.execute("SELECT pg_stat_statements_reset()")
+        for k in range(5):
+            conn.execute("SELECT name FROM customers WHERE id = %d" % k)
+        for k in range(3):
+            conn.execute("SELECT name FROM customers WHERE id = %s", (k,), prepare=True)
+        try:
+            conn.execute("SELECT nothing FROM customers")
+        except psycopg.Error:
+            pass
+        stats = dict((query, (calls, rows)) for query, calls, rows in
+                     q("SELECT query, calls, rows FROM pg_stat_statements WHERE query LIKE '%customers%'"))
+        # One shape: the literals' and the parameters' (as PostgreSQL normalizes both).
+        check([v for k, v in stats.items() if "WHERE id = ?" in k], [(8, 0)], ("shaped", stats))
+        check([k for k in stats if "nothing" in k], [], "failures are not counted")
+        check(q("SELECT count(*) > 0, min(min_exec_time) >= 0, sum(total_exec_time) >= max(max_exec_time) "
+                "FROM pg_stat_statements"), [(True, True, True)], "times")
+        conn.execute("SET track_statements = off")
+        conn.execute("SELECT pg_stat_statements_reset()")
+        conn.execute("SELECT 1 FROM customers")
+        check(q("SELECT count(*) FROM pg_stat_statements WHERE query LIKE '%customers%'"), [(0,)], "off")
+        conn.close()
+        psql = shutil.which("psql") or "/usr/lib/postgresql/16/bin/psql"
+        if not os.path.exists(psql):
+            return
+        expected = {
+            "\\dt": ["customers | table", "orders    | table"],
+            "\\d": ["big_orders | view", "tickets    | sequence"],
+            "\\d customers": ['Table "public.customers"', "email   | character varying(100)",
+                               '"pk_customers" PRIMARY KEY, btree (id)', "Referenced by:",
+                               'TABLE "orders" CONSTRAINT "orders_customer_fkey"'],
+            "\\d orders": ["Check constraints:", '"orders_total_check" CHECK (total >= 0)',
+                            "Foreign-key constraints:", '"orders_customer" btree (customer)'],
+            "\\d+ customers": ["where receipts go", "Access method: heap"],
+            "\\dt+ customers": ["people who buy"],
+            "\\d big_orders": ['View "public.big_orders"'],
+            "\\d tickets": ['Sequence "public.tickets"', "bigint"],
+            "\\d app.settings": ['Table "app.settings"'],
+            "\\di": ["customers_email_key | index"],
+            "\\du": ["alice", "Superuser"],
+            "\\l": ["dsadb", "UTF8"],
+            "\\df": ["add_tax | numeric", "amount numeric, rate double precision"],
+            "\\dn+": ["app", "public"],
+        }
+        for command, parts in expected.items():
+            run = subprocess.run([psql, "-h", server.socket_dir, "-p", str(server.port), "-U", "dsadb", "-X",
+                                  "-c", command], capture_output=True, text=True, timeout=30)
+            check((run.returncode, run.stderr), (0, ""), command)
+            for part in parts:
+                check(part in run.stdout, True, (command, part, run.stdout))
+    finally:
+        server.stop()
+
+
 def psql_and_pgbench(server):
     psql = shutil.which("psql") or "/usr/lib/postgresql/16/bin/psql"
     if not os.path.exists(psql):
@@ -654,6 +839,8 @@ def main():
             group_commit(psycopg, program, root)
             transfers(psycopg, program, root)
             rewrites(psycopg, program, root)
+            authentication(psycopg, program, root)
+            catalog(psycopg, program, root)
     print("server: %d checks passed%s" % (CHECKS[0], "" if psycopg else " (psycopg missing: protocol checks skipped)"))
 
 
