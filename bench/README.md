@@ -29,9 +29,9 @@ memory), `sqlite-file` (the same data in a read-only file), `postgres` and
 starts private ones with durable settings). Choose with `--engines`.
 
 Sections (`--sections`): `load`, `key`, `scan`, `group`, `distinct`,
-`sort`, `join`, `subquery`, `window`, `set`, `string`, `write`, `durable`,
-`concurrency`, `open`, `native`. Reads run 67 cases at each `--rows`
-scale; each case warms up, then runs until `--min-ops` and the
+`sort`, `join`, `subquery`, `window`, `set`, `string`, `text`, `write`,
+`durable`, `concurrency`, `open`, `native`. Reads run 78 cases at each
+`--rows` scale; each case warms up, then runs until `--min-ops` and the
 `--seconds` budget are met (slow statements run fewer times), with
 parameters drawn from a seeded sequence that every engine shares. The
 warm-up's and the first runs' results are compared with the first engine
@@ -45,6 +45,12 @@ PostgreSQL defaults and MariaDB with `innodb_flush_log_at_trx_commit=1`
 and `sync_binlog=1`. Concurrency spawns 1, 2, 4 (and 8 on larger hosts)
 reader processes that share a DSADB snapshot, a SQLite file or a server,
 and reports total operations per second from a common start barrier.
+Text search runs over 10,000 documents (at most) of pseudo-words that no
+engine stems or stops, each engine with its own index: a GIN index on
+`to_tsvector('simple', body)` for DSADB and PostgreSQL, an FTS5 table
+with the unicode61 tokenizer for SQLite and a FULLTEXT index for
+MariaDB, queried in each one's syntax (tsquery, FTS5 MATCH, boolean
+MATCH ... AGAINST), so that every engine returns the same rows.
 
 Every statement has a `--timeout` (20 s): DSADB uses the module's
 `timeout`, SQLite a progress handler, PostgreSQL `statement_timeout` and

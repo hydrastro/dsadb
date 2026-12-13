@@ -3,9 +3,12 @@
 
 An index keeps, once a statement wants it, an ordered view of its first
 column's values. WHERE bounds on that column (<, <=, >, >=, BETWEEN, and
-= on the first column of a longer index) read their rows from it; so does
-ORDER BY the column under a row limit, which stops once no later row can
-enter the result. Both work on expression indexes through the expression.
+= on the first column of a longer index) read their rows from it, as do
+IN lists and LIKE patterns with a literal prefix; bounds, list values and
+patterns may be computed once per run (CAST(? AS DATE), ? || ?). ORDER BY
+the column under a row limit reads the view in order and stops once no
+later row can enter the result; MIN and MAX of the column read its ends.
+All of this works on expression indexes through the expression.
 Every check compares the indexed table with an unindexed copy that takes
 the same writes: random inserts, updates, deletes (also through index
 ranges), transactions that commit or roll back, VACUUM and DELETE of all
@@ -75,7 +78,8 @@ class Twin:
         if col == "n":
             return rnd.randint(-3, 25)
         if col == "s":
-            return rnd.choice(["", "a", "ab", "b", "abc", "zz", "B", "m%d" % rnd.randint(0, 30)])
+            return rnd.choice(["", "a", "ab", "b", "abc", "zz", "B", "m%d" % rnd.randint(0, 30), "a%b", "a_c",
+                               "\u00e9", "\u00e9t\u00e9", "ab\u00e9", "!x", "m1!"])
         if col == "d":
             return "2024-01-%02d" % rnd.randint(1, 28)
         if col == "ts":
@@ -161,12 +165,18 @@ class Twin:
         elif act < 0.39:
             col = rnd.choice(["n", "p", "b"])
             self.both("UPDATE %%s SET %s = %s + 1 WHERE %s >= ?" % (col, col, col), (self.bound(col),))
+        elif act < 0.41:
+            col = rnd.choice(VCOLS)
+            self.both("DELETE FROM %%s WHERE %s IN (%s)" % (col, ", ".join([CASTS.get(col, "?")] * 2)),
+                      (self.bound(col), self.bound(col)))
+        elif act < 0.43:
+            self.both("UPDATE %s SET n = n + 1, s = s || 'x' WHERE s LIKE ?", (self.pattern(),))
 
     def query(self):
         rnd = self.rnd
         col = rnd.choice(VCOLS)
         ph = CASTS.get(col, "?")
-        kind = rnd.randint(0, 13)
+        kind = rnd.randint(0, 19)
         lo, hi = self.bound(col), self.bound(col)
         if kind == 0:
             self.compare("SELECT * FROM %%s WHERE %s < %s" % (col, ph), (lo,))
@@ -213,8 +223,52 @@ class Twin:
             self.compare("SELECT id, (SELECT count(*) FROM %s y WHERE y.p > x.p) FROM %s x WHERE id < 80")
         elif kind == 12:
             self.compare("SELECT n, count(*), min(p) FROM %%s WHERE %s >= %s GROUP BY n" % (col, ph), (lo,))
-        else:
+        elif kind == 13:
             self.compare("SELECT DISTINCT n FROM %%s WHERE %s <= %s" % (col, ph), (lo,))
+        elif kind == 14:
+            values = [self.bound(col) for _ in range(rnd.randint(1, 6))]
+            self.compare("SELECT * FROM %%s WHERE %s IN (%s)" % (col, ", ".join([ph] * len(values))), values)
+        elif kind == 15:
+            values = [self.bound(col) for _ in range(rnd.randint(1, 4))]
+            tail = rnd.choice(["", " AND id > 40", " AND n IS NOT NULL", " ORDER BY id LIMIT 3",
+                               " ORDER BY %s DESC, id LIMIT 5" % col])
+            self.compare("SELECT id, %s FROM %%s WHERE %s IN (%s)%s" % (col, col, ", ".join([ph] * len(values)), tail),
+                         values, "ORDER BY" in tail)
+        elif kind == 16:
+            pattern = self.pattern()
+            tail = rnd.choice(["", " AND n < 10", " ORDER BY id LIMIT 4", " ORDER BY s, id LIMIT 6"])
+            how = rnd.random()
+            if how < 0.35:
+                self.compare("SELECT id, s FROM %%s WHERE s LIKE ?%s" % tail, (pattern,), "ORDER BY" in tail)
+            elif how < 0.6:
+                cut = rnd.randint(0, len(pattern))
+                self.compare("SELECT id, s FROM %%s WHERE s LIKE ? || ?%s" % tail, (pattern[:cut], pattern[cut:]),
+                             "ORDER BY" in tail)
+            else:
+                self.compare("SELECT id, s FROM %%s WHERE s LIKE '%s'%s" % (pattern.replace("'", "''").replace("%", "%%"), tail),
+                             (), "ORDER BY" in tail)
+        elif kind == 18:
+            extra = rnd.choice(["", ", count(*)", ", count(%s)" % col, ", min(id)", ", max(%s) - min(%s)" % (col, col)
+                                if col in ("p", "n", "b", "m") else ""])
+            self.compare("SELECT min(%s), max(%s)%s FROM %%s" % (col, col, extra))
+        elif kind == 19:
+            where = rnd.choice(["%s >= %s", "%s < %s", "%s > %s AND %s <= %s", "%s BETWEEN %s AND %s"])
+            where = where.replace("%s", col, 1).replace("%s", ph, 1).replace("%s", col, 1).replace("%s", ph, 1)
+            params = (lo, hi)[:where.count("?")]
+            self.compare("SELECT max(%s), min(%s) FROM %%s WHERE %s" % (col, col, where), params)
+        else:
+            esc = rnd.choice(["!", "!", "\\", "a", "", "!!", None])
+            pattern = self.pattern(esc if esc and len(esc) == 1 else "!")
+            if rnd.random() < 0.15:
+                pattern += esc or "!"
+            self.compare("SELECT count(*), min(id) FROM %s WHERE s LIKE ? ESCAPE ?", (pattern, esc))
+            self.compare("SELECT id FROM %s WHERE s LIKE ? ESCAPE '!' AND id < 200", (pattern,))
+
+    def pattern(self, esc="!"):
+        rnd = self.rnd
+        head = rnd.choice(["", "a", "ab", "m", "m1", "m2", "z", "B", "\u00e9", "a" + esc + "%", "a" + esc + "_",
+                           esc + "!", esc + esc, "ab\u00e9"])
+        return head + rnd.choice(["%", "%", "_", "", "%b", "_%", "%%", esc + "%"])
 
 
 def random_rounds(dsadb, rounds):
@@ -259,9 +313,24 @@ def plans(dsadb):
         ("SELECT id FROM t WHERE tag > 'tag2'", "SCAN TABLE"),
         ("SELECT id FROM t ORDER BY tag LIMIT 3", "SCAN TABLE | TOP-N"),
         ("SELECT count(*) FROM t WHERE price >= 1 AND price < 2", "RANGE USING INDEX t_price | AGGREGATE"),
+        ("SELECT id FROM t WHERE n IN (3, 4)", "IN-LIST RANGE USING INDEX t_nn"),
+        ("SELECT id FROM t WHERE price IN (1.1, 2.2, 3.7)", "IN-LIST RANGE USING INDEX t_price"),
+        ("SELECT id FROM t WHERE name LIKE 'n01%'", "PREFIX RANGE USING INDEX t_name"),
+        ("SELECT id FROM t WHERE name LIKE 'n01%' ORDER BY name LIMIT 4",
+         "PREFIX RANGE IN ORDER USING INDEX t_name | TOP-N IN INDEX ORDER"),
+        # No prefix, or a collated column: the WHERE reads every row.
+        ("SELECT id FROM t WHERE name LIKE '%1'", "SCAN TABLE"),
+        ("SELECT id FROM t WHERE tag LIKE 'Tag1%'", "SCAN TABLE"),
+        ("SELECT max(price), min(price) FROM t", "SCAN TABLE | MIN/MAX FROM INDEX"),
+        ("SELECT max(price), count(*) FROM t", "SCAN TABLE | AGGREGATE"),
+        ("SELECT max(price) FROM t WHERE price < 50", "RANGE USING INDEX t_price | MIN/MAX FROM INDEX"),
+        ("SELECT max(tag) FROM t", "SCAN TABLE | AGGREGATE"),
+        ("SELECT id FROM t WHERE price < CAST('5' AS DOUBLE PRECISION)", "RANGE USING INDEX t_price"),
     ]
     for sql, want in expect:
         check(plan(db, sql), want, sql)
+    # A bound that changes from row to row is no range.
+    check(plan(db, "SELECT id FROM t WHERE price < random() * 10"), "SCAN TABLE", "volatile bound")
     # Equality on a one-column index stays a hash probe.
     db.execute("CREATE INDEX t_n ON t(n)")
     check(plan(db, "SELECT id FROM t WHERE n = 7"), "SEARCH USING INDEX t_n", "hash probe")
@@ -356,8 +425,22 @@ def expressions(dsadb):
           [(5, "cherry"), (3, "banana"), (1, "apple")], "expr order")
     check(rows(db, "SELECT id FROM c ORDER BY abs(v) LIMIT 2"), [(6,), (4,)], "abs order")
     check(rows(db, "SELECT id FROM c WHERE abs(v) >= 3 ORDER BY abs(v) LIMIT 2"), [(2,), (1,)], "abs range order")
+    # IN lists, LIKE prefixes and MIN/MAX through the expression.
+    check(plan(db, "SELECT id FROM c WHERE lower(name) IN ('apple', 'cherry')"), "IN-LIST RANGE USING INDEX c_low",
+          "expr in-list plan")
+    check(sorted(rows(db, "SELECT id FROM c WHERE lower(name) IN ('apple', 'cherry')")), [(1,), (2,), (4,), (5,)],
+          "expr in-list")
+    check(plan(db, "SELECT id FROM c WHERE lower(name) LIKE 'ap%'"), "PREFIX RANGE USING INDEX c_low",
+          "expr prefix plan")
+    check(sorted(rows(db, "SELECT id FROM c WHERE lower(name) LIKE ? || '%'", ("ap",))), [(1,), (2,), (4,)],
+          "expr prefix")
+    check(plan(db, "SELECT min(abs(v)), max(lower(name)) FROM c"), "SCAN TABLE | MIN/MAX FROM INDEX", "expr edges plan")
+    check(rows(db, "SELECT min(abs(v)), max(abs(v)), min(lower(name)), max(lower(name)) FROM c"),
+          [(0, 7, "apple", "cherry")], "expr edges")
     db.execute("UPDATE c SET v = -9 WHERE id = 5")
     check(rows(db, "SELECT id FROM c WHERE abs(v) >= 3 ORDER BY abs(v) DESC LIMIT 2"), [(5,), (3,)], "after update")
+    check(rows(db, "SELECT max(abs(v)) FROM c WHERE abs(v) < 8"), [(7,)], "expr edge in a range after update")
+    check(rows(db, "SELECT max(abs(v)) FROM c"), [(9,)], "expr edge after update")
     # An expression under a collation is no stored value to probe: the
     # WHERE decides, and a UNIQUE key compares under the collation.
     db.execute("CREATE INDEX c_nc ON c((name COLLATE NOCASE))")

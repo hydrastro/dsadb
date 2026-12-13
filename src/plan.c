@@ -303,6 +303,8 @@ static db_status_t bind_aggregate(db_stmt_t *s, db_expr_t *expr, size_t depth)
     aggregate.ordered = NULL;
     aggregate.fast = 0;
     aggregate.fast_column = 0;
+    aggregate.edge_index = NULL;
+    aggregate.argument_tree = expr->left;
     if (expr->left) {
         status = program_new(s, expr->left, &aggregate.argument, 0, depth + 1);
         if (status != DB_OK) return status;
@@ -2689,20 +2691,34 @@ static db_status_t describe_plan(db_stmt_t *s)
                (s->order_index ? strlen(s->order_index->name) : 0) + 64;
         text = (char *)db_arena_alloc(s, room);
         if (!text) return db_alloc_error(s->db);
-        if (s->range_index && s->order_index == s->range_index)
-            sprintf(text, "RANGE IN ORDER USING INDEX %s", s->range_index->name);
+        if (s->range_index && s->order_index == s->range_index && !s->range_in && !s->range_text)
+            sprintf(text, "%s IN ORDER USING INDEX %s", s->range_like ? "PREFIX RANGE" : "RANGE",
+                    s->range_index->name);
         else if (s->range_index && s->order_index)
-            sprintf(text, "ADAPTIVE RANGE USING INDEX %s OR ORDER USING INDEX %s", s->range_index->name,
-                    s->order_index->name);
+            sprintf(text, "ADAPTIVE %s USING INDEX %s OR ORDER USING INDEX %s",
+                    s->range_in ? "IN-LIST RANGE" : s->range_like ? "PREFIX RANGE" : s->range_text ? "TEXT SEARCH" :
+                    "RANGE", s->range_index->name, s->order_index->name);
         else if (s->range_index)
-            sprintf(text, s->key_order_plan ? "ADAPTIVE RANGE USING INDEX %s OR PRIMARY KEY ORDER" :
-                    "RANGE USING INDEX %s", s->range_index->name);
+            sprintf(text, s->key_order_plan ? "ADAPTIVE %s USING INDEX %s OR PRIMARY KEY ORDER" : "%s USING INDEX %s",
+                    s->range_in ? "IN-LIST RANGE" : s->range_like ? "PREFIX RANGE" : s->range_text ? "TEXT SEARCH" :
+                    "RANGE", s->range_index->name);
         else sprintf(text, "ORDER USING INDEX %s", s->order_index->name);
         access = text;
     }
     group = "";
     if (s->grouped) {
-        if (!ds_vec_size(&s->groups)) group = s->count_blocks ? " | PAGE RANGE COUNT" : " | AGGREGATE";
+        if (!ds_vec_size(&s->groups)) {
+            size_t i, edges;
+            db_aggregate_t *agg;
+            group = s->count_blocks ? " | PAGE RANGE COUNT" : " | AGGREGATE";
+            for (i = edges = 0; i < ds_vec_size(&s->aggregates); i++) {
+                agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+                if (agg->edge_index && (!s->where || (s->range_index == agg->edge_index && s->range_index_decides &&
+                                                      !s->range_in && !s->range_like && !s->range_text))) edges++;
+            }
+            /* Mixed with others, the edges may come from the rows. */
+            if (edges && edges == ds_vec_size(&s->aggregates)) group = " | MIN/MAX FROM INDEX";
+        }
         else if (s->group_input == DB_GROUP_SINGLE_ROW) group = " | SINGLE ROW GROUP";
         else if (s->group_input == DB_GROUP_LEFT_RUN) group = " | STREAM LEFT GROUP";
         else if (!s->sort_memory) group = " | HASH GROUP";
@@ -3186,6 +3202,27 @@ static int reads_column(const db_stmt_t *s, const db_expr_t *e, size_t column, c
 /* The bounds the WHERE's conjuncts put on a column: comparisons with a
  * value fixed for one execution, BETWEEN, and equality (a prefix of a
  * longer index). The first of each side found is kept. */
+/* A range bound fixed for one execution though computed, as CAST(? AS
+ * DATE) or ? + 1: no column, subquery, sequence, user function, or value
+ * that changes from row to row. */
+static int computed_bound(const db_expr_t *expr, size_t depth)
+{
+    const db_expr_t *arg;
+    if (!expr || depth > 64) return 0;
+    if (is_bound_value(expr)) return 1;
+    if (expr->op < OP_NEG || expr->op == OP_SUBQUERY || expr->op == OP_NEXTVAL || expr->op == OP_CURRVAL ||
+        expr->op == OP_SETVAL || expr->op == OP_RANDOM || expr->op == OP_UUID || expr->op == OP_CALL ||
+        expr->op == OP_SAMPLE || expr->op == OP_AGG || expr->op == OP_GROUP) return 0;
+    for (arg = expr->left; arg; arg = arg->next)
+        if (!computed_bound(arg, depth + 1)) return 0;
+    return !expr->right || computed_bound(expr->right, depth + 1);
+}
+
+static int range_operand(const db_expr_t *expr)
+{
+    return is_bound_value(expr) || computed_bound(expr, 0);
+}
+
 static void column_bounds(db_stmt_t *s, db_expr_t *expr, size_t column, const db_expr_t *key, db_expr_t **lower,
                           int *lower_open, db_expr_t **upper, int *upper_open)
 {
@@ -3200,16 +3237,16 @@ static void column_bounds(db_stmt_t *s, db_expr_t *expr, size_t column, const db
     if (!col) return;
     if (expr->op == OP_BETWEEN) {
         if (!reads_column(s, col, column, key) || !col->next || !col->next->next ||
-            !is_bound_value(col->next) || !is_bound_value(col->next->next)) return;
+            !range_operand(col->next) || !range_operand(col->next->next)) return;
         if (!*lower) { *lower = col->next; *lower_open = 0; }
         if (!*upper) { *upper = col->next->next; *upper_open = 0; }
         return;
     }
     if (expr->op != OP_EQ && (expr->op < OP_LT || expr->op > OP_GE)) return;
-    reversed = is_bound_value(col);
+    reversed = range_operand(col);
     bound = reversed ? col : expr->right;
     if (reversed) col = expr->right;
-    if (!col || !bound || !reads_column(s, col, column, key) || !is_bound_value(bound)) return;
+    if (!col || !bound || !reads_column(s, col, column, key) || !range_operand(bound)) return;
     if (expr->op == OP_EQ) {
         if (!*lower) { *lower = bound; *lower_open = 0; }
         if (!*upper) { *upper = bound; *upper_open = 0; }
@@ -3244,7 +3281,7 @@ static int index_terms(const db_stmt_t *s, const db_expr_t *expr, const db_expr_
         return 1;
     }
     if (expr->op != OP_EQ && (expr->op < OP_LT || expr->op > OP_GE)) return 0;
-    reversed = is_bound_value(col);
+    reversed = range_operand(col);
     bound = reversed ? col : expr->right;
     if (reversed) col = expr->right;
     if (!col || !reads_column(s, col, column, key)) return 0;
@@ -3277,11 +3314,153 @@ static const db_expr_t *column_key(const hidden_key_t *keys, size_t key_count, s
     return NULL;
 }
 
+/* A conjunct col IN (values fixed for one execution), or col LIKE
+ * pattern [ESCAPE e] with both fixed, on a column (or an expression index's
+ * expression); the first found. */
+static void column_lists(db_stmt_t *s, db_expr_t *expr, size_t column, const db_expr_t *key, db_expr_t **in,
+                         db_expr_t **like)
+{
+    db_expr_t *arg;
+    if (expr->op == OP_AND) {
+        column_lists(s, expr->left, column, key, in, like);
+        column_lists(s, expr->right, column, key, in, like);
+        return;
+    }
+    if (!expr->left || !reads_column(s, expr->left, column, key)) return;
+    if (expr->op == OP_IN && !*in) {
+        for (arg = expr->left->next; arg; arg = arg->next)
+            if (!range_operand(arg)) return;
+        if (expr->left->next) *in = expr;
+    } else if (expr->op == OP_LIKE && !*like) {
+        const db_expr_t *pattern, *escape, *lead;
+        for (arg = expr->left->next; arg; arg = arg->next)
+            if (!range_operand(arg)) return;
+        pattern = expr->left->next;
+        if (!pattern) return;
+        escape = pattern->next;
+        /* A computed pattern seen to open with a wildcard has no prefix. */
+        for (lead = pattern; lead->op == OP_PIPE || lead->op == OP_CONCAT; lead = lead->left) {}
+        if (lead != pattern && lead->op == OP_LITERAL && lead->value.type == DB_TEXT &&
+            lead->value.u.basic.text.size &&
+            (lead->value.u.basic.text.data[0] == '%' || lead->value.u.basic.text.data[0] == '_')) return;
+        /* A pattern known now needs a prefix. */
+        if (pattern->op == OP_LITERAL && (!escape || escape->op == OP_LITERAL)) {
+            size_t n;
+            if (pattern->value.type != DB_TEXT) return;
+            if (escape && (escape->value.type != DB_TEXT || escape->value.u.basic.text.size != 1)) return;
+            n = db_like_prefix(pattern->value.u.basic.text.data, pattern->value.u.basic.text.size,
+                               escape ? (unsigned char)escape->value.u.basic.text.data[0] : -1, NULL);
+            if (!n || n == DB_NONE) return;
+        }
+        *like = expr;
+    }
+}
+
+
+/* A conjunct vector @@ query whose vector reads the column (or the
+ * expression an index keeps in it), its query fixed for one run. */
+static db_expr_t *text_match(db_stmt_t *s, db_expr_t *expr, size_t column, const db_expr_t *key)
+{
+    db_expr_t *found;
+    if (expr->op == OP_AND) {
+        found = text_match(s, expr->left, column, key);
+        return found ? found : text_match(s, expr->right, column, key);
+    }
+    if (expr->op != OP_TS_MATCH || !expr->left || !expr->left->next || expr->left->next->next ||
+        !reads_column(s, expr->left, column, key) || !range_operand(expr->left->next)) return NULL;
+    return expr;
+}
+
+/* Whether a column holds tsvectors: an expression index's expression, or
+ * a generated column's, makes them (to_tsvector, a cast to tsvector,
+ * setweight or strip of one), or it is stored TEXT (a TSVECTOR column),
+ * whose values the text index reads as @@ does: as tsvectors, giving up
+ * on the first that is none (fts.c). */
+static int tsvector_column(db_stmt_t *s, size_t column, const db_expr_t *key)
+{
+    const db_expr_t *e;
+    db_expr_t *parsed;
+    const db_generated_t *g;
+    const db_column_t *col;
+    size_t i;
+    int generated;
+    e = key;
+    generated = key != NULL;
+    for (i = 0; !e && i < ds_vec_size(&s->table->generated); i++) {
+        g = (const db_generated_t *)ds_vec_at(&s->table->generated, i);
+        if (g->column != column) continue;
+        generated = 1;
+        if (db_parse_expression(s, s->table->name, g->text, &parsed) != DB_OK) {
+            db_clear_error(s->db);
+            return 0;
+        }
+        e = parsed;
+    }
+    if (!generated) {
+        col = (const db_column_t *)ds_vec_at(&s->table->columns, column);
+        return col->type == DB_TEXT;
+    }
+    while (e && (e->op == OP_SETWEIGHT || e->op == OP_STRIP)) e = e->left;
+    return e && (e->op == OP_TO_TSVECTOR || e->op == OP_TSVECTOR_IN);
+}
+
+/* A WHERE's text searches on an expression that an index of tsvectors
+ * keeps read the index's hidden column instead, which holds the
+ * expression's value: a row's check then parses its stored tsvector
+ * rather than splitting its document again. Through AND, OR and NOT. */
+static size_t stored_vectors(db_stmt_t *s, db_expr_t *expr, const hidden_key_t *keys, size_t key_count,
+                             size_t depth)
+{
+    db_expr_t *v;
+    const db_column_t *col;
+    size_t i;
+    if (!expr || depth > 64) return 0;
+    if (expr->op == OP_AND || expr->op == OP_OR)
+        return stored_vectors(s, expr->left, keys, key_count, depth + 1) +
+               stored_vectors(s, expr->right, keys, key_count, depth + 1);
+    if (expr->op == OP_NOT) return stored_vectors(s, expr->left, keys, key_count, depth + 1);
+    if (expr->op != OP_TS_MATCH || !expr->left || expr->left->op == OP_COLUMN) return 0;
+    for (i = 0; i < key_count; i++) {
+        if (keys[i].column >= s->left_width || !tsvector_column(s, keys[i].column, keys[i].expr) ||
+            !same_tree(s, expr->left, keys[i].expr, 0)) continue;
+        col = (const db_column_t *)ds_vec_at(&s->table->columns, keys[i].column);
+        v = expr->left;
+        v->op = OP_COLUMN;
+        v->left = v->right = NULL;
+        memset(&v->value, 0, sizeof(v->value));
+        v->value.type = col->type;
+        v->name = v->qualifier = NULL;
+        v->index = keys[i].column;
+        v->collation = col->collation;
+        v->labels = NULL;
+        v->base = v->period_part = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int reads_text_search(const db_expr_t *expr, size_t depth)
+{
+    if (!expr || depth > 64) return 0;
+    if (expr->op == OP_AND || expr->op == OP_OR)
+        return reads_text_search(expr->left, depth + 1) || reads_text_search(expr->right, depth + 1);
+    if (expr->op == OP_NOT) return reads_text_search(expr->left, depth + 1);
+    return expr->op == OP_TS_MATCH;
+}
+
+/* LIKE reads a string's prefix as bytes: a plain varying string column. */
+static int like_column(const db_stmt_t *s, size_t column)
+{
+    const db_column_t *col;
+    col = (const db_column_t *)ds_vec_at((ds_vec_t *)&s->table->columns, column);
+    return col->type == DB_TEXT && !col->fixed_char && view_column(s, column);
+}
+
 static void plan_index_range(db_stmt_t *s)
 {
     hidden_key_t keys[DB_MAX_COLUMNS];
     db_index_t *ix;
-    db_expr_t *lower, *upper;
+    db_expr_t *lower, *upper, *in, *like;
     const db_expr_t *key, *chosen;
     int lower_open, upper_open;
     size_t i, key_count;
@@ -3312,6 +3491,35 @@ static void plan_index_range(db_stmt_t *s)
         lowers = uppers = 0;
         s->range_index_decides = !ds_vec_size(&s->joins) && index_terms(s, s->where, chosen, &lowers, &uppers) &&
                                  lowers <= 1 && uppers <= 1;
+    }
+    if (s->range_index) return;
+    /* Without bounds, col IN (...) or col LIKE 'prefix...' on an index's
+     * first column. */
+    for (i = 0; !s->range_index && i < ds_vec_size(&s->table->indexes); i++) {
+        ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
+        if (!ix->count || ix->columns[0] >= s->left_width || !view_column(s, ix->columns[0])) continue;
+        key = column_key(keys, key_count, ix->columns[0]);
+        in = like = NULL;
+        column_lists(s, s->where, ix->columns[0], key, &in, &like);
+        if (!in && !(like && like_column(s, ix->columns[0]))) continue;
+        s->range_index = ix;
+        s->range_in = in;
+        s->range_like = in ? NULL : like;
+        /* The list alone is the WHERE: rows its values find pass it. */
+        s->range_index_decides = in && s->where == in && !ds_vec_size(&s->joins);
+    }
+    /* Else a text search on an index of tsvectors: its candidates. */
+    for (i = 0; !s->range_index && i < ds_vec_size(&s->table->indexes); i++) {
+        db_expr_t *match;
+        ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
+        if (!ix->count || ix->columns[0] >= s->left_width) continue;
+        key = column_key(keys, key_count, ix->columns[0]);
+        match = text_match(s, s->where, ix->columns[0], key);
+        if (!match || !tsvector_column(s, ix->columns[0], key)) continue;
+        s->range_index = ix;
+        s->range_text = match;
+        /* The search alone is the WHERE: an exact query's rows pass it. */
+        s->range_index_decides = s->where == match && !ds_vec_size(&s->joins);
     }
 }
 
@@ -3400,6 +3608,31 @@ static void plan_key_order(db_stmt_t *s)
 /* ORDER BY a secondary index's first column under a row limit: the
  * executor can read rows in that order from the index's ordered view and
  * stop once no later row can enter the result (db.c, select.c). */
+/* MIN or MAX of a column an index orders, in an aggregate over one
+ * table: the view's edge can answer it (db_index_extreme). */
+static void plan_index_extremes(db_stmt_t *s)
+{
+    hidden_key_t keys[DB_MAX_COLUMNS];
+    db_aggregate_t *agg;
+    db_index_t *ix;
+    size_t i, j, key_count;
+    if (!s->grouped || ds_vec_size(&s->groups) || !s->table || s->table->disk || s->series || s->info ||
+        s->left_derived || ds_vec_size(&s->joins) || s->left_width > DB_MAX_COLUMNS ||
+        !ds_vec_size(&s->table->indexes)) return;
+    key_count = ds_vec_size(&s->table->generated) ? hidden_keys(s, keys) : 0;
+    for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+        agg = (db_aggregate_t *)ds_vec_data(&s->aggregates) + i;
+        if ((agg->kind != AGG_MIN && agg->kind != AGG_MAX) || !agg->argument || !agg->argument_tree ||
+            agg->filter || agg->ordered) continue;
+        for (j = 0; j < ds_vec_size(&s->table->indexes) && !agg->edge_index; j++) {
+            ix = *(db_index_t **)ds_vec_at(&s->table->indexes, j);
+            if (ix->count && ix->columns[0] < s->left_width && view_column(s, ix->columns[0]) &&
+                reads_column(s, agg->argument_tree, ix->columns[0], column_key(keys, key_count, ix->columns[0])))
+                agg->edge_index = ix;
+        }
+    }
+}
+
 static void plan_index_order(db_stmt_t *s)
 {
     db_order_t *key;
@@ -4606,6 +4839,17 @@ db_status_t db_compile(db_stmt_t *s)
         if (status != DB_OK) return status;
     }
     status = bind_predicate(s, s->where, &s->predicate, 0, 0);
+    /* Compiled, its operators compare with an index's expression: those
+     * a stored column holds are read from it, and it is compiled again. */
+    if (status == DB_OK && s->predicate && s->table && !s->table->disk && !s->left_derived && !s->series &&
+        !s->info && ds_vec_size(&s->table->generated) && s->left_width <= DB_MAX_COLUMNS &&
+        reads_text_search(s->where, 0)) {
+        hidden_key_t keys[DB_MAX_COLUMNS];
+        size_t key_count;
+        key_count = hidden_keys(s, keys);
+        if (stored_vectors(s, s->where, keys, key_count, 0))
+            status = bind_predicate(s, s->where, &s->predicate, 0, 0);
+    }
     if (status == DB_OK && s->predicate && s->where->op == OP_AND && reads_subquery(s->where, 0)) {
         /* The conjuncts without subqueries, as a cheap test first. */
         db_expr_t *stack[64], *expr, *cheap;
@@ -4725,8 +4969,38 @@ db_status_t db_compile(db_stmt_t *s)
     }
     plan_key_range(s, 1);
     plan_index_range(s);
+    if (s->range_index && s->range_lower && !is_bound_value(s->range_lower))
+        status = program_new(s, s->range_lower, &s->range_lower_program, 0, 0);
+    if (status == DB_OK && s->range_index && s->range_upper && !is_bound_value(s->range_upper))
+        status = s->range_upper == s->range_lower ? (s->range_upper_program = s->range_lower_program, DB_OK) :
+                 program_new(s, s->range_upper, &s->range_upper_program, 0, 0);
+    if (status == DB_OK && s->range_like) {
+        db_expr_t *pattern;
+        pattern = s->range_like->left->next;
+        if (!is_bound_value(pattern)) status = program_new(s, pattern, &s->like_pattern_program, 0, 0);
+        if (status == DB_OK && pattern->next && !is_bound_value(pattern->next))
+            status = program_new(s, pattern->next, &s->like_escape_program, 0, 0);
+    }
+    if (status == DB_OK && s->range_text && !is_bound_value(s->range_text->left->next))
+        status = program_new(s, s->range_text->left->next, &s->text_query_program, 0, 0);
+    if (status == DB_OK && s->range_in) {
+        db_expr_t *arg;
+        size_t i, n;
+        for (arg = s->range_in->left->next, n = 0, i = 0; arg; arg = arg->next, n++)
+            if (!is_bound_value(arg)) i++;
+        if (i) {
+            s->in_programs = (db_program_t **)db_arena_alloc(s, n * sizeof(db_program_t *));
+            if (!s->in_programs) return db_alloc_error(s->db);
+            for (arg = s->range_in->left->next, i = 0; status == DB_OK && arg; arg = arg->next, i++) {
+                s->in_programs[i] = NULL;
+                if (!is_bound_value(arg)) status = program_new(s, arg, &s->in_programs[i], 0, 0);
+            }
+        }
+    }
+    if (status != DB_OK) return status;
     plan_key_order(s);
     plan_index_order(s);
+    plan_index_extremes(s);
     status=plan_point_projection(s);
     if (status!=DB_OK) return status;
     if (s->transient_rows && !s->sort_memory && !s->group_input && (s->grouped || s->distinct)) {

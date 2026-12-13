@@ -1,4 +1,4 @@
-# DSA DB 1.0.0
+# DSA DB 1.1.0
 
 An embedded relational database in strict C89, built on
 [hydrastro/dsa](https://github.com/hydrastro/dsa): one library that keeps
@@ -31,25 +31,27 @@ the document. [CHANGELOG.md](CHANGELOG.md) has every release.
 
 ## Performance
 
-`bench/complete.py --rows 10000` (84 cases: 70 reads, 7 writes, durable
+`bench/complete.py --rows 10000` (92 cases: 78 reads, 7 writes, durable
 commits and the native C harness) runs DSADB in memory and as a live
 directory against SQLite in memory and in WAL mode (synchronous=FULL),
 PostgreSQL 16 and MariaDB 10.11 on a local socket, all through Python.
-DSADB was faster in all 240 comparisons; the geometric means of the
-median-latency ratios (1.0.0):
+DSADB was faster in all 264 comparisons; the geometric means of the
+median-latency ratios (1.1.0):
 
-| DSADB against | reads (70 cases) | writes | durable commits | native C |
+| DSADB against | reads (78 cases) | writes | durable commits | native C |
 | --- | --- | --- | --- | --- |
-| SQLite | 4.4x | 2.1x | 1.2x | 5.5x |
-| PostgreSQL | 10.7x | 123x | 7.3x | |
-| MariaDB | 17.3x | 92x | 2.8x | |
+| SQLite | 4.2x | 2.1x | 2.0x | 7.0x |
+| PostgreSQL | 12.6x | 102x | 9.7x | |
+| MariaDB | 21.8x | 84x | 3.0x | |
 
-Ratios move with the machine from run to run. In the native C harness
-DSADB's timings stayed within 4% of the two previous releases' runs
-while SQLite's were about 20% faster this time (8.0x for 0.99.17).
-Durable commits wait for fsync and vary most: a one-row commit took
-84 µs (SQLite in WAL mode 107, PostgreSQL 159, MariaDB 116), a 100-row
-transaction 155 µs (180, 4365, 859), and over the last four releases the
+The reads include eight text searches, each engine with its own index
+(GIN, FTS5, FULLTEXT): DSADB answered them 1.15x to 2.65x faster than
+SQLite's FTS5 and 4.8x to 709x faster than PostgreSQL's GIN. Ratios move
+with the machine from run to run (between the last two runs SQLite's
+native C timings moved by about 25%, DSADB's by under 3%), and durable
+commits, which wait for fsync, vary most: a one-row commit took 65 µs
+(SQLite in WAL mode 146, PostgreSQL 178, MariaDB 114), a 100-row
+transaction 181 µs (315, 6118, 920); over the last five releases the
 one-row commit took 63 to 84 µs against SQLite's 107 to 170. The
 four-engine scaling benchmark measures throughput and p95 latency by
 worker count:
@@ -85,7 +87,8 @@ file, PostgreSQL and MariaDB. Sections: bulk load; key access (point,
 miss, IN list, ranges, keyset pages, key joins); scans and filters;
 grouping; DISTINCT; sorting and top-N; joins (key, hash, outer, self,
 three-way, cross); subqueries and CTEs, recursive included; window
-functions; set operations; string functions; writes (autocommit inserts,
+functions; set operations; string functions; text search (each engine's
+own index: GIN, FTS5, FULLTEXT); writes (autocommit inserts,
 key and range updates, delete and reinsert, upserts, MERGE, 100-row
 transactions); durable commits on each engine's durable storage;
 concurrent reader processes; opening a stored database; the native C
@@ -309,8 +312,11 @@ them, and websearch_to_tsquery reads its input as PostgreSQL does; the
 results equal PostgreSQL 16's on the documents, queries and random
 strings of tests/fts_postgres16.txt, tests/fts_parser_postgres16.txt and
 the headlines of tests/headline_postgres16.txt. MySQL's MATCH ...
-AGAINST in natural language and boolean mode. The searches read every
-row: FULLTEXT and GIN indexes are accepted and do not narrow them.
+AGAINST in natural language and boolean mode. `@@` searches use an index
+of tsvectors (see Indexes): `CREATE INDEX ... USING GIN
+(to_tsvector('english', body))` and a WHERE that searches the same
+expression read only the matching rows. MATCH ... AGAINST reads every
+row: FULLTEXT indexes are accepted and do not narrow it.
 
 ### COPY, LOAD DATA and INTO OUTFILE
 
@@ -2516,6 +2522,18 @@ EXPLAIN SELECT * FROM orders WHERE placed_at >= ? AND placed_at < ?;
                                                        -- RANGE USING INDEX orders_placed
 EXPLAIN SELECT * FROM orders ORDER BY placed_at DESC LIMIT 20;
                                                        -- ORDER USING INDEX orders_placed | TOP-N IN INDEX ORDER
+EXPLAIN SELECT count(*) FROM orders WHERE placed_at < CAST(? AS DATE);
+                                                       -- RANGE USING INDEX orders_placed | AGGREGATE
+CREATE INDEX orders_status ON orders (status);
+CREATE INDEX customer_name ON customer (name);
+EXPLAIN SELECT * FROM orders WHERE status IN ('new', 'held');
+                                                       -- IN-LIST RANGE USING INDEX orders_status
+EXPLAIN SELECT * FROM customer WHERE name LIKE ? || '%';
+                                                       -- PREFIX RANGE USING INDEX customer_name
+EXPLAIN SELECT max(placed_at) FROM orders;             -- SCAN TABLE | MIN/MAX FROM INDEX
+CREATE INDEX notes_fts ON notes USING GIN (to_tsvector('english', body));
+EXPLAIN SELECT id FROM notes WHERE to_tsvector('english', body) @@ websearch_to_tsquery('english', ?);
+                                                       -- TEXT SEARCH USING INDEX notes_fts
 DROP INDEX IF EXISTS orders_customer;
 SELECT * FROM information_schema.indexes;
 ```
@@ -2545,16 +2563,50 @@ reader merges them in. WHERE bounds on the column (`<`, `<=`, `>`, `>=`,
 `BETWEEN`, or `=` on the first column of a longer index) read just the
 rows between them (`RANGE USING INDEX`); when the bounds are the whole
 WHERE the rows need no other test, and `count(*)` counts them. A range
-that holds much of the table scans it instead. ORDER BY the column under
+that holds much of the table scans it instead. A bound may be computed,
+as `CAST(? AS DATE)`, `? + 1` or `lower(?)`: it is worked out once per
+execution, unless it changes from row to row (random(), uuid(), user
+functions), when the WHERE reads every row. `col IN (values)` reads each
+value's rows (`IN-LIST RANGE USING INDEX`), and `col LIKE pattern [ESCAPE
+e]` the rows whose text begins with the pattern's literal prefix
+(`PREFIX RANGE USING INDEX`; LIKE compares bytes, case-sensitive, and the
+WHERE judges the rest of the pattern); a pattern that opens with `%` or
+`_` has no prefix. MIN and MAX of the column, alone in an aggregate over
+the table or over a range of the same column, come from the ends of the
+view without reading rows (`MIN/MAX FROM INDEX`); among values that
+compare equal, as times with different zones, the one in the row a scan
+meets first. ORDER BY the column under
 a LIMIT reads rows in that order, NULLs where the ORDER BY puts them and
 ties in table order, and stops once no later row can enter the result
 (`ORDER USING INDEX`), with or without a range on the same column. Given
 a range on one index and an order on another index or the primary key,
 the cheaper is chosen at execution from the range's size. Indexes on an
-expression serve ranges and ORDER BY on that expression. Strings under a
+expression serve all of this on that expression. Strings under a
 collation, or of an enumerated type, compare otherwise than as stored, so
 their indexes serve none of this, and the WHERE reads the table. `USING
 BTREE`, `ASC` and `DESC` are accepted; the view is read either way.
+
+Text searches use an index of tsvectors: an index on `to_tsvector(...)`
+(or `setweight`/`strip` of one), on a generated column of tsvectors, or
+on a TSVECTOR column. The first `vector @@ query` that names it builds
+an inverted index over the rows' tsvectors (the hidden column of an
+expression index already holds them, so nothing is split again), and
+writes are folded in at the next search. The query's lexemes name the
+candidate rows (`TEXT SEARCH USING INDEX`): AND intersects, OR unites,
+NOT complements and a prefix (`ab:*`) unites the lexemes it begins.
+Those rows are the matches when the query has no phrase and no weights;
+otherwise each is judged from a forward index of the rows' lexemes,
+positions and weights, built when first wanted, so phrases (`<->`,
+`<N>`) need no row either. A query alone in the WHERE then answers
+`count(*)` without reading rows, and, while rows have come in ascending
+INTEGER primary keys (the inverted index is built in key order), `ORDER
+BY` the key `LIMIT n` stops at the first n matches. Where the WHERE has
+more conditions, or the search sits under OR or NOT, the WHERE still
+checks the rows, reading the stored tsvector instead of splitting each
+document again. A TSVECTOR column that holds a value that is no
+tsvector, which @@ splits as a document, makes the index give up and the
+search read the table, until the next write.
+`USING GIN`, `GIST` and the other methods are accepted alike.
 
 MySQL's spellings are read too: `KEY name (columns)`, `INDEX`, `UNIQUE
 KEY`, `FULLTEXT KEY` and `SPATIAL KEY` inside CREATE TABLE, `ALTER TABLE

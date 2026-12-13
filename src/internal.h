@@ -218,6 +218,7 @@ typedef struct db_index {
     size_t columns[DB_MAX_COLUMNS];
     db_index_chains_t chains;
     struct db_index_order *order;  /* The first column's values in order, once a range wanted them. */
+    struct db_index_text *text;    /* Its tsvectors inverted, once a text search wanted them (fts.c). */
 } db_index_t;
 #define DB_MAX_INDEXES 32
 
@@ -770,6 +771,10 @@ typedef struct db_aggregate {
      * its AGG_FAST shapes; fast_column is the INTEGER column it reads. */
     int fast;
     size_t fast_column;
+    /* MIN or MAX of an index's first column or expression: the index,
+     * whose ordered view's edge answers it (plan.c). */
+    struct db_index *edge_index;
+    const db_expr_t *argument_tree; /* While planning. */
 } db_aggregate_t;
 
 /* An ordered aggregate sorts (keys..., ordinal, value, extra) per group.
@@ -1842,6 +1847,19 @@ struct db_stmt {
     db_expr_t *range_lower, *range_upper;
     int range_lower_open, range_upper_open;
     int range_index_decides;       /* The WHERE is those bounds and nothing else. */
+    db_expr_t *range_in;           /* Or col IN (values): a point range for each, */
+    db_expr_t *range_like;         /* or col LIKE 'prefix...': the prefix's range, */
+    db_expr_t *range_text;         /* or col @@ query: a text index's candidates. */
+    db_program_t *text_query_program;
+    char *like_bounds;             /* The prefix and its successor, for one run. */
+    size_t like_room;
+    /* Bounds computed once per run (CAST(? AS DATE), ? + 1, ...); string
+     * results copied apart. */
+    db_program_t *range_lower_program, *range_upper_program;
+    db_program_t *like_pattern_program, *like_escape_program;
+    db_program_t **in_programs;    /* One per IN value, NULL for a bound value. */
+    char *bound_text[2];
+    size_t bound_room[2];
     db_index_t *order_index;       /* ORDER BY its first column leads: 1 ASC, -1 DESC; */
     int index_order_plan, index_nulls_first;
     int index_cursor;              /* this run reads that order (key_cursor is set too). */
@@ -2184,9 +2202,22 @@ int db_ts_parser_next(db_ts_parser_t *p, const char **token, size_t *size);
 int db_ts_space(unsigned long c);
 int db_ts_alnum(unsigned long c);
 
+size_t db_like_prefix(const char *pattern, size_t size, int esc, char *out);
+/* Text indexes (fts.c): an inverted index over the tsvectors an index's
+ * first column holds. Writes note their slots; db_text_candidates puts
+ * into s->index_slots the rows a tsquery may match (unsorted; *exact when
+ * they are its matches), 0 when the index cannot narrow them. */
+void db_text_note(db_index_t *ix, size_t slot);
+void db_text_drop(db_index_t *ix);
+int db_text_candidates(db_stmt_t *s, db_index_t *ix, const db_value_t *query, size_t *count, int *exact,
+                       size_t limit);
+db_status_t db_text_check(db_t *db, db_table_t *t, db_index_t *ix);
+size_t db_index_order_edge(const db_table_t *t, const db_index_t *ix, size_t first, size_t end, int last);
+db_status_t db_index_extreme(db_stmt_t *s, db_index_t *ix, int last, db_value_t *out);
 /* An index's ordered view (index.c): current for a reader; the positions
  * a lower or upper bound cuts; the slots of the rows between two
- * positions, ascending, into *slots (grown as needed). */
+ * positions, in value order, appended after the *count in *slots (grown
+ * as needed). */
 db_status_t db_index_order_ready(db_t *db, db_table_t *t, db_index_t *ix);
 size_t db_index_order_find(const db_index_t *ix, const db_value_t *bound, int open, int upper);
 size_t db_index_order_size(const db_index_t *ix);

@@ -1579,16 +1579,21 @@ static db_status_t metadata_group(db_stmt_t *s, db_value_t *state)
     db_instruction_t *ins;
     db_column_t *column;
     unsigned long id;
-    int last, have_edge[2];
+    int last, have_edge[2], whole;
     db_value_t edge[2];
     db_status_t status;
     have_edge[0] = have_edge[1] = 0;
+    /* Every row, or exactly the probed ones: else only index edges. */
+    whole = !s->predicate || s->probe_exact;
     if (s->probe_exact) count = s->probe_count;
     else count = s->table->disk ? db_disk_count(s->table) :
                  ds_vec_size(&s->table->rows) - s->table->holes;
     for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
         if (agg->filter) return DB_DONE;
+        /* Index edges last, once every other aggregate is answered. */
+        if ((agg->kind == AGG_MIN || agg->kind == AGG_MAX) && agg->edge_index) continue;
+        if (!whole) return DB_DONE;
         ins = NULL;
         if (agg->argument) {
             if (ds_vec_size(&agg->argument->code) != 1) return DB_DONE;
@@ -1622,6 +1627,12 @@ static db_status_t metadata_group(db_stmt_t *s, db_value_t *state)
             state[i] = edge[last];
         } else return DB_DONE;
     }
+    for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        if ((agg->kind != AGG_MIN && agg->kind != AGG_MAX) || !agg->edge_index) continue;
+        status = db_index_extreme(s, agg->edge_index, agg->kind == AGG_MAX, &state[i]);
+        if (status != DB_OK) return status;
+    }
     return DB_OK;
 }
 
@@ -1633,7 +1644,8 @@ static db_status_t global_group(db_stmt_t *s)
     state = (db_value_t *)db_calloc(s->db, 1, s->aggregate_state_bytes);
     if (!state) return db_alloc_error(s->db);
     init_aggregates(s, state);
-    if (!s->series && s->table && (!s->predicate || s->probe_exact) && !ds_vec_size(&s->joins)) {
+    if (!s->series && s->table && (!s->predicate || s->probe_exact || s->range_index_decides) &&
+        !ds_vec_size(&s->joins)) {
         status = metadata_group(s, state);
         if (status != DB_DONE) {
             if (status == DB_OK) status = finish_group(s, s->null_keys, state);

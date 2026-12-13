@@ -1630,6 +1630,9 @@ void db_finalize(db_stmt_t *stmt)
     ds_vec_destroy(&stmt->outer_refs);
     db_drop_auto_index(stmt);
     db_free(db, stmt->index_slots);
+    db_free(db, stmt->like_bounds);
+    db_free(db, stmt->bound_text[0]);
+    db_free(db, stmt->bound_text[1]);
     db_free(db, stmt->stack);
     if (stmt->series && stmt->table==&stmt->series->schema) {
         ds_vec_destroy(&stmt->table->columns);
@@ -7166,28 +7169,122 @@ static int view_bound(const db_table_t *t, size_t column, const db_value_t *v)
     return (a == DB_DATE || a == DB_TIMESTAMP) && (b == DB_DATE || b == DB_TIMESTAMP);
 }
 
+/* An operand fixed for one run: a bound value, or a computed one's
+ * program evaluated, its result good until the next evaluation. 0 when
+ * the evaluation fails, its error cleared: a scan meets it again. */
+static int run_operand(db_stmt_t *s, const db_expr_t *expr, db_program_t *program, db_value_t *out)
+{
+    if (!program) {
+        *out = bound_value(s, expr);
+        return 1;
+    }
+    if (db_eval(s, program, NULL, out) != DB_OK) {
+        db_clear_error(s->db);
+        return 0;
+    }
+    return 1;
+}
+
+/* LIKE's literal prefix (the pattern's bytes before its first unescaped
+ * % or _) and the least string above every string it begins: into *lo
+ * and *hi (hi NULL when there is none). 0 when there is no prefix, or
+ * when LIKE would refuse the pattern or escape, which a scan then shows. */
+static int like_bounds(db_stmt_t *s, db_value_t *lo, db_value_t *hi, int *has_hi)
+{
+    db_value_t pattern, escape;
+    size_t n, m, size;
+    char *buf;
+    int esc;
+    /* The escape first: the pattern's text is read before another run. */
+    esc = -1;
+    if (s->range_like->left->next->next) {
+        if (!run_operand(s, s->range_like->left->next->next, s->like_escape_program, &escape)) return 0;
+        if (escape.type != DB_TEXT || escape.zone || escape.u.basic.text.size != 1) return 0;
+        esc = (unsigned char)escape.u.basic.text.data[0];
+    }
+    if (!run_operand(s, s->range_like->left->next, s->like_pattern_program, &pattern)) return 0;
+    if (pattern.type != DB_TEXT || pattern.zone) return 0;
+    size = pattern.u.basic.text.size;
+    if (2 * size + 2 > s->like_room) {
+        char *bigger;
+        bigger = (char *)db_alloc(s->db, 2 * size + 2);
+        if (!bigger) {
+            db_clear_error(s->db);
+            return 0;
+        }
+        db_free(s->db, s->like_bounds);
+        s->like_bounds = bigger;
+        s->like_room = 2 * size + 2;
+    }
+    buf = s->like_bounds;
+    n = db_like_prefix(pattern.u.basic.text.data, size, esc, buf);
+    if (!n || n == DB_NONE) return 0;
+    memset(lo, 0, sizeof(*lo));
+    lo->type = DB_TEXT;
+    lo->u.basic.text.data = buf;
+    lo->u.basic.text.size = n;
+    memcpy(buf + n, buf, n);
+    for (m = n; m > 0 && (unsigned char)buf[n + m - 1] == 0xFF; m--) {}
+    *has_hi = m > 0;
+    if (m) {
+        buf[n + m - 1] = (char)((unsigned char)buf[n + m - 1] + 1);
+        *hi = *lo;
+        hi->u.basic.text.data = buf + n;
+        hi->u.basic.text.size = m;
+    }
+    return 1;
+}
+
+/* A range bound's value for this run: a computed one evaluated, its text
+ * copied apart (side 0 lower, 1 upper). 0 when it fails, for a scan to
+ * report the failure as the WHERE meets it. */
+static int range_bound(db_stmt_t *s, int side, db_value_t *out)
+{
+    db_program_t *program;
+    program = side ? s->range_upper_program : s->range_lower_program;
+    if (!run_operand(s, side ? s->range_upper : s->range_lower, program, out)) return 0;
+    if (program && db_is_string(out->type)) {
+        size_t size;
+        size = out->u.basic.text.size;
+        if (size + 1 > s->bound_room[side]) {
+            char *bigger;
+            bigger = (char *)db_alloc(s->db, size + 1);
+            if (!bigger) {
+                db_clear_error(s->db);
+                return 0;
+            }
+            db_free(s->db, s->bound_text[side]);
+            s->bound_text[side] = bigger;
+            s->bound_room[side] = size + 1;
+        }
+        if (size) memcpy(s->bound_text[side], out->u.basic.text.data, size);
+        out->u.basic.text.data = s->bound_text[side];
+    }
+    return 1;
+}
+
 /* The positions of an index's ordered view this run reads: between the
  * WHERE's bounds when the range is on that index, else all of them.
  * 0 when the view cannot serve. A bound of another type keeps the values
  * equal to it, which the WHERE then judges; *exact tells whether the
- * positions hold just the rows inside the bounds. */
+ * positions hold just the rows inside the bounds. A LIKE prefix's window
+ * is never exact, as the WHERE still judges the rest of the pattern; an
+ * IN list's index is read whole here (index_in_slots gathers the list). */
 static int index_window(db_stmt_t *s, db_index_t *ix, size_t *first, size_t *end, int *exact)
 {
     const db_column_t *col;
     db_value_t lo, hi;
     int ranged;
-    ranged = s->range_index == ix;
+    /* An IN list's windows and a text search's candidates are gathered
+     * apart: their index's order is whole. */
+    ranged = s->range_index == ix && !s->range_in && !s->range_text;
     *exact = 0;
     col = (const db_column_t *)ds_vec_at(&s->table->columns, ix->columns[0]);
     lo.type = hi.type = DB_NULL;
-    if (ranged && s->range_lower) {
-        lo = bound_value(s, s->range_lower);
-        if (!view_bound(s->table, ix->columns[0], &lo)) return 0;
-    }
-    if (ranged && s->range_upper) {
-        hi = bound_value(s, s->range_upper);
-        if (!view_bound(s->table, ix->columns[0], &hi)) return 0;
-    }
+    if (ranged && s->range_lower && (!range_bound(s, 0, &lo) || !view_bound(s->table, ix->columns[0], &lo)))
+        return 0;
+    if (ranged && s->range_upper && (!range_bound(s, 1, &hi) || !view_bound(s->table, ix->columns[0], &hi)))
+        return 0;
     if (db_index_order_ready(s->db, s->table, ix) != DB_OK) {
         db_clear_error(s->db);
         return 0;
@@ -7195,6 +7292,15 @@ static int index_window(db_stmt_t *s, db_index_t *ix, size_t *first, size_t *end
     *first = 0;
     *end = db_index_order_size(ix);
     if (!ranged) return 1;
+    if (s->range_like) {
+        int has_hi;
+        if (!like_bounds(s, &lo, &hi, &has_hi)) return 0;
+        *first = db_index_order_find(ix, &lo, 0, 0);
+        if (has_hi) *end = db_index_order_find(ix, &hi, 1, 1);
+        if (*first > *end) *first = *end;
+        return 1;
+    }
+    if (s->range_in) return 0;
     /* A comparison with NULL keeps no row. */
     if ((s->range_lower && lo.type == DB_NULL) || (s->range_upper && hi.type == DB_NULL)) {
         *first = *end = 0;
@@ -7209,12 +7315,122 @@ static int index_window(db_stmt_t *s, db_index_t *ix, size_t *first, size_t *end
     return 1;
 }
 
-/* A range on a secondary index's first column, ORDER BY one under a row
- * limit, or both. A range's rows come as candidates in slot order, as a
- * scan would read them; an order comes through a cursor (index_cursor),
+/* MIN (last: MAX) of an index's first column over the rows a global
+ * aggregate reads, from its view's edge: every row without a WHERE, or
+ * the window of bounds the WHERE is exactly. DB_DONE when the view cannot
+ * answer, for the rows to answer instead. */
+db_status_t db_index_extreme(db_stmt_t *s, db_index_t *ix, int last, db_value_t *out)
+{
+    size_t first, end, slot;
+    int exact;
+    if (s->table->disk || s->lookup || s->lookup_row_id || s->probe_list || s->probe_query || s->key_range ||
+        s->lower_id || s->upper_id || s->index_probe || s->unique_probe) return DB_DONE;
+    if (s->predicate) {
+        if (s->range_index != ix || !s->range_index_decides || s->range_in || s->range_like || s->range_text ||
+            !index_window(s, ix, &first, &end, &exact) || !exact) return DB_DONE;
+        if (first < db_index_order_values(ix)) first = db_index_order_values(ix);
+    } else {
+        if (db_index_order_ready(s->db, s->table, ix) != DB_OK) {
+            db_clear_error(s->db);
+            return DB_DONE;
+        }
+        first = db_index_order_values(ix);
+        end = db_index_order_size(ix);
+    }
+    slot = db_index_order_edge(s->table, ix, first, end, last);
+    if (slot == DB_NONE) {
+        db_value_clear(out);
+        return DB_OK;
+    }
+    *out = db_slot(s->table, slot)->row[ix->columns[0]];
+    return DB_OK;
+}
+
+/* col IN (values): each value's rows from the view, in slot order and
+ * each once, into index_slots. 0 when the view cannot serve, or when they
+ * are much of the table. */
+static int index_in_slots(db_stmt_t *s, size_t live, size_t *count, int *exact)
+{
+    db_index_t *ix;
+    const db_column_t *col;
+    const db_expr_t *arg;
+    db_value_t v;
+    size_t first, end, n, i, k;
+    ix = s->range_index;
+    col = (const db_column_t *)ds_vec_at(&s->table->columns, ix->columns[0]);
+    if (!s->in_programs)
+        for (arg = s->range_in->left->next; arg; arg = arg->next) {
+            v = bound_value(s, arg);
+            if (!view_bound(s->table, ix->columns[0], &v)) return 0;
+        }
+    if (db_index_order_ready(s->db, s->table, ix) != DB_OK) {
+        db_clear_error(s->db);
+        return 0;
+    }
+    *exact = s->range_index_decides;
+    n = 0;
+    /* Each value is looked up before the next is computed. */
+    for (arg = s->range_in->left->next, i = 0; arg; arg = arg->next, i++) {
+        if (!run_operand(s, arg, s->in_programs ? s->in_programs[i] : NULL, &v) ||
+            !view_bound(s->table, ix->columns[0], &v)) return 0;
+        /* NULL among the values finds no row. */
+        if (v.type == DB_NULL) continue;
+        if (v.type != col->type) *exact = 0;
+        first = db_index_order_find(ix, &v, 0, 0);
+        end = db_index_order_find(ix, &v, 0, 1);
+        if (n + (end - first) > live / 3 + 16) return 0;
+        if (db_index_order_slots(s->db, s->table, ix, first, end, &s->index_slots, &s->index_capacity, &n) !=
+            DB_OK) {
+            db_clear_error(s->db);
+            return 0;
+        }
+    }
+    sort_slots(s->db, s->index_slots, n);
+    for (i = k = 0; i < n; i++)
+        if (!k || s->index_slots[k - 1] != s->index_slots[i]) s->index_slots[k++] = s->index_slots[i];
+    *count = k;
+    return 1;
+}
+
+/* A range on a secondary index's first column (bounds, an IN list or a
+ * LIKE prefix), ORDER BY one under a row limit, or both. A range's rows
+ * come as candidates in slot order, as a scan would read them; an order comes through a cursor (index_cursor),
  * which the output stops once no later row can enter the result. Given a
  * range of k rows and a walk in another order expected to read
  * keep * rows / k of them, the cheaper is taken. Returns 1 when one is. */
+/* col @@ query: the rows a text index finds for the query, a superset of
+ * the matches, into index_slots in slot order, each once. 0 when the
+ * index cannot narrow them. */
+static int index_text_slots(db_stmt_t *s, size_t *count, int *exact)
+{
+    db_value_t query;
+    size_t n, i, k;
+    int found;
+    *exact = 0;
+    if (!run_operand(s, s->range_text->left->next, s->text_query_program, &query)) return 0;
+    /* @@ with NULL keeps no row. */
+    if (query.type == DB_NULL) {
+        *count = 0;
+        *exact = s->range_index_decides;
+        return 1;
+    }
+    /* Under ORDER BY the key ascending, the first rows in key order. */
+    if (!db_text_candidates(s, s->range_index, &query, &n, &found,
+                            s->key_order_plan > 0 && s->keep && s->range_index_decides ? s->keep : DB_NONE))
+        return 0;
+    *exact = found && s->range_index_decides;
+    /* Documents in key order are often rows in slot order already. */
+    for (i = 1; i < n && s->index_slots[i - 1] < s->index_slots[i]; i++) {}
+    k = n;
+    if (i < n) {
+        sort_slots(s->db, s->index_slots, n);
+        for (i = k = 0; i < n; i++)
+            if (!k || s->index_slots[k - 1] != s->index_slots[i]) s->index_slots[k++] = s->index_slots[i];
+    }
+    *count = k;
+    return 1;
+}
+
 static db_status_t start_index_access(db_stmt_t *s, int *taken)
 {
     size_t first, end, live, k, n, order_first, order_end;
@@ -7228,14 +7444,24 @@ static db_status_t start_index_access(db_stmt_t *s, int *taken)
     live = ds_vec_size(&s->table->rows) - s->table->holes;
     first = end = 0;
     exact = order_exact = 0;
-    ranged = s->range_index && index_window(s, s->range_index, &first, &end, &exact);
-    exact = exact && s->range_index_decides;
-    k = ranged ? end - first : live;
+    if (s->range_in) {
+        /* An IN list's rows, gathered now into index_slots. */
+        ranged = index_in_slots(s, live, &k, &exact);
+        if (!ranged) k = live;
+    } else if (s->range_text) {
+        ranged = index_text_slots(s, &k, &exact);
+        if (!ranged) k = live;
+    } else {
+        ranged = s->range_index && index_window(s, s->range_index, &first, &end, &exact);
+        exact = exact && s->range_index_decides;
+        k = ranged ? end - first : live;
+    }
     ordered = s->keep && s->order_index != NULL;
-    if (ordered && ranged && s->order_index != s->range_index && (double)k * (double)k < (double)s->keep * (double)live)
+    if (ordered && ranged && (s->order_index != s->range_index || s->range_in || s->range_text) &&
+        ((double)k * (double)k < (double)s->keep * (double)live || (s->range_text && exact)))
         ordered = 0;
     if (ordered) {
-        if (ranged && s->order_index == s->range_index) {
+        if (ranged && s->order_index == s->range_index && !s->range_in && !s->range_text) {
             order_first = first;
             order_end = end;
             order_exact = exact;
@@ -7259,15 +7485,24 @@ static db_status_t start_index_access(db_stmt_t *s, int *taken)
     if (!ranged) return DB_OK;
     /* The primary key order walks fewer rows, or the range holds much of
      * the table, which a scan reads faster in slot order. */
-    if (s->key_order_plan && s->keep && (double)k * (double)k >= (double)s->keep * (double)live) return DB_OK;
-    if (k > live / 3 + 16) return DB_OK;
-    status = db_index_order_slots(s->db, s->table, s->range_index, first, end, &s->index_slots,
-                                  &s->index_capacity, &n);
-    if (status != DB_OK) {
-        db_clear_error(s->db);
-        return DB_OK;
+    /* Exact text candidates need no row read to judge: sorting them for a
+     * row limit costs less than walking rows in key order. */
+    if (s->key_order_plan && s->keep && (double)k * (double)k >= (double)s->keep * (double)live &&
+        !(s->range_text && exact)) return DB_OK;
+    /* A scan reads much of a table faster in slot order; a text search's
+     * candidates are each judged as a scan would, so fewer is cheaper. */
+    if (k > live / 3 + 16 && !s->range_text) return DB_OK;
+    n = k;
+    if (!s->range_in && !s->range_text) {
+        n = 0;
+        status = db_index_order_slots(s->db, s->table, s->range_index, first, end, &s->index_slots,
+                                      &s->index_capacity, &n);
+        if (status != DB_OK) {
+            db_clear_error(s->db);
+            return DB_OK;
+        }
+        sort_slots(s->db, s->index_slots, n);
     }
-    sort_slots(s->db, s->index_slots, n);
     s->probe_slots = s->index_slots;
     s->probe_count = n;
     s->range_active = 1;

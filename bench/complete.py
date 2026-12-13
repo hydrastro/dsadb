@@ -60,8 +60,9 @@ import time
 clock = time.perf_counter_ns
 ALL_ENGINES = ("dsadb", "dsadb-paged", "sqlite", "sqlite-file", "postgres", "mariadb")
 SECTIONS = ("load", "key", "scan", "group", "distinct", "sort", "join", "subquery", "window", "set", "string",
-            "write", "durable", "concurrency", "open", "native")
-READ_SECTIONS = ("key", "scan", "group", "distinct", "sort", "join", "subquery", "window", "set", "string")
+            "text", "write", "durable", "concurrency", "open", "native")
+READ_SECTIONS = ("key", "scan", "group", "distinct", "sort", "join", "subquery", "window", "set", "string",
+                 "text")
 COLORS = {"dsadb": "#2b6cb0", "dsadb-paged": "#63b3ed", "sqlite": "#2f855a", "sqlite-file": "#9ae6b4",
           "postgres": "#805ad5", "mariadb": "#c05621", "dsadb-live": "#2b6cb0", "sqlite-wal": "#2f855a"}
 
@@ -268,6 +269,25 @@ class Mariadb(Engine):
 
 # ---------------------------------------------------------------- data
 
+def text_vocabulary():
+    """Pseudo-words that every engine's text search indexes alike: four or
+    six lowercase letters, none a stop word of InnoDB's list, and searched
+    without stemming (PostgreSQL's 'simple' configuration, FTS5's
+    unicode61 tokenizer, InnoDB's FULLTEXT parser)."""
+    rng = random.Random(20261213)
+    stop = {"about", "from", "that", "this", "what", "when", "where", "will", "with"}
+    words, seen = [], set()
+    while len(words) < 400:
+        word = "".join(rng.choice("bcdfghjklmnprstvz") + rng.choice("aeiou") for _ in range(rng.randint(2, 3)))
+        if word not in seen and word not in stop:
+            seen.add(word)
+            words.append(word)
+    return words
+
+
+TEXT_WORDS = text_vocabulary()
+
+
 class Data:
     """The seeded data set of one scale. Sums of val stay within 32 bits."""
 
@@ -286,6 +306,12 @@ class Data:
         self.edges = [(k, c) for k in range(self.nodes) for c in (2 * k + 1, 2 * k + 2) if c < self.nodes]
         self.write_rows = min(n, 20_000)
         self.wtab = [(i, 0, "w%d" % i) for i in range(self.write_rows)]
+        # Documents of 8 to 30 words, the words Zipf-distributed, drawn
+        # apart so the other tables stay as before.
+        text_rng = random.Random(seed * 7919 + n)
+        weights = [1.0 / (k + 1) for k in range(len(TEXT_WORDS))]
+        self.docs = [(i, " ".join(text_rng.choices(TEXT_WORDS, weights, k=text_rng.randint(8, 30))))
+                     for i in range(min(n, 20_000))]
 
 
 TABLES = (
@@ -297,6 +323,7 @@ TABLES = (
     ("cb_nodes", "n INTEGER PRIMARY KEY", "node_rows"),
     ("cb_edges", "src INTEGER NOT NULL, dst INTEGER NOT NULL", "edges"),
     ("cb_wtab", "id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b VARCHAR(16) NOT NULL", "wtab"),
+    ("cb_docs", "id INTEGER PRIMARY KEY, body VARCHAR(400) NOT NULL", "docs"),
 )
 
 
@@ -327,6 +354,17 @@ def load(engine, data):
                 engine.executemany("INSERT INTO %s VALUES (%s)" % (table, marks), rows[first:first + 5000])
             engine.commit()
         times[table] = (clock() - start) / 1e9
+    # Each engine's text search index over the documents.
+    start = clock()
+    if engine.family == "sqlite":
+        engine.execute("CREATE VIRTUAL TABLE cb_docs_fts USING fts5(body, content='cb_docs', content_rowid='id', "
+                       "tokenize='unicode61')")
+        engine.execute("INSERT INTO cb_docs_fts(cb_docs_fts) VALUES ('rebuild')")
+    elif engine.family == "mariadb":
+        engine.execute("ALTER TABLE cb_docs ADD FULLTEXT INDEX cb_docs_ft (body)")
+    else:
+        engine.execute("CREATE INDEX cb_docs_fts ON cb_docs USING GIN (to_tsvector('simple', body))")
+    times["cb_docs_fts"] = (clock() - start) / 1e9
     if engine.family == "postgres":
         engine.execute("ANALYZE")
     elif engine.family == "mariadb":
@@ -490,6 +528,36 @@ READ_CASES = [
     Case("string", "substr_equal", "SELECT COUNT(*) FROM cb_items WHERE SUBSTR(name, 2, 2) = ?",
          lambda r, d: ("%02d" % r.randrange(100),)),
     Case("string", "coalesce_nullif", "SELECT SUM(COALESCE(NULLIF(val % 10, 0), 100)) FROM cb_items"),
+]
+
+
+def text_case(name, tsquery, fts5, boolean, ids=False):
+    """A text search, written for each engine: a tsquery over an index of
+    to_tsvector('simple', body), FTS5's MATCH, InnoDB's boolean MATCH."""
+    if ids:
+        sql = {"sqlite": "SELECT rowid FROM cb_docs_fts WHERE cb_docs_fts MATCH '%s' ORDER BY rowid LIMIT 20" % fts5,
+               "mariadb": "SELECT id FROM cb_docs WHERE MATCH(body) AGAINST ('%s' IN BOOLEAN MODE) "
+                          "ORDER BY id LIMIT 20" % boolean,
+               "*": "SELECT id FROM cb_docs WHERE to_tsvector('simple', body) @@ to_tsquery('simple', '%s') "
+                    "ORDER BY id LIMIT 20" % tsquery}
+    else:
+        sql = {"sqlite": "SELECT COUNT(*) FROM cb_docs_fts WHERE cb_docs_fts MATCH '%s'" % fts5,
+               "mariadb": "SELECT COUNT(*) FROM cb_docs WHERE MATCH(body) AGAINST ('%s' IN BOOLEAN MODE)" % boolean,
+               "*": "SELECT COUNT(*) FROM cb_docs WHERE to_tsvector('simple', body) @@ "
+                    "to_tsquery('simple', '%s')" % tsquery}
+    return Case("text", name, sql)
+
+
+W = TEXT_WORDS
+READ_CASES += [
+    text_case("text_rare_word", W[300], W[300], W[300]),
+    text_case("text_common_word", W[1], W[1], W[1]),
+    text_case("text_and", "%s & %s" % (W[8], W[12]), "%s AND %s" % (W[8], W[12]), "+%s +%s" % (W[8], W[12])),
+    text_case("text_or", "%s | %s" % (W[150], W[200]), "%s OR %s" % (W[150], W[200]), "%s %s" % (W[150], W[200])),
+    text_case("text_not", "%s & !%s" % (W[5], W[2]), "%s NOT %s" % (W[5], W[2]), "+%s -%s" % (W[5], W[2])),
+    text_case("text_phrase", "%s <-> %s" % (W[0], W[1]), '"%s %s"' % (W[0], W[1]), '"%s %s"' % (W[0], W[1])),
+    text_case("text_prefix", "%s:*" % W[40][:3], "%s*" % W[40][:3], "%s*" % W[40][:3]),
+    text_case("text_first_ids", W[20], W[20], W[20], ids=True),
 ]
 
 

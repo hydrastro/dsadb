@@ -1,3 +1,55 @@
+# 1.1.0 — More queries through indexes, inverted text indexes
+
+- Text searches through indexes. An index on `to_tsvector(...)` (or
+  `setweight`/`strip` of one), on a generated column of tsvectors or on a
+  TSVECTOR column (`CREATE INDEX ... USING GIN (...)`) answers `vector @@
+  query` (`TEXT SEARCH USING INDEX`): the first search builds an inverted
+  index over the rows' tsvectors with DSA's ds_inverted_index_t (its
+  dictionary ordered, for prefixes), writes are folded in at the next
+  search, and the query's lexemes name the candidate rows (AND
+  intersects, OR unites, NOT complements). Queries of lexemes, prefixes,
+  AND, OR and NOT are answered exactly from the index, `count(*)` without
+  reading rows; phrases and weights are judged per candidate from a
+  forward index of the rows' lexemes, positions and weights, built when
+  first wanted. Built in INTEGER primary key order, `ORDER BY` the key
+  `LIMIT n` stops at the first n matches while rows come in ascending
+  keys. A search that cannot use the index, as under OR, reads an
+  expression index's stored tsvector instead of splitting each document
+  again (about 4× less per row). A TSVECTOR column holding a value that
+  is no tsvector makes the index give up until the next write, as @@
+  splits such a value as a document.
+- `col IN (values)` reads each value's rows through an index's ordered
+  view (`IN-LIST RANGE USING INDEX`); before, it read the table.
+- `col LIKE pattern [ESCAPE e]` reads the rows whose text begins with the
+  pattern's literal prefix (`PREFIX RANGE USING INDEX`), the pattern a
+  value, a parameter or computed (`? || '%'`); one that opens with `%` or
+  `_` reads the table as before.
+- MIN and MAX of an indexed column or expression, alone in an aggregate
+  over the table or over a range of the same column, come from the ends
+  of the ordered view (`MIN/MAX FROM INDEX`): `max(k)` over 100,000 rows
+  in 0.5 µs instead of a scan.
+- Range bounds, IN values and LIKE patterns may be computed, as
+  `CAST(? AS DATE)`, `? + 1` or `lower(?)`: worked out once per execution,
+  unless they change from row to row (random(), uuid(), user functions),
+  when the WHERE reads every row as before. Parameters for DATE and
+  TIMESTAMP columns, which take a CAST, now reach their indexes.
+- EXPLAIN names the new paths; integrity_check verifies the inverted and
+  forward indexes against the rows.
+- Benchmark: a text search section (8 cases over 10,000 documents of
+  Zipf-distributed words: a rare and a common word, AND, OR, NOT, a
+  phrase, a prefix and the first matching ids), each engine with its own
+  index: DSADB's and PostgreSQL's GIN on `to_tsvector('simple', body)`,
+  SQLite's FTS5 and MariaDB's FULLTEXT. The engines return the same rows.
+- tests/text_indexes.py (new): searches through four kinds of text index
+  against an unindexed copy under random writes, transactions, VACUUM and
+  snapshot reloads; tests/ordered_indexes.py covers IN lists, LIKE
+  prefixes, MIN/MAX and computed bounds.
+- Benchmark (10,000 rows, quiet machine): 264 of 264 median-latency
+  comparisons won, the 8 text searches included (1.15× to 2.65× SQLite's
+  FTS5, 4.8× to 709× PostgreSQL's GIN); durable commits 64.6 µs for one
+  row against SQLite WAL's 146.1 (2.26×), 180.5 µs for a hundred against
+  314.7.
+
 # 1.0.0
 
 - The relational core this project set out to build is complete: tables,

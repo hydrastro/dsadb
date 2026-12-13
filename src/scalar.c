@@ -660,6 +660,27 @@ static db_status_t sample(db_stmt_t *s, const db_instruction_t *ins, const db_va
  * bytes (one byte of a binary string), and a percent's next try starts at
  * the next character. Literal bytes match bytes, which in valid UTF-8
  * cannot match from inside a character. */
+/* LIKE's literal prefix: the bytes before the pattern's first unescaped %
+ * or _, also into out when not NULL. DB_NONE when the pattern ends in an
+ * escape, which LIKE refuses. */
+size_t db_like_prefix(const char *pattern, size_t size, int esc, char *out)
+{
+    size_t i, n;
+    int open;
+    for (i = n = 0, open = 1; i < size; i++) {
+        if ((int)(unsigned char)pattern[i] == esc) {
+            if (++i == size) return DB_NONE;
+        } else if (pattern[i] == '%' || pattern[i] == '_') {
+            open = 0;
+            continue;
+        }
+        if (!open) continue;
+        if (out) out[n] = pattern[i];
+        n++;
+    }
+    return n;
+}
+
 static db_status_t like(db_t *db, const db_instruction_t *ins,
                         const db_value_t *args, db_value_t *out)
 {

@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <dsa/structures/inverted_index.h>
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -3390,5 +3391,773 @@ db_status_t db_fts_type(db_stmt_t *s, const db_instruction_t *ins, const db_valu
     }
     *out = ins->op == OP_TS_MATCH ? DB_BOOLEAN : ins->op == OP_TS_RANK || ins->op == OP_MATCH_AGAINST ? DB_DOUBLE :
            DB_TEXT;
+    return DB_OK;
+}
+
+/* ---- text indexes --------------------------------------------------------
+ * CREATE INDEX i ON t USING GIN (to_tsvector('english', body)) keeps each
+ * row's tsvector, as text, in the hidden column of the expression
+ * (exprindex.c). Once a query reads that column with @@, the index also
+ * keeps an inverted index over those tsvectors (DSA's ds_inverted_index_t,
+ * its dictionary ordered for prefix queries): a document per row version,
+ * its terms the row's lexemes. Writes note their slots, as they do for the
+ * ordered view, and the next query folds them in: a written row's
+ * document is removed and its tsvector now added under the next document
+ * id, so ids keep increasing as the inverted index requires. Built in
+ * INTEGER primary key order, documents stay in key order while rows come
+ * in ascending keys, and a row limit in key order takes the first ones.
+ *
+ * A query's lexemes name the candidate rows: AND intersects, OR unites,
+ * NOT complements, a phrase intersects its positive sides. Those sets are
+ * exactly the matches while lexemes, prefixes, AND, OR and NOT make the
+ * query. Otherwise (phrases, weights) each candidate is judged from a
+ * forward index, built when first wanted: by document, its lexemes (term
+ * ids of the inverted index, in lexeme order) with their positions and
+ * weights, which is the row's tsvector; matches() runs on it as on the
+ * row, a phrase of lexemes one position apart checked directly. Documents
+ * of deleted rows stay until enough gather for a rebuild. */
+
+typedef struct text_doc {
+    size_t first, count;           /* Its lexemes in fwd_terms. */
+} text_doc_t;
+
+typedef struct text_term {
+    unsigned int term, first;      /* The term id; its positions in fwd_pos. */
+    unsigned int count;
+} text_term_t;
+
+struct db_index_text {
+    db_t *db;
+    ds_inverted_index_t inv;       /* Documents and their lexemes. */
+    ds_vec_t doc_slot;             /* size_t by document: the slot it was added for. */
+    ds_vec_t slot_doc;             /* size_t by slot: its current document, DB_NONE for none. */
+    ds_vec_t pending;              /* size_t: slots written since the last query. */
+    ds_vec_t tokens;               /* ds_invidx_term_t: scratch for one document. */
+    int has_fwd;                   /* The forward index, once wanted: */
+    ds_vec_t fwd_doc;              /* text_doc_t by document, */
+    ds_vec_t fwd_terms;            /* text_term_t, */
+    ds_vec_t fwd_pos;              /* unsigned short: position | weight << 14. */
+    size_t next_doc;
+    unsigned long version;
+    int broken;                    /* A value that is no tsvector: the index cannot answer. */
+    /* Documents added in ascending INTEGER primary key so far. */
+    int key_ordered, has_last;
+    db_key_t last_key;
+};
+
+#define TEXT_PENDING_FLOOR 4096
+#define TEXT_DEPTH 64
+#define TEXT_LEAVES 64
+
+static void text_drop_forward(struct db_index_text *x)
+{
+    if (!x->has_fwd) return;
+    ds_vec_destroy(&x->fwd_doc);
+    ds_vec_destroy(&x->fwd_terms);
+    ds_vec_destroy(&x->fwd_pos);
+    x->has_fwd = 0;
+}
+
+void db_text_drop(db_index_t *ix)
+{
+    struct db_index_text *x;
+    x = ix->text;
+    if (!x) return;
+    ix->text = NULL;
+    ds_invidx_destroy(&x->inv);
+    text_drop_forward(x);
+    ds_vec_destroy(&x->doc_slot);
+    ds_vec_destroy(&x->slot_doc);
+    ds_vec_destroy(&x->pending);
+    ds_vec_destroy(&x->tokens);
+    db_free(x->db, x);
+}
+
+void db_text_note(db_index_t *ix, size_t slot)
+{
+    struct db_index_text *x;
+    x = ix->text;
+    if (!x) return;
+    /* Past many writes a rebuild costs less than folding them in. */
+    if (ds_vec_size(&x->pending) >= TEXT_PENDING_FLOOR &&
+        ds_vec_size(&x->pending) >= ds_invidx_documents(&x->inv) / 2) {
+        db_text_drop(ix);
+        return;
+    }
+    if (ds_vec_push(&x->pending, &slot) != DS_OK) db_text_drop(ix);
+}
+
+/* The document's record in the forward index (its lexemes already in the
+ * inverted index); 0 when memory runs out or ids outgrow their fields. */
+static int text_forward(struct db_index_text *x, size_t doc, const fts_vector_t *v)
+{
+    text_doc_t d;
+    text_term_t t;
+    size_t i, term;
+    d.first = ds_vec_size(&x->fwd_terms);
+    d.count = v->count;
+    while (ds_vec_size(&x->fwd_doc) < doc) {
+        text_doc_t none;
+        none.first = d.first;
+        none.count = 0;
+        if (ds_vec_push(&x->fwd_doc, &none) != DS_OK) return 0;
+    }
+    for (i = 0; i < v->count; i++) {
+        term = ds_invidx_term_id(&x->inv, v->entries[i].text, v->entries[i].size);
+        if (term == DS_INVIDX_NONE || term > UINT_MAX || ds_vec_size(&x->fwd_pos) > UINT_MAX - v->entries[i].count)
+            return 0;
+        t.term = (unsigned int)term;
+        t.first = (unsigned int)ds_vec_size(&x->fwd_pos);
+        t.count = (unsigned int)v->entries[i].count;
+        if (ds_vec_push(&x->fwd_terms, &t) != DS_OK ||
+            (v->entries[i].count && ds_vec_append(&x->fwd_pos, v->entries[i].pos, v->entries[i].count) != DS_OK))
+            return 0;
+    }
+    return ds_vec_push(&x->fwd_doc, &d) == DS_OK;
+}
+
+/* The row at slot as a new document; 0 when memory runs out. */
+static int text_add(struct db_index_text *x, const db_table_t *t, const db_index_t *ix, size_t slot)
+{
+    const db_value_t *row, *v;
+    ds_invidx_term_t term;
+    fts_mem_t m;
+    fts_vector_t vector;
+    size_t i, none, doc;
+    int ok;
+    row = slot < ds_vec_size((ds_vec_t *)&t->rows) ? db_slot((db_table_t *)t, slot)->row : NULL;
+    if (!row) return 1;
+    v = &row[ix->columns[0]];
+    if (v->type == DB_NULL) return 1;
+    if (v->type != DB_TEXT) {
+        x->broken = 1;
+        return 1;
+    }
+    m.db = x->db;
+    m.blocks = NULL;
+    m.failed = 0;
+    if (!parse_vector(&m, v->u.basic.text.data, v->u.basic.text.size, &vector, 1)) {
+        ok = !m.failed;
+        if (ok) x->broken = 1;
+        fts_release(&m);
+        return ok;
+    }
+    ds_vec_clear(&x->tokens);
+    ok = 1;
+    for (i = 0; ok && i < vector.count; i++) {
+        term.text = vector.entries[i].text;
+        term.length = vector.entries[i].size;
+        ok = ds_vec_push(&x->tokens, &term) == DS_OK;
+    }
+    doc = x->next_doc;
+    ok = ok && ds_invidx_add(&x->inv, doc, (const ds_invidx_term_t *)ds_vec_data(&x->tokens),
+                             ds_vec_size(&x->tokens)) == DS_OK;
+    if (ok && x->has_fwd && !text_forward(x, doc, &vector)) text_drop_forward(x);
+    fts_release(&m);
+    if (!ok || ds_vec_push(&x->doc_slot, &slot) != DS_OK) return 0;
+    x->next_doc++;
+    if (x->key_ordered) {
+        db_key_t key;
+        if (!db_primary_key(&row[t->primary], &key) || (x->has_last && db_key_compare(&key, &x->last_key) <= 0))
+            x->key_ordered = 0;
+        x->last_key = key;
+        x->has_last = 1;
+    }
+    none = DB_NONE;
+    if (ds_vec_size(&x->slot_doc) <= slot && ds_vec_resize(&x->slot_doc, slot + 1, &none) != DS_OK) return 0;
+    *(size_t *)ds_vec_at(&x->slot_doc, slot) = doc;
+    return 1;
+}
+
+typedef struct text_key {
+    db_key_t key;
+    size_t slot;
+} text_key_t;
+
+static int compare_text_keys(const void *a, const void *b)
+{
+    return db_key_compare(&((const text_key_t *)a)->key, &((const text_key_t *)b)->key);
+}
+
+static db_status_t text_build(db_t *db, const db_table_t *t, db_index_t *ix)
+{
+    struct db_index_text *x;
+    ds_invidx_options_t options;
+    text_key_t *keys;
+    const db_value_t *row;
+    size_t i, n, rows;
+    x = (struct db_index_text *)db_calloc(db, 1, sizeof(*x));
+    if (!x) return db_alloc_error(db);
+    memset(&options, 0, sizeof(options));
+    options.mode = DS_INVIDX_DOCUMENT;
+    options.dictionary = ds_invidx_dict_sorted();
+    if (ds_invidx_init_opts(&x->inv, &options, &db->context) != DS_OK) {
+        db_free(db, x);
+        return db_alloc_error(db);
+    }
+    x->db = db;
+    x->version = t->version;
+    ds_vec_init(&x->doc_slot, sizeof(size_t), &db->context);
+    ds_vec_init(&x->slot_doc, sizeof(size_t), &db->context);
+    ds_vec_init(&x->pending, sizeof(size_t), &db->context);
+    ds_vec_init(&x->tokens, sizeof(ds_invidx_term_t), &db->context);
+    ix->text = x;
+    rows = ds_vec_size((ds_vec_t *)&t->rows);
+    /* In INTEGER primary key order when there is one. */
+    keys = NULL;
+    n = 0;
+    if (t->primary != DB_NONE && rows) {
+        keys = (text_key_t *)db_alloc(db, rows * sizeof(*keys));
+        for (i = 0; keys && i < rows; i++) {
+            row = db_slot((db_table_t *)t, i)->row;
+            if (!row) continue;
+            if (!db_primary_key(&row[t->primary], &keys[n].key)) break;
+            keys[n++].slot = i;
+        }
+        if (keys && i == rows) {
+            qsort(keys, n, sizeof(*keys), compare_text_keys);
+            x->key_ordered = 1;
+        } else {
+            db_free(db, keys);
+            keys = NULL;
+            db_clear_error(db);
+        }
+    }
+    for (i = 0; i < (keys ? n : rows) && !x->broken; i++)
+        if (!text_add(x, t, ix, keys ? keys[i].slot : i)) break;
+    db_free(db, keys);
+    if (i < (keys ? n : rows) && !x->broken) {
+        db_text_drop(ix);
+        return db_alloc_error(db);
+    }
+    if (x->broken) {
+        /* A value that is no tsvector: keep the verdict alone, an empty
+         * index, until a write (db_text_note) asks for another look; with
+         * no memory for it, the next search looks again. */
+        db_text_drop(ix);
+        x = (struct db_index_text *)db_calloc(db, 1, sizeof(*x));
+        if (!x) {
+            db_clear_error(db);
+            return DB_OK;
+        }
+        if (ds_invidx_init_opts(&x->inv, &options, &db->context) != DS_OK) {
+            db_free(db, x);
+            return DB_OK;
+        }
+        x->db = db;
+        x->version = t->version;
+        x->broken = 1;
+        ds_vec_init(&x->doc_slot, sizeof(size_t), &db->context);
+        ds_vec_init(&x->slot_doc, sizeof(size_t), &db->context);
+        ds_vec_init(&x->pending, sizeof(size_t), &db->context);
+        ds_vec_init(&x->tokens, sizeof(ds_invidx_term_t), &db->context);
+        ix->text = x;
+    }
+    return DB_OK;
+}
+
+static int compare_slots_text(const void *a, const void *b)
+{
+    size_t x, y;
+    x = *(const size_t *)a;
+    y = *(const size_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* Current for a query: built, or the noted writes folded in. */
+static db_status_t text_ready(db_t *db, const db_table_t *t, db_index_t *ix)
+{
+    struct db_index_text *x;
+    size_t i, live, *slots, *doc;
+    x = ix->text;
+    live = ds_vec_size((ds_vec_t *)&t->rows) - t->holes;
+    if (x && x->broken) {
+        if (!ds_vec_size(&x->pending) && x->version == t->version) return DB_OK;
+        db_text_drop(ix);
+        x = NULL;
+    }
+    if (x && (x->version != t->version || ds_invidx_documents(&x->inv) > live + live / 2 + TEXT_PENDING_FLOOR ||
+              ds_invidx_deleted(&x->inv) > ds_invidx_documents(&x->inv) + TEXT_PENDING_FLOOR)) {
+        db_text_drop(ix);
+        x = NULL;
+    }
+    if (!x) return text_build(db, t, ix);
+    if (!ds_vec_size(&x->pending)) return DB_OK;
+    slots = (size_t *)ds_vec_data(&x->pending);
+    qsort(slots, ds_vec_size(&x->pending), sizeof(size_t), compare_slots_text);
+    for (i = 0; i < ds_vec_size(&x->pending) && !x->broken; i++) {
+        if (i && slots[i] == slots[i - 1]) continue;
+        if (slots[i] < ds_vec_size(&x->slot_doc)) {
+            doc = (size_t *)ds_vec_at(&x->slot_doc, slots[i]);
+            if (*doc != DB_NONE) ds_invidx_remove(&x->inv, *doc);
+            *doc = DB_NONE;
+        }
+        if (!text_add(x, t, ix, slots[i])) {
+            db_text_drop(ix);
+            return db_alloc_error(db);
+        }
+    }
+    ds_vec_clear(&x->pending);
+    return DB_OK;
+}
+
+/* The forward index of the live documents, from their rows, when a query
+ * first wants positions. */
+static int text_forwards(struct db_index_text *x, const db_table_t *t, const db_index_t *ix)
+{
+    const db_value_t *v;
+    fts_mem_t m;
+    fts_vector_t vector;
+    size_t doc;
+    int ok;
+    if (x->has_fwd) return 1;
+    ds_vec_init(&x->fwd_doc, sizeof(text_doc_t), &x->db->context);
+    ds_vec_init(&x->fwd_terms, sizeof(text_term_t), &x->db->context);
+    ds_vec_init(&x->fwd_pos, sizeof(unsigned short), &x->db->context);
+    x->has_fwd = 1;
+    for (doc = 0; doc < x->next_doc; doc++) {
+        const db_value_t *row;
+        size_t slot;
+        if (!ds_invidx_contains(&x->inv, doc)) continue;
+        /* A live document's row holds the tsvector it was added from. */
+        slot = *(size_t *)ds_vec_at(&x->doc_slot, doc);
+        row = slot < ds_vec_size((ds_vec_t *)&t->rows) ? db_slot((db_table_t *)t, slot)->row : NULL;
+        if (!row || row[ix->columns[0]].type != DB_TEXT) {
+            text_drop_forward(x);
+            return 0;
+        }
+        v = &row[ix->columns[0]];
+        m.db = x->db;
+        m.blocks = NULL;
+        m.failed = 0;
+        ok = parse_vector(&m, v->u.basic.text.data, v->u.basic.text.size, &vector, 1) &&
+             text_forward(x, doc, &vector);
+        fts_release(&m);
+        if (!ok) {
+            text_drop_forward(x);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* A query's candidate documents: ids ascending, or (neg) every document
+ * but those; all when it may match documents the index cannot name.
+ * exact: the candidates are just the matches. */
+typedef struct text_set {
+    size_t *ids;
+    size_t count;
+    int all, neg, exact;
+} text_set_t;
+
+static int text_lexeme(fts_mem_t *m, const ds_inverted_index_t *inv, const fts_node_t *q, text_set_t *out)
+{
+    ds_invidx_cursor_t c;
+    size_t df;
+    out->exact = !q->weights;
+    if (q->prefix) {
+        ds_invidx_result_t r;
+        if (ds_invidx_prefix(inv, q->text, q->size, &r, NULL) != DS_OK) {
+            m->failed = 1;
+            return 0;
+        }
+        out->ids = (size_t *)fts_alloc(m, (r.count ? r.count : 1) * sizeof(size_t));
+        if (out->ids && r.count) memcpy(out->ids, r.docs, r.count * sizeof(size_t));
+        out->count = r.count;
+        ds_invidx_result_free(inv, &r);
+        return out->ids != NULL;
+    }
+    /* Removed documents still count in df: room enough. */
+    df = ds_invidx_document_frequency(inv, q->text, q->size);
+    out->ids = (size_t *)fts_alloc(m, (df ? df : 1) * sizeof(size_t));
+    if (!out->ids) return 0;
+    ds_invidx_cursor_open(inv, q->text, q->size, &c);
+    while (out->count < df && ds_invidx_cursor_next(&c)) out->ids[out->count++] = c.doc;
+    return 1;
+}
+
+/* a and b merged: kind 0 both, 1 either, 2 a but not b. */
+static int text_merge(fts_mem_t *m, const text_set_t *a, const text_set_t *b, int kind, text_set_t *out)
+{
+    size_t i, j, room;
+    room = kind == 1 ? a->count + b->count : kind == 0 && b->count < a->count ? b->count : a->count;
+    out->ids = (size_t *)fts_alloc(m, (room ? room : 1) * sizeof(size_t));
+    if (!out->ids) return 0;
+    out->count = 0;
+    for (i = j = 0; i < a->count || (kind == 1 && j < b->count);) {
+        if (j == b->count || (i < a->count && a->ids[i] < b->ids[j])) {
+            if (kind != 0) out->ids[out->count++] = a->ids[i];
+            i++;
+        } else if (i == a->count || b->ids[j] < a->ids[i]) {
+            if (kind == 1) out->ids[out->count++] = b->ids[j];
+            j++;
+        } else {
+            if (kind != 2) out->ids[out->count++] = a->ids[i];
+            i++;
+            j++;
+        }
+    }
+    return 1;
+}
+
+static int text_set(fts_mem_t *m, const ds_inverted_index_t *inv, const fts_node_t *q, text_set_t *out, size_t depth)
+{
+    text_set_t a, b;
+    int exact;
+    memset(out, 0, sizeof(*out));
+    if (depth > TEXT_DEPTH) {
+        out->all = 1;
+        return 1;
+    }
+    switch (q->kind) {
+    case Q_LEXEME:
+        return text_lexeme(m, inv, q, out);
+    case Q_NOT:
+        if (!text_set(m, inv, q->left, &a, depth + 1)) return 0;
+        /* A superset's complement is no superset of the complement. */
+        if (a.all || !a.exact) {
+            out->all = 1;
+            return 1;
+        }
+        *out = a;
+        out->neg = !a.neg;
+        return 1;
+    case Q_AND: case Q_PHRASE: case Q_OR:
+        if (!text_set(m, inv, q->left, &a, depth + 1) || !text_set(m, inv, q->right, &b, depth + 1)) return 0;
+        exact = a.exact && b.exact;
+        if (q->kind == Q_PHRASE) {
+            /* Both sides at some positions: their documents, a negated
+             * side's left out (it can hold at a position elsewhere). */
+            if (a.neg) a.all = 1;
+            if (b.neg) b.all = 1;
+            exact = 0;
+        }
+        if (q->kind == Q_OR) {
+            if (a.all || b.all) out->all = 1;
+            else if (!a.neg && !b.neg) {
+                if (!text_merge(m, &a, &b, 1, out)) return 0;
+                out->exact = exact;
+            } else if (a.neg && b.neg) {
+                if (!text_merge(m, &a, &b, 0, out)) return 0;
+                out->neg = 1;
+                out->exact = exact;
+            } else {
+                if (!text_merge(m, a.neg ? &a : &b, a.neg ? &b : &a, 2, out)) return 0;
+                out->neg = 1;
+                out->exact = exact;
+            }
+            return 1;
+        }
+        /* AND, or the documents of a phrase. */
+        if (a.all && b.all) out->all = 1;
+        else if (a.all || b.all) {
+            *out = a.all ? b : a;
+            out->exact = 0;
+        } else if (!a.neg && !b.neg) {
+            if (!text_merge(m, &a, &b, 0, out)) return 0;
+            out->exact = exact;
+        } else if (a.neg && b.neg) {
+            if (!text_merge(m, &a, &b, 1, out)) return 0;
+            out->neg = 1;
+            out->exact = exact;
+        } else {
+            if (!text_merge(m, a.neg ? &b : &a, a.neg ? &a : &b, 2, out)) return 0;
+            out->exact = exact;
+        }
+        return 1;
+    default:
+        /* Anything else: every document. */
+        out->all = 1;
+        return 1;
+    }
+}
+
+/* A phrase of plain lexemes one position apart (a <-> b <-> c), in
+ * order into chain: 0 for any other query. */
+static int text_chain(const fts_node_t *q, const fts_node_t **chain, size_t *count, size_t depth)
+{
+    if (!q || depth > TEXT_DEPTH) return 0;
+    if (q->kind == Q_LEXEME) {
+        if (q->prefix || q->weights || *count == TEXT_LEAVES) return 0;
+        chain[(*count)++] = q;
+        return 1;
+    }
+    return q->kind == Q_PHRASE && q->distance == 1 && text_chain(q->left, chain, count, depth + 1) &&
+           text_chain(q->right, chain, count, depth + 1);
+}
+
+/* A document's lexemes from the forward index, as entries of a vector in
+ * lexeme order (entries room for all of them). */
+static void text_vector(const struct db_index_text *x, size_t doc, fts_entry_t *entries, fts_vector_t *v)
+{
+    const text_doc_t *d;
+    const text_term_t *t;
+    const void *text;
+    size_t i, size;
+    d = (const text_doc_t *)ds_vec_at((ds_vec_t *)&x->fwd_doc, doc);
+    t = (const text_term_t *)ds_vec_data((ds_vec_t *)&x->fwd_terms) + d->first;
+    v->entries = entries;
+    v->count = d->count;
+    for (i = 0; i < d->count; i++) {
+        ds_invidx_term_text(&x->inv, t[i].term, &text, &size);
+        entries[i].text = (const char *)text;
+        entries[i].size = size;
+        entries[i].pos = (unsigned short *)ds_vec_data((ds_vec_t *)&x->fwd_pos) + t[i].first;
+        entries[i].count = t[i].count;
+    }
+}
+
+/* Whether the chain's lexemes stand at consecutive positions in the
+ * document d: terms are the chain's term ids; all_terms and pos the
+ * forward index's arrays. */
+static int text_consecutive(const text_doc_t *d, const text_term_t *all_terms, const unsigned short *pos,
+                            const size_t *terms, size_t count)
+{
+    const text_term_t *t, *found[TEXT_LEAVES];
+    size_t i, k, j, p;
+    t = all_terms + d->first;
+    for (i = 0; i < count; i++) {
+        found[i] = NULL;
+        for (k = 0; k < d->count; k++)
+            if (t[k].term == terms[i]) {
+                found[i] = &t[k];
+                break;
+            }
+        if (!found[i]) return 0;
+    }
+    /* Without positions a phrase is as AND: maybe, which matches. */
+    for (i = 0; i < count; i++)
+        if (!found[i]->count) return 1;
+    for (j = 0; j < found[0]->count; j++) {
+        p = pos[found[0]->first + j] & 0x3FFF;
+        for (i = 1; i < count; i++) {
+            const unsigned short *ps;
+            size_t lo, hi, mid, want;
+            ps = pos + found[i]->first;
+            want = p + i;
+            lo = 0;
+            hi = found[i]->count;
+            while (lo < hi) {
+                mid = (lo + hi) / 2;
+                if ((size_t)(ps[mid] & 0x3FFF) < want) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo == found[i]->count || (size_t)(ps[lo] & 0x3FFF) != want) break;
+        }
+        if (i == count) return 1;
+    }
+    return 0;
+}
+
+/* Room in s->index_slots for n slots. */
+static int text_room(db_stmt_t *s, size_t n)
+{
+    size_t *bigger;
+    bigger = (size_t *)db_alloc(s->db, (n ? n : 1) * sizeof(size_t));
+    if (!bigger) {
+        db_clear_error(s->db);
+        return 0;
+    }
+    db_free(s->db, s->index_slots);
+    s->index_slots = bigger;
+    s->index_capacity = n ? n : 1;
+    return 1;
+}
+
+int db_text_candidates(db_stmt_t *s, db_index_t *ix, const db_value_t *query, size_t *count, int *exact,
+                       size_t limit)
+{
+    struct db_index_text *x;
+    fts_mem_t m;
+    fts_node_t *q;
+    text_set_t set;
+    const fts_node_t *chain[TEXT_LEAVES];
+    size_t terms[TEXT_LEAVES];
+    fts_entry_t *entries;
+    fts_vector_t v;
+    const size_t *doc_slot, *slot_doc;
+    size_t i, j, n, slot, room, doc, docs, slots, rows, chained, widest, fwd_docs;
+    const text_doc_t *fwd_doc;
+    const text_term_t *fwd_terms;
+    const unsigned short *fwd_pos;
+    int judge, unjudged;
+    *count = 0;
+    *exact = 0;
+    if (s->table->disk || query->type != DB_TEXT) return 0;
+    if (text_ready(s->db, s->table, ix) != DB_OK) {
+        db_clear_error(s->db);
+        return 0;
+    }
+    x = ix->text;
+    if (x->broken) return 0;
+    m.db = s->db;
+    m.blocks = NULL;
+    m.failed = 0;
+    q = NULL;
+    /* The query as @@ reads it (db_fts_function's OP_TS_MATCH). */
+    if (query_operand(&m, s, FTS_ENGLISH, query, &q) != DB_OK) {
+        fts_release(&m);
+        db_clear_error(s->db);
+        return 0;
+    }
+    if (!q) {
+        fts_release(&m);
+        *exact = 1;
+        return 1;
+    }
+    doc_slot = (const size_t *)ds_vec_data(&x->doc_slot);
+    slot_doc = (const size_t *)ds_vec_data(&x->slot_doc);
+    slots = ds_vec_size(&x->slot_doc);
+    rows = ds_vec_size(&s->table->rows);
+    /* One lexeme under a row limit in key order: its first documents. */
+    if (limit != DB_NONE && x->key_ordered && q->kind == Q_LEXEME && !q->prefix && !q->weights) {
+        ds_invidx_cursor_t c;
+        if (limit > s->index_capacity && !text_room(s, limit)) {
+            fts_release(&m);
+            return 0;
+        }
+        ds_invidx_cursor_open(&x->inv, q->text, q->size, &c);
+        for (n = 0; n < limit && ds_invidx_cursor_next(&c);) {
+            slot = doc_slot[c.doc];
+            if (slot < slots && slot_doc[slot] == c.doc && slot < rows && db_slot(s->table, slot)->row)
+                s->index_slots[n++] = slot;
+        }
+        fts_release(&m);
+        *count = n;
+        *exact = 1;
+        return 1;
+    }
+    if (!text_set(&m, &x->inv, q, &set, 0) || set.all) {
+        fts_release(&m);
+        return 0;
+    }
+    /* Inexact candidates are judged from the forward index; without one
+     * the WHERE judges them, or reads every row for a complement. */
+    judge = !set.exact;
+    unjudged = 0;
+    if (judge && !text_forwards(x, s->table, ix)) {
+        if (set.neg) {
+            fts_release(&m);
+            return 0;
+        }
+        judge = 0;
+        unjudged = 1;
+    }
+    chained = 0;
+    if (judge && text_chain(q, chain, &chained, 0))
+        for (i = 0; i < chained; i++) {
+            terms[i] = ds_invidx_term_id(&x->inv, chain[i]->text, chain[i]->size);
+            if (terms[i] == DS_INVIDX_NONE) set.count = 0, set.neg = 0;
+        }
+    else chained = 0;
+    entries = NULL;
+    if (judge && !chained) {
+        /* Room for the most lexemes a document has. */
+        const text_doc_t *d;
+        d = (const text_doc_t *)ds_vec_data(&x->fwd_doc);
+        for (i = widest = 0; i < ds_vec_size(&x->fwd_doc); i++)
+            if (d[i].count > widest) widest = d[i].count;
+        entries = (fts_entry_t *)fts_alloc(&m, (widest ? widest : 1) * sizeof(*entries));
+        if (!entries) {
+            fts_release(&m);
+            db_clear_error(s->db);
+            return 0;
+        }
+    }
+    docs = x->next_doc;
+    room = set.neg ? docs : set.count;
+    if (room > s->index_capacity && !text_room(s, room)) {
+        fts_release(&m);
+        return 0;
+    }
+    fwd_doc = judge ? (const text_doc_t *)ds_vec_data(&x->fwd_doc) : NULL;
+    fwd_docs = judge ? ds_vec_size(&x->fwd_doc) : 0;
+    fwd_terms = judge ? (const text_term_t *)ds_vec_data(&x->fwd_terms) : NULL;
+    fwd_pos = judge ? (const unsigned short *)ds_vec_data(&x->fwd_pos) : NULL;
+    /* Each candidate document, ascending: a complement walks every live
+     * document past the ids. */
+    for (i = j = n = 0; set.neg ? i < docs : j < set.count; set.neg ? i++ : j++) {
+        if (set.neg) {
+            doc = i;
+            while (j < set.count && set.ids[j] < doc) j++;
+            if (j < set.count && set.ids[j] == doc) continue;
+            if (!ds_invidx_contains(&x->inv, doc)) continue;
+        } else doc = set.ids[j];
+        /* A row written since its document was added has a later one. */
+        slot = doc_slot[doc];
+        if (slot >= slots || slot_doc[slot] != doc || slot >= rows || !db_slot(s->table, slot)->row) continue;
+        if (judge) {
+            if (doc >= fwd_docs) continue;
+            if (chained) {
+                if (!text_consecutive(&fwd_doc[doc], fwd_terms, fwd_pos, terms, chained)) continue;
+            } else {
+                text_vector(x, doc, entries, &v);
+                if (!matches(&m, &v, q)) continue;
+            }
+        }
+        s->index_slots[n++] = slot;
+        /* Matches in key order: the first limit are the ones wanted. */
+        if (n == limit && x->key_ordered && !unjudged) break;
+    }
+    if (m.failed) {
+        fts_release(&m);
+        db_clear_error(s->db);
+        return 0;
+    }
+    fts_release(&m);
+    *count = n;
+    *exact = !unjudged;
+    return 1;
+}
+
+/* integrity_check: every live row with a tsvector has its current
+ * document, holding the row's lexemes, and the forward index, when built,
+ * holds the row's tsvector. */
+db_status_t db_text_check(db_t *db, db_table_t *t, db_index_t *ix)
+{
+    struct db_index_text *x;
+    const db_value_t *row;
+    fts_mem_t m;
+    fts_vector_t vector, stored;
+    fts_entry_t *entries;
+    ds_invidx_cursor_t c;
+    size_t slot, doc, k, i;
+    int bad;
+    x = ix->text;
+    if (!x || x->broken || x->version != t->version || ds_vec_size(&x->pending)) return DB_OK;
+    for (slot = 0; slot < ds_vec_size(&t->rows); slot++) {
+        row = db_slot(t, slot)->row;
+        if (!row || row[ix->columns[0]].type != DB_TEXT) continue;
+        doc = slot < ds_vec_size(&x->slot_doc) ? *(size_t *)ds_vec_at(&x->slot_doc, slot) : DB_NONE;
+        if (doc == DB_NONE || *(size_t *)ds_vec_at(&x->doc_slot, doc) != slot)
+            return db_fail(db, DB_CORRUPT, 0, "text index lost a row");
+        m.db = db;
+        m.blocks = NULL;
+        m.failed = 0;
+        if (!parse_vector(&m, row[ix->columns[0]].u.basic.text.data, row[ix->columns[0]].u.basic.text.size,
+                          &vector, 1)) {
+            fts_release(&m);
+            continue;
+        }
+        bad = 0;
+        for (k = 0; !bad && k < vector.count; k++) {
+            ds_invidx_cursor_open(&x->inv, vector.entries[k].text, vector.entries[k].size, &c);
+            bad = !ds_invidx_cursor_advance(&c, doc) || c.doc != doc;
+        }
+        if (!bad && x->has_fwd) {
+            entries = (fts_entry_t *)fts_alloc(&m, (vector.count ? vector.count : 1) * sizeof(*entries));
+            bad = !entries || doc >= ds_vec_size(&x->fwd_doc) ||
+                  ((const text_doc_t *)ds_vec_at(&x->fwd_doc, doc))->count != vector.count;
+            if (!bad) text_vector(x, doc, entries, &stored);
+            for (k = 0; !bad && k < vector.count; k++) {
+                bad = compare_lexemes(stored.entries[k].text, stored.entries[k].size, vector.entries[k].text,
+                                      vector.entries[k].size) || stored.entries[k].count != vector.entries[k].count;
+                for (i = 0; !bad && i < vector.entries[k].count; i++)
+                    bad = stored.entries[k].pos[i] != vector.entries[k].pos[i];
+            }
+        }
+        fts_release(&m);
+        if (bad) return db_fail(db, DB_CORRUPT, 0, "text index lost a lexeme");
+    }
     return DB_OK;
 }
