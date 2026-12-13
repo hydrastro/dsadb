@@ -29,6 +29,11 @@ db_status_t db_prepare_profile(db_stmt_t *s)
 }
 
 
+const char *db_version(void)
+{
+    return DB_VERSION;
+}
+
 const char *db_status_name(db_status_t status)
 {
     switch (status) {

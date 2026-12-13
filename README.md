@@ -1,18 +1,69 @@
-# DSA DB 0.99.18
+# DSA DB 1.0.0
 
-Run the four-engine scaling benchmark on NixOS from the extracted directory:
+An embedded relational database in strict C89, built on
+[hydrastro/dsa](https://github.com/hydrastro/dsa): one library that keeps
+a database in memory or durably in a live directory (write-ahead log,
+pages, checkpoints), with snapshots, SQL dumps, a command-line tool and a
+Python module. It speaks most of SQL:2023's relational language (see
+[SQL supported now](#sql-supported-now)) and much of PostgreSQL's and
+MySQL's dialects, whose dumps load as they are written.
+
+```sh
+make -j4 && make python                      # or: nix build
+./build/dsadb -e "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT);
+                  INSERT INTO t VALUES (1, 'ann'); SELECT * FROM t"
+./build/dsadb --database shopdb < shop.sql   # a live directory, from a dump
+```
+
+```python
+import dsadb                                 # build/python, or nix build .#dsadb-python
+db = dsadb.connect()                         # in memory; live="dir" for a durable one
+db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, price DOUBLE PRECISION)")
+db.execute("INSERT INTO t VALUES (?, ?)", (1, 9.5))
+print(db.execute("SELECT * FROM t WHERE price < ?", (10,)))
+```
+
+From C, see [Embed it](#embed-it). The sections that follow describe the
+features, newest first; [Build on NixOS](#build-on-nixos), [Build with
+Make](#build-with-make), [SQL supported now](#sql-supported-now), [Embed
+it](#embed-it) and [Tests and measurements](#tests-and-measurements) close
+the document. [CHANGELOG.md](CHANGELOG.md) has every release.
+
+## Performance
+
+`bench/complete.py --rows 10000` (84 cases: 70 reads, 7 writes, durable
+commits and the native C harness) runs DSADB in memory and as a live
+directory against SQLite in memory and in WAL mode (synchronous=FULL),
+PostgreSQL 16 and MariaDB 10.11 on a local socket, all through Python.
+DSADB was faster in all 240 comparisons; the geometric means of the
+median-latency ratios (1.0.0):
+
+| DSADB against | reads (70 cases) | writes | durable commits | native C |
+| --- | --- | --- | --- | --- |
+| SQLite | 4.4x | 2.1x | 1.2x | 5.5x |
+| PostgreSQL | 10.7x | 123x | 7.3x | |
+| MariaDB | 17.3x | 92x | 2.8x | |
+
+Ratios move with the machine from run to run. In the native C harness
+DSADB's timings stayed within 4% of the two previous releases' runs
+while SQLite's were about 20% faster this time (8.0x for 0.99.17).
+Durable commits wait for fsync and vary most: a one-row commit took
+84 µs (SQLite in WAL mode 107, PostgreSQL 159, MariaDB 116), a 100-row
+transaction 155 µs (180, 4365, 859), and over the last four releases the
+one-row commit took 63 to 84 µs against SQLite's 107 to 170. The
+four-engine scaling benchmark measures throughput and p95 latency by
+worker count:
 
 ```sh
 nix run .#benchmark-scaling -- --rows 1000 --operations 100 --workers 1 2 --repeat 2 --workloads point range hot_update rollback mixed
 ```
 
-This starts private PostgreSQL and MariaDB servers and prints the path to
-an HTML report with throughput, p95 latency and speedup by worker count.
-DSADB uses a live database for single-worker writes and a shared snapshot
-for parallel reads. For remote hosts, see the [network benchmark guide](bench/network/README.md).
+It starts private PostgreSQL and MariaDB servers and prints the path to
+an HTML report. DSADB uses a live database for single-worker writes and a
+shared snapshot for parallel reads. For remote hosts, see the [network
+benchmark guide](bench/network/README.md).
 
-
-An embedded C89 relational database built on [hydrastro/dsa](https://github.com/hydrastro/dsa).
+## Features
 
 ### The complete benchmark
 
@@ -890,30 +941,13 @@ result column's type for SQLDescribeCol. tests/sqlcli.c checks it.
 
 ### Latency against SQLite, PostgreSQL and MariaDB
 
-`bench/complete.py --rows 10000` (84 cases: 70 reads, 7 writes, durable
-commits and the native C harness), DSADB in memory and as a live
-directory against SQLite in memory and in WAL mode (synchronous=FULL),
-PostgreSQL 16 and MariaDB 10.11 on a local socket, all through Python.
-DSADB was faster in all 240 comparisons; the geometric means of the
-median-latency ratios:
-
-| DSADB against | reads (70 cases) | writes | durable commits | native C |
-| --- | --- | --- | --- | --- |
-| SQLite | 4.2x | 2.1x | 1.7x | 6.1x |
-| PostgreSQL | 10.4x | 111x | 9.8x | |
-| MariaDB | 17.0x | 79x | 3.7x | |
-
-A durable one-row commit took 57 µs (SQLite 103, PostgreSQL 142, MariaDB
-126); a durable 100-row transaction 122 µs (186, 4675, 768). The closest
-cases were 100-row transactions against SQLite (0.80 of its latency),
-`COALESCE(NULLIF(...))` over every row and a recursive walk of a tree
-against SQLite (0.74 each). A count of orders on one day that have a
-matching item (`WHERE o.day = ? AND EXISTS (...)`), the one case 0.99.7
-lost (3.7 ms against SQLite's 0.24 ms), takes 0.04 ms: the subquery now
-runs only for the rows of that day. Each engine
-runs a case in three turns, the engines alternating (`--rounds`), so
-that a server's background flushing or another process on the machine
-falls on every engine alike rather than on one engine's window.
+The current figures are under [Performance](#performance). Each engine
+runs a case in three turns, the engines alternating (`--rounds`), so that
+a server's background flushing or another process on the machine falls on
+every engine alike rather than on one engine's window. A count of orders
+on one day that have a matching item (`WHERE o.day = ? AND EXISTS (...)`),
+the one case 0.99.7 lost (3.7 ms against SQLite's 0.24 ms), takes 0.04 ms:
+the subquery runs only for the rows of that day.
 
 Counted in instructions (callgrind, 10,000 rows), DSADB does the same
 work with 2 to 10 times fewer than SQLite: a CASE over every row takes
@@ -4086,6 +4120,9 @@ before reading a vector element; the unused data pointer can be NULL.
 DOUBLE columns come as shortest round-trip text unless the statement is set
 with `db_raw_doubles(stmt, 1)`: then `reals` holds the binary64 values and
 nothing is formatted (the Python module reads them that way).
+`db_version()` returns the library's version; a program compares it with
+the `DB_VERSION` of the header it was built with, since a structure such
+as `db_vector_t` can change between versions.
 
 Calls on one database require external serialization. Multiple read cursors
 may coexist. An active cursor blocks all writes with `DB_BUSY` until consumed

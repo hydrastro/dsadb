@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.99.18"
+#define DB_VERSION "1.0.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -217,6 +217,9 @@ void db_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out);
 void db_group_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out);
 /* Aggregate argument sort totals, including SUM replay passes. */
 void db_distinct_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out);
+/* The library's version: DB_VERSION as the library was built. A program
+ * built against another header can tell by comparing the two. */
+const char *db_version(void);
 const char *db_status_name(db_status_t status);
 /* The SQLSTATE class a status reports when no message refines it. */
 const char *db_status_sqlstate(db_status_t status);

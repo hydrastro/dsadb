@@ -1,3 +1,33 @@
+# 1.0.0
+
+- The relational core this project set out to build is complete: tables,
+  views and materialized views, constraints of every kind, sequences and
+  identities, domains, enumerated types, arrays and multisets, system
+  versioning and application-time periods, triggers, SQL/PSM functions
+  and procedures, cursors, roles, privileges and row-level security,
+  schemas and modules, window functions, grouping sets, recursive queries,
+  MERGE, MATCH_RECOGNIZE, delta tables, partitions, foreign tables,
+  secondary indexes for equality, ranges and ORDER BY, indexes on
+  expressions, text search and spatial functions, with PostgreSQL's and
+  MySQL's dialects and dumps. JSON, SQL/PGQ graphs, XML, embedded SQL,
+  OLB, JRT, DATALINK, MDA and replication are left out by design.
+- `db_version()` returns the library's version at run time, to compare
+  with the `DB_VERSION` a program was built with (db_vector_t changed in
+  0.99.17).
+- README: opens with what the library is, a quick start in the shell and
+  in Python, and the current performance figures.
+- Hardening for this release: 40 rounds of tests/ordered_indexes.py (6,254
+  checks), 60 of tests/expression_indexes.py (14,552), four more seeds of
+  the SQLite differential test (3,376 comparisons each), ordered views
+  under memory budgets from 0.5 to 8 MB (no wrong answer; a query out of
+  budget fails with "memory budget exceeded"), and the whole suite under
+  AddressSanitizer and UndefinedBehaviorSanitizer.
+- Benchmark (10,000 rows, quiet machine): 240 of 240 median-latency
+  comparisons won; durable commits 84.0 µs for one row against SQLite
+  WAL's 107.3 (1.28×), 155.1 µs for a hundred against 180.3. SQLite ran
+  about 20% faster than in the previous runs on this machine, DSADB
+  within 4%.
+
 # 0.99.18 — PostgreSQL's text search parser
 
 - Text is split for text search by a port of PostgreSQL 16's default

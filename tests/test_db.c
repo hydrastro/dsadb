@@ -7660,6 +7660,8 @@ static void test_merge(void)
 
 int main(void)
 {
+    /* The library is the header's. */
+    CHECK(strcmp(db_version(), DB_VERSION) == 0);
     test_key_order();
     test_sql2023_literals();
     test_syntax_extras();
