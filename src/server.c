@@ -437,6 +437,7 @@ typedef struct statement {
     int occurrences;
     unsigned long *oids;            /* Declared by Parse, per $n (0: none). */
     int busy;                       /* A portal of it is suspended. */
+    int notify;                     /* LISTEN, UNLISTEN or NOTIFY: the server's own. */
 } statement_t;
 
 typedef struct portal {
@@ -479,6 +480,11 @@ typedef struct client {
     int copy_simple;                /* The COPY came in a simple query. */
     char *rest;                     /* A simple query's statements after the COPY. */
     int copy_error;                 /* Writing the data failed: the COPY fails at its end. */
+    /* LISTEN's channels; NOTIFYs of the open transaction, sent at COMMIT. */
+    char **channels;
+    size_t channel_count;
+    buffer_t pending;               /* channel NUL payload NUL, ... */
+    int rolled_back;                /* The statement that ended the block was a ROLLBACK. */
 } client_t;
 
 typedef struct server {
@@ -1448,6 +1454,8 @@ static int suspended_portal(client_t *c)
 
 /* After a client's statement: it holds the database while a transaction
  * or a suspended result of its own is open. */
+static void end_notifies(server_t *s, client_t *c, int committed);
+
 static void settle_owner(server_t *s, client_t *c)
 {
     if (db_in_transaction(s->db) || suspended_portal(c) || c->copy) {
@@ -1455,13 +1463,148 @@ static void settle_owner(server_t *s, client_t *c)
         return;
     }
     if (s->owner == c) s->owner = NULL;
+    /* The block ended: committed unless it had failed or rolled back. */
+    if (c->pending.used) end_notifies(s, c, !c->failed && !c->rolled_back);
     c->failed = 0;
+    c->rolled_back = 0;
 }
 
 /* An error in a transaction block fails it, as PostgreSQL's do. */
 static void statement_failed(server_t *s, client_t *c)
 {
     if (db_in_transaction(s->db)) c->failed = 1;
+}
+
+/* ---- LISTEN and NOTIFY ------------------------------------------------- */
+
+static int is_notify_word(const char *w)
+{
+    return !strcmp(w, "listen") || !strcmp(w, "unlisten") || !strcmp(w, "notify");
+}
+
+/* An identifier at i (bare, lower case, or quoted) into out (64 bytes). */
+static size_t channel_name(const char *sql, size_t n, size_t i, char *out)
+{
+    size_t k;
+    k = 0;
+    i = skip_space(sql, n, i);
+    if (i < n && sql[i] == '"') {
+        for (i++; i < n; i++) {
+            if (sql[i] == '"') {
+                if (i + 1 < n && sql[i + 1] == '"') i++;
+                else { i++; break; }
+            }
+            if (k < 63) out[k++] = sql[i];
+        }
+    } else if (i < n && sql[i] == '*') {
+        out[k++] = '*';
+        i++;
+    } else {
+        while (i < n && ((sql[i] >= 'a' && sql[i] <= 'z') || (sql[i] >= 'A' && sql[i] <= 'Z') || sql[i] == '_' ||
+                         (sql[i] >= '0' && sql[i] <= '9') || sql[i] == '$'))
+            if (k < 63) out[k++] = (char)(sql[i] >= 'A' && sql[i] <= 'Z' ? sql[i++] + 32 : sql[i++]);
+            else i++;
+    }
+    out[k] = '\0';
+    return i;
+}
+
+static void deliver(server_t *s, client_t *from, const char *channel, const char *payload)
+{
+    client_t *c;
+    size_t k, at;
+    for (c = s->clients; c; c = c->next)
+        for (k = 0; k < c->channel_count; k++)
+            if (!strcmp(c->channels[k], channel)) {
+                at = begin(&c->held, 'A');
+                put_int32(&c->held, from->pid);
+                put_string(&c->held, channel);
+                put_string(&c->held, payload);
+                finish(&c->held, at);
+                break;
+            }
+}
+
+/* The transaction ended: its NOTIFYs go out after a commit. */
+static void end_notifies(server_t *s, client_t *c, int committed)
+{
+    size_t i;
+    if (committed)
+        for (i = 0; i < c->pending.used; ) {
+            const char *channel, *payload;
+            channel = (const char *)c->pending.data + i;
+            payload = channel + strlen(channel) + 1;
+            deliver(s, c, channel, payload);
+            i = (size_t)(payload + strlen(payload) + 1 - (const char *)c->pending.data);
+        }
+    c->pending.used = 0;
+}
+
+/* LISTEN channel, UNLISTEN channel | *, NOTIFY channel [, 'payload']. */
+static void notify_statement(server_t *s, client_t *c, const char *sql)
+{
+    char w[32], channel[64];
+    size_t n, i, k;
+    n = strlen(sql);
+    i = word_at(sql, n, skip_space(sql, n, 0), w);
+    i = channel_name(sql, n, i, channel);
+    if (!channel[0]) {
+        send_error_fields(c, "ERROR", "42601", "a channel name is expected", 0);
+        statement_failed(s, c);
+        return;
+    }
+    if (!strcmp(w, "listen")) {
+        for (k = 0; k < c->channel_count && strcmp(c->channels[k], channel); k++) {}
+        if (k == c->channel_count) {
+            char **grown;
+            grown = (char **)realloc(c->channels, (c->channel_count + 1) * sizeof(char *));
+            if (grown) {
+                c->channels = grown;
+                c->channels[c->channel_count] = copy_text(channel, strlen(channel));
+                if (c->channels[c->channel_count]) c->channel_count++;
+            }
+        }
+        command_complete(c, "LISTEN");
+        return;
+    }
+    if (!strcmp(w, "unlisten")) {
+        for (k = 0; k < c->channel_count; ) {
+            if (!strcmp(channel, "*") || !strcmp(c->channels[k], channel)) {
+                free(c->channels[k]);
+                c->channels[k] = c->channels[--c->channel_count];
+            } else k++;
+        }
+        command_complete(c, "UNLISTEN");
+        return;
+    }
+    {
+        /* The payload: a string literal after a comma. */
+        char *payload;
+        size_t o;
+        payload = (char *)malloc(n + 1);
+        if (!payload) return;
+        o = 0;
+        i = skip_space(sql, n, i);
+        if (i < n && sql[i] == ',') {
+            i = skip_space(sql, n, i + 1);
+            if (i < n && sql[i] == '\'') {
+                for (i++; i < n; i++) {
+                    if (sql[i] == '\'') {
+                        if (i + 1 < n && sql[i + 1] == '\'') i++;
+                        else break;
+                    }
+                    payload[o++] = sql[i];
+                }
+            }
+        }
+        payload[o] = '\0';
+        if (db_in_transaction(s->db) && s->owner == c) {
+            put_bytes(&c->pending, channel, strlen(channel) + 1);
+            put_bytes(&c->pending, payload, o + 1);
+        } else deliver(s, c, channel, payload);
+        free(payload);
+        command_complete(c, "NOTIFY");
+    }
 }
 
 /* ---- running statements ------------------------------------------------ */
@@ -1543,6 +1686,44 @@ static void drop_statement(server_t *s, client_t *c, const char *name)
             free_statement(s, st);
             return;
         }
+}
+
+/* PostgreSQL's DECLARE opens its cursor; the engine's waits for OPEN,
+ * which follows a DECLARE here. */
+static void open_declared(server_t *s, const char *sql)
+{
+    char w[32], open_sql[160];
+    size_t i, n, k;
+    db_stmt_t *stmt;
+    n = strlen(sql);
+    i = skip_space(sql, n, 0);
+    i = word_at(sql, n, i, w);
+    if (strcmp(w, "declare")) return;
+    i = skip_space(sql, n, i);
+    k = 0;
+    strcpy(open_sql, "OPEN ");
+    k = strlen(open_sql);
+    if (i < n && sql[i] == '"') {
+        open_sql[k++] = '"';
+        for (i++; i < n && k < sizeof(open_sql) - 3; i++) {
+            if (sql[i] == '"') {
+                if (i + 1 < n && sql[i + 1] == '"') { open_sql[k++] = '"'; open_sql[k++] = '"'; i++; continue; }
+                break;
+            }
+            open_sql[k++] = sql[i];
+        }
+        open_sql[k++] = '"';
+    } else {
+        while (i < n && k < sizeof(open_sql) - 2 &&
+               ((sql[i] >= 'a' && sql[i] <= 'z') || (sql[i] >= 'A' && sql[i] <= 'Z') || sql[i] == '_' ||
+                (sql[i] >= '0' && sql[i] <= '9')))
+            open_sql[k++] = sql[i++];
+    }
+    open_sql[k] = '\0';
+    if (db_prepare(s->db, open_sql, &stmt) == DB_OK) {
+        (void)db_execute(stmt);
+        db_finalize(stmt);
+    }
 }
 
 /* Prepare again after a change of the catalog made the statement stale. */
@@ -1819,10 +2000,15 @@ static int simple_statement(server_t *s, client_t *c, const char *sql, const cha
                 db_finalize(stmt);
             }
             c->failed = 0;
+            c->rolled_back = 1;
             command_complete(c, "ROLLBACK");
             settle_owner(s, c);
             return 1;
         }
+    }
+    if (is_notify_word(words[0])) {
+        notify_statement(s, c, sql);
+        return 1;
     }
     if (copy_target(sql, strlen(sql), &at, &in)) {
         int ok;
@@ -1877,7 +2063,11 @@ again:
     } while (db_next_result(stmt) == DB_OK);
     complete_tag(c, stmt, sql, rows);
     db_finalize(stmt);
-    if (!strcmp(words[0], "rollback") || !strcmp(words[0], "abort")) c->failed = 0;
+    if (!strcmp(words[0], "rollback") || !strcmp(words[0], "abort")) {
+        c->failed = 0;
+        c->rolled_back = strcmp(words[1], "to") && strcmp(words[2], "to");
+    }
+    if (!strcmp(words[0], "declare")) open_declared(s, sql);
     settle_owner(s, c);
     return 1;
 }
@@ -1940,6 +2130,7 @@ static int run_sql_text(server_t *s, client_t *c, const char *sql)
             db_finalize(end_stmt);
         }
         c->failed = 0;
+        c->rolled_back = !ok;
         settle_owner(s, c);
     }
     if (!any) simple_message(c, 'I');
@@ -2010,7 +2201,8 @@ static void parse_message(server_t *s, client_t *c, const unsigned char *body, s
         if (!st->oids) { free_statement(s, st); goto memory; }
         for (k = 0; k < count; k++) st->oids[k] = get_int32(body + i + 4 * (size_t)k);
     }
-    if (skip_space(st->sql, strlen(st->sql), 0) != strlen(st->sql) && !prepare_statement(s, c, st)) {
+    st->notify = is_notify_word(words[0]);
+    if (!st->notify && skip_space(st->sql, strlen(st->sql), 0) != strlen(st->sql) && !prepare_statement(s, c, st)) {
         free_statement(s, st);
         c->skipping = 1;
         settle_owner(s, c);
@@ -2027,6 +2219,100 @@ malformed:
 memory:
     send_error_fields(c, "ERROR", "53200", "out of memory", 0);
     c->skipping = 1;
+}
+
+/* A binary value of a number, BOOLEAN or text type as text into out (64
+ * bytes); 0 for other types. */
+static int binary_text(unsigned long oid, const unsigned char *data, long length, char *out)
+{
+    switch (oid) {
+    case 16: if (length != 1) return 0; strcpy(out, data[0] ? "true" : "false"); return 1;
+    case 21: if (length != 2) return 0; sprintf(out, "%d", get_int16(data)); return 1;
+    case 23: if (length != 4) return 0; sprintf(out, "%ld", get_int32_signed(data)); return 1;
+    case 20: if (length != 8) return 0; be64_text(data, out); return 1;
+    case 701: {
+        unsigned char raw[8];
+        double d;
+        int i;
+        if (length != 8) return 0;
+        for (i = 0; i < 8; i++) raw[i] = data[little_endian() ? 7 - i : i];
+        memcpy(&d, raw, 8);
+        sprintf(out, "%.17g", d);
+        return 1;
+    }
+    default: return 0;
+    }
+}
+
+/* A DECLARE's query keeps its text for OPEN: the values go into it as
+ * quoted strings, read as their uses ask (NULL as NULL). */
+static char *literal_statement(const statement_t *st, const unsigned char **data, const long *lengths,
+                               const int *binary)
+{
+    buffer_t b;
+    const char *sql;
+    size_t i, n;
+    int k;
+    memset(&b, 0, sizeof(b));
+    sql = st->sql;
+    n = strlen(sql);
+    k = 0;
+    for (i = 0; i < n; ) {
+        char ch;
+        ch = sql[i];
+        if (ch == '\'' || ch == '"') {
+            size_t start;
+            start = i;
+            for (i++; i < n; i++)
+                if (sql[i] == ch) {
+                    if (i + 1 < n && sql[i + 1] == ch) { i++; continue; }
+                    break;
+                }
+            if (i < n) i++;
+            put_bytes(&b, sql + start, i - start);
+            continue;
+        }
+        if ((ch == '-' && i + 1 < n && sql[i + 1] == '-') || (ch == '/' && i + 1 < n && sql[i + 1] == '*')) {
+            size_t end;
+            end = skip_space(sql, n, i);
+            put_bytes(&b, sql + i, end - i);
+            i = end;
+            continue;
+        }
+        if (ch == '?' && k < st->occurrences) {
+            int number;
+            number = st->occurrence[k++];
+            if (lengths[number - 1] < 0) put_bytes(&b, "NULL", 4);
+            else if (binary[number - 1]) {
+                char text[64];
+                if (!binary_text(wanted_oid((statement_t *)st, number), data[number - 1], lengths[number - 1], text)) {
+                    free(b.data);
+                    return NULL;
+                }
+                put_byte(&b, '\'');
+                put_bytes(&b, text, strlen(text));
+                put_byte(&b, '\'');
+            } else {
+                long j;
+                put_byte(&b, '\'');
+                for (j = 0; j < lengths[number - 1]; j++) {
+                    if (data[number - 1][j] == '\'') put_byte(&b, '\'');
+                    put_byte(&b, data[number - 1][j]);
+                }
+                put_byte(&b, '\'');
+            }
+            i++;
+            continue;
+        }
+        put_byte(&b, ch);
+        i++;
+    }
+    put_byte(&b, 0);
+    if (b.failed) {
+        free(b.data);
+        return NULL;
+    }
+    return (char *)b.data;
 }
 
 static void bind_message(server_t *s, client_t *c, const unsigned char *body, size_t size)
@@ -2112,7 +2398,30 @@ static void bind_message(server_t *s, client_t *c, const unsigned char *body, si
             }
         }
         status = DB_OK;
-        for (k = 0; p->stmt && k < st->occurrences && status == DB_OK; k++) {
+        {
+            char words[3][32];
+            first_words(st->sql, strlen(st->sql), words);
+            if (!strcmp(words[0], "declare") && st->occurrences) {
+                /* OPEN reads the text again. */
+                char *text;
+                int *binary;
+                binary = (int *)calloc((size_t)values + 1, sizeof(int));
+                for (k = 0; binary && k < values; k++)
+                    binary[k] = formats == 0 ? 0 : formats == 1 ? get_int16(format_at) : get_int16(format_at + 2 * k);
+                text = binary ? literal_statement(st, data, lengths, binary) : NULL;
+                free(binary);
+                if (!text) status = DB_TYPE;
+                if (text) {
+                    if (!p->own && p->stmt) db_reset(p->stmt);
+                    p->stmt = NULL;
+                    status = db_prepare(s->db, text, &p->stmt);
+                    p->own = p->stmt != NULL;
+                    free(text);
+                }
+                k = st->occurrences;
+            }
+        }
+        for (k = 0; p->stmt && !p->own && k < st->occurrences && status == DB_OK; k++) {
             int number, format;
             number = st->occurrence[k];
             if (number < 1 || number > values) {
@@ -2195,6 +2504,24 @@ static void describe_message(server_t *s, client_t *c, const unsigned char *body
         portal_t *p;
         p = find_portal(c, name);
         if (!p) {
+            /* A cursor DECLAREd in SQL is a portal too: its columns. */
+            char sql[160];
+            db_stmt_t *fetch;
+            size_t k, o;
+            strcpy(sql, "FETCH FORWARD 0 FROM \"");
+            o = strlen(sql);
+            for (k = 0; name[k] && o < sizeof(sql) - 4; k++) {
+                if (name[k] == '"') sql[o++] = '"';
+                sql[o++] = name[k];
+            }
+            sql[o++] = '"';
+            sql[o] = '\0';
+            if (name[0] && db_prepare(s->db, sql, &fetch) == DB_OK) {
+                if (db_column_count(fetch)) row_description(c, fetch, NULL, 0);
+                else simple_message(c, 'n');
+                db_finalize(fetch);
+                return;
+            }
             send_error_fields(c, "ERROR", "34000", "portal does not exist", 0);
             c->skipping = 1;
             return;
@@ -2227,6 +2554,10 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
         c->skipping = 1;
         return;
     }
+    if (p->source->notify) {
+        notify_statement(s, c, p->source->sql);
+        return;
+    }
     if (!p->stmt) {
         simple_message(c, 'I');
         return;
@@ -2246,6 +2577,7 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
             db_finalize(rollback);
         }
         c->failed = 0;
+        c->rolled_back = 1;
         command_complete(c, "ROLLBACK");
         settle_owner(s, c);
         return;
@@ -2328,7 +2660,11 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
     p->suspended = 0;
     if (!p->own) p->source->busy = 0;
     complete_tag(c, p->stmt, sql, p->rows);
-    if (!strcmp(words[0], "rollback") || !strcmp(words[0], "abort")) c->failed = 0;
+    if (!strcmp(words[0], "rollback") || !strcmp(words[0], "abort")) {
+        c->failed = 0;
+        c->rolled_back = strcmp(words[1], "to") && strcmp(words[2], "to");
+    }
+    if (!strcmp(words[0], "declare")) open_declared(s, sql);
     settle_owner(s, c);
 }
 
@@ -2641,6 +2977,9 @@ static void free_client(server_t *s, client_t *c)
         if (db_session_free(s->db, c->session) != DB_OK && s->options.verbose)
             fprintf(stderr, "dsadb: connection %ld: session still in use\n", c->pid);
     }
+    while (c->channel_count) free(c->channels[--c->channel_count]);
+    free(c->channels);
+    free(c->pending.data);
     free(c->copy_sql);
     free(c->rest);
     free(c->in.data);

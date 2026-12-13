@@ -17,6 +17,9 @@
 #ifndef DSADB_DEFAULT_WAL_WRITER_DELAY
 #define DSADB_DEFAULT_WAL_WRITER_DELAY 200
 #endif
+#ifndef DSADB_DEFAULT_STATEMENT_TIMEOUT
+#define DSADB_DEFAULT_STATEMENT_TIMEOUT 0
+#endif
 
 #define SETTING_BOOL 0
 #define SETTING_INT 1
@@ -37,7 +40,9 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "CHECKPOINT" },
     { "wal_writer_delay", SETTING_INT, 0, 86400000L, DSADB_DEFAULT_WAL_WRITER_DELAY,
       "milliseconds: with synchronous_commit off, a commit still syncs the log once the last sync is this old, "
-      "which bounds the commits a crash can lose; 0 never by time" }
+      "which bounds the commits a crash can lose; 0 never by time" },
+    { "statement_timeout", SETTING_INT, 0, 86400000L, DSADB_DEFAULT_STATEMENT_TIMEOUT,
+      "milliseconds of processor time a statement may run before it is cancelled (57014); 0 without limit" }
 };
 
 void db_settings_init(db_t *db)
@@ -171,6 +176,36 @@ void db_settings_end(db_t *db, int committed)
     db->settings_changed = 0;
 }
 
+/* PostgreSQL's read-only reports that drivers ask for, with this
+ * engine's answers. */
+static const char *const reports[][2] = {
+    { "server_version", "16.0" }, { "server_version_num", "160000" }, { "server_encoding", "UTF8" },
+    { "client_encoding", "UTF8" }, { "datestyle", "ISO, MDY" }, { "intervalstyle", "postgres" },
+    { "timezone", "UTC" }, { "integer_datetimes", "on" }, { "max_identifier_length", "63" },
+    { "transaction_isolation", "serializable" }, { "default_transaction_isolation", "serializable" },
+    { "transaction_read_only", "off" }, { "default_transaction_read_only", "off" }, { "lc_collate", "C" },
+    { "lc_ctype", "C" }, { "is_superuser", "on" }, { "application_name", "" }, { "search_path", "public" },
+    { "extra_float_digits", "1" }, { "block_size", "4096" }, { "max_connections", "1000" }
+};
+
+/* A report's text, or NULL; buffer (32 bytes) holds one computed.
+ * standard_conforming_strings and TimeZone follow the session. */
+const char *db_setting_report(const db_t *db, const char *name, size_t size, char *buffer)
+{
+    size_t i;
+    if (same_name(name, "standard_conforming_strings", size))
+        return db->text_mode & DB_TEXT_BACKSLASH ? "off" : "on";
+    if (same_name(name, "timezone", size) && db->session_zone) {
+        int minutes;
+        minutes = db->session_zone < 0 ? -db->session_zone : db->session_zone;
+        sprintf(buffer, "%c%02d:%02d", db->session_zone < 0 ? '-' : '+', minutes / 60, minutes % 60);
+        return buffer;
+    }
+    for (i = 0; i < sizeof(reports) / sizeof(reports[0]); i++)
+        if (same_name(name, reports[i][0], size)) return reports[i][1];
+    return NULL;
+}
+
 static db_status_t setting_result(db_stmt_t *s, const char *text, db_value_t *out)
 {
     size_t size;
@@ -200,6 +235,9 @@ db_status_t db_setting_function(db_stmt_t *s, const db_instruction_t *ins, const
     which = db_setting_find(args[0].u.basic.text.data, args[0].u.basic.text.size);
     if (ins->op == OP_CURRENT_SETTING) {
         if (which < 0) {
+            const char *report;
+            report = db_setting_report(db, args[0].u.basic.text.data, args[0].u.basic.text.size, text);
+            if (report) return setting_result(s, report, out);
             if (ins->index == 2 && args[1].u.basic.integer) return DB_OK;
             return db_fail(db, DB_NOT_FOUND, 0, "unrecognized configuration parameter");
         }

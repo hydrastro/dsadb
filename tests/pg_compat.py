@@ -431,12 +431,84 @@ def cli_details(cli, work):
     check("1\tAnn with a long name" in out and "2\tNULL" in out and "3\tback\\\\slash" in out, True, out)
 
 
+def drivers(dsadb):
+    """What drivers and psql ask: regular expression operators, reports,
+    pg_catalog's views, TRUNCATE of several tables."""
+    db = dsadb.connect()
+    check(db.execute("SELECT 'abc' ~ '^a', 'abc' !~ '^pg_toast', 'ABC' ~* 'b', 'ABC' !~* 'b', 'ABC' ~ 'b'"),
+          [(True, True, True, False, False)], "regular expression operators")
+    check(db.execute("SELECT NULL ~ 'x', 'x' ~ NULL"), [(None, None)], "NULL operands")
+    db.execute("CREATE TABLE r (s TEXT)")
+    db.execute("INSERT INTO r VALUES ('apple'), ('banana'), ('cherry')")
+    check(db.execute("SELECT s FROM r WHERE s ~ 'an+a' OR s ~* '^CH' ORDER BY s"), [("banana",), ("cherry",)], "in WHERE")
+    check(db.execute("SELECT count(*) FROM r WHERE s !~ 'e'"), [(1,)], "negated")
+    check(db.execute("SHOW server_version_num"), [("160000",)], "server_version_num")
+    check(db.execute("SHOW TIME ZONE"), [("UTC",)], "time zone")
+    db.execute("SET TIME ZONE '+05:30'")
+    check(db.execute("SELECT current_setting('TimeZone')"), [("+05:30",)], "the session's zone")
+    check(db.execute("SHOW standard_conforming_strings"), [("on",)], "strings")
+    check(db.execute("SELECT current_database(), pg_backend_pid(), pg_table_is_visible(1)"), [("dsadb", 0, True)],
+          "functions")
+    try:
+        db.execute("SHOW no_such_parameter")
+        raise AssertionError("unknown SHOW")
+    except dsadb.Error:
+        pass
+    db.execute("CREATE SCHEMA s2")
+    db.execute("CREATE TABLE s2.b (x INTEGER)")
+    db.execute("CREATE TABLE a (id INTEGER PRIMARY KEY)")
+    db.execute("CREATE VIEW va AS SELECT id FROM a")
+    check(db.execute("SELECT schemaname, tablename, hasindexes FROM pg_catalog.pg_tables ORDER BY 2"),
+          [("public", "a", True), ("s2", "b", False), ("public", "r", False)], "pg_tables")
+    check(db.execute("SELECT viewname, definition FROM pg_catalog.pg_views"), [("va", "SELECT id FROM a")], "pg_views")
+    check(db.execute("SELECT nspname FROM pg_catalog.pg_namespace ORDER BY 1"),
+          [("information_schema",), ("pg_catalog",), ("public",), ("s2",)], "pg_namespace")
+    check(db.execute("SELECT datname FROM pg_catalog.pg_database"), [("dsadb",)], "pg_database")
+    db.execute("SET synchronous_commit = off")
+    check(db.execute("SELECT setting, source, boot_val FROM pg_catalog.pg_settings WHERE name = 'synchronous_commit'"),
+          [("off", "session", "on")], "pg_settings")
+    db.execute("INSERT INTO a VALUES (1), (2)")
+    db.execute("BEGIN")
+    db.execute("DECLARE c1 CURSOR WITH HOLD FOR SELECT id FROM a")
+    db.execute("OPEN c1")
+    check(db.execute("SELECT name, is_holdable, is_scrollable FROM pg_catalog.pg_cursors"), [("c1", True, False)],
+          "pg_cursors")
+    db.execute("COMMIT")
+    db.execute("CLOSE c1")
+    db.execute("INSERT INTO r VALUES ('x')")
+    db.execute("TRUNCATE TABLE ONLY a, r RESTART IDENTITY")
+    check(db.execute("SELECT (SELECT count(*) FROM a) + (SELECT count(*) FROM r)"), [(0,)], "TRUNCATE a, r")
+    try:
+        db.execute("INSERT INTO pg_catalog.pg_tables VALUES ('x')")
+        raise AssertionError("pg_catalog written")
+    except dsadb.Error:
+        pass
+    # pg_stat_user_tables: committed rows by kind, reads by scan and index.
+    db.execute("CREATE TABLE st (id INTEGER PRIMARY KEY, v TEXT)")
+    db.execute("INSERT INTO st VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+    db.execute("UPDATE st SET v = 'x' WHERE id = 2")
+    db.execute("UPDATE st SET v = v || '!'")
+    db.execute("DELETE FROM st WHERE id = 3")
+    db.execute("BEGIN")
+    db.execute("INSERT INTO st VALUES (9, 'gone')")
+    db.execute("ROLLBACK")
+    db.execute("BEGIN")
+    db.execute("INSERT INTO st VALUES (10, 'kept')")
+    db.execute("COMMIT")
+    db.execute("SELECT * FROM st")
+    db.execute("SELECT * FROM st WHERE id = 1")
+    check(db.execute("SELECT n_tup_ins, n_tup_upd, n_tup_del, n_live_tup, seq_scan >= 1, idx_scan >= 1 "
+                     "FROM pg_catalog.pg_stat_user_tables WHERE relname = 'st'"),
+          [(4, 4, 1, 3, True, True)], "pg_stat_user_tables")
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
     work = tempfile.mkdtemp(prefix="dsadb-pg-")
     try:
         sequence_defaults(dsadb)
+        drivers(dsadb)
         persistence(dsadb, work)
         expression_defaults(dsadb)
         ownership(dsadb)

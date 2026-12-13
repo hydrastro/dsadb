@@ -1,3 +1,33 @@
+# 1.3.0 — What PostgreSQL's drivers and tools ask for
+
+- PostgreSQL's regular expression operators: `~`, `~*`, `!~`, `!~*`.
+- `pg_catalog` views, read-only: `pg_settings` (the engine's settings,
+  their defaults and whether the session changed them), `pg_cursors`,
+  `pg_database`, `pg_namespace`, `pg_tables`, `pg_views`,
+  `pg_stat_user_tables` and `pg_stat_all_tables`.
+- Per-table statistics: reads by scan and by index, rows read by scans,
+  committed inserts, updates and deletes (rolled back ones not counted),
+  live and dead rows.
+- `SHOW` and `current_setting` of PostgreSQL's reports (`server_version_num`,
+  `TimeZone` with the session's zone, `SHOW TIME ZONE`, `DateStyle`,
+  `standard_conforming_strings`, `transaction_isolation`, ...);
+  `current_database()`, `current_catalog`, `pg_backend_pid()`,
+  `pg_table_is_visible()`, `pg_get_userbyid()`.
+- `statement_timeout` (milliseconds of processor time; 57014 when a
+  statement exceeds it). Interrupt checks run for it without a progress
+  handler.
+- The server: `LISTEN`, `UNLISTEN`, `NOTIFY` with transactional delivery
+  (NotificationResponse at COMMIT, none after ROLLBACK); server-side
+  cursors as psycopg's named cursors use them (`DECLARE` opens the cursor,
+  a cursor is described as a portal, `$n` parameters in its query, text
+  or binary); new connections start while another holds the database.
+- Benchmark against SQLite (key, scan, write and durable sections, 27
+  comparisons, all faster): one-row autocommit insert 0.58 µs (SQLite
+  1.56), 100-row transaction 43 µs (52), durable one-row commit 61 µs
+  (110). A check of the timeout's clock on every statement, a system
+  call, was caught by it before the release and is made only while a
+  timeout is set.
+
 # 1.2.0 — A server, settings, group commit, small commits that share pages
 
 - `dsadb --serve`: PostgreSQL's frontend/backend protocol over TCP and a

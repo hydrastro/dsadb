@@ -4,7 +4,8 @@
 Simple and extended queries, every type in text and binary, parameters
 ($n, typed and untyped), prepared statements, command tags, errors with
 their SQLSTATE, failed transaction blocks, multi-statement queries as one
-transaction, COPY FROM STDIN and TO STDOUT, sessions of their own (SET,
+transaction, COPY FROM STDIN and TO STDOUT, server-side cursors, the
+reports drivers read, sessions of their own (SET,
 search_path), a transaction block holding the database while others
 wait, disconnects and the idle-in-transaction timeout, group commit of
 concurrent writers that survives a restart, and psql and pgbench when
@@ -250,6 +251,52 @@ def sessions(psycopg, server):
     b.close()
 
 
+def drivers(psycopg, server):
+    """Server-side cursors (DECLARE opens, Describe of a cursor, FETCH,
+    pg_cursors at close) and the reports drivers read."""
+    conn = psycopg.connect(server.dsn())
+    cur = conn.cursor()
+    cur.execute("CREATE TABLE nc (id INTEGER PRIMARY KEY, v TEXT)")
+    cur.executemany("INSERT INTO nc VALUES (%s, %s)", [(i, "v%d" % i) for i in range(100)])
+    conn.commit()
+    with conn.cursor(name="big") as sc:
+        sc.execute("SELECT id, v FROM nc WHERE id >= %s AND v <> %s ORDER BY id", (10, "it's"))
+        check((sc.fetchmany(3), sc.fetchone(), len(sc.fetchall())),
+              ([(10, "v10"), (11, "v11"), (12, "v12")], (13, "v13"), 86), "named cursor")
+    conn.commit()
+    with conn.cursor(name="held", withhold=True) as sc:
+        sc.execute("SELECT id FROM nc ORDER BY id DESC")
+        check(sc.fetchmany(2), [(99,), (98,)], "WITH HOLD cursor")
+    check(conn.execute("SHOW server_version_num").fetchone(), ("160000",), "server_version_num")
+    check(conn.info.server_version, 160000, "server version")
+    check(conn.execute("SELECT 'abc' ~ %s", ("^a",)).fetchone(), (True,), "regular expression parameter")
+    check(conn.execute("SELECT setting FROM pg_catalog.pg_settings WHERE name = %s",
+                       ("synchronous_commit",)).fetchone(), ("on",), "pg_settings")
+    conn.close()
+    # LISTEN and NOTIFY: at once outside a block, at COMMIT inside, never
+    # after ROLLBACK.
+    a = psycopg.connect(server.dsn(), autocommit=True)
+    b = psycopg.connect(server.dsn(), autocommit=True)
+    a.execute("LISTEN jobs")
+    a.execute('LISTEN "Mixed"')
+    b.execute("NOTIFY jobs, 'one'")
+    b.execute("BEGIN")
+    b.execute("NOTIFY jobs, 'in a block'")
+    b.execute("NOTIFY \"Mixed\", 'it''s'")
+    b.execute("COMMIT")
+    b.execute("BEGIN")
+    b.execute("NOTIFY jobs, 'rolled back'")
+    b.execute("ROLLBACK")
+    a.execute("SELECT 1")
+    got = [(n.channel, n.payload, n.pid == b.info.backend_pid) for n in a.notifies(timeout=1, stop_after=3)]
+    check(got, [("jobs", "one", True), ("jobs", "in a block", True), ("Mixed", "it's", True)], "notifications")
+    a.execute("UNLISTEN *")
+    b.execute("NOTIFY jobs, 'after'")
+    check([n.payload for n in a.notifies(timeout=0.3)], [], "UNLISTEN *")
+    a.close()
+    b.close()
+
+
 def holding(psycopg, server):
     """A transaction block holds the database: others wait for its end."""
     a = psycopg.connect(server.dsn(), autocommit=True)
@@ -372,6 +419,7 @@ def main():
                 errors_and_blocks(psycopg, server)
                 copy(psycopg, server)
                 sessions(psycopg, server)
+                drivers(psycopg, server)
                 holding(psycopg, server)
             psql_and_pgbench(server)
         finally:

@@ -105,6 +105,16 @@ void db_clear_table(db_t *db, db_table_t *t)
     db_key_order_drop(db, t);
 }
 
+/* A committed change in its table's counts (pg_stat_user_tables). */
+void db_count_change(const db_change_t *entry)
+{
+    if (!entry->table || entry->table->detached) return;
+    if (entry->kind == ST_INSERT)
+        entry->table->stat_inserted += entry->count ? entry->count : ds_vec_size((ds_vec_t *)&entry->items);
+    else if (entry->kind == ST_UPDATE) entry->table->stat_updated += ds_vec_size((ds_vec_t *)&entry->items);
+    else if (entry->kind == ST_DELETE) entry->table->stat_deleted += ds_vec_size((ds_vec_t *)&entry->items);
+}
+
 db_status_t db_finish_transaction(db_t *db)
 {
     db_status_t status;
@@ -114,6 +124,8 @@ db_status_t db_finish_transaction(db_t *db)
     int overflow;
     for (i = persistent = 0; i < ds_vec_size(&db->journal); i++)
         persistent += db_persistent_change((db_change_t *)ds_vec_at(&db->journal, i));
+    /* pg_stat_user_tables counts what commits. */
+    for (i = 0; i < ds_vec_size(&db->journal); i++) db_count_change((db_change_t *)ds_vec_at(&db->journal, i));
     if (db->live != NULL && persistent != 0) {
         status = db_live_commit(db);
         if (status != DB_OK) return status;

@@ -174,6 +174,48 @@ static const info_field_t referential[] = {
     {"delete_rule", DB_TEXT}
 };
 
+static const info_field_t pg_cursors[] = {
+    {"name", DB_TEXT}, {"statement", DB_TEXT}, {"is_holdable", DB_BOOLEAN}, {"is_binary", DB_BOOLEAN},
+    {"is_scrollable", DB_BOOLEAN}, {"creation_time", DB_TIMESTAMP_TZ}
+};
+static const info_field_t pg_settings[] = {
+    {"name", DB_TEXT}, {"setting", DB_TEXT}, {"unit", DB_TEXT}, {"category", DB_TEXT}, {"short_desc", DB_TEXT},
+    {"context", DB_TEXT}, {"vartype", DB_TEXT}, {"source", DB_TEXT}, {"min_val", DB_TEXT}, {"max_val", DB_TEXT},
+    {"boot_val", DB_TEXT}, {"reset_val", DB_TEXT}
+};
+static const info_field_t pg_database[] = {
+    {"oid", DB_INTEGER}, {"datname", DB_TEXT}, {"datdba", DB_INTEGER}, {"encoding", DB_INTEGER},
+    {"datcollate", DB_TEXT}, {"datctype", DB_TEXT}, {"datistemplate", DB_BOOLEAN}, {"datallowconn", DB_BOOLEAN}
+};
+static const info_field_t pg_namespace[] = {
+    {"oid", DB_INTEGER}, {"nspname", DB_TEXT}, {"nspowner", DB_INTEGER}
+};
+static const info_field_t pg_tables[] = {
+    {"schemaname", DB_TEXT}, {"tablename", DB_TEXT}, {"tableowner", DB_TEXT}, {"tablespace", DB_TEXT},
+    {"hasindexes", DB_BOOLEAN}, {"hasrules", DB_BOOLEAN}, {"hastriggers", DB_BOOLEAN}, {"rowsecurity", DB_BOOLEAN}
+};
+static const info_field_t pg_stat_tables[] = {
+    {"relid", DB_INTEGER}, {"schemaname", DB_TEXT}, {"relname", DB_TEXT}, {"seq_scan", DB_BIGINT},
+    {"seq_tup_read", DB_BIGINT}, {"idx_scan", DB_BIGINT}, {"n_tup_ins", DB_BIGINT}, {"n_tup_upd", DB_BIGINT},
+    {"n_tup_del", DB_BIGINT}, {"n_live_tup", DB_BIGINT}, {"n_dead_tup", DB_BIGINT}
+};
+static const info_field_t pg_views[] = {
+    {"schemaname", DB_TEXT}, {"viewname", DB_TEXT}, {"viewowner", DB_TEXT}, {"definition", DB_TEXT}
+};
+
+/* pg_catalog's view of that name, or INFO_NONE. */
+db_info_kind_t db_pg_catalog_view(const char *name)
+{
+    if (!strcmp(name, "pg_cursors")) return INFO_PG_CURSORS;
+    if (!strcmp(name, "pg_settings")) return INFO_PG_SETTINGS;
+    if (!strcmp(name, "pg_database")) return INFO_PG_DATABASE;
+    if (!strcmp(name, "pg_namespace")) return INFO_PG_NAMESPACE;
+    if (!strcmp(name, "pg_tables")) return INFO_PG_TABLES;
+    if (!strcmp(name, "pg_views")) return INFO_PG_VIEWS;
+    if (!strcmp(name, "pg_stat_user_tables") || !strcmp(name, "pg_stat_all_tables")) return INFO_PG_STAT_TABLES;
+    return INFO_NONE;
+}
+
 db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_table_t **out)
 {
     db_column_t defs[DB_MAX_COLUMNS];
@@ -221,6 +263,13 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     case INFO_SQL_IMPLEMENTATION_INFO:
         fields = sql_implementation_info; n = sizeof(sql_implementation_info)/sizeof(*sql_implementation_info); break;
     case INFO_SQL_SIZING: fields = sql_sizing; n = sizeof(sql_sizing)/sizeof(*sql_sizing); break;
+    case INFO_PG_CURSORS: fields = pg_cursors; n = sizeof(pg_cursors)/sizeof(*pg_cursors); break;
+    case INFO_PG_SETTINGS: fields = pg_settings; n = sizeof(pg_settings)/sizeof(*pg_settings); break;
+    case INFO_PG_DATABASE: fields = pg_database; n = sizeof(pg_database)/sizeof(*pg_database); break;
+    case INFO_PG_NAMESPACE: fields = pg_namespace; n = sizeof(pg_namespace)/sizeof(*pg_namespace); break;
+    case INFO_PG_TABLES: fields = pg_tables; n = sizeof(pg_tables)/sizeof(*pg_tables); break;
+    case INFO_PG_VIEWS: fields = pg_views; n = sizeof(pg_views)/sizeof(*pg_views); break;
+    case INFO_PG_STAT_TABLES: fields = pg_stat_tables; n = sizeof(pg_stat_tables)/sizeof(*pg_stat_tables); break;
     default: return db_fail(db, DB_ERROR, 0, "invalid catalog view");
     }
     memset(defs, 0, sizeof(defs));
@@ -1435,6 +1484,164 @@ static db_status_t collation_view(db_t *db, db_table_t *view)
     return DB_OK;
 }
 
+/* A count as BIGINT (its digits in the wide form). */
+static db_value_t bigint_value(db_t *db, unsigned long n)
+{
+    db_value_t v;
+    (void)db;
+    db_value_clear(&v);
+    v.type = DB_INTEGER;
+    v.u.basic.integer = (long)(n & 0x7FFFFFFFUL);
+    if (n > 0x7FFFFFFFUL) v.u.basic.integer = (long)n;
+    db_widen(&v, DB_BIGINT);
+    return v;
+}
+
+static db_value_t boolean_value(int b)
+{
+    db_value_t v;
+    db_value_clear(&v);
+    v.type = DB_BOOLEAN;
+    v.u.basic.integer = b != 0;
+    return v;
+}
+
+/* A stable number for a name, as PostgreSQL's oids: FNV-1a, above the
+ * system's. */
+static long name_oid(const char *name)
+{
+    unsigned long h;
+    h = 2166136261UL;
+    while (*name) {
+        h ^= (unsigned char)*name++;
+        h = (h * 16777619UL) & 0xFFFFFFFFUL;
+    }
+    return (long)(16384 + h % 2000000000UL);
+}
+
+static db_status_t pg_catalog_view(db_t *db, db_table_t *view)
+{
+    db_value_t v[16];
+    db_status_t status;
+    size_t i, cursor;
+    const void *key;
+    void *entry;
+    char schema[64];
+    status = DB_OK;
+    if (view->info == INFO_PG_CURSORS) {
+        for (i = 0; i < ds_vec_size(&db->cursors) && status == DB_OK; i++) {
+            db_cursor_t *c;
+            c = *(db_cursor_t **)ds_vec_at(&db->cursors, i);
+            if (!c->open) continue;
+            v[0] = text_value(c->name);
+            if (c->query) v[1] = text_value(c->query);
+            else db_value_clear(&v[1]);
+            v[2] = boolean_value(c->hold);
+            v[3] = boolean_value(0);
+            v[4] = boolean_value(c->scroll);
+            db_value_clear(&v[5]);
+            status = append(db, view, v);
+        }
+        return status;
+    }
+    if (view->info == INFO_PG_SETTINGS) {
+        for (i = 0; i < DB_SETTING_COUNT && status == DB_OK; i++) {
+            char text[32], boot[32];
+            long saved;
+            db_setting_text(db, (int)i, text, sizeof(text));
+            saved = db->settings[i];
+            db->settings[i] = db_setting_default((int)i);
+            db_setting_text(db, (int)i, boot, sizeof(boot));
+            db->settings[i] = saved;
+            v[0] = text_value(db_setting_name((int)i));
+            v[1] = text_value(text);
+            db_value_clear(&v[2]);
+            v[3] = text_value("Write-Ahead Log");
+            v[4] = text_value(db_setting_description((int)i));
+            v[5] = text_value("user");
+            v[6] = text_value(!strcmp(boot, "on") || !strcmp(boot, "off") ? "bool" : "integer");
+            v[7] = text_value(!strcmp(text, boot) ? "default" : "session");
+            db_value_clear(&v[8]);
+            db_value_clear(&v[9]);
+            v[10] = text_value(boot);
+            v[11] = text_value(boot);
+            status = append(db, view, v);
+        }
+        return status;
+    }
+    if (view->info == INFO_PG_DATABASE) {
+        v[0] = integer_value(16384);
+        v[1] = text_value("dsadb");
+        v[2] = integer_value(10);
+        v[3] = integer_value(6);
+        v[4] = text_value("C");
+        v[5] = text_value("C");
+        v[6] = boolean_value(0);
+        v[7] = boolean_value(1);
+        return append(db, view, v);
+    }
+    if (view->info == INFO_PG_NAMESPACE) {
+        static const char *const fixed[] = {"pg_catalog", "information_schema", "public"};
+        static const long numbers[] = {11, 13183, 2200};
+        for (i = 0; i < 3 && status == DB_OK; i++) {
+            v[0] = integer_value(numbers[i]);
+            v[1] = text_value(fixed[i]);
+            v[2] = integer_value(10);
+            status = append(db, view, v);
+        }
+    }
+    cursor = 0;
+    while (status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        db_table_t *table;
+        table = *(db_table_t **)entry;
+        if (db_history_name(table->name) || table->name[0] == '.') continue;
+        if (!db_is_schema(table) && !db_auth_visible(db, table)) continue;
+        if (table->temporary && !strncmp(table->name, "dsadb cursor ", 13)) continue;
+        if (view->info == INFO_PG_NAMESPACE) {
+            if (!db_is_schema(table)) continue;
+            v[0] = integer_value(name_oid(table->name));
+            v[1] = text_value(table->name);
+            v[1].u.basic.text.size = strlen(table->name) - 1;
+            v[2] = integer_value(10);
+            status = append(db, view, v);
+            continue;
+        }
+        if (db_is_schema(table) || db_is_function(table) || db_is_trigger(table) || db_is_assertion(table) ||
+            db_is_domain(table) || db_is_module(table) || table->sequence || table->info)
+            continue;
+        if ((view->info == INFO_PG_VIEWS) != (table->view_text != NULL)) continue;
+        if (view->info == INFO_PG_STAT_TABLES) {
+            if (table->temporary) continue;
+            v[0] = integer_value(name_oid(table->name));
+            v[1] = schema_value(table->name, schema);
+            v[2] = text_value(db_bare_name(table->name));
+            v[3] = bigint_value(db, table->stat_scans);
+            v[4] = bigint_value(db, table->stat_scanned);
+            v[5] = bigint_value(db, table->stat_index_scans);
+            v[6] = bigint_value(db, table->stat_inserted);
+            v[7] = bigint_value(db, table->stat_updated);
+            v[8] = bigint_value(db, table->stat_deleted);
+            v[9] = bigint_value(db, (unsigned long)(ds_vec_size(&table->rows) - table->holes));
+            v[10] = bigint_value(db, (unsigned long)table->holes);
+            status = append(db, view, v);
+            continue;
+        }
+        v[0] = schema_value(table->name, schema);
+        v[1] = text_value(db_bare_name(table->name));
+        v[2] = text_value(db_current_user(db));
+        if (view->info == INFO_PG_VIEWS) v[3] = text_value(table->view_text);
+        else {
+            db_value_clear(&v[3]);
+            v[4] = boolean_value(db_has_primary(table) || ds_vec_size(&table->indexes) || ds_vec_size(&table->uniques));
+            v[5] = boolean_value(0);
+            v[6] = boolean_value(0);
+            v[7] = boolean_value(0);
+        }
+        status = append(db, view, v);
+    }
+    return status;
+}
+
 db_status_t db_info_refresh(db_t *db, db_table_t *view)
 {
     db_value_t v[32];
@@ -1453,6 +1660,7 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
     if (view->info >= INFO_SQL_FEATURES && view->info <= INFO_SQL_SIZING) return conformance_view(db, view);
     if (view->info == INFO_COMMENTS) return db_comment_each(db, comment_row, view);
     if (view->info >= INFO_COLLATIONS && view->info <= INFO_COLLATION_APPLICABILITY) return collation_view(db, view);
+    if (view->info >= INFO_PG_CURSORS) return pg_catalog_view(db, view);
     v[0] = text_value("dsadb");
     v[1] = text_value("public");
     if (view->info == INFO_SCHEMATA) {

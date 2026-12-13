@@ -6,6 +6,7 @@ enum token_kind {
     TK_LPAREN, TK_RPAREN, TK_DOT, TK_COMMA, TK_SEMI, TK_PIPE, TK_PLUS, TK_MINUS,
     TK_STAR, TK_SLASH, TK_PERCENT, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE, TK_LBRACKET, TK_RBRACKET,
     TK_COLON, TK_AT, TK_ATAT,
+    TK_TILDE, TK_TILDE_STAR, TK_NOT_TILDE, TK_NOT_TILDE_STAR,   /* ~ ~* !~ !~* */
     TK_L2, TK_SPACESHIP, TK_NEG_IP, TK_L1   /* <-> <=> <#> <+> */
 };
 
@@ -584,7 +585,15 @@ static void advance(parser_t *p)
         case '!':
             if (p->position < p->size && p->sql[p->position] == '=') {
                 p->token = TK_NE; p->position++;
+            } else if (p->position < p->size && p->sql[p->position] == '~') {
+                p->position++;
+                p->token = TK_NOT_TILDE;
+                if (p->position < p->size && p->sql[p->position] == '*') { p->token = TK_NOT_TILDE_STAR; p->position++; }
             } else parse_fail(p, DB_SYNTAX, "expected !=");
+            break;
+        case '~':
+            p->token = TK_TILDE;
+            if (p->position < p->size && p->sql[p->position] == '*') { p->token = TK_TILDE_STAR; p->position++; }
             break;
         default: parse_fail(p, DB_SYNTAX, "unsupported SQL character"); break;
         }
@@ -970,6 +979,15 @@ static char *qualified_name(parser_t *p, db_info_kind_t *info, int *qualified)
     if (!strcmp(first, "public") || !strcmp(first, "module")) return second;
     if (!strcmp(first, "information_schema")) {
         info_view(p, second, info);
+        return second;
+    }
+    if (!strcmp(first, "pg_catalog")) {
+        /* PostgreSQL's catalog: the views drivers read. */
+        db_info_kind_t kind;
+        kind = db_pg_catalog_view(second);
+        if (kind == INFO_NONE) { parse_fail(p, DB_NOT_FOUND, "unknown pg_catalog view"); return NULL; }
+        if (!info) { parse_fail(p, DB_TYPE, "pg_catalog is read-only"); return NULL; }
+        *info = kind;
         return second;
     }
     if (!db_schema_exists(p->stmt->db, first, strlen(first))) {
@@ -1936,6 +1954,10 @@ static int compat_call(parser_t *p, db_expr_t *expr)
         { "char", 1, "CHR(\"$1\")" },
         { "database", 0, "CURRENT_SCHEMA" }, { "schema", 0, "CURRENT_SCHEMA" },
         { "version", 0, "'DSA DB " DB_VERSION "'" },
+        { "current_database", 0, "'dsadb'" }, { "current_catalog", 0, "'dsadb'" },
+        { "pg_backend_pid", 0, "0" },
+        { "pg_table_is_visible", 1, "CASE WHEN \"$1\" IS NULL THEN NULL ELSE TRUE END" },
+        { "pg_get_userbyid", 1, "CASE WHEN \"$1\" IS NULL THEN NULL ELSE 'dsadb' END" },
         { "curdate", 0, "CURRENT_DATE" },
         { "curtime", 0, "LOCALTIME" },
         { "getdate", 0, "LOCALTIMESTAMP" }, { "sysdatetime", 0, "LOCALTIMESTAMP" },
@@ -4158,6 +4180,35 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
             parent->left = left;
             cast_target(p, parent, 0);
             left = parent;
+            continue;
+        }
+        if (!negative && minimum <= 40 && (p->token == TK_TILDE || p->token == TK_TILDE_STAR ||
+                                           p->token == TK_NOT_TILDE || p->token == TK_NOT_TILDE_STAR)) {
+            /* PostgreSQL's text ~ pattern, ~* (any case), !~ and !~*: a
+             * regular expression match, as LIKE_REGEX's. */
+            int token;
+            db_expr_t *flag;
+            token = p->token;
+            offset = p->start;
+            advance(p);
+            parent = node(p, OP_LIKE_REGEX, offset);
+            if (!parent) break;
+            tail = NULL;
+            add_arg(parent, &tail, left);
+            add_arg(parent, &tail, expression(p, 41));
+            flag = default_operand(p, 1, 0);
+            if (flag && (token == TK_TILDE_STAR || token == TK_NOT_TILDE_STAR)) {
+                flag->value.u.basic.text.data = "i";
+                flag->value.u.basic.text.size = 1;
+            }
+            add_arg(parent, &tail, flag);
+            left = parent;
+            if (token == TK_NOT_TILDE || token == TK_NOT_TILDE_STAR) {
+                parent = node(p, OP_NOT, offset);
+                if (!parent) break;
+                parent->left = left;
+                left = parent;
+            }
             continue;
         }
         if (!negative && minimum <= 80 && keyword(p, "at")) {
@@ -19720,6 +19771,7 @@ static void show_statement(parser_t *p)
 {
     text_buffer_t b, where;
     char *text;
+    char report_buffer[32];
     int describe;
     memset(&b, 0, sizeof(b));
     memset(&where, 0, sizeof(where));
@@ -19880,6 +19932,25 @@ static void show_statement(parser_t *p)
         text_put(&b, db_setting_name(which));
         text_put(&b, "') AS ");
         text_put(&b, db_setting_name(which));
+    } else if ((p->token == TK_NAME && !p->quoted &&
+                db_setting_report(p->stmt->db, p->sql + p->start, p->end - p->start, report_buffer)) ||
+               (keyword(p, "time") && followed_by(p, TK_END, "zone"))) {
+        /* PostgreSQL's reports: SHOW server_version_num, TimeZone, ... */
+        char name[40];
+        size_t n, i;
+        if (keyword(p, "time")) {
+            advance(p);
+            strcpy(name, "timezone");
+        } else {
+            n = p->end - p->start < sizeof(name) - 1 ? p->end - p->start : sizeof(name) - 1;
+            for (i = 0; i < n; i++) name[i] = (char)lower_ascii((unsigned char)p->sql[p->start + i]);
+            name[n] = '\0';
+        }
+        advance(p);
+        text_put(&b, "SELECT current_setting('");
+        text_put(&b, name);
+        text_put(&b, "') AS ");
+        text_put(&b, name);
     } else if (take_keyword(p, "transaction")) {
         expect_keyword(p, "isolation");
         expect_keyword(p, "level");

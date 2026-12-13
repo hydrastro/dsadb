@@ -120,6 +120,44 @@ Concurrent transactions therefore come first in phase 2.
 - Commits continue the store's last page (format 2 of live pages); CRC-32
   eight bytes a step.
 
+1.3 began phase 2 with what drivers and tools ask for: PostgreSQL's
+regular expression operators, a first `pg_catalog` (`pg_settings`,
+`pg_cursors`, `pg_database`, `pg_namespace`, `pg_tables`, `pg_views`),
+per-table statistics (`pg_stat_user_tables`), PostgreSQL's reports in
+`SHOW`, `statement_timeout`, and in the server LISTEN/NOTIFY and
+server-side cursors. Still open in phase 2: concurrent transactions,
+`pg_class`/`pg_attribute`/`pg_type` with the `::regclass` and
+`OPERATOR(...)` syntax psql's `\d` uses, per-statement statistics, and
+statistics with join order.
+
+## Design: concurrent transactions
+
+pgbench's TPC-B measures the gap: with four clients PostgreSQL ran 3,105
+transactions per second and the server 2,176, as each transaction block
+holds the database through its client's round trips. Why the obvious
+shortcuts fail, and what will work:
+
+- Table locks (strict 2PL at table granularity) would let disjoint
+  transactions overlap, but TPC-B writes the same four tables in every
+  transaction: nothing would overlap.
+- Snapshot readers over in-place rows (undo images as an overlay) break
+  on indexes: an updated key is already in the index, its old key gone.
+- Row versions are the way. Each row slot gets the transaction that
+  created it and the one that replaced or deleted it; a snapshot sees a
+  version created by a transaction committed before it and not yet
+  replaced by one; an update appends a version; indexes keep entries for
+  every version until VACUUM removes the dead ones. Writers of the same
+  row: the first to commit wins and the other gets 40001 (snapshot
+  isolation with first-committer-wins, the course's "TS multi under SI"),
+  or waits on a row lock, with a wait-for graph to find deadlocks (40P01).
+- The log must stop naming row slots by position: two open transactions
+  append slots in interleaved order, and a commit's inserts are no
+  longer a contiguous run at the table's end. Commits will name rows by
+  their row ids, and replay will place them.
+- Serializable on top: SI's anomalies (write skew) need read-set
+  tracking (SSI) or the server's serial mode, which stays available as a
+  setting (`SET concurrency = serial | snapshot`).
+
 ## Acceptance gates
 
 Every feature ships with differential tests against an engine without it

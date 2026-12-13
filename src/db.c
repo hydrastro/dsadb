@@ -1638,12 +1638,33 @@ void db_set_progress_handler(db_t *db, size_t interval, db_progress_fn callback,
     db->progress = interval ? callback : NULL;
     db->progress_user = user;
     db->progress_remaining = db->progress_interval = interval;
+    db_progress_reconfigure(db);
+}
+
+/* Interrupt checks run for the progress handler, or for a statement
+ * timeout every 4096 steps. */
+void db_progress_reconfigure(db_t *db)
+{
+    if (db->progress) return;
+    db->progress_interval = db->settings[DB_SETTING_STATEMENT_TIMEOUT] > 0 ? 4096 : 0;
+    if (!db->progress_remaining || db->progress_remaining > db->progress_interval)
+        db->progress_remaining = db->progress_interval;
 }
 
 int db_progress_stop(db_t *db)
 {
+    long limit;
     db->progress_remaining = db->progress_interval;
-    if (!db->progress(db->progress_user)) return 0;
+    limit = db->settings[DB_SETTING_STATEMENT_TIMEOUT];
+    if (limit > 0) {
+        unsigned long used;
+        used = (unsigned long)clock() - db->statement_started;
+        if ((double)used * 1000.0 / CLOCKS_PER_SEC >= (double)limit) {
+            db_fail_state(db, "57014", DB_CANCELLED, 0, "canceling statement due to statement timeout");
+            return 1;
+        }
+    }
+    if (!db->progress || !db->progress(db->progress_user)) return 0;
     db_fail(db, DB_CANCELLED, 0, "progress handler interrupted execution");
     return 1;
 }
@@ -5794,7 +5815,14 @@ static db_status_t write_changes(db_stmt_t *stmt)
             return status;
         }
     }
-    if (record == &entry) db_release_change(db, record, 1);
+    if (record == &entry) {
+        /* An update in place leaves no edits: the statement's count. */
+        if (status == DB_OK && record->table && (record->kind == ST_UPDATE || record->kind == ST_DELETE)) {
+            if (record->kind == ST_UPDATE) record->table->stat_updated += stmt->changes;
+            else record->table->stat_deleted += stmt->changes;
+        } else if (status == DB_OK) db_count_change(record);
+        db_release_change(db, record, 1);
+    }
     if ((db->live != NULL || references || overlaps || portion || versions) && !db->transaction) {
         status = db_finish_transaction(db);
         if (status != DB_OK) db_undo_to(db, 0);
@@ -7687,12 +7715,43 @@ static db_status_t execute_profiled(db_stmt_t *stmt);
 
 /* A statement outside a transaction is a transaction of its own: system
  * versioning reads its time again. */
+/* pg_stat_user_tables: how a statement reads its tables, by an index
+ * (a key, range or probe) or by scanning. */
+static void count_reads(db_stmt_t *stmt)
+{
+    size_t i;
+    if (stmt->table && !stmt->table->info && (stmt->kind == ST_SELECT || stmt->kind == ST_UPDATE ||
+                                               stmt->kind == ST_DELETE)) {
+        if (stmt->lookup || stmt->lookup_row_id || stmt->range_index || stmt->key_range || stmt->lower_id ||
+            stmt->upper_id)
+            stmt->table->stat_index_scans++;
+        else {
+            stmt->table->stat_scans++;
+            stmt->table->stat_scanned += ds_vec_size(&stmt->table->rows) - stmt->table->holes;
+        }
+    }
+    for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
+        db_join_t *join;
+        join = (db_join_t *)ds_vec_at(&stmt->joins, i);
+        if (!join->table || join->table->info) continue;
+        if (join->probe != DB_NONE || join->hash_column != DB_NONE) join->table->stat_index_scans++;
+        else join->table->stat_scans++;
+    }
+}
+
 db_status_t db_execute(db_stmt_t *stmt)
 {
     db_status_t status;
     db_cursor_t *moved;
     size_t position;
     if (!stmt) return execute_statement(stmt);
+    if (!stmt->db->function_depth && (stmt->db->progress_interval || stmt->db->settings[DB_SETTING_STATEMENT_TIMEOUT])) {
+        /* statement_timeout counts from here (clock() only when it is set:
+         * it is a system call). */
+        if (stmt->db->settings[DB_SETTING_STATEMENT_TIMEOUT]) stmt->db->statement_started = (unsigned long)clock();
+        db_progress_reconfigure(stmt->db);
+    }
+    count_reads(stmt);
     moved = NULL;
     position = 0;
     if (stmt->cursor_fetch || stmt->current_of) {

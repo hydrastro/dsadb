@@ -1,4 +1,4 @@
-# DSA DB 1.2.0
+# DSA DB 1.3.0
 
 An embedded relational database in strict C89, built on
 [hydrastro/dsa](https://github.com/hydrastro/dsa): one library that keeps
@@ -67,6 +67,33 @@ shared snapshot for parallel reads. For remote hosts, see the [network
 benchmark guide](bench/network/README.md).
 
 ## Features
+
+### What PostgreSQL's drivers and tools ask for
+
+- `text ~ pattern`, `~*` (any case), `!~` and `!~*`: PostgreSQL's
+  regular expression matches (`LIKE_REGEX`'s engine).
+- `pg_catalog.pg_settings`, `pg_cursors`, `pg_database`, `pg_namespace`,
+  `pg_tables`, `pg_views` and `pg_stat_user_tables` (also
+  `pg_stat_all_tables`): the views drivers and tools read, read-only.
+  `pg_stat_user_tables` counts, per table since the database opened,
+  reads by scan (`seq_scan`, `seq_tup_read`) and by index (`idx_scan`),
+  the rows committed by INSERT, UPDATE and DELETE (`n_tup_ins`,
+  `n_tup_upd`, `n_tup_del`; a rollback's are not counted), and the live
+  and dead rows.
+- `SHOW` and `current_setting` answer PostgreSQL's reports:
+  `server_version`, `server_version_num`, `TimeZone` (the session's,
+  also `SHOW TIME ZONE`), `DateStyle`, `standard_conforming_strings`,
+  `client_encoding`, `transaction_isolation`, `max_identifier_length`
+  and the like. `current_database()`, `pg_backend_pid()`,
+  `pg_table_is_visible()` and `pg_get_userbyid()` exist.
+- `SET statement_timeout = ms`: a statement that runs longer (in
+  processor time) is cancelled with SQLSTATE 57014 and the next one runs.
+- Over the server: `LISTEN channel`, `UNLISTEN channel | *` and `NOTIFY
+  channel [, 'payload']`, delivered at once outside a transaction block,
+  at its COMMIT inside one and never after ROLLBACK; server-side cursors
+  (psycopg's named cursors): a `DECLARE` opens its cursor as
+  PostgreSQL's does, a cursor's columns are described like a portal's,
+  and its query takes `$n` parameters.
 
 ### A server: PostgreSQL's protocol (`dsadb --serve`)
 

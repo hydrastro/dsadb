@@ -258,8 +258,12 @@ typedef enum db_info_kind {
     INFO_ROUTINE_PRIVILEGES, INFO_ROLE_TABLE_GRANTS, INFO_APPLICABLE_ROLES, INFO_ENABLED_ROLES,
     INFO_ADMINISTRABLE_ROLES, INFO_MODULES, INFO_COMMENTS,
     INFO_COLLATIONS, INFO_CHARACTER_SETS, INFO_COLLATION_APPLICABILITY,
-    INFO_SQL_FEATURES, INFO_SQL_PARTS, INFO_SQL_IMPLEMENTATION_INFO, INFO_SQL_SIZING
+    INFO_SQL_FEATURES, INFO_SQL_PARTS, INFO_SQL_IMPLEMENTATION_INFO, INFO_SQL_SIZING,
+    /* pg_catalog's views that drivers read (information_schema.c). */
+    INFO_PG_CURSORS, INFO_PG_SETTINGS, INFO_PG_DATABASE, INFO_PG_NAMESPACE, INFO_PG_TABLES, INFO_PG_VIEWS,
+    INFO_PG_STAT_TABLES
 } db_info_kind_t;
+db_info_kind_t db_pg_catalog_view(const char *name);
 
 /* A sequence generator (SQL:2023 T176), standalone or behind an identity
  * column (T174). Numbers are BIGINT values; next values are not undone by
@@ -327,6 +331,9 @@ typedef struct db_keymap {
 
 typedef struct db_table {
     db_info_kind_t info;
+    /* pg_stat_user_tables: reads by scan and by index since open, rows
+     * read by scans, and the committed rows inserted, updated, deleted. */
+    unsigned long stat_scans, stat_index_scans, stat_scanned, stat_inserted, stat_updated, stat_deleted;
     char *name;
     ds_vec_t columns;
     size_t star_columns;           /* When set, * lists only the first ones (CONNECT BY's). */
@@ -1378,6 +1385,7 @@ enum {
     DB_SETTING_SYNCHRONOUS_COMMIT,
     DB_SETTING_CHECKPOINT_PAGES,
     DB_SETTING_WAL_WRITER_DELAY,
+    DB_SETTING_STATEMENT_TIMEOUT,
     DB_SETTING_COUNT
 };
 unsigned long db_crc32(unsigned long crc, const void *data, size_t size);
@@ -1389,6 +1397,7 @@ long db_setting_default(int which);
 int db_setting_parse(int which, const char *text, size_t size, long *out);
 void db_setting_text(const db_t *db, int which, char *out, size_t room);
 void db_setting_assign(db_t *db, int which, long value, int local);
+const char *db_setting_report(const db_t *db, const char *name, size_t size, char *buffer);
 void db_sessions_close(db_t *db);
 void db_settings_end(db_t *db, int committed);
 
@@ -1439,6 +1448,8 @@ struct db {
     /* db_set_group_commit: commits that would sync leave it owed, for
      * db_sync to pay once for all of them. */
     int group_commit, sync_owed;
+    /* statement_timeout: when the running statement started (clock()). */
+    unsigned long statement_started;
     /* The settings this transaction changed (bits by setting): their
      * values when it started, and the values a commit keeps (SET; SET
      * LOCAL's end with the transaction). */
@@ -2411,7 +2422,9 @@ void *db_arena_alloc(db_stmt_t *stmt, size_t size);
 char *db_arena_copy(db_stmt_t *stmt, const char *text, size_t size);
 
 int db_progress_stop(db_t *db);
-#define DB_INTERRUPTED(db) ((db)->progress && --(db)->progress_remaining == 0 && db_progress_stop(db))
+#define DB_INTERRUPTED(db) ((db)->progress_interval && --(db)->progress_remaining == 0 && db_progress_stop(db))
+void db_progress_reconfigure(db_t *db);
+void db_count_change(const db_change_t *entry);
 db_status_t db_prepare_profile(db_stmt_t *s);
 /* Window functions (window.c). */
 int db_window_function(const char *name, db_window_fn_t *fn, size_t *lo, size_t *hi);

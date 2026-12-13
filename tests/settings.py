@@ -59,7 +59,7 @@ def scoping(dsadb):
     check(show(db, "checkpoint_pages"), "1024", "default")
     check(show(db, "wal_writer_delay"), "200", "default")
     check(db.execute("SHOW ALL")[0][:2], ("checkpoint_pages", "1024"), "SHOW ALL")
-    check(len(db.execute("SHOW ALL")), 3, "SHOW ALL rows")
+    check(len(db.execute("SHOW ALL")), 4, "SHOW ALL rows")
     for value, text in (("off", "off"), ("'on'", "on"), ("false", "off"), ("1", "on"), ("no", "off"),
                         ("TRUE", "on"), ("\"off\"", "off")):
         db.execute("SET synchronous_commit = " + value)
@@ -127,6 +127,15 @@ def scoping(dsadb):
     check(db.execute(statement), [("8",)], "before")
     db.execute("SET checkpoint_pages = 12")
     check(db.execute(statement), [("12",)], "after")
+    # statement_timeout cancels a statement that runs too long (57014);
+    # the next one runs.
+    check(show(db, "statement_timeout"), "0", "no timeout")
+    db.execute("SET statement_timeout = 50")
+    fails(db, "SELECT count(*) FROM generate_series(1, 300000000) AS g(x) WHERE x % 7 = 3", "57014", dsadb)
+    check(db.execute("SELECT 1"), [(1,)], "after the timeout")
+    db.execute("RESET statement_timeout")
+    check(db.execute("SELECT count(*) FROM generate_series(1, 1000) AS g(x) WHERE x % 7 = 3"), [(143,)],
+          "no timeout again")
     # Settings belong to the connection.
     other = dsadb.connect()
     check(show(other, "checkpoint_pages"), "1024", "per connection")
