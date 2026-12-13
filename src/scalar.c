@@ -268,6 +268,22 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
                DB_DECIMAL;
         return DB_OK;
     }
+    if (op == OP_ANY_ARRAY || op == OP_ALL_ARRAY) {
+        actual = (int)args[1].u.basic.integer;
+        if (actual != DB_NULL && actual != DB_UNKNOWN && !db_is_collection(actual)) goto mismatch;
+        *out = DB_BOOLEAN;
+        return DB_OK;
+    }
+    if (op == OP_SET_CONFIG) {
+        /* pg_dump's set_config('search_path', '', false): names here are
+         * qualified anyway, so the setting changes nothing; its value. */
+        for (i = 0; i < 2; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
+        }
+        *out = DB_TEXT;
+        return DB_OK;
+    }
     if (op == OP_RANDOM || op == OP_UUID || op == OP_MD5 || op == OP_SHA256 || op == OP_SHA1 || op == OP_CRC32) {
         if (op != OP_RANDOM && op != OP_UUID) {
             actual = (int)args->u.basic.integer;
@@ -484,6 +500,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
             /* A collection casts to a collection of its kind, element by
              * element (6.13). */
             if (actual != DB_NULL && actual != DB_UNKNOWN &&
+                !(actual == DB_TEXT && db_is_collection(ins->value.type)) &&
                 (!db_is_collection(ins->value.type) || !db_is_collection(actual) ||
                  db_is_array(actual) != db_is_array(ins->value.type)))
                 goto mismatch;
@@ -1197,11 +1214,49 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         return DB_OK;
     }
     if (op == OP_SAMPLE) return sample(stmt, ins, args, out);
+    if (op == OP_ANY_ARRAY || op == OP_ALL_ARRAY) {
+        /* Each element compared: ANY true on a true one, ALL false on a
+         * false one; else unknown if a comparison was, else ALL's true
+         * and ANY's false (an empty array's too). */
+        db_value_t *elements, test;
+        size_t count;
+        int wanted, unknown;
+        db_status_t status;
+        if (args[1].type == DB_NULL) return DB_OK;
+        status = db_collection_unpack(db, &args[1], &elements, &count);
+        if (status != DB_OK) return status;
+        wanted = op == OP_ANY_ARRAY;
+        unknown = 0;
+        for (i = 0; i < count; i++) {
+            db_value_clear(&test);
+            if (args[0].type == DB_NULL || elements[i].type == DB_NULL) unknown = 1;
+            else {
+                status = db_apply(db, (db_op_t)ins->value.u.basic.integer, args, &elements[i], ins->offset, &test);
+                if (status != DB_OK) break;
+                if (test.type == DB_NULL) unknown = 1;
+                else if (test.u.basic.integer == wanted) break;
+            }
+        }
+        db_free(db, elements);
+        if (status != DB_OK) return status;
+        if (i < count) {
+            out->type = DB_BOOLEAN;
+            out->u.basic.integer = wanted;
+        } else if (!unknown) {
+            out->type = DB_BOOLEAN;
+            out->u.basic.integer = !wanted;
+        }
+        return DB_OK;
+    }
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
     if (op >= OP_LIKE_REGEX && op <= OP_TRANSLATE_REGEX) return db_regex_function(stmt, ins, args, out);
     if (op >= OP_SQRT && op <= OP_PI) return db_math_function(db, ins, args, out);
     if (op == OP_RANDOM || op == OP_UUID || op == OP_MD5 || op == OP_SHA256 || op == OP_SHA1 || op == OP_CRC32)
         return db_digest_function(stmt, ins, args, out);
+    if (op == OP_SET_CONFIG) {
+        *out = args[1];
+        return DB_OK;
+    }
     if (op >= OP_TO_CHAR && op <= OP_TO_HEX) return db_format_function(stmt, ins, args, out);
     if (op == OP_PAIR) {
         out->type = (db_type_t)DB_PAIR;

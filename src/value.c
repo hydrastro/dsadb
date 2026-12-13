@@ -146,10 +146,11 @@ db_status_t db_untyped_value(db_t *db, const db_value_t *text, int type, db_valu
     column.type = type;
     if (db_zoneless(type) == DB_TIME || db_zoneless(type) == DB_TIMESTAMP) column.precision = 6;
     if (db_is_interval(type)) {
-        /* A bare interval, reading '1 day 2 hours' as well. */
+        /* A bare interval, reading '1 day 2 hours' as well, whole: the
+         * column's own fields apply as the value is assigned. */
         column.scale = 6;
-        if (type == db_interval_class(DB_QUALIFIER(DB_FIELD_YEAR, DB_FIELD_MONTH)))
-            column.precision = DB_QUALIFIER(DB_FIELD_YEAR, DB_FIELD_MONTH);
+        column.precision = type == db_interval_class(DB_QUALIFIER(DB_FIELD_YEAR, DB_FIELD_MONTH)) ?
+                           DB_QUALIFIER(DB_FIELD_YEAR, DB_FIELD_MONTH) : DB_QUALIFIER(DB_FIELD_DAY, DB_FIELD_SECOND);
     }
     status = db_statement_new(db, &scratch);
     if (status != DB_OK) return status;

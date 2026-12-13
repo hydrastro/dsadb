@@ -414,8 +414,10 @@ static db_status_t change_type(db_t *db, db_table_t *t, db_column_change_t *c, c
         return db_fail(db, DB_CONSTRAINT, 0, "column is used by a period");
     if (db_column_referenced(db, t, cell))
         return db_fail(db, DB_CONSTRAINT, 0, "column is used by a FOREIGN KEY constraint");
-    if (col->clock_default && db_zoneless(definition->type) != db_zoneless(col->type))
+    if (col->clock_default == 1 && db_zoneless(definition->type) != db_zoneless(col->type))
         return db_fail(db, DB_TYPE, 0, "current time default must match column type");
+    if (db_sequence_default(col) && !db_is_numeric(definition->type))
+        return db_fail(db, DB_TYPE, 0, "a sequence default needs a numeric column");
     next = *col;
     next.type = definition->type;
     next.char_limit = definition->char_limit;
@@ -567,9 +569,21 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
         if (width == DB_MAX_COLUMNS) { db_free(db, c); return db_fail(db, DB_LIMIT, 0, "column limit exceeded"); }
         c->column = *definition;
         db_value_clear(&c->column.default_value);
-        c->column.domain = NULL;
+        c->column.domain = c->column.sequence = NULL;
         c->column.name = db_copy(db, definition->name, strlen(definition->name));
         status = c->column.name ? DB_OK : db_alloc_error(db);
+        if (status == DB_OK && db_sequence_default(definition)) {
+            /* Each existing row would draw a number the log cannot replay. */
+            if (ds_vec_size(&t->rows) != t->holes)
+                status = db_fail(db, DB_CONSTRAINT, 0, "a sequence default cannot fill existing rows: "
+                                 "add the column, fill it with UPDATE, then SET DEFAULT");
+            else if (!db_is_numeric(definition->type))
+                status = db_fail(db, DB_TYPE, 0, "a sequence default needs a numeric column");
+            else {
+                c->column.sequence = db_copy(db, definition->sequence, strlen(definition->sequence));
+                if (!c->column.sequence) status = db_alloc_error(db);
+            }
+        }
         if (status == DB_OK && definition->domain) {
             c->column.domain = db_copy(db, definition->domain, strlen(definition->domain));
             /* A domain's default is borrowed from the domain's entry. */
@@ -588,6 +602,7 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
         if (status != DB_OK) {
             db_free(db, c->column.name);
             db_free(db, c->column.domain);
+            db_free(db, c->column.sequence);
             if (!c->column.domain_default) db_value_release(db, &c->column.default_value);
             db_free(db, c);
             return status;
@@ -640,24 +655,47 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
         c->column = *col;
         if (action == 1) {
             db_value_t value;
+            char *sequence;
             db_value_clear(&value);
             status = DB_OK;
-            if (definition->clock_default && definition->type == DB_TEXT) {
+            sequence = NULL;
+            if (db_sequence_default(definition)) {
+                if (!db_is_numeric(col->type)) status = db_fail(db, DB_TYPE, 0, "a sequence default needs a numeric column");
+                else {
+                    sequence = db_copy(db, definition->sequence, strlen(definition->sequence));
+                    if (!sequence) status = db_alloc_error(db);
+                }
+            } else if (definition->clock_default && definition->type == DB_TEXT) {
                 if (col->type != DB_TEXT || (col->char_limit > 0 && col->char_limit < 36))
                     status = db_fail(db, DB_TYPE, 0, "a UUID default needs a character column of 36 or more");
             } else if (definition->clock_default && definition->type != col->type &&
                 db_zoneless(col->type) != definition->type)
                 status = db_fail(db, DB_TYPE, 0, "current time default must match column type");
-            if (status == DB_OK && !definition->clock_default)
+            if (status == DB_OK && !definition->clock_default && db_is_collection(col->type) &&
+                definition->default_value.type == DB_TEXT) {
+                /* SET DEFAULT '{a,b}': PostgreSQL's array literal. */
+                db_stmt_t *scratch;
+                db_value_t parsed;
+                status = db_statement_new(db, &scratch);
+                if (status == DB_OK) {
+                    status = db_collection_literal(scratch, col, definition->default_value.u.basic.text.data,
+                                                   definition->default_value.u.basic.text.size, &parsed);
+                    if (status == DB_OK) status = db_copy_cell(db, col, &parsed, &value);
+                    db_finalize(scratch);
+                }
+            } else if (status == DB_OK && !definition->clock_default)
                 status = db_copy_cell(db, col, &definition->default_value, &value);
-            if (status != DB_OK) { db_free(db, c); return status; }
+            if (status != DB_OK) { db_free(db, sequence); db_free(db, c); return status; }
             col->default_value = value;
             col->has_default = 1;
             col->domain_default = 0;
             col->clock_default = definition->clock_default;
+            /* The replaced sequence stays with the change (c->column). */
+            col->sequence = sequence;
         } else if (action == 2) {
             db_value_clear(&col->default_value);
             col->has_default = col->clock_default = col->domain_default = 0;
+            col->sequence = NULL;
             /* A column of a domain falls back to the domain's default. */
             db_domain_inherit(db, col);
         } else if (action == 3) {
@@ -724,6 +762,9 @@ void db_undo_columns(db_t *db, db_change_t *change)
         col = (db_column_t *)ds_vec_at(&t->columns, c->index);
         if (!col->domain_default && col->default_value.u.basic.text.data != c->column.default_value.u.basic.text.data)
             db_value_release(db, &col->default_value);
+        /* SET DEFAULT's sequence, not the one the column had. */
+        if (db_sequence_default(col) && (!db_sequence_default(&c->column) || col->sequence != c->column.sequence))
+            db_free(db, col->sequence);
         *col = c->column;
         c->column.default_value.type = DB_NULL;
     }
@@ -756,6 +797,7 @@ void db_finish_columns(db_t *db, db_change_t *change, int commit)
                 free_rows(db, &c->rows, added_width - 1, 0);
                 db_free(db, c->column.name);
                 db_free(db, c->column.domain);
+                if (db_sequence_default(&c->column)) db_free(db, c->column.sequence);
                 if (!c->column.domain_default) db_value_release(db, &c->column.default_value);
             }
         } else {
@@ -764,13 +806,15 @@ void db_finish_columns(db_t *db, db_change_t *change, int commit)
                 free_rows(db, &c->rows, c->index, 0);
                 db_free(db, c->column.name);
                 db_free(db, c->column.domain);
+                if (db_sequence_default(&c->column)) db_free(db, c->column.sequence);
                 if (!c->column.domain_default) db_value_release(db, &c->column.default_value);
             } else free_rows(db, &c->rows, 0, 1);
         }
         ds_vec_destroy(&c->columns);
-    } else if (commit && (c->action == 1 || c->action == 2) && !c->column.domain_default) {
+    } else if (commit && (c->action == 1 || c->action == 2)) {
         /* The replaced or dropped default now belongs to the change alone. */
-        db_value_release(db, &c->column.default_value);
+        if (!c->column.domain_default) db_value_release(db, &c->column.default_value);
+        if (db_sequence_default(&c->column)) db_free(db, c->column.sequence);
     } else if (c->action == 6) db_free(db, c->generated.text);
     db_free(db, c);
     change->shape = NULL;

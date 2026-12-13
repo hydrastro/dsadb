@@ -120,6 +120,11 @@ typedef struct db_column {
      * of the domain replaces (db_domain_refresh). */
     char *domain;
     int domain_default;
+    /* A sequence default (DEFAULT NEXT VALUE FOR s, PostgreSQL's
+     * nextval('s')), with clock_default 2: the sequence's catalog key,
+     * owned by catalog tables like domain. Read only when clock_default
+     * is 2. */
+    char *sequence;
     /* Its collation (SQL:2023 F690): DB_COLLATE_* below, 0 the default. */
     int collation;
     /* An enumerated type's labels, in order, each ending in NUL, then an
@@ -257,6 +262,7 @@ typedef struct db_sequence {
 } db_sequence_t;
 
 typedef struct db_sequence_def {
+    char *sequence_name;           /* An identity's SEQUENCE NAME (PostgreSQL's): its catalog key. */
     int has_type, has_start, has_increment, has_min, has_max, no_min, no_max;
     int has_cycle, cycle, restart, has_restart_value;
     db_type_t type;
@@ -472,6 +478,10 @@ typedef enum db_op {
     OP_TSVECTOR_IN, OP_TSQUERY_IN, OP_TS_MATCH, OP_TS_RANK, OP_SETWEIGHT, OP_STRIP, OP_TS_HEADLINE,
     OP_MATCH_AGAINST,
     /* Spatial functions (spatial.c): OP_ST_GEOMFROMTEXT to OP_MBR_EQUALS. */
+    OP_SET_CONFIG,                 /* PostgreSQL's set_config(name, value, local): the value. */
+    /* PostgreSQL's x op ANY (array) and x op ALL (array): two operands,
+     * the comparison in value.u.basic.integer. */
+    OP_ANY_ARRAY, OP_ALL_ARRAY,
     OP_ST_GEOMFROMTEXT, OP_ST_POINTFROMTEXT, OP_ST_LINEFROMTEXT, OP_ST_POLYFROMTEXT, OP_ST_MPOINTFROMTEXT,
     OP_ST_MLINEFROMTEXT, OP_ST_MPOLYFROMTEXT, OP_ST_GEOMCOLLFROMTEXT,
     OP_ST_POINT, OP_ST_MAKEENVELOPE, OP_ST_MAKELINE, OP_ST_SETSRID, OP_ST_SRID, OP_ST_ASTEXT, OP_ST_ASEWKT,
@@ -1207,7 +1217,8 @@ typedef enum db_kind {
     ST_POLICY,                     /* CREATE, ALTER, DROP POLICY; ALTER TABLE ... ROW LEVEL SECURITY. */
     ST_PARTITION,                  /* PARTITION OF, ATTACH, DETACH; DROP and TRUNCATE of a partition. */
     ST_FOREIGN,                    /* CREATE and DROP FOREIGN DATA WRAPPER, SERVER, USER MAPPING. */
-    ST_DROP_LIST                   /* DROP TABLE a, b, ...: each dropped, all or nothing. */
+    ST_DROP_LIST,                  /* DROP TABLE a, b, ...: each dropped, all or nothing. */
+    ST_OWNED                       /* ALTER SEQUENCE ... OWNED BY (owned.c). */
 } db_kind_t;
 
 /* Privileges (SQL:2023 12.3): what GRANT names, as bits. */
@@ -1638,6 +1649,7 @@ struct db_stmt {
     int star, if_not_exists, no_data, default_values, skip_conflict;
     int temporary, on_commit_delete;   /* CREATE ... TEMPORARY TABLE, ON COMMIT DELETE ROWS. */
     int or_replace;                /* CREATE OR REPLACE VIEW */
+    int owner_change;              /* ALTER SCHEMA ... OWNER TO: its entry replaced. */
     char **conflict_columns;       /* ON CONFLICT (columns) */
     size_t conflict_count;
     size_t conflict_unique;        /* 0: the INTEGER primary key; else the UNIQUE map at index - 1 */
@@ -1729,6 +1741,7 @@ struct db_stmt {
     int identity_always, overriding; /* CREATE TABLE identity; INSERT OVERRIDING SYSTEM (1) / USER (2) VALUE */
     size_t identity_column;        /* CREATE TABLE: identity column, or DB_NONE. */
     char *identity_target;         /* ALTER TABLE ... ALTER COLUMN c RESTART: the column. */
+    int identity_add;              /* ALTER COLUMN c ADD GENERATED ... AS IDENTITY. */
     ds_vec_t sequences;            /* db_table_t * of sequences the statement's expressions use. */
     ds_vec_t definitions;          /* db_table_t * of views and functions expanded by the parser. */
     int alter_action;              /* ALTER COLUMN: SET/DROP DEFAULT, SET/DROP NOT NULL. */
@@ -1972,8 +1985,17 @@ db_status_t db_format_function(db_stmt_t *s, const db_instruction_t *ins, const 
 void db_uuid_format(db_t *db, char *out);
 db_status_t db_uuid_value(db_stmt_t *s, db_value_t *out);
 /* A default computed per row (clock_default): the clock's for a datetime
- * column, a new UUID for a character column (DEFAULT GEN_RANDOM_UUID()). */
-#define db_uuid_default(col) ((col)->clock_default && (col)->type == DB_TEXT)
+ * column, a new UUID for a character column (DEFAULT GEN_RANDOM_UUID()),
+ * or with clock_default 2 the next value of a sequence. */
+#define db_uuid_default(col) ((col)->clock_default == 1 && (col)->type == DB_TEXT)
+#define db_sequence_default(col) ((col)->clock_default == 2)
+/* PostgreSQL's array literal text, '{a,"b c",NULL}', as a value of the
+ * collection column col's type, packed in arena's text memory. */
+db_status_t db_collection_literal(db_stmt_t *arena, const db_column_t *col, const char *text, size_t size,
+                                  db_value_t *out);
+/* The columns of tables whose default takes the sequence's next value:
+ * the first one's table and column, or 0. */
+int db_sequence_used(db_t *db, const char *sequence, const char **table, const char **column);
 db_status_t db_computed_default(db_stmt_t *s, const db_column_t *col, db_value_t *out);
 db_status_t db_matview(db_stmt_t *s);
 enum {
@@ -1983,6 +2005,16 @@ enum {
 typedef db_status_t (*db_comment_row_t)(db_t *db, const char *kind, const char *object, const char *column,
                                         const char *text, void *user);
 db_status_t db_comment(db_stmt_t *s);
+/* ALTER SEQUENCE ... OWNED BY (owned.c). */
+typedef db_status_t (*db_owned_row_t)(db_t *db, const char *sequence, const char *table, const char *column,
+                                      void *user);
+db_status_t db_owned(db_stmt_t *s);
+int db_owned_need(db_stmt_t *s);
+db_status_t db_owned_follow(db_stmt_t *s);
+db_status_t db_owned_each(db_t *db, db_owned_row_t row, void *user);
+/* The table whose identity column PostgreSQL's sequence name key names
+ * (its SEQUENCE NAME, or table_column_seq), or NULL. */
+db_table_t *db_identity_sequence(db_t *db, const char *key);
 /* Collations by name (src/collate.c): -1 for an unknown name. */
 const char *db_collation_name(int collation);
 int db_collation_builtin(const char *name);
@@ -2103,7 +2135,8 @@ unsigned long db_tuple_hash(const db_value_t *cells, size_t width);
 db_status_t db_index_check(db_t *db, db_table_t *t);
 db_status_t db_unique_verify(db_t *db, db_table_t *t);
 /* ALTER TABLE ... ADD/DROP CONSTRAINT (src/constraint.c) */
-enum { DB_CONSTRAINT_CHECK, DB_CONSTRAINT_UNIQUE, DB_CONSTRAINT_FOREIGN, DB_CONSTRAINT_INDEX };
+enum { DB_CONSTRAINT_CHECK, DB_CONSTRAINT_UNIQUE, DB_CONSTRAINT_FOREIGN, DB_CONSTRAINT_INDEX,
+       DB_CONSTRAINT_IDENTITY };
 db_status_t db_add_constraint(db_stmt_t *s, db_change_t *change);
 db_status_t db_create_index(db_stmt_t *s, db_change_t *change);
 db_status_t db_drop_index(db_stmt_t *s, db_change_t *change);

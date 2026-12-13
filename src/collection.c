@@ -1144,6 +1144,21 @@ db_status_t db_collection_cast(db_stmt_t *s, const db_instruction_t *ins, const 
     db_value_clear(out);
     if (source->type == DB_NULL) return DB_OK;
     target = ins->value.type;
+    if (source->type == DB_TEXT) {
+        /* PostgreSQL's '{a,b}'::text[]: the array literal read. */
+        db_column_t column;
+        memset(&column, 0, sizeof(column));
+        column.type = (db_type_t)target;
+        column.char_limit = ins->value.u.cast.char_limit;
+        column.fixed_char = ins->value.u.cast.fixed_char;
+        column.precision = ins->value.u.cast.precision;
+        column.scale = ins->value.u.cast.scale;
+        column.smallint = ins->value.u.cast.smallint;
+        column.cardinality = ins->value.u.cast.cardinality;
+        status = db_collection_literal(s, &column, source->u.basic.text.data, source->u.basic.text.size, out);
+        if (status != DB_OK) s->db->error.offset = ins->offset;
+        return status;
+    }
     if (!db_is_collection(source->type) || db_is_array(source->type) != db_is_array(target))
         return db_fail(s->db, DB_TYPE, ins->offset, "a collection casts only to a collection of its kind");
     status = db_collection_unpack(s->db, source, &elements, &count);

@@ -1,3 +1,61 @@
+# 0.99.15 — PostgreSQL dumps load
+
+- pg_dump's plain format loads through the command line tool: psql
+  meta-commands are skipped (`\restrict`, `\unrestrict`, `\connect`),
+  `COPY ... FROM stdin` takes the lines after it up to `\.`,
+  `pg_catalog.f(...)` calls the built-in `f`, and `set_config` returns
+  its value. tests/pg_compat.py loads tests/pg_dump_sample.sql, written by
+  PostgreSQL 16.15's pg_dump from tests/pg_dump_source.sql (two schemas,
+  serial, bigserial and identity columns, an enumerated type, a domain,
+  arrays, bytea, uuid, intervals, times with zones, CHECK, UNIQUE and
+  foreign keys with actions, views, comments), checks every row and how
+  the sequences, identities, defaults and constraints carry on, and
+  checks that the loaded database's own dump makes the same text again.
+- Sequence defaults: `DEFAULT NEXT VALUE FOR s`, PostgreSQL's
+  `DEFAULT nextval('s'::regclass)` and MariaDB's `DEFAULT NEXTVAL(s)`, for
+  INSERT (columns left out, `DEFAULT`, `DEFAULT VALUES`, queries), MERGE,
+  upserts and `UPDATE ... SET c = DEFAULT`; taking a number needs USAGE
+  on the sequence. `ALTER COLUMN ... SET DEFAULT nextval(...)`, a type
+  change to another number type, and ADD COLUMN on an empty table work;
+  `DROP SEQUENCE` refuses a sequence a default draws from, and CASCADE
+  drops those defaults. Snapshots, the live log, SHOW CREATE TABLE,
+  information_schema and dumps keep them.
+- `ALTER SEQUENCE s OWNED BY t.c | NONE`: dropping the column or the
+  table drops the sequence (other tables' defaults refuse it, or CASCADE
+  drops them); renames carry the link. The links live in a hidden table.
+- `ALTER TABLE t ALTER COLUMN c ADD GENERATED {ALWAYS | BY DEFAULT} AS
+  IDENTITY [(options)]` makes a NOT NULL integer column the identity.
+  PostgreSQL's name for an identity's sequence, the `SEQUENCE NAME` given
+  or `table_column_seq`, reaches the identity through `nextval`,
+  `currval` and `setval`.
+- Defaults may be constant expressions, computed once when the table is
+  made (`'x'::character varying`, `(0)::numeric`, `1 + 1`, `'a' || 'b'`,
+  `abs(-4)`); a column, subquery, sequence, clock or random value in an
+  expression is refused. `DEFAULT now()` and `transaction_timestamp()`
+  are CURRENT_TIMESTAMP, and MySQL's `CURRENT_TIMESTAMP()` is read.
+- Array literals: `'{a,"b c",NULL}'::text[]`, `CAST('{1,2}' AS INTEGER
+  ARRAY)`, and such a string assigned or defaulted to an array column, as
+  PostgreSQL reads them. Array defaults print as `CAST(ARRAY[...] AS
+  type)`.
+- `x op ANY (array)` and `x op ALL (array)` (PostgreSQL's), with their
+  three-valued results; pg_dump writes `IN` lists in CHECK constraints
+  that way.
+- `ALTER {TABLE | VIEW | MATERIALIZED VIEW | SEQUENCE | FOREIGN TABLE |
+  FUNCTION | PROCEDURE | DOMAIN | TYPE} ... OWNER TO role` is accepted:
+  an object belongs to its schema's owner, so the statement checks that
+  the session could change the object and keeps it as it is. `ALTER
+  SCHEMA s OWNER TO role` makes role the schema's owner. `ALTER TABLE
+  ONLY` is read as ALTER TABLE.
+- Fix: a string assigned to an interval column lost its seconds
+  ('1 day 02:03:04' became 1 02:03:00); intervals that mix months with
+  days now say so.
+- SHOW CREATE TABLE and dumps print the primary key first and leave out
+  NOT NULL on its columns, so a table made from its text prints the same
+  text whether the key came with CREATE TABLE or ALTER TABLE.
+- Benchmark (10,000 rows, quiet machine): 240 of 240 median-latency
+  comparisons won; durable commits 85.8 µs for one row against SQLite
+  WAL's 120.3 (1.40×), 144.5 µs for a hundred against 288.5.
+
 # 0.99.14 — Spatial functions
 
 - Geometries (SQL/MM Part 3 and OGC Simple Features, in PostGIS's and
@@ -25,13 +83,6 @@
   the text. tests/spatial.py compares 400 random geometries with MariaDB
   10.11's answers (tests/spatial_mariadb.txt) and boundary cases with
   DE-9IM.
-- Benchmark (10,000 rows, quiet machine): 239 of 240 median-latency
-  comparisons won. Durable commits after the switch to `fdatasync`:
-  one row 50.6 µs against SQLite WAL's 97.8 (1.93×), PostgreSQL's 131.7
-  and MariaDB's 104.5; a hundred rows 109.8 µs against 165.3 (1.50×).
-  The one loss, `transaction_100_rows` at 0.96× against SQLite in the
-  full run, was noise from the servers' background work: run alone it
-  measured 39.5 and 42.8 µs against SQLite's 51.8 and 50.1.
 
 # 0.99.13 — Dumps
 

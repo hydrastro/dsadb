@@ -64,8 +64,18 @@ def fixed(library):
     case("DROP TABLE IF EXISTS t CASCADE", [])
     case("DROP VIEW IF EXISTS gone RESTRICT", [])
     for sql in ["DROP FUNCTION f CASCADE", "DROP TRIGGER g CASCADE", "DROP DOMAIN d CASCADE",
-                "DROP ASSERTION a CASCADE", "DROP SEQUENCE s CASCADE"]:
-        case(sql, "DROP ... CASCADE needs a table or a view")
+                "DROP ASSERTION a CASCADE"]:
+        case(sql, "DROP ... CASCADE needs a table, a view or a sequence")
+    # A sequence's CASCADE drops the column defaults that draw from it.
+    case("CREATE SEQUENCE sd", [])
+    case("CREATE TABLE sdt (id INTEGER DEFAULT nextval('sd'), v INTEGER)", [])
+    case("DROP SEQUENCE sd", "sequence sd is used by the default of column id of table sdt")
+    case("DROP SEQUENCE sd RESTRICT", "sequence sd is used by the default of column id of table sdt")
+    case("INSERT INTO sdt (v) VALUES (1)", [])
+    case("DROP SEQUENCE sd CASCADE", [])
+    case("INSERT INTO sdt (v) VALUES (2)", [])
+    case("SELECT id, v FROM sdt ORDER BY v", [(1, 1), (None, 2)])
+    case("DROP TABLE sdt", [])
     case("DROP INDEX i CASCADE", "DROP INDEX ... CASCADE is not supported")
     # Without a behaviour, DROP leaves views behind as before.
     case("CREATE TABLE u (a INTEGER)", [])

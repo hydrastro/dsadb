@@ -177,6 +177,7 @@ void db_table_destroy(db_t *db, db_table_t *table)
         column = (db_column_t *)ds_vec_at(&table->columns, i);
         db_free(db, column->name);
         db_free(db, column->domain);
+        if (db_sequence_default(column)) db_free(db, column->sequence);
         if (!column->domain_default) db_value_release(db, &column->default_value);
     }
     db_disk_drop(db, table);
@@ -1682,13 +1683,17 @@ db_status_t db_make_table(db_t *db, const char *name, const db_column_t *columns
     for (i = 0; i < width; i++) {
         column = columns[i];
         db_value_clear(&column.default_value);
-        column.domain = NULL;
+        column.domain = column.sequence = NULL;
         column.name = db_copy(db, columns[i].name, strlen(columns[i].name));
         if (column.name == NULL) goto failed;
         if (columns[i].domain) column.domain = db_copy(db, columns[i].domain, strlen(columns[i].domain));
-        if ((columns[i].domain && !column.domain) || ds_vec_push(&table->columns, &column) != DS_OK) {
+        if (db_sequence_default(&columns[i]))
+            column.sequence = db_copy(db, columns[i].sequence, strlen(columns[i].sequence));
+        if ((columns[i].domain && !column.domain) || (db_sequence_default(&columns[i]) && !column.sequence) ||
+            ds_vec_push(&table->columns, &column) != DS_OK) {
             db_free(db, column.name);
             db_free(db, column.domain);
+            db_free(db, column.sequence);
             goto failed;
         }
         if (column.has_default && !column.clock_default && !column.domain_default) {
@@ -1804,6 +1809,14 @@ static int reserve_rows(db_t *db, db_table_t *t, size_t needed)
 
 db_status_t db_computed_default(db_stmt_t *s, const db_column_t *col, db_value_t *out)
 {
+    if (db_sequence_default(col)) {
+        db_table_t **found;
+        const char *key;
+        key = col->sequence;
+        found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+        if (!found || !(*found)->sequence) return db_fail(s->db, DB_NOT_FOUND, 0, "unknown sequence");
+        return db_sequence_next(s->db, *found, (*found)->sequence, out);
+    }
     if (db_uuid_default(col)) return db_uuid_value(s, out);
     *out = db_clock_value(s->db, col->type, s->clock_value);
     return DB_OK;
@@ -4444,7 +4457,12 @@ static db_status_t create_function(db_stmt_t *s)
         status = overload_key(s, &found);
         if (status != DB_OK) return status;
     }
-    if (found && (!s->or_replace || (domain ? !db_is_domain(*found) : !db_is_function(*found) ||
+    if (found && s->owner_change && db_is_schema(*found)) {
+        /* ALTER SCHEMA ... OWNER TO: its owner, or the database owner. */
+        db_status_t status;
+        status = db_check_owner(db, s->table_name);
+        if (status != DB_OK) return status;
+    } else if (found && (!s->or_replace || (domain ? !db_is_domain(*found) : !db_is_function(*found) ||
                   db_is_procedure(*found) != !strncmp(s->view_text, "PROCEDURE ", 10))))
         return db_fail(db, DB_CONSTRAINT, 0, db_is_procedure(*found) ? "procedure already exists" :
                        db_is_function(*found) ? "function already exists" :
@@ -4880,7 +4898,7 @@ static db_status_t alter_table_columns(db_stmt_t *stmt, db_change_t *record)
             return db_fail(stmt->db, DB_CONSTRAINT, 0, "column is used by a generated column");
     }
     db_value_clear(&fill);
-    if (definition && definition->clock_default && stmt->kind == ST_ADD_COLUMN) {
+    if (definition && definition->clock_default == 1 && stmt->kind == ST_ADD_COLUMN) {
         /* A UUID default: rebuild gives each row its own. */
         db_status_t status;
         status = db_computed_default(stmt, definition, &fill);
@@ -5538,6 +5556,11 @@ static db_status_t write_changes(db_stmt_t *stmt)
         else if (found && stmt->drop_domain && db_domain_used(db, (*found)->name, &user, &column)) {
             sprintf(message, "domain %.63s is used by column %.63s of table %.63s", (*found)->name, column, user);
             problem = message;
+        } else if (found && (*found)->sequence && (stmt->kind == ST_DROP || stmt->kind == ST_RENAME_TABLE) &&
+                   db_sequence_used(db, (*found)->name, &user, &column)) {
+            sprintf(message, "sequence %.63s is used by the default of column %.63s of table %.63s",
+                    (*found)->name, column, user);
+            problem = message;
         } else if (function) {
             sprintf(message, "domain %.63s is used by function %.63s", (*found)->name, function);
             problem = message;
@@ -5626,6 +5649,37 @@ static void quote_identifier(char *out, const char *prefix, const char *name)
     *out = '\0';
 }
 
+/* DROP SEQUENCE ... CASCADE: the column defaults that draw from it go
+ * first, as ALTER COLUMN ... DROP DEFAULT would drop them. */
+static db_status_t drop_sequence_defaults(db_stmt_t *stmt)
+{
+    db_t *db;
+    db_change_t entry, *record;
+    db_column_t none;
+    const char *table, *column;
+    char table_key[64], column_name[64];
+    db_status_t status;
+    db = stmt->db;
+    while (db_sequence_used(db, stmt->table_name, &table, &column)) {
+        if (strlen(table) >= sizeof(table_key) || strlen(column) >= sizeof(column_name))
+            return db_fail(db, DB_LIMIT, 0, "name too long");
+        strcpy(table_key, table);
+        strcpy(column_name, column);
+        memset(&entry, 0, sizeof(entry));
+        entry.kind = ST_ALTER_COLUMN;
+        if (ds_vec_push(&db->journal, &entry) != DS_OK) return db_alloc_error(db);
+        record = (db_change_t *)ds_vec_back(&db->journal);
+        memset(&none, 0, sizeof(none));
+        none.name = column_name;
+        status = db_alter_columns(db, record, table_key, column_name, &none, 2, NULL);
+        if (status != DB_OK) {
+            ds_vec_pop(&db->journal, NULL);
+            return status;
+        }
+    }
+    return DB_OK;
+}
+
 /* DROP TABLE ... CASCADE, before the table goes: the foreign keys of other
  * tables that reference it, and the assertions that mention it. */
 static db_status_t cascade_before(db_stmt_t *stmt)
@@ -5643,6 +5697,7 @@ static db_status_t cascade_before(db_stmt_t *stmt)
     found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
     if (!found) return DB_OK;
     t = *found;
+    if (t->sequence) return drop_sequence_defaults(stmt);
     cursor = 0;
     while (ds_rh_map_next(&db->catalog, &cursor, &k, &v)) {
         other = *(db_table_t **)v;
@@ -7429,7 +7484,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         }
     } else if (stmt->kind == ST_MATVIEW || stmt->kind == ST_COMMENT || stmt->kind == ST_COLLATION ||
                stmt->kind == ST_POLICY || stmt->kind == ST_PARTITION || stmt->kind == ST_FOREIGN ||
-               stmt->kind == ST_DROP_LIST) {
+               stmt->kind == ST_DROP_LIST || stmt->kind == ST_OWNED) {
         /* Its statements commit or roll back together. */
         size_t mark;
         int implicit;
@@ -7439,6 +7494,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
                  stmt->kind == ST_COLLATION ? db_collation_statement(stmt) :
                  stmt->kind == ST_POLICY ? db_policy(stmt) : stmt->kind == ST_PARTITION ? db_partition(stmt) :
                  stmt->kind == ST_FOREIGN ? db_foreign(stmt) : stmt->kind == ST_DROP_LIST ? drop_list(stmt) :
+                 stmt->kind == ST_OWNED ? db_owned(stmt) :
                  db_matview(stmt);
         status = end_implicit(stmt->db, implicit, mark, status);
     } else if (stmt->kind == ST_COPY_OUT) status = db_copy_write(stmt);
@@ -7452,17 +7508,19 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         status = stmt->returning ? batch_create(stmt) : DB_OK;
         if (status == DB_OK && stmt->probe_query) status = probe_query(stmt);
         if (status == DB_OK && (grants_need(stmt) || db_comment_need(stmt) || on_update_need(stmt) ||
-                                policies_need(stmt) || partitions_need(stmt) || foreign_need(stmt))) {
+                                policies_need(stmt) || partitions_need(stmt) || foreign_need(stmt) ||
+                                db_owned_need(stmt))) {
             /* The change and its grants', comments', policies', triggers'
              * and partitions', all or nothing. */
             size_t mark;
-            int implicit, grants, comments, triggers, policies, partitions, foreign;
+            int implicit, grants, comments, triggers, policies, partitions, foreign, owned;
             grants = grants_need(stmt);
             comments = db_comment_need(stmt);
             triggers = on_update_need(stmt);
             policies = policies_need(stmt);
             partitions = partitions_need(stmt);
             foreign = foreign_need(stmt);
+            owned = db_owned_need(stmt);
             implicit = begin_implicit(stmt->db);
             mark = ds_vec_size(&stmt->db->journal);
             status = DB_OK;
@@ -7478,6 +7536,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
             if (status == DB_OK && partitions)
                 status = stmt->kind == ST_CREATE ? db_partition_table(stmt) : db_partition_follow(stmt);
             if (status == DB_OK && foreign) status = foreign_follow(stmt);
+            if (status == DB_OK && owned) status = db_owned_follow(stmt);
             status = end_implicit(stmt->db, implicit, mark, status);
         } else if (status == DB_OK) status = execute_write(stmt);
         if (stmt->sources) release_guard(stmt);

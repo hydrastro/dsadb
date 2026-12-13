@@ -126,6 +126,29 @@ static db_status_t put_literal(db_t *db, db_sql_text_t *b, const db_column_t *c,
         db_sql_put(b, "'");
         return DB_OK;
     }
+    if (db_is_collection(v->type)) {
+        /* CAST(ARRAY[e, ...] AS type), each element a literal itself. */
+        db_value_t *elements;
+        db_column_t element;
+        size_t count, i;
+        status = db_collection_unpack(db, v, &elements, &count);
+        if (status != DB_OK) return status;
+        element = *c;
+        element.type = (db_type_t)db_element_type(c->type);
+        element.cardinality = 0;
+        element.domain = NULL;
+        db_sql_put(b, db_is_array(v->type) ? "CAST(ARRAY[" : "CAST(MULTISET[");
+        for (i = 0; i < count && status == DB_OK; i++) {
+            if (i) db_sql_put(b, ", ");
+            status = put_literal(db, b, &element, &elements[i]);
+        }
+        db_free(db, elements);
+        if (status != DB_OK) return status;
+        db_sql_put(b, "] AS ");
+        put_type(b, c);
+        db_sql_put(b, ")");
+        return DB_OK;
+    }
     /* Others through their text: DECIMAL and DOUBLE as numbers, datetimes
      * and intervals as typed literals. */
     memset(&text, 0, sizeof(text));
@@ -174,6 +197,18 @@ static const char *action(int a)
     case REF_SET_DEFAULT: return "SET DEFAULT";
     default: return "NO ACTION";
     }
+}
+
+static int in_primary_key(const db_table_t *t, size_t column)
+{
+    const db_unique_t *u;
+    size_t i, j;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques); i++) {
+        u = *(const db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (!u->primary) continue;
+        for (j = 0; j < u->count; j++) if (u->columns[j] == column) return 1;
+    }
+    return 0;
 }
 
 static const db_generated_t *generated_of(const db_table_t *t, size_t column)
@@ -301,7 +336,10 @@ static db_status_t table_ddl(db_t *db, const char *key, const db_table_t *t, db_
             db_sql_put(b, ")");
         } else if (c->has_default && !c->domain_default) {
             db_sql_put(b, " DEFAULT ");
-            if (c->clock_default) {
+            if (db_sequence_default(c)) {
+                db_sql_put(b, "NEXT VALUE FOR ");
+                put_key(b, c->sequence);
+            } else if (c->clock_default) {
                 db_sql_put(b, c->type == DB_DATE ? "CURRENT_DATE" : c->type == DB_TIME ? "LOCALTIME" :
                            c->type == DB_TIME_TZ ? "CURRENT_TIME" : c->type == DB_TIMESTAMP ? "LOCALTIMESTAMP" :
                            c->type == DB_TIMESTAMP_TZ ? "CURRENT_TIMESTAMP" : "GEN_RANDOM_UUID()");
@@ -310,7 +348,8 @@ static db_status_t table_ddl(db_t *db, const char *key, const db_table_t *t, db_
                 if (status != DB_OK) return status;
             }
         }
-        if (c->not_null && !c->primary) db_sql_put(b, " NOT NULL");
+        /* A primary key's columns are NOT NULL by being its columns. */
+        if (c->not_null && !c->primary && !in_primary_key(t, i)) db_sql_put(b, " NOT NULL");
     }
     if (t->primary != DB_NONE) {
         db_primary_name(t, pk);
@@ -319,9 +358,11 @@ static db_status_t table_ddl(db_t *db, const char *key, const db_table_t *t, db_
         db_sql_put(b, " PRIMARY KEY ");
         put_columns(b, t, &t->primary, 1);
     }
-    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
-        u = *(const db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
-        if (u->index) continue;
+    /* The primary key first, wherever ALTER TABLE added it, so a table
+     * made again from its text prints the same text. */
+    for (i = 0; i < 2 * ds_vec_size(&t->uniques); i++) {
+        u = *(const db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i % ds_vec_size(&t->uniques));
+        if (u->index || (i < ds_vec_size(&t->uniques)) != (u->primary != 0)) continue;
         db_sql_put(b, ",\n  CONSTRAINT ");
         put_name(b, u->name);
         db_sql_put(b, u->primary ? " PRIMARY KEY " : u->nulls_not_distinct ? " UNIQUE NULLS NOT DISTINCT " : " UNIQUE ");

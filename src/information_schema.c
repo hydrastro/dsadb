@@ -341,6 +341,32 @@ static db_status_t default_value(db_t *db, const db_column_t *col, db_value_t *o
     char *next;
     size_t i, bytes;
     if (!col->has_default) return DB_OK;
+    if (db_sequence_default(col)) {
+        /* NEXT VALUE FOR "schema"."name", quotes doubled. */
+        const char *c;
+        size_t n;
+        n = strlen(col->sequence);
+        *owned = (char *)db_alloc(db, 16 + 2 * n + 6);
+        if (!*owned) return db_alloc_error(db);
+        next = *owned;
+        memcpy(next, "NEXT VALUE FOR \"", 16);
+        next += 16;
+        for (c = col->sequence; *c; c++) {
+            if (*c == '"') *next++ = '"';
+            if (c == col->sequence + db_schema_length(col->sequence) && db_schema_length(col->sequence)) {
+                memcpy(next, "\".\"", 3);
+                next += 3;
+                continue;
+            }
+            *next++ = *c;
+        }
+        *next++ = '"';
+        *next = '\0';
+        out->type = DB_TEXT;
+        out->u.basic.text.data = *owned;
+        out->u.basic.text.size = (size_t)(next - *owned);
+        return DB_OK;
+    }
     if (col->clock_default) {
         *out = text_value(col->type == DB_TEXT ? "GEN_RANDOM_UUID()" : col->type == DB_DATE ? "CURRENT_DATE" :
                           col->type == DB_TIME ? "CURRENT_TIME" : "CURRENT_TIMESTAMP");
@@ -388,7 +414,20 @@ static db_status_t default_value(db_t *db, const db_column_t *col, db_value_t *o
         out->u.basic.text.size = bytes - 1;
     } else if (value->type == DB_NULL) *out = text_value("NULL");
     else if (value->type == DB_BOOLEAN) *out = text_value(value->u.basic.integer ? "TRUE" : "FALSE");
-    else {
+    else if (db_is_collection(value->type)) {
+        /* CAST(ARRAY[...] AS type), as SHOW CREATE TABLE writes it. */
+        db_sql_text_t b;
+        db_status_t status;
+        memset(&b, 0, sizeof(b));
+        b.db = db;
+        status = db_sql_literal(db, &b, col, value);
+        if (status == DB_OK && b.failed) status = db_alloc_error(db);
+        if (status != DB_OK) { db_free(db, b.data); return status; }
+        *owned = b.data;
+        out->type = DB_TEXT;
+        out->u.basic.text.data = b.data;
+        out->u.basic.text.size = b.size;
+    } else {
         if (db_is_temporal(value->type)) {
             prefix = value->type == DB_DATE ? "DATE '" : db_zoneless(value->type) == DB_TIME ? "TIME '" : "TIMESTAMP '";
             strcpy(buffer, prefix);

@@ -478,9 +478,10 @@ static db_status_t malformed_array(db_t *db)
 }
 
 /* PostgreSQL's array literal {a, "b c", NULL}: each element as the
- * element type, then the collection. Elements are decoded in place. */
-static db_status_t array_field(db_stmt_t *scratch, const db_column_t *col, char *text, size_t size,
-                               db_value_t *out)
+ * element type, then the collection, in arena's text memory or owned
+ * when arena is NULL. Elements are decoded in place. */
+static db_status_t array_field(db_stmt_t *scratch, db_stmt_t *arena, const db_column_t *col, char *text,
+                               size_t size, db_value_t *out)
 {
     db_t *db;
     db_column_t element;
@@ -493,12 +494,28 @@ static db_status_t array_field(db_stmt_t *scratch, const db_column_t *col, char 
     while (i < size && (text[i] == ' ' || text[i] == '\t')) i++;
     if (i == size || text[i] != '{' || text[size - 1] != '}' || size - i < 2) {
         /* Not {...}: as the vector type reads it, [1, 2, 3] among others. */
-        db_value_t v;
+        db_value_t v, owned;
+        char *copy;
         db_value_clear(&v);
         v.type = DB_TEXT;
         v.u.basic.text.data = text;
         v.u.basic.text.size = size;
-        return db_copy_cell(db, col, &v, out);
+        if (!arena) return db_copy_cell(db, col, &v, out);
+        /* A string to cast or assign: '[1, 2]' as a vector, else {...}. */
+        if (i == size || text[i] != '[') return malformed_array(db);
+        status = db_copy_cell(db, col, &v, &owned);
+        if (status != DB_OK) return status;
+        copy = (char *)db_text_alloc(arena, owned.u.basic.text.size + 1);
+        if (!copy) {
+            db_value_release(db, &owned);
+            return db_alloc_error(db);
+        }
+        memcpy(copy, owned.u.basic.text.data, owned.u.basic.text.size);
+        copy[owned.u.basic.text.size] = '\0';
+        *out = owned;
+        out->u.basic.text.data = copy;
+        db_value_release(db, &owned);
+        return DB_OK;
     }
     element = *col;
     element.type = (db_type_t)db_element_type(col->type);
@@ -564,9 +581,27 @@ static db_status_t array_field(db_stmt_t *scratch, const db_column_t *col, char 
     if (status == DB_OK && count > limit)
         status = db_fail(db, DB_CONSTRAINT, 0, db_is_array(col->type) ? "array data, right truncation" :
                          "multiset exceeds its maximum cardinality");
-    if (status == DB_OK) status = db_collection_pack(db, NULL, col->type, items, count, out);
+    if (status == DB_OK) status = db_collection_pack(db, arena, col->type, items, count, out);
     for (i = 0; i < count; i++) db_value_release(db, &items[i]);
     db_free(db, items);
+    return status;
+}
+
+db_status_t db_collection_literal(db_stmt_t *arena, const db_column_t *col, const char *text, size_t size,
+                                  db_value_t *out)
+{
+    db_stmt_t *scratch;
+    char *copy;
+    db_status_t status;
+    db_value_clear(out);
+    copy = db_copy(arena->db, text, size);
+    if (!copy) return db_alloc_error(arena->db);
+    status = db_statement_new(arena->db, &scratch);
+    if (status == DB_OK) {
+        status = array_field(scratch, arena, col, copy, size, out);
+        db_finalize(scratch);
+    }
+    db_free(arena->db, copy);
     return status;
 }
 
@@ -590,7 +625,7 @@ static db_status_t convert_field(db_stmt_t *scratch, const db_column_t *col, cha
             return db_fail_state(scratch->db, "22021", DB_TYPE, 0, "invalid byte sequence for encoding UTF8");
         return db_copy_cell(scratch->db, col, &v, out);
     }
-    if (db_is_collection(col->type)) return array_field(scratch, col, text, size, out);
+    if (db_is_collection(col->type)) return array_field(scratch, NULL, col, text, size, out);
     if (col->type == DB_BINARY) {
         v.type = DB_BINARY;
         if (size >= 2 && text[0] == '\\' && (text[1] == 'x' || text[1] == 'X')) {

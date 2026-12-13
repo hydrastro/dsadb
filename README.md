@@ -1,4 +1,4 @@
-# DSA DB 0.99.14
+# DSA DB 0.99.15
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -78,6 +78,33 @@ tables and their rows, views, routines, triggers, policies, privileges
 and comments, in an order a new database accepts. The command-line tool
 also reads MySQL's `DELIMITER` lines, so mysqldump's routines and
 triggers load. Large dumps want `--memory-limit`.
+
+### Loading PostgreSQL dumps
+
+```sh
+pg_dump shop > shop.sql
+dsadb --database shopdb < shop.sql
+```
+
+A plain-format pg_dump file loads as it is written: psql's
+meta-commands (`\restrict`, `\connect`, ...) are skipped, `COPY ...
+FROM stdin` reads the rows that follow it up to `\.` (text format, `\N`,
+escapes, `{a,"b c"}` arrays), and the session settings and
+`pg_catalog.set_config` change nothing. Serial columns come as
+sequence defaults, `DEFAULT nextval('t_id_seq'::regclass)` or the
+standard `DEFAULT NEXT VALUE FOR t_id_seq`, with `ALTER SEQUENCE ...
+OWNED BY t.id` (dropping the column or table drops the sequence);
+identity columns as `ALTER COLUMN ... ADD GENERATED ... AS IDENTITY
+(SEQUENCE NAME ...)`, whose sequence name reaches the identity through
+`setval` and `nextval`. Defaults written as expressions (`'x'::character
+varying`, `(0)::numeric`, `'{}'::text[]`, `now()`) are computed once when
+constant; `IN` lists deparsed as `x = ANY (ARRAY[...])` work, as `= ANY`
+and `<> ALL` over any array do. `ALTER ... OWNER TO` is accepted for
+every object: objects belong to their schema's owner here, and `ALTER
+SCHEMA s OWNER TO r` changes that owner. `ALTER TABLE ONLY` is
+`ALTER TABLE`. Not loaded: PL/pgSQL functions, PostgreSQL's own types
+(`jsonb` is kept as text), intervals mixing months with days, and
+expression indexes, which are accepted without being built.
 
 ### Spatial functions
 

@@ -189,6 +189,11 @@ db_status_t db_control(db_stmt_t *stmt)
         return DB_OK;
     }
     if (stmt->kind == ST_SET_SCHEMA) return db_set_schema(db, stmt->cursor_name);
+    if (stmt->kind == ST_MAINTENANCE && stmt->cursor_flags == 4) {
+        /* ... OWNER TO: the object stays its schema owner's; the session
+         * must be one that could change it. */
+        return db_check_owner(db, stmt->table_name);
+    }
     if (stmt->kind == ST_MAINTENANCE) {
         /* SET sql_mode, standard_conforming_strings, FOREIGN_KEY_CHECKS. */
         if (stmt->set_text_mode) db->text_mode = stmt->set_text_mode - 1;

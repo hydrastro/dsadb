@@ -191,6 +191,48 @@ static db_status_t add_foreign(db_stmt_t *s, db_change_t *change)
     return DB_OK;
 }
 
+/* ALTER COLUMN c ADD GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY: an
+ * existing NOT NULL integer column without a default becomes the table's
+ * identity column. */
+static db_status_t add_identity(db_stmt_t *s, db_change_t *change)
+{
+    db_t *db;
+    db_table_t *t;
+    db_column_t *col;
+    db_sequence_def_t def;
+    db_sequence_t *seq;
+    db_status_t status;
+    size_t i;
+    db = s->db;
+    t = s->table;
+    if (t->identity) return db_fail(db, DB_CONSTRAINT, 0, "a table has at most one identity column");
+    for (i = 0; i < ds_vec_size(&t->columns); i++)
+        if (!strcmp(((db_column_t *)ds_vec_at(&t->columns, i))->name, s->identity_target)) break;
+    if (i == ds_vec_size(&t->columns)) return db_fail(db, DB_NOT_FOUND, 0, "unknown column");
+    col = (db_column_t *)ds_vec_at(&t->columns, i);
+    if (col->type != DB_INTEGER && col->type != DB_BIGINT)
+        return db_fail(db, DB_TYPE, 0, "an identity column is SMALLINT, INTEGER or BIGINT");
+    if (!col->not_null)
+        return db_fail(db, DB_CONSTRAINT, 0, "a column is declared NOT NULL before it becomes an identity");
+    if (col->has_default) return db_fail(db, DB_CONSTRAINT, 0, "an identity column takes no DEFAULT");
+    if (db_is_generated(t, i)) return db_fail(db, DB_CONSTRAINT, 0, "a generated column cannot be an identity");
+    def = *s->sequence_def;
+    def.has_type = 1;
+    def.type = col->type;
+    def.smallint = col->smallint;
+    seq = (db_sequence_t *)db_calloc(db, 1, sizeof(*seq));
+    if (!seq) return db_alloc_error(db);
+    status = db_sequence_define(db, seq, &def, NULL);
+    if (status != DB_OK) { db_free(db, seq); return status; }
+    t->identity = seq;
+    t->identity_column = i;
+    t->identity_always = s->identity_always;
+    change->constraint = DB_CONSTRAINT_IDENTITY;
+    change->first = i;
+    t->version = ++db->layout_epoch;
+    return DB_OK;
+}
+
 db_status_t db_add_constraint(db_stmt_t *s, db_change_t *change)
 {
     db_status_t status;
@@ -198,6 +240,7 @@ db_status_t db_add_constraint(db_stmt_t *s, db_change_t *change)
     if (status != DB_OK) return status;
     change->table = s->table;
     change->name = s->table->name;
+    if (s->identity_add) return add_identity(s, change);
     if (ds_vec_size(&s->check_defs)) return add_check(s, change);
     if (ds_vec_size(&s->unique_defs)) return add_unique(s, change);
     return add_foreign(s, change);
@@ -373,7 +416,12 @@ void db_undo_constraint(db_t *db, db_change_t *change)
 {
     db_table_t *t;
     t = change->table;
-    if (change->kind == ST_ADD_CONSTRAINT) {
+    if (change->kind == ST_ADD_CONSTRAINT && change->constraint == DB_CONSTRAINT_IDENTITY) {
+        db_free(db, t->identity);
+        t->identity = NULL;
+        t->identity_column = 0;
+        t->identity_always = 0;
+    } else if (change->kind == ST_ADD_CONSTRAINT) {
         if (change->constraint == DB_CONSTRAINT_CHECK) {
             db_check_t check;
             ds_vec_pop(&t->checks, &check);

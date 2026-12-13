@@ -338,6 +338,15 @@ static size_t collated_columns(const db_table_t *table)
     return n;
 }
 
+/* A column's default bits: a stored value, the clock's (or a UUID), or
+ * both for a sequence's next value, whose sequence is written after the
+ * column's domain. */
+static int default_flags(const db_column_t *col)
+{
+    if (db_sequence_default(col)) return COLUMN_CLOCK_DEFAULT | COLUMN_DEFAULT;
+    return col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0;
+}
+
 static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, int full_image,
                         db_change_t *creation)
 {
@@ -357,7 +366,7 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
         write_byte(s, col->type | (col->domain ? COLUMN_DOMAIN : 0));
         write_byte(s, col->not_null | (col->primary << 1) |
                    (col->fixed_char ? COLUMN_CHAR : col->char_limit ? COLUMN_VARCHAR : 0) |
-                   (col->smallint ? COLUMN_SMALLINT : 0) | (col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0) |
+                   (col->smallint ? COLUMN_SMALLINT : 0) | default_flags(col) |
                    (!i && (ds_vec_size(&table->checks) || ds_vec_size(&table->uniques) || table->identity ||
                            ds_vec_size(&table->generated) || ds_vec_size(&table->foreign_keys) ||
                            ds_vec_size(&table->indexes) || table->primary_name || table->period_name ||
@@ -371,6 +380,7 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
             write_u32(s, col->char_limit > 0 ? (size_t)col->char_limit : 0);
         if (db_is_collection(col->type)) write_u32(s, (size_t)col->cardinality);
         if (col->domain) { write_name(s, col->domain); write_byte(s, col->domain_default); }
+        if (db_sequence_default(col)) write_name(s, col->sequence);
     }
     for (i = 0; i < width; i++) {
         col = (db_column_t *)ds_vec_at(&table->columns, i);
@@ -2248,7 +2258,7 @@ static void read_view(snapshot_stream_t *s, const char *name)
 static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
 {
     char name[64], names[DB_MAX_COLUMNS][64], check_names[DB_MAX_CHECKS][64], primary_name[64], period_name[64];
-    char domains[DB_MAX_COLUMNS][64];
+    char domains[DB_MAX_COLUMNS][64], sequences[DB_MAX_COLUMNS][64];
     db_column_t cols[DB_MAX_COLUMNS];
     db_check_t checks[DB_MAX_CHECKS];
     stored_unique_t uniques[DB_MAX_UNIQUES];
@@ -2285,7 +2295,11 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
             flags &= ~COLUMN_CHECKS;
         }
         cols[i].clock_default = (flags & COLUMN_CLOCK_DEFAULT) != 0;
-        if (cols[i].clock_default && ((flags & COLUMN_DEFAULT) || (!db_is_temporal(type) && type != DB_TEXT))) {
+        if (cols[i].clock_default && (flags & COLUMN_DEFAULT)) {
+            /* Both: a sequence default, whose sequence follows. */
+            if (!db_is_numeric(type)) { corrupt(s); return; }
+            cols[i].clock_default = 2;
+        } else if (cols[i].clock_default && !db_is_temporal(type) && type != DB_TEXT) {
             corrupt(s); return;
         }
         cols[i].has_default = cols[i].clock_default || (flags & COLUMN_DEFAULT) != 0;
@@ -2328,6 +2342,10 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
             cols[i].cardinality = (long)cardinality;
         }
         if (cols[i].domain) read_domain(s, &cols[i]);
+        if (db_sequence_default(&cols[i])) {
+            read_name(s, sequences[i]);
+            cols[i].sequence = sequences[i];
+        }
         if (!db_valid_column_type(type) || (flags != 0 && flags != 1 && flags != 3) ||
             (flags == 3 && ((type != DB_INTEGER && type != DB_BIGINT) || primary))) { corrupt(s); return; }
         for (j = 0; j < i; j++)
@@ -2499,8 +2517,7 @@ static void write_column_def(snapshot_stream_t *s, const db_column_t *col, const
     write_byte(s, col->type | (col->domain ? COLUMN_DOMAIN : 0));
     write_byte(s, col->not_null | (col->primary << 1) |
                (col->fixed_char ? COLUMN_CHAR : col->char_limit ? COLUMN_VARCHAR : 0) |
-               (col->smallint ? COLUMN_SMALLINT : 0) |
-               (col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0) |
+               (col->smallint ? COLUMN_SMALLINT : 0) | default_flags(col) |
                (col->collation ? COLUMN_COLLATED : 0));
     if (col->collation) write_byte(s, col->collation);
     if (db_base_type(col->type) == DB_DECIMAL || db_is_interval(db_base_type(col->type))) {
@@ -2510,9 +2527,11 @@ static void write_column_def(snapshot_stream_t *s, const db_column_t *col, const
     if (col->char_limit) write_u32(s, col->char_limit > 0 ? (size_t)col->char_limit : 0);
     if (db_is_collection(col->type)) write_u32(s, (size_t)col->cardinality);
     if (col->domain) { write_name(s, col->domain); write_byte(s, col->domain_default); }
+    if (db_sequence_default(col)) write_name(s, col->sequence);
 }
 
-static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64], char domain[64])
+static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64], char domain[64],
+                            char sequence[64])
 {
     int type, flags;
     unsigned long limit;
@@ -2529,6 +2548,11 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
     col->smallint = (flags & COLUMN_SMALLINT) != 0;
     col->clock_default = (flags & COLUMN_CLOCK_DEFAULT) != 0;
     col->has_default = col->clock_default || (flags & COLUMN_DEFAULT) != 0;
+    if (col->clock_default && (flags & COLUMN_DEFAULT)) {
+        /* Both: a sequence default, whose sequence follows. */
+        if (!db_is_numeric(col->type)) { corrupt(s); return; }
+        col->clock_default = 2;
+    }
     col->fixed_char = (flags & COLUMN_CHAR) != 0;
     type = db_base_type(type);
     if (flags & COLUMN_COLLATED) {
@@ -2537,7 +2561,7 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
         if (col->collation <= 0 || col->collation >= DB_COLLATIONS || type != DB_TEXT) { corrupt(s); return; }
     }
     if ((col->smallint && type != DB_INTEGER) ||
-        (col->clock_default && !db_is_temporal(col->type) && col->type != DB_TEXT)) {
+        (col->clock_default == 1 && !db_is_temporal(col->type) && col->type != DB_TEXT)) {
         corrupt(s); return;
     }
     if (type == DB_DECIMAL) {
@@ -2564,10 +2588,15 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
         col->cardinality = (long)limit;
     }
     if (col->domain) read_domain(s, col);
+    if (db_sequence_default(col)) {
+        read_name(s, sequence);
+        col->sequence = sequence;
+    }
 }
 
 /* Tags 9 to 11: ADD COLUMN with the value existing rows received from a
- * clock default, DROP COLUMN, and ALTER COLUMN with its action. */
+ * clock default, DROP COLUMN, and ALTER COLUMN with its action; SET
+ * DEFAULT to a sequence's next value is action 7, with the sequence. */
 static void write_column_change(snapshot_stream_t *s, db_change_t *entry)
 {
     db_column_change_t *c;
@@ -2583,6 +2612,11 @@ static void write_column_change(snapshot_stream_t *s, db_change_t *entry)
     } else if (entry->kind == ST_DROP_COLUMN) write_name(s, c->column.name);
     else {
         write_name(s, c->column.name);
+        if (c->action == 1 && db_sequence_default(col)) {
+            write_byte(s, 7);
+            write_name(s, col->sequence);
+            return;
+        }
         write_byte(s, c->action);
         if (c->action == 1) {
             write_byte(s, col->clock_default);
@@ -2593,7 +2627,7 @@ static void write_column_change(snapshot_stream_t *s, db_change_t *entry)
 
 static void read_column_change(snapshot_stream_t *s, int tag)
 {
-    char table[64], column[64], domain[64];
+    char table[64], column[64], domain[64], sequence[64];
     db_column_t def, *target;
     db_change_t change;
     db_value_t fill;
@@ -2608,7 +2642,7 @@ static void read_column_change(snapshot_stream_t *s, int tag)
     action = 0;
     read_name(s, table);
     if (tag == 9) {
-        read_column_def(s, &def, column, domain);
+        read_column_def(s, &def, column, domain, sequence);
         if (s->status == DB_OK && def.has_default)
             read_cell(s, &def, def.clock_default ? &fill : &def.default_value);
     } else {
@@ -2616,16 +2650,24 @@ static void read_column_change(snapshot_stream_t *s, int tag)
         def.name = column;
         if (tag == 11) {
             action = read_byte(s);
-            if (s->status == DB_OK && (action < 1 || action > 6)) corrupt(s);
+            if (s->status == DB_OK && (action < 1 || action > 7)) corrupt(s);
+            if (s->status == DB_OK && action == 7) {
+                /* SET DEFAULT NEXT VALUE FOR the sequence. */
+                read_name(s, sequence);
+                def.has_default = 1;
+                def.clock_default = 2;
+                def.sequence = sequence;
+                action = 1;
+            } else
             if (s->status == DB_OK && action == 5) {
                 /* SET DATA TYPE: the column as it became. */
                 char name[64];
-                read_column_def(s, &def, name, domain);
+                read_column_def(s, &def, name, domain, sequence);
                 def.name = column;
                 if (s->status == DB_OK && (strcmp(name, column) || def.domain)) corrupt(s);
             }
         }
-        if (s->status == DB_OK && action == 1) {
+        if (s->status == DB_OK && action == 1 && !def.clock_default) {
             key = table;
             found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
             target = NULL;
@@ -2664,6 +2706,13 @@ static void write_constraint_change(snapshot_stream_t *s, db_change_t *entry)
     write_byte(s, add ? 13 : 14);
     write_name(s, entry->name);
     write_byte(s, entry->constraint);
+    if (entry->constraint == DB_CONSTRAINT_IDENTITY) {
+        /* ADD GENERATED ... AS IDENTITY: the column, ALWAYS, the state. */
+        write_name(s, ((db_column_t *)ds_vec_at(&entry->table->columns, entry->first))->name);
+        write_byte(s, entry->table->identity_always);
+        write_sequence_state(s, entry->table->identity);
+        return;
+    }
     if (entry->constraint == DB_CONSTRAINT_CHECK) {
         db_check_t *check;
         check = (db_check_t *)ds_vec_at(&entry->items, 0);
@@ -3031,7 +3080,25 @@ static void read_constraint_change(snapshot_stream_t *s, int tag)
     if (s->status != DB_OK) return;
     key = table;
     found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
-    if (!found || (*found)->view_text || (*found)->sequence || kind > DB_CONSTRAINT_INDEX) { corrupt(s); return; }
+    if (!found || (*found)->view_text || (*found)->sequence || kind > DB_CONSTRAINT_IDENTITY) { corrupt(s); return; }
+    if (kind == DB_CONSTRAINT_IDENTITY) {
+        db_table_t *t;
+        db_sequence_t identity;
+        int always;
+        t = *found;
+        always = read_byte(s);
+        read_sequence_state(s, &identity);
+        if (s->status != DB_OK) return;
+        for (j = 0; j < ds_vec_size(&t->columns); j++)
+            if (!strcmp(((db_column_t *)ds_vec_at(&t->columns, j))->name, name)) break;
+        if (tag != 13 || t->identity || always > 1 || j == ds_vec_size(&t->columns)) { corrupt(s); return; }
+        t->identity = db_sequence_copy(s->db, &identity);
+        if (!t->identity) { s->status = db_alloc_error(s->db); return; }
+        t->identity_column = j;
+        t->identity_always = always;
+        t->version = ++s->db->layout_epoch;
+        return;
+    }
     if (tag == 14) {
         s->status = db_replay_drop_constraint(s->db, *found, name);
         return;

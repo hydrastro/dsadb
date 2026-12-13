@@ -282,6 +282,105 @@ static void block_char(block_state_t *b, int ch)
     } else block_word(b);
 }
 
+/* The script's characters, from -e's text or standard input. */
+typedef struct source {
+    const char *argument;
+    size_t position;
+} source_t;
+
+static int next_char(source_t *in)
+{
+    if (in->argument != NULL)
+        return in->argument[in->position] != '\0' ? (unsigned char)in->argument[in->position++] : EOF;
+    return fgetc(stdin);
+}
+
+/* COPY ... FROM STDIN, as pg_dump writes it: the words outside quotes,
+ * "copy" first and "from" then "stdin". *at: where "stdin" starts. */
+static int copy_from_stdin(const char *sql, size_t *at)
+{
+    size_t i, start;
+    int words, quote, from;
+    char word[8];
+    words = from = 0;
+    quote = 0;
+    for (i = 0; sql[i]; ) {
+        if (quote) { if (sql[i] == quote) quote = 0; i++; continue; }
+        if (sql[i] == '\'' || sql[i] == '"') { quote = sql[i++]; continue; }
+        if (sql[i] == '-' && sql[i + 1] == '-') {
+            while (sql[i] && sql[i] != '\n') i++;
+            continue;
+        }
+        if (sql[i] == '/' && sql[i + 1] == '*') {
+            for (i += 2; sql[i] && !(sql[i] == '*' && sql[i + 1] == '/'); i++) {}
+            if (sql[i]) i += 2;
+            continue;
+        }
+        if (!((sql[i] >= 'a' && sql[i] <= 'z') || (sql[i] >= 'A' && sql[i] <= 'Z') || sql[i] == '_')) { i++; continue; }
+        start = i;
+        while ((sql[i] >= 'a' && sql[i] <= 'z') || (sql[i] >= 'A' && sql[i] <= 'Z') || sql[i] == '_' ||
+               (sql[i] >= '0' && sql[i] <= '9')) i++;
+        if (i - start < sizeof(word)) {
+            size_t k;
+            for (k = 0; k < i - start; k++) word[k] = (char)(sql[start + k] | 32);
+            word[k] = '\0';
+        } else word[0] = '\0';
+        if (!words && strcmp(word, "copy")) return 0;
+        words++;
+        if (from && !strcmp(word, "stdin")) { *at = start; return 1; }
+        from = !strcmp(word, "from");
+    }
+    return 0;
+}
+
+/* The lines after COPY ... FROM STDIN up to "\." (or the end) into a
+ * temporary file; the statement then reads that file. */
+static int run_copy_data(db_t *db, source_t *in, const char *sql, size_t at, int show_stats,
+                         query_timeout_t *timeout)
+{
+    char path[] = "/tmp/dsadb-copy-XXXXXX";
+    char *statement, line[4];
+    FILE *data;
+    int fd, ch, ok;
+    size_t n, length;
+    fd = mkstemp(path);
+    if (fd < 0) { fputs("cannot make a temporary file for COPY data\n", stderr); return 0; }
+    data = fdopen(fd, "wb");
+    if (!data) { close(fd); unlink(path); fputs("cannot write COPY data\n", stderr); return 0; }
+    /* The rest of the COPY statement's line is not data. */
+    do ch = next_char(in); while (ch != EOF && ch != '\n');
+    ok = 1;
+    n = 0;
+    while (ok && ch != EOF) {
+        ch = next_char(in);
+        if (ch == EOF) break;
+        if (n < sizeof(line)) line[n] = (char)ch;
+        n++;
+        if (ch == '\n') {
+            if ((n == 3 && line[0] == '\\' && line[1] == '.') ||
+                (n == 4 && line[0] == '\\' && line[1] == '.' && line[2] == '\r')) break;
+            if (n <= sizeof(line) ? fwrite(line, 1, n, data) != n : fputc('\n', data) == EOF) ok = 0;
+            n = 0;
+            continue;
+        }
+        if (n == sizeof(line) && fwrite(line, 1, n, data) != n) ok = 0;
+        if (n > sizeof(line) && fputc(ch, data) == EOF) ok = 0;
+    }
+    if (ok && n && n <= sizeof(line) && !(n == 2 && line[0] == '\\' && line[1] == '.') &&
+        fwrite(line, 1, n, data) != n) ok = 0;
+    if (fclose(data) != 0) ok = 0;
+    if (!ok) { unlink(path); fputs("cannot write COPY data\n", stderr); return 0; }
+    length = strlen(sql);
+    statement = (char *)malloc(length + sizeof(path) + 4);
+    if (!statement) { unlink(path); fputs("cannot allocate the COPY statement\n", stderr); return 0; }
+    memcpy(statement, sql, at);
+    sprintf(statement + at, "'%s'%s", path, sql + at + 5);
+    ok = run_statement(db, statement, show_stats, timeout);
+    free(statement);
+    unlink(path);
+    return ok;
+}
+
 /* MySQL's DELIMITER command at the start of a statement: "delimiter",
  * white space, then the new terminator up to the end of the line. 1 when
  * buffer[0 .. used - 1] holds the word and white space so far. */
@@ -312,6 +411,7 @@ static int read_delimiter(const char *buffer, size_t used, char *out, size_t siz
 
 static int run_script(db_t *db, const char *argument, int show_stats, query_timeout_t *timeout)
 {
+    source_t in;
     block_state_t block;
     char *buffer, *grown;
     char delimiter[16];
@@ -341,10 +441,20 @@ static int run_script(db_t *db, const char *argument, int show_stats, query_time
     depth = 0;
     ok = 1;
     memset(&block, 0, sizeof(block));
+    in.argument = argument;
+    in.position = 0;
+    (void)position;
     for (;;) {
-        if (argument != NULL) ch = argument[position] != '\0' ? (unsigned char)argument[position++] : EOF;
-        else ch = fgetc(stdin);
+        ch = next_char(&in);
         if (ch == EOF) break;
+        if (ch == '\\' && !quote && !comment && !command && !meaningful) {
+            /* A psql meta-command (\connect, \restrict, \set ...) where a
+             * statement would start: its line is not SQL. */
+            do ch = next_char(&in); while (ch != EOF && ch != '\n');
+            used = 0;
+            previous = '\n';
+            continue;
+        }
         if (ch == 0) { fputs("NUL byte in SQL input\n", stderr); ok = 0; break; }
         if (used == INPUT_LIMIT) { fputs("SQL statement too long\n", stderr); ok = 0; break; }
         if (used == capacity) {
@@ -395,8 +505,11 @@ static int run_script(db_t *db, const char *argument, int show_stats, query_time
                  used >= delimiter_length && !memcmp(buffer + used - delimiter_length, delimiter, delimiter_length) :
                  ch == ';' && !block_open(&block)) {
             /* The terminator ends the statement; ";" not inside a block. */
+            size_t at;
             buffer[used - delimiter_length] = '\0';
-            if (meaningful && !run_statement(db, buffer, show_stats, timeout)) { ok = 0; break; }
+            if (meaningful && copy_from_stdin(buffer, &at)) {
+                if (!run_copy_data(db, &in, buffer, at, show_stats, timeout)) { ok = 0; break; }
+            } else if (meaningful && !run_statement(db, buffer, show_stats, timeout)) { ok = 0; break; }
             used = 0; meaningful = 0;
             memset(&block, 0, sizeof(block));
         } else {

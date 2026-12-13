@@ -351,7 +351,9 @@ db_status_t db_parse_interval_units(db_t *db, const char *text, size_t size, int
             dt = 1;
         }
     }
-    if (!any || (ym && dt)) goto invalid;
+    if (!any) goto invalid;
+    if (ym && dt)
+        return db_fail(db, DB_RANGE, offset, "an interval holds years and months or days and time, not both");
     if (wanted && (wanted == DB_INTERVAL_YM ? dt : ym))
         return db_fail(db, DB_TYPE, offset, "interval text has the other interval class");
     if (ym || wanted == DB_INTERVAL_YM) return make_months(db, months, offset, out);

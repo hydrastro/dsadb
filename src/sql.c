@@ -2306,6 +2306,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "plainto_tsquery", OP_PLAINTO_TSQUERY, 1, 2 }, { "phraseto_tsquery", OP_PHRASETO_TSQUERY, 1, 2 },
         { "websearch_to_tsquery", OP_WEBSEARCH_TO_TSQUERY, 1, 2 }, { "ts_rank", OP_TS_RANK, 2, 4 },
         { "ts_rank_cd", OP_TS_RANK, 2, 4 }, { "setweight", OP_SETWEIGHT, 2, 2 }, { "strip", OP_STRIP, 1, 1 },
+        { "set_config", OP_SET_CONFIG, 3, 3 },
         { "st_geomfromtext", OP_ST_GEOMFROMTEXT, 1, 2 }, { "st_geometryfromtext", OP_ST_GEOMFROMTEXT, 1, 2 },
         { "st_geomfromewkt", OP_ST_GEOMFROMTEXT, 1, 1 }, { "st_wkttosql", OP_ST_GEOMFROMTEXT, 1, 1 },
         { "st_pointfromtext", OP_ST_POINTFROMTEXT, 1, 2 }, { "st_linefromtext", OP_ST_LINEFROMTEXT, 1, 2 },
@@ -3391,28 +3392,77 @@ static int next_value_for(parser_t *p)
     return 1;
 }
 
+/* A sequence named by a string, as PostgreSQL's regclass reads one:
+ * name, schema.name or catalog.schema.name, each part folded to lower
+ * case unless double-quoted, then an optional ::regclass. The sequence's
+ * catalog key, or NULL. */
+static char *sequence_string(parser_t *p)
+{
+    char *text, *parts[3], *schema;
+    size_t size, i, w, n, offset;
+    offset = p->start;
+    text = string_literal(p, &size);
+    if (!text) return NULL;
+    n = i = w = 0;
+    for (;;) {
+        if (n == 3) goto invalid;
+        parts[n++] = text + w;
+        if (i < size && text[i] == '"') {
+            for (i++;; i++) {
+                if (i >= size) goto invalid;
+                if (text[i] == '"') {
+                    if (i + 1 < size && text[i + 1] == '"') { text[w++] = '"'; i++; continue; }
+                    i++;
+                    break;
+                }
+                text[w++] = text[i];
+            }
+        } else
+            for (; i < size && text[i] != '.'; i++) text[w++] = (char)lower_ascii((unsigned char)text[i]);
+        if (text + w == parts[n - 1] || (size_t)(text + w - parts[n - 1]) > 63) goto invalid;
+        if (i == size) break;
+        if (text[i] != '.') goto invalid;
+        text[w++] = '\0';
+        i++;
+    }
+    text[w] = '\0';
+    if (p->token == TK_COLON && p->end < p->size && p->sql[p->end] == ':') {
+        advance(p);
+        advance(p);
+        expect_keyword(p, "regclass");
+        if (p->status != DB_OK) return NULL;
+    }
+    if (n == 1) return resolve_name(p, parts[0]);
+    if (n == 3 && strcmp(parts[0], "dsadb")) {
+        p->status = db_fail(p->stmt->db, DB_NOT_FOUND, offset, "unknown catalog");
+        return NULL;
+    }
+    schema = parts[n - 2];
+    if (!strcmp(schema, "public") || !strcmp(schema, "module")) return parts[n - 1];
+    if (!db_schema_exists(p->stmt->db, schema, strlen(schema))) {
+        p->status = db_fail(p->stmt->db, DB_NOT_FOUND, offset, "unknown schema");
+        return NULL;
+    }
+    p->stmt->db->resolved_names++;
+    return schema_key(p, schema, strlen(schema), parts[n - 1]);
+invalid:
+    p->status = db_fail(p->stmt->db, DB_SYNTAX, offset, "invalid sequence name");
+    return NULL;
+}
+
 /* NEXTVAL('s'), CURRVAL('s') and SETVAL('s', n [, called]) name their
  * sequence with a string, as in PostgreSQL. Called at the parenthesis. */
 static int sequence_call(parser_t *p, db_expr_t *expr)
 {
     db_expr_t *tail;
-    char *name;
-    size_t size, i;
     if (!strcmp(expr->name, "nextval")) expr->op = OP_NEXTVAL;
     else if (!strcmp(expr->name, "currval")) expr->op = OP_CURRVAL;
     else if (!strcmp(expr->name, "setval")) expr->op = OP_SETVAL;
     else return 0;
     advance(p);
     if (p->token != TK_STRING) { parse_fail(p, DB_SYNTAX, "expected a sequence name string"); return 1; }
-    name = string_literal(p, &size);
-    if (!name) return 1;
-    if (!size || size > 63) { parse_fail(p, DB_LIMIT, "identifiers must contain 1 to 63 bytes"); return 1; }
-    if (size >= 2 && name[0] == '"' && name[size - 1] == '"') {
-        memmove(name, name + 1, size - 2);
-        size -= 2;
-    } else for (i = 0; i < size; i++) name[i] = (char)lower_ascii((unsigned char)name[i]);
-    name[size] = '\0';
-    expr->name = strchr(name, '.') ? name : resolve_name(p, name);
+    expr->name = sequence_string(p);
+    if (!expr->name) return 1;
     tail = NULL;
     if (expr->op == OP_SETVAL) {
         expect(p, TK_COMMA);
@@ -3643,6 +3693,20 @@ static db_expr_t *prefix(parser_t *p)
         expr->base = p->base_columns;
         expr->name = identifier(p);
         if (p->status != DB_OK) return NULL;
+        if (!quoted && p->token == TK_DOT && !strcmp(expr->name, "pg_catalog")) {
+            /* PostgreSQL's pg_catalog.f(...) calls the built-in f. */
+            parser_t look;
+            char *name;
+            look = *p;
+            advance(&look);
+            if (look.token == TK_NAME && !look.quoted) {
+                name = identifier(&look);
+                if (look.status == DB_OK && look.token == TK_LPAREN) {
+                    *p = look;
+                    expr->name = name;
+                }
+            }
+        }
         if (!quoted && (!strcmp(expr->name, "array") || !strcmp(expr->name, "multiset")) &&
             (p->token == TK_LBRACKET || p->token == TK_LPAREN)) {
             /* ARRAY [e, ...] | ARRAY (query), MULTISET [...] | MULTISET (query). */
@@ -4143,6 +4207,19 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
                     left = subquery(p, all ? SOURCE_ALL : SOURCE_ANY, left, op, offset);
                     continue;
                 }
+                if (!keyword(&look, "values")) {
+                    /* x op ANY (array), as PostgreSQL writes IN lists. */
+                    *p = look;
+                    parent = node(p, all ? OP_ALL_ARRAY : OP_ANY_ARRAY, offset);
+                    if (!parent) break;
+                    parent->value.u.basic.integer = op;
+                    tail = NULL;
+                    add_arg(parent, &tail, left);
+                    add_arg(parent, &tail, expression(p, 0));
+                    expect(p, TK_RPAREN);
+                    left = parent;
+                    continue;
+                }
                 if (take_keyword(&look,"values")) {
                     *p = look;
                     parent = node(p,all ? OP_ALL_VALUES : OP_ANY_VALUES,offset);
@@ -4299,17 +4376,159 @@ static int uuid_default(const parser_t *p)
     return look.token == TK_RPAREN;
 }
 
-static void column_default(parser_t *p, db_column_t *column)
+static int followed_by(const parser_t *p, enum token_kind token, const char *word);
+
+/* No column, parameter, variable, aggregate, window, subquery, sequence,
+ * clock, random number, UUID or SQL-invoked function: the expression's
+ * value is the same whenever it is computed. */
+static int fixed_tree(const db_expr_t *e, size_t depth)
+{
+    const db_expr_t *arg;
+    if (!e || depth > 64) return 0;
+    if (e->op == OP_LITERAL) return 1;
+    if (e->op < OP_NEG || e->op == OP_SUBQUERY || e->op == OP_NEXTVAL || e->op == OP_CURRVAL ||
+        e->op == OP_SETVAL || e->op == OP_RANDOM || e->op == OP_UUID || e->op == OP_CALL || e->op == OP_SAMPLE)
+        return 0;
+    for (arg = e->left; arg; arg = arg->next)
+        if (!fixed_tree(arg, depth + 1)) return 0;
+    return !e->right || fixed_tree(e->right, depth + 1);
+}
+
+typedef struct folded {
+    parser_t *p;
+    db_value_t *out;
+} folded_t;
+
+static db_status_t folded_row(db_t *db, const db_batch_t *b, size_t r, void *user)
+{
+    folded_t *f;
+    db_value_t v;
+    db_status_t status;
+    f = (folded_t *)user;
+    status = db_vector_cell(db, &b->columns[0], r, &v);
+    if (status != DB_OK) return status;
+    if (db_is_string(v.type)) {
+        char *copy;
+        copy = db_arena_copy(f->p->stmt, v.u.basic.text.data, v.u.basic.text.size);
+        if (!copy) return db_alloc_error(db);
+        v.u.basic.text.data = copy;
+    }
+    *f->out = v;
+    return DB_OK;
+}
+
+/* DEFAULT with an expression of literals, operators, casts and functions
+ * whose value is fixed, as PostgreSQL writes defaults ('x'::character
+ * varying, (0)::numeric, '{}'::text[]): its value, computed here once. */
+static void folded_default(parser_t *p, db_column_t *column)
+{
+    db_t *db;
+    db_expr_t *e;
+    db_sql_text_t b;
+    folded_t f;
+    size_t start, end;
+    db_status_t status;
+    db = p->stmt->db;
+    start = p->start;
+    e = expression(p, 0);
+    if (!e || p->status != DB_OK) return;
+    if (!fixed_tree(e, 0)) {
+        p->status = db_fail(db, DB_SYNTAX, start, "a column default must be a constant, CURRENT_TIMESTAMP or "
+                            "another datetime value function, a UUID function or a sequence's next value");
+        return;
+    }
+    end = p->token == TK_END ? p->size : p->start;
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    db_sql_put(&b, "SELECT ");
+    db_sql_add(&b, p->sql + start, end - start);
+    f.p = p;
+    f.out = &column->default_value;
+    db_value_clear(f.out);
+    status = db_sql_run_text(db, &b, 0, folded_row, &f);
+    db_free(db, b.data);
+    if (status != DB_OK) {
+        db->error.offset = start;
+        p->status = status;
+    }
+}
+
+/* DEFAULT NEXT VALUE FOR s, PostgreSQL's nextval('s'[::regclass]) or
+ * MariaDB's NEXTVAL(s): each row a number from the sequence. 0 when the
+ * default is something else. */
+static int sequence_default(parser_t *p, db_column_t *column, int domain)
+{
+    db_table_t **found;
+    const char *key;
+    char *name;
+    size_t offset;
+    offset = p->start;
+    if (next_value_for(p)) name = relation_name(p, NULL);
+    else if (keyword(p, "nextval") && followed_by(p, TK_LPAREN, NULL)) {
+        advance(p);
+        advance(p);
+        name = p->token == TK_STRING ? sequence_string(p) : relation_name(p, NULL);
+        expect(p, TK_RPAREN);
+    } else return 0;
+    if (p->status != DB_OK) return 1;
+    if (domain) {
+        p->status = db_fail(p->stmt->db, DB_SYNTAX, offset, "a domain's default cannot be a sequence's next value");
+        return 1;
+    }
+    key = name;
+    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+    if (!found || !(*found)->sequence) {
+        p->status = db_fail(p->stmt->db, DB_NOT_FOUND, offset, found ? "not a sequence" : "unknown sequence");
+        return 1;
+    }
+    /* ALTER COLUMN SET DEFAULT checks the column's type as it runs. */
+    if (column->type != DB_NULL && !db_is_numeric(column->type)) {
+        p->status = db_fail(p->stmt->db, DB_TYPE, offset, "a sequence default needs a numeric column");
+        return 1;
+    }
+    column->clock_default = 2;
+    column->sequence = name;
+    return 1;
+}
+
+/* The token after a default's literal carries on an expression. */
+static int continues_expression(const parser_t *p)
+{
+    if (p->token == TK_COLON) return p->end < p->size && p->sql[p->end] == ':';
+    return p->token == TK_PLUS || p->token == TK_MINUS || p->token == TK_STAR || p->token == TK_SLASH ||
+           p->token == TK_PERCENT || p->token == TK_PIPE || keyword(p, "collate");
+}
+
+/* NOW() or TRANSACTION_TIMESTAMP() next: PostgreSQL's and MySQL's
+ * CURRENT_TIMESTAMP. */
+static int now_call(const parser_t *p)
+{
+    parser_t look;
+    if (!keyword(p, "now") && !keyword(p, "transaction_timestamp")) return 0;
+    look = *p;
+    advance(&look);
+    if (look.token != TK_LPAREN) return 0;
+    advance(&look);
+    return look.token == TK_RPAREN;
+}
+
+/* The literal forms of a default; 0 when the default is none of them. */
+static int literal_default(parser_t *p, db_column_t *column)
 {
     db_expr_t *literal;
     db_value_t *value;
     int negative, signed_literal;
-    if (column->has_default) { parse_fail(p, DB_SYNTAX, "duplicate DEFAULT clause"); return; }
-    column->has_default = 1;
     value = &column->default_value;
     negative = p->token == TK_MINUS;
     signed_literal = negative || p->token == TK_PLUS;
-    if (signed_literal) advance(p);
+    if (signed_literal) {
+        parser_t look;
+        look = *p;
+        advance(&look);
+        if (look.token != TK_WIDE && look.token != TK_DECIMAL && look.token != TK_NUMBER && look.token != TK_FLOAT)
+            return 0;
+        advance(p);
+    }
     if (p->token == TK_WIDE || p->token == TK_DECIMAL || p->token == TK_NUMBER || p->token == TK_FLOAT) {
         if (p->token == TK_NUMBER) {
             value->type = DB_INTEGER;
@@ -4328,49 +4547,77 @@ static void column_default(parser_t *p, db_column_t *column)
                 negative, p->token == TK_WIDE ? DB_BIGINT : DB_DECIMAL, p->start, value);
         }
         advance(p);
-    } else if (!signed_literal && uuid_default(p)) {
+    } else if (uuid_default(p)) {
         /* DEFAULT GEN_RANDOM_UUID() (or UUID(), UUID_GENERATE_V4()): a new
          * UUID for each row, in a character column of 36 or more. */
         if (column->type != DB_TEXT || (column->char_limit > 0 && column->char_limit < 36)) {
-            parse_fail(p, DB_TYPE, "a UUID default needs a character column of 36 or more"); return;
+            parse_fail(p, DB_TYPE, "a UUID default needs a character column of 36 or more"); return 1;
         }
         column->clock_default = 1;
         advance(p);
         expect(p, TK_LPAREN);
         expect(p, TK_RPAREN);
-    } else if (!signed_literal && clock_keyword(p) != DB_NULL) {
+    } else if (now_call(p)) {
+        if (column->type != DB_TIMESTAMP && db_zoneless(column->type) != DB_TIMESTAMP) {
+            parse_fail(p,DB_TYPE,"current time default must match column type"); return 1;
+        }
+        column->clock_default = 1;
+        advance(p);
+        advance(p);
+        advance(p);
+    } else if (clock_keyword(p) != DB_NULL) {
         if (column->type != clock_keyword(p) && db_zoneless(column->type) != clock_keyword(p)) {
-            parse_fail(p,DB_TYPE,"current time default must match column type"); return;
+            parse_fail(p,DB_TYPE,"current time default must match column type"); return 1;
         }
         column->clock_default = 1;
         advance(p);
         if (p->token == TK_LPAREN && column->type != DB_DATE) {
             /* The column's own fractional precision applies on assignment. */
             advance(p);
+            if (p->status == DB_OK && p->token == TK_RPAREN) {
+                /* CURRENT_TIMESTAMP(), as MySQL writes it. */
+                advance(p);
+                return 1;
+            }
             if (p->status == DB_OK && (p->token != TK_NUMBER || p->number > 6)) {
-                parse_fail(p, DB_SYNTAX, "time precision must be 0 to 6"); return;
+                parse_fail(p, DB_SYNTAX, "time precision must be 0 to 6"); return 1;
             }
             advance(p);
             expect(p, TK_RPAREN);
         }
-    } else if (!signed_literal && temporal_literal(p,value)) {
-        return;
-    } else if (!signed_literal && keyword(p, "unknown")) {
+    } else if (temporal_literal(p,value)) {
+        return 1;
+    } else if (keyword(p, "unknown")) {
         if (column->type != DB_BOOLEAN) {
-            parse_fail(p, DB_TYPE, "DEFAULT UNKNOWN needs a BOOLEAN column"); return;
+            parse_fail(p, DB_TYPE, "DEFAULT UNKNOWN needs a BOOLEAN column"); return 1;
         }
         db_value_clear(value);
         advance(p);
-    } else if (!signed_literal && (p->token == TK_STRING || keyword(p,"true") ||
-               keyword(p,"false") || keyword(p,"null"))) {
+    } else if (p->token == TK_STRING || keyword(p,"true") || keyword(p,"false") || keyword(p,"null")) {
         size_t offset;
         offset = p->start;
         literal = prefix(p);
         if (literal) *value = literal->value;
+        if (p->status == DB_OK && value->type == DB_TEXT && !column->domain && !continues_expression(p) &&
+            db_is_collection(column->type)) {
+            /* '{a,b}', PostgreSQL's array literal; kept in the arena. */
+            db_value_t typed;
+            char *copy;
+            p->status = db_collection_literal(p->stmt, column, value->u.basic.text.data, value->u.basic.text.size,
+                                              &typed);
+            if (p->status != DB_OK) {
+                p->stmt->db->error.offset = offset;
+                return 1;
+            }
+            copy = db_arena_copy(p->stmt, typed.u.basic.text.data, typed.u.basic.text.size);
+            if (!copy) { p->status = db_alloc_error(p->stmt->db); return 1; }
+            typed.u.basic.text.data = copy;
+            *value = typed;
+        }
         /* A quoted default of a number, BOOLEAN, datetime or interval
          * column, DEFAULT '5' or DEFAULT '2024-01-01' as PostgreSQL and
          * MySQL write them: the string cast to the column's type. */
-        if (p->status == DB_OK && value->type == DB_TEXT && !column->domain &&
+        if (p->status == DB_OK && value->type == DB_TEXT && !column->domain && !continues_expression(p) &&
             (db_is_numeric(column->type) || column->type == DB_BOOLEAN || db_is_temporal(column->type) ||
              db_is_interval(column->type))) {
             db_value_t typed, stored;
@@ -4379,14 +4626,42 @@ static void column_default(parser_t *p, db_column_t *column)
             if (p->status == DB_OK) p->status = db_copy_cell(p->stmt->db, column, &typed, &stored);
             if (p->status != DB_OK) {
                 p->stmt->db->error.offset = offset;
-                return;
+                return 1;
             }
             *value = stored;
         }
-    } else parse_fail(p, DB_SYNTAX, "expected literal column default");
+    } else return 0;
+    return 1;
 }
 
-static int followed_by(const parser_t *p, enum token_kind token, const char *word);
+/* DEFAULT ...: a literal, a datetime value function, a UUID function, a
+ * sequence's next value, or an expression whose value is fixed. A
+ * domain's default (domain 1) is no sequence's. */
+static void default_clause(parser_t *p, db_column_t *column, int domain)
+{
+    parser_t start;
+    if (column->has_default) { parse_fail(p, DB_SYNTAX, "duplicate DEFAULT clause"); return; }
+    column->has_default = 1;
+    start = *p;
+    if (sequence_default(p, column, domain)) return;
+    if (!literal_default(p, column)) {
+        if (p->status == DB_OK) folded_default(p, column);
+        return;
+    }
+    if (p->status == DB_OK && continues_expression(p)) {
+        /* 'x'::character varying, -1 * 2, CURRENT_DATE + 1: read again whole. */
+        *p = start;
+        column->clock_default = 0;
+        db_value_clear(&column->default_value);
+        folded_default(p, column);
+    }
+}
+
+static void column_default(parser_t *p, db_column_t *column)
+{
+    default_clause(p, column, 0);
+}
+
 static void session_assignments(parser_t *p);
 
 /* MySQL's ON UPDATE CURRENT_TIMESTAMP [(n)] (or NOW(), LOCALTIMESTAMP)
@@ -6368,7 +6643,7 @@ static void domain_body(parser_t *p, db_domain_def_t *def, const char *domain)
         }
         if (!name && take_keyword(p, "default")) {
             begin = p->start;
-            column_default(p, &def->type);
+            default_clause(p, &def->type, 1);
             def->default_text = span_text(p, begin, p->start);
         } else if (take_keyword(p, "not")) {
             expect_keyword(p, "null");
@@ -6594,6 +6869,9 @@ static void create_domain(parser_t *p)
 /* ALTER DOMAIN name {SET DEFAULT x | DROP DEFAULT | SET NOT NULL | DROP NOT NULL
  * | ADD [CONSTRAINT n] CHECK (c) | DROP CONSTRAINT [IF EXISTS] n [RESTRICT|CASCADE]
  * | RENAME CONSTRAINT n TO m}: the domain is replaced by its new definition. */
+static void owner_to(parser_t *p, char *key);
+static int owner_to_follows(const parser_t *p);
+
 static void alter_domain(parser_t *p)
 {
     db_domain_def_t *def;
@@ -6609,6 +6887,10 @@ static void alter_domain(parser_t *p)
     key = p->stmt->table_name;
     found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
     if (!found || !db_is_domain(*found)) { parse_fail(p, DB_NOT_FOUND, "unknown domain"); return; }
+    if (owner_to_follows(p)) {
+        owner_to(p, p->stmt->table_name);
+        return;
+    }
     depend(p, *found);
     def = (db_domain_def_t *)db_arena_alloc(p->stmt, sizeof(*def));
     if (!def) { p->status = db_alloc_error(p->stmt->db); return; }
@@ -6619,7 +6901,7 @@ static void alter_domain(parser_t *p)
             def->type.has_default = def->type.clock_default = 0;
             db_value_clear(&def->type.default_value);
             begin = p->start;
-            column_default(p, &def->type);
+            default_clause(p, &def->type, 1);
             def->default_text = span_text(p, begin, p->start);
         } else {
             expect_keyword(p, "not");
@@ -6697,6 +6979,10 @@ static void alter_type(parser_t *p)
     key = p->stmt->table_name;
     found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
     if (!found || !db_is_domain(*found)) { parse_fail(p, DB_NOT_FOUND, "unknown type"); return; }
+    if (owner_to_follows(p)) {
+        owner_to(p, p->stmt->table_name);
+        return;
+    }
     depend(p, *found);
     def = (db_domain_def_t *)db_arena_alloc(p->stmt, sizeof(*def));
     if (!def) { p->status = db_alloc_error(p->stmt->db); return; }
@@ -7050,6 +7336,12 @@ static void sequence_options(parser_t *p, db_sequence_def_t *def, int alter, int
             def->has_cycle = def->cycle = 1;
         } else if (take_keyword(p, "cache")) {
             sequence_number(p, &ignored);
+        } else if (identity && keyword(p, "sequence") && followed_by(p, TK_END, "name")) {
+            /* PostgreSQL's name for the identity's sequence: SETVAL and
+             * NEXTVAL reach the identity through it. */
+            advance(p);
+            advance(p);
+            def->sequence_name = relation_name(p, NULL);
         } else if (keyword(p, "no")) {
             advance(p);
             if (take_keyword(p, "minvalue")) def->no_min = 1;
@@ -7489,6 +7781,32 @@ static void alter_columns(parser_t *p)
     take_keyword(p, "column");
     p->stmt->old_column = identifier(p);
     column.name = p->stmt->old_column;
+    if (keyword(p, "add") && followed_by(p, TK_END, "generated")) {
+        /* ADD GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(options)]:
+         * the column becomes the identity, as pg_dump writes identities. */
+        int always;
+        advance(p);
+        advance(p);
+        always = take_keyword(p, "always");
+        if (!always) {
+            expect_keyword(p, "by");
+            expect_keyword(p, "default");
+        }
+        expect_keyword(p, "as");
+        expect_keyword(p, "identity");
+        p->stmt->sequence_def = new_sequence_def(p);
+        if (!p->stmt->sequence_def) return;
+        if (p->token == TK_LPAREN) {
+            advance(p);
+            sequence_options(p, p->stmt->sequence_def, 0, 1);
+            expect(p, TK_RPAREN);
+        }
+        p->stmt->kind = ST_ADD_CONSTRAINT;
+        p->stmt->identity_add = 1;
+        p->stmt->identity_target = p->stmt->old_column;
+        p->stmt->identity_always = always;
+        return;
+    }
     /* Identity changes: RESTART [WITH n], SET GENERATED ..., SET <option>. */
     if (keyword(p, "restart") || (keyword(p, "set") && identity_alteration(p))) {
         p->stmt->kind = ST_ALTER_SEQUENCE;
@@ -7524,6 +7842,7 @@ static void alter_columns(parser_t *p)
         if (take_keyword(p, "default")) {
             p->stmt->alter_action = 1;
             if (clock_keyword(p) != DB_NULL) column.type = clock_keyword(p);
+            else if (now_call(p)) column.type = DB_TIMESTAMP;
             /* The column's type is checked as the change runs. */
             if (uuid_default(p)) { column.type = DB_TEXT; column.char_limit = -1; }
             column_default(p, &column);
@@ -17351,6 +17670,144 @@ static void create_schema(parser_t *p)
     p->stmt->view_text = text;
 }
 
+/* ... OWNER TO role, which pg_dump writes after each object. An object
+ * here belongs to its schema's owner (4.20), so for anything but a schema
+ * the statement checks that the session may change the object (key) and
+ * keeps it as it is. */
+static void owner_to(parser_t *p, char *key)
+{
+    db_stmt_t *s;
+    s = p->stmt;
+    expect_keyword(p, "owner");
+    expect_keyword(p, "to");
+    if (p->status != DB_OK) return;
+    if (keyword(p, "current_user") || keyword(p, "current_role") || keyword(p, "session_user")) advance(p);
+    else identifier(p);
+    s->kind = ST_MAINTENANCE;
+    s->cursor_flags = 4;
+    s->or_replace = 0;
+    s->no_data = 0;
+    s->table_name = key;
+}
+
+static int owner_to_follows(const parser_t *p)
+{
+    return keyword(p, "owner") && followed_by(p, TK_END, "to");
+}
+
+/* ALTER SCHEMA s OWNER TO role: role owns s, and so its objects, from
+ * then on; the entry "s." is replaced with "SCHEMA role". public stays
+ * the database owner's. */
+static void alter_schema(parser_t *p)
+{
+    db_stmt_t *s;
+    db_column_t column;
+    char *name, *owner, *text;
+    s = p->stmt;
+    name = schema_name(p);
+    if (p->status != DB_OK) return;
+    if (!owner_to_follows(p)) {
+        p->status = db_fail_state(s->db, "0A000", DB_SYNTAX, p->start, "ALTER SCHEMA supports OWNER TO only");
+        return;
+    }
+    if (!strcmp(name, "public")) {
+        owner_to(p, "public");
+        return;
+    }
+    advance(p);
+    advance(p);
+    if (keyword(p, "current_user") || keyword(p, "current_role") || keyword(p, "session_user")) {
+        owner = (char *)db_current_user(s->db);
+        if (keyword(p, "current_role") && s->db->session_role) owner = s->db->session_role;
+        advance(p);
+    } else owner = identifier(p);
+    if (p->status != DB_OK) return;
+    if (!db_schema_exists(s->db, name, strlen(name))) { parse_fail(p, DB_NOT_FOUND, "unknown schema"); return; }
+    s->kind = ST_CREATE;
+    s->no_data = 1;
+    s->owner_change = 1;
+    s->table_name = schema_key(p, name, strlen(name), "");
+    if (!s->table_name) return;
+    s->table_name[strlen(name) + 1] = '\0';
+    text = (char *)db_arena_alloc(s, strlen(owner) + 8);
+    if (!text) { p->status = db_alloc_error(s->db); return; }
+    strcpy(text, "SCHEMA ");
+    strcat(text, owner);
+    memset(&column, 0, sizeof(column));
+    column.name = "schema_owner";
+    column.type = DB_TEXT;
+    add_column(p, &column);
+    s->view_text = text;
+}
+
+/* ALTER [MATERIALIZED] VIEW v OWNER TO role, and ALTER {FUNCTION |
+ * PROCEDURE} f [(types)] OWNER TO role: see owner_to. */
+static void alter_owned_object(parser_t *p, int routine)
+{
+    db_table_t **found;
+    const char *key;
+    char *name;
+    size_t offset, depth;
+    if (!routine) take_keyword(p, "materialized");
+    advance(p);
+    offset = p->start;
+    name = relation_name(p, NULL);
+    if (p->status != DB_OK) return;
+    if (routine && p->token == TK_LPAREN) {
+        for (depth = 0; p->status == DB_OK && p->token != TK_END; advance(p)) {
+            if (p->token == TK_LPAREN) depth++;
+            else if (p->token == TK_RPAREN && !--depth) { advance(p); break; }
+        }
+    }
+    if (p->status != DB_OK) return;
+    key = name;
+    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+    if (!found || (routine ? !db_is_function(*found) : !(*found)->view_text || db_is_function(*found) ||
+                   db_is_trigger(*found) || db_is_domain(*found) || db_is_schema(*found) || db_is_assertion(*found) ||
+                   db_is_module(*found))) {
+        p->status = db_fail(p->stmt->db, DB_NOT_FOUND, offset, routine ? "unknown function" : "unknown view");
+        return;
+    }
+    if (!owner_to_follows(p)) {
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, p->start,
+                                  routine ? "ALTER FUNCTION supports OWNER TO only" : "ALTER VIEW supports OWNER TO only");
+        return;
+    }
+    owner_to(p, name);
+}
+
+/* ALTER SEQUENCE s OWNED BY {[schema.]table.column | NONE}. */
+static void owned_by(parser_t *p)
+{
+    db_stmt_t *s;
+    char *first, *second, *third;
+    s = p->stmt;
+    advance(p);
+    advance(p);
+    s->kind = ST_OWNED;
+    s->sequence_def = NULL;
+    if (take_keyword(p, "none")) return;
+    first = identifier(p);
+    expect(p, TK_DOT);
+    second = identifier(p);
+    if (p->status != DB_OK) return;
+    if (p->token != TK_DOT) {
+        s->new_name = resolve_name(p, first);
+        s->old_column = second;
+        return;
+    }
+    advance(p);
+    third = identifier(p);
+    if (p->status != DB_OK) return;
+    s->old_column = third;
+    if (!strcmp(first, "public")) s->new_name = second;
+    else if (!db_schema_exists(s->db, first, strlen(first))) parse_fail(p, DB_NOT_FOUND, "unknown schema");
+    else {
+        s->db->resolved_names++;
+        s->new_name = schema_key(p, first, strlen(first), second);
+    }
+}
+
 /* DROP SCHEMA [IF EXISTS] name [RESTRICT | CASCADE] (11.2): RESTRICT, the
  * default here as in most systems, refuses a schema with objects. */
 static void drop_schema(parser_t *p)
@@ -19510,9 +19967,8 @@ static void parse_statement(parser_t *pp)
             }
             /* A table's or a view's dependents: refused or dropped with it. */
             if (take_keyword(&p, "cascade")) {
-                if (stmt->drop_function || stmt->drop_trigger || stmt->drop_domain || stmt->drop_assertion ||
-                    stmt->drop_sequence)
-                    parse_fail(&p, DB_SYNTAX, "DROP ... CASCADE needs a table or a view");
+                if (stmt->drop_function || stmt->drop_trigger || stmt->drop_domain || stmt->drop_assertion)
+                    parse_fail(&p, DB_SYNTAX, "DROP ... CASCADE needs a table, a view or a sequence");
                 stmt->drop_behavior = DROP_CASCADE;
             } else if (take_keyword(&p, "restrict")) stmt->drop_behavior = DROP_RESTRICT;
         }
@@ -19520,6 +19976,10 @@ static void parse_statement(parser_t *pp)
         if (take_keyword(&p, "policy")) policy_statement(&p, 2);
         else if (take_keyword(&p, "domain")) alter_domain(&p);
         else if (take_keyword(&p, "type")) alter_type(&p);
+        else if (take_keyword(&p, "schema")) alter_schema(&p);
+        else if (keyword(&p, "view") || (keyword(&p, "materialized") && followed_by(&p, TK_END, "view")))
+            alter_owned_object(&p, 0);
+        else if (keyword(&p, "function") || keyword(&p, "procedure")) alter_owned_object(&p, 1);
         else if (take_keyword(&p, "role")) alter_role(&p, 0);
         else if (keyword(&p, "user") && followed_by(&p, TK_END, "mapping")) {
             advance(&p);
@@ -19534,10 +19994,22 @@ static void parse_statement(parser_t *pp)
             if (p.status == DB_OK) foreign_statement(&p, 3, "WRAPPER");
         }
         else if (take_keyword(&p, "sequence")) {
+            size_t offset;
             stmt->kind = ST_ALTER_SEQUENCE;
+            offset = p.start;
             stmt->table_name = relation_name(&p, NULL);
-            stmt->sequence_def = new_sequence_def(&p);
-            if (stmt->sequence_def) sequence_options(&p, stmt->sequence_def, 1, 0);
+            if (p.status == DB_OK && (owner_to_follows(&p) || (keyword(&p, "owned") && followed_by(&p, TK_END, "by")))) {
+                const char *key;
+                db_table_t **found;
+                key = stmt->table_name;
+                found = (db_table_t **)ds_rh_map_get(&stmt->db->catalog, &key);
+                if (!found || !(*found)->sequence) p.status = db_fail(stmt->db, DB_NOT_FOUND, offset, "unknown sequence");
+                else if (keyword(&p, "owner")) owner_to(&p, stmt->table_name);
+                else owned_by(&p);
+            } else {
+                stmt->sequence_def = new_sequence_def(&p);
+                if (stmt->sequence_def) sequence_options(&p, stmt->sequence_def, 1, 0);
+            }
         } else {
         int foreign;
         foreign = take_keyword(&p, "foreign");
@@ -19546,13 +20018,26 @@ static void parse_statement(parser_t *pp)
             expect_keyword(&p, "exists");
             stmt->if_exists = 1;
         }
+        /* PostgreSQL's ONLY: the table's partitions are views of it here. */
+        take_keyword(&p, "only");
         stmt->table_name = relation_name(&p, NULL);
-        if (p.status == DB_OK && foreign && !db_is_foreign_table(stmt->db, stmt->table_name)) {
+        if (p.status == DB_OK && owner_to_follows(&p)) {
+            const char *key;
+            db_table_t **found;
+            key = stmt->table_name;
+            found = (db_table_t **)ds_rh_map_get(&stmt->db->catalog, &key);
+            if (!found || db_is_function(*found) || db_is_trigger(*found) || db_is_domain(*found) ||
+                db_is_schema(*found) || db_is_assertion(*found) || db_is_module(*found))
+                parse_fail(&p, DB_NOT_FOUND, "unknown table");
+            else owner_to(&p, stmt->table_name);
+        } else if (p.status == DB_OK && foreign && !db_is_foreign_table(stmt->db, stmt->table_name)) {
             char message[160];
             sprintf(message, "\"%.60s\" is not a foreign table", db_bare_name(stmt->table_name));
             p.status = db_fail_state(stmt->db, "42809", DB_TYPE, p.start, message);
         }
-        if (p.status == DB_OK && foreign && keyword(&p, "options")) {
+        if (p.status != DB_OK || stmt->kind == ST_MAINTENANCE) {
+            /* Failed, or OWNER TO read. */
+        } else if (foreign && keyword(&p, "options")) {
             advance(&p);
             foreign_table_options(&p);
         } else if ((keyword(&p, "attach") || keyword(&p, "detach")) && followed_by(&p, TK_END, "partition")) {

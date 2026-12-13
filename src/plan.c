@@ -175,6 +175,7 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
             (x->value.u.row_test.width != y->value.u.row_test.width ||
              x->value.u.row_test.comparison != y->value.u.row_test.comparison)) return 0;
         if ((x->op == OP_ROW_COMPARE || x->op == OP_ANY_VALUES || x->op == OP_ALL_VALUES || x->op == OP_TIMESTAMPADD || x->op == OP_TIMESTAMPDIFF ||
+             x->op == OP_ANY_ARRAY || x->op == OP_ALL_ARRAY ||
              x->op == OP_COLLATE || x->op == OP_DATEDIFF ||
              (x->op >= OP_LIKE_REGEX && x->op <= OP_SAMPLE) || x->op == OP_TRIM || x->op == OP_LTRIM ||
              x->op == OP_NORMALIZE || x->op == OP_IS_NORMALIZED || x->op == OP_PERIOD_PREDICATE ||
@@ -366,6 +367,18 @@ static db_status_t bind_sequence(db_stmt_t *s, db_expr_t *expr)
     const char *name;
     name = expr->name;
     found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &name);
+    if (!found || !(*found)->sequence) {
+        /* PostgreSQL's name of an identity column's sequence. */
+        db_table_t *identity;
+        identity = db_identity_sequence(s->db, name);
+        if (identity) {
+            if (ds_vec_push(&s->sequences, &identity) != DS_OK) return db_alloc_error(s->db);
+            identity->plan_refs++;
+            expr->value.u.relation = identity;
+            db_require(s, identity->name, NULL, PRIV_UPDATE);
+            return DB_OK;
+        }
+    }
     if (!found) return db_fail(s->db, DB_NOT_FOUND, expr->offset, "unknown sequence");
     if (!(*found)->sequence) return db_fail(s->db, DB_TYPE, expr->offset, "not a sequence");
     if (ds_vec_push(&s->sequences, found) != DS_OK) return db_alloc_error(s->db);
@@ -946,6 +959,23 @@ static db_status_t untyped_assignment(db_stmt_t *s, db_expr_t *expr, size_t slot
     db_status_t status;
     if (!s->table || slot >= ds_vec_size(&s->table->columns) || expr->value.type != DB_TEXT) return DB_OK;
     column = (db_column_t *)ds_vec_at(&s->table->columns, slot);
+    if (!column->domain && db_is_collection(column->type)) {
+        /* '{a,b}' into an array column, as PostgreSQL reads it; the plan
+         * keeps the value, so it moves from text memory to the arena. */
+        char *copy;
+        status = db_collection_literal(s, column, expr->value.u.basic.text.data, expr->value.u.basic.text.size,
+                                       &typed);
+        if (status != DB_OK) {
+            s->db->error.offset = expr->offset;
+            return status;
+        }
+        copy = db_arena_copy(s, typed.u.basic.text.data, typed.u.basic.text.size);
+        if (!copy) return db_alloc_error(s->db);
+        typed.u.basic.text.data = copy;
+        expr->value = typed;
+        expr->untyped = 0;
+        return DB_OK;
+    }
     if (column->domain || !(db_is_numeric(column->type) || column->type == DB_BOOLEAN ||
                             db_is_temporal(column->type) || db_is_interval(column->type)))
         return DB_OK;
@@ -1031,7 +1061,15 @@ static db_status_t bind_targets(db_stmt_t *stmt)
     count = ds_vec_size(&stmt->targets);
     if (stmt->kind == ST_INSERT && (stmt->default_values || (count && count < width))) {
         columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
-        for (j=0; j<width; j++) if (columns[j].clock_default) stmt->uses_clock = 1;
+        for (j=0; j<width; j++) {
+            if (columns[j].clock_default) stmt->uses_clock = 1;
+            if (db_sequence_default(&columns[j])) {
+                /* An omitted column draws from its sequence, which needs USAGE. */
+                size_t k;
+                for (k = 0; k < count && ((db_target_t *)ds_vec_at(&stmt->targets, k))->column != j; k++) {}
+                if (stmt->default_values || k == count) db_require(stmt, columns[j].sequence, NULL, PRIV_USAGE);
+            }
+        }
     }
     if (stmt->conflict_count || stmt->upsert) {
         status = conflict_target(stmt);
@@ -2744,10 +2782,17 @@ generated:
     return db_fail(s->db, DB_CONSTRAINT, 0, "a generated column takes only DEFAULT");
 }
 
-static void bind_default(db_stmt_t *s, db_expr_t *expr, size_t slot)
+static db_status_t bind_default(db_stmt_t *s, db_expr_t *expr, size_t slot)
 {
     db_column_t *column;
     column = (db_column_t *)ds_vec_at(&s->table->columns, slot);
+    if (db_sequence_default(column)) {
+        /* The sequence's next value, as NEXTVAL would give it. */
+        expr->op = OP_NEXTVAL;
+        expr->index = 0;
+        expr->name = column->sequence;
+        return bind_sequence(s, expr);
+    }
     if (s->table->identity && slot == s->table->identity_column) {
         expr->op = OP_NEXTVAL;
         expr->index = 0;
@@ -2771,6 +2816,7 @@ static void bind_default(db_stmt_t *s, db_expr_t *expr, size_t slot)
         expr->op = OP_LITERAL;
         expr->value = column->default_value;
     }
+    return DB_OK;
 }
 
 db_status_t db_values_types(db_stmt_t *s)
@@ -3674,6 +3720,11 @@ static db_status_t compile_constraint(db_stmt_t *s)
     t = s->table;
     s->table_version = t->version;
     if (s->kind == ST_DROP_CONSTRAINT) return DB_OK;
+    if (s->identity_add) {
+        /* ADD GENERATED ... AS IDENTITY: checked as it runs. */
+        if (t->view_text || t->sequence) return db_fail(s->db, DB_TYPE, 0, "not a base table");
+        return DB_OK;
+    }
     if (ds_vec_size(&s->check_defs)) {
         check = (db_check_def_t *)ds_vec_at(&s->check_defs, 0);
         if (ds_vec_size(&t->checks) == DB_MAX_CHECKS)
@@ -4014,10 +4065,11 @@ db_status_t db_compile(db_stmt_t *s)
         return db_call_prepare(s);
     }
     if (s->kind == ST_MATVIEW || s->kind == ST_COMMENT || s->kind == ST_COLLATION || s->kind == ST_POLICY ||
-        s->kind == ST_PARTITION || s->kind == ST_FOREIGN || s->kind == ST_DROP_LIST) {
+        s->kind == ST_PARTITION || s->kind == ST_FOREIGN || s->kind == ST_DROP_LIST || s->kind == ST_OWNED) {
         s->plan = s->kind == ST_COMMENT ? "COMMENT" : s->kind == ST_COLLATION ? "COLLATION" :
                   s->kind == ST_POLICY ? "POLICY" : s->kind == ST_PARTITION ? "PARTITION" :
-                  s->kind == ST_FOREIGN ? "FOREIGN DATA" : s->kind == ST_DROP_LIST ? "DROP" : "MATERIALIZED VIEW";
+                  s->kind == ST_FOREIGN ? "FOREIGN DATA" : s->kind == ST_DROP_LIST ? "DROP" :
+                  s->kind == ST_OWNED ? "ALTER SEQUENCE" : "MATERIALIZED VIEW";
         return DB_OK;
     }
     if (s->kind >= ST_BEGIN) {
@@ -4033,7 +4085,8 @@ db_status_t db_compile(db_stmt_t *s)
         if (s->kind == ST_AUTHORIZATION) s->plan = "AUTHORIZATION";
         if (s->kind == ST_LOCK) s->plan = "LOCK TABLE";
         if (s->kind == ST_MAINTENANCE) s->plan = s->cursor_flags == 1 ? "CLUSTER" : s->cursor_flags == 2 ? "OPTIMIZE" :
-                                                 s->cursor_flags == 3 ? "SET" : "ANALYZE";
+                                                 s->cursor_flags == 3 ? "SET" : s->cursor_flags == 4 ? "ALTER OWNER" :
+                                                 "ANALYZE";
         if (s->kind >= ST_DECLARE_CURSOR && s->kind <= ST_MOVE_CURSOR) s->plan = "CURSOR";
         if (s->kind == ST_COPY_OUT) s->plan = "COPY";
         return DB_OK;
@@ -4174,11 +4227,8 @@ db_status_t db_compile(db_stmt_t *s)
             slot = s->kind == ST_UPDATE ? i : i % s->insert_width;
             if (ds_vec_size(&s->targets))
                 slot = ((db_target_t *)ds_vec_at(&s->targets, slot))->column;
-            if (expr->op == OP_DEFAULT) bind_default(s, expr, slot);
-            else {
-                status = untyped_assignment(s, expr, slot);
-                if (status != DB_OK) return status;
-            }
+            status = expr->op == OP_DEFAULT ? bind_default(s, expr, slot) : untyped_assignment(s, expr, slot);
+            if (status != DB_OK) return status;
         }
         status = program_new(s, expr, &program, 0, 0);
         if (status != DB_OK) return status;
@@ -4187,8 +4237,10 @@ db_status_t db_compile(db_stmt_t *s)
         db_upsert_set_t *assignment;
         s->binding_upsert = 1;
         for (assignment = s->upsert; assignment; assignment = assignment->next) {
-            if (assignment->expr->op == OP_DEFAULT) bind_default(s, assignment->expr, assignment->dst);
-            else if (assignment->expr->op == OP_LITERAL && assignment->expr->untyped) {
+            if (assignment->expr->op == OP_DEFAULT) {
+                status = bind_default(s, assignment->expr, assignment->dst);
+                if (status != DB_OK) return status;
+            } else if (assignment->expr->op == OP_LITERAL && assignment->expr->untyped) {
                 status = untyped_assignment(s, assignment->expr, assignment->dst);
                 if (status != DB_OK) return status;
             }

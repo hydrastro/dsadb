@@ -876,6 +876,30 @@ static void sequence_positions(dump_t *d)
     flush(d);
 }
 
+/* ALTER SEQUENCE s OWNED BY t.c, once both exist. */
+static db_status_t owned_row(db_t *db, const char *sequence, const char *table, const char *column, void *user)
+{
+    dump_t *d;
+    (void)db;
+    d = (dump_t *)user;
+    put(d, "ALTER SEQUENCE ");
+    put_key(d, sequence);
+    put(d, " OWNED BY ");
+    put_key(d, table);
+    put(d, ".");
+    put_name(d, column);
+    put(d, ";\n");
+    flush(d);
+    return d->status;
+}
+
+static void owned_sequences(dump_t *d)
+{
+    db_status_t status;
+    status = db_owned_each(d->db, owned_row, d);
+    if (d->status == DB_OK) d->status = status;
+}
+
 static long trigger_order(const db_table_t *t)
 {
     const char *at;
@@ -1142,6 +1166,7 @@ db_status_t db_dump(db_t *db, db_dump_writer_t write, void *user)
         flush(&d);
     }
     if (d.status == DB_OK) sequence_positions(&d);
+    if (d.status == DB_OK) owned_sequences(&d);
     if (d.status == DB_OK) triggers_and_assertions(&d);
     if (d.status == DB_OK) row_security(&d);
     if (d.status == DB_OK) privileges(&d);

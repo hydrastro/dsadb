@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""PostgreSQL compatibility: what pg_dump writes, and what it relies on.
+
+Fixed cases through the Python module: sequence defaults (DEFAULT
+nextval('s'), NEXT VALUE FOR s) in every way a row can take its default,
+their persistence, privileges, DROP SEQUENCE ... RESTRICT and CASCADE;
+defaults that are constant expressions ('x'::character varying,
+(0)::numeric, '{}'::text[]), now(), and array literals; x = ANY (array);
+OWNER TO, ALTER SCHEMA ... OWNER TO, ALTER SEQUENCE ... OWNED BY; ALTER
+COLUMN ... ADD GENERATED ... AS IDENTITY and the identity's sequence
+name; pg_catalog.f(...) and set_config.
+
+Then tests/pg_dump_sample.sql, written by PostgreSQL 16's pg_dump from
+tests/pg_dump_source.sql, goes through the command line tool (psql's
+meta-commands, COPY ... FROM stdin): its rows are checked one by one, its
+sequences, identities, defaults and constraints behave, and its own dump
+loads into the same text.
+
+Usage: pg_compat.py DSADB_MODULE.so DSADB_CLI
+"""
+import decimal
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def load(path, name="dsadb"):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+CHECKS = [0]
+
+
+def check(got, want, context):
+    CHECKS[0] += 1
+    assert got == want, (context, got, want)
+
+
+def run(db, sql):
+    try:
+        return db.execute(sql)
+    except Exception as e:  # dsadb.Error
+        return ("error", str(e))
+
+
+def case(db, sql, want):
+    got = run(db, sql)
+    if isinstance(want, str):
+        assert isinstance(got, tuple) and got[0] == "error" and want in got[1], (sql, got, want)
+        CHECKS[0] += 1
+    else:
+        check(got, want, sql)
+
+
+def sequence_defaults(dsadb):
+    db = dsadb.connect()
+    case(db, "CREATE SEQUENCE s START WITH 10", [])
+    case(db, "CREATE SCHEMA x", [])
+    case(db, 'CREATE SEQUENCE x."Odd""Name" START WITH 100 INCREMENT BY 5', [])
+    case(db, "CREATE TABLE a (id INTEGER DEFAULT nextval('s'::regclass), v TEXT)", [])
+    case(db, "CREATE TABLE b (id BIGINT DEFAULT NEXT VALUE FOR s, w BIGINT DEFAULT nextval('x.\"Odd\"\"Name\"'), v TEXT)", [])
+    case(db, "CREATE TABLE c (id DECIMAL(9, 0) DEFAULT NEXTVAL(s) PRIMARY KEY, v TEXT)", [])
+    # Every way to a default: omitted, DEFAULT, DEFAULT VALUES, many rows, a query.
+    case(db, "INSERT INTO a (v) VALUES ('one'), ('two')", [])
+    case(db, "INSERT INTO a VALUES (DEFAULT, 'three')", [])
+    case(db, "INSERT INTO a DEFAULT VALUES", [])
+    case(db, "INSERT INTO a (v) SELECT 'q' || CAST(n AS VARCHAR(3)) FROM (VALUES (1), (2)) AS t (n)", [])
+    case(db, "SELECT id, v FROM a ORDER BY id", [(10, "one"), (11, "two"), (12, "three"), (13, None),
+                                                (14, "q1"), (15, "q2")])
+    case(db, "INSERT INTO b (v) VALUES ('x')", [])
+    case(db, "SELECT * FROM b", [(16, 100, "x")])
+    case(db, "UPDATE b SET w = DEFAULT", [])
+    case(db, "SELECT w FROM b", [(105,)])
+    case(db, "INSERT INTO c (v) VALUES ('k')", [])
+    case(db, "INSERT INTO c (id, v) VALUES (17, 'clash') ON CONFLICT (id) DO UPDATE SET id = DEFAULT", [])
+    case(db, "SELECT * FROM c ORDER BY id", [(decimal.Decimal(18), "k")])
+    case(db, "MERGE INTO a USING (VALUES ('m')) AS src (v) ON a.v = src.v "
+             "WHEN NOT MATCHED THEN INSERT (v) VALUES (src.v)", [])
+    case(db, "SELECT id FROM a WHERE v = 'm'", [(19,)])
+    case(db, "SELECT currval('s'), currval('public.s')", [(19, 19)])
+    # How the default reads back.
+    case(db, "SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'b' ORDER BY 1",
+         [("id", 'NEXT VALUE FOR "s"'), ("v", None), ("w", 'NEXT VALUE FOR "x"."Odd""Name"')])
+    shown = db.execute("SHOW CREATE TABLE b")[0][1]
+    check('"id" BIGINT DEFAULT NEXT VALUE FOR "s"' in shown, True, shown)
+    # The sequence must exist and the column hold numbers.
+    case(db, "CREATE TABLE bad (id INTEGER DEFAULT nextval('nope'))", "unknown sequence")
+    case(db, "CREATE TABLE bad (id VARCHAR(5) DEFAULT nextval('s'))", "a sequence default needs a numeric column")
+    case(db, "CREATE DOMAIN d AS INTEGER DEFAULT nextval('s')", "a domain's default cannot be a sequence's next value")
+    case(db, "CREATE TABLE bad (id INTEGER DEFAULT nextval('a'))", "not a sequence")
+    # ALTER COLUMN: set, change type, drop.
+    case(db, "CREATE TABLE d (id INTEGER, v TEXT)", [])
+    case(db, "INSERT INTO d VALUES (1, 'old')", [])
+    case(db, "ALTER TABLE d ALTER COLUMN id SET DEFAULT nextval('s')", [])
+    case(db, "ALTER TABLE d ALTER COLUMN v SET DEFAULT nextval('s')", "a sequence default needs a numeric column")
+    case(db, "INSERT INTO d (v) VALUES ('new')", [])
+    case(db, "ALTER TABLE d ALTER COLUMN id SET DATA TYPE BIGINT", [])
+    case(db, "INSERT INTO d (v) VALUES ('wider')", [])
+    case(db, "ALTER TABLE d ALTER COLUMN id SET DATA TYPE VARCHAR(20)", "a sequence default needs a numeric column")
+    case(db, "SELECT * FROM d ORDER BY id", [(1, "old"), (20, "new"), (21, "wider")])
+    case(db, "BEGIN", [])
+    case(db, "ALTER TABLE d ALTER COLUMN id DROP DEFAULT", [])
+    case(db, "INSERT INTO d (v) VALUES ('none')", [])
+    case(db, "ROLLBACK", [])
+    case(db, "INSERT INTO d (v) VALUES ('back')", [])
+    case(db, "SELECT id FROM d WHERE v = 'back'", [(22,)])
+    # ADD COLUMN: an empty table only, since each row would draw a number.
+    case(db, "ALTER TABLE d ADD COLUMN n INTEGER DEFAULT nextval('s')", "a sequence default cannot fill existing rows")
+    case(db, "CREATE TABLE e (v TEXT)", [])
+    case(db, "ALTER TABLE e ADD COLUMN n INTEGER DEFAULT nextval('s') NOT NULL", [])
+    case(db, "INSERT INTO e (v) VALUES ('e')", [])
+    case(db, "SELECT * FROM e", [("e", 23)])
+    # DROP SEQUENCE: refused while a default draws from it; CASCADE drops the defaults.
+    case(db, "DROP SEQUENCE s", "sequence s is used by the default of column")
+    case(db, "ALTER TABLE s RENAME TO s2", "sequence s is used by the default of column")
+    case(db, "BEGIN", [])
+    case(db, "DROP SEQUENCE s CASCADE", [])
+    case(db, "INSERT INTO a (v) VALUES ('after')", [])
+    case(db, "SELECT id FROM a WHERE v = 'after'", [(None,)])
+    case(db, "ROLLBACK", [])
+    case(db, "INSERT INTO a (v) VALUES ('kept')", [])
+    case(db, "SELECT id FROM a WHERE v = 'kept'", [(24,)])
+    # USAGE on the sequence: needed to take its next value as a default.
+    case(db, "CREATE USER u", [])
+    case(db, "GRANT INSERT, SELECT ON a TO u", [])
+    case(db, "SET SESSION AUTHORIZATION u", [])
+    case(db, "INSERT INTO a (v) VALUES ('denied')", "USAGE")
+    case(db, "INSERT INTO a (id, v) VALUES (1, 'given')", [])
+    case(db, "SET SESSION AUTHORIZATION DEFAULT", [])
+    case(db, "GRANT USAGE ON SEQUENCE s TO u", [])
+    case(db, "SET SESSION AUTHORIZATION u", [])
+    case(db, "INSERT INTO a (v) VALUES ('allowed')", [])
+    case(db, "SET SESSION AUTHORIZATION DEFAULT", [])
+    case(db, "SELECT id FROM a WHERE v = 'allowed'", [(25,)])
+    db.close()
+
+
+def persistence(dsadb, work):
+    live = os.path.join(work, "live")
+    db = dsadb.connect(live=live)
+    for sql in ["CREATE SEQUENCE s START WITH 100", "CREATE TABLE t (id INTEGER DEFAULT nextval('s'), v TEXT)",
+                "CREATE TABLE u (id BIGINT, v TEXT)", "ALTER TABLE u ALTER COLUMN id SET DEFAULT NEXT VALUE FOR s",
+                "CREATE TABLE w (v TEXT)", "ALTER TABLE w ADD COLUMN k BIGINT DEFAULT nextval('s')",
+                "ALTER TABLE w ALTER COLUMN k SET DATA TYPE DECIMAL(12, 0)",
+                "INSERT INTO t (v) VALUES ('a')", "INSERT INTO u (v) VALUES ('b')", "INSERT INTO w (v) VALUES ('c')",
+                "CREATE TABLE o (id INTEGER NOT NULL, v TEXT)",
+                "ALTER TABLE o ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME o_seq START WITH 5)",
+                "INSERT INTO o (v) VALUES ('o')", "ALTER SEQUENCE s OWNED BY t.id"]:
+        db.execute(sql)
+    db.close()
+    for reopen in range(3):
+        db = dsadb.connect(live=live)
+        db.execute("INSERT INTO t (v) VALUES ('r%d')" % reopen)
+        db.execute("INSERT INTO u (v) VALUES ('r%d')" % reopen)
+        db.execute("INSERT INTO w (v) VALUES ('r%d')" % reopen)
+        db.execute("INSERT INTO o (v) VALUES ('r%d')" % reopen)
+        if reopen == 1:
+            db.execute("CHECKPOINT")
+        db.close()
+    db = dsadb.connect(live=live)
+    check(db.execute("SELECT * FROM t ORDER BY id"), [(100, "a"), (103, "r0"), (106, "r1"), (109, "r2")], "log, then snapshot")
+    check(db.execute("SELECT * FROM u ORDER BY id"), [(101, "b"), (104, "r0"), (107, "r1"), (110, "r2")], "set default")
+    check(db.execute("SELECT * FROM w ORDER BY k"),
+          [("c", decimal.Decimal(102)), ("r0", decimal.Decimal(105)), ("r1", decimal.Decimal(108)),
+           ("r2", decimal.Decimal(111))], "added column")
+    check(db.execute("SELECT * FROM o ORDER BY id"), [(5, "o"), (6, "r0"), (7, "r1"), (8, "r2")], "added identity")
+    check(db.execute("SELECT setval('o_seq', 20)"), [(20,)], "identity by its sequence name")
+    db.execute("INSERT INTO o (v) VALUES ('after')")
+    check(db.execute("SELECT id FROM o WHERE v = 'after'"), [(21,)], "identity after setval")
+    check("ALTER SEQUENCE \"s\" OWNED BY \"t\".\"id\"" in db.dump(), True, "dump of OWNED BY")
+    case(db, "DROP TABLE t", "sequence s is used by the default of column")
+    db.execute("DROP TABLE t CASCADE")
+    case(db, "SELECT nextval('s')", "unknown sequence")
+    db.close()
+    db = dsadb.connect(live=live)
+    case(db, "SELECT nextval('s')", "unknown sequence")
+    case(db, "INSERT INTO u (v) VALUES ('x')", [])
+    case(db, "SELECT id FROM u WHERE v = 'x'", [(None,)])
+    db.close()
+    # A saved snapshot.
+    snap = os.path.join(work, "seq.snap")
+    db = dsadb.connect()
+    db.execute("CREATE SEQUENCE q")
+    db.execute("CREATE TABLE z (id INTEGER DEFAULT nextval('q'), v INTEGER)")
+    db.execute("INSERT INTO z (v) VALUES (7)")
+    db.save(snap)
+    db.close()
+    db = dsadb.connect(load=snap)
+    db.execute("INSERT INTO z (v) VALUES (8)")
+    check(db.execute("SELECT * FROM z ORDER BY v"), [(1, 7), (2, 8)], "snapshot")
+    db.close()
+
+
+def expression_defaults(dsadb):
+    db = dsadb.connect()
+    case(db, "CREATE TYPE status AS ENUM ('pending', 'done')", [])
+    case(db, "CREATE TABLE d (a TEXT DEFAULT ''::text, b VARCHAR(10) DEFAULT 'abc'::character varying, "
+             "c VARCHAR(5) DEFAULT NULL::character varying, e BOOLEAN DEFAULT false, f NUMERIC(6, 2) DEFAULT (0)::numeric, "
+             "g INTEGER DEFAULT '-1'::integer, h status DEFAULT 'pending'::public.status, i INTEGER DEFAULT (1), "
+             "j INTEGER DEFAULT 1 + 1, k TEXT DEFAULT 'a' || 'b', l TIMESTAMP(3) DEFAULT CURRENT_TIMESTAMP(3), "
+             "m TIMESTAMP DEFAULT CURRENT_TIMESTAMP(), n DOUBLE PRECISION DEFAULT -1.5, o INTEGER DEFAULT -(3), "
+             "p TEXT ARRAY DEFAULT '{}'::text[], q INTEGER ARRAY DEFAULT '{1,2}', r TIMESTAMP DEFAULT now(), "
+             "s INTEGER DEFAULT abs(-4), t DATE DEFAULT '2020-01-02'::date)", [])
+    case(db, "INSERT INTO d DEFAULT VALUES", [])
+    case(db, "SELECT a, b, c, e, f, g, h, i, j, k, n, o, p, q, s, t, l IS NOT NULL, m IS NOT NULL, r IS NOT NULL FROM d",
+         [("", "abc", None, False, decimal.Decimal("0.00"), -1, "pending", 1, 2, "ab", -1.5, -3, [], [1, 2], 4,
+           "2020-01-02", True, True, True)])
+    shown = db.execute("SHOW CREATE TABLE d")[0][1]
+    for part in ('"p" TEXT ARRAY DEFAULT CAST(ARRAY[] AS TEXT ARRAY)', '"q" INTEGER ARRAY DEFAULT CAST(ARRAY[1, 2] AS INTEGER ARRAY)',
+                 '"j" INTEGER DEFAULT 2', '"r" TIMESTAMP(6) DEFAULT LOCALTIMESTAMP'):
+        check(part in shown, True, part)
+    for sql in ["CREATE TABLE x (a TIMESTAMP DEFAULT CURRENT_TIMESTAMP + INTERVAL '1' DAY)",
+                "CREATE TABLE x (a DOUBLE PRECISION DEFAULT random())", "CREATE TABLE x (a INTEGER DEFAULT (SELECT 1))"]:
+        case(db, sql, "a column default must be a constant")
+    case(db, "ALTER TABLE d ALTER COLUMN b SET DEFAULT 'zz'::varchar", [])
+    case(db, "ALTER TABLE d ALTER COLUMN p SET DEFAULT '{q,\"r s\"}'", [])
+    case(db, "INSERT INTO d (a) VALUES ('second')", [])
+    case(db, "SELECT b, p FROM d WHERE a = 'second'", [("zz", ["q", "r s"])])
+    # Array literals: casts and assignments.
+    case(db, "CREATE TABLE arr (tags TEXT ARRAY, n INTEGER ARRAY[3])", [])
+    case(db, "INSERT INTO arr VALUES ('{a,b}', '{1,2,NULL}'), ('{\"x y\",\"q\\\"r\", NULL, \"NULL\"}', '{}')", [])
+    case(db, "SELECT * FROM arr ORDER BY n", [(["x y", 'q"r', None, "NULL"], []), (["a", "b"], [1, 2, None])])
+    case(db, "INSERT INTO arr VALUES ('{a}', '{1,2,3,4}')", "array data, right truncation")
+    case(db, "SELECT '{1,x}'::integer[]", "invalid")
+    case(db, "SELECT 'nope'::integer[]", "malformed array literal")
+    case(db, "SELECT CAST('{1,2}' AS INTEGER ARRAY), '{a}'::text[]", [([1, 2], ["a"])])
+    # x op ANY (array), x op ALL (array).
+    case(db, "SELECT 2 = ANY (ARRAY[1, 2, 3]), 5 = ANY (ARRAY[1, 2]), 1 = ANY (ARRAY[NULL, 1]), "
+             "3 = ANY (ARRAY[NULL, 1]), 1 = ANY (CAST(ARRAY[] AS INTEGER ARRAY)), 1 < ALL (ARRAY[2, 3]), "
+             "3 < ALL (ARRAY[2, 3]), NULL = ANY (ARRAY[1]), 'b' = ANY ('{a,b}'::text[])",
+         [(True, False, True, None, False, True, False, None, True)])
+    case(db, "CREATE TABLE ck (status VARCHAR(10), CONSTRAINT k CHECK (((status)::text = ANY "
+             "((ARRAY['new'::character varying, 'paid'::character varying])::text[]))))", [])
+    case(db, "INSERT INTO ck VALUES ('new')", [])
+    case(db, "INSERT INTO ck VALUES ('bad')", "CHECK constraint failed")
+    case(db, "SELECT 1 = ANY (5)", "incompatible")
+    case(db, "SELECT status FROM ck WHERE status <> ALL (ARRAY['x', 'y'])", [("new",)])
+    # Interval text keeps its seconds.
+    case(db, "CREATE TABLE iv (span INTERVAL DAY TO SECOND(6))", [])
+    case(db, "INSERT INTO iv VALUES ('1 day 02:03:04'), ('00:00:00.000001')", [])
+    case(db, "SELECT CAST(span AS VARCHAR(30)) FROM iv ORDER BY span", [("00:00:00.000001",), ("1 02:03:04",)])
+    case(db, "SELECT CAST('-1 mons +3 days' AS INTERVAL DAY TO SECOND)", "not both")
+    db.close()
+
+
+def ownership(dsadb):
+    db = dsadb.connect()
+    for sql in ["CREATE TABLE t (a INTEGER, b INTEGER)", "CREATE VIEW v AS SELECT a FROM t",
+                "CREATE SEQUENCE sq", "CREATE FUNCTION f(x INTEGER) RETURNS INTEGER RETURN x + 1",
+                "CREATE DOMAIN dom AS INTEGER", "CREATE TYPE mood AS ENUM ('a', 'b')", "CREATE SCHEMA sx",
+                "CREATE TABLE sx.t1 (a INTEGER)", "CREATE USER bob"]:
+        case(db, sql, [])
+    # Objects belong to their schema's owner: OWNER TO checks and keeps them.
+    for sql in ["ALTER TABLE t OWNER TO postgres", "ALTER TABLE ONLY t OWNER TO CURRENT_USER",
+                "ALTER VIEW v OWNER TO postgres", "ALTER MATERIALIZED VIEW v OWNER TO postgres",
+                "ALTER SEQUENCE sq OWNER TO postgres", "ALTER FUNCTION f(integer) OWNER TO postgres",
+                "ALTER DOMAIN dom OWNER TO postgres", "ALTER TYPE mood OWNER TO postgres",
+                "ALTER SCHEMA public OWNER TO postgres"]:
+        case(db, sql, [])
+    for sql, error in [("ALTER TABLE nope OWNER TO x", "unknown table"), ("ALTER VIEW t OWNER TO x", "unknown view"),
+                       ("ALTER SEQUENCE t OWNER TO x", "unknown sequence"),
+                       ("ALTER FUNCTION nope(integer) OWNER TO x", "unknown function"),
+                       ("ALTER SCHEMA nope OWNER TO x", "unknown schema"),
+                       ("ALTER SCHEMA sx RENAME TO sy", "ALTER SCHEMA supports OWNER TO only")]:
+        case(db, sql, error)
+    case(db, "SET SESSION AUTHORIZATION bob", [])
+    case(db, "ALTER TABLE t OWNER TO bob", "permission denied")
+    case(db, "ALTER SCHEMA sx OWNER TO bob", "permission denied")
+    case(db, "SET SESSION AUTHORIZATION DEFAULT", [])
+    # A schema's owner does change, and with it who owns its objects.
+    case(db, "ALTER SCHEMA sx OWNER TO bob", [])
+    case(db, "SELECT schema_owner FROM information_schema.schemata WHERE schema_name = 'sx'", [("bob",)])
+    case(db, "SET SESSION AUTHORIZATION bob", [])
+    case(db, "INSERT INTO sx.t1 VALUES (1)", [])
+    case(db, "ALTER TABLE sx.t1 OWNER TO anyone", [])
+    case(db, "SELECT * FROM t", "permission denied")
+    case(db, "SET SESSION AUTHORIZATION DEFAULT", [])
+    check("CREATE SCHEMA \"sx\" AUTHORIZATION \"bob\"" in db.dump(), True, "dump of the schema's owner")
+    # OWNED BY: the sequence goes with its column or table.
+    case(db, "ALTER SEQUENCE sq OWNED BY t.b", [])
+    case(db, "ALTER SEQUENCE sq OWNED BY t.zz", "unknown column")
+    case(db, "ALTER SEQUENCE sq OWNED BY sx.t1.a", "same schema")
+    case(db, "ALTER TABLE t RENAME COLUMN b TO bb", [])
+    case(db, "ALTER TABLE t RENAME TO tt", [])
+    check("ALTER SEQUENCE \"sq\" OWNED BY \"tt\".\"bb\"" in db.dump(), True, "renames carried")
+    case(db, "BEGIN", [])
+    case(db, "ALTER TABLE tt DROP COLUMN bb", [])
+    case(db, "SELECT nextval('sq')", "unknown sequence")
+    case(db, "ROLLBACK", [])
+    case(db, "SELECT nextval('sq')", [(1,)])
+    case(db, "ALTER SEQUENCE sq OWNED BY NONE", [])
+    case(db, "ALTER TABLE tt DROP COLUMN bb", [])
+    case(db, "SELECT nextval('sq')", [(2,)])
+    # A table's drop takes its sequence; another table's default stops it, or CASCADE drops that default.
+    case(db, "CREATE SEQUENCE s2", [])
+    case(db, "CREATE TABLE own (id INTEGER DEFAULT nextval('s2'))", [])
+    case(db, "CREATE TABLE other (id INTEGER DEFAULT nextval('s2'))", [])
+    case(db, "ALTER SEQUENCE s2 OWNED BY own.id", [])
+    case(db, "DROP TABLE own", "sequence s2 is used by the default of column id of table other")
+    case(db, "DROP TABLE own CASCADE", [])
+    case(db, "SELECT nextval('s2')", "unknown sequence")
+    case(db, "INSERT INTO other DEFAULT VALUES", [])
+    case(db, "SELECT * FROM other", [(None,)])
+    db.close()
+
+
+def identities(dsadb):
+    db = dsadb.connect()
+    case(db, "CREATE TABLE a (id INTEGER NOT NULL, v TEXT)", [])
+    case(db, "ALTER TABLE a ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY "
+             "(SEQUENCE NAME public.a_id_seq START WITH 7 INCREMENT BY 3 NO MINVALUE NO MAXVALUE CACHE 1)", [])
+    case(db, "INSERT INTO a (v) VALUES ('x')", [])
+    case(db, "INSERT INTO a (id, v) VALUES (1, 'y')", "GENERATED ALWAYS")
+    case(db, "SELECT pg_catalog.setval('public.a_id_seq', 30, true)", [(30,)])
+    case(db, "INSERT INTO a (v) VALUES ('z')", [])
+    case(db, "SELECT * FROM a ORDER BY id", [(7, "x"), (33, "z")])
+    case(db, "CREATE TABLE b (k TEXT, n BIGINT NOT NULL)", [])
+    case(db, "ALTER TABLE b ALTER COLUMN n ADD GENERATED BY DEFAULT AS IDENTITY", [])
+    case(db, "SELECT nextval('b_n_seq'), nextval('public.b_n_seq')", [(1, 2)])
+    case(db, "INSERT INTO b (k) VALUES ('k')", [])
+    case(db, "SELECT * FROM b", [("k", 3)])
+    case(db, "ALTER TABLE b ALTER COLUMN n ADD GENERATED ALWAYS AS IDENTITY", "at most one identity column")
+    case(db, "CREATE TABLE c (n INTEGER)", [])
+    case(db, "ALTER TABLE c ALTER COLUMN n ADD GENERATED ALWAYS AS IDENTITY", "NOT NULL")
+    case(db, "CREATE TABLE e (n VARCHAR(4) NOT NULL)", [])
+    case(db, "ALTER TABLE e ALTER COLUMN n ADD GENERATED ALWAYS AS IDENTITY", "SMALLINT, INTEGER or BIGINT")
+    case(db, "BEGIN", [])
+    case(db, "CREATE TABLE f (n INTEGER NOT NULL)", [])
+    case(db, "COMMIT", [])
+    case(db, "BEGIN", [])
+    case(db, "ALTER TABLE f ALTER COLUMN n ADD GENERATED ALWAYS AS IDENTITY", [])
+    case(db, "ROLLBACK", [])
+    case(db, "INSERT INTO f VALUES (4)", [])
+    shown = db.execute("SHOW CREATE TABLE a")[0][1]
+    check("GENERATED ALWAYS AS IDENTITY (START WITH 7 INCREMENT BY 3)" in shown, True, shown)
+    # pg_catalog's functions and settings.
+    case(db, "SELECT pg_catalog.set_config('search_path', '', false), pg_catalog.upper('a')", [("", "A")])
+    case(db, "SET statement_timeout = 0", [])
+    case(db, "SET client_min_messages = warning", [])
+    db.close()
+
+
+def sample(dsadb, cli, work):
+    """tests/pg_dump_sample.sql through the command line tool."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    snap = os.path.join(work, "sample.db")
+    # PostgreSQL wrote the times with its server's displacement, +01.
+    env = dict(os.environ, TZ="UTC")
+    with open(os.path.join(here, "pg_dump_sample.sql"), "rb") as f:
+        done = subprocess.run([cli, "--save", snap], stdin=f, capture_output=True, env=env)
+    assert done.returncode == 0, done.stderr.decode(errors="replace")
+    db = dsadb.connect(load=snap)
+    check(db.execute("SELECT * FROM people ORDER BY id"), [
+        (1, 'Ann', 'an  ', 30, 1.5, 0.5, decimal.Decimal('100.25'), True, '1994-05-06', '07:30:00',
+         '2024-01-02 03:04:05.123456', '2024-01-02 02:04:05+01:00', '1 02:03:04', b'\x00\xff\x10',
+         '123e4567-e89b-12d3-a456-426614174000', 'happy', 7, [1, 2, None], ['a b', 'c,d', ''], 'tab\there',
+         '{"k": [1, 2]}'),
+        (2, "Bob O'Neil", None, 17, None, 0.5, decimal.Decimal('-3.50'), False, '2007-02-28', None,
+         '2023-12-31 23:59:59', '2024-01-01 06:29:59+01:00', '-3 04:00:00', None,
+         '00000000-0000-0000-0000-000000000001', 'sad', None, None, [], 'back\\slash', None),
+        (3, 'Ünïcode', 'ü   ', 45, 2.25, 0.5, decimal.Decimal('0.00'), None, '2000-02-29', '23:59:59.5',
+         '2000-01-01 00:00:00', '2000-01-01 01:00:00+01:00', '00:00:00.000001', b'',
+         '00000000-0000-0000-0000-000000000002', 'ok', 1, [], None, 'line1\nline2', '[]')], "people")
+    check(db.execute("SELECT * FROM shop.orders ORDER BY order_no"), [
+        (1, 1, '2024-02-01 10:00:00+01:00', decimal.Decimal('150.00'), 'paid'),
+        (2, 2, '2024-02-02 11:00:00+01:00', decimal.Decimal('20.50'), 'new'),
+        (3, None, '2024-02-03 12:00:00+01:00', decimal.Decimal('0.00'), 'sent')], "orders")
+    check(db.execute("SELECT * FROM shop.items ORDER BY 1, 2"), [(1, 1, 'X-1', 2), (1, 2, 'Y-2', 1), (2, 1, 'X-1', 5)],
+          "items")
+    check(db.execute("SELECT * FROM counters ORDER BY k"), [("a", 1), ("b", 2)], "counters")
+    check(db.execute("SELECT * FROM always_id ORDER BY id"), [(7, "x"), (10, "y")], "always_id")
+    check(db.execute("SELECT * FROM shop.big_orders"), [(1, decimal.Decimal("150.00"))], "view")
+    check(db.execute("SELECT comment FROM information_schema.comments WHERE object_name = 'people' "
+                     "AND column_name = 'name'"), [("full name",)], "comment")
+    # Their sequences, identities, defaults and constraints carry on.
+    check(db.execute("SELECT nextval('tickets')"), [(1020,)], "sequence")
+    db.execute("INSERT INTO always_id (v) VALUES ('z')")
+    db.execute("INSERT INTO counters (k) VALUES ('c')")
+    db.execute("INSERT INTO people (name) VALUES ('New')")
+    db.execute("INSERT INTO shop.orders (person_id, total) VALUES (4, 1)")
+    check(db.execute("SELECT id FROM always_id WHERE v = 'z'"), [(13,)], "identity ALWAYS")
+    check(db.execute("SELECT n FROM counters WHERE k = 'c'"), [(3,)], "identity BY DEFAULT")
+    check(db.execute("SELECT id, ratio, balance, active, feelings, words, note, born IS NOT NULL, "
+                     "length(token) FROM people WHERE name = 'New'"),
+          [(4, 0.5, decimal.Decimal("0.00"), True, "ok", [], "", True, 36)], "defaults")
+    check(db.execute("SELECT order_no, status, placed IS NOT NULL FROM shop.orders WHERE person_id = 4"),
+          [(4, "new", True)], "serial and now()")
+    case(db, "INSERT INTO shop.orders (total, status) VALUES (5, 'bad')", "CHECK constraint failed: status_known")
+    case(db, "INSERT INTO people (name, age) VALUES ('Neg', -1)", "CHECK constraint failed")
+    case(db, "INSERT INTO people (name) VALUES ('Ann')", "UNIQUE")
+    case(db, "INSERT INTO shop.items VALUES (99, 1, 'Z', 1)", "violates foreign key items_order_no_fkey")
+    db.execute("DELETE FROM shop.orders WHERE order_no = 1")
+    check(db.execute("SELECT count(*) FROM shop.items"), [(1,)], "ON DELETE CASCADE")
+    db.execute("DELETE FROM people WHERE id = 2")
+    check(db.execute("SELECT person_id FROM shop.orders WHERE order_no = 2"), [(None,)], "ON DELETE SET NULL")
+    db.close()
+    # Its own dump makes the same text again.
+    db = dsadb.connect(load=snap)
+    text = db.dump()
+    db.close()
+    for needle in ('DEFAULT NEXT VALUE FOR "people_id_seq"', 'ALTER SEQUENCE "people_id_seq" OWNED BY "people"."id"',
+                   'GENERATED ALWAYS AS IDENTITY (START WITH 7 INCREMENT BY 3)', 'CREATE SCHEMA "shop"'):
+        check(needle in text, True, needle)
+    again = os.path.join(work, "again.db")
+    done = subprocess.run([cli, "--save", again], input=text.encode(), capture_output=True, env=env)
+    assert done.returncode == 0, done.stderr.decode(errors="replace")
+    db = dsadb.connect(load=again)
+    second = db.dump()
+    db.close()
+    if second != text:
+        import difflib
+        diff = "\n".join(difflib.unified_diff(text.splitlines(), second.splitlines(), lineterm="", n=1))
+        raise AssertionError("the dump of the loaded dump differs:\n" + diff[:4000])
+    CHECKS[0] += 1
+
+
+def cli_details(cli, work):
+    """COPY ... FROM stdin after comments, long lines, \\. and psql meta-commands."""
+    script = ("\\restrict abc\n-- a comment\n/* another */\nCREATE TABLE a (id INTEGER, name TEXT);\n\n--\n-- Data\n--\n\n"
+              "COPY a (id, name) FROM stdin;\n1\tAnn with a long name\n2\t\\N\n3\tback\\\\slash\n\\.\n"
+              "\\unrestrict abc\nSELECT * FROM a ORDER BY id;\n")
+    done = subprocess.run([cli], input=script.encode(), capture_output=True)
+    assert done.returncode == 0, done.stderr.decode(errors="replace")
+    out = done.stdout.decode()
+    check("1\tAnn with a long name" in out and "2\tNULL" in out and "3\tback\\\\slash" in out, True, out)
+
+
+def main():
+    dsadb = load(sys.argv[1])
+    cli = sys.argv[2]
+    work = tempfile.mkdtemp(prefix="dsadb-pg-")
+    try:
+        sequence_defaults(dsadb)
+        persistence(dsadb, work)
+        expression_defaults(dsadb)
+        ownership(dsadb)
+        identities(dsadb)
+        sample(dsadb, cli, work)
+        cli_details(cli, work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print("PostgreSQL compatibility checks passed: %d" % CHECKS[0])
+
+
+if __name__ == "__main__":
+    main()

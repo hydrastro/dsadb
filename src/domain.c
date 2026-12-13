@@ -121,6 +121,28 @@ int db_domain_used(db_t *db, const char *domain, const char **table, const char 
     return 0;
 }
 
+int db_sequence_used(db_t *db, const char *sequence, const char **table, const char **column)
+{
+    size_t cursor, i;
+    const void *key;
+    void *entry;
+    db_table_t *t;
+    db_column_t *col;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        t = *(db_table_t **)entry;
+        if (t->view_text || t->sequence) continue;
+        for (i = 0; i < ds_vec_size(&t->columns); i++) {
+            col = (db_column_t *)ds_vec_at(&t->columns, i);
+            if (!db_sequence_default(col) || strcmp(col->sequence, sequence)) continue;
+            *table = t->name;
+            *column = col->name;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* A stored entry keeps only the value column's name and type code: the
  * type's parameters and the default come from the definition again. */
 db_status_t db_domain_load(db_t *db, db_table_t *domain)
