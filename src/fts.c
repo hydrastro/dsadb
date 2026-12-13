@@ -576,12 +576,11 @@ static void emit(tok_out_t *o, size_t at, size_t size, int kind, int compound, i
     if (at + size > o->gap) o->gap = at + size;
 }
 
-/* Calls fn for each token of the text, in order, as PostgreSQL's default
- * parser splits most text: words, words with digits, numbers, hyphenated
- * words (the whole, then the parts), e-mail addresses, host names, URLs
- * (the whole, the host, the path) and file paths; tags, entities and
- * protocols are skipped, or with gaps given as gaps of their kind. */
-static void tokenize_text(const char *text, size_t size, token_fn fn, void *user, int gaps)
+/* MATCH ... AGAINST's words: fn gets each word, number, hyphenated word
+ * (the whole, then the parts), e-mail address, host name, URL (the whole,
+ * the host, the path) and file path; tags, entities and protocols are
+ * skipped, or with gaps given as gaps of their kind. */
+static void split_text(const char *text, size_t size, token_fn fn, void *user, int gaps)
 {
     const unsigned char *s;
     size_t i, len, j, k, end;
@@ -758,9 +757,74 @@ static void tokenize_text(const char *text, size_t size, token_fn fn, void *user
     gap_to(&o, size, HL_SPACE);
 }
 
-static void tokenize(const char *text, size_t size, token_fn fn, void *user)
+static void *parser_alloc(void *user, size_t size)
 {
-    tokenize_text(text, size, fn, user, 0);
+    return fts_alloc((fts_mem_t *)user, size);
+}
+
+/* PostgreSQL's token types (tsparser.c): what its english and simple
+ * configurations do with each (TOK_WORD english_stem, TOK_PLAIN simple,
+ * TOK_GAP nothing) and what a headline makes of it. */
+static const struct { int kind, hl, compound; } pg_types[24] = {
+    { TOK_GAP, HL_SPACE, 0 },      /* unused */
+    { TOK_WORD, HL_WORD, 0 },      /* asciiword */
+    { TOK_WORD, HL_WORD, 0 },      /* word */
+    { TOK_PLAIN, HL_WORD, 0 },     /* numword */
+    { TOK_PLAIN, HL_WORD, 0 },     /* email */
+    { TOK_PLAIN, HL_SKIP, 0 },     /* url */
+    { TOK_PLAIN, HL_WORD, 0 },     /* host */
+    { TOK_PLAIN, HL_NUMBER, 0 },   /* sfloat */
+    { TOK_PLAIN, HL_NUMBER, 0 },   /* version */
+    { TOK_PLAIN, HL_WORD, 0 },     /* hword_numpart */
+    { TOK_WORD, HL_WORD, 0 },      /* hword_part */
+    { TOK_WORD, HL_WORD, 0 },      /* hword_asciipart */
+    { TOK_GAP, HL_SPACE, 0 },      /* blank */
+    { TOK_GAP, HL_TAG, 0 },        /* tag */
+    { TOK_GAP, HL_IGNORED, 0 },    /* protocol */
+    { TOK_PLAIN, HL_SKIP, 1 },     /* numhword */
+    { TOK_WORD, HL_SKIP, 1 },      /* asciihword */
+    { TOK_WORD, HL_SKIP, 1 },      /* hword */
+    { TOK_PLAIN, HL_WORD, 0 },     /* url_path */
+    { TOK_PLAIN, HL_WORD, 0 },     /* file */
+    { TOK_PLAIN, HL_NUMBER, 0 },   /* float */
+    { TOK_PLAIN, HL_NUMBER, 0 },   /* int */
+    { TOK_PLAIN, HL_NUMBER, 0 },   /* uint */
+    { TOK_GAP, HL_IGNORED, 0 }     /* entity */
+};
+
+/* Calls fn for each token PostgreSQL's default parser finds in the text,
+ * in order, and with gaps for the spaces, tags, protocols and entities
+ * between them too. Tokens longer than TOKEN_LIMIT are dropped, as
+ * PostgreSQL drops them. */
+static void tokenize_text(fts_mem_t *m, const char *text, size_t size, token_fn fn, void *user, int gaps)
+{
+    db_ts_parser_t *p;
+    fts_token_t t;
+    const char *token;
+    size_t n;
+    int type;
+    if (m->failed) return;
+    p = db_ts_parser_new(text, size, parser_alloc, m);
+    if (!p) {
+        m->failed = 1;
+        return;
+    }
+    while ((type = db_ts_parser_next(p, &token, &n)) > 0) {
+        if (n > TOKEN_LIMIT || type > 23 || (pg_types[type].kind == TOK_GAP && !gaps)) continue;
+        t.text = token;
+        t.size = n;
+        t.kind = pg_types[type].kind;
+        t.hl = pg_types[type].hl;
+        t.compound = pg_types[type].compound;
+        fn(user, &t);
+        if (m->failed) return;
+    }
+    if (type < 0) m->failed = 1;
+}
+
+static void tokenize(fts_mem_t *m, const char *text, size_t size, token_fn fn, void *user)
+{
+    tokenize_text(m, text, size, fn, user, 0);
 }
 
 /* The lexeme of a token under the configuration into out (at least
@@ -917,7 +981,7 @@ static int document_vector(fts_mem_t *m, int config, const char *text, size_t si
     memset(&c, 0, sizeof(c));
     c.m = m;
     c.config = config;
-    tokenize(text, size, collect_token, &c);
+    tokenize(m, text, size, collect_token, &c);
     if (m->failed) return 0;
     return vector_of(m, c.items, c.count, v);
 }
@@ -1281,8 +1345,10 @@ static fts_node_t *qp_operand(query_parser_t *qp)
         qp->i++;
     } else {
         if (qp->quoted_only) { qp->error = 1; return NULL; }
+        /* To a space, an operator or ':' (gettoken_tsvector): a quote
+         * inside the word is a character of it. */
         start = qp->i;
-        while (qp->i < qp->n && !space_char((unsigned char)qp->s[qp->i]) && !strchr("&|!():<'", qp->s[qp->i])) {
+        while (qp->i < qp->n && !space_char((unsigned char)qp->s[qp->i]) && !strchr("&|!():<", qp->s[qp->i])) {
             if (qp->s[qp->i] == '\\' && qp->i + 1 < qp->n) qp->i++;
             word[len++] = qp->s[qp->i++];
         }
@@ -1311,7 +1377,7 @@ static fts_node_t *qp_operand(query_parser_t *qp)
         memset(&w, 0, sizeof(w));
         w.m = qp->m;
         w.config = qp->config;
-        tokenize(word, len, word_token, &w);
+        tokenize(qp->m, word, len, word_token, &w);
         node = w.node;
         if (!node) return qp->m->failed ? NULL : new_node(qp->m, Q_STOP, NULL, NULL);
     }
@@ -1525,64 +1591,211 @@ static fts_node_t *plain_query(fts_mem_t *m, int config, int phrase, const char 
     pq.m = m;
     pq.config = config;
     pq.phrase = phrase;
-    tokenize(s, n, plain_token, &pq);
+    tokenize(m, s, n, plain_token, &pq);
     return pq.node;
 }
 
 /* WEBSEARCH_TO_TSQUERY: words are ANDed, "quoted text" is a phrase, or
  * between operands is OR, and -word negates. */
-static fts_node_t *websearch_query(fts_mem_t *m, int config, const char *s, size_t n)
+/* websearch_to_tsquery as PostgreSQL reads it (gettoken_query_websearch,
+ * makepol): a word runs to a space, an operator character (! & | ( ) <),
+ * a double quote or a colon; operator characters between words are
+ * skipped; "..." is one operand; - before an operand negates it; OR
+ * between operands (not inside a word) is OR, and operands side by side
+ * are ANDed, NOT binding tightest and OR loosest. Each operand becomes
+ * the phrase of its lexemes, a stop word a placeholder the cleanup drops,
+ * as an operator left without an operand gets one. */
+#define WS_WAITFIRST 0
+#define WS_WAITOPERAND 1
+#define WS_WAITOPERATOR 2
+#define WS_VAL 1
+#define WS_OPR 2
+#define WS_END 3
+#define WS_STACK 32
+
+typedef struct ws_parser {
+    const char *s;
+    size_t n, i;
+    int state;
+} ws_parser_t;
+
+/* The character at i: its code point and bytes. */
+static unsigned long ws_char(const ws_parser_t *p, size_t i, size_t *len)
 {
-    fts_node_t *result, *pending_or, *operand;
-    size_t i, start;
-    int negate, or_next;
-    result = NULL;
-    pending_or = NULL;
-    or_next = 0;
-    i = 0;
-    while (i < n) {
-        while (i < n && space_char((unsigned char)s[i])) i++;
-        if (i >= n) break;
-        negate = 0;
-        if (s[i] == '-') {
-            negate = 1;
-            i++;
-        }
-        if (i < n && s[i] == '"') {
-            i++;
-            start = i;
-            while (i < n && s[i] != '"') i++;
-            operand = plain_query(m, config, 1, s + start, i - start);
-            if (i < n) i++;
-        } else {
-            start = i;
-            while (i < n && !space_char((unsigned char)s[i]) && s[i] != '"') i++;
-            if (!negate && i - start == 2 && (s[start] | 32) == 'o' && (s[start + 1] | 32) == 'r') {
-                if (result) or_next = 1;
+    if (i >= p->n) {
+        *len = 0;
+        return 0;
+    }
+    return utf8_next((const unsigned char *)p->s + i, p->n - i, len);
+}
+
+static int ws_space(const ws_parser_t *p, size_t i)
+{
+    size_t len;
+    return i < p->n && db_ts_space(ws_char(p, i, &len));
+}
+
+static int ws_operator_char(const ws_parser_t *p, size_t i)
+{
+    return i < p->n && strchr("!&|()<", p->s[i]) && p->s[i];
+}
+
+/* parse_or_operator: "or" as an operator, not part of a word, with an
+ * operand somewhere after it. */
+static int ws_or(ws_parser_t *p)
+{
+    size_t i, len;
+    i = p->i;
+    if (i + 2 > p->n || (p->s[i] | 32) != 'o' || (p->s[i + 1] | 32) != 'r') return 0;
+    i += 2;
+    if (i >= p->n) return 0;
+    if (p->s[i] == '-' || p->s[i] == '_' || db_ts_alnum(ws_char(p, i, &len))) return 0;
+    for (;;) {
+        ws_char(p, i, &len);
+        i += len ? len : 1;
+        if (i >= p->n) return 0;
+        if (!ws_space(p, i)) break;
+    }
+    p->i += 2;
+    return 1;
+}
+
+static int ws_token(ws_parser_t *p, int *op, const char **value, size_t *size)
+{
+    size_t len, start;
+    for (;;) {
+        if (p->state != WS_WAITOPERATOR) {
+            if (p->i < p->n && p->s[p->i] == '-') {
+                p->i++;
+                p->state = WS_WAITOPERAND;
+                *op = Q_NOT;
+                return WS_OPR;
+            }
+            if (p->i < p->n && p->s[p->i] == '"') {
+                p->i++;
+                start = p->i;
+                while (p->i < p->n && p->s[p->i] != '"') p->i++;
+                *value = p->s + start;
+                *size = p->i - start;
+                if (p->i < p->n) p->i++;
+                p->state = WS_WAITOPERATOR;
+                return WS_VAL;
+            }
+            if (ws_operator_char(p, p->i)) {
+                p->i++;
+                p->state = WS_WAITOPERAND;
                 continue;
             }
-            operand = plain_query(m, config, 1, s + start, i - start);
-        }
-        if (m->failed) return NULL;
-        if (!operand) continue;
-        if (negate) {
-            operand = new_node(m, Q_NOT, operand, NULL);
-            if (!operand) return NULL;
-        }
-        if (!result) result = operand;
-        else if (or_next) {
-            /* OR binds looser than the ANDs before it, as in PostgreSQL. */
-            pending_or = pending_or ? new_node(m, Q_OR, pending_or, result) : result;
-            result = operand;
-            if (!pending_or) return NULL;
+            if (!ws_space(p, p->i)) {
+                /* gettoken_tsvector: a word, or none at the end. */
+                if (p->i >= p->n) {
+                    if (p->state == WS_WAITFIRST) return WS_END;
+                    *value = NULL;
+                    *size = 0;
+                    p->state = WS_WAITOPERATOR;
+                    return WS_VAL;
+                }
+                start = p->i;
+                ws_char(p, p->i, &len);
+                p->i += len;
+                while (p->i < p->n && !ws_space(p, p->i) && !ws_operator_char(p, p->i) && p->s[p->i] != '"' &&
+                       p->s[p->i] != ':') {
+                    ws_char(p, p->i, &len);
+                    p->i += len ? len : 1;
+                }
+                *value = p->s + start;
+                *size = p->i - start;
+                p->state = WS_WAITOPERATOR;
+                return WS_VAL;
+            }
         } else {
-            result = new_node(m, Q_AND, result, operand);
-            if (!result) return NULL;
+            if (p->i >= p->n) return WS_END;
+            if (ws_or(p)) {
+                p->state = WS_WAITOPERAND;
+                *op = Q_OR;
+                return WS_OPR;
+            }
+            if (ws_operator_char(p, p->i)) {
+                p->i++;
+                continue;
+            }
+            if (!ws_space(p, p->i)) {
+                p->state = WS_WAITOPERAND;
+                *op = Q_AND;
+                return WS_OPR;
+            }
         }
-        or_next = 0;
+        ws_char(p, p->i, &len);
+        p->i += len ? len : 1;
     }
-    if (pending_or && result) return new_node(m, Q_OR, pending_or, result);
-    return pending_or ? pending_or : result;
+}
+
+static int ws_priority(int op)
+{
+    return op == Q_NOT ? 4 : op == Q_PHRASE ? 3 : op == Q_AND ? 2 : 1;
+}
+
+/* Applies the top operator of the stack to the operands it takes. */
+static int ws_apply(fts_mem_t *m, int op, fts_node_t **nodes, size_t *count)
+{
+    fts_node_t *n;
+    if (op == Q_NOT) {
+        if (!*count) return 0;
+        n = new_node(m, Q_NOT, nodes[*count - 1], NULL);
+        if (!n) return 0;
+        nodes[*count - 1] = n;
+        return 1;
+    }
+    if (*count < 2) return 0;
+    n = new_node(m, op, nodes[*count - 2], nodes[*count - 1]);
+    if (!n) return 0;
+    nodes[*count - 2] = n;
+    (*count)--;
+    return 1;
+}
+
+static fts_node_t *websearch_query(fts_mem_t *m, db_t *db, int config, const char *s, size_t n, int *ok)
+{
+    ws_parser_t p;
+    fts_node_t **nodes, *value;
+    int ops[WS_STACK], op, type, ladd, radd;
+    size_t count, depth, capacity;
+    const char *text;
+    size_t size;
+    *ok = 0;
+    p.s = s;
+    p.n = n;
+    p.i = 0;
+    p.state = WS_WAITFIRST;
+    capacity = n + 2;
+    nodes = (fts_node_t **)fts_alloc(m, capacity * sizeof(*nodes));
+    if (!nodes) return NULL;
+    count = depth = 0;
+    while ((type = ws_token(&p, &op, &text, &size)) != WS_END) {
+        if (type == WS_VAL) {
+            value = text ? plain_query(m, config, 1, text, size) : NULL;
+            if (m->failed) return NULL;
+            if (!value && !(value = new_node(m, Q_STOP, NULL, NULL))) return NULL;
+            if (count == capacity) return NULL;
+            nodes[count++] = value;
+            if (!text) break;
+            continue;
+        }
+        /* cleanOpStack: NOT is right associative, the others left. */
+        while (depth && !((op != Q_NOT && ws_priority(op) > ws_priority(ops[depth - 1])) ||
+                          (op == Q_NOT && ws_priority(op) >= ws_priority(ops[depth - 1])))) {
+            if (!ws_apply(m, ops[--depth], nodes, &count)) return NULL;
+        }
+        if (depth >= WS_STACK) {
+            db_fail_state(db, "54000", DB_LIMIT, 0, "tsquery is too complex");
+            return NULL;
+        }
+        ops[depth++] = op;
+    }
+    while (depth) if (!ws_apply(m, ops[--depth], nodes, &count)) return NULL;
+    *ok = 1;
+    if (!count) return NULL;
+    return clean_stops(nodes[0], &ladd, &radd);
 }
 
 /* ---- matching ------------------------------------------------------- */
@@ -2559,7 +2772,7 @@ static db_status_t headline(db_stmt_t *s, fts_mem_t *m, size_t offset, int confi
     b.m = m;
     b.config = config;
     b.q = plain;
-    tokenize_text(document->u.basic.text.data, document->u.basic.text.size, hl_token, &b, 1);
+    tokenize_text(m, document->u.basic.text.data, document->u.basic.text.size, hl_token, &b, 1);
     if (m->failed) return db_alloc_error(s->db);
     memset(&locations, 0, sizeof(locations));
     located = 0;
@@ -2794,7 +3007,7 @@ static int mysql_vector(fts_mem_t *m, const char *s, size_t n, fts_vector_t *v)
     mysql_words_t mw;
     memset(&mw, 0, sizeof(mw));
     mw.m = m;
-    tokenize(s, n, mysql_token, &mw);
+    split_text(s, n, mysql_token, &mw, 0);
     if (m->failed) return 0;
     return vector_of(m, mw.items, mw.count, v);
 }
@@ -3007,9 +3220,15 @@ db_status_t db_fts_function(db_stmt_t *s, const db_instruction_t *ins, const db_
                 if (status != DB_NOMEM) s->db->error.offset = ins->offset;
                 break;
             }
-        } else if (op == OP_WEBSEARCH_TO_TSQUERY)
-            q = websearch_query(&m, config, args[n - 1].u.basic.text.data, args[n - 1].u.basic.text.size);
-        else q = plain_query(&m, config, op == OP_PHRASETO_TSQUERY, args[n - 1].u.basic.text.data,
+        } else if (op == OP_WEBSEARCH_TO_TSQUERY) {
+            q = websearch_query(&m, s->db, config, args[n - 1].u.basic.text.data, args[n - 1].u.basic.text.size,
+                                &ok);
+            if (!ok) {
+                status = m.failed ? db_alloc_error(s->db) : s->db->error.code;
+                if (status != DB_NOMEM) s->db->error.offset = ins->offset;
+                break;
+            }
+        } else q = plain_query(&m, config, op == OP_PHRASETO_TSQUERY, args[n - 1].u.basic.text.data,
                              args[n - 1].u.basic.text.size);
         if (m.failed) { status = db_alloc_error(s->db); break; }
         status = query_text(s, &m, q, out);

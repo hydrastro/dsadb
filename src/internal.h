@@ -2173,6 +2173,17 @@ void db_index_repoint(db_table_t *t, const db_value_t *row, size_t from, size_t 
 db_status_t db_index_swap_empty(db_t *db, db_table_t *t, db_index_chains_t **old);
 void db_index_restore(db_t *db, db_table_t *t, db_index_chains_t *old, size_t count, int keep_current);
 int db_index_uses(const db_table_t *t, size_t column);
+/* PostgreSQL's default text search parser (tsparser.c): the tokens of a
+ * text and their types (1 asciiword ... 23 entity, PostgreSQL's numbers),
+ * 0 at the end, -1 when alloc failed. Memory comes from alloc. */
+typedef void *(*db_ts_alloc_fn)(void *user, size_t size);
+typedef struct db_ts_parser db_ts_parser_t;
+db_ts_parser_t *db_ts_parser_new(const char *text, size_t size, db_ts_alloc_fn alloc, void *user);
+int db_ts_parser_next(db_ts_parser_t *p, const char **token, size_t *size);
+/* iswspace and iswalnum as PostgreSQL reads them in a UTF-8 locale. */
+int db_ts_space(unsigned long c);
+int db_ts_alnum(unsigned long c);
+
 /* An index's ordered view (index.c): current for a reader; the positions
  * a lower or upper bound cuts; the slots of the rows between two
  * positions, ascending, into *slots (grown as needed). */

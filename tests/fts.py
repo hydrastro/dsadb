@@ -9,6 +9,10 @@ against its rules.
 * to_tsquery, plainto_tsquery, phraseto_tsquery, websearch_to_tsquery, @@
   (phrases, prefixes, weights, negation) and ts_rank with normalizations.
 * Casts to tsvector and tsquery, setweight, strip, errors.
+* The parser against PostgreSQL 16 on random strings of letters, digits,
+  punctuation, tags, entities, URLs, numbers and other scripts
+  (tests/fts_parser_postgres16.txt): to_tsvector, plainto_tsquery,
+  phraseto_tsquery, websearch_to_tsquery and to_tsquery (or its error).
 * ts_headline against PostgreSQL 16's headlines (tests/headline_postgres16.txt):
   covers, MaxWords, MinWords, ShortWord, HighlightAll, MaxFragments and
   FragmentDelimiter, selectors, tags, entities, URLs, phrases, prefixes,
@@ -190,6 +194,34 @@ def unescape(s):
     return "".join(out)
 
 
+def parser(dsadb):
+    db = dsadb.connect(memory_limit=256 * 1024 * 1024)
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fts_parser_postgres16.txt")
+    checks = 0
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("#"):
+                continue
+            fields = [unescape(x) for x in line.rstrip("\n").split("\t")]
+            kind, text = fields[0], fields[1]
+            if kind == "V":
+                got = list(db.execute("SELECT to_tsvector('english', ?), to_tsvector('simple', ?)", (text, text))[0])
+                assert got == fields[2:4], (text, got, fields[2:4])
+                checks += 2
+                continue
+            got = list(db.execute("SELECT plainto_tsquery('english', ?), phraseto_tsquery('english', ?), "
+                                  "websearch_to_tsquery('english', ?), plainto_tsquery('simple', ?)",
+                                  (text, text, text, text))[0])
+            try:
+                strict = db.execute("SELECT to_tsquery('english', ?)", (text,))[0][0]
+            except dsadb.Error:
+                strict = "ERROR"
+            got.insert(3, strict)
+            assert got == fields[2:7], (text, got, fields[2:7])
+            checks += 5
+    return checks
+
+
 def headlines(dsadb):
     db = dsadb.connect(memory_limit=256 * 1024 * 1024)
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "headline_postgres16.txt")
@@ -230,6 +262,7 @@ def main():
     checks = postgres(dsadb)
     checks += rules(dsadb)
     checks += mysql(dsadb)
+    checks += parser(dsadb)
     checks += headlines(dsadb)
     print("full-text search checks passed: %d (PostgreSQL 16 fixtures, rules, MATCH ... AGAINST, headlines)" % checks)
 

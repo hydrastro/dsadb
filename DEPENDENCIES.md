@@ -13,11 +13,16 @@ checked-out license for its full text; it is not an MIT license.
 
 ## PostgreSQL-derived code
 
+`src/tsparser.c` ports PostgreSQL 16's default text search parser
+(`src/backend/tsearch/wparser_def.c`: its state tables are copied as they
+are) and the zero-width ranges of `src/include/common/unicode_nonspacing_table.h`.
 `ts_headline` in `src/fts.c` (the headline word list, TS_execute_locations,
 hlCover, mark_hl_words, mark_hl_fragments, generateHeadline and the option
-list reader) follows PostgreSQL 16's `src/backend/tsearch/wparser_def.c`,
-`ts_parse.c`, `src/backend/utils/adt/tsvector_op.c` and
-`src/backend/commands/tsearchcmds.c`, adapted to this engine's structures.
+list reader) follows `src/backend/tsearch/wparser_def.c`, `ts_parse.c`,
+`src/backend/utils/adt/tsvector_op.c` and
+`src/backend/commands/tsearchcmds.c`; websearch_to_tsquery follows
+`src/backend/utils/adt/tsquery.c` (gettoken_query_websearch,
+parse_or_operator, makepol). All are adapted to this engine's structures.
 Those files are distributed under the PostgreSQL License:
 
 > PostgreSQL Database Management System
@@ -45,7 +50,13 @@ Those files are distributed under the PostgreSQL License:
 > PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
 
 PostgreSQL 16 also serves as a testing oracle (tests/fts_postgres16.txt,
-tests/headline_postgres16.txt, tests/pg_dump_sample.sql).
+tests/fts_parser_postgres16.txt, tests/headline_postgres16.txt,
+tests/pg_dump_sample.sql).
+
+The letter and space ranges in `src/tsparser.c` were generated from glibc
+2.39's `C.UTF-8` locale (`iswalpha`, `iswspace`), the classification a
+PostgreSQL server in a UTF-8 locale applies; glibc derives them from the
+Unicode Character Database.
 
 TPCAS `b5a060552bdb7d1bdb255b19e51bf43eb34759cb` was inspected but is not linked
 or fetched by this project. SQLite is used through Python only as a testing

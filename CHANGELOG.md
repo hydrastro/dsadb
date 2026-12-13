@@ -1,3 +1,40 @@
+# 0.99.18 — PostgreSQL's text search parser
+
+- Text is split for text search by a port of PostgreSQL 16's default
+  parser (src/tsparser.c): its states, actions and 23 token types, with
+  letters and spaces classified as glibc's C.UTF-8 locale classifies them
+  and PostgreSQL's zero-width characters. to_tsvector, plainto_tsquery,
+  phraseto_tsquery, the words of to_tsquery and ts_headline now split
+  every text as PostgreSQL does: scientific notation (`1e5`, `1e5x` is
+  `1e5` and `x`), URLs and paths with their trailing dots, `..`, tags with
+  attributes, comments, `<script>` and `<style>` content, numeric
+  entities, hosts with ports, other scripts and combining marks. Before,
+  about one random string in six of letters, digits and punctuation split
+  otherwise.
+- websearch_to_tsquery reads its input as PostgreSQL does
+  (gettoken_query_websearch, makepol): `! & | ( ) <` separate words and
+  are skipped, a colon ends a word, OR is an operator only between
+  operands and not inside a word, an operator left without an operand
+  takes a stop word placeholder, NOT binds tighter than AND and AND than
+  OR, and more than 32 pending operators are "tsquery is too complex"
+  (54000).
+- to_tsquery: a quote inside an unquoted word is part of the word (`e'+`
+  is 'e', as in PostgreSQL), not a syntax error.
+- Against PostgreSQL 16: 11,000 random strings give the same token
+  streams, 8,000 the same to_tsvector (english and simple), 12,000 the
+  same plainto_tsquery, phraseto_tsquery, websearch_to_tsquery and
+  to_tsquery (or its error), and 4,000 cases the same ts_headline.
+  tests/fts.py checks 1,000 strings' vectors and 700 strings' queries
+  (tests/fts_parser_postgres16.txt) and 1,452 headlines, none left out
+  now (tests/headline_postgres16.txt).
+- to_tsvector of a 1.4 MB document takes 104 ms with simple and 133 ms
+  with english; PostgreSQL 16 takes 139 and 157 ms on the same machine.
+  The earlier tokenizer was faster (61 and 111 ms) but not exact.
+- MATCH ... AGAINST keeps its own word splitting.
+- Benchmark (10,000 rows, quiet machine): 240 of 240 median-latency
+  comparisons won; durable commits 62.6 µs for one row against SQLite
+  WAL's 169.5 (2.71×), 178.4 µs for a hundred against 288.2.
+
 # 0.99.17 — Ranges and ORDER BY through indexes, ts_headline
 
 - Secondary indexes answer ranges and ORDER BY ... LIMIT. The first

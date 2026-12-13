@@ -1,4 +1,4 @@
-# DSA DB 0.99.17
+# DSA DB 0.99.18
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -246,13 +246,18 @@ SELECT id, MATCH (body) AGAINST ('+quick -slow' IN BOOLEAN MODE) FROM notes;
 ```
 
 PostgreSQL's text search with the `english` and `simple` configurations:
-to_tsvector (PostgreSQL's parser, the Snowball English stemmer and its
-stop words), to_tsquery, plainto_tsquery, phraseto_tsquery,
-websearch_to_tsquery, `@@`, ts_rank and ts_rank_cd, setweight, strip,
-ts_headline (MaxWords, MinWords, ShortWord, HighlightAll, MaxFragments,
-StartSel, StopSel, FragmentDelimiter), and tsvector and tsquery values;
-its results equal PostgreSQL 16's on the documents and queries of
-tests/fts_postgres16.txt and the headlines of tests/headline_postgres16.txt. MySQL's MATCH ...
+to_tsvector (the Snowball English stemmer and its stop words),
+to_tsquery, plainto_tsquery, phraseto_tsquery, websearch_to_tsquery,
+`@@`, ts_rank and ts_rank_cd, setweight, strip, ts_headline (MaxWords,
+MinWords, ShortWord, HighlightAll, MaxFragments, StartSel, StopSel,
+FragmentDelimiter), and tsvector and tsquery values. Text is split by a
+port of PostgreSQL 16's default parser (its states and 23 token types:
+words, numbers, versions, e-mail, hosts, URLs, paths, hyphenated words,
+tags, entities), with letters and spaces as a UTF-8 locale classifies
+them, and websearch_to_tsquery reads its input as PostgreSQL does; the
+results equal PostgreSQL 16's on the documents, queries and random
+strings of tests/fts_postgres16.txt, tests/fts_parser_postgres16.txt and
+the headlines of tests/headline_postgres16.txt. MySQL's MATCH ...
 AGAINST in natural language and boolean mode. The searches read every
 row: FULLTEXT and GIN indexes are accepted and do not narrow them.
 
