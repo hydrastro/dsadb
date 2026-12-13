@@ -304,9 +304,26 @@ static ds_status_t log_write(void *impl, unsigned long page, const void *buf)
     return DS_OK;
 }
 
+/* A commit makes the log's data and length durable, fdatasync where
+ * POSIX offers it: the log's blocks are allocated and zeroed ahead of the
+ * commits, so a commit changes no other metadata, and the file system
+ * then has no journal transaction to write for the inode's times as fsync
+ * would. A failure is reported, never retried: after a failed sync the
+ * kernel may have dropped the pages a retry would claim to have synced. */
 static ds_status_t log_sync(void *impl)
 {
-    return ds_page_store_sync(&((reuse_log_t *)impl)->inner);
+    reuse_log_t *r;
+    r = (reuse_log_t *)impl;
+#if defined(_POSIX_SYNCHRONIZED_IO) && _POSIX_SYNCHRONIZED_IO > 0
+    {
+        int rc;
+        do { rc = fdatasync(r->fd); } while (rc < 0 && errno == EINTR);
+        if (rc == 0) return DS_OK;
+        /* A descriptor or file system without fdatasync: fsync instead. */
+        if (errno != EINVAL && errno != ENOSYS) return DS_ERR_IO;
+    }
+#endif
+    return ds_page_store_sync(&r->inner);
 }
 
 static unsigned long log_count(const void *impl)

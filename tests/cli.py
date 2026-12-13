@@ -26,6 +26,13 @@ cases = [
      "SET new.b = CASE WHEN new.a > 0 THEN 'p;' ELSE 'n' END; SET new.a = ABS(new.a); end; "
      "INSERT INTO t VALUES (-2, NULL), (3, NULL); SELECT a, b FROM t;", 0, "OK 0\nOK 0\nOK 2\na\tb\n2\tn\n3\tp;\n"),
     ("SELECT 1 AS begin_atomic; SELECT 2 AS \"begin\";", 0, "begin_atomic\n1\nbegin\n2\n"),
+    # MySQL's DELIMITER: the rest of the line is the terminator until the next one.
+    ("CREATE TABLE t(a INT); CREATE TABLE u(a INT);\nDELIMITER ;;\nCREATE TRIGGER g AFTER INSERT ON t "
+     "FOR EACH ROW BEGIN\n  INSERT INTO u VALUES (NEW.a);\nEND ;;\nINSERT INTO t VALUES (5);;\n"
+     "delimiter ;\nSELECT a FROM u; DELIMITER $$\nSELECT 'x;y' AS v$$\nDELIMITER ;\nSELECT 3 AS w;",
+     0, "OK 0\nOK 0\nOK 0\nOK 1\na\n5\nv\nx;y\nw\n3\n"),
+    ("DELIMITER\nSELECT 1;", 1, None),
+    ("SELECT 1 AS delimiter;", 0, "delimiter\n1\n"),
     # A module runs to END MODULE, its routines' semicolons included.
     ("CREATE MODULE m PROCEDURE p() BEGIN DECLARE x INTEGER; IF TRUE THEN SET x = 1; END IF; END; "
      "FUNCTION f() RETURNS INTEGER RETURN 2; END MODULE; SELECT f(); CALL p();", 0, "OK 0\nf\n2\nOK 0\n"),

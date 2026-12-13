@@ -868,12 +868,21 @@ db_status_t db_partition_table(db_stmt_t *s)
         if (!s->mysql_partition_default[i])
             status = bound_cond(db, &k, s->partition_strategy, s->partition_values + first, n, &cond, &probe);
         if (status == DB_OK) {
+            /* A MySQL partition keeps its position and VALUES as written. */
+            char position[24];
             sprintf(name, "%.127s#%.63s", s->table_name, s->mysql_partition_names[i]);
+            sprintf(position, "%lu", (unsigned long)i);
             db_sql_put(&b, "INSERT INTO " HIDDEN_PARTITIONS " VALUES (");
             db_sql_quoted(&b, name, '\'');
             db_sql_put(&b, ", ");
             db_sql_quoted(&b, s->table_name, '\'');
-            db_sql_put(&b, ", NULL, NULL, NULL, ");
+            db_sql_put(&b, ", NULL, ");
+            db_sql_quoted(&b, position, '\'');
+            db_sql_put(&b, ", ");
+            if (s->mysql_partition_bounds && s->mysql_partition_bounds[i])
+                db_sql_quoted(&b, s->mysql_partition_bounds[i], '\'');
+            else db_sql_put(&b, "NULL");
+            db_sql_put(&b, ", ");
             if (cond.data) db_sql_quoted(&b, cond.data, '\'');
             else db_sql_put(&b, "NULL");
             db_sql_put(&b, ", ");
@@ -969,6 +978,48 @@ static void put_name_key(db_sql_text_t *b, const char *key)
 }
 
 /* SHOW CREATE TABLE: a partitioned table's PARTITION BY clause, appended. */
+typedef struct mysql_parts {
+    size_t count, capacity;
+    char **names, **bounds;
+} mysql_parts_t;
+
+static db_status_t mysql_part_row(db_t *db, const db_batch_t *b, size_t r, void *user)
+{
+    mysql_parts_t *parts;
+    parts = (mysql_parts_t *)user;
+    if (!b->columns[0].valid[r] || !b->columns[1].valid[r]) return DB_OK;
+    if (parts->count == parts->capacity) {
+        size_t capacity;
+        char **names, **bounds;
+        capacity = parts->capacity ? 2 * parts->capacity : 8;
+        names = (char **)db_calloc(db, capacity, sizeof(char *));
+        bounds = (char **)db_calloc(db, capacity, sizeof(char *));
+        if (!names || !bounds) {
+            db_free(db, names);
+            db_free(db, bounds);
+            return db_alloc_error(db);
+        }
+        if (parts->count) {
+            memcpy(names, parts->names, parts->count * sizeof(char *));
+            memcpy(bounds, parts->bounds, parts->count * sizeof(char *));
+        }
+        db_free(db, parts->names);
+        db_free(db, parts->bounds);
+        parts->names = names;
+        parts->bounds = bounds;
+        parts->capacity = capacity;
+    }
+    parts->names[parts->count] = db_copy(db, b->columns[0].texts[r].data, b->columns[0].texts[r].size);
+    parts->bounds[parts->count] = db_copy(db, b->columns[1].texts[r].data, b->columns[1].texts[r].size);
+    if (!parts->names[parts->count] || !parts->bounds[parts->count]) {
+        db_free(db, parts->names[parts->count]);
+        db_free(db, parts->bounds[parts->count]);
+        return db_alloc_error(db);
+    }
+    parts->count++;
+    return DB_OK;
+}
+
 db_status_t db_partition_clause(db_t *db, const char *key, db_sql_text_t *b)
 {
     rows_t rows;
@@ -985,6 +1036,35 @@ db_status_t db_partition_clause(db_t *db, const char *key, db_sql_text_t *b)
         db_sql_put(b, ")");
     }
     rows_free(db, &rows);
+    if (status == DB_OK) {
+        /* MySQL's partitions, in their order: (PARTITION p VALUES ..., ...). */
+        db_sql_text_t q;
+        mysql_parts_t parts;
+        size_t i;
+        memset(&q, 0, sizeof(q));
+        q.db = db;
+        memset(&parts, 0, sizeof(parts));
+        db_sql_put(&q, "SELECT part, bound FROM " HIDDEN_PARTITIONS " WHERE parent = ");
+        db_sql_quoted(&q, key, '\'');
+        db_sql_put(&q, " AND bound IS NOT NULL AND keys IS NOT NULL ORDER BY CAST(keys AS INTEGER)");
+        status = q.failed ? db_alloc_error(db) : db_sql_run(db, q.data, 1, mysql_part_row, &parts);
+        db_free(db, q.data);
+        for (i = 0; status == DB_OK && i < parts.count; i++) {
+            const char *hash;
+            hash = strchr(parts.names[i], '#');
+            db_sql_put(b, i ? ",\n  PARTITION " : " (\n  PARTITION ");
+            db_sql_quoted(b, hash ? hash + 1 : parts.names[i], '"');
+            db_sql_put(b, " ");
+            db_sql_put(b, parts.bounds[i]);
+        }
+        if (status == DB_OK && parts.count) db_sql_put(b, "\n)");
+        for (i = 0; i < parts.count; i++) {
+            db_free(db, parts.names[i]);
+            db_free(db, parts.bounds[i]);
+        }
+        db_free(db, parts.names);
+        db_free(db, parts.bounds);
+    }
     return status;
 }
 

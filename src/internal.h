@@ -1856,6 +1856,7 @@ struct db_stmt {
     unsigned char *mysql_partition_default;
     size_t mysql_partition_count;
     char *mysql_partition_name;
+    char **mysql_partition_bounds;     /* Each one's VALUES ... as written. */
     /* SQL/MED (src/foreign.c): ST_FOREIGN's action (1 CREATE, 2 DROP) and
      * object (kind WRAPPER, SERVER or MAPPING); CREATE FOREIGN TABLE
      * (foreign_table): the server, COPY's options for the file, its name. */
@@ -1920,6 +1921,16 @@ void db_sql_add(db_sql_text_t *b, const char *text, size_t n);
 /* SHOW CREATE TABLE of partitioned tables and partitions (src/partition.c). */
 db_status_t db_partition_clause(db_t *db, const char *key, db_sql_text_t *b);
 db_status_t db_foreign_ddl(db_t *db, const char *key, db_sql_text_t *b);
+/* SHOW CREATE TABLE's parts (src/ddl.c): the table, its foreign keys
+ * inline, its indexes after it. */
+#define DB_DDL_TABLE 1
+#define DB_DDL_FOREIGN_KEYS 2
+#define DB_DDL_INDEXES 4
+#define DB_DDL_ALL 7
+db_status_t db_table_ddl_parts(db_t *db, const char *key, const db_table_t *t, db_sql_text_t *b, int parts);
+db_status_t db_table_foreign_keys(db_t *db, const char *key, const db_table_t *t, db_sql_text_t *b);
+void db_sql_column_type(db_sql_text_t *b, const db_column_t *c);
+db_status_t db_sql_literal(db_t *db, db_sql_text_t *b, const db_column_t *c, const db_value_t *v);
 db_status_t db_partition_show(db_t *db, const char *key, db_sql_text_t *b, int *found);
 /* The table's definition as SQL that makes it again (src/ddl.c). */
 db_status_t db_table_ddl(db_t *db, const char *key, const db_table_t *t, db_sql_text_t *b);

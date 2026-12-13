@@ -1,3 +1,38 @@
+# 0.99.13 — Dumps
+
+- `dsadb --dump` (and `db_dump()` in C, `Connection.dump()` in Python):
+  the database as SQL that makes it again. Roles and their memberships,
+  schemas, collations, foreign-data wrappers, servers and user mappings
+  come first; then domains, enumerated types, sequences, tables,
+  partitions, routines, modules, views and materialized views, each after
+  the objects its definition names; then every table's rows as INSERT
+  statements (generated columns left to be computed, identity columns
+  with OVERRIDING SYSTEM VALUE); then indexes, foreign keys, materialized
+  views refreshed, the sequences' and identity columns' next values,
+  triggers in their firing order, assertions, row-level security and its
+  policies, privileges and comments. Each INSERT stays within the
+  engine's default limits (64 KiB, 1024 expression nodes), so any
+  embedding can load a dump statement by statement; temporary tables,
+  hidden tables and a system-versioned table's history are left out.
+  tests/dump.py loads random databases' dumps with the command-line tool
+  and checks that the new database's rows, and its own dump, are the
+  same.
+- Durable commits sync the log with fdatasync instead of fsync. The
+  log's blocks are allocated and zeroed ahead of the commits, so a commit
+  changes no metadata but the inode's times, which fdatasync leaves
+  alone: on ext4 and XFS a commit then costs one device flush instead of
+  a data flush and a journal commit.
+- The command-line tool reads MySQL's `DELIMITER` command (`DELIMITER ;;`
+  ... `END ;;` ... `DELIMITER ;`), takes statements up to 1 MiB, and
+  opens databases with the engine's largest statement and expression
+  limits.
+- SHOW CREATE TABLE lists a MySQL-partitioned table's partitions with
+  their bounds, and prints an identity column's START WITH and INCREMENT
+  BY as they are (it printed other numbers).
+- CREATE TABLE AS, and so a materialized view made over empty tables,
+  types SUM, MIN, MAX and AVG of a decimal column with its scale when
+  there are no rows (later rows were rounded to whole numbers).
+
 # 0.99.12 — Partitioned tables, foreign tables
 
 - Partitioned tables, PostgreSQL's: `CREATE TABLE t (...) PARTITION BY

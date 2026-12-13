@@ -8080,9 +8080,10 @@ static void partition_by(parser_t *p)
 {
     db_stmt_t *s;
     text_buffer_t keys;
-    size_t start, count, i, previous;
+    size_t start, count, i, previous, bound_start;
     int strategy, mysql;
     s = p->stmt;
+    bound_start = 0;
     advance(p);
     advance(p);
     take_keyword(p, "linear");
@@ -8161,11 +8162,14 @@ static void partition_by(parser_t *p)
                                                        sizeof(size_t));
         s->mysql_partition_default = (unsigned char *)arena_grow(p, s->mysql_partition_default,
                                                                 s->mysql_partition_count, 1);
+        s->mysql_partition_bounds = (char **)arena_grow(p, s->mysql_partition_bounds, s->mysql_partition_count,
+                                                       sizeof(char *));
         if (p->status != DB_OK) return;
         s->mysql_partition_names[s->mysql_partition_count] = identifier(p);
         s->mysql_partition_default[s->mysql_partition_count] = 0;
         first = s->partition_value_count;
         s->mysql_partition_first[s->mysql_partition_count] = first;
+        bound_start = p->start;
         expect_keyword(p, "values");
         if (strategy == 1) {
             size_t from;
@@ -8195,6 +8199,15 @@ static void partition_by(parser_t *p)
             partition_values(p, 0);
         } else {
             parse_fail(p, DB_SYNTAX, "HASH partitions take no VALUES"); return;
+        }
+        if (p->status == DB_OK) {
+            /* VALUES ... as written, for SHOW CREATE TABLE. */
+            size_t end;
+            end = p->start;
+            while (end > bound_start && space((unsigned char)p->sql[end - 1])) end--;
+            s->mysql_partition_bounds[s->mysql_partition_count] = db_arena_copy(s, p->sql + bound_start,
+                                                                                end - bound_start);
+            if (!s->mysql_partition_bounds[s->mysql_partition_count]) p->status = db_alloc_error(s->db);
         }
         /* ENGINE, COMMENT and the other partition options. */
         while (p->status == DB_OK && p->token == TK_NAME && !keyword(p, "partition")) {

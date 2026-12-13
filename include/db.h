@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.99.12"
+#define DB_VERSION "0.99.13"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -142,6 +142,13 @@ db_status_t db_integrity_check(db_t *db);
  * Opening a snapshot creates an independent in-memory database. On error
  * *out is NULL. Later writes require another explicit save to persist. */
 db_status_t db_save_snapshot(db_t *db, const char *path);
+/* The database as SQL that makes it again: roles, schemas, types,
+ * sequences, tables and their rows, views, routines, triggers, policies,
+ * privileges and comments, in an order a new database accepts (dsadb
+ * --dump). write() gets the text in pieces; an error it returns stops
+ * the dump and is returned. */
+typedef db_status_t (*db_dump_writer_t)(void *user, const char *text, size_t size);
+db_status_t db_dump(db_t *db, db_dump_writer_t write, void *user);
 db_status_t db_open_snapshot(const db_config_t *config, const char *path, db_t **out);
 
 /* Read-only SQL on an immutable snapshot or an existing live directory.

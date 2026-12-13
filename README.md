@@ -1,4 +1,4 @@
-# DSA DB 0.99.12
+# DSA DB 0.99.13
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -65,6 +65,19 @@ the table must find a partition (23514). There is no partition pruning
 to gain: queries of a partition filter the table. MySQL's PARTITION BY
 clauses (RANGE, LIST, HASH, KEY, COLUMNS) are read as written and their
 bounds enforced, with ALTER TABLE ... DROP and TRUNCATE PARTITION.
+
+### Dumps
+
+```sh
+dsadb --database ./data --dump > backup.sql      # or --load snapshot.db --dump
+dsadb --save copy.db < backup.sql                # a new database from it
+```
+
+`--dump` writes the database as SQL: roles, schemas, types, sequences,
+tables and their rows, views, routines, triggers, policies, privileges
+and comments, in an order a new database accepts. The command-line tool
+also reads MySQL's `DELIMITER` lines, so mysqldump's routines and
+triggers load. Large dumps want `--memory-limit`.
 
 ### Foreign tables
 

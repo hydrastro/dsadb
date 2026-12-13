@@ -6,7 +6,9 @@
 #include <string.h>
 #include <unistd.h>
 
-#define INPUT_LIMIT 65536UL
+/* A statement may be as long as the engine takes (1 MiB, a dump's rows
+ * included); the buffer grows to it. */
+#define INPUT_LIMIT 1048576UL
 
 static void report_error(db_t *db)
 {
@@ -280,11 +282,41 @@ static void block_char(block_state_t *b, int ch)
     } else block_word(b);
 }
 
+/* MySQL's DELIMITER command at the start of a statement: "delimiter",
+ * white space, then the new terminator up to the end of the line. 1 when
+ * buffer[0 .. used - 1] holds the word and white space so far. */
+static int delimiter_command(const char *buffer, size_t used)
+{
+    static const char word[] = "delimiter";
+    size_t i, k;
+    for (i = 0; i < used && (buffer[i] == ' ' || buffer[i] == '\t' || buffer[i] == '\r' || buffer[i] == '\n'); i++) {}
+    for (k = 0; k < 9 && i < used; k++, i++)
+        if (buffer[i] != word[k] && buffer[i] != word[k] - 32) return 0;
+    if (k < 9 || i >= used || (buffer[i] != ' ' && buffer[i] != '\t')) return 0;
+    return 1;
+}
+
+/* The terminator a DELIMITER line names: its first word. 0 when none. */
+static int read_delimiter(const char *buffer, size_t used, char *out, size_t size)
+{
+    size_t i, n;
+    for (i = 0; i < used && (buffer[i] == ' ' || buffer[i] == '\t' || buffer[i] == '\r' || buffer[i] == '\n'); i++) {}
+    i += 9;
+    while (i < used && (buffer[i] == ' ' || buffer[i] == '\t')) i++;
+    for (n = 0; i < used && n + 1 < size && buffer[i] != ' ' && buffer[i] != '\t' && buffer[i] != '\r' &&
+                buffer[i] != '\n'; i++)
+        out[n++] = buffer[i];
+    out[n] = '\0';
+    return n != 0;
+}
+
 static int run_script(db_t *db, const char *argument, int show_stats, query_timeout_t *timeout)
 {
     block_state_t block;
-    char *buffer;
-    size_t used;
+    char *buffer, *grown;
+    char delimiter[16];
+    size_t used, capacity, delimiter_length;
+    int command;
     size_t position;
     int ch;
     int previous;
@@ -297,8 +329,12 @@ static int run_script(db_t *db, const char *argument, int show_stats, query_time
     int escaped;
     int opened;
     unsigned long depth;
-    buffer = (char *)malloc(INPUT_LIMIT + 1);
+    capacity = 65536;
+    buffer = (char *)malloc(capacity + 1);
     if (buffer == NULL) { fputs("cannot allocate input buffer\n", stderr); return 0; }
+    strcpy(delimiter, ";");
+    delimiter_length = 1;
+    command = 0;
     used = position = 0;
     quote = comment = meaningful = previous = escaped = opened = 0;
     previous_meaningful = 0;
@@ -311,8 +347,27 @@ static int run_script(db_t *db, const char *argument, int show_stats, query_time
         if (ch == EOF) break;
         if (ch == 0) { fputs("NUL byte in SQL input\n", stderr); ok = 0; break; }
         if (used == INPUT_LIMIT) { fputs("SQL statement too long\n", stderr); ok = 0; break; }
+        if (used == capacity) {
+            capacity = capacity * 2 > INPUT_LIMIT ? INPUT_LIMIT : capacity * 2;
+            grown = (char *)realloc(buffer, capacity + 1);
+            if (grown == NULL) { fputs("cannot allocate input buffer\n", stderr); ok = 0; break; }
+            buffer = grown;
+        }
         buffer[used++] = (char)ch;
         before = meaningful;
+        if (command) {
+            /* DELIMITER x: the rest of the line names the terminator. */
+            if (ch == '\n') {
+                if (!read_delimiter(buffer, used, delimiter, sizeof(delimiter))) {
+                    fputs("DELIMITER needs a terminator\n", stderr); ok = 0; break;
+                }
+                delimiter_length = strlen(delimiter);
+                used = 0; meaningful = 0; command = 0;
+                memset(&block, 0, sizeof(block));
+            }
+            previous = ch;
+            continue;
+        }
         if (comment == 1) { if (ch == '\n') comment = 0; }
         else if (comment == 2) {
             /* Bracketed comments nest. MySQL's executable comment, slash
@@ -334,9 +389,13 @@ static int run_script(db_t *db, const char *argument, int show_stats, query_time
         else if (previous == '/' && ch == '*') {
             comment = 2; depth = 1; meaningful = previous_meaningful; ch = 0; opened = 1;
         }
+        else if ((ch == ' ' || ch == '\t') && delimiter_command(buffer, used)) command = 1;
         else if (ch == '\'' || ch == '"' || ch == '`') { quote = ch; meaningful = 1; block_word(&block); }
-        else if (ch == ';' && !block_open(&block)) {
-            buffer[used] = '\0';
+        else if (delimiter_length != 1 || delimiter[0] != ';' ?
+                 used >= delimiter_length && !memcmp(buffer + used - delimiter_length, delimiter, delimiter_length) :
+                 ch == ';' && !block_open(&block)) {
+            /* The terminator ends the statement; ";" not inside a block. */
+            buffer[used - delimiter_length] = '\0';
             if (meaningful && !run_statement(db, buffer, show_stats, timeout)) { ok = 0; break; }
             used = 0; meaningful = 0;
             memset(&block, 0, sizeof(block));
@@ -348,6 +407,10 @@ static int run_script(db_t *db, const char *argument, int show_stats, query_time
         previous_meaningful = before;
     }
     if (ok && argument == NULL && ferror(stdin)) { fputs("input error\n", stderr); ok = 0; }
+    if (ok && command) {
+        if (read_delimiter(buffer, used, delimiter, sizeof(delimiter))) used = 0;
+        else { fputs("DELIMITER needs a terminator\n", stderr); ok = 0; }
+    }
     if (ok && used != 0 && (meaningful || quote || comment == 2)) {
         buffer[used] = '\0'; ok = run_statement(db, buffer, show_stats, timeout);
     }
@@ -377,6 +440,12 @@ static void print_memory(const db_memory_stats_t *stats)
             (unsigned long)stats->limit);
 }
 
+static db_status_t dump_out(void *user, const char *text, size_t size)
+{
+    (void)user;
+    return fwrite(text, 1, size, stdout) == size ? DB_OK : DB_IO;
+}
+
 int main(int argc, char **argv)
 {
     db_t *db;
@@ -388,12 +457,15 @@ int main(int argc, char **argv)
     query_timeout_t timeout;
     db_memory_stats_t memory;
     const char *visit_path, *visit_table;
-    int memory_set, show_memory, paged, integrity;
+    int memory_set, show_memory, paged, integrity, dump;
     int ok, i, sort_set, show_stats;
     const char *temp_directory;
     db_config_init(&config);
+    /* A script, a dump's included, may hold the largest statements. */
+    config.max_sql_bytes = INPUT_LIMIT;
+    config.max_expression_nodes = 65536;
     timeout.milliseconds = 0;
-    memory_set = show_memory = paged = integrity = 0;
+    memory_set = show_memory = paged = integrity = dump = 0;
     visit_path = visit_table = NULL;
     temp_directory = NULL; show_stats = 0;
     sort_set = 0; sort_memory = 0;
@@ -404,6 +476,7 @@ int main(int argc, char **argv)
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--sort-stats") == 0) { show_stats |= 1; continue; }
         if (!strcmp(argv[i], "--integrity-check")) { integrity = 1; continue; }
+        if (!strcmp(argv[i], "--dump")) { dump = 1; continue; }
         if (!strcmp(argv[i], "--scan-stats")) { show_stats |= 4; continue; }
         if (strcmp(argv[i], "--join-stats") == 0) { show_stats |= 2; continue; }
         if (!strcmp(argv[i], "--paged") && !paged) { paged = 1; continue; }
@@ -431,7 +504,7 @@ int main(int argc, char **argv)
         } else goto usage;
     }
     if (visit_path) {
-        if (timeout.milliseconds || integrity || paged || argument || directory || load_path || save_path || sort_set || temp_directory || show_stats)
+        if (timeout.milliseconds || integrity || dump || paged || argument || directory || load_path || save_path || sort_set || temp_directory || show_stats)
             goto usage;
         if (!visit_table) puts("table\tcolumns\trows");
         status = db_visit_snapshot_stats(&config, visit_path, visit_table,
@@ -460,7 +533,9 @@ int main(int argc, char **argv)
         report_error(db); db_close(db); return EXIT_FAILURE;
     }
     if (timeout.milliseconds) db_set_progress_handler(db, 128, timeout_elapsed, &timeout);
-    ok = integrity && !argument && isatty(STDIN_FILENO) ? 1 : run_script(db, argument, show_stats, &timeout);
+    /* --dump and --integrity-check alone read no script. */
+    ok = (integrity || dump) && !argument && (dump || isatty(STDIN_FILENO)) ? 1 :
+         run_script(db, argument, show_stats, &timeout);
     db_set_progress_handler(db, 0, NULL, NULL);
     if (ok && db_in_transaction(db)) {
         fputs("uncommitted transaction at end of script; rolled back\n", stderr); ok = 0;
@@ -472,11 +547,14 @@ int main(int argc, char **argv)
     if (ok && save_path && db_save_snapshot(db, save_path) != DB_OK) {
         report_error(db); ok = 0;
     }
+    if (ok && dump && db_dump(db, dump_out, NULL) != DB_OK) {
+        report_error(db); ok = 0;
+    }
     if (show_memory) { db_memory_stats(db, &memory); print_memory(&memory); }
     if (fflush(stdout) == EOF) { fputs("output error\n", stderr); ok = 0; }
     db_close(db);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 usage:
-    fputs("usage: dsadb [--timeout-ms MS] [--memory-limit BYTES] [--memory-stats] [--integrity-check] [--paged] [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--sort-stats] [--join-stats] [--scan-stats] [-e 'SQL; ...'] | [--memory-limit BYTES] [--memory-stats] (--list-snapshot FILE | --scan-snapshot FILE TABLE) | --version\n", stderr);
+    fputs("usage: dsadb [--timeout-ms MS] [--memory-limit BYTES] [--memory-stats] [--integrity-check] [--dump] [--paged] [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--sort-stats] [--join-stats] [--scan-stats] [-e 'SQL; ...'] | [--memory-limit BYTES] [--memory-stats] (--list-snapshot FILE | --scan-snapshot FILE TABLE) | --version\n", stderr);
     return EXIT_FAILURE;
 }

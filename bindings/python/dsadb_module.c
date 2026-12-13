@@ -688,6 +688,40 @@ static PyObject *Connection_save(Connection *c, PyObject *args)
     Py_RETURN_NONE;
 }
 
+static db_status_t dump_piece(void *user, const char *text, size_t size)
+{
+    PyObject *list, *piece;
+    int failed;
+    list = (PyObject *)user;
+    piece = PyUnicode_DecodeUTF8(text, (Py_ssize_t)size, "surrogateescape");
+    if (!piece) return DB_NOMEM;
+    failed = PyList_Append(list, piece) < 0;
+    Py_DECREF(piece);
+    return failed ? DB_NOMEM : DB_OK;
+}
+
+/* dump(): the database as SQL that makes it again. */
+static PyObject *Connection_dump(Connection *c, PyObject *unused)
+{
+    PyObject *list, *empty, *text;
+    db_status_t status;
+    (void)unused;
+    if (check_open(c) < 0) return NULL;
+    list = PyList_New(0);
+    if (!list) return NULL;
+    status = db_dump(c->db, dump_piece, list);
+    if (status != DB_OK) {
+        Py_DECREF(list);
+        if (PyErr_Occurred()) return NULL;
+        return raise_status(c->db, status);
+    }
+    empty = PyUnicode_FromString("");
+    text = empty ? PyUnicode_Join(empty, list) : NULL;
+    Py_XDECREF(empty);
+    Py_DECREF(list);
+    return text;
+}
+
 /* integrity_check(): raise unless every table and index is consistent. */
 static PyObject *Connection_integrity_check(Connection *c, PyObject *unused)
 {
@@ -766,6 +800,7 @@ static PyMethodDef Connection_methods[] = {
      "executemany(sql, sequence_of_params)"},
     {"close", (PyCFunction)Connection_close, METH_NOARGS, "Finalize statements and close."},
     {"save", (PyCFunction)Connection_save, METH_VARARGS, "Write a snapshot file of the database."},
+    {"dump", (PyCFunction)Connection_dump, METH_NOARGS, "The database as SQL that makes it again."},
     {"integrity_check", (PyCFunction)Connection_integrity_check, METH_NOARGS,
      "Raise unless the stored rows, keys and indexes are consistent."},
     {"set_clock", (PyCFunction)Connection_set_clock, METH_VARARGS,

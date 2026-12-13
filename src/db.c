@@ -2654,6 +2654,22 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
         out->fixed_char = ins->value.u.cast.fixed_char;
     } else if (out->type == DB_DECIMAL) {
         out->scale = decimal_scale(s, ins);
+        if (ins->op == OP_AGG) {
+            /* SUM, MIN and MAX of a decimal column keep its scale, rows
+             * or none. */
+            db_aggregate_t *a;
+            db_instruction_t *arg;
+            a = (db_aggregate_t *)ds_vec_at(&s->aggregates, ins->index);
+            if (a->argument && (a->kind == AGG_SUM || a->kind == AGG_MIN || a->kind == AGG_MAX ||
+                                a->kind == AGG_AVG) && ds_vec_size(&a->argument->code)) {
+                arg = (db_instruction_t *)ds_vec_back(&a->argument->code);
+                in = arg->op == OP_COLUMN ? input_column(s, arg->index) : NULL;
+                if (in && in->type == DB_DECIMAL) out->scale = in->scale;
+                else if (arg->op == OP_CAST || arg->op == OP_TRY_CAST) out->scale = arg->value.u.cast.scale;
+                /* AVG gives at least six decimal places (numeric.c). */
+                if (a->kind == AGG_AVG && out->scale < 6) out->scale = 6;
+            }
+        }
         return 1;
     }
     return 0;

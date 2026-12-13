@@ -21,6 +21,8 @@ ssize_t __real_pwrite(int fd, const void *buf, size_t n, off_t off);
 ssize_t __wrap_pwrite(int fd, const void *buf, size_t n, off_t off);
 int __real_fsync(int fd);
 int __wrap_fsync(int fd);
+int __real_fdatasync(int fd);
+int __wrap_fdatasync(int fd);
 int __real_ftruncate(int fd, off_t length);
 int __wrap_ftruncate(int fd, off_t length);
 int __real_renameat(int from, const char *old_name, int to, const char *new_name);
@@ -51,6 +53,14 @@ int __wrap_fsync(int fd)
     int rc;
     if (before()) return -1;
     rc = __real_fsync(fd); after(); return rc;
+}
+
+/* A commit syncs the log with fdatasync: a boundary like fsync's. */
+int __wrap_fdatasync(int fd)
+{
+    int rc;
+    if (before()) return -1;
+    rc = __real_fdatasync(fd); after(); return rc;
 }
 
 int __wrap_ftruncate(int fd, off_t length)
