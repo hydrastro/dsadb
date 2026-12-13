@@ -1,4 +1,4 @@
-# DSA DB 0.99.13
+# DSA DB 0.99.14
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -78,6 +78,22 @@ tables and their rows, views, routines, triggers, policies, privileges
 and comments, in an order a new database accepts. The command-line tool
 also reads MySQL's `DELIMITER` lines, so mysqldump's routines and
 triggers load. Large dumps want `--memory-limit`.
+
+### Spatial functions
+
+```sql
+CREATE TABLE shops (id INTEGER PRIMARY KEY, name TEXT, at POINT SRID 4326);
+INSERT INTO shops VALUES (1, 'north', ST_GeomFromText('POINT(12.49 41.90)', 4326));
+SELECT name FROM shops
+WHERE ST_Within(at, ST_MakeEnvelope(12.4, 41.8, 12.6, 42.0, 4326))
+ORDER BY ST_DistanceSphere(at, 'SRID=4326;POINT(12.48 41.89)');
+```
+
+Points, lines, polygons with holes, their MULTI forms and collections,
+as well-known text: constructors, accessors, area, length, distance,
+centroid, envelope, and DE-9IM relations (ST_Intersects, ST_Contains,
+ST_Within, ST_Covers, ST_Touches, ST_Equals, ST_DWithin, MySQL's MBR
+predicates), in PostGIS's and MySQL's names.
 
 ### Foreign tables
 

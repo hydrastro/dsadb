@@ -1,3 +1,38 @@
+# 0.99.14 — Spatial functions
+
+- Geometries (SQL/MM Part 3 and OGC Simple Features, in PostGIS's and
+  MySQL's names): POINT, LINESTRING, POLYGON (with holes), MULTIPOINT,
+  MULTILINESTRING, MULTIPOLYGON and GEOMETRYCOLLECTION, kept as their
+  well-known text with PostGIS's `SRID=n;` in front when they have one.
+  Constructors `ST_GeomFromText` (and the typed `ST_PointFromText` ...
+  `ST_GeomCollFromText`), `ST_Point`, `ST_MakePoint`, MySQL's `POINT`,
+  `ST_MakeEnvelope`, `ST_MakeLine`, `ST_SetSRID`; accessors
+  `ST_AsText`, `ST_AsEWKT`, `ST_X`, `ST_Y`, `ST_XMin` ... `ST_YMax`,
+  `ST_SRID`, `ST_GeometryType`, `GeometryType`, `ST_NumPoints`,
+  `ST_NPoints`, `ST_PointN`, `ST_StartPoint`, `ST_EndPoint`,
+  `ST_NumGeometries`, `ST_GeometryN`, `ST_ExteriorRing`,
+  `ST_NumInteriorRings`, `ST_InteriorRingN`, `ST_IsEmpty`, `ST_IsClosed`,
+  `ST_Dimension`, `ST_Envelope`; measures `ST_Area`, `ST_Length`,
+  `ST_Perimeter`, `ST_Distance`, `ST_Centroid`, PostGIS's
+  `ST_DistanceSphere` and MySQL's `ST_Distance_Sphere`; relations
+  `ST_Intersects`, `ST_Disjoint`, `ST_Contains`, `ST_Within`,
+  `ST_Covers`, `ST_CoveredBy`, `ST_Equals`, `ST_Touches`, `ST_DWithin`
+  and MySQL's `MBRContains`, `MBRWithin`, `MBRIntersects`,
+  `MBRDisjoint` and `MBREquals`. The relations follow DE-9IM on
+  boundaries, as PostGIS and MySQL 8 do, with exact orientation tests.
+  Columns of the types GEOMETRY, GEOGRAPHY, POINT ... GEOMETRYCOLLECTION
+  (PostGIS's `geometry(Point, 4326)`, MySQL's `POINT SRID 4326`) hold
+  the text. tests/spatial.py compares 400 random geometries with MariaDB
+  10.11's answers (tests/spatial_mariadb.txt) and boundary cases with
+  DE-9IM.
+- Benchmark (10,000 rows, quiet machine): 239 of 240 median-latency
+  comparisons won. Durable commits after the switch to `fdatasync`:
+  one row 50.6 µs against SQLite WAL's 97.8 (1.93×), PostgreSQL's 131.7
+  and MariaDB's 104.5; a hundred rows 109.8 µs against 165.3 (1.50×).
+  The one loss, `transaction_100_rows` at 0.96× against SQLite in the
+  full run, was noise from the servers' background work: run alone it
+  measured 39.5 and 42.8 µs against SQLite's 51.8 and 50.1.
+
 # 0.99.13 — Dumps
 
 - `dsadb --dump` (and `db_dump()` in C, `Connection.dump()` in Python):

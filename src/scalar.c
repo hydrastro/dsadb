@@ -425,6 +425,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     if (op >= OP_ARRAY && op <= OP_ARRAY_ASSIGN) return db_collection_type(s, ins, args, out);
     if (op >= OP_L2_DISTANCE && op <= OP_L2_NORMALIZE) return db_vector_type(s, ins, args, out);
     if (op >= OP_TO_TSVECTOR && op <= OP_MATCH_AGAINST) return db_fts_type(s, ins, args, out);
+    if (op >= OP_ST_GEOMFROMTEXT && op <= OP_MBR_EQUALS) return db_spatial_type(s, ins, args, out);
     if (op == OP_PIPE && (db_is_collection((int)args[0].u.basic.integer) ||
                           db_is_collection((int)args[1].u.basic.integer))) {
         /* Array concatenation (6.37). */
@@ -1034,6 +1035,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     if (op >= OP_ARRAY && op <= OP_ARRAY_ASSIGN) return db_collection_function(stmt, ins, args, out);
     if (op >= OP_L2_DISTANCE && op <= OP_L2_NORMALIZE) return db_vector_function(stmt, ins, args, out);
     if (op >= OP_TO_TSVECTOR && op <= OP_MATCH_AGAINST) return db_fts_function(stmt, ins, args, out);
+    if (op >= OP_ST_GEOMFROMTEXT && op <= OP_MBR_EQUALS) return db_spatial_function(stmt, ins, args, out);
     if (op == OP_PIPE && (db_is_collection(args[0].type) || db_is_collection(args[1].type) ||
                           db_is_collection(ins->result_type)))
         return db_collection_concat(stmt, ins, args, out);

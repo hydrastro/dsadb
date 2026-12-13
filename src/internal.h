@@ -471,6 +471,18 @@ typedef enum db_op {
     OP_TO_TSVECTOR, OP_TO_TSQUERY, OP_PLAINTO_TSQUERY, OP_PHRASETO_TSQUERY, OP_WEBSEARCH_TO_TSQUERY,
     OP_TSVECTOR_IN, OP_TSQUERY_IN, OP_TS_MATCH, OP_TS_RANK, OP_SETWEIGHT, OP_STRIP, OP_TS_HEADLINE,
     OP_MATCH_AGAINST,
+    /* Spatial functions (spatial.c): OP_ST_GEOMFROMTEXT to OP_MBR_EQUALS. */
+    OP_ST_GEOMFROMTEXT, OP_ST_POINTFROMTEXT, OP_ST_LINEFROMTEXT, OP_ST_POLYFROMTEXT, OP_ST_MPOINTFROMTEXT,
+    OP_ST_MLINEFROMTEXT, OP_ST_MPOLYFROMTEXT, OP_ST_GEOMCOLLFROMTEXT,
+    OP_ST_POINT, OP_ST_MAKEENVELOPE, OP_ST_MAKELINE, OP_ST_SETSRID, OP_ST_SRID, OP_ST_ASTEXT, OP_ST_ASEWKT,
+    OP_ST_X, OP_ST_Y, OP_ST_XMIN, OP_ST_XMAX, OP_ST_YMIN, OP_ST_YMAX, OP_ST_GEOMETRYTYPE, OP_GEOMETRYTYPE,
+    OP_ST_NUMPOINTS, OP_ST_NPOINTS, OP_ST_POINTN, OP_ST_STARTPOINT, OP_ST_ENDPOINT, OP_ST_NUMGEOMETRIES,
+    OP_ST_GEOMETRYN, OP_ST_EXTERIORRING, OP_ST_NUMINTERIORRINGS, OP_ST_INTERIORRINGN, OP_ST_ISEMPTY,
+    OP_ST_ISCLOSED, OP_ST_DIMENSION, OP_ST_ENVELOPE, OP_ST_AREA, OP_ST_LENGTH, OP_ST_PERIMETER, OP_ST_CENTROID,
+    OP_ST_DISTANCE, OP_ST_DISTANCESPHERE, OP_ST_DISTANCE_SPHERE,
+    OP_ST_INTERSECTS, OP_ST_DISJOINT, OP_ST_CONTAINS, OP_ST_WITHIN, OP_ST_COVERS, OP_ST_COVEREDBY, OP_ST_EQUALS,
+    OP_ST_TOUCHES, OP_ST_DWITHIN, OP_MBR_CONTAINS, OP_MBR_WITHIN, OP_MBR_INTERSECTS, OP_MBR_DISJOINT,
+    OP_MBR_EQUALS,
     OP_PAIR,                       /* Binary set function arguments (Y, X). */
     OP_NEXTVAL, OP_CURRVAL, OP_SETVAL,
     OP_SUBQUERY,
@@ -2626,6 +2638,9 @@ db_status_t db_vector_type(db_stmt_t *s, const db_instruction_t *ins, const db_v
 db_status_t db_vector_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 db_status_t db_fts_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out);
 db_status_t db_fts_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
+/* Spatial functions (src/spatial.c). */
+db_status_t db_spatial_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out);
+db_status_t db_spatial_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 db_status_t db_vector_text(db_t *db, const db_value_t *text, int type, db_value_t *out);
 db_status_t db_assertion_parse(const char *text, int *deferrable, int *deferred, const char **condition,
                                size_t *length);

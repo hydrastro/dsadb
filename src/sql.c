@@ -1151,6 +1151,18 @@ static void arg_list(parser_t *p, db_expr_t *expr, db_expr_t **tail)
     expect(p, TK_RPAREN);
 }
 
+/* Spatial column types: their values are geometries' well-known text. */
+static int spatial_type(parser_t *p)
+{
+    static const char *const names[] = {
+        "geometry", "geography", "point", "linestring", "polygon", "multipoint", "multilinestring",
+        "multipolygon", "geometrycollection", "geomcollection"
+    };
+    size_t i;
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) if (take_keyword(p, names[i])) return 1;
+    return 0;
+}
+
 static db_type_t temporal_keyword(const parser_t *p)
 {
     if (keyword(p,"date")) return DB_DATE;
@@ -2294,6 +2306,41 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "plainto_tsquery", OP_PLAINTO_TSQUERY, 1, 2 }, { "phraseto_tsquery", OP_PHRASETO_TSQUERY, 1, 2 },
         { "websearch_to_tsquery", OP_WEBSEARCH_TO_TSQUERY, 1, 2 }, { "ts_rank", OP_TS_RANK, 2, 4 },
         { "ts_rank_cd", OP_TS_RANK, 2, 4 }, { "setweight", OP_SETWEIGHT, 2, 2 }, { "strip", OP_STRIP, 1, 1 },
+        { "st_geomfromtext", OP_ST_GEOMFROMTEXT, 1, 2 }, { "st_geometryfromtext", OP_ST_GEOMFROMTEXT, 1, 2 },
+        { "st_geomfromewkt", OP_ST_GEOMFROMTEXT, 1, 1 }, { "st_wkttosql", OP_ST_GEOMFROMTEXT, 1, 1 },
+        { "st_pointfromtext", OP_ST_POINTFROMTEXT, 1, 2 }, { "st_linefromtext", OP_ST_LINEFROMTEXT, 1, 2 },
+        { "st_linestringfromtext", OP_ST_LINEFROMTEXT, 1, 2 }, { "st_polyfromtext", OP_ST_POLYFROMTEXT, 1, 2 },
+        { "st_polygonfromtext", OP_ST_POLYFROMTEXT, 1, 2 }, { "st_mpointfromtext", OP_ST_MPOINTFROMTEXT, 1, 2 },
+        { "st_multipointfromtext", OP_ST_MPOINTFROMTEXT, 1, 2 }, { "st_mlinefromtext", OP_ST_MLINEFROMTEXT, 1, 2 },
+        { "st_multilinestringfromtext", OP_ST_MLINEFROMTEXT, 1, 2 },
+        { "st_mpolyfromtext", OP_ST_MPOLYFROMTEXT, 1, 2 }, { "st_multipolygonfromtext", OP_ST_MPOLYFROMTEXT, 1, 2 },
+        { "st_geomcollfromtext", OP_ST_GEOMCOLLFROMTEXT, 1, 2 },
+        { "st_geometrycollectionfromtext", OP_ST_GEOMCOLLFROMTEXT, 1, 2 },
+        { "st_point", OP_ST_POINT, 2, 3 }, { "st_makepoint", OP_ST_POINT, 2, 2 }, { "point", OP_ST_POINT, 2, 2 },
+        { "st_makeenvelope", OP_ST_MAKEENVELOPE, 4, 5 }, { "st_makeline", OP_ST_MAKELINE, 2, 2 },
+        { "st_setsrid", OP_ST_SETSRID, 2, 2 }, { "st_srid", OP_ST_SRID, 1, 2 },
+        { "st_astext", OP_ST_ASTEXT, 1, 1 }, { "st_aswkt", OP_ST_ASTEXT, 1, 1 }, { "st_asewkt", OP_ST_ASEWKT, 1, 1 },
+        { "st_x", OP_ST_X, 1, 1 }, { "st_y", OP_ST_Y, 1, 1 }, { "st_xmin", OP_ST_XMIN, 1, 1 },
+        { "st_xmax", OP_ST_XMAX, 1, 1 }, { "st_ymin", OP_ST_YMIN, 1, 1 }, { "st_ymax", OP_ST_YMAX, 1, 1 },
+        { "st_geometrytype", OP_ST_GEOMETRYTYPE, 1, 1 }, { "geometrytype", OP_GEOMETRYTYPE, 1, 1 },
+        { "st_numpoints", OP_ST_NUMPOINTS, 1, 1 }, { "st_npoints", OP_ST_NPOINTS, 1, 1 },
+        { "st_pointn", OP_ST_POINTN, 2, 2 }, { "st_startpoint", OP_ST_STARTPOINT, 1, 1 },
+        { "st_endpoint", OP_ST_ENDPOINT, 1, 1 }, { "st_numgeometries", OP_ST_NUMGEOMETRIES, 1, 1 },
+        { "st_geometryn", OP_ST_GEOMETRYN, 2, 2 }, { "st_exteriorring", OP_ST_EXTERIORRING, 1, 1 },
+        { "st_numinteriorrings", OP_ST_NUMINTERIORRINGS, 1, 1 }, { "st_numinteriorring", OP_ST_NUMINTERIORRINGS, 1, 1 },
+        { "st_interiorringn", OP_ST_INTERIORRINGN, 2, 2 }, { "st_isempty", OP_ST_ISEMPTY, 1, 1 },
+        { "st_isclosed", OP_ST_ISCLOSED, 1, 1 }, { "st_dimension", OP_ST_DIMENSION, 1, 1 },
+        { "st_envelope", OP_ST_ENVELOPE, 1, 1 }, { "st_area", OP_ST_AREA, 1, 1 }, { "st_length", OP_ST_LENGTH, 1, 1 },
+        { "st_perimeter", OP_ST_PERIMETER, 1, 1 }, { "st_centroid", OP_ST_CENTROID, 1, 1 },
+        { "st_distance", OP_ST_DISTANCE, 2, 2 }, { "st_distancesphere", OP_ST_DISTANCESPHERE, 2, 2 },
+        { "st_distance_sphere", OP_ST_DISTANCE_SPHERE, 2, 3 },
+        { "st_intersects", OP_ST_INTERSECTS, 2, 2 }, { "st_disjoint", OP_ST_DISJOINT, 2, 2 },
+        { "st_contains", OP_ST_CONTAINS, 2, 2 }, { "st_within", OP_ST_WITHIN, 2, 2 },
+        { "st_covers", OP_ST_COVERS, 2, 2 }, { "st_coveredby", OP_ST_COVEREDBY, 2, 2 },
+        { "st_equals", OP_ST_EQUALS, 2, 2 }, { "st_touches", OP_ST_TOUCHES, 2, 2 },
+        { "st_dwithin", OP_ST_DWITHIN, 3, 3 }, { "mbrcontains", OP_MBR_CONTAINS, 2, 2 },
+        { "mbrwithin", OP_MBR_WITHIN, 2, 2 }, { "mbrintersects", OP_MBR_INTERSECTS, 2, 2 },
+        { "mbrdisjoint", OP_MBR_DISJOINT, 2, 2 }, { "mbrequals", OP_MBR_EQUALS, 2, 2 },
         { "to_char", OP_TO_CHAR, 2, 2 }, { "to_date", OP_TO_DATE, 2, 2 },
         { "to_timestamp", OP_TO_TIMESTAMP, 2, 2 }, { "to_number", OP_TO_NUMBER, 2, 2 },
         { "to_hex", OP_TO_HEX, 1, 1 }, { "add_months", OP_ADD_MONTHS, 2, 2 },
@@ -6835,6 +6882,24 @@ static void base_column_type(parser_t *p, db_column_t *column)
         column->type = DB_TEXT;
         if (p->token == TK_LPAREN) display_width(p, 0);
     }
+    else if (spatial_type(p)) {
+        /* Geometries are their well-known text (spatial.c): PostGIS's
+         * geometry(Point, 4326) and MySQL's POINT SRID 4326 alike. */
+        column->type = DB_TEXT;
+        if (p->token == TK_LPAREN) {
+            size_t depth;
+            depth = 0;
+            do {
+                if (p->token == TK_LPAREN) depth++;
+                else if (p->token == TK_RPAREN) depth--;
+                advance(p);
+            } while (p->status == DB_OK && depth && p->token != TK_END);
+        }
+        if (keyword(p, "srid") && followed_by(p, TK_NUMBER, NULL)) {
+            advance(p);
+            advance(p);
+        }
+    }
     else if (take_keyword(p, "year")) {
         /* MySQL's YEAR: a SMALLINT. */
         column->type = DB_INTEGER;
@@ -8436,6 +8501,12 @@ static void create_table(parser_t *p)
         } else column_type(p, &column);
         while (p->status == DB_OK) {
             constraint = NULL;
+            if (keyword(p, "srid") && followed_by(p, TK_NUMBER, NULL)) {
+                /* MySQL's SRID attribute of a spatial column. */
+                advance(p);
+                advance(p);
+                continue;
+            }
             if (take_keyword(p, "constraint")) constraint = identifier(p);
             if (keyword(p, "auto_increment") || keyword(p, "autoincrement")) {
                 /* MySQL's and SQLite's word: an INTEGER PRIMARY KEY numbers
