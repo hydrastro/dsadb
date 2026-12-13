@@ -13,6 +13,414 @@
  * _insert, _remove, _repoint, _swap_empty and _restore call into here, so
  * every path that keeps those maps current keeps the indexes current. */
 
+/* ---- Ordered views ------------------------------------------------------
+ * A range on an index's first column (c < x, c >= x, BETWEEN), or ORDER BY
+ * it under a row limit, reads rows from the index's ordered view: a (value,
+ * slot) pair per row, sorted by value (NULLs first), then slot. The first
+ * statement wanting it builds the view from the rows; from then on the
+ * slot of every row the index links (inserted, updated, restored by undo)
+ * is noted in `pending`; the next reader pairs those slots with the values
+ * they then hold, sorts the pairs and merges them in. VACUUM, which
+ * renumbers rows, drops the view. Removals need no note: a reader keeps a
+ * pair only while its slot holds a row with that value, so a stale pair
+ * costs a comparison, never a wrong row, and equal pairs merge into one.
+ * Too many stale pairs, or a change of the table's layout, rebuild the
+ * view; one that cannot get memory is dropped, to be built again when a
+ * statement wants it. */
+
+#define ORDER_PENDING_FLOOR 1024
+
+typedef struct order_pair {
+    db_value_t value;              /* Strings own a copy of their bytes. */
+    size_t slot;
+} order_pair_t;
+
+struct db_index_order {
+    db_t *db;
+    ds_vec_t pairs;                /* order_pair_t, ascending. */
+    ds_vec_t pending;              /* size_t: slots linked since the last merge. */
+    unsigned long version;
+    unsigned long serial;          /* Changes whenever pairs is rebuilt or merged. */
+};
+
+static void pairs_release(db_t *db, ds_vec_t *pairs)
+{
+    order_pair_t *p;
+    size_t i;
+    for (i = 0; i < ds_vec_size(pairs); i++) {
+        p = (order_pair_t *)ds_vec_at(pairs, i);
+        if (db_is_string(p->value.type)) db_free(db, (void *)p->value.u.basic.text.data);
+    }
+    ds_vec_clear(pairs);
+}
+
+static void order_drop(db_index_t *ix)
+{
+    struct db_index_order *o;
+    o = ix->order;
+    if (!o) return;
+    pairs_release(o->db, &o->pairs);
+    ds_vec_destroy(&o->pairs);
+    ds_vec_destroy(&o->pending);
+    db_free(o->db, o);
+    ix->order = NULL;
+}
+
+/* The pair for a row's value, its string copied; 0 when memory is short. */
+static int make_pair(db_t *db, const db_value_t *v, size_t slot, order_pair_t *out)
+{
+    out->value = *v;
+    out->slot = slot;
+    if (db_is_string(v->type)) {
+        char *copy;
+        copy = (char *)db_alloc(db, v->u.basic.text.size + 1);
+        if (!copy) return 0;
+        if (v->u.basic.text.size) memcpy(copy, v->u.basic.text.data, v->u.basic.text.size);
+        copy[v->u.basic.text.size] = '\0';
+        out->value.u.basic.text.data = copy;
+    }
+    return 1;
+}
+
+static int compare_pairs(const void *a, const void *b)
+{
+    const order_pair_t *x, *y;
+    int cmp;
+    x = (const order_pair_t *)a;
+    y = (const order_pair_t *)b;
+    cmp = db_compare_values(&x->value, &y->value);
+    if (cmp) return cmp;
+    return x->slot < y->slot ? -1 : x->slot > y->slot;
+}
+
+/* A slot the index links a row to: noted for the next reader. Cannot
+ * fail; a view that cannot take the note is dropped. */
+static void order_note(db_index_t *ix, size_t slot)
+{
+    struct db_index_order *o;
+    o = ix->order;
+    if (!o) return;
+    if (ds_vec_size(&o->pending) >= ORDER_PENDING_FLOOR && ds_vec_size(&o->pending) >= ds_vec_size(&o->pairs) / 4) {
+        order_drop(ix);
+        return;
+    }
+    if (ds_vec_push(&o->pending, &slot) != DS_OK) order_drop(ix);
+}
+
+static int compare_sizes(const void *a, const void *b)
+{
+    size_t x, y;
+    x = *(const size_t *)a;
+    y = *(const size_t *)b;
+    return (x > y) - (x < y);
+}
+
+static db_status_t order_build(db_t *db, db_table_t *t, db_index_t *ix)
+{
+    struct db_index_order *o;
+    order_pair_t pair;
+    const db_value_t *row;
+    size_t i;
+    int sorted;
+    o = (struct db_index_order *)db_calloc(db, 1, sizeof(*o));
+    if (!o) return db_alloc_error(db);
+    o->db = db;
+    o->version = t->version;
+    o->serial = ++db->order_serial;
+    ds_vec_init(&o->pairs, sizeof(order_pair_t), &db->context);
+    ds_vec_init(&o->pending, sizeof(size_t), &db->context);
+    ix->order = o;
+    if (ds_vec_reserve(&o->pairs, ds_vec_size(&t->rows) - t->holes) != DS_OK) {
+        order_drop(ix);
+        return db_alloc_error(db);
+    }
+    sorted = 1;
+    for (i = 0; i < ds_vec_size(&t->rows); i++) {
+        row = db_slot(t, i)->row;
+        if (!row) continue;
+        if (!make_pair(db, &row[ix->columns[0]], i, &pair)) { order_drop(ix); return db_alloc_error(db); }
+        if (ds_vec_size(&o->pairs) && compare_pairs(ds_vec_back(&o->pairs), &pair) >= 0) sorted = 0;
+        ds_vec_push(&o->pairs, &pair);
+    }
+    if (!sorted) qsort(ds_vec_data(&o->pairs), ds_vec_size(&o->pairs), sizeof(order_pair_t), compare_pairs);
+    return DB_OK;
+}
+
+/* Make the view current: build it, merge the sorted pending pairs (equal
+ * pairs kept once), or rebuild it after a layout change or when stale
+ * pairs outnumber half the rows. */
+db_status_t db_index_order_ready(db_t *db, db_table_t *t, db_index_t *ix)
+{
+    struct db_index_order *o;
+    ds_vec_t merged, fresh;
+    order_pair_t *a, *b, *next, *last, pair;
+    const db_value_t *row;
+    size_t i, j, na, nb, live, *slots, slot;
+    o = ix->order;
+    live = ds_vec_size(&t->rows) - t->holes;
+    if (o && (o->version != t->version ||
+              ds_vec_size(&o->pairs) + ds_vec_size(&o->pending) > live + live / 2 + ORDER_PENDING_FLOOR)) {
+        order_drop(ix);
+        o = NULL;
+    }
+    if (!o) return order_build(db, t, ix);
+    if (!ds_vec_size(&o->pending)) return DB_OK;
+    /* The noted slots, each once, with the values they hold now. */
+    slots = (size_t *)ds_vec_data(&o->pending);
+    qsort(slots, ds_vec_size(&o->pending), sizeof(size_t), compare_sizes);
+    ds_vec_init(&fresh, sizeof(order_pair_t), &db->context);
+    if (ds_vec_reserve(&fresh, ds_vec_size(&o->pending)) != DS_OK) {
+        ds_vec_destroy(&fresh);
+        order_drop(ix);
+        return db_alloc_error(db);
+    }
+    for (i = 0; i < ds_vec_size(&o->pending); i++) {
+        slot = slots[i];
+        if ((i && slot == slots[i - 1]) || slot >= ds_vec_size(&t->rows)) continue;
+        row = db_slot(t, slot)->row;
+        if (!row) continue;
+        if (!make_pair(db, &row[ix->columns[0]], slot, &pair)) {
+            pairs_release(db, &fresh);
+            ds_vec_destroy(&fresh);
+            order_drop(ix);
+            return db_alloc_error(db);
+        }
+        ds_vec_push(&fresh, &pair);
+    }
+    ds_vec_clear(&o->pending);
+    nb = ds_vec_size(&fresh);
+    b = (order_pair_t *)ds_vec_data(&fresh);
+    qsort(b, nb, sizeof(order_pair_t), compare_pairs);
+    na = ds_vec_size(&o->pairs);
+    a = (order_pair_t *)ds_vec_data(&o->pairs);
+    ds_vec_init(&merged, sizeof(order_pair_t), &db->context);
+    if (ds_vec_reserve(&merged, na + nb) != DS_OK) {
+        ds_vec_destroy(&merged);
+        pairs_release(db, &fresh);
+        ds_vec_destroy(&fresh);
+        order_drop(ix);
+        return db_alloc_error(db);
+    }
+    i = j = 0;
+    last = NULL;
+    while (i < na || j < nb) {
+        if (j >= nb) next = &a[i++];
+        else if (i >= na) next = &b[j++];
+        else next = compare_pairs(&a[i], &b[j]) <= 0 ? &a[i++] : &b[j++];
+        if (last && !compare_pairs(last, next)) {
+            if (db_is_string(next->value.type)) db_free(db, (void *)next->value.u.basic.text.data);
+            continue;
+        }
+        ds_vec_push(&merged, next);
+        last = (order_pair_t *)ds_vec_back(&merged);
+    }
+    ds_vec_destroy(&o->pairs);
+    ds_vec_destroy(&fresh);
+    o->pairs = merged;
+    o->serial = ++db->order_serial;
+    return DB_OK;
+}
+
+size_t db_index_order_size(const db_index_t *ix)
+{
+    return ix->order ? ds_vec_size(&ix->order->pairs) : 0;
+}
+
+/* The position of the first non-NULL value. */
+size_t db_index_order_values(const db_index_t *ix)
+{
+    const order_pair_t *pairs;
+    size_t lo, hi, mid;
+    if (!ix->order) return 0;
+    pairs = (const order_pair_t *)ds_vec_data((ds_vec_t *)&ix->order->pairs);
+    lo = 0;
+    hi = ds_vec_size(&ix->order->pairs);
+    while (lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        if (pairs[mid].value.type == DB_NULL) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+void db_index_drop_orders(db_table_t *t)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size(&t->indexes); i++) order_drop(*(db_index_t **)ds_vec_at(&t->indexes, i));
+}
+
+/* Whether the pair at pos still describes its slot's row. */
+static int pair_current(const db_table_t *t, const db_index_t *ix, const order_pair_t *p)
+{
+    const db_value_t *row;
+    if (p->slot >= ds_vec_size((ds_vec_t *)&t->rows)) return 0;
+    row = db_slot((db_table_t *)t, p->slot)->row;
+    return row && !db_compare_values(&row[ix->columns[0]], &p->value) &&
+           row[ix->columns[0]].type == p->value.type;
+}
+
+/* A cursor over positions first..end in ORDER BY order: the NULLs before
+ * or after the values, the values ascending or descending. Descending, each
+ * run of equal values reads in slot order, as a stable sort of a scan
+ * would deliver it. */
+void db_index_cursor_open(const db_index_t *ix, db_index_cursor_t *c, size_t first, size_t end,
+                          int descending, int nulls_first)
+{
+    size_t values;
+    values = db_index_order_values(ix);
+    if (values < first) values = first;
+    if (values > end) values = end;
+    c->segs = c->seg = 0;
+    if (nulls_first && first < values) {
+        c->lo[c->segs] = first; c->hi[c->segs] = values; c->down[c->segs++] = 0;
+    }
+    if (values < end) {
+        c->lo[c->segs] = values; c->hi[c->segs] = end; c->down[c->segs++] = descending;
+    }
+    if (!nulls_first && first < values) {
+        c->lo[c->segs] = first; c->hi[c->segs] = values; c->down[c->segs++] = 0;
+    }
+    c->run = c->run_end = 0;
+    c->serial = ix->order ? ix->order->serial : 0;
+}
+
+/* The next pair's position, consumed; 0 when the cursor is done. */
+static int cursor_take(const db_index_t *ix, db_index_cursor_t *c, size_t *pos)
+{
+    const order_pair_t *pairs;
+    size_t start;
+    pairs = (const order_pair_t *)ds_vec_data((ds_vec_t *)&ix->order->pairs);
+    while (c->seg < c->segs) {
+        if (!c->down[c->seg]) {
+            if (c->lo[c->seg] < c->hi[c->seg]) { *pos = c->lo[c->seg]++; return 1; }
+        } else {
+            if (c->run < c->run_end) { *pos = c->run++; return 1; }
+            if (c->lo[c->seg] < c->hi[c->seg]) {
+                /* The next run down: the pairs equal to the last one left. */
+                c->run_end = c->hi[c->seg];
+                start = c->run_end - 1;
+                while (start > c->lo[c->seg] && !db_compare_values(&pairs[start - 1].value, &pairs[c->run_end - 1].value))
+                    start--;
+                c->run = start;
+                c->hi[c->seg] = start;
+                continue;
+            }
+        }
+        c->seg++;
+        c->run = c->run_end = 0;
+    }
+    return 0;
+}
+
+int db_index_cursor_next(const db_table_t *t, const db_index_t *ix, db_index_cursor_t *c, size_t *slot)
+{
+    const order_pair_t *pairs;
+    size_t pos;
+    if (c->seg >= c->segs) return 0;
+    if (!ix->order || ix->order->serial != c->serial) return -1;
+    pairs = (const order_pair_t *)ds_vec_data((ds_vec_t *)&ix->order->pairs);
+    while (cursor_take(ix, c, &pos)) {
+        if (!pair_current(t, ix, &pairs[pos])) continue;
+        *slot = pairs[pos].slot;
+        return 1;
+    }
+    return 0;
+}
+
+/* Integrity: once current, the view ascends and holds every row. */
+static db_status_t order_check(db_t *db, db_table_t *t, db_index_t *ix)
+{
+    const order_pair_t *pairs;
+    order_pair_t probe;
+    const db_value_t *row;
+    size_t i, n, pos, lo, hi, mid;
+    int cmp;
+    if (db_index_order_ready(db, t, ix) != DB_OK) {
+        db_clear_error(db);
+        return DB_OK;
+    }
+    if (!ix->order) return DB_OK;
+    pairs = (const order_pair_t *)ds_vec_data(&ix->order->pairs);
+    n = ds_vec_size(&ix->order->pairs);
+    for (i = 1; i < n; i++)
+        if (compare_pairs(&pairs[i - 1], &pairs[i]) >= 0)
+            return db_fail(db, DB_CORRUPT, 0, "an index's ordered values are out of order");
+    for (pos = 0; pos < ds_vec_size(&t->rows); pos++) {
+        row = db_slot(t, pos)->row;
+        if (!row) continue;
+        probe.value = row[ix->columns[0]];
+        probe.slot = pos;
+        lo = 0;
+        hi = n;
+        while (lo < hi) {
+            mid = lo + (hi - lo) / 2;
+            cmp = compare_pairs(&pairs[mid], &probe);
+            if (cmp < 0) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo >= n || compare_pairs(&pairs[lo], &probe) != 0)
+            return db_fail(db, DB_CORRUPT, 0, "an index's ordered values miss a row");
+    }
+    return DB_OK;
+}
+
+/* The value of the pair the cursor reads next, NULL at its end. */
+const db_value_t *db_index_cursor_peek(const db_index_t *ix, const db_index_cursor_t *c)
+{
+    db_index_cursor_t copy;
+    size_t pos;
+    if (!ix->order || ix->order->serial != c->serial) return NULL;
+    copy = *c;
+    if (!cursor_take(ix, &copy, &pos)) return NULL;
+    return &((const order_pair_t *)ds_vec_data((ds_vec_t *)&ix->order->pairs))[pos].value;
+}
+
+/* Where a bound cuts the ascending values: for a lower bound, the first
+ * pair inside it; for an upper bound, the first past it. */
+size_t db_index_order_find(const db_index_t *ix, const db_value_t *bound, int open, int upper)
+{
+    const order_pair_t *pairs;
+    size_t lo, hi, mid;
+    int strict, cmp;
+    if (!ix->order) return 0;
+    pairs = (const order_pair_t *)ds_vec_data((ds_vec_t *)&ix->order->pairs);
+    strict = open != upper;
+    lo = 0;
+    hi = ds_vec_size(&ix->order->pairs);
+    while (lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        cmp = db_compare_values(&pairs[mid].value, bound);
+        if (cmp < 0 || (strict && cmp == 0)) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+db_status_t db_index_order_slots(db_t *db, const db_table_t *t, const db_index_t *ix, size_t first, size_t end,
+                                 size_t **slots, size_t *capacity, size_t *count)
+{
+    const order_pair_t *pairs;
+    size_t i, n;
+    *count = 0;
+    if (!ix->order || first >= end) return DB_OK;
+    if (end - first > *capacity) {
+        size_t *bigger;
+        bigger = (size_t *)db_alloc(db, (end - first) * sizeof(size_t));
+        if (!bigger) return db_alloc_error(db);
+        db_free(db, *slots);
+        *slots = bigger;
+        *capacity = end - first;
+    }
+    pairs = (const order_pair_t *)ds_vec_data((ds_vec_t *)&ix->order->pairs);
+    for (i = first, n = 0; i < end; i++) {
+        /* A stale pair: its slot no longer holds a row of that value. */
+        if (!pair_current(t, ix, &pairs[i])) continue;
+        (*slots)[n++] = pairs[i].slot;
+    }
+    *count = n;
+    return DB_OK;
+}
+
 static unsigned long mix(unsigned long h)
 {
     h &= 0xFFFFFFFFUL;
@@ -174,6 +582,7 @@ db_status_t db_index_new(db_t *db, db_table_t *t, const char *name, const size_t
 void db_index_free(db_t *db, db_index_t *ix)
 {
     if (!ix) return;
+    order_drop(ix);
     chains_destroy(db, &ix->chains);
     db_free(db, ix->name);
     db_free(db, ix);
@@ -211,6 +620,7 @@ void db_index_link(db_table_t *t, const db_value_t *row, size_t pos)
     for (i = 0; i < ds_vec_size(&t->indexes); i++) {
         ix = index_at(t, i);
         if (row_hash(ix, row, &h)) link_slot(ix, h, pos);
+        if (ix->order) order_note(ix, pos);
     }
 }
 
@@ -245,6 +655,8 @@ void db_index_repoint(db_table_t *t, const db_value_t *row, size_t from, size_t 
     for (i = 0; i < ds_vec_size(&t->indexes); i++) {
         ix = index_at(t, i);
         c = &ix->chains;
+        /* Rows renumbered: the view is built again when next wanted. */
+        if (from != to) order_drop(ix);
         if (from == to || !row_hash(ix, row, &h)) continue;
         c->next[to] = c->next[from];
         c->prev[to] = c->prev[from];
@@ -280,6 +692,7 @@ db_status_t db_index_swap_empty(db_t *db, db_table_t *t, db_index_chains_t **old
         swap = index_at(t, i)->chains;
         index_at(t, i)->chains = chains[i];
         chains[i] = swap;
+        order_drop(index_at(t, i));
     }
     *old = chains;
     return DB_OK;
@@ -289,6 +702,7 @@ void db_index_restore(db_t *db, db_table_t *t, db_index_chains_t *old, size_t co
 {
     size_t i;
     if (!old) return;
+    for (i = 0; i < count && i < ds_vec_size(&t->indexes); i++) order_drop(index_at(t, i));
     for (i = 0; i < count; i++) {
         if (keep_current || i >= ds_vec_size(&t->indexes)) chains_destroy(db, &old[i]);
         else {
@@ -358,6 +772,7 @@ db_status_t db_index_check(db_t *db, db_table_t *t)
             for (at = *(size_t *)value; at != DB_NONE && chained <= live; at = c->next[at]) chained++;
         }
         if (chained != live) return db_fail(db, DB_CORRUPT, 0, "index chains hold the wrong rows");
+        if (ix->order && order_check(db, t, ix) != DB_OK) return db->error.code;
     }
     return DB_OK;
 }

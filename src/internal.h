@@ -202,11 +202,22 @@ typedef struct db_index_chains {
     size_t capacity;
 } db_index_chains_t;
 
+/* A walk over an index's ordered view in ORDER BY order (index.c): up to
+ * two windows of positions, NULLs and values, each read up or down. */
+typedef struct db_index_cursor {
+    size_t lo[2], hi[2];
+    int down[2];
+    int segs, seg;
+    size_t run, run_end;           /* Reading down: the run of equal values, read up. */
+    unsigned long serial;          /* The view's arrangement the positions are in. */
+} db_index_cursor_t;
+
 typedef struct db_index {
     char *name;
     size_t count;
     size_t columns[DB_MAX_COLUMNS];
     db_index_chains_t chains;
+    struct db_index_order *order;  /* The first column's values in order, once a range wanted them. */
 } db_index_t;
 #define DB_MAX_INDEXES 32
 
@@ -1410,6 +1421,7 @@ struct db {
     unsigned long resolution_serial; /* SET SCHEMA or a new object in a schema. */
     unsigned long resolved_names;   /* Unqualified names resolved so far. */
     unsigned long ddl_serial;       /* Counts schema changes and undone changes. */
+    unsigned long order_serial;     /* Numbers each arrangement of an index's ordered view. */
     ds_vec_t prepared;              /* db_prepared_t: PREPARE's statement names. */
     unsigned long prepared_serial;
     int dynamic_depth;              /* EXECUTE preparing the statement it names. */
@@ -1522,6 +1534,7 @@ struct db_stmt {
      * subqueries); one that names it in FROM alone can stream. */
     size_t recursive_refs;
     size_t batch_capacity;
+    int raw_doubles;               /* db_raw_doubles: DOUBLE results as reals. */
     db_temporal_t clock_value;
     db_chunk_t *chunks, *text_chunks;
     ds_vec_t columns;              /* db_column_t, CREATE only */
@@ -1825,6 +1838,14 @@ struct db_stmt {
     size_t current_of;             /* WHERE CURRENT OF: the hidden parameter's number, or 0. */
     int constraints_deferred;      /* SET CONSTRAINTS ... DEFERRED; names in check_defs[].name */
     db_index_t *index_probe;       /* WHERE equalities cover this index's columns, */
+    db_index_t *range_index;       /* or bounds cover its first column (range_lower ...). */
+    db_expr_t *range_lower, *range_upper;
+    int range_lower_open, range_upper_open;
+    int range_index_decides;       /* The WHERE is those bounds and nothing else. */
+    db_index_t *order_index;       /* ORDER BY its first column leads: 1 ASC, -1 DESC; */
+    int index_order_plan, index_nulls_first;
+    int index_cursor;              /* this run reads that order (key_cursor is set too). */
+    db_index_cursor_t icursor;
     db_unique_t *unique_probe;     /* or this UNIQUE map's. */
     db_expr_t **index_keys;        /* The equal values, in key column order. */
     size_t *index_slots, index_capacity;
@@ -2152,6 +2173,22 @@ void db_index_repoint(db_table_t *t, const db_value_t *row, size_t from, size_t 
 db_status_t db_index_swap_empty(db_t *db, db_table_t *t, db_index_chains_t **old);
 void db_index_restore(db_t *db, db_table_t *t, db_index_chains_t *old, size_t count, int keep_current);
 int db_index_uses(const db_table_t *t, size_t column);
+/* An index's ordered view (index.c): current for a reader; the positions
+ * a lower or upper bound cuts; the slots of the rows between two
+ * positions, ascending, into *slots (grown as needed). */
+db_status_t db_index_order_ready(db_t *db, db_table_t *t, db_index_t *ix);
+size_t db_index_order_find(const db_index_t *ix, const db_value_t *bound, int open, int upper);
+size_t db_index_order_size(const db_index_t *ix);
+db_status_t db_index_order_slots(db_t *db, const db_table_t *t, const db_index_t *ix, size_t first, size_t end,
+                                 size_t **slots, size_t *capacity, size_t *count);
+size_t db_index_order_values(const db_index_t *ix);
+void db_index_drop_orders(db_table_t *t);
+void db_index_cursor_open(const db_index_t *ix, db_index_cursor_t *c, size_t first, size_t end,
+                          int descending, int nulls_first);
+/* 1 with the next row's slot, 0 at the end, -1 when the view changed
+ * under the cursor (a write during the read). */
+int db_index_cursor_next(const db_table_t *t, const db_index_t *ix, db_index_cursor_t *c, size_t *slot);
+const db_value_t *db_index_cursor_peek(const db_index_t *ix, const db_index_cursor_t *c);
 void db_index_shift(db_table_t *t, size_t column, int delta);
 db_index_t *db_index_named(db_t *db, const char *name, db_table_t **table, db_unique_t **unique);
 size_t db_index_find(const db_index_t *ix, const db_table_t *t, const db_value_t *key, size_t *slots,

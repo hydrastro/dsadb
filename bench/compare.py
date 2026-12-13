@@ -21,6 +21,7 @@ class Vector(C.Structure):
         ("valid", C.POINTER(C.c_ubyte)),
         ("integers", C.POINTER(C.c_long)),
         ("texts", C.c_void_p),
+        ("reals", C.c_void_p),
     ]
 
 

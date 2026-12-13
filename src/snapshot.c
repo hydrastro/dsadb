@@ -1977,6 +1977,7 @@ static void visit_rows(snapshot_stream_t *s, db_table_t *table, unsigned long ro
             columns[i].precision = col->precision;
             columns[i].scale = col->scale;
             vectors[i].valid = &valid[i];
+            vectors[i].reals = NULL;
             if (col->type == DB_INTEGER || col->type == DB_BOOLEAN) {
                 vectors[i].integers = &integers[i];
                 vectors[i].texts = NULL;

@@ -1457,7 +1457,7 @@ static void restart_cursor(db_stmt_t *stmt)
     stmt->order_done = 0;
     stmt->point_row = DB_NONE; stmt->cancelled = 0;
     stmt->covered_count = stmt->filtered_prefixes = 0;
-    stmt->key_cursor = 0;
+    stmt->key_cursor = stmt->index_cursor = 0;
     if (stmt->point_columns) return;
     stmt->limit_left_id = 0;
     stmt->join_floor = stmt->drain_join = 0;
@@ -1517,6 +1517,11 @@ void db_reset_keep(db_stmt_t *stmt)
     reset_statement(stmt, 1);
 }
 
+void db_raw_doubles(db_stmt_t *stmt, int on)
+{
+    if (stmt) stmt->raw_doubles = on != 0;
+}
+
 static void release_vectors(db_stmt_t *stmt)
 {
     size_t i;
@@ -1525,6 +1530,7 @@ static void release_vectors(db_stmt_t *stmt)
             db_free(stmt->db, (void *)stmt->vectors[i].valid);
             db_free(stmt->db, (void *)stmt->vectors[i].integers);
             db_free(stmt->db, (void *)stmt->vectors[i].texts);
+            db_free(stmt->db, (void *)stmt->vectors[i].reals);
         }
         db_free(stmt->db, stmt->vectors);
     }
@@ -6272,16 +6278,21 @@ static db_status_t batch_create(db_stmt_t *stmt)
         vector = &stmt->vectors[i];
         projection = (db_projection_t *)ds_vec_at(&stmt->projections, i);
         type = stmt->explain_only ? DB_TEXT : (db_type_t)(stmt->values_query ? projection->values_type : projection->program->type);
-        if (vector->type != type) {
+        if (vector->type != type || (vector->reals != NULL) != (type == DB_DOUBLE && stmt->raw_doubles)) {
             db_free(stmt->db, (void *)vector->integers);
             db_free(stmt->db, (void *)vector->texts);
-            vector->integers = NULL; vector->texts = NULL;
+            db_free(stmt->db, (void *)vector->reals);
+            vector->integers = NULL; vector->texts = NULL; vector->reals = NULL;
         }
         vector->type = type;
         if (vector->valid == NULL)
             vector->valid = (unsigned char *)db_calloc(stmt->db, capacity, 1);
         if (vector->valid == NULL) return db_alloc_error(stmt->db);
-        if (db_is_wide(vector->type) || db_is_temporal(vector->type) || vector->type == DB_DOUBLE ||
+        if (type == DB_DOUBLE && stmt->raw_doubles) {
+            if (vector->reals == NULL)
+                vector->reals = (double *)db_calloc(stmt->db, capacity, sizeof(double));
+            if (vector->reals == NULL) return db_alloc_error(stmt->db);
+        } else if (db_is_wide(vector->type) || db_is_temporal(vector->type) || vector->type == DB_DOUBLE ||
             db_is_interval(vector->type)) {
             if (!vector->texts) {
                 db_text_t *texts;
@@ -7091,6 +7102,175 @@ static int start_key_cursor(db_stmt_t *s)
     return 1;
 }
 
+/* Slots ascending: few by insertion, more by a radix sort on the bytes
+ * the largest uses, through scratch room for n more (qsort without it). */
+static void sort_slots(db_t *db, size_t *slots, size_t n)
+{
+    size_t i, j, v, top, *from, *to, *swap, *scratch, count[256];
+    unsigned shift;
+    if (n <= 48) {
+        for (i = 1; i < n; i++) {
+            v = slots[i];
+            for (j = i; j > 0 && slots[j - 1] > v; j--) slots[j] = slots[j - 1];
+            slots[j] = v;
+        }
+        return;
+    }
+    scratch = (size_t *)db_alloc(db, n * sizeof(size_t));
+    if (!scratch) {
+        db_clear_error(db);
+        qsort(slots, n, sizeof(size_t), compare_slots);
+        return;
+    }
+    top = 0;
+    for (i = 0; i < n; i++) if (slots[i] > top) top = slots[i];
+    from = slots;
+    to = scratch;
+    for (shift = 0; shift < sizeof(size_t) * 8 && (top >> shift) != 0; shift += 8) {
+        memset(count, 0, sizeof(count));
+        for (i = 0; i < n; i++) count[(from[i] >> shift) & 255]++;
+        for (i = 0, v = 0; i < 256; i++) {
+            j = count[i];
+            count[i] = v;
+            v += j;
+        }
+        for (i = 0; i < n; i++) to[count[(from[i] >> shift) & 255]++] = from[i];
+        swap = from;
+        from = to;
+        to = swap;
+    }
+    if (from != slots) memcpy(slots, from, n * sizeof(size_t));
+    db_free(db, scratch);
+}
+
+/* Whether a bound cuts an index's ordered view where the WHERE's
+ * comparison of the column with it would: the comparison the view sorts
+ * by (db_compare_values) is then the WHERE's. */
+static int view_bound(const db_table_t *t, size_t column, const db_value_t *v)
+{
+    const db_column_t *col;
+    int a, b;
+    if (v->type == DB_NULL) return 1;
+    if (v->type == DB_TEXT && v->zone) return 0;
+    col = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, column);
+    a = col->type;
+    b = v->type;
+    if (a == b) return 1;
+    if ((a == DB_INTEGER || a == DB_BIGINT || a == DB_DECIMAL || a == DB_DOUBLE) &&
+        (b == DB_INTEGER || b == DB_BIGINT || b == DB_DECIMAL || b == DB_DOUBLE)) return 1;
+    return (a == DB_DATE || a == DB_TIMESTAMP) && (b == DB_DATE || b == DB_TIMESTAMP);
+}
+
+/* The positions of an index's ordered view this run reads: between the
+ * WHERE's bounds when the range is on that index, else all of them.
+ * 0 when the view cannot serve. A bound of another type keeps the values
+ * equal to it, which the WHERE then judges; *exact tells whether the
+ * positions hold just the rows inside the bounds. */
+static int index_window(db_stmt_t *s, db_index_t *ix, size_t *first, size_t *end, int *exact)
+{
+    const db_column_t *col;
+    db_value_t lo, hi;
+    int ranged;
+    ranged = s->range_index == ix;
+    *exact = 0;
+    col = (const db_column_t *)ds_vec_at(&s->table->columns, ix->columns[0]);
+    lo.type = hi.type = DB_NULL;
+    if (ranged && s->range_lower) {
+        lo = bound_value(s, s->range_lower);
+        if (!view_bound(s->table, ix->columns[0], &lo)) return 0;
+    }
+    if (ranged && s->range_upper) {
+        hi = bound_value(s, s->range_upper);
+        if (!view_bound(s->table, ix->columns[0], &hi)) return 0;
+    }
+    if (db_index_order_ready(s->db, s->table, ix) != DB_OK) {
+        db_clear_error(s->db);
+        return 0;
+    }
+    *first = 0;
+    *end = db_index_order_size(ix);
+    if (!ranged) return 1;
+    /* A comparison with NULL keeps no row. */
+    if ((s->range_lower && lo.type == DB_NULL) || (s->range_upper && hi.type == DB_NULL)) {
+        *first = *end = 0;
+        *exact = 1;
+        return 1;
+    }
+    *exact = (!s->range_lower || lo.type == col->type) && (!s->range_upper || hi.type == col->type);
+    *first = s->range_lower ?
+        db_index_order_find(ix, &lo, s->range_lower_open && lo.type == col->type, 0) : db_index_order_values(ix);
+    if (s->range_upper) *end = db_index_order_find(ix, &hi, s->range_upper_open && hi.type == col->type, 1);
+    if (*first > *end) *first = *end;
+    return 1;
+}
+
+/* A range on a secondary index's first column, ORDER BY one under a row
+ * limit, or both. A range's rows come as candidates in slot order, as a
+ * scan would read them; an order comes through a cursor (index_cursor),
+ * which the output stops once no later row can enter the result. Given a
+ * range of k rows and a walk in another order expected to read
+ * keep * rows / k of them, the cheaper is taken. Returns 1 when one is. */
+static db_status_t start_index_access(db_stmt_t *s, int *taken)
+{
+    size_t first, end, live, k, n, order_first, order_end;
+    int ranged, ordered, exact, order_exact;
+    db_status_t status;
+    *taken = 0;
+    s->index_cursor = 0;
+    s->range_active = s->probe_exact = 0;
+    s->probe_count = 0;
+    if (s->table->disk) return DB_OK;
+    live = ds_vec_size(&s->table->rows) - s->table->holes;
+    first = end = 0;
+    exact = order_exact = 0;
+    ranged = s->range_index && index_window(s, s->range_index, &first, &end, &exact);
+    exact = exact && s->range_index_decides;
+    k = ranged ? end - first : live;
+    ordered = s->keep && s->order_index != NULL;
+    if (ordered && ranged && s->order_index != s->range_index && (double)k * (double)k < (double)s->keep * (double)live)
+        ordered = 0;
+    if (ordered) {
+        if (ranged && s->order_index == s->range_index) {
+            order_first = first;
+            order_end = end;
+            order_exact = exact;
+        } else if (!index_window(s, s->order_index, &order_first, &order_end, &order_exact)) ordered = 0;
+        else order_exact = !s->where;
+    }
+    if (ordered) {
+        db_index_cursor_open(s->order_index, &s->icursor, order_first, order_end, s->index_order_plan < 0,
+                             s->index_nulls_first);
+        s->index_cursor = 1;
+        s->key_cursor = s->index_order_plan;
+        s->range_active = 0;
+        s->probe_count = 0;
+        /* Rows inside exact bounds pass a WHERE the bounds decide. */
+        s->probe_exact = order_exact && s->where;
+        s->order_done = ds_vec_size(&s->order) == 1 && !s->distinct && !s->sorted_distinct && !s->windowed &&
+                        !s->grouped && !s->percent && !s->with_ties;
+        *taken = 1;
+        return DB_OK;
+    }
+    if (!ranged) return DB_OK;
+    /* The primary key order walks fewer rows, or the range holds much of
+     * the table, which a scan reads faster in slot order. */
+    if (s->key_order_plan && s->keep && (double)k * (double)k >= (double)s->keep * (double)live) return DB_OK;
+    if (k > live / 3 + 16) return DB_OK;
+    status = db_index_order_slots(s->db, s->table, s->range_index, first, end, &s->index_slots,
+                                  &s->index_capacity, &n);
+    if (status != DB_OK) {
+        db_clear_error(s->db);
+        return DB_OK;
+    }
+    sort_slots(s->db, s->index_slots, n);
+    s->probe_slots = s->index_slots;
+    s->probe_count = n;
+    s->range_active = 1;
+    s->probe_exact = exact;
+    *taken = 1;
+    return DB_OK;
+}
+
 static db_status_t execute_statement(db_stmt_t *stmt)
 {
     if (stmt && stmt->point_columns && stmt->binding_types_valid && stmt->vectors &&
@@ -7349,6 +7529,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     db_value_t value;
     const db_expr_t *lower, *upper;
     db_status_t status;
+    int indexed;
     if (stmt == NULL) return DB_ERROR;
     if (stmt->kind == ST_INSERT && stmt->fast_insert != 2) {
         status = fast_insert(stmt);
@@ -7409,8 +7590,14 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     }
     /* The window and the table's size now: heap or full sort. */
     if (stmt->kind == ST_SELECT && !stmt->explain_only) db_plan_select_window(stmt);
+    indexed = 0;
+    if ((stmt->range_index || stmt->order_index) && !stmt->explain_only) {
+        status = start_index_access(stmt, &indexed);
+        if (status != DB_OK) goto failed;
+    }
     /* ORDER BY the primary key alone is then the order rows arrive in. */
-    if (stmt->key_order_plan && stmt->keep && !stmt->explain_only && start_key_cursor(stmt))
+    if (indexed) {}
+    else if (stmt->key_order_plan && stmt->keep && !stmt->explain_only && start_key_cursor(stmt))
         stmt->order_done = !stmt->distinct && !stmt->sorted_distinct && !stmt->windowed && !stmt->grouped &&
                            !stmt->percent && !stmt->with_ties;
     else if (stmt->key_range && !stmt->explain_only) probe_key_range(stmt);
@@ -7975,6 +8162,7 @@ db_status_t db_next(db_stmt_t *s, const db_batch_t **out)
         p->vectors[i].type = i && i != 13 ? DB_BIGINT : DB_TEXT;
         p->vectors[i].valid = &p->valid;
         p->vectors[i].texts = &p->texts[i];
+        p->vectors[i].reals = NULL;
     }
     p->batch.column_count = PROFILE_COLUMNS;
     p->batch.row_count = 1;

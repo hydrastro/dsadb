@@ -101,6 +101,7 @@ void db_clear_table(db_t *db, db_table_t *t)
         ix = *(db_index_t **)ds_vec_at(&t->indexes, i);
         ds_swiss_map_clear(&ix->chains.heads);
     }
+    db_index_drop_orders(t);
     db_key_order_drop(db, t);
 }
 

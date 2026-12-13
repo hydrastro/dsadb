@@ -82,8 +82,26 @@ static const char *column_type(int type)
     }
 }
 
-/* The expression's type, as SELECT (e) FROM t computes it. */
-static db_status_t expression_type(db_t *db, const char *key, const char *text, int *type)
+/* A collation the expression's strings may carry: an explicit COLLATE,
+ * else a collated column it reads; 0 for none. A key compared under one
+ * is no raw value: the hidden column records it, so that probes leave the
+ * column to the WHERE and a UNIQUE key compares under it. */
+static int tree_collation(const db_expr_t *e, size_t depth)
+{
+    const db_expr_t *arg;
+    int c;
+    if (!e) return 0;
+    if (depth > 64) return DB_COLLATE_UNICODE;
+    if (e->op == OP_COLLATE) return (int)(e->value.u.basic.integer & 0x7F);
+    if (e->op == OP_COLUMN && e->collation) return e->collation & 0x7F;
+    for (arg = e->left; arg; arg = arg->next)
+        if ((c = tree_collation(arg, depth + 1)) != 0) return c;
+    return tree_collation(e->right, depth + 1);
+}
+
+/* The expression's type, as SELECT (e) FROM t computes it, and its
+ * strings' collation. */
+static db_status_t expression_type(db_t *db, const char *key, const char *text, int *type, int *collation)
 {
     db_sql_text_t b;
     db_stmt_t *s;
@@ -105,6 +123,7 @@ static db_status_t expression_type(db_t *db, const char *key, const char *text, 
     if (status != DB_OK) return status;
     *type = ds_vec_size(&s->projections) == 1 ?
             (int)((db_projection_t *)ds_vec_at(&s->projections, 0))->program->type : DB_NULL;
+    *collation = *type == DB_TEXT ? tree_collation(((db_projection_t *)ds_vec_at(&s->projections, 0))->expr, 0) : 0;
     db_finalize(s);
     return DB_OK;
 }
@@ -140,7 +159,7 @@ db_status_t db_expression_index(db_stmt_t *s)
     char hidden[16], name[64];
     const char *type_name;
     size_t i, part, n;
-    int type;
+    int type, collation;
     db_status_t status;
     db = s->db;
     type = DB_NULL;
@@ -178,7 +197,7 @@ db_status_t db_expression_index(db_stmt_t *s)
     }
     /* The key's type. */
     if (s->index_expression) {
-        status = expression_type(db, t->name, s->index_expression, &type);
+        status = expression_type(db, t->name, s->index_expression, &type, &collation);
         if (status != DB_OK) return status;
         type_name = column_type(type);
         if (!type_name) {
@@ -203,7 +222,10 @@ db_status_t db_expression_index(db_stmt_t *s)
             db_free(db, b.data);
             return status;
         }
-    } else type_name = "BOOLEAN";
+    } else {
+        type_name = "BOOLEAN";
+        collation = 0;
+    }
     for (n = 1; n < 1000; n++) {
         sprintf(hidden, ".ix%lu", (unsigned long)n);
         if (!has_column(t, hidden)) break;
@@ -217,6 +239,10 @@ db_status_t db_expression_index(db_stmt_t *s)
     db_sql_quoted(&b, hidden, '"');
     db_sql_put(&b, " ");
     db_sql_put(&b, type_name);
+    if (collation) {
+        db_sql_put(&b, " COLLATE ");
+        db_sql_quoted(&b, db_collation_name(collation), '"');
+    }
     db_sql_put(&b, " GENERATED ALWAYS AS (");
     if (s->index_where) {
         db_sql_put(&b, "CASE WHEN (");

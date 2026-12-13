@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "0.99.16"
+#define DB_VERSION "0.99.17"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -50,12 +50,15 @@ typedef struct db_text {
  * views are the shortest base-ten strings that strtod converts back to the
  * same IEEE 754 binary64 value. Interval views are [-]Y-M for year-month and
  * [-][D ]HH:MM:SS[.ffffff] for day-time intervals. A collection's view is
- * an encoding read with db_collection_next. The unused pointer is NULL. */
+ * an encoding read with db_collection_next. The unused pointer is NULL.
+ * A statement set to db_raw_doubles reads DOUBLE columns as reals, the
+ * binary64 values themselves, with texts NULL; otherwise reals is NULL. */
 typedef struct db_vector {
     db_type_t type;
     const unsigned char *valid;
     const long *integers;
     const db_text_t *texts;
+    const double *reals;
 } db_vector_t;
 
 typedef struct db_batch {
@@ -273,6 +276,9 @@ db_status_t db_execute(db_stmt_t *stmt);
  * read ("YYYY-MM-DD HH:MM:SS[.ffffff]"), or with NULL use the system's. */
 db_status_t db_set_clock(db_t *db, const char *timestamp);
 db_status_t db_next(db_stmt_t *stmt, const db_batch_t **out);
+/* With on nonzero, the statement's DOUBLE result columns come as reals
+ * (no base-ten views to format and parse back); from the next execute. */
+void db_raw_doubles(db_stmt_t *stmt, int on);
 /* After CALL of a procedure that returns result sets (T471), the next one
  * becomes the statement's result: column count, names, types and next
  * read it. The first is current after db_execute unless the procedure has

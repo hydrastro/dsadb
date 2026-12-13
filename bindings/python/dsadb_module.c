@@ -194,6 +194,7 @@ static int bind_list(db_stmt_t *stmt, size_t i, PyObject *list, db_t *db, int ba
         vector.valid = valid;
         vector.integers = integers;
         vector.texts = texts;
+        vector.reals = NULL;
         status = db_bind_collection(stmt, i, (db_type_t)(base + type), &vector, (size_t)n);
         if (status != DB_OK) raise_status(db, status);
     }
@@ -312,6 +313,7 @@ static PyObject *collection_cell(db_type_t type, const db_text_t *view)
     element.valid = &valid;
     element.integers = &integer;
     element.texts = &text;
+    element.reals = NULL;
     offset = 0;
     while (db_collection_next(view, element.type, &offset, &ok, &integer, &text, buffer)) {
         valid = (unsigned char)ok;
@@ -345,6 +347,7 @@ static PyObject *cell(const db_vector_t *v, size_t r)
     case DB_DECIMAL:
         return PyObject_CallFunction(decimal_type, "s", v->texts[r].data);
     case DB_DOUBLE:
+        if (v->reals) return PyFloat_FromDouble(v->reals[r]);
         return PyFloat_FromDouble(PyOS_string_to_double(v->texts[r].data, NULL, NULL));
     default:
         t = &v->texts[r];
@@ -365,6 +368,7 @@ static db_stmt_t *statement(Connection *c, PyObject *sql)
     if (!text) return NULL;
     status = db_prepare(c->db, text, &stmt);
     if (status != DB_OK) { raise_status(c->db, status); return NULL; }
+    db_raw_doubles(stmt, 1);
     capsule = PyCapsule_New(stmt, "dsadb.stmt", finalize_capsule);
     if (!capsule) { db_finalize(stmt); return NULL; }
     if (PyDict_GET_SIZE(c->cache) >= CACHE_LIMIT) clear_cache(c);

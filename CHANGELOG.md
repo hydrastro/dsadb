@@ -1,3 +1,69 @@
+# 0.99.17 — Ranges and ORDER BY through indexes, ts_headline
+
+- Secondary indexes answer ranges and ORDER BY ... LIMIT. The first
+  statement that needs it builds an index's ordered view: a (value, row)
+  pair per row of its first column, NULLs first, ties in table order.
+  Later writes only note the rows they link (a slot number each, nothing
+  copied), the next reader pairs them with their values and merges them
+  in, and a pair whose row has since changed is skipped where it is
+  read, so a write costs the same with or without views. VACUUM, a layout
+  change, TRUNCATE or too many stale pairs rebuild the view when next
+  wanted; `integrity_check` verifies it.
+- WHERE bounds on an index's first column (`<`, `<=`, `>`, `>=`,
+  `BETWEEN`, constants, parameters or outer references) read just the rows
+  between them: `RANGE USING INDEX`. `=` on the first column of a longer
+  index is a range too. When the bounds are the whole WHERE and compare
+  as the column does, the rows need no other test and `count(*)` counts
+  them. A range holding more than a third of the table scans it. UPDATE
+  and DELETE use ranges as SELECT does.
+- ORDER BY an index's first column under a LIMIT reads rows in that
+  order and stops once no later row can enter the result: `ORDER USING
+  INDEX ... | TOP-N IN INDEX ORDER`, also after a range on the same column
+  (`RANGE IN ORDER`), with DESC, NULLS FIRST/LAST, OFFSET and further
+  ORDER BY keys. A range on one index with an order on another, or on the
+  primary key, picks the cheaper at execution from the range's size.
+- Indexes on an expression serve ranges and ORDER BY on the expression
+  (`WHERE lower(name) > 'm'`, `ORDER BY abs(v) LIMIT 5`).
+- On 100,000 rows (Python module): `count(*) WHERE price BETWEEN x AND
+  x + 0.1` takes 2.0 µs instead of 8.1 ms (SQLite 2.2 µs); `ORDER BY price
+  LIMIT 10` 1.2 µs instead of 1.45 ms (SQLite 3.3 µs); `WHERE price > x
+  ORDER BY price LIMIT 10` 3.9 µs (SQLite 4.3 µs); 50 rows of a range 12.9
+  µs (SQLite 14.8 µs).
+- `ts_headline([config,] document, query [, options])`, PostgreSQL's
+  headlines: the best cover of the query stretched to MaxWords (35) and
+  MinWords (15) words without ending on short words (ShortWord, 3),
+  numbers or punctuation, or with MaxFragments the best fragments apart
+  by FragmentDelimiter (" ... "); matched words between StartSel and
+  StopSel (`<b>`, `</b>`), tags shown as spaces unless HighlightAll. The
+  option list reads as PostgreSQL reads it (quotes, `E''`, bare words,
+  integers such as 010), with its errors and SQLSTATEs. tests/fts.py checks
+  965 headlines PostgreSQL 16 made, over documents with tags, entities,
+  URLs, numbers and hyphenated words and queries with phrases, prefixes,
+  negation and weights.
+- Text search drops tokens longer than 2047 bytes, as PostgreSQL does.
+- C API: `db_raw_doubles(stmt, 1)` makes a statement's DOUBLE result
+  columns come as `reals`, a new member of `db_vector_t` holding the
+  binary64 values, instead of shortest round-trip text; other statements
+  are unchanged. The Python module uses it: a DOUBLE cell no longer goes
+  through formatting and strtod, which cost more than the rest of a small
+  query (`SELECT id, price ... LIMIT 10` 4.2 µs to 1.2 µs). Code compiled
+  against the old `db_vector_t` must be compiled again (the ctypes
+  harnesses in tests/ and bench/ are updated).
+- Two DOUBLE values compare without the mixed-type path.
+- Fix: an index on an expression under a collation (`(name COLLATE
+  NOCASE)`) answered equalities from raw values, so `name COLLATE NOCASE
+  = 'apple'` missed 'Apple'. The hidden column now carries the collation:
+  the WHERE decides such lookups, and a UNIQUE one compares under it.
+- CREATE INDEX makes prepared statements on the table prepare again, as
+  DROP INDEX did, so they can use the index.
+- Tests: tests/ordered_indexes.py (plans, NULLs, ties, mixed-type bounds,
+  writes and rollbacks between reads, VACUUM, expression indexes, raw
+  doubles, correlated subqueries, and random rounds against an unindexed
+  copy).
+- Benchmark (10,000 rows, quiet machine): 240 of 240 median-latency
+  comparisons won; durable commits 83.7 µs for one row against SQLite
+  WAL's 150.2 (1.80×), 141.3 µs for a hundred against 223.8.
+
 # 0.99.16 — Indexes on expressions
 
 - `CREATE [UNIQUE] INDEX ... ON t (a, lower(b))`: one expression among an

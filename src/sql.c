@@ -2306,6 +2306,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "plainto_tsquery", OP_PLAINTO_TSQUERY, 1, 2 }, { "phraseto_tsquery", OP_PHRASETO_TSQUERY, 1, 2 },
         { "websearch_to_tsquery", OP_WEBSEARCH_TO_TSQUERY, 1, 2 }, { "ts_rank", OP_TS_RANK, 2, 4 },
         { "ts_rank_cd", OP_TS_RANK, 2, 4 }, { "setweight", OP_SETWEIGHT, 2, 2 }, { "strip", OP_STRIP, 1, 1 },
+        { "ts_headline", OP_TS_HEADLINE, 2, 4 },
         { "set_config", OP_SET_CONFIG, 3, 3 },
         { "st_geomfromtext", OP_ST_GEOMFROMTEXT, 1, 2 }, { "st_geometryfromtext", OP_ST_GEOMFROMTEXT, 1, 2 },
         { "st_geomfromewkt", OP_ST_GEOMFROMTEXT, 1, 1 }, { "st_wkttosql", OP_ST_GEOMFROMTEXT, 1, 1 },

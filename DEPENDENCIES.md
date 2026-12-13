@@ -11,6 +11,42 @@ Sources are fetched rather than copied into this archive. Upstream DSA's
 without restrictions or conditions and disclaiming warranties. Consult the
 checked-out license for its full text; it is not an MIT license.
 
+## PostgreSQL-derived code
+
+`ts_headline` in `src/fts.c` (the headline word list, TS_execute_locations,
+hlCover, mark_hl_words, mark_hl_fragments, generateHeadline and the option
+list reader) follows PostgreSQL 16's `src/backend/tsearch/wparser_def.c`,
+`ts_parse.c`, `src/backend/utils/adt/tsvector_op.c` and
+`src/backend/commands/tsearchcmds.c`, adapted to this engine's structures.
+Those files are distributed under the PostgreSQL License:
+
+> PostgreSQL Database Management System
+> (also known as Postgres, formerly known as Postgres95)
+>
+> Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+>
+> Portions Copyright (c) 1994, The Regents of the University of California
+>
+> Permission to use, copy, modify, and distribute this software and its
+> documentation for any purpose, without fee, and without a written agreement
+> is hereby granted, provided that the above copyright notice and this
+> paragraph and the following two paragraphs appear in all copies.
+>
+> IN NO EVENT SHALL THE UNIVERSITY OF CALIFORNIA BE LIABLE TO ANY PARTY FOR
+> DIRECT, INDIRECT, SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES, INCLUDING
+> LOST PROFITS, ARISING OUT OF THE USE OF THIS SOFTWARE AND ITS
+> DOCUMENTATION, EVEN IF THE UNIVERSITY OF CALIFORNIA HAS BEEN ADVISED OF THE
+> POSSIBILITY OF SUCH DAMAGE.
+>
+> THE UNIVERSITY OF CALIFORNIA SPECIFICALLY DISCLAIMS ANY WARRANTIES,
+> INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY
+> AND FITNESS FOR A PARTICULAR PURPOSE.  THE SOFTWARE PROVIDED HEREUNDER IS
+> ON AN "AS IS" BASIS, AND THE UNIVERSITY OF CALIFORNIA HAS NO OBLIGATIONS TO
+> PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
+
+PostgreSQL 16 also serves as a testing oracle (tests/fts_postgres16.txt,
+tests/headline_postgres16.txt, tests/pg_dump_sample.sql).
+
 TPCAS `b5a060552bdb7d1bdb255b19e51bf43eb34759cb` was inspected but is not linked
 or fetched by this project. SQLite is used through Python only as a testing
 oracle. No license choice for the newly authored engine is imposed here;

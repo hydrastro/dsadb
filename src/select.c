@@ -282,6 +282,44 @@ static db_status_t key_cursor_next(db_stmt_t *s, const db_value_t **row)
     return DB_DONE;
 }
 
+/* Rows in the order of a secondary index's first column, through its
+ * ordered view (index.c). */
+static db_status_t index_cursor_next(db_stmt_t *s, const db_value_t **row)
+{
+    char message[200];
+    size_t slot;
+    int got;
+    if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+    got = db_index_cursor_next(s->table, s->order_index, &s->icursor, &slot);
+    if (got < 0) {
+        sprintf(message, "table %.63s changed during an ordered read of index %.63s", s->table->name,
+                s->order_index->name);
+        return db_fail(s->db, DB_STATE, 0, message);
+    }
+    if (!got) return DB_DONE;
+    *row = db_slot(s->table, slot)->row;
+    s->left_id = db_slot(s->table, slot)->id;
+    return DB_ROW;
+}
+
+static const void *heap_worst(db_stmt_t *s);
+
+/* A full top-N set fed in index order: settled once the next value
+ * differs from its last row's first key. Values arrive in ORDER BY order,
+ * so that one comes after it, and so do all the rows left; with one key,
+ * a tie cannot enter either, as earlier rows win ties. */
+static int index_order_settled(db_stmt_t *s)
+{
+    const db_value_t *next, *worst;
+    db_order_t *key;
+    if (ds_vec_size(&s->order) == 1) return 1;
+    next = db_index_cursor_peek(s->order_index, &s->icursor);
+    if (!next) return 1;
+    key = (db_order_t *)ds_vec_data(&s->order);
+    worst = (const db_value_t *)heap_worst(s) + key->slot;
+    return db_compare_values(next, worst) != 0;
+}
+
 /* From slots[i] to stop: the first row that the leading comparison
  * passes or leaves to db_test (a cell of another type), else stop. */
 static size_t leading_next(const db_leading_t *lead, const db_row_slot_t *slots, size_t i, size_t stop)
@@ -368,7 +406,7 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
     }
     if (s->compound) return db_set_next(s, row);
     if (s->table && s->table->disk && !(s->left_copy && s->range_active)) return db_disk_next(s, row);
-    if (s->key_cursor) return key_cursor_next(s, row);
+    if (s->key_cursor) return s->index_cursor ? index_cursor_next(s, row) : key_cursor_next(s, row);
     if (s->series) {
         db_series_t *g;
         if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
@@ -2748,7 +2786,7 @@ static db_status_t materialize(db_stmt_t *s)
             if (status != DB_OK) return status;
             /* Rows arrive in the order of the leading, unique sort key:
              * none after a full top-N set can enter it. */
-            if (s->key_cursor && s->best_count == s->keep) break;
+            if (s->key_cursor && s->best_count == s->keep && (!s->index_cursor || index_order_settled(s))) break;
         }
         if (status == DB_DONE) status = DB_OK;
     }
@@ -2778,6 +2816,11 @@ static db_status_t materialize(db_stmt_t *s)
 void db_store_vector_value(db_vector_t *vector, size_t pos, const db_value_t *value)
 {
     ((unsigned char *)vector->valid)[pos] = value->type != DB_NULL;
+    if (vector->reals) {
+        if (value->type != DB_NULL)
+            ((double *)vector->reals)[pos] = value->type == DB_DOUBLE ? value->u.real : db_to_double(value);
+        return;
+    }
     if (db_is_wide(value->type) || db_is_temporal(value->type) || value->type == DB_DOUBLE ||
         db_is_interval(value->type)) {
         db_text_t *text;

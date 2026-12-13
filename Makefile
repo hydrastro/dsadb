@@ -139,6 +139,7 @@ test-python: all $(PYTHON_MODULE)
 	$(PYTHON) tests/spatial.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/pg_compat.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/expression_indexes.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/ordered_indexes.py $(abspath $(PYTHON_MODULE))
 
 check-headers: | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude -c tests/header.c -o $(BUILD_DIR)/header.o

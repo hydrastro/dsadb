@@ -1,4 +1,7 @@
 #include "internal.h"
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <math.h>
 #include <stdlib.h>
@@ -428,6 +431,17 @@ static int ascii_ndiffer(const char *a, const char *b, size_t n)
 #define FTS_SIMPLE 0
 #define FTS_ENGLISH 1
 
+/* Whether a value names a configuration, english or simple. */
+static int config_known(const db_value_t *v)
+{
+    const char *s;
+    size_t n;
+    s = v->u.basic.text.data;
+    n = v->u.basic.text.size;
+    if (n > 11 && !strncmp(s, "pg_catalog.", 11)) { s += 11; n -= 11; }
+    return (n == 7 && !ascii_ndiffer(s, "english", 7)) || (n == 6 && !ascii_ndiffer(s, "simple", 6));
+}
+
 static int config_named(db_t *db, const db_value_t *v, int *config)
 {
     const char *s;
@@ -445,12 +459,25 @@ static int config_named(db_t *db, const db_value_t *v, int *config)
 
 #define TOK_WORD 1                 /* Letters, stemmed under english. */
 #define TOK_PLAIN 2                /* Numbers, words with digits, addresses: folded only. */
+#define TOK_GAP 3                  /* Text between tokens, for headlines only. */
+
+/* What ts_headline makes of a token (PostgreSQL's token types). */
+#define HL_WORD 0                  /* Words, e-mail, hosts, paths ... */
+#define HL_NUMBER 1                /* int, uint, float, sfloat, version: no end point. */
+#define HL_SKIP 2                  /* A hyphenated word's or URL's whole: its parts follow. */
+#define HL_SPACE 3                 /* Spaces and punctuation. */
+#define HL_TAG 4                   /* A tag: one space in a headline. */
+#define HL_IGNORED 5               /* An entity or protocol: no lexeme, no end point. */
+
+/* PostgreSQL ignores longer tokens (MAXSTRLEN). */
+#define TOKEN_LIMIT 2047
 
 typedef struct fts_token {
     const char *text;
     size_t size;
     int kind;
     int compound;                  /* A hyphenated word: its parts follow it. */
+    int hl;                        /* HL_* */
 } fts_token_t;
 
 typedef void (*token_fn)(void *user, const fts_token_t *t);
@@ -511,27 +538,61 @@ static int path_char(int c)
     return ascii_alnum(c) || c == '.' || c == '-' || c == '_' || c == '/' || c == '~';
 }
 
-static void emit(token_fn fn, void *user, const char *text, size_t size, int kind, int compound)
+/* The tokenizer's output: fn gets each token, and with gaps also the
+ * text between tokens (TOK_GAP), so that the tokens cover the text. */
+typedef struct tok_out {
+    token_fn fn;
+    void *user;
+    const char *text;
+    int gaps;
+    size_t gap;                    /* Where the text not yet covered starts. */
+} tok_out_t;
+
+static void emit_raw(tok_out_t *o, size_t at, size_t size, int kind, int compound, int hl)
 {
     fts_token_t t;
-    t.text = text;
+    t.text = o->text + at;
     t.size = size;
     t.kind = kind;
     t.compound = compound;
-    fn(user, &t);
+    t.hl = hl;
+    o->fn(o->user, &t);
+}
+
+/* The text up to at, as one gap of the given kind (spaces unless told). */
+static void gap_to(tok_out_t *o, size_t at, int hl)
+{
+    if (at <= o->gap) return;
+    if (o->gaps) emit_raw(o, o->gap, at - o->gap, TOK_GAP, 0, hl);
+    o->gap = at;
+}
+
+/* A token at text + at. Tokens may overlap (a whole, then its parts); a
+ * token longer than TOKEN_LIMIT is dropped, as PostgreSQL drops it. */
+static void emit(tok_out_t *o, size_t at, size_t size, int kind, int compound, int hl)
+{
+    gap_to(o, at, HL_SPACE);
+    if (size <= TOKEN_LIMIT) emit_raw(o, at, size, kind, compound, hl);
+    if (at + size > o->gap) o->gap = at + size;
 }
 
 /* Calls fn for each token of the text, in order, as PostgreSQL's default
  * parser splits most text: words, words with digits, numbers, hyphenated
  * words (the whole, then the parts), e-mail addresses, host names, URLs
- * (the whole, the host, the path) and file paths; tags and entities are
- * skipped. */
-static void tokenize(const char *text, size_t size, token_fn fn, void *user)
+ * (the whole, the host, the path) and file paths; tags, entities and
+ * protocols are skipped, or with gaps given as gaps of their kind. */
+static void tokenize_text(const char *text, size_t size, token_fn fn, void *user, int gaps)
 {
     const unsigned char *s;
     size_t i, len, j, k, end;
     unsigned long c;
     int letters, digits, after_compound;
+    tok_out_t o;
+    o.fn = fn;
+    o.user = user;
+    o.text = text;
+    o.gaps = gaps;
+    o.gap = 0;
     s = (const unsigned char *)text;
     i = 0;
     after_compound = 0;
@@ -544,17 +605,29 @@ static void tokenize(const char *text, size_t size, token_fn fn, void *user)
                                          s[i + 1] == '?')) {
             /* A tag: skipped to its >. */
             for (j = i + 1; j < size && s[j] != '>' && s[j] != '<'; j++) {}
-            if (j < size && s[j] == '>') { i = j + 1; continue; }
+            if (j < size && s[j] == '>') {
+                gap_to(&o, i, HL_SPACE);
+                gap_to(&o, j + 1, HL_TAG);
+                i = j + 1;
+                continue;
+            }
         }
         if (c == '&') {
             /* An entity, &name; or &#digits;, skipped. */
             for (j = i + 1; j < size && j - i < 12 && (ascii_alnum(s[j]) || s[j] == '#'); j++) {}
-            if (j < size && s[j] == ';' && j > i + 1) { i = j + 1; continue; }
+            if (j < size && s[j] == ';' && j > i + 1) {
+                gap_to(&o, i, HL_SPACE);
+                gap_to(&o, j + 1, HL_IGNORED);
+                i = j + 1;
+                continue;
+            }
         }
         if (ascii_alpha((int)c)) {
             /* A protocol before a host: skipped. */
             for (j = i; j < size && ascii_alpha(s[j]); j++) {}
             if (j + 2 < size && s[j] == ':' && s[j + 1] == '/' && s[j + 2] == '/' && host_at(s, size, j + 3)) {
+                gap_to(&o, i, HL_SPACE);
+                gap_to(&o, j + 3, HL_IGNORED);
                 i = j + 3;
                 continue;
             }
@@ -564,7 +637,7 @@ static void tokenize(const char *text, size_t size, token_fn fn, void *user)
             /* A file path from the root or home. */
             for (j = i + 1; j < size && path_char(s[j]); j++) {}
             while (j > i + 1 && (s[j - 1] == '.' || s[j - 1] == '-')) j--;
-            emit(fn, user, text + i, j - i, TOK_PLAIN, 0);
+            emit(&o, i, j - i, TOK_PLAIN, 0, HL_WORD);
             i = j;
             continue;
         }
@@ -574,7 +647,7 @@ static void tokenize(const char *text, size_t size, token_fn fn, void *user)
             if (j + 1 < size && s[j] == '.' && s[j + 1] >= '0' && s[j + 1] <= '9')
                 for (j += 1; j < size && s[j] >= '0' && s[j] <= '9'; j++) {}
             if (j >= size || !(ascii_alpha(s[j]) || s[j] >= 0x80)) {
-                emit(fn, user, text + i, j - i, TOK_PLAIN, 0);
+                emit(&o, i, j - i, TOK_PLAIN, 0, HL_NUMBER);
                 i = j;
                 continue;
             }
@@ -584,7 +657,7 @@ static void tokenize(const char *text, size_t size, token_fn fn, void *user)
         for (j = i; j < size && (ascii_alnum(s[j]) || s[j] == '.' || s[j] == '_' || s[j] == '-'); j++) {}
         k = j > i && j + 1 < size && s[j] == '@' && ascii_alnum(s[i]) ? host_at(s, size, j + 1) : 0;
         if (k) {
-            emit(fn, user, text + i, k - i, TOK_PLAIN, 0);
+            emit(&o, i, k - i, TOK_PLAIN, 0, HL_WORD);
             i = k;
             continue;
         }
@@ -601,7 +674,7 @@ static void tokenize(const char *text, size_t size, token_fn fn, void *user)
                     for (j = k; j < size && s[j] >= '0' && s[j] <= '9'; j++) {}
                 }
             }
-            emit(fn, user, text + i, j - i, TOK_PLAIN, 0);
+            emit(&o, i, j - i, TOK_PLAIN, 0, HL_NUMBER);
             i = j;
             continue;
         }
@@ -612,13 +685,13 @@ static void tokenize(const char *text, size_t size, token_fn fn, void *user)
             if (k + 1 < size && s[k] == '/' && path_char(s[k + 1]) && s[k + 1] != '/') {
                 for (j = k + 1; j < size && (path_char(s[j]) || strchr("?=&%#+:", s[j])); j++) {}
                 while (j > k + 1 && (s[j - 1] == '.' || s[j - 1] == '-' || s[j - 1] == '?')) j--;
-                emit(fn, user, text + i, j - i, TOK_PLAIN, 0);
-                emit(fn, user, text + i, k - i, TOK_PLAIN, 0);
-                emit(fn, user, text + k, j - k, TOK_PLAIN, 0);
+                emit(&o, i, j - i, TOK_PLAIN, 0, HL_SKIP);
+                emit(&o, i, k - i, TOK_PLAIN, 0, HL_WORD);
+                emit(&o, k, j - k, TOK_PLAIN, 0, HL_WORD);
                 i = j;
                 continue;
             }
-            emit(fn, user, text + i, k - i, TOK_PLAIN, 0);
+            emit(&o, i, k - i, TOK_PLAIN, 0, HL_WORD);
             i = k;
             continue;
         }
@@ -642,7 +715,7 @@ static void tokenize(const char *text, size_t size, token_fn fn, void *user)
                 for (k = i; k < j; k++) if (s[k] == '.' && k + 1 < j && k > i) dot = 1;
             }
             if ((slash || dot) && (j >= size || !(s[j] >= 0x80))) {
-                emit(fn, user, text + i, j - i, TOK_PLAIN, 0);
+                emit(&o, i, j - i, TOK_PLAIN, 0, HL_WORD);
                 i = j;
                 continue;
             }
@@ -665,11 +738,13 @@ static void tokenize(const char *text, size_t size, token_fn fn, void *user)
                 parts++;
             }
             if (parts > 1) {
-                emit(fn, user, text + i, stop - i, all_letters ? TOK_WORD : TOK_PLAIN, 1);
+                emit(&o, i, stop - i, all_letters ? TOK_WORD : TOK_PLAIN, 1, HL_SKIP);
                 part = i;
                 while (part < stop) {
                     k = word_run(s, size, part, &l2, &d2);
-                    emit(fn, user, text + part, k - part, d2 ? TOK_PLAIN : TOK_WORD, 0);
+                    if (k - part <= TOKEN_LIMIT) emit_raw(&o, part, k - part, d2 ? TOK_PLAIN : TOK_WORD, 0, HL_WORD);
+                    /* The hyphen between two parts. */
+                    if (k < stop && o.gaps) emit_raw(&o, k, 1, TOK_GAP, 0, HL_SPACE);
                     part = k + 1;
                 }
                 i = stop;
@@ -677,9 +752,15 @@ static void tokenize(const char *text, size_t size, token_fn fn, void *user)
                 continue;
             }
         }
-        emit(fn, user, text + i, end - i, digits ? TOK_PLAIN : TOK_WORD, 0);
+        emit(&o, i, end - i, digits ? TOK_PLAIN : TOK_WORD, 0, digits && !letters ? HL_NUMBER : HL_WORD);
         i = end;
     }
+    gap_to(&o, size, HL_SPACE);
+}
+
+static void tokenize(const char *text, size_t size, token_fn fn, void *user)
+{
+    tokenize_text(text, size, fn, user, 0);
 }
 
 /* The lexeme of a token under the configuration into out (at least
@@ -1732,6 +1813,780 @@ static int matches(fts_mem_t *m, const fts_vector_t *v, const fts_node_t *q)
     }
 }
 
+/* ---- headlines (PostgreSQL's ts_headline) --------------------------------
+ * The document's tokens, the text between them included, as PostgreSQL's
+ * hlparsetext lists them: each word's lexeme position and whether its
+ * lexeme matches a query operand (an "item"); a word matching several
+ * operands is repeated once for each other. prsd_headline's selectors
+ * (mark_hl_words, mark_hl_fragments) then choose the words to show, and
+ * generateHeadline writes them, the matched ones between StartSel and
+ * StopSel and fragments apart by FragmentDelimiter. Adapted from
+ * PostgreSQL 16 (PostgreSQL License; see DEPENDENCIES.md). */
+
+typedef struct hl_word {
+    const char *text;
+    size_t size;
+    int type;                      /* HL_* */
+    unsigned short pos;            /* Lexeme position; 0 without a lexeme. */
+    const char *lexeme;
+    size_t lexeme_size;
+    unsigned char item, repeated, selected, in, replace, skip;
+} hl_word_t;
+
+typedef struct hl_build {
+    fts_mem_t *m;
+    int config;
+    const fts_node_t *q;
+    hl_word_t *words;
+    size_t count, capacity;
+    long position;
+    char *buf;
+    size_t used, room;
+} hl_build_t;
+
+/* Whether a lexeme is the operand's (PostgreSQL's tsCompareString). */
+static int operand_is(const fts_node_t *q, const char *lexeme, size_t size)
+{
+    if (q->prefix) return size >= q->size && (!q->size || !memcmp(lexeme, q->text, q->size));
+    return size == q->size && (!size || !memcmp(lexeme, q->text, size));
+}
+
+static size_t operand_matches(const fts_node_t *q, const char *lexeme, size_t size)
+{
+    if (!q) return 0;
+    if (q->kind == Q_LEXEME) return operand_is(q, lexeme, size);
+    return operand_matches(q->left, lexeme, size) + operand_matches(q->right, lexeme, size);
+}
+
+static hl_word_t *hl_add(hl_build_t *b)
+{
+    if (b->count == b->capacity) {
+        hl_word_t *bigger;
+        size_t capacity;
+        capacity = b->capacity ? 2 * b->capacity : 64;
+        bigger = (hl_word_t *)fts_alloc(b->m, capacity * sizeof(*bigger));
+        if (!bigger) return NULL;
+        if (b->count) memcpy(bigger, b->words, b->count * sizeof(*bigger));
+        b->words = bigger;
+        b->capacity = capacity;
+    }
+    memset(&b->words[b->count], 0, sizeof(hl_word_t));
+    return &b->words[b->count++];
+}
+
+static void hl_token(void *user, const fts_token_t *t)
+{
+    hl_build_t *b;
+    hl_word_t *w, copy;
+    char *out;
+    size_t n, k;
+    b = (hl_build_t *)user;
+    if (b->m->failed) return;
+    w = hl_add(b);
+    if (!w) return;
+    w->text = t->text;
+    w->size = t->size;
+    w->type = t->hl;
+    if (t->kind == TOK_GAP) return;
+    b->position++;
+    if (b->room - b->used < 4 * t->size + 8) {
+        size_t room;
+        room = 4 * t->size + 8 > 4096 ? 4 * t->size + 8 : 4096;
+        b->buf = (char *)fts_alloc(b->m, room);
+        if (!b->buf) return;
+        b->used = 0;
+        b->room = room;
+    }
+    out = b->buf + b->used;
+    n = lexeme(b->config, t, out);
+    if (!n) return;
+    b->used += n;
+    w->lexeme = out;
+    w->lexeme_size = n;
+    w->pos = (unsigned short)(b->position > MAX_POS ? MAX_POS : b->position);
+    k = operand_matches(b->q, out, n);
+    if (!k) return;
+    w->item = 1;
+    copy = *w;
+    copy.repeated = 1;
+    while (--k > 0) {
+        w = hl_add(b);
+        if (!w) return;
+        *w = copy;
+    }
+}
+
+/* A vector of the lexemes of words first..last that match the query,
+ * every position kept. */
+static int hl_vector(fts_mem_t *m, const hl_word_t *w, size_t first, size_t last, fts_vector_t *v)
+{
+    occurrence_t *items;
+    size_t i, j, n, k;
+    v->entries = NULL;
+    v->count = 0;
+    for (i = first, n = 0; i <= last; i++) if (w[i].item && !w[i].repeated) n++;
+    if (!n) return 1;
+    items = (occurrence_t *)fts_alloc(m, n * sizeof(*items));
+    if (!items) return 0;
+    for (i = first, n = 0; i <= last; i++) {
+        if (!w[i].item || w[i].repeated) continue;
+        items[n].text = w[i].lexeme;
+        items[n].size = w[i].lexeme_size;
+        items[n].pos = w[i].pos;
+        n++;
+    }
+    qsort(items, n, sizeof(*items), compare_occurrences);
+    v->entries = (fts_entry_t *)fts_alloc(m, n * sizeof(fts_entry_t));
+    if (!v->entries) return 0;
+    for (i = 0; i < n; i = j) {
+        fts_entry_t *e;
+        for (j = i + 1; j < n && !compare_lexemes(items[i].text, items[i].size, items[j].text, items[j].size); j++) {}
+        e = &v->entries[v->count++];
+        e->text = items[i].text;
+        e->size = items[i].size;
+        e->pos = (unsigned short *)fts_alloc(m, (j - i) * sizeof(unsigned short));
+        if (!e->pos) return 0;
+        e->count = 0;
+        for (k = i; k < j; k++)
+            if (!e->count || e->pos[e->count - 1] != items[k].pos) e->pos[e->count++] = items[k].pos;
+    }
+    return 1;
+}
+
+/* The query without weights: a headline's words have none, and match
+ * whatever weights an operand asks for. */
+static fts_node_t *unweighted(fts_mem_t *m, const fts_node_t *q)
+{
+    fts_node_t *n;
+    if (!q) return NULL;
+    n = (fts_node_t *)fts_alloc(m, sizeof(*n));
+    if (!n) return NULL;
+    *n = *q;
+    n->weights = 0;
+    if (q->left && !(n->left = unweighted(m, q->left))) return NULL;
+    if (q->right && !(n->right = unweighted(m, q->right))) return NULL;
+    return n;
+}
+
+typedef struct hl_locations {
+    posset_t *items;
+    size_t count, capacity;
+} hl_locations_t;
+
+static int locations_add(fts_mem_t *m, hl_locations_t *l, const posset_t *p)
+{
+    if (l->count == l->capacity) {
+        posset_t *bigger;
+        size_t capacity;
+        capacity = l->capacity ? 2 * l->capacity : 8;
+        bigger = (posset_t *)fts_alloc(m, capacity * sizeof(*bigger));
+        if (!bigger) return 0;
+        if (l->count) memcpy(bigger, l->items, l->count * sizeof(*bigger));
+        l->items = bigger;
+        l->capacity = capacity;
+    }
+    l->items[l->count++] = *p;
+    return 1;
+}
+
+/* TS_execute_locations: 1 on a match, with the positions of each AND'ed
+ * term or phrase in *out (an OR's union; a NOT's none), 0 without, -1
+ * when memory is short. */
+static int hl_locate(fts_mem_t *m, const fts_vector_t *v, const fts_node_t *q, hl_locations_t *out)
+{
+    hl_locations_t l, r;
+    posset_t set;
+    size_t i, k;
+    int lmatch, rmatch, result;
+    memset(out, 0, sizeof(*out));
+    switch (q->kind) {
+    case Q_LEXEME: case Q_PHRASE:
+        result = phrase_positions(m, v, q, &set);
+        if (result == TS_FAILED) return -1;
+        if (result != TS_YES) return 0;
+        if (q->kind == Q_LEXEME || !set.negate) return locations_add(m, out, &set) ? 1 : -1;
+        return 1;
+    case Q_NOT:
+        result = hl_locate(m, v, q->left, &l);
+        return result < 0 ? -1 : !result;
+    case Q_AND:
+        lmatch = hl_locate(m, v, q->left, &l);
+        if (lmatch <= 0) return lmatch;
+        rmatch = hl_locate(m, v, q->right, &r);
+        if (rmatch <= 0) return rmatch;
+        for (i = 0; i < l.count; i++) if (!locations_add(m, out, &l.items[i])) return -1;
+        for (i = 0; i < r.count; i++) if (!locations_add(m, out, &r.items[i])) return -1;
+        return 1;
+    default:
+        lmatch = hl_locate(m, v, q->left, &l);
+        if (lmatch < 0) return -1;
+        rmatch = hl_locate(m, v, q->right, &r);
+        if (rmatch < 0) return -1;
+        if (!lmatch && !rmatch) return 0;
+        if (!l.count) { *out = r; return 1; }
+        if (!r.count) { *out = l; return 1; }
+        for (i = 0; i < l.count; i++)
+            for (k = 0; k < r.count; k++) {
+                memset(&set, 0, sizeof(set));
+                if (!phrase_output(m, &set, &l.items[i], &r.items[k], EMIT_BOTH | EMIT_L | EMIT_R, 0, 0)) return -1;
+                set.width = l.items[i].width > r.items[k].width ? l.items[i].width : r.items[k].width;
+                if (!locations_add(m, out, &set)) return -1;
+            }
+        return 1;
+    }
+}
+
+/* hlCover: the next shortest range of words, from lexeme position
+ * *nextpos, holding a match of the query; 1 with its first and last word
+ * in *p and *q, 0 when there is none, -1 when memory is short. */
+static int hl_cover(fts_mem_t *m, const hl_word_t *w, size_t count, const fts_node_t *query,
+                    const hl_locations_t *locations, long *nextpos, long *p, long *q)
+{
+    long pos, posb, pose, first, last, startp;
+    long idxb, idxe;
+    size_t i, k;
+    fts_vector_t range;
+    pos = *nextpos;
+    for (;;) {
+        pose = -1;
+        for (k = 0; k < locations->count; k++) {
+            const posset_t *d;
+            d = &locations->items[k];
+            first = -1;
+            for (i = 0; i < d->n; i++)
+                if ((long)d->p[i] >= pos) { first = d->p[i]; break; }
+            if (first < 0) return 0;
+            if (first > pose) pose = first;
+        }
+        if (pose < 0) return 0;
+        posb = LONG_MAX - 1;
+        for (k = 0; k < locations->count; k++) {
+            const posset_t *d;
+            d = &locations->items[k];
+            last = -1;
+            for (i = d->n; i-- > 0;) {
+                startp = (long)d->p[i] - d->width;
+                if (startp <= pose) { last = startp; break; }
+            }
+            if (last < posb) posb = last;
+        }
+        if (posb < pos) posb = pos;
+        if (posb <= pose) {
+            idxb = idxe = -1;
+            for (i = 0; i < count; i++) {
+                if (!w[i].item) continue;
+                if (idxb < 0 && (long)w[i].pos >= posb) idxb = (long)i;
+                if ((long)w[i].pos <= pose) idxe = (long)i;
+                else break;
+            }
+            if (idxb >= 0 && idxe >= idxb) {
+                if (!hl_vector(m, w, (size_t)idxb, (size_t)idxe, &range)) return -1;
+                if (matches(m, &range, query)) {
+                    *nextpos = posb + 1;
+                    *p = idxb;
+                    *q = idxe;
+                    return 1;
+                }
+                if (m->failed) return -1;
+            }
+        }
+        pos = posb + 1;
+    }
+}
+
+#define HL_NONWORD(t) ((t) == HL_SPACE || (t) == HL_TAG || (t) == HL_SKIP)
+#define HL_NOEND(t) (HL_NONWORD(t) || (t) == HL_NUMBER || (t) == HL_IGNORED)
+#define HL_INTERESTING(j) (w[j].item && !w[j].repeated)
+#define HL_BADEND(j) ((HL_NOEND(w[j].type) || w[j].size <= (size_t)shortword) && !HL_INTERESTING(j))
+
+typedef struct hl_options {
+    long min_words, max_words, shortword, max_fragments;
+    int highlightall;
+    const char *startsel, *stopsel, *fragdelim;
+    size_t startsel_size, stopsel_size, fragdelim_size;
+} hl_options_t;
+
+static void mark_fragment(hl_word_t *w, int highlightall, long startpos, long endpos)
+{
+    long i;
+    for (i = startpos; i <= endpos; i++) {
+        if (w[i].item) w[i].selected = 1;
+        if (!highlightall) {
+            if (w[i].type == HL_TAG) w[i].replace = 1;
+            else if (w[i].type == HL_SKIP) w[i].skip = 1;
+        } else if (w[i].type == HL_SKIP) w[i].skip = 1;
+        w[i].in = w[i].repeated ? 0 : 1;
+    }
+}
+
+/* get_next_fragment: at most max_words words of a cover, from and to
+ * query words. */
+static void next_fragment(const hl_word_t *w, long *startpos, long *endpos, long *curlen, long *poslen,
+                          long max_words)
+{
+    long i;
+    for (i = *startpos; i <= *endpos; i++) {
+        *startpos = i;
+        if (HL_INTERESTING(i)) break;
+    }
+    *curlen = *poslen = 0;
+    for (i = *startpos; i <= *endpos && *curlen < max_words; i++) {
+        if (!HL_NONWORD(w[i].type)) *curlen += 1;
+        if (HL_INTERESTING(i)) *poslen += 1;
+    }
+    if (*endpos > i) {
+        *endpos = i;
+        for (i = *endpos; i >= *startpos; i--) {
+            *endpos = i;
+            if (HL_INTERESTING(i)) break;
+            if (!HL_NONWORD(w[i].type)) *curlen -= 1;
+        }
+    }
+}
+
+typedef struct hl_cover {
+    long startpos, endpos, poslen, curlen;
+    int chosen, excluded;
+} hl_cover_t;
+
+/* mark_hl_fragments: MaxFragments > 0. */
+static int mark_fragments(fts_mem_t *m, hl_word_t *w, long count, const fts_node_t *query,
+                          const hl_locations_t *locations, const hl_options_t *o)
+{
+    hl_cover_t *covers, *bigger;
+    long numcovers, maxcovers, i, f, num_f, startpos, endpos, curlen, poslen, p, q, nextpos;
+    long stretch, maxstretch, posmarker, mini, minwords, maxitems, shortword, max_words;
+    int found;
+    shortword = o->shortword;
+    max_words = o->max_words;
+    numcovers = 0;
+    maxcovers = 32;
+    covers = (hl_cover_t *)fts_alloc(m, maxcovers * sizeof(*covers));
+    if (!covers) return 0;
+    nextpos = 0;
+    p = q = 0;
+    num_f = 0;
+    curlen = 0;
+    while ((found = hl_cover(m, w, (size_t)count, query, locations, &nextpos, &p, &q)) > 0) {
+        startpos = p;
+        endpos = q;
+        while (startpos <= endpos) {
+            next_fragment(w, &startpos, &endpos, &curlen, &poslen, max_words);
+            if (numcovers >= maxcovers) {
+                bigger = (hl_cover_t *)fts_alloc(m, 2 * maxcovers * sizeof(*covers));
+                if (!bigger) return 0;
+                memcpy(bigger, covers, numcovers * sizeof(*covers));
+                covers = bigger;
+                maxcovers *= 2;
+            }
+            covers[numcovers].startpos = startpos;
+            covers[numcovers].endpos = endpos;
+            covers[numcovers].curlen = curlen;
+            covers[numcovers].poslen = poslen;
+            covers[numcovers].chosen = covers[numcovers].excluded = 0;
+            numcovers++;
+            startpos = endpos + 1;
+            endpos = q;
+        }
+    }
+    if (found < 0) return 0;
+    for (f = 0; f < o->max_fragments; f++) {
+        maxitems = 0;
+        minwords = LONG_MAX;
+        mini = -1;
+        for (i = 0; i < numcovers; i++)
+            if (!covers[i].chosen && !covers[i].excluded &&
+                (maxitems < covers[i].poslen || (maxitems == covers[i].poslen && minwords > covers[i].curlen))) {
+                maxitems = covers[i].poslen;
+                minwords = covers[i].curlen;
+                mini = i;
+            }
+        if (mini < 0) break;
+        covers[mini].chosen = 1;
+        startpos = covers[mini].startpos;
+        endpos = covers[mini].endpos;
+        curlen = covers[mini].curlen;
+        if (curlen < max_words) {
+            maxstretch = (max_words - curlen) / 2;
+            stretch = 0;
+            posmarker = startpos;
+            for (i = startpos - 1; i >= 0 && stretch < maxstretch && !w[i].in; i--) {
+                if (!HL_NONWORD(w[i].type)) {
+                    curlen++;
+                    stretch++;
+                }
+                posmarker = i;
+            }
+            for (i = posmarker; i < startpos && HL_BADEND(i); i++)
+                if (!HL_NONWORD(w[i].type)) curlen--;
+            startpos = i;
+            posmarker = endpos;
+            for (i = endpos + 1; i < count && curlen < max_words && !w[i].in; i++) {
+                if (!HL_NONWORD(w[i].type)) curlen++;
+                posmarker = i;
+            }
+            for (i = posmarker; i > endpos && HL_BADEND(i); i--)
+                if (!HL_NONWORD(w[i].type)) curlen--;
+            endpos = i;
+        }
+        covers[mini].startpos = startpos;
+        covers[mini].endpos = endpos;
+        covers[mini].curlen = curlen;
+        mark_fragment(w, o->highlightall, startpos, endpos);
+        num_f++;
+        for (i = 0; i < numcovers; i++)
+            if (i != mini && ((covers[i].startpos >= startpos && covers[i].startpos <= endpos) ||
+                              (covers[i].endpos >= startpos && covers[i].endpos <= endpos) ||
+                              (covers[i].startpos < startpos && covers[i].endpos > endpos)))
+                covers[i].excluded = 1;
+    }
+    if (num_f <= 0) {
+        startpos = curlen = 0;
+        endpos = -1;
+        for (i = 0; i < count && curlen < o->min_words; i++) {
+            if (!HL_NONWORD(w[i].type)) curlen++;
+            endpos = i;
+        }
+        mark_fragment(w, o->highlightall, startpos, endpos);
+    }
+    return 1;
+}
+
+/* mark_hl_words: MaxFragments 0, the best cover stretched to a headline. */
+static int mark_words(fts_mem_t *m, hl_word_t *w, long count, const fts_node_t *query,
+                      const hl_locations_t *locations, const hl_options_t *o)
+{
+    long nextpos, p, q, bestb, beste, bestlen, pose, posb, poslen, curlen, i, shortword, min_words, max_words;
+    int bestcover, poscover, found;
+    shortword = o->shortword;
+    min_words = o->min_words;
+    max_words = o->max_words;
+    nextpos = p = q = 0;
+    bestb = beste = bestlen = -1;
+    bestcover = 0;
+    if (o->highlightall) {
+        mark_fragment(w, 1, 0, count - 1);
+        return 1;
+    }
+    while ((found = hl_cover(m, w, (size_t)count, query, locations, &nextpos, &p, &q)) > 0) {
+        curlen = poslen = 0;
+        posb = pose = p;
+        for (i = p; i <= q && curlen < max_words; i++) {
+            if (!HL_NONWORD(w[i].type)) curlen++;
+            if (HL_INTERESTING(i)) poslen++;
+            pose = i;
+        }
+        if (curlen < max_words) {
+            for (i = i - 1; i < count && curlen < max_words; i++) {
+                if (i > q) {
+                    if (!HL_NONWORD(w[i].type)) curlen++;
+                    if (HL_INTERESTING(i)) poslen++;
+                }
+                pose = i;
+                if (HL_BADEND(i)) continue;
+                if (curlen >= min_words) break;
+            }
+            if (curlen < min_words) {
+                for (i = p - 1; i >= 0; i--) {
+                    if (!HL_NONWORD(w[i].type)) curlen++;
+                    if (HL_INTERESTING(i)) poslen++;
+                    if (curlen >= max_words) break;
+                    if (HL_BADEND(i)) continue;
+                    if (curlen >= min_words) break;
+                }
+                posb = i >= 0 ? i : 0;
+            }
+        } else {
+            if (i > q) i = q;
+            for (; curlen > min_words; i--) {
+                if (!HL_BADEND(i)) break;
+                if (!HL_NONWORD(w[i].type)) curlen--;
+                if (HL_INTERESTING(i)) poslen--;
+                pose = i - 1;
+            }
+        }
+        poscover = posb <= p && pose >= q;
+        if (poscover > bestcover || (poscover == bestcover && poslen > bestlen) ||
+            (poscover == bestcover && poslen == bestlen && !HL_BADEND(pose) && (beste < 0 || HL_BADEND(beste)))) {
+            bestb = posb;
+            beste = pose;
+            bestlen = poslen;
+            bestcover = poscover;
+        }
+    }
+    if (found < 0) return 0;
+    if (bestlen < 0) {
+        curlen = 0;
+        pose = -1;
+        for (i = 0; i < count && curlen < min_words; i++) {
+            if (!HL_NONWORD(w[i].type)) curlen++;
+            pose = i;
+        }
+        bestb = 0;
+        beste = pose;
+    }
+    mark_fragment(w, 0, bestb, beste);
+    return 1;
+}
+
+/* generateHeadline. */
+static void hl_write(text_out_t *out, const hl_word_t *w, size_t count, const hl_options_t *o)
+{
+    size_t i;
+    int infrag, fragments;
+    infrag = fragments = 0;
+    for (i = 0; i < count; i++) {
+        if (w[i].in && !w[i].repeated) {
+            if (!infrag) {
+                infrag = 1;
+                if (++fragments > 1) out_add(out, o->fragdelim, o->fragdelim_size);
+            }
+            if (w[i].replace) out_add(out, " ", 1);
+            else if (!w[i].skip) {
+                if (w[i].selected) out_add(out, o->startsel, o->startsel_size);
+                out_add(out, w[i].text, w[i].size);
+                if (w[i].selected) out_add(out, o->stopsel, o->stopsel_size);
+            }
+        } else if (!w[i].repeated) infrag = 0;
+    }
+}
+
+/* An option's integer, as pg_strtoint32 reads one. */
+static int option_integer(const char *s, long *out)
+{
+    long v;
+    int negative, digits;
+    while (*s == ' ' || (*s >= '\t' && *s <= '\r')) s++;
+    negative = *s == '-';
+    if (*s == '-' || *s == '+') s++;
+    v = 0;
+    digits = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10 + (*s++ - '0');
+        if (v > 2147483648L) return 0;
+        digits = 1;
+    }
+    while (*s == ' ' || (*s >= '\t' && *s <= '\r')) s++;
+    if (!digits || *s || v > 2147483647L + negative) return 0;
+    *out = negative ? -v : v;
+    return 1;
+}
+
+static int same_option(const char *a, const char *b)
+{
+    for (; *a && *b; a++, b++)
+        if (lower_code((unsigned char)*a) != lower_code((unsigned char)*b)) return 0;
+    return !*a && !*b;
+}
+
+/* One name=value pair: a value read unquoted that is an integer goes by
+ * its value (so MaxWords=010 is 10), as PostgreSQL's DefElem keeps it. */
+static db_status_t hl_option(db_stmt_t *s, fts_mem_t *m, size_t offset, hl_options_t *o, const char *name,
+                             char *value, int quoted)
+{
+    char number[24], *copy;
+    long *target;
+    target = same_option(name, "MaxWords") ? &o->max_words : same_option(name, "MinWords") ? &o->min_words :
+             same_option(name, "ShortWord") ? &o->shortword : same_option(name, "MaxFragments") ?
+             &o->max_fragments : NULL;
+    if (!quoted && *value) {
+        long v;
+        char *end;
+        errno = 0;
+        v = strtol(value, &end, 10);
+        if (errno == 0 && !*end && v >= -2147483647L - 1 && v <= 2147483647L) {
+            sprintf(number, "%ld", v);
+            value = number;
+        }
+    }
+    if (target) {
+        if (!option_integer(value, target)) {
+            char message[160];
+            sprintf(message, "invalid input syntax for type integer: \"%.80s\"", value);
+            return db_fail_state(s->db, "22P02", DB_TYPE, offset, message);
+        }
+    } else if (same_option(name, "StartSel") || same_option(name, "StopSel") ||
+               same_option(name, "FragmentDelimiter")) {
+        /* The value outlives the workspace the next pair reuses. */
+        copy = (char *)fts_alloc(m, strlen(value) + 1);
+        if (!copy) return db_alloc_error(s->db);
+        strcpy(copy, value);
+        if (same_option(name, "StartSel")) { o->startsel = copy; o->startsel_size = strlen(copy); }
+        else if (same_option(name, "StopSel")) { o->stopsel = copy; o->stopsel_size = strlen(copy); }
+        else { o->fragdelim = copy; o->fragdelim_size = strlen(copy); }
+    } else if (same_option(name, "HighlightAll")) {
+        o->highlightall = same_option(value, "1") || same_option(value, "on") || same_option(value, "true") ||
+                          same_option(value, "t") || same_option(value, "y") || same_option(value, "yes");
+    } else {
+        char message[160];
+        sprintf(message, "unrecognized headline parameter: \"%.80s\"", name);
+        return db_fail_state(s->db, "22023", DB_RANGE, offset, message);
+    }
+    return DB_OK;
+}
+
+/* PostgreSQL's deserialize_deflist: name=value pairs apart by commas or
+ * spaces, names optionally in double quotes, values in single quotes
+ * (E'' too), double quotes or bare. */
+static db_status_t hl_options(db_stmt_t *s, fts_mem_t *m, size_t offset, const char *text, size_t size,
+                              hl_options_t *o)
+{
+    enum { WAITKEY, INKEY, INQKEY, WAITEQ, WAITVALUE, INSQVALUE, INDQVALUE, INWVALUE } state;
+    char *work, *ws, *value;
+    const char *p, *end;
+    db_status_t status;
+    work = (char *)fts_alloc(m, size + 2);
+    if (!work) return db_alloc_error(s->db);
+    ws = value = work;
+    state = WAITKEY;
+    for (p = text, end = text + size; p < end; p++) {
+        switch (state) {
+        case WAITKEY:
+            if (isspace((unsigned char)*p) || *p == ',') continue;
+            ws = work;
+            if (*p == '"') state = INQKEY;
+            else {
+                *ws++ = *p;
+                state = INKEY;
+            }
+            break;
+        case INKEY:
+            if (isspace((unsigned char)*p)) { *ws++ = '\0'; state = WAITEQ; }
+            else if (*p == '=') { *ws++ = '\0'; state = WAITVALUE; }
+            else *ws++ = *p;
+            break;
+        case INQKEY:
+            if (*p == '"') {
+                if (p + 1 < end && p[1] == '"') *ws++ = *p++;
+                else { *ws++ = '\0'; state = WAITEQ; }
+            } else *ws++ = *p;
+            break;
+        case WAITEQ:
+            if (*p == '=') state = WAITVALUE;
+            else if (!isspace((unsigned char)*p)) goto syntax;
+            break;
+        case WAITVALUE:
+            if (*p == '\'') { value = ws; state = INSQVALUE; }
+            else if (*p == 'E' && p + 1 < end && p[1] == '\'') { p++; value = ws; state = INSQVALUE; }
+            else if (*p == '"') { value = ws; state = INDQVALUE; }
+            else if (!isspace((unsigned char)*p)) { value = ws; *ws++ = *p; state = INWVALUE; }
+            break;
+        case INSQVALUE:
+            if (*p == '\'') {
+                if (p + 1 < end && p[1] == '\'') *ws++ = *p++;
+                else {
+                    *ws++ = '\0';
+                    status = hl_option(s, m, offset, o, work, value, 1);
+                    if (status != DB_OK) return status;
+                    state = WAITKEY;
+                }
+            } else if (*p == '\\') {
+                if (p + 1 < end && p[1] == '\\') *ws++ = *p++;
+                else *ws++ = *p;
+            } else *ws++ = *p;
+            break;
+        case INDQVALUE:
+            if (*p == '"') {
+                if (p + 1 < end && p[1] == '"') *ws++ = *p++;
+                else {
+                    *ws++ = '\0';
+                    status = hl_option(s, m, offset, o, work, value, 1);
+                    if (status != DB_OK) return status;
+                    state = WAITKEY;
+                }
+            } else *ws++ = *p;
+            break;
+        case INWVALUE:
+            if (*p == ',' || isspace((unsigned char)*p)) {
+                *ws++ = '\0';
+                status = hl_option(s, m, offset, o, work, value, 0);
+                if (status != DB_OK) return status;
+                state = WAITKEY;
+            } else *ws++ = *p;
+            break;
+        }
+        /* Each pair is applied as it ends; the next reuses the room. */
+        if (state == WAITKEY) ws = work;
+    }
+    if (state == INWVALUE) {
+        *ws++ = '\0';
+        return hl_option(s, m, offset, o, work, value, 0);
+    }
+    if (state == WAITKEY) return DB_OK;
+syntax:
+    {
+        char message[200];
+        sprintf(message, "invalid parameter list format: \"%.*s\"", (int)(size > 120 ? 120 : size), text);
+        return db_fail_state(s->db, "42601", DB_SYNTAX, offset, message);
+    }
+}
+
+/* ts_headline(config, document, query, options): the headline text. */
+static db_status_t headline(db_stmt_t *s, fts_mem_t *m, size_t offset, int config, const db_value_t *document,
+                            const fts_node_t *q, const db_value_t *options, db_value_t *out)
+{
+    hl_build_t b;
+    hl_options_t o;
+    hl_locations_t locations;
+    fts_vector_t v;
+    fts_node_t *plain;
+    text_out_t text;
+    char *result;
+    db_status_t status;
+    int located;
+    memset(&o, 0, sizeof(o));
+    o.min_words = 15;
+    o.max_words = 35;
+    o.shortword = 3;
+    if (options) {
+        status = hl_options(s, m, offset, options->u.basic.text.data, options->u.basic.text.size, &o);
+        if (status != DB_OK) return status;
+    }
+    if (!o.highlightall) {
+        if (o.min_words >= o.max_words)
+            return db_fail_state(s->db, "22023", DB_RANGE, offset, "MinWords should be less than MaxWords");
+        if (o.min_words <= 0) return db_fail_state(s->db, "22023", DB_RANGE, offset, "MinWords should be positive");
+        if (o.shortword < 0) return db_fail_state(s->db, "22023", DB_RANGE, offset, "ShortWord should be >= 0");
+        if (o.max_fragments < 0)
+            return db_fail_state(s->db, "22023", DB_RANGE, offset, "MaxFragments should be >= 0");
+    }
+    if (!o.startsel) { o.startsel = "<b>"; o.startsel_size = 3; }
+    if (!o.stopsel) { o.stopsel = "</b>"; o.stopsel_size = 4; }
+    if (!o.fragdelim) { o.fragdelim = " ... "; o.fragdelim_size = 5; }
+    plain = unweighted(m, q);
+    if (q && !plain) return db_alloc_error(s->db);
+    memset(&b, 0, sizeof(b));
+    b.m = m;
+    b.config = config;
+    b.q = plain;
+    tokenize_text(document->u.basic.text.data, document->u.basic.text.size, hl_token, &b, 1);
+    if (m->failed) return db_alloc_error(s->db);
+    memset(&locations, 0, sizeof(locations));
+    located = 0;
+    if (plain && b.count) {
+        if (!hl_vector(m, b.words, 0, b.count - 1, &v)) return db_alloc_error(s->db);
+        located = hl_locate(m, &v, plain, &locations);
+        if (located < 0) return db_alloc_error(s->db);
+    }
+    if (!located) memset(&locations, 0, sizeof(locations));
+    if (!(o.max_fragments == 0 ? mark_words(m, b.words, (long)b.count, plain, &locations, &o) :
+                                 mark_fragments(m, b.words, (long)b.count, plain, &locations, &o)))
+        return db_alloc_error(s->db);
+    memset(&text, 0, sizeof(text));
+    text.m = m;
+    hl_write(&text, b.words, b.count, &o);
+    if (m->failed) return db_alloc_error(s->db);
+    result = (char *)db_text_alloc(s, text.size + 1);
+    if (!result) return db_alloc_error(s->db);
+    if (text.size) memcpy(result, text.data, text.size);
+    result[text.size] = '\0';
+    db_value_clear(out);
+    out->type = DB_TEXT;
+    out->u.basic.text.data = result;
+    out->u.basic.text.size = text.size;
+    return DB_OK;
+}
+
 /* ---- ranking ----------------------------------------------------------- */
 
 static float word_distance(int w)
@@ -2275,6 +3130,18 @@ db_status_t db_fts_function(db_stmt_t *s, const db_instruction_t *ins, const db_
         }
         if (m.failed) { status = db_alloc_error(s->db); break; }
         status = double_result(out, score);
+        break;
+    }
+    case OP_TS_HEADLINE: {
+        size_t doc;
+        /* (document, query), (config, document, query), (document,
+         * query, options), (config, document, query, options): three
+         * arguments take a configuration when the first names one. */
+        doc = n == 4 || (n == 3 && config_known(&args[0])) ? 1 : 0;
+        if (doc && !config_named(s->db, &args[0], &config)) { status = s->db->error.code; break; }
+        status = query_operand(&m, s, config, &args[doc + 1], &q);
+        if (status == DB_OK)
+            status = headline(s, &m, ins->offset, config, &args[doc], q, doc + 2 < n ? &args[doc + 2] : NULL, out);
         break;
     }
     default:

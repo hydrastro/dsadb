@@ -1,4 +1,4 @@
-# DSA DB 0.99.16
+# DSA DB 0.99.17
 
 Run the four-engine scaling benchmark on NixOS from the extracted directory:
 
@@ -241,6 +241,7 @@ CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, tsv TSVECTOR);
 INSERT INTO notes VALUES (1, 'The quick brown foxes', to_tsvector('english', 'The quick brown foxes'));
 SELECT id, ts_rank(tsv, q) FROM notes, to_tsquery('english', 'fox & (quick | slow)') AS q WHERE tsv @@ q;
 SELECT * FROM notes WHERE to_tsvector('english', body) @@ websearch_to_tsquery('english', '"brown fox" -dog');
+SELECT ts_headline('english', body, to_tsquery('english', 'fox'), 'MaxWords=20, MinWords=5') FROM notes;
 SELECT id, MATCH (body) AGAINST ('+quick -slow' IN BOOLEAN MODE) FROM notes;
 ```
 
@@ -248,8 +249,10 @@ PostgreSQL's text search with the `english` and `simple` configurations:
 to_tsvector (PostgreSQL's parser, the Snowball English stemmer and its
 stop words), to_tsquery, plainto_tsquery, phraseto_tsquery,
 websearch_to_tsquery, `@@`, ts_rank and ts_rank_cd, setweight, strip,
-and tsvector and tsquery values; its results equal PostgreSQL 16's on the
-documents and queries of tests/fts_postgres16.txt. MySQL's MATCH ...
+ts_headline (MaxWords, MinWords, ShortWord, HighlightAll, MaxFragments,
+StartSel, StopSel, FragmentDelimiter), and tsvector and tsquery values;
+its results equal PostgreSQL 16's on the documents and queries of
+tests/fts_postgres16.txt and the headlines of tests/headline_postgres16.txt. MySQL's MATCH ...
 AGAINST in natural language and boolean mode. The searches read every
 row: FULLTEXT and GIN indexes are accepted and do not narrow them.
 
@@ -2469,6 +2472,11 @@ CREATE INDEX orders_customer ON orders (customer_id);
 CREATE INDEX ON line (sku, warehouse);                 -- named line_sku_warehouse_idx
 CREATE UNIQUE INDEX IF NOT EXISTS customer_email ON customer (email);
 EXPLAIN SELECT * FROM orders WHERE customer_id = ?;    -- SEARCH USING INDEX orders_customer
+CREATE INDEX orders_placed ON orders (placed_at);
+EXPLAIN SELECT * FROM orders WHERE placed_at >= ? AND placed_at < ?;
+                                                       -- RANGE USING INDEX orders_placed
+EXPLAIN SELECT * FROM orders ORDER BY placed_at DESC LIMIT 20;
+                                                       -- ORDER USING INDEX orders_placed | TOP-N IN INDEX ORDER
 DROP INDEX IF EXISTS orders_customer;
 SELECT * FROM information_schema.indexes;
 ```
@@ -2483,14 +2491,31 @@ UNIQUE constraints and unique indexes serve the same lookups through their
 maps. Without a primary-key path the planner prefers a UNIQUE key, then the
 widest covered index. Foreign key actions and checks find referencing rows
 through an index on the referencing columns instead of scanning the child
-table. Indexes answer equality only: ranges and ORDER BY still scan and
-sort (`USING BTREE`, `ASC` and `DESC` are accepted and ignored). A unique
-index enforces uniqueness like a UNIQUE constraint but is not one: it is
-dropped with DROP INDEX and does not appear in `table_constraints`.
-Indexed columns cannot be dropped. Index names are unique in the database.
-Prepared statements that read through an index are prepared again after
-DROP INDEX; existing ones keep working after CREATE INDEX and use it once
-prepared again.
+table. A unique index enforces uniqueness like a UNIQUE constraint but is
+not one: it is dropped with DROP INDEX and does not appear in
+`table_constraints`. Indexed columns cannot be dropped. Index names are
+unique in the database. Prepared statements on a table are prepared again
+after CREATE INDEX or DROP INDEX on it (C callers see `DB_STATE`, "prepare
+again"; the Python module does it for them), so they plan with the
+indexes the table has.
+
+Ranges and ORDER BY use an index's first column too. The first statement
+that needs it builds the index's ordered view, the column's values in
+order with NULLs first; later writes note the rows they link, and the next
+reader merges them in. WHERE bounds on the column (`<`, `<=`, `>`, `>=`,
+`BETWEEN`, or `=` on the first column of a longer index) read just the
+rows between them (`RANGE USING INDEX`); when the bounds are the whole
+WHERE the rows need no other test, and `count(*)` counts them. A range
+that holds much of the table scans it instead. ORDER BY the column under
+a LIMIT reads rows in that order, NULLs where the ORDER BY puts them and
+ties in table order, and stops once no later row can enter the result
+(`ORDER USING INDEX`), with or without a range on the same column. Given
+a range on one index and an order on another index or the primary key,
+the cheaper is chosen at execution from the range's size. Indexes on an
+expression serve ranges and ORDER BY on that expression. Strings under a
+collation, or of an enumerated type, compare otherwise than as stored, so
+their indexes serve none of this, and the WHERE reads the table. `USING
+BTREE`, `ASC` and `DESC` are accepted; the view is read either way.
 
 MySQL's spellings are read too: `KEY name (columns)`, `INDEX`, `UNIQUE
 KEY`, `FULLTEXT KEY` and `SPATIAL KEY` inside CREATE TABLE, `ALTER TABLE
@@ -4053,6 +4078,9 @@ expose DSA types. Text bindings are copied, and prepared statements retain
 their own SQL data. Result batches and their text views are borrowed until
 the next fetch, execute, reset, or finalize on that statement. Check validity
 before reading a vector element; the unused data pointer can be NULL.
+DOUBLE columns come as shortest round-trip text unless the statement is set
+with `db_raw_doubles(stmt, 1)`: then `reals` holds the binary64 values and
+nothing is formatted (the Python module reads them that way).
 
 Calls on one database require external serialization. Multiple read cursors
 may coexist. An active cursor blocks all writes with `DB_BUSY` until consumed

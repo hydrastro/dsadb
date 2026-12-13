@@ -479,6 +479,9 @@ int db_compare_values(const db_value_t *a, const db_value_t *b)
     size_t length, left, right, i;
     if (a->type == DB_INTEGER && b->type == DB_INTEGER)
         return (a->u.basic.integer > b->u.basic.integer) - (a->u.basic.integer < b->u.basic.integer);
+    /* DOUBLE values are finite: no NaN to order. */
+    if (a->type == DB_DOUBLE && b->type == DB_DOUBLE)
+        return (a->u.real > b->u.real) - (a->u.real < b->u.real);
     /* VARCHAR under the default collation: one test. */
     if (a->type != DB_TEXT || b->type != DB_TEXT || ((long)(a->zone | b->zone) | a->u.basic.integer | b->u.basic.integer))
         return db_compare_mixed(a, b);
@@ -588,8 +591,9 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
         out->type = DB_INTEGER;
         return arithmetic(db, op, a->u.basic.integer, b->u.basic.integer, offset, &out->u.basic.integer);
     }
-    /* So do two strings compared. */
-    if (a->type == DB_TEXT && b->type == DB_TEXT && op >= OP_EQ && op <= OP_GE) {
+    /* So do two strings, or two DOUBLE values, compared. */
+    if (((a->type == DB_TEXT && b->type == DB_TEXT) || (a->type == DB_DOUBLE && b->type == DB_DOUBLE)) &&
+        op >= OP_EQ && op <= OP_GE) {
         comparison = db_compare_values(a, b);
         out->type = DB_BOOLEAN;
         switch (op) {

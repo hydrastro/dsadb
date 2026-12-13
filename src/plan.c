@@ -2682,6 +2682,24 @@ static db_status_t describe_plan(db_stmt_t *s)
         sprintf(text, "SEARCH USING %s %s", s->unique_probe ? "UNIQUE KEY" : "INDEX", name);
         access = text;
     }
+    if (s->range_index || s->order_index) {
+        char *text;
+        size_t room;
+        room = (s->range_index ? strlen(s->range_index->name) : 0) +
+               (s->order_index ? strlen(s->order_index->name) : 0) + 64;
+        text = (char *)db_arena_alloc(s, room);
+        if (!text) return db_alloc_error(s->db);
+        if (s->range_index && s->order_index == s->range_index)
+            sprintf(text, "RANGE IN ORDER USING INDEX %s", s->range_index->name);
+        else if (s->range_index && s->order_index)
+            sprintf(text, "ADAPTIVE RANGE USING INDEX %s OR ORDER USING INDEX %s", s->range_index->name,
+                    s->order_index->name);
+        else if (s->range_index)
+            sprintf(text, s->key_order_plan ? "ADAPTIVE RANGE USING INDEX %s OR PRIMARY KEY ORDER" :
+                    "RANGE USING INDEX %s", s->range_index->name);
+        else sprintf(text, "ORDER USING INDEX %s", s->order_index->name);
+        access = text;
+    }
     group = "";
     if (s->grouped) {
         if (!ds_vec_size(&s->groups)) group = s->count_blocks ? " | PAGE RANGE COUNT" : " | AGGREGATE";
@@ -2699,9 +2717,11 @@ static db_status_t describe_plan(db_stmt_t *s)
     adaptive_top_n = !s->with_ties && (s->limit_parameter ||
         (s->offset_parameter && s->limit > 0 && s->limit != DB_NONE));
     sort = s->id_order < 0 ? " | ROW ID DESC" : s->id_order > 0 ? " | ROW ID ASC" :
-           s->keep ? (s->key_order_plan ? " | TOP-N IN PRIMARY KEY ORDER" : " | TOP-N") :
+           s->keep ? (s->key_order_plan ? " | TOP-N IN PRIMARY KEY ORDER" :
+                      s->index_order_plan ? " | TOP-N IN INDEX ORDER" : " | TOP-N") :
            ds_vec_size(&s->order) && !s->sorted_distinct ?
            (adaptive_top_n ? (s->key_order_plan ? " | SORT (ADAPTIVE TOP-N IN PRIMARY KEY ORDER)" :
+                              s->index_order_plan ? " | SORT (ADAPTIVE TOP-N IN INDEX ORDER)" :
                                                   " | SORT (ADAPTIVE TOP-N)") : " | SORT") : "";
     n = strlen(access) + (s->left_filters ? strlen(" | FILTER LEFT INPUT") : 0) + strlen(group) +
         strlen(window) + strlen(distinct) + strlen(sort) + strlen(" | CHECK | FINAL TABLE") + 1;
@@ -3135,6 +3155,166 @@ static db_status_t plan_index(db_stmt_t *s)
     return DB_OK;
 }
 
+/* Whether an index's ordered view (index.c) can serve a column: its
+ * values compare there as WHERE and ORDER BY compare them. Strings under
+ * a collation or of an enumerated type compare otherwise. */
+static int view_column(const db_stmt_t *s, size_t column)
+{
+    const db_column_t *col;
+    if (column >= ds_vec_size(&s->table->columns)) return 0;
+    col = (const db_column_t *)ds_vec_at((ds_vec_t *)&s->table->columns, column);
+    switch (col->type) {
+    case DB_INTEGER: case DB_BOOLEAN: case DB_BIGINT: case DB_DECIMAL: case DB_DATE: case DB_TIME:
+    case DB_TIMESTAMP: case DB_DOUBLE: case DB_BINARY: case DB_TIME_TZ: case DB_TIMESTAMP_TZ:
+        return 1;
+    case DB_TEXT:
+        return !col->collation && !col->labels && (!col->domain || !db_enum_labels(s->db, col->domain));
+    default:
+        return 0;
+    }
+}
+
+/* Whether a WHERE or ORDER BY operand reads a column: the column itself,
+ * or the expression an expression index keeps in it (key). */
+static int reads_column(const db_stmt_t *s, const db_expr_t *e, size_t column, const db_expr_t *key)
+{
+    if (!e) return 0;
+    if (e->op == OP_COLUMN) return e->index == column;
+    return key && same_tree(s, e, key, 0);
+}
+
+/* The bounds the WHERE's conjuncts put on a column: comparisons with a
+ * value fixed for one execution, BETWEEN, and equality (a prefix of a
+ * longer index). The first of each side found is kept. */
+static void column_bounds(db_stmt_t *s, db_expr_t *expr, size_t column, const db_expr_t *key, db_expr_t **lower,
+                          int *lower_open, db_expr_t **upper, int *upper_open)
+{
+    db_expr_t *col, *bound;
+    int reversed, less;
+    if (expr->op == OP_AND) {
+        column_bounds(s, expr->left, column, key, lower, lower_open, upper, upper_open);
+        column_bounds(s, expr->right, column, key, lower, lower_open, upper, upper_open);
+        return;
+    }
+    col = expr->left;
+    if (!col) return;
+    if (expr->op == OP_BETWEEN) {
+        if (!reads_column(s, col, column, key) || !col->next || !col->next->next ||
+            !is_bound_value(col->next) || !is_bound_value(col->next->next)) return;
+        if (!*lower) { *lower = col->next; *lower_open = 0; }
+        if (!*upper) { *upper = col->next->next; *upper_open = 0; }
+        return;
+    }
+    if (expr->op != OP_EQ && (expr->op < OP_LT || expr->op > OP_GE)) return;
+    reversed = is_bound_value(col);
+    bound = reversed ? col : expr->right;
+    if (reversed) col = expr->right;
+    if (!col || !bound || !reads_column(s, col, column, key) || !is_bound_value(bound)) return;
+    if (expr->op == OP_EQ) {
+        if (!*lower) { *lower = bound; *lower_open = 0; }
+        if (!*upper) { *upper = bound; *upper_open = 0; }
+        return;
+    }
+    less = expr->op == OP_LT || expr->op == OP_LE;
+    if (less != reversed) {
+        if (!*upper) { *upper = bound; *upper_open = expr->op == OP_LT || expr->op == OP_GT; }
+    } else if (!*lower) {
+        *lower = bound;
+        *lower_open = expr->op == OP_LT || expr->op == OP_GT;
+    }
+}
+
+/* Whether the conjuncts of expr are exactly the bounds plan_index_range
+ * took: rows inside them then satisfy the WHERE (as key_terms). */
+static int index_terms(const db_stmt_t *s, const db_expr_t *expr, const db_expr_t *key, int *lower, int *upper)
+{
+    const db_expr_t *col, *bound;
+    size_t column;
+    int reversed, less;
+    if (expr->op == OP_AND)
+        return index_terms(s, expr->left, key, lower, upper) && index_terms(s, expr->right, key, lower, upper);
+    column = s->range_index->columns[0];
+    col = expr->left;
+    if (!col) return 0;
+    if (expr->op == OP_BETWEEN) {
+        if (!reads_column(s, col, column, key) || col->next != s->range_lower ||
+            !col->next || col->next->next != s->range_upper) return 0;
+        ++*lower;
+        ++*upper;
+        return 1;
+    }
+    if (expr->op != OP_EQ && (expr->op < OP_LT || expr->op > OP_GE)) return 0;
+    reversed = is_bound_value(col);
+    bound = reversed ? col : expr->right;
+    if (reversed) col = expr->right;
+    if (!col || !reads_column(s, col, column, key)) return 0;
+    if (expr->op == OP_EQ) {
+        if (bound != s->range_lower || bound != s->range_upper) return 0;
+        ++*lower;
+        ++*upper;
+        return 1;
+    }
+    less = expr->op == OP_LT || expr->op == OP_LE;
+    if (less != reversed) {
+        if (bound != s->range_upper) return 0;
+        ++*upper;
+    } else {
+        if (bound != s->range_lower) return 0;
+        ++*lower;
+    }
+    return 1;
+}
+
+/* Without another path, WHERE bounds on a secondary index's first column
+ * read candidates from the index's ordered view; two bounds beat one. The
+ * executor scans instead when the range holds much of the table. The
+ * whole WHERE still runs. */
+/* The expression an expression index keeps in a hidden column, or NULL. */
+static const db_expr_t *column_key(const hidden_key_t *keys, size_t key_count, size_t column)
+{
+    size_t k;
+    for (k = 0; k < key_count; k++) if (keys[k].column == column) return keys[k].expr;
+    return NULL;
+}
+
+static void plan_index_range(db_stmt_t *s)
+{
+    hidden_key_t keys[DB_MAX_COLUMNS];
+    db_index_t *ix;
+    db_expr_t *lower, *upper;
+    const db_expr_t *key, *chosen;
+    int lower_open, upper_open;
+    size_t i, key_count;
+    if (!s->where || !s->table || s->table->disk || s->info || s->series || s->left_derived || s->lookup ||
+        s->lookup_row_id || s->probe_list || s->probe_query || s->key_range || s->lower_id || s->upper_id ||
+        s->preserves_right || s->kind == ST_INSERT || s->index_probe || s->unique_probe || s->auto_value ||
+        s->left_width > DB_MAX_COLUMNS || !ds_vec_size(&s->table->indexes)) return;
+    key_count = ds_vec_size(&s->table->generated) ? hidden_keys(s, keys) : 0;
+    chosen = NULL;
+    for (i = 0; i < ds_vec_size(&s->table->indexes); i++) {
+        ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
+        if (!ix->count || ix->columns[0] >= s->left_width || !view_column(s, ix->columns[0])) continue;
+        key = column_key(keys, key_count, ix->columns[0]);
+        lower = upper = NULL;
+        lower_open = upper_open = 0;
+        column_bounds(s, s->where, ix->columns[0], key, &lower, &lower_open, &upper, &upper_open);
+        if (!lower && !upper) continue;
+        if (s->range_index && (!lower || !upper || (s->range_lower && s->range_upper))) continue;
+        s->range_index = ix;
+        s->range_lower = lower;
+        s->range_upper = upper;
+        s->range_lower_open = lower_open;
+        s->range_upper_open = upper_open;
+        chosen = key;
+    }
+    if (s->range_index) {
+        int lowers, uppers;
+        lowers = uppers = 0;
+        s->range_index_decides = !ds_vec_size(&s->joins) && index_terms(s, s->where, chosen, &lowers, &uppers) &&
+                                 lowers <= 1 && uppers <= 1;
+    }
+}
+
 /* A correlated subquery runs again for each new outer value. Without a
  * better access path, an equality between a left-table column and an
  * outer reference reads candidates from a transient sorted index. */
@@ -3215,6 +3395,45 @@ static void plan_key_order(db_stmt_t *s)
     /* A paged table is read forward, block by block in key order. */
     if (s->table->disk && (key->descending || !db_disk_keys_ordered(s->table))) return;
     s->key_order_plan = key->descending ? -1 : 1;
+}
+
+/* ORDER BY a secondary index's first column under a row limit: the
+ * executor can read rows in that order from the index's ordered view and
+ * stop once no later row can enter the result (db.c, select.c). */
+static void plan_index_order(db_stmt_t *s)
+{
+    db_order_t *key;
+    db_instruction_t *ins;
+    db_index_t *ix;
+    size_t i, column;
+    if (s->kind != ST_SELECT || !s->table || s->table->disk || s->key_order_plan ||
+        s->info || s->series || s->compound || s->values_query || s->left_derived ||
+        ds_vec_size(&s->joins) || s->grouped || s->distinct || s->sorted_distinct || s->windowed ||
+        s->id_order || s->lookup || s->lookup_row_id || s->probe_list || s->probe_query || s->key_range ||
+        s->lower_id || s->upper_id || s->index_probe || s->unique_probe || s->auto_value ||
+        s->preserves_right || s->with_ties || !ds_vec_size(&s->order) || !ds_vec_size(&s->table->indexes)) return;
+    key = (db_order_t *)ds_vec_at(&s->order, 0);
+    ins = single_instruction(order_program(s, key));
+    column = ins && ins->op == OP_COLUMN ? ins->index : DB_NONE;
+    if (column == DB_NONE && ds_vec_size(&s->table->generated)) {
+        /* ORDER BY the expression an expression index keeps. */
+        hidden_key_t keys[DB_MAX_COLUMNS];
+        const db_expr_t *e;
+        size_t k, key_count;
+        e = key->program ? key->expr : ((db_projection_t *)ds_vec_at(&s->projections, key->slot))->expr;
+        key_count = e ? hidden_keys(s, keys) : 0;
+        for (k = 0; k < key_count && column == DB_NONE; k++)
+            if (same_tree(s, e, keys[k].expr, 0)) column = keys[k].column;
+    }
+    if (column == DB_NONE || !view_column(s, column)) return;
+    for (i = 0; i < ds_vec_size(&s->table->indexes); i++) {
+        ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
+        if (!ix->count || ix->columns[0] != column) continue;
+        if (!s->order_index || ix == s->range_index) s->order_index = ix;
+    }
+    if (!s->order_index) return;
+    s->index_order_plan = key->descending ? -1 : 1;
+    s->index_nulls_first = key->nulls_first;
 }
 
 /* Each conjunct must describe an interval on a stored key or row ID.
@@ -4505,7 +4724,9 @@ db_status_t db_compile(db_stmt_t *s)
         if (status != DB_OK) return status;
     }
     plan_key_range(s, 1);
+    plan_index_range(s);
     plan_key_order(s);
+    plan_index_order(s);
     status=plan_point_projection(s);
     if (status!=DB_OK) return status;
     if (s->transient_rows && !s->sort_memory && !s->group_input && (s->grouped || s->distinct)) {

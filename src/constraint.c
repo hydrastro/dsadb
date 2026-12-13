@@ -366,6 +366,8 @@ db_status_t db_create_index(db_stmt_t *s, db_change_t *change)
     ds_vec_push(&t->indexes, &ix);
     ds_vec_push(&change->items, &ix);
     change->constraint = DB_CONSTRAINT_INDEX;
+    /* Statements prepared before plan again, and can use it. */
+    t->version = ++db->layout_epoch;
     return DB_OK;
 }
 

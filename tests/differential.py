@@ -18,7 +18,8 @@ class Text(C.Structure):
 
 class Vector(C.Structure):
     _fields_ = [("type", C.c_int), ("valid", C.POINTER(C.c_ubyte)),
-                ("integers", C.POINTER(C.c_long)), ("texts", C.POINTER(Text))]
+                ("integers", C.POINTER(C.c_long)), ("texts", C.POINTER(Text)),
+                ("reals", C.POINTER(C.c_double))]
 
 
 class Batch(C.Structure):

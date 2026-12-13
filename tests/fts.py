@@ -9,6 +9,10 @@ against its rules.
 * to_tsquery, plainto_tsquery, phraseto_tsquery, websearch_to_tsquery, @@
   (phrases, prefixes, weights, negation) and ts_rank with normalizations.
 * Casts to tsvector and tsquery, setweight, strip, errors.
+* ts_headline against PostgreSQL 16's headlines (tests/headline_postgres16.txt):
+  covers, MaxWords, MinWords, ShortWord, HighlightAll, MaxFragments and
+  FragmentDelimiter, selectors, tags, entities, URLs, phrases, prefixes,
+  negation; option errors with PostgreSQL's SQLSTATEs.
 * MATCH (columns) AGAINST ('words' [IN NATURAL LANGUAGE MODE | IN BOOLEAN
   MODE]) with + - * " ( ) > < ~, in WHERE and as a score.
 
@@ -174,12 +178,60 @@ def mysql(dsadb):
     return checks
 
 
+def unescape(s):
+    out, i = [], 0
+    while i < len(s):
+        if s[i] == "\\" and i + 1 < len(s):
+            out.append({"t": "\t", "n": "\n", "r": "\r"}.get(s[i + 1], s[i + 1]))
+            i += 2
+        else:
+            out.append(s[i])
+            i += 1
+    return "".join(out)
+
+
+def headlines(dsadb):
+    db = dsadb.connect(memory_limit=256 * 1024 * 1024)
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "headline_postgres16.txt")
+    checks = 0
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("#"):
+                continue
+            config, document, query, options, want = (unescape(x) for x in line.rstrip("\n").split("\t"))
+            got = db.execute("SELECT ts_headline(?, ?, to_tsquery(?, ?), ?)",
+                             (config, document, config, query, options))[0][0]
+            assert got == want, (config, document, query, options, got, want)
+            checks += 1
+    one = lambda sql: db.execute(sql)[0][0]
+    # The two-argument form reads english; tags become spaces unless all is shown.
+    assert one("SELECT ts_headline('The quick brown fox', to_tsquery('fox'))") == "The quick brown <b>fox</b>"
+    assert one("SELECT ts_headline('english', '<p>The <b>fox</b> ran</p> far', to_tsquery('fox'))") == \
+        " The  <b>fox</b>  ran  far"
+    assert one("SELECT ts_headline('english', '<p>The <b>fox</b></p>', to_tsquery('fox'), 'HighlightAll=true')") == \
+        "<p>The <b><b>fox</b></b></p>"
+    assert one("SELECT ts_headline('english', 'The quick brown fox', to_tsquery('english', 'the'))") == \
+        "The quick brown fox"
+    assert one("SELECT ts_headline('english', '', to_tsquery('fox'))") == ""
+    assert one("SELECT ts_headline('english', NULL, to_tsquery('fox'))") is None
+    assert one("SELECT ts_headline('english', 'Rats &amp; foxes, http://x.org/fox.html', to_tsquery('fox'), "
+               "'MaxWords=4, MinWords=2')") == "<b>foxes</b>, http://x.org"
+    assert one("SELECT ts_headline('english', 'a fox', to_tsquery('fox'), 'MinWords=5, MaxWords=5, "
+               "HighlightAll=yes')") == "a <b>fox</b>"
+    for options, state in [("MinWords=5, MaxWords=5", "22023"), ("MinWords=0", "22023"), ("ShortWord=-1", "22023"),
+                           ("MaxFragments=-1", "22023"), ("Foo=1", "22023"), ("MaxWords=abc", "22P02"),
+                           ("MaxWords", "42601")]:
+        raises(dsadb, db, "SELECT ts_headline('english', 'a fox', to_tsquery('fox'), '%s')" % options, state)
+    return checks + 15
+
+
 def main():
     dsadb = load(sys.argv[1])
     checks = postgres(dsadb)
     checks += rules(dsadb)
     checks += mysql(dsadb)
-    print("full-text search checks passed: %d (PostgreSQL 16 fixture, rules, MATCH ... AGAINST)" % checks)
+    checks += headlines(dsadb)
+    print("full-text search checks passed: %d (PostgreSQL 16 fixtures, rules, MATCH ... AGAINST, headlines)" % checks)
 
 
 if __name__ == "__main__":
