@@ -86,6 +86,7 @@ LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-nam
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/columnar.py "$module" 3
 # The server under the sanitizers: its own leaks fail it at exit.
 "${PYTHON:-python3}" tests/server.py "$project/build/asan/dsadb"
+"${PYTHON:-python3}" tests/shapes.py "$project/build/asan/dsadb" 1500
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/matviews.py "$module"
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/keymap.py "$module"
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/formats.py "$module"

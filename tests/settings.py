@@ -59,7 +59,7 @@ def scoping(dsadb):
     check(show(db, "checkpoint_pages"), "1024", "default")
     check(show(db, "wal_writer_delay"), "200", "default")
     check(db.execute("SHOW ALL")[0][:2], ("checkpoint_pages", "1024"), "SHOW ALL")
-    check(len(db.execute("SHOW ALL")), 5, "SHOW ALL rows")
+    check(len(db.execute("SHOW ALL")), 6, "SHOW ALL rows")
     for value, text in (("off", "off"), ("'on'", "on"), ("false", "off"), ("1", "on"), ("no", "off"),
                         ("TRUE", "on"), ("\"off\"", "off")):
         db.execute("SET synchronous_commit = " + value)
@@ -411,6 +411,39 @@ def older_format(dsadb, root, old_module):
     db.close()
 
 
+def compaction(dsadb, root):
+    """compact_ratio: a live store whose log outgrows its rows is rewritten
+    after a commit, and opens with the same rows."""
+    directory = os.path.join(root, "compact")
+    db = dsadb.connect(live=directory)
+    check(db.execute("SHOW compact_ratio"), [("2",)], "compact_ratio default")
+    db.execute("SET compact_ratio = 1")
+    db.execute("CREATE TABLE c (id INTEGER PRIMARY KEY, v INTEGER)")
+    db.executemany("INSERT INTO c VALUES (?, 0)", [(i,) for i in range(1000)])
+    sizes = []
+    for _ in range(90):
+        db.execute("BEGIN")
+        db.executemany("UPDATE c SET v = v + 1 WHERE id = ?", [(i,) for i in range(1000)])
+        db.execute("COMMIT")
+        sizes.append(os.path.getsize(os.path.join(directory, "dsadb.pages")))
+    check(any(b < a for a, b in zip(sizes, sizes[1:])), True, "the store was rewritten")
+    check(sizes[-1] < max(sizes), True, ("the store stays small", sizes[-1], max(sizes)))
+    db.close()
+    db = dsadb.connect(live=directory)
+    check(db.execute("SELECT count(*), sum(v) FROM c"), [(1000, 90000)], "the rows after reopening")
+    db.integrity_check()
+    # 0: only VACUUM rewrites it.
+    db.execute("SET compact_ratio = 0")
+    sizes = [os.path.getsize(os.path.join(directory, "dsadb.pages"))]
+    for _ in range(80):
+        db.execute("BEGIN")
+        db.executemany("UPDATE c SET v = v - 1 WHERE id = ?", [(i,) for i in range(1000)])
+        db.execute("COMMIT")
+        sizes.append(os.path.getsize(os.path.join(directory, "dsadb.pages")))
+    check(all(b >= a for a, b in zip(sizes, sizes[1:])), True, "no rewrite at 0")
+    db.close()
+
+
 def main():
     module_path, library, program = sys.argv[1], sys.argv[2], sys.argv[3]
     old_module = os.environ.get("DSADB_OLD_MODULE")
@@ -422,6 +455,7 @@ def main():
         cli(program, os.path.join(root, "cli"))
         packing(dsadb, root)
         log_bound(dsadb, root)
+        compaction(dsadb, root)
         killed(module_path, dsadb, root)
         workloads(dsadb, root, rounds)
         older_format(dsadb, root, old_module)

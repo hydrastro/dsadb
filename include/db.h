@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "1.5.0"
+#define DB_VERSION "1.6.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -256,6 +256,12 @@ db_status_t db_session_new(db_t *db, db_session_t **out);
 db_status_t db_session_use(db_t *db, db_session_t *session);
 db_status_t db_session_free(db_t *db, db_session_t *session);
 db_session_t *db_lock_holder(db_t *db);
+/* A live database's log has outgrown its data (the setting compact_ratio):
+ * db_compact rewrites the store as VACUUM does, with no transaction open
+ * or parked (DB_BUSY otherwise). A commit does it by itself when it can;
+ * a server with transactions always open waits for a quiet moment. */
+int db_compaction_due(db_t *db);
+db_status_t db_compact(db_t *db);
 /* The current session's transaction cannot park (see above); 0 outside one. */
 int db_session_pinned(db_t *db);
 /* A session (not the current one) has a parked transaction. */

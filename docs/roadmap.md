@@ -160,6 +160,18 @@ Next in phase 3: more than one core (PostgreSQL's processes lead
 pgbench's select-only and simple-update runs with four clients on two
 cores).
 
+1.6 took most of what was left between the server and PostgreSQL's
+pgbench numbers out of the simple protocol: a simple query is prepared
+once per shape (its literals bound as parameters), so select-only with
+four clients went from 58,897 to 87,490 transactions per second (89,320
+for PostgreSQL), and from 75,854 to 121,213 with sixteen (70,816). A live
+store now compacts itself once its log outgrows its rows (`compact_ratio`),
+so a long-running server's file and its next open stay in proportion to
+its data. Next: SCRAM-SHA-256 authentication with roles applied to the
+connections that log in, then psql's `\d` and per-statement statistics
+(pg_stat_statements); and serving connections on more than one core, the
+two cells pgbench still finds within 3% at four clients.
+
 ## Design: concurrent transactions
 
 pgbench's TPC-B measures the gap: with four clients PostgreSQL ran 3,105

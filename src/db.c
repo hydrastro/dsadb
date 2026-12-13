@@ -7844,6 +7844,12 @@ db_status_t db_execute(db_stmt_t *stmt)
         status = db_txn_conflicts(db, mark);
     if (implicit) status = end_implicit(db, 1, 0, status);
     if (status != DB_OK && moved) moved->position = position;
+    /* A commit, or a write outside a transaction that returns no rows: a
+     * moment to rewrite a store whose log outgrew its data. */
+    if (status == DB_OK && db->live && !db->execute_depth && !db->transaction &&
+        db->logged_changes >= db->compact_check &&
+        (stmt->kind == ST_COMMIT || (writes_rows(stmt) && !db_column_count(stmt))))
+        db_maybe_compact(db);
     /* The mode SET TRANSACTION chose lasts for one transaction: an
      * autocommit statement that would start one (4.41.1) uses it up;
      * session, dynamic and declaration statements do not. */

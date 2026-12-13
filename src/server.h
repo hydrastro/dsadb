@@ -14,6 +14,9 @@ typedef struct db_server_options {
      * rolled back and closed, as it holds the database; 0: never. */
     long idle_transaction_ms;
     int verbose;                    /* Connections and errors on stderr. */
+    /* Simple queries that differ in their literals only share a prepared
+     * statement (per connection); 0: each is prepared from its text. */
+    int shapes;
 } db_server_options_t;
 
 void db_server_options_init(db_server_options_t *options);

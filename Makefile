@@ -146,6 +146,7 @@ test-python: all $(PYTHON_MODULE)
 	$(PYTHON) tests/text_indexes.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/settings.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/server.py $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/shapes.py $(abspath $(BUILD_DIR)/dsadb)
 
 check-headers: | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude -c tests/header.c -o $(BUILD_DIR)/header.o

@@ -1,3 +1,36 @@
+# 1.6.0 — Simple queries at prepared speed; stores that compact themselves
+
+- The server prepares a simple query once per shape: integer and string
+  literals where a parameter means the same (compared, assigned by SET or
+  VALUES, listed by IN, LIMIT and OFFSET, integers in arithmetic) become
+  parameters of a statement each connection keeps (64, least recently
+  used out), bound from the literals of every query of that shape.
+  Literals a parameter would change stay in the text, and a statement the
+  shape cannot run runs from its text. `--no-shapes` turns it off.
+  pgbench's select-only: 24,303 / 87,490 / 121,213 transactions per
+  second with 1 / 4 / 16 clients (21,471 / 58,897 / 75,854 without).
+- `compact_ratio` (default 2; 0 turns it off): a live database whose log
+  holds more than that many changes per live row, plus 65,536, rewrites
+  its store as VACUUM does, after the commit that crosses the line; the
+  server waits for a moment with no transaction open (new ones held back
+  for at most two seconds, then later). `db_compaction_due`, `db_compact`.
+- A server's `--set` values reach every connection: a new session starts
+  from the settings of the session that created it.
+- The server's start message names what it serves (`--no-tcp` printed an
+  empty address).
+- pgbench against PostgreSQL 16, scale 1, durable, a pgbench thread per
+  client: TPC-B 2,491 / 4,393 / 3,380 (PostgreSQL 1,963 / 2,965 /
+  2,163), prepared 2,695 / 4,659 / 3,119 (2,503 / 3,835 / 2,772), simple
+  update 3,238 / 6,697 / 7,871 (2,790 / 6,867 / 7,335), select-only
+  24,303 / 87,490 / 121,213 (17,104 / 89,320 / 70,816); with two pgbench
+  threads DSA DB leads every cell.
+- `tests/shapes.py`: random queries and changes with literals of every
+  type and place against two servers, one with `--no-shapes`, comparing
+  results, row counts and errors; `tests/settings.py`: automatic
+  compaction and `compact_ratio = 0`; `tests/server.py`: `--set` in every
+  connection, a store rewritten under two writers, and its rows after a
+  restart.
+
 # 1.5.0 — Transactions side by side
 
 - Sessions run their transactions side by side, READ COMMITTED: while

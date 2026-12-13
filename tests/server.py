@@ -494,6 +494,61 @@ def transfers(psycopg, program, root):
         server.stop()
 
 
+def rewrites(psycopg, program, root):
+    """--set values are every connection's; a store due for a rewrite is
+    rewritten while connections keep transactions open (the server waits
+    for a moment with none), and its rows survive a restart."""
+    directory = os.path.join(root, "rewrites")
+    server = Server(program, directory, extra=["--set", "compact_ratio=1", "--set", "synchronous_commit=off"])
+    try:
+        setup = psycopg.connect(server.dsn(), autocommit=True)
+        check(setup.execute("SHOW compact_ratio").fetchone(), ("1",), "--set reaches connections")
+        check(setup.execute("SHOW synchronous_commit").fetchone(), ("off",), "--set reaches connections, too")
+        setup.execute("CREATE TABLE rw (id INTEGER PRIMARY KEY, v INTEGER)")
+        setup.execute("INSERT INTO rw SELECT g, 0 FROM generate_series(0, 999) AS t(g)")
+        path = os.path.join(directory, "dsadb.pages")
+        sizes = []
+        failures = []
+
+        def writer(seed):
+            rng = random.Random(seed)
+            conn = psycopg.connect(server.dsn(), autocommit=True)
+            try:
+                for _ in range(450):
+                    k = rng.randrange(0, 900)
+                    conn.execute("BEGIN")
+                    conn.execute("UPDATE rw SET v = v + 1 WHERE id BETWEEN %d AND %d" % (k, k + 99))
+                    conn.execute("COMMIT")
+            except psycopg.Error as e:
+                failures.append(str(e))
+            finally:
+                conn.close()
+
+        threads = [threading.Thread(target=writer, args=(k,)) for k in range(2)]
+        for t in threads:
+            t.start()
+        while any(t.is_alive() for t in threads):
+            sizes.append(os.path.getsize(path))
+            time.sleep(0.05)
+        for t in threads:
+            t.join()
+        sizes.append(os.path.getsize(path))
+        check(failures, [], "the writers")
+        check(any(b < a for a, b in zip(sizes, sizes[1:])), True, ("rewritten under load", sizes))
+        total = setup.execute("SELECT sum(v) FROM rw").fetchone()
+        check(total, (90000,), "every update")
+        setup.close()
+    finally:
+        server.stop()
+    server = Server(program, directory)
+    try:
+        conn = psycopg.connect(server.dsn(), autocommit=True)
+        check(conn.execute("SELECT count(*), sum(v) FROM rw").fetchone(), (1000, 90000), "after a restart")
+        conn.close()
+    finally:
+        server.stop()
+
+
 def idle_timeout(psycopg, program):
     server = Server(program, extra=["--idle-transaction-timeout", "500"])
     try:
@@ -598,6 +653,7 @@ def main():
             idle_timeout(psycopg, program)
             group_commit(psycopg, program, root)
             transfers(psycopg, program, root)
+            rewrites(psycopg, program, root)
     print("server: %d checks passed%s" % (CHECKS[0], "" if psycopg else " (psycopg missing: protocol checks skipped)"))
 
 

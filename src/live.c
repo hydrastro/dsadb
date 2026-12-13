@@ -201,6 +201,56 @@ static void pack_slots(db_table_t *table)
     table->holes = 0;
 }
 
+/* After a commit: when the rows the log changed since its last rewrite
+ * outnumber the live rows compact_ratio times (and 65536), the store is
+ * rewritten as VACUUM does, so opening it replays a log in proportion to
+ * the data. Only with no transaction open or parked and no cursor read. */
+int db_compaction_due(db_t *db)
+{
+    unsigned long live, threshold;
+    long ratio;
+    size_t cursor;
+    const void *key;
+    void *value;
+    if (!db || !db->live || db->read_store || db->uncertain || db->logged_changes < db->compact_check) return 0;
+    ratio = db_setting_global(db, DB_SETTING_COMPACT_RATIO);
+    live = 0;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        db_table_t *t;
+        t = *(db_table_t **)value;
+        if (t->temporary) continue;
+        live += t->disk ? (unsigned long)db_disk_count(t) : (unsigned long)(ds_vec_size(&t->rows) - t->holes);
+    }
+    threshold = ratio > 0 && live < (0xFFFFFFFFUL - 65536UL) / (unsigned long)ratio ?
+                (unsigned long)ratio * live + 65536UL : 0xFFFFFFFFUL;
+    if (ratio <= 0 || db->logged_changes < threshold) {
+        db->compact_check = ratio <= 0 ? db->logged_changes + 65536UL : threshold;
+        return 0;
+    }
+    return 1;
+}
+
+db_status_t db_compact(db_t *db)
+{
+    db_status_t status;
+    if (!db) return DB_ERROR;
+    if (db->parked) return db_fail(db, DB_BUSY, 0, "transactions of other sessions are open");
+    status = db_vacuum(db);
+    if (status == DB_OK) db->compact_check = 65536UL;
+    else db->compact_check = db->logged_changes + 65536UL;
+    return status;
+}
+
+void db_maybe_compact(db_t *db)
+{
+    db_error_t saved;
+    if (!db->live || db->transaction || db->parked || db->readers || !db_compaction_due(db)) return;
+    saved = db->error;
+    (void)db_compact(db);
+    db->error = saved;
+}
+
 db_status_t db_vacuum(db_t *db)
 {
     db_status_t status;
@@ -223,6 +273,7 @@ db_status_t db_vacuum(db_t *db)
     cursor = 0;
     while (ds_rh_map_next(&db->catalog, &cursor, &key, &value))
         pack_slots(*(db_table_t **)value);
+    db->logged_changes = 0;
     if (db->live == NULL) return DB_OK;
     status = db_checkpoint(db);
     if (status != DB_OK) return status;

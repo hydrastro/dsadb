@@ -2859,6 +2859,8 @@ static void write_changes(snapshot_stream_t *s)
         if (folded(db, i)) continue;
         entry = (db_change_t *)ds_vec_at(&db->journal, i);
         table = entry->table;
+        /* What a later rewrite saves (db_maybe_compact). */
+        db->logged_changes += entry->kind == ST_CREATE ? 1 : entry->count ? entry->count : 1;
         if (entry->kind == ST_CREATE) {
             write_byte(s, 1);
             write_table(s, table, entry->count, entry->full_table_image,
@@ -3039,6 +3041,7 @@ static void read_insert(snapshot_stream_t *s)
     if (found == NULL || !count || ((*found)->disk && first != (*found)->disk->slots)) {
         corrupt(s); return;
     }
+    s->db->logged_changes += count;
     if (!(*found)->disk && first != ds_vec_size(&(*found)->rows)) {
         /* Transactions that overlapped (concurrency.c): the slots of one
          * still open when another committed were holes in between, their
@@ -3134,6 +3137,7 @@ static void read_edits(snapshot_stream_t *s, db_kind_t kind)
     key = name;
     found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
     if (!count || !found) { corrupt(s); return; }
+    s->db->logged_changes += count;
     if ((*found)->disk) { index_edits(s, *found, kind, count); return; }
     if (count > ds_vec_size(&(*found)->rows)) { corrupt(s); return; }
     change.kind = kind; change.table = *found;

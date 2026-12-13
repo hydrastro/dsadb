@@ -492,6 +492,13 @@ typedef struct client {
     struct client *waits_for;
     int in_transaction, busy, implicit_open;
     size_t resume;                  /* A simple query's statement offset + 1. */
+    /* Simple queries prepared by shape: their integer and string literals
+     * in a comparison, an expression, VALUES, an IN list, BETWEEN, LIMIT or
+     * OFFSET become parameters, so a query that differs from an earlier
+     * one in those literals only binds them and runs (shape.c below). */
+    struct shape_entry *shapes;
+    size_t shape_count;
+    unsigned long shape_tick;
 } client_t;
 
 typedef struct server {
@@ -506,7 +513,363 @@ typedef struct server {
     client_t *owner;
     long next_pid;
     int woken;                      /* A waiting connection can go on: no sleep before the next round. */
+    /* The store is due for a rewrite (db_compaction_due): new transactions
+     * wait until the open ones end and it is done, or a second passes. */
+    int draining;
+    time_t drain_started, drain_retry;
 } server_t;
+
+/* ---- simple queries by shape ------------------------------------------ */
+
+#define SHAPE_ENTRIES 64
+#define SHAPE_LITERALS 64
+
+typedef struct shape_entry {
+    char *text;                     /* The query, its literals replaced by ? */
+    size_t size;
+    unsigned long hash, used;
+    db_stmt_t *stmt;                /* NULL: preparing the shape failed; the text runs as it is. */
+} shape_entry_t;
+
+typedef struct shape {
+    char *text;
+    size_t size, capacity;
+    size_t count;
+    struct { int string; const char *at; size_t length; long integer; } literals[SHAPE_LITERALS];
+} shape_t;
+
+enum { CL_NONE, CL_SELECT, CL_FROM, CL_WHERE, CL_GROUP, CL_ORDER, CL_HAVING, CL_SET, CL_VALUES, CL_LIMIT,
+       CL_RETURNING, CL_ON, CL_OTHER };
+enum { PREV_NONE, PREV_COMPARE, PREV_ARITH, PREV_OPEN, PREV_COMMA, PREV_LIMIT, PREV_BETWEEN, PREV_WORD,
+       PREV_LITERAL, PREV_OTHER };
+
+static int shape_put(shape_t *sh, const char *p, size_t n)
+{
+    if (sh->size + n + 1 > sh->capacity) {
+        size_t want;
+        char *grown;
+        want = sh->capacity ? sh->capacity * 2 : 256;
+        while (want < sh->size + n + 1) want *= 2;
+        grown = (char *)realloc(sh->text, want);
+        if (!grown) return 0;
+        sh->text = grown;
+        sh->capacity = want;
+    }
+    memcpy(sh->text + sh->size, p, n);
+    sh->size += n;
+    sh->text[sh->size] = '\0';
+    return 1;
+}
+
+static int word_is(const char *p, size_t n, const char *word)
+{
+    size_t i;
+    for (i = 0; i < n && word[i]; i++)
+        if ((p[i] | 0x20) != word[i]) return 0;
+    return i == n && !word[i];
+}
+
+/* The query's shape and literals; 0 when it is not one to prepare by
+ * shape (another kind of statement, a ?, $, backslash or comment the
+ * lexer leaves to the parser, too many literals, nothing to replace). */
+static int query_shape(const char *sql, size_t n, shape_t *sh)
+{
+    unsigned char clause[64], in_list[64], between[64];
+    size_t i, depth;
+    int prev, first;
+    sh->size = 0;
+    sh->count = 0;
+    depth = 0;
+    clause[0] = CL_NONE;
+    in_list[0] = between[0] = 0;
+    prev = PREV_NONE;
+    first = 1;
+    i = 0;
+    while (i < n) {
+        char c;
+        c = sql[i];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            if (sh->size && sh->text[sh->size - 1] != ' ' && !shape_put(sh, " ", 1)) return 0;
+            i++;
+            continue;
+        }
+        if (c == ';') {
+            for (i++; i < n; i++)
+                if (sql[i] != ' ' && sql[i] != '\t' && sql[i] != '\n' && sql[i] != '\r') return 0;
+            break;
+        }
+        if (c == '?' || c == '$' || c == '\\' || (c == '-' && i + 1 < n && sql[i + 1] == '-') ||
+            (c == '/' && i + 1 < n && sql[i + 1] == '*'))
+            return 0;
+        if (c == '"') {
+            size_t j;
+            for (j = i + 1; j < n; j++)
+                if (sql[j] == '"') {
+                    if (j + 1 < n && sql[j + 1] == '"') { j++; continue; }
+                    break;
+                }
+            if (j >= n) return 0;
+            if (!shape_put(sh, sql + i, j + 1 - i)) return 0;
+            i = j + 1;
+            prev = PREV_WORD;
+            first = 0;
+            continue;
+        }
+        if (c == '\'') {
+            size_t j;
+            int param;
+            for (j = i + 1; j < n; j++)
+                if (sql[j] == '\'') {
+                    if (j + 1 < n && sql[j + 1] == '\'') { j++; continue; }
+                    break;
+                }
+            if (j >= n) return 0;
+            /* A string: where a quoted literal and an untyped parameter are
+             * read alike (compared, assigned, listed), not in arithmetic,
+             * where a parameter would take the other operand's type. */
+            param = clause[depth] != CL_SELECT && clause[depth] != CL_GROUP && clause[depth] != CL_ORDER &&
+                    clause[depth] != CL_RETURNING && clause[depth] != CL_NONE && clause[depth] != CL_OTHER &&
+                    (prev == PREV_COMPARE || prev == PREV_BETWEEN ||
+                     ((prev == PREV_OPEN || prev == PREV_COMMA) && (in_list[depth] || clause[depth] == CL_VALUES)));
+            if (param && sh->count < SHAPE_LITERALS) {
+                sh->literals[sh->count].string = 1;
+                sh->literals[sh->count].at = sql + i + 1;
+                sh->literals[sh->count].length = j - i - 1;
+                sh->count++;
+                if (!shape_put(sh, "?", 1)) return 0;
+            } else if (param) return 0;
+            else if (!shape_put(sh, sql + i, j + 1 - i)) return 0;
+            i = j + 1;
+            prev = PREV_LITERAL;
+            continue;
+        }
+        if (c >= '0' && c <= '9') {
+            size_t j;
+            unsigned long v;
+            int plain, param;
+            v = 0;
+            plain = 1;
+            for (j = i; j < n && sql[j] >= '0' && sql[j] <= '9'; j++) {
+                v = v * 10 + (unsigned long)(sql[j] - '0');
+                if (v > 2147483647UL) plain = 0;
+            }
+            if (j < n && (sql[j] == '.' || sql[j] == '_' || (sql[j] | 0x20) == 'e' ||
+                          ((sql[j] | 0x20) >= 'a' && (sql[j] | 0x20) <= 'z')))
+                return 0;
+            param = plain && clause[depth] != CL_SELECT && clause[depth] != CL_GROUP && clause[depth] != CL_ORDER &&
+                    clause[depth] != CL_RETURNING && clause[depth] != CL_NONE && clause[depth] != CL_OTHER &&
+                    (prev == PREV_COMPARE || prev == PREV_ARITH || prev == PREV_LIMIT || prev == PREV_BETWEEN ||
+                     ((prev == PREV_OPEN || prev == PREV_COMMA) && (in_list[depth] || clause[depth] == CL_VALUES)));
+            if (param && sh->count < SHAPE_LITERALS) {
+                sh->literals[sh->count].string = 0;
+                sh->literals[sh->count].integer = (long)v;
+                sh->count++;
+                if (!shape_put(sh, "?", 1)) return 0;
+            } else if (param) return 0;
+            else if (!shape_put(sh, sql + i, j - i)) return 0;
+            i = j;
+            prev = PREV_LITERAL;
+            continue;
+        }
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (unsigned char)c >= 0x80) {
+            size_t j;
+            const char *w;
+            for (j = i; j < n && ((sql[j] >= 'a' && sql[j] <= 'z') || (sql[j] >= 'A' && sql[j] <= 'Z') ||
+                                  (sql[j] >= '0' && sql[j] <= '9') || sql[j] == '_' || (unsigned char)sql[j] >= 0x80);
+                 j++)
+                continue;
+            /* E'...', B'...', X'...', N'...': a literal of its own kind. */
+            if (j < n && sql[j] == '\'') return 0;
+            w = sql + i;
+            if (first) {
+                if (!word_is(w, j - i, "select") && !word_is(w, j - i, "insert") && !word_is(w, j - i, "update") &&
+                    !word_is(w, j - i, "delete"))
+                    return 0;
+                first = 0;
+            }
+            prev = PREV_WORD;
+            if (word_is(w, j - i, "select")) { clause[depth] = CL_SELECT; in_list[depth] = 0; }
+            else if (word_is(w, j - i, "from") || word_is(w, j - i, "join") || word_is(w, j - i, "using"))
+                clause[depth] = CL_FROM;
+            else if (word_is(w, j - i, "where")) clause[depth] = CL_WHERE;
+            else if (word_is(w, j - i, "group")) clause[depth] = CL_GROUP;
+            else if (word_is(w, j - i, "order")) clause[depth] = CL_ORDER;
+            else if (word_is(w, j - i, "having")) clause[depth] = CL_HAVING;
+            else if (word_is(w, j - i, "set")) clause[depth] = CL_SET;
+            else if (word_is(w, j - i, "values")) clause[depth] = CL_VALUES;
+            else if (word_is(w, j - i, "on")) clause[depth] = CL_ON;
+            else if (word_is(w, j - i, "returning")) clause[depth] = CL_RETURNING;
+            else if (word_is(w, j - i, "limit") || word_is(w, j - i, "offset")) {
+                clause[depth] = CL_LIMIT;
+                prev = PREV_LIMIT;
+            } else if (word_is(w, j - i, "between")) {
+                between[depth] = 1;
+                prev = PREV_BETWEEN;
+            } else if (word_is(w, j - i, "and") && between[depth]) {
+                between[depth] = 0;
+                prev = PREV_BETWEEN;
+            } else if (word_is(w, j - i, "union") || word_is(w, j - i, "intersect") || word_is(w, j - i, "except") ||
+                       word_is(w, j - i, "into") || word_is(w, j - i, "window") || word_is(w, j - i, "fetch") ||
+                       word_is(w, j - i, "for") || word_is(w, j - i, "with"))
+                clause[depth] = CL_OTHER;
+            if (!shape_put(sh, w, j - i)) return 0;
+            i = j;
+            continue;
+        }
+        if (c == '(') {
+            if (depth + 1 >= sizeof(clause)) return 0;
+            depth++;
+            /* A VALUES tuple's or an IN list's elements; a subquery's
+             * SELECT says otherwise. */
+            clause[depth] = clause[depth - 1];
+            in_list[depth] = prev == PREV_WORD && sh->size >= 2 &&
+                             word_is(sh->text + sh->size - 2, 2, "in") &&
+                             (sh->size == 2 || sh->text[sh->size - 3] == ' ');
+            between[depth] = 0;
+            if (!shape_put(sh, "(", 1)) return 0;
+            i++;
+            prev = PREV_OPEN;
+            continue;
+        }
+        if (c == ')') {
+            if (!depth) return 0;
+            depth--;
+            if (!shape_put(sh, ")", 1)) return 0;
+            i++;
+            prev = PREV_OTHER;
+            continue;
+        }
+        if (c == ',') {
+            if (!shape_put(sh, ",", 1)) return 0;
+            i++;
+            prev = PREV_COMMA;
+            continue;
+        }
+        {
+            /* An operator: its characters together. */
+            size_t j;
+            for (j = i; j < n && strchr("+-*/<>=~!@#%^&|`:.[]{}", sql[j]); j++) {
+                if (sql[j] == '-' && j + 1 < n && sql[j + 1] == '-') return 0;
+                if (sql[j] == '/' && j + 1 < n && sql[j + 1] == '*') return 0;
+                if (j > i && (sql[j] == '-' || sql[j] == '+') && sql[j - 1] != '<' && sql[j - 1] != '>' &&
+                    sql[j - 1] != '=' && sql[j - 1] != '!')
+                    break;
+                if (sql[j] == '.' || sql[j] == '[' || sql[j] == ']' || sql[j] == '{' || sql[j] == '}') {
+                    if (j == i) j++;
+                    break;
+                }
+            }
+            if (j == i) return 0;
+            if (!shape_put(sh, sql + i, j - i)) return 0;
+            if ((j - i == 1 && strchr("=<>", sql[i])) ||
+                (j - i == 2 && (!memcmp(sql + i, "<>", 2) || !memcmp(sql + i, "!=", 2) || !memcmp(sql + i, "<=", 2) ||
+                                !memcmp(sql + i, ">=", 2))))
+                prev = PREV_COMPARE;
+            else if (j - i == 1 && strchr("+-*/%", sql[i])) prev = PREV_ARITH;
+            else prev = PREV_OTHER;
+            i = j;
+        }
+    }
+    return sh->count > 0 && depth == 0;
+}
+
+static unsigned long shape_hash(const char *p, size_t n)
+{
+    unsigned long h;
+    size_t i;
+    h = 2166136261UL;
+    for (i = 0; i < n; i++) h = ((h ^ (unsigned char)p[i]) * 16777619UL) & 0xFFFFFFFFUL;
+    return h;
+}
+
+static void shapes_free(client_t *c)
+{
+    size_t i;
+    for (i = 0; i < c->shape_count; i++) {
+        free(c->shapes[i].text);
+        db_finalize(c->shapes[i].stmt);
+    }
+    free(c->shapes);
+    c->shapes = NULL;
+    c->shape_count = 0;
+}
+
+/* The prepared statement of the query's shape, its literals bound; NULL
+ * when the text must run as it is. */
+static db_stmt_t *shape_statement(server_t *s, client_t *c, const char *sql, shape_entry_t **out)
+{
+    static shape_t sh;
+    shape_entry_t *e, *victim;
+    unsigned long h;
+    size_t i, k;
+    *out = NULL;
+    if (!query_shape(sql, strlen(sql), &sh)) return NULL;
+    h = shape_hash(sh.text, sh.size);
+    e = NULL;
+    for (i = 0; i < c->shape_count; i++)
+        if (c->shapes[i].hash == h && c->shapes[i].size == sh.size && !memcmp(c->shapes[i].text, sh.text, sh.size)) {
+            e = &c->shapes[i];
+            break;
+        }
+    if (!e) {
+        if (!c->shapes) {
+            c->shapes = (shape_entry_t *)calloc(SHAPE_ENTRIES, sizeof(*c->shapes));
+            if (!c->shapes) return NULL;
+        }
+        if (c->shape_count < SHAPE_ENTRIES) victim = &c->shapes[c->shape_count++];
+        else {
+            victim = &c->shapes[0];
+            for (i = 1; i < c->shape_count; i++)
+                if (c->shapes[i].used < victim->used) victim = &c->shapes[i];
+            free(victim->text);
+            db_finalize(victim->stmt);
+        }
+        memset(victim, 0, sizeof(*victim));
+        victim->text = (char *)malloc(sh.size + 1);
+        if (!victim->text) {
+            *victim = c->shapes[--c->shape_count];
+            return NULL;
+        }
+        memcpy(victim->text, sh.text, sh.size + 1);
+        victim->size = sh.size;
+        victim->hash = h;
+        if (db_prepare(s->db, sh.text, &victim->stmt) != DB_OK || db_parameter_count(victim->stmt) != sh.count) {
+            db_finalize(victim->stmt);
+            victim->stmt = NULL;
+        }
+        e = victim;
+    }
+    e->used = ++c->shape_tick;
+    if (!e->stmt) return NULL;
+    for (k = 0; k < sh.count; k++) {
+        db_status_t status;
+        if (!sh.literals[k].string) status = db_bind_integer(e->stmt, k + 1, sh.literals[k].integer);
+        else {
+            /* '' within the literal is one quote. */
+            char *text;
+            size_t a, b;
+            text = (char *)malloc(sh.literals[k].length + 1);
+            if (!text) return NULL;
+            for (a = b = 0; a < sh.literals[k].length; a++) {
+                text[b++] = sh.literals[k].at[a];
+                if (sh.literals[k].at[a] == '\'') a++;
+            }
+            status = db_bind_untyped(e->stmt, k + 1, text, b);
+            free(text);
+        }
+        if (status != DB_OK) return NULL;
+    }
+    *out = e;
+    return e->stmt;
+}
+
+/* A shape whose statement failed: the text runs as it is from now on. */
+static void shape_drop(shape_entry_t *e)
+{
+    if (!e) return;
+    db_finalize(e->stmt);
+    e->stmt = NULL;
+}
 
 static volatile sig_atomic_t stopping;
 
@@ -2039,6 +2402,7 @@ static void copy_in_end(server_t *s, client_t *c, int done, const char *failure)
 static int simple_statement(server_t *s, client_t *c, const char *sql, const char *rest, int *copying,
                             int resumable)
 {
+    shape_entry_t *shaped;
     db_stmt_t *stmt;
     const db_batch_t *batch;
     db_status_t status;
@@ -2084,19 +2448,41 @@ static int simple_statement(server_t *s, client_t *c, const char *sql, const cha
         return ok;
     }
     retried = 0;
+    shaped = NULL;
+    /* A query like an earlier one but for its literals: its statement. */
+    stmt = s->options.shapes && !c->failed ? shape_statement(s, c, sql, &shaped) : NULL;
 again:
-    status = db_prepare(s->db, sql, &stmt);
-    if (status != DB_OK) {
-        send_db_error(s, c, sql);
-        statement_failed(s, c);
-        settle_owner(s, c);
-        return 0;
+    if (!stmt) {
+        status = db_prepare(s->db, sql, &stmt);
+        if (status != DB_OK) {
+            send_db_error(s, c, sql);
+            statement_failed(s, c);
+            settle_owner(s, c);
+            return 0;
+        }
     }
     status = db_execute(stmt);
     if (status != DB_OK) {
         int wait;
+        if (shaped) {
+            wait = status == DB_BUSY && resumable ? must_wait(s, c) : 0;
+            db_reset(stmt);
+            if (wait > 0) return -1;
+            if (wait < 0) {
+                statement_failed(s, c);
+                settle_owner(s, c);
+                return 0;
+            }
+            /* Any other failure: the text runs as it is, which reports it
+             * as it would have (the statement changed nothing). */
+            shape_drop(shaped);
+            shaped = NULL;
+            stmt = NULL;
+            goto again;
+        }
         if (!retried && stale(s->db)) {
             db_finalize(stmt);
+            stmt = NULL;
             retried = 1;
             goto again;
         }
@@ -2119,14 +2505,18 @@ again:
         }
         if (status != DB_DONE) {
             send_db_error(s, c, sql);
-            db_finalize(stmt);
+            if (shaped) {
+                db_reset(stmt);
+                shape_drop(shaped);
+            } else db_finalize(stmt);
             statement_failed(s, c);
             settle_owner(s, c);
             return 0;
         }
     } while (db_next_result(stmt) == DB_OK);
     complete_tag(c, stmt, sql, rows);
-    db_finalize(stmt);
+    if (shaped) db_reset(stmt);
+    else db_finalize(stmt);
     if (!strcmp(words[0], "rollback") || !strcmp(words[0], "abort")) {
         c->failed = 0;
         c->rolled_back = strcmp(words[1], "to") && strcmp(words[2], "to");
@@ -2901,8 +3291,10 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
         const unsigned char *p;
         int type;
         /* Another connection holds the database, or a transaction this one
-         * waits for is open: only startup goes on. */
-        if (!c->startup && ((s->owner && s->owner != c) || c->waits_for)) return 1;
+         * waits for is open, or the store is being rewritten and this one
+         * would start a transaction: only startup goes on. */
+        if (!c->startup && ((s->owner && s->owner != c) || c->waits_for || (s->draining && !c->in_transaction)))
+            return 1;
         available = c->in.used - c->consumed;
         p = c->in.data + c->consumed;
         header = c->startup ? 4 : 5;
@@ -3079,6 +3471,7 @@ static void free_client(server_t *s, client_t *c)
 {
     statement_t *st;
     portal_t *p;
+    shapes_free(c);
     if (s->owner == c) {
         /* Its transaction ends with it. */
         db_stmt_t *rollback;
@@ -3170,6 +3563,7 @@ void db_server_options_init(db_server_options_t *options)
     options->socket_directory = "/tmp";
     options->max_connections = 1000;
     options->idle_transaction_ms = 0;
+    options->shapes = 1;
 }
 
 int db_serve(db_t *db, const db_server_options_t *options)
@@ -3213,9 +3607,14 @@ int db_serve(db_t *db, const db_server_options_t *options)
     signal(SIGPIPE, SIG_IGN);
     srand((unsigned)time(NULL));
     db_set_group_commit(db, 1);
-    fprintf(stderr, "dsadb: serving%s%s%s on port %d\n", server.options.host ? " " : "",
-            server.options.host ? server.options.host : "", server.options.socket_directory ? " and a Unix socket" : "",
-            server.options.port);
+    {
+        int tcp;
+        tcp = server.options.host && *server.options.host;
+        fprintf(stderr, "dsadb: serving %s%s%s%s on port %d\n", tcp ? server.options.host : "",
+                tcp && server.options.socket_directory ? " and " : "",
+                server.options.socket_directory ? "a Unix socket in " : "",
+                server.options.socket_directory ? server.options.socket_directory : "", server.options.port);
+    }
     capacity = 0;
     fds = NULL;
     while (!stopping) {
@@ -3283,6 +3682,32 @@ int db_serve(db_t *db, const db_server_options_t *options)
             fds[n].fd = c->fd;
             fds[n].events = (short)((c->closing ? 0 : POLLIN) | (c->out.used ? POLLOUT : 0));
             fds[n].revents = 0;
+        }
+        /* A rewrite of the store at a moment with no transaction open. */
+        if (!server.draining && time(NULL) >= server.drain_retry && db_compaction_due(db)) {
+            server.draining = 1;
+            server.drain_started = time(NULL);
+        }
+        if (server.draining) {
+            int open;
+            open = server.owner != NULL;
+            for (c = server.clients; c && !open; c = c->next) open = c->in_transaction;
+            if (!open) {
+                if (server.options.verbose) fprintf(stderr, "dsadb: rewriting the store\n");
+                (void)db_session_use(db, NULL);
+                if (db_compact(db) != DB_OK) {
+                    if (server.options.verbose)
+                        fprintf(stderr, "dsadb: rewriting the store failed: %s\n", db_last_error(db)->message);
+                    server.drain_retry = time(NULL) + 10;
+                }
+                server.draining = 0;
+                pending = 1;
+            } else if (time(NULL) - server.drain_started >= 2) {
+                /* A block stays open (idle in it): another time. */
+                server.draining = 0;
+                server.drain_retry = time(NULL) + 10;
+                pending = 1;
+            }
         }
         if (server.woken) pending = 1;
         server.woken = 0;

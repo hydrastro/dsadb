@@ -1391,6 +1391,7 @@ enum {
     DB_SETTING_WAL_WRITER_DELAY,
     DB_SETTING_STATEMENT_TIMEOUT,
     DB_SETTING_COLUMNAR_SCANS,
+    DB_SETTING_COMPACT_RATIO,
     DB_SETTING_COUNT
 };
 unsigned long db_crc32(unsigned long crc, const void *data, size_t size);
@@ -1441,6 +1442,9 @@ struct db {
     int row_locks_ready;
     const void *lock_holder;
     int pinned, doomed;
+    /* live.c: rows the log changed since its last rewrite (replay counts
+     * them too), and when to compare them with the live rows again. */
+    unsigned long logged_changes, compact_check;
     int transaction;
     int read_only;                  /* The open transaction is READ ONLY. */
     unsigned long transaction_serial; /* Counts BEGINs; scopes SET CONSTRAINTS. */
@@ -2462,6 +2466,8 @@ db_status_t db_columnar_mask(db_stmt_t *s, const size_t *columns, size_t count, 
 int db_columnar_range(db_stmt_t *s, size_t column, long *low, long *high, size_t *count);
 void *db_columnar_scratch(db_stmt_t *s, size_t bytes);
 void db_release_mirrors(db_t *db);
+void db_maybe_compact(db_t *db);
+long db_setting_global(const db_t *db, int which);
 /* concurrency.c */
 int db_txn_parkable(db_t *db);
 db_status_t db_txn_park(db_t *db, const void *owner);

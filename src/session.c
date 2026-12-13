@@ -35,6 +35,9 @@ static void blank(db_t *db, db_session_t *s)
     ds_vec_init(&s->savepoints, sizeof(db_savepoint_t), &db->context);
 }
 
+/* A new session starts with the settings of the handle's own session (a
+ * server's --set values, as postgresql.conf gives its connections), not
+ * with what another session SET. */
 db_status_t db_session_new(db_t *db, db_session_t **out)
 {
     db_session_t *s;
@@ -43,8 +46,16 @@ db_status_t db_session_new(db_t *db, db_session_t **out)
     s = (db_session_t *)db_alloc(db, sizeof(*s));
     if (!s) return db_alloc_error(db);
     blank(db, s);
+    memcpy(s->settings, db->current_session && db->home_session ? db->home_session->settings : db->settings,
+           sizeof(s->settings));
     *out = s;
     return DB_OK;
+}
+
+/* A setting of the database as a whole: the handle's own session's. */
+long db_setting_global(const db_t *db, int which)
+{
+    return db->current_session && db->home_session ? db->home_session->settings[which] : db->settings[which];
 }
 
 /* The handle's state moves into s (which held none). */

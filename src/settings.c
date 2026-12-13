@@ -23,6 +23,9 @@
 #ifndef DSADB_DEFAULT_COLUMNAR_SCANS
 #define DSADB_DEFAULT_COLUMNAR_SCANS 1
 #endif
+#ifndef DSADB_DEFAULT_COMPACT_RATIO
+#define DSADB_DEFAULT_COMPACT_RATIO 2
+#endif
 
 #define SETTING_BOOL 0
 #define SETTING_INT 1
@@ -48,7 +51,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "milliseconds of processor time a statement may run before it is cancelled (57014); 0 without limit" },
     { "columnar_scans", SETTING_BOOL, 0, 1, DSADB_DEFAULT_COLUMNAR_SCANS,
       "on: aggregates over one table read its INTEGER columns as arrays kept while the table is unchanged; "
-      "off: every scan reads rows" }
+      "off: every scan reads rows" },
+    { "compact_ratio", SETTING_INT, 0, 1000, DSADB_DEFAULT_COMPACT_RATIO,
+      "a live database rewrites its store as its rows (VACUUM) after a commit once the rows its log changed "
+      "since the last rewrite outnumber its live rows this many times (and 65536); 0 only on VACUUM" }
 };
 
 void db_settings_init(db_t *db)

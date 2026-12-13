@@ -1,4 +1,4 @@
-# DSA DB 1.5.0
+# DSA DB 1.6.0
 
 An embedded relational database in strict C89, built on
 [hydrastro/dsa](https://github.com/hydrastro/dsa): one library that keeps
@@ -69,6 +69,34 @@ shared snapshot for parallel reads. For remote hosts, see the [network
 benchmark guide](bench/network/README.md).
 
 ## Features
+
+### Simple queries at the speed of prepared ones, and stores that compact themselves
+
+A simple query (psql's, pgbench's by default, any driver's that writes
+its values into the text) now costs the server about what a prepared
+statement's execution does. The server reads the query's shape: an
+integer or string literal where a parameter would mean the same
+(compared with something, assigned by SET or VALUES, listed by IN, a
+LIMIT or OFFSET, an integer in arithmetic) becomes a parameter, and the
+statement prepared for that shape, one of the 64 a connection keeps,
+runs with the literals bound. Literals a parameter would change (in a
+select list, ORDER BY or GROUP BY, a string in arithmetic, a decimal)
+stay in the text, and a statement the shape cannot run runs from its
+text, so results and errors are the text's: `tests/shapes.py` runs
+thousands of random queries and changes against two servers, one with
+`--no-shapes`, and compares every answer. pgbench's select-only ran
+24,303 / 87,490 / 121,213 transactions per second with 1 / 4 / 16
+clients (21,471 / 58,897 / 75,854 with `--no-shapes`).
+
+A live database rewrites its store, as VACUUM does, once its log holds
+more than `compact_ratio` changes per live row (2, plus 65,536 in all):
+its file and the log an open replays stay in proportion to its rows,
+not to its history. Embedded, the rewrite follows the commit that
+crosses the line; the server waits for a moment with no transaction
+open (holding new ones back for at most two seconds, then trying again
+later). VACUUM rewrote a store of 340,000 rows and 75 MB of history in
+0.55 s, to 18.6 MB, and its open went from 0.83 s to 0.15 s. A server's
+`--set` values now reach every connection.
 
 ### Transactions side by side: READ COMMITTED
 
@@ -228,30 +256,35 @@ and closes a connection that idles in a block. Commits run with their sync
 owed (`db_set_group_commit`) and one `db_sync` pays for all the commits
 of a round, whose replies wait for it: group commit. `--host`, `--port`,
 `--socket-dir`, `--no-tcp`, `--no-socket` and `--max-connections` place
-it; a server's database may use half the machine's memory unless
+it, and `--no-shapes` turns off the [shape
+cache](#simple-queries-at-the-speed-of-prepared-ones-and-stores-that-compact-themselves); a server's database may use half the machine's memory unless
 `--memory-limit` says otherwise. Authentication is trust and there is no
 TLS (an SSLRequest is answered N): serve it on a trusted network.
 
-pgbench against PostgreSQL 16 (1.5.0; both on this 2-core VM, pgbench
-there too, scale 1, live and durable, the median of three 5 s runs,
-transactions per second):
+pgbench against PostgreSQL 16 (1.6.0; both on this 2-core VM, pgbench
+there too with a thread per client, scale 1, live and durable, the
+median of three 5 s runs, transactions per second):
 
 | workload | clients | DSA DB | PostgreSQL 16 |
 | --- | --- | --- | --- |
-| TPC-B (`BEGIN`, five statements, `END`) | 1 / 4 / 16 | 2,464 / 4,338 / 3,027 | 2,119 / 3,338 / 2,483 |
-| TPC-B, prepared (`-M prepared`) | 1 / 4 / 16 | 2,888 / 4,814 / 4,064 | 2,496 / 3,876 / 2,789 |
-| simple update (`-N`: no hot rows) | 1 / 4 / 16 | 3,277 / 6,477 / 8,545 | 2,811 / 7,111 / 7,922 |
-| select-only (`-S`) | 1 / 4 / 16 | 22,891 / 60,497 / 83,791 | 17,091 / 93,928 / 67,136 |
+| TPC-B (`BEGIN`, five statements, `END`) | 1 / 4 / 16 | 2,491 / 4,393 / 3,380 | 1,963 / 2,965 / 2,163 |
+| TPC-B, prepared (`-M prepared`) | 1 / 4 / 16 | 2,695 / 4,659 / 3,119 | 2,503 / 3,835 / 2,772 |
+| simple update (`-N`: no hot rows) | 1 / 4 / 16 | 3,238 / 6,697 / 7,871 | 2,790 / 6,867 / 7,335 |
+| select-only (`-S`) | 1 / 4 / 16 | 24,303 / 87,490 / 121,213 | 17,104 / 89,320 / 70,816 |
 
-Before 1.5 a transaction block held the database through its client's
-round trips, and TPC-B with four clients lost: 1.4.1's server, measured
-the same day, ran 2,658 transactions per second there, and 3,580 of the
-simple update. Two losses remain, both at four clients with no row that
-every transaction writes: PostgreSQL's four processes use both of the
-machine's cores, where one thread serves every DSA DB connection (with
-sixteen clients PostgreSQL's processes contend, and DSA DB leads again).
-Reading and writing on more than one core is on the
-[roadmap](docs/roadmap.md).
+Two cells are within 3% of PostgreSQL's, both at four clients with no
+row that every transaction writes: the machine's two cores are shared by
+pgbench's four threads and, on PostgreSQL's side, its four processes,
+where one thread serves every DSA DB connection and gets a smaller share
+(it spent 62% of its time in the kernel's reads and writes, one of each
+a transaction). With pgbench on two threads, the machine's cores, DSA DB
+led all twelve cells: select-only 25,878 / 92,531 / 162,997 against
+16,307 / 51,391 / 56,840, simple update 3,383 / 7,275 / 10,247 against
+2,140 / 6,057 / 7,437, TPC-B 2,623 / 4,885 / 3,585 against 1,866 / 3,644
+/ 2,248. Serving connections on more than one core is on the
+[roadmap](docs/roadmap.md). Before 1.5 a transaction block held the
+database through its client's round trips, and TPC-B with four clients
+lost (1.4.1: 2,658).
 
 ### Settings: SET, SHOW and RESET of what the engine trades off
 
@@ -270,6 +303,7 @@ with `-DDSADB_DEFAULT_<NAME>=value`.
 | `checkpoint_pages` | 1024 | a live database checkpoints after a commit once its log holds this many 4 KB pages; 0 only on CHECKPOINT |
 | `statement_timeout` | 0 | milliseconds of processor time a statement may run before it is cancelled (57014); 0: no limit |
 | `columnar_scans` | on | off: aggregate queries read rows, never the [column mirrors](#column-mirrors-aggregates-a-column-at-a-time) |
+| `compact_ratio` | 2 | a live database rewrites its store after a commit once its log holds more than this many changes per live row, plus 65,536 (the server: at a moment with no transaction open); 0: only on VACUUM |
 
 With synchronous_commit off a one-row commit through the Python module
 took 15 µs at the median (on: 53 to 64 µs, the fsync's). `db_sync`
@@ -4492,9 +4526,11 @@ reports totals for aggregate argument sorts, including SUM replay runs. A
 temporary I/O failure returns DB_IO and releases the cursor's read guard.
 `db_execute` can restart the same prepared query after the cause is resolved.
 
-For a live database with a long write history, run `VACUUM` between
-transactions. It writes one compact catalog image through the DSA WAL,
-packs deleted slots and checkpoints the new image. See
+A live database with a long write history rewrites itself (see
+`compact_ratio` in [Settings](#settings-set-show-and-reset-of-what-the-engine-trades-off));
+`VACUUM` between transactions does it at once. It writes one compact
+catalog image through the DSA WAL, packs deleted slots and checkpoints
+the new image. See
 [the storage guide](docs/live-storage.md) and [the handoff](docs/HANDOFF.md).
 
 [TPCAS](https://github.com/hydrastro/tpcas) is not a build dependency. The
