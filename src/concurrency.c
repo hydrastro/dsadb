@@ -19,8 +19,9 @@
  * Only plain row changes park: a transaction that changed the schema, a
  * table that foreign keys or WITHOUT OVERLAPS keys involve, a database
  * with assertions, more than DB_PARK_ROWS rows, an open cursor, or a
- * REPEATABLE READ or SERIALIZABLE transaction keeps the database until
- * it ends (it is pinned). While transactions are parked, statements that
+ * SERIALIZABLE transaction under serializable_isolation = exclusive keeps
+ * the database until it ends (it is pinned). REPEATABLE READ and
+ * SERIALIZABLE otherwise park on a snapshot (below, and ssi.c). While transactions are parked, statements that
  * change the schema wait for them, and a statement outside a transaction
  * that writes runs in one of its own, so it can be checked and undone.
  *

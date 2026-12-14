@@ -11,7 +11,7 @@
 
 struct db_session {
     long settings[DB_SETTING_COUNT];
-    int session_read_only, session_zone, next_access_mode, text_mode, foreign_checks_off;
+    int session_read_only, session_zone, next_access_mode, next_isolation, text_mode, foreign_checks_off;
     char *session_user, *session_role, *session_schema, *login_user;
     ds_vec_t prepared, cursors;
     /* Its transaction, parked: its changes out of the tables. */
@@ -20,6 +20,8 @@ struct db_session {
     unsigned long temp_id;          /* Its temporary tables' namespace: pg_temp_<temp_id>. */
     int snapshot_on;                /* Its transaction's snapshot (REPEATABLE READ). */
     unsigned long snapshot;
+    int isolation, txn_queried;     /* Its transaction's level, and whether a statement ran in it. */
+    db_ssi_xact_t *ssi;             /* Its transaction's watch (SERIALIZABLE, ssi.c). */
     ds_vec_t journal, savepoints;
     unsigned long settings_changed; /* A bit per setting (32 at least). */
     long settings_before[DB_SETTING_COUNT], settings_after[DB_SETTING_COUNT];
@@ -70,6 +72,7 @@ static void save(db_t *db, db_session_t *s)
     s->session_read_only = db->session_read_only;
     s->session_zone = db->session_zone;
     s->next_access_mode = db->next_access_mode;
+    s->next_isolation = db->next_isolation;
     s->text_mode = db->text_mode;
     s->foreign_checks_off = db->foreign_checks_off;
     s->session_user = db->session_user;
@@ -87,6 +90,7 @@ static void load(db_t *db, db_session_t *s)
     db->session_read_only = s->session_read_only;
     db->session_zone = s->session_zone;
     db->next_access_mode = s->next_access_mode;
+    db->next_isolation = s->next_isolation;
     db->text_mode = s->text_mode;
     db->foreign_checks_off = s->foreign_checks_off;
     db->session_user = s->session_user;
@@ -109,8 +113,13 @@ static void save_transaction(db_t *db, db_session_t *s)
     s->txn_stamp = db->txn_stamp;
     s->snapshot_on = db->snapshot_on;
     s->snapshot = db->snapshot;
+    s->isolation = db->isolation;
+    s->txn_queried = db->txn_queried;
+    s->ssi = db->ssi;
     db->snapshot_on = 0;
     db->snapshot = 0;
+    db->isolation = db->txn_queried = 0;
+    db->ssi = NULL;
     ds_vec_destroy(&s->journal);
     ds_vec_destroy(&s->savepoints);
     s->journal = db->journal;
@@ -135,6 +144,11 @@ static void load_transaction(db_t *db, db_session_t *s)
     db->txn_stamp = s->txn_stamp;
     db->snapshot_on = s->snapshot_on;
     db->snapshot = s->snapshot;
+    db->isolation = s->isolation;
+    db->txn_queried = s->txn_queried;
+    db->ssi = s->ssi;
+    s->isolation = s->txn_queried = 0;
+    s->ssi = NULL;
     db->pinned = 0;
     ds_vec_destroy(&db->journal);
     ds_vec_destroy(&db->savepoints);
@@ -167,6 +181,8 @@ db_status_t db_session_use(db_t *db, db_session_t *session)
     if (!db) return DB_ERROR;
     db_clear_error(db);
     if (session == db->current_session) return DB_OK;
+    /* An autocommit read's watch ends with its statement (ssi.c). */
+    db_ssi_settle(db);
     if (db->transaction && !db_txn_parkable(db))
         return db_fail_state(db, "55P03", DB_BUSY, 0, "another session's transaction holds the database until it ends");
     if (!db->home_session) {
@@ -209,6 +225,8 @@ static void release(db_t *db, db_session_t *s)
     ds_vec_t keep;
     if (s->transaction) db_txn_forget(db, s, &s->journal);
     if (s->snapshot_on) db_snapshot_forget(db, s);
+    if (s->ssi) db_ssi_abort(db, s->ssi);
+    s->ssi = NULL;
     ds_vec_destroy(&s->journal);
     ds_vec_destroy(&s->savepoints);
     while (ds_vec_size(&s->prepared)) {
@@ -245,6 +263,9 @@ void db_session_doom(db_t *db, db_session_t *s, int reason)
         return;
     db_txn_doom_parked(db, s, &s->journal, &s->savepoints);
     s->doomed = reason;
+    /* It can only roll back: no one depends on what it read or wrote. */
+    if (s->ssi) db_ssi_abort(db, s->ssi);
+    s->ssi = NULL;
 }
 
 /* An older transaction's wound (deadlock_policy wound_wait), for the

@@ -154,6 +154,11 @@ db_status_t db_finish_transaction(db_t *db)
     db_table_t *empty[16];
     size_t i, j, n, persistent;
     int overflow;
+    /* SERIALIZABLE: a pivot between transactions fails (ssi.c). */
+    if (db->ssi) {
+        status = db_ssi_precommit(db);
+        if (status != DB_OK) return status;
+    }
     /* A snapshot's view: its changes onto the latest rows first. */
     if (db->hidden) {
         status = db_snapshot_rebase(db);
@@ -205,14 +210,51 @@ db_status_t db_finish_transaction(db_t *db)
     return DB_OK;
 }
 
-/* COMMIT or ROLLBACK AND CHAIN: the next transaction starts at once,
- * with the access mode of the one that ended. */
-static void chain(db_t *db, int read_only)
+/* The open transaction's isolation level: SERIALIZABLE beside the
+ * others, a watched snapshot (ssi.c), or keeping the database
+ * (serializable_isolation = exclusive); REPEATABLE READ a snapshot
+ * (concurrency.c); READ COMMITTED parks while others run. */
+static db_status_t begin_isolation(db_t *db, int level)
 {
+    db_status_t status;
+    db->isolation = level;
+    db->pinned = level >= 3 && !db_ssi_wanted(db);
+    if (level == 2 || (level >= 3 && !db->pinned)) {
+        status = db_snapshot_take(db);
+        if (status == DB_OK && level >= 3) status = db_ssi_begin(db, 0);
+        if (status != DB_OK) {
+            db_snapshot_end(db);
+            db->isolation = 0;
+            db->pinned = 0;
+            return status;
+        }
+    }
+    return DB_OK;
+}
+
+/* A transaction that names no level: the next one's (SET TRANSACTION
+ * outside one), else default_transaction_isolation's. */
+static int default_level(const db_t *db)
+{
+    long level;
+    if (db->next_isolation) return db->next_isolation;
+    level = db->settings[DB_SETTING_DEFAULT_ISOLATION];
+    return level <= 1 ? 1 : (int)level;
+}
+
+/* COMMIT or ROLLBACK AND CHAIN: the next transaction starts at once,
+ * with the access mode and isolation level of the one that ended. */
+static db_status_t chain(db_t *db, int read_only, int level)
+{
+    db_status_t status;
     db->transaction = 1;
     db->txn_stamp = ++db->transaction_serial;
     db->read_only = read_only;
     db->pinned = db->doomed = 0;
+    db->txn_queried = 0;
+    status = begin_isolation(db, level ? level : 1);
+    if (status != DB_OK) db->transaction = db->read_only = 0;
+    return status;
 }
 
 db_status_t db_control(db_stmt_t *stmt)
@@ -234,36 +276,35 @@ db_status_t db_control(db_stmt_t *stmt)
         return DB_OK;
     }
     if (stmt->kind == ST_BEGIN) {
+        db_status_t status;
         if (db->transaction) return db_fail(db, DB_STATE, 0, "transaction already active");
         db->transaction = 1;
         db->txn_stamp = ++db->transaction_serial;
         db->doomed = 0;
-        /* SERIALIZABLE sees no other session's commit: the transaction
-         * keeps the database; REPEATABLE READ reads a snapshot beside
-         * the others (concurrency.c). */
-        db->pinned = stmt->isolation >= 3;
-        if (stmt->isolation == 2) {
-            db_status_t status;
-            status = db_snapshot_take(db);
-            if (status != DB_OK) {
-                db->transaction = 0;
-                return status;
-            }
+        db->txn_queried = 0;
+        status = begin_isolation(db, stmt->isolation ? stmt->isolation : default_level(db));
+        if (status != DB_OK) {
+            db->transaction = 0;
+            return status;
         }
         db->read_only = stmt->access_mode ? stmt->access_mode == 1 :
                         db->next_access_mode ? db->next_access_mode == 1 : db->session_read_only;
         db->next_access_mode = 0;
+        db->next_isolation = 0;
         return DB_OK;
     }
     if (stmt->kind == ST_SET_CONSTRAINTS) return db_set_constraints(stmt);
     if (stmt->kind == ST_SET_TRANSACTION && stmt->session_modes) {
-        /* The default for later transactions, implicit ones included. */
+        /* The default for later transactions, implicit ones included:
+         * SET SESSION CHARACTERISTICS sets default_transaction_isolation. */
         if (stmt->access_mode) db->session_read_only = stmt->access_mode == 1;
+        if (stmt->isolation) db_setting_assign(db, DB_SETTING_DEFAULT_ISOLATION, stmt->isolation, 0);
         return DB_OK;
     }
     if (stmt->kind == ST_SET_TRANSACTION && !db->transaction) {
-        /* Outside a transaction: the next transaction's mode (17.2). */
+        /* Outside a transaction: the next transaction's modes (17.2). */
         db->next_access_mode = stmt->access_mode;
+        db->next_isolation = stmt->isolation;
         return DB_OK;
     }
     if (stmt->kind == ST_SET_SCHEMA) return db_set_schema(db, stmt->cursor_name);
@@ -341,17 +382,22 @@ db_status_t db_control(db_stmt_t *stmt)
     if (stmt->kind == ST_SET_TRANSACTION) {
         if (ds_vec_size(&db->journal))
             return db_fail(db, DB_STATE, 0, "SET TRANSACTION must come before the transaction's first change");
+        /* PostgreSQL's rule: the level is fixed by the first query. */
+        if (stmt->isolation && db->txn_queried && stmt->isolation != db->isolation)
+            return db_fail_state(db, "25001", DB_STATE, 0, "SET TRANSACTION ISOLATION LEVEL must be called before any query");
         if (stmt->access_mode) db->read_only = stmt->access_mode == 1;
-        if (stmt->isolation) db->pinned = stmt->isolation >= 3;
-        if (stmt->isolation == 2) return db_snapshot_take(db);
-        if (stmt->isolation && db->snapshot_on) db_snapshot_end(db);
+        if (stmt->isolation && stmt->isolation != db->isolation) {
+            db_ssi_end(db, 0);
+            db_snapshot_end(db);
+            return begin_isolation(db, stmt->isolation);
+        }
         return DB_OK;
     }
     if (!db->transaction) return db_fail(db, DB_STATE, 0, "no active transaction");
     if (stmt->kind == ST_COMMIT) {
         /* Deferred constraints decide the commit; a violation rolls back. */
         db_status_t status;
-        int read_only;
+        int read_only, level;
         read_only = db->read_only;
         status = db_check_deferred(db, NULL);
         if (status == DB_OK) status = db_check_assertions(db, 0, 1, NULL);
@@ -363,21 +409,23 @@ db_status_t db_control(db_stmt_t *stmt)
             db_settings_end(db, 0);
             return status;
         }
+        level = db->isolation;
         status = db_finish_transaction(db);
         if (status == DB_OK) db_close_cursors(db, 1);
-        if (status == DB_OK && stmt->chain) chain(db, read_only);
+        if (status == DB_OK && stmt->chain) status = chain(db, read_only, level);
         return status;
     }
     if (stmt->kind == ST_ROLLBACK) {
-        int read_only;
+        int read_only, level;
         read_only = db->read_only;
+        level = db->isolation;
         db_close_cursors(db, 0);
         db_undo_to(db, 0);
         ds_vec_clear(&db->savepoints);
         db->transaction = 0;
         db->read_only = 0;
         db_settings_end(db, 0);
-        if (stmt->chain) chain(db, read_only);
+        if (stmt->chain) return chain(db, read_only, level);
         return DB_OK;
     }
     if (stmt->kind == ST_SAVEPOINT) {

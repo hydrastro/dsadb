@@ -9,9 +9,10 @@ also after waiting for its lock; rows apart commit; a key another
 inserted after the snapshot fails the COMMIT (40001, rolled back);
 ROLLBACK leaves the later commits in place; two snapshots of different
 ages each see their own; a session freed with its snapshot open; a
-schema change waits for the snapshot's transaction; SERIALIZABLE still
-keeps the database; a write to a table foreign keys involve, after
-commits to such tables, fails with 40001.
+schema change waits for the snapshot's transaction; SERIALIZABLE runs
+beside the others, or keeps the database under serializable_isolation =
+exclusive; a write to a table foreign keys involve, after commits to
+such tables, fails with 40001.
 
 Then random rounds: sessions under REPEATABLE READ or READ COMMITTED
 move amounts between accounts and count their commits. A REPEATABLE READ
@@ -160,11 +161,18 @@ def fixed(engine):
     r.q(a, "SELECT 1")
     check(r.fails(b, "ALTER TABLE acct ADD COLUMN w INTEGER", "55P03"), "a", "DDL waits")
     r.q(a, "COMMIT")
-    # SERIALIZABLE keeps the database.
+    # SERIALIZABLE runs beside the others (serializable.py), or under
+    # serializable_isolation = exclusive keeps the database.
     r.q(a, "BEGIN ISOLATION LEVEL SERIALIZABLE")
     r.q(a, "SELECT 1")
-    r.fails(b, "UPDATE acct SET v = 0 WHERE id = 1", "55P03")      # SERIALIZABLE holds the database
+    r.q(b, "UPDATE acct SET v = v WHERE id = 1")
     r.q(a, "COMMIT")
+    r.q(a, "SET serializable_isolation = exclusive")
+    r.q(a, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+    r.q(a, "SELECT 1")
+    r.fails(b, "UPDATE acct SET v = 0 WHERE id = 1", "55P03")      # exclusive holds the database
+    r.q(a, "COMMIT")
+    r.q(a, "RESET serializable_isolation")
     # Foreign keys: a write after commits to such tables fails.
     db.use(None)
     db.run("CREATE TABLE parent (id INTEGER PRIMARY KEY)")

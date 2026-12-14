@@ -22,6 +22,7 @@
 #include "script.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -477,6 +478,7 @@ typedef struct client {
     portal_t *portals;
     char user[64];
     char application[64];
+    buffer_t sets;                  /* Startup settings: strict byte, name NUL, value NUL, ...; SET at login. */
     long pid, secret;
     time_t active;                  /* Last message, for idle_transaction_ms. */
     /* COPY FROM STDIN: the data goes to a file, then the statement runs. */
@@ -3282,9 +3284,120 @@ int db_server_auth_method(const char *name)
     return -1;
 }
 
+/* A startup parameter that sets something, kept for the login: a name
+ * SET takes (letters, digits, _ and ., a - read as _), and its value;
+ * strict, one whose error ends the connection (options'). */
+static void startup_set(client_t *c, int strict, const char *name, size_t name_size, const char *value,
+                        size_t value_size)
+{
+    char text[64];
+    size_t i;
+    if (!name_size || name_size >= sizeof(text)) return;
+    for (i = 0; i < name_size; i++) {
+        char ch;
+        ch = name[i] == '-' ? '_' : name[i];
+        if (!isalnum((unsigned char)ch) && ch != '_' && ch != '.') return;
+        text[i] = ch;
+    }
+    text[i] = '\0';
+    put_byte(&c->sets, strict);
+    put_string(&c->sets, text);
+    put_bytes(&c->sets, value, value_size);
+    put_byte(&c->sets, 0);
+}
+
+/* libpq's options: -c name=value, -cname=value and --name=value, spaces
+ * apart (a backslash keeps the next character in its word). */
+static void startup_options(client_t *c, const char *options)
+{
+    char word[512];
+    size_t n;
+    int take_next;
+    take_next = 0;
+    while (*options) {
+        while (*options == ' ') options++;
+        if (!*options) break;
+        n = 0;
+        while (*options && *options != ' ') {
+            if (*options == '\\' && options[1]) options++;
+            if (n + 1 < sizeof(word)) word[n++] = *options;
+            options++;
+        }
+        word[n] = '\0';
+        {
+            const char *setting, *equals;
+            setting = NULL;
+            if (take_next) setting = word;
+            else if (!strcmp(word, "-c")) {
+                take_next = 1;
+                continue;
+            } else if (!strncmp(word, "-c", 2)) setting = word + 2;
+            else if (!strncmp(word, "--", 2)) setting = word + 2;
+            take_next = 0;
+            if (!setting) continue;
+            equals = strchr(setting, '=');
+            if (equals) startup_set(c, 1, setting, (size_t)(equals - setting), equals + 1, strlen(equals + 1));
+        }
+    }
+}
+
+/* The startup settings, each as SET in the new session. An error of
+ * one options named ends the connection, as PostgreSQL's does; one the
+ * startup named directly is passed over (drivers send what their
+ * platform uses, a named time zone, say). 1 when the session goes on. */
+static int apply_startup_settings(server_t *s, client_t *c)
+{
+    size_t at;
+    at = 0;
+    while (at < c->sets.used) {
+        const char *name, *value, *v;
+        char *sql;
+        size_t size;
+        db_stmt_t *stmt;
+        db_status_t status;
+        int strict;
+        strict = c->sets.data[at++];
+        name = (const char *)c->sets.data + at;
+        at += strlen(name) + 1;
+        value = (const char *)c->sets.data + at;
+        at += strlen(value) + 1;
+        size = strlen(name) + 2 * strlen(value) + 16;
+        sql = (char *)malloc(size);
+        if (!sql) {
+            send_error_fields(c, "FATAL", "53200", "out of memory", 0);
+            c->closing = 1;
+            return 0;
+        }
+        strcpy(sql, "SET ");
+        strcat(sql, name);
+        strcat(sql, " TO '");
+        size = strlen(sql);
+        for (v = value; *v; v++) {
+            if (*v == '\'') sql[size++] = '\'';
+            sql[size++] = *v;
+        }
+        sql[size++] = '\'';
+        sql[size] = '\0';
+        stmt = NULL;
+        status = db_prepare(s->db, sql, &stmt);
+        if (status == DB_OK) status = db_execute(stmt);
+        if (stmt) db_finalize(stmt);
+        free(sql);
+        if (status != DB_OK && strict) {
+            const db_error_t *e;
+            e = db_last_error(s->db);
+            send_error_fields(c, "FATAL", e->sqlstate[0] ? e->sqlstate : "22023", e->message, 0);
+            c->closing = 1;
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* The connection's session logs in as its user, and the startup ends:
  * AuthenticationOk, the parameters, the key, ReadyForQuery. With trust
- * (not strict), a user who is no role runs as the owner, as before 1.7. */
+ * (not strict), a user who is no role runs as the owner, as before 1.7.
+ * Settings the startup named (options, or a setting's name) are SET. */
 static void finish_startup(server_t *s, client_t *c)
 {
     size_t at;
@@ -3301,6 +3414,7 @@ static void finish_startup(server_t *s, client_t *c)
         c->closing = 1;
         return;
     }
+    if (!apply_startup_settings(s, c)) return;
     at = begin(&c->held, 'R');
     put_int32(&c->held, 0);
     finish(&c->held, at);
@@ -3473,7 +3587,9 @@ static int startup_message(server_t *s, client_t *c, const unsigned char *body, 
         } else if (!strcmp(key, "application_name")) {
             strncpy(c->application, value, sizeof(c->application) - 1);
             c->application[sizeof(c->application) - 1] = '\0';
-        }
+        } else if (!strcmp(key, "options")) startup_options(c, value);
+        else if (strcmp(key, "database") && strcmp(key, "replication") && strcmp(key, "client_encoding"))
+            startup_set(c, 0, key, strlen(key), value, strlen(value));
     }
     if ((code & 0xFFFF) != 0) {
         /* A newer minor version: offer 3.0. */
@@ -3765,6 +3881,7 @@ static void free_client(server_t *s, client_t *c)
     free(c->in.data);
     free(c->out.data);
     free(c->held.data);
+    free(c->sets.data);
 #ifdef DSADB_TLS
     if (c->ssl) {
         if (c->tls) (void)SSL_shutdown(c->ssl);

@@ -22,7 +22,7 @@ programs do not change.
 | Embedded or isolated server | SQLite / PostgreSQL | `dsadb --serve` (PostgreSQL wire protocol, 1.2) or the library | embedded | 1 |
 | Row or column storage | PostgreSQL, InnoDB / DuckDB, ClickHouse | column mirrors with `SET columnar_scans` (1.4); `CREATE TABLE ... WITH (columnar)` | mirrors on | 3 |
 | Durable or fast commit | `synchronous_commit` in PostgreSQL, `synchronous` in SQLite | `SET synchronous_commit = on/off`, `wal_writer_delay` (1.2) | on | 1 |
-| Many clients, one writer | VoltDB / PostgreSQL, InnoDB | server: group commit (1.2); READ COMMITTED blocks side by side with row locks (1.5); `BEGIN ISOLATION LEVEL SERIALIZABLE` holds the database | READ COMMITTED | 1, 2 |
+| Many clients, one writer | VoltDB / PostgreSQL, InnoDB | server: group commit (1.2); READ COMMITTED blocks side by side with row locks (1.5); REPEATABLE READ on snapshots (1.11); SERIALIZABLE by serializable snapshot isolation, or holding the database with `serializable_isolation = exclusive` (1.12) | READ COMMITTED | 1, 2 |
 | Checkpoints inline or spread out | SQLite / PostgreSQL | `SET checkpoint_pages` (1.2); `SET checkpoint_mode = inline/incremental` | inline | 1, 3 |
 | Resident or paged data | in-memory engines / buffer pools | `buffer_pool_size` (0 keeps every row resident) | resident | 3 |
 | Rule-based or cost-based joins | written order / System R search | `SET join_reorder = on/off` | off until proven | 2 |
@@ -219,6 +219,22 @@ older than them runs (undo-based time travel over the in-memory rows).
 Left in concurrency control: SERIALIZABLE beside the others (serializable
 snapshot isolation's read-write dependency checks over these snapshots),
 and foreign keys checked against the latest rows rather than refused.
+
+1.12 ran SERIALIZABLE beside the other sessions: serializable snapshot
+isolation over 1.11's snapshots, reads holding keys (primary, unique,
+index, IN-list and join-probe keys) or tables, writes holding each row's
+keys, and COMMIT failing the pivot of a dangerous structure (an edge in,
+an edge out to a transaction that committed first), PostgreSQL's rule.
+With it every level of the course's schedulers runs beside the others:
+strict two-phase locking, optimistic validation, adaptive locking,
+snapshot isolation and serializable snapshot isolation, the last two
+next to an exclusive way kept as a setting. The access methods gained
+bitmap OR scans (a disjunction read from several indexes into a roaring
+bitmap). Left: foreign keys checked against the latest rows rather than
+refused under snapshots, range holds finer than a table for range reads,
+read-only transactions that skip the watch once safe (PostgreSQL's safe
+snapshots), the buffer manager for databases larger than memory, and
+more than one core.
 
 ## Design: concurrent transactions
 

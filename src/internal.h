@@ -13,6 +13,7 @@
 #include <dsa/structures/extendible_hash.h>
 #include <dsa/structures/count_min_sketch.h>
 #include <dsa/structures/hyperloglog.h>
+#include <dsa/structures/roaring.h>
 #include <limits.h>
 #include <string.h>
 #include <stdlib.h>
@@ -139,6 +140,7 @@ const char *db_map_kind_name(int kind);
 #define DB_DOOM_COMMITTED 2        /* Another committed a row it wrote (optimistic). */
 #define DB_DOOM_WOUNDED 3          /* An older transaction needed a row it held. */
 #define DB_DOOM_SNAPSHOT 4         /* A commit its snapshot cannot see past (REPEATABLE READ). */
+#define DB_DOOM_SERIAL 5           /* A read made a committed pivot (SERIALIZABLE, ssi.c). */
 int db_scheduler_spec_parse(const char *text, size_t size, long *out);
 void db_scheduler_spec_text(long spec, char *out, size_t room);
 int db_deadlock_spec_parse(const char *text, size_t size, long *out);
@@ -1016,6 +1018,19 @@ typedef struct db_aggregate {
     const db_expr_t *argument_tree; /* While planning. */
 } db_aggregate_t;
 
+/* A term of a bitmap OR: equality keys (an IN list's too) or a range
+ * on a column the INTEGER primary key, a UNIQUE key or an index leads. */
+typedef struct db_bitmap_term {
+    size_t column;
+    int primary;                   /* The INTEGER primary key's keymap and key order. */
+    struct db_unique *unique;      /* A one-column UNIQUE map: equality. */
+    struct db_index *index;        /* An index: equality (one column) or its ordered view. */
+    db_expr_t **keys;              /* Equality keys, bound values. */
+    size_t key_count;
+    db_expr_t *low, *high;         /* A range's bounds (NULL: none). */
+    int low_open, high_open, range;
+} db_bitmap_term_t;
+
 /* An ordered aggregate sorts (keys..., ordinal, value, extra) per group.
  * The extra input is the LISTAGG separator or the percentile fraction. */
 typedef struct db_ordered {
@@ -1643,6 +1658,10 @@ enum {
     DB_SETTING_HLL_PRECISION,
     DB_SETTING_JOIN_COLLAPSE_LIMIT,
     DB_SETTING_STATISTICS_TARGET,
+    DB_SETTING_DEFAULT_ISOLATION,
+    DB_SETTING_SERIALIZABLE_ISOLATION,
+    DB_SETTING_PRED_LOCKS,
+    DB_SETTING_PRED_LOCK_MAP,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -1734,6 +1753,7 @@ struct db {
     int session_read_only;          /* SET SESSION CHARACTERISTICS: transactions are READ ONLY. */
     int session_zone;               /* SET TIME ZONE: minutes east of UTC (0, UTC, by default). */
     int next_access_mode;           /* SET TRANSACTION outside one: 1 READ ONLY, 2 READ WRITE next. */
+    int next_isolation;             /* ... and its ISOLATION LEVEL (1, 2, 3; 0 none). */
     char *session_user;             /* SET SESSION AUTHORIZATION; NULL: "dsadb". */
     char *login_user;               /* db_session_login's user; NULL: none (embedded). */
     /* pg_stat_statements: entries, and an index of them by hash (stats.c). */
@@ -1774,6 +1794,19 @@ struct db {
     ds_vec_t snapshots, history;
     size_t hidden, history_rows;
     db_map_t hidden_rows;
+    /* The open transaction's isolation level (1 READ COMMITTED, 2
+     * REPEATABLE READ, 3 SERIALIZABLE; 0 none) and whether a statement
+     * has run in it (SET TRANSACTION ISOLATION LEVEL comes before one). */
+    int isolation, txn_queried;
+    /* Serializable snapshot isolation (ssi.c): the serializable
+     * transactions running or committed that a running one may still
+     * depend on, the running transaction's (ssi), the clock their starts
+     * and commits read, and a read that doomed the running one, acted on
+     * when its statement ends. */
+    ds_vec_t ssi_xacts, ssi_spare;
+    int ssi_ready, ssi_doom;
+    unsigned long ssi_clock;
+    struct db_ssi_xact *ssi;
     /* db_set_group_commit: commits that would sync leave it owed, for
      * db_sync to pay once for all of them. */
     int group_commit, sync_owed;
@@ -2065,6 +2098,9 @@ struct db_stmt {
     size_t point_row;
     int integer_point_api;
     size_t *point_columns; /* output slots for a single exact primary-key probe */
+    /* SERIALIZABLE (ssi.c): the key the table's probe read, when one did. */
+    int ssi_keyed;
+    unsigned long ssi_list, ssi_hash;
     int group_all, empty_group, order_all;
     int star, if_not_exists, no_data, default_values, skip_conflict;
     int temporary, on_commit_delete;   /* CREATE ... TEMPORARY TABLE, ON COMMIT DELETE ROWS. */
@@ -2269,6 +2305,11 @@ struct db_stmt {
     db_unique_t *unique_probe;     /* or this UNIQUE map's. */
     db_expr_t **index_keys;        /* The equal values, in key column order. */
     size_t *index_slots, index_capacity;
+    /* A bitmap OR (plan.c, db.c): WHERE's disjunction over indexed
+     * columns, each term's rows from its index, their union read in slot
+     * order with the WHERE checked again. */
+    struct db_bitmap_term *bitmap_terms;
+    size_t bitmap_count;
     unsigned long table_version;   /* Layout of the bound table at compile time. */
     size_t nulled_keys;            /* Grouping keys this grouping set leaves out. */
     db_value_t *null_keys;         /* All keys left out: one global group of NULL keys. */
@@ -3447,6 +3488,25 @@ void db_snapshot_close(db_t *db);
 int db_snapshot_keep(db_t *db, unsigned long serial);
 db_status_t db_snapshot_conflicts(db_t *db, size_t mark);
 db_status_t db_snapshot_rebase(db_t *db);
+/* Serializable snapshot isolation (ssi.c). */
+typedef struct db_ssi_xact db_ssi_xact_t;
+#define DB_SSI_PRIMARY 1UL             /* A key list: the INTEGER primary key's. */
+int db_ssi_wanted(const db_t *db);
+db_status_t db_ssi_begin(db_t *db, int pending);
+void db_ssi_end(db_t *db, int committed);
+void db_ssi_settle(db_t *db);
+void db_ssi_abort(db_t *db, db_ssi_xact_t *x);
+void db_ssi_close(db_t *db);
+int db_ssi_others(const db_t *db);
+int db_ssi_table(const db_table_t *t);
+unsigned long db_ssi_list(const size_t *columns, size_t count);
+void db_ssi_read_table(db_t *db, const db_table_t *t);
+void db_ssi_read_key(db_t *db, const db_table_t *t, unsigned long list, unsigned long hash);
+void db_ssi_read_primary(db_t *db, const db_table_t *t, const db_value_t *value);
+void db_ssi_writes(db_t *db, size_t mark);
+db_status_t db_ssi_precommit(db_t *db);
+db_status_t db_ssi_doomed(db_t *db);
+const char *db_isolation_name(int level);
 /* A session's temporary tables leave the catalog with it (db.c). */
 void db_drop_temporary(db_t *db, unsigned long temp_id);
 /* Statistics and the join order (analyze.c). */

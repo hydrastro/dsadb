@@ -113,7 +113,7 @@ def rules():
     same(db, "SHOW FULL FIELDS IN v", [("id", "integer", "YES", None, None, None, None)])
     same(db, "SHOW INDEXES FROM t", [("t_name_key", "YES", "name", 1), ("ti", "NO", "price", 1)])
     same(db, "SHOW search_path", [("public",)])
-    same(db, "SHOW TRANSACTION ISOLATION LEVEL", [("serializable",)])
+    same(db, "SHOW TRANSACTION ISOLATION LEVEL", [("read committed",)])
     fails(db, "DESCRIBE nope", "42P01")
     fails(db, "SHOW COLUMNS FROM ti", "42P01")
     fails(db, "SHOW nonsense", "42601")

@@ -5587,7 +5587,18 @@ static void test_scheduler_faults(void)
 {
     static const char *const modes[] = {
         "SET concurrency_control = pessimistic", "SET concurrency_control = optimistic",
-        "SET concurrency_control = 'adaptive(hot=1)'", "SET concurrency_control = pessimistic"
+        "SET concurrency_control = 'adaptive(hot=1)'", "SET concurrency_control = pessimistic",
+        "SET max_pred_locks_per_relation = 3"
+    };
+    /* The fifth: two SERIALIZABLE transactions whose reads and writes
+     * cross (ssi.c): key and table holds, edges, a pivot's COMMIT. */
+    static const char *const serial_steps[] = {
+        "BEGIN ISOLATION LEVEL SERIALIZABLE", "SELECT v FROM acct WHERE id = 3", "SELECT v FROM acct WHERE k = 'k4'",
+        "SELECT count(*) FROM acct WHERE v > 0", "*b", "BEGIN ISOLATION LEVEL SERIALIZABLE",
+        "SELECT sum(v) FROM acct WHERE id BETWEEN 1 AND 10", "SELECT v FROM acct WHERE id IN (7, 8, 9, 11)",
+        "UPDATE acct SET v = v + 1 WHERE id = 3",
+        "INSERT INTO acct SELECT x, 'n' || CAST(x AS TEXT), 0 FROM generate_series(1000, 1020) AS s(x)",
+        "*a", "UPDATE acct SET v = v + 1 WHERE id = 5", "COMMIT", "*b", "SELECT v FROM acct WHERE id = 5", "COMMIT"
     };
     /* The last mode: a REPEATABLE READ snapshot while b commits, then its
      * reads, writes and commit onto the later rows. */
@@ -5628,15 +5639,18 @@ static void test_scheduler_faults(void)
         CHECK(db_session_use(db, b) == DB_OK);
         execute(db, modes[m]);
         for (nth = 1; nth < 4000; nth += 1 + nth / 16) {
-            size_t calls;
+            size_t calls, count;
+            const char *const *list;
             db_status_t status;
+            list = m == 3 ? snapshot_steps : m == 4 ? serial_steps : steps;
+            count = m == 3 ? sizeof(snapshot_steps) / sizeof(*snapshot_steps) :
+                    m == 4 ? sizeof(serial_steps) / sizeof(*serial_steps) : sizeof(steps) / sizeof(*steps);
             fault.calls = 0;
             fault.fail_at = nth;
             CHECK(db_session_use(db, a) == DB_OK || db_last_error(db)->code == DB_NOMEM);
-            for (i = 0; i < (m == 3 ? sizeof(snapshot_steps) / sizeof(*snapshot_steps) :
-                                 sizeof(steps) / sizeof(*steps)); i++) {
+            for (i = 0; i < count; i++) {
                 const char *step;
-                step = m == 3 ? snapshot_steps[i] : steps[i];
+                step = list[i];
                 if (step[0] == '*') {
                     status = db_session_use(db, step[1] == 'a' ? a : b);
                     CHECK(status == DB_OK || status == DB_NOMEM || status == DB_BUSY);

@@ -1,4 +1,4 @@
-# DSA DB 1.11.0
+# DSA DB 1.12.0
 
 An embedded relational database in strict C89, built on
 [hydrastro/dsa](https://github.com/hydrastro/dsa): one library that keeps
@@ -70,6 +70,124 @@ benchmark guide](bench/network/README.md).
 
 ## Features
 
+### SERIALIZABLE beside other sessions: serializable snapshot isolation
+
+```sql
+BEGIN ISOLATION LEVEL SERIALIZABLE;              -- or SET default_transaction_isolation = serializable
+SELECT count(*) FROM doctors WHERE on_call;      -- 2: one of them may go off call
+UPDATE doctors SET on_call = FALSE WHERE id = 1;
+COMMIT;   -- another did the same for doctor 2 and committed first: 40001, and the retry sees 1
+```
+
+A SERIALIZABLE transaction used to keep the whole database until it
+ended: every other session waited while it ran, and while its client
+thought between statements. It now runs beside them, as PostgreSQL's
+has since 9.1: on the snapshot REPEATABLE READ reads (the first updater
+wins, COMMIT puts its changes onto the latest rows), with its reads and
+writes watched for the dependencies snapshot isolation alone lets
+through (Cahill, Röhm and Fekete's serializable snapshot isolation, with
+Ports and Grittner's refinements; `src/ssi.c`).
+
+- What a serializable transaction reads, it holds: the key a primary-key,
+  unique-key or index lookup probed (a key it did not find, too), each
+  key of an IN list over the primary key, each row a primary-key join
+  probed; any other read holds the whole table. Past
+  `max_pred_locks_per_relation` keys of one table it holds the table.
+- What it writes, it holds too: each row's keys before and after, under
+  the table's primary key, unique keys and indexes.
+- Reading what a concurrent serializable transaction wrote, or writing
+  what one read, is a read-write antidependency: an edge from the reader
+  to the writer, which every equivalent serial order puts later.
+- Every schedule snapshot isolation allows but no serial order explains
+  has a pivot: a transaction with an edge in, and an edge out to one that
+  committed first (Fekete et al.). COMMIT fails such a pivot with 40001;
+  a read that would make a committed transaction one dooms the reader.
+  Write skew fails one of its two transactions, the second to commit,
+  not both; transactions over different keys never meet.
+- A committed transaction's holds stay until every transaction that ran
+  beside it has ended; a rolled back one's go at once. As in PostgreSQL,
+  only serializable transactions take part, and an autocommit statement
+  does when `default_transaction_isolation` is serializable.
+
+Three settings tune it: `serializable_isolation = exclusive` brings back
+the old way (others wait; none fails for a dependency),
+`max_pred_locks_per_relation` (256) trades kept keys for false
+conflicts, and `predicate_lock_map` picks which of DSA's seven hash maps
+keeps the holds. `default_transaction_isolation` is a setting now too
+(`SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL` sets it,
+and so does libpq's `options=-c ...` at connection), and `SHOW
+TRANSACTION ISOLATION LEVEL` reports the level in force: read committed
+unless set, where it used to answer serializable whatever ran.
+
+Through the server, pgbench ran a transfer between two random accounts
+of 100,000 (two reads, two updates) at SERIALIZABLE, retrying 40001
+(`--max-tries`); median transactions per second by clients:
+
+| SERIALIZABLE transfer | 1 | 4 | 16 |
+| --- | --- | --- | --- |
+| DSA DB 1.12 | 6,589 | 7,097 | 6,377 |
+| PostgreSQL 16 | 4,990 | 3,880 | 3,735 |
+| with 1 ms of client work between the reads and the writes: | | | |
+| DSA DB 1.12 | 675 | 2,359 | 4,634 |
+| DSA DB 1.12, `serializable_isolation = exclusive` (1.11's way) | 715 | 703 | 682 |
+| PostgreSQL 16 | 627 | 1,882 | 3,520 |
+
+The exclusive way cannot pass one transaction at a time, whatever the
+clients; beside each other, 16 clients ran 6.8 times as many, with 11 to
+17 retries in about 23,000 transactions. Watching costs a lone session
+about 0.6 µs per transaction (a point read and update: 1.9 to 2.1 µs,
+exclusive 1.3 to 1.5); a 50,000-row update holds its table after 256
+rows and costs no more than the others.
+
+`tests/serializable.py` runs the anomalies (write skew, which REPEATABLE
+READ lets both commit; the read-only anomaly of a deposit, a withdrawal
+and a report; a reader doomed by a committed pivot; phantoms; keys
+inserted that another read as missing; a rolled back transaction's
+edges), the precision cases (different primary, unique, index and IN
+keys all commit), escalation, autocommit statements, the exclusive way
+and the levels reported; then random rounds of sessions running
+serializable transactions and autocommit statements of point, IN, index,
+range and full reads and updates, each update writing a new version: the
+committed transactions' dependency graph (write-write along each row's
+versions, write-read, read-write to the next version) must have no
+cycle. The same rounds under REPEATABLE READ made cycles in 10 of 20.
+`test_db.c` fails every allocation of two crossing serializable
+transactions and checks nothing leaks; through the server, write skew
+fails one of two psycopg connections, and four threads that each take a
+doctor off call while another is on, retrying on 40001, never leave
+nobody on call.
+
+### Bitmap OR scans: disjunctions over indexes
+
+```sql
+SELECT * FROM orders WHERE customer = 42 OR referrer = 42;   -- two indexes, no scan
+EXPLAIN SELECT * FROM t WHERE a IN (1, 2) OR b BETWEEN 10 AND 12 OR id = 7;
+--   ... BITMAP OR USING INDEX ta, INDEX tb, INTEGER PRIMARY KEY
+```
+
+A WHERE, or one of its conjuncts, that is a disjunction of terms an index
+answers (`column = value`, `IN (values)`, `<`, `<=`, `>`, `>=`,
+`BETWEEN`) used to scan every row: no single index answers an OR. Each
+term's rows now come from its own index (the INTEGER primary key's
+keymap or key order, a one-column UNIQUE map, an index's hash chains or
+ordered view) into a roaring bitmap from DSA; the union is read in slot
+order and the WHERE checked again on each row. Up to 64 terms; a term
+its index cannot answer for the values given (another type, a
+collation), or a union past half the table, leaves the scan to read
+every row. On a million rows with indexes on `a` and `b` (median through
+Python, the same rows from all three):
+
+| WHERE | 1.11 | 1.12 | SQLite |
+| --- | --- | --- | --- |
+| `a = 5 OR b = 7` (17 rows) | 29.9 ms | 0.004 ms | 0.005 ms |
+| `a IN (1, 2, 3) OR b BETWEEN 10 AND 12` (54) | 55.6 ms | 0.008 ms | 0.016 ms |
+| `a = 5 OR b = 7 ORDER BY id` | 32.1 ms | 0.004 ms | 0.005 ms |
+| `id = 77 OR a = 9 OR b < 3` (40) | 37.5 ms | 0.004 ms | 0.003 ms |
+
+`tests/bitmaps.py` builds random tables and disjunctions and compares
+every result with a scan's (`(...) IS TRUE`), then runs UPDATE and
+DELETE through them against a twin table.
+
 ### REPEATABLE READ beside other sessions: snapshot isolation
 
 ```sql
@@ -80,8 +198,8 @@ COMMIT;
 ```
 
 A REPEATABLE READ transaction used to keep the whole database until it
-ended, as SERIALIZABLE still does: a long report, or a consistent copy,
-held every writer. It now runs beside the other sessions under snapshot
+ended, as SERIALIZABLE did until 1.12: a long report, or a consistent
+copy, held every writer. It now runs beside the other sessions under snapshot
 isolation, PostgreSQL's REPEATABLE READ. Its snapshot is the number of
 commits when it began; while snapshots are open, each commit's journal
 stays in a history with its undo, and when a transaction with a snapshot
@@ -104,7 +222,7 @@ run inside a snapshot that hides commits.
 `tests/snapshots.py` runs fixed cases (repeatable rows and sums, no
 phantoms, the first updater, a key taken at COMMIT, ROLLBACK, snapshots
 of different ages, a freed session, a schema change waiting, SERIALIZABLE
-still serial, foreign keys), then random rounds of sessions moving
+beside it or exclusive, foreign keys), then random rounds of sessions moving
 amounts between accounts under both levels: each REPEATABLE READ read
 gets the same rows summing to zero, no increment is lost, and a reopened
 live database gives back the same rows; `test_db.c` fails every
@@ -465,17 +583,19 @@ A statement outside a transaction that writes beside parked ones runs in
 a transaction of its own, so it can be checked and undone.
 
 Some transactions keep the database until they end, the other sessions
-waiting (`db_session_use` fails with DB_BUSY): REPEATABLE READ and
-SERIALIZABLE ones (`BEGIN ISOLATION LEVEL ...`), which see no other
-commit; one that changed the schema, ran `LOCK TABLE`, or wrote a table
-that foreign keys or WITHOUT OVERLAPS keys involve; one of more than
-1,024 rows; one with an open cursor; any in a database with assertions.
+waiting (`db_session_use` fails with DB_BUSY): a SERIALIZABLE one under
+`serializable_isolation = exclusive`; one that changed the schema, ran
+`LOCK TABLE`, or wrote a table that foreign keys or WITHOUT OVERLAPS
+keys involve; one of more than 1,024 rows; one with an open cursor; any
+in a database with assertions.
 While transactions are parked, statements that change the schema wait
 for them. A transaction whose changes could not come back (a key taken
 meanwhile, which the holds prevent) is doomed: its statements fail with
 40001 until ROLLBACK. REPEATABLE READ runs beside them too ([snapshot
-isolation](#repeatable-read-beside-other-sessions-snapshot-isolation));
-SERIALIZABLE keeps the database. That is the default scheduler; `concurrency_control`
+isolation](#repeatable-read-beside-other-sessions-snapshot-isolation)),
+and so does SERIALIZABLE ([serializable snapshot
+isolation](#serializable-beside-other-sessions-serializable-snapshot-isolation)).
+That is the default scheduler; `concurrency_control`
 chooses an optimistic or adaptive one, and `deadlock_policy` what a
 statement that meets a lock does ([schedulers](#choose-your-scheduler-pessimistic-optimistic-or-adaptive)).
 
@@ -599,9 +719,13 @@ default (see [Transactions side by
 side](#transactions-side-by-side-read-committed)): a statement that needs
 a row another open block wrote waits for that block's end, a deadlock
 fails one of the two (40P01), and a simple query whose second statement
-waits resumes there. A SERIALIZABLE or REPEATABLE READ block, one that
-changed the schema, and a connection reading a result it suspended hold
-the database until they end; `--idle-transaction-timeout MS` rolls back
+waits resumes there. REPEATABLE READ and SERIALIZABLE blocks run beside
+the others on snapshots ([serializable](#serializable-beside-other-sessions-serializable-snapshot-isolation)).
+A block that changed the schema, a SERIALIZABLE one under
+`serializable_isolation = exclusive`, and a connection reading a result
+it suspended hold the database until they end; settings a connection
+names at startup (libpq's `options=-c name=value`, or a setting's name,
+as asyncpg's `server_settings` send them) are SET in its session; `--idle-transaction-timeout MS` rolls back
 and closes a connection that idles in a block. Commits run with their sync
 owed (`db_set_group_commit`) and one `db_sync` pays for all the commits
 of a round, whose replies wait for it: group commit. `--auth
@@ -686,6 +810,10 @@ with `-DDSADB_DEFAULT_<NAME>=value` (a structure's as a string:
 | `hll_precision` | 12 | approx_count_distinct's sketch: 2^p one-byte registers per group (4 to 16), error about 1.04 / sqrt(2^p) |
 | `join_collapse_limit` | 8 | a SELECT of up to this many base tables joined by inner and comma joins takes them in the order that costs least ([statistics](#statistics-and-the-cost-based-join-order)); 1: as written |
 | `default_statistics_target` | 100 | ANALYZE samples 300 times this many rows and keeps up to this many most common values and histogram buckets per column |
+| `default_transaction_isolation` | read committed | the level of a transaction that names none, and of an autocommit statement: read uncommitted, read committed, repeatable read or serializable |
+| `serializable_isolation` | ssi | how SERIALIZABLE runs: ssi, beside the others with its dependencies watched ([serializable](#serializable-beside-other-sessions-serializable-snapshot-isolation)); exclusive, keeping the database until it ends |
+| `max_pred_locks_per_relation` | 256 | SERIALIZABLE: past this many keys of one table read or rows written, the whole table is held |
+| `predicate_lock_map` | swiss | the map a SERIALIZABLE transaction keeps its holds in: any of the seven |
 
 With synchronous_commit off a one-row commit through the Python module
 took 15 µs at the median (on: 53 to 64 µs, the fsync's). `db_sync`
@@ -3146,10 +3274,11 @@ microseconds) and EPOCH (exact DECIMAL seconds since 1970-01-01). CAST to
 `VARCHAR(n)` keeps the first n characters and `CHAR(n)` also pads, as SQL
 specifies for casts; CAST to VARCHAR without a length is unbounded.
 `START TRANSACTION`/`BEGIN` and `SET TRANSACTION` accept isolation levels
-(every level runs serializable, one writer at a time), `READ ONLY` (writes
-and DDL are refused until COMMIT or ROLLBACK), `READ WRITE` and `[NOT]
-DEFERRABLE`; SET TRANSACTION must come before the transaction's first
-change.
+(read committed, repeatable read and serializable run as PostgreSQL's
+do, see [Features](#features)), `READ ONLY` (writes and DDL are refused
+until COMMIT or ROLLBACK), `READ WRITE` and `[NOT] DEFERRABLE`, apart by
+commas or spaces; SET TRANSACTION must come before the transaction's
+first change, and its isolation level before its first query.
 
 ### Indexes
 

@@ -100,8 +100,10 @@ def session_characteristics():
     db.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")
     db.execute("INSERT INTO t VALUES (3)")
     assert db.execute("SELECT a FROM t ORDER BY a") == [(1,), (2,), (3,)]
-    # Only the access mode is remembered; isolation levels are all serializable.
+    # The isolation level is remembered too: default_transaction_isolation.
+    assert db.execute("SHOW default_transaction_isolation") == [("serializable",)]
     db.execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED")
+    assert db.execute("SHOW default_transaction_isolation") == [("read committed",)]
     db.execute("INSERT INTO t VALUES (4)")
     # SET TRANSACTION outside a transaction sets the next one's mode (17.2):
     # an explicit one, or the next autocommit statement.

@@ -32,6 +32,15 @@
 #ifndef DSADB_DEFAULT_STATISTICS_TARGET
 #define DSADB_DEFAULT_STATISTICS_TARGET 100
 #endif
+#ifndef DSADB_DEFAULT_TRANSACTION_ISOLATION
+#define DSADB_DEFAULT_TRANSACTION_ISOLATION 1
+#endif
+#ifndef DSADB_DEFAULT_SERIALIZABLE_ISOLATION
+#define DSADB_DEFAULT_SERIALIZABLE_ISOLATION 0
+#endif
+#ifndef DSADB_DEFAULT_PRED_LOCKS
+#define DSADB_DEFAULT_PRED_LOCKS 256
+#endif
 #ifndef DSADB_DEFAULT_COLUMNAR_SCANS
 #define DSADB_DEFAULT_COLUMNAR_SCANS 1
 #endif
@@ -63,6 +72,10 @@
 #define DSADB_DEFAULT_DISTINCT_MAP "swiss"
 #endif
 
+#ifndef DSADB_DEFAULT_PRED_LOCK_MAP
+#define DSADB_DEFAULT_PRED_LOCK_MAP "swiss"
+#endif
+
 #ifndef DSADB_DEFAULT_CONCURRENCY_CONTROL
 #define DSADB_DEFAULT_CONCURRENCY_CONTROL "pessimistic"
 #endif
@@ -77,6 +90,7 @@
 #define SETTING_ORDER 4            /* An ordered view's spec. */
 #define SETTING_SCHEDULER 5        /* concurrency_control's. */
 #define SETTING_DEADLOCK 6         /* deadlock_policy's. */
+#define SETTING_CHOICE 7           /* One of choices, by number. */
 
 typedef struct setting_def {
     const char *name;
@@ -85,6 +99,17 @@ typedef struct setting_def {
     const char *description;
     const char *initial_spec;      /* The spec kinds' default. */
 } setting_def_t;
+
+static const char *const isolation_names[] = {
+    "read uncommitted", "read committed", "repeatable read", "serializable", NULL
+};
+static const char *const serializable_names[] = { "ssi", "exclusive", NULL };
+
+/* SETTING_CHOICE's names, NULL ending them. */
+static const char *const *choices(int which)
+{
+    return which == DB_SETTING_DEFAULT_ISOLATION ? isolation_names : serializable_names;
+}
 
 static const setting_def_t settings[DB_SETTING_COUNT] = {
     { "synchronous_commit", SETTING_BOOL, 0, 1, DSADB_DEFAULT_SYNCHRONOUS_COMMIT,
@@ -149,7 +174,21 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       NULL },
     { "default_statistics_target", SETTING_INT, 1, 10000, DSADB_DEFAULT_STATISTICS_TARGET,
       "ANALYZE reads up to 300 times this many rows of a table and keeps up to this many most common values "
-      "and histogram buckets per column", NULL }
+      "and histogram buckets per column", NULL },
+    { "default_transaction_isolation", SETTING_CHOICE, 0, 3, DSADB_DEFAULT_TRANSACTION_ISOLATION,
+      "the isolation level of a transaction that names none, and of a statement outside one: read uncommitted "
+      "and read committed read other sessions' commits at each statement, repeatable read a snapshot, "
+      "serializable a snapshot whose read-write dependencies are watched (serializable_isolation)", NULL },
+    { "serializable_isolation", SETTING_CHOICE, 0, 1, DSADB_DEFAULT_SERIALIZABLE_ISOLATION,
+      "how a SERIALIZABLE transaction of this session runs: ssi (beside other sessions on a snapshot; one "
+      "whose reads and writes would close a cycle of dependencies fails with 40001) or exclusive (it keeps "
+      "the database until it ends: others wait, none fails for it)", NULL },
+    { "max_pred_locks_per_relation", SETTING_INT, 1, 1000000L, DSADB_DEFAULT_PRED_LOCKS,
+      "SERIALIZABLE: past this many keys of one table read, or rows written, a transaction holds the whole "
+      "table instead (less to keep, more false conflicts)", NULL },
+    { "predicate_lock_map", SETTING_MAP, 0, 0, 0,
+      "the hash map a SERIALIZABLE transaction keeps the keys and tables it read and wrote in: any map kind",
+      DSADB_DEFAULT_PRED_LOCK_MAP }
 };
 
 static int spec_kind(int kind)
@@ -236,7 +275,7 @@ int db_setting_is_spec(int which)
 const char *db_setting_type(int which)
 {
     return settings[which].kind == SETTING_BOOL ? "bool" : settings[which].kind == SETTING_INT ? "integer" :
-           "string";
+           settings[which].kind == SETTING_CHOICE ? "enum" : "string";
 }
 
 /* pg_settings' category. */
@@ -245,9 +284,11 @@ const char *db_setting_category(int which)
     switch (which) {
     case DB_SETTING_SYNCHRONOUS_COMMIT: case DB_SETTING_CHECKPOINT_PAGES: case DB_SETTING_WAL_WRITER_DELAY:
         return "Write-Ahead Log";
-    case DB_SETTING_STATEMENT_TIMEOUT: return "Client Connection Defaults / Statement Behavior";
+    case DB_SETTING_STATEMENT_TIMEOUT: case DB_SETTING_DEFAULT_ISOLATION:
+        return "Client Connection Defaults / Statement Behavior";
     case DB_SETTING_TRACK_STATEMENTS: return "Statistics / Cumulative Query and Index Statistics";
     case DB_SETTING_CONCURRENCY_CONTROL: case DB_SETTING_DEADLOCK_POLICY: case DB_SETTING_LOCK_TIMEOUT:
+    case DB_SETTING_SERIALIZABLE_ISOLATION: case DB_SETTING_PRED_LOCKS: case DB_SETTING_PRED_LOCK_MAP:
         return "Lock Management";
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:
     case DB_SETTING_DISTINCT_MAP:
@@ -268,6 +309,14 @@ int db_setting_parse(int which, const char *text, size_t size, long *out)
     while (size && isspace((unsigned char)*text)) text++, size--;
     while (size && isspace((unsigned char)text[size - 1])) size--;
     if (spec_kind(d->kind)) return spec_parse(d, text, size, out);
+    if (d->kind == SETTING_CHOICE) {
+        for (i = 0; choices(which)[i]; i++)
+            if (same_name(text, choices(which)[i], size)) {
+                *out = (long)i;
+                return 1;
+            }
+        return 0;
+    }
     if (d->kind == SETTING_BOOL) {
         if (same_name(text, "on", size) || same_name(text, "true", size) || same_name(text, "yes", size) ||
             same_name(text, "1", size)) *out = 1;
@@ -303,6 +352,11 @@ void db_setting_text(const db_t *db, int which, char *out, size_t room)
     }
     if (spec_kind(settings[which].kind)) {
         db_map_spec_text(db->settings[which], out, room);
+        return;
+    }
+    if (settings[which].kind == SETTING_CHOICE && room) {
+        strncpy(out, choices(which)[db->settings[which]], room);
+        out[room - 1] = '\0';
         return;
     }
     if (settings[which].kind == SETTING_BOOL) {
@@ -362,8 +416,12 @@ void db_setting_assign(db_t *db, int which, long value, int local)
 void db_settings_end(db_t *db, int committed)
 {
     int i;
-    /* Every transaction ends here: its snapshot, if it had one, too. */
+    /* Every transaction ends here: its snapshot, if it had one, and its
+     * watch as a serializable one (ssi.c), too. */
     db_snapshot_end(db);
+    db_ssi_end(db, committed);
+    db->isolation = 0;
+    db->txn_queried = 0;
     if (!db->settings_changed) return;
     for (i = 0; i < DB_SETTING_COUNT; i++)
         if (db->settings_changed & (1UL << i))
@@ -377,7 +435,6 @@ static const char *const reports[][2] = {
     { "server_version", "16.0" }, { "server_version_num", "160000" }, { "server_encoding", "UTF8" },
     { "client_encoding", "UTF8" }, { "datestyle", "ISO, MDY" }, { "intervalstyle", "postgres" },
     { "timezone", "UTC" }, { "integer_datetimes", "on" }, { "max_identifier_length", "63" },
-    { "transaction_isolation", "serializable" }, { "default_transaction_isolation", "serializable" },
     { "transaction_read_only", "off" }, { "default_transaction_read_only", "off" }, { "lc_collate", "C" },
     { "lc_ctype", "C" }, { "is_superuser", "on" }, { "application_name", "" }, { "search_path", "public" },
     { "extra_float_digits", "1" }, { "block_size", "4096" }, { "max_connections", "1000" }
@@ -388,6 +445,12 @@ static const char *const reports[][2] = {
 const char *db_setting_report(const db_t *db, const char *name, size_t size, char *buffer)
 {
     size_t i;
+    /* The open transaction's level; outside one, the next one's. */
+    if (same_name(name, "transaction_isolation", size)) {
+        if (db->transaction && db->isolation) return db_isolation_name(db->isolation);
+        if (db->next_isolation) return db_isolation_name(db->next_isolation);
+        return db_isolation_name((int)db->settings[DB_SETTING_DEFAULT_ISOLATION]);
+    }
     if (same_name(name, "standard_conforming_strings", size))
         return db->text_mode & DB_TEXT_BACKSLASH ? "off" : "on";
     if (same_name(name, "timezone", size) && db->session_zone) {

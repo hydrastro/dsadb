@@ -252,6 +252,9 @@ db_status_t db_close(db_t *db)
     db_undo_to(db, 0);
     db_snapshot_close(db);
     db_sessions_close(db);
+    /* After the sessions: a parked serializable transaction's goes with
+     * its session first. */
+    db_ssi_close(db);
     /* A clean close logs exact sequence states, so reopening does not skip
      * the unused part of a reservation. Failure only leaves that gap. */
     if (db->live && !db->uncertain && !db->read_store) {
@@ -6774,6 +6777,8 @@ static void probe_membership(db_stmt_t *s)
         s->probe_values = (db_value_t *)db_arena_alloc(s, s->probe_keys * sizeof(db_value_t));
     for (i = 0; i < s->probe_keys; i++) {
         v = bound_value(s, s->probe_list[i]);
+        /* SERIALIZABLE holds each key listed (ssi.c). */
+        if (s->db->ssi && !s->probe_row_id) db_ssi_read_primary(s->db, s->table, &v);
         slot = probe_slot(s, &v);
         if (slot == DB_NONE) continue;
         s->probe_slots[s->probe_count++] = slot;
@@ -6782,6 +6787,7 @@ static void probe_membership(db_stmt_t *s)
     if (s->probe_value_count > 1)
         qsort(s->probe_values, s->probe_value_count, sizeof(db_value_t), compare_probe_values);
     unique_slots(s);
+    if (s->db->ssi && !s->probe_row_id) s->ssi_keyed = 2;
 }
 
 /* Delay until first fetch so LIMIT 0 and empty inputs never evaluate the
@@ -7169,12 +7175,21 @@ static db_status_t probe_index(db_stmt_t *s)
     }
     s->probe_slots = s->index_slots;
     s->range_active = 1;
+    /* SERIALIZABLE holds the key probed (a NULL in it reads no row). */
+    s->ssi_keyed = 2;
     for (i = 0; i < count; i++) if (key[i].type == DB_NULL) return DB_OK;
+    s->ssi_keyed = 0;
+    if (s->db->ssi && !(s->unique_probe && s->unique_probe->collated)) {
+        s->ssi_keyed = 1;
+        s->ssi_list = db_ssi_list(columns, count);
+        s->ssi_hash = db_tuple_hash(key, count);
+    }
     if (s->unique_probe) {
         /* The map finds keys under the columns' collations, no other. */
         for (i = 0; i < count; i++)
             if (db_collation_tag(&key[i]) && (db_collation_tag(&key[i]) & 0x7F) != s->unique_probe->collations[i]) {
                 s->range_active = 0;
+                s->ssi_keyed = 0;
                 return DB_OK;
             }
         db_unique_tag(s->unique_probe, key);
@@ -7195,6 +7210,157 @@ static db_status_t probe_index(db_stmt_t *s)
     }
     s->probe_count = n;
     if (n > 1) qsort(s->index_slots, n, sizeof(size_t), compare_slots);
+    return DB_OK;
+}
+
+/* A bitmap OR (plan.c): each term's slots into a roaring bitmap from
+ * DSA, then the union in slot order; the scan reads those rows and checks
+ * the WHERE again. A term its index cannot answer for these values (a
+ * type it does not hold, a collation), or a union past half the rows,
+ * leaves the scan to read every row. */
+static db_status_t bitmap_add(ds_roaring_t *bits, size_t slot, int *usable)
+{
+    ds_status_t rc;
+    if (slot > 0xffffffffUL) {
+        *usable = 0;
+        return DB_OK;
+    }
+    rc = ds_roaring_add(bits, (unsigned long)slot);
+    return rc == DS_OK || rc == DS_EXISTS ? DB_OK : DB_NOMEM;
+}
+
+static db_status_t probe_bitmap(db_stmt_t *s)
+{
+    ds_roaring_t bits;
+    db_table_t *t;
+    size_t k, i, n, first, end, live, capacity, *found;
+    unsigned long card, x, value;
+    int usable;
+    db_status_t status;
+    t = s->table;
+    s->range_active = s->probe_exact = 0;
+    s->probe_count = 0;
+    live = ds_vec_size(&t->rows) - t->holes;
+    ds_roaring_init(&bits, &s->db->context);
+    found = NULL;
+    capacity = 0;
+    usable = 1;
+    status = DB_OK;
+    for (k = 0; k < s->bitmap_count && usable && status == DB_OK; k++) {
+        const db_bitmap_term_t *term;
+        db_value_t lo, hi;
+        term = &s->bitmap_terms[k];
+        if (!term->range) {
+            for (i = 0; i < term->key_count && usable && status == DB_OK; i++) {
+                db_value_t v;
+                v = bound_value(s, term->keys[i]);
+                if (v.type == DB_NULL) continue;
+                if (!db_index_key_usable(t, &term->column, 1, &v)) {
+                    usable = 0;
+                    break;
+                }
+                if (term->primary) {
+                    db_key_t key;
+                    size_t *slot;
+                    if (v.type != DB_INTEGER && v.type != DB_BIGINT) {
+                        usable = 0;
+                        break;
+                    }
+                    if (!db_primary_key(&v, &key)) continue;
+                    slot = db_keymap_get(&t->index, &key);
+                    if (slot) status = bitmap_add(&bits, *slot, &usable);
+                } else if (term->unique) {
+                    const size_t *slot;
+                    if (db_collation_tag(&v)) {
+                        usable = 0;
+                        break;
+                    }
+                    db_unique_tag(term->unique, &v);
+                    slot = (const size_t *)db_map_get(&term->unique->map, &v);
+                    if (slot) status = bitmap_add(&bits, *slot, &usable);
+                } else {
+                    size_t j;
+                    n = db_index_find(term->index, t, &v, found, capacity);
+                    if (n > capacity) {
+                        db_free(s->db, found);
+                        capacity = n * 2;
+                        found = (size_t *)db_alloc(s->db, capacity * sizeof(size_t));
+                        if (!found) {
+                            status = db_alloc_error(s->db);
+                            break;
+                        }
+                        n = db_index_find(term->index, t, &v, found, capacity);
+                    }
+                    for (j = 0; j < n && status == DB_OK; j++) status = bitmap_add(&bits, found[j], &usable);
+                }
+            }
+        } else {
+            db_value_clear(&lo);
+            db_value_clear(&hi);
+            if (term->low) lo = bound_value(s, term->low);
+            if (term->high) hi = bound_value(s, term->high);
+            if ((term->low && lo.type == DB_NULL) || (term->high && hi.type == DB_NULL)) continue;
+            if ((term->low && !db_index_key_usable(t, &term->column, 1, &lo)) ||
+                (term->high && !db_index_key_usable(t, &term->column, 1, &hi))) {
+                usable = 0;
+                break;
+            }
+            if (term->primary) {
+                const db_key_t *keys;
+                size_t *slot;
+                if ((term->low && lo.type != DB_INTEGER && lo.type != DB_BIGINT) ||
+                    (term->high && hi.type != DB_INTEGER && hi.type != DB_BIGINT) ||
+                    db_key_order_ready(s->db, t) != DB_OK) {
+                    db_clear_error(s->db);
+                    usable = 0;
+                    break;
+                }
+                first = term->low ? db_key_order_find(t, &lo, term->low_open, 0) : 0;
+                end = term->high ? db_key_order_find(t, &hi, term->high_open, 1) : ds_vec_size(&t->key_order->keys);
+                keys = (const db_key_t *)ds_vec_data(&t->key_order->keys);
+                for (i = first; i < end && status == DB_OK && usable; i++) {
+                    slot = db_keymap_get(&t->index, &keys[i]);
+                    if (slot) status = bitmap_add(&bits, *slot, &usable);
+                }
+            } else {
+                size_t j, count;
+                status = db_index_order_ready(s->db, t, term->index);
+                if (status != DB_OK) break;
+                first = term->low ? db_index_order_find(term->index, &lo, term->low_open, 0) : 0;
+                end = term->high ? db_index_order_find(term->index, &hi, term->high_open, 1) :
+                      db_index_order_size(term->index);
+                count = 0;
+                if (first < end) status = db_index_order_slots(s->db, t, term->index, first, end, &found, &capacity, &count);
+                for (j = 0; j < count && status == DB_OK; j++) status = bitmap_add(&bits, found[j], &usable);
+            }
+        }
+        if (ds_roaring_cardinality(&bits) > live / 2) usable = 0;
+    }
+    db_free(s->db, found);
+    if (status == DB_NOMEM) status = db_alloc_error(s->db);
+    if (status != DB_OK || !usable) {
+        ds_roaring_destroy(&bits);
+        return status;
+    }
+    card = ds_roaring_cardinality(&bits);
+    if (card > s->index_capacity || !s->index_slots) {
+        db_free(s->db, s->index_slots);
+        s->index_capacity = card ? (size_t)card : 1;
+        s->index_slots = (size_t *)db_alloc(s->db, s->index_capacity * sizeof(size_t));
+        if (!s->index_slots) {
+            s->index_capacity = 0;
+            ds_roaring_destroy(&bits);
+            return db_alloc_error(s->db);
+        }
+    }
+    for (i = 0, x = 0; i < (size_t)card && ds_roaring_next(&bits, x, &value) == DS_OK; i++) {
+        s->index_slots[i] = (size_t)value;
+        x = value + 1;
+    }
+    ds_roaring_destroy(&bits);
+    s->probe_slots = s->index_slots;
+    s->probe_count = i;
+    s->range_active = 1;
     return DB_OK;
 }
 
@@ -7759,6 +7925,11 @@ static db_status_t execute_statement(db_stmt_t *stmt)
             return db_fail(stmt->db, DB_STATE, 0, "table columns changed; prepare again");
         key = bound_value(stmt, stmt->lookup);
         stmt->point_row = resident_point_slot(stmt, &key);
+        if (stmt->db->transaction) stmt->db->txn_queried = 1;
+        if (stmt->db->ssi) {
+            if (stmt->lookup_row_id) db_ssi_read_table(stmt->db, stmt->table);
+            else db_ssi_read_primary(stmt->db, stmt->table, &key);
+        }
         stmt->db->readers++;
         stmt->read_guard = 1;
         stmt->state = ST_RUNNING;
@@ -7809,6 +7980,18 @@ static int writes_rows(const db_stmt_t *stmt)
     return stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE || stmt->kind == ST_MERGE;
 }
 
+/* An autocommit statement whose level is SERIALIZABLE (the next
+ * transaction's, else default_transaction_isolation) while serializable
+ * transactions run beside it (ssi.c): reads and writes of rows only. */
+static int autocommit_serializable(db_t *db, const db_stmt_t *stmt)
+{
+    int level;
+    if (!db->ssi_ready || !ds_vec_size(&db->ssi_xacts) || !db_ssi_wanted(db)) return 0;
+    if (stmt->kind != ST_SELECT && stmt->kind != ST_COPY_OUT && !writes_rows(stmt)) return 0;
+    level = db->next_isolation ? db->next_isolation : (int)db->settings[DB_SETTING_DEFAULT_ISOLATION];
+    return level >= 3;
+}
+
 /* A transaction whose changes could not return after it parked
  * (concurrency.c): ROLLBACK ends it; COMMIT ends it as a rollback, with
  * the error; anything else fails. DB_DONE: ROLLBACK, to run. */
@@ -7837,6 +8020,9 @@ static db_status_t doomed_statement(db_stmt_t *stmt)
                          reason == DB_DOOM_SNAPSHOT ?
                          "could not serialize access: a commit its snapshot cannot see past (a schema change, or "
                          "history past its limit) ended the snapshot (REPEATABLE READ); the transaction must roll back" :
+                         reason == DB_DOOM_SERIAL ?
+                         "could not serialize access due to read/write dependencies among transactions "
+                         "(SERIALIZABLE); the transaction must roll back" :
                          "could not serialize access due to concurrent update; the transaction must roll back");
 }
 
@@ -7907,6 +8093,15 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     db_t *db;
     if (!stmt) return execute_statement(stmt);
     db = stmt->db;
+    if (!db->execute_depth) {
+        /* SERIALIZABLE (ssi.c): an autocommit read's watch ends here; a
+         * read that doomed the transaction takes it out. */
+        db_ssi_settle(db);
+        if (db->ssi_doom) {
+            (void)db_ssi_doomed(db);
+            db_clear_error(db);
+        }
+    }
     /* Beside other sessions' parked transactions (concurrency.c). */
     if (db->transaction && db->doomed && !db->execute_depth) {
         status = doomed_statement(stmt);
@@ -7944,6 +8139,17 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     /* A write beside parked transactions runs in a transaction of its
      * own, so a conflict can undo it. */
     implicit = db->parked && !db->execute_depth && writes_rows(stmt) && begin_implicit(db);
+    /* A serializable statement outside a transaction beside serializable
+     * transactions: watched too, a write as a transaction of its own. */
+    if (!db->execute_depth && !db->ssi && (implicit || !db->transaction) && autocommit_serializable(db, stmt)) {
+        if (writes_rows(stmt) && !implicit) implicit = begin_implicit(db);
+        status = db_ssi_begin(db, !implicit);
+        if (status != DB_OK) {
+            if (implicit) status = end_implicit(db, 1, 0, status);
+            return status;
+        }
+        if (implicit) db->isolation = 3;
+    }
     mark = ds_vec_size(&db->journal);
     stmt->db->execute_depth++;
     if (stmt->kind == ST_ROLLBACK || stmt->kind == ST_ROLLBACK_TO) {
@@ -7959,6 +8165,16 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     if (status == DB_OK && db->hidden && !db->execute_depth && db->transaction && writes_rows(stmt) &&
         ds_vec_size(&db->journal) > mark)
         status = db_snapshot_conflicts(db, mark);
+    /* SERIALIZABLE: what the statement wrote against what others read; a
+     * read that doomed the transaction fails the statement. */
+    if (!db->execute_depth && db->ssi) {
+        if (status == DB_OK && ds_vec_size(&db->journal) > mark) db_ssi_writes(db, mark);
+        if (db->ssi_doom) {
+            db_status_t doomed;
+            doomed = db_ssi_doomed(db);
+            if (status == DB_OK) status = doomed;
+        }
+    }
     if (implicit) status = end_implicit(db, 1, 0, status);
     if (status != DB_OK && moved) moved->position = position;
     /* A commit, or a write outside a transaction that returns no rows: a
@@ -7972,7 +8188,7 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
      * session, dynamic and declaration statements do not. */
     if (!stmt->db->execute_depth && !stmt->db->transaction &&
         (stmt->kind < ST_BEGIN || stmt->kind == ST_OPEN_CURSOR || stmt->kind == ST_MOVE_CURSOR))
-        stmt->db->next_access_mode = 0;
+        stmt->db->next_access_mode = stmt->db->next_isolation = 0;
     return status;
 }
 
@@ -8158,14 +8374,52 @@ static db_status_t execute_delta(db_stmt_t *stmt, const db_temporal_t *clock)
 
 static db_status_t fast_insert(db_stmt_t *stmt);
 
+/* SERIALIZABLE (ssi.c): what the statement reads, held. Its table: the
+ * primary key it looked up, the key it probed, else the whole table;
+ * INSERT reads its table only to resolve ON CONFLICT. A join's table: the
+ * whole of it, unless a primary-key probe reads each row's (select.c).
+ * Derived tables hold what their own statements read. */
+static int ssi_reads_table(const db_stmt_t *s)
+{
+    return s->kind == ST_SELECT || s->kind == ST_UPDATE || s->kind == ST_DELETE || s->kind == ST_MERGE ||
+           s->kind == ST_COPY_OUT || (s->kind == ST_INSERT && (s->skip_conflict || s->upsert));
+}
+
+static void ssi_reads(db_stmt_t *s, const db_value_t *lookup)
+{
+    db_t *db;
+    size_t i;
+    db = s->db;
+    if (s->table && !s->left_derived && !s->series && ssi_reads_table(s)) {
+        if (s->kind == ST_INSERT) db_ssi_read_table(db, s->table);
+        else if (lookup && !s->lookup_row_id) db_ssi_read_primary(db, s->table, lookup);
+        else if (s->ssi_keyed == 1) db_ssi_read_key(db, s->table, s->ssi_list, s->ssi_hash);
+        else if (s->ssi_keyed != 2) db_ssi_read_table(db, s->table);
+    }
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        const db_join_t *join;
+        join = (const db_join_t *)ds_vec_at(&s->joins, i);
+        if (join->derived || join->lateral_refs || join->info || !join->table) continue;
+        if (join->probe != DB_NONE && join->hash_column == DB_NONE && !join->table->disk &&
+            join->kind != JOIN_RIGHT && join->kind != JOIN_FULL)
+            continue;
+        db_ssi_read_table(db, join->table);
+    }
+}
+
 db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
 {
     size_t i;
-    db_value_t value;
+    db_value_t value, lookup_value;
     const db_expr_t *lower, *upper;
     db_status_t status;
-    int indexed;
+    int indexed, looked_up;
     if (stmt == NULL) return DB_ERROR;
+    looked_up = 0;
+    stmt->ssi_keyed = 0;
+    /* A statement that reads or writes a table fixes the transaction's
+     * isolation level (SET TRANSACTION comes before it). */
+    if (stmt->db->transaction && stmt->table && !stmt->table->info) stmt->db->txn_queried = 1;
     if (stmt->kind == ST_INSERT && stmt->fast_insert != 2) {
         status = fast_insert(stmt);
         if (status != DB_DONE) return status;
@@ -8245,6 +8499,10 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         status = probe_index(stmt);
         if (status != DB_OK) goto failed;
     }
+    if (stmt->bitmap_count && !stmt->explain_only) {
+        status = probe_bitmap(stmt);
+        if (status != DB_OK) goto failed;
+    }
     lower = stmt->lookup ? stmt->lookup : stmt->lower_id;
     upper = stmt->lookup ? stmt->lookup : stmt->upper_id;
     if (stmt->symmetric_range && !stmt->lookup && !stmt->explain_only) {
@@ -8279,6 +8537,8 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
             if (status != DB_OK) goto failed;
         } else value = bound_value(stmt, stmt->lookup);
         stmt->point_row = resident_point_slot(stmt, &value);
+        lookup_value = value;
+        looked_up = 1;
     } else if (!stmt->lookup && (stmt->lower_id || stmt->upper_id) && !stmt->explain_only) {
         stmt->scan_first = 0;
         stmt->scan_end = ds_vec_size(&stmt->table->rows);
@@ -8294,6 +8554,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         }
         if (stmt->scan_first > stmt->scan_end) stmt->scan_first = stmt->scan_end;
     }
+    if (stmt->db->ssi && !stmt->explain_only) ssi_reads(stmt, looked_up ? &lookup_value : NULL);
     /* On a dense resident table or an exact list of live slots, the
      * source ordinal equals the output ordinal before projection. */
     if (stmt->offset && stmt->kind == ST_SELECT && !stmt->explain_only && !stmt->windowed &&
@@ -8868,6 +9129,10 @@ db_status_t db_lookup_integers(db_stmt_t *s, const long *keys, size_t count,
             !(s->limit_parameter ? (size_t)keys[i] : s->limit)) continue;
         key.u.basic.integer = keys[i];
         slot = resident_point_slot(s, &key);
+        if (s->db->ssi) {
+            if (s->lookup_row_id) db_ssi_read_table(s->db, s->table);
+            else db_ssi_read_primary(s->db, s->table, &key);
+        }
         if (slot == DB_NONE) continue;
         cell = db_slot(s->table, slot)->row + s->point_columns[0];
         out[i].found = 1;

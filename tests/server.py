@@ -303,8 +303,8 @@ def holding(psycopg, server):
     the committed row at once; a writer of a row another open block wrote
     waits for its end, then works on the committed row; a deadlock fails
     one of the two (40P01); a schema change waits for the open blocks; a
-    SERIALIZABLE block holds the database; a dropped connection rolls
-    back."""
+    SERIALIZABLE block under serializable_isolation = exclusive holds the
+    database; a dropped connection rolls back."""
     a = psycopg.connect(server.dsn(), autocommit=True)
     b = psycopg.connect(server.dsn(), autocommit=True)
     a.execute("CREATE TABLE h (id INTEGER PRIMARY KEY, v INTEGER)")
@@ -367,7 +367,8 @@ def holding(psycopg, server):
     a.execute("COMMIT")
     t.join(10)
     check(created, [1], "and runs after them")
-    # SERIALIZABLE sees no other commit: it holds the database.
+    # SERIALIZABLE, exclusive: it holds the database.
+    a.execute("SET serializable_isolation = exclusive")
     a.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
     a.execute("UPDATE h SET v = 7 WHERE id = 2")
     seen = []
@@ -382,6 +383,7 @@ def holding(psycopg, server):
     a.execute("COMMIT")
     t.join(10)
     check(seen, [7], "the reader ran after it")
+    a.execute("RESET serializable_isolation")
     # A connection that goes away in a block: rolled back, the others go on.
     c = psycopg.connect(server.dsn(), autocommit=True)
     c.execute("BEGIN")
@@ -930,6 +932,92 @@ def repeatable_read(psycopg, server):
     b.close()
 
 
+def serializable(psycopg, server):
+    """SERIALIZABLE beside other connections (ssi.c): write skew fails one
+    of its two transactions with 40001 and the retry sees the other's
+    commit; threads that take a doctor off call while another is on call,
+    and put one on when none is, retrying on 40001, never leave nobody on
+    call."""
+    import threading
+    setup = psycopg.connect(server.dsn(), autocommit=True)
+    setup.execute("CREATE TABLE oncall (id INTEGER PRIMARY KEY, on_call BOOLEAN NOT NULL)")
+    setup.execute("INSERT INTO oncall SELECT x, x <= 2 FROM generate_series(1, 6) AS g(x)")
+    a = psycopg.connect(server.dsn())
+    a.isolation_level = psycopg.IsolationLevel.SERIALIZABLE
+    b = psycopg.connect(server.dsn())
+    b.isolation_level = psycopg.IsolationLevel.SERIALIZABLE
+    check(a.execute("SELECT count(*) FROM oncall WHERE on_call").fetchone(), (2,), "a: two on call")
+    check(b.execute("SELECT count(*) FROM oncall WHERE on_call").fetchone(), (2,), "b: two on call")
+    check(a.execute("SHOW transaction_isolation").fetchone(), ("serializable",), "the block's level")
+    a.execute("UPDATE oncall SET on_call = FALSE WHERE id = 1")
+    b.execute("UPDATE oncall SET on_call = FALSE WHERE id = 2")
+    a.commit()
+    try:
+        b.commit()
+        got = None
+    except psycopg.Error as e:
+        got = e.sqlstate
+    check(got, "40001", "write skew fails the second")
+    b.rollback()
+    check(b.execute("SELECT count(*) FROM oncall WHERE on_call").fetchone(), (1,), "the retry sees the first")
+    b.rollback()
+    a.close()
+    b.close()
+    failures = []
+    errors = []
+
+    def doctor(seed):
+        import random
+        rng = random.Random(seed)
+        c = psycopg.connect(server.dsn())
+        c.isolation_level = psycopg.IsolationLevel.SERIALIZABLE
+        try:
+            for _ in range(40):
+                while True:
+                    try:
+                        on = [r[0] for r in c.execute("SELECT id FROM oncall WHERE on_call ORDER BY id")]
+                        if len(on) >= 2:
+                            c.execute("UPDATE oncall SET on_call = FALSE WHERE id = %s", (rng.choice(on),))
+                        else:
+                            off = [r[0] for r in c.execute("SELECT id FROM oncall WHERE NOT on_call")]
+                            c.execute("UPDATE oncall SET on_call = TRUE WHERE id = %s", (rng.choice(off),))
+                        c.commit()
+                        break
+                    except psycopg.Error as e:
+                        c.rollback()
+                        if e.sqlstate not in ("40001", "40P01"):
+                            raise
+                        failures.append(e.sqlstate)
+                left = setup.execute("SELECT count(*) FROM oncall WHERE on_call").fetchone()[0]
+                if left < 1:
+                    errors.append(left)
+        except Exception as e:  # noqa: BLE001
+            errors.append(repr(e))
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=doctor, args=(k,)) for k in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(120)
+    check(errors, [], "always someone on call")
+    check(setup.execute("SELECT count(*) >= 1 FROM oncall WHERE on_call").fetchone(), (True,), "at the end too")
+    setup.close()
+    # libpq's options at startup: -c name=value, each SET in the new session.
+    c = psycopg.connect(server.dsn(), autocommit=True,
+                        options="-c default_transaction_isolation=serializable --statement-timeout=5000")
+    check(c.execute("SHOW default_transaction_isolation").fetchone(), ("serializable",), "options -c")
+    check(c.execute("SHOW statement_timeout").fetchone(), ("5000",), "options --name=value")
+    c.close()
+    try:
+        psycopg.connect(server.dsn(), options="-c serializable_isolation=sometimes").close()
+        got = "connected"
+    except psycopg.OperationalError as e:
+        got = "invalid value" in str(e)
+    check(got, True, "an option's bad value ends the startup")
+
+
 def temporary_tables(psycopg, server):
     """Each connection's temporary tables are its own (pg_temp_<n>): the
     same name in two, beside a permanent table they hide, and gone with
@@ -1062,6 +1150,7 @@ def main():
                 resumed_query(psycopg, server)
                 temporary_tables(psycopg, server)
                 repeatable_read(psycopg, server)
+                serializable(psycopg, server)
             psql_and_pgbench(server)
         finally:
             server.stop()

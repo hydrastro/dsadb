@@ -2713,6 +2713,32 @@ static db_status_t describe_plan(db_stmt_t *s)
              s->probe_list ? "PRIMARY KEY MULTI-PROBE" : s->lookup ? "SEARCH USING INTEGER PRIMARY KEY" :
              s->auto_value ? "SEARCH USING AUTOMATIC INDEX" :
              (s->lower_id || s->upper_id) ? "RANGE USING ROW ID" : s->table ? "SCAN TABLE" : "CONSTANT ROW";
+    if (s->bitmap_count) {
+        /* BITMAP OR USING INDEX a, b, INTEGER PRIMARY KEY */
+        size_t length, k;
+        char *text;
+        length = strlen("BITMAP OR USING ") + 1;
+        for (k = 0; k < s->bitmap_count; k++) {
+            const db_bitmap_term_t *term;
+            term = &s->bitmap_terms[k];
+            length += 2 + (term->primary ? strlen("INTEGER PRIMARY KEY") :
+                           strlen("INDEX ") + strlen(term->unique ? term->unique->name : term->index->name));
+        }
+        text = (char *)db_arena_alloc(s, length);
+        if (!text) return db_alloc_error(s->db);
+        strcpy(text, "BITMAP OR USING ");
+        for (k = 0; k < s->bitmap_count; k++) {
+            const db_bitmap_term_t *term;
+            term = &s->bitmap_terms[k];
+            if (k) strcat(text, ", ");
+            if (term->primary) strcat(text, "INTEGER PRIMARY KEY");
+            else {
+                strcat(text, "INDEX ");
+                strcat(text, term->unique ? term->unique->name : term->index->name);
+            }
+        }
+        access = text;
+    }
     if (s->table && s->table->disk && (s->lookup || s->lower_id || s->upper_id))
         access = "PAGE RANGE USING ROW ID";
     if (s->probe_list && s->table->disk) access = "PAGE PRIMARY KEY MULTI-PROBE";
@@ -3516,6 +3542,147 @@ static int like_column(const db_stmt_t *s, size_t column)
     const db_column_t *col;
     col = (const db_column_t *)ds_vec_at((ds_vec_t *)&s->table->columns, column);
     return col->type == DB_TEXT && !col->fixed_char && view_column(s, column);
+}
+
+/* ---- bitmap OR ---------------------------------------------------------
+ * WHERE (or one of its conjuncts) is a disjunction whose every term an
+ * index answers: column = value, column IN (values), a range on the
+ * column (<, <=, >, >=, BETWEEN). At run time each term's rows come from
+ * its index (the INTEGER primary key's keymap or key order, a one-column
+ * UNIQUE map, an index's chains or ordered view), their union in a
+ * roaring bitmap from DSA; the rows are read in slot order and the WHERE
+ * is checked again. Without it such a WHERE scans every row. */
+#define BITMAP_TERMS 64
+
+static db_index_t *leading_index(const db_table_t *t, size_t column, int single)
+{
+    size_t i;
+    db_index_t *ix;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->indexes); i++) {
+        ix = *(db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i);
+        if (ix->count && ix->columns[0] == column && (!single || ix->count == 1)) return ix;
+    }
+    return NULL;
+}
+
+static db_unique_t *single_unique(const db_table_t *t, size_t column)
+{
+    size_t i;
+    db_unique_t *u;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (u->count == 1 && u->columns[0] == column && !u->overlaps && !u->collated) return u;
+    }
+    return NULL;
+}
+
+/* A term over a column of the first FROM item; 0 when no index answers it. */
+static int bitmap_term(db_stmt_t *s, db_expr_t *e, db_bitmap_term_t *term)
+{
+    db_expr_t *col, *value, *arg;
+    const db_table_t *t;
+    size_t n;
+    db_op_t op;
+    t = s->table;
+    memset(term, 0, sizeof(*term));
+    op = e->op;
+    if (op == OP_EQ || op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE) {
+        col = e->left;
+        value = e->right;
+        if (col && value && col->op != OP_COLUMN && value->op == OP_COLUMN) {
+            col = e->right;
+            value = e->left;
+            op = op == OP_LT ? OP_GT : op == OP_GT ? OP_LT : op == OP_LE ? OP_GE : op == OP_GE ? OP_LE : op;
+        }
+        if (!col || !value || col->op != OP_COLUMN || col->index >= s->left_width || !is_bound_value(value))
+            return 0;
+        term->column = col->index;
+        if (op == OP_EQ) {
+            term->keys = (db_expr_t **)db_arena_alloc(s, sizeof(db_expr_t *));
+            if (!term->keys) return -1;
+            term->keys[0] = value;
+            term->key_count = 1;
+        } else {
+            term->range = 1;
+            if (op == OP_GT || op == OP_GE) {
+                term->low = value;
+                term->low_open = op == OP_GT;
+            } else {
+                term->high = value;
+                term->high_open = op == OP_LT;
+            }
+        }
+    } else if (op == OP_BETWEEN) {
+        col = e->left;
+        if (!col || col->op != OP_COLUMN || col->index >= s->left_width || !col->next || !col->next->next ||
+            !is_bound_value(col->next) || !is_bound_value(col->next->next))
+            return 0;
+        term->column = col->index;
+        term->range = 1;
+        term->low = col->next;
+        term->high = col->next->next;
+    } else if (op == OP_IN) {
+        col = e->left;
+        if (!col || col->op != OP_COLUMN || col->index >= s->left_width || !col->next) return 0;
+        for (n = 0, arg = col->next; arg; arg = arg->next, n++)
+            if (!is_bound_value(arg)) return 0;
+        term->column = col->index;
+        term->keys = (db_expr_t **)db_arena_alloc(s, n * sizeof(db_expr_t *));
+        if (!term->keys) return -1;
+        for (arg = col->next; arg; arg = arg->next) term->keys[term->key_count++] = arg;
+    } else return 0;
+    if (t->primary == term->column) term->primary = 1;
+    else if (!term->range && (term->unique = single_unique(t, term->column)) != NULL) {}
+    else if (!term->range && (term->index = leading_index(t, term->column, 1)) != NULL) {}
+    else if ((term->index = leading_index(t, term->column, 0)) != NULL) {
+        if (!term->range) {
+            /* Equality on an index's first column of several: a closed
+             * range of each key on its ordered view. */
+            if (term->key_count != 1) return 0;
+            term->range = 1;
+            term->low = term->high = term->keys[0];
+            term->keys = NULL;
+            term->key_count = 0;
+        }
+    } else return 0;
+    return 1;
+}
+
+static int bitmap_terms(db_stmt_t *s, db_expr_t *e, db_bitmap_term_t *terms, size_t *n, int depth)
+{
+    int rc;
+    if (depth > 32) return 0;
+    if (e->op == OP_OR) {
+        rc = bitmap_terms(s, e->left, terms, n, depth + 1);
+        return rc <= 0 ? rc : bitmap_terms(s, e->right, terms, n, depth + 1);
+    }
+    if (*n == BITMAP_TERMS) return 0;
+    rc = bitmap_term(s, e, &terms[*n]);
+    if (rc > 0) (*n)++;
+    return rc;
+}
+
+static db_status_t plan_bitmap(db_stmt_t *s, db_expr_t *e)
+{
+    db_bitmap_term_t terms[BITMAP_TERMS];
+    size_t n;
+    int rc;
+    if (!e || s->bitmap_count) return DB_OK;
+    if (e->op == OP_AND) {
+        db_status_t status;
+        status = plan_bitmap(s, e->left);
+        return status == DB_OK ? plan_bitmap(s, e->right) : status;
+    }
+    if (e->op != OP_OR) return DB_OK;
+    n = 0;
+    rc = bitmap_terms(s, e, terms, &n, 0);
+    if (rc < 0) return db_alloc_error(s->db);
+    if (!rc || n < 2) return DB_OK;
+    s->bitmap_terms = (db_bitmap_term_t *)db_arena_alloc(s, n * sizeof(db_bitmap_term_t));
+    if (!s->bitmap_terms) return db_alloc_error(s->db);
+    memcpy(s->bitmap_terms, terms, n * sizeof(db_bitmap_term_t));
+    s->bitmap_count = n;
+    return DB_OK;
 }
 
 static void plan_index_range(db_stmt_t *s)
@@ -5039,6 +5206,14 @@ db_status_t db_compile(db_stmt_t *s)
     }
     plan_key_range(s, 1);
     plan_index_range(s);
+    /* No other access: a disjunction over indexes, a bitmap OR. */
+    if (s->table && !s->table->disk && !s->info && !s->series && !s->lookup && !s->probe_list &&
+        !s->probe_query && !s->key_range && !s->index_probe && !s->unique_probe && !s->range_index &&
+        !s->order_index && !s->auto_value && !s->lower_id && !s->upper_id && !s->preserves_right &&
+        !s->group_input) {
+        status = plan_bitmap(s, s->where);
+        if (status != DB_OK) return status;
+    }
     if (s->range_index && s->range_lower && !is_bound_value(s->range_lower))
         status = program_new(s, s->range_lower, &s->range_lower_program, 0, 0);
     if (status == DB_OK && s->range_index && s->range_upper && !is_bound_value(s->range_upper))

@@ -625,6 +625,9 @@ static db_status_t next_candidate(db_stmt_t *s, db_join_t *join,
             if (status != DB_OK) return status;
         }
     }
+    /* SERIALIZABLE (ssi.c): a primary-key probe holds the key it reads. */
+    if (s->db->ssi && !join->hash && join->probe != DB_NONE && join->hash_column == DB_NONE && !join->position)
+        db_ssi_read_primary(s->db, join->table, s->joined_row + join->probe);
     *row = right_candidate(join, s->joined_row, slot);
     if (!*row) return DB_DONE;
     join->current_id = db_slot(join_input(join), *slot)->id;

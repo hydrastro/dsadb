@@ -1,3 +1,55 @@
+# 1.12.0 — SERIALIZABLE beside other sessions (serializable snapshot isolation), bitmap OR scans
+
+- SERIALIZABLE no longer keeps the database: it reads the snapshot
+  REPEATABLE READ reads, and its reads and writes are watched for
+  read-write antidependencies (`src/ssi.c`, serializable snapshot
+  isolation as in PostgreSQL). Reads hold keys (a primary-key, unique-key
+  or index lookup, also of a missing key; each key of an IN list over the
+  primary key; each row a primary-key join probed) or whole tables (any
+  other read); writes hold each row's keys before and after under the
+  primary key, unique keys and indexes; past `max_pred_locks_per_relation`
+  (256) keys of one table, the table. COMMIT fails a pivot (an edge in,
+  and an edge out to a transaction that committed first) with 40001; a
+  read that would make a committed transaction a pivot dooms the reader.
+  Write skew fails one of its two transactions. Holds of committed
+  transactions stay while transactions that ran beside them do; rolled
+  back ones' go at once. Only serializable transactions take part;
+  autocommit statements do under `default_transaction_isolation =
+  serializable`.
+- Settings: `serializable_isolation` (`ssi`, or `exclusive`: 1.11's way,
+  the transaction keeps the database), `max_pred_locks_per_relation`,
+  `predicate_lock_map` (any of DSA's seven maps), and
+  `default_transaction_isolation`, now a setting: `SET SESSION
+  CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL` sets it, BEGIN without
+  a level uses it. `SET TRANSACTION ISOLATION LEVEL` outside a
+  transaction sets the next one's level; inside, it must come before the
+  first statement that reads or writes a table (25001); AND CHAIN keeps
+  the level. `SHOW TRANSACTION ISOLATION LEVEL` and `transaction_isolation`
+  report the level in force (read committed by default; 1.11 answered
+  serializable whatever ran). Settings now include an enumerated kind
+  (pg_settings' vartype `enum`).
+- Transaction modes may be separated by spaces, as PostgreSQL allows
+  (`BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY`).
+- The server SETs the settings a connection names at startup: libpq's
+  `options` (`-c name=value`, `--name=value`; an error ends the
+  connection) and other startup parameters (as asyncpg's
+  `server_settings` send them; an error is passed over).
+- Bitmap OR scans: a WHERE, or a conjunct of it, that is a disjunction of
+  terms indexes answer (`=`, `IN`, `<`, `<=`, `>`, `>=`, `BETWEEN` on the
+  first FROM item's columns, up to 64 terms) reads each term's rows from
+  its index (the INTEGER primary key's keymap or key order, a one-column
+  UNIQUE map, an index's chains or ordered view) into a DSA roaring
+  bitmap, and the union in slot order, the WHERE checked again; EXPLAIN
+  says BITMAP OR USING .... A term an index cannot answer for its values,
+  or a union past half the rows, keeps the scan. `a = 5 OR b = 7` on a
+  million rows: 29.9 ms to 0.004 ms (SQLite 0.005).
+- Tests: `tests/serializable.py` (the anomalies, precision, escalation,
+  autocommit statements, the exclusive way, then random rounds whose
+  committed transactions' dependency graph must have no cycle),
+  `tests/bitmaps.py`, a serializable scenario in `test_db.c`'s allocation
+  failures, and server tests of write skew, threads keeping an invariant
+  under retries, and startup options.
+
 # 1.11.0 — REPEATABLE READ beside other sessions (snapshot isolation)
 
 - REPEATABLE READ no longer keeps the database: it reads a snapshot (the

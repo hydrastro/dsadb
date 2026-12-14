@@ -15669,10 +15669,11 @@ static void read_query(parser_t *p)
 }
 
 /* Transaction modes: ISOLATION LEVEL ..., READ ONLY | READ WRITE and
- * [NOT] DEFERRABLE, comma separated. A transaction of one session is
- * serializable; beside other sessions' transactions, READ COMMITTED parks
- * while they run, and REPEATABLE READ and SERIALIZABLE keep the database
- * (concurrency.c). */
+ * [NOT] DEFERRABLE, comma separated. Beside other sessions' transactions,
+ * READ COMMITTED parks while they run, REPEATABLE READ reads a snapshot
+ * (concurrency.c) and SERIALIZABLE a snapshot whose read-write
+ * dependencies are watched (ssi.c), or keeps the database
+ * (serializable_isolation = exclusive). */
 static void transaction_modes(parser_t *p)
 {
     while (p->status == DB_OK && p->token != TK_END && p->token != TK_SEMI) {
@@ -15691,8 +15692,10 @@ static void transaction_modes(parser_t *p)
             else { expect_keyword(p, "write"); p->stmt->access_mode = 2; }
         } else if (take_keyword(p, "not")) expect_keyword(p, "deferrable");
         else if (!take_keyword(p, "deferrable")) { parse_fail(p, DB_SYNTAX, "expected a transaction mode"); return; }
-        if (p->token != TK_COMMA) break;
-        advance(p);
+        /* Commas between modes, or PostgreSQL's spaces. */
+        if (p->token == TK_COMMA) advance(p);
+        else if (!keyword(p, "isolation") && !keyword(p, "read") && !keyword(p, "not") && !keyword(p, "deferrable"))
+            break;
     }
 }
 
@@ -20376,8 +20379,8 @@ static void show_statement(parser_t *p)
     } else if (take_keyword(p, "transaction")) {
         expect_keyword(p, "isolation");
         expect_keyword(p, "level");
-        /* One writer at a time: every transaction is serializable. */
-        text_put(&b, "SELECT 'serializable' AS transaction_isolation");
+        /* The open transaction's level, else the next one's. */
+        text_put(&b, "SELECT current_setting('transaction_isolation') AS transaction_isolation");
     } else parse_fail(p, DB_SYNTAX, "SHOW TABLES, COLUMNS, INDEXES or SCHEMAS expected");
     if (p->status == DB_OK && p->token == TK_SEMI) advance(p);
     if (p->status == DB_OK && p->token != TK_END) parse_fail(p, DB_SYNTAX, "unsupported clause or extra SQL statement");
