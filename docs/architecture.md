@@ -78,6 +78,8 @@ least desirable retained row. All operator buffers use the database allocator.
 | `src/domain.c` | Domains: inherited defaults, refresh after changes and undo, validation, loading |
 | `src/transaction.c` | Journal ownership, rollback and savepoints |
 | `src/live.c` | Directory lock, DSA WAL lifecycle, commit, import, compaction and checkpoint |
+| `src/stream.c` | The change stream: capture, identity, archive files, base backups, recovery, applying records on a standby |
+| `src/upstream.c` | A replica's client of its primary: conninfo, authentication (SCRAM), base backup, streaming, timeouts |
 | `src/cli.c` | Script splitting and TSV display; no engine semantics |
 
 There is deliberately no artificial manager class hierarchy. Interfaces are

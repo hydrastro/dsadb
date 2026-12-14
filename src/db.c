@@ -307,6 +307,7 @@ db_status_t db_close(db_t *db)
     db_regex_cache_clear(db);
     db_reader_close(db);
     unsynced = db_live_close(db);
+    db_stream_close(db);
     db_free(db, db->delta_tail);
     db_free(db, db->temp_directory);
     db_flush_block_cache(db);
@@ -8091,6 +8092,42 @@ db_status_t db_execute(db_stmt_t *stmt)
     return status;
 }
 
+/* A replica (hot standby) only reads: a statement that would write the
+ * store fails, as on PostgreSQL's standby (25006). Temporary tables are
+ * the session's own, so they work (PostgreSQL's standby refuses them). */
+static int temporary_only(db_stmt_t *stmt);
+
+static const char *standby_refuses(db_stmt_t *stmt)
+{
+    if (stmt->explain_only || stmt->db->applying) return NULL;
+    switch (stmt->kind) {
+    case ST_SELECT: return stmt->lock_mode ? "SELECT FOR UPDATE" : NULL;
+    case ST_BEGIN: case ST_COMMIT: case ST_ROLLBACK: case ST_SAVEPOINT: case ST_ROLLBACK_TO: case ST_RELEASE:
+    case ST_SET_TRANSACTION: case ST_SET_CONSTRAINTS: case ST_PREPARE: case ST_DEALLOCATE: case ST_SET_ZONE:
+    case ST_DECLARE_CURSOR: case ST_OPEN_CURSOR: case ST_CLOSE_CURSOR: case ST_MOVE_CURSOR:
+    case ST_SET_AUTHORIZATION: case ST_SET_SCHEMA: case ST_CALL: case ST_LOCK: case ST_MAINTENANCE:
+    case ST_COPY_OUT: case ST_CHECKPOINT:
+        return NULL;
+    default:
+        break;
+    }
+    if (temporary_only(stmt)) return NULL;
+    switch (stmt->kind) {
+    case ST_INSERT: return "INSERT";
+    case ST_UPDATE: return "UPDATE";
+    case ST_DELETE: return "DELETE";
+    case ST_MERGE: return "MERGE";
+    case ST_TRUNCATE: return "TRUNCATE TABLE";
+    case ST_CREATE: return "CREATE TABLE";
+    case ST_DROP: case ST_DROP_LIST: return "DROP TABLE";
+    case ST_VACUUM: return "VACUUM";
+    case ST_AUTHORIZATION: return "GRANT";
+    case ST_COMMENT: return "COMMENT";
+    case ST_CREATE_INDEX: case ST_EXPR_INDEX: return "CREATE INDEX";
+    default: return "ALTER TABLE";
+    }
+}
+
 static db_status_t execute_statement_tracked(db_stmt_t *stmt)
 {
     db_status_t status;
@@ -8101,6 +8138,15 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     db_t *db;
     if (!stmt) return execute_statement(stmt);
     db = stmt->db;
+    if (db->standby) {
+        const char *what;
+        what = standby_refuses(stmt);
+        if (what) {
+            char message[96];
+            sprintf(message, "cannot execute %s in a read-only transaction", what);
+            return db_fail_state(db, "25006", DB_STATE, 0, message);
+        }
+    }
     if (!db->execute_depth) {
         /* SERIALIZABLE (ssi.c): an autocommit read's watch ends here; a
          * read that doomed the transaction takes it out. */

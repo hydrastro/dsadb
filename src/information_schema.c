@@ -213,6 +213,26 @@ static const info_field_t pg_stat_activity[] = {
     {"wait_event_type", DB_TEXT}, {"wait_event", DB_TEXT}, {"state", DB_TEXT}, {"backend_xid", DB_INTEGER},
     {"backend_xmin", DB_INTEGER}, {"query_id", DB_BIGINT}, {"query", DB_TEXT}, {"backend_type", DB_TEXT}
 };
+static const info_field_t pg_stat_archiver[] = {
+    {"archived_count", DB_INTEGER}, {"last_archived_wal", DB_TEXT}, {"last_archived_time", DB_TIMESTAMP_TZ},
+    {"failed_count", DB_INTEGER}, {"last_failed_wal", DB_TEXT}, {"last_failed_time", DB_TIMESTAMP_TZ},
+    {"stats_reset", DB_TIMESTAMP_TZ}
+};
+static const info_field_t pg_stat_replication[] = {
+    {"pid", DB_INTEGER}, {"usesysid", DB_INTEGER}, {"usename", DB_TEXT}, {"application_name", DB_TEXT},
+    {"client_addr", DB_TEXT}, {"client_hostname", DB_TEXT}, {"client_port", DB_INTEGER},
+    {"backend_start", DB_TIMESTAMP_TZ}, {"backend_xmin", DB_INTEGER}, {"state", DB_TEXT}, {"sent_lsn", DB_TEXT},
+    {"write_lsn", DB_TEXT}, {"flush_lsn", DB_TEXT}, {"replay_lsn", DB_TEXT}, {"write_lag", DB_INTERVAL_DT},
+    {"flush_lag", DB_INTERVAL_DT}, {"replay_lag", DB_INTERVAL_DT}, {"sync_priority", DB_INTEGER},
+    {"sync_state", DB_TEXT}, {"reply_time", DB_TIMESTAMP_TZ}
+};
+static const info_field_t pg_stat_wal_receiver[] = {
+    {"pid", DB_INTEGER}, {"status", DB_TEXT}, {"receive_start_lsn", DB_TEXT}, {"receive_start_tli", DB_INTEGER},
+    {"written_lsn", DB_TEXT}, {"flushed_lsn", DB_TEXT}, {"received_tli", DB_INTEGER},
+    {"last_msg_send_time", DB_TIMESTAMP_TZ}, {"last_msg_receipt_time", DB_TIMESTAMP_TZ},
+    {"latest_end_lsn", DB_TEXT}, {"latest_end_time", DB_TIMESTAMP_TZ}, {"slot_name", DB_TEXT},
+    {"sender_host", DB_TEXT}, {"sender_port", DB_INTEGER}, {"conninfo", DB_TEXT}
+};
 static const info_field_t pg_views[] = {
     {"schemaname", DB_TEXT}, {"viewname", DB_TEXT}, {"viewowner", DB_TEXT}, {"definition", DB_TEXT}
 };
@@ -224,6 +244,9 @@ db_info_kind_t db_pg_catalog_view(const char *name)
     if (!strcmp(name, "pg_settings")) return INFO_PG_SETTINGS;
     if (!strcmp(name, "pg_locks")) return INFO_PG_LOCKS;
     if (!strcmp(name, "pg_stat_activity")) return INFO_PG_STAT_ACTIVITY;
+    if (!strcmp(name, "pg_stat_archiver")) return INFO_PG_STAT_ARCHIVER;
+    if (!strcmp(name, "pg_stat_replication")) return INFO_PG_STAT_REPLICATION;
+    if (!strcmp(name, "pg_stat_wal_receiver")) return INFO_PG_STAT_WAL_RECEIVER;
     if (!strcmp(name, "pg_database")) return INFO_PG_DATABASE;
     if (!strcmp(name, "pg_namespace")) return INFO_PG_NAMESPACE;
     if (!strcmp(name, "pg_tables")) return INFO_PG_TABLES;
@@ -284,6 +307,12 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     case INFO_PG_LOCKS: fields = pg_locks; n = sizeof(pg_locks)/sizeof(*pg_locks); break;
     case INFO_PG_STAT_ACTIVITY:
         fields = pg_stat_activity; n = sizeof(pg_stat_activity)/sizeof(*pg_stat_activity); break;
+    case INFO_PG_STAT_ARCHIVER:
+        fields = pg_stat_archiver; n = sizeof(pg_stat_archiver)/sizeof(*pg_stat_archiver); break;
+    case INFO_PG_STAT_REPLICATION:
+        fields = pg_stat_replication; n = sizeof(pg_stat_replication)/sizeof(*pg_stat_replication); break;
+    case INFO_PG_STAT_WAL_RECEIVER:
+        fields = pg_stat_wal_receiver; n = sizeof(pg_stat_wal_receiver)/sizeof(*pg_stat_wal_receiver); break;
     case INFO_PG_DATABASE: fields = pg_database; n = sizeof(pg_database)/sizeof(*pg_database); break;
     case INFO_PG_NAMESPACE: fields = pg_namespace; n = sizeof(pg_namespace)/sizeof(*pg_namespace); break;
     case INFO_PG_TABLES: fields = pg_tables; n = sizeof(pg_tables)/sizeof(*pg_tables); break;
@@ -1565,6 +1594,99 @@ static db_status_t pg_catalog_view(db_t *db, db_table_t *view)
         }
         return status;
     }
+    if (view->info == INFO_PG_STAT_ARCHIVER) {
+        /* One row, as PostgreSQL's: counts stay 0 while nothing archives. */
+        db_archive_stats_t a;
+        size_t j;
+        for (j = 0; j < 7; j++) db_value_clear(&v[j]);
+        (void)db_archive_stats(db, &a);
+        v[0] = integer_value((long)a.archived);
+        if (a.last_name) v[1] = text_value(a.last_name);
+        if (a.last_time > 0 && db_temporal_from_seconds(a.last_time, &v[2].u.temporal)) v[2].type = DB_TIMESTAMP_TZ;
+        v[3] = integer_value((long)a.failed);
+        if (a.failed_name) v[4] = text_value(a.failed_name);
+        if (a.failed_time > 0 && db_temporal_from_seconds(a.failed_time, &v[5].u.temporal))
+            v[5].type = DB_TIMESTAMP_TZ;
+        if (a.reset_time > 0 && db_temporal_from_seconds(a.reset_time, &v[6].u.temporal)) v[6].type = DB_TIMESTAMP_TZ;
+        return append(db, view, v);
+    }
+    if (view->info == INFO_PG_STAT_REPLICATION || view->info == INFO_PG_STAT_WAL_RECEIVER) {
+        /* A server's replicas (a primary), or its receiver (a replica). */
+        db_replication_t r;
+        char lsn[4][40];
+        size_t k, j;
+        int receiver;
+        receiver = view->info == INFO_PG_STAT_WAL_RECEIVER;
+        for (k = 0; status == DB_OK && db->replication && db->replication(db->replication_user, k, &r); k++) {
+            unsigned long serials[4];
+            if (r.receiver != receiver) continue;
+            serials[0] = r.sent;
+            serials[1] = r.written;
+            serials[2] = r.flushed;
+            serials[3] = r.replayed;
+            for (j = 0; j < 4; j++)
+                sprintf(lsn[j], "%lX/%lX", (serials[j] >> 16) >> 16, serials[j] & 0xFFFFFFFFUL);
+            for (j = 0; j < 24; j++) db_value_clear(&v[j]);
+            if (!receiver) {
+                double lags[3];
+                v[0] = integer_value(r.pid);
+                v[1] = integer_value(10);
+                if (r.user) v[2] = text_value(r.user);
+                v[3] = text_value(r.application ? r.application : "");
+                if (r.client_addr) {
+                    v[4] = text_value(r.client_addr);
+                    v[6] = integer_value(r.client_port);
+                } else v[6] = integer_value(-1);
+                if (r.backend_start > 0 && db_temporal_from_seconds(r.backend_start, &v[7].u.temporal))
+                    v[7].type = DB_TIMESTAMP_TZ;
+                v[9] = text_value(r.state ? r.state : "streaming");
+                for (j = 0; j < 4; j++) v[10 + j] = text_value(lsn[j]);
+                lags[0] = r.write_lag;
+                lags[1] = r.flush_lag;
+                lags[2] = r.replay_lag;
+                for (j = 0; j < 3; j++)
+                    if (lags[j] >= 0) {
+                        db_value_t seconds;
+                        db_value_clear(&seconds);
+                        seconds.type = DB_DOUBLE;
+                        seconds.u.real = lags[j];
+                        if (db_interval_from_number(db, DB_QUALIFIER(DB_FIELD_SECOND, DB_FIELD_SECOND), &seconds, 0,
+                                                    &v[14 + j]) != DB_OK) {
+                            db_clear_error(db);
+                            db_value_clear(&v[14 + j]);
+                        }
+                    }
+                v[17] = integer_value(r.sync_priority);
+                v[18] = text_value(r.sync_state ? r.sync_state : "async");
+                if (r.reply_time > 0 && db_temporal_from_seconds(r.reply_time, &v[19].u.temporal))
+                    v[19].type = DB_TIMESTAMP_TZ;
+            } else {
+                /* The timeline: one more than the history's ancestors. */
+                const char *h;
+                long timeline;
+                for (timeline = 1, h = db_identity_history(db); *h; h++) timeline += *h == ':';
+                v[0] = integer_value(r.pid);
+                v[1] = text_value(r.state ? r.state : "streaming");
+                v[2] = text_value(lsn[0]);
+                v[3] = integer_value(timeline);
+                v[4] = text_value(lsn[1]);
+                v[5] = text_value(lsn[2]);
+                v[6] = integer_value(timeline);
+                if (r.reply_time > 0 && db_temporal_from_seconds(r.reply_time, &v[7].u.temporal))
+                    v[7].type = DB_TIMESTAMP_TZ;
+                if (r.backend_start > 0 && db_temporal_from_seconds(r.backend_start, &v[8].u.temporal))
+                    v[8].type = DB_TIMESTAMP_TZ;
+                v[9] = text_value(lsn[3]);
+                if (r.reply_time > 0 && db_temporal_from_seconds(r.reply_time, &v[10].u.temporal))
+                    v[10].type = DB_TIMESTAMP_TZ;
+                if (r.sender_host) v[12] = text_value(r.sender_host);
+                v[13] = integer_value(r.sender_port);
+                if (r.conninfo) v[14] = text_value(r.conninfo);
+            }
+            status = append(db, view, v);
+        }
+        return status;
+    }
     if (view->info == INFO_PG_STAT_ACTIVITY) {
         /* A server's connections (db_set_activity_source); embedded, the
          * running session. */
@@ -1603,7 +1725,7 @@ static db_status_t pg_catalog_view(db_t *db, db_table_t *view)
             if (a.wait_event) v[15] = text_value(a.wait_event);
             if (a.state) v[16] = text_value(a.state);
             if (a.query) v[20] = text_value(a.query);
-            v[21] = text_value("client backend");
+            v[21] = text_value(a.backend_type ? a.backend_type : "client backend");
             status = append(db, view, v);
         }
         return status;

@@ -2,10 +2,15 @@
 #include "db.h"
 #include "script.h"
 #include "server.h"
+#include "upstream.h"
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* A statement may be as long as the engine takes (1 MiB, a dump's rows
@@ -488,6 +493,100 @@ static int parse_bytes(const char *text, size_t *out)
     return 1;
 }
 
+/* ---- replicas, base backups, recovery ------------------------------------ */
+
+/* No database in directory yet: missing, empty, or a base backup that did
+ * not finish (its files are removed). */
+static int store_absent(const char *directory)
+{
+    static const char *const members[] = {
+        "dsadb.pages", "dsadb.wal", "dsadb.identity", "dsadb.restoring", "backup_label", NULL
+    };
+    DIR *d;
+    struct dirent *e;
+    char path[1100];
+    int entries, restoring;
+    size_t k;
+    d = opendir(directory);
+    if (!d) return errno == ENOENT;
+    entries = restoring = 0;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        entries++;
+        if (!strcmp(e->d_name, "dsadb.restoring")) restoring = 1;
+    }
+    closedir(d);
+    if (!entries) return 1;
+    if (!restoring) return 0;
+    fprintf(stderr, "dsadb: %s holds a base backup that did not finish: removing it\n", directory);
+    for (k = 0; members[k]; k++) {
+        sprintf(path, "%.1000s/%s", directory, members[k]);
+        (void)unlink(path);
+    }
+    sprintf(path, "%.1000s/dsadb.ready", directory);
+    (void)rmdir(path);
+    sprintf(path, "%.1000s/dsadb.initializing", directory);
+    (void)rmdir(path);
+    return 1;
+}
+
+static int write_backup_label(const char *directory, const char *identity, unsigned long serial, unsigned long pages)
+{
+    char path[1100];
+    FILE *f;
+    int ok;
+    sprintf(path, "%.1000s/backup_label", directory);
+    f = fopen(path, "w");
+    if (!f) return 0;
+    ok = fprintf(f, "identity %s\nserial %lu\npages %lu\ntime %lu\nversion " DB_VERSION "\n", identity, serial,
+                 pages, (unsigned long)time(NULL)) > 0;
+    ok = fclose(f) == 0 && ok;
+    return ok;
+}
+
+/* A base backup from a running server (pg_basebackup's way) into
+ * directory: its pages, its identity, a backup_label. */
+static int fetch_base_backup(const db_config_t *config, const char *conninfo, const char *directory)
+{
+    upstream_conninfo_t ci;
+    char error[256], identity[17];
+    unsigned long serial, pages;
+    db_t *db;
+    db_status_t status;
+    if (!upstream_parse(conninfo, &ci, error, sizeof(error))) {
+        fprintf(stderr, "dsadb: %s\n", error);
+        return 0;
+    }
+    status = db_open_live(config, directory, &db);
+    if (status != DB_OK) {
+        fprintf(stderr, "%s: cannot make %s\n", db_status_name(status), directory);
+        return 0;
+    }
+    if (db_store_pages(db) != 0) {
+        fprintf(stderr, "dsadb: %s holds a database already\n", directory);
+        db_close(db);
+        return 0;
+    }
+    if (!upstream_base_backup(&ci, db, identity, &serial, &pages, error, sizeof(error))) {
+        fprintf(stderr, "dsadb: base backup from %s:%d: %s\n", ci.host, ci.port, error);
+        db_close(db);
+        return 0;
+    }
+    if (db_adopt_identity(db, identity) != DB_OK) {
+        fprintf(stderr, "dsadb: %s\n", db_last_error(db)->message);
+        db_close(db);
+        return 0;
+    }
+    db_close(db);
+    if (!write_backup_label(directory, identity, serial, pages)) {
+        fprintf(stderr, "dsadb: cannot write %s/backup_label\n", directory);
+        return 0;
+    }
+    fprintf(stderr, "dsadb: base backup of %lu pages at serial %lu from %s:%d into %s\n", pages, serial, ci.host,
+            ci.port, directory);
+    return 1;
+}
+
 static void print_memory(const db_memory_stats_t *stats)
 {
     fprintf(stderr, "memory_used=%lu memory_peak=%lu memory_limit=%lu\n",
@@ -519,7 +618,13 @@ int main(int argc, char **argv)
     size_t settings;
     db_server_options_t serve;
     int serving;
+    const char *archive_dir, *base_backup_dir, *recover_from, *target_time;
+    size_t target_serial;
+    int target_exclusive;
     db_config_init(&config);
+    archive_dir = base_backup_dir = recover_from = target_time = NULL;
+    target_serial = 0;
+    target_exclusive = 0;
     settings = 0;
     db_server_options_init(&serve);
     serving = 0;
@@ -549,6 +654,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--no-socket")) { serve.socket_directory = NULL; continue; }
         if (!strcmp(argv[i], "--no-shapes")) { serve.shapes = 0; continue; }
         if (!strcmp(argv[i], "--require-tls")) { serve.require_tls = 1; continue; }
+        if (!strcmp(argv[i], "--recovery-target-exclusive")) { target_exclusive = 1; continue; }
         if (i + 1 == argc) goto usage;
         if (strcmp(argv[i], "-e") == 0 && argument == NULL) argument = argv[++i];
         else if (!strcmp(argv[i], "--timeout-ms")) {
@@ -586,6 +692,47 @@ int main(int argc, char **argv)
             else serve.auth_local = method;
             i++;
         }
+        else if (!strcmp(argv[i], "--archive")) archive_dir = serve.archive = argv[++i];
+        else if (!strcmp(argv[i], "--wal-keep-size")) {
+            size_t bytes;
+            if (!parse_bytes(argv[++i], &bytes)) goto usage;
+            serve.wal_keep_bytes = (long)bytes;
+            serve.given |= DB_SERVER_GIVEN_WAL_KEEP;
+        } else if (!strcmp(argv[i], "--replica-of")) {
+            serve.replica_of = argv[++i];
+            serve.given |= DB_SERVER_GIVEN_PRIMARY;
+        }
+        else if (!strcmp(argv[i], "--max-standby-streaming-delay")) {
+            size_t ms;
+            if (!strcmp(argv[i + 1], "-1")) serve.standby_delay_ms = -1;
+            else if (!parse_bytes(argv[i + 1], &ms)) goto usage;
+            else serve.standby_delay_ms = (long)ms;
+            serve.given |= DB_SERVER_GIVEN_STANDBY_DELAY;
+            i++;
+        } else if (!strcmp(argv[i], "--wal-sender-timeout") || !strcmp(argv[i], "--wal-receiver-timeout") ||
+                   !strcmp(argv[i], "--recovery-min-apply-delay")) {
+            size_t ms;
+            if (!parse_bytes(argv[i + 1], &ms) || ms > 2147483647UL) goto usage;
+            if (!strcmp(argv[i], "--wal-sender-timeout")) {
+                serve.sender_timeout_ms = (long)ms;
+                serve.given |= DB_SERVER_GIVEN_SENDER_TIMEOUT;
+            } else if (!strcmp(argv[i], "--wal-receiver-timeout")) {
+                serve.receiver_timeout_ms = (long)ms;
+                serve.given |= DB_SERVER_GIVEN_RECEIVER_TIMEOUT;
+            } else {
+                serve.apply_delay_ms = (long)ms;
+                serve.given |= DB_SERVER_GIVEN_APPLY_DELAY;
+            }
+            i++;
+        } else if (!strcmp(argv[i], "--synchronous-standby-names")) {
+            serve.synchronous_standby_names = argv[++i];
+            serve.given |= DB_SERVER_GIVEN_SYNC_NAMES;
+        } else if (!strcmp(argv[i], "--base-backup")) base_backup_dir = argv[++i];
+        else if (!strcmp(argv[i], "--recover-from")) recover_from = argv[++i];
+        else if (!strcmp(argv[i], "--recovery-target-time")) target_time = argv[++i];
+        else if (!strcmp(argv[i], "--recovery-target-serial")) {
+            if (!parse_bytes(argv[++i], &target_serial) || !target_serial) goto usage;
+        }
         else if (!strcmp(argv[i], "--set") && settings < sizeof(setting) / sizeof(setting[0]) &&
                  strchr(argv[i + 1], '=')) setting[settings++] = argv[++i];
         else if (strcmp(argv[i], "--sort-memory") == 0 && !sort_set) {
@@ -614,6 +761,32 @@ int main(int argc, char **argv)
                                      db_status_name(status), visit_path);
         return status == DB_OK ? EXIT_SUCCESS : EXIT_FAILURE;
     }
+    if (base_backup_dir) {
+        /* --base-backup DIR: from a running server (--replica-of CONNINFO),
+         * or from a database not in use (--database SRC). */
+        if (serve.replica_of && !directory && !serving && !load_path)
+            return fetch_base_backup(&config, serve.replica_of, base_backup_dir) ? EXIT_SUCCESS : EXIT_FAILURE;
+        if (!directory || serve.replica_of || serving || load_path) goto usage;
+        status = db_open_live(&config, directory, &db);
+        if (status != DB_OK) {
+            fprintf(stderr, "%s: cannot open %s\n", db_status_name(status), directory);
+            return EXIT_FAILURE;
+        }
+        if (db_backup(db, base_backup_dir) != DB_OK) {
+            report_error(db);
+            db_close(db);
+            return EXIT_FAILURE;
+        }
+        fprintf(stderr, "dsadb: base backup at serial %lu into %s\n", db_stream_serial(db), base_backup_dir);
+        return db_close(db) == DB_OK ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (serve.replica_of) {
+        /* A replica: a new one starts from its primary's base backup. */
+        if (!serving || !directory || load_path || paged) goto usage;
+        if (store_absent(directory) && !fetch_base_backup(&config, serve.replica_of, directory)) return EXIT_FAILURE;
+    }
+    if ((recover_from || target_time || target_serial || target_exclusive) && (!directory || !recover_from))
+        goto usage;
     if (serving && !memory_set) {
         /* A server's database may use half the machine's memory. */
         long pages, size;
@@ -635,6 +808,30 @@ int main(int argc, char **argv)
     if (status != DB_OK) {
         fprintf(stderr, "%s: cannot open %s\n", db_status_name(status),
                 directory ? directory : (load_path ? load_path : "database"));
+        return EXIT_FAILURE;
+    }
+    if (recover_from) {
+        /* Point-in-time recovery: the archive's records applied to the
+         * backup in --database, up to the target. */
+        unsigned long applied;
+        char before[17];
+        sprintf(before, "%.16s", db_identity(db));
+        if (db_recover(db, recover_from, target_time, (unsigned long)target_serial, !target_exclusive, &applied) !=
+            DB_OK) {
+            report_error(db);
+            db_close(db);
+            return EXIT_FAILURE;
+        }
+        fprintf(stderr, "dsadb: recovered %lu records from %s: the database is at serial %lu\n", applied, recover_from,
+                db_stream_serial(db));
+        if (strcmp(before, db_identity(db)))
+            fprintf(stderr, "dsadb: the archive goes on past the target: a new history (identity %s) begins here; "
+                    "archive it to another directory\n", db_identity(db));
+        if (!serving && !argument) return db_close(db) == DB_OK ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (archive_dir && !serving && db_set_archive(db, archive_dir) != DB_OK) {
+        report_error(db);
+        db_close(db);
         return EXIT_FAILURE;
     }
     if (sort_set) db_set_sort_memory(db, sort_memory);
@@ -659,6 +856,7 @@ int main(int argc, char **argv)
         /* --serve: PostgreSQL's protocol until SIGINT or SIGTERM. */
         int failed;
         if (argument || dump || integrity || save_path || paged) { db_close(db); goto usage; }
+        serve.directory = directory;
         failed = db_serve(db, &serve);
         status = db_close(db);
         if (status != DB_OK) fprintf(stderr, "%s: closing the database\n", db_status_name(status));
@@ -690,6 +888,10 @@ usage:
     fputs("usage: dsadb [--timeout-ms MS] [--memory-limit BYTES] [--memory-stats] [--integrity-check] [--dump] [--paged] [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--set NAME=VALUE]...\n", stderr);
     fputs("             [--sort-stats] [--join-stats] [--scan-stats] [-e 'SQL; ...']\n", stderr);
     fputs("       dsadb [--database DIR | --load FILE] [--set NAME=VALUE]... --serve [--host ADDR] [--port N] [--socket-dir DIR] [--no-tcp] [--no-socket] [--max-connections N] [--idle-transaction-timeout MS] [--auth METHOD] [--auth-local METHOD] [--tls-cert FILE --tls-key FILE [--require-tls]] [--no-shapes] [--verbose]\n", stderr);
+    fputs("       dsadb ... --serve [--archive DIR] [--wal-keep-size BYTES] [--wal-sender-timeout MS] [--synchronous-standby-names NAMES]\n", stderr);
+    fputs("             [--replica-of CONNINFO [--max-standby-streaming-delay MS] [--wal-receiver-timeout MS] [--recovery-min-apply-delay MS]]\n", stderr);
+    fputs("       dsadb --base-backup DIR (--replica-of CONNINFO | --database SRC)\n", stderr);
+    fputs("       dsadb --database DIR --recover-from ARCHIVE [--recovery-target-time TIME | --recovery-target-serial N] [--recovery-target-exclusive] [--serve ...]\n", stderr);
     fputs("       dsadb [--memory-limit BYTES] [--memory-stats] (--list-snapshot FILE | --scan-snapshot FILE TABLE) | --version\n", stderr);
     return EXIT_FAILURE;
 }

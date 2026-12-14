@@ -15,6 +15,10 @@
 #define LOG_NAME "dsadb.wal"
 #define BOOT_NAME "dsadb.initializing"
 #define READY_NAME "dsadb.ready"
+#define RESTORING_NAME "dsadb.restoring"
+/* A base backup's pages are written through the WAL in runs of this many,
+ * each synced and checkpointed, so the log never holds the whole store. */
+#define RESTORE_RUN 1024UL
 
 struct db_live {
     int directory;
@@ -22,6 +26,7 @@ struct db_live {
 };
 
 static ds_status_t log_flush(db_t *db);
+static int sync_fd(int fd);
 
 /* The directory descriptor is also the lifetime of the exclusive flock.
  * Commits that synchronous_commit off left unsynced are synced first. */
@@ -86,6 +91,105 @@ db_status_t db_live_commit(db_t *db)
     return write_live(db, 0);
 }
 
+/* A replica's or a recovery's segment: another store's bytes appended and
+ * committed as this store's next segment (stream.c). */
+db_status_t db_live_append(db_t *db, const unsigned char *bytes, size_t size)
+{
+    db_status_t status;
+    ds_page_store_t *wal;
+    status = wal_open(db);
+    if (status != DB_OK) return status;
+    wal = &db->live->wal;
+    status = db_delta_write_raw(db, wal, bytes, size);
+    if (status != DB_OK) {
+        ds_page_store_close(wal);
+        return status;
+    }
+    if (commit_sync(db, 1) != DS_OK) {
+        db->uncertain = 1;
+        return db_check_usable(db);
+    }
+    auto_checkpoint(db);
+    return DB_OK;
+}
+
+int db_live_directory(db_t *db)
+{
+    return db && db->live ? db->live->directory : -1;
+}
+
+/* A base backup's pages: the store's logical pages as of now. */
+unsigned long db_store_pages(db_t *db)
+{
+    if (!db || !db->live || wal_open(db) != DB_OK) return 0;
+    return ds_page_store_count(&db->live->wal);
+}
+
+db_status_t db_store_read(db_t *db, unsigned long page, void *out)
+{
+    ds_status_t rc;
+    if (!db || !db->live) return DB_ERROR;
+    if (wal_open(db) != DB_OK) return db->error.code;
+    rc = ds_page_store_read(&db->live->wal, page, out);
+    return rc == DS_OK ? DB_OK : db_store_error(db, rc);
+}
+
+/* Compactions so far: a backup that spans one starts again. */
+unsigned long db_store_generation(db_t *db)
+{
+    return db ? db->store_generation : 0;
+}
+
+/* A base backup's pages written into an empty store, in runs committed
+ * and checkpointed; until db_store_written the directory is marked as
+ * being restored, and no one opens it. */
+db_status_t db_store_write(db_t *db, unsigned long page, const void *in)
+{
+    ds_status_t rc;
+    if (!db || !db->live) return DB_ERROR;
+    if (wal_open(db) != DB_OK) return db->error.code;
+    if (!db->restoring) {
+        int fd;
+        if (ds_page_store_count(&db->live->wal) != 0)
+            return db_fail(db, DB_STATE, 0, "a base backup goes into an empty store");
+        fd = openat(db->live->directory, RESTORING_NAME, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0 || sync_fd(fd) != 0) {
+            if (fd >= 0) (void)close(fd);
+            return db_fail(db, DB_IO, 0, "cannot mark the store as being restored");
+        }
+        (void)close(fd);
+        if (sync_fd(db->live->directory) != 0) return db_fail(db, DB_IO, 0, "cannot sync the store's directory");
+        db->restoring = 1;
+        db->uncertain = 0;
+    }
+    rc = ds_page_store_write(&db->live->wal, page, in);
+    if (rc != DS_OK) return db_store_error(db, rc);
+    if (++db->restored_pages % RESTORE_RUN == 0) {
+        rc = ds_page_store_sync(&db->live->wal);
+        if (rc == DS_OK) rc = ds_wal_store_checkpoint(&db->live->wal);
+        if (rc != DS_OK) return db_store_error(db, rc);
+    }
+    return DB_OK;
+}
+
+db_status_t db_store_written(db_t *db)
+{
+    ds_status_t rc;
+    if (!db || !db->live) return DB_ERROR;
+    if (wal_open(db) != DB_OK) return db->error.code;
+    rc = ds_page_store_sync(&db->live->wal);
+    if (rc == DS_OK) rc = ds_wal_store_checkpoint(&db->live->wal);
+    if (rc != DS_OK) return db_store_error(db, rc);
+    if (db->restoring) {
+        if (unlinkat(db->live->directory, RESTORING_NAME, 0) != 0 && errno != ENOENT)
+            return db_fail(db, DB_IO, 0, "cannot unmark the restored store");
+        if (sync_fd(db->live->directory) != 0) return db_fail(db, DB_IO, 0, "cannot sync the store's directory");
+    }
+    db->restoring = 0;
+    /* The rows are not loaded: the store is opened again to read them. */
+    return DB_OK;
+}
+
 /* A schema change to the owner earlier in this transaction is not in the
  * log yet; its commit record will carry the sequence state instead. */
 static int pending_schema(const db_t *db, const db_table_t *owner)
@@ -108,6 +212,8 @@ db_status_t db_live_sequence(db_t *db, db_table_t *owner, const db_sequence_t *s
     ds_page_store_t *wal;
     db_status_t status;
     if (!db->live || owner->temporary || pending_schema(db, owner)) return DB_OK;
+    if (db->standby && !db->applying)
+        return db_fail_state(db, "25006", DB_STATE, 0, "cannot execute nextval() in a read-only transaction");
     status = wal_open(db);
     if (status != DB_OK) return status;
     wal = &db->live->wal;
@@ -212,7 +318,9 @@ int db_compaction_due(db_t *db)
     size_t cursor;
     const void *key;
     void *value;
-    if (!db || !db->live || db->read_store || db->uncertain || db->logged_changes < db->compact_check) return 0;
+    /* A replica compacts when its primary does (stream.c), never alone. */
+    if (!db || !db->live || db->read_store || db->uncertain || db->standby ||
+        db->logged_changes < db->compact_check) return 0;
     ratio = db_setting_global(db, DB_SETTING_COMPACT_RATIO);
     live = 0;
     cursor = 0;
@@ -431,6 +539,8 @@ static ds_status_t log_sync(void *impl)
         if (done == 0) {
             r->unsynced = 0;
             (void)clock_gettime(CLOCK_MONOTONIC, &r->synced);
+            /* Durable: the change stream's records go out. */
+            db_stream_synced(r->db);
             return DS_OK;
         }
         /* A descriptor or file system without fdatasync: fsync instead. */
@@ -441,6 +551,7 @@ static ds_status_t log_sync(void *impl)
     if (rc == DS_OK) {
         r->unsynced = 0;
         (void)clock_gettime(CLOCK_MONOTONIC, &r->synced);
+        db_stream_synced(r->db);
     }
     return rc;
 }
@@ -519,8 +630,11 @@ static ds_status_t commit_sync(db_t *db, int may_wait)
         if (rc == DS_OK && r->unsynced) db->sync_owed = 1;
         return rc;
     }
-    if (!r || !may_wait || db->settings[DB_SETTING_SYNCHRONOUS_COMMIT])
-        return ds_page_store_sync(&db->live->wal);
+    if (!r || !may_wait || db->settings[DB_SETTING_SYNCHRONOUS_COMMIT]) {
+        rc = ds_page_store_sync(&db->live->wal);
+        if (rc == DS_OK && !r) db_stream_synced(db);
+        return rc;
+    }
     r->lazy = 1;
     rc = ds_page_store_sync(&db->live->wal);
     r->lazy = 0;
@@ -623,6 +737,10 @@ static db_status_t open_directory(db_t *db, const char *path, int existing)
     if (ready && !S_ISDIR(info.st_mode)) return DB_FORMAT;
     boot = entry(dir, BOOT_NAME, &info);
     if (boot < 0) return DB_IO;
+    rc = entry(dir, RESTORING_NAME, &info);
+    if (rc < 0) return DB_IO;
+    /* A base backup that did not finish: not a database. */
+    if (rc) return DB_FORMAT;
     if (boot && (!S_ISDIR(info.st_mode) || ready)) return DB_FORMAT;
     if (!ready && existing) return DB_FORMAT;
     if (!ready) {

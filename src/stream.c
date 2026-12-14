@@ -1,0 +1,1246 @@
+/* The change stream: every write of a live store, numbered, for an archive
+ * (point-in-time recovery) and for replicas (streaming replication), as
+ * PostgreSQL ships its WAL.
+ *
+ * A live store is a history of segments: each a commit's records, a
+ * sequence's state, or a compaction's image of every table. The stream
+ * numbers them. The serial counts the segments of the store's history,
+ * and a compaction image carries it (tag 16), so opening the store, a copy
+ * of it or a replica of it counts the same. A segment's bytes are captured
+ * as written (the writer's tee) and handed out once the log is synced:
+ * first to the archive, then to the consumer (a server's replicas). A
+ * compaction goes out as a marker only: its renumbering of row slots is
+ * deterministic, so a replica or a recovery compacts at the same point and
+ * keeps the slots the primary's later records name.
+ *
+ * A replica applies records in order (db_stream_apply): a segment's
+ * records replayed onto its tables and appended to its own store, a
+ * compaction run as its own.
+ *
+ * A base backup is a copy of the store's pages (db_backup, or a server's
+ * BASE_BACKUP through db_store_read), with the identity file that names
+ * the history. Point-in-time recovery opens a backup and applies the
+ * archive's records up to a time or a serial (db_recover).
+ *
+ * The archive is a directory with a directory per history (named by its
+ * identity: a promoted replica or a recovery that stopped short begins
+ * another, beside the first), each of files named by their first serial
+ * (16 hex digits, .dsar). A file begins with "DSAR", a version, the
+ * identity and its first serial; each record is its size, a CRC-32, its
+ * serial, its time (UTC seconds and microseconds), its kind and its
+ * bytes. A file is synced when it is full (DSADB_ARCHIVE_FILE_BYTES), when
+ * switched (pg_switch_wal), at close, and at most a second after a
+ * record. A torn record at a file's end (a crash while appending) ends the
+ * history read from it and is cut off when archiving resumes. One writer
+ * per history: its directory's .lock is held (fcntl) while archiving. */
+#define _POSIX_C_SOURCE 200809L
+#include "snapshot.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#define ARCHIVE_HEAD 32
+#define RECORD_HEAD 29
+#ifndef DSADB_ARCHIVE_FILE_BYTES
+#define DSADB_ARCHIVE_FILE_BYTES (16L * 1024L * 1024L)
+#endif
+#define RECORD_LIMIT 0x40000000UL
+#define IDENTITY_NAME "dsadb.identity"
+#define HISTORY_NAME "dsadb.history"
+#define HISTORY_BYTES 4096
+#define LABEL_NAME "backup_label"
+
+typedef struct pending {
+    int kind;
+    unsigned long serial, seconds, micros;
+    unsigned char *bytes;
+    size_t size;
+} pending_t;
+
+struct db_archive {
+    char path[1024];                /* The history's directory. */
+    int fd;                         /* The file being written; -1 none. */
+    int lock;                       /* The history's .lock, held; -1 none. */
+    unsigned long first, last;      /* Its first serial; the last archived. */
+    long size;                      /* Its bytes. */
+    double synced;                  /* When it was last synced. */
+    unsigned long archived, failed;
+    char last_name[40], failed_name[40];
+    double last_time, failed_time, reset_time;
+    char error[200];
+};
+
+/* ---- bytes and time ---------------------------------------------------- */
+
+static void put32(unsigned char *p, unsigned long n)
+{
+    p[0] = (unsigned char)n;
+    p[1] = (unsigned char)(n >> 8);
+    p[2] = (unsigned char)(n >> 16);
+    p[3] = (unsigned char)(n >> 24);
+}
+
+static unsigned long get32(const unsigned char *p)
+{
+    return (unsigned long)p[0] | (unsigned long)p[1] << 8 | (unsigned long)p[2] << 16 | (unsigned long)p[3] << 24;
+}
+
+static unsigned long high_half(unsigned long n)
+{
+    return (n >> 16) >> 16;
+}
+
+static unsigned long join_halves(unsigned long high, unsigned long low)
+{
+    return ((high << 16) << 16) | low;
+}
+
+static void now_parts(unsigned long *seconds, unsigned long *micros)
+{
+    struct timeval t;
+    if (gettimeofday(&t, NULL) != 0) {
+        *seconds = (unsigned long)time(NULL);
+        *micros = 0;
+        return;
+    }
+    *seconds = (unsigned long)t.tv_sec;
+    *micros = (unsigned long)t.tv_usec;
+}
+
+static double now_double(void)
+{
+    unsigned long s, us;
+    now_parts(&s, &us);
+    return (double)s + (double)us / 1e6;
+}
+
+static int sync_fd(int fd)
+{
+    int rc;
+    do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+static int sync_directory(const char *path)
+{
+    int fd, rc;
+    fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    rc = sync_fd(fd);
+    (void)close(fd);
+    return rc;
+}
+
+static int write_all(int fd, const void *data, size_t size)
+{
+    const unsigned char *p;
+    p = (const unsigned char *)data;
+    while (size) {
+        ssize_t n;
+        n = write(fd, p, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        p += n;
+        size -= (size_t)n;
+    }
+    return 0;
+}
+
+static int read_all(int fd, void *data, size_t size)
+{
+    unsigned char *p;
+    p = (unsigned char *)data;
+    while (size) {
+        ssize_t n;
+        n = read(fd, p, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        p += n;
+        size -= (size_t)n;
+    }
+    return 0;
+}
+
+/* ---- capture ------------------------------------------------------------ */
+
+/* The writer's tee: the bytes of the segment it writes, while something
+ * wants the stream. */
+ds_vec_t *db_stream_tee(db_t *db)
+{
+    if (!db->stream_capture) return NULL;
+    if (!db->stream_tee_ready) {
+        ds_vec_init(&db->stream_tee, 1, &db->context);
+        db->stream_tee_ready = 1;
+    }
+    ds_vec_clear(&db->stream_tee);
+    return &db->stream_tee;
+}
+
+/* A segment was written: the next serial, and its record kept until the
+ * log is synced. A record that cannot be kept fails the write, which is
+ * then discarded with its serial. */
+db_status_t db_stream_written(db_t *db, int kind)
+{
+    pending_t p;
+    db->stream_serial++;
+    if (kind == 'P') db->store_generation++;
+    if (!db->stream_capture) return DB_OK;
+    memset(&p, 0, sizeof(p));
+    p.kind = kind;
+    p.serial = db->stream_serial;
+    now_parts(&p.seconds, &p.micros);
+    if (kind == 'S') {
+        p.size = db->stream_tee_ready ? ds_vec_size(&db->stream_tee) : 0;
+        p.bytes = (unsigned char *)db_alloc(db, p.size ? p.size : 1);
+        if (!p.bytes) {
+            db->stream_serial--;
+            return db_alloc_error(db);
+        }
+        if (p.size) memcpy(p.bytes, ds_vec_data(&db->stream_tee), p.size);
+    }
+    if (!db->stream_pending_ready) {
+        ds_vec_init(&db->stream_pending, sizeof(pending_t), &db->context);
+        db->stream_pending_ready = 1;
+    }
+    if (ds_vec_push(&db->stream_pending, &p) != DS_OK) {
+        db_free(db, p.bytes);
+        db->stream_serial--;
+        return db_alloc_error(db);
+    }
+    return DB_OK;
+}
+
+static void archive_append(db_t *db, const pending_t *p);
+
+/* The log is synced: what was written is durable, and goes out. */
+void db_stream_synced(db_t *db)
+{
+    size_t i, n;
+    if (!db->stream_pending_ready || !(n = ds_vec_size(&db->stream_pending))) return;
+    for (i = 0; i < n; i++) {
+        pending_t *p;
+        db_stream_record_t r;
+        p = (pending_t *)ds_vec_at(&db->stream_pending, i);
+        if (db->archive) archive_append(db, p);
+        if (db->stream_fn) {
+            r.kind = p->kind;
+            r.serial = p->serial;
+            r.seconds = p->seconds;
+            r.micros = p->micros;
+            r.bytes = p->bytes;
+            r.size = p->size;
+            db->stream_fn(db->stream_user, &r);
+        }
+        db_free(db, p->bytes);
+    }
+    ds_vec_clear(&db->stream_pending);
+}
+
+db_status_t db_set_change_stream(db_t *db, db_stream_fn fn, void *user)
+{
+    if (!db) return DB_ERROR;
+    db->stream_fn = fn;
+    db->stream_user = user;
+    db->stream_capture = fn != NULL || db->archive != NULL;
+    return DB_OK;
+}
+
+unsigned long db_stream_serial(db_t *db)
+{
+    return db ? db->stream_serial : 0;
+}
+
+/* ---- the identity of a history ------------------------------------------ */
+
+static void random_hex(char out[17])
+{
+    unsigned char b[8];
+    unsigned long mix;
+    int fd, i, got;
+    got = 0;
+    fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        got = read_all(fd, b, sizeof(b)) == 0;
+        (void)close(fd);
+    }
+    if (!got) {
+        mix = (unsigned long)time(NULL) ^ ((unsigned long)getpid() << 16) ^ (unsigned long)clock();
+        for (i = 0; i < 8; i++) {
+            mix = mix * 1103515245UL + 12345UL;
+            b[i] = (unsigned char)(mix >> 16);
+        }
+    }
+    for (i = 0; i < 8; i++) sprintf(out + 2 * i, "%02x", b[i]);
+    out[16] = '\0';
+}
+
+static int read_identity(int dir, char out[17])
+{
+    char text[64];
+    int fd, n, i;
+    fd = openat(dir, IDENTITY_NAME, O_RDONLY);
+    if (fd < 0) return 0;
+    n = (int)read(fd, text, sizeof(text) - 1);
+    (void)close(fd);
+    if (n < 16) return 0;
+    for (i = 0; i < 16; i++)
+        if (!((text[i] >= '0' && text[i] <= '9') || (text[i] >= 'a' && text[i] <= 'f'))) return 0;
+    memcpy(out, text, 16);
+    out[16] = '\0';
+    return 1;
+}
+
+static int write_identity(int dir, const char *identity)
+{
+    char text[32];
+    int fd, ok;
+    sprintf(text, "%s\n", identity);
+    fd = openat(dir, IDENTITY_NAME ".new", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return 0;
+    ok = write_all(fd, text, strlen(text)) == 0 && sync_fd(fd) == 0;
+    (void)close(fd);
+    ok = ok && renameat(dir, IDENTITY_NAME ".new", dir, IDENTITY_NAME) == 0 && sync_fd(dir) == 0;
+    return ok;
+}
+
+/* The identity of the store's history: in its directory (made once),
+ * copied by backups and replicas, made anew by a promotion. */
+const char *db_identity(db_t *db)
+{
+    int dir;
+    if (!db) return "";
+    if (db->identity[0]) return db->identity;
+    dir = db_live_directory(db);
+    if (dir >= 0 && read_identity(dir, db->identity)) return db->identity;
+    random_hex(db->identity);
+    if (dir >= 0 && !db->read_store) (void)write_identity(dir, db->identity);
+    return db->identity;
+}
+
+db_status_t db_adopt_identity(db_t *db, const char *identity)
+{
+    int dir, i;
+    if (!db || !identity || strlen(identity) != 16) return DB_ERROR;
+    for (i = 0; i < 16; i++)
+        if (!((identity[i] >= '0' && identity[i] <= '9') || (identity[i] >= 'a' && identity[i] <= 'f')))
+            return db_fail(db, DB_RANGE, 0, "an identity is 16 hexadecimal digits");
+    memcpy(db->identity, identity, 17);
+    dir = db_live_directory(db);
+    if (dir >= 0 && !write_identity(dir, db->identity))
+        return db_fail(db, DB_IO, 0, "cannot write the store's identity");
+    return DB_OK;
+}
+
+/* ---- a history's ancestors ------------------------------------------------ */
+
+/* The histories a store's came from, oldest first, each where this one
+ * left it: "identity:serial ..." (dsadb.history; empty for a first
+ * history). A replica of an ancestor no further than that serial can
+ * follow this history (a promoted replica's peers and cascaded replicas). */
+int db_history_find(const char *history, const char *identity, unsigned long *serial)
+{
+    const char *p;
+    if (!history || !identity || strlen(identity) != 16) return 0;
+    for (p = history; *p; ) {
+        while (*p == ' ' || *p == '\n') p++;
+        if (!*p) break;
+        if (!strncmp(p, identity, 16) && p[16] == ':') {
+            *serial = strtoul(p + 17, NULL, 10);
+            return 1;
+        }
+        while (*p && *p != ' ' && *p != '\n') p++;
+    }
+    return 0;
+}
+
+/* The history text well formed: entries of 16 hex digits, ':', a serial. */
+static int history_valid(const char *history)
+{
+    const char *p;
+    int i;
+    if (strlen(history) >= HISTORY_BYTES) return 0;
+    for (p = history; *p; ) {
+        while (*p == ' ' || *p == '\n') p++;
+        if (!*p) break;
+        for (i = 0; i < 16; i++)
+            if (!((p[i] >= '0' && p[i] <= '9') || (p[i] >= 'a' && p[i] <= 'f'))) return 0;
+        if (p[16] != ':' || !(p[17] >= '0' && p[17] <= '9')) return 0;
+        for (p += 17; *p >= '0' && *p <= '9'; p++) {}
+        if (*p && *p != ' ' && *p != '\n') return 0;
+    }
+    return 1;
+}
+
+static int write_history(int dir, const char *history)
+{
+    int fd, ok;
+    fd = openat(dir, HISTORY_NAME ".new", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return 0;
+    ok = write_all(fd, history, strlen(history)) == 0 && write_all(fd, "\n", 1) == 0 && sync_fd(fd) == 0;
+    (void)close(fd);
+    ok = ok && renameat(dir, HISTORY_NAME ".new", dir, HISTORY_NAME) == 0 && sync_fd(dir) == 0;
+    return ok;
+}
+
+const char *db_identity_history(db_t *db)
+{
+    int dir, fd;
+    ssize_t n;
+    char text[HISTORY_BYTES];
+    if (!db) return "";
+    if (db->lineage) return db->lineage;
+    text[0] = '\0';
+    dir = db_live_directory(db);
+    if (dir >= 0 && (fd = openat(dir, HISTORY_NAME, O_RDONLY)) >= 0) {
+        n = read(fd, text, sizeof(text) - 1);
+        (void)close(fd);
+        text[n > 0 ? n : 0] = '\0';
+        while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == ' ')) text[--n] = '\0';
+        if (!history_valid(text)) text[0] = '\0';
+    }
+    db->lineage = (char *)db_alloc(db, strlen(text) + 1);
+    if (!db->lineage) return "";
+    strcpy(db->lineage, text);
+    return db->lineage;
+}
+
+static db_status_t set_history(db_t *db, const char *history)
+{
+    char *copy;
+    int dir;
+    if (!history_valid(history)) return db_fail(db, DB_RANGE, 0, "a history is identity:serial entries");
+    copy = (char *)db_alloc(db, strlen(history) + 1);
+    if (!copy) return db_alloc_error(db);
+    strcpy(copy, history);
+    dir = db_live_directory(db);
+    if (dir >= 0 && !write_history(dir, copy)) {
+        db_free(db, copy);
+        return db_fail(db, DB_IO, 0, "cannot write the store's history");
+    }
+    if (db->lineage) db_free(db, db->lineage);
+    db->lineage = copy;
+    return DB_OK;
+}
+
+db_status_t db_adopt_history(db_t *db, const char *history)
+{
+    if (!db || !history) return DB_ERROR;
+    return set_history(db, history);
+}
+
+db_status_t db_identity_renew(db_t *db)
+{
+    int dir;
+    char *grown;
+    const char *before;
+    db_status_t status;
+    /* The history left, and where: this one's first ancestor entry. */
+    (void)db_identity(db);
+    before = db_identity_history(db);
+    grown = (char *)db_alloc(db, strlen(before) + 40);
+    if (!grown) return db_alloc_error(db);
+    sprintf(grown, "%s%s%s:%lu", before, before[0] ? " " : "", db->identity, db->stream_serial);
+    if (strlen(grown) >= HISTORY_BYTES) {
+        /* The oldest ancestors go: a replica that far behind is made anew. */
+        char *cut;
+        cut = strchr(grown + strlen(grown) - HISTORY_BYTES / 2, ' ');
+        if (cut) memmove(grown, cut + 1, strlen(cut + 1) + 1);
+    }
+    random_hex(db->identity);
+    dir = db_live_directory(db);
+    if (dir >= 0 && !write_identity(dir, db->identity)) {
+        db_free(db, grown);
+        return db_fail(db, DB_IO, 0, "cannot write the store's new identity");
+    }
+    status = set_history(db, grown);
+    db_free(db, grown);
+    return status;
+}
+
+/* ---- the archive --------------------------------------------------------- */
+
+static void archive_file_name(unsigned long first, char out[40])
+{
+    sprintf(out, "%08lx%08lx.dsar", high_half(first), first & 0xFFFFFFFFUL);
+}
+
+static int archive_file_first(const char *name, unsigned long *first)
+{
+    size_t i;
+    unsigned long high, low;
+    if (strlen(name) != 21 || strcmp(name + 16, ".dsar")) return 0;
+    for (i = 0; i < 16; i++)
+        if (!((name[i] >= '0' && name[i] <= '9') || (name[i] >= 'a' && name[i] <= 'f'))) return 0;
+    {
+        char part[9];
+        memcpy(part, name, 8);
+        part[8] = '\0';
+        high = strtoul(part, NULL, 16);
+        memcpy(part, name + 8, 8);
+        low = strtoul(part, NULL, 16);
+    }
+    *first = join_halves(high, low);
+    return 1;
+}
+
+static void record_head(unsigned char *h, const pending_t *p)
+{
+    put32(h + 8, high_half(p->serial));
+    put32(h + 12, p->serial & 0xFFFFFFFFUL);
+    put32(h + 16, high_half(p->seconds));
+    put32(h + 20, p->seconds & 0xFFFFFFFFUL);
+    put32(h + 24, p->micros);
+    h[28] = (unsigned char)p->kind;
+    put32(h, (unsigned long)p->size);
+    put32(h + 4, db_crc32(db_crc32(0, h + 8, RECORD_HEAD - 8), p->bytes ? p->bytes : h, p->bytes ? p->size : 0));
+}
+
+/* The files of an archive, by first serial. */
+typedef struct archive_files {
+    unsigned long *firsts;
+    size_t count;
+} archive_files_t;
+
+static int compare_serials(const void *a, const void *b)
+{
+    unsigned long x, y;
+    x = *(const unsigned long *)a;
+    y = *(const unsigned long *)b;
+    return x < y ? -1 : x > y;
+}
+
+static int list_archive(const char *path, archive_files_t *out)
+{
+    DIR *d;
+    struct dirent *e;
+    size_t capacity;
+    out->firsts = NULL;
+    out->count = 0;
+    capacity = 0;
+    d = opendir(path);
+    if (!d) return errno == ENOENT ? 0 : -1;
+    while ((e = readdir(d)) != NULL) {
+        unsigned long first;
+        if (!archive_file_first(e->d_name, &first)) continue;
+        if (out->count == capacity) {
+            unsigned long *grown;
+            capacity = capacity ? capacity * 2 : 64;
+            grown = (unsigned long *)realloc(out->firsts, capacity * sizeof(unsigned long));
+            if (!grown) {
+                closedir(d);
+                free(out->firsts);
+                out->firsts = NULL;
+                return -1;
+            }
+            out->firsts = grown;
+        }
+        out->firsts[out->count++] = first;
+    }
+    closedir(d);
+    if (out->count) qsort(out->firsts, out->count, sizeof(unsigned long), compare_serials);
+    return 0;
+}
+
+/* One file's records from its start: fn for each (a nonzero answer stops
+ * the reading); the offset after the last whole record, its serial, and
+ * the file's identity. 0 ends cleanly; -1 a header that is no archive's. */
+typedef int (*record_fn)(void *user, const db_stream_record_t *record);
+
+static int read_archive_file(const char *path, unsigned long first, char identity[17], unsigned long *last,
+                             long *end, record_fn fn, void *user, int *stopped)
+{
+    char name[40], full[1100];
+    unsigned char head[ARCHIVE_HEAD], rec[RECORD_HEAD];
+    unsigned char *bytes;
+    size_t capacity;
+    long at;
+    int fd;
+    *stopped = 0;
+    archive_file_name(first, name);
+    sprintf(full, "%.1000s/%s", path, name);
+    fd = open(full, O_RDONLY);
+    if (fd < 0) return -1;
+    if (read_all(fd, head, sizeof(head)) != 0 || memcmp(head, "DSAR", 4) || get32(head + 4) != 1 ||
+        join_halves(get32(head + 24), get32(head + 28)) != first) {
+        (void)close(fd);
+        return -1;
+    }
+    memcpy(identity, head + 8, 16);
+    identity[16] = '\0';
+    at = ARCHIVE_HEAD;
+    *last = first - 1;
+    bytes = NULL;
+    capacity = 0;
+    for (;;) {
+        unsigned long size, serial;
+        db_stream_record_t r;
+        if (read_all(fd, rec, sizeof(rec)) != 0) break;
+        size = get32(rec);
+        serial = join_halves(get32(rec + 8), get32(rec + 12));
+        if (size > RECORD_LIMIT || serial != *last + 1 || (rec[28] != 'S' && rec[28] != 'P')) break;
+        if (size > capacity) {
+            unsigned char *grown;
+            grown = (unsigned char *)realloc(bytes, size);
+            if (!grown) break;
+            bytes = grown;
+            capacity = size;
+        }
+        if (size && read_all(fd, bytes, size) != 0) break;
+        if (get32(rec + 4) != db_crc32(db_crc32(0, rec + 8, RECORD_HEAD - 8), size ? bytes : rec, size)) break;
+        *last = serial;
+        at += RECORD_HEAD + (long)size;
+        if (fn && !*stopped) {
+            r.kind = rec[28];
+            r.serial = serial;
+            r.seconds = join_halves(get32(rec + 16), get32(rec + 20));
+            r.micros = get32(rec + 24);
+            r.bytes = size ? bytes : NULL;
+            r.size = size;
+            if (fn(user, &r)) {
+                *stopped = 1;
+                break;
+            }
+        }
+    }
+    free(bytes);
+    (void)close(fd);
+    *end = at;
+    return 0;
+}
+
+static void archive_failed(db_t *db, const char *what)
+{
+    struct db_archive *a;
+    a = db->archive;
+    a->failed++;
+    a->failed_time = now_double();
+    archive_file_name(a->first, a->failed_name);
+    sprintf(a->error, "%.120s: %.60s", what, strerror(errno));
+    if (a->fd >= 0) (void)close(a->fd);
+    a->fd = -1;
+}
+
+static int archive_start_file(db_t *db, unsigned long first)
+{
+    struct db_archive *a;
+    unsigned char head[ARCHIVE_HEAD];
+    char name[40], full[1100];
+    a = db->archive;
+    archive_file_name(first, name);
+    sprintf(full, "%.1000s/%s", a->path, name);
+    a->fd = open(full, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0600);
+    if (a->fd < 0) {
+        archive_failed(db, "cannot create an archive file");
+        return 0;
+    }
+    memset(head, 0, sizeof(head));
+    memcpy(head, "DSAR", 4);
+    put32(head + 4, 1);
+    memcpy(head + 8, db_identity(db), 16);
+    put32(head + 24, high_half(first));
+    put32(head + 28, first & 0xFFFFFFFFUL);
+    if (write_all(a->fd, head, sizeof(head)) != 0) {
+        archive_failed(db, "cannot write an archive file");
+        return 0;
+    }
+    (void)sync_directory(a->path);
+    a->first = first;
+    a->size = ARCHIVE_HEAD;
+    return 1;
+}
+
+static void archive_sync_file(db_t *db)
+{
+    struct db_archive *a;
+    a = db->archive;
+    if (a->fd >= 0 && sync_fd(a->fd) != 0) archive_failed(db, "cannot sync an archive file");
+    a->synced = now_double();
+}
+
+static void archive_append(db_t *db, const pending_t *p)
+{
+    struct db_archive *a;
+    unsigned char head[RECORD_HEAD];
+    a = db->archive;
+    if (p->serial <= a->last) return;
+    if (a->fd < 0 || p->serial != a->last + 1) {
+        /* A file of its own after a gap, or after a failure. */
+        if (a->fd >= 0) {
+            archive_sync_file(db);
+            (void)close(a->fd);
+            a->fd = -1;
+        }
+        if (!archive_start_file(db, p->serial)) return;
+    }
+    record_head(head, p);
+    if (write_all(a->fd, head, sizeof(head)) != 0 || (p->size && write_all(a->fd, p->bytes, p->size) != 0)) {
+        archive_failed(db, "cannot append to an archive file");
+        return;
+    }
+    a->size += RECORD_HEAD + (long)p->size;
+    a->last = p->serial;
+    a->archived++;
+    a->last_time = now_double();
+    archive_file_name(a->first, a->last_name);
+    if (a->size >= DSADB_ARCHIVE_FILE_BYTES) {
+        archive_sync_file(db);
+        if (a->fd >= 0) (void)close(a->fd);
+        a->fd = -1;
+    } else if (a->last_time - a->synced >= 1.0) archive_sync_file(db);
+}
+
+/* The history's directory in an archive: DIR/identity when there is one
+ * (or when making it); else DIR itself, as one history's directory named
+ * outright. */
+static void history_path(const char *directory, const char *identity, int making, char *out)
+{
+    struct stat st;
+    size_t n;
+    n = strlen(directory);
+    if (n > 1000) n = 1000;
+    memcpy(out, directory, n);
+    out[n] = '\0';
+    if (!identity || !identity[0]) return;
+    out[n] = '/';
+    memcpy(out + n + 1, identity, 16);
+    out[n + 17] = '\0';
+    if (making || (stat(out, &st) == 0 && S_ISDIR(st.st_mode))) return;
+    out[n] = '\0';
+}
+
+/* Holds the history's .lock: one writer at a time. */
+static int lock_history(const char *path)
+{
+    char full[1100];
+    struct flock l;
+    int fd;
+    sprintf(full, "%.1000s/.lock", path);
+    fd = open(full, O_RDWR | O_CREAT, 0600);
+    if (fd < 0) return -1;
+    memset(&l, 0, sizeof(l));
+    l.l_type = F_WRLCK;
+    l.l_whence = SEEK_SET;
+    if (fcntl(fd, F_SETLK, &l) != 0) {
+        (void)close(fd);
+        return -2;
+    }
+    return fd;
+}
+
+/* Archiving into directory (made if missing), in its directory for this
+ * history: every synced write from now on, after its last record. A
+ * history's archive ahead of this store, or another server writing it,
+ * is refused. */
+db_status_t db_set_archive(db_t *db, const char *directory)
+{
+    struct db_archive *a;
+    archive_files_t files;
+    char identity[17], path[1100];
+    int lock;
+    if (!db) return DB_ERROR;
+    db_clear_error(db);
+    if (!directory) {
+        db_archive_close(db);
+        db->stream_capture = db->stream_fn != NULL;
+        return DB_OK;
+    }
+    if (!db->live) return db_fail(db, DB_STATE, 0, "archiving needs a live database (--database)");
+    if (strlen(directory) + 18 >= sizeof(a->path)) return db_fail(db, DB_RANGE, 0, "archive path too long");
+    if (mkdir(directory, 0700) != 0 && errno != EEXIST)
+        return db_fail(db, DB_IO, 0, "cannot make the archive directory");
+    history_path(directory, db_identity(db), 1, path);
+    if (mkdir(path, 0700) != 0 && errno != EEXIST)
+        return db_fail(db, DB_IO, 0, "cannot make the archive's directory for this history");
+    (void)sync_directory(directory);
+    if (list_archive(path, &files) != 0) return db_fail(db, DB_IO, 0, "cannot read the archive directory");
+    db_archive_close(db);
+    lock = lock_history(path);
+    if (lock < 0) {
+        free(files.firsts);
+        return db_fail(db, lock == -2 ? DB_BUSY : DB_IO, 0, lock == -2 ?
+                       "another server is archiving this database's history into that directory" :
+                       "cannot lock the archive's directory for this history");
+    }
+    a = (struct db_archive *)db_alloc(db, sizeof(*a));
+    if (!a) {
+        free(files.firsts);
+        (void)close(lock);
+        return db_alloc_error(db);
+    }
+    memset(a, 0, sizeof(*a));
+    strcpy(a->path, path);
+    a->fd = -1;
+    a->lock = lock;
+    a->last = db->stream_serial;
+    a->reset_time = now_double();
+    if (files.count) {
+        unsigned long last, first;
+        long end;
+        int stopped;
+        first = files.firsts[files.count - 1];
+        if (read_archive_file(path, first, identity, &last, &end, NULL, NULL, &stopped) != 0) {
+            free(files.firsts);
+            (void)close(lock);
+            db_free(db, a);
+            return db_fail(db, DB_CORRUPT, 0, "the archive's last file is no archive file");
+        }
+        if (strcmp(identity, db_identity(db))) {
+            free(files.firsts);
+            (void)close(lock);
+            db_free(db, a);
+            return db_fail(db, DB_STATE, 0, "the archive belongs to another database's history");
+        }
+        if (last > db->stream_serial) {
+            free(files.firsts);
+            (void)close(lock);
+            db_free(db, a);
+            return db_fail(db, DB_STATE, 0, "the archive holds changes this database does not have: bring it "
+                                            "forward from the archive (--recover-from) first");
+        }
+        if (last == db->stream_serial && last >= first) {
+            /* Go on in that file, a torn record cut off. */
+            char name[40], full[1100];
+            archive_file_name(first, name);
+            sprintf(full, "%.1000s/%s", path, name);
+            a->fd = open(full, O_WRONLY | O_APPEND);
+            if (a->fd >= 0 && ftruncate(a->fd, (off_t)end) != 0) {
+                (void)close(a->fd);
+                a->fd = -1;
+            }
+            if (a->fd >= 0) {
+                a->first = first;
+                a->size = end;
+            }
+        }
+    }
+    free(files.firsts);
+    a->synced = now_double();
+    db->archive = a;
+    db->stream_capture = 1;
+    (void)db_identity(db);
+    return DB_OK;
+}
+
+/* pg_switch_wal: the file being written is synced and closed; the next
+ * record starts another. */
+db_status_t db_archive_switch(db_t *db)
+{
+    if (!db || !db->archive) return DB_OK;
+    if (db->archive->fd >= 0) {
+        archive_sync_file(db);
+        if (db->archive->fd >= 0) (void)close(db->archive->fd);
+        db->archive->fd = -1;
+    }
+    return DB_OK;
+}
+
+void db_archive_close(db_t *db)
+{
+    if (!db || !db->archive) return;
+    if (db->archive->fd >= 0) {
+        archive_sync_file(db);
+        if (db->archive->fd >= 0) (void)close(db->archive->fd);
+    }
+    if (db->archive->lock >= 0) (void)close(db->archive->lock);
+    db_free(db, db->archive);
+    db->archive = NULL;
+}
+
+/* pg_stat_archiver's row. */
+int db_archive_stats(db_t *db, db_archive_stats_t *out)
+{
+    struct db_archive *a;
+    memset(out, 0, sizeof(*out));
+    if (!db || !db->archive) return 0;
+    a = db->archive;
+    out->archived = a->archived;
+    out->failed = a->failed;
+    out->last_name = a->archived ? a->last_name : NULL;
+    out->failed_name = a->failed ? a->failed_name : NULL;
+    out->last_time = a->last_time;
+    out->failed_time = a->failed_time;
+    out->reset_time = a->reset_time;
+    out->error = a->failed ? a->error : NULL;
+    out->last_serial = a->last;
+    return 1;
+}
+
+/* One history's directory: its records from serial from up to limit, in
+ * order, to fn until it answers nonzero (*stopped). identity, when given,
+ * is the history the files must be of; *next is the serial after the last
+ * record read. */
+typedef struct bounded {
+    record_fn fn;
+    void *user;
+    unsigned long limit;
+    int past;
+} bounded_t;
+
+static int bounded_record(void *user, const db_stream_record_t *r)
+{
+    bounded_t *b;
+    b = (bounded_t *)user;
+    if (r->serial > b->limit) {
+        b->past = 1;
+        return 1;
+    }
+    return b->fn ? b->fn(b->user, r) : 0;
+}
+
+static db_status_t read_history_dir(db_t *db, const char *path, const char *identity, unsigned long from,
+                                    unsigned long limit, record_fn fn, void *user, unsigned long *next, int *stopped)
+{
+    archive_files_t files;
+    size_t i;
+    unsigned long expected;
+    db_status_t status;
+    bounded_t b;
+    *stopped = 0;
+    *next = from;
+    if (list_archive(path, &files) != 0) return db_fail(db, DB_IO, 0, "cannot read the archive directory");
+    expected = from;
+    status = DB_OK;
+    b.fn = fn;
+    b.user = user;
+    b.limit = limit;
+    b.past = 0;
+    for (i = 0; i < files.count && status == DB_OK; i++) {
+        char found[17];
+        unsigned long last;
+        long end;
+        int halted;
+        /* A later file starts past from: this one may hold it. */
+        if (i + 1 < files.count && files.firsts[i + 1] <= from) continue;
+        if (files.firsts[i] > expected) {
+            if (expected <= limit) status = db_fail(db, DB_STATE, 0, "the archive has a gap before the records asked for");
+            break;
+        }
+        if (read_archive_file(path, files.firsts[i], found, &last, &end, bounded_record, &b, &halted) != 0) {
+            status = db_fail(db, DB_CORRUPT, 0, "an archive file is no archive file");
+            break;
+        }
+        if (identity && identity[0] && strcmp(found, identity)) {
+            status = db_fail(db, DB_STATE, 0, "the archive belongs to another database's history");
+            break;
+        }
+        if (last + 1 > expected) expected = last + 1;
+        if (b.past) {
+            /* The ancestor went on past where this history left it. */
+            if (expected > limit + 1) expected = limit + 1;
+            break;
+        }
+        if (halted) {
+            *stopped = 1;
+            break;
+        }
+    }
+    free(files.firsts);
+    *next = expected;
+    return status;
+}
+
+/* Records of the archive in directory from serial from on, in order, to
+ * fn until it answers nonzero; *next is the serial after the last one
+ * read. The records are db's history's: each ancestor's (dsadb.history)
+ * from its own directory up to where this history left it, then this
+ * one's; with no directory for the history, directory itself is read as
+ * one history's. No gap may follow from. */
+db_status_t db_archive_read(db_t *db, const char *directory, unsigned long from,
+                            int (*fn)(void *user, const db_stream_record_t *record), void *user,
+                            unsigned long *next)
+{
+    char path[1100], own[17], ancestor[17];
+    const char *history, *p;
+    unsigned long at, fork;
+    int stopped;
+    db_status_t status;
+    *next = from;
+    if (strlen(directory) > 1000) return db_fail(db, DB_RANGE, 0, "archive path too long");
+    own[0] = '\0';
+    if (db && db->identity[0]) strcpy(own, db->identity);
+    history = db ? db_identity_history(db) : "";
+    at = from;
+    /* The ancestors whose part of the history from falls in. */
+    for (p = history; own[0] && *p; ) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        memcpy(ancestor, p, 16);
+        ancestor[16] = '\0';
+        fork = strtoul(p + 17, NULL, 10);
+        while (*p && *p != ' ') p++;
+        if (at > fork) continue;
+        sprintf(path, "%.1000s/%s", directory, ancestor);
+        status = read_history_dir(db, path, ancestor, at, fork, fn, user, next, &stopped);
+        if (status != DB_OK || stopped || *next <= fork) return status;
+        at = *next;
+    }
+    history_path(directory, own[0] ? own : NULL, 0, path);
+    status = read_history_dir(db, path, own[0] ? own : NULL, at, (unsigned long)-1, fn, user, next, &stopped);
+    return status;
+}
+
+/* ---- applying records (replicas, recovery) -------------------------------- */
+
+db_status_t db_stream_apply(db_t *db, const db_stream_record_t *record)
+{
+    db_status_t status;
+    if (!db || !record) return DB_ERROR;
+    db_clear_error(db);
+    if (db_check_usable(db) != DB_OK) return db->error.code;
+    if (record->serial <= db->stream_serial) return DB_OK;
+    if (record->serial != db->stream_serial + 1) {
+        char message[120];
+        sprintf(message, "the change stream skips from %lu to %lu", db->stream_serial, record->serial);
+        return db_fail_state(db, "55000", DB_STATE, 0, message);
+    }
+    if (db->transaction || db->parked) return db_fail(db, DB_STATE, 0, "a transaction is open");
+    db->applying = 1;
+    if (record->kind == 'P') {
+        status = db_vacuum(db);
+        if (status == DB_OK) db->stream_serial = record->serial;
+    } else if (record->kind == 'S') {
+        status = db_delta_replay_bytes(db, record->bytes, record->size);
+        if (status != DB_OK) {
+            db->applying = 0;
+            db->uncertain = 1;
+            return status;
+        }
+        if (db->live) status = db_live_append(db, record->bytes, record->size);
+        else db->stream_serial = record->serial;
+    } else status = db_fail(db, DB_CORRUPT, 0, "unknown change record");
+    db->applying = 0;
+    if (status == DB_OK) {
+        db->applied_seconds = record->seconds;
+        db->applied_micros = record->micros;
+    }
+    return status;
+}
+
+/* ---- base backups ------------------------------------------------------------ */
+
+static int write_label(const char *directory, const char *identity, unsigned long serial, unsigned long pages)
+{
+    char path[1100], text[300];
+    unsigned long seconds, micros;
+    int fd, ok;
+    now_parts(&seconds, &micros);
+    sprintf(path, "%.1000s/" LABEL_NAME, directory);
+    sprintf(text, "identity %s\nserial %lu\npages %lu\ntime %lu.%06lu\nversion " DB_VERSION "\n", identity, serial,
+            pages, seconds, micros);
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return 0;
+    ok = write_all(fd, text, strlen(text)) == 0 && sync_fd(fd) == 0;
+    (void)close(fd);
+    return ok;
+}
+
+/* A base backup into directory (made, or empty): the store's pages as of
+ * now, its identity and a label (backup_label: identity, serial, pages,
+ * time). Opened, it is the database at this serial; an archive's later
+ * records bring it forward (db_recover). */
+db_status_t db_backup(db_t *db, const char *directory)
+{
+    db_t *copy;
+    db_status_t status;
+    unsigned long pages, page, serial;
+    unsigned char *buffer;
+    int dir;
+    if (!db || !directory) return DB_ERROR;
+    db_clear_error(db);
+    if (!db->live) return db_fail(db, DB_STATE, 0, "a base backup needs a live database (--database)");
+    if (db->transaction) return db_fail(db, DB_STATE, 0, "a base backup cannot run inside a transaction");
+    status = db_sync(db);
+    if (status != DB_OK) return status;
+    serial = db->stream_serial;
+    pages = db_store_pages(db);
+    (void)db_identity(db);
+    status = db_open_live(NULL, directory, &copy);
+    if (status != DB_OK) return db_fail(db, status, 0, "cannot make the backup's live directory");
+    if (db_store_pages(copy) != 0) {
+        db_close(copy);
+        return db_fail(db, DB_STATE, 0, "the backup's directory holds a database already");
+    }
+    buffer = (unsigned char *)db_alloc(db, DB_PAGE_BYTES);
+    if (!buffer) {
+        db_close(copy);
+        return db_alloc_error(db);
+    }
+    status = DB_OK;
+    for (page = 0; page < pages && status == DB_OK; page++) {
+        status = db_store_read(db, page, buffer);
+        if (status == DB_OK && db_store_write(copy, page, buffer) != DB_OK)
+            status = db_fail(db, DB_IO, 0, "cannot write the backup's pages");
+    }
+    db_free(db, buffer);
+    if (status == DB_OK && db_store_written(copy) != DB_OK)
+        status = db_fail(db, DB_IO, 0, "cannot sync the backup's pages");
+    dir = db_live_directory(copy);
+    if (status == DB_OK && (dir < 0 || !write_identity(dir, db->identity)))
+        status = db_fail(db, DB_IO, 0, "cannot write the backup's identity");
+    if (status == DB_OK && db_identity_history(db)[0] && !write_history(dir, db_identity_history(db)))
+        status = db_fail(db, DB_IO, 0, "cannot write the backup's history");
+    db_close(copy);
+    if (status == DB_OK && !write_label(directory, db->identity, serial, pages))
+        status = db_fail(db, DB_IO, 0, "cannot write the backup's label");
+    return status;
+}
+
+/* ---- point-in-time recovery -------------------------------------------------- */
+
+typedef struct recovery {
+    db_t *db;
+    unsigned long target_serial;     /* 0: none */
+    int has_time, inclusive;
+    unsigned long target_seconds, target_micros;
+    unsigned long applied;
+    db_status_t status;
+    int reached;
+} recovery_t;
+
+static int recover_record(void *user, const db_stream_record_t *r)
+{
+    recovery_t *rc;
+    rc = (recovery_t *)user;
+    if (r->serial <= rc->db->stream_serial) return 0;
+    if (rc->target_serial && (r->serial > rc->target_serial || (!rc->inclusive && r->serial == rc->target_serial))) {
+        rc->reached = 1;
+        return 1;
+    }
+    if (rc->has_time) {
+        int after, same;
+        after = r->seconds > rc->target_seconds ||
+                (r->seconds == rc->target_seconds && r->micros > rc->target_micros);
+        same = r->seconds == rc->target_seconds && r->micros == rc->target_micros;
+        /* A compaction belongs to the history before it. */
+        if (r->kind == 'S' && (after || (same && !rc->inclusive))) {
+            rc->reached = 1;
+            return 1;
+        }
+    }
+    rc->status = db_stream_apply(rc->db, r);
+    if (rc->status != DB_OK) return 1;
+    rc->applied++;
+    return 0;
+}
+
+/* Recovery: the archive's records after the database's serial, applied
+ * in order up to a target: a time (UTC seconds and microseconds; records
+ * at it included unless exclusive), or a serial (0: none). With neither,
+ * to the archive's end. *applied counts them. */
+db_status_t db_recover_to(db_t *db, const char *archive, int has_time, unsigned long seconds, unsigned long micros,
+                          unsigned long target_serial, int inclusive, unsigned long *applied)
+{
+    recovery_t rc;
+    unsigned long next;
+    db_status_t status;
+    long saved;
+    if (!db || !archive) return DB_ERROR;
+    db_clear_error(db);
+    if (db->transaction) return db_fail(db, DB_STATE, 0, "recovery cannot run inside a transaction");
+    if (target_serial && target_serial < db->stream_serial)
+        return db_fail(db, DB_STATE, 0, "the recovery target precedes the database's own changes");
+    (void)db_identity(db);
+    memset(&rc, 0, sizeof(rc));
+    rc.db = db;
+    rc.target_serial = target_serial;
+    rc.has_time = has_time;
+    rc.target_seconds = seconds;
+    rc.target_micros = micros;
+    rc.inclusive = inclusive;
+    rc.status = DB_OK;
+    /* One sync at the end: recovery's commits wait for it. */
+    saved = db->settings[DB_SETTING_SYNCHRONOUS_COMMIT];
+    db->settings[DB_SETTING_SYNCHRONOUS_COMMIT] = 0;
+    status = db_archive_read(db, archive, db->stream_serial + 1, recover_record, &rc, &next);
+    db->settings[DB_SETTING_SYNCHRONOUS_COMMIT] = saved;
+    if (status == DB_OK) status = rc.status;
+    if (db->live && db_sync(db) != DB_OK && status == DB_OK) status = db->error.code;
+    /* Stopped short of the archive's end: the archive goes on past this
+     * point, and the database's later changes would take serials it has
+     * already given other records. A history of its own begins here (as
+     * PostgreSQL's new timeline): a new identity, an archive of its own. */
+    if (status == DB_OK && rc.reached) status = db_identity_renew(db);
+    if (applied) *applied = rc.applied;
+    return status;
+}
+
+db_status_t db_recover(db_t *db, const char *archive, const char *target_time, unsigned long target_serial,
+                       int inclusive, unsigned long *applied)
+{
+    db_value_t at;
+    db_status_t status;
+    unsigned long seconds, micros;
+    if (applied) *applied = 0;
+    if (!db) return DB_ERROR;
+    seconds = micros = 0;
+    if (target_time) {
+        status = db_parse_temporal(db, target_time, strlen(target_time), DB_TIMESTAMP_TZ, 0, &at);
+        if (status != DB_OK) return status;
+        /* The value's fields are UTC; day 719162 is 1970-01-01. */
+        if (at.u.temporal.day < 719162L) return db_fail(db, DB_RANGE, 0, "the recovery target precedes 1970");
+        seconds = (unsigned long)(at.u.temporal.day - 719162L) * 86400UL + (unsigned long)at.u.temporal.second;
+        micros = (unsigned long)at.u.temporal.microsecond;
+    }
+    return db_recover_to(db, archive, target_time != NULL, seconds, micros, target_serial, inclusive, applied);
+}
+
+/* ---- standby ----------------------------------------------------------------- */
+
+void db_set_standby(db_t *db, int on)
+{
+    if (!db) return;
+    db->standby = on != 0;
+    if (!on) db->promote_requested = db->replay_paused = 0;
+}
+
+int db_replay_paused(db_t *db)
+{
+    return db && db->standby && db->replay_paused;
+}
+
+int db_promote_requested(db_t *db)
+{
+    return db && db->promote_requested;
+}
+
+void db_set_replication_source(db_t *db, db_replication_fn fn, void *user)
+{
+    if (!db) return;
+    db->replication = fn;
+    db->replication_user = user;
+}
+
+int db_is_standby(db_t *db)
+{
+    return db && db->standby;
+}
+
+void db_stream_close(db_t *db)
+{
+    size_t i;
+    db_archive_close(db);
+    if (db->lineage) {
+        db_free(db, db->lineage);
+        db->lineage = NULL;
+    }
+    if (db->stream_pending_ready) {
+        for (i = 0; i < ds_vec_size(&db->stream_pending); i++)
+            db_free(db, ((pending_t *)ds_vec_at(&db->stream_pending, i))->bytes);
+        ds_vec_destroy(&db->stream_pending);
+        db->stream_pending_ready = 0;
+    }
+    if (db->stream_tee_ready) {
+        ds_vec_destroy(&db->stream_tee);
+        db->stream_tee_ready = 0;
+    }
+    db->stream_capture = 0;
+    db->stream_fn = NULL;
+}

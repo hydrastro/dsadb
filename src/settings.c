@@ -115,6 +115,13 @@ static const char *const isolation_names[] = {
 static const char *const serializable_names[] = { "ssi", "exclusive", NULL };
 static const char *const log_statement_names[] = { "none", "ddl", "mod", "all", NULL };
 static const char *const at_time_zone_names[] = { "standard", "postgresql", NULL };
+/* synchronous_commit: every value but off syncs the log before a commit
+ * returns; a server's synchronous standbys (synchronous_standby_names)
+ * confirm it too for remote_write (received), on (applied and synced)
+ * and remote_apply. */
+static const char *const synchronous_commit_names[] = {
+    "off", "on", "local", "remote_write", "remote_apply", NULL
+};
 
 /* SETTING_CHOICE's names, NULL ending them. */
 static const char *const *choices(int which)
@@ -123,14 +130,17 @@ static const char *const *choices(int which)
     case DB_SETTING_DEFAULT_ISOLATION: return isolation_names;
     case DB_SETTING_LOG_STATEMENT: return log_statement_names;
     case DB_SETTING_AT_TIME_ZONE: return at_time_zone_names;
+    case DB_SETTING_SYNCHRONOUS_COMMIT: return synchronous_commit_names;
     default: return serializable_names;
     }
 }
 
 static const setting_def_t settings[DB_SETTING_COUNT] = {
-    { "synchronous_commit", SETTING_BOOL, 0, 1, DSADB_DEFAULT_SYNCHRONOUS_COMMIT,
-      "on: a commit returns once its log is synced; off: it returns at once, the log synced at the next "
-      "checkpoint, synchronous commit or close (a system crash can lose those commits, not consistency)", NULL },
+    { "synchronous_commit", SETTING_CHOICE, 0, 4, DSADB_DEFAULT_SYNCHRONOUS_COMMIT,
+      "on (or local): a commit returns once its log is synced; off: it returns at once, the log synced at the "
+      "next checkpoint, synchronous commit or close (a system crash can lose those commits, not consistency); "
+      "with a server's synchronous standbys, remote_write waits until they received it, on until they "
+      "applied and synced it, remote_apply as on", NULL },
     { "checkpoint_pages", SETTING_INT, 0, 1L << 30, DSADB_DEFAULT_CHECKPOINT_PAGES,
       "a live database checkpoints after a commit once its log holds this many 4096-byte pages; 0 only on "
       "CHECKPOINT", NULL },
@@ -346,6 +356,14 @@ int db_setting_parse(int which, const char *text, size_t size, long *out)
                 *out = (long)i;
                 return 1;
             }
+        if (which == DB_SETTING_SYNCHRONOUS_COMMIT) {
+            /* And a boolean's spellings, as PostgreSQL takes them. */
+            if (same_name(text, "true", size) || same_name(text, "yes", size) || same_name(text, "1", size)) *out = 1;
+            else if (same_name(text, "false", size) || same_name(text, "no", size) || same_name(text, "0", size))
+                *out = 0;
+            else return 0;
+            return 1;
+        }
         return 0;
     }
     if (d->kind == SETTING_BOOL) {
@@ -474,13 +492,19 @@ void db_settings_end(db_t *db, int committed)
     db->settings_changed = 0;
 }
 
+void db_set_report_source(db_t *db, db_report_fn fn, void *user)
+{
+    if (!db) return;
+    db->report = fn;
+    db->report_user = user;
+}
+
 /* PostgreSQL's read-only reports that drivers ask for, with this
  * engine's answers. */
 static const char *const reports[][2] = {
     { "server_version", "16.0" }, { "server_version_num", "160000" }, { "server_encoding", "UTF8" },
     { "client_encoding", "UTF8" }, { "datestyle", "ISO, MDY" }, { "intervalstyle", "postgres" },
-    { "timezone", "UTC" }, { "integer_datetimes", "on" }, { "max_identifier_length", "63" },
-    { "transaction_read_only", "off" }, { "default_transaction_read_only", "off" }, { "lc_collate", "C" },
+    { "timezone", "UTC" }, { "integer_datetimes", "on" }, { "max_identifier_length", "63" }, { "lc_collate", "C" },
     { "lc_ctype", "C" }, { "is_superuser", "on" }, { "application_name", "" }, { "search_path", "public" },
     { "extra_float_digits", "1" }, { "block_size", "4096" }, { "max_connections", "1000" }
 };
@@ -498,6 +522,19 @@ const char *db_setting_report(const db_t *db, const char *name, size_t size, cha
     }
     if (same_name(name, "standard_conforming_strings", size))
         return db->text_mode & DB_TEXT_BACKSLASH ? "off" : "on";
+    /* A hot standby is read-only (libpq's target_session_attrs asks). */
+    if (same_name(name, "in_hot_standby", size)) return db->standby ? "on" : "off";
+    if (same_name(name, "default_transaction_read_only", size))
+        return db->standby || db->session_read_only ? "on" : "off";
+    if (same_name(name, "transaction_read_only", size))
+        return db->standby || db->read_only ||
+               (!db->transaction && (db->next_access_mode ? db->next_access_mode == 1 : db->session_read_only)) ?
+               "on" : "off";
+    if (db->report) {
+        const char *text;
+        text = db->report(db->report_user, name, size);
+        if (text) return text;
+    }
     if (same_name(name, "timezone", size) && db->session_named) return db_zone_name(db->session_named);
     if (same_name(name, "timezone", size) && db->session_zone) {
         int minutes;

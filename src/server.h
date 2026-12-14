@@ -27,7 +27,46 @@ typedef struct db_server_options {
      * connections that did not ask for it (the Unix socket is exempt). */
     const char *tls_cert, *tls_key;
     int require_tls;
+    /* Archiving for point-in-time recovery: every change appended to
+     * files in this directory (db_set_archive); NULL: none. */
+    const char *archive;
+    /* Recent change records kept in memory for replicas to catch up
+     * from (bytes): 64 MiB by default; 0 keeps none (they read the
+     * archive). */
+    long wal_keep_bytes;
+    /* A replica (hot standby): its primary's conninfo, libpq's key=value
+     * form; NULL: a primary. */
+    const char *replica_of;
+    /* A replica: how long (ms) applying the primary's changes waits for
+     * its own clients' transactions before ending them
+     * (max_standby_streaming_delay); -1: forever. */
+    long standby_delay_ms;
+    /* A walsender whose replica sends no status this long (ms) ends
+     * (wal_sender_timeout); a replica that hears nothing from its primary
+     * this long connects again (wal_receiver_timeout). 0: never. */
+    long sender_timeout_ms, receiver_timeout_ms;
+    /* A replica applies a change once it is this old (ms): a delayed
+     * standby (recovery_min_apply_delay). */
+    long apply_delay_ms;
+    /* Synchronous replication: the standbys (by application_name) whose
+     * confirmation a commit waits for, as PostgreSQL's
+     * synchronous_standby_names: FIRST n (a, b, ...), ANY n (a, b, ...),
+     * or a, b, ... (FIRST 1); * is any standby. NULL or "": none. */
+    const char *synchronous_standby_names;
+    /* --database: ALTER SYSTEM keeps its values in DIR/dsadb.auto.conf,
+     * read at the next start; NULL: they last until the server stops. */
+    const char *directory;
+    /* DB_SERVER_GIVEN_*: the settings the command line gave, which the
+     * values ALTER SYSTEM kept do not override. */
+    unsigned given;
 } db_server_options_t;
+#define DB_SERVER_GIVEN_SYNC_NAMES 1u
+#define DB_SERVER_GIVEN_SENDER_TIMEOUT 2u
+#define DB_SERVER_GIVEN_RECEIVER_TIMEOUT 4u
+#define DB_SERVER_GIVEN_STANDBY_DELAY 8u
+#define DB_SERVER_GIVEN_APPLY_DELAY 16u
+#define DB_SERVER_GIVEN_WAL_KEEP 32u
+#define DB_SERVER_GIVEN_PRIMARY 64u
 /* 1 when the program was built with TLS. */
 int db_server_tls_available(void);
 

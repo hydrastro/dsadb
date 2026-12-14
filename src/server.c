@@ -20,6 +20,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "server.h"
 #include "script.h"
+#include "upstream.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -447,7 +448,7 @@ typedef struct statement {
     int occurrences;
     unsigned long *oids;            /* Declared by Parse, per $n (0: none). */
     int busy;                       /* A portal of it is suspended. */
-    int notify;                     /* LISTEN, UNLISTEN or NOTIFY: the server's own. */
+    int notify;                     /* LISTEN, UNLISTEN, NOTIFY or ALTER SYSTEM: the server's own. */
 } statement_t;
 
 typedef struct portal {
@@ -538,6 +539,21 @@ typedef struct client {
     const char *wait_event;
     int cancel_pending, rerun;
     char zone_reported[64];         /* The TimeZone its ParameterStatus last gave. */
+    /* Replication (a replica's connection, replication=dsadb at startup):
+     * sending a base backup (WAL_BACKUP: its next page, its pages, the
+     * store's compactions when it began, the last page as it was then),
+     * or the change stream (WAL_STREAMING: the next serial to send); the
+     * replica's status (written, flushed, replayed) and lags. */
+    int replication, walsender;
+    unsigned long backup_page, backup_pages, backup_generation;
+    unsigned char *backup_tail;
+    unsigned long send_next, written, flushed, replayed;
+    double reply_time, write_lag, flush_lag, replay_lag, last_send;
+    int pinged;                     /* A keepalive asked for a reply not yet given. */
+    /* Synchronous replication: its replies wait until the standbys
+     * confirm this serial: written (1), flushed (2) or applied (3). */
+    unsigned long sync_wait;
+    int sync_level;
 } client_t;
 
 typedef struct server {
@@ -564,11 +580,51 @@ typedef struct server {
     client_t *activity_at;
     size_t activity_index;
     int random_fd;
+    /* A primary: recent change records for replicas (a ring, oldest at
+     * ring_first, at most wal_keep_bytes of bytes). */
+    struct ring_record *ring;
+    size_t ring_first, ring_count, ring_capacity, ring_bytes;
+    /* A replica: its primary's conninfo and connection, when to connect
+     * again, records received and not yet applied, since when applying
+     * has waited for this server's transactions, why streaming stopped. */
+    upstream_conninfo_t primary;
+    upstream_t *upstream;
+    time_t upstream_retry;
+    double upstream_since;
+    struct ring_record *queue;
+    size_t queue_count, queue_capacity, queue_bytes;
+    double apply_blocked_since;
+    int replica, apply_broken, promoting;
+    char upstream_error[256];
     /* The store is due for a rewrite (db_compaction_due): new transactions
      * wait until the open ones end and it is done, or a second passes. */
     int draining;
     time_t drain_started, drain_retry;
+    /* synchronous_standby_names as given and as read: ANY (a quorum) or
+     * FIRST (by priority), how many, which names; the serials the
+     * standbys confirmed, by level (1 written, 2 flushed, 3 applied). */
+    char *sync_text;
+    int sync_any, sync_count;
+    char **sync_names;
+    size_t sync_name_count;
+    unsigned long sync_acked[4];
+    /* ALTER SYSTEM's values; the text a report last gave. */
+    char *saved[8];                 /* ALTER SYSTEM's texts, by setting; NULL: none. */
+    db_server_options_t start;      /* The options at start, RESET's values. */
+    char report_text[600];
 } server_t;
+
+#define WAL_BACKUP 1
+#define WAL_STREAMING 2
+/* A walsender's buffered output stops growing here until the socket takes it. */
+#define WAL_SEND_LIMIT (4UL * 1024UL * 1024UL)
+
+typedef struct ring_record {
+    int kind;
+    unsigned long serial, seconds, micros;
+    unsigned char *bytes;
+    size_t size;
+} ring_record_t;
 
 /* ---- simple queries by shape ------------------------------------------ */
 
@@ -955,6 +1011,23 @@ static void send_error_fields(client_t *c, const char *severity, const char *sql
     if (position > 0) {
         sprintf(number, "%ld", position);
         put_byte(&c->held, 'P'); put_string(&c->held, number);
+    }
+    put_byte(&c->held, 0);
+    finish(&c->held, at);
+}
+
+static void send_notice(client_t *c, const char *severity, const char *sqlstate, const char *message,
+                        const char *detail)
+{
+    size_t at;
+    at = begin(&c->held, 'N');
+    put_byte(&c->held, 'S'); put_string(&c->held, severity);
+    put_byte(&c->held, 'V'); put_string(&c->held, severity);
+    put_byte(&c->held, 'C'); put_string(&c->held, sqlstate);
+    put_byte(&c->held, 'M'); put_string(&c->held, message);
+    if (detail) {
+        put_byte(&c->held, 'D');
+        put_string(&c->held, detail);
     }
     put_byte(&c->held, 0);
     finish(&c->held, at);
@@ -2051,6 +2124,17 @@ static int activity_of(void *user, size_t index, db_activity_t *out)
     out->query_start = c->query_start;
     out->state_change = c->state_change;
     out->query = c->query ? c->query : "";
+    if (c->replication) {
+        /* A replica's connection: PostgreSQL's walsender. */
+        out->backend_type = "walsender";
+        if (c->walsender) {
+            out->state = "active";
+            out->query = c->walsender == WAL_BACKUP ? "BASE_BACKUP" : "START_REPLICATION";
+            out->wait_event_type = c->walsender == WAL_BACKUP ? "IO" : "Activity";
+            out->wait_event = c->walsender == WAL_BACKUP ? "BaseBackupRead" : "WalSenderMain";
+            return 1;
+        }
+    }
     if (c == s->running) {
         out->state = "active";
         out->xact_start = c->xact_start ? c->xact_start : c->query_start;
@@ -2081,6 +2165,16 @@ static int cancel_backend(server_t *s, long pid, unsigned long key, int check_ke
     for (t = s->clients; t && t->pid != pid; t = t->next) continue;
     if (!t || t->startup || t->auth || t->closing || (check_key && (unsigned long)t->secret != key)) return 0;
     if (t == s->running) return 1;
+    if (t->sync_wait) {
+        /* As PostgreSQL's: the commit stands, its wait for the
+         * synchronous standbys ends with a warning. */
+        send_notice(t, "WARNING", "01000", "canceling wait for synchronous replication due to user request",
+                    "The transaction has already committed locally, but might not have been replicated to the "
+                    "standby.");
+        t->sync_wait = 0;
+        t->sync_level = 0;
+        return 0;
+    }
     if (t->waits_for || t->in.used > t->consumed) {
         t->cancel_pending = 1;
         if (t->waits_for) {
@@ -2423,6 +2517,32 @@ static void notify_statement(server_t *s, client_t *c, const char *sql)
         free(payload);
         command_complete(c, "NOTIFY");
     }
+}
+
+/* The server's own statements: LISTEN, UNLISTEN, NOTIFY, ALTER SYSTEM. */
+static void alter_system(server_t *s, client_t *c, const char *sql);
+
+static int is_server_command(char words[3][32])
+{
+    return is_notify_word(words[0]) || (!strcmp(words[0], "alter") && !strcmp(words[1], "system"));
+}
+
+static void server_statement(server_t *s, client_t *c, const char *sql)
+{
+    char words[3][32];
+    first_words(sql, strlen(sql), words);
+    if (!strcmp(words[0], "alter")) {
+        alter_system(s, c, sql);
+        return;
+    }
+    if (db_is_standby(s->db) && strcmp(words[0], "unlisten")) {
+        /* As PostgreSQL's hot standby: no notifications. */
+        send_error_fields(c, "ERROR", "25006", !strcmp(words[0], "listen") ? "cannot execute LISTEN during recovery" :
+                          "cannot execute NOTIFY during recovery", 0);
+        statement_failed(s, c);
+        return;
+    }
+    notify_statement(s, c, sql);
 }
 
 /* ---- running statements ------------------------------------------------ */
@@ -2837,8 +2957,8 @@ static int simple_statement(server_t *s, client_t *c, const char *sql, const cha
             return 1;
         }
     }
-    if (is_notify_word(words[0])) {
-        notify_statement(s, c, sql);
+    if (is_server_command(words)) {
+        server_statement(s, c, sql);
         return 1;
     }
     if (copy_target(sql, strlen(sql), &at, &in)) {
@@ -3100,7 +3220,7 @@ static void parse_message(server_t *s, client_t *c, const unsigned char *body, s
         if (!st->oids) { free_statement(s, st); goto memory; }
         for (k = 0; k < count; k++) st->oids[k] = get_int32(body + i + 4 * (size_t)k);
     }
-    st->notify = is_notify_word(words[0]);
+    st->notify = is_server_command(words);
     if (!st->notify && skip_space(st->sql, strlen(st->sql), 0) != strlen(st->sql) && !prepare_statement(s, c, st)) {
         free_statement(s, st);
         c->skipping = 1;
@@ -3454,7 +3574,7 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
         return;
     }
     if (p->source->notify) {
-        notify_statement(s, c, p->source->sql);
+        server_statement(s, c, p->source->sql);
         return;
     }
     if (!p->stmt) {
@@ -3758,6 +3878,12 @@ static void finish_startup(server_t *s, client_t *c)
         c->closing = 1;
         return;
     }
+    if (c->replication && strcmp(c->role, "dsadb")) {
+        /* As PostgreSQL's: a walsender needs a superuser (or a replication role). */
+        send_error_fields(c, "FATAL", "42501", "must be superuser or replication role to start walsender", 0);
+        c->closing = 1;
+        return;
+    }
     if (!apply_startup_settings(s, c)) return;
     at = begin(&c->held, 'R');
     put_int32(&c->held, 0);
@@ -3774,8 +3900,8 @@ static void finish_startup(server_t *s, client_t *c)
     parameter_status(c, "is_superuser", superuser ? "on" : "off");
     parameter_status(c, "session_authorization", c->user);
     parameter_status(c, "application_name", c->application);
-    parameter_status(c, "default_transaction_read_only", "off");
-    parameter_status(c, "in_hot_standby", "off");
+    parameter_status(c, "default_transaction_read_only", db_is_standby(s->db) ? "on" : "off");
+    parameter_status(c, "in_hot_standby", db_is_standby(s->db) ? "on" : "off");
     at = begin(&c->held, 'K');
     put_int32(&c->held, c->pid);
     put_int32(&c->held, c->secret);
@@ -3938,6 +4064,8 @@ static int startup_message(server_t *s, client_t *c, const unsigned char *body, 
             strncpy(c->application, value, sizeof(c->application) - 1);
             c->application[sizeof(c->application) - 1] = '\0';
         } else if (!strcmp(key, "options")) startup_options(c, value);
+        else if (!strcmp(key, "replication"))
+            c->replication = strcmp(value, "false") && strcmp(value, "off") && strcmp(value, "0") && strcmp(value, "no");
         else if (strcmp(key, "database") && strcmp(key, "replication") && strcmp(key, "client_encoding"))
             startup_set(c, 0, key, strlen(key), value, strlen(value));
     }
@@ -3981,6 +4109,1348 @@ static void release_held(client_t *c)
     c->held.used = 0;
 }
 
+/* ---- the server's own settings: ALTER SYSTEM ----------------------------- */
+
+#define SS_TIME 0                   /* Milliseconds: 500ms, 10s, 1min, 1h, 1d; a bare number is ms. */
+#define SS_SIZE 1                   /* Bytes: B, kB, MB, GB, TB; a bare number is MB, as wal_keep_size's. */
+#define SS_TEXT 2
+#define AUTO_CONF "dsadb.auto.conf"
+
+typedef struct server_setting {
+    const char *name;
+    int kind;
+    long minimum;
+} server_setting_t;
+
+/* In DB_SERVER_GIVEN_*'s order. */
+static const server_setting_t server_settings[] = {
+    { "synchronous_standby_names", SS_TEXT, 0 },
+    { "wal_sender_timeout", SS_TIME, 0 },
+    { "wal_receiver_timeout", SS_TIME, 0 },
+    { "max_standby_streaming_delay", SS_TIME, -1 },
+    { "recovery_min_apply_delay", SS_TIME, 0 },
+    { "wal_keep_size", SS_SIZE, 0 },
+    { "primary_conninfo", SS_TEXT, 0 }
+};
+#define PRIMARY_CONNINFO 6
+#define SERVER_SETTING_COUNT (sizeof(server_settings) / sizeof(server_settings[0]))
+
+static long *server_setting_value(db_server_options_t *o, size_t which)
+{
+    switch (which) {
+    case 1: return &o->sender_timeout_ms;
+    case 2: return &o->receiver_timeout_ms;
+    case 3: return &o->standby_delay_ms;
+    case 4: return &o->apply_delay_ms;
+    case 5: return &o->wal_keep_bytes;
+    }
+    return NULL;
+}
+
+static int server_setting_named(const char *name, size_t size)
+{
+    size_t i, k;
+    for (i = 0; i < SERVER_SETTING_COUNT; i++) {
+        const char *n;
+        n = server_settings[i].name;
+        for (k = 0; k < size && n[k] && tolower((unsigned char)name[k]) == n[k]; k++) {}
+        if (k == size && !n[k]) return (int)i;
+    }
+    return -1;
+}
+
+/* A time or a size with its unit, as PostgreSQL reads them; 0 when the
+ * text is none. */
+static int parse_quantity(const char *text, int kind, long minimum, long *out)
+{
+    double value, unit;
+    char *end, word[8];
+    size_t k;
+    while (isspace((unsigned char)*text)) text++;
+    if (!isdigit((unsigned char)*text) && !(*text == '-' && isdigit((unsigned char)text[1])) &&
+        !(*text == '.' && isdigit((unsigned char)text[1])))
+        return 0;
+    value = strtod(text, &end);
+    while (isspace((unsigned char)*end)) end++;
+    for (k = 0; k < sizeof(word) - 1 && isalpha((unsigned char)end[k]); k++)
+        word[k] = (char)tolower((unsigned char)end[k]);
+    word[k] = '\0';
+    end += k;
+    while (isspace((unsigned char)*end)) end++;
+    if (*end) return 0;
+    if (kind == SS_TIME) {
+        if (!k || !strcmp(word, "ms")) unit = 1;
+        else if (!strcmp(word, "s")) unit = 1000;
+        else if (!strcmp(word, "min")) unit = 60000;
+        else if (!strcmp(word, "h")) unit = 3600000;
+        else if (!strcmp(word, "d")) unit = 86400000;
+        else return 0;
+    } else {
+        if (!strcmp(word, "b")) unit = 1;
+        else if (!strcmp(word, "kb")) unit = 1024;
+        else if (!k || !strcmp(word, "mb")) unit = 1048576;
+        else if (!strcmp(word, "gb")) unit = 1073741824.0;
+        else if (!strcmp(word, "tb")) unit = 1099511627776.0;
+        else return 0;
+    }
+    value *= unit;
+    if (value < 0 && !(minimum < 0 && value == -1)) return 0;
+    if (value > 2147483647.0 * 1024.0 || (kind == SS_TIME && value > 2147483647.0)) return 0;
+    *out = (long)(value + (value >= 0 ? 0.5 : -0.5));
+    return 1;
+}
+
+static void format_quantity(long value, int kind, char *out)
+{
+    if (value <= 0) sprintf(out, "%ld", value);
+    else if (kind == SS_TIME) {
+        if (value % 86400000L == 0) sprintf(out, "%ldd", value / 86400000L);
+        else if (value % 3600000L == 0) sprintf(out, "%ldh", value / 3600000L);
+        else if (value % 60000L == 0) sprintf(out, "%ldmin", value / 60000L);
+        else if (value % 1000L == 0) sprintf(out, "%lds", value / 1000L);
+        else sprintf(out, "%ldms", value);
+    } else if (value % 1073741824L == 0) sprintf(out, "%ldGB", value / 1073741824L);
+    else if (value % 1048576L == 0) sprintf(out, "%ldMB", value / 1048576L);
+    else if (value % 1024L == 0) sprintf(out, "%ldkB", value / 1024L);
+    else sprintf(out, "%ldB", value);
+}
+
+static void free_names(char **names, size_t count)
+{
+    size_t i;
+    for (i = 0; i < count; i++) free(names[i]);
+    free(names);
+}
+
+/* synchronous_standby_names: FIRST n (names), ANY n (names), n (names),
+ * or names (FIRST 1); a name is an identifier, "quoted", or * (any). */
+static int parse_sync_names(const char *text, int *any, int *count, char ***names, size_t *name_count, char *error)
+{
+    const char *p, *q;
+    char word[64];
+    size_t k;
+    int listed;
+    long n;
+    *any = 0;
+    *count = 0;
+    *names = NULL;
+    *name_count = 0;
+    p = text;
+    while (isspace((unsigned char)*p)) p++;
+    if (!*p) return 1;
+    listed = 0;
+    n = 1;
+    for (q = p, k = 0; isalpha((unsigned char)*q) && k < sizeof(word) - 1; q++)
+        word[k++] = (char)tolower((unsigned char)*q);
+    word[k] = '\0';
+    while (isspace((unsigned char)*q)) q++;
+    if ((!strcmp(word, "first") || !strcmp(word, "any")) && isdigit((unsigned char)*q)) {
+        *any = !strcmp(word, "any");
+        p = q;
+    }
+    if (isdigit((unsigned char)*p)) {
+        n = strtol(p, (char **)&q, 10);
+        while (isspace((unsigned char)*q)) q++;
+        if (*q != '(') {
+            strcpy(error, "a list of standby names in parentheses was expected after the number");
+            return 0;
+        }
+        p = q + 1;
+        listed = 1;
+    }
+    for (;;) {
+        char name[64];
+        char **grown;
+        k = 0;
+        while (isspace((unsigned char)*p)) p++;
+        if (*p == '"') {
+            for (p++; *p; p++) {
+                if (*p == '"') {
+                    if (p[1] == '"') p++;
+                    else break;
+                }
+                if (k < sizeof(name) - 1) name[k++] = *p;
+            }
+            if (*p != '"') {
+                strcpy(error, "unterminated quoted standby name");
+                free_names(*names, *name_count);
+                return 0;
+            }
+            p++;
+        } else if (*p == '*') {
+            name[k++] = '*';
+            p++;
+        } else {
+            while (isalnum((unsigned char)*p) || *p == '_' || *p == '$' || *p == '-' || *p == '.')
+                if (k < sizeof(name) - 1) name[k++] = (char)tolower((unsigned char)*p++);
+                else p++;
+        }
+        name[k] = '\0';
+        if (!k) {
+            strcpy(error, "a standby name was expected");
+            free_names(*names, *name_count);
+            return 0;
+        }
+        grown = (char **)realloc(*names, (*name_count + 1) * sizeof(char *));
+        if (!grown || !(grown[*name_count] = copy_text(name, k))) {
+            strcpy(error, "out of memory");
+            free_names(grown ? grown : *names, *name_count);
+            return 0;
+        }
+        *names = grown;
+        (*name_count)++;
+        while (isspace((unsigned char)*p)) p++;
+        if (*p != ',') break;
+        p++;
+    }
+    if (listed) {
+        if (*p != ')') {
+            strcpy(error, "a closing parenthesis was expected after the standby names");
+            free_names(*names, *name_count);
+            return 0;
+        }
+        p++;
+        while (isspace((unsigned char)*p)) p++;
+    }
+    if (*p) {
+        strcpy(error, "unexpected text after the standby names");
+        free_names(*names, *name_count);
+        return 0;
+    }
+    if (n < 1 || n > 64) {
+        sprintf(error, "the number of synchronous standbys (%ld) must be between 1 and 64", n);
+        free_names(*names, *name_count);
+        return 0;
+    }
+    *count = (int)n;
+    return 1;
+}
+
+/* A walsender's rank in synchronous_standby_names (1 first), by its
+ * application_name; 0 when it is not listed. */
+static int sync_priority(const server_t *s, const client_t *c)
+{
+    size_t i, k;
+    if (!s->sync_count || c->walsender != WAL_STREAMING || c->closing) return 0;
+    for (i = 0; i < s->sync_name_count; i++) {
+        const char *n;
+        n = s->sync_names[i];
+        if (!strcmp(n, "*")) return (int)i + 1;
+        for (k = 0; n[k] && tolower((unsigned char)c->application[k]) == tolower((unsigned char)n[k]); k++) {}
+        if (!n[k] && !c->application[k]) return (int)i + 1;
+    }
+    return 0;
+}
+
+static unsigned long confirmed(const client_t *c, int level)
+{
+    return level == 1 ? c->written : level == 2 ? c->flushed : c->replayed;
+}
+
+/* The serials the synchronous standbys confirmed, by level: FIRST n
+ * waits for the n listed standbys of highest priority that stream, ANY
+ * n for any n of those listed. 0 while too few stream. */
+static void sync_compute(server_t *s)
+{
+    const client_t *chosen[64];
+    int ranks[64], level;
+    size_t n, i, j;
+    const client_t *c;
+    for (level = 0; level < 4; level++) s->sync_acked[level] = 0;
+    if (!s->sync_count) return;
+    n = 0;
+    for (c = s->clients; c && n < 64; c = c->next) {
+        int rank;
+        rank = sync_priority(s, c);
+        if (!rank) continue;
+        /* By rank, the connections of one rank in their order. */
+        for (i = n; i > 0 && ranks[i - 1] > rank; i--) {
+            chosen[i] = chosen[i - 1];
+            ranks[i] = ranks[i - 1];
+        }
+        chosen[i] = c;
+        ranks[i] = rank;
+        n++;
+    }
+    if (n < (size_t)s->sync_count) return;
+    for (level = 1; level <= 3; level++) {
+        unsigned long values[64], v;
+        if (!s->sync_any) {
+            /* The first n: the least of their confirmations. */
+            v = confirmed(chosen[0], level);
+            for (i = 1; i < (size_t)s->sync_count; i++)
+                if (confirmed(chosen[i], level) < v) v = confirmed(chosen[i], level);
+            s->sync_acked[level] = v;
+            continue;
+        }
+        /* A quorum: the n-th highest confirmation. */
+        for (i = 0; i < n; i++) {
+            v = confirmed(chosen[i], level);
+            for (j = i; j > 0 && values[j - 1] < v; j--) values[j] = values[j - 1];
+            values[j] = v;
+        }
+        s->sync_acked[level] = values[s->sync_count - 1];
+    }
+}
+
+/* pg_stat_replication's sync_state and sync_priority. */
+static const char *sync_state(const server_t *s, const client_t *c, int *priority)
+{
+    const client_t *o;
+    int ahead;
+    *priority = sync_priority(s, c);
+    if (!*priority) return "async";
+    if (s->sync_any) return "quorum";
+    ahead = 0;
+    for (o = s->clients; o; o = o->next) {
+        int rank;
+        if (o == c) continue;
+        rank = sync_priority(s, o);
+        if (rank && (rank < *priority || (rank == *priority && o->pid < c->pid))) ahead++;
+    }
+    return ahead < s->sync_count ? "sync" : "potential";
+}
+
+/* A connection's replies wait for the synchronous standbys while they
+ * have not confirmed its last commit at its synchronous_commit's level. */
+static int sync_holds(server_t *s, client_t *c)
+{
+    if (!c->sync_wait) return 0;
+    if (!s->sync_count || c->closing || s->sync_acked[c->sync_level] >= c->sync_wait) {
+        c->sync_wait = 0;
+        c->sync_level = 0;
+        return 0;
+    }
+    return 1;
+}
+
+/* A statement of c wrote: with synchronous standbys and its session's
+ * synchronous_commit remote_write, on or remote_apply, its replies wait
+ * for them (from the next one on, later ones are behind it). */
+static void sync_note(server_t *s, client_t *c)
+{
+    char level[32];
+    int k;
+    if (!s->sync_count || db_get_setting(s->db, "synchronous_commit", level, sizeof(level)) != DB_OK) return;
+    k = !strcmp(level, "remote_write") ? 1 : !strcmp(level, "on") ? 2 : !strcmp(level, "remote_apply") ? 3 : 0;
+    if (!k) return;
+    c->sync_wait = db_stream_serial(s->db);
+    if (k > c->sync_level) c->sync_level = k;
+}
+
+/* Sets a server setting from text, or to its value at start (NULL); 0
+ * with an error. */
+static void replica_disconnect(server_t *s, const char *why);
+
+static int server_setting_set(server_t *s, size_t which, const char *text, char *error)
+{
+    db_server_options_t defaults;
+    db_server_options_init(&defaults);
+    if (which == PRIMARY_CONNINFO) {
+        /* A replica's upstream: it connects again, there, at once. */
+        upstream_conninfo_t ci;
+        char detail[256];
+        if (!s->replica) {
+            if (!text) return 1;
+            strcpy(error, "primary_conninfo is a replica's (dsadb --replica-of)");
+            return 0;
+        }
+        if (!text) text = s->start.replica_of ? s->start.replica_of : "";
+        if (!upstream_parse(text, &ci, detail, sizeof(detail))) {
+            sprintf(error, "invalid value for parameter \"primary_conninfo\": %.200s", detail);
+            return 0;
+        }
+        s->primary = ci;
+        if (s->upstream) replica_disconnect(s, NULL);
+        s->upstream_retry = 0;
+        s->upstream_error[0] = '\0';
+        return 1;
+    }
+    if (server_settings[which].kind == SS_TEXT) {
+        int any, count;
+        char **names;
+        size_t name_count;
+        char *copy;
+        if (!text)
+            text = s->options.given & DB_SERVER_GIVEN_SYNC_NAMES && s->start.synchronous_standby_names ?
+                   s->start.synchronous_standby_names : "";
+        if (!parse_sync_names(text, &any, &count, &names, &name_count, error)) {
+            char detail[200];
+            strcpy(detail, error);
+            sprintf(error, "invalid value for parameter \"synchronous_standby_names\": %s", detail);
+            return 0;
+        }
+        copy = copy_text(text, strlen(text));
+        if (!copy) {
+            free_names(names, name_count);
+            strcpy(error, "out of memory");
+            return 0;
+        }
+        free_names(s->sync_names, s->sync_name_count);
+        free(s->sync_text);
+        s->sync_text = copy;
+        s->sync_any = any;
+        s->sync_count = count;
+        s->sync_names = names;
+        s->sync_name_count = name_count;
+        sync_compute(s);
+        return 1;
+    }
+    {
+        long value;
+        if (!text) value = s->options.given & (1u << which) ? *server_setting_value(&s->start, which) :
+                           *server_setting_value(&defaults, which);
+        else if (!parse_quantity(text, server_settings[which].kind, server_settings[which].minimum, &value)) {
+            sprintf(error, "invalid value for parameter \"%s\": \"%.80s\"", server_settings[which].name, text);
+            return 0;
+        }
+        *server_setting_value(&s->options, which) = value;
+        return 1;
+    }
+}
+
+/* SHOW and current_setting of a server setting. */
+static const char *server_report(void *user, const char *name, size_t size)
+{
+    server_t *s;
+    int which;
+    s = (server_t *)user;
+    which = server_setting_named(name, size);
+    if (which < 0) return NULL;
+    if (which == PRIMARY_CONNINFO) {
+        /* Without its password. */
+        if (!s->replica) return "";
+        upstream_describe(&s->primary, s->report_text, sizeof(s->report_text));
+        return s->report_text;
+    }
+    if (server_settings[which].kind == SS_TEXT) return s->sync_text ? s->sync_text : "";
+    format_quantity(*server_setting_value(&s->options, (size_t)which), server_settings[which].kind, s->report_text);
+    return s->report_text;
+}
+
+/* ALTER SYSTEM's values into DIR/dsadb.auto.conf (written whole, then
+ * renamed over the last); 0 with an error. */
+static int save_auto_conf(server_t *s, char *error)
+{
+    char *path, *temp;
+    FILE *f;
+    size_t i;
+    int ok, dir;
+    if (!s->options.directory) return 1;
+    path = (char *)malloc(strlen(s->options.directory) + 40);
+    temp = (char *)malloc(strlen(s->options.directory) + 40);
+    if (!path || !temp) {
+        free(path);
+        free(temp);
+        strcpy(error, "out of memory");
+        return 0;
+    }
+    sprintf(path, "%s/" AUTO_CONF, s->options.directory);
+    sprintf(temp, "%s/" AUTO_CONF ".tmp", s->options.directory);
+    {
+        /* Owner-only: primary_conninfo may hold a password. */
+        int fd;
+        fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        f = fd >= 0 ? fdopen(fd, "w") : NULL;
+        if (fd >= 0 && !f) (void)close(fd);
+    }
+    ok = f != NULL;
+    if (ok) {
+        fputs("# Written by ALTER SYSTEM; read when the server starts (the command line's settings win).\n", f);
+        for (i = 0; i < SERVER_SETTING_COUNT; i++) {
+            const char *v;
+            if (!s->saved[i]) continue;
+            fprintf(f, "%s = '", server_settings[i].name);
+            for (v = s->saved[i]; *v; v++) {
+                if (*v == '\'') fputc('\'', f);
+                fputc(*v, f);
+            }
+            fputs("'\n", f);
+        }
+        ok = fflush(f) == 0 && fsync(fileno(f)) == 0;
+        ok = fclose(f) == 0 && ok;
+    }
+    if (ok) ok = rename(temp, path) == 0;
+    if (ok && (dir = open(s->options.directory, O_RDONLY)) >= 0) {
+        (void)fsync(dir);
+        (void)close(dir);
+    }
+    if (!ok) {
+        sprintf(error, "could not write %.200s: %.60s", path, strerror(errno));
+        (void)unlink(temp);
+    }
+    free(path);
+    free(temp);
+    return ok;
+}
+
+/* At start: ALTER SYSTEM's values kept in DIR/dsadb.auto.conf, but for
+ * the settings the command line gave. */
+static void load_auto_conf(server_t *s)
+{
+    char *path, line[1024];
+    FILE *f;
+    if (!s->options.directory) return;
+    path = (char *)malloc(strlen(s->options.directory) + 40);
+    if (!path) return;
+    sprintf(path, "%s/" AUTO_CONF, s->options.directory);
+    f = fopen(path, "r");
+    free(path);
+    if (!f) return;
+    while (fgets(line, sizeof(line), f)) {
+        char *p, *name, value[1024], error[256];
+        size_t k;
+        int which;
+        p = line;
+        while (isspace((unsigned char)*p)) p++;
+        if (!*p || *p == '#') continue;
+        name = p;
+        while (*p && !isspace((unsigned char)*p) && *p != '=') p++;
+        which = server_setting_named(name, (size_t)(p - name));
+        while (isspace((unsigned char)*p)) p++;
+        if (which < 0 || *p != '=') {
+            fprintf(stderr, "dsadb: " AUTO_CONF ": a line that is no server setting: %.80s", line);
+            continue;
+        }
+        p++;
+        while (isspace((unsigned char)*p)) p++;
+        k = 0;
+        if (*p == '\'') {
+            for (p++; *p && k < sizeof(value) - 1; p++) {
+                if (*p == '\'') {
+                    if (p[1] == '\'') p++;
+                    else break;
+                }
+                value[k++] = *p;
+            }
+        } else
+            while (*p && *p != '\n' && *p != '#' && k < sizeof(value) - 1) value[k++] = *p++;
+        while (k && isspace((unsigned char)value[k - 1])) k--;
+        value[k] = '\0';
+        free(s->saved[which]);
+        s->saved[which] = copy_text(value, k);
+        if (s->options.given & (1u << which) || (which == PRIMARY_CONNINFO && !s->replica)) continue;
+        if (!server_setting_set(s, (size_t)which, value, error))
+            fprintf(stderr, "dsadb: " AUTO_CONF ": %s: %s\n", server_settings[which].name, error);
+    }
+    fclose(f);
+}
+
+/* ALTER SYSTEM SET name { TO | = } value | DEFAULT, ALTER SYSTEM RESET
+ * name | ALL: the server's settings, at once and from the next start. */
+static void alter_system(server_t *s, client_t *c, const char *sql)
+{
+    char w[32], name[64], error[300];
+    char *value;
+    size_t n, i, k;
+    int which, reset;
+    n = strlen(sql);
+    i = word_at(sql, n, skip_space(sql, n, 0), w);
+    i = word_at(sql, n, skip_space(sql, n, i), w);
+    i = word_at(sql, n, skip_space(sql, n, i), w);
+    reset = !strcmp(w, "reset");
+    if (!reset && strcmp(w, "set")) {
+        send_error_fields(c, "ERROR", "42601", "syntax error: ALTER SYSTEM SET or ALTER SYSTEM RESET expected", 0);
+        statement_failed(s, c);
+        return;
+    }
+    if (!db_session_is_superuser(s->db)) {
+        send_error_fields(c, "ERROR", "42501", "must be superuser to execute ALTER SYSTEM command", 0);
+        statement_failed(s, c);
+        return;
+    }
+    if (db_in_transaction(s->db)) {
+        send_error_fields(c, "ERROR", "25001", "ALTER SYSTEM cannot run inside a transaction block", 0);
+        statement_failed(s, c);
+        return;
+    }
+    i = channel_name(sql, n, i, name);
+    if (!name[0]) {
+        send_error_fields(c, "ERROR", "42601", "syntax error: a parameter's name was expected", 0);
+        statement_failed(s, c);
+        return;
+    }
+    value = (char *)malloc(n + 1);
+    if (!value) return;
+    value[0] = '\0';
+    if (reset && !strcmp(name, "all")) {
+        for (k = 0; k < SERVER_SETTING_COUNT; k++)
+            if (s->saved[k]) {
+                (void)server_setting_set(s, k, NULL, error);
+                free(s->saved[k]);
+                s->saved[k] = NULL;
+            }
+        which = -2;
+    } else {
+        which = server_setting_named(name, strlen(name));
+        if (which < 0) {
+            char message[400];
+            int engine;
+            engine = db_get_setting(s->db, name, message, 64) == DB_OK;
+            if (engine)
+                sprintf(message, "ALTER SYSTEM sets the server's own parameters (synchronous_standby_names, "
+                        "wal_sender_timeout, wal_receiver_timeout, max_standby_streaming_delay, "
+                        "recovery_min_apply_delay, wal_keep_size, primary_conninfo); \"%.60s\" is a session's "
+                        "(SET), or the server's at start with --set", name);
+            else sprintf(message, "unrecognized configuration parameter \"%.60s\"", name);
+            send_error_fields(c, "ERROR", engine ? "0A000" : "42704", message, 0);
+            statement_failed(s, c);
+            free(value);
+            return;
+        }
+    }
+    if (!reset) {
+        int bad, quoted;
+        bad = quoted = 0;
+        i = skip_space(sql, n, i);
+        if (i < n && sql[i] == '=') i++;
+        else {
+            i = word_at(sql, n, i, w);
+            bad = strcmp(w, "to") != 0;
+        }
+        i = skip_space(sql, n, i);
+        k = 0;
+        if (!bad && i < n && sql[i] == '\'') {
+            quoted = 1;
+            for (i++; i < n; i++) {
+                if (sql[i] == '\'') {
+                    if (i + 1 < n && sql[i + 1] == '\'') i++;
+                    else { i++; break; }
+                }
+                value[k++] = sql[i];
+            }
+        } else if (!bad) {
+            while (i < n && sql[i] != ';') value[k++] = sql[i++];
+            while (k && isspace((unsigned char)value[k - 1])) k--;
+        }
+        value[k] = '\0';
+        i = skip_space(sql, n, i);
+        if (i < n && sql[i] == ';') i = skip_space(sql, n, i + 1);
+        if (bad || i != n || (!k && !quoted)) {
+            send_error_fields(c, "ERROR", "42601", "syntax error: ALTER SYSTEM SET name TO value expected", 0);
+            statement_failed(s, c);
+            free(value);
+            return;
+        }
+        if (k == 7 && !quoted) {
+            char lowered[8];
+            for (k = 0; k < 7; k++) lowered[k] = (char)tolower((unsigned char)value[k]);
+            lowered[7] = '\0';
+            if (!strcmp(lowered, "default")) reset = 1;
+        }
+    }
+    if (which >= 0) {
+        if (!server_setting_set(s, (size_t)which, reset ? NULL : value, error)) {
+            send_error_fields(c, "ERROR", "22023", error, 0);
+            statement_failed(s, c);
+            free(value);
+            return;
+        }
+        free(s->saved[which]);
+        s->saved[which] = reset ? NULL : copy_text(value, strlen(value));
+    }
+    free(value);
+    if (!save_auto_conf(s, error)) {
+        send_error_fields(c, "ERROR", "58030", error, 0);
+        statement_failed(s, c);
+        return;
+    }
+    command_complete(c, "ALTER SYSTEM");
+}
+
+/* ---- replication: a primary's walsenders, a replica's receiver ----------- */
+
+static void put_int64(buffer_t *b, unsigned long v)
+{
+    put_int32(b, (long)((v >> 16) >> 16));
+    put_int32(b, (long)(v & 0xFFFFFFFFUL));
+}
+
+static unsigned long get_int64(const unsigned char *p)
+{
+    return ((get_int32(p) << 16) << 16) | get_int32(p + 4);
+}
+
+static void ready_idle(client_t *c)
+{
+    size_t at;
+    at = begin(&c->held, 'Z');
+    put_byte(&c->held, 'I');
+    finish(&c->held, at);
+}
+
+static void text_columns(client_t *c, const char *const *names, size_t n)
+{
+    size_t at, i;
+    at = begin(&c->held, 'T');
+    put_int16(&c->held, (long)n);
+    for (i = 0; i < n; i++) {
+        put_string(&c->held, names[i]);
+        put_int32(&c->held, 0);
+        put_int16(&c->held, 0);
+        put_int32(&c->held, 25);
+        put_int16(&c->held, -1);
+        put_int32(&c->held, -1);
+        put_int16(&c->held, 0);
+    }
+    finish(&c->held, at);
+}
+
+static void text_row(client_t *c, const char *const *values, size_t n)
+{
+    size_t at, i;
+    at = begin(&c->held, 'D');
+    put_int16(&c->held, (long)n);
+    for (i = 0; i < n; i++) {
+        if (!values[i]) {
+            put_int32(&c->held, -1);
+            continue;
+        }
+        put_int32(&c->held, (long)strlen(values[i]));
+        put_bytes(&c->held, values[i], strlen(values[i]));
+    }
+    finish(&c->held, at);
+}
+
+static void free_ring_record(ring_record_t *r)
+{
+    free(r->bytes);
+    r->bytes = NULL;
+}
+
+/* The change stream, as the log is synced: into the ring of recent
+ * records, the oldest let go past wal_keep_bytes (the newest stays). */
+/* The ring emptied (out of memory): its serials stay consecutive, and
+ * replicas behind read the archive. */
+static void ring_clear(server_t *s)
+{
+    while (s->ring_count) {
+        free_ring_record(&s->ring[s->ring_first++]);
+        s->ring_count--;
+    }
+    s->ring_first = 0;
+    s->ring_bytes = 0;
+}
+
+static void on_change_record(void *user, const db_stream_record_t *r)
+{
+    server_t *s;
+    ring_record_t *slot;
+    s = (server_t *)user;
+    if (s->ring_first + s->ring_count == s->ring_capacity) {
+        if (s->ring_first && s->ring_first >= s->ring_capacity / 2) {
+            memmove(s->ring, s->ring + s->ring_first, s->ring_count * sizeof(ring_record_t));
+            s->ring_first = 0;
+        } else {
+            size_t want;
+            ring_record_t *grown;
+            want = s->ring_capacity ? s->ring_capacity * 2 : 1024;
+            grown = (ring_record_t *)realloc(s->ring, want * sizeof(ring_record_t));
+            if (!grown) {
+                ring_clear(s);
+                return;
+            }
+            s->ring = grown;
+            s->ring_capacity = want;
+        }
+    }
+    slot = &s->ring[s->ring_first + s->ring_count];
+    memset(slot, 0, sizeof(*slot));
+    slot->kind = r->kind;
+    slot->serial = r->serial;
+    slot->seconds = r->seconds;
+    slot->micros = r->micros;
+    if (r->size) {
+        slot->bytes = (unsigned char *)malloc(r->size);
+        if (!slot->bytes) {
+            ring_clear(s);
+            return;
+        }
+        memcpy(slot->bytes, r->bytes, r->size);
+        slot->size = r->size;
+    }
+    s->ring_count++;
+    s->ring_bytes += r->size + 64;
+    while (s->ring_count > 1 && s->ring_bytes > (size_t)(s->options.wal_keep_bytes > 0 ? s->options.wal_keep_bytes : 0)) {
+        ring_record_t *old;
+        old = &s->ring[s->ring_first];
+        s->ring_bytes -= old->size + 64;
+        free_ring_record(old);
+        s->ring_first++;
+        s->ring_count--;
+    }
+}
+
+static ring_record_t *ring_find(server_t *s, unsigned long serial)
+{
+    unsigned long first;
+    if (!s->ring_count) return NULL;
+    first = s->ring[s->ring_first].serial;
+    if (serial < first || serial - first >= s->ring_count) return NULL;
+    return &s->ring[s->ring_first + (serial - first)];
+}
+
+static void record_frame(client_t *c, int kind, unsigned long serial, unsigned long seconds, unsigned long micros,
+                         const unsigned char *bytes, size_t size)
+{
+    size_t at;
+    at = begin(&c->held, 'd');
+    put_byte(&c->held, 'w');
+    put_int64(&c->held, serial);
+    put_int64(&c->held, seconds);
+    put_int32(&c->held, (long)micros);
+    put_byte(&c->held, kind);
+    put_bytes(&c->held, bytes, size);
+    finish(&c->held, at);
+    c->send_next = serial + 1;
+    c->last_send = now_seconds();
+}
+
+/* Catching up from the archive: its records into the replica's frames
+ * until the output is full. */
+static int catch_up(void *user, const db_stream_record_t *r)
+{
+    client_t *c;
+    c = (client_t *)user;
+    if (r->serial != c->send_next) return r->serial > c->send_next;
+    record_frame(c, r->kind, r->serial, r->seconds, r->micros, r->bytes, r->size);
+    return c->held.used + c->out.used >= WAL_SEND_LIMIT;
+}
+
+static void walsender_fails(server_t *s, client_t *c, const char *sqlstate, const char *message)
+{
+    (void)s;
+    send_error_fields(c, "FATAL", sqlstate, message, 0);
+    release_held(c);
+    c->walsender = 0;
+    c->closing = 1;
+}
+
+/* A walsender's next output, as its socket takes it: a base backup's
+ * pages, or the records its replica has not been sent. */
+static void pump_walsender(server_t *s, client_t *c)
+{
+    if (c->closing) return;
+    if (c->walsender == WAL_BACKUP) {
+        unsigned char page[4096];
+        if (db_store_generation(s->db) != c->backup_generation) {
+            walsender_fails(s, c, "55000", "the store was compacted during the base backup: take it again");
+            return;
+        }
+        while (c->backup_page < c->backup_pages && c->held.used + c->out.used < WAL_SEND_LIMIT) {
+            const unsigned char *data;
+            size_t at;
+            data = page;
+            if (c->backup_page + 1 == c->backup_pages) data = c->backup_tail;
+            else if (db_store_read(s->db, c->backup_page, page) != DB_OK) {
+                walsender_fails(s, c, "58030", "cannot read the store's pages for the base backup");
+                return;
+            }
+            at = begin(&c->held, 'd');
+            put_byte(&c->held, 'p');
+            put_int32(&c->held, (long)c->backup_page);
+            put_bytes(&c->held, data, 4096);
+            finish(&c->held, at);
+            c->backup_page++;
+        }
+        if (c->backup_page == c->backup_pages) {
+            simple_message(c, 'c');
+            command_complete(c, "BASE_BACKUP");
+            ready_idle(c);
+            c->walsender = 0;
+            free(c->backup_tail);
+            c->backup_tail = NULL;
+        }
+        release_held(c);
+        return;
+    }
+    if (c->walsender != WAL_STREAMING) return;
+    while (c->held.used + c->out.used < WAL_SEND_LIMIT) {
+        ring_record_t *r;
+        unsigned long first;
+        r = ring_find(s, c->send_next);
+        if (r) {
+            record_frame(c, r->kind, r->serial, r->seconds, r->micros, r->bytes, r->size);
+            continue;
+        }
+        first = s->ring_count ? s->ring[s->ring_first].serial : db_stream_serial(s->db) + 1;
+        /* Not written yet, or written and not yet synced: later. */
+        if (c->send_next >= first || c->send_next > db_stream_serial(s->db)) break;
+        if (s->options.archive) {
+            unsigned long next, before;
+            before = c->send_next;
+            if (db_archive_read(s->db, s->options.archive, c->send_next, catch_up, c, &next) == DB_OK &&
+                c->send_next != before)
+                continue;
+        }
+        {
+            char message[200];
+            sprintf(message, "requested serial %lu is no longer kept (wal_keep_size, and no --archive holds it): make "
+                    "the replica anew", c->send_next);
+            walsender_fails(s, c, "58P01", message);
+            return;
+        }
+    }
+    {
+        double now, quiet;
+        int ask;
+        now = now_seconds();
+        quiet = (now - c->reply_time) * 1000.0;
+        if (s->options.sender_timeout_ms > 0 && quiet >= (double)s->options.sender_timeout_ms) {
+            /* wal_sender_timeout: the replica is gone. */
+            fprintf(stderr, "dsadb: connection %ld: terminating walsender process due to replication timeout\n",
+                    c->pid);
+            walsender_fails(s, c, "08006", "terminating walsender process due to replication timeout");
+            return;
+        }
+        /* Half the timeout without a word: a keepalive that asks for one. */
+        ask = s->options.sender_timeout_ms > 0 && quiet >= (double)s->options.sender_timeout_ms / 2 && !c->pinged;
+        if (ask || now - c->last_send >= 10.0) {
+            /* A keepalive: the primary's position. */
+            size_t at;
+            at = begin(&c->held, 'd');
+            put_byte(&c->held, 'k');
+            put_int64(&c->held, db_stream_serial(s->db));
+            put_int64(&c->held, (unsigned long)time(NULL));
+            put_byte(&c->held, ask);
+            finish(&c->held, at);
+            c->last_send = now;
+            if (ask) c->pinged = 1;
+        }
+    }
+    release_held(c);
+}
+
+static void pump_walsenders(server_t *s)
+{
+    client_t *c;
+    for (c = s->clients; c; c = c->next)
+        if (c->walsender) pump_walsender(s, c);
+}
+
+/* A replica's status update: its positions, and the lags they show. */
+static void replica_status(server_t *s, client_t *c, const unsigned char *p, size_t n)
+{
+    unsigned long values[3], *mine[3];
+    double *lags[3], now;
+    size_t i;
+    if (n < 34 || p[0] != 'r') return;
+    now = now_seconds();
+    values[0] = get_int64(p + 1);
+    values[1] = get_int64(p + 9);
+    values[2] = get_int64(p + 17);
+    mine[0] = &c->written;
+    mine[1] = &c->flushed;
+    mine[2] = &c->replayed;
+    lags[0] = &c->write_lag;
+    lags[1] = &c->flush_lag;
+    lags[2] = &c->replay_lag;
+    for (i = 0; i < 3; i++) {
+        if (values[i] > *mine[i]) {
+            ring_record_t *r;
+            r = ring_find(s, values[i]);
+            if (r) *lags[i] = now - ((double)r->seconds + (double)r->micros / 1e6);
+        } else if (values[i] >= db_stream_serial(s->db) && now - c->reply_time > 10.0) *lags[i] = -1;
+        *mine[i] = values[i];
+    }
+    c->reply_time = now;
+    c->pinged = 0;
+    /* It asks for a reply: a keepalive at once. */
+    if (p[33]) c->last_send = 0;
+}
+
+/* IDENTIFY_SYSTEM, BASE_BACKUP and START_REPLICATION on a replication
+ * connection; 0 for anything else, which runs as SQL. */
+static int replication_command(server_t *s, client_t *c, const char *sql)
+{
+    char word[32], lsn[40], serial_text[32], pages_text[32];
+    const char *p;
+    size_t k;
+    p = sql;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    for (k = 0; k < sizeof(word) - 1 && (isalpha((unsigned char)*p) || *p == '_'); p++)
+        word[k++] = (char)toupper((unsigned char)*p);
+    word[k] = '\0';
+    if (!strcmp(word, "IDENTIFY_SYSTEM")) {
+        /* PostgreSQL's columns, and the history's ancestors (its
+         * timeline: one more than they are). */
+        static const char *const names[5] = { "systemid", "timeline", "xlogpos", "dbname", "history" };
+        const char *values[5], *h;
+        char timeline[24];
+        unsigned long serial, count;
+        serial = db_stream_serial(s->db);
+        sprintf(lsn, "%lX/%lX", (serial >> 16) >> 16, serial & 0xFFFFFFFFUL);
+        values[0] = db_identity(s->db);
+        for (count = 1, h = db_identity_history(s->db); *h; h++) count += *h == ':';
+        sprintf(timeline, "%lu", count);
+        values[1] = timeline;
+        values[2] = lsn;
+        values[3] = NULL;
+        values[4] = db_identity_history(s->db);
+        text_columns(c, names, 5);
+        text_row(c, values, 5);
+        command_complete(c, "IDENTIFY_SYSTEM");
+        ready_idle(c);
+        return 1;
+    }
+    if (!strcmp(word, "BASE_BACKUP")) {
+        static const char *const names[4] = { "identity", "serial", "pages", "history" };
+        const char *values[4];
+        size_t at;
+        unsigned long serial;
+        (void)db_session_use(s->db, NULL);
+        if (db_sync(s->db) != DB_OK || !db_store_pages(s->db)) {
+            send_error_fields(c, "ERROR", "55000", db_store_pages(s->db) ? "cannot sync the store for a base backup" :
+                              "a base backup needs a live database (--database)", 0);
+            ready_idle(c);
+            return 1;
+        }
+        c->backup_pages = db_store_pages(s->db);
+        c->backup_generation = db_store_generation(s->db);
+        serial = db_stream_serial(s->db);
+        c->backup_tail = (unsigned char *)malloc(4096);
+        if (!c->backup_tail || db_store_read(s->db, c->backup_pages - 1, c->backup_tail) != DB_OK) {
+            free(c->backup_tail);
+            c->backup_tail = NULL;
+            send_error_fields(c, "ERROR", "58030", "cannot read the store for a base backup", 0);
+            ready_idle(c);
+            return 1;
+        }
+        sprintf(serial_text, "%lu", serial);
+        sprintf(pages_text, "%lu", c->backup_pages);
+        values[0] = db_identity(s->db);
+        values[1] = serial_text;
+        values[2] = pages_text;
+        values[3] = db_identity_history(s->db);
+        text_columns(c, names, 4);
+        text_row(c, values, 4);
+        at = begin(&c->held, 'H');
+        put_byte(&c->held, 0);
+        put_int16(&c->held, 0);
+        finish(&c->held, at);
+        c->walsender = WAL_BACKUP;
+        c->backup_page = 0;
+        if (s->options.verbose)
+            fprintf(stderr, "dsadb: connection %ld: base backup of %lu pages at serial %lu\n", c->pid, c->backup_pages,
+                    serial);
+        pump_walsender(s, c);
+        return 1;
+    }
+    if (!strcmp(word, "START_REPLICATION")) {
+        /* START_REPLICATION SERIAL n, or PostgreSQL's [SLOT s] [PHYSICAL] X/Y. */
+        const char *last, *q;
+        unsigned long from;
+        size_t at;
+        last = NULL;
+        for (q = p; *q; q++)
+            if ((q == p || q[-1] == ' ') && *q != ' ') last = q;
+        if (!last) {
+            send_error_fields(c, "ERROR", "42601", "START_REPLICATION needs a starting serial", 0);
+            ready_idle(c);
+            return 1;
+        }
+        if (strchr(last, '/')) {
+            unsigned long high, low;
+            high = strtoul(last, NULL, 16);
+            low = strtoul(strchr(last, '/') + 1, NULL, 16);
+            from = ((high << 16) << 16) | low;
+        } else from = strtoul(last, NULL, 10);
+        if (from == 0) from = 1;
+        if (from > db_stream_serial(s->db) + 1) {
+            char message[160];
+            sprintf(message, "requested starting serial %lu is ahead of this server's history (%lu)", from,
+                    db_stream_serial(s->db));
+            send_error_fields(c, "ERROR", "55000", message, 0);
+            ready_idle(c);
+            return 1;
+        }
+        at = begin(&c->held, 'W');
+        put_byte(&c->held, 0);
+        put_int16(&c->held, 0);
+        finish(&c->held, at);
+        c->walsender = WAL_STREAMING;
+        c->send_next = from;
+        c->written = c->flushed = c->replayed = from - 1;
+        c->write_lag = c->flush_lag = c->replay_lag = -1;
+        c->reply_time = c->last_send = now_seconds();
+        if (s->options.verbose) fprintf(stderr, "dsadb: connection %ld: streaming from serial %lu\n", c->pid, from);
+        pump_walsender(s, c);
+        return 1;
+    }
+    return 0;
+}
+
+/* pg_stat_replication's rows (walsenders) and pg_stat_wal_receiver's (a replica's). */
+static int replication_rows(void *user, size_t index, db_replication_t *out)
+{
+    server_t *s;
+    client_t *c;
+    size_t k;
+    static char conninfo[512];
+    s = (server_t *)user;
+    k = 0;
+    memset(out, 0, sizeof(*out));
+    for (c = s->clients; c; c = c->next) {
+        if (!c->walsender) continue;
+        if (k++ != index) continue;
+        out->pid = c->pid;
+        out->user = c->role[0] ? c->role : c->user;
+        out->application = c->application;
+        if (!c->local && c->addr[0]) {
+            out->client_addr = c->addr;
+            out->client_port = c->port;
+        } else out->client_port = -1;
+        out->backend_start = c->backend_start;
+        out->state = c->walsender == WAL_BACKUP ? "backup" :
+                     c->send_next <= db_stream_serial(s->db) ? "catchup" : "streaming";
+        out->sent = c->send_next ? c->send_next - 1 : 0;
+        out->written = c->written;
+        out->flushed = c->flushed;
+        out->replayed = c->replayed;
+        out->write_lag = c->write_lag;
+        out->flush_lag = c->flush_lag;
+        out->replay_lag = c->replay_lag;
+        out->reply_time = c->reply_time;
+        out->sync_state = sync_state(s, c, &out->sync_priority);
+        return 1;
+    }
+    if (s->replica && k == index) {
+        out->receiver = 1;
+        out->state = s->upstream ? (upstream_streaming(s->upstream) ? "streaming" : "starting") : "waiting";
+        out->sent = s->upstream ? upstream_received(s->upstream) : db_stream_serial(s->db);
+        out->written = out->flushed = out->replayed = db_stream_serial(s->db);
+        out->backend_start = s->upstream_since;
+        out->reply_time = s->upstream ? upstream_last_receipt(s->upstream) : 0;
+        out->sender_host = s->primary.host;
+        out->sender_port = s->primary.port;
+        upstream_describe(&s->primary, conninfo, sizeof(conninfo));
+        out->conninfo = conninfo;
+        return 1;
+    }
+    return 0;
+}
+
+/* A replica's records from its primary, kept until applied; past 64 MiB
+ * the reading waits for the applying. */
+static int enqueue_record(void *user, const db_stream_record_t *r)
+{
+    server_t *s;
+    ring_record_t *slot;
+    s = (server_t *)user;
+    if (s->queue_count == s->queue_capacity) {
+        size_t want;
+        ring_record_t *grown;
+        want = s->queue_capacity ? s->queue_capacity * 2 : 256;
+        grown = (ring_record_t *)realloc(s->queue, want * sizeof(ring_record_t));
+        if (!grown) return 1;
+        s->queue = grown;
+        s->queue_capacity = want;
+    }
+    slot = &s->queue[s->queue_count];
+    memset(slot, 0, sizeof(*slot));
+    slot->kind = r->kind;
+    slot->serial = r->serial;
+    slot->seconds = r->seconds;
+    slot->micros = r->micros;
+    if (r->size) {
+        slot->bytes = (unsigned char *)malloc(r->size);
+        if (!slot->bytes) return 1;
+        memcpy(slot->bytes, r->bytes, r->size);
+        slot->size = r->size;
+    }
+    s->queue_count++;
+    s->queue_bytes += r->size;
+    return s->queue_bytes > 64UL * 1024UL * 1024UL;
+}
+
+static void clear_queue(server_t *s)
+{
+    size_t i;
+    for (i = 0; i < s->queue_count; i++) free_ring_record(&s->queue[i]);
+    s->queue_count = 0;
+    s->queue_bytes = 0;
+}
+
+static void replica_disconnect(server_t *s, const char *why)
+{
+    if (why && strcmp(why, s->upstream_error)) {
+        fprintf(stderr, "dsadb: replication: %s\n", why);
+        strncpy(s->upstream_error, why, sizeof(s->upstream_error) - 1);
+    }
+    upstream_close(s->upstream);
+    s->upstream = NULL;
+    clear_queue(s);
+    s->upstream_retry = time(NULL) + 2;
+}
+
+static void replica_connect(server_t *s)
+{
+    char error[256];
+    if (!s->replica || s->upstream || s->apply_broken || s->promoting || db_promote_requested(s->db) ||
+        time(NULL) < s->upstream_retry)
+        return;
+    s->upstream = upstream_start(&s->primary, db_stream_serial(s->db) + 1, db_identity(s->db), error, sizeof(error));
+    if (!s->upstream) {
+        replica_disconnect(s, error);
+        return;
+    }
+    s->upstream_since = now_seconds();
+}
+
+/* Received records applied once no transaction of this server's clients
+ * is open; one that stays open past max_standby_streaming_delay ends, as
+ * PostgreSQL's standby ends queries that conflict with recovery. */
+/* The queue's first n records, applied, go. */
+static void dequeue(server_t *s, size_t n)
+{
+    size_t i;
+    if (n >= s->queue_count) {
+        clear_queue(s);
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        s->queue_bytes -= s->queue[i].size;
+        free_ring_record(&s->queue[i]);
+    }
+    memmove(s->queue, s->queue + n, (s->queue_count - n) * sizeof(*s->queue));
+    s->queue_count -= n;
+}
+
+/* A queued record's age has reached recovery_min_apply_delay. */
+static int apply_due(const server_t *s, const ring_record_t *r, double now)
+{
+    return s->promoting || s->options.apply_delay_ms <= 0 ||
+           (double)r->seconds + (double)r->micros / 1e6 + (double)s->options.apply_delay_ms / 1000.0 <= now;
+}
+
+/* Milliseconds until the queue's first record may be applied: 0 now, -1
+ * never yet (none queued, or replay paused; promotion waits for neither
+ * the pause nor the delay). */
+static double apply_wait(const server_t *s)
+{
+    double left;
+    if (!s->queue_count) return -1;
+    if (s->promoting) return 0;
+    if (db_replay_paused(s->db)) return -1;
+    if (s->options.apply_delay_ms <= 0) return 0;
+    left = (double)s->queue[0].seconds + (double)s->queue[0].micros / 1e6 + (double)s->options.apply_delay_ms / 1000.0 -
+           now_seconds();
+    return left <= 0 ? 0 : left * 1000.0;
+}
+
+static void replica_apply(server_t *s)
+{
+    client_t *c;
+    size_t i;
+    int blocked;
+    double now;
+    if (apply_wait(s) != 0) {
+        s->apply_blocked_since = 0;
+        return;
+    }
+    blocked = s->owner != NULL;
+    for (c = s->clients; c && !blocked; c = c->next) blocked = c->in_transaction && !c->closing;
+    if (blocked) {
+        double now;
+        now = now_seconds();
+        if (!s->apply_blocked_since) s->apply_blocked_since = now;
+        else if (s->options.standby_delay_ms >= 0 &&
+                 (now - s->apply_blocked_since) * 1000.0 >= (double)s->options.standby_delay_ms)
+            for (c = s->clients; c; c = c->next)
+                if ((c->in_transaction || s->owner == c) && !c->closing) {
+                    send_error_fields(c, "FATAL", "40001", "terminating connection due to conflict with recovery", 0);
+                    c->closing = 1;
+                }
+        return;
+    }
+    s->apply_blocked_since = 0;
+    (void)db_session_use(s->db, NULL);
+    now = now_seconds();
+    for (i = 0; i < s->queue_count && apply_due(s, &s->queue[i], now); i++) {
+        db_stream_record_t r;
+        r.kind = s->queue[i].kind;
+        r.serial = s->queue[i].serial;
+        r.seconds = s->queue[i].seconds;
+        r.micros = s->queue[i].micros;
+        r.bytes = s->queue[i].bytes;
+        r.size = s->queue[i].size;
+        if (db_stream_apply(s->db, &r) != DB_OK) {
+            char message[256];
+            sprintf(message, "stopped: applying serial %lu failed: %.180s", r.serial, db_last_error(s->db)->message);
+            s->apply_broken = 1;
+            replica_disconnect(s, message);
+            return;
+        }
+    }
+    dequeue(s, i);
+}
+
+/* Every walsender ends: its replica connects again, and follows this
+ * server's new history (a promotion, or its own upstream's). */
+static void end_walsenders(server_t *s, const char *why)
+{
+    client_t *c;
+    for (c = s->clients; c; c = c->next)
+        if (c->walsender) walsender_fails(s, c, "57P01", why);
+}
+
+/* The upstream's history began from this replica's: it takes that
+ * identity and history, and archives into that history's directory. */
+static void follow_history(server_t *s, const char *identity, const char *history)
+{
+    if (db_adopt_identity(s->db, identity) != DB_OK || db_adopt_history(s->db, history) != DB_OK) {
+        char message[256];
+        sprintf(message, "cannot follow the primary's history: %.200s", db_last_error(s->db)->message);
+        replica_disconnect(s, message);
+        return;
+    }
+    fprintf(stderr, "dsadb: replication: following the primary's history %s from serial %lu\n", identity,
+            db_stream_serial(s->db));
+    if (s->options.archive && db_set_archive(s->db, s->options.archive) != DB_OK)
+        fprintf(stderr, "dsadb: archiving the new history: %s\n", db_last_error(s->db)->message);
+    end_walsenders(s, "terminating walsender process to force cascaded standby to update timeline and reconnect");
+}
+
+/* pg_promote: the replica stops following its primary and takes writes,
+ * its history a new one (another identity, so the old primary's replicas
+ * and archive are not mixed with it). */
+static void promote(server_t *s)
+{
+    client_t *c;
+    if (s->replica) {
+        /* What was received is applied first, at once (no delay, no
+         * pause); a transaction in the way holds it back as it would
+         * any change (max_standby_streaming_delay). */
+        if (s->upstream) {
+            upstream_close(s->upstream);
+            s->upstream = NULL;
+        }
+        s->promoting = 1;
+        if (!s->apply_broken) replica_apply(s);
+        if (s->queue_count && !s->apply_broken) return;
+        clear_queue(s);
+        s->promoting = 0;
+        s->replica = 0;
+    }
+    /* Drivers learn it at once (libpq's target_session_attrs). */
+    for (c = s->clients; c; c = c->next)
+        if (!c->startup && !c->auth && !c->login_pending && !c->replication) {
+            parameter_status(c, "in_hot_standby", "off");
+            parameter_status(c, "default_transaction_read_only", "off");
+        }
+    if (!db_is_standby(s->db) || !s->options.replica_of) {
+        db_set_standby(s->db, 0);
+        return;
+    }
+    db_set_standby(s->db, 0);
+    if (db_identity_renew(s->db) != DB_OK)
+        fprintf(stderr, "dsadb: promotion: %s\n", db_last_error(s->db)->message);
+    fprintf(stderr, "dsadb: promoted at serial %lu: this server is a primary now\n", db_stream_serial(s->db));
+    end_walsenders(s, "terminating walsender process to force cascaded standby to update timeline and reconnect");
+    if (s->options.archive && db_set_archive(s->db, s->options.archive) != DB_OK)
+        fprintf(stderr, "dsadb: archiving after the promotion: %s\n", db_last_error(s->db)->message);
+}
+
 /* Handles the complete messages read; 0 when the connection is to close. */
 static int handle_messages(server_t *s, client_t *c, int *budget)
 {
@@ -3988,10 +5458,12 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
         size_t available, length, header, start;
         const unsigned char *p;
         int type;
+        unsigned long serial;
         /* Another connection holds the database, or a transaction this one
          * waits for is open, or the store is being rewritten and this one
          * would start a transaction: only startup goes on. */
-        if (!c->startup && ((s->owner && s->owner != c) || c->waits_for || (s->draining && !c->in_transaction)))
+        if (!c->startup && !c->walsender &&
+            ((s->owner && s->owner != c) || c->waits_for || (s->draining && !c->in_transaction)))
             return 1;
         if (c->login_pending) {
             if (!use_session(s, c)) return 1;
@@ -4021,11 +5493,18 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
         c->consumed += length + 1;
         p += 5;
         length -= 4;
+        if (c->walsender) {
+            /* A replica's status updates while it streams; its end. */
+            if (type == 'd' && c->walsender == WAL_STREAMING) replica_status(s, c, p, length);
+            else if (type == 'X' || type == 'c') return 0;
+            continue;
+        }
         if (!use_session(s, c)) {
             /* Its transaction could not come back (memory): later. */
             c->consumed = start;
             return 1;
         }
+        serial = db_stream_serial(s->db);
         if (c->auth) {
             if (type == 'p') auth_message(s, c, (unsigned char *)p, length);
             else if (type == 'X') c->closing = 1;
@@ -4060,6 +5539,10 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
                 break;
             }
             close_open_portals(c);
+            if (c->replication && replication_command(s, c, sql)) {
+                free(sql);
+                break;
+            }
             if (!run_sql_text_from(s, c, sql, 1)) ready(s, c);
             free(sql);
             break;
@@ -4085,19 +5568,22 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
             break;
         }
         drain_signals(s, c);
+        if (db_promote_requested(s->db)) promote(s);
         if (c->busy) {
             /* A statement waits for another transaction: the message is
              * read again when that one ends. */
             c->busy = 0;
             c->consumed = start;
             c->rerun = 1;
-            if (!db_sync_owed(s->db)) release_held(c);
+            if (!db_sync_owed(s->db) && !sync_holds(s, c)) release_held(c);
             return 1;
         }
         activity_end(s, c, type);
         c->wait_deadline = 0;
+        /* It wrote: with synchronous standbys, its replies wait for them. */
+        if (db_stream_serial(s->db) != serial) sync_note(s, c);
         /* With no sync owed, a reply needs no wait. */
-        if (!db_sync_owed(s->db)) release_held(c);
+        if (!db_sync_owed(s->db) && !sync_holds(s, c)) release_held(c);
     }
     return 1;
 }
@@ -4252,6 +5738,7 @@ static void free_client(server_t *s, client_t *c)
     free(c->held.data);
     free(c->sets.data);
     free(c->query);
+    free(c->backup_tail);
     if (s->activity_at == c) s->activity_at = NULL;
 #ifdef DSADB_TLS
     if (c->ssl) {
@@ -4413,6 +5900,27 @@ void db_server_options_init(db_server_options_t *options)
     options->shapes = 1;
     options->auth = DB_AUTH_TRUST;
     options->auth_local = -1;
+    options->wal_keep_bytes = 64L * 1024L * 1024L;
+    options->standby_delay_ms = 30000;
+    options->sender_timeout_ms = 60000;
+    options->receiver_timeout_ms = 60000;
+}
+
+/* What db_serve set up before it stopped short. */
+static void server_stop_setup(server_t *s)
+{
+    size_t i;
+    int k;
+    db_set_change_stream(s->db, NULL, NULL);
+    db_set_replication_source(s->db, NULL, NULL);
+    db_set_report_source(s->db, NULL, NULL);
+    db_set_activity_source(s->db, NULL, NULL);
+    db_set_progress_handler(s->db, 0, NULL, NULL);
+    for (k = 0; k < s->listener_count; k++) close(s->listeners[k]);
+    if (s->socket_path[0]) (void)unlink(s->socket_path);
+    free_names(s->sync_names, s->sync_name_count);
+    free(s->sync_text);
+    for (i = 0; i < sizeof(s->saved) / sizeof(s->saved[0]); i++) free(s->saved[i]);
 }
 
 int db_serve(db_t *db, const db_server_options_t *options)
@@ -4486,6 +5994,40 @@ int db_serve(db_t *db, const db_server_options_t *options)
     db_set_activity_source(db, activity_of, &server);
     /* Every 16384 steps of a statement: a CancelRequest stops it. */
     db_set_progress_handler(db, 16384, server_progress, &server);
+    /* Replication and archiving: the change stream's records into the
+     * ring replicas read; a replica follows its primary. */
+    db_set_change_stream(db, on_change_record, &server);
+    db_set_replication_source(db, replication_rows, &server);
+    db_set_report_source(db, server_report, &server);
+    server.start = server.options;
+    {
+        /* The settings: the command line's, then ALTER SYSTEM's kept ones. */
+        char error[256];
+        if (!server_setting_set(&server, 0, server.options.synchronous_standby_names ?
+                                server.options.synchronous_standby_names : "", error)) {
+            fprintf(stderr, "dsadb: --synchronous-standby-names: %s\n", error);
+            server_stop_setup(&server);
+            return 1;
+        }
+        load_auto_conf(&server);
+    }
+    if (server.options.archive && db_set_archive(db, server.options.archive) != DB_OK) {
+        fprintf(stderr, "dsadb: --archive %s: %s\n", server.options.archive, db_last_error(db)->message);
+        server_stop_setup(&server);
+        return 1;
+    }
+    if (server.options.replica_of) {
+        char error[256];
+        if (!upstream_parse(server.options.replica_of, &server.primary, error, sizeof(error))) {
+            fprintf(stderr, "dsadb: --replica-of: %s\n", error);
+            server_stop_setup(&server);
+            return 1;
+        }
+        server.replica = 1;
+        db_set_standby(db, 1);
+        fprintf(stderr, "dsadb: a replica of %s:%d, from serial %lu\n", server.primary.host, server.primary.port,
+                db_stream_serial(db) + 1);
+    }
     {
         int tcp;
         tcp = server.options.host && *server.options.host;
@@ -4514,6 +6056,27 @@ int db_serve(db_t *db, const db_server_options_t *options)
             server.running = NULL;
             if (budget == 0) pending = 1;
         }
+        /* A replica: its primary's records applied (synced below). */
+        if (server.replica) {
+            replica_connect(&server);
+            if (server.upstream) {
+                char error[256];
+                /* Past 64 MiB queued (a delayed or paused replay), the
+                 * reading waits, and the primary's sending with it. */
+                upstream_hold(server.upstream, server.queue_bytes > 64UL * 1024UL * 1024UL);
+                if (!upstream_alive(server.upstream, server.options.receiver_timeout_ms, error, sizeof(error)) ||
+                    !upstream_step(server.upstream, enqueue_record, &server, error, sizeof(error)))
+                    replica_disconnect(&server, error);
+                else {
+                    char identity[17];
+                    const char *history;
+                    if (upstream_switched(server.upstream, identity, &history))
+                        follow_history(&server, identity, history);
+                }
+            }
+            replica_apply(&server);
+            if (db_promote_requested(db)) promote(&server);
+        }
         if (db_sync_owed(db)) {
             /* One sync for the commits of the round; then their replies. */
             if (db_sync(db) != DB_OK) {
@@ -4526,8 +6089,15 @@ int db_serve(db_t *db, const db_server_options_t *options)
                 stopping = 1;
             }
         }
+        if (server.upstream && upstream_streaming(server.upstream) && !db_sync_owed(db))
+            upstream_feedback(server.upstream, upstream_received(server.upstream) > db_stream_serial(db) ?
+                              upstream_received(server.upstream) : db_stream_serial(db), db_stream_serial(db),
+                              db_stream_serial(db));
+        pump_walsenders(&server);
+        /* Synchronous replication: the replies the standbys' confirmations free. */
+        sync_compute(&server);
         for (c = server.clients; c; c = c->next) {
-            release_held(c);
+            if (!sync_holds(&server, c)) release_held(c);
             if (c->out.failed || c->in.failed) c->closing = 2;
             if (c->out.used && !flush_client(c)) c->closing = 2;
         }
@@ -4557,7 +6127,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
                 free_client(&server, c);
             } else at = &c->next;
         }
-        n = (size_t)server.listener_count;
+        n = (size_t)server.listener_count + 1;
         for (c = server.clients; c; c = c->next) n++;
         if (n > capacity) {
             struct pollfd *grown;
@@ -4576,6 +6146,14 @@ int db_serve(db_t *db, const db_server_options_t *options)
             fds[n].fd = c->fd;
             fds[n].events = (short)((c->closing ? 0 : POLLIN) | (c->out.used || c->tls_want_write ? POLLOUT : 0));
             fds[n].revents = 0;
+        }
+        if (server.upstream) {
+            /* The replica's connection to its primary. */
+            fds[n].fd = upstream_fd(server.upstream);
+            fds[n].events = (short)((upstream_wants_read(server.upstream) ? POLLIN : 0) |
+                                    (upstream_wants_write(server.upstream) ? POLLOUT : 0));
+            fds[n].revents = 0;
+            n++;
         }
         /* A rewrite of the store at a moment with no transaction open. */
         if (!server.draining && time(NULL) >= server.drain_retry && db_compaction_due(db)) {
@@ -4621,6 +6199,22 @@ int db_serve(db_t *db, const db_server_options_t *options)
             }
         if (server.woken) pending = 1;
         server.woken = 0;
+        /* A replica waiting to connect again; records a socket held back. */
+        if (server.replica && !server.upstream && wait_ms > 500) wait_ms = 500;
+        if (server.apply_blocked_since && server.options.standby_delay_ms >= 0) {
+            /* Wake when max_standby_streaming_delay runs out. */
+            double left;
+            left = (double)server.options.standby_delay_ms - (now_seconds() - server.apply_blocked_since) * 1000.0;
+            if (left < 1) left = 1;
+            if (left < (double)wait_ms) wait_ms = (int)left;
+        }
+        {
+            /* Records to apply: now, or when recovery_min_apply_delay lets them. */
+            double wait;
+            wait = apply_wait(&server);
+            if (wait == 0 && !server.apply_blocked_since) pending = 1;
+            else if (wait > 0 && wait < (double)wait_ms) wait_ms = (int)wait + 1;
+        }
         if (poll(fds, (nfds_t)n, pending ? 0 : wait_ms) < 0 && errno != EINTR) break;
         n = (size_t)server.listener_count;
         for (c = server.clients; c; c = c->next, n++) {
@@ -4643,8 +6237,12 @@ int db_serve(db_t *db, const db_server_options_t *options)
     db_set_activity_source(db, NULL, NULL);
     db_set_progress_handler(db, 0, NULL, NULL);
     if (server.random_fd >= 0) close(server.random_fd);
-    for (k = 0; k < server.listener_count; k++) close(server.listeners[k]);
-    if (server.socket_path[0]) (void)unlink(server.socket_path);
+    upstream_close(server.upstream);
+    clear_queue(&server);
+    free(server.queue);
+    ring_clear(&server);
+    free(server.ring);
+    server_stop_setup(&server);
     free(fds);
 #ifdef DSADB_TLS
     if (server.tls) SSL_CTX_free(server.tls);

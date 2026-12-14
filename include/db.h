@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "1.13.0"
+#define DB_VERSION "1.14.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -270,6 +270,7 @@ typedef struct db_activity {
     const char *user, *application, *client_addr, *state, *query, *wait_event_type, *wait_event;
     int client_port;
     double backend_start, xact_start, query_start, state_change;
+    const char *backend_type;        /* NULL: client backend; walsender. */
 } db_activity_t;
 typedef int (*db_activity_fn)(void *user, size_t index, db_activity_t *out);
 void db_set_activity_source(db_t *db, db_activity_fn source, void *user);
@@ -281,6 +282,103 @@ int db_next_signal(db_t *db, long *pid, int *terminate);
 long db_log_min_duration(db_t *db);
 /* log_statement for the running session: 0 none, 1 ddl, 2 mod, 3 all. */
 int db_log_statement(db_t *db);
+
+/* The change stream: every write of a live store, numbered, handed out
+ * once the log is synced (kind 'S': a segment, its records in bytes; 'P':
+ * a compaction, which a replica runs too). For replicas and archives. */
+typedef struct db_stream_record {
+    int kind;
+    unsigned long serial;
+    unsigned long seconds, micros;   /* When it was written, UTC. */
+    const unsigned char *bytes;
+    size_t size;
+} db_stream_record_t;
+typedef void (*db_stream_fn)(void *user, const db_stream_record_t *record);
+db_status_t db_set_change_stream(db_t *db, db_stream_fn fn, void *user);
+/* Segments in the store's history: the serial of the last one. */
+unsigned long db_stream_serial(db_t *db);
+/* A replica's (or a recovery's) next record: applied to the tables and
+ * appended to the store; one already applied does nothing. */
+db_status_t db_stream_apply(db_t *db, const db_stream_record_t *record);
+/* The identity of the store's history (16 hex digits): kept in its
+ * directory, copied by base backups and replicas. */
+const char *db_identity(db_t *db);
+/* A new identity (a promotion's new history), or another store's (a
+ * replica's, from its primary's base backup), written to the directory. */
+db_status_t db_identity_renew(db_t *db);
+db_status_t db_adopt_identity(db_t *db, const char *identity);
+/* The histories this one began from, oldest first, as "identity:serial"
+ * entries separated by spaces (the serial: the last record the two
+ * share); "" for a first history. Kept in dsadb.history, copied by base
+ * backups, extended by db_identity_renew. */
+const char *db_identity_history(db_t *db);
+db_status_t db_adopt_history(db_t *db, const char *history);
+/* identity's entry in a history text: 1 with the serial where this
+ * history left it. A replica of that identity at or before the serial can
+ * follow this history. */
+int db_history_find(const char *history, const char *identity, unsigned long *serial);
+/* Archiving (point-in-time recovery): every synced write appended to files
+ * in directory (NULL: stop), after the archive's last record. */
+db_status_t db_set_archive(db_t *db, const char *directory);
+db_status_t db_archive_switch(db_t *db);
+void db_archive_close(db_t *db);
+typedef struct db_archive_stats {
+    unsigned long archived, failed, last_serial;
+    const char *last_name, *failed_name, *error;
+    double last_time, failed_time, reset_time;
+} db_archive_stats_t;
+int db_archive_stats(db_t *db, db_archive_stats_t *out);
+/* An archive's records from serial from on, to fn until it answers
+ * nonzero; *next is the serial after the last one read. */
+db_status_t db_archive_read(db_t *db, const char *directory, unsigned long from,
+                            int (*fn)(void *user, const db_stream_record_t *record), void *user,
+                            unsigned long *next);
+/* A base backup into a new directory: the store as of now, its identity,
+ * and backup_label (identity, serial, pages, time). */
+db_status_t db_backup(db_t *db, const char *directory);
+/* Point-in-time recovery on an opened backup: the archive's later
+ * records applied up to target_time (a timestamp; records at it included
+ * unless !inclusive) or target_serial (0: none); neither: all. A recovery
+ * that stops before the archive's last record begins a new history: the
+ * database takes a new identity (db_identity), and archives elsewhere. */
+db_status_t db_recover(db_t *db, const char *archive, const char *target_time, unsigned long target_serial,
+                       int inclusive, unsigned long *applied);
+/* A base backup sent by a server and written by a replica: the store's
+ * logical pages (4096 bytes each) as of now, and into an empty store,
+ * then synced (the handle is then reopened to read the rows). */
+unsigned long db_store_pages(db_t *db);
+db_status_t db_store_read(db_t *db, unsigned long page, void *out);
+db_status_t db_store_write(db_t *db, unsigned long page, const void *in);
+db_status_t db_store_written(db_t *db);
+unsigned long db_store_generation(db_t *db);
+/* A replica (hot standby): statements that would write fail (25006). */
+void db_set_standby(db_t *db, int on);
+/* pg_wal_replay_pause was called (and not pg_wal_replay_resume): a
+ * replica's server applies nothing until it is resumed or promoted. */
+int db_replay_paused(db_t *db);
+int db_is_standby(db_t *db);
+/* pg_promote's request, for the server to carry out: 1 once asked. */
+int db_promote_requested(db_t *db);
+/* pg_stat_replication's rows (a primary) and pg_stat_wal_receiver's row
+ * (a replica), from a server: index from 0, 1 with *out filled. */
+typedef struct db_replication {
+    int receiver;                    /* 1: the replica's receiver row. */
+    long pid;
+    const char *user, *application, *client_addr, *state, *sync_state, *sender_host, *conninfo;
+    int client_port, sender_port;
+    unsigned long sent, written, flushed, replayed;
+    double backend_start, reply_time, write_lag, flush_lag, replay_lag;
+    int sync_priority;               /* synchronous_standby_names' rank; 0: asynchronous. */
+} db_replication_t;
+typedef int (*db_replication_fn)(void *user, size_t index, db_replication_t *out);
+void db_set_replication_source(db_t *db, db_replication_fn fn, void *user);
+/* A server's own settings, for SHOW and current_setting: fn answers a
+ * name it keeps with its text (kept until the next call), or NULL. */
+typedef const char *(*db_report_fn)(void *user, const char *name, size_t size);
+void db_set_report_source(db_t *db, db_report_fn fn, void *user);
+/* The running session's role is the database's owner (dsadb), whom
+ * ALTER SYSTEM and pg_promote are for. */
+int db_session_is_superuser(db_t *db);
 /* The running session's TimeZone as SHOW gives it: a zone's name (such as
  * Europe/Rome), UTC, or a displacement (+05:30). */
 const char *db_current_time_zone(db_t *db);
@@ -331,6 +429,18 @@ db_status_t db_login_scram(db_login_t *login, const char *in, size_t size, char 
                            int *done);
 /* A password sent as it is (PostgreSQL's password method): DB_OK or DB_DENIED. */
 db_status_t db_login_password(db_login_t *login, const char *password);
+/* SCRAM-SHA-256's client side, for a replica logging in to its primary:
+ * the first message; the final one from the server's first and the
+ * password (0: the server's first is no SCRAM message); the server's
+ * final message checked (1: it knew the password). */
+typedef struct db_scram_client {
+    char nonce[32], bare[48];
+    unsigned char signature[32];
+} db_scram_client_t;
+size_t db_scram_client_first(db_scram_client_t *c, char *out, size_t capacity);
+size_t db_scram_client_final(db_scram_client_t *c, const char *password, const char *server_first, size_t n,
+                             char *out, size_t capacity);
+int db_scram_client_verify(const db_scram_client_t *c, const char *server_final, size_t n);
 void db_login_free(db_login_t *login);
 /* A session (not the current one) has a parked transaction. */
 int db_session_in_transaction(const db_session_t *session);

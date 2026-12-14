@@ -1167,6 +1167,572 @@ def advisory(psycopg, server):
         c.close()
 
 
+def replication(psycopg, program, root):
+    """Streaming replication and point-in-time recovery between servers: a
+    primary archiving (--archive) and asking passwords (SCRAM); a replica
+    made from nothing (--replica-of: a base backup, then the stream),
+    following writes, DDL and VACUUM, refusing its own writes (25006) but
+    keeping temporary tables, shown in pg_stat_replication and
+    pg_stat_wal_receiver, ending a transaction that blocks applying past
+    --max-standby-streaming-delay (40001), resuming after a restart from the
+    archive (--wal-keep-size 0 keeps no records in memory), refusing a
+    primary of another history, and promoted (pg_promote); a base backup
+    taken with --base-backup and brought to a time with --recover-from."""
+    archive = os.path.join(root, "repl-archive")
+    primary = Server(program, os.path.join(root, "repl-primary"),
+                     extra=["--archive", archive, "--auth", "scram-sha-256", "--auth-local", "trust",
+                            "--wal-keep-size", "0"])
+    replica = None
+    try:
+        owner = psycopg.connect(host=primary.socket_dir, port=primary.port, user="dsadb", dbname="db", autocommit=True)
+        owner.execute("ALTER ROLE dsadb PASSWORD 'rep secret'")
+        owner.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        owner.execute("INSERT INTO t SELECT x, 'v' || x FROM generate_series(1, 2000) AS g(x)")
+        conninfo = "host=127.0.0.1 port=%d user=dsadb password='rep secret' application_name=standby1" % primary.port
+        replica_dir = os.path.join(root, "repl-replica")
+        replica = Server(program, replica_dir, extra=["--replica-of", conninfo, "--max-standby-streaming-delay", "700"])
+        r = psycopg.connect(replica.dsn(), autocommit=True)
+
+        def caught_up(timeout=15):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                want = owner.execute("SELECT pg_current_wal_lsn()").fetchone()[0]
+                if r.execute("SELECT pg_last_wal_replay_lsn()").fetchone()[0] == want:
+                    return
+                time.sleep(0.02)
+            raise AssertionError("the replica did not catch up")
+
+        check(r.execute("SELECT count(*), pg_is_in_recovery() FROM t").fetchone(), (2000, True), "made from nothing")
+        owner.execute("UPDATE t SET v = 'changed' WHERE id <= 100")
+        owner.execute("DELETE FROM t WHERE id > 1900")
+        owner.execute("CREATE TABLE u (k TEXT PRIMARY KEY, n INTEGER)")
+        owner.execute("INSERT INTO u VALUES ('a', 1), ('b', 2)")
+        owner.execute("ALTER TABLE u ADD COLUMN w INTEGER DEFAULT 5")
+        owner.execute("CREATE INDEX u_n ON u (n)")
+        caught_up()
+        check(r.execute("SELECT count(*), count(*) FILTER (WHERE v = 'changed') FROM t").fetchone(), (1900, 100),
+              "writes followed")
+        check(r.execute("SELECT * FROM u ORDER BY k").fetchall(), [("a", 1, 5), ("b", 2, 5)], "DDL followed")
+        for sql in ("INSERT INTO t VALUES (1, 'x')", "UPDATE t SET v = 'x'", "CREATE TABLE z (x INTEGER)",
+                    "SELECT * FROM t FOR UPDATE", "SELECT nextval('nope_seq')"):
+            try:
+                r.execute(sql)
+                check("ran", "refused", sql)
+            except psycopg.Error as e:
+                check(e.sqlstate in ("25006", "42P01"), True, (sql, e.sqlstate))
+        r.execute("CREATE TEMP TABLE scratch AS SELECT id FROM t WHERE id < 5")
+        check(r.execute("SELECT count(*) FROM scratch").fetchone(), (4,), "a replica's temporary table")
+        check(owner.execute("SELECT application_name, state, sync_state, replay_lsn = pg_current_wal_lsn() "
+                            "FROM pg_stat_replication").fetchall(), [("standby1", "streaming", "async", True)],
+              "pg_stat_replication")
+        check(r.execute("SELECT status, sender_port, conninfo LIKE '%%password%%' FROM pg_stat_wal_receiver").fetchone(),
+              ("streaming", primary.port, False), "pg_stat_wal_receiver, no password shown")
+        check(owner.execute("SELECT archived_count > 0, failed_count FROM pg_stat_archiver").fetchone(), (True, 0),
+              "pg_stat_archiver")
+        # VACUUM on the primary: the replica compacts at the same point.
+        owner.execute("VACUUM")
+        owner.execute("UPDATE t SET v = 'after vacuum' WHERE id BETWEEN 500 AND 520")
+        caught_up()
+        check(r.execute("SELECT * FROM t ORDER BY id").fetchall(), owner.execute("SELECT * FROM t ORDER BY id").fetchall(),
+              "the same rows after VACUUM")
+        # A transaction on the replica holds applying back, then is ended.
+        r.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        first = r.execute("SELECT count(*) FROM t WHERE v = 'held'").fetchone()
+        owner.execute("UPDATE t SET v = 'held' WHERE id < 10")
+        time.sleep(0.3)
+        check(r.execute("SELECT count(*) FROM t WHERE v = 'held'").fetchone(), first, "the snapshot holds")
+        time.sleep(1.2)
+        try:
+            r.execute("SELECT 1")
+            check("alive", "ended", "a transaction past the delay")
+        except psycopg.Error as e:
+            check(getattr(e, "sqlstate", None) in ("40001", None), True, ("conflict with recovery", e))
+        r = psycopg.connect(replica.dsn(), autocommit=True)
+        caught_up()
+        check(r.execute("SELECT count(*) FROM t WHERE v = 'held'").fetchone(), (9,), "applied after it ended")
+        # A restart: the replica resumes, reading the archive (no records kept in memory).
+        r.close()
+        replica.stop()
+        owner.execute("INSERT INTO t VALUES (5000, 'while the replica was down')")
+        owner.execute("INSERT INTO u (k, n) VALUES ('c', 3)")
+        replica = Server(program, replica_dir, extra=["--replica-of", conninfo])
+        r = psycopg.connect(replica.dsn(), autocommit=True)
+        caught_up()
+        check(r.execute("SELECT v FROM t WHERE id = 5000").fetchone(), ("while the replica was down",), "resumed")
+        # A base backup by the client tool, brought to a time by recovery.
+        backup = os.path.join(root, "repl-backup")
+        done = subprocess.run([program, "--base-backup", backup, "--replica-of", conninfo], capture_output=True, text=True)
+        check(done.returncode, 0, ("--base-backup", done.stderr))
+        owner.execute("INSERT INTO t VALUES (6000, 'before the target')")
+        time.sleep(0.05)
+        target = owner.execute("SELECT now()").fetchone()[0]
+        time.sleep(0.05)
+        owner.execute("INSERT INTO t VALUES (7000, 'after the target')")
+        owner.execute("DROP TABLE u")
+        owner.execute("SELECT pg_switch_wal()")
+        restored = os.path.join(root, "repl-restored")
+        shutil.copytree(backup, restored)
+        done = subprocess.run([program, "--database", restored, "--recover-from", archive, "--recovery-target-time",
+                               str(target)], capture_output=True, text=True)
+        check(done.returncode, 0, ("--recover-from", done.stderr))
+        check("a new history" in done.stderr, True, ("stopped short of the archive's end", done.stderr))
+        done = subprocess.run([program, "--database", restored, "-e",
+                               "SELECT count(*) FROM t WHERE id IN (6000, 7000); SELECT count(*) FROM u"],
+                              capture_output=True, text=True)
+        check(done.stdout.split(), ["count", "1", "count", "3"], ("the database at the target", done.stdout,
+                                                                  done.stderr))
+        # A primary of another history: the replica refuses to follow it.
+        other = Server(program, os.path.join(root, "repl-other"))
+        try:
+            psycopg.connect(other.dsn(), autocommit=True).execute("CREATE TABLE w (x INTEGER)")
+            r.close()
+            replica.stop()
+            stray = Server(program, replica_dir,
+                           extra=["--replica-of", "host=127.0.0.1 port=%d user=dsadb" % other.port])
+            time.sleep(0.6)
+            s = psycopg.connect(stray.dsn(), autocommit=True)
+            check(s.execute("SELECT count(*) FROM t").fetchone()[0] > 0, True, "its own rows still served")
+            s.close()
+            err = stray.stop()
+            check("another than this replica's" in err, True, ("identity refused", err[-300:]))
+        finally:
+            other.stop()
+        # Promotion.
+        replica = Server(program, replica_dir, extra=["--replica-of", conninfo])
+        r = psycopg.connect(replica.dsn(), autocommit=True)
+        caught_up()
+        check(r.execute("SELECT pg_promote()").fetchone(), (True,), "pg_promote")
+        deadline = time.time() + 5
+        while r.execute("SELECT pg_is_in_recovery()").fetchone()[0] and time.time() < deadline:
+            time.sleep(0.05)
+        r.execute("INSERT INTO t VALUES (8000, 'written on the promoted replica')")
+        check(r.execute("SELECT v FROM t WHERE id = 8000").fetchone(), ("written on the promoted replica",),
+              "promoted: it writes")
+        check(owner.execute("SELECT count(*) FROM t WHERE id = 8000").fetchone(), (0,), "the old primary apart")
+        try:
+            r.execute("SELECT pg_promote()")
+            check("promoted", "refused", "a second promotion")
+        except psycopg.Error as e:
+            check(e.sqlstate, "55000", "not in recovery")
+        r.close()
+        owner.close()
+    finally:
+        if replica:
+            replica.stop()
+        primary.stop()
+
+
+def replication_extras(psycopg, program, root):
+    """Synchronous replication (synchronous_standby_names FIRST and ANY,
+    synchronous_commit local, remote_write and on, a wait cancelled), ALTER
+    SYSTEM (dsadb.auto.conf, the command line winning at start), libpq's
+    target_session_attrs, hot-standby reports, a cascaded replica, a
+    delayed one (recovery_min_apply_delay), replay paused and resumed,
+    wal_sender_timeout and wal_receiver_timeout, one archiver per history,
+    and a promoted replica archiving its new history beside the old."""
+    import signal
+    import threading
+
+    def wait_for(f, what, timeout=30):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            v = f()
+            if v:
+                return v
+            time.sleep(0.03)
+        raise AssertionError("timed out waiting for " + what)
+
+    def owner_dsn(server):
+        return "host=127.0.0.1 port=%d user=dsadb dbname=db" % server.port
+
+    def replica_args(primary, name, *more):
+        return ["--replica-of", "host=127.0.0.1 port=%d user=dsadb application_name=%s" % (primary.port, name)] + \
+               list(more)
+
+    def in_background(conn, sql):
+        done = []
+
+        def run():
+            try:
+                conn.execute(sql)
+                done.append("ok")
+            except Exception as e:      # noqa: BLE001 - the outcome is what is checked
+                done.append(e)
+        t = threading.Thread(target=run)
+        t.start()
+        return t, done
+
+    # ALTER SYSTEM's values outlive the server; the command line wins at start.
+    conf_dir = os.path.join(root, "x-conf")
+    server = Server(program, conf_dir)
+    try:
+        c = psycopg.connect(owner_dsn(server), autocommit=True)
+        check(c.execute("SHOW wal_sender_timeout").fetchone(), ("1min",), "a default")
+        c.execute("ALTER SYSTEM SET wal_sender_timeout = '45s'")
+        c.execute("ALTER SYSTEM SET wal_keep_size TO 128")
+        c.execute("ALTER SYSTEM SET synchronous_standby_names = 'ANY 2 (\"A b\", c, *)'")
+        check(c.execute("SELECT current_setting('wal_sender_timeout'), current_setting('wal_keep_size'), "
+                        "current_setting('synchronous_standby_names')").fetchone(),
+              ("45s", "128MB", 'ANY 2 ("A b", c, *)'), "ALTER SYSTEM SET")
+        for sql, state in (("ALTER SYSTEM SET wal_sender_timeout = 'soon'", "22023"),
+                           ("ALTER SYSTEM SET max_standby_streaming_delay = -5", "22023"),
+                           ("ALTER SYSTEM SET synchronous_standby_names = 'FIRST 0 (a)'", "22023"),
+                           ("ALTER SYSTEM SET synchronous_standby_names = 'FIRST 1 (a'", "22023"),
+                           ("ALTER SYSTEM SET no_such_setting = 1", "42704"),
+                           ("ALTER SYSTEM SET synchronous_commit = off", "0A000"),
+                           ("ALTER SYSTEM", "42601")):
+            try:
+                c.execute(sql)
+                check("ran", "refused", sql)
+            except psycopg.Error as e:
+                check(e.sqlstate, state, sql)
+        c.execute("BEGIN")
+        try:
+            c.execute("ALTER SYSTEM SET wal_sender_timeout = 1000")
+            check("ran", "refused", "ALTER SYSTEM in a block")
+        except psycopg.Error as e:
+            check(e.sqlstate, "25001", "ALTER SYSTEM in a block")
+        c.execute("ROLLBACK")
+        # Synchronous standbys are named, and none streams: local does not wait.
+        c.execute("SET synchronous_commit = local")
+        c.execute("CREATE ROLE plain LOGIN")
+        p = psycopg.connect("host=127.0.0.1 port=%d user=plain dbname=db" % server.port, autocommit=True)
+        try:
+            p.execute("ALTER SYSTEM SET wal_sender_timeout = 1000")
+            check("ran", "refused", "ALTER SYSTEM by a plain role")
+        except psycopg.Error as e:
+            check(e.sqlstate, "42501", "ALTER SYSTEM by a plain role")
+        p.close()
+        check("wal_sender_timeout = '45s'" in open(os.path.join(conf_dir, "dsadb.auto.conf")).read(), True,
+              "dsadb.auto.conf")
+        c.close()
+    finally:
+        server.stop()
+    server = Server(program, conf_dir, extra=["--wal-keep-size", "1048576"])
+    try:
+        c = psycopg.connect(owner_dsn(server), autocommit=True)
+        check(c.execute("SELECT current_setting('wal_sender_timeout'), current_setting('wal_keep_size'), "
+                        "current_setting('synchronous_standby_names')").fetchone(),
+              ("45s", "1MB", 'ANY 2 ("A b", c, *)'), "kept, and the command line's")
+        c.execute("ALTER SYSTEM RESET ALL")
+        check(c.execute("SHOW synchronous_standby_names").fetchone(), ("",), "RESET ALL")
+        check(c.execute("SELECT current_setting('wal_keep_size')").fetchone(), ("1MB",), "RESET: the start's value")
+        check(c.execute("SELECT pg_reload_conf()").fetchone(), (True,), "pg_reload_conf")
+        c.close()
+    finally:
+        server.stop()
+
+    archive = os.path.join(root, "x-archive")
+    primary = Server(program, os.path.join(root, "x-primary"),
+                     extra=["--archive", archive, "--wal-sender-timeout", "2000",
+                            "--synchronous-standby-names", "FIRST 1 (s1, s2)"])
+    servers = [primary]
+    frozen = []
+    try:
+        a = psycopg.connect(owner_dsn(primary), autocommit=True)
+        b = psycopg.connect(owner_dsn(primary), autocommit=True)
+        # No synchronous standby yet: local commits return, the others wait.
+        a.execute("SET synchronous_commit = local")
+        a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        a.execute("CREATE ROLE bob LOGIN")
+        notices = []
+        b.add_notice_handler(lambda d: notices.append(d.message_primary))
+        thread, done = in_background(b, "INSERT INTO t VALUES (1, 'waits')")
+        time.sleep(0.4)
+        check(done, [], "a commit waits for a synchronous standby")
+        b.cancel()
+        thread.join(20)
+        check(done, ["ok"], "a cancelled wait: the commit stands")
+        wait_for(lambda: notices, "the cancelled wait's warning")
+        check("canceling wait for synchronous replication" in notices[0], True, notices)
+        check(a.execute("SELECT v FROM t").fetchall(), [("waits",)], "committed locally")
+        s1 = Server(program, os.path.join(root, "x-s1"),
+                    extra=replica_args(primary, "s1", "--max-standby-streaming-delay", "-1",
+                                       "--archive", os.path.join(root, "x-s1-archive")))
+        servers.append(s1)
+        r1 = psycopg.connect(owner_dsn(s1), autocommit=True)
+        wait_for(lambda: a.execute("SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming'").fetchone()[0],
+                 "s1 streaming")
+        # on: the standby applied it when the commit returns.
+        a.execute("SET synchronous_commit = on")
+        for i in range(2, 22):
+            a.execute("INSERT INTO t VALUES (%d, 'sync')" % i)
+            check(r1.execute("SELECT count(*) FROM t WHERE id = %d" % i).fetchone(), (1,), ("read your write", i))
+        check(a.execute("SELECT application_name, sync_state, sync_priority FROM pg_stat_replication").fetchall(),
+              [("s1", "sync", 1)], "s1 synchronous")
+        check(a.execute("SELECT backend_type, wait_event FROM pg_stat_activity WHERE backend_type = 'walsender'")
+              .fetchall(), [("walsender", "WalSenderMain")], "a walsender in pg_stat_activity")
+        s2 = Server(program, os.path.join(root, "x-s2"), extra=replica_args(primary, "s2"))
+        servers.append(s2)
+        r2 = psycopg.connect(owner_dsn(s2), autocommit=True)
+        wait_for(lambda: a.execute("SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming'").fetchone()[0]
+                 == 2, "s2 streaming")
+        check(a.execute("SELECT application_name, sync_state, sync_priority FROM pg_stat_replication ORDER BY 1")
+              .fetchall(), [("s1", "sync", 1), ("s2", "potential", 2)], "FIRST 1 (s1, s2)")
+        # A quorum: ANY 2 waits for both.
+        a.execute("ALTER SYSTEM SET synchronous_standby_names = 'ANY 2 (s1, s2)'")
+        check(a.execute("SELECT DISTINCT sync_state FROM pg_stat_replication").fetchall(), [("quorum",)], "ANY 2")
+        a.execute("INSERT INTO t VALUES (30, 'both')")
+        check((r1.execute("SELECT count(*) FROM t WHERE id = 30").fetchone(),
+               r2.execute("SELECT count(*) FROM t WHERE id = 30").fetchone()), ((1,), (1,)), "both applied it")
+        # remote_write: received is enough; on waits for the applying.
+        a.execute("ALTER SYSTEM SET synchronous_standby_names = 's1'")
+        r1.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        r1.execute("SELECT count(*) FROM t")
+        a.execute("SET synchronous_commit = remote_write")
+        a.execute("INSERT INTO t VALUES (31, 'received')")
+        b.execute("SET synchronous_commit = on")
+        thread, done = in_background(b, "INSERT INTO t VALUES (32, 'applied')")
+        time.sleep(0.4)
+        check(done, [], "on waits while the standby's transaction holds its applying")
+        r1.execute("COMMIT")
+        thread.join(20)
+        check(done, ["ok"], "on: released once applied")
+        check(r1.execute("SELECT count(*) FROM t WHERE id IN (31, 32)").fetchone(), (2,), "both applied")
+        # A synchronous standby that stops answering holds commits until the list changes.
+        s2.process.send_signal(signal.SIGSTOP)
+        frozen.append(s2)
+        a.execute("ALTER SYSTEM SET synchronous_standby_names = 'FIRST 1 (s2, s1)'")
+        thread, done = in_background(b, "INSERT INTO t VALUES (33, 'held')")
+        time.sleep(0.4)
+        check(done, [], "s2 frozen: the commit waits")
+        a.execute("ALTER SYSTEM SET synchronous_standby_names = 's1'")
+        thread.join(20)
+        check(done, ["ok"], "released by ALTER SYSTEM")
+        # wal_sender_timeout: the frozen standby's walsender ends.
+        wait_for(lambda: a.execute("SELECT count(*) FROM pg_stat_replication WHERE application_name = 's2'")
+                 .fetchone()[0] == 0, "s2's walsender to time out")
+        s2.process.send_signal(signal.SIGCONT)
+        frozen.remove(s2)
+        wait_for(lambda: a.execute("SELECT count(*) FROM pg_stat_replication WHERE application_name = 's2' AND "
+                                   "state = 'streaming'").fetchone()[0], "s2 back")
+        wait_for(lambda: r2.execute("SELECT count(*) FROM t WHERE id = 33").fetchone()[0], "s2 caught up")
+        # Hot standby reports, and libpq choosing by them.
+        check((r1.execute("SHOW in_hot_standby").fetchone(), r1.execute("SHOW transaction_read_only").fetchone(),
+               r1.info.parameter_status("in_hot_standby"), a.info.parameter_status("in_hot_standby")),
+              (("on",), ("on",), "on", "off"), "hot standby reports")
+        hosts = "host=127.0.0.1,127.0.0.1 port=%d,%d user=dsadb dbname=db" % (s1.port, primary.port)
+        rw = psycopg.connect(hosts + " target_session_attrs=read-write")
+        check(rw.info.port, primary.port, "target_session_attrs=read-write")
+        rw.close()
+        hosts = "host=127.0.0.1,127.0.0.1 port=%d,%d user=dsadb dbname=db" % (primary.port, s1.port)
+        st = psycopg.connect(hosts + " target_session_attrs=standby")
+        check(st.info.port, s1.port, "target_session_attrs=standby")
+        st.close()
+        try:
+            r1.execute("LISTEN jobs")
+            check("listened", "refused", "LISTEN on a standby")
+        except psycopg.Error as e:
+            check(e.sqlstate, "25006", "LISTEN on a standby")
+        # A cascaded replica follows s1.
+        c1 = Server(program, os.path.join(root, "x-c1"), extra=replica_args(s1, "c1"))
+        servers.append(c1)
+        rc = psycopg.connect(owner_dsn(c1), autocommit=True)
+        a.execute("INSERT INTO t VALUES (40, 'cascaded')")
+        wait_for(lambda: rc.execute("SELECT count(*) FROM t WHERE id = 40").fetchone()[0], "the cascaded row")
+        check(r1.execute("SELECT application_name FROM pg_stat_replication").fetchall(), [("c1",)], "s1's walsender")
+        # Replay paused and resumed.
+        r1.execute("SELECT pg_wal_replay_pause()")
+        check(r1.execute("SELECT pg_is_wal_replay_paused(), pg_get_wal_replay_pause_state()").fetchone(),
+              (True, "paused"), "paused")
+        a.execute("SET synchronous_commit = local")
+        a.execute("INSERT INTO t VALUES (41, 'while paused')")
+        time.sleep(0.4)
+        check(r1.execute("SELECT count(*) FROM t WHERE id = 41").fetchone(), (0,), "nothing applied while paused")
+        r1.execute("SELECT pg_wal_replay_resume()")
+        wait_for(lambda: r1.execute("SELECT count(*) FROM t WHERE id = 41").fetchone()[0], "resumed")
+        try:
+            a.execute("SELECT pg_wal_replay_pause()")
+            check("paused", "refused", "pausing a primary")
+        except psycopg.Error as e:
+            check(e.sqlstate, "55000", "pausing a primary")
+        # A delayed replica.
+        d = Server(program, os.path.join(root, "x-delayed"),
+                   extra=replica_args(primary, "delayed", "--recovery-min-apply-delay", "1500"))
+        servers.append(d)
+        rd = psycopg.connect(owner_dsn(d), autocommit=True)
+        check(rd.execute("SHOW recovery_min_apply_delay").fetchone(), ("1500ms",), "the delay shown")
+        wait_for(lambda: rd.execute("SELECT count(*) FROM t WHERE id = 41").fetchone()[0], "the delayed replica's start")
+        started = time.time()
+        a.execute("INSERT INTO t VALUES (42, 'later')")
+        time.sleep(0.5)
+        check(rd.execute("SELECT count(*) FROM t WHERE id = 42").fetchone(), (0,), "not yet applied")
+        wait_for(lambda: rd.execute("SELECT count(*) FROM t WHERE id = 42").fetchone()[0], "the delayed row")
+        check(time.time() - started >= 1.4, True, "applied after the delay")
+        # One archiver per history: s1 already archives the primary's; another refused.
+        busy = subprocess.run([program, "--database", os.path.join(root, "x-s1-copy"), "--replica-of",
+                               "host=127.0.0.1 port=%d user=dsadb" % primary.port, "--archive", archive, "--serve",
+                               "--port", str(free_port()), "--no-socket"], capture_output=True, text=True, timeout=60)
+        check((busy.returncode != 0, "another server is archiving" in busy.stderr), (True, True),
+              ("a second archiver", busy.stderr[-300:]))
+        # A plain role cannot promote; the owner promotes s1, which archives its new history beside the old.
+        bob = psycopg.connect("host=127.0.0.1 port=%d user=bob dbname=db" % s1.port, autocommit=True)
+        try:
+            bob.execute("SELECT pg_promote()")
+            check("promoted", "refused", "pg_promote by a plain role")
+        except psycopg.Error as e:
+            check(e.sqlstate, "42501", "pg_promote by a plain role")
+        bob.close()
+        old_identity = os.listdir(os.path.join(root, "x-s1-archive"))
+        r1.execute("SELECT pg_promote()")
+        wait_for(lambda: not r1.execute("SELECT pg_is_in_recovery()").fetchone()[0], "the promotion")
+        check(r1.info.parameter_status("in_hot_standby"), "off", "in_hot_standby after the promotion")
+        r1.execute("INSERT INTO t VALUES (50, 'promoted')")
+        r1.execute("SELECT pg_switch_wal()")
+        histories = sorted(os.listdir(os.path.join(root, "x-s1-archive")))
+        check(len(histories), 2, ("a history beside the old", histories, old_identity))
+        check(r1.execute("SELECT archived_count > 0, failed_count FROM pg_stat_archiver").fetchone(), (True, 0),
+              "archiving the new history")
+        for conn in (a, b, r1, r2, rc, rd):
+            conn.close()
+    finally:
+        for server in frozen:
+            server.process.send_signal(signal.SIGCONT)
+        for server in reversed(servers):
+            server.stop()
+    # wal_receiver_timeout: a replica leaves a primary that went silent, and comes back.
+    primary = Server(program, os.path.join(root, "y-primary"))
+    replica = None
+    try:
+        a = psycopg.connect(owner_dsn(primary), autocommit=True)
+        a.execute("CREATE TABLE u (id INTEGER)")
+        replica = Server(program, os.path.join(root, "y-replica"),
+                         extra=replica_args(primary, "r", "--wal-receiver-timeout", "1500"))
+        r = psycopg.connect(owner_dsn(replica), autocommit=True)
+        wait_for(lambda: r.execute("SELECT status FROM pg_stat_wal_receiver").fetchone() == ("streaming",),
+                 "streaming")
+        primary.process.send_signal(signal.SIGSTOP)
+        try:
+            wait_for(lambda: r.execute("SELECT status FROM pg_stat_wal_receiver").fetchone() != ("streaming",),
+                     "the receiver to time out")
+        finally:
+            primary.process.send_signal(signal.SIGCONT)
+        wait_for(lambda: r.execute("SELECT status FROM pg_stat_wal_receiver").fetchone() == ("streaming",),
+                 "streaming again")
+        a.execute("INSERT INTO u VALUES (1)")
+        wait_for(lambda: r.execute("SELECT count(*) FROM u").fetchone()[0], "the row after the timeout")
+        a.close()
+        r.close()
+        err = replica.stop()
+        replica = None
+        check("terminating walreceiver due to timeout" in err, True, ("the receiver's log", err[-300:]))
+    finally:
+        if replica:
+            replica.stop()
+        primary.stop()
+
+
+def failover(psycopg, program, root):
+    """After a failover the other replicas follow the promoted one: its
+    history names the one it began from and where (dsadb.history), so a
+    cascaded replica (its walsender ended by the promotion) and a peer
+    (re-pointed by ALTER SYSTEM SET primary_conninfo, or restarted at it)
+    take the new identity and stream on, catching up through the
+    promoted server's archive across both histories. A replica with
+    changes past the fork is refused."""
+
+    def wait_for(f, what, timeout=30):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            v = f()
+            if v:
+                return v
+            time.sleep(0.03)
+        raise AssertionError("timed out waiting for " + what)
+
+    def owner_dsn(server):
+        return "host=127.0.0.1 port=%d user=dsadb dbname=db" % server.port
+
+    def conninfo(server, name):
+        return "host=127.0.0.1 port=%d user=dsadb application_name=%s" % (server.port, name)
+
+    def count(conn):
+        return conn.execute("SELECT count(*) FROM t").fetchone()[0]
+
+    pdir = os.path.join(root, "f-primary")
+    primary = Server(program, pdir)
+    servers = {"p": primary}
+    try:
+        p = psycopg.connect(owner_dsn(primary), autocommit=True)
+        p.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        p.execute("INSERT INTO t SELECT x, 'first' FROM generate_series(1, 20) AS g(x)")
+        a = servers["a"] = Server(program, os.path.join(root, "f-a"),
+                                  extra=["--replica-of", conninfo(primary, "a"), "--archive",
+                                         os.path.join(root, "f-a-archive"), "--wal-keep-size", "0"])
+        b = servers["b"] = Server(program, os.path.join(root, "f-b"), extra=["--replica-of", conninfo(primary, "b")])
+        c = servers["c"] = Server(program, os.path.join(root, "f-c"), extra=["--replica-of", conninfo(a, "c")])
+        ra, rb, rc = (psycopg.connect(owner_dsn(x), autocommit=True) for x in (a, b, c))
+        for conn, name in ((ra, "a"), (rb, "b"), (rc, "c")):
+            wait_for(lambda: count(conn) == 20, "replica %s" % name)
+        identity = open(os.path.join(pdir, "dsadb.identity")).read().strip()
+        # b stops; the primary goes on; then it fails.
+        rb.close()
+        servers.pop("b").stop()
+        p.execute("INSERT INTO t SELECT x, 'second' FROM generate_series(21, 50) AS g(x)")
+        p.execute("UPDATE t SET v = 'changed' WHERE id <= 5")
+        wait_for(lambda: count(ra) == 50 and count(rc) == 50, "a and c at 50")
+        fork = int(ra.execute("SELECT pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0')").fetchone()[0])
+        p.close()
+        servers.pop("p").stop()
+        # a is promoted: its history names the old one and the fork.
+        ra.execute("SELECT pg_promote()")
+        wait_for(lambda: not ra.execute("SELECT pg_is_in_recovery()").fetchone()[0], "the promotion")
+        check(open(os.path.join(root, "f-a", "dsadb.history")).read().split(), ["%s:%d" % (identity, fork)],
+              "dsadb.history")
+        ra.execute("INSERT INTO t VALUES (51, 'after the failover')")
+        # c, cascaded from a, follows a's new history.
+        wait_for(lambda: count(rc) == 51, "c following a's new history")
+        check(rc.execute("SELECT v FROM t WHERE id = 51").fetchone(), ("after the failover",), "c's row 51")
+        # b comes back pointed at a: behind the fork, it catches up through a's archive
+        # (the old history's records, then the new one's) and follows.
+        b = servers["b"] = Server(program, os.path.join(root, "f-b"), extra=["--replica-of", conninfo(a, "b")])
+        rb = psycopg.connect(owner_dsn(b), autocommit=True)
+        wait_for(lambda: count(rb) == 51, "b following a")
+        check(rb.execute("SELECT * FROM t ORDER BY id").fetchall(), ra.execute("SELECT * FROM t ORDER BY id").fetchall(),
+              "b's rows are a's")
+        check(sorted(r[0] for r in ra.execute("SELECT application_name FROM pg_stat_replication").fetchall()),
+              ["b", "c"], "a's replicas")
+        # The old primary comes back: a replica made from it has changes past the
+        # fork, and pointing it at a is refused; b re-pointed by ALTER SYSTEM back
+        # at the old primary is refused too (another history now).
+        primary = servers["p"] = Server(program, pdir)
+        p = psycopg.connect(owner_dsn(primary), autocommit=True)
+        p.execute("INSERT INTO t VALUES (99, 'the old history goes on')")
+        d = servers["d"] = Server(program, os.path.join(root, "f-d"), extra=["--replica-of", conninfo(primary, "d")])
+        rd = psycopg.connect(owner_dsn(d), autocommit=True)
+        wait_for(lambda: count(rd) == 51 and rd.execute("SELECT count(*) FROM t WHERE id = 99").fetchone()[0],
+                 "d from the old primary")
+        rd.execute("ALTER SYSTEM SET primary_conninfo = '%s'" % conninfo(a, "d"))
+        check(rd.execute("SHOW primary_conninfo").fetchone()[0].startswith("host=127.0.0.1 port=%d" % a.port), True,
+              "primary_conninfo shown")
+        time.sleep(1.0)
+        check(rd.execute("SELECT status FROM pg_stat_wal_receiver").fetchone()[0] != "streaming", True,
+              "d, past the fork, refused")
+        rb.execute("ALTER SYSTEM SET primary_conninfo = '%s'" % conninfo(primary, "b"))
+        time.sleep(1.0)
+        check(rb.execute("SELECT status FROM pg_stat_wal_receiver").fetchone()[0] != "streaming", True,
+              "b refused by the old history")
+        rb.execute("ALTER SYSTEM RESET primary_conninfo")
+        ra.execute("INSERT INTO t VALUES (52, 'b is back')")
+        wait_for(lambda: rb.execute("SELECT count(*) FROM t WHERE id = 52").fetchone()[0], "b back at a")
+        try:
+            p.execute("ALTER SYSTEM SET primary_conninfo = 'host=x'")
+            check("set", "refused", "primary_conninfo on a primary")
+        except psycopg.Error as e:
+            check(e.sqlstate, "22023", "primary_conninfo on a primary")
+        for conn in (p, ra, rb, rc, rd):
+            conn.close()
+        err = servers.pop("d").stop()
+        check("make the replica anew" in err, True, ("d's log", err[-400:]))
+        err = servers.pop("b").stop()
+        check("following the primary's history" in err, True, ("b's log", err[-400:]))
+        err = servers.pop("c").stop()
+        check("following the primary's history" in err, True, ("c's log", err[-400:]))
+    finally:
+        for server in servers.values():
+            server.stop()
+
+
 def cancel_request(port, pid, key):
     """A CancelRequest packet, as libpq sends it, on a connection of its own."""
     import struct
@@ -1488,6 +2054,9 @@ def main():
         if psycopg:
             idle_timeout(psycopg, program)
             operations(psycopg, program)
+            replication(psycopg, program, root)
+            replication_extras(psycopg, program, root)
+            failover(psycopg, program, root)
             group_commit(psycopg, program, root)
             transfers(psycopg, program, root)
             for scheduler, policy in (("optimistic", "detect"), ("adaptive", "wound_wait"),

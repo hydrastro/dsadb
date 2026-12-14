@@ -67,6 +67,11 @@ int db_is_owner_user(const char *user)
     return !strcmp(user, OWNER);
 }
 
+int db_session_is_superuser(db_t *db)
+{
+    return db && db_is_owner_user(db_current_user(db));
+}
+
 /* ---- the cache --------------------------------------------------------- */
 
 static void free_strings(db_t *db, ds_vec_t *v, size_t width)

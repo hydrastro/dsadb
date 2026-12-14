@@ -2073,7 +2073,6 @@ static int compat_call(parser_t *p, db_expr_t *expr)
         { "database", 0, "CURRENT_SCHEMA" }, { "schema", 0, "CURRENT_SCHEMA" },
         { "version", 0, "'DSA DB " DB_VERSION "'" },
         { "current_database", 0, "'dsadb'" }, { "current_catalog", 0, "'dsadb'" },
-        { "pg_is_in_recovery", 0, "FALSE" },
         { "current_schemas", 1, "CASE WHEN \"$1\" THEN ARRAY['pg_catalog', CURRENT_SCHEMA] "
           "ELSE ARRAY[CURRENT_SCHEMA] END" },
         { "pg_my_temp_schema", 0, "0" },

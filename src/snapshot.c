@@ -49,6 +49,14 @@ typedef struct snapshot_stream {
      * database's small commits share their last page. */
     unsigned long version;
     db_status_t status;
+    /* The change stream (stream.c): a segment's bytes as written, and the
+     * serial a compaction image gives the store's history (tag 16). */
+    ds_vec_t *tee;
+    int serial_set;
+    unsigned long serial_value;
+    /* Replaying another store's segment: a schema record, or a record of
+     * a hidden table (roles, grants), seen; caches built since go. */
+    int schema_seen, hidden_seen;
 } snapshot_stream_t;
 
 static void put32(unsigned char *p, unsigned long n)
@@ -103,6 +111,10 @@ static void write_bytes(snapshot_stream_t *s, const void *input, size_t size)
     void *page;
     ds_status_t rc;
     p = (const unsigned char *)input;
+    if (s->tee && size && s->status == DB_OK && ds_vec_append(s->tee, input, size) != DS_OK) {
+        s->status = db_alloc_error(s->db);
+        return;
+    }
     while (size && s->status == DB_OK) {
         if (s->page == NULL) {
             if (s->pages_seen == U32_MAX_VALUE) {
@@ -2999,9 +3011,17 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact)
     if (s.write_buffer == NULL) return db_alloc_error(db);
     if (!compact) resume_tail(&s);
     db->delta_tail_valid = 0;
+    if (!compact) s.tee = db_stream_tee(db);
     if (compact) {
+        unsigned long next;
         cursor = 0;
-        if (persistent_tables(db)) write_u32(&s, persistent_tables(db));
+        /* The image is the history's next segment: its serial (tag 16)
+         * keeps the count of what came before. */
+        next = db->stream_serial + 1;
+        write_u32(&s, persistent_tables(db) + 1);
+        write_byte(&s, 16);
+        write_u32(&s, (size_t)((next >> 16) >> 16));
+        write_u32(&s, (size_t)(next & 0xFFFFFFFFUL));
         while (s.status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
             table = *(db_table_t **)value;
             if (table->temporary) continue;
@@ -3018,6 +3038,7 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact)
         db->delta_tail_valid = 1;
         db->delta_tail_number = s.number;
     }
+    if (s.status == DB_OK) s.status = db_stream_written(db, compact ? 'P' : 'S');
     return s.status;
 }
 
@@ -3032,6 +3053,7 @@ db_status_t db_sequence_log(db_t *db, ds_page_store_t *wal, const db_table_t *ow
     if (s.write_buffer == NULL) return db_alloc_error(db);
     resume_tail(&s);
     db->delta_tail_valid = 0;
+    s.tee = db_stream_tee(db);
     write_u32(&s, 1);
     write_byte(&s, 12);
     write_name(&s, owner->name);
@@ -3042,6 +3064,30 @@ db_status_t db_sequence_log(db_t *db, ds_page_store_t *wal, const db_table_t *ow
         db->delta_tail_valid = 1;
         db->delta_tail_number = s.number;
     }
+    if (s.status == DB_OK) s.status = db_stream_written(db, 'S');
+    return s.status;
+}
+
+/* A replica's (or a recovery's) segment: the bytes another store wrote,
+ * appended as this store's next segment. */
+db_status_t db_delta_write_raw(db_t *db, ds_page_store_t *wal, const unsigned char *bytes, size_t size)
+{
+    snapshot_stream_t s;
+    memset(&s, 0, sizeof(s));
+    s.db = db; s.magic = "DSDL"; s.append_store = wal;
+    s.pages_seen = ds_page_store_count(wal);
+    s.write_buffer = tail_buffer(db);
+    if (s.write_buffer == NULL) return db_alloc_error(db);
+    resume_tail(&s);
+    db->delta_tail_valid = 0;
+    s.tee = db_stream_tee(db);
+    write_bytes(&s, bytes, size);
+    if (s.status == DB_OK) finish_page(&s, 1);
+    if (s.status == DB_OK) {
+        db->delta_tail_valid = 1;
+        db->delta_tail_number = s.number;
+    }
+    if (s.status == DB_OK) s.status = db_stream_written(db, 'S');
     return s.status;
 }
 
@@ -3090,6 +3136,8 @@ static void read_insert(snapshot_stream_t *s)
         corrupt(s); return;
     }
     s->db->logged_changes += count;
+    (*found)->write_serial++;
+    if (name[0] == '.') s->hidden_seen = 1;
     if (!(*found)->disk && first != ds_vec_size(&(*found)->rows)) {
         /* Transactions that overlapped (concurrency.c): the slots of one
          * still open when another committed were holes in between, their
@@ -3186,6 +3234,8 @@ static void read_edits(snapshot_stream_t *s, db_kind_t kind)
     found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
     if (!count || !found) { corrupt(s); return; }
     s->db->logged_changes += count;
+    (*found)->write_serial++;
+    if (name[0] == '.') s->hidden_seen = 1;
     if ((*found)->disk) { index_edits(s, *found, kind, count); return; }
     if (count > ds_vec_size(&(*found)->rows)) { corrupt(s); return; }
     change.kind = kind; change.table = *found;
@@ -3243,6 +3293,7 @@ static void read_truncate(snapshot_stream_t *s)
     found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
     if (!found || change.restart_identity > 1) { corrupt(s); return; }
     change.table = *found;
+    change.table->write_serial++;
     if (change.table->disk) {
         db_disk_drop(s->db, change.table);
         change.table->holes = 0;
@@ -3334,7 +3385,9 @@ static void read_constraint_change(snapshot_stream_t *s, int tag)
     db_free(s->db, text);
 }
 
-db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal)
+/* counting: the store's own history, whose segments the change stream
+ * numbers; otherwise a segment shipped from another store. */
+static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
 {
     snapshot_stream_t s;
     unsigned long records;
@@ -3348,6 +3401,7 @@ db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal)
         if (!records) corrupt(&s);
         while (records != 0 && s.status == DB_OK) {
             tag = read_byte(&s);
+            if (tag != 2 && tag != 3 && tag != 4 && tag != 12 && tag != 16) s.schema_seen = 1;
             if (tag == 1) read_table(&s, NULL);
             else if (tag == 2) read_insert(&s);
             else if (tag == 3 || tag == 4) read_edits(&s, tag == 3 ? ST_UPDATE : ST_DELETE);
@@ -3356,8 +3410,18 @@ db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal)
             else if ((tag >= 9 && tag <= 11) || tag == 15) read_column_change(&s, tag);
             else if (tag == 12) read_sequence_change(&s);
             else if (tag == 13 || tag == 14) read_constraint_change(&s, tag);
-            else corrupt(&s);
+            else if (tag == 16) {
+                unsigned long high, low;
+                high = read_u32(&s);
+                low = read_u32(&s);
+                s.serial_set = 1;
+                s.serial_value = ((high << 16) << 16) | low;
+            } else corrupt(&s);
             records--;
+        }
+        if (s.status == DB_OK && counting) {
+            db->stream_serial = s.serial_set ? s.serial_value : db->stream_serial + 1;
+            s.serial_set = 0;
         }
         /* A compacted segment may list a child before its parent, or a
          * column before its domain. */
@@ -3372,5 +3436,42 @@ db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal)
         s.position = s.used = 0;
     }
     ds_pager_discard(&s.pager);
+    if (!counting && (s.schema_seen || s.hidden_seen)) {
+        /* Statements prepared on a replica before the change prepare
+         * again; roles and grants are read anew. */
+        db->ddl_serial++;
+        db->resolution_serial++;
+        if (s.hidden_seen || s.schema_seen) db_auth_changed(db);
+    }
     return s.status;
+}
+
+db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal)
+{
+    return replay_store(db, wal, 1);
+}
+
+/* A shipped segment's records applied to the tables, as opening a store
+ * replays its own: through a memory store holding just that segment. */
+db_status_t db_delta_replay_bytes(db_t *db, const unsigned char *bytes, size_t size)
+{
+    ds_page_store_t mem;
+    snapshot_stream_t s;
+    unsigned char *page;
+    db_status_t status;
+    if (ds_page_store_memory(&mem, DB_PAGE_BYTES, &db->context) != DS_OK) return db_alloc_error(db);
+    page = (unsigned char *)db_alloc(db, DB_PAGE_BYTES);
+    if (!page) {
+        ds_page_store_close(&mem);
+        return db_alloc_error(db);
+    }
+    memset(&s, 0, sizeof(s));
+    s.db = db; s.magic = "DSDL"; s.append_store = &mem; s.write_buffer = page;
+    write_bytes(&s, bytes, size);
+    if (s.status == DB_OK) finish_page(&s, 1);
+    status = s.status;
+    if (status == DB_OK) status = replay_store(db, &mem, 0);
+    db_free(db, page);
+    ds_page_store_close(&mem);
+    return status;
 }

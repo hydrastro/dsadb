@@ -431,7 +431,8 @@ typedef enum db_info_kind {
     INFO_SQL_FEATURES, INFO_SQL_PARTS, INFO_SQL_IMPLEMENTATION_INFO, INFO_SQL_SIZING,
     /* pg_catalog's views that drivers read (information_schema.c). */
     INFO_PG_CURSORS, INFO_PG_SETTINGS, INFO_PG_DATABASE, INFO_PG_NAMESPACE, INFO_PG_TABLES, INFO_PG_VIEWS,
-    INFO_PG_STAT_TABLES, INFO_PG_LOCKS, INFO_PG_STAT_ACTIVITY,
+    INFO_PG_STAT_TABLES, INFO_PG_LOCKS, INFO_PG_STAT_ACTIVITY, INFO_PG_STAT_ARCHIVER,
+    INFO_PG_STAT_REPLICATION, INFO_PG_STAT_WAL_RECEIVER,
     /* pg_catalog's relations psql and introspection read (pg_catalog.c). */
     INFO_PG_CLASS, INFO_PG_ATTRIBUTE, INFO_PG_TYPE, INFO_PG_INDEX, INFO_PG_CONSTRAINT, INFO_PG_ATTRDEF,
     INFO_PG_AM, INFO_PG_ROLES, INFO_PG_AUTHID, INFO_PG_USER, INFO_PG_SHADOW, INFO_PG_AUTH_MEMBERS,
@@ -460,7 +461,10 @@ enum {
     PGF_COL_DESCRIPTION, PGF_GET_USERBYID, PGF_TABLE_IS_VISIBLE, PGF_IS_VISIBLE, PGF_FALSE, PGF_SAME,
     PGF_RELATION_SIZE, PGF_INDEXES_SIZE, PGF_SIZE_PRETTY, PGF_NULL_TEXT, PGF_SERIAL_SEQUENCE,
     PGF_REGCLASS, PGF_REGTYPE, PGF_REGNAMESPACE, PGF_REGROLE, PGF_REGPROC, PGF_QUOTE_IDENT,
-    PGF_STAT_STATEMENTS_RESET, PGF_BACKEND_PID, PGF_CANCEL_BACKEND, PGF_TERMINATE_BACKEND, PGF_HASHTEXT
+    PGF_STAT_STATEMENTS_RESET, PGF_BACKEND_PID, PGF_CANCEL_BACKEND, PGF_TERMINATE_BACKEND, PGF_HASHTEXT,
+    PGF_IS_IN_RECOVERY, PGF_CURRENT_WAL_LSN, PGF_LAST_WAL_REPLAY_LSN, PGF_LAST_XACT_REPLAY_TIMESTAMP,
+    PGF_SWITCH_WAL, PGF_PROMOTE, PGF_WAL_LSN_DIFF, PGF_REPLAY_PAUSE, PGF_REPLAY_RESUME, PGF_REPLAY_PAUSED,
+    PGF_REPLAY_PAUSE_STATE, PGF_RELOAD_CONF
 };
 /* A pg_catalog function's code for name with args arguments, or -1; its result type. */
 int db_pg_function(const char *name, size_t args);
@@ -1728,6 +1732,29 @@ struct db {
     void *activity_user;
     ds_vec_t signals;
     int signals_ready;
+    /* The change stream (stream.c): segments in the store's history, the
+     * bytes of the one being written (tee), records written and not yet
+     * synced, their consumer, the archive; compactions so far; a replica
+     * (standby) and the time of its last applied record; a base backup
+     * being written into this store; the history's identity. */
+    unsigned long stream_serial, store_generation;
+    int stream_capture;
+    ds_vec_t stream_tee;
+    int stream_tee_ready;
+    ds_vec_t stream_pending;
+    int stream_pending_ready;
+    db_stream_fn stream_fn;
+    void *stream_user;
+    struct db_archive *archive;
+    int standby, restoring, promote_requested, applying;
+    int replay_paused;              /* pg_wal_replay_pause: a replica's server stops applying. */
+    unsigned long restored_pages, applied_seconds, applied_micros;
+    char identity[17];
+    char *lineage;                  /* dsadb.history's text (db_identity_history), or NULL until read. */
+    db_replication_fn replication;
+    void *replication_user;
+    db_report_fn report;            /* A server's settings for SHOW (db_set_report_source). */
+    void *report_user;
     /* Advisory locks (advisory.c), and how many times one was let go; the
      * changes of the open transactions' and statements' holds, numbered
      * (a statement that waits, and ROLLBACK TO, take theirs back). */
@@ -3555,6 +3582,15 @@ void db_advisory_close(db_t *db);
 int db_advisory_lock_row(db_t *db, size_t i, long *pid, long *classid, long *objid, int *objsubid, int *shared);
 long db_session_pid(const db_t *db, const db_session_t *s);
 int db_temporal_from_seconds(double seconds, db_temporal_t *value);
+/* The change stream, archives, backups, recovery (stream.c, live.c). */
+ds_vec_t *db_stream_tee(db_t *db);
+db_status_t db_stream_written(db_t *db, int kind);
+void db_stream_synced(db_t *db);
+void db_stream_close(db_t *db);
+db_status_t db_live_append(db_t *db, const unsigned char *bytes, size_t size);
+int db_live_directory(db_t *db);
+db_status_t db_recover_to(db_t *db, const char *archive, int has_time, unsigned long seconds, unsigned long micros,
+                          unsigned long target_serial, int inclusive, unsigned long *applied);
 /* Named time zones (zones.c). */
 typedef struct db_zone db_zone_t;
 const db_zone_t *db_zone_find(db_t *db, const char *name, size_t size);

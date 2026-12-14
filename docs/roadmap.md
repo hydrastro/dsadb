@@ -64,8 +64,9 @@ programs do not change.
 
 - Checkpoints that do not stall a commit; restart time bounded by the log
   since the last checkpoint.
-- Point-in-time recovery (archived log segments replayed to a time) and
-  incremental backups; encryption and compression of pages.
+- Point-in-time recovery (done in 1.14: archived records replayed to a
+  time or a serial); incremental backups; encryption and compression of
+  pages.
 
 ### Transactions and concurrency control
 
@@ -86,7 +87,10 @@ programs do not change.
 
 - A server speaking the PostgreSQL protocol, so psql, psycopg, JDBC and
   other drivers connect unchanged; authentication and TLS.
-- Replication by streaming the log to read-only replicas, then failover.
+- Replication by streaming the log to read-only replicas, then failover
+  (done in 1.14: hot standbys, synchronous standbys, cascading, promotion,
+  replicas following the promoted one's history, libpq's
+  target_session_attrs).
 - Two-phase commit (`PREPARE TRANSACTION`), a change stream, LISTEN and
   NOTIFY.
 - Statistics views: per table (scans, rows read and written) and per
@@ -251,6 +255,22 @@ to PostgreSQL's AT TIME ZONE meaning. Left: foreign keys checked against
 the latest rows under snapshots, range holds finer than a table, the
 buffer manager for databases larger than memory, more than one core,
 replication and point-in-time recovery, and pg_dump's catalog queries.
+
+1.14 delivered replication and point-in-time recovery on a change stream:
+each commit of a live store is a numbered record (the serial carried by
+compaction images, so copies count alike), archived per history and
+streamed over the PostgreSQL protocol to hot standbys. Synchronous
+standbys (FIRST, ANY, the levels of `synchronous_commit`), cascading,
+delayed and paused replicas, promotion with a new identity, both
+replication timeouts and `ALTER SYSTEM` for the server's settings came
+with it, and replicas follow a promoted peer's history (identities
+remember their ancestors and fork serials). The capture costs nothing
+measurable under pgbench (TPC-B 0.99x, select-only 1.01x of 1.13). Left: a standby keeps no log of its own (its
+`on` waits for the applying), rewinding an old primary to rejoin as a
+replica, incremental backups,
+foreign keys checked against the latest rows under snapshots, range
+holds finer than a table, the buffer manager, more than one core, and
+pg_dump's catalog queries.
 
 ## Design: concurrent transactions
 

@@ -1,3 +1,105 @@
+# 1.14.0 — Streaming replication, synchronous standbys, archiving and point-in-time recovery
+
+- The change stream (`src/stream.c`): every commit, sequence state and
+  compaction of a live store is a numbered record, captured as written and
+  handed out once the log is synced. The serial travels in compaction
+  images (record tag 16), so a store, a copy and a replica count alike.
+  Embedded: `db_set_change_stream`, `db_stream_serial`, `db_stream_apply`.
+- Archiving: `--archive DIR` (`db_set_archive`) appends records to 16 MiB
+  files (CRC per record) in a directory per history, `DIR/<identity>/`.
+  Files are synced at most a second after a record and at `pg_switch_wal()`;
+  a torn tail is cut off on resume. One writer per history (a `.lock`).
+  `pg_stat_archiver` reports it. `db_archive_read` reads it back.
+- Base backups: `--base-backup DIR` from a server (`--replica-of`) or a
+  local directory (`--database`); `db_backup` embedded. They copy the
+  pages, identity file and `backup_label`. A server's `BASE_BACKUP` streams
+  pages while it keeps serving; a compaction meanwhile fails it, and a
+  half-written copy refuses to open (`dsadb.restoring`).
+- Point-in-time recovery: `--recover-from ARCHIVE` with
+  `--recovery-target-time`, `--recovery-target-serial` and
+  `--recovery-target-exclusive` (`db_recover`). One sync at the end. A
+  recovery that stops short of the archive's end takes a new identity: a
+  new history, as PostgreSQL's new timeline.
+- Streaming replication: `--replica-of CONNINFO` makes a hot standby. It
+  takes a base backup when its directory is missing, then streams over
+  the PostgreSQL protocol (`replication=dsadb`: `IDENTIFY_SYSTEM`,
+  `BASE_BACKUP`, `START_REPLICATION SERIAL n | X/Y`, CopyBoth, status
+  updates), with trust, password or SCRAM (`db_scram_client_*`) as the
+  owner role.
+  - The primary keeps recent records in memory (`--wal-keep-size`, 64 MiB)
+    and reads older ones from its archive.
+  - The standby refuses writes, DDL, `nextval`, `FOR UPDATE`, `LISTEN` and
+    `NOTIFY` (25006) but keeps temporary tables. It applies changes
+    between its clients' transactions and ends a transaction that holds
+    them back past `--max-standby-streaming-delay` (40001). VACUUM
+    replicates as VACUUM.
+  - Views: `pg_stat_replication` and `pg_stat_wal_receiver` with
+    PostgreSQL's columns.
+  - Functions: `pg_is_in_recovery`, `pg_current_wal_lsn` (and its flush
+    and insert forms), `pg_last_wal_receive_lsn`, `pg_last_wal_replay_lsn`,
+    `pg_last_xact_replay_timestamp`, `pg_wal_lsn_diff`.
+- Synchronous replication: `--synchronous-standby-names` takes
+  `FIRST n (...)`, `ANY n (...)`, a list, and `*`. `synchronous_commit`
+  takes `remote_write` (received), `on` and `remote_apply` (applied and
+  synced on the standby), and `local`/`off` (no wait), with PostgreSQL's
+  boolean spellings as before. pg_stat_replication shows
+  `sync_state`/`sync_priority`; a cancel ends a wait with PostgreSQL's
+  warning, and the commit stands.
+- Failover: `pg_promote()` (the owner's) applies what was received and
+  makes the replica a primary with a new identity; its archive continues
+  in a new history directory.
+  - `dsadb.history` (`db_identity_history`, `db_adopt_history`,
+    `db_history_find`) records each ancestor identity and the serial where
+    the history left it. Base backups copy it, `IDENTIFY_SYSTEM` and
+    `BASE_BACKUP` carry it, and the timeline counts it.
+  - Other replicas follow the promoted server: cascaded ones (their
+    walsenders ended at the promotion) when they reconnect, peers once
+    pointed at it (`ALTER SYSTEM SET primary_conninfo` reconnects at once).
+    They catch up through archives across the fork. A replica with changes
+    past the fork is refused.
+  - Standbys report `in_hot_standby`,
+  `transaction_read_only` and `default_transaction_read_only` (at login,
+  in SHOW, and as ParameterStatus on promotion), so libpq's
+  `target_session_attrs` picks the primary or a standby from a host list.
+- Cascading replicas (a replica serves base backups and streams on), archiving on a replica,
+  delayed replicas (`--recovery-min-apply-delay`), and
+  `pg_wal_replay_pause`, `pg_wal_replay_resume`, `pg_is_wal_replay_paused`,
+  `pg_get_wal_replay_pause_state`.
+- Timeouts: `--wal-sender-timeout` (60 s; a keepalive asks for a reply
+  halfway), `--wal-receiver-timeout` (60 s), `connect_timeout` in the
+  replica's conninfo (10 s). A full replica queue (64 MiB) holds the
+  reading, and the primary's sending with it.
+- `ALTER SYSTEM SET | RESET` for the server's settings
+  (`synchronous_standby_names`, `wal_sender_timeout`, `wal_receiver_timeout`,
+  `max_standby_streaming_delay`, `recovery_min_apply_delay`,
+  `wal_keep_size`, and a replica's `primary_conninfo`). Values take PostgreSQL's units, apply at once, and are
+  kept in `dsadb.auto.conf`; the command line wins at start. `SHOW` and
+  `current_setting` read them (`db_set_report_source`), and
+  `pg_reload_conf()` answers true.
+- `pg_stat_activity.backend_type` is `walsender` for replication
+  connections.
+- Fixes: `pg_promote` was allowed to any role; it is the owner's (42501).
+- Tests:
+  - `tests/replication.py`: random workloads (blocks, savepoints, DDL,
+    sequences, VACUUM, roles, reopenings) streamed record by record to a
+    replica compared after every batch, with standby writes refused. A
+    base backup is brought forward by point-in-time recovery to sampled
+    serials and times, each compared with the primary's state then.
+  - `tests/server.py`: three server-level tests. One covers bootstrap,
+    SCRAM, DDL, the views, the conflict delay, restart from the archive,
+    the backup tool, recovery to a time, identity checks and promotion.
+    The other covers synchronous replication at each level and form,
+    ALTER SYSTEM persistence, target_session_attrs, cascading, delayed
+    and paused replay, both timeouts, the archive lock and archiving
+    after promotion. The third is a failover: the cascaded replica and a
+    lagging peer follow the promoted one (the peer through the archive
+    across the fork), and a replica past the fork is refused.
+- Measured: pgbench against 1.13 (one client, six interleaved rounds,
+  alternating order): TPC-B 0.99x, select-only 1.01x, within noise. A
+  synchronous commit to a local standby took 0.44 ms. The embedded
+  benchmark against SQLite: 44 comparisons, no losses (a durable one-row
+  commit 45.5 µs against SQLite WAL's 100.3).
+
 # 1.13.0 — Row locks, advisory locks, named time zones, and operations (pg_stat_activity, cancel, terminate, statement logs)
 
 - `SELECT ... FOR UPDATE | NO KEY UPDATE | SHARE | KEY SHARE [OF table,

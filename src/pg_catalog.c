@@ -1864,6 +1864,21 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"pg_backend_pid", PGF_BACKEND_PID, 0, 0, DB_INTEGER},
     {"pg_cancel_backend", PGF_CANCEL_BACKEND, 1, 1, DB_BOOLEAN},
     {"hashtext", PGF_HASHTEXT, 1, 1, DB_INTEGER},
+    {"pg_is_in_recovery", PGF_IS_IN_RECOVERY, 0, 0, DB_BOOLEAN},
+    {"pg_current_wal_lsn", PGF_CURRENT_WAL_LSN, 0, 0, DB_TEXT},
+    {"pg_current_wal_flush_lsn", PGF_CURRENT_WAL_LSN, 0, 0, DB_TEXT},
+    {"pg_current_wal_insert_lsn", PGF_CURRENT_WAL_LSN, 0, 0, DB_TEXT},
+    {"pg_last_wal_replay_lsn", PGF_LAST_WAL_REPLAY_LSN, 0, 0, DB_TEXT},
+    {"pg_last_wal_receive_lsn", PGF_LAST_WAL_REPLAY_LSN, 0, 0, DB_TEXT},
+    {"pg_last_xact_replay_timestamp", PGF_LAST_XACT_REPLAY_TIMESTAMP, 0, 0, DB_TIMESTAMP_TZ},
+    {"pg_switch_wal", PGF_SWITCH_WAL, 0, 0, DB_TEXT},
+    {"pg_promote", PGF_PROMOTE, 0, 2, DB_BOOLEAN},
+    {"pg_wal_lsn_diff", PGF_WAL_LSN_DIFF, 2, 2, DB_INTEGER},
+    {"pg_wal_replay_pause", PGF_REPLAY_PAUSE, 0, 0, DB_TEXT},
+    {"pg_wal_replay_resume", PGF_REPLAY_RESUME, 0, 0, DB_TEXT},
+    {"pg_is_wal_replay_paused", PGF_REPLAY_PAUSED, 0, 0, DB_BOOLEAN},
+    {"pg_get_wal_replay_pause_state", PGF_REPLAY_PAUSE_STATE, 0, 0, DB_TEXT},
+    {"pg_reload_conf", PGF_RELOAD_CONF, 0, 0, DB_BOOLEAN},
     {"pg_terminate_backend", PGF_TERMINATE_BACKEND, 1, 2, DB_BOOLEAN},
     {"dsadb_regclass", PGF_REGCLASS, 1, 1, DB_TEXT}, {"dsadb_regtype", PGF_REGTYPE, 1, 1, DB_TEXT},
     {"dsadb_regnamespace", PGF_REGNAMESPACE, 1, 1, DB_TEXT}, {"dsadb_regrole", PGF_REGROLE, 1, 1, DB_TEXT},
@@ -2146,6 +2161,91 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
             request[1] = (long)(code == PGF_TERMINATE_BACKEND);
             if (ds_vec_push(&db->signals, request) != DS_OK) return db_alloc_error(db);
         }
+        return DB_OK;
+    }
+    case PGF_IS_IN_RECOVERY:
+        db_value_clear(out);
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = db->standby;
+        return DB_OK;
+    case PGF_CURRENT_WAL_LSN: case PGF_SWITCH_WAL: {
+        /* Positions are the change stream's serials, shown as LSNs. */
+        char text[40];
+        if (db->standby)
+            return db_fail_state(db, "55000", DB_STATE, 0, "recovery is in progress");
+        if (code == PGF_SWITCH_WAL) (void)db_archive_switch(db);
+        sprintf(text, "%lX/%lX", (db->stream_serial >> 16) >> 16, db->stream_serial & 0xFFFFFFFFUL);
+        return text_result(s, text, out);
+    }
+    case PGF_LAST_WAL_REPLAY_LSN: {
+        char text[40];
+        db_value_clear(out);
+        if (!db->standby) return DB_OK;
+        sprintf(text, "%lX/%lX", (db->stream_serial >> 16) >> 16, db->stream_serial & 0xFFFFFFFFUL);
+        return text_result(s, text, out);
+    }
+    case PGF_LAST_XACT_REPLAY_TIMESTAMP:
+        db_value_clear(out);
+        if (!db->standby || !db->applied_seconds) return DB_OK;
+        if (db_temporal_from_seconds((double)db->applied_seconds + (double)db->applied_micros / 1e6,
+                                     &out->u.temporal))
+            out->type = DB_TIMESTAMP_TZ;
+        return DB_OK;
+    case PGF_REPLAY_PAUSE: case PGF_REPLAY_RESUME:
+        /* A replica's server applies nothing while paused (server.c). */
+        if (!db_is_owner_user(db_current_user(db)))
+            return db_fail_state(db, "42501", DB_DENIED, 0, code == PGF_REPLAY_PAUSE ?
+                                 "permission denied for function pg_wal_replay_pause" :
+                                 "permission denied for function pg_wal_replay_resume");
+        if (!db->standby) return db_fail_state(db, "55000", DB_STATE, 0, "recovery is not in progress");
+        db->replay_paused = code == PGF_REPLAY_PAUSE;
+        db_value_clear(out);
+        return DB_OK;
+    case PGF_REPLAY_PAUSED: case PGF_REPLAY_PAUSE_STATE:
+        if (!db->standby) return db_fail_state(db, "55000", DB_STATE, 0, "recovery is not in progress");
+        if (code == PGF_REPLAY_PAUSE_STATE) return text_result(s, db->replay_paused ? "paused" : "not paused", out);
+        db_value_clear(out);
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = db->replay_paused;
+        return DB_OK;
+    case PGF_RELOAD_CONF:
+        /* ALTER SYSTEM's values apply at once: nothing to reload. */
+        db_value_clear(out);
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = 1;
+        return DB_OK;
+    case PGF_PROMOTE:
+        /* The server promotes after the statement (server.c). */
+        if (!db_is_owner_user(db_current_user(db)))
+            return db_fail_state(db, "42501", DB_DENIED, 0, "permission denied for function pg_promote");
+        if (!db->standby) return db_fail_state(db, "55000", DB_STATE, 0, "recovery is not in progress");
+        db->promote_requested = 1;
+        db_value_clear(out);
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = 1;
+        return DB_OK;
+    case PGF_WAL_LSN_DIFF: {
+        unsigned long part[4];
+        size_t k;
+        db_value_clear(out);
+        for (k = 0; k < 2; k++) {
+            char text[40];
+            char *slash, *end;
+            size_t n;
+            if (args[k].type == DB_NULL) return DB_OK;
+            n = args[k].u.basic.text.size < sizeof(text) - 1 ? args[k].u.basic.text.size : sizeof(text) - 1;
+            memcpy(text, args[k].u.basic.text.data, n);
+            text[n] = '\0';
+            slash = strchr(text, '/');
+            if (!slash) return db_fail_state(db, "22P02", DB_RANGE, 0, "invalid input syntax for type pg_lsn");
+            *slash = '\0';
+            part[2 * k] = strtoul(text, &end, 16);
+            if (*end) return db_fail_state(db, "22P02", DB_RANGE, 0, "invalid input syntax for type pg_lsn");
+            part[2 * k + 1] = strtoul(slash + 1, &end, 16);
+            if (*end || !slash[1]) return db_fail_state(db, "22P02", DB_RANGE, 0, "invalid input syntax for type pg_lsn");
+        }
+        out->type = DB_INTEGER;
+        out->u.basic.integer = (long)(((part[0] << 16) << 16) | part[1]) - (long)(((part[2] << 16) << 16) | part[3]);
         return DB_OK;
     }
     case PGF_HASHTEXT:

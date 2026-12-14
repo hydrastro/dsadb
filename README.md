@@ -1,4 +1,4 @@
-# DSA DB 1.13.0
+# DSA DB 1.14.0
 
 An embedded relational database in strict C89, built on
 [hydrastro/dsa](https://github.com/hydrastro/dsa): one library that keeps
@@ -69,6 +69,139 @@ shared snapshot for parallel reads. For remote hosts, see the [network
 benchmark guide](bench/network/README.md).
 
 ## Features
+
+### Replication, hot standbys and point-in-time recovery
+
+```sh
+# A primary that archives every change and asks for passwords.
+dsadb --database /srv/main --serve --archive /srv/archive --auth scram-sha-256 \
+      --synchronous-standby-names 'FIRST 1 (east, west)'
+# A replica: made from a base backup when its directory is missing, then streaming.
+dsadb --database /srv/east --serve --port 5433 \
+      --replica-of "host=main.lan user=dsadb password=secret application_name=east"
+# A base backup, and a copy brought to a moment from the archive.
+dsadb --base-backup /backups/monday --replica-of "host=main.lan user=dsadb password=secret"
+cp -r /backups/monday /srv/restored
+dsadb --database /srv/restored --recover-from /srv/archive --recovery-target-time '2026-12-14 10:41:55+00'
+```
+
+```sql
+SELECT application_name, state, sync_state, replay_lag FROM pg_stat_replication;   -- on the primary
+SELECT status, sender_host, latest_end_lsn FROM pg_stat_wal_receiver;              -- on a replica
+SELECT pg_is_in_recovery(), pg_last_wal_replay_lsn(), pg_last_xact_replay_timestamp();
+SELECT pg_wal_replay_pause(); SELECT pg_wal_replay_resume();                      -- on a replica
+SELECT pg_promote();                                                               -- the replica becomes a primary
+ALTER SYSTEM SET synchronous_standby_names = 'ANY 2 (east, west, south)';          -- at once, and kept
+SET synchronous_commit = remote_write;      -- this session waits for the standbys' receipt only
+```
+
+A live store numbers its commits (the change stream: one record per
+commit, sequence state or compaction, synced before it goes out), and
+everything here is built on those records:
+
+- **Archiving.** `--archive DIR` appends every record to files of 16 MiB
+  in `DIR/<identity>/`, a directory per history, synced at most a second
+  after a record, when full, and at `pg_switch_wal()`. A torn record at
+  the end after a crash is cut off when archiving resumes. One server
+  writes a history at a time (its directory's `.lock`). `pg_stat_archiver`
+  shows the counts, the last file and any failure.
+- **Base backups.** `--base-backup DIR` copies a store's pages: over the
+  network from a server (`--replica-of`, the `BASE_BACKUP` replication
+  command) or from a local directory (`--database`). It also copies the
+  store's identity and writes `backup_label`. A server answers queries
+  while a backup runs; the copy is written through its own log in runs of
+  1024 pages, and a half-restored directory refuses to open.
+- **Point-in-time recovery.** `--recover-from ARCHIVE` applies the archive
+  to a backup up to `--recovery-target-time`, up to
+  `--recovery-target-serial`, or to the archive's end, with
+  `--recovery-target-exclusive` to stop just before the target. With
+  `--serve` it then serves; without, it exits. A recovery that stops
+  short of the archive's end begins a new history: the database takes a
+  new identity and archives beside the old one. It does the same as
+  PostgreSQL's new timeline, without timeline following.
+- **Replicas (hot standbys).** `--replica-of CONNINFO` (libpq's key=value
+  form: host, port, user, password, dbname, application_name,
+  connect_timeout) follows a primary over the PostgreSQL protocol: a
+  `replication=dsadb` connection with trust, password or SCRAM
+  authentication, and only the owner role `dsadb` may start one. A
+  replica answers queries; writes, DDL, `nextval`, `FOR UPDATE`,
+  `LISTEN` and `NOTIFY` fail with 25006, and temporary tables work.
+  Changes are applied between its clients' transactions. A transaction
+  that holds them back longer than `--max-standby-streaming-delay` (30 s;
+  -1 waits forever) ends with 40001. A replica that falls behind catches
+  up from the primary's memory (`--wal-keep-size`, 64 MiB) or from its
+  archive; past both it must be made again. VACUUM on the primary
+  compacts the replica at the same point. `pg_stat_replication` and
+  `pg_stat_wal_receiver` have PostgreSQL's columns; positions are serials
+  shown as LSNs (`0/2A`).
+- **Synchronous replication.** `--synchronous-standby-names` (or
+  `ALTER SYSTEM SET synchronous_standby_names`) takes PostgreSQL's forms:
+  `FIRST n (a, b, ...)`, `ANY n (a, b, ...)`, `a, b` (FIRST 1), and `*`
+  for any standby, matched against `application_name`. A commit's reply
+  then waits for the standbys at the session's `synchronous_commit` level:
+  - `remote_write`: they received it.
+  - `on` and `remote_apply`: they applied and synced it, so a read on a
+    synchronous standby right after the commit returns sees it.
+  - `local` and `off`: no wait.
+  Other sessions see a commit before the standbys confirm it, as in
+  PostgreSQL. A cancel ends the wait with PostgreSQL's warning (the
+  commit stands). Changing the list releases the waits that no longer
+  apply. `sync_state` (`sync`, `potential`, `quorum`) and `sync_priority`
+  show the choice. Over a local socket a synchronous commit took 0.44 ms.
+- **Failover.** `pg_promote()` (the owner's) applies what the replica
+  received, ignoring any delay or pause, then makes it a primary with a
+  history of its own. It gets a new identity, and `dsadb.history` records
+  the identity it left and at which serial; its timeline, as
+  `IDENTIFY_SYSTEM` and `pg_stat_wal_receiver` report it, is one more
+  per ancestor. The other replicas follow it:
+  - Its cascaded replicas are disconnected at the promotion and take the
+    new history when they reconnect.
+  - A peer follows once pointed at it, by restart or by
+    `ALTER SYSTEM SET primary_conninfo = 'host=... application_name=...'`,
+    which reconnects at once. It catches up through the promoted
+    server's memory or archive, reading the old history's directory up to
+    the fork, then the new one's.
+  - A replica that already has changes past the fork (from the old
+    primary) is refused and must be made again.
+  With `--archive`, the new history goes into its own directory. Replicas
+  report `in_hot_standby` and `transaction_read_only`, at login and when
+  promoted. So libpq's `host=a,b target_session_attrs=read-write` (or
+  `standby`, `prefer-standby`) finds the primary by itself.
+- **Cascading, delayed and paused replicas.** A replica serves base
+  backups and streams to its own replicas, and `--archive` on a replica
+  archives what it applies. `--recovery-min-apply-delay MS` keeps a replica
+  behind by that much: a standby to recover from an accident. It holds up
+  to 64 MiB of records in memory, and past that the primary holds the rest.
+  `pg_wal_replay_pause()` stops applying until `pg_wal_replay_resume()`;
+  `pg_get_wal_replay_pause_state()` and `pg_is_wal_replay_paused()` report
+  it.
+- **Timeouts.** A walsender whose replica has not answered for
+  `--wal-sender-timeout` (60 s) ends, after asking for a reply halfway. A
+  replica that hears nothing for `--wal-receiver-timeout` (60 s) connects
+  again; connecting may take `connect_timeout` (10 s).
+- **ALTER SYSTEM.** `ALTER SYSTEM SET name { TO | = } value | DEFAULT` and
+  `ALTER SYSTEM RESET name | ALL` change the server's own settings at
+  once: `synchronous_standby_names`, `wal_sender_timeout`,
+  `wal_receiver_timeout`, `max_standby_streaming_delay`,
+  `recovery_min_apply_delay`, `wal_keep_size`, and on a replica
+  `primary_conninfo` (shown without its password; the file is the
+  owner's alone). Times take `ms`, `s`,
+  `min`, `h`, `d`; sizes take `kB`, `MB`, `GB` (bare: MB). Values are kept in
+  `DIR/dsadb.auto.conf` for the next start, where the command line's own
+  settings win. `SHOW` and `current_setting` read them, and `pg_reload_conf()`
+  answers true. It is the owner's, outside transaction blocks (25001).
+
+`pg_stat_activity` lists walsenders with `backend_type = 'walsender'`.
+Capturing the stream costs nothing measurable: pgbench TPC-B and
+select-only (one client, six interleaved rounds, alternating which goes
+first) ran within noise of 1.13, at ratios 0.99 and 1.01. The protocol is
+PostgreSQL's (`IDENTIFY_SYSTEM`, `BASE_BACKUP`, `START_REPLICATION SERIAL
+n` or `X/Y`, CopyBoth, standby status updates), but the records are this
+engine's. So `pg_basebackup` and PostgreSQL standbys cannot follow a DSA DB
+primary, and the replicas must be DSA DB servers. A replica's `on` waits for
+the applying, as it keeps no log of its own; for commits that must not wait
+on a standby's long transactions, use `remote_write`. A store compacted by
+1.14 (its images carry the serial) cannot be opened by 1.13 or earlier.
 
 ### Operations: pg_stat_activity, cancelling, terminating, statement logs
 

@@ -774,3 +774,96 @@ void db_login_free(db_login_t *login)
     memset(login, 0, sizeof(*login));
     db_free(db, login);
 }
+
+/* ---- SCRAM-SHA-256's client side ----------------------------------------- */
+
+/* For a replica logging in to its primary (RFC 5802 and 7677, as libpq
+ * does it): the first message, with a nonce of 18 random bytes; the final
+ * message from the server's first and the password (used as given); and
+ * the check of the server's signature in its final message. */
+size_t db_scram_client_first(db_scram_client_t *c, char *out, size_t capacity)
+{
+    unsigned char random[18];
+    FILE *f;
+    size_t got, i;
+    got = 0;
+    f = fopen("/dev/urandom", "rb");
+    if (f) {
+        got = fread(random, 1, sizeof(random), f);
+        fclose(f);
+    }
+    for (i = got; i < sizeof(random); i++) random[i] = (unsigned char)(rand() >> 7);
+    memset(c, 0, sizeof(*c));
+    b64_encode(random, sizeof(random), c->nonce);
+    sprintf(c->bare, "n=,r=%s", c->nonce);
+    i = strlen(c->bare);
+    if (i + 4 > capacity) return 0;
+    memcpy(out, "n,,", 3);
+    memcpy(out + 3, c->bare, i + 1);
+    return i + 3;
+}
+
+/* The value of attribute key (a letter) in a SCRAM message: its start and
+ * length, or NULL. */
+static const char *scram_attribute(const char *message, size_t n, char key, size_t *length)
+{
+    size_t i, j;
+    for (i = 0; i + 1 < n; i = j + 1) {
+        for (j = i; j < n && message[j] != ','; j++) {}
+        if (message[i] == key && message[i + 1] == '=') {
+            *length = j - i - 2;
+            return message + i + 2;
+        }
+    }
+    return NULL;
+}
+
+size_t db_scram_client_final(db_scram_client_t *c, const char *password, const char *server_first, size_t n,
+                             char *out, size_t capacity)
+{
+    const char *nonce, *salt_text, *count_text;
+    size_t nonce_size, salt_size, count_size, without_size, auth_size;
+    unsigned char salt[128], salted[32], client_key[32], stored_key[32], server_key[32], signature[32], proof[32];
+    char without[256], auth[768], digits[16], proof_text[64];
+    long salt_bytes, iterations;
+    hmac_t h;
+    size_t i;
+    nonce = scram_attribute(server_first, n, 'r', &nonce_size);
+    salt_text = scram_attribute(server_first, n, 's', &salt_size);
+    count_text = scram_attribute(server_first, n, 'i', &count_size);
+    if (!nonce || !salt_text || !count_text || nonce_size > 120 || count_size == 0 || count_size >= sizeof(digits) ||
+        nonce_size < strlen(c->nonce) || memcmp(nonce, c->nonce, strlen(c->nonce)))
+        return 0;
+    salt_bytes = b64_decode(salt_text, salt_size, salt, sizeof(salt));
+    memcpy(digits, count_text, count_size);
+    digits[count_size] = '\0';
+    iterations = strtol(digits, NULL, 10);
+    if (salt_bytes <= 0 || iterations < 1 || iterations > 10000000L || n > 400) return 0;
+    sprintf(without, "c=biws,r=%.*s", (int)nonce_size, nonce);
+    without_size = strlen(without);
+    sprintf(auth, "%s,%.*s,%s", c->bare, (int)n, server_first, without);
+    auth_size = strlen(auth);
+    salted_password((const unsigned char *)password, strlen(password), salt, (size_t)salt_bytes, iterations, salted);
+    scram_keys(salted, client_key, stored_key, server_key);
+    hmac_key(&h, stored_key, 32);
+    hmac_of(&h, (const unsigned char *)auth, auth_size, NULL, 0, signature);
+    for (i = 0; i < 32; i++) proof[i] = (unsigned char)(client_key[i] ^ signature[i]);
+    hmac_key(&h, server_key, 32);
+    hmac_of(&h, (const unsigned char *)auth, auth_size, NULL, 0, c->signature);
+    b64_encode(proof, 32, proof_text);
+    i = strlen(proof_text);
+    if (without_size + 3 + i + 1 > capacity) return 0;
+    memcpy(out, without, without_size);
+    memcpy(out + without_size, ",p=", 3);
+    memcpy(out + without_size + 3, proof_text, i + 1);
+    return without_size + 3 + i;
+}
+
+int db_scram_client_verify(const db_scram_client_t *c, const char *server_final, size_t n)
+{
+    const char *value;
+    size_t size;
+    unsigned char got[64];
+    value = scram_attribute(server_final, n, 'v', &size);
+    return value && b64_decode(value, size, got, sizeof(got)) == 32 && !memcmp(got, c->signature, 32);
+}
