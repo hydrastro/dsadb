@@ -194,6 +194,18 @@ when that happens. Next among DSA's structures: a sort chosen by setting
 and quotient filters), tries and adaptive radix trees for text keys, and
 approximate COUNT(DISTINCT) with HyperLogLog.
 
+1.9 made the scheduler a choice: pessimistic (strict two-phase locking of
+writes, as before), optimistic (first committer wins, validated forward
+at commit) or adaptive (locks on hot rows only, their heat a count-min
+sketch), and deadlocks detected, avoided (no_wait) or prevented by age
+(wait-die, wound-wait). What is left of the course's schedulers is
+multiversion reads: REPEATABLE READ and SERIALIZABLE still keep the whole
+database. Next: snapshots for them (older versions kept for the
+transactions that still see them, first committer wins on writes, and
+serializable snapshot isolation's checks for SERIALIZABLE), statistics
+and cost-based join ordering for the query manager, and a buffer manager
+for databases larger than memory.
+
 ## Design: concurrent transactions
 
 pgbench's TPC-B measures the gap: with four clients PostgreSQL ran 3,105

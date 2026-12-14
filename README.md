@@ -1,4 +1,4 @@
-# DSA DB 1.8.0
+# DSA DB 1.9.0
 
 An embedded relational database in strict C89, built on
 [hydrastro/dsa](https://github.com/hydrastro/dsa): one library that keeps
@@ -69,6 +69,80 @@ shared snapshot for parallel reads. For remote hosts, see the [network
 benchmark guide](bench/network/README.md).
 
 ## Features
+
+### Choose your scheduler: pessimistic, optimistic or adaptive
+
+Transactions side by side ([below](#transactions-side-by-side-read-committed))
+keep the rows they wrote while other sessions run. How they keep them is
+now a choice, per session, with `concurrency_control`:
+
+```sql
+SET concurrency_control = pessimistic;                    -- the default
+SET concurrency_control = optimistic;
+SET concurrency_control = 'adaptive(hot=2, window=16)';
+SET deadlock_policy = wound_wait;      -- detect (default), no_wait, wait_die, wound_wait
+SELECT * FROM dsadb_structures WHERE family IN ('scheduler', 'deadlock');
+```
+
+- `pessimistic`: a parked transaction locks every row it updated or
+  deleted and holds the keys of every row it wrote; another session's
+  statement that writes one of them waits until it ends (strict
+  two-phase locking of writes, PostgreSQL's READ COMMITTED behaviour, no
+  serialization failures).
+- `optimistic`: no locks and no key holds. Two transactions may write the
+  same row; whoever commits first wins, and its commit dooms the parked
+  transactions that wrote one of its rows: their next statement fails
+  with 40001, as a SERIALIZABLE transaction's would (validation done
+  forward at commit, after Kung and Robinson). A transaction coming back
+  checks that each row it wrote is still the version it replaced and
+  locked by no one, and that its keys are free.
+- `adaptive`: locks only the rows that met `hot` conflicts (2) within the
+  last `window` × 256 commits (16: 4,096), optimistic on the others: the
+  rows' heat is a count-min sketch from DSA, halved every window, so a row
+  turns pessimistic while it is contended and optimistic once it cools
+  (Wang and Kimura's mostly optimistic concurrency control, VLDB 2016).
+
+Locks are honoured whatever the scheduler: a statement never writes a row
+another transaction locked, so sessions can mix schedulers, and a lock
+holder is never doomed by an optimistic writer (the writer loses).
+
+What a waiting statement does is `deadlock_policy`'s: `detect` waits and
+fails the transaction whose wait closes a cycle (40P01); `no_wait` fails
+at once (55P03, as `FOR UPDATE NOWAIT` for every row); `wait_die` and
+`wound_wait` order transactions by age (Rosenkrantz, Stearns and Lewis),
+so no cycle can form: under `wait_die` an older transaction waits for a
+younger one and a younger one fails (40P01); under `wound_wait` an older
+one dooms the younger holder (its next statement fails with 40001) and
+goes on at once, while a younger one waits.
+
+Which is best depends on the conflicts. Optimistic wins when they are
+rare: no lock is taken, kept or checked. Four sessions inserting 50 rows a
+statement into a table with a primary key and a UNIQUE key, each parking
+200 rows: optimistic ran 13,491 statements a second, adaptive 11,327,
+pessimistic 8,639 (1.8.0's pessimistic 1,860: its key holds were compared
+with every written row, and are now looked up by hash). Pessimistic wins
+on hot rows, where an optimistic transaction keeps losing: pgbench's TPC-B
+updates its one branch row in every transaction, and with 4 / 16 clients
+optimistic ran 3,006 / 1,418 transactions a second (with `--max-tries` to
+retry) against pessimistic's 5,821 / 4,624; adaptive learns that row and
+locks it, and ran 5,603 / 4,707, while on simple updates (`-N`, no hot
+row) the three stayed within the runs' spread (7,677 to 8,352 with 4
+clients). Pessimistic stays the default:
+with it a READ COMMITTED transaction never fails for a concurrent update,
+as PostgreSQL's does not, and applications that do not retry 40001 keep
+working. Adaptive is the better choice for applications that retry.
+
+A waiting statement waits until the holder ends, or for `lock_timeout`
+milliseconds at most (PostgreSQL's setting): past it, the statement fails
+with 55P03, and its transaction can roll back to a savepoint and go on.
+
+`tests/schedulers.py` runs sessions with random schedulers (changing
+between transactions) moving amounts between accounts and counting their
+commits: the committed sum stays zero at every step, no counter loses an
+increment, and a reopened live database gives back the same rows; the
+server's tests run concurrent transfers under each scheduler and policy;
+`test_db.c` fails every allocation of a park, a commit and a return under
+each scheduler.
 
 ### Choose your structures: DSA's hash maps and ordered views
 
@@ -284,7 +358,9 @@ that foreign keys or WITHOUT OVERLAPS keys involve; one of more than
 While transactions are parked, statements that change the schema wait
 for them. A transaction whose changes could not come back (a key taken
 meanwhile, which the holds prevent) is doomed: its statements fail with
-40001 until ROLLBACK.
+40001 until ROLLBACK. That is the default scheduler; `concurrency_control`
+chooses an optimistic or adaptive one, and `deadlock_policy` what a
+statement that meets a lock does ([schedulers](#choose-your-scheduler-pessimistic-optimistic-or-adaptive)).
 
 The live store logs commits that overlapped: a transaction that commits
 while another, begun earlier, still holds slots before its own logs them
@@ -423,18 +499,26 @@ cache](#simple-queries-at-the-speed-of-prepared-ones-and-stores-that-compact-the
 answered N): with SCRAM the password never crosses the wire, but the
 queries do, so serve it on a trusted network or a socket.
 
-pgbench against PostgreSQL 16 (1.8.0, with pg_stat_statements on; both
-on this 2-core VM, pgbench there too with a thread per client, scale 1,
-live and durable, the median of three 5 s runs, transactions per second):
+pgbench against PostgreSQL 16 (1.9.0, its default scheduler, with
+pg_stat_statements on; both on this 2-core VM, pgbench there too with a
+thread per client, scale 1, live and durable, the median of three 5 s
+runs, transactions per second):
 
 | workload | clients | DSA DB | PostgreSQL 16 |
 | --- | --- | --- | --- |
-| TPC-B (`BEGIN`, five statements, `END`) | 1 / 4 / 16 | 2,901 / 5,262 / 3,564 | 2,147 / 3,350 / 2,515 |
-| TPC-B, prepared (`-M prepared`) | 1 / 4 / 16 | 2,970 / 5,242 / 3,972 | 2,632 / 4,147 / 3,136 |
-| simple update (`-N`: no hot rows) | 1 / 4 / 16 | 3,529 / 7,331 / 9,579 | 2,949 / 7,823 / 7,772 |
-| select-only (`-S`) | 1 / 4 / 16 | 27,619 / 85,499 / 122,358 | 17,463 / 92,139 / 71,968 |
+| TPC-B (`BEGIN`, five statements, `END`) | 1 / 4 / 16 | 3,112 / 5,821 / 4,624 | 2,352 / 3,868 / 2,707 |
+| TPC-B, prepared (`-M prepared`) | 1 / 4 / 16 | 3,251 / 5,893 / 4,752 | 3,096 / 4,774 / 3,666 |
+| simple update (`-N`: no hot rows) | 1 / 4 / 16 | 4,103 / 8,344 / 11,456 | 3,481 / 8,379 / 7,954 |
+| select-only (`-S`) | 1 / 4 / 16 | 28,369 / 90,266 / 133,758 | 19,394 / 109,954 / 79,101 |
 
-Two cells are PostgreSQL's, both with four clients, where the machine's
+TPC-B with `--max-tries=1000` under the other schedulers: adaptive 3,238
+/ 5,603 / 4,707, optimistic 3,158 / 3,006 / 1,418 (every transaction
+updates the one branch row: [schedulers](#choose-your-scheduler-pessimistic-optimistic-or-adaptive)).
+1.8.0 ran 2,901 / 5,262 / 3,564 on TPC-B, 27,619 / 85,499 / 122,358 on
+select-only.
+
+Two cells are PostgreSQL's, both with four clients (simple update by 35
+transactions a second, within the runs' spread), where the machine's
 two cores are shared by pgbench's four threads and, on PostgreSQL's side,
 its four processes, while one thread serves every DSA DB connection and
 gets a smaller share (it spends most of its time in the kernel's reads
@@ -477,6 +561,10 @@ with `-DDSADB_DEFAULT_<NAME>=value` (a structure's as a string:
 | `join_map` | swiss | the map a hash join builds: any of the seven |
 | `group_map` | swiss | the map GROUP BY gathers its groups in: any of the seven |
 | `distinct_map` | swiss | the map DISTINCT, set operations and DISTINCT aggregates keep the rows seen in: any of the seven |
+| `concurrency_control` | pessimistic | how this session's transactions keep the rows they wrote: pessimistic, optimistic or adaptive(hot, window) ([schedulers](#choose-your-scheduler-pessimistic-optimistic-or-adaptive)) |
+| `deadlock_policy` | detect | what a statement does on a locked row: detect, no_wait, wait_die or wound_wait |
+| `lock_timeout` | 0 | milliseconds a statement waits in the server for a locked row before it fails (55P03); 0: no limit |
+| `hll_precision` | 12 | approx_count_distinct's sketch: 2^p one-byte registers per group (4 to 16), error about 1.04 / sqrt(2^p) |
 
 With synchronous_commit off a one-row commit through the Python module
 took 15 µs at the median (on: 53 to 64 µs, the fsync's). `db_sync`
@@ -3216,6 +3304,30 @@ Subqueries in expressions can now return values computed from outer
 references, such as `(SELECT t.a + 1)`: their result types are settled when
 the enclosing query is typed, where a CAST used to be required.
 
+### approx_count_distinct: HyperLogLog from DSA
+
+```sql
+SELECT country, approx_count_distinct(user_id) FROM visits GROUP BY country;
+SET hll_precision = 14;    -- 4 to 16; 16 KiB per group, about 0.8% error
+```
+
+COUNT(DISTINCT x) keeps every distinct value (in a hash set, or a sort
+past `sort_memory`); `approx_count_distinct(x)` keeps a HyperLogLog sketch
+from DSA instead: 2^`hll_precision` one-byte registers per group (12, the
+default: 4 KiB), whatever the number of values, its estimate within about
+1.04 / sqrt(2^p) of the count (1.6% at 12; at small counts it counts
+almost exactly, by linear counting). The registers sit in the group's
+state beside its slot, as AVG's sums do, so hash grouping that spills
+keeps them as it keeps those. NULLs count nothing, DISTINCT changes
+nothing, FILTER and GROUP BY (with ROLLUP, CUBE, GROUPING SETS and HAVING)
+work as for COUNT; it is not a window function. Equal values count once
+whatever their type (1 and 1.0, as COUNT(DISTINCT) compares them). As
+DuckDB, Snowflake, BigQuery and Spark have it; a statement keeps the
+precision it was prepared with. Over a million distinct BIGINTs (best of
+five, embedded): 67 ms against COUNT(DISTINCT)'s 1,049 ms (SQLite's
+1,201 ms), estimating 1,031,398; in 16 groups, 83 ms against 621 ms
+(SQLite's 542 ms), each group within 1.2%.
+
 ### Ordered aggregates
 
 ```sql
@@ -4489,7 +4601,7 @@ validated target. No C11 atomics, compiler TLS, variable-length arrays, or
 | Live storage | Durable autocommit, explicit grouped commit, DSA WAL recovery, automatic and explicit `CHECKPOINT` |
 | Reads | WITH and WITH RECURSIVE, derived tables in FROM and JOIN, `FOR SYSTEM_TIME` versions of system-versioned tables, expression projections, `*`, `alias.*`, qualified names, table and column aliases, `WHERE`, `SELECT DISTINCT`, literal or bound `LIMIT`/`OFFSET`, `LIMIT ALL`, `OFFSET … ROWS FETCH FIRST/NEXT … ROWS ONLY/WITH TIES` |
 | Joins | Chained `[INNER] JOIN ... ON`, left, right and full outer joins with `ON`, `CROSS JOIN`, comma-separated FROM lists, `LATERAL` derived tables, and self-joins |
-| Aggregation | `GROUP BY` expressions, aliases or ordinals, `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM`, `AVG`, `MIN`, `MAX`, `EVERY`/`BOOL_AND`, `BOOL_OR`, `VAR_POP`/`VAR_SAMP`/`STDDEV_POP`/`STDDEV_SAMP`, `CORR`, `COVAR_POP`/`COVAR_SAMP`, the `REGR_` functions, `LISTAGG`/`STRING_AGG`, `PERCENTILE_CONT`/`PERCENTILE_DISC`/`MEDIAN`/`MODE`, including `DISTINCT` arguments, `FILTER (WHERE ...)` and arithmetic on aggregate results |
+| Aggregation | `GROUP BY` expressions, aliases or ordinals, `HAVING`, `COUNT(*)`, `COUNT(expr)`, `APPROX_COUNT_DISTINCT`, `SUM`, `AVG`, `MIN`, `MAX`, `EVERY`/`BOOL_AND`, `BOOL_OR`, `VAR_POP`/`VAR_SAMP`/`STDDEV_POP`/`STDDEV_SAMP`, `CORR`, `COVAR_POP`/`COVAR_SAMP`, the `REGR_` functions, `LISTAGG`/`STRING_AGG`, `PERCENTILE_CONT`/`PERCENTILE_DISC`/`MEDIAN`/`MODE`, including `DISTINCT` arguments, `FILTER (WHERE ...)` and arithmetic on aggregate results |
 | Ordering | Multi-key `ORDER BY` with expressions, output names or one-based ordinals, `ASC`/`DESC`, `NULLS FIRST`/`NULLS LAST` |
 | Windows | Ranking, offset, value and aggregate window functions, `PARTITION BY`, `ROWS`/`RANGE`/`GROUPS` frames with `EXCLUDE`, named `WINDOW` definitions, `QUALIFY` |
 | Expressions | Parentheses, unary `+`/`-`, `+ - * /`, `= <> != < <= > >=`, `AND OR NOT`, `IS [NOT] NULL` |

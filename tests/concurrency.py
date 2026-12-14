@@ -26,7 +26,7 @@ DB_OK, DB_ROW, DB_DONE = 0, 1, 2
 
 
 class Text(ctypes.Structure):
-    _fields_ = [("data", ctypes.c_char_p), ("size", ctypes.c_size_t)]
+    _fields_ = [("data", ctypes.c_void_p), ("size", ctypes.c_size_t)]
 
 
 class Vector(ctypes.Structure):
@@ -109,7 +109,7 @@ class Database:
                         elif v.integers:
                             row.append(v.integers[r])
                         else:
-                            row.append(v.texts[r].data.decode())
+                            row.append(ctypes.string_at(v.texts[r].data, v.texts[r].size).decode())
                     rows.append(tuple(row))
             return rows
         finally:

@@ -394,6 +394,115 @@ def holding(psycopg, server):
     b.close()
 
 
+def deadlock_policies(psycopg, server):
+    """deadlock_policy: no_wait fails a conflict at once (55P03);
+    wait_die lets an older block wait and fails a younger (40P01);
+    wound_wait lets an older block doom the younger holder (40001) and go
+    on, and a younger wait. concurrency_control optimistic: the first
+    block to commit a row wins."""
+    a = psycopg.connect(server.dsn(), autocommit=True)
+    b = psycopg.connect(server.dsn(), autocommit=True)
+    a.execute("CREATE TABLE dp (id INTEGER PRIMARY KEY, v INTEGER)")
+    a.execute("INSERT INTO dp VALUES (1, 0), (2, 0)")
+
+    def fails(conn, sql):
+        try:
+            conn.execute(sql)
+        except psycopg.Error as e:
+            return e.sqlstate
+        return None
+
+    b.execute("SET deadlock_policy = no_wait")
+    a.execute("BEGIN")
+    a.execute("UPDATE dp SET v = v + 1 WHERE id = 1")
+    b.execute("BEGIN")
+    check(fails(b, "UPDATE dp SET v = v + 1 WHERE id = 1"), "55P03", "no_wait fails at once")
+    b.execute("ROLLBACK")
+    a.execute("COMMIT")
+    for conn in (a, b):
+        conn.execute("SET deadlock_policy = wait_die")
+    a.execute("BEGIN")
+    a.execute("UPDATE dp SET v = v + 1 WHERE id = 1")
+    b.execute("BEGIN")
+    b.execute("UPDATE dp SET v = v + 1 WHERE id = 2")
+    check(fails(b, "UPDATE dp SET v = v + 1 WHERE id = 1"), "40P01", "a younger dies")
+    b.execute("ROLLBACK")
+    b.execute("BEGIN")
+    b.execute("UPDATE dp SET v = v + 1 WHERE id = 2")
+    done = []
+
+    def older():
+        a.execute("UPDATE dp SET v = v + 1 WHERE id = 2")
+        done.append(1)
+
+    t = threading.Thread(target=older)
+    t.start()
+    time.sleep(0.3)
+    check(done, [], "an older waits")
+    b.execute("COMMIT")
+    t.join(10)
+    check(done, [1], "and goes on")
+    a.execute("COMMIT")
+    check(a.execute("SELECT v FROM dp ORDER BY id").fetchall(), [(2,), (2,)], "wait_die's commits")
+    for conn in (a, b):
+        conn.execute("SET deadlock_policy = wound_wait")
+    a.execute("BEGIN")
+    a.execute("UPDATE dp SET v = v + 1 WHERE id = 1")
+    b.execute("BEGIN")
+    b.execute("UPDATE dp SET v = v + 10 WHERE id = 2")
+    check(fails(a, "UPDATE dp SET v = v + 1 WHERE id = 2"), None, "an older wounds the younger and goes on")
+    a.execute("COMMIT")
+    check(fails(b, "SELECT 1"), "40001", "the wounded block can only roll back")
+    b.execute("ROLLBACK")
+    check(b.execute("SELECT v FROM dp ORDER BY id").fetchall(), [(3,), (3,)], "the wounded block's change is gone")
+    # concurrency_control optimistic: the first to commit wins.
+    for conn in (a, b):
+        conn.execute("SET concurrency_control = optimistic")
+        conn.execute("SET deadlock_policy = detect")
+    a.execute("BEGIN")
+    a.execute("UPDATE dp SET v = 100 WHERE id = 1")
+    b.execute("BEGIN")
+    b.execute("UPDATE dp SET v = 200 WHERE id = 1")
+    b.execute("COMMIT")
+    check(fails(a, "COMMIT"), "40001", "the later committer fails")
+    check(a.execute("SELECT v FROM dp WHERE id = 1").fetchone(), (200,), "the first committer's row")
+    # lock_timeout: a wait longer than it fails the statement (55P03), its
+    # block goes on (a savepoint keeps it usable); a shorter wait does not.
+    for conn in (a, b):
+        conn.execute("SET concurrency_control = pessimistic")
+    a.execute("BEGIN")
+    a.execute("UPDATE dp SET v = 300 WHERE id = 1")
+    b.execute("SET lock_timeout = 200")
+    check(b.execute("SHOW lock_timeout").fetchone(), ("200",), "lock_timeout is a setting")
+    b.execute("BEGIN")
+    b.execute("SAVEPOINT s")
+    started = time.monotonic()
+    check(fails(b, "UPDATE dp SET v = 400 WHERE id = 1"), "55P03", "a wait past lock_timeout fails")
+    waited = time.monotonic() - started
+    check(0.15 <= waited < 3, True, "after about lock_timeout (%.3f s)" % waited)
+    b.execute("ROLLBACK TO SAVEPOINT s")
+    check(fails(b, "UPDATE dp SET v = v + 1 WHERE id = 2"), None, "its block goes on")
+    b.execute("COMMIT")
+    b.execute("SET lock_timeout = 5000")
+    done = []
+
+    def shorter():
+        b.execute("UPDATE dp SET v = 500 WHERE id = 1")
+        done.append(1)
+
+    t = threading.Thread(target=shorter)
+    t.start()
+    time.sleep(0.3)
+    check(done, [], "a statement waits within lock_timeout")
+    a.execute("COMMIT")
+    t.join(10)
+    check(done, [1], "and runs when the holder ends")
+    check(a.execute("SELECT v FROM dp ORDER BY id").fetchall(), [(500,), (4,)], "lock_timeout's commits")
+    b.execute("RESET lock_timeout")
+    a.close()
+    b.close()
+
+
 def resumed_query(psycopg, server):
     """A simple query of two statements whose second waits for another
     block: it resumes there once that block ends, the first not run
@@ -423,11 +532,12 @@ def resumed_query(psycopg, server):
     b.close()
 
 
-def transfers(psycopg, program, root):
+def transfers(psycopg, program, root, scheduler="pessimistic", policy="detect"):
     """Connections move money between accounts in blocks, side by side:
     deadlocks and serialization failures retry; the total holds, every
-    committed transfer is logged once, and a restart replays the same."""
-    directory = os.path.join(root, "transfers")
+    committed transfer is logged once, and a restart replays the same;
+    under each scheduler and deadlock policy."""
+    directory = os.path.join(root, "transfers-%s-%s" % (scheduler, policy))
     server = Server(program, directory)
     try:
         setup = psycopg.connect(server.dsn(), autocommit=True)
@@ -443,6 +553,8 @@ def transfers(psycopg, program, root):
         def worker(seed):
             rng = random.Random(seed)
             conn = psycopg.connect(server.dsn(), autocommit=True)
+            conn.execute("SET concurrency_control = '%s'" % scheduler)
+            conn.execute("SET deadlock_policy = '%s'" % policy)
             try:
                 for _ in range(60):
                     src, dst = rng.sample(range(1, 13), 2)
@@ -461,10 +573,11 @@ def transfers(psycopg, program, root):
                                 committed.append(n)
                             break
                         except psycopg.Error as e:
-                            if e.sqlstate not in ("40P01", "40001"):
+                            if e.sqlstate not in ("40P01", "40001", "55P03"):
                                 failures.append((e.sqlstate, str(e)))
                                 return
-                            conn.execute("ROLLBACK")
+                            if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+                                conn.execute("ROLLBACK")
                             with lock:
                                 retried[0] += 1
             finally:
@@ -830,6 +943,7 @@ def main():
                 sessions(psycopg, server)
                 drivers(psycopg, server)
                 holding(psycopg, server)
+                deadlock_policies(psycopg, server)
                 resumed_query(psycopg, server)
             psql_and_pgbench(server)
         finally:
@@ -838,6 +952,9 @@ def main():
             idle_timeout(psycopg, program)
             group_commit(psycopg, program, root)
             transfers(psycopg, program, root)
+            for scheduler, policy in (("optimistic", "detect"), ("adaptive", "wound_wait"),
+                                      ("pessimistic", "wait_die"), ("adaptive(hot=1)", "no_wait")):
+                transfers(psycopg, program, root, scheduler, policy)
             rewrites(psycopg, program, root)
             authentication(psycopg, program, root)
             catalog(psycopg, program, root)

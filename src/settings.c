@@ -20,6 +20,12 @@
 #ifndef DSADB_DEFAULT_STATEMENT_TIMEOUT
 #define DSADB_DEFAULT_STATEMENT_TIMEOUT 0
 #endif
+#ifndef DSADB_DEFAULT_LOCK_TIMEOUT
+#define DSADB_DEFAULT_LOCK_TIMEOUT 0
+#endif
+#ifndef DSADB_DEFAULT_HLL_PRECISION
+#define DSADB_DEFAULT_HLL_PRECISION 12
+#endif
 #ifndef DSADB_DEFAULT_COLUMNAR_SCANS
 #define DSADB_DEFAULT_COLUMNAR_SCANS 1
 #endif
@@ -51,11 +57,20 @@
 #define DSADB_DEFAULT_DISTINCT_MAP "swiss"
 #endif
 
+#ifndef DSADB_DEFAULT_CONCURRENCY_CONTROL
+#define DSADB_DEFAULT_CONCURRENCY_CONTROL "pessimistic"
+#endif
+#ifndef DSADB_DEFAULT_DEADLOCK_POLICY
+#define DSADB_DEFAULT_DEADLOCK_POLICY "detect"
+#endif
+
 #define SETTING_BOOL 0
 #define SETTING_INT 1
 #define SETTING_MAP 2              /* Any hash map's spec. */
 #define SETTING_ROOM_MAP 3         /* A map whose reserve promises the room. */
 #define SETTING_ORDER 4            /* An ordered view's spec. */
+#define SETTING_SCHEDULER 5        /* concurrency_control's. */
+#define SETTING_DEADLOCK 6         /* deadlock_policy's. */
 
 typedef struct setting_def {
     const char *name;
@@ -103,19 +118,42 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "the hash map GROUP BY gathers its groups in: any map kind", DSADB_DEFAULT_GROUP_MAP },
     { "distinct_map", SETTING_MAP, 0, 0, 0,
       "the hash map DISTINCT, set operations and DISTINCT aggregates keep the rows seen in: any map kind",
-      DSADB_DEFAULT_DISTINCT_MAP }
+      DSADB_DEFAULT_DISTINCT_MAP },
+    { "concurrency_control", SETTING_SCHEDULER, 0, 0, 0,
+      "how this session's transactions keep the rows they wrote while others run: pessimistic (locks: "
+      "others wait), optimistic (no locks: the first to commit a row wins, the others fail with 40001) or "
+      "adaptive(hot, window) (locks on the rows that met conflicts lately, optimistic on the others)",
+      DSADB_DEFAULT_CONCURRENCY_CONTROL },
+    { "deadlock_policy", SETTING_DEADLOCK, 0, 0, 0,
+      "what a statement of this session does on a row another transaction locked: detect (waits; a wait-for "
+      "cycle fails with 40P01), no_wait (fails, 55P03), wait_die (an older transaction waits, a younger "
+      "fails with 40P01) or wound_wait (an older one dooms the younger holder and goes on, a younger waits)",
+      DSADB_DEFAULT_DEADLOCK_POLICY },
+    { "lock_timeout", SETTING_INT, 0, 86400000L, DSADB_DEFAULT_LOCK_TIMEOUT,
+      "milliseconds a statement of this session waits in the server for a row another transaction locked "
+      "before it fails (55P03); 0 waits until that transaction ends", NULL },
+    { "hll_precision", SETTING_INT, 4, 16, DSADB_DEFAULT_HLL_PRECISION,
+      "approx_count_distinct's HyperLogLog sketch (from DSA) keeps 2^hll_precision one-byte registers per "
+      "group in statements prepared from then on; its standard error is about 1.04 / sqrt(2^hll_precision): "
+      "12 (4 KiB) 1.6%, 16 (64 KiB) 0.4%",
+      NULL }
 };
 
 static int spec_kind(int kind)
 {
-    return kind == SETTING_MAP || kind == SETTING_ROOM_MAP || kind == SETTING_ORDER;
+    return kind == SETTING_MAP || kind == SETTING_ROOM_MAP || kind == SETTING_ORDER || kind == SETTING_SCHEDULER ||
+           kind == SETTING_DEADLOCK;
 }
 
 /* A spec's text as its setting reads it: 0 when it reads none. */
 static int spec_parse(const setting_def_t *d, const char *text, size_t size, long *out)
 {
     long spec;
-    if (d->kind == SETTING_ORDER) {
+    if (d->kind == SETTING_SCHEDULER) {
+        if (!db_scheduler_spec_parse(text, size, &spec)) return 0;
+    } else if (d->kind == SETTING_DEADLOCK) {
+        if (!db_deadlock_spec_parse(text, size, &spec)) return 0;
+    } else if (d->kind == SETTING_ORDER) {
         if (!db_order_spec_parse(text, size, &spec)) return 0;
     } else {
         if (!db_map_spec_parse(text, size, &spec)) return 0;
@@ -166,6 +204,16 @@ long db_setting_default(int which)
     return spec;
 }
 
+int db_deadlock_policy(db_t *db)
+{
+    return db ? DB_MAP_KIND(db->settings[DB_SETTING_DEADLOCK_POLICY]) : 0;
+}
+
+long db_lock_timeout(db_t *db)
+{
+    return db ? db->settings[DB_SETTING_LOCK_TIMEOUT] : 0;
+}
+
 int db_setting_is_spec(int which)
 {
     return spec_kind(settings[which].kind);
@@ -186,6 +234,8 @@ const char *db_setting_category(int which)
         return "Write-Ahead Log";
     case DB_SETTING_STATEMENT_TIMEOUT: return "Client Connection Defaults / Statement Behavior";
     case DB_SETTING_TRACK_STATEMENTS: return "Statistics / Cumulative Query and Index Statistics";
+    case DB_SETTING_CONCURRENCY_CONTROL: case DB_SETTING_DEADLOCK_POLICY: case DB_SETTING_LOCK_TIMEOUT:
+        return "Lock Management";
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:
     case DB_SETTING_DISTINCT_MAP:
         return "Query Tuning / Planner Method Configuration";
@@ -226,6 +276,14 @@ void db_setting_text(const db_t *db, int which, char *out, size_t room)
 {
     if (settings[which].kind == SETTING_ORDER) {
         db_order_spec_text(db->settings[which], out, room);
+        return;
+    }
+    if (settings[which].kind == SETTING_SCHEDULER) {
+        db_scheduler_spec_text(db->settings[which], out, room);
+        return;
+    }
+    if (settings[which].kind == SETTING_DEADLOCK) {
+        db_deadlock_spec_text(db->settings[which], out, room);
         return;
     }
     if (spec_kind(settings[which].kind)) {
@@ -271,8 +329,8 @@ db_status_t db_get_setting(db_t *db, const char *name, char *out, size_t size)
  * SET LOCAL changes nothing, as PostgreSQL's. */
 void db_setting_assign(db_t *db, int which, long value, int local)
 {
-    unsigned bit;
-    bit = 1u << which;
+    unsigned long bit;
+    bit = 1UL << which;
     if (!db->transaction) {
         if (!local) db->settings[which] = value;
         return;
@@ -291,7 +349,7 @@ void db_settings_end(db_t *db, int committed)
     int i;
     if (!db->settings_changed) return;
     for (i = 0; i < DB_SETTING_COUNT; i++)
-        if (db->settings_changed & (1u << i))
+        if (db->settings_changed & (1UL << i))
             db->settings[i] = committed ? db->settings_after[i] : db->settings_before[i];
     db->settings_changed = 0;
 }

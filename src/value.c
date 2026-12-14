@@ -20,6 +20,11 @@ db_status_t db_aggregate_type(db_t *db, db_aggregate_kind_t kind, int result,
         *out = kind <= AGG_HYPOTHETICAL_DENSE_RANK ? DB_BIGINT : DB_DOUBLE;
         return DB_OK;
     }
+    if (kind == AGG_APPROX_COUNT_DISTINCT) {
+        (void)result;
+        *out = DB_INTEGER;
+        return DB_OK;
+    }
     if (kind == AGG_ARRAY_AGG || kind == AGG_COLLECT) {
         if (db_is_collection(result) || result == DB_PAIR)
             return db_fail(db, DB_TYPE, offset, "a collection's elements cannot be collections");

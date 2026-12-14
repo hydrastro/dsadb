@@ -6212,7 +6212,7 @@ static int begin_implicit(db_t *db)
 {
     if (db->transaction) return 0;
     db->transaction = 1;
-    db->transaction_serial++;
+    db->txn_stamp = ++db->transaction_serial;
     db->pinned = db->doomed = 0;
     return 1;
 }
@@ -7781,7 +7781,9 @@ static int writes_rows(const db_stmt_t *stmt)
 static db_status_t doomed_statement(db_stmt_t *stmt)
 {
     db_t *db;
+    int reason;
     db = stmt->db;
+    reason = db->doomed;
     if (stmt->kind == ST_ROLLBACK) return DB_DONE;
     if (stmt->kind == ST_COMMIT) {
         db_undo_to(db, 0);
@@ -7792,6 +7794,12 @@ static db_status_t doomed_statement(db_stmt_t *stmt)
         db_settings_end(db, 0);
     }
     return db_fail_state(db, "40001", DB_CONSTRAINT, 0,
+                         reason == DB_DOOM_COMMITTED ?
+                         "could not serialize access due to concurrent update: another transaction committed a row "
+                         "this one wrote (concurrency_control); the transaction must roll back" :
+                         reason == DB_DOOM_WOUNDED ?
+                         "could not serialize access: an older transaction needed a row this one held "
+                         "(deadlock_policy wound_wait); the transaction must roll back" :
                          "could not serialize access due to concurrent update; the transaction must roll back");
 }
 

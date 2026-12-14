@@ -396,7 +396,8 @@ def spec_text(dsadb, rng, rounds):
     db.execute("CREATE INDEX i ON t (a) WITH (map = open(probe = double), order = ab(a = 3))")
     check(db.execute("SELECT map, ordered_view FROM dsadb_indexes WHERE indexname = 'i'"),
           [("open(probe=double)", "ab(a=3)")], "unquoted WITH")
-    check(len(db.execute("SELECT * FROM dsadb_structures")), len(MAPS) + len(ORDERS), "dsadb_structures")
+    check(len(db.execute("SELECT * FROM dsadb_structures WHERE family IN ('map', 'order')")), len(MAPS) + len(ORDERS),
+          "dsadb_structures")
     check(db.execute("SELECT name, parameters FROM dsadb_structures WHERE family = 'map' AND name = 'cuckoo'"),
           [("cuckoo", "ways=2..4, slots=1..8, stash=0..120")], "parameters")
     db.close()
@@ -478,6 +479,70 @@ def persistence(dsadb, cli, rng, rounds, work):
         db.close()
 
 
+def sketches(dsadb, rng):
+    """approx_count_distinct: DSA's HyperLogLog per group, 2^hll_precision
+    registers. Its estimates over random sets of random sizes stay within
+    five standard errors of COUNT(DISTINCT) (1.04 / sqrt(2^p), and linear
+    counting's below 2.5 * 2^p), their mean error near zero; NULLs and
+    duplicates count nothing, FILTER and GROUP BY (spilled or not) as for
+    COUNT; not a window function; hll_precision 4 to 16."""
+    db = dsadb.connect(memory_limit=1 << 30)
+    db.execute("CREATE TABLE h (id INTEGER PRIMARY KEY, g INTEGER, v BIGINT, s TEXT, d DOUBLE PRECISION)")
+    rows = []
+    for i in range(60000):
+        rows.append((i, rng.randrange(6), rng.randrange(1 << 40) if rng.random() < 0.9 else None,
+                     "w%d" % rng.randrange(3000), rng.randrange(20000) / 8.0))
+    db.executemany("INSERT INTO h VALUES (?, ?, ?, ?, ?)", rows)
+    for precision in (4, 8, 12, 16):
+        db.execute("SET hll_precision = %d" % precision)
+        m = 1 << precision
+        errors = []
+        for _ in range(12):
+            column = rng.choice(("v", "s", "d", "id", "v % 1000", "g * 1000 + id % 777"))
+            limit = rng.choice((10, 100, 1000, 5000, 60000))
+            # The precision is the one a statement was prepared with.
+            query = ("SELECT approx_count_distinct(%s), count(DISTINCT %s) FROM h WHERE id < %d /* p%d */"
+                     % (column, column, limit, precision))
+            (est, exact), = db.execute(query)
+            se = 1.04 / m ** 0.5
+            if exact and exact < 2.5 * m:
+                t = exact / m
+                se = min(se, (m * (2.718281828 ** t - t - 1)) ** 0.5 / exact)
+            # Five standard errors; 16 registers' estimates have a long
+            # right tail (several times the count, now and then).
+            bound = max(5 * se * exact, 2) if precision > 4 else 4 * exact + 16
+            check(abs(est - exact) <= bound, True, "%s: %d for %d (p=%d)" % (column, est, exact, precision))
+            if exact:
+                errors.append((est - exact) / exact)
+        check(abs(sum(errors) / len(errors)) < 3 * 1.04 / m ** 0.5, True, "mean error, p=%d" % precision)
+    db.execute("RESET hll_precision")
+    check(db.execute("SHOW hll_precision"), [("12",)], "hll_precision's default")
+    check(db.execute("SELECT approx_count_distinct(v) FROM h WHERE id < 0"), [(0,)], "no rows: 0")
+    check(db.execute("SELECT approx_count_distinct(NULL::INTEGER), approx_count_distinct(7), "
+                     "approx_count_distinct(7.0) FROM h"), [(0, 1, 1)], "NULLs and duplicates")
+    check(db.execute("SELECT approx_count_distinct(DISTINCT s) FILTER (WHERE g = 1) = "
+                     "approx_count_distinct(s) FILTER (WHERE g = 1) FROM h"), [(True,)], "DISTINCT and FILTER")
+    grouped = "SELECT id % 9000 AS k, approx_count_distinct(s), count(DISTINCT s) FROM h GROUP BY k ORDER BY k"
+    whole = db.execute(grouped)
+    # Linear counting: a group of n values is off only where two share a
+    # register (about n^2 / 2^13 of the groups at precision 12).
+    off = [abs(a - b) for _, a, b in whole]
+    check(max(off) <= 3 and sum(off) <= len(whole) // 50, True, "small groups count almost exactly")
+    rolled = db.execute("SELECT g, approx_count_distinct(s) FROM h GROUP BY ROLLUP (g) "
+                        "HAVING approx_count_distinct(s) > 100")
+    check(sorted(g for g, _ in rolled if g is not None), list(range(6)), "ROLLUP and HAVING: the groups")
+    check(max(rolled, key=lambda r: r[1])[0], None, "ROLLUP: the total counts the most")
+    for sql, state in (("SELECT approx_count_distinct(v) OVER () FROM h", "42601"),
+                       ("SET hll_precision = 3", "22023"), ("SET hll_precision = 17", "22023")):
+        try:
+            db.execute(sql)
+            got = None
+        except dsadb.Error as e:
+            got = e.sqlstate
+        check(got, state, sql)
+    db.close()
+
+
 def main():
     module, cli = sys.argv[1], sys.argv[2]
     rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 12
@@ -485,6 +550,7 @@ def main():
     dsadb = load(module)
     rng = random.Random(seed)
     spec_text(dsadb, rng, 300)
+    sketches(dsadb, rng)
     auto_conversion(dsadb, rng)
     workload(dsadb, rng, rounds)
     with tempfile.TemporaryDirectory() as work:

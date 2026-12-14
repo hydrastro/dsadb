@@ -421,6 +421,30 @@ int db_unique_same_key(const db_table_t *t, const db_value_t *a, const db_value_
     return 0;
 }
 
+/* The hashes of a row's keys (its primary key's, then each UNIQUE key's
+ * that has no NULL), each mixed with its key's place: rows with a key in
+ * common share a hash (concurrency.c's key holds look them up so). At
+ * most room; returns how many. */
+size_t db_unique_key_hashes(const db_table_t *t, const db_value_t *row, unsigned long *out, size_t room)
+{
+    db_value_t key[DB_MAX_COLUMNS];
+    db_key_t k;
+    size_t i, b, n;
+    unsigned long h;
+    n = 0;
+    if (t->primary != DB_NONE && n < room && db_primary_key(&row[t->primary], &k)) {
+        for (h = 2166136261UL, b = 0; b < sizeof(k.bytes); b++) h = ((h ^ k.bytes[b]) * 16777619UL) & 0xFFFFFFFFUL;
+        out[n++] = h;
+    }
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques) && n < room; i++) {
+        const db_unique_t *u;
+        u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (!unique_key(u, row, key)) continue;
+        out[n++] = (u->map.hash(key, u->map.user) * 0x9E3779B1UL + (unsigned long)(i + 1)) & 0xFFFFFFFFUL;
+    }
+    return n;
+}
+
 void db_unique_repoint(db_table_t *t, const db_value_t *row, size_t from, size_t to)
 {
     db_unique_t *u;

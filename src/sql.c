@@ -3975,6 +3975,7 @@ static db_expr_t *prefix(parser_t *p)
             expr->op = OP_AGG;
             if (strcmp(expr->name, "count") == 0) expr->aggregate = AGG_COUNT;
             else if (!strcmp(expr->name,"count_if")) expr->aggregate = AGG_COUNT_IF;
+            else if (!strcmp(expr->name, "approx_count_distinct")) expr->aggregate = AGG_APPROX_COUNT_DISTINCT;
             else if (!strcmp(expr->name, "avg")) expr->aggregate = AGG_AVG;
             else if (strcmp(expr->name, "sum") == 0) expr->aggregate = AGG_SUM;
             else if (strcmp(expr->name, "min") == 0 || !strcmp(expr->name, "any_value"))
@@ -4038,7 +4039,13 @@ static db_expr_t *prefix(parser_t *p)
                 expr->right = expression(p, 0);
                 expect(p, TK_RPAREN);
             }
-            if (p->status == DB_OK && keyword(p, "over")) over_clause(p, expr);
+            if (p->status == DB_OK && keyword(p, "over")) {
+                if (expr->aggregate == AGG_APPROX_COUNT_DISTINCT) {
+                    parse_fail(p, DB_SYNTAX, "approx_count_distinct is not a window function");
+                    return NULL;
+                }
+                over_clause(p, expr);
+            }
         }
     } else parse_fail(p, DB_SYNTAX, "expected expression");
     return expr;

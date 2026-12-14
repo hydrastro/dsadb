@@ -16,8 +16,9 @@ struct db_session {
     ds_vec_t prepared, cursors;
     /* Its transaction, parked: its changes out of the tables. */
     int transaction, read_only, doomed;
+    unsigned long txn_stamp;
     ds_vec_t journal, savepoints;
-    unsigned settings_changed;
+    unsigned long settings_changed; /* A bit per setting (32 at least). */
     long settings_before[DB_SETTING_COUNT], settings_after[DB_SETTING_COUNT];
     db_temporal_t version_time;
     int version_time_set;
@@ -101,6 +102,7 @@ static void save_transaction(db_t *db, db_session_t *s)
     s->transaction = db->transaction;
     s->read_only = db->read_only;
     s->doomed = db->doomed;
+    s->txn_stamp = db->txn_stamp;
     ds_vec_destroy(&s->journal);
     ds_vec_destroy(&s->savepoints);
     s->journal = db->journal;
@@ -122,6 +124,7 @@ static void load_transaction(db_t *db, db_session_t *s)
     db->transaction = s->transaction;
     db->read_only = s->read_only;
     db->doomed = s->doomed;
+    db->txn_stamp = s->txn_stamp;
     db->pinned = 0;
     ds_vec_destroy(&db->journal);
     ds_vec_destroy(&db->savepoints);
@@ -208,6 +211,41 @@ static void release(db_t *db, db_session_t *s)
     db_free(db, s->session_schema);
     db_free(db, s->login_user);
     db_free(db, s);
+}
+
+/* A parked transaction's journal (concurrency.c), NULL when it has none. */
+ds_vec_t *db_session_journal(db_session_t *s)
+{
+    return s && s->transaction ? &s->journal : NULL;
+}
+
+/* A parked transaction doomed (DB_DOOM_*): its changes dropped, its locks
+ * released; its next statement fails with 40001, until ROLLBACK. */
+void db_session_doom(db_t *db, db_session_t *s, int reason)
+{
+    if (!db || !s || !s->transaction || s->doomed || s == db->current_session ||
+        (!db->current_session && s == db->home_session))
+        return;
+    db_txn_doom_parked(db, s, &s->journal, &s->savepoints);
+    s->doomed = reason;
+}
+
+/* An older transaction's wound (deadlock_policy wound_wait), for the
+ * server: session's parked transaction is doomed. */
+db_status_t db_session_wound(db_t *db, db_session_t *session)
+{
+    if (!db || !session) return DB_ERROR;
+    db_session_doom(db, session, DB_DOOM_WOUNDED);
+    return DB_OK;
+}
+
+/* A transaction's age: the larger, the younger; 0 without one. The
+ * session NULL: the one running. */
+unsigned long db_transaction_stamp(db_t *db, const db_session_t *session)
+{
+    if (!db) return 0;
+    if (!session || session == db->current_session) return db->transaction ? db->txn_stamp : 0;
+    return session->transaction ? session->txn_stamp : 0;
 }
 
 int db_session_pinned(db_t *db)

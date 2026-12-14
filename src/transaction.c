@@ -162,6 +162,8 @@ db_status_t db_finish_transaction(db_t *db)
         status = db_live_commit(db);
         if (status != DB_OK) return status;
     }
+    /* Committed: parked transactions that wrote its rows unlocked lose. */
+    db_txn_committed(db);
     /* Temporary tables that empty at COMMIT and still exist. Only rows
      * this transaction wrote can be in them. */
     n = 0;
@@ -198,7 +200,7 @@ db_status_t db_finish_transaction(db_t *db)
 static void chain(db_t *db, int read_only)
 {
     db->transaction = 1;
-    db->transaction_serial++;
+    db->txn_stamp = ++db->transaction_serial;
     db->read_only = read_only;
     db->pinned = db->doomed = 0;
 }
@@ -221,7 +223,7 @@ db_status_t db_control(db_stmt_t *stmt)
     if (stmt->kind == ST_BEGIN) {
         if (db->transaction) return db_fail(db, DB_STATE, 0, "transaction already active");
         db->transaction = 1;
-        db->transaction_serial++;
+        db->txn_stamp = ++db->transaction_serial;
         db->doomed = 0;
         /* REPEATABLE READ and SERIALIZABLE see no other session's commit:
          * the transaction keeps the database (concurrency.c). */

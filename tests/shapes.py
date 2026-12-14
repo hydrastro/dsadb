@@ -124,7 +124,13 @@ def setup(conn, rng):
 
 
 def main():
-    import psycopg
+    try:
+        import psycopg
+    except ImportError:
+        # The comparison talks to two servers as a driver would; without
+        # psycopg (a Nix build's check phase) there is nothing to drive.
+        print("shapes: skipped (psycopg missing)")
+        return
     program = os.path.abspath(sys.argv[1])
     count = int(sys.argv[2]) if len(sys.argv) > 2 else 3000
     shaped = Server(program)

@@ -1603,21 +1603,40 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
             "rebalancing deferred to readers when asked",
             "no ordered view: ranges, ORDER BY and MIN/MAX read the table; equality still uses the map"
         };
+        static const char *const scheduler_notes[DB_CC_KINDS] = {
+            "a transaction locks every row it wrote while others run: they wait for it (strict two-phase "
+            "locking of writes, the default)",
+            "no locks: whoever commits a row first wins, the others that wrote it fail with 40001 (Kung and "
+            "Robinson's validation, done forward at commit)",
+            "locks on the rows that met `hot` conflicts within the last `window` x 256 commits, optimistic on "
+            "the others (Wang and Kimura's mostly optimistic concurrency control)"
+        };
+        static const char *const deadlock_notes[DB_DEADLOCK_KINDS] = {
+            "a statement waits for the holder; one whose waits form a cycle fails with 40P01 (the default)",
+            "a statement never waits: a locked row fails it with 55P03",
+            "an older transaction waits for a younger, a younger fails with 40P01 (Rosenkrantz, Stearns and "
+            "Lewis)",
+            "an older transaction dooms the younger holder (40001) and goes on, a younger waits (Rosenkrantz, "
+            "Stearns and Lewis)"
+        };
+        static const char *const families[4] = {"map", "order", "scheduler", "deadlock"};
         int family, k;
-        for (family = 0; family < 2 && status == DB_OK; family++)
+        for (family = 0; family < 4 && status == DB_OK; family++)
             for (k = 0; status == DB_OK; k++) {
                 const char *name;
                 char parameters[200];
                 if (!db_spec_choice(family, k, &name, parameters, sizeof(parameters))) break;
                 nulls(v, 5);
-                v[0] = text(family ? "order" : "map");
+                v[0] = text(families[family]);
                 v[1] = text(name);
                 if (parameters[0]) v[2] = text(parameters);
-                v[3] = text(family ? "index_order; CREATE INDEX ... WITH (order = ...)" :
+                v[3] = text(family == 3 ? "deadlock_policy" : family == 2 ? "concurrency_control" :
+                            family ? "index_order; CREATE INDEX ... WITH (order = ...)" :
                             db_map_spec_reserves(DB_MAP_SPEC(k, 0, 0, 0)) ?
                             "unique_map, index_map, join_map, group_map, distinct_map; CREATE INDEX ... WITH "
                             "(map = ...)" : "join_map, group_map, distinct_map");
-                v[4] = text(family ? order_notes[k] : map_notes[k]);
+                v[4] = text(family == 3 ? deadlock_notes[k] : family == 2 ? scheduler_notes[k] :
+                            family ? order_notes[k] : map_notes[k]);
                 status = db_info_append(db, view, v);
             }
         return status;

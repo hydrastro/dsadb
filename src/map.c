@@ -61,8 +61,26 @@ static const param_t order_params[DB_ORDER_KINDS][3] = {
     {{NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}}
 };
 
+/* The schedulers concurrency_control chooses (concurrency.c), and the
+ * ways deadlock_policy keeps waiting transactions from deadlocking. */
+static const char *const scheduler_kinds[DB_CC_KINDS] = {"pessimistic", "optimistic", "adaptive"};
+static const param_t scheduler_params[DB_CC_KINDS][3] = {
+    {{NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}},
+    {{NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}},
+    {{"hot", NULL, 1, 120, 0}, {"window", NULL, 1, 120, 0}, {NULL, NULL, 0, 0, 0}}
+};
+static const char *const deadlock_kinds[DB_DEADLOCK_KINDS] = {"detect", "no_wait", "wait_die", "wound_wait"};
+static const param_t deadlock_params[DB_DEADLOCK_KINDS][3] = {
+    {{NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}},
+    {{NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}},
+    {{NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}},
+    {{NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}}
+};
+
 static const family_t maps = {kinds, DB_MAP_KINDS, map_params};
 static const family_t orders = {order_kinds, DB_ORDER_KINDS, order_params};
+static const family_t schedulers = {scheduler_kinds, DB_CC_KINDS, scheduler_params};
+static const family_t deadlocks = {deadlock_kinds, DB_DEADLOCK_KINDS, deadlock_params};
 
 const char *db_map_kind_name(int kind)
 {
@@ -240,14 +258,35 @@ void db_order_spec_text(long spec, char *out, size_t room)
     spec_text(&orders, spec, out, room);
 }
 
+int db_scheduler_spec_parse(const char *text, size_t size, long *out)
+{
+    return spec_parse(&schedulers, text, size, out);
+}
+
+void db_scheduler_spec_text(long spec, char *out, size_t room)
+{
+    spec_text(&schedulers, spec, out, room);
+}
+
+int db_deadlock_spec_parse(const char *text, size_t size, long *out)
+{
+    return spec_parse(&deadlocks, text, size, out);
+}
+
+void db_deadlock_spec_text(long spec, char *out, size_t room)
+{
+    spec_text(&deadlocks, spec, out, room);
+}
+
 /* The choices, for dsadb_structures: kind i of a family (0 maps, 1
- * orders), its name and its parameters' text; 0 past the last. */
+ * orders, 2 schedulers, 3 deadlock policies), its name and its
+ * parameters' text; 0 past the last. */
 int db_spec_choice(int family, int i, const char **name, char *parameters, size_t room)
 {
     const family_t *f;
     int k, w;
     char text[200];
-    f = family ? &orders : &maps;
+    f = family == 3 ? &deadlocks : family == 2 ? &schedulers : family ? &orders : &maps;
     if (i < 0 || i >= f->count) return 0;
     *name = f->kinds[i];
     text[0] = '\0';

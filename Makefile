@@ -103,6 +103,7 @@ test-python: all $(PYTHON_MODULE)
 	$(PYTHON) tests/key_order.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/columnar.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/concurrency.py $(abspath $(BUILD_DIR)/libdsadb.so)
+	$(PYTHON) tests/schedulers.py $(abspath $(BUILD_DIR)/libdsadb.so) 30
 	$(PYTHON) tests/logins.py $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/evaluation.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/paged_probes.py $(abspath $(PYTHON_MODULE))

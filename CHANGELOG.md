@@ -1,3 +1,51 @@
+# 1.9.0 — Choose your scheduler, approx_count_distinct, lock_timeout
+
+- `concurrency_control`, per session: `pessimistic` (the default, as
+  before: a parked transaction locks the rows it wrote and holds their
+  keys, others wait), `optimistic` (no locks or holds: the first to
+  commit a row wins, its commit dooms the parked transactions that wrote
+  it, 40001; a transaction coming back checks that its rows are the
+  versions it replaced and locked by no one), `adaptive(hot, window)`
+  (locks the rows that met `hot` conflicts within `window` × 256
+  commits, their heat a count-min sketch from DSA halved every window;
+  optimistic on the others: Wang and Kimura's MOCC). Locks are honoured
+  whatever the scheduler, so sessions can mix them.
+- `deadlock_policy`, per session: `detect` (as before: a wait that closes
+  a cycle fails with 40P01), `no_wait` (55P03 at once), `wait_die` and
+  `wound_wait` (by the transactions' ages: a younger one fails, 40P01, or
+  an older one dooms the younger holder, 40001, and goes on).
+  `db_transaction_stamp`, `db_session_wound`, `db_deadlock_policy`.
+- `lock_timeout` (PostgreSQL's setting): a statement that waits in the
+  server for a locked row longer fails with 55P03 ("canceling statement
+  due to lock timeout"); the server's poll wakes for the deadline.
+- `approx_count_distinct(x)`: a HyperLogLog sketch from DSA per group,
+  2^`hll_precision` registers (4 to 16, 12 by default: 4 KiB, 1.6%
+  error) kept in the group's state beside the slot; NULLs, DISTINCT,
+  FILTER, GROUP BY, ROLLUP and HAVING as for COUNT. Its estimates over
+  random sets stay within five standard errors of COUNT(DISTINCT), their
+  mean error near zero (tests/structures.py). A million distinct BIGINTs:
+  67 ms against COUNT(DISTINCT)'s 1,049 ms.
+- pgbench against PostgreSQL 16, 1 / 4 / 16 clients: TPC-B 3,112 / 5,821
+  / 4,624 against 2,352 / 3,868 / 2,707; select-only 28,369 / 90,266 /
+  133,758 against 19,394 / 109,954 / 79,101 (four clients still
+  PostgreSQL's: one thread serves every connection). Under adaptive TPC-B
+  ran 3,238 / 5,603 / 4,707, under optimistic 3,158 / 3,006 / 1,418.
+- The pessimistic check of a statement's rows against the key holds of
+  parked transactions looks the keys up by hash when both are many: four
+  sessions inserting 50 rows a statement beside 200 parked rows each,
+  1,860 statements a second before, 8,639 now (optimistic 13,491).
+- dsadb_structures lists the schedulers and deadlock policies; SHOW,
+  `pg_settings` (category Lock Management) and `--set` take them.
+- `tests/shapes.py` skips without psycopg, as `tests/server.py` does: the
+  Nix build's checks (no psycopg there) failed on it since 1.6.0.
+- `tests/schedulers.py`: fixed cases of each scheduler, then random
+  sessions with random schedulers moving amounts and counting commits:
+  the committed sum stays zero, no increment is lost, reopening gives the
+  same rows; `tests/server.py`: each deadlock policy, and concurrent
+  transfers under four scheduler and policy pairs; `test_db.c`: parks,
+  commits and returns under allocation failures. The concurrency tests
+  read text values by their length.
+
 # 1.8.0 — Choose your structures
 
 - Every hash map the engine builds is one of DSA's seven, with its own

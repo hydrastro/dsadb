@@ -1322,6 +1322,45 @@ static db_average_t *average_state(const db_aggregate_t *agg, db_value_t *slot)
     return (db_average_t *)((unsigned char *)slot + agg->average_offset);
 }
 
+/* APPROX_COUNT_DISTINCT's sketch over its registers beside the slot. */
+static void sketch_view(const db_aggregate_t *agg, db_value_t *slot, ds_hll_t *hll)
+{
+    hll->registers = (unsigned char *)average_state(agg, slot);
+    hll->precision = agg->precision;
+    hll->count = (size_t)1 << agg->precision;
+    hll->context = NULL;
+    hll->fixed = true;
+}
+
+/* A value into the sketch: its hash as equal values share it (1 and 1.0
+ * too, as COUNT(DISTINCT) compares them), its 32 bits mixed (MurmurHash3's
+ * finalizer), as the registers need every bit random. */
+static void sketch_add(const db_aggregate_t *agg, db_value_t *slot, const db_value_t *value)
+{
+    ds_hll_t hll;
+    unsigned long h;
+    h = db_tuple_hash(value, 1);
+    h = (h ^ ((h >> 16) >> 16)) & 0xffffffffUL;
+    h ^= h >> 16;
+    h = (h * 0x85ebca6bUL) & 0xffffffffUL;
+    h ^= h >> 13;
+    h = (h * 0xc2b2ae35UL) & 0xffffffffUL;
+    h ^= h >> 16;
+    sketch_view(agg, slot, &hll);
+    ds_hll_add_hash(&hll, h);
+}
+
+static void sketch_result(const db_aggregate_t *agg, db_value_t *slot)
+{
+    ds_hll_t hll;
+    double estimate;
+    sketch_view(agg, slot, &hll);
+    estimate = ds_hll_estimate(&hll);
+    db_value_clear(slot);
+    slot->type = DB_INTEGER;
+    slot->u.basic.integer = (long)(estimate + 0.5);
+}
+
 static void finish_averages(db_stmt_t *s, db_value_t *state)
 {
     db_aggregate_t *agg;
@@ -1329,6 +1368,7 @@ static void finish_averages(db_stmt_t *s, db_value_t *state)
     if (!s->has_average) return;
     for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        if (DB_SKETCH_STATE(agg->kind)) sketch_result(agg, &state[i]);
         if (DB_AVERAGE_STATE(agg->kind)) {
             db_aggregate_result(agg->kind, average_state(agg, &state[i]), &state[i]);
             /* AVG of intervals averages their months or seconds. */
@@ -1346,7 +1386,9 @@ static void init_aggregates(db_stmt_t *s, db_value_t *state)
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
         db_value_clear(&state[i]);
         if (DB_AVERAGE_STATE(agg->kind)) memset(average_state(agg, &state[i]), 0, sizeof(db_average_t));
-        if (agg->kind == AGG_COUNT || agg->kind == AGG_COUNT_IF) state[i].type = DB_INTEGER;
+        if (DB_SKETCH_STATE(agg->kind)) memset(average_state(agg, &state[i]), 0, (size_t)1 << agg->precision);
+        if (agg->kind == AGG_COUNT || agg->kind == AGG_COUNT_IF || DB_SKETCH_STATE(agg->kind))
+            state[i].type = DB_INTEGER;
     }
 }
 
@@ -1405,6 +1447,10 @@ db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, 
         if (state->type == DB_NULL ||
             (agg->kind == AGG_MIN ? value.u.basic.integer < state->u.basic.integer :
                                     value.u.basic.integer > state->u.basic.integer)) *state = value;
+        return DB_OK;
+    }
+    if (DB_SKETCH_STATE(agg->kind)) {
+        sketch_add(agg, state, &value);
         return DB_OK;
     }
     if (agg->kind == AGG_AVG)

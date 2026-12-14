@@ -490,6 +490,7 @@ typedef struct client {
      * transaction (a row it locked) leaves its message unread (busy) until
      * that transaction ends; a simple query resumes at the statement. */
     struct client *waits_for;
+    long wait_deadline;             /* lock_timeout: when the waiting statement fails (now_ms); 0 never. */
     int in_transaction, busy, implicit_open;
     size_t resume;                  /* A simple query's statement offset + 1. */
     /* Simple queries prepared by shape: their integer and string literals
@@ -1826,6 +1827,14 @@ static int use_session(server_t *s, client_t *c)
     return db_session_use(s->db, c->session) == DB_OK;
 }
 
+/* Milliseconds of a clock that only goes forward. */
+static long now_ms(void)
+{
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) return (long)time(NULL) * 1000L;
+    return (long)t.tv_sec * 1000L + (long)(t.tv_nsec / 1000000L);
+}
+
 /* A transaction ended (or its connection did): who waited for it runs. */
 static void wake_waiters(server_t *s, client_t *c)
 {
@@ -1846,10 +1855,42 @@ static int must_wait(server_t *s, client_t *c)
     db_session_t *holder;
     client_t *h, *k;
     size_t steps, count;
+    int policy;
     holder = db_lock_holder(s->db);
     if (!holder) return 0;
     for (h = s->clients; h && h->session != holder; h = h->next) continue;
     if (!h || h == c) return 0;
+    policy = db_deadlock_policy(s->db);
+    if (policy == 1) {
+        /* no_wait: as FOR UPDATE NOWAIT, for every row. */
+        send_error_fields(c, "ERROR", "55P03", "could not obtain lock on row: another transaction holds it "
+                          "(deadlock_policy no_wait)", 0);
+        return -1;
+    }
+    if (policy == 2 || policy == 3) {
+        /* Rosenkrantz, Stearns and Lewis: by age, so that no cycle of
+         * waits can form. A statement outside a transaction block is the
+         * youngest. */
+        unsigned long mine, theirs;
+        int older;
+        mine = db_transaction_stamp(s->db, NULL);
+        theirs = db_transaction_stamp(s->db, holder);
+        older = mine && theirs && mine < theirs;
+        if (policy == 2 && !older) {
+            send_error_fields(c, "ERROR", "40P01", "deadlock prevented: a younger transaction does not wait for "
+                              "an older one (deadlock_policy wait_die)", 0);
+            return -1;
+        }
+        if (policy == 3 && older && h != s->owner) {
+            /* The younger holder is doomed; this statement runs again now. */
+            (void)db_session_wound(s->db, holder);
+            wake_waiters(s, h);
+            c->busy = 1;
+            s->woken = 1;
+            if (s->options.verbose) fprintf(stderr, "dsadb: connection %ld wounds connection %ld\n", c->pid, h->pid);
+            return 1;
+        }
+    }
     for (count = 0, k = s->clients; k; k = k->next) count++;
     /* Waits for one that waits, at the end, for this one: a deadlock. */
     for (k = h, steps = 0; k && steps <= count; k = k->waits_for, steps++)
@@ -1862,6 +1903,14 @@ static int must_wait(server_t *s, client_t *c)
         send_error_fields(c, "ERROR", "40P01", "deadlock detected", 0);
         return -1;
     }
+    /* lock_timeout: the wait's deadline is set when it starts, and kept
+     * while the statement runs again and waits again. */
+    if (c->wait_deadline && now_ms() >= c->wait_deadline) {
+        c->wait_deadline = 0;
+        send_error_fields(c, "ERROR", "55P03", "canceling statement due to lock timeout", 0);
+        return -1;
+    }
+    if (!c->wait_deadline && db_lock_timeout(s->db) > 0) c->wait_deadline = now_ms() + db_lock_timeout(s->db);
     c->waits_for = h;
     c->busy = 1;
     if (s->options.verbose) fprintf(stderr, "dsadb: connection %ld waits for connection %ld\n", c->pid, h->pid);
@@ -3534,6 +3583,7 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
             if (!db_sync_owed(s->db)) release_held(c);
             return 1;
         }
+        c->wait_deadline = 0;
         /* With no sync owed, a reply needs no wait. */
         if (!db_sync_owed(s->db)) release_held(c);
     }
@@ -3788,7 +3838,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
     while (!stopping) {
         client_t *c, **at;
         size_t n;
-        int pending, budget;
+        int pending, budget, wait_ms;
         /* The round: every connection's complete messages, the database's
          * holder alone while there is one. */
         pending = 0;
@@ -3890,9 +3940,21 @@ int db_serve(db_t *db, const db_server_options_t *options)
         for (c = server.clients; c && !pending; c = c->next)
             if (c->login_pending && !c->closing && !(server.owner && server.owner != c) && !server.draining)
                 pending = 1;
+        /* lock_timeout: a wait past its deadline runs its statement
+         * again, which fails; the poll wakes for the next deadline. */
+        wait_ms = 1000;
+        for (c = server.clients; c; c = c->next)
+            if (c->waits_for && c->wait_deadline) {
+                long left;
+                left = c->wait_deadline - now_ms();
+                if (left <= 0) {
+                    c->waits_for = NULL;
+                    server.woken = 1;
+                } else if (left < wait_ms) wait_ms = (int)left;
+            }
         if (server.woken) pending = 1;
         server.woken = 0;
-        if (poll(fds, (nfds_t)n, pending ? 0 : 1000) < 0 && errno != EINTR) break;
+        if (poll(fds, (nfds_t)n, pending ? 0 : wait_ms) < 0 && errno != EINTR) break;
         n = (size_t)server.listener_count;
         for (c = server.clients; c; c = c->next, n++) {
             if (fds[n].revents & (POLLIN | POLLHUP | POLLERR))

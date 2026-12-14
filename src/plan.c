@@ -316,6 +316,7 @@ static db_status_t bind_aggregate(db_stmt_t *s, db_expr_t *expr, size_t depth)
     db_status_t status;
     aggregate.average_offset = 0;
     aggregate.kind = expr->aggregate;
+    aggregate.precision = (unsigned int)s->db->settings[DB_SETTING_HLL_PRECISION];
     aggregate.distinct = expr->distinct && (aggregate.kind == AGG_COUNT_IF || aggregate.kind == AGG_COUNT || aggregate.kind == AGG_SUM ||
                         DB_AVERAGE_STATE(aggregate.kind) || aggregate.kind == AGG_BIT_XOR);
     aggregate.seen = NULL;
@@ -5067,6 +5068,11 @@ db_status_t db_compile(db_stmt_t *s)
                 s->has_average = 1;
                 agg->average_offset = s->aggregate_state_bytes - i * sizeof(db_value_t);
                 s->aggregate_state_bytes += sizeof(db_average_t);
+            } else if (DB_SKETCH_STATE(agg->kind)) {
+                /* 2^precision bytes, at least 16: what follows stays aligned. */
+                s->has_average = 1;
+                agg->average_offset = s->aggregate_state_bytes - i * sizeof(db_value_t);
+                s->aggregate_state_bytes += (size_t)1 << agg->precision;
             }
         }
     }

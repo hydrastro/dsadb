@@ -5562,6 +5562,99 @@ static void test_indexes(void)
 /* Every structure a setting or CREATE INDEX can choose, under allocation
  * failures: each statement fails cleanly or succeeds, leaks nothing, and
  * leaves the indexes whole; the results match the default structures'. */
+/* One statement under the fault allocator's current setting: its status. */
+static db_status_t run_status(db_t *db, const char *sql)
+{
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    s = NULL;
+    status = db_prepare(db, sql, &s);
+    if (status == DB_OK) status = db_execute(s);
+    if (status == DB_OK) {
+        while ((status = db_next(s, &b)) == DB_ROW) {}
+        if (status == DB_DONE) status = DB_OK;
+    }
+    db_finalize(s);
+    return status;
+}
+
+/* The schedulers (concurrency.c) under allocation failures: two sessions
+ * park, write the same rows and keys, commit and return, an allocation
+ * failing anywhere on the way; every statement fails cleanly or does its
+ * work, the database stays whole, and nothing leaks. */
+static void test_scheduler_faults(void)
+{
+    static const char *const modes[] = {
+        "SET concurrency_control = pessimistic", "SET concurrency_control = optimistic",
+        "SET concurrency_control = 'adaptive(hot=1)'"
+    };
+    static const char *const steps[] = {
+        "BEGIN", "UPDATE acct SET v = v + 1 WHERE id <= 30",
+        "INSERT INTO acct SELECT x, 'n' || CAST(x AS TEXT), 0 FROM generate_series(1000, 1060) AS s(x)",
+        "*b", "BEGIN", "UPDATE acct SET v = v + 1 WHERE id BETWEEN 20 AND 50",
+        "INSERT INTO acct SELECT x, 'n' || CAST(x AS TEXT), 0 FROM generate_series(1050, 1100) AS s(x)",
+        "INSERT INTO acct SELECT x, 'm' || CAST(x AS TEXT), 0 FROM generate_series(2000, 2040) AS s(x)",
+        "COMMIT", "*a", "UPDATE acct SET v = v + 1 WHERE id = 1", "COMMIT"
+    };
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_session_t *a, *b;
+    size_t m, i, nth, failures;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE acct(id INT PRIMARY KEY, k TEXT UNIQUE, v INT)");
+    execute(db, "INSERT INTO acct SELECT x, 'k' || CAST(x AS TEXT), 0 FROM generate_series(1, 100) AS s(x)");
+    CHECK(db_session_new(db, &a) == DB_OK && db_session_new(db, &b) == DB_OK);
+    failures = 0;
+    for (m = 0; m < sizeof(modes) / sizeof(*modes); m++) {
+        CHECK(db_session_use(db, a) == DB_OK);
+        execute(db, modes[m]);
+        CHECK(db_session_use(db, b) == DB_OK);
+        execute(db, modes[m]);
+        for (nth = 1; nth < 4000; nth += 1 + nth / 16) {
+            size_t calls;
+            db_status_t status;
+            fault.calls = 0;
+            fault.fail_at = nth;
+            CHECK(db_session_use(db, a) == DB_OK || db_last_error(db)->code == DB_NOMEM);
+            for (i = 0; i < sizeof(steps) / sizeof(*steps); i++) {
+                if (steps[i][0] == '*') {
+                    status = db_session_use(db, steps[i][1] == 'a' ? a : b);
+                    CHECK(status == DB_OK || status == DB_NOMEM || status == DB_BUSY);
+                    continue;
+                }
+                status = run_status(db, steps[i]);
+                CHECK(status == DB_OK || status == DB_NOMEM || status == DB_BUSY || status == DB_CONSTRAINT ||
+                      status == DB_STATE);
+            }
+            calls = fault.calls;
+            fault.fail_at = 0;
+            /* Whatever is still open ends. */
+            for (i = 0; i < 2; i++) {
+                CHECK(db_session_use(db, i ? b : a) == DB_OK);
+                (void)run_status(db, "ROLLBACK");
+            }
+            CHECK(db_session_use(db, NULL) == DB_OK);
+            CHECK(db_integrity_check(db) == DB_OK);
+            execute(db, "DELETE FROM acct WHERE id >= 1000");
+            if (calls < nth) break;
+            failures++;
+        }
+        CHECK(nth < 4000);
+    }
+    CHECK(db_session_use(db, NULL) == DB_OK);
+    CHECK(db_session_free(db, a) == DB_OK && db_session_free(db, b) == DB_OK);
+    CHECK(db_integrity_check(db) == DB_OK);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("scheduler allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
 static void test_index_structures(void)
 {
     static const char *const orders[] = {
@@ -7944,6 +8037,7 @@ int main(void)
     test_indexes();
     test_sql_extras();
     test_index_structures();
+    test_scheduler_faults();
     test_deferred_constraints();
     test_regex();
     test_search_cycle();

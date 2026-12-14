@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "1.8.0"
+#define DB_VERSION "1.9.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -264,6 +264,19 @@ int db_compaction_due(db_t *db);
 db_status_t db_compact(db_t *db);
 /* The current session's transaction cannot park (see above); 0 outside one. */
 int db_session_pinned(db_t *db);
+/* Deadlock prevention (deadlock_policy wait_die and wound_wait): a
+ * transaction's age (the larger the stamp, the younger; 0 without one;
+ * session NULL: the running one), and the wound an older transaction
+ * deals a younger parked one that holds what it waits for: its changes
+ * are dropped and its next statement fails with 40001. */
+unsigned long db_transaction_stamp(db_t *db, const db_session_t *session);
+db_status_t db_session_wound(db_t *db, db_session_t *session);
+/* The running session's deadlock_policy: 0 detect, 1 no_wait, 2
+ * wait_die, 3 wound_wait. */
+int db_deadlock_policy(db_t *db);
+/* The running session's lock_timeout: the milliseconds a statement waits
+ * in the server for a locked row before it fails (55P03); 0 no limit. */
+long db_lock_timeout(db_t *db);
 /* A server authenticated user for the current session: the database owner
  * (dsadb) or a role, which becomes the session's user with that role's
  * privileges. SET SESSION AUTHORIZATION to another user then needs the

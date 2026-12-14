@@ -11,6 +11,8 @@
 #include <dsa/structures/coalesced_map.h>
 #include <dsa/structures/linear_hash_map.h>
 #include <dsa/structures/extendible_hash.h>
+#include <dsa/structures/count_min_sketch.h>
+#include <dsa/structures/hyperloglog.h>
 #include <limits.h>
 #include <string.h>
 #include <stdlib.h>
@@ -110,6 +112,36 @@ const char *db_map_kind_name(int kind);
 #define DB_ORDER_CHROMATIC 7
 #define DB_ORDER_NONE 8
 #define DB_ORDER_KINDS 9
+/* Schedulers (concurrency_control, concurrency.c), specs as for maps:
+ *   pessimistic                 a parking transaction locks every row it
+ *                               wrote; others wait (the default)
+ *   optimistic                  it locks none: the first to commit a row
+ *                               wins, the others are doomed (40001)
+ *   adaptive(hot=1..120, window=1..120)  it locks the rows that met
+ *                               `hot` conflicts (2) within the last
+ *                               `window` x 256 commits (16), optimistic on
+ *                               the others (Wang and Kimura's MOCC)
+ * And deadlock_policy: detect (a wait-for cycle fails with 40P01),
+ * no_wait (a conflict fails at once, 55P03), wait_die (a younger
+ * transaction never waits for an older: it fails, 40P01), wound_wait (an
+ * older one dooms the younger holder, 40001, and goes on). */
+#define DB_CC_PESSIMISTIC 0
+#define DB_CC_OPTIMISTIC 1
+#define DB_CC_ADAPTIVE 2
+#define DB_CC_KINDS 3
+#define DB_DEADLOCK_DETECT 0
+#define DB_DEADLOCK_NO_WAIT 1
+#define DB_DEADLOCK_WAIT_DIE 2
+#define DB_DEADLOCK_WOUND_WAIT 3
+#define DB_DEADLOCK_KINDS 4
+/* Why a transaction is doomed (db->doomed): it can only roll back. */
+#define DB_DOOM_UNPARK 1           /* Its changes no longer fit after parking. */
+#define DB_DOOM_COMMITTED 2        /* Another committed a row it wrote (optimistic). */
+#define DB_DOOM_WOUNDED 3          /* An older transaction needed a row it held. */
+int db_scheduler_spec_parse(const char *text, size_t size, long *out);
+void db_scheduler_spec_text(long spec, char *out, size_t room);
+int db_deadlock_spec_parse(const char *text, size_t size, long *out);
+void db_deadlock_spec_text(long spec, char *out, size_t room);
 int db_order_spec_parse(const char *text, size_t size, long *out);
 void db_order_spec_text(long spec, char *out, size_t room);
 const char *db_order_kind_name(int kind);
@@ -694,6 +726,8 @@ typedef enum db_time_unit {
 
 typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_EVERY, AGG_BOOL_OR, AGG_AVG,
     AGG_BIT_AND, AGG_BIT_OR, AGG_BIT_XOR, AGG_COUNT_IF,
+    /* APPROX_COUNT_DISTINCT: a HyperLogLog sketch from DSA beside its slot. */
+    AGG_APPROX_COUNT_DISTINCT,
     AGG_VAR_POP, AGG_VAR_SAMP, AGG_STDDEV_POP, AGG_STDDEV_SAMP,
     /* Binary set functions (SQL:2023 T621) over a DB_PAIR argument. */
     AGG_COVAR_POP, AGG_COVAR_SAMP, AGG_CORR, AGG_REGR_SLOPE, AGG_REGR_INTERCEPT, AGG_REGR_COUNT,
@@ -713,6 +747,8 @@ typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_EVERY
 #define DB_HYPOTHETICAL(kind) ((kind) >= AGG_HYPOTHETICAL_RANK)
 /* AVG and the statistical aggregates keep a db_average_t beside their slot. */
 #define DB_AVERAGE_STATE(kind) ((kind) == AGG_AVG || ((kind) >= AGG_VAR_POP && (kind) <= AGG_REGR_SXY))
+/* APPROX_COUNT_DISTINCT keeps its sketch's registers there instead. */
+#define DB_SKETCH_STATE(kind) ((kind) == AGG_APPROX_COUNT_DISTINCT)
 typedef enum db_join_kind { JOIN_NONE, JOIN_INNER, JOIN_LEFT, JOIN_CROSS, JOIN_RIGHT, JOIN_FULL, JOIN_SEMI, JOIN_ANTI } db_join_kind_t;
 
 typedef struct db_expr {
@@ -937,6 +973,7 @@ typedef struct db_average {
 typedef struct db_aggregate {
     db_aggregate_kind_t kind;
     size_t average_offset;
+    unsigned int precision;        /* APPROX_COUNT_DISTINCT: 2^precision registers (hll_precision). */
     int distinct;
     db_map_t *seen;
     struct db_distinct_run *distinct_run;
@@ -1573,6 +1610,10 @@ enum {
     DB_SETTING_JOIN_MAP,
     DB_SETTING_GROUP_MAP,
     DB_SETTING_DISTINCT_MAP,
+    DB_SETTING_CONCURRENCY_CONTROL,
+    DB_SETTING_DEADLOCK_POLICY,
+    DB_SETTING_LOCK_TIMEOUT,
+    DB_SETTING_HLL_PRECISION,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -1638,7 +1679,16 @@ struct db {
     ds_vec_t key_holds;
     int row_locks_ready;
     const void *lock_holder;
-    int pinned, doomed;
+    int pinned, doomed;             /* doomed: DB_DOOM_*, why. */
+    /* The owners parked with rows they wrote unlocked (optimistic or
+     * adaptive): a commit of one of those rows dooms them. The rows'
+     * heat, conflicts each, a count-min sketch halved every window of
+     * commits (adaptive locks the hot ones). */
+    ds_vec_t loose_owners;
+    ds_cms_t heat;
+    int heat_ready;
+    unsigned long heat_commits;
+    unsigned long txn_stamp;        /* The open transaction's transaction_serial: its age. */
     /* live.c: rows the log changed since its last rewrite (replay counts
      * them too), and when to compare them with the live rows again. */
     unsigned long logged_changes, compact_check;
@@ -1688,7 +1738,7 @@ struct db {
     /* The settings this transaction changed (bits by setting): their
      * values when it started, and the values a commit keeps (SET; SET
      * LOCAL's end with the transaction). */
-    unsigned settings_changed;
+    unsigned long settings_changed; /* A bit per setting (32 at least). */
     long settings_before[DB_SETTING_COUNT], settings_after[DB_SETTING_COUNT];
     /* SET FOREIGN_KEY_CHECKS = 0: the foreign keys of tables created
      * meanwhile wait, each an ALTER TABLE ... ADD statement (char *), until
@@ -2697,6 +2747,10 @@ long db_setting_global(const db_t *db, int which);
 int db_txn_parkable(db_t *db);
 db_status_t db_txn_park(db_t *db, const void *owner);
 db_status_t db_txn_unpark(db_t *db, const void *owner);
+void db_txn_committed(db_t *db);
+ds_vec_t *db_session_journal(db_session_t *s);
+void db_session_doom(db_t *db, db_session_t *s, int reason);
+void db_txn_doom_parked(db_t *db, const void *owner, ds_vec_t *journal, ds_vec_t *savepoints);
 void db_txn_discard(db_t *db, ds_vec_t *journal);
 void db_txn_forget(db_t *db, const void *owner, ds_vec_t *journal);
 db_status_t db_txn_conflicts(db_t *db, size_t mark);
@@ -2704,6 +2758,7 @@ int db_txn_concurrent(const db_stmt_t *stmt);
 const void *db_txn_any_parked(db_t *db);
 void db_txn_close(db_t *db);
 int db_unique_same_key(const db_table_t *t, const db_value_t *a, const db_value_t *b);
+size_t db_unique_key_hashes(const db_table_t *t, const db_value_t *row, unsigned long *out, size_t room);
 #define DB_MEMORY_RESERVE 262144UL
 size_t db_memory_room(const db_t *db);
 int db_ends_transaction(const char *sql);
