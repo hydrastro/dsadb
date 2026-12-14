@@ -89,6 +89,7 @@ db_status_t db_open(const db_config_t *config, db_t **out)
     db_settings_init(db);
     db_memory_init(db);
     ds_vec_init(&db->journal, sizeof(db_change_t), &db->context);
+    ds_vec_init(&db->marks, sizeof(row_mark_t), &db->context);
     ds_vec_init(&db->prepared, sizeof(db_prepared_t), &db->context);
     ds_vec_init(&db->cursors, sizeof(db_cursor_t *), &db->context);
     ds_vec_init(&db->savepoints, sizeof(db_savepoint_t), &db->context);
@@ -255,6 +256,11 @@ db_status_t db_close(db_t *db)
     /* After the sessions: a parked serializable transaction's goes with
      * its session first. */
     db_ssi_close(db);
+    db_advisory_close(db);
+    if (db->signals_ready) ds_vec_destroy(&db->signals);
+    db->signals_ready = 0;
+    db->session_named = NULL;
+    db_zones_close(db);
     /* A clean close logs exact sequence states, so reopening does not skip
      * the unused part of a reservation. Failure only leaves that gap. */
     if (db->live && !db->uncertain && !db->read_store) {
@@ -277,6 +283,7 @@ db_status_t db_close(db_t *db)
         db_table_destroy(db, *(db_table_t **)value);
     ds_rh_map_destroy(&db->catalog);
     ds_vec_destroy(&db->journal);
+    ds_vec_destroy(&db->marks);
     while (ds_vec_size(&db->prepared)) {
         db_prepared_t entry;
         ds_vec_pop(&db->prepared, &entry);
@@ -1707,7 +1714,7 @@ int db_progress_stop(db_t *db)
         }
     }
     if (!db->progress || !db->progress(db->progress_user)) return 0;
-    db_fail(db, DB_CANCELLED, 0, "progress handler interrupted execution");
+    db_fail_state(db, "57014", DB_CANCELLED, 0, "canceling statement due to user request");
     return 1;
 }
 
@@ -4082,7 +4089,7 @@ static int deterministic_query(const db_stmt_t *q, size_t depth)
         for (j = 0; j < n; j++) {
             if (code[j].op == OP_RANDOM || code[j].op == OP_UUID || code[j].op == OP_NEXTVAL ||
                 code[j].op == OP_CURRVAL || code[j].op == OP_SETVAL || code[j].op == OP_CALL ||
-                code[j].op == OP_SET_CONFIG || code[j].op == OP_CURRENT_SETTING) return 0;
+                code[j].op == OP_SET_CONFIG || code[j].op == OP_CURRENT_SETTING || code[j].op == OP_ADVISORY) return 0;
             if (code[j].op == OP_SUBQUERY && !deterministic_query(code[j].value.u.query->query, depth + 1)) return 0;
         }
     }
@@ -8088,7 +8095,8 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
 {
     db_status_t status;
     db_cursor_t *moved;
-    size_t position, mark;
+    size_t position, mark, marks;
+    unsigned long advisory;
     int implicit;
     db_t *db;
     if (!stmt) return execute_statement(stmt);
@@ -8139,6 +8147,8 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     /* A write beside parked transactions runs in a transaction of its
      * own, so a conflict can undo it. */
     implicit = db->parked && !db->execute_depth && writes_rows(stmt) && begin_implicit(db);
+    marks = ds_vec_size(&db->marks);
+    advisory = db_advisory_serial(db);
     /* A serializable statement outside a transaction beside serializable
      * transactions: watched too, a write as a transaction of its own. */
     if (!db->execute_depth && !db->ssi && (implicit || !db->transaction) && autocommit_serializable(db, stmt)) {
@@ -8175,7 +8185,12 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
             if (status == DB_OK) status = doomed;
         }
     }
+    /* A statement that failed keeps none of the row locks it took; one
+     * that waits (it runs again) none of its advisory lock changes. */
+    if (status != DB_OK && !db->execute_depth) db_marks_truncate(db, marks);
+    if (status == DB_BUSY && !db->execute_depth) db_advisory_undo(db, advisory, 0);
     if (implicit) status = end_implicit(db, 1, 0, status);
+    if (!db->execute_depth) db_advisory_statement_end(db);
     if (status != DB_OK && moved) moved->position = position;
     /* A commit, or a write outside a transaction that returns no rows: a
      * moment to rewrite a store whose log outgrew its data. */
@@ -8374,6 +8389,116 @@ static db_status_t execute_delta(db_stmt_t *stmt, const db_temporal_t *clock)
 
 static db_status_t fast_insert(db_stmt_t *stmt);
 
+/* SELECT ... FOR UPDATE (concurrency.c): the FROM items a locking clause
+ * names (OF), or all of them; each a base table, not on the side of an
+ * outer join its rows may be missing from. */
+static db_status_t lock_item(db_stmt_t *s, int left, db_join_t *join)
+{
+    size_t i;
+    if (left) {
+        if (!s->table || s->left_derived || s->series || s->table->info || s->table->view_text || s->table->disk)
+            return db_fail_state(s->db, "0A000", DB_STATE, 0,
+                                 "a locking clause cannot be applied to a derived table, a view or a function");
+        for (i = 0; i < ds_vec_size(&s->joins); i++) {
+            const db_join_t *j;
+            j = (const db_join_t *)ds_vec_at(&s->joins, i);
+            if (j->kind == JOIN_RIGHT || j->kind == JOIN_FULL)
+                return db_fail_state(s->db, "0A000", DB_STATE, 0,
+                                     "a locking clause cannot be applied to the nullable side of an outer join");
+        }
+        s->lock_left = 1;
+        return DB_OK;
+    }
+    if (!join->table || join->derived || join->info || join->table->info || join->table->view_text ||
+        join->table->disk)
+        return db_fail_state(s->db, "0A000", DB_STATE, 0,
+                             "a locking clause cannot be applied to a derived table, a view or a function");
+    if (join->kind == JOIN_LEFT || join->kind == JOIN_FULL)
+        return db_fail_state(s->db, "0A000", DB_STATE, 0,
+                             "a locking clause cannot be applied to the nullable side of an outer join");
+    join->lock = 1;
+    return DB_OK;
+}
+
+static int lock_named(const char *name, const char *alias, const char *table)
+{
+    return alias ? !strcmp(name, alias) : table && !strcmp(name, db_bare_name(table));
+}
+
+static db_status_t lock_targets(db_stmt_t *s)
+{
+    size_t i, k;
+    db_status_t status;
+    s->lock_left = 0;
+    for (i = 0; i < ds_vec_size(&s->joins); i++) ((db_join_t *)ds_vec_at(&s->joins, i))->lock = 0;
+    if (s->lock_all) {
+        if (s->table || s->left_derived) {
+            status = lock_item(s, 1, NULL);
+            if (status != DB_OK) return status;
+        }
+        for (i = 0; i < ds_vec_size(&s->joins); i++) {
+            db_join_t *join;
+            join = (db_join_t *)ds_vec_at(&s->joins, i);
+            if (join->kind == JOIN_SEMI || join->kind == JOIN_ANTI || join->hidden) continue;
+            status = lock_item(s, 0, join);
+            if (status != DB_OK) return status;
+        }
+    }
+    for (k = 0; k < s->lock_of_count; k++) {
+        const char *name;
+        char message[160];
+        name = s->lock_of[k];
+        if ((s->table || s->left_derived) &&
+            lock_named(name, s->alias, s->table_name ? s->table_name : s->table ? s->table->name : NULL)) {
+            status = lock_item(s, 1, NULL);
+            if (status != DB_OK) return status;
+            continue;
+        }
+        for (i = 0; i < ds_vec_size(&s->joins); i++) {
+            db_join_t *join;
+            join = (db_join_t *)ds_vec_at(&s->joins, i);
+            if (lock_named(name, join->alias, join->name)) break;
+        }
+        if (i == ds_vec_size(&s->joins)) {
+            sprintf(message, "relation \"%.63s\" in a locking clause not found in FROM clause", name);
+            return db_fail_state(s->db, "42P01", DB_NOT_FOUND, 0, message);
+        }
+        status = lock_item(s, 0, (db_join_t *)ds_vec_at(&s->joins, i));
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
+/* The query runs whole now, its rows buffered as they are locked: a lock
+ * another holds fails the execution before any row is read, so a waiting
+ * one (DB_BUSY) runs again later; the locks it took go with it. */
+static db_status_t execute_locking(db_stmt_t *stmt, const db_temporal_t *clock)
+{
+    db_t *db;
+    const db_batch_t *batch;
+    db_status_t status;
+    size_t marks;
+    db = stmt->db;
+    marks = ds_vec_size(&db->marks);
+    /* Locking rows, or calling advisory lock functions (whose waits must
+     * come now, while the statement can run again): every row at once. */
+    status = stmt->lock_mode ? lock_targets(stmt) : DB_OK;
+    if (status != DB_OK) return status;
+    stmt->lock_running = 1;
+    status = db_execute_at(stmt, clock);
+    while (status == DB_OK && (status = fetch_batch(stmt, &batch)) == DB_ROW) status = db_buffer_batch(stmt, batch);
+    stmt->lock_running = 0;
+    if (status == DB_DONE) status = DB_OK;
+    if (status != DB_OK) {
+        db_marks_truncate(db, marks);
+        db_reset(stmt);
+        return status;
+    }
+    stmt->buffered = 1;
+    stmt->state = ST_RUNNING;
+    return DB_OK;
+}
+
 /* SERIALIZABLE (ssi.c): what the statement reads, held. Its table: the
  * primary key it looked up, the key it probed, else the whole table;
  * INSERT reads its table only to resolve ON CONFLICT. A join's table: the
@@ -8425,6 +8550,9 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         if (status != DB_DONE) return status;
     }
     if (stmt->has_delta && !stmt->delta_running && !stmt->explain_only) return execute_delta(stmt, clock);
+    if ((stmt->lock_mode || stmt->advisory_calls) && stmt->kind == ST_SELECT && !stmt->lock_running &&
+        !stmt->explain_only)
+        return execute_locking(stmt, clock);
     restart_cursor(stmt); db_clear_error(stmt->db);
     if (db_check_usable(stmt->db) != DB_OK) return stmt->db->error.code;
     if (stmt->uses_sample) {
@@ -8970,7 +9098,9 @@ static db_status_t fetch_batch(db_stmt_t *stmt, const db_batch_t **out)
         }
         release_guard(stmt); stmt->state = ST_DONE; return DB_DONE;
     }
-    if (stmt->probe_query && !stmt->query_probed && stmt->limit) {
+    /* A probe the execution already made (RETURNING's rows, a buffered
+     * query's) is not made again. */
+    if (stmt->probe_query && !stmt->query_probed && stmt->limit && !stmt->returning && !stmt->buffered) {
         status = probe_query(stmt);
         if (status != DB_OK) goto failed;
     }

@@ -1,3 +1,75 @@
+# 1.13.0 — Row locks, advisory locks, named time zones, and operations (pg_stat_activity, cancel, terminate, statement logs)
+
+- `SELECT ... FOR UPDATE | NO KEY UPDATE | SHARE | KEY SHARE [OF table,
+  ...] [NOWAIT | SKIP LOCKED]` lock the rows they return, with
+  PostgreSQL's conflict table (two modes conflict when their strengths add
+  up past four; a written row counts as FOR UPDATE, an UPDATE that keeps
+  the key as NO KEY UPDATE). Conflicts wait as writes do, NOWAIT fails
+  with 55P03, and SKIP LOCKED passes rows over before ORDER BY and LIMIT.
+  Locks go with the transaction, or with ROLLBACK TO SAVEPOINT. REPEATABLE
+  READ locking a row a later commit changed fails with 40001. MySQL's
+  `LOCK IN SHARE MODE` is FOR SHARE. PostgreSQL's errors for GROUP BY,
+  DISTINCT, windows, set operations, outer joins' nullable sides and
+  unknown OF names are the same. Point lookups lock too.
+- `WITH ... INSERT | UPDATE | DELETE | MERGE`: a data change after common
+  table expressions.
+- Advisory locks: `pg_advisory_lock`, `pg_try_advisory_lock`,
+  `pg_advisory_unlock` and their `_shared` forms, `pg_advisory_unlock_all`,
+  `pg_advisory_xact_lock`, `pg_try_advisory_xact_lock`. Keys are a bigint
+  or two integers. Locks stack per session; a wait for another session's
+  lock is detected in deadlock cycles. Session-level locks outlive
+  ROLLBACK; transaction-level ones go at its end or with ROLLBACK TO
+  SAVEPOINT. A statement that waits takes back the locks it took or let go
+  before the wait, as it runs again from the start. `pg_locks` lists them.
+  `hashtext` gives PostgreSQL's exact values, for
+  `pg_advisory_lock(hashtext('name'))`.
+- Operations in the server:
+  - `pg_stat_activity` with PostgreSQL's columns (state, wait events,
+    client address, backend, transaction and query start, query).
+  - Query cancellation: libpq's CancelRequest (psql's Ctrl-C, drivers'
+    `cancel()`) stops a running statement (checked every 16384 steps) or
+    a lock wait with 57014. Cancel keys come from `/dev/urandom`.
+  - `pg_cancel_backend` and `pg_terminate_backend`, with PostgreSQL's
+    permission rules (42501).
+  - `log_min_duration_statement` and `log_statement` (none, ddl, mod,
+    all), logged in PostgreSQL's default line format.
+  - `pg_backend_pid()` is the connection's pid.
+- Named time zones from the IANA tz database (`src/zones.c`):
+  - `SET TIME ZONE 'Europe/Rome'`, `SET timezone TO`,
+    `set_config('TimeZone', ...)`, `RESET timezone`, literals ending in a
+    zone's name, and `AT TIME ZONE` all accept names.
+  - TZif files (v1 to v4) come from `$TZDIR`, a build's `DSADB_TZDIR`
+    (the flake passes tzdata's), `/usr/share/zoneinfo` or
+    `/etc/zoneinfo`. Their POSIX footer rule covers the years past the
+    last transition. Names match without regard to case; POSIX TZ
+    strings work; names leaving the directory are refused.
+  - In a DST gap or overlap a local time takes PostgreSQL's choice.
+  - The server reports `TimeZone` to drivers at login and after each
+    change (pgjdbc's startup `TimeZone` now takes effect).
+  - `at_time_zone = postgresql` gives `AT TIME ZONE` PostgreSQL's meaning
+    (timestamptz to z's local timestamp, timestamp to the instant);
+    `standard` stays SQL's. AT TIME ZONE now chains left to right.
+- Time literals may omit seconds (`'12:00'`). SET takes negative numbers.
+- Fixes:
+  - After `UPDATE ... RETURNING` whose WHERE probed a subquery, fetching
+    ran the subquery a second time (a `FOR UPDATE SKIP LOCKED` subquery
+    locked one row more than it returned).
+  - `pg_try_advisory_xact_lock` outside a transaction block no longer
+    leaves a session-level lock.
+- Tests:
+  - `tests/row_locks.py`: fixed cases, then random rounds against a model
+    of who holds what.
+  - `tests/advisory_locks.py`: fixed cases, then random rounds whose
+    `pg_locks` must equal the model's holds after every step.
+  - `tests/named_zones.py`: 32 zones against Python's zoneinfo over
+    instants from 1970 to 2150 and local times around every transition
+    of four years, in both AT TIME ZONE modes.
+  - Server tests: counters under row and advisory locks, SKIP LOCKED
+    workers, an advisory deadlock, `pg_stat_activity`, cancels (libpq's,
+    a wrong key, a lock wait, `pg_cancel_backend`), terminations,
+    permissions and both logs.
+  - A row-lock fault mode in `test_db.c`.
+
 # 1.12.0 — SERIALIZABLE beside other sessions (serializable snapshot isolation), bitmap OR scans
 
 - SERIALIZABLE no longer keeps the database: it reads the snapshot

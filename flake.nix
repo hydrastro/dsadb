@@ -76,7 +76,7 @@
 
           dsadb = pkgs.stdenv.mkDerivation {
             pname = "dsadb";
-            version = "1.12.0";
+            version = "1.13.0";
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter = path: type:
@@ -87,7 +87,8 @@
             nativeBuildInputs = [ pkgs.gnumake pkgs.pkg-config ];
             # The server's TLS (make TLS=1): OpenSSL, found by pkg-config.
             buildInputs = [ pkgs.openssl ];
-            makeFlags = [ "TLS=1" ];
+            # Named time zones read tzdata's files where the system has none.
+            makeFlags = [ "TLS=1" "DSADB_TZDIR=${pkgs.tzdata}/share/zoneinfo" ];
             nativeCheckInputs = [ pkgs.python3 ];
             DSA_CFLAGS = "-I${dsa}/include";
             DSA_LIBS = "${dsa}/lib/libdsa.a -lm";
@@ -95,6 +96,7 @@
             doCheck = true;
             checkPhase = ''
               runHook preCheck
+              export TZDIR=${pkgs.tzdata}/share/zoneinfo
               make test test-differential
               runHook postCheck
             '';

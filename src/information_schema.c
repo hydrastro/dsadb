@@ -199,6 +199,20 @@ static const info_field_t pg_stat_tables[] = {
     {"seq_tup_read", DB_BIGINT}, {"idx_scan", DB_BIGINT}, {"n_tup_ins", DB_BIGINT}, {"n_tup_upd", DB_BIGINT},
     {"n_tup_del", DB_BIGINT}, {"n_live_tup", DB_BIGINT}, {"n_dead_tup", DB_BIGINT}
 };
+static const info_field_t pg_locks[] = {
+    {"locktype", DB_TEXT}, {"database", DB_INTEGER}, {"relation", DB_INTEGER}, {"page", DB_INTEGER},
+    {"tuple", DB_INTEGER}, {"virtualxid", DB_TEXT}, {"transactionid", DB_INTEGER}, {"classid", DB_BIGINT},
+    {"objid", DB_BIGINT}, {"objsubid", DB_INTEGER}, {"virtualtransaction", DB_TEXT}, {"pid", DB_INTEGER},
+    {"mode", DB_TEXT}, {"granted", DB_BOOLEAN}, {"fastpath", DB_BOOLEAN}, {"waitstart", DB_TIMESTAMP}
+};
+static const info_field_t pg_stat_activity[] = {
+    {"datid", DB_INTEGER}, {"datname", DB_TEXT}, {"pid", DB_INTEGER}, {"leader_pid", DB_INTEGER},
+    {"usesysid", DB_INTEGER}, {"usename", DB_TEXT}, {"application_name", DB_TEXT}, {"client_addr", DB_TEXT},
+    {"client_hostname", DB_TEXT}, {"client_port", DB_INTEGER}, {"backend_start", DB_TIMESTAMP},
+    {"xact_start", DB_TIMESTAMP}, {"query_start", DB_TIMESTAMP}, {"state_change", DB_TIMESTAMP},
+    {"wait_event_type", DB_TEXT}, {"wait_event", DB_TEXT}, {"state", DB_TEXT}, {"backend_xid", DB_INTEGER},
+    {"backend_xmin", DB_INTEGER}, {"query_id", DB_BIGINT}, {"query", DB_TEXT}, {"backend_type", DB_TEXT}
+};
 static const info_field_t pg_views[] = {
     {"schemaname", DB_TEXT}, {"viewname", DB_TEXT}, {"viewowner", DB_TEXT}, {"definition", DB_TEXT}
 };
@@ -208,6 +222,8 @@ db_info_kind_t db_pg_catalog_view(const char *name)
 {
     if (!strcmp(name, "pg_cursors")) return INFO_PG_CURSORS;
     if (!strcmp(name, "pg_settings")) return INFO_PG_SETTINGS;
+    if (!strcmp(name, "pg_locks")) return INFO_PG_LOCKS;
+    if (!strcmp(name, "pg_stat_activity")) return INFO_PG_STAT_ACTIVITY;
     if (!strcmp(name, "pg_database")) return INFO_PG_DATABASE;
     if (!strcmp(name, "pg_namespace")) return INFO_PG_NAMESPACE;
     if (!strcmp(name, "pg_tables")) return INFO_PG_TABLES;
@@ -265,6 +281,9 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     case INFO_SQL_SIZING: fields = sql_sizing; n = sizeof(sql_sizing)/sizeof(*sql_sizing); break;
     case INFO_PG_CURSORS: fields = pg_cursors; n = sizeof(pg_cursors)/sizeof(*pg_cursors); break;
     case INFO_PG_SETTINGS: fields = pg_settings; n = sizeof(pg_settings)/sizeof(*pg_settings); break;
+    case INFO_PG_LOCKS: fields = pg_locks; n = sizeof(pg_locks)/sizeof(*pg_locks); break;
+    case INFO_PG_STAT_ACTIVITY:
+        fields = pg_stat_activity; n = sizeof(pg_stat_activity)/sizeof(*pg_stat_activity); break;
     case INFO_PG_DATABASE: fields = pg_database; n = sizeof(pg_database)/sizeof(*pg_database); break;
     case INFO_PG_NAMESPACE: fields = pg_namespace; n = sizeof(pg_namespace)/sizeof(*pg_namespace); break;
     case INFO_PG_TABLES: fields = pg_tables; n = sizeof(pg_tables)/sizeof(*pg_tables); break;
@@ -1523,7 +1542,7 @@ static long name_oid(const char *name)
 
 static db_status_t pg_catalog_view(db_t *db, db_table_t *view)
 {
-    db_value_t v[20];
+    db_value_t v[24];
     db_status_t status;
     size_t i, cursor;
     const void *key;
@@ -1542,6 +1561,71 @@ static db_status_t pg_catalog_view(db_t *db, db_table_t *view)
             v[3] = boolean_value(0);
             v[4] = boolean_value(c->scroll);
             db_value_clear(&v[5]);
+            status = append(db, view, v);
+        }
+        return status;
+    }
+    if (view->info == INFO_PG_STAT_ACTIVITY) {
+        /* A server's connections (db_set_activity_source); embedded, the
+         * running session. */
+        db_activity_t a;
+        size_t k;
+        for (k = 0; status == DB_OK; k++) {
+            size_t j;
+            double times[4];
+            memset(&a, 0, sizeof(a));
+            if (db->activity) {
+                if (!db->activity(db->activity_user, k, &a)) break;
+            } else {
+                if (k) break;
+                a.pid = db_session_pid(db, db->current_session);
+                a.user = db_current_user(db);
+                a.state = "active";
+            }
+            for (j = 0; j < 22; j++) db_value_clear(&v[j]);
+            v[0] = integer_value(16384);
+            v[1] = text_value("dsadb");
+            v[2] = integer_value(a.pid);
+            if (a.user) v[5] = text_value(a.user);
+            v[6] = text_value(a.application ? a.application : "");
+            if (a.client_addr) {
+                v[7] = text_value(a.client_addr);
+                v[9] = integer_value(a.client_port);
+            } else v[9] = integer_value(-1);
+            times[0] = a.backend_start;
+            times[1] = a.xact_start;
+            times[2] = a.query_start;
+            times[3] = a.state_change;
+            for (j = 0; j < 4; j++)
+                if (times[j] > 0 && db_temporal_from_seconds(times[j], &v[10 + j].u.temporal))
+                    v[10 + j].type = DB_TIMESTAMP;
+            if (a.wait_event_type) v[14] = text_value(a.wait_event_type);
+            if (a.wait_event) v[15] = text_value(a.wait_event);
+            if (a.state) v[16] = text_value(a.state);
+            if (a.query) v[20] = text_value(a.query);
+            v[21] = text_value("client backend");
+            status = append(db, view, v);
+        }
+        return status;
+    }
+    if (view->info == INFO_PG_LOCKS) {
+        /* Advisory locks (advisory.c): granted, as PostgreSQL lists them. */
+        long pid, classid, objid;
+        int objsubid, shared;
+        for (i = 0; status == DB_OK && db_advisory_lock_row(db, i, &pid, &classid, &objid, &objsubid, &shared); i++) {
+            size_t k;
+            for (k = 0; k < 16; k++) db_value_clear(&v[k]);
+            v[0] = text_value("advisory");
+            v[1] = integer_value(16384);
+            v[7] = integer_value(classid);
+            v[7].type = DB_BIGINT;
+            v[8] = integer_value(objid);
+            v[8].type = DB_BIGINT;
+            v[9] = integer_value(objsubid);
+            v[11] = integer_value(pid);
+            v[12] = text_value(shared ? "ShareLock" : "ExclusiveLock");
+            v[13] = boolean_value(1);
+            v[14] = boolean_value(0);
             status = append(db, view, v);
         }
         return status;

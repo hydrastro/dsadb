@@ -41,11 +41,11 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
         moved = *source;
         if (db_has_zone(column->type) && !db_has_zone(source->type)) {
             /* A local datetime is read in the session's time zone. */
-            status = db_zone_from_local(db, source, db->session_zone, 0, &moved);
+            status = db_zone_from_local(db, source, db_session_minutes_for(db, source), 0, &moved);
             if (status != DB_OK) return status;
         } else if (!db_has_zone(column->type) && db_has_zone(source->type)) {
             /* An instant becomes the session's local datetime. */
-            status = db_zone_shift(db, source, db->session_zone, 0, &moved);
+            status = db_zone_shift(db, source, db_session_minutes_at(db, source), 0, &moved);
             if (status != DB_OK) return status;
             moved = db_zone_local(&moved);
         }

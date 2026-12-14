@@ -278,6 +278,10 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = db_pg_function_type((int)ins->value.u.basic.integer);
         return DB_OK;
     }
+    if (op == OP_ADVISORY) {
+        *out = db_advisory_type((int)ins->value.u.basic.integer);
+        return DB_OK;
+    }
     if (op == OP_CURRENT_SETTING) {
         actual = (int)args[0].u.basic.integer;
         if (actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
@@ -368,7 +372,12 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
             type = (int)args[1].u.basic.integer;
             if (type != DB_NULL && type != DB_UNKNOWN && type != DB_INTERVAL_DT && type != DB_TEXT) goto mismatch;
         }
-        *out = db_zoneless(actual) == DB_TIME ? DB_TIME_TZ : DB_TIMESTAMP_TZ;
+        if (db_zoneless(actual) == DB_TIME) *out = DB_TIME_TZ;
+        else if (ins->value.u.basic.integer)
+            /* PostgreSQL's: WITH TIME ZONE (or a value of no known type, as
+             * its timestamptz) to the local time; a local one to the instant. */
+            *out = actual == DB_TIMESTAMP || actual == DB_DATE ? DB_TIMESTAMP_TZ : DB_TIMESTAMP;
+        else *out = DB_TIMESTAMP_TZ;
         return DB_OK;
     }
     if (op >= OP_YEAR && op <= OP_EPOCH) {
@@ -1292,6 +1301,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     if (op == OP_RANDOM || op == OP_UUID || op == OP_MD5 || op == OP_SHA256 || op == OP_SHA1 || op == OP_CRC32)
         return db_digest_function(stmt, ins, args, out);
     if (op == OP_SET_CONFIG || op == OP_CURRENT_SETTING) return db_setting_function(stmt, ins, args, out);
+    if (op == OP_ADVISORY) return db_advisory_call(stmt, ins, args, out);
     if (op == OP_PG_CATALOG) return db_pg_function_call(stmt, ins, args, out);
     if (op >= OP_TO_CHAR && op <= OP_TO_HEX) return db_format_function(stmt, ins, args, out);
     if (op == OP_PAIR) {
@@ -1486,9 +1496,9 @@ bad_boolean:
             moved = *args;
             status = DB_OK;
             if (db_has_zone(target) && !db_has_zone(args->type))
-                status = db_zone_from_local(db, args, db->session_zone, ins->offset, &moved);
+                status = db_zone_from_local(db, args, db_session_minutes_for(db, args), ins->offset, &moved);
             else if (!db_has_zone(target) && db_has_zone(args->type)) {
-                status = db_zone_shift(db, args, db->session_zone, ins->offset, &moved);
+                status = db_zone_shift(db, args, db_session_minutes_at(db, args), ins->offset, &moved);
                 moved = db_zone_local(&moved);
             }
             if (status != DB_OK) return status;

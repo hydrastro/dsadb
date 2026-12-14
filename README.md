@@ -1,4 +1,4 @@
-# DSA DB 1.12.0
+# DSA DB 1.13.0
 
 An embedded relational database in strict C89, built on
 [hydrastro/dsa](https://github.com/hydrastro/dsa): one library that keeps
@@ -69,6 +69,137 @@ shared snapshot for parallel reads. For remote hosts, see the [network
 benchmark guide](bench/network/README.md).
 
 ## Features
+
+### Operations: pg_stat_activity, cancelling, terminating, statement logs
+
+```sql
+SELECT pid, usename, application_name, client_addr, state, wait_event_type, wait_event,
+       now() - query_start AS running, query
+FROM pg_stat_activity WHERE state <> 'idle';
+SELECT pg_cancel_backend(42);        -- its waiting statement fails with 57014
+SELECT pg_terminate_backend(42);     -- the connection ends, its transaction rolls back
+SET log_min_duration_statement = 250;  -- log statements that take 250 ms or more
+SET log_statement = 'ddl';             -- or mod, all, none
+```
+
+`pg_stat_activity` lists the server's connections with PostgreSQL's 22
+columns. Each row has the connection's pid (`pg_backend_pid()`), the role it
+runs as, `application_name`, the client's address and port (NULL and -1
+over the Unix socket), and when it connected, began its transaction and
+began its last query. Its state is `active`, `idle`, `idle in transaction`
+or `idle in transaction (aborted)`. A statement that waits for a row or
+advisory lock is `active` with wait event `Lock` / `tuple`,
+`transactionid` or `advisory`; idle connections wait on `Client` /
+`ClientRead`. Queries are cut to 1 KB at a character boundary. Embedded,
+the view has the running session's row.
+
+A cancel works as PostgreSQL's does. psql's Ctrl-C and drivers' `cancel()`
+send a CancelRequest on a connection of their own, matched by pid and
+secret key (now read from `/dev/urandom`). The running statement stops
+with 57014 `canceling statement due to user request`: every 16384 steps it
+checks for a cancel and for new connections, which costs nothing
+measurable. A statement waiting for a lock fails the same way, and inside
+a block that block fails. A cancel that finds nothing running does
+nothing. `pg_cancel_backend(pid)` cancels the same way from SQL;
+`pg_terminate_backend(pid)` ends the connection with 57P01 and rolls back
+its transaction, releasing its locks. Both answer false for a pid that
+is no connection. As in PostgreSQL, the database owner may signal anyone.
+Other roles may signal connections of roles they hold (or with
+`pg_signal_backend`), never the owner's; otherwise the call fails with
+42501.
+
+`log_min_duration_statement` (milliseconds, -1 off, 0 everything) and
+`log_statement` (`none`, `ddl`, `mod`, `all`, classed as PostgreSQL
+classes them) are session settings. They can be set per connection,
+in libpq's `options` (`-c log_statement=mod`) or for the server
+(`--set`). Lines go to the server's standard error in PostgreSQL's
+default format, so log analyzers read them:
+`2026-12-14 10:41:55.253 UTC [7] LOG:  duration: 312.044 ms  statement: SELECT ...`.
+
+### Row locks and advisory locks
+
+```sql
+BEGIN;
+SELECT id, payload FROM jobs WHERE state = 'queued' ORDER BY id LIMIT 10
+  FOR UPDATE SKIP LOCKED;                          -- each worker its own jobs
+UPDATE accounts SET balance = balance - 10 WHERE id = 7;   -- after SELECT ... FOR UPDATE
+COMMIT;
+WITH next AS (SELECT id FROM jobs WHERE state = 'queued' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
+UPDATE jobs SET state = 'running' FROM next WHERE jobs.id = next.id RETURNING jobs.id;
+SELECT pg_advisory_lock(hashtext('nightly-report'));      -- one runner at a time
+SELECT pg_try_advisory_xact_lock(42);                    -- or false at once
+SELECT locktype, objid, pid, mode, granted FROM pg_locks;
+```
+
+`SELECT ... FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY
+SHARE` lock the rows they return, with PostgreSQL's conflict table: two
+modes conflict when their strengths add up past four, and a row written
+by an open transaction counts as `FOR UPDATE`. An `UPDATE` that keeps the
+key counts as `NO KEY UPDATE`. Another transaction's conflicting lock or
+write waits (deadlocks are detected as for writes). `NOWAIT` fails at once
+with 55P03, and `SKIP LOCKED` passes such rows over, before `ORDER BY`
+and `LIMIT`, so job-queue workers each take their own. `OF table, ...`
+limits the locking to the tables it names. The rows' locks go at COMMIT
+and ROLLBACK, and with ROLLBACK TO SAVEPOINT when taken after it. A
+REPEATABLE READ or SERIALIZABLE transaction that locks a row a later
+commit changed fails with 40001. The errors PostgreSQL gives for `GROUP
+BY`, `DISTINCT`, window functions, set operations, outer joins' nullable
+sides and names not in FROM are the same, under the same SQLSTATEs.
+`WITH ... INSERT | UPDATE | DELETE | MERGE` runs a data change after
+common table expressions, so the job-queue idioms above run their
+subquery once.
+
+Advisory locks are PostgreSQL's: `pg_advisory_lock`,
+`pg_try_advisory_lock`, `pg_advisory_unlock`, their `_shared` forms,
+`pg_advisory_unlock_all`, and the transaction-level `pg_advisory_xact_lock`
+and `pg_try_advisory_xact_lock`. Each takes one bigint or two integers
+(two separate key spaces). A session's locks stack and never conflict with
+its own; another's waits (a cycle of waits is a deadlock, 40P01), and a
+`try` answers false. Session-level locks outlive ROLLBACK, as PostgreSQL's
+do. Transaction-level ones go at the end of the transaction, or with
+ROLLBACK TO SAVEPOINT when taken after it; outside a block they last one
+statement. A statement that waits takes back what it locked or unlocked
+before the wait, since the server runs it again from the start:
+`SELECT pg_advisory_lock(id) FROM jobs` locks each id once.
+`pg_locks` lists them with PostgreSQL's columns.
+
+### Named time zones
+
+```sql
+SET TIME ZONE 'Europe/Rome';                    -- or SET timezone TO 'America/New_York'
+SELECT TIMESTAMP WITH TIME ZONE '2024-07-01 12:00 Asia/Tokyo';
+SELECT ts AT TIME ZONE 'America/Los_Angeles' FROM events;
+SET at_time_zone = postgresql;                  -- PostgreSQL's AT TIME ZONE
+SELECT created_at AT TIME ZONE 'UTC' FROM events;   -- UTC's local TIMESTAMP, as in PostgreSQL
+```
+
+Time zones may be named as in the IANA tz database. A zone's file is read
+from `$TZDIR`, the build's `DSADB_TZDIR` (Nix builds pass tzdata's),
+`/usr/share/zoneinfo` or `/etc/zoneinfo`, matched without regard to case
+as PostgreSQL matches it, and kept for the database's life. Rules after a
+file's last transition come from its POSIX TZ footer, so slim files work
+for every year. A name that is no file may be a POSIX TZ string such as
+`'EST5EDT,M3.2.0,M11.1.0'` or `'<+0330>-3:30'`. Names that would leave the
+directory are refused without opening anything. `SET TIME ZONE`, `SET
+timezone`, `set_config('TimeZone', ...)`, `RESET timezone`, a literal
+ending in a zone's name, `AT TIME ZONE` and `AT LOCAL` take them, and the
+server reports the zone to drivers (ParameterStatus `TimeZone`, at login
+and after each change). pgjdbc's `TimeZone` startup parameter and libpq's
+`PGTZ` thus work unchanged. The displacement at an instant comes from
+the zone's rules. A local time in a gap or an overlap reads as
+PostgreSQL's does: the displacement before a spring-forward gap and the
+one after a fall-back overlap. Times of day use today's displacement.
+
+`at_time_zone` chooses what `AT TIME ZONE` means. `standard` (the default)
+is SQL's: the same instant shown in the zone, with a value without a zone
+read first in the session's. `postgresql` is PostgreSQL's:
+`timestamptz AT TIME ZONE z` is z's local `TIMESTAMP`, and `timestamp AT
+TIME ZONE z` (or a date) is the instant whose local time in z it is,
+shown in the session's zone. `AT TIME ZONE` chains left to right. A
+statement keeps the meaning it was prepared with; changing the setting
+prepares statements again. Time literals may now omit seconds
+(`'12:00'`), and SET takes negative numbers
+(`log_min_duration_statement = -1`).
 
 ### SERIALIZABLE beside other sessions: serializable snapshot isolation
 
@@ -2130,8 +2261,9 @@ the instant; adding an interval keeps the zone and subtracting two zoned
 values gives the exact interval. Values with and without a time zone do
 not compare or combine without a CAST or AT (a TYPE error), and
 `CURRENT_TIMESTAMP` stays a `TIMESTAMP` without a zone, as it was; write
-`CURRENT_TIMESTAMP AT LOCAL` for the zoned value. Zones are fixed
-displacements: there is no zone database. The C API's `db_bind_time` and
+`CURRENT_TIMESTAMP AT LOCAL` for the zoned value. Zones may also be named
+(`'Europe/Rome'`, from the tz database: see [Named time
+zones](#named-time-zones)). The C API's `db_bind_time` and
 `db_bind_timestamp` take a trailing displacement, and the Python module
 binds aware `datetime` and `time` values with their offsets.
 

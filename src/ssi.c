@@ -647,6 +647,7 @@ db_status_t db_ssi_doomed(db_t *db)
     }
     db_undo_to(db, 0);
     ds_vec_clear(&db->savepoints);
+    ds_vec_clear(&db->marks);
     if (db->ssi) {
         drop(db, db->ssi);
         prune(db);

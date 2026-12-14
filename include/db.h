@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "1.12.0"
+#define DB_VERSION "1.13.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -255,6 +255,35 @@ typedef struct db_session db_session_t;
 db_status_t db_session_new(db_t *db, db_session_t **out);
 db_status_t db_session_use(db_t *db, db_session_t *session);
 db_status_t db_session_free(db_t *db, db_session_t *session);
+/* The pid a session shows in pg_backend_pid(), pg_stat_activity and
+ * pg_locks: a server gives each connection's its own. */
+db_status_t db_session_set_pid(db_session_t *session, long pid);
+/* How many times an advisory lock was let go: a server wakes the
+ * connections that waited for one when the count moves. */
+unsigned long db_advisory_releases(db_t *db);
+/* pg_stat_activity: a server's connections, given by source one at a time
+ * (index from 0; 1 with *out filled, 0 past the last). Times are seconds
+ * since 1970 (0: none); state is active, idle, idle in transaction or idle
+ * in transaction (aborted). */
+typedef struct db_activity {
+    long pid;
+    const char *user, *application, *client_addr, *state, *query, *wait_event_type, *wait_event;
+    int client_port;
+    double backend_start, xact_start, query_start, state_change;
+} db_activity_t;
+typedef int (*db_activity_fn)(void *user, size_t index, db_activity_t *out);
+void db_set_activity_source(db_t *db, db_activity_fn source, void *user);
+/* pg_cancel_backend's and pg_terminate_backend's requests, oldest first,
+ * for a server to carry out: 1 with the pid (*terminate: end the
+ * connection), 0 when none is left. */
+int db_next_signal(db_t *db, long *pid, int *terminate);
+/* log_min_duration_statement for the running session: milliseconds, -1 off. */
+long db_log_min_duration(db_t *db);
+/* log_statement for the running session: 0 none, 1 ddl, 2 mod, 3 all. */
+int db_log_statement(db_t *db);
+/* The running session's TimeZone as SHOW gives it: a zone's name (such as
+ * Europe/Rome), UTC, or a displacement (+05:30). */
+const char *db_current_time_zone(db_t *db);
 db_session_t *db_lock_holder(db_t *db);
 /* A live database's log has outgrown its data (the setting compact_ratio):
  * db_compact rewrites the store as VACUUM does, with no transaction open

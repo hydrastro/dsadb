@@ -1018,6 +1018,335 @@ def serializable(psycopg, server):
     check(got, True, "an option's bad value ends the startup")
 
 
+def row_locks(psycopg, server):
+    """SELECT ... FOR UPDATE through the server: four threads add to a
+    counter by reading it FOR UPDATE and writing back the sum they computed
+    (no increment lost: each waits for the other's lock); four workers
+    take jobs with FOR UPDATE SKIP LOCKED and each job is done once."""
+    import threading
+    setup = psycopg.connect(server.dsn(), autocommit=True)
+    setup.execute("CREATE TABLE counter (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+    setup.execute("INSERT INTO counter VALUES (1, 0)")
+    setup.execute("CREATE TABLE queue (id INTEGER PRIMARY KEY, state TEXT NOT NULL, worker INTEGER)")
+    setup.execute("INSERT INTO queue SELECT x, 'q', NULL FROM generate_series(1, 60) AS g(x)")
+    errors = []
+
+    def adder(k):
+        c = psycopg.connect(server.dsn())
+        try:
+            for _ in range(40):
+                while True:
+                    try:
+                        v = c.execute("SELECT v FROM counter WHERE id = 1 FOR UPDATE").fetchone()[0]
+                        c.execute("UPDATE counter SET v = %s WHERE id = 1", (v + 1,))
+                        c.commit()
+                        break
+                    except psycopg.Error as e:
+                        c.rollback()
+                        if e.sqlstate not in ("40001", "40P01"):
+                            raise
+        except Exception as e:  # noqa: BLE001
+            errors.append(repr(e))
+        finally:
+            c.close()
+
+    done = []
+
+    def worker(k):
+        c = psycopg.connect(server.dsn())
+        try:
+            while True:
+                row = c.execute("SELECT id FROM queue WHERE state = 'q' ORDER BY id LIMIT 1 "
+                                "FOR UPDATE SKIP LOCKED").fetchone()
+                if row is None:
+                    c.commit()
+                    break
+                time.sleep(0.002)
+                c.execute("UPDATE queue SET state = 'done', worker = %s WHERE id = %s", (k, row[0]))
+                c.commit()
+                done.append(row[0])
+        except Exception as e:  # noqa: BLE001
+            errors.append(repr(e))
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=adder, args=(k,)) for k in range(4)]
+    threads += [threading.Thread(target=worker, args=(k,)) for k in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(120)
+    check(errors, [], "no errors")
+    check(setup.execute("SELECT v FROM counter").fetchone(), (160,), "no increment lost")
+    check(sorted(done), list(range(1, 61)), "each job once")
+    check(setup.execute("SELECT count(*), count(DISTINCT worker) > 1 FROM queue WHERE state = 'done'").fetchone(),
+          (60, True), "done by several workers")
+    setup.close()
+
+
+def advisory(psycopg, server):
+    """Advisory locks through the server: four threads add to a counter in
+    autocommit, each read and write between pg_advisory_lock and
+    pg_advisory_unlock, and four more in transactions behind
+    pg_advisory_xact_lock (no increment lost: the lock is the only thing
+    that orders them); a cycle of advisory waits is a deadlock (40P01) for
+    one, and the other goes on."""
+    setup = psycopg.connect(server.dsn(), autocommit=True)
+    setup.execute("CREATE TABLE adv_counter (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+    setup.execute("INSERT INTO adv_counter VALUES (1, 0), (2, 0)")
+    errors = []
+
+    def session_level(k):
+        c = psycopg.connect(server.dsn(), autocommit=True)
+        try:
+            for _ in range(30):
+                c.execute("SELECT pg_advisory_lock(1001)")
+                v = c.execute("SELECT v FROM adv_counter WHERE id = 1").fetchone()[0]
+                c.execute("UPDATE adv_counter SET v = %s WHERE id = 1", (v + 1,))
+                check(c.execute("SELECT pg_advisory_unlock(1001)").fetchone(), (True,), "unlocked")
+        except Exception as e:  # noqa: BLE001
+            errors.append(repr(e))
+        finally:
+            c.close()
+
+    def transaction_level(k):
+        c = psycopg.connect(server.dsn())
+        try:
+            for _ in range(30):
+                while True:
+                    try:
+                        c.execute("SELECT pg_advisory_xact_lock(7, 2)")
+                        v = c.execute("SELECT v FROM adv_counter WHERE id = 2").fetchone()[0]
+                        c.execute("UPDATE adv_counter SET v = %s WHERE id = 2", (v + 1,))
+                        c.commit()
+                        break
+                    except psycopg.Error as e:
+                        c.rollback()
+                        if e.sqlstate not in ("40001", "40P01"):
+                            raise
+        except Exception as e:  # noqa: BLE001
+            errors.append(repr(e))
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=session_level, args=(k,)) for k in range(4)]
+    threads += [threading.Thread(target=transaction_level, args=(k,)) for k in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(120)
+    check(errors, [], "no errors")
+    check(setup.execute("SELECT v FROM adv_counter ORDER BY id").fetchall(), [(120,), (120,)], "no increment lost")
+    check(setup.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'").fetchone(), (0,),
+          "every lock let go")
+    # A deadlock of advisory locks: one of the two fails, the other goes on.
+    a = psycopg.connect(server.dsn(), autocommit=True)
+    b = psycopg.connect(server.dsn(), autocommit=True)
+    a.execute("SELECT pg_advisory_lock(1)")
+    b.execute("SELECT pg_advisory_lock(2)")
+    outcome = {}
+
+    def second(conn, key, name):
+        try:
+            conn.execute("SELECT pg_advisory_lock(%s)" % key)
+            outcome[name] = "ok"
+        except psycopg.Error as e:
+            outcome[name] = e.sqlstate
+            conn.execute("SELECT pg_advisory_unlock_all()")
+
+    ta = threading.Thread(target=second, args=(a, 2, "a"))
+    ta.start()
+    time.sleep(0.2)
+    second(b, 1, "b")
+    ta.join(30)
+    check(sorted(outcome.values()), ["40P01", "ok"], "one deadlocks, the other gets its lock")
+    a.execute("SELECT pg_advisory_unlock_all()")
+    b.execute("SELECT pg_advisory_unlock_all()")
+    check(setup.execute("SELECT count(*) FROM pg_locks").fetchone(), (0,), "all let go")
+    for c in (a, b, setup):
+        c.close()
+
+
+def cancel_request(port, pid, key):
+    """A CancelRequest packet, as libpq sends it, on a connection of its own."""
+    import struct
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    s.sendall(struct.pack("!iiii", 16, 80877102, pid, key))
+    s.close()
+
+
+def operations(psycopg, program):
+    """pg_stat_activity, cancellation (libpq's cancel, a wrong key, a lock
+    wait, pg_cancel_backend), pg_terminate_backend, their permissions, and
+    the log of log_min_duration_statement."""
+    server = Server(program)
+    try:
+        dsn = server.dsn()
+        a = psycopg.connect(dsn + " application_name=alpha", autocommit=True)
+        b = psycopg.connect(dsn + " application_name=beta", autocommit=True)
+        c = psycopg.connect(dsn)
+        d = psycopg.connect(dsn)
+        a.execute("CREATE TABLE ops (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+        a.execute("INSERT INTO ops SELECT x, x FROM generate_series(1, 300000) AS g(x)")
+        pid = {name: conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+               for name, conn in (("a", a), ("b", b), ("c", c), ("d", d))}
+        c.execute("SELECT v FROM ops WHERE id = 1")
+        try:
+            d.execute("SELECT 1 / 0")
+        except psycopg.Error:
+            pass
+        rows = {r[0]: r[1:] for r in a.execute(
+            "SELECT pid, datname, usename, application_name, client_addr, client_port > 0, backend_type, state, "
+            "wait_event_type, wait_event, xact_start IS NOT NULL, query_start <= now() + interval '1 hour', "
+            "backend_start <= query_start, query FROM pg_stat_activity").fetchall()}
+        check(sorted(rows), sorted(pid.values()), "every connection, by its pid")
+        # tester is no role: it runs as the owner, whom usename names (as current_user does).
+        check(rows[pid["a"]][:11], ("dsadb", "dsadb", "alpha", "127.0.0.1", True, "client backend", "active",
+                                    None, None, True, True), "the one asking: active")
+        check(rows[pid["a"]][12], "SELECT pid, datname, usename, application_name, client_addr, client_port > 0, "
+              "backend_type, state, wait_event_type, wait_event, xact_start IS NOT NULL, query_start <= now() + "
+              "interval '1 hour', backend_start <= query_start, query FROM pg_stat_activity", "its own query")
+        check(rows[pid["b"]][2:11], ("beta", "127.0.0.1", True, "client backend", "idle", "Client", "ClientRead",
+                                     False, True), "idle")
+        check(rows[pid["c"]][6:9] + (rows[pid["c"]][9], rows[pid["c"]][12]),
+              ("idle in transaction", "Client", "ClientRead", True, "SELECT v FROM ops WHERE id = 1"),
+              "idle in a transaction: its start and last query")
+        check(rows[pid["d"]][6], "idle in transaction (aborted)", "a failed block")
+        c.rollback()
+        d.rollback()
+        # libpq's cancel stops a running statement; a wrong key does not.
+        a.execute("SET statement_timeout = 30000")
+        timer = threading.Timer(0.2, cancel_request, (server.port, pid["a"], 12345))
+        later = threading.Timer(0.8, a.cancel)
+        timer.start()
+        later.start()
+        start = time.time()
+        try:
+            a.execute("SELECT count(*) FROM ops x, ops y WHERE x.v + y.v < 0")
+            check("finished", "cancelled", "a long statement")
+        except psycopg.Error as e:
+            check((e.sqlstate, str(e).strip()), ("57014", "canceling statement due to user request"), "cancelled")
+        check(time.time() - start >= 0.75, True, "not by the wrong key")
+        check(a.execute("SELECT 1").fetchone(), (1,), "the connection goes on")
+        # A cancel stops a statement that waits for a lock, and fails its block.
+        b.execute("BEGIN")
+        b.execute("SELECT v FROM ops WHERE id = 1 FOR UPDATE")
+        threading.Timer(0.3, c.cancel).start()
+        try:
+            c.execute("UPDATE ops SET v = 0 WHERE id = 1")
+            check("finished", "cancelled", "a lock wait")
+        except psycopg.Error as e:
+            check(e.sqlstate, "57014", "the wait cancelled")
+        try:
+            c.execute("SELECT 1")
+            check("ran", "aborted", "after the cancel")
+        except psycopg.Error as e:
+            check(e.sqlstate, "25P02", "the block failed")
+        c.rollback()
+        # pg_cancel_backend: the waiter fails, the call answers true.
+        failures = []
+
+        def waiter():
+            try:
+                c.execute("UPDATE ops SET v = 0 WHERE id = 1")
+                failures.append("finished")
+            except psycopg.Error as e:
+                failures.append(e.sqlstate)
+                c.rollback()
+
+        t = threading.Thread(target=waiter)
+        t.start()
+        deadline = time.time() + 10
+        while time.time() < deadline and not a.execute(
+                "SELECT 1 FROM pg_stat_activity WHERE pid = %s AND wait_event_type = 'Lock' AND state = 'active'",
+                (pid["c"],)).fetchone():
+            time.sleep(0.02)
+        check(a.execute("SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s", (pid["c"],)).fetchone(),
+              ("Lock",), "pg_stat_activity shows the wait")
+        check(a.execute("SELECT pg_cancel_backend(%s), pg_cancel_backend(999999)", (pid["c"],)).fetchone(),
+              (True, False), "pg_cancel_backend")
+        t.join(10)
+        check(failures, ["57014"], "the waiter was cancelled")
+        b.execute("ROLLBACK")
+        # pg_terminate_backend: the connection ends, its transaction rolls back.
+        d.execute("UPDATE ops SET v = -5 WHERE id = 5")
+        check(a.execute("SELECT pg_terminate_backend(%s)", (pid["d"],)).fetchone(), (True,), "terminated")
+        time.sleep(0.1)
+        try:
+            d.execute("SELECT 1")
+            check("alive", "terminated", "the terminated connection")
+        except psycopg.OperationalError as e:
+            check(getattr(e, "sqlstate", None) in ("57P01", None), True, "57P01")
+        check(a.execute("SELECT v FROM ops WHERE id = 5").fetchone(), (5,), "its change rolled back")
+        check(b.execute("SELECT v FROM ops WHERE id = 5 FOR UPDATE NOWAIT").fetchone(), (5,), "its locks let go")
+        check(a.execute("SELECT count(*) FROM pg_stat_activity").fetchone(), (3,), "three left")
+        # A role signals its own role's connections, not the owner's.
+        a.execute("CREATE ROLE worker LOGIN")
+        w1 = psycopg.connect(server.dsn().replace("user=tester", "user=worker"), autocommit=True)
+        w2 = psycopg.connect(server.dsn().replace("user=tester", "user=worker"), autocommit=True)
+        w2pid = w2.execute("SELECT pg_backend_pid()").fetchone()[0]
+        try:
+            w1.execute("SELECT pg_cancel_backend(%s)", (pid["a"],))
+            check("allowed", "denied", "a role cancels the owner's")
+        except psycopg.Error as e:
+            check((e.sqlstate, str(e).strip()), ("42501", "permission denied to cancel query"), "denied")
+        try:
+            w1.execute("SELECT pg_terminate_backend(%s)", (pid["b"],))
+            check("allowed", "denied", "a role terminates the owner's")
+        except psycopg.Error as e:
+            check(e.sqlstate, "42501", "denied too")
+        check(w1.execute("SELECT pg_cancel_backend(%s)", (w2pid,)).fetchone(), (True,), "its own role's")
+        check(w1.execute("SELECT usename FROM pg_stat_activity WHERE pid = pg_backend_pid()").fetchone(),
+              ("worker",), "usename")
+        check(w2.execute("SELECT pg_terminate_backend(pg_backend_pid())").fetchone(), (True,), "itself")
+        time.sleep(0.1)
+        try:
+            w2.execute("SELECT 1")
+            check("alive", "terminated", "a connection that terminated itself")
+        except psycopg.OperationalError:
+            pass
+        # log_min_duration_statement: a statement's line, by session.
+        b.execute("SET log_min_duration_statement = 0")
+        b.execute("SELECT 'logged-simple'")
+        b.execute("SELECT %s::text || '-extended'", ("logged",), prepare=True)
+        b.execute("SET log_min_duration_statement = -1")
+        b.execute("SELECT 'not-logged'")
+        e = psycopg.connect(dsn + " options='-c log_min_duration_statement=0'", autocommit=True)
+        e.execute("SELECT 'logged-by-startup'")
+        check(e.execute("SHOW log_min_duration_statement").fetchone(), ("0",), "a startup option")
+        b.execute("SET log_min_duration_statement = 100000")
+        b.execute("SELECT 'too-quick'")
+        # log_statement: by class, as the statements arrive.
+        b.execute("SET log_statement = 'ddl'")
+        b.execute("CREATE TABLE logged_ddl (x INTEGER)")
+        b.execute("INSERT INTO logged_ddl VALUES (1)")
+        b.execute("SET log_statement = 'mod'")
+        b.execute("INSERT INTO logged_ddl VALUES (2)")
+        b.execute("SELECT 'select-not-under-mod' FROM logged_ddl")
+        b.execute("SET log_statement = 'all'")
+        b.execute("SELECT 'select-under-all'")
+        b.execute("SELECT %s::text", ("bound-under-all",), prepare=True)
+        b.execute("SET log_statement = 'none'")
+        b.execute("DROP TABLE logged_ddl")
+        for conn in (a, b, c, e, w1):
+            conn.close()
+    finally:
+        err = server.stop()
+    lines = [line for line in err.splitlines() if " LOG:  duration: " in line]
+    check(any("statement: SELECT 'logged-simple'" in line for line in lines), True, ("simple logged", lines))
+    check(any("execute" in line and "-extended" in line for line in lines), True, ("execute logged", lines))
+    check(any("SELECT 'logged-by-startup'" in line for line in lines), True, ("startup option", lines))
+    check(any("not-logged" in line or "too-quick" in line for line in lines), False, ("not logged", lines))
+    check(all(line[4] == "-" and " UTC [" in line for line in lines), True, ("the line's form", lines))
+    statements = [line.split(" LOG:  ", 1)[1] for line in err.splitlines() if " LOG:  statement: " in line or
+                  " LOG:  execute <unnamed>: " in line and "duration" not in line]
+    check(statements,
+          ["statement: CREATE TABLE logged_ddl (x INTEGER)", "statement: INSERT INTO logged_ddl VALUES (2)",
+           "statement: SELECT 'select-under-all'", "execute <unnamed>: SELECT $1::text",
+           "statement: SET log_statement = 'none'"],
+          ("log_statement by class, as they arrive", statements))
+
+
 def temporary_tables(psycopg, server):
     """Each connection's temporary tables are its own (pg_temp_<n>): the
     same name in two, beside a permanent table they hide, and gone with
@@ -1151,11 +1480,14 @@ def main():
                 temporary_tables(psycopg, server)
                 repeatable_read(psycopg, server)
                 serializable(psycopg, server)
+                row_locks(psycopg, server)
+                advisory(psycopg, server)
             psql_and_pgbench(server)
         finally:
             server.stop()
         if psycopg:
             idle_timeout(psycopg, program)
+            operations(psycopg, program)
             group_commit(psycopg, program, root)
             transfers(psycopg, program, root)
             for scheduler, policy in (("optimistic", "detect"), ("adaptive", "wound_wait"),

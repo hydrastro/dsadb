@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "internal.h"
+#include <stdio.h>
 #include <sys/time.h>
 #include <time.h>
 
@@ -126,17 +127,89 @@ db_value_t db_zone_local(const db_value_t *v)
     return local;
 }
 
+/* ---- named zones' displacements (zones.c), in minutes ----------------- */
+
+#define EPOCH_DAY 719162L          /* 1970-01-01 */
+
+static double utc_seconds_of(const db_temporal_t *t)
+{
+    return ((double)t->day - (double)EPOCH_DAY) * 86400.0 + (double)t->second;
+}
+
+/* A zone's seconds as the minutes a value keeps, within -14:00 to +14:00
+ * (a few places' local mean times of the 19th century passed them). */
+static int zone_minutes(long seconds)
+{
+    long m;
+    m = seconds / 60;
+    if (m > DB_ZONE_LIMIT) m = DB_ZONE_LIMIT;
+    if (m < -DB_ZONE_LIMIT) m = -DB_ZONE_LIMIT;
+    return (int)m;
+}
+
+/* A time of day without a date is placed on today's (PostgreSQL's way). */
+static long today(db_t *db)
+{
+    db_temporal_t now;
+    if (db_read_clock(db, &now) != DB_OK) {
+        db_clear_error(db);
+        return EPOCH_DAY;
+    }
+    return now.day;
+}
+
+/* Zone z's displacement at the instant of v, a value WITH TIME ZONE (its
+ * fields are UTC). */
+int db_zone_minutes_at(db_t *db, const db_zone_t *z, const db_value_t *v)
+{
+    db_temporal_t t;
+    t = v->u.temporal;
+    if (v->type == DB_TIME_TZ || v->type == DB_TIME) t.day = today(db);
+    return zone_minutes(db_zone_utc_offset(z, utc_seconds_of(&t)));
+}
+
+/* Zone z's displacement for a local datetime (TIMESTAMP, DATE or TIME). */
+int db_zone_minutes_for(db_t *db, const db_zone_t *z, const db_value_t *local)
+{
+    db_temporal_t t;
+    t = local->u.temporal;
+    if (local->type == DB_TIME) t.day = today(db);
+    if (local->type == DB_DATE) t.second = 0;
+    return zone_minutes(db_zone_local_offset(z, utc_seconds_of(&t)));
+}
+
+/* The session's zone: a displacement, or a named zone's at an instant or
+ * for a local datetime. */
+int db_session_minutes_at(db_t *db, const db_value_t *v)
+{
+    return db->session_named ? db_zone_minutes_at(db, db->session_named, v) : db->session_zone;
+}
+
+int db_session_minutes_for(db_t *db, const db_value_t *local)
+{
+    return db->session_named ? db_zone_minutes_for(db, db->session_named, local) : db->session_zone;
+}
+
 /* The statement's clock (UTC) as a value of type: WITH TIME ZONE, the
  * instant in the session's zone; otherwise the session's local time. */
 db_value_t db_clock_value(db_t *db, db_type_t type, db_temporal_t utc)
 {
     db_value_t v;
+    int zone;
+    zone = db->session_zone;
+    if (db->session_named) {
+        db_value_t at;
+        memset(&at, 0, sizeof(at));
+        at.type = DB_TIMESTAMP_TZ;
+        at.u.temporal = utc;
+        zone = db_zone_minutes_at(db, db->session_named, &at);
+    }
     if (db_has_zone(type)) {
         v = db_temporal_part(type, utc);
-        v.zone = (short)db->session_zone;
+        v.zone = (short)zone;
         return v;
     }
-    if (db->session_zone) shift_minutes(&utc, 0, db->session_zone);
+    if (zone) shift_minutes(&utc, 0, zone);
     return db_temporal_part(type, utc);
 }
 
@@ -210,11 +283,27 @@ int db_zone_text(const char *text, size_t size, int *zone)
     return parse_zone(text, size, zone);
 }
 
-/* Whether a datetime literal's text ends with a displacement. */
+/* Where a zone's name follows the time ('... 12:00 Europe/Rome', 'UTC'):
+ * a word after the last space that begins with a letter; size if none. */
+static size_t zone_name_start(const char *str, size_t size, int dated)
+{
+    size_t i, first;
+    first = dated ? 11 : 1;
+    for (i = size; i > first; i--)
+        if (str[i - 1] == ' ') {
+            char c;
+            c = str[i];
+            return i < size && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) ? i : size;
+        }
+    return size;
+}
+
+/* Whether a datetime literal's text ends with a displacement or a zone's name. */
 int db_temporal_zoned(const char *str, size_t size, int dated)
 {
     size_t at;
     int zone;
+    if (zone_name_start(str, size, dated) < size) return 1;
     at = zone_start(str, size, dated);
     return at < size && parse_zone(str + at, size - at, &zone);
 }
@@ -238,18 +327,35 @@ db_status_t db_parse_temporal(db_t *db, const char *str, size_t size,
     size_t i, n;
     int up;
     if (db_has_zone(type)) {
-        /* The local datetime, then its displacement; without one, the
-         * session's time zone. */
+        /* The local datetime, then its displacement or zone (a name, such
+         * as Europe/Rome); without one, the session's time zone. */
         db_value_t local;
         db_status_t status;
+        const db_zone_t *named;
         size_t at, end;
-        int zone;
-        at = zone_start(str, size, type == DB_TIMESTAMP_TZ);
-        zone = db->session_zone;
-        if (at < size && !parse_zone(str + at, size - at, &zone)) goto invalid;
+        int zone, given;
+        named = NULL;
+        given = 0;
+        zone = 0;
+        at = zone_name_start(str, size, type == DB_TIMESTAMP_TZ);
+        if (at < size) {
+            if (db_zone_text(str + at, size - at, &zone)) given = 1;
+            else if (!(named = db_zone_find(db, str + at, size - at))) {
+                char message[160];
+                sprintf(message, "time zone \"%.*s\" not recognized", (int)(size - at < 100 ? size - at : 100), str + at);
+                return db_fail_state(db, "22023", DB_RANGE, offset, message);
+            }
+        } else {
+            at = zone_start(str, size, type == DB_TIMESTAMP_TZ);
+            if (at < size) {
+                if (!parse_zone(str + at, size - at, &zone)) goto invalid;
+                given = 1;
+            }
+        }
         for (end = at; end > 0 && str[end - 1] == ' '; end--) {}
         status = db_parse_temporal(db, str, end, db_zoneless(type), offset, &local);
         if (status != DB_OK) return status;
+        if (!given) zone = named ? db_zone_minutes_for(db, named, &local) : db_session_minutes_for(db, &local);
         return db_zone_from_local(db, &local, zone, offset, out);
     }
     memset(&v,0,sizeof(v));
@@ -266,6 +372,14 @@ db_status_t db_parse_temporal(db_t *db, const char *str, size_t size,
         } else if (size) goto invalid;
     }
     if (type != DB_DATE) {
+        char whole[8];
+        if (size == 5 && str[2] == ':') {
+            /* HH:MM, as PostgreSQL reads it: no seconds. */
+            memcpy(whole, str, 5);
+            memcpy(whole + 5, ":00", 3);
+            str = whole;
+            size = 8;
+        }
         if (size < 8 || size > 40 || str[2] != ':' || str[5] != ':') goto invalid;
         fraction = 0;
         up = 0;
@@ -378,6 +492,22 @@ db_status_t db_read_clock(db_t *db, db_temporal_t *value)
         !encode_time(utc.tm_hour,utc.tm_min,utc.tm_sec,now.tv_usec,value))
         return db_fail(db, DB_RANGE, 0, "could not read UTC statement time");
     return DB_OK;
+}
+
+/* A TIMESTAMP (UTC) from seconds since 1970; 0 when out of range. */
+int db_temporal_from_seconds(double seconds, db_temporal_t *value)
+{
+    time_t whole;
+    struct tm utc;
+    long micro;
+    whole = (time_t)seconds;
+    micro = (long)((seconds - (double)whole) * 1000000.0);
+    if (micro < 0) micro = 0;
+    if (micro > 999999) micro = 999999;
+    memset(value, 0, sizeof(*value));
+    return gmtime_r(&whole, &utc) &&
+           encode_date((long)utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, &value->day) &&
+           encode_time(utc.tm_hour, utc.tm_min, utc.tm_sec, micro, value);
 }
 
 /* Return -1 for an invalid operator and UNKNOWN for an ambiguous parameter. */
@@ -761,13 +891,15 @@ static db_status_t at_zone(db_t *db, const db_instruction_t *ins, const db_value
 {
     db_value_t zoned;
     db_status_t status;
+    const db_zone_t *named;
     long minutes;
     int zone;
     if (args[0].type == DB_NULL || (ins->index == 2 && args[1].type == DB_NULL)) {
         db_value_clear(out);
         return DB_OK;
     }
-    zone = db->session_zone;
+    named = NULL;
+    zone = 0;
     if (ins->index == 2 && args[1].type == DB_INTERVAL_DT) {
         if (!db_interval_minutes(&args[1], &minutes) || minutes < -DB_ZONE_LIMIT || minutes > DB_ZONE_LIMIT)
             return db_fail(db, DB_RANGE, ins->offset, "time zone displacement must be between -14:00 and +14:00");
@@ -777,14 +909,38 @@ static db_status_t at_zone(db_t *db, const db_instruction_t *ins, const db_value
         size_t size;
         text = args[1].u.basic.text.data;
         size = args[1].u.basic.text.size;
-        if (!db_zone_text(text, size, &zone))
-            return db_fail(db, DB_RANGE, ins->offset, "invalid time zone displacement");
+        if (!db_zone_text(text, size, &zone) && !(named = db_zone_find(db, text, size))) {
+            char message[160];
+            sprintf(message, "time zone \"%.*s\" not recognized", (int)(size < 100 ? size : 100), text);
+            return db_fail_state(db, "22023", DB_RANGE, ins->offset, message);
+        }
+    }
+    if (ins->value.u.basic.integer && ins->result_type == DB_TIMESTAMP_TZ && !db_has_zone(args[0].type)) {
+        /* PostgreSQL's timestamp AT TIME ZONE z: the instant whose local
+         * time in z it is, shown in the session's zone. */
+        if (ins->index != 2) zone = db_session_minutes_for(db, &args[0]);
+        else if (named) zone = db_zone_minutes_for(db, named, &args[0]);
+        status = db_zone_from_local(db, &args[0], zone, ins->offset, &zoned);
+        if (status != DB_OK) return status;
+        return db_zone_shift(db, &zoned, db_session_minutes_at(db, &zoned), ins->offset, out);
     }
     zoned = args[0];
     if (!db_has_zone(zoned.type)) {
-        status = db_zone_from_local(db, &args[0], db->session_zone, ins->offset, &zoned);
+        status = db_zone_from_local(db, &args[0], db_session_minutes_for(db, &args[0]), ins->offset, &zoned);
         if (status != DB_OK) return status;
     }
+    if (ins->value.u.basic.integer && ins->result_type == DB_TIMESTAMP) {
+        /* PostgreSQL's timestamptz AT TIME ZONE z: z's local time. */
+        db_value_t shown;
+        if (ins->index != 2) zone = db_session_minutes_at(db, &zoned);
+        else if (named) zone = db_zone_minutes_at(db, named, &zoned);
+        status = db_zone_shift(db, &zoned, zone, ins->offset, &shown);
+        if (status != DB_OK) return status;
+        *out = db_zone_local(&shown);
+        return DB_OK;
+    }
+    if (ins->index != 2) zone = db_session_minutes_at(db, &zoned);
+    else if (named) zone = db_zone_minutes_at(db, named, &zoned);
     return db_zone_shift(db, &zoned, zone, ins->offset, out);
 }
 

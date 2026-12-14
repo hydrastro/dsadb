@@ -35,6 +35,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -439,6 +440,7 @@ typedef struct statement {
     struct statement *next;
     char *name;
     char *sql;                      /* As prepared: $n rewritten to ?. */
+    char *text;                     /* As Parse gave it, for pg_stat_activity and the log. */
     db_stmt_t *stmt;                /* NULL for an empty query. */
     int params;                     /* The largest $n. */
     int *occurrence;                /* Of each ? (engine parameter), its n. */
@@ -522,6 +524,20 @@ typedef struct client {
 #endif
     int auth, scram_step, login_pending, strict_login;
     db_login_t *login;
+    /* pg_stat_activity: the role it runs as, its address, when it came,
+     * its transaction began, its last query began (that query's text) and
+     * its state last changed (seconds since 1970); what it waits for. A
+     * cancel (CancelRequest or pg_cancel_backend) that came while its
+     * statement waited or was not yet read fails that statement once it
+     * runs (cancel_pending); rerun: the message runs again after a wait. */
+    char role[64];
+    char addr[64];
+    int port;
+    double backend_start, xact_start, query_start, state_change;
+    char *query;
+    const char *wait_event;
+    int cancel_pending, rerun;
+    char zone_reported[64];         /* The TimeZone its ParameterStatus last gave. */
 } client_t;
 
 typedef struct server {
@@ -540,6 +556,14 @@ typedef struct server {
     client_t *owner;
     long next_pid;
     int woken;                      /* A waiting connection can go on: no sleep before the next round. */
+    unsigned long advisory_seen;    /* db_advisory_releases when last looked at. */
+    /* The connection whose messages are being handled (a CancelRequest
+     * that arrives while its statement runs stops it); pg_stat_activity's
+     * walk over the connections; /dev/urandom for the cancel keys. */
+    client_t *running;
+    client_t *activity_at;
+    size_t activity_index;
+    int random_fd;
     /* The store is due for a rewrite (db_compaction_due): new transactions
      * wait until the open ones end and it is done, or a second passes. */
     int draining;
@@ -953,9 +977,19 @@ static void send_db_error(server_t *s, client_t *c, const char *sql)
     if (s->options.verbose) fprintf(stderr, "dsadb: connection %ld: %s: %s\n", c->pid, e->sqlstate, e->message);
 }
 
+static void parameter_status(client_t *c, const char *name, const char *value);
+
 static void ready(server_t *s, client_t *c)
 {
     size_t at;
+    const char *zone;
+    c->cancel_pending = 0;
+    /* A changed TimeZone is reported, as PostgreSQL reports it. */
+    zone = db_current_time_zone(s->db);
+    if (strcmp(zone, c->zone_reported)) {
+        strncpy(c->zone_reported, zone, sizeof(c->zone_reported) - 1);
+        parameter_status(c, "TimeZone", c->zone_reported);
+    }
     at = begin(&c->held, 'Z');
     put_byte(&c->held, !db_in_transaction(s->db) ? 'I' : c->failed ? 'E' : 'T');
     finish(&c->held, at);
@@ -1854,6 +1888,279 @@ static long now_ms(void)
     return (long)t.tv_sec * 1000L + (long)(t.tv_nsec / 1000000L);
 }
 
+/* ---- activity, cancellation, the slow-statement log --------------------- */
+
+static double now_seconds(void)
+{
+    struct timeval t;
+    if (gettimeofday(&t, NULL) != 0) return (double)time(NULL);
+    return (double)t.tv_sec + (double)t.tv_usec / 1e6;
+}
+
+/* track_activity_query_size: a longer query is cut, at a character. */
+#define ACTIVITY_QUERY_SIZE 1024
+
+/* The time a log line begins with: PostgreSQL's default log_line_prefix,
+ * '%m [%p] ', the time in UTC to the millisecond and the connection. */
+static void log_stamp(char *out, size_t room, double now)
+{
+    time_t whole;
+    struct tm utc;
+    char day[32];
+    whole = (time_t)now;
+    if (!gmtime_r(&whole, &utc) || !strftime(day, sizeof(day), "%Y-%m-%d %H:%M:%S", &utc)) day[0] = '\0';
+    if (room > 48) sprintf(out, "%s.%03d UTC", day, (int)((now - (double)whole) * 1000.0) % 1000);
+    else if (room) out[0] = '\0';
+}
+
+/* A word, whole and without regard to case, somewhere in sql. */
+static int has_word(const char *sql, size_t n, const char *word)
+{
+    size_t i, k, w;
+    w = strlen(word);
+    for (i = 0; i + w <= n; i++) {
+        if (i && (isalnum((unsigned char)sql[i - 1]) || sql[i - 1] == '_')) continue;
+        for (k = 0; k < w && tolower((unsigned char)sql[i + k]) == word[k]; k++) {}
+        if (k == w && (i + w == n || (!isalnum((unsigned char)sql[i + w]) && sql[i + w] != '_'))) return 1;
+    }
+    return 0;
+}
+
+/* log_statement's class of one statement, as PostgreSQL's: 1 ddl, 2 a
+ * data change (mod), 3 any other. */
+static int statement_class(const char *sql, size_t n)
+{
+    static const char *const ddl[] = { "create", "alter", "drop", "grant", "revoke", "comment", "security", NULL };
+    static const char *const mod[] = { "insert", "update", "delete", "merge", "truncate", "replace", "upsert",
+                                       "load", NULL };
+    char w[3][32];
+    size_t k;
+    first_words(sql, n, w);
+    for (k = 0; ddl[k]; k++)
+        if (!strcmp(w[0], ddl[k])) return 1;
+    for (k = 0; mod[k]; k++)
+        if (!strcmp(w[0], mod[k])) return 2;
+    if (!strcmp(w[0], "copy")) return has_word(sql, n, "from") ? 2 : 3;
+    if (!strcmp(w[0], "with") || (!strcmp(w[0], "explain") && has_word(sql, n, "analyze")))
+        return has_word(sql, n, "insert") || has_word(sql, n, "update") || has_word(sql, n, "delete") ||
+               has_word(sql, n, "merge") ? 2 : 3;
+    return 3;
+}
+
+/* log_statement: a simple query's text when one of its statements is of a
+ * class the setting logs; an Execute's statement likewise. */
+static void log_statement(server_t *s, client_t *c, int type, const char *sql, size_t n)
+{
+    int level, least;
+    char stamp[64];
+    level = db_log_statement(s->db);
+    if (!level || !sql) return;
+    least = 3;
+    if (type == 'Q') {
+        size_t i, end, next;
+        for (i = 0; i < n && least > 1; i = next) {
+            int k;
+            next = statement_end(sql, n, i, &end);
+            if (skip_space(sql, end, i) == end) continue;
+            k = statement_class(sql + i, end - i);
+            if (k < least) least = k;
+        }
+    } else least = statement_class(sql, n);
+    if (least > level) return;
+    log_stamp(stamp, sizeof(stamp), now_seconds());
+    fprintf(stderr, "%s [%ld] LOG:  %s: %.*s\n", stamp, c->pid, type == 'Q' ? "statement" : "execute <unnamed>",
+            (int)(n > 1000000 ? 1000000 : n), sql);
+}
+
+/* A message that runs a query began: its text and time, logged if
+ * log_statement says so; a statement that runs again after a wait keeps
+ * both and is not logged again. */
+static void activity_start(server_t *s, client_t *c, int type, const char *sql, size_t n)
+{
+    if (c->rerun) return;
+    log_statement(s, c, type, sql, n);
+    if (!c->in_transaction) c->xact_start = 0;
+    c->query_start = c->state_change = now_seconds();
+    c->wait_event = NULL;
+    if (!sql) return;
+    if (n > ACTIVITY_QUERY_SIZE - 1) {
+        n = ACTIVITY_QUERY_SIZE - 1;
+        while (n && ((unsigned char)sql[n] & 0xC0) == 0x80) n--;
+    }
+    if (!c->query) c->query = (char *)malloc(ACTIVITY_QUERY_SIZE);
+    if (!c->query) return;
+    memcpy(c->query, sql, n);
+    c->query[n] = '\0';
+}
+
+/* The message ended: its transaction's start, the state's change, and the
+ * log of a statement that ran at least log_min_duration_statement. */
+static void activity_end(server_t *s, client_t *c, int type)
+{
+    double now;
+    long limit;
+    c->rerun = 0;
+    now = now_seconds();
+    if (c->in_transaction) {
+        if (!c->xact_start) c->xact_start = c->query_start ? c->query_start : now;
+    } else c->xact_start = 0;
+    c->state_change = now;
+    c->wait_event = NULL;
+    if ((type != 'Q' && type != 'E') || !c->query_start) return;
+    limit = db_log_min_duration(s->db);
+    if (limit >= 0 && (now - c->query_start) * 1000.0 >= (double)limit) {
+        char stamp[64];
+        log_stamp(stamp, sizeof(stamp), now);
+        fprintf(stderr, "%s [%ld] LOG:  duration: %.3f ms  %s: %s\n", stamp, c->pid,
+                (now - c->query_start) * 1000.0, type == 'Q' ? "statement" : "execute <unnamed>",
+                c->query ? c->query : "");
+    }
+}
+
+/* pg_stat_activity's rows: the connections that logged in. */
+static int activity_of(void *user, size_t index, db_activity_t *out)
+{
+    server_t *s;
+    client_t *c;
+    size_t k;
+    s = (server_t *)user;
+    if (s->activity_at && index == s->activity_index + 1) {
+        c = s->activity_at->next;
+        k = index;
+    } else {
+        c = s->clients;
+        k = 0;
+    }
+    for (; c; c = c->next) {
+        if (c->startup || c->auth || c->login_pending || c->closing == 2) continue;
+        if (k == index) break;
+        k++;
+    }
+    s->activity_at = c;
+    s->activity_index = index;
+    if (!c) return 0;
+    memset(out, 0, sizeof(*out));
+    out->pid = c->pid;
+    out->user = c->role[0] ? c->role : c->user;
+    out->application = c->application;
+    if (!c->local && c->addr[0]) {
+        out->client_addr = c->addr;
+        out->client_port = c->port;
+    } else out->client_port = -1;
+    out->backend_start = c->backend_start;
+    out->query_start = c->query_start;
+    out->state_change = c->state_change;
+    out->query = c->query ? c->query : "";
+    if (c == s->running) {
+        out->state = "active";
+        out->xact_start = c->xact_start ? c->xact_start : c->query_start;
+    } else if (c->waits_for || (c->in.used > c->consumed && !c->copy)) {
+        /* Its statement waits for another transaction, or for the
+         * database another one holds. */
+        out->state = "active";
+        out->xact_start = c->xact_start ? c->xact_start : c->query_start;
+        out->wait_event_type = "Lock";
+        out->wait_event = c->wait_event ? c->wait_event : c->waits_for ? "transactionid" : "relation";
+    } else {
+        out->state = !c->in_transaction && s->owner != c ? "idle" :
+                     c->failed ? "idle in transaction (aborted)" : "idle in transaction";
+        out->xact_start = c->in_transaction || s->owner == c ? c->xact_start : 0;
+        out->wait_event_type = "Client";
+        out->wait_event = "ClientRead";
+    }
+    return 1;
+}
+
+/* A cancel for the connection with pid (with a CancelRequest's key, which
+ * must match): 1 when it is the one whose statement runs, which stops;
+ * a statement that waits fails once it runs again, and a message not yet
+ * read fails as it runs; an idle connection has nothing to cancel. */
+static int cancel_backend(server_t *s, long pid, unsigned long key, int check_key)
+{
+    client_t *t;
+    for (t = s->clients; t && t->pid != pid; t = t->next) continue;
+    if (!t || t->startup || t->auth || t->closing || (check_key && (unsigned long)t->secret != key)) return 0;
+    if (t == s->running) return 1;
+    if (t->waits_for || t->in.used > t->consumed) {
+        t->cancel_pending = 1;
+        if (t->waits_for) {
+            t->waits_for = NULL;
+            s->woken = 1;
+        }
+    }
+    return 0;
+}
+
+static void accept_client(server_t *s, int listener, int local);
+
+/* The progress handler, every so many steps of a running statement: new
+ * connections are taken, and a CancelRequest on one stops the statement
+ * if it is the one it names. Other startup messages wait for the loop. */
+static int server_progress(void *user)
+{
+    server_t *s;
+    struct pollfd fds[2];
+    client_t *c;
+    int k, hit;
+    s = (server_t *)user;
+    if (!s->running) return 0;
+    for (k = 0; k < s->listener_count; k++) {
+        fds[k].fd = s->listeners[k];
+        fds[k].events = POLLIN;
+        fds[k].revents = 0;
+    }
+    if (poll(fds, (nfds_t)s->listener_count, 0) > 0)
+        for (k = 0; k < s->listener_count; k++)
+            if (fds[k].revents & POLLIN) accept_client(s, s->listeners[k], s->listener_local[k]);
+    hit = 0;
+    for (c = s->clients; c; c = c->next) {
+        unsigned char packet[16];
+        const unsigned char *p;
+        if (!c->startup || c->closing || c->tls || c->tls_start) continue;
+        if (c->in.used - c->consumed >= 16) p = c->in.data + c->consumed;
+        else if (c->in.used == c->consumed && recv(c->fd, packet, 16, MSG_PEEK | MSG_DONTWAIT) == 16) p = packet;
+        else continue;
+        if (get_int32(p) != 16 || get_int32(p + 4) != 80877102UL) continue;
+        if (p == packet && recv(c->fd, packet, 16, MSG_DONTWAIT) != 16) continue;
+        c->closing = 2;
+        if (cancel_backend(s, (long)get_int32(p + 8), get_int32(p + 12), 1)) hit = 1;
+    }
+    return hit;
+}
+
+/* pg_cancel_backend's and pg_terminate_backend's requests, after the
+ * statement that made them: a cancel as a CancelRequest's (a connection's
+ * own does nothing: its statement is over), a termination ends the
+ * connection, its open transaction rolled back. */
+static void drain_signals(server_t *s, client_t *c)
+{
+    long pid;
+    int terminate;
+    while (db_next_signal(s->db, &pid, &terminate)) {
+        client_t *t;
+        for (t = s->clients; t && t->pid != pid; t = t->next) continue;
+        if (!t || t->startup || t->closing) continue;
+        if (!terminate) {
+            if (t != c) (void)cancel_backend(s, pid, 0, 0);
+            continue;
+        }
+        send_error_fields(t, "FATAL", "57P01", "terminating connection due to administrator command", 0);
+        t->closing = 1;
+        if (s->options.verbose) fprintf(stderr, "dsadb: connection %ld terminated by connection %ld\n", t->pid, c->pid);
+    }
+}
+
+/* A cancel key no one can guess: a CancelRequest has no other proof. */
+static long cancel_key(server_t *s)
+{
+    unsigned char b[4];
+    unsigned long v;
+    v = ((unsigned long)rand() << 16) ^ (unsigned long)rand() ^ (unsigned long)now_ms();
+    if (s->random_fd >= 0 && read(s->random_fd, b, 4) == 4)
+        v = (unsigned long)b[0] << 24 | (unsigned long)b[1] << 16 | (unsigned long)b[2] << 8 | b[3];
+    return (long)(v & 0x7FFFFFFFUL);
+}
+
 /* A transaction ended (or its connection did): who waited for it runs. */
 static void wake_waiters(server_t *s, client_t *c)
 {
@@ -1879,6 +2186,16 @@ static int must_wait(server_t *s, client_t *c)
     if (!holder) return 0;
     for (h = s->clients; h && h->session != holder; h = h->next) continue;
     if (!h || h == c) return 0;
+    if (c->cancel_pending) {
+        c->cancel_pending = 0;
+        send_error_fields(c, "ERROR", "57014", "canceling statement due to user request", 0);
+        return -1;
+    }
+    {
+        const char *m;
+        m = db_last_error(s->db)->message;
+        c->wait_event = strstr(m, "advisory") ? "advisory" : strstr(m, "row") ? "tuple" : "transactionid";
+    }
     policy = db_deadlock_policy(s->db);
     if (policy == 1) {
         /* no_wait: as FOR UPDATE NOWAIT, for every row. */
@@ -1950,6 +2267,11 @@ static void end_notifies(server_t *s, client_t *c, int committed);
 
 static void settle_owner(server_t *s, client_t *c)
 {
+    /* An advisory lock let go: who waited for this connection runs. */
+    if (db_advisory_releases(s->db) != s->advisory_seen) {
+        s->advisory_seen = db_advisory_releases(s->db);
+        wake_waiters(s, c);
+    }
     c->in_transaction = db_in_transaction(s->db);
     if ((c->in_transaction && db_session_pinned(s->db)) || suspended_portal(c) || c->copy) {
         s->owner = c;
@@ -2111,6 +2433,7 @@ static void free_statement(server_t *s, statement_t *st)
     if (st->stmt) db_finalize(st->stmt);
     free(st->name);
     free(st->sql);
+    free(st->text);
     free(st->occurrence);
     free(st->oids);
     free(st);
@@ -2487,6 +2810,14 @@ static int simple_statement(server_t *s, client_t *c, const char *sql, const cha
     int in, retried;
     *copying = 0;
     first_words(sql, strlen(sql), words);
+    if (c->cancel_pending) {
+        /* Cancelled while it waited, or before it was read. */
+        c->cancel_pending = 0;
+        send_error_fields(c, "ERROR", "57014", "canceling statement due to user request", 0);
+        statement_failed(s, c);
+        settle_owner(s, c);
+        return 0;
+    }
     if (c->failed) {
         if (!ends_failed_block(words)) {
             send_error_fields(c, "ERROR", "25P02",
@@ -2761,7 +3092,8 @@ static void parse_message(server_t *s, client_t *c, const unsigned char *body, s
     if (!st) goto memory;
     st->name = copy_text(name, strlen(name));
     st->sql = rewrite_parameters(query, end, &st->occurrence, &st->occurrences, &st->params);
-    if (!st->name || !st->sql) { free_statement(s, st); goto memory; }
+    st->text = copy_text(query, end);
+    if (!st->name || !st->sql || !st->text) { free_statement(s, st); goto memory; }
     if (count > st->params) st->params = count;
     if (st->params) {
         st->oids = (unsigned long *)calloc((size_t)st->params, sizeof(unsigned long));
@@ -3130,6 +3462,14 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
         return;
     }
     sql = p->source->sql;
+    if (!p->started && p->source->text) activity_start(s, c, 'E', p->source->text, strlen(p->source->text));
+    if (c->cancel_pending) {
+        c->cancel_pending = 0;
+        send_error_fields(c, "ERROR", "57014", "canceling statement due to user request", 0);
+        statement_failed(s, c);
+        c->skipping = 1;
+        return;
+    }
     first_words(sql, strlen(sql), words);
     if (c->failed && !ends_failed_block(words)) {
         send_error_fields(c, "ERROR", "25P02",
@@ -3406,7 +3746,11 @@ static void finish_startup(server_t *s, client_t *c)
     c->login_pending = 0;
     superuser = 1;
     status = db_session_login(s->db, c->user);
-    if (status == DB_OK) superuser = !strcmp(c->user, "dsadb");
+    strcpy(c->role, "dsadb");
+    if (status == DB_OK) {
+        superuser = !strcmp(c->user, "dsadb");
+        strcpy(c->role, c->user);
+    }
     else if (status != DB_NOT_FOUND || c->strict_login) {
         const db_error_t *e;
         e = db_last_error(s->db);
@@ -3423,7 +3767,8 @@ static void finish_startup(server_t *s, client_t *c)
     parameter_status(c, "client_encoding", "UTF8");
     parameter_status(c, "DateStyle", "ISO, MDY");
     parameter_status(c, "IntervalStyle", "postgres");
-    parameter_status(c, "TimeZone", "UTC");
+    strncpy(c->zone_reported, db_current_time_zone(s->db), sizeof(c->zone_reported) - 1);
+    parameter_status(c, "TimeZone", c->zone_reported);
     parameter_status(c, "integer_datetimes", "on");
     parameter_status(c, "standard_conforming_strings", "on");
     parameter_status(c, "is_superuser", superuser ? "on" : "off");
@@ -3561,7 +3906,12 @@ static int startup_message(server_t *s, client_t *c, const unsigned char *body, 
         put_byte(&c->held, 'N');
         return 1;
     }
-    if (code == 80877102UL) return 0;   /* CancelRequest: nothing runs to cancel. */
+    if (code == 80877102UL) {
+        /* CancelRequest (pid, key): what that connection waits for is
+         * cancelled; this connection ends with no reply. */
+        if (size >= 12) (void)cancel_backend(s, (long)get_int32(body + 4), get_int32(body + 8), 1);
+        return 0;
+    }
     if (code >> 16 != 3) {
         send_error_fields(c, "FATAL", "08P01", "unsupported frontend protocol", 0);
         c->closing = 1;
@@ -3603,6 +3953,7 @@ static int startup_message(server_t *s, client_t *c, const unsigned char *body, 
         c->closing = 1;
         return 1;
     }
+    (void)db_session_set_pid(c->session, c->pid);
     c->startup = 0;
     method = c->local && s->options.auth_local >= 0 ? s->options.auth_local : s->options.auth;
     if (method == DB_AUTH_TRUST) {
@@ -3701,6 +4052,7 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
         switch (type) {
         case 'Q': {
             char *sql;
+            activity_start(s, c, 'Q', (const char *)p, length ? strlen((const char *)p) : 0);
             sql = copy_text((const char *)p, length ? strlen((const char *)p) : 0);
             if (!sql) {
                 send_error_fields(c, "FATAL", "53200", "out of memory", 0);
@@ -3732,14 +4084,17 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
             c->closing = 1;
             break;
         }
+        drain_signals(s, c);
         if (c->busy) {
             /* A statement waits for another transaction: the message is
              * read again when that one ends. */
             c->busy = 0;
             c->consumed = start;
+            c->rerun = 1;
             if (!db_sync_owed(s->db)) release_held(c);
             return 1;
         }
+        activity_end(s, c, type);
         c->wait_deadline = 0;
         /* With no sync owed, a reply needs no wait. */
         if (!db_sync_owed(s->db)) release_held(c);
@@ -3805,7 +4160,11 @@ static void accept_client(server_t *s, int listener, int local)
 {
     int fd, one, count;
     client_t *c;
-    fd = accept(listener, NULL, NULL);
+    struct sockaddr_storage peer;
+    socklen_t peer_size;
+    peer_size = sizeof(peer);
+    memset(&peer, 0, sizeof(peer));
+    fd = accept(listener, (struct sockaddr *)&peer, &peer_size);
     if (fd < 0) return;
     for (count = 0, c = s->clients; c; c = c->next) count++;
     if (count >= s->options.max_connections) {
@@ -3824,8 +4183,18 @@ static void accept_client(server_t *s, int listener, int local)
     c->startup = 1;
     c->local = local;
     c->pid = ++s->next_pid;
-    c->secret = (long)((unsigned long)rand() & 0x7FFFFFFFUL);
+    c->secret = cancel_key(s);
     c->active = time(NULL);
+    c->backend_start = c->state_change = now_seconds();
+    if (!local && peer.ss_family == AF_INET) {
+        const struct sockaddr_in *in4;
+        in4 = (const struct sockaddr_in *)&peer;
+        if (inet_ntop(AF_INET, &in4->sin_addr, c->addr, sizeof(c->addr))) c->port = ntohs(in4->sin_port);
+    } else if (!local && peer.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *in6;
+        in6 = (const struct sockaddr_in6 *)&peer;
+        if (inet_ntop(AF_INET6, &in6->sin6_addr, c->addr, sizeof(c->addr))) c->port = ntohs(in6->sin6_port);
+    }
     c->next = s->clients;
     s->clients = c;
 }
@@ -3882,6 +4251,8 @@ static void free_client(server_t *s, client_t *c)
     free(c->out.data);
     free(c->held.data);
     free(c->sets.data);
+    free(c->query);
+    if (s->activity_at == c) s->activity_at = NULL;
 #ifdef DSADB_TLS
     if (c->ssl) {
         if (c->tls) (void)SSL_shutdown(c->ssl);
@@ -4109,8 +4480,12 @@ int db_serve(db_t *db, const db_server_options_t *options)
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
-    srand((unsigned)time(NULL));
+    srand((unsigned)time(NULL) ^ (unsigned)getpid());
+    server.random_fd = open("/dev/urandom", O_RDONLY);
     db_set_group_commit(db, 1);
+    db_set_activity_source(db, activity_of, &server);
+    /* Every 16384 steps of a statement: a CancelRequest stops it. */
+    db_set_progress_handler(db, 16384, server_progress, &server);
     {
         int tcp;
         tcp = server.options.host && *server.options.host;
@@ -4134,7 +4509,9 @@ int db_serve(db_t *db, const db_server_options_t *options)
         pending = 0;
         for (c = server.clients; c; c = c->next) {
             budget = ROUND_MESSAGES;
+            server.running = c;
             if (!c->closing && !handle_messages(&server, c, &budget)) c->closing = 2;
+            server.running = NULL;
             if (budget == 0) pending = 1;
         }
         if (db_sync_owed(db)) {
@@ -4263,6 +4640,9 @@ int db_serve(db_t *db, const db_server_options_t *options)
     (void)db_session_use(db, NULL);
     (void)db_sync(db);
     db_set_group_commit(db, 0);
+    db_set_activity_source(db, NULL, NULL);
+    db_set_progress_handler(db, 0, NULL, NULL);
+    if (server.random_fd >= 0) close(server.random_fd);
     for (k = 0; k < server.listener_count; k++) close(server.listeners[k]);
     if (server.socket_path[0]) (void)unlink(server.socket_path);
     free(fds);

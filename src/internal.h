@@ -141,6 +141,16 @@ const char *db_map_kind_name(int kind);
 #define DB_DOOM_WOUNDED 3          /* An older transaction needed a row it held. */
 #define DB_DOOM_SNAPSHOT 4         /* A commit its snapshot cannot see past (REPEATABLE READ). */
 #define DB_DOOM_SERIAL 5           /* A read made a committed pivot (SERIALIZABLE, ssi.c). */
+/* Row lock modes, PostgreSQL's: two conflict when their sum passes 4. */
+#define DB_ROW_KEY_SHARE 1
+#define DB_ROW_SHARE 2
+#define DB_ROW_NO_KEY_UPDATE 3
+#define DB_ROW_UPDATE 4
+typedef struct row_mark {
+    const struct db_table *table;
+    size_t position;
+    int mode;
+} row_mark_t;
 int db_scheduler_spec_parse(const char *text, size_t size, long *out);
 void db_scheduler_spec_text(long spec, char *out, size_t room);
 int db_deadlock_spec_parse(const char *text, size_t size, long *out);
@@ -421,7 +431,7 @@ typedef enum db_info_kind {
     INFO_SQL_FEATURES, INFO_SQL_PARTS, INFO_SQL_IMPLEMENTATION_INFO, INFO_SQL_SIZING,
     /* pg_catalog's views that drivers read (information_schema.c). */
     INFO_PG_CURSORS, INFO_PG_SETTINGS, INFO_PG_DATABASE, INFO_PG_NAMESPACE, INFO_PG_TABLES, INFO_PG_VIEWS,
-    INFO_PG_STAT_TABLES,
+    INFO_PG_STAT_TABLES, INFO_PG_LOCKS, INFO_PG_STAT_ACTIVITY,
     /* pg_catalog's relations psql and introspection read (pg_catalog.c). */
     INFO_PG_CLASS, INFO_PG_ATTRIBUTE, INFO_PG_TYPE, INFO_PG_INDEX, INFO_PG_CONSTRAINT, INFO_PG_ATTRDEF,
     INFO_PG_AM, INFO_PG_ROLES, INFO_PG_AUTHID, INFO_PG_USER, INFO_PG_SHADOW, INFO_PG_AUTH_MEMBERS,
@@ -450,7 +460,7 @@ enum {
     PGF_COL_DESCRIPTION, PGF_GET_USERBYID, PGF_TABLE_IS_VISIBLE, PGF_IS_VISIBLE, PGF_FALSE, PGF_SAME,
     PGF_RELATION_SIZE, PGF_INDEXES_SIZE, PGF_SIZE_PRETTY, PGF_NULL_TEXT, PGF_SERIAL_SEQUENCE,
     PGF_REGCLASS, PGF_REGTYPE, PGF_REGNAMESPACE, PGF_REGROLE, PGF_REGPROC, PGF_QUOTE_IDENT,
-    PGF_STAT_STATEMENTS_RESET
+    PGF_STAT_STATEMENTS_RESET, PGF_BACKEND_PID, PGF_CANCEL_BACKEND, PGF_TERMINATE_BACKEND, PGF_HASHTEXT
 };
 /* A pg_catalog function's code for name with args arguments, or -1; its result type. */
 int db_pg_function(const char *name, size_t args);
@@ -727,6 +737,7 @@ typedef enum db_op {
     OP_SET_CONFIG,                 /* PostgreSQL's set_config(name, value, local): the value. */
     OP_CURRENT_SETTING,            /* current_setting(name [, missing_ok]): an engine setting's text. */
     OP_PG_CATALOG,                 /* A pg_catalog function (pg_catalog.c); value: its PGF_ code. */
+    OP_ADVISORY,                   /* An advisory lock function (advisory.c); value: its code. */
     /* PostgreSQL's x op ANY (array) and x op ALL (array): two operands,
      * the comparison in value.u.basic.integer. */
     OP_ANY_ARRAY, OP_ALL_ARRAY,
@@ -1312,6 +1323,7 @@ typedef struct db_join {
     int hidden; /* right input is out of scope after a semi/anti join */
     char *name, *alias;
     db_table_t *table;
+    int lock;                      /* SELECT ... FOR UPDATE locks its rows (concurrency.c). */
     size_t cached_block;
     int page_probe, streaming;
     db_stmt_t *page_reader;        /* Independent forward scan for this join stage. */
@@ -1624,6 +1636,8 @@ typedef struct db_change {
 typedef struct db_savepoint {
     char name[64];
     size_t change_count;
+    size_t mark_count;             /* The row locks taken before it (concurrency.c). */
+    unsigned long advisory_serial; /* The advisory lock changes before it (advisory.c). */
 } db_savepoint_t;
 enum { DELTA_NONE, DELTA_OLD, DELTA_NEW, DELTA_FINAL };
 enum {
@@ -1662,6 +1676,9 @@ enum {
     DB_SETTING_SERIALIZABLE_ISOLATION,
     DB_SETTING_PRED_LOCKS,
     DB_SETTING_PRED_LOCK_MAP,
+    DB_SETTING_LOG_MIN_DURATION,
+    DB_SETTING_LOG_STATEMENT,
+    DB_SETTING_AT_TIME_ZONE,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -1700,6 +1717,30 @@ struct db {
     unsigned long layout_epoch;     /* Source of table layout versions. */
     ds_vec_t journal;               /* Undo in reverse, encode forward at commit. */
     ds_vec_t savepoints;
+    /* Row locks (SELECT ... FOR UPDATE and the others, concurrency.c): the
+     * running transaction's rows (row_mark_t), and the parked transactions'
+     * by row: row_marks maps a row to its first holder in mark_pool. */
+    ds_vec_t marks;
+    /* pg_stat_activity's rows, from a server (db_set_activity_source), and
+     * the pg_cancel_backend and pg_terminate_backend requests it carries
+     * out (pid, terminate). */
+    db_activity_fn activity;
+    void *activity_user;
+    ds_vec_t signals;
+    int signals_ready;
+    /* Advisory locks (advisory.c), and how many times one was let go; the
+     * changes of the open transactions' and statements' holds, numbered
+     * (a statement that waits, and ROLLBACK TO, take theirs back). */
+    ds_vec_t advisory;
+    int advisory_ready;
+    unsigned long advisory_releases;
+    ds_vec_t advisory_log;
+    int advisory_log_ready;
+    unsigned long advisory_serial;
+    int row_marks_ready;
+    db_map_t row_marks;
+    ds_vec_t mark_pool;
+    size_t mark_free;
     struct db_live *live;
     struct ds_page_store *read_store;
     /* Decoded blocks of page-backed tables, newest first, charged to the
@@ -1752,6 +1793,9 @@ struct db {
     const char *dropping_module;    /* DROP MODULE: the module whose routines may go. */
     int session_read_only;          /* SET SESSION CHARACTERISTICS: transactions are READ ONLY. */
     int session_zone;               /* SET TIME ZONE: minutes east of UTC (0, UTC, by default). */
+    const struct db_zone *session_named;  /* SET TIME ZONE 'Europe/Rome': its rules (zones.c); NULL: session_zone. */
+    struct db_zone *zones;          /* Named zones read so far (zones.c). */
+    char zone_text[16];             /* db_current_time_zone's displacement. */
     int next_access_mode;           /* SET TRANSACTION outside one: 1 READ ONLY, 2 READ WRITE next. */
     int next_isolation;             /* ... and its ISOLATION LEVEL (1, 2, 3; 0 none). */
     char *session_user;             /* SET SESSION AUTHORIZATION; NULL: "dsadb". */
@@ -2101,6 +2145,15 @@ struct db_stmt {
     /* SERIALIZABLE (ssi.c): the key the table's probe read, when one did. */
     int ssi_keyed;
     unsigned long ssi_list, ssi_hash;
+    /* FOR UPDATE | NO KEY UPDATE | SHARE | KEY SHARE (concurrency.c): the
+     * mode (DB_ROW_*), NOWAIT (1) or SKIP LOCKED (2), OF's names (lock_all:
+     * a clause without OF), whether the first FROM item is locked, the
+     * hidden result slot of the locked rows' ids, and an execution that
+     * buffers its rows while it locks them. */
+    int lock_mode, lock_wait, lock_all, lock_left, lock_running;
+    int advisory_calls;             /* Calls an advisory lock function: its rows are made at once. */
+    char **lock_of;
+    size_t lock_of_count, lock_slot;
     int group_all, empty_group, order_all;
     int star, if_not_exists, no_data, default_values, skip_conflict;
     int temporary, on_commit_delete;   /* CREATE ... TEMPORARY TABLE, ON COMMIT DELETE ROWS. */
@@ -2238,6 +2291,7 @@ struct db_stmt {
     int isolation;                 /* ... ISOLATION LEVEL: 1 READ [UN]COMMITTED, 2 REPEATABLE READ, 3 SERIALIZABLE */
     int session_modes;             /* SET SESSION CHARACTERISTICS AS TRANSACTION. */
     int zone_minutes;              /* SET TIME ZONE. */
+    char *zone_name;               /* SET TIME ZONE 'Europe/Rome': the zone's name (zones.c). */
     char *prepare_name;            /* PREPARE and DEALLOCATE (NULL: ALL). */
     char *prepare_text;
     const char *dynamic_name;      /* EXECUTE name: prepared at prepared_serial dynamic_serial. */
@@ -3488,6 +3542,36 @@ void db_snapshot_close(db_t *db);
 int db_snapshot_keep(db_t *db, unsigned long serial);
 db_status_t db_snapshot_conflicts(db_t *db, size_t mark);
 db_status_t db_snapshot_rebase(db_t *db);
+/* Advisory locks (advisory.c). */
+int db_advisory_function(const char *name, size_t args);
+int db_advisory_type(int code);
+db_status_t db_advisory_call(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
+void db_advisory_end_transaction(db_t *db);
+unsigned long db_advisory_serial(const db_t *db);
+void db_advisory_undo(db_t *db, unsigned long serial, int xact_only);
+void db_advisory_statement_end(db_t *db);
+void db_advisory_forget(db_t *db, const void *owner);
+void db_advisory_close(db_t *db);
+int db_advisory_lock_row(db_t *db, size_t i, long *pid, long *classid, long *objid, int *objsubid, int *shared);
+long db_session_pid(const db_t *db, const db_session_t *s);
+int db_temporal_from_seconds(double seconds, db_temporal_t *value);
+/* Named time zones (zones.c). */
+typedef struct db_zone db_zone_t;
+const db_zone_t *db_zone_find(db_t *db, const char *name, size_t size);
+const char *db_zone_name(const db_zone_t *z);
+long db_zone_utc_offset(const db_zone_t *z, double utc);
+long db_zone_local_offset(const db_zone_t *z, double local);
+void db_zones_close(db_t *db);
+db_status_t db_set_time_zone(db_t *db, const char *name, int minutes);
+int db_zone_minutes_at(db_t *db, const db_zone_t *z, const db_value_t *v);
+int db_zone_minutes_for(db_t *db, const db_zone_t *z, const db_value_t *local);
+int db_session_minutes_at(db_t *db, const db_value_t *v);
+int db_session_minutes_for(db_t *db, const db_value_t *local);
+/* Row locks (concurrency.c). */
+const void *db_row_holder(db_t *db, const db_table_t *t, size_t position, int mode);
+db_status_t db_row_lock(db_t *db, const db_table_t *t, size_t position, int mode, int wait, int *skipped);
+void db_marks_truncate(db_t *db, size_t count);
+void db_marks_forget(db_t *db, const void *owner, ds_vec_t *marks);
 /* Serializable snapshot isolation (ssi.c). */
 typedef struct db_ssi_xact db_ssi_xact_t;
 #define DB_SSI_PRIMARY 1UL             /* A key list: the INTEGER primary key's. */

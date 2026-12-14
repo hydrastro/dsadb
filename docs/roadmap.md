@@ -236,6 +236,22 @@ read-only transactions that skip the watch once safe (PostgreSQL's safe
 snapshots), the buffer manager for databases larger than memory, and
 more than one core.
 
+1.13 locked rows and keys as PostgreSQL's applications lock them:
+`SELECT ... FOR UPDATE` and its three weaker modes with NOWAIT and SKIP
+LOCKED (row marks held in a map by owner, mode and row, registered when a
+transaction parks), and advisory locks with savepoint-aware release. With
+these the concurrency-control box has every lock a PostgreSQL program
+asks for. The server gained the operations a production deployment
+needs: `pg_stat_activity`, cancellation (CancelRequest checked inside
+running statements through the progress handler, and lock waits
+cancelled), `pg_cancel_backend`, `pg_terminate_backend`, and statement
+logs in PostgreSQL's line format. Time zones gained the IANA database
+(TZif with POSIX footers, PostgreSQL's gap and overlap rule) and a switch
+to PostgreSQL's AT TIME ZONE meaning. Left: foreign keys checked against
+the latest rows under snapshots, range holds finer than a table, the
+buffer manager for databases larger than memory, more than one core,
+replication and point-in-time recovery, and pg_dump's catalog queries.
+
 ## Design: concurrent transactions
 
 pgbench's TPC-B measures the gap: with four clients PostgreSQL ran 3,105

@@ -111,6 +111,8 @@ typedef struct parser {
     hierarchy_t *hier_tail;        /* The last query's, for ORDER [SIBLINGS] BY. */
     struct distinct_on *distinct_on; /* The last query's DISTINCT ON, for its ORDER BY. */
     db_stmt_t *tail_stmt;          /* read_query's statement: its ORDER BY is query_tail's. */
+    int advisory;                   /* An advisory lock function was called. */
+    int with_modify;               /* The statement's read_query may be WITH ... INSERT, UPDATE, DELETE or MERGE. */
     db_stmt_t *merge_target;       /* MERGE's statement while its WHEN clauses parse. */
     struct srf_item *srf;          /* The select list being read takes a set-returning call. */
     const char *rls_skip;          /* A row security policy's own query: its table read whole. */
@@ -2071,7 +2073,6 @@ static int compat_call(parser_t *p, db_expr_t *expr)
         { "database", 0, "CURRENT_SCHEMA" }, { "schema", 0, "CURRENT_SCHEMA" },
         { "version", 0, "'DSA DB " DB_VERSION "'" },
         { "current_database", 0, "'dsadb'" }, { "current_catalog", 0, "'dsadb'" },
-        { "pg_backend_pid", 0, "0" },
         { "pg_is_in_recovery", 0, "FALSE" },
         { "current_schemas", 1, "CASE WHEN \"$1\" THEN ARRAY['pg_catalog', CURRENT_SCHEMA] "
           "ELSE ARRAY[CURRENT_SCHEMA] END" },
@@ -2443,6 +2444,32 @@ static int pg_catalog_call(parser_t *p, db_expr_t *expr)
     code = db_pg_function(expr->name, expr->index);
     if (code < 0) {
         parse_fail(p, DB_SYNTAX, "wrong argument count for a pg_catalog function");
+        return 1;
+    }
+    db_value_clear(&expr->value);
+    expr->value.u.basic.integer = code;
+    return 1;
+}
+
+/* Advisory locks (advisory.c): pg_advisory_lock and the others. */
+static int advisory_call(parser_t *p, db_expr_t *expr)
+{
+    db_expr_t *tail;
+    int code;
+    if (db_advisory_function(expr->name, 0) < 0 && db_advisory_function(expr->name, 1) < 0 &&
+        db_advisory_function(expr->name, 2) < 0)
+        return 0;
+    expr->op = OP_ADVISORY;
+    p->advisory = 1;
+    tail = NULL;
+    if (followed_by(p, TK_RPAREN, NULL)) {
+        advance(p);
+        advance(p);
+    } else arg_list(p, expr, &tail);
+    if (p->status != DB_OK) return 1;
+    code = db_advisory_function(expr->name, expr->index);
+    if (code < 0) {
+        parse_fail(p, DB_SYNTAX, "wrong argument count for an advisory lock function");
         return 1;
     }
     db_value_clear(&expr->value);
@@ -3999,6 +4026,7 @@ static db_expr_t *prefix(parser_t *p)
                 return p->status == DB_OK ? expr : NULL;
             }
             if (pg_catalog_call(p, expr)) return p->status == DB_OK ? expr : NULL;
+            if (advisory_call(p, expr)) return p->status == DB_OK ? expr : NULL;
             if (scalar_call(p, expr)) return expr;
             if (window_call(p, expr)) return p->status == DB_OK ? expr : NULL;
             expr->op = OP_AGG;
@@ -4393,13 +4421,19 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
                 *p = look;
                 parent = node(p, OP_AT_ZONE, offset);
                 if (!parent) break;
+                /* at_time_zone: SQL's or PostgreSQL's meaning, as when
+                 * prepared (a change of it prepares the statement again). */
+                db_value_clear(&parent->value);
+                parent->value.u.basic.integer = p->stmt->db->settings[DB_SETTING_AT_TIME_ZONE] != 0;
+                p->stmt->db->resolved_names++;
                 tail = NULL;
                 add_arg(parent, &tail, left);
                 parent->index = 1;
                 if (!take_keyword(p, "local")) {
+                    /* Left to right: x AT TIME ZONE a AT TIME ZONE b. */
                     expect_keyword(p, "time");
                     expect_keyword(p, "zone");
-                    add_arg(parent, &tail, expression(p, 80));
+                    add_arg(parent, &tail, expression(p, 81));
                     parent->index = 2;
                 }
                 left = parent;
@@ -4634,7 +4668,8 @@ static int fixed_tree(const db_expr_t *e, size_t depth)
     if (!e || depth > 64) return 0;
     if (e->op == OP_LITERAL) return 1;
     if (e->op < OP_NEG || e->op == OP_SUBQUERY || e->op == OP_NEXTVAL || e->op == OP_CURRVAL ||
-        e->op == OP_SETVAL || e->op == OP_RANDOM || e->op == OP_UUID || e->op == OP_CALL || e->op == OP_SAMPLE)
+        e->op == OP_SETVAL || e->op == OP_RANDOM || e->op == OP_UUID || e->op == OP_CALL || e->op == OP_SAMPLE ||
+        e->op == OP_ADVISORY)
         return 0;
     for (arg = e->left; arg; arg = arg->next)
         if (!fixed_tree(arg, depth + 1)) return 0;
@@ -14280,25 +14315,52 @@ static void query_tail(parser_t *p)
         } else expect_keyword(p, "only");
     }
     /* FOR UPDATE | NO KEY UPDATE | SHARE | KEY SHARE [OF table, ...]
-     * [NOWAIT | SKIP LOCKED], and MySQL's LOCK IN SHARE MODE: the rows read
-     * stay locked until the transaction ends. One writer at a time holds
-     * every lock already, so there is nothing to wait for or skip. */
+     * [NOWAIT | SKIP LOCKED], and MySQL's LOCK IN SHARE MODE: the rows the
+     * query returns stay locked until the transaction ends (concurrency.c).
+     * Several clauses lock their tables in the strongest mode named. */
     while (p->status == DB_OK && keyword(p, "for")) {
         parser_t look;
+        int mode;
         look = *p;
         advance(&look);
         if (!keyword(&look, "update") && !keyword(&look, "share") && !keyword(&look, "no") && !keyword(&look, "key"))
             break;
         *p = look;
-        if (take_keyword(p, "no")) { expect_keyword(p, "key"); expect_keyword(p, "update"); }
-        else if (take_keyword(p, "key")) expect_keyword(p, "share");
-        else if (!take_keyword(p, "update")) expect_keyword(p, "share");
-        if (take_keyword(p, "of")) {
-            int qualified;
-            do { qualified_name(p, NULL, &qualified); }
-            while (p->status == DB_OK && p->token == TK_COMMA && (advance(p), 1));
+        if (take_keyword(p, "no")) {
+            expect_keyword(p, "key");
+            expect_keyword(p, "update");
+            mode = DB_ROW_NO_KEY_UPDATE;
+        } else if (take_keyword(p, "key")) {
+            expect_keyword(p, "share");
+            mode = DB_ROW_KEY_SHARE;
+        } else if (take_keyword(p, "update")) mode = DB_ROW_UPDATE;
+        else {
+            expect_keyword(p, "share");
+            mode = DB_ROW_SHARE;
         }
-        if (!take_keyword(p, "nowait") && take_keyword(p, "skip")) expect_keyword(p, "locked");
+        if (mode > p->stmt->lock_mode) p->stmt->lock_mode = mode;
+        if (take_keyword(p, "of")) {
+            do {
+                char *name;
+                name = identifier(p);
+                while (p->status == DB_OK && p->token == TK_DOT) {
+                    advance(p);
+                    name = identifier(p);
+                }
+                if (p->status != DB_OK) break;
+                if (!p->stmt->lock_of) {
+                    p->stmt->lock_of = (char **)db_arena_alloc(p->stmt, 32 * sizeof(char *));
+                    if (!p->stmt->lock_of) { p->status = db_alloc_error(p->stmt->db); break; }
+                }
+                if (p->stmt->lock_of_count == 32) { parse_fail(p, DB_LIMIT, "too many tables in a locking clause"); break; }
+                p->stmt->lock_of[p->stmt->lock_of_count++] = name;
+            } while (p->status == DB_OK && p->token == TK_COMMA && (advance(p), 1));
+        } else p->stmt->lock_all = 1;
+        if (take_keyword(p, "nowait")) p->stmt->lock_wait = 1;
+        else if (take_keyword(p, "skip")) {
+            expect_keyword(p, "locked");
+            p->stmt->lock_wait = 2;
+        }
     }
     if (p->status == DB_OK && keyword(p, "lock")) {
         parser_t look;
@@ -14309,6 +14371,8 @@ static void query_tail(parser_t *p)
             advance(p);
             expect_keyword(p, "share");
             expect_keyword(p, "mode");
+            if (!p->stmt->lock_mode) p->stmt->lock_mode = DB_ROW_SHARE;
+            p->stmt->lock_all = 1;
         }
     }
 }
@@ -15632,14 +15696,18 @@ static void compound_outputs(parser_t *p)
     }
 }
 
+static void insert_statement(parser_t *p);
+
 static void read_query(parser_t *p)
 {
     db_derived_t *saved, *d;
     db_stmt_t *tail;
     char *name;
-    int recursive;
+    int recursive, modify;
     saved = p->scope;
     tail = p->tail_stmt;
+    modify = p->with_modify;
+    p->with_modify = 0;
     if (take_keyword(p, "with")) {
         recursive = take_keyword(p, "recursive");
         while (p->status == DB_OK) {
@@ -15655,6 +15723,18 @@ static void read_query(parser_t *p)
             p->scope = d;
             if (p->token != TK_COMMA) break;
             advance(p);
+        }
+        /* WITH ... INSERT, UPDATE, DELETE or MERGE: the statement reads
+         * the WITH queries as tables, as PostgreSQL's does. */
+        if (modify && p->status == DB_OK &&
+            (keyword(p, "insert") || keyword(p, "update") || keyword(p, "delete") || keyword(p, "merge"))) {
+            if (take_keyword(p, "update")) modify_rows(p, ST_UPDATE);
+            else if (take_keyword(p, "delete")) modify_rows(p, ST_DELETE);
+            else if (take_keyword(p, "merge")) merge_statement(p);
+            else insert_statement(p);
+            p->tail_stmt = tail;
+            p->scope = saved;
+            return;
         }
     }
     if (p->status == DB_OK) {
@@ -15776,15 +15856,16 @@ static void transaction_statement(parser_t *p)
                     identifier(p);
                     return;
                 }
-                if (p->status == DB_OK && p->token == TK_STRING && !p->binary) {
+                if (p->status == DB_OK && ((p->token == TK_STRING && !p->binary) || p->token == TK_NAME)) {
                     char *text;
                     size_t size;
-                    text = string_literal(p, &size);
-                    if (text && !db_zone_text(text, size, &s->zone_minutes))
-                        parse_fail(p, DB_RANGE, "invalid time zone displacement");
+                    /* A displacement, UTC, or a zone's name (Europe/Rome),
+                     * which SET finds (zones.c). */
+                    text = p->token == TK_STRING ? string_literal(p, &size) : identifier(p);
+                    if (text && !db_zone_text(text, strlen(text), &s->zone_minutes)) s->zone_name = text;
                     return;
                 }
-                parse_fail(p, DB_SYNTAX, "SET timezone takes a displacement or UTC");
+                parse_fail(p, DB_SYNTAX, "SET timezone takes a displacement, UTC or a zone's name");
                 return;
             }
             s->kind = ST_SET_SCHEMA;
@@ -15838,13 +15919,12 @@ static void transaction_statement(parser_t *p)
             expect_keyword(p, "zone");
             s->kind = ST_SET_ZONE;
             s->zone_minutes = 0;
-            if (take_keyword(p, "local")) return;
+            if (take_keyword(p, "local") || take_keyword(p, "default")) return;
             if (p->status == DB_OK && p->token == TK_STRING && !p->binary) {
                 char *text;
                 size_t size;
                 text = string_literal(p, &size);
-                if (text && !db_zone_text(text, size, &s->zone_minutes))
-                    parse_fail(p, DB_RANGE, "invalid time zone displacement");
+                if (text && !db_zone_text(text, size, &s->zone_minutes)) s->zone_name = text;
                 return;
             }
             if (p->status == DB_OK && !interval_literal(p, &zone)) {
@@ -15911,6 +15991,12 @@ static void transaction_statement(parser_t *p)
             if (!name) return;
             which = db_setting_find(name, size);
             advance(p);
+            if (!strcmp(name, "timezone") || !strcmp(name, "time_zone")) {
+                /* RESET timezone: UTC, the server's own. */
+                s->kind = ST_SET_ZONE;
+                s->zone_minutes = 0;
+                return;
+            }
             if (which >= 0) {
                 s->set_which[0] = which;
                 s->set_value[0] = db_setting_default(which);
@@ -16322,6 +16408,28 @@ static void conflict_update(parser_t *p)
 /* REPLACE INTO and INSERT OR REPLACE (MySQL, SQLite): a row whose primary
  * key is taken replaces the row there, every column from the new row
  * (defaults for those it leaves out) but generated and identity columns. */
+static void replace_rows(parser_t *p);
+
+/* INSERT ...: INSERT IGNORE and INSERT OR IGNORE skip rows whose keys are
+ * taken; REPLACE INTO and INSERT OR REPLACE replace those rows. */
+static void insert_statement(parser_t *p)
+{
+    int ignore, replace;
+    replace = keyword(p, "replace");
+    advance(p);
+    ignore = !replace && take_keyword(p, "ignore");
+    if (!replace && !ignore && take_keyword(p, "or")) {
+        ignore = take_keyword(p, "ignore");
+        if (!ignore) { expect_keyword(p, "replace"); replace = 1; }
+    }
+    insert_rows(p);
+    if (replace) replace_rows(p);
+    else if (ignore && p->status == DB_OK && keyword(p, "on"))
+        parse_fail(p, DB_SYNTAX, "INSERT IGNORE takes no ON CONFLICT clause");
+    else if (ignore) p->stmt->skip_conflict = 1;
+    else conflict_clause(p);
+}
+
 static void replace_rows(parser_t *p)
 {
     db_table_t **found;
@@ -19842,9 +19950,26 @@ static void session_assignments(parser_t *p)
                     text = token_text(p, &size);
                     advance(p);
                 } else if (p->token == TK_MINUS) {
-                    /* No setting takes a negative value. */
-                    parse_fail(p, DB_RANGE, "invalid value for parameter");
-                    return;
+                    /* A negative number: log_min_duration_statement's -1. */
+                    char *digits;
+                    size_t n;
+                    advance(p);
+                    if (p->token != TK_NUMBER) {
+                        parse_fail(p, DB_RANGE, "invalid value for parameter");
+                        return;
+                    }
+                    digits = token_text(p, &n);
+                    if (!digits) return;
+                    text = (char *)db_arena_alloc(p->stmt, n + 2);
+                    if (!text) {
+                        p->status = db_alloc_error(p->stmt->db);
+                        return;
+                    }
+                    text[0] = '-';
+                    memcpy(text + 1, digits, n);
+                    text[n + 1] = '\0';
+                    size = n + 1;
+                    advance(p);
                 } else {
                     parse_fail(p, DB_SYNTAX, "expected a value for the parameter");
                     return;
@@ -20486,6 +20611,7 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
     memset(&p, 0, sizeof(p));
     p.stmt = stmt; p.sql = sql; p.size = size;
     parse_statement(&p);
+    if (p.advisory) stmt->advisory_calls = 1;
     if (!scoped && db->resolved_names != resolved) {
         stmt->resolves = 1;
         stmt->resolution_serial = db->resolution_serial;
@@ -20554,8 +20680,11 @@ static void parse_statement(parser_t *pp)
             { p.status = db_fail(stmt->db, DB_SYNTAX, p.start, "EXPLAIN requires a query"); return; }
     }
     if (!stmt->explain_only && starts_query(&p) && outfile_statement(&p)) {}
-    else if (starts_query(&p) || keyword(&p,"values") || p.token == TK_LPAREN)
+    else if (starts_query(&p) || keyword(&p,"values") || p.token == TK_LPAREN) {
+        p.with_modify = !stmt->explain_only;
         read_query(&p);
+        p.with_modify = 0;
+    }
     else if (!stmt->explain_only && (keyword(&p, "show") || keyword(&p, "describe") || keyword(&p, "desc")))
         show_statement(&p);
     else if (!stmt->explain_only && take_keyword(&p, "grant")) grant_statement(&p, 0);
@@ -20959,24 +21088,7 @@ static void parse_statement(parser_t *pp)
     }
     else if (!stmt->explain_only && keyword(&p, "declare") && declare_temporary(&p)) {}
     else if (!stmt->explain_only && take_keyword(&p, "declare")) declare_cursor(&p);
-    else if (!stmt->explain_only && (keyword(&p, "insert") || keyword(&p, "replace"))) {
-        /* INSERT IGNORE and INSERT OR IGNORE skip rows whose keys are taken;
-         * REPLACE INTO and INSERT OR REPLACE replace those rows. */
-        int ignore, replace;
-        replace = keyword(&p, "replace");
-        advance(&p);
-        ignore = !replace && take_keyword(&p, "ignore");
-        if (!replace && !ignore && take_keyword(&p, "or")) {
-            ignore = take_keyword(&p, "ignore");
-            if (!ignore) { expect_keyword(&p, "replace"); replace = 1; }
-        }
-        insert_rows(&p);
-        if (replace) replace_rows(&p);
-        else if (ignore && p.status == DB_OK && keyword(&p, "on"))
-            parse_fail(&p, DB_SYNTAX, "INSERT IGNORE takes no ON CONFLICT clause");
-        else if (ignore) stmt->skip_conflict = 1;
-        else conflict_clause(&p);
-    }
+    else if (!stmt->explain_only && (keyword(&p, "insert") || keyword(&p, "replace"))) insert_statement(&p);
     else if (!stmt->explain_only && take_keyword(&p, "update")) modify_rows(&p, ST_UPDATE);
     else if (!stmt->explain_only && take_keyword(&p, "call")) call_statement(&p);
     else if (!stmt->explain_only && take_keyword(&p, "merge")) merge_statement(&p);

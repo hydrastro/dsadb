@@ -1833,7 +1833,7 @@ static int constant_tree(const db_expr_t *expr, size_t depth)
     if (!expr || depth > 64) return 0;
     if (expr->op == OP_LITERAL || expr->op == OP_PARAM || expr->op == OP_OUTER || expr->op == OP_VARIABLE) return 1;
     if (expr->op < OP_NEG || expr->op == OP_SUBQUERY || expr->op == OP_NEXTVAL || expr->op == OP_CURRVAL ||
-        expr->op == OP_SETVAL || expr->op == OP_SET_CONFIG) return 0;
+        expr->op == OP_SETVAL || expr->op == OP_SET_CONFIG || expr->op == OP_ADVISORY) return 0;
     for (arg = expr->left; arg; arg = arg->next)
         if (!constant_tree(arg, depth + 1)) return 0;
     return !expr->right || constant_tree(expr->right, depth + 1);
@@ -3292,7 +3292,8 @@ static int computed_bound(const db_expr_t *expr, size_t depth)
     if (is_bound_value(expr)) return 1;
     if (expr->op < OP_NEG || expr->op == OP_SUBQUERY || expr->op == OP_NEXTVAL || expr->op == OP_CURRVAL ||
         expr->op == OP_SETVAL || expr->op == OP_RANDOM || expr->op == OP_UUID || expr->op == OP_CALL ||
-        expr->op == OP_SAMPLE || expr->op == OP_AGG || expr->op == OP_GROUP || expr->op == OP_SET_CONFIG) return 0;
+        expr->op == OP_SAMPLE || expr->op == OP_AGG || expr->op == OP_GROUP || expr->op == OP_SET_CONFIG ||
+        expr->op == OP_ADVISORY) return 0;
     for (arg = expr->left; arg; arg = arg->next)
         if (!computed_bound(arg, depth + 1)) return 0;
     return !expr->right || computed_bound(expr->right, depth + 1);
@@ -3949,7 +3950,7 @@ static db_status_t plan_point_projection(db_stmt_t *s)
     size_t i,n;
     db_projection_t *projections;
     if (s->kind != ST_SELECT || !s->lookup || s->lookup_program || s->table->disk || s->info || s->series ||
-        s->explain_only || s->grouped || s->distinct || ds_vec_size(&s->joins) ||
+        s->explain_only || s->grouped || s->distinct || s->lock_mode || ds_vec_size(&s->joins) ||
         ds_vec_size(&s->order) || (s->where->op != OP_EQ && s->where->op != OP_NOT_DISTINCT))
         return DB_OK;
     projections=(db_projection_t *)ds_vec_data(&s->projections);
@@ -5156,6 +5157,22 @@ db_status_t db_compile(db_stmt_t *s)
         db_join_t *join;
         join = (db_join_t *)ds_vec_at(&s->joins, i);
         if (join->table) join->table_version = join->table->version;
+    }
+    /* A locking clause (concurrency.c): not over groups, DISTINCT, window
+     * functions or set operations, whose rows are no table's; the locked
+     * rows' ids ride hidden after the sort keys, through any sort. */
+    if (s->lock_mode && s->kind == ST_SELECT) {
+        static const char *const names[] = { "", "FOR KEY SHARE", "FOR SHARE", "FOR NO KEY UPDATE", "FOR UPDATE" };
+        char message[120];
+        const char *with;
+        with = s->grouped ? "GROUP BY clause or aggregate functions" : s->distinct ? "DISTINCT clause" :
+               s->windowed ? "window functions" : s->compound ? "UNION, INTERSECT or EXCEPT" : NULL;
+        if (with) {
+            sprintf(message, "%s is not allowed with %s", names[s->lock_mode], with);
+            return db_fail_state(s->db, "0A000", DB_STATE, 0, message);
+        }
+        s->lock_slot = s->result_width;
+        s->result_width += 1 + ds_vec_size(&s->joins);
     }
     if (s->result_width)
         ds_vec_init(&s->results, sizeof(db_value_t) * s->result_width, &s->db->context);

@@ -12,17 +12,19 @@
 struct db_session {
     long settings[DB_SETTING_COUNT];
     int session_read_only, session_zone, next_access_mode, next_isolation, text_mode, foreign_checks_off;
+    const struct db_zone *session_named;
     char *session_user, *session_role, *session_schema, *login_user;
     ds_vec_t prepared, cursors;
     /* Its transaction, parked: its changes out of the tables. */
     int transaction, read_only, doomed;
     unsigned long txn_stamp;
     unsigned long temp_id;          /* Its temporary tables' namespace: pg_temp_<temp_id>. */
+    long pid;                       /* Its pid in pg_stat_activity and pg_locks (the server's). */
     int snapshot_on;                /* Its transaction's snapshot (REPEATABLE READ). */
     unsigned long snapshot;
     int isolation, txn_queried;     /* Its transaction's level, and whether a statement ran in it. */
     db_ssi_xact_t *ssi;             /* Its transaction's watch (SERIALIZABLE, ssi.c). */
-    ds_vec_t journal, savepoints;
+    ds_vec_t journal, savepoints, marks;
     unsigned long settings_changed; /* A bit per setting (32 at least). */
     long settings_before[DB_SETTING_COUNT], settings_after[DB_SETTING_COUNT];
     db_temporal_t version_time;
@@ -39,6 +41,7 @@ static void blank(db_t *db, db_session_t *s)
     ds_vec_init(&s->cursors, sizeof(db_cursor_t *), &db->context);
     ds_vec_init(&s->journal, sizeof(db_change_t), &db->context);
     ds_vec_init(&s->savepoints, sizeof(db_savepoint_t), &db->context);
+    ds_vec_init(&s->marks, sizeof(row_mark_t), &db->context);
 }
 
 /* A new session starts with the settings of the handle's own session (a
@@ -55,6 +58,7 @@ db_status_t db_session_new(db_t *db, db_session_t **out)
     memcpy(s->settings, db->current_session && db->home_session ? db->home_session->settings : db->settings,
            sizeof(s->settings));
     s->temp_id = ++db->session_serial;
+    s->pid = (long)s->temp_id;
     *out = s;
     return DB_OK;
 }
@@ -71,6 +75,7 @@ static void save(db_t *db, db_session_t *s)
     memcpy(s->settings, db->settings, sizeof(s->settings));
     s->session_read_only = db->session_read_only;
     s->session_zone = db->session_zone;
+    s->session_named = db->session_named;
     s->next_access_mode = db->next_access_mode;
     s->next_isolation = db->next_isolation;
     s->text_mode = db->text_mode;
@@ -89,6 +94,7 @@ static void load(db_t *db, db_session_t *s)
     memcpy(db->settings, s->settings, sizeof(db->settings));
     db->session_read_only = s->session_read_only;
     db->session_zone = s->session_zone;
+    db->session_named = s->session_named;
     db->next_access_mode = s->next_access_mode;
     db->next_isolation = s->next_isolation;
     db->text_mode = s->text_mode;
@@ -122,10 +128,13 @@ static void save_transaction(db_t *db, db_session_t *s)
     db->ssi = NULL;
     ds_vec_destroy(&s->journal);
     ds_vec_destroy(&s->savepoints);
+    ds_vec_destroy(&s->marks);
     s->journal = db->journal;
     s->savepoints = db->savepoints;
+    s->marks = db->marks;
     ds_vec_init(&db->journal, sizeof(db_change_t), &db->context);
     ds_vec_init(&db->savepoints, sizeof(db_savepoint_t), &db->context);
+    ds_vec_init(&db->marks, sizeof(row_mark_t), &db->context);
     s->settings_changed = db->settings_changed;
     memcpy(s->settings_before, db->settings_before, sizeof(s->settings_before));
     memcpy(s->settings_after, db->settings_after, sizeof(s->settings_after));
@@ -152,10 +161,13 @@ static void load_transaction(db_t *db, db_session_t *s)
     db->pinned = 0;
     ds_vec_destroy(&db->journal);
     ds_vec_destroy(&db->savepoints);
+    ds_vec_destroy(&db->marks);
     db->journal = s->journal;
     db->savepoints = s->savepoints;
+    db->marks = s->marks;
     ds_vec_init(&s->journal, sizeof(db_change_t), &db->context);
     ds_vec_init(&s->savepoints, sizeof(db_savepoint_t), &db->context);
+    ds_vec_init(&s->marks, sizeof(row_mark_t), &db->context);
     db->settings_changed = s->settings_changed;
     memcpy(db->settings_before, s->settings_before, sizeof(db->settings_before));
     memcpy(db->settings_after, s->settings_after, sizeof(db->settings_after));
@@ -224,11 +236,14 @@ static void release(db_t *db, db_session_t *s)
 {
     ds_vec_t keep;
     if (s->transaction) db_txn_forget(db, s, &s->journal);
+    db_marks_forget(db, s, &s->marks);
+    db_advisory_forget(db, s);
     if (s->snapshot_on) db_snapshot_forget(db, s);
     if (s->ssi) db_ssi_abort(db, s->ssi);
     s->ssi = NULL;
     ds_vec_destroy(&s->journal);
     ds_vec_destroy(&s->savepoints);
+    ds_vec_destroy(&s->marks);
     while (ds_vec_size(&s->prepared)) {
         db_prepared_t entry;
         ds_vec_pop(&s->prepared, &entry);
@@ -262,6 +277,7 @@ void db_session_doom(db_t *db, db_session_t *s, int reason)
         (!db->current_session && s == db->home_session))
         return;
     db_txn_doom_parked(db, s, &s->journal, &s->savepoints);
+    db_marks_forget(db, s, &s->marks);
     s->doomed = reason;
     /* It can only roll back: no one depends on what it read or wrote. */
     if (s->ssi) db_ssi_abort(db, s->ssi);
@@ -325,4 +341,19 @@ void db_sessions_close(db_t *db)
         db->home_session = NULL;
     }
     db_txn_close(db);
+}
+
+/* A session's pid, as pg_stat_activity, pg_locks and pg_backend_pid show
+ * it: the server's for a connection's session; 0 for the handle's own. */
+long db_session_pid(const db_t *db, const db_session_t *s)
+{
+    if (!s || (const void *)s == (const void *)db || s == db->home_session) return 0;
+    return s->pid;
+}
+
+db_status_t db_session_set_pid(db_session_t *s, long pid)
+{
+    if (!s) return DB_ERROR;
+    s->pid = pid;
+    return DB_OK;
 }

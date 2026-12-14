@@ -185,7 +185,7 @@ def rules():
         stamps.append(datetime.datetime.strptime(db.execute("SELECT CAST(CURRENT_TIMESTAMP AS VARCHAR(40))")[0][0],
                                                  "%Y-%m-%d %H:%M:%S.%f"))
     assert abs((stamps[1] - stamps[0]).total_seconds() - 19800) < 5, stamps
-    fails(db, "SET timezone TO 'Mars/Olympus'", "22003")
+    fails(db, "SET timezone TO 'Mars/Olympus'", "22023")  # PostgreSQL's invalid_parameter_value
     db.execute("SET timezone TO DEFAULT")
     # Other engines' table options.
     for sql in ["CREATE TABLE o1 (id INTEGER) WITH (fillfactor = 70, autovacuum_enabled = false)",

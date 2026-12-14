@@ -271,10 +271,7 @@ db_status_t db_control(db_stmt_t *stmt)
     if (stmt->kind == ST_CHECKPOINT) return db_checkpoint(db);
     if (stmt->kind == ST_PREPARE || stmt->kind == ST_DEALLOCATE) return db_prepared_statement(stmt);
     if (stmt->kind >= ST_DECLARE_CURSOR && stmt->kind <= ST_MOVE_CURSOR) return db_cursor_statement(stmt);
-    if (stmt->kind == ST_SET_ZONE) {
-        db->session_zone = stmt->zone_minutes;
-        return DB_OK;
-    }
+    if (stmt->kind == ST_SET_ZONE) return db_set_time_zone(db, stmt->zone_name, stmt->zone_minutes);
     if (stmt->kind == ST_BEGIN) {
         db_status_t status;
         if (db->transaction) return db_fail(db, DB_STATE, 0, "transaction already active");
@@ -318,8 +315,10 @@ db_status_t db_control(db_stmt_t *stmt)
         /* SET sql_mode, standard_conforming_strings, FOREIGN_KEY_CHECKS,
          * and engine settings (SET, RESET). */
         int i;
-        if (stmt->reset_settings)
+        if (stmt->reset_settings) {
             for (i = 0; i < DB_SETTING_COUNT; i++) db_setting_assign(db, i, db_setting_default(i), 0);
+            (void)db_set_time_zone(db, NULL, 0);
+        }
         for (i = 0; i < stmt->set_count; i++)
             db_setting_assign(db, stmt->set_which[i], stmt->set_value[i], stmt->set_local);
         if (stmt->set_text_mode) db->text_mode = stmt->set_text_mode - 1;
@@ -431,6 +430,8 @@ db_status_t db_control(db_stmt_t *stmt)
     if (stmt->kind == ST_SAVEPOINT) {
         strcpy(mark.name, stmt->savepoint_name);
         mark.change_count = ds_vec_size(&db->journal);
+        mark.mark_count = ds_vec_size(&db->marks);
+        mark.advisory_serial = db_advisory_serial(db);
         if (ds_vec_push(&db->savepoints, &mark) != DS_OK) return db_alloc_error(db);
         return DB_OK;
     }
@@ -441,6 +442,9 @@ db_status_t db_control(db_stmt_t *stmt)
         if (strcmp(found->name, stmt->savepoint_name) == 0) {
             if (stmt->kind == ST_ROLLBACK_TO) {
                 db_undo_to(db, found->change_count);
+                db_marks_truncate(db, found->mark_count);
+                /* Transaction-level advisory locks taken since go too. */
+                db_advisory_undo(db, found->advisory_serial, 1);
                 n++; /* Retain the named savepoint for further rollbacks. */
             }
             ds_vec_resize(&db->savepoints, n, NULL);

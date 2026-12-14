@@ -40,9 +40,14 @@
  * session's statement never writes a row another transaction locked. */
 #include "internal.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #define DB_PARK_ROWS 1024
+
+static int row_hidden(db_t *db, const db_table_t *t, size_t position);
+static db_status_t register_marks(db_t *db, const void *owner);
+static void unregister_marks(db_t *db, const void *owner, const ds_vec_t *marks, size_t count);
 
 typedef struct row_lock {
     const db_table_t *table;
@@ -113,6 +118,11 @@ void db_txn_close(db_t *db)
 {
     if (db->heat_ready) ds_cms_destroy(&db->heat);
     db->heat_ready = 0;
+    if (db->row_marks_ready) {
+        db_map_destroy(&db->row_marks);
+        ds_vec_destroy(&db->mark_pool);
+        db->row_marks_ready = 0;
+    }
     if (!db->row_locks_ready) return;
     db_map_destroy(&db->row_locks);
     ds_vec_destroy(&db->key_holds);
@@ -404,6 +414,10 @@ db_status_t db_txn_park(db_t *db, const void *owner)
     if (status == DB_OK) status = parked_add(db, owner);
     if (status != DB_OK || db->doomed) return status;
     status = register_writes(db, owner);
+    if (status == DB_OK) {
+        status = register_marks(db, owner);
+        if (status != DB_OK) unregister(db, owner, &db->journal, ds_vec_size(&db->journal));
+    }
     if (status != DB_OK) {
         parked_remove(db, owner);
         return status;
@@ -469,6 +483,7 @@ db_status_t db_txn_unpark(db_t *db, const void *owner)
     size_t i, n;
     db_status_t status;
     if (db->row_locks_ready) parked_remove(db, owner);
+    unregister_marks(db, owner, &db->marks, ds_vec_size(&db->marks));
     if (db->doomed) return DB_OK;
     n = ds_vec_size(&db->journal);
     if (db->row_locks_ready) unregister(db, owner, &db->journal, n);
@@ -673,6 +688,227 @@ static const void *key_holder(db_t *db, const db_table_t *t, const db_value_t *r
     return NULL;
 }
 
+/* ---- row locks: SELECT ... FOR UPDATE, NO KEY UPDATE, SHARE, KEY SHARE --
+ *
+ * A locking clause locks the rows a SELECT returns until its transaction
+ * ends, as PostgreSQL's does. The running transaction keeps them in
+ * db->marks; when it parks they go into row_marks, each row with its
+ * holders in a chain (shared modes have several), and they leave when it
+ * returns. Two modes conflict when their sum passes 4: FOR UPDATE (4)
+ * with any, FOR NO KEY UPDATE (3) with FOR SHARE (2) and itself, FOR KEY
+ * SHARE (1) with FOR UPDATE alone. A row a parked transaction wrote is
+ * held FOR UPDATE, locked or not (the optimistic scheduler's rows are
+ * found in its journal). A locking clause that meets another's lock waits
+ * (DB_BUSY, as a write does: the server runs the statement again once
+ * the holder ends), fails at once with NOWAIT (55P03), or with SKIP
+ * LOCKED leaves the row out. An UPDATE or DELETE meets them as FOR NO KEY
+ * UPDATE (an UPDATE that keeps the primary key) or FOR UPDATE. Under a
+ * snapshot, locking a row a later commit changed fails with 40001. */
+
+typedef struct mark_holder {
+    const void *owner;
+    int mode;
+    size_t next;                   /* DB_NONE ends the chain. */
+} mark_holder_t;
+
+static mark_holder_t *holder_at(db_t *db, size_t i)
+{
+    return (mark_holder_t *)ds_vec_at(&db->mark_pool, i);
+}
+
+static db_status_t marks_ready(db_t *db)
+{
+    if (db->row_marks_ready) return DB_OK;
+    if (db_map_init_spec(&db->row_marks, DB_MAP_SPEC(DB_MAP_SWISS, 0, 0, 0), sizeof(row_lock_t), sizeof(size_t),
+                         lock_hash, lock_equal, NULL, &db->context) != DS_OK)
+        return db_alloc_error(db);
+    ds_vec_init(&db->mark_pool, sizeof(mark_holder_t), &db->context);
+    db->mark_free = DB_NONE;
+    db->row_marks_ready = 1;
+    return DB_OK;
+}
+
+/* owner holds the row in mode (the stronger mode kept). */
+static db_status_t mark_add(db_t *db, const row_lock_t *key, const void *owner, int mode)
+{
+    size_t *head, i;
+    bool inserted;
+    mark_holder_t h;
+    head = (size_t *)db_map_emplace(&db->row_marks, key, &inserted);
+    if (!head) return db_alloc_error(db);
+    if (inserted) *head = DB_NONE;
+    for (i = *head; i != DB_NONE; i = holder_at(db, i)->next)
+        if (holder_at(db, i)->owner == owner) {
+            if (mode > holder_at(db, i)->mode) holder_at(db, i)->mode = mode;
+            return DB_OK;
+        }
+    h.owner = owner;
+    h.mode = mode;
+    h.next = *head;
+    if (db->mark_free != DB_NONE) {
+        i = db->mark_free;
+        db->mark_free = holder_at(db, i)->next;
+        *holder_at(db, i) = h;
+    } else {
+        if (ds_vec_push(&db->mark_pool, &h) != DS_OK) {
+            if (*head == DB_NONE) db_map_remove(&db->row_marks, key, NULL);
+            return db_alloc_error(db);
+        }
+        i = ds_vec_size(&db->mark_pool) - 1;
+    }
+    *head = i;
+    return DB_OK;
+}
+
+static void mark_remove(db_t *db, const row_lock_t *key, const void *owner)
+{
+    size_t *head, i, prev;
+    head = (size_t *)db_map_get(&db->row_marks, key);
+    if (!head) return;
+    for (prev = DB_NONE, i = *head; i != DB_NONE; prev = i, i = holder_at(db, i)->next) {
+        if (holder_at(db, i)->owner != owner) continue;
+        if (prev == DB_NONE) *head = holder_at(db, i)->next;
+        else holder_at(db, prev)->next = holder_at(db, i)->next;
+        holder_at(db, i)->owner = NULL;
+        holder_at(db, i)->next = db->mark_free;
+        db->mark_free = i;
+        break;
+    }
+    if (*head == DB_NONE) db_map_remove(&db->row_marks, key, NULL);
+}
+
+/* The owner of a parked transaction's row lock that mode conflicts with. */
+static const void *mark_conflict(db_t *db, const row_lock_t *key, const void *self, int mode)
+{
+    const size_t *head;
+    size_t i;
+    if (!db->row_marks_ready) return NULL;
+    head = (const size_t *)db_map_get(&db->row_marks, key);
+    for (i = head ? *head : DB_NONE; i != DB_NONE; i = holder_at(db, i)->next)
+        if (holder_at(db, i)->owner != self && holder_at(db, i)->mode + mode > 4) return holder_at(db, i)->owner;
+    return NULL;
+}
+
+/* The parking transaction's row locks into row_marks. */
+static db_status_t register_marks(db_t *db, const void *owner)
+{
+    size_t i;
+    db_status_t status;
+    if (!ds_vec_size(&db->marks)) return DB_OK;
+    status = marks_ready(db);
+    for (i = 0; status == DB_OK && i < ds_vec_size(&db->marks); i++) {
+        const row_mark_t *m;
+        row_lock_t key;
+        m = (const row_mark_t *)ds_vec_at(&db->marks, i);
+        key.table = m->table;
+        key.position = m->position;
+        status = mark_add(db, &key, owner, m->mode);
+    }
+    if (status != DB_OK) unregister_marks(db, owner, &db->marks, i);
+    return status;
+}
+
+static void unregister_marks(db_t *db, const void *owner, const ds_vec_t *marks, size_t count)
+{
+    size_t i;
+    if (!db->row_marks_ready) return;
+    for (i = 0; i < count; i++) {
+        const row_mark_t *m;
+        row_lock_t key;
+        m = (const row_mark_t *)ds_vec_at((ds_vec_t *)marks, i);
+        key.table = m->table;
+        key.position = m->position;
+        mark_remove(db, &key, owner);
+    }
+}
+
+/* A parked transaction that ends without returning: its row locks go. */
+void db_marks_forget(db_t *db, const void *owner, ds_vec_t *marks)
+{
+    unregister_marks(db, owner, marks, ds_vec_size(marks));
+    ds_vec_clear(marks);
+}
+
+/* ROLLBACK TO a savepoint, or a statement that failed: the running
+ * transaction's later row locks go. */
+void db_marks_truncate(db_t *db, size_t count)
+{
+    if (ds_vec_size(&db->marks) > count) ds_vec_resize(&db->marks, count, NULL);
+}
+
+/* The other transaction whose lock on the row conflicts with mode: a row
+ * it wrote (locked, or written unlocked by an optimistic scheduler), or a
+ * row its locking clause holds; NULL when none. */
+const void *db_row_holder(db_t *db, const db_table_t *t, size_t position, int mode)
+{
+    row_lock_t key;
+    const void *self, *holder;
+    size_t i, j, k;
+    if (!db->parked || !db->row_locks_ready) return NULL;
+    self = db->current_session ? (const void *)db->current_session : (const void *)db->home_session;
+    key.table = t;
+    key.position = position;
+    {
+        const void **written;
+        written = (const void **)db_map_get(&db->row_locks, &key);
+        if (written && *written != self) return *written;
+    }
+    holder = mark_conflict(db, &key, self, mode);
+    if (holder) return holder;
+    for (i = 0; i < ds_vec_size(&db->loose_owners); i++) {
+        const void *owner;
+        ds_vec_t *journal;
+        owner = *(const void **)ds_vec_at(&db->loose_owners, i);
+        if (owner == self) continue;
+        journal = db_session_journal((db_session_t *)owner);
+        for (j = 0; journal && j < ds_vec_size(journal); j++) {
+            const db_change_t *entry;
+            entry = (const db_change_t *)ds_vec_at(journal, j);
+            if (entry->table != t || (entry->kind != ST_UPDATE && entry->kind != ST_DELETE)) continue;
+            for (k = 0; k < ds_vec_size((ds_vec_t *)&entry->items); k++)
+                if (((const db_edit_t *)ds_vec_at((ds_vec_t *)&entry->items, k))->position == position)
+                    return owner;
+        }
+    }
+    return NULL;
+}
+
+/* The running transaction locks the row in mode. Another's conflicting
+ * lock: DB_BUSY to wait (db->lock_holder its owner), with NOWAIT (wait 1)
+ * 55P03, with SKIP LOCKED (wait 2) *skipped and DB_OK. Under a snapshot,
+ * a row a later commit changed: 40001. Outside a transaction the lock
+ * ends with the statement: nothing is kept. */
+db_status_t db_row_lock(db_t *db, const db_table_t *t, size_t position, int mode, int wait, int *skipped)
+{
+    const void *holder;
+    row_mark_t m;
+    char message[160];
+    *skipped = 0;
+    holder = db_row_holder(db, t, position, mode);
+    if (holder) {
+        if (wait == 2) {
+            *skipped = 1;
+            return DB_OK;
+        }
+        if (wait == 1) {
+            sprintf(message, "could not obtain lock on row in relation \"%.63s\"", db_bare_name(t->name));
+            return db_fail_state(db, "55P03", DB_STATE, 0, message);
+        }
+        db->lock_holder = holder;
+        return db_fail_state(db, "55P03", DB_BUSY, 0, "could not obtain lock on row: another transaction holds it");
+    }
+    if (db->hidden && row_hidden(db, t, position))
+        return db_fail_state(db, "40001", DB_CONSTRAINT, 0,
+                             "could not serialize access due to concurrent update: a transaction that committed "
+                             "after this one's snapshot changed the row it would lock");
+    if (!db->transaction) return DB_OK;
+    m.table = t;
+    m.position = position;
+    m.mode = mode;
+    if (ds_vec_push(&db->marks, &m) != DS_OK) return db_alloc_error(db);
+    return DB_OK;
+}
+
 /* A statement's changes against the parked transactions' locks and holds:
  * on a conflict they are undone, and DB_BUSY names the holder. */
 db_status_t db_txn_conflicts(db_t *db, size_t mark)
@@ -711,6 +947,11 @@ db_status_t db_txn_conflicts(db_t *db, size_t mark)
                     holder = *held;
                     heat_bump(db, entry->table, edit->position);
                 }
+                /* A row another's locking clause holds: an UPDATE that
+                 * keeps the primary key is a FOR NO KEY UPDATE. */
+                if (!holder)
+                    holder = mark_conflict(db, &key, self, entry->kind == ST_UPDATE && entry->keys_kept ?
+                                                               DB_ROW_NO_KEY_UPDATE : DB_ROW_UPDATE);
                 row = edit->after;
             }
             if (!row || holder || !holds_keys(entry->table)) continue;

@@ -41,6 +41,15 @@
 #ifndef DSADB_DEFAULT_PRED_LOCKS
 #define DSADB_DEFAULT_PRED_LOCKS 256
 #endif
+#ifndef DSADB_DEFAULT_LOG_MIN_DURATION
+#define DSADB_DEFAULT_LOG_MIN_DURATION -1
+#endif
+#ifndef DSADB_DEFAULT_LOG_STATEMENT
+#define DSADB_DEFAULT_LOG_STATEMENT 0
+#endif
+#ifndef DSADB_DEFAULT_AT_TIME_ZONE
+#define DSADB_DEFAULT_AT_TIME_ZONE 0
+#endif
 #ifndef DSADB_DEFAULT_COLUMNAR_SCANS
 #define DSADB_DEFAULT_COLUMNAR_SCANS 1
 #endif
@@ -104,11 +113,18 @@ static const char *const isolation_names[] = {
     "read uncommitted", "read committed", "repeatable read", "serializable", NULL
 };
 static const char *const serializable_names[] = { "ssi", "exclusive", NULL };
+static const char *const log_statement_names[] = { "none", "ddl", "mod", "all", NULL };
+static const char *const at_time_zone_names[] = { "standard", "postgresql", NULL };
 
 /* SETTING_CHOICE's names, NULL ending them. */
 static const char *const *choices(int which)
 {
-    return which == DB_SETTING_DEFAULT_ISOLATION ? isolation_names : serializable_names;
+    switch (which) {
+    case DB_SETTING_DEFAULT_ISOLATION: return isolation_names;
+    case DB_SETTING_LOG_STATEMENT: return log_statement_names;
+    case DB_SETTING_AT_TIME_ZONE: return at_time_zone_names;
+    default: return serializable_names;
+    }
 }
 
 static const setting_def_t settings[DB_SETTING_COUNT] = {
@@ -188,7 +204,19 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "table instead (less to keep, more false conflicts)", NULL },
     { "predicate_lock_map", SETTING_MAP, 0, 0, 0,
       "the hash map a SERIALIZABLE transaction keeps the keys and tables it read and wrote in: any map kind",
-      DSADB_DEFAULT_PRED_LOCK_MAP }
+      DSADB_DEFAULT_PRED_LOCK_MAP },
+    { "log_min_duration_statement", SETTING_INT, -1, 2147483647L, DSADB_DEFAULT_LOG_MIN_DURATION,
+      "milliseconds: a server logs (to its standard error) each statement of this session that ran at least "
+      "this long, with its text; 0 every statement, -1 none", NULL },
+    { "log_statement", SETTING_CHOICE, 0, 3, DSADB_DEFAULT_LOG_STATEMENT,
+      "which statements of this session a server logs (to its standard error) as they arrive: none, ddl "
+      "(CREATE, ALTER, DROP and their kin), mod (those and INSERT, UPDATE, DELETE, MERGE, TRUNCATE, COPY "
+      "FROM), all", NULL },
+    { "at_time_zone", SETTING_CHOICE, 0, 1, DSADB_DEFAULT_AT_TIME_ZONE,
+      "x AT TIME ZONE z and AT LOCAL in statements prepared after: standard (SQL's: the instant in zone z, "
+      "with its displacement; a value without a zone read first in the session's) or postgresql "
+      "(PostgreSQL's: a TIMESTAMP WITH TIME ZONE becomes z's local TIMESTAMP, a TIMESTAMP or DATE is read "
+      "as z's local time)", NULL }
 };
 
 static int spec_kind(int kind)
@@ -295,6 +323,9 @@ const char *db_setting_category(int which)
         return "Query Tuning / Planner Method Configuration";
     case DB_SETTING_JOIN_COLLAPSE_LIMIT: case DB_SETTING_STATISTICS_TARGET:
         return "Query Tuning / Other Planner Options";
+    case DB_SETTING_LOG_MIN_DURATION: return "Reporting and Logging / When to Log";
+    case DB_SETTING_LOG_STATEMENT: return "Reporting and Logging / What to Log";
+    case DB_SETTING_AT_TIME_ZONE: return "Version and Platform Compatibility / Other Platforms and Clients";
     }
     return "Resource Usage / Structures";
 }
@@ -325,10 +356,16 @@ int db_setting_parse(int which, const char *text, size_t size, long *out)
         else return 0;
         return 1;
     }
-    if (!size || size > 10) return 0;
-    for (i = 0, value = 0; i < size; i++) {
-        if (!isdigit((unsigned char)text[i])) return 0;
-        value = value * 10 + (text[i] - '0');
+    {
+        int negative;
+        negative = size && text[0] == '-' && d->minimum < 0;
+        if (negative) text++, size--;
+        if (!size || size > 10) return 0;
+        for (i = 0, value = 0; i < size; i++) {
+            if (!isdigit((unsigned char)text[i])) return 0;
+            value = value * 10 + (text[i] - '0');
+        }
+        if (negative) value = -value;
     }
     if (value < d->minimum || value > d->maximum) return 0;
     *out = value;
@@ -400,6 +437,8 @@ void db_setting_assign(db_t *db, int which, long value, int local)
 {
     unsigned long bit;
     bit = 1UL << which;
+    /* Statements prepared under the other AT TIME ZONE prepare again. */
+    if (which == DB_SETTING_AT_TIME_ZONE && db->settings[which] != value) db->resolution_serial++;
     if (!db->transaction) {
         if (!local) db->settings[which] = value;
         return;
@@ -420,12 +459,18 @@ void db_settings_end(db_t *db, int committed)
      * watch as a serializable one (ssi.c), too. */
     db_snapshot_end(db);
     db_ssi_end(db, committed);
+    ds_vec_clear(&db->marks);
+    db_advisory_end_transaction(db);
     db->isolation = 0;
     db->txn_queried = 0;
     if (!db->settings_changed) return;
     for (i = 0; i < DB_SETTING_COUNT; i++)
-        if (db->settings_changed & (1UL << i))
-            db->settings[i] = committed ? db->settings_after[i] : db->settings_before[i];
+        if (db->settings_changed & (1UL << i)) {
+            long value;
+            value = committed ? db->settings_after[i] : db->settings_before[i];
+            if (i == DB_SETTING_AT_TIME_ZONE && db->settings[i] != value) db->resolution_serial++;
+            db->settings[i] = value;
+        }
     db->settings_changed = 0;
 }
 
@@ -453,6 +498,7 @@ const char *db_setting_report(const db_t *db, const char *name, size_t size, cha
     }
     if (same_name(name, "standard_conforming_strings", size))
         return db->text_mode & DB_TEXT_BACKSLASH ? "off" : "on";
+    if (same_name(name, "timezone", size) && db->session_named) return db_zone_name(db->session_named);
     if (same_name(name, "timezone", size) && db->session_zone) {
         int minutes;
         minutes = db->session_zone < 0 ? -db->session_zone : db->session_zone;
@@ -502,6 +548,24 @@ db_status_t db_setting_function(db_stmt_t *s, const db_instruction_t *ins, const
         db_setting_text(db, which, text, sizeof(text));
         return setting_result(s, text, out);
     }
+    if (which < 0 && args[0].u.basic.text.size == 8 &&
+        same_name(args[0].u.basic.text.data, "timezone", 8)) {
+        /* set_config('TimeZone', zone, is_local): as SET TIME ZONE. */
+        char name[256];
+        const char *report;
+        size_t n;
+        int zone;
+        db_status_t status;
+        n = args[1].u.basic.text.size;
+        if (n >= sizeof(name)) n = sizeof(name) - 1;
+        memcpy(name, args[1].u.basic.text.data, n);
+        name[n] = '\0';
+        zone = 0;
+        status = db_zone_text(name, n, &zone) ? db_set_time_zone(db, NULL, zone) : db_set_time_zone(db, name, 0);
+        if (status != DB_OK) return status;
+        report = db_setting_report(db, "timezone", 8, text);
+        return setting_result(s, report ? report : "UTC", out);
+    }
     if (which < 0) {
         *out = args[1];
         return DB_OK;
@@ -511,4 +575,44 @@ db_status_t db_setting_function(db_stmt_t *s, const db_instruction_t *ins, const
     db_setting_assign(db, which, value, args[2].type == DB_BOOLEAN && args[2].u.basic.integer);
     db_setting_text(db, which, text, sizeof(text));
     return setting_result(s, text, out);
+}
+
+long db_log_min_duration(db_t *db)
+{
+    return db ? db->settings[DB_SETTING_LOG_MIN_DURATION] : -1;
+}
+
+/* SET TIME ZONE: a zone's name (zones.c), or a displacement in minutes. */
+db_status_t db_set_time_zone(db_t *db, const char *name, int minutes)
+{
+    const db_zone_t *z;
+    if (!name) {
+        db->session_named = NULL;
+        db->session_zone = minutes;
+        return DB_OK;
+    }
+    z = db_zone_find(db, name, strlen(name));
+    if (!z) {
+        char message[200];
+        sprintf(message, "invalid value for parameter \"TimeZone\": \"%.100s\"", name);
+        return db_fail_state(db, "22023", DB_RANGE, 0, message);
+    }
+    db->session_named = z;
+    db->session_zone = 0;
+    return DB_OK;
+}
+
+const char *db_current_time_zone(db_t *db)
+{
+    int minutes;
+    if (db->session_named) return db_zone_name(db->session_named);
+    if (!db->session_zone) return "UTC";
+    minutes = db->session_zone < 0 ? -db->session_zone : db->session_zone;
+    sprintf(db->zone_text, "%c%02d:%02d", db->session_zone < 0 ? '-' : '+', minutes / 60 % 100, minutes % 60);
+    return db->zone_text;
+}
+
+int db_log_statement(db_t *db)
+{
+    return db ? (int)db->settings[DB_SETTING_LOG_STATEMENT] : 0;
 }

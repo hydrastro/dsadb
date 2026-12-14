@@ -5588,7 +5588,18 @@ static void test_scheduler_faults(void)
     static const char *const modes[] = {
         "SET concurrency_control = pessimistic", "SET concurrency_control = optimistic",
         "SET concurrency_control = 'adaptive(hot=1)'", "SET concurrency_control = pessimistic",
-        "SET max_pred_locks_per_relation = 3"
+        "SET max_pred_locks_per_relation = 3", "SET concurrency_control = pessimistic"
+    };
+    /* The sixth: row locks (SELECT ... FOR UPDATE and the others) taken,
+     * shared, skipped, released by ROLLBACK TO, met by writes. */
+    static const char *const lock_steps[] = {
+        "BEGIN", "SELECT id FROM acct WHERE id = 3 FOR UPDATE", "SELECT id FROM acct WHERE id BETWEEN 10 AND 20 FOR SHARE",
+        "*b", "BEGIN", "SELECT id FROM acct WHERE id BETWEEN 15 AND 25 FOR SHARE",
+        "SELECT id FROM acct WHERE id <= 5 ORDER BY id LIMIT 3 FOR UPDATE SKIP LOCKED",
+        "UPDATE acct SET v = v + 1 WHERE id = 30", "SELECT id FROM acct WHERE id = 3 FOR UPDATE NOWAIT",
+        "*a", "SAVEPOINT s", "SELECT id FROM acct WHERE id BETWEEN 40 AND 60 FOR KEY SHARE", "ROLLBACK TO s",
+        "UPDATE acct SET v = v + 1 WHERE id = 3", "COMMIT", "*b", "SELECT id FROM acct WHERE id = 3 FOR UPDATE",
+        "COMMIT"
     };
     /* The fifth: two SERIALIZABLE transactions whose reads and writes
      * cross (ssi.c): key and table holds, edges, a pivot's COMMIT. */
@@ -5642,9 +5653,10 @@ static void test_scheduler_faults(void)
             size_t calls, count;
             const char *const *list;
             db_status_t status;
-            list = m == 3 ? snapshot_steps : m == 4 ? serial_steps : steps;
+            list = m == 3 ? snapshot_steps : m == 4 ? serial_steps : m == 5 ? lock_steps : steps;
             count = m == 3 ? sizeof(snapshot_steps) / sizeof(*snapshot_steps) :
-                    m == 4 ? sizeof(serial_steps) / sizeof(*serial_steps) : sizeof(steps) / sizeof(*steps);
+                    m == 4 ? sizeof(serial_steps) / sizeof(*serial_steps) :
+                    m == 5 ? sizeof(lock_steps) / sizeof(*lock_steps) : sizeof(steps) / sizeof(*steps);
             fault.calls = 0;
             fault.fail_at = nth;
             CHECK(db_session_use(db, a) == DB_OK || db_last_error(db)->code == DB_NOMEM);

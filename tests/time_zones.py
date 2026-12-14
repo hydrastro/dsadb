@@ -235,7 +235,7 @@ def rules():
                 "SELECT TIME '10:00:00+01:00' + INTERVAL '1' MONTH"]:
         expect_error(db, sql, (), "TYPE")
         checks += 1
-    for sql in ["SET TIME ZONE '+15:00'", "SET TIME ZONE INTERVAL '1:30:30' HOUR TO SECOND", "SET TIME ZONE 'Europe/Rome'"]:
+    for sql in ["SET TIME ZONE '+15:00'", "SET TIME ZONE INTERVAL '1:30:30' HOUR TO SECOND", "SET TIME ZONE 'Mars/Olympus'"]:
         try:
             db.execute(sql)
             raise AssertionError("no error: " + sql)

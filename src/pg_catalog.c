@@ -1770,6 +1770,68 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
 
 /* ---- functions ------------------------------------------------------------- */
 
+/* PostgreSQL's hash_bytes (Bob Jenkins' lookup3, src/common/hashfn.c),
+ * byte by byte as its little-endian path reads; 32-bit arithmetic kept
+ * in unsigned long. */
+#define HASH_ROT(x, k) ((((x) << (k)) | ((x) >> (32 - (k)))) & 0xFFFFFFFFUL)
+#define HASH_MIX(a, b, c) \
+    { \
+        a = (a - c) & 0xFFFFFFFFUL; a ^= HASH_ROT(c, 4); c = (c + b) & 0xFFFFFFFFUL; \
+        b = (b - a) & 0xFFFFFFFFUL; b ^= HASH_ROT(a, 6); a = (a + c) & 0xFFFFFFFFUL; \
+        c = (c - b) & 0xFFFFFFFFUL; c ^= HASH_ROT(b, 8); b = (b + a) & 0xFFFFFFFFUL; \
+        a = (a - c) & 0xFFFFFFFFUL; a ^= HASH_ROT(c, 16); c = (c + b) & 0xFFFFFFFFUL; \
+        b = (b - a) & 0xFFFFFFFFUL; b ^= HASH_ROT(a, 19); a = (a + c) & 0xFFFFFFFFUL; \
+        c = (c - b) & 0xFFFFFFFFUL; c ^= HASH_ROT(b, 4); b = (b + a) & 0xFFFFFFFFUL; \
+    }
+#define HASH_FINAL(a, b, c) \
+    { \
+        c ^= b; c = (c - HASH_ROT(b, 14)) & 0xFFFFFFFFUL; \
+        a ^= c; a = (a - HASH_ROT(c, 11)) & 0xFFFFFFFFUL; \
+        b ^= a; b = (b - HASH_ROT(a, 25)) & 0xFFFFFFFFUL; \
+        c ^= b; c = (c - HASH_ROT(b, 16)) & 0xFFFFFFFFUL; \
+        a ^= c; a = (a - HASH_ROT(c, 4)) & 0xFFFFFFFFUL; \
+        b ^= a; b = (b - HASH_ROT(a, 14)) & 0xFFFFFFFFUL; \
+        c ^= b; c = (c - HASH_ROT(b, 24)) & 0xFFFFFFFFUL; \
+    }
+
+static long pg_hash_bytes(const unsigned char *k, size_t keylen)
+{
+    unsigned long a, b, c, len;
+    len = (unsigned long)keylen;
+    a = b = c = (0x9e3779b9UL + len + 3923095UL) & 0xFFFFFFFFUL;
+    while (len >= 12) {
+        a = (a + (k[0] | (unsigned long)k[1] << 8 | (unsigned long)k[2] << 16 | (unsigned long)k[3] << 24)) &
+            0xFFFFFFFFUL;
+        b = (b + (k[4] | (unsigned long)k[5] << 8 | (unsigned long)k[6] << 16 | (unsigned long)k[7] << 24)) &
+            0xFFFFFFFFUL;
+        c = (c + (k[8] | (unsigned long)k[9] << 8 | (unsigned long)k[10] << 16 | (unsigned long)k[11] << 24)) &
+            0xFFFFFFFFUL;
+        HASH_MIX(a, b, c);
+        k += 12;
+        len -= 12;
+    }
+    /* The last 11 bytes; c's lowest byte is the length's. */
+    switch (len) {
+    case 11: c += (unsigned long)k[10] << 24; /* fall through */
+    case 10: c += (unsigned long)k[9] << 16; /* fall through */
+    case 9: c += (unsigned long)k[8] << 8; /* fall through */
+    case 8: b += (unsigned long)k[7] << 24; /* fall through */
+    case 7: b += (unsigned long)k[6] << 16; /* fall through */
+    case 6: b += (unsigned long)k[5] << 8; /* fall through */
+    case 5: b += k[4]; /* fall through */
+    case 4: a += (unsigned long)k[3] << 24; /* fall through */
+    case 3: a += (unsigned long)k[2] << 16; /* fall through */
+    case 2: a += (unsigned long)k[1] << 8; /* fall through */
+    case 1: a += k[0]; /* fall through */
+    default: break;
+    }
+    a &= 0xFFFFFFFFUL;
+    b &= 0xFFFFFFFFUL;
+    c &= 0xFFFFFFFFUL;
+    HASH_FINAL(a, b, c);
+    return c >= 0x80000000UL ? -(long)(0xFFFFFFFFUL - c) - 1 : (long)c;
+}
+
 static const struct { const char *name; int code; size_t lo, hi; int type; } functions[] = {
     {"format_type", PGF_FORMAT_TYPE, 2, 2, DB_TEXT}, {"pg_get_expr", PGF_GET_EXPR, 2, 3, DB_TEXT},
     {"pg_get_indexdef", PGF_GET_INDEXDEF, 1, 3, DB_TEXT},
@@ -1799,6 +1861,10 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"pg_get_serial_sequence", PGF_SERIAL_SEQUENCE, 2, 2, DB_TEXT},
     {"quote_ident", PGF_QUOTE_IDENT, 1, 1, DB_TEXT},
     {"pg_stat_statements_reset", PGF_STAT_STATEMENTS_RESET, 0, 3, DB_TEXT},
+    {"pg_backend_pid", PGF_BACKEND_PID, 0, 0, DB_INTEGER},
+    {"pg_cancel_backend", PGF_CANCEL_BACKEND, 1, 1, DB_BOOLEAN},
+    {"hashtext", PGF_HASHTEXT, 1, 1, DB_INTEGER},
+    {"pg_terminate_backend", PGF_TERMINATE_BACKEND, 1, 2, DB_BOOLEAN},
     {"dsadb_regclass", PGF_REGCLASS, 1, 1, DB_TEXT}, {"dsadb_regtype", PGF_REGTYPE, 1, 1, DB_TEXT},
     {"dsadb_regnamespace", PGF_REGNAMESPACE, 1, 1, DB_TEXT}, {"dsadb_regrole", PGF_REGROLE, 1, 1, DB_TEXT},
     {"dsadb_regproc", PGF_REGPROC, 1, 1, DB_TEXT}
@@ -2041,6 +2107,61 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
     case PGF_REGTYPE:
         format_type(db, oid, -1, buffer);
         return text_result(s, buffer, out);
+    case PGF_CANCEL_BACKEND: case PGF_TERMINATE_BACKEND: {
+        /* A request the server carries out after this statement: true when
+         * a connection has that pid. */
+        long pid;
+        int found;
+        size_t k;
+        db_activity_t a;
+        db_value_clear(out);
+        if (args[0].type == DB_NULL) return DB_OK;
+        pid = args[0].type == DB_INTEGER ? args[0].u.basic.integer : (long)db_to_double(&args[0]);
+        found = 0;
+        for (k = 0; db->activity && db->activity(db->activity_user, k, &a); k++)
+            if (a.pid == pid) {
+                found = 1;
+                break;
+            }
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = found;
+        if (!found) return DB_OK;
+        /* As PostgreSQL: the database owner signals anyone; another role
+         * only a connection of a role it holds (or with pg_signal_backend),
+         * never the owner's. */
+        if (!db_is_owner_user(db_current_user(db)) &&
+            (!a.user || db_is_owner_user(a.user) ||
+             (!db_session_holds(db, a.user) && !db_session_holds(db, "pg_signal_backend")))) {
+            db_value_clear(out);
+            return db_fail_state(db, "42501", DB_DENIED, 0, code == PGF_CANCEL_BACKEND ?
+                                 "permission denied to cancel query" : "permission denied to terminate process");
+        }
+        if (!db->signals_ready) {
+            ds_vec_init(&db->signals, sizeof(long) * 2, &db->context);
+            db->signals_ready = 1;
+        }
+        {
+            long request[2];
+            request[0] = pid;
+            request[1] = (long)(code == PGF_TERMINATE_BACKEND);
+            if (ds_vec_push(&db->signals, request) != DS_OK) return db_alloc_error(db);
+        }
+        return DB_OK;
+    }
+    case PGF_HASHTEXT:
+        /* PostgreSQL's hashtext: the same 32 bits (its hash_bytes, as on
+         * little-endian machines), for pg_advisory_lock(hashtext(name)). */
+        db_value_clear(out);
+        if (args[0].type == DB_NULL) return DB_OK;
+        out->type = DB_INTEGER;
+        out->u.basic.integer = pg_hash_bytes((const unsigned char *)args[0].u.basic.text.data,
+                                             args[0].u.basic.text.size);
+        return DB_OK;
+    case PGF_BACKEND_PID:
+        db_value_clear(out);
+        out->type = DB_INTEGER;
+        out->u.basic.integer = db_session_pid(db, db->current_session);
+        return DB_OK;
     case PGF_STAT_STATEMENTS_RESET:
         db_query_stats_reset(db);
         return DB_OK;
@@ -2188,4 +2309,22 @@ db_status_t db_pg_lookup_oid(db_t *db, int kind, const char *name, long *out)
         sprintf(message, "relation \"%.80s\" does not exist", name);
         return db_fail_state(db, "42P01", DB_NOT_FOUND, 0, message);
     }
+}
+
+void db_set_activity_source(db_t *db, db_activity_fn source, void *user)
+{
+    if (!db) return;
+    db->activity = source;
+    db->activity_user = user;
+}
+
+int db_next_signal(db_t *db, long *pid, int *terminate)
+{
+    long request[2];
+    if (!db || !db->signals_ready || !ds_vec_size(&db->signals)) return 0;
+    memcpy(request, ds_vec_at(&db->signals, 0), sizeof(request));
+    ds_vec_erase(&db->signals, 0, NULL);
+    *pid = request[0];
+    *terminate = (int)request[1];
+    return 1;
 }

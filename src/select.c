@@ -855,6 +855,79 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
     }
 }
 
+/* ---- SELECT ... FOR UPDATE (concurrency.c) ------------------------------
+ * A locking clause's rows are found by id (slots are in id order). SKIP
+ * LOCKED leaves a row out as WHERE would, before ORDER BY and LIMIT see
+ * it; the rows the query returns are locked as they are emitted, in
+ * order, which waits (DB_BUSY) or fails (NOWAIT) on another's lock. */
+static size_t slot_of(const db_table_t *t, unsigned long id)
+{
+    size_t lo, hi, mid;
+    lo = 0;
+    hi = ds_vec_size((ds_vec_t *)&t->rows);
+    while (lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        if (db_slot((db_table_t *)t, mid)->id < id) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < ds_vec_size((ds_vec_t *)&t->rows) && db_slot((db_table_t *)t, lo)->id == id ? lo : DB_NONE;
+}
+
+/* The locked table k (0 the first FROM item, else join k - 1) and its
+ * current row's id: from a hidden slot of a buffered row, or the scan. */
+static const db_table_t *locked_row(db_stmt_t *s, size_t k, const db_value_t *row, unsigned long *id)
+{
+    if (!k) {
+        if (!s->lock_left || !s->table) return NULL;
+        *id = row ? (unsigned long)row[s->lock_slot].u.basic.integer : s->left_id;
+        return s->table;
+    } else {
+        const db_join_t *join;
+        join = (const db_join_t *)ds_vec_at(&s->joins, k - 1);
+        if (!join->lock || !join->table) return NULL;
+        *id = row ? (unsigned long)row[s->lock_slot + k].u.basic.integer : join->current_id;
+        return join->table;
+    }
+}
+
+/* SKIP LOCKED: whether another transaction holds one of the row's rows. */
+static int skip_locked(db_stmt_t *s)
+{
+    size_t k;
+    if (s->lock_wait != 2 || !s->lock_mode || !s->lock_running || !s->db->parked) return 0;
+    for (k = 0; k <= ds_vec_size(&s->joins); k++) {
+        const db_table_t *t;
+        unsigned long id;
+        size_t slot;
+        t = locked_row(s, k, NULL, &id);
+        if (!t || !id) continue;
+        slot = slot_of(t, id);
+        if (slot != DB_NONE && db_row_holder(s->db, t, slot, s->lock_mode)) return 1;
+    }
+    return 0;
+}
+
+/* The emitted row's rows locked; DB_DONE leaves it out (SKIP LOCKED). */
+static db_status_t lock_emitted(db_stmt_t *s, const db_value_t *row)
+{
+    size_t k;
+    int skipped;
+    db_status_t status;
+    for (k = 0; k <= ds_vec_size(&s->joins); k++) {
+        const db_table_t *t;
+        unsigned long id;
+        size_t slot;
+        t = locked_row(s, k, row, &id);
+        if (!t || !id) continue;
+        slot = slot_of(t, id);
+        if (slot == DB_NONE) continue;
+        status = db_row_lock(s->db, t, slot, s->lock_mode, s->lock_wait, &skipped);
+        if (status != DB_OK) return status;
+        if (skipped) return DB_DONE;
+    }
+    return DB_OK;
+}
+
 static db_status_t source_next(db_stmt_t *s, const db_value_t **out)
 {
     db_status_t status;
@@ -862,12 +935,19 @@ static db_status_t source_next(db_stmt_t *s, const db_value_t **out)
         if (s->group_cursor || s->hashing_groups || (s->transient_rows && !s->hash_view)) db_rewind_text(s);
         status = s->joined_row ? joined_next(s, out) : left_next(s, out);
         if (status != DB_ROW) return status;
-        if (s->probe_exact || (s->range_active && s->range_decides && !s->joined_row)) return DB_ROW;
+        if (s->probe_exact || (s->range_active && s->range_decides && !s->joined_row)) {
+            if (!skip_locked(s)) return DB_ROW;
+            status = DB_DONE;
+            continue;
+        }
         if (s->where_checked) {
             s->where_checked = 0;
-            return DB_ROW;
+            if (!skip_locked(s)) return DB_ROW;
+            status = DB_DONE;
+            continue;
         }
         status = predicate(s, s->predicate, *out);
+        if (status == DB_ROW && skip_locked(s)) status = DB_DONE;
     } while (status == DB_DONE);
     if (status == DB_ROW && s->hash_view) {
         size_t i;
@@ -1224,6 +1304,12 @@ static db_status_t append_result(db_stmt_t *s, const db_value_t *row)
             status = db_eval(s, key->program, row, &values[key->slot]);
             if (status != DB_OK) return status;
         }
+    }
+    if (s->lock_slot) {
+        /* The locked rows' ids, hidden, through the sort. */
+        values[s->lock_slot] = db_row_id_value(s->left_id);
+        for (i = 0; i < ds_vec_size(&s->joins); i++)
+            values[s->lock_slot + 1 + i] = db_row_id_value(((db_join_t *)ds_vec_at(&s->joins, i))->current_id);
     }
     return store_result(s, values);
 }
@@ -3396,6 +3482,11 @@ db_status_t db_fetch_select(db_stmt_t *s)
                 row = (const db_value_t *)ds_vec_at(&s->results, s->result_position++);
             }
             if (s->tie_row && order_keys(row, s->tie_row, s)) { s->ties_done = 1; break; }
+            if (s->lock_running && s->lock_slot) {
+                status = lock_emitted(s, row);
+                if (status == DB_DONE) continue;
+                if (status != DB_OK) return status;
+            }
             if (s->with_ties && s->emitted == s->limit - 1) {
                 status = remember_tie(s, row);
                 if (status != DB_OK) return status;
@@ -3440,6 +3531,14 @@ db_status_t db_fetch_select(db_stmt_t *s)
                 if (status != DB_ROW) return status;
             }
             if (s->matched++ < s->offset) continue;
+            if (s->lock_running) {
+                status = lock_emitted(s, NULL);
+                if (status == DB_DONE) {
+                    s->matched--;
+                    continue;
+                }
+                if (status != DB_OK) return status;
+            }
             if (s->with_ties && s->id_order && s->emitted == s->limit - 1)
                 s->limit_left_id = s->left_id;
             for (i = 0; i < s->batch.column_count; i++) {
