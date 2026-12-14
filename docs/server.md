@@ -1,0 +1,606 @@
+# The server
+
+`dsadb --serve`: PostgreSQL's protocol, passwords, TLS, replication, backups and monitoring.
+
+The sections below were written as each feature landed and are kept in that order, oldest first. Measurements name the machine and, in parentheses, the release they were taken on.
+
+## A server: PostgreSQL's protocol (`dsadb --serve`)
+
+The `dsadb` program serves a database over PostgreSQL's
+frontend/backend protocol, so psql, libpq, psycopg, pgbench, JDBC and
+the other PostgreSQL clients and drivers connect to it:
+
+```sh
+./build/dsadb --database shopdb --serve --port 5433            # TCP on 127.0.0.1 and /tmp/.s.PGSQL.5433
+psql -h 127.0.0.1 -p 5433 -c "SELECT count(*) FROM orders"
+pgbench -h 127.0.0.1 -p 5433 -i -s 10 && pgbench -h 127.0.0.1 -p 5433 -c 16 -T 30
+```
+
+Simple and extended queries (Parse, Bind, Describe, Execute, Sync, Close,
+Flush, pipelines), `$n` parameters in text or binary (a parameter with no
+declared type is read as the type its use asks for, as a quoted string in
+its place would be: a column it is compared with or assigned to, a
+LIMIT), results in text or binary for every type (numeric, dates and
+timestamps, intervals, bytea, arrays in text), command tags with their
+row counts, PostgreSQL's errors with their SQLSTATE, and its transaction
+rules: an error in a transaction block fails the block until ROLLBACK
+(COMMIT of a failed block rolls it back), and several statements in one
+simple query run as one transaction. `COPY ... FROM STDIN` and `TO
+STDOUT` (psql's `\copy`, pgbench's loading, psycopg's `copy()`) work.
+
+One thread serves every connection. Each connection has a session of its
+own (`db_session_new`/`db_session_use`): its SETs, time zone, schema,
+user and role, PREPAREd statements, cursors and open transaction.
+Transaction blocks run side by side, READ COMMITTED as PostgreSQL's
+default (see [Transactions side by
+side](transactions.md#transactions-side-by-side-read-committed)): a statement that needs
+a row another open block wrote waits for that block's end, a deadlock
+fails one of the two (40P01), and a simple query whose second statement
+waits resumes there. REPEATABLE READ and SERIALIZABLE blocks run beside
+the others on snapshots ([serializable](transactions.md#serializable-beside-other-sessions-serializable-snapshot-isolation)).
+A block that changed the schema, a SERIALIZABLE one under
+`serializable_isolation = exclusive`, and a connection reading a result
+it suspended hold the database until they end; settings a connection
+names at startup (libpq's `options=-c name=value`, or a setting's name,
+as asyncpg's `server_settings` send them) are SET in its session; `--idle-transaction-timeout MS` rolls back
+and closes a connection that idles in a block. Commits run with their sync
+owed (`db_set_group_commit`) and one `db_sync` pays for all the commits
+of a round, whose replies wait for it: group commit. `--auth
+scram-sha-256` (or `password`) asks for passwords and logs each
+connection in as its role (see
+[Passwords](#passwords-scram-sha-256-psqls-d-and-pg_stat_statements)).
+`--host`, `--port`,
+`--socket-dir`, `--no-tcp`, `--no-socket` and `--max-connections` place
+it, and `--no-shapes` turns off the [shape
+cache](performance.md#simple-queries-at-the-speed-of-prepared-ones-and-stores-that-compact-themselves); a server's database may use half the machine's memory unless
+`--memory-limit` says otherwise. `--tls-cert` and `--tls-key` turn on TLS
+([TLS](#tls-and-each-connections-temporary-tables)); without them an
+SSLRequest is answered N.
+
+pgbench against PostgreSQL 16 (1.10.0, its default scheduler, with
+pg_stat_statements on; both on this 2-core VM, pgbench there too with a
+thread per client, scale 1 freshly initialized, live and durable, the
+median of three 5 s runs, transactions per second):
+
+| workload | clients | DSA DB | PostgreSQL 16 |
+| --- | --- | --- | --- |
+| TPC-B (`BEGIN`, five statements, `END`) | 1 / 4 / 16 | 2,772 / 5,585 / 4,089 | 1,952 / 3,512 / 2,398 |
+| TPC-B, prepared (`-M prepared`) | 1 / 4 / 16 | 3,056 / 5,234 / 4,005 | 2,661 / 4,369 / 3,044 |
+| simple update (`-N`: no hot rows) | 1 / 4 / 16 | 4,093 / 7,578 / 10,948 | 3,370 / 7,945 / 7,847 |
+| select-only (`-S`) | 1 / 4 / 16 | 27,290 / 92,123 / 139,401 | 17,941 / 97,146 / 79,311 |
+
+1.9.0 ran TPC-B at 3,112 / 5,821 / 4,624 and select-only at 28,369 /
+90,266 / 133,758 the same morning, within the runs' spread of these.
+
+TPC-B with `--max-tries=1000` under the other schedulers (1.9.0): adaptive
+3,238 / 5,603 / 4,707, optimistic 3,158 / 3,006 / 1,418 (every transaction
+updates the one branch row: [schedulers](transactions.md#choose-your-scheduler-pessimistic-optimistic-or-adaptive)).
+1.8.0 ran 2,901 / 5,262 / 3,564 on TPC-B, 27,619 / 85,499 / 122,358 on
+select-only.
+
+Two cells are PostgreSQL's, both with four clients (by 5%), where the machine's
+two cores are shared by pgbench's four threads and, on PostgreSQL's side,
+its four processes, while one thread serves every DSA DB connection and
+gets a smaller share (it spends most of its time in the kernel's reads
+and writes, one of each a transaction). Run again back to back they held:
+simple update 7,450 and 7,888 against 8,084 and 8,162, select-only 84,932
+and 86,202 against 95,950 and 94,870; 1.7.0 on the same database ran
+7,966 and 92,569 to 1.8.0's 7,622 and 90,547, within the runs' spread.
+With pgbench on two threads, the machine's cores: select-only 92,013 /
+167,689 with 4 / 16 clients against 53,723 / 77,180, simple update 7,719
+/ 11,156 against 9,694 / 8,628. pg_stat_statements cost nothing
+measurable (1.7.0: select-only with 4 / 16 clients 84,754 / 100,986 with
+it, 84,689 / 106,762 without). Serving connections on more than one core
+is on the [roadmap](roadmap.md). Before 1.5 a transaction block held
+the database through its client's round trips, and TPC-B with four
+clients lost (1.4.1: 2,658).
+
+## Passwords (SCRAM-SHA-256), psql's `\d`, and pg_stat_statements
+
+`dsadb --serve --auth scram-sha-256` asks every connection for its
+password the way PostgreSQL 14 and later do by default, with SCRAM-SHA-256
+(RFC 5802 and 7677): psql, libpq, psycopg, JDBC and the other drivers log
+in unchanged, and the password never crosses the wire. `--auth password`
+takes it in the clear (over a Unix socket or a trusted network), `md5`
+asks for SCRAM as PostgreSQL's does, and `--auth-local METHOD` sets the
+Unix socket apart (say `trust` there, passwords over TCP). Without
+`--auth` the server trusts every connection as before, and says so when
+it listens on an address other than the loopback.
+
+Passwords belong to roles: `CREATE USER alice PASSWORD 'x'`, `CREATE ROLE
+bob LOGIN PASSWORD 'y' VALID UNTIL '2027-01-01'`, `ALTER ROLE ... [NO]LOGIN`,
+`ALTER USER CURRENT_USER PASSWORD 'z'`, MySQL's `IDENTIFIED BY 'x'`, and
+`ALTER ROLE dsadb PASSWORD 'w'` for the database owner, the superuser.
+What is kept is PostgreSQL's verifier (`SCRAM-SHA-256$4096:salt$key:key`),
+never the password: a dump writes it as `ALTER ROLE ... PASSWORD
+'SCRAM-SHA-256$...'`, and a verifier taken from PostgreSQL's pg_authid
+logs in here with the same password (non-ASCII passwords are normalized
+with SASLprep, as libpq does). A connection that logs in becomes its role:
+its privileges apply (GRANT, REVOKE, row-level security), `SET SESSION
+AUTHORIZATION` to another user needs the owner's login (42501), `RESET
+SESSION AUTHORIZATION` comes back to the login, and a NOLOGIN role cannot
+connect (28000). A wrong password, a role without one, a VALID UNTIL in
+the past and a name that is no role all fail alike (28P01, `password
+authentication failed`), and a connection that has not authenticated
+within a minute is closed. With trust, a name that is a role runs as that
+role and any other name as the owner, as before. TLS is not there yet: use
+SCRAM, or a socket, until it is.
+
+psql's `\d` family works against the server: `\d`, `\dt[+]`, `\d table`
+(columns, types, defaults, indexes, check and foreign-key constraints,
+"Referenced by"), `\d+` with comments, `\di`, `\dv`, `\ds`, `\d sequence`,
+`\dn[+]`, `\du`, `\l`, `\df`, `\dp`. Behind them is a `pg_catalog`
+made from the database's own catalog when a query reads it: `pg_class`,
+`pg_attribute`, `pg_type`, `pg_index`, `pg_constraint`, `pg_attrdef`,
+`pg_proc`, `pg_roles` (`pg_authid` and `pg_shadow` for the owner only),
+`pg_user`, `pg_auth_members`, `pg_description`, `pg_am`, `pg_collation`,
+`pg_sequence`, `pg_enum`, `pg_indexes`, `pg_matviews`, `pg_sequences`
+and the rest psql names, with stable oids; the functions over them
+(`format_type`, `pg_get_indexdef`, `pg_get_constraintdef`,
+`pg_get_expr`, `pg_get_viewdef`, `pg_get_function_arguments`,
+`obj_description`, `col_description`, `pg_get_serial_sequence`,
+`pg_size_pretty`, `pg_table_size`, `quote_ident`, ...); `'orders'::regclass`
+and `oid::regclass`, `regtype`, `regnamespace`, `OPERATOR(pg_catalog.~)`,
+`COLLATE pg_catalog.default`, a bare `pg_class` for `pg_catalog.pg_class`,
+an array column compared with `'{...}'`, and functions in FROM (`FROM
+generate_series(1, n) s` names its value `s` too).
+
+`pg_stat_statements` counts each statement an application prepares (the
+server's simple queries by shape, so `WHERE id = 1` and `WHERE id = 2`
+are one): `calls`, `rows`, `total_exec_time`, `min_exec_time`,
+`max_exec_time`, `mean_exec_time`, `stddev_exec_time` (milliseconds),
+`queryid`, `userid`; `pg_stat_statements_reset()` empties it. The
+setting `track_statements` turns it on, as `dsadb --serve` does (an
+embedded database keeps its memory to itself unless asked). A statement that fails is
+not counted, nor are the engine's own.
+
+## TLS, and each connection's temporary tables
+
+```sh
+dsadb --database ./data --serve --tls-cert server.crt --tls-key server.key [--require-tls]
+psql "host=localhost sslmode=require"
+```
+
+The server answers an SSLRequest with S when it has a certificate and key
+(PEM; a build with OpenSSL, `make TLS=1`, which it is wherever pkg-config
+finds OpenSSL, and in the Nix flake) and goes on in TLS 1.2 or later;
+`--require-tls` refuses TCP connections in the clear (28000), not the Unix
+socket's. Writes and reads go through OpenSSL without blocking, in the
+same loop as the rest; a connection that does not ask stays in the clear.
+
+Each connection's temporary tables are now its own, as PostgreSQL's: in
+the namespace `pg_temp_<n>`, which unqualified names search first and
+`pg_temp.name` names; two connections each have their own `t`, beside a
+permanent `t` they hide, and the tables (with their sequences) go when
+their connection does. Before, the server's connections shared one
+namespace and kept them.
+
+## Operations: pg_stat_activity, cancelling, terminating, statement logs
+
+```sql
+SELECT pid, usename, application_name, client_addr, state, wait_event_type, wait_event,
+       now() - query_start AS running, query
+FROM pg_stat_activity WHERE state <> 'idle';
+SELECT pg_cancel_backend(42);        -- its waiting statement fails with 57014
+SELECT pg_terminate_backend(42);     -- the connection ends, its transaction rolls back
+SET log_min_duration_statement = 250;  -- log statements that take 250 ms or more
+SET log_statement = 'ddl';             -- or mod, all, none
+```
+
+`pg_stat_activity` lists the server's connections with PostgreSQL's 22
+columns. Each row has the connection's pid (`pg_backend_pid()`), the role it
+runs as, `application_name`, the client's address and port (NULL and -1
+over the Unix socket), and when it connected, began its transaction and
+began its last query. Its state is `active`, `idle`, `idle in transaction`
+or `idle in transaction (aborted)`. A statement that waits for a row or
+advisory lock is `active` with wait event `Lock` / `tuple`,
+`transactionid` or `advisory`; idle connections wait on `Client` /
+`ClientRead`. Queries are cut to 1 KB at a character boundary. Embedded,
+the view has the running session's row.
+
+A cancel works as PostgreSQL's does. psql's Ctrl-C and drivers' `cancel()`
+send a CancelRequest on a connection of their own, matched by pid and
+secret key (now read from `/dev/urandom`). The running statement stops
+with 57014 `canceling statement due to user request`: every 16384 steps it
+checks for a cancel and for new connections, which costs nothing
+measurable. A statement waiting for a lock fails the same way, and inside
+a block that block fails. A cancel that finds nothing running does
+nothing. `pg_cancel_backend(pid)` cancels the same way from SQL;
+`pg_terminate_backend(pid)` ends the connection with 57P01 and rolls back
+its transaction, releasing its locks. Both answer false for a pid that
+is no connection. As in PostgreSQL, the database owner may signal anyone.
+Other roles may signal connections of roles they hold (or with
+`pg_signal_backend`), never the owner's; otherwise the call fails with
+42501.
+
+`log_min_duration_statement` (milliseconds, -1 off, 0 everything) and
+`log_statement` (`none`, `ddl`, `mod`, `all`, classed as PostgreSQL
+classes them) are session settings. They can be set per connection,
+in libpq's `options` (`-c log_statement=mod`) or for the server
+(`--set`). Lines go to the server's standard error in PostgreSQL's
+default format, so log analyzers read them:
+`2026-12-14 10:41:55.253 UTC [7] LOG:  duration: 312.044 ms  statement: SELECT ...`.
+
+## Replication, hot standbys and point-in-time recovery
+
+```sh
+# A primary that archives every change and asks for passwords.
+dsadb --database /srv/main --serve --archive /srv/archive --auth scram-sha-256 \
+      --synchronous-standby-names 'FIRST 1 (east, west)'
+# A replica: made from a base backup when its directory is missing, then streaming.
+dsadb --database /srv/east --serve --port 5433 \
+      --replica-of "host=main.lan user=dsadb password=secret application_name=east"
+# A base backup, and a copy brought to a moment from the archive.
+dsadb --base-backup /backups/monday --replica-of "host=main.lan user=dsadb password=secret"
+cp -r /backups/monday /srv/restored
+dsadb --database /srv/restored --recover-from /srv/archive --recovery-target-time '2026-12-14 10:41:55+00'
+```
+
+```sql
+SELECT application_name, state, sync_state, replay_lag FROM pg_stat_replication;   -- on the primary
+SELECT status, sender_host, latest_end_lsn FROM pg_stat_wal_receiver;              -- on a replica
+SELECT pg_is_in_recovery(), pg_last_wal_replay_lsn(), pg_last_xact_replay_timestamp();
+SELECT pg_wal_replay_pause(); SELECT pg_wal_replay_resume();                      -- on a replica
+SELECT pg_promote();                                                               -- the replica becomes a primary
+ALTER SYSTEM SET synchronous_standby_names = 'ANY 2 (east, west, south)';          -- at once, and kept
+SET synchronous_commit = remote_write;      -- this session waits for the standbys' receipt only
+```
+
+A live store numbers its commits (the change stream: one record per
+commit, sequence state or compaction, synced before it goes out), and
+everything here is built on those records:
+
+- **Archiving.** `--archive DIR` appends every record to files of 16 MiB
+  in `DIR/<identity>/`, a directory per history, synced at most a second
+  after a record, when full, and at `pg_switch_wal()`. A torn record at
+  the end after a crash is cut off when archiving resumes. One server
+  writes a history at a time (its directory's `.lock`). `pg_stat_archiver`
+  shows the counts, the last file and any failure.
+- **Base backups.** `--base-backup DIR` copies a store's pages: over the
+  network from a server (`--replica-of`, the `BASE_BACKUP` replication
+  command) or from a local directory (`--database`). It also copies the
+  store's identity and writes `backup_label`. A server answers queries
+  while a backup runs; the copy is written through its own log in runs of
+  1024 pages, and a half-restored directory refuses to open.
+  `--incremental` refreshes an earlier backup in place with the pages
+  written since (see above).
+- **Point-in-time recovery.** `--recover-from ARCHIVE` applies the archive
+  to a backup up to `--recovery-target-time`, up to
+  `--recovery-target-serial`, or to the archive's end, with
+  `--recovery-target-exclusive` to stop just before the target. With
+  `--serve` it then serves; without, it exits. A recovery that stops
+  short of the archive's end begins a new history: the database takes a
+  new identity and archives beside the old one. It does the same as
+  PostgreSQL's new timeline, without timeline following.
+- **Replicas (hot standbys).** `--replica-of CONNINFO` (libpq's key=value
+  form: host, port, user, password, dbname, application_name,
+  connect_timeout) follows a primary over the PostgreSQL protocol: a
+  `replication=dsadb` connection with trust, password or SCRAM
+  authentication, and only the owner role `dsadb` may start one. A
+  replica answers queries; writes, DDL, `nextval`, `FOR UPDATE`,
+  `LISTEN` and `NOTIFY` fail with 25006, and temporary tables work.
+  Changes are applied between its clients' transactions. A transaction
+  that holds them back longer than `--max-standby-streaming-delay` (30 s;
+  -1 waits forever) ends with 40001. A replica that falls behind catches
+  up from the primary's memory (`--wal-keep-size`, 64 MiB) or from its
+  archive; past both it must be made again. VACUUM on the primary
+  compacts the replica at the same point. `pg_stat_replication` and
+  `pg_stat_wal_receiver` have PostgreSQL's columns; positions are serials
+  shown as LSNs (`0/2A`).
+- **Synchronous replication.** `--synchronous-standby-names` (or
+  `ALTER SYSTEM SET synchronous_standby_names`) takes PostgreSQL's forms:
+  `FIRST n (a, b, ...)`, `ANY n (a, b, ...)`, `a, b` (FIRST 1), and `*`
+  for any standby, matched against `application_name`. A commit's reply
+  then waits for the standbys at the session's `synchronous_commit` level:
+  - `remote_write`: they received it.
+  - `on` and `remote_apply`: they applied and synced it, so a read on a
+    synchronous standby right after the commit returns sees it.
+  - `local` and `off`: no wait.
+  Other sessions see a commit before the standbys confirm it, as in
+  PostgreSQL. A cancel ends the wait with PostgreSQL's warning (the
+  commit stands). Changing the list releases the waits that no longer
+  apply. `sync_state` (`sync`, `potential`, `quorum`) and `sync_priority`
+  show the choice. Over a local socket a synchronous commit took 0.44 ms.
+- **Failover.** `pg_promote()` (the owner's) applies what the replica
+  received, ignoring any delay or pause, then makes it a primary with a
+  history of its own. It gets a new identity, and `dsadb.history` records
+  the identity it left and at which serial; its timeline, as
+  `IDENTIFY_SYSTEM` and `pg_stat_wal_receiver` report it, is one more
+  per ancestor. The other replicas follow it:
+  - Its cascaded replicas are disconnected at the promotion and take the
+    new history when they reconnect.
+  - A peer follows once pointed at it, by restart or by
+    `ALTER SYSTEM SET primary_conninfo = 'host=... application_name=...'`,
+    which reconnects at once. It catches up through the promoted
+    server's memory or archive, reading the old history's directory up to
+    the fork, then the new one's.
+  - A replica that already has changes past the fork (from the old
+    primary) is refused. `dsadb --rewind-from` cuts it back to the fork
+    (see above), or it is made again.
+  With `--archive`, the new history goes into its own directory. Replicas
+  report `in_hot_standby` and `transaction_read_only`, at login and when
+  promoted. So libpq's `host=a,b target_session_attrs=read-write` (or
+  `standby`, `prefer-standby`) finds the primary by itself.
+- **Cascading, delayed and paused replicas.** A replica serves base
+  backups and streams to its own replicas, and `--archive` on a replica
+  archives what it applies. `--recovery-min-apply-delay MS` keeps a replica
+  behind by that much: a standby to recover from an accident. It holds up
+  to 64 MiB of records in memory, and past that the primary holds the rest.
+  `pg_wal_replay_pause()` stops applying until `pg_wal_replay_resume()`;
+  `pg_get_wal_replay_pause_state()` and `pg_is_wal_replay_paused()` report
+  it.
+- **Timeouts.** A walsender whose replica has not answered for
+  `--wal-sender-timeout` (60 s) ends, after asking for a reply halfway. A
+  replica that hears nothing for `--wal-receiver-timeout` (60 s) connects
+  again; connecting may take `connect_timeout` (10 s).
+- **ALTER SYSTEM.** `ALTER SYSTEM SET name { TO | = } value | DEFAULT` and
+  `ALTER SYSTEM RESET name | ALL` change the server's own settings at
+  once: `synchronous_standby_names`, `wal_sender_timeout`,
+  `wal_receiver_timeout`, `max_standby_streaming_delay`,
+  `recovery_min_apply_delay`, `wal_keep_size`, and on a replica
+  `primary_conninfo` (shown without its password; the file is the
+  owner's alone). Times take `ms`, `s`,
+  `min`, `h`, `d`; sizes take `kB`, `MB`, `GB` (bare: MB). Values are kept in
+  `DIR/dsadb.auto.conf` for the next start, where the command line's own
+  settings win. `SHOW` and `current_setting` read them, and `pg_reload_conf()`
+  answers true. It is the owner's, outside transaction blocks (25001).
+
+`pg_stat_activity` lists walsenders with `backend_type = 'walsender'`.
+Capturing the stream costs nothing measurable: pgbench TPC-B and
+select-only (one client, six interleaved rounds, alternating which goes
+first) ran within noise of 1.13, at ratios 0.99 and 1.01. The protocol is
+PostgreSQL's (`IDENTIFY_SYSTEM`, `BASE_BACKUP`, `START_REPLICATION SERIAL
+n` or `X/Y`, CopyBoth, standby status updates), but the records are this
+engine's. So `pg_basebackup` and PostgreSQL standbys cannot follow a DSA DB
+primary, and the replicas must be DSA DB servers. A replica's `on` waits for
+the applying, as it keeps no log of its own; for commits that must not wait
+on a standby's long transactions, use `remote_write`. A store compacted by
+1.14 (its images carry the serial) cannot be opened by 1.13 or earlier.
+
+## Monitoring, rewinding an old primary, and incremental base backups
+
+```sh
+# After a failover: the old primary, with commits its replica never got, cut back to the fork.
+dsadb --database /srv/main --rewind-from "host=east.lan user=dsadb password=secret"
+dsadb --database /srv/main --serve --replica-of "host=east.lan user=dsadb application_name=main"
+# A base backup brought up to date in place: only the pages written since travel.
+dsadb --base-backup /backups/nightly --replica-of "host=main.lan user=dsadb" --incremental
+```
+
+```sql
+GRANT pg_monitor TO exporter;           -- what postgres_exporter and pgwatch log in as
+SELECT xact_commit, xact_rollback, deadlocks, temp_bytes, sessions_killed FROM pg_stat_database;
+SELECT relname, seq_scan, idx_scan, n_live_tup, last_autovacuum, autovacuum_count FROM pg_stat_user_tables;
+SELECT indexrelname, idx_scan, last_idx_scan FROM pg_stat_user_indexes;
+SELECT wal_records, wal_bytes, wal_sync, wal_sync_time FROM pg_stat_wal;
+SELECT pg_database_size(current_database()), pg_postmaster_start_time(), txid_current();
+SELECT name, size FROM pg_ls_waldir();
+SELECT pg_stat_reset(); SELECT pg_stat_reset_shared('wal');
+```
+
+**Monitoring.** The statistics views that monitoring tools read have
+PostgreSQL 16's columns, and the engine keeps the counters behind them:
+
+- `pg_stat_database`: commits and rollbacks (statements outside a
+  transaction block count as one each), rows returned, fetched,
+  inserted, updated and deleted, deadlocks, replica conflicts, temporary
+  files and bytes (sorts and hashes that spill), and sessions with how
+  they ended (killed, fatal, abandoned in a transaction). The session,
+  active and idle-in-transaction times read 0 for now.
+  `pg_stat_database_conflicts` counts a replica's cancelled queries as
+  snapshot conflicts.
+- `pg_stat_user_tables` (and `_all_`, `_sys_`): sequential and index
+  scans, with the time of the last one, rows read, live and dead rows,
+  changes since the last ANALYZE and inserts since the last VACUUM,
+  manual and automatic VACUUM and ANALYZE with counts and times. A
+  store's own compaction counts as autovacuum, a replica's too.
+- `pg_stat_user_indexes` (and `_all_`): scans per index, the primary key's
+  included, and rows fetched through it. `pg_statio_*` answer with the
+  same counts, as hits (there is no buffer cache yet: every block read is
+  a hit).
+- `pg_stat_wal` (records, bytes, writes, syncs and their time) and
+  `pg_stat_bgwriter` (checkpoints, their time and pages).
+- `pg_replication_slots` and `pg_stat_user_functions` exist and are empty;
+  `pg_prepared_xacts` lists two-phase commit's prepared transactions
+  (1.16).
+- Functions: `pg_database_size`, `pg_postmaster_start_time`,
+  `pg_conf_load_time`, `txid_current`/`pg_current_xact_id` and their
+  `_if_assigned` forms, `pg_stat_reset`, `pg_stat_reset_shared` (`bgwriter`,
+  `checkpointer`, `wal`, `archiver`), `pg_stat_reset_single_table_counters`,
+  and `pg_ls_waldir()` (the log files, for the owner and `pg_monitor`).
+
+**Predefined roles.** PostgreSQL's fourteen: `pg_monitor` (holding
+`pg_read_all_settings`, `pg_read_all_stats` and `pg_stat_scan_tables`),
+`pg_read_all_data` and `pg_write_all_data` (SELECT, or INSERT, UPDATE
+and DELETE, on every table, and USAGE on every schema),
+`pg_signal_backend`, `pg_checkpoint`, `pg_database_owner` and the rest.
+`pg_stat_activity` shows another role's query as `<insufficient
+privilege>` unless the viewer is the owner, a member of that role or
+holds `pg_read_all_stats`. Names beginning `pg_` are reserved, and the
+predefined roles cannot be dropped (42939). The queries postgres_exporter
+runs by default all answer; the server tests run them as a `pg_monitor`
+member. The counters cost little. Against 1.14, pgbench with one client
+over twelve interleaved rounds ran TPC-B at 1.01x and select-only at
+0.98x, inside the rounds' spread of about 10%. The embedded benchmark
+again lost none of its 44 comparisons with SQLite; a durable one-row
+commit took 54 µs against SQLite WAL's 126 µs.
+
+**Rewinding an old primary** (`pg_rewind`'s job). After a replica is
+promoted, the old primary usually holds commits the replica never
+received, so it cannot follow it. `dsadb --database DIR --rewind-from
+CONNINFO`, with the old primary stopped, asks the new primary for its
+identity and history (`IDENTIFY_SYSTEM`) and finds where that history
+left this store's (`dsadb.history`). It replays the store up to that
+serial, cuts the log at the end of that commit (the page holding it
+rewritten shorter, the pages after it dropped, one sync), and takes the
+new primary's identity and history. Started with `--replica-of`, it then
+streams. The commits past the fork are gone from the store; they remain
+in the old history's archive, if it had one. A store already on that
+history, or behind the fork, only takes the history; a second run finds
+nothing to do. Unlike `pg_rewind`, it needs no `wal_log_hints` and copies
+nothing, because the store is itself the log. But a store compacted
+after the fork (VACUUM, or its own compaction) no longer holds the
+commits before it separately. It is refused with that reason, as is a
+store of an unrelated history, and must be made again from a base
+backup. A replica turned away for having changes past the fork now says
+so and names `--rewind-from`.
+
+**Incremental base backups.** A live store only grows at its end between
+compactions. A store that a base backup is taken from or written into
+gets an instance name (`dsadb.instance`), renewed whenever its pages are
+rewritten in any other way: a compaction, a rewind, a base backup copied
+or refreshed into it. `backup_label` records
+the source's instance and the backup's own (`source`, `store`), and the
+first page the last refresh copied (`first`). With `--incremental`,
+`--base-backup` refreshes a directory that holds a base backup. When
+neither instance has changed, and page 0 and the last page kept are
+alike on both, only the pages from the label's last page on are copied;
+then the copy is cut to the source's length and synced. Over the
+network the client sends `BASE_BACKUP INCREMENTAL instance page check
+kept` (the two pages' checksums) and the server, which compares, answers
+with the first page it sends. Otherwise every page is
+copied, as is a directory with no backup yet. In the tests, a 155-page
+backup was refreshed by copying 1 page. A backup that was started and
+changed on its own is brought back to its source. An interrupted refresh
+leaves the directory marked (`dsadb.restoring`) under a new instance,
+so the next run copies everything. PostgreSQL 17 instead writes each
+incremental backup to a new directory, to be combined with
+`pg_combinebackup`. Here the backup is updated in place, so keep a copy
+(`cp -r`) to hold an older one for point-in-time recovery.
+
+**Smaller things.**
+- In the server's sessions, `LIKE` and `ILIKE` without `ESCAPE` take a
+  backslash as their escape, as PostgreSQL's do, so `'a\_%'` matches a
+  literal underscore. `ESCAPE ''` turns escaping off, and a pattern that
+  ends in the escape fails with 22025. Django's and Rails' escaped
+  `contains` and `startswith` patterns rely on this. Embedded use keeps
+  the standard's rule, with no default escape (`db_session_set_like_backslash`
+  chooses per session). Index ranges, the fast filters and parameters
+  all follow the session's rule.
+- A `TIMESTAMP WITH TIME ZONE` compared with, or subtracted from, a
+  `TIMESTAMP` or `DATE` reads the zoneless value in the session's time
+  zone, as PostgreSQL does (`now() - pg_postmaster_start_time()`). Date-only
+  literals take a zone: `'1970-01-01Z'`, `'1970-01-01+02'`,
+  `'1970-01-01 Europe/Rome'`.
+- Two-phase commit answered as PostgreSQL does with
+  `max_prepared_transactions` 0: `PREPARE TRANSACTION` failed with 55000,
+  and `COMMIT PREPARED` and `ROLLBACK PREPARED` found no such
+  transaction (42704). 1.16 implements it (see above); 0 is still the
+  default.
+
+## Two-phase commit, parallel scans and logical replication
+
+```sh
+dsadb --database /srv/main --serve --max-prepared-transactions 64     # two-phase commit on
+```
+
+```sql
+BEGIN; UPDATE accounts SET balance = balance - 30 WHERE id = 1;
+PREPARE TRANSACTION 'transfer-42';            -- durable now; the session is free
+COMMIT PREPARED 'transfer-42';                -- from any session of its owner, after a restart too
+SELECT gid, prepared, owner FROM pg_prepared_xacts;
+
+SET max_parallel_workers_per_gather = 4;      -- worker threads decide a large table's WHERE
+SELECT count(*) FROM events WHERE payload LIKE '%timeout%';
+
+CREATE PUBLICATION shop FOR TABLE orders, items;                     -- on one server
+CREATE SUBSCRIPTION shop_copy CONNECTION 'host=main.lan user=dsadb' PUBLICATION shop;   -- on another
+SELECT pubname, tablename FROM pg_publication_tables;
+```
+
+**Two-phase commit.** `PREPARE TRANSACTION 'gid'` first checks the
+transaction as `COMMIT` would: deferred constraints, assertions,
+serializable validation, and a REPEATABLE READ snapshot's rebase. Other
+transactions that wrote its rows lose, as at a commit. It then keeps the
+commit's segment in `dsadb.prepared/`, synced before the statement
+returns. The transaction leaves the session, which is free for the next
+one.
+- Until it ends, the tables it wrote and their foreign-key neighbours
+  take no other change: a write fails at once with 55P03, and VACUUM and
+  compaction wait. PostgreSQL holds row locks and makes writers wait, so
+  a client here retries instead.
+- `COMMIT PREPARED 'gid'` applies the segment as a replica applies one.
+  It appends the segment with a marker record naming the prepared file,
+  syncs, and only then removes the file. A store opened after a crash in
+  between finds the marker and drops the file.
+- `ROLLBACK PREPARED` removes the file first.
+- Prepared transactions survive restarts and are listed in
+  `pg_prepared_xacts`. Only their owner or the superuser may end them
+  (42501).
+- It is off by default, as in PostgreSQL. `--max-prepared-transactions N`
+  turns it on (`db_set_max_prepared_transactions` embedded), and SHOW
+  reports the limit; SET refuses it (55P02).
+- PostgreSQL's errors: a gid in use (42710), an unknown one (42704),
+  inside a transaction block (25001), the limit reached (53400). A
+  transaction that changed the schema, roles or privileges, used
+  temporary tables, or sent NOTIFY cannot be prepared (0A000).
+- psycopg's two-phase API (`tpc_begin`, `tpc_prepare`, `tpc_recover`,
+  `tpc_commit`, `tpc_rollback`) works, recovery after a restart included.
+- Unlike PostgreSQL, a prepared transaction reaches replicas only once
+  committed, and row locks it took with FOR UPDATE end at PREPARE.
+
+**Parallel scans.** Before a scan of a large resident table reads its
+rows, worker threads decide its WHERE for every row. Each thread takes a
+share of the slots, and the statement's own thread works too. The scan
+then reads the marks in slot order, so rows come out, and aggregates add
+up, exactly as with one thread.
+- Workers run only the fast filters' pure part: comparisons, ranges, NULL
+  tests, LIKE shapes, IN lists and INTEGER arithmetic over the row,
+  literals and parameters. A row they cannot decide is left to the
+  statement's thread. Predicates with subqueries, outer references or
+  variables stay serial.
+- A leading INTEGER comparison that decides the whole WHERE keeps its
+  single-thread skip, which is faster.
+- It covers SELECT scans, COUNT(*), the INTEGER aggregates and grouped
+  aggregates; joins, UPDATE, DELETE and EXPLAIN ANALYZE scan as before.
+- Settings: `max_parallel_workers_per_gather` (2, as PostgreSQL; 0 turns
+  it off; never more than the processors less one) and
+  `min_parallel_rows` (100,000).
+- On this two-core machine, over two million rows: a `LIKE '%99%'` count
+  went from 66 to 25 ms, `v + g > 99000` from 71 to 33 ms, and a filtered
+  COUNT/MIN/MAX from 23 to 14 ms.
+
+**Logical replication** between DSA DB servers, both writable.
+- `CREATE PUBLICATION name [FOR TABLE a, b | FOR ALL TABLES]`, `ALTER
+  PUBLICATION name ADD | DROP | SET TABLE ...` and `DROP PUBLICATION [IF
+  EXISTS]`.
+- `CREATE SUBSCRIPTION name CONNECTION 'conninfo' PUBLICATION pub [WITH
+  (copy_data = false, enabled = false)]`, `ALTER SUBSCRIPTION name ENABLE
+  | DISABLE | CONNECTION '...'` and `DROP SUBSCRIPTION [IF EXISTS]`.
+- They are the owner's. Views: `pg_publication`,
+  `pg_publication_tables`, `pg_subscription`.
+
+How it works:
+- While a publication exists, each commit's segment starts with its row
+  changes in logical form: table, column names, and values as text, with
+  UPDATE's and DELETE's rows before the change. Opening a store passes
+  over that record.
+- A walsender asked for `START_REPLICATION LOGICAL pub SERIAL n` sends
+  each streamed or archived commit's changes to the publication's
+  tables. Serial 0 starts with a copy of those tables.
+- The server follows each enabled subscription over a connection and
+  session of its own. It applies each record in one transaction together
+  with the serial reached, so a restart resumes without applying
+  anything twice.
+- Rows are matched by the subscriber's primary key, when the publisher
+  sends that column, else by all columns. Columns are matched by name, so
+  the subscriber may order them differently or add its own, which take
+  their defaults. Values are read as the subscriber's columns' types.
+- An error, such as a missing table, stops the stream; it is logged and
+  retried every five seconds. The subscriber stays writable throughout.
+
+As in PostgreSQL, DDL is not replicated. Unlike it, the protocol is this
+engine's own (no `pgoutput`), triggers fire on applied changes, and the
+first copy goes as one record (at most 64 MiB). A subscriber that falls
+behind across a publisher's restart needs the publisher's `--archive`.
+
+Stores with prepared commits or publications carry new record kinds, so
+1.15 cannot open them.
+
+Where they are not used, the new paths cost nothing measurable. Against
+1.15, pgbench with one
+client over six interleaved rounds ran TPC-B at 1.05x and select-only at
+1.01x, inside the rounds' spread of about 10%. The embedded benchmark
+(10,000 rows, below `min_parallel_rows`) lost none of its 44 comparisons
+with SQLite; a durable one-row commit took 51 µs against SQLite WAL's
+107 µs.

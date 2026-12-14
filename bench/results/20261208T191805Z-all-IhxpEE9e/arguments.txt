@@ -1,6 +1,0 @@
---rows
-10000
---queries
-200
---repeat
-3

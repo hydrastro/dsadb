@@ -1,2 +1,39 @@
-bench/results/
-result
+# Build output (make; BUILD_DIR=build-* for other flags)
+/build/
+/build-*/
+*.o
+*.a
+*.so
+*.gcda
+*.gcno
+
+# dsa, fetched and built by `make deps`
+/deps/
+
+# Nix
+/result
+/result-*
+/.direnv/
+
+# Python
+__pycache__/
+*.pyc
+
+# What the tests and benchmarks leave when they stop early
+/bench/results/
+/live-io-*/
+/live-alloc-*/
+/snapshot-io-*/
+/sort-directory-*/
+/sqlcli-*/
+/dsadb-test-*/
+core
+core.*
+vgcore.*
+
+# Editors and systems
+*~
+*.swp
+.DS_Store
+/.idea/
+/.vscode/

@@ -1,0 +1,351 @@
+# Compatibility with other engines
+
+What dsadb reads of PostgreSQL's, MySQL's and other engines' SQL, and what PostgreSQL's drivers and tools need from it. The server itself is in [server.md](server.md).
+
+The sections below were written as each feature landed and are kept in that order, oldest first. Measurements name the machine and, in parentheses, the release they were taken on.
+
+## Statements from other engines
+
+```sql
+SHOW TABLES;  SHOW TABLES FROM shop LIKE 'o%';  SHOW SCHEMAS;
+DESCRIBE orders;  SHOW COLUMNS FROM orders;  SHOW INDEXES FROM orders;
+CREATE DATABASE shop;  USE shop;  DROP DATABASE shop;      -- schemas
+CREATE TABLE t (id INTEGER AUTO_INCREMENT PRIMARY KEY, v TEXT);
+CREATE TABLE u (id SERIAL PRIMARY KEY, n BIGINT);
+INSERT INTO t VALUES (DEFAULT, 'a');                        -- numbered
+INSERT IGNORE INTO t VALUES (1, 'b');  INSERT OR IGNORE INTO t VALUES (1, 'b');
+REPLACE INTO t VALUES (1, 'c');        INSERT OR REPLACE INTO t VALUES (1, 'c');
+INSERT INTO stock VALUES (1, 5) ON DUPLICATE KEY UPDATE qty = stock.qty + VALUES(qty);
+BEGIN; LOCK TABLE t IN EXCLUSIVE MODE NOWAIT; SELECT * FROM t WHERE id = 1 FOR UPDATE SKIP LOCKED; COMMIT;
+```
+
+Functions people reach for: `MD5(s)` gives hex text and `SHA256(s)` a
+binary string (`HEX(SHA256(s))` for text); `RANDOM()` and `RAND()` a
+DOUBLE in [0, 1); `GEN_RANDOM_UUID()`, `UUID()` and `UUID_GENERATE_V4()`
+a random version 4 UUID; `NOW()` is CURRENT_TIMESTAMP, `STRPOS(s, t)`
+and `INSTR(s, t)` are POSITION(t IN s), `DATE_PART('year', d)` is
+EXTRACT(YEAR FROM d).
+
+SHOW and DESCRIBE are queries of information_schema (DESCRIBE's columns:
+name, type, nullability, default, key, identity or generation, comment;
+an unknown table is 42P01); `SHOW search_path`, `SHOW TRANSACTION
+ISOLATION LEVEL` and `SHOW server_version` answer too. A database is a
+schema: CREATE DATABASE creates one, USE sets it, DROP DATABASE drops it
+with its objects. AUTO_INCREMENT (MySQL) and AUTOINCREMENT (SQLite) name
+the numbering an INTEGER or BIGINT primary key has already; elsewhere
+they are 42601. DEFAULT for such a key numbers the row as leaving it out
+does; NULL is still 23502. SERIAL, BIGSERIAL and SMALLSERIAL are identity
+columns BY DEFAULT, as in PostgreSQL. INSERT IGNORE and INSERT OR IGNORE
+skip rows whose key is taken (ON CONFLICT DO NOTHING); REPLACE and
+INSERT OR REPLACE replace them, every column from the new row (defaults
+for the ones it leaves out) but identity and generated columns; ON
+DUPLICATE KEY UPDATE is DO UPDATE on the primary key, with VALUES(c)
+the value proposed for c. A transaction already holds every lock, as one
+writer runs at a time: LOCK TABLE (any mode, NOWAIT, in a transaction:
+25P01 outside one), MySQL's LOCK TABLES and UNLOCK TABLES, and the
+locking clauses of queries (FOR UPDATE, NO KEY UPDATE, SHARE and KEY
+SHARE, with OF, NOWAIT or SKIP LOCKED, and LOCK IN SHARE MODE) check
+their tables and wait for nothing.
+
+## PIVOT and UNPIVOT
+
+```sql
+SELECT * FROM sales PIVOT (SUM(amount) FOR quarter IN ('Q1', 'Q2', 'Q3'));
+SELECT * FROM (SELECT region, quarter, amount FROM sales)
+  PIVOT (SUM(amount) AS total, COUNT(*) AS n FOR quarter IN ('Q1' AS q1, 'Q2' AS q2));
+SELECT * FROM readings UNPIVOT (value FOR sensor IN (t1, t2, t3 AS 'outside'));
+SELECT * FROM wide UNPIVOT INCLUDE NULLS ((lo, hi) FOR band IN ((a_lo, a_hi) AS 'a', (b_lo, b_hi) AS 'b'));
+```
+
+PIVOT follows the FROM items it reads (the first ones, joined by JOIN):
+the columns the clause does not name group the rows, and each aggregate
+gives one column per IN value, its rows those whose FOR column equals the
+value. A single aggregate's columns take the values' names (a string's
+characters, `AS name`, or SQL Server's bare and bracketed names, which are
+values too); several take `value_aggregate`. An aggregate may keep its
+FILTER; `FOR (a, b) IN ((1, 'x') AS ax, ...)` compares rows. UNPIVOT makes
+one row per input row and IN item, the item's literal (by default its
+column names, joined by `_`) in the FOR column and its columns in the
+value columns; rows whose values are all NULL are left out unless
+INCLUDE NULLS. The result is a derived table named by the alias after the
+clause, else by the FROM item's; it joins, nests and takes WHERE, GROUP
+BY and ORDER BY like any other. The clause cannot contain parameters
+(the FROM items can).
+
+## Format models
+
+```sql
+SELECT TO_CHAR(TIMESTAMP '2026-12-12 13:05:09', 'FMDay, DDth FMMonth YYYY HH12:MI AM');
+-- Saturday, 12th December 2026 01:05 PM
+SELECT TO_CHAR(DATE '2026-12-12', 'IYYY-"W"IW-ID "day" DDD "Q"Q');   -- 2026-W50-6 day 346 Q4
+SELECT TO_CHAR(1234567.891, 'FM9,999,999.00'),                      -- 1,234,567.89
+       TO_CHAR(-42, 'S000'), TO_CHAR(-7, '9999PR');                 -- -042, <   7>
+SELECT TO_DATE('12/12/2026', 'DD/MM/YYYY'),                         -- 2026-12-12
+       TO_TIMESTAMP('2026-12-12 13:05', 'YYYY-MM-DD HH24:MI'),
+       TO_NUMBER('-1,234.50', 'S9,999.99');                         -- -1234.50
+```
+
+Oracle's and PostgreSQL's format models. For datetimes: YYYY, YYY, YY,
+Y, IYYY, MM, MONTH, MON, DD, DDD, D, ID, DAY, DY (each name in the case
+it is written: MONTH, Month or month), IW, WW, Q, J, CC, HH24, HH12, HH,
+MI, SS, SSSS, MS, US, FF1 to FF6, AM/PM and A.M./P.M., TZH, TZM and OF;
+FM turns padding off and on, TH or th adds an ordinal suffix, and
+"quoted" text is copied. For numbers: 9 and 0, `.` or D, `,` or G, S
+(at either end), MI, PL, SG, PR and FM; a number too wide for its model
+prints as #s. TO_DATE and TO_TIMESTAMP read the same fields back: text
+that does not match the model is 22007, an impossible date 22008
+(`TO_DATE('31/02/2026', 'DD/MM/YYYY')`). tests/formats.py compares 4,500
+values with Python's datetime and decimal.
+
+## More statements from other engines
+
+```sql
+SELECT price::INTEGER, '2026-12-12'::DATE + 1;                        -- PostgreSQL casts
+SELECT TOP 3 name FROM staff ORDER BY wage DESC;                       -- SQL Server; TOP 10 PERCENT, WITH TIES
+SELECT 17 DIV 5, 17 MOD 5;                                            -- 3, 2
+SELECT DECODE(grade, 'A', 'top', 'B', 'good', 'other') FROM marks;     -- Oracle
+SELECT DATEADD(month, 1, d), DATEDIFF(day, a, b), ADD_MONTHS(d, -1),
+       MONTHS_BETWEEN(a, b), DATE_ADD(d, INTERVAL '2' DAY), DAYNAME(d), WEEKDAY(d) FROM t;
+SELECT CONCAT('n=', 42, ' at ', CURRENT_DATE), TO_HEX(255);            -- n=42 at 2026-12-12, ff
+SELECT * FROM GENERATE_SERIES(DATE '2026-01-01', DATE '2026-12-01', INTERVAL '1' MONTH) AS g(d);
+SELECT STRING_TO_ARRAY('a,b', ','), ARRAY_TO_STRING(ARRAY[1, 2], '-'), ARRAY_POSITION(ARRAY[5, 6], 6),
+       ARRAY_APPEND(ARRAY[1], 2), ARRAY_LENGTH(ARRAY[1, 2], 1);
+CREATE USER 'ana'@'localhost' IDENTIFIED BY 'x';  ALTER ROLE ana WITH LOGIN;  DROP USER IF EXISTS ana;
+CREATE INDEX CONCURRENTLY t_a ON t (a) INCLUDE (b) WITH (fillfactor = 90);
+ANALYZE t;  CLUSTER t;  OPTIMIZE TABLE t;
+```
+
+`x::type` is CAST(x AS type), with the type names int2, int4, int8,
+tinyint, mediumint, timestamptz and timetz. `TOP n [PERCENT] [WITH
+TIES]` after SELECT is FETCH FIRST (WITH TIES needs ORDER BY; TOP with
+LIMIT, OFFSET or FETCH is 42601). DIV is integer division truncated
+toward zero and MOD the remainder. DECODE with three or more arguments
+compares as IS NOT DISTINCT FROM, so a NULL search matches NULL (with
+two it is PostgreSQL's decode of encoded text). SQL Server's DATEADD and
+DATEDIFF count boundaries crossed (weeks start on Sunday), MySQL's
+DATEDIFF(a, b) counts days, Oracle's ADD_MONTHS keeps a month's last day
+the last day, and MONTHS_BETWEEN gives whole months when both days are
+the same or both are last days, else a fraction over 31 days. DATE_ADD
+and ADDDATE add an interval as `+` does (a DATE and a day interval give
+a TIMESTAMP, as in PostgreSQL), DATE_SUB and SUBDATE subtract one;
+DAYOFWEEK (Sunday 1), WEEKDAY (Monday 0), DAYOFMONTH, WEEKOFYEAR,
+DAYNAME and MONTHNAME are MySQL's. CONCAT
+and CONCAT_WS take values of any type as text, as does `||` with one
+string side. TO_HEX is two's complement for negative numbers (32 bits
+for INTEGER, 64 for BIGINT). GENERATE_SERIES also counts dates and
+timestamps by an interval (dates by whole days). CREATE USER, DROP USER
+and ALTER USER/ROLE are the role statements (`'name'@'host'` names the
+role; login options are accepted and ignored). ANALYZE, CLUSTER and
+OPTIMIZE TABLE check their tables and have nothing to do; INCLUDE
+columns must exist, and CONCURRENTLY and WITH options are accepted.
+tests/compat.py compares 3,600 writes with SQLite and the date
+functions, TO_HEX and TOP with Python.
+
+## Hierarchical queries (CONNECT BY)
+
+```sql
+SELECT LPAD(' ', 2 * (LEVEL - 1)) || ename AS chart, SYS_CONNECT_BY_PATH(ename, '/') AS path,
+       CONNECT_BY_ROOT ename AS top, PRIOR ename AS boss, CONNECT_BY_ISLEAF AS leaf
+FROM emp
+START WITH mgr IS NULL
+CONNECT BY PRIOR empno = mgr
+ORDER SIBLINGS BY ename;
+SELECT ename FROM emp START WITH ename = 'adams' CONNECT BY empno = PRIOR mgr;   -- up the chain
+SELECT LEVEL FROM DUAL CONNECT BY LEVEL <= 10;                                    -- 1 to 10
+SELECT empno, CONNECT_BY_ISCYCLE FROM emp START WITH empno = 1 CONNECT BY NOCYCLE PRIOR empno = mgr;
+```
+
+Oracle's hierarchical queries. START WITH picks the roots (every row
+without it); CONNECT BY joins each row found to its children, with
+PRIOR naming the found row's columns and LEVEL the depth (`CONNECT BY
+PRIOR id = parent AND LEVEL <= 3`). Rows come depth first, siblings in
+ORDER SIBLINGS BY's order (ASC or DESC, NULLs last ascending and first
+descending as in Oracle, or NULLS FIRST/LAST), else by the PRIOR
+columns. WHERE filters the rows after the walk. LEVEL, PRIOR c,
+CONNECT_BY_ROOT c, SYS_CONNECT_BY_PATH(x, 's'), CONNECT_BY_ISLEAF and
+CONNECT_BY_ISCYCLE work in the select list and the later clauses. A row
+whose PRIOR columns repeat an ancestor's is a loop: an error (SQLSTATE
+22000) unless NOCYCLE, which stops there and sets CONNECT_BY_ISCYCLE on
+the row above it. The FROM item is one table, view or derived table;
+parameters may appear in START WITH and CONNECT BY, or in WHERE. The
+query becomes a recursive WITH query with SEARCH DEPTH FIRST and CYCLE,
+whose recursive step is a hash join: 10,000 rows in a tree take 27 ms.
+DUAL is Oracle's and MySQL's one-row table when no table has the name.
+SEARCH DEPTH FIRST BY columns of recursive queries also take ASC or DESC
+and NULLS FIRST or LAST. tests/hierarchical.py compares 300 random
+forests, some with loops, with a Python model of Oracle's rules.
+
+## Other engines' functions and syntax
+
+MySQL's LOCATE, UCASE, LCASE, SPACE, CHAR, DATABASE, CURDATE, CURTIME,
+SYSDATE, ISNULL(x), UNIX_TIMESTAMP, FROM_UNIXTIME, SHA1, SHA2, CRC32,
+DATE_FORMAT and STR_TO_DATE (their % formats become format models); SQL
+Server's LEN, CHARINDEX, GETDATE, SYSDATETIME, NEWID, ISNULL(x, y) and
+EOMONTH; PostgreSQL's LOG2, DIV, PG_TYPEOF, QUOTE_LITERAL,
+QUOTE_NULLABLE, TO_TIMESTAMP(seconds), STATEMENT_TIMESTAMP and
+TRANSACTION_TIMESTAMP; SQLite's UNIXEPOCH; and VERSION() and SCHEMA().
+PostgreSQL's E'\n' strings and $$dollar-quoted$$ (or $tag$...$tag$)
+strings; `CREATE FUNCTION f(x INT) RETURNS INT AS $$ SELECT x + 1 $$
+LANGUAGE SQL IMMUTABLE STRICT` with `$1` for the first parameter; SET
+search_path TO ..., SET timezone TO ... and the session settings drivers
+send (client_encoding, application_name, SET NAMES, ...); CREATE
+UNLOGGED TABLE and table options (WITH (fillfactor = 70), TABLESPACE,
+ENGINE=InnoDB, DEFAULT CHARSET=..., WITHOUT ROWID, STRICT, ...); WITH
+name AS [NOT] MATERIALIZED (...). tests/dialects.py checks them against
+Python.
+
+## Set-returning functions in the select list
+
+```sql
+SELECT id, UNNEST(tags) AS tag FROM posts;
+SELECT GENERATE_SERIES(1, 10);
+SELECT day, GENERATE_SERIES(1, quantity) AS unit FROM orders WHERE day = ?;
+```
+
+UNNEST, GENERATE_SERIES and STRING_TO_TABLE as an item of the select
+list repeat each row of the FROM items once for each of their values, as
+a LATERAL FROM item does. One per select list, as a whole item, outside
+grouped and windowed queries.
+
+## UPDATE ... FROM and DELETE ... USING
+
+```sql
+UPDATE accounts SET balance = balance + p.amount FROM payments p WHERE p.account_id = accounts.id AND p.day = ?;
+DELETE FROM sessions s USING users u WHERE u.id = s.user_id AND u.disabled;
+UPDATE accounts a JOIN payments p ON p.account_id = a.id SET a.balance = a.balance + p.amount;
+DELETE s FROM sessions s LEFT JOIN users u ON u.id = s.user_id WHERE u.id IS NULL;
+```
+
+PostgreSQL's joined UPDATE and DELETE, and MySQL's UPDATE and DELETE of
+joined tables: a target row changes when some row of the other items
+joins it under WHERE, an UPDATE taking the values of the first such row.
+MySQL's `DELETE t FROM items` and `DELETE FROM t USING items` (items
+naming t, with any joins) delete the rows of t that the joined rows hold,
+as `DELETE FROM t WHERE ROW_ID() IN (SELECT ROW_ID(t) FROM items ...)`;
+one target table.
+Triggers, RETURNING, views, transactions and the change count are an
+ordinary UPDATE's or DELETE's. A SET target may name its table or alias
+(`SET a.balance = ...`), in UPDATE, MERGE and ON CONFLICT. Underneath,
+`SET (c, ...) = (SELECT e, ... FROM items WHERE w FETCH FIRST 1 ROW ONLY)
+WHERE EXISTS (SELECT ... FROM items WHERE w)`, whose parameters bind once.
+
+## DISTINCT ON
+
+```sql
+SELECT DISTINCT ON (customer_id) customer_id, id, total FROM orders ORDER BY customer_id, placed_at DESC;
+```
+
+PostgreSQL's DISTINCT ON keeps the first row of each group of rows whose
+expressions are equal (NULLs equal), first by the query's ORDER BY;
+without ORDER BY, any row of each group. The expressions and the ORDER BY
+may name output columns or positions, and the ORDER BY need not begin
+with the expressions (PostgreSQL requires it). Underneath it is
+`QUALIFY ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...) = 1`.
+
+## Strings read as other types
+
+```sql
+SELECT * FROM orders WHERE created >= '2024-01-01' AND total > '99.50' AND paid = 'yes';
+UPDATE orders SET shipped = '2024-03-01 10:00:00' WHERE id IN ('7', '8');
+```
+
+A quoted string with no type of its own takes the type of what it meets,
+as PostgreSQL's unknown-typed literals do: compared with a number,
+BOOLEAN, datetime or interval column or expression (=, <, IN, BETWEEN,
+and COALESCE, NULLIF, GREATEST, LEAST), in arithmetic with a number, or
+assigned to such a column in INSERT, UPDATE, upserts and DEFAULT. A
+string that does not read as that type is an error (22P02 for numbers),
+not a false comparison.
+
+## SHOW CREATE TABLE
+
+```sql
+SHOW CREATE TABLE orders;   -- 'orders', 'CREATE TABLE "orders" (...);\nCREATE INDEX ...'
+SHOW CREATE VIEW big_orders;
+```
+
+The table's definition as this engine's SQL, which makes the same table
+again: columns (types, collations, defaults, identity and generated
+columns, NOT NULL), constraints (PRIMARY KEY, UNIQUE, CHECK, FOREIGN KEY
+with actions), periods and system versioning, then a CREATE INDEX for
+each index, separated by `;` and a new line.
+
+## Loading MySQL dumps
+
+```sh
+mysqldump shop > shop.sql
+dsadb --database shopdb < shop.sql
+```
+
+A mysqldump file loads as it is written. Its executable comments
+(`/*!40101 ... */`, up to version 5.7.99) are read as SQL; its `SET
+SQL_MODE=...` turns on MySQL's string syntax for the session (backslash
+escapes, "double-quoted" strings, `_binary '...'`, `0x41`, `b'101'`,
+`#` comments) until the dump restores the mode; `SET
+FOREIGN_KEY_CHECKS=0` makes the foreign keys of the tables it creates
+wait for the tables they reference, which are created later in name
+order, and adds them, checking the rows, when the dump turns the checks
+back on. MySQL's types (DATETIME, TINYTEXT .. LONGTEXT, LONGBLOB, JSON,
+YEAR, BIT(n), SET, INT(11), UNSIGNED, ZEROFILL, CHARACTER SET latin1,
+MySQL's collations), quoted defaults (`DEFAULT '0.00'`), ON UPDATE
+CURRENT_TIMESTAMP (a trigger named `table_column_on_update`), KEY,
+UNIQUE KEY, FULLTEXT KEY, CREATE ALGORITHM=... DEFINER=... VIEW, LOCK
+TABLES, ALTER TABLE ... DISABLE KEYS and backquoted names are read too.
+PostgreSQL's `SET standard_conforming_strings = off` reads backslash
+escapes the same way. The MySQL syntax is rewritten into standard SQL
+before it is parsed, so views and routines are stored in standard SQL.
+
+## Loading PostgreSQL dumps
+
+```sh
+pg_dump shop > shop.sql
+dsadb --database shopdb < shop.sql
+```
+
+A plain-format pg_dump file loads as it is written: psql's
+meta-commands (`\restrict`, `\connect`, ...) are skipped, `COPY ...
+FROM stdin` reads the rows that follow it up to `\.` (text format, `\N`,
+escapes, `{a,"b c"}` arrays), and the session settings and
+`pg_catalog.set_config` change nothing. Serial columns come as
+sequence defaults, `DEFAULT nextval('t_id_seq'::regclass)` or the
+standard `DEFAULT NEXT VALUE FOR t_id_seq`, with `ALTER SEQUENCE ...
+OWNED BY t.id` (dropping the column or table drops the sequence);
+identity columns as `ALTER COLUMN ... ADD GENERATED ... AS IDENTITY
+(SEQUENCE NAME ...)`, whose sequence name reaches the identity through
+`setval` and `nextval`. Defaults written as expressions (`'x'::character
+varying`, `(0)::numeric`, `'{}'::text[]`, `now()`) are computed once when
+constant; `IN` lists deparsed as `x = ANY (ARRAY[...])` work, as `= ANY`
+and `<> ALL` over any array do. `ALTER ... OWNER TO` is accepted for
+every object: objects belong to their schema's owner here, and `ALTER
+SCHEMA s OWNER TO r` changes that owner. `ALTER TABLE ONLY` is
+`ALTER TABLE`. Not loaded: PL/pgSQL functions, PostgreSQL's own types
+(`jsonb` is kept as text) and intervals mixing months with days.
+
+## What PostgreSQL's drivers and tools ask for
+
+- `text ~ pattern`, `~*` (any case), `!~` and `!~*`: PostgreSQL's
+  regular expression matches (`LIKE_REGEX`'s engine).
+- `pg_catalog.pg_settings`, `pg_cursors`, `pg_database`, `pg_namespace`,
+  `pg_tables`, `pg_views` and `pg_stat_user_tables` (also
+  `pg_stat_all_tables`): the views drivers and tools read, read-only.
+  `pg_stat_user_tables` counts, per table since the database opened,
+  reads by scan (`seq_scan`, `seq_tup_read`) and by index (`idx_scan`),
+  the rows committed by INSERT, UPDATE and DELETE (`n_tup_ins`,
+  `n_tup_upd`, `n_tup_del`; a rollback's are not counted), and the live
+  and dead rows.
+- `SHOW` and `current_setting` answer PostgreSQL's reports:
+  `server_version`, `server_version_num`, `TimeZone` (the session's,
+  also `SHOW TIME ZONE`), `DateStyle`, `standard_conforming_strings`,
+  `client_encoding`, `transaction_isolation`, `max_identifier_length`
+  and the like. `current_database()`, `pg_backend_pid()`,
+  `pg_table_is_visible()` and `pg_get_userbyid()` exist; since 1.7 the
+  rest of the catalog psql's `\d` reads (see
+  [Passwords](server.md#passwords-scram-sha-256-psqls-d-and-pg_stat_statements)).
+- `SET statement_timeout = ms`: a statement that runs longer (in
+  processor time) is cancelled with SQLSTATE 57014 and the next one runs.
+- Over the server: `LISTEN channel`, `UNLISTEN channel | *` and `NOTIFY
+  channel [, 'payload']`, delivered at once outside a transaction block,
+  at its COMMIT inside one and never after ROLLBACK; server-side cursors
+  (psycopg's named cursors): a `DECLARE` opens its cursor as
+  PostgreSQL's does, a cursor's columns are described like a portal's,
+  and its query takes `$n` parameters.

@@ -1,0 +1,224 @@
+# Storage
+
+Where the data lives: in memory, in a live directory, in snapshots, and past memory in the buffer pool. The live directory's format and recovery are in [live-storage.md](live-storage.md), the snapshot format in [snapshot-format.md](snapshot-format.md).
+
+The sections below were written as each feature landed. Measurements name the machine and, in parentheses, the release they were taken on.
+
+## Stable row IDs and snapshot scans
+
+Use `ROW_ID()` to identify a stored row independently of its primary key.
+Each table assigns IDs in insertion order, starting at one. Updates, primary
+key changes, committed deletes, VACUUM, checkpoint and reopen preserve the
+IDs of surviving rows. RESTART IDENTITY explicitly resets the sequence. A rolled-back insert releases its ID. SQL returns a
+BIGINT. Each sequence runs through 4,294,967,295.
+
+```sh
+nix run . -- --sort-memory 1 < examples/row-ids.sql
+nix run . -- --save accounts.snap < examples/demo.sql
+nix run . -- --list-snapshot accounts.snap
+nix run . -- --scan-snapshot accounts.snap accounts
+```
+
+Equality, inequality ranges and asymmetric BETWEEN on the first input's row
+ID can seek by binary search when the comparison uses a literal or parameter.
+EXPLAIN reports `SEARCH USING ROW ID` or `RANGE USING ROW ID`.
+Single-table, ungrouped reads can walk slots forward or backward for a single
+`ORDER BY ROW_ID()` key, including LIMIT, OFFSET and FETCH WITH TIES.
+In a join, identify the input with `ROW_ID(alias)`. An outer join produces
+NULL for an absent input. ROW_ID is a dsadb extension.
+
+The two snapshot commands read an exported snapshot sequentially through
+DSA's pager. The C API `db_visit_snapshot` supplies table metadata, stable
+IDs and typed one-row batches. Engine heap use depends on the schemas and
+the largest decoded row. Each statement issued with `--load` or `--database`
+continues to use the resident SQL engine. Sparse table images require a
+0.16.0 reader. Dense legacy snapshots acquire IDs in stored order.
+
+## Page-backed SQL reads
+
+```sh
+nix run . -- --paged --database demo.db --memory-stats --scan-stats -e 'SELECT name, balance FROM accounts WHERE id=1;'
+```
+
+Use `--paged --load FILE` for an exported snapshot. The paged reader supports
+joins, sparse ROW_ID access and aggregation. Open scans and validates the
+history. Writes use the resident open.
+
+The left input streams. Equality joins on an ordered right primary key can
+probe candidate blocks, including for RIGHT and FULL joins. Other joins keep
+projected right rows in memory when they fit and can rescan the right input
+when memory is tight. Repeated scans trade elapsed time for memory. RIGHT and
+FULL joins also need a bitmap to track matches. Use `--join-stats` to see the
+number of streaming scans and `--scan-stats` to see page work on both sides.
+
+For supported row-ID and primary-key predicates, a paged count can add the
+live-row count of a fully covered block and inspect rows at the boundaries.
+`EXPLAIN ANALYZE` reports how many rows were counted from metadata.
+Primary-key MIN and MAX can skip blocks whose bounds cannot improve the result.
+
+```sh
+nix run . -- --paged --load accounts.snap --integrity-check
+```
+
+The check validates catalog entries, row IDs, live counts and primary keys.
+A resident check verifies index positions. A paged check reads current rows
+and checks uniqueness one block at a time for ordered, disjoint key ranges.
+Overlapping ranges require a table-wide key set.
+The CLI checks after an optional SQL script and before saving a snapshot.
+The C entry point is `db_integrity_check(db)`.
+
+Use `EXPLAIN` to see which lookups use sparse bookmarks. For example:
+
+```sql
+EXPLAIN SELECT id FROM accounts WHERE ROW_ID() IN (1, 257, 2049);
+SELECT COUNT(*), MIN(ROW_ID()), MAX(ROW_ID()) FROM accounts;
+```
+
+With `--scan-stats`, the first query's execution reports the distinct candidate
+blocks visited, and the second can report zero base rows decoded after open.
+
+Paged reads also track INTEGER and BIGINT primary-key minima and maxima per
+block. For `WHERE id = ?` and bounded key ranges, the engine binary-searches
+ascending, non-overlapping block intervals. When intervals overlap, it checks
+their bounds individually. A primary-key update can widen its original
+block's interval. Candidate rows still pass through the full SQL predicate.
+
+For `ORDER BY ROW_ID() DESC LIMIT 10`, the paged reader starts at the last
+candidate block. It builds a temporary directory of up to 256 row locations
+and streams the results in reverse order. Unfiltered OFFSET can jump whole
+blocks in either direction using their live-row counts.
+
+## Small commits share pages
+
+A commit's changes now continue the last page of the live store while it
+has room, so 3,000 one-row commits take an 86 KB data file (1.1: 10.5
+MB, a page each) and a checkpoint copies home the few pages they share
+rather than one per commit: the longest commit, the one that runs the
+checkpoint, went from 12.8 ms to under 4 ms, and the mean one-row commit
+with synchronous_commit off from 45 to 20 µs. The pages' CRC-32 is
+computed eight bytes a step (2 µs a page, against 10 µs a byte at a
+time). A directory written by 1.1 opens and takes the new commits; 1.1
+cannot open one written since (`unsupported snapshot version`).
+
+## Buffer pool: data larger than memory
+
+```sh
+dsadb --database /srv/main --serve --memory-limit 8GB --buffer-pool 2GB   # rows past memory leave for the pool
+```
+
+```sql
+SHOW buffer_pool_size;                              -- 2GB (shared_buffers answers too)
+SET buffer_replacement = 'sieve';                   -- lru, fifo, clock (default) or sieve
+SET row_eviction_threshold = 85;                    -- percent of memory_limit that starts eviction
+SELECT evicted_rows, hits, reads, writes, rows_restored FROM dsadb_buffer_pool;
+SELECT relname, heap_blks_read, heap_blks_hit FROM pg_statio_user_tables;
+```
+
+With a buffer pool (`--buffer-pool`, `buffer_pool_size` in `db_config_t`,
+`buffer_pool=` in Python), a database is no longer bound by its
+`memory_limit`. When memory passes `row_eviction_threshold` percent of the
+limit (80) at a safe point, rows leave for a heap file until memory is
+back under `row_eviction_target` (60). The heap file holds them on
+slotted pages that DSA's pager caches: the pool is its frames, with pin
+counts, dirty pages written back when a frame is reused, and the
+replacement policy `buffer_replacement` chooses (DSA's LRU, FIFO, CLOCK or
+SIEVE). The file is a cache beside the store (or in `--temp-dir`),
+unlinked from the start: the store stays the database.
+
+- An evicted row's slot keeps a handle; its keys stay in the primary-key
+  map, the UNIQUE maps and the indexes, so lookups find it as before. A
+  lookup or a write brings it back; a scan reads it in place, decoded
+  into the scan's own buffer, and it stays evicted. Rows are chosen by a
+  clock per table: rows read by key or brought back are spared once, rows
+  a scan passed are not.
+- Safe points are the start of a top-level statement with no cursor
+  open, and every 1,024 rows while a store opens, so a store larger than
+  memory opens under the limit. Rows a transaction's journal names (its
+  own changes, a parked transaction's, or commits a snapshot still reads)
+  stay in memory: one transaction's changes must fit. Since rows leave
+  only between statements, a safe point also keeps free what the largest
+  recent statement added (decaying, at most half the limit), so loads in
+  large batches fit.
+- In C, set `buffer_pool_size` after `db_config_init`. Programs built
+  against an older header keep working with this library: the header's
+  macros pass the struct's size, and the plain symbols read the 1.0
+  fields.
+- Statements over tables that may evict are planned as a paged table's
+  are: what they keep past the next row, they copy.
+- Each row keeps about 40 bytes in memory (its slot and primary key),
+  plus its UNIQUE keys' strings; the rest leaves.
+- `DSADB_EVICT_TORTURE=1` gives every database a pool and evicts every row
+  it may at every safe point; `make test-torture` runs the whole suite so.
+
+Against SQLite on the same machine, 400,000 rows of 300 bytes (120 MB)
+with DSA DB limited to 64 MB and a 16 MB pool, SQLite with a 16 MB page
+cache, both durable (`bench/buffer_pool.py`): random point lookups took
+3.9 µs at the median (SQLite 3.8), lookups of a hot 1% 1.0 µs (2.1) and
+durable updates 54 µs (51); a full scan took 0.18 s (0.13) and the load
+1.5 s (0.5), as evicted rows are written once to the heap file besides
+the store. With every row resident, nothing measurable changed: the
+embedded benchmark's 44 comparisons with SQLite gave no losses in one run
+and one within noise in another (a primary-key join, 1.4 µs against 1.3,
+which measured 0.62 against 1.25 when rerun); alternating runs of 1.16
+and 1.17 differed by less than their run-to-run spread, and pgbench gave
+0.97x (TPC-B) and 1.00x (select-only) of 1.16 over six paired rounds.
+
+## Dumps
+
+```sh
+dsadb --database ./data --dump > backup.sql      # or --load snapshot.db --dump
+dsadb --save copy.db < backup.sql                # a new database from it
+```
+
+`--dump` writes the database as SQL: roles, schemas, types, sequences,
+tables and their rows, views, routines, triggers, policies, privileges
+and comments, in an order a new database accepts. The command-line tool
+also reads MySQL's `DELIMITER` lines, so mysqldump's routines and
+triggers load. Large dumps want `--memory-limit`.
+
+## COPY, LOAD DATA and INTO OUTFILE
+
+```sql
+COPY orders TO '/tmp/orders.csv' (FORMAT csv, HEADER);
+COPY (SELECT id, total FROM orders WHERE total > 100) TO '/tmp/big.txt';
+COPY orders FROM '/tmp/orders.csv' (FORMAT csv, HEADER MATCH, ON_ERROR ignore) WHERE total > 0;
+LOAD DATA INFILE '/tmp/orders.tsv' REPLACE INTO TABLE orders IGNORE 1 LINES (id, total);
+SELECT * FROM orders INTO OUTFILE '/tmp/o.csv' FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"';
+```
+
+PostgreSQL's COPY in its text and CSV formats, with DELIMITER, NULL,
+HEADER [MATCH], QUOTE, ESCAPE, FORCE_QUOTE, FORCE_NOT_NULL, FORCE_NULL,
+ON_ERROR and ENCODING 'UTF8' (also spelled the pre-9.0 way, `WITH CSV
+HEADER`), and MySQL's LOAD DATA INFILE and SELECT ... INTO OUTFILE or
+INTO DUMPFILE with FIELDS TERMINATED BY, [OPTIONALLY] ENCLOSED BY,
+ESCAPED BY, LINES STARTING BY and TERMINATED BY, IGNORE n LINES, REPLACE
+and IGNORE. COPY ... FROM is an INSERT: columns not listed take their
+defaults, generated columns compute, identity columns take the file's
+values, and checks, keys and triggers apply; a row that does not
+convert fails the whole file, naming its line and column, unless
+ON_ERROR ignore skips it. Values are written as PostgreSQL writes them
+(booleans t and f, binary strings as \x and hex digits, arrays as
+{1,2,NULL}) and read in those forms and PostgreSQL's boolean words. Only
+the database owner reads and writes files; STDIN, STDOUT, PROGRAM and
+the binary format are not supported.
+
+## Import upserts
+
+```sql
+INSERT INTO stock(id, quantity, revision) VALUES (7, 3, 12)
+ON CONFLICT(id) DO UPDATE
+SET quantity = stock.quantity + excluded.quantity, revision = excluded.revision
+WHERE excluded.revision > stock.revision;
+```
+
+Unqualified and target-qualified names read the stored row. `excluded`
+reads the proposed row. Each assignment sees the same pair of rows, and
+the predicate runs before assignments. FALSE and NULL skip the conflict
+and contribute zero to the change count. Primary-key assignments update
+the index and enforce uniqueness. A later input row sees the results of
+earlier inputs. An error rolls back the full statement. With INSERT SELECT,
+source placeholders precede conflict placeholders in the C binding API.
+
+Version 0.11.0 reads earlier snapshots and WAL. Opening schemas with CHAR
+or SMALLINT requires 0.11.0 or later. VARCHAR requires 0.10.0 or later.
+[Storage format](snapshot-format.md)

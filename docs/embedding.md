@@ -1,0 +1,229 @@
+# Embedding
+
+dsadb is a library first: the command line, the server and the Python module are built on the C API in [include/db.h](../include/db.h).
+
+## The C API
+
+The complete example is [examples/embedded.c](../examples/embedded.c).
+The API is in [include/db.h](../include/db.h). The basic lifecycle is:
+
+1. `db_config_init()`, then `db_open()` for an in-memory database or `db_open_live()` for a live directory.
+2. `db_prepare()` once; bind parameters by one-based position.
+3. `db_execute()` to run a write or open a read cursor.
+4. `db_next()` until `DB_DONE`; each `DB_ROW` contains a bounded column batch.
+5. Rebind and execute again, or `db_finalize()`; finally `db_close()`.
+
+`db_set_clock()` fixes the UTC clock that CURRENT_TIMESTAMP and system
+versioning read, or with NULL returns to the system's.
+`db_set_setting()`/`db_get_setting()` change and read the engine's
+settings (`synchronous_commit`, ...); `db_sync()` makes every commit
+durable and `db_set_group_commit()` leaves the syncs owed to it. One
+handle serves several connections in turn with `db_session_new()`,
+`db_session_use()` and `db_session_free()`. A program that receives text
+with no type of its own binds it with `db_bind_untyped()`, read as the
+type `db_parameter_type()` reports for the parameter's use;
+`db_describe()` types the results under the values bound.
+
+```c
+db_stmt_t *stmt;
+const db_batch_t *batch;
+db_status_t status;
+
+status = db_prepare(db, "SELECT balance FROM accounts WHERE id = ?", &stmt);
+/* Check each status; the complete example demonstrates error cleanup. */
+if (status == DB_OK) {
+    status = db_bind_integer(stmt, 1, 7);
+    if (status == DB_OK) status = db_execute(stmt);
+    while (status == DB_OK || status == DB_ROW) {
+        status = db_next(stmt, &batch);
+        if (status == DB_ROW) {
+            /* Consume batch->columns[c], checking valid[r] before the value. */
+        }
+    }
+    db_finalize(stmt);
+}
+```
+
+The static archive contains the engine objects; consumers must also link DSA:
+
+```sh
+cc -std=c89 -pedantic-errors -Iinclude examples/embedded.c \
+  build/libdsadb.a deps/dsa/build/libdsa.a -lm -o embedded
+```
+
+The shared library incorporates its required DSA objects. The API does not
+expose DSA types. Text bindings are copied, and prepared statements retain
+their own SQL data. Result batches and their text views are borrowed until
+the next fetch, execute, reset, or finalize on that statement. Check validity
+before reading a vector element; the unused data pointer can be NULL.
+DOUBLE columns come as shortest round-trip text unless the statement is set
+with `db_raw_doubles(stmt, 1)`: then `reals` holds the binary64 values and
+nothing is formatted (the Python module reads them that way).
+`db_version()` returns the library's version; a program compares it with
+the `DB_VERSION` of the header it was built with, since a structure such
+as `db_vector_t` can change between versions.
+
+Calls on one database require external serialization. Multiple read cursors
+may coexist. An active cursor blocks all writes with `DB_BUSY` until consumed
+to `DB_DONE`, reset, cancelled and fetched, or finalized. Cancellation is a
+same-thread cooperative operation between fetches, not a cross-thread flag.
+It does not interrupt an individual long scan. Closing with unfinalized
+statements returns `DB_BUSY` and keeps the database alive.
+
+Every engine/DSA allocation is charged to a per-database budget, including
+allocation headers, statement scratch space, retained data, and result
+buffers. The default is 16 MiB, configurable without recompilation.
+Allocator-internal overhead, C stack, and CLI input/output buffers are outside
+that budget. Reallocation charges the temporary overlap of old and new
+blocks. SQL size, AST nodes, nesting, output columns, and batch size are also
+bounded. `DB_LIMIT` and `DB_NOMEM` are distinct.
+
+Names in an INSERT target list determine the assignment order. Omitted columns use their declared default or NULL. Omitting a required column without a default, naming a column twice, or
+supplying the wrong number of values raises an error. Without an explicit
+target list, each row must supply a value for every column in schema order.
+
+UPDATE assignments evaluate against the original row. Mutations validate the
+whole statement, including uniqueness of the final keys. A statement error
+preserves earlier successful statements in the active transaction. Commit and
+rollback apply to DDL and data. A prepared plan bound to a table whose CREATE
+was rolled back returns `DB_STATE` when executed again.
+
+## Python
+
+`make python` builds the module into `build/python` (with Nix:
+`nix build .#dsadb-python`). It calls the C library directly; statements
+take `?` parameters and return lists of tuples.
+
+```python
+import dsadb
+
+db = dsadb.connect()                                    # in memory
+db = dsadb.connect(live="shopdb")                       # a live directory: durable commits
+db = dsadb.connect(live="big", memory_limit=8 << 30, buffer_pool=2 << 30)
+db = dsadb.connect(load="accounts.snap")                # a snapshot, loaded into memory
+db = dsadb.connect(snapshot="accounts.snap")            # a snapshot, read in place (read-only)
+
+db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)")
+db.executemany("INSERT INTO t VALUES (?, ?)", [(1, "ann"), (2, "bo")])
+db.execute("SELECT * FROM t WHERE id >= ?", (2,))       # [(2, 'bo')]
+try:
+    db.execute("INSERT INTO t VALUES (1, 'x')")
+except dsadb.Error as error:
+    print(error.sqlstate)                               # 23505
+db.save("copy.snap")                                    # a snapshot file
+print(db.dump())                                        # SQL that makes the database again
+db.close()
+```
+
+`connect` also takes `reader=True` (a live directory, read-only),
+`sort_memory` (bytes) and `timeout` (seconds a statement may run).
+`results()` returns every result of a statement, as a `CALL` of a
+procedure with result sets has; `integrity_check()` and `set_clock()`
+mirror their C counterparts, and a connection is a context manager.
+
+## SQL/CLI
+
+```c
+#include <sqlcli.h>                  /* cc app.c -ldsadb-cli -ldsadb -ldsa -lm */
+SQLHENV env; SQLHDBC dbc; SQLHSTMT stmt; SQLINTEGER id, n; SQLCHAR name[32];
+SQLAllocHandle(SQL_HANDLE_ENV, SQL_NULL_HANDLE, &env);
+SQLAllocHandle(SQL_HANDLE_DBC, env, &dbc);
+SQLConnect(dbc, (SQLCHAR *)"live:/var/lib/app", SQL_NTS, NULL, 0, NULL, 0);
+SQLAllocHandle(SQL_HANDLE_STMT, dbc, &stmt);
+SQLPrepare(stmt, (SQLCHAR *)"SELECT name FROM t WHERE id = ?", SQL_NTS);
+SQLBindParameter(stmt, 1, SQL_PARAM_INPUT, SQL_C_INTEGER, SQL_INTEGER, 0, 0, &id, 0, NULL);
+SQLBindCol(stmt, 1, SQL_C_CHAR, name, sizeof(name), &n);
+id = 7; SQLExecute(stmt);
+while (SQLFetch(stmt) != SQL_NO_DATA) puts((char *)name);
+```
+
+The Call-Level Interface of ISO/IEC 9075-3 over the C API, in its own
+library (`libdsadb-cli.a`, `include/sqlcli.h`), as its routine names are
+the standard's: environment, connection and statement handles;
+SQLConnect (a server name of `:memory:`, `live:DIR`, `reader:DIR`,
+`snapshot:FILE`, `paged:FILE`, or a live directory); SQLPrepare,
+SQLExecute and SQLExecDirect; input parameters bound to C buffers read at
+each execution (CHAR, INTEGER, SMALLINT, DOUBLE, REAL, BIT and BINARY
+buffers to any SQL type, with SQL_NTS and SQL_NULL_DATA indicators);
+SQLNumResultCols, SQLDescribeCol and SQLColAttribute; SQLBindCol,
+SQLFetch and forward-only SQLFetchScroll; SQLGetData in pieces;
+conversions with the standard's SQLSTATEs (01004 truncation, 01S07
+fractional truncation, 22002, 22003, 22018); SQLRowCount; SQLGetDiagRec,
+SQLGetDiagField and SQLError with the engine's SQLSTATEs; autocommit off
+(statements then run in a transaction SQLEndTran ends; disconnecting with
+it open is 25000); SQLGetInfo and SQLGetFunctions; and the catalog
+functions SQLTables, SQLColumns and SQLPrimaryKeys over information_schema.
+Not provided: descriptor handles, data at execution (SQLPutData),
+scrollable cursors, output parameters. `db_column_type` gives a prepared
+result column's type for SQLDescribeCol. tests/sqlcli.c checks it.
+
+
+## DSA integration
+
+| DSA component | Engine use |
+| --- | --- |
+| `ds_context_t` | Custom allocation, memory accounting, hard budget |
+| `ds_arena_t` | Statement SQL data, syntax tree, compilation objects |
+| `ds_vec_t` | Schema, row directory, instructions, parameters, projections, staged rows |
+| `ds_swiss_map_t` | Catalog, temporary equality join indexes, grouped aggregate states and DISTINCT keys |
+| `ds_min_max_heap_t`, `ds_vec_sort` | Bounded top-N selection and sorted runs for ORDER BY |
+| `ds_pager_t`, POSIX page store, `ds_crc32` | Stream snapshot pages through two frames, sync the file and verify page checksums |
+| DSA WAL and fault store | Durable commit, automatic and manual checkpoints, replay, and simulated storage crashes |
+| `ds_rh_map_t` | Integer primary-key index and pending INSERT duplicate detection |
+
+Expressions compile to bytecode at prepare. Scans and joins evaluate the
+bytecode per row and return column batches. Simple primary-key equality in
+WHERE can select a point lookup. A join equality between an earlier input
+column and the next table's primary key can select an indexed nested loop.
+For a direct equality with an unindexed right column, the join builds
+a temporary DSA Swiss map from each key to its matching row slots. If the
+build exceeds the memory budget, the executor releases the partial index
+and scans that input. Other join predicates use a nested loop. Ordinary prepared scans and point reads
+reuse compatible result buffers across executions.
+
+Full ORDER BY and SELECT DISTINCT can write sorted runs and merge them with
+up to four anonymous temporary files per sorter. With DISTINCT, the sort
+compares the explicit ordering keys first and then the whole projected tuple.
+Equal tuples collapse within runs and during merges. An unordered DISTINCT
+with a small finite window can stream through a bounded hash set. An ordinary
+small ordered limit uses the DSA min-max heap when its window fits.
+
+The default run target is one eighth of the configured database memory limit,
+capped at 64 MiB (2 MiB for the default 16 MiB limit). It counts packed cells, including hidden order keys, and owned TEXT bytes. A single record can exceed the run target. With a
+positive target, GROUP BY hashes groups while they fit the target (`HYBRID
+HASH GROUP`) and sorts the input rows of the groups that do not; queries
+with ordered or DISTINCT aggregates sort evaluated input keys and aggregate
+arguments. Unordered GROUP BY without SELECT DISTINCT returns each
+completed group directly to the caller. HAVING filters the groups before
+OFFSET and LIMIT. The first fetch still scans the input. A sorted DISTINCT
+first drops repeats found in a set kept within half the target, and skips
+its sort when that set held every row and no ORDER BY applies.
+
+COUNT(DISTINCT) removes duplicates within and across sorted runs.
+SUM(DISTINCT) retains the earliest occurrence of each value and adds the
+unique values in input order. This preserves checked integer overflow
+behavior. Both support FILTER, NULL arguments, global aggregation and
+multiple aggregates in the same query. Each active sorter has its own run
+target. Base tables, active runs, merge buffers and batches share the
+database memory limit. A zero sort target selects memory-only execution.
+
+Use `db_set_sort_memory` and `db_set_temp_directory` before preparing a
+statement. The CLI accepts `--sort-memory BYTES` and `--temp-dir DIR`.
+`--sort-stats` writes runtime counters to stderr. `db_sort_stats` exposes
+the output sort counters to C callers until the next reset or execution.
+`db_group_sort_stats` reports the group input sort. `db_distinct_sort_stats`
+reports totals for aggregate argument sorts, including SUM replay runs. A
+temporary I/O failure returns DB_IO and releases the cursor's read guard.
+`db_execute` can restart the same prepared query after the cause is resolved.
+
+A live database with a long write history rewrites itself (see
+`compact_ratio` in [Settings](performance.md#settings-set-show-and-reset-of-what-the-engine-trades-off));
+`VACUUM` between transactions does it at once. It writes one compact
+catalog image through the DSA WAL, packs deleted slots and checkpoints
+the new image. See
+[the storage guide](live-storage.md) and [the handoff](HANDOFF.md).
+
+[TPCAS](https://github.com/hydrastro/tpcas) is not a build dependency. The
+inspected revision is a C11 logic parser, not a SQL parser. Meeting the C89
+requirement currently means using a small native SQL lexer and Pratt parser;
+a future TPCAS port can be assessed behind the frontend boundary.

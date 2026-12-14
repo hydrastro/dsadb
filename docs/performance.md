@@ -1,0 +1,873 @@
+# Performance and tuning
+
+The settings that trade one cost for another, the structures you can choose, the optimizer, and the measurements.
+
+The sections below were written as each feature landed. Measurements name the machine and, in parentheses, the release they were taken on.
+
+## Settings: SET, SHOW and RESET of what the engine trades off
+
+The engine's switches are settings, for a connection: `SET name =
+value`, `SET LOCAL` (to the end of the transaction), `RESET name | ALL`,
+`SHOW name | ALL`, `current_setting(name [, missing_ok])`,
+`set_config(name, value, is_local)`, `db_set_setting`/`db_get_setting`
+from C, `--set name=value` on the command line. A rollback undoes a SET
+made in its transaction, as PostgreSQL's does. A build changes a default
+with `-DDSADB_DEFAULT_<NAME>=value` (a structure's as a string:
+`-DDSADB_DEFAULT_GROUP_MAP='"robin_hood"'`).
+
+| setting | default | what it switches |
+| --- | --- | --- |
+| `synchronous_commit` | on | off: a commit returns once its log is written, synced at the next checkpoint, synchronous commit or close, or once the last sync is `wal_writer_delay` old: a system crash can lose those commits, never consistency (a killed process loses none) |
+| `wal_writer_delay` | 200 | milliseconds: with synchronous_commit off, the most a crash can lose of an active database's commits |
+| `checkpoint_pages` | 1024 | a live database checkpoints after a commit once its log holds this many 4 KB pages; 0 only on CHECKPOINT |
+| `statement_timeout` | 0 | milliseconds of processor time a statement may run before it is cancelled (57014); 0: no limit |
+| `columnar_scans` | on | off: aggregate queries read rows, never the [column mirrors](#column-mirrors-aggregates-a-column-at-a-time) |
+| `track_statements` | off (a server: on) | on: pg_stat_statements counts each statement an application prepares |
+| `compact_ratio` | 2 | a live database rewrites its store after a commit once its log holds more than this many changes per live row, plus 65,536 (the server: at a moment with no transaction open); 0: only on VACUUM |
+| `index_order` | auto | the ordered view of an index made without `WITH (order = ...)` ([structures](#choose-your-structures-dsas-hash-maps-and-ordered-views)) |
+| `index_map` | swiss | the map of an index made without `WITH (map = ...)`: swiss, robin_hood or open |
+| `unique_map` | swiss | the map of a UNIQUE key or primary key made from now on: swiss, robin_hood or open |
+| `join_map` | swiss | the map a hash join builds: any of the seven |
+| `group_map` | swiss | the map GROUP BY gathers its groups in: any of the seven |
+| `distinct_map` | swiss | the map DISTINCT, set operations and DISTINCT aggregates keep the rows seen in: any of the seven |
+| `concurrency_control` | pessimistic | how this session's transactions keep the rows they wrote: pessimistic, optimistic or adaptive(hot, window) ([schedulers](transactions.md#choose-your-scheduler-pessimistic-optimistic-or-adaptive)) |
+| `deadlock_policy` | detect | what a statement does on a locked row: detect, no_wait, wait_die or wound_wait |
+| `lock_timeout` | 0 | milliseconds a statement waits in the server for a locked row before it fails (55P03); 0: no limit |
+| `hll_precision` | 12 | approx_count_distinct's sketch: 2^p one-byte registers per group (4 to 16), error about 1.04 / sqrt(2^p) |
+| `join_collapse_limit` | 8 | a SELECT of up to this many base tables joined by inner and comma joins takes them in the order that costs least ([statistics](#statistics-and-the-cost-based-join-order)); 1: as written |
+| `default_statistics_target` | 100 | ANALYZE samples 300 times this many rows and keeps up to this many most common values and histogram buckets per column |
+| `default_transaction_isolation` | read committed | the level of a transaction that names none, and of an autocommit statement: read uncommitted, read committed, repeatable read or serializable |
+| `serializable_isolation` | ssi | how SERIALIZABLE runs: ssi, beside the others with its dependencies watched ([serializable](transactions.md#serializable-beside-other-sessions-serializable-snapshot-isolation)); exclusive, keeping the database until it ends |
+| `max_pred_locks_per_relation` | 256 | SERIALIZABLE: past this many keys of one table read or rows written, the whole table is held |
+| `predicate_lock_map` | swiss | the map a SERIALIZABLE transaction keeps its holds in: any of the seven |
+
+With synchronous_commit off a one-row commit through the Python module
+took 15 µs at the median (on: 53 to 64 µs, the fsync's). `db_sync`
+makes every commit durable at once; `db_set_group_commit` leaves the
+syncs owed to it, which is how the server commits.
+
+## Choose your structures: DSA's hash maps and ordered views
+
+Every hash map the engine builds is now one of DSA's seven, with its own
+parameters, and every index keeps its values in order in a structure you
+choose, among a sorted array and six of DSA's trees that count their
+subtrees:
+
+```sql
+SET join_map = 'cuckoo(ways=3, slots=8)';      -- hash joins
+SET group_map = robin_hood;                      -- GROUP BY
+SET distinct_map = 'extendible(bucket=32)';      -- DISTINCT, UNION, INTERSECT, EXCEPT, COUNT(DISTINCT)
+SET unique_map = 'open(probe=double)';           -- UNIQUE keys and primary keys made from now on
+CREATE INDEX orders_day ON orders (day) WITH (map = robin_hood, order = 'ab(a=16, b=64)');
+CREATE INDEX orders_ref ON orders USING hash (ref);       -- equality only: no ordered view
+ALTER INDEX orders_day SET (order = avl);                 -- rebuilt, in the transaction
+ALTER INDEX orders_day RESET (map, order);                -- back to the defaults
+SELECT * FROM dsadb_indexes;     -- each index: method, map, ordered view, its entries and height
+SELECT * FROM dsadb_structures;  -- every kind, its parameters, the settings that take it
+```
+
+The maps (`join_map`, `group_map`, `distinct_map`; `unique_map` and
+`index_map`, and an index's `WITH (map = ...)`, for the three whose
+reserved room is a promise):
+
+| map | parameters | what it is |
+| --- | --- | --- |
+| `swiss` (default) | | Swiss table: open addressing that matches a word of control bytes at a time (Abseil, hashbrown) |
+| `robin_hood` | | linear probing whose entries yield to ones further from home; deletion shifts back, no tombstones |
+| `open` | `probe=linear\|quadratic\|double`, `discipline=fcfs\|lcfs\|robin_hood` | open addressing with a chosen probe sequence and collision discipline |
+| `cuckoo` | `ways=2..4`, `slots=1..8`, `stash=0..120` | d-ary bucketized cuckoo hashing (Pagh and Rodler): a lookup probes at most ways × slots places |
+| `coalesced` | `insertion=late\|early`, `address=1..100` (% of the table) | coalesced hashing (Williams; Vitter): chains through the table's own slots, overflow to a cellar |
+| `linear` | `split=load\|overflow`, `bucket=1..120`, `load=1..100` (%) | linear hashing (Litwin): grows and shrinks one bucket at a time |
+| `extendible` | `bucket=1..120` | extendible hashing (Fagin et al.): a directory of buckets that split one at a time |
+
+A UNIQUE key's or an index's map takes its rows after they are placed,
+from room reserved before, so it must not fail then: `unique_map`,
+`index_map` and `WITH (map = ...)` take `swiss`, `robin_hood` or `open`,
+the three whose reserve is a promise; cuckoo hashing's room is a
+likelihood, and coalesced, linear and extendible hashing reserve none.
+The engine's hashes are 32 bits wide, so a cuckoo or extendible map can
+meet more keys with one full hash than its buckets and stash take: it
+then moves its entries to a Swiss table and goes on.
+
+The ordered views (`index_order`, and an index's `WITH (order = ...)`),
+which ranges, `IN` lists, `LIKE 'prefix%'`, `ORDER BY ... LIMIT` and
+`MIN`/`MAX` read:
+
+| order | parameters | what it is |
+| --- | --- | --- |
+| `auto` (default) | | the sorted array while reads dominate; once writes keep coming between reads of a view of 4,096 pairs or more, an `ab(a=16,b=64)` tree |
+| `array` | | a sorted array: the cheapest reads; writes are noted and merged in one pass by the next reader |
+| `ab` | `a=2..60`, `b=3..120` (2a − 1 ≤ b; 4, 8) | (a,b)-tree (Huddleston and Mehlhorn) with subtree counts and linked levels: rank and select in O(log n), steps in O(1) |
+| `weight_balanced` | `delta=1.1..12.7`, `gamma=1.0..12.6` (3, 2) | BB[α] tree (Nievergelt and Reingold), rotations chosen by delta and gamma |
+| `randomized` | | randomized binary search tree (Martínez and Roura): balanced in expectation whatever the order of writes |
+| `treap` | | treap with subtree sizes (Aragon and Seidel) |
+| `avl` | | AVL tree with subtree sizes |
+| `chromatic` | `deferred=off\|on`, `routers=pointer\|inline` | chromatic tree (Nurmi and Soisalon-Soininen): a red-black tree with relaxed balance; deferred, a reader takes a burst of writes in and rebalances once |
+| `none` | | no ordered view (as `USING hash`): ranges and ORDER BY read the table, equality still uses the map |
+
+Writers never touch a view: they note the rows they change, and the next
+reader takes the notes in, merged into the array in one pass over it, or
+inserted into a tree in O(log n) each; a tree's positions are its ranks,
+so every reader (ranges, cursors, ORDER BY's runs of equal values) reads
+any of them alike. What that costs and buys, from `bench/structures.py`
+on 50,000 rows (operations per second, the median of three runs, this
+2-core machine):
+
+| case | default | others |
+| --- | --- | --- |
+| an insert, then `ORDER BY k LIMIT 10` from a random key | auto 148,674 | ab(16,64) 155,038; ab 132,071; avl 104,895; weight_balanced 101,345; treap 95,796; randomized 85,285; chromatic 75,393; array 1,331 |
+| a 40-key range, no writes | auto 522,502 | array 563,261 (auto's own structure here: the gap is noise); ab(16,64) 458,565; ab 417,390; weight_balanced 354,944; avl 332,190; randomized 305,618; treap 302,048; chromatic 290,979 |
+| equality on a text key | swiss 1,248,866 | robin_hood 1,220,368; open(linear, robin_hood) 1,195,899; open(double) 1,105,801 |
+| GROUP BY a text key, 5,000 groups | swiss 171 | coalesced 181; open(double) 164; extendible(32) 164; open(linear, robin_hood) 162; robin_hood 149; cuckoo 142; linear 134 |
+| a hash join on a text key | swiss 144 | robin_hood 135; extendible(32) 134; open(double) 126; cuckoo 123; coalesced 122; linear 110 |
+| COUNT(DISTINCT) of two text columns | swiss 93 | robin_hood 81; open(double) 75; coalesced 68; extendible(32) 68; cuckoo 52; linear 46 |
+| bulk inserts under a UNIQUE key | swiss 1,047,255 rows/s | open(double) 976,756; robin_hood 851,755; open(linear, robin_hood) 807,094 |
+
+The sorted array, the default until 1.8, merged every write into the
+whole view before the next range read: a hundred times slower than a tree
+for a table that takes writes between its range reads, which is what
+`auto` now notices. Swiss tables won every map case but GROUP BY, where
+coalesced hashing was 6% ahead, so they stay the default; which map wins
+depends on the keys, the memory and the machine, and now it can be
+measured in place. A single INTEGER key's hash joins and GROUP BY keep
+their own open-addressing tables, which no setting changes: the maps
+serve text, other types and keys of several columns.
+
+An index's structures are its own: the store and the log keep them
+(earlier releases read a database whose indexes all have the defaults),
+dumps write `USING` and `WITH`, `pg_indexes`, `pg_get_indexdef` and
+psql's `\d` show them, and `pg_class.relam` is the method's (`hash`
+405). A build changes any default: `-DDSADB_DEFAULT_INDEX_ORDER='"ab"'`,
+`-DDSADB_DEFAULT_JOIN_MAP='"cuckoo(ways=3)"'`. PostgreSQL's own storage
+parameters (`fillfactor`, `fastupdate`, `lists`, `m`, ...) are read and
+mean nothing here, as before.
+
+## Indexes
+
+```sql
+CREATE INDEX orders_customer ON orders (customer_id);
+CREATE INDEX ON line (sku, warehouse);                 -- named line_sku_warehouse_idx
+CREATE UNIQUE INDEX IF NOT EXISTS customer_email ON customer (email);
+EXPLAIN SELECT * FROM orders WHERE customer_id = ?;    -- SEARCH USING INDEX orders_customer
+CREATE INDEX orders_placed ON orders (placed_at);
+EXPLAIN SELECT * FROM orders WHERE placed_at >= ? AND placed_at < ?;
+                                                       -- RANGE USING INDEX orders_placed
+EXPLAIN SELECT * FROM orders ORDER BY placed_at DESC LIMIT 20;
+                                                       -- ORDER USING INDEX orders_placed | TOP-N IN INDEX ORDER
+EXPLAIN SELECT count(*) FROM orders WHERE placed_at < CAST(? AS DATE);
+                                                       -- RANGE USING INDEX orders_placed | AGGREGATE
+CREATE INDEX orders_status ON orders (status);
+CREATE INDEX customer_name ON customer (name);
+EXPLAIN SELECT * FROM orders WHERE status IN ('new', 'held');
+                                                       -- IN-LIST RANGE USING INDEX orders_status
+EXPLAIN SELECT * FROM customer WHERE name LIKE ? || '%';
+                                                       -- PREFIX RANGE USING INDEX customer_name
+EXPLAIN SELECT max(placed_at) FROM orders;             -- SCAN TABLE | MIN/MAX FROM INDEX
+CREATE INDEX notes_fts ON notes USING GIN (to_tsvector('english', body));
+EXPLAIN SELECT id FROM notes WHERE to_tsvector('english', body) @@ websearch_to_tsquery('english', ?);
+                                                       -- TEXT SEARCH USING INDEX notes_fts
+DROP INDEX IF EXISTS orders_customer;
+SELECT * FROM information_schema.indexes;
+```
+
+A secondary index maps the hash of its key columns to a chain of the rows
+holding that key, kept current by every INSERT, UPDATE, DELETE, upsert,
+MERGE, TRUNCATE, VACUUM and ROLLBACK, and rebuilt from the rows when a
+database loads. When WHERE has equalities between every column of an index
+and constants, parameters or outer references (correlated subqueries), the
+scan reads only that chain; the whole WHERE still runs on each candidate.
+UNIQUE constraints and unique indexes serve the same lookups through their
+maps. Without a primary-key path the planner prefers a UNIQUE key, then the
+widest covered index. Foreign key actions and checks find referencing rows
+through an index on the referencing columns instead of scanning the child
+table. A unique index enforces uniqueness like a UNIQUE constraint but is
+not one: it is dropped with DROP INDEX and does not appear in
+`table_constraints`. Indexed columns cannot be dropped. Index names are
+unique in the database. Prepared statements on a table are prepared again
+after CREATE INDEX or DROP INDEX on it (C callers see `DB_STATE`, "prepare
+again"; the Python module does it for them), so they plan with the
+indexes the table has.
+
+Ranges and ORDER BY use an index's first column too. The first statement
+that needs it builds the index's ordered view, the column's values in
+order with NULLs first; later writes note the rows they link, and the next
+reader merges them in. WHERE bounds on the column (`<`, `<=`, `>`, `>=`,
+`BETWEEN`, or `=` on the first column of a longer index) read just the
+rows between them (`RANGE USING INDEX`); when the bounds are the whole
+WHERE the rows need no other test, and `count(*)` counts them. A range
+that holds much of the table scans it instead. A bound may be computed,
+as `CAST(? AS DATE)`, `? + 1` or `lower(?)`: it is worked out once per
+execution, unless it changes from row to row (random(), uuid(), user
+functions), when the WHERE reads every row. `col IN (values)` reads each
+value's rows (`IN-LIST RANGE USING INDEX`), and `col LIKE pattern [ESCAPE
+e]` the rows whose text begins with the pattern's literal prefix
+(`PREFIX RANGE USING INDEX`; LIKE compares bytes, case-sensitive, and the
+WHERE judges the rest of the pattern); a pattern that opens with `%` or
+`_` has no prefix. MIN and MAX of the column, alone in an aggregate over
+the table or over a range of the same column, come from the ends of the
+view without reading rows (`MIN/MAX FROM INDEX`); among values that
+compare equal, as times with different zones, the one in the row a scan
+meets first. ORDER BY the column under
+a LIMIT reads rows in that order, NULLs where the ORDER BY puts them and
+ties in table order, and stops once no later row can enter the result
+(`ORDER USING INDEX`), with or without a range on the same column. Given
+a range on one index and an order on another index or the primary key,
+the cheaper is chosen at execution from the range's size. Indexes on an
+expression serve all of this on that expression. Strings under a
+collation, or of an enumerated type, compare otherwise than as stored, so
+their indexes serve none of this, and the WHERE reads the table. `USING
+BTREE`, `ASC` and `DESC` are accepted; the view is read either way.
+
+Text searches use an index of tsvectors: an index on `to_tsvector(...)`
+(or `setweight`/`strip` of one), on a generated column of tsvectors, or
+on a TSVECTOR column. The first `vector @@ query` that names it builds
+an inverted index over the rows' tsvectors (the hidden column of an
+expression index already holds them, so nothing is split again), and
+writes are folded in at the next search. The query's lexemes name the
+candidate rows (`TEXT SEARCH USING INDEX`): AND intersects, OR unites,
+NOT complements and a prefix (`ab:*`) unites the lexemes it begins.
+Those rows are the matches when the query has no phrase and no weights;
+otherwise each is judged from a forward index of the rows' lexemes,
+positions and weights, built when first wanted, so phrases (`<->`,
+`<N>`) need no row either. A query alone in the WHERE then answers
+`count(*)` without reading rows, and, while rows have come in ascending
+INTEGER primary keys (the inverted index is built in key order), `ORDER
+BY` the key `LIMIT n` stops at the first n matches. Where the WHERE has
+more conditions, or the search sits under OR or NOT, the WHERE still
+checks the rows, reading the stored tsvector instead of splitting each
+document again. A TSVECTOR column that holds a value that is no
+tsvector, which @@ splits as a document, makes the index give up and the
+search read the table, until the next write.
+`USING GIN`, `GIST` and the other methods are accepted alike.
+
+MySQL's spellings are read too: `KEY name (columns)`, `INDEX`, `UNIQUE
+KEY`, `FULLTEXT KEY` and `SPATIAL KEY` inside CREATE TABLE, `ALTER TABLE
+... ADD INDEX | KEY | UNIQUE INDEX` and `DROP INDEX | KEY name`, prefix
+lengths (`name(20)`, which index the whole value) and `USING BTREE`
+before or after the columns. A MySQL index name already used by another
+table's index becomes `table_name`. An index on an expression, and a
+UNIQUE index with WHERE, work as "Indexes on expressions" describes; an
+ordinary index with WHERE indexes every row, which serves the same
+queries.
+
+## Indexes on expressions, and UNIQUE indexes with WHERE
+
+```sql
+CREATE UNIQUE INDEX users_email ON users (lower(email));
+SELECT * FROM users WHERE lower(email) = 'ann@example.com';  -- SEARCH USING UNIQUE KEY users_email
+CREATE UNIQUE INDEX one_live_name ON items (name) WHERE NOT deleted;
+ALTER TABLE orders ADD COLUMN total_cents BIGINT GENERATED ALWAYS AS (qty * price_cents) STORED;
+```
+
+An index may have one expression among its parts. Its value is kept in
+a hidden generated column, computed by every write, so the index is as
+current as any other; equalities on the expression use it (EXPLAIN shows
+it), a UNIQUE one enforces it, and statements never see the column
+(`SELECT *`, INSERT without a column list, MERGE, views, information_schema,
+SHOW CREATE TABLE and dumps, which show the index as it was written). A
+UNIQUE index with WHERE constrains only the rows its condition keeps. An
+ordinary index on more than one expression, or on an expression whose
+type a column could round (DECIMAL, intervals), is accepted on its plain
+columns as before; a system-versioned table takes no expression index.
+`ALTER TABLE ... ADD COLUMN ... GENERATED ALWAYS AS (expr)` computes the
+column for the rows already there, and generated columns can be dropped.
+
+## Statistics and the cost-based join order
+
+```sql
+ANALYZE;                                   -- or ANALYZE orders, customers
+SELECT attname, null_frac, n_distinct, most_common_vals, histogram_bounds, correlation
+  FROM pg_stats WHERE tablename = 'customers';
+EXPLAIN SELECT count(*) FROM items i JOIN orders o ON i.order_id = o.id
+          JOIN customers c ON o.customer = c.id WHERE c.country = 'IT';
+-- SCAN TABLE | JOIN ORDER BY COST (c, o, i) | FILTER LEFT INPUT | INNER HASH JOIN | ...
+SET join_collapse_limit = 1;               -- the order as written
+```
+
+`ANALYZE` reads a sample of each table's rows (all of them up to 300 times
+`default_statistics_target`, 100: 30,000; past that a reservoir, Vitter's
+algorithm R) and keeps PostgreSQL's statistics per column: the fraction of
+NULLs, the average width, the number of distinct values (exact when every
+row was read, else Haas and Stokes's Duj1 estimate), the most common values
+and their frequencies, an equi-depth histogram of the others, and the
+correlation between their order and the rows'. `pg_stats` shows them in
+PostgreSQL's form (`n_distinct` negative where it grows with the rows).
+The planner analyzes a table of 1,000 rows or more itself when it has no
+statistics, when its committed changes since outnumber a tenth of its rows
+and 50 (PostgreSQL's autovacuum thresholds), or when its columns changed.
+
+With them a SELECT whose FROM is two to `join_collapse_limit` (8) base
+tables joined by inner and comma joins takes its tables in the order that
+costs least. The executor runs joins left deep, each table probed by a key
+of the tables before it (its primary key or an index, else a hash table
+built once) or scanned for each of their rows without one; the cost model
+counts those row operations from each table's rows (exact: they are in
+memory), the selectivity of its own conditions (most common values and the
+histogram, else PostgreSQL's defaults) and, for each equality between two
+tables, 1 / the larger number of distinct values. A dynamic program over
+the subsets of tables (Selinger et al., System R) finds the order up to
+12 tables, a greedy choice past that. The order changes only when it costs
+under half the written order and that is at least 10,000 row operations,
+so small queries keep their plans. LEFT JOINs after the inner and comma
+joins keep their place while the tables before them move (their input is
+the same rows whatever the order); LIMIT, LATERAL, USING, NATURAL, RIGHT
+and FULL joins and derived tables keep the written order. ON conditions go to the first
+join where all their tables are; `SELECT *` lists the columns in the order
+written; `EXPLAIN` names the order.
+
+What it buys: three tables of 3,000 rows written as a cross join first
+(`FROM t1, t2, t3 WHERE t1.k = t3.k AND t2.k = t3.k2`) ran in 339 ms, and
+in 0.4 ms reordered; items (400,000) to orders (200,000) to customers
+(20,000) filtered on the last, with indexes on the join columns, 173 ms
+and 41 ms. `tests/optimizer.py` checks the statistics against data whose
+statistics are known, then runs random queries over three to six tables
+of random sizes and distributions, with and without reordering, and
+compares their answers (rows, and columns in order).
+
+## Bitmap OR scans: disjunctions over indexes
+
+```sql
+SELECT * FROM orders WHERE customer = 42 OR referrer = 42;   -- two indexes, no scan
+EXPLAIN SELECT * FROM t WHERE a IN (1, 2) OR b BETWEEN 10 AND 12 OR id = 7;
+--   ... BITMAP OR USING INDEX ta, INDEX tb, INTEGER PRIMARY KEY
+```
+
+A WHERE, or one of its conjuncts, that is a disjunction of terms an index
+answers (`column = value`, `IN (values)`, `<`, `<=`, `>`, `>=`,
+`BETWEEN`) used to scan every row: no single index answers an OR. Each
+term's rows now come from its own index (the INTEGER primary key's
+keymap or key order, a one-column UNIQUE map, an index's hash chains or
+ordered view) into a roaring bitmap from DSA; the union is read in slot
+order and the WHERE checked again on each row. Up to 64 terms; a term
+its index cannot answer for the values given (another type, a
+collation), or a union past half the table, leaves the scan to read
+every row. On a million rows with indexes on `a` and `b` (median through
+Python, the same rows from all three):
+
+| WHERE | 1.11 | 1.12 | SQLite |
+| --- | --- | --- | --- |
+| `a = 5 OR b = 7` (17 rows) | 29.9 ms | 0.004 ms | 0.005 ms |
+| `a IN (1, 2, 3) OR b BETWEEN 10 AND 12` (54) | 55.6 ms | 0.008 ms | 0.016 ms |
+| `a = 5 OR b = 7 ORDER BY id` | 32.1 ms | 0.004 ms | 0.005 ms |
+| `id = 77 OR a = 9 OR b < 3` (40) | 37.5 ms | 0.004 ms | 0.003 ms |
+
+`tests/bitmaps.py` builds random tables and disjunctions and compares
+every result with a scan's (`(...) IS TRUE`), then runs UPDATE and
+DELETE through them against a twin table.
+
+## Column mirrors: aggregates a column at a time
+
+An aggregate query over one table can run over arrays of the table's
+INTEGER columns instead of its rows, as a column store reads them. The
+first such query builds an array for each column it reads, in one pass
+over the rows; the queries after it read only the arrays, a column at a
+time, until a write changes the table. `SET columnar_scans = off` (or a
+build with `-DDSADB_DEFAULT_COLUMNAR_SCANS=0`) keeps every query on rows.
+
+What the arrays answer: `COUNT(*)`, and `COUNT`, `SUM`, `MIN`, `MAX` and
+`AVG` of INTEGER columns; a WHERE of comparisons (`=`, `<>`, `<`, `<=`,
+`>`, `>=`, `BETWEEN`) between a column, or a column modulo a constant,
+and constants or parameters, joined by AND; `GROUP BY` one INTEGER
+column or such a column modulo a constant, with HAVING, ORDER BY, LIMIT
+and cursors over the groups. Anything else (joins, OR, other
+expressions, DOUBLE or TEXT columns, DISTINCT or FILTER, tables of fewer
+than 64 rows) runs on rows as before. The results are the same either
+way, the groups in the same order, and a SUM past the INTEGER range fails
+as it does on rows; a randomized test compares the two paths after
+inserts, updates, deletes, rollbacks, savepoints, cascades, VACUUM,
+ALTER TABLE and reopening, with each grouping strategy.
+
+Median times through the Python module, a table of `id`, `grp` (100
+values) and `val` (1,000 values), on rows and on the arrays:
+
+| query | 10,000 rows | 1,000,000 rows |
+| --- | --- | --- |
+| `SELECT SUM(val)` | 29 µs, 9.5 µs | 18.5 ms, 0.79 ms |
+| `COUNT(*) WHERE val < 1000` | 36 µs, 17 µs | 20.3 ms, 1.5 ms |
+| `COUNT(*) WHERE val % 2 = 1` | 59 µs, 39 µs | 24.2 ms, 4.3 ms |
+| `MIN(val), MAX(val), COUNT(*) WHERE grp < 50` | 72 µs, 28 µs | 18.2 ms, 3.8 ms |
+| `SUM(val) WHERE grp = 7 AND val > 500` | 176 µs, 21 µs | 26.3 ms, 2.8 ms |
+| `grp, COUNT(*), SUM(val) GROUP BY grp` | 272 µs, 38 µs | 47.9 ms, 8.4 ms |
+| `val % 7, COUNT(*), SUM(grp) GROUP BY val % 7` | 418 µs, 51 µs | 52.0 ms, 8.5 ms |
+| `grp, AVG(val), MIN(val), MAX(val) WHERE val < 500 GROUP BY grp` | 552 µs, 127 µs | 61.4 ms, 11.7 ms |
+
+The trade-off with small writes: a write makes the arrays stale, and the
+next aggregate query builds the columns it reads again, in one pass,
+about what one scan of the rows costs. When a write comes between every
+two aggregate queries, the table goes back to rows until two queries
+meet with no write between them, so that pattern costs what it did
+before (an insert, then a SUM of 1,000,000 rows: 21.6 ms with mirrors on, 21.5 off). The arrays are a cache under the memory
+limit: an allocation that would pass the limit frees them first, so as
+many rows fit with mirrors as without. The progress handler and
+`statement_timeout` interrupt the array passes as they do a scan.
+
+At the memory limit, `ROLLBACK` (and `ROLLBACK TO SAVEPOINT`) now always
+runs, with a small reserve past the limit: before, a transaction whose
+INSERT filled the budget could not be rolled back.
+
+## Simple queries at the speed of prepared ones, and stores that compact themselves
+
+A simple query (psql's, pgbench's by default, any driver's that writes
+its values into the text) now costs the server about what a prepared
+statement's execution does. The server reads the query's shape: an
+integer or string literal where a parameter would mean the same
+(compared with something, assigned by SET or VALUES, listed by IN, a
+LIMIT or OFFSET, an integer in arithmetic) becomes a parameter, and the
+statement prepared for that shape, one of the 64 a connection keeps,
+runs with the literals bound. Literals a parameter would change (in a
+select list, ORDER BY or GROUP BY, a string in arithmetic, a decimal)
+stay in the text, and a statement the shape cannot run runs from its
+text, so results and errors are the text's: `tests/shapes.py` runs
+thousands of random queries and changes against two servers, one with
+`--no-shapes`, and compares every answer. pgbench's select-only ran
+24,303 / 87,490 / 121,213 transactions per second with 1 / 4 / 16
+clients (21,471 / 58,897 / 75,854 with `--no-shapes`).
+
+A live database rewrites its store, as VACUUM does, once its log holds
+more than `compact_ratio` changes per live row (2, plus 65,536 in all):
+its file and the log an open replays stay in proportion to its rows,
+not to its history. Embedded, the rewrite follows the commit that
+crosses the line; the server waits for a moment with no transaction
+open (holding new ones back for at most two seconds, then trying again
+later). VACUUM rewrote a store of 340,000 rows and 75 MB of history in
+0.55 s, to 18.6 MB, and its open went from 0.83 s to 0.15 s. A server's
+`--set` values now reach every connection.
+
+## Measure memory on your machine
+
+Use `--memory-limit BYTES` to set the connection's engine heap budget at
+open, including during live recovery and snapshot loading. `--memory-stats`
+prints the current, peak and configured bytes to stderr after the operation.
+The counters cover allocations charged to the engine. OS file cache, process
+RSS and the CLI input buffer are outside that accounting.
+
+```sh
+nix run . -- --memory-limit 65536 --memory-stats --scan-snapshot accounts.snap accounts
+nix run . -- --database demo.db --memory-stats -e 'SELECT count(*) FROM accounts;'
+```
+
+## Grouping wide and computed strings
+
+Group runs store counted TEXT bytes, including embedded NULs and the CHAR
+padding flag. Each sorter owns its current run, and the group operator retains
+the active key, text extrema and output batch as long as each is needed.
+Computed strings can therefore spill within the connection heap budget.
+
+## Measure and interrupt a query
+
+```sh
+nix run . -- --paged --database demo.db -e 'EXPLAIN ANALYZE SELECT COUNT(*) FROM accounts WHERE id BETWEEN 1 AND 100;'
+```
+
+The result includes the plan, output rows, batches, page reads, decoded rows
+and rows counted from block metadata. The first eleven columns retain their
+positions. Four additional columns describe timing and the outer access path.
+
+- `setup_us` measures execution setup, including materializing FROM inputs.
+- `total_us` combines setup and `fetch_us` before rounding to microseconds.
+  SQL preparation, client output and time between API calls are excluded.
+- `subquery_access` reports `row slots`, `page ranges`, `scan`, `skipped`
+  or `none` for the outer query's adaptive subquery lookup.
+- `subquery_candidates` counts unique slots or ranges selected for probing.
+  It is zero when no probe list was used.
+
+Use `--timeout-ms 250` to interrupt long statements at execution checkpoints.
+C applications can install a callback with `db_set_progress_handler`.
+A cancelled staged write discards that statement's changes. Earlier statements
+in the same open transaction retain their effects. Timeouts are cooperative
+and a blocking system call can run past the deadline.
+
+## Prepared integer point reads
+
+Prepare a resident query such as `SELECT balance FROM accounts WHERE id=?`
+with an INTEGER result column and an INTEGER or BIGINT primary key.
+`db_lookup_integer` reads one result. `db_lookup_integers` accepts a caller's
+array of INTEGER keys and writes one result per input position, including
+duplicates. Both also accept `WHERE ROW_ID()=?`.
+
+```c
+long keys[] = {17, 200, 17};
+db_integer_hit_t hits[3];
+db_status_t status = db_lookup_integers(stmt, keys, 3, hits);
+```
+
+On `DB_OK`, `hits[i].found` indicates that a row matched. Read
+`hits[i].value` when `hits[i].valid` is set. A matching row with a SQL NULL
+has `found` set and `valid` clear. The statement retains the last key for
+ordinary re-execution.
+
+Resident SELECT, UPDATE and DELETE can probe the DSA primary-key map for
+short INTEGER and BIGINT ranges. The bounds can be inclusive or exclusive.
+The executor considers the bound values and table size and probes at most
+64 consecutive keys. Additional predicates still apply to each candidate.
+
+## Ordered VALUES and composite predicates
+
+```sql
+VALUES (2, 'pear'), (1, 'plum'), (1, 'apple')
+ORDER BY column1, column2 FETCH FIRST 2 ROWS ONLY;
+
+SELECT tenant_id, id FROM orders
+WHERE (tenant_id, id) IN (VALUES (7, 42), (8, 13));
+
+SELECT tenant_id, id FROM orders
+WHERE ROW(tenant_id, id) BETWEEN ROW(7, 10) AND ROW(7, 90)
+ORDER BY ALL;
+```
+
+Standalone VALUES supports output-column names, one-based ordinals, and ALL
+as ordering keys, with direction, NULL placement, OFFSET and FETCH WITH TIES.
+Row predicates accept IN, NOT IN, BETWEEN, NOT BETWEEN and quantified
+comparisons such as `(a,b) > ALL (VALUES (1,2), (3,4))`. Ordering compares
+fields from left to right. For equality, a definite mismatch overrides an
+unknown component. SYMMETRIC ranges accept either endpoint order.
+
+## Indexed tuple predicates
+
+For a table with `id BIGINT PRIMARY KEY`, these queries can use the existing
+primary-key index even when the key is the second tuple component:
+
+```sql
+SELECT * FROM orders WHERE (tenant_id, id) IN ((7, 42), (8, 13));
+UPDATE orders SET status = 'paid' WHERE (tenant_id, id) = (7, 42);
+```
+
+The index selects candidates and the full SQL predicate checks the other
+fields. A tuple comparison or BETWEEN starting with ROW_ID or a primary key
+can also narrow a range. Both boundary keys remain candidates so a later
+field can decide the match. Row equality in JOIN ON can supply multiple
+hash-join keys, including NULL-safe keys for IS NOT DISTINCT FROM.
+
+## Ordered joins
+
+For a join driven by a stored table, ordering on the left ROW_ID can stream
+in either direction. A LIMIT can stop after its final row. FETCH WITH TIES
+finishes the matching left-ID group when multiple right rows qualify.
+Trailing sort keys from the right still require ordering inside a repeated
+left ID. An INNER or LEFT join on the right primary key preserves left-key
+uniqueness, which can also eliminate redundant DISTINCT work.
+
+## Streaming groups
+
+GROUP BY a stored left primary key or ROW_ID can use the order in which the
+join executor visits each left row. EXPLAIN shows `SINGLE ROW GROUP` when
+there is at most one row per group, or `STREAM LEFT GROUP` when several
+join matches for the same left row must be aggregated. The latter requires
+the other grouping keys to depend only on the left input. A filtered
+aggregate, HAVING, or a NULL-extended LEFT join still follows SQL semantics.
+
+```sql
+SELECT ROW_ID() AS rid, SUM(v) AS total
+FROM g GROUP BY ROW_ID() ORDER BY rid DESC LIMIT 5;
+```
+
+With a direct grouped left ROW_ID as its leading order key, this query
+can read backwards and stop after five groups. Other final orderings may
+still require a sort. Use `--scan-stats --sort-stats` to see the work done.
+
+## Join filtering and profiling
+
+Simple WHERE predicates can run as soon as the referenced inputs are
+available. EXPLAIN shows `FILTER LEFT INPUT` or `FILTER JOIN OUTPUT`.
+Terms referring to a LEFT join output run after ON matching and null
+extension. Queries containing RIGHT or FULL joins retain their final filter.
+
+In `EXPLAIN ANALYZE`, `join_candidates` and `join_matches` sum the per-stage
+counters, `filtered_prefixes` counts rows rejected by staged WHERE filters,
+and `join_stream_scans` counts right-input streaming scans.
+
+Run the selective-join benchmark with
+`nix run .#benchmark-quick -- --workload filtered_join`.
+
+## COUNT(DISTINCT) by radix sort, and sorts of 64-bit keys
+
+COUNT(DISTINCT x) of integers (INTEGER, BIGINT, DECIMAL of scale 0) or of
+DOUBLEs keeps 64-bit keys, eight bytes a value, and counts the distinct
+ones of an LSD radix sort at the group's end: no hash set, no comparison.
+Values of another type, or keys past half of `sort_memory`, go on to the
+hash set and the sort as before. Sorts (ORDER BY, DISTINCT, the sorted
+runs of grouping and window functions) radix-sort BIGINT, DECIMAL of scale
+0 and DOUBLE keys too, as they did INTEGERs and short strings, and a
+BIGINT hashes from its digits without unpacking them. A million distinct
+BIGINTs (best of three, embedded): COUNT(DISTINCT) 1,040 ms before, 80 ms
+now (SQLite 1,201 ms); `SELECT DISTINCT` of them 1,290 ms, 331 ms; in 16
+groups 669 ms, 472 ms (SQLite 542 ms).
+
+## Primary key order, faster expressions, computed join keys
+
+```sql
+SELECT id, name FROM items WHERE id > ? ORDER BY id LIMIT 20;   -- reads 20 rows
+SELECT COUNT(*) FROM items WHERE id >= ?;                       -- a key range, any length
+SELECT COUNT(*) FROM orders o JOIN groups g ON g.weight = o.qty * 10;  -- a hash join
+```
+
+A resident table's INTEGER or BIGINT primary key now has an ordered key
+view: a sorted array of its keys, built when a statement first needs key
+order and kept current by inserts (keys inserted out of order wait in a
+pending list that the next reader merges). The primary-key hash map stays
+the authority, so deletes and rollbacks need no maintenance: readers skip
+keys the map no longer holds. Key ranges of any length, one-sided ones
+included, read only their rows, for SELECT, UPDATE and DELETE (EXPLAIN:
+`ADAPTIVE PRIMARY KEY RANGE`); ORDER BY the key with a row limit reads rows
+in key order and stops when the limit is met (`TOP-N IN PRIMARY KEY
+ORDER`), which makes keyset pagination cost the page, not the table. The
+view counts toward the memory limit; when it cannot get memory it is
+dropped and statements scan as before; there is nothing to declare.
+
+Expressions over INTEGER and BOOLEAN values (arithmetic, comparisons,
+AND/OR/NOT, IS tests, ABS, MOD, NULLIF, CASE and COALESCE) run on machine
+integers instead of the general interpreter; any other value falls back to
+it, and both raise the same errors. A join condition `right_column =
+expression of earlier columns` (`g.weight = o.qty * 10`, `d.day = o.day +
+1`) now probes a hash join or the primary key with the expression's value,
+computed once per row, instead of a nested loop; this covers EXISTS and
+NOT EXISTS too. Sorts check first whether their input is already in order.
+
+The Python module gained `save(path)` (write a snapshot), `timeout`
+(seconds per statement, as `connect(timeout=...)` or an attribute; a
+statement over it fails with CANCELLED, SQLSTATE 57014) and
+`integrity_check()`.
+
+Measured with the complete benchmark through Python on 10,000 rows
+against SQLite in memory (medians): keyset page of 20 rows 7 µs (was
+510 µs; SQLite 5 µs), a 100-row key range 17 µs (was 220 µs; 20), a
+100-row range UPDATE 47 µs (was 290 µs; 14), the expression hash join 2.2
+ms (was 62 ms; 1.4), `SUM(val * 3 + grp - 7)` 0.5 ms (1.1 ms; 0.3). Over
+the 67 read cases DSADB's geometric mean went from 0.84 to 1.0 of
+SQLite's speed. Still slower: correlated EXISTS (the automatic index is
+rebuilt per execution), TEXT-heavy filters and sorts, recursive CTEs, and
+the paged snapshot reader's joins and IN lists, which decode a block per
+probe.
+
+## Filtered scans, and subqueries in WHERE
+
+```sql
+SELECT COUNT(*) FROM orders WHERE day = ?;
+SELECT id, total FROM orders WHERE day BETWEEN ? AND ? AND status <> 'void';
+SELECT COUNT(*) FROM orders o WHERE o.day = ? AND EXISTS (SELECT 1 FROM item i WHERE i.id = o.item AND i.grp = o.qty);
+```
+
+When a row must pass a comparison of a column with an INTEGER parameter
+or literal (`=`, `<>`, `<`, `<=`, `>`, `>=` or BETWEEN, alone or as a
+conjunct of an AND) for WHERE to pass it, a scan of a table in memory
+compares the cells itself and skips the rows it rejects without running
+the rest of the predicate: in plain scans, COUNT(*), aggregates without
+GROUP BY, GROUP BY input and the left input of joins. Over 20,000 rows
+`COUNT(*) WHERE day = ?` went from 184 µs to 82 µs and `SELECT id ...
+WHERE day = ?` from 214 µs to 73 µs. A WHERE with subqueries tests its
+conjuncts without one first, and an AND or OR with a subquery operand
+evaluates its other operand first and stops when that decides, so the
+EXISTS above runs only for the rows of that day (3.7 ms to 0.04 ms).
+tests/scans.py compares random predicates, joins, aggregates and
+subqueries over tables with NULLs, deleted and updated rows and INTEGER
+extremes with SQLite.
+
+## Joins written in WHERE, and repeated correlated subqueries
+
+```sql
+SELECT c.name, SUM(o.total) FROM customer c, orders o WHERE o.customer_id = c.id GROUP BY c.name;
+SELECT p.name FROM product p WHERE p.price = (SELECT MAX(price) FROM product q WHERE q.category = p.category);
+```
+
+An equality in WHERE between the columns of two FROM items joined by a
+comma (or CROSS or INNER JOIN), or between a column and an expression of
+another item's columns, is that join's key, as if written in ON: such a
+join is now a hash join or a primary-key probe instead of a nested loop
+(a 10,000-row self-join in 0.8 ms instead of 1.3 s). It stays in WHERE
+when a RIGHT or FULL join follows, which could bring back rows WHERE
+rejects. A correlated scalar or EXISTS subquery in a query remembers its
+result for each set of outer values within one execution, when it calls
+nothing that could change from row to row (RANDOM, sequences, routines)
+and its outer values repeat often enough: the query above over 10,000
+products in 100 categories runs the subquery 100 times (67 ms to 1.6 ms).
+A correlated subquery's equalities with the outer row (`b.y = a.x AND
+b.z = a.z`) all narrow one automatic index, sorted by every key, so the
+order they are written in no longer matters (40 ms or 9 ms before, 8 ms
+now). EXPLAIN takes PostgreSQL's options in parentheses (`EXPLAIN
+(ANALYZE, BUFFERS) SELECT ...`), and VACUUM its tables and options.
+
+## Run the benchmarks on NixOS
+
+```sh
+nix run .#benchmark-quick
+```
+
+This runs seven verified SQL read workloads on DSADB, SQLite, PostgreSQL and
+MariaDB. The flake starts private servers, supplies their connection settings
+and prints the path to an HTML report with charts and CSV summaries. Run
+`nix run .#bench` for the native and four-engine read suites, or
+`nix run .#benchmark-durable` for committed write batches.
+
+## The complete benchmark
+
+```sh
+nix run .#benchmark-complete                 # 10,000 and 100,000 rows, every engine
+nix run .#benchmark-complete -- --quick      # 1,000 rows, a minute or two
+nix run .#benchmark-complete -- --full       # 1,000 to 1,000,000 rows
+make bench-complete BENCH_ARGS=--quick       # without Nix: the engines found here
+```
+
+One command runs every workload against every engine and writes one
+report: `report.html` (tables and charts, self-contained), `summary.md`,
+`summary.csv` and the raw `results.jsonl`, under `bench/results/`. The
+Nix app starts private PostgreSQL and MariaDB servers (as an unprivileged
+user; as root, or if they fail to start, it runs the embedded engines
+alone) and includes the native C harness. The engines are DSADB in memory,
+DSADB as a paged snapshot reader, SQLite in memory, SQLite on a read-only
+file, PostgreSQL and MariaDB. Sections: bulk load; key access (point,
+miss, IN list, ranges, keyset pages, key joins); scans and filters;
+grouping; DISTINCT; sorting and top-N; joins (key, hash, outer, self,
+three-way, cross); subqueries and CTEs, recursive included; window
+functions; set operations; string functions; text search (each engine's
+own index: GIN, FTS5, FULLTEXT); writes (autocommit inserts,
+key and range updates, delete and reinsert, upserts, MERGE, 100-row
+transactions); durable commits on each engine's durable storage;
+concurrent reader processes; opening a stored database; the native C
+harness. Every read result is checked against the reference engine and
+every write workload's end state across engines; a mismatch, an error or
+a statement over `--timeout` (20 s) is reported and the run continues.
+The summary gives DSADB's speed relative to each engine as the geometric
+mean of the median-latency ratios. Keys are drawn at random (1.4): every
+read operation binds fresh parameters (a point lookup reads a different
+row each time, ranges and pages start at random places), and the writes
+insert and update random ids among the existing ones, so no engine is
+measured on one cached row. See [bench/README.md](../bench/README.md).
+
+## Benchmark indexed subqueries
+
+```sh
+nix run .#benchmark-subqueries
+```
+
+This creates a temporary snapshot with identical indexed and unindexed
+data, checks the returned keys and prints the path to an HTML chart.
+Raw profiles are saved alongside it. To change the workload, pass
+`-- --rows 50000 --keys 25 --repeat 7`. Add `--baseline /path/to/old/dsadb`
+to compare a previous binary that supports subqueries on the same snapshot.
+
+Positive IN, equality ANY and scalar equality on the primary key or ROW_ID
+can probe candidate slots directly. Paged databases can narrow the scan
+to candidate ranges when the key is ordered. Duplicate probes share a
+candidate. The engine can fall back to a scan when the result contains
+more distinct keys than live rows or the candidate array exceeds the budget.
+
+## Latency against SQLite, PostgreSQL and MariaDB
+
+The current figures are under [Performance](#earlier-overview). Each engine
+runs a case in three turns, the engines alternating (`--rounds`), so that
+a server's background flushing or another process on the machine falls on
+every engine alike rather than on one engine's window. A count of orders
+on one day that have a matching item (`WHERE o.day = ? AND EXISTS (...)`),
+the one case 0.99.7 lost (3.7 ms against SQLite's 0.24 ms), takes 0.04 ms:
+the subquery runs only for the rows of that day.
+
+Counted in instructions (callgrind, 10,000 rows), DSADB does the same
+work with 2 to 10 times fewer than SQLite: a CASE over every row takes
+326 per row against 703, `COALESCE(NULLIF(...))` 278 against 676, a
+GROUP BY of 100 groups 524 against 2,395. The paths behind this (fast
+filters, register programs, branch-free CASE and COALESCE, inline
+aggregates, EXISTS answered from automatic indexes, a log that reuses
+its blocks, and the rest) are listed in [CHANGELOG.md](../CHANGELOG.md) and
+in [docs/architecture.md](architecture.md); tests/fast_paths.py and
+tests/expressions.py check them against SQLite or the general path.
+
+## Latency: the Python module, fast filters and cached page blocks
+
+```python
+import dsadb                                   # make python, or nix build .#dsadb-python
+db = dsadb.connect()                           # in memory
+db = dsadb.connect(snapshot="data.snap")       # paged, read-only
+db = dsadb.connect(load="data.snap")           # snapshot loaded into memory
+db = dsadb.connect(live="dir")                 # live directory; reader=True for a paged view
+db.execute("SELECT v FROM t WHERE id = ?", (7,))   # [(v,)]
+db.executemany("INSERT INTO t VALUES (?, ?)", rows); db.changes
+```
+
+`dsadb` is a CPython extension: one C call binds, executes and collects a
+statement, and prepared statements are cached by SQL text (256 of them).
+Parameters map None, bool, int (BIGINT beyond 32 bits), float, str,
+bytes, Decimal, date, time and datetime; results come back as int, bool,
+str, Decimal (DECIMAL), int (BIGINT), float (DOUBLE PRECISION), and text
+for dates, times and intervals. Errors raise `dsadb.Error` with `code`
+and `status`. `memory_limit` and `sort_memory` set the budgets; a
+connection is not thread-safe. The module is optional and follows
+CPython's C dialect; the engine stays C89. Through ctypes each query paid
+about 3 µs; through the module, a point read costs about 0.35 µs where
+Python's sqlite3 takes about 1 µs.
+
+The engine side:
+
+- A WHERE, ON or HAVING condition that is a conjunction of up to four
+  comparisons, BETWEEN [SYMMETRIC], IS [NOT] NULL of columns, parameters,
+  outer references and literals runs without the expression interpreter
+  while its operands are INTEGERs; anything else uses the interpreter as
+  before, with the same results.
+- A single COUNT, SUM, MIN or MAX of an INTEGER column, or COUNT(*), over
+  one resident table reads the candidate rows directly, also under a
+  WHERE, key ranges, point lookups and index probes.
+- Sorts, grouping and DISTINCT order rows by INTEGER keys (up to eight,
+  DISTINCT's tie-breaking columns included) with stable radix passes, and
+  by other keys with a merge sort of pointers; either way each row then
+  moves once, instead of being heap-sorted byte by byte.
+- The same single INTEGER aggregate over a paged table reads its rows
+  straight from the page cursor.
+- Paged readers keep decoded blocks of 256 rows. A key lookup or range
+  that selects at most two blocks of a table with ordered keys keeps the
+  blocks it decodes and binary-searches them on later reads; a forward
+  scan of a whole table keeps a block from its second read when the
+  table's estimated decoded size fits a quarter of the memory limit, so a
+  one-off query still decodes only the rows it consumes. Unused blocks
+  leave when the cache passes a quarter of the limit, or when a query
+  needs the memory. `base_rows` counts the rows decoded into a block.
+
+Measured here with 10,000 rows, medians against SQLite 3 in memory.
+Native C: point read 0.10 µs (SQLite 0.41), miss 0.08 (0.25), COUNT 0.20
+(0.61), sum scan 25 µs (240), top-N 39 µs (347). Through Python: point
+0.41 µs (1.00), key join 0.52 (1.02), 64-key range count 2.0 (2.2),
+filtered cross join 221 µs (247), scan 22 µs (209), top-N 78 µs (297).
+On a paged snapshot reader a point read went from 41 µs to 0.37 µs, a
+64-row range sum from 42 µs to 3.1 µs and a 1,000-row sum from 30 µs to
+6 µs; GROUP BY over 1,000 resident rows went from 655 µs to 104 µs.
+Still slower than SQLite then: GROUP BY and DISTINCT on large paged
+tables (grouping sorts; a hash aggregate would not), top-N over paged
+rows, and durable commits (since 0.99.2 faster; see above).
+
+## Earlier overview
+
+
+`bench/complete.py --rows 10000` (92 cases: 78 reads, 7 writes, durable
+commits and the native C harness) runs DSADB in memory and as a live
+directory against SQLite in memory and in WAL mode (synchronous=FULL),
+PostgreSQL 16 and MariaDB 10.11 on a local socket, all through Python,
+every operation with keys drawn at random. DSADB was faster in all 264
+comparisons, and every result agreed across the engines; the geometric
+means of the median-latency ratios (1.4.0):
+
+| DSADB against | reads (78 cases) | writes | durable commits | native C |
+| --- | --- | --- | --- | --- |
+| SQLite | 4.9x | 1.75x | 2.25x | 8.3x |
+| PostgreSQL | 14.7x | 88x | 8.2x | |
+| MariaDB | 24.6x | 66x | 3.2x | |
+
+The reads include eight text searches, each engine with its own index
+(GIN, FTS5, FULLTEXT); the closest case is a phrase search (702 µs
+against SQLite's 822). A durable one-row commit took 61 µs (SQLite in
+WAL mode 107, PostgreSQL 129, MariaDB 123) and a 100-row transaction 143
+µs (411, 4,472, 732). Ratios move with the machine from run to run, and
+durable commits, which wait for fsync, move most (over the last seven
+releases the one-row commit took 48 to 88 µs against SQLite's 101 to
+170). The write ratios against the servers are lower than 1.3's (88x
+against PostgreSQL, 192x before) because writes now touch random rows
+rather than the same few. Over the server, against PostgreSQL
+with pgbench, see [A server](server.md#a-server-postgresqls-protocol-dsadb---serve).
+The four-engine scaling benchmark measures throughput and p95 latency by
+worker count:
+
+```sh
+nix run .#benchmark-scaling -- --rows 1000 --operations 100 --workers 1 2 --repeat 2 --workloads point range hot_update rollback mixed
+```
+
+It starts private PostgreSQL and MariaDB servers and prints the path to
+an HTML report. DSADB uses a live database for single-worker writes and a
+shared snapshot for parallel reads. For remote hosts, see the [network
+benchmark guide](../bench/network/README.md).
