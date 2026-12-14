@@ -2,6 +2,8 @@
 
 Where the data lives: in memory, in a live directory, in snapshots, and past memory in the buffer pool. The live directory's format and recovery are in [live-storage.md](live-storage.md), the snapshot format in [snapshot-format.md](snapshot-format.md).
 
+**On this page:** [Stable row IDs and snapshot scans](#stable-row-ids-and-snapshot-scans) · [Page-backed SQL reads](#page-backed-sql-reads) · [Small commits share pages](#small-commits-share-pages) · [Buffer pool: data larger than memory](#buffer-pool-data-larger-than-memory) · [Dumps](#dumps) · [COPY, LOAD DATA and INTO OUTFILE](#copy-load-data-and-into-outfile) · [Import upserts](#import-upserts)
+
 The sections below were written as each feature landed. Measurements name the machine and, in parentheses, the release they were taken on.
 
 ## Stable row IDs and snapshot scans
@@ -31,8 +33,8 @@ The two snapshot commands read an exported snapshot sequentially through
 DSA's pager. The C API `db_visit_snapshot` supplies table metadata, stable
 IDs and typed one-row batches. Engine heap use depends on the schemas and
 the largest decoded row. Each statement issued with `--load` or `--database`
-continues to use the resident SQL engine. Sparse table images require a
-0.16.0 reader. Dense legacy snapshots acquire IDs in stored order.
+continues to use the resident SQL engine. Dense legacy snapshots acquire
+IDs in stored order.
 
 ## Page-backed SQL reads
 
@@ -90,15 +92,14 @@ blocks in either direction using their live-row counts.
 
 ## Small commits share pages
 
-A commit's changes now continue the last page of the live store while it
-has room, so 3,000 one-row commits take an 86 KB data file (1.1: 10.5
-MB, a page each) and a checkpoint copies home the few pages they share
+A commit's changes continue the last page of the live store while it has
+room, so 3,000 one-row commits take an 86 KB data file rather than 10.5 MB
+at a page each, and a checkpoint copies home the few pages they share
 rather than one per commit: the longest commit, the one that runs the
-checkpoint, went from 12.8 ms to under 4 ms, and the mean one-row commit
-with synchronous_commit off from 45 to 20 µs. The pages' CRC-32 is
-computed eight bytes a step (2 µs a page, against 10 µs a byte at a
-time). A directory written by 1.1 opens and takes the new commits; 1.1
-cannot open one written since (`unsupported snapshot version`).
+checkpoint, takes under 4 ms rather than 12.8 ms, and the mean one-row
+commit with synchronous_commit off 20 µs rather than 45. The pages'
+CRC-32 is computed eight bytes a step (2 µs a page, against 10 µs a byte
+at a time).
 
 ## Buffer pool: data larger than memory
 
@@ -141,8 +142,8 @@ unlinked from the start: the store stays the database.
   large batches fit.
 - In C, set `buffer_pool_size` after `db_config_init`. Programs built
   against an older header keep working with this library: the header's
-  macros pass the struct's size, and the plain symbols read the 1.0
-  fields.
+  macros pass the struct's size, and the plain symbols read only the
+  eight fields the struct first had.
 - Statements over tables that may evict are planned as a paged table's
   are: what they keep past the next row, they copy.
 - Each row keeps about 40 bytes in memory (its slot and primary key),
@@ -151,17 +152,14 @@ unlinked from the start: the store stays the database.
   it may at every safe point; `make test-torture` runs the whole suite so.
 
 Against SQLite on the same machine, 400,000 rows of 300 bytes (120 MB)
-with DSA DB limited to 64 MB and a 16 MB pool, SQLite with a 16 MB page
+with dsadb limited to 64 MB and a 16 MB pool, SQLite with a 16 MB page
 cache, both durable (`bench/buffer_pool.py`): random point lookups took
 3.9 µs at the median (SQLite 3.8), lookups of a hot 1% 1.0 µs (2.1) and
 durable updates 54 µs (51); a full scan took 0.18 s (0.13) and the load
 1.5 s (0.5), as evicted rows are written once to the heap file besides
-the store. With every row resident, nothing measurable changed: the
-embedded benchmark's 44 comparisons with SQLite gave no losses in one run
-and one within noise in another (a primary-key join, 1.4 µs against 1.3,
-which measured 0.62 against 1.25 when rerun); alternating runs of 1.16
-and 1.17 differed by less than their run-to-run spread, and pgbench gave
-0.97x (TPC-B) and 1.00x (select-only) of 1.16 over six paired rounds.
+the store. With every row resident the pool costs nothing measurable:
+without one, the embedded benchmark and pgbench ran within their
+run-to-run spread.
 
 ## Dumps
 
@@ -219,6 +217,4 @@ the index and enforce uniqueness. A later input row sees the results of
 earlier inputs. An error rolls back the full statement. With INSERT SELECT,
 source placeholders precede conflict placeholders in the C binding API.
 
-Version 0.11.0 reads earlier snapshots and WAL. Opening schemas with CHAR
-or SMALLINT requires 0.11.0 or later. VARCHAR requires 0.10.0 or later.
-[Storage format](snapshot-format.md)
+The format is specified in [snapshot-format.md](snapshot-format.md).

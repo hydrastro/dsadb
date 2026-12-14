@@ -33,8 +33,3 @@ checked index-against-scan microbenchmark (`./build/bench 10000 10000`
 repeats it). The complete benchmark, against SQLite, PostgreSQL and
 MariaDB, is described in [performance.md](performance.md#the-complete-benchmark)
 and [bench/README.md](../bench/README.md).
-
-## Older records
-
-Test results and platform details of early releases are in
-[validation-0.12.0.txt](validation-0.12.0.txt) and the files beside it.

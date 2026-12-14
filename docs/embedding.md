@@ -2,6 +2,8 @@
 
 dsadb is a library first: the command line, the server and the Python module are built on the C API in [include/db.h](../include/db.h).
 
+**On this page:** [The C API](#the-c-api) · [Python](#python) · [SQL/CLI](#sqlcli) · [DSA integration](#dsa-integration)
+
 ## The C API
 
 The complete example is [examples/embedded.c](../examples/embedded.c).
@@ -221,7 +223,7 @@ A live database with a long write history rewrites itself (see
 `VACUUM` between transactions does it at once. It writes one compact
 catalog image through the DSA WAL, packs deleted slots and checkpoints
 the new image. See
-[the storage guide](live-storage.md) and [the handoff](HANDOFF.md).
+[the storage guide](live-storage.md).
 
 [TPCAS](https://github.com/hydrastro/tpcas) is not a build dependency. The
 inspected revision is a C11 logic parser, not a SQL parser. Meeting the C89

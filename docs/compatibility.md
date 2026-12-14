@@ -2,7 +2,7 @@
 
 What dsadb reads of PostgreSQL's, MySQL's and other engines' SQL, and what PostgreSQL's drivers and tools need from it. The server itself is in [server.md](server.md).
 
-The sections below were written as each feature landed and are kept in that order, oldest first. Measurements name the machine and, in parentheses, the release they were taken on.
+**On this page:** [Statements from other engines](#statements-from-other-engines) · [PIVOT and UNPIVOT](#pivot-and-unpivot) · [Format models](#format-models) · [More statements from other engines](#more-statements-from-other-engines) · [Hierarchical queries (CONNECT BY)](#hierarchical-queries-connect-by) · [Other engines' functions and syntax](#other-engines-functions-and-syntax) · [Set-returning functions in the select list](#set-returning-functions-in-the-select-list) · [UPDATE ... FROM and DELETE ... USING](#update--from-and-delete--using) · [DISTINCT ON](#distinct-on) · [Strings read as other types](#strings-read-as-other-types) · [SHOW CREATE TABLE](#show-create-table) · [Loading MySQL dumps](#loading-mysql-dumps) · [Loading PostgreSQL dumps](#loading-postgresql-dumps) · [What PostgreSQL's drivers and tools ask for](#what-postgresqls-drivers-and-tools-ask-for)
 
 ## Statements from other engines
 
@@ -75,13 +75,13 @@ BY and ORDER BY like any other. The clause cannot contain parameters
 ## Format models
 
 ```sql
-SELECT TO_CHAR(TIMESTAMP '2026-12-12 13:05:09', 'FMDay, DDth FMMonth YYYY HH12:MI AM');
--- Saturday, 12th December 2026 01:05 PM
-SELECT TO_CHAR(DATE '2026-12-12', 'IYYY-"W"IW-ID "day" DDD "Q"Q');   -- 2026-W50-6 day 346 Q4
+SELECT TO_CHAR(TIMESTAMP '2025-03-14 13:05:09', 'FMDay, DDth FMMonth YYYY HH12:MI AM');
+-- Friday, 14th March 2025 01:05 PM
+SELECT TO_CHAR(DATE '2025-03-14', 'IYYY-"W"IW-ID "day" DDD "Q"Q');   -- 2025-W11-5 day 073 Q1
 SELECT TO_CHAR(1234567.891, 'FM9,999,999.00'),                      -- 1,234,567.89
        TO_CHAR(-42, 'S000'), TO_CHAR(-7, '9999PR');                 -- -042, <   7>
-SELECT TO_DATE('12/12/2026', 'DD/MM/YYYY'),                         -- 2026-12-12
-       TO_TIMESTAMP('2026-12-12 13:05', 'YYYY-MM-DD HH24:MI'),
+SELECT TO_DATE('14/03/2025', 'DD/MM/YYYY'),                         -- 2025-03-14
+       TO_TIMESTAMP('2025-03-14 13:05', 'YYYY-MM-DD HH24:MI'),
        TO_NUMBER('-1,234.50', 'S9,999.99');                         -- -1234.50
 ```
 
@@ -94,20 +94,20 @@ FM turns padding off and on, TH or th adds an ordinal suffix, and
 (at either end), MI, PL, SG, PR and FM; a number too wide for its model
 prints as #s. TO_DATE and TO_TIMESTAMP read the same fields back: text
 that does not match the model is 22007, an impossible date 22008
-(`TO_DATE('31/02/2026', 'DD/MM/YYYY')`). tests/formats.py compares 4,500
+(`TO_DATE('31/02/2025', 'DD/MM/YYYY')`). tests/formats.py compares 4,500
 values with Python's datetime and decimal.
 
 ## More statements from other engines
 
 ```sql
-SELECT price::INTEGER, '2026-12-12'::DATE + 1;                        -- PostgreSQL casts
+SELECT price::INTEGER, '2025-03-14'::DATE + 1;                        -- PostgreSQL casts
 SELECT TOP 3 name FROM staff ORDER BY wage DESC;                       -- SQL Server; TOP 10 PERCENT, WITH TIES
 SELECT 17 DIV 5, 17 MOD 5;                                            -- 3, 2
 SELECT DECODE(grade, 'A', 'top', 'B', 'good', 'other') FROM marks;     -- Oracle
 SELECT DATEADD(month, 1, d), DATEDIFF(day, a, b), ADD_MONTHS(d, -1),
        MONTHS_BETWEEN(a, b), DATE_ADD(d, INTERVAL '2' DAY), DAYNAME(d), WEEKDAY(d) FROM t;
-SELECT CONCAT('n=', 42, ' at ', CURRENT_DATE), TO_HEX(255);            -- n=42 at 2026-12-12, ff
-SELECT * FROM GENERATE_SERIES(DATE '2026-01-01', DATE '2026-12-01', INTERVAL '1' MONTH) AS g(d);
+SELECT CONCAT('n=', 42, ' at ', CURRENT_DATE), TO_HEX(255);            -- n=42 at today's date, ff
+SELECT * FROM GENERATE_SERIES(DATE '2025-01-01', DATE '2025-12-01', INTERVAL '1' MONTH) AS g(d);
 SELECT STRING_TO_ARRAY('a,b', ','), ARRAY_TO_STRING(ARRAY[1, 2], '-'), ARRAY_POSITION(ARRAY[5, 6], 6),
        ARRAY_APPEND(ARRAY[1], 2), ARRAY_LENGTH(ARRAY[1, 2], 1);
 CREATE USER 'ana'@'localhost' IDENTIFIED BY 'x';  ALTER ROLE ana WITH LOGIN;  DROP USER IF EXISTS ana;
@@ -338,7 +338,7 @@ SCHEMA s OWNER TO r` changes that owner. `ALTER TABLE ONLY` is
   also `SHOW TIME ZONE`), `DateStyle`, `standard_conforming_strings`,
   `client_encoding`, `transaction_isolation`, `max_identifier_length`
   and the like. `current_database()`, `pg_backend_pid()`,
-  `pg_table_is_visible()` and `pg_get_userbyid()` exist; since 1.7 the
+  `pg_table_is_visible()` and `pg_get_userbyid()` exist, and so does the
   rest of the catalog psql's `\d` reads (see
   [Passwords](server.md#passwords-scram-sha-256-psqls-d-and-pg_stat_statements)).
 - `SET statement_timeout = ms`: a statement that runs longer (in

@@ -1,6 +1,8 @@
-# Implementation decisions and next steps
+# Architecture
 
-Version 0.12.0 targets C89 throughout the engine and its public API.
+How dsadb is put together: the path of a statement, the modules and their
+boundaries, and the decisions behind them. The engine and its public API
+are C89 throughout.
 
 ## Current execution flow
 
@@ -618,43 +620,3 @@ external serialization even for separate statements on the same database.
   storage/transport boundaries, replication and recovery semantics. It is
   not achieved by sending process pointers, treating DSA's WAL as consensus,
   or equating local write completion with replicated commit.
-
-## TPCAS decision
-
-The inspected revision `b5a060552bdb7d1bdb255b19e51bf43eb34759cb` is a C11
-logic parser with useful arena/AST ideas. It does not provide a complete SQL
-grammar, binder, optimizer, or execution engine. Requiring it now would make
-the language requirement ambiguous. It is excluded from all build outputs.
-
-A later integration experiment should independently demonstrate: a C89
-build, explicit allocation-failure behavior, bounded parsing, a SQL grammar,
-and query-frontend benchmarks against this implementation. Preserve the same
-typed intermediate interface so adopting it does not change storage or the
-public API. No upstream sources were changed in this increment.
-
-## Snapshot milestone
-
-Version 0.2.0 implements the first persistent representation and pager adapter.
-On open, the decoder validates the page stream, builds a fresh catalog, and
-reconstructs the primary-key indexes before returning a database handle.
-SELECT and INSERT continue to use resident rows. A save is a full traversal,
-with two pager frames in addition to the live database. See the
-[snapshot format](snapshot-format.md) for byte layout and publication order.
-
-## Next milestones and acceptance gates
-
-| Order | Work | Evidence required before expanding scope |
-| --- | --- | --- |
-| 1 (delivered) | Explicit snapshots using versioned page, row and schema codecs and the DSA pager | Golden bytes, cross-page values, fresh-process reopen, corruption rejection and atomic replacement tests |
-| 2 (delivered) | DSA WAL adapter and durable single-writer transactions | Explicit commit record and flush ordering; fault injection at every write/flush boundary; recovery exposes only committed state; handle ambiguous I/O outcomes |
-| 3 (delivered for CREATE) | SQL transactions, savepoints, UPDATE/DELETE, stale-plan detection for rolled-back tables | Atomic multi-statement commit/rollback, invalidation of stale prepared plans, repeatable recovery after repeated crashes |
-| 4 | Manual compaction delivered in 0.7.0. Add on-demand table pages and persistent access methods | Dirty-page accounting, pin/unpin discipline, eviction invariants, warm/cold scan and point-query measurements; assess DSA pager flush behavior |
-| 5 (in progress) | Join, group, DISTINCT, sort and top-N delivered in 0.4.0 | Group inputs and DISTINCT aggregates spill. Next steps include page-backed scans, secondary indexes, join reordering and statistics |
-| 6 | Concurrent transactions and vector execution | Defined isolation level, conflict/visibility rules, garbage collection, stress schedules, p50/p95/p99 latency, contention and memory-reclamation tests |
-| 7 | Replication and distribution | Stable storage/transport interfaces, failover correctness, consensus/commit semantics, partitions, idempotency, backup/restore and upgrade compatibility |
-
-Performance development should first separate parse/prepare, bind/execute,
-index traversal, expression evaluation, allocation, and storage costs. Use
-both prepared and ad hoc queries, a defined warmup, multiple runs, equivalent
-durability/isolation, and real workload distributions. The included benchmark
-is only a starting check that the primary-key access path avoids a full scan.

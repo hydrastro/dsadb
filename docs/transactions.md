@@ -2,7 +2,7 @@
 
 Isolation levels, schedulers, deadlock policies and locks.
 
-The sections below were written as each feature landed and are kept in that order, oldest first. Measurements name the machine and, in parentheses, the release they were taken on.
+**On this page:** [Transactional schema changes and catalog queries](#transactional-schema-changes-and-catalog-queries) · [Transactions side by side: READ COMMITTED](#transactions-side-by-side-read-committed) · [Choose your scheduler: pessimistic, optimistic or adaptive](#choose-your-scheduler-pessimistic-optimistic-or-adaptive) · [REPEATABLE READ beside other sessions: snapshot isolation](#repeatable-read-beside-other-sessions-snapshot-isolation) · [SERIALIZABLE beside other sessions: serializable snapshot isolation](#serializable-beside-other-sessions-serializable-snapshot-isolation) · [Row locks and advisory locks](#row-locks-and-advisory-locks)
 
 ## Transactional schema changes and catalog queries
 
@@ -84,7 +84,7 @@ from 2,658 to 4,338 transactions per second against PostgreSQL's 3,338
 
 Transactions side by side ([below](#transactions-side-by-side-read-committed))
 keep the rows they wrote while other sessions run. How they keep them is
-now a choice, per session, with `concurrency_control`:
+a choice, per session, with `concurrency_control`:
 
 ```sql
 SET concurrency_control = pessimistic;                    -- the default
@@ -129,8 +129,8 @@ Which is best depends on the conflicts. Optimistic wins when they are
 rare: no lock is taken, kept or checked. Four sessions inserting 50 rows a
 statement into a table with a primary key and a UNIQUE key, each parking
 200 rows: optimistic ran 13,491 statements a second, adaptive 11,327,
-pessimistic 8,639 (1.8.0's pessimistic 1,860: its key holds were compared
-with every written row, and are now looked up by hash). Pessimistic wins
+pessimistic 8,639 (its key holds are looked up by hash, not compared with
+every written row). Pessimistic wins
 on hot rows, where an optimistic transaction keeps losing: pgbench's TPC-B
 updates its one branch row in every transaction, and with 4 / 16 clients
 optimistic ran 3,006 / 1,418 transactions a second (with `--max-tries` to
@@ -163,10 +163,9 @@ UPDATE accounts SET balance = 0 WHERE id = 7;   -- 40001 if another committed ro
 COMMIT;
 ```
 
-A REPEATABLE READ transaction used to keep the whole database until it
-ended, as SERIALIZABLE did until 1.12: a long report, or a consistent
-copy, held every writer. It now runs beside the other sessions under snapshot
-isolation, PostgreSQL's REPEATABLE READ. Its snapshot is the number of
+A REPEATABLE READ transaction runs beside the other sessions under
+snapshot isolation, PostgreSQL's REPEATABLE READ, so a long report or a
+consistent copy holds no writer. Its snapshot is the number of
 commits when it began; while snapshots are open, each commit's journal
 stays in a history with its undo, and when a transaction with a snapshot
 runs, the commits after its snapshot leave the tables (newest first, as a
@@ -205,10 +204,8 @@ UPDATE doctors SET on_call = FALSE WHERE id = 1;
 COMMIT;   -- another did the same for doctor 2 and committed first: 40001, and the retry sees 1
 ```
 
-A SERIALIZABLE transaction used to keep the whole database until it
-ended: every other session waited while it ran, and while its client
-thought between statements. It now runs beside them, as PostgreSQL's
-has since 9.1: on the snapshot REPEATABLE READ reads (the first updater
+A SERIALIZABLE transaction runs beside the other sessions, as
+PostgreSQL's does: on the snapshot REPEATABLE READ reads (the first updater
 wins, COMMIT puts its changes onto the latest rows), with its reads and
 writes watched for the dependencies snapshot isolation alone lets
 through (Cahill, Röhm and Fekete's serializable snapshot isolation, with
@@ -235,15 +232,16 @@ Ports and Grittner's refinements; `src/ssi.c`).
   only serializable transactions take part, and an autocommit statement
   does when `default_transaction_isolation` is serializable.
 
-Three settings tune it: `serializable_isolation = exclusive` brings back
-the old way (others wait; none fails for a dependency),
+Three settings tune it: `serializable_isolation = exclusive` keeps the
+database for the transaction instead (others wait; none fails for a
+dependency),
 `max_pred_locks_per_relation` (256) trades kept keys for false
 conflicts, and `predicate_lock_map` picks which of DSA's seven hash maps
-keeps the holds. `default_transaction_isolation` is a setting now too
+keeps the holds. `default_transaction_isolation` is a setting too
 (`SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL` sets it,
 and so does libpq's `options=-c ...` at connection), and `SHOW
 TRANSACTION ISOLATION LEVEL` reports the level in force: read committed
-unless set, where it used to answer serializable whatever ran.
+unless set.
 
 Through the server, pgbench ran a transfer between two random accounts
 of 100,000 (two reads, two updates) at SERIALIZABLE, retrying 40001
@@ -251,11 +249,11 @@ of 100,000 (two reads, two updates) at SERIALIZABLE, retrying 40001
 
 | SERIALIZABLE transfer | 1 | 4 | 16 |
 | --- | --- | --- | --- |
-| DSA DB 1.12 | 6,589 | 7,097 | 6,377 |
+| dsadb | 6,589 | 7,097 | 6,377 |
 | PostgreSQL 16 | 4,990 | 3,880 | 3,735 |
 | with 1 ms of client work between the reads and the writes: | | | |
-| DSA DB 1.12 | 675 | 2,359 | 4,634 |
-| DSA DB 1.12, `serializable_isolation = exclusive` (1.11's way) | 715 | 703 | 682 |
+| dsadb | 675 | 2,359 | 4,634 |
+| dsadb, `serializable_isolation = exclusive` | 715 | 703 | 682 |
 | PostgreSQL 16 | 627 | 1,882 | 3,520 |
 
 The exclusive way cannot pass one transaction at a time, whatever the

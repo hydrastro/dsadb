@@ -83,7 +83,7 @@ commit about three times slower here. An explicit CHECKPOINT or VACUUM
 truncates the file. Pages past the logical end are safe to read back at
 recovery: DSA's WAL ends the log at the first page that is not a
 checksummed group header of the current epoch and transaction, which
-zeros, older epochs' pages and DSA DB's own pages are not. A full device
+zeros, older epochs' pages and dsadb's own pages are not. A full device
 during growth leaves the file to grow by the written page alone; any
 other failed growth fails the write like a failed page write.
 
@@ -126,8 +126,7 @@ holds its stable ID through edits. VACUUM emits a complete table image with
 the ID high-water mark and explicit live IDs when required, then packs the
 same rows in memory. Ordinary CREATE emits an empty schema. Seeding from a
 snapshot emits a complete table image, including a previously emptied
-table's high-water mark. Use 0.16.0 or later for live stores relying on
-stable identity across compaction.
+table's high-water mark.
 
 
 ## Schema changes and undo

@@ -16,7 +16,7 @@ nix flake check
 nix run -- -e "SELECT 1 + 2 * 3 AS result;"
 ```
 
-Or run the supplied example:
+Or run an example:
 
 ```sh
 nix run < examples/demo.sql
@@ -27,7 +27,6 @@ make bench
 
 The flake builds the engine, static and shared libraries, and CLI. The lock
 file pins nixpkgs and DSA. The build targets x86_64-linux and aarch64-linux.
-Release validation details are recorded in [the handoff](HANDOFF.md).
 
 Try the joins and aggregation example in a fresh in-memory session.
 
@@ -38,10 +37,10 @@ nix run . < examples/sales.sql
 It totals each customer's orders, includes customers with no orders, then
 shows the plan and result for the two largest orders.
 
-### Open the supplied demo
+### Open the demo
 
 The checkpoint includes three accounts. Ada's balance in this copy is 140.
-From the extracted repository, query it and run the external DISTINCT example:
+From the repository root, query it and run the external DISTINCT example:
 
 ```sh
 nix run . -- --database "$PWD/demo.db" -e 'SELECT name,balance FROM accounts WHERE id=1;'
@@ -86,7 +85,7 @@ an open transaction reports an error and discards that transaction.
 
 ### Use standalone snapshots
 
-Run these commands from the extracted source directory. Use a fresh path for
+Run these commands from the repository root. Use a fresh path for
 the example. A successful save replaces any existing file at that path.
 
 ```sh

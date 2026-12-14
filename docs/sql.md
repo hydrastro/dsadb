@@ -2,7 +2,9 @@
 
 The SQL dsadb runs: most of SQL:2023's relational language. PostgreSQL's and MySQL's dialects are in [compatibility.md](compatibility.md).
 
-## SQL supported now
+**On this page:** [SQL at a glance](#sql-at-a-glance) · [Character and numeric columns](#character-and-numeric-columns) · [Defaults, averages and scalar functions](#defaults-averages-and-scalar-functions) · [Dates, times and timestamps](#dates-times-and-timestamps) · [Bitwise SQL](#bitwise-sql) · [Generating rows and dates](#generating-rows-and-dates) · [Selecting, grouping and sorting projected columns](#selecting-grouping-and-sorting-projected-columns) · [Querying for matches and missing matches](#querying-for-matches-and-missing-matches) · [Grouping by a primary key](#grouping-by-a-primary-key) · [Create a table from a query](#create-a-table-from-a-query) · [Named queries and derived tables](#named-queries-and-derived-tables) · [Subqueries in expressions](#subqueries-in-expressions) · [Combine query results](#combine-query-results) · [Window functions](#window-functions) · [Comma-separated FROM lists](#comma-separated-from-lists) · [Recursive queries](#recursive-queries) · [Approximate numbers](#approximate-numbers) · [CHECK constraints](#check-constraints) · [RETURNING](#returning) · [Correlated subqueries](#correlated-subqueries) · [Generated primary keys and ANY_VALUE](#generated-primary-keys-and-any_value) · [Grouping sets](#grouping-sets) · [Views](#views) · [Changing columns](#changing-columns) · [UNIQUE constraints](#unique-constraints) · [MERGE](#merge) · [SQL:2023 literals](#sql2023-literals) · [Regression and correlation](#regression-and-correlation) · [Ordered aggregates](#ordered-aggregates) · [approx_count_distinct: HyperLogLog from DSA](#approx_count_distinct-hyperloglog-from-dsa) · [LATERAL](#lateral) · [Sequences and identity columns](#sequences-and-identity-columns) · [Generated columns](#generated-columns) · [SIMILAR TO and more string functions](#similar-to-and-more-string-functions) · [Foreign keys](#foreign-keys) · [Changing constraints](#changing-constraints) · [Row membership, column aliases and transaction modes](#row-membership-column-aliases-and-transaction-modes) · [Deferred constraints](#deferred-constraints) · [Regular expressions](#regular-expressions) · [SEARCH and CYCLE in recursive queries](#search-and-cycle-in-recursive-queries) · [Sampling, percentages and CORRESPONDING](#sampling-percentages-and-corresponding) · [Unicode case mapping and trims](#unicode-case-mapping-and-trims) · [Intervals](#intervals) · [SQL-invoked functions](#sql-invoked-functions) · [Triggers](#triggers) · [OVERLAPS and UNIQUE predicates](#overlaps-and-unique-predicates) · [Row pattern recognition (MATCH_RECOGNIZE)](#row-pattern-recognition-match_recognize) · [Domains](#domains) · [The MATCH predicate](#the-match-predicate) · [Assertions](#assertions) · [Unicode normalization](#unicode-normalization) · [LIKE, chained transactions and session values](#like-chained-transactions-and-session-values) · [Data change delta tables](#data-change-delta-tables) · [Primary keys of any type, and upserts on any key](#primary-keys-of-any-type-and-upserts-on-any-key) · [Application-time periods and WITHOUT OVERLAPS](#application-time-periods-and-without-overlaps) · [UPDATE and DELETE FOR PORTION OF, and correlation names](#update-and-delete-for-portion-of-and-correlation-names) · [System-versioned tables](#system-versioned-tables) · [DROP ... RESTRICT and CASCADE, DEFAULT in MERGE](#drop--restrict-and-cascade-default-in-merge) · [Extended CASE, row values, hypothetical set functions and more syntax](#extended-case-row-values-hypothetical-set-functions-and-more-syntax) · [SQLSTATE codes and hash grouping within the sort budget](#sqlstate-codes-and-hash-grouping-within-the-sort-budget) · [Temporary tables, column type changes, and faster paged probes](#temporary-tables-column-type-changes-and-faster-paged-probes) · [Binary strings and dynamic SQL](#binary-strings-and-dynamic-sql) · [Time zones](#time-zones) · [Cursors](#cursors) · [Session statements](#session-statements) · [Schemas](#schemas) · [Arrays and multisets](#arrays-and-multisets) · [Roles and privileges](#roles-and-privileges) · [Procedures and SQL/PSM](#procedures-and-sqlpsm) · [Functions with SQL/PSM bodies](#functions-with-sqlpsm-bodies) · [Conformance metadata](#conformance-metadata) · [Named arguments, schema and dynamic statements in procedures](#named-arguments-schema-and-dynamic-statements-in-procedures) · [Result sets from procedures](#result-sets-from-procedures) · [Modules](#modules) · [Subqueries in CHECK](#subqueries-in-check) · [Overloaded routines](#overloaded-routines) · [Table functions](#table-functions) · [COMMENT ON](#comment-on) · [Materialized views](#materialized-views) · [UUIDs](#uuids) · [Collations](#collations) · [Enumerated types](#enumerated-types) · [Vectors](#vectors) · [Full-text search](#full-text-search) · [Row-level security](#row-level-security) · [Foreign tables](#foreign-tables) · [Spatial functions](#spatial-functions) · [Partitioned tables](#partitioned-tables) · [Named time zones](#named-time-zones)
+
+## SQL at a glance
 
 | Area | Implemented subset |
 | --- | --- |
@@ -81,8 +83,6 @@ DO NOTHING skips duplicate primary keys within the batch and against the target,
 while type and NOT NULL errors still abort the statement. DEFAULT VALUES applies every column default. Columns without a declared default receive NULL subject to their constraints.
 
 
-The sections below were written as each feature landed and are kept in that order, oldest first. Measurements name the machine and, in parentheses, the release they were taken on.
-
 ## Character and numeric columns
 
 | Declaration | Assignment and retrieval |
@@ -139,12 +139,12 @@ functions validate UTF-8 and propagate NULL.
   Their shared output column uses the wider numeric type. Table-qualified
   references preserve the type of the original input column.
 
-Version 0.13.0 supports composite hash keys, JOIN USING and NATURAL JOIN.
+Joins take composite hash keys, JOIN USING and NATURAL JOIN.
 Run `nix run . -- --join-stats < examples/join-keys.sql` to reconcile two
 tables by batch and item and inspect the join counters.
 
-Version 0.12.0 adds spillable COUNT(DISTINCT) and SUM(DISTINCT) and streams
-completed groups into result batches. To exercise temporary runs and inspect
+COUNT(DISTINCT) and SUM(DISTINCT) spill to temporary runs, and completed
+groups stream into result batches. To exercise temporary runs and inspect
 the group, aggregate and output sort counters on NixOS:
 
 ```sh
@@ -213,7 +213,6 @@ expressions use UTC. On NixOS, run the event-duration report with
 - C callers bind ISO strings with `db_bind_date`, `db_bind_time` and
   `db_bind_timestamp`. Results carry their temporal type tag and expose
   NUL-terminated ISO strings in the vector's counted `texts` array.
-  Schemas using these types require a 0.15.0 reader.
 
 ## Bitwise SQL
 
@@ -549,13 +548,12 @@ infinity raises `DB_RANGE`, and negative zero becomes zero.
 
 `SUM`, `MIN`, `MAX` and `AVG` of a DOUBLE return a DOUBLE. `ROUND`, `TRUNC`,
 `FLOOR`, `CEIL`, `ABS`, `SIGN` and `MOD` accept DOUBLE. `PERCENT_RANK` and
-`CUME_DIST` now return DOUBLE. CAST between DOUBLE and the exact types
+`CUME_DIST` return DOUBLE. CAST between DOUBLE and the exact types
 rounds half away from zero and checks the target range. `CAST(x AS TEXT)`
 and result vectors use the shortest decimal that converts back to the same
 binary value, independent of the C locale. Bind with `db_bind_double`.
 The statistical aggregates use Welford's algorithm. Storage writes the eight
-IEEE 754 bytes in little-endian order; reading such a schema requires 0.45.0.
-A table with CHECK constraints requires 0.46.0.
+IEEE 754 bytes in little-endian order.
 
 ## CHECK constraints
 
@@ -633,7 +631,7 @@ sort) and later runs binary-search it instead of scanning, like SQLite's
 automatic indexes; EXPLAIN shows `SEARCH USING AUTOMATIC INDEX`. The index
 is dropped when the enclosing statement finishes.
 
-Primary-key lookups now also accept computed keys that are constant for one
+Primary-key lookups also accept computed keys that are constant for one
 execution, such as `id = ? + 1` or `u.k = t.id * 3` inside a subquery.
 
 Limits: a derived table in FROM and the arms of a set operation cannot read
@@ -939,9 +937,9 @@ same transient sorted index as correlated subqueries, so the top-3 query
 above over 2,000 customers and 20,000 orders takes about 25 ms. A lateral
 item cannot follow RIGHT, FULL or NATURAL JOIN or read later FROM items.
 
-Subqueries in expressions can now return values computed from outer
+Subqueries in expressions can return values computed from outer
 references, such as `(SELECT t.a + 1)`: their result types are settled when
-the enclosing query is typed, where a CAST used to be required.
+the enclosing query is typed, with no CAST required.
 
 ## Sequences and identity columns
 
@@ -1009,7 +1007,7 @@ key, or take a DEFAULT.
 ```sql
 SELECT code FROM parts WHERE code SIMILAR TO '[A-Z]{2}-[0-9]{3,4}(-X)?';
 SELECT name SIMILAR TO '(Mc|Mac)%' , note NOT SIMILAR TO '%!%%' ESCAPE '!' FROM people;
-SELECT INITCAP('hello wORLD'), TRANSLATE('2026-12-10', '-', '/'), ASCII('A'), CHR(233),
+SELECT INITCAP('hello wORLD'), TRANSLATE('2025-03-14', '-', '/'), ASCII('A'), CHR(233),
        WIDTH_BUCKET(price, 0, 100, 10), LOCALTIMESTAMP;
 ```
 
@@ -1363,7 +1361,7 @@ statements, or SIGNAL, once the statement's changes and its referential
 actions are done: row triggers for every changed row, including rows that
 cascading foreign keys changed, and statement triggers for the
 statement's own table. Triggers of one timing fire in the order they
-were created (name order until 0.99.3), each for all its rows in turn. MERGE fires the triggers of the events its clauses
+were created, each for all its rows in turn. MERGE fires the triggers of the events its clauses
 cause, and `INSERT ... ON CONFLICT DO UPDATE` runs BEFORE INSERT on every
 proposed row, then BEFORE UPDATE and UPDATE triggers for rows it updates.
 `UPDATE OF columns` fires when the SET list names one of them (referential
@@ -1691,7 +1689,7 @@ EXPLAIN shows `DATA CHANGE name [plan | OLD TABLE]` without running it.
 
 Fix: a referential action (CASCADE, SET NULL, SET DEFAULT) that updates
 referencing rows fired `AFTER UPDATE OF column` triggers whatever their
-columns; it now fires those that name a referencing column.
+columns; it fires those that name a referencing column.
 
 ## Primary keys of any type, and upserts on any key
 
@@ -1945,7 +1943,7 @@ SELECT t.id FROM NEW TABLE (INSERT INTO t VALUES (9, 1, 2, 'x'));
 - SUBSTRING (text SIMILAR pattern ESCAPE e): two escape-quote separators
   split the pattern into R1, R2 and R3; when the text matches R1 R2 R3 the
   result is the part matching R2 after the shortest prefix matching R1 and
-  before the shortest suffix matching R3, else NULL. SIMILAR TO now
+  before the shortest suffix matching R3, else NULL. SIMILAR TO
   compiles a pattern once for many runs.
 - `USING CHARACTERS | OCTETS` in CHAR_LENGTH, CHARACTER_LENGTH, POSITION,
   SUBSTRING and OVERLAY. OCTETS counts bytes and refuses to cut a UTF-8
@@ -1974,7 +1972,7 @@ except dsadb.Error as e:
 if (db_execute(stmt) != DB_OK) puts(db_last_error(db)->sqlstate);   /* "22012" ... */
 ```
 
-Every failure now reports an SQLSTATE (SQL:2023 24.1): `db_error_t` has a
+Every failure reports an SQLSTATE (SQL:2023 24.1): `db_error_t` has a
 `sqlstate` field ("00000" after a success), `db_status_sqlstate` gives a
 status's class, the Python module's `dsadb.Error` has `sqlstate`, and the
 CLI prints the code after the status name (`RANGE 22012 at byte 8:
@@ -1990,11 +1988,11 @@ column, 42803 grouping, 2BP01 dependent objects. A trigger's `SIGNAL
 SQLSTATE 'xxxxx'` reports its own code. The module's own failures report
 07001 (parameter count) and 08003 (closed connection).
 
-GROUP BY no longer sorts every input row under the sort memory target.
+GROUP BY does not sort every input row under the sort memory target.
 Groups enter a hash map while it fits the target; once it is full, rows
-of groups it lacks go to the group sort, which spills as before, and those
+of groups it lacks go to the group sort, which spills, and those
 groups fold after the map's groups (hybrid hash aggregation). Grouping
-with few groups now costs one pass over the input. A sorted DISTINCT
+with few groups costs one pass over the input. A sorted DISTINCT
 first drops the repeats it finds in a bounded set and, when the set held
 every row and there is no ORDER BY, skips the sort. The default sort
 target is still an eighth of the memory limit but is capped at 64 MiB
@@ -2042,18 +2040,18 @@ must still hold. A column that keys a primary key, UNIQUE constraint,
 index or foreign key, an identity column, a generated column and a period
 column keep their types. `ALTER COLUMN c DROP EXPRESSION [IF EXISTS]`
 turns a generated column into an ordinary one that keeps its values. `DROP
-COLUMN c RESTRICT` (the default) now also refuses a column that a view or
+COLUMN c RESTRICT` (the default) also refuses a column that a view or
 trigger needs (a view's `*` counts every column it had when created), and
 `DROP COLUMN c CASCADE` drops the CHECK and UNIQUE constraints, indexes,
 foreign keys (here and in referencing tables), views and triggers that use
 the column. All three are journaled: ROLLBACK undoes them, and the live
-log replays them. A transaction may now drop constraints and indexes of a
+log replays them. A transaction may drop constraints and indexes of a
 table before changing its columns.
 
 `CHECK (...) NOT ENFORCED` keeps a condition in the catalog (and in
 `information_schema.check_constraints`) without evaluating it;
 `information_schema.table_constraints.enforced` says which.
-`information_schema.columns` gained `is_identity`, `identity_generation`,
+`information_schema.columns` has `is_identity`, `identity_generation`,
 `is_generated` and `generation_expression`. `SET SESSION CHARACTERISTICS
 AS TRANSACTION READ ONLY | READ WRITE` sets the access mode of later
 transactions, autocommit statements included (an explicit mode on BEGIN
@@ -2062,11 +2060,11 @@ other spellings: `NCHAR`, `NATIONAL CHAR[ACTER] [VARYING]`, `NVARCHAR`,
 `CHAR VARYING`, `CLOB`, `NCLOB`, `CHAR[ACTER] LARGE OBJECT [(n K|M|G)]`,
 a `CHARACTERS` length unit, and `CHARACTER SET` with a Unicode set
 (strings are UTF-8; other sets are refused). Assigning a string with
-excess trailing spaces to a VARCHAR now cuts the spaces, as the
+excess trailing spaces to a VARCHAR cuts the spaces, as the
 standard's store assignment does for CHAR and VARCHAR alike, instead of
 failing.
 
-The paged snapshot reader no longer decodes a block per probe. Joins
+The paged snapshot reader does not decode a block per probe. Joins
 probe the right table's primary key through the decoded block cache (a
 binary search in sorted blocks), `IN` lists visit only the blocks and the
 rows of their keys, a correlated subquery over a paged table builds its
@@ -2198,7 +2196,7 @@ it can be prepared once and executed repeatedly; each execution moves on.
 
 ## Session statements
 
-`SET TRANSACTION` outside a transaction now sets the mode of the next
+`SET TRANSACTION` outside a transaction sets the mode of the next
 transaction, as the standard says (17.2): the next `BEGIN`, or the next
 autocommit statement, which is a transaction of its own; inside a
 transaction it changes that transaction, as before. `SET SESSION
@@ -2285,7 +2283,7 @@ NULLs, then their position; it may read the FROM items before it, as
 LATERAL does (after RIGHT, FULL or NATURAL JOIN only the queries around
 it), and each operand is evaluated once. Without names its columns are
 `unnest` (`unnest1`, `unnest2`, ...) and `ordinality`. A derived table
-may now read the columns of the queries around its FROM clause (7.6), so
+may read the columns of the queries around its FROM clause (7.6), so
 `SELECT id, (SELECT SUM(x) FROM UNNEST(t.a) AS u(x)) FROM t` works, while
 the FROM items beside it stay out of reach unless LATERAL. `ARRAY_AGG(v
 [ORDER BY ...])` keeps NULL elements; `COLLECT(v)` (a multiset),
@@ -2947,6 +2945,6 @@ read first in the session's. `postgresql` is PostgreSQL's:
 TIME ZONE z` (or a date) is the instant whose local time in z it is,
 shown in the session's zone. `AT TIME ZONE` chains left to right. A
 statement keeps the meaning it was prepared with; changing the setting
-prepares statements again. Time literals may now omit seconds
+prepares statements again. Time literals may omit seconds
 (`'12:00'`), and SET takes negative numbers
 (`log_min_duration_statement = -1`).

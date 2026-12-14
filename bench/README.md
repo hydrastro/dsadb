@@ -1,4 +1,4 @@
-# Benchmarking DSADB
+# Benchmarking dsadb
 
 ## The complete benchmark: everything in one run
 
@@ -47,26 +47,26 @@ and `SUM(id % 1000)` between engines that ran the same statements
 (MERGE is skipped where the engine has none). Durable commits insert
 rows at random ids. The native C harness draws a random key for every
 point query. Durable commits
-use a DSADB live directory, SQLite in WAL mode with `synchronous=FULL`,
+use a dsadb live directory, SQLite in WAL mode with `synchronous=FULL`,
 PostgreSQL defaults and MariaDB with `innodb_flush_log_at_trx_commit=1`
 and `sync_binlog=1`. Concurrency spawns 1, 2, 4 (and 8 on larger hosts)
-reader processes that share a DSADB snapshot, a SQLite file or a server,
+reader processes that share a dsadb snapshot, a SQLite file or a server,
 and reports total operations per second from a common start barrier.
 Text search runs over 10,000 documents (at most) of pseudo-words that no
 engine stems or stops, each engine with its own index: a GIN index on
-`to_tsvector('simple', body)` for DSADB and PostgreSQL, an FTS5 table
+`to_tsvector('simple', body)` for dsadb and PostgreSQL, an FTS5 table
 with the unicode61 tokenizer for SQLite and a FULLTEXT index for
 MariaDB, queried in each one's syntax (tsquery, FTS5 MATCH, boolean
 MATCH ... AGAINST), so that every engine returns the same rows.
 
-Every statement has a `--timeout` (20 s): DSADB uses the module's
+Every statement has a `--timeout` (20 s): dsadb uses the module's
 `timeout`, SQLite a progress handler, PostgreSQL `statement_timeout` and
 MariaDB `max_statement_time`; a case over it is reported as `timeout`. A
 mismatch or an error is reported in the summary and does not stop the run.
 
 The summary's ratio for each engine is the geometric mean, over the
-cases both ran, of that engine's median latency divided by DSADB's: above
-1 DSADB is faster. Latency includes each engine's Python interface:
+cases both ran, of that engine's median latency divided by dsadb's: above
+1 dsadb is faster. Latency includes each engine's Python interface:
 binding, execution, fetching every row and, for servers, the socket round
 trip. The native section runs `bench/embedded.c` (`dsadb-bench`,
 `sqlite-bench`) for engine-only latencies.
@@ -79,7 +79,7 @@ Run `nix run .#benchmark-subqueries` from the repository root. The command
 builds a temporary snapshot, checks results and writes a new
 directory under `bench/results` containing an HTML chart and JSONL
 profiles. Use `-- --help` for the row count, key count, repeats, memory budget,
-output directory and optional previous DSADB binary. Each case warms up once.
+output directory and optional previous dsadb binary. Each case warms up once.
 The runner rotates case order and measures engine fetch time in fresh CLI
 processes. The operating system page cache can remain warm across runs.
 
@@ -87,9 +87,9 @@ processes. The operating system page cache can remain warm across runs.
 For process scaling, TCP contention, and Docker/Podman or two-host runs, see [parallel benchmarks](network/README.md).
 
 `make bench` measures CPU time for a prepared primary-key lookup versus a
-forced full scan inside DSADB. Run it when changing the planner or lookup path.
+forced full scan inside dsadb. Run it when changing the planner or lookup path.
 
-The Python workloads reach DSADB through the compiled `dsadb` module
+The Python workloads reach dsadb through the compiled `dsadb` module
 (`packages.dsadb-python`, `make python`), which binds, executes and collects
 each statement in one C call, as Python's sqlite3 module does. Set
 `DSADB_ADAPTER=ctypes` to measure the older ctypes adapter instead; each
@@ -115,7 +115,7 @@ sum of measured query latencies.
 
 The integer payload is a seeded permutation. Primary keys are inserted in
 ascending order. All adapters use the same schema, rows, query parameters and
-expected results for a given seed. DSADB and SQLite use in-memory connections.
+expected results for a given seed. dsadb and SQLite use in-memory connections.
 PostgreSQL and MariaDB use session-local temporary tables on running servers.
 The PostgreSQL adapter prepares parameterized queries. The MariaDB adapter uses
 PyMySQL's text protocol. The output records these differences.
@@ -127,8 +127,8 @@ PyMySQL's text protocol. The output records these differences.
 | `nix run .#benchmark-scaling` | Fixed-work process scaling across four local engines, with managed servers and an offline report |
 | `nix run .#benchmark-quick` | Four-engine smoke run, 1,000 rows and 30 measured queries per workload |
 | `nix run .#bench` | Full native and four-engine read suites |
-| `nix run .#benchmark-embedded` | Python adapters for DSADB and SQLite |
-| `nix run .#benchmark` | Native C, embedded DSADB and SQLite |
+| `nix run .#benchmark-embedded` | Python adapters for dsadb and SQLite |
+| `nix run .#benchmark` | Native C, embedded dsadb and SQLite |
 | `nix run .#benchmark-servers` | Four-engine Python adapter comparison |
 | `nix run .#benchmark-postgres` | PostgreSQL only |
 | `nix run .#benchmark-mariadb` | MariaDB only |
@@ -143,7 +143,7 @@ The runner exits nonzero, records FAILED and excludes partial files from the
 plots. A successful run gets a COMPLETE marker.
 Native JSONL, percentile plots and CSV summaries go in `native/`.
 Adapter results and server logs go in `adapters/`. The root records
-arguments, host and the DSADB store path. CSV percentiles summarize the
+arguments, host and the dsadb store path. CSV percentiles summarize the
 individual repeat percentiles using the median.
 
 The flake supplies the selected engines and Python drivers. Server runs
@@ -165,7 +165,7 @@ same storage, equivalent isolation and durability settings, the same commit
 batch size and the same initial data for each run. Report commits per second
 and commit latency separately for one client and increasing concurrency.
 Confirm committed data survives recovery before publishing throughput. Add
-working sets larger than the configured buffer budget once DSADB supports
+working sets larger than the configured buffer budget once dsadb supports
 live page-backed scans. Keep these results separate from the warm read suite.
 
 ## Durable single-client writes
@@ -187,7 +187,7 @@ The HTML report charts rows per second and p95 COMMIT latency by batch size.
 Each engine inserts the same seeded permutation into a regular primary-key
 table. Each batch size must divide both the warmup and measured row counts.
 A fresh table per repeat/batch starts with the same warmup row count.
-DSADB uses a live directory. SQLite uses WAL and FULL synchronization.
+dsadb uses a live directory. SQLite uses WAL and FULL synchronization.
 The PostgreSQL run checks local synchronous commits, fsync and full-page
 writes. The MariaDB run uses InnoDB, checks commit flushing and records binary
 logging and its sync setting. These settings are stored alongside each result.
@@ -207,12 +207,6 @@ counts and 1,000 scans or top-N queries. Use the same harness revision and
 build flags when comparing commits. The historical reference files retain
 the older sampling scheme.
 
-## Reference data
-
-`bench/reference/` holds the historical sample data and plots. The native
-comparison was collected on a shared Linux x86_64 host with SQLite 3.53.1.
-New runs go under the ignored results directory.
-
 
 ## Measuring indexed hits and misses
 
@@ -229,10 +223,10 @@ DSADB_POINT_ROWS=100000 nix run .#benchmark
 
 The block dataset defaults to 10,000 rows and accepts 1 through 1,000,000.
 The cursor series uses each engine's ordinary bind/execute/fetch interface.
-The DSADB scalar series makes one lookup call per key. The bulk series passes
+The dsadb scalar series makes one lookup call per key. The bulk series passes
 all 512 keys in one call. Each interface receives the same deterministic keys.
 The native runner writes an interface field in the block JSONL records and
 plots their hit and miss rates in `native/blocks/throughput.svg`. Compare
 the two cursor series for the ordinary prepared-SQL comparison. Use the other
-DSADB series to measure the effect of switching the application's API.
-The Python DSADB point adapter calls the scalar interface.
+dsadb series to measure the effect of switching the application's API.
+The Python dsadb point adapter calls the scalar interface.

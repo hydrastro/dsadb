@@ -2,6 +2,8 @@
 
 The settings that trade one cost for another, the structures you can choose, the optimizer, and the measurements.
 
+**On this page:** [Settings: SET, SHOW and RESET of what the engine trades off](#settings-set-show-and-reset-of-what-the-engine-trades-off) · [Choose your structures: DSA's hash maps and ordered views](#choose-your-structures-dsas-hash-maps-and-ordered-views) · [Indexes](#indexes) · [Indexes on expressions, and UNIQUE indexes with WHERE](#indexes-on-expressions-and-unique-indexes-with-where) · [Statistics and the cost-based join order](#statistics-and-the-cost-based-join-order) · [Bitmap OR scans: disjunctions over indexes](#bitmap-or-scans-disjunctions-over-indexes) · [Column mirrors: aggregates a column at a time](#column-mirrors-aggregates-a-column-at-a-time) · [Simple queries at the speed of prepared ones, and stores that compact themselves](#simple-queries-at-the-speed-of-prepared-ones-and-stores-that-compact-themselves) · [Measure memory on your machine](#measure-memory-on-your-machine) · [Grouping wide and computed strings](#grouping-wide-and-computed-strings) · [Measure and interrupt a query](#measure-and-interrupt-a-query) · [Prepared integer point reads](#prepared-integer-point-reads) · [Ordered VALUES and composite predicates](#ordered-values-and-composite-predicates) · [Indexed tuple predicates](#indexed-tuple-predicates) · [Ordered joins](#ordered-joins) · [Streaming groups](#streaming-groups) · [Join filtering and profiling](#join-filtering-and-profiling) · [COUNT(DISTINCT) by radix sort, and sorts of 64-bit keys](#countdistinct-by-radix-sort-and-sorts-of-64-bit-keys) · [Primary key order, faster expressions, computed join keys](#primary-key-order-faster-expressions-computed-join-keys) · [Filtered scans, and subqueries in WHERE](#filtered-scans-and-subqueries-in-where) · [Joins written in WHERE, and repeated correlated subqueries](#joins-written-in-where-and-repeated-correlated-subqueries) · [Run the benchmarks on NixOS](#run-the-benchmarks-on-nixos) · [The complete benchmark](#the-complete-benchmark) · [Benchmark indexed subqueries](#benchmark-indexed-subqueries) · [Latency against SQLite, PostgreSQL and MariaDB](#latency-against-sqlite-postgresql-and-mariadb) · [Latency: the Python module, fast filters and cached page blocks](#latency-the-python-module-fast-filters-and-cached-page-blocks) · [Benchmark results](#benchmark-results)
+
 The sections below were written as each feature landed. Measurements name the machine and, in parentheses, the release they were taken on.
 
 ## Settings: SET, SHOW and RESET of what the engine trades off
@@ -48,7 +50,7 @@ syncs owed to it, which is how the server commits.
 
 ## Choose your structures: DSA's hash maps and ordered views
 
-Every hash map the engine builds is now one of DSA's seven, with its own
+Every hash map the engine builds is one of DSA's seven, with its own
 parameters, and every index keeps its values in order in a structure you
 choose, among a sorted array and six of DSA's trees that count their
 subtrees:
@@ -110,8 +112,7 @@ reader takes the notes in, merged into the array in one pass over it, or
 inserted into a tree in O(log n) each; a tree's positions are its ranks,
 so every reader (ranges, cursors, ORDER BY's runs of equal values) reads
 any of them alike. What that costs and buys, from `bench/structures.py`
-on 50,000 rows (operations per second, the median of three runs, this
-2-core machine):
+on 50,000 rows (operations per second, the median of three runs):
 
 | case | default | others |
 | --- | --- | --- |
@@ -123,18 +124,17 @@ on 50,000 rows (operations per second, the median of three runs, this
 | COUNT(DISTINCT) of two text columns | swiss 93 | robin_hood 81; open(double) 75; coalesced 68; extendible(32) 68; cuckoo 52; linear 46 |
 | bulk inserts under a UNIQUE key | swiss 1,047,255 rows/s | open(double) 976,756; robin_hood 851,755; open(linear, robin_hood) 807,094 |
 
-The sorted array, the default until 1.8, merged every write into the
+A sorted array alone merges every write into the
 whole view before the next range read: a hundred times slower than a tree
 for a table that takes writes between its range reads, which is what
-`auto` now notices. Swiss tables won every map case but GROUP BY, where
+`auto` notices. Swiss tables won every map case but GROUP BY, where
 coalesced hashing was 6% ahead, so they stay the default; which map wins
-depends on the keys, the memory and the machine, and now it can be
+depends on the keys, the memory and the machine, and it can be
 measured in place. A single INTEGER key's hash joins and GROUP BY keep
 their own open-addressing tables, which no setting changes: the maps
 serve text, other types and keys of several columns.
 
-An index's structures are its own: the store and the log keep them
-(earlier releases read a database whose indexes all have the defaults),
+An index's structures are its own: the store and the log keep them,
 dumps write `USING` and `WITH`, `pg_indexes`, `pg_get_indexdef` and
 psql's `\d` show them, and `pg_class.relam` is the method's (`hash`
 405). A build changes any default: `-DDSADB_DEFAULT_INDEX_ORDER='"ab"'`,
@@ -334,8 +334,8 @@ EXPLAIN SELECT * FROM t WHERE a IN (1, 2) OR b BETWEEN 10 AND 12 OR id = 7;
 
 A WHERE, or one of its conjuncts, that is a disjunction of terms an index
 answers (`column = value`, `IN (values)`, `<`, `<=`, `>`, `>=`,
-`BETWEEN`) used to scan every row: no single index answers an OR. Each
-term's rows now come from its own index (the INTEGER primary key's
+`BETWEEN`) would otherwise scan every row: no single index answers an
+OR. Instead, each term's rows come from its own index (the INTEGER primary key's
 keymap or key order, a one-column UNIQUE map, an index's hash chains or
 ordered view) into a roaring bitmap from DSA; the union is read in slot
 order and the WHERE checked again on each row. Up to 64 terms; a term
@@ -344,7 +344,7 @@ collation), or a union past half the table, leaves the scan to read
 every row. On a million rows with indexes on `a` and `b` (median through
 Python, the same rows from all three):
 
-| WHERE | 1.11 | 1.12 | SQLite |
+| WHERE | every row scanned | bitmap OR | SQLite |
 | --- | --- | --- | --- |
 | `a = 5 OR b = 7` (17 rows) | 29.9 ms | 0.004 ms | 0.005 ms |
 | `a IN (1, 2, 3) OR b BETWEEN 10 AND 12` (54) | 55.6 ms | 0.008 ms | 0.016 ms |
@@ -401,14 +401,14 @@ limit: an allocation that would pass the limit frees them first, so as
 many rows fit with mirrors as without. The progress handler and
 `statement_timeout` interrupt the array passes as they do a scan.
 
-At the memory limit, `ROLLBACK` (and `ROLLBACK TO SAVEPOINT`) now always
+At the memory limit, `ROLLBACK` (and `ROLLBACK TO SAVEPOINT`) always
 runs, with a small reserve past the limit: before, a transaction whose
 INSERT filled the budget could not be rolled back.
 
 ## Simple queries at the speed of prepared ones, and stores that compact themselves
 
 A simple query (psql's, pgbench's by default, any driver's that writes
-its values into the text) now costs the server about what a prepared
+its values into the text) costs the server about what a prepared
 statement's execution does. The server reads the query's shape: an
 integer or string literal where a parameter would mean the same
 (compared with something, assigned by SET or VALUES, listed by IN, a
@@ -431,7 +431,7 @@ crosses the line; the server waits for a moment with no transaction
 open (holding new ones back for at most two seconds, then trying again
 later). VACUUM rewrote a store of 340,000 rows and 75 MB of history in
 0.55 s, to 18.6 MB, and its open went from 0.83 s to 0.15 s. A server's
-`--set` values now reach every connection.
+`--set` values reach every connection.
 
 ## Measure memory on your machine
 
@@ -589,9 +589,10 @@ hash set and the sort as before. Sorts (ORDER BY, DISTINCT, the sorted
 runs of grouping and window functions) radix-sort BIGINT, DECIMAL of scale
 0 and DOUBLE keys too, as they did INTEGERs and short strings, and a
 BIGINT hashes from its digits without unpacking them. A million distinct
-BIGINTs (best of three, embedded): COUNT(DISTINCT) 1,040 ms before, 80 ms
-now (SQLite 1,201 ms); `SELECT DISTINCT` of them 1,290 ms, 331 ms; in 16
-groups 669 ms, 472 ms (SQLite 542 ms).
+BIGINTs (best of three, embedded): COUNT(DISTINCT) takes 80 ms where
+sorting them takes 1,040 ms (SQLite 1,201 ms); `SELECT DISTINCT` of them
+331 ms, against 1,290 ms; in 16 groups 472 ms, against 669 ms (SQLite 542
+ms).
 
 ## Primary key order, faster expressions, computed join keys
 
@@ -601,7 +602,7 @@ SELECT COUNT(*) FROM items WHERE id >= ?;                       -- a key range, 
 SELECT COUNT(*) FROM orders o JOIN groups g ON g.weight = o.qty * 10;  -- a hash join
 ```
 
-A resident table's INTEGER or BIGINT primary key now has an ordered key
+A resident table's INTEGER or BIGINT primary key has an ordered key
 view: a sorted array of its keys, built when a statement first needs key
 order and kept current by inserts (keys inserted out of order wait in a
 pending list that the next reader merges). The primary-key hash map stays
@@ -619,25 +620,14 @@ AND/OR/NOT, IS tests, ABS, MOD, NULLIF, CASE and COALESCE) run on machine
 integers instead of the general interpreter; any other value falls back to
 it, and both raise the same errors. A join condition `right_column =
 expression of earlier columns` (`g.weight = o.qty * 10`, `d.day = o.day +
-1`) now probes a hash join or the primary key with the expression's value,
+1`) probes a hash join or the primary key with the expression's value,
 computed once per row, instead of a nested loop; this covers EXISTS and
 NOT EXISTS too. Sorts check first whether their input is already in order.
 
-The Python module gained `save(path)` (write a snapshot), `timeout`
+The Python module has `save(path)` (write a snapshot), `timeout`
 (seconds per statement, as `connect(timeout=...)` or an attribute; a
 statement over it fails with CANCELLED, SQLSTATE 57014) and
 `integrity_check()`.
-
-Measured with the complete benchmark through Python on 10,000 rows
-against SQLite in memory (medians): keyset page of 20 rows 7 µs (was
-510 µs; SQLite 5 µs), a 100-row key range 17 µs (was 220 µs; 20), a
-100-row range UPDATE 47 µs (was 290 µs; 14), the expression hash join 2.2
-ms (was 62 ms; 1.4), `SUM(val * 3 + grp - 7)` 0.5 ms (1.1 ms; 0.3). Over
-the 67 read cases DSADB's geometric mean went from 0.84 to 1.0 of
-SQLite's speed. Still slower: correlated EXISTS (the automatic index is
-rebuilt per execution), TEXT-heavy filters and sorts, recursive CTEs, and
-the paged snapshot reader's joins and IN lists, which decode a block per
-probe.
 
 ## Filtered scans, and subqueries in WHERE
 
@@ -672,7 +662,7 @@ SELECT p.name FROM product p WHERE p.price = (SELECT MAX(price) FROM product q W
 An equality in WHERE between the columns of two FROM items joined by a
 comma (or CROSS or INNER JOIN), or between a column and an expression of
 another item's columns, is that join's key, as if written in ON: such a
-join is now a hash join or a primary-key probe instead of a nested loop
+join is a hash join or a primary-key probe instead of a nested loop
 (a 10,000-row self-join in 0.8 ms instead of 1.3 s). It stays in WHERE
 when a RIGHT or FULL join follows, which could bring back rows WHERE
 rejects. A correlated scalar or EXISTS subquery in a query remembers its
@@ -682,8 +672,8 @@ and its outer values repeat often enough: the query above over 10,000
 products in 100 categories runs the subquery 100 times (67 ms to 1.6 ms).
 A correlated subquery's equalities with the outer row (`b.y = a.x AND
 b.z = a.z`) all narrow one automatic index, sorted by every key, so the
-order they are written in no longer matters (40 ms or 9 ms before, 8 ms
-now). EXPLAIN takes PostgreSQL's options in parentheses (`EXPLAIN
+order they are written in does not matter (8 ms either way, where one
+index per equality took 40 ms or 9 ms). EXPLAIN takes PostgreSQL's options in parentheses (`EXPLAIN
 (ANALYZE, BUFFERS) SELECT ...`), and VACUUM its tables and options.
 
 ## Run the benchmarks on NixOS
@@ -692,7 +682,7 @@ now). EXPLAIN takes PostgreSQL's options in parentheses (`EXPLAIN
 nix run .#benchmark-quick
 ```
 
-This runs seven verified SQL read workloads on DSADB, SQLite, PostgreSQL and
+This runs seven verified SQL read workloads on dsadb, SQLite, PostgreSQL and
 MariaDB. The flake starts private servers, supplies their connection settings
 and prints the path to an HTML report with charts and CSV summaries. Run
 `nix run .#bench` for the native and four-engine read suites, or
@@ -712,8 +702,8 @@ report: `report.html` (tables and charts, self-contained), `summary.md`,
 `summary.csv` and the raw `results.jsonl`, under `bench/results/`. The
 Nix app starts private PostgreSQL and MariaDB servers (as an unprivileged
 user; as root, or if they fail to start, it runs the embedded engines
-alone) and includes the native C harness. The engines are DSADB in memory,
-DSADB as a paged snapshot reader, SQLite in memory, SQLite on a read-only
+alone) and includes the native C harness. The engines are dsadb in memory,
+dsadb as a paged snapshot reader, SQLite in memory, SQLite on a read-only
 file, PostgreSQL and MariaDB. Sections: bulk load; key access (point,
 miss, IN list, ranges, keyset pages, key joins); scans and filters;
 grouping; DISTINCT; sorting and top-N; joins (key, hash, outer, self,
@@ -726,8 +716,8 @@ concurrent reader processes; opening a stored database; the native C
 harness. Every read result is checked against the reference engine and
 every write workload's end state across engines; a mismatch, an error or
 a statement over `--timeout` (20 s) is reported and the run continues.
-The summary gives DSADB's speed relative to each engine as the geometric
-mean of the median-latency ratios. Keys are drawn at random (1.4): every
+The summary gives dsadb's speed relative to each engine as the geometric
+mean of the median-latency ratios. Keys are drawn at random: every
 read operation binds fresh parameters (a point lookup reads a different
 row each time, ranges and pages start at random places), and the writes
 insert and update random ids among the existing ones, so no engine is
@@ -753,22 +743,22 @@ more distinct keys than live rows or the candidate array exceeds the budget.
 
 ## Latency against SQLite, PostgreSQL and MariaDB
 
-The current figures are under [Performance](#earlier-overview). Each engine
+The figures are under [Benchmark results](#benchmark-results). Each engine
 runs a case in three turns, the engines alternating (`--rounds`), so that
 a server's background flushing or another process on the machine falls on
 every engine alike rather than on one engine's window. A count of orders
 on one day that have a matching item (`WHERE o.day = ? AND EXISTS (...)`),
-the one case 0.99.7 lost (3.7 ms against SQLite's 0.24 ms), takes 0.04 ms:
+a case that once took 3.7 ms against SQLite's 0.24 ms, takes 0.04 ms:
 the subquery runs only for the rows of that day.
 
-Counted in instructions (callgrind, 10,000 rows), DSADB does the same
+Counted in instructions (callgrind, 10,000 rows), dsadb does the same
 work with 2 to 10 times fewer than SQLite: a CASE over every row takes
 326 per row against 703, `COALESCE(NULLIF(...))` 278 against 676, a
 GROUP BY of 100 groups 524 against 2,395. The paths behind this (fast
 filters, register programs, branch-free CASE and COALESCE, inline
 aggregates, EXISTS answered from automatic indexes, a log that reuses
-its blocks, and the rest) are listed in [CHANGELOG.md](../CHANGELOG.md) and
-in [docs/architecture.md](architecture.md); tests/fast_paths.py and
+its blocks, and the rest) are described in
+[architecture.md](architecture.md); tests/fast_paths.py and
 tests/expressions.py check them against SQLite or the general path.
 
 ## Latency: the Python module, fast filters and cached page blocks
@@ -820,46 +810,99 @@ The engine side:
   leave when the cache passes a quarter of the limit, or when a query
   needs the memory. `base_rows` counts the rows decoded into a block.
 
-Measured here with 10,000 rows, medians against SQLite 3 in memory.
-Native C: point read 0.10 µs (SQLite 0.41), miss 0.08 (0.25), COUNT 0.20
-(0.61), sum scan 25 µs (240), top-N 39 µs (347). Through Python: point
-0.41 µs (1.00), key join 0.52 (1.02), 64-key range count 2.0 (2.2),
-filtered cross join 221 µs (247), scan 22 µs (209), top-N 78 µs (297).
-On a paged snapshot reader a point read went from 41 µs to 0.37 µs, a
-64-row range sum from 42 µs to 3.1 µs and a 1,000-row sum from 30 µs to
-6 µs; GROUP BY over 1,000 resident rows went from 655 µs to 104 µs.
-Still slower than SQLite then: GROUP BY and DISTINCT on large paged
-tables (grouping sorts; a hash aggregate would not), top-N over paged
-rows, and durable commits (since 0.99.2 faster; see above).
+## Benchmark results
 
-## Earlier overview
+One run of the complete benchmark, at 10,000 and 100,000 rows. Every
+engine ran from Python with keys drawn at random: SQLite in memory, on a
+read-only file and in WAL mode with `synchronous=FULL`, PostgreSQL and
+MariaDB over a local socket. Every answer was checked against the other
+engines. Times are medians.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/speedup-dark.svg">
+  <img src="images/speedup-light.svg" alt="How many times faster dsadb answers each kind of query than SQLite, PostgreSQL and MariaDB" width="820">
+</picture>
 
-`bench/complete.py --rows 10000` (92 cases: 78 reads, 7 writes, durable
-commits and the native C harness) runs DSADB in memory and as a live
-directory against SQLite in memory and in WAL mode (synchronous=FULL),
-PostgreSQL 16 and MariaDB 10.11 on a local socket, all through Python,
-every operation with keys drawn at random. DSADB was faster in all 264
-comparisons, and every result agreed across the engines; the geometric
-means of the median-latency ratios (1.4.0):
+How many times faster dsadb, in memory, answered: the geometric mean of the
+median-latency ratios per workload, at 100,000 rows.
 
-| DSADB against | reads (78 cases) | writes | durable commits | native C |
+| workload | queries | SQLite (in memory) | PostgreSQL | MariaDB |
 | --- | --- | --- | --- | --- |
-| SQLite | 4.9x | 1.75x | 2.25x | 8.3x |
-| PostgreSQL | 14.7x | 88x | 8.2x | |
-| MariaDB | 24.6x | 66x | 3.2x | |
+| Key lookups | 8 | 3.1x | 46.4x | 92.3x |
+| Scans and filters | 11 | 8.8x | 15.1x | 31.4x |
+| Joins | 9 | 7.3x | 5.1x | 40.8x |
+| Grouping | 8 | 24.8x | 8.7x | 21.8x |
+| Sorting and top-N | 7 | 5.3x | 4.7x | 10.0x |
+| DISTINCT | 4 | 2.4x | 1.9x | 4.1x |
+| Set operations | 4 | 4.0x | 4.3x | 9.5x |
+| Window functions | 5 | 4.7x | 2.2x | 3.6x |
+| Subqueries and CTEs | 10 | 31.7x | 14.4x | 39.1x |
+| String functions | 4 | 3.7x | 3.7x | 6.0x |
+| Full-text search | 8 | 1.9x | 26.1x | 90.2x |
+| Writes | 6 to 7 | 2.2x | 116x | 156x |
+| **all** | | 6.3x (faster in 83 of 84) | 11.4x (faster in 85 of 85) | 27.8x (faster in 84 of 84) |
 
-The reads include eight text searches, each engine with its own index
-(GIN, FTS5, FULLTEXT); the closest case is a phrase search (702 µs
-against SQLite's 822). A durable one-row commit took 61 µs (SQLite in
-WAL mode 107, PostgreSQL 129, MariaDB 123) and a 100-row transaction 143
-µs (411, 4,472, 732). Ratios move with the machine from run to run, and
-durable commits, which wait for fsync, move most (over the last seven
-releases the one-row commit took 48 to 88 µs against SQLite's 101 to
-170). The write ratios against the servers are lower than 1.3's (88x
-against PostgreSQL, 192x before) because writes now touch random rows
-rather than the same few. Over the server, against PostgreSQL
-with pgbench, see [A server](server.md#a-server-postgresqls-protocol-dsadb---serve).
+At 10,000 rows: SQLite 5.9x (faster in 84 of 84), PostgreSQL 12.4x
+(faster in 85 of 85), MariaDB 29.2x (faster in 84 of 84). The one loss at
+100,000 rows is deleting and reinserting a row: 26.4 µs against SQLite's
+23.1.
+
+### Durable commits
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/durable-dark.svg">
+  <img src="images/durable-light.svg" alt="Median latency of a one-row commit and of a 100-row transaction for dsadb, SQLite, PostgreSQL and MariaDB" width="820">
+</picture>
+
+| engine, synced at every commit | one-row commit | 100-row transaction |
+| --- | --- | --- |
+| dsadb, a live directory | 2.08 ms | 2.91 ms |
+| SQLite, WAL with `synchronous=FULL` | 4.38 ms | 5.84 ms |
+| PostgreSQL, `synchronous_commit`, `fsync` and `full_page_writes` on | 2.40 ms | 7.72 ms |
+| MariaDB, `innodb_flush_log_at_trx_commit=1`, `sync_binlog=1` | 1.93 ms | 11.25 ms |
+
+### From C
+
+The native harness calls each library directly, with no Python in
+between (10,000 rows):
+
+| query | dsadb | SQLite |
+| --- | --- | --- |
+| point lookup | 0.33 µs | 0.96 µs |
+| lookup of a missing key | 0.22 µs | 0.69 µs |
+| `COUNT(*)` | 0.76 µs | 1.67 µs |
+| full scan | 14.2 µs | 1,037 µs |
+| top-N | 55.4 µs | 2,118 µs |
+
+### Loading
+
+Rows per second, loading every table of the benchmark:
+
+| rows | dsadb | SQLite | PostgreSQL | MariaDB |
+| --- | --- | --- | --- | --- |
+| 10,000 | 169,144 | 376,513 | 94,488 | 18,982 |
+| 100,000 | 460,474 | 363,476 | 124,173 | 30,441 |
+
+### Reading a snapshot in place
+
+The paged snapshot reader queries a file without loading it. Against
+SQLite on a read-only file it was faster in 65 of 78 queries at 100,000 rows
+(1.4x on the geometric mean). It was slower at full-text search, at two
+EXISTS subqueries, a keyset page, a recursive query and a DISTINCT of
+concatenations, and at opening a file:
+98.6 ms against 0.54 ms, as it checks every page while it opens.
+
+### Several reader processes
+
+Operations per second with 1, 2 and 4 worker processes, 100,000 rows:
+
+| workload | dsadb (snapshot reader) | SQLite (file) | PostgreSQL | MariaDB |
+| --- | --- | --- | --- | --- |
+| point lookups | 41,419 / 81,143 / 79,421 | 49,119 / 73,874 / 83,095 | 4,779 / 10,302 / 13,234 | 2,846 / 5,792 / 5,581 |
+| mixed queries | 706 / 1,037 / 1,172 | 339 / 573 / 551 | 286 / 469 / 485 | 112 / 216 / 196 |
+
+### Scaling with workers
+
 The four-engine scaling benchmark measures throughput and p95 latency by
 worker count:
 
@@ -868,6 +911,6 @@ nix run .#benchmark-scaling -- --rows 1000 --operations 100 --workers 1 2 --repe
 ```
 
 It starts private PostgreSQL and MariaDB servers and prints the path to
-an HTML report. DSADB uses a live database for single-worker writes and a
+an HTML report. dsadb uses a live database for single-worker writes and a
 shared snapshot for parallel reads. For remote hosts, see the [network
 benchmark guide](../bench/network/README.md).

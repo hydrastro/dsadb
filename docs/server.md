@@ -2,7 +2,7 @@
 
 `dsadb --serve`: PostgreSQL's protocol, passwords, TLS, replication, backups and monitoring.
 
-The sections below were written as each feature landed and are kept in that order, oldest first. Measurements name the machine and, in parentheses, the release they were taken on.
+**On this page:** [A server: PostgreSQL's protocol (dsadb --serve)](#a-server-postgresqls-protocol-dsadb---serve) · [Passwords (SCRAM-SHA-256), psql's \d, and pg_stat_statements](#passwords-scram-sha-256-psqls-d-and-pg_stat_statements) · [TLS, and each connection's temporary tables](#tls-and-each-connections-temporary-tables) · [Operations: pg_stat_activity, cancelling, terminating, statement logs](#operations-pg_stat_activity-cancelling-terminating-statement-logs) · [Replication, hot standbys and point-in-time recovery](#replication-hot-standbys-and-point-in-time-recovery) · [Monitoring, rewinding an old primary, and incremental base backups](#monitoring-rewinding-an-old-primary-and-incremental-base-backups) · [Two-phase commit, parallel scans and logical replication](#two-phase-commit-parallel-scans-and-logical-replication)
 
 ## A server: PostgreSQL's protocol (`dsadb --serve`)
 
@@ -57,43 +57,32 @@ cache](performance.md#simple-queries-at-the-speed-of-prepared-ones-and-stores-th
 ([TLS](#tls-and-each-connections-temporary-tables)); without them an
 SSLRequest is answered N.
 
-pgbench against PostgreSQL 16 (1.10.0, its default scheduler, with
-pg_stat_statements on; both on this 2-core VM, pgbench there too with a
-thread per client, scale 1 freshly initialized, live and durable, the
-median of three 5 s runs, transactions per second):
+pgbench against PostgreSQL 16 (dsadb's default scheduler; pg_stat_statements
+on in both; pgbench on the same machine with a thread per client; scale 1,
+freshly initialized, durable; the median of three 5-second runs;
+transactions per second):
 
-| workload | clients | DSA DB | PostgreSQL 16 |
+| workload | clients | dsadb | PostgreSQL 16 |
 | --- | --- | --- | --- |
 | TPC-B (`BEGIN`, five statements, `END`) | 1 / 4 / 16 | 2,772 / 5,585 / 4,089 | 1,952 / 3,512 / 2,398 |
 | TPC-B, prepared (`-M prepared`) | 1 / 4 / 16 | 3,056 / 5,234 / 4,005 | 2,661 / 4,369 / 3,044 |
 | simple update (`-N`: no hot rows) | 1 / 4 / 16 | 4,093 / 7,578 / 10,948 | 3,370 / 7,945 / 7,847 |
 | select-only (`-S`) | 1 / 4 / 16 | 27,290 / 92,123 / 139,401 | 17,941 / 97,146 / 79,311 |
 
-1.9.0 ran TPC-B at 3,112 / 5,821 / 4,624 and select-only at 28,369 /
-90,266 / 133,758 the same morning, within the runs' spread of these.
+Under the other schedulers, with `--max-tries=1000`, TPC-B ran at 3,238 /
+5,603 / 4,707 adaptive and 3,158 / 3,006 / 1,418 optimistic: every
+transaction updates the one branch row, the case where optimistic
+concurrency loses ([schedulers](transactions.md#choose-your-scheduler-pessimistic-optimistic-or-adaptive)).
 
-TPC-B with `--max-tries=1000` under the other schedulers (1.9.0): adaptive
-3,238 / 5,603 / 4,707, optimistic 3,158 / 3,006 / 1,418 (every transaction
-updates the one branch row: [schedulers](transactions.md#choose-your-scheduler-pessimistic-optimistic-or-adaptive)).
-1.8.0 ran 2,901 / 5,262 / 3,564 on TPC-B, 27,619 / 85,499 / 122,358 on
-select-only.
-
-Two cells are PostgreSQL's, both with four clients (by 5%), where the machine's
-two cores are shared by pgbench's four threads and, on PostgreSQL's side,
-its four processes, while one thread serves every DSA DB connection and
-gets a smaller share (it spends most of its time in the kernel's reads
-and writes, one of each a transaction). Run again back to back they held:
-simple update 7,450 and 7,888 against 8,084 and 8,162, select-only 84,932
-and 86,202 against 95,950 and 94,870; 1.7.0 on the same database ran
-7,966 and 92,569 to 1.8.0's 7,622 and 90,547, within the runs' spread.
-With pgbench on two threads, the machine's cores: select-only 92,013 /
-167,689 with 4 / 16 clients against 53,723 / 77,180, simple update 7,719
-/ 11,156 against 9,694 / 8,628. pg_stat_statements cost nothing
-measurable (1.7.0: select-only with 4 / 16 clients 84,754 / 100,986 with
-it, 84,689 / 106,762 without). Serving connections on more than one core
-is on the [roadmap](roadmap.md). Before 1.5 a transaction block held
-the database through its client's round trips, and TPC-B with four
-clients lost (1.4.1: 2,658).
+PostgreSQL wins two cells, both with four clients and by about 5%: there
+pgbench's four threads and PostgreSQL's four processes share the machine,
+while one thread serves every dsadb connection (most of its time goes to
+the kernel's reads and writes, one of each a transaction). With pgbench on
+two threads, select-only ran at 92,013 / 167,689 with 4 / 16 clients
+against PostgreSQL's 53,723 / 77,180, and simple update at 7,719 / 11,156
+against 9,694 / 8,628. pg_stat_statements costs nothing measurable.
+Serving connections on more than one core is on the
+[roadmap](roadmap.md).
 
 ## Passwords (SCRAM-SHA-256), psql's `\d`, and pg_stat_statements
 
@@ -104,7 +93,7 @@ in unchanged, and the password never crosses the wire. `--auth password`
 takes it in the clear (over a Unix socket or a trusted network), `md5`
 asks for SCRAM as PostgreSQL's does, and `--auth-local METHOD` sets the
 Unix socket apart (say `trust` there, passwords over TCP). Without
-`--auth` the server trusts every connection as before, and says so when
+`--auth` the server trusts every connection, and says so when
 it listens on an address other than the loopback.
 
 Passwords belong to roles: `CREATE USER alice PASSWORD 'x'`, `CREATE ROLE
@@ -123,8 +112,8 @@ connect (28000). A wrong password, a role without one, a VALID UNTIL in
 the past and a name that is no role all fail alike (28P01, `password
 authentication failed`), and a connection that has not authenticated
 within a minute is closed. With trust, a name that is a role runs as that
-role and any other name as the owner, as before. TLS is not there yet: use
-SCRAM, or a socket, until it is.
+role and any other name as the owner. For encryption on the wire, see
+[TLS](#tls-and-each-connections-temporary-tables).
 
 psql's `\d` family works against the server: `\d`, `\dt[+]`, `\d table`
 (columns, types, defaults, indexes, check and foreign-key constraints,
@@ -168,7 +157,7 @@ finds OpenSSL, and in the Nix flake) and goes on in TLS 1.2 or later;
 socket's. Writes and reads go through OpenSSL without blocking, in the
 same loop as the rest; a connection that does not ask stays in the clear.
 
-Each connection's temporary tables are now its own, as PostgreSQL's: in
+Each connection's temporary tables are its own, as PostgreSQL's: in
 the namespace `pg_temp_<n>`, which unqualified names search first and
 `pg_temp.name` names; two connections each have their own `t`, beside a
 permanent `t` they hide, and the tables (with their sequences) go when
@@ -200,7 +189,7 @@ the view has the running session's row.
 
 A cancel works as PostgreSQL's does. psql's Ctrl-C and drivers' `cancel()`
 send a CancelRequest on a connection of their own, matched by pid and
-secret key (now read from `/dev/urandom`). The running statement stops
+secret key (read from `/dev/urandom`). The running statement stops
 with 57014 `canceling statement due to user request`: every 16384 steps it
 checks for a cancel and for new connections, which costs nothing
 measurable. A statement waiting for a lock fails the same way, and inside
@@ -219,7 +208,7 @@ classes them) are session settings. They can be set per connection,
 in libpq's `options` (`-c log_statement=mod`) or for the server
 (`--set`). Lines go to the server's standard error in PostgreSQL's
 default format, so log analyzers read them:
-`2026-12-14 10:41:55.253 UTC [7] LOG:  duration: 312.044 ms  statement: SELECT ...`.
+`2025-06-01 10:41:55.253 UTC [7] LOG:  duration: 312.044 ms  statement: SELECT ...`.
 
 ## Replication, hot standbys and point-in-time recovery
 
@@ -233,7 +222,7 @@ dsadb --database /srv/east --serve --port 5433 \
 # A base backup, and a copy brought to a moment from the archive.
 dsadb --base-backup /backups/monday --replica-of "host=main.lan user=dsadb password=secret"
 cp -r /backups/monday /srv/restored
-dsadb --database /srv/restored --recover-from /srv/archive --recovery-target-time '2026-12-14 10:41:55+00'
+dsadb --database /srv/restored --recover-from /srv/archive --recovery-target-time '2025-06-01 10:41:55+00'
 ```
 
 ```sql
@@ -348,14 +337,13 @@ everything here is built on those records:
 `pg_stat_activity` lists walsenders with `backend_type = 'walsender'`.
 Capturing the stream costs nothing measurable: pgbench TPC-B and
 select-only (one client, six interleaved rounds, alternating which goes
-first) ran within noise of 1.13, at ratios 0.99 and 1.01. The protocol is
+first) ran within noise of a build without it, at ratios 0.99 and 1.01. The protocol is
 PostgreSQL's (`IDENTIFY_SYSTEM`, `BASE_BACKUP`, `START_REPLICATION SERIAL
 n` or `X/Y`, CopyBoth, standby status updates), but the records are this
-engine's. So `pg_basebackup` and PostgreSQL standbys cannot follow a DSA DB
-primary, and the replicas must be DSA DB servers. A replica's `on` waits for
+engine's. So `pg_basebackup` and PostgreSQL standbys cannot follow a dsadb
+primary, and the replicas must be dsadb servers. A replica's `on` waits for
 the applying, as it keeps no log of its own; for commits that must not wait
-on a standby's long transactions, use `remote_write`. A store compacted by
-1.14 (its images carry the serial) cannot be opened by 1.13 or earlier.
+on a standby's long transactions, use `remote_write`.
 
 ## Monitoring, rewinding an old primary, and incremental base backups
 
@@ -401,8 +389,7 @@ PostgreSQL 16's columns, and the engine keeps the counters behind them:
 - `pg_stat_wal` (records, bytes, writes, syncs and their time) and
   `pg_stat_bgwriter` (checkpoints, their time and pages).
 - `pg_replication_slots` and `pg_stat_user_functions` exist and are empty;
-  `pg_prepared_xacts` lists two-phase commit's prepared transactions
-  (1.16).
+  `pg_prepared_xacts` lists two-phase commit's prepared transactions.
 - Functions: `pg_database_size`, `pg_postmaster_start_time`,
   `pg_conf_load_time`, `txid_current`/`pg_current_xact_id` and their
   `_if_assigned` forms, `pg_stat_reset`, `pg_stat_reset_shared` (`bgwriter`,
@@ -419,11 +406,8 @@ privilege>` unless the viewer is the owner, a member of that role or
 holds `pg_read_all_stats`. Names beginning `pg_` are reserved, and the
 predefined roles cannot be dropped (42939). The queries postgres_exporter
 runs by default all answer; the server tests run them as a `pg_monitor`
-member. The counters cost little. Against 1.14, pgbench with one client
-over twelve interleaved rounds ran TPC-B at 1.01x and select-only at
-0.98x, inside the rounds' spread of about 10%. The embedded benchmark
-again lost none of its 44 comparisons with SQLite; a durable one-row
-commit took 54 µs against SQLite WAL's 126 µs.
+member. The counters cost little: pgbench and the embedded benchmark ran
+within their rounds' spread with them.
 
 **Rewinding an old primary** (`pg_rewind`'s job). After a replica is
 promoted, the old primary usually holds commits the replica never
@@ -442,7 +426,7 @@ nothing, because the store is itself the log. But a store compacted
 after the fork (VACUUM, or its own compaction) no longer holds the
 commits before it separately. It is refused with that reason, as is a
 store of an unrelated history, and must be made again from a base
-backup. A replica turned away for having changes past the fork now says
+backup. A replica turned away for having changes past the fork says
 so and names `--rewind-from`.
 
 **Incremental base backups.** A live store only grows at its end between
@@ -482,11 +466,10 @@ incremental backup to a new directory, to be combined with
   zone, as PostgreSQL does (`now() - pg_postmaster_start_time()`). Date-only
   literals take a zone: `'1970-01-01Z'`, `'1970-01-01+02'`,
   `'1970-01-01 Europe/Rome'`.
-- Two-phase commit answered as PostgreSQL does with
-  `max_prepared_transactions` 0: `PREPARE TRANSACTION` failed with 55000,
-  and `COMMIT PREPARED` and `ROLLBACK PREPARED` found no such
-  transaction (42704). 1.16 implements it (see above); 0 is still the
-  default.
+- Two-phase commit with `max_prepared_transactions` 0, the default,
+  answers as PostgreSQL's does: `PREPARE TRANSACTION` fails with 55000,
+  and `COMMIT PREPARED` and `ROLLBACK PREPARED` find no such transaction
+  (42704). See [below](#two-phase-commit-parallel-scans-and-logical-replication).
 
 ## Two-phase commit, parallel scans and logical replication
 
@@ -560,7 +543,7 @@ up, exactly as with one thread.
   went from 66 to 25 ms, `v + g > 99000` from 71 to 33 ms, and a filtered
   COUNT/MIN/MAX from 23 to 14 ms.
 
-**Logical replication** between DSA DB servers, both writable.
+**Logical replication** between dsadb servers, both writable.
 - `CREATE PUBLICATION name [FOR TABLE a, b | FOR ALL TABLES]`, `ALTER
   PUBLICATION name ADD | DROP | SET TABLE ...` and `DROP PUBLICATION [IF
   EXISTS]`.
@@ -594,13 +577,4 @@ engine's own (no `pgoutput`), triggers fire on applied changes, and the
 first copy goes as one record (at most 64 MiB). A subscriber that falls
 behind across a publisher's restart needs the publisher's `--archive`.
 
-Stores with prepared commits or publications carry new record kinds, so
-1.15 cannot open them.
-
-Where they are not used, the new paths cost nothing measurable. Against
-1.15, pgbench with one
-client over six interleaved rounds ran TPC-B at 1.05x and select-only at
-1.01x, inside the rounds' spread of about 10%. The embedded benchmark
-(10,000 rows, below `min_parallel_rows`) lost none of its 44 comparisons
-with SQLite; a durable one-row commit took 51 µs against SQLite WAL's
-107 µs.
+Where they are not used, these paths cost nothing measurable.
