@@ -1,15 +1,44 @@
-# dsadb
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+    <img src="docs/images/logo-light.svg" alt="dsadb" width="296">
+  </picture>
+</p>
 
-An embedded relational database in strict C89, built on
-[dsa](https://github.com/hydrastro/dsa). One library keeps a database in
-memory or durably in a directory (write-ahead log, pages, checkpoints),
-spills past memory into a buffer pool, and speaks most of SQL:2023's
-relational language. The same library is a command-line tool, a Python
-module, and a server that PostgreSQL's clients connect to.
+<p align="center">
+  <b>An embedded relational database in strict C89, built on <a href="https://github.com/hydrastro/dsa">dsa</a>.</b><br>
+  In memory or durable on disk, larger than memory when it has to be,<br>
+  fluent in SQL:2023 and in PostgreSQL's wire protocol.
+</p>
 
-> **Status:** young (the first commit is from December 2026) and not yet
-> proven in production. The test suites are extensive (see
-> [Tests](#tests)); keep another copy of data you cannot lose.
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#what-is-in-it">Features</a> ·
+  <a href="#performance">Performance</a> ·
+  <a href="#documentation">Documentation</a>
+</p>
+
+<p align="center">
+  <img src="docs/images/psql.gif" alt="psql connected to dsadb: a table created, a million rows inserted, grouped with a window function and looked up by key" width="820">
+</p>
+
+## Why dsadb
+
+- **Fast.** Queries compile to bytecode that runs over dsa's hash maps, trees
+  and vectors. In the complete benchmark it answers faster than SQLite in 83
+  of 84 queries, and than PostgreSQL and MariaDB in every one.
+- **Durable.** A live database is a directory: a write-ahead log synced at
+  every commit, checkpoints, a store that compacts itself, and recovery that
+  is tested by crashing it.
+- **Larger than memory.** Past its memory limit, rows move to a heap file
+  that a buffer pool caches under LRU, FIFO, CLOCK or SIEVE.
+- **Fluent.** Most of SQL:2023's relational language, from window functions
+  and recursive queries to MATCH_RECOGNIZE, temporal tables and SQL/PSM.
+- **Speaks PostgreSQL.** psql, libpq, psycopg, JDBC and pgbench connect to
+  `dsadb --serve`; PostgreSQL's and MySQL's dumps load as they are written.
+- **Tunable to the bone.** Every trade-off is a setting: seven hash maps and
+  seven ordered structures to choose from, and pessimistic, optimistic or
+  adaptive concurrency control per session.
 
 ## Quick start
 
@@ -28,112 +57,82 @@ make deps && make -j4
                   INSERT INTO t VALUES (1, 'ann'); SELECT * FROM t"
 ```
 
-A durable database is a directory; every commit is synced:
+A durable database is a directory, and every commit is synced:
 
 ```sh
-./build/dsadb --database shopdb < shop.sql            # create it from a dump (PostgreSQL's and MySQL's load too)
+./build/dsadb --database shopdb < shop.sql                # load a dump (PostgreSQL's and MySQL's too)
 ./build/dsadb --database shopdb -e "SELECT count(*) FROM orders"
-./build/dsadb --database big --memory-limit 8GB --buffer-pool 2GB < load.sql   # larger than memory
 ```
 
-As a server, for psql, libpq, psycopg, JDBC and pgbench:
+Serve it to PostgreSQL's clients:
 
 ```sh
 ./build/dsadb --database shopdb --serve --port 5433
-psql -h 127.0.0.1 -p 5433 -c "SELECT count(*) FROM orders"
+psql -h localhost -p 5433 shopdb
 ```
 
-From Python (`make python`, or `nix build .#dsadb-python`):
+Or embed it: link `libdsadb` from C ([examples/embedded.c](examples/embedded.c),
+[include/db.h](include/db.h)), or import the Python module (`make python`, or
+`nix build .#dsadb-python`):
 
-```python
-import dsadb
-db = dsadb.connect(live="shopdb")                 # or dsadb.connect() for one in memory
-db.execute("INSERT INTO t VALUES (?, ?)", (2, "bo"))
-print(db.execute("SELECT * FROM t WHERE id > ?", (1,)))
-```
-
-From C, link `libdsadb` and follow [examples/embedded.c](examples/embedded.c);
-the API is [include/db.h](include/db.h) and the guide is
-[docs/embedding.md](docs/embedding.md).
+<p align="center">
+  <img src="docs/images/python.gif" alt="Python: a million rows of about 200 MB loaded into a database limited to 64 MB of memory, then counted and looked up" width="820">
+</p>
 
 ## What is in it
 
-**Storage** ([docs/storage.md](docs/storage.md))
-- In memory, or durable in a live directory: write-ahead log, checkpoints,
-  small commits sharing pages, a store that compacts itself. Snapshots as
-  single files, read in place or loaded.
-- A buffer pool for data larger than memory: rows leave for a heap file
-  that DSA's pager caches under LRU, FIFO, CLOCK or SIEVE.
-- SQL dumps, `COPY`, `LOAD DATA` and `INTO OUTFILE`.
-
-**Transactions** ([docs/transactions.md](docs/transactions.md))
-- READ COMMITTED, REPEATABLE READ (snapshot isolation) and SERIALIZABLE
-  (serializable snapshot isolation), all beside other sessions.
-- Pessimistic, optimistic or adaptive concurrency control, chosen per
-  session; deadlocks detected, or avoided with NO_WAIT, WAIT-DIE or
-  WOUND-WAIT.
-- Row locks, advisory locks, two-phase commit, transactional DDL.
-
-**SQL** ([docs/sql.md](docs/sql.md))
-- Window functions, recursive queries with SEARCH and CYCLE, MERGE,
-  LATERAL, grouping sets, MATCH_RECOGNIZE, delta tables.
-- System-versioned and application-time tables, assertions, domains,
-  triggers (INSTEAD OF too), SQL/PSM functions and procedures, cursors,
-  sequences, generated columns, arrays and multisets, collations, named
-  time zones, regular expressions.
-- Full-text search, vectors, spatial functions, partitioned tables,
-  materialized views, foreign tables, roles, privileges and row-level
-  security.
-
-**Compatibility** ([docs/compatibility.md](docs/compatibility.md))
-- PostgreSQL's protocol, `pg_catalog`, `information_schema` and psql's
-  `\d`; PostgreSQL's and MySQL's dumps load as they are written.
-- Syntax and functions from PostgreSQL, MySQL, Oracle (CONNECT BY,
-  PIVOT, format models) and others.
-
-**Server and operations** ([docs/server.md](docs/server.md))
-- `dsadb --serve`: SCRAM-SHA-256 passwords, TLS, group commit.
-- Streaming replication with hot and synchronous standbys, archiving and
-  point-in-time recovery, incremental base backups, rewinding an old
-  primary, logical replication.
-- `pg_stat_activity`, `pg_stat_statements`, cancelling and terminating,
-  statement logs.
-
-**Performance and tuning** ([docs/performance.md](docs/performance.md))
-- What the engine trades off is a setting (`SET synchronous_commit`,
-  `concurrency_control`, `join_collapse_limit`, ...); a build changes any
-  default with `-DDSADB_DEFAULT_<NAME>=value`.
-- Choose the structures: seven of DSA's hash maps for joins, grouping,
-  DISTINCT and keys; a sorted array or one of six of DSA's trees for each
-  index's ordered view.
-- A cost-based join order from statistics, bitmap OR scans, column
-  mirrors for aggregates, parallel scans, simple queries at the speed of
-  prepared ones.
+| Area | What you get |
+| --- | --- |
+| **Storage** | In memory, or durable in a live directory: write-ahead log, checkpoints, small commits sharing pages, compaction. Snapshots as single files, queried in place or loaded. A buffer pool for data larger than memory. SQL dumps, `COPY`, `LOAD DATA`, `INTO OUTFILE`. [More](docs/storage.md) |
+| **Transactions** | READ COMMITTED, REPEATABLE READ (snapshot isolation) and SERIALIZABLE (serializable snapshot isolation), all beside other sessions. Pessimistic, optimistic or adaptive concurrency control; deadlocks detected, or avoided with NO_WAIT, WAIT-DIE or WOUND-WAIT. Row and advisory locks, two-phase commit, transactional DDL. [More](docs/transactions.md) |
+| **SQL** | Window functions, recursive queries with SEARCH and CYCLE, MERGE, LATERAL, grouping sets, MATCH_RECOGNIZE, delta tables. System-versioned and application-time tables, assertions, domains, triggers, SQL/PSM functions and procedures, cursors, sequences, generated columns, arrays and multisets, collations, named time zones, regular expressions. Full-text search, vectors, spatial functions, partitioned tables, materialized views, foreign tables, roles, privileges and row-level security. [More](docs/sql.md) |
+| **Compatibility** | PostgreSQL's protocol, `pg_catalog`, `information_schema` and psql's `\d`. PostgreSQL's and MySQL's dumps; syntax and functions from PostgreSQL, MySQL, Oracle (CONNECT BY, PIVOT, format models) and others. [More](docs/compatibility.md) |
+| **Server** | SCRAM-SHA-256 passwords, TLS, group commit. Streaming replication with hot and synchronous standbys, archiving and point-in-time recovery, incremental base backups, rewinding an old primary, logical replication. `pg_stat_activity`, `pg_stat_statements`, cancelling and terminating, statement logs. [More](docs/server.md) |
+| **Tuning** | Runtime settings for what the engine trades off, and build-time defaults for all of them (`-DDSADB_DEFAULT_<NAME>=value`). A cost-based join order from statistics, bitmap OR scans, column mirrors for aggregates, parallel scans, simple queries at the speed of prepared ones. [More](docs/performance.md) |
 
 ## Performance
 
-On a 2-core VM in December 2026, through the Python module, with keys
-drawn at random from 10,000 rows, against SQLite in memory and, for
-durable commits, in WAL mode with `synchronous=FULL` (medians):
+The complete benchmark (`nix run .#benchmark-complete`) runs each kind of
+query with keys drawn at random against SQLite, PostgreSQL and MariaDB, all
+from Python, and checks that every engine returns the same answers. On
+100,000 rows, dsadb in memory was faster than SQLite in memory in 83 of 84
+queries (6.3 times on the geometric mean), than PostgreSQL in all 85 (11.4
+times) and than MariaDB in all 84 (27.8 times). PostgreSQL and MariaDB answer
+over a local socket, so part of their gap is the round trip.
 
-| operation | dsadb | SQLite |
-| --- | --- | --- |
-| point lookup | 0.5 µs | 1.0 µs |
-| 100-row range | 11 µs | 20 µs |
-| primary-key join | 0.6 µs | 1.2 µs |
-| durable one-row commit | 43 to 58 µs | 106 to 121 µs |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/speedup-dark.svg">
+  <img src="docs/images/speedup-light.svg" alt="How many times faster dsadb answers each kind of query than SQLite, PostgreSQL and MariaDB" width="820">
+</picture>
 
-Over the benchmark's 44 such comparisons dsadb was faster in all of them
-in one run, and in all but one (within noise) in another. Past memory, on
-400,000 rows of 300 bytes with a 64 MB limit and a 16 MB buffer pool
-(SQLite with a 16 MB page cache), random lookups ran even (3.9 µs against
-3.8), lookups of a hot 1% twice as fast (1.0 against 2.1), and the load
-and full scans slower (1.5 s against 0.5, 0.18 s against 0.13).
+Synced to disk at every commit, a 100-row transaction took 2.9 ms, about half
+of SQLite's time in WAL mode and well under PostgreSQL's and MariaDB's; a
+one-row commit took 2.1 ms, between MariaDB's 1.9 and PostgreSQL's 2.4.
 
-Figures move with the machine. The benchmarks, against PostgreSQL and
-MariaDB too, and every earlier measurement are in
-[docs/performance.md](docs/performance.md); pgbench against PostgreSQL is
-in [docs/server.md](docs/server.md).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/durable-dark.svg">
+  <img src="docs/images/durable-light.svg" alt="Median latency of a one-row commit and of a 100-row transaction for dsadb, SQLite, PostgreSQL and MariaDB" width="820">
+</picture>
+
+The numbers behind the charts, the C benchmark and the other measurements
+are in [docs/performance.md](docs/performance.md#benchmark-results).
+
+## Documentation
+
+| Guide | What it covers |
+| --- | --- |
+| [Building](docs/building.md) | Nix and Make builds, the demos, snapshots |
+| [SQL](docs/sql.md) | the language, statement by statement |
+| [Compatibility](docs/compatibility.md) | PostgreSQL's, MySQL's and other engines' SQL, drivers and tools |
+| [Transactions](docs/transactions.md) | isolation levels, schedulers, locks |
+| [Storage](docs/storage.md) | live directories, snapshots, the buffer pool, dumps |
+| [Server](docs/server.md) | the server, replication, backups, monitoring |
+| [Performance](docs/performance.md) | settings, structures, the optimizer, benchmarks |
+| [Embedding](docs/embedding.md) | the C API, Python, SQL/CLI, how dsa is used |
+| [Tests](docs/testing.md) | the test suites |
+| [Architecture](docs/architecture.md) | the modules and their boundaries |
+| [Formats](docs/live-storage.md) | the live directory and the [snapshot format](docs/snapshot-format.md) |
+| [Roadmap](docs/roadmap.md) | what is still open |
 
 ## Tests
 
@@ -145,24 +144,7 @@ make test-torture          # again, with every row evicted at every statement
 nix flake check            # the Nix build, which runs make test test-differential
 ```
 
-What each suite covers is in [docs/testing.md](docs/testing.md).
-
-## Documentation
-
-| guide | what it covers |
-| --- | --- |
-| [docs/building.md](docs/building.md) | Nix and Make builds, the demos, snapshots |
-| [docs/sql.md](docs/sql.md) | the SQL language |
-| [docs/compatibility.md](docs/compatibility.md) | PostgreSQL's, MySQL's and other engines' SQL, drivers and tools |
-| [docs/transactions.md](docs/transactions.md) | isolation levels, schedulers, locks |
-| [docs/storage.md](docs/storage.md) | live directories, snapshots, the buffer pool, dumps |
-| [docs/server.md](docs/server.md) | the server, replication, backups, monitoring |
-| [docs/performance.md](docs/performance.md) | settings, structures, the optimizer, benchmarks |
-| [docs/embedding.md](docs/embedding.md) | the C API, Python, SQL/CLI, how DSA is used |
-| [docs/testing.md](docs/testing.md) | the test suites |
-| [docs/architecture.md](docs/architecture.md) | the modules and their boundaries |
-| [docs/live-storage.md](docs/live-storage.md), [docs/snapshot-format.md](docs/snapshot-format.md) | the on-disk formats |
-| [docs/roadmap.md](docs/roadmap.md) | what is still open |
+[docs/testing.md](docs/testing.md) says what each suite covers.
 
 ## Layout
 

@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="280" viewBox="0 0 820 280" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Durable commits: median latency, lower is better</title>
+<desc id="d">One-row commit: dsadb 2.08 ms, SQLite (WAL) 4.38 ms, PostgreSQL 2.40 ms, MariaDB 1.93 ms; 100-row transaction: dsadb 2.91 ms, SQLite (WAL) 5.84 ms, PostgreSQL 7.72 ms, MariaDB 11.25 ms.</desc>
+<text x="24.0" y="30.0" font-size="18" fill="#efefef" text-anchor="start" font-weight="600" dominant-baseline="middle">Durable commits</text>
+<text x="24.0" y="54.0" font-size="13" fill="#9c9c9c" text-anchor="start" font-weight="400" dominant-baseline="middle">Median latency in milliseconds, synced to disk at every commit; lower is better</text>
+<text x="24.0" y="84.0" font-size="14" fill="#efefef" text-anchor="start" font-weight="600" dominant-baseline="middle">One-row commit</text>
+<line x1="136.0" y1="98" x2="136.0" y2="234" stroke="#484f58" stroke-width="1"/>
+<path d="M136.0 104.0 h83.3 a4 4 0 0 1 4 4 v14.0 a4 4 0 0 1 -4 4 h-83.3 z" fill="#338ced"/>
+<text x="126.0" y="115.0" font-size="13" fill="#efefef" text-anchor="end" font-weight="600" dominant-baseline="middle">dsadb</text>
+<text x="231.3" y="115.0" font-size="12" fill="#9c9c9c" text-anchor="start" font-weight="400" dominant-baseline="middle">2.08 ms</text>
+<path d="M136.0 138.0 h180.0 a4 4 0 0 1 4 4 v14.0 a4 4 0 0 1 -4 4 h-180.0 z" fill="#484f58"/>
+<text x="126.0" y="149.0" font-size="13" fill="#efefef" text-anchor="end" font-weight="400" dominant-baseline="middle">SQLite (WAL)</text>
+<text x="328.0" y="149.0" font-size="12" fill="#9c9c9c" text-anchor="start" font-weight="400" dominant-baseline="middle">4.38 ms</text>
+<path d="M136.0 172.0 h97.0 a4 4 0 0 1 4 4 v14.0 a4 4 0 0 1 -4 4 h-97.0 z" fill="#484f58"/>
+<text x="126.0" y="183.0" font-size="13" fill="#efefef" text-anchor="end" font-weight="400" dominant-baseline="middle">PostgreSQL</text>
+<text x="245.0" y="183.0" font-size="12" fill="#9c9c9c" text-anchor="start" font-weight="400" dominant-baseline="middle">2.40 ms</text>
+<path d="M136.0 206.0 h77.2 a4 4 0 0 1 4 4 v14.0 a4 4 0 0 1 -4 4 h-77.2 z" fill="#484f58"/>
+<text x="126.0" y="217.0" font-size="13" fill="#efefef" text-anchor="end" font-weight="400" dominant-baseline="middle">MariaDB</text>
+<text x="225.2" y="217.0" font-size="12" fill="#9c9c9c" text-anchor="start" font-weight="400" dominant-baseline="middle">1.93 ms</text>
+<text x="444.0" y="84.0" font-size="14" fill="#efefef" text-anchor="start" font-weight="600" dominant-baseline="middle">100-row transaction</text>
+<line x1="556.0" y1="98" x2="556.0" y2="234" stroke="#484f58" stroke-width="1"/>
+<path d="M556.0 104.0 h43.5 a4 4 0 0 1 4 4 v14.0 a4 4 0 0 1 -4 4 h-43.5 z" fill="#338ced"/>
+<text x="546.0" y="115.0" font-size="13" fill="#efefef" text-anchor="end" font-weight="600" dominant-baseline="middle">dsadb</text>
+<text x="611.5" y="115.0" font-size="12" fill="#9c9c9c" text-anchor="start" font-weight="400" dominant-baseline="middle">2.91 ms</text>
+<path d="M556.0 138.0 h91.5 a4 4 0 0 1 4 4 v14.0 a4 4 0 0 1 -4 4 h-91.5 z" fill="#484f58"/>
+<text x="546.0" y="149.0" font-size="13" fill="#efefef" text-anchor="end" font-weight="400" dominant-baseline="middle">SQLite (WAL)</text>
+<text x="659.5" y="149.0" font-size="12" fill="#9c9c9c" text-anchor="start" font-weight="400" dominant-baseline="middle">5.84 ms</text>
+<path d="M556.0 172.0 h122.3 a4 4 0 0 1 4 4 v14.0 a4 4 0 0 1 -4 4 h-122.3 z" fill="#484f58"/>
+<text x="546.0" y="183.0" font-size="13" fill="#efefef" text-anchor="end" font-weight="400" dominant-baseline="middle">PostgreSQL</text>
+<text x="690.3" y="183.0" font-size="12" fill="#9c9c9c" text-anchor="start" font-weight="400" dominant-baseline="middle">7.72 ms</text>
+<path d="M556.0 206.0 h180.0 a4 4 0 0 1 4 4 v14.0 a4 4 0 0 1 -4 4 h-180.0 z" fill="#484f58"/>
+<text x="546.0" y="217.0" font-size="13" fill="#efefef" text-anchor="end" font-weight="400" dominant-baseline="middle">MariaDB</text>
+<text x="748.0" y="217.0" font-size="12" fill="#9c9c9c" text-anchor="start" font-weight="400" dominant-baseline="middle">11.3 ms</text>
+</svg>

@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="604" viewBox="0 0 820 604" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">How many times faster dsadb answers each kind of query</title>
+<desc id="d">Geometric mean of the median-latency ratio per workload at 100,000 rows: Writes: SQLite, in memory 2.2x, PostgreSQL 116.2x, MariaDB 155.8x; Subqueries and CTEs: SQLite, in memory 31.7x, PostgreSQL 14.4x, MariaDB 39.1x; Key lookups: SQLite, in memory 3.1x, PostgreSQL 46.4x, MariaDB 92.3x; Grouping: SQLite, in memory 24.8x, PostgreSQL 8.7x, MariaDB 21.8x; Full-text search: SQLite, in memory 1.9x, PostgreSQL 26.1x, MariaDB 90.2x; Scans and filters: SQLite, in memory 8.8x, PostgreSQL 15.1x, MariaDB 31.4x; Joins: SQLite, in memory 7.3x, PostgreSQL 5.1x, MariaDB 40.8x; Sorting and top-N: SQLite, in memory 5.3x, PostgreSQL 4.7x, MariaDB 10.0x; Set operations: SQLite, in memory 4.0x, PostgreSQL 4.3x, MariaDB 9.5x; String functions: SQLite, in memory 3.7x, PostgreSQL 3.7x, MariaDB 6.0x; Window functions: SQLite, in memory 4.7x, PostgreSQL 2.2x, MariaDB 3.6x; DISTINCT: SQLite, in memory 2.4x, PostgreSQL 1.9x, MariaDB 4.1x.</desc>
+<text x="24.0" y="30.0" font-size="18" fill="#191919" text-anchor="start" font-weight="600" dominant-baseline="middle">How many times faster dsadb answers</text>
+<text x="24.0" y="54.0" font-size="13" fill="#666666" text-anchor="start" font-weight="400" dominant-baseline="middle">Median latency of each engine divided by dsadb’s, geometric mean per workload, 100,000 rows, random keys</text>
+<circle cx="29.0" cy="82" r="5" fill="#257de0"/>
+<text x="40.0" y="82.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400" dominant-baseline="middle">SQLite, in memory</text>
+<circle cx="215.0" cy="82" r="5" fill="#f47230"/>
+<text x="226.0" y="82.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400" dominant-baseline="middle">PostgreSQL</text>
+<circle cx="345.0" cy="82" r="5" fill="#00b894"/>
+<text x="356.0" y="82.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400" dominant-baseline="middle">MariaDB</text>
+<line x1="212.2" y1="116" x2="212.2" y2="537.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="212.2" y="553.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400" dominant-baseline="middle">1x</text>
+<line x1="281.2" y1="116" x2="281.2" y2="537.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="281.2" y="553.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400" dominant-baseline="middle">2x</text>
+<line x1="372.4" y1="116" x2="372.4" y2="537.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="372.4" y="553.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400" dominant-baseline="middle">5x</text>
+<line x1="441.4" y1="116" x2="441.4" y2="537.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="441.4" y="553.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400" dominant-baseline="middle">10x</text>
+<line x1="510.4" y1="116" x2="510.4" y2="537.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="510.4" y="553.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400" dominant-baseline="middle">20x</text>
+<line x1="601.6" y1="116" x2="601.6" y2="537.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="601.6" y="553.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400" dominant-baseline="middle">50x</text>
+<line x1="670.6" y1="116" x2="670.6" y2="537.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="670.6" y="553.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400" dominant-baseline="middle">100x</text>
+<line x1="739.6" y1="116" x2="739.6" y2="537.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="739.6" y="553.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400" dominant-baseline="middle">200x</text>
+<line x1="212.2" y1="116" x2="212.2" y2="537.0" stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="206.2" y="108.0" font-size="12" fill="#666666" text-anchor="end" font-weight="400" dominant-baseline="middle">as fast</text>
+<text x="485.0" y="575.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400" dominant-baseline="middle">times faster than the other engine (log scale)</text>
+<line x1="289.6" y1="132.0" x2="714.8" y2="132.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="174.0" y="132.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400" dominant-baseline="middle">Writes</text>
+<circle cx="289.6" cy="132.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="685.6" cy="132.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="714.8" cy="132.0" r="5.5" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<line x1="477.5" y1="166.0" x2="577.3" y2="166.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="174.0" y="166.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400" dominant-baseline="middle">Subqueries and CTEs</text>
+<circle cx="556.3" cy="166.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="477.5" cy="166.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="577.3" cy="166.0" r="5.5" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<line x1="325.2" y1="200.0" x2="662.7" y2="200.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="174.0" y="200.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400" dominant-baseline="middle">Key lookups</text>
+<circle cx="325.2" cy="200.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="594.3" cy="200.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="662.7" cy="200.0" r="5.5" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<line x1="427.4" y1="234.0" x2="531.8" y2="234.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="174.0" y="234.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400" dominant-baseline="middle">Grouping</text>
+<circle cx="531.8" cy="234.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="427.4" cy="234.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="518.8" cy="234.0" r="5.5" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<line x1="277.3" y1="268.0" x2="660.3" y2="268.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="174.0" y="268.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400" dominant-baseline="middle">Full-text search</text>
+<circle cx="277.3" cy="268.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="536.9" cy="268.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="660.3" cy="268.0" r="5.5" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<line x1="429.2" y1="302.0" x2="555.3" y2="302.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="174.0" y="302.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400" dominant-baseline="middle">Scans and filters</text>
+<circle cx="429.2" cy="302.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="482.6" cy="302.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="555.3" cy="302.0" r="5.5" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<line x1="374.3" y1="336.0" x2="581.4" y2="336.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="174.0" y="336.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400" dominant-baseline="middle">Joins</text>
+<circle cx="410.2" cy="336.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="374.3" cy="336.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="581.4" cy="336.0" r="5.5" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<line x1="366.6" y1="370.0" x2="441.0" y2="370.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="174.0" y="370.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400" dominant-baseline="middle">Sorting and top-N</text>
+<circle cx="379.1" cy="370.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="366.6" cy="370.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="441.0" cy="370.0" r="5.5" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<line x1="350.5" y1="404.0" x2="436.2" y2="404.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="174.0" y="404.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400" dominant-baseline="middle">Set operations</text>
+<circle cx="350.5" cy="399.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="356.8" cy="409.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="436.2" cy="404.0" r="5.5" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<line x1="341.9" y1="438.0" x2="390.6" y2="438.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="174.0" y="438.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400" dominant-baseline="middle">String functions</text>
+<circle cx="343.7" cy="433.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="341.9" cy="443.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="390.6" cy="438.0" r="5.5" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<line x1="291.9" y1="472.0" x2="365.8" y2="472.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="174.0" y="472.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400" dominant-baseline="middle">Window functions</text>
+<circle cx="365.8" cy="472.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="291.9" cy="472.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="339.9" cy="472.0" r="5.5" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<line x1="277.1" y1="506.0" x2="351.8" y2="506.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="174.0" y="506.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400" dominant-baseline="middle">DISTINCT</text>
+<circle cx="297.5" cy="506.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="277.1" cy="506.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="351.8" cy="506.0" r="5.5" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+</svg>
