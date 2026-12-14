@@ -173,11 +173,42 @@ static void destroy_rows(db_t *db, db_table_t *t)
     t->row_room = t->row_block_bytes = 0;
 }
 
+/* A session's temporary namespace, pg_temp_<temp_id>: its tables (and
+ * their sequences and triggers, named there too) leave the catalog; each
+ * goes once no statement holds it. */
+void db_drop_temporary(db_t *db, unsigned long temp_id)
+{
+    char prefix[48];
+    size_t n, cursor, count, i;
+    const void *key;
+    void *value;
+    db_table_t *found[64];
+    if (!temp_id) return;
+    sprintf(prefix, "pg_temp_%lu.", temp_id);
+    n = strlen(prefix);
+    do {
+        count = 0;
+        cursor = 0;
+        while (count < 64 && ds_rh_map_next(&db->catalog, &cursor, &key, &value))
+            if (!strncmp(*(const char *const *)key, prefix, n)) found[count++] = *(db_table_t **)value;
+        for (i = 0; i < count; i++) {
+            db_table_t *t;
+            t = found[i];
+            ds_rh_map_remove(&db->catalog, &t->name, NULL);
+            (void)db_auth_rename(db, t->name, NULL, NULL);
+            db_clear_error(db);
+            t->detached = 1;
+            if (!t->plan_refs) db_table_destroy(db, t);
+        }
+    } while (count == 64);
+}
+
 void db_table_destroy(db_t *db, db_table_t *table)
 {
     size_t i;
     db_column_t *column;
     if (table == NULL) return;
+    db_stats_free(db, table);
     db_mirror_free(db, table);
     destroy_rows(db, table);
     for (i = 0; i < ds_vec_size(&table->columns); i++) {
@@ -4759,6 +4790,8 @@ static int schema_missing(db_t *db, const char *key)
 {
     size_t n;
     n = db_schema_length(key);
+    /* A session's temporary namespace has no schema object. */
+    if (n > 8 && !strncmp(key, "pg_temp_", 8)) return 0;
     return n && key[n + 1] && !db_schema_exists(db, key, n);
 }
 

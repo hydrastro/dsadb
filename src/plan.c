@@ -1315,11 +1315,26 @@ static db_status_t expand_star(db_stmt_t *s)
                 /* RETURNING * through a view lists the view's columns. */
                 qualifier_found = 1;
                 status = append_columns(s, &out, s->view_table, s->view_name, p->star_edits);
+            } else if (s->reordered && !name) {
+                /* The tables in the order written. */
+                size_t w;
+                qualifier_found = 1;
+                for (w = 0; w <= ds_vec_size(&s->joins) && status == DB_OK; w++) {
+                    if (s->left_written == w) {
+                        status = append_columns(s, &out, s->table, s->alias, p->star_edits);
+                        continue;
+                    }
+                    for (j = 0; j < ds_vec_size(&s->joins); j++) {
+                        join = (db_join_t *)ds_vec_at(&s->joins, j);
+                        if (!join->hidden && join->written == w)
+                            status = append_columns(s, &out, join->table, join->alias, p->star_edits);
+                    }
+                }
             } else if (!name || strcmp(s->alias, name) == 0) {
                 qualifier_found = 1;
                 status = append_columns(s, &out, s->table, s->alias, p->star_edits);
             }
-            for (j = 0; j < ds_vec_size(&s->joins) && status == DB_OK; j++) {
+            for (j = 0; j < ds_vec_size(&s->joins) && status == DB_OK && !(s->reordered && !name); j++) {
                 join = (db_join_t *)ds_vec_at(&s->joins, j);
                 if (!join->hidden && (!name || strcmp(join->alias, name) == 0)) {
                     qualifier_found = 1;
@@ -2776,7 +2791,8 @@ static db_status_t describe_plan(db_stmt_t *s)
            (adaptive_top_n ? (s->key_order_plan ? " | SORT (ADAPTIVE TOP-N IN PRIMARY KEY ORDER)" :
                               s->index_order_plan ? " | SORT (ADAPTIVE TOP-N IN INDEX ORDER)" :
                                                   " | SORT (ADAPTIVE TOP-N)") : " | SORT") : "";
-    n = strlen(access) + (s->left_filters ? strlen(" | FILTER LEFT INPUT") : 0) + strlen(group) +
+    n = strlen(access) + (s->join_order_note ? strlen(s->join_order_note) : 0) +
+        (s->left_filters ? strlen(" | FILTER LEFT INPUT") : 0) + strlen(group) +
         strlen(window) + strlen(distinct) + strlen(sort) + strlen(" | CHECK | FINAL TABLE") + 1;
     page_build = " | MATERIALIZE PAGED INPUT OR STREAM";
     page_probe = " | PAGE PRIMARY KEY JOIN PROBE";
@@ -2793,6 +2809,7 @@ static db_status_t describe_plan(db_stmt_t *s)
     s->plan = (char *)db_arena_alloc(s, n);
     if (!s->plan) return db_alloc_error(s->db);
     strcpy(s->plan, access);
+    if (s->join_order_note) strcat(s->plan, s->join_order_note);
     for (source = s->sources; source; source = source->next) {
         strcat(s->plan, source->arm_label ? " | " : source->call_arguments ? " | ARGUMENTS" :
                         source->query->function_name ? " | CALL " :
@@ -4731,6 +4748,10 @@ db_status_t db_compile(db_stmt_t *s)
             status = db_fail(s->db, DB_CONSTRAINT, 0, "duplicate constraint name");
         if (status == DB_OK) status = create_uniques(s);
         return status == DB_OK ? create_foreign_keys(s) : status;
+    }
+    if (s->kind == ST_SELECT && ds_vec_size(&s->joins)) {
+        status = db_reorder_joins(s);
+        if (status != DB_OK) return status;
     }
     if (s->table_name) {
         if (!s->alias) s->alias = (char *)db_bare_name(s->table_name);

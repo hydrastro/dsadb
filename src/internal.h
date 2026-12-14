@@ -428,7 +428,8 @@ typedef enum db_info_kind {
     INFO_PG_REWRITE, INFO_PG_EXTENSION, INFO_PG_INDEXES, INFO_PG_MATVIEWS, INFO_PG_SEQUENCES,
     INFO_PG_STAT_STATEMENTS,
     INFO_DSADB_INDEXES,
-    INFO_DSADB_STRUCTURES
+    INFO_DSADB_STRUCTURES,
+    INFO_PG_STATS
 } db_info_kind_t;
 db_info_kind_t db_pg_catalog_view(const char *name);
 typedef struct db_info_field {
@@ -524,8 +525,32 @@ typedef struct db_keymap {
     struct db *db;
 } db_keymap_t;
 
+/* ANALYZE's statistics of a column (analyze.c), as pg_stats shows them. */
+typedef struct db_column_stats {
+    int type;                      /* The column's type when analyzed. */
+    short tag;                     /* A TEXT column's collation tag. */
+    double null_frac, width;
+    double distinct;               /* Distinct non-NULL values; -1 unknown. */
+    double correlation;
+    int correlated;
+    size_t mcv_count, bounds;
+    db_value_t *mcv;               /* The most common values, most common first. */
+    double *mcv_freq;              /* Their fractions of the rows. */
+    db_value_t *histogram;         /* bounds values: equi-depth buckets of the others. */
+} db_column_stats_t;
+
+typedef struct db_table_stats {
+    double rows;                   /* Live rows when analyzed. */
+    unsigned long changes;         /* Committed changes to the table then. */
+    size_t width;
+    unsigned long sampled;         /* Rows read. */
+    int automatic;                 /* Made by the planner, not ANALYZE. */
+    db_column_stats_t *columns;
+} db_table_stats_t;
+
 typedef struct db_table {
     db_info_kind_t info;
+    db_table_stats_t *stats;       /* ANALYZE's, or the planner's (analyze.c); NULL none. */
     /* pg_stat_user_tables: reads by scan and by index since open, rows
      * read by scans, and the committed rows inserted, updated, deleted. */
     unsigned long stat_scans, stat_index_scans, stat_scanned, stat_inserted, stat_updated, stat_deleted;
@@ -1309,6 +1334,7 @@ typedef struct db_join {
     struct db_join_computed *computed;
     struct db_stmt *probe_scan;    /* Paged primary-key probes through the block cache. */
     int keys_decide;               /* ON is the one equality its probe matches exactly. */
+    size_t written;                /* Its place in the FROM list as written, once reordered. */
 } db_join_t;
 
 typedef struct db_join_computed {
@@ -1614,6 +1640,8 @@ enum {
     DB_SETTING_DEADLOCK_POLICY,
     DB_SETTING_LOCK_TIMEOUT,
     DB_SETTING_HLL_PRECISION,
+    DB_SETTING_JOIN_COLLAPSE_LIMIT,
+    DB_SETTING_STATISTICS_TARGET,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -1730,6 +1758,10 @@ struct db {
     /* session.c: the session statements run in (NULL: the handle's own),
      * and the handle's own state while another is in use. */
     db_session_t *current_session, *home_session;
+    /* The running session's temporary namespace, pg_temp_<temp_id> (0:
+     * the handle's own, whose temporary tables keep bare names), and the
+     * last number a session took. */
+    unsigned long temp_id, session_serial;
     /* db_set_group_commit: commits that would sync leave it owed, for
      * db_sync to pay once for all of them. */
     int group_commit, sync_owed;
@@ -1905,6 +1937,15 @@ struct db_stmt {
     int has_named_joins;
     size_t join_scope;             /* While a join's ON binds: the joins its names see; 0 all. */
     ds_vec_t joins;                /* Left-deep FROM list of db_join_t. */
+    /* The cost-based join order (analyze.c): the FROM list was reordered,
+     * the first table's place as written, and EXPLAIN's note. */
+    int reordered;
+    size_t left_written;
+    char *join_order_note;
+    /* ANALYZE: the tables named (none: every table). */
+    int analyze;
+    char **analyze_names;
+    size_t analyze_count;
     db_expr_t *having;
     db_program_t *having_predicate;
     db_stage_filter_t *left_filters;
@@ -3384,5 +3425,19 @@ db_row_slot_t *db_slot(db_table_t *table, size_t position);
 #define db_slot(table, position) ((db_row_slot_t *)(table)->rows.data + (position))
 void db_row_destroy(db_t *db, db_value_t *row, size_t width);
 void db_table_destroy(db_t *db, db_table_t *table);
+/* A session's temporary tables leave the catalog with it (db.c). */
+void db_drop_temporary(db_t *db, unsigned long temp_id);
+/* Statistics and the join order (analyze.c). */
+db_status_t db_analyze_table(db_t *db, db_table_t *t, int automatic);
+db_status_t db_analyze(db_t *db, char **names, size_t count);
+void db_stats_free(db_t *db, db_table_t *t);
+const db_table_stats_t *db_table_statistics(db_t *db, db_table_t *t);
+db_status_t db_stats_rows(db_t *db, db_table_t *view);
+db_status_t db_reorder_joins(db_stmt_t *s);
+unsigned long db_sketch_hash(const db_value_t *value);
+/* A value's 64-bit sort key (spill.c): type DB_DOUBLE keys DOUBLEs, any
+ * other INTEGER, BIGINT and DECIMAL of scale 0 in one space; 0 when the
+ * value has none. */
+int db_wide_key(const db_value_t *v, int type, unsigned long *out);
 
 #endif

@@ -14,7 +14,9 @@
  * Close, Flush) with $n parameters in text or binary, results in text or
  * binary, COPY FROM STDIN and TO STDOUT, and PostgreSQL's errors: an
  * error in a transaction block fails it until ROLLBACK. Authentication
- * is trust; no TLS (an SSLRequest is answered N). */
+ * is trust. With --tls-cert and --tls-key (a build with DSADB_TLS, OpenSSL)
+ * an SSLRequest is answered S and the connection goes on in TLS 1.2 or
+ * later; --require-tls refuses TCP connections without it. */
 #define _POSIX_C_SOURCE 200809L
 #include "server.h"
 #include "script.h"
@@ -35,6 +37,11 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef DSADB_TLS
+#include <limits.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#endif
 
 #define MAX_MESSAGE (1UL << 30)
 #define READ_CHUNK 65536
@@ -504,11 +511,21 @@ typedef struct client {
      * DB_AUTH_SCRAM, 0 once done), the SCRAM step, and a login whose
      * session logs in once the database is free (login_pending). */
     int local;                      /* Came through the Unix socket. */
+    /* TLS: asked for (S sent, the handshake starts once it is out), in
+     * the handshake, and in use; the handshake or a write waits for the
+     * socket to take more. */
+    int tls_start, tls_handshake, tls, tls_want_write;
+#ifdef DSADB_TLS
+    SSL *ssl;
+#endif
     int auth, scram_step, login_pending, strict_login;
     db_login_t *login;
 } client_t;
 
 typedef struct server {
+#ifdef DSADB_TLS
+    SSL_CTX *tls;
+#endif
     db_t *db;
     db_server_options_t options;
     int listeners[2];
@@ -3406,14 +3423,38 @@ static int startup_message(server_t *s, client_t *c, const unsigned char *body, 
     size_t i, at;
     if (size < 4) return 0;
     code = get_int32(body);
-    if (code == 80877103UL || code == 80877104UL) {
-        /* SSLRequest, GSSENCRequest: neither here. */
+    if (code == 80877103UL && !c->tls && !c->tls_start) {
+#ifdef DSADB_TLS
+        if (s->tls) {
+            /* S in the clear, then the handshake (flush_client). */
+            ERR_clear_error();
+            c->ssl = SSL_new(s->tls);
+            if (c->ssl && SSL_set_fd(c->ssl, c->fd) == 1) {
+                SSL_set_accept_state(c->ssl);
+                put_byte(&c->held, 'S');
+                c->tls_start = 1;
+                return 1;
+            }
+            if (c->ssl) SSL_free(c->ssl);
+            c->ssl = NULL;
+        }
+#endif
+        put_byte(&c->held, 'N');
+        return 1;
+    }
+    if (code == 80877104UL) {
+        /* GSSENCRequest: not here. */
         put_byte(&c->held, 'N');
         return 1;
     }
     if (code == 80877102UL) return 0;   /* CancelRequest: nothing runs to cancel. */
     if (code >> 16 != 3) {
         send_error_fields(c, "FATAL", "08P01", "unsupported frontend protocol", 0);
+        c->closing = 1;
+        return 1;
+    }
+    if (s->options.require_tls && !c->tls && !c->local) {
+        send_error_fields(c, "FATAL", "28000", "the server requires TLS for TCP connections (--require-tls)", 0);
         c->closing = 1;
         return 1;
     }
@@ -3724,14 +3765,114 @@ static void free_client(server_t *s, client_t *c)
     free(c->in.data);
     free(c->out.data);
     free(c->held.data);
+#ifdef DSADB_TLS
+    if (c->ssl) {
+        if (c->tls) (void)SSL_shutdown(c->ssl);
+        SSL_free(c->ssl);
+        ERR_clear_error();
+    }
+#endif
     close(c->fd);
     if (s->options.verbose) fprintf(stderr, "dsadb: connection %ld closed\n", c->pid);
     free(c);
 }
 
+#ifdef DSADB_TLS
+/* The handshake a step on; 0 when it failed. */
+static int tls_step(client_t *c)
+{
+    int r, e;
+    ERR_clear_error();
+    r = SSL_do_handshake(c->ssl);
+    if (r == 1) {
+        c->tls_handshake = c->tls_want_write = 0;
+        c->tls = 1;
+        return 1;
+    }
+    e = SSL_get_error(c->ssl, r);
+    c->tls_want_write = e == SSL_ERROR_WANT_WRITE;
+    return e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE;
+}
+
+static int flush_tls(client_t *c)
+{
+    if (c->tls_handshake) return tls_step(c);
+    c->tls_want_write = 0;
+    while (c->sent < c->out.used) {
+        size_t left;
+        int n, e;
+        left = c->out.used - c->sent;
+        if (left > (size_t)INT_MAX) left = (size_t)INT_MAX;
+        ERR_clear_error();
+        n = SSL_write(c->ssl, c->out.data + c->sent, (int)left);
+        if (n > 0) {
+            c->sent += (size_t)n;
+            continue;
+        }
+        e = SSL_get_error(c->ssl, n);
+        if (e == SSL_ERROR_WANT_WRITE || e == SSL_ERROR_WANT_READ) {
+            c->tls_want_write = e == SSL_ERROR_WANT_WRITE;
+            return 1;
+        }
+        return 0;
+    }
+    c->out.used = c->sent = 0;
+    return 1;
+}
+
+/* Decrypted input until the socket has no more: buffered records would
+ * not wake the poll. */
+static int read_tls(client_t *c)
+{
+    if (c->tls_start) return 1;
+    if (c->tls_handshake) {
+        if (!tls_step(c)) return 0;
+        if (c->tls_handshake) return 1;
+    }
+    for (;;) {
+        size_t room;
+        int n, e;
+        if (c->consumed && c->consumed == c->in.used) c->in.used = c->consumed = 0;
+        else if (c->consumed > 1048576) {
+            memmove(c->in.data, c->in.data + c->consumed, c->in.used - c->consumed);
+            c->in.used -= c->consumed;
+            c->consumed = 0;
+        }
+        if (!reserve(&c->in, READ_CHUNK)) return 0;
+        room = c->in.capacity - c->in.used;
+        if (room > (size_t)INT_MAX) room = (size_t)INT_MAX;
+        ERR_clear_error();
+        n = SSL_read(c->ssl, c->in.data + c->in.used, (int)room);
+        if (n > 0) {
+            c->in.used += (size_t)n;
+            continue;
+        }
+        e = SSL_get_error(c->ssl, n);
+        if (e == SSL_ERROR_WANT_READ) return 1;
+        if (e == SSL_ERROR_WANT_WRITE) {
+            c->tls_want_write = 1;
+            return 1;
+        }
+        return 0;
+    }
+}
+#endif
+
+int db_server_tls_available(void)
+{
+#ifdef DSADB_TLS
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 /* Writes what it can; 0 on a broken connection. */
 static int flush_client(client_t *c)
 {
+#ifdef DSADB_TLS
+    if (c->ssl && !c->tls_start) return flush_tls(c);
+#endif
     while (c->sent < c->out.used) {
         ssize_t n;
         n = write(c->fd, c->out.data + c->sent, c->out.used - c->sent);
@@ -3741,12 +3882,20 @@ static int flush_client(client_t *c)
         c->sent += (size_t)n;
     }
     c->out.used = c->sent = 0;
+    if (c->tls_start) {
+        /* S is out: the handshake comes next. */
+        c->tls_start = 0;
+        c->tls_handshake = 1;
+    }
     return 1;
 }
 
 /* Reads what is there; 0 when the peer closed or failed. */
 static int read_client(client_t *c)
 {
+#ifdef DSADB_TLS
+    if (c->ssl) return read_tls(c);
+#endif
     for (;;) {
         ssize_t n;
         if (c->consumed && c->consumed == c->in.used) c->in.used = c->consumed = 0;
@@ -3788,6 +3937,30 @@ int db_serve(db_t *db, const db_server_options_t *options)
     server.db = db;
     server.options = *options;
     if (server.options.max_connections <= 0) server.options.max_connections = 1000;
+    if (server.options.tls_cert || server.options.tls_key) {
+#ifdef DSADB_TLS
+        /* TLS 1.2 or later; partial writes, retried from where they stopped. */
+        unsigned long e;
+        ERR_clear_error();
+        server.tls = SSL_CTX_new(TLS_server_method());
+        if (!server.tls || !server.options.tls_cert || !server.options.tls_key ||
+            SSL_CTX_set_min_proto_version(server.tls, TLS1_2_VERSION) != 1 ||
+            SSL_CTX_use_certificate_chain_file(server.tls, server.options.tls_cert) != 1 ||
+            SSL_CTX_use_PrivateKey_file(server.tls, server.options.tls_key, SSL_FILETYPE_PEM) != 1 ||
+            SSL_CTX_check_private_key(server.tls) != 1) {
+            char text[256];
+            e = ERR_get_error();
+            ERR_error_string_n(e, text, sizeof(text));
+            fprintf(stderr, "dsadb: TLS: %s\n", e ? text : "--tls-cert and --tls-key go together");
+            if (server.tls) SSL_CTX_free(server.tls);
+            return 1;
+        }
+        SSL_CTX_set_mode(server.tls, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+#else
+        fputs("dsadb: TLS: this build has none (make TLS=1, with OpenSSL)\n", stderr);
+        return 1;
+#endif
+    }
     if (server.options.host) {
         int fd;
         fd = listen_tcp(&server);
@@ -3907,7 +4080,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
         n = (size_t)server.listener_count;
         for (c = server.clients; c; c = c->next, n++) {
             fds[n].fd = c->fd;
-            fds[n].events = (short)((c->closing ? 0 : POLLIN) | (c->out.used ? POLLOUT : 0));
+            fds[n].events = (short)((c->closing ? 0 : POLLIN) | (c->out.used || c->tls_want_write ? POLLOUT : 0));
             fds[n].revents = 0;
         }
         /* A rewrite of the store at a moment with no transaction open. */
@@ -3976,6 +4149,9 @@ int db_serve(db_t *db, const db_server_options_t *options)
     for (k = 0; k < server.listener_count; k++) close(server.listeners[k]);
     if (server.socket_path[0]) (void)unlink(server.socket_path);
     free(fds);
+#ifdef DSADB_TLS
+    if (server.tls) SSL_CTX_free(server.tls);
+#endif
     fputs("dsadb: stopped\n", stderr);
     return 0;
 }

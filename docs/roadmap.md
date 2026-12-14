@@ -206,6 +206,13 @@ serializable snapshot isolation's checks for SERIALIZABLE), statistics
 and cost-based join ordering for the query manager, and a buffer manager
 for databases larger than memory.
 
+1.10 gave the query manager statistics (ANALYZE, pg_stats, the planner's
+own analysis of changed tables) and a cost-based join order (Selinger's
+dynamic program over left-deep orders), the server TLS and per-connection
+temporary tables, and DISTINCT radix sorts of 64-bit keys. Left in the
+query manager: estimates for derived tables, outer joins and LIMIT in the
+join order, merge joins, and parallel or vectorized execution.
+
 ## Design: concurrent transactions
 
 pgbench's TPC-B measures the gap: with four clients PostgreSQL ran 3,105

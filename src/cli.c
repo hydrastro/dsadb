@@ -548,6 +548,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--no-tcp")) { serve.host = NULL; continue; }
         if (!strcmp(argv[i], "--no-socket")) { serve.socket_directory = NULL; continue; }
         if (!strcmp(argv[i], "--no-shapes")) { serve.shapes = 0; continue; }
+        if (!strcmp(argv[i], "--require-tls")) { serve.require_tls = 1; continue; }
         if (i + 1 == argc) goto usage;
         if (strcmp(argv[i], "-e") == 0 && argument == NULL) argument = argv[++i];
         else if (!strcmp(argv[i], "--timeout-ms")) {
@@ -563,6 +564,8 @@ int main(int argc, char **argv)
             if (!parse_bytes(argv[++i], &port) || port == 0 || port > 65535) goto usage;
             serve.port = (int)port;
         } else if (!strcmp(argv[i], "--socket-dir")) serve.socket_directory = argv[++i];
+        else if (!strcmp(argv[i], "--tls-cert")) serve.tls_cert = argv[++i];
+        else if (!strcmp(argv[i], "--tls-key")) serve.tls_key = argv[++i];
         else if (!strcmp(argv[i], "--max-connections")) {
             size_t count;
             if (!parse_bytes(argv[++i], &count) || count == 0 || count > 100000) goto usage;
@@ -686,7 +689,7 @@ int main(int argc, char **argv)
 usage:
     fputs("usage: dsadb [--timeout-ms MS] [--memory-limit BYTES] [--memory-stats] [--integrity-check] [--dump] [--paged] [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--set NAME=VALUE]...\n", stderr);
     fputs("             [--sort-stats] [--join-stats] [--scan-stats] [-e 'SQL; ...']\n", stderr);
-    fputs("       dsadb [--database DIR | --load FILE] [--set NAME=VALUE]... --serve [--host ADDR] [--port N] [--socket-dir DIR] [--no-tcp] [--no-socket] [--max-connections N] [--idle-transaction-timeout MS] [--auth METHOD] [--auth-local METHOD] [--no-shapes] [--verbose]\n", stderr);
+    fputs("       dsadb [--database DIR | --load FILE] [--set NAME=VALUE]... --serve [--host ADDR] [--port N] [--socket-dir DIR] [--no-tcp] [--no-socket] [--max-connections N] [--idle-transaction-timeout MS] [--auth METHOD] [--auth-local METHOD] [--tls-cert FILE --tls-key FILE [--require-tls]] [--no-shapes] [--verbose]\n", stderr);
     fputs("       dsadb [--memory-limit BYTES] [--memory-stats] (--list-snapshot FILE | --scan-snapshot FILE TABLE) | --version\n", stderr);
     return EXIT_FAILURE;
 }

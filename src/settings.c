@@ -26,6 +26,12 @@
 #ifndef DSADB_DEFAULT_HLL_PRECISION
 #define DSADB_DEFAULT_HLL_PRECISION 12
 #endif
+#ifndef DSADB_DEFAULT_JOIN_COLLAPSE_LIMIT
+#define DSADB_DEFAULT_JOIN_COLLAPSE_LIMIT 8
+#endif
+#ifndef DSADB_DEFAULT_STATISTICS_TARGET
+#define DSADB_DEFAULT_STATISTICS_TARGET 100
+#endif
 #ifndef DSADB_DEFAULT_COLUMNAR_SCANS
 #define DSADB_DEFAULT_COLUMNAR_SCANS 1
 #endif
@@ -136,7 +142,14 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "approx_count_distinct's HyperLogLog sketch (from DSA) keeps 2^hll_precision one-byte registers per "
       "group in statements prepared from then on; its standard error is about 1.04 / sqrt(2^hll_precision): "
       "12 (4 KiB) 1.6%, 16 (64 KiB) 0.4%",
-      NULL }
+      NULL },
+    { "join_collapse_limit", SETTING_INT, 1, 32, DSADB_DEFAULT_JOIN_COLLAPSE_LIMIT,
+      "a SELECT of up to this many base tables joined by inner and comma joins takes them in the order its "
+      "statistics say costs least, once that is under half the written order's cost; 1 keeps the order written",
+      NULL },
+    { "default_statistics_target", SETTING_INT, 1, 10000, DSADB_DEFAULT_STATISTICS_TARGET,
+      "ANALYZE reads up to 300 times this many rows of a table and keeps up to this many most common values "
+      "and histogram buckets per column", NULL }
 };
 
 static int spec_kind(int kind)
@@ -239,6 +252,8 @@ const char *db_setting_category(int which)
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:
     case DB_SETTING_DISTINCT_MAP:
         return "Query Tuning / Planner Method Configuration";
+    case DB_SETTING_JOIN_COLLAPSE_LIMIT: case DB_SETTING_STATISTICS_TARGET:
+        return "Query Tuning / Other Planner Options";
     }
     return "Resource Usage / Structures";
 }

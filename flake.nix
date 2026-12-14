@@ -76,7 +76,7 @@
 
           dsadb = pkgs.stdenv.mkDerivation {
             pname = "dsadb";
-            version = "1.9.0";
+            version = "1.10.0";
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter = path: type:
@@ -84,7 +84,10 @@
                 !(builtins.elem (baseNameOf path) [ "build" "deps" "result" ]);
             };
             strictDeps = true;
-            nativeBuildInputs = [ pkgs.gnumake ];
+            nativeBuildInputs = [ pkgs.gnumake pkgs.pkg-config ];
+            # The server's TLS (make TLS=1): OpenSSL, found by pkg-config.
+            buildInputs = [ pkgs.openssl ];
+            makeFlags = [ "TLS=1" ];
             nativeCheckInputs = [ pkgs.python3 ];
             DSA_CFLAGS = "-I${dsa}/include";
             DSA_LIBS = "${dsa}/lib/libdsa.a -lm";

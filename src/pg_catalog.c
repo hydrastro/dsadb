@@ -702,6 +702,11 @@ static const db_info_field_t dsadb_indexes[] = {
 static const db_info_field_t dsadb_structures[] = {
     {"family", T}, {"name", T}, {"parameters", T}, {"settings", T}, {"description", T}
 };
+static const db_info_field_t pg_stats_fields[] = {
+    {"schemaname", T}, {"tablename", T}, {"attname", T}, {"inherited", B}, {"null_frac", D}, {"avg_width", I},
+    {"n_distinct", D}, {"most_common_vals", T}, {"most_common_freqs", T}, {"histogram_bounds", T},
+    {"correlation", D}, {"most_common_elems", T}, {"most_common_elem_freqs", T}, {"elem_count_histogram", T}
+};
 static const db_info_field_t pg_sequences[] = {
     {"schemaname", T}, {"sequencename", T}, {"sequenceowner", T}, {"data_type", T}, {"start_value", L},
     {"min_value", L}, {"max_value", L}, {"increment_by", L}, {"cycle", B}, {"cache_size", L}, {"last_value", L}
@@ -732,7 +737,8 @@ static const struct {
     R("pg_extension", INFO_PG_EXTENSION, pg_extension), R("pg_indexes", INFO_PG_INDEXES, pg_indexes),
     R("pg_matviews", INFO_PG_MATVIEWS, pg_matviews), R("pg_sequences", INFO_PG_SEQUENCES, pg_sequences),
     R("pg_stat_statements", INFO_PG_STAT_STATEMENTS, pg_stat_statements),
-    R("dsadb_indexes", INFO_DSADB_INDEXES, dsadb_indexes), R("dsadb_structures", INFO_DSADB_STRUCTURES, dsadb_structures)
+    R("dsadb_indexes", INFO_DSADB_INDEXES, dsadb_indexes), R("dsadb_structures", INFO_DSADB_STRUCTURES, dsadb_structures),
+    R("pg_stats", INFO_PG_STATS, pg_stats_fields)
 #undef R
 };
 #define RELATION_COUNT (sizeof(relations) / sizeof(relations[0]))
@@ -1462,6 +1468,7 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
     case INFO_PG_CONSTRAINT: return constraint_rows(db, view);
     case INFO_PG_ATTRDEF: return attrdef_rows(db, view);
     case INFO_PG_PROC: return proc_rows(db, view);
+    case INFO_PG_STATS: return db_stats_rows(db, view);
     case INFO_PG_AM:
         for (i = 0; status == DB_OK && i < sizeof(methods) / sizeof(methods[0]); i++) {
             v[0] = integer(methods[i].oid);

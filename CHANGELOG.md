@@ -1,3 +1,40 @@
+# 1.10.0 — Statistics and the cost-based join order, TLS, faster DISTINCT
+
+- `ANALYZE [table, ...]` keeps PostgreSQL's statistics per column from a
+  sample (300 x `default_statistics_target` rows, a reservoir past that):
+  NULL fraction, average width, distinct values (exact, or Duj1), the
+  most common values and frequencies, an equi-depth histogram, and the
+  correlation with the rows' order; `pg_stats` shows them. The planner
+  analyzes a table of 1,000 rows or more itself when it has none, when a
+  tenth of it changed since (and 50 rows), or when its columns changed.
+- The join order: a SELECT of 2 to `join_collapse_limit` (8) base tables
+  joined by inner and comma joins takes the order that costs least, by a
+  dynamic program over the subsets of tables (up to 12; greedy past
+  that) and a cost model of the executor's left-deep joins (key probes,
+  hash tables built once, scans for each row), when that costs under half
+  the written order and at least 10,000 row operations. ON conditions go
+  to the first join where their tables are; SELECT * keeps the written
+  column order; EXPLAIN says JOIN ORDER BY COST (...). A cross join
+  written first: 339 ms to 0.4 ms; a filter on the last of three tables
+  with indexes: 173 ms to 41 ms. `tests/optimizer.py`: statistics against
+  known data, then random queries of three to six tables, answers equal
+  with and without reordering.
+- TLS in the server: `--tls-cert`, `--tls-key` (PEM; TLS 1.2 or later,
+  OpenSSL, `make TLS=1`, on where pkg-config finds it and in the flake),
+  `--require-tls` (TCP in the clear refused, 28000; the Unix socket
+  exempt). Non-blocking reads, writes and handshakes in the server's loop.
+- Each server connection's temporary tables are its own (`pg_temp_<n>`,
+  searched first, `pg_temp.name`), and go with it; before, connections
+  shared one namespace and the tables stayed.
+- COUNT(DISTINCT) of integers or DOUBLEs: 64-bit keys, radix-sorted and
+  counted at the group's end (a million distinct BIGINTs: 1,040 ms to
+  80 ms); sorts radix-sort BIGINT, DECIMAL of scale 0 and DOUBLE keys
+  (SELECT DISTINCT of them: 1,290 ms to 331 ms); a BIGINT hashes from its
+  digit pairs.
+- pgbench against PostgreSQL 16 (both freshly initialized), 1 / 4 / 16
+  clients: TPC-B 2,772 / 5,585 / 4,089 against 1,952 / 3,512 / 2,398;
+  select-only 27,290 / 92,123 / 139,401 against 17,941 / 97,146 / 79,311.
+
 # 1.9.0 — Choose your scheduler, approx_count_distinct, lock_timeout
 
 - `concurrency_control`, per session: `pessimistic` (the default, as

@@ -22,7 +22,14 @@ typedef struct db_server_options {
      * role's verifier (CREATE or ALTER ROLE ... PASSWORD); trust takes the
      * user named, and a name that is no role runs as the owner. */
     int auth, auth_local;
+    /* TLS (built with DSADB_TLS): the certificate chain and private key,
+     * PEM files; NULL: SSLRequest is answered N. require_tls refuses TCP
+     * connections that did not ask for it (the Unix socket is exempt). */
+    const char *tls_cert, *tls_key;
+    int require_tls;
 } db_server_options_t;
+/* 1 when the program was built with TLS. */
+int db_server_tls_available(void);
 
 #define DB_AUTH_TRUST 0
 #define DB_AUTH_PASSWORD 1          /* The password in the clear (use it over TLS or a socket). */

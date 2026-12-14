@@ -245,6 +245,7 @@ db_status_t db_control(db_stmt_t *stmt)
         return DB_OK;
     }
     if (stmt->kind == ST_SET_SCHEMA) return db_set_schema(db, stmt->cursor_name);
+    if (stmt->kind == ST_MAINTENANCE && stmt->analyze) return db_analyze(db, stmt->analyze_names, stmt->analyze_count);
     if (stmt->kind == ST_MAINTENANCE && stmt->cursor_flags == 4) {
         /* ... OWNER TO: the object stays its schema owner's; the session
          * must be one that could change it. */

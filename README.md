@@ -1,4 +1,4 @@
-# DSA DB 1.9.0
+# DSA DB 1.10.0
 
 An embedded relational database in strict C89, built on
 [hydrastro/dsa](https://github.com/hydrastro/dsa): one library that keeps
@@ -69,6 +69,77 @@ shared snapshot for parallel reads. For remote hosts, see the [network
 benchmark guide](bench/network/README.md).
 
 ## Features
+
+### Statistics and the cost-based join order
+
+```sql
+ANALYZE;                                   -- or ANALYZE orders, customers
+SELECT attname, null_frac, n_distinct, most_common_vals, histogram_bounds, correlation
+  FROM pg_stats WHERE tablename = 'customers';
+EXPLAIN SELECT count(*) FROM items i JOIN orders o ON i.order_id = o.id
+          JOIN customers c ON o.customer = c.id WHERE c.country = 'IT';
+-- SCAN TABLE | JOIN ORDER BY COST (c, o, i) | FILTER LEFT INPUT | INNER HASH JOIN | ...
+SET join_collapse_limit = 1;               -- the order as written
+```
+
+`ANALYZE` reads a sample of each table's rows (all of them up to 300 times
+`default_statistics_target`, 100: 30,000; past that a reservoir, Vitter's
+algorithm R) and keeps PostgreSQL's statistics per column: the fraction of
+NULLs, the average width, the number of distinct values (exact when every
+row was read, else Haas and Stokes's Duj1 estimate), the most common values
+and their frequencies, an equi-depth histogram of the others, and the
+correlation between their order and the rows'. `pg_stats` shows them in
+PostgreSQL's form (`n_distinct` negative where it grows with the rows).
+The planner analyzes a table of 1,000 rows or more itself when it has no
+statistics, when its committed changes since outnumber a tenth of its rows
+and 50 (PostgreSQL's autovacuum thresholds), or when its columns changed.
+
+With them a SELECT whose FROM is two to `join_collapse_limit` (8) base
+tables joined by inner and comma joins takes its tables in the order that
+costs least. The executor runs joins left deep, each table probed by a key
+of the tables before it (its primary key or an index, else a hash table
+built once) or scanned for each of their rows without one; the cost model
+counts those row operations from each table's rows (exact: they are in
+memory), the selectivity of its own conditions (most common values and the
+histogram, else PostgreSQL's defaults) and, for each equality between two
+tables, 1 / the larger number of distinct values. A dynamic program over
+the subsets of tables (Selinger et al., System R) finds the order up to
+12 tables, a greedy choice past that. The order changes only when it costs
+under half the written order and that is at least 10,000 row operations,
+so small queries keep their plans; LIMIT, LATERAL, USING, NATURAL, outer
+joins and derived tables keep theirs too. ON conditions go to the first
+join where all their tables are; `SELECT *` lists the columns in the order
+written; `EXPLAIN` names the order.
+
+What it buys: three tables of 3,000 rows written as a cross join first
+(`FROM t1, t2, t3 WHERE t1.k = t3.k AND t2.k = t3.k2`) ran in 339 ms, and
+in 0.4 ms reordered; items (400,000) to orders (200,000) to customers
+(20,000) filtered on the last, with indexes on the join columns, 173 ms
+and 41 ms. `tests/optimizer.py` checks the statistics against data whose
+statistics are known, then runs random queries over three to six tables
+of random sizes and distributions, with and without reordering, and
+compares their answers (rows, and columns in order).
+
+### TLS, and each connection's temporary tables
+
+```sh
+dsadb --database ./data --serve --tls-cert server.crt --tls-key server.key [--require-tls]
+psql "host=localhost sslmode=require"
+```
+
+The server answers an SSLRequest with S when it has a certificate and key
+(PEM; a build with OpenSSL, `make TLS=1`, which it is wherever pkg-config
+finds OpenSSL, and in the Nix flake) and goes on in TLS 1.2 or later;
+`--require-tls` refuses TCP connections in the clear (28000), not the Unix
+socket's. Writes and reads go through OpenSSL without blocking, in the
+same loop as the rest; a connection that does not ask stays in the clear.
+
+Each connection's temporary tables are now its own, as PostgreSQL's: in
+the namespace `pg_temp_<n>`, which unqualified names search first and
+`pg_temp.name` names; two connections each have their own `t`, beside a
+permanent `t` they hide, and the tables (with their sequences) go when
+their connection does. Before, the server's connections shared one
+namespace and kept them.
 
 ### Choose your scheduler: pessimistic, optimistic or adaptive
 
@@ -495,30 +566,32 @@ connection in as its role (see
 `--socket-dir`, `--no-tcp`, `--no-socket` and `--max-connections` place
 it, and `--no-shapes` turns off the [shape
 cache](#simple-queries-at-the-speed-of-prepared-ones-and-stores-that-compact-themselves); a server's database may use half the machine's memory unless
-`--memory-limit` says otherwise. There is no TLS yet (an SSLRequest is
-answered N): with SCRAM the password never crosses the wire, but the
-queries do, so serve it on a trusted network or a socket.
+`--memory-limit` says otherwise. `--tls-cert` and `--tls-key` turn on TLS
+([TLS](#tls-and-each-connections-temporary-tables)); without them an
+SSLRequest is answered N.
 
-pgbench against PostgreSQL 16 (1.9.0, its default scheduler, with
+pgbench against PostgreSQL 16 (1.10.0, its default scheduler, with
 pg_stat_statements on; both on this 2-core VM, pgbench there too with a
-thread per client, scale 1, live and durable, the median of three 5 s
-runs, transactions per second):
+thread per client, scale 1 freshly initialized, live and durable, the
+median of three 5 s runs, transactions per second):
 
 | workload | clients | DSA DB | PostgreSQL 16 |
 | --- | --- | --- | --- |
-| TPC-B (`BEGIN`, five statements, `END`) | 1 / 4 / 16 | 3,112 / 5,821 / 4,624 | 2,352 / 3,868 / 2,707 |
-| TPC-B, prepared (`-M prepared`) | 1 / 4 / 16 | 3,251 / 5,893 / 4,752 | 3,096 / 4,774 / 3,666 |
-| simple update (`-N`: no hot rows) | 1 / 4 / 16 | 4,103 / 8,344 / 11,456 | 3,481 / 8,379 / 7,954 |
-| select-only (`-S`) | 1 / 4 / 16 | 28,369 / 90,266 / 133,758 | 19,394 / 109,954 / 79,101 |
+| TPC-B (`BEGIN`, five statements, `END`) | 1 / 4 / 16 | 2,772 / 5,585 / 4,089 | 1,952 / 3,512 / 2,398 |
+| TPC-B, prepared (`-M prepared`) | 1 / 4 / 16 | 3,056 / 5,234 / 4,005 | 2,661 / 4,369 / 3,044 |
+| simple update (`-N`: no hot rows) | 1 / 4 / 16 | 4,093 / 7,578 / 10,948 | 3,370 / 7,945 / 7,847 |
+| select-only (`-S`) | 1 / 4 / 16 | 27,290 / 92,123 / 139,401 | 17,941 / 97,146 / 79,311 |
 
-TPC-B with `--max-tries=1000` under the other schedulers: adaptive 3,238
-/ 5,603 / 4,707, optimistic 3,158 / 3,006 / 1,418 (every transaction
+1.9.0 ran TPC-B at 3,112 / 5,821 / 4,624 and select-only at 28,369 /
+90,266 / 133,758 the same morning, within the runs' spread of these.
+
+TPC-B with `--max-tries=1000` under the other schedulers (1.9.0): adaptive
+3,238 / 5,603 / 4,707, optimistic 3,158 / 3,006 / 1,418 (every transaction
 updates the one branch row: [schedulers](#choose-your-scheduler-pessimistic-optimistic-or-adaptive)).
 1.8.0 ran 2,901 / 5,262 / 3,564 on TPC-B, 27,619 / 85,499 / 122,358 on
 select-only.
 
-Two cells are PostgreSQL's, both with four clients (simple update by 35
-transactions a second, within the runs' spread), where the machine's
+Two cells are PostgreSQL's, both with four clients (by 5%), where the machine's
 two cores are shared by pgbench's four threads and, on PostgreSQL's side,
 its four processes, while one thread serves every DSA DB connection and
 gets a smaller share (it spends most of its time in the kernel's reads
@@ -565,6 +638,8 @@ with `-DDSADB_DEFAULT_<NAME>=value` (a structure's as a string:
 | `deadlock_policy` | detect | what a statement does on a locked row: detect, no_wait, wait_die or wound_wait |
 | `lock_timeout` | 0 | milliseconds a statement waits in the server for a locked row before it fails (55P03); 0: no limit |
 | `hll_precision` | 12 | approx_count_distinct's sketch: 2^p one-byte registers per group (4 to 16), error about 1.04 / sqrt(2^p) |
+| `join_collapse_limit` | 8 | a SELECT of up to this many base tables joined by inner and comma joins takes them in the order that costs least ([statistics](#statistics-and-the-cost-based-join-order)); 1: as written |
+| `default_statistics_target` | 100 | ANALYZE samples 300 times this many rows and keeps up to this many most common values and histogram buckets per column |
 
 With synchronous_commit off a one-row commit through the Python module
 took 15 µs at the median (on: 53 to 64 µs, the fsync's). `db_sync`
@@ -3303,6 +3378,20 @@ item cannot follow RIGHT, FULL or NATURAL JOIN or read later FROM items.
 Subqueries in expressions can now return values computed from outer
 references, such as `(SELECT t.a + 1)`: their result types are settled when
 the enclosing query is typed, where a CAST used to be required.
+
+### COUNT(DISTINCT) by radix sort, and sorts of 64-bit keys
+
+COUNT(DISTINCT x) of integers (INTEGER, BIGINT, DECIMAL of scale 0) or of
+DOUBLEs keeps 64-bit keys, eight bytes a value, and counts the distinct
+ones of an LSD radix sort at the group's end: no hash set, no comparison.
+Values of another type, or keys past half of `sort_memory`, go on to the
+hash set and the sort as before. Sorts (ORDER BY, DISTINCT, the sorted
+runs of grouping and window functions) radix-sort BIGINT, DECIMAL of scale
+0 and DOUBLE keys too, as they did INTEGERs and short strings, and a
+BIGINT hashes from its digits without unpacking them. A million distinct
+BIGINTs (best of three, embedded): COUNT(DISTINCT) 1,040 ms before, 80 ms
+now (SQLite 1,201 ms); `SELECT DISTINCT` of them 1,290 ms, 331 ms; in 16
+groups 669 ms, 472 ms (SQLite 542 ms).
 
 ### approx_count_distinct: HyperLogLog from DSA
 

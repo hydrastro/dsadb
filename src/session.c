@@ -17,6 +17,7 @@ struct db_session {
     /* Its transaction, parked: its changes out of the tables. */
     int transaction, read_only, doomed;
     unsigned long txn_stamp;
+    unsigned long temp_id;          /* Its temporary tables' namespace: pg_temp_<temp_id>. */
     ds_vec_t journal, savepoints;
     unsigned long settings_changed; /* A bit per setting (32 at least). */
     long settings_before[DB_SETTING_COUNT], settings_after[DB_SETTING_COUNT];
@@ -49,6 +50,7 @@ db_status_t db_session_new(db_t *db, db_session_t **out)
     blank(db, s);
     memcpy(s->settings, db->current_session && db->home_session ? db->home_session->settings : db->settings,
            sizeof(s->settings));
+    s->temp_id = ++db->session_serial;
     *out = s;
     return DB_OK;
 }
@@ -177,6 +179,7 @@ db_status_t db_session_use(db_t *db, db_session_t *session)
     load(db, to);
     load_transaction(db, to);
     db->current_session = session;
+    db->temp_id = session ? session->temp_id : 0;
     if (db->transaction) (void)db_txn_unpark(db, to);
     /* Statements resolve names and privileges again under another schema
      * or user; PREPARE's names are another set. */
@@ -206,6 +209,7 @@ static void release(db_t *db, db_session_t *s)
     db->cursors = s->cursors;
     db_destroy_cursors(db);
     db->cursors = keep;
+    db_drop_temporary(db, s->temp_id);
     db_free(db, s->session_user);
     db_free(db, s->session_role);
     db_free(db, s->session_schema);

@@ -953,6 +953,8 @@ static void info_view(parser_t *p, const char *name, db_info_kind_t *info)
     else parse_fail(p, DB_NOT_FOUND, "unknown information_schema view");
 }
 
+static char *temp_key(parser_t *p, const char *name);
+
 /* [catalog.][schema.]name (5.4, 6.6): the catalog key of a qualified name,
  * or, with *qualified 0, the bare name for the caller to resolve, since a
  * WITH query or a transition table may have it. The catalog is dsadb;
@@ -992,6 +994,7 @@ static char *qualified_name(parser_t *p, db_info_kind_t *info, int *qualified)
         second = third;
     }
     if (!strcmp(first, "public") || !strcmp(first, "module")) return second;
+    if (!strcmp(first, "pg_temp")) return temp_key(p, second);
     if (!strcmp(first, "information_schema")) {
         info_view(p, second, info);
         return second;
@@ -1013,8 +1016,24 @@ static char *qualified_name(parser_t *p, db_info_kind_t *info, int *qualified)
     return schema_key(p, first, strlen(first), second);
 }
 
-/* An unqualified name: the default schema's object if it has one, else
- * public's (4.20: the default schema, then public as a path). */
+/* A name in the session's temporary namespace (pg_temp_<n>.name); the
+ * bare name in the handle's own. */
+static char *temp_key(parser_t *p, const char *name)
+{
+    char schema[32];
+    if (!p->stmt->db->temp_id) {
+        char *copy;
+        copy = db_arena_copy(p->stmt, name, strlen(name));
+        if (!copy) p->status = db_alloc_error(p->stmt->db);
+        return copy;
+    }
+    sprintf(schema, "pg_temp_%lu", p->stmt->db->temp_id);
+    return schema_key(p, schema, strlen(schema), name);
+}
+
+/* An unqualified name: the session's temporary table if it has one, else
+ * the default schema's object if it has one, else public's (4.20: the
+ * default schema, then public as a path; PostgreSQL's pg_temp first). */
 static char *resolve_name(parser_t *p, char *name)
 {
     const char *schema;
@@ -1023,6 +1042,15 @@ static char *resolve_name(parser_t *p, char *name)
     char *copy;
     if (!name || p->status != DB_OK) return name;
     p->stmt->db->resolved_names++;
+    if (p->stmt->db->temp_id && strlen(name) < 32) {
+        sprintf(key, "pg_temp_%lu.%s", p->stmt->db->temp_id, name);
+        k = key;
+        if (ds_rh_map_contains(&p->stmt->db->catalog, &k)) {
+            copy = db_arena_copy(p->stmt, key, strlen(key));
+            if (!copy) p->status = db_alloc_error(p->stmt->db);
+            return copy;
+        }
+    }
     schema = db_name_schema(p->stmt->db);
     if (!schema || strlen(schema) + 1 + strlen(name) > 63) return name;
     strcpy(key, schema);
@@ -9044,7 +9072,18 @@ static void create_table(parser_t *p)
             p->stmt->if_not_exists = 1;
         }
     }
-    p->stmt->table_name = object_name(p, 0);
+    {
+        /* A session's temporary table, its name unqualified: in its own
+         * namespace (a qualified one, such as a cursor's MODULE.name,
+         * keeps its key). */
+        parser_t look;
+        int qualified;
+        look = *p;
+        (void)qualified_name(&look, NULL, &qualified);
+        p->stmt->table_name = object_name(p, 0);
+        if (p->status == DB_OK && p->stmt->temporary && p->stmt->db->temp_id && p->stmt->table_name && !qualified)
+            p->stmt->table_name = temp_key(p, db_bare_name(p->stmt->table_name));
+    }
     if (p->stmt->foreign_table && (keyword(p, "as") || keyword(p, "partition"))) {
         p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, p->start,
                                   "a foreign table has columns and a server, not a query or a parent");
@@ -18083,6 +18122,7 @@ static void maintenance_statement(parser_t *p)
     if (!kind && !take_keyword(p, "analyze")) expect_keyword(p, "analyse");
     p->stmt->kind = ST_MAINTENANCE;
     p->stmt->cursor_flags = kind;
+    p->stmt->analyze = !kind;
     take_keyword(p, "verbose");
     if (kind == 2) expect_keyword(p, "table");
     else take_keyword(p, "table");
@@ -18097,6 +18137,20 @@ static void maintenance_statement(parser_t *p)
             return;
         }
         db_require(p->stmt, name, NULL, PRIV_SELECT);
+        if (!kind) {
+            if (!p->stmt->analyze_names) {
+                p->stmt->analyze_names = (char **)db_arena_alloc(p->stmt, 64 * sizeof(char *));
+                if (!p->stmt->analyze_names) {
+                    p->status = db_alloc_error(p->stmt->db);
+                    return;
+                }
+            }
+            if (p->stmt->analyze_count == 64) {
+                p->status = db_fail(p->stmt->db, DB_LIMIT, offset, "too many tables in ANALYZE");
+                return;
+            }
+            p->stmt->analyze_names[p->stmt->analyze_count++] = name;
+        }
         if (p->token == TK_LPAREN && !kind) {
             /* ANALYZE t (columns). */
             do {

@@ -1332,22 +1332,13 @@ static void sketch_view(const db_aggregate_t *agg, db_value_t *slot, ds_hll_t *h
     hll->fixed = true;
 }
 
-/* A value into the sketch: its hash as equal values share it (1 and 1.0
- * too, as COUNT(DISTINCT) compares them), its 32 bits mixed (MurmurHash3's
- * finalizer), as the registers need every bit random. */
+/* A value into the sketch (db_sketch_hash: equal values share it, 1 and
+ * 1.0 too, as COUNT(DISTINCT) compares them). */
 static void sketch_add(const db_aggregate_t *agg, db_value_t *slot, const db_value_t *value)
 {
     ds_hll_t hll;
-    unsigned long h;
-    h = db_tuple_hash(value, 1);
-    h = (h ^ ((h >> 16) >> 16)) & 0xffffffffUL;
-    h ^= h >> 16;
-    h = (h * 0x85ebca6bUL) & 0xffffffffUL;
-    h ^= h >> 13;
-    h = (h * 0xc2b2ae35UL) & 0xffffffffUL;
-    h ^= h >> 16;
     sketch_view(agg, slot, &hll);
-    ds_hll_add_hash(&hll, h);
+    ds_hll_add_hash(&hll, db_sketch_hash(value));
 }
 
 static void sketch_result(const db_aggregate_t *agg, db_value_t *slot)

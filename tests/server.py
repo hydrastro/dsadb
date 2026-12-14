@@ -905,6 +905,96 @@ def catalog(psycopg, program, root):
         server.stop()
 
 
+def temporary_tables(psycopg, server):
+    """Each connection's temporary tables are its own (pg_temp_<n>): the
+    same name in two, beside a permanent table they hide, and gone with
+    their connection, sequences and indexes too."""
+    a = psycopg.connect(server.dsn(), autocommit=True)
+    b = psycopg.connect(server.dsn(), autocommit=True)
+    a.execute("CREATE TABLE tt (x INTEGER)")
+    a.execute("INSERT INTO tt VALUES (100)")
+    a.execute("CREATE TEMP TABLE tt (x INTEGER)")
+    a.execute("INSERT INTO tt VALUES (1)")
+    b.execute("CREATE TEMPORARY TABLE tt (y INTEGER PRIMARY KEY, z SERIAL)")
+    b.execute("CREATE INDEX tt_y ON tt (y)")
+    b.execute("INSERT INTO tt (y) VALUES (2), (3)")
+    check(a.execute("SELECT * FROM tt").fetchall(), [(1,)], "the session's own first")
+    check(a.execute("SELECT * FROM public.tt").fetchall(), [(100,)], "the permanent one, named")
+    check(a.execute("SELECT * FROM pg_temp.tt").fetchall(), [(1,)], "pg_temp names the session's")
+    check(b.execute("SELECT * FROM tt ORDER BY y").fetchall(), [(2, 1), (3, 2)], "another session's table")
+    schemas = [r[0] for r in a.execute("SELECT schemaname FROM pg_tables WHERE tablename = 'tt' ORDER BY 1")]
+    check((len(schemas), schemas[-1], all(x.startswith("pg_temp_") for x in schemas[:-1])), (3, "public", True),
+          "pg_tables lists each namespace")
+    b.close()
+    a.close()
+    time.sleep(0.3)
+    c = psycopg.connect(server.dsn(), autocommit=True)
+    check(c.execute("SELECT * FROM tt").fetchall(), [(100,)], "their tables left with them")
+    c.execute("CREATE TEMP TABLE tt (y INTEGER PRIMARY KEY, z SERIAL)")
+    c.execute("CREATE INDEX tt_y ON tt (y)")
+    c.execute("INSERT INTO tt (y) VALUES (5)")
+    check(c.execute("SELECT * FROM tt").fetchall(), [(5, 1)], "the names free again, the sequence new")
+    c.execute("DROP TABLE tt")
+    check(c.execute("SELECT * FROM tt").fetchall(), [(100,)], "dropped: the permanent one again")
+    c.execute("DROP TABLE tt")
+    c.close()
+
+
+def tls(psycopg, program):
+    """--tls-cert and --tls-key: TLS for those who ask (sslmode require
+    and prefer), the clear for the others; large results and COPY both
+    ways through it; --require-tls refuses TCP in the clear, not the Unix
+    socket; a key that is not the certificate's stops the server."""
+    work = tempfile.mkdtemp(prefix="dsadb-tls-")
+    cert, key = os.path.join(work, "cert.pem"), os.path.join(work, "key.pem")
+    made = subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key,
+                           "-out", cert, "-days", "2", "-subj", "/CN=localhost"], capture_output=True)
+    if made.returncode != 0:
+        shutil.rmtree(work, ignore_errors=True)
+        return
+    server = Server(program, None, ["--tls-cert", cert, "--tls-key", key])
+    try:
+        for mode, encrypted in (("require", True), ("prefer", True), ("disable", False)):
+            with psycopg.connect(server.dsn(sslmode=mode), autocommit=True) as conn:
+                check(bool(conn.pgconn.ssl_in_use), encrypted, "sslmode " + mode)
+                check(conn.execute("SELECT length(repeat('x', 3000000))").fetchone(), (3000000,), "a large value")
+                rows = conn.execute("SELECT x FROM generate_series(1, 100000) AS q(x)").fetchall()
+                check((len(rows), rows[-1]), (100000, (100000,)), "many rows")
+                conn.execute("CREATE TEMP TABLE c (a TEXT)")
+                with conn.cursor().copy("COPY c FROM STDIN") as cp:
+                    for i in range(20000):
+                        cp.write_row(("row %d" % i,))
+                check(conn.execute("SELECT count(*) FROM c").fetchone(), (20000,), "COPY in")
+                out = []
+                with conn.cursor().copy("COPY c TO STDOUT") as cp:
+                    for row in cp.rows():
+                        out.append(row)
+                check(len(out), 20000, "COPY out")
+    finally:
+        server.stop()
+    server = Server(program, None, ["--tls-cert", cert, "--tls-key", key, "--require-tls"])
+    try:
+        with psycopg.connect(server.dsn(sslmode="require"), autocommit=True) as conn:
+            check(conn.execute("SELECT 1").fetchone(), (1,), "TLS when required")
+        try:
+            psycopg.connect(server.dsn(sslmode="disable"))
+            got = None
+        except psycopg.OperationalError as e:
+            got = "requires TLS" in str(e)
+        check(got, True, "the clear refused over TCP")
+        with psycopg.connect("host=%s port=%d user=tester dbname=db" % (server.socket_dir, server.port),
+                             autocommit=True) as conn:
+            check(conn.execute("SELECT 2").fetchone(), (2,), "the Unix socket needs no TLS")
+    finally:
+        server.stop()
+    other = os.path.join(work, "other.pem")
+    subprocess.run(["openssl", "genrsa", "-out", other, "2048"], capture_output=True)
+    bad = subprocess.run([program, "--serve", "--port", str(free_port()), "--no-socket", "--tls-cert", cert,
+                          "--tls-key", other], capture_output=True, text=True, timeout=20)
+    check((bad.returncode != 0, "TLS" in bad.stderr), (True, True), "a key that is not the certificate's")
+    shutil.rmtree(work, ignore_errors=True)
+
+
 def psql_and_pgbench(server):
     psql = shutil.which("psql") or "/usr/lib/postgresql/16/bin/psql"
     if not os.path.exists(psql):
@@ -945,6 +1035,7 @@ def main():
                 holding(psycopg, server)
                 deadlock_policies(psycopg, server)
                 resumed_query(psycopg, server)
+                temporary_tables(psycopg, server)
             psql_and_pgbench(server)
         finally:
             server.stop()
@@ -958,6 +1049,8 @@ def main():
             rewrites(psycopg, program, root)
             authentication(psycopg, program, root)
             catalog(psycopg, program, root)
+            if subprocess.run([program, "--help"], capture_output=True, text=True).stderr.count("--tls-cert"):
+                tls(psycopg, program)
     print("server: %d checks passed%s" % (CHECKS[0], "" if psycopg else " (psycopg missing: protocol checks skipped)"))
 
 

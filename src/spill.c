@@ -279,9 +279,44 @@ static void radix_records(keyed_record_t *items, size_t n, keyed_record_t *scrat
  * key to the first, each placing NULLs and direction as db_compare_order
  * does; DISTINCT's tuple tie-breaker comes last. A string of at most six
  * bytes (CHAR without its trailing spaces) keys as its bytes, zero
- * padded, then its length: the order db_compare_values gives. 0 when a
- * key is of another type or a longer string. */
+ * padded, then its length: the order db_compare_values gives. BIGINT and
+ * DECIMAL of scale 0 (and INTEGERs among them) key as their 64-bit value,
+ * DOUBLE as its bits ordered (sign flipped, negatives inverted), NULLs
+ * then placed by one more pass. 0 when a key is of another type or a
+ * longer string. */
 #define RADIX_KEYS 8
+#define RADIX_SIGN (1UL << 31 << 31 << 1)
+
+/* A wide key's 64 bits in value order; 0 when it has none (a fraction,
+ * or past 64 bits). */
+int db_wide_key(const db_value_t *v, int type, unsigned long *out)
+{
+    unsigned long m;
+    int i;
+    if (type == DB_DOUBLE) {
+        unsigned long bits;
+        if (v->type != DB_DOUBLE || sizeof(double) != sizeof(unsigned long)) return 0;
+        memcpy(&bits, &v->u.real, sizeof(bits));
+        if (v->u.real == 0) bits = 0;      /* -0.0 is 0.0. */
+        *out = bits & RADIX_SIGN ? ~bits : bits | RADIX_SIGN;
+        return 1;
+    }
+    if (v->type == DB_INTEGER) {
+        *out = v->u.basic.integer < 0 ? RADIX_SIGN - (0UL - (unsigned long)v->u.basic.integer) :
+                                        RADIX_SIGN + (unsigned long)v->u.basic.integer;
+        return 1;
+    }
+    if ((v->type != DB_BIGINT && v->type != DB_DECIMAL) || v->u.num.scale) return 0;
+    for (i = DB_PRECISION / 2 - 1; i >= 10; i--)
+        if (v->u.num.pair[i]) return 0;
+    /* Under 18 * 10^18 (the top pair under 18): within 64 bits. */
+    if (v->u.num.pair[9] >= 18) return 0;
+    m = 0;
+    for (i = 9; i >= 0; i--) m = m * 100UL + v->u.num.pair[i];
+    if (v->u.num.negative ? m > RADIX_SIGN : m >= RADIX_SIGN) return 0;
+    *out = v->u.num.negative ? RADIX_SIGN - m : RADIX_SIGN + m;
+    return 1;
+}
 
 int db_radix_keys(db_keyed_t *items, size_t n, db_keyed_t *scratch, const size_t *slot,
                   const int *descending, const int *nulls_first, size_t keys)
@@ -298,6 +333,27 @@ int db_radix_keys(db_keyed_t *items, size_t n, db_keyed_t *scratch, const size_t
         for (i = 0; i < n; i++) {
             v = (const db_value_t *)items[i].record + slot[k];
             if (v->type != DB_NULL) { type = (int)v->type; break; }
+        }
+        if (type == DB_BIGINT || type == DB_DECIMAL || type == DB_DOUBLE) {
+            /* The value's bits, then NULLs before or after them. */
+            int nulls;
+            nulls = 0;
+            for (i = 0; i < n; i++) {
+                v = (const db_value_t *)items[i].record + slot[k];
+                if (v->type == DB_NULL) {
+                    nulls = 1;
+                    key = 0;
+                } else if (!db_wide_key(v, type, &key)) return 0;
+                items[i].key = descending[k] ? ~key : key;
+            }
+            radix_records(items, n, scratch);
+            if (!nulls) continue;
+            for (i = 0; i < n; i++) {
+                v = (const db_value_t *)items[i].record + slot[k];
+                items[i].key = (unsigned long)((v->type == DB_NULL) != (nulls_first[k] != 0));
+            }
+            radix_records(items, n, scratch);
+            continue;
         }
         top = type == DB_INTEGER ? (unsigned long)DB_INTEGER_MAX - (unsigned long)DB_INTEGER_MIN + 2UL :
               (1UL << 28 << 28) + 1UL;

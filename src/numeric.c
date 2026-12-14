@@ -371,6 +371,23 @@ unsigned long db_numeric_hash(const db_value_t *v)
     unsigned long n;
     if (v->type == DB_INTEGER) return DB_LONG_HASH(v->u.basic.integer);
     if (v->type == DB_DOUBLE) return double_hash(v->u.real);
+    if (!v->u.num.scale) {
+        /* An integer of at most 20 digits: its value from the pairs, as
+         * below, without unpacking every digit. */
+        n = 0;
+        for (i = DB_PRECISION / 2 - 1; i >= 10 && !v->u.num.pair[i]; i--) {}
+        /* Under 18 * 10^18 when the top pair is under 18: within 64 bits. */
+        if (i < 10 && (sizeof(unsigned long) >= 8 ? v->u.num.pair[9] < 18 : !v->u.num.pair[9] && !v->u.num.pair[8] &&
+                                                                         !v->u.num.pair[7] && !v->u.num.pair[6] &&
+                                                                         !v->u.num.pair[5] && v->u.num.pair[4] < 42)) {
+            for (i = 9; i >= 0; i--) n = n * 100UL + v->u.num.pair[i];
+            {
+                if (!v->u.num.negative && n <= (unsigned long)LONG_MAX) return DB_LONG_HASH((long)n);
+                if (v->u.num.negative && n && n - 1 <= (unsigned long)LONG_MAX) return DB_LONG_HASH(-(long)(n - 1) - 1);
+                if (v->u.num.negative && !n) return DB_LONG_HASH(0L);
+            }
+        }
+    }
     unpack(v,&a,&neg,&scale);
     /* An integral value within a long hashes as the INTEGER would. */
     for (i = 0; i < scale && i < a.n && !a.d[i]; i++) {}
