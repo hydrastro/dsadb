@@ -180,6 +180,20 @@ pg_stat_statements, fed by the shape cache. Next: TLS (behind a build
 flag, with OpenSSL), more cores for the server, and REPEATABLE READ and
 SERIALIZABLE side by side.
 
+1.8 opened the engine's structures to choice: every hash map is one of
+DSA's seven (Swiss, Robin Hood, cuckoo, open addressing, coalesced,
+linear and extendible hashing) with its parameters, per role (joins,
+GROUP BY, DISTINCT, UNIQUE keys, indexes), and every index keeps its
+values in order in a sorted array or one of six order-statistic trees,
+chosen per index (`CREATE INDEX ... WITH (map = ..., order = ...)`,
+`ALTER INDEX`) or by setting. Measuring them found the sorted array a
+hundred times slower than a tree when writes come between range reads,
+so the default became `auto`, which turns the array into an (a,b)-tree
+when that happens. Next among DSA's structures: a sort chosen by setting
+(its stable sorts), filters on hash joins' probe side (Bloom, cuckoo, xor
+and quotient filters), tries and adaptive radix trees for text keys, and
+approximate COUNT(DISTINCT) with HyperLogLog.
+
 ## Design: concurrent transactions
 
 pgbench's TPC-B measures the gap: with four clients PostgreSQL ran 3,105

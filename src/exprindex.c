@@ -150,6 +150,37 @@ static int name_taken(db_t *db, const char *name)
     return 0;
 }
 
+
+/* CREATE INDEX's USING and WITH, as the statement gave them, for the
+ * index the expression's statement makes. */
+static void put_index_options(db_sql_text_t *b, const db_stmt_t *s, int before_parts)
+{
+    char spec[96];
+    if (before_parts) {
+        if (s->index_options.method != DB_METHOD_BTREE) {
+            db_sql_put(b, "USING ");
+            db_sql_put(b, db_index_method_name(s->index_options.method));
+            db_sql_put(b, " ");
+        }
+        return;
+    }
+    if (!s->index_given) return;
+    db_sql_put(b, " WITH (");
+    if (s->index_given & 1) {
+        db_map_spec_text(s->index_options.map, spec, sizeof(spec));
+        db_sql_put(b, "map = '");
+        db_sql_put(b, spec);
+        db_sql_put(b, "'");
+    }
+    if (s->index_given & 2) {
+        db_order_spec_text(s->index_options.order, spec, sizeof(spec));
+        db_sql_put(b, s->index_given & 1 ? ", order = '" : "order = '");
+        db_sql_put(b, spec);
+        db_sql_put(b, "'");
+    }
+    db_sql_put(b, ")");
+}
+
 db_status_t db_expression_index(db_stmt_t *s)
 {
     db_t *db;
@@ -212,12 +243,15 @@ db_status_t db_expression_index(db_stmt_t *s)
             db_sql_quoted(&b, name, '"');
             db_sql_put(&b, " ON ");
             put_key(&b, t->name);
-            db_sql_put(&b, " (");
+            db_sql_put(&b, " ");
+            put_index_options(&b, s, 1);
+            db_sql_put(&b, "(");
             for (i = 0; i < def->count; i++) {
                 if (i) db_sql_put(&b, ", ");
                 db_sql_quoted(&b, def->columns[i], '"');
             }
             db_sql_put(&b, ")");
+            put_index_options(&b, s, 0);
             status = db_sql_run_text(db, &b, 1, NULL, NULL);
             db_free(db, b.data);
             return status;
@@ -266,7 +300,9 @@ db_status_t db_expression_index(db_stmt_t *s)
         db_sql_quoted(&b, name, '"');
         db_sql_put(&b, " ON ");
         put_key(&b, t->name);
-        db_sql_put(&b, " (");
+        db_sql_put(&b, " ");
+        put_index_options(&b, s, 1);
+        db_sql_put(&b, "(");
         for (i = part = 0; part < s->index_parts_count; part++) {
             if (part) db_sql_put(&b, ", ");
             if (s->index_expression && part == s->index_expression_at) db_sql_quoted(&b, hidden, '"');
@@ -277,6 +313,7 @@ db_status_t db_expression_index(db_stmt_t *s)
             db_sql_quoted(&b, hidden, '"');
         }
         db_sql_put(&b, ")");
+        put_index_options(&b, s, 0);
         status = db_sql_run_text(db, &b, 1, NULL, NULL);
     }
     if (status == DB_OK) status = ensure(db);
@@ -417,6 +454,105 @@ db_status_t db_index_expression_text(db_t *db, const char *name, char **out)
     db_sql_put(&b, "SELECT definition FROM " HIDDEN_INDEXES " WHERE name = ");
     db_sql_quoted(&b, name, '\'');
     status = db_sql_run_text(db, &b, 1, definition_row, out);
+    db_free(db, b.data);
+    return status;
+}
+
+/* ALTER INDEX: the index made again, in the same transaction, with the
+ * structures SET or RESET names, or under its new name. Its rows are
+ * linked again from the table; an expression index keeps its hidden
+ * column and its definition (renamed with it). */
+db_status_t db_alter_index(db_stmt_t *s)
+{
+    db_t *db;
+    db_table_t *t;
+    db_unique_t *u;
+    db_index_t *ix;
+    db_index_options_t options, defaults;
+    db_sql_text_t b;
+    const char *name;
+    char spec[96];
+    size_t i;
+    db_status_t status;
+    db = s->db;
+    ix = db_index_named(db, s->constraint_name, &t, &u);
+    if (!ix && !u) {
+        if (name_taken(db, s->constraint_name))
+            return db_fail_state(db, "0A000", DB_SYNTAX, 0,
+                                 "the index of a UNIQUE constraint or primary key is the constraint's");
+        if (s->if_exists) return DB_OK;
+        return db_fail_state(db, "42704", DB_NOT_FOUND, 0, "unknown index");
+    }
+    status = db_check_owner(db, t->name);
+    if (status != DB_OK) return status;
+    if (u) {
+        if (s->new_name || s->index_given || s->index_reset)
+            return db_fail_state(db, "0A000", DB_SYNTAX, 0,
+                                 "a UNIQUE index is its constraint's: its keys follow unique_map, its name the "
+                                 "constraint's");
+        return DB_OK;
+    }
+    options = ix->options;
+    db_index_default_options(db, options.method, &defaults);
+    if (s->index_reset & 1) options.map = defaults.map;
+    if (s->index_reset & 2) options.order = defaults.order;
+    if (s->index_given & 1) options.map = s->index_options.map;
+    if (s->index_given & 2) options.order = s->index_options.order;
+    name = s->new_name ? s->new_name : ix->name;
+    if (!strcmp(name, ix->name) && options.map == ix->options.map && options.order == ix->options.order)
+        return DB_OK;
+    if (strcmp(name, ix->name)) {
+        if (name_taken(db, name)) return db_fail_state(db, "42P07", DB_CONSTRAINT, 0, "index name already exists");
+        if (strlen(name) > 63) return db_fail(db, DB_LIMIT, 0, "index name too long");
+    }
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    db_sql_put(&b, "DROP INDEX ");
+    db_sql_quoted(&b, ix->name, '"');
+    /* The CREATE INDEX that makes it again, before the DROP frees it. */
+    {
+        db_sql_text_t c;
+        memset(&c, 0, sizeof(c));
+        c.db = db;
+        db_sql_put(&c, "CREATE INDEX ");
+        db_sql_quoted(&c, name, '"');
+        db_sql_put(&c, " ON ");
+        put_key(&c, t->name);
+        db_sql_put(&c, " USING ");
+        db_sql_put(&c, db_index_method_name(options.method));
+        db_sql_put(&c, " (");
+        for (i = 0; i < ix->count; i++) {
+            if (i) db_sql_put(&c, ", ");
+            db_sql_quoted(&c, ((db_column_t *)ds_vec_at(&t->columns, ix->columns[i]))->name, '"');
+        }
+        db_sql_put(&c, ") WITH (map = '");
+        db_map_spec_text(options.map, spec, sizeof(spec));
+        db_sql_put(&c, spec);
+        db_sql_put(&c, "', order = '");
+        db_order_spec_text(options.order, spec, sizeof(spec));
+        db_sql_put(&c, spec);
+        db_sql_put(&c, "')");
+        if (c.failed) {
+            db_free(db, c.data);
+            db_free(db, b.data);
+            return db_alloc_error(db);
+        }
+        if (present(db) && strcmp(name, ix->name)) {
+            /* An expression index's definition follows its name. */
+            db_sql_text_t r;
+            memset(&r, 0, sizeof(r));
+            r.db = db;
+            db_sql_put(&r, "UPDATE " HIDDEN_INDEXES " SET name = ");
+            db_sql_quoted(&r, name, '\'');
+            db_sql_put(&r, " WHERE name = ");
+            db_sql_quoted(&r, ix->name, '\'');
+            status = db_sql_run_text(db, &r, 1, NULL, NULL);
+            db_free(db, r.data);
+        }
+        if (status == DB_OK) status = db_sql_run_text(db, &b, 1, NULL, NULL);
+        if (status == DB_OK) status = db_sql_run_text(db, &c, 1, NULL, NULL);
+        db_free(db, c.data);
+    }
     db_free(db, b.data);
     return status;
 }

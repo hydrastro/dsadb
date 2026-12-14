@@ -83,15 +83,10 @@ static void parked_remove(db_t *db, const void *owner)
 
 static db_status_t locks_ready(db_t *db)
 {
-    ds_swiss_map_config_t config;
     if (db->row_locks_ready) return DB_OK;
-    ds_swiss_map_config_init(&config);
-    config.context = &db->context;
-    config.hash = lock_hash;
-    config.equal = lock_equal;
-    config.key_size = sizeof(row_lock_t);
-    config.value_size = sizeof(const void *);
-    if (ds_swiss_map_init(&db->row_locks, &config, 0) != DS_OK) return db_alloc_error(db);
+    if (db_map_init_spec(&db->row_locks, DB_MAP_SPEC(DB_MAP_SWISS, 0, 0, 0), sizeof(row_lock_t),
+                         sizeof(const void *), lock_hash, lock_equal, NULL, &db->context) != DS_OK)
+        return db_alloc_error(db);
     ds_vec_init(&db->key_holds, sizeof(key_hold_t), &db->context);
     ds_vec_init(&db->parked_owners, sizeof(const void *), &db->context);
     db->row_locks_ready = 1;
@@ -101,7 +96,7 @@ static db_status_t locks_ready(db_t *db)
 void db_txn_close(db_t *db)
 {
     if (!db->row_locks_ready) return;
-    ds_swiss_map_destroy(&db->row_locks);
+    db_map_destroy(&db->row_locks);
     ds_vec_destroy(&db->key_holds);
     ds_vec_destroy(&db->parked_owners);
     db->row_locks_ready = 0;
@@ -255,8 +250,8 @@ static void unregister(db_t *db, const void *owner, const ds_vec_t *journal, siz
             edit = (const db_edit_t *)ds_vec_at((ds_vec_t *)&entry->items, j);
             key.table = entry->table;
             key.position = edit->position;
-            held = (const void **)ds_swiss_map_get(&db->row_locks, &key);
-            if (held && *held == owner) ds_swiss_map_remove(&db->row_locks, &key, NULL);
+            held = (const void **)db_map_get(&db->row_locks, &key);
+            if (held && *held == owner) db_map_remove(&db->row_locks, &key, NULL);
         }
     }
     for (i = keep = 0; i < ds_vec_size(&db->key_holds); i++) {
@@ -295,7 +290,7 @@ static db_status_t register_writes(db_t *db, const void *owner)
                 edit = (const db_edit_t *)ds_vec_at((ds_vec_t *)&entry->items, j);
                 key.table = entry->table;
                 key.position = edit->position;
-                if (ds_swiss_map_insert(&db->row_locks, &key, &owner) == DS_ERR_ALLOC) {
+                if (db_map_insert(&db->row_locks, &key, &owner) == DS_ERR_ALLOC) {
                     unregister(db, owner, &db->journal, i + 1);
                     return db_alloc_error(db);
                 }
@@ -401,7 +396,7 @@ db_status_t db_txn_conflicts(db_t *db, size_t mark)
                 edit = (const db_edit_t *)ds_vec_at((ds_vec_t *)&entry->items, j);
                 key.table = entry->table;
                 key.position = edit->position;
-                held = (const void **)ds_swiss_map_get(&db->row_locks, &key);
+                held = (const void **)db_map_get(&db->row_locks, &key);
                 if (held && *held != self) holder = *held;
                 row = edit->after;
             }

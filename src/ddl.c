@@ -459,8 +459,22 @@ indexes:
         db_sql_put(b, " ON ");
         put_key(b, key);
         db_sql_put(b, " ");
+        if (x->options.method != DB_METHOD_BTREE) {
+            /* Its method and structures, to make the same index again. */
+            db_sql_put(b, "USING ");
+            db_sql_put(b, db_index_method_name(x->options.method));
+            db_sql_put(b, " ");
+        }
         status = put_index_parts(db, b, t, x->name, x->columns, x->count);
         if (status != DB_OK) return status;
+        {
+            char with[200];
+            db_index_with_text(&x->options, with, sizeof(with));
+            if (with[0]) {
+                db_sql_put(b, " ");
+                db_sql_put(b, with);
+            }
+        }
         if (!(parts & DB_DDL_TABLE)) db_sql_put(b, ";\n");
     }
     return b->failed ? db_alloc_error(db) : DB_OK;

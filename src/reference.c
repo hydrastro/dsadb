@@ -422,7 +422,7 @@ static int parent_has(const db_foreign_key_t *fk, const db_value_t *key)
         tuple[j] = key[k];
     }
     db_unique_tag(u, tuple);
-    return ds_swiss_map_contains(&u->map, tuple);
+    return db_map_contains(&u->map, tuple);
 }
 
 static int same_key(const db_foreign_key_t *fk, const db_value_t *a, const db_value_t *b)
@@ -710,7 +710,7 @@ static db_status_t child_candidates(db_t *db, db_table_t *child, const db_foreig
         slot = NULL;
         if (u) {
             db_unique_tag(u, key);
-            slot = (size_t *)ds_swiss_map_get(&u->map, key);
+            slot = (size_t *)db_map_get(&u->map, key);
             found = slot != NULL;
         } else found = db_index_find(ix, child, key, NULL, 0);
         if (*n + found > capacity) {
@@ -741,7 +741,7 @@ static db_status_t child_candidates(db_t *db, db_table_t *child, const db_foreig
 static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *fk, db_value_t *keys,
                                 size_t count, int deleting, int action, rules_cache_t *cache)
 {
-    ds_swiss_map_t removed;
+    db_map_t removed;
     db_change_t change;
     db_edit_t edit;
     db_value_t key[DB_MAX_COLUMNS];
@@ -752,19 +752,19 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
     db_status_t status;
     int scan;
     columns = fk->count;
-    status = db_tuple_map_db(db, &removed, &columns, sizeof(size_t));
+    status = db_tuple_map_db(db, &removed, &columns, sizeof(size_t), DB_MAP_ROLE_OTHER);
     if (status != DB_OK) return status;
-    if (ds_swiss_map_reserve(&removed, count) != DS_OK) {
-        ds_swiss_map_destroy(&removed);
+    if (db_map_reserve(&removed, count) != DS_OK) {
+        db_map_destroy(&removed);
         return db_alloc_error(db);
     }
     for (r = 0; r < count; r++) {
         db_value_t tagged[DB_MAX_COLUMNS];
         memcpy(tagged, keys + 2 * r * fk->count, fk->count * sizeof(*tagged));
         tag_parent_keys(fk, tagged);
-        rc = ds_swiss_map_insert(&removed, tagged, &r);
+        rc = db_map_insert(&removed, tagged, &r);
         if (rc != DS_OK && rc != DS_EXISTS) {
-            ds_swiss_map_destroy(&removed);
+            db_map_destroy(&removed);
             return db_alloc_error(db);
         }
     }
@@ -793,7 +793,7 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
         slot = db_slot(child, pos);
         if (!slot->row || row_key(fk, slot->row, 1, key) <= 0) continue;
         tag_parent_keys(fk, key);
-        hit = (size_t *)ds_swiss_map_get(&removed, key);
+        hit = (size_t *)db_map_get(&removed, key);
         if (!hit) continue;
         if (action == REF_NO_ACTION || action == REF_RESTRICT) { status = parent_violation(db, fk, child); break; }
         edit.position = pos;
@@ -809,7 +809,7 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
             status = db_alloc_error(db);
         }
     }
-    ds_swiss_map_destroy(&removed);
+    db_map_destroy(&removed);
     db_free(db, candidates);
     if (status == DB_OK && ds_vec_size(&change.items)) {
         change.count = ds_vec_size(&change.items);

@@ -1,4 +1,4 @@
-# DSA DB 1.7.0
+# DSA DB 1.8.0
 
 An embedded relational database in strict C89, built on
 [hydrastro/dsa](https://github.com/hydrastro/dsa): one library that keeps
@@ -69,6 +69,102 @@ shared snapshot for parallel reads. For remote hosts, see the [network
 benchmark guide](bench/network/README.md).
 
 ## Features
+
+### Choose your structures: DSA's hash maps and ordered views
+
+Every hash map the engine builds is now one of DSA's seven, with its own
+parameters, and every index keeps its values in order in a structure you
+choose, among a sorted array and six of DSA's trees that count their
+subtrees:
+
+```sql
+SET join_map = 'cuckoo(ways=3, slots=8)';      -- hash joins
+SET group_map = robin_hood;                      -- GROUP BY
+SET distinct_map = 'extendible(bucket=32)';      -- DISTINCT, UNION, INTERSECT, EXCEPT, COUNT(DISTINCT)
+SET unique_map = 'open(probe=double)';           -- UNIQUE keys and primary keys made from now on
+CREATE INDEX orders_day ON orders (day) WITH (map = robin_hood, order = 'ab(a=16, b=64)');
+CREATE INDEX orders_ref ON orders USING hash (ref);       -- equality only: no ordered view
+ALTER INDEX orders_day SET (order = avl);                 -- rebuilt, in the transaction
+ALTER INDEX orders_day RESET (map, order);                -- back to the defaults
+SELECT * FROM dsadb_indexes;     -- each index: method, map, ordered view, its entries and height
+SELECT * FROM dsadb_structures;  -- every kind, its parameters, the settings that take it
+```
+
+The maps (`join_map`, `group_map`, `distinct_map`; `unique_map` and
+`index_map`, and an index's `WITH (map = ...)`, for the three whose
+reserved room is a promise):
+
+| map | parameters | what it is |
+| --- | --- | --- |
+| `swiss` (default) | | Swiss table: open addressing that matches a word of control bytes at a time (Abseil, hashbrown) |
+| `robin_hood` | | linear probing whose entries yield to ones further from home; deletion shifts back, no tombstones |
+| `open` | `probe=linear\|quadratic\|double`, `discipline=fcfs\|lcfs\|robin_hood` | open addressing with a chosen probe sequence and collision discipline |
+| `cuckoo` | `ways=2..4`, `slots=1..8`, `stash=0..120` | d-ary bucketized cuckoo hashing (Pagh and Rodler): a lookup probes at most ways × slots places |
+| `coalesced` | `insertion=late\|early`, `address=1..100` (% of the table) | coalesced hashing (Williams; Vitter): chains through the table's own slots, overflow to a cellar |
+| `linear` | `split=load\|overflow`, `bucket=1..120`, `load=1..100` (%) | linear hashing (Litwin): grows and shrinks one bucket at a time |
+| `extendible` | `bucket=1..120` | extendible hashing (Fagin et al.): a directory of buckets that split one at a time |
+
+A UNIQUE key's or an index's map takes its rows after they are placed,
+from room reserved before, so it must not fail then: `unique_map`,
+`index_map` and `WITH (map = ...)` take `swiss`, `robin_hood` or `open`,
+the three whose reserve is a promise; cuckoo hashing's room is a
+likelihood, and coalesced, linear and extendible hashing reserve none.
+The engine's hashes are 32 bits wide, so a cuckoo or extendible map can
+meet more keys with one full hash than its buckets and stash take: it
+then moves its entries to a Swiss table and goes on.
+
+The ordered views (`index_order`, and an index's `WITH (order = ...)`),
+which ranges, `IN` lists, `LIKE 'prefix%'`, `ORDER BY ... LIMIT` and
+`MIN`/`MAX` read:
+
+| order | parameters | what it is |
+| --- | --- | --- |
+| `auto` (default) | | the sorted array while reads dominate; once writes keep coming between reads of a view of 4,096 pairs or more, an `ab(a=16,b=64)` tree |
+| `array` | | a sorted array: the cheapest reads; writes are noted and merged in one pass by the next reader |
+| `ab` | `a=2..60`, `b=3..120` (2a − 1 ≤ b; 4, 8) | (a,b)-tree (Huddleston and Mehlhorn) with subtree counts and linked levels: rank and select in O(log n), steps in O(1) |
+| `weight_balanced` | `delta=1.1..12.7`, `gamma=1.0..12.6` (3, 2) | BB[α] tree (Nievergelt and Reingold), rotations chosen by delta and gamma |
+| `randomized` | | randomized binary search tree (Martínez and Roura): balanced in expectation whatever the order of writes |
+| `treap` | | treap with subtree sizes (Aragon and Seidel) |
+| `avl` | | AVL tree with subtree sizes |
+| `chromatic` | `deferred=off\|on`, `routers=pointer\|inline` | chromatic tree (Nurmi and Soisalon-Soininen): a red-black tree with relaxed balance; deferred, a reader takes a burst of writes in and rebalances once |
+| `none` | | no ordered view (as `USING hash`): ranges and ORDER BY read the table, equality still uses the map |
+
+Writers never touch a view: they note the rows they change, and the next
+reader takes the notes in, merged into the array in one pass over it, or
+inserted into a tree in O(log n) each; a tree's positions are its ranks,
+so every reader (ranges, cursors, ORDER BY's runs of equal values) reads
+any of them alike. What that costs and buys, from `bench/structures.py`
+on 50,000 rows (operations per second, the median of three runs, this
+2-core machine):
+
+| case | default | others |
+| --- | --- | --- |
+| an insert, then `ORDER BY k LIMIT 10` from a random key | auto 148,674 | ab(16,64) 155,038; ab 132,071; avl 104,895; weight_balanced 101,345; treap 95,796; randomized 85,285; chromatic 75,393; array 1,331 |
+| a 40-key range, no writes | auto 522,502 | array 563,261 (auto's own structure here: the gap is noise); ab(16,64) 458,565; ab 417,390; weight_balanced 354,944; avl 332,190; randomized 305,618; treap 302,048; chromatic 290,979 |
+| equality on a text key | swiss 1,248,866 | robin_hood 1,220,368; open(linear, robin_hood) 1,195,899; open(double) 1,105,801 |
+| GROUP BY a text key, 5,000 groups | swiss 171 | coalesced 181; open(double) 164; extendible(32) 164; open(linear, robin_hood) 162; robin_hood 149; cuckoo 142; linear 134 |
+| a hash join on a text key | swiss 144 | robin_hood 135; extendible(32) 134; open(double) 126; cuckoo 123; coalesced 122; linear 110 |
+| COUNT(DISTINCT) of two text columns | swiss 93 | robin_hood 81; open(double) 75; coalesced 68; extendible(32) 68; cuckoo 52; linear 46 |
+| bulk inserts under a UNIQUE key | swiss 1,047,255 rows/s | open(double) 976,756; robin_hood 851,755; open(linear, robin_hood) 807,094 |
+
+The sorted array, the default until 1.8, merged every write into the
+whole view before the next range read: a hundred times slower than a tree
+for a table that takes writes between its range reads, which is what
+`auto` now notices. Swiss tables won every map case but GROUP BY, where
+coalesced hashing was 6% ahead, so they stay the default; which map wins
+depends on the keys, the memory and the machine, and now it can be
+measured in place. A single INTEGER key's hash joins and GROUP BY keep
+their own open-addressing tables, which no setting changes: the maps
+serve text, other types and keys of several columns.
+
+An index's structures are its own: the store and the log keep them
+(earlier releases read a database whose indexes all have the defaults),
+dumps write `USING` and `WITH`, `pg_indexes`, `pg_get_indexdef` and
+psql's `\d` show them, and `pg_class.relam` is the method's (`hash`
+405). A build changes any default: `-DDSADB_DEFAULT_INDEX_ORDER='"ab"'`,
+`-DDSADB_DEFAULT_JOIN_MAP='"cuckoo(ways=3)"'`. PostgreSQL's own storage
+parameters (`fillfactor`, `fastupdate`, `lists`, `m`, ...) are read and
+mean nothing here, as before.
 
 ### Passwords (SCRAM-SHA-256), psql's `\d`, and pg_stat_statements
 
@@ -327,32 +423,33 @@ cache](#simple-queries-at-the-speed-of-prepared-ones-and-stores-that-compact-the
 answered N): with SCRAM the password never crosses the wire, but the
 queries do, so serve it on a trusted network or a socket.
 
-pgbench against PostgreSQL 16 (1.7.0, with pg_stat_statements on; both
+pgbench against PostgreSQL 16 (1.8.0, with pg_stat_statements on; both
 on this 2-core VM, pgbench there too with a thread per client, scale 1,
 live and durable, the median of three 5 s runs, transactions per second):
 
 | workload | clients | DSA DB | PostgreSQL 16 |
 | --- | --- | --- | --- |
-| TPC-B (`BEGIN`, five statements, `END`) | 1 / 4 / 16 | 2,715 / 4,962 / 3,763 | 2,120 / 3,042 / 2,260 |
-| TPC-B, prepared (`-M prepared`) | 1 / 4 / 16 | 2,799 / 5,208 / 3,922 | 2,439 / 3,762 / 2,760 |
-| simple update (`-N`: no hot rows) | 1 / 4 / 16 | 3,374 / 7,290 / 10,277 | 2,769 / 6,631 / 7,087 |
-| select-only (`-S`) | 1 / 4 / 16 | 26,455 / 81,553 / 105,586 | 16,864 / 88,799 / 69,302 |
+| TPC-B (`BEGIN`, five statements, `END`) | 1 / 4 / 16 | 2,901 / 5,262 / 3,564 | 2,147 / 3,350 / 2,515 |
+| TPC-B, prepared (`-M prepared`) | 1 / 4 / 16 | 2,970 / 5,242 / 3,972 | 2,632 / 4,147 / 3,136 |
+| simple update (`-N`: no hot rows) | 1 / 4 / 16 | 3,529 / 7,331 / 9,579 | 2,949 / 7,823 / 7,772 |
+| select-only (`-S`) | 1 / 4 / 16 | 27,619 / 85,499 / 122,358 | 17,463 / 92,139 / 71,968 |
 
-One cell is PostgreSQL's: select-only with four clients, where the
-machine's two cores are shared by pgbench's four threads and, on
-PostgreSQL's side, its four processes, while one thread serves every DSA
-DB connection and gets a smaller share (it spent 62% of its time in the
-kernel's reads and writes, one of each a transaction). With pgbench on two
-threads, the machine's cores, DSA DB led all twelve cells (1.6.0, the same
-day): select-only 25,878 / 92,531 / 162,997 against 16,307 / 51,391 /
-56,840, simple update 3,383 / 7,275 / 10,247 against 2,140 / 6,057 /
-7,437, TPC-B 2,623 / 4,885 / 3,585 against 1,866 / 3,644 / 2,248.
-pg_stat_statements cost nothing measurable here (select-only with 4 / 16
-clients: 84,754 / 100,986 with it, 84,689 / 106,762 without, 1.6.0
-82,777 / 102,230, run back to back). Serving connections on more than one
-core is on the [roadmap](docs/roadmap.md). Before 1.5 a transaction
-block held the database through its client's round trips, and TPC-B with
-four clients lost (1.4.1: 2,658).
+Two cells are PostgreSQL's, both with four clients, where the machine's
+two cores are shared by pgbench's four threads and, on PostgreSQL's side,
+its four processes, while one thread serves every DSA DB connection and
+gets a smaller share (it spends most of its time in the kernel's reads
+and writes, one of each a transaction). Run again back to back they held:
+simple update 7,450 and 7,888 against 8,084 and 8,162, select-only 84,932
+and 86,202 against 95,950 and 94,870; 1.7.0 on the same database ran
+7,966 and 92,569 to 1.8.0's 7,622 and 90,547, within the runs' spread.
+With pgbench on two threads, the machine's cores: select-only 92,013 /
+167,689 with 4 / 16 clients against 53,723 / 77,180, simple update 7,719
+/ 11,156 against 9,694 / 8,628. pg_stat_statements cost nothing
+measurable (1.7.0: select-only with 4 / 16 clients 84,754 / 100,986 with
+it, 84,689 / 106,762 without). Serving connections on more than one core
+is on the [roadmap](docs/roadmap.md). Before 1.5 a transaction block held
+the database through its client's round trips, and TPC-B with four
+clients lost (1.4.1: 2,658).
 
 ### Settings: SET, SHOW and RESET of what the engine trades off
 
@@ -362,7 +459,8 @@ value`, `SET LOCAL` (to the end of the transaction), `RESET name | ALL`,
 `set_config(name, value, is_local)`, `db_set_setting`/`db_get_setting`
 from C, `--set name=value` on the command line. A rollback undoes a SET
 made in its transaction, as PostgreSQL's does. A build changes a default
-with `-DDSADB_DEFAULT_<NAME>=value`.
+with `-DDSADB_DEFAULT_<NAME>=value` (a structure's as a string:
+`-DDSADB_DEFAULT_GROUP_MAP='"robin_hood"'`).
 
 | setting | default | what it switches |
 | --- | --- | --- |
@@ -373,6 +471,12 @@ with `-DDSADB_DEFAULT_<NAME>=value`.
 | `columnar_scans` | on | off: aggregate queries read rows, never the [column mirrors](#column-mirrors-aggregates-a-column-at-a-time) |
 | `track_statements` | off (a server: on) | on: pg_stat_statements counts each statement an application prepares |
 | `compact_ratio` | 2 | a live database rewrites its store after a commit once its log holds more than this many changes per live row, plus 65,536 (the server: at a moment with no transaction open); 0: only on VACUUM |
+| `index_order` | auto | the ordered view of an index made without `WITH (order = ...)` ([structures](#choose-your-structures-dsas-hash-maps-and-ordered-views)) |
+| `index_map` | swiss | the map of an index made without `WITH (map = ...)`: swiss, robin_hood or open |
+| `unique_map` | swiss | the map of a UNIQUE key or primary key made from now on: swiss, robin_hood or open |
+| `join_map` | swiss | the map a hash join builds: any of the seven |
+| `group_map` | swiss | the map GROUP BY gathers its groups in: any of the seven |
+| `distinct_map` | swiss | the map DISTINCT, set operations and DISTINCT aggregates keep the rows seen in: any of the seven |
 
 With synchronous_commit off a one-row commit through the Python module
 took 15 µs at the median (on: 53 to 64 µs, the fsync's). `db_sync`

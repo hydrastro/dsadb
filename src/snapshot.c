@@ -351,6 +351,24 @@ static int default_flags(const db_column_t *col)
     return col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0;
 }
 
+/* Whether a table has an index whose structures are not the built-in
+ * defaults: only then does the store say what they are (bit 31), and a
+ * store without such indexes reads in earlier releases. */
+static int tuned_indexes(const db_table_t *t)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->indexes); i++)
+        if (db_index_options_tuned(&(*(db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i))->options)) return 1;
+    return 0;
+}
+
+static void write_index_options(snapshot_stream_t *s, const db_index_options_t *o)
+{
+    write_u32(s, (size_t)o->map);
+    write_u32(s, (size_t)o->order);
+    write_byte(s, o->method);
+}
+
 static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, int full_image,
                         db_change_t *creation)
 {
@@ -400,7 +418,8 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
                      (table->identity ? 1UL << 24 : 0) | (ds_vec_size(&table->generated) ? 1UL << 25 : 0) |
                      (ds_vec_size(&table->foreign_keys) ? 1UL << 26 : 0) |
                      (ds_vec_size(&table->indexes) ? 1UL << 27 : 0) | (table->primary_name ? 1UL << 28 : 0) |
-                     (table->period_name ? 1UL << 29 : 0) | (collated_columns(table) ? 1UL << 30 : 0));
+                     (table->period_name ? 1UL << 29 : 0) | (collated_columns(table) ? 1UL << 30 : 0) |
+                     (tuned_indexes(table) ? 1UL << 31 : 0));
         for (i = 0; i < ds_vec_size(&table->checks); i++) {
             check = (db_check_t *)ds_vec_at(&table->checks, i);
             write_name(s, check->name);
@@ -470,6 +489,14 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
                 if (!col->collation) continue;
                 write_byte(s, (int)i);
                 write_byte(s, col->collation);
+            }
+        }
+        if (tuned_indexes(table)) {
+            /* Bit 31: each index's structures, in the order of bit 27's. */
+            db_index_t *ix;
+            for (i = 0; i < ds_vec_size(&table->indexes); i++) {
+                ix = *(db_index_t **)ds_vec_at(&table->indexes, i);
+                write_index_options(s, &ix->options);
             }
         }
     }
@@ -2109,7 +2136,18 @@ typedef struct stored_unique {
 typedef struct stored_index {
     char name[64];
     size_t count, columns[DB_MAX_COLUMNS];
+    db_index_options_t options;
 } stored_index_t;
+
+/* An index's structures (bit 31; tag 13's tuned indexes): ones CREATE
+ * INDEX could have made, or the store is corrupt. */
+static void read_index_options(snapshot_stream_t *s, db_index_options_t *o)
+{
+    o->map = (long)read_u32(s);
+    o->order = (long)read_u32(s);
+    o->method = read_byte(s);
+    if (s->status == DB_OK && !db_index_options_valid(o)) corrupt(s);
+}
 
 /* Bit 27 of the constraint word: secondary indexes, after the foreign keys. */
 static size_t read_indexes(snapshot_stream_t *s, stored_index_t *indexes, int width)
@@ -2119,6 +2157,7 @@ static size_t read_indexes(snapshot_stream_t *s, stored_index_t *indexes, int wi
     if (s->status != DB_OK) return 0;
     if (!count || count > DB_MAX_INDEXES) { corrupt(s); return 0; }
     for (i = 0; i < count && s->status == DB_OK; i++) {
+        memset(&indexes[i].options, 0, sizeof(indexes[i].options));
         read_name(s, indexes[i].name);
         indexes[i].count = (size_t)read_byte(s);
         if (s->status != DB_OK) break;
@@ -2146,7 +2185,7 @@ static size_t read_checks(snapshot_stream_t *s, db_check_t *checks, char names[]
     *unique_count = (size_t)((word >> 16) & 0xFFUL);
     *has_identity = (int)(word >> 24);
     if ((!count && !*unique_count && !*has_identity) || count > DB_MAX_CHECKS ||
-        *unique_count > DB_MAX_UNIQUES || *has_identity > 127) {
+        *unique_count > DB_MAX_UNIQUES || *has_identity > 255 || ((*has_identity & 128) && !(*has_identity & 8))) {
         corrupt(s); return 0;
     }
     for (i = 0; i < count; i++) {
@@ -2461,6 +2500,9 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
             last = column;
         }
     }
+    /* Bit 31: the indexes' structures. */
+    for (k = 0; (has_identity & 128) && s->status == DB_OK && k < index_count; k++)
+        read_index_options(s, &indexes[k].options);
     for (k = 0; s->status == DB_OK && k < unique_count; k++) {
         if (uniques[k].overlaps && !(has_identity & 32)) corrupt(s);
         if (!uniques[k].primary) continue;
@@ -2490,7 +2532,8 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
     }
     for (k = 0; s->status == DB_OK && k < index_count; k++) {
         db_index_t *ix;
-        s->status = db_index_new(s->db, table, indexes[k].name, indexes[k].columns, indexes[k].count, &ix);
+        s->status = db_index_new(s->db, table, indexes[k].name, indexes[k].columns, indexes[k].count,
+                                 &indexes[k].options, &ix);
         if (s->status == DB_OK && ds_vec_push(&table->indexes, &ix) != DS_OK) {
             db_index_free(s->db, ix);
             s->status = db_alloc_error(s->db);
@@ -2778,7 +2821,11 @@ static void write_constraint_change(snapshot_stream_t *s, db_change_t *entry)
     add = entry->kind == ST_ADD_CONSTRAINT;
     write_byte(s, add ? 13 : 14);
     write_name(s, entry->name);
-    write_byte(s, entry->constraint);
+    /* An index added with structures other than the defaults says so
+     * (DB_CONSTRAINT_TUNED), and gives them after its columns. */
+    write_byte(s, entry->constraint | (add && entry->constraint == DB_CONSTRAINT_INDEX &&
+                                       db_index_options_tuned(&(*(db_index_t **)ds_vec_at(&entry->items, 0))->options) ?
+                                       DB_CONSTRAINT_TUNED : 0));
     if (entry->constraint == DB_CONSTRAINT_IDENTITY) {
         /* ADD GENERATED ... AS IDENTITY: the column, ALWAYS, the state. */
         write_name(s, ((db_column_t *)ds_vec_at(&entry->table->columns, entry->first))->name);
@@ -2808,6 +2855,7 @@ static void write_constraint_change(snapshot_stream_t *s, db_change_t *entry)
         if (!add) return;
         write_byte(s, (int)ix->count);
         for (j = 0; j < ix->count; j++) write_byte(s, (int)ix->columns[j]);
+        if (db_index_options_tuned(&ix->options)) write_index_options(s, &ix->options);
     } else {
         db_foreign_key_t *fk;
         fk = *(db_foreign_key_t **)ds_vec_at(&entry->items, 0);
@@ -3214,13 +3262,17 @@ static void read_constraint_change(snapshot_stream_t *s, int tag)
     size_t columns[DB_MAX_COLUMNS], parent_columns[DB_MAX_COLUMNS], count, width, j, k;
     unsigned long size;
     char *text;
-    int kind, flags;
+    int kind, flags, tuned;
+    db_index_options_t options;
     text = NULL;
     count = 0;
     flags = 0;
     parent[0] = '\0';
+    memset(&options, 0, sizeof(options));
     read_name(s, table);
     kind = read_byte(s);
+    tuned = tag == 13 && kind == (DB_CONSTRAINT_INDEX | DB_CONSTRAINT_TUNED);
+    if (tuned) kind = DB_CONSTRAINT_INDEX;
     read_name(s, name);
     if (s->status != DB_OK) return;
     key = table;
@@ -3274,10 +3326,11 @@ static void read_constraint_change(snapshot_stream_t *s, int tag)
             flags = read_actions(s, &deferral);
             flags |= deferral << 8;
         }
+        if (tuned) read_index_options(s, &options);
     }
     if (s->status == DB_OK)
         s->status = db_replay_constraint(s->db, *found, kind, name, text, parent, columns, parent_columns,
-                                         count, flags);
+                                         count, flags, &options);
     db_free(s->db, text);
 }
 

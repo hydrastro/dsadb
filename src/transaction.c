@@ -127,11 +127,11 @@ void db_clear_table(db_t *db, db_table_t *t)
     db_keymap_clear(&t->index);
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
-        if (!u->overlaps) ds_swiss_map_clear(&u->map);
+        if (!u->overlaps) db_map_clear(&u->map);
     }
     for (i = 0; i < ds_vec_size(&t->indexes); i++) {
         ix = *(db_index_t **)ds_vec_at(&t->indexes, i);
-        ds_swiss_map_clear(&ix->chains.heads);
+        db_map_clear(&ix->chains.heads);
     }
     db_index_drop_orders(t);
     db_key_order_drop(db, t);

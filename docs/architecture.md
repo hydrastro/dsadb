@@ -27,9 +27,10 @@ flowchart TD
 programs. Parameter-dependent types are checked again at execute. Execution
 does not traverse the AST. The rule-based planner recognizes primary-key equality in
 WHERE and joins that probe the new right input's integer key. An equality
-on another right input column builds a DSA Swiss map lazily on the first
-non-NULL probe. Map entries point to chains of one-based row slots for
-duplicate keys. A budget failure during construction releases partial
+on another right input column builds a DSA hash map lazily on the first
+non-NULL probe (a Swiss table unless `join_map` names another of DSA's
+seven; src/map.c dispatches every engine map by its spec). Map entries
+point to chains of one-based row slots for duplicate keys. A budget failure during construction releases partial
 state and selects a scan for the rest of that execution. The left-deep
 join iterator stores a position for each input and resumes across fetches.
 Each LEFT JOIN tracks whether ON matched any candidate before considering
@@ -67,7 +68,8 @@ least desirable retained row. All operator buffers use the database allocator.
 | `src/mutation.c` | Stage row updates/deletes, validate primary-key changes, evaluate CHECK and RETURNING |
 | `src/reference.c` | Foreign keys: binding parents, statement-level checks and referential actions over the journal |
 | `src/constraint.c` | ALTER TABLE ADD/DROP CONSTRAINT and CREATE/DROP INDEX: validation of existing rows, undo and log replay |
-| `src/index.c` | Secondary indexes: hash-chained row slots, maintenance, lookups and integrity checks |
+| `src/index.c` | Secondary indexes: hash-chained row slots, maintenance, lookups and integrity checks; ordered views in a sorted array or one of DSA's order-statistic trees (rank and select) |
+| `src/map.c` | The engine's hash maps: specs (`kind(name=value, ...)`) and dispatch over DSA's seven backends |
 | `src/regex.c` | XQuery regular expressions: parser, Pike VM, backtracking for back-references, the SQL regex functions |
 | `src/unicode_data.c` | Generated Unicode general categories and simple case mappings |
 | `src/unicode_norm.c` | Generated Unicode normalization tables: combining classes, decompositions, composites |

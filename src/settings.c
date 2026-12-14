@@ -29,44 +29,106 @@
 #ifndef DSADB_DEFAULT_TRACK_STATEMENTS
 #define DSADB_DEFAULT_TRACK_STATEMENTS 0
 #endif
+/* The structures' defaults are specs, as SET takes them:
+ * -DDSADB_DEFAULT_JOIN_MAP='"cuckoo(ways=3,slots=4)"'. A spec the build
+ * gives that does not parse leaves the setting's first kind. */
+#ifndef DSADB_DEFAULT_UNIQUE_MAP
+#define DSADB_DEFAULT_UNIQUE_MAP "swiss"
+#endif
+#ifndef DSADB_DEFAULT_INDEX_MAP
+#define DSADB_DEFAULT_INDEX_MAP "swiss"
+#endif
+#ifndef DSADB_DEFAULT_INDEX_ORDER
+#define DSADB_DEFAULT_INDEX_ORDER "auto"
+#endif
+#ifndef DSADB_DEFAULT_JOIN_MAP
+#define DSADB_DEFAULT_JOIN_MAP "swiss"
+#endif
+#ifndef DSADB_DEFAULT_GROUP_MAP
+#define DSADB_DEFAULT_GROUP_MAP "swiss"
+#endif
+#ifndef DSADB_DEFAULT_DISTINCT_MAP
+#define DSADB_DEFAULT_DISTINCT_MAP "swiss"
+#endif
 
 #define SETTING_BOOL 0
 #define SETTING_INT 1
+#define SETTING_MAP 2              /* Any hash map's spec. */
+#define SETTING_ROOM_MAP 3         /* A map whose reserve promises the room. */
+#define SETTING_ORDER 4            /* An ordered view's spec. */
 
 typedef struct setting_def {
     const char *name;
     int kind;
     long minimum, maximum, initial;
     const char *description;
+    const char *initial_spec;      /* The spec kinds' default. */
 } setting_def_t;
 
 static const setting_def_t settings[DB_SETTING_COUNT] = {
     { "synchronous_commit", SETTING_BOOL, 0, 1, DSADB_DEFAULT_SYNCHRONOUS_COMMIT,
       "on: a commit returns once its log is synced; off: it returns at once, the log synced at the next "
-      "checkpoint, synchronous commit or close (a system crash can lose those commits, not consistency)" },
+      "checkpoint, synchronous commit or close (a system crash can lose those commits, not consistency)", NULL },
     { "checkpoint_pages", SETTING_INT, 0, 1L << 30, DSADB_DEFAULT_CHECKPOINT_PAGES,
       "a live database checkpoints after a commit once its log holds this many 4096-byte pages; 0 only on "
-      "CHECKPOINT" },
+      "CHECKPOINT", NULL },
     { "wal_writer_delay", SETTING_INT, 0, 86400000L, DSADB_DEFAULT_WAL_WRITER_DELAY,
       "milliseconds: with synchronous_commit off, a commit still syncs the log once the last sync is this old, "
-      "which bounds the commits a crash can lose; 0 never by time" },
+      "which bounds the commits a crash can lose; 0 never by time", NULL },
     { "statement_timeout", SETTING_INT, 0, 86400000L, DSADB_DEFAULT_STATEMENT_TIMEOUT,
-      "milliseconds of processor time a statement may run before it is cancelled (57014); 0 without limit" },
+      "milliseconds of processor time a statement may run before it is cancelled (57014); 0 without limit", NULL },
     { "columnar_scans", SETTING_BOOL, 0, 1, DSADB_DEFAULT_COLUMNAR_SCANS,
       "on: aggregates over one table read its INTEGER columns as arrays kept while the table is unchanged; "
-      "off: every scan reads rows" },
+      "off: every scan reads rows", NULL },
     { "compact_ratio", SETTING_INT, 0, 1000, DSADB_DEFAULT_COMPACT_RATIO,
       "a live database rewrites its store as its rows (VACUUM) after a commit once the rows its log changed "
-      "since the last rewrite outnumber its live rows this many times (and 65536); 0 only on VACUUM" },
+      "since the last rewrite outnumber its live rows this many times (and 65536); 0 only on VACUUM", NULL },
     { "track_statements", SETTING_BOOL, 0, 1, DSADB_DEFAULT_TRACK_STATEMENTS,
       "on: each statement an application prepares counts its executions, time and rows in pg_stat_statements; "
-      "off: none is counted" }
+      "off: none is counted", NULL },
+    { "unique_map", SETTING_ROOM_MAP, 0, 0, 0,
+      "the hash map a UNIQUE constraint or primary key made from now on keeps its keys in: swiss, robin_hood "
+      "or open, with their parameters (SELECT * FROM dsadb_structures)", DSADB_DEFAULT_UNIQUE_MAP },
+    { "index_map", SETTING_ROOM_MAP, 0, 0, 0,
+      "the hash map an index made from now on without WITH (map = ...) keeps its keys in: swiss, robin_hood or "
+      "open", DSADB_DEFAULT_INDEX_MAP },
+    { "index_order", SETTING_ORDER, 0, 0, 0,
+      "the structure an index made from now on without WITH (order = ...) keeps its values in order in, for "
+      "ranges and ORDER BY: auto, array, ab, weight_balanced, randomized, treap, avl, chromatic or none",
+      DSADB_DEFAULT_INDEX_ORDER },
+    { "join_map", SETTING_MAP, 0, 0, 0,
+      "the hash map a hash join builds: swiss, robin_hood, cuckoo, open, coalesced, linear or extendible",
+      DSADB_DEFAULT_JOIN_MAP },
+    { "group_map", SETTING_MAP, 0, 0, 0,
+      "the hash map GROUP BY gathers its groups in: any map kind", DSADB_DEFAULT_GROUP_MAP },
+    { "distinct_map", SETTING_MAP, 0, 0, 0,
+      "the hash map DISTINCT, set operations and DISTINCT aggregates keep the rows seen in: any map kind",
+      DSADB_DEFAULT_DISTINCT_MAP }
 };
+
+static int spec_kind(int kind)
+{
+    return kind == SETTING_MAP || kind == SETTING_ROOM_MAP || kind == SETTING_ORDER;
+}
+
+/* A spec's text as its setting reads it: 0 when it reads none. */
+static int spec_parse(const setting_def_t *d, const char *text, size_t size, long *out)
+{
+    long spec;
+    if (d->kind == SETTING_ORDER) {
+        if (!db_order_spec_parse(text, size, &spec)) return 0;
+    } else {
+        if (!db_map_spec_parse(text, size, &spec)) return 0;
+        if (d->kind == SETTING_ROOM_MAP && !db_map_spec_reserves(spec)) return 0;
+    }
+    *out = spec;
+    return 1;
+}
 
 void db_settings_init(db_t *db)
 {
     size_t i;
-    for (i = 0; i < DB_SETTING_COUNT; i++) db->settings[i] = settings[i].initial;
+    for (i = 0; i < DB_SETTING_COUNT; i++) db->settings[i] = db_setting_default((int)i);
 }
 
 static int same_name(const char *a, const char *b, size_t size)
@@ -97,7 +159,38 @@ const char *db_setting_description(int which)
 
 long db_setting_default(int which)
 {
-    return settings[which].initial;
+    long spec;
+    if (!spec_kind(settings[which].kind)) return settings[which].initial;
+    if (!spec_parse(&settings[which], settings[which].initial_spec, strlen(settings[which].initial_spec), &spec))
+        return 0;
+    return spec;
+}
+
+int db_setting_is_spec(int which)
+{
+    return spec_kind(settings[which].kind);
+}
+
+/* pg_settings' vartype. */
+const char *db_setting_type(int which)
+{
+    return settings[which].kind == SETTING_BOOL ? "bool" : settings[which].kind == SETTING_INT ? "integer" :
+           "string";
+}
+
+/* pg_settings' category. */
+const char *db_setting_category(int which)
+{
+    switch (which) {
+    case DB_SETTING_SYNCHRONOUS_COMMIT: case DB_SETTING_CHECKPOINT_PAGES: case DB_SETTING_WAL_WRITER_DELAY:
+        return "Write-Ahead Log";
+    case DB_SETTING_STATEMENT_TIMEOUT: return "Client Connection Defaults / Statement Behavior";
+    case DB_SETTING_TRACK_STATEMENTS: return "Statistics / Cumulative Query and Index Statistics";
+    case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:
+    case DB_SETTING_DISTINCT_MAP:
+        return "Query Tuning / Planner Method Configuration";
+    }
+    return "Resource Usage / Structures";
 }
 
 /* A value's text as its setting reads it; 0 when it reads none. */
@@ -109,6 +202,7 @@ int db_setting_parse(int which, const char *text, size_t size, long *out)
     d = &settings[which];
     while (size && isspace((unsigned char)*text)) text++, size--;
     while (size && isspace((unsigned char)text[size - 1])) size--;
+    if (spec_kind(d->kind)) return spec_parse(d, text, size, out);
     if (d->kind == SETTING_BOOL) {
         if (same_name(text, "on", size) || same_name(text, "true", size) || same_name(text, "yes", size) ||
             same_name(text, "1", size)) *out = 1;
@@ -127,9 +221,17 @@ int db_setting_parse(int which, const char *text, size_t size, long *out)
     return 1;
 }
 
-/* The setting's current value as SHOW reads it, into out (32 bytes do). */
+/* The setting's current value as SHOW reads it, into out (64 bytes do). */
 void db_setting_text(const db_t *db, int which, char *out, size_t room)
 {
+    if (settings[which].kind == SETTING_ORDER) {
+        db_order_spec_text(db->settings[which], out, room);
+        return;
+    }
+    if (spec_kind(settings[which].kind)) {
+        db_map_spec_text(db->settings[which], out, room);
+        return;
+    }
     if (settings[which].kind == SETTING_BOOL) {
         strncpy(out, db->settings[which] ? "on" : "off", room);
         out[room - 1] = '\0';
@@ -246,7 +348,7 @@ static db_status_t setting_result(db_stmt_t *s, const char *text, db_value_t *ou
 db_status_t db_setting_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
 {
     db_t *db;
-    char text[32];
+    char text[64];
     int which;
     long value;
     db = s->db;

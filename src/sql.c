@@ -966,7 +966,8 @@ static char *qualified_name(parser_t *p, db_info_kind_t *info, int *qualified)
     if (p->status == DB_OK && first && first[0] == '.' && !p->stmt->db->internal_auth) {
         parse_fail(p, DB_NOT_FOUND, "unknown table"); return NULL;
     }
-    if (p->status == DB_OK && p->token != TK_DOT && info && first && !strncmp(first, "pg_", 3) &&
+    if (p->status == DB_OK && p->token != TK_DOT && info && first &&
+        (!strncmp(first, "pg_", 3) || !strncmp(first, "dsadb_", 6)) &&
         !ds_rh_map_contains(&p->stmt->db->catalog, &first)) {
         /* PostgreSQL searches pg_catalog first: pg_class is pg_catalog.pg_class. */
         db_info_kind_t kind;
@@ -7663,12 +7664,93 @@ static int prefix_length(const parser_t *p)
 /* An index's method after USING: each builds the same index here
  * (PostgreSQL's, pgvector's HNSW and IVFFlat, MySQL's BTREE and HASH): a
  * search for the nearest vectors reads every row, and finds them exactly. */
-static void index_method(parser_t *p)
+static int index_method(parser_t *p)
 {
-    if (!take_keyword(p, "hash") && !take_keyword(p, "btree") && !take_keyword(p, "hnsw") &&
-        !take_keyword(p, "ivfflat") && !take_keyword(p, "gist") && !take_keyword(p, "gin") &&
-        !take_keyword(p, "brin") && !take_keyword(p, "spgist") && !take_keyword(p, "rtree"))
-        parse_fail(p, DB_SYNTAX, "expected HASH, BTREE, HNSW, IVFFLAT, GIST, GIN, BRIN or SPGIST");
+    int method;
+    for (method = 0; method < DB_METHODS; method++)
+        if (take_keyword(p, db_index_method_name(method))) return method;
+    parse_fail(p, DB_SYNTAX, "expected HASH, BTREE, HNSW, IVFFLAT, GIST, GIN, BRIN or SPGIST");
+    return DB_METHOD_BTREE;
+}
+
+/* WITH (parameter = value, ...) after an index's parts: map and order
+ * choose its structures (internal.h has their specs); PostgreSQL's own
+ * storage parameters (fillfactor, fastupdate, lists, m, ...) are read
+ * and mean nothing here. */
+static void index_with(parser_t *p)
+{
+    expect(p, TK_LPAREN);
+    while (p->status == DB_OK && p->token != TK_RPAREN) {
+        char *name, *text;
+        size_t size, offset;
+        int which;
+        long spec;
+        offset = p->start;
+        name = identifier(p);
+        if (p->status != DB_OK) return;
+        which = !strcmp(name, "map") ? 1 : !strcmp(name, "order") ? 2 : 0;
+        text = NULL;
+        size = 0;
+        if (p->token == TK_EQ) {
+            advance(p);
+            if (p->token == TK_STRING && !p->binary) text = string_literal(p, &size);
+            else if (p->token == TK_NAME && which && followed_by(p, TK_LPAREN, NULL)) {
+                /* A spec with its parameters, unquoted: map = cuckoo(ways = 3). */
+                size_t begin;
+                int depth;
+                begin = p->start;
+                advance(p);
+                for (depth = 0; p->status == DB_OK && p->token != TK_END; advance(p)) {
+                    if (p->token == TK_LPAREN) depth++;
+                    else if (p->token == TK_RPAREN && !--depth) break;
+                }
+                if (p->token != TK_RPAREN) {
+                    parse_fail(p, DB_SYNTAX, "expected ) after the structure's parameters");
+                    return;
+                }
+                text = span_text(p, begin, p->end);
+                size = text ? strlen(text) : 0;
+                advance(p);
+            } else if (p->token == TK_NAME || p->token == TK_NUMBER || p->token == TK_DECIMAL) {
+                text = token_text(p, &size);
+                advance(p);
+            } else {
+                parse_fail(p, DB_SYNTAX, "expected a value for the storage parameter");
+                return;
+            }
+            if (p->status != DB_OK) return;
+        }
+        if (which) {
+            char message[200];
+            if (!text || !(which == 1 ? db_map_spec_parse(text, size, &spec) : db_order_spec_parse(text, size, &spec))) {
+                sprintf(message, "invalid value for parameter \"%s\": %s", name,
+                        which == 1 ? "a map is swiss, robin_hood or open, with its parameters (see dsadb_structures)" :
+                        "an order is auto, array, ab, weight_balanced, randomized, treap, avl, chromatic or none, with its "
+                        "parameters (see dsadb_structures)");
+                p->status = db_fail_state(p->stmt->db, "22023", DB_RANGE, offset, message);
+                return;
+            }
+            if (which == 1 && !db_map_spec_reserves(spec)) {
+                p->status = db_fail_state(p->stmt->db, "22023", DB_RANGE, offset,
+                                          "an index's map must promise the room it reserves: swiss, robin_hood or "
+                                          "open (cuckoo, coalesced, linear and extendible serve joins, GROUP BY and "
+                                          "DISTINCT)");
+                return;
+            }
+            if (p->stmt->index_unique) {
+                p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, offset,
+                                          "a UNIQUE index keeps its keys as unique_map says; map and order are "
+                                          "for other indexes");
+                return;
+            }
+            if (which == 1) p->stmt->index_options.map = spec;
+            else p->stmt->index_options.order = spec;
+            p->stmt->index_given |= which;
+        }
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
 }
 
 /* (part [opclass] [ASC | DESC] [NULLS {FIRST | LAST}], ...): a part is a
@@ -7720,7 +7802,7 @@ static void index_parts(parser_t *p, db_unique_def_t *def, size_t *expressions)
 static void index_options(parser_t *p)
 {
     while (p->status == DB_OK) {
-        if (take_keyword(p, "using")) index_method(p);
+        if (take_keyword(p, "using")) p->stmt->index_options.method = index_method(p);
         else if (take_keyword(p, "key_block_size")) {
             if (p->token == TK_EQ) advance(p);
             if (p->token == TK_NUMBER) advance(p);
@@ -7771,10 +7853,12 @@ static void mysql_index(parser_t *p, db_unique_def_t *def)
         if (!take_keyword(p, "index")) take_keyword(p, "key");
     } else if (!take_keyword(p, "index")) expect_keyword(p, "key");
     if (p->status == DB_OK && p->token == TK_NAME && !keyword(p, "using")) def->name = identifier(p);
-    if (p->status == DB_OK && take_keyword(p, "using")) index_method(p);
+    if (p->status == DB_OK && take_keyword(p, "using")) def->method = index_method(p);
     if (p->status != DB_OK) return;
     index_parts(p, def, &expressions);
+    p->stmt->index_options.method = def->method;
     index_options(p);
+    def->method = p->stmt->index_options.method;
 }
 
 static void create_index(parser_t *p)
@@ -7797,7 +7881,7 @@ static void create_index(parser_t *p)
     else if (p->stmt->if_not_exists) parse_fail(p, DB_SYNTAX, "IF NOT EXISTS needs an index name");
     expect_keyword(p, "on");
     p->stmt->table_name = relation_name(p, NULL);
-    if (take_keyword(p, "using")) index_method(p);
+    if (take_keyword(p, "using")) p->stmt->index_options.method = index_method(p);
     if (p->status != DB_OK) return;
     parts_begin = p->start;
     p->stmt->index_parts_count = 0;
@@ -7833,12 +7917,7 @@ static void create_index(parser_t *p)
         }
         expect(p, TK_RPAREN);
     }
-    if (take_keyword(p, "with")) {
-        /* WITH (storage_parameter = value, ...): accepted. */
-        expect(p, TK_LPAREN);
-        while (p->status == DB_OK && p->token != TK_RPAREN && p->token != TK_END) advance(p);
-        expect(p, TK_RPAREN);
-    }
+    if (take_keyword(p, "with")) index_with(p);
     if (p->status == DB_OK && take_keyword(p, "tablespace")) identifier(p);
     if (p->status == DB_OK && keyword(p, "where")) {
         /* A partial index: an ordinary one indexes the whole table, which
@@ -7876,6 +7955,51 @@ static void create_index(parser_t *p)
     }
     if (p->status == DB_OK && ds_vec_push(&p->stmt->unique_defs, &def) != DS_OK)
         p->status = db_alloc_error(p->stmt->db);
+}
+
+/* ALTER INDEX [IF EXISTS] name {SET (parameter = value, ...) | RESET
+ * (parameter, ...) | RENAME TO new | SET TABLESPACE t | ALTER [COLUMN] n
+ * SET STATISTICS k}: map and order choose the structures again (the
+ * index is rebuilt), the others are read and mean nothing here. */
+static void alter_index(parser_t *p)
+{
+    int qualified;
+    p->stmt->kind = ST_ALTER_INDEX;
+    if (take_keyword(p, "if")) {
+        expect_keyword(p, "exists");
+        p->stmt->if_exists = 1;
+    }
+    p->stmt->constraint_name = qualified_name(p, NULL, &qualified);
+    if (p->stmt->constraint_name) p->stmt->constraint_name = (char *)db_bare_name(p->stmt->constraint_name);
+    if (p->status != DB_OK) return;
+    if (take_keyword(p, "rename")) {
+        expect_keyword(p, "to");
+        p->stmt->new_name = identifier(p);
+    } else if (take_keyword(p, "set")) {
+        if (take_keyword(p, "tablespace")) identifier(p);
+        else index_with(p);
+    } else if (take_keyword(p, "reset")) {
+        expect(p, TK_LPAREN);
+        while (p->status == DB_OK && p->token != TK_RPAREN) {
+            char *name;
+            name = identifier(p);
+            if (p->status != DB_OK) return;
+            if (!strcmp(name, "map")) p->stmt->index_reset |= 1;
+            else if (!strcmp(name, "order")) p->stmt->index_reset |= 2;
+            if (p->token != TK_COMMA) break;
+            advance(p);
+        }
+        expect(p, TK_RPAREN);
+    } else if (take_keyword(p, "alter")) {
+        take_keyword(p, "column");
+        if (p->token == TK_NUMBER) advance(p);
+        else identifier(p);
+        expect_keyword(p, "set");
+        expect_keyword(p, "statistics");
+        if (p->token == TK_MINUS) advance(p);
+        if (p->token == TK_NUMBER) advance(p);
+        else parse_fail(p, DB_SYNTAX, "SET STATISTICS takes a number");
+    } else parse_fail(p, DB_SYNTAX, "expected RENAME, SET, RESET or ALTER");
 }
 
 /* ADD [CONSTRAINT name] CHECK (...) | UNIQUE ... | FOREIGN KEY ... */
@@ -19630,7 +19754,25 @@ static void session_assignments(parser_t *p)
             if (take_keyword(p, "default")) value = db_setting_default(which);
             else {
                 if (p->token == TK_STRING && !p->binary) text = string_literal(p, &size);
-                else if (p->token == TK_NAME || p->token == TK_NUMBER || p->token == TK_WIDE ||
+                else if (p->token == TK_NAME && db_setting_is_spec(which) && followed_by(p, TK_LPAREN, NULL)) {
+                    /* A structure's spec with its parameters, unquoted:
+                     * SET join_map = cuckoo(ways = 3). */
+                    size_t begin;
+                    int depth;
+                    begin = p->start;
+                    advance(p);
+                    for (depth = 0; p->status == DB_OK && p->token != TK_END; advance(p)) {
+                        if (p->token == TK_LPAREN) depth++;
+                        else if (p->token == TK_RPAREN && !--depth) break;
+                    }
+                    if (p->token != TK_RPAREN) {
+                        parse_fail(p, DB_SYNTAX, "expected ) after the structure's parameters");
+                        return;
+                    }
+                    text = span_text(p, begin, p->end);
+                    size = text ? strlen(text) : 0;
+                    advance(p);
+                } else if (p->token == TK_NAME || p->token == TK_NUMBER || p->token == TK_WIDE ||
                          p->token == TK_DECIMAL || p->token == TK_FLOAT) {
                     text = token_text(p, &size);
                     advance(p);
@@ -20579,6 +20721,7 @@ static void parse_statement(parser_t *pp)
             expect_keyword(&p, "wrapper");
             if (p.status == DB_OK) foreign_statement(&p, 3, "WRAPPER");
         }
+        else if (take_keyword(&p, "index")) alter_index(&p);
         else if (take_keyword(&p, "sequence")) {
             size_t offset;
             stmt->kind = ST_ALTER_SEQUENCE;

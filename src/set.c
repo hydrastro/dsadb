@@ -47,7 +47,7 @@ void db_set_close(db_stmt_t *s, db_set_t *node)
         db_set_close(s, node->left);
         db_set_close(s, node->right);
     }
-    if (node->map_ready) ds_swiss_map_destroy(&node->counts);
+    if (node->map_ready) db_map_destroy(&node->counts);
     db_free_text(s->db, &node->text);
     node->map_ready = node->right_ready = node->finished = 0;
     node->position = 0;
@@ -94,7 +94,7 @@ static db_status_t remember(db_stmt_t *s, db_set_t *node, size_t count)
     db_status_t status;
     status = db_hold_text(s->db, s->set_row, node->width, &node->text);
     if (status != DB_OK) return status;
-    if (ds_swiss_map_insert(&node->counts, s->set_row, &count) != DS_OK)
+    if (db_map_insert(&node->counts, s->set_row, &count) != DS_OK)
         return db_alloc_error(s->db);
     return DB_OK;
 }
@@ -129,7 +129,7 @@ static db_status_t count_right(db_stmt_t *s, db_set_t *node)
     db_status_t status;
     size_t *count;
     while ((status = operand(s, node, node->right)) == DB_ROW) {
-        count = (size_t *)ds_swiss_map_get(&node->counts, s->set_row);
+        count = (size_t *)db_map_get(&node->counts, s->set_row);
         if (!count) {
             status = remember(s, node, 1);
             if (status != DB_OK) return status;
@@ -149,7 +149,7 @@ static db_status_t next_row(db_stmt_t *s, db_set_t *node)
     size_t *count;
     if (node->op == SET_INPUT) return input_next(s, node);
     if (!node->map_ready && !(node->all && node->op == SET_UNION)) {
-        status = db_tuple_map(s, &node->counts, &node->width, sizeof(size_t));
+        status = db_tuple_map(s, &node->counts, &node->width, sizeof(size_t), DB_MAP_ROLE_DISTINCT);
         if (status != DB_OK) return status;
         node->map_ready = 1;
     }
@@ -164,7 +164,7 @@ static db_status_t next_row(db_stmt_t *s, db_set_t *node)
             status = operand(s, node, node->right);
         if (status != DB_ROW) return status;
         if (node->op == SET_UNION && node->all) return DB_ROW;
-        count = (size_t *)ds_swiss_map_get(&node->counts, s->set_row);
+        count = (size_t *)db_map_get(&node->counts, s->set_row);
         if (node->op == SET_INTERSECT) {
             if (!count || !*count) continue;
             (*count)--;

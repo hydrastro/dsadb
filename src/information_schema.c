@@ -1548,7 +1548,7 @@ static db_status_t pg_catalog_view(db_t *db, db_table_t *view)
     }
     if (view->info == INFO_PG_SETTINGS) {
         for (i = 0; i < DB_SETTING_COUNT && status == DB_OK; i++) {
-            char text[32], boot[32];
+            char text[64], boot[64];
             long saved;
             db_setting_text(db, (int)i, text, sizeof(text));
             saved = db->settings[i];
@@ -1558,10 +1558,10 @@ static db_status_t pg_catalog_view(db_t *db, db_table_t *view)
             v[0] = text_value(db_setting_name((int)i));
             v[1] = text_value(text);
             db_value_clear(&v[2]);
-            v[3] = text_value("Write-Ahead Log");
+            v[3] = text_value(db_setting_category((int)i));
             v[4] = text_value(db_setting_description((int)i));
             v[5] = text_value("user");
-            v[6] = text_value(!strcmp(boot, "on") || !strcmp(boot, "off") ? "bool" : "integer");
+            v[6] = text_value(db_setting_type((int)i));
             v[7] = text_value(!strcmp(text, boot) ? "default" : "session");
             db_value_clear(&v[8]);
             db_value_clear(&v[9]);

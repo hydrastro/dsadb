@@ -1169,6 +1169,7 @@ const char *db_command_tag(const db_stmt_t *stmt)
     case ST_DECLARE_CURSOR: return "DECLARE CURSOR";
     case ST_CLOSE_CURSOR: return "CLOSE CURSOR";
     case ST_COMMENT: return "COMMENT";
+    case ST_ALTER_INDEX: return "ALTER INDEX";
     case ST_SET_TRANSACTION: case ST_SET_ZONE: case ST_SET_AUTHORIZATION: case ST_SET_SCHEMA: return "SET";
     case ST_SET_CONSTRAINTS: return "SET CONSTRAINTS";
     default: return NULL;
@@ -1371,7 +1372,7 @@ static void clear_source(db_t *db, db_derived_t *d)
 static void memo_clear(db_t *db, db_derived_t *d)
 {
     if (d->memo) {
-        ds_swiss_map_destroy(d->memo);
+        db_map_destroy(d->memo);
         db_free(db, d->memo);
         d->memo = NULL;
     }
@@ -1431,7 +1432,7 @@ static void release_guard(db_stmt_t *stmt)
         ds_vec_destroy(&stmt->results);
         db_close_distinct_filter(stmt);
         if (stmt->candidate) {
-            if (stmt->distinct && !stmt->sorted_distinct) ds_swiss_map_destroy(&stmt->output_set);
+            if (stmt->distinct && !stmt->sorted_distinct) db_map_destroy(&stmt->output_set);
             db_free(stmt->db, stmt->candidate);
             stmt->candidate = NULL;
         }
@@ -2263,8 +2264,11 @@ static db_status_t journal_create(db_stmt_t *s, db_change_t *change, int journal
         if (u->index_kind == 1) {
             /* A MySQL INDEX or KEY: a secondary index. */
             db_index_t *ix;
+            db_index_options_t options;
+            db_index_default_options(s->db, u->method, &options);
             status = ds_vec_reserve(&change->table->indexes, ds_vec_size(&change->table->indexes) + 1) == DS_OK ?
-                     db_index_new(s->db, change->table, u->name, u->index, u->count, &ix) : db_alloc_error(s->db);
+                     db_index_new(s->db, change->table, u->name, u->index, u->count, &options, &ix) :
+                     db_alloc_error(s->db);
             if (status == DB_OK) ds_vec_push(&change->table->indexes, &ix);
         } else
         status = db_unique_add(s->db, change->table, u->name, u->index, u->count,
@@ -3307,7 +3311,7 @@ static int streaming_arm(const db_stmt_t *arm, const db_table_t *t)
 typedef struct db_queue {
     db_t *db;
     db_derived_t *d;
-    ds_swiss_map_t *seen;
+    db_map_t *seen;
     size_t cap;
 } db_queue_t;
 
@@ -3324,11 +3328,11 @@ static db_status_t enqueue(db_queue_t *q, db_row_slot_t *slot)
         return DB_DONE;
     }
     if (!q->d->union_all) {
-        if (ds_swiss_map_contains(q->seen, slot->row)) {
+        if (db_map_contains(q->seen, slot->row)) {
             db_row_destroy(q->db, slot->row, width);
             return DB_OK;
         }
-        if (ds_swiss_map_insert(q->seen, slot->row, NULL) != DS_OK) {
+        if (db_map_insert(q->seen, slot->row, NULL) != DS_OK) {
             db_row_destroy(q->db, slot->row, width);
             return db_alloc_error(q->db);
         }
@@ -3380,7 +3384,7 @@ static db_status_t queue_row(void *user, const db_value_t *values)
  * end. Rows are expanded in the order the iterations would expand them,
  * one level after another, in one run of the arm. */
 static db_status_t stream_recursive(db_stmt_t *s, db_derived_t *d, db_stmt_t *arm, ds_vec_t *fresh,
-                                    ds_swiss_map_t *seen, size_t cap)
+                                    db_map_t *seen, size_t cap)
 {
     const db_batch_t *batch;
     db_page_scan_stats_t pages;
@@ -3417,7 +3421,7 @@ static db_status_t materialize_recursive(db_stmt_t *s, db_derived_t *d)
 {
     db_stmt_t *arms[DB_MAX_COLUMNS + 1];
     ds_vec_t result, fresh;
-    ds_swiss_map_t seen;
+    db_map_t seen;
     db_table_t *t;
     db_row_slot_t *slot;
     size_t count, width, i, keep, cap, limit, offset;
@@ -3435,7 +3439,7 @@ static db_status_t materialize_recursive(db_stmt_t *s, db_derived_t *d)
     ds_vec_init(&result, sizeof(db_row_slot_t), &s->db->context);
     ds_vec_init(&fresh, sizeof(db_row_slot_t), &s->db->context);
     if (!d->union_all) {
-        status = db_tuple_map(s, &seen, &width, 0);
+        status = db_tuple_map(s, &seen, &width, 0, DB_MAP_ROLE_DISTINCT);
         if (status != DB_OK) return status;
     }
     /* Consumers, including the arms, read the working table directly. */
@@ -3449,7 +3453,7 @@ static db_status_t materialize_recursive(db_stmt_t *s, db_derived_t *d)
             destroy_slots(s->db, &fresh, width, 0);
             ds_vec_destroy(&fresh);
             ds_vec_destroy(&result);
-            if (!d->union_all) ds_swiss_map_destroy(&seen);
+            if (!d->union_all) db_map_destroy(&seen);
             if (status != DB_OK) {
                 destroy_slots(s->db, &t->rows, width, 0);
                 d->ready = 0;
@@ -3473,11 +3477,11 @@ static db_status_t materialize_recursive(db_stmt_t *s, db_derived_t *d)
         for (i = 0; i < ds_vec_size(&fresh); i++) {
             slot = (db_row_slot_t *)ds_vec_at(&fresh, i);
             if (!d->union_all) {
-                if (ds_swiss_map_contains(&seen, slot->row)) {
+                if (db_map_contains(&seen, slot->row)) {
                     db_row_destroy(s->db, slot->row, width);
                     continue;
                 }
-                if (ds_swiss_map_insert(&seen, slot->row, NULL) != DS_OK) {
+                if (db_map_insert(&seen, slot->row, NULL) != DS_OK) {
                     status = db_alloc_error(s->db);
                     db_row_destroy(s->db, slot->row, width);
                     break;
@@ -3518,7 +3522,7 @@ static db_status_t materialize_recursive(db_stmt_t *s, db_derived_t *d)
     }
     destroy_slots(s->db, &fresh, width, 0);
     ds_vec_destroy(&fresh);
-    if (!d->union_all) ds_swiss_map_destroy(&seen);
+    if (!d->union_all) db_map_destroy(&seen);
     ds_vec_destroy(&t->rows);
     if (status != DB_OK) {
         destroy_slots(s->db, &result, width, 0);
@@ -3839,7 +3843,7 @@ static db_status_t prepare_subquery(db_stmt_t *s, db_derived_t *d, size_t offset
             db_index_t *ix;
             db_value_t *row;
             for (j = 0; j < d->row_width; j++) columns[j] = j;
-            status = db_index_new(s->db, d->table, "", columns, d->row_width, &ix);
+            status = db_index_new(s->db, d->table, "", columns, d->row_width, NULL, &ix);
             if (status != DB_OK) return status;
             if (ds_vec_push(&d->table->indexes, &ix) != DS_OK) {
                 db_index_free(s->db, ix);
@@ -4094,13 +4098,13 @@ static db_status_t memo_find(db_stmt_t *s, db_derived_t *d, const db_value_t *va
             d->memo_state = 3;
             return DB_OK;
         }
-        d->memo = (ds_swiss_map_t *)db_alloc(s->db, sizeof(*d->memo));
+        d->memo = (db_map_t *)db_alloc(s->db, sizeof(*d->memo));
         if (!d->memo) return db_alloc_error(s->db);
-        status = db_tuple_map_db(s->db, d->memo, &d->correlated, sizeof(db_value_t));
+        status = db_tuple_map_db(s->db, d->memo, &d->correlated, sizeof(db_value_t), DB_MAP_ROLE_OTHER);
         if (status != DB_OK) { db_free(s->db, d->memo); d->memo = NULL; return status; }
         d->memo_state = 1;
     }
-    found = (db_value_t *)ds_swiss_map_get(d->memo, values);
+    found = (db_value_t *)db_map_get(d->memo, values);
     if (found) {
         *out = *found;
         d->memo_hits++;
@@ -4116,14 +4120,14 @@ static db_status_t memo_keep(db_stmt_t *s, db_derived_t *d, const db_value_t *va
 {
     db_value_t key[DB_MAX_COLUMNS], value;
     db_status_t status;
-    if (d->memo_state != 1 || !memo_keys(values, d->correlated) || ds_swiss_map_size(d->memo) >= 65536 ||
+    if (d->memo_state != 1 || !memo_keys(values, d->correlated) || db_map_size(d->memo) >= 65536 ||
         (db_is_string(result->type) && result->u.basic.text.size > 4096)) return DB_OK;
     memcpy(key, values, d->correlated * sizeof(*key));
     value = *result;
     status = db_hold_text(s->db, key, d->correlated, &d->memo_text);
     if (status == DB_OK) status = db_hold_text(s->db, &value, 1, &d->memo_text);
     if (status != DB_OK) return status;
-    if (ds_swiss_map_insert(d->memo, key, &value) != DS_OK) return db_alloc_error(s->db);
+    if (db_map_insert(d->memo, key, &value) != DS_OK) return db_alloc_error(s->db);
     return DB_OK;
 }
 
@@ -7140,7 +7144,7 @@ static db_status_t probe_index(db_stmt_t *s)
                 return DB_OK;
             }
         db_unique_tag(s->unique_probe, key);
-        slot = (const size_t *)ds_swiss_map_get(&s->unique_probe->map, key);
+        slot = (const size_t *)db_map_get(&s->unique_probe->map, key);
         if (slot) s->index_slots[s->probe_count++] = *slot;
         return DB_OK;
     }
@@ -8274,7 +8278,8 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         }
     } else if (stmt->kind == ST_MATVIEW || stmt->kind == ST_COMMENT || stmt->kind == ST_COLLATION ||
                stmt->kind == ST_POLICY || stmt->kind == ST_PARTITION || stmt->kind == ST_FOREIGN ||
-               stmt->kind == ST_DROP_LIST || stmt->kind == ST_OWNED || stmt->kind == ST_EXPR_INDEX) {
+               stmt->kind == ST_DROP_LIST || stmt->kind == ST_OWNED || stmt->kind == ST_EXPR_INDEX ||
+               stmt->kind == ST_ALTER_INDEX) {
         /* Its statements commit or roll back together. */
         size_t mark;
         int implicit;
@@ -8285,7 +8290,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
                  stmt->kind == ST_POLICY ? db_policy(stmt) : stmt->kind == ST_PARTITION ? db_partition(stmt) :
                  stmt->kind == ST_FOREIGN ? db_foreign(stmt) : stmt->kind == ST_DROP_LIST ? drop_list(stmt) :
                  stmt->kind == ST_OWNED ? db_owned(stmt) : stmt->kind == ST_EXPR_INDEX ? db_expression_index(stmt) :
-                 db_matview(stmt);
+                 stmt->kind == ST_ALTER_INDEX ? db_alter_index(stmt) : db_matview(stmt);
         status = end_implicit(stmt->db, implicit, mark, status);
     } else if (stmt->kind == ST_COPY_OUT) status = db_copy_write(stmt);
     else if (stmt->kind >= ST_BEGIN) status = db_control(stmt);

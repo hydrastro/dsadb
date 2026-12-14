@@ -6,9 +6,133 @@
 #include <dsa/structures/vec.h>
 #include <dsa/structures/swiss_map.h>
 #include <dsa/structures/rh_map.h>
+#include <dsa/structures/cuckoo_map.h>
+#include <dsa/structures/open_map.h>
+#include <dsa/structures/coalesced_map.h>
+#include <dsa/structures/linear_hash_map.h>
+#include <dsa/structures/extendible_hash.h>
 #include <limits.h>
 #include <string.h>
 #include <stdlib.h>
+
+/* ---- Hash maps whose structure a spec chooses (map.c) ----------------
+ * Every hash map the engine keeps (UNIQUE keys, secondary indexes, hash
+ * joins, GROUP BY, DISTINCT, ...) is a db_map_t: one of DSA's seven
+ * backends, chosen by a spec, with the backend's own tuning. A spec packs
+ * the kind (low 4 bits) and three 7-bit parameters (0: the backend's
+ * default) into a long; its text is kind[(name=value, ...)]:
+ *   swiss                            SIMD-style control bytes (the default)
+ *   robin_hood                       linear probing, the poorer key keeps the slot
+ *   cuckoo(ways=2..4, slots=1..8, stash=0..120)
+ *                                    bucketized cuckoo: worst-case O(1) lookups
+ *   open(probe=linear|quadratic|double, discipline=fcfs|lcfs|robin_hood)
+ *                                    open addressing, any probe and discipline
+ *   coalesced(insertion=late|early, address=1..100)
+ *                                    chains through the table, a cellar
+ *   linear(split=load|overflow, bucket=1..120, load=1..100)
+ *                                    linear hashing: grows a bucket at a time
+ *   extendible(bucket=1..120)        extendible hashing: directory doubling
+ * The last three grow as they go and cannot reserve room ahead, so maps a
+ * write must be able to fill without failing (UNIQUE keys, secondary
+ * indexes) take only the first four. */
+#define DB_MAP_SWISS 0
+#define DB_MAP_ROBIN_HOOD 1
+#define DB_MAP_CUCKOO 2
+#define DB_MAP_OPEN 3
+#define DB_MAP_COALESCED 4
+#define DB_MAP_LINEAR 5
+#define DB_MAP_EXTENDIBLE 6
+#define DB_MAP_KINDS 7
+#define DB_MAP_SPEC(kind, p0, p1, p2) ((long)(kind) | ((long)(p0) << 4) | ((long)(p1) << 11) | ((long)(p2) << 18))
+#define DB_MAP_KIND(spec) ((int)((spec) & 15))
+#define DB_MAP_PARAM(spec, i) ((int)(((spec) >> (4 + 7 * (i))) & 127))
+typedef unsigned long (*db_map_hash_fn)(const void *key, void *user);
+typedef bool (*db_map_equal_fn)(const void *a, const void *b, void *user);
+typedef struct db_map {
+    union {
+        ds_swiss_map_t swiss;
+        ds_rh_map_t rh;
+        ds_cuckoo_map_t cuckoo;
+        ds_open_map_t open;
+        ds_coalesced_map_t coalesced;
+        ds_linear_hash_map_t linear;
+        ds_extendible_hash_t extendible;
+    } u;
+    int kind;
+    long spec;                     /* The spec it was made from (dsadb_indexes shows it). */
+    db_map_equal_fn equal;         /* Its keys' equality, for callers comparing keys. */
+    void *user;
+    db_map_hash_fn hash;           /* To move its entries to a Swiss table (map.c). */
+    size_t key_size, value_size;
+    ds_context_t *context;
+} db_map_t;
+/* Parse a spec's text (0 when it is not one); write one (64 bytes do). */
+int db_map_spec_parse(const char *text, size_t size, long *out);
+void db_map_spec_text(long spec, char *out, size_t room);
+/* Whether the kind reserves room ahead (swiss, robin_hood, cuckoo, open). */
+int db_map_spec_reserves(long spec);
+ds_status_t db_map_init_spec(db_map_t *m, long spec, size_t key_size, size_t value_size, db_map_hash_fn hash,
+                             db_map_equal_fn equal, void *user, ds_context_t *context);
+void db_map_destroy(db_map_t *m);
+ds_status_t db_map_put(db_map_t *m, const void *key, const void *value);
+ds_status_t db_map_insert(db_map_t *m, const void *key, const void *value);
+void *db_map_emplace(db_map_t *m, const void *key, bool *inserted);
+void *db_map_get(const db_map_t *m, const void *key);
+bool db_map_contains(const db_map_t *m, const void *key);
+ds_status_t db_map_remove(db_map_t *m, const void *key, void *out);
+void db_map_clear(db_map_t *m);
+ds_status_t db_map_reserve(db_map_t *m, size_t count);
+void db_map_compact(db_map_t *m);
+size_t db_map_size(const db_map_t *m);
+bool db_map_next(const db_map_t *m, size_t *cursor, const void **key, void **value);
+const char *db_map_kind_name(int kind);
+/* An index's ordered view (index.c): a sorted array merged on read, or one
+ * of DSA's trees with subtree counts, the pairs noted since the last read
+ * inserted in O(log n) each; or none. Specs as for maps:
+ *   auto                                  the array, until writes keep coming
+ *                                         between reads of a large view; then
+ *                                         ab(a=16,b=64) (the default)
+ *   array                                 sorted array
+ *   ab(a=2..60, b=3..120)                 (a,b)-tree, 2a - 1 <= b (default 4, 8)
+ *   weight_balanced(delta=1.1..12.7, gamma=1.0..12.6)  BB[alpha] (default 3, 2)
+ *   randomized                            randomized BST (Martinez and Roura)
+ *   treap                                 treap with subtree sizes
+ *   avl                                   AVL tree with subtree sizes
+ *   chromatic(deferred=off|on, routers=pointer|inline)  relaxed red-black tree
+ *   none                                  no view: ranges read the table */
+#define DB_ORDER_AUTO 0
+#define DB_ORDER_ARRAY 1
+#define DB_ORDER_AB 2
+#define DB_ORDER_WB 3
+#define DB_ORDER_RBST 4
+#define DB_ORDER_TREAP 5
+#define DB_ORDER_AVL 6
+#define DB_ORDER_CHROMATIC 7
+#define DB_ORDER_NONE 8
+#define DB_ORDER_KINDS 9
+int db_order_spec_parse(const char *text, size_t size, long *out);
+void db_order_spec_text(long spec, char *out, size_t room);
+const char *db_order_kind_name(int kind);
+int db_spec_choice(int family, int i, const char **name, char *parameters, size_t room);
+/* A secondary index's structures (CREATE INDEX ... USING method WITH
+ * (map = '...', order = '...')): its key map and its ordered view. */
+typedef struct db_index_options {
+    long map, order;
+    int method;                     /* USING: DB_METHOD_*. */
+} db_index_options_t;
+/* The access methods CREATE INDEX ... USING names, kept to show and dump:
+ * a hash index keeps no ordered view unless WITH (order = ...) asks; every
+ * other builds what btree does. */
+#define DB_METHOD_BTREE 0
+#define DB_METHOD_HASH 1
+#define DB_METHOD_GIST 2
+#define DB_METHOD_GIN 3
+#define DB_METHOD_BRIN 4
+#define DB_METHOD_SPGIST 5
+#define DB_METHOD_HNSW 6
+#define DB_METHOD_IVFFLAT 7
+#define DB_METHOD_RTREE 8
+#define DB_METHODS 9
 
 /* Inside the engine, db_prepare is the plain one: SQL the engine writes
  * itself is standard. The public db_prepare first rewrites MySQL's text
@@ -185,7 +309,7 @@ typedef struct db_unique {
     int index;                     /* Made by CREATE UNIQUE INDEX, not a constraint. */
     int primary;                   /* The PRIMARY KEY, unless one INTEGER column (primary). */
     int overlaps;                  /* WITHOUT OVERLAPS the table's period: no map, checked after writes. */
-    ds_swiss_map_t map;
+    db_map_t map;
     /* The columns' collations: key cells compare and hash under them. */
     unsigned char collations[DB_MAX_COLUMNS];
     int collated;
@@ -197,7 +321,7 @@ void db_unique_tag(const db_unique_t *u, db_value_t *key);
  * cells maps to the newest slot with that hash, and the slots of one hash
  * form a doubly linked chain through next and prev. */
 typedef struct db_index_chains {
-    ds_swiss_map_t heads;          /* unsigned long hash -> size_t slot */
+    db_map_t heads;          /* unsigned long hash -> size_t slot */
     size_t *next, *prev;
     size_t capacity;
 } db_index_chains_t;
@@ -217,6 +341,7 @@ typedef struct db_index {
     size_t count;
     size_t columns[DB_MAX_COLUMNS];
     db_index_chains_t chains;
+    db_index_options_t options;    /* Its structures: map, order and method. */
     struct db_index_order *order;  /* The first column's values in order, once a range wanted them. */
     struct db_index_text *text;    /* Its tsvectors inverted, once a text search wanted them (fts.c). */
 } db_index_t;
@@ -269,7 +394,9 @@ typedef enum db_info_kind {
     INFO_PG_SEQUENCE, INFO_PG_TABLESPACE, INFO_PG_LANGUAGE, INFO_PG_ENUM, INFO_PG_STATISTIC_EXT,
     INFO_PG_PUBLICATION, INFO_PG_PUBLICATION_REL, INFO_PG_PUBLICATION_NAMESPACE, INFO_PG_DEPEND,
     INFO_PG_REWRITE, INFO_PG_EXTENSION, INFO_PG_INDEXES, INFO_PG_MATVIEWS, INFO_PG_SEQUENCES,
-    INFO_PG_STAT_STATEMENTS
+    INFO_PG_STAT_STATEMENTS,
+    INFO_DSADB_INDEXES,
+    INFO_DSADB_STRUCTURES
 } db_info_kind_t;
 db_info_kind_t db_pg_catalog_view(const char *name);
 typedef struct db_info_field {
@@ -811,7 +938,7 @@ typedef struct db_aggregate {
     db_aggregate_kind_t kind;
     size_t average_offset;
     int distinct;
-    ds_swiss_map_t *seen;
+    db_map_t *seen;
     struct db_distinct_run *distinct_run;
     db_program_t *argument;        /* NULL for COUNT(*). */
     db_program_t *filter;
@@ -930,7 +1057,7 @@ typedef struct db_derived {
     /* A correlated scalar or EXISTS subquery's results by outer values,
      * for one execution of the enclosing statement (db.c, memo_find).
      * memo_state: 0 untried, 1 in use, 2 off this execution, 3 never. */
-    ds_swiss_map_t *memo;
+    db_map_t *memo;
     db_text_block_t *memo_text;
     size_t memo_hits, memo_misses;
     int memo_state;
@@ -1234,6 +1361,7 @@ typedef struct db_unique_def {
     /* CREATE TABLE's MySQL index definitions: 1 an INDEX or KEY (a
      * secondary index), 2 a UNIQUE INDEX or KEY (a UNIQUE index). */
     int index_kind;
+    int method;                    /* An index's USING: DB_METHOD_*. */
 } db_unique_def_t;
 
 /* MERGE runs one query, `source LEFT JOIN target ON condition`, whose
@@ -1288,7 +1416,8 @@ typedef enum db_kind {
     ST_FOREIGN,                    /* CREATE and DROP FOREIGN DATA WRAPPER, SERVER, USER MAPPING. */
     ST_DROP_LIST,                  /* DROP TABLE a, b, ...: each dropped, all or nothing. */
     ST_OWNED,                      /* ALTER SEQUENCE ... OWNED BY (owned.c). */
-    ST_EXPR_INDEX                  /* CREATE INDEX on an expression (exprindex.c). */
+    ST_EXPR_INDEX,                 /* CREATE INDEX on an expression (exprindex.c). */
+    ST_ALTER_INDEX                 /* ALTER INDEX: SET, RESET, RENAME TO (exprindex.c). */
 } db_kind_t;
 
 /* Privileges (SQL:2023 12.3): what GRANT names, as bits. */
@@ -1370,7 +1499,7 @@ typedef struct db_table_contents {
     db_keymap_t index;
     size_t holes;
     unsigned long last_id;
-    ds_swiss_map_t *unique_maps;    /* TRUNCATE: the UNIQUE maps of these rows. */
+    db_map_t *unique_maps;    /* TRUNCATE: the UNIQUE maps of these rows. */
     db_index_chains_t *index_chains; /* TRUNCATE: the index chains of these rows. */
     size_t unique_count, index_count; /* How many there were at TRUNCATE. */
 } db_table_contents_t;
@@ -1438,6 +1567,12 @@ enum {
     DB_SETTING_COLUMNAR_SCANS,
     DB_SETTING_COMPACT_RATIO,
     DB_SETTING_TRACK_STATEMENTS,
+    DB_SETTING_UNIQUE_MAP,
+    DB_SETTING_INDEX_MAP,
+    DB_SETTING_INDEX_ORDER,
+    DB_SETTING_JOIN_MAP,
+    DB_SETTING_GROUP_MAP,
+    DB_SETTING_DISTINCT_MAP,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -1459,6 +1594,9 @@ int db_setting_find(const char *name, size_t size);
 const char *db_setting_name(int which);
 const char *db_setting_description(int which);
 long db_setting_default(int which);
+int db_setting_is_spec(int which);
+const char *db_setting_type(int which);
+const char *db_setting_category(int which);
 int db_setting_parse(int which, const char *text, size_t size, long *out);
 void db_setting_text(const db_t *db, int which, char *out, size_t room);
 void db_setting_assign(db_t *db, int which, long value, int local);
@@ -1496,7 +1634,7 @@ struct db {
      * doomed when its changes could not return. */
     size_t parked;
     ds_vec_t parked_owners;
-    ds_swiss_map_t row_locks;
+    db_map_t row_locks;
     ds_vec_t key_holds;
     int row_locks_ready;
     const void *lock_holder;
@@ -1646,7 +1784,7 @@ typedef struct db_set {
     const db_batch_t *batch;
     size_t position;
     int opened, finished, right_ready, map_ready;
-    ds_swiss_map_t counts;
+    db_map_t counts;
     db_text_block_t *text;
 } db_set_t;
 
@@ -1745,7 +1883,7 @@ struct db_stmt {
     int hashing_groups;            /* Hybrid hash grouping is reading its input. */
     /* Hybrid hash grouping: groups in a map (phase 1), then the group sort
      * (phase 2), then done (3); 0 before it starts. */
-    ds_swiss_map_t hybrid_map;
+    db_map_t hybrid_map;
     db_text_block_t *hybrid_text;
     size_t hybrid_width, hybrid_cursor;
     int hybrid_phase;
@@ -1763,9 +1901,9 @@ struct db_stmt {
     unsigned long *best_seq;
     size_t best_count, best_room, best_bytes, best_next;
     unsigned long best_arrivals;
-    ds_swiss_map_t output_set;
+    db_map_t output_set;
     /* A sorted DISTINCT first drops repeats it finds in a bounded set. */
-    ds_swiss_map_t distinct_filter;
+    db_map_t distinct_filter;
     db_text_block_t *distinct_text;
     size_t distinct_bytes;
     int distinct_filtering;        /* 1 while the set takes new rows, 2 once full. */
@@ -1946,6 +2084,9 @@ struct db_stmt {
     char *system_columns[2];
     int system_versioning;
     int index_unique;              /* CREATE UNIQUE INDEX; its columns are unique_defs[0] */
+    db_index_options_t index_options; /* CREATE INDEX's USING and WITH (map = ..., order = ...), */
+    int index_given;               /* 1: map given, 2: order given (the others the defaults). */
+    int index_reset;               /* ALTER INDEX ... RESET: 1 map, 2 order. */
     /* CREATE INDEX on one expression, or CREATE UNIQUE INDEX ... WHERE
      * (ST_EXPR_INDEX, exprindex.c): the expression's text and place among
      * the key parts, the condition's text, and "(parts)" as written. */
@@ -2237,6 +2378,7 @@ db_status_t db_owned_each(db_t *db, db_owned_row_t row, void *user);
 db_table_t *db_identity_sequence(db_t *db, const char *key);
 /* Indexes on an expression and UNIQUE ... WHERE (exprindex.c). */
 db_status_t db_expression_index(db_stmt_t *s);
+db_status_t db_alter_index(db_stmt_t *s);
 int db_index_expression_need(db_stmt_t *s);
 db_status_t db_index_expression_follow(db_stmt_t *s);
 /* The parts and condition an expression index was made with, owned, or
@@ -2341,8 +2483,15 @@ db_status_t db_similar(db_t *db, const db_text_t *text, const db_text_t *pattern
 db_status_t db_code_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 db_status_t db_generate(db_stmt_t *s, db_value_t *row);
 /* Secondary indexes (src/index.c) */
+/* options NULL: the connection's index_map and index_order. */
 db_status_t db_index_new(db_t *db, db_table_t *t, const char *name, const size_t *columns, size_t count,
-                         db_index_t **out);
+                         const db_index_options_t *options, db_index_t **out);
+void db_index_default_options(const db_t *db, int method, db_index_options_t *out);
+int db_index_options_tuned(const db_index_options_t *o);
+void db_index_with_text(const db_index_options_t *o, char *out, size_t room);
+int db_index_options_valid(const db_index_options_t *o);
+const char *db_index_method_name(int method);
+int db_index_order_state(const db_index_t *ix, size_t *pairs, size_t *pending, size_t *height, int *kind);
 void db_index_free(db_t *db, db_index_t *ix);
 void db_indexes_destroy(db_t *db, db_table_t *t);
 db_status_t db_index_reserve(db_t *db, db_table_t *t, size_t slots, size_t keys);
@@ -2404,6 +2553,8 @@ db_status_t db_unique_verify(db_t *db, db_table_t *t);
 /* ALTER TABLE ... ADD/DROP CONSTRAINT (src/constraint.c) */
 enum { DB_CONSTRAINT_CHECK, DB_CONSTRAINT_UNIQUE, DB_CONSTRAINT_FOREIGN, DB_CONSTRAINT_INDEX,
        DB_CONSTRAINT_IDENTITY };
+/* The log's ADD CONSTRAINT record of an index with its own structures. */
+#define DB_CONSTRAINT_TUNED 16
 db_status_t db_add_constraint(db_stmt_t *s, db_change_t *change);
 /* ADD COLUMN ... GENERATED ALWAYS AS (text), after db_alter_columns. */
 db_status_t db_add_generated(db_t *db, db_change_t *change, const char *text);
@@ -2416,7 +2567,7 @@ void db_undo_constraint(db_t *db, db_change_t *change);
 void db_finish_constraint(db_t *db, db_change_t *change, int commit);
 db_status_t db_replay_constraint(db_t *db, db_table_t *t, int kind, const char *name, const char *text,
                                  const char *parent, const size_t *columns, const size_t *parent_columns,
-                                 size_t count, int flags);
+                                 size_t count, int flags, const db_index_options_t *options);
 db_status_t db_replay_drop_constraint(db_t *db, db_table_t *t, const char *name);
 db_status_t db_unique_fill(db_t *db, db_table_t *t, db_unique_t *u);
 void db_unique_free(db_t *db, db_unique_t *u);
@@ -2578,7 +2729,13 @@ size_t db_window_sort_count(const db_stmt_t *s);
 db_status_t db_set_types(db_stmt_t *s, db_set_t *node);
 db_status_t db_set_next(db_stmt_t *s, const db_value_t **row);
 void db_set_close(db_stmt_t *s, db_set_t *node);
-db_status_t db_tuple_map(db_stmt_t *s, ds_swiss_map_t *map, size_t *width, size_t payload);
+/* The roles a tuple map plays: its structure is the role's setting. */
+#define DB_MAP_ROLE_OTHER 0
+#define DB_MAP_ROLE_UNIQUE 1
+#define DB_MAP_ROLE_JOIN 2
+#define DB_MAP_ROLE_GROUP 3
+#define DB_MAP_ROLE_DISTINCT 4
+db_status_t db_tuple_map(db_stmt_t *s, db_map_t *map, size_t *width, size_t payload, int role);
 db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock);
 db_status_t db_vector_cell(db_t *db, const db_vector_t *v, size_t i, db_value_t *out);
 void db_correlate_types(db_derived_t *d, const db_value_t *types);
@@ -2828,7 +2985,13 @@ db_status_t db_authorization(db_stmt_t *s);
 
 /* The hash of an integral numeric value that fits in a long, whatever its
  * type: INTEGER, BIGINT, DECIMAL with a zero fraction or DOUBLE. */
-#define DB_LONG_HASH(v) ((((unsigned long)(v)) ^ (((unsigned long)(v)) >> 16 >> 16)) & 0xFFFFFFFFUL)
+/* A long's 32-bit hash: the low half times an odd constant (a bijection
+ * of the 32-bit values), the high half mixed in apart, so that small
+ * negative values do not fold onto small positive ones. */
+#define DB_LONG_HASH(v) (((((unsigned long)(v)) * 0x9E3779B1UL) ^ \
+                          ((((unsigned long)(v)) >> 16 >> 16) * 0x85EBCA6BUL)) & 0xFFFFFFFFUL)
+/* NULL's, apart from every small value's. */
+#define DB_NULL_HASH 0x5BD1E995UL
 
 /* A sort record for radix passes (spill.c): its key and where it is. */
 typedef struct db_keyed {
@@ -3144,11 +3307,11 @@ void db_unique_publish(db_table_t *t, const db_value_t *row, size_t position);
 db_status_t db_unique_insert(db_t *db, db_table_t *t, const db_value_t *row, size_t position);
 void db_unique_remove(db_table_t *t, const db_value_t *row, size_t position);
 void db_unique_repoint(db_table_t *t, const db_value_t *row, size_t from, size_t to);
-db_status_t db_unique_swap_empty(db_t *db, db_table_t *t, ds_swiss_map_t **old);
-void db_unique_restore(db_t *db, db_table_t *t, ds_swiss_map_t *old, size_t count, int keep_current);
+db_status_t db_unique_swap_empty(db_t *db, db_table_t *t, db_map_t **old);
+void db_unique_restore(db_t *db, db_table_t *t, db_map_t *old, size_t count, int keep_current);
 int db_unique_uses(const db_table_t *t, size_t column);
 void db_unique_shift(db_table_t *t, size_t column, int delta);
-db_status_t db_tuple_map_db(db_t *db, ds_swiss_map_t *map, size_t *width, size_t payload);
+db_status_t db_tuple_map_db(db_t *db, db_map_t *map, size_t *width, size_t payload, int role);
 db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *table, const char *column,
                              const db_column_t *definition, int action, const db_value_t *clock_fill);
 void db_undo_columns(db_t *db, db_change_t *change);

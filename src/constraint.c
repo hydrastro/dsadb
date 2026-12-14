@@ -361,7 +361,14 @@ db_status_t db_create_index(db_stmt_t *s, db_change_t *change)
         ds_vec_destroy(&change->items);
         return db_alloc_error(db);
     }
-    status = db_index_new(db, t, def->name, def->index, def->count, &ix);
+    {
+        /* The structures WITH names; the connection's for the others. */
+        db_index_options_t options;
+        db_index_default_options(db, s->index_options.method, &options);
+        if (s->index_given & 1) options.map = s->index_options.map;
+        if (s->index_given & 2) options.order = s->index_options.order;
+        status = db_index_new(db, t, def->name, def->index, def->count, &options, &ix);
+    }
     if (status != DB_OK) { ds_vec_destroy(&change->items); return status; }
     ds_vec_push(&t->indexes, &ix);
     ds_vec_push(&change->items, &ix);
@@ -475,7 +482,7 @@ void db_finish_constraint(db_t *db, db_change_t *change, int commit)
 /* Log replay of tag 13. */
 db_status_t db_replay_constraint(db_t *db, db_table_t *t, int kind, const char *name, const char *text,
                                  const char *parent, const size_t *columns, const size_t *parent_columns,
-                                 size_t count, int flags)
+                                 size_t count, int flags, const db_index_options_t *options)
 {
     db_status_t status;
     if (db_has_constraint(t, name)) return db_fail(db, DB_CORRUPT, 0, "duplicate stored constraint");
@@ -498,7 +505,8 @@ db_status_t db_replay_constraint(db_t *db, db_table_t *t, int kind, const char *
         db_unique_t *other;
         if (ds_vec_size(&t->indexes) == DB_MAX_INDEXES || db_index_named(db, name, &owner, &other) || other)
             return db_fail(db, DB_CORRUPT, 0, "invalid stored index");
-        status = db_index_new(db, t, name, columns, count, &ix);
+        if (!db_index_options_valid(options)) return db_fail(db, DB_CORRUPT, 0, "invalid stored index");
+        status = db_index_new(db, t, name, columns, count, options, &ix);
         if (status != DB_OK) return status;
         if (ds_vec_push(&t->indexes, &ix) != DS_OK) {
             db_index_free(db, ix);

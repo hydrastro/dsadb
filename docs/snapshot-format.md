@@ -269,6 +269,23 @@ column count and positions. A plain index created or dropped on a table
 created in the same transaction has no record of its own. Older readers
 reject the bit, the flag and the kind.
 
+### Index structures (1.8.0)
+
+Bit 31 of the constraint count word (so the word's top byte may now reach
+255; bit 31 requires bit 27) announces each index's structures, written
+after the collated columns: for every index of bit 27's list, in order, a
+u32 map spec, a u32 order spec and a method byte (0 btree, 1 hash, 2 gist,
+3 gin, 4 brin, 5 spgist, 6 hnsw, 7 ivfflat, 8 rtree). A spec packs a kind
+in its low 4 bits and three 7-bit parameters above (0: the kind's
+default): maps 0 swiss, 1 robin_hood, 3 open (the only ones an index
+takes); orders 0 auto, 1 array, 2 ab, 3 weight_balanced, 4 randomized, 5
+treap, 6 avl, 7 chromatic, 8 none. Readers reject a spec that does not
+read back as itself. The bit is written only when some index of the
+table has other structures than the defaults (all three values 0), so
+earlier readers open a database whose indexes all have them. WAL tag 13
+of such an index sets 16 in its kind byte (3 | 16) and writes the same
+nine bytes after the column positions; earlier readers reject it.
+
 ### Constraint changes in the WAL (0.60.0)
 
 Tag 13 adds a constraint and tag 14 drops one: the table name, a kind byte

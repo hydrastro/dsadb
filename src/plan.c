@@ -3484,6 +3484,14 @@ static int reads_text_search(const db_expr_t *expr, size_t depth)
     return expr->op == OP_TS_MATCH;
 }
 
+/* Whether an index keeps an ordered view (order none, or USING hash
+ * without one, does not): ranges, IN lists, LIKE prefixes, ORDER BY and
+ * MIN/MAX read it. */
+static int ordered_index(const db_index_t *ix)
+{
+    return DB_MAP_KIND(ix->options.order) != DB_ORDER_NONE;
+}
+
 /* LIKE reads a string's prefix as bytes: a plain varying string column. */
 static int like_column(const db_stmt_t *s, size_t column)
 {
@@ -3508,7 +3516,8 @@ static void plan_index_range(db_stmt_t *s)
     chosen = NULL;
     for (i = 0; i < ds_vec_size(&s->table->indexes); i++) {
         ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
-        if (!ix->count || ix->columns[0] >= s->left_width || !view_column(s, ix->columns[0])) continue;
+        if (!ix->count || ix->columns[0] >= s->left_width || !view_column(s, ix->columns[0]) || !ordered_index(ix))
+            continue;
         key = column_key(keys, key_count, ix->columns[0]);
         lower = upper = NULL;
         lower_open = upper_open = 0;
@@ -3533,7 +3542,8 @@ static void plan_index_range(db_stmt_t *s)
      * first column. */
     for (i = 0; !s->range_index && i < ds_vec_size(&s->table->indexes); i++) {
         ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
-        if (!ix->count || ix->columns[0] >= s->left_width || !view_column(s, ix->columns[0])) continue;
+        if (!ix->count || ix->columns[0] >= s->left_width || !view_column(s, ix->columns[0]) || !ordered_index(ix))
+            continue;
         key = column_key(keys, key_count, ix->columns[0]);
         in = like = NULL;
         column_lists(s, s->where, ix->columns[0], key, &in, &like);
@@ -3662,7 +3672,7 @@ static void plan_index_extremes(db_stmt_t *s)
             agg->filter || agg->ordered) continue;
         for (j = 0; j < ds_vec_size(&s->table->indexes) && !agg->edge_index; j++) {
             ix = *(db_index_t **)ds_vec_at(&s->table->indexes, j);
-            if (ix->count && ix->columns[0] < s->left_width && view_column(s, ix->columns[0]) &&
+            if (ix->count && ix->columns[0] < s->left_width && view_column(s, ix->columns[0]) && ordered_index(ix) &&
                 reads_column(s, agg->argument_tree, ix->columns[0], column_key(keys, key_count, ix->columns[0])))
                 agg->edge_index = ix;
         }
@@ -3697,7 +3707,7 @@ static void plan_index_order(db_stmt_t *s)
     if (column == DB_NONE || !view_column(s, column)) return;
     for (i = 0; i < ds_vec_size(&s->table->indexes); i++) {
         ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
-        if (!ix->count || ix->columns[0] != column) continue;
+        if (!ix->count || ix->columns[0] != column || !ordered_index(ix)) continue;
         if (!s->order_index || ix == s->range_index) s->order_index = ix;
     }
     if (!s->order_index) return;
@@ -4663,12 +4673,12 @@ db_status_t db_compile(db_stmt_t *s)
     }
     if (s->kind == ST_MATVIEW || s->kind == ST_COMMENT || s->kind == ST_COLLATION || s->kind == ST_POLICY ||
         s->kind == ST_PARTITION || s->kind == ST_FOREIGN || s->kind == ST_DROP_LIST || s->kind == ST_OWNED ||
-        s->kind == ST_EXPR_INDEX) {
+        s->kind == ST_EXPR_INDEX || s->kind == ST_ALTER_INDEX) {
         s->plan = s->kind == ST_COMMENT ? "COMMENT" : s->kind == ST_COLLATION ? "COLLATION" :
                   s->kind == ST_POLICY ? "POLICY" : s->kind == ST_PARTITION ? "PARTITION" :
                   s->kind == ST_FOREIGN ? "FOREIGN DATA" : s->kind == ST_DROP_LIST ? "DROP" :
                   s->kind == ST_OWNED ? "ALTER SEQUENCE" : s->kind == ST_EXPR_INDEX ? "CREATE INDEX" :
-                  "MATERIALIZED VIEW";
+                  s->kind == ST_ALTER_INDEX ? "ALTER INDEX" : "MATERIALIZED VIEW";
         return DB_OK;
     }
     if (s->kind >= ST_BEGIN) {

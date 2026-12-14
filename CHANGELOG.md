@@ -1,3 +1,63 @@
+# 1.8.0 — Choose your structures
+
+- Every hash map the engine builds is one of DSA's seven, with its own
+  parameters, chosen by a spec (`kind(name=value, ...)`): `swiss`,
+  `robin_hood`, `cuckoo(ways, slots, stash)`, `open(probe, discipline)`,
+  `coalesced(insertion, address)`, `linear(split, bucket, load)`,
+  `extendible(bucket)`. Settings `join_map`, `group_map` and
+  `distinct_map` (hash joins; GROUP BY; DISTINCT, set operations and
+  DISTINCT aggregates) take any; `unique_map` (UNIQUE keys and primary
+  keys made from now on) and `index_map` take the three whose reserved
+  room is a promise (`swiss`, `robin_hood`, `open`). A cuckoo or
+  extendible map that meets more keys with one full hash than it can hold
+  moves its entries to a Swiss table and goes on.
+- An index's ordered view, which ranges, IN lists, LIKE prefixes, ORDER
+  BY and MIN/MAX read, is a sorted array or one of DSA's trees with
+  subtree counts: `ab(a, b)`, `weight_balanced(delta, gamma)`,
+  `randomized`, `treap`, `avl`, `chromatic(deferred, routers)`, or `none`.
+  Readers take the writes noted since the last read into a tree in
+  O(log n) each, where the array merged them in a pass over the whole
+  view. Setting `index_order`; the default `auto` keeps the array while
+  reads dominate and turns it into an `ab(a=16,b=64)` tree once writes
+  keep coming between reads of a view of 4,096 pairs or more: an insert
+  followed by an `ORDER BY ... LIMIT 10` on 50,000 rows ran 148,674 times
+  a second, against 1,331 with the array.
+- `CREATE INDEX ... [USING method] (...) WITH (map = '...', order =
+  '...')`, the specs quoted or not; `USING hash` keeps no ordered view;
+  `ALTER INDEX name SET (...)`, `RESET (...)`, `RENAME TO` (an index
+  rebuilt in the transaction; expression indexes keep their definition),
+  and `SET TABLESPACE` and `ALTER COLUMN ... SET STATISTICS` read and
+  ignored. The store, the log and dumps keep each index's method and
+  structures (a database whose indexes all have the defaults still opens
+  in 1.7); `pg_indexes`, `pg_get_indexdef`, psql's `\d` and
+  `pg_class.relam` show them; `pg_am` has `hnsw` and `ivfflat`.
+  `pg_indexes` gives an expression index's expression, not its hidden
+  column.
+- `dsadb_indexes` (each index's kind, method, map and its entries,
+  ordered view, the structure holding it now, its pairs, pending notes
+  and height) and `dsadb_structures` (every kind, its parameters, the
+  settings that take it).
+- `SET`, `SHOW`, `current_setting`, `set_config`, `--set` and
+  `pg_settings` (`vartype` string) take and give the specs; a build
+  changes a default with `-DDSADB_DEFAULT_<NAME>='"spec"'`. `pg_settings`
+  gives each setting its category.
+- INTEGER keys hash apart from their negations' neighbours: -1 hashed as
+  0 and -2 as 1, so every map probed twice as far on signed keys; NULL no
+  longer hashes as 0.
+- `bench/structures.py`: each structure on the same data (churn, ranges,
+  equality, GROUP BY, joins, DISTINCT, UNIQUE inserts).
+- pgbench against PostgreSQL 16: TPC-B 2,901 / 5,262 / 3,564 with 1 / 4 /
+  16 clients (PostgreSQL 2,147 / 3,350 / 2,515), prepared 2,970 / 5,242 /
+  3,972 (2,632 / 4,147 / 3,136), simple update 3,529 / 7,331 / 9,579
+  (2,949 / 7,823 / 7,772), select-only 27,619 / 85,499 / 122,358 (17,463
+  / 92,139 / 71,968); the embedded benchmark against SQLite: 44
+  comparisons, none lost.
+- `tests/structures.py`: random workloads over random specs against a
+  twin with the defaults, transactions and savepoints, ALTER INDEX,
+  `auto`'s conversion, the specs' text, reopening, snapshots and dumps;
+  `test_db.c`: every structure under allocation failures, the conversion
+  included.
+
 # 1.7.0 — Passwords, psql's \d, and pg_stat_statements
 
 - The server asks for passwords: `--auth scram-sha-256` (PostgreSQL's

@@ -20,7 +20,7 @@ static db_status_t filter_prefix(db_stmt_t *s, db_stage_filter_t *filters, const
 }
 
 typedef struct db_join_hash {
-    ds_swiss_map_t heads;          /* Key -> first one-based row slot. */
+    db_map_t heads;          /* Key -> first one-based row slot. */
     size_t key_width;
     size_t *next;                  /* One-based links, zero terminates a chain. */
     /* A lone key whose stored values are all INTEGERs: an open-addressed
@@ -35,7 +35,7 @@ typedef struct db_join_hash {
 static void drop_join_hash(db_t *db, db_join_t *join)
 {
     if (!join->hash) return;
-    if (join->hash->general) ds_swiss_map_destroy(&join->hash->heads);
+    if (join->hash->general) db_map_destroy(&join->hash->heads);
     db_free(db, join->hash->next);
     db_free(db, join->hash->int_keys);
     db_free(db, join->hash->int_heads);
@@ -123,14 +123,15 @@ static db_status_t general_heads(db_stmt_t *s, db_join_hash_t *hash)
     size_t *head;
     unsigned long b;
     bool inserted;
-    if (db_tuple_map(s, &hash->heads, &hash->key_width, sizeof(*head)) != DB_OK) return s->db->error.code;
+    if (db_tuple_map(s, &hash->heads, &hash->key_width, sizeof(*head), DB_MAP_ROLE_JOIN) != DB_OK)
+        return s->db->error.code;
     hash->general = 1;
     for (b = 0; b <= hash->int_mask; b++) {
         if (!hash->int_heads[b]) continue;
         db_value_clear(&key);
         key.type = DB_INTEGER;
         key.u.basic.integer = hash->int_keys[b];
-        head = (size_t *)ds_swiss_map_emplace(&hash->heads, &key, &inserted);
+        head = (size_t *)db_map_emplace(&hash->heads, &key, &inserted);
         if (!head) return db_alloc_error(s->db);
         *head = hash->int_heads[b];
     }
@@ -198,7 +199,7 @@ static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
         hash->int_keys = NULL;
         hash->int_heads = NULL;
     }
-    if (db_tuple_map(s, &hash->heads, &hash->key_width, sizeof(*head)) != DB_OK)
+    if (db_tuple_map(s, &hash->heads, &hash->key_width, sizeof(*head), DB_MAP_ROLE_JOIN) != DB_OK)
         return s->db->error.code;
     hash->general = 1;
     if (!i) return DB_OK;
@@ -210,7 +211,7 @@ static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
         if (!row) continue;
         key = hash_key(join, row, 1, cells);
         if (!key) continue;
-        head = (size_t *)ds_swiss_map_emplace(&hash->heads, key, &inserted);
+        head = (size_t *)db_map_emplace(&hash->heads, key, &inserted);
         if (!head) return db_alloc_error(s->db);
         if (hash->next) hash->next[i] = inserted ? 0 : *head;
         *head = i + 1;
@@ -235,7 +236,7 @@ static db_value_t *right_candidate(db_join_t *join, const db_value_t *row, size_
             tuple = hash_key(join, row, 0, cells);
             if (!tuple || !join->hash->general) return NULL;
             join->stats.hash_probes++;
-            hit = (size_t *)ds_swiss_map_get(&join->hash->heads, tuple);
+            hit = (size_t *)db_map_get(&join->hash->heads, tuple);
             if (!hit) return NULL;
             i = *hit;
         }
@@ -902,11 +903,11 @@ static db_status_t project_list(db_stmt_t *s, const db_value_t *row, db_value_t 
 }
 
 /* Return ROW for a new tuple and DONE for one already in the set. */
-static db_status_t admit(db_stmt_t *s, ds_swiss_map_t *set, const db_value_t *tuple)
+static db_status_t admit(db_stmt_t *s, db_map_t *set, const db_value_t *tuple)
 {
     ds_status_t status;
-    if (ds_swiss_map_contains(set, tuple)) return DB_DONE;
-    status = ds_swiss_map_insert(set, tuple, NULL);
+    if (db_map_contains(set, tuple)) return DB_DONE;
+    status = db_map_insert(set, tuple, NULL);
     return status == DS_OK ? DB_ROW : db_alloc_error(s->db);
 }
 
@@ -1249,7 +1250,7 @@ static unsigned long tuple_hash(const void *key, void *user)
                                (unsigned long)t->microsecond);
         } else if (db_is_numeric(cells[i].type) || db_is_interval(cells[i].type))
             value = db_numeric_hash(&cells[i]);
-        else value = cells[i].type == DB_NULL ? 0UL : (unsigned long)cells[i].u.basic.integer;
+        else value = cells[i].type == DB_NULL ? DB_NULL_HASH : (unsigned long)cells[i].u.basic.integer;
         hash = TUPLE_FOLD(hash, value & 0xFFFFFFFFUL);
     }
     return hash;
@@ -1294,22 +1295,24 @@ static bool tuple_equal(const void *a, const void *b, void *user)
     return true;
 }
 
-db_status_t db_tuple_map(db_stmt_t *s, ds_swiss_map_t *map, size_t *width, size_t payload)
+db_status_t db_tuple_map(db_stmt_t *s, db_map_t *map, size_t *width, size_t payload, int role)
 {
-    return db_tuple_map_db(s->db, map, width, payload);
+    return db_tuple_map_db(s->db, map, width, payload, role);
 }
 
-db_status_t db_tuple_map_db(db_t *db, ds_swiss_map_t *map, size_t *width, size_t payload)
+/* A map of tuples (width values each) with payload bytes per key, its
+ * structure the role's setting (unique_map, join_map, group_map,
+ * distinct_map; the engine's own maps are Swiss tables). */
+db_status_t db_tuple_map_db(db_t *db, db_map_t *map, size_t *width, size_t payload, int role)
 {
-    ds_swiss_map_config_t config;
-    ds_swiss_map_config_init(&config);
-    config.context = &db->context;
-    config.hash = tuple_hash;
-    config.equal = tuple_equal;
-    config.user = width;
-    config.key_size = *width * sizeof(db_value_t);
-    config.value_size = payload;
-    if (ds_swiss_map_init(map, &config, 0) != DS_OK) return db_alloc_error(db);
+    long spec;
+    spec = role == DB_MAP_ROLE_UNIQUE ? db->settings[DB_SETTING_UNIQUE_MAP] :
+           role == DB_MAP_ROLE_JOIN ? db->settings[DB_SETTING_JOIN_MAP] :
+           role == DB_MAP_ROLE_GROUP ? db->settings[DB_SETTING_GROUP_MAP] :
+           role == DB_MAP_ROLE_DISTINCT ? db->settings[DB_SETTING_DISTINCT_MAP] : DB_MAP_SPEC(DB_MAP_SWISS, 0, 0, 0);
+    if (db_map_init_spec(map, spec, *width * sizeof(db_value_t), payload, tuple_hash, tuple_equal, width,
+                         &db->context) != DS_OK)
+        return db_alloc_error(db);
     return DB_OK;
 }
 
@@ -2181,7 +2184,7 @@ static db_status_t columnar_group_entries(db_stmt_t *s, size_t stride, size_t of
  * order the groups first appear, read as hash_groups reads it. */
 static db_status_t columnar_hash_groups(db_stmt_t *s)
 {
-    ds_swiss_map_t map;
+    db_map_t map;
     unsigned char *entries;
     size_t count, null_e, i, offset, stride, one, cursor, width;
     const void *stored_key;
@@ -2195,28 +2198,28 @@ static db_status_t columnar_hash_groups(db_stmt_t *s)
     s->db->mirror_pins--;
     if (status != DB_OK) return status;
     one = 1;
-    status = db_tuple_map(s, &map, &one, width);
+    status = db_tuple_map(s, &map, &one, width, DB_MAP_ROLE_GROUP);
     if (status != DB_OK) {
         db_free(s->db, entries);
         return status;
     }
     for (i = 0; i < count && status == DB_OK; i++) {
         void *slot;
-        slot = ds_swiss_map_emplace(&map, entries + i * stride, NULL);
+        slot = db_map_emplace(&map, entries + i * stride, NULL);
         if (!slot) status = db_alloc_error(s->db);
         else memcpy(slot, entries + i * stride + offset, width);
     }
     db_free(s->db, entries);
     cursor = 0;
-    while (status == DB_OK && ds_swiss_map_next(&map, &cursor, &stored_key, &stored_value))
+    while (status == DB_OK && db_map_next(&map, &cursor, &stored_key, &stored_value))
         status = finish_group(s, (const db_value_t *)stored_key, (db_value_t *)stored_value);
-    ds_swiss_map_destroy(&map);
+    db_map_destroy(&map);
     return status;
 }
 
 static db_status_t hash_groups(db_stmt_t *s)
 {
-    ds_swiss_map_t map;
+    db_map_t map;
     size_t i, n, cursor;
     const db_value_t *row;
     db_group_key_t *groups;
@@ -2228,7 +2231,7 @@ static db_status_t hash_groups(db_stmt_t *s)
     if (status != DB_DONE) return status;
     n = ds_vec_size(&s->groups);
     groups = (db_group_key_t *)ds_vec_data(&s->groups);
-    status = db_tuple_map(s, &map, &n, s->aggregate_state_bytes);
+    status = db_tuple_map(s, &map, &n, s->aggregate_state_bytes, DB_MAP_ROLE_GROUP);
     if (status != DB_OK) return status;
     while ((status = source_next(s, &row)) == DB_ROW) {
         for (i = 0; i < n; i++) {
@@ -2236,9 +2239,9 @@ static db_status_t hash_groups(db_stmt_t *s)
             if (status != DB_OK) break;
         }
         if (status != DB_OK) break;
-        state = (db_value_t *)ds_swiss_map_get(&map, cells);
+        state = (db_value_t *)db_map_get(&map, cells);
         if (!state) {
-            state = (db_value_t *)ds_swiss_map_emplace(&map, cells, NULL);
+            state = (db_value_t *)db_map_emplace(&map, cells, NULL);
             if (!state) { status = db_alloc_error(s->db); break; }
             init_aggregates(s, state);
         }
@@ -2248,12 +2251,12 @@ static db_status_t hash_groups(db_stmt_t *s)
     if (status == DB_DONE) {
         status = DB_OK;
         cursor = 0;
-        while (ds_swiss_map_next(&map, &cursor, &stored_key, &stored_value)) {
+        while (db_map_next(&map, &cursor, &stored_key, &stored_value)) {
             status = finish_group(s, (const db_value_t *)stored_key, (db_value_t *)stored_value);
             if (status != DB_OK) break;
         }
     }
-    ds_swiss_map_destroy(&map);
+    db_map_destroy(&map);
     return status;
 }
 
@@ -2276,9 +2279,9 @@ static db_status_t open_aggregate_sets(db_stmt_t *s)
     for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
         if (!agg->distinct) continue;
-        agg->seen = (ds_swiss_map_t *)db_calloc(s->db, 1, sizeof(*agg->seen));
+        agg->seen = (db_map_t *)db_calloc(s->db, 1, sizeof(*agg->seen));
         if (!agg->seen) return db_alloc_error(s->db);
-        status = db_tuple_map(s, agg->seen, &s->aggregate_key_width, 0);
+        status = db_tuple_map(s, agg->seen, &s->aggregate_key_width, 0, DB_MAP_ROLE_DISTINCT);
         if (status != DB_OK) return status;
     }
     return DB_OK;
@@ -2307,7 +2310,7 @@ void db_close_groups(db_stmt_t *s)
         db_distinct_close(s, agg);
         db_ordered_close(s, agg);
         if (agg->seen) {
-            ds_swiss_map_destroy(agg->seen);
+            db_map_destroy(agg->seen);
             db_free(s->db, agg->seen);
             agg->seen = NULL;
         }
@@ -2662,7 +2665,7 @@ static db_status_t int_groups_spill(db_stmt_t *s)
     g = s->int_groups;
     for (i = 0; i < g->count; i++) {
         entry = g->entries + i * g->stride;
-        state = ds_swiss_map_emplace(&s->hybrid_map, entry, NULL);
+        state = db_map_emplace(&s->hybrid_map, entry, NULL);
         if (!state) {
             /* The groups not moved yet still need their states released. */
             memmove(g->entries, entry, (g->count - i) * g->stride);
@@ -2682,7 +2685,7 @@ static void presize_groups(db_stmt_t *s, size_t entry, size_t used)
     size_t groups, slots, scanned;
     double expect;
     if (!s->table || s->table->disk || DB_VSIZE(&s->joins) || s->compound || s->plain_scan != 1) return;
-    groups = s->int_groups ? s->int_groups->count : ds_swiss_map_size(&s->hybrid_map);
+    groups = s->int_groups ? s->int_groups->count : db_map_size(&s->hybrid_map);
     scanned = s->position;
     slots = DB_VSIZE(&s->table->rows);
     if (groups < 256 || !scanned || scanned >= slots || used > s->sort_memory) return;
@@ -2692,7 +2695,7 @@ static void presize_groups(db_stmt_t *s, size_t entry, size_t used)
     /* A failed reservation leaves the map growing as before. */
     if (expect > (double)groups && s->int_groups) {
         if (int_groups_reserve(s, (size_t)expect) != DB_OK) db_clear_error(s->db);
-    } else if (expect > (double)groups && ds_swiss_map_reserve(&s->hybrid_map, (size_t)expect) != DS_OK)
+    } else if (expect > (double)groups && db_map_reserve(&s->hybrid_map, (size_t)expect) != DS_OK)
         db_clear_error(s->db);
 }
 
@@ -2706,7 +2709,7 @@ static db_status_t hybrid_build(db_stmt_t *s)
     n = ds_vec_size(&s->groups);
     groups = (db_group_key_t *)ds_vec_data(&s->groups);
     s->hybrid_width = n;
-    status = db_tuple_map(s, &s->hybrid_map, &s->hybrid_width, s->aggregate_state_bytes);
+    status = db_tuple_map(s, &s->hybrid_map, &s->hybrid_width, s->aggregate_state_bytes, DB_MAP_ROLE_GROUP);
     if (status != DB_OK) return status;
     s->hybrid_phase = 1;
     s->hybrid_cursor = 0;
@@ -2770,9 +2773,9 @@ static db_status_t hybrid_build(db_stmt_t *s)
              * Emplace stages a copy of the key first, so while most rows
              * find their group a lookup comes first. */
             bool inserted;
-            state = 2 * made < seen ? (db_value_t *)ds_swiss_map_get(&s->hybrid_map, cells) : NULL;
+            state = 2 * made < seen ? (db_value_t *)db_map_get(&s->hybrid_map, cells) : NULL;
             inserted = 0;
-            if (!state) state = (db_value_t *)ds_swiss_map_emplace(&s->hybrid_map, cells, &inserted);
+            if (!state) state = (db_value_t *)db_map_emplace(&s->hybrid_map, cells, &inserted);
             if (!state) { status = db_alloc_error(s->db); break; }
             if (inserted) {
                 init_aggregates(s, state);
@@ -2783,7 +2786,7 @@ static db_status_t hybrid_build(db_stmt_t *s)
             if (status != DB_OK) break;
             continue;
         }
-        state = (db_value_t *)ds_swiss_map_get(&s->hybrid_map, cells);
+        state = (db_value_t *)db_map_get(&s->hybrid_map, cells);
         if (!state && !s->group_cursor) {
             for (i = 0, text = 0; i < n; i++)
                 if (db_is_string(cells[i].type)) text += cells[i].u.basic.text.size + sizeof(db_text_block_t);
@@ -2793,7 +2796,7 @@ static db_status_t hybrid_build(db_stmt_t *s)
             } else {
                 status = db_hold_text(s->db, cells, n, &s->hybrid_text);
                 if (status != DB_OK) break;
-                state = (db_value_t *)ds_swiss_map_emplace(&s->hybrid_map, cells, NULL);
+                state = (db_value_t *)db_map_emplace(&s->hybrid_map, cells, NULL);
                 if (!state) { status = db_alloc_error(s->db); break; }
                 init_aggregates(s, state);
                 used += entry + text;
@@ -2827,7 +2830,7 @@ static db_status_t hybrid_next(db_stmt_t *s, const db_value_t **keys)
             entry = s->int_groups->entries + s->hybrid_cursor++ * s->int_groups->stride;
             stored_key = entry;
             stored_value = entry + s->int_groups->offset;
-        } else if (!ds_swiss_map_next(&s->hybrid_map, &s->hybrid_cursor, &stored_key, &stored_value)) {
+        } else if (!db_map_next(&s->hybrid_map, &s->hybrid_cursor, &stored_key, &stored_value)) {
             s->hybrid_phase = s->group_cursor ? 2 : 3;
             break;
         }
@@ -2860,10 +2863,10 @@ static void hybrid_close(db_stmt_t *s)
     }
     if (!s->hybrid_phase) return;
     cursor = 0;
-    while (ds_swiss_map_next(&s->hybrid_map, &cursor, &stored_key, &stored_value))
+    while (db_map_next(&s->hybrid_map, &cursor, &stored_key, &stored_value))
         for (i = 0; i < ds_vec_size(&s->aggregates); i++)
             db_value_release(s->db, &((db_value_t *)stored_value)[i]);
-    ds_swiss_map_destroy(&s->hybrid_map);
+    db_map_destroy(&s->hybrid_map);
     db_free_text(s->db, &s->hybrid_text);
     s->hybrid_phase = 0;
     s->hashing_groups = 0;
@@ -2953,10 +2956,11 @@ static db_status_t setup_output(db_stmt_t *s)
     s->best_arrivals = 0;
     s->best_bytes = bytes;
     /* DISTINCT queries have no hidden sort keys, so result_width is the key width. */
-    if (s->distinct && !s->sorted_distinct) return db_tuple_map(s, &s->output_set, &s->result_width, 0);
+    if (s->distinct && !s->sorted_distinct)
+        return db_tuple_map(s, &s->output_set, &s->result_width, 0, DB_MAP_ROLE_DISTINCT);
     if (s->distinct && s->sorted_distinct && !s->distinct_filtering) {
         db_status_t status;
-        status = db_tuple_map(s, &s->distinct_filter, &s->result_width, 0);
+        status = db_tuple_map(s, &s->distinct_filter, &s->result_width, 0, DB_MAP_ROLE_DISTINCT);
         if (status != DB_OK) return status;
         s->distinct_filtering = 1;
     }
@@ -2966,7 +2970,7 @@ static db_status_t setup_output(db_stmt_t *s)
 void db_close_distinct_filter(db_stmt_t *s)
 {
     if (!s->distinct_filtering) return;
-    ds_swiss_map_destroy(&s->distinct_filter);
+    db_map_destroy(&s->distinct_filter);
     db_free_text(s->db, &s->distinct_text);
     s->distinct_bytes = 0;
     s->distinct_filtering = 0;
@@ -2979,7 +2983,7 @@ void db_close_distinct_filter(db_stmt_t *s)
 static db_status_t filter_distinct(db_stmt_t *s, db_value_t *values)
 {
     size_t i, entry, text;
-    if (ds_swiss_map_get(&s->distinct_filter, values)) {
+    if (db_map_get(&s->distinct_filter, values)) {
         /* Counted as the sort would count it. */
         s->sort_stats.input_rows++;
         s->sort_stats.duplicates_removed++;
@@ -2994,7 +2998,7 @@ static db_status_t filter_distinct(db_stmt_t *s, db_value_t *values)
         return DB_ROW;
     }
     if (db_hold_text(s->db, values, s->result_width, &s->distinct_text) != DB_OK ||
-        !ds_swiss_map_emplace(&s->distinct_filter, values, NULL))
+        !db_map_emplace(&s->distinct_filter, values, NULL))
         return db_alloc_error(s->db);
     s->distinct_bytes += entry + text;
     return DB_ROW;
@@ -3108,7 +3112,7 @@ static db_status_t materialize(db_stmt_t *s)
     if (status == DB_OK && s->windowed) status = db_window_finish(s);
     if (status != DB_OK) return status;
     db_drop_join_hashes(s);
-    if (s->distinct && !s->sorted_distinct) ds_swiss_map_destroy(&s->output_set);
+    if (s->distinct && !s->sorted_distinct) db_map_destroy(&s->output_set);
     /* Rows the filter took whole are already distinct: unordered, unspilled
      * output needs no sort. */
     unsorted = s->distinct_filtering == 1 && !ds_vec_size(&s->order) && !s->spill;

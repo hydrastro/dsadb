@@ -62,9 +62,10 @@ db_status_t db_unique_add(db_t *db, db_table_t *t, const char *name, const size_
     u->overlaps = (flags >> 3) & 1;
     unique_collations(u, t);
     u->name = db_copy(db, name, strlen(name));
-    status = u->name ? db_tuple_map_db(db, &u->map, &u->count, sizeof(size_t)) : db_alloc_error(db);
+    status = u->name ? db_tuple_map_db(db, &u->map, &u->count, sizeof(size_t), DB_MAP_ROLE_UNIQUE) :
+                       db_alloc_error(db);
     if (status == DB_OK && ds_vec_push(&t->uniques, &u) != DS_OK) {
-        ds_swiss_map_destroy(&u->map);
+        db_map_destroy(&u->map);
         status = db_alloc_error(db);
     }
     if (status != DB_OK) {
@@ -91,7 +92,7 @@ db_unique_t *db_unique_primary(const db_table_t *t)
 size_t *db_unique_find(db_unique_t *u, const db_value_t *row)
 {
     db_value_t key[DB_MAX_COLUMNS];
-    return unique_key(u, row, key) ? (size_t *)ds_swiss_map_get(&u->map, key) : NULL;
+    return unique_key(u, row, key) ? (size_t *)db_map_get(&u->map, key) : NULL;
 }
 
 int db_has_primary(const db_table_t *t)
@@ -123,7 +124,7 @@ static int overlap_key(const db_unique_t *u, const db_value_t *row, db_value_t *
  * the table meets each of them. */
 db_status_t db_overlaps_check(db_t *db, db_table_t *t, const db_unique_t *u, const size_t *written, size_t count)
 {
-    ds_swiss_map_t heads;
+    db_map_t heads;
     db_value_t key[DB_MAX_COLUMNS], *row, *other;
     size_t *next, *head, i, w, pos, at, width;
     db_status_t status;
@@ -132,17 +133,17 @@ db_status_t db_overlaps_check(db_t *db, db_table_t *t, const db_unique_t *u, con
     if (!written) count = ds_vec_size(&t->rows);
     if (!count) return DB_OK;
     width = u->count;
-    status = db_tuple_map_db(db, &heads, &width, sizeof(size_t));
+    status = db_tuple_map_db(db, &heads, &width, sizeof(size_t), DB_MAP_ROLE_OTHER);
     if (status != DB_OK) return status;
     next = (size_t *)db_alloc(db, count * sizeof(*next));
     if (!next) {
-        ds_swiss_map_destroy(&heads);
+        db_map_destroy(&heads);
         return db_alloc_error(db);
     }
     for (i = 0; status == DB_OK && i < count; i++) {
         row = db_slot(t, written ? written[i] : i)->row;
         if (!row || !overlap_key(u, row, key)) continue;
-        head = (size_t *)ds_swiss_map_emplace(&heads, key, &inserted);
+        head = (size_t *)db_map_emplace(&heads, key, &inserted);
         if (!head) { status = db_alloc_error(db); break; }
         next[i] = inserted ? DB_NONE : *head;
         *head = i;
@@ -150,7 +151,7 @@ db_status_t db_overlaps_check(db_t *db, db_table_t *t, const db_unique_t *u, con
     for (pos = 0; status == DB_OK && pos < ds_vec_size(&t->rows); pos++) {
         row = db_slot(t, pos)->row;
         if (!row || !overlap_key(u, row, key)) continue;
-        head = (size_t *)ds_swiss_map_get(&heads, key);
+        head = (size_t *)db_map_get(&heads, key);
         for (w = head ? *head : DB_NONE; w != DB_NONE; w = next[w]) {
             at = written ? written[w] : w;
             if (at == pos) continue;
@@ -165,7 +166,7 @@ db_status_t db_overlaps_check(db_t *db, db_table_t *t, const db_unique_t *u, con
         }
     }
     db_free(db, next);
-    ds_swiss_map_destroy(&heads);
+    db_map_destroy(&heads);
     return status;
 }
 
@@ -241,17 +242,17 @@ db_status_t db_unique_verify(db_t *db, db_table_t *t)
             row = db_slot(t, pos)->row;
             if (!row || !unique_key(u, row, key)) continue;
             n++;
-            slot = (size_t *)ds_swiss_map_get(&u->map, key);
+            slot = (size_t *)db_map_get(&u->map, key);
             if (!slot || *slot != pos) return db_fail(db, DB_CORRUPT, 0, "UNIQUE map misses a row");
         }
-        if (ds_swiss_map_size(&u->map) != n) return db_fail(db, DB_CORRUPT, 0, "UNIQUE map holds stale keys");
+        if (db_map_size(&u->map) != n) return db_fail(db, DB_CORRUPT, 0, "UNIQUE map holds stale keys");
     }
     return DB_OK;
 }
 
 void db_unique_free(db_t *db, db_unique_t *u)
 {
-    ds_swiss_map_destroy(&u->map);
+    db_map_destroy(&u->map);
     db_free(db, u->name);
     db_free(db, u);
 }
@@ -264,11 +265,11 @@ db_status_t db_unique_fill(db_t *db, db_table_t *t, db_unique_t *u)
     size_t pos;
     ds_status_t rc;
     unique_collations(u, t);
-    if (ds_swiss_map_reserve(&u->map, ds_vec_size(&t->rows) - t->holes) != DS_OK) return db_alloc_error(db);
+    if (db_map_reserve(&u->map, ds_vec_size(&t->rows) - t->holes) != DS_OK) return db_alloc_error(db);
     for (pos = 0; pos < ds_vec_size(&t->rows); pos++) {
         row = db_slot(t, pos)->row;
         if (!row || !unique_key(u, row, key)) continue;
-        rc = ds_swiss_map_insert(&u->map, key, &pos);
+        rc = db_map_insert(&u->map, key, &pos);
         if (rc == DS_EXISTS) return violation(db, u);
         if (rc != DS_OK) return db_alloc_error(db);
     }
@@ -281,7 +282,7 @@ void db_unique_destroy(db_t *db, db_table_t *t)
     size_t i;
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
-        ds_swiss_map_destroy(&u->map);
+        db_map_destroy(&u->map);
         db_free(db, u->name);
         db_free(db, u);
     }
@@ -293,35 +294,35 @@ void db_unique_destroy(db_t *db, db_table_t *t)
 db_status_t db_unique_check(db_t *db, db_table_t *t, ds_vec_t *pending, int skip)
 {
     db_unique_t *u;
-    ds_swiss_map_t seen;
+    db_map_t seen;
     db_value_t key[DB_MAX_COLUMNS], **rows;
     size_t i, j, n, keep;
     ds_status_t rc;
     db_status_t status;
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
-        status = db_tuple_map_db(db, &seen, &u->count, 0);
+        status = db_tuple_map_db(db, &seen, &u->count, 0, DB_MAP_ROLE_OTHER);
         if (status != DB_OK) return status;
         rows = (db_value_t **)ds_vec_data(pending);
         n = ds_vec_size(pending);
         for (j = keep = 0; j < n; j++) {
             rc = DS_OK;
             if (unique_key(u, rows[j], key)) {
-                rc = ds_swiss_map_contains(&u->map, key) ? DS_EXISTS : ds_swiss_map_insert(&seen, key, NULL);
+                rc = db_map_contains(&u->map, key) ? DS_EXISTS : db_map_insert(&seen, key, NULL);
                 if (rc != DS_OK && rc != DS_EXISTS) {
-                    ds_swiss_map_destroy(&seen);
+                    db_map_destroy(&seen);
                     return db_alloc_error(db);
                 }
             }
             if (rc == DS_EXISTS && !skip) {
-                ds_swiss_map_destroy(&seen);
+                db_map_destroy(&seen);
                 return violation(db, u);
             }
             if (rc == DS_EXISTS) db_row_destroy(db, rows[j], ds_vec_size(&t->columns));
             else rows[keep++] = rows[j];
         }
         ds_vec_resize(pending, keep, NULL);
-        ds_swiss_map_destroy(&seen);
+        db_map_destroy(&seen);
     }
     return DB_OK;
 }
@@ -334,7 +335,7 @@ db_status_t db_unique_reserve(db_t *db, db_table_t *t, size_t extra)
     size_t i;
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
-        if (ds_swiss_map_reserve(&u->map, ds_swiss_map_size(&u->map) + extra) != DS_OK)
+        if (db_map_reserve(&u->map, db_map_size(&u->map) + extra) != DS_OK)
             return db_alloc_error(db);
     }
     return ds_vec_size(&t->indexes) ? db_index_reserve(db, t, ds_vec_size(&t->rows) + extra, extra) : DB_OK;
@@ -348,7 +349,7 @@ void db_unique_publish(db_table_t *t, const db_value_t *row, size_t position)
     size_t i;
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
-        if (unique_key(u, row, key)) ds_swiss_map_insert(&u->map, key, &position);
+        if (unique_key(u, row, key)) db_map_insert(&u->map, key, &position);
     }
     db_index_link(t, row, position);
 }
@@ -364,16 +365,16 @@ db_status_t db_unique_insert(db_t *db, db_table_t *t, const db_value_t *row, siz
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
         if (!unique_key(u, row, key)) continue;
-        rc = ds_swiss_map_insert(&u->map, key, &position);
+        rc = db_map_insert(&u->map, key, &position);
         if (rc != DS_OK && rc != DS_EXISTS) {
-            ds_swiss_map_compact(&u->map);
-            rc = ds_swiss_map_insert(&u->map, key, &position);
+            db_map_compact(&u->map);
+            rc = db_map_insert(&u->map, key, &position);
         }
         if (rc == DS_OK) continue;
         for (j = 0; j < i; j++) {
             db_unique_t *other;
             other = *(db_unique_t **)ds_vec_at(&t->uniques, j);
-            if (unique_key(other, row, key)) ds_swiss_map_remove(&other->map, key, NULL);
+            if (unique_key(other, row, key)) db_map_remove(&other->map, key, NULL);
         }
         return rc == DS_EXISTS ? violation(db, u) : db_alloc_error(db);
     }
@@ -383,7 +384,7 @@ db_status_t db_unique_insert(db_t *db, db_table_t *t, const db_value_t *row, siz
         if (status != DB_OK) {
             for (i = 0; i < ds_vec_size(&t->uniques); i++) {
                 u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
-                if (unique_key(u, row, key)) ds_swiss_map_remove(&u->map, key, NULL);
+                if (unique_key(u, row, key)) db_map_remove(&u->map, key, NULL);
             }
             return status;
         }
@@ -398,7 +399,7 @@ void db_unique_remove(db_table_t *t, const db_value_t *row, size_t position)
     size_t i;
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
-        if (unique_key(u, row, key)) ds_swiss_map_remove(&u->map, key, NULL);
+        if (unique_key(u, row, key)) db_map_remove(&u->map, key, NULL);
     }
     db_index_unlink(t, row, position);
 }
@@ -415,7 +416,7 @@ int db_unique_same_key(const db_table_t *t, const db_value_t *a, const db_value_
         return 1;
     for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
-        if (unique_key(u, a, x) && unique_key(u, b, y) && u->map.config.equal(x, y, u->map.config.user)) return 1;
+        if (unique_key(u, a, x) && unique_key(u, b, y) && u->map.equal(x, y, u->map.user)) return 1;
     }
     return 0;
 }
@@ -428,35 +429,35 @@ void db_unique_repoint(db_table_t *t, const db_value_t *row, size_t from, size_t
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
         if (!unique_key(u, row, key)) continue;
-        slot = (size_t *)ds_swiss_map_get(&u->map, key);
+        slot = (size_t *)db_map_get(&u->map, key);
         if (slot) *slot = to;
     }
     db_index_repoint(t, row, from, to);
 }
 
 /* TRUNCATE: fresh empty maps go in; the old ones wait for commit or undo. */
-db_status_t db_unique_swap_empty(db_t *db, db_table_t *t, ds_swiss_map_t **old)
+db_status_t db_unique_swap_empty(db_t *db, db_table_t *t, db_map_t **old)
 {
     db_unique_t *u;
-    ds_swiss_map_t *maps;
+    db_map_t *maps;
     size_t i, n;
     db_status_t status;
     *old = NULL;
     n = ds_vec_size(&t->uniques);
     if (!n) return DB_OK;
-    maps = (ds_swiss_map_t *)db_calloc(db, n, sizeof(*maps));
+    maps = (db_map_t *)db_calloc(db, n, sizeof(*maps));
     if (!maps) return db_alloc_error(db);
     for (i = 0; i < n; i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
-        status = db_tuple_map_db(db, &maps[i], &u->count, sizeof(size_t));
+        status = db_tuple_map_db(db, &maps[i], &u->count, sizeof(size_t), DB_MAP_ROLE_UNIQUE);
         if (status != DB_OK) {
-            while (i--) ds_swiss_map_destroy(&maps[i]);
+            while (i--) db_map_destroy(&maps[i]);
             db_free(db, maps);
             return status;
         }
     }
     for (i = 0; i < n; i++) {
-        ds_swiss_map_t swap;
+        db_map_t swap;
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
         swap = u->map; u->map = maps[i]; maps[i] = swap;
     }
@@ -467,20 +468,20 @@ db_status_t db_unique_swap_empty(db_t *db, db_table_t *t, ds_swiss_map_t **old)
 /* COMMIT frees the `count` maps saved at TRUNCATE, however many UNIQUE
  * constraints later statements added or dropped; undo runs after those
  * statements were undone, so the counts agree again. */
-void db_unique_restore(db_t *db, db_table_t *t, ds_swiss_map_t *old, size_t count, int keep_current)
+void db_unique_restore(db_t *db, db_table_t *t, db_map_t *old, size_t count, int keep_current)
 {
     db_unique_t *u;
     size_t i;
     if (!old) return;
     if (keep_current) {
-        for (i = 0; i < count; i++) ds_swiss_map_destroy(&old[i]);
+        for (i = 0; i < count; i++) db_map_destroy(&old[i]);
         db_free(db, old);
         return;
     }
     for (i = 0; i < count; i++) {
-        if (i >= ds_vec_size(&t->uniques)) { ds_swiss_map_destroy(&old[i]); continue; }
+        if (i >= ds_vec_size(&t->uniques)) { db_map_destroy(&old[i]); continue; }
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
-        ds_swiss_map_destroy(&u->map);
+        db_map_destroy(&u->map);
         u->map = old[i];
     }
     db_free(db, old);

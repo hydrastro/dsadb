@@ -15,7 +15,7 @@ typedef struct db_distinct_run {
     db_value_t cells[2];
     int hashing;
     ds_vec_t values;
-    ds_swiss_map_t index;
+    db_map_t index;
     db_text_block_t *text;
     char *cursor;
     size_t room, text_bytes, absorbed, extra_input;
@@ -67,16 +67,9 @@ static int hashable(const db_aggregate_t *agg)
 
 static db_status_t open_hash(db_stmt_t *s, db_distinct_run_t *run)
 {
-    ds_swiss_map_config_t config;
     ds_vec_init(&run->values, sizeof(db_value_t), &s->db->context);
-    ds_swiss_map_config_init(&config);
-    config.context = &s->db->context;
-    config.hash = position_hash;
-    config.equal = position_equal;
-    config.user = run;
-    config.key_size = sizeof(size_t);
-    config.value_size = 0;
-    if (ds_swiss_map_init(&run->index, &config, 0) != DS_OK) {
+    if (db_map_init_spec(&run->index, s->db->settings[DB_SETTING_DISTINCT_MAP], sizeof(size_t), 0, position_hash,
+                         position_equal, run, &s->db->context) != DS_OK) {
         ds_vec_destroy(&run->values);
         return db_alloc_error(s->db);
     }
@@ -87,7 +80,7 @@ static db_status_t open_hash(db_stmt_t *s, db_distinct_run_t *run)
 static void close_hash(db_stmt_t *s, db_distinct_run_t *run)
 {
     if (!run->hashing) return;
-    ds_swiss_map_destroy(&run->index);
+    db_map_destroy(&run->index);
     ds_vec_destroy(&run->values);
     db_free_text(s->db, &run->text);
     run->text_bytes = run->absorbed = run->room = 0;
@@ -167,7 +160,7 @@ static db_status_t spill_hash(db_stmt_t *s, db_aggregate_t *agg, db_distinct_run
     size_t i, count;
     db_status_t status;
     count = run->values.size;
-    ds_swiss_map_destroy(&run->index);
+    db_map_destroy(&run->index);
     run->extra_input += run->absorbed - count;
     run->sort.sort_stats.duplicates_removed += run->absorbed - count;
     status = DB_OK;
@@ -199,7 +192,7 @@ static db_status_t hash_add(db_stmt_t *s, db_aggregate_t *agg, db_distinct_run_t
     slot = (db_value_t *)ds_vec_emplace(&run->values);
     if (!slot) goto failed;
     *slot = *value;
-    added = ds_swiss_map_insert(&run->index, &n, NULL);
+    added = db_map_insert(&run->index, &n, NULL);
     if (added == DS_EXISTS) {
         ds_vec_pop(&run->values, NULL);
         run->absorbed++;
@@ -212,7 +205,7 @@ static db_status_t hash_add(db_stmt_t *s, db_aggregate_t *agg, db_distinct_run_t
     if (need) {
         text = keep_text(s, run, slot->u.basic.text.data, need);
         if (!text) {
-            ds_swiss_map_remove(&run->index, &n, NULL);
+            db_map_remove(&run->index, &n, NULL);
             ds_vec_pop(&run->values, NULL);
             goto failed;
         }

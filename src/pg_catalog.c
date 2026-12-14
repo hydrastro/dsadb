@@ -199,6 +199,8 @@ typedef struct relation {
     size_t single;                  /* An INTEGER primary key's column. */
     int nulls_not_distinct;
     long table_oid;
+    const db_index_t *ix;           /* A secondary index's own: its method and structures. */
+    const db_unique_t *u;           /* A UNIQUE index's or key's own. */
 } relation_t;
 
 typedef struct walk {
@@ -254,6 +256,7 @@ static void index_at(db_table_t *t, size_t k, relation_t *r)
     if (k < ds_vec_size(&t->uniques)) {
         db_unique_t *u;
         u = *(db_unique_t **)ds_vec_at(&t->uniques, k);
+        r->u = u;
         r->index_name = u->name;
         r->unique = 1;
         r->primary = u->primary;
@@ -267,6 +270,7 @@ static void index_at(db_table_t *t, size_t k, relation_t *r)
         r->index_name = ix->name;
         r->columns = ix->columns;
         r->count = ix->count;
+        r->ix = ix;
     }
     r->oid = tagged_oid(t->name, 1, r->index_name);
 }
@@ -374,15 +378,51 @@ static void column_list(const db_table_t *t, const size_t *columns, size_t count
     strcat(out, ")");
 }
 
-static void index_definition(const relation_t *r, char *out)
+/* An index's access method as PostgreSQL names it (rtree is GiST's old
+ * name), and its pg_am oid. */
+static const char *method_name(const relation_t *r)
 {
+    int method;
+    method = r->ix ? r->ix->options.method : DB_METHOD_BTREE;
+    return method == DB_METHOD_RTREE ? "gist" : db_index_method_name(method);
+}
+
+static long method_oid(const relation_t *r)
+{
+    static const long oids[DB_METHODS] = {403, 405, 783, 2742, 3580, 4000, 16385, 16386, 783};
+    return oids[r->ix ? r->ix->options.method : DB_METHOD_BTREE];
+}
+
+/* An index's definition; an expression index's parts as written (its
+ * hidden column's expression, exprindex.c), within the 2400 bytes out
+ * holds. */
+static void index_definition(db_t *db, const relation_t *r, char *out)
+{
+    size_t i;
+    char *parts;
     strcpy(out, r->unique ? "CREATE UNIQUE INDEX " : "CREATE INDEX ");
     put_ident(out, r->index_name);
     strcat(out, " ON ");
     qualified(r->table->name, out + strlen(out));
-    strcat(out, " USING btree ");
-    column_list(r->table, r->columns, r->count, out);
+    strcat(out, " USING ");
+    strcat(out, method_name(r));
+    strcat(out, " ");
+    for (i = 0; i < r->count; i++)
+        if (db_hidden_column((const db_column_t *)ds_vec_at(&r->table->columns, r->columns[i]))) break;
+    parts = NULL;
+    if (i < r->count && db_index_expression_text(db, r->index_name, &parts) != DB_OK) db_clear_error(db);
+    if (parts && strlen(parts) < 1800) strcat(out, parts);
+    else column_list(r->table, r->columns, r->count, out);
+    db_free(db, parts);
     if (r->nulls_not_distinct) strcat(out, " NULLS NOT DISTINCT");
+    if (r->ix) {
+        char with[200];
+        db_index_with_text(&r->ix->options, with, sizeof(with));
+        if (with[0]) {
+            strcat(out, " ");
+            strcat(out, with);
+        }
+    }
 }
 
 /* ---- constraints ----------------------------------------------------------- */
@@ -652,6 +692,16 @@ static const db_info_field_t pg_stat_statements[] = {
     {"total_exec_time", D}, {"min_exec_time", D}, {"max_exec_time", D}, {"mean_exec_time", D},
     {"stddev_exec_time", D}, {"rows", L}
 };
+/* This engine's own: every index's structures and their state, and the
+ * structures a setting or CREATE INDEX can choose. */
+static const db_info_field_t dsadb_indexes[] = {
+    {"schemaname", T}, {"tablename", T}, {"indexname", T}, {"kind", T}, {"method", T}, {"map", T},
+    {"map_entries", L}, {"ordered_view", T}, {"view_built", B}, {"view_structure", T}, {"view_entries", L},
+    {"view_pending", L}, {"view_height", L}
+};
+static const db_info_field_t dsadb_structures[] = {
+    {"family", T}, {"name", T}, {"parameters", T}, {"settings", T}, {"description", T}
+};
 static const db_info_field_t pg_sequences[] = {
     {"schemaname", T}, {"sequencename", T}, {"sequenceowner", T}, {"data_type", T}, {"start_value", L},
     {"min_value", L}, {"max_value", L}, {"increment_by", L}, {"cycle", B}, {"cache_size", L}, {"last_value", L}
@@ -681,7 +731,8 @@ static const struct {
     R("pg_depend", INFO_PG_DEPEND, pg_depend), R("pg_rewrite", INFO_PG_REWRITE, pg_rewrite),
     R("pg_extension", INFO_PG_EXTENSION, pg_extension), R("pg_indexes", INFO_PG_INDEXES, pg_indexes),
     R("pg_matviews", INFO_PG_MATVIEWS, pg_matviews), R("pg_sequences", INFO_PG_SEQUENCES, pg_sequences),
-    R("pg_stat_statements", INFO_PG_STAT_STATEMENTS, pg_stat_statements)
+    R("pg_stat_statements", INFO_PG_STAT_STATEMENTS, pg_stat_statements),
+    R("dsadb_indexes", INFO_DSADB_INDEXES, dsadb_indexes), R("dsadb_structures", INFO_DSADB_STRUCTURES, dsadb_structures)
 #undef R
 };
 #define RELATION_COUNT (sizeof(relations) / sizeof(relations[0]))
@@ -829,7 +880,7 @@ static db_status_t class_rows(db_t *db, db_table_t *view)
         v[2] = integer(namespace_oid(t->name));
         v[3] = v[4] = integer(0);
         v[5] = integer(db_pg_role_oid(db_schema_owner(db, t->name)));
-        v[6] = integer(r.kind == 'i' ? 403 : r.kind == 'r' || r.kind == 'm' ? 2 : 0);
+        v[6] = integer(r.kind == 'i' ? method_oid(&r) : r.kind == 'r' || r.kind == 'm' ? 2 : 0);
         v[7] = integer(r.oid);
         v[8] = integer(0);
         v[9] = integer(r.kind == 'v' || r.kind == 'S' ? 0 : rows_of(t) / 100 + 1);
@@ -1135,7 +1186,7 @@ static db_status_t attrdef_rows(db_t *db, db_table_t *view)
 static const struct { long oid; const char *name, *handler, *type; } methods[] = {
     {2, "heap", "heap_tableam_handler", "t"}, {403, "btree", "bthandler", "i"}, {405, "hash", "hashhandler", "i"},
     {783, "gist", "gisthandler", "i"}, {2742, "gin", "ginhandler", "i"}, {4000, "spgist", "spghandler", "i"},
-    {3580, "brin", "brinhandler", "i"}
+    {3580, "brin", "brinhandler", "i"}, {16385, "hnsw", "hnswhandler", "i"}, {16386, "ivfflat", "ivfflathandler", "i"}
 };
 
 static db_status_t role_row(db_t *db, db_table_t *view, const char *name, int shadow)
@@ -1489,6 +1540,88 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
             status = db_info_append(db, view, v);
         }
         return status;
+    case INFO_DSADB_INDEXES:
+        memset(&w, 0, sizeof(w));
+        while (status == DB_OK && relation_next(db, &w, &r)) {
+            char spec[96], order[96];
+            if (r.kind != 'i') continue;
+            nulls(v, 13);
+            v[0] = schema_text(r.table->name, schema);
+            v[1] = text(db_bare_name(r.table->name));
+            v[2] = text(r.index_name);
+            v[3] = text(r.primary ? "primary key" : r.unique ? "unique" : "index");
+            v[4] = text(method_name(&r));
+            if (r.u) {
+                db_map_spec_text(r.u->map.spec, spec, sizeof(spec));
+                v[5] = text(spec);
+                v[6] = bigint((long)db_map_size(&r.u->map));
+            } else if (r.ix) {
+                size_t pairs, pending, height;
+                int kind;
+                db_map_spec_text(r.ix->options.map, spec, sizeof(spec));
+                v[5] = text(spec);
+                v[6] = bigint((long)db_map_size(&r.ix->chains.heads));
+                db_order_spec_text(r.ix->options.order, order, sizeof(order));
+                v[7] = text(order);
+                v[8] = boolean(db_index_order_state(r.ix, &pairs, &pending, &height, &kind));
+                if (r.ix->order) {
+                    /* What holds the view now: auto's array or tree. */
+                    if (DB_MAP_KIND(r.ix->options.order) == DB_ORDER_AUTO)
+                        v[9] = text(kind == DB_ORDER_AB ? "ab(a=16,b=64)" : "array");
+                    else v[9] = text(order);
+                    v[10] = bigint((long)pairs);
+                    v[11] = bigint((long)pending);
+                    if (height) v[12] = bigint((long)height);
+                }
+            } else v[5] = text("row id");
+            status = db_info_append(db, view, v);
+        }
+        return status;
+    case INFO_DSADB_STRUCTURES: {
+        static const char *const map_notes[DB_MAP_KINDS] = {
+            "Swiss table: open addressing that matches a word of control bytes at a time (Abseil, hashbrown)",
+            "Robin Hood hashing: linear probing whose entries yield to ones further from home; deletion shifts "
+            "back, so probe lengths stay short and even",
+            "cuckoo hashing (Pagh and Rodler), d-ary and bucketized, with a stash: a lookup probes at most "
+            "ways x slots places",
+            "open addressing with a chosen probe sequence and collision discipline",
+            "coalesced hashing (Williams; Vitter): chains through the table's own slots, overflow to a cellar",
+            "linear hashing (Litwin): grows and shrinks one bucket at a time, splits in round-robin order",
+            "extendible hashing (Fagin et al.): a directory of buckets that split one at a time"
+        };
+        static const char *const order_notes[DB_ORDER_KINDS] = {
+            "the sorted array while reads dominate; once writes keep coming between reads of a view of 4096 "
+            "pairs or more, an (a,b)-tree (a=16, b=64) that takes each write in O(log n)",
+            "a sorted array: the cheapest reads; writes are noted and merged in one pass by the next reader",
+            "(a,b)-tree (Huddleston and Mehlhorn) with subtree counts and linked levels: O(log n) rank and "
+            "select, O(1) steps, each write taken in O(log n)",
+            "weight-balanced tree, BB[alpha] (Nievergelt and Reingold), rotations chosen by delta and gamma",
+            "randomized binary search tree (Martinez and Roura): balanced in expectation for any input order",
+            "treap with subtree sizes (Aragon and Seidel)",
+            "AVL tree with subtree sizes",
+            "chromatic tree (Nurmi and Soisalon-Soininen): a red-black tree with relaxed balance, its "
+            "rebalancing deferred to readers when asked",
+            "no ordered view: ranges, ORDER BY and MIN/MAX read the table; equality still uses the map"
+        };
+        int family, k;
+        for (family = 0; family < 2 && status == DB_OK; family++)
+            for (k = 0; status == DB_OK; k++) {
+                const char *name;
+                char parameters[200];
+                if (!db_spec_choice(family, k, &name, parameters, sizeof(parameters))) break;
+                nulls(v, 5);
+                v[0] = text(family ? "order" : "map");
+                v[1] = text(name);
+                if (parameters[0]) v[2] = text(parameters);
+                v[3] = text(family ? "index_order; CREATE INDEX ... WITH (order = ...)" :
+                            db_map_spec_reserves(DB_MAP_SPEC(k, 0, 0, 0)) ?
+                            "unique_map, index_map, join_map, group_map, distinct_map; CREATE INDEX ... WITH "
+                            "(map = ...)" : "join_map, group_map, distinct_map");
+                v[4] = text(family ? order_notes[k] : map_notes[k]);
+                status = db_info_append(db, view, v);
+            }
+        return status;
+    }
     case INFO_PG_STAT_STATEMENTS:
         for (i = 0; status == DB_OK && i < db->query_stats_count; i++) {
             const db_query_stats_t *e;
@@ -1573,7 +1706,7 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
             if (r.kind != 'i') continue;
             definition = (char *)db_alloc(db, 2400);
             if (!definition) return db_alloc_error(db);
-            index_definition(&r, definition);
+            index_definition(db, &r, definition);
             nulls(v, 5);
             v[0] = schema_text(r.table->name, schema);
             v[1] = text(db_bare_name(r.table->name));
@@ -1747,7 +1880,7 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
             put_ident(buffer, column_name(r.table, r.columns[k - 1]));
             return text_result(s, buffer, out);
         }
-        index_definition(&r, buffer);
+        index_definition(db, &r, buffer);
         return text_result(s, buffer, out);
     case PGF_GET_CONSTRAINTDEF:
         if (!constraint_by_oid(db, oid, &c)) return DB_OK;

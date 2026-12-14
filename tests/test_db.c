@@ -90,6 +90,22 @@ static void scalar(db_t *db, const char *sql, db_type_t type, long expected)
     db_finalize(stmt);
 }
 
+/* A one-row, one-column INTEGER query's value (-1 for NULL). */
+static long scalar_integer(db_t *db, const char *sql)
+{
+    db_stmt_t *stmt;
+    const db_batch_t *batch;
+    long value;
+    stmt = prepare(db, sql);
+    CHECK(db_execute(stmt) == DB_OK);
+    CHECK(db_next(stmt, &batch) == DB_ROW);
+    CHECK(batch->column_count == 1 && batch->row_count == 1);
+    value = batch->columns[0].valid[0] ? batch->columns[0].integers[0] : -1;
+    CHECK(db_next(stmt, &batch) == DB_DONE);
+    db_finalize(stmt);
+    return value;
+}
+
 static void expect_error(db_t *db, const char *sql, db_status_t expected)
 {
     db_status_t status;
@@ -5543,6 +5559,262 @@ static void test_indexes(void)
     printf("index allocation failures checked: %lu\n", (unsigned long)failures);
 }
 
+/* Every structure a setting or CREATE INDEX can choose, under allocation
+ * failures: each statement fails cleanly or succeeds, leaks nothing, and
+ * leaves the indexes whole; the results match the default structures'. */
+static void test_index_structures(void)
+{
+    static const char *const orders[] = {
+        "auto", "array", "ab", "ab(a=2,b=3)", "weight_balanced(delta=2.5,gamma=1.5)", "randomized", "treap", "avl",
+        "chromatic", "chromatic(deferred=on,routers=inline)", "none"
+    };
+    static const char *const maps[] = {
+        "swiss", "robin_hood", "cuckoo(ways=3,slots=2,stash=0)", "open(probe=quadratic,discipline=lcfs)",
+        "coalesced(insertion=early,address=70)", "linear(split=overflow,bucket=4,load=60)", "extendible(bucket=3)"
+    };
+    static const char *const reads[] = {
+        "SELECT CAST(COUNT(*) AS INT) FROM t WHERE a BETWEEN 3 AND 9",
+        "SELECT CAST(SUM(id) AS INT) FROM (SELECT id FROM t ORDER BY a DESC, id LIMIT 7) AS x",
+        "SELECT CASE WHEN MIN(b) < MAX(b) THEN 1 ELSE 0 END FROM t",
+        "SELECT CAST(COUNT(*) AS INT) FROM t WHERE b LIKE 'k1%'",
+        "SELECT CAST(COUNT(*) AS INT) FROM t WHERE a IN (2, 4, 8)"
+    };
+    static const char *const writes[] = {
+        "INSERT INTO t SELECT x, x % 13, 'k' || CAST(x AS TEXT), x FROM generate_series(200, 260) AS s(x)",
+        "UPDATE t SET a = a + 1 WHERE id % 3 = 0",
+        "DELETE FROM t WHERE id % 7 = 0",
+        "ALTER INDEX t_a SET (order = 'avl')",
+        "ALTER INDEX t_b RENAME TO t_b2"
+    };
+    static const char *const grouped[] = {
+        "SELECT CAST(COUNT(*) AS INT) FROM (SELECT a, COUNT(*) FROM t GROUP BY a) AS g",
+        "SELECT CAST(COUNT(DISTINCT b) AS INT) FROM t",
+        "SELECT CAST(COUNT(*) AS INT) FROM t JOIN t AS u ON u.a = t.id",
+        "SELECT CAST(COUNT(*) AS INT) FROM (SELECT a FROM t UNION SELECT u FROM t) AS s"
+    };
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t status;
+    size_t i, k, nth, before, failures;
+    long expected[sizeof(grouped) / sizeof(*grouped)], expected_reads[sizeof(reads) / sizeof(*reads)];
+    char sql[400];
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    diagnostic_db = db;
+    /* The reads go to the indexes, not to the column mirrors' cache. */
+    execute(db, "SET columnar_scans = off");
+    execute(db, "CREATE TABLE t(id INT PRIMARY KEY, a INT, b TEXT, u INT)");
+    execute(db, "INSERT INTO t SELECT x, x % 11, 'k' || CAST(x % 37 AS TEXT), x % 5 FROM generate_series(1, 150) AS s(x)");
+    for (i = 0; i < sizeof(reads) / sizeof(*reads); i++) expected_reads[i] = scalar_integer(db, reads[i]);
+    for (i = 0; i < sizeof(grouped) / sizeof(*grouped); i++) expected[i] = scalar_integer(db, grouped[i]);
+    failures = 0;
+    for (k = 0; k < sizeof(orders) / sizeof(*orders); k++) {
+        sprintf(sql, "CREATE INDEX t_a ON t (a) WITH (order = '%s', map = '%s')", orders[k],
+                k % 3 == 0 ? "swiss" : k % 3 == 1 ? "robin_hood" : "open(probe=double)");
+        execute(db, sql);
+        sprintf(sql, "CREATE INDEX t_b ON t (b) WITH (order = '%s')", orders[(k + 3) % (sizeof(orders) / sizeof(*orders))]);
+        execute(db, sql);
+        /* The views built first: a read keeps the view it built. */
+        for (i = 0; i < sizeof(reads) / sizeof(*reads); i++) CHECK(scalar_integer(db, reads[i]) == expected_reads[i]);
+        for (i = 0; i < sizeof(reads) / sizeof(*reads); i++) {
+            for (nth = 1; nth < 400; nth++) {
+                before = fault.bytes;
+                fault.calls = 0; fault.fail_at = nth;
+                s = NULL;
+                status = db_prepare(db, reads[i], &s);
+                if (status == DB_OK) status = db_execute(s);
+                if (status == DB_OK) {
+                    while ((status = db_next(s, &b)) == DB_ROW) {}
+                    if (status == DB_DONE) status = DB_OK;
+                }
+                fault.fail_at = 0;
+                db_finalize(s);
+                CHECK(status == DB_NOMEM || status == DB_OK);
+                CHECK(before == fault.bytes);
+                if (status == DB_OK && fault.calls < nth) break;
+                failures++;
+            }
+            CHECK(nth < 400);
+            CHECK(scalar_integer(db, reads[i]) == expected_reads[i]);
+        }
+        for (i = 0; i < sizeof(writes) / sizeof(*writes); i++) {
+            /* Every allocation point at first, then every few. */
+            for (nth = 1; nth < 6000; nth += 1 + nth / 24) {
+                size_t write_calls;
+                before = fault.bytes;
+                execute(db, "BEGIN");
+                /* The views current first: writes then only note slots. */
+                (void)scalar_integer(db, reads[0]);
+                (void)scalar_integer(db, reads[3]);
+                fault.calls = 0; fault.fail_at = nth;
+                s = NULL;
+                status = db_prepare(db, writes[i], &s);
+                if (status == DB_OK) status = db_execute(s);
+                fault.fail_at = 0;
+                write_calls = fault.calls;
+                db_finalize(s);
+                CHECK(status == DB_NOMEM || status == DB_OK);
+                if (status == DB_OK) {
+                    /* Readers take the noted pairs in, under failures too. */
+                    fault.calls = 0; fault.fail_at = nth;
+                    s = NULL;
+                    if (db_prepare(db, reads[1], &s) == DB_OK && db_execute(s) == DB_OK)
+                        while (db_next(s, &b) == DB_ROW) {}
+                    fault.fail_at = 0;
+                    db_finalize(s);
+                }
+                CHECK(db_integrity_check(db) == DB_OK);
+                execute(db, "ROLLBACK");
+                /* The views keep the notes the undo made: no byte count
+                 * to compare; closing the database finds any leak. */
+                (void)before;
+                CHECK(db_integrity_check(db) == DB_OK);
+                if (status == DB_OK && write_calls < nth) break;
+                failures++;
+            }
+            CHECK(nth < 6000);
+        }
+        for (i = 0; i < sizeof(reads) / sizeof(*reads); i++) CHECK(scalar_integer(db, reads[i]) == expected_reads[i]);
+        execute(db, "DROP INDEX t_a");
+        execute(db, "DROP INDEX t_b");
+    }
+    for (k = 0; k < sizeof(maps) / sizeof(*maps); k++) {
+        sprintf(sql, "SET join_map = '%s'", maps[k]);
+        execute(db, sql);
+        sprintf(sql, "SET group_map = '%s'", maps[(k + 2) % (sizeof(maps) / sizeof(*maps))]);
+        execute(db, sql);
+        sprintf(sql, "SET distinct_map = '%s'", maps[(k + 4) % (sizeof(maps) / sizeof(*maps))]);
+        execute(db, sql);
+        for (i = 0; i < sizeof(grouped) / sizeof(*grouped); i++) {
+            for (nth = 1; nth < 6000; nth += 1 + nth / 24) {
+                before = fault.bytes;
+                fault.calls = 0; fault.fail_at = nth;
+                s = NULL;
+                status = db_prepare(db, grouped[i], &s);
+                if (status == DB_OK) status = db_execute(s);
+                if (status == DB_OK) {
+                    while ((status = db_next(s, &b)) == DB_ROW) {}
+                    if (status == DB_DONE) status = DB_OK;
+                }
+                fault.fail_at = 0;
+                db_finalize(s);
+                CHECK(status == DB_NOMEM || status == DB_OK);
+                CHECK(before == fault.bytes);
+                if (status == DB_OK && fault.calls < nth) break;
+                failures++;
+            }
+            CHECK(nth < 6000);
+            CHECK(scalar_integer(db, grouped[i]) == expected[i]);
+        }
+    }
+    /* UNIQUE keys in each map that promises its room. */
+    for (k = 0; k < 3; k++) {
+        sprintf(sql, "SET unique_map = '%s'", maps[k == 2 ? 3 : k]);
+        execute(db, sql);
+        for (nth = 1; nth < 6000; nth += 1 + nth / 24) {
+            before = fault.bytes;
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, "CREATE TABLE q AS SELECT id, b FROM t", &s);
+            if (status == DB_OK) status = db_execute(s);
+            fault.fail_at = 0;
+            db_finalize(s);
+            CHECK(status == DB_NOMEM || status == DB_OK);
+            if (status == DB_OK) {
+                fault.calls = 0; fault.fail_at = nth;
+                s = NULL;
+                status = db_prepare(db, "ALTER TABLE q ADD UNIQUE (id, b)", &s);
+                if (status == DB_OK) status = db_execute(s);
+                fault.fail_at = 0;
+                db_finalize(s);
+                CHECK(status == DB_NOMEM || status == DB_OK);
+                CHECK(db_integrity_check(db) == DB_OK);
+                execute(db, "DROP TABLE q");
+            }
+            CHECK(before == fault.bytes);
+            if (status == DB_OK && fault.calls < nth) break;
+            failures++;
+        }
+        CHECK(nth < 6000);
+    }
+    /* auto: a large view's array becomes an (a,b)-tree under churn,
+     * strings and all, failing allocations anywhere on the way. */
+    execute(db, "CREATE TABLE big(id INT PRIMARY KEY, a INT, b TEXT)");
+    execute(db, "INSERT INTO big SELECT x, x % 1000, 'v' || CAST(x % 777 AS TEXT) FROM generate_series(1, 5000) AS s(x)");
+    execute(db, "CREATE INDEX big_a ON big (a)");
+    execute(db, "CREATE INDEX big_b ON big (b)");
+    for (k = 0; k < 14; k++) {
+        long want_a, want_b;
+        sprintf(sql, "INSERT INTO big VALUES (%lu, %lu, 'w%lu')", (unsigned long)(6000 + k), (unsigned long)(k * 37 % 1000),
+                (unsigned long)k);
+        execute(db, sql);
+        want_a = scalar_integer(db, "SELECT CAST(COUNT(*) AS INT) FROM big WHERE a + 0 BETWEEN 100 AND 400");
+        want_b = scalar_integer(db, "SELECT CAST(COUNT(*) AS INT) FROM big WHERE b || '' >= 'v5' AND b || '' < 'w5'");
+        for (nth = 1; nth < 6000; nth += 1 + nth / 8) {
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, k % 2 ? "SELECT CAST(COUNT(*) AS INT) FROM big WHERE b >= 'v5' AND b < 'w5'" :
+                                "SELECT CAST(COUNT(*) AS INT) FROM big WHERE a BETWEEN 100 AND 400", &s);
+            if (status == DB_OK) status = db_execute(s);
+            if (status == DB_OK) {
+                while ((status = db_next(s, &b)) == DB_ROW) {}
+                if (status == DB_DONE) status = DB_OK;
+            }
+            fault.fail_at = 0;
+            db_finalize(s);
+            CHECK(status == DB_NOMEM || status == DB_OK);
+            if (status == DB_OK && fault.calls < nth) break;
+            failures++;
+        }
+        CHECK(scalar_integer(db, "SELECT CAST(COUNT(*) AS INT) FROM big WHERE a BETWEEN 100 AND 400") == want_a);
+        CHECK(scalar_integer(db, "SELECT CAST(COUNT(*) AS INT) FROM big WHERE b >= 'v5' AND b < 'w5'") == want_b);
+    }
+    /* Failures drop a view, which is built again as the array: clean
+     * churn makes both trees, which then take failures of their own. */
+    for (k = 0; k < 12; k++) {
+        sprintf(sql, "INSERT INTO big VALUES (%lu, %lu, 'x%lu')", (unsigned long)(7000 + k), (unsigned long)(k * 53 % 1000),
+                (unsigned long)k);
+        execute(db, sql);
+        (void)scalar_integer(db, "SELECT CAST(COUNT(*) AS INT) FROM big WHERE a BETWEEN 100 AND 400");
+        (void)scalar_integer(db, "SELECT CAST(COUNT(*) AS INT) FROM big WHERE b >= 'v5' AND b < 'w5'");
+    }
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM dsadb_indexes WHERE view_structure = 'ab(a=16,b=64)'", DB_INTEGER, 2);
+    for (k = 0; k < 4; k++) {
+        long want;
+        sprintf(sql, "UPDATE big SET a = a + 1, b = b || 'z' WHERE id %% 97 = %lu", (unsigned long)k);
+        execute(db, sql);
+        want = scalar_integer(db, "SELECT CAST(COUNT(*) AS INT) FROM big WHERE b || '' >= 'v5' AND b || '' < 'w5'");
+        for (nth = 1; nth < 6000; nth += 1 + nth / 8) {
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, "SELECT CAST(COUNT(*) AS INT) FROM big WHERE b >= 'v5' AND b < 'w5'", &s);
+            if (status == DB_OK) status = db_execute(s);
+            if (status == DB_OK) {
+                while ((status = db_next(s, &b)) == DB_ROW) {}
+                if (status == DB_DONE) status = DB_OK;
+            }
+            fault.fail_at = 0;
+            db_finalize(s);
+            CHECK(status == DB_NOMEM || status == DB_OK);
+            if (status == DB_OK && fault.calls < nth) break;
+            failures++;
+        }
+        CHECK(scalar_integer(db, "SELECT CAST(COUNT(*) AS INT) FROM big WHERE b >= 'v5' AND b < 'w5'") == want);
+    }
+    CHECK(db_integrity_check(db) == DB_OK);
+    expect_error(db, "SET unique_map = 'cuckoo'", DB_RANGE);
+    expect_error(db, "SET index_order = 'ab(a=3,b=4)'", DB_RANGE);
+    expect_error(db, "CREATE INDEX x ON t (a) WITH (map = 'linear')", DB_RANGE);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    printf("index structure allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
 static void test_sql_extras(void)
 {
     db_config_t config;
@@ -7671,6 +7943,7 @@ int main(void)
     test_constraint_changes();
     test_indexes();
     test_sql_extras();
+    test_index_structures();
     test_deferred_constraints();
     test_regex();
     test_search_cycle();
