@@ -226,10 +226,17 @@ def rules():
                 "SELECT CAST('2026-01-01 00:00:00+02:00' AS TIMESTAMP)"]:
         expect_error(db, sql, (), "RANGE")
         checks += 1
-    for sql in ["SELECT TIMESTAMP '2026-01-01 00:00:00+00:00' = TIMESTAMP '2026-01-01 00:00:00'",
-                "SELECT TIME '10:00:00+01:00' < TIME '10:00:00'",
+    # A TIMESTAMP beside a TIMESTAMP WITH TIME ZONE compares and subtracts
+    # read in the session's zone (SQL's comparable datetimes, PostgreSQL's cast).
+    zone = db.execute("SHOW TIME ZONE")[0][0]
+    db.execute("SET TIME ZONE INTERVAL '+01:00' HOUR TO MINUTE")
+    assert db.execute("SELECT TIMESTAMP '2026-01-01 00:00:00+00:00' = TIMESTAMP '2026-01-01 01:00:00', "
+                      "TIMESTAMP '2026-01-01 00:00:00+00:00' - TIMESTAMP '2026-01-01 00:00:00' = INTERVAL '1' HOUR, "
+                      "DATE '2026-01-01' < TIMESTAMP '2025-12-31 23:30:00+00:00'") == [(True, True, True)]
+    db.execute("SET TIME ZONE '%s'" % zone)
+    checks += 1
+    for sql in ["SELECT TIME '10:00:00+01:00' < TIME '10:00:00'",
                 "SELECT COALESCE(TIMESTAMP '2026-01-01 00:00:00+00:00', TIMESTAMP '2026-01-01 00:00:00')",
-                "SELECT TIMESTAMP '2026-01-01 00:00:00+00:00' - TIMESTAMP '2026-01-01 00:00:00'",
                 "SELECT EXTRACT(TIMEZONE_HOUR FROM TIMESTAMP '2026-01-01 00:00:00')",
                 "SELECT CAST(TIME '10:00:00+01:00' AS DATE)",
                 "SELECT TIME '10:00:00+01:00' + INTERVAL '1' MONTH"]:

@@ -1,5 +1,6 @@
 #include "snapshot.h"
 #include <dsa/algorithms/hash.h>
+#include <stdio.h>
 
 #if CHAR_BIT != 8
 #error "Snapshot format 1 requires eight-bit bytes"
@@ -45,6 +46,7 @@ typedef struct snapshot_stream {
     unsigned long pages_seen;
     size_t position;
     size_t used;
+    size_t total;                  /* Bytes written (pg_stat_wal). */
     /* The page's format: 2 when segments may start inside it, as a live
      * database's small commits share their last page. */
     unsigned long version;
@@ -111,6 +113,7 @@ static void write_bytes(snapshot_stream_t *s, const void *input, size_t size)
     void *page;
     ds_status_t rc;
     p = (const unsigned char *)input;
+    s->total += size;
     if (s->tee && size && s->status == DB_OK && ds_vec_append(s->tee, input, size) != DS_OK) {
         s->status = db_alloc_error(s->db);
         return;
@@ -3039,6 +3042,7 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact)
         db->delta_tail_number = s.number;
     }
     if (s.status == DB_OK) s.status = db_stream_written(db, compact ? 'P' : 'S');
+    if (s.status == DB_OK) db_stat_wal_write(db, (double)s.total);
     return s.status;
 }
 
@@ -3065,6 +3069,7 @@ db_status_t db_sequence_log(db_t *db, ds_page_store_t *wal, const db_table_t *ow
         db->delta_tail_number = s.number;
     }
     if (s.status == DB_OK) s.status = db_stream_written(db, 'S');
+    if (s.status == DB_OK) db_stat_wal_write(db, (double)s.total);
     return s.status;
 }
 
@@ -3088,6 +3093,7 @@ db_status_t db_delta_write_raw(db_t *db, ds_page_store_t *wal, const unsigned ch
         db->delta_tail_number = s.number;
     }
     if (s.status == DB_OK) s.status = db_stream_written(db, 'S');
+    if (s.status == DB_OK) db_stat_wal_write(db, (double)s.total);
     return s.status;
 }
 
@@ -3422,6 +3428,22 @@ static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
         if (s.status == DB_OK && counting) {
             db->stream_serial = s.serial_set ? s.serial_value : db->stream_serial + 1;
             s.serial_set = 0;
+            if (db->rewind_to && db->stream_serial >= db->rewind_to) {
+                /* Rewinding: the store ends with this segment. */
+                if (db->stream_serial > db->rewind_to) {
+                    char message[200];
+                    sprintf(message, "the store was compacted after serial %lu (its history here begins at %lu): "
+                            "make it anew from a base backup", db->rewind_to, db->stream_serial);
+                    s.status = db_fail(db, DB_STATE, 0, message);
+                    break;
+                }
+                db->rewind_page = s.number;
+                db->rewind_used = s.position;
+                db->rewind_cut = 1;
+                if (s.status == DB_OK) s.status = db_resolve_references(db);
+                if (s.status == DB_OK) s.status = db_domain_refresh(db);
+                break;
+            }
         }
         /* A compacted segment may list a child before its parent, or a
          * column before its domain. */
@@ -3449,6 +3471,45 @@ static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
 db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal)
 {
     return replay_store(db, wal, 1);
+}
+
+/* The store cut back to the end of the segment a rewound replay stopped
+ * at (db->rewind_page, db->rewind_used): that page keeps the bytes before
+ * the cut, the pages after it go. One page write and a truncation of the
+ * log-backed store, durable together at its next sync. */
+db_status_t db_delta_cut(db_t *db, ds_page_store_t *wal)
+{
+    unsigned char *b;
+    ds_status_t rc;
+    unsigned long page;
+    size_t used;
+    page = db->rewind_page;
+    used = db->rewind_used;
+    if (used > PAYLOAD_BYTES) return db_fail(db, DB_CORRUPT, 0, "the rewind's cut is past its page");
+    b = (unsigned char *)db_alloc(db, DB_PAGE_BYTES);
+    if (!b) return db_alloc_error(db);
+    rc = ds_page_store_read(wal, page, b);
+    if (rc != DS_OK) {
+        db_free(db, b);
+        return db_store_error(db, rc);
+    }
+    if (memcmp(b, "DSDL", 4) != 0 || get32(b + 8) != page || get32(b + CRC_OFFSET) != db_crc32(0, b, CRC_OFFSET)) {
+        db_free(db, b);
+        return db_fail(db, DB_CORRUPT, 0, "the rewind's last page is damaged");
+    }
+    if (used != get32(b + 12) && get32(b + 4) != 2) {
+        db_free(db, b);
+        return db_fail(db, DB_CORRUPT, 0, "the rewind's cut is inside a format 1 page");
+    }
+    put32(b + 12, (unsigned long)used);
+    memset(b + HEADER_BYTES + used, 0, PAYLOAD_BYTES - used);
+    put32(b + CRC_OFFSET, db_crc32(0, b, CRC_OFFSET));
+    rc = ds_page_store_write(wal, page, b);
+    db_free(db, b);
+    if (rc == DS_OK && ds_page_store_count(wal) > page + 1) rc = ds_page_store_truncate(wal, page + 1);
+    if (rc != DS_OK) return db_store_error(db, rc);
+    db->delta_tail_valid = 0;
+    return DB_OK;
 }
 
 /* A shipped segment's records applied to the tables, as opening a store

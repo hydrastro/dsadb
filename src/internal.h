@@ -358,6 +358,8 @@ typedef struct db_unique {
     /* The columns' collations: key cells compare and hash under them. */
     unsigned char collations[DB_MAX_COLUMNS];
     int collated;
+    unsigned long stat_scans;      /* pg_stat_user_indexes: probes of this key. */
+    double stat_last_scan;
 } db_unique_t;
 /* Put a unique constraint's collations on the key cells of a probe. */
 void db_unique_tag(const db_unique_t *u, db_value_t *key);
@@ -389,6 +391,8 @@ typedef struct db_index {
     db_index_options_t options;    /* Its structures: map, order and method. */
     struct db_index_order *order;  /* The first column's values in order, once a range wanted them. */
     struct db_index_text *text;    /* Its tsvectors inverted, once a text search wanted them (fts.c). */
+    unsigned long stat_scans;      /* pg_stat_user_indexes: its probes and range reads. */
+    double stat_last_scan;
 } db_index_t;
 #define DB_MAX_INDEXES 32
 
@@ -443,9 +447,35 @@ typedef enum db_info_kind {
     INFO_PG_STAT_STATEMENTS,
     INFO_DSADB_INDEXES,
     INFO_DSADB_STRUCTURES,
-    INFO_PG_STATS
+    INFO_PG_STATS,
+    /* The statistics views monitoring tools read (monitor.c, pg_catalog.c). */
+    INFO_PG_STAT_DATABASE, INFO_PG_STAT_DATABASE_CONFLICTS, INFO_PG_STAT_BGWRITER, INFO_PG_STAT_WAL,
+    INFO_PG_STAT_INDEXES, INFO_PG_STATIO_TABLES, INFO_PG_STATIO_INDEXES, INFO_PG_REPLICATION_SLOTS,
+    INFO_PG_PREPARED_XACTS, INFO_PG_STAT_USER_FUNCTIONS, INFO_PG_STAT_SYS_TABLES, INFO_PG_LS_WALDIR
 } db_info_kind_t;
 db_info_kind_t db_pg_catalog_view(const char *name);
+/* monitor.c: the counters' clock and hooks. */
+double db_wall_seconds(void);
+void db_stat_transaction_end(db_t *db, int committed);
+void db_stat_temp_file(db_t *db, double bytes);
+/* A TIMESTAMP or DATE and a TIMESTAMP WITH TIME ZONE: comparable, and
+ * subtracted, the first read in the session's zone (value.c). */
+int db_zone_mixed(int a, int b);
+void db_stat_wal_write(db_t *db, double bytes);
+void db_stat_wal_sync(db_t *db, double ms);
+void db_stat_checkpoint(db_t *db, double ms, unsigned long pages);
+void db_stat_vacuumed(db_t *db, int automatic);
+void db_stat_analyzed(db_t *db, struct db_table *t, int automatic);
+unsigned long db_stat_xid(db_t *db, int assign);
+void db_session_text_mode(db_session_t *s, int flag, int on);
+db_status_t db_database_size(db_t *db, double *bytes);
+/* pg_stat_reset (0), pg_stat_reset_shared's targets (1 bgwriter or
+ * checkpointer, 2 wal, 3 archiver), one table's counters (table). */
+void db_stat_reset(db_t *db, int shared, struct db_table *table);
+/* pg_ls_waldir's rows: the log's files, their sizes and times. */
+db_status_t db_wal_files(db_t *db, db_status_t (*row)(void *user, const char *name, double size, double time),
+                         void *user);
+void db_archive_reset_stats(db_t *db);
 typedef struct db_info_field {
     const char *name;
     db_type_t type;
@@ -464,7 +494,8 @@ enum {
     PGF_STAT_STATEMENTS_RESET, PGF_BACKEND_PID, PGF_CANCEL_BACKEND, PGF_TERMINATE_BACKEND, PGF_HASHTEXT,
     PGF_IS_IN_RECOVERY, PGF_CURRENT_WAL_LSN, PGF_LAST_WAL_REPLAY_LSN, PGF_LAST_XACT_REPLAY_TIMESTAMP,
     PGF_SWITCH_WAL, PGF_PROMOTE, PGF_WAL_LSN_DIFF, PGF_REPLAY_PAUSE, PGF_REPLAY_RESUME, PGF_REPLAY_PAUSED,
-    PGF_REPLAY_PAUSE_STATE, PGF_RELOAD_CONF
+    PGF_REPLAY_PAUSE_STATE, PGF_RELOAD_CONF, PGF_DATABASE_SIZE, PGF_START_TIME, PGF_TXID_CURRENT,
+    PGF_TXID_IF_ASSIGNED, PGF_STAT_RESET, PGF_STAT_RESET_SHARED, PGF_STAT_RESET_TABLE
 };
 /* A pg_catalog function's code for name with args arguments, or -1; its result type. */
 int db_pg_function(const char *name, size_t args);
@@ -571,6 +602,14 @@ typedef struct db_table {
     /* pg_stat_user_tables: reads by scan and by index since open, rows
      * read by scans, and the committed rows inserted, updated, deleted. */
     unsigned long stat_scans, stat_index_scans, stat_scanned, stat_inserted, stat_updated, stat_deleted;
+    /* PostgreSQL 16's other columns (monitor.c): rows fetched by key, the
+     * primary key's lookups, the changes when last analyzed and the
+     * inserts when last vacuumed, the counts and times of both, and the
+     * times of the last scans. */
+    unsigned long stat_index_fetched, stat_pk_scans, stat_mods_at_analyze, stat_ins_at_vacuum;
+    unsigned long stat_vacuums, stat_autovacuums, stat_analyzes, stat_autoanalyzes;
+    double stat_last_scan, stat_last_index_scan, stat_last_pk_scan, stat_last_vacuum, stat_last_autovacuum,
+           stat_last_analyze, stat_last_autoanalyze;
     /* Changes with every write to the rows; the column mirror built from
      * them (columnar.c) is current while it is the same. */
     unsigned long write_serial;
@@ -1272,6 +1311,10 @@ db_status_t db_copy_write(db_stmt_t *s);
 #define DB_TEXT_BACKSLASH 1
 #define DB_TEXT_DQUOTE 2
 #define DB_TEXT_MYSQL 4
+/* LIKE and ILIKE without ESCAPE escape with a backslash, as PostgreSQL's
+ * do (the standard has no default escape): the server's sessions. Kept
+ * across SET sql_mode and standard_conforming_strings. */
+#define DB_TEXT_LIKE_BACKSLASH 8
 /* sql rewritten into standard SQL in *out (db_alloc'd), or NULL when it
  * needs no rewriting. */
 db_status_t db_mysql_rewrite(db_t *db, const char *sql, size_t size, char **out);
@@ -1750,6 +1793,7 @@ struct db {
     int replay_paused;              /* pg_wal_replay_pause: a replica's server stops applying. */
     unsigned long restored_pages, applied_seconds, applied_micros;
     char identity[17];
+    char instance[17];              /* dsadb.instance (db_store_instance), or "" until read. */
     char *lineage;                  /* dsadb.history's text (db_identity_history), or NULL until read. */
     db_replication_fn replication;
     void *replication_user;
@@ -1808,6 +1852,23 @@ struct db {
     /* live.c: rows the log changed since its last rewrite (replay counts
      * them too), and when to compare them with the live rows again. */
     unsigned long logged_changes, compact_check;
+    /* pg_stat_database, pg_stat_wal and pg_stat_bgwriter (monitor.c):
+     * transactions ended, what a server reported (deadlocks, recovery
+     * conflicts, sessions), temporary files, the log's segments, bytes,
+     * writes and syncs, checkpoints and their time, since open or reset. */
+    unsigned long stat_commits, stat_rollbacks, stat_deadlocks, stat_conflicts, stat_temp_files;
+    unsigned long stat_sessions, stat_sessions_killed, stat_sessions_fatal, stat_sessions_abandoned;
+    unsigned long stat_wal_records, stat_wal_writes, stat_wal_syncs, stat_checkpoints, stat_checkpoint_pages;
+    double stat_temp_bytes, stat_wal_bytes, stat_wal_sync_ms, stat_checkpoint_ms;
+    double stat_reset_time, stat_shared_reset_time, open_time;
+    /* txid_current: the last number given, and the open transaction's. */
+    unsigned long xid_last, xid_current;
+    int compacting;                 /* db_compact's VACUUM: pg_stat's autovacuum. */
+    /* db_open_live_rewound: the serial the replay stops after, and where
+     * that segment ends (a page and its bytes), found by the replay. */
+    unsigned long rewind_to, rewind_page;
+    size_t rewind_used;
+    int rewind_cut;
     int transaction;
     int read_only;                  /* The open transaction is READ ONLY. */
     unsigned long transaction_serial; /* Counts BEGINs; scopes SET CONSTRAINTS. */
@@ -2006,6 +2067,7 @@ struct db_stmt {
     size_t stat_entry;
     unsigned long stat_generation;
     double stat_ms;                 /* The current execution's time so far. */
+    int stat_committed;             /* pg_stat_database counted this autocommit run as committed. */
     int stat_open;
     /* A CALL's dynamic result sets (T471), in the order their cursors
      * opened: result_index 0 is the statement's own result (its OUT
@@ -3202,6 +3264,8 @@ typedef db_status_t (*db_auth_role_row_t)(db_t *db, void *user, const char *gran
 const char *db_privilege_name(int privilege);
 const char *db_current_user(const db_t *db);
 int db_is_owner_user(const char *user);
+/* PostgreSQL's predefined roles (pg_monitor, pg_read_all_data, ...). */
+int db_role_predefined(const char *name);
 const char *db_schema_owner(db_t *db, const char *key);
 void db_auth_destroy(db_t *db);
 void db_auth_changed(db_t *db);

@@ -86,6 +86,7 @@ db_status_t db_open(const db_config_t *config, db_t **out)
     db->sort_memory = chosen.memory_limit / 8;
     if (db->sort_memory > 67108864UL) db->sort_memory = 67108864UL;
     db->used = db->peak = sizeof(*db);
+    db->open_time = db->stat_reset_time = db->stat_shared_reset_time = db_wall_seconds();
     db_settings_init(db);
     db_memory_init(db);
     ds_vec_init(&db->journal, sizeof(db_change_t), &db->context);
@@ -7604,7 +7605,7 @@ static int like_bounds(db_stmt_t *s, db_value_t *lo, db_value_t *hi, int *has_hi
     char *buf;
     int esc;
     /* The escape first: the pattern's text is read before another run. */
-    esc = -1;
+    esc = s->db->text_mode & DB_TEXT_LIKE_BACKSLASH ? '\\' : -1;
     if (s->range_like->left->next->next) {
         if (!run_operand(s, s->range_like->left->next->next, s->like_escape_program, &escape)) return 0;
         if (escape.type != DB_TEXT || escape.zone || escape.u.basic.text.size != 1) return 0;
@@ -7965,12 +7966,35 @@ static void count_reads(db_stmt_t *stmt)
     size_t i;
     if (stmt->table && !stmt->table->info && (stmt->kind == ST_SELECT || stmt->kind == ST_UPDATE ||
                                                stmt->kind == ST_DELETE)) {
-        if (stmt->lookup || stmt->lookup_row_id || stmt->range_index || stmt->key_range || stmt->lower_id ||
-            stmt->upper_id)
-            stmt->table->stat_index_scans++;
-        else {
-            stmt->table->stat_scans++;
-            stmt->table->stat_scanned += ds_vec_size(&stmt->table->rows) - stmt->table->holes;
+        db_table_t *t;
+        double now;
+        t = stmt->table;
+        now = db_wall_seconds();
+        if (stmt->lookup || stmt->lookup_row_id || stmt->key_range || stmt->lower_id || stmt->upper_id) {
+            /* The primary key's own lookups and ranges. */
+            t->stat_index_scans++;
+            t->stat_index_fetched++;
+            t->stat_pk_scans++;
+            t->stat_last_index_scan = t->stat_last_pk_scan = now;
+        } else if (stmt->range_index || stmt->index_probe || stmt->unique_probe ||
+                   (stmt->order_index && stmt->index_order_plan)) {
+            db_index_t *ix;
+            ix = stmt->range_index ? stmt->range_index : stmt->index_probe ? stmt->index_probe :
+                 stmt->unique_probe ? NULL : stmt->order_index;
+            t->stat_index_scans++;
+            t->stat_index_fetched++;
+            t->stat_last_index_scan = now;
+            if (ix) {
+                ix->stat_scans++;
+                ix->stat_last_scan = now;
+            } else {
+                stmt->unique_probe->stat_scans++;
+                stmt->unique_probe->stat_last_scan = now;
+            }
+        } else {
+            t->stat_scans++;
+            t->stat_scanned += ds_vec_size(&t->rows) - t->holes;
+            t->stat_last_scan = now;
         }
     }
     for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
@@ -7978,7 +8002,10 @@ static void count_reads(db_stmt_t *stmt)
         join = (db_join_t *)ds_vec_at(&stmt->joins, i);
         if (!join->table || join->table->info) continue;
         if (join->probe != DB_NONE || join->hash_column != DB_NONE) join->table->stat_index_scans++;
-        else join->table->stat_scans++;
+        else {
+            join->table->stat_scans++;
+            join->table->stat_scanned += ds_vec_size(&join->table->rows) - join->table->holes;
+        }
     }
 }
 
@@ -8133,11 +8160,14 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     db_status_t status;
     db_cursor_t *moved;
     size_t position, mark, marks;
-    unsigned long advisory;
-    int implicit;
+    unsigned long advisory, ended;
+    int implicit, outside;
     db_t *db;
     if (!stmt) return execute_statement(stmt);
     db = stmt->db;
+    /* pg_stat_database: a statement outside a block is a transaction. */
+    outside = !db->transaction && !db->execute_depth;
+    ended = db->stat_commits + db->stat_rollbacks;
     if (db->standby) {
         const char *what;
         what = standby_refuses(stmt);
@@ -8172,7 +8202,6 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
         if (stmt->db->settings[DB_SETTING_STATEMENT_TIMEOUT]) stmt->db->statement_started = (unsigned long)clock();
         db_progress_reconfigure(stmt->db);
     }
-    count_reads(stmt);
     moved = NULL;
     position = 0;
     if (stmt->cursor_fetch || stmt->current_of) {
@@ -8214,6 +8243,9 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
         stmt->db->memory_reserve--;
     } else status = execute_profiled(stmt);
     stmt->db->execute_depth--;
+    /* Counted once it ran: a plan found stale (an index dropped since)
+     * points at what is gone. */
+    if (status == DB_OK) count_reads(stmt);
     if (status == DB_OK && db->parked && !db->execute_depth && db->transaction && writes_rows(stmt) &&
         ds_vec_size(&db->journal) > mark)
         status = db_txn_conflicts(db, mark);
@@ -8250,6 +8282,14 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     if (!stmt->db->execute_depth && !stmt->db->transaction &&
         (stmt->kind < ST_BEGIN || stmt->kind == ST_OPEN_CURSOR || stmt->kind == ST_MOVE_CURSOR))
         stmt->db->next_access_mode = stmt->db->next_isolation = 0;
+    if (outside && !db->transaction && stmt->kind < ST_BEGIN && status != DB_BUSY &&
+        db->stat_commits + db->stat_rollbacks == ended) {
+        if (status == DB_OK) {
+            db->stat_commits++;
+            stmt->stat_committed = 1;
+        } else db->stat_rollbacks++;
+    }
+    if (outside && !db->transaction) db->xid_current = 0;
     return status;
 }
 
@@ -9171,12 +9211,26 @@ failed:
  * caller receives a single independent row after the read guard is released. */
 static db_status_t next_profiled(db_stmt_t *s, const db_batch_t **out);
 
+/* pg_stat_database: an autocommit query counted as committed that fails
+ * while its rows are read rolled back instead. */
+static db_status_t next_counted(db_stmt_t *s, const db_batch_t **out)
+{
+    db_status_t status;
+    status = next_profiled(s, out);
+    if (s && s->stat_committed && status != DB_ROW && status != DB_DONE && status != DB_BUSY) {
+        s->stat_committed = 0;
+        if (s->db->stat_commits) s->db->stat_commits--;
+        s->db->stat_rollbacks++;
+    } else if (s && status == DB_DONE) s->stat_committed = 0;
+    return status;
+}
+
 db_status_t db_next(db_stmt_t *s, const db_batch_t **out)
 {
     struct timespec begin, end;
     db_status_t status;
-    if (!s || !s->stat_open || clock_gettime(CLOCK_MONOTONIC, &begin) != 0) return next_profiled(s, out);
-    status = next_profiled(s, out);
+    if (!s || !s->stat_open || clock_gettime(CLOCK_MONOTONIC, &begin) != 0) return next_counted(s, out);
+    status = next_counted(s, out);
     if (clock_gettime(CLOCK_MONOTONIC, &end) == 0 && s->stat_generation == s->db->query_stats_generation + 1 &&
         s->stat_entry < s->db->query_stats_count) {
         db_query_stats_t *e;

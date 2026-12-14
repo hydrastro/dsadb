@@ -73,6 +73,38 @@ class Server:
         return err
 
 
+def like_escapes(psycopg, server):
+    """A session of the server escapes LIKE with a backslash by default, as
+    PostgreSQL does (Django's and Rails' escaped patterns rely on it), in
+    the interpreter, the fast filters, index ranges and parameters;
+    ESCAPE '' turns it off, and a pattern ending in the escape is 22025."""
+    conn = psycopg.connect(server.dsn(), autocommit=True)
+    q = lambda sql, *args: conn.execute(sql, args or None).fetchall()
+    check(q("SELECT 'pg_monitor' LIKE 'pg\\_%', 'pgxmonitor' LIKE 'pg\\_%', '50%' LIKE '%\\%', "
+            "'50x' LIKE '%\\%', 'a_b' LIKE 'a\\_b' ESCAPE '', 'A_B' ILIKE 'a\\_b'"),
+          [(True, False, True, False, False, True)], "LIKE's backslash")
+    conn.execute("CREATE TABLE like_t (name TEXT PRIMARY KEY, other TEXT)")
+    conn.execute("INSERT INTO like_t VALUES ('a_1', 'a_1'), ('ab1', 'ab1'), ('a%2', 'a%2'), ('b\\x', 'b\\x')")
+    for column in ("name", "other"):
+        check(q("SELECT name FROM like_t WHERE %s LIKE 'a\\_%%' ORDER BY 1" % column), [("a_1",)], (column, "_"))
+        check(q("SELECT name FROM like_t WHERE %s LIKE %%s ORDER BY 1" % column, "a\\%%"), [("a%2",)],
+              (column, "a parameter"))
+        check(q("SELECT name FROM like_t WHERE %s LIKE 'b\\\\%%' ORDER BY 1" % column), [("b\\x",)],
+              (column, "an escaped backslash"))
+        check(q("SELECT count(*) FROM like_t WHERE %s LIKE 'a%%'" % column), [(3,)], (column, "a prefix"))
+    # Django's contains lookup, escaped as its PostgreSQL backend writes it.
+    check(q("SELECT name FROM like_t WHERE name LIKE '%%' || REPLACE(REPLACE(REPLACE(%s, E'\\\\', "
+            "E'\\\\\\\\'), E'%%', E'\\\\%%'), E'_', E'\\\\_') || '%%' ORDER BY 1", "%"), [("a%2",)],
+          "Django's escaped contains")
+    try:
+        q("SELECT 'x' LIKE 'x\\'")
+        check("matched", "an error", "a trailing escape")
+    except psycopg.Error as e:
+        check(e.sqlstate, "22025", "a trailing escape")
+    conn.execute("DROP TABLE like_t")
+    conn.close()
+
+
 def types_and_parameters(psycopg, server):
     conn = psycopg.connect(server.dsn())
     cur = conn.cursor()
@@ -845,8 +877,11 @@ def catalog(psycopg, program, root):
         check(q("SELECT obj_description('customers'::regclass, 'pg_class'), "
                 "col_description('customers'::regclass, 3)"), [("people who buy", "where receipts go")],
               "descriptions")
-        check(q("SELECT rolname, rolcanlogin, rolsuper FROM pg_roles ORDER BY 1"),
+        check(q("SELECT rolname, rolcanlogin, rolsuper FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%' ORDER BY 1"),
               [("alice", True, False), ("dsadb", True, True)], "pg_roles")
+        check(q("SELECT rolname, rolcanlogin, rolsuper FROM pg_roles WHERE rolname IN ('pg_monitor', "
+                "'pg_read_all_data') ORDER BY 1"), [("pg_monitor", False, False), ("pg_read_all_data", False, False)],
+              "pg_roles lists the predefined roles")
         check(q("SELECT 'app.settings'::regclass::text, 'orders'::regclass = (SELECT oid FROM pg_class "
                 "WHERE relname = 'orders')"), [("app.settings", True)], "regclass")
         check(q("SELECT proname, pg_get_function_arguments(oid), pg_get_function_result(oid) FROM pg_proc"),
@@ -1723,7 +1758,7 @@ def failover(psycopg, program, root):
         for conn in (p, ra, rb, rc, rd):
             conn.close()
         err = servers.pop("d").stop()
-        check("make the replica anew" in err, True, ("d's log", err[-400:]))
+        check("rewind it (dsadb --rewind-from) or make it anew" in err, True, ("d's log", err[-400:]))
         err = servers.pop("b").stop()
         check("following the primary's history" in err, True, ("b's log", err[-400:]))
         err = servers.pop("c").stop()
@@ -1731,6 +1766,291 @@ def failover(psycopg, program, root):
     finally:
         for server in servers.values():
             server.stop()
+
+
+def rewind(psycopg, program, root):
+    """dsadb --database DIR --rewind-from CONNINFO (pg_rewind's way): an
+    old primary with changes its replica never had, after the replica was
+    promoted, is cut back to the serial where the promoted server's
+    history left it, takes that history, and follows the promoted server
+    as a replica: its lost changes gone, the new history's streamed. A
+    second rewind finds nothing to do. A store compacted after the fork,
+    or of an unrelated history, is refused."""
+
+    def wait_for(f, what, timeout=30):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            v = f()
+            if v:
+                return v
+            time.sleep(0.03)
+        raise AssertionError("timed out waiting for " + what)
+
+    def owner_dsn(server):
+        return "host=127.0.0.1 port=%d user=dsadb dbname=db" % server.port
+
+    def conninfo(server, name):
+        return "host=127.0.0.1 port=%d user=dsadb application_name=%s" % (server.port, name)
+
+    def rows(conn):
+        return conn.execute("SELECT * FROM t ORDER BY id").fetchall()
+
+    def run_rewind(directory, server):
+        return subprocess.run([program, "--database", directory, "--rewind-from", conninfo(server, "rewind")],
+                              capture_output=True, text=True, timeout=60)
+
+    pdir, rdir, sdir, udir = (os.path.join(root, "w-" + x) for x in ("primary", "replica", "copy", "other"))
+    servers = {}
+    try:
+        primary = servers["p"] = Server(program, pdir)
+        p = psycopg.connect(owner_dsn(primary), autocommit=True)
+        p.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        p.execute("INSERT INTO t SELECT x, 'first' FROM generate_series(1, 10) AS g(x)")
+        replica = servers["r"] = Server(program, rdir, extra=["--replica-of", conninfo(primary, "r")])
+        r = psycopg.connect(owner_dsn(replica), autocommit=True)
+        wait_for(lambda: len(rows(r)) == 10, "the replica")
+        # A copy of the primary at the fork, started as a primary of its own.
+        out = subprocess.run([program, "--base-backup", sdir, "--replica-of", conninfo(primary, "copy")],
+                             capture_output=True, text=True, timeout=60)
+        check(out.returncode, 0, out.stderr)
+        # The replica stops; the primary goes on alone (changes past the fork), then fails.
+        r.close()
+        servers.pop("r").stop()
+        expected = rows(p)
+        p.execute("INSERT INTO t VALUES (11, 'lost')")
+        p.execute("UPDATE t SET v = 'lost too' WHERE id = 1")
+        p.execute("CREATE TABLE gone (x INTEGER)")
+        p.execute("INSERT INTO gone VALUES (1)")
+        p.close()
+        servers.pop("p").stop()
+        # The replica is promoted and goes on.
+        replica = servers["r"] = Server(program, rdir, extra=["--replica-of", conninfo(primary, "r")])
+        r = psycopg.connect(owner_dsn(replica), autocommit=True)
+        r.execute("SELECT pg_promote()")
+        wait_for(lambda: not r.execute("SELECT pg_is_in_recovery()").fetchone()[0], "the promotion")
+        r.execute("INSERT INTO t VALUES (12, 'the new history')")
+        expected.append((12, "the new history"))
+        check(rows(r), expected, "the promoted replica's rows")
+        # The old primary is rewound, then follows the promoted replica.
+        out = run_rewind(pdir, replica)
+        check((out.returncode, "rewound from serial" in out.stderr), (0, True), out.stderr)
+        identity = open(os.path.join(rdir, "dsadb.identity")).read().strip()
+        check(open(os.path.join(pdir, "dsadb.identity")).read().strip(), identity, "the rewound identity")
+        check(open(os.path.join(pdir, "dsadb.history")).read(), open(os.path.join(rdir, "dsadb.history")).read(),
+              "the rewound history")
+        out = run_rewind(pdir, replica)
+        check((out.returncode, "already" in out.stderr), (0, True), ("a second rewind", out.stderr))
+        primary = servers["p"] = Server(program, pdir, extra=["--replica-of", conninfo(replica, "p")])
+        p = psycopg.connect(owner_dsn(primary), autocommit=True)
+        wait_for(lambda: len(rows(p)) == len(expected), "the rewound primary following")
+        check(rows(p), expected, "the rewound primary's rows")
+        check(p.execute("SELECT count(*) FROM information_schema.tables WHERE table_name = 'gone'").fetchone(), (0,),
+              "the table created past the fork is gone")
+        check(p.execute("SELECT pg_is_in_recovery()").fetchone(), (True,), "the rewound primary is a replica")
+        r.execute("INSERT INTO t VALUES (13, 'streamed')")
+        wait_for(lambda: len(rows(p)) == len(expected) + 1, "row 13 streamed")
+        check(r.execute("SELECT application_name, state FROM pg_stat_replication").fetchall(), [("p", "streaming")],
+              "the promoted server's replica")
+        # The copy goes on as a primary of the old history, compacts (VACUUM), and
+        # cannot be cut back to the fork.
+        copy = servers["s"] = Server(program, sdir)
+        s = psycopg.connect(owner_dsn(copy), autocommit=True)
+        s.execute("INSERT INTO t VALUES (14, 'the copy')")
+        s.execute("VACUUM")
+        s.close()
+        servers.pop("s").stop()
+        out = run_rewind(sdir, replica)
+        check((out.returncode, "compacted after serial" in out.stderr), (1, True), ("a compacted store", out.stderr))
+        # A store of another history is refused.
+        other = servers["u"] = Server(program, udir)
+        u = psycopg.connect(owner_dsn(other), autocommit=True)
+        u.execute("CREATE TABLE t (id INTEGER)")
+        u.close()
+        servers.pop("u").stop()
+        out = run_rewind(udir, replica)
+        check((out.returncode, "did not begin from this store's" in out.stderr), (1, True),
+              ("an unrelated store", out.stderr))
+        p.close()
+        r.close()
+        servers.pop("p").stop()
+    finally:
+        for server in servers.values():
+            server.stop()
+
+
+def incremental_backups(psycopg, program, root):
+    """dsadb --base-backup DIR --incremental refreshes a base backup in
+    place, from a server or from a database not in use: while neither
+    store was rewritten since its label (the source's instance and its
+    own, in backup_label, and page 0 alike), only the pages from the
+    label's last on are copied; a compaction of either since (VACUUM)
+    makes it a whole copy again, as does a directory with no backup yet.
+    A backup that went on by itself is brought back to its source."""
+
+    def owner_dsn(server):
+        return "host=127.0.0.1 port=%d user=dsadb dbname=db" % server.port
+
+    def conninfo(server):
+        return "host=127.0.0.1 port=%d user=dsadb application_name=backup" % server.port
+
+    def backup(directory, *source):
+        return subprocess.run([program, "--base-backup", directory] + list(source) + ["--incremental"],
+                              capture_output=True, text=True, timeout=120)
+
+    def query(directory, sql):
+        out = subprocess.run([program, "--database", directory, "--integrity-check", "-e", sql], capture_output=True,
+                             text=True, timeout=60)
+        check(out.returncode, 0, out.stderr)
+        return out.stdout.splitlines()
+
+    def label(directory):
+        return dict(line.split(" ", 1) for line in open(os.path.join(directory, "backup_label")).read().splitlines())
+
+    def refreshed(out, what):
+        check((out.returncode, "refreshed with" in out.stderr), (0, True), (what, out.stderr))
+
+    def whole(out, what):
+        check((out.returncode, "base backup of" in out.stderr), (0, True), (what, out.stderr))
+
+    pdir, bdir, ldir = (os.path.join(root, "i-" + x) for x in ("primary", "backup", "local"))
+    servers = {}
+    try:
+        primary = servers["p"] = Server(program, pdir)
+        p = psycopg.connect(owner_dsn(primary), autocommit=True)
+        p.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        p.execute("INSERT INTO t SELECT x, repeat('x', 200) FROM generate_series(1, 3000) AS g(x)")
+        whole(backup(bdir, "--replica-of", conninfo(primary)), "no backup yet")
+        pages = int(label(bdir)["pages"])
+        check((pages > 100, label(bdir)["first"]), (True, "0"), "a whole base backup")
+        p.execute("INSERT INTO t VALUES (3001, 'one more')")
+        refreshed(backup(bdir, "--replica-of", conninfo(primary)), "after an insert")
+        check(int(label(bdir)["first"]), pages - 1, "from the label's last page")
+        check(query(bdir, "SELECT count(*), sum(id) FROM t")[1], "3001\t4504501", "the refreshed backup's rows")
+        # A compaction of the source: a whole copy again.
+        p.execute("DELETE FROM t WHERE id > 2000")
+        p.execute("VACUUM")
+        whole(backup(bdir, "--replica-of", conninfo(primary)), "after the source's VACUUM")
+        check(query(bdir, "SELECT count(*), sum(id) FROM t")[1], "2000\t2001000", "the copied rows")
+        p.execute("INSERT INTO t VALUES (2001, 'after the vacuum')")
+        refreshed(backup(bdir, "--replica-of", conninfo(primary)), "after the copy")
+        # The backup goes on by itself (a write of its own): refreshed, its own change goes.
+        query(bdir, "INSERT INTO t VALUES (9999, 'the backup''s own')")
+        p.execute("INSERT INTO t VALUES (2002, 'later')")
+        refreshed(backup(bdir, "--replica-of", conninfo(primary)), "a backup that went on")
+        check(query(bdir, "SELECT count(*), sum(id), max(id) FROM t")[1], "2002\t2005003\t2002",
+              "the backup brought back to its source")
+        # The backup's own compaction: a whole copy.
+        query(bdir, "VACUUM")
+        whole(backup(bdir, "--replica-of", conninfo(primary)), "after the backup's VACUUM")
+        p.close()
+        servers.pop("p").stop()
+        # From a database not in use.
+        whole(backup(ldir, "--database", pdir), "a local one")
+        query(pdir, "INSERT INTO t VALUES (2003, 'local')")
+        refreshed(backup(ldir, "--database", pdir), "a local refresh")
+        check(query(ldir, "SELECT count(*), sum(id) FROM t")[1], "2003\t2007006", "the local backup's rows")
+        check(label(ldir)["source"], open(os.path.join(pdir, "dsadb.instance")).read().strip(), "the source's instance")
+        check(label(ldir)["store"], open(os.path.join(ldir, "dsadb.instance")).read().strip(), "the backup's instance")
+        out = subprocess.run([program, "--base-backup", ldir, "--database", pdir], capture_output=True, text=True,
+                             timeout=60)
+        check((out.returncode, "--incremental" in out.stderr), (1, True), ("without --incremental", out.stderr))
+    finally:
+        for server in servers.values():
+            server.stop()
+
+
+def monitoring(psycopg, program):
+    """The statistics views over a server: pg_stat_database's backends,
+    sessions, kills and deadlocks; another role's queries hidden in
+    pg_stat_activity unless pg_monitor (pg_read_all_stats) is granted;
+    postgres_exporter's own queries."""
+    import threading
+    server = Server(program)
+    try:
+        owner = psycopg.connect("host=127.0.0.1 port=%d user=dsadb dbname=db" % server.port, autocommit=True)
+        owner.execute("CREATE TABLE m (id INTEGER PRIMARY KEY, v INTEGER)")
+        owner.execute("INSERT INTO m VALUES (1, 0), (2, 0)")
+        owner.execute("CREATE ROLE plain LOGIN")
+        owner.execute("CREATE ROLE exporter LOGIN")
+        owner.execute("GRANT pg_monitor TO exporter")
+        plain = psycopg.connect("host=127.0.0.1 port=%d user=plain dbname=db" % server.port, autocommit=True)
+        exporter = psycopg.connect("host=127.0.0.1 port=%d user=exporter dbname=db" % server.port, autocommit=True)
+        owner.execute("SELECT 'the owner''s query'")
+        check(plain.execute("SELECT query FROM pg_stat_activity WHERE usename = 'dsadb'").fetchall(),
+              [("<insufficient privilege>",)], "another role's query hidden")
+        check(exporter.execute("SELECT query LIKE '%owner%' FROM pg_stat_activity WHERE usename = 'dsadb'").fetchall(),
+              [(True,)], "pg_monitor sees it")
+        check(plain.execute("SELECT query LIKE 'SELECT query%' FROM pg_stat_activity WHERE usename = 'plain'")
+              .fetchall(), [(True,)], "its own query")
+        check(owner.execute("SELECT numbackends, sessions >= 3 FROM pg_stat_database").fetchone(), (3, True),
+              "numbackends and sessions")
+        # A deadlock between two blocks.
+        a = psycopg.connect("host=127.0.0.1 port=%d user=dsadb dbname=db" % server.port)
+        b = psycopg.connect("host=127.0.0.1 port=%d user=dsadb dbname=db" % server.port)
+        a.execute("UPDATE m SET v = 1 WHERE id = 1")
+        b.execute("UPDATE m SET v = 1 WHERE id = 2")
+        outcome = []
+
+        def second():
+            try:
+                a.execute("UPDATE m SET v = 2 WHERE id = 2")
+                outcome.append("ok")
+            except psycopg.Error as e:
+                outcome.append(e.sqlstate)
+        t = threading.Thread(target=second)
+        t.start()
+        time.sleep(0.3)
+        try:
+            b.execute("UPDATE m SET v = 2 WHERE id = 1")
+            outcome.append("ok")
+        except psycopg.Error as e:
+            outcome.append(e.sqlstate)
+        b.rollback()
+        t.join(10)
+        a.rollback()
+        check(sorted(outcome), ["40P01", "ok"], "one of the two is the deadlock's victim")
+        check(owner.execute("SELECT deadlocks FROM pg_stat_database").fetchone(), (1,), "deadlocks counted")
+        pid = plain.info.backend_pid
+        owner.execute("SELECT pg_terminate_backend(%d)" % pid)
+        time.sleep(0.2)
+        check(owner.execute("SELECT sessions_killed FROM pg_stat_database").fetchone(), (1,), "a session killed")
+        # postgres_exporter's default queries.
+        for sql in ("SELECT pg_database.datname, pg_database_size(pg_database.datname) FROM pg_database",
+                    "SELECT EXTRACT(EPOCH FROM (now() - pg_postmaster_start_time()))",
+                    "SELECT CASE WHEN NOT pg_is_in_recovery() THEN 0 ELSE GREATEST (0, EXTRACT(EPOCH FROM "
+                    "(now() - pg_last_xact_replay_timestamp()))) END AS lag",
+                    "SELECT count(*) AS segments, sum(size) AS size FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'",
+                    "SELECT datid, datname, numbackends, xact_commit, xact_rollback, blks_read, blks_hit, tup_returned, "
+                    "tup_fetched, tup_inserted, tup_updated, tup_deleted, conflicts, temp_files, temp_bytes, "
+                    "deadlocks, blk_read_time, blk_write_time, stats_reset FROM pg_stat_database",
+                    "SELECT checkpoints_timed, checkpoints_req, checkpoint_write_time, checkpoint_sync_time, "
+                    "buffers_checkpoint, buffers_clean, maxwritten_clean, buffers_backend, buffers_backend_fsync, "
+                    "buffers_alloc, stats_reset FROM pg_stat_bgwriter",
+                    "SELECT current_database() datname, schemaname, relname, seq_scan, seq_tup_read, idx_scan, "
+                    "idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del, n_tup_hot_upd, n_live_tup, n_dead_tup, "
+                    "n_mod_since_analyze, COALESCE(last_vacuum, '1970-01-01Z') AS last_vacuum, "
+                    "COALESCE(last_autovacuum, '1970-01-01Z') AS last_autovacuum, "
+                    "COALESCE(last_analyze, '1970-01-01Z') AS last_analyze, "
+                    "COALESCE(last_autoanalyze, '1970-01-01Z') AS last_autoanalyze, vacuum_count, "
+                    "autovacuum_count, analyze_count, autoanalyze_count FROM pg_stat_user_tables",
+                    "SELECT current_database() datname, schemaname, relname, heap_blks_read, heap_blks_hit, "
+                    "idx_blks_read, idx_blks_hit, toast_blks_read, toast_blks_hit, tidx_blks_read, tidx_blks_hit "
+                    "FROM pg_statio_user_tables",
+                    "SELECT slot_name, database, active, pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) "
+                    "FROM pg_replication_slots",
+                    "SELECT pg_database.datname, tmp.mode, COALESCE(count, 0) as count FROM (VALUES "
+                    "('accesssharelock'), ('rowexclusivelock')) AS tmp(mode) CROSS JOIN pg_database LEFT JOIN "
+                    "(SELECT database, lower(mode) AS mode, count(*) AS count FROM pg_locks WHERE database IS NOT "
+                    "NULL GROUP BY database, lower(mode)) AS tmp2 ON tmp.mode = tmp2.mode AND "
+                    "pg_database.oid = tmp2.database ORDER BY 1",
+                    "SELECT name, setting, COALESCE(unit, ''), short_desc, vartype FROM pg_settings WHERE vartype IN "
+                    "('bool', 'integer', 'real', 'enum')"):
+            exporter.execute(sql).fetchall()
+            check(True, True, sql[:40])
+        for conn in (owner, exporter, a, b):
+            conn.close()
+    finally:
+        server.stop()
 
 
 def cancel_request(port, pid, key):
@@ -2036,6 +2356,7 @@ def main():
         try:
             if psycopg:
                 types_and_parameters(psycopg, server)
+                like_escapes(psycopg, server)
                 errors_and_blocks(psycopg, server)
                 copy(psycopg, server)
                 sessions(psycopg, server)
@@ -2057,6 +2378,9 @@ def main():
             replication(psycopg, program, root)
             replication_extras(psycopg, program, root)
             failover(psycopg, program, root)
+            rewind(psycopg, program, root)
+            incremental_backups(psycopg, program, root)
+            monitoring(psycopg, program)
             group_commit(psycopg, program, root)
             transfers(psycopg, program, root)
             for scheduler, policy in (("optimistic", "detect"), ("adaptive", "wound_wait"),

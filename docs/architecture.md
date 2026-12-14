@@ -77,8 +77,9 @@ least desirable retained row. All operator buffers use the database allocator.
 | `src/assertion.c` | Assertions: which ones a change must check, evaluation, deferral |
 | `src/domain.c` | Domains: inherited defaults, refresh after changes and undo, validation, loading |
 | `src/transaction.c` | Journal ownership, rollback and savepoints |
-| `src/live.c` | Directory lock, DSA WAL lifecycle, commit, import, compaction and checkpoint |
-| `src/stream.c` | The change stream: capture, identity, archive files, base backups, recovery, applying records on a standby |
+| `src/live.c` | Directory lock, DSA WAL lifecycle, commit, import, compaction, checkpoint, a store cut back for a rewind |
+| `src/stream.c` | The change stream: capture, identity and store instance, archive files, base backups and their refresh, recovery, applying records on a standby |
+| `src/monitor.c` | Statistics counters (transactions, sessions, WAL, checkpoints, VACUUM and ANALYZE, transaction ids), database size, their resets |
 | `src/upstream.c` | A replica's client of its primary: conninfo, authentication (SCRAM), base backup, streaming, timeouts |
 | `src/cli.c` | Script splitting and TSV display; no engine semantics |
 

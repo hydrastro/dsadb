@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "1.14.0"
+#define DB_VERSION "1.15.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -253,6 +253,10 @@ db_status_t db_get_setting(db_t *db, const char *name, char *out, size_t size);
  * session. Freeing a session rolls back its parked transaction. */
 typedef struct db_session db_session_t;
 db_status_t db_session_new(db_t *db, db_session_t **out);
+/* LIKE and ILIKE without ESCAPE take a backslash as their escape in this
+ * session, as PostgreSQL's do (the standard has no default escape), and
+ * ESCAPE '' turns escaping off: the server's sessions. */
+void db_session_set_like_backslash(db_session_t *session, int on);
 db_status_t db_session_use(db_t *db, db_session_t *session);
 db_status_t db_session_free(db_t *db, db_session_t *session);
 /* The pid a session shows in pg_backend_pid(), pg_stat_activity and
@@ -336,6 +340,39 @@ db_status_t db_archive_read(db_t *db, const char *directory, unsigned long from,
 /* A base backup into a new directory: the store as of now, its identity,
  * and backup_label (identity, serial, pages, time). */
 db_status_t db_backup(db_t *db, const char *directory);
+/* A base backup made before into directory brought up to now (dsadb
+ * --base-backup DIR --incremental): when neither store was rewritten
+ * since its label (their instances, page 0 alike), only the pages from
+ * the label's last on are copied; else all of them, as a new one. A
+ * directory without a backup_label gets a new base backup. first (may be
+ * NULL): the first page copied (0: all). */
+db_status_t db_backup_refresh(db_t *db, const char *directory, unsigned long *first);
+/* backup_label: the history's identity, the serial and pages copied, the
+ * source's instance and the backup's own (db_store_instance), the first
+ * page the last refresh copied. */
+typedef struct db_backup_label {
+    char identity[17], source[17], store[17];
+    unsigned long serial, pages, first;
+} db_backup_label_t;
+/* 1, or 0 when absent or unreadable. */
+int db_backup_label_read(const char *directory, db_backup_label_t *label);
+/* Written whole (a new file renamed over the old). 1, or 0. */
+int db_backup_label_write(const char *directory, const db_backup_label_t *label);
+/* The physical store's own name (dsadb.instance, 16 hexadecimal digits),
+ * made the first time it is asked for (a base backup from or into the
+ * store) and renewed whenever its pages are rewritten other than by
+ * appending (a compaction, a rewind, a copy or refresh of a base backup),
+ * so two stores of one instance hold the same pages to the shorter one's
+ * last. "" for a database without a live directory. */
+const char *db_store_instance(db_t *db);
+db_status_t db_store_instance_renew(db_t *db);
+/* A live directory opened as it was at serial (dsadb --rewind-from): its
+ * store cut back to the end of that segment, durably, so an old primary
+ * rejoins as a replica of the history that left it there. DB_STATE when a
+ * compaction rewrote the store after serial (a base backup is needed);
+ * error (room bytes, may be NULL) says why it failed. */
+db_status_t db_open_live_rewound(const db_config_t *config, const char *path, unsigned long serial, db_t **out,
+                                 char *error, size_t room);
 /* Point-in-time recovery on an opened backup: the archive's later
  * records applied up to target_time (a timestamp; records at it included
  * unless !inclusive) or target_serial (0: none); neither: all. A recovery
@@ -351,6 +388,13 @@ db_status_t db_store_read(db_t *db, unsigned long page, void *out);
 db_status_t db_store_write(db_t *db, unsigned long page, const void *in);
 db_status_t db_store_written(db_t *db);
 unsigned long db_store_generation(db_t *db);
+/* A base backup refreshed in place: its live directory opened without
+ * reading the rows (one a refresh left unfinished too); then marked as
+ * being restored (and another instance) so pages may be rewritten, and
+ * cut to the source's page count, before db_store_written. */
+db_status_t db_open_live_store(const char *path, db_t **out);
+db_status_t db_store_refresh_begin(db_t *db);
+db_status_t db_store_truncate(db_t *db, unsigned long pages);
 /* A replica (hot standby): statements that would write fail (25006). */
 void db_set_standby(db_t *db, int on);
 /* pg_wal_replay_pause was called (and not pg_wal_replay_resume): a
@@ -379,6 +423,18 @@ void db_set_report_source(db_t *db, db_report_fn fn, void *user);
 /* The running session's role is the database's owner (dsadb), whom
  * ALTER SYSTEM and pg_promote are for. */
 int db_session_is_superuser(db_t *db);
+/* Events a server counts for pg_stat_database: a statement failed in a
+ * deadlock (DB_EVENT_DEADLOCK), a standby ended a transaction in the way
+ * of recovery (DB_EVENT_CONFLICT), a session began (DB_EVENT_SESSION),
+ * was terminated (DB_EVENT_KILLED), ended by a fatal error
+ * (DB_EVENT_FATAL) or by its client going away (DB_EVENT_ABANDONED). */
+#define DB_EVENT_DEADLOCK 1
+#define DB_EVENT_CONFLICT 2
+#define DB_EVENT_SESSION 3
+#define DB_EVENT_KILLED 4
+#define DB_EVENT_FATAL 5
+#define DB_EVENT_ABANDONED 6
+void db_note_event(db_t *db, int event);
 /* The running session's TimeZone as SHOW gives it: a zone's name (such as
  * Europe/Rome), UTC, or a displacement (+05:30). */
 const char *db_current_time_zone(db_t *db);

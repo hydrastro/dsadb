@@ -65,8 +65,9 @@ programs do not change.
 - Checkpoints that do not stall a commit; restart time bounded by the log
   since the last checkpoint.
 - Point-in-time recovery (done in 1.14: archived records replayed to a
-  time or a serial); incremental backups; encryption and compression of
-  pages.
+  time or a serial); incremental backups (done in 1.15: a base backup
+  refreshed in place with the pages written since); encryption and
+  compression of pages.
 
 ### Transactions and concurrency control
 
@@ -91,10 +92,13 @@ programs do not change.
   (done in 1.14: hot standbys, synchronous standbys, cascading, promotion,
   replicas following the promoted one's history, libpq's
   target_session_attrs).
-- Two-phase commit (`PREPARE TRANSACTION`), a change stream, LISTEN and
-  NOTIFY.
+- Two-phase commit (`PREPARE TRANSACTION`; 1.15 answers as PostgreSQL's
+  default configuration, with two-phase commit disabled), a change stream
+  (done in 1.14), LISTEN and NOTIFY (done).
+- Rewinding an old primary to rejoin as a replica (done in 1.15).
 - Statistics views: per table (scans, rows read and written) and per
-  statement (calls, time, rows).
+  statement (calls, time, rows); done in 1.15 for databases, tables,
+  indexes, the WAL and checkpoints, with PostgreSQL's predefined roles.
 
 ## Phases
 
@@ -271,6 +275,19 @@ replica, incremental backups,
 foreign keys checked against the latest rows under snapshots, range
 holds finer than a table, the buffer manager, more than one core, and
 pg_dump's catalog queries.
+
+1.15 delivered monitoring and the two operations a failover leaves
+behind. PostgreSQL 16's statistics views (`pg_stat_database`,
+`pg_stat_user_tables` with all its columns, the index, I/O, WAL and
+checkpoint views) are backed by counters the engine keeps, and the
+fourteen predefined roles make `pg_monitor`, `pg_read_all_data` and
+`pg_write_all_data` work as they do there, so postgres_exporter's
+default queries run unchanged. `--rewind-from` cuts an old primary back
+to the fork in place, since the store is its own log, and
+`--incremental` refreshes a base backup with only the pages written
+since, guarded by store instance names that every rewrite renews. Left:
+two-phase commit that survives a restart, a standby's own log, the
+buffer manager, more than one core, and pg_dump's catalog queries.
 
 ## Design: concurrent transactions
 

@@ -206,7 +206,7 @@ static void copy_comment(rewrite_t *r)
 static int needed(const char *sql, size_t size, int mode)
 {
     const char *at;
-    if (mode) return 1;
+    if (mode & (DB_TEXT_BACKSLASH | DB_TEXT_DQUOTE | DB_TEXT_MYSQL)) return 1;
     for (at = sql; (at = (const char *)memchr(at, '/', (size_t)(sql + size - at))) != NULL; at++)
         if (at + 2 < sql + size && at[1] == '*' && at[2] == '!') return 1;
     return 0;

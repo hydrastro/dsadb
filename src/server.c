@@ -2239,6 +2239,7 @@ static void drain_signals(server_t *s, client_t *c)
             continue;
         }
         send_error_fields(t, "FATAL", "57P01", "terminating connection due to administrator command", 0);
+        db_note_event(s->db, DB_EVENT_KILLED);
         t->closing = 1;
         if (s->options.verbose) fprintf(stderr, "dsadb: connection %ld terminated by connection %ld\n", t->pid, c->pid);
     }
@@ -2309,6 +2310,7 @@ static int must_wait(server_t *s, client_t *c)
         if (policy == 2 && !older) {
             send_error_fields(c, "ERROR", "40P01", "deadlock prevented: a younger transaction does not wait for "
                               "an older one (deadlock_policy wait_die)", 0);
+            db_note_event(s->db, DB_EVENT_DEADLOCK);
             return -1;
         }
         if (policy == 3 && older && h != s->owner) {
@@ -2326,11 +2328,13 @@ static int must_wait(server_t *s, client_t *c)
     for (k = h, steps = 0; k && steps <= count; k = k->waits_for, steps++)
         if (k == c) {
             send_error_fields(c, "ERROR", "40P01", "deadlock detected", 0);
+            db_note_event(s->db, DB_EVENT_DEADLOCK);
             return -1;
         }
     if (s->owner == c) {
         /* It holds the database: the other transaction cannot run. */
         send_error_fields(c, "ERROR", "40P01", "deadlock detected", 0);
+        db_note_event(s->db, DB_EVENT_DEADLOCK);
         return -1;
     }
     /* lock_timeout: the wait's deadline is set when it starts, and kept
@@ -3888,6 +3892,7 @@ static void finish_startup(server_t *s, client_t *c)
     at = begin(&c->held, 'R');
     put_int32(&c->held, 0);
     finish(&c->held, at);
+    if (!c->replication) db_note_event(s->db, DB_EVENT_SESSION);
     parameter_status(c, "server_version", "16.0 (DSA DB " DB_VERSION ")");
     parameter_status(c, "server_encoding", "UTF8");
     parameter_status(c, "client_encoding", "UTF8");
@@ -4082,6 +4087,7 @@ static int startup_message(server_t *s, client_t *c, const unsigned char *body, 
         return 1;
     }
     (void)db_session_set_pid(c->session, c->pid);
+    db_session_set_like_backslash(c->session, 1);
     c->startup = 0;
     method = c->local && s->options.auth_local >= 0 ? s->options.auth_local : s->options.auth;
     if (method == DB_AUTH_TRUST) {
@@ -5094,10 +5100,45 @@ static int replication_command(server_t *s, client_t *c, const char *sql)
         return 1;
     }
     if (!strcmp(word, "BASE_BACKUP")) {
-        static const char *const names[4] = { "identity", "serial", "pages", "history" };
-        const char *values[4];
+        /* BASE_BACKUP [INCREMENTAL instance page check kept]: a refresh
+         * of a base backup taken from this store's instance, its label's
+         * last page, and the last 4 bytes (hexadecimal) of its page 0 and
+         * of the page before that last one: the pages from that one on,
+         * when this store is still that instance and both pages end
+         * alike here; else all of them. "first" says which. */
+        static const char *const names[6] = { "identity", "serial", "pages", "history", "first", "instance" };
+        const char *values[6];
+        char since[17], check[9], kept[9], first_text[32];
+        unsigned long since_page, first;
         size_t at;
         unsigned long serial;
+        since[0] = check[0] = kept[0] = '\0';
+        since_page = 0;
+        while (*p == ' ') p++;
+        if (!strncmp(p, "INCREMENTAL ", 12)) {
+            const char *q;
+            char *end;
+            q = p + 12;
+            while (*q == ' ') q++;
+            for (k = 0; k < 16 && isxdigit((unsigned char)q[k]); k++) since[k] = (char)tolower((unsigned char)q[k]);
+            since[k] = '\0';
+            q += k;
+            since_page = strtoul(q, &end, 10);
+            q = end;
+            while (*q == ' ') q++;
+            for (k = 0; k < 8 && isxdigit((unsigned char)q[k]); k++) check[k] = (char)tolower((unsigned char)q[k]);
+            check[k] = '\0';
+            q += k;
+            while (*q == ' ') q++;
+            for (k = 0; k < 8 && isxdigit((unsigned char)q[k]); k++) kept[k] = (char)tolower((unsigned char)q[k]);
+            kept[k] = '\0';
+            if (strlen(since) != 16 || strlen(check) != 8 || strlen(kept) != 8 || end == p + 12) {
+                send_error_fields(c, "ERROR", "42601", "BASE_BACKUP INCREMENTAL needs an instance, a page and two "
+                                  "checks", 0);
+                ready_idle(c);
+                return 1;
+            }
+        }
         (void)db_session_use(s->db, NULL);
         if (db_sync(s->db) != DB_OK || !db_store_pages(s->db)) {
             send_error_fields(c, "ERROR", "55000", db_store_pages(s->db) ? "cannot sync the store for a base backup" :
@@ -5116,23 +5157,38 @@ static int replication_command(server_t *s, client_t *c, const char *sql)
             ready_idle(c);
             return 1;
         }
+        first = 0;
+        if (since[0] && since_page && !strcmp(since, db_store_instance(s->db)) && since_page < c->backup_pages) {
+            unsigned char head[4096];
+            char ends[9];
+            if (db_store_read(s->db, 0, head) == DB_OK) {
+                sprintf(ends, "%02x%02x%02x%02x", head[4092], head[4093], head[4094], head[4095]);
+                if (!strcmp(ends, check) && db_store_read(s->db, since_page - 1, head) == DB_OK) {
+                    sprintf(ends, "%02x%02x%02x%02x", head[4092], head[4093], head[4094], head[4095]);
+                    if (!strcmp(ends, kept)) first = since_page;
+                }
+            }
+        }
         sprintf(serial_text, "%lu", serial);
         sprintf(pages_text, "%lu", c->backup_pages);
+        sprintf(first_text, "%lu", first);
         values[0] = db_identity(s->db);
         values[1] = serial_text;
         values[2] = pages_text;
         values[3] = db_identity_history(s->db);
-        text_columns(c, names, 4);
-        text_row(c, values, 4);
+        values[4] = first_text;
+        values[5] = db_store_instance(s->db);
+        text_columns(c, names, 6);
+        text_row(c, values, 6);
         at = begin(&c->held, 'H');
         put_byte(&c->held, 0);
         put_int16(&c->held, 0);
         finish(&c->held, at);
         c->walsender = WAL_BACKUP;
-        c->backup_page = 0;
+        c->backup_page = first;
         if (s->options.verbose)
-            fprintf(stderr, "dsadb: connection %ld: base backup of %lu pages at serial %lu\n", c->pid, c->backup_pages,
-                    serial);
+            fprintf(stderr, "dsadb: connection %ld: base backup of %lu pages at serial %lu (from page %lu)\n", c->pid,
+                    c->backup_pages, serial, first);
         pump_walsender(s, c);
         return 1;
     }
@@ -5359,6 +5415,7 @@ static void replica_apply(server_t *s)
             for (c = s->clients; c; c = c->next)
                 if ((c->in_transaction || s->owner == c) && !c->closing) {
                     send_error_fields(c, "FATAL", "40001", "terminating connection due to conflict with recovery", 0);
+                    db_note_event(s->db, DB_EVENT_CONFLICT);
                     c->closing = 1;
                 }
         return;
@@ -5694,6 +5751,8 @@ static void free_client(server_t *s, client_t *c)
         db_login_free(c->login);
         c->login = NULL;
     }
+    if (!c->startup && !c->auth && !c->replication && (c->in_transaction || s->owner == c) && c->closing == 2)
+        db_note_event(s->db, DB_EVENT_ABANDONED);
     if (s->owner == c) {
         /* Its transaction ends with it. */
         db_stmt_t *rollback;

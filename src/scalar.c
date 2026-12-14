@@ -716,12 +716,16 @@ static db_status_t like(db_t *db, const db_instruction_t *ins,
     chars = args[0].type != DB_BINARY;
     esc = -1;
     if (ins->index == 3) {
-        if (args[2].u.basic.text.size != 1)
+        /* PostgreSQL's ESCAPE '' turns escaping off. */
+        if (args[2].u.basic.text.size != 1 &&
+            !(args[2].u.basic.text.size == 0 && (db->text_mode & DB_TEXT_LIKE_BACKSLASH)))
             return db_fail(db, DB_RANGE, ins->offset, "LIKE ESCAPE requires one byte");
-        esc = (unsigned char)args[2].u.basic.text.data[0];
+        if (args[2].u.basic.text.size) esc = (unsigned char)args[2].u.basic.text.data[0];
+    } else if (db->text_mode & DB_TEXT_LIKE_BACKSLASH) esc = '\\';
+    if (esc >= 0) {
         for (p = 0; p < pattern.size; p++)
             if ((unsigned char)pattern.data[p] == esc && ++p == pattern.size)
-                return db_fail(db, DB_RANGE, ins->offset, "incomplete LIKE escape");
+                return db_fail_state(db, "22025", DB_RANGE, ins->offset, "LIKE pattern must not end with escape character");
     }
     p = v = retry = 0;
     star = DB_NONE;

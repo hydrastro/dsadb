@@ -266,7 +266,7 @@ static int parse_zone(const char *str, size_t size, int *zone)
 static size_t zone_start(const char *str, size_t size, int dated)
 {
     size_t i, first;
-    first = dated ? 11 : 0;
+    first = dated ? 10 : 0;
     if (size && (str[size - 1] == 'Z' || str[size - 1] == 'z')) return size - 1;
     for (i = size; i > first; i--)
         if (str[i - 1] == '+' || str[i - 1] == '-') return i - 1;
@@ -288,7 +288,7 @@ int db_zone_text(const char *text, size_t size, int *zone)
 static size_t zone_name_start(const char *str, size_t size, int dated)
 {
     size_t i, first;
-    first = dated ? 11 : 1;
+    first = dated ? 10 : 1;
     for (i = size; i > first; i--)
         if (str[i - 1] == ' ') {
             char c;
@@ -366,7 +366,12 @@ db_status_t db_parse_temporal(db_t *db, const char *str, size_t size,
         str += 10;
         size -= 10;
         if (type == DB_TIMESTAMP) {
-            if (!size || (*str != ' ' && *str != 'T')) goto invalid;
+            if (!size) {
+                /* A date alone: its midnight, as PostgreSQL reads it. */
+                *out = db_temporal_part(type, v);
+                return DB_OK;
+            }
+            if (*str != ' ' && *str != 'T') goto invalid;
             str++;
             size--;
         } else if (size) goto invalid;

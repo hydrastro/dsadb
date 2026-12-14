@@ -473,6 +473,7 @@ void db_setting_assign(db_t *db, int which, long value, int local)
 void db_settings_end(db_t *db, int committed)
 {
     int i;
+    db_stat_transaction_end(db, committed);
     /* Every transaction ends here: its snapshot, if it had one, and its
      * watch as a serializable one (ssi.c), too. */
     db_snapshot_end(db);
@@ -506,7 +507,8 @@ static const char *const reports[][2] = {
     { "client_encoding", "UTF8" }, { "datestyle", "ISO, MDY" }, { "intervalstyle", "postgres" },
     { "timezone", "UTC" }, { "integer_datetimes", "on" }, { "max_identifier_length", "63" }, { "lc_collate", "C" },
     { "lc_ctype", "C" }, { "is_superuser", "on" }, { "application_name", "" }, { "search_path", "public" },
-    { "extra_float_digits", "1" }, { "block_size", "4096" }, { "max_connections", "1000" }
+    { "extra_float_digits", "1" }, { "block_size", "4096" }, { "max_connections", "1000" },
+    { "max_prepared_transactions", "0" }
 };
 
 /* A report's text, or NULL; buffer (32 bytes) holds one computed.

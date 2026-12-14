@@ -398,6 +398,7 @@ db_status_t db_analyze_table(db_t *db, db_table_t *t, int automatic)
     }
     db_stats_free(db, t);
     t->stats = st;
+    db_stat_analyzed(db, t, automatic);
     return DB_OK;
 }
 

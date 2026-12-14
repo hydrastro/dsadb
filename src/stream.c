@@ -57,6 +57,7 @@
 #define HISTORY_NAME "dsadb.history"
 #define HISTORY_BYTES 4096
 #define LABEL_NAME "backup_label"
+#define INSTANCE_NAME "dsadb.instance"
 
 typedef struct pending {
     int kind;
@@ -282,11 +283,11 @@ static void random_hex(char out[17])
     out[16] = '\0';
 }
 
-static int read_identity(int dir, char out[17])
+static int read_hex_name(int dir, const char *name, char out[17])
 {
     char text[64];
     int fd, n, i;
-    fd = openat(dir, IDENTITY_NAME, O_RDONLY);
+    fd = openat(dir, name, O_RDONLY);
     if (fd < 0) return 0;
     n = (int)read(fd, text, sizeof(text) - 1);
     (void)close(fd);
@@ -298,17 +299,65 @@ static int read_identity(int dir, char out[17])
     return 1;
 }
 
-static int write_identity(int dir, const char *identity)
+static int write_hex_name(int dir, const char *name, const char *value)
 {
-    char text[32];
+    char text[32], temporary[64];
     int fd, ok;
-    sprintf(text, "%s\n", identity);
-    fd = openat(dir, IDENTITY_NAME ".new", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    sprintf(text, "%.16s\n", value);
+    sprintf(temporary, "%.40s.new", name);
+    fd = openat(dir, temporary, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return 0;
     ok = write_all(fd, text, strlen(text)) == 0 && sync_fd(fd) == 0;
     (void)close(fd);
-    ok = ok && renameat(dir, IDENTITY_NAME ".new", dir, IDENTITY_NAME) == 0 && sync_fd(dir) == 0;
+    ok = ok && renameat(dir, temporary, dir, name) == 0 && sync_fd(dir) == 0;
     return ok;
+}
+
+static int read_identity(int dir, char out[17])
+{
+    return read_hex_name(dir, IDENTITY_NAME, out);
+}
+
+static int write_identity(int dir, const char *identity)
+{
+    return write_hex_name(dir, IDENTITY_NAME, identity);
+}
+
+/* The physical store's own name (dsadb.instance): made anew whenever its
+ * pages are rewritten other than by appending to them (a compaction, a
+ * rewind, a base backup's copy or a refresh of one), so two stores of
+ * one instance hold the same pages up to the shorter one's last. A base
+ * backup's label keeps its source's and its own: a refresh copies only
+ * the pages from the label's last on while neither changed. */
+const char *db_store_instance(db_t *db)
+{
+    int dir;
+    if (!db) return "";
+    if (db->instance[0]) return db->instance;
+    dir = db_live_directory(db);
+    if (dir < 0) return "";
+    if (read_hex_name(dir, INSTANCE_NAME, db->instance)) return db->instance;
+    if (db->read_store) return "";
+    random_hex(db->instance);
+    if (!write_hex_name(dir, INSTANCE_NAME, db->instance)) db->instance[0] = '\0';
+    return db->instance;
+}
+
+db_status_t db_store_instance_renew(db_t *db)
+{
+    int dir;
+    if (!db) return DB_ERROR;
+    dir = db_live_directory(db);
+    if (dir < 0) return DB_OK;
+    /* A store that never had one: no base backup names it (a backup
+     * reads it first, making it), so there is nothing to renew. */
+    if (!db->instance[0] && !read_hex_name(dir, INSTANCE_NAME, db->instance)) return DB_OK;
+    random_hex(db->instance);
+    if (!write_hex_name(dir, INSTANCE_NAME, db->instance)) {
+        db->instance[0] = '\0';
+        return db_fail(db, DB_IO, 0, "cannot write the store's instance");
+    }
+    return DB_OK;
 }
 
 /* The identity of the store's history: in its directory (made once),
@@ -854,6 +903,13 @@ void db_archive_close(db_t *db)
     db->archive = NULL;
 }
 
+void db_archive_reset_stats(db_t *db)
+{
+    if (!db || !db->archive) return;
+    db->archive->archived = db->archive->failed = 0;
+    db->archive->reset_time = now_double();
+}
+
 /* pg_stat_archiver's row. */
 int db_archive_stats(db_t *db, db_archive_stats_t *out)
 {
@@ -1026,33 +1082,139 @@ db_status_t db_stream_apply(db_t *db, const db_stream_record_t *record)
 
 /* ---- base backups ------------------------------------------------------------ */
 
-static int write_label(const char *directory, const char *identity, unsigned long serial, unsigned long pages)
+int db_backup_label_write(const char *directory, const db_backup_label_t *label)
 {
-    char path[1100], text[300];
+    char path[1100], temporary[1100], text[400];
     unsigned long seconds, micros;
-    int fd, ok;
+    int fd, ok, dir;
+    if (!directory || !label) return 0;
     now_parts(&seconds, &micros);
     sprintf(path, "%.1000s/" LABEL_NAME, directory);
-    sprintf(text, "identity %s\nserial %lu\npages %lu\ntime %lu.%06lu\nversion " DB_VERSION "\n", identity, serial,
-            pages, seconds, micros);
-    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    sprintf(temporary, "%.1000s/" LABEL_NAME ".new", directory);
+    sprintf(text, "identity %.16s\nserial %lu\npages %lu\ntime %lu.%06lu\nversion " DB_VERSION "\n"
+            "source %.16s\nstore %.16s\nfirst %lu\n", label->identity, label->serial, label->pages, seconds, micros,
+            label->source, label->store, label->first);
+    fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return 0;
     ok = write_all(fd, text, strlen(text)) == 0 && sync_fd(fd) == 0;
     (void)close(fd);
+    ok = ok && rename(temporary, path) == 0;
+    if (ok) {
+        dir = open(directory, O_RDONLY | O_DIRECTORY);
+        ok = dir >= 0 && sync_fd(dir) == 0;
+        if (dir >= 0) (void)close(dir);
+    }
     return ok;
+}
+
+static void label_hex(const char *text, const char *key, char out[17])
+{
+    const char *p;
+    size_t n, i;
+    n = strlen(key);
+    out[0] = '\0';
+    for (p = text; *p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : p + strlen(p)) {
+        if (strncmp(p, key, n) || p[n] != ' ') continue;
+        for (i = 0; i < 16; i++) {
+            char ch;
+            ch = p[n + 1 + i];
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
+                out[0] = '\0';
+                return;
+            }
+            out[i] = ch;
+        }
+        out[16] = '\0';
+        return;
+    }
+}
+
+static int label_number(const char *text, const char *key, unsigned long *out)
+{
+    const char *p;
+    char *end;
+    size_t n;
+    n = strlen(key);
+    for (p = text; *p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : p + strlen(p)) {
+        if (strncmp(p, key, n) || p[n] != ' ') continue;
+        *out = strtoul(p + n + 1, &end, 10);
+        return end != p + n + 1;
+    }
+    return 0;
+}
+
+int db_backup_label_read(const char *directory, db_backup_label_t *label)
+{
+    char path[1100], text[1024];
+    int fd, n;
+    if (!directory || !label) return 0;
+    memset(label, 0, sizeof(*label));
+    sprintf(path, "%.1000s/" LABEL_NAME, directory);
+    fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    n = (int)read(fd, text, sizeof(text) - 1);
+    (void)close(fd);
+    if (n <= 0) return 0;
+    text[n] = '\0';
+    label_hex(text, "identity", label->identity);
+    label_hex(text, "source", label->source);
+    label_hex(text, "store", label->store);
+    if (!label_number(text, "first", &label->first)) label->first = 0;
+    return label->identity[0] && label_number(text, "serial", &label->serial) &&
+           label_number(text, "pages", &label->pages);
+}
+
+static int write_label(const char *directory, db_t *source, db_t *copy, unsigned long serial, unsigned long pages,
+                       unsigned long first)
+{
+    db_backup_label_t label;
+    memset(&label, 0, sizeof(label));
+    memcpy(label.identity, source->identity, 17);
+    memcpy(label.source, db_store_instance(source), 17);
+    label.serial = serial;
+    label.pages = pages;
+    label.first = first;
+    memcpy(label.store, db_store_instance(copy), 17);
+    return db_backup_label_write(directory, &label);
 }
 
 /* A base backup into directory (made, or empty): the store's pages as of
  * now, its identity and a label (backup_label: identity, serial, pages,
  * time). Opened, it is the database at this serial; an archive's later
  * records bring it forward (db_recover). */
-db_status_t db_backup(db_t *db, const char *directory)
+/* Whether a backup's store still holds its source's pages up to the
+ * label's last but one: both instances unchanged since the label, the
+ * copy no shorter than the label says, page 0 alike on both. The first
+ * page to copy then; else 0 (all of them). */
+static unsigned long refresh_from(db_t *db, db_t *copy, const db_backup_label_t *label, unsigned long pages)
+{
+    unsigned char *a, *b;
+    unsigned long from;
+    if (!label->source[0] || !label->store[0] || label->pages == 0 || label->pages > pages) return 0;
+    if (strcmp(label->source, db_store_instance(db)) || strcmp(label->store, db_store_instance(copy))) return 0;
+    if (copy->restoring || db_store_pages(copy) < label->pages) return 0;
+    a = (unsigned char *)db_alloc(db, 2 * DB_PAGE_BYTES);
+    if (!a) return 0;
+    b = a + DB_PAGE_BYTES;
+    from = label->pages - 1;
+    if (db_store_read(db, 0, a) != DB_OK || db_store_read(copy, 0, b) != DB_OK || memcmp(a, b, DB_PAGE_BYTES))
+        from = 0;
+    if (from > 1 && (db_store_read(db, from - 1, a) != DB_OK || db_store_read(copy, from - 1, b) != DB_OK ||
+                     memcmp(a, b, DB_PAGE_BYTES)))
+        from = 0;
+    db_free(db, a);
+    return from;
+}
+
+static db_status_t backup_into(db_t *db, const char *directory, int refresh, unsigned long *first)
 {
     db_t *copy;
     db_status_t status;
-    unsigned long pages, page, serial;
+    db_backup_label_t label;
+    unsigned long pages, page, serial, from;
     unsigned char *buffer;
     int dir;
+    if (first) *first = 0;
     if (!db || !directory) return DB_ERROR;
     db_clear_error(db);
     if (!db->live) return db_fail(db, DB_STATE, 0, "a base backup needs a live database (--database)");
@@ -1062,11 +1224,26 @@ db_status_t db_backup(db_t *db, const char *directory)
     serial = db->stream_serial;
     pages = db_store_pages(db);
     (void)db_identity(db);
-    status = db_open_live(NULL, directory, &copy);
-    if (status != DB_OK) return db_fail(db, status, 0, "cannot make the backup's live directory");
-    if (db_store_pages(copy) != 0) {
-        db_close(copy);
-        return db_fail(db, DB_STATE, 0, "the backup's directory holds a database already");
+    (void)db_store_instance(db);
+    from = 0;
+    copy = NULL;
+    if (refresh && db_backup_label_read(directory, &label) &&
+        db_open_live_store(directory, &copy) == DB_OK) {
+        from = refresh_from(db, copy, &label, pages);
+        status = db_store_refresh_begin(copy);
+        if (status != DB_OK) {
+            status = db_fail(db, status, 0, db_last_error(copy)->message);
+            db_close(copy);
+            return status;
+        }
+    } else {
+        status = db_open_live(NULL, directory, &copy);
+        if (status != DB_OK) return db_fail(db, status, 0, "cannot make the backup's live directory");
+        if (db_store_pages(copy) != 0) {
+            db_close(copy);
+            return db_fail(db, DB_STATE, 0, refresh ? "the backup's directory holds a database without a backup_label" :
+                           "the backup's directory holds a database already (--incremental refreshes a base backup)");
+        }
     }
     buffer = (unsigned char *)db_alloc(db, DB_PAGE_BYTES);
     if (!buffer) {
@@ -1074,23 +1251,36 @@ db_status_t db_backup(db_t *db, const char *directory)
         return db_alloc_error(db);
     }
     status = DB_OK;
-    for (page = 0; page < pages && status == DB_OK; page++) {
+    for (page = from; page < pages && status == DB_OK; page++) {
         status = db_store_read(db, page, buffer);
         if (status == DB_OK && db_store_write(copy, page, buffer) != DB_OK)
-            status = db_fail(db, DB_IO, 0, "cannot write the backup's pages");
+            status = db_fail(db, DB_IO, 0, db_last_error(copy)->message);
     }
     db_free(db, buffer);
+    if (status == DB_OK && db_store_truncate(copy, pages) != DB_OK)
+        status = db_fail(db, DB_IO, 0, "cannot cut the backup's store to its source's pages");
     if (status == DB_OK && db_store_written(copy) != DB_OK)
         status = db_fail(db, DB_IO, 0, "cannot sync the backup's pages");
     dir = db_live_directory(copy);
     if (status == DB_OK && (dir < 0 || !write_identity(dir, db->identity)))
         status = db_fail(db, DB_IO, 0, "cannot write the backup's identity");
-    if (status == DB_OK && db_identity_history(db)[0] && !write_history(dir, db_identity_history(db)))
+    if (status == DB_OK && !write_history(dir, db_identity_history(db)))
         status = db_fail(db, DB_IO, 0, "cannot write the backup's history");
-    db_close(copy);
-    if (status == DB_OK && !write_label(directory, db->identity, serial, pages))
+    if (status == DB_OK && !write_label(directory, db, copy, serial, pages, from))
         status = db_fail(db, DB_IO, 0, "cannot write the backup's label");
+    db_close(copy);
+    if (status == DB_OK && first) *first = from;
     return status;
+}
+
+db_status_t db_backup(db_t *db, const char *directory)
+{
+    return backup_into(db, directory, 0, NULL);
+}
+
+db_status_t db_backup_refresh(db_t *db, const char *directory, unsigned long *first)
+{
+    return backup_into(db, directory, 1, first);
 }
 
 /* ---- point-in-time recovery -------------------------------------------------- */

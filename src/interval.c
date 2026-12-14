@@ -480,7 +480,7 @@ int db_interval_arithmetic_type(db_op_t op, int a, int b)
         /* TIMESTAMP and TIME differences; DATE - DATE stays a day count.
          * Values WITH TIME ZONE subtract their UTC instants. */
         if (db_has_zone(a) != db_has_zone(b) && a != DB_NULL && b != DB_NULL && a != DB_UNKNOWN && b != DB_UNKNOWN)
-            return -1;
+            return db_zone_mixed(a, b) ? DB_INTERVAL_DT : -1;
         a = db_zoneless(a);
         b = db_zoneless(b);
         if (a == DB_DATE && b == DB_DATE) return -1;

@@ -200,6 +200,59 @@ static db_status_t grant_row(db_t *db, const db_batch_t *b, size_t r, void *user
     return status;
 }
 
+/* PostgreSQL's predefined roles: they always exist (GRANT pg_monitor TO
+ * a monitoring role), cannot be dropped, and pg_monitor contains the
+ * three after it. pg_read_all_data reads every table, pg_write_all_data
+ * writes them; the others answer PostgreSQL's checks (pg_stat_activity's
+ * queries for pg_read_all_stats, pg_signal_backend's signals). */
+static const char *const predefined[] = {
+    "pg_database_owner", "pg_read_all_data", "pg_write_all_data", "pg_monitor", "pg_read_all_settings",
+    "pg_read_all_stats", "pg_stat_scan_tables", "pg_read_server_files", "pg_write_server_files",
+    "pg_execute_server_program", "pg_signal_backend", "pg_checkpoint", "pg_use_reserved_connections",
+    "pg_create_subscription", NULL
+};
+
+int db_role_predefined(const char *name)
+{
+    size_t i;
+    for (i = 0; predefined[i]; i++)
+        if (!strcmp(predefined[i], name)) return 1;
+    return 0;
+}
+
+static db_status_t add_predefined(db_t *db, struct db_auth_cache *c)
+{
+    static const char *const monitor[] = { "pg_read_all_settings", "pg_read_all_stats", "pg_stat_scan_tables" };
+    size_t i, k;
+    for (i = 0; predefined[i]; i++) {
+        auth_role_t role;
+        for (k = 0; k < ds_vec_size(&c->roles); k++)
+            if (!strcmp(((auth_role_t *)ds_vec_at(&c->roles, k))->name, predefined[i])) break;
+        if (k < ds_vec_size(&c->roles)) continue;
+        role.name = db_copy(db, predefined[i], strlen(predefined[i]));
+        role.creator = db_copy(db, "_SYSTEM", 7);
+        if (!role.name || !role.creator || ds_vec_push(&c->roles, &role) != DS_OK) {
+            db_free(db, role.name);
+            db_free(db, role.creator);
+            return db_alloc_error(db);
+        }
+    }
+    for (i = 0; i < 3; i++) {
+        auth_member_t m;
+        m.role = db_copy(db, monitor[i], strlen(monitor[i]));
+        m.grantee = db_copy(db, "pg_monitor", 10);
+        m.grantor = db_copy(db, "_SYSTEM", 7);
+        m.admin = 0;
+        if (!m.role || !m.grantee || !m.grantor || ds_vec_push(&c->members, &m) != DS_OK) {
+            db_free(db, m.role);
+            db_free(db, m.grantee);
+            db_free(db, m.grantor);
+            return db_alloc_error(db);
+        }
+    }
+    return DB_OK;
+}
+
 /* The roles, role authorizations and privileges as they now are. */
 static db_status_t load(db_t *db, struct db_auth_cache **out)
 {
@@ -226,6 +279,7 @@ static db_status_t load(db_t *db, struct db_auth_cache **out)
     if (status == DB_OK && hidden_exists(db, ".grants"))
         status = internal(db, "SELECT grantee, grantor, kind, object, col, privilege, grantable FROM "
                           HIDDEN_GRANTS, grant_row, c);
+    if (status == DB_OK) status = add_predefined(db, c);
     if (status != DB_OK) { clear_cache(db, c); return status; }
     c->serial = db->auth_serial;
     return DB_OK;
@@ -363,11 +417,29 @@ static const char *schema_owner(db_t *db, const char *name)
  * comes from the column's grant or the object's. With column NULL, any
  * column's grant will do, as using a table needs SELECT on some column
  * (12.1); granting it WITH GRANT OPTION needs the object's own (grantable). */
+/* A predefined role the identifiers hold, or that is granted to the
+ * session's user (PostgreSQL's inheritance: no SET ROLE needed). */
+static int holds_predefined(db_t *db, const struct db_auth_cache *c, const ids_t *ids, const char *role)
+{
+    ids_t user;
+    if (has_id(ids, role)) return 1;
+    applicable_ids(c, db_current_user(db), &user);
+    return has_id(&user, role);
+}
+
 static int holds(db_t *db, const struct db_auth_cache *c, const ids_t *ids, const char *object,
                  const char *column, int privilege, int grantable)
 {
     size_t i;
     if (has_id(ids, OWNER) || has_id(ids, owner_of(db, object))) return 1;
+    /* PostgreSQL's pg_read_all_data and pg_write_all_data. */
+    if (!grantable && (privilege == PRIV_SELECT || privilege == PRIV_USAGE) &&
+        holds_predefined(db, c, ids, "pg_read_all_data"))
+        return 1;
+    if (!grantable &&
+        (privilege == PRIV_INSERT || privilege == PRIV_UPDATE || privilege == PRIV_DELETE || privilege == PRIV_USAGE) &&
+        holds_predefined(db, c, ids, "pg_write_all_data"))
+        return 1;
     for (i = 0; i < ds_vec_size(&c->grants); i++) {
         const auth_grant_t *g;
         g = (const auth_grant_t *)ds_vec_at((ds_vec_t *)&c->grants, i);
@@ -683,7 +755,6 @@ int db_login_row(db_t *db, const char *role, char **verifier, int *can_login, ch
 size_t db_role_count(db_t *db)
 {
     struct db_auth_cache *c;
-    if (!hidden_exists(db, ".roles")) return 0;
     if (load(db, &c) != DB_OK) {
         db_clear_error(db);
         return 0;
@@ -717,7 +788,7 @@ db_status_t db_role_members_each(db_t *db, db_status_t (*row)(db_t *, const char
 int db_role_exists(db_t *db, const char *name)
 {
     struct db_auth_cache *c;
-    if (!name || !hidden_exists(db, ".roles")) return 0;
+    if (!name) return 0;
     if (load(db, &c) != DB_OK) {
         db_clear_error(db);
         return 0;
@@ -854,8 +925,9 @@ static const char *grantor_of(db_t *db, int granted_by, db_status_t *status)
 
 static int reserved_name(const char *name)
 {
+    /* As PostgreSQL's: pg_ names are its predefined roles' (42939). */
     return !strcmp(name, "PUBLIC") || !strcmp(name, "public") || db_is_owner_user(name) ||
-           !strcmp(name, "_SYSTEM") || !strcmp(name, "NONE") || !strcmp(name, "none");
+           !strcmp(name, "_SYSTEM") || !strcmp(name, "NONE") || !strcmp(name, "none") || !strncmp(name, "pg_", 3);
 }
 
 static db_status_t create_role(db_stmt_t *s, struct db_auth_cache *c)
@@ -921,6 +993,8 @@ static db_status_t drop_role(db_stmt_t *s, struct db_auth_cache *c)
     db = s->db;
     name = s->grant->names[0];
     if (!find_role(c, name)) return s->grant->if_exists ? DB_OK : db_fail(db, DB_NOT_FOUND, 0, "unknown role");
+    if (db_role_predefined(name))
+        return db_fail_state(db, "42939", DB_DENIED, 0, "a predefined role cannot be dropped");
     session_ids(db, c, &ids);
     if (!administers(c, &ids, name))
         return db_fail(db, DB_DENIED, 0, "permission denied: dropping a role needs its ADMIN OPTION");

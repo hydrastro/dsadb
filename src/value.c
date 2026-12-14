@@ -383,7 +383,7 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                 result = DB_BOOLEAN;
             } else if (ins->op >= OP_EQ && ins->op <= OP_NOT_DISTINCT) {
                 if (a != b && a != DB_NULL && b != DB_NULL &&
-                    a != DB_UNKNOWN && b != DB_UNKNOWN && !db_comparable_types(a, b))
+                    a != DB_UNKNOWN && b != DB_UNKNOWN && !db_comparable_types(a, b) && !db_zone_mixed(a, b))
                     return db_fail(stmt->db, DB_TYPE, ins->offset, "comparison operands have different types");
                 if ((db_is_collection(a) || db_is_collection(b)) && ins->op >= OP_LT && ins->op <= OP_GE)
                     return db_fail(stmt->db, DB_TYPE, ins->offset, "arrays and multisets compare only for equality");
@@ -601,10 +601,29 @@ int db_compare_mixed(const db_value_t *a, const db_value_t *b)
     return (left > right) - (left < right);
 }
 
+/* A TIMESTAMP or DATE beside a TIMESTAMP WITH TIME ZONE (SQL's
+ * comparison of datetimes, PostgreSQL's implicit cast): the first is read
+ * in the session's time zone. */
+int db_zone_mixed(int a, int b)
+{
+    return (a == DB_TIMESTAMP_TZ && (b == DB_TIMESTAMP || b == DB_DATE)) ||
+           (b == DB_TIMESTAMP_TZ && (a == DB_TIMESTAMP || a == DB_DATE));
+}
+
 db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
                       const db_value_t *b, size_t offset, db_value_t *out)
 {
     int comparison;
+    if (db_zone_mixed(a->type, b->type) && ((op >= OP_EQ && op <= OP_GE) || op == OP_SUB || op == OP_DISTINCT ||
+                                             op == OP_NOT_DISTINCT)) {
+        db_value_t zoned;
+        const db_value_t *local;
+        db_status_t status;
+        local = a->type == DB_TIMESTAMP_TZ ? b : a;
+        status = db_zone_from_local(db, local, db_session_minutes_for(db, local), offset, &zoned);
+        if (status != DB_OK) return status;
+        return local == a ? db_apply(db, op, &zoned, b, offset, out) : db_apply(db, op, a, &zoned, offset, out);
+    }
     db_value_clear(out);
     /* Two INTEGERs take the same paths as below without the type tests. */
     if (a->type == DB_INTEGER && b->type == DB_INTEGER && op >= OP_ADD && op <= OP_GE) {
@@ -787,8 +806,9 @@ static int fast_arithmetic_op(const db_instruction_t *ins)
 
 /* The shapes of LIKE patterns matched directly: exact text; a prefix and
  * a suffix around one run of percents (x, y: where the run starts and
- * ends); %infix% (x, y: the infix). Patterns with '_' or other percents
- * go to the interpreter. */
+ * ends); %infix% (x, y: the infix). Patterns with '_', other percents or
+ * a backslash (an escape in PostgreSQL's sessions) go to the
+ * interpreter. */
 enum { LIKE_OTHER, LIKE_EXACT, LIKE_AROUND, LIKE_INFIX };
 
 static unsigned char like_parse(const char *p, size_t m, size_t *x, size_t *y)
@@ -796,7 +816,7 @@ static unsigned char like_parse(const char *p, size_t m, size_t *x, size_t *y)
     size_t i, first, last, lo, hi;
     first = last = DB_NONE;
     for (i = 0; i < m; i++) {
-        if (p[i] == '_') return LIKE_OTHER;
+        if (p[i] == '_' || p[i] == '\\') return LIKE_OTHER;
         if (p[i] == '%') {
             if (first == DB_NONE) first = i;
             last = i;

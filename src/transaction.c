@@ -10,6 +10,11 @@ int db_string_escapes(const db_t *db)
     return db == NULL ? 0 : db->text_mode & (DB_TEXT_BACKSLASH | DB_TEXT_DQUOTE);
 }
 
+void db_session_set_like_backslash(db_session_t *session, int on)
+{
+    db_session_text_mode(session, DB_TEXT_LIKE_BACKSLASH, on);
+}
+
 db_status_t db_check_usable(db_t *db)
 {
     if (db->uncertain)
@@ -321,7 +326,8 @@ db_status_t db_control(db_stmt_t *stmt)
         }
         for (i = 0; i < stmt->set_count; i++)
             db_setting_assign(db, stmt->set_which[i], stmt->set_value[i], stmt->set_local);
-        if (stmt->set_text_mode) db->text_mode = stmt->set_text_mode - 1;
+        if (stmt->set_text_mode)
+            db->text_mode = (db->text_mode & DB_TEXT_LIKE_BACKSLASH) | (stmt->set_text_mode - 1);
         if (stmt->set_foreign_checks == 2) db->foreign_checks_off = 1;
         else if (stmt->set_foreign_checks == 1 && db->foreign_checks_off) {
             db_status_t status;

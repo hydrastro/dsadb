@@ -500,7 +500,8 @@ static int parse_bytes(const char *text, size_t *out)
 static int store_absent(const char *directory)
 {
     static const char *const members[] = {
-        "dsadb.pages", "dsadb.wal", "dsadb.identity", "dsadb.restoring", "backup_label", NULL
+        "dsadb.pages", "dsadb.wal", "dsadb.identity", "dsadb.instance", "dsadb.history", "dsadb.restoring",
+        "backup_label", NULL
     };
     DIR *d;
     struct dirent *e;
@@ -530,61 +531,156 @@ static int store_absent(const char *directory)
     return 1;
 }
 
-static int write_backup_label(const char *directory, const char *identity, unsigned long serial, unsigned long pages)
-{
-    char path[1100];
-    FILE *f;
-    int ok;
-    sprintf(path, "%.1000s/backup_label", directory);
-    f = fopen(path, "w");
-    if (!f) return 0;
-    ok = fprintf(f, "identity %s\nserial %lu\npages %lu\ntime %lu\nversion " DB_VERSION "\n", identity, serial,
-                 pages, (unsigned long)time(NULL)) > 0;
-    ok = fclose(f) == 0 && ok;
-    return ok;
-}
-
 /* A base backup from a running server (pg_basebackup's way) into
- * directory: its pages, its identity, a backup_label. */
-static int fetch_base_backup(const db_config_t *config, const char *conninfo, const char *directory)
+ * directory: its pages, its identity, a backup_label. incremental: a base
+ * backup there already is refreshed, the server sending only the pages
+ * from its label's last on when neither store was rewritten since. */
+static int fetch_base_backup(const db_config_t *config, const char *conninfo, const char *directory, int incremental)
 {
     upstream_conninfo_t ci;
-    char error[256], identity[17];
-    unsigned long serial, pages;
+    upstream_backup_t backup;
+    db_backup_label_t label;
+    char error[256], check[9], kept[9];
+    db_t *db;
+    db_status_t status;
+    int refresh;
+    if (!upstream_parse(conninfo, &ci, error, sizeof(error))) {
+        fprintf(stderr, "dsadb: %s\n", error);
+        return 0;
+    }
+    memset(&backup, 0, sizeof(backup));
+    refresh = incremental && db_backup_label_read(directory, &label) && db_open_live_store(directory, &db) == DB_OK;
+    if (refresh) {
+        unsigned char head[4096];
+        /* The refresh asks for the pages from the label's last on while
+         * the backup is still the store the label wrote: the server
+         * compares page 0 and the last page kept. */
+        if (label.source[0] && label.pages > 1 && !strcmp(label.store, db_store_instance(db)) &&
+            db_store_pages(db) >= label.pages && db_store_read(db, 0, head) == DB_OK) {
+            sprintf(check, "%02x%02x%02x%02x", head[4092], head[4093], head[4094], head[4095]);
+            if (db_store_read(db, label.pages - 2, head) == DB_OK) {
+                sprintf(kept, "%02x%02x%02x%02x", head[4092], head[4093], head[4094], head[4095]);
+                backup.since = label.source;
+                backup.since_page = label.pages - 1;
+                backup.since_check = check;
+                backup.since_kept = kept;
+            }
+        }
+        if (db_store_refresh_begin(db) != DB_OK) {
+            report_error(db);
+            db_close(db);
+            return 0;
+        }
+    } else {
+        status = db_open_live(config, directory, &db);
+        if (status != DB_OK) {
+            fprintf(stderr, "%s: cannot make %s\n", db_status_name(status), directory);
+            return 0;
+        }
+        if (db_store_pages(db) != 0) {
+            fprintf(stderr, "dsadb: %s holds a database already%s\n", directory,
+                    incremental ? " (without a backup_label)" : " (--incremental refreshes a base backup)");
+            db_close(db);
+            return 0;
+        }
+    }
+    if (!upstream_base_backup(&ci, db, &backup, error, sizeof(error))) {
+        fprintf(stderr, "dsadb: base backup from %s:%d: %s\n", ci.host, ci.port, error);
+        db_close(db);
+        return 0;
+    }
+    if (db_adopt_identity(db, backup.identity) != DB_OK) {
+        fprintf(stderr, "dsadb: %s\n", db_last_error(db)->message);
+        db_close(db);
+        return 0;
+    }
+    memset(&label, 0, sizeof(label));
+    memcpy(label.identity, backup.identity, 17);
+    memcpy(label.source, backup.instance, 17);
+    memcpy(label.store, db_store_instance(db), 17);
+    label.serial = backup.serial;
+    label.pages = backup.pages;
+    label.first = backup.first;
+    db_close(db);
+    if (!db_backup_label_write(directory, &label)) {
+        fprintf(stderr, "dsadb: cannot write %s/backup_label\n", directory);
+        return 0;
+    }
+    if (backup.first)
+        fprintf(stderr, "dsadb: base backup refreshed with %lu of %lu pages at serial %lu from %s:%d into %s\n",
+                backup.pages - backup.first, backup.pages, backup.serial, ci.host, ci.port, directory);
+    else
+        fprintf(stderr, "dsadb: base backup of %lu pages at serial %lu from %s:%d into %s\n", backup.pages,
+                backup.serial, ci.host, ci.port, directory);
+    return 1;
+}
+
+/* dsadb --database DIR --rewind-from CONNINFO (pg_rewind's way): a store
+ * the server's history left (an old primary, after its replica was
+ * promoted) cut back to the serial where it did, and put on the server's
+ * history, so it follows the server as a replica (--replica-of). */
+static int rewind_store(const db_config_t *config, const char *conninfo, const char *directory)
+{
+    upstream_conninfo_t ci;
+    char error[256], identity[17], ours[17];
+    static char history[4096];
+    unsigned long serial, fork, at;
     db_t *db;
     db_status_t status;
     if (!upstream_parse(conninfo, &ci, error, sizeof(error))) {
         fprintf(stderr, "dsadb: %s\n", error);
         return 0;
     }
+    if (!upstream_identify(&ci, identity, &serial, history, sizeof(history), error, sizeof(error))) {
+        fprintf(stderr, "dsadb: %s:%d: %s\n", ci.host, ci.port, error);
+        return 0;
+    }
     status = db_open_live(config, directory, &db);
     if (status != DB_OK) {
-        fprintf(stderr, "%s: cannot make %s\n", db_status_name(status), directory);
+        fprintf(stderr, "%s: cannot open %s\n", db_status_name(status), directory);
         return 0;
     }
-    if (db_store_pages(db) != 0) {
-        fprintf(stderr, "dsadb: %s holds a database already\n", directory);
+    if (!db_store_pages(db)) {
+        fprintf(stderr, "dsadb: %s holds no database\n", directory);
         db_close(db);
         return 0;
     }
-    if (!upstream_base_backup(&ci, db, identity, &serial, &pages, error, sizeof(error))) {
-        fprintf(stderr, "dsadb: base backup from %s:%d: %s\n", ci.host, ci.port, error);
+    memcpy(ours, db_identity(db), 16);
+    ours[16] = '\0';
+    at = db_stream_serial(db);
+    if (!strcmp(ours, identity)) {
+        db_close(db);
+        fprintf(stderr, "dsadb: %s is on the history of %s:%d already (%s, serial %lu)\n", directory, ci.host,
+                ci.port, identity, at);
+        return 1;
+    }
+    if (!db_history_find(history, ours, &fork)) {
+        db_close(db);
+        fprintf(stderr, "dsadb: the history of %s:%d (%s) did not begin from this store's (%s): make it anew from "
+                "a base backup\n", ci.host, ci.port, identity, ours);
+        return 0;
+    }
+    if (at > fork) {
+        db_close(db);
+        status = db_open_live_rewound(config, directory, fork, &db, error, sizeof(error));
+        if (status != DB_OK) {
+            fprintf(stderr, "%s: cannot rewind %s to serial %lu: %s\n", db_status_name(status), directory, fork,
+                    error);
+            return 0;
+        }
+    }
+    if (db_adopt_history(db, history) != DB_OK || db_adopt_identity(db, identity) != DB_OK) {
+        report_error(db);
         db_close(db);
         return 0;
     }
-    if (db_adopt_identity(db, identity) != DB_OK) {
-        fprintf(stderr, "dsadb: %s\n", db_last_error(db)->message);
-        db_close(db);
-        return 0;
-    }
-    db_close(db);
-    if (!write_backup_label(directory, identity, serial, pages)) {
-        fprintf(stderr, "dsadb: cannot write %s/backup_label\n", directory);
-        return 0;
-    }
-    fprintf(stderr, "dsadb: base backup of %lu pages at serial %lu from %s:%d into %s\n", pages, serial, ci.host,
-            ci.port, directory);
-    return 1;
+    if (at > fork)
+        fprintf(stderr, "dsadb: %s rewound from serial %lu to %lu, where the history of %s:%d (%s) left it; "
+                "it follows that server with --replica-of\n", directory, at, fork, ci.host, ci.port, identity);
+    else
+        fprintf(stderr, "dsadb: %s (serial %lu) put on the history of %s:%d (%s), which left it at %lu; "
+                "it follows that server with --replica-of\n", directory, at, ci.host, ci.port, identity, fork);
+    return db_close(db) == DB_OK;
 }
 
 static void print_memory(const db_memory_stats_t *stats)
@@ -618,13 +714,14 @@ int main(int argc, char **argv)
     size_t settings;
     db_server_options_t serve;
     int serving;
-    const char *archive_dir, *base_backup_dir, *recover_from, *target_time;
+    const char *archive_dir, *base_backup_dir, *recover_from, *target_time, *rewind_from;
     size_t target_serial;
-    int target_exclusive;
+    int target_exclusive, incremental;
     db_config_init(&config);
-    archive_dir = base_backup_dir = recover_from = target_time = NULL;
+    archive_dir = base_backup_dir = recover_from = target_time = rewind_from = NULL;
     target_serial = 0;
     target_exclusive = 0;
+    incremental = 0;
     settings = 0;
     db_server_options_init(&serve);
     serving = 0;
@@ -655,6 +752,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--no-shapes")) { serve.shapes = 0; continue; }
         if (!strcmp(argv[i], "--require-tls")) { serve.require_tls = 1; continue; }
         if (!strcmp(argv[i], "--recovery-target-exclusive")) { target_exclusive = 1; continue; }
+        if (!strcmp(argv[i], "--incremental")) { incremental = 1; continue; }
         if (i + 1 == argc) goto usage;
         if (strcmp(argv[i], "-e") == 0 && argument == NULL) argument = argv[++i];
         else if (!strcmp(argv[i], "--timeout-ms")) {
@@ -729,6 +827,7 @@ int main(int argc, char **argv)
             serve.given |= DB_SERVER_GIVEN_SYNC_NAMES;
         } else if (!strcmp(argv[i], "--base-backup")) base_backup_dir = argv[++i];
         else if (!strcmp(argv[i], "--recover-from")) recover_from = argv[++i];
+        else if (!strcmp(argv[i], "--rewind-from")) rewind_from = argv[++i];
         else if (!strcmp(argv[i], "--recovery-target-time")) target_time = argv[++i];
         else if (!strcmp(argv[i], "--recovery-target-serial")) {
             if (!parse_bytes(argv[++i], &target_serial) || !target_serial) goto usage;
@@ -765,25 +864,42 @@ int main(int argc, char **argv)
         /* --base-backup DIR: from a running server (--replica-of CONNINFO),
          * or from a database not in use (--database SRC). */
         if (serve.replica_of && !directory && !serving && !load_path)
-            return fetch_base_backup(&config, serve.replica_of, base_backup_dir) ? EXIT_SUCCESS : EXIT_FAILURE;
+            return fetch_base_backup(&config, serve.replica_of, base_backup_dir, incremental) ? EXIT_SUCCESS :
+                   EXIT_FAILURE;
         if (!directory || serve.replica_of || serving || load_path) goto usage;
         status = db_open_live(&config, directory, &db);
         if (status != DB_OK) {
             fprintf(stderr, "%s: cannot open %s\n", db_status_name(status), directory);
             return EXIT_FAILURE;
         }
-        if (db_backup(db, base_backup_dir) != DB_OK) {
-            report_error(db);
-            db_close(db);
-            return EXIT_FAILURE;
+        {
+            unsigned long first;
+            first = 0;
+            if ((incremental ? db_backup_refresh(db, base_backup_dir, &first) : db_backup(db, base_backup_dir)) !=
+                DB_OK) {
+                report_error(db);
+                db_close(db);
+                return EXIT_FAILURE;
+            }
+            if (first)
+                fprintf(stderr, "dsadb: base backup refreshed with %lu of %lu pages at serial %lu into %s\n",
+                        db_store_pages(db) - first, db_store_pages(db), db_stream_serial(db), base_backup_dir);
+            else
+                fprintf(stderr, "dsadb: base backup of %lu pages at serial %lu into %s\n", db_store_pages(db),
+                        db_stream_serial(db), base_backup_dir);
         }
-        fprintf(stderr, "dsadb: base backup at serial %lu into %s\n", db_stream_serial(db), base_backup_dir);
         return db_close(db) == DB_OK ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (rewind_from) {
+        /* --database DIR --rewind-from CONNINFO: an old primary cut back
+         * to where the server's history left it. */
+        if (!directory || serving || load_path || paged || recover_from || serve.replica_of) goto usage;
+        return rewind_store(&config, rewind_from, directory) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     if (serve.replica_of) {
         /* A replica: a new one starts from its primary's base backup. */
         if (!serving || !directory || load_path || paged) goto usage;
-        if (store_absent(directory) && !fetch_base_backup(&config, serve.replica_of, directory)) return EXIT_FAILURE;
+        if (store_absent(directory) && !fetch_base_backup(&config, serve.replica_of, directory, 0)) return EXIT_FAILURE;
     }
     if ((recover_from || target_time || target_serial || target_exclusive) && (!directory || !recover_from))
         goto usage;
@@ -890,7 +1006,8 @@ usage:
     fputs("       dsadb [--database DIR | --load FILE] [--set NAME=VALUE]... --serve [--host ADDR] [--port N] [--socket-dir DIR] [--no-tcp] [--no-socket] [--max-connections N] [--idle-transaction-timeout MS] [--auth METHOD] [--auth-local METHOD] [--tls-cert FILE --tls-key FILE [--require-tls]] [--no-shapes] [--verbose]\n", stderr);
     fputs("       dsadb ... --serve [--archive DIR] [--wal-keep-size BYTES] [--wal-sender-timeout MS] [--synchronous-standby-names NAMES]\n", stderr);
     fputs("             [--replica-of CONNINFO [--max-standby-streaming-delay MS] [--wal-receiver-timeout MS] [--recovery-min-apply-delay MS]]\n", stderr);
-    fputs("       dsadb --base-backup DIR (--replica-of CONNINFO | --database SRC)\n", stderr);
+    fputs("       dsadb --base-backup DIR (--replica-of CONNINFO | --database SRC) [--incremental]\n", stderr);
+    fputs("       dsadb --database DIR --rewind-from CONNINFO\n", stderr);
     fputs("       dsadb --database DIR --recover-from ARCHIVE [--recovery-target-time TIME | --recovery-target-serial N] [--recovery-target-exclusive] [--serve ...]\n", stderr);
     fputs("       dsadb [--memory-limit BYTES] [--memory-stats] (--list-snapshot FILE | --scan-snapshot FILE TABLE) | --version\n", stderr);
     return EXIT_FAILURE;

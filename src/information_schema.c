@@ -194,10 +194,17 @@ static const info_field_t pg_tables[] = {
     {"schemaname", DB_TEXT}, {"tablename", DB_TEXT}, {"tableowner", DB_TEXT}, {"tablespace", DB_TEXT},
     {"hasindexes", DB_BOOLEAN}, {"hasrules", DB_BOOLEAN}, {"hastriggers", DB_BOOLEAN}, {"rowsecurity", DB_BOOLEAN}
 };
+/* PostgreSQL 16's columns. */
 static const info_field_t pg_stat_tables[] = {
     {"relid", DB_INTEGER}, {"schemaname", DB_TEXT}, {"relname", DB_TEXT}, {"seq_scan", DB_BIGINT},
-    {"seq_tup_read", DB_BIGINT}, {"idx_scan", DB_BIGINT}, {"n_tup_ins", DB_BIGINT}, {"n_tup_upd", DB_BIGINT},
-    {"n_tup_del", DB_BIGINT}, {"n_live_tup", DB_BIGINT}, {"n_dead_tup", DB_BIGINT}
+    {"last_seq_scan", DB_TIMESTAMP_TZ}, {"seq_tup_read", DB_BIGINT}, {"idx_scan", DB_BIGINT},
+    {"last_idx_scan", DB_TIMESTAMP_TZ}, {"idx_tup_fetch", DB_BIGINT}, {"n_tup_ins", DB_BIGINT},
+    {"n_tup_upd", DB_BIGINT}, {"n_tup_del", DB_BIGINT}, {"n_tup_hot_upd", DB_BIGINT},
+    {"n_tup_newpage_upd", DB_BIGINT}, {"n_live_tup", DB_BIGINT}, {"n_dead_tup", DB_BIGINT},
+    {"n_mod_since_analyze", DB_BIGINT}, {"n_ins_since_vacuum", DB_BIGINT}, {"last_vacuum", DB_TIMESTAMP_TZ},
+    {"last_autovacuum", DB_TIMESTAMP_TZ}, {"last_analyze", DB_TIMESTAMP_TZ}, {"last_autoanalyze", DB_TIMESTAMP_TZ},
+    {"vacuum_count", DB_BIGINT}, {"autovacuum_count", DB_BIGINT}, {"analyze_count", DB_BIGINT},
+    {"autoanalyze_count", DB_BIGINT}
 };
 static const info_field_t pg_locks[] = {
     {"locktype", DB_TEXT}, {"database", DB_INTEGER}, {"relation", DB_INTEGER}, {"page", DB_INTEGER},
@@ -252,6 +259,7 @@ db_info_kind_t db_pg_catalog_view(const char *name)
     if (!strcmp(name, "pg_tables")) return INFO_PG_TABLES;
     if (!strcmp(name, "pg_views")) return INFO_PG_VIEWS;
     if (!strcmp(name, "pg_stat_user_tables") || !strcmp(name, "pg_stat_all_tables")) return INFO_PG_STAT_TABLES;
+    if (!strcmp(name, "pg_stat_sys_tables")) return INFO_PG_STAT_SYS_TABLES;
     return db_pg_catalog_kind(name);
 }
 
@@ -317,7 +325,8 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     case INFO_PG_NAMESPACE: fields = pg_namespace; n = sizeof(pg_namespace)/sizeof(*pg_namespace); break;
     case INFO_PG_TABLES: fields = pg_tables; n = sizeof(pg_tables)/sizeof(*pg_tables); break;
     case INFO_PG_VIEWS: fields = pg_views; n = sizeof(pg_views)/sizeof(*pg_views); break;
-    case INFO_PG_STAT_TABLES: fields = pg_stat_tables; n = sizeof(pg_stat_tables)/sizeof(*pg_stat_tables); break;
+    case INFO_PG_STAT_TABLES: case INFO_PG_STAT_SYS_TABLES:
+        fields = pg_stat_tables; n = sizeof(pg_stat_tables)/sizeof(*pg_stat_tables); break;
     default:
         if (db_pg_catalog_fields(info, &fields, &n)) break;
         return db_fail(db, DB_ERROR, 0, "invalid catalog view");
@@ -1571,7 +1580,7 @@ static long name_oid(const char *name)
 
 static db_status_t pg_catalog_view(db_t *db, db_table_t *view)
 {
-    db_value_t v[24];
+    db_value_t v[28];
     db_status_t status;
     size_t i, cursor;
     const void *key;
@@ -1710,6 +1719,16 @@ static db_status_t pg_catalog_view(db_t *db, db_table_t *view)
             v[2] = integer_value(a.pid);
             if (a.user) v[5] = text_value(a.user);
             v[6] = text_value(a.application ? a.application : "");
+            v[21] = text_value(a.backend_type ? a.backend_type : "client backend");
+            /* As PostgreSQL's: another role's connection shows its query
+             * and times only to the owner, its members, or holders of
+             * pg_read_all_stats (pg_monitor). */
+            if (a.user && strcmp(a.user, db_current_user(db)) && !db_is_owner_user(db_current_user(db)) &&
+                !db_session_holds(db, a.user) && !db_session_holds(db, "pg_read_all_stats")) {
+                v[20] = text_value("<insufficient privilege>");
+                status = append(db, view, v);
+                continue;
+            }
             if (a.client_addr) {
                 v[7] = text_value(a.client_addr);
                 v[9] = integer_value(a.client_port);
@@ -1725,7 +1744,6 @@ static db_status_t pg_catalog_view(db_t *db, db_table_t *view)
             if (a.wait_event) v[15] = text_value(a.wait_event);
             if (a.state) v[16] = text_value(a.state);
             if (a.query) v[20] = text_value(a.query);
-            v[21] = text_value(a.backend_type ? a.backend_type : "client backend");
             status = append(db, view, v);
         }
         return status;
@@ -1829,18 +1847,41 @@ static db_status_t pg_catalog_view(db_t *db, db_table_t *view)
             continue;
         if ((view->info == INFO_PG_VIEWS) != (table->view_text != NULL)) continue;
         if (view->info == INFO_PG_STAT_TABLES) {
+            double times[6];
+            size_t k;
             if (table->temporary) continue;
             v[0] = integer_value(name_oid(table->name));
             v[1] = schema_value(table->name, schema);
             v[2] = text_value(db_bare_name(table->name));
             v[3] = bigint_value(db, table->stat_scans);
-            v[4] = bigint_value(db, table->stat_scanned);
-            v[5] = bigint_value(db, table->stat_index_scans);
-            v[6] = bigint_value(db, table->stat_inserted);
-            v[7] = bigint_value(db, table->stat_updated);
-            v[8] = bigint_value(db, table->stat_deleted);
-            v[9] = bigint_value(db, (unsigned long)(ds_vec_size(&table->rows) - table->holes));
-            v[10] = bigint_value(db, (unsigned long)table->holes);
+            v[5] = bigint_value(db, table->stat_scanned);
+            v[6] = bigint_value(db, table->stat_index_scans);
+            v[8] = bigint_value(db, table->stat_index_fetched);
+            v[9] = bigint_value(db, table->stat_inserted);
+            v[10] = bigint_value(db, table->stat_updated);
+            v[11] = bigint_value(db, table->stat_deleted);
+            v[12] = v[13] = bigint_value(db, 0);
+            v[14] = bigint_value(db, (unsigned long)(ds_vec_size(&table->rows) - table->holes));
+            v[15] = bigint_value(db, (unsigned long)table->holes);
+            v[16] = bigint_value(db, table->stat_inserted + table->stat_updated + table->stat_deleted -
+                                     table->stat_mods_at_analyze);
+            v[17] = bigint_value(db, table->stat_inserted - table->stat_ins_at_vacuum);
+            v[22] = bigint_value(db, table->stat_vacuums);
+            v[23] = bigint_value(db, table->stat_autovacuums);
+            v[24] = bigint_value(db, table->stat_analyzes);
+            v[25] = bigint_value(db, table->stat_autoanalyzes);
+            times[0] = table->stat_last_scan;
+            times[1] = table->stat_last_index_scan;
+            times[2] = table->stat_last_vacuum;
+            times[3] = table->stat_last_autovacuum;
+            times[4] = table->stat_last_analyze;
+            times[5] = table->stat_last_autoanalyze;
+            for (k = 0; k < 6; k++) {
+                size_t at;
+                at = k == 0 ? 4 : k == 1 ? 7 : 16 + k;
+                db_value_clear(&v[at]);
+                if (times[k] > 0 && db_temporal_from_seconds(times[k], &v[at].u.temporal)) v[at].type = DB_TIMESTAMP_TZ;
+            }
             status = append(db, view, v);
             continue;
         }

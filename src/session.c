@@ -47,6 +47,13 @@ static void blank(db_t *db, db_session_t *s)
 /* A new session starts with the settings of the handle's own session (a
  * server's --set values, as postgresql.conf gives its connections), not
  * with what another session SET. */
+void db_session_text_mode(db_session_t *s, int flag, int on)
+{
+    if (!s) return;
+    if (on) s->text_mode |= flag;
+    else s->text_mode &= ~flag;
+}
+
 db_status_t db_session_new(db_t *db, db_session_t **out)
 {
     db_session_t *s;

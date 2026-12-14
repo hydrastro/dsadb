@@ -3430,7 +3430,8 @@ static void column_lists(db_stmt_t *s, db_expr_t *expr, size_t column, const db_
             if (pattern->value.type != DB_TEXT) return;
             if (escape && (escape->value.type != DB_TEXT || escape->value.u.basic.text.size != 1)) return;
             n = db_like_prefix(pattern->value.u.basic.text.data, pattern->value.u.basic.text.size,
-                               escape ? (unsigned char)escape->value.u.basic.text.data[0] : -1, NULL);
+                               escape ? (unsigned char)escape->value.u.basic.text.data[0] :
+                               s->db->text_mode & DB_TEXT_LIKE_BACKSLASH ? '\\' : -1, NULL);
             if (!n || n == DB_NONE) return;
         }
         *like = expr;

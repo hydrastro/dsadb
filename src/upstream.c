@@ -61,6 +61,10 @@ struct upstream {
     db_t *target;
     unsigned long backup_serial, backup_pages, pages_written;
     int copy_done;
+    unsigned long primary_serial;   /* IDENTIFY_SYSTEM's xlogpos. */
+    /* A refresh: what the label says; the first page the primary sends. */
+    char since[17], since_check[9], since_kept[9], backup_instance[17];
+    unsigned long since_page, backup_first;
 };
 
 static double now_seconds(void)
@@ -444,7 +448,7 @@ static int on_message(upstream_t *u, int type, const unsigned char *body, size_t
                 }
                 if (u->from > fork + 1) {
                     sprintf(text, "the primary's history left this replica's at serial %lu, and this replica has "
-                            "changes past it: make the replica anew", fork);
+                            "changes past it: rewind it (dsadb --rewind-from) or make it anew", fork);
                     fail(u, text);
                     return 0;
                 }
@@ -453,8 +457,17 @@ static int on_message(upstream_t *u, int type, const unsigned char *body, size_t
                  * has come, so the replica follows it. */
                 u->switched = 1;
             }
+            if (u->backup == 2) {
+                /* upstream_identify: IDENTIFY_SYSTEM was all. */
+                u->state = UP_DONE;
+                return 0;
+            }
             if (u->backup) {
-                send_query(u, "BASE_BACKUP");
+                if (u->since[0]) {
+                    sprintf(query, "BASE_BACKUP INCREMENTAL %.16s %lu %.8s %.8s", u->since, u->since_page,
+                            u->since_check, u->since_kept);
+                    send_query(u, query);
+                } else send_query(u, "BASE_BACKUP");
                 u->state = UP_BACKUP;
             } else {
                 sprintf(query, "START_REPLICATION SERIAL %lu", u->from);
@@ -469,10 +482,18 @@ static int on_message(upstream_t *u, int type, const unsigned char *body, size_t
             outs[0] = u->primary;
             row_columns(body, n, outs, 1, sizeof(u->primary));
             row_column(body, n, 4, u->history, sizeof(u->history));
+            {
+                char lsn[40], *slash;
+                lsn[0] = '\0';
+                row_column(body, n, 2, lsn, sizeof(lsn));
+                slash = strchr(lsn, '/');
+                if (slash)
+                    u->primary_serial = ((strtoul(lsn, NULL, 16) << 16) << 16) | strtoul(slash + 1, NULL, 16);
+            }
         } else if (u->state == UP_BACKUP) {
-            char identity[32], serial[32], pages[32];
+            char identity[32], serial[32], pages[32], first[32];
             char *outs[3];
-            identity[0] = serial[0] = pages[0] = '\0';
+            identity[0] = serial[0] = pages[0] = first[0] = '\0';
             outs[0] = identity;
             outs[1] = serial;
             outs[2] = pages;
@@ -484,6 +505,16 @@ static int on_message(upstream_t *u, int type, const unsigned char *body, size_t
             u->backup_serial = strtoul(serial, NULL, 10);
             u->backup_pages = strtoul(pages, NULL, 10);
             row_column(body, n, 3, u->history, sizeof(u->history));
+            row_column(body, n, 4, first, sizeof(first));
+            row_column(body, n, 5, u->backup_instance, sizeof(u->backup_instance));
+            u->backup_first = strtoul(first, NULL, 10);
+            if (u->backup_first && (!u->since[0] || u->backup_first != u->since_page ||
+                                    u->backup_first >= u->backup_pages)) {
+                fail(u, "the base backup's first page is not the one asked for");
+                return 0;
+            }
+            /* The pages come from the first sent on. */
+            u->pages_written = u->backup_first;
         }
         return 0;
     case 'W':
@@ -823,17 +854,12 @@ void upstream_close(upstream_t *u)
     free(u);
 }
 
-int upstream_base_backup(const upstream_conninfo_t *ci, db_t *db, char identity[17], unsigned long *serial,
-                         unsigned long *pages, char *error, size_t room)
+/* The connection driven, blocking, until its state is done: 1, or 0 with
+ * an error. A base backup's pages count as hearing from the primary. */
+static int run_blocking(upstream_t *u, const char *what, char *error, size_t room)
 {
-    upstream_t *u;
     double quiet;
-    int ok;
-    u = make(ci, 0, NULL, 1, error, room);
-    if (!u) return 0;
-    u->target = db;
     quiet = now_seconds();
-    ok = 1;
     while (u->state != UP_DONE) {
         struct pollfd p;
         unsigned long before;
@@ -841,34 +867,74 @@ int upstream_base_backup(const upstream_conninfo_t *ci, db_t *db, char identity[
         p.events = (short)(POLLIN | (upstream_wants_write(u) ? POLLOUT : 0));
         p.revents = 0;
         if (poll(&p, 1, 1000) < 0 && errno != EINTR) {
-            sprintf(error, "%.*s", (int)(room - 1), "poll failed during the base backup");
-            ok = 0;
-            break;
+            sprintf(error, "poll failed during %.*s", (int)(room > 40 ? room - 40 : 1), what);
+            return 0;
         }
         before = u->pages_written;
-        if (!upstream_step(u, NULL, NULL, error, room)) {
-            ok = 0;
-            break;
-        }
+        if (!upstream_step(u, NULL, NULL, error, room)) return 0;
         if (u->pages_written != before || u->state == UP_DONE) quiet = now_seconds();
         else if (now_seconds() - quiet > 60.0) {
-            sprintf(error, "%.*s", (int)(room - 1), "the primary sent nothing for a minute during the base backup");
-            ok = 0;
-            break;
+            sprintf(error, "the primary sent nothing for a minute during %.*s", (int)(room > 60 ? room - 60 : 1), what);
+            return 0;
         }
+    }
+    return 1;
+}
+
+int upstream_identify(const upstream_conninfo_t *ci, char identity[17], unsigned long *serial, char *history,
+                      size_t history_room, char *error, size_t room)
+{
+    upstream_t *u;
+    int ok;
+    u = make(ci, 0, NULL, 2, error, room);
+    if (!u) return 0;
+    ok = run_blocking(u, "IDENTIFY_SYSTEM", error, room);
+    if (ok && strlen(u->history) >= history_room) {
+        sprintf(error, "%.*s", (int)(room - 1), "the server's history is too long");
+        ok = 0;
+    }
+    if (ok) {
+        memcpy(identity, u->primary, 17);
+        *serial = u->primary_serial;
+        memcpy(history, u->history, strlen(u->history) + 1);
+    }
+    upstream_close(u);
+    return ok;
+}
+
+int upstream_base_backup(const upstream_conninfo_t *ci, db_t *db, upstream_backup_t *b, char *error, size_t room)
+{
+    upstream_t *u;
+    int ok;
+    u = make(ci, 0, NULL, 1, error, room);
+    if (!u) return 0;
+    u->target = db;
+    if (b->since && strlen(b->since) == 16 && b->since_check && strlen(b->since_check) == 8 && b->since_kept &&
+        strlen(b->since_kept) == 8 && b->since_page) {
+        memcpy(u->since, b->since, 17);
+        memcpy(u->since_check, b->since_check, 9);
+        memcpy(u->since_kept, b->since_kept, 9);
+        u->since_page = b->since_page;
+    }
+    ok = run_blocking(u, "the base backup", error, room);
+    if (ok && db_store_truncate(db, u->backup_pages) != DB_OK) {
+        sprintf(error, "%.*s", (int)(room - 1), "cannot cut the base backup's store to the primary's pages");
+        ok = 0;
     }
     if (ok && db_store_written(db) != DB_OK) {
         sprintf(error, "%.*s", (int)(room - 1), "cannot sync the base backup's pages");
         ok = 0;
     }
-    if (ok && u->history[0] && db_adopt_history(db, u->history) != DB_OK) {
+    if (ok && db_adopt_history(db, u->history) != DB_OK) {
         sprintf(error, "%.*s", (int)(room - 1), "cannot write the base backup's history");
         ok = 0;
     }
     if (ok) {
-        memcpy(identity, u->primary, 17);
-        *serial = u->backup_serial;
-        *pages = u->backup_pages;
+        memcpy(b->identity, u->primary, 17);
+        memcpy(b->instance, u->backup_instance, 17);
+        b->serial = u->backup_serial;
+        b->pages = u->backup_pages;
+        b->first = u->backup_first;
     }
     upstream_close(u);
     return ok;

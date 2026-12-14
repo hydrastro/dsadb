@@ -1,4 +1,4 @@
-# DSA DB 1.14.0
+# DSA DB 1.15.0
 
 An embedded relational database in strict C89, built on
 [hydrastro/dsa](https://github.com/hydrastro/dsa): one library that keeps
@@ -70,6 +70,137 @@ benchmark guide](bench/network/README.md).
 
 ## Features
 
+### Monitoring, rewinding an old primary, and incremental base backups
+
+```sh
+# After a failover: the old primary, with commits its replica never got, cut back to the fork.
+dsadb --database /srv/main --rewind-from "host=east.lan user=dsadb password=secret"
+dsadb --database /srv/main --serve --replica-of "host=east.lan user=dsadb application_name=main"
+# A base backup brought up to date in place: only the pages written since travel.
+dsadb --base-backup /backups/nightly --replica-of "host=main.lan user=dsadb" --incremental
+```
+
+```sql
+GRANT pg_monitor TO exporter;           -- what postgres_exporter and pgwatch log in as
+SELECT xact_commit, xact_rollback, deadlocks, temp_bytes, sessions_killed FROM pg_stat_database;
+SELECT relname, seq_scan, idx_scan, n_live_tup, last_autovacuum, autovacuum_count FROM pg_stat_user_tables;
+SELECT indexrelname, idx_scan, last_idx_scan FROM pg_stat_user_indexes;
+SELECT wal_records, wal_bytes, wal_sync, wal_sync_time FROM pg_stat_wal;
+SELECT pg_database_size(current_database()), pg_postmaster_start_time(), txid_current();
+SELECT name, size FROM pg_ls_waldir();
+SELECT pg_stat_reset(); SELECT pg_stat_reset_shared('wal');
+```
+
+**Monitoring.** The statistics views that monitoring tools read have
+PostgreSQL 16's columns, and the engine keeps the counters behind them:
+
+- `pg_stat_database`: commits and rollbacks (statements outside a
+  transaction block count as one each), rows returned, fetched,
+  inserted, updated and deleted, deadlocks, replica conflicts, temporary
+  files and bytes (sorts and hashes that spill), and sessions with how
+  they ended (killed, fatal, abandoned in a transaction). The session,
+  active and idle-in-transaction times read 0 for now.
+  `pg_stat_database_conflicts` counts a replica's cancelled queries as
+  snapshot conflicts.
+- `pg_stat_user_tables` (and `_all_`, `_sys_`): sequential and index
+  scans, with the time of the last one, rows read, live and dead rows,
+  changes since the last ANALYZE and inserts since the last VACUUM,
+  manual and automatic VACUUM and ANALYZE with counts and times. A
+  store's own compaction counts as autovacuum, a replica's too.
+- `pg_stat_user_indexes` (and `_all_`): scans per index, the primary key's
+  included, and rows fetched through it. `pg_statio_*` answer with the
+  same counts, as hits (there is no buffer cache yet: every block read is
+  a hit).
+- `pg_stat_wal` (records, bytes, writes, syncs and their time) and
+  `pg_stat_bgwriter` (checkpoints, their time and pages).
+- `pg_replication_slots`, `pg_prepared_xacts` and `pg_stat_user_functions`
+  exist and are empty.
+- Functions: `pg_database_size`, `pg_postmaster_start_time`,
+  `pg_conf_load_time`, `txid_current`/`pg_current_xact_id` and their
+  `_if_assigned` forms, `pg_stat_reset`, `pg_stat_reset_shared` (`bgwriter`,
+  `checkpointer`, `wal`, `archiver`), `pg_stat_reset_single_table_counters`,
+  and `pg_ls_waldir()` (the log files, for the owner and `pg_monitor`).
+
+**Predefined roles.** PostgreSQL's fourteen: `pg_monitor` (holding
+`pg_read_all_settings`, `pg_read_all_stats` and `pg_stat_scan_tables`),
+`pg_read_all_data` and `pg_write_all_data` (SELECT, or INSERT, UPDATE
+and DELETE, on every table, and USAGE on every schema),
+`pg_signal_backend`, `pg_checkpoint`, `pg_database_owner` and the rest.
+`pg_stat_activity` shows another role's query as `<insufficient
+privilege>` unless the viewer is the owner, a member of that role or
+holds `pg_read_all_stats`. Names beginning `pg_` are reserved, and the
+predefined roles cannot be dropped (42939). The queries postgres_exporter
+runs by default all answer; the server tests run them as a `pg_monitor`
+member. The counters cost little. Against 1.14, pgbench with one client
+over twelve interleaved rounds ran TPC-B at 1.01x and select-only at
+0.98x, inside the rounds' spread of about 10%. The embedded benchmark
+again lost none of its 44 comparisons with SQLite; a durable one-row
+commit took 54 µs against SQLite WAL's 126 µs.
+
+**Rewinding an old primary** (`pg_rewind`'s job). After a replica is
+promoted, the old primary usually holds commits the replica never
+received, so it cannot follow it. `dsadb --database DIR --rewind-from
+CONNINFO`, with the old primary stopped, asks the new primary for its
+identity and history (`IDENTIFY_SYSTEM`) and finds where that history
+left this store's (`dsadb.history`). It replays the store up to that
+serial, cuts the log at the end of that commit (the page holding it
+rewritten shorter, the pages after it dropped, one sync), and takes the
+new primary's identity and history. Started with `--replica-of`, it then
+streams. The commits past the fork are gone from the store; they remain
+in the old history's archive, if it had one. A store already on that
+history, or behind the fork, only takes the history; a second run finds
+nothing to do. Unlike `pg_rewind`, it needs no `wal_log_hints` and copies
+nothing, because the store is itself the log. But a store compacted
+after the fork (VACUUM, or its own compaction) no longer holds the
+commits before it separately. It is refused with that reason, as is a
+store of an unrelated history, and must be made again from a base
+backup. A replica turned away for having changes past the fork now says
+so and names `--rewind-from`.
+
+**Incremental base backups.** A live store only grows at its end between
+compactions. A store that a base backup is taken from or written into
+gets an instance name (`dsadb.instance`), renewed whenever its pages are
+rewritten in any other way: a compaction, a rewind, a base backup copied
+or refreshed into it. `backup_label` records
+the source's instance and the backup's own (`source`, `store`), and the
+first page the last refresh copied (`first`). With `--incremental`,
+`--base-backup` refreshes a directory that holds a base backup. When
+neither instance has changed, and page 0 and the last page kept are
+alike on both, only the pages from the label's last page on are copied;
+then the copy is cut to the source's length and synced. Over the
+network the client sends `BASE_BACKUP INCREMENTAL instance page check
+kept` (the two pages' checksums) and the server, which compares, answers
+with the first page it sends. Otherwise every page is
+copied, as is a directory with no backup yet. In the tests, a 155-page
+backup was refreshed by copying 1 page. A backup that was started and
+changed on its own is brought back to its source. An interrupted refresh
+leaves the directory marked (`dsadb.restoring`) under a new instance,
+so the next run copies everything. PostgreSQL 17 instead writes each
+incremental backup to a new directory, to be combined with
+`pg_combinebackup`. Here the backup is updated in place, so keep a copy
+(`cp -r`) to hold an older one for point-in-time recovery.
+
+**Smaller things.**
+- In the server's sessions, `LIKE` and `ILIKE` without `ESCAPE` take a
+  backslash as their escape, as PostgreSQL's do, so `'a\_%'` matches a
+  literal underscore. `ESCAPE ''` turns escaping off, and a pattern that
+  ends in the escape fails with 22025. Django's and Rails' escaped
+  `contains` and `startswith` patterns rely on this. Embedded use keeps
+  the standard's rule, with no default escape (`db_session_set_like_backslash`
+  chooses per session). Index ranges, the fast filters and parameters
+  all follow the session's rule.
+- A `TIMESTAMP WITH TIME ZONE` compared with, or subtracted from, a
+  `TIMESTAMP` or `DATE` reads the zoneless value in the session's time
+  zone, as PostgreSQL does (`now() - pg_postmaster_start_time()`). Date-only
+  literals take a zone: `'1970-01-01Z'`, `'1970-01-01+02'`,
+  `'1970-01-01 Europe/Rome'`.
+- Two-phase commit answers as PostgreSQL does in its default configuration
+  (`max_prepared_transactions` 0): `PREPARE TRANSACTION` fails with
+  55000, `prepared transactions are disabled`, and `COMMIT PREPARED` and
+  `ROLLBACK PREPARED` find no such transaction (42704). Transaction
+  managers thus get PostgreSQL's errors. Prepared transactions that
+  survive a restart are not implemented yet.
+
 ### Replication, hot standbys and point-in-time recovery
 
 ```sh
@@ -111,6 +242,8 @@ everything here is built on those records:
   store's identity and writes `backup_label`. A server answers queries
   while a backup runs; the copy is written through its own log in runs of
   1024 pages, and a half-restored directory refuses to open.
+  `--incremental` refreshes an earlier backup in place with the pages
+  written since (see above).
 - **Point-in-time recovery.** `--recover-from ARCHIVE` applies the archive
   to a backup up to `--recovery-target-time`, up to
   `--recovery-target-serial`, or to the archive's end, with
@@ -162,7 +295,8 @@ everything here is built on those records:
     server's memory or archive, reading the old history's directory up to
     the fork, then the new one's.
   - A replica that already has changes past the fork (from the old
-    primary) is refused and must be made again.
+    primary) is refused. `dsadb --rewind-from` cuts it back to the fork
+    (see above), or it is made again.
   With `--archive`, the new history goes into its own directory. Replicas
   report `in_hot_standby` and `transaction_read_only`, at login and when
   promoted. So libpq's `host=a,b target_session_attrs=read-write` (or

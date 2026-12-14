@@ -707,6 +707,59 @@ static const db_info_field_t pg_stats_fields[] = {
     {"n_distinct", D}, {"most_common_vals", T}, {"most_common_freqs", T}, {"histogram_bounds", T},
     {"correlation", D}, {"most_common_elems", T}, {"most_common_elem_freqs", T}, {"elem_count_histogram", T}
 };
+/* The statistics views of PostgreSQL 16 that monitoring tools read
+ * (postgres_exporter, pgwatch, Datadog's): the engine's counters
+ * (monitor.c) under PostgreSQL's names. */
+#define Z DB_TIMESTAMP_TZ
+static const db_info_field_t pg_stat_database_fields[] = {
+    {"datid", I}, {"datname", T}, {"numbackends", I}, {"xact_commit", L}, {"xact_rollback", L},
+    {"blks_read", L}, {"blks_hit", L}, {"tup_returned", L}, {"tup_fetched", L}, {"tup_inserted", L},
+    {"tup_updated", L}, {"tup_deleted", L}, {"conflicts", L}, {"temp_files", L}, {"temp_bytes", L},
+    {"deadlocks", L}, {"checksum_failures", L}, {"checksum_last_failure", Z}, {"blk_read_time", D},
+    {"blk_write_time", D}, {"session_time", D}, {"active_time", D}, {"idle_in_transaction_time", D},
+    {"sessions", L}, {"sessions_abandoned", L}, {"sessions_fatal", L}, {"sessions_killed", L}, {"stats_reset", Z}
+};
+static const db_info_field_t pg_stat_database_conflicts_fields[] = {
+    {"datid", I}, {"datname", T}, {"confl_tablespace", L}, {"confl_lock", L}, {"confl_snapshot", L},
+    {"confl_bufferpin", L}, {"confl_deadlock", L}, {"confl_active_logicalslot", L}
+};
+static const db_info_field_t pg_stat_bgwriter_fields[] = {
+    {"checkpoints_timed", L}, {"checkpoints_req", L}, {"checkpoint_write_time", D}, {"checkpoint_sync_time", D},
+    {"buffers_checkpoint", L}, {"buffers_clean", L}, {"maxwritten_clean", L}, {"buffers_backend", L},
+    {"buffers_backend_fsync", L}, {"buffers_alloc", L}, {"stats_reset", Z}
+};
+static const db_info_field_t pg_stat_wal_fields[] = {
+    {"wal_records", L}, {"wal_fpi", L}, {"wal_bytes", L}, {"wal_buffers_full", L}, {"wal_write", L},
+    {"wal_sync", L}, {"wal_write_time", D}, {"wal_sync_time", D}, {"stats_reset", Z}
+};
+static const db_info_field_t pg_stat_indexes_fields[] = {
+    {"relid", I}, {"indexrelid", I}, {"schemaname", T}, {"relname", T}, {"indexrelname", T}, {"idx_scan", L},
+    {"last_idx_scan", Z}, {"idx_tup_read", L}, {"idx_tup_fetch", L}
+};
+static const db_info_field_t pg_statio_tables_fields[] = {
+    {"relid", I}, {"schemaname", T}, {"relname", T}, {"heap_blks_read", L}, {"heap_blks_hit", L},
+    {"idx_blks_read", L}, {"idx_blks_hit", L}, {"toast_blks_read", L}, {"toast_blks_hit", L},
+    {"tidx_blks_read", L}, {"tidx_blks_hit", L}
+};
+static const db_info_field_t pg_statio_indexes_fields[] = {
+    {"relid", I}, {"indexrelid", I}, {"schemaname", T}, {"relname", T}, {"indexrelname", T},
+    {"idx_blks_read", L}, {"idx_blks_hit", L}
+};
+static const db_info_field_t pg_replication_slots_fields[] = {
+    {"slot_name", T}, {"plugin", T}, {"slot_type", T}, {"datoid", I}, {"database", T}, {"temporary", B},
+    {"active", B}, {"active_pid", I}, {"xmin", I}, {"catalog_xmin", I}, {"restart_lsn", T},
+    {"confirmed_flush_lsn", T}, {"wal_status", T}, {"safe_wal_size", L}, {"two_phase", B}, {"conflicting", B}
+};
+static const db_info_field_t pg_prepared_xacts_fields[] = {
+    {"transaction", L}, {"gid", T}, {"prepared", Z}, {"owner", T}, {"database", T}
+};
+static const db_info_field_t pg_ls_waldir_fields[] = {
+    {"name", T}, {"size", L}, {"modification", DB_TIMESTAMP_TZ}
+};
+static const db_info_field_t pg_stat_user_functions_fields[] = {
+    {"funcid", I}, {"schemaname", T}, {"funcname", T}, {"calls", L}, {"total_time", D}, {"self_time", D}
+};
+#undef Z
 static const db_info_field_t pg_sequences[] = {
     {"schemaname", T}, {"sequencename", T}, {"sequenceowner", T}, {"data_type", T}, {"start_value", L},
     {"min_value", L}, {"max_value", L}, {"increment_by", L}, {"cycle", B}, {"cache_size", L}, {"last_value", L}
@@ -738,7 +791,21 @@ static const struct {
     R("pg_matviews", INFO_PG_MATVIEWS, pg_matviews), R("pg_sequences", INFO_PG_SEQUENCES, pg_sequences),
     R("pg_stat_statements", INFO_PG_STAT_STATEMENTS, pg_stat_statements),
     R("dsadb_indexes", INFO_DSADB_INDEXES, dsadb_indexes), R("dsadb_structures", INFO_DSADB_STRUCTURES, dsadb_structures),
-    R("pg_stats", INFO_PG_STATS, pg_stats_fields)
+    R("pg_stats", INFO_PG_STATS, pg_stats_fields),
+    R("pg_stat_database", INFO_PG_STAT_DATABASE, pg_stat_database_fields),
+    R("pg_stat_database_conflicts", INFO_PG_STAT_DATABASE_CONFLICTS, pg_stat_database_conflicts_fields),
+    R("pg_stat_bgwriter", INFO_PG_STAT_BGWRITER, pg_stat_bgwriter_fields),
+    R("pg_stat_wal", INFO_PG_STAT_WAL, pg_stat_wal_fields),
+    R("pg_stat_user_indexes", INFO_PG_STAT_INDEXES, pg_stat_indexes_fields),
+    R("pg_stat_all_indexes", INFO_PG_STAT_INDEXES, pg_stat_indexes_fields),
+    R("pg_statio_user_tables", INFO_PG_STATIO_TABLES, pg_statio_tables_fields),
+    R("pg_statio_all_tables", INFO_PG_STATIO_TABLES, pg_statio_tables_fields),
+    R("pg_statio_user_indexes", INFO_PG_STATIO_INDEXES, pg_statio_indexes_fields),
+    R("pg_statio_all_indexes", INFO_PG_STATIO_INDEXES, pg_statio_indexes_fields),
+    R("pg_replication_slots", INFO_PG_REPLICATION_SLOTS, pg_replication_slots_fields),
+    R("pg_prepared_xacts", INFO_PG_PREPARED_XACTS, pg_prepared_xacts_fields),
+    R("pg_stat_user_functions", INFO_PG_STAT_USER_FUNCTIONS, pg_stat_user_functions_fields),
+    R("dsadb_wal_files", INFO_PG_LS_WALDIR, pg_ls_waldir_fields)
 #undef R
 };
 #define RELATION_COUNT (sizeof(relations) / sizeof(relations[0]))
@@ -1451,6 +1518,191 @@ static db_status_t sequence_value(db_t *db, const db_value_t *n, db_value_t *out
     return DB_OK;
 }
 
+static db_value_t stamp(double seconds)
+{
+    db_value_t v;
+    db_value_clear(&v);
+    if (seconds > 0 && db_temporal_from_seconds(seconds, &v.u.temporal)) v.type = DB_TIMESTAMP_TZ;
+    return v;
+}
+
+static db_value_t counter(double n)
+{
+    return bigint(n < 0 ? 0 : n > 9.0e18 ? 0 : (long)n);
+}
+
+typedef struct wal_walk {
+    db_t *db;
+    db_table_t *view;
+} wal_walk_t;
+
+static db_status_t wal_file_row(void *user, const char *name, double size, double time)
+{
+    wal_walk_t *w;
+    db_value_t v[3];
+    w = (wal_walk_t *)user;
+    v[0] = text(name);
+    v[1] = bigint((long)size);
+    v[2] = stamp(time);
+    return db_info_append(w->db, w->view, v);
+}
+
+/* The statistics views (monitor.c's counters). */
+static db_status_t monitor_rows(db_t *db, db_table_t *view)
+{
+    db_value_t v[28];
+    db_status_t status;
+    walk_t w;
+    relation_t r;
+    char schema[64];
+    double returned, fetched, inserted, updated, deleted;
+    size_t cursor;
+    const void *key;
+    void *value;
+    status = DB_OK;
+    returned = fetched = inserted = updated = deleted = 0;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        const db_table_t *t;
+        t = *(db_table_t **)value;
+        if (t->info) continue;
+        returned += (double)t->stat_scanned;
+        fetched += (double)t->stat_index_fetched;
+        inserted += (double)t->stat_inserted;
+        updated += (double)t->stat_updated;
+        deleted += (double)t->stat_deleted;
+    }
+    switch (view->info) {
+    case INFO_PG_STAT_DATABASE: {
+        long backends;
+        nulls(v, 28);
+        backends = 1;
+        if (db->activity) {
+            db_activity_t a;
+            for (backends = 0; ; backends++) {
+                memset(&a, 0, sizeof(a));
+                if (!db->activity(db->activity_user, (size_t)backends, &a)) break;
+            }
+        }
+        v[0] = integer(16384);
+        v[1] = text("dsadb");
+        v[2] = integer(backends);
+        v[3] = counter((double)db->stat_commits);
+        v[4] = counter((double)db->stat_rollbacks);
+        /* Rows are resident: every read is a hit. */
+        v[5] = counter(0);
+        v[6] = counter(returned + fetched);
+        v[7] = counter(returned);
+        v[8] = counter(fetched);
+        v[9] = counter(inserted);
+        v[10] = counter(updated);
+        v[11] = counter(deleted);
+        v[12] = counter((double)db->stat_conflicts);
+        v[13] = counter((double)db->stat_temp_files);
+        v[14] = counter(db->stat_temp_bytes);
+        v[15] = counter((double)db->stat_deadlocks);
+        v[16] = counter(0);
+        v[18] = v[19] = v[20] = v[21] = v[22] = real(0);
+        v[23] = counter((double)db->stat_sessions);
+        v[24] = counter((double)db->stat_sessions_abandoned);
+        v[25] = counter((double)db->stat_sessions_fatal);
+        v[26] = counter((double)db->stat_sessions_killed);
+        v[27] = stamp(db->stat_reset_time);
+        return db_info_append(db, view, v);
+    }
+    case INFO_PG_STAT_DATABASE_CONFLICTS:
+        nulls(v, 8);
+        v[0] = integer(16384);
+        v[1] = text("dsadb");
+        v[2] = v[3] = v[5] = v[6] = v[7] = counter(0);
+        v[4] = counter((double)db->stat_conflicts);
+        return db_info_append(db, view, v);
+    case INFO_PG_STAT_BGWRITER:
+        nulls(v, 11);
+        v[0] = counter(0);
+        v[1] = counter((double)db->stat_checkpoints);
+        v[2] = real(db->stat_checkpoint_ms);
+        v[3] = real(0);
+        v[4] = counter((double)db->stat_checkpoint_pages);
+        v[5] = v[6] = v[8] = v[9] = counter(0);
+        v[7] = counter((double)db->stat_wal_writes);
+        v[10] = stamp(db->stat_shared_reset_time);
+        return db_info_append(db, view, v);
+    case INFO_PG_STAT_WAL:
+        nulls(v, 9);
+        v[0] = counter((double)db->stat_wal_records);
+        v[1] = counter(0);
+        v[2] = counter(db->stat_wal_bytes);
+        v[3] = counter(0);
+        v[4] = counter((double)db->stat_wal_writes);
+        v[5] = counter((double)db->stat_wal_syncs);
+        v[6] = real(0);
+        v[7] = real(db->stat_wal_sync_ms);
+        v[8] = stamp(db->stat_shared_reset_time);
+        return db_info_append(db, view, v);
+    case INFO_PG_STATIO_TABLES:
+        memset(&w, 0, sizeof(w));
+        while (status == DB_OK && relation_next(db, &w, &r)) {
+            if (r.kind != 'r' && r.kind != 'm') continue;
+            nulls(v, 11);
+            v[0] = integer(r.oid);
+            v[1] = schema_text(r.table->name, schema);
+            v[2] = text(db_bare_name(r.table->name));
+            v[3] = counter(0);
+            v[4] = counter((double)r.table->stat_scanned + (double)r.table->stat_index_fetched);
+            v[5] = counter(0);
+            v[6] = counter((double)r.table->stat_index_scans);
+            status = db_info_append(db, view, v);
+        }
+        return status;
+    case INFO_PG_STAT_INDEXES: case INFO_PG_STATIO_INDEXES:
+        memset(&w, 0, sizeof(w));
+        while (status == DB_OK && relation_next(db, &w, &r)) {
+            unsigned long scans;
+            double last;
+            if (r.kind != 'i') continue;
+            if (r.ix) {
+                scans = r.ix->stat_scans;
+                last = r.ix->stat_last_scan;
+            } else if (r.u) {
+                scans = r.u->stat_scans;
+                last = r.u->stat_last_scan;
+            } else {
+                scans = r.table->stat_pk_scans;
+                last = r.table->stat_last_pk_scan;
+            }
+            nulls(v, 9);
+            v[0] = integer(r.table_oid);
+            v[1] = integer(r.oid);
+            v[2] = schema_text(r.table->name, schema);
+            v[3] = text(db_bare_name(r.table->name));
+            v[4] = text(r.index_name);
+            if (view->info == INFO_PG_STAT_INDEXES) {
+                v[5] = counter((double)scans);
+                v[6] = stamp(last);
+                v[7] = v[8] = counter((double)scans);
+            } else {
+                v[5] = counter(0);
+                v[6] = counter((double)scans);
+            }
+            status = db_info_append(db, view, v);
+        }
+        return status;
+    case INFO_PG_LS_WALDIR: {
+        wal_walk_t walk;
+        if (!db_is_owner_user(db_current_user(db)) && !db_session_holds(db, "pg_monitor"))
+            return db_fail_state(db, "42501", DB_DENIED, 0, "permission denied for function pg_ls_waldir");
+        walk.db = db;
+        walk.view = view;
+        return db_wal_files(db, wal_file_row, &walk);
+    }
+    default:
+        /* Replication slots, prepared transactions (none kept yet) and
+         * functions' timings (track_functions is none): no rows. */
+        return DB_OK;
+    }
+}
+
 db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
 {
     db_value_t v[33];
@@ -1461,6 +1713,11 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
     char schema[64];
     status = DB_OK;
     switch (view->info) {
+    case INFO_PG_STAT_DATABASE: case INFO_PG_STAT_DATABASE_CONFLICTS: case INFO_PG_STAT_BGWRITER:
+    case INFO_PG_STAT_WAL: case INFO_PG_STAT_INDEXES: case INFO_PG_STATIO_TABLES: case INFO_PG_STATIO_INDEXES:
+    case INFO_PG_REPLICATION_SLOTS: case INFO_PG_PREPARED_XACTS: case INFO_PG_STAT_USER_FUNCTIONS:
+    case INFO_PG_STAT_SYS_TABLES: case INFO_PG_LS_WALDIR:
+        return monitor_rows(db, view);
     case INFO_PG_CLASS: return class_rows(db, view);
     case INFO_PG_ATTRIBUTE: return attribute_rows(db, view);
     case INFO_PG_TYPE: return type_rows(db, view);
@@ -1879,6 +2136,16 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"pg_is_wal_replay_paused", PGF_REPLAY_PAUSED, 0, 0, DB_BOOLEAN},
     {"pg_get_wal_replay_pause_state", PGF_REPLAY_PAUSE_STATE, 0, 0, DB_TEXT},
     {"pg_reload_conf", PGF_RELOAD_CONF, 0, 0, DB_BOOLEAN},
+    {"pg_database_size", PGF_DATABASE_SIZE, 1, 1, DB_BIGINT},
+    {"pg_postmaster_start_time", PGF_START_TIME, 0, 0, DB_TIMESTAMP_TZ},
+    {"pg_conf_load_time", PGF_START_TIME, 0, 0, DB_TIMESTAMP_TZ},
+    {"txid_current", PGF_TXID_CURRENT, 0, 0, DB_BIGINT},
+    {"pg_current_xact_id", PGF_TXID_CURRENT, 0, 0, DB_BIGINT},
+    {"txid_current_if_assigned", PGF_TXID_IF_ASSIGNED, 0, 0, DB_BIGINT},
+    {"pg_current_xact_id_if_assigned", PGF_TXID_IF_ASSIGNED, 0, 0, DB_BIGINT},
+    {"pg_stat_reset", PGF_STAT_RESET, 0, 0, DB_TEXT},
+    {"pg_stat_reset_shared", PGF_STAT_RESET_SHARED, 1, 1, DB_TEXT},
+    {"pg_stat_reset_single_table_counters", PGF_STAT_RESET_TABLE, 1, 1, DB_TEXT},
     {"pg_terminate_backend", PGF_TERMINATE_BACKEND, 1, 2, DB_BOOLEAN},
     {"dsadb_regclass", PGF_REGCLASS, 1, 1, DB_TEXT}, {"dsadb_regtype", PGF_REGTYPE, 1, 1, DB_TEXT},
     {"dsadb_regnamespace", PGF_REGNAMESPACE, 1, 1, DB_TEXT}, {"dsadb_regrole", PGF_REGROLE, 1, 1, DB_TEXT},
@@ -2208,6 +2475,47 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
         out->type = DB_BOOLEAN;
         out->u.basic.integer = db->replay_paused;
         return DB_OK;
+    case PGF_DATABASE_SIZE: {
+        double bytes;
+        db_status_t status;
+        status = db_database_size(db, &bytes);
+        if (status != DB_OK) return status;
+        *out = bigint((long)bytes);
+        return DB_OK;
+    }
+    case PGF_START_TIME:
+        *out = stamp(db->open_time);
+        return DB_OK;
+    case PGF_TXID_CURRENT: case PGF_TXID_IF_ASSIGNED: {
+        unsigned long xid;
+        xid = db_stat_xid(db, code == PGF_TXID_CURRENT);
+        if (!xid) return DB_OK;
+        *out = bigint((long)xid);
+        return DB_OK;
+    }
+    case PGF_STAT_RESET: case PGF_STAT_RESET_SHARED: case PGF_STAT_RESET_TABLE: {
+        int target;
+        if (!db_is_owner_user(db_current_user(db)))
+            return db_fail_state(db, "42501", DB_DENIED, 0, "permission denied to reset statistics");
+        target = 0;
+        if (code == PGF_STAT_RESET_TABLE) {
+            if (relation_by_oid(db, oid, &r) && r.kind != 'i') db_stat_reset(db, 0, r.table);
+            return DB_OK;
+        }
+        if (code == PGF_STAT_RESET_SHARED) {
+            const char *t;
+            if (args[0].type != DB_TEXT) return DB_OK;
+            t = args[0].u.basic.text.data;
+            if (!strcmp(t, "bgwriter") || !strcmp(t, "checkpointer")) target = 1;
+            else if (!strcmp(t, "wal")) target = 2;
+            else if (!strcmp(t, "archiver")) target = 3;
+            else if (strcmp(t, "io") && strcmp(t, "recovery_prefetch") && strcmp(t, "slru"))
+                return db_fail_state(db, "22023", DB_RANGE, 0, "unrecognized reset target");
+            else return DB_OK;
+        }
+        db_stat_reset(db, target, NULL);
+        return DB_OK;
+    }
     case PGF_RELOAD_CONF:
         /* ALTER SYSTEM's values apply at once: nothing to reload. */
         db_value_clear(out);

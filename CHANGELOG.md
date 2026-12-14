@@ -1,3 +1,82 @@
+# 1.15.0 — Monitoring views, rewinding an old primary, incremental base backups
+
+- Monitoring (`src/monitor.c`): the counters behind PostgreSQL 16's
+  statistics views, kept by the engine and the server.
+  - `pg_stat_database` (28 columns): commits and rollbacks (autocommit
+    statements count; an error while fetching makes it a rollback), rows
+    returned, fetched, inserted, updated and deleted, deadlocks, conflicts,
+    temporary files and bytes, sessions and how they ended (the session
+    times read 0). `pg_stat_database_conflicts` counts a replica's
+    cancellations as snapshot conflicts.
+  - `pg_stat_user_tables`, `pg_stat_all_tables` and `pg_stat_sys_tables`
+    with all 26 columns: sequential, index and primary-key scans with
+    their last times, changes since ANALYZE, inserts since VACUUM, and
+    VACUUM/ANALYZE counts and times (compaction counts as autovacuum).
+  - `pg_stat_user_indexes`/`_all_indexes` (scans and rows fetched per
+    index, the primary key included), `pg_statio_user_tables`,
+    `_all_tables`, `pg_statio_user_indexes`, `_all_indexes`.
+  - `pg_stat_wal` (records, bytes, writes, syncs, sync time) and
+    `pg_stat_bgwriter` (checkpoints, their time and pages).
+  - Empty `pg_replication_slots`, `pg_prepared_xacts`,
+    `pg_stat_user_functions`.
+  - Functions: `pg_database_size`, `pg_postmaster_start_time`,
+    `pg_conf_load_time`, `txid_current`, `pg_current_xact_id`,
+    `txid_current_if_assigned`, `pg_current_xact_id_if_assigned`,
+    `pg_stat_reset`, `pg_stat_reset_shared`,
+    `pg_stat_reset_single_table_counters` (the owner's), `pg_ls_waldir()`.
+  - Embedded: `db_note_event` (`DB_EVENT_DEADLOCK`, `_CONFLICT`,
+    `_SESSION`, `_KILLED`, `_FATAL`, `_ABANDONED`) for a host that runs
+    sessions.
+  - Reads are counted once a statement has run, so a plan found stale
+    (an index dropped since it was prepared) touches nothing freed.
+  - Cost: pgbench against 1.14 (one client, twelve interleaved rounds)
+    gave TPC-B 1.01x and select-only 0.98x, within the rounds' spread;
+    the embedded benchmark had no losses in 44 comparisons with SQLite.
+- PostgreSQL's fourteen predefined roles, made in every role catalog:
+  `pg_monitor` holds `pg_read_all_settings`, `pg_read_all_stats` and
+  `pg_stat_scan_tables`. `pg_read_all_data` and `pg_write_all_data` grant
+  their privileges on every table and schema, inherited as PostgreSQL
+  does. They cannot be dropped (42939), and `pg_` names are reserved.
+  `pg_stat_activity` hides other roles' queries from those without
+  `pg_read_all_stats` or membership. postgres_exporter's default queries
+  all run (tested as a `pg_monitor` member).
+- `dsadb --database DIR --rewind-from CONNINFO` (`db_open_live_rewound`):
+  an old primary is cut back to the serial where the promoted server's
+  history left it and takes that history, then follows it as a replica.
+  `IDENTIFY_SYSTEM` alone (`upstream_identify`) gives the history. The
+  log is cut in place: one page rewritten shorter, the rest truncated
+  through the WAL store, one sync. Refused for a store compacted after
+  the fork or of an unrelated history; the replica's refusal names it.
+- Incremental base backups: `--base-backup DIR --incremental`, from a
+  server or a local directory (`db_backup_refresh`).
+  - A store a base backup reads or writes gets an instance name
+    (`dsadb.instance`, `db_store_instance`), renewed by a compaction, a
+    rewind, or a copy or refresh into it.
+  - `backup_label` gains `source`, `store` and `first`
+    (`db_backup_label_read`, `db_backup_label_write`).
+  - While both instances hold, and page 0 and the last page kept are
+    alike, only the pages from the label's last on are copied
+    (`BASE_BACKUP INCREMENTAL instance page check kept`; the reply's
+    `first` column), and the copy is cut to the source's length
+    (`db_store_truncate`). Otherwise the whole store is copied again.
+  - A refresh opens the backup without reading its rows
+    (`db_open_live_store`, `db_store_refresh_begin`); an interrupted one
+    leaves it marked, under a new instance.
+- LIKE and ILIKE without ESCAPE escape with a backslash in the server's
+  sessions, as PostgreSQL's do (`db_session_set_like_backslash`; the
+  embedded default stays the standard's, with no escape). `ESCAPE ''`
+  turns escaping off there, and a pattern ending in its escape fails
+  with 22025. Patterns holding a backslash leave the fast LIKE filters
+  for the interpreter, and index ranges read the session's escape.
+- Time zones: TIMESTAMP WITH TIME ZONE compared with or subtracted from
+  TIMESTAMP or DATE reads the other in the session's zone (an interval
+  for subtraction), as PostgreSQL does; date-only TIMESTAMP literals, with
+  or without a zone (`'1970-01-01Z'`).
+- `PREPARE TRANSACTION` fails with 55000 (`prepared transactions are
+  disabled`), `COMMIT PREPARED`/`ROLLBACK PREPARED` with 42704, and
+  `max_prepared_transactions` reads 0: PostgreSQL's default configuration.
+  A prepared statement may still be named `transaction`.
+
 # 1.14.0 — Streaming replication, synchronous standbys, archiving and point-in-time recovery
 
 - The change stream (`src/stream.c`): every commit, sequence state and

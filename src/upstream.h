@@ -19,12 +19,28 @@ int upstream_parse(const char *conninfo, upstream_conninfo_t *out, char *error, 
 /* The conninfo without its password, for pg_stat_wal_receiver. */
 void upstream_describe(const upstream_conninfo_t *ci, char *out, size_t room);
 
-/* A base backup into db, an empty live store: its pages written and
- * synced; the primary's identity and serial. Blocking. 1, or 0 with an
- * error. */
-int upstream_base_backup(const upstream_conninfo_t *ci, db_t *db, char identity[17], unsigned long *serial,
-                         unsigned long *pages, char *error, size_t room);
+/* A base backup's request and outcome. since (NULL: a new one) asks for a
+ * refresh: the source instance in the backup's label, its last page,
+ * and the last 4 bytes (hexadecimal) of the backup's page 0 and of the
+ * page before that last one. */
+typedef struct upstream_backup {
+    const char *since, *since_check, *since_kept;
+    unsigned long since_page;
+    char identity[17], instance[17]; /* The primary's history and store instance. */
+    unsigned long serial, pages;
+    unsigned long first;            /* The first page sent: 0 for all of them. */
+} upstream_backup_t;
+/* A base backup into db, a live store: an empty one, or a backup being
+ * refreshed (db_store_refresh_begin); its pages written, cut to the
+ * primary's count and synced, its history adopted. Blocking. 1, or 0 with
+ * an error. */
+int upstream_base_backup(const upstream_conninfo_t *ci, db_t *db, upstream_backup_t *backup, char *error,
+                         size_t room);
 
+/* IDENTIFY_SYSTEM alone (dsadb --rewind-from): the server's identity, its
+ * serial and its history text. Blocking. 1, or 0 with an error. */
+int upstream_identify(const upstream_conninfo_t *ci, char identity[17], unsigned long *serial, char *history,
+                      size_t history_room, char *error, size_t room);
 typedef struct upstream upstream_t;
 /* Streaming from serial from on, the primary's identity checked against
  * identity: a connection started (non-blocking), its handshake driven by

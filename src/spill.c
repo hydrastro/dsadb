@@ -36,6 +36,7 @@ static db_status_t new_tape(db_stmt_t *s, FILE **out)
     char *path;
     size_t n;
     int fd, rc;
+    db_stat_temp_file(s->db, 0);
     if (!s->temp_directory) {
         *out = tmpfile();
         return *out ? DB_OK : io_error(s);
@@ -89,7 +90,12 @@ void db_sort_close(db_stmt_t *s)
     s->run_room = 0;
     if (!s->spill) return;
     for (i = 0; i < 4; i++)
-        if (s->spill->tape[i]) fclose(s->spill->tape[i]);
+        if (s->spill->tape[i]) {
+            long size;
+            size = ftell(s->spill->tape[i]);
+            if (size > 0) s->db->stat_temp_bytes += (double)size;
+            fclose(s->spill->tape[i]);
+        }
     db_free(s->db, s->spill);
     s->spill = NULL;
 }
@@ -606,6 +612,9 @@ static db_status_t merge_pass(db_stmt_t *s, db_value_t *cells)
         written++;
     }
     for (i = p->base; i < p->base + 2; i++) {
+        long size;
+        size = ftell(p->tape[i]);
+        if (size > 0) s->db->stat_temp_bytes += (double)size;
         fclose(p->tape[i]);
         p->tape[i] = NULL;
     }

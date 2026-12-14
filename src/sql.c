@@ -2080,7 +2080,6 @@ static int compat_call(parser_t *p, db_expr_t *expr)
         { "has_table_privilege", 2, "(\"$1\" IS NOT NULL AND \"$2\" IS NOT NULL)" },
         { "has_schema_privilege", 2, "(\"$1\" IS NOT NULL AND \"$2\" IS NOT NULL)" },
         { "has_database_privilege", 2, "(\"$1\" IS NOT NULL AND \"$2\" IS NOT NULL)" },
-        { "pg_postmaster_start_time", 0, "CURRENT_TIMESTAMP" },
         { "inet_server_addr", 0, "CAST(NULL AS VARCHAR)" }, { "inet_server_port", 0, "CAST(NULL AS INTEGER)" },
         { "curdate", 0, "CURRENT_DATE" },
         { "curtime", 0, "LOCALTIME" },
@@ -13438,6 +13437,41 @@ static void pivot_source(parser_t *p)
     s->alias = alias;
 }
 
+/* pg_ls_waldir() in FROM: the log's files, a catalog relation's rows. */
+static int waldir_follows(parser_t *p)
+{
+    return keyword(p, "pg_ls_waldir") && !p->quoted && followed_by(p, TK_LPAREN, NULL);
+}
+
+static db_derived_t *waldir_source(parser_t *p, char **alias)
+{
+    static const char text[] = "(SELECT name, size, modification FROM pg_catalog.dsadb_wal_files)";
+    parser_t q;
+    db_derived_t *d;
+    char *names[DB_MAX_COLUMNS];
+    size_t n;
+    advance(p);
+    expect(p, TK_LPAREN);
+    expect(p, TK_RPAREN);
+    if (p->status != DB_OK) return NULL;
+    q = *p;
+    q.sql = text;
+    q.size = sizeof(text) - 1;
+    q.position = 0;
+    advance(&q);
+    expect(&q, TK_LPAREN);
+    d = q.status == DB_OK ? child_source(&q, 0) : NULL;
+    p->status = q.status;
+    p->queries = q.queries;
+    if (!d) return NULL;
+    *alias = table_alias(p);
+    n = derived_names(p, names);
+    if (p->status != DB_OK) return NULL;
+    if (!*alias) *alias = "pg_ls_waldir";
+    p->status = db_derived_schema(d, *alias, names, n);
+    return p->status == DB_OK ? d : NULL;
+}
+
 static void from_clause(parser_t *p)
 {
     db_stmt_t *s;
@@ -13469,6 +13503,11 @@ static void from_clause(parser_t *p)
             if (p->status != DB_OK) return;
             s->table_name = s->alias;
             if (!s->left_derived->correlated) s->left_refs = NULL;
+        } else if (waldir_follows(p)) {
+            s->left_derived = waldir_source(p, &s->alias);
+            if (p->status != DB_OK) return;
+            s->table_name = s->alias;
+            s->left_refs = NULL;
         } else if (unnest_follows(p) || p->token == TK_LPAREN) {
             /* A derived table reads no other FROM item here, but may read
              * the queries around this one. */
@@ -13616,6 +13655,10 @@ static void from_clause(parser_t *p)
                 join.lateral_stale = 1;
                 join.enclosing = closed;
             } else join.lateral_refs = NULL;
+        } else if (waldir_follows(p)) {
+            join.derived = waldir_source(p, &join.alias);
+            if (p->status != DB_OK) return;
+            join.name = join.alias;
         } else if ((keyword(p, "generate_series") || keyword(p, "generate_dates") ||
                     (p->token == TK_NAME && !p->quoted && !strncmp(p->sql + p->start, "pg_", 3) &&
                      p->end - p->start < 64 && pg_function_named(p))) && !p->quoted &&
@@ -15778,6 +15821,30 @@ static void transaction_modes(parser_t *p)
     }
 }
 
+/* PREPARE TRANSACTION 'gid', COMMIT PREPARED 'gid', ROLLBACK PREPARED
+ * 'gid': the word after this one is TRANSACTION or PREPARED, and a string
+ * follows it. */
+static int prepared_follows(const parser_t *p)
+{
+    parser_t look;
+    look = *p;
+    advance(&look);
+    if (!keyword(&look, keyword(p, "prepare") ? "transaction" : "prepared")) return 0;
+    advance(&look);
+    return look.status == DB_OK && look.token == TK_STRING && !look.binary;
+}
+
+static void no_prepared_transaction(parser_t *p)
+{
+    char message[200];
+    char *text;
+    size_t size;
+    text = string_literal(p, &size);
+    if (p->status != DB_OK || !text) return;
+    sprintf(message, "prepared transaction with identifier \"%.120s\" does not exist", text);
+    p->status = db_fail_state(p->stmt->db, "42704", DB_NOT_FOUND, p->start, message);
+}
+
 static void transaction_statement(parser_t *p)
 {
     db_stmt_t *s;
@@ -15947,6 +16014,13 @@ static void transaction_statement(parser_t *p)
         expect_keyword(p, "transaction");
         s->kind = ST_SET_TRANSACTION;
         transaction_modes(p);
+    } else if ((keyword(p, "commit") || keyword(p, "rollback")) && prepared_follows(p)) {
+        /* COMMIT PREPARED / ROLLBACK PREPARED 'gid': with two-phase
+         * commit disabled (max_prepared_transactions 0, PostgreSQL's
+         * default) no transaction is ever prepared. */
+        advance(p);
+        advance(p);
+        no_prepared_transaction(p);
     } else if (take_keyword(p, "commit") || take_keyword(p, "end")) {
         if (!take_keyword(p, "work")) take_keyword(p, "transaction");
         s->kind = ST_COMMIT;
@@ -16043,6 +16117,10 @@ static void transaction_statement(parser_t *p)
     } else if (take_keyword(p, "move")) {
         s->kind = ST_MOVE_CURSOR;
         fetch_orientation(p);
+    } else if (keyword(p, "prepare") && prepared_follows(p)) {
+        /* PREPARE TRANSACTION 'gid': PostgreSQL's answer while
+         * max_prepared_transactions is 0 (its default). */
+        p->status = db_fail_state(s->db, "55000", DB_STATE, p->start, "prepared transactions are disabled");
     } else if (take_keyword(p, "prepare")) {
         /* PREPARE name FROM 'text' (20.6), or AS statement as PostgreSQL
          * writes it, with an ignored list of parameter types. */
