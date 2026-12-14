@@ -125,13 +125,16 @@ static int overlap_key(const db_unique_t *u, const db_value_t *row, db_value_t *
 db_status_t db_overlaps_check(db_t *db, db_table_t *t, const db_unique_t *u, const size_t *written, size_t count)
 {
     db_map_t heads;
-    db_value_t key[DB_MAX_COLUMNS], *row, *other;
+    db_row_holder_t held;
+    db_value_t key[DB_MAX_COLUMNS];
+    const db_value_t *row, *other;
     size_t *next, *head, i, w, pos, at, width;
     db_status_t status;
     bool inserted;
     char message[160];
     if (!written) count = ds_vec_size(&t->rows);
     if (!count) return DB_OK;
+    memset(&held, 0, sizeof(held));
     width = u->count;
     status = db_tuple_map_db(db, &heads, &width, sizeof(size_t), DB_MAP_ROLE_OTHER);
     if (status != DB_OK) return status;
@@ -140,8 +143,9 @@ db_status_t db_overlaps_check(db_t *db, db_table_t *t, const db_unique_t *u, con
         db_map_destroy(&heads);
         return db_alloc_error(db);
     }
+    /* The heads' keys are the rows' own cells: evicted rows come back. */
     for (i = 0; status == DB_OK && i < count; i++) {
-        row = db_slot(t, written ? written[i] : i)->row;
+        row = db_row_get(db, t, db_slot(t, written ? written[i] : i));
         if (!row || !overlap_key(u, row, key)) continue;
         head = (size_t *)db_map_emplace(&heads, key, &inserted);
         if (!head) { status = db_alloc_error(db); break; }
@@ -149,13 +153,13 @@ db_status_t db_overlaps_check(db_t *db, db_table_t *t, const db_unique_t *u, con
         *head = i;
     }
     for (pos = 0; status == DB_OK && pos < ds_vec_size(&t->rows); pos++) {
-        row = db_slot(t, pos)->row;
+        row = db_row_peek(db, t, db_slot(t, pos), &held);
         if (!row || !overlap_key(u, row, key)) continue;
         head = (size_t *)db_map_get(&heads, key);
         for (w = head ? *head : DB_NONE; w != DB_NONE; w = next[w]) {
             at = written ? written[w] : w;
             if (at == pos) continue;
-            other = db_slot(t, at)->row;
+            other = db_slot(t, at)->stored;
             if (db_compare_values(&row[t->period_start], &other[t->period_end]) < 0 &&
                 db_compare_values(&other[t->period_start], &row[t->period_end]) < 0) {
                 sprintf(message, "overlapping periods of one key violate %s constraint %.63s",
@@ -165,9 +169,10 @@ db_status_t db_overlaps_check(db_t *db, db_table_t *t, const db_unique_t *u, con
             }
         }
     }
+    db_row_holder_release(db, &held);
     db_free(db, next);
     db_map_destroy(&heads);
-    return status;
+    return status == DB_OK ? db_row_fault_check(db) : status;
 }
 
 /* After a statement: the rows its journal entries from `mark` inserted or
@@ -233,21 +238,31 @@ void db_primary_name(const db_table_t *t, char *out)
 db_status_t db_unique_verify(db_t *db, db_table_t *t)
 {
     db_unique_t *u;
-    db_value_t key[DB_MAX_COLUMNS], *row;
+    db_value_t key[DB_MAX_COLUMNS];
+    const db_value_t *row;
+    db_row_holder_t held;
     size_t i, pos, n, *slot;
+    memset(&held, 0, sizeof(held));
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
         n = 0;
         for (pos = 0; pos < ds_vec_size(&t->rows); pos++) {
-            row = db_slot(t, pos)->row;
+            row = db_row_peek(db, t, db_slot(t, pos), &held);
             if (!row || !unique_key(u, row, key)) continue;
             n++;
             slot = (size_t *)db_map_get(&u->map, key);
-            if (!slot || *slot != pos) return db_fail(db, DB_CORRUPT, 0, "UNIQUE map misses a row");
+            if (!slot || *slot != pos) {
+                db_row_holder_release(db, &held);
+                return db_fail(db, DB_CORRUPT, 0, "UNIQUE map misses a row");
+            }
         }
-        if (db_map_size(&u->map) != n) return db_fail(db, DB_CORRUPT, 0, "UNIQUE map holds stale keys");
+        if (db_map_size(&u->map) != n) {
+            db_row_holder_release(db, &held);
+            return db_fail(db, DB_CORRUPT, 0, "UNIQUE map holds stale keys");
+        }
     }
-    return DB_OK;
+    db_row_holder_release(db, &held);
+    return db_row_fault_check(db);
 }
 
 void db_unique_free(db_t *db, db_unique_t *u)
@@ -266,14 +281,15 @@ db_status_t db_unique_fill(db_t *db, db_table_t *t, db_unique_t *u)
     ds_status_t rc;
     unique_collations(u, t);
     if (db_map_reserve(&u->map, ds_vec_size(&t->rows) - t->holes) != DS_OK) return db_alloc_error(db);
+    /* The map keeps the rows' own cells: evicted rows come back. */
     for (pos = 0; pos < ds_vec_size(&t->rows); pos++) {
-        row = db_slot(t, pos)->row;
+        row = db_row_get(db, t, db_slot(t, pos));
         if (!row || !unique_key(u, row, key)) continue;
         rc = db_map_insert(&u->map, key, &pos);
-        if (rc == DS_EXISTS) return violation(db, u);
+        if (rc == DS_EXISTS) return db->row_fault != DB_OK ? db_row_fault_check(db) : violation(db, u);
         if (rc != DS_OK) return db_alloc_error(db);
     }
-    return DB_OK;
+    return db_row_fault_check(db);
 }
 
 void db_unique_destroy(db_t *db, db_table_t *t)

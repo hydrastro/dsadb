@@ -419,10 +419,29 @@ typedef struct db_check {
                                           DB_SUBQUERY_CHECK, DB_SUBQUERY_CHECK_SIZE))
 
 typedef struct db_row_slot {
-    db_value_t *row;
+    db_value_t *stored;            /* The row, or an evicted row's handle (evict.c): use db_row_*. */
     unsigned long id;
 } db_row_slot_t;
 #define DB_ROW_ID_MAX 4294967295UL
+
+/* An evicted row's handle (evict.c): odd, with the top bit set, so that
+ * reading through it faults at once. */
+#define DB_HANDLE_HIGH ((size_t)1 << (sizeof(size_t) * 8 - 1))
+#define db_row_is_handle(p) (((size_t)(p) & 1) != 0)
+#define db_make_handle(id) ((db_value_t *)(((size_t)(id) << 1) | DB_HANDLE_HIGH | 1))
+#define db_handle_id(p) ((unsigned long)(((size_t)(p) & ~DB_HANDLE_HIGH) >> 1))
+/* A slot's row, an evicted one brought back to stay until the next safe
+ * point (NULL for a hole); or, for a reader that keeps nothing past its
+ * next row, the row decoded into holder, which keeps it until then. */
+#define db_row_get(db, t, slot) \
+    (db_row_is_handle((slot)->stored) ? db_row_fault((db), (t), (slot)) : (slot)->stored)
+#define db_row_peek(db, t, slot, holder) \
+    (db_row_is_handle((slot)->stored) ? db_row_transient((db), (t), (slot), (holder)) : \
+                                        (const db_value_t *)(slot)->stored)
+typedef struct db_row_holder {
+    db_value_t *row;
+    size_t width;
+} db_row_holder_t;
 
 typedef enum db_info_kind {
     INFO_NONE, INFO_TABLES, INFO_COLUMNS, INFO_CONSTRAINTS, INFO_KEYS, INFO_CHECKS, INFO_VIEWS,
@@ -452,7 +471,8 @@ typedef enum db_info_kind {
     INFO_PG_STAT_DATABASE, INFO_PG_STAT_DATABASE_CONFLICTS, INFO_PG_STAT_BGWRITER, INFO_PG_STAT_WAL,
     INFO_PG_STAT_INDEXES, INFO_PG_STATIO_TABLES, INFO_PG_STATIO_INDEXES, INFO_PG_REPLICATION_SLOTS,
     INFO_PG_PREPARED_XACTS, INFO_PG_STAT_USER_FUNCTIONS, INFO_PG_STAT_SYS_TABLES, INFO_PG_LS_WALDIR,
-    INFO_PG_PUBLICATION_TABLES, INFO_PG_SUBSCRIPTION
+    INFO_PG_PUBLICATION_TABLES, INFO_PG_SUBSCRIPTION,
+    INFO_DSADB_BUFFER_POOL
 } db_info_kind_t;
 db_info_kind_t db_pg_catalog_view(const char *name);
 /* monitor.c: the counters' clock and hooks. */
@@ -619,6 +639,8 @@ typedef struct db_table {
     ds_vec_t columns;
     size_t star_columns;           /* When set, * lists only the first ones (CONNECT BY's). */
     struct db_disk_table *disk;    /* Page ranges and sparse edits on a paged reader. */
+    struct db_table_cache *cache;  /* The buffer pool's clock and count of evicted rows (evict.c). */
+    unsigned long stat_heap_hit, stat_heap_read; /* Its evicted rows' pages found in the pool, read. */
     ds_vec_t rows;                 /* db_row_slot_t, in increasing ID order. */
     unsigned long last_id;
     size_t holes;                  /* Deleted row slots keep physical ordinals stable. */
@@ -1411,6 +1433,7 @@ typedef struct db_join {
     struct db_stmt *probe_scan;    /* Paged primary-key probes through the block cache. */
     int keys_decide;               /* ON is the one equality its probe matches exactly. */
     size_t written;                /* Its place in the FROM list as written, once reordered. */
+    db_row_holder_t held;          /* Its table's evicted row, decoded until the next (evict.c). */
 } db_join_t;
 
 typedef struct db_join_computed {
@@ -1733,6 +1756,9 @@ enum {
     DB_SETTING_AT_TIME_ZONE,
     DB_SETTING_PARALLEL_WORKERS,
     DB_SETTING_PARALLEL_MIN_ROWS,
+    DB_SETTING_BUFFER_REPLACEMENT,
+    DB_SETTING_EVICTION_THRESHOLD,
+    DB_SETTING_EVICTION_TARGET,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -1842,6 +1868,25 @@ struct db {
      * doomed when its changes could not return. */
     size_t parked;
     ds_vec_t parked_owners;
+    /* The buffer pool (heap.c, evict.c): with buffer_pool_size set, rows
+     * leave for the heap file at safe points while memory is past
+     * row_eviction_threshold; the heap opens with the first. row_fault is
+     * a bring-back that failed in this statement, which fails it. */
+    size_t buffer_pool_size;
+    struct db_heap *heap;
+    long heap_policy;               /* The replacement policy its frames have. */
+    char *heap_directory;
+    ds_vec_t cache_bytes;
+    size_t evict_cursor;
+    size_t evict_floor;             /* Memory the last pass could not go below (0: it did). */
+    /* Headroom: what the last statements added at their peak (decaying),
+     * so a safe point leaves room for the next one (a load in batches). */
+    size_t cache_start, cache_peak, statement_growth;
+    int evicting;
+    db_status_t row_fault;
+    db_error_t row_fault_error;
+    unsigned long heap_hits_seen, heap_reads_seen;
+    unsigned long rows_evicted, rows_faulted, rows_peeked, evict_passes, evict_failures;
     db_map_t row_locks;
     ds_vec_t key_holds;
     int row_locks_ready;
@@ -2147,6 +2192,7 @@ struct db_stmt {
     db_stage_filter_t *left_filters;
     unsigned long filtered_prefixes;
     unsigned long left_id, limit_left_id;
+    db_row_holder_t held;          /* The scan's evicted row, decoded until the next (evict.c). */
     int lookup_row_id, id_order; /* -1 descending, +1 ascending, 0 unspecified. */
     size_t left_width, input_width, join_depth;
     size_t computed_slots;         /* Hidden joined-row slots of computed join keys. */
@@ -2192,6 +2238,7 @@ struct db_stmt {
     /* A sorted DISTINCT first drops repeats it finds in a bounded set. */
     db_map_t distinct_filter;
     db_text_block_t *distinct_text;
+    db_text_block_t *seen_text;    /* Strings the DISTINCT aggregates' sets keep, rows not outlasting them. */
     size_t distinct_bytes;
     int distinct_filtering;        /* 1 while the set takes new rows, 2 once full. */
     db_value_t *candidate;
@@ -2855,7 +2902,7 @@ int db_index_cursor_next(const db_table_t *t, const db_index_t *ix, db_index_cur
 const db_value_t *db_index_cursor_peek(const db_index_t *ix, const db_index_cursor_t *c);
 void db_index_shift(db_table_t *t, size_t column, int delta);
 db_index_t *db_index_named(db_t *db, const char *name, db_table_t **table, db_unique_t **unique);
-size_t db_index_find(const db_index_t *ix, const db_table_t *t, const db_value_t *key, size_t *slots,
+size_t db_index_find(db_t *db, const db_index_t *ix, const db_table_t *t, const db_value_t *key, size_t *slots,
                      size_t capacity);
 int db_index_key_usable(const db_table_t *t, const size_t *columns, size_t count, const db_value_t *key);
 unsigned long db_tuple_hash(const db_value_t *cells, size_t width);
@@ -3672,6 +3719,48 @@ db_row_slot_t *db_slot(db_table_t *table, size_t position);
 #define db_slot(table, position) ((db_row_slot_t *)(table)->rows.data + (position))
 void db_row_destroy(db_t *db, db_value_t *row, size_t width);
 void db_table_destroy(db_t *db, db_table_t *table);
+/* The buffer pool: the heap file (heap.c) and evicted rows (evict.c). */
+typedef struct db_heap db_heap_t;
+typedef struct db_heap_stats {
+    unsigned long hits, reads, writes;     /* Pages found in a frame, read from the file, written back. */
+    unsigned long records, record_bytes;   /* Evicted rows held, and their bytes. */
+    unsigned long frames, page_bytes, pages;
+    const char *policy;
+} db_heap_stats_t;
+enum { DB_REPLACEMENT_LRU, DB_REPLACEMENT_FIFO, DB_REPLACEMENT_CLOCK, DB_REPLACEMENT_SIEVE };
+db_status_t db_heap_open(db_t *db, const char *directory, size_t bytes, int policy, db_heap_t **out);
+void db_heap_close(db_t *db, db_heap_t *h);
+db_status_t db_heap_set_policy(db_t *db, db_heap_t *h, int policy);
+db_status_t db_heap_put(db_t *db, db_heap_t *h, const unsigned char *bytes, size_t size, unsigned long *id);
+db_status_t db_heap_get(db_t *db, db_heap_t *h, unsigned long id, ds_vec_t *out);
+db_status_t db_heap_free(db_t *db, db_heap_t *h, unsigned long id);
+void db_heap_stats(const db_heap_t *h, db_heap_stats_t *out);
+void db_heap_counts(const db_heap_t *h, unsigned long *hits, unsigned long *reads);
+size_t db_heap_page_bytes(void);
+db_status_t db_row_encode(db_t *db, db_table_t *table, const db_value_t *row, ds_vec_t *out);
+db_status_t db_row_decode(db_t *db, db_table_t *table, const unsigned char *bytes, size_t size,
+                          db_value_t **out);
+int db_cache_torture(void);
+int db_table_evictable(const db_t *db, const db_table_t *t);
+db_value_t *db_row_fault(db_t *db, db_table_t *t, db_row_slot_t *slot);
+const db_value_t *db_row_transient(db_t *db, db_table_t *t, const db_row_slot_t *slot, db_row_holder_t *holder);
+db_status_t db_row_load(db_t *db, db_table_t *t, db_row_slot_t *slot, db_value_t **out);
+void db_row_holder_release(db_t *db, db_row_holder_t *holder);
+db_status_t db_row_fault_check(db_t *db);
+void db_row_drop(db_t *db, db_table_t *t, db_value_t *stored);
+void db_row_mark(db_table_t *t, size_t position);
+void db_cache_drop_table(db_t *db, db_table_t *t);
+void db_cache_reset(db_t *db, db_table_t *t);
+size_t db_cache_evicted(const db_table_t *t);
+void db_cache_maintain(db_t *db);
+void db_cache_init(db_t *db);
+const char *db_setting_choice_name(int which, long value);
+int db_config_own_allocator(const db_config_t *config);
+/* The 1.0 struct's eight fields (db.h): what the plain symbols read. */
+#define DB_CONFIG_SIZE_1_0 offsetof(db_config_t, buffer_pool_size)
+const db_config_t *db_config_complete(const db_config_t *config, size_t size, db_config_t *full);
+void db_cache_close(db_t *db);
+int db_history_spans(db_t *db, ds_vec_t *spans, int (*add)(ds_vec_t *, const ds_vec_t *));
 /* Snapshot isolation (concurrency.c). */
 db_status_t db_snapshot_take(db_t *db);
 void db_snapshot_leave(db_t *db);

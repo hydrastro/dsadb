@@ -20,17 +20,46 @@ static void default_release(void *pointer, void *user)
     free(pointer);
 }
 
-void db_config_init(db_config_t *config)
+/* Whether a configuration brings an allocator of its own (one a test
+ * watches, say). */
+int db_config_own_allocator(const db_config_t *config)
 {
+    return config && config->allocate && config->allocate != default_allocate;
+}
+
+void db_config_init_sized(db_config_t *config, size_t size)
+{
+    db_config_t full;
     if (config == NULL) return;
-    memset(config, 0, sizeof(*config));
-    config->memory_limit = 16UL * 1024UL * 1024UL;
-    config->max_sql_bytes = 65536;
-    config->max_expression_nodes = 1024;
-    config->max_expression_depth = 64;
-    config->batch_rows = 128;
-    config->allocate = default_allocate;
-    config->release = default_release;
+    memset(&full, 0, sizeof(full));
+    full.memory_limit = 16UL * 1024UL * 1024UL;
+    full.max_sql_bytes = 65536;
+    full.max_expression_nodes = 1024;
+    full.max_expression_depth = 64;
+    full.batch_rows = 128;
+    full.allocate = default_allocate;
+    full.release = default_release;
+    /* Only the fields the caller's struct has (db.h). */
+    if (size < DB_CONFIG_SIZE_1_0) size = DB_CONFIG_SIZE_1_0;
+    if (size > sizeof(full)) size = sizeof(full);
+    memcpy(config, &full, size);
+}
+
+/* The symbol programs built before db_config_t grew call. */
+void (db_config_init)(db_config_t *config)
+{
+    db_config_init_sized(config, DB_CONFIG_SIZE_1_0);
+}
+
+/* A caller's config of size bytes as the whole struct: the fields it
+ * lacks take their defaults. NULL stays NULL (the defaults). */
+const db_config_t *db_config_complete(const db_config_t *config, size_t size, db_config_t *full)
+{
+    if (config == NULL || size >= sizeof(*full)) return config;
+    if (size < DB_CONFIG_SIZE_1_0) size = DB_CONFIG_SIZE_1_0;
+    db_config_init_sized(full, sizeof(*full));
+    memcpy(full, config, size);
+    return full;
 }
 
 void db_clear_error(db_t *db)
@@ -151,6 +180,7 @@ void *db_alloc(db_t *db, size_t size)
             block->info.bytes = total;
             db->used += total;
             if (db->used > db->peak) db->peak = db->used;
+            if (db->used > db->cache_peak) db->cache_peak = db->used;
             return block + 1;
         }
     }
@@ -169,6 +199,7 @@ void *db_alloc(db_t *db, size_t size)
     block->info.bytes = total;
     db->used += total;
     if (db->used > db->peak) db->peak = db->used;
+    if (db->used > db->cache_peak) db->cache_peak = db->used;
     return block + 1;
 }
 
@@ -266,6 +297,7 @@ static void *context_realloc(void *pointer, size_t size, void *user)
         grown->info.bytes = total;
         db->used += total - old_total;
         if (db->used + old_total > db->peak) db->peak = db->used + old_total;
+        if (db->used + old_total > db->cache_peak) db->cache_peak = db->used + old_total;
         return grown + 1;
     }
     /* Charge peak overlap too: a growth cannot temporarily exceed budget. */

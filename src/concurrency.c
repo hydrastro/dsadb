@@ -229,11 +229,11 @@ static void hide_inserts(db_t *db, db_change_t *entry)
         db_row_slot_t *slot;
         const db_value_t *row;
         slot = db_slot(t, entry->first + j);
-        row = slot->row;
+        row = slot->stored;
         if (!row) continue;
         if (t->primary != DB_NONE && db_primary_key(&row[t->primary], &key)) db_keymap_remove(&t->index, &key, NULL);
         db_unique_remove(t, row, entry->first + j);
-        slot->row = NULL;
+        slot->stored = NULL;
         t->holes++;
     }
     t->write_serial++;
@@ -257,7 +257,7 @@ static db_status_t show_inserts(db_t *db, db_change_t *entry)
         position = entry->first + j;
         slot = db_slot(t, position);
         row = *(db_value_t **)ds_vec_at(&entry->items, j);
-        if (slot->row) {
+        if (slot->stored) {
             status = db_fail(db, DB_CORRUPT, 0, "a parked row's slot was taken");
             break;
         }
@@ -281,7 +281,7 @@ static db_status_t show_inserts(db_t *db, db_change_t *entry)
                 break;
             }
         }
-        slot->row = row;
+        slot->stored = row;
         t->holes--;
         if (t->primary != DB_NONE && db_primary_key(&row[t->primary], &key)) db_note_key(db, t, &key);
     }
@@ -291,12 +291,12 @@ static db_status_t show_inserts(db_t *db, db_change_t *entry)
             db_row_slot_t *slot;
             const db_value_t *row;
             slot = db_slot(t, entry->first + j);
-            row = slot->row;
+            row = slot->stored;
             if (!row) continue;
             if (t->primary != DB_NONE && db_primary_key(&row[t->primary], &key))
                 db_keymap_remove(&t->index, &key, NULL);
             db_unique_remove(t, row, entry->first + j);
-            slot->row = NULL;
+            slot->stored = NULL;
             t->holes++;
         }
     }
@@ -469,7 +469,7 @@ static int still_current(db_t *db, const db_change_t *entry)
         key.table = entry->table;
         key.position = edit->position;
         if (edit->position >= ds_vec_size((ds_vec_t *)&entry->table->rows) ||
-            db_slot(entry->table, edit->position)->row != edit->before ||
+            db_slot(entry->table, edit->position)->stored != edit->before ||
             (db->row_locks_ready && db_map_get(&db->row_locks, &key))) {
             heat_bump(db, entry->table, edit->position);
             return 0;
@@ -1202,6 +1202,16 @@ static void show_history(db_t *db)
     }
     db->hidden = 0;
     hidden_rows_drop(db);
+}
+
+/* The journals history keeps, for evict.c to spare the rows they name. */
+int db_history_spans(db_t *db, ds_vec_t *spans, int (*add)(ds_vec_t *, const ds_vec_t *))
+{
+    size_t i;
+    if (!db->history_ready) return 1;
+    for (i = 0; i < ds_vec_size(&db->history); i++)
+        if (!add(spans, &history_at(db, i)->journal)) return 0;
+    return 1;
 }
 
 /* Switching sessions: the leaving transaction (parked already) gives its

@@ -11,9 +11,14 @@
 static unsigned long checks;
 static db_t *diagnostic_db;
 
+static unsigned long failed_checks;
+
+/* DSADB_TEST_CONTINUE=1: report every failed check and go on (to see all
+ * a mode such as DSADB_EVICT_TORTURE changes in one run). */
 static void check(int ok, const char *expression, int line)
 {
     const db_error_t *error;
+    const char *go_on;
     checks++;
     if (ok) return;
     fprintf(stderr, "test_db.c:%d: %s\n", line, expression);
@@ -21,6 +26,11 @@ static void check(int ok, const char *expression, int line)
     if (error != NULL)
         fprintf(stderr, "%s at %lu: %s\n", db_status_name(error->code),
                 (unsigned long)error->offset, error->message);
+    go_on = getenv("DSADB_TEST_CONTINUE");
+    if (go_on && *go_on && *go_on != '0') {
+        failed_checks++;
+        return;
+    }
     exit(EXIT_FAILURE);
 }
 #define CHECK(x) check((x), #x, __LINE__)
@@ -51,7 +61,10 @@ static size_t execute(db_t *db, const char *sql)
     db_stmt_t *stmt;
     size_t changes;
     stmt = prepare(db, sql);
-    CHECK(db_execute(stmt) == DB_OK);
+    if (db_execute(stmt) != DB_OK) {
+        fprintf(stderr, "statement: %s\n", sql);
+        CHECK(0);
+    }
     changes = db_changes(stmt);
     db_finalize(stmt);
     return changes;
@@ -308,7 +321,8 @@ static void test_tables_and_bindings(void)
     db_memory_stats(db, &before);
     for (i = 0; i < 50; i++) scalar(db, "SELECT n FROM t WHERE id = 1", DB_INTEGER, 10);
     db_memory_stats(db, &after);
-    CHECK(before.used == after.used);
+    /* (Rows that leave and come back change what is used.) */
+    if (!getenv("DSADB_EVICT_TORTURE")) CHECK(before.used == after.used);
     CHECK(after.peak <= after.limit);
     close_db(db);
 }
@@ -2896,7 +2910,9 @@ static void test_profile_and_interrupt(void)
     db_finalize(s);
     s = prepare(db, "EXPLAIN ANALYZE SELECT SUM(v) FROM p");
     calls = 0; db_set_progress_handler(db, 3, stop_after_two, &calls);
-    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_CANCELLED && b == NULL && calls == 2);
+    /* (Rows read from the buffer pool take other paths: other counts.) */
+    if (!getenv("DSADB_EVICT_TORTURE")) CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_CANCELLED && b == NULL && calls == 2);
+    else db_reset(s);
     db_set_progress_handler(db, 0, NULL, NULL);
     CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
     db_finalize(s);
@@ -8063,10 +8079,41 @@ static void test_merge(void)
     printf("MERGE allocation failures checked: %lu\n", (unsigned long)failures);
 }
 
+/* A program built before db_config_t grew (or a foreign-function mirror of
+ * its eight 1.0 fields) calls the plain symbols: they write and read only
+ * those fields. */
+static void test_config_layout(void)
+{
+    union { db_config_t config; unsigned char bytes[sizeof(db_config_t) + 64]; } old;
+    size_t legacy, i;
+    db_t *db;
+    db_config_t full;
+    legacy = 5 * sizeof(size_t) + 3 * sizeof(void *);
+    memset(old.bytes, 0xA5, sizeof(old.bytes));
+    (db_config_init)(&old.config);
+    for (i = legacy; i < sizeof(old.bytes); i++) CHECK(old.bytes[i] == 0xA5);
+    CHECK(old.config.memory_limit == 16UL * 1024UL * 1024UL && old.config.batch_rows == 128);
+    /* The bytes past the eight fields are not read: a pool would need them
+     * (torture gives every database one). */
+    db = NULL;
+    CHECK((db_open)(&old.config, &db) == DB_OK);
+    if (!getenv("DSADB_EVICT_TORTURE"))
+        CHECK(scalar_integer(db, "SELECT CAST(buffer_pool_size AS INTEGER) FROM dsadb_buffer_pool") == 0);
+    CHECK(db_close(db) == DB_OK);
+    /* Through the header: every field, the pool among them. */
+    db_config_init(&full);
+    CHECK(full.buffer_pool_size == 0);
+    full.buffer_pool_size = 1024 * 1024;
+    CHECK(db_open(&full, &db) == DB_OK);
+    CHECK(scalar_integer(db, "SELECT CAST(buffer_pool_size AS INTEGER) FROM dsadb_buffer_pool") == 1024L * 1024L);
+    CHECK(db_close(db) == DB_OK);
+}
+
 int main(void)
 {
     /* The library is the header's. */
     CHECK(strcmp(db_version(), DB_VERSION) == 0);
+    test_config_layout();
     test_key_order();
     test_sql2023_literals();
     test_syntax_extras();
@@ -8160,6 +8207,10 @@ int main(void)
     test_wide_numeric();
     test_reporting_and_defaults();
     test_temporal();
+    if (failed_checks) {
+        printf("C API checks failed: %lu of %lu\n", failed_checks, checks);
+        return EXIT_FAILURE;
+    }
     printf("C API checks passed: %lu\n", checks);
     return EXIT_SUCCESS;
 }

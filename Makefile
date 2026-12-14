@@ -24,14 +24,14 @@ ZONE_CFLAGS = $(if $(DSADB_TZDIR),-DDSADB_TZDIR='"$(DSADB_TZDIR)"')
 STRICT_CFLAGS = -std=c89 -pedantic-errors -Wall -Wextra -Werror \
   -Wdeclaration-after-statement -Wstrict-prototypes -Wmissing-prototypes
 INCLUDES = -Iinclude -Isrc $(DSA_CFLAGS)
-SOURCES = src/catalog.c src/information_schema.c src/string.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/comment.c src/keymap.c src/digest.c src/format.c src/collate.c src/vector.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c
+SOURCES = src/catalog.c src/information_schema.c src/string.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/comment.c src/keymap.c src/digest.c src/format.c src/collate.c src/vector.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c src/heap.c src/evict.c
 OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
 # The optional Python module follows CPython's C dialect, not C89.
 PYTHON_INCLUDE ?= $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_paths()["include"])' 2>/dev/null)
 PYTHON_SUFFIX ?= $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX") or ".so")' 2>/dev/null)
 PYTHON_MODULE = $(BUILD_DIR)/python/dsadb$(PYTHON_SUFFIX)
 
-.PHONY: all test check-headers test-differential test-python python bench bench-complete clean install deps
+.PHONY: all test check-headers test-differential test-torture test-python python bench bench-complete clean install deps
 all: $(BUILD_DIR)/libdsadb.a $(BUILD_DIR)/libdsadb.so $(BUILD_DIR)/dsadb $(BUILD_DIR)/libdsadb-cli.a
 
 $(BUILD_DIR):
@@ -126,6 +126,7 @@ test-python: all $(PYTHON_MODULE)
 	$(PYTHON) tests/replication.py $(abspath $(BUILD_DIR)/libdsadb.so) 4
 	$(PYTHON) tests/monitoring.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/parallel.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/buffer.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/logins.py $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/evaluation.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/paged_probes.py $(abspath $(PYTHON_MODULE))
@@ -237,6 +238,14 @@ test-differential: all
 	$(PYTHON) tests/cli.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/live_cli.py $(abspath $(BUILD_DIR)/dsadb)
 	$(MAKE) test-python
+
+# Every database gets a buffer pool and every row it may evict leaves at
+# every safe point (evict.c): the read paths all run through evicted rows.
+test-torture: all $(BUILD_DIR)/test-db $(BUILD_DIR)/test-sqlcli $(BUILD_DIR)/test-live-io
+	DSADB_EVICT_TORTURE=1 ./$(BUILD_DIR)/test-db
+	DSADB_EVICT_TORTURE=1 ./$(BUILD_DIR)/test-sqlcli
+	DSADB_EVICT_TORTURE=1 ./$(BUILD_DIR)/test-live-io
+	DSADB_EVICT_TORTURE=1 $(MAKE) test-differential
 
 bench: $(BUILD_DIR)/bench
 	./$(BUILD_DIR)/bench

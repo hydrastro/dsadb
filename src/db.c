@@ -59,16 +59,23 @@ const char *db_status_name(db_status_t status)
     }
 }
 
-db_status_t db_open(const db_config_t *config, db_t **out)
+db_status_t (db_open)(const db_config_t *config, db_t **out)
+{
+    return db_open_sized(config, DB_CONFIG_SIZE_1_0, out);
+}
+
+db_status_t db_open_sized(const db_config_t *config, size_t size, db_t **out)
 {
     db_config_t defaults;
     db_config_t chosen;
+    db_config_t full;
     db_t *db;
     ds_rh_map_config_t map;
     db_status_t status;
     if (out == NULL) return DB_ERROR;
     *out = NULL;
     db_config_init(&defaults);
+    config = db_config_complete(config, size, &full);
     chosen = config != NULL ? *config : defaults;
     if ((chosen.allocate == NULL) != (chosen.release == NULL)) return DB_ERROR;
     if (chosen.allocate == NULL) {
@@ -89,6 +96,16 @@ db_status_t db_open(const db_config_t *config, db_t **out)
     db->open_time = db->stat_reset_time = db->stat_shared_reset_time = db_wall_seconds();
     db_settings_init(db);
     db_memory_init(db);
+    db_cache_init(db);
+    db->buffer_pool_size = chosen.buffer_pool_size;
+    /* DSADB_EVICT_TORTURE (evict.c): every database pools, every row it
+     * may leaves at every safe point. */
+    /* Not where the allocator itself is under test: the rows that come
+     * and go would change what it counts. */
+    if (!db->buffer_pool_size && db_cache_torture() && !db_config_own_allocator(config) &&
+        chosen.memory_limit >= 4UL * 1024UL * 1024UL)
+        db->buffer_pool_size = 16 * 8192;
+    if (db->buffer_pool_size > chosen.memory_limit / 2) db->buffer_pool_size = chosen.memory_limit / 2;
     ds_vec_init(&db->journal, sizeof(db_change_t), &db->context);
     ds_vec_init(&db->marks, sizeof(row_mark_t), &db->context);
     ds_vec_init(&db->prepared, sizeof(db_prepared_t), &db->context);
@@ -160,8 +177,10 @@ static void destroy_rows(db_t *db, db_table_t *t)
     size_t i, j, width;
     db_value_t *row;
     width = ds_vec_size(&t->columns);
+    /* Evicted rows first: their records, and their kept strings (evict.c). */
+    db_cache_drop_table(db, t);
     for (i = 0; i < ds_vec_size(&t->rows); i++) {
-        row = db_slot(t, i)->row;
+        row = db_slot(t, i)->stored;
         if (!t->rows_in_blocks) db_row_destroy(db, row, width);
         else if (row) for (j = 0; j < width; j++) db_value_release(db, &row[j]);
     }
@@ -284,6 +303,9 @@ db_status_t db_close(db_t *db)
     while (ds_rh_map_next(&db->catalog, &cursor, &key, &value))
         db_table_destroy(db, *(db_table_t **)value);
     ds_rh_map_destroy(&db->catalog);
+    /* After the tables: their evicted rows' strings came back first. */
+    db_cache_close(db);
+    db_free(db, db->heap_directory);
     ds_vec_destroy(&db->journal);
     ds_vec_destroy(&db->marks);
     while (ds_vec_size(&db->prepared)) {
@@ -655,7 +677,7 @@ static db_status_t bind_cursor(db_stmt_t *stmt)
     key = c->table;
     found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
     if (!found || c->position > ds_vec_size(&(*found)->rows)) return db_fail(db, DB_STATE, 0, "cursor is not open");
-    row = db_slot(*found, c->position - 1)->row;
+    row = db_row_get(db, *found, db_slot(*found, c->position - 1));
     if (!row || row[0].type == DB_NULL) return db_fail(db, DB_STATE, 0, "the cursor's row is gone");
     {
         db_value_t id;
@@ -1652,6 +1674,12 @@ static void reset_statement(db_stmt_t *stmt, int keep)
     for (call = stmt->psm_calls; call; call = call->next_psm) db_function_cache_free(stmt->db, call);
     restart_cursor(stmt);
     db_parallel_release(stmt);
+    db_row_holder_release(stmt->db, &stmt->held);
+    {
+        size_t j;
+        for (j = 0; j < ds_vec_size(&stmt->joins); j++)
+            db_row_holder_release(stmt->db, &((db_join_t *)ds_vec_at(&stmt->joins, j))->held);
+    }
     if (stmt->key_range) {
         db_free(stmt->db, stmt->probe_slots);
         stmt->probe_slots = NULL;
@@ -2242,9 +2270,9 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
     for (i = 0; i < count; i++) {
         db_row_slot_t *slot;
         slot = db_slot(table, position + i);
-        slot->row = *(db_value_t **)ds_vec_at(&pending, i);
+        slot->stored = *(db_value_t **)ds_vec_at(&pending, i);
         slot->id = ++table->last_id;
-        db_unique_publish(table, slot->row, position + i);
+        db_unique_publish(table, slot->stored, position + i);
     }
     stmt->changes = count;
     if (stmt->kind == ST_CREATE || db->transaction || db->live != NULL) {
@@ -2983,10 +3011,10 @@ static db_status_t append_rows(db_t *db, db_table_t *t, ds_vec_t *rows, const db
         if (t->last_id == DB_ROW_ID_MAX)
             return db_fail(db, DB_LIMIT, 0, "too many derived rows");
         slot.id = ++t->last_id;
-        slot.row = rows == &t->rows ? new_row(db, t, width) : (db_value_t *)db_calloc(db, width, sizeof(*slot.row));
-        if (!slot.row) return db_alloc_error(db);
+        slot.stored = rows == &t->rows ? new_row(db, t, width) : (db_value_t *)db_calloc(db, width, sizeof(*slot.stored));
+        if (!slot.stored) return db_alloc_error(db);
         if (ds_vec_push(rows, &slot) != DS_OK) {
-            if (!t->rows_in_blocks || rows != &t->rows) db_free(db, slot.row);
+            if (!t->rows_in_blocks || rows != &t->rows) db_free(db, slot.stored);
             return db_alloc_error(db);
         }
         for (j = 0; j < width; j++) {
@@ -2994,11 +3022,11 @@ static db_status_t append_rows(db_t *db, db_table_t *t, ds_vec_t *rows, const db
             if (status != DB_OK) return status;
             column = (db_column_t *)ds_vec_at(&t->columns, j);
             if (db_is_string(value.type)) {
-                status = db_copy_cell(db, column, &value, &slot.row[j]);
+                status = db_copy_cell(db, column, &value, &slot.stored[j]);
                 if (status != DB_OK) return status;
             } else {
                 db_widen(&value, column->type);
-                slot.row[j] = value;
+                slot.stored[j] = value;
             }
         }
     }
@@ -3031,14 +3059,14 @@ static db_status_t derived_row(void *user, const db_value_t *values)
         return db_fail(sink->db, DB_CONSTRAINT, sink->offset, "scalar subquery returned multiple rows");
     if (t->last_id == DB_ROW_ID_MAX) return db_fail(sink->db, DB_LIMIT, 0, "too many derived rows");
     slot.id = ++t->last_id;
-    slot.row = new_row(sink->db, t, width);
-    if (!slot.row) return db_alloc_error(sink->db);
+    slot.stored = new_row(sink->db, t, width);
+    if (!slot.stored) return db_alloc_error(sink->db);
     /* Emplaced: ds_vec_push stages a copy of every element it appends. */
     {
         db_row_slot_t *placed;
         placed = (db_row_slot_t *)ds_vec_emplace(&t->rows);
         if (!placed) {
-            if (!t->rows_in_blocks) db_free(sink->db, slot.row);
+            if (!t->rows_in_blocks) db_free(sink->db, slot.stored);
             return db_alloc_error(sink->db);
         }
         *placed = slot;
@@ -3048,14 +3076,14 @@ static db_status_t derived_row(void *user, const db_value_t *values)
         value = values[j];
         if (db_is_string(value.type) || (sink->d->call && value.type != DB_NULL)) {
             /* A table function's rows are assigned to its RETURNS TABLE. */
-            status = db_copy_cell(sink->db, &column[j], &value, &slot.row[j]);
+            status = db_copy_cell(sink->db, &column[j], &value, &slot.stored[j]);
             if (status != DB_OK) {
                 if (sink->d->call) db_function_error(sink->db, sink->d->call->name, sink->offset);
                 return status;
             }
         } else {
             if (value.type != column[j].type && value.type != DB_NULL) db_widen(&value, (int)column[j].type);
-            slot.row[j] = value;
+            slot.stored[j] = value;
         }
     }
     return DB_OK;
@@ -3072,7 +3100,7 @@ static void destroy_slots(db_t *db, ds_vec_t *rows, size_t width, size_t from)
 {
     size_t i;
     for (i = from; i < ds_vec_size(rows); i++)
-        db_row_destroy(db, ((db_row_slot_t *)ds_vec_at(rows, i))->row, width);
+        db_row_destroy(db, ((db_row_slot_t *)ds_vec_at(rows, i))->stored, width);
     ds_vec_resize(rows, from, NULL);
 }
 
@@ -3323,7 +3351,7 @@ static db_status_t search_rows(db_t *db, const db_search_cycle_t *x, ds_vec_t *r
     size_t i;
     db_status_t status;
     for (i = from; i < ds_vec_size(rows); i++) {
-        status = search_row(db, x, ((db_row_slot_t *)ds_vec_at(rows, i))->row);
+        status = search_row(db, x, ((db_row_slot_t *)ds_vec_at(rows, i))->stored);
         if (status != DB_OK) return status;
     }
     return DB_OK;
@@ -3385,21 +3413,21 @@ static db_status_t enqueue(db_queue_t *q, db_row_slot_t *slot)
     t = q->d->table;
     width = ds_vec_size(&t->columns);
     if (ds_vec_size(&t->rows) >= q->cap) {
-        db_row_destroy(q->db, slot->row, width);
+        db_row_destroy(q->db, slot->stored, width);
         return DB_DONE;
     }
     if (!q->d->union_all) {
-        if (db_map_contains(q->seen, slot->row)) {
-            db_row_destroy(q->db, slot->row, width);
+        if (db_map_contains(q->seen, slot->stored)) {
+            db_row_destroy(q->db, slot->stored, width);
             return DB_OK;
         }
-        if (db_map_insert(q->seen, slot->row, NULL) != DS_OK) {
-            db_row_destroy(q->db, slot->row, width);
+        if (db_map_insert(q->seen, slot->stored, NULL) != DS_OK) {
+            db_row_destroy(q->db, slot->stored, width);
             return db_alloc_error(q->db);
         }
     }
     if (ds_vec_push(&t->rows, slot) != DS_OK) {
-        db_row_destroy(q->db, slot->row, width);
+        db_row_destroy(q->db, slot->stored, width);
         return db_alloc_error(q->db);
     }
     return ds_vec_size(&t->rows) >= q->cap ? DB_DONE : DB_OK;
@@ -3421,20 +3449,20 @@ static db_status_t queue_row(void *user, const db_value_t *values)
     if (DB_INTERRUPTED(q->db)) return DB_CANCELLED;
     if (t->last_id == DB_ROW_ID_MAX) return db_fail(q->db, DB_LIMIT, 0, "too many derived rows");
     slot.id = ++t->last_id;
-    slot.row = (db_value_t *)db_calloc(q->db, width, sizeof(*slot.row));
-    if (!slot.row) return db_alloc_error(q->db);
+    slot.stored = (db_value_t *)db_calloc(q->db, width, sizeof(*slot.stored));
+    if (!slot.stored) return db_alloc_error(q->db);
     for (j = 0; j < width; j++) {
         value = values[j];
         column = (db_column_t *)ds_vec_at(&t->columns, j);
         if (db_is_string(value.type)) {
-            status = db_copy_cell(q->db, column, &value, &slot.row[j]);
+            status = db_copy_cell(q->db, column, &value, &slot.stored[j]);
             if (status != DB_OK) {
-                db_row_destroy(q->db, slot.row, width);
+                db_row_destroy(q->db, slot.stored, width);
                 return status;
             }
         } else {
             db_widen(&value, column->type);
-            slot.row[j] = value;
+            slot.stored[j] = value;
         }
     }
     return enqueue(q, &slot);
@@ -3461,7 +3489,7 @@ static db_status_t stream_recursive(db_stmt_t *s, db_derived_t *d, db_stmt_t *ar
         if (status == DB_OK) {
             status = enqueue(&q, (db_row_slot_t *)ds_vec_at(fresh, i));
             if (status == DB_DONE) status = DB_DONE;
-        } else db_row_destroy(s->db, ((db_row_slot_t *)ds_vec_at(fresh, i))->row, ds_vec_size(&d->table->columns));
+        } else db_row_destroy(s->db, ((db_row_slot_t *)ds_vec_at(fresh, i))->stored, ds_vec_size(&d->table->columns));
     }
     ds_vec_clear(fresh);
     if (status == DB_OK) {
@@ -3522,7 +3550,7 @@ static db_status_t materialize_recursive(db_stmt_t *s, db_derived_t *d)
             }
             if (offset) {
                 keep = offset < ds_vec_size(&t->rows) ? offset : ds_vec_size(&t->rows);
-                for (i = 0; i < keep; i++) db_row_destroy(s->db, db_slot(t, i)->row, width);
+                for (i = 0; i < keep; i++) db_row_destroy(s->db, db_slot(t, i)->stored, width);
                 ds_vec_erase_range(&t->rows, 0, keep);
             }
             return DB_OK;
@@ -3538,13 +3566,13 @@ static db_status_t materialize_recursive(db_stmt_t *s, db_derived_t *d)
         for (i = 0; i < ds_vec_size(&fresh); i++) {
             slot = (db_row_slot_t *)ds_vec_at(&fresh, i);
             if (!d->union_all) {
-                if (db_map_contains(&seen, slot->row)) {
-                    db_row_destroy(s->db, slot->row, width);
+                if (db_map_contains(&seen, slot->stored)) {
+                    db_row_destroy(s->db, slot->stored, width);
                     continue;
                 }
-                if (db_map_insert(&seen, slot->row, NULL) != DS_OK) {
+                if (db_map_insert(&seen, slot->stored, NULL) != DS_OK) {
                     status = db_alloc_error(s->db);
-                    db_row_destroy(s->db, slot->row, width);
+                    db_row_destroy(s->db, slot->stored, width);
                     break;
                 }
             }
@@ -3553,7 +3581,7 @@ static db_status_t materialize_recursive(db_stmt_t *s, db_derived_t *d)
         if (status != DB_OK) {
             /* Keep the rows already accepted so the cleanup below owns them. */
             for (i = i + 1; i < ds_vec_size(&fresh); i++)
-                db_row_destroy(s->db, ((db_row_slot_t *)ds_vec_at(&fresh, i))->row, width);
+                db_row_destroy(s->db, ((db_row_slot_t *)ds_vec_at(&fresh, i))->stored, width);
             ds_vec_resize(&fresh, keep, NULL);
             break;
         }
@@ -3569,7 +3597,7 @@ static db_status_t materialize_recursive(db_stmt_t *s, db_derived_t *d)
         ds_vec_clear(&t->rows);
         for (i = 0; i < ds_vec_size(&fresh); i++) {
             slot = (db_row_slot_t *)ds_vec_at(&fresh, i);
-            if (marked_cycle(d->search, slot->row)) continue;
+            if (marked_cycle(d->search, slot->stored)) continue;
             if (ds_vec_push(&t->rows, slot) != DS_OK) break;
         }
         if (i < ds_vec_size(&fresh)) {
@@ -3595,7 +3623,7 @@ static db_status_t materialize_recursive(db_stmt_t *s, db_derived_t *d)
     if (offset) {
         keep = offset < ds_vec_size(&result) ? offset : ds_vec_size(&result);
         for (i = 0; i < keep; i++)
-            db_row_destroy(s->db, ((db_row_slot_t *)ds_vec_at(&result, i))->row, width);
+            db_row_destroy(s->db, ((db_row_slot_t *)ds_vec_at(&result, i))->stored, width);
         ds_vec_erase_range(&result, 0, keep);
     }
     t->rows = result;
@@ -3640,7 +3668,7 @@ static db_status_t keep_versions(db_stmt_t *s, db_derived_t *d)
     kept = 0;
     for (i = 0; i < ds_vec_size(&t->rows); i++) {
         slot = db_slot(t, i);
-        row = slot->row;
+        row = slot->stored;
         if (none) keep = 0;
         else if (d->system_time == SYSTEM_TIME_ALL) keep = 1;
         else keep = db_compare_values(&bound[0], &row[d->system_end]) < 0 &&
@@ -3710,7 +3738,7 @@ static void tag_derived(db_derived_t *d)
         column = (db_column_t *)ds_vec_at(&d->table->columns, c);
         if (column->type != DB_TEXT || (!column->collation && !column->labels)) continue;
         for (i = 0; i < n; i++) {
-            row = db_slot(d->table, i)->row;
+            row = db_slot(d->table, i)->stored;
             if (!row || row[c].type != DB_TEXT) continue;
             if (column->labels) {
                 /* Labels keep their positions. */
@@ -3730,7 +3758,7 @@ static void sort_subquery(db_derived_t *d, int collation)
     size_t i, count;
     count = ds_vec_size(&d->table->rows);
     for (i = 0; i < count; i++) {
-        row = db_slot(d->table, i)->row;
+        row = db_slot(d->table, i)->stored;
         if (row->type == DB_TEXT) row->zone = (short)(collation ? DB_COLLATE_TAG | collation : 0);
     }
     if (count > 1) qsort(ds_vec_data(&d->table->rows), count, sizeof(db_row_slot_t), compare_subquery_rows);
@@ -3798,7 +3826,7 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offs
         size_t i;
         db_value_t *row;
         for (i = 0; i < ds_vec_size(&d->table->rows); i++) {
-            row = db_slot(d->table, i)->row;
+            row = db_slot(d->table, i)->stored;
             if (row && row[d->loop_column - 1].type == DB_BOOLEAN && row[d->loop_column - 1].u.basic.integer) {
                 clear_source(s->db, d);
                 return db_fail_state(s->db, "22000", DB_CONSTRAINT, offset, "CONNECT BY loop in user data");
@@ -3811,7 +3839,7 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offs
 
 static int compare_subquery_rows(const void *a, const void *b)
 {
-    return db_compare_values(((const db_row_slot_t *)a)->row, ((const db_row_slot_t *)b)->row);
+    return db_compare_values(((const db_row_slot_t *)a)->stored, ((const db_row_slot_t *)b)->stored);
 }
 
 /* Equal keys occupy [lower, upper) after the NULL prefix. Two bounds
@@ -3836,7 +3864,7 @@ static size_t query_bound(db_derived_t *d, const db_value_t *key, int upper)
     hi = ds_vec_size(&d->table->rows);
     while (lo < hi) {
         mid = lo + (hi - lo) / 2;
-        cmp = db_compare_values(db_slot(d->table, mid)->row, key);
+        cmp = db_compare_values(db_slot(d->table, mid)->stored, key);
         if (cmp < 0 || (!cmp && upper)) lo = mid + 1;
         else hi = mid;
     }
@@ -3876,7 +3904,7 @@ static int unique_rows(db_derived_t *d)
     rows = (unique_row_t *)db_alloc(d->query->db, count * sizeof(*rows));
     if (!rows) return -1;
     for (i = n = 0; i < count; i++) {
-        row = db_slot(d->table, i)->row;
+        row = db_slot(d->table, i)->stored;
         for (j = 0; j < width && row[j].type != DB_NULL; j++) {}
         if (j < width) continue;
         rows[n].row = row;
@@ -3912,7 +3940,7 @@ static db_status_t prepare_subquery(db_stmt_t *s, db_derived_t *d, size_t offset
             }
             d->nulls = 0;
             for (i = 0; i < ds_vec_size(&d->table->rows); i++) {
-                row = db_slot(d->table, i)->row;
+                row = db_slot(d->table, i)->stored;
                 for (j = 0; j < d->row_width && row[j].type != DB_NULL; j++) {}
                 if (j < d->row_width) d->nulls++;
             }
@@ -3925,17 +3953,17 @@ static db_status_t prepare_subquery(db_stmt_t *s, db_derived_t *d, size_t offset
             if (count > 1)
                 qsort(ds_vec_data(&d->table->rows), count, sizeof(db_row_slot_t), compare_subquery_rows);
             d->nulls = 0;
-            while (d->nulls < count && db_slot(d->table, d->nulls)->row->type == DB_NULL)
+            while (d->nulls < count && db_slot(d->table, d->nulls)->stored->type == DB_NULL)
                 d->nulls++;
             /* INTEGER values search as plain longs. */
             if (count - d->nulls > 8) {
                 size_t i;
-                for (i = d->nulls; i < count && db_slot(d->table, i)->row->type == DB_INTEGER; i++) {}
+                for (i = d->nulls; i < count && db_slot(d->table, i)->stored->type == DB_INTEGER; i++) {}
                 if (i == count) {
                     d->int_keys = (long *)db_alloc(s->db, (count - d->nulls) * sizeof(long));
                     if (!d->int_keys) return db_alloc_error(s->db);
                     for (i = d->nulls; i < count; i++)
-                        d->int_keys[i - d->nulls] = db_slot(d->table, i)->row->u.basic.integer;
+                        d->int_keys[i - d->nulls] = db_slot(d->table, i)->stored->u.basic.integer;
                     d->int_count = count - d->nulls;
                     /* Keys within 64K values: one bit each answers IN. */
                     d->int_base = d->int_keys[0];
@@ -4299,14 +4327,14 @@ static db_status_t row_membership(db_derived_t *d, const db_value_t *argument, d
     }
     ix = *(db_index_t **)ds_vec_at(&d->table->indexes, 0);
     if (!nulls && db_index_key_usable(d->table, columns, w, argument)) {
-        if (db_index_find(ix, d->table, argument, NULL, 0)) {
+        if (db_index_find(d->query->db, ix, d->table, argument, NULL, 0)) {
             out->u.basic.integer = 1;
             return DB_OK;
         }
         if (!d->nulls) return DB_OK;
     }
     for (i = 0; i < count; i++) {
-        row = db_slot(d->table, i)->row;
+        row = db_slot(d->table, i)->stored;
         for (j = 0; j < w; j++)
             if (row[j].type != DB_NULL && argument[j].type != DB_NULL && db_compare_values(&argument[j], &row[j]))
                 break;
@@ -4343,11 +4371,11 @@ static db_status_t row_match(db_derived_t *d, const db_value_t *argument, db_val
     if (nulls && d->match_type == 3) return DB_OK;
     ix = *(db_index_t **)ds_vec_at(&d->table->indexes, 0);
     if (!nulls && !d->match_unique && db_index_key_usable(d->table, columns, w, argument)) {
-        out->u.basic.integer = db_index_find(ix, d->table, argument, NULL, 0) != 0;
+        out->u.basic.integer = db_index_find(d->query->db, ix, d->table, argument, NULL, 0) != 0;
         return DB_OK;
     }
     for (i = matches = 0; i < count && matches < 2; i++) {
-        row = db_slot(d->table, i)->row;
+        row = db_slot(d->table, i)->stored;
         for (j = 0; j < w; j++)
             if (argument[j].type != DB_NULL && db_compare_values(&argument[j], &row[j])) break;
         if (j == w) matches++;
@@ -4387,7 +4415,7 @@ db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argumen
         db_value_t nulls[DB_MAX_COLUMNS];
         int result;
         memset(nulls, 0, sizeof(nulls));
-        result = db_row_test(argument, count ? db_slot(d->table, 0)->row : nulls, d->row_width, d->comparison);
+        result = db_row_test(argument, count ? db_slot(d->table, 0)->stored : nulls, d->row_width, d->comparison);
         if (result >= 0) {
             out->type = DB_BOOLEAN;
             out->u.basic.integer = result;
@@ -4396,7 +4424,7 @@ db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argumen
     }
     if (d->row_width) return row_membership(d, argument, out);
     if (d->kind == SOURCE_SCALAR) {
-        if (count) *out = db_slot(d->table, 0)->row[d->field];
+        if (count) *out = db_slot(d->table, 0)->stored[d->field];
         /* The next outer row replaces the subquery's rows. */
         if (count && d->correlated && db_is_string(out->type) && out->u.basic.text.size) {
             char *data;
@@ -4421,7 +4449,7 @@ db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argumen
         type = (d->kind == SOURCE_ARRAY ? DB_ARRAY : DB_MULTISET) + (type == DB_UNKNOWN ? DB_NULL : type);
         elements = (db_value_t *)db_alloc(s->db, (count + 1) * sizeof(*elements));
         if (!elements) return db_alloc_error(s->db);
-        for (i = 0; i < count; i++) elements[i] = db_slot(d->table, i)->row[0];
+        for (i = 0; i < count; i++) elements[i] = db_slot(d->table, i)->stored[0];
         status = db_collection_build(s, offset, type, elements, count, out);
         db_free(s->db, elements);
         return status;
@@ -5393,7 +5421,7 @@ db_status_t db_publish_rows(db_t *db, db_table_t *t, ds_vec_t *rows)
         db_row_slot_t *slot;
         row = *(db_value_t **)ds_vec_at(rows, i);
         slot = db_slot(t, position + i);
-        slot->row = row;
+        slot->stored = row;
         slot->id = ++t->last_id;
         if (t->primary != DB_NONE) {
             db_primary_key(&row[t->primary], &key);
@@ -5535,7 +5563,9 @@ static db_status_t execute_merge(db_stmt_t *s)
                 continue;
             }
             edit.position = pos;
-            edit.before = db_slot(t, pos)->row;
+            /* The row changes: the slot's own, back in memory (evict.c). */
+            status = db_row_load(db, t, db_slot(t, pos), &edit.before);
+            if (status != DB_OK) break;
             edit.after = NULL;
             if (c->action == MERGE_UPDATE) status = merge_row(s, c, b, r, edit.before, &next_key, &edit.after);
             else if (s->triggers) status = db_trigger_before_row(s, DB_EVENT_DELETE, NULL, edit.before, NULL);
@@ -6351,7 +6381,7 @@ static db_status_t instead_collect(db_stmt_t *stmt, ds_vec_t *pending)
         } else if (i == count) break;
         item.old_row = item.new_row = NULL;
         if (stmt->kind != ST_INSERT) {
-            item.old_row = db_slot(t, i)->row;
+            item.old_row = db_row_get(db, t, db_slot(t, i));
             if (!item.old_row) continue;
             if (stmt->predicate) {
                 status = db_test(stmt, stmt->predicate, item.old_row);
@@ -6734,10 +6764,10 @@ static size_t exact_row_slot(db_table_t *table, const db_value_t *bound)
         number = bound->u.basic.integer;
         if (number <= 0 || (unsigned long)number > table->last_id) return DB_NONE;
         pos = (size_t)number - 1;
-        return db_slot(table, pos)->row ? pos : DB_NONE;
+        return db_slot(table, pos)->stored ? pos : DB_NONE;
     }
     pos = row_id_boundary(table, bound, 0);
-    if (pos == ds_vec_size(&table->rows) || !db_slot(table, pos)->row) return DB_NONE;
+    if (pos == ds_vec_size(&table->rows) || !db_slot(table, pos)->stored) return DB_NONE;
     id = db_row_id_value(db_slot(table, pos)->id);
     return db_compare_values(&id, bound) == 0 ? pos : DB_NONE;
 }
@@ -6837,7 +6867,7 @@ static db_status_t probe_query(db_stmt_t *s)
     previous = NULL;
     for (i = 0; i < count; i++) {
         if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
-        v = db_slot(d->table, i)->row;
+        v = db_slot(d->table, i)->stored;
         if (v->type == DB_NULL || (previous && !db_compare_values(previous, v))) continue;
         previous = v;
         if (++distinct > rows) return DB_OK;
@@ -6851,7 +6881,7 @@ static db_status_t probe_query(db_stmt_t *s)
     s->probe_count = 0;
     for (i = 0; i < count; i++) {
         if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
-        v = db_slot(d->table, i)->row;
+        v = db_slot(d->table, i)->stored;
         if (v->type == DB_NULL || (previous && !db_compare_values(previous, v))) continue;
         previous = v;
         slot = probe_slot(s, v);
@@ -6918,8 +6948,8 @@ static int compare_auto(const void *a, const void *b, void *user)
     size_t i;
     int cmp;
     s = (db_stmt_t *)user;
-    p = db_slot(auto_input(s), *(const size_t *)a)->row;
-    q = db_slot(auto_input(s), *(const size_t *)b)->row;
+    p = db_row_get(s->db, auto_input(s), db_slot(auto_input(s), *(const size_t *)a));
+    q = db_row_get(s->db, auto_input(s), db_slot(auto_input(s), *(const size_t *)b));
     cmp = db_compare_values(auto_cell(s, &p[s->auto_column], &x), auto_cell(s, &q[s->auto_column], &y));
     for (i = 0; !cmp && i < s->auto_extra; i++) cmp = db_compare_values(&p[s->auto_columns[i]], &q[s->auto_columns[i]]);
     return cmp;
@@ -6955,8 +6985,8 @@ static db_status_t radix_auto(db_stmt_t *s, size_t *slots, size_t n, size_t colu
     }
     key_scratch = keys + n;
     for (i = 0; i < n; i++)
-        keys[i] = ((unsigned long)db_slot(input, slots[i])->row[column].u.basic.integer ^ 0x80000000UL)
-                  & 0xFFFFFFFFUL;
+        keys[i] = ((unsigned long)db_row_get(s->db, input, db_slot(input, slots[i]))[column].u.basic.integer ^
+                   0x80000000UL) & 0xFFFFFFFFUL;
     for (pass = 0; pass < 4; pass++) {
         unsigned long *from_keys, *to_keys;
         size_t *from_slots, *to_slots;
@@ -7011,24 +7041,25 @@ int db_exists_indexable(const db_derived_t *d)
 int db_auto_exists(const db_derived_t *d, const db_value_t *key)
 {
     const db_stmt_t *q;
-    const db_table_t *input;
+    db_table_t *input;
     size_t lo, hi, mid, column;
     long k;
     q = d->query;
     if (!q->auto_exact || !q->auto_slots) return -1;
     if (key->type == DB_NULL) return 0;
     if (key->type != DB_INTEGER) return -1;
-    input = q->left_copy ? q->left_copy : q->table;
+    input = (db_table_t *)(q->left_copy ? q->left_copy : q->table);
     column = q->auto_column;
     k = key->u.basic.integer;
     lo = 0;
     hi = q->auto_count;
     while (lo < hi) {
         mid = lo + (hi - lo) / 2;
-        if (db_slot(input, q->auto_slots[mid])->row[column].u.basic.integer < k) lo = mid + 1;
+        if (db_row_get(q->db, input, db_slot(input, q->auto_slots[mid]))[column].u.basic.integer < k) lo = mid + 1;
         else hi = mid;
     }
-    return lo < q->auto_count && db_slot(input, q->auto_slots[lo])->row[column].u.basic.integer == k;
+    return lo < q->auto_count &&
+           db_row_get(q->db, input, db_slot(input, q->auto_slots[lo]))[column].u.basic.integer == k;
 }
 
 /* Stable: equal keys keep increasing slot order, as a plain scan would. */
@@ -7057,7 +7088,8 @@ static db_status_t build_auto_index(db_stmt_t *s)
     for (i = n = 0; i < ds_vec_size(&input->rows); i++) {
         int pass;
         size_t k;
-        row = db_slot(input, i)->row;
+        /* The index reads its rows again: evicted ones come back. */
+        row = db_row_get(s->db, input, db_slot(input, i));
         if (!row || row[s->auto_column].type == DB_NULL) continue;
         /* An equality never holds for NULL. */
         for (k = 0; k < s->auto_extra && row[s->auto_columns[k]].type != DB_NULL; k++) {}
@@ -7101,7 +7133,7 @@ static size_t auto_bound(db_stmt_t *s, const db_value_t *values, size_t width, i
     while (low < high) {
         const db_value_t *x, *y;
         mid = low + (high - low) / 2;
-        row = db_slot(auto_input(s), s->auto_slots[mid])->row;
+        row = db_row_get(s->db, auto_input(s), db_slot(auto_input(s), s->auto_slots[mid]));
         x = &row[s->auto_column];
         /* INTEGERs, the usual keys, directly. */
         if (x->type == DB_INTEGER && values[0].type == DB_INTEGER)
@@ -7223,7 +7255,7 @@ static db_status_t probe_index(db_stmt_t *s)
         if (slot) s->index_slots[s->probe_count++] = *slot;
         return DB_OK;
     }
-    n = db_index_find(s->index_probe, s->table, key, s->index_slots, s->index_capacity);
+    n = db_index_find(s->db, s->index_probe, s->table, key, s->index_slots, s->index_capacity);
     if (n > s->index_capacity) {
         size_t *bigger;
         if (n > DB_NONE / sizeof(size_t)) return db_fail(s->db, DB_LIMIT, 0, "too many index matches");
@@ -7232,7 +7264,7 @@ static db_status_t probe_index(db_stmt_t *s)
         db_free(s->db, s->index_slots);
         s->index_slots = s->probe_slots = bigger;
         s->index_capacity = n;
-        n = db_index_find(s->index_probe, s->table, key, s->index_slots, s->index_capacity);
+        n = db_index_find(s->db, s->index_probe, s->table, key, s->index_slots, s->index_capacity);
     }
     s->probe_count = n;
     if (n > 1) qsort(s->index_slots, n, sizeof(size_t), compare_slots);
@@ -7306,7 +7338,7 @@ static db_status_t probe_bitmap(db_stmt_t *s)
                     if (slot) status = bitmap_add(&bits, *slot, &usable);
                 } else {
                     size_t j;
-                    n = db_index_find(term->index, t, &v, found, capacity);
+                    n = db_index_find(s->db, term->index, t, &v, found, capacity);
                     if (n > capacity) {
                         db_free(s->db, found);
                         capacity = n * 2;
@@ -7315,7 +7347,7 @@ static db_status_t probe_bitmap(db_stmt_t *s)
                             status = db_alloc_error(s->db);
                             break;
                         }
-                        n = db_index_find(term->index, t, &v, found, capacity);
+                        n = db_index_find(s->db, term->index, t, &v, found, capacity);
                     }
                     for (j = 0; j < n && status == DB_OK; j++) status = bitmap_add(&bits, found[j], &usable);
                 }
@@ -7768,7 +7800,7 @@ db_status_t db_index_extreme(db_stmt_t *s, db_index_t *ix, int last, db_value_t 
         db_value_clear(out);
         return DB_OK;
     }
-    *out = db_slot(s->table, slot)->row[ix->columns[0]];
+    *out = db_row_get(s->db, s->table, db_slot(s->table, slot))[ix->columns[0]];
     return DB_OK;
 }
 
@@ -8182,6 +8214,11 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     db_t *db;
     if (!stmt) return execute_statement(stmt);
     db = stmt->db;
+    /* A safe point (evict.c): no row of this statement read yet. */
+    if (!db->execute_depth) {
+        db->row_fault = DB_OK;
+        if (db->buffer_pool_size) db_cache_maintain(db);
+    }
     /* pg_stat_database: a statement outside a block is a transaction. */
     outside = !db->transaction && !db->execute_depth;
     ended = db->stat_commits + db->stat_rollbacks;
@@ -8267,6 +8304,11 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
         stmt->db->memory_reserve--;
     } else status = execute_profiled(stmt);
     stmt->db->execute_depth--;
+    /* An evicted row that could not come back fails the statement. */
+    if (!db->execute_depth && db->row_fault != DB_OK) {
+        if (status == DB_OK) status = db_row_fault_check(db);
+        else db->row_fault = DB_OK;
+    }
     /* Counted once it ran: a plan found stale (an index dropped since)
      * points at what is gone. */
     if (status == DB_OK) count_reads(stmt);
@@ -9081,7 +9123,7 @@ static db_status_t fast_insert(db_stmt_t *stmt)
     /* Published: nothing below can fail. */
     (void)ds_vec_resize(&t->rows, position + 1, NULL);
     slot = db_slot(t, position);
-    slot->row = row;
+    slot->stored = row;
     slot->id = ++t->last_id;
     db_unique_publish(t, row, position);
     if (extend) {
@@ -9157,7 +9199,9 @@ static db_status_t fetch_point(db_stmt_t *s)
     const db_value_t *row;
     size_t i;
     if (s->position || s->point_row==DB_NONE || s->offset || !s->limit) return DB_DONE;
-    row=db_slot(s->table,s->point_row)->row;
+    /* A lookup by key marks its row for the buffer pool's clock. */
+    row = db_row_get(s->db, s->table, db_slot(s->table, s->point_row));
+    db_row_mark(s->table, s->point_row);
     for (i=0;i<s->batch.column_count;i++) {
         if (s->point_columns[i] == DB_NONE) {
             db_value_t id;
@@ -9221,6 +9265,9 @@ static db_status_t fetch_batch(db_stmt_t *stmt, const db_batch_t **out)
     else if (stmt->point_columns) status=fetch_point(stmt);
     else if (stmt->values_query && !ds_vec_size(&stmt->order)) status = fetch_values(stmt);
     else status = db_fetch_select(stmt);
+    /* An evicted row that could not come back: no row of it goes out. */
+    if ((status == DB_ROW || status == DB_DONE) && stmt->db->row_fault != DB_OK)
+        status = db_row_fault_check(stmt->db);
     if (status == DB_DONE) {
         release_guard(stmt); stmt->state = ST_DONE;
         return DB_DONE;
@@ -9391,7 +9438,8 @@ db_status_t db_lookup_integers(db_stmt_t *s, const long *keys, size_t count,
             else db_ssi_read_primary(s->db, s->table, &key);
         }
         if (slot == DB_NONE) continue;
-        cell = db_slot(s->table, slot)->row + s->point_columns[0];
+        cell = db_row_get(s->db, s->table, db_slot(s->table, slot)) + s->point_columns[0];
+        db_row_mark(s->table, slot);
         out[i].found = 1;
         if (cell->type != DB_NULL) {
             out[i].valid = 1;

@@ -59,6 +59,13 @@ typedef struct snapshot_stream {
     /* Replaying another store's segment: a schema record, or a record of
      * a hidden table (roles, grants), seen; caches built since go. */
     int schema_seen, hidden_seen;
+    /* One row's cells as bytes (db_row_encode, db_row_decode): written to
+     * a vector, or read from a buffer, instead of pages. */
+    ds_vec_t *bytes_out;
+    const unsigned char *bytes_in;
+    size_t bytes_size, bytes_at;
+    db_row_holder_t held;          /* An evicted row being written (evict.c). */
+    unsigned long rows_read;       /* Rows replayed: every 1024 a safe point. */
 } snapshot_stream_t;
 
 static void put32(unsigned char *p, unsigned long n)
@@ -116,6 +123,11 @@ static void write_bytes(snapshot_stream_t *s, const void *input, size_t size)
     s->total += size;
     if (s->tee && size && s->status == DB_OK && ds_vec_append(s->tee, input, size) != DS_OK) {
         s->status = db_alloc_error(s->db);
+        return;
+    }
+    if (s->bytes_out) {
+        if (size && s->status == DB_OK && ds_vec_append(s->bytes_out, input, size) != DS_OK)
+            s->status = db_alloc_error(s->db);
         return;
     }
     while (size && s->status == DB_OK) {
@@ -518,13 +530,15 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
     write_u32(s, live);
     if (explicit_ids) write_u32(s, table->last_id);
     for (i = 0; i < slots && s->status == DB_OK; i++) {
-        db_value_t *row;
-        row = db_slot(table, i)->row;
-        if (row != NULL) {
+        const db_value_t *row;
+        row = db_row_peek(s->db, table, db_slot(table, i), &s->held);
+        if (s->db->row_fault != DB_OK) s->status = db_row_fault_check(s->db);
+        if (row != NULL && s->status == DB_OK) {
             if (explicit_ids) write_u32(s, db_slot(table, i)->id);
             write_row(s, table, row);
         }
     }
+    db_row_holder_release(s->db, &s->held);
 }
 
 /* Catalog entries a snapshot or the live store keeps: temporary tables
@@ -603,6 +617,13 @@ static void read_bytes(snapshot_stream_t *s, void *target, size_t size)
     unsigned char *p;
     size_t n;
     p = (unsigned char *)target;
+    if (s->bytes_in) {
+        if (s->status != DB_OK) return;
+        if (size > s->bytes_size - s->bytes_at) { corrupt(s); return; }
+        if (p) memcpy(p, s->bytes_in + s->bytes_at, size);
+        s->bytes_at += size;
+        return;
+    }
     while (size && s->status == DB_OK) {
         if (s->position == s->used) read_page(s);
         if (s->status != DB_OK) return;
@@ -649,8 +670,10 @@ static void read_text(snapshot_stream_t *s, db_text_t *text)
     bytes = read_u32(s);
     if (s->status != DB_OK) return;
     available_here = (unsigned long)(s->used - s->position);
-    pages_left = ds_pager_page_count(&s->pager) - s->pages_seen;
-    if (bytes > available_here) {
+    pages_left = s->bytes_in ? 0 : ds_pager_page_count(&s->pager) - s->pages_seen;
+    if (s->bytes_in) {
+        if (bytes > s->bytes_size - s->bytes_at) { corrupt(s); return; }
+    } else if (bytes > available_here) {
         unsigned long pages_needed;
         /* Round up without multiplying the page count by the page size. */
         pages_needed = 1 + (bytes - available_here - 1) / PAYLOAD_BYTES;
@@ -843,6 +866,40 @@ static db_value_t *read_values(snapshot_stream_t *s, db_table_t *table)
     return read_columns(s, table, NULL);
 }
 
+/* A row's cells as a snapshot stores them, appended to out (evict.c). */
+db_status_t db_row_encode(db_t *db, db_table_t *table, const db_value_t *row, ds_vec_t *out)
+{
+    snapshot_stream_t s;
+    memset(&s, 0, sizeof(s));
+    s.db = db;
+    s.status = DB_OK;
+    s.bytes_out = out;
+    write_row(&s, table, row);
+    return s.status;
+}
+
+/* The row db_row_encode wrote, in exactly size bytes, under the same
+ * columns. */
+db_status_t db_row_decode(db_t *db, db_table_t *table, const unsigned char *bytes, size_t size,
+                          db_value_t **out)
+{
+    snapshot_stream_t s;
+    db_value_t *row;
+    memset(&s, 0, sizeof(s));
+    s.db = db;
+    s.status = DB_OK;
+    s.bytes_in = bytes;
+    s.bytes_size = size;
+    row = read_values(&s, table);
+    if (row && s.bytes_at != size) {
+        db_row_destroy(db, row, ds_vec_size(&table->columns));
+        row = NULL;
+        corrupt(&s);
+    }
+    *out = row;
+    return row ? DB_OK : s.status;
+}
+
 /* Takes ownership of row on every return path. */
 static db_status_t append_stored_row(db_t *db, db_table_t *table, db_value_t *row,
                                      unsigned long id)
@@ -851,7 +908,7 @@ static db_status_t append_stored_row(db_t *db, db_table_t *table, db_value_t *ro
     db_key_t key;
     db_row_slot_t slot;
     pos = ds_vec_size(&table->rows);
-    slot.row = row;
+    slot.stored = row;
     slot.id = id;
     if (ds_vec_push(&table->rows, &slot) != DS_OK) {
         db_row_destroy(db, row, ds_vec_size(&table->columns));
@@ -878,6 +935,8 @@ static void read_row(snapshot_stream_t *s, db_table_t *table, unsigned long id)
     db_value_t *row;
     row = read_values(s, table);
     if (row) s->status = append_stored_row(s->db, table, row, id);
+    /* A store larger than memory: rows leave as they come (evict.c). */
+    if (s->status == DB_OK && !(++s->rows_read & 1023) && s->db->buffer_pool_size) db_cache_maintain(s->db);
 }
 
 /* A row into a hole an earlier commit left for it (concurrency.c). */
@@ -889,7 +948,7 @@ static void fill_row(snapshot_stream_t *s, db_table_t *table, size_t position)
     row = read_values(s, table);
     if (!row) return;
     slot = db_slot(table, position);
-    if (slot->row || !table->holes) {
+    if (slot->stored || !table->holes) {
         db_row_destroy(s->db, row, ds_vec_size(&table->columns));
         corrupt(s);
         return;
@@ -912,7 +971,7 @@ static void fill_row(snapshot_stream_t *s, db_table_t *table, size_t position)
             return;
         }
     }
-    slot->row = row;
+    slot->stored = row;
     table->holes--;
 }
 
@@ -3181,7 +3240,7 @@ static void read_insert(snapshot_stream_t *s)
         if (first - size > DB_ROW_ID_MAX - t->last_id - count) { corrupt(s); return; }
         while (size < first) {
             db_row_slot_t hole;
-            hole.row = NULL;
+            hole.stored = NULL;
             hole.id = ++t->last_id;
             if (ds_vec_push(&t->rows, &hole) != DS_OK) { s->status = db_alloc_error(s->db); return; }
             t->holes++;
@@ -3271,7 +3330,11 @@ static void read_edits(snapshot_stream_t *s, db_kind_t kind)
             corrupt(s); break;
         }
         edit.position = (size_t)pos;
-        edit.before = db_slot(change.table, edit.position)->row;
+        /* The row it replaces, back in memory if it was evicted. */
+        if (db_row_load(s->db, change.table, db_slot(change.table, edit.position), &edit.before) != DB_OK) {
+            s->status = s->db->error.code;
+            break;
+        }
         edit.after = NULL;
         if (edit.before == NULL) { corrupt(s); break; }
         if (ds_vec_push(&change.items, &edit) != DS_OK) { s->status = db_alloc_error(s->db); break; }

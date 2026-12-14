@@ -81,9 +81,11 @@ static db_status_t build(db_t *db, db_table_t *t)
 {
     db_key_order_t *o;
     db_row_slot_t *slots;
+    db_row_holder_t held;
     db_key_t key;
     size_t i, n;
     int sorted;
+    memset(&held, 0, sizeof(held));
     o = (db_key_order_t *)db_alloc(db, sizeof(*o));
     if (!o) return db_alloc_error(db);
     ds_vec_init(&o->keys, sizeof(db_key_t), &db->context);
@@ -98,11 +100,18 @@ static db_status_t build(db_t *db, db_table_t *t)
     n = ds_vec_size(&t->rows);
     sorted = 1;
     for (i = 0; i < n; i++) {
-        if (!slots[i].row) continue;
-        db_primary_key(&slots[i].row[t->primary], &key);
+        const db_value_t *row;
+        if (!slots[i].stored) continue;
+        row = db_row_peek(db, t, &slots[i], &held);
+        db_primary_key(&row[t->primary], &key);
         if (ds_vec_size(&o->keys) &&
             db_key_compare((const db_key_t *)ds_vec_back(&o->keys), &key) >= 0) sorted = 0;
         ds_vec_push(&o->keys, &key);
+    }
+    db_row_holder_release(db, &held);
+    if (db->row_fault != DB_OK) {
+        db_key_order_drop(db, t);
+        return db_row_fault_check(db);
     }
     if (!sorted) qsort(ds_vec_data(&o->keys), ds_vec_size(&o->keys), sizeof(db_key_t), compare_keys);
     return DB_OK;
@@ -200,11 +209,13 @@ size_t db_key_order_find(const db_table_t *t, const db_value_t *bound, int open,
 /* Integrity: the keys ascend and include every stored key. */
 db_status_t db_key_order_check(db_t *db, db_table_t *t)
 {
+    db_row_holder_t held;
     db_key_order_t *o;
     const db_key_t *keys;
     db_row_slot_t *slots;
     db_key_t key;
     size_t i, n, at;
+    memset(&held, 0, sizeof(held));
     if (!t->key_order) return DB_OK;
     if (db_key_order_ready(db, t) != DB_OK) {
         db_clear_error(db);
@@ -219,11 +230,16 @@ db_status_t db_key_order_check(db_t *db, db_table_t *t)
     slots = (db_row_slot_t *)ds_vec_data(&t->rows);
     n = ds_vec_size(&t->rows);
     for (i = 0; i < n; i++) {
-        if (!slots[i].row) continue;
-        db_primary_key(&slots[i].row[t->primary], &key);
+        const db_value_t *row;
+        if (!slots[i].stored) continue;
+        row = db_row_peek(db, t, &slots[i], &held);
+        db_primary_key(&row[t->primary], &key);
         at = search(o, &key, 0);
-        if (at >= ds_vec_size(&o->keys) || db_key_compare(&keys[at], &key) != 0)
+        if (at >= ds_vec_size(&o->keys) || db_key_compare(&keys[at], &key) != 0) {
+            db_row_holder_release(db, &held);
             return db_fail(db, DB_CORRUPT, 0, "ordered primary keys miss a stored key");
+        }
     }
-    return DB_OK;
+    db_row_holder_release(db, &held);
+    return db_row_fault_check(db);
 }

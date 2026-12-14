@@ -218,7 +218,7 @@ static db_status_t added_rows_hold(db_t *db, size_t mark, const db_table_t *t, c
         if (entry->table != t) continue;
         first = db_slot((db_table_t *)t, entry->first);
         last = db_slot((db_table_t *)t, entry->first + entry->count - 1);
-        status = first->row && last->row && first->id <= last->id ? rows_hold(db, t, check, first->id, last->id) :
+        status = first->stored && last->stored && first->id <= last->id ? rows_hold(db, t, check, first->id, last->id) :
                  rows_hold(db, t, check, 0, 0);
     }
     *done = 1;

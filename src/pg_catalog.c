@@ -699,6 +699,14 @@ static const db_info_field_t dsadb_indexes[] = {
     {"map_entries", L}, {"ordered_view", T}, {"view_built", B}, {"view_structure", T}, {"view_entries", L},
     {"view_pending", L}, {"view_height", L}
 };
+/* The buffer pool (heap.c, evict.c): its frames, the heap file's pages
+ * and evicted rows, and what moved in and out. */
+static const db_info_field_t dsadb_buffer_pool_fields[] = {
+    {"buffer_pool_size", L}, {"page_size", I}, {"frames", L}, {"replacement", T}, {"heap_pages", L},
+    {"evicted_rows", L}, {"evicted_bytes", L}, {"hits", L}, {"reads", L}, {"writes", L},
+    {"rows_evicted", L}, {"rows_restored", L}, {"rows_read_evicted", L}, {"eviction_passes", L},
+    {"memory_used", L}, {"memory_limit", L}, {"eviction_threshold", I}, {"eviction_target", I}
+};
 static const db_info_field_t dsadb_structures[] = {
     {"family", T}, {"name", T}, {"parameters", T}, {"settings", T}, {"description", T}
 };
@@ -798,6 +806,7 @@ static const struct {
     R("pg_matviews", INFO_PG_MATVIEWS, pg_matviews), R("pg_sequences", INFO_PG_SEQUENCES, pg_sequences),
     R("pg_stat_statements", INFO_PG_STAT_STATEMENTS, pg_stat_statements),
     R("dsadb_indexes", INFO_DSADB_INDEXES, dsadb_indexes), R("dsadb_structures", INFO_DSADB_STRUCTURES, dsadb_structures),
+    R("dsadb_buffer_pool", INFO_DSADB_BUFFER_POOL, dsadb_buffer_pool_fields),
     R("pg_stats", INFO_PG_STATS, pg_stats_fields),
     R("pg_stat_database", INFO_PG_STAT_DATABASE, pg_stat_database_fields),
     R("pg_stat_database_conflicts", INFO_PG_STAT_DATABASE_CONFLICTS, pg_stat_database_conflicts_fields),
@@ -1694,9 +1703,14 @@ static db_status_t monitor_rows(db_t *db, db_table_t *view)
         v[2] = integer(backends);
         v[3] = counter((double)db->stat_commits);
         v[4] = counter((double)db->stat_rollbacks);
-        /* Rows are resident: every read is a hit. */
-        v[5] = counter(0);
-        v[6] = counter(returned + fetched);
+        /* Resident rows are hits; evicted ones are the heap's pages. */
+        {
+            db_heap_stats_t heap;
+            memset(&heap, 0, sizeof(heap));
+            if (db->heap) db_heap_stats(db->heap, &heap);
+            v[5] = counter((double)heap.reads);
+            v[6] = counter(returned + fetched + (double)heap.hits);
+        }
         v[7] = counter(returned);
         v[8] = counter(fetched);
         v[9] = counter(inserted);
@@ -1753,8 +1767,9 @@ static db_status_t monitor_rows(db_t *db, db_table_t *view)
             v[0] = integer(r.oid);
             v[1] = schema_text(r.table->name, schema);
             v[2] = text(db_bare_name(r.table->name));
-            v[3] = counter(0);
-            v[4] = counter((double)r.table->stat_scanned + (double)r.table->stat_index_fetched);
+            v[3] = counter((double)r.table->stat_heap_read);
+            v[4] = counter((double)r.table->stat_scanned + (double)r.table->stat_index_fetched +
+                           (double)r.table->stat_heap_hit);
             v[5] = counter(0);
             v[6] = counter((double)r.table->stat_index_scans);
             status = db_info_append(db, view, v);
@@ -1836,6 +1851,38 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
     char schema[64];
     status = DB_OK;
     switch (view->info) {
+    case INFO_DSADB_BUFFER_POOL: {
+        db_heap_stats_t heap;
+        db_value_t cells[18];
+        memset(&heap, 0, sizeof(heap));
+        if (db->heap) db_heap_stats(db->heap, &heap);
+        else {
+            heap.page_bytes = (unsigned long)db_heap_page_bytes();
+            heap.frames = db->buffer_pool_size ? (unsigned long)(db->buffer_pool_size / heap.page_bytes) : 0;
+            heap.policy = db_setting_choice_name(DB_SETTING_BUFFER_REPLACEMENT,
+                                                 db_setting_global(db, DB_SETTING_BUFFER_REPLACEMENT));
+        }
+        nulls(cells, 18);
+        cells[0] = counter((double)db->buffer_pool_size);
+        cells[1] = integer((long)heap.page_bytes);
+        cells[2] = counter((double)heap.frames);
+        cells[3] = text(heap.policy ? heap.policy : "");
+        cells[4] = counter((double)heap.pages);
+        cells[5] = counter((double)heap.records);
+        cells[6] = counter((double)heap.record_bytes);
+        cells[7] = counter((double)heap.hits);
+        cells[8] = counter((double)heap.reads);
+        cells[9] = counter((double)heap.writes);
+        cells[10] = counter((double)db->rows_evicted);
+        cells[11] = counter((double)db->rows_faulted);
+        cells[12] = counter((double)db->rows_peeked);
+        cells[13] = counter((double)db->evict_passes);
+        cells[14] = counter((double)db->used);
+        cells[15] = counter((double)db->config.memory_limit);
+        cells[16] = integer(db_setting_global(db, DB_SETTING_EVICTION_THRESHOLD));
+        cells[17] = integer(db_setting_global(db, DB_SETTING_EVICTION_TARGET));
+        return db_info_append(db, view, cells);
+    }
     case INFO_PG_STAT_DATABASE: case INFO_PG_STAT_DATABASE_CONFLICTS: case INFO_PG_STAT_BGWRITER:
     case INFO_PG_STAT_WAL: case INFO_PG_STAT_INDEXES: case INFO_PG_STATIO_TABLES: case INFO_PG_STATIO_INDEXES:
     case INFO_PG_REPLICATION_SLOTS: case INFO_PG_PREPARED_XACTS: case INFO_PG_STAT_USER_FUNCTIONS:

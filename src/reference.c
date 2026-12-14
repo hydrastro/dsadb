@@ -485,8 +485,7 @@ static db_status_t check_child_row(db_t *db, db_table_t *t, const db_value_t *ro
     return DB_OK;
 }
 
-/* ALTER TABLE ... ADD FOREIGN KEY: the rows the table holds must comply. */
-db_status_t db_validate_foreign_key(db_t *db, db_table_t *t, const db_foreign_key_t *fk)
+static db_status_t validate_rows(db_t *db, db_table_t *t, const db_foreign_key_t *fk, db_row_holder_t *held)
 {
     db_row_slot_t *slot;
     db_value_t key[DB_MAX_COLUMNS];
@@ -495,8 +494,8 @@ db_status_t db_validate_foreign_key(db_t *db, db_table_t *t, const db_foreign_ke
     for (pos = 0; pos < ds_vec_size(&t->rows); pos++) {
         if (DB_INTERRUPTED(db)) return DB_CANCELLED;
         slot = db_slot(t, pos);
-        if (!slot->row) continue;
-        state = row_key(fk, slot->row, 1, key);
+        if (!slot->stored) continue;
+        state = row_key(fk, db_row_peek(db, t, slot, held), 1, key);
         if (state < 0) {
             char message[160];
             sprintf(message, "MATCH FULL foreign key %.63s is partly NULL", fk->name);
@@ -507,25 +506,41 @@ db_status_t db_validate_foreign_key(db_t *db, db_table_t *t, const db_foreign_ke
     return DB_OK;
 }
 
+/* ALTER TABLE ... ADD FOREIGN KEY: the rows the table holds must comply. */
+db_status_t db_validate_foreign_key(db_t *db, db_table_t *t, const db_foreign_key_t *fk)
+{
+    db_row_holder_t held;
+    db_status_t status;
+    memset(&held, 0, sizeof(held));
+    status = validate_rows(db, t, fk, &held);
+    db_row_holder_release(db, &held);
+    return status == DB_OK ? db_row_fault_check(db) : status;
+}
+
 db_status_t db_check_references(db_t *db, db_table_t *t)
 {
     db_row_slot_t *slot;
     db_foreign_key_t *fk;
     db_value_t key[DB_MAX_COLUMNS];
+    db_row_holder_t held;
     size_t i, pos;
     int state;
+    memset(&held, 0, sizeof(held));
     for (i = 0; i < ds_vec_size(&t->foreign_keys); i++) {
         fk = fk_at(t, i);
         if (!fk->parent || fk->parent->disk || t->disk) continue;
         for (pos = 0; pos < ds_vec_size(&t->rows); pos++) {
             slot = db_slot(t, pos);
-            if (!slot->row) continue;
-            state = row_key(fk, slot->row, 1, key);
-            if (state < 0 || (state > 0 && !parent_has(fk, key)))
+            if (!slot->stored) continue;
+            state = row_key(fk, db_row_peek(db, t, slot, &held), 1, key);
+            if (state < 0 || (state > 0 && !parent_has(fk, key))) {
+                db_row_holder_release(db, &held);
                 return db_fail(db, DB_CORRUPT, 0, "stored row violates a foreign key");
+            }
         }
     }
-    return DB_OK;
+    db_row_holder_release(db, &held);
+    return db_row_fault_check(db);
 }
 
 /* ---- referential actions --------------------------------------------------- */
@@ -712,7 +727,7 @@ static db_status_t child_candidates(db_t *db, db_table_t *child, const db_foreig
             db_unique_tag(u, key);
             slot = (size_t *)db_map_get(&u->map, key);
             found = slot != NULL;
-        } else found = db_index_find(ix, child, key, NULL, 0);
+        } else found = db_index_find(db, ix, child, key, NULL, 0);
         if (*n + found > capacity) {
             size_t *bigger;
             capacity = (*n + found) * 2;
@@ -724,7 +739,7 @@ static db_status_t child_candidates(db_t *db, db_table_t *child, const db_foreig
             slots = bigger;
         }
         if (u && found) slots[(*n)++] = *slot;
-        else if (!u) *n += db_index_find(ix, child, key, slots + *n, found);
+        else if (!u) *n += db_index_find(db, ix, child, key, slots + *n, found);
     }
     if (*n > 1) {
         qsort(slots, *n, sizeof(size_t), slot_order);
@@ -744,13 +759,15 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
     db_map_t removed;
     db_change_t change;
     db_edit_t edit;
-    db_value_t key[DB_MAX_COLUMNS];
+    db_value_t key[DB_MAX_COLUMNS], *before;
     db_row_slot_t *slot;
+    db_row_holder_t held;
     db_stmt_t *rules;
     size_t width, pos, r, *hit, columns, *candidates, candidate_count, at, end;
     ds_status_t rc;
     db_status_t status;
     int scan;
+    memset(&held, 0, sizeof(held));
     columns = fk->count;
     status = db_tuple_map_db(db, &removed, &columns, sizeof(size_t), DB_MAP_ROLE_OTHER);
     if (status != DB_OK) return status;
@@ -791,16 +808,19 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
         if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
         pos = scan ? at : candidates[at];
         slot = db_slot(child, pos);
-        if (!slot->row || row_key(fk, slot->row, 1, key) <= 0) continue;
+        if (!slot->stored || row_key(fk, db_row_peek(db, child, slot, &held), 1, key) <= 0) continue;
         tag_parent_keys(fk, key);
         hit = (size_t *)db_map_get(&removed, key);
         if (!hit) continue;
         if (action == REF_NO_ACTION || action == REF_RESTRICT) { status = parent_violation(db, fk, child); break; }
+        /* The row changes: the slot's own, back in memory (evict.c). */
+        status = db_row_load(db, child, slot, &before);
+        if (status != DB_OK) break;
         edit.position = pos;
-        edit.before = slot->row;
+        edit.before = before;
         edit.after = NULL;
         if (change.kind == ST_UPDATE) {
-            status = acted_row(db, child, fk, action, slot->row, keys + (2 * *hit + 1) * fk->count,
+            status = acted_row(db, child, fk, action, before, keys + (2 * *hit + 1) * fk->count,
                                rules, &edit.after);
             if (status != DB_OK) break;
         }
@@ -809,6 +829,8 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
             status = db_alloc_error(db);
         }
     }
+    db_row_holder_release(db, &held);
+    if (status == DB_OK) status = db_row_fault_check(db);
     db_map_destroy(&removed);
     db_free(db, candidates);
     if (status == DB_OK && ds_vec_size(&change.items)) {
@@ -905,13 +927,14 @@ static db_status_t final_checks(db_t *db, ds_vec_t *refs, size_t mark, rules_cac
         if (!t || t->detached || !ds_vec_size(&t->foreign_keys)) continue;
         if (entry->kind == ST_INSERT) {
             for (j = 0; status == DB_OK && j < entry->count && entry->first + j < ds_vec_size(&t->rows); j++) {
+                /* The transaction's own rows: never evicted (evict.c). */
                 slot = db_slot(t, entry->first + j);
-                if (slot->row) status = check_child_row(db, t, slot->row, scope);
+                if (slot->stored) status = check_child_row(db, t, slot->stored, scope);
             }
         } else if (entry->kind == ST_UPDATE) {
             for (j = 0; status == DB_OK && j < ds_vec_size(&entry->items); j++) {
                 edit = (db_edit_t *)ds_vec_at(&entry->items, j);
-                if (edit->after && db_slot(t, edit->position)->row == edit->after)
+                if (edit->after && db_slot(t, edit->position)->stored == edit->after)
                     status = check_child_row(db, t, edit->after, scope);
             }
         }

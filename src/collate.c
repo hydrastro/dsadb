@@ -132,10 +132,10 @@ static int created(db_t *db, const char *name)
     }
     for (i = 0; i < ds_vec_size(&t->rows); i++) {
         slot = db_slot(t, i);
-        if (!slot->row || slot->row[0].type != DB_TEXT || slot->row[1].type != DB_INTEGER) continue;
-        if (slot->row[0].u.basic.text.size == strlen(name) &&
-            !memcmp(slot->row[0].u.basic.text.data, name, strlen(name)))
-            return (int)slot->row[1].u.basic.integer;
+        if (!slot->stored || slot->stored[0].type != DB_TEXT || slot->stored[1].type != DB_INTEGER) continue;
+        if (slot->stored[0].u.basic.text.size == strlen(name) &&
+            !memcmp(slot->stored[0].u.basic.text.data, name, strlen(name)))
+            return (int)slot->stored[1].u.basic.integer;
     }
     return -1;
 }
@@ -230,9 +230,9 @@ int db_collation_entry(db_t *db, size_t i, const char **name, size_t *size, int 
     t = hidden(db);
     if (!t || t->disk || i - DB_COLLATIONS >= ds_vec_size(&t->rows)) return 0;
     slot = db_slot(t, i - DB_COLLATIONS);
-    if (!slot->row || slot->row[0].type != DB_TEXT) return 0;
-    *name = slot->row[0].u.basic.text.data;
-    *size = slot->row[0].u.basic.text.size;
-    *collation = (int)slot->row[1].u.basic.integer;
+    if (!slot->stored || slot->stored[0].type != DB_TEXT) return 0;
+    *name = slot->stored[0].u.basic.text.data;
+    *size = slot->stored[0].u.basic.text.size;
+    *collation = (int)slot->stored[1].u.basic.integer;
     return 1;
 }

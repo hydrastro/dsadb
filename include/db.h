@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "1.16.0"
+#define DB_VERSION "1.17.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -75,7 +75,13 @@ typedef struct db_error {
 } db_error_t;
 
 /* allocate must provide malloc-compatible alignment. Set both callbacks
- * or neither. They and allocator_user must outlive the database. */
+ * or neither. They and allocator_user must outlive the database.
+ * Fields are only ever added at the end. The calls that take a config
+ * pass the size of the struct the program was built with (the macros at
+ * the end of this header do), so the library reads only the fields a
+ * program has and gives the rest their defaults: a program built against
+ * an older header, or a foreign-function mirror of the eight 1.0 fields
+ * calling the plain symbols, keeps working. */
 typedef struct db_config {
     size_t memory_limit;
     size_t max_sql_bytes;
@@ -85,6 +91,11 @@ typedef struct db_config {
     void *(*allocate)(size_t bytes, void *user);
     void (*release)(void *pointer, void *user);
     void *allocator_user;
+    /* The buffer pool's frames, in bytes: with it, rows past
+     * row_eviction_threshold percent of memory_limit leave memory for a
+     * heap file it caches. 0 keeps every row in memory. At most half of
+     * memory_limit. */
+    size_t buffer_pool_size;
 } db_config_t;
 
 typedef enum db_sort_method {
@@ -639,6 +650,41 @@ void db_cancel(db_stmt_t *stmt);
 typedef int (*db_progress_fn)(void *user);
 void db_set_progress_handler(db_t *db, size_t interval, db_progress_fn callback, void *user);
 void db_finalize(db_stmt_t *stmt);
+
+/* The calls above that take a config, with the size of the caller's
+ * db_config_t. The plain symbols serve binaries built before the struct
+ * grew and foreign-function callers: they read the eight 1.0 fields. A
+ * size smaller than those is read as them. */
+void db_config_init_sized(db_config_t *config, size_t size);
+db_status_t db_open_sized(const db_config_t *config, size_t size, db_t **out);
+db_status_t db_open_live_sized(const db_config_t *config, size_t size, const char *directory, db_t **out);
+db_status_t db_seed_live_sized(const db_config_t *config, size_t size, const char *directory,
+                               const char *snapshot_path, db_t **out);
+db_status_t db_open_snapshot_sized(const db_config_t *config, size_t size, const char *path, db_t **out);
+db_status_t db_open_snapshot_reader_sized(const db_config_t *config, size_t size, const char *path, db_t **out);
+db_status_t db_open_live_reader_sized(const db_config_t *config, size_t size, const char *directory, db_t **out);
+db_status_t db_visit_snapshot_stats_sized(const db_config_t *config, size_t size, const char *path,
+    const char *table, db_snapshot_table_fn on_table, db_snapshot_row_fn on_row,
+    void *user, db_memory_stats_t *memory);
+db_status_t db_open_live_rewound_sized(const db_config_t *config, size_t size, const char *path,
+                                       unsigned long serial, db_t **out, char *error, size_t room);
+#define DB_CONFIG_SIZE sizeof(db_config_t)
+#define db_config_init(config) db_config_init_sized((config), DB_CONFIG_SIZE)
+#define db_open(config, out) db_open_sized((config), DB_CONFIG_SIZE, (out))
+#define db_open_live(config, directory, out) db_open_live_sized((config), DB_CONFIG_SIZE, (directory), (out))
+#define db_seed_live(config, directory, snapshot_path, out) \
+    db_seed_live_sized((config), DB_CONFIG_SIZE, (directory), (snapshot_path), (out))
+#define db_open_snapshot(config, path, out) db_open_snapshot_sized((config), DB_CONFIG_SIZE, (path), (out))
+#define db_open_snapshot_reader(config, path, out) \
+    db_open_snapshot_reader_sized((config), DB_CONFIG_SIZE, (path), (out))
+#define db_open_live_reader(config, directory, out) \
+    db_open_live_reader_sized((config), DB_CONFIG_SIZE, (directory), (out))
+#define db_visit_snapshot(config, path, table, on_table, on_row, user) \
+    db_visit_snapshot_stats_sized((config), DB_CONFIG_SIZE, (path), (table), (on_table), (on_row), (user), NULL)
+#define db_visit_snapshot_stats(config, path, table, on_table, on_row, user, memory) \
+    db_visit_snapshot_stats_sized((config), DB_CONFIG_SIZE, (path), (table), (on_table), (on_row), (user), (memory))
+#define db_open_live_rewound(config, path, serial, out, error, room) \
+    db_open_live_rewound_sized((config), DB_CONFIG_SIZE, (path), (serial), (out), (error), (room))
 
 #ifdef __cplusplus
 }

@@ -833,10 +833,11 @@ static PyTypeObject ConnectionType = {
 
 static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
 {
-    static char *names[] = {"snapshot", "load", "live", "reader", "memory_limit", "sort_memory", "timeout", NULL};
+    static char *names[] = {"snapshot", "load", "live", "reader", "memory_limit", "sort_memory", "timeout",
+                            "buffer_pool", NULL};
     const char *snapshot, *load, *live;
     int reader;
-    Py_ssize_t memory_limit, sort_memory;
+    Py_ssize_t memory_limit, sort_memory, buffer_pool;
     PyObject *timeout;
     db_config_t config;
     db_status_t status;
@@ -845,10 +846,10 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
     (void)self;
     snapshot = load = live = NULL;
     reader = 0;
-    memory_limit = sort_memory = -1;
+    memory_limit = sort_memory = buffer_pool = -1;
     timeout = NULL;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|$zzzpnnO:connect", names, &snapshot, &load,
-                                     &live, &reader, &memory_limit, &sort_memory, &timeout))
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|$zzzpnnOn:connect", names, &snapshot, &load,
+                                     &live, &reader, &memory_limit, &sort_memory, &timeout, &buffer_pool))
         return NULL;
     if ((snapshot != NULL) + (load != NULL) + (live != NULL) > 1) {
         PyErr_SetString(PyExc_ValueError, "choose one of snapshot, load and live");
@@ -860,6 +861,7 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
     }
     db_config_init(&config);
     if (memory_limit >= 0) config.memory_limit = (size_t)memory_limit;
+    if (buffer_pool >= 0) config.buffer_pool_size = (size_t)buffer_pool;
     db = NULL;
     if (snapshot) status = db_open_snapshot_reader(&config, snapshot, &db);
     else if (load) status = db_open_snapshot(&config, load, &db);
@@ -911,7 +913,7 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
 static PyMethodDef module_methods[] = {
     {"connect", (PyCFunction)(void (*)(void))dsadb_connect, METH_VARARGS | METH_KEYWORDS,
      "connect(*, snapshot=None, load=None, live=None, reader=False, memory_limit=None, sort_memory=None, "
-     "timeout=None)"},
+     "timeout=None, buffer_pool=None)"},
     {NULL, NULL, 0, NULL}
 };
 

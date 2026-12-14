@@ -29,6 +29,15 @@
 #ifndef DSADB_DEFAULT_PARALLEL_WORKERS
 #define DSADB_DEFAULT_PARALLEL_WORKERS 2
 #endif
+#ifndef DSADB_DEFAULT_BUFFER_REPLACEMENT
+#define DSADB_DEFAULT_BUFFER_REPLACEMENT 2
+#endif
+#ifndef DSADB_DEFAULT_EVICTION_THRESHOLD
+#define DSADB_DEFAULT_EVICTION_THRESHOLD 80
+#endif
+#ifndef DSADB_DEFAULT_EVICTION_TARGET
+#define DSADB_DEFAULT_EVICTION_TARGET 60
+#endif
 #ifndef DSADB_DEFAULT_PARALLEL_MIN_ROWS
 #define DSADB_DEFAULT_PARALLEL_MIN_ROWS 100000
 #endif
@@ -121,6 +130,7 @@ static const char *const isolation_names[] = {
 static const char *const serializable_names[] = { "ssi", "exclusive", NULL };
 static const char *const log_statement_names[] = { "none", "ddl", "mod", "all", NULL };
 static const char *const at_time_zone_names[] = { "standard", "postgresql", NULL };
+static const char *const replacement_names[] = { "lru", "fifo", "clock", "sieve", NULL };
 /* synchronous_commit: every value but off syncs the log before a commit
  * returns; a server's synchronous standbys (synchronous_standby_names)
  * confirm it too for remote_write (received), on (applied and synced)
@@ -137,6 +147,7 @@ static const char *const *choices(int which)
     case DB_SETTING_LOG_STATEMENT: return log_statement_names;
     case DB_SETTING_AT_TIME_ZONE: return at_time_zone_names;
     case DB_SETTING_SYNCHRONOUS_COMMIT: return synchronous_commit_names;
+    case DB_SETTING_BUFFER_REPLACEMENT: return replacement_names;
     default: return serializable_names;
     }
 }
@@ -237,7 +248,16 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "threads beside the statement's own that decide a large resident table's WHERE before its scan reads "
       "the rows in order (results unchanged); 0 scans alone", NULL },
     { "min_parallel_rows", SETTING_INT, 2, 2000000000L, DSADB_DEFAULT_PARALLEL_MIN_ROWS,
-      "the fewest rows a table holds for its scan to use max_parallel_workers_per_gather", NULL }
+      "the fewest rows a table holds for its scan to use max_parallel_workers_per_gather", NULL },
+    { "buffer_replacement", SETTING_CHOICE, 0, 3, DSADB_DEFAULT_BUFFER_REPLACEMENT,
+      "with a buffer pool (buffer_pool_size), which page of the heap file the pool gives up for the next: "
+      "lru (least recently released), fifo (first admitted), clock (second chance, PostgreSQL's sweep) or "
+      "sieve (FIFO with visited bits and a hand that stays)", NULL },
+    { "row_eviction_threshold", SETTING_INT, 1, 100, DSADB_DEFAULT_EVICTION_THRESHOLD,
+      "with a buffer pool: percent of memory_limit past which rows leave memory for the heap file before the "
+      "next statement", NULL },
+    { "row_eviction_target", SETTING_INT, 0, 100, DSADB_DEFAULT_EVICTION_TARGET,
+      "with a buffer pool: percent of memory_limit that evicting rows brings memory back under", NULL }
 };
 
 static int spec_kind(int kind)
@@ -320,6 +340,17 @@ int db_setting_is_spec(int which)
     return spec_kind(settings[which].kind);
 }
 
+/* A choice setting's value by name (SHOW's), or NULL. */
+const char *db_setting_choice_name(int which, long value)
+{
+    const char *const *names;
+    long i;
+    if (which < 0 || which >= DB_SETTING_COUNT || settings[which].kind != SETTING_CHOICE) return NULL;
+    names = choices(which);
+    for (i = 0; names[i] && i < value; i++) continue;
+    return i == value ? names[i] : NULL;
+}
+
 /* pg_settings' vartype. */
 const char *db_setting_type(int which)
 {
@@ -348,6 +379,8 @@ const char *db_setting_category(int which)
     case DB_SETTING_LOG_STATEMENT: return "Reporting and Logging / What to Log";
     case DB_SETTING_AT_TIME_ZONE: return "Version and Platform Compatibility / Other Platforms and Clients";
     case DB_SETTING_PARALLEL_WORKERS: case DB_SETTING_PARALLEL_MIN_ROWS: return "Resource Usage / Asynchronous Behavior";
+    case DB_SETTING_BUFFER_REPLACEMENT: case DB_SETTING_EVICTION_THRESHOLD: case DB_SETTING_EVICTION_TARGET:
+        return "Resource Usage / Memory";
     }
     return "Resource Usage / Structures";
 }
@@ -537,6 +570,15 @@ const char *db_setting_report(const db_t *db, const char *name, size_t size, cha
         return db->text_mode & DB_TEXT_BACKSLASH ? "off" : "on";
     if (same_name(name, "max_prepared_transactions", size)) {
         sprintf(buffer, "%ld", db->max_prepared);
+        return buffer;
+    }
+    /* The pool's frames; 0 (no pool) keeps every row in memory. */
+    if (same_name(name, "buffer_pool_size", size) || same_name(name, "shared_buffers", size)) {
+        unsigned long bytes;
+        bytes = (unsigned long)db->buffer_pool_size;
+        if (bytes && !(bytes % (1024UL * 1024UL))) sprintf(buffer, "%luMB", bytes / (1024UL * 1024UL));
+        else if (bytes && !(bytes % 1024UL)) sprintf(buffer, "%lukB", bytes / 1024UL);
+        else sprintf(buffer, "%lu", bytes);
         return buffer;
     }
     /* A hot standby is read-only (libpq's target_session_attrs asks). */

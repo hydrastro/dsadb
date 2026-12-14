@@ -47,13 +47,15 @@ static db_status_t read_file(db_t *db, const char *path, db_snapshot_visitor_t *
     return status;
 }
 
-db_status_t db_visit_snapshot_stats(const db_config_t *config, const char *path,
+db_status_t db_visit_snapshot_stats_sized(const db_config_t *config, size_t size, const char *path,
     const char *table, db_snapshot_table_fn on_table, db_snapshot_row_fn on_row,
     void *user, db_memory_stats_t *memory)
 {
     db_t *db;
     db_snapshot_visitor_t visitor;
     db_status_t status;
+    db_config_t full;
+    config = db_config_complete(config, size, &full);
     if (memory) memset(memory, 0, sizeof(*memory));
     if (!path || !*path) return DB_ERROR;
     memset(&visitor, 0, sizeof(visitor));
@@ -70,11 +72,18 @@ db_status_t db_visit_snapshot_stats(const db_config_t *config, const char *path,
     return status;
 }
 
-db_status_t db_visit_snapshot(const db_config_t *config, const char *path,
+db_status_t (db_visit_snapshot_stats)(const db_config_t *config, const char *path,
+    const char *table, db_snapshot_table_fn on_table, db_snapshot_row_fn on_row,
+    void *user, db_memory_stats_t *memory)
+{
+    return db_visit_snapshot_stats_sized(config, DB_CONFIG_SIZE_1_0, path, table, on_table, on_row, user, memory);
+}
+
+db_status_t (db_visit_snapshot)(const db_config_t *config, const char *path,
     const char *table, db_snapshot_table_fn on_table, db_snapshot_row_fn on_row,
     void *user)
 {
-    return db_visit_snapshot_stats(config, path, table, on_table, on_row, user, NULL);
+    return db_visit_snapshot_stats_sized(config, DB_CONFIG_SIZE_1_0, path, table, on_table, on_row, user, NULL);
 }
 
 static db_status_t open_snapshot(const db_config_t *config, const char *path, int paged, db_t **out)
@@ -92,14 +101,26 @@ static db_status_t open_snapshot(const db_config_t *config, const char *path, in
     return DB_OK;
 }
 
-db_status_t db_open_snapshot(const db_config_t *config, const char *path, db_t **out)
+db_status_t db_open_snapshot_sized(const db_config_t *config, size_t size, const char *path, db_t **out)
 {
-    return open_snapshot(config, path, 0, out);
+    db_config_t full;
+    return open_snapshot(db_config_complete(config, size, &full), path, 0, out);
 }
 
-db_status_t db_open_snapshot_reader(const db_config_t *config, const char *path, db_t **out)
+db_status_t (db_open_snapshot)(const db_config_t *config, const char *path, db_t **out)
 {
-    return open_snapshot(config, path, 1, out);
+    return db_open_snapshot_sized(config, DB_CONFIG_SIZE_1_0, path, out);
+}
+
+db_status_t db_open_snapshot_reader_sized(const db_config_t *config, size_t size, const char *path, db_t **out)
+{
+    db_config_t full;
+    return open_snapshot(db_config_complete(config, size, &full), path, 1, out);
+}
+
+db_status_t (db_open_snapshot_reader)(const db_config_t *config, const char *path, db_t **out)
+{
+    return db_open_snapshot_reader_sized(config, DB_CONFIG_SIZE_1_0, path, out);
 }
 
 void db_reader_close(db_t *db)

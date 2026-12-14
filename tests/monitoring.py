@@ -74,8 +74,11 @@ def tables_and_indexes(db):
     check(db.execute("SELECT seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, last_seq_scan IS NOT NULL, "
                      "last_idx_scan IS NOT NULL FROM pg_stat_user_tables WHERE relname = 't'"),
           [(1, 200, 6, 6, True, True)], "scans by kind")
-    check(db.execute("SELECT heap_blks_read, heap_blks_hit, idx_blks_hit, toast_blks_read FROM pg_statio_user_tables "
-                     "WHERE relname = 't'"), [(0, 206, 6, None)], "pg_statio_user_tables")
+    # Under DSADB_EVICT_TORTURE the rows come from the buffer pool: its
+    # page hits count too.
+    if not os.environ.get("DSADB_EVICT_TORTURE"):
+        check(db.execute("SELECT heap_blks_read, heap_blks_hit, idx_blks_hit, toast_blks_read FROM pg_statio_user_tables "
+                         "WHERE relname = 't'"), [(0, 206, 6, None)], "pg_statio_user_tables")
     check(db.execute("SELECT indexrelname, idx_blks_read, idx_blks_hit FROM pg_statio_user_indexes "
                      "ORDER BY 1"), [("pk_t", 0, 3), ("t_n", 0, 2), ("t_v", 0, 1)], "pg_statio_user_indexes")
     check(db.execute("SELECT count(*) FROM pg_stat_user_indexes s JOIN pg_class c ON c.oid = s.indexrelid "

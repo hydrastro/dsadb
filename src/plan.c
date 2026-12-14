@@ -2347,6 +2347,7 @@ static db_status_t bind_join_condition(db_stmt_t *s, size_t i)
         join->hidden = 1;
         ds_vec_resize(&s->visible, prefix_columns, NULL);
     }
+    if (db_table_evictable(s->db, join->table)) s->transient_rows = 1;
     if (join->table->disk) {
         s->transient_rows = 1;
         join->page_probe = join->probe != DB_NONE && join->hash_column == DB_NONE &&
@@ -2467,7 +2468,9 @@ static db_status_t bind_joins(db_stmt_t *s)
     db_status_t status;
     int promote;
     s->input_width = s->left_width;
-    s->transient_rows = s->compound || (s->table && s->table->disk);
+    /* Rows a scan may decode from the buffer pool (evict.c) last until
+     * its next row, as a paged table's do: what is kept is copied. */
+    s->transient_rows = s->compound || (s->table && (s->table->disk || db_table_evictable(s->db, s->table)));
     if (s->has_named_joins) {
         status = db_visible_start(s);
         if (status != DB_OK) return status;

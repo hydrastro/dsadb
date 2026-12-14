@@ -363,24 +363,28 @@ db_status_t db_analyze_table(db_t *db, db_table_t *t, int automatic)
     n = seen = 0;
     seed = 0x2545F491UL;
     for (i = 0; i < ds_vec_size(&t->rows); i++) {
-        const db_value_t *row;
-        row = db_slot(t, i)->row;
-        if (!row) continue;
+        if (!db_slot(t, i)->stored) continue;
         if (n < room) {
-            sample[n].row = row;
+            sample[n].row = NULL;
             sample[n].position = i;
             n++;
         } else {
             size_t slot;
             slot = (size_t)(next_random(&seed) % (unsigned long)(seen + 1));
-            if (slot < room) {
-                sample[slot].row = row;
-                sample[slot].position = i;
-            }
+            if (slot < room) sample[slot].position = i;
         }
         seen++;
     }
     if (seen > room) qsort(sample, n, sizeof(*sample), compare_positions);
+    /* The sample's rows, evicted ones brought back (evict.c). */
+    for (i = 0; i < n; i++) sample[i].row = db_row_get(db, t, db_slot(t, sample[i].position));
+    if (db->row_fault != DB_OK) {
+        db_free(db, sample);
+        db_free(db, cells);
+        db_free(db, runs);
+        free_stats(db, st);
+        return db_row_fault_check(db);
+    }
     st->rows = (double)seen;
     st->changes = changes_of(t);
     st->width = width;

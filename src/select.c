@@ -82,7 +82,7 @@ static db_status_t build_int_hash(db_stmt_t *s, db_join_t *join, db_join_hash_t 
     count = 0;
     for (i = 0; i < total; i++) {
         const db_value_t *row;
-        row = db_slot(input, i)->row;
+        row = db_row_peek(s->db, input, db_slot(input, i), &join->held);
         if (!row) continue;
         cell = row + join->keys->right;
         if (cell->type == DB_INTEGER) count++;
@@ -101,7 +101,7 @@ static db_status_t build_int_hash(db_stmt_t *s, db_join_t *join, db_join_hash_t 
         long key;
         if (!(i & 1023) && DB_INTERRUPTED(s->db)) return DB_CANCELLED;
         i--;
-        row = db_slot(input, i)->row;
+        row = db_row_peek(s->db, input, db_slot(input, i), &join->held);
         if (!row) continue;
         cell = row + join->keys->right;
         if (cell->type != DB_INTEGER) continue;
@@ -207,7 +207,8 @@ static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
     while (i) {
         if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
         i--;
-        row = db_slot(join_input(join), i)->row;
+        /* The map keeps the row's own cells: an evicted row comes back. */
+        row = db_row_get(s->db, join_input(join), db_slot(join_input(join), i));
         if (!row) continue;
         key = hash_key(join, row, 1, cells);
         if (!key) continue;
@@ -219,7 +220,7 @@ static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
     return DB_OK;
 }
 
-static db_value_t *right_candidate(db_join_t *join, const db_value_t *row, size_t *slot)
+static db_value_t *right_candidate(db_stmt_t *s, db_join_t *join, const db_value_t *row, size_t *slot)
 {
     size_t i, *hit;
     db_key_t key;
@@ -243,7 +244,7 @@ static db_value_t *right_candidate(db_join_t *join, const db_value_t *row, size_
         i--;
         join->position = join->hash->next && join->hash->next[i] ? join->hash->next[i] : DB_NONE;
         *slot = i;
-        return db_slot(join_input(join), i)->row;
+        return (db_value_t *)db_row_peek(s->db, join_input(join), db_slot(join_input(join), i), &join->held);
     }
     if (join->probe != DB_NONE && join->hash_column == DB_NONE) {
         if (join->position || row[join->probe].type == DB_NULL) return NULL;
@@ -252,11 +253,12 @@ static db_value_t *right_candidate(db_join_t *join, const db_value_t *row, size_
         hit = db_keymap_get(&join_input(join)->index, &key);
         if (!hit) return NULL;
         *slot = *hit;
-        return db_slot(join_input(join), *hit)->row;
+        db_row_mark(join_input(join), *hit);
+        return (db_value_t *)db_row_peek(s->db, join_input(join), db_slot(join_input(join), *hit), &join->held);
     }
     while (join->position < ds_vec_size(&join_input(join)->rows)) {
         i = join->position++;
-        right = db_slot(join_input(join), i)->row;
+        right = (db_value_t *)db_row_peek(s->db, join_input(join), db_slot(join_input(join), i), &join->held);
         if (right) { *slot = i; return right; }
     }
     return NULL;
@@ -276,7 +278,7 @@ static db_status_t key_cursor_next(db_stmt_t *s, const db_value_t **row)
         keys = (const db_key_t *)ds_vec_data(&s->table->key_order->keys);
         slot = db_keymap_get(&s->table->index, &keys[k]);
         if (!slot) continue;
-        *row = db_slot(s->table, *slot)->row;
+        *row = db_row_peek(s->db, s->table, db_slot(s->table, *slot), &s->held);
         s->left_id = db_slot(s->table, *slot)->id;
         return DB_ROW;
     }
@@ -298,7 +300,7 @@ static db_status_t index_cursor_next(db_stmt_t *s, const db_value_t **row)
         return db_fail(s->db, DB_STATE, 0, message);
     }
     if (!got) return DB_DONE;
-    *row = db_slot(s->table, slot)->row;
+    *row = db_row_peek(s->db, s->table, db_slot(s->table, slot), &s->held);
     s->left_id = db_slot(s->table, slot)->id;
     return DB_ROW;
 }
@@ -338,21 +340,37 @@ static size_t leading_next(const db_leading_t *lead, const db_row_slot_t *slots,
         low = lead->low;
         span = lead->span;
         for (at = slots + i, end = slots + stop; at < end; at++) {
-            if (!at->row) continue;
-            a = at->row + column;
+            if (!at->stored) continue;
+            if (db_row_is_handle(at->stored)) break;
+            a = at->stored + column;
             if (a->type != DB_INTEGER || (unsigned long)a->u.basic.integer - low <= span) break;
         }
         return (size_t)(at - slots);
     }
     for (; i < stop; i++) {
         const db_value_t *a;
-        if (!slots[i].row) continue;
-        a = slots[i].row + column;
+        if (!slots[i].stored) continue;
+        /* An evicted row (evict.c): the caller reads it and decides. */
+        if (db_row_is_handle(slots[i].stored)) return i;
+        a = slots[i].stored + column;
         if (a->type != DB_INTEGER) return i;
         x = a->u.basic.integer;
         if (pass[(x > y) - (x < y) + 1]) return i;
     }
     return stop;
+}
+
+/* An evicted row leading_next stopped at, read: 1 when the leading
+ * comparison passes it, 0 when it fails it, -1 when db_test decides. */
+static int leading_row(const db_leading_t *lead, const db_value_t *row)
+{
+    const db_value_t *a;
+    long x;
+    a = row + lead->column;
+    if (a->type != DB_INTEGER) return -1;
+    if (lead->ranged) return (unsigned long)a->u.basic.integer - lead->low <= lead->span;
+    x = a->u.basic.integer;
+    return lead->pass[(x > lead->value) - (x < lead->value) + 1] != 0;
 }
 
 static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
@@ -389,10 +407,19 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
                     s->position = i;
                     if (i == stop) continue;
                     s->position++;
-                    *row = slots[i].row;
+                    if (db_row_is_handle(slots[i].stored)) {
+                        int passes;
+                        *row = db_row_peek(s->db, input, &slots[i], &s->held);
+                        passes = leading_row(&s->lead, *row);
+                        if (!passes) continue;
+                        s->left_id = slots[i].id;
+                        if (passes > 0 && s->lead.decides) s->where_checked = 1;
+                        return DB_ROW;
+                    }
+                    *row = slots[i].stored;
                     s->left_id = slots[i].id;
                     /* An INTEGER cell it passes passes a WHERE it decides. */
-                    if (s->lead.decides && slots[i].row[s->lead.column].type == DB_INTEGER) s->where_checked = 1;
+                    if (s->lead.decides && slots[i].stored[s->lead.column].type == DB_INTEGER) s->where_checked = 1;
                     return DB_ROW;
                 }
                 return DB_DONE;
@@ -406,8 +433,8 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
                 while (s->position < total) {
                     if (!(s->position & 4095) && DB_INTERRUPTED(s->db)) return DB_CANCELLED;
                     i = s->position++;
-                    if (!marks[i] || !slots[i].row) continue;
-                    *row = slots[i].row;
+                    if (!marks[i] || !slots[i].stored) continue;
+                    *row = db_row_peek(s->db, input, &slots[i], &s->held);
                     s->left_id = slots[i].id;
                     if (marks[i] == 1) s->where_checked = 1;
                     return DB_ROW;
@@ -418,8 +445,8 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
                 const db_row_slot_t *slot;
                 if (!(s->position & 255) && DB_INTERRUPTED(s->db)) return DB_CANCELLED;
                 slot = &slots[s->position++];
-                if (slot->row) {
-                    *row = slot->row;
+                if (slot->stored) {
+                    *row = db_row_peek(s->db, input, slot, &s->held);
                     s->left_id = slot->id;
                     return DB_ROW;
                 }
@@ -496,7 +523,7 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
         else if (s->id_order < 0) i = first + (total - 1 - s->position);
         else i = first + s->position;
         s->position++;
-        *row = input ? db_slot(input, i)->row : NULL;
+        *row = input ? db_row_peek(s->db, input, db_slot(input, i), &s->held) : NULL;
         if (!input || *row) {
             s->left_id = input ? db_slot(input, i)->id : 0;
             return DB_ROW;
@@ -546,7 +573,7 @@ static db_status_t next_unmatched(db_stmt_t *s, db_join_t *join, const db_value_
         } else {
             if (join->unmatched_position >= ds_vec_size(&input->rows)) return DB_DONE;
             slot = join->unmatched_position++;
-            *row = db_slot(input, slot)->row;
+            *row = db_row_peek(s->db, input, db_slot(input, slot), &join->held);
             if (!*row) continue;
             join->current_id = db_slot(input, slot)->id;
         }
@@ -650,7 +677,7 @@ static db_status_t next_candidate(db_stmt_t *s, db_join_t *join,
     /* SERIALIZABLE (ssi.c): a primary-key probe holds the key it reads. */
     if (s->db->ssi && !join->hash && join->probe != DB_NONE && join->hash_column == DB_NONE && !join->position)
         db_ssi_read_primary(s->db, join->table, s->joined_row + join->probe);
-    *row = right_candidate(join, s->joined_row, slot);
+    *row = right_candidate(s, join, s->joined_row, slot);
     if (!*row) return DB_DONE;
     join->current_id = db_slot(join_input(join), *slot)->id;
     return DB_ROW;
@@ -694,6 +721,7 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
                 /* A resident left table in slot order under one filter:
                  * the rows it rejects pass without a call per row. */
                 const db_row_slot_t *slots, *cell;
+                const db_value_t *current;
                 db_table_t *input;
                 size_t total;
                 input = s->left_copy ? s->left_copy : s->table;
@@ -714,20 +742,31 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
                         if (at == stop) continue;
                         cell = &slots[s->position++];
                         s->left_id = cell->id;
-                        if (s->lead.decides && cell->row[s->lead.column].type == DB_INTEGER) {
-                            row = cell->row;
+                        current = db_row_peek(s->db, input, cell, &s->held);
+                        if (db_row_is_handle(cell->stored)) {
+                            int passes;
+                            passes = leading_row(&s->lead, current);
+                            if (!passes) continue;
+                            if (passes > 0 && s->lead.decides) {
+                                row = current;
+                                status = DB_ROW;
+                                break;
+                            }
+                        } else if (s->lead.decides && current[s->lead.column].type == DB_INTEGER) {
+                            row = current;
                             status = DB_ROW;
                             break;
                         }
                     } else {
                         if (!(s->position & 255) && DB_INTERRUPTED(s->db)) return DB_CANCELLED;
                         cell = &slots[s->position++];
-                        if (!cell->row) continue;
+                        if (!cell->stored) continue;
                         s->left_id = cell->id;
+                        current = db_row_peek(s->db, input, cell, &s->held);
                     }
-                    status = db_test(s, s->left_filters->program, cell->row);
+                    status = db_test(s, s->left_filters->program, current);
                     if (status == DB_ROW) {
-                        row = cell->row;
+                        row = current;
                         break;
                     }
                     if (status != DB_DONE) return status;
@@ -774,10 +813,10 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
             while (join->position < DB_VSIZE(&join->table->rows)) {
                 const db_row_slot_t *candidate;
                 candidate = &slots[join->position++];
-                if (!candidate->row) continue;
+                if (!candidate->stored) continue;
                 if (!(join->position & 255) && DB_INTERRUPTED(s->db)) return DB_CANCELLED;
                 join->stats.candidates++;
-                memcpy(dest, candidate->row, join->width * sizeof(*dest));
+                memcpy(dest, db_row_peek(s->db, join->table, candidate, &join->held), join->width * sizeof(*dest));
                 /* ROW_ID() of this input reads the candidate's. */
                 join->current_id = candidate->id;
                 if (join->predicate) {
@@ -958,19 +997,19 @@ static db_status_t source_next(db_stmt_t *s, const db_value_t **out)
         status = s->joined_row ? joined_next(s, out) : left_next(s, out);
         if (status != DB_ROW) return status;
         if (s->probe_exact || (s->range_active && s->range_decides && !s->joined_row)) {
-            if (!skip_locked(s)) return DB_ROW;
-            status = DB_DONE;
+            status = skip_locked(s) ? DB_DONE : DB_ROW;
             continue;
         }
         if (s->where_checked) {
             s->where_checked = 0;
-            if (!skip_locked(s)) return DB_ROW;
-            status = DB_DONE;
+            status = skip_locked(s) ? DB_DONE : DB_ROW;
             continue;
         }
         status = predicate(s, s->predicate, *out);
         if (status == DB_ROW && skip_locked(s)) status = DB_DONE;
     } while (status == DB_DONE);
+    /* Every row that goes on, however its WHERE was decided: one a key
+     * range or the leading test passed too. */
     if (status == DB_ROW && s->hash_view) {
         size_t i;
         memcpy(s->hash_view, *out, s->input_width * sizeof(**out));
@@ -1524,9 +1563,14 @@ static db_status_t aggregate_step(db_stmt_t *s, db_aggregate_t *agg,
     if (agg->distinct && s->group_input != DB_GROUP_SINGLE_ROW) {
         if (s->sort_memory) return db_distinct_add(s, agg, &value);
         keys[ds_vec_size(&s->groups)] = value;
-        status = admit(s, agg->seen, keys);
-        if (status == DB_DONE) return DB_OK;
-        if (status != DB_ROW) return status;
+        if (db_map_contains(agg->seen, keys)) return DB_OK;
+        /* Rows that do not outlast the next one (transient rows, text
+         * rewound per row for hashed groups): the set keeps copies. */
+        if (s->transient_rows || s->hashing_groups || s->group_cursor) {
+            status = db_hold_text(s->db, keys, s->aggregate_key_width, &s->seen_text);
+            if (status != DB_OK) return status;
+        }
+        if (db_map_insert(agg->seen, keys, NULL) != DS_OK) return db_alloc_error(s->db);
     }
     return db_fold_value(s, agg, state, value);
 }
@@ -1717,7 +1761,7 @@ static int table_edge_id(db_table_t *table, int last, unsigned long *id)
     if (table->holes == n) return 1;
     for (i = 0; i < n; i++) {
         slot = db_slot(table, last ? n-1-i : i);
-        if (slot->row) { *id = slot->id; break; }
+        if (slot->stored) { *id = slot->id; break; }
     }
     return 1;
 }
@@ -1861,7 +1905,7 @@ static db_status_t global_group(db_stmt_t *s)
                 } else {
                     if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
                     i = probed ? s->probe_slots[pos] : s->lookup ? s->point_row : first + pos;
-                    row = slots[i].row;
+                    row = db_row_peek(s->db, input, &slots[i], &s->held);
                     if (!row) continue;
                     s->left_id = slots[i].id;
                 }
@@ -1942,7 +1986,7 @@ static db_status_t global_group(db_stmt_t *s)
                         if (marks[i] == 2) {
                             if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
                             s->left_id = slots[i].id;
-                            status = db_test(s, test, slots[i].row);
+                            status = db_test(s, test, db_row_peek(s->db, input, &slots[i], &s->held));
                             if (status != DB_ROW) {
                                 if (status != DB_DONE) break;
                                 status = DB_OK;
@@ -1962,8 +2006,16 @@ static db_status_t global_group(db_stmt_t *s)
                         stop = end - i > 4096 ? i + 4096 : end;
                         i = leading_next(&lead, slots, i, stop);
                         if (i == stop) continue;
-                        row = slots[i].row;
-                        if (lead.decides && row[lead.column].type == DB_INTEGER) {
+                        row = db_row_peek(s->db, input, &slots[i], &s->held);
+                        if (db_row_is_handle(slots[i].stored)) {
+                            int passes;
+                            passes = leading_row(&lead, row);
+                            if (!passes || (passes > 0 && lead.decides)) {
+                                sum += passes > 0;
+                                i++;
+                                continue;
+                            }
+                        } else if (lead.decides && row[lead.column].type == DB_INTEGER) {
                             sum++;
                             i++;
                             continue;
@@ -1978,9 +2030,10 @@ static db_status_t global_group(db_stmt_t *s)
                 }
                 for (i = first; i < end; i++) {
                     if (!(i & 255) && DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
-                    row = slots[i].row;
-                    if (!row) continue;
+                    if (!slots[i].stored) continue;
                     if (test) {
+                        /* COUNT(*) alone reads no evicted row (evict.c). */
+                        row = db_row_peek(s->db, input, &slots[i], &s->held);
                         s->left_id = slots[i].id;
                         status = db_test(s, test, row);
                         if (status != DB_ROW) {
@@ -2007,7 +2060,7 @@ static db_status_t global_group(db_stmt_t *s)
                     if (!(pos & 255) && DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
                     i = probed ? s->probe_slots[pos] : s->lookup ? s->point_row : first + pos;
                     if (marks && !marks[i]) continue;
-                    row = slots[i].row;
+                    row = db_row_peek(s->db, input, &slots[i], &s->held);
                     if (!row) continue;
                     s->left_id = slots[i].id;
                     decided = marks && marks[i] == 1;
@@ -2069,9 +2122,18 @@ static db_status_t global_group(db_stmt_t *s)
                 s->position = at;
                 if (at == stop) continue;
                 slot = &slots[s->position++];
-                row = slot->row;
+                row = db_row_peek(s->db, input, slot, &s->held);
                 s->left_id = slot->id;
-                if (!s->lead.decides || row[s->lead.column].type != DB_INTEGER) {
+                if (db_row_is_handle(slot->stored)) {
+                    int passes;
+                    passes = leading_row(&s->lead, row);
+                    if (!passes) continue;
+                    if (passes < 0 || !s->lead.decides) {
+                        status = db_test(s, s->predicate, row);
+                        if (status == DB_DONE) continue;
+                        if (status != DB_ROW) break;
+                    }
+                } else if (!s->lead.decides || row[s->lead.column].type != DB_INTEGER) {
                     status = db_test(s, s->predicate, row);
                     if (status == DB_DONE) continue;
                     if (status != DB_ROW) break;
@@ -2079,8 +2141,8 @@ static db_status_t global_group(db_stmt_t *s)
             } else {
                 if (!(s->position & 255) && DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
                 slot = &slots[s->position++];
-                if (!slot->row) continue;
-                row = slot->row;
+                if (!slot->stored) continue;
+                row = db_row_peek(s->db, input, slot, &s->held);
                 s->left_id = slot->id;
                 if (s->predicate) {
                     /* Marks decided by worker threads (parallel.c), in order. */
@@ -2505,6 +2567,7 @@ void db_close_groups(db_stmt_t *s)
             agg->seen = NULL;
         }
     }
+    db_free_text(s->db, &s->seen_text);
     g = s->group_cursor;
     if (!g) return;
     clear_group_values(s, g);
@@ -3238,7 +3301,7 @@ static db_status_t scan_top_column(db_stmt_t *s, size_t col)
     limit = NULL;
     for (i=0; i<n; i++) {
         if (!(i & 255) && DB_INTERRUPTED(s->db)) return DB_CANCELLED;
-        row = slots[i].row;
+        row = db_row_peek(s->db, s->table, &slots[i], &s->held);
         if (!row) continue;
         if (s->predicate) {
             s->left_id = slots[i].id;

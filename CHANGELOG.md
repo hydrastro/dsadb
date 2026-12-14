@@ -1,3 +1,70 @@
+# 1.17.0 — Buffer pool: data larger than memory
+
+- A buffer pool (`src/heap.c`, `src/evict.c`): with `buffer_pool_size`
+  (`--buffer-pool`, `db_config_t.buffer_pool_size`, `buffer_pool=` in
+  Python), rows leave memory for a heap file once memory passes
+  `row_eviction_threshold` percent of `memory_limit` (80), down to
+  `row_eviction_target` (60), and come back when read.
+  - The heap file: evicted rows as records on slotted pages (8 KiB,
+    `-DDSADB_HEAP_PAGE_BYTES`), larger ones in runs of pages, a stack of
+    pages with room again; cached by DSA's pager, whose frames are the
+    pool, under `buffer_replacement` (DSA's lru, fifo, clock, sieve;
+    clock by default, settable at any time). Unlinked at creation, beside
+    a live store or in the temporary directory.
+  - An evicted row's slot holds a handle (odd, top bit set); the keys
+    stay in their maps. Readers bring a row back into its slot
+    (`db_row_get`, `db_row_load`) or decode it into a holder that lasts
+    until their next row (`db_row_peek`): scans, constraint checks,
+    integrity checks, compaction and index builds read in place; writes,
+    lookups and joins' hash builds bring rows back.
+  - Safe points: a top-level statement's start with no read cursor, and
+    every 1,024 rows of a store being opened. Rows named by the open
+    transaction's, a parked transaction's or the snapshot history's
+    journals stay; a clock per table spares rows read by key or brought
+    back once. A pass that cannot reach the target waits for memory to
+    grow by a sixteenth of the limit.
+  - Headroom: since rows leave only between statements, a safe point
+    also keeps free what the largest recent statement added at its peak
+    (decaying by an eighth a statement, at most half the limit), so a
+    load in batches larger than the room above the threshold succeeds.
+  - UNIQUE maps keep their key cells' strings, so those strings stay
+    allocated with an evicted row and return with it.
+  - Records carry their table's column layout mark; statements that
+    change it (ADD, DROP, ALTER COLUMN TYPE) bring every row back first.
+  - A failed bring-back fails its statement (`db_row_fault_check`), before
+    a commit or any row goes out.
+  - `dsadb_buffer_pool` (frames, policy, heap pages, evicted rows and
+    bytes, hits, reads, writes, rows evicted, restored and read in place);
+    `pg_statio_user_tables.heap_blks_read`/`heap_blks_hit` and
+    `pg_stat_database.blks_read`/`blks_hit` count the pool; `SHOW
+    buffer_pool_size` and `shared_buffers` (SET: 55P02).
+  - `--memory-limit` and `--buffer-pool` take kB, MB, GB and TB.
+- `db_config_t` grew (`buffer_pool_size`) without breaking programs built
+  against 1.16 or earlier: the calls that take a config now pass the size
+  of the caller's struct (`db_config_init_sized`, `db_open_sized`,
+  `db_open_live_sized` and the rest, which the header's macros of the
+  same names call), and the plain symbols read only the eight 1.0
+  fields. Foreign-function mirrors of the 1.0 struct (the tests' ctypes
+  `Config`) call the plain symbols and keep working; with the struct
+  simply grown they had `db_config_init` write past their end, which a
+  test of 1.17's first build caught as a crash at the interpreter's exit.
+- `DSADB_EVICT_TORTURE=1`: every database pools and evicts every row it
+  may at every safe point; `make test-torture` runs the suites so, which
+  found and fixed two latent faults of transient rows (also a paged
+  table's): DISTINCT aggregates' sets kept strings of rows that did not
+  outlast them, and rows a key range or leading test passed skipped the
+  hash grouping's copy.
+- Larger than memory against SQLite (`bench/buffer_pool.py`, 400,000 rows
+  of 300 bytes, DSA DB limited to 64 MB with a 16 MB pool, SQLite with a
+  16 MB cache): random point lookups 3.9 µs (3.8), a hot 1% 1.0 µs (2.1),
+  durable updates 54 µs (51), a full scan 0.18 s (0.13), the load 1.5 s
+  (0.5).
+- Resident data, against 1.16: alternating embedded runs within their
+  spread; pgbench 0.97x (TPC-B) and 1.00x (select-only) over six paired
+  rounds. Against SQLite: 44 comparisons, no losses in one run, one
+  within noise in another (pk_join 1.4 µs against 1.3; 0.62 against 1.25
+  rerun); a durable one-row commit 43 µs (SQLite WAL 106).
+
 # 1.16.0 — Two-phase commit, parallel scans, logical replication
 
 - Two-phase commit (`src/twophase.c`): `PREPARE TRANSACTION`, `COMMIT

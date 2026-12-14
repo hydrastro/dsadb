@@ -60,12 +60,14 @@ static db_status_t add_check(db_stmt_t *s, db_change_t *change)
     db_check_def_t *def;
     db_check_t check;
     db_stmt_t *rules;
-    db_value_t *row;
+    const db_value_t *row;
+    db_row_holder_t held;
     size_t pos;
     db_status_t status;
     db = s->db;
     t = s->table;
     rules = NULL;
+    memset(&held, 0, sizeof(held));
     def = (db_check_def_t *)ds_vec_at(&s->check_defs, 0);
     check.name = db_copy(db, def->name, strlen(def->name));
     check.text = db_copy(db, def->text, strlen(def->text));
@@ -82,9 +84,11 @@ static db_status_t add_check(db_stmt_t *s, db_change_t *change)
     status = db_rules_statement(db, t, &rules);
     for (pos = 0; status == DB_OK && pos < ds_vec_size(&t->rows); pos++) {
         if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
-        row = db_slot(t, pos)->row;
+        row = db_row_peek(db, t, db_slot(t, pos), &held);
         if (row) status = db_check_row(rules, row);
+        if (status == DB_OK) status = db_row_fault_check(db);
     }
+    db_row_holder_release(db, &held);
     db_finalize(rules);
     if (status == DB_OK && db_check_enforced(check.text) && db_check_subquery(check.text))
         status = db_table_check_holds(db, t, &check);
@@ -102,15 +106,22 @@ static db_status_t add_check(db_stmt_t *s, db_change_t *change)
 }
 
 /* The first stored row with NULL in one of the columns, as its column. */
-static int key_has_null(db_table_t *t, const size_t *columns, size_t count, size_t *column)
+static int key_has_null(db_t *db, db_table_t *t, const size_t *columns, size_t count, size_t *column)
 {
-    db_value_t *row;
+    const db_value_t *row;
+    db_row_holder_t held;
     size_t pos, i;
+    memset(&held, 0, sizeof(held));
     for (pos = 0; pos < ds_vec_size(&t->rows); pos++) {
-        row = db_slot(t, pos)->row;
+        row = db_row_peek(db, t, db_slot(t, pos), &held);
         for (i = 0; row && i < count; i++)
-            if (row[columns[i]].type == DB_NULL) { *column = columns[i]; return 1; }
+            if (row[columns[i]].type == DB_NULL) {
+                *column = columns[i];
+                db_row_holder_release(db, &held);
+                return 1;
+            }
     }
+    db_row_holder_release(db, &held);
     return 0;
 }
 
@@ -141,7 +152,7 @@ static db_status_t add_unique(db_stmt_t *s, db_change_t *change)
     t = s->table;
     def = (db_unique_def_t *)ds_vec_at(&s->unique_defs, 0);
     if (def->primary && db_has_primary(t)) return db_fail(db, DB_CONSTRAINT, 0, "the table already has a primary key");
-    if (def->primary && key_has_null(t, def->index, def->count, &column)) {
+    if (def->primary && key_has_null(db, t, def->index, def->count, &column)) {
         sprintf(message, "primary key column %.63s contains NULL values",
                 ((db_column_t *)ds_vec_at(&t->columns, column))->name);
         return db_fail(db, DB_CONSTRAINT, 0, message);
@@ -518,7 +529,7 @@ db_status_t db_replay_constraint(db_t *db, db_table_t *t, int kind, const char *
         db_unique_t *u;
         size_t column;
         if (ds_vec_size(&t->uniques) == DB_MAX_UNIQUES) return db_fail(db, DB_CORRUPT, 0, "too many stored UNIQUEs");
-        if ((flags & 4) && (db_has_primary(t) || key_has_null(t, columns, count, &column)))
+        if ((flags & 4) && (db_has_primary(t) || key_has_null(db, t, columns, count, &column)))
             return db_fail(db, DB_CORRUPT, 0, "invalid stored primary key");
         if ((flags & 8) && !t->period_name) return db_fail(db, DB_CORRUPT, 0, "invalid stored WITHOUT OVERLAPS");
         status = db_unique_add(db, t, name, columns, count, flags & 15);

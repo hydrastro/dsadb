@@ -338,29 +338,37 @@ int db_sync_owed(const db_t *db)
     return db && db->sync_owed;
 }
 
-static void pack_slots(db_table_t *table)
+static void pack_slots(db_t *db, db_table_t *table)
 {
     size_t read, write;
     db_key_t key;
     db_row_slot_t *rows;
+    db_row_holder_t held;
+    const db_value_t *row;
     table->write_serial++;
     if (!table->holes) return;
+    memset(&held, 0, sizeof(held));
     rows = (db_row_slot_t *)ds_vec_data(&table->rows);
     write = 0;
     for (read = 0; read < ds_vec_size(&table->rows); read++) {
-        if (rows[read].row == NULL) continue;
+        if (rows[read].stored == NULL) continue;
         if (write != read) {
+            /* An evicted row's keys, read from its copy (evict.c). */
+            row = db_row_peek(db, table, &rows[read], &held);
             rows[write] = rows[read];
             if (table->primary != DB_NONE) {
-                db_primary_key(&rows[read].row[table->primary], &key);
+                db_primary_key(&row[table->primary], &key);
                 *db_keymap_get(&table->index, &key) = write;
             }
-            db_unique_repoint(table, rows[read].row, read, write);
+            db_unique_repoint(table, row, read, write);
         }
         write++;
     }
+    db_row_holder_release(db, &held);
     ds_vec_resize(&table->rows, write, NULL);
     table->holes = 0;
+    /* The clock's positions moved. */
+    db_cache_reset(db, table);
 }
 
 /* After a commit: when the rows the log changed since its last rewrite
@@ -443,7 +451,7 @@ db_status_t db_vacuum(db_t *db)
     /* The durable row ordinals have changed. This step cannot allocate. */
     cursor = 0;
     while (ds_rh_map_next(&db->catalog, &cursor, &key, &value))
-        pack_slots(*(db_table_t **)value);
+        pack_slots(db, *(db_table_t **)value);
     db->logged_changes = 0;
     db_stat_vacuumed(db, db->compacting || db->applying);
     if (db->live == NULL) return DB_OK;
@@ -801,6 +809,11 @@ static db_status_t open_directory(db_t *db, const char *path, int existing, int 
     live->directory = dir;
     do { rc = flock(dir, LOCK_EX | LOCK_NB); } while (rc < 0 && errno == EINTR);
     if (rc < 0) return errno == EWOULDBLOCK ? DB_BUSY : DB_IO;
+    /* The buffer pool's heap file goes beside the store (evict.c). */
+    if (db->buffer_pool_size && !db->heap_directory) {
+        db->heap_directory = db_copy(db, path, strlen(path));
+        if (!db->heap_directory) return db_alloc_error(db);
+    }
     ready = entry(dir, READY_NAME, &info);
     if (ready < 0) return DB_IO;
     if (ready && !S_ISDIR(info.st_mode)) return DB_FORMAT;
@@ -888,22 +901,35 @@ static db_status_t open_live(const db_config_t *config, const char *path,
     return DB_OK;
 }
 
-db_status_t db_open_live(const db_config_t *config, const char *path, db_t **out)
+db_status_t db_open_live_sized(const db_config_t *config, size_t size, const char *path, db_t **out)
 {
-    return open_live(config, path, NULL, 0, out);
+    db_config_t full;
+    return open_live(db_config_complete(config, size, &full), path, NULL, 0, out);
 }
 
-db_status_t db_open_live_rewound(const db_config_t *config, const char *path, unsigned long serial, db_t **out,
-                                 char *error, size_t room)
+db_status_t (db_open_live)(const db_config_t *config, const char *path, db_t **out)
+{
+    return db_open_live_sized(config, DB_CONFIG_SIZE_1_0, path, out);
+}
+
+db_status_t (db_open_live_rewound)(const db_config_t *config, const char *path, unsigned long serial, db_t **out,
+                                   char *error, size_t room)
+{
+    return db_open_live_rewound_sized(config, DB_CONFIG_SIZE_1_0, path, serial, out, error, room);
+}
+
+db_status_t db_open_live_rewound_sized(const db_config_t *config, size_t size, const char *path,
+                                       unsigned long serial, db_t **out, char *error, size_t room)
 {
     db_t *db;
     db_status_t status;
     ds_status_t rc;
+    db_config_t full;
     if (error && room) error[0] = '\0';
     if (out == NULL) return DB_ERROR;
     *out = NULL;
     if (path == NULL || !*path || !serial) return DB_ERROR;
-    status = db_open(config, &db);
+    status = db_open(db_config_complete(config, size, &full), &db);
     if (status != DB_OK) return status;
     status = open_directory(db, path, 0, 0);
     if (status == DB_OK) {
@@ -938,14 +964,27 @@ db_status_t db_open_live_rewound(const db_config_t *config, const char *path, un
     return DB_OK;
 }
 
-db_status_t db_open_live_reader(const db_config_t *config, const char *path, db_t **out)
+db_status_t db_open_live_reader_sized(const db_config_t *config, size_t size, const char *path, db_t **out)
 {
-    return open_live(config, path, NULL, 1, out);
+    db_config_t full;
+    return open_live(db_config_complete(config, size, &full), path, NULL, 1, out);
 }
 
-db_status_t db_seed_live(const db_config_t *config, const char *path,
-                         const char *snapshot, db_t **out)
+db_status_t (db_open_live_reader)(const db_config_t *config, const char *path, db_t **out)
 {
+    return db_open_live_reader_sized(config, DB_CONFIG_SIZE_1_0, path, out);
+}
+
+db_status_t db_seed_live_sized(const db_config_t *config, size_t size, const char *path,
+                               const char *snapshot, db_t **out)
+{
+    db_config_t full;
     if (snapshot == NULL) { if (out != NULL) *out = NULL; return DB_ERROR; }
-    return open_live(config, path, snapshot, 0, out);
+    return open_live(db_config_complete(config, size, &full), path, snapshot, 0, out);
+}
+
+db_status_t (db_seed_live)(const db_config_t *config, const char *path,
+                           const char *snapshot, db_t **out)
+{
+    return db_seed_live_sized(config, DB_CONFIG_SIZE_1_0, path, snapshot, out);
 }

@@ -406,14 +406,14 @@ static db_status_t append(db_t *db, db_table_t *view, const db_value_t *values)
     db_status_t status;
     width = ds_vec_size(&view->columns);
     slot.id = 0;
-    slot.row = (db_value_t *)db_calloc(db, width, sizeof(*slot.row));
-    if (!slot.row) return db_alloc_error(db);
+    slot.stored = (db_value_t *)db_calloc(db, width, sizeof(*slot.stored));
+    if (!slot.stored) return db_alloc_error(db);
     for (i = 0; i < width; i++) {
-        status = db_copy_cell(db, (db_column_t *)ds_vec_at(&view->columns, i), &values[i], slot.row+i);
-        if (status != DB_OK) { db_row_destroy(db, slot.row, width); return status; }
+        status = db_copy_cell(db, (db_column_t *)ds_vec_at(&view->columns, i), &values[i], slot.stored+i);
+        if (status != DB_OK) { db_row_destroy(db, slot.stored, width); return status; }
     }
     if (ds_vec_push(&view->rows, &slot) == DS_OK) return DB_OK;
-    db_row_destroy(db, slot.row, width);
+    db_row_destroy(db, slot.stored, width);
     return db_alloc_error(db);
 }
 
@@ -1911,7 +1911,7 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
     db_status_t status;
     size_t i, cursor;
     for (i = 0; i < ds_vec_size(&view->rows); i++)
-        db_row_destroy(db, db_slot(view, i)->row, ds_vec_size(&view->columns));
+        db_row_destroy(db, db_slot(view, i)->stored, ds_vec_size(&view->columns));
     ds_vec_clear(&view->rows);
     cursor = 0;
     if (view->info >= INFO_TABLE_PRIVILEGES && view->info <= INFO_ADMINISTRABLE_ROLES)

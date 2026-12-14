@@ -779,9 +779,9 @@ static db_status_t emit_row(db_stmt_t *s, db_derived_t *d, matcher_t *mt, size_t
     width = ds_vec_size(&t->columns);
     if (t->last_id == DB_ROW_ID_MAX) return db_fail(s->db, DB_LIMIT, 0, "too many derived rows");
     slot.id = ++t->last_id;
-    slot.row = (db_value_t *)db_calloc(s->db, width, sizeof(*slot.row));
-    if (!slot.row) return db_alloc_error(s->db);
-    if (ds_vec_push(&t->rows, &slot) != DS_OK) { db_free(s->db, slot.row); return db_alloc_error(s->db); }
+    slot.stored = (db_value_t *)db_calloc(s->db, width, sizeof(*slot.stored));
+    if (!slot.stored) return db_alloc_error(s->db);
+    if (ds_vec_push(&t->rows, &slot) != DS_OK) { db_free(s->db, slot.stored); return db_alloc_error(s->db); }
     in = row_pos != DB_NONE ? mt->st->rows[row_pos] : NULL;
     for (i = 0; i < m->output_count; i++) {
         k = m->output[i];
@@ -794,11 +794,11 @@ static db_status_t emit_row(db_stmt_t *s, db_derived_t *d, matcher_t *mt, size_t
         } else if (in) value = in[k];
         /* As derived tables do: TEXT is copied, other cells widen in place. */
         if (db_is_string(value.type)) {
-            status = db_copy_cell(s->db, (db_column_t *)ds_vec_at(&t->columns, i), &value, &slot.row[i]);
+            status = db_copy_cell(s->db, (db_column_t *)ds_vec_at(&t->columns, i), &value, &slot.stored[i]);
             if (status != DB_OK) return status;
         } else {
             db_widen(&value, ((db_column_t *)ds_vec_at(&t->columns, i))->type);
-            slot.row[i] = value;
+            slot.stored[i] = value;
         }
     }
     return DB_OK;

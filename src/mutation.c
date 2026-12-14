@@ -317,7 +317,7 @@ db_status_t db_apply_edits(db_t *db, db_change_t *change, int reverse)
         }
     }
     for (i = 0; i < n; i++)
-        db_slot(t, edits[i].position)->row = reverse ? edits[i].before : edits[i].after;
+        db_slot(t, edits[i].position)->stored = reverse ? edits[i].before : edits[i].after;
     if (change->kind == ST_DELETE) {
         if (reverse) t->holes -= n;
         else t->holes += n;
@@ -534,7 +534,7 @@ db_status_t db_check_final(db_stmt_t *s, size_t offset)
         slot = position == DB_NONE ? NULL : db_slot(s->table, position);
         for (j = 0; slot && j < ds_vec_size(&s->projections); j++) {
             projection = (db_projection_t *)ds_vec_at(&s->projections, j);
-            status = db_eval(s, projection->program, slot->row, &value);
+            status = db_eval(s, projection->program, db_row_get(s->db, s->table, slot), &value);
             if (status != DB_OK) return status;
             if (db_compare_values(&value, &row[j])) slot = NULL;
         }
@@ -705,15 +705,17 @@ static db_status_t mutate_in_place(db_stmt_t *stmt, size_t pos, size_t end)
     for (; pos < end; pos++) {
         if (DB_INTERRUPTED(stmt->db)) { status = DB_CANCELLED; break; }
         slot = (stmt->probe_list || stmt->range_active) ? stmt->probe_slots[pos] : pos;
-        row = db_slot(t, slot)->row;
-        if (!row) continue;
+        if (!db_slot(t, slot)->stored) continue;
         stmt->left_id = db_slot(t, slot)->id;
         if (stmt->predicate != NULL && !(stmt->range_active && stmt->range_decides)) {
-            status = db_test(stmt, stmt->predicate, row);
+            /* An evicted row is tested as a copy; one that matches comes back. */
+            status = db_test(stmt, stmt->predicate, db_row_peek(stmt->db, t, db_slot(t, slot), &stmt->held));
             if (status == DB_DONE) { status = DB_OK; continue; }
             if (status != DB_ROW) break;
             status = DB_OK;
         }
+        status = db_row_load(stmt->db, t, db_slot(t, slot), &row);
+        if (status != DB_OK) break;
         status = room_for_updates(stmt, n + 1, count);
         if (status != DB_OK) break;
         cells = stmt->update_cells + n * count;
@@ -734,7 +736,7 @@ static db_status_t mutate_in_place(db_stmt_t *stmt, size_t pos, size_t end)
     }
     /* Every value is ready: write them. */
     for (k = 0; k < n; k++) {
-        row = db_slot(t, stmt->update_slots[k])->row;
+        row = db_slot(t, stmt->update_slots[k])->stored;
         cells = stmt->update_cells + k * count;
         for (i = 0; i < count; i++) {
             db_value_release(stmt->db, &row[targets[i].column]);
@@ -790,17 +792,20 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
     for (; status == DB_OK && pos < end; pos++) {
         if (DB_INTERRUPTED(stmt->db)) { status = DB_CANCELLED; break; }
         edit.position = (stmt->probe_list || stmt->range_active) ? stmt->probe_slots[pos] : pos;
-        edit.before = db_slot(stmt->table, edit.position)->row;
         edit.after = NULL;
-        if (edit.before == NULL) continue;
+        if (db_slot(stmt->table, edit.position)->stored == NULL) continue;
         stmt->left_id = db_slot(stmt->table, edit.position)->id;
-        /* Slots of a key range the WHERE is exactly satisfy it. */
+        /* Slots of a key range the WHERE is exactly satisfy it. An evicted
+         * row is tested as a copy; one that matches comes back (evict.c). */
         if (stmt->predicate != NULL && !(stmt->range_active && stmt->range_decides)) {
-            status = db_test(stmt, stmt->predicate, edit.before);
+            status = db_test(stmt, stmt->predicate,
+                             db_row_peek(stmt->db, stmt->table, db_slot(stmt->table, edit.position), &stmt->held));
             if (status == DB_DONE) { status = DB_OK; continue; }
             if (status != DB_ROW) break;
             status = DB_OK;
         }
+        status = db_row_load(stmt->db, stmt->table, db_slot(stmt->table, edit.position), &edit.before);
+        if (status != DB_OK) break;
         /* FOR PORTION OF changes the rows whose period overlaps the bounds. */
         if (stmt->portion_name &&
             (db_compare_values(&edit.before[stmt->table->period_start], &stmt->portion_values[1]) >= 0 ||
@@ -860,7 +865,7 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
             return db_fail(s->db, DB_LIMIT, 0, "table row ID space exhausted");
         if (t->primary != DB_NONE && db_keymap_contains(&t->index, &key))
             return db_fail(s->db, DB_CONSTRAINT, 0, "duplicate primary key");
-        slot.row = *incoming;
+        slot.stored = *incoming;
         slot.id = t->last_id + 1;
         change->kind = ST_INSERT;
         change->first = pos = ds_vec_size(&t->rows);
@@ -872,7 +877,7 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
             return db_alloc_error(s->db);
         }
         if (ds_vec_size(&t->uniques) || ds_vec_size(&t->indexes)) {
-            status = db_unique_insert(s->db, t, slot.row, pos);
+            status = db_unique_insert(s->db, t, slot.stored, pos);
             if (status != DB_OK) {
                 if (t->primary != DB_NONE) db_keymap_remove(&t->index, &key, NULL);
                 ds_vec_pop(&t->rows, NULL);
@@ -890,7 +895,8 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
     cols = (db_column_t *)ds_vec_data(&t->columns);
     edit.position = *hit;
     s->left_id = db_slot(t, *hit)->id;
-    edit.before = db_slot(t, edit.position)->row;
+    status = db_row_load(s->db, t, db_slot(t, edit.position), &edit.before);
+    if (status != DB_OK) return status;
     memcpy(input, edit.before, width * sizeof(*input));
     memcpy(input + width, *incoming, width * sizeof(*input));
     if (s->upsert_predicate) {
@@ -932,7 +938,7 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
         if (status != DB_OK) db_row_destroy(s->db, edit.after, width);
         return status;
     }
-    db_slot(t, edit.position)->row = edit.after;
+    db_slot(t, edit.position)->stored = edit.after;
     return DB_OK;
 }
 
@@ -962,7 +968,7 @@ db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending)
             slot = db_slot(s->table, change->kind == ST_INSERT ? change->first :
                            ((db_edit_t *)ds_vec_at(&change->items, 0))->position);
             s->left_id = slot->id;
-            status = db_return_row(s, slot->row);
+            status = db_return_row(s, db_row_get(s->db, s->table, slot));
             if (status != DB_OK) break;
         }
     }

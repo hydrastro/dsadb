@@ -85,30 +85,31 @@ void db_undo_to(db_t *db, size_t count)
                 /* Slots of other sessions' transactions follow (concurrency.c):
                  * these become holes and keep their ids. */
                 size_t p;
+                /* The transaction's own rows: never evicted (evict.c). */
                 for (p = entry.first; p < end; p++) {
                     db_row_slot_t *held;
                     held = db_slot(t, p);
-                    if (!held->row) continue;
+                    if (!held->stored) continue;
                     if (t->primary != DB_NONE) {
-                        db_primary_key(&held->row[t->primary], &key);
+                        db_primary_key(&held->stored[t->primary], &key);
                         db_keymap_remove(&t->index, &key, NULL);
                     }
-                    db_unique_remove(t, held->row, p);
-                    db_row_destroy(db, held->row, ds_vec_size(&t->columns));
-                    held->row = NULL;
+                    db_unique_remove(t, held->stored, p);
+                    db_row_drop(db, t, held->stored);
+                    held->stored = NULL;
                     t->holes++;
                 }
                 t->write_serial++;
             } else while (ds_vec_size(&t->rows) > entry.first) {
                 ds_vec_pop(&t->rows, &slot);
                 t->last_id--;
-                if (t->primary != DB_NONE && slot.row) {
-                    db_primary_key(&slot.row[t->primary],&key);
+                if (t->primary != DB_NONE && slot.stored) {
+                    db_primary_key(&slot.stored[t->primary],&key);
                     db_keymap_remove(&t->index, &key, NULL);
                 }
-                if (slot.row) db_unique_remove(t, slot.row, ds_vec_size(&t->rows));
+                if (slot.stored) db_unique_remove(t, slot.stored, ds_vec_size(&t->rows));
                 else if (t->holes) t->holes--;
-                db_row_destroy(db, slot.row, ds_vec_size(&t->columns));
+                db_row_drop(db, t, slot.stored);
             }
         }
         db_release_change(db, &entry, 0);
@@ -125,9 +126,9 @@ void db_clear_table(db_t *db, db_table_t *t)
     db_index_t *ix;
     size_t i;
     t->write_serial++;
-    for (i = 0; i < ds_vec_size(&t->rows); i++)
-        db_row_destroy(db, db_slot(t, i)->row, ds_vec_size(&t->columns));
+    for (i = 0; i < ds_vec_size(&t->rows); i++) db_row_drop(db, t, db_slot(t, i)->stored);
     ds_vec_clear(&t->rows);
+    db_cache_reset(db, t);
     t->holes = 0;
     db_keymap_clear(&t->index);
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
@@ -159,6 +160,8 @@ db_status_t db_finish_transaction(db_t *db)
     db_table_t *empty[16];
     size_t i, j, n, persistent;
     int overflow;
+    /* An evicted row that could not come back: what read it is unsound. */
+    if (db->row_fault != DB_OK) return db_row_fault_check(db);
     /* SERIALIZABLE: a pivot between transactions fails (ssi.c). */
     if (db->ssi) {
         status = db_ssi_precommit(db);

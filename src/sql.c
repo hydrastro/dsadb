@@ -20100,6 +20100,11 @@ static void session_assignments(parser_t *p)
                                       "parameter \"max_prepared_transactions\" cannot be changed without restarting "
                                       "the server (--max-prepared-transactions)");
             return;
+        } else if (setting && (!strcmp(name, "buffer_pool_size") || !strcmp(name, "shared_buffers"))) {
+            p->status = db_fail_state(p->stmt->db, "55P02", DB_STATE, p->start,
+                                      "parameter \"buffer_pool_size\" cannot be changed without restarting "
+                                      "the server (--buffer-pool)");
+            return;
         } else if (setting && !strcmp(name, "standard_conforming_strings")) {
             int off;
             off = keyword(p, "off") || keyword(p, "false") || (p->token == TK_NUMBER && !p->number);

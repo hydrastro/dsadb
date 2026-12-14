@@ -717,7 +717,7 @@ db_status_t db_copy_read(db_stmt_t *s, db_derived_t *d)
     c->skipped = 0;
     skip = c->skip_lines + (c->header ? 1 : 0);
     status = DB_OK;
-    slot.row = NULL;
+    slot.stored = NULL;
     while (status == DB_OK) {
         if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
         more = next_record(&r, &status);
@@ -737,8 +737,8 @@ db_status_t db_copy_read(db_stmt_t *s, db_derived_t *d)
             break;
         }
         if (t->last_id == DB_ROW_ID_MAX) { status = db_fail(db, DB_LIMIT, 0, "too many rows to copy"); break; }
-        slot.row = (db_value_t *)db_calloc(db, width, sizeof(*slot.row));
-        if (!slot.row) { status = db_alloc_error(db); break; }
+        slot.stored = (db_value_t *)db_calloc(db, width, sizeof(*slot.stored));
+        if (!slot.stored) { status = db_alloc_error(db); break; }
         for (i = 0; i < width && status == DB_OK; i++) {
             copy_field_t *f;
             int null;
@@ -754,18 +754,18 @@ db_status_t db_copy_read(db_stmt_t *s, db_derived_t *d)
                     null = 1;
             }
             if (null) {
-                db_value_clear(&slot.row[i]);
+                db_value_clear(&slot.stored[i]);
                 continue;
             }
-            status = convert_field(scratch, col, r.buf + f->start, f->end - f->start, &slot.row[i]);
+            status = convert_field(scratch, col, r.buf + f->start, f->end - f->start, &slot.stored[i]);
             if (status != DB_OK) status = locate(db, status, r.line, col->name);
         }
         if (status != DB_OK && c->on_error_ignore && status != DB_NOMEM && status != DB_CANCELLED &&
             status != DB_FORMAT) {
             /* ON_ERROR ignore: the row is left out. */
             db_clear_error(db);
-            db_row_destroy(db, slot.row, width);
-            slot.row = NULL;
+            db_row_destroy(db, slot.stored, width);
+            slot.stored = NULL;
             c->skipped++;
             status = DB_OK;
             continue;
@@ -773,9 +773,9 @@ db_status_t db_copy_read(db_stmt_t *s, db_derived_t *d)
         if (status != DB_OK) break;
         slot.id = ++t->last_id;
         if (ds_vec_push(&t->rows, &slot) != DS_OK) { status = db_alloc_error(db); break; }
-        slot.row = NULL;
+        slot.stored = NULL;
     }
-    if (slot.row) db_row_destroy(db, slot.row, width);
+    if (slot.stored) db_row_destroy(db, slot.stored, width);
     db_finalize(scratch);
     db_free(db, r.buf);
     db_free(db, data);

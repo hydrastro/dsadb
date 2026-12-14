@@ -57,8 +57,10 @@ programs do not change.
 
 - A buffer pool over DSA's `pager` with a replacement policy
   (`replacement`, `sieve_cache`): fix/unfix, dirty pages, a database larger
-  than memory, and an open that reads pages on demand instead of
-  rebuilding every row.
+  than memory (done in 1.17: rows evicted to a heap file the pool caches),
+  and an open that reads pages on demand instead of rebuilding every row
+  (left: the store opens under the memory limit, but it still reads every
+  row once).
 
 ### Reliability manager
 
@@ -304,6 +306,22 @@ rows. The paged reader already reads stores larger than memory, but only
 read-only, so a buffer pool with writable pages (DSA's pager and
 paged_btree) means a storage layer underneath the executor, not a
 feature beside it.
+
+1.17 closed the last of the four: data larger than memory. Rather than
+a storage layer of pages under the executor, rows leave memory as a
+whole (anti-caching, as H-Store does it): an evicted row's slot keeps a
+handle, its keys stay in their maps, and the row itself waits in a heap
+file that DSA's pager caches, under a replacement policy of DSA's. The
+executor reads evicted rows in place, decoded for one row as a paged
+table's are, or brings them back; rows that journals and snapshots name
+stay. A torture mode that evicts every row at every statement ran the
+whole suite through those paths. Left: each row keeps its slot and keys
+in memory (about 40 bytes, more with string UNIQUE keys), a
+transaction's own changes must fit, and opening a store reads every row
+once; persistent B+ trees for the keys and an open that reads on demand
+would lift those. Also left: page compression and encryption, a
+standby's own log, the server on more than one core, and pg_dump's
+catalog queries.
 
 ## Design: concurrent transactions
 

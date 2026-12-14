@@ -3443,6 +3443,7 @@ struct db_index_text {
     /* Documents added in ascending INTEGER primary key so far. */
     int key_ordered, has_last;
     db_key_t last_key;
+    db_row_holder_t held;          /* An evicted row read for a document (evict.c). */
 };
 
 #define TEXT_PENDING_FLOOR 4096
@@ -3464,6 +3465,7 @@ void db_text_drop(db_index_t *ix)
     x = ix->text;
     if (!x) return;
     ix->text = NULL;
+    db_row_holder_release(x->db, &x->held);
     ds_invidx_destroy(&x->inv);
     text_drop_forward(x);
     ds_vec_destroy(&x->doc_slot);
@@ -3525,7 +3527,8 @@ static int text_add(struct db_index_text *x, const db_table_t *t, const db_index
     fts_vector_t vector;
     size_t i, none, doc;
     int ok;
-    row = slot < ds_vec_size((ds_vec_t *)&t->rows) ? db_slot((db_table_t *)t, slot)->row : NULL;
+    row = slot < ds_vec_size((ds_vec_t *)&t->rows) ?
+          db_row_peek(x->db, (db_table_t *)t, db_slot((db_table_t *)t, slot), &x->held) : NULL;
     if (!row) return 1;
     v = &row[ix->columns[0]];
     if (v->type == DB_NULL) return 1;
@@ -3609,7 +3612,7 @@ static db_status_t text_build(db_t *db, const db_table_t *t, db_index_t *ix)
     if (t->primary != DB_NONE && rows) {
         keys = (text_key_t *)db_alloc(db, rows * sizeof(*keys));
         for (i = 0; keys && i < rows; i++) {
-            row = db_slot((db_table_t *)t, i)->row;
+            row = db_row_peek(db, (db_table_t *)t, db_slot((db_table_t *)t, i), &x->held);
             if (!row) continue;
             if (!db_primary_key(&row[t->primary], &keys[n].key)) break;
             keys[n++].slot = i;
@@ -3625,6 +3628,7 @@ static db_status_t text_build(db_t *db, const db_table_t *t, db_index_t *ix)
     }
     for (i = 0; i < (keys ? n : rows) && !x->broken; i++)
         if (!text_add(x, t, ix, keys ? keys[i].slot : i)) break;
+    db_row_holder_release(db, &x->held);
     db_free(db, keys);
     if (i < (keys ? n : rows) && !x->broken) {
         db_text_drop(ix);
@@ -3721,7 +3725,8 @@ static int text_forwards(struct db_index_text *x, const db_table_t *t, const db_
         if (!ds_invidx_contains(&x->inv, doc)) continue;
         /* A live document's row holds the tsvector it was added from. */
         slot = *(size_t *)ds_vec_at(&x->doc_slot, doc);
-        row = slot < ds_vec_size((ds_vec_t *)&t->rows) ? db_slot((db_table_t *)t, slot)->row : NULL;
+        row = slot < ds_vec_size((ds_vec_t *)&t->rows) ?
+              db_row_peek(x->db, (db_table_t *)t, db_slot((db_table_t *)t, slot), &x->held) : NULL;
         if (!row || row[ix->columns[0]].type != DB_TEXT) {
             text_drop_forward(x);
             return 0;
@@ -4019,7 +4024,7 @@ int db_text_candidates(db_stmt_t *s, db_index_t *ix, const db_value_t *query, si
         ds_invidx_cursor_open(&x->inv, q->text, q->size, &c);
         for (n = 0; n < limit && ds_invidx_cursor_next(&c);) {
             slot = doc_slot[c.doc];
-            if (slot < slots && slot_doc[slot] == c.doc && slot < rows && db_slot(s->table, slot)->row)
+            if (slot < slots && slot_doc[slot] == c.doc && slot < rows && db_slot(s->table, slot)->stored)
                 s->index_slots[n++] = slot;
         }
         fts_release(&m);
@@ -4085,7 +4090,7 @@ int db_text_candidates(db_stmt_t *s, db_index_t *ix, const db_value_t *query, si
         } else doc = set.ids[j];
         /* A row written since its document was added has a later one. */
         slot = doc_slot[doc];
-        if (slot >= slots || slot_doc[slot] != doc || slot >= rows || !db_slot(s->table, slot)->row) continue;
+        if (slot >= slots || slot_doc[slot] != doc || slot >= rows || !db_slot(s->table, slot)->stored) continue;
         if (judge) {
             if (doc >= fwd_docs) continue;
             if (chained) {
@@ -4126,7 +4131,7 @@ db_status_t db_text_check(db_t *db, db_table_t *t, db_index_t *ix)
     x = ix->text;
     if (!x || x->broken || x->version != t->version || ds_vec_size(&x->pending)) return DB_OK;
     for (slot = 0; slot < ds_vec_size(&t->rows); slot++) {
-        row = db_slot(t, slot)->row;
+        row = db_row_peek(db, t, db_slot(t, slot), &x->held);
         if (!row || row[ix->columns[0]].type != DB_TEXT) continue;
         doc = slot < ds_vec_size(&x->slot_doc) ? *(size_t *)ds_vec_at(&x->slot_doc, slot) : DB_NONE;
         if (doc == DB_NONE || *(size_t *)ds_vec_at(&x->doc_slot, doc) != slot)

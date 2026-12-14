@@ -788,6 +788,8 @@ db_status_t db_logical_snapshot(db_t *db, const char *publication, unsigned char
     void *value;
     db_table_t *t;
     db_status_t status;
+    db_row_holder_t held;
+    memset(&held, 0, sizeof(held));
     *out = NULL;
     *out_size = 0;
     status = publication_tables(db, publication, &tables);
@@ -800,13 +802,14 @@ db_status_t db_logical_snapshot(db_t *db, const char *publication, unsigned char
     while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
         t = *(db_table_t **)value;
         if (!published_kind(t) || t->disk || !in_publication(&tables, t->name, strlen(t->name))) continue;
-        for (i = rows = 0; i < ds_vec_size(&t->rows); i++) rows += ((db_row_slot_t *)ds_vec_at(&t->rows, i))->row != NULL;
+        for (i = rows = 0; i < ds_vec_size(&t->rows); i++) rows += ((db_row_slot_t *)ds_vec_at(&t->rows, i))->stored != NULL;
         put_change(&b, 'I', t, rows);
         for (i = 0; i < ds_vec_size(&t->rows); i++) {
             const db_value_t *row;
-            row = ((db_row_slot_t *)ds_vec_at(&t->rows, i))->row;
+            row = db_row_peek(db, t, (db_row_slot_t *)ds_vec_at(&t->rows, i), &held);
             if (row) put_row(&b, t, row);
         }
+        db_row_holder_release(db, &held);
         changes++;
     }
     db_free(db, tables.list);

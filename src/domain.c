@@ -186,9 +186,11 @@ db_status_t db_domain_validate(db_t *db, db_table_t *domain)
     void *entry;
     db_table_t *t;
     db_column_t *col;
-    db_value_t *row;
+    const db_value_t *row;
+    db_row_holder_t held;
     db_status_t status;
     char message[200];
+    memset(&held, 0, sizeof(held));
     status = db_domain_rules(db, domain, &rules);
     if (status != DB_OK) return status;
     cursor = 0;
@@ -200,9 +202,10 @@ db_status_t db_domain_validate(db_t *db, db_table_t *domain)
             if (!col->domain || strcmp(col->domain, domain->name)) continue;
             for (pos = 0; status == DB_OK && pos < ds_vec_size(&t->rows); pos++) {
                 if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
-                row = db_slot(t, pos)->row;
+                row = db_row_peek(db, t, db_slot(t, pos), &held);
                 if (!row) continue;
                 status = db_domain_check(rules, &row[i]);
+                if (status == DB_OK) status = db_row_fault_check(db);
                 if (status == DB_CONSTRAINT) {
                     sprintf(message, row[i].type == DB_NULL ? "column %.63s of table %.63s contains null values" :
                             "column %.63s of table %.63s contains values that violate the new constraint",
@@ -212,6 +215,7 @@ db_status_t db_domain_validate(db_t *db, db_table_t *domain)
             }
         }
     }
+    db_row_holder_release(db, &held);
     db_finalize(rules);
     return status;
 }

@@ -493,6 +493,29 @@ static int parse_bytes(const char *text, size_t *out)
     return 1;
 }
 
+/* Bytes with an optional unit, as PostgreSQL reads memory settings: kB,
+ * MB, GB or TB (1024-based; the B and the case optional). */
+static int parse_size(const char *text, size_t *out)
+{
+    char digits[32];
+    size_t n, value, unit;
+    for (n = 0; text[n] >= '0' && text[n] <= '9' && n < sizeof(digits) - 1; n++) digits[n] = text[n];
+    digits[n] = '\0';
+    if (!n || !parse_bytes(digits, &value)) return 0;
+    text += n;
+    unit = 1;
+    if (*text == 'k' || *text == 'K') unit = 1024;
+    else if (*text == 'm' || *text == 'M') unit = 1024UL * 1024UL;
+    else if (*text == 'g' || *text == 'G') unit = 1024UL * 1024UL * 1024UL;
+    else if (*text == 't' || *text == 'T') unit = (size_t)1024UL * 1024UL * 1024UL * 1024UL;
+    else if (*text) return 0;
+    if (*text) text++;
+    if (*text == 'b' || *text == 'B') text++;
+    if (*text || value > (size_t)-1 / unit) return 0;
+    *out = value * unit;
+    return 1;
+}
+
 /* ---- replicas, base backups, recovery ------------------------------------ */
 
 /* No database in directory yet: missing, empty, or a base backup that did
@@ -843,8 +866,10 @@ int main(int argc, char **argv)
             if (!parse_bytes(argv[++i], &sort_memory)) goto usage;
             sort_set = 1;
         } else if (!strcmp(argv[i], "--memory-limit") && !memory_set) {
-            if (!parse_bytes(argv[++i], &config.memory_limit) || !config.memory_limit) goto usage;
+            if (!parse_size(argv[++i], &config.memory_limit) || !config.memory_limit) goto usage;
             memory_set = 1;
+        } else if (!strcmp(argv[i], "--buffer-pool") && !config.buffer_pool_size) {
+            if (!parse_size(argv[++i], &config.buffer_pool_size) || !config.buffer_pool_size) goto usage;
         } else if (!strcmp(argv[i], "--list-snapshot") && !visit_path) {
             visit_path = argv[++i];
         } else if (!strcmp(argv[i], "--scan-snapshot") && !visit_path && i + 2 < argc) {
@@ -1015,6 +1040,7 @@ usage:
     fputs("       dsadb --base-backup DIR (--replica-of CONNINFO | --database SRC) [--incremental]\n", stderr);
     fputs("       dsadb --database DIR --rewind-from CONNINFO\n", stderr);
     fputs("       dsadb ... [--max-prepared-transactions N]   (two-phase commit: PREPARE TRANSACTION)\n", stderr);
+    fputs("       dsadb ... [--buffer-pool BYTES]   (rows past memory leave for a heap file this pool caches)\n", stderr);
     fputs("       dsadb --database DIR --recover-from ARCHIVE [--recovery-target-time TIME | --recovery-target-serial N] [--recovery-target-exclusive] [--serve ...]\n", stderr);
     fputs("       dsadb [--memory-limit BYTES] [--memory-stats] (--list-snapshot FILE | --scan-snapshot FILE TABLE) | --version\n", stderr);
     return EXIT_FAILURE;

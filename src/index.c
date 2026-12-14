@@ -83,6 +83,7 @@ struct db_index_order {
     order_pair_t peek;             /* db_index_cursor_peek's pair. */
     unsigned long version;
     unsigned long serial;          /* Changes whenever the view is rebuilt or merged. */
+    db_row_holder_t held;          /* An evicted row a pair is checked against (evict.c). */
 };
 
 static void pairs_release(db_t *db, ds_vec_t *pairs)
@@ -389,6 +390,7 @@ static void order_drop(db_index_t *ix)
     struct db_index_order *o;
     o = ix->order;
     if (!o) return;
+    db_row_holder_release(o->db, &o->held);
     pairs_release(o->db, &o->pairs);
     tree_destroy(o);
     ds_vec_destroy(&o->pairs);
@@ -507,7 +509,7 @@ static db_status_t order_build(db_t *db, db_table_t *t, db_index_t *ix)
     }
     sorted = 1;
     for (i = 0; i < ds_vec_size(&t->rows); i++) {
-        row = db_slot(t, i)->row;
+        row = db_row_peek(db, t, db_slot(t, i), &o->held);
         if (!row) continue;
         if (!make_pair(db, &row[ix->columns[0]], i, &pair)) { order_drop(ix); return db_alloc_error(db); }
         if (ds_vec_size(&o->pairs) && compare_pairs(ds_vec_back(&o->pairs), &pair) >= 0) sorted = 0;
@@ -592,7 +594,7 @@ db_status_t db_index_order_ready(db_t *db, db_table_t *t, db_index_t *ix)
     for (i = 0; i < ds_vec_size(&o->pending); i++) {
         slot = slots[i];
         if ((i && slot == slots[i - 1]) || slot >= ds_vec_size(&t->rows)) continue;
-        row = db_slot(t, slot)->row;
+        row = db_row_peek(db, t, db_slot(t, slot), &o->held);
         if (!row) continue;
         if (!make_pair(db, &row[ix->columns[0]], slot, &pair)) {
             pairs_release(db, &fresh);
@@ -681,7 +683,7 @@ static int pair_current(const db_table_t *t, const db_index_t *ix, const order_p
 {
     const db_value_t *row;
     if (p->slot >= ds_vec_size((ds_vec_t *)&t->rows)) return 0;
-    row = db_slot((db_table_t *)t, p->slot)->row;
+    row = db_row_peek(ix->order->db, (db_table_t *)t, db_slot((db_table_t *)t, p->slot), &ix->order->held);
     return row && !db_compare_values(&row[ix->columns[0]], &p->value) &&
            row[ix->columns[0]].type == p->value.type;
 }
@@ -796,7 +798,7 @@ static db_status_t order_check(db_t *db, db_table_t *t, db_index_t *ix)
         p = q;
     }
     for (pos = 0; pos < ds_vec_size(&t->rows); pos++) {
-        row = db_slot(t, pos)->row;
+        row = db_row_peek(db, t, db_slot(t, pos), &ix->order->held);
         if (!row) continue;
         probe.value = row[ix->columns[0]];
         probe.slot = pos;
@@ -1060,11 +1062,13 @@ db_status_t db_index_new(db_t *db, db_table_t *t, const char *name, const size_t
                          const db_index_options_t *options, db_index_t **out)
 {
     db_index_t *ix;
-    db_value_t *row;
+    const db_value_t *row;
+    db_row_holder_t held;
     unsigned long h;
     size_t pos;
     db_status_t status;
     *out = NULL;
+    memset(&held, 0, sizeof(held));
     ix = (db_index_t *)db_calloc(db, 1, sizeof(*ix));
     if (!ix) return db_alloc_error(db);
     ix->count = count;
@@ -1082,9 +1086,11 @@ db_status_t db_index_new(db_t *db, db_table_t *t, const char *name, const size_t
     if (status == DB_OK && db_map_reserve(&ix->chains.heads, ds_vec_size(&t->rows) - t->holes) != DS_OK)
         status = db_alloc_error(db);
     for (pos = 0; status == DB_OK && pos < ds_vec_size(&t->rows); pos++) {
-        row = db_slot(t, pos)->row;
+        row = db_row_peek(db, t, db_slot(t, pos), &held);
         if (row && row_hash(ix, row, &h)) link_slot(ix, h, pos);
     }
+    db_row_holder_release(db, &held);
+    if (status == DB_OK) status = db_row_fault_check(db);
     if (status != DB_OK) {
         db_index_free(db, ix);
         return status;
@@ -1271,13 +1277,16 @@ db_status_t db_index_check(db_t *db, db_table_t *t)
     unsigned long h, other;
     const void *key;
     void *value;
+    db_row_holder_t held, before;
     size_t i, pos, live, chained, cursor, *head, at;
+    memset(&held, 0, sizeof(held));
+    memset(&before, 0, sizeof(before));
     for (i = 0; i < ds_vec_size(&t->indexes); i++) {
         ix = index_at(t, i);
         c = &ix->chains;
         live = 0;
         for (pos = 0; pos < ds_vec_size(&t->rows); pos++) {
-            row = db_slot(t, pos)->row;
+            row = db_row_peek(db, t, db_slot(t, pos), &held);
             if (!row || !row_hash(ix, row, &h)) continue;
             live++;
             if (pos >= c->capacity) return db_fail(db, DB_CORRUPT, 0, "index chains miss a row");
@@ -1285,7 +1294,8 @@ db_status_t db_index_check(db_t *db, db_table_t *t)
                 head = (size_t *)db_map_get(&c->heads, &h);
                 if (!head || *head != pos) return db_fail(db, DB_CORRUPT, 0, "index chain head is wrong");
             } else if (c->prev[pos] >= ds_vec_size(&t->rows) || c->next[c->prev[pos]] != pos ||
-                       !db_slot(t, c->prev[pos])->row || !row_hash(ix, db_slot(t, c->prev[pos])->row, &other) ||
+                       !db_slot(t, c->prev[pos])->stored ||
+                       !row_hash(ix, db_row_peek(db, t, db_slot(t, c->prev[pos]), &before), &other) ||
                        other != h) return db_fail(db, DB_CORRUPT, 0, "index chain link is wrong");
             if (c->next[pos] != DB_NONE && (c->next[pos] >= ds_vec_size(&t->rows) || c->prev[c->next[pos]] != pos))
                 return db_fail(db, DB_CORRUPT, 0, "index chain link is wrong");
@@ -1299,7 +1309,9 @@ db_status_t db_index_check(db_t *db, db_table_t *t)
         if (ix->order && order_check(db, t, ix) != DB_OK) return db->error.code;
         if (ix->text && db_text_check(db, t, ix) != DB_OK) return db->error.code;
     }
-    return DB_OK;
+    db_row_holder_release(db, &held);
+    db_row_holder_release(db, &before);
+    return db_row_fault_check(db);
 }
 
 /* An index name is unique in the database. */
@@ -1351,25 +1363,28 @@ int db_index_key_usable(const db_table_t *t, const size_t *columns, size_t count
 
 /* Slots whose cells equal `key` (in index column order), newest first;
  * returns how many there are, storing at most `capacity`. */
-size_t db_index_find(const db_index_t *ix, const db_table_t *t, const db_value_t *key, size_t *slots,
+size_t db_index_find(db_t *db, const db_index_t *ix, const db_table_t *t, const db_value_t *key, size_t *slots,
                      size_t capacity)
 {
     const db_index_chains_t *c;
     const size_t *head;
     const db_value_t *row;
+    db_row_holder_t held;
     unsigned long h;
     size_t pos, j, n;
+    memset(&held, 0, sizeof(held));
     for (j = 0; j < ix->count; j++) if (key[j].type == DB_NULL) return 0;
     c = &ix->chains;
     h = db_tuple_hash(key, ix->count);
     head = (const size_t *)db_map_get(&c->heads, &h);
     n = 0;
     for (pos = head ? *head : DB_NONE; pos != DB_NONE; pos = c->next[pos]) {
-        row = db_slot((db_table_t *)t, pos)->row;
+        row = db_row_peek(db, (db_table_t *)t, db_slot((db_table_t *)t, pos), &held);
         for (j = 0; j < ix->count && !db_compare_values(&row[ix->columns[j]], &key[j]); j++) {}
         if (j < ix->count) continue;
         if (n < capacity) slots[n] = pos;
         n++;
     }
+    db_row_holder_release(db, &held);
     return n;
 }

@@ -59,7 +59,7 @@ def scoping(dsadb):
     check(show(db, "checkpoint_pages"), "1024", "default")
     check(show(db, "wal_writer_delay"), "200", "default")
     check(db.execute("SHOW ALL")[0][:2], ("at_time_zone", "standard"), "SHOW ALL")
-    check(len(db.execute("SHOW ALL")), 28, "SHOW ALL rows")
+    check(len(db.execute("SHOW ALL")), 31, "SHOW ALL rows")
     for value, text in (("off", "off"), ("'on'", "on"), ("false", "off"), ("1", "on"), ("no", "off"),
                         ("TRUE", "on"), ("\"off\"", "off")):
         db.execute("SET synchronous_commit = " + value)

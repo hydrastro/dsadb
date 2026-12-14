@@ -82,6 +82,8 @@ least desirable retained row. All operator buffers use the database allocator.
 | `src/twophase.c` | Two-phase commit: prepared transactions' files, holds, commit markers, restart restore |
 | `src/parallel.c` | Parallel scans: worker threads marking a resident table's WHERE before the scan reads it in order |
 | `src/logical.c` | Logical replication: publications and subscriptions, the logical record written at commit, filtering, the first copy, applying by key |
+| `src/heap.c` | The buffer pool's file: evicted rows on slotted pages, cached by DSA's pager with a replacement policy, a free space stack, large records in runs of pages |
+| `src/evict.c` | Rows that leave memory: handles in their slots, bringing rows back (into the slot, or a reader's holder), the clock per table, safe points, the rows journals and snapshots name, UNIQUE keys' strings kept |
 | `src/monitor.c` | Statistics counters (transactions, sessions, WAL, checkpoints, VACUUM and ANALYZE, transaction ids), database size, their resets |
 | `src/upstream.c` | A replica's client of its primary: conninfo, authentication (SCRAM), base backup, streaming, timeouts |
 | `src/cli.c` | Script splitting and TSV display; no engine semantics |

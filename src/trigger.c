@@ -533,8 +533,9 @@ static void entry_row(const db_change_t *e, size_t i, db_value_t **old_row, db_v
     const db_edit_t *edit;
     *old_row = *new_row = NULL;
     if (e->kind == ST_INSERT) {
+        /* The transaction's own rows: never evicted (evict.c). */
         *new_row = ds_vec_size((ds_vec_t *)&e->items) ? *(db_value_t **)ds_vec_at((ds_vec_t *)&e->items, i) :
-                   db_slot(e->table, e->first + i)->row;
+                   db_slot(e->table, e->first + i)->stored;
         return;
     }
     edit = (const db_edit_t *)ds_vec_at((ds_vec_t *)&e->items, i);
@@ -555,7 +556,7 @@ static db_status_t fill_transitions(db_t *db, trigger_run_t *r, size_t mark, siz
     for (side = 0; side < 2; side++) {
         t = r->transition[side];
         if (!t) continue;
-        for (i = 0; i < ds_vec_size(&t->rows); i++) db_row_destroy(db, db_slot(t, i)->row, width);
+        for (i = 0; i < ds_vec_size(&t->rows); i++) db_row_destroy(db, db_slot(t, i)->stored, width);
         ds_vec_clear(&t->rows);
         t->last_id = 0;
         for (i = mark; i < end; i++) {
@@ -570,7 +571,7 @@ static db_status_t fill_transitions(db_t *db, trigger_run_t *r, size_t mark, siz
                     status = db_copy_cell(db, (db_column_t *)ds_vec_at(&t->columns, k), &rows[side][k], &copy[k]);
                     if (status != DB_OK) { db_row_destroy(db, copy, width); return status; }
                 }
-                slot.row = copy;
+                slot.stored = copy;
                 slot.id = ++t->last_id;
                 if (ds_vec_push(&t->rows, &slot) != DS_OK) {
                     db_row_destroy(db, copy, width);

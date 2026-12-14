@@ -1,4 +1,4 @@
-# DSA DB 1.16.0
+# DSA DB 1.17.0
 
 An embedded relational database in strict C89, built on
 [hydrastro/dsa](https://github.com/hydrastro/dsa): one library that keeps
@@ -69,6 +69,69 @@ shared snapshot for parallel reads. For remote hosts, see the [network
 benchmark guide](bench/network/README.md).
 
 ## Features
+
+### Buffer pool: data larger than memory
+
+```sh
+dsadb --database /srv/main --serve --memory-limit 8GB --buffer-pool 2GB   # rows past memory leave for the pool
+```
+
+```sql
+SHOW buffer_pool_size;                              -- 2GB (shared_buffers answers too)
+SET buffer_replacement = 'sieve';                   -- lru, fifo, clock (default) or sieve
+SET row_eviction_threshold = 85;                    -- percent of memory_limit that starts eviction
+SELECT evicted_rows, hits, reads, writes, rows_restored FROM dsadb_buffer_pool;
+SELECT relname, heap_blks_read, heap_blks_hit FROM pg_statio_user_tables;
+```
+
+With a buffer pool (`--buffer-pool`, `buffer_pool_size` in `db_config_t`,
+`buffer_pool=` in Python), a database is no longer bound by its
+`memory_limit`. When memory passes `row_eviction_threshold` percent of the
+limit (80) at a safe point, rows leave for a heap file until memory is
+back under `row_eviction_target` (60). The heap file holds them on
+slotted pages that DSA's pager caches: the pool is its frames, with pin
+counts, dirty pages written back when a frame is reused, and the
+replacement policy `buffer_replacement` chooses (DSA's LRU, FIFO, CLOCK or
+SIEVE). The file is a cache beside the store (or in `--temp-dir`),
+unlinked from the start: the store stays the database.
+
+- An evicted row's slot keeps a handle; its keys stay in the primary-key
+  map, the UNIQUE maps and the indexes, so lookups find it as before. A
+  lookup or a write brings it back; a scan reads it in place, decoded
+  into the scan's own buffer, and it stays evicted. Rows are chosen by a
+  clock per table: rows read by key or brought back are spared once, rows
+  a scan passed are not.
+- Safe points are the start of a top-level statement with no cursor
+  open, and every 1,024 rows while a store opens, so a store larger than
+  memory opens under the limit. Rows a transaction's journal names (its
+  own changes, a parked transaction's, or commits a snapshot still reads)
+  stay in memory: one transaction's changes must fit. Since rows leave
+  only between statements, a safe point also keeps free what the largest
+  recent statement added (decaying, at most half the limit), so loads in
+  large batches fit.
+- In C, set `buffer_pool_size` after `db_config_init`. Programs built
+  against an older header keep working with this library: the header's
+  macros pass the struct's size, and the plain symbols read the 1.0
+  fields.
+- Statements over tables that may evict are planned as a paged table's
+  are: what they keep past the next row, they copy.
+- Each row keeps about 40 bytes in memory (its slot and primary key),
+  plus its UNIQUE keys' strings; the rest leaves.
+- `DSADB_EVICT_TORTURE=1` gives every database a pool and evicts every row
+  it may at every safe point; `make test-torture` runs the whole suite so.
+
+Against SQLite on the same machine, 400,000 rows of 300 bytes (120 MB)
+with DSA DB limited to 64 MB and a 16 MB pool, SQLite with a 16 MB page
+cache, both durable (`bench/buffer_pool.py`): random point lookups took
+3.9 µs at the median (SQLite 3.8), lookups of a hot 1% 1.0 µs (2.1) and
+durable updates 54 µs (51); a full scan took 0.18 s (0.13) and the load
+1.5 s (0.5), as evicted rows are written once to the heap file besides
+the store. With every row resident, nothing measurable changed: the
+embedded benchmark's 44 comparisons with SQLite gave no losses in one run
+and one within noise in another (a primary-key join, 1.4 µs against 1.3,
+which measured 0.62 against 1.25 when rerun); alternating runs of 1.16
+and 1.17 differed by less than their run-to-run spread, and pgbench gave
+0.97x (TPC-B) and 1.00x (select-only) of 1.16 over six paired rounds.
 
 ### Two-phase commit, parallel scans and logical replication
 

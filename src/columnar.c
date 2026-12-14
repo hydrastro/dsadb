@@ -169,7 +169,7 @@ static int mirror_prepare(db_t *db, db_table_t *t, const size_t *columns, size_t
             drop_columns(db, m);
             return 0;
         }
-        for (i = 0; i < n; i++) m->live[i] = slots[i].row != NULL;
+        for (i = 0; i < n; i++) m->live[i] = slots[i].stored != NULL;
         m->serial = t->write_serial;
         m->version = t->version;
         m->rows = n;
@@ -208,7 +208,12 @@ static int mirror_prepare(db_t *db, db_table_t *t, const size_t *columns, size_t
                 stopped = 1;
                 break;
             }
-            row = slots[i].row;
+            row = slots[i].stored;
+            /* A mirror is built from resident rows alone (evict.c). */
+            if (db_row_is_handle(row)) {
+                ok = 0;
+                break;
+            }
             for (j = 0; j < k; j++) {
                 mirror_column_t *c;
                 const db_value_t *v;

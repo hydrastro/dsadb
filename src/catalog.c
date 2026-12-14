@@ -141,9 +141,10 @@ void db_finish_truncate(db_t *db, db_change_t *change, int commit)
     t = change->table;
     db_key_order_drop(db, t);
     if (commit) {
+        /* Before the maps go: an evicted row's kept strings are its own. */
         for (i = 0; i < ds_vec_size(&old->rows); i++) {
             slot = (db_row_slot_t *)ds_vec_at(&old->rows, i);
-            db_row_destroy(db, slot->row, ds_vec_size(&t->columns));
+            db_row_drop(db, t, slot->stored);
         }
         ds_vec_destroy(&old->rows);
         db_keymap_destroy(&old->index);
@@ -194,8 +195,10 @@ static db_status_t check_resident_rows(db_t *db, db_table_t *table)
     unsigned long previous;
     db_row_slot_t *slot;
     db_column_t *column;
-    db_value_t *cell;
+    const db_value_t *cell, *row;
+    db_row_holder_t held;
     db_key_t key;
+    memset(&held, 0, sizeof(held));
     count = ds_vec_size(&table->rows);
     holes = 0;
     previous = 0;
@@ -204,20 +207,23 @@ static db_status_t check_resident_rows(db_t *db, db_table_t *table)
         if (slot->id <= previous || slot->id > table->last_id)
             return db_fail(db, DB_CORRUPT, 0, "invalid row ID order or high-water mark");
         previous = slot->id;
-        if (!slot->row) { holes++; continue; }
+        if (!slot->stored) { holes++; continue; }
+        row = db_row_peek(db, table, slot, &held);
         for (j = 0; j < ds_vec_size(&table->columns); j++) {
             column = (db_column_t *)ds_vec_at(&table->columns, j);
-            cell = &slot->row[j];
+            cell = &row[j];
             if (cell->type != column->type && (cell->type != DB_NULL || column->not_null))
                 return db_fail(db, DB_CORRUPT, 0, "stored value violates column definition");
         }
         if (table->primary == DB_NONE) continue;
-        if (!db_primary_key(&slot->row[table->primary], &key))
+        if (!db_primary_key(&row[table->primary], &key))
             return db_fail(db, DB_CORRUPT, 0, "invalid primary key");
         position = db_keymap_get(&table->index, &key);
         if (!position || *position != i)
             return db_fail(db, DB_CORRUPT, 0, "primary key points to the wrong row");
     }
+    db_row_holder_release(db, &held);
+    if (db->row_fault != DB_OK) return db_row_fault_check(db);
     if (holes != table->holes || db_keymap_size(&table->index) !=
         (table->primary == DB_NONE ? 0 : count - holes))
         return db_fail(db, DB_CORRUPT, 0, "row or primary-key index count mismatch");
@@ -311,9 +317,9 @@ static void free_rows(db_t *db, ds_vec_t *rows, size_t cell, int containers_only
     size_t i;
     for (i = 0; i < ds_vec_size(rows); i++) {
         slot = (db_row_slot_t *)ds_vec_at(rows, i);
-        if (!slot->row) continue;
-        if (!containers_only) db_value_release(db, &slot->row[cell]);
-        db_free(db, slot->row);
+        if (!slot->stored) continue;
+        if (!containers_only) db_value_release(db, &slot->stored[cell]);
+        db_free(db, slot->stored);
     }
     ds_vec_destroy(rows);
 }
@@ -342,13 +348,21 @@ static db_status_t rebuild(db_t *db, db_table_t *t, db_column_change_t *c, int a
     for (i = 0; i < ds_vec_size(&t->rows); i++) {
         old = (db_row_slot_t *)ds_vec_at(&t->rows, i);
         slot.id = old->id;
-        slot.row = NULL;
-        if (old->row) {
-            slot.row = (db_value_t *)db_calloc(db, add ? width + 1 : width - 1, sizeof(db_value_t));
-            if (!slot.row) goto nomem;
+        slot.stored = NULL;
+        if (old->stored) {
+            db_value_t *was;
+            /* The versions share cells: an evicted row comes back first. */
+            if (db_row_load(db, t, old, &was) != DB_OK) {
+                status = db->error.code;
+                free_rows(db, &rows, add ? width : 0, !add);
+                ds_vec_destroy(&columns);
+                return status;
+            }
+            slot.stored = (db_value_t *)db_calloc(db, add ? width + 1 : width - 1, sizeof(db_value_t));
+            if (!slot.stored) goto nomem;
             for (j = 0; j < width; j++) {
                 if (!add && j == cell) continue;
-                slot.row[add || j < cell ? j : j - 1] = old->row[j];
+                slot.stored[add || j < cell ? j : j - 1] = was[j];
             }
             if (add) {
                 db_value_t fresh;
@@ -362,9 +376,9 @@ static db_status_t rebuild(db_t *db, db_table_t *t, db_column_change_t *c, int a
                     fresh.u.basic.text.data = uuid;
                     fresh.u.basic.text.size = 36;
                 }
-                status = db_copy_cell(db, col, &fresh, &slot.row[width]);
+                status = db_copy_cell(db, col, &fresh, &slot.stored[width]);
                 if (status != DB_OK) {
-                    db_free(db, slot.row);
+                    db_free(db, slot.stored);
                     free_rows(db, &rows, width, 0);
                     ds_vec_destroy(&columns);
                     return status;
@@ -447,13 +461,17 @@ static db_status_t change_type(db_t *db, db_table_t *t, db_column_change_t *c, c
         if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
         old = (db_row_slot_t *)ds_vec_at(&t->rows, i);
         slot.id = old->id;
-        slot.row = NULL;
-        if (old->row) {
-            slot.row = (db_value_t *)db_calloc(db, width, sizeof(db_value_t));
-            if (!slot.row) { status = db_alloc_error(db); break; }
-            for (j = 0; j < width; j++) if (j != cell) slot.row[j] = old->row[j];
-            status = db_convert_value(scratch, &next, &old->row[cell], &slot.row[cell]);
-            if (status != DB_OK) { db_free(db, slot.row); break; }
+        slot.stored = NULL;
+        if (old->stored) {
+            db_value_t *was;
+            /* The versions share cells: an evicted row comes back first. */
+            status = db_row_load(db, t, old, &was);
+            if (status != DB_OK) break;
+            slot.stored = (db_value_t *)db_calloc(db, width, sizeof(db_value_t));
+            if (!slot.stored) { status = db_alloc_error(db); break; }
+            for (j = 0; j < width; j++) if (j != cell) slot.stored[j] = was[j];
+            status = db_convert_value(scratch, &next, &was[cell], &slot.stored[cell]);
+            if (status != DB_OK) { db_free(db, slot.stored); break; }
         }
         ds_vec_push(&rows, &slot);
     }
@@ -477,7 +495,7 @@ static db_status_t change_type(db_t *db, db_table_t *t, db_column_change_t *c, c
     for (i = 0; status == DB_OK && i < ds_vec_size(&t->rows); i++) {
         db_value_t *row;
         if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
-        row = db_slot(t, i)->row;
+        row = db_slot(t, i)->stored;
         if (row) status = db_check_row(rules, row);
     }
     db_finalize(rules);
@@ -546,7 +564,7 @@ db_status_t db_add_generated(db_t *db, db_change_t *change, const char *text)
     status = db_rules_statement(db, t, &rules);
     for (i = 0; status == DB_OK && i < ds_vec_size(&t->rows); i++) {
         if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
-        row = db_slot(t, i)->row;
+        row = db_slot(t, i)->stored;
         if (row) status = db_generate_column(rules, row, c->index);
     }
     if (rules) db_finalize(rules);
@@ -752,13 +770,21 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
             /* A column of a domain falls back to the domain's default. */
             db_domain_inherit(db, col);
         } else if (action == 3) {
+            db_row_holder_t held;
+            memset(&held, 0, sizeof(held));
             for (i = 0; i < ds_vec_size(&t->rows); i++) {
-                db_value_t *row;
-                row = db_slot(t, i)->row;
+                const db_value_t *row;
+                row = db_row_peek(db, t, db_slot(t, i), &held);
                 if (row && row[c->index].type == DB_NULL) {
+                    db_row_holder_release(db, &held);
                     db_free(db, c);
                     return db_fail(db, DB_CONSTRAINT, 0, "column contains NULL values");
                 }
+            }
+            db_row_holder_release(db, &held);
+            if (db->row_fault != DB_OK) {
+                db_free(db, c);
+                return db_row_fault_check(db);
             }
             col->not_null = 1;
         } else {

@@ -40,9 +40,14 @@ static void decide(const worker_t *w)
     const db_value_t *row;
     int pass;
     for (i = w->lo; i < w->hi; i++) {
-        row = w->slots[i].row;
+        row = w->slots[i].stored;
         if (!row) {
             w->marks[i] = 0;
+            continue;
+        }
+        /* An evicted row: the statement's own thread brings it back. */
+        if (db_row_is_handle(row)) {
+            w->marks[i] = 2;
             continue;
         }
         pass = db_fast_decide(w->s, w->p, row);
