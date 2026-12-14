@@ -1,4 +1,4 @@
-# DSA DB 1.15.0
+# DSA DB 1.16.0
 
 An embedded relational database in strict C89, built on
 [hydrastro/dsa](https://github.com/hydrastro/dsa): one library that keeps
@@ -70,6 +70,123 @@ benchmark guide](bench/network/README.md).
 
 ## Features
 
+### Two-phase commit, parallel scans and logical replication
+
+```sh
+dsadb --database /srv/main --serve --max-prepared-transactions 64     # two-phase commit on
+```
+
+```sql
+BEGIN; UPDATE accounts SET balance = balance - 30 WHERE id = 1;
+PREPARE TRANSACTION 'transfer-42';            -- durable now; the session is free
+COMMIT PREPARED 'transfer-42';                -- from any session of its owner, after a restart too
+SELECT gid, prepared, owner FROM pg_prepared_xacts;
+
+SET max_parallel_workers_per_gather = 4;      -- worker threads decide a large table's WHERE
+SELECT count(*) FROM events WHERE payload LIKE '%timeout%';
+
+CREATE PUBLICATION shop FOR TABLE orders, items;                     -- on one server
+CREATE SUBSCRIPTION shop_copy CONNECTION 'host=main.lan user=dsadb' PUBLICATION shop;   -- on another
+SELECT pubname, tablename FROM pg_publication_tables;
+```
+
+**Two-phase commit.** `PREPARE TRANSACTION 'gid'` first checks the
+transaction as `COMMIT` would: deferred constraints, assertions,
+serializable validation, and a REPEATABLE READ snapshot's rebase. Other
+transactions that wrote its rows lose, as at a commit. It then keeps the
+commit's segment in `dsadb.prepared/`, synced before the statement
+returns. The transaction leaves the session, which is free for the next
+one.
+- Until it ends, the tables it wrote and their foreign-key neighbours
+  take no other change: a write fails at once with 55P03, and VACUUM and
+  compaction wait. PostgreSQL holds row locks and makes writers wait, so
+  a client here retries instead.
+- `COMMIT PREPARED 'gid'` applies the segment as a replica applies one.
+  It appends the segment with a marker record naming the prepared file,
+  syncs, and only then removes the file. A store opened after a crash in
+  between finds the marker and drops the file.
+- `ROLLBACK PREPARED` removes the file first.
+- Prepared transactions survive restarts and are listed in
+  `pg_prepared_xacts`. Only their owner or the superuser may end them
+  (42501).
+- It is off by default, as in PostgreSQL. `--max-prepared-transactions N`
+  turns it on (`db_set_max_prepared_transactions` embedded), and SHOW
+  reports the limit; SET refuses it (55P02).
+- PostgreSQL's errors: a gid in use (42710), an unknown one (42704),
+  inside a transaction block (25001), the limit reached (53400). A
+  transaction that changed the schema, roles or privileges, used
+  temporary tables, or sent NOTIFY cannot be prepared (0A000).
+- psycopg's two-phase API (`tpc_begin`, `tpc_prepare`, `tpc_recover`,
+  `tpc_commit`, `tpc_rollback`) works, recovery after a restart included.
+- Unlike PostgreSQL, a prepared transaction reaches replicas only once
+  committed, and row locks it took with FOR UPDATE end at PREPARE.
+
+**Parallel scans.** Before a scan of a large resident table reads its
+rows, worker threads decide its WHERE for every row. Each thread takes a
+share of the slots, and the statement's own thread works too. The scan
+then reads the marks in slot order, so rows come out, and aggregates add
+up, exactly as with one thread.
+- Workers run only the fast filters' pure part: comparisons, ranges, NULL
+  tests, LIKE shapes, IN lists and INTEGER arithmetic over the row,
+  literals and parameters. A row they cannot decide is left to the
+  statement's thread. Predicates with subqueries, outer references or
+  variables stay serial.
+- A leading INTEGER comparison that decides the whole WHERE keeps its
+  single-thread skip, which is faster.
+- It covers SELECT scans, COUNT(*), the INTEGER aggregates and grouped
+  aggregates; joins, UPDATE, DELETE and EXPLAIN ANALYZE scan as before.
+- Settings: `max_parallel_workers_per_gather` (2, as PostgreSQL; 0 turns
+  it off; never more than the processors less one) and
+  `min_parallel_rows` (100,000).
+- On this two-core machine, over two million rows: a `LIKE '%99%'` count
+  went from 66 to 25 ms, `v + g > 99000` from 71 to 33 ms, and a filtered
+  COUNT/MIN/MAX from 23 to 14 ms.
+
+**Logical replication** between DSA DB servers, both writable.
+- `CREATE PUBLICATION name [FOR TABLE a, b | FOR ALL TABLES]`, `ALTER
+  PUBLICATION name ADD | DROP | SET TABLE ...` and `DROP PUBLICATION [IF
+  EXISTS]`.
+- `CREATE SUBSCRIPTION name CONNECTION 'conninfo' PUBLICATION pub [WITH
+  (copy_data = false, enabled = false)]`, `ALTER SUBSCRIPTION name ENABLE
+  | DISABLE | CONNECTION '...'` and `DROP SUBSCRIPTION [IF EXISTS]`.
+- They are the owner's. Views: `pg_publication`,
+  `pg_publication_tables`, `pg_subscription`.
+
+How it works:
+- While a publication exists, each commit's segment starts with its row
+  changes in logical form: table, column names, and values as text, with
+  UPDATE's and DELETE's rows before the change. Opening a store passes
+  over that record.
+- A walsender asked for `START_REPLICATION LOGICAL pub SERIAL n` sends
+  each streamed or archived commit's changes to the publication's
+  tables. Serial 0 starts with a copy of those tables.
+- The server follows each enabled subscription over a connection and
+  session of its own. It applies each record in one transaction together
+  with the serial reached, so a restart resumes without applying
+  anything twice.
+- Rows are matched by the subscriber's primary key, when the publisher
+  sends that column, else by all columns. Columns are matched by name, so
+  the subscriber may order them differently or add its own, which take
+  their defaults. Values are read as the subscriber's columns' types.
+- An error, such as a missing table, stops the stream; it is logged and
+  retried every five seconds. The subscriber stays writable throughout.
+
+As in PostgreSQL, DDL is not replicated. Unlike it, the protocol is this
+engine's own (no `pgoutput`), triggers fire on applied changes, and the
+first copy goes as one record (at most 64 MiB). A subscriber that falls
+behind across a publisher's restart needs the publisher's `--archive`.
+
+Stores with prepared commits or publications carry new record kinds, so
+1.15 cannot open them.
+
+Where they are not used, the new paths cost nothing measurable. Against
+1.15, pgbench with one
+client over six interleaved rounds ran TPC-B at 1.05x and select-only at
+1.01x, inside the rounds' spread of about 10%. The embedded benchmark
+(10,000 rows, below `min_parallel_rows`) lost none of its 44 comparisons
+with SQLite; a durable one-row commit took 51 µs against SQLite WAL's
+107 µs.
+
 ### Monitoring, rewinding an old primary, and incremental base backups
 
 ```sh
@@ -113,8 +230,9 @@ PostgreSQL 16's columns, and the engine keeps the counters behind them:
   a hit).
 - `pg_stat_wal` (records, bytes, writes, syncs and their time) and
   `pg_stat_bgwriter` (checkpoints, their time and pages).
-- `pg_replication_slots`, `pg_prepared_xacts` and `pg_stat_user_functions`
-  exist and are empty.
+- `pg_replication_slots` and `pg_stat_user_functions` exist and are empty;
+  `pg_prepared_xacts` lists two-phase commit's prepared transactions
+  (1.16).
 - Functions: `pg_database_size`, `pg_postmaster_start_time`,
   `pg_conf_load_time`, `txid_current`/`pg_current_xact_id` and their
   `_if_assigned` forms, `pg_stat_reset`, `pg_stat_reset_shared` (`bgwriter`,
@@ -194,12 +312,11 @@ incremental backup to a new directory, to be combined with
   zone, as PostgreSQL does (`now() - pg_postmaster_start_time()`). Date-only
   literals take a zone: `'1970-01-01Z'`, `'1970-01-01+02'`,
   `'1970-01-01 Europe/Rome'`.
-- Two-phase commit answers as PostgreSQL does in its default configuration
-  (`max_prepared_transactions` 0): `PREPARE TRANSACTION` fails with
-  55000, `prepared transactions are disabled`, and `COMMIT PREPARED` and
-  `ROLLBACK PREPARED` find no such transaction (42704). Transaction
-  managers thus get PostgreSQL's errors. Prepared transactions that
-  survive a restart are not implemented yet.
+- Two-phase commit answered as PostgreSQL does with
+  `max_prepared_transactions` 0: `PREPARE TRANSACTION` failed with 55000,
+  and `COMMIT PREPARED` and `ROLLBACK PREPARED` found no such
+  transaction (42704). 1.16 implements it (see above); 0 is still the
+  default.
 
 ### Replication, hot standbys and point-in-time recovery
 

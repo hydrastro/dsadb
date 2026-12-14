@@ -252,6 +252,7 @@ db_status_t db_close(db_t *db)
     if (db == NULL) return DB_ERROR;
     if (db->statements != 0) return db_fail(db, DB_BUSY, 0, "finalize statements before closing");
     db_undo_to(db, 0);
+    db_prepared_release(db);
     db_snapshot_close(db);
     db_sessions_close(db);
     /* After the sessions: a parked serializable transaction's goes with
@@ -1216,6 +1217,21 @@ const char *db_command_tag(const db_stmt_t *stmt)
     case ST_ALTER_INDEX: return "ALTER INDEX";
     case ST_SET_TRANSACTION: case ST_SET_ZONE: case ST_SET_AUTHORIZATION: case ST_SET_SCHEMA: return "SET";
     case ST_SET_CONSTRAINTS: return "SET CONSTRAINTS";
+    case ST_PREPARE_TRANSACTION: return "PREPARE TRANSACTION";
+    case ST_COMMIT_PREPARED: return "COMMIT PREPARED";
+    case ST_ROLLBACK_PREPARED: return "ROLLBACK PREPARED";
+    case ST_LOGICAL: {
+        static const char *const tags[6] = { "CREATE PUBLICATION", "DROP PUBLICATION", "ALTER PUBLICATION",
+                                             "CREATE SUBSCRIPTION", "DROP SUBSCRIPTION", "ALTER SUBSCRIPTION" };
+        const char *g;
+        int verb, sub;
+        g = stmt->gid ? stmt->gid : "";
+        verb = (g[0] | 32) == 'c' ? 0 : (g[0] | 32) == 'd' ? 1 : 2;
+        while (*g && *g != ' ' && *g != '\t' && *g != '\n') g++;
+        while (*g == ' ' || *g == '\t' || *g == '\n') g++;
+        sub = (g[0] | 32) == 's';
+        return tags[sub * 3 + verb];
+    }
     default: return NULL;
     }
 }
@@ -1635,6 +1651,7 @@ static void reset_statement(db_stmt_t *stmt, int keep)
     }
     for (call = stmt->psm_calls; call; call = call->next_psm) db_function_cache_free(stmt->db, call);
     restart_cursor(stmt);
+    db_parallel_release(stmt);
     if (stmt->key_range) {
         db_free(stmt->db, stmt->probe_slots);
         stmt->probe_slots = NULL;
@@ -8195,6 +8212,12 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
         db->lock_holder = db_txn_any_parked(db);
         return db_fail_state(db, "55P03", DB_BUSY, 0, "waits for other sessions' transactions to end");
     }
+    /* Tables a prepared transaction holds (twophase.c). */
+    if (!db->execute_depth && db_prepared_count(db)) {
+        db->lock_holder = NULL;
+        status = db_prepared_gate(stmt);
+        if (status != DB_OK) return status;
+    }
     db->lock_holder = NULL;
     if (!stmt->db->function_depth && (stmt->db->progress_interval || stmt->db->settings[DB_SETTING_STATEMENT_TIMEOUT])) {
         /* statement_timeout counts from here (clock() only when it is set:
@@ -8221,7 +8244,7 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     if (!stmt->db->transaction && !stmt->db->execute_depth) stmt->db->version_time_set = 0;
     /* A write beside parked transactions runs in a transaction of its
      * own, so a conflict can undo it. */
-    implicit = db->parked && !db->execute_depth && writes_rows(stmt) && begin_implicit(db);
+    implicit = (db->parked || db_prepared_count(db)) && !db->execute_depth && writes_rows(stmt) && begin_implicit(db);
     marks = ds_vec_size(&db->marks);
     advisory = db_advisory_serial(db);
     /* A serializable statement outside a transaction beside serializable
@@ -8236,6 +8259,7 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
         if (implicit) db->isolation = 3;
     }
     mark = ds_vec_size(&db->journal);
+    if (!stmt->db->execute_depth) stmt->db->statement_serial++;
     stmt->db->execute_depth++;
     if (stmt->kind == ST_ROLLBACK || stmt->kind == ST_ROLLBACK_TO) {
         stmt->db->memory_reserve++;
@@ -8249,6 +8273,9 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     if (status == DB_OK && db->parked && !db->execute_depth && db->transaction && writes_rows(stmt) &&
         ds_vec_size(&db->journal) > mark)
         status = db_txn_conflicts(db, mark);
+    /* A trigger's or a cascade's change to a held table counts too. */
+    if (status == DB_OK && !db->execute_depth && db_prepared_count(db) && ds_vec_size(&db->journal) > mark)
+        status = db_prepared_conflicts(db, mark);
     /* REPEATABLE READ: first updater wins over later commits. */
     if (status == DB_OK && db->hidden && !db->execute_depth && db->transaction && writes_rows(stmt) &&
         ds_vec_size(&db->journal) > mark)

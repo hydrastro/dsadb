@@ -25,6 +25,9 @@ db_status_t db_sequence_log(db_t *db, ds_page_store_t *wal, const db_table_t *ow
 db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal);
 db_status_t db_delta_write_raw(db_t *db, ds_page_store_t *wal, const unsigned char *bytes, size_t size);
 db_status_t db_delta_cut(db_t *db, ds_page_store_t *wal);
+/* The open transaction's journal as the segment its commit would write
+ * (records only, no page), into memory the caller frees (db_free). */
+db_status_t db_delta_capture(db_t *db, unsigned char **out, size_t *size);
 db_status_t db_delta_replay_bytes(db_t *db, const unsigned char *bytes, size_t size);
 db_status_t db_store_error(db_t *db, ds_status_t error);
 

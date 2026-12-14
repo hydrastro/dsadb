@@ -717,11 +717,13 @@ int main(int argc, char **argv)
     const char *archive_dir, *base_backup_dir, *recover_from, *target_time, *rewind_from;
     size_t target_serial;
     int target_exclusive, incremental;
+    size_t max_prepared;
     db_config_init(&config);
     archive_dir = base_backup_dir = recover_from = target_time = rewind_from = NULL;
     target_serial = 0;
     target_exclusive = 0;
     incremental = 0;
+    max_prepared = 0;
     settings = 0;
     db_server_options_init(&serve);
     serving = 0;
@@ -828,6 +830,9 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[i], "--base-backup")) base_backup_dir = argv[++i];
         else if (!strcmp(argv[i], "--recover-from")) recover_from = argv[++i];
         else if (!strcmp(argv[i], "--rewind-from")) rewind_from = argv[++i];
+        else if (!strcmp(argv[i], "--max-prepared-transactions")) {
+            if (!parse_bytes(argv[++i], &max_prepared) || max_prepared > 1000000) goto usage;
+        }
         else if (!strcmp(argv[i], "--recovery-target-time")) target_time = argv[++i];
         else if (!strcmp(argv[i], "--recovery-target-serial")) {
             if (!parse_bytes(argv[++i], &target_serial) || !target_serial) goto usage;
@@ -926,6 +931,7 @@ int main(int argc, char **argv)
                 directory ? directory : (load_path ? load_path : "database"));
         return EXIT_FAILURE;
     }
+    db_set_max_prepared_transactions(db, (long)max_prepared);
     if (recover_from) {
         /* Point-in-time recovery: the archive's records applied to the
          * backup in --database, up to the target. */
@@ -1008,6 +1014,7 @@ usage:
     fputs("             [--replica-of CONNINFO [--max-standby-streaming-delay MS] [--wal-receiver-timeout MS] [--recovery-min-apply-delay MS]]\n", stderr);
     fputs("       dsadb --base-backup DIR (--replica-of CONNINFO | --database SRC) [--incremental]\n", stderr);
     fputs("       dsadb --database DIR --rewind-from CONNINFO\n", stderr);
+    fputs("       dsadb ... [--max-prepared-transactions N]   (two-phase commit: PREPARE TRANSACTION)\n", stderr);
     fputs("       dsadb --database DIR --recover-from ARCHIVE [--recovery-target-time TIME | --recovery-target-serial N] [--recovery-target-exclusive] [--serve ...]\n", stderr);
     fputs("       dsadb [--memory-limit BYTES] [--memory-stats] (--list-snapshot FILE | --scan-snapshot FILE TABLE) | --version\n", stderr);
     return EXIT_FAILURE;

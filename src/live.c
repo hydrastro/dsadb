@@ -400,6 +400,7 @@ db_status_t db_compact(db_t *db)
     db_status_t status;
     if (!db) return DB_ERROR;
     if (db->parked) return db_fail(db, DB_BUSY, 0, "transactions of other sessions are open");
+    if (db_prepared_count(db)) return db_fail(db, DB_BUSY, 0, "prepared transactions are open");
     db->compacting = 1;
     status = db_vacuum(db);
     db->compacting = 0;
@@ -411,7 +412,9 @@ db_status_t db_compact(db_t *db)
 void db_maybe_compact(db_t *db)
 {
     db_error_t saved;
-    if (!db->live || db->transaction || db->parked || db->readers || !db_compaction_due(db)) return;
+    if (!db->live || db->transaction || db->parked || db->readers || db_prepared_count(db) ||
+        !db_compaction_due(db))
+        return;
     saved = db->error;
     (void)db_compact(db);
     db->error = saved;
@@ -431,6 +434,8 @@ db_status_t db_vacuum(db_t *db)
     if (db->read_store) return db_fail(db, DB_STATE, 0, "paged database is read-only");
     if (db->readers) return db_fail(db, DB_BUSY, 0, "finish read cursors before vacuum");
     if (db->transaction) return db_fail(db, DB_STATE, 0, "vacuum requires a committed database");
+    /* Prepared transactions keep slot positions in their segments. */
+    if (db_prepared_count(db)) return db_fail_state(db, "55000", DB_STATE, 0, "VACUUM waits for the prepared transactions to end");
     if (db->live != NULL) {
         status = write_live(db, 1);
         if (status != DB_OK) return status;
@@ -874,6 +879,10 @@ static db_status_t open_live(const db_config_t *config, const char *path,
     if (status == DB_OK && paged) db->read_store = &db->live->wal;
     if (status == DB_OK)
         status = snapshot ? seed(db) : db_delta_replay(db, &db->live->wal);
+    /* Prepared transactions that a restart keeps (twophase.c). */
+    if (status == DB_OK && !paged && !snapshot) status = db_prepared_restore(db);
+    /* Publications make commits write their changes in logical form. */
+    if (status == DB_OK && !paged) status = db_logical_refresh(db);
     if (status != DB_OK) { db_close(db); return status; }
     *out = db;
     return DB_OK;

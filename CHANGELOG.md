@@ -1,3 +1,52 @@
+# 1.16.0 — Two-phase commit, parallel scans, logical replication
+
+- Two-phase commit (`src/twophase.c`): `PREPARE TRANSACTION`, `COMMIT
+  PREPARED`, `ROLLBACK PREPARED`, `pg_prepared_xacts`,
+  `--max-prepared-transactions` (`db_set_max_prepared_transactions`; 0
+  by default, as in PostgreSQL).
+  - PREPARE checks what COMMIT checks and dooms parked writers of the
+    same rows. It keeps the commit's segment (`db_delta_capture`) in
+    `dsadb.prepared/`, synced, and undoes the transaction in the session.
+  - The tables written and their foreign-key neighbours refuse other
+    changes (55P03), including those of triggers and cascades. VACUUM
+    and compaction wait.
+  - COMMIT PREPARED replays the segment and appends it with a marker
+    record (tag 17) before removing the file, so a store opening after a
+    crash drops a committed file. A restart restores the rest.
+  - PostgreSQL's errors and SQLSTATEs throughout. psycopg's `tpc_*` API
+    is tested against restarts.
+  - Server sessions refuse PREPARE after NOTIFY (`db_set_notifies_pending`).
+- Parallel scans (`src/parallel.c`): POSIX worker threads decide a large
+  resident table's WHERE into a mark per slot before the scan, for
+  SELECT scans, COUNT(*), INTEGER and grouped aggregates. The marks are
+  read in slot order, so results are unchanged.
+  - Workers run only the fast filters' side-effect-free part
+    (`db_fast_pure`, `db_fast_decide`). Marks hold within one top-level
+    statement and while the table's write serial holds.
+  - Settings: `max_parallel_workers_per_gather` (2; capped at the
+    processors less one) and `min_parallel_rows` (100,000).
+  - Builds link `-pthread` (`THREAD_LIBS`).
+  - 2.2–2.7x on filter-heavy scans with two cores; a deciding leading
+    comparison stays serial.
+- Logical replication (`src/logical.c`): CREATE, ALTER and DROP
+  PUBLICATION and SUBSCRIPTION, kept in hidden tables, with
+  `pg_publication`, `pg_publication_tables` and `pg_subscription`.
+  - While a publication exists, commits begin with a logical record (tag
+    18): rows as text with column names, and UPDATE's and DELETE's
+    before rows.
+  - Walsenders answer `START_REPLICATION LOGICAL pub SERIAL n`, filtering
+    streamed and archived commits; serial 0 sends a first copy.
+  - The server applies each subscription's records in a transaction
+    with the serial reached (`db_logical_apply`), by the subscriber's
+    primary key or all columns, matching columns by name. Errors are
+    retried every five seconds.
+  - Clients start logical streams with `upstream_start_logical`.
+- Cost: pgbench against 1.15 (one client, six interleaved rounds) gave
+  TPC-B 1.05x and select-only 1.01x, within the rounds' spread; the
+  embedded benchmark had no losses in 44 comparisons with SQLite (a
+  durable one-row commit: 51 µs, SQLite WAL 107 µs).
+- Stores written with tags 17 or 18 need 1.16 to open.
+
 # 1.15.0 — Monitoring views, rewinding an old primary, incremental base backups
 
 - Monitoring (`src/monitor.c`): the counters behind PostgreSQL 16's

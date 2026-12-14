@@ -15834,15 +15834,33 @@ static int prepared_follows(const parser_t *p)
     return look.status == DB_OK && look.token == TK_STRING && !look.binary;
 }
 
-static void no_prepared_transaction(parser_t *p)
+/* CREATE, ALTER or DROP PUBLICATION or SUBSCRIPTION: the statement's text,
+ * read by logical.c when it runs. */
+static void logical_statement(parser_t *p)
 {
-    char message[200];
+    size_t start, end;
+    start = p->start;
+    for (end = p->size; end > start && (space((unsigned char)p->sql[end - 1]) || p->sql[end - 1] == ';'); end--) {}
+    p->stmt->kind = ST_LOGICAL;
+    p->stmt->gid = db_arena_copy(p->stmt, p->sql + start, end - start);
+    if (!p->stmt->gid) { p->status = db_alloc_error(p->stmt->db); return; }
+    p->position = p->size;
+    advance(p);
+}
+
+/* The transaction identifier: a string without NUL. */
+static void gid_literal(parser_t *p)
+{
     char *text;
     size_t size;
+    size = 0;
     text = string_literal(p, &size);
     if (p->status != DB_OK || !text) return;
-    sprintf(message, "prepared transaction with identifier \"%.120s\" does not exist", text);
-    p->status = db_fail_state(p->stmt->db, "42704", DB_NOT_FOUND, p->start, message);
+    if (memchr(text, '\0', size)) {
+        parse_fail(p, DB_SYNTAX, "a transaction identifier cannot contain NUL");
+        return;
+    }
+    p->stmt->gid = text;
 }
 
 static void transaction_statement(parser_t *p)
@@ -16015,12 +16033,11 @@ static void transaction_statement(parser_t *p)
         s->kind = ST_SET_TRANSACTION;
         transaction_modes(p);
     } else if ((keyword(p, "commit") || keyword(p, "rollback")) && prepared_follows(p)) {
-        /* COMMIT PREPARED / ROLLBACK PREPARED 'gid': with two-phase
-         * commit disabled (max_prepared_transactions 0, PostgreSQL's
-         * default) no transaction is ever prepared. */
+        /* COMMIT PREPARED / ROLLBACK PREPARED 'gid' (twophase.c). */
+        s->kind = keyword(p, "commit") ? ST_COMMIT_PREPARED : ST_ROLLBACK_PREPARED;
         advance(p);
         advance(p);
-        no_prepared_transaction(p);
+        gid_literal(p);
     } else if (take_keyword(p, "commit") || take_keyword(p, "end")) {
         if (!take_keyword(p, "work")) take_keyword(p, "transaction");
         s->kind = ST_COMMIT;
@@ -16118,9 +16135,11 @@ static void transaction_statement(parser_t *p)
         s->kind = ST_MOVE_CURSOR;
         fetch_orientation(p);
     } else if (keyword(p, "prepare") && prepared_follows(p)) {
-        /* PREPARE TRANSACTION 'gid': PostgreSQL's answer while
-         * max_prepared_transactions is 0 (its default). */
-        p->status = db_fail_state(s->db, "55000", DB_STATE, p->start, "prepared transactions are disabled");
+        /* PREPARE TRANSACTION 'gid' (twophase.c). */
+        s->kind = ST_PREPARE_TRANSACTION;
+        advance(p);
+        advance(p);
+        gid_literal(p);
     } else if (take_keyword(p, "prepare")) {
         /* PREPARE name FROM 'text' (20.6), or AS statement as PostgreSQL
          * writes it, with an ignored list of parameter types. */
@@ -20076,6 +20095,11 @@ static void session_assignments(parser_t *p)
                 if (!has_word(text, size, "ansi_quotes") && !has_word(text, size, "ansi")) mode |= DB_TEXT_DQUOTE;
             }
             s->set_text_mode = mode + 1;
+        } else if (setting && !strcmp(name, "max_prepared_transactions")) {
+            p->status = db_fail_state(p->stmt->db, "55P02", DB_STATE, p->start,
+                                      "parameter \"max_prepared_transactions\" cannot be changed without restarting "
+                                      "the server (--max-prepared-transactions)");
+            return;
         } else if (setting && !strcmp(name, "standard_conforming_strings")) {
             int off;
             off = keyword(p, "off") || keyword(p, "false") || (p->token == TK_NUMBER && !p->number);
@@ -20813,6 +20837,9 @@ static void parse_statement(parser_t *pp)
             if (!take_keyword(&p, "restrict")) take_keyword(&p, "cascade");
         }
     }
+    else if (!stmt->explain_only && (keyword(&p, "drop") || keyword(&p, "create") || keyword(&p, "alter")) &&
+             (followed_by(&p, TK_END, "publication") || followed_by(&p, TK_END, "subscription")))
+        logical_statement(&p);
     else if (!stmt->explain_only && take_keyword(&p, "drop")) {
         if (take_keyword(&p, "policy")) policy_statement(&p, 3);
         else if (keyword(&p, "foreign") && followed_by(&p, TK_END, "data")) {

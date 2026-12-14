@@ -275,6 +275,10 @@ db_status_t db_control(db_stmt_t *stmt)
     if (stmt->kind == ST_VACUUM) return db_vacuum(db);
     if (stmt->kind == ST_CHECKPOINT) return db_checkpoint(db);
     if (stmt->kind == ST_PREPARE || stmt->kind == ST_DEALLOCATE) return db_prepared_statement(stmt);
+    if (stmt->kind == ST_PREPARE_TRANSACTION) return db_prepare_transaction(stmt);
+    if (stmt->kind == ST_LOGICAL) return db_logical_command(stmt);
+    if (stmt->kind == ST_COMMIT_PREPARED || stmt->kind == ST_ROLLBACK_PREPARED)
+        return db_finish_prepared(stmt, stmt->kind == ST_COMMIT_PREPARED);
     if (stmt->kind >= ST_DECLARE_CURSOR && stmt->kind <= ST_MOVE_CURSOR) return db_cursor_statement(stmt);
     if (stmt->kind == ST_SET_ZONE) return db_set_time_zone(db, stmt->zone_name, stmt->zone_minutes);
     if (stmt->kind == ST_BEGIN) {

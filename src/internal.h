@@ -451,7 +451,8 @@ typedef enum db_info_kind {
     /* The statistics views monitoring tools read (monitor.c, pg_catalog.c). */
     INFO_PG_STAT_DATABASE, INFO_PG_STAT_DATABASE_CONFLICTS, INFO_PG_STAT_BGWRITER, INFO_PG_STAT_WAL,
     INFO_PG_STAT_INDEXES, INFO_PG_STATIO_TABLES, INFO_PG_STATIO_INDEXES, INFO_PG_REPLICATION_SLOTS,
-    INFO_PG_PREPARED_XACTS, INFO_PG_STAT_USER_FUNCTIONS, INFO_PG_STAT_SYS_TABLES, INFO_PG_LS_WALDIR
+    INFO_PG_PREPARED_XACTS, INFO_PG_STAT_USER_FUNCTIONS, INFO_PG_STAT_SYS_TABLES, INFO_PG_LS_WALDIR,
+    INFO_PG_PUBLICATION_TABLES, INFO_PG_SUBSCRIPTION
 } db_info_kind_t;
 db_info_kind_t db_pg_catalog_view(const char *name);
 /* monitor.c: the counters' clock and hooks. */
@@ -1555,7 +1556,11 @@ typedef enum db_kind {
     ST_DROP_LIST,                  /* DROP TABLE a, b, ...: each dropped, all or nothing. */
     ST_OWNED,                      /* ALTER SEQUENCE ... OWNED BY (owned.c). */
     ST_EXPR_INDEX,                 /* CREATE INDEX on an expression (exprindex.c). */
-    ST_ALTER_INDEX                 /* ALTER INDEX: SET, RESET, RENAME TO (exprindex.c). */
+    ST_ALTER_INDEX,                /* ALTER INDEX: SET, RESET, RENAME TO (exprindex.c). */
+    ST_PREPARE_TRANSACTION,        /* PREPARE TRANSACTION 'gid' (twophase.c). */
+    ST_COMMIT_PREPARED,            /* COMMIT PREPARED 'gid'. */
+    ST_ROLLBACK_PREPARED,          /* ROLLBACK PREPARED 'gid'. */
+    ST_LOGICAL                     /* CREATE, ALTER, DROP PUBLICATION or SUBSCRIPTION (logical.c); gid holds it. */
 } db_kind_t;
 
 /* Privileges (SQL:2023 12.3): what GRANT names, as bits. */
@@ -1726,6 +1731,8 @@ enum {
     DB_SETTING_LOG_MIN_DURATION,
     DB_SETTING_LOG_STATEMENT,
     DB_SETTING_AT_TIME_ZONE,
+    DB_SETTING_PARALLEL_WORKERS,
+    DB_SETTING_PARALLEL_MIN_ROWS,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -1864,6 +1871,16 @@ struct db {
     /* txid_current: the last number given, and the open transaction's. */
     unsigned long xid_last, xid_current;
     int compacting;                 /* db_compact's VACUUM: pg_stat's autovacuum. */
+    /* Two-phase commit (twophase.c): prepared transactions (db_prepared_t *),
+     * the limit (max_prepared_transactions), and the commit markers a
+     * store's replay met, to know which prepared files were committed. */
+    ds_vec_t prepared_xacts, prepared_markers;
+    int prepared_ready;
+    long max_prepared;
+    int notifies_pending;           /* db_set_notifies_pending: the session queued NOTIFYs. */
+    unsigned long statement_serial; /* Top-level statements run: parallel marks hold within one. */
+    int logical_publications;       /* A publication exists: commits write their changes in logical form. */
+    unsigned long subscriptions_serial; /* Bumped by subscription statements: the server looks again. */
     /* db_open_live_rewound: the serial the replay stops after, and where
      * that segment ends (a page and its bytes), found by the replay. */
     unsigned long rewind_to, rewind_page;
@@ -2106,6 +2123,7 @@ struct db_stmt {
     size_t case_operand;           /* While compiling: the code of the extended CASE's operand. */
     ds_vec_t parameters;           /* db_parameter_t */
     char *savepoint_name;
+    char *gid;                     /* PREPARE TRANSACTION, COMMIT and ROLLBACK PREPARED: the identifier. */
     char *table_name;
     char *old_column, *new_name;
     int if_exists, restart_identity;
@@ -2228,6 +2246,12 @@ struct db_stmt {
     unsigned long fast_insert_version;
     int where_checked;             /* joined_next applied the WHERE to the row it returned. */
     size_t *probe_slots, probe_count;
+    /* Parallel scans (parallel.c): a mark per slot of the scanned table,
+     * valid while its slots, their count and its write serial hold. */
+    unsigned char *parallel_marks;
+    size_t parallel_total;
+    const void *parallel_slots;
+    unsigned long parallel_serial, parallel_launched, parallel_statement;
     size_t point_row;
     int integer_point_api;
     size_t *point_columns; /* output slots for a single exact primary-key probe */
@@ -2947,6 +2971,31 @@ void db_release_change(db_t *db, db_change_t *change, int keep_after);
 db_status_t db_copy_cell(db_t *db, const db_column_t *column,
                          const db_value_t *source, db_value_t *target);
 db_status_t db_control(db_stmt_t *stmt);
+/* Two-phase commit (twophase.c). */
+/* Parallel scans (parallel.c) and the fast filters' thread-safe part. */
+int db_fast_pure(db_program_t *p);
+int db_fast_decide(db_stmt_t *s, db_program_t *p, const db_value_t *row);
+void db_parallel_filter(db_stmt_t *s, const db_table_t *t, const db_row_slot_t *slots, size_t total);
+int db_parallel_valid(const db_stmt_t *s, const db_table_t *t, const db_row_slot_t *slots, size_t total);
+void db_parallel_release(db_stmt_t *s);
+int db_parallel_scan(db_stmt_t *s, const db_table_t *t, const db_row_slot_t *slots, size_t total);
+/* Logical replication (logical.c). */
+db_status_t db_logical_command(db_stmt_t *stmt);
+typedef void (*db_publication_fn)(void *user, const char *name, int all_tables, const char *tables);
+db_status_t db_publications(db_t *db, db_publication_fn fn, void *user);
+db_status_t db_logical_refresh(db_t *db);
+int db_logical_wanted(const db_t *db);
+db_status_t db_logical_encode(db_t *db, unsigned char **out, size_t *size);
+db_status_t db_prepare_transaction(db_stmt_t *stmt);
+db_status_t db_finish_prepared(db_stmt_t *stmt, int commit);
+db_status_t db_prepared_marker(db_t *db, unsigned long high, unsigned long low);
+db_status_t db_prepared_restore(db_t *db);
+void db_prepared_release(db_t *db);
+size_t db_prepared_count(const db_t *db);
+const char *db_prepared_holder(db_t *db, const char *table);
+db_status_t db_prepared_gate(db_stmt_t *stmt);
+db_status_t db_prepared_conflicts(db_t *db, size_t mark);
+int db_prepared_row(db_t *db, size_t i, const char **gid, const char **owner, double *at, unsigned long *xid);
 db_status_t db_finish_transaction(db_t *db);
 void db_undo_to(db_t *db, size_t count);
 db_status_t db_live_commit(db_t *db);

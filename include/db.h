@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "1.15.0"
+#define DB_VERSION "1.16.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -253,6 +253,33 @@ db_status_t db_get_setting(db_t *db, const char *name, char *out, size_t size);
  * session. Freeing a session rolls back its parked transaction. */
 typedef struct db_session db_session_t;
 db_status_t db_session_new(db_t *db, db_session_t **out);
+/* max_prepared_transactions: how many transactions PREPARE TRANSACTION
+ * may keep at once (0, the default as in PostgreSQL, disables two-phase
+ * commit). Prepared transactions of a live directory survive a restart. */
+void db_set_max_prepared_transactions(db_t *db, long count);
+/* A host that queues NOTIFYs to send at commit (the server) says whether
+ * the session in use has any: PREPARE TRANSACTION then refuses (0A000). */
+void db_set_notifies_pending(db_t *db, int pending);
+/* Logical replication (logical.c): a walsender's changes of a publication
+ * from a segment it streams (none: *out NULL), and the publication's rows
+ * as they stand, both in logical form (malloc'd by the database's
+ * allocator: db_free_bytes); a subscriber's one record applied in one
+ * transaction with the serial it reached (copied: the first copy done). */
+db_status_t db_logical_filter(db_t *db, const char *publication, const unsigned char *segment, size_t size,
+                              unsigned char **out, size_t *out_size);
+db_status_t db_logical_snapshot(db_t *db, const char *publication, unsigned char **out, size_t *out_size);
+db_status_t db_logical_apply(db_t *db, const char *subscription, unsigned long serial, int copied,
+                             const unsigned char *changes, size_t size);
+void db_free_bytes(db_t *db, void *bytes);
+typedef struct db_subscription {
+    const char *name, *conninfo, *publication;
+    int enabled, copy;              /* copy: the first copy of the tables is still to come. */
+    unsigned long serial;           /* The last serial applied. */
+} db_subscription_t;
+typedef void (*db_subscription_fn)(void *user, const db_subscription_t *subscription);
+db_status_t db_subscriptions(db_t *db, db_subscription_fn fn, void *user);
+/* Changes when a subscription is created, altered or dropped. */
+unsigned long db_subscriptions_serial(const db_t *db);
 /* LIKE and ILIKE without ESCAPE take a backslash as their escape in this
  * session, as PostgreSQL's do (the standard has no default escape), and
  * ESCAPE '' turns escaping off: the server's sessions. */

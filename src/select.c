@@ -374,6 +374,11 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
             if (!s->leading_state && !s->joined_row)
                 s->leading_state = s->predicate && !s->probe_exact && !s->profile &&
                                    db_test_leading(s, s->predicate, &s->lead) ? 1 : 2;
+            /* Worker threads' marks (parallel.c) stand in for a leading
+             * test that does not decide alone. */
+            if (!s->position && !s->joined_row && s->predicate && !s->probe_exact && !ds_vec_size(&s->joins) &&
+                !(s->leading_state == 1 && s->lead.decides) && db_parallel_scan(s, input, slots, total))
+                s->leading_state = 2;
             if (s->leading_state == 1 && !s->joined_row) {
                 /* Rows the WHERE's leading comparison rejects, unread. */
                 while (s->position < total) {
@@ -388,6 +393,23 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
                     s->left_id = slots[i].id;
                     /* An INTEGER cell it passes passes a WHERE it decides. */
                     if (s->lead.decides && slots[i].row[s->lead.column].type == DB_INTEGER) s->where_checked = 1;
+                    return DB_ROW;
+                }
+                return DB_DONE;
+            }
+            /* A large table's WHERE decided by worker threads first
+             * (parallel.c): rows it fails are passed over here, rows it
+             * passes skip the test. */
+            if (db_parallel_valid(s, input, slots, total) && !s->joined_row) {
+                const unsigned char *marks;
+                marks = s->parallel_marks;
+                while (s->position < total) {
+                    if (!(s->position & 4095) && DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+                    i = s->position++;
+                    if (!marks[i] || !slots[i].row) continue;
+                    *row = slots[i].row;
+                    s->left_id = slots[i].id;
+                    if (marks[i] == 1) s->where_checked = 1;
                     return DB_ROW;
                 }
                 return DB_DONE;
@@ -1878,7 +1900,8 @@ static db_status_t global_group(db_stmt_t *s)
             db_table_t *input;
             size_t i, first, total, pos;
             long sum, v;
-            int present, probed, paged;
+            int present, probed, paged, decided;
+            const unsigned char *marks;
             /* An automatic index over a paged table addresses its copy. */
             input = s->left_copy && s->range_active ? s->left_copy : s->table;
             paged = input->disk != NULL;
@@ -1896,14 +1919,41 @@ static db_status_t global_group(db_stmt_t *s)
             sum = 0;
             present = agg->kind == AGG_COUNT;
             status = DB_OK;
+            marks = NULL;
+            if (!paged && !probed && !s->lookup && !first && s->predicate && !s->probe_exact &&
+                total == ds_vec_size(&input->rows) && db_parallel_scan(s, input, slots, total))
+                marks = s->parallel_marks;
             if (!paged && !probed && !s->lookup && !ins) {
                 /* COUNT(*) over a slot range: a test per row and nothing else. */
                 db_program_t *test;
                 db_leading_t lead;
                 size_t end;
+                int leading;
                 test = s->predicate && !s->probe_exact ? s->predicate : NULL;
                 end = first + total;
-                if (test && db_test_leading(s, test, &lead)) {
+                leading = test && db_test_leading(s, test, &lead);
+                if (test && !(leading && lead.decides) && !first && end == ds_vec_size(&input->rows) &&
+                    db_parallel_scan(s, input, slots, end)) {
+                    /* Marks the worker threads made (parallel.c). */
+                    const unsigned char *marks;
+                    marks = s->parallel_marks;
+                    for (i = 0; i < end; i++) {
+                        if (!marks[i]) continue;
+                        if (marks[i] == 2) {
+                            if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
+                            s->left_id = slots[i].id;
+                            status = db_test(s, test, slots[i].row);
+                            if (status != DB_ROW) {
+                                if (status != DB_DONE) break;
+                                status = DB_OK;
+                                continue;
+                            }
+                            status = DB_OK;
+                        }
+                        sum++;
+                    }
+                    end = 0;
+                } else if (leading) {
                     /* column op constant: rows it rejects cost a compare. */
                     i = first;
                     while (i < end) {
@@ -1945,6 +1995,7 @@ static db_status_t global_group(db_stmt_t *s)
                 total = 0;
             }
             for (pos = 0; pos < total; pos++) {
+                decided = 0;
                 if (paged) {
                     status = db_disk_next(s, &row);
                     if (status != DB_ROW) {
@@ -1953,13 +2004,15 @@ static db_status_t global_group(db_stmt_t *s)
                     }
                     status = DB_OK;
                 } else {
-                    if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
+                    if (!(pos & 255) && DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
                     i = probed ? s->probe_slots[pos] : s->lookup ? s->point_row : first + pos;
+                    if (marks && !marks[i]) continue;
                     row = slots[i].row;
                     if (!row) continue;
                     s->left_id = slots[i].id;
+                    decided = marks && marks[i] == 1;
                 }
-                if (s->predicate && !s->probe_exact) {
+                if (s->predicate && !s->probe_exact && !decided) {
                     status = db_test(s, s->predicate, row);
                     if (status == DB_DONE) { status = DB_OK; continue; }
                     if (status != DB_ROW) break;
@@ -2000,6 +2053,11 @@ static db_status_t global_group(db_stmt_t *s)
         status = DB_DONE;
         if (!s->leading_state)
             s->leading_state = s->predicate && !s->profile && db_test_leading(s, s->predicate, &s->lead) ? 1 : 2;
+        /* Worker threads' marks (parallel.c) stand in for a leading test
+         * that does not decide alone. */
+        if (!s->position && s->predicate && !(s->leading_state == 1 && s->lead.decides) &&
+            db_parallel_scan(s, input, slots, total))
+            s->leading_state = 2;
         while (s->position < total) {
             const db_row_slot_t *slot;
             if (s->leading_state == 1) {
@@ -2025,9 +2083,15 @@ static db_status_t global_group(db_stmt_t *s)
                 row = slot->row;
                 s->left_id = slot->id;
                 if (s->predicate) {
-                    status = db_test(s, s->predicate, row);
-                    if (status == DB_DONE) continue;
-                    if (status != DB_ROW) break;
+                    /* Marks decided by worker threads (parallel.c), in order. */
+                    if (s->parallel_marks && s->parallel_marks[s->position - 1] != 2 &&
+                        db_parallel_valid(s, input, slots, total)) {
+                        if (!s->parallel_marks[s->position - 1]) continue;
+                    } else {
+                        status = db_test(s, s->predicate, row);
+                        if (status == DB_DONE) continue;
+                        if (status != DB_ROW) break;
+                    }
                 }
             }
             status = accumulate(s, state, row, keys);

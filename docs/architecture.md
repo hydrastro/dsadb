@@ -79,6 +79,9 @@ least desirable retained row. All operator buffers use the database allocator.
 | `src/transaction.c` | Journal ownership, rollback and savepoints |
 | `src/live.c` | Directory lock, DSA WAL lifecycle, commit, import, compaction, checkpoint, a store cut back for a rewind |
 | `src/stream.c` | The change stream: capture, identity and store instance, archive files, base backups and their refresh, recovery, applying records on a standby |
+| `src/twophase.c` | Two-phase commit: prepared transactions' files, holds, commit markers, restart restore |
+| `src/parallel.c` | Parallel scans: worker threads marking a resident table's WHERE before the scan reads it in order |
+| `src/logical.c` | Logical replication: publications and subscriptions, the logical record written at commit, filtering, the first copy, applying by key |
 | `src/monitor.c` | Statistics counters (transactions, sessions, WAL, checkpoints, VACUUM and ANALYZE, transaction ids), database size, their resets |
 | `src/upstream.c` | A replica's client of its primary: conninfo, authentication (SCRAM), base backup, streaming, timeouts |
 | `src/cli.c` | Script splitting and TSV display; no engine semantics |

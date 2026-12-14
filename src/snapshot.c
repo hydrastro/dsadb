@@ -2917,7 +2917,25 @@ static void write_changes(snapshot_stream_t *s)
     size_t i, j, records;
     db = s->db;
     for (i = records = 0; i < ds_vec_size(&db->journal); i++) records += !folded(db, i);
-    write_u32(s, records);
+    /* Logical replication (logical.c): the commit's row changes in
+     * logical form first, while a publication exists. */
+    {
+        unsigned char *changes;
+        size_t size;
+        changes = NULL;
+        size = 0;
+        if (db_logical_wanted(db)) {
+            s->status = db_logical_encode(db, &changes, &size);
+            if (s->status != DB_OK) return;
+        }
+        write_u32(s, records + (changes != NULL));
+        if (changes) {
+            write_byte(s, 18);
+            write_u32(s, size);
+            write_bytes(s, changes, size);
+            db_free(db, changes);
+        }
+    }
     for (i = 0; i < ds_vec_size(&db->journal) && s->status == DB_OK; i++) {
         if (folded(db, i)) continue;
         entry = (db_change_t *)ds_vec_at(&db->journal, i);
@@ -3407,7 +3425,8 @@ static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
         if (!records) corrupt(&s);
         while (records != 0 && s.status == DB_OK) {
             tag = read_byte(&s);
-            if (tag != 2 && tag != 3 && tag != 4 && tag != 12 && tag != 16) s.schema_seen = 1;
+            if (tag != 2 && tag != 3 && tag != 4 && tag != 12 && tag != 16 && tag != 17 && tag != 18)
+                s.schema_seen = 1;
             if (tag == 1) read_table(&s, NULL);
             else if (tag == 2) read_insert(&s);
             else if (tag == 3 || tag == 4) read_edits(&s, tag == 3 ? ST_UPDATE : ST_DELETE);
@@ -3422,6 +3441,18 @@ static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
                 low = read_u32(&s);
                 s.serial_set = 1;
                 s.serial_value = ((high << 16) << 16) | low;
+            } else if (tag == 18) {
+                /* Logical replication's copy of the commit (logical.c). */
+                unsigned long length;
+                length = read_u32(&s);
+                read_bytes(&s, NULL, length);
+            } else if (tag == 17) {
+                /* A prepared transaction's commit (twophase.c): its marker,
+                 * so a store opening knows its prepared file is done. */
+                unsigned long high, low;
+                high = read_u32(&s);
+                low = read_u32(&s);
+                if (s.status == DB_OK && counting) s.status = db_prepared_marker(db, high, low);
             } else corrupt(&s);
             records--;
         }
@@ -3471,6 +3502,44 @@ static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
 db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal)
 {
     return replay_store(db, wal, 1);
+}
+
+db_status_t db_delta_capture(db_t *db, unsigned char **out, size_t *size)
+{
+    ds_page_store_t mem;
+    snapshot_stream_t s;
+    ds_vec_t tee;
+    unsigned char *page;
+    unsigned long logged;
+    db_status_t status;
+    *out = NULL;
+    *size = 0;
+    if (ds_page_store_memory(&mem, DB_PAGE_BYTES, &db->context) != DS_OK) return db_alloc_error(db);
+    page = (unsigned char *)db_alloc(db, DB_PAGE_BYTES);
+    if (!page) {
+        ds_page_store_close(&mem);
+        return db_alloc_error(db);
+    }
+    ds_vec_init(&tee, 1, &db->context);
+    logged = db->logged_changes;
+    memset(&s, 0, sizeof(s));
+    s.db = db; s.magic = "DSDL"; s.append_store = &mem; s.write_buffer = page; s.tee = &tee;
+    write_changes(&s);
+    if (s.status == DB_OK) finish_page(&s, 1);
+    db->logged_changes = logged;
+    status = s.status;
+    if (status == DB_OK && ds_vec_size(&tee)) {
+        *out = (unsigned char *)db_alloc(db, ds_vec_size(&tee));
+        if (!*out) status = db_alloc_error(db);
+        else {
+            memcpy(*out, ds_vec_data(&tee), ds_vec_size(&tee));
+            *size = ds_vec_size(&tee);
+        }
+    }
+    ds_vec_destroy(&tee);
+    db_free(db, page);
+    ds_page_store_close(&mem);
+    return status;
 }
 
 /* The store cut back to the end of the segment a rewound replay stopped

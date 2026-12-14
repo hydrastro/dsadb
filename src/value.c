@@ -1684,6 +1684,83 @@ db_status_t db_test(db_stmt_t *s, db_program_t *p, const db_value_t *row)
     return db_test_program(s, p, row);
 }
 
+/* Whether worker threads may decide p for rows (db_fast_decide): its
+ * fast shapes and terms read the row, constants and parameters only, with
+ * no subquery to run; so does its prefilter. Examines p (the caller's
+ * thread, before any worker starts). */
+int db_fast_pure(db_program_t *p)
+{
+    size_t i;
+    const db_instruction_t *code;
+    if (!p) return 0;
+    if (p->prefilter && !db_fast_pure(p->prefilter)) return 0;
+    if (p->fast_simple == 3) return 0;
+    /* An outer query's values or a variable change between scans the
+     * marks would outlive. */
+    code = (const db_instruction_t *)DB_VDATA(&p->code);
+    for (i = 0; i < DB_VSIZE(&p->code); i++)
+        if (code[i].op == OP_OUTER || code[i].op == OP_VARIABLE) return 0;
+    if (!p->fast_state) fast_examine(p);
+    if (p->fast_state == 1) {
+        for (i = 0; i < p->fast_count; i++)
+            if (p->fast[i].op == OP_SUBQUERY) return 0;
+        return 1;
+    }
+    return p->fast_simple == 1 || p->fast_simple == 2 || p->fast_simple == 4;
+}
+
+/* p for a row without side effects, as db_test's fast paths decide it:
+ * 1 passes, 0 does not, -1 for db_test (the interpreter) to decide. Safe
+ * beside other threads deciding other rows once db_fast_pure said so. */
+int db_fast_decide(db_stmt_t *s, db_program_t *p, const db_value_t *row)
+{
+    const db_instruction_t *code;
+    int pass;
+    if (p->fast_simple == 1) {
+        const db_value_t *a, *b;
+        a = row + p->simple_leaf[0];
+        b = SIMPLE_OPERAND(1);
+        if (a->type == DB_INTEGER && b->type == DB_INTEGER) {
+            long x, y;
+            x = a->u.basic.integer;
+            y = b->u.basic.integer;
+            return p->simple_pass[(x > y) - (x < y) + 1] ? 1 : 0;
+        }
+    } else if (p->fast_simple == 4) {
+        const db_value_t *a, *b, *c;
+        a = row + p->simple_leaf[0];
+        b = SIMPLE_OPERAND(1);
+        c = SIMPLE_OPERAND(2);
+        if (a->type == DB_INTEGER && b->type == DB_INTEGER && c->type == DB_INTEGER)
+            return b->u.basic.integer <= a->u.basic.integer && a->u.basic.integer <= c->u.basic.integer;
+    }
+    if (p->prefilter) {
+        pass = db_fast_decide(s, p->prefilter, row);
+        if (pass <= 0) return pass;
+    }
+    code = (const db_instruction_t *)DB_VDATA(&p->code);
+    if (p->fast_simple == 2) {
+        const db_fast_term_t *t;
+        const db_value_t *a, *b;
+        t = &p->fast[p->fast_leaves[0]];
+        a = row + code[t->operand[0]].index;
+        if (a->type == DB_TEXT) {
+            b = &code[t->operand[1]].value;
+            return like_match(t->like_shape, t->like_x, t->like_y, a->u.basic.text.data, a->u.basic.text.size,
+                              b->u.basic.text.data, b->u.basic.text.size);
+        }
+    }
+    if (p->fast_state != 1) return -1;
+    if (p->fast_leaf_count == 1)
+        pass = fast_term(s, (const db_parameter_t *)DB_VDATA(&s->parameters), code, &p->fast[p->fast_leaves[0]], row);
+    else if (p->fast_chain)
+        pass = fast_chain(s, (const db_parameter_t *)DB_VDATA(&s->parameters), p, row);
+    else
+        pass = fast_node(s, (const db_parameter_t *)DB_VDATA(&s->parameters), code, p->fast, p->fast_root, row,
+                         p->fast_eager);
+    return pass == 1 ? 1 : pass == 0 || pass == 2 ? 0 : -1;
+}
+
 #undef SIMPLE_OPERAND
 
 /* A parameter's or a literal's value. */

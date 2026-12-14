@@ -26,6 +26,12 @@
 #ifndef DSADB_DEFAULT_HLL_PRECISION
 #define DSADB_DEFAULT_HLL_PRECISION 12
 #endif
+#ifndef DSADB_DEFAULT_PARALLEL_WORKERS
+#define DSADB_DEFAULT_PARALLEL_WORKERS 2
+#endif
+#ifndef DSADB_DEFAULT_PARALLEL_MIN_ROWS
+#define DSADB_DEFAULT_PARALLEL_MIN_ROWS 100000
+#endif
 #ifndef DSADB_DEFAULT_JOIN_COLLAPSE_LIMIT
 #define DSADB_DEFAULT_JOIN_COLLAPSE_LIMIT 8
 #endif
@@ -226,7 +232,12 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "x AT TIME ZONE z and AT LOCAL in statements prepared after: standard (SQL's: the instant in zone z, "
       "with its displacement; a value without a zone read first in the session's) or postgresql "
       "(PostgreSQL's: a TIMESTAMP WITH TIME ZONE becomes z's local TIMESTAMP, a TIMESTAMP or DATE is read "
-      "as z's local time)", NULL }
+      "as z's local time)", NULL },
+    { "max_parallel_workers_per_gather", SETTING_INT, 0, 64, DSADB_DEFAULT_PARALLEL_WORKERS,
+      "threads beside the statement's own that decide a large resident table's WHERE before its scan reads "
+      "the rows in order (results unchanged); 0 scans alone", NULL },
+    { "min_parallel_rows", SETTING_INT, 2, 2000000000L, DSADB_DEFAULT_PARALLEL_MIN_ROWS,
+      "the fewest rows a table holds for its scan to use max_parallel_workers_per_gather", NULL }
 };
 
 static int spec_kind(int kind)
@@ -336,6 +347,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_LOG_MIN_DURATION: return "Reporting and Logging / When to Log";
     case DB_SETTING_LOG_STATEMENT: return "Reporting and Logging / What to Log";
     case DB_SETTING_AT_TIME_ZONE: return "Version and Platform Compatibility / Other Platforms and Clients";
+    case DB_SETTING_PARALLEL_WORKERS: case DB_SETTING_PARALLEL_MIN_ROWS: return "Resource Usage / Asynchronous Behavior";
     }
     return "Resource Usage / Structures";
 }
@@ -507,8 +519,7 @@ static const char *const reports[][2] = {
     { "client_encoding", "UTF8" }, { "datestyle", "ISO, MDY" }, { "intervalstyle", "postgres" },
     { "timezone", "UTC" }, { "integer_datetimes", "on" }, { "max_identifier_length", "63" }, { "lc_collate", "C" },
     { "lc_ctype", "C" }, { "is_superuser", "on" }, { "application_name", "" }, { "search_path", "public" },
-    { "extra_float_digits", "1" }, { "block_size", "4096" }, { "max_connections", "1000" },
-    { "max_prepared_transactions", "0" }
+    { "extra_float_digits", "1" }, { "block_size", "4096" }, { "max_connections", "1000" }
 };
 
 /* A report's text, or NULL; buffer (32 bytes) holds one computed.
@@ -524,6 +535,10 @@ const char *db_setting_report(const db_t *db, const char *name, size_t size, cha
     }
     if (same_name(name, "standard_conforming_strings", size))
         return db->text_mode & DB_TEXT_BACKSLASH ? "off" : "on";
+    if (same_name(name, "max_prepared_transactions", size)) {
+        sprintf(buffer, "%ld", db->max_prepared);
+        return buffer;
+    }
     /* A hot standby is read-only (libpq's target_session_attrs asks). */
     if (same_name(name, "in_hot_standby", size)) return db->standby ? "on" : "off";
     if (same_name(name, "default_transaction_read_only", size))

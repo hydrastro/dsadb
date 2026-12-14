@@ -1878,6 +1878,228 @@ def rewind(psycopg, program, root):
             server.stop()
 
 
+def logical_replication(psycopg, program, root):
+    """Logical replication between two writable servers: CREATE PUBLICATION
+    on one, CREATE SUBSCRIPTION on the other. The subscription copies the
+    published tables, then applies inserts, updates (a key's change too)
+    and deletes by key, matching columns by name (the subscriber's extra
+    column takes its default), with NUMERIC, TIMESTAMPTZ and NULL values;
+    tables not published stay. It resumes after the subscriber's restart
+    without applying anything twice, waits while disabled, retries after
+    an error (a missing table), and the catalog views show it all."""
+
+    def owner(server):
+        return psycopg.connect("host=127.0.0.1 port=%d user=dsadb dbname=db" % server.port, autocommit=True)
+
+    def wait_for(f, what, timeout=30):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            v = f()
+            if v:
+                return v
+            time.sleep(0.05)
+        raise AssertionError("timed out waiting for " + what)
+
+    pdir, sdir = os.path.join(root, "l-pub"), os.path.join(root, "l-sub")
+    servers = {}
+    try:
+        pub = servers["p"] = Server(program, pdir)
+        sub = servers["s"] = Server(program, sdir)
+        p, q = owner(pub), owner(sub)
+        p.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, price NUMERIC(10,2), "
+                  "at TIMESTAMP WITH TIME ZONE)")
+        p.execute("CREATE TABLE notes (k INTEGER PRIMARY KEY, body TEXT)")
+        p.execute("CREATE TABLE private (x INTEGER)")
+        p.execute("INSERT INTO items VALUES (1, 'one', 1.50, '2026-01-02 03:04:05+00'), (2, 'two', NULL, NULL)")
+        p.execute("INSERT INTO notes VALUES (1, 'a note')")
+        p.execute("CREATE PUBLICATION shop FOR TABLE items")
+        p.execute("ALTER PUBLICATION shop ADD TABLE notes")
+        check(p.execute("SELECT pubname, puballtables FROM pg_publication").fetchall(), [("shop", False)],
+              "pg_publication")
+        check(p.execute("SELECT tablename FROM pg_publication_tables ORDER BY 1").fetchall(), [("items",), ("notes",)],
+              "pg_publication_tables")
+        q.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, price NUMERIC(10,2), "
+                  "at TIMESTAMP WITH TIME ZONE, extra TEXT DEFAULT 'subscriber')")
+        conninfo = "host=127.0.0.1 port=%d user=dsadb application_name=shop" % pub.port
+        # notes is missing on the subscriber: the copy fails, and is retried once it exists.
+        q.execute("CREATE SUBSCRIPTION shop_sub CONNECTION '%s' PUBLICATION shop" % conninfo)
+        check(q.execute("SELECT subname, subenabled, subpublications FROM pg_subscription").fetchall(),
+              [("shop_sub", True, "{shop}")], "pg_subscription")
+        time.sleep(0.5)
+        q.execute("CREATE TABLE notes (k INTEGER PRIMARY KEY, body TEXT)")
+        rows = lambda: q.execute("SELECT id, name, price, at, extra FROM items ORDER BY id").fetchall()
+        wait_for(lambda: len(rows()) == 2, "the first copy", timeout=30)
+        check(rows(), [(1, "one", decimal.Decimal("1.50"),
+                        datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc), "subscriber"),
+                       (2, "two", None, None, "subscriber")], "the copied rows")
+        check(q.execute("SELECT * FROM notes").fetchall(), [(1, "a note")], "the second table copied")
+        p.execute("INSERT INTO items VALUES (3, 'three', 3.25, now())")
+        p.execute("UPDATE items SET name = 'uno', price = 9.99 WHERE id = 1")
+        p.execute("DELETE FROM items WHERE id = 2")
+        p.execute("UPDATE items SET id = 30 WHERE id = 3")
+        p.execute("INSERT INTO private VALUES (1)")
+        wait_for(lambda: [r[0] for r in rows()] == [1, 30], "the changes")
+        check(rows()[0][:3], (1, "uno", decimal.Decimal("9.99")), "the update")
+        check(q.execute("SELECT count(*) FROM information_schema.tables WHERE table_name = 'private'").fetchone(),
+              (0,), "an unpublished table stays")
+        # The subscriber restarts; what came meanwhile arrives once.
+        q.close()
+        servers.pop("s").stop()
+        p.execute("INSERT INTO items SELECT x, 'n' || x, x, NULL FROM generate_series(100, 149) AS g(x)")
+        sub = servers["s"] = Server(program, sdir)
+        q = owner(sub)
+        wait_for(lambda: q.execute("SELECT count(*) FROM items").fetchone()[0] == 52, "catching up after a restart")
+        check(q.execute("SELECT count(*), sum(price) FROM items WHERE id >= 100").fetchone(),
+              (50, decimal.Decimal("6225.00")), "applied once")
+        # Disabled, it waits; enabled, it goes on.
+        q.execute("ALTER SUBSCRIPTION shop_sub DISABLE")
+        time.sleep(0.3)
+        p.execute("INSERT INTO notes VALUES (2, 'while disabled')")
+        time.sleep(0.5)
+        check(q.execute("SELECT count(*) FROM notes").fetchone(), (1,), "a disabled subscription waits")
+        q.execute("ALTER SUBSCRIPTION shop_sub ENABLE")
+        wait_for(lambda: q.execute("SELECT count(*) FROM notes").fetchone()[0] == 2, "enabled again")
+        # The subscriber is writable; dropping the subscription stops the stream.
+        q.execute("INSERT INTO items (id, name) VALUES (1000, 'local')")
+        q.execute("DROP SUBSCRIPTION shop_sub")
+        p.execute("INSERT INTO notes VALUES (3, 'after the drop')")
+        time.sleep(0.5)
+        check(q.execute("SELECT count(*) FROM notes").fetchone(), (2,), "a dropped subscription")
+        check(q.execute("SELECT count(*) FROM pg_subscription").fetchone(), (0,), "none left")
+        p.execute("DROP PUBLICATION shop")
+        check(p.execute("SELECT count(*) FROM pg_publication").fetchone(), (0,), "the publication dropped")
+        for sql, state in (("DROP PUBLICATION shop", "42704"), ("CREATE PUBLICATION x FOR TABLE nothing", "42P01")):
+            try:
+                p.execute(sql)
+                check(sql, state, "an error")
+            except psycopg.Error as e:
+                check(e.sqlstate, state, sql)
+        p.close()
+        q.close()
+    finally:
+        for server in servers.values():
+            server.stop()
+
+
+def two_phase_commit(psycopg, program, root):
+    """Two-phase commit through psycopg's own API (tpc_begin, tpc_prepare,
+    tpc_recover, tpc_commit, tpc_rollback): a prepared transaction's
+    changes stay invisible, its tables refuse other writes (55P03), it
+    survives a restart and is listed in pg_prepared_xacts, and COMMIT or
+    ROLLBACK PREPARED ends it from any session of its owner. A prepared
+    file put back after its commit is recognised by the commit's marker
+    and dropped. PostgreSQL's errors: a gid in use (42710), an unknown one
+    (42704), another role's (42501), inside a block (25001), the limit
+    (53400), after NOTIFY or with DDL (0A000), SET of the limit (55P02)."""
+
+    def owner_dsn(server):
+        return "host=127.0.0.1 port=%d user=dsadb dbname=db" % server.port
+
+    def fails(conn, sql, state, what):
+        try:
+            conn.execute(sql)
+            check(sql, state, what)
+        except psycopg.Error as e:
+            check(e.sqlstate, state, (what, str(e)))
+
+    directory = os.path.join(root, "two-phase")
+    start = lambda: Server(program, directory, extra=["--max-prepared-transactions", "4"])
+    servers = {}
+    try:
+        server = servers["s"] = start()
+        owner = psycopg.connect(owner_dsn(server), autocommit=True)
+        owner.execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER)")
+        owner.execute("INSERT INTO accounts VALUES (1, 100), (2, 100)")
+        owner.execute("CREATE TABLE other (id INTEGER)")
+        balances = lambda: owner.execute("SELECT balance FROM accounts ORDER BY id").fetchall()
+        conn = psycopg.connect(owner_dsn(server))
+        xid = conn.xid(42, "transfer-1", "branch-a")
+        conn.tpc_begin(xid)
+        conn.execute("UPDATE accounts SET balance = balance - 30 WHERE id = 1")
+        conn.execute("UPDATE accounts SET balance = balance + 30 WHERE id = 2")
+        conn.tpc_prepare()
+        check(balances(), [(100,), (100,)], "a prepared transaction's changes are invisible")
+        check(owner.execute("SELECT gid, owner, database FROM pg_prepared_xacts").fetchall(),
+              [(str(xid), "dsadb", "dsadb")], "pg_prepared_xacts")
+        fails(owner, "UPDATE accounts SET balance = 0 WHERE id = 1", "55P03", "a held table refuses writes")
+        owner.execute("INSERT INTO other VALUES (1)")
+        conn.close()
+        owner.close()
+        servers.pop("s").stop()
+        # A restart keeps it; the transaction manager recovers and commits it.
+        server = servers["s"] = start()
+        owner = psycopg.connect(owner_dsn(server), autocommit=True)
+        conn = psycopg.connect(owner_dsn(server))
+        recovered = conn.tpc_recover()
+        check([(x.format_id, x.gtrid, x.bqual) for x in recovered], [(42, "transfer-1", "branch-a")],
+              "tpc_recover after a restart")
+        conn.tpc_commit(recovered[0])
+        check(balances(), [(70,), (130,)], "committed after the restart")
+        check(owner.execute("SELECT count(*) FROM pg_prepared_xacts").fetchone(), (0,), "none left")
+        # Prepared, then rolled back.
+        conn.tpc_begin(conn.xid(1, "undo", "b"))
+        conn.execute("DELETE FROM accounts WHERE id = 2")
+        conn.tpc_prepare()
+        conn.tpc_rollback()
+        check(balances(), [(70,), (130,)], "ROLLBACK PREPARED")
+        # The errors PostgreSQL gives.
+        owner.execute("BEGIN")
+        owner.execute("INSERT INTO other VALUES (2)")
+        owner.execute("PREPARE TRANSACTION 'dup'")
+        owner.execute("BEGIN")
+        owner.execute("SELECT 1")
+        fails(owner, "PREPARE TRANSACTION 'dup'", "42710", "a gid in use")
+        owner.execute("ROLLBACK")
+        fails(owner, "COMMIT PREPARED 'missing'", "42704", "an unknown gid")
+        owner.execute("BEGIN")
+        fails(owner, "COMMIT PREPARED 'dup'", "25001", "inside a block")
+        owner.execute("ROLLBACK")
+        owner.execute("CREATE ROLE clerk LOGIN")
+        clerk = psycopg.connect("host=127.0.0.1 port=%d user=clerk dbname=db" % server.port, autocommit=True)
+        fails(clerk, "COMMIT PREPARED 'dup'", "42501", "another role's")
+        clerk.close()
+        for name in ("r1", "r2", "r3"):
+            owner.execute("BEGIN")
+            owner.execute("SELECT 1")
+            owner.execute("PREPARE TRANSACTION '%s'" % name)
+        owner.execute("BEGIN")
+        fails(owner, "PREPARE TRANSACTION 'r4'", "53400", "max_prepared_transactions reached")
+        owner.execute("ROLLBACK")
+        for name in ("r1", "r2", "r3"):
+            owner.execute("COMMIT PREPARED '%s'" % name)
+        owner.execute("BEGIN")
+        owner.execute("NOTIFY channel")
+        fails(owner, "PREPARE TRANSACTION 'n'", "0A000", "after NOTIFY")
+        owner.execute("ROLLBACK")
+        owner.execute("BEGIN")
+        owner.execute("CREATE TABLE ddl (a INTEGER)")
+        fails(owner, "PREPARE TRANSACTION 'd'", "0A000", "with DDL")
+        owner.execute("ROLLBACK")
+        fails(owner, "SET max_prepared_transactions = 9", "55P02", "SET of the limit")
+        check(owner.execute("SHOW max_prepared_transactions").fetchone(), ("4",), "SHOW the limit")
+        # The commit's marker: the file kept from before COMMIT PREPARED,
+        # put back, is dropped at the next start.
+        prepared_dir = os.path.join(directory, "dsadb.prepared")
+        names = os.listdir(prepared_dir)
+        check(len(names), 1, "one prepared file")
+        saved = open(os.path.join(prepared_dir, names[0]), "rb").read()
+        owner.execute("COMMIT PREPARED 'dup'")
+        check(os.listdir(prepared_dir), [], "the file goes with the commit")
+        owner.close()
+        servers.pop("s").stop()
+        open(os.path.join(prepared_dir, names[0]), "wb").write(saved)
+        server = servers["s"] = start()
+        owner = psycopg.connect(owner_dsn(server), autocommit=True)
+        check(owner.execute("SELECT count(*) FROM pg_prepared_xacts").fetchone(), (0,), "a committed file dropped")
+        check(os.listdir(prepared_dir), [], "and removed")
+        check(owner.execute("SELECT count(*) FROM other").fetchone(), (2,), "the commit applied once")
+        owner.close()
+        servers.pop("s").stop()
+    finally:
+        for server in servers.values():
+            server.stop()
+
+
 def incremental_backups(psycopg, program, root):
     """dsadb --base-backup DIR --incremental refreshes a base backup in
     place, from a server or from a database not in use: while neither
@@ -2380,6 +2602,8 @@ def main():
             failover(psycopg, program, root)
             rewind(psycopg, program, root)
             incremental_backups(psycopg, program, root)
+            two_phase_commit(psycopg, program, root)
+            logical_replication(psycopg, program, root)
             monitoring(psycopg, program)
             group_commit(psycopg, program, root)
             transfers(psycopg, program, root)

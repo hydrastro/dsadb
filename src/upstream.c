@@ -64,6 +64,7 @@ struct upstream {
     unsigned long primary_serial;   /* IDENTIFY_SYSTEM's xlogpos. */
     /* A refresh: what the label says; the first page the primary sends. */
     char since[17], since_check[9], since_kept[9], backup_instance[17];
+    char publication[256];          /* A logical subscription's: START_REPLICATION LOGICAL. */
     unsigned long since_page, backup_first;
 };
 
@@ -469,6 +470,11 @@ static int on_message(upstream_t *u, int type, const unsigned char *body, size_t
                     send_query(u, query);
                 } else send_query(u, "BASE_BACKUP");
                 u->state = UP_BACKUP;
+            } else if (u->publication[0]) {
+                char logical[400];
+                sprintf(logical, "START_REPLICATION LOGICAL %.255s SERIAL %lu", u->publication, u->from);
+                send_query(u, logical);
+                u->state = UP_START;
             } else {
                 sprintf(query, "START_REPLICATION SERIAL %lu", u->from);
                 send_query(u, query);
@@ -555,7 +561,8 @@ static int on_message(upstream_t *u, int type, const unsigned char *body, size_t
             r.kind = body[21];
             r.bytes = n > 22 ? body + 22 : NULL;
             r.size = n - 22;
-            if (r.serial != u->received + 1 && u->received) {
+            /* A logical stream skips what its publication does not hold. */
+            if (!u->publication[0] && r.serial != u->received + 1 && u->received) {
                 fail(u, "the change stream skipped a record");
                 return 0;
             }
@@ -764,6 +771,16 @@ upstream_t *upstream_start(const upstream_conninfo_t *ci, unsigned long from, co
                            size_t room)
 {
     return make(ci, from, identity, 0, error, room);
+}
+
+upstream_t *upstream_start_logical(const upstream_conninfo_t *ci, const char *publication, unsigned long from,
+                                   char *error, size_t room)
+{
+    upstream_t *u;
+    u = make(ci, from, NULL, 0, error, room);
+    if (u) sprintf(u->publication, "%.255s", publication);
+    if (u && !from) u->received = 0;
+    return u;
 }
 
 int upstream_fd(const upstream_t *u)

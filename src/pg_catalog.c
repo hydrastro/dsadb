@@ -753,6 +753,13 @@ static const db_info_field_t pg_replication_slots_fields[] = {
 static const db_info_field_t pg_prepared_xacts_fields[] = {
     {"transaction", L}, {"gid", T}, {"prepared", Z}, {"owner", T}, {"database", T}
 };
+static const db_info_field_t pg_publication_tables_fields[] = {
+    {"pubname", T}, {"schemaname", T}, {"tablename", T}
+};
+static const db_info_field_t pg_subscription_fields[] = {
+    {"oid", I}, {"subdbid", I}, {"subname", T}, {"subowner", I}, {"subenabled", B}, {"subconninfo", T},
+    {"subslotname", T}, {"subsynccommit", T}, {"subpublications", T}
+};
 static const db_info_field_t pg_ls_waldir_fields[] = {
     {"name", T}, {"size", L}, {"modification", DB_TIMESTAMP_TZ}
 };
@@ -805,7 +812,9 @@ static const struct {
     R("pg_replication_slots", INFO_PG_REPLICATION_SLOTS, pg_replication_slots_fields),
     R("pg_prepared_xacts", INFO_PG_PREPARED_XACTS, pg_prepared_xacts_fields),
     R("pg_stat_user_functions", INFO_PG_STAT_USER_FUNCTIONS, pg_stat_user_functions_fields),
-    R("dsadb_wal_files", INFO_PG_LS_WALDIR, pg_ls_waldir_fields)
+    R("dsadb_wal_files", INFO_PG_LS_WALDIR, pg_ls_waldir_fields),
+    R("pg_publication_tables", INFO_PG_PUBLICATION_TABLES, pg_publication_tables_fields),
+    R("pg_subscription", INFO_PG_SUBSCRIPTION, pg_subscription_fields)
 #undef R
 };
 #define RELATION_COUNT (sizeof(relations) / sizeof(relations[0]))
@@ -1548,6 +1557,102 @@ static db_status_t wal_file_row(void *user, const char *name, double size, doubl
 }
 
 /* The statistics views (monitor.c's counters). */
+typedef struct logical_walk {
+    db_t *db;
+    db_table_t *view;
+    long oid;
+    db_status_t status;
+} logical_walk_t;
+
+static void publication_seen(void *user, const char *name, int all_tables, const char *tables)
+{
+    logical_walk_t *w;
+    db_value_t v[9];
+    size_t i;
+    w = (logical_walk_t *)user;
+    if (w->status != DB_OK) return;
+    if (w->view->info == INFO_PG_PUBLICATION) {
+        for (i = 0; i < 9; i++) db_value_clear(&v[i]);
+        v[0] = integer(++w->oid + 90000);
+        v[1] = text(name);
+        v[2] = integer(10);
+        v[3] = boolean(all_tables);
+        v[4] = v[5] = v[6] = v[7] = boolean(1);
+        v[8] = boolean(0);
+        w->status = db_info_append(w->db, w->view, v);
+        return;
+    }
+    if (all_tables) {
+        size_t cursor;
+        const void *key;
+        void *value;
+        cursor = 0;
+        while (w->status == DB_OK && ds_rh_map_next(&w->db->catalog, &cursor, &key, &value)) {
+            const db_table_t *t;
+            t = *(const db_table_t **)value;
+            if (t->temporary || t->info || !t->name || t->name[0] == '.') continue;
+            v[0] = text(name);
+            v[1] = text("public");
+            v[2] = text(t->name);
+            w->status = db_info_append(w->db, w->view, v);
+        }
+        return;
+    }
+    while (tables && *tables && w->status == DB_OK) {
+        const char *comma;
+        char table[256];
+        size_t n;
+        comma = strchr(tables, ',');
+        n = comma ? (size_t)(comma - tables) : strlen(tables);
+        sprintf(table, "%.*s", (int)(n < 255 ? n : 255), tables);
+        v[0] = text(name);
+        v[1] = text("public");
+        v[2] = text(table);
+        w->status = db_info_append(w->db, w->view, v);
+        tables = comma ? comma + 1 : "";
+    }
+}
+
+static void subscription_seen_row(void *user, const db_subscription_t *sub)
+{
+    logical_walk_t *w;
+    db_value_t v[9];
+    char publications[300];
+    size_t i;
+    w = (logical_walk_t *)user;
+    if (w->status != DB_OK) return;
+    for (i = 0; i < 9; i++) db_value_clear(&v[i]);
+    sprintf(publications, "{%.255s}", sub->publication);
+    v[0] = integer(++w->oid + 95000);
+    v[1] = integer(16384);
+    v[2] = text(sub->name);
+    v[3] = integer(10);
+    v[4] = boolean(sub->enabled);
+    v[5] = text(sub->conninfo);
+    v[6] = text(sub->name);
+    v[7] = text("off");
+    v[8] = text(publications);
+    w->status = db_info_append(w->db, w->view, v);
+}
+
+/* Logical replication's catalog (logical.c): the owner's alone reads the
+ * subscriptions' connections, as PostgreSQL keeps subconninfo. */
+static db_status_t logical_rows(db_t *db, db_table_t *view)
+{
+    logical_walk_t w;
+    db_status_t status;
+    w.db = db;
+    w.view = view;
+    w.oid = 0;
+    w.status = DB_OK;
+    if (view->info == INFO_PG_SUBSCRIPTION) {
+        if (!db_is_owner_user(db_current_user(db)))
+            return db_fail_state(db, "42501", DB_DENIED, 0, "permission denied for table pg_subscription");
+        status = db_subscriptions(db, subscription_seen_row, &w);
+    } else status = db_publications(db, publication_seen, &w);
+    return status != DB_OK ? status : w.status;
+}
+
 static db_status_t monitor_rows(db_t *db, db_table_t *view)
 {
     db_value_t v[28];
@@ -1696,9 +1801,27 @@ static db_status_t monitor_rows(db_t *db, db_table_t *view)
         walk.view = view;
         return db_wal_files(db, wal_file_row, &walk);
     }
+    case INFO_PG_PREPARED_XACTS: {
+        /* Two-phase commit's prepared transactions (twophase.c). */
+        const char *gid, *owner;
+        double at;
+        unsigned long xid;
+        size_t i;
+        for (i = 0; db_prepared_row(db, i, &gid, &owner, &at, &xid); i++) {
+            nulls(v, 5);
+            v[0] = counter((double)xid);
+            v[1] = text(gid);
+            v[2] = stamp(at);
+            v[3] = text(owner);
+            v[4] = text("dsadb");
+            status = db_info_append(db, view, v);
+            if (status != DB_OK) return status;
+        }
+        return DB_OK;
+    }
     default:
-        /* Replication slots, prepared transactions (none kept yet) and
-         * functions' timings (track_functions is none): no rows. */
+        /* Replication slots and functions' timings (track_functions is
+         * none): no rows. */
         return DB_OK;
     }
 }
@@ -1718,6 +1841,8 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
     case INFO_PG_REPLICATION_SLOTS: case INFO_PG_PREPARED_XACTS: case INFO_PG_STAT_USER_FUNCTIONS:
     case INFO_PG_STAT_SYS_TABLES: case INFO_PG_LS_WALDIR:
         return monitor_rows(db, view);
+    case INFO_PG_PUBLICATION: case INFO_PG_PUBLICATION_TABLES: case INFO_PG_SUBSCRIPTION:
+        return logical_rows(db, view);
     case INFO_PG_CLASS: return class_rows(db, view);
     case INFO_PG_ATTRIBUTE: return attribute_rows(db, view);
     case INFO_PG_TYPE: return type_rows(db, view);

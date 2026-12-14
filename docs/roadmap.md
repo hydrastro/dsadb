@@ -92,9 +92,10 @@ programs do not change.
   (done in 1.14: hot standbys, synchronous standbys, cascading, promotion,
   replicas following the promoted one's history, libpq's
   target_session_attrs).
-- Two-phase commit (`PREPARE TRANSACTION`; 1.15 answers as PostgreSQL's
-  default configuration, with two-phase commit disabled), a change stream
-  (done in 1.14), LISTEN and NOTIFY (done).
+- Two-phase commit (`PREPARE TRANSACTION`; done in 1.16, surviving
+  restarts), a change stream (done in 1.14), LISTEN and NOTIFY (done),
+  logical replication (done in 1.16: publications and subscriptions
+  between servers).
 - Rewinding an old primary to rejoin as a replica (done in 1.15).
 - Statistics views: per table (scans, rows read and written) and per
   statement (calls, time, rows); done in 1.15 for databases, tables,
@@ -288,6 +289,21 @@ to the fork in place, since the store is its own log, and
 since, guarded by store instance names that every rewrite renews. Left:
 two-phase commit that survives a restart, a standby's own log, the
 buffer manager, more than one core, and pg_dump's catalog queries.
+
+1.16 closed three of the four gaps left. Two-phase commit keeps a
+prepared transaction's commit as a segment in its own synced file, holds
+its tables, and commits with a marker record that tells a restarting
+store which files are done. Parallel scans give a large table's WHERE to
+worker threads, which mark rows the scan then reads in order, so results
+do not change. Logical replication writes each commit's row changes in
+logical form while a publication exists, filters them per publication in
+the walsender, and applies them on a subscriber by key, one transaction
+per commit with its progress. The fourth, data larger than memory, is
+still open: every write path, index and constraint assumes resident
+rows. The paged reader already reads stores larger than memory, but only
+read-only, so a buffer pool with writable pages (DSA's pager and
+paged_btree) means a storage layer underneath the executor, not a
+feature beside it.
 
 ## Design: concurrent transactions
 

@@ -546,6 +546,10 @@ typedef struct client {
      * replica's status (written, flushed, replayed) and lags. */
     int replication, walsender;
     unsigned long backup_page, backup_pages, backup_generation;
+    /* A logical walsender (START_REPLICATION LOGICAL publication): the
+     * publication whose changes it sends (logical.c). */
+    int logical;
+    char publication[256];
     unsigned char *backup_tail;
     unsigned long send_next, written, flushed, replayed;
     double reply_time, write_lag, flush_lag, replay_lag, last_send;
@@ -589,6 +593,10 @@ typedef struct server {
      * has waited for this server's transactions, why streaming stopped. */
     upstream_conninfo_t primary;
     upstream_t *upstream;
+    /* Logical replication's subscriptions this server follows. */
+    struct subscriber *subscribers;
+    unsigned long subscribers_serial;
+    int subscribers_loaded;
     time_t upstream_retry;
     double upstream_since;
     struct ring_record *queue;
@@ -1950,7 +1958,9 @@ static void complete_tag(client_t *c, db_stmt_t *stmt, const char *sql, unsigned
  * the switch failed (memory) and the message must wait. */
 static int use_session(server_t *s, client_t *c)
 {
-    return db_session_use(s->db, c->session) == DB_OK;
+    if (db_session_use(s->db, c->session) != DB_OK) return 0;
+    db_set_notifies_pending(s->db, c->pending.used != 0);
+    return 1;
 }
 
 /* Milliseconds of a clock that only goes forward. */
@@ -2454,6 +2464,7 @@ static void end_notifies(server_t *s, client_t *c, int committed)
             i = (size_t)(payload + strlen(payload) + 1 - (const char *)c->pending.data);
         }
     c->pending.used = 0;
+    db_set_notifies_pending(s->db, 0);
 }
 
 /* LISTEN channel, UNLISTEN channel | *, NOTIFY channel [, 'payload']. */
@@ -2517,6 +2528,7 @@ static void notify_statement(server_t *s, client_t *c, const char *sql)
         if (db_in_transaction(s->db)) {
             put_bytes(&c->pending, channel, strlen(channel) + 1);
             put_bytes(&c->pending, payload, o + 1);
+            db_set_notifies_pending(s->db, 1);
         } else deliver(s, c, channel, payload);
         free(payload);
         command_complete(c, "NOTIFY");
@@ -4912,14 +4924,49 @@ static void record_frame(client_t *c, int kind, unsigned long serial, unsigned l
     c->last_send = now_seconds();
 }
 
+static void walsender_fails(server_t *s, client_t *c, const char *sqlstate, const char *message);
+
+/* A record for a walsender: as it is, or for a logical one its
+ * publication's changes (kind L), nothing when it has none. 0 when the
+ * walsender failed. */
+static int send_record(server_t *s, client_t *c, int kind, unsigned long serial, unsigned long seconds,
+                       unsigned long micros, const unsigned char *bytes, size_t size)
+{
+    unsigned char *changes;
+    size_t n;
+    if (!c->logical) {
+        record_frame(c, kind, serial, seconds, micros, bytes, size);
+        return 1;
+    }
+    changes = NULL;
+    n = 0;
+    if (kind == 'S' && db_logical_filter(s->db, c->publication, bytes, size, &changes, &n) != DB_OK) {
+        walsender_fails(s, c, db_last_error(s->db)->sqlstate[0] ? db_last_error(s->db)->sqlstate : "XX000",
+                        db_last_error(s->db)->message);
+        return 0;
+    }
+    if (changes) {
+        record_frame(c, 'L', serial, seconds, micros, changes, n);
+        db_free_bytes(s->db, changes);
+    } else c->send_next = serial + 1;
+    return 1;
+}
+
+typedef struct catch_up_state {
+    server_t *s;
+    client_t *c;
+} catch_up_state_t;
+
 /* Catching up from the archive: its records into the replica's frames
  * until the output is full. */
 static int catch_up(void *user, const db_stream_record_t *r)
 {
+    catch_up_state_t *k;
     client_t *c;
-    c = (client_t *)user;
+    k = (catch_up_state_t *)user;
+    c = k->c;
     if (r->serial != c->send_next) return r->serial > c->send_next;
-    record_frame(c, r->kind, r->serial, r->seconds, r->micros, r->bytes, r->size);
+    if (!send_record(k->s, c, r->kind, r->serial, r->seconds, r->micros, r->bytes, r->size)) return 1;
     return c->held.used + c->out.used >= WAL_SEND_LIMIT;
 }
 
@@ -4976,7 +5023,7 @@ static void pump_walsender(server_t *s, client_t *c)
         unsigned long first;
         r = ring_find(s, c->send_next);
         if (r) {
-            record_frame(c, r->kind, r->serial, r->seconds, r->micros, r->bytes, r->size);
+            if (!send_record(s, c, r->kind, r->serial, r->seconds, r->micros, r->bytes, r->size)) return;
             continue;
         }
         first = s->ring_count ? s->ring[s->ring_first].serial : db_stream_serial(s->db) + 1;
@@ -4984,10 +5031,14 @@ static void pump_walsender(server_t *s, client_t *c)
         if (c->send_next >= first || c->send_next > db_stream_serial(s->db)) break;
         if (s->options.archive) {
             unsigned long next, before;
+            catch_up_state_t k;
             before = c->send_next;
-            if (db_archive_read(s->db, s->options.archive, c->send_next, catch_up, c, &next) == DB_OK &&
+            k.s = s;
+            k.c = c;
+            if (db_archive_read(s->db, s->options.archive, c->send_next, catch_up, &k, &next) == DB_OK &&
                 c->send_next != before)
                 continue;
+            if (c->walsender != WAL_STREAMING) return;
         }
         {
             char message[200];
@@ -5193,10 +5244,64 @@ static int replication_command(server_t *s, client_t *c, const char *sql)
         return 1;
     }
     if (!strcmp(word, "START_REPLICATION")) {
-        /* START_REPLICATION SERIAL n, or PostgreSQL's [SLOT s] [PHYSICAL] X/Y. */
+        /* START_REPLICATION SERIAL n, or PostgreSQL's [SLOT s] [PHYSICAL] X/Y;
+         * START_REPLICATION LOGICAL publication SERIAL n: its changes
+         * (logical.c), a first copy of its tables for serial 0. */
         const char *last, *q;
         unsigned long from;
         size_t at;
+        while (*p == ' ') p++;
+        if (!strncmp(p, "LOGICAL ", 8)) {
+            char name[256];
+            unsigned char *copy;
+            size_t n, k;
+            q = p + 8;
+            while (*q == ' ') q++;
+            for (k = 0; k < sizeof(name) - 1 && *q && *q != ' '; q++) name[k++] = *q;
+            name[k] = '\0';
+            while (*q == ' ') q++;
+            if (!k || strncmp(q, "SERIAL ", 7)) {
+                send_error_fields(c, "ERROR", "42601", "START_REPLICATION LOGICAL publication SERIAL n", 0);
+                ready_idle(c);
+                return 1;
+            }
+            from = strtoul(q + 7, NULL, 10);
+            copy = NULL;
+            n = 0;
+            (void)db_session_use(s->db, NULL);
+            if (from == 0 && db_logical_snapshot(s->db, name, &copy, &n) != DB_OK) {
+                send_db_error(s, c, "START_REPLICATION");
+                ready_idle(c);
+                return 1;
+            }
+            if (from > db_stream_serial(s->db) + 1) from = db_stream_serial(s->db) + 1;
+            at = begin(&c->held, 'W');
+            put_byte(&c->held, 0);
+            put_int16(&c->held, 0);
+            finish(&c->held, at);
+            c->logical = 1;
+            sprintf(c->publication, "%.255s", name);
+            c->walsender = WAL_STREAMING;
+            c->send_next = from ? from : db_stream_serial(s->db) + 1;
+            c->written = c->flushed = c->replayed = c->send_next - 1;
+            c->write_lag = c->flush_lag = c->replay_lag = -1;
+            c->reply_time = c->last_send = now_seconds();
+            if (copy) {
+                /* The tables as they stand at the serial reached: kind C. */
+                unsigned long seconds, micros;
+                double t;
+                t = now_seconds();
+                seconds = (unsigned long)t;
+                micros = (unsigned long)((t - (double)seconds) * 1e6);
+                record_frame(c, 'C', db_stream_serial(s->db), seconds, micros, copy, n);
+                db_free_bytes(s->db, copy);
+            }
+            if (s->options.verbose)
+                fprintf(stderr, "dsadb: connection %ld: logical streaming of %s from serial %lu\n", c->pid, name,
+                        c->send_next);
+            pump_walsender(s, c);
+            return 1;
+        }
         last = NULL;
         for (q = p; *q; q++)
             if ((q == p || q[-1] == ' ') && *q != ' ') last = q;
@@ -5471,6 +5576,185 @@ static void follow_history(server_t *s, const char *identity, const char *histor
 /* pg_promote: the replica stops following its primary and takes writes,
  * its history a new one (another identity, so the old primary's replicas
  * and archive are not mixed with it). */
+/* ---- logical replication's subscriptions (logical.c) --------------------- */
+
+typedef struct sub_record {
+    int kind;
+    unsigned long serial;
+    unsigned char *bytes;
+    size_t size;
+    struct sub_record *next;
+} sub_record_t;
+
+typedef struct subscriber {
+    char name[256], conninfo[1024], publication[256];
+    int copy, seen;
+    unsigned long serial;            /* The last serial applied. */
+    upstream_t *up;
+    db_session_t *session;
+    sub_record_t *head, *tail;
+    double retry_at;
+    char error[256];
+    struct subscriber *next;
+} subscriber_t;
+
+static void subscriber_drop_queue(subscriber_t *w)
+{
+    sub_record_t *r;
+    while ((r = w->head) != NULL) {
+        w->head = r->next;
+        free(r->bytes);
+        free(r);
+    }
+    w->tail = NULL;
+}
+
+static void subscriber_stop(subscriber_t *w, const char *why)
+{
+    if (w->up) upstream_close(w->up);
+    w->up = NULL;
+    subscriber_drop_queue(w);
+    if (why) {
+        sprintf(w->error, "%.255s", why);
+        fprintf(stderr, "dsadb: subscription \"%s\": %s\n", w->name, why);
+    }
+    w->retry_at = now_seconds() + 5.0;
+}
+
+static void subscriber_free(server_t *s, subscriber_t *w)
+{
+    subscriber_stop(w, NULL);
+    if (w->session) db_session_free(s->db, w->session);
+    free(w);
+}
+
+typedef struct sub_list {
+    server_t *s;
+} sub_list_t;
+
+static void subscription_seen(void *user, const db_subscription_t *sub)
+{
+    server_t *s;
+    subscriber_t *w;
+    s = ((sub_list_t *)user)->s;
+    for (w = s->subscribers; w && strcmp(w->name, sub->name); w = w->next) continue;
+    if (w && (!sub->enabled || strcmp(w->conninfo, sub->conninfo) || strcmp(w->publication, sub->publication))) {
+        /* Disabled or changed: stopped, then started anew below. */
+        subscriber_stop(w, NULL);
+        w->retry_at = 0;
+        sprintf(w->conninfo, "%.1023s", sub->conninfo);
+        sprintf(w->publication, "%.255s", sub->publication);
+        w->copy = sub->copy;
+        w->serial = sub->serial;
+    }
+    if (!w) {
+        w = (subscriber_t *)calloc(1, sizeof(*w));
+        if (!w) return;
+        sprintf(w->name, "%.255s", sub->name);
+        sprintf(w->conninfo, "%.1023s", sub->conninfo);
+        sprintf(w->publication, "%.255s", sub->publication);
+        w->copy = sub->copy;
+        w->serial = sub->serial;
+        if (db_session_new(s->db, &w->session) != DB_OK) {
+            free(w);
+            return;
+        }
+        w->next = s->subscribers;
+        s->subscribers = w;
+    }
+    w->seen = sub->enabled ? 1 : 2;
+}
+
+/* The subscriptions as the catalog has them now. */
+static void subscribers_sync(server_t *s)
+{
+    sub_list_t list;
+    subscriber_t **at, *w;
+    if (s->replica || (s->subscribers_loaded && s->subscribers_serial == db_subscriptions_serial(s->db))) return;
+    for (w = s->subscribers; w; w = w->next) w->seen = 0;
+    list.s = s;
+    (void)db_session_use(s->db, NULL);
+    if (db_subscriptions(s->db, subscription_seen, &list) != DB_OK) return;
+    s->subscribers_loaded = 1;
+    s->subscribers_serial = db_subscriptions_serial(s->db);
+    for (at = &s->subscribers; *at; ) {
+        w = *at;
+        if (w->seen != 1) {
+            /* Dropped or disabled. */
+            *at = w->next;
+            subscriber_free(s, w);
+        } else at = &w->next;
+    }
+}
+
+static int subscriber_enqueue(void *user, const db_stream_record_t *r)
+{
+    subscriber_t *w;
+    sub_record_t *q;
+    w = (subscriber_t *)user;
+    q = (sub_record_t *)calloc(1, sizeof(*q));
+    if (!q) return 1;
+    q->kind = r->kind;
+    q->serial = r->serial;
+    q->size = r->size;
+    q->bytes = (unsigned char *)malloc(r->size ? r->size : 1);
+    if (!q->bytes) {
+        free(q);
+        return 1;
+    }
+    if (r->size) memcpy(q->bytes, r->bytes, r->size);
+    if (w->tail) w->tail->next = q;
+    else w->head = q;
+    w->tail = q;
+    return 0;
+}
+
+/* Each subscription: connected (again after a failure, five seconds on),
+ * read, and what it received applied, a record a transaction, when no
+ * connection holds the database. */
+static void subscribers_run(server_t *s)
+{
+    subscriber_t *w;
+    char error[256];
+    for (w = s->subscribers; w; w = w->next) {
+        if (!w->up && now_seconds() >= w->retry_at) {
+            upstream_conninfo_t ci;
+            if (!upstream_parse(w->conninfo, &ci, error, sizeof(error))) subscriber_stop(w, error);
+            else {
+                w->up = upstream_start_logical(&ci, w->publication, w->copy ? 0 : w->serial + 1, error, sizeof(error));
+                if (!w->up) subscriber_stop(w, error);
+            }
+        }
+        if (w->up && (!upstream_alive(w->up, s->options.receiver_timeout_ms, error, sizeof(error)) ||
+                      !upstream_step(w->up, subscriber_enqueue, w, error, sizeof(error))))
+            subscriber_stop(w, error);
+        while (w->head && !s->owner) {
+            sub_record_t *r;
+            db_status_t status;
+            r = w->head;
+            if (r->kind == 'L' || r->kind == 'C') {
+                if (db_session_use(s->db, w->session) != DB_OK) break;
+                status = db_logical_apply(s->db, w->name, r->serial, r->kind == 'C', r->bytes, r->size);
+                if (status == DB_BUSY) break;
+                if (status != DB_OK) {
+                    char why[256];
+                    sprintf(why, "%.200s", db_last_error(s->db)->message);
+                    subscriber_stop(w, why);
+                    break;
+                }
+                if (r->kind == 'C') w->copy = 0;
+                w->error[0] = '\0';
+            }
+            w->serial = r->serial;
+            if (w->up) upstream_feedback(w->up, w->serial, w->serial, w->serial);
+            w->head = r->next;
+            if (!w->head) w->tail = NULL;
+            free(r->bytes);
+            free(r);
+        }
+    }
+}
+
 static void promote(server_t *s)
 {
     client_t *c;
@@ -6115,6 +6399,9 @@ int db_serve(db_t *db, const db_server_options_t *options)
             server.running = NULL;
             if (budget == 0) pending = 1;
         }
+        /* Logical replication's subscriptions (logical.c). */
+        subscribers_sync(&server);
+        if (server.subscribers) subscribers_run(&server);
         /* A replica: its primary's records applied (synced below). */
         if (server.replica) {
             replica_connect(&server);
@@ -6188,6 +6475,10 @@ int db_serve(db_t *db, const db_server_options_t *options)
         }
         n = (size_t)server.listener_count + 1;
         for (c = server.clients; c; c = c->next) n++;
+        {
+            subscriber_t *w;
+            for (w = server.subscribers; w; w = w->next) n++;
+        }
         if (n > capacity) {
             struct pollfd *grown;
             grown = (struct pollfd *)realloc(fds, n * 2 * sizeof(*fds));
@@ -6213,6 +6504,19 @@ int db_serve(db_t *db, const db_server_options_t *options)
                                     (upstream_wants_write(server.upstream) ? POLLOUT : 0));
             fds[n].revents = 0;
             n++;
+        }
+        {
+            /* Subscriptions' connections to their publishers. */
+            subscriber_t *w;
+            for (w = server.subscribers; w; w = w->next) {
+                if (!w->up) continue;
+                fds[n].fd = upstream_fd(w->up);
+                fds[n].events = (short)((upstream_wants_read(w->up) ? POLLIN : 0) |
+                                        (upstream_wants_write(w->up) ? POLLOUT : 0));
+                fds[n].revents = 0;
+                n++;
+                if (w->head && !server.owner) pending = 1;
+            }
         }
         /* A rewrite of the store at a moment with no transaction open. */
         if (!server.draining && time(NULL) >= server.drain_retry && db_compaction_due(db)) {
@@ -6289,6 +6593,12 @@ int db_serve(db_t *db, const db_server_options_t *options)
         c = server.clients;
         server.clients = c->next;
         free_client(&server, c);
+    }
+    while (server.subscribers) {
+        subscriber_t *w;
+        w = server.subscribers;
+        server.subscribers = w->next;
+        subscriber_free(&server, w);
     }
     (void)db_session_use(db, NULL);
     (void)db_sync(db);

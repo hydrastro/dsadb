@@ -9,6 +9,8 @@ DSA_LIBS ?= $(DSA_DIR)/build/libdsa.a -lm
 CPPFLAGS ?=
 CFLAGS ?= -O2 -g
 LDFLAGS ?=
+# Parallel scans run POSIX threads (parallel.c).
+THREAD_LIBS ?= -pthread
 # TLS in the server (OpenSSL): on where pkg-config finds it; TLS=0 or 1 to say.
 TLS ?= $(shell pkg-config --exists openssl 2>/dev/null && echo 1 || echo 0)
 ifeq ($(TLS),1)
@@ -22,7 +24,7 @@ ZONE_CFLAGS = $(if $(DSADB_TZDIR),-DDSADB_TZDIR='"$(DSADB_TZDIR)"')
 STRICT_CFLAGS = -std=c89 -pedantic-errors -Wall -Wextra -Werror \
   -Wdeclaration-after-statement -Wstrict-prototypes -Wmissing-prototypes
 INCLUDES = -Iinclude -Isrc $(DSA_CFLAGS)
-SOURCES = src/catalog.c src/information_schema.c src/string.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/comment.c src/keymap.c src/digest.c src/format.c src/collate.c src/vector.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c
+SOURCES = src/catalog.c src/information_schema.c src/string.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/comment.c src/keymap.c src/digest.c src/format.c src/collate.c src/vector.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c
 OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
 # The optional Python module follows CPython's C dialect, not C89.
 PYTHON_INCLUDE ?= $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_paths()["include"])' 2>/dev/null)
@@ -47,7 +49,7 @@ $(BUILD_DIR)/libdsadb.a: $(OBJECTS)
 	$(AR) rcs $@ $^
 
 $(BUILD_DIR)/libdsadb.so: $(OBJECTS)
-	$(CC) $(LDFLAGS) -shared -o $@ $^ $(DSA_LIBS)
+	$(CC) $(LDFLAGS) -shared -o $@ $^ $(DSA_LIBS) $(THREAD_LIBS)
 
 # SQL/CLI (ISO/IEC 9075-3) routines: a library of their own, as their
 # names are the standard's (SQLConnect, SQLFetch, ...).
@@ -59,41 +61,41 @@ $(BUILD_DIR)/libdsadb-cli.a: $(BUILD_DIR)/sqlcli.o
 
 $(BUILD_DIR)/test-sqlcli: tests/sqlcli.c $(BUILD_DIR)/libdsadb-cli.a $(BUILD_DIR)/libdsadb.a include/sqlcli.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
-	  -o $@ tests/sqlcli.c $(BUILD_DIR)/libdsadb-cli.a $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
+	  -o $@ tests/sqlcli.c $(BUILD_DIR)/libdsadb-cli.a $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
 # The program: the CLI and the server (POSIX sockets); the library stays C89 alone.
 $(BUILD_DIR)/dsadb: src/cli.c src/script.c src/script.h src/server.c src/server.h src/upstream.c src/upstream.h $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(TLS_CFLAGS) -Iinclude $(LDFLAGS) \
-	  -o $@ src/cli.c src/script.c src/server.c src/upstream.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(TLS_LIBS)
+	  -o $@ src/cli.c src/script.c src/server.c src/upstream.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS) $(TLS_LIBS)
 
 $(BUILD_DIR)/test-db: tests/test_db.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
-	  -o $@ tests/test_db.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
+	  -o $@ tests/test_db.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
 $(BUILD_DIR)/test-sort-io: tests/sort_io.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -Wl,--wrap=tmpfile,--wrap=setvbuf,--wrap=fputc,--wrap=fwrite,--wrap=fgetc,--wrap=fread,--wrap=fflush,--wrap=fseek \
-	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
 $(BUILD_DIR)/test-snapshot-io: tests/snapshot_io.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
-	  -Wl,--wrap=fsync,--wrap=rename -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
+	  -Wl,--wrap=fsync,--wrap=rename -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
 $(BUILD_DIR)/test-live-io: tests/live_io.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
-	  -Wl,--wrap=fsync,--wrap=fdatasync,--wrap=pwrite,--wrap=ftruncate,--wrap=renameat -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
+	  -Wl,--wrap=fsync,--wrap=fdatasync,--wrap=pwrite,--wrap=ftruncate,--wrap=renameat -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
 $(BUILD_DIR)/test-wal-crash: tests/wal_crash.c $(BUILD_DIR)/libdsadb.a src/snapshot.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(INCLUDES) $(LDFLAGS) \
-	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
 $(BUILD_DIR)/embedded: examples/embedded.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
-	  -o $@ examples/embedded.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
+	  -o $@ examples/embedded.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
 $(BUILD_DIR)/bench: bench/lookup.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
-	  -o $@ bench/lookup.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
+	  -o $@ bench/lookup.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
 python: $(PYTHON_MODULE)
 
@@ -105,7 +107,7 @@ bench-complete: all $(PYTHON_MODULE)
 $(PYTHON_MODULE): bindings/python/dsadb_module.c $(BUILD_DIR)/libdsadb.a include/db.h
 	mkdir -p $(BUILD_DIR)/python
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Wno-missing-field-initializers -Werror -fPIC -shared \
-	  -Iinclude -I$(PYTHON_INCLUDE) $(LDFLAGS) -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS)
+	  -Iinclude -I$(PYTHON_INCLUDE) $(LDFLAGS) -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
 test-python: all $(PYTHON_MODULE)
 	$(PYTHON) tests/python_module.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
@@ -123,6 +125,7 @@ test-python: all $(PYTHON_MODULE)
 	$(PYTHON) tests/advisory_locks.py $(abspath $(BUILD_DIR)/libdsadb.so) 20
 	$(PYTHON) tests/replication.py $(abspath $(BUILD_DIR)/libdsadb.so) 4
 	$(PYTHON) tests/monitoring.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/parallel.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/logins.py $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/evaluation.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/paged_probes.py $(abspath $(PYTHON_MODULE))

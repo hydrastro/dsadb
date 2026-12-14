@@ -47,6 +47,10 @@ typedef struct upstream upstream_t;
  * upstream_step as its socket is ready. NULL with an error. */
 upstream_t *upstream_start(const upstream_conninfo_t *ci, unsigned long from, const char *identity, char *error,
                            size_t room);
+/* A logical subscription's stream (logical.c): the publication's changes
+ * from serial from on (0: a copy of its tables first, as kind C). */
+upstream_t *upstream_start_logical(const upstream_conninfo_t *ci, const char *publication, unsigned long from,
+                                   char *error, size_t room);
 int upstream_fd(const upstream_t *u);
 int upstream_wants_write(const upstream_t *u);
 /* Its socket is worth reading: not held, the input not full. */
