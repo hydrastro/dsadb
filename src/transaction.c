@@ -154,6 +154,11 @@ db_status_t db_finish_transaction(db_t *db)
     db_table_t *empty[16];
     size_t i, j, n, persistent;
     int overflow;
+    /* A snapshot's view: its changes onto the latest rows first. */
+    if (db->hidden) {
+        status = db_snapshot_rebase(db);
+        if (status != DB_OK) return status;
+    }
     for (i = persistent = 0; i < ds_vec_size(&db->journal); i++)
         persistent += db_persistent_change((db_change_t *)ds_vec_at(&db->journal, i));
     /* pg_stat_user_tables counts what commits. */
@@ -176,9 +181,14 @@ db_status_t db_finish_transaction(db_t *db)
         if (n == sizeof(empty) / sizeof(empty[0])) { overflow = 1; continue; }
         empty[n++] = entry->table;
     }
-    for (i = 0; i < ds_vec_size(&db->journal); i++)
-        db_release_change(db, (db_change_t *)ds_vec_at(&db->journal, i), 1);
-    ds_vec_clear(&db->journal);
+    /* The journal goes to history while other sessions' snapshots may
+     * need its undo; else its undo is released. */
+    db->commit_serial++;
+    if (!db_snapshot_keep(db, db->commit_serial)) {
+        for (i = 0; i < ds_vec_size(&db->journal); i++)
+            db_release_change(db, (db_change_t *)ds_vec_at(&db->journal, i), 1);
+        ds_vec_clear(&db->journal);
+    }
     for (i = 0; i < n; i++) db_clear_table(db, empty[i]);
     if (overflow) {
         size_t cursor;
@@ -212,6 +222,9 @@ db_status_t db_control(db_stmt_t *stmt)
     db_savepoint_t *found;
     size_t n;
     db = stmt->db;
+    if ((stmt->kind == ST_VACUUM || stmt->kind == ST_CHECKPOINT) && db->hidden)
+        return db_fail_state(db, "25001", DB_STATE, 0,
+                             "VACUUM and CHECKPOINT cannot run in a REPEATABLE READ transaction that hides later commits");
     if (stmt->kind == ST_VACUUM) return db_vacuum(db);
     if (stmt->kind == ST_CHECKPOINT) return db_checkpoint(db);
     if (stmt->kind == ST_PREPARE || stmt->kind == ST_DEALLOCATE) return db_prepared_statement(stmt);
@@ -225,9 +238,18 @@ db_status_t db_control(db_stmt_t *stmt)
         db->transaction = 1;
         db->txn_stamp = ++db->transaction_serial;
         db->doomed = 0;
-        /* REPEATABLE READ and SERIALIZABLE see no other session's commit:
-         * the transaction keeps the database (concurrency.c). */
-        db->pinned = stmt->isolation >= 2;
+        /* SERIALIZABLE sees no other session's commit: the transaction
+         * keeps the database; REPEATABLE READ reads a snapshot beside
+         * the others (concurrency.c). */
+        db->pinned = stmt->isolation >= 3;
+        if (stmt->isolation == 2) {
+            db_status_t status;
+            status = db_snapshot_take(db);
+            if (status != DB_OK) {
+                db->transaction = 0;
+                return status;
+            }
+        }
         db->read_only = stmt->access_mode ? stmt->access_mode == 1 :
                         db->next_access_mode ? db->next_access_mode == 1 : db->session_read_only;
         db->next_access_mode = 0;
@@ -320,7 +342,9 @@ db_status_t db_control(db_stmt_t *stmt)
         if (ds_vec_size(&db->journal))
             return db_fail(db, DB_STATE, 0, "SET TRANSACTION must come before the transaction's first change");
         if (stmt->access_mode) db->read_only = stmt->access_mode == 1;
-        if (stmt->isolation) db->pinned = stmt->isolation >= 2;
+        if (stmt->isolation) db->pinned = stmt->isolation >= 3;
+        if (stmt->isolation == 2) return db_snapshot_take(db);
+        if (stmt->isolation && db->snapshot_on) db_snapshot_end(db);
         return DB_OK;
     }
     if (!db->transaction) return db_fail(db, DB_STATE, 0, "no active transaction");

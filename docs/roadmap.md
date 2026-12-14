@@ -213,6 +213,13 @@ temporary tables, and DISTINCT radix sorts of 64-bit keys. Left in the
 query manager: estimates for derived tables, outer joins and LIMIT in the
 join order, merge joins, and parallel or vectorized execution.
 
+1.11 ran REPEATABLE READ beside the other sessions: snapshot isolation by
+a history of committed journals, taken out of the tables while a snapshot
+older than them runs (undo-based time travel over the in-memory rows).
+Left in concurrency control: SERIALIZABLE beside the others (serializable
+snapshot isolation's read-write dependency checks over these snapshots),
+and foreign keys checked against the latest rows rather than refused.
+
 ## Design: concurrent transactions
 
 pgbench's TPC-B measures the gap: with four clients PostgreSQL ran 3,105

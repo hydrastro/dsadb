@@ -200,8 +200,18 @@ def random_query(rng, prefix, count):
     for i in range(count):
         if rng.random() < 0.5:
             where.append(a_filter(rng, aliases[i]))
+    # LEFT JOINs after them now and then, which keep their place; a WHERE
+    # condition on one filters after the join.
+    lefts = []
+    for k in range(rng.choice((0, 0, 1, 2))):
+        name = "%s%d" % (prefix, rng.randrange(count))
+        alias = "y%d" % k
+        sql += " LEFT JOIN %s %s ON %s" % (name, alias, condition(rng, alias, rng.choice(aliases + lefts)))
+        lefts.append(alias)
+        if rng.random() < 0.4:
+            where.append(rng.choice(("%s.d IS NULL" % alias, "%s.id IS NOT NULL" % alias, "%s.a > 5000" % alias)))
     text = " FROM " + sql + (" WHERE " + " AND ".join(where) if where else "")
-    return text, aliases
+    return text, aliases + lefts
 
 
 def compare(db, rng, prefix, count, queries, reordered):

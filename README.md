@@ -1,4 +1,4 @@
-# DSA DB 1.10.0
+# DSA DB 1.11.0
 
 An embedded relational database in strict C89, built on
 [hydrastro/dsa](https://github.com/hydrastro/dsa): one library that keeps
@@ -70,6 +70,48 @@ benchmark guide](bench/network/README.md).
 
 ## Features
 
+### REPEATABLE READ beside other sessions: snapshot isolation
+
+```sql
+BEGIN ISOLATION LEVEL REPEATABLE READ;    -- or SET TRANSACTION ... before its first statement
+SELECT sum(balance) FROM accounts;        -- the same answer until COMMIT, whatever others commit
+UPDATE accounts SET balance = 0 WHERE id = 7;   -- 40001 if another committed row 7 since the snapshot
+COMMIT;
+```
+
+A REPEATABLE READ transaction used to keep the whole database until it
+ended, as SERIALIZABLE still does: a long report, or a consistent copy,
+held every writer. It now runs beside the other sessions under snapshot
+isolation, PostgreSQL's REPEATABLE READ. Its snapshot is the number of
+commits when it began; while snapshots are open, each commit's journal
+stays in a history with its undo, and when a transaction with a snapshot
+runs, the commits after its snapshot leave the tables (newest first, as a
+parked transaction's changes leave them) before its own changes return:
+it reads the database as of its snapshot, no row changed, none added or
+gone. When it yields they come back, in commit order. Its writes follow
+the first updater: updating or deleting a row a later commit wrote fails
+with 40001 (after waiting for its lock, too, when the holder commits);
+its COMMIT puts its changes onto the latest rows, each row still the
+version it replaced and each key still free, or fails with 40001 and
+rolls back. A write to a table foreign keys involve, while later commits
+to such tables are out, fails with 40001 (its checks would see the
+snapshot). A commit history cannot take out (one on disk, unjournaled)
+or history past a million rows ends the open snapshots (40001 at their
+next statement); history no snapshot needs is released in commit order,
+as the commits would have released it. VACUUM and CHECKPOINT refuse to
+run inside a snapshot that hides commits.
+
+`tests/snapshots.py` runs fixed cases (repeatable rows and sums, no
+phantoms, the first updater, a key taken at COMMIT, ROLLBACK, snapshots
+of different ages, a freed session, a schema change waiting, SERIALIZABLE
+still serial, foreign keys), then random rounds of sessions moving
+amounts between accounts under both levels: each REPEATABLE READ read
+gets the same rows summing to zero, no increment is lost, and a reopened
+live database gives back the same rows; `test_db.c` fails every
+allocation of a snapshot's reads, writes and commit, and checks nothing
+leaks. Through the server, a REPEATABLE READ connection read the same
+1,000 rows summing to zero while another committed 1,185 writes.
+
 ### Statistics and the cost-based join order
 
 ```sql
@@ -106,8 +148,10 @@ tables, 1 / the larger number of distinct values. A dynamic program over
 the subsets of tables (Selinger et al., System R) finds the order up to
 12 tables, a greedy choice past that. The order changes only when it costs
 under half the written order and that is at least 10,000 row operations,
-so small queries keep their plans; LIMIT, LATERAL, USING, NATURAL, outer
-joins and derived tables keep theirs too. ON conditions go to the first
+so small queries keep their plans. LEFT JOINs after the inner and comma
+joins keep their place while the tables before them move (their input is
+the same rows whatever the order); LIMIT, LATERAL, USING, NATURAL, RIGHT
+and FULL joins and derived tables keep the written order. ON conditions go to the first
 join where all their tables are; `SELECT *` lists the columns in the order
 written; `EXPLAIN` names the order.
 
@@ -429,7 +473,9 @@ that foreign keys or WITHOUT OVERLAPS keys involve; one of more than
 While transactions are parked, statements that change the schema wait
 for them. A transaction whose changes could not come back (a key taken
 meanwhile, which the holds prevent) is doomed: its statements fail with
-40001 until ROLLBACK. That is the default scheduler; `concurrency_control`
+40001 until ROLLBACK. REPEATABLE READ runs beside them too ([snapshot
+isolation](#repeatable-read-beside-other-sessions-snapshot-isolation));
+SERIALIZABLE keeps the database. That is the default scheduler; `concurrency_control`
 chooses an optimistic or adaptive one, and `deadlock_policy` what a
 statement that meets a lock does ([schedulers](#choose-your-scheduler-pessimistic-optimistic-or-adaptive)).
 

@@ -362,6 +362,8 @@ void db_setting_assign(db_t *db, int which, long value, int local)
 void db_settings_end(db_t *db, int committed)
 {
     int i;
+    /* Every transaction ends here: its snapshot, if it had one, too. */
+    db_snapshot_end(db);
     if (!db->settings_changed) return;
     for (i = 0; i < DB_SETTING_COUNT; i++)
         if (db->settings_changed & (1UL << i))

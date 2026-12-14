@@ -18,6 +18,8 @@ struct db_session {
     int transaction, read_only, doomed;
     unsigned long txn_stamp;
     unsigned long temp_id;          /* Its temporary tables' namespace: pg_temp_<temp_id>. */
+    int snapshot_on;                /* Its transaction's snapshot (REPEATABLE READ). */
+    unsigned long snapshot;
     ds_vec_t journal, savepoints;
     unsigned long settings_changed; /* A bit per setting (32 at least). */
     long settings_before[DB_SETTING_COUNT], settings_after[DB_SETTING_COUNT];
@@ -105,6 +107,10 @@ static void save_transaction(db_t *db, db_session_t *s)
     s->read_only = db->read_only;
     s->doomed = db->doomed;
     s->txn_stamp = db->txn_stamp;
+    s->snapshot_on = db->snapshot_on;
+    s->snapshot = db->snapshot;
+    db->snapshot_on = 0;
+    db->snapshot = 0;
     ds_vec_destroy(&s->journal);
     ds_vec_destroy(&s->savepoints);
     s->journal = db->journal;
@@ -127,6 +133,8 @@ static void load_transaction(db_t *db, db_session_t *s)
     db->read_only = s->read_only;
     db->doomed = s->doomed;
     db->txn_stamp = s->txn_stamp;
+    db->snapshot_on = s->snapshot_on;
+    db->snapshot = s->snapshot;
     db->pinned = 0;
     ds_vec_destroy(&db->journal);
     ds_vec_destroy(&db->savepoints);
@@ -172,6 +180,8 @@ db_status_t db_session_use(db_t *db, db_session_t *session)
         status = db_txn_park(db, from);
         if (status != DB_OK) return status;
     }
+    /* The leaving transaction's snapshot view goes with it. */
+    db_snapshot_leave(db);
     ds_vec_destroy(&from->prepared);
     ds_vec_destroy(&from->cursors);
     save(db, from);
@@ -180,6 +190,8 @@ db_status_t db_session_use(db_t *db, db_session_t *session)
     load_transaction(db, to);
     db->current_session = session;
     db->temp_id = session ? session->temp_id : 0;
+    /* A snapshot's view before its changes return. */
+    db_snapshot_enter(db);
     if (db->transaction) (void)db_txn_unpark(db, to);
     /* Statements resolve names and privileges again under another schema
      * or user; PREPARE's names are another set. */
@@ -196,6 +208,7 @@ static void release(db_t *db, db_session_t *s)
 {
     ds_vec_t keep;
     if (s->transaction) db_txn_forget(db, s, &s->journal);
+    if (s->snapshot_on) db_snapshot_forget(db, s);
     ds_vec_destroy(&s->journal);
     ds_vec_destroy(&s->savepoints);
     while (ds_vec_size(&s->prepared)) {

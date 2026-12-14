@@ -5587,7 +5587,18 @@ static void test_scheduler_faults(void)
 {
     static const char *const modes[] = {
         "SET concurrency_control = pessimistic", "SET concurrency_control = optimistic",
-        "SET concurrency_control = 'adaptive(hot=1)'"
+        "SET concurrency_control = 'adaptive(hot=1)'", "SET concurrency_control = pessimistic"
+    };
+    /* The last mode: a REPEATABLE READ snapshot while b commits, then its
+     * reads, writes and commit onto the later rows. */
+    static const char *const snapshot_steps[] = {
+        "BEGIN ISOLATION LEVEL REPEATABLE READ", "SELECT count(*) FROM acct", "*b",
+        "UPDATE acct SET v = v + 1 WHERE id <= 30",
+        "INSERT INTO acct SELECT x, 'n' || CAST(x AS TEXT), 0 FROM generate_series(1000, 1040) AS s(x)",
+        "BEGIN", "UPDATE acct SET v = v + 1 WHERE id BETWEEN 60 AND 70", "DELETE FROM acct WHERE id = 1040",
+        "COMMIT", "*a", "SELECT sum(v) FROM acct", "UPDATE acct SET v = v + 1 WHERE id = 90",
+        "INSERT INTO acct SELECT x, 'p' || CAST(x AS TEXT), 0 FROM generate_series(3000, 3010) AS s(x)",
+        "UPDATE acct SET v = v + 1 WHERE id = 5", "COMMIT"
     };
     static const char *const steps[] = {
         "BEGIN", "UPDATE acct SET v = v + 1 WHERE id <= 30",
@@ -5622,13 +5633,16 @@ static void test_scheduler_faults(void)
             fault.calls = 0;
             fault.fail_at = nth;
             CHECK(db_session_use(db, a) == DB_OK || db_last_error(db)->code == DB_NOMEM);
-            for (i = 0; i < sizeof(steps) / sizeof(*steps); i++) {
-                if (steps[i][0] == '*') {
-                    status = db_session_use(db, steps[i][1] == 'a' ? a : b);
+            for (i = 0; i < (m == 3 ? sizeof(snapshot_steps) / sizeof(*snapshot_steps) :
+                                 sizeof(steps) / sizeof(*steps)); i++) {
+                const char *step;
+                step = m == 3 ? snapshot_steps[i] : steps[i];
+                if (step[0] == '*') {
+                    status = db_session_use(db, step[1] == 'a' ? a : b);
                     CHECK(status == DB_OK || status == DB_NOMEM || status == DB_BUSY);
                     continue;
                 }
-                status = run_status(db, steps[i]);
+                status = run_status(db, step);
                 CHECK(status == DB_OK || status == DB_NOMEM || status == DB_BUSY || status == DB_CONSTRAINT ||
                       status == DB_STATE);
             }

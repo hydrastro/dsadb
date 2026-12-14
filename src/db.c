@@ -250,6 +250,7 @@ db_status_t db_close(db_t *db)
     if (db == NULL) return DB_ERROR;
     if (db->statements != 0) return db_fail(db, DB_BUSY, 0, "finalize statements before closing");
     db_undo_to(db, 0);
+    db_snapshot_close(db);
     db_sessions_close(db);
     /* A clean close logs exact sequence states, so reopening does not skip
      * the unused part of a reservation. Failure only leaves that gap. */
@@ -7833,6 +7834,9 @@ static db_status_t doomed_statement(db_stmt_t *stmt)
                          reason == DB_DOOM_WOUNDED ?
                          "could not serialize access: an older transaction needed a row this one held "
                          "(deadlock_policy wound_wait); the transaction must roll back" :
+                         reason == DB_DOOM_SNAPSHOT ?
+                         "could not serialize access: a commit its snapshot cannot see past (a schema change, or "
+                         "history past its limit) ended the snapshot (REPEATABLE READ); the transaction must roll back" :
                          "could not serialize access due to concurrent update; the transaction must roll back");
 }
 
@@ -7951,6 +7955,10 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     if (status == DB_OK && db->parked && !db->execute_depth && db->transaction && writes_rows(stmt) &&
         ds_vec_size(&db->journal) > mark)
         status = db_txn_conflicts(db, mark);
+    /* REPEATABLE READ: first updater wins over later commits. */
+    if (status == DB_OK && db->hidden && !db->execute_depth && db->transaction && writes_rows(stmt) &&
+        ds_vec_size(&db->journal) > mark)
+        status = db_snapshot_conflicts(db, mark);
     if (implicit) status = end_implicit(db, 1, 0, status);
     if (status != DB_OK && moved) moved->position = position;
     /* A commit, or a write outside a transaction that returns no rows: a

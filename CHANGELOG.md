@@ -1,3 +1,23 @@
+# 1.11.0 — REPEATABLE READ beside other sessions (snapshot isolation)
+
+- REPEATABLE READ no longer keeps the database: it reads a snapshot (the
+  commits when it began) beside the other sessions. While snapshots are
+  open, commits keep their journals with their undo in a history; the
+  commits after a running transaction's snapshot leave the tables while it
+  runs and come back when it yields. First updater wins (40001 for a row
+  a later commit wrote); COMMIT rebases its changes onto the latest rows
+  or fails with 40001 and rolls back; writes to tables foreign keys
+  involve after such commits fail with 40001; a commit history cannot
+  take out, or history past a million rows, ends the open snapshots.
+  SERIALIZABLE still keeps the database.
+- `tests/snapshots.py` (fixed cases, then random rounds checking
+  repeatable, consistent reads), a server test through psycopg, and a
+  snapshot scenario in `test_db.c`'s allocation failures.
+- The join order also moves the inner and comma joins before LEFT JOINs,
+  which keep their place after them (`tests/optimizer.py` adds LEFT JOINs,
+  and conditions on them, to its random queries).
+- `pg_is_in_recovery()` (false), as pg_dump asks.
+
 # 1.10.0 — Statistics and the cost-based join order, TLS, faster DISTINCT
 
 - `ANALYZE [table, ...]` keeps PostgreSQL's statistics per column from a

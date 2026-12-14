@@ -138,6 +138,7 @@ const char *db_map_kind_name(int kind);
 #define DB_DOOM_UNPARK 1           /* Its changes no longer fit after parking. */
 #define DB_DOOM_COMMITTED 2        /* Another committed a row it wrote (optimistic). */
 #define DB_DOOM_WOUNDED 3          /* An older transaction needed a row it held. */
+#define DB_DOOM_SNAPSHOT 4         /* A commit its snapshot cannot see past (REPEATABLE READ). */
 int db_scheduler_spec_parse(const char *text, size_t size, long *out);
 void db_scheduler_spec_text(long spec, char *out, size_t room);
 int db_deadlock_spec_parse(const char *text, size_t size, long *out);
@@ -1762,6 +1763,17 @@ struct db {
      * the handle's own, whose temporary tables keep bare names), and the
      * last number a session took. */
     unsigned long temp_id, session_serial;
+    /* Snapshot isolation (concurrency.c): REPEATABLE READ beside other
+     * sessions. Commits are counted; the open transaction's snapshot is
+     * the count when it began (snapshot_on); snapshots lists the open
+     * ones; the commits after the oldest stay in history with their undo;
+     * hidden of the newest are out of the tables for the running
+     * transaction, hidden_rows their rows. */
+    unsigned long commit_serial, snapshot;
+    int snapshot_on, history_ready, hidden_rows_ready;
+    ds_vec_t snapshots, history;
+    size_t hidden, history_rows;
+    db_map_t hidden_rows;
     /* db_set_group_commit: commits that would sync leave it owed, for
      * db_sync to pay once for all of them. */
     int group_commit, sync_owed;
@@ -3425,6 +3437,16 @@ db_row_slot_t *db_slot(db_table_t *table, size_t position);
 #define db_slot(table, position) ((db_row_slot_t *)(table)->rows.data + (position))
 void db_row_destroy(db_t *db, db_value_t *row, size_t width);
 void db_table_destroy(db_t *db, db_table_t *table);
+/* Snapshot isolation (concurrency.c). */
+db_status_t db_snapshot_take(db_t *db);
+void db_snapshot_leave(db_t *db);
+void db_snapshot_enter(db_t *db);
+void db_snapshot_end(db_t *db);
+void db_snapshot_forget(db_t *db, db_session_t *owner);
+void db_snapshot_close(db_t *db);
+int db_snapshot_keep(db_t *db, unsigned long serial);
+db_status_t db_snapshot_conflicts(db_t *db, size_t mark);
+db_status_t db_snapshot_rebase(db_t *db);
 /* A session's temporary tables leave the catalog with it (db.c). */
 void db_drop_temporary(db_t *db, unsigned long temp_id);
 /* Statistics and the join order (analyze.c). */

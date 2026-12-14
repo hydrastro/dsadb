@@ -760,3 +760,415 @@ const void *db_txn_any_parked(db_t *db)
 {
     return db->parked ? *(const void **)ds_vec_at(&db->parked_owners, 0) : NULL;
 }
+
+/* ---- snapshot isolation: REPEATABLE READ beside other sessions ----------
+ *
+ * A REPEATABLE READ transaction takes a snapshot at BEGIN (or SET
+ * TRANSACTION): the number of commits so far. While snapshots are open,
+ * each commit's journal stays, with its undo, in history (its serial the
+ * commit's number) instead of being released. When a transaction with a
+ * snapshot runs, the commits after its snapshot leave the tables (newest
+ * first, as parking takes a transaction's changes out) before its own
+ * changes return, so it reads the database as of its snapshot; when it
+ * yields, they come back (in commit order) after its own changes left.
+ * PostgreSQL's REPEATABLE READ, snapshot isolation:
+ *
+ * - First updater wins: a statement that updates or deletes a row one of
+ *   those commits wrote fails with 40001, as does one that writes a table
+ *   foreign keys involve while such commits are out (its checks would see
+ *   the snapshot).
+ * - COMMIT puts the transaction's changes on the latest rows: its changes
+ *   leave, the later commits return, its changes come back checked (each
+ *   row still the version it replaced, each key free), or it fails with
+ *   40001 and rolls back.
+ * - A commit history cannot take out (a schema change, TRUNCATE, rows
+ *   on disk) dooms the open snapshots (40001 at their next statement), as
+ *   does history past DB_HISTORY_ROWS rows (the snapshot too old).
+ * - History no snapshot needs any more is released in commit order, as
+ *   the commits would have released it. */
+
+#define DB_HISTORY_ROWS 1048576
+
+typedef struct history {
+    unsigned long serial;
+    ds_vec_t journal;
+} history_t;
+
+typedef struct snapshot {
+    db_session_t *owner;
+    unsigned long serial;
+} snapshot_t;
+
+static history_t *history_at(db_t *db, size_t i)
+{
+    return (history_t *)ds_vec_at(&db->history, i);
+}
+
+static db_status_t history_ready(db_t *db)
+{
+    if (db->history_ready) return DB_OK;
+    ds_vec_init(&db->snapshots, sizeof(snapshot_t), &db->context);
+    ds_vec_init(&db->history, sizeof(history_t), &db->context);
+    db->history_ready = 1;
+    return DB_OK;
+}
+
+db_status_t db_snapshot_take(db_t *db)
+{
+    snapshot_t s;
+    if (db->snapshot_on) return DB_OK;
+    (void)history_ready(db);
+    s.owner = db->current_session;
+    s.serial = db->commit_serial;
+    if (ds_vec_push(&db->snapshots, &s) != DS_OK) return db_alloc_error(db);
+    db->snapshot_on = 1;
+    db->snapshot = s.serial;
+    db->hidden = 0;
+    return DB_OK;
+}
+
+static void release_history(db_t *db, history_t *h)
+{
+    size_t j;
+    for (j = 0; j < ds_vec_size(&h->journal); j++) {
+        db_change_t *entry;
+        entry = (db_change_t *)ds_vec_at(&h->journal, j);
+        if (entry->kind == ST_INSERT || entry->kind == ST_UPDATE || entry->kind == ST_DELETE)
+            db->history_rows -= entry_rows(entry) <= db->history_rows ? entry_rows(entry) : db->history_rows;
+        db_release_change(db, entry, 1);
+    }
+    ds_vec_destroy(&h->journal);
+}
+
+/* History the oldest open snapshot does not need, released in order. */
+static void prune(db_t *db)
+{
+    unsigned long oldest;
+    size_t i, keep, n;
+    if (!db->history_ready) return;
+    oldest = db->commit_serial;
+    for (i = 0; i < ds_vec_size(&db->snapshots); i++)
+        if (((snapshot_t *)ds_vec_at(&db->snapshots, i))->serial < oldest)
+            oldest = ((snapshot_t *)ds_vec_at(&db->snapshots, i))->serial;
+    n = ds_vec_size(&db->history);
+    for (keep = 0; keep < n - db->hidden && history_at(db, keep)->serial <= oldest; keep++)
+        release_history(db, history_at(db, keep));
+    if (!keep) return;
+    for (i = keep; i < n; i++) *history_at(db, i - keep) = *history_at(db, i);
+    ds_vec_resize(&db->history, n - keep, NULL);
+}
+
+static void snapshot_remove(db_t *db, db_session_t *owner)
+{
+    size_t i, keep;
+    if (!db->history_ready) return;
+    for (i = keep = 0; i < ds_vec_size(&db->snapshots); i++) {
+        snapshot_t *s;
+        s = (snapshot_t *)ds_vec_at(&db->snapshots, i);
+        if (s->owner == owner) continue;
+        if (keep != i) *(snapshot_t *)ds_vec_at(&db->snapshots, keep) = *s;
+        keep++;
+    }
+    ds_vec_resize(&db->snapshots, keep, NULL);
+}
+
+/* The snapshots of the other sessions' transactions end: each is doomed
+ * (40001 at its next statement). */
+static void doom_snapshots(db_t *db)
+{
+    size_t i;
+    if (!db->history_ready) return;
+    for (i = 0; i < ds_vec_size(&db->snapshots); i++) {
+        snapshot_t *s;
+        db_session_t *session;
+        s = (snapshot_t *)ds_vec_at(&db->snapshots, i);
+        if (s->owner == db->current_session) continue;
+        session = s->owner ? s->owner : db->home_session;
+        if (session) db_session_doom(db, session, DB_DOOM_SNAPSHOT);
+    }
+    for (i = 0; i < ds_vec_size(&db->snapshots);) {
+        snapshot_t *s;
+        s = (snapshot_t *)ds_vec_at(&db->snapshots, i);
+        if (s->owner != db->current_session) snapshot_remove(db, s->owner);
+        else i++;
+    }
+    prune(db);
+}
+
+static void hidden_rows_drop(db_t *db)
+{
+    if (db->hidden_rows_ready) db_map_destroy(&db->hidden_rows);
+    db->hidden_rows_ready = 0;
+}
+
+static void note_hidden(db_t *db, const db_table_t *t, size_t position)
+{
+    row_lock_t key;
+    char one;
+    if (!db->hidden_rows_ready) return;
+    key.table = t;
+    key.position = position;
+    one = 1;
+    if (db_map_insert(&db->hidden_rows, &key, &one) == DS_ERR_ALLOC) {
+        hidden_rows_drop(db);
+        db_clear_error(db);
+    }
+}
+
+/* The commits after the running transaction's snapshot leave the tables,
+ * newest first; their rows noted for the first updater's check. */
+static void hide_history(db_t *db)
+{
+    size_t i, k, j, n;
+    if (!db->history_ready || !db->snapshot_on || db->hidden) return;
+    n = ds_vec_size(&db->history);
+    for (i = n; i > 0 && history_at(db, i - 1)->serial > db->snapshot; i--) continue;
+    if (i == n) return;
+    db->hidden_rows_ready = db_map_init_spec(&db->hidden_rows, DB_MAP_SPEC(DB_MAP_SWISS, 0, 0, 0),
+                                             sizeof(row_lock_t), 1, lock_hash, lock_equal, NULL,
+                                             &db->context) == DS_OK;
+    if (!db->hidden_rows_ready) db_clear_error(db);
+    for (k = n; k-- > i;) {
+        history_t *h;
+        h = history_at(db, k);
+        for (j = ds_vec_size(&h->journal); j-- > 0;) {
+            db_change_t *entry;
+            size_t r;
+            entry = (db_change_t *)ds_vec_at(&h->journal, j);
+            hide_entry(db, entry);
+            if (entry->kind == ST_INSERT)
+                for (r = 0; r < entry_rows(entry); r++) note_hidden(db, entry->table, entry->first + r);
+            else
+                for (r = 0; r < ds_vec_size(&entry->items); r++)
+                    note_hidden(db, entry->table, ((db_edit_t *)ds_vec_at(&entry->items, r))->position);
+        }
+    }
+    db->hidden = n - i;
+}
+
+/* Back in commit order: the latest rows again. */
+static void show_history(db_t *db)
+{
+    size_t k, j, n;
+    if (!db->hidden) return;
+    n = ds_vec_size(&db->history);
+    for (k = n - db->hidden; k < n; k++) {
+        history_t *h;
+        h = history_at(db, k);
+        for (j = 0; j < ds_vec_size(&h->journal); j++)
+            if (show_entry(db, (db_change_t *)ds_vec_at(&h->journal, j)) != DB_OK) db_clear_error(db);
+    }
+    db->hidden = 0;
+    hidden_rows_drop(db);
+}
+
+/* Switching sessions: the leaving transaction (parked already) gives its
+ * view back; the arriving one, before its changes return, takes its own. */
+void db_snapshot_leave(db_t *db)
+{
+    show_history(db);
+}
+
+void db_snapshot_enter(db_t *db)
+{
+    if (db->transaction && db->snapshot_on && !db->doomed) hide_history(db);
+}
+
+/* The running transaction ends (committed or rolled back): its view and
+ * snapshot go, and history no snapshot needs. */
+void db_snapshot_end(db_t *db)
+{
+    show_history(db);
+    if (db->snapshot_on) snapshot_remove(db, db->current_session);
+    db->snapshot_on = 0;
+    db->snapshot = 0;
+    prune(db);
+}
+
+/* A session freed with its transaction parked. */
+void db_snapshot_forget(db_t *db, db_session_t *owner)
+{
+    snapshot_remove(db, owner);
+    prune(db);
+}
+
+void db_snapshot_close(db_t *db)
+{
+    size_t i;
+    if (!db->history_ready) return;
+    show_history(db);
+    for (i = 0; i < ds_vec_size(&db->history); i++) release_history(db, history_at(db, i));
+    ds_vec_destroy(&db->history);
+    ds_vec_destroy(&db->snapshots);
+    db->history_ready = db->snapshot_on = 0;
+    db->history_rows = 0;
+}
+
+static int history_entry(const db_change_t *entry)
+{
+    const db_table_t *t;
+    t = entry->table;
+    if (entry->kind != ST_INSERT && entry->kind != ST_UPDATE && entry->kind != ST_DELETE) return 0;
+    if (!t || t->disk || t->detached || entry->unjournaled || t->info || t->view_text) return 0;
+    return entry->kind != ST_INSERT || ds_vec_size((ds_vec_t *)&entry->items) == entry_rows(entry);
+}
+
+/* The committing transaction's journal: into history when another
+ * session's snapshot may need it (its temporary tables' changes released
+ * now); 1 when it took the journal, 0 to release it as before. */
+int db_snapshot_keep(db_t *db, unsigned long serial)
+{
+    history_t h;
+    size_t i, n, rows;
+    int others;
+    if (!db->history_ready) return 0;
+    for (i = others = 0; i < ds_vec_size(&db->snapshots); i++)
+        if (((snapshot_t *)ds_vec_at(&db->snapshots, i))->owner != db->current_session) others = 1;
+    n = ds_vec_size(&db->journal);
+    if (!others || !n) return 0;
+    for (i = rows = 0; i < n; i++) {
+        const db_change_t *entry;
+        entry = (const db_change_t *)ds_vec_at(&db->journal, i);
+        if (entry->table && entry->table->temporary) continue;
+        if (!history_entry(entry)) {
+            doom_snapshots(db);
+            return 0;
+        }
+        rows += entry_rows(entry);
+    }
+    if (db->history_rows + rows > DB_HISTORY_ROWS) {
+        doom_snapshots(db);
+        return 0;
+    }
+    h.serial = serial;
+    ds_vec_init(&h.journal, sizeof(db_change_t), &db->context);
+    if (ds_vec_reserve(&h.journal, n) != DS_OK || ds_vec_reserve(&db->history, ds_vec_size(&db->history) + 1) != DS_OK) {
+        ds_vec_destroy(&h.journal);
+        db_clear_error(db);
+        doom_snapshots(db);
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        db_change_t *entry;
+        entry = (db_change_t *)ds_vec_at(&db->journal, i);
+        if (entry->table && entry->table->temporary) db_release_change(db, entry, 1);
+        else (void)ds_vec_push(&h.journal, entry);
+    }
+    if (ds_vec_size(&h.journal)) {
+        (void)ds_vec_push(&db->history, &h);
+        db->history_rows += rows;
+    } else ds_vec_destroy(&h.journal);
+    ds_vec_clear(&db->journal);
+    return 1;
+}
+
+static int foreign_history(db_t *db)
+{
+    size_t k, j, n;
+    n = ds_vec_size(&db->history);
+    for (k = n - db->hidden; k < n; k++) {
+        history_t *h;
+        h = history_at(db, k);
+        for (j = 0; j < ds_vec_size(&h->journal); j++)
+            if (db_references_involved(db, ((db_change_t *)ds_vec_at(&h->journal, j))->table)) return 1;
+    }
+    return 0;
+}
+
+static int row_hidden(db_t *db, const db_table_t *t, size_t position)
+{
+    size_t k, j, r, n;
+    row_lock_t key;
+    if (db->hidden_rows_ready) {
+        key.table = t;
+        key.position = position;
+        return db_map_get(&db->hidden_rows, &key) != NULL;
+    }
+    n = ds_vec_size(&db->history);
+    for (k = n - db->hidden; k < n; k++) {
+        history_t *h;
+        h = history_at(db, k);
+        for (j = 0; j < ds_vec_size(&h->journal); j++) {
+            const db_change_t *entry;
+            entry = (const db_change_t *)ds_vec_at(&h->journal, j);
+            if (entry->table != t) continue;
+            if (entry->kind == ST_INSERT) {
+                if (position >= entry->first && position < entry->first + entry_rows(entry)) return 1;
+            } else
+                for (r = 0; r < ds_vec_size((ds_vec_t *)&entry->items); r++)
+                    if (((const db_edit_t *)ds_vec_at((ds_vec_t *)&entry->items, r))->position == position) return 1;
+        }
+    }
+    return 0;
+}
+
+/* First updater wins: the statement's writes since mark against the rows
+ * later commits wrote; 40001 (the statement undone) on one. */
+db_status_t db_snapshot_conflicts(db_t *db, size_t mark)
+{
+    size_t i, j;
+    int conflict;
+    if (!db->hidden) return DB_OK;
+    conflict = 0;
+    for (i = mark; i < ds_vec_size(&db->journal) && !conflict; i++) {
+        const db_change_t *entry;
+        entry = (const db_change_t *)ds_vec_at(&db->journal, i);
+        if (entry->kind != ST_INSERT && entry->kind != ST_UPDATE && entry->kind != ST_DELETE) continue;
+        if (db_references_involved(db, entry->table) && foreign_history(db)) conflict = 1;
+        if (entry->kind == ST_INSERT) continue;
+        for (j = 0; j < ds_vec_size((ds_vec_t *)&entry->items) && !conflict; j++)
+            if (row_hidden(db, entry->table, ((const db_edit_t *)ds_vec_at((ds_vec_t *)&entry->items, j))->position))
+                conflict = 1;
+    }
+    if (!conflict) return DB_OK;
+    db_undo_to(db, mark);
+    return db_fail_state(db, "40001", DB_CONSTRAINT, 0,
+                         "could not serialize access due to concurrent update: a transaction that committed after "
+                         "this one's snapshot wrote the row (REPEATABLE READ)");
+}
+
+/* COMMIT of a transaction whose view hides later commits: its changes
+ * leave, the commits return, its changes come back on the latest rows,
+ * each still fitting; else it rolls back and fails with 40001. */
+db_status_t db_snapshot_rebase(db_t *db)
+{
+    size_t i, n;
+    db_status_t status;
+    if (!db->hidden) return DB_OK;
+    n = ds_vec_size(&db->journal);
+    for (i = 0; i < n; i++)
+        if (!history_entry((const db_change_t *)ds_vec_at(&db->journal, i)) &&
+            !(((const db_change_t *)ds_vec_at(&db->journal, i))->table &&
+              ((const db_change_t *)ds_vec_at(&db->journal, i))->table->temporary))
+            break;
+    if (i < n) {
+        /* Changes that cannot leave the tables: no rebase. */
+        db_undo_to(db, 0);
+        show_history(db);
+        status = DB_CONSTRAINT;
+    } else {
+        for (i = n; i-- > 0;) hide_entry(db, (db_change_t *)ds_vec_at(&db->journal, i));
+        show_history(db);
+        status = DB_OK;
+        for (i = 0; i < n && status == DB_OK; i++) {
+            db_change_t *entry;
+            entry = (db_change_t *)ds_vec_at(&db->journal, i);
+            if ((entry->kind == ST_UPDATE || entry->kind == ST_DELETE) && !still_current(db, entry)) {
+                status = DB_CONSTRAINT;
+                i++;
+                break;
+            }
+            status = show_entry(db, entry);
+        }
+        if (status == DB_OK) return DB_OK;
+        for (i -= 1; i-- > 0;) hide_entry(db, (db_change_t *)ds_vec_at(&db->journal, i));
+        db_txn_discard(db, &db->journal);
+    }
+    ds_vec_clear(&db->savepoints);
+    db->transaction = 0;
+    db->read_only = 0;
+    db_settings_end(db, 0);
+    return db_fail_state(db, "40001", DB_CONSTRAINT, 0,
+                         "could not serialize access due to concurrent update: a transaction that committed after "
+                         "this one's snapshot wrote what it wrote (REPEATABLE READ); it rolled back");
+}

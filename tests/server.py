@@ -905,6 +905,31 @@ def catalog(psycopg, program, root):
         server.stop()
 
 
+def repeatable_read(psycopg, server):
+    """REPEATABLE READ beside other connections: the same rows while they
+    commit, and the first updater wins (40001)."""
+    a = psycopg.connect(server.dsn())
+    a.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+    b = psycopg.connect(server.dsn(), autocommit=True)
+    b.execute("CREATE TABLE rr (id INTEGER PRIMARY KEY, v INTEGER)")
+    b.execute("INSERT INTO rr SELECT x, 0 FROM generate_series(1, 100) AS g(x)")
+    first = a.execute("SELECT count(*), sum(v) FROM rr").fetchone()
+    b.execute("UPDATE rr SET v = v + 1")
+    b.execute("INSERT INTO rr VALUES (101, 5)")
+    check(a.execute("SELECT count(*), sum(v) FROM rr").fetchone(), first, "the snapshot's rows")
+    try:
+        a.execute("UPDATE rr SET v = 7 WHERE id = 1")
+        got = None
+    except psycopg.Error as e:
+        got = e.sqlstate
+    check(got, "40001", "first updater wins")
+    a.rollback()
+    check(a.execute("SELECT count(*), sum(v) FROM rr").fetchone(), (101, 105), "a new snapshot")
+    a.rollback()
+    a.close()
+    b.close()
+
+
 def temporary_tables(psycopg, server):
     """Each connection's temporary tables are its own (pg_temp_<n>): the
     same name in two, beside a permanent table they hide, and gone with
@@ -1036,6 +1061,7 @@ def main():
                 deadlock_policies(psycopg, server)
                 resumed_query(psycopg, server)
                 temporary_tables(psycopg, server)
+                repeatable_read(psycopg, server)
             psql_and_pgbench(server)
         finally:
             server.stop()

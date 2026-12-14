@@ -15,7 +15,9 @@
  *
  * A SELECT whose FROM is two to join_collapse_limit base tables joined by
  * inner and comma joins (no LATERAL, USING, NATURAL, derived table, LIMIT
- * or TABLESAMPLE) takes its tables in the order that costs least, as the
+ * or TABLESAMPLE), then any LEFT JOINs (which keep their place after them,
+ * their input the same rows whatever the order before), takes its tables
+ * in the order that costs least, as the
  * executor runs joins: left deep, each table probed by a key of the ones
  * before it (its primary key or an index, else a hash table built once),
  * or scanned for each row of them without one. The estimates: each table's
@@ -657,6 +659,9 @@ typedef struct reorder {
     db_stmt_t *s;
     db_t *db;
     size_t n, count;
+    db_join_t *suffix;             /* The LEFT JOINs after the tables that move. */
+    size_t suffix_n;
+    int beyond;                    /* A condition read one of them. */
     item_t items[MAX_ITEMS];
     conjunct_t conj[MAX_CONJUNCTS];
 } reorder_t;
@@ -696,9 +701,12 @@ static int resolve(const reorder_t *r, const db_expr_t *e, size_t *item, size_t 
         *item = i;
         *column = (size_t)col;
     }
-    if (!found && e->qualifier)
+    if (!found && e->qualifier) {
         for (i = 0; i < r->n; i++)
             if (!strcmp(e->qualifier, r->items[i].name)) return -1;
+        for (i = 0; i < r->suffix_n; i++)
+            if (r->suffix[i].alias && !strcmp(e->qualifier, r->suffix[i].alias)) return 2;
+    }
     return found;
 }
 
@@ -717,7 +725,8 @@ static int expr_mask(const reorder_t *r, const db_expr_t *e, unsigned long *mask
     if (e->op == OP_COLUMN) {
         rc = resolve(r, e, &item, &column);
         if (rc < 0 || (!rc && strict)) return -1;
-        if (rc) *mask |= 1UL << item;
+        if (rc == 2) ((reorder_t *)r)->beyond = 1;
+        else if (rc) *mask |= 1UL << item;
         return 0;
     }
     for (arg = e->left; arg; arg = arg->next)
@@ -1209,19 +1218,23 @@ db_status_t db_reorder_joins(db_stmt_t *s)
     double total, before, after;
     db_join_t *joins;
     db_status_t status;
+    size_t prefix;
     limit = (size_t)s->db->settings[DB_SETTING_JOIN_COLLAPSE_LIMIT];
-    if (s->reordered || s->kind != ST_SELECT || limit < 2 || !ds_vec_size(&s->joins) ||
-        ds_vec_size(&s->joins) + 1 > limit || ds_vec_size(&s->joins) + 1 > MAX_ITEMS || !s->table_name ||
+    if (s->reordered || s->kind != ST_SELECT || limit < 2 || !ds_vec_size(&s->joins) || !s->table_name ||
         s->info || s->left_derived || s->series || s->sample_filter || s->left_refs || s->compound ||
         s->instead || s->has_named_joins || s->preserves_right || s->sources || s->limit != DB_NONE ||
         s->limit_parameter || s->offset || s->offset_parameter || s->percent)
         return DB_OK;
     joins = (db_join_t *)ds_vec_data(&s->joins);
-    for (i = 0; i < ds_vec_size(&s->joins); i++)
-        if ((joins[i].kind != JOIN_INNER && joins[i].kind != JOIN_CROSS) || joins[i].derived || joins[i].info ||
-            joins[i].lateral_refs || joins[i].natural || joins[i].using_columns || joins[i].hidden ||
-            joins[i].enclosing)
-            return DB_OK;
+    /* The inner and comma joins of base tables first, any LEFT JOINs after. */
+    for (prefix = 0; prefix < ds_vec_size(&s->joins); prefix++)
+        if ((joins[prefix].kind != JOIN_INNER && joins[prefix].kind != JOIN_CROSS) || joins[prefix].derived ||
+            joins[prefix].info || joins[prefix].lateral_refs || joins[prefix].natural ||
+            joins[prefix].using_columns || joins[prefix].hidden || joins[prefix].enclosing)
+            break;
+    for (i = prefix; i < ds_vec_size(&s->joins); i++)
+        if (joins[i].kind != JOIN_LEFT || joins[i].hidden) return DB_OK;
+    if (!prefix || prefix + 1 > limit || prefix + 1 > MAX_ITEMS) return DB_OK;
     r = (reorder_t *)db_alloc(s->db, sizeof(*r));
     if (!r) {
         db_clear_error(s->db);
@@ -1229,8 +1242,11 @@ db_status_t db_reorder_joins(db_stmt_t *s)
     }
     r->s = s;
     r->db = s->db;
-    r->n = ds_vec_size(&s->joins) + 1;
+    r->n = prefix + 1;
     r->count = 0;
+    r->suffix = joins + prefix;
+    r->suffix_n = ds_vec_size(&s->joins) - prefix;
+    r->beyond = 0;
     status = DB_OK;
     if (!take_item(r, s->table_name, s->alias, 0)) goto keep;
     for (i = 1; i < r->n; i++)
@@ -1244,12 +1260,14 @@ db_status_t db_reorder_joins(db_stmt_t *s)
     if (total < REORDER_MIN_COST / 4) goto keep;
     /* The conditions: WHERE's, then each ON's, and the tables they read. */
     if (split(r, s->where, 0, 0) < 0) goto keep;
-    for (i = 0; i < ds_vec_size(&s->joins); i++)
+    for (i = 0; i < prefix; i++)
         if (split(r, joins[i].on, 1, 0) < 0) goto keep;
     for (k = 0; k < r->count; k++) {
         conjunct_t *c;
         c = &r->conj[k];
-        if (expr_mask(r, c->expr, &c->mask, c->on, 0) < 0) {
+        r->beyond = 0;
+        if (expr_mask(r, c->expr, &c->mask, c->on, 0) < 0 || r->beyond) {
+            /* A WHERE condition on a LEFT JOIN's table filters after them. */
             if (c->on) goto keep;
             c->mask = 0;
         }
@@ -1374,6 +1392,7 @@ db_status_t db_reorder_joins(db_stmt_t *s)
         s->alias = moved[0].alias;
         s->left_written = moved[0].written;
         for (i = 1; i < r->n; i++) joins[i - 1] = moved[i];
+        for (i = prefix; i < ds_vec_size(&s->joins); i++) joins[i].written = i + 1;
         s->where = where;
         s->reordered = 1;
         s->join_order_note = note;
