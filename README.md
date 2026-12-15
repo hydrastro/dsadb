@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/psql.gif" alt="psql connected to dsadb: a table created, a million rows inserted, grouped with a window function and looked up by key" width="820">
+  <img src="docs/images/shell.gif" alt="dsadb's shell on a database: a table created, a million rows inserted, grouped with a window function, described with \d and looked up by key" width="820">
 </p>
 
 ## Why dsadb
@@ -36,6 +36,10 @@
   and recursive queries to MATCH_RECOGNIZE, temporal tables and SQL/PSM.
 - **Speaks PostgreSQL.** psql, libpq, psycopg, JDBC and pgbench connect to
   `dsadb --serve`; PostgreSQL's and MySQL's dumps load as they are written.
+- **A shell of its own.** `dsadb shop` opens psql's shell on the database,
+  with no server; `dsadb postgresql://...` takes it to any PostgreSQL server.
+  Its output is psql's byte for byte, from `\x` to `\d+`, with history,
+  Tab completion and colors, and without readline or libpq.
 - **Tunable to the bone.** Every trade-off is a setting: seven hash maps and
   seven ordered structures to choose from, and pessimistic, optimistic or
   adaptive concurrency control per session.
@@ -45,6 +49,7 @@
 With Nix, no checkout needed:
 
 ```sh
+nix run github:hydrastro/dsadb                # the shell, on a database in memory
 nix run github:hydrastro/dsadb -- -e "SELECT 1 + 2 * 3 AS result"
 ```
 
@@ -57,18 +62,20 @@ make deps && make -j4
                   INSERT INTO t VALUES (1, 'ann'); SELECT * FROM t"
 ```
 
-A durable database is a directory, and every commit is synced:
+A durable database is a directory, and every commit is synced. Give the
+directory to `dsadb` and you are in its shell:
 
 ```sh
-./build/dsadb --database shopdb < shop.sql                # load a dump (PostgreSQL's and MySQL's too)
-./build/dsadb --database shopdb -e "SELECT count(*) FROM orders"
+./build/dsadb shopdb -f shop.sql                           # load a dump (PostgreSQL's and MySQL's too)
+./build/dsadb shopdb                                       # the shell: \d, \x, \timing, Tab, history
+./build/dsadb shopdb -At -c "SELECT count(*) FROM orders"  # scripts, as with psql
 ```
 
-Serve it to PostgreSQL's clients:
+Serve it to PostgreSQL's clients, the shell among them:
 
 ```sh
 ./build/dsadb --database shopdb --serve --port 5433
-psql -h localhost -p 5433 shopdb
+./build/dsadb -h localhost -p 5433 -d shopdb               # or psql, with the same options
 ```
 
 Or embed it: link `libdsadb` from C ([examples/embedded.c](examples/embedded.c),
@@ -86,6 +93,7 @@ Or embed it: link `libdsadb` from C ([examples/embedded.c](examples/embedded.c),
 | **Storage** | In memory, or durable in a live directory: write-ahead log, checkpoints, small commits sharing pages, compaction. Snapshots as single files, queried in place or loaded. A buffer pool for data larger than memory. SQL dumps, `COPY`, `LOAD DATA`, `INTO OUTFILE`. [More](docs/storage.md) |
 | **Transactions** | READ COMMITTED, REPEATABLE READ (snapshot isolation) and SERIALIZABLE (serializable snapshot isolation), all beside other sessions. Pessimistic, optimistic or adaptive concurrency control; deadlocks detected, or avoided with NO_WAIT, WAIT-DIE or WOUND-WAIT. Row and advisory locks, two-phase commit, transactional DDL. [More](docs/transactions.md) |
 | **SQL** | Window functions, recursive queries with SEARCH and CYCLE, MERGE, LATERAL, grouping sets, MATCH_RECOGNIZE, delta tables. System-versioned and application-time tables, assertions, domains, triggers, SQL/PSM functions and procedures, cursors, sequences, generated columns, arrays and multisets, collations, named time zones, regular expressions. Full-text search, vectors, spatial functions, partitioned tables, materialized views, foreign tables, roles, privileges and row-level security. [More](docs/sql.md) |
+| **Shell** | psql's shell, embedded or connected: aligned, expanded, unaligned and CSV output identical to psql's, `\d` and its kin, `\x`, `\timing`, `\watch`, `\copy`, `\gset`, variables, a pager. A line editor with history, reverse search, Tab completion, highlighting and bracketed paste. SCRAM, md5 and TLS connections to dsadb or PostgreSQL; Ctrl-C cancels on the server. [More](docs/shell.md) |
 | **Compatibility** | PostgreSQL's protocol, `pg_catalog`, `information_schema` and psql's `\d`. PostgreSQL's and MySQL's dumps; syntax and functions from PostgreSQL, MySQL, Oracle (CONNECT BY, PIVOT, format models) and others. [More](docs/compatibility.md) |
 | **Server** | SCRAM-SHA-256 passwords, TLS, group commit. Streaming replication with hot and synchronous standbys, archiving and point-in-time recovery, incremental base backups, rewinding an old primary, logical replication. `pg_stat_activity`, `pg_stat_statements`, cancelling and terminating, statement logs. [More](docs/server.md) |
 | **Tuning** | Runtime settings for what the engine trades off, and build-time defaults for all of them (`-DDSADB_DEFAULT_<NAME>=value`). A cost-based join order from statistics, bitmap OR scans, column mirrors for aggregates, parallel scans, simple queries at the speed of prepared ones. [More](docs/performance.md) |
@@ -122,6 +130,7 @@ are in [docs/performance.md](docs/performance.md#benchmark-results).
 | Guide | What it covers |
 | --- | --- |
 | [Building](docs/building.md) | Nix and Make builds, the demos, snapshots |
+| [Shell](docs/shell.md) | the interactive shell, on a database or a server |
 | [SQL](docs/sql.md) | the language, statement by statement |
 | [Compatibility](docs/compatibility.md) | PostgreSQL's, MySQL's and other engines' SQL, drivers and tools |
 | [Transactions](docs/transactions.md) | isolation levels, schedulers, locks |
@@ -149,7 +158,7 @@ nix flake check            # the Nix build, which runs make test test-differenti
 ## Layout
 
 ```text
-src/              the engine, the command line and the server
+src/              the engine, the command line, the shell and the server
 include/          db.h (the C API) and sqlcli.h (SQL/CLI)
 bindings/python/  the Python module
 tests/            C and Python suites

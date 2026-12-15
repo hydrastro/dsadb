@@ -88,7 +88,12 @@ least desirable retained row. All operator buffers use the database allocator.
 | `src/evict.c` | Rows that leave memory: handles in their slots, bringing rows back (into the slot, or a reader's holder), the clock per table, safe points, the rows journals and snapshots name, UNIQUE keys' strings kept |
 | `src/monitor.c` | Statistics counters (transactions, sessions, WAL, checkpoints, VACUUM and ANALYZE, transaction ids), database size, their resets |
 | `src/upstream.c` | A replica's client of its primary: conninfo, authentication (SCRAM), base backup, streaming, timeouts |
-| `src/cli.c` | Script splitting and TSV display; no engine semantics |
+| `src/cli.c` | The program's options; scripts run with TSV display; no engine semantics |
+| `src/script.c` | Where statements end: quotes, dollar quotes, E'' strings, nested comments, SQL/PSM blocks, MySQL's DELIMITER (shared by the CLI, the shell and the server) |
+| `src/shell.c` | The interactive shell: the query buffer, meta-commands, variables, psql's output formats, `\d` from the catalogs, completion and highlighting; statements run on the embedded database or through `pgwire.c` |
+| `src/editor.c` | The shell's line editor: raw terminal, redrawing wrapped lines, history and its file, reverse search, completion lists, bracketed paste |
+| `src/pgwire.c` | The shell's client of PostgreSQL's protocol: URLs and conninfo, `.pgpass`, SCRAM, md5 and passwords, TLS, simple queries, COPY both ways, CancelRequest |
+| `src/pgtext.c` | PostgreSQL's text forms of values and its command tags, shared by the server (what it sends) and the shell (what it prints) |
 
 There is deliberately no artificial manager class hierarchy. Interfaces are
 introduced where ownership or behavior changes. Splitting `db.c` into catalog,

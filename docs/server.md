@@ -13,6 +13,7 @@ the other PostgreSQL clients and drivers connect to it:
 ```sh
 ./build/dsadb --database shopdb --serve --port 5433            # TCP on 127.0.0.1 and /tmp/.s.PGSQL.5433
 psql -h 127.0.0.1 -p 5433 -c "SELECT count(*) FROM orders"
+./build/dsadb -h 127.0.0.1 -p 5433 -c "SELECT count(*) FROM orders"  # dsadb's own shell (docs/shell.md)
 pgbench -h 127.0.0.1 -p 5433 -i -s 10 && pgbench -h 127.0.0.1 -p 5433 -c 16 -T 30
 ```
 
