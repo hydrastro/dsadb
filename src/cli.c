@@ -2,6 +2,7 @@
 #include "db.h"
 #include "script.h"
 #include "server.h"
+#include "shell.h"
 #include "upstream.h"
 #include <dirent.h>
 #include <errno.h>
@@ -632,6 +633,60 @@ static db_status_t dump_out(void *user, const char *text, size_t size)
     return fwrite(text, 1, size, stdout) == size ? DB_OK : DB_IO;
 }
 
+/* What dsadb takes. */
+static void usage(FILE *out)
+{
+    static const char *const text[] = {
+        "dsadb: an embedded SQL database, its shell, and a server for PostgreSQL's protocol.\n\n",
+        "usage:\n",
+        "  dsadb [DIR] [OPTION]...          the shell on the database in DIR (in memory without one)\n",
+        "  dsadb URL | -h HOST [-p PORT] [-U USER] [-d DBNAME]\n",
+        "                                   the shell, connected to a server (dsadb's or PostgreSQL's)\n",
+        "  dsadb [DIR] -e 'SQL; ...'        statements run, tab-separated output (also from stdin)\n",
+        "  dsadb [DIR] --serve [OPTION]...  PostgreSQL's protocol for the database\n",
+        "\nThe shell (psql's options; a terminal on stdin starts it alone):\n",
+        "  -c COMMAND        run SQL or a \\command, then quit (repeatable)\n",
+        "  -f FILE           run the commands in FILE, then quit (repeatable; - for stdin)\n",
+        "  -v NAME=VALUE     set a variable, as \\set does\n",
+        "  -A, -t, -x, --csv unaligned, rows only, expanded, CSV output\n",
+        "  -F SEP, -P N=V    the field separator; a printing option, as \\pset does\n",
+        "  -1                -c and -f in one transaction\n",
+        "  -q, -X            quiet; no ~/.dsadbrc\n",
+        "  -W, -w            ask for a password first; never ask\n",
+        "  --shell           the shell even when stdin is no terminal\n",
+        "  URL               postgresql://[user[:password]@][host][:port][/dbname][?sslmode=...],\n",
+        "                    or key=value pairs (host=... port=... user=... dbname=...)\n",
+        "\nThe database:\n",
+        "  --database DIR    a live database in DIR (as DIR alone)\n",
+        "  --load FILE       start from a snapshot; --save FILE writes one at the end\n",
+        "  --paged           read only, pages read as needed (with --database or --load)\n",
+        "  --memory-limit BYTES  --buffer-pool BYTES  --sort-memory BYTES  --temp-dir DIR\n",
+        "  --set NAME=VALUE  an engine setting, as SET does it\n",
+        "  --timeout-ms MS   each statement's time limit\n",
+        "  --dump            the database as SQL     --integrity-check\n",
+        "  --memory-stats  --sort-stats  --join-stats  --scan-stats\n",
+        "\nThe server (--serve):\n",
+        "  --host ADDR --port N --socket-dir DIR --no-tcp --no-socket --max-connections N\n",
+        "  --auth METHOD --auth-local METHOD    trust, password, md5, scram-sha-256\n",
+        "  --tls-cert FILE --tls-key FILE [--require-tls]\n",
+        "  --idle-transaction-timeout MS  --max-prepared-transactions N  --no-shapes  --verbose\n",
+        "\nReplication and recovery:\n",
+        "  --serve --archive DIR [--wal-keep-size BYTES] [--wal-sender-timeout MS]\n",
+        "          [--synchronous-standby-names NAMES]\n",
+        "  --serve --replica-of CONNINFO [--max-standby-streaming-delay MS] [--wal-receiver-timeout MS]\n",
+        "          [--recovery-min-apply-delay MS]\n",
+        "  --base-backup DIR (--replica-of CONNINFO | --database SRC) [--incremental]\n",
+        "  --database DIR --rewind-from CONNINFO\n",
+        "  --database DIR --recover-from ARCHIVE [--recovery-target-time TIME |\n",
+        "          --recovery-target-serial N] [--recovery-target-exclusive] [--serve ...]\n",
+        "\nSnapshots:\n",
+        "  --list-snapshot FILE    --scan-snapshot FILE TABLE    (with --memory-limit, --memory-stats)\n",
+        "\n  --version, --help\n"
+    };
+    size_t i;
+    for (i = 0; i < sizeof(text) / sizeof(text[0]); i++) fputs(text[i], out);
+}
+
 int main(int argc, char **argv)
 {
     db_t *db;
@@ -654,7 +709,20 @@ int main(int argc, char **argv)
     size_t target_serial;
     int target_exclusive, incremental;
     size_t max_prepared;
+    /* The shell: psql's options, and a database or a server's address. */
+    shell_options_t shell;
+    const char *commands[16], *files[16], *variables[32], *psets[32], *positional;
+    char separator[32];
+    int shell_wanted, shell_status;
     db_config_init(&config);
+    memset(&shell, 0, sizeof(shell));
+    shell.commands = commands;
+    shell.files = files;
+    shell.variables = variables;
+    shell.psets = psets;
+    positional = NULL;
+    shell_wanted = 0;
+    shell_status = 0;
     archive_dir = base_backup_dir = recover_from = target_time = rewind_from = NULL;
     target_serial = 0;
     target_exclusive = 0;
@@ -675,7 +743,80 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
         puts("dsadb " DB_VERSION " (C89; snapshot format 1)"); return EXIT_SUCCESS;
     }
+    if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-?"))) {
+        usage(stdout);
+        return EXIT_SUCCESS;
+    }
     for (i = 1; i < argc; i++) {
+        /* The shell's options, as psql spells them; its switches bundle (-At). */
+        if (argv[i][0] == '-' && argv[i][1] && argv[i][1] != '-' && argv[i][2] &&
+            strspn(argv[i] + 1, "AtxqXWw1") == strlen(argv[i] + 1)) {
+            const char *f;
+            for (f = argv[i] + 1; *f; f++) {
+                if (shell.pset_count + 1 >= sizeof(psets) / sizeof(psets[0])) goto usage;
+                if (*f == 'A') psets[shell.pset_count++] = "format=unaligned";
+                else if (*f == 't') psets[shell.pset_count++] = "tuples_only=on";
+                else if (*f == 'x') psets[shell.pset_count++] = "expanded=on";
+                else if (*f == 'q') shell.quiet = 1;
+                else if (*f == 'X') shell.no_rc = 1;
+                else if (*f == '1') shell.single_transaction = 1;
+                else if (*f == 'W') shell.password_prompt = 1;
+                else shell.no_password = 1;
+            }
+            shell_wanted = 1;
+            continue;
+        }
+        if (!strcmp(argv[i], "--shell")) { shell_wanted = 1; continue; }
+        if (!strcmp(argv[i], "-X") || !strcmp(argv[i], "--no-rc")) { shell.no_rc = shell_wanted = 1; continue; }
+        if (!strcmp(argv[i], "-q") || !strcmp(argv[i], "--quiet")) { shell.quiet = shell_wanted = 1; continue; }
+        if (!strcmp(argv[i], "-1") || !strcmp(argv[i], "--single-transaction")) {
+            shell.single_transaction = shell_wanted = 1;
+            continue;
+        }
+        if (!strcmp(argv[i], "-W") || !strcmp(argv[i], "--password")) { shell.password_prompt = 1; continue; }
+        if (!strcmp(argv[i], "-w") || !strcmp(argv[i], "--no-password")) { shell.no_password = 1; continue; }
+        if (argv[i][0] != '-' && !positional) { positional = argv[i]; continue; }
+        /* psql's output options: as \pset does them. */
+        if (shell.pset_count + 1 < sizeof(psets) / sizeof(psets[0])) {
+            const char *pset;
+            pset = !strcmp(argv[i], "-A") || !strcmp(argv[i], "--no-align") ? "format=unaligned" :
+                   !strcmp(argv[i], "-t") || !strcmp(argv[i], "--tuples-only") ? "tuples_only=on" :
+                   !strcmp(argv[i], "-x") || !strcmp(argv[i], "--expanded") ? "expanded=on" :
+                   !strcmp(argv[i], "--csv") ? "format=csv" : NULL;
+            if (pset) { psets[shell.pset_count++] = pset; shell_wanted = 1; continue; }
+            if (i + 1 < argc && (!strcmp(argv[i], "-P") || !strcmp(argv[i], "--pset"))) {
+                psets[shell.pset_count++] = argv[++i];
+                shell_wanted = 1;
+                continue;
+            }
+            if (i + 1 < argc && (!strcmp(argv[i], "-F") || !strcmp(argv[i], "--field-separator"))) {
+                sprintf(separator, "fieldsep=%.15s", argv[++i]);
+                psets[shell.pset_count++] = separator;
+                shell_wanted = 1;
+                continue;
+            }
+        }
+        if (i + 1 < argc && (!strcmp(argv[i], "-c") || !strcmp(argv[i], "--command"))) {
+            if (shell.command_count == sizeof(commands) / sizeof(commands[0])) goto usage;
+            commands[shell.command_count++] = argv[++i];
+            continue;
+        }
+        if (i + 1 < argc && (!strcmp(argv[i], "-f") || !strcmp(argv[i], "--file"))) {
+            if (shell.file_count == sizeof(files) / sizeof(files[0])) goto usage;
+            files[shell.file_count++] = argv[++i];
+            continue;
+        }
+        if (i + 1 < argc && (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--variable"))) {
+            if (shell.variable_count == sizeof(variables) / sizeof(variables[0])) goto usage;
+            variables[shell.variable_count++] = argv[++i];
+            shell_wanted = 1;
+            continue;
+        }
+        if (i + 1 < argc && !strcmp(argv[i], "-h")) { shell.host = argv[++i]; continue; }
+        if (i + 1 < argc && !strcmp(argv[i], "-p")) { shell.port = argv[++i]; continue; }
+        if (i + 1 < argc && (!strcmp(argv[i], "-U") || !strcmp(argv[i], "--username"))) { shell.user = argv[++i]; continue; }
+        if (i + 1 < argc && (!strcmp(argv[i], "-d") || !strcmp(argv[i], "--dbname"))) { shell.dbname = argv[++i]; continue; }
+        if (i + 1 < argc && !strcmp(argv[i], "--connect")) { shell.conninfo = argv[++i]; continue; }
         if (strcmp(argv[i], "--sort-stats") == 0) { show_stats |= 1; continue; }
         if (!strcmp(argv[i], "--integrity-check")) { integrity = 1; continue; }
         if (!strcmp(argv[i], "--dump")) { dump = 1; continue; }
@@ -790,6 +931,24 @@ int main(int argc, char **argv)
             visit_table = argv[++i];
         } else goto usage;
     }
+    /* A URL or key=value pairs: a server to connect to; else a directory:
+     * the database, as --database names it. */
+    if (positional) {
+        if (!strncmp(positional, "postgresql://", 13) || !strncmp(positional, "postgres://", 11) || strchr(positional, '=')) {
+            if (shell.conninfo) goto usage;
+            shell.conninfo = positional;
+        } else if (!directory) directory = positional;
+        else goto usage;
+    }
+    if (shell.conninfo || shell.host || shell.port || shell.user || shell.dbname || shell.password_prompt) {
+        /* The shell, connected to a server: no database here. */
+        if (directory || load_path || save_path || serving || paged || dump || integrity || visit_path || argument ||
+            base_backup_dir || recover_from || rewind_from || serve.replica_of)
+            goto usage;
+        shell.interactive = !shell.command_count && !shell.file_count && isatty(STDIN_FILENO);
+        return shell_main(&shell);
+    }
+    if (shell.command_count || shell.file_count) shell_wanted = 1;
     if (visit_path) {
         if (timeout.milliseconds || integrity || dump || paged || argument || directory || load_path || save_path || sort_set || temp_directory || show_stats || settings)
             goto usage;
@@ -846,8 +1005,10 @@ int main(int argc, char **argv)
     }
     if ((recover_from || target_time || target_serial || target_exclusive) && (!directory || !recover_from))
         goto usage;
-    if (serving && !memory_set) {
-        /* A server's database may use half the machine's memory. */
+    /* A terminal with nothing else to do: the shell. */
+    if (!argument && !integrity && !dump && !serving && isatty(STDIN_FILENO)) shell_wanted = 1;
+    if ((serving || shell_wanted) && !memory_set) {
+        /* A server's database, or the shell's, may use half the machine's memory. */
         long pages, size;
         pages = sysconf(_SC_PHYS_PAGES);
         size = sysconf(_SC_PAGE_SIZE);
@@ -915,14 +1076,44 @@ int main(int argc, char **argv)
     if (serving) {
         /* --serve: PostgreSQL's protocol until SIGINT or SIGTERM. */
         int failed;
-        if (argument || dump || integrity || save_path || paged) { db_close(db); goto usage; }
+        if (argument || dump || integrity || save_path || paged || shell_wanted) { db_close(db); goto usage; }
         serve.directory = directory;
         failed = db_serve(db, &serve);
         status = db_close(db);
         if (status != DB_OK) fprintf(stderr, "%s: closing the database\n", db_status_name(status));
         return failed || status != DB_OK ? EXIT_FAILURE : EXIT_SUCCESS;
     }
+    if (shell_wanted && argument) { db_close(db); goto usage; }
     if (timeout.milliseconds) db_set_progress_handler(db, 128, timeout_elapsed, &timeout);
+    if (shell_wanted) {
+        char name[256];
+        const char *from;
+        size_t length;
+        /* The prompt names the database: its directory's or snapshot's last part. */
+        from = directory ? directory : load_path;
+        strcpy(name, "dsadb");
+        if (from) {
+            const char *base;
+            length = strlen(from);
+            while (length > 1 && from[length - 1] == '/') length--;
+            base = from + length;
+            while (base > from && base[-1] != '/') base--;
+            length = (size_t)(from + length - base);
+            if (!directory && memchr(base, '.', length)) length = (size_t)((const char *)memchr(base, '.', length) - base);
+            if (length && length < sizeof(name)) {
+                memcpy(name, base, length);
+                name[length] = '\0';
+            }
+        }
+        db_set_progress_handler(db, 0, NULL, NULL);
+        shell.db = db;
+        shell.name = name;
+        shell.where = from;
+        shell.timeout_ms = timeout.milliseconds;
+        shell.interactive = !shell.command_count && !shell.file_count && isatty(STDIN_FILENO);
+        shell_status = shell_main(&shell);
+        ok = 1;
+    } else
     /* --dump and --integrity-check alone read no script. */
     ok = (integrity || dump) && !argument && (dump || isatty(STDIN_FILENO)) ? 1 :
          run_script(db, argument, show_stats, &timeout);
@@ -943,18 +1134,8 @@ int main(int argc, char **argv)
     if (show_memory) { db_memory_stats(db, &memory); print_memory(&memory); }
     if (fflush(stdout) == EOF) { fputs("output error\n", stderr); ok = 0; }
     db_close(db);
-    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
+    return ok ? (shell_status ? shell_status : EXIT_SUCCESS) : EXIT_FAILURE;
 usage:
-    fputs("usage: dsadb [--timeout-ms MS] [--memory-limit BYTES] [--memory-stats] [--integrity-check] [--dump] [--paged] [--database DIR] [--load FILE] [--save FILE] [--sort-memory BYTES] [--temp-dir DIR] [--set NAME=VALUE]...\n", stderr);
-    fputs("             [--sort-stats] [--join-stats] [--scan-stats] [-e 'SQL; ...']\n", stderr);
-    fputs("       dsadb [--database DIR | --load FILE] [--set NAME=VALUE]... --serve [--host ADDR] [--port N] [--socket-dir DIR] [--no-tcp] [--no-socket] [--max-connections N] [--idle-transaction-timeout MS] [--auth METHOD] [--auth-local METHOD] [--tls-cert FILE --tls-key FILE [--require-tls]] [--no-shapes] [--verbose]\n", stderr);
-    fputs("       dsadb ... --serve [--archive DIR] [--wal-keep-size BYTES] [--wal-sender-timeout MS] [--synchronous-standby-names NAMES]\n", stderr);
-    fputs("             [--replica-of CONNINFO [--max-standby-streaming-delay MS] [--wal-receiver-timeout MS] [--recovery-min-apply-delay MS]]\n", stderr);
-    fputs("       dsadb --base-backup DIR (--replica-of CONNINFO | --database SRC) [--incremental]\n", stderr);
-    fputs("       dsadb --database DIR --rewind-from CONNINFO\n", stderr);
-    fputs("       dsadb ... [--max-prepared-transactions N]   (two-phase commit: PREPARE TRANSACTION)\n", stderr);
-    fputs("       dsadb ... [--buffer-pool BYTES]   (rows past memory leave for a heap file this pool caches)\n", stderr);
-    fputs("       dsadb --database DIR --recover-from ARCHIVE [--recovery-target-time TIME | --recovery-target-serial N] [--recovery-target-exclusive] [--serve ...]\n", stderr);
-    fputs("       dsadb [--memory-limit BYTES] [--memory-stats] (--list-snapshot FILE | --scan-snapshot FILE TABLE) | --version\n", stderr);
+    usage(stderr);
     return EXIT_FAILURE;
 }

@@ -63,10 +63,13 @@ $(BUILD_DIR)/test-sqlcli: tests/sqlcli.c $(BUILD_DIR)/libdsadb-cli.a $(BUILD_DIR
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -o $@ tests/sqlcli.c $(BUILD_DIR)/libdsadb-cli.a $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
-# The program: the CLI and the server (POSIX sockets); the library stays C89 alone.
-$(BUILD_DIR)/dsadb: src/cli.c src/script.c src/script.h src/server.c src/server.h src/upstream.c src/upstream.h src/pgtext.c src/pgtext.h $(BUILD_DIR)/libdsadb.a include/db.h
+PROGRAM_SOURCES = src/cli.c src/script.c src/server.c src/upstream.c src/pgtext.c src/shell.c src/editor.c src/pgwire.c
+PROGRAM_HEADERS = src/script.h src/server.h src/upstream.h src/pgtext.h src/shell.h src/editor.h src/pgwire.h
+
+# The program: the CLI, the shell and the server (POSIX); the library stays C89 alone.
+$(BUILD_DIR)/dsadb: $(PROGRAM_SOURCES) $(PROGRAM_HEADERS) $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(TLS_CFLAGS) -Iinclude $(LDFLAGS) \
-	  -o $@ src/cli.c src/script.c src/server.c src/upstream.c src/pgtext.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS) $(TLS_LIBS)
+	  -o $@ $(PROGRAM_SOURCES) $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS) $(TLS_LIBS)
 
 $(BUILD_DIR)/test-db: tests/test_db.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
@@ -175,6 +178,7 @@ test-python: all $(PYTHON_MODULE)
 	$(PYTHON) tests/settings.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/server.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/shapes.py $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/shell.py $(abspath $(BUILD_DIR)/dsadb)
 
 check-headers: | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude -c tests/header.c -o $(BUILD_DIR)/header.o

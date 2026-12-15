@@ -25,6 +25,7 @@ export UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
 ./build/asan/embedded
 "${PYTHON:-python3}" tests/cli.py "$project/build/asan/dsadb"
 "${PYTHON:-python3}" tests/live_cli.py "$project/build/asan/dsadb"
+"${PYTHON:-python3}" tests/shell.py "$project/build/asan/dsadb"
 
 "${PYTHON:-python3}" tests/numerics.py "$project/build/asan/dsadb"
 
