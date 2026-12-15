@@ -328,78 +328,30 @@ static int run_copy_data(db_t *db, source_t *in, const char *sql, size_t at, int
     return ok;
 }
 
-/* MySQL's DELIMITER command at the start of a statement: "delimiter",
- * white space, then the new terminator up to the end of the line. 1 when
- * buffer[0 .. used - 1] holds the word and white space so far. */
-static int delimiter_command(const char *buffer, size_t used)
-{
-    static const char word[] = "delimiter";
-    size_t i, k;
-    for (i = 0; i < used && (buffer[i] == ' ' || buffer[i] == '\t' || buffer[i] == '\r' || buffer[i] == '\n'); i++) {}
-    for (k = 0; k < 9 && i < used; k++, i++)
-        if (buffer[i] != word[k] && buffer[i] != word[k] - 32) return 0;
-    if (k < 9 || i >= used || (buffer[i] != ' ' && buffer[i] != '\t')) return 0;
-    return 1;
-}
-
-/* The terminator a DELIMITER line names: its first word. 0 when none. */
-static int read_delimiter(const char *buffer, size_t used, char *out, size_t size)
-{
-    size_t i, n;
-    for (i = 0; i < used && (buffer[i] == ' ' || buffer[i] == '\t' || buffer[i] == '\r' || buffer[i] == '\n'); i++) {}
-    i += 9;
-    while (i < used && (buffer[i] == ' ' || buffer[i] == '\t')) i++;
-    for (n = 0; i < used && n + 1 < size && buffer[i] != ' ' && buffer[i] != '\t' && buffer[i] != '\r' &&
-                buffer[i] != '\n'; i++)
-        out[n++] = buffer[i];
-    out[n] = '\0';
-    return n != 0;
-}
-
 static int run_script(db_t *db, const char *argument, int show_stats, query_timeout_t *timeout)
 {
     source_t in;
-    script_block_t block;
+    script_scan_t scan;
     char *buffer, *grown;
-    char delimiter[16];
-    size_t used, capacity, delimiter_length;
-    int command;
-    size_t position;
-    int ch;
-    int previous;
-    int quote;
-    int comment;
-    int meaningful;
-    int before;
-    int previous_meaningful;
-    int ok;
-    int escaped;
-    int opened;
-    unsigned long depth;
+    size_t used, capacity;
+    int ch, ok, event;
     capacity = 65536;
     buffer = (char *)malloc(capacity + 1);
     if (buffer == NULL) { fputs("cannot allocate input buffer\n", stderr); return 0; }
-    strcpy(delimiter, ";");
-    delimiter_length = 1;
-    command = 0;
-    used = position = 0;
-    quote = comment = meaningful = previous = escaped = opened = 0;
-    previous_meaningful = 0;
-    depth = 0;
+    script_scan_init(&scan);
+    used = 0;
     ok = 1;
-    memset(&block, 0, sizeof(block));
     in.argument = argument;
     in.position = 0;
-    (void)position;
     for (;;) {
         ch = next_char(&in);
         if (ch == EOF) break;
-        if (ch == '\\' && !quote && !comment && !command && !meaningful) {
+        if (ch == '\\' && !scan.quote && !scan.comment && !scan.command && !scan.meaningful) {
             /* A psql meta-command (\connect, \restrict, \set ...) where a
              * statement would start: its line is not SQL. */
             do ch = next_char(&in); while (ch != EOF && ch != '\n');
             used = 0;
-            previous = '\n';
+            scan.previous = '\n';
             continue;
         }
         if (ch == 0) { fputs("NUL byte in SQL input\n", stderr); ok = 0; break; }
@@ -411,67 +363,28 @@ static int run_script(db_t *db, const char *argument, int show_stats, query_time
             buffer = grown;
         }
         buffer[used++] = (char)ch;
-        before = meaningful;
-        if (command) {
-            /* DELIMITER x: the rest of the line names the terminator. */
-            if (ch == '\n') {
-                if (!read_delimiter(buffer, used, delimiter, sizeof(delimiter))) {
-                    fputs("DELIMITER needs a terminator\n", stderr); ok = 0; break;
-                }
-                delimiter_length = strlen(delimiter);
-                used = 0; meaningful = 0; command = 0;
-                memset(&block, 0, sizeof(block));
+        event = script_scan_char(&scan, buffer, used, db_string_escapes(db) & 1);
+        if (event == SCRIPT_DELIMITER) {
+            if (!script_scan_delimiter(&scan, buffer, used)) {
+                fputs("DELIMITER needs a terminator\n", stderr); ok = 0; break;
             }
-            previous = ch;
-            continue;
-        }
-        if (comment == 1) { if (ch == '\n') comment = 0; }
-        else if (comment == 2) {
-            /* Bracketed comments nest. MySQL's executable comment, slash
-             * star bang, holds SQL: the statement has content. */
-            if (opened && ch == '!' && depth == 1) meaningful = 1;
-            opened = 0;
-            if (previous == '/' && ch == '*') { depth++; ch = 0; }
-            else if (previous == '*' && ch == '/' && !--depth) { comment = 0; ch = 0; }
-            else if (previous == '*' && ch == '/') ch = 0;
-        }
-        else if (quote != 0) {
-            /* After SET sql_mode (MySQL) a backslash escapes the next
-             * character of a string. */
-            if (escaped) escaped = 0;
-            else if (ch == '\\' && quote != '`' && (db_string_escapes(db) & 1)) escaped = 1;
-            else if (ch == quote) quote = 0;
-        }
-        else if (previous == '-' && ch == '-') { comment = 1; meaningful = previous_meaningful; }
-        else if (previous == '/' && ch == '*') {
-            comment = 2; depth = 1; meaningful = previous_meaningful; ch = 0; opened = 1;
-        }
-        else if ((ch == ' ' || ch == '\t') && delimiter_command(buffer, used)) command = 1;
-        else if (ch == '\'' || ch == '"' || ch == '`') { quote = ch; meaningful = 1; script_block_word(&block); }
-        else if (delimiter_length != 1 || delimiter[0] != ';' ?
-                 used >= delimiter_length && !memcmp(buffer + used - delimiter_length, delimiter, delimiter_length) :
-                 ch == ';' && !script_block_open(&block)) {
-            /* The terminator ends the statement; ";" not inside a block. */
+            used = 0;
+        } else if (event == SCRIPT_STATEMENT) {
             size_t at;
-            buffer[used - delimiter_length] = '\0';
-            if (meaningful && copy_from_stdin(buffer, &at)) {
+            buffer[used - scan.delimiter_length] = '\0';
+            if (scan.meaningful && copy_from_stdin(buffer, &at)) {
                 if (!run_copy_data(db, &in, buffer, at, show_stats, timeout)) { ok = 0; break; }
-            } else if (meaningful && !run_statement(db, buffer, show_stats, timeout)) { ok = 0; break; }
-            used = 0; meaningful = 0;
-            memset(&block, 0, sizeof(block));
-        } else {
-            script_block_char(&block, ch);
-            if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' && ch != '\f') meaningful = 1;
+            } else if (scan.meaningful && !run_statement(db, buffer, show_stats, timeout)) { ok = 0; break; }
+            used = 0;
+            script_scan_next(&scan);
         }
-        previous = ch;
-        previous_meaningful = before;
     }
     if (ok && argument == NULL && ferror(stdin)) { fputs("input error\n", stderr); ok = 0; }
-    if (ok && command) {
-        if (read_delimiter(buffer, used, delimiter, sizeof(delimiter))) used = 0;
+    if (ok && scan.command) {
+        if (script_scan_delimiter(&scan, buffer, used)) used = 0;
         else { fputs("DELIMITER needs a terminator\n", stderr); ok = 0; }
     }
-    if (ok && used != 0 && (meaningful || quote || comment == 2)) {
+    if (ok && used != 0 && script_scan_pending(&scan)) {
         buffer[used] = '\0'; ok = run_statement(db, buffer, show_stats, timeout);
     }
     free(buffer);

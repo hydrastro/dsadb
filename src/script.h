@@ -21,4 +21,35 @@ void script_block_word(script_block_t *b);
 int script_block_open(script_block_t *b);
 void script_block_char(script_block_t *b, int ch);
 
+/* Where statements end, one character at a time: quotes, PostgreSQL's
+ * dollar quotes, nested comments, blocks, and MySQL's DELIMITER lines. The caller appends each character to
+ * its buffer, then calls script_scan_char with the buffer so far. */
+typedef struct script_scan {
+    char delimiter[16];             /* The terminator: ";" unless DELIMITER changed it. */
+    size_t delimiter_length;
+    script_block_t block;
+    unsigned long depth;            /* Of nested bracketed comments. */
+    unsigned long parens;           /* Open parentheses, for a continuation prompt. */
+    char dollar[64];                /* Inside a dollar quote: its delimiter, $tag$. */
+    size_t dollar_length, dollar_open;
+    int quote, comment, meaningful, previous, escaped, opened, command, previous_meaningful;
+    int estring;                    /* Inside E'...': backslashes escape. */
+} script_scan_t;
+
+#define SCRIPT_MORE 0               /* The statement goes on. */
+#define SCRIPT_STATEMENT 1          /* The terminator ended it: the buffer's last delimiter_length bytes. */
+#define SCRIPT_DELIMITER 2          /* A DELIMITER line ended: script_scan_delimiter reads it. */
+
+void script_scan_init(script_scan_t *s);
+/* backslashes: whether a backslash escapes the next character of a string
+ * (after SET sql_mode, as MySQL reads them). */
+int script_scan_char(script_scan_t *s, const char *buffer, size_t used, int backslashes);
+/* After SCRIPT_DELIMITER: takes the terminator the line names (0: none). */
+int script_scan_delimiter(script_scan_t *s, const char *buffer, size_t used);
+/* After a statement: the next one starts. */
+void script_scan_next(script_scan_t *s);
+/* Whether the text so far holds anything but blanks and comments, or is
+ * inside a quote or a comment. */
+int script_scan_pending(const script_scan_t *s);
+
 #endif

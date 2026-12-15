@@ -19,6 +19,7 @@
  * later; --require-tls refuses TCP connections without it. */
 #define _POSIX_C_SOURCE 200809L
 #include "server.h"
+#include "pgtext.h"
 #include "script.h"
 #include "upstream.h"
 
@@ -52,11 +53,7 @@
 
 /* ---- buffers ---------------------------------------------------------- */
 
-typedef struct buffer {
-    unsigned char *data;
-    size_t used, capacity;
-    int failed;
-} buffer_t;
+typedef pgtext_t buffer_t;
 
 static int reserve(buffer_t *b, size_t more)
 {
@@ -1094,50 +1091,6 @@ static void simple_message(client_t *c, int type)
 /* ---- SQL text ---------------------------------------------------------- */
 
 /* Past white space and comments from i. */
-static size_t skip_space(const char *sql, size_t n, size_t i)
-{
-    for (;;) {
-        while (i < n && (sql[i] == ' ' || sql[i] == '\t' || sql[i] == '\n' || sql[i] == '\r' || sql[i] == '\f')) i++;
-        if (i + 1 < n && sql[i] == '-' && sql[i + 1] == '-') {
-            while (i < n && sql[i] != '\n') i++;
-        } else if (i + 1 < n && sql[i] == '/' && sql[i + 1] == '*') {
-            int depth;
-            depth = 1;
-            i += 2;
-            while (i < n && depth) {
-                if (i + 1 < n && sql[i] == '/' && sql[i + 1] == '*') { depth++; i += 2; }
-                else if (i + 1 < n && sql[i] == '*' && sql[i + 1] == '/') { depth--; i += 2; }
-                else i++;
-            }
-        } else return i;
-    }
-}
-
-/* The word at i, lower case, into w (size 32); its end. */
-static size_t word_at(const char *sql, size_t n, size_t i, char *w)
-{
-    size_t k;
-    k = 0;
-    while (i < n && ((sql[i] >= 'a' && sql[i] <= 'z') || (sql[i] >= 'A' && sql[i] <= 'Z') || sql[i] == '_')) {
-        if (k < 31) w[k++] = (char)(sql[i] >= 'A' && sql[i] <= 'Z' ? sql[i] + 32 : sql[i]);
-        i++;
-    }
-    w[k] = '\0';
-    return i;
-}
-
-/* The first words of a statement, lower case. */
-static void first_words(const char *sql, size_t n, char w[3][32])
-{
-    size_t i;
-    int k;
-    i = 0;
-    for (k = 0; k < 3; k++) {
-        i = skip_space(sql, n, i);
-        i = word_at(sql, n, i, w[k]);
-    }
-}
-
 /* The end of a dollar quote's tag at i ($tag$), or 0. */
 static size_t dollar_tag(const char *sql, size_t n, size_t i)
 {
@@ -1189,7 +1142,7 @@ static size_t statement_end(const char *sql, size_t n, size_t i, size_t *end)
         }
         if ((ch == '-' && i + 1 < n && sql[i + 1] == '-') || (ch == '/' && i + 1 < n && sql[i + 1] == '*')) {
             script_block_word(&block);
-            i = skip_space(sql, n, i);
+            i = pgtext_skip_space(sql, n, i);
             continue;
         }
         if (ch == ';' && !script_block_open(&block)) {
@@ -1272,7 +1225,7 @@ static char *rewrite_parameters(const char *sql, size_t n, int **occurrence, int
         }
         if ((ch == '-' && i + 1 < n && sql[i + 1] == '-') || (ch == '/' && i + 1 < n && sql[i + 1] == '*')) {
             size_t end;
-            end = skip_space(sql, n, i);
+            end = pgtext_skip_space(sql, n, i);
             memcpy(out + o, sql + i, end - i);
             o += end - i;
             i = end;
@@ -1300,172 +1253,7 @@ static int ends_failed_block(char w[3][32])
     return !strcmp(w[0], "rollback") || !strcmp(w[0], "abort") || !strcmp(w[0], "commit") || !strcmp(w[0], "end");
 }
 
-/* The command tag: CREATE TABLE, DROP INDEX, ... from the text when the
- * engine names none. */
-static void text_tag(char w[3][32], char *tag)
-{
-    const char *first;
-    size_t k;
-    first = w[0];
-    if (!strcmp(first, "create") || !strcmp(first, "drop") || !strcmp(first, "alter")) {
-        const char *second;
-        second = w[1];
-        if (!strcmp(second, "or")) second = "function";   /* CREATE OR REPLACE x: rare beyond these */
-        if (!strcmp(second, "unique")) second = "index";
-        if (!strcmp(second, "temp") || !strcmp(second, "temporary") || !strcmp(second, "unlogged") ||
-            !strcmp(second, "global") || !strcmp(second, "local")) second = w[2][0] ? w[2] : "table";
-        if (!strcmp(second, "materialized")) second = "materialized view";
-        sprintf(tag, "%.31s %.31s", first, second);
-    } else if (!strcmp(first, "start")) strcpy(tag, "start transaction");
-    else if (!strcmp(first, "end")) strcpy(tag, "commit");
-    else if (!strcmp(first, "abort")) strcpy(tag, "rollback");
-    else if (!strcmp(first, "truncate")) strcpy(tag, "truncate table");
-    else if (!strcmp(first, "refresh")) strcpy(tag, "refresh materialized view");
-    else if (!strcmp(first, "discard")) sprintf(tag, "discard %.31s", w[1][0] ? w[1] : "all");
-    else if (!strcmp(first, "reset")) strcpy(tag, "reset");
-    else strcpy(tag, first[0] ? first : "select");
-    for (k = 0; tag[k]; k++) if (tag[k] >= 'a' && tag[k] <= 'z') tag[k] = (char)(tag[k] - 32);
-}
-
 /* ---- values ------------------------------------------------------------ */
-
-static int needs_array_quotes(const char *s, size_t n)
-{
-    size_t i;
-    if (!n || (n == 4 && (s[0] == 'N' || s[0] == 'n') && (s[1] == 'U' || s[1] == 'u') &&
-               (s[2] == 'L' || s[2] == 'l') && (s[3] == 'L' || s[3] == 'l')))
-        return 1;
-    for (i = 0; i < n; i++)
-        if (s[i] == '"' || s[i] == '\\' || s[i] == '{' || s[i] == '}' || s[i] == ',' || s[i] == ' ' ||
-            s[i] == '\t' || s[i] == '\n' || s[i] == '\r')
-            return 1;
-    return 0;
-}
-
-/* An interval view as PostgreSQL prints it ("postgres" style). */
-static void interval_text(buffer_t *b, int type, const char *s, size_t n)
-{
-    char out[96];
-    size_t i;
-    int negative;
-    i = 0;
-    negative = n && s[0] == '-';
-    if (negative) i++;
-    out[0] = '\0';
-    if (type == DB_INTERVAL_YM) {
-        long y, m;
-        y = digits_at(s, n, &i, 12);
-        if (i < n && s[i] == '-') i++;
-        m = digits_at(s, n, &i, 4);
-        if (y) sprintf(out, "%s%ld year%s", negative ? "-" : "", y, y == 1 ? "" : "s");
-        if (m) sprintf(out + strlen(out), "%s%s%ld mon%s", y ? " " : "", negative ? "-" : "", m, m == 1 ? "" : "s");
-        if (!y && !m) strcpy(out, "00:00:00");
-        put_bytes(b, out, strlen(out));
-        return;
-    }
-    {
-        long days;
-        size_t mark, clock;
-        mark = i;
-        days = digits_at(s, n, &i, 12);
-        if (i < n && s[i] == ' ') {
-            i++;
-            clock = i;
-        } else {
-            days = 0;
-            clock = mark;
-        }
-        if (days) sprintf(out, "%s%ld day%s", negative ? "-" : "", days, days == 1 ? "" : "s");
-        put_bytes(b, out, strlen(out));
-        /* The clock part unless it is zero beside days. */
-        if (!days || strspn(s + clock, "0:.") != n - clock) {
-            if (days) put_byte(b, ' ');
-            if (negative) put_byte(b, '-');
-            put_bytes(b, s + clock, n - clock);
-        }
-    }
-}
-
-static void scalar_text(buffer_t *b, int type, long integer, const char *text, size_t size)
-{
-    char number[32];
-    size_t i;
-    static const char hex[] = "0123456789abcdef";
-    switch (type) {
-    case DB_INTEGER:
-        sprintf(number, "%ld", integer);
-        put_bytes(b, number, strlen(number));
-        break;
-    case DB_BOOLEAN:
-        put_byte(b, integer ? 't' : 'f');
-        break;
-    case DB_BINARY:
-        put_bytes(b, "\\x", 2);
-        if (reserve(b, size * 2)) {
-            for (i = 0; i < size; i++) {
-                b->data[b->used++] = (unsigned char)hex[((const unsigned char *)text)[i] >> 4];
-                b->data[b->used++] = (unsigned char)hex[((const unsigned char *)text)[i] & 15];
-            }
-        }
-        break;
-    case DB_INTERVAL_YM: case DB_INTERVAL_DT:
-        interval_text(b, type, text, size);
-        break;
-    case DB_TIMESTAMP_TZ: case DB_TIME_TZ:
-        /* +HH:00 as PostgreSQL writes it, +HH. */
-        if (size >= 6 && (text[size - 6] == '+' || text[size - 6] == '-') && text[size - 3] == ':' &&
-            text[size - 2] == '0' && text[size - 1] == '0')
-            size -= 3;
-        put_bytes(b, text, size);
-        break;
-    default:
-        put_bytes(b, text, size);
-    }
-}
-
-static void value_text(buffer_t *b, int type, long integer, const db_text_t *view);
-
-static void array_text(buffer_t *b, int type, const db_text_t *view)
-{
-    int element, valid, first;
-    size_t offset;
-    long integer;
-    db_text_t text;
-    char scratch[DB_ELEMENT_BUFFER];
-    element = type >= DB_MULTISET ? type - DB_MULTISET : type - DB_ARRAY;
-    put_byte(b, '{');
-    offset = 0;
-    first = 1;
-    while (db_collection_next(view, (db_type_t)element, &offset, &valid, &integer, &text, scratch)) {
-        if (!first) put_byte(b, ',');
-        first = 0;
-        if (!valid) { put_bytes(b, "NULL", 4); continue; }
-        if (element >= DB_ARRAY) { array_text(b, element, &text); continue; }
-        {
-            buffer_t one;
-            memset(&one, 0, sizeof(one));
-            scalar_text(&one, element, integer, text.data, text.size);
-            if (one.failed) b->failed = 1;
-            else if (needs_array_quotes((const char *)one.data, one.used)) {
-                size_t i;
-                put_byte(b, '"');
-                for (i = 0; i < one.used; i++) {
-                    if (one.data[i] == '"' || one.data[i] == '\\') put_byte(b, '\\');
-                    put_byte(b, one.data[i]);
-                }
-                put_byte(b, '"');
-            } else put_bytes(b, one.data, one.used);
-            free(one.data);
-        }
-    }
-    put_byte(b, '}');
-}
-
-static void value_text(buffer_t *b, int type, long integer, const db_text_t *view)
-{
-    if (type >= DB_ARRAY) array_text(b, type, view);
-    else scalar_text(b, type, integer, view ? view->data : NULL, view ? view->size : 0);
-}
 
 static int little_endian(void)
 {
@@ -1918,7 +1706,7 @@ static int data_row(client_t *c, const db_batch_t *batch, size_t r, const short 
             size_t mark;
             mark = c->held.used;
             put_int32(&c->held, 0);
-            value_text(&c->held, (int)v->type, integer, v->texts ? &v->texts[r] : NULL);
+            pgtext_value(&c->held, (int)v->type, integer, v->texts ? &v->texts[r] : NULL);
             if (!c->held.failed) set_int32(c->held.data + mark, (unsigned long)(c->held.used - mark - 4));
         }
     }
@@ -1928,27 +1716,8 @@ static int data_row(client_t *c, const db_batch_t *batch, size_t r, const short 
 
 static void complete_tag(client_t *c, db_stmt_t *stmt, const char *sql, unsigned long rows)
 {
-    char words[3][32], tag[96];
-    const char *engine;
-    first_words(sql, strlen(sql), words);
-    engine = db_command_tag(stmt);
-    if (engine && !strcmp(engine, "SELECT")) {
-        if (!strcmp(words[0], "show")) strcpy(tag, "SHOW");
-        else if (!strcmp(words[0], "explain")) strcpy(tag, "EXPLAIN");
-        else if (!strcmp(words[0], "fetch") || !strcmp(words[0], "move"))
-            sprintf(tag, "%s %lu", words[0][0] == 'f' ? "FETCH" : "MOVE", rows);
-        else if (!strcmp(words[0], "create")) sprintf(tag, "SELECT %lu", (unsigned long)db_changes(stmt));
-        else sprintf(tag, "SELECT %lu", rows);
-    } else if (engine && !strcmp(engine, "INSERT"))
-        sprintf(tag, "INSERT 0 %lu", (unsigned long)db_changes(stmt));
-    else if (engine && (!strcmp(engine, "UPDATE") || !strcmp(engine, "DELETE") || !strcmp(engine, "MERGE")))
-        sprintf(tag, "%s %lu", engine, (unsigned long)db_changes(stmt));
-    else if (engine && !strcmp(engine, "ROLLBACK") && !strcmp(words[0], "release")) strcpy(tag, "RELEASE");
-    else if (engine && strcmp(engine, "SET")) {
-        if (!strcmp(words[0], "start")) strcpy(tag, "START TRANSACTION");
-        else strcpy(tag, engine);
-    } else if (!strcmp(words[0], "copy")) sprintf(tag, "COPY %lu", (unsigned long)db_changes(stmt));
-    else text_tag(words, tag);
+    char tag[96];
+    pgtext_tag(stmt, sql, rows, tag);
     command_complete(c, tag);
 }
 
@@ -2018,7 +1787,7 @@ static int statement_class(const char *sql, size_t n)
                                        "load", NULL };
     char w[3][32];
     size_t k;
-    first_words(sql, n, w);
+    pgtext_first_words(sql, n, w);
     for (k = 0; ddl[k]; k++)
         if (!strcmp(w[0], ddl[k])) return 1;
     for (k = 0; mod[k]; k++)
@@ -2044,7 +1813,7 @@ static void log_statement(server_t *s, client_t *c, int type, const char *sql, s
         for (i = 0; i < n && least > 1; i = next) {
             int k;
             next = statement_end(sql, n, i, &end);
-            if (skip_space(sql, end, i) == end) continue;
+            if (pgtext_skip_space(sql, end, i) == end) continue;
             k = statement_class(sql + i, end - i);
             if (k < least) least = k;
         }
@@ -2413,7 +2182,7 @@ static size_t channel_name(const char *sql, size_t n, size_t i, char *out)
 {
     size_t k;
     k = 0;
-    i = skip_space(sql, n, i);
+    i = pgtext_skip_space(sql, n, i);
     if (i < n && sql[i] == '"') {
         for (i++; i < n; i++) {
             if (sql[i] == '"') {
@@ -2473,7 +2242,7 @@ static void notify_statement(server_t *s, client_t *c, const char *sql)
     char w[32], channel[64];
     size_t n, i, k;
     n = strlen(sql);
-    i = word_at(sql, n, skip_space(sql, n, 0), w);
+    i = pgtext_word_at(sql, n, pgtext_skip_space(sql, n, 0), w);
     i = channel_name(sql, n, i, channel);
     if (!channel[0]) {
         send_error_fields(c, "ERROR", "42601", "a channel name is expected", 0);
@@ -2511,9 +2280,9 @@ static void notify_statement(server_t *s, client_t *c, const char *sql)
         payload = (char *)malloc(n + 1);
         if (!payload) return;
         o = 0;
-        i = skip_space(sql, n, i);
+        i = pgtext_skip_space(sql, n, i);
         if (i < n && sql[i] == ',') {
-            i = skip_space(sql, n, i + 1);
+            i = pgtext_skip_space(sql, n, i + 1);
             if (i < n && sql[i] == '\'') {
                 for (i++; i < n; i++) {
                     if (sql[i] == '\'') {
@@ -2546,7 +2315,7 @@ static int is_server_command(char words[3][32])
 static void server_statement(server_t *s, client_t *c, const char *sql)
 {
     char words[3][32];
-    first_words(sql, strlen(sql), words);
+    pgtext_first_words(sql, strlen(sql), words);
     if (!strcmp(words[0], "alter")) {
         alter_system(s, c, sql);
         return;
@@ -2651,10 +2420,10 @@ static void open_declared(server_t *s, const char *sql)
     size_t i, n, k;
     db_stmt_t *stmt;
     n = strlen(sql);
-    i = skip_space(sql, n, 0);
-    i = word_at(sql, n, i, w);
+    i = pgtext_skip_space(sql, n, 0);
+    i = pgtext_word_at(sql, n, i, w);
     if (strcmp(w, "declare")) return;
-    i = skip_space(sql, n, i);
+    i = pgtext_skip_space(sql, n, i);
     k = 0;
     strcpy(open_sql, "OPEN ");
     k = strlen(open_sql);
@@ -2689,50 +2458,6 @@ static int stale(db_t *db)
     return e->code == DB_STATE && strstr(e->message, "prepare again") != NULL;
 }
 
-/* COPY ... FROM STDIN or TO STDOUT: where STDIN/STDOUT is, or 0. */
-static int copy_target(const char *sql, size_t n, size_t *at, int *in)
-{
-    char w[32];
-    size_t i;
-    int quote, words, from;
-    i = skip_space(sql, n, 0);
-    i = word_at(sql, n, i, w);
-    if (strcmp(w, "copy")) return 0;
-    words = from = 0;
-    quote = 0;
-    while (i < n) {
-        if (quote) { if (sql[i] == quote) quote = 0; i++; continue; }
-        if (sql[i] == '\'' || sql[i] == '"') { quote = sql[i++]; continue; }
-        if ((sql[i] >= 'a' && sql[i] <= 'z') || (sql[i] >= 'A' && sql[i] <= 'Z')) {
-            size_t start;
-            start = i;
-            i = word_at(sql, n, i, w);
-            words++;
-            if (from == 1 && !strcmp(w, "stdin")) { *at = start; *in = 1; return 1; }
-            if (from == 2 && !strcmp(w, "stdout")) { *at = start; *in = 0; return 1; }
-            from = !strcmp(w, "from") ? 1 : !strcmp(w, "to") ? 2 : 0;
-            continue;
-        }
-        i++;
-    }
-    (void)words;
-    return 0;
-}
-
-/* The COPY statement with the file's path in place of STDIN or STDOUT. */
-static char *copy_statement(const char *sql, size_t at, int in, const char *path)
-{
-    char *t;
-    size_t n, word;
-    n = strlen(sql);
-    word = in ? 5 : 6;
-    t = (char *)malloc(n + strlen(path) + 4);
-    if (!t) return NULL;
-    memcpy(t, sql, at);
-    sprintf(t + at, "'%s'%s", path, sql + at + word);
-    return t;
-}
-
 static int run_sql_text(server_t *s, client_t *c, const char *sql);
 
 /* The fields of the first line COPY wrote: tabs, or commas outside
@@ -2744,7 +2469,7 @@ static int copy_csv(const char *sql)
     n = strlen(sql);
     for (i = 0; i < n; ) {
         if ((sql[i] >= 'a' && sql[i] <= 'z') || (sql[i] >= 'A' && sql[i] <= 'Z')) {
-            i = word_at(sql, n, i, w);
+            i = pgtext_word_at(sql, n, i, w);
             if (!strcmp(w, "csv")) return 1;
         } else i++;
     }
@@ -2785,7 +2510,7 @@ static int copy_out(server_t *s, client_t *c, const char *sql, size_t at)
         return 0;
     }
     close(fd);
-    statement = copy_statement(sql, at, 0, path);
+    statement = pgtext_copy_statement(sql, at, 0, path);
     ok = 0;
     if (statement && db_prepare(s->db, statement, &stmt) == DB_OK) {
         if (db_execute(stmt) == DB_OK) {
@@ -2890,7 +2615,7 @@ static void copy_in_end(server_t *s, client_t *c, int done, const char *failure)
     else if (!ok) send_error_fields(c, "ERROR", "58030", "cannot write COPY data", 0);
     else {
         db_stmt_t *stmt;
-        statement = copy_statement(c->copy_sql, c->copy_at, 1, c->copy_path);
+        statement = pgtext_copy_statement(c->copy_sql, c->copy_at, 1, c->copy_path);
         if (statement && db_prepare(s->db, statement, &stmt) == DB_OK) {
             if (db_execute(stmt) == DB_OK) {
                 char tag[48];
@@ -2945,7 +2670,7 @@ static int simple_statement(server_t *s, client_t *c, const char *sql, const cha
     size_t at;
     int in, retried;
     *copying = 0;
-    first_words(sql, strlen(sql), words);
+    pgtext_first_words(sql, strlen(sql), words);
     if (c->cancel_pending) {
         /* Cancelled while it waited, or before it was read. */
         c->cancel_pending = 0;
@@ -2977,7 +2702,7 @@ static int simple_statement(server_t *s, client_t *c, const char *sql, const cha
         server_statement(s, c, sql);
         return 1;
     }
-    if (copy_target(sql, strlen(sql), &at, &in)) {
+    if (pgtext_copy_target(sql, strlen(sql), &at, &in)) {
         int ok;
         if (!in) {
             ok = copy_out(s, c, sql, at);
@@ -3112,13 +2837,13 @@ static int run_sql_text_from(server_t *s, client_t *c, const char *sql, int resu
         implicit = 1;
         for (i = 0; i < n; i = next) {
             next = statement_end(sql, n, i, &end);
-            if (skip_space(sql, end, i) == end) continue;
+            if (pgtext_skip_space(sql, end, i) == end) continue;
             count++;
-            first_words(sql + i, end - i, words);
+            pgtext_first_words(sql + i, end - i, words);
             {
                 size_t where;
                 int direction;
-                if (controls_transaction(words) || copy_target(sql + i, end - i, &where, &direction)) implicit = 0;
+                if (controls_transaction(words) || pgtext_copy_target(sql + i, end - i, &where, &direction)) implicit = 0;
             }
         }
         implicit = implicit && count > 1 && !db_in_transaction(s->db);
@@ -3135,7 +2860,7 @@ static int run_sql_text_from(server_t *s, client_t *c, const char *sql, int resu
     for (i = start; i < n && ok; i = next) {
         char *one;
         next = statement_end(sql, n, i, &end);
-        if (skip_space(sql, end, i) == end) continue;
+        if (pgtext_skip_space(sql, end, i) == end) continue;
         any = 1;
         one = copy_text(sql + i, end - i);
         if (!one) {
@@ -3203,7 +2928,7 @@ static void parse_message(server_t *s, client_t *c, const unsigned char *body, s
     i += 2;
     if (count < 0 || i + 4 * (size_t)count > size) goto malformed;
     n = strlen(query);
-    first_words(query, n, words);
+    pgtext_first_words(query, n, words);
     if (c->failed && !ends_failed_block(words)) {
         send_error_fields(c, "ERROR", "25P02",
                           "current transaction is aborted, commands ignored until end of transaction block", 0);
@@ -3211,7 +2936,7 @@ static void parse_message(server_t *s, client_t *c, const unsigned char *body, s
         return;
     }
     next = statement_end(query, n, 0, &end);
-    if (skip_space(query, n, next) != n && next < n) {
+    if (pgtext_skip_space(query, n, next) != n && next < n) {
         send_error_fields(c, "ERROR", "42601", "cannot insert multiple commands into a prepared statement", 0);
         c->skipping = 1;
         return;
@@ -3237,7 +2962,7 @@ static void parse_message(server_t *s, client_t *c, const unsigned char *body, s
         for (k = 0; k < count; k++) st->oids[k] = get_int32(body + i + 4 * (size_t)k);
     }
     st->notify = is_server_command(words);
-    if (!st->notify && skip_space(st->sql, strlen(st->sql), 0) != strlen(st->sql) && !prepare_statement(s, c, st)) {
+    if (!st->notify && pgtext_skip_space(st->sql, strlen(st->sql), 0) != strlen(st->sql) && !prepare_statement(s, c, st)) {
         free_statement(s, st);
         c->skipping = 1;
         settle_owner(s, c);
@@ -3309,7 +3034,7 @@ static char *literal_statement(const statement_t *st, const unsigned char **data
         }
         if ((ch == '-' && i + 1 < n && sql[i + 1] == '-') || (ch == '/' && i + 1 < n && sql[i + 1] == '*')) {
             size_t end;
-            end = skip_space(sql, n, i);
+            end = pgtext_skip_space(sql, n, i);
             put_bytes(&b, sql + i, end - i);
             i = end;
             continue;
@@ -3435,7 +3160,7 @@ static void bind_message(server_t *s, client_t *c, const unsigned char *body, si
         status = DB_OK;
         {
             char words[3][32];
-            first_words(st->sql, strlen(st->sql), words);
+            pgtext_first_words(st->sql, strlen(st->sql), words);
             if (!strcmp(words[0], "declare") && st->occurrences) {
                 /* OPEN reads the text again. */
                 char *text;
@@ -3606,7 +3331,7 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
         c->skipping = 1;
         return;
     }
-    first_words(sql, strlen(sql), words);
+    pgtext_first_words(sql, strlen(sql), words);
     if (c->failed && !ends_failed_block(words)) {
         send_error_fields(c, "ERROR", "25P02",
                           "current transaction is aborted, commands ignored until end of transaction block", 0);
@@ -4663,9 +4388,9 @@ static void alter_system(server_t *s, client_t *c, const char *sql)
     size_t n, i, k;
     int which, reset;
     n = strlen(sql);
-    i = word_at(sql, n, skip_space(sql, n, 0), w);
-    i = word_at(sql, n, skip_space(sql, n, i), w);
-    i = word_at(sql, n, skip_space(sql, n, i), w);
+    i = pgtext_word_at(sql, n, pgtext_skip_space(sql, n, 0), w);
+    i = pgtext_word_at(sql, n, pgtext_skip_space(sql, n, i), w);
+    i = pgtext_word_at(sql, n, pgtext_skip_space(sql, n, i), w);
     reset = !strcmp(w, "reset");
     if (!reset && strcmp(w, "set")) {
         send_error_fields(c, "ERROR", "42601", "syntax error: ALTER SYSTEM SET or ALTER SYSTEM RESET expected", 0);
@@ -4720,13 +4445,13 @@ static void alter_system(server_t *s, client_t *c, const char *sql)
     if (!reset) {
         int bad, quoted;
         bad = quoted = 0;
-        i = skip_space(sql, n, i);
+        i = pgtext_skip_space(sql, n, i);
         if (i < n && sql[i] == '=') i++;
         else {
-            i = word_at(sql, n, i, w);
+            i = pgtext_word_at(sql, n, i, w);
             bad = strcmp(w, "to") != 0;
         }
-        i = skip_space(sql, n, i);
+        i = pgtext_skip_space(sql, n, i);
         k = 0;
         if (!bad && i < n && sql[i] == '\'') {
             quoted = 1;
@@ -4742,8 +4467,8 @@ static void alter_system(server_t *s, client_t *c, const char *sql)
             while (k && isspace((unsigned char)value[k - 1])) k--;
         }
         value[k] = '\0';
-        i = skip_space(sql, n, i);
-        if (i < n && sql[i] == ';') i = skip_space(sql, n, i + 1);
+        i = pgtext_skip_space(sql, n, i);
+        if (i < n && sql[i] == ';') i = pgtext_skip_space(sql, n, i + 1);
         if (bad || i != n || (!k && !quoted)) {
             send_error_fields(c, "ERROR", "42601", "syntax error: ALTER SYSTEM SET name TO value expected", 0);
             statement_failed(s, c);

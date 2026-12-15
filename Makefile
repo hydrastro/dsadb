@@ -64,9 +64,9 @@ $(BUILD_DIR)/test-sqlcli: tests/sqlcli.c $(BUILD_DIR)/libdsadb-cli.a $(BUILD_DIR
 	  -o $@ tests/sqlcli.c $(BUILD_DIR)/libdsadb-cli.a $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
 # The program: the CLI and the server (POSIX sockets); the library stays C89 alone.
-$(BUILD_DIR)/dsadb: src/cli.c src/script.c src/script.h src/server.c src/server.h src/upstream.c src/upstream.h $(BUILD_DIR)/libdsadb.a include/db.h
+$(BUILD_DIR)/dsadb: src/cli.c src/script.c src/script.h src/server.c src/server.h src/upstream.c src/upstream.h src/pgtext.c src/pgtext.h $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(TLS_CFLAGS) -Iinclude $(LDFLAGS) \
-	  -o $@ src/cli.c src/script.c src/server.c src/upstream.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS) $(TLS_LIBS)
+	  -o $@ src/cli.c src/script.c src/server.c src/upstream.c src/pgtext.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS) $(TLS_LIBS)
 
 $(BUILD_DIR)/test-db: tests/test_db.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
