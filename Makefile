@@ -24,7 +24,7 @@ ZONE_CFLAGS = $(if $(DSADB_TZDIR),-DDSADB_TZDIR='"$(DSADB_TZDIR)"')
 STRICT_CFLAGS = -std=c89 -pedantic-errors -Wall -Wextra -Werror \
   -Wdeclaration-after-statement -Wstrict-prototypes -Wmissing-prototypes
 INCLUDES = -Iinclude -Isrc $(DSA_CFLAGS)
-SOURCES = src/catalog.c src/information_schema.c src/string.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/indexed_snapshot.c src/postings.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/comment.c src/keymap.c src/kv.c src/graph.c src/digest.c src/format.c src/collate.c src/vector.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c src/heap.c src/evict.c
+SOURCES = src/catalog.c src/information_schema.c src/string.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/indexed_snapshot.c src/postings.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/comment.c src/keymap.c src/kv.c src/graph.c src/graph_projection.c src/graph_partition.c src/graph_routes.c src/digest.c src/format.c src/collate.c src/vector.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c src/heap.c src/evict.c
 OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
 # The optional Python module follows CPython's C dialect, not C89.
 PYTHON_INCLUDE ?= $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_paths()["include"])' 2>/dev/null)
@@ -45,6 +45,8 @@ $(BUILD_DIR)/zones.o: src/zones.c include/db.h src/internal.h Makefile | $(BUILD
 
 $(BUILD_DIR)/snapshot.o $(BUILD_DIR)/indexed_snapshot.o $(BUILD_DIR)/snapshot_file.o $(BUILD_DIR)/live.o: src/snapshot.h
 $(BUILD_DIR)/snapshot.o: src/paged_writer.inc
+$(BUILD_DIR)/graph_projection.o $(BUILD_DIR)/graph_partition.o $(BUILD_DIR)/graph_routes.o: src/graph_projection.h
+$(BUILD_DIR)/graph_routes.o: src/graph_risk.inc
 $(BUILD_DIR)/snapshot.o $(BUILD_DIR)/postings.o: src/postings.h
 
 $(BUILD_DIR)/libdsadb.a: $(OBJECTS)
@@ -84,6 +86,14 @@ $(BUILD_DIR)/test-postings: tests/postings.c src/postings.c src/postings.h inclu
 test-postings: $(BUILD_DIR)/test-postings
 	./$(BUILD_DIR)/test-postings
 
+$(BUILD_DIR)/test-graph-partition: tests/graph_partition.c $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
+$(BUILD_DIR)/test-graph-routes: tests/graph_routes.c src/graph_projection.h $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(INCLUDES) $(LDFLAGS) \
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
 $(BUILD_DIR)/test-kv: tests/kv.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
@@ -120,7 +130,7 @@ python: $(PYTHON_MODULE)
 bench-complete: all $(PYTHON_MODULE)
 	$(PYTHON) bench/complete.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)
 
-$(PYTHON_MODULE): bindings/python/dsadb_module.c $(BUILD_DIR)/libdsadb.a include/db.h
+$(PYTHON_MODULE): bindings/python/dsadb_module.c bindings/python/graph_methods.inc $(BUILD_DIR)/libdsadb.a include/db.h
 	mkdir -p $(BUILD_DIR)/python
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Wno-missing-field-initializers -Werror -fPIC -shared \
 	  -Iinclude -I$(PYTHON_INCLUDE) $(LDFLAGS) -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
@@ -203,9 +213,11 @@ check-headers: | $(BUILD_DIR)
 .PHONY: embedded test-embedded
 embedded: $(BUILD_DIR)/libdsadb.a $(BUILD_DIR)/embedded check-headers
 
-test-embedded: embedded test-postings $(BUILD_DIR)/test-db $(BUILD_DIR)/test-kv $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash
+test-embedded: embedded test-postings $(BUILD_DIR)/test-db $(BUILD_DIR)/test-kv $(BUILD_DIR)/test-graph-partition $(BUILD_DIR)/test-graph-routes $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash
 	./$(BUILD_DIR)/test-db
 	./$(BUILD_DIR)/test-kv
+	./$(BUILD_DIR)/test-graph-partition
+	./$(BUILD_DIR)/test-graph-routes
 	./$(BUILD_DIR)/test-sort-io
 	./$(BUILD_DIR)/test-snapshot-io
 	./$(BUILD_DIR)/test-live-io
@@ -293,13 +305,65 @@ install: all
 clean:
 	rm -rf $(BUILD_DIR)
 
+
 .PHONY: test-graph-reference test-graph
 test-graph-reference:
 	$(PYTHON) tests/graph_reference.py
 
-test-graph: $(PYTHON_MODULE)
+# Graph scripts import dsadb and the examples/ helpers from these paths.
+GRAPH_RUN = PYTHONPATH="$(abspath $(BUILD_DIR)/python):$(CURDIR)" $(PYTHON) -B
+
+test-graph: $(PYTHON_MODULE) $(BUILD_DIR)/dsadb
 	$(PYTHON) tests/graph_reference.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/graph_traversal.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) -B tests/graph_components.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) -B tests/graph_dependencies.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) -B tests/graph_weighted.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) -B tests/graph_resilience.py $(abspath $(PYTHON_MODULE))
+	$(GRAPH_RUN) tests/graph_risk.py
+	$(GRAPH_RUN) tests/graph_api.py
+	$(GRAPH_RUN) tests/graph_nearest.py
+	$(GRAPH_RUN) tests/graph_failover.py
+	$(GRAPH_RUN) tests/graph_closures.py
+	$(GRAPH_RUN) examples/graph_smoke.py
+
+# Every small network, exhaustively; slower than test-graph.
+.PHONY: test-graph-exhaustive
+test-graph-exhaustive: $(PYTHON_MODULE)
+	$(GRAPH_RUN) tests/graph_risk_exhaustive.py
+
+# Benchmarks and their HTML reports, written under $(BUILD_DIR).
+GRAPH_BENCH = $(BUILD_DIR)/bench-graph-partition
+$(GRAPH_BENCH): bench/graph_partition.c $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
+.PHONY: bench-graph bench-graph-api bench-graph-nearest bench-graph-failover bench-graph-closures bench-graph-risk demo-graph-risk
+bench-graph: $(GRAPH_BENCH) $(PYTHON_MODULE)
+	$(GRAPH_RUN) bench/graph_partition.py --runner $(abspath $(GRAPH_BENCH)) \
+	  --output $(BUILD_DIR)/graph-partition.json --html $(BUILD_DIR)/graph-partition.html $(BENCH_ARGS)
+
+bench-graph-api: $(PYTHON_MODULE)
+	$(GRAPH_RUN) bench/graph_api.py --output $(BUILD_DIR)/graph-api.json $(BENCH_ARGS)
+	$(PYTHON) -B bench/graph_api_report.py $(BUILD_DIR)/graph-api.json > $(BUILD_DIR)/graph-api.html
+
+bench-graph-nearest: $(PYTHON_MODULE)
+	$(GRAPH_RUN) bench/graph_nearest.py --output $(BUILD_DIR)/graph-nearest.json $(BENCH_ARGS)
+
+bench-graph-failover: $(PYTHON_MODULE)
+	$(GRAPH_RUN) bench/graph_failover.py --output $(BUILD_DIR)/graph-failover.json $(BENCH_ARGS)
+	$(PYTHON) -B bench/graph_failover_report.py $(BUILD_DIR)/graph-failover.json > $(BUILD_DIR)/graph-failover.html
+
+bench-graph-closures: $(PYTHON_MODULE)
+	$(GRAPH_RUN) bench/graph_closures.py --output $(BUILD_DIR)/graph-closures.json $(BENCH_ARGS)
+
+bench-graph-risk: $(PYTHON_MODULE)
+	$(GRAPH_RUN) bench/graph_risk.py --output $(BUILD_DIR)/graph-risk.json $(BENCH_ARGS)
+	$(PYTHON) -B bench/graph_risk_report.py $(BUILD_DIR)/graph-risk.json > $(BUILD_DIR)/graph-risk.html
+
+demo-graph-risk: $(PYTHON_MODULE)
+	$(GRAPH_RUN) examples/graph_risk.py --demo-network --backend native --html > $(BUILD_DIR)/graph-risk-demo.html
+	@echo "Open $(BUILD_DIR)/graph-risk-demo.html"
 
 .PHONY: bench-hybrid test-hybrid
 test-hybrid: $(PYTHON_MODULE) $(BUILD_DIR)/libdsadb.so

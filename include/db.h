@@ -757,6 +757,165 @@ db_status_t db_graph_distances(db_stmt_t *projection, const db_graph_pair_t *pai
                                 db_graph_direction_t direction, size_t max_hops, size_t *distances);
 void db_graph_path_destroy(db_t *db, db_graph_path_t *path);
 
+/* Borrowed for the duration of a call. Each array must hold strictly
+ * increasing signed SQL INTEGER IDs. A zero count permits a NULL pointer.
+ * Vertex and edge IDs are independent. Missing IDs have no effect. */
+typedef struct db_graph_closures {
+    const long *vertices, *edges;
+    size_t vertex_count, edge_count;
+} db_graph_closures_t;
+
+/* Unsigned base-2^32 digits. Exact even on a C89 host with 32-bit long. */
+typedef struct db_graph_cost {
+    unsigned long high, low;
+} db_graph_cost_t;
+
+typedef struct db_graph_route_options {
+    db_graph_direction_t direction;
+    db_graph_cost_t max_cost;
+    size_t max_rows, max_output_ids;
+    int paths;
+    size_t max_targets; /* nearest queries only */
+    const db_graph_closures_t *closures; /* optional, borrowed */
+} db_graph_route_options_t;
+
+typedef struct db_graph_route {
+    int found;
+    db_graph_cost_t cost;
+    db_graph_path_t path;
+} db_graph_route_t;
+
+/* Default to outward paths with unlimited rows, cost and aggregate ID count.
+ * Supply one idle SELECT of (kind,id,src,dst,weight). The call consumes and
+ * resets the statement, retaining binds. A zero count performs no read.
+ * Success gives one answer per request. Errors leave *out NULL. Free on the
+ * same database with the original count before closing that database. */
+void db_graph_route_options_init(db_graph_route_options_t *options);
+db_status_t db_graph_routes(db_stmt_t *s, const db_graph_pair_t *pairs, size_t count,
+                            const db_graph_route_options_t *options, db_graph_route_t **out);
+void db_graph_routes_free(db_t *db, db_graph_route_t *out, size_t count);
+
+typedef struct db_graph_cost_row {
+    long vertex;
+    db_graph_cost_t cost;
+} db_graph_cost_row_t;
+
+/* All reachable vertices including start, sorted by signed vertex ID.
+ * No rows for an absent start. Uses direction, max_rows, max_cost and closures.
+ * Free a nonempty result with db_free_bytes before closing the database. */
+db_status_t db_graph_costs_from(db_stmt_t *s, long start, const db_graph_route_options_t *options,
+                                db_graph_cost_row_t **out, size_t *count);
+
+typedef struct db_graph_nearest_row {
+    long vertex, source;
+    db_graph_cost_t cost;
+    size_t hops; /* DB_GRAPH_UNREACHABLE when no source can reach this target */
+} db_graph_nearest_row_t;
+
+typedef struct db_graph_nearest {
+    size_t count;
+    db_graph_nearest_row_t *rows;
+    db_graph_path_t *paths; /* NULL unless explicitly requested for targets */
+} db_graph_nearest_t;
+
+/* A single search from all visible sources. NULL targets with count zero
+ * requests every reachable vertex in signed ID order, without paths.
+ * Otherwise preserve input order and duplicates. Only explicit targets
+ * with options->paths set request path construction. NULL options give
+ * labels only. db_graph_route_options_init sets paths=1 for pair routes,
+ * so set paths=0 for labels when supplying options and explicit targets.
+ * An empty source set or empty vertex projection leaves paths NULL.
+ * Free a successful result on the owning db before close. */
+db_status_t db_graph_nearest_sources(db_stmt_t *s, const long *sources, size_t source_count,
+                                     const long *targets, size_t target_count,
+                                     const db_graph_route_options_t *options, db_graph_nearest_t *out);
+
+/* Same input as db_graph_nearest_sources, two consecutive rows per target.
+ * count is the number of rows (2 * number of targets). Slot 2*i is the
+ * primary and 2*i+1 is the best distinct backup. Missing slots have hops
+ * DB_GRAPH_UNREACHABLE. max_targets counts targets, max_output_ids covers
+ * both paths. Free either result with db_graph_nearest_free. */
+db_status_t db_graph_nearest_two(db_stmt_t *s, const long *sources, size_t source_count,
+                                 const long *targets, size_t target_count,
+                                 const db_graph_route_options_t *options, db_graph_nearest_t *out);
+/* Two nearest-source passes over the same read. Explicit targets only.
+ * before ignores the supplied closures, after applies them. The output
+ * ID limit covers both results together. Pass separate output structures
+ * and free both with db_graph_nearest_free. Errors leave both empty. */
+db_status_t db_graph_compare_closures(db_stmt_t *s, const long *sources, size_t source_count,
+                                      const long *targets, size_t target_count,
+                                      const db_graph_route_options_t *options,
+                                      db_graph_nearest_t *before, db_graph_nearest_t *after);
+/* As above with db_graph_nearest_two's two rows per explicit target on
+ * each side. The output cap covers primary and backup paths together. */
+db_status_t db_graph_compare_two(db_stmt_t *s, const long *sources, size_t source_count,
+                                 const long *targets, size_t target_count,
+                                 const db_graph_route_options_t *options,
+                                 db_graph_nearest_t *before, db_graph_nearest_t *after);
+void db_graph_nearest_free(db_t *db, db_graph_nearest_t *out);
+
+/* Independent closures. Each row describes a separate change to the same
+ * baseline. extra_high counts carries past the two 32-bit cost digits.
+ * evaluated is zero when surviving baseline routes prove zero impact. */
+typedef struct db_graph_risk_row {
+    long id;
+    int is_vertex, evaluated;
+    size_t lost, newly_exposed, lost_both, changed_source, higher_cost;
+    db_graph_cost_t extra_cost;
+    size_t extra_high;
+} db_graph_risk_row_t;
+
+typedef struct db_graph_risk {
+    size_t assigned_before, protected_before, work, count;
+    db_graph_risk_row_t *rows;
+} db_graph_risk_t;
+
+/* Both batches must be nonempty. options->closures supplies independent
+ * candidates, NULL enumerates usable edges. No paths are produced.
+ * Rows are in candidate order (vertices, then edges, each by signed ID).
+ * Release the result on its owning database. Errors leave it empty. */
+db_status_t db_graph_closure_impacts(db_stmt_t *s, const long *sources, size_t source_count,
+                                     const long *targets, size_t target_count,
+                                     const db_graph_route_options_t *options,
+                                     size_t max_candidates, size_t max_work, db_graph_risk_t *out);
+void db_graph_risk_free(db_t *db, db_graph_risk_t *out);
+
+typedef enum db_graph_connectivity {
+    DB_GRAPH_WEAK, DB_GRAPH_STRONG
+} db_graph_connectivity_t;
+
+typedef struct db_graph_label {
+    long vertex;
+    long label; /* least signed vertex ID in the component */
+} db_graph_label_t;
+
+typedef struct db_graph_partition {
+    db_graph_label_t *rows; /* ascending vertex ID */
+    size_t count;
+    size_t groups;
+} db_graph_partition_t;
+
+/* A prepared graph SELECT (kind, id, src, dst), as for db_graph_distances.
+ * Use an idle statement. Execution consumes and resets it, retaining binds.
+ * Pass a fresh output or free the previous result first. On error the
+ * output is empty. The result belongs to db and must be freed before close. */
+db_status_t db_graph_partition_run(db_stmt_t *statement, db_graph_connectivity_t mode,
+                                   db_graph_partition_t *out);
+void db_graph_partition_free(db_t *db, db_graph_partition_t *result);
+
+/* max_rows counts all projected vertex and edge rows, including dangling edges. */
+db_status_t db_graph_partition_bounded(db_stmt_t *statement, db_graph_connectivity_t mode,
+                                       size_t max_rows, db_graph_partition_t *out);
+/* Counts input rows before closure filtering. */
+db_status_t db_graph_partition_filtered(db_stmt_t *statement, db_graph_connectivity_t mode,
+                                        size_t max_rows, const db_graph_closures_t *closures,
+                                        db_graph_partition_t *out);
+/* Returns count if the vertex is absent. */
+size_t db_graph_partition_find(const db_graph_partition_t *p, long vertex);
+/* One entry per vertex. Only the canonical labels have a nonzero count.
+ * Release the returned array with db_free_bytes before closing db. */
+db_status_t db_graph_partition_sizes(db_t *db, const db_graph_partition_t *p, size_t **out);
+
 /* Integer key/value view of an existing two-column table. Names are
  * exact, unqualified ASCII identifiers of at most 63 bytes. Use in the
  * embedded owner session. Close each view before closing the database.

@@ -36,6 +36,7 @@ typedef struct {
     double timeout;                /* seconds per statement; 0: none */
     struct timespec deadline;
     int timed_out;
+    int graph_busy;
     int armed;                     /* executemany: one deadline for the call */
 } Connection;
 
@@ -396,6 +397,7 @@ static db_stmt_t *statement(Connection *c, PyObject *sql)
 
 static int check_open(Connection *c)
 {
+    if (c->graph_busy) { raise_module("55000", "graph query in progress"); return -1; }
     if (c->db) return 0;
     raise_module("08003", "the connection is closed");
     return -1;
@@ -1325,6 +1327,7 @@ static PyObject *Connection_close(Connection *c, PyObject *unused)
 {
     db_status_t status;
     (void)unused;
+    if (c->graph_busy) return raise_module("55000", "graph query in progress");
     if (!c->db) Py_RETURN_NONE;
     while (c->views) unlink_view(c->views);
     clear_cache(c);
@@ -1579,7 +1582,41 @@ static void Connection_dealloc(Connection *c)
     Py_TYPE(c)->tp_free((PyObject *)c);
 }
 
+#include "graph_methods.inc"
+
 static PyMethodDef Connection_methods[] = {
+    {"graph_components", (PyCFunction)(void (*)(void))api_graph_components, METH_VARARGS | METH_KEYWORDS,
+     "Return sorted (vertex, component minimum) pairs."},
+    {"graph_component_sizes", (PyCFunction)(void (*)(void))api_graph_component_sizes, METH_VARARGS | METH_KEYWORDS,
+     "Return sorted (component minimum, size) pairs."},
+    {"graph_component_count", (PyCFunction)(void (*)(void))api_graph_component_count, METH_VARARGS | METH_KEYWORDS,
+     "Count visible components."},
+    {"graph_nearest_sources", (PyCFunction)(void (*)(void))api_graph_nearest_sources, METH_VARARGS | METH_KEYWORDS,
+     "Return (vertex, source, cost, hops) for reachable vertices or per target."},
+    {"graph_nearest_paths", (PyCFunction)(void (*)(void))api_graph_nearest_paths, METH_VARARGS | METH_KEYWORDS,
+     "Return (cost, alternating ID tuple) from a nearest source or None per target."},
+    {"graph_nearest_two_sources", (PyCFunction)(void (*)(void))api_graph_nearest_two_sources, METH_VARARGS | METH_KEYWORDS,
+     "Return primary and optional backup labels from distinct sources."},
+    {"graph_nearest_two_paths", (PyCFunction)(void (*)(void))api_graph_nearest_two_paths, METH_VARARGS | METH_KEYWORDS,
+     "Return primary and optional backup routes from distinct sources."},
+    {"graph_closure_impacts", (PyCFunction)(void (*)(void))api_graph_closure_impacts, METH_VARARGS | METH_KEYWORDS,
+     "Return baseline counts, work and independent closure impacts in candidate order."},
+    {"graph_compare_sources", (PyCFunction)(void (*)(void))api_graph_compare_sources, METH_VARARGS | METH_KEYWORDS,
+     "Return pairs of nearest source labels before and after closures."},
+    {"graph_compare_paths", (PyCFunction)(void (*)(void))api_graph_compare_paths, METH_VARARGS | METH_KEYWORDS,
+     "Return pairs of routes before and after closures."},
+    {"graph_compare_two_sources", (PyCFunction)(void (*)(void))api_graph_compare_two_sources, METH_VARARGS | METH_KEYWORDS,
+     "Compare primary and backup labels across closures."},
+    {"graph_compare_two_paths", (PyCFunction)(void (*)(void))api_graph_compare_two_paths, METH_VARARGS | METH_KEYWORDS,
+     "Compare primary and backup routes across closures."},
+    {"graph_weighted_paths", (PyCFunction)(void (*)(void))api_graph_weighted_paths, METH_VARARGS | METH_KEYWORDS,
+     "Return (cost, alternating ID tuple) or None per pair."},
+    {"graph_costs_from", (PyCFunction)(void (*)(void))api_graph_costs_from, METH_VARARGS | METH_KEYWORDS,
+     "Return sorted (vertex, cost) pairs for reachable vertices."},
+    {"graph_weighted_costs", (PyCFunction)(void (*)(void))api_graph_weighted_costs, METH_VARARGS | METH_KEYWORDS,
+     "Return exact minimum costs or None per pair."},
+    {"graph_connected", (PyCFunction)(void (*)(void))api_graph_connected, METH_VARARGS | METH_KEYWORDS,
+     "Return True, False or None per vertex pair."},
     {"graph_distances", (PyCFunction)(void (*)(void))Connection_graph_distances, METH_VARARGS | METH_KEYWORDS,
      "graph_distances(sql, pairs, direction='out', max_hops=None, params=()) -> list of hop counts or None"},
     {"graph_shortest_paths", (PyCFunction)(void (*)(void))Connection_graph_shortest_paths, METH_VARARGS | METH_KEYWORDS,
@@ -1754,6 +1791,7 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
     c->timeout = 0;
     c->timed_out = 0;
     c->armed = 0;
+    c->graph_busy = 0;
     c->cache = PyDict_New();
     if (!c->cache) { Py_DECREF(c); return NULL; }
     if (set_timeout(c, timeout) < 0) { Py_DECREF(c); return NULL; }
