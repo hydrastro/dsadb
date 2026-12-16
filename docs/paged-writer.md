@@ -1,0 +1,276 @@
+# A transactional writer for indexed live stores
+
+Use this opt-in path for small writes to a large existing table. The writer
+opens the [compacted base and B+ tree](live-index.md), recovers later
+changes and holds the single writer slot. Independent [paged readers](live-views.md)
+can keep older committed views open.
+It can read its own changes before commit. Ordinary live recovery and paged
+readers understand every committed change.
+
+## Try it
+
+Run from the repository root with a fresh directory. The first command
+builds the example store with the resident writer. The second uses a 128 KiB
+engine allocation limit for a small transaction against 120,000 rows.
+
+```sh
+bin=$(nix build --no-link --print-out-paths .#dsadb)/bin/dsadb
+dir=$(mktemp -d)
+"$bin" --database "$dir" --memory-limit 134217728 --vacuum-indexed -e '
+  CREATE TABLE account(k INT PRIMARY KEY, balance INT CHECK(balance>=0));
+  INSERT INTO account SELECT value,value%997 FROM generate_series(1,120000);'
+"$bin" --database "$dir" --paged-write --memory-limit 131072 --memory-stats --scan-stats -e '
+  BEGIN;
+  UPDATE account SET balance=88 WHERE k=119999 RETURNING k;
+  SAVEPOINT keep;
+  DELETE FROM account WHERE k=7;
+  ROLLBACK TO keep;
+  INSERT INTO account VALUES (130000,73);
+  COMMIT;
+  SELECT * FROM account WHERE k IN (7,119999,130000) ORDER BY k;'
+"$bin" --database "$dir" --paged -e 'SELECT COUNT(*) FROM account'
+```
+
+The count is 120,001. For an existing directory, use the offline command
+below or run `VACUUM (INDEXED)` once from an ordinary writable connection.
+Each rewrites the database and creates a fresh index.
+Use `--rebuild-live-index` to replace only a missing
+or damaged index on an already compacted store. A writer requires a valid
+index at open and never automatically performs either operation.
+
+```python
+import dsadb
+
+db = dsadb.connect(live=directory, paged_write=True)
+try:
+    db.execute("BEGIN")
+    db.execute("UPDATE account SET balance=balance+? WHERE k=?", (10, 7))
+    print(db.execute("SELECT balance FROM account WHERE k=7"))
+    print(db.paged_write_stats)
+    db.execute("COMMIT")
+finally:
+    db.close()
+```
+
+C callers use `db_open_paged_writer(&config, directory, &db)`, then the
+usual prepare, bind, execute and fetch API. Check the return status of
+commit and close. A definite write error on an explicit commit leaves the
+transaction available for rollback. On `DB_IO_UNCERTAIN`, close, reopen
+and determine the outcome before retrying. Closing discards uncommitted
+work. Only one paged writer can hold the slot, even during a read-only transaction.
+
+## Scope
+
+- Ordinary indexed base tables with one explicit integer primary key or no
+  primary key. Reads can also access other recovered tables.
+- Single-target INSERT, UPDATE and DELETE, including prepared parameters,
+  multi-row VALUES, RETURNING, CHECK, NOT NULL, ordinary defaults and
+  ON CONFLICT DO NOTHING or [DO UPDATE](#conditional-upserts).
+  Changes of primary key validate the complete set
+  of new owners, so two rows can exchange keys in one UPDATE.
+- BEGIN, COMMIT, ROLLBACK, nested savepoints, read-only transactions and
+  CHECKPOINT outside transactions. Autocommit uses the same commit path.
+- With [paged_secondary](paged-secondary.md) enabled on a v2 base,
+  ordinary single-column integer secondary and UNIQUE keys are supported.
+  New UNIQUE values share a validation scan where the memory budget
+  permits. Unchanged keys and complete swaps skip that scan. ON CONFLICT
+  on tables with these unique keys still needs a resident writer.
+- Use the resident writer for schema changes, other secondary and UNIQUE keys,
+  identities, automatic keys, versioned tables, joined updates and
+  multi-session work. A store with foreign keys, hidden
+  service tables, triggers, assertions or prepared transaction state needs
+  a resident writable connection. Unsupported operations return an error.
+
+## Conditional upserts
+
+For the indexed account table above, this statement adds to a balance
+if the proposed amount is positive and inserts any missing account.
+
+```sql
+INSERT INTO account(k, balance) VALUES (7, 5), (140000, 20)
+ON CONFLICT(k) DO UPDATE SET balance = balance + excluded.balance
+WHERE excluded.balance > 0
+RETURNING ROW_ID(), k, balance;
+```
+
+The conflict target must be the integer primary key. The writer processes
+input rows in order. A repeated key sees the change made by the preceding
+row. The predicate can skip an update. Skipped rows produce no result and
+do not count as changes. An update keeps the existing row ID, including
+when the assignment changes the key to a free key.
+
+Each accepted input becomes an ordinary private insert or update record.
+The whole statement commits once in autocommit. A late constraint error,
+expression error or failed RETURNING calculation undoes every earlier
+input of that statement and preserves earlier work in the transaction.
+The statement's input and output rows must fit in memory even when the
+private records spill. [Integer maps](integer-maps.md) use this same
+path for put.
+
+## What changes on disk
+
+The tree stays immutable. Point updates and deletes use the base directory
+and sparse changes to locate the row. Each statement checks its results,
+encodes a normal change record, and replays it through the recovery code
+over a private page view. The first virtual page can share the last
+committed page. Savepoint undo retains the previous locations, owners and
+range summaries for touched slots and blocks. Rollback restores those
+entries in reverse order and truncates the pending bytes. Commit appends
+one ordinary DSDL segment to the WAL using the configured sync policy.
+There is no second durable copy of the changes in the index.
+
+The base and private transaction payload can be much larger than the
+memory limit. Individual statements, the sparse change map, undo metadata
+and WAL metadata still need memory. CHECKPOINT flushes committed WAL pages. It does not shorten
+the change history. Periodically compact the store to fold its history
+into a new base. Close all paged readers before an explicit checkpoint.
+See [checkpoint pressure and retries](live-views.md#checkpoint-pressure-and-retries)
+for the optional WAL limit and retry behavior.
+
+## Offline migration and compaction
+
+Close all connections first. Back up the directory before maintenance.
+Use the command below to build the first index on a plain store or to
+merge committed changes into an existing base. Pick a memory limit that
+can hold the current recovery metadata, the index builder and the new
+WAL frame directory. The operation reads the whole logical database.
+
+```sh
+"$bin" --database "$dir" --compact-paged --memory-limit 16M --memory-stats
+"$bin" --database "$dir" --paged --scan-stats --integrity-check
+```
+
+Python exposes `dsadb.compact_paged(directory, memory_limit=16777216)`.
+C uses `db_compact_paged(&config, directory, NULL, &stats)`.
+To include [secondary integer keys](paged-secondary.md#offline-builds)
+in the output, pass `--set paged_secondary=on`, the Python keyword
+`paged_secondary=True` or the C field `config.paged_secondary = 1`.
+The same options apply to offline index rebuilds.
+If keeping an archive, supply its directory with `--archive DIR` on
+**every** writing command including compaction, the Python `archive`
+keyword or the third C argument. This preserves the compaction record
+between earlier and later edits. The archive follows the normal DSADB
+archive policy. See the [recovery guide](server.md).
+
+The compactor takes the directory lock, replays the store and checks its
+integrity. A checkpoint puts a stable input image in the data file.
+The writer sends visible rows in physical order to a new WAL generation
+while building the index in a private file. The old data remains readable
+until the WAL commits. After checkpointing the new generation, the
+compactor verifies, syncs and publishes the index. The operation preserves
+ROW_ID values and the history identity, changes the physical instance and
+advances the stream serial by one. Sparse IDs may require an explicit ID
+per row, so a compacted image can grow. Allow space for both generations,
+the WAL and the new sidecar.
+
+The result gives before and after page counts and serials. When
+`indexed_before` is true, `segments` and `changed_slots` describe the
+input replay tail. Otherwise they are zero and ordinary paged recovery
+was used. The output has no replay tail. Ordinary paged validation of
+overlapping key ranges may need a table-sized set of keys. The first
+migration can therefore need more memory than later compactions.
+Catalog restrictions of the paged writer apply throughout.
+
+If interrupted, reopen to check which generation committed. A failure at
+index publication can follow a successful data commit. If the index is
+missing or stale, rebuild it with `--rebuild-live-index` on the closed
+compacted database. See [live index recovery](live-index.md) for details.
+
+## Transactions larger than the memory limit
+
+The writer buffers up to one sixteenth of the engine memory limit, capped
+at 256 KiB by default. Over that threshold the private segment moves to
+one unlinked file in the configured temporary directory, otherwise in
+`TMPDIR` or `/tmp`. Choose a local filesystem with enough free space.
+A tmpfs consumes system memory outside the tracked engine budget.
+The database directory is never used for this file unless you choose it.
+
+| Interface | Payload threshold | Temporary directory |
+| --- | --- | --- |
+| CLI | `--paged-write --write-memory 4K` | `--temp-dir PATH` |
+| Python | `paged_write=True, write_memory=4096` | `temp_directory=path` |
+| C | `db_set_paged_write_memory(db, 4096)` | `db_set_temp_directory(db, path)` |
+
+Set the threshold before writing. Zero forces immediate spill. The
+threshold controls the encoded payload only. The engine memory limit
+continues to apply to all tracked allocations.
+
+Cap the length of the private file with `--write-spill-limit 64M`,
+`write_spill_limit=67108864` in Python or
+`db_set_paged_spill_limit(db, 67108864)` in C. By default no separate
+file cap applies. Zero prohibits disk spill. Exceeding the cap fails the
+statement with DB_LIMIT and preserves earlier changes. The limit covers
+the private segment including its record headers. It excludes the WAL,
+other temporary files and filesystem allocation overhead. Rewriting
+space released by a savepoint counts toward cumulative bytes written
+without increasing the file length.
+
+```python
+# Use an indexed base with a table t(k INT PRIMARY KEY, label TEXT).
+with dsadb.connect(live=directory, paged_write=True, write_memory=4096,
+                   memory_limit=512 * 1024) as db:
+    db.execute("BEGIN")
+    db.executemany("INSERT INTO t VALUES(?,?)",
+                   ((k, "x" * 32768) for k in range(1, 193)))
+    print(db.memory_stats, db.paged_spill_stats)
+    db.execute("COMMIT")
+```
+
+All prior changes remain visible through the same virtual page addresses.
+The writer checks a CRC per 4 KiB scratch block on read and again during
+commit. Short writes are retried. A failed migration keeps the original
+in-memory prefix. Rolling back to a savepoint shortens the valid prefix
+without allocating or touching the disk. Later writes reuse the suffix.
+Disk space can stay at the high-water mark until transaction end. Commit,
+rollback and close release the file descriptor. A process exit also
+releases it. Temporary bytes never serve as a recovery log.
+
+Runs of inserts on one table share an undo record. Repeated updates to
+one slot share its previous version. The writer preserves every SQL
+record in the durable segment and splits undo groups at savepoints.
+Distinct changed slots, savepoints, checksums and WAL frame locations
+can still exhaust memory. Large single statements and RETURNING batches
+must fit. Prefer a sequence of parameterized statements inside BEGIN.
+Optional change-stream capture can additionally buffer a whole commit.
+
+`db_paged_spill_stats` and Python `db.paged_spill_stats` report the
+threshold, current and maximum logical file bytes, file count and cumulative
+I/O. Python `db.memory_stats` exposes used, peak and limit in bytes.
+The CLI prints spill counters with either `--memory-stats` or `--scan-stats`.
+
+```sh
+nix run .#benchmark-paged-spill
+nix run .#benchmark-paged-spill -- --budget-kib 512 --width 32768 --rows 16 64 192
+make test-paged-spill
+make bench-paged-spill
+```
+
+The report compares the same savepoint, commit and rollback workloads
+under a tight spill budget and a larger in-memory reference budget.
+Full resident verification runs after each trial outside the timer.
+
+## Counters and benchmarks
+
+`db_paged_write_stats(db, &stats)` returns true for a paged writer. The
+Python property is a dictionary or None. Commits count nonempty committed
+transactions. Records count changed statements. Inserts, updates and
+deletes count affected rows, including repeated edits. Pending records
+and bytes describe the current private segment. CLI `--scan-stats` also
+reports tree probes and recovery counts. `--memory-stats` measures tracked
+engine allocations, excluding process overhead and the OS page cache.
+
+```sh
+nix run .#benchmark-paged-writer
+nix run .#benchmark-paged-writer -- --rows 1000 10000 100000 --repeat 6 --updates 8
+make bench-paged-writer BENCH_ARGS="--rows 1000 10000 --repeat 4"
+make test-paged-writer
+```
+
+Each sample starts a process on a fresh copy of the same indexed database.
+It includes recovery, a transaction with distinct point updates, one delete
+and one insert, synchronous commit, verification of those keys and close.
+Order alternates. A separate reopen through the opposite path checks the
+keys and row count outside the timer. The output directory contains an
+offline HTML plot with downloads, the original samples, the summary and a
+manifest. Copying warms filesystem caches. Use this experiment for short
+sessions. A long-lived writer amortizes recovery differently.

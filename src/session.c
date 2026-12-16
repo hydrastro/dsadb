@@ -59,6 +59,10 @@ db_status_t db_session_new(db_t *db, db_session_t **out)
     db_session_t *s;
     if (!db || !out) return DB_ERROR;
     db_clear_error(db);
+    if (db->writer) {
+        *out = NULL;
+        return db_fail(db, DB_STATE, 0, "paged writers use a single exclusive session");
+    }
     s = (db_session_t *)db_alloc(db, sizeof(*s));
     if (!s) return db_alloc_error(db);
     blank(db, s);

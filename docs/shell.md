@@ -23,6 +23,24 @@ server's does, the shell's database may use up to half the machine's
 memory unless `--memory-limit` says otherwise. The prompt carries the
 database's name: `shop=#`.
 
+The embedded shell accepts the same [paged storage](paged-writer.md)
+options with a directory argument or `--database DIR`. For example, on
+a fresh directory, create an indexed base, update it and read it back.
+
+```sh
+dsadb shop --vacuum-indexed -X -v ON_ERROR_STOP=1 \
+  -c "CREATE TABLE stock(id INT PRIMARY KEY, qty INT)" \
+  -c "INSERT INTO stock VALUES (7,10)"
+dsadb shop --paged-write -X -c "UPDATE stock SET qty=qty-1 WHERE id=7"
+dsadb shop --paged -XAt -c "SELECT qty FROM stock WHERE id=7"
+```
+
+The last command prints `9`. A nonzero shell exit skips the final vacuum
+and snapshot export. Use `-v ON_ERROR_STOP=1` to stop a script on the first
+SQL error. An offline `--rebuild-live-index` or `--compact-paged` runs on
+its own, without shell commands. These storage options apply only to local
+databases.
+
 To work with a server instead, name it as psql would: a URL, `key=value`
 pairs, or `-h`, `-p`, `-U` and `-d`. It can be `dsadb --serve` or PostgreSQL
 itself.

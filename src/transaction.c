@@ -162,6 +162,15 @@ db_status_t db_finish_transaction(db_t *db)
     int overflow;
     /* An evicted row that could not come back: what read it is unsound. */
     if (db->row_fault != DB_OK) return db_row_fault_check(db);
+    if (db->writer) {
+        status = db_paged_commit(db);
+        if (status != DB_OK) return status;
+        db->commit_serial++;
+        ds_vec_clear(&db->savepoints);
+        db->transaction = db->read_only = 0;
+        db_settings_end(db, 1);
+        return DB_OK;
+    }
     /* SERIALIZABLE: a pivot between transactions fails (ssi.c). */
     if (db->ssi) {
         status = db_ssi_precommit(db);
@@ -226,6 +235,7 @@ static db_status_t begin_isolation(db_t *db, int level)
 {
     db_status_t status;
     db->isolation = level;
+    if (db->writer) return DB_OK; /* One paged writer. Readers pin their own generations. */
     db->pinned = level >= 3 && !db_ssi_wanted(db);
     if (level == 2 || (level >= 3 && !db->pinned)) {
         status = db_snapshot_take(db);
@@ -275,7 +285,7 @@ db_status_t db_control(db_stmt_t *stmt)
     if ((stmt->kind == ST_VACUUM || stmt->kind == ST_CHECKPOINT) && db->hidden)
         return db_fail_state(db, "25001", DB_STATE, 0,
                              "VACUUM and CHECKPOINT cannot run in a REPEATABLE READ transaction that hides later commits");
-    if (stmt->kind == ST_VACUUM) return db_vacuum(db);
+    if (stmt->kind == ST_VACUUM) return stmt->vacuum_indexed ? db_vacuum_indexed(db) : db_vacuum(db);
     if (stmt->kind == ST_CHECKPOINT) return db_checkpoint(db);
     if (stmt->kind == ST_PREPARE || stmt->kind == ST_DEALLOCATE) return db_prepared_statement(stmt);
     if (stmt->kind == ST_PREPARE_TRANSACTION) return db_prepare_transaction(stmt);
@@ -392,7 +402,7 @@ db_status_t db_control(db_stmt_t *stmt)
         return DB_OK;
     }
     if (stmt->kind == ST_SET_TRANSACTION) {
-        if (ds_vec_size(&db->journal))
+        if (ds_vec_size(&db->journal) || (db->writer && db_paged_pending(db)))
             return db_fail(db, DB_STATE, 0, "SET TRANSACTION must come before the transaction's first change");
         /* PostgreSQL's rule: the level is fixed by the first query. */
         if (stmt->isolation && db->txn_queried && stmt->isolation != db->isolation)
@@ -414,7 +424,8 @@ db_status_t db_control(db_stmt_t *stmt)
         status = db_check_deferred(db, NULL);
         if (status == DB_OK) status = db_check_assertions(db, 0, 1, NULL);
         if (status != DB_OK) {
-            db_undo_to(db, 0);
+            if (db->writer) db_paged_undo(db, 0);
+            else db_undo_to(db, 0);
             ds_vec_clear(&db->savepoints);
             db->transaction = 0;
             db->read_only = 0;
@@ -432,7 +443,8 @@ db_status_t db_control(db_stmt_t *stmt)
         read_only = db->read_only;
         level = db->isolation;
         db_close_cursors(db, 0);
-        db_undo_to(db, 0);
+        if (db->writer) db_paged_undo(db, 0);
+        else db_undo_to(db, 0);
         ds_vec_clear(&db->savepoints);
         db->transaction = 0;
         db->read_only = 0;
@@ -442,7 +454,7 @@ db_status_t db_control(db_stmt_t *stmt)
     }
     if (stmt->kind == ST_SAVEPOINT) {
         strcpy(mark.name, stmt->savepoint_name);
-        mark.change_count = ds_vec_size(&db->journal);
+        mark.change_count = db->writer ? db_paged_pending(db) : ds_vec_size(&db->journal);
         mark.mark_count = ds_vec_size(&db->marks);
         mark.advisory_serial = db_advisory_serial(db);
         if (ds_vec_push(&db->savepoints, &mark) != DS_OK) return db_alloc_error(db);
@@ -454,7 +466,8 @@ db_status_t db_control(db_stmt_t *stmt)
         found = (db_savepoint_t *)ds_vec_at(&db->savepoints, n);
         if (strcmp(found->name, stmt->savepoint_name) == 0) {
             if (stmt->kind == ST_ROLLBACK_TO) {
-                db_undo_to(db, found->change_count);
+                if (db->writer) db_paged_undo(db, found->change_count);
+                else db_undo_to(db, found->change_count);
                 db_marks_truncate(db, found->mark_count);
                 /* Transaction-level advisory locks taken since go too. */
                 db_advisory_undo(db, found->advisory_serial, 1);

@@ -21,12 +21,17 @@
 #define CACHE_LIMIT 256
 
 static PyObject *DsadbError;
+static PyObject *Missing;
+typedef struct KeyView KeyView;
 static PyObject *decimal_type, *datetime_type, *date_type, *time_type, *counter_type;
 
 typedef struct {
     PyObject_HEAD
     db_t *db;
     PyObject *cache;               /* str -> capsule holding a db_stmt_t */
+    KeyView *views;
+    db_search_stats_t search;
+    int search_valid;
     size_t changes;
     double timeout;                /* seconds per statement; 0: none */
     struct timespec deadline;
@@ -34,7 +39,7 @@ typedef struct {
     int armed;                     /* executemany: one deadline for the call */
 } Connection;
 
-static PyObject *raise_status(db_t *db, db_status_t status)
+static PyObject *raise_status_at(db_t *db, db_status_t status, Py_ssize_t index)
 {
     const db_error_t *e;
     PyObject *exc, *code;
@@ -57,9 +62,21 @@ static PyObject *raise_status(db_t *db, db_status_t status)
         PyObject_SetAttrString(exc, "sqlstate", code);
         Py_DECREF(code);
     }
+    if (index >= 0) {
+        code = PyLong_FromSsize_t(index);
+        if (code) {
+            PyObject_SetAttrString(exc, "batch_index", code);
+            Py_DECREF(code);
+        }
+    }
     PyErr_SetObject(DsadbError, exc);
     Py_DECREF(exc);
     return NULL;
+}
+
+static PyObject *raise_status(db_t *db, db_status_t status)
+{
+    return raise_status_at(db, status, -1);
 }
 
 /* A failure the module finds itself: DB_STATE with its own SQLSTATE. */
@@ -484,6 +501,7 @@ static PyObject *run(Connection *c, db_stmt_t *stmt, PyObject *params, int colle
         return NULL;
     }
     if (!c->armed) arm_timeout(c);
+    c->search_valid = 0;
     status = db_execute(stmt);
     if (status != DB_OK) {
         db_reset(stmt);
@@ -563,6 +581,7 @@ static PyObject *run_cached(Connection *c, PyObject *sql, PyObject *params, int 
     db_stmt_t *stmt;
     PyObject *result;
     int retry;
+    c->search_valid = 0;
     stmt = statement(c, sql);
     if (!stmt) return NULL;
     retry = 0;
@@ -580,6 +599,62 @@ static PyObject *Connection_execute(Connection *c, PyObject *args)
     if (!PyArg_ParseTuple(args, "U|O:execute", &sql, &params)) return NULL;
     if (check_open(c) < 0) return NULL;
     return run_cached(c, sql, params, 1);
+}
+
+/* Preserve both SQL NULL and a missing row. Materialize arguments before
+ * borrowing a statement, as a Python iterator may run arbitrary code. */
+static PyObject *Connection_lookup_integers(Connection *c, PyObject *args)
+{
+    PyObject *sql, *source, *seq, *result, *item, *value;
+    db_integer_hit_t *hits;
+    db_stmt_t *stmt;
+    long *keys;
+    Py_ssize_t i, n;
+    db_status_t status;
+    if (!PyArg_ParseTuple(args, "UO:lookup_integers", &sql, &source)) return NULL;
+    if (check_open(c) < 0) return NULL;
+    seq = PySequence_Tuple(source);
+    if (!seq) return NULL;
+    n = PyTuple_GET_SIZE(seq);
+    keys = (long *)PyMem_Calloc((size_t)n, sizeof(*keys));
+    hits = (db_integer_hit_t *)PyMem_Calloc((size_t)n, sizeof(*hits));
+    result = NULL;
+    if (!keys || !hits) { PyErr_NoMemory(); goto done; }
+    for (i = 0; i < n; i++) {
+        item = PyTuple_GET_ITEM(seq, i);
+        if (!PyLong_Check(item)) { PyErr_SetString(PyExc_TypeError, "expected integer keys"); goto done; }
+        keys[i] = PyLong_AsLong(item);
+        if (PyErr_Occurred()) goto done;
+    }
+    if (check_open(c) < 0) goto done;
+    stmt = statement(c, sql);
+    if (!stmt) goto done;
+    arm_timeout(c);
+    c->search_valid = 0;
+    status = db_lookup_integers(stmt, keys, (size_t)n, hits);
+    if (stale(c->db, status)) {
+        if (PyDict_DelItem(c->cache, sql) < 0) goto done;
+        stmt = statement(c, sql);
+        if (!stmt) goto done;
+        status = db_lookup_integers(stmt, keys, (size_t)n, hits);
+    }
+    if (status != DB_OK) { raise_failure(c, status); db_reset(stmt); goto done; }
+    c->changes = 0;
+    result = PyList_New(n);
+    if (!result) goto done;
+    for (i = 0; i < n; i++) {
+        value = hits[i].valid ? PyLong_FromLong(hits[i].value) : NULL;
+        if (hits[i].valid && !value) { Py_CLEAR(result); goto done; }
+        item = PyTuple_Pack(2, hits[i].found ? Py_True : Py_False, value ? value : Py_None);
+        Py_XDECREF(value);
+        if (!item) { Py_CLEAR(result); goto done; }
+        PyList_SET_ITEM(result, i, item);
+    }
+done:
+    PyMem_Free(keys);
+    PyMem_Free(hits);
+    Py_DECREF(seq);
+    return result;
 }
 
 static PyObject *Connection_results(Connection *c, PyObject *args)
@@ -637,11 +712,476 @@ static PyObject *Connection_executemany(Connection *c, PyObject *args)
     Py_RETURN_NONE;
 }
 
+/* Maps own the connection. A non-owning linked list lets an explicit
+ * connection close finalize outstanding views, including cached plans. */
+struct KeyView {
+    PyObject_HEAD
+    db_kv_t *map;
+    Connection *connection;
+    KeyView *prev, *next;
+};
+
+static PyTypeObject KeyViewType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    "dsadb.IntegerMap",
+    sizeof(KeyView),
+};
+
+static void unlink_view(KeyView *m)
+{
+    if (!m->map) return;
+    if (m->prev) m->prev->next = m->next;
+    else m->connection->views = m->next;
+    if (m->next) m->next->prev = m->prev;
+    db_kv_close(m->map);
+    m->map = NULL;
+    m->prev = m->next = NULL;
+    Py_CLEAR(m->connection);
+}
+
+static void KeyView_dealloc(KeyView *m)
+{
+    unlink_view(m);
+    Py_TYPE(m)->tp_free((PyObject *)m);
+}
+
+static PyObject *KeyView_close(KeyView *m, PyObject *unused)
+{
+    (void)unused;
+    unlink_view(m);
+    Py_RETURN_NONE;
+}
+
+static PyObject *Connection_kv(Connection *c, PyObject *args, PyObject *kw)
+{
+    static char *names[] = {"table", "key", "value", "expiry", NULL};
+    const char *table, *key, *value, *expiry = NULL;
+    KeyView *m;
+    db_kv_t *map;
+    db_status_t status;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "sss|z:kv", names,
+                                     &table, &key, &value, &expiry)) return NULL;
+    if (check_open(c) < 0) return NULL;
+    status = expiry ? db_kv_open_expiring(c->db, table, key, value, expiry, &map) :
+                      db_kv_open(c->db, table, key, value, &map);
+    if (status != DB_OK) return raise_status(c->db, status);
+    m = PyObject_New(KeyView, &KeyViewType);
+    if (!m) { db_kv_close(map); return NULL; }
+    Py_INCREF(c);
+    m->connection = c;
+    m->map = map;
+    m->prev = NULL;
+    m->next = c->views;
+    if (c->views) c->views->prev = m;
+    c->views = m;
+    return (PyObject *)m;
+}
+
+static int view_ready(KeyView *m)
+{
+    if (!m->map) {
+        PyErr_SetString(PyExc_ValueError, "closed integer map");
+        return 0;
+    }
+    arm_timeout(m->connection);
+    m->connection->changes = 0;
+    m->connection->search_valid = 0;
+    return 1;
+}
+
+static int integer_arg(PyObject *v, long *x)
+{
+    if (!PyLong_Check(v)) {
+        PyErr_SetString(PyExc_TypeError, "expected an integer");
+        return 0;
+    }
+    *x = PyLong_AsLong(v);
+    return !PyErr_Occurred();
+}
+
+static int view_state(PyObject *v, db_integer_hit_t *state)
+{
+    state->found = v != Missing;
+    state->valid = state->found && v != Py_None;
+    state->value = 0;
+    return !state->valid || integer_arg(v, &state->value);
+}
+
+static PyObject *view_value(const db_integer_hit_t *hit)
+{
+    if (!hit->found) { Py_INCREF(Missing); return Missing; }
+    if (!hit->valid) Py_RETURN_NONE;
+    return PyLong_FromLong(hit->value);
+}
+
+static PyObject *KeyView_get(KeyView *m, PyObject *arg)
+{
+    long key;
+    db_integer_hit_t hit;
+    db_status_t status;
+    if (!integer_arg(arg, &key) || !view_ready(m)) return NULL;
+    status = db_kv_get(m->map, key, &hit);
+    if (status != DB_OK) return raise_failure(m->connection, status);
+    return view_value(&hit);
+}
+
+static PyObject *KeyView_many(KeyView *m, PyObject *source)
+{
+    PyObject *seq, *result, *item;
+    long *keys;
+    db_integer_hit_t *hits;
+    db_status_t status;
+    Py_ssize_t n, i;
+    /* The iterator may close either handle or mutate the table. */
+    seq = PySequence_Tuple(source);
+    if (!seq) return NULL;
+    n = PyTuple_GET_SIZE(seq);
+    result = NULL;
+    keys = (long *)PyMem_Calloc((size_t)n, sizeof(*keys));
+    hits = (db_integer_hit_t *)PyMem_Calloc((size_t)n, sizeof(*hits));
+    if (!keys || !hits) { PyErr_NoMemory(); goto done; }
+    for (i = 0; i < n; i++)
+        if (!integer_arg(PyTuple_GET_ITEM(seq, i), keys+i)) goto done;
+    if (!view_ready(m)) goto done;
+    status = db_kv_get_many(m->map, keys, (size_t)n, hits);
+    if (status != DB_OK) { raise_failure(m->connection, status); goto done; }
+    result = PyList_New(n);
+    if (result) for (i = 0; i < n; i++) {
+        item = view_value(hits+i);
+        if (!item) { Py_CLEAR(result); break; }
+        PyList_SET_ITEM(result, i, item);
+    }
+done:
+    PyMem_Free(keys);
+    PyMem_Free(hits);
+    Py_DECREF(seq);
+    return result;
+}
+
+/* A continuation key is exclusive, including at the INTEGER extremes.
+ * Resolve every Python argument before borrowing the engine handle. */
+static PyObject *KeyView_scan(KeyView *m, PyObject *args, PyObject *kw)
+{
+    static char *names[] = {"low", "high", "limit", "reverse", "after", NULL};
+    long low = DB_INTEGER_MIN, high = DB_INTEGER_MAX, after;
+    int reverse = 0;
+    Py_ssize_t limit = 100;
+    PyObject *cursor = Py_None, *result, *item;
+    db_kv_pair_t *pairs;
+    db_status_t status;
+    size_t i, n;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "|llnpO:scan", names,
+                                     &low, &high, &limit, &reverse, &cursor)) return NULL;
+    if (limit < 0 || limit > DB_INTEGER_MAX || low < DB_INTEGER_MIN || low > DB_INTEGER_MAX ||
+        high < DB_INTEGER_MIN || high > DB_INTEGER_MAX) {
+        PyErr_SetString(PyExc_ValueError, "range bounds must be INTEGERs and limit must be in [0, 2147483647]");
+        return NULL;
+    }
+    if (cursor != Py_None) {
+        if (!integer_arg(cursor, &after)) return NULL;
+        if (after < DB_INTEGER_MIN || after > DB_INTEGER_MAX) {
+            PyErr_SetString(PyExc_ValueError, "continuation key outside INTEGER range");
+            return NULL;
+        }
+        if (reverse) {
+            if (after <= low) limit = 0;
+            else if (after <= high) high = after - 1;
+        } else {
+            if (after >= high) limit = 0;
+            else if (after >= low) low = after + 1;
+        }
+    }
+    if (low > high) limit = 0;
+    else if (limit && (unsigned long)high - (unsigned long)low < (unsigned long)limit)
+        limit = (Py_ssize_t)((unsigned long)high - (unsigned long)low) + 1;
+    if (!view_ready(m)) return NULL;
+    pairs = limit ? (db_kv_pair_t *)PyMem_Calloc((size_t)limit, sizeof(*pairs)) : NULL;
+    if (limit && !pairs) return PyErr_NoMemory();
+    status = db_kv_scan(m->map, low, high, reverse, pairs, (size_t)limit, &n);
+    if (status != DB_OK) {
+        PyMem_Free(pairs);
+        return raise_failure(m->connection, status);
+    }
+    result = PyList_New((Py_ssize_t)n);
+    if (result) for (i = 0; i < n; i++) {
+        item = pairs[i].valid ? Py_BuildValue("(ll)", pairs[i].key, pairs[i].value) :
+                               Py_BuildValue("(lO)", pairs[i].key, Py_None);
+        if (!item) { Py_CLEAR(result); break; }
+        PyList_SET_ITEM(result, (Py_ssize_t)i, item);
+    }
+    PyMem_Free(pairs);
+    return result;
+}
+
+static PyObject *KeyView_delete_range(KeyView *m, PyObject *args, PyObject *kw)
+{
+    static char *names[] = {"low", "high", "limit", "reverse", NULL};
+    PyObject *cap = Py_None;
+    int reverse = 0;
+    long low, high, value;
+    size_t deleted, limit = DB_KV_ALL;
+    db_status_t status;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "ll|Op:delete_range", names,
+                                     &low, &high, &cap, &reverse)) return NULL;
+    if (cap != Py_None) {
+        if (!integer_arg(cap, &value)) return NULL;
+        if (value < 0 || value > DB_INTEGER_MAX) {
+            PyErr_SetString(PyExc_ValueError, "limit must be in [0, 2147483647]");
+            return NULL;
+        }
+        limit = (size_t)value;
+    }
+    if (!view_ready(m)) return NULL;
+    status = db_kv_delete_range(m->map, low, high, reverse, limit, &deleted);
+    if (status != DB_OK) return raise_failure(m->connection, status);
+    m->connection->changes = deleted;
+    return PyLong_FromSize_t(deleted);
+}
+
+static PyObject *KeyView_put(KeyView *m, PyObject *args, PyObject *kw)
+{
+    static char *names[] = {"key", "value", "ttl", NULL};
+    long key, value, seconds = 0;
+    PyObject *k, *v, *ttl = Py_None;
+    db_status_t status;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "OO|O:put", names, &k, &v, &ttl) ||
+        !integer_arg(k, &key) || (v != Py_None && !integer_arg(v, &value)) ||
+        (ttl != Py_None && !integer_arg(ttl, &seconds)) || !view_ready(m)) return NULL;
+    status = ttl == Py_None ? db_kv_put(m->map, key, v == Py_None ? NULL : &value) :
+                             db_kv_put_ttl(m->map, key, v == Py_None ? NULL : &value, seconds);
+    if (status != DB_OK) return raise_failure(m->connection, status);
+    m->connection->changes = 1;
+    Py_RETURN_NONE;
+}
+
+static PyObject *KeyView_expire(KeyView *m, PyObject *args)
+{
+    long key, seconds;
+    PyObject *k, *ttl;
+    int changed;
+    db_status_t status;
+    if (!PyArg_ParseTuple(args, "OO:expire", &k, &ttl) || !integer_arg(k, &key) ||
+        !integer_arg(ttl, &seconds) || !view_ready(m)) return NULL;
+    status = db_kv_expire(m->map, key, seconds, &changed);
+    if (status != DB_OK) return raise_failure(m->connection, status);
+    m->connection->changes = changed;
+    return PyBool_FromLong(changed);
+}
+
+static PyObject *KeyView_persist(KeyView *m, PyObject *arg)
+{
+    long key;
+    int changed;
+    db_status_t status;
+    if (!integer_arg(arg, &key) || !view_ready(m)) return NULL;
+    status = db_kv_persist(m->map, key, &changed);
+    if (status != DB_OK) return raise_failure(m->connection, status);
+    m->connection->changes = changed;
+    return PyBool_FromLong(changed);
+}
+
+static PyObject *KeyView_ttl(KeyView *m, PyObject *arg)
+{
+    db_integer_hit_t hit;
+    db_status_t status;
+    long key;
+    if (!integer_arg(arg, &key) || !view_ready(m)) return NULL;
+    status = db_kv_ttl(m->map, key, &hit);
+    if (status != DB_OK) return raise_failure(m->connection, status);
+    return view_value(&hit);
+}
+
+static PyObject *KeyView_deadline(KeyView *m, PyObject *arg)
+{
+    char deadline[32];
+    int found;
+    long key;
+    db_status_t status;
+    if (!integer_arg(arg, &key) || !view_ready(m)) return NULL;
+    status = db_kv_deadline(m->map, key, deadline, &found);
+    if (status != DB_OK) return raise_failure(m->connection, status);
+    if (!found) { Py_INCREF(Missing); return Missing; }
+    if (!deadline[0]) Py_RETURN_NONE;
+    return PyUnicode_FromString(deadline);
+}
+
+static PyObject *KeyView_sweep(KeyView *m, PyObject *args, PyObject *kw)
+{
+    static char *names[] = {"limit", NULL};
+    Py_ssize_t limit = 100;
+    size_t deleted;
+    db_status_t status;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "|n:sweep", names, &limit)) return NULL;
+    if (limit < 0 || limit > DB_INTEGER_MAX) {
+        PyErr_SetString(PyExc_ValueError, "limit must be in [0, 2147483647]");
+        return NULL;
+    }
+    if (!view_ready(m)) return NULL;
+    status = db_kv_sweep(m->map, (size_t)limit, &deleted);
+    if (status != DB_OK) return raise_failure(m->connection, status);
+    m->connection->changes = deleted;
+    return PyLong_FromSize_t(deleted);
+}
+
+static PyObject *KeyView_delete(KeyView *m, PyObject *arg)
+{
+    long key;
+    int changed;
+    db_status_t status;
+    if (!integer_arg(arg, &key) || !view_ready(m)) return NULL;
+    status = db_kv_delete(m->map, key, &changed);
+    if (status != DB_OK) return raise_failure(m->connection, status);
+    m->connection->changes = changed;
+    return PyBool_FromLong(changed);
+}
+
+static PyObject *KeyView_compare_exchange(KeyView *m, PyObject *args)
+{
+    long key;
+    int changed;
+    PyObject *k, *a, *b;
+    db_integer_hit_t expected, desired;
+    db_status_t status;
+    if (!PyArg_ParseTuple(args, "OOO:compare_exchange", &k, &a, &b) ||
+        !integer_arg(k, &key) || !view_state(a, &expected) ||
+        !view_state(b, &desired) || !view_ready(m)) return NULL;
+    status = db_kv_compare_exchange(m->map, key, expected, desired, &changed);
+    if (status != DB_OK) return raise_failure(m->connection, status);
+    m->connection->changes = changed;
+    return PyBool_FromLong(changed);
+}
+
+/* Form the complete command array before borrowing the engine. A user
+ * iterator may close the view. Allocate and populate the Python results
+ * before commit so a failed allocation can still abort the batch. */
+typedef struct {
+    db_kv_op_t *ops;
+    PyObject *results;
+    size_t changes;
+} KeyBatch;
+
+static int batch_op(PyObject *tuple, db_kv_op_t *op, Py_ssize_t index)
+{
+    PyObject *name;
+    Py_ssize_t n;
+    if (!PyTuple_Check(tuple) || (n = PyTuple_GET_SIZE(tuple)) < 2) goto invalid;
+    name = PyTuple_GET_ITEM(tuple, 0);
+    if (!PyUnicode_Check(name)) goto invalid;
+    if (!integer_arg(PyTuple_GET_ITEM(tuple, 1), &op->key)) return 0;
+    if (n == 2 && PyUnicode_CompareWithASCIIString(name, "get") == 0) op->action = DB_KV_GET;
+    else if (n == 2 && PyUnicode_CompareWithASCIIString(name, "delete") == 0) op->action = DB_KV_DELETE;
+    else if (n == 2 && PyUnicode_CompareWithASCIIString(name, "persist") == 0) op->action = DB_KV_PERSIST;
+    else if (n == 2 && PyUnicode_CompareWithASCIIString(name, "delete_expired") == 0)
+        op->action = DB_KV_DELETE_EXPIRED;
+    else if (n == 3 && PyUnicode_CompareWithASCIIString(name, "expire") == 0) {
+        op->action = DB_KV_EXPIRE;
+        return integer_arg(PyTuple_GET_ITEM(tuple, 2), &op->expected.value);
+    } else if (n == 4 && PyUnicode_CompareWithASCIIString(name, "put") == 0) {
+        op->action = DB_KV_PUT_TTL;
+        if (PyTuple_GET_ITEM(tuple, 2) == Missing) goto invalid;
+        return view_state(PyTuple_GET_ITEM(tuple, 2), &op->desired) &&
+               integer_arg(PyTuple_GET_ITEM(tuple, 3), &op->expected.value);
+    }
+    else if (n == 3 && PyUnicode_CompareWithASCIIString(name, "put") == 0) {
+        op->action = DB_KV_PUT;
+        if (PyTuple_GET_ITEM(tuple, 2) == Missing) goto invalid;
+        return view_state(PyTuple_GET_ITEM(tuple, 2), &op->desired);
+    } else if (n == 3 && PyUnicode_CompareWithASCIIString(name, "check") == 0) {
+        op->action = DB_KV_CHECK;
+        return view_state(PyTuple_GET_ITEM(tuple, 2), &op->expected);
+    } else if (n == 4 && PyUnicode_CompareWithASCIIString(name, "compare_exchange") == 0) {
+        op->action = DB_KV_COMPARE_EXCHANGE;
+        return view_state(PyTuple_GET_ITEM(tuple, 2), &op->expected) &&
+               view_state(PyTuple_GET_ITEM(tuple, 3), &op->desired);
+    } else goto invalid;
+    return 1;
+invalid:
+    PyErr_Format(PyExc_ValueError, "invalid integer map operation at index %zd", index);
+    return 0;
+}
+
+static db_status_t batch_result(void *user, size_t i, db_integer_hit_t hit, int changed)
+{
+    KeyBatch *b = (KeyBatch *)user;
+    PyObject *item;
+    switch (b->ops[i].action) {
+    case DB_KV_GET: item = view_value(&hit); break;
+    case DB_KV_EXPIRE: case DB_KV_PERSIST: case DB_KV_DELETE_EXPIRED:
+    case DB_KV_DELETE: case DB_KV_COMPARE_EXCHANGE: item = PyBool_FromLong(changed); break;
+    default: item = Py_None; Py_INCREF(item); break;
+    }
+    if (!item) return DB_NOMEM;
+    PyList_SET_ITEM(b->results, (Py_ssize_t)i, item);
+    b->changes += changed;
+    return DB_OK;
+}
+
+static PyObject *KeyView_apply(KeyView *m, PyObject *source)
+{
+    PyObject *seq, *result;
+    KeyBatch b;
+    db_status_t status;
+    Py_ssize_t i, n;
+    size_t failed;
+    seq = PySequence_Tuple(source);
+    if (!seq) return NULL;
+    n = PyTuple_GET_SIZE(seq);
+    result = NULL;
+    b.changes = 0;
+    b.results = PyList_New(n);
+    b.ops = (db_kv_op_t *)PyMem_Calloc((size_t)n, sizeof(*b.ops));
+    if (!b.results || !b.ops) { PyErr_NoMemory(); goto done; }
+    for (i = 0; i < n; i++)
+        if (!batch_op(PyTuple_GET_ITEM(seq, i), b.ops+i, i)) goto done;
+    if (!view_ready(m)) goto done;
+    status = db_kv_apply(m->map, b.ops, (size_t)n, batch_result, &b, &failed);
+    if (status != DB_OK) {
+        if (!PyErr_Occurred()) {
+            if (failed == (size_t)n || m->connection->timed_out) raise_failure(m->connection, status);
+            else raise_status_at(m->connection->db, status, (Py_ssize_t)failed);
+        }
+        goto done;
+    }
+    m->connection->changes = b.changes;
+    result = b.results;
+    b.results = NULL;
+done:
+    Py_XDECREF(b.results);
+    PyMem_Free(b.ops);
+    Py_DECREF(seq);
+    return result;
+}
+
+static PyMethodDef KeyView_methods[] = {
+    {"scan", (PyCFunction)(void (*)(void))KeyView_scan, METH_VARARGS | METH_KEYWORDS,
+     "scan(low=INT_MIN, high=INT_MAX, limit=100, reverse=False, after=None) returns ordered (key, value) pairs."},
+    {"delete_range", (PyCFunction)(void (*)(void))KeyView_delete_range, METH_VARARGS | METH_KEYWORDS,
+     "delete_range(low, high, limit=None, reverse=False) deletes an inclusive key interval and returns the count."},
+    {"apply", (PyCFunction)KeyView_apply, METH_O,
+     "apply(operations) atomically runs an ordered iterable of operation tuples."},
+    {"get", (PyCFunction)KeyView_get, METH_O, "get(key) returns an integer, None, or dsadb.MISSING."},
+    {"get_many", (PyCFunction)KeyView_many, METH_O, "get_many(keys) preserves input order and duplicates."},
+    {"put", (PyCFunction)(void (*)(void))KeyView_put, METH_VARARGS | METH_KEYWORDS,
+     "put(key, value, ttl=None) replaces the value and optional TTL in seconds."},
+    {"expire", (PyCFunction)KeyView_expire, METH_VARARGS, "expire(key, seconds) sets a live key's TTL."},
+    {"persist", (PyCFunction)KeyView_persist, METH_O, "persist(key) clears a live deadline."},
+    {"ttl", (PyCFunction)KeyView_ttl, METH_O, "ttl(key) returns seconds remaining rounded up, None or MISSING."},
+    {"deadline", (PyCFunction)KeyView_deadline, METH_O, "deadline(key) returns UTC text, None or MISSING."},
+    {"sweep", (PyCFunction)(void (*)(void))KeyView_sweep, METH_VARARGS | METH_KEYWORDS,
+     "sweep(limit=100) physically removes expired rows in deadline and key order."},
+    {"delete", (PyCFunction)KeyView_delete, METH_O, "delete(key) returns whether a row was removed."},
+    {"compare_exchange", (PyCFunction)KeyView_compare_exchange, METH_VARARGS,
+     "compare_exchange(key, expected, desired) matches integers, None or dsadb.MISSING."},
+    {"close", (PyCFunction)KeyView_close, METH_NOARGS, "Release cached key access plans."},
+    {NULL, NULL, 0, NULL}
+};
+
 static PyObject *Connection_close(Connection *c, PyObject *unused)
 {
     db_status_t status;
     (void)unused;
     if (!c->db) Py_RETURN_NONE;
+    while (c->views) unlink_view(c->views);
     clear_cache(c);
     status = db_close(c->db);
     if (status == DB_BUSY || status == DB_ERROR) return raise_status(c->db, status);
@@ -681,18 +1221,42 @@ static PyObject *Connection_set_clock(Connection *c, PyObject *args)
     Py_RETURN_NONE;
 }
 
-/* save(path): write a snapshot of the database (db_save_snapshot). */
-static PyObject *Connection_save(Connection *c, PyObject *args)
+static PyObject *save_snapshot(Connection *c, PyObject *args, int indexed)
 {
     PyObject *path;
     db_status_t status;
-    if (!PyArg_ParseTuple(args, "O&:save", PyUnicode_FSConverter, &path)) return NULL;
+    if (!PyArg_ParseTuple(args, indexed ? "O&:save_indexed" : "O&:save",
+                          PyUnicode_FSConverter, &path)) return NULL;
     if (check_open(c) < 0) { Py_DECREF(path); return NULL; }
     clear_cache(c);
-    status = db_save_snapshot(c->db, PyBytes_AS_STRING(path));
+    status = indexed ? db_save_indexed_snapshot(c->db, PyBytes_AS_STRING(path)) :
+                       db_save_snapshot(c->db, PyBytes_AS_STRING(path));
     Py_DECREF(path);
     if (status != DB_OK) return raise_status(c->db, status);
     Py_RETURN_NONE;
+}
+
+static PyObject *Connection_save(Connection *c, PyObject *args)
+{
+    return save_snapshot(c, args, 0);
+}
+
+static PyObject *Connection_save_indexed(Connection *c, PyObject *args)
+{
+    return save_snapshot(c, args, 1);
+}
+
+static PyObject *Connection_get_indexed_stats(Connection *c, void *closure)
+{
+    db_indexed_stats_t stats;
+    (void)closure;
+    if (check_open(c) < 0) return NULL;
+    db_indexed_stats(c->db, &stats);
+    return Py_BuildValue("{s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k}",
+        "data_pages", stats.data_pages, "index_pages", stats.index_pages,
+        "height", stats.height, "entries", stats.entries,
+        "data_reads", stats.data_reads, "index_reads", stats.index_reads,
+        "key_probes", stats.key_probes, "id_probes", stats.id_probes);
 }
 
 static db_status_t dump_piece(void *user, const char *text, size_t size)
@@ -738,6 +1302,79 @@ static PyObject *Connection_integrity_check(Connection *c, PyObject *unused)
     status = db_integrity_check(c->db);
     if (status != DB_OK) return raise_status(c->db, status);
     Py_RETURN_NONE;
+}
+
+static PyObject *Connection_vacuum_indexed(Connection *c, PyObject *unused)
+{
+    db_status_t status;
+    (void)unused;
+    if (check_open(c) < 0) return NULL;
+    clear_cache(c);
+    status = db_vacuum_indexed(c->db);
+    if (status != DB_OK) return raise_status(c->db, status);
+    Py_RETURN_NONE;
+}
+
+static PyObject *Connection_get_memory_stats(Connection *c, void *closure)
+{
+    db_memory_stats_t m;
+    (void)closure;
+    if (check_open(c) < 0) return NULL;
+    db_memory_stats(c->db, &m);
+    return Py_BuildValue("{s:K,s:K,s:K}", "used", (unsigned long long)m.used,
+        "peak", (unsigned long long)m.peak, "limit", (unsigned long long)m.limit);
+}
+
+static PyObject *Connection_get_live_view_stats(Connection *c, void *closure)
+{
+    db_live_view_stats_t v;
+    (void)closure;
+    if (check_open(c) < 0) return NULL;
+    if (!db_live_view_stats(c->db, &v)) Py_RETURN_NONE;
+    return Py_BuildValue("{s:O,s:k,s:k,s:k,s:k,s:k,s:k}",
+        "reader", v.reader ? Py_True : Py_False, "serial", v.serial,
+        "epoch", v.epoch, "wal_pages", v.wal_pages, "mapped_pages", v.mapped_pages,
+        "checkpoints", v.checkpoints, "deferred", v.deferred);
+}
+
+static PyObject *Connection_get_paged_spill_stats(Connection *c, void *closure)
+{
+    db_paged_spill_stats_t stats;
+    (void)closure;
+    if (check_open(c) < 0) return NULL;
+    if (!db_paged_spill_stats(c->db, &stats)) Py_RETURN_NONE;
+    return Py_BuildValue("{s:k,s:K,s:K,s:K,s:K,s:K,s:K}", "files", stats.files,
+        "file_limit", (unsigned long long)stats.file_limit,
+        "memory_threshold", (unsigned long long)stats.memory_threshold,
+        "active_bytes", (unsigned long long)stats.active_bytes,
+        "peak_bytes", (unsigned long long)stats.peak_bytes,
+        "bytes_read", (unsigned long long)stats.bytes_read,
+        "bytes_written", (unsigned long long)stats.bytes_written);
+}
+
+static PyObject *Connection_get_paged_write_stats(Connection *c, void *closure)
+{
+    db_paged_write_stats_t stats;
+    (void)closure;
+    if (check_open(c) < 0) return NULL;
+    if (!db_paged_write_stats(c->db, &stats)) Py_RETURN_NONE;
+    return Py_BuildValue("{s:k,s:k,s:k,s:k,s:k,s:k,s:k}", "commits", stats.commits,
+        "records", stats.records, "inserts", stats.inserts, "updates", stats.updates,
+        "deletes", stats.deletes, "pending_records", stats.pending_records,
+        "pending_bytes", (unsigned long)stats.pending_bytes);
+}
+
+static PyObject *Connection_get_live_index_stats(Connection *c, void *closure)
+{
+    db_live_index_stats_t stats;
+    (void)closure;
+    if (check_open(c) < 0) return NULL;
+    if (!db_live_index_stats(c->db, &stats)) Py_RETURN_NONE;
+    return Py_BuildValue("{s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k}",
+        "base_serial", stats.base_serial, "base_pages", stats.base_pages,
+        "tail_segments", stats.tail_segments, "inserts", stats.inserts,
+        "updates", stats.updates, "deletes", stats.deletes,
+        "changed_slots", stats.changed_slots, "changed_blocks", stats.changed_blocks);
 }
 
 static PyObject *Connection_get_changes(Connection *c, void *closure)
@@ -798,6 +1435,10 @@ static void Connection_dealloc(Connection *c)
 }
 
 static PyMethodDef Connection_methods[] = {
+    {"kv", (PyCFunction)(void (*)(void))Connection_kv, METH_VARARGS | METH_KEYWORDS,
+     "kv(table, key, value, expiry=None) opens an integer map with an optional UTC deadline column."},
+    {"lookup_integers", (PyCFunction)Connection_lookup_integers, METH_VARARGS,
+     "lookup_integers(sql, keys) returns (found, integer_or_None) pairs in input order."},
     {"execute", (PyCFunction)Connection_execute, METH_VARARGS,
      "execute(sql, params=()) -> list of tuples"},
     {"results", (PyCFunction)Connection_results, METH_VARARGS,
@@ -807,7 +1448,11 @@ static PyMethodDef Connection_methods[] = {
      "executemany(sql, sequence_of_params)"},
     {"close", (PyCFunction)Connection_close, METH_NOARGS, "Finalize statements and close."},
     {"save", (PyCFunction)Connection_save, METH_VARARGS, "Write a snapshot file of the database."},
+    {"save_indexed", (PyCFunction)Connection_save_indexed, METH_VARARGS,
+     "Write an immutable snapshot with a paged B+ tree."},
     {"dump", (PyCFunction)Connection_dump, METH_NOARGS, "The database as SQL that makes it again."},
+    {"vacuum_indexed", (PyCFunction)Connection_vacuum_indexed, METH_NOARGS,
+     "Compact a live store and publish a B+ tree for paged readers."},
     {"integrity_check", (PyCFunction)Connection_integrity_check, METH_NOARGS,
      "Raise unless the stored rows, keys and indexes are consistent."},
     {"set_clock", (PyCFunction)Connection_set_clock, METH_VARARGS,
@@ -818,6 +1463,12 @@ static PyMethodDef Connection_methods[] = {
 };
 
 static PyGetSetDef Connection_getset[] = {
+    {"live_view_stats", (getter)Connection_get_live_view_stats, NULL, "Paged view serial and WAL counters or None.", NULL},
+    {"memory_stats", (getter)Connection_get_memory_stats, NULL, "Tracked memory used, peak and limit.", NULL},
+    {"paged_spill_stats", (getter)Connection_get_paged_spill_stats, NULL, "Private transaction I/O or None.", NULL},
+    {"paged_write_stats", (getter)Connection_get_paged_write_stats, NULL, "Paged write counters or None.", NULL},
+    {"live_index_stats", (getter)Connection_get_live_index_stats, NULL, "Live index replay counters or None.", NULL},
+    {"indexed_stats", (getter)Connection_get_indexed_stats, NULL, "Indexed page I/O since open.", NULL},
     {"changes", (getter)Connection_get_changes, NULL, "Rows changed by the last execute(many).", NULL},
     {"in_transaction", (getter)Connection_get_in_transaction, NULL, "An explicit transaction is open.", NULL},
     {"timeout", (getter)Connection_get_timeout, (setter)Connection_set_timeout,
@@ -834,25 +1485,38 @@ static PyTypeObject ConnectionType = {
 static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
 {
     static char *names[] = {"snapshot", "load", "live", "reader", "memory_limit", "sort_memory", "timeout",
-                            "buffer_pool", NULL};
-    const char *snapshot, *load, *live;
-    int reader;
-    Py_ssize_t memory_limit, sort_memory, buffer_pool;
+                            "buffer_pool", "paged_write", "write_memory", "temp_directory", "write_spill_limit", NULL};
+    const char *snapshot, *load, *live, *temp_directory;
+    int reader, paged_write;
+    Py_ssize_t memory_limit, sort_memory, buffer_pool, write_memory, write_spill_limit;
     PyObject *timeout;
     db_config_t config;
     db_status_t status;
     db_t *db;
     Connection *c;
     (void)self;
-    snapshot = load = live = NULL;
-    reader = 0;
-    memory_limit = sort_memory = buffer_pool = -1;
+    snapshot = load = live = temp_directory = NULL;
+    reader = paged_write = 0;
+    memory_limit = sort_memory = buffer_pool = write_memory = write_spill_limit = -1;
     timeout = NULL;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|$zzzpnnOn:connect", names, &snapshot, &load,
-                                     &live, &reader, &memory_limit, &sort_memory, &timeout, &buffer_pool))
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|$zzzpnnOnpnzn:connect", names, &snapshot, &load,
+                                     &live, &reader, &memory_limit, &sort_memory, &timeout, &buffer_pool, &paged_write,
+                                     &write_memory, &temp_directory, &write_spill_limit))
         return NULL;
     if ((snapshot != NULL) + (load != NULL) + (live != NULL) > 1) {
         PyErr_SetString(PyExc_ValueError, "choose one of snapshot, load and live");
+        return NULL;
+    }
+    if (write_spill_limit < -1 || (write_spill_limit >= 0 && !paged_write)) {
+        PyErr_SetString(PyExc_ValueError, "write_spill_limit requires paged_write and a nonnegative byte count");
+        return NULL;
+    }
+    if (write_memory < -1 || (write_memory >= 0 && !paged_write)) {
+        PyErr_SetString(PyExc_ValueError, "write_memory requires paged_write and a nonnegative byte count");
+        return NULL;
+    }
+    if (paged_write && (!live || reader)) {
+        PyErr_SetString(PyExc_ValueError, "paged_write requires live and excludes reader");
         return NULL;
     }
     if (reader && !live) {
@@ -865,6 +1529,7 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
     db = NULL;
     if (snapshot) status = db_open_snapshot_reader(&config, snapshot, &db);
     else if (load) status = db_open_snapshot(&config, load, &db);
+    else if (paged_write) status = db_open_paged_writer(&config, live, &db);
     else if (live) status = reader ? db_open_live_reader(&config, live, &db) : db_open_live(&config, live, &db);
     else status = db_open(&config, &db);
     if (status != DB_OK) {
@@ -896,10 +1561,22 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
         if (db) db_close(db);
         return NULL;
     }
+    if (temp_directory) status = db_set_temp_directory(db, temp_directory);
+    if (status == DB_OK && write_memory >= 0)
+        status = db_set_paged_write_memory(db, (size_t)write_memory);
+    if (status == DB_OK && write_spill_limit >= 0)
+        status = db_set_paged_spill_limit(db, (size_t)write_spill_limit);
+    if (status != DB_OK) {
+        raise_status(db, status);
+        db_close(db);
+        return NULL;
+    }
     if (sort_memory >= 0) db_set_sort_memory(db, (size_t)sort_memory);
     c = PyObject_New(Connection, &ConnectionType);
     if (!c) { db_close(db); return NULL; }
     c->db = db;
+    c->search_valid = 0;
+    c->views = NULL;
     c->changes = 0;
     c->timeout = 0;
     c->timed_out = 0;
@@ -910,10 +1587,81 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
     return (PyObject *)c;
 }
 
+static int maintenance_config(db_config_t *config, Py_ssize_t memory, PyObject *secondary)
+{
+    db_config_init(config);
+    if (memory >= 0) config->memory_limit = (size_t)memory;
+    if (secondary != Py_None) {
+        if (!PyBool_Check(secondary)) {
+            PyErr_SetString(PyExc_TypeError, "paged_secondary must be True, False or None");
+            return 0;
+        }
+        config->paged_secondary = secondary == Py_True;
+    }
+    return 1;
+}
+
+static PyObject *dsadb_compact_paged(PyObject *self, PyObject *args, PyObject *kwargs)
+{
+    static char *names[] = {"directory", "memory_limit", "archive", "paged_secondary", NULL};
+    PyObject *secondary;
+    db_config_t config;
+    Py_ssize_t memory;
+    const char *path, *archive;
+    db_status_t status;
+    db_paged_compact_stats_t stats;
+    (void)self;
+    memory = -1;
+    archive = NULL;
+    secondary = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|nz$O:compact_paged", names,
+                                     &path, &memory, &archive, &secondary))
+        return NULL;
+    if (!maintenance_config(&config, memory, secondary)) return NULL;
+    Py_BEGIN_ALLOW_THREADS
+    status = db_compact_paged(&config, path, archive, &stats);
+    Py_END_ALLOW_THREADS
+    if (status != DB_OK) return raise_status(NULL, status);
+    return Py_BuildValue("{s:O,s:k,s:k,s:k,s:k,s:k,s:k,s:K,s:K}",
+        "indexed_before", stats.indexed_before ? Py_True : Py_False, "pages_before", stats.pages_before, "pages_after", stats.pages_after,
+        "serial_before", stats.serial_before, "serial_after", stats.serial_after,
+        "segments", stats.segments, "changed_slots", stats.changed_slots,
+        "memory_peak", (unsigned long long)stats.memory.peak,
+        "memory_limit", (unsigned long long)stats.memory.limit);
+}
+
+static PyObject *dsadb_rebuild_live_index(PyObject *self, PyObject *args, PyObject *kwargs)
+{
+    static char *names[] = {"directory", "memory_limit", "paged_secondary", NULL};
+    PyObject *secondary;
+    db_config_t config;
+    Py_ssize_t memory;
+    const char *path;
+    db_status_t status;
+    (void)self;
+    memory = -1;
+    secondary = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|n$O:rebuild_live_index", names,
+                                     &path, &memory, &secondary))
+        return NULL;
+    if (!maintenance_config(&config, memory, secondary)) return NULL;
+    Py_BEGIN_ALLOW_THREADS
+    status = db_rebuild_live_index(&config, path);
+    Py_END_ALLOW_THREADS
+    if (status != DB_OK) return raise_status(NULL, status);
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef module_methods[] = {
+    {"compact_paged", (PyCFunction)(void (*)(void))dsadb_compact_paged, METH_VARARGS | METH_KEYWORDS,
+     "compact_paged(directory, memory_limit=-1, archive=None, *, paged_secondary=None)\n"
+     "Stream a closed live store into a compacted base. Return page, history and memory statistics."},
+    {"rebuild_live_index", (PyCFunction)(void (*)(void))dsadb_rebuild_live_index, METH_VARARGS | METH_KEYWORDS,
+     "rebuild_live_index(directory, memory_limit=-1, *, paged_secondary=None)\n"
+     "Rebuild a closed live directory's index from its existing compacted generation."},
     {"connect", (PyCFunction)(void (*)(void))dsadb_connect, METH_VARARGS | METH_KEYWORDS,
      "connect(*, snapshot=None, load=None, live=None, reader=False, memory_limit=None, sort_memory=None, "
-     "timeout=None, buffer_pool=None)"},
+     "timeout=None, buffer_pool=None, paged_write=False, write_memory=-1, temp_directory=None, write_spill_limit=-1)"},
     {NULL, NULL, 0, NULL}
 };
 
@@ -930,6 +1678,10 @@ PyMODINIT_FUNC PyInit_dsadb(void)
     ConnectionType.tp_doc = "A DSA DB connection.";
     ConnectionType.tp_methods = Connection_methods;
     ConnectionType.tp_getset = Connection_getset;
+    KeyViewType.tp_dealloc = (destructor)KeyView_dealloc;
+    KeyViewType.tp_flags = Py_TPFLAGS_DEFAULT;
+    KeyViewType.tp_methods = KeyView_methods;
+    if (PyType_Ready(&KeyViewType) < 0) return NULL;
     if (PyType_Ready(&ConnectionType) < 0) return NULL;
     m = PyModule_Create(&module);
     if (!m) return NULL;
@@ -956,6 +1708,12 @@ PyMODINIT_FUNC PyInit_dsadb(void)
     if (PyModule_AddObject(m, "Error", DsadbError) < 0) { Py_DECREF(m); return NULL; }
     Py_INCREF(&ConnectionType);
     if (PyModule_AddObject(m, "Connection", (PyObject *)&ConnectionType) < 0) { Py_DECREF(m); return NULL; }
+    Py_INCREF(&KeyViewType);
+    if (PyModule_AddObject(m, "IntegerMap", (PyObject *)&KeyViewType) < 0) { Py_DECREF(m); return NULL; }
+    if (!Missing) Missing = PyObject_CallObject((PyObject *)&PyBaseObject_Type, NULL);
+    if (!Missing) { Py_DECREF(m); return NULL; }
+    Py_INCREF(Missing);
+    if (PyModule_AddObject(m, "MISSING", Missing) < 0) { Py_DECREF(m); return NULL; }
     if (PyModule_AddStringConstant(m, "version", DB_VERSION) < 0) { Py_DECREF(m); return NULL; }
     return m;
 }

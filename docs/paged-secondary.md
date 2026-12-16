@@ -1,0 +1,178 @@
+# Paged integer secondary equality
+
+This is an experimental first part of S04. An equality on a single indexed
+INTEGER or SMALLINT column can find the matching base rows directly through
+the DSA paged B+ tree. The setting defaults to off. Enable it on both the
+producer and the querying connection, before preparing statements.
+
+## Try it on a disposable snapshot
+
+~~~sh
+bin=./build/dsadb
+dir=$(mktemp -d)
+"$bin" --set paged_secondary=on --save-indexed "$dir/items.dsix" -e '
+  CREATE TABLE item(id INT PRIMARY KEY, vendor INT);
+  CREATE INDEX by_vendor ON item(vendor);
+  INSERT INTO item SELECT value, value%199 FROM generate_series(1,1500);'
+"$bin" --paged --load "$dir/items.dsix" --integrity-check
+for mode in off on; do
+  "$bin" --paged --load "$dir/items.dsix" --set paged_secondary="$mode" --scan-stats -e '
+    EXPLAIN SELECT id FROM item WHERE vendor=41;
+    SELECT id FROM item WHERE vendor=41 ORDER BY ROW_ID();'
+done
+~~~
+
+Both queries should return the same eight IDs. The enabled plan should
+include "PAGED B+ TREE USING SECONDARY KEY" and decode eight base rows.
+The disabled plan should decode 1,500. These are test expectations.
+A low-selectivity predicate may make random row fetches more expensive
+than a sequential scan.
+
+## Semantics
+
+- Eligible tables already have an indexed base, with no primary key or a
+  single integer primary key. A single-column secondary index or UNIQUE
+  constraint on another integer column qualifies. Duplicate declarations
+  share one posting per non-NULL base row. SQL equality never matches NULL.
+- The planner selects one literal or parameter equality, including reversed
+  operands and terms of an AND. The executor checks the full predicate.
+  Scans handle other types, NULL parameters, OR without a necessary
+  equality, joins, active row security and conflicting access paths.
+  Primary-key order and descending ROW_ID can use their existing paths.
+- On a live store the cursor merges base postings and changed slots in
+  physical order. The latest version wins even when it moved to another
+  key, became NULL or was deleted. A newly inserted row can match a key
+  that never existed in the base. Each cursor sorts at most 4,096 changed
+  slots. It scans instead if the list needs more than a quarter of the
+  remaining memory budget, or if more than 32 slots changed and they cover
+  over a quarter of the table. These are initial cost limits.
+- A writer with the setting enabled on a v2 base accepts ordinary
+  single-column integer B-tree and hash indexes. A single-column integer
+  UNIQUE constraint or unique index also works, including NULLS NOT DISTINCT.
+  The other [paged writer restrictions](paged-writer.md) still apply.
+  ON CONFLICT on tables with a secondary UNIQUE key needs a resident writer.
+- Rebuild a live base with --set paged_secondary=on --vacuum-indexed.
+  This is a real vacuum with the history and replication effects described
+  in [live storage](live-storage.md). Test on a disposable directory.
+  For a closed store, use one of the offline operations below.
+
+## Live edits
+
+~~~sh
+"$bin" --database "$dir/live" --load "$dir/items.dsix" --set paged_secondary=on --vacuum-indexed
+"$bin" --database "$dir/live" --paged-write --set paged_secondary=on -e '
+  BEGIN;
+  UPDATE item SET vendor=500 WHERE id=41;
+  DELETE FROM item WHERE id=240;
+  INSERT INTO item VALUES(2000,41);
+  COMMIT;'
+"$bin" --database "$dir/live" --paged --set paged_secondary=on --scan-stats -e '
+  SELECT id FROM item WHERE vendor=41 ORDER BY ROW_ID();'
+~~~
+
+The last query should return seven IDs, ending in 2000. It decodes six
+unchanged rows and two live versions. The cursor reads every changed
+nondeleted slot, even on a miss. Large deltas can make this expensive.
+
+Before staging an INSERT or UPDATE, the writer skips unchanged UNIQUE
+columns. For each changed column it checks for duplicates among the
+proposed rows, then removes keys already owned by those same slots.
+A swap or cycle that introduces no new key needs no validation scan.
+All remaining sets share one pass over the visible rows, including earlier
+pending changes. On memory pressure the writer retries in smaller groups
+before staging. At worst it checks one constraint at a time. A missing
+entry in a derived index never authorizes a write. Use
+`python3 bench/paged_unique.py --rows 100000` to check row counts and
+measure unrelated updates, swaps, fresh keys and inserts.
+
+Pinned readers keep the previous generation. Rollback restores the
+existing slot map, and reopen rebuilds it from the log.
+
+## Offline builds
+
+Pass the setting on **each** maintenance invocation. The default build
+writes v1 when the setting is omitted, even if the previous index was v2.
+Both versions remain readable. The on-disk header selects the input
+layout independently of the requested output.
+
+~~~sh
+"$bin" --database "$dir/live" --rebuild-live-index --set paged_secondary=on
+"$bin" --database "$dir/live" --paged --set paged_secondary=on --integrity-check
+~~~
+
+Rebuild requires an existing compacted base. It can replace a missing
+sidecar and keeps later committed edits as a replay tail. It leaves the
+serial alone. Pass `--set paged_secondary=off` to rebuild in v1 format.
+
+To fold changes into a new base or migrate an older store, choose
+[offline compaction](paged-writer.md#offline-migration-and-compaction).
+This advances the serial and requires space for both generations.
+Include the archive option if the store uses one.
+
+~~~sh
+"$bin" --database "$dir/live" --compact-paged --set paged_secondary=on
+"$bin" --database "$dir/live" --paged --set paged_secondary=on --integrity-check
+~~~
+
+Python exposes the keyword-only argument `paged_secondary` on
+`dsadb.rebuild_live_index` and `dsadb.compact_paged`. Use True for v2,
+False for v1 or None for the build default. In C, call
+`db_config_init(&config)`, then set `config.paged_secondary` to 1, 0
+or the default -1. This initializes the setting on ordinary connections
+as well. The size-aware C entry points still accept older configurations.
+
+## Format and recovery
+
+The setting selects DSIX/DSLI version 2 for new indexed output. Version 1
+remains the default. DSDB rows, DSDL records and WAL bytes are unchanged.
+Both versions open with either setting in the new reader. Old binaries
+reject a v2 snapshot and ignore a v2 live sidecar. Keep the old image until
+validation succeeds. To export for an old binary, use the new reader to
+load the snapshot in resident mode and save a new one with the setting off.
+
+Each indexed table keeps its existing four namespaces (five for live data).
+The v2 reader derives the list of eligible columns in base schema order.
+The sixth table-summary word counts non-NULL postings across columns.
+Each column adds a contiguous namespace range. Split the physical slots
+into stripes of width W, the next power of two covering the row count,
+capped at 65,536. In each stripe the 64-bit key consists of the namespace
+base shifted by 32 bits plus the sign-adjusted value times W plus the slot
+offset. The stripe reserves W high words. This separates duplicate values
+even when ROW_IDs are sparse. Each posting stores the page, offset, ROW_ID,
+physical slot, encoded primary key and a reserved zero. Namespace exhaustion
+or too many entries fails the build with DB_LIMIT.
+
+The iterator seeks once per stripe and streams duplicate slots in physical
+order. Cursor memory is independent of the match count. A probe validates
+the target bookmark and the actual row. The integrity check recomputes
+every expected posting and compares the total to the manifest. Missing
+postings can cause false misses before a full check, as with other derived
+indexes. Use the existing [recovery procedures](live-index.md) if a check
+fails. No independent publication or transaction log is introduced.
+
+## Verification
+
+~~~sh
+make test-postings
+nix run .#benchmark-paged-unique -- --rows 100000 --repeat 7 > unique.json
+nix develop -c make test-paged-secondary
+nix flake check
+nix run .#benchmark-paged-secondary -- --rows 100000 --repeat 5 --live-edits 16 > secondary.json
+~~~
+
+The standalone C test needs only a C89 compiler. The database test compares
+a forced scan and the optimized path against resident execution, including
+rollback, later commits, reopen, sparse IDs and a changed value with a valid
+CRC. The benchmark verifies every ID and the decoded-row counts. It reports
+v1/v2 file sizes and build times, raw counters and median hit and miss times
+using the same v2 file, alternating order after warmup. Each timing includes
+process startup and open. The OS page cache is shared. The optional live run
+also verifies moved keys, remaining base hits and misses after WAL replay.
+The embedded suite injects allocation failures during scans and writes.
+It also interrupts v2 snapshot publication, indexed live vacuum, offline
+rebuild, compaction, and paged commits with and without a private spill.
+On reopen it checks both the superseded and newly visible keys. These
+process-exit tests keep kernel buffers intact. Full power loss with torn
+writes to the v2 sidecar is a separate failure model.
+Persistent delta trees, online rebuild, secondary ranges, composite keys
+and text collation remain open.

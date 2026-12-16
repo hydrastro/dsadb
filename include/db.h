@@ -96,11 +96,27 @@ typedef struct db_config {
      * heap file it caches. 0 keeps every row in memory. At most half of
      * memory_limit. */
     size_t buffer_pool_size;
+    /* Initial paged_secondary setting, including offline index builds.
+     * -1 uses the build default, 0 selects v1, 1 selects v2. Reading
+     * an index always uses its header to determine the actual format. */
+    int paged_secondary;
 } db_config_t;
 
 typedef enum db_sort_method {
     DB_SORT_NONE, DB_SORT_MEMORY, DB_SORT_TOP_N, DB_SORT_EXTERNAL
 } db_sort_method_t;
+
+/* Search work in this execution of the outer statement. A zero count
+ * alone cannot distinguish an empty probe from a scan. The used flags
+ * record the candidate sources actually chosen. */
+typedef struct db_search_stats {
+    size_t text_candidates, range_candidates, candidates;
+    size_t distance_calls, score_reuses;
+    size_t spatial_candidates, spatial_builds, spatial_delta;
+    /* Fixed top-N tuple pool, heap slots and sequence numbers. */
+    size_t heap_bytes;
+    int text_used, range_used, spatial_used, redacted;
+} db_search_stats_t;
 
 typedef struct db_sort_stats {
     db_sort_method_t method;
@@ -156,6 +172,30 @@ void db_set_group_commit(db_t *db, int on);
 int db_sync_owed(const db_t *db);
 /* Repack committed rows and reclaim live database history. */
 db_status_t db_vacuum(db_t *db);
+/* Repack a live store and publish a derived, on-disk B+ tree over the
+ * compacted generation. A failed publication can follow a committed
+ * VACUUM. The live pages and WAL remain authoritative. */
+db_status_t db_vacuum_indexed(db_t *db);
+/* Offline rebuild over a previous VACUUM image. Keeps the generation,
+ * stream serial and later commits. DB_STATE if no such base exists. */
+db_status_t db_rebuild_live_index(const db_config_t *config, const char *directory);
+/* Offline streaming compaction of a live directory. The old base
+ * and its WAL history are checked before a new base is written. Pass
+ * the archive directory to continue archiving, or NULL to disable it. */
+typedef struct db_paged_compact_stats {
+    db_memory_stats_t memory;
+    unsigned long pages_before, pages_after, serial_before, serial_after;
+    unsigned long segments, changed_slots; /* Meaningful when indexed_before is true. */
+    int indexed_before;
+} db_paged_compact_stats_t;
+db_status_t db_compact_paged(const db_config_t *config, const char *directory, const char *archive,
+                             db_paged_compact_stats_t *stats);
+typedef struct db_live_index_stats {
+    unsigned long base_serial, tail_segments, inserts, updates, deletes;
+    unsigned long base_pages, changed_slots, changed_blocks;
+} db_live_index_stats_t;
+/* Nonzero if this paged live reader opened an indexed generation. */
+int db_live_index_stats(db_t *db, db_live_index_stats_t *out);
 /* Validate the current catalog, row IDs, live counts and primary keys.
  * On paged readers this scans the logical rows and uses a temporary key set
  * per block for ordered, disjoint ranges, or per table otherwise. */
@@ -165,6 +205,16 @@ db_status_t db_integrity_check(db_t *db);
  * Opening a snapshot creates an independent in-memory database. On error
  * *out is NULL. Later writes require another explicit save to persist. */
 db_status_t db_save_snapshot(db_t *db, const char *path);
+/* Immutable indexed snapshot. Existing snapshot opens recognize both
+ * formats. Paged opens validate pages on demand. */
+db_status_t db_save_indexed_snapshot(db_t *db, const char *path);
+typedef struct db_indexed_stats {
+    unsigned long data_pages, index_pages, entries, height;
+    unsigned long data_reads, index_reads, key_probes, id_probes;
+} db_indexed_stats_t;
+/* Cumulative page-store reads since open, excluding the manifest.
+ * All zero on handles without a paged index. */
+void db_indexed_stats(db_t *db, db_indexed_stats_t *out);
 /* The database as SQL that makes it again: roles, schemas, types,
  * sequences, tables and their rows, views, routines, triggers, policies,
  * privileges and comments, in an order a new database accepts (dsadb
@@ -175,15 +225,46 @@ db_status_t db_dump(db_t *db, db_dump_writer_t write, void *user);
 db_status_t db_open_snapshot(const db_config_t *config, const char *path, db_t **out);
 
 /* Read-only SQL on an immutable snapshot or an existing live directory.
- * The live reader acquires the normal exclusive lock and recovers its WAL.
+ * Live readers pin the recovered generation until close. They may
+ * coexist with each other and one paged writer. Opens can return DB_BUSY
+ * during append or maintenance. Reopen for a newer committed view.
  * The left input streams pages. Eligible primary-key joins probe right
  * blocks. Other joins may materialize or rescan their right input.
  * RIGHT and FULL joins also track matched right slots.
- * Open validates encoding and row IDs without building primary-key indexes.
+ * Ordinary opens validate encoding and IDs while scanning. Indexed
+ * generations check skipped pages on demand or during integrity_check.
  * Peak engine memory includes catalog, insert ranges, sparse changed-slot
  * locations, WAL metadata, active cursors and the current decoded rows. */
 db_status_t db_open_snapshot_reader(const db_config_t *config, const char *path, db_t **out);
 db_status_t db_open_live_reader(const db_config_t *config, const char *directory, db_t **out);
+/* A single transactional paged writer over an existing indexed
+ * generation. DML on supported tables only. No fallback to a resident
+ * open. DB_STATE means a resident open or indexed vacuum is needed. */
+db_status_t db_open_paged_writer(const db_config_t *config, const char *directory, db_t **out);
+typedef struct db_paged_write_stats {
+    unsigned long commits, records, inserts, updates, deletes;
+    unsigned long pending_records;
+    size_t pending_bytes;
+} db_paged_write_stats_t;
+int db_paged_write_stats(const db_t *db, db_paged_write_stats_t *out);
+/* Current handle's committed view and WAL counters. A reader keeps its
+ * serial and epoch until closed. Checkpoint needs all readers closed. */
+typedef struct db_live_view_stats {
+    int reader;
+    unsigned long serial, epoch, wal_pages, mapped_pages, checkpoints, deferred;
+} db_live_view_stats_t;
+int db_live_view_stats(const db_t *db, db_live_view_stats_t *out);
+/* Buffered private payload before spilling. 0 forces a temporary file,
+ * (size_t)-1 disables spill. Configure before any pending changes. */
+db_status_t db_set_paged_write_memory(db_t *db, size_t limit);
+/* Maximum length of a private transaction file. Zero prohibits disk
+ * spill. The default is (size_t)-1. In-memory changes are unaffected. */
+db_status_t db_set_paged_spill_limit(db_t *db, size_t limit);
+typedef struct db_paged_spill_stats {
+    size_t memory_threshold, file_limit, active_bytes, peak_bytes, bytes_read, bytes_written;
+    unsigned long files;
+} db_paged_spill_stats_t;
+int db_paged_spill_stats(const db_t *db, db_paged_spill_stats_t *out);
 
 /* Sequential read of an immutable snapshot. The table callback precedes its
  * rows, including for an empty table. The row callback receives the stable
@@ -234,6 +315,7 @@ void db_set_sort_memory(db_t *db, size_t bytes);
 /* Copies the directory for future prepares. NULL restores the system default. */
 db_status_t db_set_temp_directory(db_t *db, const char *path);
 /* Counters survive exhaustion, cancellation, and fetch errors until reset/execute. */
+void db_search_stats(const db_stmt_t *stmt, db_search_stats_t *out);
 void db_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out);
 /* Separate counters for the GROUP BY input sort (zero for hash/global aggregation). */
 void db_group_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out);
@@ -638,6 +720,80 @@ typedef struct db_integer_hit {
 } db_integer_hit_t;
 db_status_t db_lookup_integers(db_stmt_t *stmt, const long *keys, size_t count,
                                db_integer_hit_t *out);
+/* Integer key/value view of an existing two-column table. Names are
+ * exact, unqualified ASCII identifiers of at most 63 bytes. Use in the
+ * embedded owner session. Close each view before closing the database.
+ * Reads preserve the distinction between absent and SQL NULL. Get-many
+ * uses the same ordering and array rules as db_lookup_integers. */
+typedef struct db_kv db_kv_t;
+db_status_t db_kv_open(db_t *db, const char *table, const char *key,
+                       const char *value, db_kv_t **out);
+/* An expiring map has an additional nullable TIMESTAMP(6) column.
+ * A NULL deadline is permanent. A deadline <= the UTC clock is absent.
+ * Ordinary put and successful replacement clear a previous deadline.
+ * Relative TTLs are whole seconds in [1, DB_INTEGER_MAX]. */
+db_status_t db_kv_open_expiring(db_t *db, const char *table, const char *key,
+                                const char *value, const char *expiry, db_kv_t **out);
+db_status_t db_kv_put_ttl(db_kv_t *map, long key, const long *value, long seconds);
+db_status_t db_kv_expire(db_kv_t *map, long key, long seconds, int *changed);
+db_status_t db_kv_persist(db_kv_t *map, long key, int *changed);
+/* Supply 32 bytes. Empty text and found=1 means permanent. */
+db_status_t db_kv_deadline(db_kv_t *map, long key, char out[32], int *found);
+/* Seconds remaining, rounded up. Absent gives found=0. Permanent gives
+ * found=1, valid=0. An interval beyond LONG_MAX reports DB_RANGE. */
+db_status_t db_kv_ttl(db_kv_t *map, long key, db_integer_hit_t *out);
+/* Reclaim at most limit expired rows in (deadline, key) order.
+ * Zero is a no-op. Failures undo the entire sweep. */
+db_status_t db_kv_sweep(db_kv_t *map, size_t limit, size_t *deleted);
+void db_kv_close(db_kv_t *map);
+db_status_t db_kv_get(db_kv_t *map, long key, db_integer_hit_t *out);
+db_status_t db_kv_get_many(db_kv_t *map, const long *keys, size_t count, db_integer_hit_t *out);
+/* A page of keys in the inclusive interval [low, high]. Nonzero
+ * reverse starts at high. Supply at least capacity pairs. On DB_OK,
+ * *count pairs are valid. SQL NULL is valid=0 with value=0.
+ * A zero capacity is empty. Limit a page to DB_INTEGER_MAX keys. */
+typedef struct db_kv_pair {
+    long key, value;
+    int valid;
+} db_kv_pair_t;
+db_status_t db_kv_scan(db_kv_t *map, long low, long high, int reverse,
+                       db_kv_pair_t *out, size_t capacity, size_t *count);
+/* Delete up to limit keys in scan order, in one statement. Use
+ * DB_KV_ALL for the full inclusive interval. Requires a writable map. */
+#define DB_KV_ALL ((size_t)-1)
+db_status_t db_kv_delete_range(db_kv_t *map, long low, long high, int reverse,
+                               size_t limit, size_t *deleted);
+/* A NULL pointer to put stores SQL NULL. Delete reports whether a row
+ * was removed. Compare-exchange issues one conditional DML statement.
+ * found=0 means absent, found=1,valid=0 means SQL NULL. At least one of
+ * expected and desired must be present. Mismatch is DB_OK, exchanged=0.
+ * A match is part of the current transaction or its own autocommit. */
+db_status_t db_kv_put(db_kv_t *map, long key, const long *value);
+db_status_t db_kv_delete(db_kv_t *map, long key, int *deleted);
+db_status_t db_kv_compare_exchange(db_kv_t *map, long key, db_integer_hit_t expected,
+                                   db_integer_hit_t desired, int *exchanged);
+/* Ordered, atomic operations on one integer map. A missing expected
+ * state is a valid CHECK. A CHECK mismatch fails the whole batch with
+ * DB_CONSTRAINT. A compare-exchange mismatch is a normal false result. */
+typedef enum db_kv_action {
+    DB_KV_GET, DB_KV_PUT, DB_KV_DELETE, DB_KV_COMPARE_EXCHANGE, DB_KV_CHECK,
+    DB_KV_PUT_TTL, DB_KV_EXPIRE, DB_KV_PERSIST, DB_KV_DELETE_EXPIRED
+} db_kv_action_t;
+typedef struct db_kv_op {
+    db_kv_action_t action;
+    long key;
+    db_integer_hit_t expected; /* CHECK and COMPARE_EXCHANGE, or .value seconds for PUT_TTL and EXPIRE */
+    db_integer_hit_t desired;  /* PUT and PUT_TTL (must be present), or COMPARE_EXCHANGE */
+} db_kv_op_t;
+/* Optional provisional result callback, in order, before commit. The
+ * value is populated for GET and CHECK. changed is true on a successful
+ * write. Do not reenter the handle. Return a negative status to abort.
+ * Discard results if the call fails. failed, if supplied, receives the
+ * zero-based failing index, or count at success or a boundary failure.
+ * An existing transaction keeps its earlier changes on a batch error. */
+typedef db_status_t (*db_kv_result_fn)(void *user, size_t index, db_integer_hit_t value, int changed);
+db_status_t db_kv_apply(db_kv_t *map, const db_kv_op_t *ops, size_t count,
+                        db_kv_result_fn result, void *user, size_t *failed);
 size_t db_changes(const db_stmt_t *stmt);
 /* reset also releases a read cursor and clears cancellation, keeping binds. */
 void db_reset(db_stmt_t *stmt);
@@ -662,6 +818,10 @@ db_status_t db_seed_live_sized(const db_config_t *config, size_t size, const cha
                                const char *snapshot_path, db_t **out);
 db_status_t db_open_snapshot_sized(const db_config_t *config, size_t size, const char *path, db_t **out);
 db_status_t db_open_snapshot_reader_sized(const db_config_t *config, size_t size, const char *path, db_t **out);
+db_status_t db_rebuild_live_index_sized(const db_config_t *config, size_t size, const char *directory);
+db_status_t db_compact_paged_sized(const db_config_t *config, size_t size, const char *directory,
+                                   const char *archive, db_paged_compact_stats_t *stats);
+db_status_t db_open_paged_writer_sized(const db_config_t *config, size_t size, const char *directory, db_t **out);
 db_status_t db_open_live_reader_sized(const db_config_t *config, size_t size, const char *directory, db_t **out);
 db_status_t db_visit_snapshot_stats_sized(const db_config_t *config, size_t size, const char *path,
     const char *table, db_snapshot_table_fn on_table, db_snapshot_row_fn on_row,
@@ -677,6 +837,12 @@ db_status_t db_open_live_rewound_sized(const db_config_t *config, size_t size, c
 #define db_open_snapshot(config, path, out) db_open_snapshot_sized((config), DB_CONFIG_SIZE, (path), (out))
 #define db_open_snapshot_reader(config, path, out) \
     db_open_snapshot_reader_sized((config), DB_CONFIG_SIZE, (path), (out))
+#define db_rebuild_live_index(config, directory) \
+    db_rebuild_live_index_sized((config), DB_CONFIG_SIZE, (directory))
+#define db_compact_paged(config, directory, archive, stats) \
+    db_compact_paged_sized((config), DB_CONFIG_SIZE, (directory), (archive), (stats))
+#define db_open_paged_writer(config, directory, out) \
+    db_open_paged_writer_sized((config), DB_CONFIG_SIZE, (directory), (out))
 #define db_open_live_reader(config, directory, out) \
     db_open_live_reader_sized((config), DB_CONFIG_SIZE, (directory), (out))
 #define db_visit_snapshot(config, path, table, on_table, on_row, user) \

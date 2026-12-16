@@ -37,6 +37,7 @@ void db_config_init_sized(db_config_t *config, size_t size)
     full.max_expression_nodes = 1024;
     full.max_expression_depth = 64;
     full.batch_rows = 128;
+    full.paged_secondary = -1;
     full.allocate = default_allocate;
     full.release = default_release;
     /* Only the fields the caller's struct has (db.h). */

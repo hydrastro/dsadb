@@ -1,0 +1,166 @@
+# Indexed snapshots
+
+Use an indexed snapshot when a read-only process needs a few rows from a
+large table soon after startup. The opt-in DSIX format stores an ordinary
+[DSDB data stream](snapshot-format.md) and a DSA paged B+ tree in one file.
+Ordinary snapshots stay the default. For a live directory that continues
+to accept writes, see [live indexed recovery](live-index.md).
+
+## Try it
+
+From a clean source tree with the files added to Git, run
+
+```sh
+nix build .#dsadb
+./result/bin/dsadb --memory-limit 268435456 --save-indexed example.dsix -e '
+  CREATE TABLE t(k INT PRIMARY KEY, payload INT);
+  INSERT INTO t SELECT value, value%997 FROM generate_series(1,100000);'
+./result/bin/dsadb --paged --load example.dsix --scan-stats --memory-stats -e '
+  EXPLAIN SELECT payload FROM t WHERE k=97001;
+  SELECT payload FROM t WHERE k=97001;
+  SELECT k FROM t WHERE k>70000 ORDER BY k LIMIT 5;'
+./result/bin/dsadb --paged --load example.dsix --integrity-check
+```
+
+The Python module exposes the same format.
+
+```python
+import dsadb
+
+db = dsadb.connect()
+db.execute("CREATE TABLE t(k INT PRIMARY KEY, name TEXT)")
+db.execute("INSERT INTO t VALUES (7, 'Ada'), (4, 'Linus')")
+db.save_indexed("names.dsix")
+db.close()
+
+reader = dsadb.connect(snapshot="names.dsix")
+print(reader.execute("SELECT name FROM t WHERE k=?", (4,)))
+print(reader.indexed_stats)
+reader.integrity_check()
+reader.close()
+```
+
+In C, export a resident database with `db_save_indexed_snapshot` outside
+a transaction. Existing `db_open_snapshot_reader` and `db_open_snapshot`
+recognize both formats. Use `db_indexed_stats(db, &stats)` for the tree height,
+entry and page counts, and cumulative reads and probes since the reader
+opened. Ordinary files and resident handles report zeroes. Reads count
+page-store calls, excluding the manifest. The OS may satisfy them from cache.
+Per-statement scan statistics count data pager misses during execution.
+
+## What uses the tree
+
+- Tables with an INTEGER or SMALLINT primary key get a key map and a
+  stable row-ID map. Tables without a primary key get the row-ID map.
+  A BIGINT primary key uses the ordinary range-building path. A file can
+  mix these tables, views and sequences.
+- Indexed tables open by reading schema pages and table descriptors. The
+  reader seeks past the encoded rows and fetches 256-row block summaries
+  on demand. Row-ID ranges binary-search those summaries. An exact integer
+  hit decodes one row, which can span several pages. A miss can skip data
+  reads entirely. MIN and MAX of the primary key or ROW_ID() on the whole
+  table can use the table summary.
+- An eligible ascending primary-key ORDER BY can stream from the key map
+  with or without a LIMIT. The cursor applies remaining filters and can
+  stop once it reaches a requested limit. An eligible
+  equality join can probe the right table's primary key. SQL still checks
+  the join predicate.
+- Eligible positive IN lists, OR equalities and independent membership
+  subqueries gather stable IDs, remove duplicates and visit candidates
+  in physical order. SQL rechecks the original predicate. Unsupported
+  bounds and large lists can fall back to a scan. Descending key sorts
+  use the ordinary sort path.
+- Stable IDs survive deletion gaps. A record's physical ordinal in the
+  exported snapshot counts live rows only. It never substitutes for the ID.
+
+## Costs and operating limits
+
+The tree uses four pager frames per reader. A streaming cursor uses two
+data frames. Open costs also depend on schema size, number of tables, and
+any tables that need the ordinary path. Full integrity checks intentionally
+read the rows and verify index contents. The exporter measures the stream,
+then encodes data and index together. This adds CPU and disk work to export.
+
+The point maps share a single entry per run in each map when encoded row
+lengths match and IDs and primary keys increase consecutively. A run ends
+at a block boundary, gap, size change or out-of-order key. Permuted keys
+and variable-width rows can need two B+ tree entries per row. Measure both
+space and latency before choosing the format. This prototype targets the
+flake's 64-bit Linux systems and requires a 64-bit unsigned long for the
+tree. DSIX files require a compatible reader. Export an ordinary snapshot
+for older versions.
+
+## Checks and recovery
+
+The writer builds a temporary file beside the destination, verifies the
+tree, writes the manifest, syncs and publishes with the same rename and
+directory sync as ordinary snapshots. An already open reader keeps its
+original file descriptor. A directory sync failure after rename can leave
+publication uncertain. Inspect the destination before retrying.
+
+A paged open checks pages as it touches them. An unrelated damaged page
+can remain undiscovered until a scan or integrity check. Run the paged
+integrity check to verify tree structure, IDs, physical positions, key
+maps, block summaries and table boundaries. CRCs detect accidental damage.
+They do not authenticate files.
+
+If the manifest and data region are intact and only an index page is
+damaged, a resident load can read the original data and rebuild the tree.
+Use a fresh destination and enough RAM for the resident load.
+
+```sh
+./result/bin/dsadb --load example.dsix --save-indexed rebuilt.dsix -e 'SELECT 1'
+./result/bin/dsadb --paged --load rebuilt.dsix --integrity-check
+./result/bin/dsadb --load rebuilt.dsix --save portable.snap -e 'SELECT 1'
+```
+
+A missing region, invalid manifest or damaged data page requires an intact
+copy. The streaming visitor and resident import read only the DSDB region
+after validating the container layout.
+
+## DSIX v1 layout
+
+Physical pages are 4096 bytes. Manifest and wrapper words are little-endian
+unsigned 32-bit integers. Each page ends in the CRC-32 of its first 4092
+bytes.
+
+| Physical page | Contents |
+| --- | --- |
+| 0 | Magic DSIX, version 1, page size, data page count N, tree page count M, root, height, entry count, reserved zeroes, CRC |
+| 1 through N | Ordinary DSDB pages numbered from zero in their headers |
+| N+1 through N+M | Magic DSIP, zero-based tree page number, N, 4080 bytes of DSA paged B+ tree data, CRC |
+
+Each eligible table gets four consecutive namespaces in catalog stream
+order, starting at 4. The namespace forms the high 32 bits of the tree key.
+Signed INTEGER keys have bit 31 flipped to preserve order. Every leaf value
+contains six words. Positions point into logical 4076-byte DSDB payloads.
+
+| Namespace | Low word | Value |
+| --- | --- | --- |
+| Base | 0 | Start page and offset, end page and offset, live count, ID high-water mark |
+| Base | 1 | Run count, first and last live ID, min and max encoded key, zero |
+| Base + 1 | Block ordinal | Page, offset, first ID, last ID, min and max encoded key |
+| Base + 2 | Final ID in run | First page, offset, starting ID, starting slot, starting encoded key, byte stride |
+| Base + 3 | Final encoded key in run | Same run fields as the ID map |
+
+Lower-bound lookup finds the first run ending at or after the requested
+key. A start above the target means a gap for equality. Otherwise the
+distance from the start times the stride gives the byte displacement.
+A zero stride represents a singleton too large for a 32-bit byte length.
+
+## Reproduce
+
+```sh
+nix run .#benchmark-indexed -- --repeat 7
+nix run .#benchmark-indexed -- --layout permuted --repeat 7
+make test-indexed
+make bench-indexed BENCH_ARGS="--rows 1000 10000 100000 --repeat 7"
+```
+
+Each benchmark creates fresh files and runs a new CLI process per hit.
+It alternates execution order, discards one warmup, checks each answer
+and records elapsed time including startup and close. OS caches remain
+warm. Output under `bench/results` includes JSONL samples and medians,
+a manifest, creation time, file sizes, engine memory and an SVG chart.
+These are DSADB format comparisons. They measure neither cold physical
+disk latency nor steady-state prepared-query throughput.

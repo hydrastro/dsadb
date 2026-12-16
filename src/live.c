@@ -20,16 +20,59 @@
  * each synced and checkpointed, so the log never holds the whole store. */
 #define RESTORE_RUN 1024UL
 
+enum live_mode { LIVE_RESIDENT, LIVE_READER, LIVE_WRITER, LIVE_MIGRATION };
+
+/* Paged opens hold a shared directory lock. Existing exclusive opens
+ * (including maintenance and older binaries) therefore stay out.
+ * dsadb.ready serializes writers. The data descriptor pins a checkpoint
+ * generation. The log descriptor guards only capture and append. */
 struct db_live {
     int directory;
     ds_page_store_t data, log, wal;
+    enum live_mode mode;
+    int writer_fd, data_fd, log_fd; /* data/log descriptors belong to the stores */
+    unsigned long deferred, checkpoints;
+    int opening, limit_hit;
 };
 
+static db_status_t checkpoint_committed(db_t *db);
 static ds_status_t log_flush(db_t *db);
 static int sync_fd(int fd);
-static db_status_t open_directory(db_t *db, const char *path, int existing, int restoring_ok);
+static db_status_t open_directory(db_t *db, const char *path, int existing, int restoring_ok, enum live_mode mode);
 
-/* The directory descriptor is also the lifetime of the exclusive flock.
+/* Nonblocking for compatibility with the rest of the live API. An
+ * overlapping capture can make a commit retryable, but a long-lived
+ * reader never holds the append lock while running SQL. */
+static db_status_t try_lock(int fd, int how)
+{
+    int rc;
+    do { rc = flock(fd, how | LOCK_NB); } while (rc < 0 && errno == EINTR);
+    if (!rc) return DB_OK;
+    return errno == EWOULDBLOCK || errno == EAGAIN ? DB_BUSY : DB_IO;
+}
+
+int db_live_view_stats(const db_t *db, db_live_view_stats_t *out)
+{
+    const struct db_live *live;
+    ds_wal_store_stats_t wal;
+    live = db ? db->live : NULL;
+    if (out) memset(out, 0, sizeof(*out));
+    if (!live || (live->mode != LIVE_READER && live->mode != LIVE_WRITER)) return 0;
+    if (out) {
+        out->reader = live->mode == LIVE_READER;
+        out->serial = db->stream_serial;
+        out->deferred = live->deferred;
+        out->checkpoints = live->checkpoints;
+        if (ds_wal_store_stats(&live->wal, &wal) == DS_OK) {
+            out->epoch = wal.epoch;
+            out->wal_pages = wal.log_pages;
+            out->mapped_pages = wal.logged_pages;
+        }
+    }
+    return 1;
+}
+
+/* The directory descriptor is also the lifetime of the directory lock.
  * Commits that synchronous_commit off left unsynced are synced first. */
 int db_live_close(db_t *db)
 {
@@ -38,9 +81,12 @@ int db_live_close(db_t *db)
     live = db->live;
     if (live == NULL) return 0;
     failed = log_flush(db) != DS_OK;
+    db_paged_close(db);
+    db_live_index_close(db);
     ds_page_store_close(&live->wal);
     ds_page_store_close(&live->log);
     ds_page_store_close(&live->data);
+    if (live->writer_fd >= 0) (void)close(live->writer_fd);
     if (live->directory >= 0) (void)close(live->directory);
     db_free(db, live);
     db->live = NULL;
@@ -66,7 +112,7 @@ static db_status_t wal_open(db_t *db)
 static ds_status_t commit_sync(db_t *db, int lazy);
 static void auto_checkpoint(db_t *db);
 
-static db_status_t write_live(db_t *db, int compact)
+static db_status_t write_live(db_t *db, int compact, db_isnap_t *index)
 {
     db_status_t status;
     ds_page_store_t *wal;
@@ -74,8 +120,11 @@ static db_status_t write_live(db_t *db, int compact)
     if (status != DB_OK) return status;
     wal = &db->live->wal;
     /* A compaction rewrites the store from page 0: another instance. */
-    if (compact) status = db_store_instance_renew(db);
-    if (status == DB_OK) status = compact ? db_delta_compact(db, wal) : db_delta_write(db, wal);
+    if (compact && !db->writer) status = db_store_instance_renew(db);
+    if (status == DB_OK) status = compact ? db_delta_compact(db, wal, index) : db_delta_write(db, wal);
+    /* Keep the original sidecar usable if streaming fails before all
+     * frames have been staged. Invalidate it before the commit marker. */
+    if (status == DB_OK && compact && db->writer) status = db_store_instance_renew(db);
     if (status != DB_OK) {
         /* No commit record was requested. Discard unsynced WAL state. */
         ds_page_store_close(wal);
@@ -91,12 +140,12 @@ static db_status_t write_live(db_t *db, int compact)
 
 db_status_t db_live_commit(db_t *db)
 {
-    return write_live(db, 0);
+    return write_live(db, 0, NULL);
 }
 
 /* A replica's or a recovery's segment: another store's bytes appended and
  * committed as this store's next segment (stream.c). */
-db_status_t db_live_append(db_t *db, const unsigned char *bytes, size_t size)
+static db_status_t append_locked(db_t *db, const unsigned char *bytes, size_t size)
 {
     db_status_t status;
     ds_page_store_t *wal;
@@ -106,6 +155,12 @@ db_status_t db_live_append(db_t *db, const unsigned char *bytes, size_t size)
     status = db_delta_write_raw(db, wal, bytes, size);
     if (status != DB_OK) {
         ds_page_store_close(wal);
+        /* A paged handle needs its committed page source even for the
+         * next SELECT. Reopen after discarding all unsynced frames. */
+        if (db->writer && wal_open(db) != DB_OK) {
+            db->uncertain = 1;
+            return db_check_usable(db);
+        }
         return status;
     }
     if (commit_sync(db, 1) != DS_OK) {
@@ -114,6 +169,40 @@ db_status_t db_live_append(db_t *db, const unsigned char *bytes, size_t size)
     }
     auto_checkpoint(db);
     return DB_OK;
+}
+
+db_status_t db_live_append(db_t *db, const unsigned char *bytes, size_t size)
+{
+    db_status_t status;
+    if (db->live->mode != LIVE_WRITER) return append_locked(db, bytes, size);
+    status = try_lock(db->live->log_fd, LOCK_EX);
+    if (status != DB_OK)
+        return db_fail(db, status, 0, "cannot append while a reader captures the WAL");
+    db->live->limit_hit = 0;
+    status = append_locked(db, bytes, size);
+    if (status == DB_LIMIT && db->live->limit_hit) {
+        ds_wal_store_stats_t info;
+        /* The rejected append has no commit marker. DSA has reconstructed
+         * its committed map. Checkpoint just that prefix, then retry once.
+         * Staged row coordinates are logical pages and survive the reset. */
+        if (ds_wal_store_stats(&db->live->wal, &info) == DS_OK && info.log_pages > 2) {
+            db_clear_error(db);
+            status = checkpoint_committed(db);
+            if (status == DB_OK) {
+                db->live->limit_hit = 0;
+                status = append_locked(db, bytes, size);
+            }
+        }
+        if (status == DB_LIMIT && db->live->limit_hit)
+            status = db_fail(db, DB_LIMIT, 0, "transaction exceeds paged_wal_pages");
+    }
+    /* A completed commit must not become a retryable failure if unlock
+     * fails. Quarantine the connection until its descriptors close. */
+    if (try_lock(db->live->log_fd, LOCK_UN) != DB_OK) {
+        db->uncertain = 1;
+        return db_check_usable(db);
+    }
+    return status;
 }
 
 int db_live_directory(db_t *db)
@@ -164,6 +253,7 @@ static db_status_t mark_restoring(db_t *db)
 db_status_t db_store_refresh_begin(db_t *db)
 {
     if (!db || !db->live) return DB_ERROR;
+    if (db->read_store) return db_fail(db, DB_STATE, 0, "cannot restore over an active paged view");
     if (wal_open(db) != DB_OK) return db->error.code;
     return db->restoring ? DB_OK : mark_restoring(db);
 }
@@ -172,6 +262,7 @@ db_status_t db_store_truncate(db_t *db, unsigned long pages)
 {
     ds_status_t rc;
     if (!db || !db->live) return DB_ERROR;
+    if (db->read_store) return db_fail(db, DB_STATE, 0, "cannot restore over an active paged view");
     if (wal_open(db) != DB_OK) return db->error.code;
     if (ds_page_store_count(&db->live->wal) <= pages) return DB_OK;
     if (!db->restoring) return db_fail(db, DB_STATE, 0, "only a store being restored is cut");
@@ -190,7 +281,7 @@ db_status_t db_open_live_store(const char *path, db_t **out)
     if (path == NULL || !*path) return DB_ERROR;
     status = db_open(NULL, &db);
     if (status != DB_OK) return status;
-    status = open_directory(db, path, 1, 1);
+    status = open_directory(db, path, 1, 1, LIVE_RESIDENT);
     if (status == DB_OK) status = wal_open(db);
     if (status != DB_OK) { db_close(db); return status; }
     *out = db;
@@ -204,6 +295,7 @@ db_status_t db_store_write(db_t *db, unsigned long page, const void *in)
 {
     ds_status_t rc;
     if (!db || !db->live) return DB_ERROR;
+    if (db->read_store) return db_fail(db, DB_STATE, 0, "cannot restore over an active paged view");
     if (wal_open(db) != DB_OK) return db->error.code;
     if (!db->restoring) {
         db_status_t status;
@@ -226,6 +318,7 @@ db_status_t db_store_written(db_t *db)
 {
     ds_status_t rc;
     if (!db || !db->live) return DB_ERROR;
+    if (db->read_store) return db_fail(db, DB_STATE, 0, "cannot restore over an active paged view");
     if (wal_open(db) != DB_OK) return db->error.code;
     rc = ds_page_store_sync(&db->live->wal);
     if (rc == DS_OK) rc = ds_wal_store_checkpoint(&db->live->wal);
@@ -282,17 +375,51 @@ db_status_t db_live_sequence(db_t *db, db_table_t *owner, const db_sequence_t *s
 
 static void log_shrink(db_t *db, int on);
 
+static db_status_t checkpoint_lock(db_t *db)
+{
+    db_status_t status;
+    if (db->live->mode != LIVE_WRITER) return DB_OK;
+    status = try_lock(db->live->data_fd, LOCK_EX);
+    if (status == DB_BUSY) db->live->deferred++;
+    return status;
+}
+
+/* DSA can defer retrying a failed WAL reset to the next write. A
+ * shared writer must not retry a reset once a new reader has pinned
+ * the generation. Rebuild the map from the durable log under lock. */
+static db_status_t checkpoint_finish(db_t *db, ds_status_t rc)
+{
+    struct db_live *live;
+    live = db->live;
+    if (live->mode == LIVE_WRITER) {
+        if (rc == DS_OK) live->checkpoints++;
+        else {
+            ds_page_store_close(&live->wal);
+            if (wal_open(db) != DB_OK || ds_page_store_sync(&live->log) != DS_OK)
+                db->uncertain = 1;
+        }
+        if (try_lock(live->data_fd, LOCK_UN) != DB_OK) db->uncertain = 1;
+        if (db->uncertain) return db_check_usable(db);
+    }
+    return rc == DS_OK ? DB_OK : db_store_error(db, rc);
+}
+
 db_status_t db_checkpoint(db_t *db)
 {
-    ds_status_t rc;
-    db_status_t status;
     if (db == NULL) return DB_ERROR;
     db_clear_error(db);
     if (db_check_usable(db) != DB_OK) return db->error.code;
-    if (db->read_store) return db_fail(db, DB_STATE, 0, "paged database is read-only");
+    if (db->read_store && !db->writer) return db_fail(db, DB_STATE, 0, "paged database is read-only");
     if (db->transaction || db->live == NULL)
         return db_fail(db, DB_STATE, 0, "checkpoint requires an idle live database");
     if (db->readers) return db_fail(db, DB_BUSY, 0, "finish read cursors before checkpoint");
+    return checkpoint_committed(db);
+}
+
+static db_status_t checkpoint_committed(db_t *db)
+{
+    ds_status_t rc;
+    db_status_t status;
     status = wal_open(db);
     if (status != DB_OK) return status;
     /* Write-ahead: the log is durable before any page goes home. */
@@ -300,6 +427,9 @@ db_status_t db_checkpoint(db_t *db)
         db->uncertain = 1;
         return db_check_usable(db);
     }
+    status = checkpoint_lock(db);
+    if (status != DB_OK)
+        return db_fail(db, status, 0, "checkpoint deferred while paged readers pin this generation");
     {
         double began;
         began = db_wall_seconds();
@@ -309,7 +439,7 @@ db_status_t db_checkpoint(db_t *db)
         if (rc == DS_OK)
             db_stat_checkpoint(db, (db_wall_seconds() - began) * 1000.0, ds_page_store_count(&db->live->wal));
     }
-    return rc == DS_OK ? DB_OK : db_store_error(db, rc);
+    return checkpoint_finish(db, rc);
 }
 
 /* Every commit durable now: the log of those synchronous_commit off left
@@ -318,7 +448,7 @@ db_status_t db_sync(db_t *db)
 {
     if (db == NULL) return DB_ERROR;
     db_clear_error(db);
-    if (db->live == NULL || db->read_store) return DB_OK;
+    if (db->live == NULL || (db->read_store && !db->writer)) return DB_OK;
     if (db_check_usable(db) != DB_OK) return db->error.code;
     db->sync_owed = 0;
     if (log_flush(db) != DS_OK) {
@@ -428,33 +558,11 @@ void db_maybe_compact(db_t *db)
     db->error = saved;
 }
 
-db_status_t db_vacuum(db_t *db)
+static db_status_t finish_vacuum(db_t *db)
 {
     db_status_t status;
-    size_t cursor;
-    const void *key;
-    void *value;
     ds_status_t rc;
     unsigned long count;
-    if (db == NULL) return DB_ERROR;
-    db_clear_error(db);
-    if (db_check_usable(db) != DB_OK) return db->error.code;
-    if (db->read_store) return db_fail(db, DB_STATE, 0, "paged database is read-only");
-    if (db->readers) return db_fail(db, DB_BUSY, 0, "finish read cursors before vacuum");
-    if (db->transaction) return db_fail(db, DB_STATE, 0, "vacuum requires a committed database");
-    /* Prepared transactions keep slot positions in their segments. */
-    if (db_prepared_count(db)) return db_fail_state(db, "55000", DB_STATE, 0, "VACUUM waits for the prepared transactions to end");
-    if (db->live != NULL) {
-        status = write_live(db, 1);
-        if (status != DB_OK) return status;
-    }
-    /* The durable row ordinals have changed. This step cannot allocate. */
-    cursor = 0;
-    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value))
-        pack_slots(db, *(db_table_t **)value);
-    db->logged_changes = 0;
-    db_stat_vacuumed(db, db->compacting || db->applying);
-    if (db->live == NULL) return DB_OK;
     status = db_checkpoint(db);
     if (status != DB_OK) return status;
     /* DSA treats physical tail reclamation as best effort during checkpoint. */
@@ -470,6 +578,51 @@ db_status_t db_vacuum(db_t *db)
         if (rc != DS_OK) return db_store_error(db, rc);
     }
     return DB_OK;
+}
+
+db_status_t db_vacuum(db_t *db)
+{
+    db_status_t status;
+    size_t cursor;
+    const void *key;
+    void *value;
+    if (db == NULL) return DB_ERROR;
+    db_clear_error(db);
+    if (db_check_usable(db) != DB_OK) return db->error.code;
+    if (db->read_store) return db_fail(db, DB_STATE, 0, "paged database is read-only");
+    if (db->readers) return db_fail(db, DB_BUSY, 0, "finish read cursors before vacuum");
+    if (db->transaction) return db_fail(db, DB_STATE, 0, "vacuum requires a committed database");
+    /* Prepared transactions keep slot positions in their segments. */
+    if (db_prepared_count(db)) return db_fail_state(db, "55000", DB_STATE, 0, "VACUUM waits for the prepared transactions to end");
+    if (db->live != NULL) {
+        status = write_live(db, 1, db->live_index);
+        if (status != DB_OK) return status;
+    }
+    /* The durable row ordinals have changed. This step cannot allocate. */
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value))
+        pack_slots(db, *(db_table_t **)value);
+    db->logged_changes = 0;
+    db_stat_vacuumed(db, db->compacting || db->applying);
+    if (db->live == NULL) return DB_OK;
+    return finish_vacuum(db);
+}
+
+/* This private handle is never returned to the caller. Checkpoint once
+ * before writing so even overwritten source pages remain readable from
+ * the data file until the new generation commits through the WAL. */
+db_status_t db_write_paged_base(db_t *db, db_isnap_t *index)
+{
+    ds_page_store_t *saved;
+    db_status_t status;
+    status = db_checkpoint(db);
+    if (status != DB_OK) return status;
+    saved = db->read_store;
+    db->read_store = &db->live->data;
+    status = write_live(db, 1, index);
+    db->read_store = saved;
+    if (status != DB_OK) return status;
+    return finish_vacuum(db);
 }
 
 static int sync_fd(int fd)
@@ -546,6 +699,9 @@ static ds_status_t log_grow(reuse_log_t *r, unsigned long page)
     size_t n;
     ssize_t done;
     end = (page / LOG_GROWTH + 1) * LOG_GROWTH;
+    if (r->db->live->mode == LIVE_WRITER && r->db->settings[DB_SETTING_PAGED_WAL_PAGES] > 0 &&
+        end > (unsigned long)r->db->settings[DB_SETTING_PAGED_WAL_PAGES])
+        end = (unsigned long)r->db->settings[DB_SETTING_PAGED_WAL_PAGES];
     at = (off_t)r->physical * (off_t)DB_PAGE_BYTES;
     stop = (off_t)end * (off_t)DB_PAGE_BYTES;
     if (stop / (off_t)DB_PAGE_BYTES != (off_t)end) return DS_OK;
@@ -577,6 +733,18 @@ static ds_status_t log_write(void *impl, unsigned long page, const void *buf)
     reuse_log_t *r;
     ds_status_t rc;
     r = (reuse_log_t *)impl;
+    /* Do not let DSA's initial format path mutate an existing store
+     * while recovering a shared handle. */
+    if (r->db->live->opening || r->db->live->mode == LIVE_READER) return DS_ERR_INVALID;
+    /* DSA writes each group's data ahead of its header at a lower
+     * offset. Reject an over-budget frame before the commit marker.
+     * Always allow superblock writes needed to recycle a full log. */
+    if (page >= 2 && r->db->live->mode == LIVE_WRITER &&
+        r->db->settings[DB_SETTING_PAGED_WAL_PAGES] > 0 &&
+        page >= (unsigned long)r->db->settings[DB_SETTING_PAGED_WAL_PAGES]) {
+        r->db->live->limit_hit = 1;
+        return DS_ERR_RANGE;
+    }
     /* The superblocks (pages 0 and 1) never grow the file. */
     if (page >= r->physical && page >= 2) {
         rc = log_grow(r, page);
@@ -646,6 +814,7 @@ static ds_status_t log_truncate(void *impl, unsigned long pages)
     unsigned long page, held;
     ds_status_t rc;
     r = (reuse_log_t *)impl;
+    if (r->db->live->opening || r->db->live->mode == LIVE_READER) return DS_ERR_INVALID;
     if (r->shrink && pages < r->physical) {
         held = ds_page_store_count(&r->inner);
         rc = ds_page_store_truncate(&r->inner, pages);
@@ -739,7 +908,11 @@ static void auto_checkpoint(db_t *db)
         db->uncertain = 1;
         return;
     }
-    (void)ds_wal_store_checkpoint(&db->live->wal);
+    if (checkpoint_lock(db) == DB_OK) {
+        ds_status_t rc;
+        rc = ds_wal_store_checkpoint(&db->live->wal);
+        if (db->live->mode == LIVE_WRITER) (void)checkpoint_finish(db, rc);
+    }
 }
 
 static db_status_t attach_log(db_t *db, ds_page_store_t *store, int *fd)
@@ -753,7 +926,7 @@ static db_status_t attach_log(db_t *db, ds_page_store_t *store, int *fd)
     status = attach(db, &r->inner, fd);
     if (status != DB_OK) { db_free(db, r); return status; }
     r->count = r->physical = ds_page_store_count(&r->inner);
-    r->lazy = r->unsynced = 0;
+    r->shrink = r->lazy = r->unsynced = 0;
     (void)clock_gettime(CLOCK_MONOTONIC, &r->synced);
     store->ops = &reuse_log_ops;
     store->impl = r;
@@ -781,19 +954,32 @@ static db_status_t open_stores(db_t *db, int creating)
     } else if (log_info.st_size < 2 * DB_PAGE_BYTES) {
         status = DB_CORRUPT; goto done;
     }
+    live->data_fd = data_fd;
+    live->log_fd = log_fd;
+    if (live->mode == LIVE_READER) {
+        /* Once DSA has recovered its own frame map, it reads only old
+         * frames and the data file. New append groups cannot change it. */
+        status = try_lock(data_fd, LOCK_SH);
+        if (status == DB_OK) status = try_lock(log_fd, LOCK_SH);
+        if (status != DB_OK) goto done;
+    }
+    live->opening = live->mode == LIVE_READER || live->mode == LIVE_WRITER;
     status = attach(db, &live->data, &data_fd);
     if (status == DB_OK) status = attach_log(db, &live->log, &log_fd);
     if (status == DB_OK) status = wal_open(db);
     /* A recovered commit marker may have survived an earlier failed sync
      * only in the kernel cache. Establish durability before serving it. */
     if (status == DB_OK && ds_page_store_sync(&live->log) != DS_OK) status = DB_IO;
+    live->opening = 0;
+    if (status == DB_OK && live->mode == LIVE_READER)
+        status = try_lock(live->log_fd, LOCK_UN);
 done:
     if (data_fd >= 0) (void)close(data_fd);
     if (log_fd >= 0) (void)close(log_fd);
     return status;
 }
 
-static db_status_t open_directory(db_t *db, const char *path, int existing, int restoring_ok)
+static db_status_t open_directory(db_t *db, const char *path, int existing, int restoring_ok, enum live_mode mode)
 {
     struct db_live *live;
     struct stat info;
@@ -801,14 +987,15 @@ static db_status_t open_directory(db_t *db, const char *path, int existing, int 
     int dir, parent, ready, boot, rc;
     live = (struct db_live *)db_calloc(db, 1, sizeof(*live));
     if (live == NULL) return db_alloc_error(db);
-    live->directory = -1;
+    live->directory = live->writer_fd = live->data_fd = live->log_fd = -1;
+    live->mode = mode;
     db->live = live;
     if (!existing && mkdir(path, 0700) != 0 && errno != EEXIST) return DB_IO;
     dir = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir < 0) return errno == ENOENT ? DB_NOT_FOUND : DB_IO;
     live->directory = dir;
-    do { rc = flock(dir, LOCK_EX | LOCK_NB); } while (rc < 0 && errno == EINTR);
-    if (rc < 0) return errno == EWOULDBLOCK ? DB_BUSY : DB_IO;
+    status = try_lock(dir, mode == LIVE_WRITER || mode == LIVE_READER ? LOCK_SH : LOCK_EX);
+    if (status != DB_OK) return status;
     /* The buffer pool's heap file goes beside the store (evict.c). */
     if (db->buffer_pool_size && !db->heap_directory) {
         db->heap_directory = db_copy(db, path, strlen(path));
@@ -839,6 +1026,12 @@ static db_status_t open_directory(db_t *db, const char *path, int existing, int 
         (void)close(parent);
         if (rc != 0 || sync_fd(dir) != 0) return DB_IO;
     }
+    if (mode == LIVE_WRITER) {
+        live->writer_fd = openat(dir, READY_NAME, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (live->writer_fd < 0) return DB_IO;
+        status = try_lock(live->writer_fd, LOCK_EX);
+        if (status != DB_OK) return status;
+    }
     status = open_stores(db, !ready);
     if (status != DB_OK) return status;
     if (!ready) {
@@ -850,7 +1043,8 @@ static db_status_t open_directory(db_t *db, const char *path, int existing, int 
 
 int db_live_member_name(const char *name)
 {
-    return strcmp(name, DATA_NAME) == 0 || strcmp(name, LOG_NAME) == 0;
+    return strcmp(name, DATA_NAME) == 0 || strcmp(name, LOG_NAME) == 0 ||
+           strcmp(name, DB_LIVE_INDEX_NAME) == 0;
 }
 
 int db_directory_has_live_store(int fd)
@@ -879,7 +1073,7 @@ static db_status_t seed(db_t *db)
 }
 
 static db_status_t open_live(const db_config_t *config, const char *path,
-                             const char *snapshot, int paged, db_t **out)
+                             const char *snapshot, enum live_mode paged, db_t **out)
 {
     db_t *db;
     db_status_t status;
@@ -888,10 +1082,21 @@ static db_status_t open_live(const db_config_t *config, const char *path,
     if (path == NULL || !*path) return DB_ERROR;
     status = snapshot ? db_open_snapshot(config, snapshot, &db) : db_open(config, &db);
     if (status != DB_OK) return status;
-    status = open_directory(db, path, paged, 0);
-    if (status == DB_OK && paged) db->read_store = &db->live->wal;
+    status = open_directory(db, path, paged != LIVE_RESIDENT, 0, paged);
+    if (status == DB_OK && paged) {
+        db->read_store = &db->live->wal;
+        db_live_index_open(db);
+        if (paged == LIVE_WRITER && !db->live_index)
+            status = db_fail(db, DB_STATE, 0, "paged writes require a live index");
+    }
     if (status == DB_OK)
         status = snapshot ? seed(db) : db_delta_replay(db, &db->live->wal);
+    if (status == DB_OK && (paged == LIVE_WRITER || paged == LIVE_MIGRATION)) {
+        struct stat info;
+        if (!fstatat(db_live_directory(db), "dsadb.prepared", &info, AT_SYMLINK_NOFOLLOW) || errno != ENOENT)
+            status = db_fail(db, DB_STATE, 0, "prepared transaction stores need a resident writer");
+        else status = db_paged_enable(db);
+    }
     /* Prepared transactions that a restart keeps (twophase.c). */
     if (status == DB_OK && !paged && !snapshot) status = db_prepared_restore(db);
     /* Publications make commits write their changes in logical form. */
@@ -904,7 +1109,7 @@ static db_status_t open_live(const db_config_t *config, const char *path,
 db_status_t db_open_live_sized(const db_config_t *config, size_t size, const char *path, db_t **out)
 {
     db_config_t full;
-    return open_live(db_config_complete(config, size, &full), path, NULL, 0, out);
+    return open_live(db_config_complete(config, size, &full), path, NULL, LIVE_RESIDENT, out);
 }
 
 db_status_t (db_open_live)(const db_config_t *config, const char *path, db_t **out)
@@ -931,7 +1136,7 @@ db_status_t db_open_live_rewound_sized(const db_config_t *config, size_t size, c
     if (path == NULL || !*path || !serial) return DB_ERROR;
     status = db_open(db_config_complete(config, size, &full), &db);
     if (status != DB_OK) return status;
-    status = open_directory(db, path, 0, 0);
+    status = open_directory(db, path, 0, 0, LIVE_RESIDENT);
     if (status == DB_OK) {
         db->rewind_to = serial;
         status = db_delta_replay(db, &db->live->wal);
@@ -964,10 +1169,79 @@ db_status_t db_open_live_rewound_sized(const db_config_t *config, size_t size, c
     return DB_OK;
 }
 
+db_status_t db_compact_paged_sized(const db_config_t *config, size_t size, const char *path,
+                                   const char *archive, db_paged_compact_stats_t *stats)
+{
+    db_t *db;
+    db_status_t status, closed;
+    db_live_index_stats_t live;
+    db_config_t full;
+    if (stats) memset(stats, 0, sizeof(*stats));
+    /* Only the offline operation can use ordinary paged replay when
+     * no indexed generation exists. Never expose this handle for SQL. */
+    status = open_live(db_config_complete(config, size, &full), path, NULL, LIVE_MIGRATION, &db);
+    if (status != DB_OK) return status;
+    if (stats) {
+        stats->indexed_before = db_live_index_stats(db, &live);
+        stats->pages_before = db_store_pages(db);
+        stats->serial_before = db_stream_serial(db);
+        stats->segments = live.tail_segments;
+        stats->changed_slots = live.changed_slots;
+    }
+    status = db_integrity_check(db);
+    if (status == DB_OK && archive) status = db_set_archive(db, archive);
+    if (status == DB_OK) status = db_live_index_publish(db, NULL, 1);
+    if (stats) {
+        if (status == DB_OK) {
+            stats->pages_after = db_store_pages(db);
+            stats->serial_after = db_stream_serial(db);
+        }
+        db_memory_stats(db, &stats->memory);
+    }
+    closed = db_close(db);
+    return status == DB_OK ? closed : status;
+}
+
+db_status_t (db_compact_paged)(const db_config_t *config, const char *path, const char *archive,
+                               db_paged_compact_stats_t *stats)
+{
+    return db_compact_paged_sized(config, DB_CONFIG_SIZE_1_0, path, archive, stats);
+}
+
+db_status_t db_rebuild_live_index_sized(const db_config_t *config, size_t size, const char *path)
+{
+    db_config_t full;
+    db_t *db;
+    db_status_t status, closed;
+    if (!path || !*path) return DB_ERROR;
+    status = db_open(db_config_complete(config, size, &full), &db);
+    if (status != DB_OK) return status;
+    status = open_directory(db, path, 1, 0, LIVE_RESIDENT);
+    if (status == DB_OK) status = db_live_index_publish(db, &db->live->wal, 0);
+    closed = db_close(db);
+    return status == DB_OK ? closed : status;
+}
+
+db_status_t (db_rebuild_live_index)(const db_config_t *config, const char *path)
+{
+    return db_rebuild_live_index_sized(config, DB_CONFIG_SIZE_1_0, path);
+}
+
+db_status_t db_open_paged_writer_sized(const db_config_t *config, size_t size, const char *path, db_t **out)
+{
+    db_config_t full;
+    return open_live(db_config_complete(config, size, &full), path, NULL, LIVE_WRITER, out);
+}
+
+db_status_t (db_open_paged_writer)(const db_config_t *config, const char *path, db_t **out)
+{
+    return db_open_paged_writer_sized(config, DB_CONFIG_SIZE_1_0, path, out);
+}
+
 db_status_t db_open_live_reader_sized(const db_config_t *config, size_t size, const char *path, db_t **out)
 {
     db_config_t full;
-    return open_live(db_config_complete(config, size, &full), path, NULL, 1, out);
+    return open_live(db_config_complete(config, size, &full), path, NULL, LIVE_READER, out);
 }
 
 db_status_t (db_open_live_reader)(const db_config_t *config, const char *path, db_t **out)
@@ -980,7 +1254,7 @@ db_status_t db_seed_live_sized(const db_config_t *config, size_t size, const cha
 {
     db_config_t full;
     if (snapshot == NULL) { if (out != NULL) *out = NULL; return DB_ERROR; }
-    return open_live(db_config_complete(config, size, &full), path, snapshot, 0, out);
+    return open_live(db_config_complete(config, size, &full), path, snapshot, LIVE_RESIDENT, out);
 }
 
 db_status_t (db_seed_live)(const db_config_t *config, const char *path,

@@ -627,6 +627,16 @@ static db_status_t next_candidate(db_stmt_t *s, db_join_t *join,
             if (join->position) return DB_DONE;
             key = s->joined_row + join->probe;
             if (key->type == DB_NULL) return DB_DONE;
+            if (db_disk_indexed(join->table)) {
+                status = db_disk_probe(s, join, DB_NONE, key, row, slot);
+                if (status != DB_OK) {
+                    if (status == DB_ROW || status == DB_DONE) join->position = 1;
+                    return status;
+                }
+                /* A value outside the integer codec still needs its ON comparison. */
+                join->streaming = 1;
+                return db_disk_join_next(s, join, DB_NONE, row, slot);
+            }
             block = db_disk_key_block(join->table, key);
             if (block == DB_NONE) return DB_DONE;
             /* The block cache answers without copying the block. */

@@ -1,10 +1,12 @@
 /* Interrupt every observed storage boundary on a dedicated local database. */
 #define _POSIX_C_SOURCE 200809L
 #include "db.h"
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -12,11 +14,13 @@
     exit(EXIT_FAILURE); } } while (0)
 
 enum fault { COUNT, FAIL_BEFORE, STOP_BEFORE, STOP_AFTER };
-enum operation { BOOTSTRAP, FIRST_COMMIT, AUTO_INSERT, COMMIT_TX, CHECKPOINT_DB, VACUUM_DB };
-static int armed, boundary, target;
+enum operation { BOOTSTRAP, FIRST_COMMIT, AUTO_INSERT, COMMIT_TX, CHECKPOINT_DB, VACUUM_DB, INDEXED_DB, REBUILD_DB, PACK_DB, PAGED_DB, SPILLED_DB };
+static int armed, boundary, target, secondary;
 static enum fault action;
 static const char directory[] = "live";
 
+ssize_t __real_pread(int fd, void *buf, size_t n, off_t off);
+ssize_t __wrap_pread(int fd, void *buf, size_t n, off_t off);
 ssize_t __real_pwrite(int fd, const void *buf, size_t n, off_t off);
 ssize_t __wrap_pwrite(int fd, const void *buf, size_t n, off_t off);
 int __real_fsync(int fd);
@@ -41,9 +45,39 @@ static void after(void)
     if (armed && boundary == target && action == STOP_AFTER) _exit(80);
 }
 
+/* Only inject into the unlinked private transaction file. A late read
+ * failure can happen after some frames have already reached the WAL. */
+static int private_fault, private_reads;
+static int private_file(int fd)
+{
+    struct stat s;
+    return fstat(fd, &s) == 0 && !s.st_nlink;
+}
+
+ssize_t __wrap_pread(int fd, void *buf, size_t n, off_t off)
+{
+    ssize_t rc;
+    if (private_fault && private_file(fd)) {
+        if (private_fault == 3 && ++private_reads == 3) { errno = EIO; return -1; }
+        if (private_fault == 4 && ++private_reads == 3) {
+            rc = __real_pread(fd, buf, n, off);
+            if (rc > 0) ((unsigned char *)buf)[0] ^= 0x80;
+            return rc;
+        }
+        if (private_fault == 5 && n > 31) n = 31;
+        if (private_fault == 6) { private_fault = 0; errno = EINTR; return -1; }
+    }
+    return __real_pread(fd, buf, n, off);
+}
+
 ssize_t __wrap_pwrite(int fd, const void *buf, size_t n, off_t off)
 {
     ssize_t rc;
+    if (private_fault && private_file(fd)) {
+        if (private_fault == 2) { errno = ENOSPC; return -1; }
+        if (private_fault == 1) { private_fault = 2; n = n > 3 ? 3 : 1; }
+        if (private_fault == 5 && n > 47) n = 47;
+    }
     if (before()) return -1;
     rc = __real_pwrite(fd, buf, n, off); after(); return rc;
 }
@@ -144,6 +178,14 @@ static void baseline(enum operation op)
     CHECK(sql(db, "INSERT INTO accounts VALUES (1,100),(2,200)") == DB_OK);
     CHECK(sql(db, "COMMIT") == DB_OK);
     if (op >= CHECKPOINT_DB) { stage(db); CHECK(sql(db, "COMMIT") == DB_OK); }
+    if (op >= INDEXED_DB) {
+        if (secondary) {
+            CHECK(sql(db, "CREATE UNIQUE INDEX by_n ON accounts(n)") == DB_OK);
+            CHECK(db_set_setting(db, "paged_secondary", "on") == DB_OK);
+        }
+        CHECK(db_vacuum_indexed(db) == DB_OK);
+        CHECK(sql(db, "UPDATE accounts SET n=n+1 WHERE id=3") == DB_OK);
+    }
     if (op == VACUUM_DB) {
         CHECK(sql(db, "UPDATE accounts SET n=n") == DB_OK);
         CHECK(db_checkpoint(db) == DB_OK);
@@ -153,13 +195,26 @@ static void baseline(enum operation op)
 
 static void child_run(enum operation op)
 {
+    db_config_t config;
     db_t *db;
     db_stmt_t *s;
     const db_batch_t *b;
     db_status_t status;
     int seen;
+    db_config_init(&config);
+    config.paged_secondary = secondary;
     db = NULL;
-    if (op != BOOTSTRAP) db = open_db();
+    if (op >= PAGED_DB) {
+        CHECK(db_open_paged_writer(NULL, directory, &db) == DB_OK);
+        if (secondary) CHECK(db_set_setting(db, "paged_secondary", "on") == DB_OK);
+        if (op == SPILLED_DB) CHECK(db_set_paged_write_memory(db, 0) == DB_OK);
+        CHECK(sql(db, "BEGIN") == DB_OK);
+        CHECK(sql(db, "UPDATE accounts SET n=111 WHERE id=1") == DB_OK);
+        CHECK(sql(db, "DELETE FROM accounts WHERE id=3") == DB_OK);
+        CHECK(sql(db, "INSERT INTO accounts VALUES (4,444)") == DB_OK);
+        CHECK(sql(db, "UPDATE receipts SET note=note||note") == DB_OK);
+    } else if (op != BOOTSTRAP && op != REBUILD_DB && op != PACK_DB) db = open_db();
+    if (secondary && op == INDEXED_DB) CHECK(db_set_setting(db, "paged_secondary", "on") == DB_OK);
     if (op == COMMIT_TX) stage(db);
     if (op == FIRST_COMMIT) first_stage(db);
     if (op == AUTO_INSERT) CHECK(db_prepare(db, "INSERT INTO accounts VALUES (?, 300)", &s) == DB_OK &&
@@ -167,8 +222,11 @@ static void child_run(enum operation op)
     armed = 1;
     if (op == BOOTSTRAP) status = db_open_live(NULL, directory, &db);
     else if (op == AUTO_INSERT) { status = db_execute(s); armed = 0; db_finalize(s); }
-    else if (op == COMMIT_TX || op == FIRST_COMMIT) status = sql(db, "COMMIT");
+    else if (op == COMMIT_TX || op >= PAGED_DB || op == FIRST_COMMIT) status = sql(db, "COMMIT");
     else if (op == VACUUM_DB) status = db_vacuum(db);
+    else if (op == INDEXED_DB) status = db_vacuum_indexed(db);
+    else if (op == REBUILD_DB) status = db_rebuild_live_index(&config, directory);
+    else if (op == PACK_DB) status = db_compact_paged(&config, directory, NULL, NULL);
     else status = db_checkpoint(db);
     armed = 0; seen = boundary;
     if (action == COUNT) CHECK(status == DB_OK);
@@ -182,7 +240,7 @@ static void child_run(enum operation op)
             db_finalize(s);
         }
     }
-    if (action == FAIL_BEFORE && (op == COMMIT_TX || op == FIRST_COMMIT)) {
+    if (action == FAIL_BEFORE && (op == COMMIT_TX || op >= PAGED_DB || op == FIRST_COMMIT)) {
         if (status == DB_IO_UNCERTAIN) {
             CHECK(db_prepare(db, "SELECT 1", &s) == DB_IO_UNCERTAIN && s == NULL);
             CHECK(db_checkpoint(db) == DB_IO_UNCERTAIN);
@@ -191,6 +249,8 @@ static void child_run(enum operation op)
             CHECK(sql(db, "ROLLBACK") == DB_OK);
         }
     }
+    if (action == FAIL_BEFORE && op >= INDEXED_DB)
+        CHECK(status == DB_OK || status == DB_IO_UNCERTAIN || status == DB_IO);
     if (action == FAIL_BEFORE && op == VACUUM_DB) {
         if (status == DB_IO_UNCERTAIN) CHECK(db_vacuum(db) == DB_IO_UNCERTAIN);
         else {
@@ -204,6 +264,23 @@ static void child_run(enum operation op)
     _exit(0);
 }
 
+/* A crash may leave the old sidecar, the replacement or a scan fallback.
+ * The old and new secondary values must agree with the committed rows. */
+static void check_secondary(db_t *db, const char *query, int id, int require_probe)
+{
+    db_stmt_t *s;
+    const db_batch_t *b;
+    CHECK(db_prepare(db, query, &s) == DB_OK);
+    if (require_probe) CHECK(strstr(db_explain(s), "PAGED B+ TREE USING SECONDARY KEY") != NULL);
+    CHECK(db_execute(s) == DB_OK);
+    if (id) {
+        CHECK(db_next(s, &b) == DB_ROW && b->row_count == 1);
+        CHECK(b->columns[0].integers[0] == id);
+    }
+    CHECK(db_next(s, &b) == DB_DONE);
+    db_finalize(s);
+}
+
 static int verify(enum operation op, int expected)
 {
     db_t *db;
@@ -212,7 +289,41 @@ static int verify(enum operation op, int expected)
     db_status_t rc;
     int after_state, i;
     for (i = 0; i < 2; i++) {
-        db = open_db();
+        if (op >= INDEXED_DB && i == 0) {
+            CHECK(db_open_live_reader(NULL, directory, &db) == DB_OK);
+            if (op == REBUILD_DB) {
+                db_live_index_stats_t stats;
+                CHECK(db_live_index_stats(db, &stats) && stats.tail_segments == 1 && stats.updates == 1);
+            }
+            CHECK(db_integrity_check(db) == DB_OK);
+        } else db = open_db();
+        if (secondary) {
+            int published, probe;
+            published = op >= PAGED_DB && expected;
+            probe = op >= PAGED_DB && i == 0;
+            CHECK(db_set_setting(db, "paged_secondary", "on") == DB_OK);
+            check_secondary(db, "SELECT id FROM accounts WHERE n=150", published ? 0 : 1, probe);
+            check_secondary(db, "SELECT id FROM accounts WHERE n=301", published ? 0 : 3, probe);
+            check_secondary(db, "SELECT id FROM accounts WHERE n=111", published ? 1 : 0, probe);
+            check_secondary(db, "SELECT id FROM accounts WHERE n=444", published ? 4 : 0, probe);
+        }
+        if (op >= PAGED_DB) {
+            CHECK(db_prepare(db, "SELECT id,n FROM accounts ORDER BY id", &s) == DB_OK);
+            CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 2);
+            CHECK(b->columns[0].integers[0] == 1 && b->columns[1].integers[0] == (expected ? 111 : 150));
+            CHECK(b->columns[0].integers[1] == (expected ? 4 : 3));
+            CHECK(b->columns[1].integers[1] == (expected ? 444 : 301));
+            CHECK(db_next(s, &b) == DB_DONE);
+            db_finalize(s);
+            CHECK(db_prepare(db, "SELECT note FROM receipts", &s) == DB_OK && db_execute(s) == DB_OK);
+            CHECK(db_next(s, &b) == DB_ROW && b->row_count == 1);
+            CHECK(b->columns[0].texts[0].size == (size_t)(expected ? 18000 : 9000));
+            CHECK(b->columns[0].texts[0].data[31] == 0 && b->columns[0].texts[0].data[8999] == 'x');
+            if (expected) CHECK(b->columns[0].texts[0].data[9031] == 0 &&
+                                b->columns[0].texts[0].data[17999] == 'x');
+            db_finalize(s);
+            CHECK(db_close(db) == DB_OK); continue;
+        }
         if (op == BOOTSTRAP) {
             CHECK(sql(db, "BEGIN") == DB_OK && sql(db, "ROLLBACK") == DB_OK);
             CHECK(db_close(db) == DB_OK); continue;
@@ -265,7 +376,7 @@ static int verify(enum operation op, int expected)
         after_state = b->columns[1].integers[0] == 150;
         CHECK(b->columns[1].integers[0] == (after_state ? 150 : 100));
         CHECK(b->columns[0].integers[1] == (after_state ? 3 : 2));
-        CHECK(b->columns[1].integers[1] == (after_state ? 300 : 200));
+        CHECK(b->columns[1].integers[1] == (op >= INDEXED_DB ? 301 : after_state ? 300 : 200));
         CHECK(db_next(s, &b) == DB_DONE); db_finalize(s);
         CHECK(after_state == expected);
         rc = db_prepare(db, "SELECT note FROM receipts", &s);
@@ -275,10 +386,85 @@ static int verify(enum operation op, int expected)
             CHECK(b->columns[0].texts[0].data[31] == 0 && b->columns[0].texts[0].data[8999] == 'x');
             db_finalize(s);
         } else CHECK(rc == DB_NOT_FOUND);
-        if (i == 0) CHECK(db_checkpoint(db) == DB_OK);
+        if (i == 0 && op < INDEXED_DB) CHECK(db_checkpoint(db) == DB_OK);
         CHECK(db_close(db) == DB_OK);
     }
     return 1;
+}
+
+static void private_errors(void)
+{
+    db_t *db, *r;
+    db_stmt_t *s;
+    db_paged_spill_stats_t spill;
+    const db_batch_t *b;
+    int i;
+    char data[16000];
+    CHECK(db_open_paged_writer(NULL, directory, &db) == DB_OK);
+    CHECK(db_set_temp_directory(db, ".") == DB_OK);
+    CHECK(db_set_paged_write_memory(db, 100) == DB_OK);
+    CHECK(sql(db, "BEGIN") == DB_OK);
+    CHECK(sql(db, "UPDATE accounts SET n=111 WHERE id=1") == DB_OK);
+    CHECK(db_set_paged_write_memory(db, 0) == DB_STATE);
+    CHECK(sql(db, "SAVEPOINT a") == DB_OK);
+    CHECK(db_prepare(db, "UPDATE receipts SET note=?", &s) == DB_OK);
+    memset(data, 'd', sizeof(data)); data[9999] = 0;
+    CHECK(db_bind_text(s, 1, data, sizeof(data)) == DB_OK);
+    /* Fail migration after a short write. The original memory prefix survives. */
+    private_fault = 1;
+    CHECK(db_execute(s) == DB_IO && private_fault == 2);
+    private_fault = 0;
+    CHECK(db_paged_spill_stats(db, &spill) && !spill.active_bytes);
+    CHECK(db_execute(s) == DB_OK);
+    CHECK(db_paged_spill_stats(db, &spill) && spill.active_bytes > sizeof(data));
+    CHECK(sql(db, "ROLLBACK TO a") == DB_OK);
+    /* Fail appending to an existing partial block. Undo cannot require I/O. */
+    private_fault = 1;
+    CHECK(db_execute(s) == DB_IO && private_fault == 2);
+    CHECK(sql(db, "ROLLBACK TO a") == DB_OK);
+    private_fault = 5;
+    CHECK(db_execute(s) == DB_OK);
+    db_finalize(s);
+    for (i = 3; i <= 4; i++) {
+        private_reads = 0; private_fault = i;
+        CHECK(sql(db, "COMMIT") == (i == 3 ? DB_IO : DB_CORRUPT));
+        CHECK(private_reads == 3 && db_in_transaction(db));
+        private_fault = 0;
+        CHECK(db_prepare(db, "SELECT note FROM receipts", &s) == DB_OK);
+        CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+        CHECK(b->columns[0].texts[0].size == sizeof(data));
+        CHECK(!memcmp(b->columns[0].texts[0].data, data, sizeof(data)));
+        db_finalize(s);
+    }
+    private_fault = 6;
+    CHECK(sql(db, "COMMIT") == DB_OK && !private_fault);
+    CHECK(db_paged_spill_stats(db, &spill) && !spill.active_bytes && spill.files == 2);
+    /* Fail a home-page write, then pin the recovered generation. An
+     * append after the failure must not reset that reader's WAL map. */
+    target = 1; boundary = 0; action = FAIL_BEFORE; armed = 1;
+    CHECK(db_checkpoint(db) == DB_IO);
+    armed = 0;
+    CHECK(db_open_live_reader(NULL, directory, &r) == DB_OK);
+    CHECK(sql(db, "UPDATE accounts SET n=112 WHERE id=1") == DB_OK);
+    CHECK(db_checkpoint(db) == DB_BUSY);
+    CHECK(db_prepare(r, "SELECT n FROM accounts WHERE id=1", &s) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->columns[0].integers[0] == 111);
+    db_finalize(s);
+    CHECK(db_close(r) == DB_OK);
+    CHECK(db_checkpoint(db) == DB_OK);
+    CHECK(sql(db, "UPDATE accounts SET n=111 WHERE id=1") == DB_OK);
+    CHECK(db_close(db) == DB_OK);
+    db = open_db();
+    CHECK(db_prepare(db, "SELECT note FROM receipts", &s) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    CHECK(b->columns[0].texts[0].size == sizeof(data));
+    CHECK(!memcmp(b->columns[0].texts[0].data, data, sizeof(data)));
+    db_finalize(s);
+    CHECK(db_prepare(db, "SELECT n FROM accounts WHERE id=1", &s) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->columns[0].integers[0] == 111);
+    db_finalize(s);
+    CHECK(db_integrity_check(db) == DB_OK);
+    CHECK(db_close(db) == DB_OK);
 }
 
 static int trial(enum operation op, enum fault how, int which, int total)
@@ -286,7 +472,7 @@ static int trial(enum operation op, enum fault how, int which, int total)
     pid_t pid;
     int status, code, new_state;
     baseline(op);
-    action = how; target = which;
+    action = how; target = which; boundary = 0;
     pid = fork(); CHECK(pid >= 0);
     if (pid == 0) child_run(op);
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status));
@@ -296,9 +482,24 @@ static int trial(enum operation op, enum fault how, int which, int total)
     new_state = how == COUNT || op >= CHECKPOINT_DB;
     /* In this process-exit model the kernel retains a written commit
      * marker. The final two commit operations are marker write and fsync. */
-    if ((op == COMMIT_TX || op == FIRST_COMMIT || op == AUTO_INSERT) && how != COUNT)
+    if ((op == COMMIT_TX || op >= PAGED_DB || op == FIRST_COMMIT || op == AUTO_INSERT) && how != COUNT)
         new_state = which == total || (which == total - 1 && how == STOP_AFTER);
     verify(op, new_state);
+    if (!secondary && op == SPILLED_DB && how == FAIL_BEFORE && which == 1) private_errors();
+    if (op >= INDEXED_DB) {
+        DIR *d;
+        struct dirent *entry;
+        char path[512];
+        d = opendir(directory);
+        CHECK(d != NULL);
+        while ((entry = readdir(d)) != NULL) {
+            if (strncmp(entry->d_name, ".dsadb-index-", 13) &&
+                strncmp(entry->d_name, "dsadb.instance", 14) && strcmp(entry->d_name, "dsadb.idx")) continue;
+            sprintf(path, "live/%s", entry->d_name);
+            CHECK(unlink(path) == 0);
+        }
+        CHECK(closedir(d) == 0);
+    }
     CHECK(unlink("live/dsadb.pages") == 0 && unlink("live/dsadb.wal") == 0);
     CHECK(rmdir("live/dsadb.ready") == 0 && rmdir(directory) == 0);
     return how == COUNT ? code - 100 : 1;
@@ -310,11 +511,13 @@ int main(void)
     int op, how, i, total, cases;
     CHECK(mkdtemp(temp) != NULL && chdir(temp) == 0);
     cases = 0;
-    for (op = BOOTSTRAP; op <= VACUUM_DB; op++) {
-        total = trial((enum operation)op, COUNT, 0, 0);
-        for (i = 1; i <= total; i++)
-            for (how = FAIL_BEFORE; how <= STOP_AFTER; how++)
-                cases += trial((enum operation)op, (enum fault)how, i, total);
+    for (secondary = 0; secondary <= 1; secondary++) {
+        for (op = secondary ? INDEXED_DB : BOOTSTRAP; op <= SPILLED_DB; op++) {
+            total = trial((enum operation)op, COUNT, 0, 0);
+            for (i = 1; i <= total; i++)
+                for (how = FAIL_BEFORE; how <= STOP_AFTER; how++)
+                    cases += trial((enum operation)op, (enum fault)how, i, total);
+        }
     }
     CHECK(chdir("..") == 0 && rmdir(temp) == 0);
     printf("Live bootstrap, commit, checkpoint and vacuum fault cases passed: %d\n", cases);

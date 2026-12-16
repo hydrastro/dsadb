@@ -564,7 +564,7 @@ static db_status_t clone_cell(db_t *db, const db_value_t *source, db_value_t *ta
     return DB_OK;
 }
 
-static db_status_t updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned char *assigned)
+db_status_t db_updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned char *assigned)
 {
     db_value_t values[DB_MAX_COLUMNS];
     db_table_t *t;
@@ -820,7 +820,7 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
             if (!kept) { status = db_alloc_error(stmt->db); break; }
             *kept = edit;
             if (stmt->kind == ST_UPDATE) {
-                status = updated_row(stmt, kept, change->assigned);
+                status = db_updated_row(stmt, kept, change->assigned);
                 if (status != DB_OK) break;
             }
         }
@@ -839,16 +839,64 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
     return status;
 }
 
+/* The same excluded row, assignments, coercions and constraints for
+ * resident and paged conflicts. The caller owns a new image only on
+ * DB_OK. DB_DONE means the conflict predicate declined this row. */
+db_status_t db_upsert_image(db_stmt_t *s, db_change_t *change, db_edit_t *edit, const db_value_t *incoming)
+{
+    db_upsert_set_t *assignment;
+    db_value_t input[2 * DB_MAX_COLUMNS], values[DB_MAX_COLUMNS], predicate;
+    db_column_t *cols;
+    db_status_t status;
+    size_t i, width;
+    width = ds_vec_size(&s->table->columns);
+    cols = (db_column_t *)ds_vec_data(&s->table->columns);
+    edit->after = NULL;
+    memcpy(input, edit->before, width * sizeof(*input));
+    memcpy(input + width, incoming, width * sizeof(*input));
+    if (s->upsert_predicate) {
+        status = db_eval(s, s->upsert_predicate, input, &predicate);
+        if (status != DB_OK) return status;
+        if (predicate.type == DB_NULL || !predicate.u.basic.integer) return DB_DONE;
+    }
+    memcpy(values, edit->before, width * sizeof(*values));
+    for (assignment = s->upsert; assignment; assignment = assignment->next) {
+        status = db_eval(s, assignment->program, input, &values[assignment->dst]);
+        if (status != DB_OK) return status;
+        change->assigned[assignment->dst / 8] |= (unsigned char)(1 << (assignment->dst % 8));
+    }
+    edit->after = (db_value_t *)db_calloc(s->db, width, sizeof(*edit->after));
+    if (!edit->after) return db_alloc_error(s->db);
+    for (i = 0; i < width; i++) {
+        status = db_copy_cell(s->db, &cols[i], &values[i], &edit->after[i]);
+        if (status != DB_OK) goto failed;
+    }
+    if (s->triggers) {
+        status = db_trigger_before_row(s, DB_EVENT_UPDATE, change->assigned, edit->before, edit->after);
+        if (status != DB_OK) goto failed;
+    }
+    if (ds_vec_size(&s->generated)) {
+        status = db_generate(s, edit->after);
+        if (status != DB_OK) goto failed;
+    }
+    if (DB_HAS_CHECKS(s)) {
+        status = db_check_row(s, edit->after);
+        if (status != DB_OK) goto failed;
+    }
+    return DB_OK;
+failed:
+    db_row_destroy(s->db, edit->after, width);
+    edit->after = NULL;
+    return status;
+}
+
 /* Each input row gets a normal INSERT or UPDATE journal record. This
  * preserves input order for repeated keys, recovery and reverse undo. */
 static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *change)
 {
     db_table_t *t;
     db_edit_t edit;
-    db_upsert_set_t *assignment;
-    db_value_t input[2 * DB_MAX_COLUMNS], values[DB_MAX_COLUMNS], predicate;
-    db_column_t *cols;
-    size_t *hit, pos, i, width;
+    size_t *hit, pos, width;
     db_key_t key;
     db_status_t status;
     t = s->table;
@@ -892,42 +940,12 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
     change->kind = ST_UPDATE;
     ds_vec_init(&change->items, sizeof(edit), &s->db->context);
     width = ds_vec_size(&t->columns);
-    cols = (db_column_t *)ds_vec_data(&t->columns);
     edit.position = *hit;
     s->left_id = db_slot(t, *hit)->id;
     status = db_row_load(s->db, t, db_slot(t, edit.position), &edit.before);
     if (status != DB_OK) return status;
-    memcpy(input, edit.before, width * sizeof(*input));
-    memcpy(input + width, *incoming, width * sizeof(*input));
-    if (s->upsert_predicate) {
-        status = db_eval(s, s->upsert_predicate, input, &predicate);
-        if (status != DB_OK) return status;
-        if (predicate.type == DB_NULL || !predicate.u.basic.integer) return DB_DONE;
-    }
-    memcpy(values, edit.before, width * sizeof(*values));
-    for (assignment = s->upsert; assignment; assignment = assignment->next) {
-        status = db_eval(s, assignment->program, input, &values[assignment->dst]);
-        if (status != DB_OK) return status;
-        change->assigned[assignment->dst / 8] |= (unsigned char)(1 << (assignment->dst % 8));
-    }
-    edit.after = (db_value_t *)db_calloc(s->db, width, sizeof(*edit.after));
-    if (!edit.after) return db_alloc_error(s->db);
-    for (i = 0; i < width; i++) {
-        status = db_copy_cell(s->db, &cols[i], &values[i], &edit.after[i]);
-        if (status != DB_OK) { db_row_destroy(s->db, edit.after, width); return status; }
-    }
-    if (s->triggers) {
-        status = db_trigger_before_row(s, DB_EVENT_UPDATE, change->assigned, edit.before, edit.after);
-        if (status != DB_OK) { db_row_destroy(s->db, edit.after, width); return status; }
-    }
-    if (ds_vec_size(&s->generated)) {
-        status = db_generate(s, edit.after);
-        if (status != DB_OK) { db_row_destroy(s->db, edit.after, width); return status; }
-    }
-    if (DB_HAS_CHECKS(s)) {
-        status = db_check_row(s, edit.after);
-        if (status != DB_OK) { db_row_destroy(s->db, edit.after, width); return status; }
-    }
+    status = db_upsert_image(s, change, &edit, *incoming);
+    if (status != DB_OK) return status;
     if (ds_vec_push(&change->items, &edit) != DS_OK) {
         db_row_destroy(s->db, edit.after, width);
         return db_alloc_error(s->db);
@@ -947,6 +965,7 @@ db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending)
     db_change_t *change;
     size_t i, mark;
     db_status_t status;
+    if (s->db->writer) return db_paged_upsert(s, pending);
     mark = ds_vec_size(&s->db->journal);
     status = DB_OK;
     for (i = 0; i < ds_vec_size(pending); i++) {

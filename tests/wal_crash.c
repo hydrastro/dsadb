@@ -96,7 +96,7 @@ static void trial(int phase, ds_fault_crash_t mode, unsigned long seed)
         if (phase >= 5) {
             sql(db, "COMMIT");
             CHECK(ds_wal_store_checkpoint(&wal) == DS_OK);
-            CHECK(db_delta_compact(db, &wal) == DB_OK);
+            CHECK(db_delta_compact(db, &wal, NULL) == DB_OK);
             if (phase == 6) {
                 CHECK(ds_fault_store_set(&volatile_log, fail_sync, NULL) == DS_OK);
                 CHECK(ds_page_store_sync(&wal) == DS_ERR_IO);

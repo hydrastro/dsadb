@@ -339,7 +339,7 @@ const char *db_store_instance(db_t *db)
     dir = db_live_directory(db);
     if (dir < 0) return "";
     if (read_hex_name(dir, INSTANCE_NAME, db->instance)) return db->instance;
-    if (db->read_store) return "";
+    if (db->read_store && !db->writer) return "";
     random_hex(db->instance);
     if (!write_hex_name(dir, INSTANCE_NAME, db->instance)) db->instance[0] = '\0';
     return db->instance;
@@ -372,7 +372,7 @@ const char *db_identity(db_t *db)
     dir = db_live_directory(db);
     if (dir >= 0 && read_identity(dir, db->identity)) return db->identity;
     random_hex(db->identity);
-    if (dir >= 0 && !db->read_store) (void)write_identity(dir, db->identity);
+    if (dir >= 0 && (!db->read_store || db->writer)) (void)write_identity(dir, db->identity);
     return db->identity;
 }
 
@@ -1052,6 +1052,7 @@ db_status_t db_stream_apply(db_t *db, const db_stream_record_t *record)
     db_status_t status;
     if (!db || !record) return DB_ERROR;
     db_clear_error(db);
+    if (db->read_store) return db_fail(db, DB_STATE, 0, "replica apply requires a resident database");
     if (db_check_usable(db) != DB_OK) return db->error.code;
     if (record->serial <= db->stream_serial) return DB_OK;
     if (record->serial != db->stream_serial + 1) {
@@ -1372,6 +1373,7 @@ db_status_t db_recover(db_t *db, const char *archive, const char *target_time, u
     unsigned long seconds, micros;
     if (applied) *applied = 0;
     if (!db) return DB_ERROR;
+    if (db->read_store) return db_fail(db, DB_STATE, 0, "archive recovery requires a resident database");
     seconds = micros = 0;
     if (target_time) {
         status = db_parse_temporal(db, target_time, strlen(target_time), DB_TIMESTAMP_TZ, 0, &at);

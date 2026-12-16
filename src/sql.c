@@ -16101,10 +16101,19 @@ static void transaction_statement(parser_t *p)
             size_t depth;
             depth = 0;
             do {
+                if (depth == 1 && take_keyword(p, "indexed")) {
+                    s->vacuum_indexed = 1;
+                    if (take_keyword(p, "off") || take_keyword(p, "false")) s->vacuum_indexed = 0;
+                    else if (!take_keyword(p, "on") && !take_keyword(p, "true") &&
+                             p->token != TK_COMMA && p->token != TK_RPAREN)
+                        parse_fail(p, DB_SYNTAX, "expected a boolean for INDEXED");
+                    continue;
+                }
                 if (p->token == TK_LPAREN) depth++;
                 else if (p->token == TK_RPAREN) depth--;
                 advance(p);
             } while (p->status == DB_OK && depth && p->token != TK_END);
+            if (depth && p->status == DB_OK) parse_fail(p, DB_SYNTAX, "unclosed VACUUM options");
         }
         while (take_keyword(p, "full") || take_keyword(p, "freeze") || take_keyword(p, "verbose") ||
                take_keyword(p, "analyze") || take_keyword(p, "analyse")) {}

@@ -87,6 +87,42 @@ Or embed it: link `libdsadb` from C ([examples/embedded.c](examples/embedded.c),
 </p>
 
 Build the standalone C library with `nix build .#dsadb-embedded`.
+
+Run `nix run .#benchmark-indexed` to compare [indexed snapshots](docs/indexed-snapshots.md)
+with ordinary paged snapshots. The report includes a plot of reopen time,
+peak engine memory and file size.
+
+Run `nix run .#benchmark-live-index` to compare [live indexed recovery](docs/live-index.md)
+with ordinary replay before and after updates. The report includes both dense
+and shuffled primary keys, verified queries, SVG plots and raw timings.
+
+Run `nix run .#benchmark-paged-writer` to compare [paged writes](docs/paged-writer.md)
+with the resident writer. The offline report plots elapsed time and peak
+memory for the same durable transaction on identical indexed databases.
+
+Run `nix run .#benchmark-paged-spill` to compare commit and rollback for
+[transactions larger than memory](docs/paged-writer.md#transactions-larger-than-the-memory-limit).
+The report separates staging time, completion time, engine memory and temporary writes.
+
+Run `nix run .#benchmark-kv` to compare [integer maps](docs/integer-maps.md)
+with SQL for single and batch reads, put and compare-exchange.
+The report also compares autocommit with [atomic batches](docs/integer-maps.md#atomic-batches)
+and verifies each synchronous write stream on reopen.
+
+Run `nix run .#benchmark-expiry` to compare [deadline-aware reads](docs/integer-maps.md#key-expiry)
+with equivalent SQL and measure ordered cleanup on resident and paged writers.
+
+Run `nix run .#benchmark-ranges` to measure [ordered scans](docs/live-index.md#ordered-scan-benchmark)
+over sequential and shuffled keys. The offline report compares forward
+and reverse reads before and after live updates and deletes.
+
+Run `nix run .#benchmark-live-views` to see how [concurrent paged readers](docs/live-views.md)
+affect the writer. The offline report plots WAL growth and measures update latency,
+deferred checkpoints and the time to drain the WAL after readers close.
+
+On a closed live directory, [`--compact-paged`](docs/paged-writer.md#offline-migration-and-compaction)
+builds the first index or merges committed changes into a fresh base.
+Then use `--database DIR --paged-write` for small writes under a memory limit.
 ## What is in it
 
 | Area | What you get |
@@ -135,6 +171,12 @@ are in [docs/performance.md](docs/performance.md#benchmark-results).
 | [SQL](docs/sql.md) | the language, statement by statement |
 | [Compatibility](docs/compatibility.md) | PostgreSQL's, MySQL's and other engines' SQL, drivers and tools |
 | [Transactions](docs/transactions.md) | isolation levels, schedulers, locks |
+| [Paged writes](docs/paged-writer.md) | small transactional writes to large indexed stores, savepoints and recovery |
+| [Integer maps](docs/integer-maps.md) | C and Python key-value access, ordered scans, range deletion, atomic batches and [UTC expiry](docs/integer-maps.md#key-expiry) over SQL tables |
+| [Live views](docs/live-views.md) | concurrent paged readers, a single paged writer, checkpoint pressure and WAL limits |
+| [Live indexes](docs/live-index.md) | indexed vacuum, offline rebuild, WAL replay and bulk lookups |
+| [Paged secondary keys](docs/paged-secondary.md) | experimental integer equality, sparse edits, paged UNIQUE checks and benchmark |
+| [Indexed snapshots](docs/indexed-snapshots.md) | lazy paged open, B+ tree probes, recovery and benchmark |
 | [Storage](docs/storage.md) | live directories, snapshots, the buffer pool, dumps |
 | [Server](docs/server.md) | the server, replication, backups, monitoring |
 | [Performance](docs/performance.md) | settings, structures, the optimizer, benchmarks |

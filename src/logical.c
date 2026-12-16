@@ -1001,6 +1001,7 @@ db_status_t db_logical_apply(db_t *db, const char *subscription, unsigned long s
     const char *args[2];
     db_status_t status;
     db_error_t error;
+    if (db && db->read_store) return db_fail(db, DB_STATE, 0, "logical apply requires a resident database");
     status = statement(db, "BEGIN");
     if (status != DB_OK) return status;
     r.at = changes;

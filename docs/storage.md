@@ -8,6 +8,9 @@ The sections below were written as each feature landed. Measurements name the ma
 
 ## Stable row IDs and snapshot scans
 
+See the [identity audit](identity.md) for rollback, identity restart, forks,
+physical rewrites and the scope of each identifier.
+
 Use `ROW_ID()` to identify a stored row independently of its primary key.
 Each table assigns IDs in insertion order, starting at one. Updates, primary
 key changes, committed deletes, VACUUM, checkpoint and reopen preserve the
@@ -43,8 +46,11 @@ nix run . -- --paged --database demo.db --memory-stats --scan-stats -e 'SELECT n
 ```
 
 Use `--paged --load FILE` for an exported snapshot. The paged reader supports
-joins, sparse ROW_ID access and aggregation. Open scans and validates the
-history. Writes use the resident open.
+joins, sparse ROW_ID access and aggregation. Ordinary opens scan the
+history. [Indexed snapshots](indexed-snapshots.md) and [live indexes](live-index.md)
+let the reader skip eligible base rows and check their pages on demand.
+Live readers replay changes after the compacted generation. Writes use
+the resident open.
 
 The left input streams. Equality joins on an ordered right primary key can
 probe candidate blocks, including for RIGHT and FULL joins. Other joins keep

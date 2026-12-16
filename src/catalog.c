@@ -240,6 +240,7 @@ db_status_t db_integrity_check(db_t *db)
     if (!db) return DB_ERROR;
     db_clear_error(db);
     status = db_check_usable(db);
+    if (status == DB_OK) status = db_isnap_verify(db);
     cursor = 0;
     while (status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
         table = *(db_table_t **)entry;

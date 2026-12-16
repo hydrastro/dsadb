@@ -11,6 +11,12 @@
 #ifndef DSADB_DEFAULT_SYNCHRONOUS_COMMIT
 #define DSADB_DEFAULT_SYNCHRONOUS_COMMIT 1
 #endif
+#ifndef DSADB_DEFAULT_PAGED_SECONDARY
+#define DSADB_DEFAULT_PAGED_SECONDARY 0
+#endif
+#ifndef DSADB_DEFAULT_PAGED_WAL_PAGES
+#define DSADB_DEFAULT_PAGED_WAL_PAGES 0
+#endif
 #ifndef DSADB_DEFAULT_CHECKPOINT_PAGES
 #define DSADB_DEFAULT_CHECKPOINT_PAGES 1024
 #endif
@@ -257,7 +263,12 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "with a buffer pool: percent of memory_limit past which rows leave memory for the heap file before the "
       "next statement", NULL },
     { "row_eviction_target", SETTING_INT, 0, 100, DSADB_DEFAULT_EVICTION_TARGET,
-      "with a buffer pool: percent of memory_limit that evicting rows brings memory back under", NULL }
+      "with a buffer pool: percent of memory_limit that evicting rows brings memory back under", NULL },
+    { "paged_wal_pages", SETTING_INT, 0, 1L << 30, DSADB_DEFAULT_PAGED_WAL_PAGES,
+      "maximum 4096-byte log pages for a paged writer including two headers. "
+      "A pinned checkpoint can make COMMIT return BUSY. Zero disables the limit", NULL },
+    { "paged_secondary", SETTING_BOOL, 0, 1, DSADB_DEFAULT_PAGED_SECONDARY,
+      "build v2 indexed images and enable supported integer secondary reads and paged writes", NULL }
 };
 
 static int spec_kind(int kind)
@@ -362,6 +373,7 @@ const char *db_setting_type(int which)
 const char *db_setting_category(int which)
 {
     switch (which) {
+    case DB_SETTING_PAGED_WAL_PAGES:
     case DB_SETTING_SYNCHRONOUS_COMMIT: case DB_SETTING_CHECKPOINT_PAGES: case DB_SETTING_WAL_WRITER_DELAY:
         return "Write-Ahead Log";
     case DB_SETTING_STATEMENT_TIMEOUT: case DB_SETTING_DEFAULT_ISOLATION:
@@ -370,6 +382,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_CONCURRENCY_CONTROL: case DB_SETTING_DEADLOCK_POLICY: case DB_SETTING_LOCK_TIMEOUT:
     case DB_SETTING_SERIALIZABLE_ISOLATION: case DB_SETTING_PRED_LOCKS: case DB_SETTING_PRED_LOCK_MAP:
         return "Lock Management";
+    case DB_SETTING_PAGED_SECONDARY:
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:
     case DB_SETTING_DISTINCT_MAP:
         return "Query Tuning / Planner Method Configuration";

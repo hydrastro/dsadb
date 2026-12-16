@@ -390,6 +390,7 @@ typedef struct db_index {
     db_index_chains_t chains;
     db_index_options_t options;    /* Its structures: map, order and method. */
     struct db_index_order *order;  /* The first column's values in order, once a range wanted them. */
+    struct db_index_space *space; /* Optional dsa R-tree, discarded on mutation. */
     struct db_index_text *text;    /* Its tsvectors inverted, once a text search wanted them (fts.c). */
     unsigned long stat_scans;      /* pg_stat_user_indexes: its probes and range reads. */
     double stat_last_scan;
@@ -1759,6 +1760,8 @@ enum {
     DB_SETTING_BUFFER_REPLACEMENT,
     DB_SETTING_EVICTION_THRESHOLD,
     DB_SETTING_EVICTION_TARGET,
+    DB_SETTING_PAGED_WAL_PAGES,
+    DB_SETTING_PAGED_SECONDARY,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -1847,6 +1850,8 @@ struct db {
     size_t mark_free;
     struct db_live *live;
     struct ds_page_store *read_store;
+    struct db_paged_writer *writer;
+    struct db_isnap *live_index;     /* Derived tree during compaction or paged replay. */
     /* Decoded blocks of page-backed tables, newest first, charged to the
      * budget and kept below a quarter of the memory limit when unpinned. */
     struct db_disk_block *block_newest, *block_oldest;
@@ -2149,6 +2154,7 @@ struct db_stmt {
     db_t *db;
     db_kind_t kind;
     db_state_t state;
+    int vacuum_indexed;
     int uses_clock;
     int uses_sample;               /* Draw a TABLESAMPLE seed per execution. */
     int binding_types_valid, values_query, existence_only;
@@ -2254,6 +2260,8 @@ struct db_stmt {
     db_expr_t *lookup, *lower_id, *upper_id;
     int lower_open, upper_open, symmetric_range;
     db_expr_t *page_key_lower, *page_key_upper;
+    db_expr_t *page_secondary;     /* An equality bound, re-read each execution. */
+    size_t page_secondary_column;
     db_value_t page_lo_value, page_hi_value;
     unsigned char page_columns[DB_MAX_COLUMNS];
     int page_lo_open, page_hi_open, page_key_symmetric;
@@ -2501,6 +2509,8 @@ struct db_stmt {
     int range_index_decides;       /* The WHERE is those bounds and nothing else. */
     db_expr_t *range_in;           /* Or col IN (values): a point range for each, */
     db_expr_t *range_like;         /* or col LIKE 'prefix...': the prefix's range, */
+    db_index_t *filter_text_index; /* Additional @@ probe beside a scalar range. */
+    db_expr_t *filter_text;
     db_expr_t *range_text;         /* or col @@ query: a text index's candidates. */
     db_program_t *text_query_program;
     char *like_bounds;             /* The prefix and its successor, for one run. */
@@ -2993,6 +3003,8 @@ db_status_t db_fetch_select(db_stmt_t *stmt);
 void db_drop_join_hashes(db_stmt_t *stmt);
 db_status_t db_check_assignments(db_stmt_t *stmt);
 db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending);
+db_status_t db_upsert_image(db_stmt_t *s, db_change_t *change, db_edit_t *edit, const db_value_t *incoming);
+db_status_t db_paged_upsert(db_stmt_t *s, ds_vec_t *pending);
 db_status_t db_check_row(db_stmt_t *s, const db_value_t *row);
 db_status_t db_convert_value(db_stmt_t *scratch, const db_column_t *to, const db_value_t *from, db_value_t *out);
 db_status_t db_convert_allowed(db_stmt_t *scratch, int from, const db_column_t *to);
@@ -3644,12 +3656,43 @@ db_status_t db_hold_text_bump(db_t *db, db_value_t *cells, size_t width, db_text
                               char **cursor, size_t *room, size_t *bytes);
 void db_free_text(db_t *db, db_text_block_t **owner);
 void db_rewind_text(db_stmt_t *s);
-size_t db_disk_boundary(db_table_t *table, const db_value_t *bound, int upper, int open);
+size_t db_disk_boundary(db_t *db, db_table_t *table, const db_value_t *bound, int upper, int open);
 db_status_t db_disk_key_extreme(db_stmt_t *s, int last, db_value_t *out);
 int db_disk_edge_id(db_table_t *table, int last, unsigned long *id);
 int db_disk_keys_ordered(const db_table_t *table);
 size_t db_disk_key_block(db_table_t *table, const db_value_t *key);
 void db_disk_key_window(db_stmt_t *s);
+int db_disk_indexed(const db_table_t *table);
+int db_disk_secondary(const db_table_t *table, size_t column);
+db_status_t db_disk_seek_secondary(db_stmt_t *s, const db_value_t *value);
+db_status_t db_disk_probe_id(db_stmt_t *s, const db_value_t *value, size_t *id);
+/* Optional visibility filter for a verified TIMESTAMP(6) column.
+ * A caller may copy a single key's deadline while the row is pinned. */
+typedef struct db_kv_visibility {
+    db_value_t now;
+    size_t column;
+    db_value_t *deadline;
+} db_kv_visibility_t;
+int db_kv_visible_row(const db_value_t *row, const db_kv_visibility_t *visibility);
+db_status_t db_lookup_visible(db_stmt_t *s, const long *keys, size_t count,
+                              db_integer_hit_t *out, const db_kv_visibility_t *visibility);
+db_status_t db_disk_integer_hit(db_stmt_t *s, long key, db_integer_hit_t *out,
+                                const db_kv_visibility_t *visibility, size_t count);
+int db_paged_allowed(const db_stmt_t *s);
+db_status_t db_paged_enable(db_t *db);
+void db_paged_close(db_t *db);
+db_status_t db_paged_validate(db_stmt_t *s);
+db_status_t db_paged_commit(db_t *db);
+size_t db_paged_pending(const db_t *db);
+void db_paged_undo(db_t *db, size_t count);
+db_status_t db_paged_check_uniques(db_stmt_t *s, ds_vec_t *items);
+db_status_t db_paged_insert(db_stmt_t *s, ds_vec_t *pending);
+db_status_t db_paged_conflict(db_stmt_t *s, const db_value_t *row, int *found);
+db_status_t db_paged_mutate(db_stmt_t *s);
+db_status_t db_updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned char *assigned);
+void db_live_index_restore(db_t *db, const db_live_index_stats_t *stats);
+db_status_t db_disk_seek_point(db_stmt_t *s, const db_value_t *id);
+db_status_t db_isnap_verify(db_t *db);
 size_t db_disk_slots(const db_table_t *table);
 db_status_t db_disk_join_next(db_stmt_t *s, db_join_t *join, size_t block,
                               const db_value_t **row, size_t *slot);
@@ -3691,6 +3734,7 @@ db_status_t db_check_overlaps(db_t *db, size_t mark);
 int db_has_primary(const db_table_t *t);
 void db_primary_name(const db_table_t *t, char *out);
 void db_unique_destroy(db_t *db, db_table_t *t);
+db_status_t db_unique_violation(db_t *db, const db_unique_t *u);
 db_status_t db_unique_check(db_t *db, db_table_t *t, ds_vec_t *pending, int skip);
 db_status_t db_unique_reserve(db_t *db, db_table_t *t, size_t extra);
 void db_unique_publish(db_table_t *t, const db_value_t *row, size_t position);

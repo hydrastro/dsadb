@@ -12,10 +12,12 @@ make -C "$dsa_source" -j"${JOBS:-2}" BUILD_DIR=build/asan \
 make -j"${JOBS:-2}" BUILD_DIR=build/asan DSA_DIR="$dsa_source" \
     DSA_LIBS="$dsa_source/build/asan/libdsa.a -lm" \
     CFLAGS="$sanitizer_flags" LDFLAGS='-fsanitize=address,undefined' \
-    all check-headers build/asan/test-sort-io build/asan/test-db build/asan/test-snapshot-io build/asan/test-live-io build/asan/test-wal-crash build/asan/embedded build/asan/test-sqlcli
+    all check-headers build/asan/test-postings build/asan/test-sort-io build/asan/test-db build/asan/test-kv build/asan/test-snapshot-io build/asan/test-live-io build/asan/test-wal-crash build/asan/embedded build/asan/test-sqlcli
 export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=1:halt_on_error=1}
 export UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
 ./build/asan/test-db
+./build/asan/test-kv
+./build/asan/test-postings
 ./build/asan/test-sort-io
 ./build/asan/test-snapshot-io
 ./build/asan/test-live-io
@@ -41,6 +43,7 @@ make -j"${JOBS:-2}" BUILD_DIR=build/asan DSA_DIR="$dsa_source" \
     CFLAGS="$sanitizer_flags" LDFLAGS='-fsanitize=address,undefined' python
 module=$(ls "$project"/build/asan/python/dsadb*.so)
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/python_module.py "$module" "$project/build/asan/dsadb"
+LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/paged_secondary.py "$project/build/asan/dsadb" "$module"
 (cd tests && LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" fast_paths.py "$project/build/asan/libdsadb.so" "$module" "$project/build/asan/dsadb")
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/syntax_extras.py "$module" "$project/build/asan/dsadb"
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/sqlstate.py "$module" "$project/build/asan/dsadb"
@@ -75,6 +78,12 @@ LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-nam
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/joined_writes.py "$module" 40
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/dialects.py "$module" 80
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/vectors.py "$module" 20
+LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/indexed_snapshot.py "$project/build/asan/dsadb" "$module"
+LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/live_index.py "$project/build/asan/dsadb" "$module"
+LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/paged_writer.py "$project/build/asan/dsadb" "$module"
+LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/paged_spill.py "$project/build/asan/dsadb" "$module"
+LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/live_views.py "$project/build/asan/dsadb" "$module"
+LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/kv.py "$module"
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/copy_files.py "$module" 40
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/mysql_compat.py "$module" "$project/build/asan/dsadb"
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/fts.py "$module"

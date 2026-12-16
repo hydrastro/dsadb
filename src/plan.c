@@ -2351,7 +2351,8 @@ static db_status_t bind_join_condition(db_stmt_t *s, size_t i)
     if (join->table->disk) {
         s->transient_rows = 1;
         join->page_probe = join->probe != DB_NONE && join->hash_column == DB_NONE &&
-                           db_disk_keys_ordered(join->table);
+                           (db_disk_keys_ordered(join->table) || (db_disk_indexed(join->table) &&
+                            join->kind != JOIN_FULL && join->kind != JOIN_RIGHT));
     }
     return DB_OK;
 }
@@ -2749,6 +2750,16 @@ static db_status_t describe_plan(db_stmt_t *s)
     if (s->key_range) access = "ADAPTIVE PRIMARY KEY RANGE";
     if (s->table && s->table->disk && (s->page_key_lower || s->page_key_upper))
         access = "PAGE RANGE USING PRIMARY KEY";
+    if (db_disk_indexed(s->table)) {
+        if (s->probe_list) access = s->probe_row_id ? "PAGED B+ TREE ROW ID MULTI-PROBE" :
+                                                      "PAGED B+ TREE PRIMARY KEY MULTI-PROBE";
+        else if (s->lookup && s->lookup_row_id) access = "PAGED B+ TREE USING ROW ID";
+        else if (s->page_secondary) access = "PAGED B+ TREE USING SECONDARY KEY";
+        else if (s->page_key_lower && s->page_key_lower == s->page_key_upper)
+            access = "PAGED B+ TREE USING PRIMARY KEY";
+        else if (s->key_order_plan > 0 && !s->percent) access = "PAGED B+ TREE IN PRIMARY KEY ORDER";
+        else if (s->key_order_plan < 0 && !s->percent) access = "PAGED B+ TREE IN REVERSE PRIMARY KEY ORDER";
+    }
     if (s->probe_query) {
         if (s->table->disk)
             access = s->probe_row_id ? "ADAPTIVE PAGE ROW ID SUBQUERY" : "ADAPTIVE PAGE PRIMARY KEY SUBQUERY";
@@ -3064,7 +3075,7 @@ static db_status_t plan_membership(db_stmt_t *s, db_expr_t *expr)
     if (!membership_list(expr) && expr->op != OP_OR && expr->op != OP_ROW_ANY) return DB_OK;
     pk = s->table->primary;
     for (row_id = 0; row_id <= 1; row_id++) {
-        if (!row_id && (pk == DB_NONE || (s->table->disk && !db_disk_keys_ordered(s->table)))) continue;
+        if (!row_id && (pk == DB_NONE || (s->table->disk && !db_disk_keys_ordered(s->table) && !db_disk_indexed(s->table)))) continue;
         n = 0;
         residual = 0;
         if (collect_probe_keys(expr, pk, row_id, NULL, &n, &residual) && n) break;
@@ -3110,7 +3121,7 @@ static void plan_query_probes(db_stmt_t *s, db_expr_t *expr)
     } else return;
     if (column->op == OP_ROW_ID && column->index == 0) s->probe_row_id = 1;
     else if (column->op != OP_COLUMN || column->index != s->table->primary ||
-             (s->table->disk && !db_disk_keys_ordered(s->table))) return;
+             (s->table->disk && !db_disk_keys_ordered(s->table) && !db_disk_indexed(s->table))) return;
     s->probe_query = query;
 }
 
@@ -3836,8 +3847,9 @@ static void plan_key_order(db_stmt_t *s)
     key = (db_order_t *)ds_vec_at(&s->order, 0);
     ins = single_instruction(order_program(s, key));
     if (!ins || ins->op != OP_COLUMN || ins->index != s->table->primary) return;
-    /* A paged table is read forward, block by block in key order. */
-    if (s->table->disk && (key->descending || !db_disk_keys_ordered(s->table))) return;
+    /* Live trees also have a predecessor directory for descending top-N. */
+    if (s->table->disk && ((key->descending && !(s->db->live_index && db_disk_indexed(s->table))) ||
+        (!db_disk_keys_ordered(s->table) && !db_disk_indexed(s->table)))) return;
     s->key_order_plan = key->descending ? -1 : 1;
 }
 
@@ -3949,10 +3961,62 @@ static int plan_block_counts(db_stmt_t *s)
     return 1;
 }
 
+/* One indexed integer equality in a conjunction. Keep the whole filter
+ * for mixed types, residual terms and executions that use the scan. */
+static void secondary_term(db_stmt_t *s, db_expr_t *expr)
+{
+    db_expr_t *column, *bound;
+    if (expr->op == OP_AND) {
+        secondary_term(s, expr->left);
+        if (!s->page_secondary) secondary_term(s, expr->right);
+        return;
+    }
+    if (expr->op != OP_EQ) return;
+    column = expr->left;
+    bound = expr->right;
+    if (column->op != OP_COLUMN) { column = expr->right; bound = expr->left; }
+    if (column->op != OP_COLUMN || (bound->op != OP_LITERAL && bound->op != OP_PARAM) ||
+        (bound->op == OP_LITERAL && bound->value.type != DB_INTEGER) ||
+        !db_disk_secondary(s->table, column->index)) return;
+    s->page_secondary = bound;
+    s->page_secondary_column = column->index;
+}
+
+static void plan_paged_secondary(db_stmt_t *s)
+{
+    if (!s->db->settings[DB_SETTING_PAGED_SECONDARY] || !db_disk_indexed(s->table) ||
+        !s->where || s->kind != ST_SELECT || s->info || s->series || s->left_derived ||
+        s->sample_filter || ds_vec_size(&s->joins) || s->compound || s->lock_mode ||
+        s->key_order_plan || s->id_order < 0 || s->lookup || s->lower_id || s->upper_id ||
+        s->probe_list || s->probe_query || s->page_key_lower || s->page_key_upper ||
+        s->count_blocks || db_rls_present(s->db)) return;
+    secondary_term(s, s->where);
+}
+
 static db_status_t plan_point_projection(db_stmt_t *s)
 {
     size_t i,n;
     db_projection_t *projections;
+    /* Paged SQL execution has its own cursor. Only mark an exact,
+     * unfiltered integer probe eligible for the bulk API. Do not select
+     * the resident single-row executor by setting point_columns. */
+    if (db_disk_indexed(s->table)) {
+        db_expr_t *key, *expr;
+        db_column_t *column;
+        if (s->kind != ST_SELECT || s->profile || s->info || s->series || s->explain_only ||
+            s->grouped || s->distinct || s->lock_mode || s->windowed || s->qualify || s->compound ||
+            s->with_ties || s->percent || ds_vec_size(&s->joins) || ds_vec_size(&s->order) ||
+            !s->where || (s->where->op != OP_EQ && s->where->op != OP_NOT_DISTINCT) ||
+            ds_vec_size(&s->projections) != 1 || db_parameter_count(s) != 1) return DB_OK;
+        key = s->lookup_row_id ? s->lookup :
+              (s->page_key_lower == s->page_key_upper ? s->page_key_lower : NULL);
+        if (!key || key->op != OP_PARAM) return DB_OK;
+        expr = ((db_projection_t *)ds_vec_at(&s->projections, 0))->expr;
+        if (expr->op != OP_COLUMN || expr->index >= ds_vec_size(&s->table->columns)) return DB_OK;
+        column = (db_column_t *)ds_vec_at(&s->table->columns, expr->index);
+        s->integer_point_api = column->type == DB_INTEGER;
+        return DB_OK;
+    }
     if (s->kind != ST_SELECT || !s->lookup || s->lookup_program || s->table->disk || s->info || s->series ||
         s->explain_only || s->grouped || s->distinct || s->lock_mode || ds_vec_size(&s->joins) ||
         ds_vec_size(&s->order) || (s->where->op != OP_EQ && s->where->op != OP_NOT_DISTINCT))
@@ -3968,7 +4032,8 @@ static db_status_t plan_point_projection(db_stmt_t *s)
     if (n == 1 && s->point_columns[0] != DB_NONE && s->lookup->op == OP_PARAM && db_parameter_count(s) == 1) {
         db_column_t *col;
         col = (db_column_t *)ds_vec_at(&s->table->columns, s->point_columns[0]);
-        s->integer_point_api = !s->profile && col->type == DB_INTEGER;
+        s->integer_point_api = !s->profile && !s->windowed && !s->qualify && !s->compound &&
+                               !s->percent && !s->with_ties && col->type == DB_INTEGER;
     }
     return DB_OK;
 }
@@ -5267,6 +5332,7 @@ db_status_t db_compile(db_stmt_t *s)
     plan_key_order(s);
     plan_index_order(s);
     plan_index_extremes(s);
+    plan_paged_secondary(s);
     status=plan_point_projection(s);
     if (status!=DB_OK) return status;
     if (s->transient_rows && !s->sort_memory && !s->group_input && (s->grouped || s->distinct)) {

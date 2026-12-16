@@ -11,8 +11,8 @@ ROLLBACK leaves the later commits in place; two snapshots of different
 ages each see their own; a session freed with its snapshot open; a
 schema change waits for the snapshot's transaction; SERIALIZABLE runs
 beside the others, or keeps the database under serializable_isolation =
-exclusive; a write to a table foreign keys involve, after commits to
-such tables, fails with 40001.
+exclusive; a reference to a parent removed since the
+snapshot fails with 40001. See snapshot_fk.py for unrelated writes.
 
 Then random rounds: sessions under REPEATABLE READ or READ COMMITTED
 move amounts between accounts and count their commits. A REPEATABLE READ
@@ -173,7 +173,7 @@ def fixed(engine):
     r.fails(b, "UPDATE acct SET v = 0 WHERE id = 1", "55P03")      # exclusive holds the database
     r.q(a, "COMMIT")
     r.q(a, "RESET serializable_isolation")
-    # Foreign keys: a write after commits to such tables fails.
+    # Foreign keys: the parent disappeared after this snapshot.
     db.use(None)
     db.run("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
     db.run("CREATE TABLE child (id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent (id))")

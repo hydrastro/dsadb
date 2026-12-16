@@ -21,7 +21,8 @@ with `-DDSADB_DEFAULT_<NAME>=value` (a structure's as a string:
 | --- | --- | --- |
 | `synchronous_commit` | on | off: a commit returns once its log is written, synced at the next checkpoint, synchronous commit or close, or once the last sync is `wal_writer_delay` old: a system crash can lose those commits, never consistency (a killed process loses none) |
 | `wal_writer_delay` | 200 | milliseconds: with synchronous_commit off, the most a crash can lose of an active database's commits |
-| `checkpoint_pages` | 1024 | a live database checkpoints after a commit once its log holds this many 4 KB pages; 0 only on CHECKPOINT |
+| `checkpoint_pages` | 1024 | try a checkpoint after a commit once its log holds this many 4 KiB pages. Zero disables this trigger |
+| `paged_wal_pages` | 0 | optional [paged writer limit](live-views.md#checkpoint-pressure-and-retries) in 4 KiB WAL pages including two metadata pages. Zero disables this limit |
 | `statement_timeout` | 0 | milliseconds of processor time a statement may run before it is cancelled (57014); 0: no limit |
 | `columnar_scans` | on | off: aggregate queries read rows, never the [column mirrors](#column-mirrors-aggregates-a-column-at-a-time) |
 | `track_statements` | off (a server: on) | on: pg_stat_statements counts each statement an application prepares |
@@ -479,8 +480,10 @@ and a blocking system call can run past the deadline.
 
 ## Prepared integer point reads
 
-Prepare a resident query such as `SELECT balance FROM accounts WHERE id=?`
-with an INTEGER result column and an INTEGER or BIGINT primary key.
+Prepare a query such as `SELECT balance FROM accounts WHERE id=?`
+with an INTEGER result column. Resident tables support INTEGER and BIGINT
+primary keys. [Indexed snapshots](indexed-snapshots.md) and
+[live indexed readers](live-index.md) support INTEGER primary keys.
 `db_lookup_integer` reads one result. `db_lookup_integers` accepts a caller's
 array of INTEGER keys and writes one result per input position, including
 duplicates. Both also accept `WHERE ROW_ID()=?`.

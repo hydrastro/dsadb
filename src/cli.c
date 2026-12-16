@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -221,7 +222,7 @@ static int run_statement(db_t *db, const char *sql, int show_stats, query_timeou
     } while (db_next_result(stmt) == DB_OK);
     if (show_stats & 1) print_sort_stats(stmt);
     if (show_stats & 2) print_join_stats(stmt);
-    if ((show_stats & 4) && db_column_count(stmt)) {
+    if ((show_stats & 4) && (db_column_count(stmt) || (db_paged_write_stats(db, NULL) && db_changes(stmt)))) {
         db_page_scan_stats_t stats;
         db_page_scan_stats(stmt, &stats);
         fprintf(stderr, "page_ranges=%lu base_rows=%lu replacements=%lu page_reads=%lu\n",
@@ -657,7 +658,14 @@ static void usage(FILE *out)
         "\nThe database:\n",
         "  --database DIR    a live database in DIR (as DIR alone)\n",
         "  --load FILE       start from a snapshot; --save FILE writes one at the end\n",
+        "  --save-indexed FILE  write a snapshot with an embedded primary key index\n",
         "  --paged           read only, pages read as needed (with --database or --load)\n",
+        "  --paged-write     write to an indexed live database as pages are needed\n",
+        "     --write-memory BYTES  --write-spill-limit BYTES\n",
+        "  --vacuum-indexed  compact a live database and build an index after SQL\n",
+        "  --rebuild-live-index  rebuild a closed database's index from a compacted base\n",
+        "  --compact-paged   compact a closed live database and build a new index\n",
+        "                    both offline builds accept --set paged_secondary=on|off\n",
         "  --memory-limit BYTES  --buffer-pool BYTES  --sort-memory BYTES  --temp-dir DIR\n",
         "  --set NAME=VALUE  an engine setting, as SET does it\n",
         "  --timeout-ms MS   each statement's time limit\n",
@@ -691,13 +699,13 @@ int main(int argc, char **argv)
     const char *argument;
     const char *load_path, *save_path, *directory;
     db_status_t status;
-    size_t sort_memory;
+    size_t sort_memory, write_memory, spill_limit;
     db_config_t config;
     query_timeout_t timeout;
     db_memory_stats_t memory;
     const char *visit_path, *visit_table;
-    int memory_set, show_memory, paged, integrity, dump;
-    int ok, i, sort_set, show_stats;
+    int memory_set, show_memory, paged, integrity, dump, indexed, vacuum_indexed, rebuild_index;
+    int ok, i, sort_set, show_stats, write_set, spill_set;
     const char *temp_directory;
     const char *setting[16];
     size_t settings;
@@ -737,6 +745,9 @@ int main(int argc, char **argv)
     visit_path = visit_table = NULL;
     temp_directory = NULL; show_stats = 0;
     sort_set = 0; sort_memory = 0;
+    write_set = 0; write_memory = 0;
+    spill_set = 0; spill_limit = 0;
+    indexed = vacuum_indexed = rebuild_index = 0;
     argument = load_path = save_path = directory = NULL;
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
         puts("dsadb " DB_VERSION " (C89; snapshot format 1)"); return EXIT_SUCCESS;
@@ -816,10 +827,14 @@ int main(int argc, char **argv)
         if (i + 1 < argc && (!strcmp(argv[i], "-d") || !strcmp(argv[i], "--dbname"))) { shell.dbname = argv[++i]; continue; }
         if (i + 1 < argc && !strcmp(argv[i], "--connect")) { shell.conninfo = argv[++i]; continue; }
         if (strcmp(argv[i], "--sort-stats") == 0) { show_stats |= 1; continue; }
+        if (!strcmp(argv[i], "--rebuild-live-index") && !rebuild_index) { rebuild_index = 1; continue; }
+        if (!strcmp(argv[i], "--compact-paged") && !rebuild_index) { rebuild_index = 2; continue; }
+        if (!strcmp(argv[i], "--vacuum-indexed")) { vacuum_indexed = 1; continue; }
         if (!strcmp(argv[i], "--integrity-check")) { integrity = 1; continue; }
         if (!strcmp(argv[i], "--dump")) { dump = 1; continue; }
         if (!strcmp(argv[i], "--scan-stats")) { show_stats |= 4; continue; }
         if (strcmp(argv[i], "--join-stats") == 0) { show_stats |= 2; continue; }
+        if (!strcmp(argv[i], "--paged-write") && !paged) { paged = 2; continue; }
         if (!strcmp(argv[i], "--paged") && !paged) { paged = 1; continue; }
         if (!strcmp(argv[i], "--memory-stats")) { show_memory = 1; continue; }
         if (!strcmp(argv[i], "--serve")) { serving = 1; continue; }
@@ -838,6 +853,10 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--database") == 0 && directory == NULL) directory = argv[++i];
         else if (strcmp(argv[i], "--load") == 0 && load_path == NULL) load_path = argv[++i];
         else if (strcmp(argv[i], "--save") == 0 && save_path == NULL) save_path = argv[++i];
+        else if (!strcmp(argv[i], "--save-indexed") && !save_path) {
+            indexed = 1;
+            save_path = argv[++i];
+        }
         else if (strcmp(argv[i], "--temp-dir") == 0 && !temp_directory) temp_directory = argv[++i];
         else if (!strcmp(argv[i], "--host")) serve.host = argv[++i];
         else if (!strcmp(argv[i], "--port")) {
@@ -914,6 +933,14 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--set") && settings < sizeof(setting) / sizeof(setting[0]) &&
                  strchr(argv[i + 1], '=')) setting[settings++] = argv[++i];
+        else if (!strcmp(argv[i], "--write-spill-limit") && !spill_set) {
+            if (!parse_size(argv[++i], &spill_limit)) goto usage;
+            spill_set = 1;
+        }
+        else if (!strcmp(argv[i], "--write-memory") && !write_set) {
+            if (!parse_size(argv[++i], &write_memory)) goto usage;
+            write_set = 1;
+        }
         else if (strcmp(argv[i], "--sort-memory") == 0 && !sort_set) {
             if (!parse_bytes(argv[++i], &sort_memory)) goto usage;
             sort_set = 1;
@@ -941,14 +968,57 @@ int main(int argc, char **argv)
     if (shell.conninfo || shell.host || shell.port || shell.user || shell.dbname || shell.password_prompt) {
         /* The shell, connected to a server: no database here. */
         if (directory || load_path || save_path || serving || paged || dump || integrity || visit_path || argument ||
-            base_backup_dir || recover_from || rewind_from || serve.replica_of)
+            base_backup_dir || recover_from || rewind_from || serve.replica_of ||
+            vacuum_indexed || rebuild_index || write_set || spill_set)
             goto usage;
         shell.interactive = !shell.command_count && !shell.file_count && isatty(STDIN_FILENO);
         return shell_main(&shell);
     }
     if (shell.command_count || shell.file_count) shell_wanted = 1;
+    if ((write_set || spill_set) && paged != 2) goto usage;
+    if (paged && (recover_from || base_backup_dir || rewind_from || serving || serve.replica_of)) goto usage;
+    if (paged == 2 && (!directory || load_path || save_path || dump)) goto usage;
+    if (vacuum_indexed && (!directory || paged || serving || base_backup_dir || rewind_from || recover_from))
+        goto usage;
+    if (indexed && (serving || base_backup_dir || rewind_from || (recover_from && !argument))) goto usage;
+    if (rebuild_index) {
+        if (!directory || serving || shell_wanted || visit_path || vacuum_indexed || base_backup_dir || rewind_from ||
+            recover_from || serve.replica_of || target_time || target_serial || target_exclusive ||
+            paged || argument || load_path || save_path || sort_set || temp_directory ||
+            show_stats || integrity || dump || timeout.milliseconds || (show_memory && rebuild_index == 1)) goto usage;
+        /* Validate every argument before opening or modifying the store. */
+        for (i = 0; i < (int)settings; i++) {
+            const char *value;
+            if (strncasecmp(setting[i], "paged_secondary=", 16)) goto usage;
+            value = setting[i] + 16;
+            if (!strcasecmp(value, "on") || !strcasecmp(value, "true") ||
+                !strcasecmp(value, "yes") || !strcmp(value, "1")) config.paged_secondary = 1;
+            else if (!strcasecmp(value, "off") || !strcasecmp(value, "false") ||
+                     !strcasecmp(value, "no") || !strcmp(value, "0")) config.paged_secondary = 0;
+            else goto usage;
+        }
+        if (rebuild_index == 2) {
+            db_paged_compact_stats_t stats;
+            status = db_compact_paged(&config, directory, archive_dir, &stats);
+            if (show_memory && stats.memory.limit) print_memory(&stats.memory);
+            if (status != DB_OK) {
+                fprintf(stderr, "%s: cannot compact paged database %s. Check the recovered generation and index.\n",
+                        db_status_name(status), directory);
+                return EXIT_FAILURE;
+            }
+            fprintf(stderr, "pages_before=%lu pages_after=%lu serial_before=%lu serial_after=%lu "
+                    "segments=%lu changed_slots=%lu indexed_before=%d\n", stats.pages_before, stats.pages_after,
+                    stats.serial_before, stats.serial_after, stats.segments, stats.changed_slots, stats.indexed_before);
+            return EXIT_SUCCESS;
+        }
+        status = db_rebuild_live_index(&config, directory);
+        if (status != DB_OK)
+            fprintf(stderr, "%s: cannot rebuild live index for %s%s\n", db_status_name(status), directory,
+                    status == DB_STATE ? " (requires an existing VACUUM image)" : "");
+        return status == DB_OK ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     if (visit_path) {
-        if (timeout.milliseconds || integrity || dump || paged || argument || directory || load_path || save_path || sort_set || temp_directory || show_stats || settings)
+        if (vacuum_indexed || timeout.milliseconds || integrity || dump || paged || argument || directory || load_path || save_path || sort_set || temp_directory || show_stats || settings)
             goto usage;
         if (!visit_table) puts("table\tcolumns\trows");
         status = db_visit_snapshot_stats(&config, visit_path, visit_table,
@@ -1004,7 +1074,8 @@ int main(int argc, char **argv)
     if ((recover_from || target_time || target_serial || target_exclusive) && (!directory || !recover_from))
         goto usage;
     /* A terminal with nothing else to do: the shell. */
-    if (!argument && !integrity && !dump && !serving && isatty(STDIN_FILENO)) shell_wanted = 1;
+    if (!argument && !integrity && !dump && !vacuum_indexed && !serving && isatty(STDIN_FILENO)) shell_wanted = 1;
+    if (shell_wanted && (argument || serving)) goto usage;
     if ((serving || shell_wanted) && !memory_set) {
         /* A server's database, or the shell's, may use half the machine's memory. */
         long pages, size;
@@ -1018,7 +1089,8 @@ int main(int argc, char **argv)
     }
     if (paged) {
         if ((!directory && !load_path) || (directory && load_path) || save_path) goto usage;
-        status = directory ? db_open_live_reader(&config, directory, &db) :
+        status = paged == 2 ? db_open_paged_writer(&config, directory, &db) :
+                 directory ? db_open_live_reader(&config, directory, &db) :
                              db_open_snapshot_reader(&config, load_path, &db);
     } else if (directory != NULL)
         status = load_path ? db_seed_live(&config, directory, load_path, &db) : db_open_live(&config, directory, &db);
@@ -1026,6 +1098,8 @@ int main(int argc, char **argv)
     if (status != DB_OK) {
         fprintf(stderr, "%s: cannot open %s\n", db_status_name(status),
                 directory ? directory : (load_path ? load_path : "database"));
+        if (paged == 2 && status == DB_STATE)
+            fputs("paged writes require an existing live index and a supported catalog\n", stderr);
         return EXIT_FAILURE;
     }
     db_set_max_prepared_transactions(db, (long)max_prepared);
@@ -1053,6 +1127,12 @@ int main(int argc, char **argv)
         db_close(db);
         return EXIT_FAILURE;
     }
+    if (spill_set && db_set_paged_spill_limit(db, spill_limit) != DB_OK) {
+        report_error(db); db_close(db); return EXIT_FAILURE;
+    }
+    if (write_set && db_set_paged_write_memory(db, write_memory) != DB_OK) {
+        report_error(db); db_close(db); return EXIT_FAILURE;
+    }
     if (sort_set) db_set_sort_memory(db, sort_memory);
     if (temp_directory && db_set_temp_directory(db, temp_directory) != DB_OK) {
         report_error(db); db_close(db); return EXIT_FAILURE;
@@ -1074,14 +1154,13 @@ int main(int argc, char **argv)
     if (serving) {
         /* --serve: PostgreSQL's protocol until SIGINT or SIGTERM. */
         int failed;
-        if (argument || dump || integrity || save_path || paged || shell_wanted) { db_close(db); goto usage; }
+        if (argument || dump || integrity || save_path) { db_close(db); goto usage; }
         serve.directory = directory;
         failed = db_serve(db, &serve);
         status = db_close(db);
         if (status != DB_OK) fprintf(stderr, "%s: closing the database\n", db_status_name(status));
         return failed || status != DB_OK ? EXIT_FAILURE : EXIT_SUCCESS;
     }
-    if (shell_wanted && argument) { db_close(db); goto usage; }
     if (timeout.milliseconds) db_set_progress_handler(db, 128, timeout_elapsed, &timeout);
     if (shell_wanted) {
         char name[256];
@@ -1110,29 +1189,69 @@ int main(int argc, char **argv)
         shell.timeout_ms = timeout.milliseconds;
         shell.interactive = !shell.command_count && !shell.file_count && isatty(STDIN_FILENO);
         shell_status = shell_main(&shell);
-        ok = 1;
-    } else
-    /* --dump and --integrity-check alone read no script. */
-    ok = (integrity || dump) && !argument && (dump || isatty(STDIN_FILENO)) ? 1 :
-         run_script(db, argument, show_stats, &timeout);
+        ok = shell_status == 0;
+    } else {
+        /* Standalone maintenance must not wait for terminal input. */
+        ok = (integrity || dump || vacuum_indexed) && !argument && (dump || isatty(STDIN_FILENO)) ? 1 :
+             run_script(db, argument, show_stats, &timeout);
+    }
     db_set_progress_handler(db, 0, NULL, NULL);
     if (ok && db_in_transaction(db)) {
         fputs("uncommitted transaction at end of script; rolled back\n", stderr); ok = 0;
+    }
+    if (ok && vacuum_indexed && db_vacuum_indexed(db) != DB_OK) {
+        report_error(db); ok = 0;
     }
     if (ok && integrity) {
         if (db_integrity_check(db) != DB_OK) { report_error(db); ok = 0; }
         else puts("integrity_check: ok");
     }
-    if (ok && save_path && db_save_snapshot(db, save_path) != DB_OK) {
+    if (ok && save_path && (indexed ? db_save_indexed_snapshot(db, save_path) :
+                            db_save_snapshot(db, save_path)) != DB_OK) {
         report_error(db); ok = 0;
     }
     if (ok && dump && db_dump(db, dump_out, NULL) != DB_OK) {
         report_error(db); ok = 0;
     }
+    if (show_memory || (show_stats & 4)) {
+        db_paged_spill_stats_t spill;
+        if (db_paged_spill_stats(db, &spill))
+            fprintf(stderr, "write_memory=%lu spill_limit=%lu spill_files=%lu spill_active=%lu spill_peak=%lu "
+                    "spill_read=%lu spill_written=%lu\n", (unsigned long)spill.memory_threshold,
+                    (unsigned long)spill.file_limit, spill.files, (unsigned long)spill.active_bytes, (unsigned long)spill.peak_bytes,
+                    (unsigned long)spill.bytes_read, (unsigned long)spill.bytes_written);
+    }
+    if (show_stats & 4) {
+        db_indexed_stats_t ix;
+        db_live_index_stats_t live;
+        db_paged_write_stats_t writes;
+        db_live_view_stats_t view;
+        if (db_live_view_stats(db, &view))
+            fprintf(stderr, "view_reader=%d view_serial=%lu wal_epoch=%lu wal_pages=%lu mapped_pages=%lu "
+                    "view_checkpoints=%lu deferred_checkpoints=%lu\n", view.reader, view.serial,
+                    view.epoch, view.wal_pages, view.mapped_pages, view.checkpoints, view.deferred);
+        if (db_paged_write_stats(db, &writes))
+            fprintf(stderr, "paged_commits=%lu write_records=%lu inserted=%lu updated=%lu deleted=%lu "
+                    "pending_records=%lu pending_bytes=%lu\n", writes.commits, writes.records,
+                    writes.inserts, writes.updates, writes.deletes, writes.pending_records,
+                    (unsigned long)writes.pending_bytes);
+        if (db_live_index_stats(db, &live))
+            fprintf(stderr, "index_base_serial=%lu tail_segments=%lu tail_inserts=%lu tail_updates=%lu "
+                    "tail_deletes=%lu changed_slots=%lu changed_blocks=%lu\n",
+                    live.base_serial, live.tail_segments, live.inserts, live.updates, live.deletes,
+                    live.changed_slots, live.changed_blocks);
+        db_indexed_stats(db, &ix);
+        if (ix.index_pages)
+            fprintf(stderr, "indexed_data_pages=%lu index_pages=%lu index_height=%lu index_entries=%lu "
+                    "data_reads=%lu index_reads=%lu key_probes=%lu id_probes=%lu\n",
+                    ix.data_pages, ix.index_pages, ix.height, ix.entries, ix.data_reads, ix.index_reads,
+                    ix.key_probes, ix.id_probes);
+    }
     if (show_memory) { db_memory_stats(db, &memory); print_memory(&memory); }
     if (fflush(stdout) == EOF) { fputs("output error\n", stderr); ok = 0; }
     db_close(db);
-    return ok ? (shell_status ? shell_status : EXIT_SUCCESS) : EXIT_FAILURE;
+    if (shell_status) return shell_status;
+    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 usage:
     usage(stderr);
     return EXIT_FAILURE;

@@ -6,6 +6,9 @@ IEEE CRC-32. The database allocator accounts for the codec's heap usage.
 The SQL loader reconstructs the full working set in memory. The sequential
 visitor retains the schemas and one decoded row.
 
+An optional [indexed snapshot](indexed-snapshots.md) embeds the pages
+described here in a DSIX container with its own manifest and B+ tree.
+
 ## Page layout
 
 Every page is exactly 4096 octets. All multi-byte integers use little-endian

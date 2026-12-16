@@ -77,6 +77,7 @@ db_status_t db_open_sized(const db_config_t *config, size_t size, db_t **out)
     db_config_init(&defaults);
     config = db_config_complete(config, size, &full);
     chosen = config != NULL ? *config : defaults;
+    if (chosen.paged_secondary < -1 || chosen.paged_secondary > 1) return DB_RANGE;
     if ((chosen.allocate == NULL) != (chosen.release == NULL)) return DB_ERROR;
     if (chosen.allocate == NULL) {
         chosen.allocate = defaults.allocate; chosen.release = defaults.release;
@@ -95,6 +96,8 @@ db_status_t db_open_sized(const db_config_t *config, size_t size, db_t **out)
     db->used = db->peak = sizeof(*db);
     db->open_time = db->stat_reset_time = db->stat_shared_reset_time = db_wall_seconds();
     db_settings_init(db);
+    if (chosen.paged_secondary >= 0)
+        db->settings[DB_SETTING_PAGED_SECONDARY] = chosen.paged_secondary;
     db_memory_init(db);
     db_cache_init(db);
     db->buffer_pool_size = chosen.buffer_pool_size;
@@ -270,6 +273,7 @@ db_status_t db_close(db_t *db)
     int unsynced;
     if (db == NULL) return DB_ERROR;
     if (db->statements != 0) return db_fail(db, DB_BUSY, 0, "finalize statements before closing");
+    if (db->writer) db_paged_undo(db, 0);
     db_undo_to(db, 0);
     db_prepared_release(db);
     db_snapshot_close(db);
@@ -1016,13 +1020,16 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     defining = db->defining;
     status = db_parse(stmt, sql, size);
     if (status == DB_OK) status = db_matview_guard(stmt);
-    if (status == DB_OK && db->read_store && (stmt->kind != ST_SELECT || stmt->has_delta) &&
+    if (status == DB_OK && db->writer && !db_paged_allowed(stmt))
+        status = db_fail(db, DB_STATE, 0, "statement requires a resident writer");
+    if (status == DB_OK && db->read_store && !db->writer && (stmt->kind != ST_SELECT || stmt->has_delta) &&
         stmt->kind != ST_PREPARE && stmt->kind != ST_DEALLOCATE && stmt->kind != ST_SET_ZONE &&
         stmt->kind != ST_DECLARE_CURSOR && stmt->kind != ST_CLOSE_CURSOR && stmt->kind != ST_MOVE_CURSOR &&
         stmt->kind != ST_SET_AUTHORIZATION && stmt->kind != ST_SET_TRANSACTION && stmt->kind != ST_SET_SCHEMA &&
         stmt->kind != ST_CALL)
         status = db_fail(db, DB_STATE, 0, "paged database is read-only");
     if (status == DB_OK) status = db_compile(stmt);
+    if (status == DB_OK && db->writer) status = db_paged_validate(stmt);
     if (status == DB_OK) status = db_requirements_recorded(stmt);
     db->defining = defining;
     if (status != DB_OK) { db_finalize(stmt); return status; }
@@ -2200,6 +2207,20 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
         if (stmt->upsert) continue;
         if (table->primary != DB_NONE) {
             db_primary_key(&row[table->primary],&key);
+            if (db->writer && table->disk) {
+                int found;
+                status = db_paged_conflict(stmt, row, &found);
+                if (status != DB_OK) goto done;
+                if (found) {
+                    if (stmt->skip_conflict) {
+                        ds_vec_pop(&pending, NULL);
+                        db_row_destroy(db, row, width);
+                        continue;
+                    }
+                    status = db_fail(db, DB_CONSTRAINT, 0, "duplicate primary key");
+                    goto done;
+                }
+            }
             if (db_keymap_contains(&table->index, &key) || (!single && ds_rh_map_contains(&keys, &key))) {
                 if (stmt->skip_conflict) {
                     ds_vec_pop(&pending, NULL);
@@ -2213,7 +2234,8 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
     }
     if (stmt->upsert) { status = db_upsert(stmt, &pending); goto done; }
     if (ds_vec_size(&table->uniques)) {
-        status = db_unique_check(db, table, &pending, stmt->skip_conflict);
+        status = db->writer && table->disk ? db_paged_check_uniques(stmt, &pending) :
+                 db_unique_check(db, table, &pending, stmt->skip_conflict);
         if (status != DB_OK) goto done;
     }
     count = ds_vec_size(&pending);
@@ -2239,6 +2261,10 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
         stmt->left_id = table->last_id + 1 + i;
         status = db_return_row(stmt, *(db_value_t **)ds_vec_at(&pending, i));
         if (status != DB_OK) goto done;
+    }
+    if (db->writer && table->disk) {
+        status = db_paged_insert(stmt, &pending);
+        goto done;
     }
     position = ds_vec_size(&table->rows);
     if (!reserve_rows(db, table, position + count) ||
@@ -6796,8 +6822,8 @@ static size_t probe_slot(db_stmt_t *s, const db_value_t *v)
     if (v->type == DB_NULL) return DB_NONE;
     if (s->probe_row_id) {
         if (!s->table->disk) return exact_row_slot(s->table, v);
-        pos = db_disk_boundary(s->table, v, 0, 0);
-        return pos < db_disk_boundary(s->table, v, 1, 0) ? pos : DB_NONE;
+        pos = db_disk_boundary(s->db, s->table, v, 0, 0);
+        return pos < db_disk_boundary(s->db, s->table, v, 1, 0) ? pos : DB_NONE;
     }
     if (!db_primary_key(v, &key)) return DB_NONE;
     if (s->table->disk) return db_disk_key_block(s->table, v);
@@ -6822,12 +6848,28 @@ static int compare_probe_values(const void *a, const void *b)
     return db_compare_values((const db_value_t *)a, (const db_value_t *)b);
 }
 
-static void probe_membership(db_stmt_t *s)
+static db_status_t probe_membership(db_stmt_t *s)
 {
     db_value_t v;
+    db_status_t status;
     size_t i, slot;
     s->probe_count = 0;
     s->probe_value_count = 0;
+    if (db_disk_indexed(s->table)) {
+        s->range_active = 0;
+        if (s->probe_keys > db_disk_count(s->table)) return DB_OK;
+        for (i = 0; i < s->probe_keys; i++) {
+            if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+            v = bound_value(s, s->probe_list[i]);
+            status = db_disk_probe_id(s, &v, &slot);
+            if (status == DB_DONE) continue;
+            if (status != DB_ROW) return status;
+            s->probe_slots[s->probe_count++] = slot;
+        }
+        unique_slots(s);
+        s->range_active = 1;
+        return DB_OK;
+    }
     /* A paged table's blocks are read at the listed keys (block_window). */
     if (s->table->disk && !s->probe_row_id && !s->probe_values)
         s->probe_values = (db_value_t *)db_arena_alloc(s, s->probe_keys * sizeof(db_value_t));
@@ -6844,6 +6886,7 @@ static void probe_membership(db_stmt_t *s)
         qsort(s->probe_values, s->probe_value_count, sizeof(db_value_t), compare_probe_values);
     unique_slots(s);
     if (s->db->ssi && !s->probe_row_id) s->ssi_keyed = 2;
+    return DB_OK;
 }
 
 /* Delay until first fetch so LIMIT 0 and empty inputs never evaluate the
@@ -6884,7 +6927,11 @@ static db_status_t probe_query(db_stmt_t *s)
         v = db_slot(d->table, i)->stored;
         if (v->type == DB_NULL || (previous && !db_compare_values(previous, v))) continue;
         previous = v;
-        slot = probe_slot(s, v);
+        if (db_disk_indexed(s->table)) {
+            status = db_disk_probe_id(s, v, &slot);
+            if (status == DB_DONE) continue;
+            if (status != DB_ROW) return status;
+        } else slot = probe_slot(s, v);
         if (slot != DB_NONE) s->probe_slots[s->probe_count++] = slot;
     }
     unique_slots(s);
@@ -6892,7 +6939,8 @@ static db_status_t probe_query(db_stmt_t *s)
     /* Scalar equality and AND still run their full predicates. */
     s->probe_exact = !s->table->disk && !ds_vec_size(&s->joins) && s->where == s->probe_query;
     if (s->profile) {
-        s->profile->access = s->table->disk ? "page ranges" : "row slots";
+        s->profile->access = db_disk_indexed(s->table) ? "indexed row IDs" :
+                             s->table->disk ? "page ranges" : "row slots";
         s->profile->candidates = s->probe_count;
     }
     return DB_OK;
@@ -8700,7 +8748,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     /* A statement that reads or writes a table fixes the transaction's
      * isolation level (SET TRANSACTION comes before it). */
     if (stmt->db->transaction && stmt->table && !stmt->table->info) stmt->db->txn_queried = 1;
-    if (stmt->kind == ST_INSERT && stmt->fast_insert != 2) {
+    if (!stmt->db->writer && stmt->kind == ST_INSERT && stmt->fast_insert != 2) {
         status = fast_insert(stmt);
         if (status != DB_DONE) return status;
     }
@@ -8777,7 +8825,10 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         status = probe_auto_index(stmt);
         if (status != DB_OK) goto failed;
     }
-    if (stmt->probe_list && !stmt->explain_only) probe_membership(stmt);
+    if (stmt->probe_list && !stmt->explain_only) {
+        status = probe_membership(stmt);
+        if (status != DB_OK) goto failed;
+    }
     if ((stmt->index_probe || stmt->unique_probe) && !stmt->explain_only) {
         status = probe_index(stmt);
         if (status != DB_OK) goto failed;
@@ -8798,12 +8849,16 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         }
     }
     if (stmt->table && stmt->table->disk && !stmt->explain_only) {
+        /* An indexed equality goes straight to the point map. */
+        if (stmt->lookup && db_disk_indexed(stmt->table)) lower = upper = NULL;
         if (lower) value = bound_value(stmt, lower);
-        stmt->scan_first = db_disk_boundary(stmt->table, lower ? &value : NULL, 0,
+        stmt->scan_first = db_disk_boundary(stmt->db, stmt->table, lower ? &value : NULL, 0,
                                             !stmt->lookup && stmt->lower_open);
+        if (stmt->scan_first == DB_NONE) { status = stmt->db->error.code; goto failed; }
         if (upper) value = bound_value(stmt, upper);
-        stmt->scan_end = db_disk_boundary(stmt->table, upper ? &value : NULL, 1,
+        stmt->scan_end = db_disk_boundary(stmt->db, stmt->table, upper ? &value : NULL, 1,
                                           !stmt->lookup && stmt->upper_open);
+        if (stmt->scan_end == DB_NONE) { status = stmt->db->error.code; goto failed; }
         if (stmt->page_key_lower) stmt->page_lo_value = bound_value(stmt, stmt->page_key_lower);
         if (stmt->page_key_upper) stmt->page_hi_value = bound_value(stmt, stmt->page_key_upper);
         if (stmt->page_key_symmetric && stmt->page_lo_value.type != DB_NULL &&
@@ -8814,6 +8869,16 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
             stmt->page_hi_value = value;
         }
         db_disk_key_window(stmt);
+        if ((stmt->kind == ST_SELECT || (stmt->db->writer &&
+            (stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE))) && db_disk_indexed(stmt->table)) {
+            if (stmt->lookup) value = bound_value(stmt, stmt->lookup);
+            status = db_disk_seek_point(stmt, stmt->lookup ? &value : NULL);
+            if (status == DB_OK && stmt->page_secondary) {
+                value = bound_value(stmt, stmt->page_secondary);
+                status = db_disk_seek_secondary(stmt, &value);
+            }
+            if (status != DB_OK) goto failed;
+        }
     } else if (stmt->lookup != NULL && !stmt->explain_only) {
         if (stmt->lookup_program) {
             status = db_eval(stmt, stmt->lookup_program, NULL, &value);
@@ -8891,6 +8956,15 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
              (stmt->db->read_only || (!stmt->db->transaction &&
               (stmt->db->next_access_mode ? stmt->db->next_access_mode == 1 : stmt->db->session_read_only)))) {
         status = db_fail(stmt->db, DB_STATE, 0, "cannot write in a READ ONLY transaction");
+    } else if (stmt->db->writer && stmt->kind != ST_SELECT) {
+        status = db_paged_validate(stmt);
+        if (status == DB_OK && stmt->returning) status = batch_create(stmt);
+        if (status == DB_OK) status = stmt->kind == ST_INSERT ?
+            insert_rows(stmt, stmt->table, NULL, NULL) : db_paged_mutate(stmt);
+        if (status == DB_OK && stmt->returning) {
+            stmt->state = ST_RUNNING;
+            return DB_OK;
+        }
     } else if (stmt->kind != ST_SELECT) {
         /* Allocate output vectors first: a committed write cannot fail later. */
         status = stmt->returning ? batch_create(stmt) : DB_OK;
@@ -8945,6 +9019,8 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     stmt->state = ST_DONE;
     return DB_OK;
 failed:
+    /* A paged index seek can allocate a cursor before batch_create. */
+    if (!stmt->read_guard && stmt->disk_scan) db_disk_close(stmt);
     db_reset(stmt);
     stmt->state = ST_FAILED;
     return status;
@@ -9400,6 +9476,12 @@ static db_status_t next_profiled(db_stmt_t *s, const db_batch_t **out)
 db_status_t db_lookup_integers(db_stmt_t *s, const long *keys, size_t count,
                                db_integer_hit_t *out)
 {
+    return db_lookup_visible(s, keys, count, out, NULL);
+}
+
+db_status_t db_lookup_visible(db_stmt_t *s, const long *keys, size_t count,
+                              db_integer_hit_t *out, const db_kv_visibility_t *visibility)
+{
     size_t i, slot;
     db_value_t key;
     const db_value_t *cell;
@@ -9413,8 +9495,8 @@ db_status_t db_lookup_integers(db_stmt_t *s, const long *keys, size_t count,
         return db_fail(s->db, DB_BUSY, 0, "reset the cursor before binding");
     status = db_check_usable(s->db);
     if (status != DB_OK) return status;
-    if (s->table->detached)
-        return db_fail(s->db, DB_STATE, 0, "table is no longer in the catalog; prepare again");
+    if (s->table->detached || s->table_version != s->table->version)
+        return db_fail(s->db, DB_STATE, 0, "table definition changed; prepare again");
     for (i = 0; i < count; i++) {
         if (keys[i] < DB_INTEGER_MIN || keys[i] > DB_INTEGER_MAX)
             return db_fail(s->db, DB_RANGE, 0, "INTEGER binding out of range");
@@ -9422,15 +9504,30 @@ db_status_t db_lookup_integers(db_stmt_t *s, const long *keys, size_t count,
             (keys[i] < 0 || (unsigned long)keys[i] > DB_NONE))
             return db_fail(s->db, DB_RANGE, 0, "row count outside supported range");
     }
+    if (!s->db->function_depth && s->db->settings[DB_SETTING_STATEMENT_TIMEOUT]) {
+        s->db->statement_started = (unsigned long)clock();
+        db_progress_reconfigure(s->db);
+    }
     status = db_bind_integer(s, 1, keys[count-1]);
     if (status != DB_OK) return status;
+    if (s->table->disk) {
+        db_disk_close(s);
+        memset(&s->page_stats, 0, sizeof(s->page_stats));
+    }
     db_value_clear(&key);
     key.type = DB_INTEGER;
     for (i = 0; i < count; i++) {
+        if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
+        if (i && keys[i] == keys[i-1]) { out[i] = out[i-1]; continue; }
         out[i].found = out[i].valid = 0;
         out[i].value = 0;
         if ((s->offset_parameter ? (size_t)keys[i] : s->offset) ||
             !(s->limit_parameter ? (size_t)keys[i] : s->limit)) continue;
+        if (s->table->disk) {
+            status = db_disk_integer_hit(s, keys[i], out + i, visibility, count);
+            if (status != DB_OK) break;
+            continue;
+        }
         key.u.basic.integer = keys[i];
         slot = resident_point_slot(s, &key);
         if (s->db->ssi) {
@@ -9438,14 +9535,20 @@ db_status_t db_lookup_integers(db_stmt_t *s, const long *keys, size_t count,
             else db_ssi_read_primary(s->db, s->table, &key);
         }
         if (slot == DB_NONE) continue;
-        cell = db_row_get(s->db, s->table, db_slot(s->table, slot)) + s->point_columns[0];
+        cell = db_row_get(s->db, s->table, db_slot(s->table, slot));
+        if (s->db->row_fault != DB_OK) { status = db_row_fault_check(s->db); break; }
+        if (!cell) continue;
         db_row_mark(s->table, slot);
+        if (visibility && !db_kv_visible_row(cell, visibility)) continue;
+        cell += s->point_columns[0];
         out[i].found = 1;
         if (cell->type != DB_NULL) {
             out[i].valid = 1;
             out[i].value = cell->u.basic.integer;
         }
     }
+    if (s->table->disk) db_disk_close(s);
+    if (status != DB_OK) { s->state = ST_FAILED; return status; }
     s->batch.row_count = 0;
     s->cancelled = 0;
     s->state = ST_DONE;

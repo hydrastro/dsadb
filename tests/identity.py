@@ -97,6 +97,34 @@ def test_persistence(tmp):
     run(*live, sql="SELECT ROW_ID()", error="NOT_FOUND")
 
 
+def test_identity_boundaries(tmp):
+    # A row identifier only has meaning within its table and history.
+    live = ("--database", tmp/"identity.db")
+    query = "SELECT ROW_ID() AS rid,k FROM items ORDER BY rid;"
+    run(*live, sql="CREATE TABLE items(k INTEGER PRIMARY KEY); INSERT INTO items VALUES(10),(20),(30);")
+    assert run(*live, sql="BEGIN; INSERT INTO items VALUES(90);" + query + "ROLLBACK;")[-2] == "4\t90"
+    assert run(*live, sql="INSERT INTO items VALUES(40);" + query)[-1] == "4\t40"
+    # Swapping keys changes neither row identity. A committed deletion leaves a hole.
+    run(*live, sql="UPDATE items SET k=30-k WHERE k<=20; DELETE FROM items WHERE k=30; VACUUM;")
+    rows = ["rid\tk", "1\t20", "2\t10", "4\t40"]
+    assert run(*live, sql=query) == rows
+    run(*live, sql="ALTER TABLE items ADD COLUMN n INT DEFAULT 0; ALTER TABLE items RENAME TO renamed;")
+    assert run(*live, sql=query.replace("items", "renamed")) == rows
+    run(*live, sql="ALTER TABLE renamed RENAME TO items; CHECKPOINT;")
+    snap = tmp/"identity.snap"
+    assert run(*live, "--save", snap, sql=query) == rows
+    for branch in (1,2):
+        restored = ("--database", tmp/("branch%d.db" % branch), "--load", snap)
+        value = 40 + branch
+        assert run(*restored, sql="INSERT INTO items(k) VALUES(%d);" % value + query)[-1] == "5\t%d" % value
+    assert run(*live, sql="BEGIN; TRUNCATE TABLE items RESTART IDENTITY; ROLLBACK;" + query)[-4:] == rows
+    assert run(*live, sql="TRUNCATE TABLE items; INSERT INTO items(k) VALUES(50);" + query)[-1] == "5\t50"
+    assert run(*live, sql="TRUNCATE TABLE items RESTART IDENTITY; INSERT INTO items(k) VALUES(60);" +
+               query)[-1] == "1\t60"
+    assert run(*live, sql="DROP TABLE items; CREATE TABLE items(k INT PRIMARY KEY); INSERT INTO items VALUES(70);" +
+               query)[-1] == "1\t70"
+
+
 def test_format(tmp):
     snap = tmp / "fixture.snap"
     query = "SELECT ROW_ID() AS rid,k FROM t;"
@@ -150,6 +178,7 @@ def test_bits():
 
 with tempfile.TemporaryDirectory() as root:
     test_persistence(Path(root))
+    test_identity_boundaries(Path(root))
     test_format(Path(root))
 test_bits()
 print("Row identity, portable snapshots and 32/64-bit bitwise oracle checks passed")

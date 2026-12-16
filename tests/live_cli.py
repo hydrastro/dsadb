@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the installed CLI across sessions, using SQLite for compatible SQL."""
 import hashlib
+import os
 from pathlib import Path
 import random
 import sqlite3
@@ -19,6 +20,15 @@ def run(*args, expected=0, input_data=b""):
     assert result.returncode == expected, (args, result.stderr)
     runs += 1
     return result
+
+
+# COPY paths are SQL string literals. Temporary names can include quotes.
+with tempfile.TemporaryDirectory(prefix="dsadb 'quoted ") as directory:
+    data = b"CREATE TABLE t(i INTEGER);\nCOPY t FROM STDIN;\n1\n\\.\nCOPY t TO STDOUT;\nSELECT * FROM t;\n"
+    proc = subprocess.run([binary, "--shell", "-XqAt", "-v", "ON_ERROR_STOP=1"],
+                          input=data, capture_output=True, env=dict(os.environ, TMPDIR=directory))
+    assert proc.returncode == 0 and proc.stdout == b"1\n1\n", proc
+    assert not list(Path(directory).iterdir())
 
 
 def query(db):
@@ -181,6 +191,45 @@ with tempfile.TemporaryDirectory() as tmp:
     assert b"CORRUPT" in run("--database", copy, expected=1).stderr
     assert not (copy / "dsadb.wal").exists()
 print(f"Live CLI invocations passed: {runs} (60 SQLite-checked transactions)")
+
+with tempfile.TemporaryDirectory() as directory:
+    # Shell commands, plain scripts and offline maintenance share one parser.
+    live = Path(directory) / "shop"
+    snap = Path(directory) / "shop.dsix"
+    help_text = run("--help").stdout
+    for opt in (b"--shell", b"--paged-write", b"--write-memory", b"--write-spill-limit",
+                b"--save-indexed", b"--vacuum-indexed", b"--rebuild-live-index", b"--compact-paged"):
+        assert opt in help_text, opt
+    for args in [(live, "--compact-paged", "-c", "SELECT 1"),
+                 ("--database", live, "--rebuild-live-index", "-f", "-"),
+                 (live, "--paged-write", "--paged"), (live, "--paged-write", "--serve"),
+                 (live, "--vacuum-indexed", "--paged"), (live, "--paged-write", "-e", "SELECT 1", "-X"),
+                 ("-h", "invalid", "--write-memory", "64"), ("-h", "invalid", "--write-spill-limit", "64"),
+                 ("-h", "invalid", "--vacuum-indexed"), ("-h", "invalid", "--compact-paged")]:
+        assert b"usage:" in run(*args, expected=1).stderr, args
+    assert not live.exists()
+
+    read = "SELECT n FROM t WHERE id=1"
+    run(live, "-X", "-v", "ON_ERROR_STOP=1", "--vacuum-indexed", "--save-indexed", snap,
+        "-c", "CREATE TABLE t(id INT PRIMARY KEY, n INT)", "-c", "INSERT INTO t VALUES (1,10)")
+    assert (live / "dsadb.idx").is_file() and snap.read_bytes()[:4] == b"DSIX"
+    result = run("--database", live, "--paged-write", "--write-memory", "4K",
+                 "--write-spill-limit", "1M", "--scan-stats", "-XqAt",
+                 "-c", "UPDATE t SET n=n-1 WHERE id=1", "-c", read)
+    assert result.stdout == b"9\n", result
+    assert b"write_memory=4096 spill_limit=1048576" in result.stderr, result
+    assert run(live, "--paged", "-e", read).stdout == b"n\n9\n"
+    run(live, "--compact-paged")
+    run(live, "--rebuild-live-index")
+    assert run(live, "--paged", "-XAt", "-c", read).stdout == b"9\n"
+    # A failed shell command must not overwrite the previous snapshot.
+    saved = snap.read_bytes()
+    run(live, "-X", "--save-indexed", snap, "-c", "SELECT * FROM absent", expected=1)
+    run(live, "-X", "-v", "ON_ERROR_STOP=1", "--save-indexed", snap,
+        input_data=b"SELECT * FROM absent;\n", expected=3)
+    assert saved == snap.read_bytes()
+    assert run("--load", snap, "--paged", "-XAt", "-c", read).stdout == b"10\n"
+print("Shell, paged reads and writes, indexed snapshots and offline maintenance passed")
 
 with tempfile.TemporaryDirectory() as directory:
     live = Path(directory) / "calendar"

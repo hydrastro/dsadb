@@ -3,8 +3,40 @@
 
 #include "internal.h"
 #include <dsa/structures/pager.h>
+#include <dsa/structures/paged_btree.h>
 
 #define DB_PAGE_BYTES 4096
+#define DB_LIVE_INDEX_NAME "dsadb.idx"
+void db_live_index_open(db_t *db);
+void db_live_index_close(db_t *db);
+void db_live_index_read(db_t *db);
+void db_live_index_change(db_t *db, int kind, int first_slot, int first_block);
+db_status_t db_live_index_base(db_t *db, unsigned long serial, unsigned long entries,
+                               unsigned long pages, size_t used);
+void db_live_index_segment(db_t *db);
+typedef struct db_isnap db_isnap_t;
+db_status_t db_live_index_publish(db_t *db, ds_page_store_t *existing, int streaming);
+db_status_t db_write_paged_base(db_t *db, db_isnap_t *index);
+db_status_t db_scan_compacted(db_t *db, ds_page_store_t *wal, db_isnap_t *index,
+                              unsigned long *serial, unsigned long *pages, unsigned long *used);
+db_status_t db_snapshot_layout(db_t *db, ds_page_store_t *store, db_isnap_t *index, unsigned long *pages);
+db_status_t db_isnap_encode(db_t *db, ds_page_store_t *file);
+db_status_t db_isnap_wrap(db_t *db, ds_page_store_t *store, int paged);
+db_isnap_t *db_isnap_reader(db_t *db);
+int db_isnap_secondary(const db_isnap_t *x);
+db_status_t db_isnap_put(db_isnap_t *x, unsigned long space, unsigned long key, const unsigned long *words);
+db_status_t db_isnap_get(db_isnap_t *x, unsigned long space, unsigned long key, unsigned long *words);
+typedef struct db_bulk_index db_bulk_index_t;
+db_bulk_index_t *db_isnap_bulk_open(db_isnap_t *x, size_t count);
+void db_isnap_bulk_close(db_t *db, db_bulk_index_t *bulk);
+typedef struct db_index_walk {
+    ds_pbtree_iter_t iter;
+    db_bulk_index_t *bulk;
+    unsigned long stride;
+} db_index_walk_t;
+db_status_t db_isnap_advance(db_isnap_t *x, unsigned long space, unsigned long key,
+                             unsigned long *last, unsigned long *words, db_index_walk_t *walk);
+void db_isnap_probe(db_isnap_t *x, int primary);
 /* The destination store must be empty. Decode into a fresh, private db
  * and discard it after any failure. The caller owns the store. */
 db_status_t db_snapshot_encode(db_t *db, ds_page_store_t *store);
@@ -19,7 +51,7 @@ typedef struct db_snapshot_visitor {
 db_status_t db_snapshot_read(db_t *db, ds_page_store_t *store, db_snapshot_visitor_t *visitor);
 int db_live_member_name(const char *name);
 int db_directory_has_live_store(int fd);
-db_status_t db_delta_compact(db_t *db, ds_page_store_t *wal);
+db_status_t db_delta_compact(db_t *db, ds_page_store_t *wal, db_isnap_t *index);
 db_status_t db_delta_write(db_t *db, ds_page_store_t *wal);
 db_status_t db_sequence_log(db_t *db, ds_page_store_t *wal, const db_table_t *owner, const db_sequence_t *seq);
 db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal);

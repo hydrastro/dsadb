@@ -1,0 +1,1111 @@
+/* Included by snapshot.c. The writer deliberately shares the DSDL reader,
+ * byte encoder, indexed cursor and sparse replay maps with crash recovery.
+ * A statement publishes new bookmarks only after checking its entire set
+ * of proposed rows. The WAL receives one segment per transaction. */
+typedef struct paged_slot {
+    unsigned long pos, version[6];
+    disk_location_t location;
+    int edited;
+} paged_slot_t;
+
+typedef struct paged_block {
+    unsigned long part;
+    int base, present;
+    disk_range_t range;
+} paged_block_t;
+
+typedef struct paged_undo {
+    db_table_t *table;
+    db_kind_t kind;
+    unsigned long last_id, logged, slots, crc;
+    size_t holes, bytes, ranges, estimate, count, records;
+    int had_tail;
+    paged_slot_t *changes;
+    ds_vec_t blocks;
+    db_live_index_stats_t live;
+} paged_undo_t;
+
+/* Private data has no crash recovery obligations. Its file is unlinked
+ * before writing any user bytes. Append only after the current valid
+ * prefix. Savepoints can shorten that prefix without performing I/O, even
+ * after a short write or ENOSPC. Separate per-block checksums prevent a
+ * damaged scratch file from becoming a valid, freshly checksummed WAL. */
+static size_t pending_size(const db_paged_writer_t *w)
+{
+    return w->spilled + ds_vec_size(&w->bytes);
+}
+
+static size_t block_count(size_t size)
+{
+    return size ? 1 + (size - 1) / DB_PAGE_BYTES : 0;
+}
+
+static unsigned long partial_crc(db_paged_writer_t *w)
+{
+    size_t n, last;
+    n = pending_size(w);
+    last = n % DB_PAGE_BYTES;
+    if (!last) return 0;
+    if (w->fd >= 0) return *(unsigned long *)ds_vec_back(&w->checks);
+    return db_crc32(0, (const unsigned char *)ds_vec_data(&w->bytes) + n - last, last);
+}
+
+static void discard_spill(db_paged_writer_t *w)
+{
+    if (w->fd >= 0) (void)close(w->fd);
+    w->fd = -1;
+    w->spilled = 0;
+    ds_vec_clear(&w->checks);
+}
+
+static void pending_rewind(db_t *db, size_t size, unsigned long crc)
+{
+    db_paged_writer_t *w;
+    w = db->writer;
+    if (!size) {
+        discard_spill(w);
+        ds_vec_clear(&w->bytes);
+        /* A large completed transaction must not permanently consume
+         * capacity needed by the next statement on this connection. */
+        if (ds_vec_capacity(&w->bytes) > DB_PAGE_BYTES) {
+            ds_vec_destroy(&w->bytes);
+            ds_vec_init(&w->bytes, 1, &db->context);
+        }
+        if (ds_vec_capacity(&w->checks) > 64) {
+            ds_vec_destroy(&w->checks);
+            ds_vec_init(&w->checks, sizeof(unsigned long), &db->context);
+        }
+        if (!ds_vec_size(&w->undo) && ds_vec_capacity(&w->undo) > 16) {
+            ds_vec_destroy(&w->undo);
+            ds_vec_init(&w->undo, sizeof(paged_undo_t), &db->context);
+        }
+    } else if (w->fd < 0) {
+        (void)ds_vec_resize(&w->bytes, size, NULL);
+    } else {
+        ds_vec_clear(&w->bytes);
+        w->spilled = size;
+        (void)ds_vec_resize(&w->checks, block_count(size), NULL);
+        if (size % DB_PAGE_BYTES) *(unsigned long *)ds_vec_back(&w->checks) = crc;
+    }
+}
+
+static db_status_t spill_append(db_t *db, const unsigned char *p, size_t size)
+{
+    db_paged_writer_t *w;
+    size_t at, n, done, part;
+    unsigned long *crc;
+    ssize_t written;
+    w = db->writer;
+    at = w->spilled;
+    if (size > DB_NONE - at || (off_t)(at + size) < 0 || (size_t)(off_t)(at + size) != at + size)
+        return db_fail(db, DB_LIMIT, 0, "private transaction exceeds temporary file size");
+    if (ds_vec_resize(&w->checks, block_count(at + size), NULL) != DS_OK) return db_alloc_error(db);
+    while (size) {
+        part = at % DB_PAGE_BYTES;
+        n = DB_PAGE_BYTES - part;
+        if (n > size) n = size;
+        done = 0;
+        while (done < n) {
+            written = pwrite(w->fd, p + done, n - done, (off_t)(at + done));
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) return db_fail(db, DB_IO, 0, "cannot write private transaction file");
+            done += (size_t)written;
+            w->spill_stats.bytes_written += (size_t)written;
+            db->stat_temp_bytes += (double)written;
+        }
+        crc = (unsigned long *)ds_vec_at(&w->checks, at / DB_PAGE_BYTES);
+        *crc = db_crc32(part ? *crc : 0, p, n);
+        p += n; at += n; size -= n;
+    }
+    w->spilled = at;
+    if (at > w->spill_stats.peak_bytes) w->spill_stats.peak_bytes = at;
+    return DB_OK;
+}
+
+static db_status_t spill_start(db_t *db)
+{
+    static const char suffix[] = "/dsadb-txn-XXXXXX";
+    db_paged_writer_t *w;
+    const char *dir;
+    char *path;
+    size_t n;
+    int rc;
+    db_status_t status;
+    w = db->writer;
+    dir = db->temp_directory;
+    if (!dir) dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = "/tmp";
+    n = strlen(dir);
+    if (n > DB_NONE - sizeof(suffix)) return db_fail(db, DB_LIMIT, 0, "temporary path too long");
+    path = (char *)db_alloc(db, n + sizeof(suffix));
+    if (!path) return db_alloc_error(db);
+    memcpy(path, dir, n);
+    memcpy(path + n, suffix, sizeof(suffix));
+    w->fd = mkstemp(path);
+    if (w->fd >= 0) {
+        do { rc = unlink(path); } while (rc < 0 && errno == EINTR);
+        if (rc < 0 || fcntl(w->fd, F_SETFD, FD_CLOEXEC) < 0) discard_spill(w);
+    }
+    db_free(db, path);
+    if (w->fd < 0) return db_fail(db, DB_IO, 0, "cannot create private transaction file");
+    w->spill_stats.files++;
+    db_stat_temp_file(db, 0);
+    status = spill_append(db, (const unsigned char *)ds_vec_data(&w->bytes), ds_vec_size(&w->bytes));
+    /* Until migration succeeds the vector is the authoritative prefix. */
+    if (status != DB_OK) { discard_spill(w); return status; }
+    ds_vec_destroy(&w->bytes);
+    ds_vec_init(&w->bytes, 1, &db->context);
+    return DB_OK;
+}
+
+static db_status_t spill_flush(db_t *db)
+{
+    db_paged_writer_t *w;
+    db_status_t status;
+    w = db->writer;
+    if (w->fd < 0 || !ds_vec_size(&w->bytes)) return DB_OK;
+    status = spill_append(db, (const unsigned char *)ds_vec_data(&w->bytes), ds_vec_size(&w->bytes));
+    if (status == DB_OK) ds_vec_clear(&w->bytes);
+    return status;
+}
+
+static db_status_t pending_append(db_t *db, const unsigned char *p, size_t size)
+{
+    db_paged_writer_t *w;
+    db_status_t status;
+    w = db->writer;
+    if (size > DB_NONE - pending_size(w)) return db_fail(db, DB_LIMIT, 0, "transaction size overflow");
+    if ((w->fd >= 0 || pending_size(w) + size > w->spill_stats.memory_threshold) &&
+        pending_size(w) + size > w->spill_stats.file_limit)
+        return db_fail(db, DB_LIMIT, 0, "private transaction exceeds spill limit");
+    if (w->fd < 0 && pending_size(w) + size > w->spill_stats.memory_threshold) {
+        status = spill_start(db);
+        if (status != DB_OK) return status;
+    }
+    if (w->fd >= 0 && size + ds_vec_size(&w->bytes) > DB_PAGE_BYTES) {
+        status = spill_flush(db);
+        if (status != DB_OK) return status;
+        if (size >= DB_PAGE_BYTES) return spill_append(db, p, size);
+    }
+    return ds_vec_append(&w->bytes, p, size) == DS_OK ? DB_OK : db_alloc_error(db);
+}
+
+static ds_status_t spill_block(db_paged_writer_t *w, size_t at, unsigned char *out)
+{
+    size_t n, done;
+    ssize_t got;
+    n = w->spilled - at;
+    if (n > DB_PAGE_BYTES) n = DB_PAGE_BYTES;
+    done = 0;
+    while (done < n) {
+        got = pread(w->fd, out + done, n - done, (off_t)(at + done));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return DS_ERR_IO;
+        done += (size_t)got;
+        w->spill_stats.bytes_read += (size_t)got;
+    }
+    if (db_crc32(0, out, n) != *(unsigned long *)ds_vec_at(&w->checks, at / DB_PAGE_BYTES))
+        return DS_ERR_INVALID;
+    return DS_OK;
+}
+
+/* The segment count is virtual. A savepoint never patches the file. */
+static ds_status_t pending_read(db_paged_writer_t *w, size_t pos, unsigned char *out, size_t size)
+{
+    unsigned char buf[DB_PAGE_BYTES];
+    size_t part, n, copied;
+    ds_status_t rc;
+    if (pos > pending_size(w) || size > pending_size(w) - pos) return DS_ERR_INVALID;
+    if (w->fd < 0) memcpy(out, (const unsigned char *)ds_vec_data(&w->bytes) + pos, size);
+    else {
+        copied = 0;
+        while (copied < size) {
+            part = (pos + copied) % DB_PAGE_BYTES;
+            n = DB_PAGE_BYTES - part;
+            if (n > size - copied) n = size - copied;
+            rc = spill_block(w, pos + copied - part, buf);
+            if (rc != DS_OK) return rc;
+            memcpy(out + copied, buf + part, n);
+            copied += n;
+        }
+    }
+    if (!pos && size >= 4) put32(out, (unsigned long)w->records);
+    return DS_OK;
+}
+
+static void pending_to_log(snapshot_stream_t *s)
+{
+    unsigned char buf[DB_PAGE_BYTES];
+    db_paged_writer_t *w;
+    ds_status_t rc;
+    size_t at, n;
+    w = s->db->writer;
+    if (w->fd < 0) {
+        write_u32(s, (unsigned long)w->records);
+        write_bytes(s, (const unsigned char *)ds_vec_data(&w->bytes) + 4, pending_size(w) - 4);
+        return;
+    }
+    for (at = 0; at < w->spilled && s->status == DB_OK; at += n) {
+        n = w->spilled - at;
+        if (n > DB_PAGE_BYTES) n = DB_PAGE_BYTES;
+        rc = spill_block(w, at, buf);
+        if (rc != DS_OK) { s->status = db_store_error(s->db, rc); return; }
+        if (!at) put32(buf, (unsigned long)w->records);
+        write_bytes(s, buf, n);
+    }
+}
+
+db_status_t db_set_paged_write_memory(db_t *db, size_t limit)
+{
+    if (!db) return DB_ERROR;
+    if (!db->writer) return db_fail(db, DB_STATE, 0, "requires a paged writer");
+    if (db_paged_pending(db)) return db_fail(db, DB_STATE, 0, "cannot change memory threshold during writes");
+    db->writer->spill_stats.memory_threshold = limit;
+    return DB_OK;
+}
+
+db_status_t db_set_paged_spill_limit(db_t *db, size_t limit)
+{
+    if (!db) return DB_ERROR;
+    if (!db->writer) return db_fail(db, DB_STATE, 0, "requires a paged writer");
+    if (db_paged_pending(db)) return db_fail(db, DB_STATE, 0, "cannot change spill limit during writes");
+    db->writer->spill_stats.file_limit = limit;
+    return DB_OK;
+}
+
+int db_paged_spill_stats(const db_t *db, db_paged_spill_stats_t *out)
+{
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        if (db && db->writer) {
+            *out = db->writer->spill_stats;
+            out->active_bytes = db->writer->spilled;
+        }
+    }
+    return db && db->writer;
+}
+
+static unsigned long staged_count(const void *impl)
+{
+    const db_paged_writer_t *w;
+    size_t n;
+    w = (const db_paged_writer_t *)impl;
+    n = pending_size(w);
+    if (!n) return ds_page_store_count(w->wal);
+    return w->first + 1 + (n + w->prefix - 1) / PAYLOAD_BYTES;
+}
+
+static ds_status_t staged_read(void *impl, unsigned long number, void *out)
+{
+    db_paged_writer_t *w;
+    unsigned char *p;
+    size_t pos, prefix, n;
+    ds_status_t rc;
+    w = (db_paged_writer_t *)impl;
+    if (!pending_size(w) || number < w->first)
+        return ds_page_store_read(w->wal, number, out);
+    p = (unsigned char *)out;
+    memset(p, 0, DB_PAGE_BYTES);
+    if (number >= staged_count(w)) return DS_OK;
+    prefix = number == w->first ? w->prefix : 0;
+    pos = (number - w->first) * PAYLOAD_BYTES + prefix - w->prefix;
+    n = pending_size(w) - pos;
+    if (n > PAYLOAD_BYTES - prefix) n = PAYLOAD_BYTES - prefix;
+    memcpy(p, "DSDL", 4);
+    put32(p + 4, prefix ? 2 : 1);
+    put32(p + 8, number);
+    put32(p + 12, prefix + n);
+    if (prefix) memcpy(p + HEADER_BYTES, w->head + HEADER_BYTES, prefix);
+    rc = pending_read(w, pos, p + HEADER_BYTES + prefix, n);
+    if (rc != DS_OK) return rc;
+    put32(p + CRC_OFFSET, db_crc32(0, p, CRC_OFFSET));
+    return DS_OK;
+}
+
+static ds_status_t staged_write(void *impl, unsigned long number, const void *buf)
+{
+    (void)impl; (void)number; (void)buf;
+    return DS_ERR_UNSUPPORTED;
+}
+
+static ds_status_t staged_sync(void *impl)
+{
+    (void)impl;
+    return DS_OK;
+}
+
+static const ds_page_store_ops_t staged_ops = {
+    "dsadb pending segment", 0, staged_read, staged_write, staged_sync, staged_count, NULL, NULL
+};
+
+int db_paged_write_stats(const db_t *db, db_paged_write_stats_t *out)
+{
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        if (db && db->writer) {
+            *out = db->writer->stats;
+            out->pending_records = db_paged_pending(db);
+            out->pending_bytes = pending_size(db->writer);
+        }
+    }
+    return db && db->writer;
+}
+
+db_status_t db_paged_enable(db_t *db)
+{
+    db_paged_writer_t *w;
+    const void *key;
+    void *value;
+    size_t cursor;
+    db_table_t *table;
+    /* An apparently unrelated write can fire a trigger, change a parent
+     * key, feed a publication or be subject to a row policy. Fail closed
+     * for catalogs requiring those resident services. */
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        table = *(db_table_t **)value;
+        if (table->name[0] == '.' || ds_vec_size(&table->foreign_keys) ||
+            db_is_trigger(table) || db_is_assertion(table))
+            return db_fail(db, DB_STATE, 0, "this catalog requires a resident writer");
+    }
+    w = (db_paged_writer_t *)db_calloc(db, 1, sizeof(*w));
+    if (!w) return db_alloc_error(db);
+    ds_vec_init(&w->bytes, 1, &db->context);
+    w->fd = -1;
+    w->spill_stats.memory_threshold = db->config.memory_limit / 16;
+    w->spill_stats.file_limit = DB_NONE;
+    if (w->spill_stats.memory_threshold > 262144) w->spill_stats.memory_threshold = 262144;
+    ds_vec_init(&w->checks, sizeof(unsigned long), &db->context);
+    ds_vec_init(&w->undo, sizeof(paged_undo_t), &db->context);
+    w->view.ops = &staged_ops;
+    w->view.page_size = DB_PAGE_BYTES;
+    w->view.impl = w;
+    w->wal = db->read_store;
+    db->read_store = &w->view;
+    db->writer = w;
+    return DB_OK;
+}
+
+void db_paged_close(db_t *db)
+{
+    if (!db->writer) return;
+    discard_spill(db->writer);
+    ds_vec_destroy(&db->writer->checks);
+    ds_vec_destroy(&db->writer->undo);
+    ds_vec_destroy(&db->writer->bytes);
+    db_free(db, db->writer);
+    db->writer = NULL;
+}
+
+int db_paged_allowed(const db_stmt_t *s)
+{
+    if (s->has_delta || s->lock_mode) return 0;
+    if (s->kind == ST_MAINTENANCE && (s->set_count || s->reset_settings)) return 1;
+    return s->kind == ST_SELECT || s->kind == ST_INSERT || s->kind == ST_UPDATE ||
+           s->kind == ST_DELETE || (s->kind >= ST_BEGIN && s->kind <= ST_CHECKPOINT) ||
+           s->kind == ST_SET_TRANSACTION || s->kind == ST_SET_ZONE || s->kind == ST_SET_SCHEMA;
+}
+
+static int paged_integer_column(db_table_t *t, size_t i)
+{
+    return i < ds_vec_size(&t->columns) &&
+           ((db_column_t *)ds_vec_at(&t->columns, i))->type == DB_INTEGER;
+}
+
+/* The v2 base remains immutable. Reads merge the latest slot versions
+ * or scan. A resident reopen rebuilds its own maps from the log. */
+static int paged_secondary_write(db_stmt_t *s, db_table_t *t)
+{
+    size_t i;
+    db_index_t *ix;
+    db_unique_t *u;
+    if (!ds_vec_size(&t->indexes) && !ds_vec_size(&t->uniques)) return 1;
+    if (!s->db->settings[DB_SETTING_PAGED_SECONDARY] || !db_isnap_secondary(t->disk->index)) return 0;
+    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
+        ix = *(db_index_t **)ds_vec_at(&t->indexes, i);
+        if (ix->count != 1 || !paged_integer_column(t, ix->columns[0]) ||
+            (ix->options.method != DB_METHOD_BTREE && ix->options.method != DB_METHOD_HASH)) return 0;
+    }
+    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
+        if (s->upsert || s->skip_conflict || u->primary || u->overlaps || u->collated ||
+            u->count != 1 || !paged_integer_column(t, u->columns[0])) return 0;
+    }
+    return 1;
+}
+
+db_status_t db_paged_validate(db_stmt_t *s)
+{
+    db_table_t *t;
+    if (!db_paged_allowed(s)) return db_fail(s->db, DB_STATE, 0, "statement requires a resident writer");
+    if (s->kind != ST_INSERT && s->kind != ST_UPDATE && s->kind != ST_DELETE) return DB_OK;
+    t = s->table;
+    if (!db_disk_indexed(t) || t->identity || t->sequence || t->view_text || t->period_name ||
+        db_versioned(t, NULL, NULL) || !paged_secondary_write(s, t) ||
+        ds_vec_size(&t->foreign_keys) || s->triggers || s->portion_name ||
+        (s->upsert && (s->conflict_unique || t->primary == DB_NONE)) ||
+        s->auto_key || s->default_key || s->identity_fill || s->probe_query ||
+        ds_vec_size(&s->joins) || s->left_derived || s->sources)
+        return db_fail(s->db, DB_STATE, 0, "this write requires a resident table or an explicit key");
+    return DB_OK;
+}
+
+static db_status_t staged_start(db_t *db)
+{
+    db_paged_writer_t *w;
+    ds_status_t rc;
+    unsigned long n;
+    w = db->writer;
+    w->first = ds_page_store_count(w->wal);
+    w->prefix = 0;
+    if (!w->first) return db_fail(db, DB_CORRUPT, 0, "missing indexed store");
+    rc = ds_page_store_read(w->wal, w->first - 1, w->head);
+    if (rc != DS_OK) return db_store_error(db, rc);
+    n = get32(w->head + 12);
+    if (!n || n > PAYLOAD_BYTES || memcmp(w->head, "DSDL", 4) ||
+        (get32(w->head + 4) != 1 && get32(w->head + 4) != 2) ||
+        get32(w->head + 8) != w->first - 1 ||
+        get32(w->head + CRC_OFFSET) != db_crc32(0, w->head, CRC_OFFSET))
+        return db_fail(db, DB_CORRUPT, 0, "invalid last live page");
+    if (n + 64 <= PAYLOAD_BYTES) { w->first--; w->prefix = n; }
+    return DB_OK;
+}
+
+/* Record only the affected slots and block summaries. Prior owners can be
+ * restored without allocating. The DSA maps retain capacity after removal,
+ * and we remove all new owners first, including those in a key swap. */
+static db_status_t save_metadata(db_t *db, paged_undo_t *old, ds_vec_t *items)
+{
+    db_disk_table_t *d;
+    db_edit_t *edit;
+    paged_slot_t *slot;
+    paged_block_t *b;
+    unsigned long *v, part;
+    disk_range_t *range;
+    disk_location_t *loc;
+    size_t i;
+    int base;
+    d = old->table->disk;
+    old->slots = d->slots;
+    old->estimate = d->estimate;
+    old->ranges = ds_vec_size(&d->ranges);
+    old->had_tail = d->tail != NULL;
+    if (old->kind == ST_INSERT) return DB_OK;
+    old->changes = (paged_slot_t *)db_calloc(db, old->count, sizeof(*slot));
+    if (!old->changes) return db_alloc_error(db);
+    for (i = 0; i < old->count; i++) {
+        edit = (db_edit_t *)ds_vec_at(items, i);
+        slot = old->changes + i;
+        slot->pos = (unsigned long)edit->position;
+        if (i && slot->pos <= old->changes[i-1].pos)
+            return db_fail(db, DB_STATE, 0, "paged edits must follow physical order");
+        loc = (disk_location_t *)ds_rh_map_get(&d->edits, &slot->pos);
+        if (loc) { slot->location = *loc; slot->edited = 1; }
+        v = d->tail ? (unsigned long *)ds_rh_map_get(&d->tail->versions, &slot->pos) : NULL;
+        if (v) memcpy(slot->version, v, sizeof(slot->version));
+        base = slot->pos < d->base_slots;
+        part = base ? slot->pos / DISK_RANGE_ROWS : range_for_slot(d, slot->pos);
+        if (part == DB_NONE) return db_fail(db, DB_CORRUPT, 0, "missing edited block");
+        b = (paged_block_t *)ds_vec_back(&old->blocks);
+        if (b && b->part == part && b->base == base) continue;
+        if (!i && old->count == 1 && ds_vec_reserve(&old->blocks, 1) != DS_OK)
+            return db_alloc_error(db);
+        b = (paged_block_t *)ds_vec_emplace(&old->blocks);
+        if (!b) return db_alloc_error(db);
+        b->base = base; b->part = part;
+        range = base ? (d->tail ? (disk_range_t *)ds_rh_map_get(&d->tail->blocks, &part) : NULL) :
+                       (disk_range_t *)ds_vec_at(&d->ranges, part);
+        b->present = range != NULL;
+        if (range) b->range = *range;
+    }
+    return DB_OK;
+}
+
+static void free_metadata(db_t *db, paged_undo_t *old)
+{
+    db_free(db, old->changes);
+    ds_vec_destroy(&old->blocks);
+}
+
+static void restore_metadata(db_t *db, paged_undo_t *old)
+{
+    db_disk_table_t *d;
+    live_overlay_t *tail;
+    unsigned long pos, *v, *owner;
+    size_t i;
+    paged_slot_t *slot;
+    paged_block_t *b;
+    d = old->table->disk;
+    tail = d->tail;
+    if (tail) { db_free(db, tail->ordered); tail->ordered = NULL; }
+    if (!old->had_tail) {
+        release_overlay(db, d);
+        tail = NULL;
+    }
+    for (i = 0; i < old->count; i++) {
+        slot = old->changes ? old->changes + i : NULL;
+        pos = slot ? slot->pos : old->slots + i;
+        if (slot && slot->edited)
+            (void)ds_rh_map_put(&d->edits, &pos, &slot->location);
+        else if (slot) (void)ds_rh_map_remove(&d->edits, &pos, NULL);
+        if (!tail) continue;
+        v = (unsigned long *)ds_rh_map_get(&tail->versions, &pos);
+        if (!v) continue;
+        if (old->table->primary != DB_NONE && v[0] != U32_MAX_VALUE) {
+            owner = (unsigned long *)ds_rh_map_get(&tail->owners, v + 4);
+            if (owner && *owner == pos) (void)ds_rh_map_remove(&tail->owners, v + 4, NULL);
+        }
+        if (slot && slot->version[2]) memcpy(v, slot->version, sizeof(slot->version));
+        else (void)ds_rh_map_remove(&tail->versions, &pos, NULL);
+    }
+    if (tail && old->changes && old->table->primary != DB_NONE)
+        for (i = 0; i < old->count; i++) {
+            slot = old->changes + i;
+            if (slot->version[2])
+                (void)ds_rh_map_put(&tail->owners, slot->version + 4, &slot->pos);
+        }
+    for (i = 0; i < ds_vec_size(&old->blocks); i++) {
+        b = (paged_block_t *)ds_vec_at(&old->blocks, i);
+        if (!b->base) *(disk_range_t *)ds_vec_at(&d->ranges, b->part) = b->range;
+        else if (tail && b->present) (void)ds_rh_map_put(&tail->blocks, &b->part, &b->range);
+        else if (tail) (void)ds_rh_map_remove(&tail->blocks, &b->part, NULL);
+    }
+    (void)ds_vec_resize(&d->ranges, old->ranges, NULL);
+    d->slots = old->slots;
+    d->estimate = old->estimate;
+    old->table->last_id = old->last_id;
+    old->table->holes = old->holes;
+    old->table->write_serial++;
+}
+
+size_t db_paged_pending(const db_t *db)
+{
+    return db->writer->records;
+}
+
+void db_paged_undo(db_t *db, size_t count)
+{
+    paged_undo_t old;
+    while (db_paged_pending(db) > count) {
+        ds_vec_pop(&db->writer->undo, &old);
+        db->writer->records -= old.records;
+        restore_metadata(db, &old);
+        db->logged_changes = old.logged;
+        db_live_index_restore(db, &old.live);
+        pending_rewind(db, old.bytes, old.crc);
+        free_metadata(db, &old);
+    }
+}
+
+db_status_t db_paged_commit(db_t *db)
+{
+    db_paged_writer_t *w;
+    paged_undo_t *entry;
+    db_status_t status;
+    size_t i, n;
+    w = db->writer;
+    n = db_paged_pending(db);
+    if (!n) return DB_OK;
+    status = db_live_append(db, NULL, 0); /* Stream the private segment in bounded blocks. */
+    if (status != DB_OK) return status;
+    /* No allocation or fallible index work after the WAL commit. */
+    w->stats.commits++;
+    w->stats.records += n;
+    db_live_index_segment(db);
+    for (i = 0; i < ds_vec_size(&w->undo); i++) {
+        entry = (paged_undo_t *)ds_vec_at(&w->undo, i);
+        if (entry->kind == ST_INSERT) {
+            w->stats.inserts += entry->count;
+            entry->table->stat_inserted += entry->count;
+        } else if (entry->kind == ST_UPDATE) {
+            w->stats.updates += entry->count * entry->records;
+            entry->table->stat_updated += entry->count * entry->records;
+        } else {
+            w->stats.deletes += entry->count;
+            entry->table->stat_deleted += entry->count;
+        }
+        free_metadata(db, entry);
+    }
+    ds_vec_clear(&w->undo);
+    w->records = 0;
+    pending_rewind(db, 0, 0);
+    return DB_OK;
+}
+
+static db_status_t replay_pending(db_t *db, db_kind_t kind, size_t offset)
+{
+    snapshot_stream_t s;
+    disk_location_t loc;
+    ds_status_t rc;
+    size_t end;
+    memset(&s, 0, sizeof(s));
+    s.db = db; s.magic = "DSDL";
+    rc = ds_pager_init(&s.pager, db->read_store, 2, NULL, &db->context);
+    if (rc != DS_OK) return db_store_error(db, rc);
+    offset += db->writer->prefix;
+    loc.page = db->writer->first + offset / PAYLOAD_BYTES;
+    loc.offset = offset % PAYLOAD_BYTES;
+    seek_location(&s, loc);
+    if (s.status == DB_OK) {
+        if (kind == ST_INSERT) read_insert(&s);
+        else read_edits(&s, kind);
+    }
+    end = db->writer->prefix + pending_size(db->writer);
+    if (s.status == DB_OK && (s.number - db->writer->first) * PAYLOAD_BYTES + s.position != end)
+        corrupt(&s);
+    finish_page(&s, 0);
+    ds_pager_discard(&s.pager);
+    return s.status;
+}
+
+/* The WAL still contains every statement. Consecutive appends to one
+ * table can be undone from a single high-water mark, and repeated
+ * changes to one slot need just its first before-image. Never merge
+ * across an active savepoint or before the new statement succeeds. */
+static void coalesce_undo(db_t *db)
+{
+    db_paged_writer_t *w;
+    db_savepoint_t *mark;
+    paged_undo_t *prior, *last;
+    size_t n;
+    w = db->writer;
+    n = ds_vec_size(&w->undo);
+    if (n < 2) return;
+    mark = (db_savepoint_t *)ds_vec_back(&db->savepoints);
+    if (mark && mark->change_count == w->records - 1) return;
+    prior = (paged_undo_t *)ds_vec_at(&w->undo, n-2);
+    last = (paged_undo_t *)ds_vec_back(&w->undo);
+    if (prior->kind != last->kind || prior->table != last->table) return;
+    if (last->kind == ST_INSERT) prior->count += last->count;
+    else if (last->kind != ST_UPDATE || last->count != 1 || prior->count != 1 ||
+             last->changes->pos != prior->changes->pos) return;
+    prior->records++;
+    free_metadata(db, last);
+    ds_vec_pop(&w->undo, NULL);
+}
+
+static db_status_t stage_rows(db_stmt_t *stmt, ds_vec_t *items, db_kind_t kind, int complete)
+{
+    db_t *db;
+    db_paged_writer_t *w;
+    db_table_t *table;
+    snapshot_stream_t s;
+    paged_undo_t old;
+    db_edit_t *edit;
+    db_status_t status;
+    size_t i, n, count, offset;
+    db = stmt->db;
+    w = db->writer;
+    table = stmt->table;
+    count = ds_vec_size(items);
+    if (!count) return DB_OK;
+    n = db_paged_pending(db);
+    if (n >= U32_MAX_VALUE) return db_fail(db, DB_LIMIT, 0, "too many transaction records");
+    if (!n) {
+        status = staged_start(db);
+        if (status != DB_OK) return status;
+    }
+    memset(&old, 0, sizeof(old));
+    old.table = table;
+    old.kind = kind;
+    old.count = count;
+    old.records = 1;
+    ds_vec_init(&old.blocks, sizeof(paged_block_t), &db->context);
+    old.last_id = table->last_id;
+    old.holes = table->holes;
+    old.logged = db->logged_changes;
+    old.bytes = pending_size(w);
+    old.crc = partial_crc(w);
+    db_live_index_stats(db, &old.live);
+    memset(&s, 0, sizeof(s));
+    s.db = db; s.private_output = 1;
+    if (!n) write_u32(&s, 1);
+    write_byte(&s, kind == ST_INSERT ? 2 : kind == ST_UPDATE ? 3 : 4);
+    offset = pending_size(w);
+    write_name(&s, table->name);
+    if (kind == ST_INSERT) write_u32(&s, table->disk->slots);
+    write_u32(&s, count);
+    for (i = 0; i < count && s.status == DB_OK; i++) {
+        if (kind == ST_INSERT) write_row(&s, table, *(db_value_t **)ds_vec_at(items, i));
+        else {
+            edit = (db_edit_t *)ds_vec_at(items, i);
+            write_u32(&s, edit->position);
+            if (kind == ST_UPDATE) write_row(&s, table, edit->after);
+        }
+    }
+    status = s.status;
+    if (status == DB_OK) status = spill_flush(db);
+    if (status == DB_OK && staged_count(w) > U32_MAX_VALUE)
+        status = db_fail(db, DB_LIMIT, 0, "transaction exceeds page address space");
+    if (status == DB_OK) status = save_metadata(db, &old, items);
+    if (status == DB_OK && ds_vec_push(&w->undo, &old) != DS_OK) status = db_alloc_error(db);
+    if (status != DB_OK) {
+        pending_rewind(db, old.bytes, old.crc);
+        free_metadata(db, &old);
+        return status;
+    }
+    if (table->disk->tail) {
+        db_free(db, table->disk->tail->ordered);
+        table->disk->tail->ordered = NULL;
+    }
+    w->records++;
+    status = replay_pending(db, kind, offset);
+    if (status == DB_OK && complete && !db->transaction) status = db_finish_transaction(db);
+    if (status != DB_OK) { db_paged_undo(db, n); return status; }
+    if (complete) {
+        if (db->transaction) coalesce_undo(db);
+        stmt->changes = count;
+    }
+    return DB_OK;
+}
+
+/* Each final value must have at most one owner in the statement.
+ * Once that is true, values already held by these same slots are safe:
+ * they can stay in place or move between them, including whole cycles.
+ * New values still require positive validation against authoritative rows. */
+typedef struct paged_unique_set {
+    db_unique_t *key;
+    db_map_t values;
+} paged_unique_set_t;
+
+static int paged_key_changed(db_edit_t *edits, size_t n, size_t col)
+{
+    size_t i;
+    const db_value_t *a, *b;
+    for (i = 0; i < n; i++) {
+        a = edits[i].before + col;
+        b = edits[i].after + col;
+        if (a->type != b->type || (a->type != DB_NULL && db_compare_values(a, b))) return 1;
+    }
+    return 0;
+}
+
+static db_status_t paged_new_values(db_stmt_t *s, paged_unique_set_t *set, ds_vec_t *items,
+                                    db_edit_t *edits)
+{
+    const db_value_t *row, *value;
+    db_unique_t *u;
+    size_t i, n, col;
+    ds_status_t rc;
+    u = set->key;
+    col = u->columns[0];
+    n = ds_vec_size(items);
+    for (i = 0; i < n; i++) {
+        if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+        row = edits ? edits[i].after : *(db_value_t **)ds_vec_at(items, i);
+        value = row + col;
+        if (value->type == DB_NULL && !u->nulls_not_distinct) continue;
+        rc = db_map_insert(&set->values, value, NULL);
+        if (rc == DS_EXISTS) return db_unique_violation(s->db, u);
+        if (rc != DS_OK) return db_store_error(s->db, rc);
+    }
+    if (edits) for (i = 0; i < n; i++) {
+        if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+        value = edits[i].before + col;
+        if (value->type == DB_NULL && !u->nulls_not_distinct) continue;
+        if (!db_map_contains(&set->values, value)) continue;
+        rc = db_map_remove(&set->values, value, NULL);
+        if (rc != DS_OK) return db_store_error(s->db, rc);
+    }
+    return DB_OK;
+}
+
+/* Probe all proposed sets in a single forward pass. Check the latest
+ * versions, including pending writes. Never infer absence from a missing
+ * derived posting. UPDATE edits follow physical order. */
+static db_status_t paged_unique_scan(db_stmt_t *s, paged_unique_set_t *sets, size_t count,
+                                     db_edit_t *edits, size_t n)
+{
+    db_stmt_t reader;
+    db_unique_t *u;
+    const db_value_t *row, *value;
+    db_status_t status;
+    size_t i, j;
+    table_scan(&reader, s->db, s->table);
+    reader.page_own = 1;
+    for (j = 0; j < count; j++) reader.page_columns[sets[j].key->columns[0]] = 1;
+    i = 0;
+    while ((status = db_disk_next(&reader, &row)) == DB_ROW) {
+        if (edits && i < n && edits[i].position == reader.disk_scan->slot - 1) { i++; continue; }
+        for (j = 0; j < count; j++) {
+            u = sets[j].key;
+            value = row + u->columns[0];
+            if (value->type == DB_NULL && !u->nulls_not_distinct) continue;
+            if (db_map_contains(&sets[j].values, value)) {
+                status = db_unique_violation(s->db, u);
+                break;
+            }
+        }
+        if (status != DB_ROW) break;
+    }
+    db_disk_close(&reader);
+    db_add_page_stats(&s->page_stats, &reader.page_stats);
+    if (status != DB_DONE) return status;
+    if (edits && i != n) return db_fail(s->db, DB_STATE, 0, "missing paged update slot");
+    return DB_OK;
+}
+
+static db_status_t paged_unique_group(db_stmt_t *s, ds_vec_t *items, size_t first, size_t end)
+{
+    paged_unique_set_t sets[DB_MAX_UNIQUES];
+    db_unique_t *u;
+    db_edit_t *edits;
+    db_status_t status;
+    size_t i, count, n;
+    edits = s->kind == ST_UPDATE ? (db_edit_t *)ds_vec_data(items) : NULL;
+    n = ds_vec_size(items);
+    count = 0;
+    status = DB_OK;
+    for (i = first; i < end; i++) {
+        if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
+        u = *(db_unique_t **)ds_vec_at(&s->table->uniques, i);
+        if (edits && !paged_key_changed(edits, n, u->columns[0])) continue;
+        status = db_tuple_map_db(s->db, &sets[count].values, &u->count, 0, DB_MAP_ROLE_OTHER);
+        if (status != DB_OK) break;
+        sets[count].key = u;
+        status = paged_new_values(s, sets + count, items, edits);
+        if (db_map_size(&sets[count].values)) count++;
+        else db_map_destroy(&sets[count].values);
+        if (status != DB_OK) break;
+    }
+    if (status == DB_OK && count) status = paged_unique_scan(s, sets, count, edits, n);
+    while (count) db_map_destroy(&sets[--count].values);
+    return status;
+}
+
+db_status_t db_paged_check_uniques(db_stmt_t *s, ds_vec_t *items)
+{
+    db_status_t status;
+    size_t first, count, width, end;
+    if (!ds_vec_size(items)) return DB_OK;
+    count = ds_vec_size(&s->table->uniques);
+    width = count > DB_MAX_UNIQUES ? DB_MAX_UNIQUES : count;
+    first = 0;
+    while (first < count) {
+        end = width < count - first ? first + width : count;
+        status = paged_unique_group(s, items, first, end);
+        /* Combining checks is optional. Before any staging, retry a
+         * smaller group on budget pressure down to one key at a time. */
+        if (status == DB_LIMIT && s->db->allocation_error == DB_LIMIT && end - first > 1) {
+            db_clear_error(s->db);
+            width = (end - first) / 2;
+            continue;
+        }
+        if (status != DB_OK) return status;
+        first = end;
+    }
+    return DB_OK;
+}
+
+db_status_t db_paged_insert(db_stmt_t *s, ds_vec_t *pending)
+{
+    return stage_rows(s, pending, ST_INSERT, 1);
+}
+
+db_status_t db_paged_conflict(db_stmt_t *s, const db_value_t *row, int *found)
+{
+    db_status_t status;
+    unsigned long v[6];
+    db_isnap_probe(s->table->disk->index, 1);
+    status = find_indexed_row(s->db, s->table, 1, indexed_key(s->table, row), 1, v);
+    *found = status == DB_OK;
+    return status == DB_DONE ? DB_OK : status;
+}
+
+/* Validate all final owners as a set. A key held by another affected
+ * slot is available for a swap, a key outside the set is not. */
+static db_status_t check_new_keys(db_stmt_t *s, db_change_t *change)
+{
+    ds_rh_map_t keys;
+    db_edit_t *edits;
+    size_t i, n, lo, hi, mid;
+    unsigned long code, v[6];
+    db_status_t status;
+    ds_status_t rc;
+    n = ds_vec_size(&change->items);
+    edits = (db_edit_t *)ds_vec_data(&change->items);
+    status = overlay_map(s->db, &keys, sizeof(unsigned long));
+    if (status != DB_OK) return status;
+    for (i = 0; i < n; i++) {
+        code = indexed_key(s->table, edits[i].after);
+        rc = ds_rh_map_insert(&keys, &code, &code);
+        if (rc != DS_OK) {
+            status = rc == DS_EXISTS ? db_fail(s->db, DB_CONSTRAINT, 0, "duplicate primary key") :
+                     db_store_error(s->db, rc);
+            break;
+        }
+        db_isnap_probe(s->table->disk->index, 1);
+        status = find_indexed_row(s->db, s->table, 1, code, 1, v);
+        if (status == DB_DONE) { status = DB_OK; continue; }
+        if (status != DB_OK) break;
+        lo = 0; hi = n;
+        while (lo < hi) {
+            mid = lo + (hi - lo) / 2;
+            if (edits[mid].position < v[3]) lo = mid + 1; else hi = mid;
+        }
+        if (lo == n || edits[lo].position != v[3]) {
+            status = db_fail(s->db, DB_CONSTRAINT, 0, "duplicate primary key");
+            break;
+        }
+    }
+    ds_rh_map_destroy(&keys);
+    return status;
+}
+
+db_status_t db_paged_mutate(db_stmt_t *s)
+{
+    db_change_t change;
+    db_edit_t *edit;
+    db_status_t status;
+    const db_value_t *row;
+    size_t width, i, c;
+    db_table_t *t;
+    t = s->table;
+    width = ds_vec_size(&t->columns);
+    memset(&change, 0, sizeof(change));
+    change.table = t; change.kind = s->kind;
+    ds_vec_init(&change.items, sizeof(*edit), &s->db->context);
+    for (i = 0; i < ds_vec_size(&s->targets); i++) {
+        c = ((db_target_t *)ds_vec_at(&s->targets, i))->column;
+        change.assigned[c / 8] |= (unsigned char)(1 << (c % 8));
+    }
+    memset(s->page_columns, 1, width);
+    s->page_own = 1;
+    while ((status = db_disk_next(s, &row)) == DB_ROW) {
+        if (s->predicate) {
+            status = db_test(s, s->predicate, row);
+            if (status == DB_DONE) continue;
+            if (status != DB_ROW) break;
+        }
+        edit = (db_edit_t *)ds_vec_emplace(&change.items);
+        if (!edit) { status = db_alloc_error(s->db); break; }
+        edit->position = s->disk_scan->slot - 1;
+        edit->before = s->disk_scan->row;
+        edit->after = NULL;
+        s->disk_scan->row = NULL;
+        /* An exact cursor is exhausted once it handed over its only row. */
+        if (s->kind == ST_UPDATE) {
+            status = db_updated_row(s, edit, change.assigned);
+            if (status != DB_OK) break;
+        }
+        if (s->returning) {
+            status = db_return_row(s, s->kind == ST_UPDATE ? edit->after : edit->before);
+            if (status != DB_OK) break;
+        }
+        if (s->disk_scan->direct) { status = DB_DONE; break; }
+    }
+    db_disk_close(s);
+    if (status == DB_DONE) status = DB_OK;
+    c = t->primary;
+    if (status == DB_OK && s->kind == ST_UPDATE && c != DB_NONE &&
+        ((change.assigned[c / 8] & (1 << (c % 8))) || ds_vec_size(&t->generated)))
+        status = check_new_keys(s, &change);
+    if (status == DB_OK && s->kind == ST_UPDATE)
+        status = db_paged_check_uniques(s, &change.items);
+    if (status == DB_OK) status = stage_rows(s, &change.items, s->kind, 1);
+    /* Unassigned strings are shared by the two images. Release changed
+     * cells first, then the originals that came from the paged cursor. */
+    for (i = 0; i < ds_vec_size(&change.items); i++) {
+        edit = (db_edit_t *)ds_vec_at(&change.items, i);
+        if (edit->after) {
+            for (c = 0; c < width; c++)
+                if (!db_is_string(edit->after[c].type) ||
+                    edit->after[c].u.basic.text.data != edit->before[c].u.basic.text.data)
+                    db_value_release(s->db, edit->after + c);
+            db_free(s->db, edit->after);
+        }
+        db_row_destroy(s->db, edit->before, width);
+    }
+    ds_vec_destroy(&change.items);
+    return status;
+}
+
+/* Each probe sees earlier changes of this statement. In particular a
+ * duplicate input key can update a row inserted by the previous input.
+ * The scan owns the old image and must not cache a partially written
+ * private page across a subsequent probe. */
+static db_status_t paged_conflict_row(db_stmt_t *s, db_value_t *incoming,
+                                      db_change_t *change, ds_vec_t *inserts)
+{
+    db_status_t status;
+    db_disk_scan_t *scan;
+    db_edit_t edit;
+    db_table_t *t;
+    const db_value_t *row;
+    unsigned long target[6];
+    int found;
+    t = s->table;
+    db_isnap_probe(t->disk->index, 1);
+    status = find_indexed_row(s->db, t, 1, indexed_key(t, incoming), 1, target);
+    if (status == DB_DONE) {
+        if (t->last_id == DB_ROW_ID_MAX)
+            return db_fail(s->db, DB_LIMIT, 0, "table row ID space exhausted");
+        s->left_id = t->last_id + 1;
+        if (s->returning) {
+            status = db_return_row(s, incoming);
+            if (status != DB_OK) return status;
+        }
+        ds_vec_clear(inserts);
+        if (ds_vec_push(inserts, &incoming) != DS_OK) return db_alloc_error(s->db);
+        return stage_rows(s, inserts, ST_INSERT, 0);
+    }
+    if (status != DB_OK) return status;
+    scan = (db_disk_scan_t *)db_calloc(s->db, 1, sizeof(*scan));
+    if (!scan) return db_alloc_error(s->db);
+    scan->stream.db = s->db;
+    scan->stream.magic = "DSDL";
+    memcpy(scan->target, target, sizeof(target));
+    s->disk_scan = scan;
+    status = read_indexed_point(s, scan, &row);
+    if (status != DB_ROW) return status;
+    edit.position = target[3];
+    edit.before = scan->row;
+    status = db_upsert_image(s, change, &edit, incoming);
+    if (status != DB_OK) return status;
+    if (indexed_key(t, edit.before) != indexed_key(t, edit.after)) {
+        status = db_paged_conflict(s, edit.after, &found);
+        if (status == DB_OK && found) status = db_fail(s->db, DB_CONSTRAINT, 0, "duplicate primary key");
+    }
+    if (status == DB_OK && s->returning) status = db_return_row(s, edit.after);
+    ds_vec_clear(&change->items);
+    if (status == DB_OK && ds_vec_push(&change->items, &edit) != DS_OK)
+        status = db_alloc_error(s->db);
+    if (status == DB_OK) status = stage_rows(s, &change->items, ST_UPDATE, 0);
+    db_row_destroy(s->db, edit.after, ds_vec_size(&t->columns));
+    return status;
+}
+
+/* Stage in input order, publish once. Keep the first undo boundary
+ * distinct from earlier statements until even RETURNING has succeeded. */
+db_status_t db_paged_upsert(db_stmt_t *s, ds_vec_t *pending)
+{
+    db_change_t change;
+    ds_vec_t inserts;
+    db_status_t status;
+    size_t i, mark, changed;
+    memset(&change, 0, sizeof(change));
+    change.table = s->table;
+    change.kind = ST_UPDATE;
+    ds_vec_init(&change.items, sizeof(db_edit_t), &s->db->context);
+    ds_vec_init(&inserts, sizeof(db_value_t *), &s->db->context);
+    mark = db_paged_pending(s->db);
+    status = DB_OK;
+    changed = 0;
+    for (i = 0; i < ds_vec_size(pending); i++) {
+        if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
+        status = paged_conflict_row(s, *(db_value_t **)ds_vec_at(pending, i), &change, &inserts);
+        db_disk_close(s);
+        if (status == DB_DONE) { status = DB_OK; continue; }
+        if (status != DB_OK) break;
+        if (++changed > 1) coalesce_undo(s->db);
+    }
+    ds_vec_destroy(&inserts);
+    ds_vec_destroy(&change.items);
+    if (status == DB_OK && changed && !s->db->transaction) status = db_finish_transaction(s->db);
+    if (status != DB_OK) db_paged_undo(s->db, mark);
+    else {
+        if (changed == 1 && s->db->transaction) coalesce_undo(s->db);
+        s->changes = changed;
+    }
+    return status;
+}

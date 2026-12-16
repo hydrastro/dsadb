@@ -48,6 +48,9 @@ STREAM_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(Record))
 def bind(lib):
     vp = ctypes.c_void_p
     for name, args, res in (
+            ("db_open_paged_writer", [vp, ctypes.c_char_p, ctypes.POINTER(vp)], ctypes.c_int),
+            ("db_set_paged_write_memory", [vp, ctypes.c_size_t], ctypes.c_int),
+            ("db_compact_paged", [vp, ctypes.c_char_p, ctypes.c_char_p, vp], ctypes.c_int),
             ("db_set_change_stream", [vp, STREAM_FN, vp], ctypes.c_int),
             ("db_stream_apply", [vp, ctypes.POINTER(Record)], ctypes.c_int),
             ("db_stream_serial", [vp], ctypes.c_ulong),
@@ -56,6 +59,10 @@ def bind(lib):
             ("db_recover", [vp, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_int,
                             ctypes.POINTER(ctypes.c_ulong)], ctypes.c_int),
             ("db_set_standby", [vp, ctypes.c_int], None),
+            ("db_store_instance", [vp], ctypes.c_char_p),
+            ("db_identity_renew", [vp], ctypes.c_int),
+            ("db_identity_history", [vp], ctypes.c_char_p),
+            ("db_history_find", [ctypes.c_char_p,ctypes.c_char_p,ctypes.POINTER(ctypes.c_ulong)], ctypes.c_int),
             ("db_identity", [vp], ctypes.c_char_p)):
         f = getattr(lib, name)
         f.argtypes = args
@@ -303,9 +310,123 @@ def run_round(engine, rng, seed):
         shutil.rmtree(root, ignore_errors=True)
 
 
+def paged_history(engine):
+    """Replay a spilled segment, a compact marker and edits using the new slots."""
+    lib = engine.lib
+
+    class Writer(Database):
+        def __init__(self, path, archive):
+            self.e = engine
+            self.handle = ctypes.c_void_p()
+            check(lib.db_open_paged_writer(None, path.encode(), ctypes.byref(self.handle)), 0, "paged open")
+            check(lib.db_set_paged_write_memory(self.handle, 0), 0, "force spill")
+            check(lib.db_set_archive(self.handle, archive.encode()), 0, "resume archive")
+
+    with tempfile.TemporaryDirectory() as root:
+        path, replica, archive = [os.path.join(root, x) for x in ("primary", "replica", "archive")]
+        db = Database(engine, path)
+        db.run("CREATE TABLE t(k INT PRIMARY KEY, label TEXT)")
+        db.run("INSERT INTO t VALUES (1,'one'),(2,'two'),(3,'three')")
+        db.run("VACUUM (INDEXED)")
+        check(lib.db_backup(db.handle, replica.encode()), 0, "backup before paged writes")
+        identity = lib.db_identity(db.handle)
+        serial = lib.db_stream_serial(db.handle)
+        db.close()
+        db = Writer(path, archive)
+        db.run("BEGIN")
+        db.run("DELETE FROM t WHERE k=1")
+        db.run("INSERT INTO t VALUES(4,'four')")
+        db.run("SAVEPOINT a")
+        db.run("UPDATE t SET label='discarded'")
+        db.run("ROLLBACK TO a")
+        db.run("UPDATE t SET label='" + "w"*9000 + "' WHERE k=2")
+        db.run("COMMIT")
+        db.run("BEGIN")
+        db.run("DELETE FROM t")
+        db.run("ROLLBACK")
+        check(lib.db_stream_serial(db.handle), serial+1, "one private transaction")
+        db.close()
+        check(lib.db_compact_paged(None, path.encode(), archive.encode(), None), 0, "archive compact marker")
+        db = Writer(path, archive)
+        db.run("UPDATE t SET k=8 WHERE k=3")
+        query = "SELECT CAST(ROW_ID() AS INT),k,label FROM t ORDER BY k"
+        expected = [(2,2,"w"*9000),(4,4,"four"),(3,8,"three")]
+        check(db.run(query), expected, "compacted paged primary")
+        check(lib.db_stream_serial(db.handle), serial+3, "new generation and next write")
+        check(lib.db_identity(db.handle), identity, "history identity")
+        db.close()
+        db = Database(engine, replica)
+        applied = ctypes.c_ulong()
+        check(lib.db_recover(db.handle, archive.encode(), None, 0, 1, ctypes.byref(applied)), 0, "archive restore")
+        check(applied.value, 3, "restored spill, compaction and update")
+        check(db.run(query), expected, "restored primary")
+        check(lib.db_stream_serial(db.handle), serial+3, "restored serial")
+        db.check()
+        db.close()
+
+
+def history_boundaries(engine):
+    """A base backup shares a history, a promoted copy forks at a known serial."""
+    lib = engine.lib
+    with tempfile.TemporaryDirectory() as root:
+        path = os.path.join(root, 'source')
+        replica = os.path.join(root, 'branch')
+        source = Database(engine,path)
+        source.run("CREATE TABLE t(k INT PRIMARY KEY)")
+        source.run("INSERT INTO t VALUES (1),(2),(3)")
+        identity = lib.db_identity(source.handle)
+        instance = lib.db_store_instance(source.handle)
+        check(len(identity),16,'history identifier')
+        check(len(instance),16,'store instance')
+        serial = lib.db_stream_serial(source.handle)
+        counter = "SELECT CAST(xact_commit AS INTEGER) FROM pg_stat_database"
+        before = source.run(counter)[0][0]
+        check(source.run(counter)[0][0] > before,True,'read-only work changes the commit counter')
+        check(lib.db_stream_serial(source.handle),serial,'reads produce no stream record')
+        source.run("BEGIN")
+        source.run("INSERT INTO t VALUES (4)")
+        source.run("ROLLBACK")
+        check(lib.db_stream_serial(source.handle),serial,'rollback')
+        source.run("CHECKPOINT")
+        check(lib.db_stream_serial(source.handle),serial,'checkpoint')
+        check(lib.db_backup(source.handle,replica.encode()),0,'base backup')
+        branch = Database(engine,replica)
+        check(lib.db_identity(branch.handle),identity,'copy shares history')
+        check(lib.db_stream_serial(branch.handle),serial,'copy position')
+        check(lib.db_store_instance(branch.handle) != instance,True,'copy owns different pages')
+        check(lib.db_identity_renew(branch.handle),0,'promotion')
+        promoted = lib.db_identity(branch.handle)
+        check(promoted != identity,True,'new history')
+        fork = ctypes.c_ulong()
+        check(lib.db_history_find(lib.db_identity_history(branch.handle),identity,ctypes.byref(fork)),1,'ancestor')
+        check(fork.value,serial,'last shared serial')
+        source.run("INSERT INTO t VALUES(41)")
+        branch.run("INSERT INTO t VALUES(42)")
+        check(lib.db_stream_serial(source.handle),lib.db_stream_serial(branch.handle),'same position across forks')
+        source.run("DELETE FROM t WHERE k=2")
+        source.run("VACUUM")
+        check(lib.db_store_instance(source.handle) != instance,True,'compaction rewrites the physical instance')
+        check(lib.db_identity(source.handle),identity,'compaction retains history')
+        source.close()
+        branch.close()
+        for directory,history,last in ((path,identity,41),(replica,promoted,42)):
+            db = Database(engine,directory)
+            check(lib.db_identity(db.handle),history,'history after reopen')
+            check(db.run(counter)[0][0],0,'commit counter resets after reopen')
+            check(db.run("SELECT k FROM t WHERE ROW_ID()=4"),[(last,)],'same row number on different branches')
+            if directory == replica:
+                check(lib.db_history_find(lib.db_identity_history(db.handle),identity,ctypes.byref(fork)),1,
+                      'ancestor after reopen')
+                check(fork.value,serial,'durable branch point')
+            db.check()
+            db.close()
+
+
 def main():
     engine = Engine(sys.argv[1])
     bind(engine.lib)
+    history_boundaries(engine)
+    paged_history(engine)
     rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 6
     seed = int(sys.argv[3]) if len(sys.argv) > 3 else 7
     rng = random.Random(seed)

@@ -1,0 +1,671 @@
+/* Indexed, immutable snapshot. The same file holds its manifest, the
+ * normal DSDB stream and a DSA paged B+ tree. Only the finished file
+ * is published (snapshot_file.c). Each pager has its own page numbers. */
+#define _POSIX_C_SOURCE 200809L
+#include "snapshot.h"
+#include <dsa/structures/paged_btree.h>
+#include <dsa/structures/posix_store.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define MAX_U32 4294967295UL
+#define TREE_BYTES (DB_PAGE_BYTES - 16)
+#define INDEX_VALUE_BYTES 24
+#define INDEX_VERSION 1
+#define POSTING_VERSION 2
+
+struct db_isnap {
+    db_t *db;
+    ds_page_store_t file, data, index;
+    ds_pager_t pager;
+    ds_pbtree_t tree;
+    unsigned long pages, capacity, index_pages;
+    int writing, ready, secondary;
+    db_indexed_stats_t stats;
+    db_live_index_stats_t live;
+    unsigned long last_used;
+};
+
+int db_isnap_secondary(const db_isnap_t *x)
+{
+    return x->secondary;
+}
+
+static unsigned long get_word(const unsigned char *src)
+{
+    return (unsigned long)src[0] | ((unsigned long)src[1] << 8) |
+           ((unsigned long)src[2] << 16) | ((unsigned long)src[3] << 24);
+}
+
+static int supported_version(const unsigned char *header)
+{
+    unsigned long version;
+    version = get_word(header + 4);
+    return version == INDEX_VERSION || version == POSTING_VERSION;
+}
+
+static void set_word(unsigned char *dst, unsigned long value)
+{
+    int i;
+    for (i = 0; i < 4; i++) { dst[i] = (unsigned char)value; value >>= 8; }
+}
+
+static int checked(const unsigned char *page)
+{
+    return get_word(page + DB_PAGE_BYTES - 4) == db_crc32(0, page, DB_PAGE_BYTES - 4);
+}
+
+static void seal(unsigned char *page)
+{
+    set_word(page + DB_PAGE_BYTES - 4, db_crc32(0, page, DB_PAGE_BYTES - 4));
+}
+
+static unsigned long data_count(const void *impl)
+{
+    return ((const db_isnap_t *)impl)->pages;
+}
+
+static unsigned long index_count(const void *impl)
+{
+    return ((const db_isnap_t *)impl)->index_pages;
+}
+
+static ds_status_t data_read(void *impl, unsigned long number, void *out)
+{
+    db_isnap_t *x;
+    x = (db_isnap_t *)impl;
+    if (number >= x->pages) { memset(out, 0, DB_PAGE_BYTES); return DS_OK; }
+    x->stats.data_reads++;
+    return ds_page_store_read(&x->file, 1 + number, out);
+}
+
+static ds_status_t data_write(void *impl, unsigned long number, const void *buf)
+{
+    db_isnap_t *x;
+    ds_status_t rc;
+    x = (db_isnap_t *)impl;
+    if (!x->writing || number >= x->capacity) return DS_ERR_INVALID;
+    rc = ds_page_store_write(&x->file, 1 + number, buf);
+    if (rc == DS_OK && number >= x->pages) x->pages = number + 1;
+    return rc;
+}
+
+static ds_status_t index_read(void *impl, unsigned long number, void *out)
+{
+    db_isnap_t *x;
+    unsigned char page[DB_PAGE_BYTES];
+    ds_status_t rc;
+    x = (db_isnap_t *)impl;
+    if (number >= x->index_pages) { memset(out, 0, TREE_BYTES); return DS_OK; }
+    x->stats.index_reads++;
+    rc = ds_page_store_read(&x->file, 1 + x->capacity + number, page);
+    if (rc != DS_OK) return rc;
+    if (!checked(page) || memcmp(page, "DSIP", 4) || get_word(page + 4) != number ||
+        get_word(page + 8) != x->capacity) return DS_ERR_INVALID;
+    memcpy(out, page + 12, TREE_BYTES);
+    return DS_OK;
+}
+
+static ds_status_t index_write(void *impl, unsigned long number, const void *buf)
+{
+    db_isnap_t *x;
+    unsigned char page[DB_PAGE_BYTES];
+    ds_status_t rc;
+    x = (db_isnap_t *)impl;
+    if (!x->writing) return DS_ERR_INVALID;
+    if (number >= MAX_U32 - 1 - x->capacity) return DS_ERR_OVERFLOW;
+    memcpy(page, "DSIP", 4);
+    set_word(page + 4, number);
+    set_word(page + 8, x->capacity);
+    memcpy(page + 12, buf, TREE_BYTES);
+    seal(page);
+    rc = ds_page_store_write(&x->file, 1 + x->capacity + number, page);
+    if (rc == DS_OK && number >= x->index_pages) x->index_pages = number + 1;
+    return rc;
+}
+
+static ds_status_t sync_view(void *impl)
+{
+    db_isnap_t *x;
+    x = (db_isnap_t *)impl;
+    return x->writing ? ds_page_store_sync(&x->file) : DS_OK;
+}
+
+static ds_status_t no_truncate(void *impl, unsigned long pages)
+{
+    (void)impl;
+    (void)pages;
+    return DS_ERR_UNSUPPORTED;
+}
+
+static void close_view(void *impl)
+{
+    db_isnap_t *x;
+    x = (db_isnap_t *)impl;
+    if (x->ready) ds_pager_discard(&x->pager);
+    ds_page_store_close(&x->file);
+    db_free(x->db, x);
+}
+
+static const ds_page_store_ops_t data_ops = {
+    "dsadb snapshot", 0, data_read, data_write, sync_view, data_count, no_truncate, close_view
+};
+static const ds_page_store_ops_t index_ops = {
+    "dsadb index", 0, index_read, index_write, sync_view, index_count, no_truncate, NULL
+};
+
+static void init_views(db_isnap_t *x, db_t *db, ds_page_store_t *file)
+{
+    memset(x, 0, sizeof(*x));
+    x->db = db;
+    x->file = *file;
+    x->data.ops = &data_ops;
+    x->data.impl = x;
+    x->data.page_size = DB_PAGE_BYTES;
+    x->index.ops = &index_ops;
+    x->index.impl = x;
+    x->index.page_size = TREE_BYTES;
+}
+
+db_isnap_t *db_isnap_reader(db_t *db)
+{
+    if (db && db->read_store && db->live_index) return db->live_index;
+    if (!db || !db->read_store || db->read_store->ops != &data_ops) return NULL;
+    return (db_isnap_t *)db->read_store->impl;
+}
+
+void db_indexed_stats(db_t *db, db_indexed_stats_t *out)
+{
+    db_isnap_t *x;
+    if (!out) return;
+    x = db_isnap_reader(db);
+    if (!x) memset(out, 0, sizeof(*out));
+    else *out = x->stats;
+}
+
+/* The upper word is a file-local namespace. A table owns four adjacent
+ * namespaces (five in a live tree), followed in v2 by any postings. */
+static unsigned long tree_key(unsigned long space, unsigned long key)
+{
+    return space * 65536UL * 65536UL + key;
+}
+
+db_status_t db_isnap_put(db_isnap_t *x, unsigned long space, unsigned long key,
+                         const unsigned long *words)
+{
+    unsigned char value[INDEX_VALUE_BYTES];
+    ds_status_t rc;
+    size_t i;
+    if (space > MAX_U32 || key > MAX_U32) return db_fail(x->db, DB_LIMIT, 0, "indexed key too large");
+    for (i = 0; i < 6; i++) {
+        if (words[i] > MAX_U32) return db_fail(x->db, DB_LIMIT, 0, "indexed location too large");
+        set_word(value + i * 4, words[i]);
+    }
+    rc = ds_pbtree_put(&x->tree, tree_key(space, key), value);
+    if (rc == DS_EXISTS) return db_fail(x->db, DB_CORRUPT, 0, "duplicate snapshot index key");
+    return rc == DS_OK ? DB_OK : db_store_error(x->db, rc);
+}
+
+db_status_t db_isnap_get(db_isnap_t *x, unsigned long space, unsigned long key,
+                         unsigned long *words)
+{
+    unsigned char value[INDEX_VALUE_BYTES];
+    ds_status_t rc;
+    size_t i;
+    rc = ds_pbtree_get(&x->tree, tree_key(space, key), value);
+    if (rc == DS_NOT_FOUND) return db_fail(x->db, DB_CORRUPT, 0, "missing snapshot index entry");
+    if (rc != DS_OK) return db_store_error(x->db, rc);
+    for (i = 0; i < 6; i++) words[i] = get_word(value + i * 4);
+    return DB_OK;
+}
+
+/* Random bulk probes have little locality in the four-frame open-time
+ * cache. Give one call a bounded, independent read-only pager over the
+ * same immutable index. No persistent memory charge or shared cursor
+ * mutation. A failed optional allocation leaves the normal path usable. */
+struct db_bulk_index {
+    ds_pager_t pager;
+    ds_pbtree_t tree;
+};
+
+db_bulk_index_t *db_isnap_bulk_open(db_isnap_t *x, size_t count)
+{
+    size_t frames;
+    db_bulk_index_t *bulk;
+    db_status_t saved;
+    if (count < 64 || x->writing || x->index_pages <= 4) return NULL;
+    frames = db_memory_room(x->db) / (16 * DB_PAGE_BYTES);
+    if (frames > count / 4) frames = count / 4;
+    if (frames > x->index_pages) frames = x->index_pages;
+    if (frames > 128) frames = 128;
+    if (frames <= 4) return NULL;
+    saved = x->db->allocation_error;
+    bulk = (db_bulk_index_t *)db_alloc(x->db, sizeof(*bulk));
+    if (bulk && ds_pager_init(&bulk->pager, &x->index, frames, NULL, &x->db->context) == DS_OK) {
+        bulk->tree = x->tree;
+        bulk->tree.pager = &bulk->pager;
+        return bulk;
+    }
+    db_free(x->db, bulk);
+    x->db->allocation_error = saved;
+    return NULL;
+}
+
+void db_isnap_bulk_close(db_t *db, db_bulk_index_t *bulk)
+{
+    if (!bulk) return;
+    ds_pager_discard(&bulk->pager);
+    db_free(db, bulk);
+}
+
+/* Each ordered scan stays in a single tree namespace. Reverse live
+ * directories use complemented keys, so both directions advance in
+ * leaf order. An overlay can win the merge several times before the
+ * base iterator moves. DSA copies its current value across pager misses. */
+static db_status_t walk_lower(db_isnap_t *x, unsigned long space, unsigned long key,
+                               unsigned long *last, unsigned long *words, db_index_walk_t *walk)
+{
+    ds_pbtree_iter_t *it;
+    ds_status_t rc;
+    unsigned long target;
+    size_t i;
+    it = &walk->iter;
+    target = tree_key(space, key);
+    if (!it->tree) {
+        rc = ds_pbtree_iter_init(it, walk->bulk ? &walk->bulk->tree : &x->tree, target);
+        if (rc != DS_OK) {
+            /* Failed iterator initialization owns no allocation. */
+            memset(it, 0, sizeof(*it));
+            return db_store_error(x->db, rc);
+        }
+        if (ds_pbtree_iter_valid(it) && it->key < target)
+            return db_fail(x->db, DB_CORRUPT, 0, "invalid index traversal");
+    } else {
+        while (ds_pbtree_iter_valid(it) && it->key < target) {
+            if (DB_INTERRUPTED(x->db)) return DB_CANCELLED;
+            rc = ds_pbtree_iter_next(it);
+            if (rc != DS_OK) return db_store_error(x->db, rc);
+        }
+    }
+    if (!ds_pbtree_iter_valid(it) || it->key > tree_key(space, MAX_U32)) return DB_DONE;
+    *last = it->key & MAX_U32;
+    for (i = 0; i < 6; i++) words[i] = get_word(it->value + i * 4);
+    return DB_OK;
+}
+
+db_status_t db_isnap_advance(db_isnap_t *x, unsigned long space, unsigned long key,
+                             unsigned long *last, unsigned long *words, db_index_walk_t *walk)
+{
+    db_index_walk_t temp;
+    db_status_t status;
+    if (walk && !walk->bulk) return walk_lower(x, space, key, last, words, walk);
+    /* Unordered probes share the cache but seek independently. */
+    memset(&temp, 0, sizeof(temp));
+    if (walk) temp.bulk = walk->bulk;
+    status = walk_lower(x, space, key, last, words, &temp);
+    ds_pbtree_iter_destroy(&temp.iter);
+    return status;
+}
+
+void db_isnap_probe(db_isnap_t *x, int primary)
+{
+    if (primary) x->stats.key_probes++;
+    else x->stats.id_probes++;
+}
+
+db_status_t db_isnap_verify(db_t *db)
+{
+    db_isnap_t *x;
+    ds_status_t rc;
+    x = db_isnap_reader(db);
+    if (!x) return DB_OK;
+    rc = ds_pbtree_verify(&x->tree, &db->context);
+    return rc == DS_OK ? DB_OK : db_store_error(db, rc);
+}
+
+static db_status_t open_tree(db_isnap_t *x)
+{
+    ds_status_t rc;
+    if (sizeof(unsigned long) < 8)
+        return db_fail(x->db, DB_FORMAT, 0, "indexed snapshots require 64-bit unsigned long");
+    rc = ds_pager_init(&x->pager, &x->index, x->writing ? 20 : 4, NULL, &x->db->context);
+    if (rc != DS_OK) return db_store_error(x->db, rc);
+    x->ready = 1;
+    rc = ds_pbtree_open(&x->tree, &x->pager, INDEX_VALUE_BYTES);
+    return rc == DS_OK ? DB_OK : db_store_error(x->db, rc);
+}
+
+/* On success the view owns the original store. A resident import reads
+ * only the authoritative data region, allowing an index to be rebuilt. */
+db_status_t db_isnap_wrap(db_t *db, ds_page_store_t *store, int paged)
+{
+    unsigned char header[DB_PAGE_BYTES];
+    db_isnap_t *x;
+    db_status_t status;
+    ds_status_t rc;
+    unsigned long n, data, index;
+    n = ds_page_store_count(store);
+    rc = ds_page_store_read(store, 0, header);
+    if (rc != DS_OK) return db_store_error(db, rc);
+    if (memcmp(header, "DSIX", 4)) return DB_OK;
+    if (!checked(header)) return db_fail(db, DB_CORRUPT, 0, "bad indexed snapshot header");
+    if (!supported_version(header) || get_word(header + 8) != DB_PAGE_BYTES)
+        return db_fail(db, DB_FORMAT, 0, "unsupported indexed snapshot version");
+    data = get_word(header + 12);
+    index = get_word(header + 16);
+    if (!data || index < 2 || data >= n || n - 1 - data != index)
+        return db_fail(db, DB_CORRUPT, 0, "invalid snapshot region sizes");
+    x = (db_isnap_t *)db_alloc(db, sizeof(*x));
+    if (!x) return db_alloc_error(db);
+    init_views(x, db, store);
+    x->secondary = get_word(header + 4) == POSTING_VERSION;
+    x->pages = x->capacity = data;
+    x->index_pages = index;
+    status = paged ? open_tree(x) : DB_OK;
+    if (status == DB_OK && paged && (x->tree.root != get_word(header + 20) ||
+        x->tree.height != get_word(header + 24) || x->tree.count != get_word(header + 28) ||
+        x->tree.free_head != 0))
+        status = db_fail(db, DB_CORRUPT, 0, "snapshot index metadata mismatch");
+    if (status != DB_OK) {
+        if (x->ready) ds_pager_discard(&x->pager);
+        db_free(db, x);
+        return status;
+    }
+    x->stats.data_pages = data;
+    x->stats.index_pages = index;
+    x->stats.entries = x->tree.count;
+    x->stats.height = x->tree.height;
+    *store = x->data;
+    return DB_OK;
+}
+
+db_status_t db_isnap_encode(db_t *db, ds_page_store_t *file)
+{
+    db_isnap_t x;
+    db_status_t status;
+    ds_status_t rc;
+    unsigned char header[DB_PAGE_BYTES];
+    init_views(&x, db, file);
+    x.writing = 1;
+    x.secondary = db->settings[DB_SETTING_PAGED_SECONDARY] != 0;
+    status = db_snapshot_layout(db, NULL, NULL, &x.capacity);
+    if (status != DB_OK) return status;
+    if (!x.capacity || x.capacity > MAX_U32 - 3)
+        return db_fail(db, DB_LIMIT, 0, "indexed snapshot too large");
+    status = open_tree(&x);
+    if (status == DB_OK) status = db_snapshot_layout(db, &x.data, &x, NULL);
+    if (status == DB_OK && (x.pages != x.capacity || x.tree.count > MAX_U32))
+        status = db_fail(db, DB_LIMIT, 0, "snapshot layout or entry count exceeds format");
+    if (status == DB_OK) {
+        rc = ds_pbtree_sync(&x.tree);
+        if (rc == DS_OK) rc = ds_pager_flush(&x.pager);
+        if (rc == DS_OK) rc = ds_pbtree_verify(&x.tree, &db->context);
+        if (rc != DS_OK) status = db_store_error(db, rc);
+    }
+    if (x.ready) ds_pager_discard(&x.pager);
+    if (status != DB_OK) return status;
+    memset(header, 0, sizeof(header));
+    memcpy(header, "DSIX", 4);
+    set_word(header + 4, x.secondary ? POSTING_VERSION : INDEX_VERSION);
+    set_word(header + 8, DB_PAGE_BYTES);
+    set_word(header + 12, x.pages);
+    set_word(header + 16, x.index_pages);
+    set_word(header + 20, x.tree.root);
+    set_word(header + 24, x.tree.height);
+    set_word(header + 28, x.tree.count);
+    seal(header);
+    rc = ds_page_store_write(file, 0, header);
+    if (rc == DS_OK) rc = ds_page_store_sync(file);
+    return rc == DS_OK ? DB_OK : db_store_error(db, rc);
+}
+
+/* A live index has no private copy of the data. Its bookmarks name bytes
+ * in the compacted DSDL segment at the start of the WAL-backed store.
+ * A later commit can grow that segment's last page, never its prefix. */
+int db_live_index_stats(db_t *db, db_live_index_stats_t *out)
+{
+    int active;
+    active = db && db->read_store && db->live_index;
+    if (out) {
+        if (active) *out = db->live_index->live;
+        else memset(out, 0, sizeof(*out));
+    }
+    return active;
+}
+
+void db_live_index_read(db_t *db)
+{
+    db->live_index->stats.data_reads++;
+}
+
+void db_live_index_restore(db_t *db, const db_live_index_stats_t *stats)
+{
+    db->live_index->live = *stats;
+}
+
+void db_live_index_segment(db_t *db)
+{
+    db->live_index->live.tail_segments++;
+}
+
+void db_live_index_change(db_t *db, int kind, int first_slot, int first_block)
+{
+    db_live_index_stats_t *stats;
+    stats = &db->live_index->live;
+    if (kind == ST_INSERT) stats->inserts++;
+    else if (kind == ST_UPDATE) stats->updates++;
+    else stats->deletes++;
+    if (first_slot) stats->changed_slots++;
+    if (first_block) stats->changed_blocks++;
+}
+
+db_status_t db_live_index_base(db_t *db, unsigned long serial, unsigned long entries,
+                               unsigned long pages, size_t used)
+{
+    db_isnap_t *x;
+    x = db->live_index;
+    if (x->live.base_serial != serial || x->stats.entries != entries ||
+        x->live.base_pages != pages || x->last_used != used)
+        return db_fail(db, DB_CORRUPT, 0, "live index does not match compacted segment");
+    return DB_OK;
+}
+
+void db_live_index_close(db_t *db)
+{
+    if (db->live_index) {
+        close_view(db->live_index);
+        db->live_index = NULL;
+    }
+}
+
+static db_status_t live_file(db_t *db, int fd, int writing, db_isnap_t **out)
+{
+    ds_page_store_t file;
+    db_isnap_t *x;
+    ds_status_t rc;
+    rc = ds_page_store_posix_fd(&file, fd, DB_PAGE_BYTES, &db->context);
+    if (rc != DS_OK) {
+        (void)close(fd);
+        return db_store_error(db, rc);
+    }
+    x = (db_isnap_t *)db_alloc(db, sizeof(*x));
+    if (!x) { ds_page_store_close(&file); return db_alloc_error(db); }
+    init_views(x, db, &file);
+    x->writing = writing;
+    x->secondary = writing && db->settings[DB_SETTING_PAGED_SECONDARY];
+    *out = x;
+    return DB_OK;
+}
+
+/* The index is optional. Reject a stale instance, a short copy or a
+ * damaged manifest before reading any schema through it. Once adopted,
+ * an error reading an individual tree page is an ordinary query error. */
+void db_live_index_open(db_t *db)
+{
+    unsigned char header[DB_PAGE_BYTES];
+    struct stat info;
+    db_isnap_t *x;
+    db_error_t saved;
+    db_status_t allocation;
+    unsigned long pages, count;
+    int fd;
+    if (sizeof(unsigned long) < 8) return;
+    fd = openat(db_live_directory(db), DB_LIVE_INDEX_NAME, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return;
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_nlink != 1 ||
+        info.st_size < 3 * DB_PAGE_BYTES || info.st_size % DB_PAGE_BYTES) {
+        (void)close(fd);
+        return;
+    }
+    x = NULL;
+    saved = db->error;
+    allocation = db->allocation_error;
+    if (live_file(db, fd, 0, &x) != DB_OK) goto ignore;
+    if (ds_page_store_read(&x->file, 0, header) != DS_OK || memcmp(header, "DSLI", 4) ||
+        !checked(header) || !supported_version(header) ||
+        get_word(header + 8) != DB_PAGE_BYTES || !*db_store_instance(db) ||
+        memcmp(header + 44, db->instance, 16)) goto ignore;
+    x->secondary = get_word(header + 4) == POSTING_VERSION;
+    pages = get_word(header + 12);
+    count = ds_page_store_count(db->read_store);
+    x->index_pages = get_word(header + 16);
+    x->last_used = get_word(header + 32);
+    if (!pages || pages > count || !x->last_used || x->last_used > DB_PAGE_BYTES - 20 ||
+        x->index_pages < 2 || x->index_pages + 1 != ds_page_store_count(&x->file)) goto ignore;
+    if (open_tree(x) != DB_OK || x->tree.root != get_word(header + 20) ||
+        x->tree.height != get_word(header + 24) || x->tree.count != get_word(header + 28) ||
+        x->tree.free_head) goto ignore;
+    x->stats.data_pages = count;
+    x->stats.index_pages = x->index_pages;
+    x->stats.entries = x->tree.count;
+    x->stats.height = x->tree.height;
+    x->live.base_pages = pages;
+    x->live.base_serial = (get_word(header + 40) * 65536UL * 65536UL) + get_word(header + 36);
+    db->live_index = x;
+    return;
+ignore:
+    if (x) close_view(x);
+    db->error = saved;
+    db->allocation_error = allocation;
+}
+
+static db_status_t finish_live_tree(db_t *db, db_isnap_t *x, unsigned long serial,
+                                    unsigned long pages, unsigned long used)
+{
+    unsigned char header[DB_PAGE_BYTES], last[DB_PAGE_BYTES];
+    ds_status_t rc;
+    db_status_t status;
+    if (!pages || pages > MAX_U32 || x->tree.count > MAX_U32)
+        return db_fail(db, DB_LIMIT, 0, "live index exceeds format limits");
+    status = db_store_read(db, pages - 1, last);
+    if (status != DB_OK) return status;
+    if (!checked(last) || memcmp(last, "DSDL", 4) || get_word(last + 8) != pages - 1)
+        return db_fail(db, DB_CORRUPT, 0, "invalid compacted store tail");
+    rc = ds_pbtree_sync(&x->tree);
+    if (rc == DS_OK) rc = ds_pager_flush(&x->pager);
+    if (rc == DS_OK) rc = ds_pbtree_verify(&x->tree, &db->context);
+    if (rc != DS_OK) return db_store_error(db, rc);
+    memset(header, 0, sizeof(header));
+    memcpy(header, "DSLI", 4);
+    set_word(header + 4, x->secondary ? POSTING_VERSION : INDEX_VERSION);
+    set_word(header + 8, DB_PAGE_BYTES);
+    set_word(header + 12, pages);
+    set_word(header + 16, x->index_pages);
+    set_word(header + 20, x->tree.root);
+    set_word(header + 24, x->tree.height);
+    set_word(header + 28, x->tree.count);
+    if (used > get_word(last + 12))
+        return db_fail(db, DB_CORRUPT, 0, "short compacted store tail");
+    set_word(header + 32, used ? used : get_word(last + 12));
+    set_word(header + 36, serial);
+    set_word(header + 40, (serial >> 16) >> 16);
+    memcpy(header + 44, db->instance, 16);
+    seal(header);
+    rc = ds_page_store_write(&x->file, 0, header);
+    if (rc == DS_OK) rc = ds_page_store_sync(&x->file);
+    return rc == DS_OK ? DB_OK : db_store_error(db, rc);
+}
+
+/* Avoid replacing an unrelated file in a pre-existing store directory. */
+static int replaceable_index(int dir)
+{
+    struct stat st;
+    char magic[4];
+    int fd, ok;
+    fd = openat(dir, DB_LIVE_INDEX_NAME, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT;
+    ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
+         read(fd, magic, 4) == 4 && !memcmp(magic, "DSLI", 4);
+    (void)close(fd);
+    return ok;
+}
+
+db_status_t db_live_index_publish(db_t *db, ds_page_store_t *existing, int streaming)
+{
+    int dir, fd, attempt, rc;
+    unsigned long pages, serial, used;
+    db_status_t status;
+    db_isnap_t *x;
+    char temp[80];
+    if (!db) return DB_ERROR;
+    db_clear_error(db);
+    if (db_check_usable(db) != DB_OK) return db->error.code;
+    dir = db_live_directory(db);
+    if (streaming && (!db->writer || existing))
+        return db_fail(db, DB_STATE, 0, "streaming compaction requires an indexed writer");
+    if (dir < 0 || (db->read_store && !streaming) || db->transaction || db->standby)
+        return db_fail(db, DB_STATE, 0, "indexed vacuum requires an idle writable live database");
+    if (db->readers || db->parked || db_prepared_count(db) || (db->live_index && !streaming))
+        return db_fail(db, DB_BUSY, 0, "finish readers and transactions before indexed vacuum");
+    if (sizeof(unsigned long) < 8)
+        return db_fail(db, DB_LIMIT, 0, "live indexes require 64-bit unsigned long");
+    if (!replaceable_index(dir))
+        return db_fail(db, DB_IO, 0, "refusing to overwrite an unrecognized dsadb.idx");
+    pages = serial = used = 0;
+    if (!existing && !*db_store_instance(db))
+        return db_fail(db, DB_IO, 0, "cannot establish physical store identity");
+    /* The directory lock serializes publishers. A defunct writer's file
+     * is never adopted, overwritten or mistaken for a published tree. */
+    for (attempt = 0; attempt < 100; attempt++) {
+        sprintf(temp, ".dsadb-index-%ld-%d", (long)getpid(), attempt);
+        fd = openat(dir, temp, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0 || errno != EEXIST) break;
+    }
+    if (fd < 0) return db_fail(db, DB_IO, 0, "cannot create live index");
+    x = NULL;
+    status = live_file(db, fd, 1, &x);
+    if (status == DB_OK) status = open_tree(x);
+    if (status == DB_OK && existing) {
+        status = db_scan_compacted(db, existing, x, &serial, &pages, &used);
+        if (status == DB_OK && !*db_store_instance(db))
+            status = db_fail(db, DB_IO, 0, "cannot establish physical store identity");
+    } else if (status == DB_OK) {
+        if (streaming) status = db_write_paged_base(db, x);
+        else {
+            db->live_index = x;
+            status = db_vacuum(db);
+            db->live_index = NULL;
+        }
+        if (status == DB_OK) {
+            pages = db_store_pages(db);
+            serial = db_stream_serial(db);
+        }
+    }
+    if (status == DB_OK) status = finish_live_tree(db, x, serial, pages, used);
+    if (x) close_view(x);
+    if (status == DB_OK && renameat(dir, temp, dir, DB_LIVE_INDEX_NAME))
+        status = db_fail(db, DB_IO, 0, existing ? "live index publication failed" :
+                         "vacuum committed but live index publication failed");
+    if (status != DB_OK) { (void)unlinkat(dir, temp, 0); return status; }
+    do { rc = fsync(dir); } while (rc && errno == EINTR);
+    if (rc) return db_fail(db, DB_IO_UNCERTAIN, 0, "live index directory sync failed");
+    return DB_OK;
+}
+
+db_status_t db_vacuum_indexed(db_t *db)
+{
+    return db_live_index_publish(db, NULL, 0);
+}

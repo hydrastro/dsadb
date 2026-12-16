@@ -29,8 +29,8 @@ measures, with verified results:
 Engines: dsadb (in memory), dsadb-paged (a snapshot reader), sqlite (in memory),
 sqlite-file (a read-only file), postgres and mariadb (when PG_DSN and
 MARIADB_DEFAULTS point at servers; `nix run .#benchmark-complete` starts private
-ones). Missing engines are skipped. Every read result is compared with the
-reference engine's; a mismatch or an error is reported, not fatal.
+ones). Missing engines are reported as skips. Use --require-servers for a
+release comparison that requires both servers and fails on errors or mismatches.
 
 The run writes results.jsonl, summary.csv, summary.md and a self-contained
 report.html under --output (default bench/results/<UTC time>-complete) and
@@ -1447,7 +1447,9 @@ def environment(args, engines_meta):
         pass
     return {"started": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "host": platform.node() + " " + platform.platform(), "cpu": cpu, "cpus": os.cpu_count() or 1,
-            "python": platform.python_version(), "arguments": vars(args), "engines": engines_meta}
+            "python": platform.python_version(), "arguments": {
+                k:v for k,v in vars(args).items() if k not in ("pg_dsn", "mariadb_defaults")},
+            "engines": engines_meta}
 
 
 def main():
@@ -1476,9 +1478,14 @@ def main():
                         help="where durable and file-backed stores live (default: inside --output)")
     parser.add_argument("--module", default=os.environ.get("DSADB_MODULE"), help="path of the dsadb module")
     parser.add_argument("--dsadb-memory", type=int, default=None, help="DSADB memory limit in bytes")
+    parser.add_argument("--require-servers", action="store_true",
+                        help="require both servers and fail on benchmark errors, timeouts or mismatches")
     parser.add_argument("--pg-dsn", default=os.environ.get("PG_DSN"))
     parser.add_argument("--mariadb-defaults", default=os.environ.get("MARIADB_DEFAULTS"))
     args = parser.parse_args()
+    args.requested_engines = args.engines.copy()
+    if args.require_servers and not {"postgres", "mariadb"}.issubset(args.engines):
+        parser.error("--require-servers needs both postgres and mariadb in --engines")
     if args.rows is None:
         args.rows = [1000] if args.quick else [1000, 10_000, 100_000, 1_000_000] if args.full else [10_000, 100_000]
     if args.quick:
@@ -1491,6 +1498,7 @@ def main():
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output = args.output or Path(os.environ.get("DSADB_BENCH_RESULTS", "bench/results")) / ("%s-complete" % stamp)
     output.mkdir(parents=True, exist_ok=True)
+    (output / "COMPLETE").unlink(missing_ok=True)
     (output / "STARTED").write_text(stamp + "\n")
     work = Path(args.data_dir) if args.data_dir else output / "data"
     work.mkdir(parents=True, exist_ok=True)
@@ -1500,13 +1508,20 @@ def main():
     module = load_dsadb(args.module) if {"dsadb", "dsadb-paged"} & set(args.engines) else None
     if module is None:
         args.engines = [e for e in args.engines if not e.startswith("dsadb")]
-        say("dsadb module not found: DSADB is skipped (build it with make python)")
     if not args.pg_dsn:
         args.engines = [e for e in args.engines if e != "postgres"]
     if not args.mariadb_defaults:
         args.engines = [e for e in args.engines if e != "mariadb"]
     engines_meta = {}
     recorder = Recorder(output, None)
+    for name in sorted(set(args.requested_engines) - set(args.engines)):
+        reason = "connection unavailable" if name in ("postgres", "mariadb") else "Python module unavailable"
+        recorder.add(section="setup", case="availability", engine=name, status="skipped", detail=reason)
+        say("skipped %s: %s" % (name, reason))
+    if (args.require_servers and args.engines != args.requested_engines) or not args.engines:
+        recorder.close()
+        shutil.rmtree(work, ignore_errors=True)
+        parser.error("required engines unavailable, see results.jsonl")
     reference_name = next((e for e in ("dsadb", "sqlite", "postgres", "mariadb") if e in args.engines), None)
     say("engines: %s; rows: %s; output: %s" % (", ".join(args.engines), args.rows, output))
 
@@ -1604,6 +1619,10 @@ def main():
     (output / "meta.json").write_text(json.dumps(meta, indent=2, default=str))
     shutil.rmtree(work, ignore_errors=True)
     print_summary(recorder, head, output)
+    if args.require_servers:
+        failures = [r for r in recorder.records if r.get("status") in ("error", "mismatch", "timeout")]
+        if failures or not {"postgres","mariadb"}.issubset(engines_meta):
+            raise SystemExit("Required comparison failed, see results.jsonl")
     (output / "COMPLETE").write_text("ok\n")
 
 

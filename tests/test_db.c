@@ -703,7 +703,7 @@ static void test_snapshot_page_boundaries(const char *path)
     }
 }
 
-static void test_snapshot_allocations(const char *path)
+static void test_snapshot_allocations(const char *path, int indexed)
 {
     db_config_t config;
     fault_allocator_t fault;
@@ -719,7 +719,7 @@ static void test_snapshot_allocations(const char *path)
     execute(db, "INSERT INTO t VALUES (1,'one'),(2,'two')");
     for (nth = 1; nth < 300; nth++) {
         fault.calls = 0; fault.fail_at = nth;
-        status = db_save_snapshot(db, path);
+        status = indexed ? db_save_indexed_snapshot(db, path) : db_save_snapshot(db, path);
         if (status == DB_OK) break;
         CHECK(status == DB_NOMEM);
         CHECK(db_open_snapshot(NULL, path, &loaded) == DB_OK);
@@ -747,7 +747,7 @@ static void test_snapshot_allocations(const char *path)
 
 /* Interleaved prepared cursors have independent frames and batch text.
  * Exercise every allocation during open and during sorted group execution. */
-static void test_page_cursors(const char *path)
+static void test_page_cursors(const char *path, int indexed)
 {
     db_t *db;
     db_stmt_t *one, *all;
@@ -782,7 +782,7 @@ static void test_page_cursors(const char *path)
     CHECK(!memcmp(b->columns[0].texts[0].data, "two", 3));
     CHECK(db_next(one, &b) == DB_DONE);
     db_page_scan_stats(one, &stats);
-    CHECK(stats.base_rows == 2 && stats.ranges == 1 && stats.page_reads > 0);
+    CHECK(stats.base_rows == (indexed ? 1UL : 2UL) && stats.ranges == 1 && stats.page_reads > 0);
     CHECK(db_bind_null(one, 1) == DB_OK && db_execute(one) == DB_OK && db_next(one, &b) == DB_DONE);
     db_page_scan_stats(one, &stats); CHECK(!stats.base_rows);
     CHECK(db_execute(all) == DB_OK && db_next(all, &a) == DB_ROW);
@@ -842,8 +842,10 @@ static void test_snapshots(void)
     test_typed_snapshot(path);
     test_snapshot_roundtrip(path);
     test_snapshot_page_boundaries(path);
-    test_snapshot_allocations(path);
-    test_page_cursors(path);
+    test_snapshot_allocations(path, 0);
+    test_page_cursors(path, 0);
+    test_snapshot_allocations(path, 1);
+    test_page_cursors(path, 1);
     CHECK(remove(path) == 0);
     CHECK(rmdir(dir) == 0);
 }
@@ -963,6 +965,197 @@ static void test_write_allocation_failures(void)
         CHECK(nth < 200);
     }
     printf("transactional statement allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_live_index_allocations(void)
+{
+    char dir[] = "live-index-alloc-XXXXXX";
+    char path[80];
+    fault_allocator_t fault;
+    db_config_t config;
+    db_t *db;
+    db_stmt_t *s;
+    db_status_t status;
+    db_live_index_stats_t live;
+    db_page_scan_stats_t stats;
+    const db_batch_t *batch;
+    db_integer_hit_t hits[6];
+    long keys[6] = {8, 2, 1, -3, -3, 10};
+    size_t nth, calls, failures;
+    CHECK(mkdtemp(dir) != NULL);
+    memset(&fault, 0, sizeof(fault)); db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    CHECK(db_open_live(NULL, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE t(k INT PRIMARY KEY, v INT)");
+    execute(db, "INSERT INTO t VALUES (1,5),(2,6),(3,7),(8,NULL)");
+    execute(db, "DELETE FROM t WHERE k=1");
+    CHECK(db_vacuum_indexed(db) == DB_OK);
+    execute(db, "UPDATE t SET k=-3 WHERE k=3");
+    execute(db, "DELETE FROM t WHERE k=2");
+    execute(db, "INSERT INTO t VALUES (10,9)");
+    close_db(db);
+    failures = 0;
+    for (nth = 1; nth < 500; nth++) {
+        fault.calls = 0; fault.fail_at = nth;
+        status = db_rebuild_live_index(&config, dir);
+        CHECK(!fault.blocks && !fault.bytes);
+        if (status == DB_OK && fault.calls < nth) break;
+        CHECK(status == DB_NOMEM || status == DB_OK);
+        if (status != DB_OK) failures++;
+    }
+    CHECK(nth < 500);
+    /* A failed optional sidecar allocation may recover by ordinary replay.
+     * Keep injecting up to the total of an uninterrupted indexed open. */
+    fault.fail_at = fault.calls = 0;
+    CHECK(db_open_live_reader(&config, dir, &db) == DB_OK);
+    CHECK(db_live_index_stats(db, &live) && live.changed_slots == 3);
+    calls = fault.calls;
+    close_db(db);
+    for (nth = 1; nth <= calls; nth++) {
+        fault.calls = 0; fault.fail_at = nth;
+        status = db_open_live_reader(&config, dir, &db);
+        fault.fail_at = 0;
+        if (status == DB_OK) {
+            diagnostic_db = db;
+            CHECK(row_count(db, "SELECT k FROM t ORDER BY k LIMIT 4") == 3);
+            close_db(db);
+        } else {
+            CHECK(status == DB_NOMEM && !db);
+            failures++;
+        }
+        CHECK(!fault.blocks && !fault.bytes);
+    }
+    CHECK(db_open_live_reader(&config, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    s = prepare(db, "SELECT v FROM t WHERE k=?");
+    for (nth = 1; nth < 300; nth++) {
+        fault.calls = 0; fault.fail_at = nth;
+        status = db_lookup_integers(s, keys, 6, hits);
+        fault.fail_at = 0;
+        if (status == DB_OK) break;
+        CHECK(status == DB_NOMEM);
+        failures++;
+    }
+    CHECK(nth < 300);
+    CHECK(hits[0].found && !hits[0].valid && !hits[1].found && !hits[2].found);
+    CHECK(hits[3].valid && hits[3].value == 7 && hits[4].value == 7 && hits[5].value == 9);
+    db_page_scan_stats(s, &stats);
+    CHECK(stats.base_rows == 3 && stats.page_reads > 0);
+    CHECK(db_next(s, &batch) == DB_DONE);
+    CHECK(db_execute(s) == DB_OK && db_lookup_integers(s, keys, 6, hits) == DB_BUSY);
+    CHECK(db_next(s, &batch) == DB_ROW && batch->columns[0].integers[0] == 9);
+    CHECK(db_next(s, &batch) == DB_DONE);
+    db_finalize(s);
+    close_db(db);
+    CHECK(!fault.blocks && !fault.bytes);
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.idx", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.instance", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("live index rebuild, reopen and bulk allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+static void test_paged_write_allocations(int secondary)
+{
+    static const char *statements[] = {
+        "UPDATE t SET k=3-k,v=v||'z' WHERE k IN (1,2)",
+        "INSERT INTO t VALUES (4,'q'),(5,'r'),(6,'s'),(7,'x'),(8,'y')",
+        "DELETE FROM t WHERE k IN (2,3)"
+    };
+    static const char *indexed[] = {
+        "UPDATE x SET u=3-u,b=7,v=v+10 WHERE k IN (1,2)",
+        "INSERT INTO x VALUES (4,1,4,104),(5,1,5,105),(6,2,6,106)",
+        "DELETE FROM x WHERE b=1",
+        "SELECT k FROM x WHERE b=1 ORDER BY ROW_ID()"
+    };
+    const db_batch_t *batch;
+    char dir[] = "live-writer-alloc-XXXXXX";
+    char path[80];
+    fault_allocator_t fault;
+    db_config_t config;
+    db_t *db;
+    db_stmt_t *s;
+    db_status_t status;
+    db_paged_write_stats_t stats;
+    size_t nth, failures, i, prior, n, j, rows, calls;
+    CHECK(mkdtemp(dir) != NULL);
+    memset(&fault, 0, sizeof(fault)); db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    CHECK(db_open_live(NULL, dir, &db) == DB_OK);
+    diagnostic_db = db;
+    execute(db, "CREATE TABLE t(k INT PRIMARY KEY, v TEXT)");
+    execute(db, "INSERT INTO t VALUES (1,'a'),(2,'b')");
+    if (secondary) {
+        execute(db, "SET paged_secondary=on");
+        execute(db, "CREATE TABLE x(k INT PRIMARY KEY,b INT,u INT UNIQUE,v INT UNIQUE)");
+        execute(db, "CREATE INDEX bx ON x(b)");
+        execute(db, "INSERT INTO x VALUES (1,1,1,101),(2,2,2,102)");
+    }
+    CHECK(db_vacuum_indexed(db) == DB_OK);
+    close_db(db);
+    failures = 0;
+    n = secondary ? sizeof(indexed)/sizeof(indexed[0]) : sizeof(statements)/sizeof(statements[0]);
+    for (i = 0; i < 2 * n; i++) {
+        j = i % n;
+        for (nth = 1; nth < 300; nth++) {
+            CHECK(db_open_paged_writer(&config, dir, &db) == DB_OK);
+            diagnostic_db = db;
+            if (i >= n) CHECK(db_set_paged_write_memory(db, 0) == DB_OK);
+            execute(db, "BEGIN");
+            if (secondary) {
+                execute(db, "SET paged_secondary=on");
+                execute(db, "UPDATE x SET b=1 WHERE k=2");
+                execute(db, "INSERT INTO x VALUES (3,1,3,103)");
+            } else if (j != 1) {
+                execute(db, "UPDATE t SET v='b' WHERE k=2");
+                execute(db, "INSERT INTO t VALUES (3,'c')");
+            }
+            execute(db, "SAVEPOINT a");
+            CHECK(db_paged_write_stats(db, &stats));
+            prior = stats.pending_bytes;
+            s = prepare(db, secondary ? indexed[j] : statements[j]);
+            fault.calls = 0; fault.fail_at = nth;
+            status = db_execute(s);
+            if (secondary && j == 3 && status == DB_OK) {
+                rows = 0;
+                while ((status = db_next(s, &batch)) == DB_ROW) rows += batch->row_count;
+                if (status == DB_DONE) { CHECK(rows == 3); status = DB_OK; }
+            }
+            calls = fault.calls;
+            fault.fail_at = 0;
+            db_finalize(s);
+            if (status == DB_OK) execute(db, "ROLLBACK TO a");
+            else { CHECK(status == DB_NOMEM); failures++; }
+            CHECK(db_paged_write_stats(db, &stats) && stats.pending_bytes == prior);
+            if (secondary) {
+                CHECK(row_count(db, "SELECT k FROM x WHERE b=1 ORDER BY ROW_ID()") == 3);
+                CHECK(row_count(db, "SELECT k FROM x WHERE u=1 AND k=1") == 1);
+                CHECK(row_count(db, "SELECT k FROM x WHERE u=2 AND k=2") == 1);
+                CHECK(row_count(db, "SELECT k FROM x WHERE u=4") == 0);
+                CHECK(row_count(db, "SELECT k FROM x WHERE v=101 AND k=1") == 1);
+            } else {
+                CHECK(row_count(db, "SELECT k FROM t WHERE k=1 AND v='a'") == 1);
+                CHECK(row_count(db, "SELECT k FROM t WHERE k=2 AND v='b'") == 1);
+                CHECK(row_count(db, "SELECT k FROM t WHERE k=3 AND v='c'") == (size_t)(j != 1));
+                CHECK(row_count(db, "SELECT k FROM t ORDER BY k LIMIT 8") == (size_t)(j == 1 ? 2 : 3));
+            }
+            execute(db, "ROLLBACK");
+            close_db(db);
+            CHECK(!fault.blocks && !fault.bytes);
+            if (status == DB_OK && nth > calls) break;
+        }
+        CHECK(nth < 300);
+    }
+    sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.idx", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.instance", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    printf("%s allocation failures checked: %lu\n", secondary ? "paged secondary" : "paged write", (unsigned long)failures);
 }
 
 static void test_live_allocations(void)
@@ -2521,7 +2714,7 @@ static db_status_t scan_test_row(void *user, unsigned long id, const db_batch_t 
 
 static void test_snapshot_scan_and_identity(void)
 {
-    char path[] = "/tmp/dsadb-scan-XXXXXX";
+    char path[] = "dsadb-test-scan-XXXXXX";
     db_t *db, *loaded;
     db_stmt_t *s;
     const db_batch_t *batch;
@@ -3604,7 +3797,7 @@ static void double_scalar(db_t *db, const char *sql, double expected)
 
 static void test_double_precision(void)
 {
-    char dir[] = "/tmp/dsadb-double-XXXXXX", path[96];
+    char dir[] = "dsadb-test-double-XXXXXX", path[96];
     volatile double zero;
     double value, previous, sum;
     db_config_t config;
@@ -3726,7 +3919,7 @@ static void test_returning_and_checks(void)
         "UPDATE r SET qty = qty + 1 RETURNING qty / (qty - qty)",
         "DELETE FROM r RETURNING CAST(name AS INTEGER)"
     };
-    char dir[] = "/tmp/dsadb-check-XXXXXX", path[128];
+    char dir[] = "dsadb-test-check-XXXXXX", path[128];
     db_config_t config;
     fault_allocator_t fault;
     db_t *db, *copy;
@@ -4054,7 +4247,7 @@ static void test_correlated_subqueries(void)
  * the table has stored; the mark survives deletes, rollback and reopen. */
 static void test_generated_keys(void)
 {
-    char dir[] = "/tmp/dsadb-keys-XXXXXX", path[128];
+    char dir[] = "dsadb-test-keys-XXXXXX", path[128];
     db_config_t config;
     fault_allocator_t fault;
     db_t *db;
@@ -4210,7 +4403,7 @@ static void test_grouping_sets(void)
 /* Views store their query and are expanded where they are read. */
 static void test_views(void)
 {
-    char dir[] = "/tmp/dsadb-views-XXXXXX", path[128];
+    char dir[] = "dsadb-test-views-XXXXXX", path[128];
     db_config_t config;
     fault_allocator_t fault;
     db_t *db, *copy;
@@ -4344,7 +4537,7 @@ static void test_alter_columns(void)
         "ALTER TABLE t DROP COLUMN qty",
         "ALTER TABLE t ALTER COLUMN name SET DEFAULT 'anon'"
     };
-    char dir[] = "/tmp/dsadb-alter-XXXXXX", path[128];
+    char dir[] = "dsadb-test-alter-XXXXXX", path[128];
     db_config_t config;
     fault_allocator_t fault;
     db_t *db, *copy;
@@ -4468,7 +4661,7 @@ static void test_unique_constraints(void)
         "UPDATE u SET email = CASE id WHEN 1 THEN 'b@x' WHEN 2 THEN 'a@x' END WHERE id < 3",
         "DELETE FROM u WHERE id = 2"
     };
-    char dir[] = "/tmp/dsadb-unique-XXXXXX", path[128];
+    char dir[] = "dsadb-test-unique-XXXXXX", path[128];
     db_config_t config;
     fault_allocator_t fault;
     db_t *db, *copy;
@@ -5006,7 +5199,7 @@ static void test_generated_columns(void)
         "MERGE INTO p USING (SELECT 20 AS id) AS s ON p.id = s.id WHEN NOT MATCHED THEN INSERT (id, price, qty) "
         "VALUES (s.id, 1, 3)"
     };
-    char dir[] = "/tmp/dsadb-generated-XXXXXX", path[160];
+    char dir[] = "dsadb-test-generated-XXXXXX", path[160];
     db_config_t config;
     fault_allocator_t fault;
     db_t *db;
@@ -5136,7 +5329,7 @@ static void test_foreign_keys(void)
         "INSERT (id, pid, pu, w) VALUES (s.id, 3, 30, 1)",
         "INSERT INTO p VALUES (3, 31, 0) ON CONFLICT (id) DO UPDATE SET u = excluded.u"
     };
-    char dir[] = "/tmp/dsadb-references-XXXXXX", path[160];
+    char dir[] = "dsadb-test-references-XXXXXX", path[160];
     db_config_t config;
     fault_allocator_t fault;
     db_t *db;
@@ -5295,7 +5488,7 @@ static void test_constraint_changes(void)
         "ALTER TABLE p DROP CONSTRAINT pu",
         "ALTER TABLE c DROP CONSTRAINT c_pu_fkey"
     };
-    char dir[] = "/tmp/dsadb-constraints-XXXXXX", path[160];
+    char dir[] = "dsadb-test-constraints-XXXXXX", path[160];
     db_config_t config;
     fault_allocator_t fault;
     db_t *db;
@@ -5442,7 +5635,7 @@ static void test_indexes(void)
         "SELECT COUNT(*) FROM t WHERE a = 3",
         "DELETE FROM p WHERE id = 2"
     };
-    char dir[] = "/tmp/dsadb-indexes-XXXXXX", path[160];
+    char dir[] = "dsadb-test-indexes-XXXXXX", path[160];
     db_config_t config;
     fault_allocator_t fault;
     db_t *db;
@@ -6037,7 +6230,7 @@ static void test_sql_extras(void)
 
 static void test_deferred_constraints(void)
 {
-    char dir[] = "/tmp/dsadb-deferred-XXXXXX", path[160];
+    char dir[] = "dsadb-test-deferred-XXXXXX", path[160];
     db_config_t config;
     fault_allocator_t fault;
     db_t *db;
@@ -6157,7 +6350,7 @@ static void regex_sweep_db(fault_allocator_t *fault, db_config_t *config, db_t *
 
 static void test_regex(void)
 {
-    char dir[] = "/tmp/dsadb-regex-XXXXXX", path[160], sql[2048];
+    char dir[] = "dsadb-test-regex-XXXXXX", path[160], sql[2048];
     db_config_t config;
     fault_allocator_t fault;
     db_memory_stats_t stats;
@@ -6434,7 +6627,7 @@ static void test_query_extras(void)
 
 static void test_intervals(void)
 {
-    char dir[] = "/tmp/dsadb-interval-XXXXXX", path[160];
+    char dir[] = "dsadb-test-interval-XXXXXX", path[160];
     db_config_t config;
     fault_allocator_t fault;
     db_sort_stats_t stats;
@@ -6573,7 +6766,7 @@ static size_t sweep(db_t *db, fault_allocator_t *fault, const char *sql, int tra
 
 static void test_sql_functions(void)
 {
-    char dir[] = "/tmp/dsadb-function-XXXXXX", path[160];
+    char dir[] = "dsadb-test-function-XXXXXX", path[160];
     db_config_t config;
     fault_allocator_t fault;
     db_t *db;
@@ -6686,7 +6879,7 @@ static void test_sql_functions(void)
 
 static void test_triggers(void)
 {
-    char dir[] = "/tmp/dsadb-trigger-XXXXXX", path[160];
+    char dir[] = "dsadb-test-trigger-XXXXXX", path[160];
     db_config_t config;
     fault_allocator_t fault;
     db_t *db;
@@ -6785,7 +6978,7 @@ static void test_triggers(void)
 
 static void test_updatable_views(void)
 {
-    char dir[] = "/tmp/dsadb-view-XXXXXX", path[160];
+    char dir[] = "dsadb-test-view-XXXXXX", path[160];
     db_config_t config;
     fault_allocator_t fault;
     db_t *db;
@@ -6896,7 +7089,7 @@ static void test_updatable_views(void)
 
 static void test_instead_triggers(void)
 {
-    char dir[] = "/tmp/dsadb-instead-XXXXXX", path[160];
+    char dir[] = "dsadb-test-instead-XXXXXX", path[160];
     db_config_t config;
     fault_allocator_t fault;
     db_t *db;
@@ -6999,7 +7192,7 @@ static void test_instead_triggers(void)
 
 static void test_domains(void)
 {
-    char dir[] = "/tmp/dsadb-domain-XXXXXX", path[160];
+    char dir[] = "dsadb-test-domain-XXXXXX", path[160];
     db_config_t config;
     fault_allocator_t fault;
     db_t *db;
@@ -7506,7 +7699,7 @@ static void test_sequences(void)
         "ALTER SEQUENCE s RESTART WITH 50 INCREMENT BY 2",
         "MERGE INTO t USING (SELECT 'm' AS v) AS src ON t.v = src.v WHEN NOT MATCHED THEN INSERT (v) VALUES (src.v)"
     };
-    char dir[] = "/tmp/dsadb-sequence-XXXXXX", path[160];
+    char dir[] = "dsadb-test-sequence-XXXXXX", path[160];
     db_config_t config;
     fault_allocator_t fault;
     db_t *db, *copy;
@@ -7873,7 +8066,7 @@ static void test_binary_set_functions(void)
 
 static void test_replace_view(void)
 {
-    char dir[] = "/tmp/dsadb-replace-XXXXXX", path[128];
+    char dir[] = "dsadb-test-replace-XXXXXX", path[128];
     const char *sql = "CREATE OR REPLACE VIEW v (n, label) AS SELECT a * 10, b FROM t WHERE a > 1";
     db_config_t config;
     fault_allocator_t fault;
@@ -7958,7 +8151,7 @@ static void test_merge(void)
         "MERGE INTO t AS x USING (SELECT id, n FROM s WHERE n > 0 AND id IS NOT NULL) AS v ON x.id = v.id "
         "WHEN NOT MATCHED THEN INSERT VALUES (v.id + 10, v.n, 'v', CURRENT_DATE)"
     };
-    char dir[] = "/tmp/dsadb-merge-XXXXXX", path[128];
+    char dir[] = "dsadb-test-merge-XXXXXX", path[128];
     db_config_t config;
     fault_allocator_t fault;
     db_t *db;
@@ -8100,9 +8293,26 @@ static void test_config_layout(void)
     if (!getenv("DSADB_EVICT_TORTURE"))
         CHECK(scalar_integer(db, "SELECT CAST(buffer_pool_size AS INTEGER) FROM dsadb_buffer_pool") == 0);
     CHECK(db_close(db) == DB_OK);
+    /* A sized caller with the buffer pool field predates paged_secondary. */
+    legacy = offsetof(db_config_t, paged_secondary);
+    memset(old.bytes, 0xA5, sizeof(old.bytes));
+    db_config_init_sized(&old.config, legacy);
+    for (i = legacy; i < sizeof(old.bytes); i++) CHECK(old.bytes[i] == 0xA5);
+    CHECK(db_open_sized(&old.config, legacy, &db) == DB_OK);
+    CHECK(db_close(db) == DB_OK);
     /* Through the header: every field, the pool among them. */
     db_config_init(&full);
-    CHECK(full.buffer_pool_size == 0);
+    CHECK(full.buffer_pool_size == 0 && full.paged_secondary == -1);
+    full.paged_secondary = 2;
+    CHECK(db_open(&full, &db) == DB_RANGE && db == NULL);
+    for (i = 0; i < 2; i++) {
+        char value[8];
+        full.paged_secondary = (int)i;
+        CHECK(db_open(&full, &db) == DB_OK);
+        CHECK(db_get_setting(db, "paged_secondary", value, sizeof(value)) == DB_OK);
+        CHECK(strcmp(value, i ? "on" : "off") == 0);
+        CHECK(db_close(db) == DB_OK);
+    }
     full.buffer_pool_size = 1024 * 1024;
     CHECK(db_open(&full, &db) == DB_OK);
     CHECK(scalar_integer(db, "SELECT CAST(buffer_pool_size AS INTEGER) FROM dsadb_buffer_pool") == 1024L * 1024L);
@@ -8183,6 +8393,9 @@ int main(void)
     test_transactions();
     test_write_allocation_failures();
     test_live_allocations();
+    test_live_index_allocations();
+    test_paged_write_allocations(0);
+    test_paged_write_allocations(1);
     test_limits();
     test_parser_mutations();
     test_result_reuse();

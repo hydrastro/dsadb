@@ -27,6 +27,8 @@ the current behavior, so programs do not change when a switch arrives.
 - **Finer foreign-key concurrency.** A parent replaced in a different
   slot or an intermediate matching child version can still require a
   retry. Measure contention before narrowing transaction guards further.
+- **Hybrid planning.** Calibrate source costs and memory use, add more
+  cross-engine reference workloads and measure larger write-heavy runs.
 
 ## Both sides of every trade-off
 

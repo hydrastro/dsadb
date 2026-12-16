@@ -33,14 +33,15 @@ static db_status_t read_file(db_t *db, const char *path, db_snapshot_visitor_t *
         status = adopt(db, &store, fd);
         if (status == DB_OK) {
             if (ds_page_store_count(&store) > 4294967295UL) status = DB_LIMIT;
-            else if (paged) {
+            else status = db_isnap_wrap(db, &store, paged);
+            if (status == DB_OK && paged) {
                 db->read_store = (ds_page_store_t *)db_alloc(db, sizeof(store));
                 if (!db->read_store) status = db_alloc_error(db);
                 else {
                     *db->read_store = store;
                     return db_snapshot_read(db, db->read_store, NULL);
                 }
-            } else status = db_snapshot_read(db, &store, visitor);
+            } else if (status == DB_OK) status = db_snapshot_read(db, &store, visitor);
             ds_page_store_close(&store);
         }
     }
@@ -132,7 +133,7 @@ void db_reader_close(db_t *db)
     db->read_store = NULL;
 }
 
-db_status_t db_save_snapshot(db_t *db, const char *path)
+static db_status_t save_snapshot(db_t *db, const char *path, int indexed)
 {
     const char *slash;
     const char *suffix;
@@ -173,7 +174,7 @@ db_status_t db_save_snapshot(db_t *db, const char *path)
     else {
         status = adopt(db, &store, fd);
         if (status == DB_OK) {
-            status = db_snapshot_encode(db, &store);
+            status = indexed ? db_isnap_encode(db, &store) : db_snapshot_encode(db, &store);
             ds_page_store_close(&store);
         }
         if (status == DB_OK && rename(temp, path) != 0)
@@ -188,4 +189,14 @@ db_status_t db_save_snapshot(db_t *db, const char *path)
     (void)close(dir);
     db_free(db, temp);
     return status;
+}
+
+db_status_t db_save_snapshot(db_t *db, const char *path)
+{
+    return save_snapshot(db, path, 0);
+}
+
+db_status_t db_save_indexed_snapshot(db_t *db, const char *path)
+{
+    return save_snapshot(db, path, 1);
 }

@@ -24,7 +24,7 @@ ZONE_CFLAGS = $(if $(DSADB_TZDIR),-DDSADB_TZDIR='"$(DSADB_TZDIR)"')
 STRICT_CFLAGS = -std=c89 -pedantic-errors -Wall -Wextra -Werror \
   -Wdeclaration-after-statement -Wstrict-prototypes -Wmissing-prototypes
 INCLUDES = -Iinclude -Isrc $(DSA_CFLAGS)
-SOURCES = src/catalog.c src/information_schema.c src/string.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/comment.c src/keymap.c src/digest.c src/format.c src/collate.c src/vector.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c src/heap.c src/evict.c
+SOURCES = src/catalog.c src/information_schema.c src/string.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/indexed_snapshot.c src/postings.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/comment.c src/keymap.c src/kv.c src/digest.c src/format.c src/collate.c src/vector.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c src/heap.c src/evict.c
 OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
 # The optional Python module follows CPython's C dialect, not C89.
 PYTHON_INCLUDE ?= $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_paths()["include"])' 2>/dev/null)
@@ -43,7 +43,9 @@ $(BUILD_DIR)/%.o: src/%.c include/db.h src/internal.h Makefile | $(BUILD_DIR)
 $(BUILD_DIR)/zones.o: src/zones.c include/db.h src/internal.h Makefile | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(ZONE_CFLAGS) -fPIC $(INCLUDES) -c $< -o $@
 
-$(BUILD_DIR)/snapshot.o $(BUILD_DIR)/snapshot_file.o $(BUILD_DIR)/live.o: src/snapshot.h
+$(BUILD_DIR)/snapshot.o $(BUILD_DIR)/indexed_snapshot.o $(BUILD_DIR)/snapshot_file.o $(BUILD_DIR)/live.o: src/snapshot.h
+$(BUILD_DIR)/snapshot.o: src/paged_writer.inc
+$(BUILD_DIR)/snapshot.o $(BUILD_DIR)/postings.o: src/postings.h
 
 $(BUILD_DIR)/libdsadb.a: $(OBJECTS)
 	$(AR) rcs $@ $^
@@ -75,6 +77,17 @@ $(BUILD_DIR)/test-db: tests/test_db.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -o $@ tests/test_db.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
+$(BUILD_DIR)/test-postings: tests/postings.c src/postings.c src/postings.h include/db.h Makefile | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude -Isrc $(LDFLAGS) -o $@ tests/postings.c src/postings.c
+
+.PHONY: test-postings
+test-postings: $(BUILD_DIR)/test-postings
+	./$(BUILD_DIR)/test-postings
+
+$(BUILD_DIR)/test-kv: tests/kv.c $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
 $(BUILD_DIR)/test-sort-io: tests/sort_io.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -Wl,--wrap=tmpfile,--wrap=setvbuf,--wrap=fputc,--wrap=fwrite,--wrap=fgetc,--wrap=fread,--wrap=fflush,--wrap=fseek \
@@ -86,7 +99,7 @@ $(BUILD_DIR)/test-snapshot-io: tests/snapshot_io.c $(BUILD_DIR)/libdsadb.a inclu
 
 $(BUILD_DIR)/test-live-io: tests/live_io.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
-	  -Wl,--wrap=fsync,--wrap=fdatasync,--wrap=pwrite,--wrap=ftruncate,--wrap=renameat -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+	  -Wl,--wrap=fsync,--wrap=fdatasync,--wrap=pwrite,--wrap=pread,--wrap=ftruncate,--wrap=renameat -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
 $(BUILD_DIR)/test-wal-crash: tests/wal_crash.c $(BUILD_DIR)/libdsadb.a src/snapshot.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(INCLUDES) $(LDFLAGS) \
@@ -112,7 +125,7 @@ $(PYTHON_MODULE): bindings/python/dsadb_module.c $(BUILD_DIR)/libdsadb.a include
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Wno-missing-field-initializers -Werror -fPIC -shared \
 	  -Iinclude -I$(PYTHON_INCLUDE) $(LDFLAGS) -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
-test-python: all $(PYTHON_MODULE)
+test-python: all $(PYTHON_MODULE) test-indexed test-live-index test-paged-writer test-paged-spill test-live-views test-kv
 	$(PYTHON) tests/python_module.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	cd tests && $(PYTHON) fast_paths.py $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/syntax_extras.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
@@ -188,8 +201,9 @@ check-headers: | $(BUILD_DIR)
 .PHONY: embedded test-embedded
 embedded: $(BUILD_DIR)/libdsadb.a $(BUILD_DIR)/embedded check-headers
 
-test-embedded: embedded $(BUILD_DIR)/test-db $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash
+test-embedded: embedded test-postings $(BUILD_DIR)/test-db $(BUILD_DIR)/test-kv $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash
 	./$(BUILD_DIR)/test-db
+	./$(BUILD_DIR)/test-kv
 	./$(BUILD_DIR)/test-sort-io
 	./$(BUILD_DIR)/test-snapshot-io
 	./$(BUILD_DIR)/test-live-io
@@ -276,3 +290,61 @@ install: all
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+# Isolate v2 checks for local development.
+.PHONY: test-paged-secondary bench-paged-secondary
+test-paged-secondary: test-postings $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
+	$(PYTHON) tests/paged_secondary.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(PYTHON_MODULE))
+
+bench-paged-secondary: $(BUILD_DIR)/dsadb
+	$(PYTHON) bench/paged_secondary.py --binary $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)
+
+.PHONY: test-indexed bench-indexed
+test-indexed: test-paged-secondary $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
+	$(PYTHON) tests/indexed_snapshot.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(PYTHON_MODULE))
+
+bench-indexed: $(BUILD_DIR)/dsadb
+	$(PYTHON) bench/indexed.py --binary $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)
+
+.PHONY: test-live-index bench-live-index
+test-live-index: $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
+	$(PYTHON) tests/live_index.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(PYTHON_MODULE))
+
+bench-live-index: $(BUILD_DIR)/dsadb
+	$(PYTHON) bench/live_index.py --binary $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)
+
+.PHONY: test-paged-writer bench-paged-writer
+test-paged-writer: $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
+	$(PYTHON) tests/paged_writer.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(PYTHON_MODULE))
+
+bench-paged-writer: $(BUILD_DIR)/dsadb
+	$(PYTHON) bench/paged_writer.py --binary $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)
+
+.PHONY: test-paged-spill bench-paged-spill
+test-paged-spill: $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
+	$(PYTHON) tests/paged_spill.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(PYTHON_MODULE))
+
+bench-paged-spill: $(PYTHON_MODULE)
+	$(PYTHON) bench/paged_spill.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)
+
+.PHONY: test-kv bench-kv
+test-kv: $(PYTHON_MODULE)
+	$(PYTHON) tests/kv.py $(abspath $(PYTHON_MODULE))
+
+bench-kv: $(PYTHON_MODULE)
+	$(PYTHON) bench/kv.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)
+
+.PHONY: bench-expiry
+bench-expiry: $(PYTHON_MODULE)
+	$(PYTHON) bench/expiry.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)
+
+.PHONY: bench-ranges
+bench-ranges: $(PYTHON_MODULE)
+	$(PYTHON) bench/ranges.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)
+
+.PHONY: test-live-views bench-live-views
+test-live-views: $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
+	$(PYTHON) tests/live_views.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(PYTHON_MODULE))
+
+bench-live-views: $(PYTHON_MODULE)
+	$(PYTHON) bench/live_views.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)

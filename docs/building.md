@@ -92,7 +92,9 @@ the live database. Later runs use only `--database imported-demo.db`. To start w
 an empty live database, omit `--load`. Export a standalone snapshot with
 `nix run . -- --database imported-demo.db --save backup.snap </dev/null`.
 
-Each live handle takes an exclusive directory lock. Successful writes outside
+Resident opens take an exclusive directory lock.
+[Paged readers can share a store with one paged writer](live-views.md).
+Successful writes outside
 an explicit transaction commit individually. A script that reaches EOF with
 an open transaction reports an error and discards that transaction.
 [Live storage, transaction semantics and recovery](live-storage.md)

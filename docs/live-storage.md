@@ -2,10 +2,11 @@
 
 A live database is a directory on a local Linux filesystem. Open it with
 `db_open_live(config, directory, &db)` or `dsadb --database directory`.
-The engine keeps the directory descriptor and an exclusive advisory
-`flock` for the handle's lifetime. A second handle returns `DB_BUSY`,
-including a second handle in the same process. Open a fresh handle after
-forking. Calls on a handle require external serialization.
+This resident open keeps an exclusive advisory `flock` on the directory
+until close. A competing open returns `DB_BUSY`, including in the same
+process. [Paged live handles](live-views.md) use shared directory locks
+so multiple readers can overlap one paged writer. Open a fresh handle
+after forking. Calls on a handle require external serialization.
 
 ## Commit and rollback
 
@@ -19,6 +20,7 @@ forking. Calls on a handle require external serialization.
 | COMMIT [WORK] | Emits the transaction's change records and calls the DSA WAL sync. A successful sync acknowledges the commit. |
 | ROLLBACK [WORK] or close | Discards uncommitted changes. Closing first requires all statements to be finalized. |
 | VACUUM | Rewrites the live catalog and rows through the WAL, packs deleted slots, then checkpoints. Requires an idle database. |
+| VACUUM (INDEXED) | Also publishes a [live index](live-index.md) for subsequent paged opens. |
 | CHECKPOINT | Copies committed pages to the home store and restarts the WAL. Requires an idle live database. |
 
 An ordinary statement error leaves the existing transaction active. A failed
@@ -115,7 +117,9 @@ Prepared statements retain their table bindings. An active cursor returns
 DB_BUSY and an explicit transaction returns DB_STATE. An in-memory VACUUM
 packs row slots. Vector capacity may remain allocated for later inserts.
 The rewrite may temporarily need space for both the existing store and the
-compact image. Automatic compaction and on-demand table pages remain open.
+compact image. To reuse an existing compacted image without another
+rewrite, close all handles and run `dsadb --database DIR --rebuild-live-index`.
+See [indexed recovery](live-index.md) for fallback and publication rules.
 
 
 ## Stable identities
