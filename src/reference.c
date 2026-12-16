@@ -402,8 +402,8 @@ static int row_key(const db_foreign_key_t *fk, const db_value_t *row, int child,
     return 0;
 }
 
-/* Does the parent now hold a row with this key? */
-static int parent_has(const db_foreign_key_t *fk, const db_value_t *key)
+/* Borrow the slot number from the visible primary or UNIQUE map. */
+static const size_t *parent_slot(const db_foreign_key_t *fk, const db_value_t *key)
 {
     db_table_t *parent;
     db_unique_t *u;
@@ -412,17 +412,17 @@ static int parent_has(const db_foreign_key_t *fk, const db_value_t *key)
     size_t j, k;
     parent = fk->parent;
     if (is_primary(fk, parent)) {
-        if (!db_primary_key(&key[0], &pk)) return 0;
-        return db_keymap_contains(&parent->index, &pk);
+        if (!db_primary_key(&key[0], &pk)) return NULL;
+        return db_keymap_get(&parent->index, &pk);
     }
     u = referenced_unique(fk, parent);
-    if (!u) return 0;
+    if (!u) return NULL;
     for (j = 0; j < u->count; j++) {
         for (k = 0; fk->parent_columns[k] != u->columns[j]; k++) {}
         tuple[j] = key[k];
     }
     db_unique_tag(u, tuple);
-    return db_map_contains(&u->map, tuple);
+    return (const size_t *)db_map_get(&u->map, tuple);
 }
 
 static int same_key(const db_foreign_key_t *fk, const db_value_t *a, const db_value_t *b)
@@ -463,6 +463,30 @@ static int in_scope(const db_t *db, const check_scope_t *scope, const db_foreign
     return db_foreign_key_deferred(db, fk) == scope->deferred;
 }
 
+static void tag_parent_keys(const db_foreign_key_t *fk, db_value_t *key);
+
+/* Keep snapshot visibility, but never accept a parent that disappeared
+ * or no longer has this key. An unrelated change to its payload is fine.
+ * A replacement in a different slot requires a transaction retry. */
+static db_status_t check_parent(db_t *db, const db_foreign_key_t *fk, db_value_t *key)
+{
+    const size_t *pos;
+    const db_edit_t *edit;
+    db_value_t latest[DB_MAX_COLUMNS];
+    pos = parent_slot(fk, key);
+    if (!pos) return child_violation(db, fk);
+    if (!db->hidden) return DB_OK;
+    edit = db_snapshot_last_edit(db, fk->parent, *pos);
+    if (!edit) return DB_OK;
+    if (edit->after && row_key(fk, edit->after, 0, latest) > 0) {
+        tag_parent_keys(fk, key);
+        tag_parent_keys(fk, latest);
+        if (same_key(fk, key, latest)) return DB_OK;
+    }
+    return db_fail_state(db, "40001", DB_CONSTRAINT, 0,
+                         "could not serialize foreign key check: referenced key changed after snapshot");
+}
+
 /* A new or changed child row must have its parent. Rows that an action
  * set to a default value are checked here too, so every changed row is. */
 static db_status_t check_child_row(db_t *db, db_table_t *t, const db_value_t *row, const check_scope_t *scope)
@@ -480,7 +504,11 @@ static db_status_t check_child_row(db_t *db, db_table_t *t, const db_value_t *ro
             sprintf(message, "MATCH FULL foreign key %.63s is partly NULL", fk->name);
             return db_fail(db, DB_CONSTRAINT, 0, message);
         }
-        if (state && !parent_has(fk, key)) return child_violation(db, fk);
+        if (state) {
+            db_status_t status;
+            status = check_parent(db, fk, key);
+            if (status != DB_OK) return status;
+        }
     }
     return DB_OK;
 }
@@ -501,7 +529,7 @@ static db_status_t validate_rows(db_t *db, db_table_t *t, const db_foreign_key_t
             sprintf(message, "MATCH FULL foreign key %.63s is partly NULL", fk->name);
             return db_fail(db, DB_CONSTRAINT, 0, message);
         }
-        if (state && !parent_has(fk, key)) return child_violation(db, fk);
+        if (state && !parent_slot(fk, key)) return child_violation(db, fk);
     }
     return DB_OK;
 }
@@ -533,7 +561,7 @@ db_status_t db_check_references(db_t *db, db_table_t *t)
             slot = db_slot(t, pos);
             if (!slot->stored) continue;
             state = row_key(fk, db_row_peek(db, t, slot, &held), 1, key);
-            if (state < 0 || (state > 0 && !parent_has(fk, key))) {
+            if (state < 0 || (state > 0 && !parent_slot(fk, key))) {
                 db_row_holder_release(db, &held);
                 return db_fail(db, DB_CORRUPT, 0, "stored row violates a foreign key");
             }
@@ -750,6 +778,37 @@ static db_status_t child_candidates(db_t *db, db_table_t *child, const db_foreig
     return DB_OK;
 }
 
+/* A parent-side action cannot silently miss a newly referencing row or
+ * cascade into a version this snapshot cannot see. Match after-images
+ * against the very same map as the action. An intermediate matching
+ * version can conservatively cause a retry. Retained rows are pinned. */
+static db_status_t check_new_children(db_t *db, const db_table_t *child,
+                                      const db_foreign_key_t *fk, const db_map_t *removed)
+{
+    const ds_vec_t *journal;
+    db_value_t key[DB_MAX_COLUMNS];
+    size_t i, j, k;
+    for (i = 0; (journal = db_snapshot_journal(db, i)) != NULL; i++)
+        for (j = 0; j < ds_vec_size((ds_vec_t *)journal); j++) {
+            const db_change_t *entry;
+            entry = (const db_change_t *)ds_vec_at((ds_vec_t *)journal, j);
+            if (entry->table != child || entry->kind == ST_DELETE) continue;
+            for (k = 0; k < ds_vec_size((ds_vec_t *)&entry->items); k++) {
+                const db_value_t *row;
+                const void *item;
+                if (DB_INTERRUPTED(db)) return DB_CANCELLED;
+                item = ds_vec_at((ds_vec_t *)&entry->items, k);
+                row = entry->kind == ST_INSERT ? *(db_value_t *const *)item : ((const db_edit_t *)item)->after;
+                if (!row || row_key(fk, row, 1, key) <= 0) continue;
+                tag_parent_keys(fk, key);
+                if (db_map_contains(removed, key))
+                    return db_fail_state(db, "40001", DB_CONSTRAINT, 0,
+                                         "could not serialize foreign key action: child changed after snapshot");
+            }
+        }
+    return DB_OK;
+}
+
 /* Find the child rows that reference one of `count` removed parent keys
  * (pairs of old and new key in `keys`). NO ACTION and RESTRICT refuse;
  * the other actions add one journal entry for the child table. */
@@ -783,6 +842,13 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
         if (rc != DS_OK && rc != DS_EXISTS) {
             db_map_destroy(&removed);
             return db_alloc_error(db);
+        }
+    }
+    if (db->hidden) {
+        status = check_new_children(db, child, fk, &removed);
+        if (status != DB_OK) {
+            db_map_destroy(&removed);
+            return status;
         }
     }
     width = ds_vec_size(&child->columns);
@@ -882,7 +948,7 @@ static db_status_t parent_changes(db_t *db, const fk_ref_t *ref, size_t start, s
                 state = row_key(fk, edit->after, 0, fresh);
                 if (state > 0 && same_key(fk, old, fresh)) continue;
             }
-            if (final && parent_has(fk, old)) continue;
+            if (final && parent_slot(fk, old)) continue;
             count++;
         }
     }

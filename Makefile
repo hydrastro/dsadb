@@ -123,6 +123,7 @@ test-python: all $(PYTHON_MODULE)
 	$(PYTHON) tests/concurrency.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/schedulers.py $(abspath $(BUILD_DIR)/libdsadb.so) 30
 	$(PYTHON) tests/snapshots.py $(abspath $(BUILD_DIR)/libdsadb.so) 30
+	$(PYTHON) tests/snapshot_fk.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/serializable.py $(abspath $(BUILD_DIR)/libdsadb.so) 20
 	$(PYTHON) tests/row_locks.py $(abspath $(BUILD_DIR)/libdsadb.so) 20
 	$(PYTHON) tests/advisory_locks.py $(abspath $(BUILD_DIR)/libdsadb.so) 20

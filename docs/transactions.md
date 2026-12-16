@@ -176,9 +176,16 @@ the first updater: updating or deleting a row a later commit wrote fails
 with 40001 (after waiting for its lock, too, when the holder commits);
 its COMMIT puts its changes onto the latest rows, each row still the
 version it replaced and each key still free, or fails with 40001 and
-rolls back. A write to a table foreign keys involve, while later commits
-to such tables are out, fails with 40001 (its checks would see the
-snapshot). A commit history cannot take out (one on disk, unjournaled)
+rolls back. Foreign-key checks first find a parent in the transaction's
+view. A parent first inserted after the snapshot remains invisible. If a
+newer commit changed the visible parent, the check also compares its
+latest committed key. A deletion, replacement in another slot or key
+change fails with 40001. A payload-only edit can pass. On the parent side,
+removing a key checks the newer child images against the same key set as
+the referential action. A hit causes a retry, conservatively including an
+intermediate image. A foreign-key writer retains the database until the
+transaction ends. A prepared writer holds the related tables. Deferred
+checks run at SET CONSTRAINTS or commit, including before PREPARE. A commit history cannot take out (one on disk, unjournaled)
 or history past a million rows ends the open snapshots (40001 at their
 next statement); history no snapshot needs is released in commit order,
 as the commits would have released it. VACUUM and CHECKPOINT refuse to

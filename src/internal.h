@@ -3770,6 +3770,8 @@ void db_snapshot_forget(db_t *db, db_session_t *owner);
 void db_snapshot_close(db_t *db);
 int db_snapshot_keep(db_t *db, unsigned long serial);
 db_status_t db_snapshot_conflicts(db_t *db, size_t mark);
+const db_edit_t *db_snapshot_last_edit(db_t *db, const db_table_t *t, size_t position);
+const ds_vec_t *db_snapshot_journal(db_t *db, size_t newest_first);
 db_status_t db_snapshot_rebase(db_t *db);
 /* Advisory locks (advisory.c). */
 int db_advisory_function(const char *name, size_t args);

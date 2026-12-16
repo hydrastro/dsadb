@@ -1016,9 +1016,9 @@ const void *db_txn_any_parked(db_t *db)
  * PostgreSQL's REPEATABLE READ, snapshot isolation:
  *
  * - First updater wins: a statement that updates or deletes a row one of
- *   those commits wrote fails with 40001, as does one that writes a table
- *   foreign keys involve while such commits are out (its checks would see
- *   the snapshot).
+ *   those commits wrote fails with 40001. Foreign keys additionally check
+ *   the parent version and conflicting child keys in history (reference.c).
+ *   A transaction that has changed either side cannot park.
  * - COMMIT puts the transaction's changes on the latest rows: its changes
  *   leave, the later commits return, its changes come back checked (each
  *   row still the version it replaced, each key free), or it fails with
@@ -1314,17 +1314,34 @@ int db_snapshot_keep(db_t *db, unsigned long serial)
     return 1;
 }
 
-static int foreign_history(db_t *db)
+/* Borrowed until this session gives up its view. Only the hidden suffix
+ * belongs to commits newer than this snapshot. */
+const ds_vec_t *db_snapshot_journal(db_t *db, size_t newest_first)
 {
-    size_t k, j, n;
-    n = ds_vec_size(&db->history);
-    for (k = n - db->hidden; k < n; k++) {
-        history_t *h;
-        h = history_at(db, k);
-        for (j = 0; j < ds_vec_size(&h->journal); j++)
-            if (db_references_involved(db, ((db_change_t *)ds_vec_at(&h->journal, j))->table)) return 1;
-    }
-    return 0;
+    if (newest_first >= db->hidden) return NULL;
+    return &history_at(db, ds_vec_size(&db->history) - 1 - newest_first)->journal;
+}
+
+/* A slot visible to the snapshot cannot be an INSERT in the hidden
+ * suffix. Use the existing hidden-row map for the common unchanged case.
+ * The most recent edit has the current committed image (NULL on delete). */
+const db_edit_t *db_snapshot_last_edit(db_t *db, const db_table_t *t, size_t position)
+{
+    const ds_vec_t *journal;
+    size_t i, j, k;
+    if (!db->hidden || !row_hidden(db, t, position)) return NULL;
+    for (i = 0; (journal = db_snapshot_journal(db, i)) != NULL; i++)
+        for (j = ds_vec_size((ds_vec_t *)journal); j-- > 0;) {
+            const db_change_t *entry;
+            entry = (const db_change_t *)ds_vec_at((ds_vec_t *)journal, j);
+            if (entry->table != t || entry->kind == ST_INSERT) continue;
+            for (k = ds_vec_size((ds_vec_t *)&entry->items); k-- > 0;) {
+                const db_edit_t *edit;
+                edit = (const db_edit_t *)ds_vec_at((ds_vec_t *)&entry->items, k);
+                if (edit->position == position) return edit;
+            }
+        }
+    return NULL;
 }
 
 static int row_hidden(db_t *db, const db_table_t *t, size_t position)
@@ -1366,7 +1383,6 @@ db_status_t db_snapshot_conflicts(db_t *db, size_t mark)
         const db_change_t *entry;
         entry = (const db_change_t *)ds_vec_at(&db->journal, i);
         if (entry->kind != ST_INSERT && entry->kind != ST_UPDATE && entry->kind != ST_DELETE) continue;
-        if (db_references_involved(db, entry->table) && foreign_history(db)) conflict = 1;
         if (entry->kind == ST_INSERT) continue;
         for (j = 0; j < ds_vec_size((ds_vec_t *)&entry->items) && !conflict; j++)
             if (row_hidden(db, entry->table, ((const db_edit_t *)ds_vec_at((ds_vec_t *)&entry->items, j))->position))

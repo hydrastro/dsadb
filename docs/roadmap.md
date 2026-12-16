@@ -24,9 +24,9 @@ the current behavior, so programs do not change when a switch arrives.
 - **pg_dump.** The server answers psql, the drivers and the monitoring
   tools, but not yet every catalog query pg_dump sends. `dsadb --dump`
   writes a database as SQL in the meantime.
-- **Foreign-key checks under snapshots.** A REPEATABLE READ or
-  SERIALIZABLE transaction should check a referenced row against the
-  latest committed state, as PostgreSQL does.
+- **Finer foreign-key concurrency.** A parent replaced in a different
+  slot or an intermediate matching child version can still require a
+  retry. Measure contention before narrowing transaction guards further.
 
 ## Both sides of every trade-off
 
