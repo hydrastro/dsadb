@@ -207,6 +207,152 @@
           benchmark-mariadb = runner "mariadb";
           benchmark-all = runner "all";
           bench = benchmark-all;
+          benchmark-indexed = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-indexed";
+            runtimeInputs = [ pkgs.python3 ];
+            text = ''
+              export DSADB_BIN=${packages.dsadb}/bin/dsadb
+              export DSADB_REVISION="${self.rev or (self.dirtyRev or "source-archive")}"
+              export DSADB_DSA_REVISION="${dsa-src.rev}"
+              exec python ${benchScripts}/indexed.py "$@"
+            '';
+          };
+          benchmark-paged-secondary = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-paged-secondary";
+            runtimeInputs = [ pkgs.python3 ];
+            text = ''
+              export DSADB_BIN=${packages.dsadb}/bin/dsadb
+              export DSADB_REVISION="${self.rev or (self.dirtyRev or "source-archive")}"
+              export DSADB_DSA_REVISION="${dsa-src.rev}"
+              exec python ${benchScripts}/paged_secondary.py "$@"
+            '';
+          };
+          benchmark-paged-unique = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-paged-unique";
+            runtimeInputs = [ pkgs.python3 ];
+            text = ''
+              export DSADB_BIN=${packages.dsadb}/bin/dsadb
+              export DSADB_REVISION="${self.rev or (self.dirtyRev or "source-archive")}"
+              export DSADB_DSA_REVISION="${dsa-src.rev}"
+              exec python ${benchScripts}/paged_unique.py "$@"
+            '';
+          };
+          benchmark-live-index = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-live-index";
+            runtimeInputs = [ pkgs.python3 ];
+            text = ''
+              export DSADB_BIN=${packages.dsadb}/bin/dsadb
+              export DSADB_REVISION="${self.rev or (self.dirtyRev or "source-archive")}"
+              export DSADB_DSA_REVISION="${dsa-src.rev}"
+              exec python ${benchScripts}/live_index.py "$@"
+            '';
+          };
+          benchmark-paged-writer = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-paged-writer";
+            runtimeInputs = [ pkgs.python3 ];
+            text = ''
+              export DSADB_BIN=${packages.dsadb}/bin/dsadb
+              export DSADB_REVISION="${self.rev or (self.dirtyRev or "source-archive")}"
+              export DSADB_DSA_REVISION="${dsa-src.rev}"
+              exec python ${benchScripts}/paged_writer.py "$@"
+            '';
+          };
+          benchmark-hybrid = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-hybrid";
+            runtimeInputs = [ pkgs.python3 ];
+            text = ''
+              ${modulePath}
+              export DSADB_REVISION="${self.rev or (self.dirtyRev or "source-archive")}"
+              export DSADB_DSA_REVISION="${dsa-src.rev}"
+              export DSADB_COMPILER="${pkgs.stdenv.cc.name}"
+              export DSADB_BUILD_FLAGS="Makefile defaults, TLS=1, Nix stdenv"
+              exec python ${benchScripts}/hybrid.py "$@"
+            '';
+          };
+          benchmark-graph = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-graph";
+            runtimeInputs = [ pkgs.python3 ];
+            text = ''
+              ${modulePath}
+              export DSADB_REVISION="${self.rev or (self.dirtyRev or "source-archive")}"
+              export DSADB_DSA_REVISION="${dsa-src.rev}"
+              export DSADB_COMPILER="${pkgs.stdenv.cc.name}"
+              export DSADB_BUILD_FLAGS="Makefile defaults, TLS=1, Nix stdenv"
+              exec python ${benchScripts}/graph_traversal.py "$@"
+            '';
+          };
+          benchmark-graph-batch = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-graph-batch";
+            runtimeInputs = [ pkgs.python3 ];
+            text = ''
+              ${modulePath}
+              export DSADB_REVISION="${self.rev or (self.dirtyRev or "source-archive")}"
+              export DSADB_DSA_REVISION="${dsa-src.rev}"
+              export DSADB_COMPILER="${pkgs.stdenv.cc.name}"
+              export DSADB_BUILD_FLAGS="Makefile defaults, TLS=1, Nix stdenv"
+              exec python ${benchScripts}/graph_batch.py "$@"
+            '';
+          };
+          benchmark-paged-spill = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-paged-spill";
+            runtimeInputs = [ pkgs.python3 ];
+            text = ''
+              ${modulePath}
+              export DSADB_REVISION="${self.rev or (self.dirtyRev or "source-archive")}"
+              export DSADB_DSA_REVISION="${dsa-src.rev}"
+              export DSADB_COMPILER="${pkgs.stdenv.cc.name}"
+              export DSADB_BUILD_FLAGS="Makefile defaults, TLS=1, Nix stdenv"
+              exec python ${benchScripts}/paged_spill.py "$@"
+            '';
+          };
+          benchmark-live-views = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-live-views";
+            runtimeInputs = [ pkgs.python3 ];
+            text = ''
+              ${modulePath}
+              export DSADB_REVISION="${self.rev or (self.dirtyRev or "source-archive")}"
+              export DSADB_DSA_REVISION="${dsa-src.rev}"
+              export DSADB_COMPILER="${pkgs.stdenv.cc.name}"
+              export DSADB_BUILD_FLAGS="Makefile defaults, TLS=1, Nix stdenv"
+              exec python ${benchScripts}/live_views.py "$@"
+            '';
+          };
+          benchmark-kv = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-kv";
+            runtimeInputs = [ pkgs.python3 ];
+            text = ''
+              ${modulePath}
+              export DSADB_REVISION="${self.rev or (self.dirtyRev or "source-archive")}"
+              export DSADB_DSA_REVISION="${dsa-src.rev}"
+              export DSADB_COMPILER="${pkgs.stdenv.cc.name}"
+              export DSADB_BUILD_FLAGS="Makefile defaults, TLS=1, Nix stdenv"
+              exec python ${benchScripts}/kv.py "$@"
+            '';
+          };
+          benchmark-ranges = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-ranges";
+            runtimeInputs = [ pkgs.python3 ];
+            text = ''
+              ${modulePath}
+              export DSADB_REVISION="${self.rev or (self.dirtyRev or "source-archive")}"
+              export DSADB_DSA_REVISION="${dsa-src.rev}"
+              export DSADB_COMPILER="${pkgs.stdenv.cc.name}"
+              export DSADB_BUILD_FLAGS="Makefile defaults, TLS=1, Nix stdenv"
+              exec python ${benchScripts}/ranges.py "$@"
+            '';
+          };
+          benchmark-expiry = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-expiry";
+            runtimeInputs = [ pkgs.python3 ];
+            text = ''
+              ${modulePath}
+              export DSADB_REVISION="${self.rev or (self.dirtyRev or "source-archive")}"
+              export DSADB_DSA_REVISION="${dsa-src.rev}"
+              export DSADB_COMPILER="${pkgs.stdenv.cc.name}"
+              export DSADB_BUILD_FLAGS="Makefile defaults, TLS=1, Nix stdenv"
+              exec python ${benchScripts}/expiry.py "$@"
+            '';
+          };
           benchmark-parallel = parallelBench pkgs.python3;
           benchmark-tcp = parallelBench (pkgs.python3.withPackages (ps: [ ps.psycopg ps.pymysql ]));
           benchmark-subqueries = pkgs.writeShellApplication {

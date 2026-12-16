@@ -7,15 +7,69 @@ table, session or build: a runtime setting (`SET name = value`, a table
 option, a server flag) or a compile flag (`-DDSADB_...`). Defaults keep
 the current behavior, so programs do not change when a switch arrives.
 
+## Local search and transactions
+
+The [hybrid search guide](hybrid-search.md) covers the exact reference
+workload, optional R-tree, statement counters and access-path benchmarks.
+The [transaction guide](transactions.md) describes the checks against
+post-snapshot parent and child key changes. The [identity audit](identity.md)
+records the lifetime of row IDs, stream positions and store instances.
+
+## Persistent keys and lazy open
+
+[Indexed snapshots](indexed-snapshots.md) and [live indexes](live-index.md)
+implement the first two parts of S02. Paged opens skip eligible base rows,
+probe a persistent B+ tree and replay later writes. An offline rebuild can
+restore the tree without advancing history. The [paged writer](paged-writer.md)
+implements a first part of S03 using an immutable base, private changes,
+savepoints and one WAL segment per commit. Offline streaming compaction
+can build the first index or replace a base with its current visible rows.
+[Live views](live-views.md) implement the storage part of S11. Multiple
+paged readers pin committed snapshots across paged-writer commits.
+The optional `paged_wal_pages` setting bounds new WAL growth during
+long reads. A reader still delays recycling for the entire log.
+
+The first part of S04 adds opt-in [secondary equality](paged-secondary.md)
+to integer indexes. Live readers merge sparse edits in slot order.
+The paged writer supports single-column integer keys with set-wise
+UNIQUE checks, shared validation scans, atomic key swaps and rollback.
+Offline rebuild and compaction can output either format. The setting
+defaults to off.
+
+## Embedded key access
+
+The first part of K01 exposes [integer maps](integer-maps.md) in C and
+Python. Direct single and bulk reads share SQL table storage. Conditional
+writes use bound DML including paged UPSERT. K02 now has ordered
+[atomic batches](integer-maps.md#atomic-batches) for one map, including
+conditional guards and nested rollback. [Ordered ranges](integer-maps.md#ordered-ranges)
+support bidirectional keyset paging and bounded or full interval deletion.
+SQL and map scans share the [ordered live index path](live-index.md#ordered-primary-key-scans).
+[Key expiry](integer-maps.md#key-expiry) adds automatic visibility cutoffs
+and bounded, ordered reclamation. Persistent deadline indexes, more value
+types and network pipelining remain open.
+
+## Graph semantics
+
+The H09 [bounded graph reference](graph-paths.md) generates ordinary SQL
+over vertex and edge tables. It defines multiset behavior for zero to
+three hops. The G01 prototype builds a compressed adjacency list per
+SQL projection and uses DSA breadth-first search for minimum-hop paths
+through the C and Python APIs. Batches share one projection and search
+once per distinct source. Distance-only requests can reverse the graph
+to share searches by destination. Role and row-policy tests cover both
+APIs.
+Persistent graph indexes, graph catalog binding and SQL/PGQ remain open.
+
 ## Still open
 
-- **Keys on disk.** Each row keeps its slot and primary key in memory
-  (about 40 bytes, more with text UNIQUE keys) even when the buffer pool
-  has evicted it, and opening a store reads every row once. Persistent
-  B+ trees for keys and indexes (dsa's `paged_btree` and `bplus_tree`)
-  and an open that reads pages on demand would lift both.
-- **Transactions larger than memory.** Rows that the open transaction
-  changed stay in memory until it ends.
+- **Incremental index maintenance.** Move changed slot and primary key metadata
+  onto pages. Publish new trees alongside pinned generations, reclaim
+  old trees safely and bound replay memory when the tail grows. Persist
+  secondary changes, reduce UNIQUE validation cost and add ranges and composite keys.
+- **Transactions larger than memory.** S05 spills private paged-writer
+  payloads and groups undo metadata. Extend the bound to individual
+  statements, distinct changed slots, prepared state and resident sessions.
 - **Compressed and encrypted pages**, as a layer under the page store.
 - **A standby's own log**, so a synchronous standby can acknowledge a
   commit once it holds the record rather than once it has applied it.

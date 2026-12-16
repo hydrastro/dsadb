@@ -189,6 +189,7 @@ are in [docs/performance.md](docs/performance.md#benchmark-results).
 | [Tests](docs/testing.md) | the test suites |
 | [Architecture](docs/architecture.md) | the modules and their boundaries |
 | [Formats](docs/live-storage.md) | the live directory and the [snapshot format](docs/snapshot-format.md) |
+| [Graph paths](docs/graph-paths.md) | batched minimum-hop paths and distances in C and Python, SQL multigraph reference and benchmarks |
 | [Roadmap](docs/roadmap.md) | what is still open |
 
 ## Tests

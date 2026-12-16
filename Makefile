@@ -24,7 +24,7 @@ ZONE_CFLAGS = $(if $(DSADB_TZDIR),-DDSADB_TZDIR='"$(DSADB_TZDIR)"')
 STRICT_CFLAGS = -std=c89 -pedantic-errors -Wall -Wextra -Werror \
   -Wdeclaration-after-statement -Wstrict-prototypes -Wmissing-prototypes
 INCLUDES = -Iinclude -Isrc $(DSA_CFLAGS)
-SOURCES = src/catalog.c src/information_schema.c src/string.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/indexed_snapshot.c src/postings.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/comment.c src/keymap.c src/kv.c src/digest.c src/format.c src/collate.c src/vector.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c src/heap.c src/evict.c
+SOURCES = src/catalog.c src/information_schema.c src/string.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/indexed_snapshot.c src/postings.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/comment.c src/keymap.c src/kv.c src/graph.c src/digest.c src/format.c src/collate.c src/vector.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c src/heap.c src/evict.c
 OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
 # The optional Python module follows CPython's C dialect, not C89.
 PYTHON_INCLUDE ?= $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_paths()["include"])' 2>/dev/null)
@@ -125,7 +125,7 @@ $(PYTHON_MODULE): bindings/python/dsadb_module.c $(BUILD_DIR)/libdsadb.a include
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Wno-missing-field-initializers -Werror -fPIC -shared \
 	  -Iinclude -I$(PYTHON_INCLUDE) $(LDFLAGS) -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
-test-python: all $(PYTHON_MODULE) test-indexed test-live-index test-paged-writer test-paged-spill test-live-views test-kv
+test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-paged-writer test-paged-spill test-live-views test-kv
 	$(PYTHON) tests/python_module.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	cd tests && $(PYTHON) fast_paths.py $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/syntax_extras.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
@@ -292,6 +292,14 @@ install: all
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+.PHONY: test-graph-reference test-graph
+test-graph-reference:
+	$(PYTHON) tests/graph_reference.py
+
+test-graph: $(PYTHON_MODULE)
+	$(PYTHON) tests/graph_reference.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/graph_traversal.py $(abspath $(PYTHON_MODULE))
 
 .PHONY: bench-hybrid test-hybrid
 test-hybrid: $(PYTHON_MODULE) $(BUILD_DIR)/libdsadb.so

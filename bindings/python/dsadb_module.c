@@ -603,6 +603,149 @@ static PyObject *Connection_execute(Connection *c, PyObject *args)
     return run_cached(c, sql, params, 1);
 }
 
+static PyObject *graph_tuple(const db_graph_path_t *path)
+{
+    size_t i;
+    PyObject *result, *value;
+    if (!path->count) Py_RETURN_NONE;
+    result = PyTuple_New((Py_ssize_t)path->count);
+    if (!result) return NULL;
+    for (i = 0; i < path->count; i++) {
+        value = PyLong_FromLong(path->ids[i]);
+        if (!value) { Py_DECREF(result); return NULL; }
+        PyTuple_SET_ITEM(result, (Py_ssize_t)i, value);
+    }
+    return result;
+}
+
+/* Materialize the parameters before borrowing the cached projection.
+ * A batch and a single path share the binding and stale-plan handling. */
+static PyObject *run_graph(Connection *c, PyObject *sql, const char *way, PyObject *depth,
+                           PyObject *params, db_graph_pair_t *pairs, size_t count,
+                           db_graph_path_t *paths, size_t *distances, int batch)
+{
+    db_graph_direction_t direction;
+    db_stmt_t *s;
+    db_status_t status;
+    PyObject *seq, *result, *value;
+    size_t i, n, limit = (size_t)-1;
+    int attempt;
+    if (!strcmp(way, "out")) direction = DB_GRAPH_OUT;
+    else if (!strcmp(way, "in")) direction = DB_GRAPH_IN;
+    else if (!strcmp(way, "either")) direction = DB_GRAPH_EITHER;
+    else { PyErr_SetString(PyExc_ValueError, "expected out, in or either"); return NULL; }
+    if (depth != Py_None) {
+        if (!PyLong_CheckExact(depth)) {
+            PyErr_SetString(PyExc_TypeError, "max_hops must be an integer or None");
+            return NULL;
+        }
+        limit = PyLong_AsSize_t(depth);
+        if (PyErr_Occurred()) return NULL;
+    }
+    seq = params == Py_None ? PyTuple_New(0) : PySequence_Tuple(params);
+    if (!seq) return NULL;
+    result = NULL;
+    n = (size_t)PyTuple_GET_SIZE(seq);
+    if (check_open(c) < 0) goto done;
+    c->search_valid = 0;
+    arm_timeout(c);
+    for (attempt = 0; attempt < 2; attempt++) {
+        s = statement(c, sql);
+        if (!s) goto done;
+        if (n != db_parameter_count(s)) {
+            raise_module("07001", "wrong number of graph parameters");
+            goto done;
+        }
+        for (i = 0; i < n; i++)
+            if (bind_one(s, i+1, PyTuple_GET_ITEM(seq, (Py_ssize_t)i), c->db) < 0) goto done;
+        if (distances) status = db_graph_distances(s, pairs, count, direction, limit, distances);
+        else status = db_graph_shortest_paths(s, pairs, count, direction, limit, paths);
+        if (status == DB_OK) break;
+        if (attempt || !stale(c->db, status)) { raise_failure(c, status); goto done; }
+        if (PyDict_DelItem(c->cache, sql) < 0) goto done;
+    }
+    c->changes = 0;
+    if (!batch) result = graph_tuple(paths);
+    else {
+        result = PyList_New((Py_ssize_t)count);
+        if (result) for (i = 0; i < count; i++) {
+            if (!distances) value = graph_tuple(paths + i);
+            else if (distances[i] == DB_GRAPH_UNREACHABLE) { Py_INCREF(Py_None); value = Py_None; }
+            else value = PyLong_FromSize_t(distances[i]);
+            if (!value) { Py_CLEAR(result); break; }
+            PyList_SET_ITEM(result, (Py_ssize_t)i, value);
+        }
+    }
+    if (paths) for (i = 0; i < count; i++) db_graph_path_destroy(c->db, paths + i);
+done:
+    Py_DECREF(seq);
+    return result;
+}
+
+static PyObject *Connection_graph_shortest_path(Connection *c, PyObject *args, PyObject *kwargs)
+{
+    static char *names[] = {"sql", "start", "target", "direction", "max_hops", "params", NULL};
+    db_graph_pair_t pair;
+    db_graph_path_t path;
+    const char *way = "out";
+    PyObject *sql, *depth = Py_None, *params = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Ull|sOO:graph_shortest_path", names,
+                                     &sql, &pair.start, &pair.target, &way, &depth, &params)) return NULL;
+    return run_graph(c, sql, way, depth, params, &pair, 1, &path, NULL, 0);
+}
+
+static PyObject *graph_batch(Connection *c, PyObject *args, PyObject *kwargs, int hops_only)
+{
+    static char *names[] = {"sql", "pairs", "direction", "max_hops", "params", NULL};
+    db_graph_pair_t *pairs;
+    db_graph_path_t *paths = NULL;
+    size_t *distances = NULL;
+    const char *format = hops_only ? "UO|sOO:graph_distances" : "UO|sOO:graph_shortest_paths";
+    const char *way = "out";
+    PyObject *sql, *input, *depth = Py_None, *params = Py_None, *seq, *pair, *result = NULL;
+    Py_ssize_t i, n;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, format, names,
+                                     &sql, &input, &way, &depth, &params)) return NULL;
+    if (check_open(c) < 0) return NULL;
+    seq = PySequence_Tuple(input);
+    if (!seq) return NULL;
+    n = PyTuple_GET_SIZE(seq);
+    pairs = (db_graph_pair_t *)PyMem_Calloc((size_t)n, sizeof(*pairs));
+    if (hops_only) distances = (size_t *)PyMem_Calloc((size_t)n, sizeof(*distances));
+    else paths = (db_graph_path_t *)PyMem_Calloc((size_t)n, sizeof(*paths));
+    if (n && (!pairs || (!paths && !distances))) { PyErr_NoMemory(); goto done; }
+    for (i = 0; i < n; i++) {
+        pair = PySequence_Tuple(PyTuple_GET_ITEM(seq, i));
+        if (!pair) goto done;
+        if (PyTuple_GET_SIZE(pair) != 2) {
+            Py_DECREF(pair);
+            PyErr_SetString(PyExc_ValueError, "expected (start, target) pairs");
+            goto done;
+        }
+        pairs[i].start = PyLong_AsLong(PyTuple_GET_ITEM(pair, 0));
+        if (!PyErr_Occurred()) pairs[i].target = PyLong_AsLong(PyTuple_GET_ITEM(pair, 1));
+        Py_DECREF(pair);
+        if (PyErr_Occurred()) goto done;
+    }
+    result = run_graph(c, sql, way, depth, params, pairs, (size_t)n, paths, distances, 1);
+done:
+    PyMem_Free(distances);
+    PyMem_Free(paths);
+    PyMem_Free(pairs);
+    Py_DECREF(seq);
+    return result;
+}
+
+static PyObject *Connection_graph_shortest_paths(Connection *c, PyObject *args, PyObject *kwargs)
+{
+    return graph_batch(c, args, kwargs, 0);
+}
+
+static PyObject *Connection_graph_distances(Connection *c, PyObject *args, PyObject *kwargs)
+{
+    return graph_batch(c, args, kwargs, 1);
+}
+
 /* Preserve both SQL NULL and a missing row. Materialize arguments before
  * borrowing a statement, as a Python iterator may run arbitrary code. */
 static PyObject *Connection_lookup_integers(Connection *c, PyObject *args)
@@ -1437,6 +1580,12 @@ static void Connection_dealloc(Connection *c)
 }
 
 static PyMethodDef Connection_methods[] = {
+    {"graph_distances", (PyCFunction)(void (*)(void))Connection_graph_distances, METH_VARARGS | METH_KEYWORDS,
+     "graph_distances(sql, pairs, direction='out', max_hops=None, params=()) -> list of hop counts or None"},
+    {"graph_shortest_paths", (PyCFunction)(void (*)(void))Connection_graph_shortest_paths, METH_VARARGS | METH_KEYWORDS,
+     "graph_shortest_paths(sql, pairs, direction='out', max_hops=None, params=()) -> list of tuples or None"},
+    {"graph_shortest_path", (PyCFunction)(void (*)(void))Connection_graph_shortest_path, METH_VARARGS | METH_KEYWORDS,
+     "graph_shortest_path(sql, start, target, direction='out', max_hops=None, params=()) -> tuple or None"},
     {"kv", (PyCFunction)(void (*)(void))Connection_kv, METH_VARARGS | METH_KEYWORDS,
      "kv(table, key, value, expiry=None) opens an integer map with an optional UTC deadline column."},
     {"lookup_integers", (PyCFunction)Connection_lookup_integers, METH_VARARGS,

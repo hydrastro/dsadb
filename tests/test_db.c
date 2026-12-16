@@ -367,6 +367,110 @@ static void fault_release(void *pointer, void *user)
     free(header);
 }
 
+static int graph_stop(void *user)
+{
+    size_t *left;
+    left = (size_t *)user;
+    return --*left == 0;
+}
+
+static void test_graph_allocations(int batch)
+{
+    static const char *sql = "SELECT 0,id,0,0 FROM gv UNION ALL SELECT 1,id,src,dst FROM ge";
+    db_t *db;
+    db_stmt_t *s;
+    db_config_t config;
+    fault_allocator_t fault;
+    static const db_graph_pair_t pairs[] = {
+        {-3,50}, {40,20}, {10,10}, {-3,50}, {49,60}, {50,-3}, {40,11}
+    };
+    db_graph_path_t path, paths[7];
+    size_t distances[7];
+    db_status_t status;
+    size_t nth, calls, i, failures;
+    failures = 0;
+    for (nth = 1; nth < 512; nth++) {
+        memset(&fault, 0, sizeof(fault));
+        db_config_init(&config);
+        config.allocate = fault_allocate;
+        config.release = fault_release;
+        config.allocator_user = &fault;
+        db = open_db(&config);
+        execute(db, "CREATE TABLE gv(id INT PRIMARY KEY)");
+        execute(db, "CREATE TABLE ge(id INT PRIMARY KEY,src INT,dst INT)");
+        execute(db, "INSERT INTO gv SELECT value FROM generate_series(-3,50)");
+        execute(db, "INSERT INTO ge SELECT value,value,value+1 FROM generate_series(-3,49)");
+        s = prepare(db, sql);
+        fault.calls = 0;
+        fault.fail_at = nth;
+        if (batch == 2)
+            status = db_graph_distances(s, pairs, 7, DB_GRAPH_EITHER, (size_t)-1, distances);
+        else if (batch)
+            status = db_graph_shortest_paths(s, pairs, 7, DB_GRAPH_EITHER, (size_t)-1, paths);
+        else status = db_graph_shortest_path(s, -3, 50, DB_GRAPH_EITHER, (size_t)-1, &path);
+        calls = fault.calls;
+        fault.fail_at = 0;
+        if (batch == 2) {
+            if (status == DB_OK) {
+                CHECK(distances[0] == 53 && distances[1] == 20 && distances[2] == 0);
+                CHECK(distances[3] == 53 && distances[4] == DB_GRAPH_UNREACHABLE);
+                CHECK(distances[5] == 53 && distances[6] == 29);
+            } else {
+                CHECK(status == DB_NOMEM);
+                for (i = 0; i < 7; i++) CHECK(distances[i] == DB_GRAPH_UNREACHABLE);
+                failures++;
+            }
+        } else if (batch && status == DB_OK) {
+            CHECK(paths[0].count == 107 && paths[3].count == 107 && paths[0].ids != paths[3].ids);
+            CHECK(!memcmp(paths[0].ids, paths[3].ids, 107 * sizeof(long)));
+            CHECK(paths[1].count == 41 && paths[1].ids[40] == 20);
+            CHECK(paths[2].count == 1 && paths[2].ids[0] == 10);
+            CHECK(!paths[4].count && !paths[4].ids);
+            CHECK(paths[5].count == 107 && paths[5].ids[106] == -3);
+            CHECK(paths[6].count == 59 && paths[6].ids[58] == 11);
+            for (i = 0; i < 7; i++) db_graph_path_destroy(db, &paths[i]);
+        } else if (batch) {
+            CHECK(status == DB_NOMEM);
+            for (i = 0; i < 7; i++) CHECK(!paths[i].ids && !paths[i].count);
+            failures++;
+        } else if (status == DB_OK) {
+            CHECK(path.ids && path.count == 107);
+            for (i = 0; i < path.count; i++) CHECK(path.ids[i] == (long)(i / 2) - 3);
+            db_graph_path_destroy(db, &path);
+        } else {
+            CHECK(status == DB_NOMEM && !path.ids && !path.count);
+            failures++;
+        }
+        /* An error releases the cursor and the same projection is reusable. */
+        CHECK(db_graph_shortest_path(s, 50, -3, DB_GRAPH_IN, 52, &path) == DB_OK);
+        CHECK(!path.count && !path.ids);
+        if (nth > calls) {
+            CHECK(db_graph_shortest_paths(s, NULL, 0, DB_GRAPH_OUT, 0, NULL) == DB_OK);
+            CHECK(db_graph_distances(s, NULL, 0, DB_GRAPH_OUT, 0, NULL) == DB_OK);
+            CHECK(db_graph_distances(s, pairs, 7, DB_GRAPH_OUT, 0, NULL) == DB_STATE);
+            i = 1;
+            db_set_progress_handler(db, 1, graph_stop, &i);
+            CHECK(db_graph_distances(s, pairs, 7, DB_GRAPH_IN, 53, distances) == DB_CANCELLED);
+            for (i = 0; i < 7; i++) CHECK(distances[i] == DB_GRAPH_UNREACHABLE);
+            i = 1;
+            db_set_progress_handler(db, 1, graph_stop, &i);
+            CHECK(db_graph_shortest_path(s, 50, -3, DB_GRAPH_IN, 53, &path) == DB_CANCELLED);
+            CHECK(!path.ids && !path.count);
+            db_set_progress_handler(db, 0, NULL, NULL);
+            CHECK(db_graph_shortest_path(s, 50, -3, DB_GRAPH_IN, 53, &path) == DB_OK);
+            CHECK(path.count == 107 && path.ids[0] == 50 && path.ids[106] == -3);
+            db_graph_path_destroy(db, &path);
+        }
+        db_finalize(s);
+        close_db(db);
+        CHECK(!fault.blocks && !fault.bytes);
+        if (nth > calls) break;
+    }
+    CHECK(nth < 512 && failures > 0);
+    printf("%s allocation failures checked: %lu\n",
+           batch == 2 ? "graph distance" : batch ? "graph batch" : "graph", (unsigned long)failures);
+}
+
 static void test_allocation_failures(void)
 {
     db_t *db;
@@ -8446,6 +8550,9 @@ int main(void)
     /* The library is the header's. */
     CHECK(strcmp(db_version(), DB_VERSION) == 0);
     test_config_layout();
+    test_graph_allocations(0);
+    test_graph_allocations(1);
+    test_graph_allocations(2);
     test_key_order();
     test_sql2023_literals();
     test_syntax_extras();

@@ -720,6 +720,43 @@ typedef struct db_integer_hit {
 } db_integer_hit_t;
 db_status_t db_lookup_integers(db_stmt_t *stmt, const long *keys, size_t count,
                                db_integer_hit_t *out);
+/* A graph projection is one bound SELECT of four INTEGER columns
+ * (kind, id, src, dst). Kind 0 emits a vertex, ignoring src and dst.
+ * Kind 1 emits an edge. IDs are non-NULL and unique within each kind.
+ * Edges with missing endpoints are invisible. Search consumes the
+ * statement using its SQL permissions and current read view.
+ * On DB_OK, count=0 means unreachable. Otherwise ids alternates vertex
+ * and edge IDs from start to target, preferring the smallest edge IDs
+ * among paths of minimum length. Use (size_t)-1 for unlimited depth.
+ * Destroy the path with the same database before reuse or db_close. */
+typedef enum db_graph_direction {
+    DB_GRAPH_OUT, DB_GRAPH_IN, DB_GRAPH_EITHER
+} db_graph_direction_t;
+typedef struct db_graph_path {
+    size_t count;
+    long *ids;
+} db_graph_path_t;
+db_status_t db_graph_shortest_path(db_stmt_t *projection, long start, long target,
+                                    db_graph_direction_t direction, size_t max_hops, db_graph_path_t *out);
+/* A batch reads the projection once and runs at most one BFS per start
+ * vertex. Supply disjoint arrays of count pairs and count empty paths.
+ * The paths follow input order and own separate results, even for
+ * duplicates. On execution failure all results are released and cleared.
+ * Destroy each successful path before closing db. Count zero is a no-op. */
+typedef struct db_graph_pair {
+    long start, target;
+} db_graph_pair_t;
+db_status_t db_graph_shortest_paths(db_stmt_t *projection, const db_graph_pair_t *pairs, size_t count,
+                                     db_graph_direction_t direction, size_t max_hops, db_graph_path_t *out);
+/* Minimum hop counts in pair order. Missing and unreachable endpoints
+ * return DB_GRAPH_UNREACHABLE. Provide count disjoint output slots. On
+ * execution failure every distance is set to DB_GRAPH_UNREACHABLE.
+ * No per-result allocation or cleanup is required. */
+#define DB_GRAPH_UNREACHABLE ((size_t)-1)
+db_status_t db_graph_distances(db_stmt_t *projection, const db_graph_pair_t *pairs, size_t count,
+                                db_graph_direction_t direction, size_t max_hops, size_t *distances);
+void db_graph_path_destroy(db_t *db, db_graph_path_t *path);
+
 /* Integer key/value view of an existing two-column table. Names are
  * exact, unqualified ASCII identifiers of at most 63 bytes. Use in the
  * embedded owner session. Close each view before closing the database.
