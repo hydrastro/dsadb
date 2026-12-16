@@ -37,6 +37,20 @@ nix run . < examples/sales.sql
 It totals each customer's orders, includes customers with no orders, then
 shows the plan and result for the two largest orders.
 
+### Standalone embedded profile
+
+```sh
+nix build .#dsadb-embedded
+PKG_CONFIG_PATH="$PWD/result/lib/pkgconfig" pkg-config --cflags --libs dsadb
+```
+
+This package installs `db.h`, `libdsadb.a` and a pkg-config file linking
+the pinned dsa library. It excludes the command-line program, wire server,
+OpenSSL and Python binding. The SQL core still supports threads and local
+storage. Its independent check runs the example, header check, C API and
+storage fault suites. With a checkout of dsa, the corresponding targets
+are `make TLS=0 embedded` and `make TLS=0 test-embedded`.
+
 ### Open the demo
 
 The checkpoint includes three accounts. Ada's balance in this copy is 140.

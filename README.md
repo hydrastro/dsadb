@@ -86,6 +86,7 @@ Or embed it: link `libdsadb` from C ([examples/embedded.c](examples/embedded.c),
   <img src="docs/images/python.gif" alt="Python: a million rows of about 200 MB loaded into a database limited to 64 MB of memory, then counted and looked up" width="820">
 </p>
 
+Build the standalone C library with `nix build .#dsadb-embedded`.
 ## What is in it
 
 | Area | What you get |

@@ -110,6 +110,39 @@
               mainProgram = "dsadb";
             };
           };
+          # Same SQL core, compiled independently of the server and its dependencies.
+          dsadb-embedded = pkgs.stdenv.mkDerivation {
+            pname = "dsadb-embedded";
+            inherit (dsadb) version src;
+            strictDeps = true;
+            nativeBuildInputs = [ pkgs.gnumake ];
+            DSA_CFLAGS = "-I${dsa}/include";
+            DSA_LIBS = "${dsa}/lib/libdsa.a -lm";
+            makeFlags = [ "TLS=0" "DSADB_TZDIR=${pkgs.tzdata}/share/zoneinfo" ];
+            buildFlags = [ "embedded" ];
+            enableParallelBuilding = true;
+            doCheck = true;
+            checkTarget = "test-embedded";
+            preCheck = ''
+              export TZDIR=${pkgs.tzdata}/share/zoneinfo
+            '';
+            installPhase = ''
+              runHook preInstall
+              install -Dm644 include/db.h "$out/include/db.h"
+              install -Dm644 build/libdsadb.a "$out/lib/libdsadb.a"
+              mkdir -p "$out/lib/pkgconfig"
+              cat > "$out/lib/pkgconfig/dsadb.pc" <<EOF
+              Name: dsadb
+              Description: Embedded DSADB SQL engine
+              Version: ${dsadb.version}
+              Cflags: -I$out/include
+              Libs: -L$out/lib -ldsadb ${dsa}/lib/libdsa.a -lm -pthread
+              EOF
+              runHook postInstall
+            '';
+            meta.platforms = systems;
+          };
+
           # import dsadb: the CPython extension, linked with the static library.
           dsadb-python = pkgs.stdenv.mkDerivation {
             pname = "python3-dsadb";
@@ -134,6 +167,23 @@
             '';
             meta.platforms = systems;
           };
+
+          # Local development build without test execution.
+           dsadb-fast = dsadb.overrideAttrs (_: {
+             doCheck = false;
+           });
+
+           # Native regression tests only.
+           dsadb-native = dsadb.overrideAttrs (_: {
+             doCheck = true;
+
+             checkPhase = ''
+               runHook preCheck
+               export TZDIR=${pkgs.tzdata}/share/zoneinfo
+               make test
+               runHook postCheck
+             '';
+           });
 
           nativeBench = pkgs.stdenv.mkDerivation {
             pname = "dsadb-native-benchmark";
@@ -196,12 +246,19 @@
               exec bash ${benchScripts}/complete.sh "$@"
             '';
           };
+          benchmark-release = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-release";
+            text = ''
+              exec ${packages.benchmark-complete}/bin/dsadb-benchmark-complete --require-servers "$@"
+            '';
+          };
           benchmark-embedded = runner "embedded";
           benchmark-quick = runner "quick";
           default = dsadb;
         });
 
       checks = forAllSystems (system: {
+        embedded = self.packages.${system}.dsadb-embedded;
         c89-sql = self.packages.${system}.dsadb;
       });
 

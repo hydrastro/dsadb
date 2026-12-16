@@ -184,15 +184,21 @@ test-python: all $(PYTHON_MODULE)
 check-headers: | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude -c tests/header.c -o $(BUILD_DIR)/header.o
 
-test: all check-headers $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-db $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash $(BUILD_DIR)/embedded $(BUILD_DIR)/test-sqlcli
+# This profile has no command-line, wire server, OpenSSL or Python prerequisite.
+.PHONY: embedded test-embedded
+embedded: $(BUILD_DIR)/libdsadb.a $(BUILD_DIR)/embedded check-headers
+
+test-embedded: embedded $(BUILD_DIR)/test-db $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash
 	./$(BUILD_DIR)/test-db
-	./$(BUILD_DIR)/test-sqlcli
 	./$(BUILD_DIR)/test-sort-io
 	./$(BUILD_DIR)/test-snapshot-io
 	./$(BUILD_DIR)/test-live-io
 	./$(BUILD_DIR)/test-wal-crash
-	./$(BUILD_DIR)/dsadb < examples/demo.sql
 	./$(BUILD_DIR)/embedded
+
+test: all test-embedded $(BUILD_DIR)/test-sqlcli
+	./$(BUILD_DIR)/test-sqlcli
+	./$(BUILD_DIR)/dsadb < examples/demo.sql
 
 test-differential: all
 	$(PYTHON) tests/paged.py $(abspath $(BUILD_DIR)/dsadb)
