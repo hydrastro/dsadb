@@ -1045,11 +1045,12 @@ static db_status_t project(db_stmt_t *s, size_t i, const db_value_t *row, db_val
     return db_eval(s, p->program, row, out);
 }
 
-static db_status_t project_list(db_stmt_t *s, const db_value_t *row, db_value_t *values)
+static db_status_t project_list(db_stmt_t *s, const db_value_t *row, db_value_t *values, size_t computed)
 {
     size_t i;
     db_status_t status;
     for (i = 0; i < DB_VSIZE(&s->projections); i++) {
+        if (i == computed) continue;
         status = project(s, i, row, &values[i]);
         if (status != DB_OK) return status;
     }
@@ -1199,6 +1200,7 @@ static db_status_t grow_best(db_stmt_t *s)
     s->best_heap = heap;
     s->best_seq = seq;
     s->best_room = room;
+    s->search_stats.heap_bytes = room * (s->best_bytes + sizeof(*heap) + sizeof(*seq));
     return DB_OK;
 }
 
@@ -1327,13 +1329,15 @@ static db_status_t append_result(db_stmt_t *s, const db_value_t *row)
     db_value_t *values;
     size_t i;
     db_status_t status;
+    db_value_t first;
+    size_t computed;
+    computed = DB_NONE;
     if (s->windowed) return db_window_add(s, row);
     if (s->keep && !s->values_query && !(s->distinct && !s->sorted_distinct) && !s->distinct_filtering &&
         DB_VSIZE(&s->order) && s->best_count == s->keep) {
         /* A full top-N heap: most rows lose to its worst on the first key
          * alone, so compare that before projecting anything. */
         const db_value_t *worst;
-        db_value_t first;
         int cmp;
         key = (db_order_t *)DB_VDATA(&s->order);
         status = key->program ? db_eval(s, key->program, row, &first) :
@@ -1350,12 +1354,19 @@ static db_status_t append_result(db_stmt_t *s, const db_value_t *row)
                 s->sort_stats.input_rows++;
                 return DB_OK;
             }
+            /* The first distance is already a scalar, owned by value.
+             * Keep it for ties and winners as well as heap comparisons. */
+            if (s->distance_order) computed = key->slot;
         } else if (status != DB_DONE) return status;
     }
     values = s->candidate ? s->candidate : (db_value_t *)ds_vec_emplace(&s->results);
     if (!values) return db_alloc_error(s->db);
+    if (computed != DB_NONE) {
+        values[computed] = first;
+        s->search_stats.score_reuses++;
+    }
     if (s->values_query) status = db_eval_values_row(s, s->position, values);
-    else status = project_list(s, row, values);
+    else status = project_list(s, row, values, computed);
     if (status != DB_OK) return status;
     if ((s->transient_rows || s->has_ordered || db_hybrid_grouping(s)) && s->grouped && !s->keep &&
         !s->sorted_distinct && !ds_vec_size(&s->order)) {
@@ -1371,7 +1382,7 @@ static db_status_t append_result(db_stmt_t *s, const db_value_t *row)
     }
     for (i = 0; i < ds_vec_size(&s->order); i++) {
         key = (db_order_t *)ds_vec_at(&s->order, i);
-        if (key->program) {
+        if (key->program && key->slot != computed) {
             status = db_eval(s, key->program, row, &values[key->slot]);
             if (status != DB_OK) return status;
         }
@@ -3661,7 +3672,7 @@ db_status_t db_fetch_select(db_stmt_t *s)
                 continue;
             }
             if (s->distinct) {
-                status = project_list(s, row, s->candidate);
+                status = project_list(s, row, s->candidate, DB_NONE);
                 if (status != DB_OK) return status;
                 status = admit(s, &s->output_set, s->candidate);
                 if (status == DB_DONE) continue;

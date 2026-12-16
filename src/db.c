@@ -370,6 +370,19 @@ db_status_t db_set_temp_directory(db_t *db, const char *path)
     return DB_OK;
 }
 
+void db_search_stats(const db_stmt_t *stmt, db_search_stats_t *out)
+{
+    if (!out) return;
+    if (!stmt) memset(out, 0, sizeof(*out));
+    /* A NULL session_user is the implicit owner. Keep routine owner
+     * point lookups off the catalog, even when collecting counters. */
+    else if (stmt->db->session_user && !db_is_owner_user(db_current_user(stmt->db)) &&
+             db_rls_present(stmt->db)) {
+        memset(out, 0, sizeof(*out));
+        out->redacted = 1;
+    } else *out = stmt->search_stats;
+}
+
 void db_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out)
 {
     if (!out) return;
@@ -1651,6 +1664,7 @@ static void restart_cursor(db_stmt_t *stmt)
     stmt->join_depth = stmt->result_position = 0;
     stmt->materialized = stmt->ties_done = 0;
     memset(&stmt->page_stats, 0, sizeof(stmt->page_stats));
+    memset(&stmt->search_stats, 0, sizeof(stmt->search_stats));
     memset(&stmt->sort_stats, 0, sizeof(stmt->sort_stats));
     memset(&stmt->distinct_sort_stats, 0, sizeof(stmt->distinct_sort_stats));
     memset(&stmt->group_sort_stats, 0, sizeof(stmt->group_sort_stats));
@@ -7907,13 +7921,13 @@ static int index_in_slots(db_stmt_t *s, size_t live, size_t *count, int *exact)
 /* col @@ query: the rows a text index finds for the query, a superset of
  * the matches, into index_slots in slot order, each once. 0 when the
  * index cannot narrow them. */
-static int index_text_slots(db_stmt_t *s, size_t *count, int *exact)
+static int index_text_slots(db_stmt_t *s, db_index_t *ix, db_expr_t *match, size_t *count, int *exact)
 {
     db_value_t query;
     size_t n, i, k;
     int found;
     *exact = 0;
-    if (!run_operand(s, s->range_text->left->next, s->text_query_program, &query)) return 0;
+    if (!run_operand(s, match->left->next, s->text_query_program, &query)) return 0;
     /* @@ with NULL keeps no row. */
     if (query.type == DB_NULL) {
         *count = 0;
@@ -7921,8 +7935,8 @@ static int index_text_slots(db_stmt_t *s, size_t *count, int *exact)
         return 1;
     }
     /* Under ORDER BY the key ascending, the first rows in key order. */
-    if (!db_text_candidates(s, s->range_index, &query, &n, &found,
-                            s->key_order_plan > 0 && s->keep && s->range_index_decides ? s->keep : DB_NONE))
+    if (!db_text_candidates(s, ix, &query, &n, &found,
+                            !s->filter_text && s->key_order_plan > 0 && s->keep && s->range_index_decides ? s->keep : DB_NONE))
         return 0;
     *exact = found && s->range_index_decides;
     /* Documents in key order are often rows in slot order already. */
@@ -7935,6 +7949,108 @@ static int index_text_slots(db_stmt_t *s, size_t *count, int *exact)
     }
     *count = k;
     return 1;
+}
+
+/* Intersect complete, sorted slot lists, overwriting only the
+ * consumed prefix. Never truncate either stream at LIMIT. */
+static size_t intersect_slots(size_t *out, size_t count, const size_t *other, size_t n)
+{
+    size_t i, j, kept;
+    i = j = kept = 0;
+    while (i < count && j < n) {
+        if (out[i] < other[j]) i++;
+        else if (other[j] < out[i]) j++;
+        else {
+            out[kept++] = out[i++];
+            j++;
+        }
+    }
+    return kept;
+}
+
+/* Probe selective ranges alone. For broader ranges the text index can
+ * serve alone, or in conjunction with a reasonably sized ordered range.
+ * A failed attempt to grow leaves the complete text prefix intact. */
+static int hybrid_slots(db_stmt_t *s, int ranged, size_t first, size_t end, size_t live)
+{
+    size_t n, range, total;
+    int exact;
+    db_search_stats_t *stats;
+    stats = &s->search_stats;
+    range = ranged ? end - first : live;
+    if (ranged) stats->range_candidates = range;
+    if (ranged && range <= 16) return 0;
+    if (!index_text_slots(s, s->filter_text_index, s->filter_text, &n, &exact)) return 0;
+    stats->text_candidates = n;
+    /* A much smaller range is cheaper than carrying a broad posting. */
+    if (ranged && range < n / 4 && range <= live / 3 + 16) return 0;
+    if (ranged && n && range <= live / 3 + 16 && range / 4 <= n &&
+        range <= DB_NONE / sizeof(size_t) - n) {
+        total = n;
+        if (db_index_order_slots(s->db, s->table, s->range_index, first, end, &s->index_slots,
+                                 &s->index_capacity, &total) == DB_OK) {
+            if (total - n > 1) sort_slots(s->db, s->index_slots + n, total - n);
+            n = intersect_slots(s->index_slots, n, s->index_slots + n, total - n);
+            stats->range_used = 1;
+        } else db_clear_error(s->db);
+    }
+    stats->text_used = 1;
+    stats->candidates = n;
+    s->probe_slots = s->index_slots;
+    s->probe_count = n;
+    s->range_active = 1;
+    s->probe_exact = 0;
+    return 1;
+}
+
+/* Keep any scalar/text slots on failure. A successful spatial probe
+ * either supplies all candidates, or narrows the sorted slots in place. */
+static db_status_t spatial_access(db_stmt_t *s, int *taken)
+{
+    db_value_t window;
+    ds_vec_t hits;
+    size_t *slots, n, kept;
+    db_status_t status;
+    if (*taken && (!s->range_active || !s->probe_count)) return DB_OK;
+    if (!run_operand(s, s->spatial_window, s->spatial_program, &window)) return DB_OK;
+    ds_vec_init(&hits, sizeof(size_t), &s->db->context);
+    status = DB_OK;
+    if (!db_spatial_candidates(s, &window, &hits)) {
+        if (s->db->error.code == DB_CANCELLED) status = DB_CANCELLED;
+        else db_clear_error(s->db);
+        ds_vec_destroy(&hits);
+        return status;
+    }
+    slots = (size_t *)ds_vec_data(&hits);
+    n = ds_vec_size(&hits);
+    if (n > 1) sort_slots(s->db, slots, n);
+    if (*taken) kept = intersect_slots(s->index_slots, s->probe_count, slots, n);
+    else {
+        if (s->index_capacity < n) {
+            size_t *p;
+            p = (size_t *)db_alloc(s->db, n * sizeof(*p));
+            if (!p) {
+                ds_vec_destroy(&hits);
+                db_clear_error(s->db);
+                return DB_OK;
+            }
+            db_free(s->db, s->index_slots);
+            s->index_slots = p;
+            s->index_capacity = n;
+        }
+        kept = n;
+        if (n) memcpy(s->index_slots, slots, n * sizeof(*slots));
+    }
+    ds_vec_destroy(&hits);
+    s->search_stats.spatial_used = 1;
+    s->search_stats.spatial_candidates = n;
+    s->search_stats.candidates = kept;
+    s->probe_count = kept;
+    s->probe_slots = s->index_slots;
+    s->range_active = 1;
+    s->probe_exact = 0;
+    *taken = 1;
+    return DB_OK;
 }
 
 static db_status_t start_index_access(db_stmt_t *s, int *taken)
@@ -7955,12 +8071,18 @@ static db_status_t start_index_access(db_stmt_t *s, int *taken)
         ranged = index_in_slots(s, live, &k, &exact);
         if (!ranged) k = live;
     } else if (s->range_text) {
-        ranged = index_text_slots(s, &k, &exact);
+        ranged = index_text_slots(s, s->range_index, s->range_text, &k, &exact);
         if (!ranged) k = live;
     } else {
         ranged = s->range_index && index_window(s, s->range_index, &first, &end, &exact);
         exact = exact && s->range_index_decides;
         k = ranged ? end - first : live;
+    }
+    if (s->filter_text && s->db->settings[DB_SETTING_HYBRID_SEARCH] &&
+        !s->key_order_plan && !s->order_index &&
+        hybrid_slots(s, ranged, first, end, live)) {
+        *taken = 1;
+        return DB_OK;
     }
     ordered = s->keep && s->order_index != NULL;
     if (ordered && ranged && (s->order_index != s->range_index || s->range_in || s->range_text) &&
@@ -8009,6 +8131,14 @@ static db_status_t start_index_access(db_stmt_t *s, int *taken)
         }
         sort_slots(s->db, s->index_slots, n);
     }
+    if (s->range_text) {
+        s->search_stats.text_used = 1;
+        s->search_stats.text_candidates = n;
+    } else {
+        s->search_stats.range_used = 1;
+        s->search_stats.range_candidates = n;
+    }
+    s->search_stats.candidates = n;
     s->probe_slots = s->index_slots;
     s->probe_count = n;
     s->range_active = 1;
@@ -8811,8 +8941,13 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     /* The window and the table's size now: heap or full sort. */
     if (stmt->kind == ST_SELECT && !stmt->explain_only) db_plan_select_window(stmt);
     indexed = 0;
+    if (stmt->spatial_index) stmt->range_active = stmt->probe_exact = 0;
     if ((stmt->range_index || stmt->order_index) && !stmt->explain_only) {
         status = start_index_access(stmt, &indexed);
+        if (status != DB_OK) goto failed;
+    }
+    if (stmt->spatial_index && stmt->db->settings[DB_SETTING_HYBRID_SEARCH] && !stmt->explain_only) {
+        status = spatial_access(stmt, &indexed);
         if (status != DB_OK) goto failed;
     }
     /* ORDER BY the primary key alone is then the order rows arrive in. */

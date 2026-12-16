@@ -1760,6 +1760,7 @@ enum {
     DB_SETTING_BUFFER_REPLACEMENT,
     DB_SETTING_EVICTION_THRESHOLD,
     DB_SETTING_EVICTION_TARGET,
+    DB_SETTING_HYBRID_SEARCH,
     DB_SETTING_PAGED_WAL_PAGES,
     DB_SETTING_PAGED_SECONDARY,
     DB_SETTING_COUNT
@@ -2214,6 +2215,8 @@ struct db_stmt {
     size_t sort_memory;
     char *temp_directory;
     struct db_spill *spill;
+    db_search_stats_t search_stats;
+    int distance_order;           /* Pure two-leaf vector distance as first sort key. */
     db_sort_stats_t sort_stats, group_sort_stats, distinct_sort_stats;
     int sorted_distinct, with_ties, ties_done;
     struct db_group_cursor *group_cursor;
@@ -2509,6 +2512,9 @@ struct db_stmt {
     int range_index_decides;       /* The WHERE is those bounds and nothing else. */
     db_expr_t *range_in;           /* Or col IN (values): a point range for each, */
     db_expr_t *range_like;         /* or col LIKE 'prefix...': the prefix's range, */
+    db_index_t *spatial_index;
+    db_expr_t *spatial_window;
+    db_program_t *spatial_program;
     db_index_t *filter_text_index; /* Additional @@ probe beside a scalar range. */
     db_expr_t *filter_text;
     db_expr_t *range_text;         /* or col @@ query: a text index's candidates. */
@@ -2888,6 +2894,7 @@ size_t db_like_prefix(const char *pattern, size_t size, int esc, char *out);
  * they are its matches), 0 when the index cannot narrow them. */
 void db_text_note(db_index_t *ix, size_t slot);
 void db_text_drop(db_index_t *ix);
+int db_text_index_built(const db_index_t *ix);
 int db_text_candidates(db_stmt_t *s, db_index_t *ix, const db_value_t *query, size_t *count, int *exact,
                        size_t limit);
 db_status_t db_text_check(db_t *db, db_table_t *t, db_index_t *ix);
@@ -3561,6 +3568,10 @@ db_status_t db_fts_type(db_stmt_t *s, const db_instruction_t *ins, const db_valu
 db_status_t db_fts_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 /* Spatial functions (src/spatial.c). */
 db_status_t db_spatial_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out);
+void db_spatial_drop(db_index_t *ix);
+void db_spatial_note(db_index_t *ix, size_t pos);
+int db_spatial_valid(const db_index_t *ix);
+int db_spatial_candidates(db_stmt_t *s, const db_value_t *window, ds_vec_t *slots);
 db_status_t db_spatial_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 db_status_t db_vector_text(db_t *db, const db_value_t *text, int type, db_value_t *out);
 db_status_t db_assertion_parse(const char *text, int *deferrable, int *deferred, const char **condition,

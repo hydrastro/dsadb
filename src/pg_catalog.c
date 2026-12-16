@@ -697,7 +697,8 @@ static const db_info_field_t pg_stat_statements[] = {
 static const db_info_field_t dsadb_indexes[] = {
     {"schemaname", T}, {"tablename", T}, {"indexname", T}, {"kind", T}, {"method", T}, {"map", T},
     {"map_entries", L}, {"ordered_view", T}, {"view_built", B}, {"view_structure", T}, {"view_entries", L},
-    {"view_pending", L}, {"view_height", L}
+    {"view_pending", L}, {"view_height", L},
+    {"declared_method", T}, {"physical_index", T}, {"inverted_built", B}, {"rtree_built", B}
 };
 /* The buffer pool (heap.c, evict.c): its frames, the heap file's pages
  * and evicted rows, and what moved in and out. */
@@ -1981,7 +1982,11 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
         while (status == DB_OK && relation_next(db, &w, &r)) {
             char spec[96], order[96];
             if (r.kind != 'i') continue;
-            nulls(v, 13);
+            nulls(v, 17);
+            v[16] = boolean(r.ix && r.ix->space);
+            v[13] = text(r.ix ? db_index_method_name(r.ix->options.method) : method_name(&r));
+            v[14] = text(r.ix ? "secondary chains" : r.u ? "unique map" : "primary key map");
+            v[15] = boolean(r.ix && db_text_index_built(r.ix));
             v[0] = schema_text(r.table->name, schema);
             v[1] = text(db_bare_name(r.table->name));
             v[2] = text(r.index_name);

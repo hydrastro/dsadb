@@ -107,7 +107,13 @@ static double double_at(const db_value_t *v, size_t i)
     p = (const unsigned char *)v->u.basic.text.data + 4 + 9 * i + 1;
     probe = 1;
     little = *(const unsigned char *)&probe == 1;
-    for (k = 0; k < 8; k++) bytes[k] = little ? p[k] : p[7 - k];
+    if (little && sizeof(d) == 8) {
+        /* Packed doubles may be unaligned. Compilers can still lower
+         * this constant-size copy to an unaligned load. */
+        memcpy(&d, p, sizeof(d));
+        return d;
+    }
+    for (k = 0; k < 8; k++) bytes[k] = p[7 - k];
     memcpy(&d, bytes, sizeof(d));
     return d;
 }
@@ -198,17 +204,33 @@ db_status_t db_vector_function(db_stmt_t *s, const db_instruction_t *ins, const 
     double sum, x, y, na, nb;
     size_t i, n, m;
     db_value_clear(out);
+    if (ins->index == 2 && args[0].type != DB_NULL && args[1].type != DB_NULL &&
+        (ins->op != OP_SPACESHIP || db_is_array(args[0].type) || db_is_array(args[1].type)))
+        s->search_stats.distance_calls++;
     if (ins->index == 2 && ins->op != OP_VECTOR_DIMS && ins->op != OP_VECTOR_NORM && ins->op != OP_L2_NORMALIZE &&
         args[0].type != DB_NULL && args[1].type != DB_NULL &&
         plain_doubles(&args[0], &n) && plain_doubles(&args[1], &m) && n == m) {
         /* Two arrays of DOUBLEs, read in place: no copies per row. */
         sum = na = nb = 0;
-        for (i = 0; i < n; i++) {
-            x = double_at(&args[0], i);
-            y = double_at(&args[1], i);
-            if (ins->op == OP_L2_DISTANCE) sum += (x - y) * (x - y);
-            else if (ins->op == OP_L1_DISTANCE) sum += x > y ? x - y : y - x;
-            else {
+        /* Dispatch once per vector. Sum in the original order, with
+         * exactly the same distance and zero-norm rules as the scalar VM. */
+        if (ins->op == OP_L2_DISTANCE) {
+            for (i = 0; i < n; i++) {
+                x = double_at(&args[0], i) - double_at(&args[1], i);
+                sum += x * x;
+            }
+        } else if (ins->op == OP_L1_DISTANCE) {
+            for (i = 0; i < n; i++) {
+                x = double_at(&args[0], i);
+                y = double_at(&args[1], i);
+                sum += x > y ? x - y : y - x;
+            }
+        } else if (ins->op == OP_NEG_INNER_PRODUCT || ins->op == OP_INNER_PRODUCT) {
+            for (i = 0; i < n; i++) sum += double_at(&args[0], i) * double_at(&args[1], i);
+        } else {
+            for (i = 0; i < n; i++) {
+                x = double_at(&args[0], i);
+                y = double_at(&args[1], i);
                 sum += x * y;
                 na += x * x;
                 nb += y * y;

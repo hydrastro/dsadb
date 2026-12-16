@@ -3969,6 +3969,11 @@ static int text_room(db_stmt_t *s, size_t n)
     return 1;
 }
 
+int db_text_index_built(const db_index_t *ix)
+{
+    return ix->text != NULL && !ix->text->broken;
+}
+
 int db_text_candidates(db_stmt_t *s, db_index_t *ix, const db_value_t *query, size_t *count, int *exact,
                        size_t limit)
 {

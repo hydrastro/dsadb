@@ -5788,6 +5788,128 @@ static db_status_t run_status(db_t *db, const char *sql)
     return status;
 }
 
+/* A failing allocation during a snapshot check must never turn a stale
+ * reference into a commit. Exercise both directions and deferred COMMIT. */
+static void test_snapshot_reference_faults(void)
+{
+    db_config_t config;
+    db_t *db;
+    db_session_t *a, *b;
+    db_status_t status;
+    fault_allocator_t fault;
+    size_t mode, nth, calls, failures;
+    failures = 0;
+    db_config_init(&config);
+    config.allocate = fault_allocate;
+    config.release = fault_release;
+    config.allocator_user = &fault;
+    for (mode = 0; mode < 3; mode++) {
+        for (nth = 1; nth <= 512; nth++) {
+            memset(&fault, 0, sizeof(fault));
+            db = open_db(&config);
+            execute(db, "CREATE TABLE p(id INT PRIMARY KEY)");
+            execute(db, "CREATE TABLE c(id INT PRIMARY KEY, pid INT REFERENCES p(id) DEFERRABLE)");
+            execute(db, "INSERT INTO p VALUES(1),(2)");
+            CHECK(db_session_new(db, &a) == DB_OK && db_session_new(db, &b) == DB_OK);
+            CHECK(db_session_use(db, a) == DB_OK);
+            execute(db, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+            CHECK(row_count(db, "SELECT id FROM p") == 2);
+            CHECK(db_session_use(db, b) == DB_OK);
+            if (mode == 1) execute(db, "INSERT INTO c VALUES(1,1)");
+            else execute(db, "DELETE FROM p WHERE id=1");
+            CHECK(db_session_use(db, a) == DB_OK);
+            if (mode == 2) {
+                execute(db, "SET CONSTRAINTS ALL DEFERRED");
+                execute(db, "INSERT INTO c VALUES(1,1)");
+            }
+            fault.calls = 0;
+            fault.fail_at = nth;
+            status = run_status(db, mode == 2 ? "COMMIT" :
+                                    mode == 1 ? "DELETE FROM p WHERE id=1" : "INSERT INTO c VALUES(1,1)");
+            calls = fault.calls;
+            fault.fail_at = 0;
+            CHECK(status == DB_NOMEM || status == DB_CONSTRAINT);
+            if (status == DB_CONSTRAINT) CHECK(!strcmp(db_last_error(db)->sqlstate, "40001"));
+            (void)run_status(db, "ROLLBACK");
+            CHECK(db_session_use(db, NULL) == DB_OK);
+            CHECK(db_session_free(db, a) == DB_OK && db_session_free(db, b) == DB_OK);
+            CHECK(row_count(db, "SELECT id FROM p WHERE id=1") == (mode == 1 ? 1u : 0u));
+            CHECK(row_count(db, "SELECT id FROM c") == (mode == 1 ? 1u : 0u));
+            CHECK(db_integrity_check(db) == DB_OK);
+            close_db(db);
+            CHECK(!fault.blocks && !fault.bytes);
+            if (calls < nth) break;
+            failures++;
+        }
+        CHECK(nth <= 512);
+    }
+    printf("snapshot reference allocation failures checked: %lu\n", (unsigned long)failures);
+}
+
+/* Force failures while constructing and intersecting lazy candidate
+ * sources. A successful fallback must still return exactly the three
+ * highest matching IDs. Retry the same prepared query after each fault. */
+static db_status_t read_hybrid_ids(db_stmt_t *s)
+{
+    const db_batch_t *b;
+    db_status_t status;
+    size_t seen, i;
+    seen = 0;
+    status = db_execute(s);
+    if (status != DB_OK) return status;
+    while ((status = db_next(s, &b)) == DB_ROW)
+        for (i = 0; i < b->row_count; i++) {
+            CHECK(seen < 3 && b->columns[0].valid[i]);
+            CHECK(b->columns[0].integers[i] == 19 - 2 * (long)seen);
+            seen++;
+        }
+    if (status == DB_DONE) CHECK(seen == 3);
+    return status;
+}
+
+static void test_hybrid_faults(void)
+{
+    db_t *db;
+    db_stmt_t *s;
+    db_config_t config;
+    fault_allocator_t fault;
+    db_status_t status;
+    size_t nth, calls;
+    db_config_init(&config);
+    config.allocate = fault_allocate;
+    config.release = fault_release;
+    config.allocator_user = &fault;
+    for (nth = 1; nth <= 2048; nth++) {
+        memset(&fault, 0, sizeof(fault));
+        db = open_db(&config);
+        execute(db, "SET hybrid_search=on");
+        execute(db, "CREATE TABLE items(id INT PRIMARY KEY, price INT, body TEXT, geo TEXT, v VECTOR(2))");
+        execute(db, "INSERT INTO items SELECT i,i,CASE WHEN MOD(i,2)=1 THEN 'bike' ELSE 'car' END,"
+                    "'POINT(1 1)','[1,2]' FROM generate_series(1,40) AS q(i)");
+        execute(db, "CREATE INDEX prices ON items(price)");
+        execute(db, "CREATE INDEX terms ON items USING gin(to_tsvector('simple',body))");
+        execute(db, "CREATE INDEX points ON items USING rtree(geo)");
+        s = prepare(db, "SELECT id FROM items WHERE price<=20 AND "
+                        "to_tsvector('simple',body) @@ to_tsquery('simple','bike') "
+                        "AND ST_Within(geo,ST_MakeEnvelope(0,0,2,2)) ORDER BY v <-> '[0,0]', id DESC LIMIT 3");
+        fault.calls = 0;
+        fault.fail_at = nth;
+        status = read_hybrid_ids(s);
+        calls = fault.calls;
+        fault.fail_at = 0;
+        CHECK(status == DB_DONE || status == DB_NOMEM);
+        db_reset(s);
+        CHECK(read_hybrid_ids(s) == DB_DONE);
+        db_finalize(s);
+        CHECK(db_integrity_check(db) == DB_OK);
+        close_db(db);
+        CHECK(!fault.blocks && !fault.bytes);
+        if (calls < nth) break;
+    }
+    CHECK(nth <= 2048);
+    printf("hybrid search allocation failures checked: %lu\n", (unsigned long)(nth - 1));
+}
+
 /* The schedulers (concurrency.c) under allocation failures: two sessions
  * park, write the same rows and keys, commit and return, an allocation
  * failing anywhere on the way; every statement fails cleanly or does its
@@ -8335,6 +8457,8 @@ int main(void)
     test_sql_extras();
     test_index_structures();
     test_scheduler_faults();
+    test_snapshot_reference_faults();
+    test_hybrid_faults();
     test_deferred_constraints();
     test_regex();
     test_search_cycle();

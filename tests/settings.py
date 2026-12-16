@@ -61,7 +61,7 @@ def scoping(dsadb):
     check(show(db, "paged_wal_pages"), "0", "unlimited paged WAL by default")
     check(show(db, "wal_writer_delay"), "200", "default")
     check(db.execute("SHOW ALL")[0][:2], ("at_time_zone", "standard"), "SHOW ALL")
-    check(len(db.execute("SHOW ALL")), 33, "SHOW ALL rows")
+    check(len(db.execute("SHOW ALL")), 34, "SHOW ALL rows")
     for value, text in (("off", "off"), ("'on'", "on"), ("false", "off"), ("1", "on"), ("no", "off"),
                         ("TRUE", "on"), ("\"off\"", "off")):
         db.execute("SET synchronous_commit = " + value)

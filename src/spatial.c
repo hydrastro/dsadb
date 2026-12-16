@@ -18,6 +18,7 @@
 #include "internal.h"
 
 #include <dsa/algorithms/geometry.h>
+#include <dsa/structures/rtree.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1087,6 +1088,218 @@ static int bounds(const geom_t *g, double *box)
         if (Y(g, i) > box[3]) box[3] = Y(g, i);
     }
     return 1;
+}
+
+/* An optional, rebuildable point index. The engine's own parser sees
+ * both the stored values and the actual window produced by the VM. The
+ * R-tree uses closed boxes, so even boundary points reach the SQL test.
+ * Evicted rows use a transient holder. Only complete generations qualify. */
+#define SPATIAL_DELTA_LIMIT 64
+
+typedef struct changed_point {
+    size_t pos;
+    double x, y;
+    int present, dirty;
+} changed_point_t;
+
+struct db_index_space {
+    db_t *db;
+    ds_rtree_t tree;
+    unsigned long serial;
+    long srid;
+    size_t count;
+    int pending;
+    changed_point_t changed[SPATIAL_DELTA_LIMIT];
+};
+
+void db_spatial_drop(db_index_t *ix)
+{
+    struct db_index_space *x;
+    x = ix->space;
+    if (!x) return;
+    ix->space = NULL;
+    ds_rtree_destroy(&x->tree);
+    db_free(x->db, x);
+}
+
+int db_spatial_valid(const db_index_t *ix)
+{
+    return !ix->space || ds_rtree_valid(&ix->space->tree);
+}
+
+/* Avoid overflow in area and enlargement inside the tree. Wider
+ * coordinate domains remain available to the scalar implementation. */
+static int bounded_box(const double *box)
+{
+    size_t i;
+    for (i = 0; i < 4; i++) if (!(fabs(box[i]) <= 1e100)) return 0;
+    return 1;
+}
+
+static size_t change_position(const struct db_index_space *x, size_t pos)
+{
+    size_t lo, hi, mid;
+    lo = 0;
+    hi = x->count;
+    while (lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        if (x->changed[mid].pos < pos) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+/* Index maintenance cannot fail, including during undo and switching
+ * snapshots. Record affected slots without allocating or parsing. After
+ * many distinct changes rebuild lazily on the next eligible read. */
+void db_spatial_note(db_index_t *ix, size_t pos)
+{
+    struct db_index_space *x;
+    size_t i;
+    x = ix->space;
+    if (!x) return;
+    i = change_position(x, pos);
+    if (i == x->count || x->changed[i].pos != pos) {
+        if (x->count == SPATIAL_DELTA_LIMIT) {
+            db_spatial_drop(ix);
+            return;
+        }
+        if (i < x->count)
+            memmove(x->changed + i + 1, x->changed + i, (x->count - i) * sizeof(*x->changed));
+        x->changed[i].pos = pos;
+        x->count++;
+    }
+    x->changed[i].dirty = x->pending = 1;
+}
+
+/* Absent slots and NULL points have no entry. Reject the entire probe
+ * if even one stored value cannot be safely indexed. */
+static int point_box(db_stmt_t *s, struct db_index_space *x, size_t pos, double *box, int *present)
+{
+    const db_value_t *cell;
+    geom_t g;
+    db_row_holder_t held;
+    int ok;
+    *present = 0;
+    if (DB_INTERRUPTED(s->db)) return 0;
+    if (pos >= ds_vec_size(&s->table->rows)) return 1;
+    memset(&held, 0, sizeof(held));
+    cell = db_row_peek(s->db, s->table, db_slot(s->table, pos), &held);
+    if (!cell) return 1;
+    cell += s->spatial_index->columns[0];
+    if (cell->type == DB_NULL || s->db->row_fault != DB_OK) {
+        db_row_holder_release(s->db, &held);
+        return s->db->row_fault == DB_OK;
+    }
+    ok = cell->type == DB_TEXT && parse(s->db, &cell->u.basic.text, &g) == DB_OK;
+    db_row_holder_release(s->db, &held);
+    if (!ok) return 0;
+    if (x->srid < 0) x->srid = g.srid;
+    *present = g.type == G_POINT && g.srid == x->srid && bounds(&g, box) && bounded_box(box);
+    geom_free(&g);
+    return *present;
+}
+
+static int build_points(db_stmt_t *s)
+{
+    struct db_index_space *x;
+    db_index_t *ix;
+    db_table_t *t;
+    size_t pos;
+    ix = s->spatial_index;
+    t = s->table;
+    x = (struct db_index_space *)db_calloc(s->db, 1, sizeof(*x));
+    if (!x) return 0;
+    x->db = s->db;
+    x->serial = t->write_serial;
+    x->srid = -1;
+    if (ds_rtree_init(&x->tree, 2, 16, DS_RTREE_GUTTMAN, &s->db->context) != DS_OK) {
+        db_free(s->db, x);
+        return 0;
+    }
+    for (pos = 0; pos < ds_vec_size(&t->rows); pos++) {
+        double box[4];
+        int present;
+        if (!point_box(s, x, pos, box, &present)) goto fallback;
+        if (present && ds_rtree_insert(&x->tree, box, pos) != DS_OK) goto fallback;
+    }
+    s->search_stats.spatial_builds++;
+    ix->space = x;
+    return 1;
+fallback:
+    ds_rtree_destroy(&x->tree);
+    db_free(s->db, x);
+    return 0;
+}
+
+typedef struct spatial_hits {
+    struct db_index_space *space;
+    db_t *db;
+    ds_vec_t *slots;
+} spatial_hits_t;
+
+static bool spatial_hit(const double *box, size_t pos, void *user)
+{
+    spatial_hits_t *hits;
+    size_t i;
+    (void)box;
+    hits = (spatial_hits_t *)user;
+    if (DB_INTERRUPTED(hits->db)) return false;
+    if (hits->space->count) {
+        i = change_position(hits->space, pos);
+        if (i < hits->space->count && hits->space->changed[i].pos == pos) return true;
+    }
+    return ds_vec_push(hits->slots, &pos) == DS_OK;
+}
+
+int db_spatial_candidates(db_stmt_t *s, const db_value_t *window, ds_vec_t *slots)
+{
+    geom_t g;
+    double box[4];
+    int ok;
+    long srid;
+    db_index_t *ix;
+    spatial_hits_t hits;
+    struct db_index_space *x;
+    size_t i;
+    ix = s->spatial_index;
+    if (window->type != DB_TEXT || parse(s->db, &window->u.basic.text, &g) != DB_OK) return 0;
+    ok = bounds(&g, box) && bounded_box(box);
+    srid = g.srid;
+    geom_free(&g);
+    if (!ok) return 0;
+    if (ix->space && !ix->space->pending && ix->space->serial != s->table->write_serial)
+        db_spatial_drop(ix);
+    if (!ix->space && !build_points(s)) return 0;
+    x = ix->space;
+    /* Each changed slot replaces its base entry, even on a deletion or
+     * a move out of the window. A partial set is never used. */
+    for (i = 0; i < x->count; i++) {
+        changed_point_t *p;
+        double point[4];
+        p = x->changed + i;
+        if (p->dirty) {
+            if (!point_box(s, x, p->pos, point, &p->present)) {
+                db_spatial_drop(ix);
+                return 0;
+            }
+            if (p->present) {
+                p->x = point[0];
+                p->y = point[1];
+            }
+            p->dirty = 0;
+        }
+        if (p->present && box[0] <= p->x && p->x <= box[2] && box[1] <= p->y && p->y <= box[3] &&
+            ds_vec_push(slots, &p->pos) != DS_OK) return 0;
+    }
+    x->pending = 0;
+    x->serial = s->table->write_serial;
+    if (x->srid >= 0 && x->srid != srid) return 0;
+    s->search_stats.spatial_delta = x->count;
+    hits.db = s->db;
+    hits.slots = slots;
+    hits.space = x;
+    return ds_rtree_query(&x->tree, box, spatial_hit, &hits) == DS_OK;
 }
 
 /* The envelope as PostGIS gives it: a point, a line along an axis, or

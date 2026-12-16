@@ -2797,8 +2797,9 @@ distance, between any two arrays of numbers or such strings; the
 functions L2_DISTANCE, COSINE_DISTANCE, INNER_PRODUCT, L1_DISTANCE,
 VECTOR_DIMS, VECTOR_NORM and L2_NORMALIZE take them too. The operators
 bind more tightly than comparisons and less than `+`, as in PostgreSQL.
-A nearest-neighbour query reads every row and keeps the k best: exact,
-and 1.5 ms for the 10 nearest of 10,000 128-dimensional vectors. HNSW
+Nearest-neighbour ranking is exact. A [filtered search](hybrid-search.md)
+with `SET hybrid_search = on` can combine range, text and point indexes before evaluating vector
+distances and retaining the k best rows. HNSW
 and IVFFlat index definitions (with their operator classes and
 parameters) are accepted and build an ordinary index, so the search
 stays exact. Vectors of different dimensions, or with a NULL element,

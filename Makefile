@@ -137,6 +137,7 @@ test-python: all $(PYTHON_MODULE) test-indexed test-live-index test-paged-writer
 	$(PYTHON) tests/schedulers.py $(abspath $(BUILD_DIR)/libdsadb.so) 30
 	$(PYTHON) tests/snapshots.py $(abspath $(BUILD_DIR)/libdsadb.so) 30
 	$(PYTHON) tests/snapshot_fk.py $(abspath $(BUILD_DIR)/libdsadb.so)
+	$(PYTHON) tests/snapshot_search.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/serializable.py $(abspath $(BUILD_DIR)/libdsadb.so) 20
 	$(PYTHON) tests/row_locks.py $(abspath $(BUILD_DIR)/libdsadb.so) 20
 	$(PYTHON) tests/advisory_locks.py $(abspath $(BUILD_DIR)/libdsadb.so) 20
@@ -173,6 +174,7 @@ test-python: all $(PYTHON_MODULE) test-indexed test-live-index test-paged-writer
 	$(PYTHON) tests/joined_writes.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/dialects.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/vectors.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/hybrid.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/copy_files.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/mysql_compat.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/fts.py $(abspath $(PYTHON_MODULE))
@@ -290,6 +292,15 @@ install: all
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+.PHONY: bench-hybrid test-hybrid
+test-hybrid: $(PYTHON_MODULE) $(BUILD_DIR)/libdsadb.so
+	$(PYTHON) tests/hybrid.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/snapshot_fk.py $(abspath $(BUILD_DIR)/libdsadb.so)
+	$(PYTHON) tests/snapshot_search.py $(abspath $(BUILD_DIR)/libdsadb.so)
+
+bench-hybrid: $(PYTHON_MODULE)
+	$(PYTHON) bench/hybrid.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)
 
 # Isolate v2 checks for local development.
 .PHONY: test-paged-secondary bench-paged-secondary

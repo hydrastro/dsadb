@@ -2704,6 +2704,30 @@ void db_plan_select_window(db_stmt_t *s)
         s->keep = window;
 }
 
+/* Only a distance between leaves can be reused after the heap test.
+ * A function, subquery or other volatile expression must still run in
+ * the ordinary output path. Never treat scalar <=> as vector ranking. */
+static int distance_order(const db_stmt_t *s)
+{
+    const db_order_t *key;
+    const db_program_t *p;
+    const db_instruction_t *code;
+    size_t i;
+    if (s->grouped || s->windowed || s->distinct || s->compound || s->values_query ||
+        !ds_vec_size(&s->order)) return 0;
+    key = (const db_order_t *)DB_VDATA(&s->order);
+    p = key->program;
+    if (!p && key->slot < ds_vec_size(&s->projections))
+        p = ((const db_projection_t *)DB_VDATA(&s->projections))[key->slot].program;
+    if (!p || ds_vec_size(&p->code) != 3) return 0;
+    code = (const db_instruction_t *)DB_VDATA(&p->code);
+    for (i = 0; i < 2; i++)
+        if (code[i].op != OP_COLUMN && code[i].op != OP_LITERAL && code[i].op != OP_PARAM) return 0;
+    return code[2].op == OP_L2_DISTANCE || code[2].op == OP_L1_DISTANCE ||
+           code[2].op == OP_NEG_INNER_PRODUCT || code[2].op == OP_INNER_PRODUCT ||
+           code[2].op == OP_COSINE_DISTANCE || (code[2].op == OP_SPACESHIP && p->type == DB_DOUBLE);
+}
+
 static db_status_t describe_plan(db_stmt_t *s)
 {
     const char *access, *group, *distinct, *sort, *window;
@@ -2776,6 +2800,7 @@ static db_status_t describe_plan(db_stmt_t *s)
         sprintf(text, "SEARCH USING %s %s", s->unique_probe ? "UNIQUE KEY" : "INDEX", name);
         access = text;
     }
+    if (s->spatial_index) access = "SPATIAL SEARCH OR SCAN";
     if (s->range_index || s->order_index) {
         char *text;
         size_t room;
@@ -2825,13 +2850,20 @@ static db_status_t describe_plan(db_stmt_t *s)
     adaptive_top_n = !s->with_ties && (s->limit_parameter ||
         (s->offset_parameter && s->limit > 0 && s->limit != DB_NONE));
     sort = s->id_order < 0 ? " | ROW ID DESC" : s->id_order > 0 ? " | ROW ID ASC" :
+           db_disk_indexed(s->table) && s->key_order_plan && !s->percent && !s->keep ?
+           " | STREAM IN PRIMARY KEY ORDER" :
            s->keep ? (s->key_order_plan ? " | TOP-N IN PRIMARY KEY ORDER" :
                       s->index_order_plan ? " | TOP-N IN INDEX ORDER" : " | TOP-N") :
            ds_vec_size(&s->order) && !s->sorted_distinct ?
            (adaptive_top_n ? (s->key_order_plan ? " | SORT (ADAPTIVE TOP-N IN PRIMARY KEY ORDER)" :
                               s->index_order_plan ? " | SORT (ADAPTIVE TOP-N IN INDEX ORDER)" :
                                                   " | SORT (ADAPTIVE TOP-N)") : " | SORT") : "";
-    n = strlen(access) + (s->join_order_note ? strlen(s->join_order_note) : 0) +
+    s->distance_order = distance_order(s);
+    n = (s->spatial_index ? strlen(" | IF hybrid_search RTREE CANDIDATES WITH RECHECK ") + strlen(s->spatial_index->name) : 0) +
+        (s->distance_order ? strlen(" | EXACT VECTOR RANK") : 0) +
+        (s->filter_text ? strlen(" | IF hybrid_search ADAPTIVE TEXT INTERSECTION USING INDEX ") +
+         strlen(s->filter_text_index->name) : 0) +
+        strlen(access) + (s->join_order_note ? strlen(s->join_order_note) : 0) +
         (s->left_filters ? strlen(" | FILTER LEFT INPUT") : 0) + strlen(group) +
         strlen(window) + strlen(distinct) + strlen(sort) + strlen(" | CHECK | FINAL TABLE") + 1;
     page_build = " | MATERIALIZE PAGED INPUT OR STREAM";
@@ -2867,6 +2899,15 @@ static db_status_t describe_plan(db_stmt_t *s)
         strcat(s->plan, join_description(join));
         if (join->output_filters) strcat(s->plan, " | FILTER JOIN OUTPUT");
     }
+    if (s->filter_text) {
+        strcat(s->plan, " | IF hybrid_search ADAPTIVE TEXT INTERSECTION USING INDEX ");
+        strcat(s->plan, s->filter_text_index->name);
+    }
+    if (s->spatial_index) {
+        strcat(s->plan, " | IF hybrid_search RTREE CANDIDATES WITH RECHECK ");
+        strcat(s->plan, s->spatial_index->name);
+    }
+    if (s->distance_order) strcat(s->plan, " | EXACT VECTOR RANK");
     strcat(s->plan, group);
     strcat(s->plan, window);
     strcat(s->plan, distinct);
@@ -3738,7 +3779,25 @@ static void plan_index_range(db_stmt_t *s)
         s->range_index_decides = !ds_vec_size(&s->joins) && index_terms(s, s->where, chosen, &lowers, &uppers) &&
                                  lowers <= 1 && uppers <= 1;
     }
-    if (s->range_index) return;
+    if (s->range_index) {
+        /* Only intersect conjuncts of one base relation. Both paths are
+         * supersets. The ordinary predicate remains authoritative. */
+        if (!ds_vec_size(&s->joins) && !s->grouped && !s->windowed &&
+            !s->range_index_decides && reads_text_search(s->where, 0)) {
+            for (i = 0; i < ds_vec_size(&s->table->indexes); i++) {
+                db_expr_t *match;
+                ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
+                if (ix == s->range_index || !ix->count || ix->columns[0] >= s->left_width) continue;
+                key = column_key(keys, key_count, ix->columns[0]);
+                match = text_match(s, s->where, ix->columns[0], key);
+                if (!match || !tsvector_column(s, ix->columns[0], key)) continue;
+                s->filter_text = match;
+                s->filter_text_index = ix;
+                break;
+            }
+        }
+        return;
+    }
     /* Without bounds, col IN (...) or col LIKE 'prefix...' on an index's
      * first column. */
     for (i = 0; !s->range_index && i < ds_vec_size(&s->table->indexes); i++) {
@@ -3768,6 +3827,50 @@ static void plan_index_range(db_stmt_t *s)
         /* The search alone is the WHERE: an exact query's rows pass it. */
         s->range_index_decides = s->where == match && !ds_vec_size(&s->joins);
     }
+}
+
+/* A positive spatial conjunct only. Disjoint, negated and disjunctive
+ * conditions are not covered by the intersection of two envelopes. */
+static db_expr_t *spatial_window(db_stmt_t *s, db_expr_t *e, size_t col, const db_expr_t *key)
+{
+    db_expr_t *a, *b, *found;
+    if (e->op == OP_AND) {
+        found = spatial_window(s, e->left, col, key);
+        return found ? found : spatial_window(s, e->right, col, key);
+    }
+    if (e->op != OP_ST_WITHIN && e->op != OP_ST_INTERSECTS && e->op != OP_ST_CONTAINS &&
+        e->op != OP_ST_COVERS && e->op != OP_ST_COVEREDBY) return NULL;
+    a = e->left;
+    b = a ? a->next : NULL;
+    if (!b || b->next) return NULL;
+    if (reads_column(s, a, col, key) && range_operand(b)) return b;
+    if (reads_column(s, b, col, key) && range_operand(a)) return a;
+    return NULL;
+}
+
+static db_status_t plan_spatial(db_stmt_t *s)
+{
+    hidden_key_t keys[DB_MAX_COLUMNS];
+    db_index_t *ix;
+    db_expr_t *window;
+    size_t i, n;
+    if (s->kind != ST_SELECT || !s->where || !s->table || s->table->disk || s->info || s->series ||
+        s->left_derived || s->lookup || s->lookup_row_id || s->probe_list || s->probe_query ||
+        s->key_range || s->lower_id || s->upper_id || ds_vec_size(&s->joins) || s->index_probe ||
+        s->unique_probe || s->auto_value || s->bitmap_count || s->grouped || s->windowed ||
+        s->order_index || s->key_order_plan || s->left_width > DB_MAX_COLUMNS) return DB_OK;
+    for (i = 0; i < ds_vec_size(&s->table->indexes); i++) {
+        ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
+        if (ix->options.method != DB_METHOD_RTREE || ix->count != 1 || ix->columns[0] >= s->left_width) continue;
+        n = ds_vec_size(&s->table->generated) ? hidden_keys(s, keys) : 0;
+        window = spatial_window(s, s->where, ix->columns[0], column_key(keys, n, ix->columns[0]));
+        if (!window) continue;
+        s->spatial_index = ix;
+        s->spatial_window = window;
+        if (is_bound_value(window)) return DB_OK;
+        return program_new(s, window, &s->spatial_program, 0, 0);
+    }
+    return DB_OK;
 }
 
 /* A correlated subquery runs again for each new outer value. Without a
@@ -5300,6 +5403,8 @@ db_status_t db_compile(db_stmt_t *s)
         status = plan_bitmap(s, s->where);
         if (status != DB_OK) return status;
     }
+    status = plan_spatial(s);
+    if (status != DB_OK) return status;
     if (s->range_index && s->range_lower && !is_bound_value(s->range_lower))
         status = program_new(s, s->range_lower, &s->range_lower_program, 0, 0);
     if (status == DB_OK && s->range_index && s->range_upper && !is_bound_value(s->range_upper))
@@ -5312,6 +5417,8 @@ db_status_t db_compile(db_stmt_t *s)
         if (status == DB_OK && pattern->next && !is_bound_value(pattern->next))
             status = program_new(s, pattern->next, &s->like_escape_program, 0, 0);
     }
+    if (status == DB_OK && s->filter_text && !is_bound_value(s->filter_text->left->next))
+        status = program_new(s, s->filter_text->left->next, &s->text_query_program, 0, 0);
     if (status == DB_OK && s->range_text && !is_bound_value(s->range_text->left->next))
         status = program_new(s, s->range_text->left->next, &s->text_query_program, 0, 0);
     if (status == DB_OK && s->range_in) {

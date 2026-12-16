@@ -567,6 +567,8 @@ static PyObject *run(Connection *c, db_stmt_t *stmt, PyObject *params, int colle
         db_reset(stmt);
         return raise_failure(c, status);
     }
+    db_search_stats(stmt, &c->search);
+    c->search_valid = 1;
     if (!collect) Py_RETURN_NONE;
     return rows;
 failed:
@@ -1462,6 +1464,27 @@ static PyMethodDef Connection_methods[] = {
     {NULL, NULL, 0, NULL}
 };
 
+static PyObject *Connection_get_search_stats(Connection *c, void *closure)
+{
+    static const db_search_stats_t empty = {0};
+    const db_search_stats_t *s = c->search_valid ? &c->search : &empty;
+    (void)closure;
+    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:O,s:n,s:n,s:n,s:n,s:n,s:O,s:O,s:O}",
+        "heap_bytes", (Py_ssize_t)s->heap_bytes,
+        "spatial_builds", (Py_ssize_t)s->spatial_builds,
+        "spatial_delta", (Py_ssize_t)s->spatial_delta,
+        "spatial_candidates", (Py_ssize_t)s->spatial_candidates,
+        "spatial_used", s->spatial_used ? Py_True : Py_False,
+        "text_candidates", (Py_ssize_t)s->text_candidates,
+        "range_candidates", (Py_ssize_t)s->range_candidates,
+        "candidates", (Py_ssize_t)s->candidates,
+        "distance_calls", (Py_ssize_t)s->distance_calls,
+        "score_reuses", (Py_ssize_t)s->score_reuses,
+        "text_used", s->text_used ? Py_True : Py_False,
+        "range_used", s->range_used ? Py_True : Py_False,
+        "redacted", s->redacted ? Py_True : Py_False);
+}
+
 static PyGetSetDef Connection_getset[] = {
     {"live_view_stats", (getter)Connection_get_live_view_stats, NULL, "Paged view serial and WAL counters or None.", NULL},
     {"memory_stats", (getter)Connection_get_memory_stats, NULL, "Tracked memory used, peak and limit.", NULL},
@@ -1469,6 +1492,7 @@ static PyGetSetDef Connection_getset[] = {
     {"paged_write_stats", (getter)Connection_get_paged_write_stats, NULL, "Paged write counters or None.", NULL},
     {"live_index_stats", (getter)Connection_get_live_index_stats, NULL, "Live index replay counters or None.", NULL},
     {"indexed_stats", (getter)Connection_get_indexed_stats, NULL, "Indexed page I/O since open.", NULL},
+    {"search_stats", (getter)Connection_get_search_stats, NULL, "Search work in the last execute.", NULL},
     {"changes", (getter)Connection_get_changes, NULL, "Rows changed by the last execute(many).", NULL},
     {"in_transaction", (getter)Connection_get_in_transaction, NULL, "An explicit transaction is open.", NULL},
     {"timeout", (getter)Connection_get_timeout, (setter)Connection_set_timeout,

@@ -87,6 +87,9 @@ Or embed it: link `libdsadb` from C ([examples/embedded.c](examples/embedded.c),
 </p>
 
 Build the standalone C library with `nix build .#dsadb-embedded`.
+Run `nix run .#benchmark-hybrid -- --quick` for a checked [hybrid search
+comparison](docs/hybrid-search.md) and latency plot. To try the new
+search paths in SQL, run `SET hybrid_search = on` in your session.
 
 Run `nix run .#benchmark-indexed` to compare [indexed snapshots](docs/indexed-snapshots.md)
 with ordinary paged snapshots. The report includes a plot of reopen time,
@@ -123,6 +126,7 @@ deferred checkpoints and the time to drain the WAL after readers close.
 On a closed live directory, [`--compact-paged`](docs/paged-writer.md#offline-migration-and-compaction)
 builds the first index or merges committed changes into a fresh base.
 Then use `--database DIR --paged-write` for small writes under a memory limit.
+
 ## What is in it
 
 | Area | What you get |
@@ -180,6 +184,7 @@ are in [docs/performance.md](docs/performance.md#benchmark-results).
 | [Storage](docs/storage.md) | live directories, snapshots, the buffer pool, dumps |
 | [Server](docs/server.md) | the server, replication, backups, monitoring |
 | [Performance](docs/performance.md) | settings, structures, the optimizer, benchmarks |
+| [Hybrid search](docs/hybrid-search.md) | range, text, spatial and exact vector search, plans and benchmarks |
 | [Embedding](docs/embedding.md) | the C API, Python, SQL/CLI, how dsa is used |
 | [Tests](docs/testing.md) | the test suites |
 | [Architecture](docs/architecture.md) | the modules and their boundaries |

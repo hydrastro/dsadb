@@ -499,6 +499,13 @@ On `DB_OK`, `hits[i].found` indicates that a row matched. Read
 has `found` set and `valid` clear. The statement retains the last key for
 ordinary re-execution.
 
+On indexed readers one data pager serves the whole call. Consecutive
+equal keys reuse the last answer. Python exposes
+`connection.lookup_integers(sql, keys)` as a list of `(found, value)`
+pairs. A missing row yields `(False, None)` and SQL NULL yields
+`(True, None)`. Use a direct, single-column query with one key parameter.
+Additional filters and computed projections require ordinary execution.
+
 Resident SELECT, UPDATE and DELETE can probe the DSA primary-key map for
 short INTEGER and BIGINT ranges. The bounds can be inclusive or exclusive.
 The executor considers the bound values and table size and probes at most

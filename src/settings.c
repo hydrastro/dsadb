@@ -71,6 +71,9 @@
 #ifndef DSADB_DEFAULT_AT_TIME_ZONE
 #define DSADB_DEFAULT_AT_TIME_ZONE 0
 #endif
+#ifndef DSADB_DEFAULT_HYBRID_SEARCH
+#define DSADB_DEFAULT_HYBRID_SEARCH 0
+#endif
 #ifndef DSADB_DEFAULT_COLUMNAR_SCANS
 #define DSADB_DEFAULT_COLUMNAR_SCANS 1
 #endif
@@ -264,6 +267,8 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "next statement", NULL },
     { "row_eviction_target", SETTING_INT, 0, 100, DSADB_DEFAULT_EVICTION_TARGET,
       "with a buffer pool: percent of memory_limit that evicting rows brings memory back under", NULL },
+    { "hybrid_search", SETTING_BOOL, 0, 1, DSADB_DEFAULT_HYBRID_SEARCH,
+      "on enables adaptive range and text intersection and point R-tree candidates with exact rechecking", NULL },
     { "paged_wal_pages", SETTING_INT, 0, 1L << 30, DSADB_DEFAULT_PAGED_WAL_PAGES,
       "maximum 4096-byte log pages for a paged writer including two headers. "
       "A pinned checkpoint can make COMMIT return BUSY. Zero disables the limit", NULL },
@@ -383,6 +388,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_SERIALIZABLE_ISOLATION: case DB_SETTING_PRED_LOCKS: case DB_SETTING_PRED_LOCK_MAP:
         return "Lock Management";
     case DB_SETTING_PAGED_SECONDARY:
+    case DB_SETTING_HYBRID_SEARCH:
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:
     case DB_SETTING_DISTINCT_MAP:
         return "Query Tuning / Planner Method Configuration";
