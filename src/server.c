@@ -483,7 +483,7 @@ typedef struct client {
     time_t active;                  /* Last message, for idle_transaction_ms. */
     /* COPY FROM STDIN: the data goes to a file, then the statement runs. */
     FILE *copy;
-    char copy_path[64];
+    char *copy_path;
     char *copy_sql;
     size_t copy_at;
     int copy_simple;                /* The COPY came in a simple query. */
@@ -2498,13 +2498,13 @@ static int copy_columns(const char *path, const char *sql)
 /* COPY TO STDOUT: the statement writes a file, which goes out as CopyData. */
 static int copy_out(server_t *s, client_t *c, const char *sql, size_t at)
 {
-    char path[] = "/tmp/dsadb-copy-XXXXXX";
+    char *path;
     char *statement;
     int fd, ok;
     db_stmt_t *stmt;
     FILE *f;
     unsigned long rows;
-    fd = mkstemp(path);
+    fd = pgtext_temp_file(&path, 0);
     if (fd < 0) {
         send_error_fields(c, "ERROR", "58030", "cannot make a temporary file for COPY", 0);
         return 0;
@@ -2568,7 +2568,7 @@ static int copy_out(server_t *s, client_t *c, const char *sql, size_t at)
         statement_failed(s, c);
     }
     free(statement);
-    unlink(path);
+    pgtext_remove_temp(&path);
     return ok;
 }
 
@@ -2578,8 +2578,7 @@ static int copy_in_start(server_t *s, client_t *c, const char *sql, size_t at, i
     int fd;
     size_t mark;
     (void)s;
-    strcpy(c->copy_path, "/tmp/dsadb-copy-XXXXXX");
-    fd = mkstemp(c->copy_path);
+    fd = pgtext_temp_file(&c->copy_path, 0);
     if (fd < 0) {
         send_error_fields(c, "ERROR", "58030", "cannot make a temporary file for COPY", 0);
         return 0;
@@ -2587,7 +2586,7 @@ static int copy_in_start(server_t *s, client_t *c, const char *sql, size_t at, i
     c->copy = fdopen(fd, "wb");
     if (!c->copy) {
         close(fd);
-        unlink(c->copy_path);
+        pgtext_remove_temp(&c->copy_path);
         send_error_fields(c, "ERROR", "58030", "cannot write COPY data", 0);
         return 0;
     }
@@ -2635,7 +2634,7 @@ static void copy_in_end(server_t *s, client_t *c, int done, const char *failure)
     }
     if (!done) statement_failed(s, c);
     free(statement);
-    unlink(c->copy_path);
+    pgtext_remove_temp(&c->copy_path);
     free(c->copy_sql);
     c->copy_sql = NULL;
     settle_owner(s, c);
@@ -5768,7 +5767,7 @@ static void free_client(server_t *s, client_t *c)
         if (c->copy) {
             fclose(c->copy);
             c->copy = NULL;
-            unlink(c->copy_path);
+            pgtext_remove_temp(&c->copy_path);
         }
         while ((p = c->portals)) {
             c->portals = p->next;

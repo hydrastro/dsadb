@@ -34,18 +34,25 @@ static db_status_t new_tape(db_stmt_t *s, FILE **out)
 {
     static const char suffix[] = "/dsadb-sort-XXXXXX";
     char *path;
+    const char *directory;
     size_t n;
     int fd, rc;
     db_stat_temp_file(s->db, 0);
-    if (!s->temp_directory) {
+    directory = s->temp_directory;
+    if (!directory) {
         *out = tmpfile();
-        return *out ? DB_OK : io_error(s);
+        if (*out) return DB_OK;
+        /* Some isolated builds have TMPDIR but no system /tmp. Do not
+         * mask permission, descriptor or storage errors. */
+        if (errno != ENOENT) return io_error(s);
+        directory = getenv("TMPDIR");
+        if (!directory || !*directory) return io_error(s);
     }
-    n = strlen(s->temp_directory);
+    n = strlen(directory);
     if (n > DB_NONE - sizeof(suffix)) return db_fail(s->db, DB_LIMIT, 0, "temporary path too long");
     path = (char *)db_alloc(s->db, n + sizeof(suffix));
     if (!path) return db_alloc_error(s->db);
-    memcpy(path, s->temp_directory, n);
+    memcpy(path, directory, n);
     memcpy(path+n, suffix, sizeof(suffix));
     fd = mkstemp(path);
     if (fd >= 0) {

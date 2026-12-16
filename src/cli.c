@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "db.h"
 #include "script.h"
+#include "pgtext.h"
 #include "server.h"
 #include "shell.h"
 #include "upstream.h"
@@ -286,15 +287,15 @@ static int copy_from_stdin(const char *sql, size_t *at)
 static int run_copy_data(db_t *db, source_t *in, const char *sql, size_t at, int show_stats,
                          query_timeout_t *timeout)
 {
-    char path[] = "/tmp/dsadb-copy-XXXXXX";
+    char *path;
     char *statement, line[4];
     FILE *data;
     int fd, ch, ok;
-    size_t n, length;
-    fd = mkstemp(path);
+    size_t n;
+    fd = pgtext_temp_file(&path, 0);
     if (fd < 0) { fputs("cannot make a temporary file for COPY data\n", stderr); return 0; }
     data = fdopen(fd, "wb");
-    if (!data) { close(fd); unlink(path); fputs("cannot write COPY data\n", stderr); return 0; }
+    if (!data) { close(fd); pgtext_remove_temp(&path); fputs("cannot write COPY data\n", stderr); return 0; }
     /* The rest of the COPY statement's line is not data. */
     do ch = next_char(in); while (ch != EOF && ch != '\n');
     ok = 1;
@@ -317,15 +318,12 @@ static int run_copy_data(db_t *db, source_t *in, const char *sql, size_t at, int
     if (ok && n && n <= sizeof(line) && !(n == 2 && line[0] == '\\' && line[1] == '.') &&
         fwrite(line, 1, n, data) != n) ok = 0;
     if (fclose(data) != 0) ok = 0;
-    if (!ok) { unlink(path); fputs("cannot write COPY data\n", stderr); return 0; }
-    length = strlen(sql);
-    statement = (char *)malloc(length + sizeof(path) + 4);
-    if (!statement) { unlink(path); fputs("cannot allocate the COPY statement\n", stderr); return 0; }
-    memcpy(statement, sql, at);
-    sprintf(statement + at, "'%s'%s", path, sql + at + 5);
+    if (!ok) { pgtext_remove_temp(&path); fputs("cannot write COPY data\n", stderr); return 0; }
+    statement = pgtext_copy_statement(sql, at, 1, path);
+    if (!statement) { pgtext_remove_temp(&path); fputs("cannot allocate the COPY statement\n", stderr); return 0; }
     ok = run_statement(db, statement, show_stats, timeout);
     free(statement);
-    unlink(path);
+    pgtext_remove_temp(&path);
     return ok;
 }
 

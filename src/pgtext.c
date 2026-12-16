@@ -1,5 +1,8 @@
 /* PostgreSQL's text forms of values and command tags (see pgtext.h). */
+#define _POSIX_C_SOURCE 200809L
 #include "pgtext.h"
+#include <unistd.h>
+#include <errno.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -319,16 +322,55 @@ int pgtext_copy_target(const char *sql, size_t n, size_t *at, int *in)
     return 0;
 }
 
+/* The caller owns the name until pgtext_remove_temp. */
+int pgtext_temp_file(char **path, int editor)
+{
+    const char *dir, *suffix;
+    size_t n, bytes;
+    int fd;
+    *path = NULL;
+    dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = "/tmp";
+    suffix = editor ? "/dsadb-edit-XXXXXX" : "/dsadb-copy-XXXXXX";
+    n = strlen(dir);
+    bytes = strlen(suffix) + 1;
+    if (n > (size_t)-1 - bytes) return -1;
+    *path = (char *)malloc(n + bytes);
+    if (!*path) return -1;
+    memcpy(*path, dir, n);
+    memcpy(*path + n, suffix, bytes);
+    fd = mkstemp(*path);
+    if (fd < 0) { free(*path); *path = NULL; }
+    return fd;
+}
+
+void pgtext_remove_temp(char **path)
+{
+    if (!*path) return;
+    while (unlink(*path) < 0 && errno == EINTR) {}
+    free(*path);
+    *path = NULL;
+}
+
 /* The COPY statement with the file's path in place of STDIN or STDOUT. */
 char *pgtext_copy_statement(const char *sql, size_t at, int in, const char *path)
 {
-    char *t;
-    size_t n, word;
+    char *t, *out;
+    size_t n, word, len;
     n = strlen(sql);
     word = in ? 5 : 6;
-    t = (char *)malloc(n + strlen(path) + 4);
+    len = strlen(path);
+    if (n > (size_t)-1 - 4 || len > ((size_t)-1 - n - 4) / 2) return NULL;
+    t = (char *)malloc(n + 2 * len + 4);
     if (!t) return NULL;
     memcpy(t, sql, at);
-    sprintf(t + at, "'%s'%s", path, sql + at + word);
+    out = t + at;
+    *out++ = '\'';
+    while (*path) {
+        if (*path == '\'') *out++ = '\'';
+        *out++ = *path++;
+    }
+    *out++ = '\'';
+    strcpy(out, sql + at + word);
     return t;
 }

@@ -287,8 +287,10 @@ static int read_hex_name(int dir, const char *name, char out[17])
 {
     char text[64];
     int fd, n, i;
-    fd = openat(dir, name, O_RDONLY);
+    struct stat info;
+    fd = openat(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return 0;
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode)) { (void)close(fd); return 0; }
     n = (int)read(fd, text, sizeof(text) - 1);
     (void)close(fd);
     if (n < 16) return 0;
@@ -305,7 +307,7 @@ static int write_hex_name(int dir, const char *name, const char *value)
     int fd, ok;
     sprintf(text, "%.16s\n", value);
     sprintf(temporary, "%.40s.new", name);
-    fd = openat(dir, temporary, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    fd = openat(dir, temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
     if (fd < 0) return 0;
     ok = write_all(fd, text, strlen(text)) == 0 && sync_fd(fd) == 0;
     (void)close(fd);

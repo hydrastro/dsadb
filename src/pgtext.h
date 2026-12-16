@@ -38,6 +38,11 @@ void pgtext_tag(db_stmt_t *stmt, const char *sql, unsigned long rows, char tag[9
 /* COPY ... FROM STDIN or TO STDOUT: where that word starts (*at), and
  * which it is (*in: 1 for STDIN). */
 int pgtext_copy_target(const char *sql, size_t n, size_t *at, int *in);
+/* The embedded shell and the server use the process's temporary
+ * directory for COPY and editor files. Release the path on every exit. */
+int pgtext_temp_file(char **path, int editor);
+void pgtext_remove_temp(char **path);
+
 /* The COPY statement with a file's path in place of STDIN or STDOUT
  * (malloc'd; NULL without memory). */
 char *pgtext_copy_statement(const char *sql, size_t at, int in, const char *path);

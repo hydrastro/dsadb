@@ -4,6 +4,9 @@
  * Statements run on the embedded database or go over PostgreSQL's
  * protocol (pgwire.c); either way their results come here as text, as
  * PostgreSQL writes it (pgtext.c), and print as psql prints them. */
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700  /* realpath() in the embedded connection display */
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include "shell.h"
 #include "editor.h"
@@ -1233,13 +1236,13 @@ static long copy_data(shell_t *sh, char *buffer, size_t size, int *announced)
  * as the server does it. */
 static int run_embedded_copy(shell_t *sh, const char *sql, size_t at, int in)
 {
-    char path[] = "/tmp/dsadb-copy-XXXXXX";
+    char *path;
     char block[65536];
     char *statement;
     FILE *f;
     int fd, ok, announced;
     long n;
-    fd = mkstemp(path);
+    fd = pgtext_temp_file(&path, 0);
     if (fd < 0) {
         shell_error(sh, "could not make a temporary file for COPY");
         return 0;
@@ -1249,7 +1252,7 @@ static int run_embedded_copy(shell_t *sh, const char *sql, size_t at, int in)
         f = fdopen(fd, "wb");
         if (!f) {
             close(fd);
-            unlink(path);
+            pgtext_remove_temp(&path);
             shell_error(sh, "could not write the COPY data");
             return 0;
         }
@@ -1258,7 +1261,7 @@ static int run_embedded_copy(shell_t *sh, const char *sql, size_t at, int in)
             if (fwrite(block, 1, (size_t)n, f) != (size_t)n) { n = -2; break; }
         if (fclose(f) != 0) n = -2;
         if (n < 0) {
-            unlink(path);
+            pgtext_remove_temp(&path);
             if (n == -2) shell_error(sh, "could not write the COPY data");
             else show_message(sh, "ERROR", "57014", "COPY from stdin failed: canceled by user", NULL, NULL, NULL, NULL, -1);
             return 0;
@@ -1266,7 +1269,7 @@ static int run_embedded_copy(shell_t *sh, const char *sql, size_t at, int in)
     } else close(fd);
     statement = pgtext_copy_statement(sql, at, in, path);
     if (!statement) {
-        unlink(path);
+        pgtext_remove_temp(&path);
         shell_error(sh, "out of memory");
         return 0;
     }
@@ -1287,7 +1290,7 @@ static int run_embedded_copy(shell_t *sh, const char *sql, size_t at, int in)
         }
         command_tag(sh, sh->held_tag);
     }
-    unlink(path);
+    pgtext_remove_temp(&path);
     return ok;
 }
 
@@ -2068,9 +2071,33 @@ static void print_query_buffer(shell_t *sh)
     fflush(sh->out);
 }
 
+/* The editor is a shell command. Its single filename argument is data. */
+static char *editor_command(const char *editor, const char *target)
+{
+    char *command, *out;
+    size_t n, len;
+    n = strlen(editor);
+    len = strlen(target);
+    if (n > (size_t)-1 - 4 || len > ((size_t)-1 - n - 4) / 4) return NULL;
+    command = (char *)malloc(n + 4 * len + 4);
+    if (!command) return NULL;
+    memcpy(command, editor, n);
+    out = command + n;
+    *out++ = ' ';
+    *out++ = '\'';
+    while (*target) {
+        if (*target == '\'') { memcpy(out, "'\\''", 4); out += 4; }
+        else *out++ = *target;
+        target++;
+    }
+    *out++ = '\'';
+    *out = '\0';
+    return command;
+}
+
 static void edit_buffer(shell_t *sh, const char *file)
 {
-    char path[] = "/tmp/dsadb-edit-XXXXXX";
+    char *path = NULL;
     const char *editor, *target;
     char *command, *text;
     FILE *f;
@@ -2082,7 +2109,7 @@ static void edit_buffer(shell_t *sh, const char *file)
     if (!editor || !*editor) editor = "vi";
     if (file && *file) target = file;
     else {
-        fd = mkstemp(path);
+        fd = pgtext_temp_file(&path, 1);
         if (fd < 0) {
             shell_error(sh, "could not make a temporary file to edit");
             return;
@@ -2090,7 +2117,7 @@ static void edit_buffer(shell_t *sh, const char *file)
         f = fdopen(fd, "w");
         if (!f) {
             close(fd);
-            unlink(path);
+            pgtext_remove_temp(&path);
             return;
         }
         if (sh->used) (void)fwrite(sh->query, 1, sh->used, f);
@@ -2101,9 +2128,8 @@ static void edit_buffer(shell_t *sh, const char *file)
         fclose(f);
         target = path;
     }
-    command = (char *)malloc(strlen(editor) + strlen(target) + 8);
-    if (!command) return;
-    sprintf(command, "%s '%s'", editor, target);
+    command = editor_command(editor, target);
+    if (!command) { pgtext_remove_temp(&path); return; }
     if (system(command) != 0) shell_error(sh, "the editor did not finish well");
     free(command);
     f = fopen(target, "rb");
@@ -2115,7 +2141,7 @@ static void edit_buffer(shell_t *sh, const char *file)
         if (text) text[size] = '\0';
     }
     if (f) fclose(f);
-    if (target == path) unlink(path);
+    if (target == path) pgtext_remove_temp(&path);
     if (!text) return;
     /* What the editor left: the new query buffer; whole statements run. */
     query_clear(sh);

@@ -26,6 +26,7 @@ typedef struct mirror_column {
 } mirror_column_t;
 
 struct db_column_mirror {
+    db_table_t *owner;
     unsigned long serial, version, last_id;
     size_t rows, holes;
     int ready;                     /* live[] and the stamps are the table's. */
@@ -97,13 +98,12 @@ void db_mirror_free(db_t *db, db_table_t *t)
     t->mirror = NULL;
 }
 
-/* An allocation would pass the memory limit: the mirrors' arrays go,
- * unless a query is reading one. */
+/* An empty mirror still owns a fixed column directory. Under pressure
+ * return the whole cache to the budget, even after a failed build. */
 void db_release_mirrors(db_t *db)
 {
-    struct db_column_mirror *m;
     if (db->mirror_pins) return;
-    for (m = db->mirrors; m; m = m->next) drop_columns(db, m);
+    while (db->mirrors) db_mirror_free(db, db->mirrors->owner);
 }
 
 /* The row path's interrupt checks, a step a row, for `steps` rows at
@@ -140,6 +140,7 @@ static int mirror_prepare(db_t *db, db_table_t *t, const size_t *columns, size_t
     if (!m) {
         m = (struct db_column_mirror *)db_calloc(db, 1, sizeof(*m));
         if (!m) return 0;
+        m->owner = t;
         m->next = db->mirrors;
         if (m->next) m->next->prev = m;
         db->mirrors = m;

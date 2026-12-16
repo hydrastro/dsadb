@@ -186,7 +186,7 @@ void *db_alloc(db_t *db, size_t size)
     }
     /* Decoded page blocks are a cache: the query's own memory comes first. */
     if (total > db_memory_room(db) && db->block_bytes) db_release_blocks(db, total);
-    if (total > db_memory_room(db) && db->mirror_bytes) db_release_mirrors(db);
+    if (total > db_memory_room(db) && db->mirrors) db_release_mirrors(db);
     if (total > db_memory_room(db)) {
         db->allocation_error = DB_LIMIT;
         return NULL;
@@ -284,7 +284,7 @@ static void *context_realloc(void *pointer, size_t size, void *user)
         total > size) {
         db_allocation_t *grown;
         if (total > db_memory_room(db) && db->block_bytes) db_release_blocks(db, total);
-        if (total > db_memory_room(db) && db->mirror_bytes) db_release_mirrors(db);
+        if (total > db_memory_room(db) && db->mirrors) db_release_mirrors(db);
         if (total > db_memory_room(db)) {
             db->allocation_error = DB_LIMIT;
             return NULL;
