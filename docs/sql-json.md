@@ -1,0 +1,238 @@
+# Querying JSON text
+
+DSADB can query JSON stored as UTF-8 character data. JSON and JSONB column
+declarations remain compatibility aliases for TEXT and do not validate
+on assignment. No database or snapshot format change is needed.
+
+```sql
+CREATE TABLE events (id INTEGER PRIMARY KEY, body TEXT);
+INSERT INTO events VALUES (1, '{"readings":[{"score":7.25}],"flag":null}');
+SELECT JSON_VALUE(body, '$.readings[0].score' RETURNING DECIMAL(8,2)),
+       JSON_EXISTS(body, '$.flag'),
+       JSON_QUERY(body, '$.readings[0]'),
+       JSON_QUERY(body, '$.flag' WITH ARRAY WRAPPER)
+FROM events;
+-- 7.25, TRUE, {"score":7.25}, [null]
+
+SELECT body IS JSON OBJECT WITH UNIQUE KEYS FROM events;
+-- TRUE
+```
+
+- Both arguments can be character expressions or bound parameters. A SQL
+  NULL argument produces SQL NULL. Paths start at `$`, with optional
+  case-sensitive `.member`, JSON-quoted `."member.name"`, and zero-based
+  nonnegative `[index]` selectors. A missing key, out-of-range slot or
+  wrong container is an empty result. If an object has duplicate keys,
+  its last occurrence wins.
+- `JSON_VALUE` returns the decoded string, the original text spelling of a
+  Boolean or number, or SQL NULL for JSON null. It defaults to TEXT.
+  `RETURNING` accepts character types (including CHAR/VARCHAR), BOOLEAN,
+  INTEGER/SMALLINT/BIGINT, DECIMAL/NUMERIC and approximate numeric types.
+  Conversions follow DSADB CAST rules, including numeric range and
+  character width. For exponent notation in numbers, use DOUBLE PRECISION
+  or retrieve the original TEXT spelling; exact casts do not read exponents.
+- `JSON_VALUE` defaults to NULL on empty or error (invalid document,
+  object/array result, or conversion failure). Specify `ERROR ON EMPTY`
+  or `ERROR ON ERROR` to distinguish these conditions. `NULL ON EMPTY`
+  and `NULL ON ERROR` explicitly opt in to the defaults.
+- `JSON_EXISTS` is TRUE for any selected JSON value, including null,
+  FALSE if no item matches. For invalid documents it defaults to
+  `FALSE ON ERROR`; `TRUE`, `UNKNOWN`, and `ERROR ON ERROR` are available.
+- JSON_QUERY returns serialized TEXT for the selected item, preserving
+  the item's own whitespace, escapes and exact numeric spelling. A selected
+  JSON null is the text null; a missing item defaults to SQL NULL.
+  Text return and KEEP QUOTES are the defaults; they can be made explicit
+  with RETURNING TEXT [FORMAT JSON] and KEEP QUOTES [ON SCALAR STRING].
+- JSON_QUERY additionally allows one terminal [*], such as $.readings[*],
+  to select all direct elements of an array. A non-array or empty array at
+  that step is an empty result. WITHOUT [ARRAY] WRAPPER, the default,
+  returns a single item as-is and treats multiple items as an error. WITH
+  [UNCONDITIONAL] [ARRAY] WRAPPER always wraps a nonempty result sequence;
+  WITH CONDITIONAL [ARRAY] WRAPPER wraps only multiple items. An already
+  selected array is one item: for example, $.readings and $.readings[*]
+  have different results with unconditional wrapping.
+- JSON_QUERY supports NULL, ERROR, EMPTY [ARRAY], and EMPTY OBJECT both
+  ON EMPTY and ON ERROR. They default to NULL. Without a wrapper, multiple
+  selected items raise 22034 under ERROR ON ERROR; no selected item raises
+  22035 under ERROR ON EMPTY. A wrapper alone does not determine the empty
+  result. Neither policy changes the effect of SQL NULL inputs.
+- Use expr IS [NOT] JSON [VALUE|SCALAR|ARRAY|OBJECT] to validate
+  a complete character string. VALUE is the default and accepts every
+  JSON root type; SCALAR accepts numbers, strings, Booleans and JSON null.
+  Malformed input, invalid UTF-8 and a wrong root shape produce FALSE.
+  A SQL NULL input produces SQL NULL even with IS NOT JSON. Numeric
+  tokens are checked as JSON syntax without a size or range conversion.
+- Add WITH UNIQUE KEYS to reject repeated names in any one object, even
+  inside nested arrays and objects. Names compare after escape decoding,
+  with case and Unicode normalization differences preserved. An object
+  and another object may each have the same key. WITHOUT UNIQUE KEYS
+  (the default) permits duplicates. A depth or memory limit is an SQL
+  error, not FALSE.
+- Unsupported or malformed path grammar produces an error regardless of
+  ON ERROR. The full document is validated before returning a result.
+  The parser rejects invalid UTF-8, raw control characters and unpaired
+  surrogate escapes. Paths allow up to 64 selectors and documents up to
+  128 levels of nesting. These resource limits also produce errors rather
+  than being suppressed by ON ERROR.
+
+No implicit array wrapping or unwrapping, explicit SQL/JSON path modes,
+nonterminal wildcards, variables, filters, OMIT QUOTES, DEFAULT ... ON
+ERROR, JSON_TABLE, native JSON type, or JSON indexes are implemented
+by these query functions. This is partial SQL/JSON coverage; T821 remains unsupported
+in `INFORMATION_SCHEMA.SQL_FEATURES`.
+
+## Constructing a JSON array from SQL scalars
+
+```sql
+SELECT JSON_ARRAY('x', 90.50, TRUE, NULL);                     -- ["x",90.50,true]
+SELECT JSON_ARRAY('x', TRUE, NULL NULL ON NULL);              -- ["x",true,null]
+SELECT JSON_ARRAY(RETURNING TEXT FORMAT JSON);                -- []
+SELECT JSON_VALUE(JSON_ARRAY('é', 7, FALSE), '$[1]' RETURNING INTEGER); -- 7
+```
+
+`JSON_ARRAY` takes an ordered scalar expression list and returns UTF-8 TEXT.
+`ABSENT ON NULL` is the default: SQL NULL items are left out. An explicit
+`NULL ON NULL` retains them as JSON null. An empty list or a list of only
+omitted items returns `[]`, not SQL NULL. INTEGER, BIGINT, DECIMAL and
+finite DOUBLE PRECISION are JSON numbers, and BOOLEAN emits `true` or
+`false`. Character values become JSON strings with quotes, backslashes,
+and control bytes escaped, including a bound SQL text NUL encoded as
+`\u0000`. Invalid UTF-8 raises `22021`. Statement sizing and memory limits
+apply to the result and surface as errors, not truncated output.
+
+Plain TEXT input is a JSON string, even when it resembles a document
+or comes from another JSON operation. Use explicit `FORMAT JSON` to
+embed a validated fragment. The query-producing arm, SQL collections,
+binary and temporal conversion are outside this subset. Explicitly cast unsupported scalar
+types to TEXT when a JSON string is wanted. `RETURNING TEXT [FORMAT JSON]`
+is the only supported return form; it never creates a native JSON
+type. The partial constructor and query slices leave T811 and T821
+unsupported in `INFORMATION_SCHEMA.SQL_FEATURES`. Run `make test-json-array`
+for independent JSON decoding and logical, resident, and paged restore
+tests.
+
+## Constructing a JSON object from SQL scalars
+
+```sql
+SELECT JSON_OBJECT(KEY 'code' VALUE 'a1', 'count' : 3, 'note' VALUE NULL);
+-- {"code":"a1","count":3,"note":null}
+SELECT JSON_OBJECT('id' : 7, 'note' : NULL ABSENT ON NULL WITH UNIQUE KEYS);
+-- {"id":7}
+```
+
+`JSON_OBJECT` takes an ordered list of pairs. Pair syntax is
+`[KEY] text_key VALUE scalar_value` or `text_key : scalar_value`.
+Use a non-NULL character expression for each name; explicitly cast
+non-character keys to TEXT. A NULL name raises `22004` even if its value
+would be omitted. An invalid UTF-8 name or text value raises `22021`.
+Values encode the same scalar types as `JSON_ARRAY`, but objects default
+to `NULL ON NULL`: use `ABSENT ON NULL` to omit SQL NULL values. Empty
+input, or all omitted values, returns `{}`.
+
+`WITHOUT UNIQUE [KEYS]` is the default and preserves repeated names in
+argument order. `WITH UNIQUE [KEYS]` checks all names, including pairs
+omitted by `ABSENT ON NULL`, and raises `22030` for a duplicate. UTF-8
+names compare as exact bytes, retaining case and Unicode normalization
+differences. Constructor values, including text from other JSON calls,
+are not implicitly embedded as JSON fragments. Like `JSON_ARRAY`, the
+result is TEXT and may explicitly use `RETURNING TEXT [FORMAT JSON]`.
+This is a scalar constructor subset, not a claim for all of T811 or
+T830. Run `make test-json-object` for independent pair-preserving JSON
+decoding, API diagnostics and five resident/paged backup access modes.
+
+## Embedding existing JSON in a constructor
+
+```sql
+SELECT JSON_ARRAY('[1]', '[1]' FORMAT JSON); -- ["[1]",[1]]
+SELECT JSON_OBJECT('reading' : JSON_ARRAY(7, TRUE) FORMAT JSON);
+-- {"reading":[7,true]}
+```
+
+Add `FORMAT JSON` to individual character values in either constructor,
+not to object keys. DSADB validates the complete UTF-8 input as a single
+JSON value. The fragment keeps the exact internal whitespace, escapes,
+member order and numeric spelling; only leading and trailing JSON
+whitespace is omitted. Invalid JSON or invalid UTF-8 raises `22032`.
+Container depth is limited to 128 levels, including the outer constructor
+itself. There is no binary input or `ENCODING` clause in this slice.
+
+SQL NULL still follows `NULL ON NULL` or `ABSENT ON NULL`, whereas
+`'null' FORMAT JSON` is a JSON value and is retained under either policy.
+Object `WITH UNIQUE KEYS` applies to the constructor's pair names; to
+check all nested objects too, use `IS JSON WITH UNIQUE KEYS` on the
+completed document. `RETURNING TEXT FORMAT JSON` spells the output
+format, not a native type or an instruction to implicitly embed that
+output in a later SQL expression. Run `make test-json-format` for JSON
+structure and byte checks across the API and resident/paged CLI reopens.
+
+## Validating and exporting one JSON value
+
+```sql
+SELECT JSON_SERIALIZE(' { "amount": 1.2300e+900 } ' RETURNING TEXT);
+-- { "amount": 1.2300e+900 }
+SELECT HEX(JSON_SERIALIZE(' null ' FORMAT JSON RETURNING BLOB));
+-- 6E756C6C
+```
+
+`JSON_SERIALIZE` takes one character expression and returns TEXT by
+default, or its UTF-8 bytes as BLOB with `RETURNING BLOB`. The optional
+`FORMAT JSON` on input or output is explicit syntax for these same
+semantics. No binary input, encoding conversion, return length or
+pretty-printing clause is implemented. DSADB validates the complete
+input as a single JSON value, with the same 128-level limit as
+`IS JSON`, and returns its original token bytes except for surrounding
+JSON whitespace. It preserves escapes, number spelling and repeated
+object names. Malformed JSON or UTF-8 raises `22032`; a SQL NULL returns
+SQL NULL, not the four bytes of JSON null. This bounded SQL/JSON slice
+adds no native JSON type. Run `make test-json-serialize` for the
+independent TEXT/BLOB oracle and persisted CLI round trips.
+
+## Logical backup and restore
+
+```sh
+dsadb --database source.db --dump > backup.sql
+dsadb --database restored.db < backup.sql
+dsadb --database restored.db --integrity-check
+```
+
+Restore into a new staging database and verify it before replacing anything.
+A logical dump preserves the exact JSON text, including duplicate keys
+when allowed, and the difference between SQL NULL and JSON null. Generated
+columns are recomputed; persisted CHECK constraints, defaults and expression
+indexes still run. If JSON_VALUE decoded a NUL into a TEXT column or a
+folded DEFAULT, the dump uses a counted E-string literal so that replay
+recovers the bytes without putting a raw NUL into the SQL script.
+
+For a dump with supported expression and partial indexes, use a fresh
+resident destination and turn on stop-on-error when restoring atomically:
+
+```sh
+dsadb --database restored.db -X -1 -v ON_ERROR_STOP=1 -f backup.sql
+```
+
+The dump creates expression and partial indexes after schema definitions
+and before table rows. Their hidden generated columns can be appended to
+a newly created, still-empty table in the same transaction. This does not
+enable arbitrary layout changes after row writes.
+
+Ordinary named UNIQUE indexes and foreign keys can also be restored in the
+same transaction. The dump loads all rows, builds every ordinary index, then
+adds and validates the foreign keys. That order handles a later table's
+referenced UNIQUE index as well as validated cyclic references, without
+disabling constraint checks. A CHECK that shares its table's ordinary
+index name is also installed and validated after that index, so the dump
+keeps both names and rules intact. This does not enable arbitrary post-create
+constraint changes on new tables. To publish a snapshot only after a
+successful replay, use
+`dsadb --save restored.snap < backup.sql` and verify it separately.
+For the expression-index fixture, resident live and resident/paged snapshot
+reopen are verified. The paged live opener does not yet support that indexed
+live schema; the paged-live test omits only the expression index.
+
+Run `make test-json-dump` to exercise exact bytes, independent decoded
+results, malformed/duplicate-key rejection and unchanged snapshots on
+replay failure. Run `make test-dump-expratomic` to check two atomic CLI
+restore modes with expression and partial indexes, WAL reopen and late
+error rollback.
+Run `make test-dump-constraints` for named UNIQUE and foreign-key CLI restores
+with live replay, cycles, and failure rollback.

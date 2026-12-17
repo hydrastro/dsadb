@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "internal.h"
+#include "graph_match.h"
 #include <dsa/algorithms/sort.h>
 #include <stdio.h>
 #include <time.h>
@@ -55,6 +56,7 @@ const char *db_status_name(db_status_t status)
     case DB_CORRUPT: return "CORRUPT";
     case DB_FORMAT: return "FORMAT";
     case DB_DENIED: return "DENIED";
+    case DB_UNSUPPORTED: return "UNSUPPORTED";
     default: return "ERROR";
     }
 }
@@ -273,6 +275,7 @@ db_status_t db_close(db_t *db)
     int unsynced;
     if (db == NULL) return DB_ERROR;
     if (db->statements != 0) return db_fail(db, DB_BUSY, 0, "finalize statements before closing");
+    if (db->vector_indexes) return db_fail(db, DB_BUSY, 0, "free vector projections before closing");
     if (db->writer) db_paged_undo(db, 0);
     db_undo_to(db, 0);
     db_prepared_release(db);
@@ -1036,6 +1039,7 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     if (status == DB_OK && db->writer && !db_paged_allowed(stmt))
         status = db_fail(db, DB_STATE, 0, "statement requires a resident writer");
     if (status == DB_OK && db->read_store && !db->writer && (stmt->kind != ST_SELECT || stmt->has_delta) &&
+        !(db->paged_layout_rules && stmt->kind == ST_UPDATE) &&
         stmt->kind != ST_PREPARE && stmt->kind != ST_DEALLOCATE && stmt->kind != ST_SET_ZONE &&
         stmt->kind != ST_DECLARE_CURSOR && stmt->kind != ST_CLOSE_CURSOR && stmt->kind != ST_MOVE_CURSOR &&
         stmt->kind != ST_SET_AUTHORIZATION && stmt->kind != ST_SET_TRANSACTION && stmt->kind != ST_SET_SCHEMA &&
@@ -1256,6 +1260,7 @@ const char *db_command_tag(const db_stmt_t *stmt)
     case ST_DECLARE_CURSOR: return "DECLARE CURSOR";
     case ST_CLOSE_CURSOR: return "CLOSE CURSOR";
     case ST_COMMENT: return "COMMENT";
+    case ST_PROPERTY_GRAPH: return stmt->graph_definition ? "CREATE PROPERTY GRAPH" : "DROP PROPERTY GRAPH";
     case ST_ALTER_INDEX: return "ALTER INDEX";
     case ST_SET_TRANSACTION: case ST_SET_ZONE: case ST_SET_AUTHORIZATION: case ST_SET_SCHEMA: return "SET";
     case ST_SET_CONSTRAINTS: return "SET CONSTRAINTS";
@@ -2357,6 +2362,7 @@ static db_status_t journal_create(db_stmt_t *s, db_change_t *change, int journal
         def = (db_check_def_t *)ds_vec_at(&s->check_defs, i);
         checks[i].name = def->name;
         checks[i].text = def->text;
+        checks[i].separate_wal = 0;
     }
     if (journaled) {
         ds_vec_init(&change->items, sizeof(char *), &s->db->context);
@@ -2746,6 +2752,10 @@ static db_status_t check_execution(db_stmt_t *stmt)
     size_t i;
     db_status_t status;
     db_derived_t *d;
+    if (stmt->graph_matches) {
+        status = db_graph_check_matches(stmt);
+        if (status != DB_OK) return status;
+    }
     for (d = stmt->sources; d && !stmt->explain_only; d = d->next) {
         status = check_execution(d->query);
         if (status != DB_OK) return status;
@@ -2905,7 +2915,7 @@ static unsigned char decimal_scale(db_stmt_t *s, db_instruction_t *ins)
         return ins->value.u.variable.type == DB_DECIMAL ? ins->value.u.variable.scale : 0;
     if (ins->value.type != DB_DECIMAL) return 0;
     if (ins->op == OP_LITERAL) return ins->value.u.num.scale;
-    if (ins->op == OP_CAST || ins->op == OP_TRY_CAST) return ins->value.u.cast.scale;
+    if (ins->op == OP_CAST || ins->op == OP_TRY_CAST || ins->op == OP_JSON_VALUE) return ins->value.u.cast.scale;
     return 0;
 }
 
@@ -2958,7 +2968,7 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
          * operand's length. */
         out->collation = (int)(ins->value.u.basic.integer & 0x7F);
         if (ins - 1 >= (db_instruction_t *)ds_vec_data(&p->program->code) &&
-            ((ins - 1)->op == OP_COLUMN || (ins - 1)->op == OP_CAST)) ins--;
+            ((ins - 1)->op == OP_COLUMN || (ins - 1)->op == OP_CAST || (ins - 1)->op == OP_JSON_VALUE)) ins--;
     }
     in = NULL;
     if (ins->op == OP_COLUMN) in = input_column(s, ins->index);
@@ -2977,7 +2987,7 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
             out->precision = DB_PRECISION;
             return 1;
         }
-    } else if (ins->op == OP_CAST || ins->op == OP_TRY_CAST) {
+    } else if (ins->op == OP_CAST || ins->op == OP_TRY_CAST || ins->op == OP_JSON_VALUE) {
         out->smallint = ins->value.u.cast.smallint;
         out->precision = ins->value.u.cast.precision;
         out->scale = ins->value.u.cast.scale;
@@ -2996,7 +3006,7 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
                 arg = (db_instruction_t *)ds_vec_back(&a->argument->code);
                 in = arg->op == OP_COLUMN ? input_column(s, arg->index) : NULL;
                 if (in && in->type == DB_DECIMAL) out->scale = in->scale;
-                else if (arg->op == OP_CAST || arg->op == OP_TRY_CAST) out->scale = arg->value.u.cast.scale;
+                else if (arg->op == OP_CAST || arg->op == OP_TRY_CAST || arg->op == OP_JSON_VALUE) out->scale = arg->value.u.cast.scale;
                 /* AVG gives at least six decimal places (numeric.c). */
                 if (a->kind == AGG_AVG && out->scale < 6) out->scale = 6;
             }
@@ -5805,6 +5815,8 @@ static db_status_t written_changes(db_stmt_t *stmt)
             if (!strcmp(((db_column_t *)ds_vec_at(&(*owner)->columns, i))->name, stmt->old_column)) break;
         if (owner && i < ds_vec_size(&(*owner)->columns) && !db_is_generated(*owner, i)) return DB_OK;
     }
+    status = db_graph_dependency(stmt);
+    if (status != DB_OK) return status;
     memset(&entry, 0, sizeof(entry));
     entry.restart_identity = stmt->restart_identity;
     entry.kind = stmt->kind;
@@ -8091,6 +8103,18 @@ static db_status_t spatial_access(db_stmt_t *s, int *taken, spatial_probe_t *pro
     db_spatial_result_t hits;
     size_t *slots, n, kept, budget;
     db_status_t status;
+    if (*taken) {
+        size_t recheck;
+        recheck = (size_t)s->db->settings[DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS];
+        /* start_index_access supplied a complete slot list, not top-k.
+         * On a tiny list it is cheaper to evaluate the full WHERE than
+         * to build a cold tree or materialize all hits in a wide window.
+         * Do not turn a probe that decides its range into a spatial hit. */
+        if (recheck && s->range_active && s->probe_count && s->probe_count <= recheck) {
+            s->probe_exact = 0;
+            return DB_OK;
+        }
+    }
     if (probe->state == POINT_UNREAD) {
         if (!run_operand(s, s->spatial_window, s->spatial_program, &value) ||
             !db_spatial_decode(s, &value, &probe->window) ||
@@ -9241,13 +9265,21 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     } else if (stmt->kind == ST_MATVIEW || stmt->kind == ST_COMMENT || stmt->kind == ST_COLLATION ||
                stmt->kind == ST_POLICY || stmt->kind == ST_PARTITION || stmt->kind == ST_FOREIGN ||
                stmt->kind == ST_DROP_LIST || stmt->kind == ST_OWNED || stmt->kind == ST_EXPR_INDEX ||
-               stmt->kind == ST_ALTER_INDEX) {
+               stmt->kind == ST_ALTER_INDEX || stmt->kind == ST_PROPERTY_GRAPH) {
         /* Its statements commit or roll back together. */
         size_t mark;
         int implicit;
+        if (stmt->kind == ST_PROPERTY_GRAPH && (stmt->db->read_only || (!stmt->db->transaction &&
+            (stmt->db->next_access_mode ? stmt->db->next_access_mode == 1 : stmt->db->session_read_only)))) {
+            status = db_fail_state(stmt->db, "25006", DB_STATE, 0,
+                                   "cannot change a property graph in a read-only transaction");
+            goto failed;
+        }
         implicit = begin_implicit(stmt->db);
         mark = ds_vec_size(&stmt->db->journal);
-        status = stmt->kind == ST_COMMENT ? db_comment(stmt) :
+        status = db_graph_dependency(stmt);
+        if (status == DB_OK) status = stmt->kind == ST_PROPERTY_GRAPH ? db_property_graph(stmt) :
+                 stmt->kind == ST_COMMENT ? db_comment(stmt) :
                  stmt->kind == ST_COLLATION ? db_collation_statement(stmt) :
                  stmt->kind == ST_POLICY ? db_policy(stmt) : stmt->kind == ST_PARTITION ? db_partition(stmt) :
                  stmt->kind == ST_FOREIGN ? db_foreign(stmt) : stmt->kind == ST_DROP_LIST ? drop_list(stmt) :

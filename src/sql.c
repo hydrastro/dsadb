@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "graph_match.h"
 #include <ctype.h>
 #include <stdio.h>
 
@@ -64,6 +65,14 @@ typedef struct grouping {
     size_t arm, count;
 } grouping_t;
 
+/* Only attached to the compiler-generated GRAPH_TABLE parser. Each
+ * FROM offset identifies one scan, even with repeated vertex labels.
+ * Its policy wrapper must not widen the graph's column projection. */
+typedef struct graph_scan {
+    size_t start, count;
+    const char *columns[DB_GRAPH_PROPERTY_LIMIT + 3];
+} graph_scan_t;
+
 typedef struct parser {
     db_stmt_t *stmt;
     const char *sql;
@@ -116,6 +125,7 @@ typedef struct parser {
     db_stmt_t *merge_target;       /* MERGE's statement while its WHEN clauses parse. */
     struct srf_item *srf;          /* The select list being read takes a set-returning call. */
     const char *rls_skip;          /* A row security policy's own query: its table read whole. */
+    const graph_scan_t *graph_scans; /* Three exact FROM offsets, only in generated GRAPH_TABLE SQL. */
 } parser_t;
 
 /* SELECT DISTINCT ON (expressions): the query's statement and the
@@ -994,6 +1004,9 @@ static char *qualified_name(parser_t *p, db_info_kind_t *info, int *qualified)
         if (strcmp(first, "dsadb")) { parse_fail(p, DB_NOT_FOUND, "unknown catalog"); return NULL; }
         first = second;
         second = third;
+    }
+    if (second[0] == '.' && !p->stmt->db->internal_auth) {
+        parse_fail(p, DB_NOT_FOUND, "unknown table"); return NULL;
     }
     if (!strcmp(first, "public") || !strcmp(first, "module")) return second;
     if (!strcmp(first, "pg_temp")) return temp_key(p, second);
@@ -2475,6 +2488,189 @@ static int advisory_call(parser_t *p, db_expr_t *expr)
     return 1;
 }
 
+/* The shared CAST representation lets JSON_VALUE use the same precision,
+ * conversion diagnostics and character width rules as an explicit cast. */
+static void sql_json_call(parser_t *p, db_expr_t *expr)
+{
+    db_expr_t *tail;
+    db_column_t target;
+    int seen_empty, seen_error, policy;
+    tail = NULL;
+    seen_empty = seen_error = 0;
+    expr->op = !strcmp(expr->name, "json_value") ? OP_JSON_VALUE :
+               !strcmp(expr->name, "json_query") ? OP_JSON_QUERY : OP_JSON_EXISTS;
+    expr->value.type = expr->op == OP_JSON_EXISTS ? DB_BOOLEAN : DB_TEXT;
+    advance(p);
+    add_arg(expr, &tail, expression(p, 0));
+    expect(p, TK_COMMA);
+    add_arg(expr, &tail, expression(p, 0));
+    if (expr->op == OP_JSON_VALUE && take_keyword(p, "returning")) {
+        memset(&target, 0, sizeof(target));
+        if (take_keyword(p, "text")) target.type = DB_TEXT;
+        else if (take_keyword(p, "boolean")) target.type = DB_BOOLEAN;
+        else if (keyword(p, "varchar") || keyword(p, "char") || keyword(p, "character"))
+            column_type(p, &target);
+        else if (!scalar_target_type(p, &target))
+            parse_fail(p, DB_SYNTAX, "expected JSON_VALUE RETURNING type");
+        if (p->status == DB_OK && target.type != DB_TEXT && target.type != DB_BOOLEAN &&
+            !db_is_numeric(target.type))
+            parse_fail(p, DB_TYPE, "unsupported JSON_VALUE RETURNING type");
+        expr->value.type = target.type;
+        expr->value.u.cast.precision = target.precision;
+        expr->value.u.cast.scale = target.scale;
+        expr->value.u.cast.smallint = (unsigned char)target.smallint;
+        expr->value.u.cast.fixed_char = (unsigned char)target.fixed_char;
+        expr->value.u.cast.char_limit = target.char_limit;
+    }
+    if (expr->op == OP_JSON_QUERY) {
+        if (take_keyword(p, "returning")) {
+            expect_keyword(p, "text");
+            if (take_keyword(p, "format")) expect_keyword(p, "json");
+        }
+        if (take_keyword(p, "with")) {
+            if (take_keyword(p, "conditional")) expr->value.zone |= DB_JSON_WRAP_CONDITIONAL;
+            else {
+                take_keyword(p, "unconditional");
+                expr->value.zone |= DB_JSON_WRAP;
+            }
+            take_keyword(p, "array");
+            expect_keyword(p, "wrapper");
+        } else if (take_keyword(p, "without")) {
+            take_keyword(p, "array");
+            expect_keyword(p, "wrapper");
+        }
+        if (take_keyword(p, "keep")) {
+            expect_keyword(p, "quotes");
+            if (keyword(p, "on")) {
+                parser_t look;
+                look = *p;
+                advance(&look);
+                if (take_keyword(&look, "scalar")) {
+                    *p = look;
+                    expect_keyword(p, "string");
+                }
+            }
+        }
+    }
+    while (p->status == DB_OK && p->token != TK_RPAREN) {
+        if (take_keyword(p, "error")) policy = DB_JSON_ERROR;
+        else if (expr->op != OP_JSON_EXISTS && take_keyword(p, "null")) policy = 0;
+        else if (expr->op == OP_JSON_QUERY && take_keyword(p, "empty")) {
+            policy = take_keyword(p, "object") ? DB_JSON_OBJECT_ERROR : DB_JSON_ARRAY_ERROR;
+            if (policy == DB_JSON_ARRAY_ERROR) take_keyword(p, "array");
+        }
+        else if (expr->op == OP_JSON_EXISTS && take_keyword(p, "false")) policy = 0;
+        else if (expr->op == OP_JSON_EXISTS && take_keyword(p, "true")) policy = DB_JSON_TRUE_ERROR;
+        else if (expr->op == OP_JSON_EXISTS && take_keyword(p, "unknown")) policy = DB_JSON_UNKNOWN_ERROR;
+        else { parse_fail(p, DB_SYNTAX, "unsupported SQL/JSON clause"); break; }
+        expect_keyword(p, "on");
+        if (take_keyword(p, "empty")) {
+            if (expr->op == OP_JSON_EXISTS || seen_empty || seen_error)
+                parse_fail(p, DB_SYNTAX, "expected optional ON EMPTY before ON ERROR");
+            seen_empty = 1;
+            if (policy == DB_JSON_ERROR) expr->value.zone |= DB_JSON_EMPTY;
+            else if (policy == DB_JSON_OBJECT_ERROR) expr->value.zone |= DB_JSON_OBJECT_EMPTY;
+            else if (policy == DB_JSON_ARRAY_ERROR) expr->value.zone |= DB_JSON_ARRAY_EMPTY;
+        } else {
+            expect_keyword(p, "error");
+            if (seen_error) parse_fail(p, DB_SYNTAX, "duplicate SQL/JSON ON ERROR clause");
+            seen_error = 1;
+            expr->value.zone |= (short)policy;
+        }
+    }
+    expect(p, TK_RPAREN);
+}
+
+/* KEY is contextual. Preserve a column called key (e.g. key VALUE 1,
+ * key: 1, key || 'suffix' VALUE 1, or key COLLATE ... VALUE 1). */
+static int sql_json_key_prefix(const parser_t *p)
+{
+    parser_t look;
+    if (!keyword(p, "key")) return 0;
+    look = *p;
+    advance(&look);
+    return look.token == TK_STRING || look.token == TK_PARAMETER || look.token == TK_LPAREN ||
+           (look.token == TK_NAME && !keyword(&look, "value") && !keyword(&look, "collate"));
+}
+
+/* A postfix FORMAT clause belongs to an individual constructor value,
+ * never to its key or to the result type. Keep it as a unary child so
+ * binders, expression matching and persisted expressions see the distinction. */
+static db_expr_t *sql_json_constructor_value(parser_t *p)
+{
+    db_expr_t *item, *format;
+    size_t offset;
+    item = expression(p, 0);
+    if (!item || p->status != DB_OK || !keyword(p, "format")) return item;
+    offset = p->start;
+    advance(p);
+    expect_keyword(p, "json");
+    format = node(p, OP_JSON_FORMAT, offset);
+    if (!format) return item;
+    format->left = item;
+    format->index = 1;
+    return format;
+}
+
+static void sql_json_construct(parser_t *p, db_expr_t *expr, int object)
+{
+    db_expr_t *tail;
+    int prefixed;
+    tail = NULL;
+    expr->op = object ? OP_JSON_OBJECT : OP_JSON_ARRAY;
+    expr->value.type = DB_TEXT;
+    expr->value.zone = object ? DB_JSON_KEEP_NULLS : 0;
+    advance(p);
+    if (p->token != TK_RPAREN && !keyword(p, "returning")) {
+        do {
+            if (object) {
+                prefixed = sql_json_key_prefix(p);
+                if (prefixed) advance(p);
+                add_arg(expr, &tail, expression(p, 0));
+                if (prefixed || p->token != TK_COLON) expect_keyword(p, "value");
+                else advance(p);
+            }
+            add_arg(expr, &tail, sql_json_constructor_value(p));
+            if (p->status != DB_OK || p->token != TK_COMMA) break;
+            advance(p);
+        } while (p->status == DB_OK);
+        if (keyword(p, "null") || keyword(p, "absent")) {
+            if (take_keyword(p, "null")) expr->value.zone |= DB_JSON_KEEP_NULLS;
+            else { advance(p); expr->value.zone &= ~DB_JSON_KEEP_NULLS; }
+            expect_keyword(p, "on");
+            expect_keyword(p, "null");
+        }
+        if (object && (keyword(p, "with") || keyword(p, "without"))) {
+            if (take_keyword(p, "with")) expr->value.zone |= DB_JSON_UNIQUE_NAMES;
+            else advance(p);
+            expect_keyword(p, "unique");
+            take_keyword(p, "keys");
+        }
+    }
+    if (take_keyword(p, "returning")) {
+        expect_keyword(p, "text");
+        if (take_keyword(p, "format")) expect_keyword(p, "json");
+    }
+    expect(p, TK_RPAREN);
+}
+
+static void sql_json_serialize(parser_t *p, db_expr_t *expr)
+{
+    db_expr_t *tail;
+    tail = NULL;
+    expr->op = OP_JSON_SERIALIZE;
+    expr->value.type = DB_TEXT;
+    advance(p);
+    add_arg(expr, &tail, expression(p, 0));
+    if (take_keyword(p, "format")) expect_keyword(p, "json");
+    if (take_keyword(p, "returning")) {
+        if (take_keyword(p, "blob")) expr->value.type = DB_BINARY;
+        else expect_keyword(p, "text");
+        if (take_keyword(p, "format")) expect_keyword(p, "json");
+    }
+    expect(p, TK_RPAREN);
+}
+
 static int scalar_call(parser_t *p, db_expr_t *expr)
 {
     static const struct { const char *name; db_op_t op; size_t lo, hi; } funcs[] = {
@@ -2586,6 +2782,19 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
     };
     db_expr_t *tail;
     size_t i;
+    if (!strcmp(expr->name, "json_array") || !strcmp(expr->name, "json_object")) {
+        sql_json_construct(p, expr, !strcmp(expr->name, "json_object"));
+        return 1;
+    }
+    if (!strcmp(expr->name, "json_serialize")) {
+        sql_json_serialize(p, expr);
+        return 1;
+    }
+    if (!strcmp(expr->name, "json_value") || !strcmp(expr->name, "json_exists") ||
+        !strcmp(expr->name, "json_query")) {
+        sql_json_call(p, expr);
+        return 1;
+    }
     if (compat_call(p, expr)) return 1;
     if (foreign_call(p, expr)) return 1;
     if (!strcmp(expr->name,"timestampadd") || !strcmp(expr->name,"timestampdiff")) {
@@ -4593,6 +4802,30 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
                 if (parent == NULL) break;
                 if (take_keyword(p, "a")) expect_keyword(p, "set");
                 else advance(p);
+                parent->index = 1;
+                parent->left = left;
+                left = parent;
+                if (negated) {
+                    parent = node(p, OP_NOT, offset);
+                    if (parent == NULL) break;
+                    parent->left = left;
+                    left = parent;
+                }
+                continue;
+            }
+            if (take_keyword(p, "json")) {
+                parent = node(p, OP_IS_JSON, offset);
+                if (parent == NULL) break;
+                if (take_keyword(p, "scalar")) parent->value.zone = DB_JSON_TEST_SCALAR;
+                else if (take_keyword(p, "array")) parent->value.zone = DB_JSON_TEST_ARRAY;
+                else if (take_keyword(p, "object")) parent->value.zone = DB_JSON_TEST_OBJECT;
+                else take_keyword(p, "value");
+                if (keyword(p, "with") || keyword(p, "without")) {
+                    if (take_keyword(p, "with")) parent->value.zone |= DB_JSON_TEST_UNIQUE;
+                    else advance(p);
+                    expect_keyword(p, "unique");
+                    take_keyword(p, "keys");
+                }
                 parent->index = 1;
                 parent->left = left;
                 left = parent;
@@ -11328,18 +11561,19 @@ static db_derived_t *dual_source(parser_t *p, char *name)
     return p->status == DB_OK ? d : NULL;
 }
 
-/* A table row security limits for the session: read as the derived
- * table (SELECT * FROM t WHERE visible), its own query reading t whole.
- * NULL, without an error, when the table is not limited. */
-static db_derived_t *policy_source(parser_t *p, db_table_t *t, char *name)
+/* A table limited by row security: read a derived filtered scan. The
+ * compiler can supply an exact projection for generated graph scans;
+ * other reads still use SELECT *. Policy predicates and their grants
+ * are compiled as before. Return NULL if the table is not limited. */
+static db_derived_t *policy_source(parser_t *p, char *name, const graph_scan_t *scan)
 {
     parser_t q;
     db_derived_t *d, **tail;
     db_sql_text_t b;
     db_t *db;
     char *visible, *accepted, *text;
+    size_t i;
     db = p->stmt->db;
-    (void)t;
     p->status = db_rls_conditions(db, name, DB_RLS_SELECT, &visible, &accepted);
     db_free(db, accepted);
     if (p->status != DB_OK || !visible) return NULL;
@@ -11350,8 +11584,18 @@ static db_derived_t *policy_source(parser_t *p, db_table_t *t, char *name)
     }
     memset(&b, 0, sizeof(b));
     b.db = db;
-    db_sql_put(&b, "SELECT * FROM ");
-    db_sql_qualified(&b, name);
+    db_sql_put(&b, "SELECT ");
+    if (scan) {
+        for (i = 0; i < scan->count; i++) {
+            if (i) db_sql_put(&b, ", ");
+            db_sql_quoted(&b, scan->columns[i], '"');
+        }
+        db_sql_put(&b, " FROM \"public\".");
+        db_sql_quoted(&b, name, '"');
+    } else {
+        db_sql_put(&b, "* FROM ");
+        db_sql_qualified(&b, name);
+    }
     db_sql_put(&b, " WHERE ");
     db_sql_put(&b, visible);
     db_free(db, visible);
@@ -11394,7 +11638,10 @@ static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **sou
     db_derived_t *d;
     db_table_t **found;
     const char *key;
+    const graph_scan_t *scan;
+    size_t i, start;
     int qualified;
+    start = p->start;
     name = qualified_name(p, info, &qualified);
     if (p->status != DB_OK || (info && *info)) return name;
     for (d = p->scope; d && !qualified; d = d->outer) {
@@ -11436,7 +11683,12 @@ static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **sou
         /* Row security: prepared again when the session or the policies
          * change; read as (SELECT * FROM t WHERE visible) when it limits. */
         p->stmt->db->resolved_names++;
-        if (!p->rls_skip || strcmp(p->rls_skip, name)) *source = policy_source(p, *found, name);
+        if (!p->rls_skip || strcmp(p->rls_skip, name)) {
+            scan = NULL;
+            if (p->graph_scans) for (i = 0; i < 3; i++)
+                if (p->graph_scans[i].start == start) scan = &p->graph_scans[i];
+            *source = policy_source(p, name, scan);
+        }
     }
     return name;
 }
@@ -11687,6 +11939,205 @@ static db_derived_t *unnest_source(parser_t *p, char **alias)
         return NULL;
     }
     unnest_offsets(d->query, &map);
+    return d;
+}
+
+static char *graph_public_name(parser_t *p, int relation);
+
+static int graph_table_follows(const parser_t *p)
+{
+    return keyword(p, "graph_table") && followed_by(p, TK_LPAREN, NULL);
+}
+
+static void graph_pattern_item(parser_t *p, enum token_kind open, enum token_kind close,
+                               char **variable, const char **label)
+{
+    expect(p, open);
+    *variable = identifier(p);
+    expect_keyword(p, "is");
+    *label = identifier(p);
+    expect(p, close);
+}
+
+static void graph_match_key(db_sql_text_t *b, const char *alias, const char *field)
+{
+    db_sql_put(b, alias);
+    db_sql_put(b, ".");
+    db_sql_quoted(b, field, '"');
+}
+
+static void graph_scan_add(parser_t *p, graph_scan_t *scan, const char *column)
+{
+    size_t i;
+    for (i = 0; i < scan->count; i++) if (!strcmp(scan->columns[i], column)) return;
+    if (scan->count < sizeof(scan->columns) / sizeof(*scan->columns)) scan->columns[scan->count++] = column;
+    else parse_fail(p, DB_LIMIT, "too many graph scan columns");
+}
+
+static void graph_match_from(db_sql_text_t *b, graph_scan_t *scan, const char *table, const char *alias)
+{
+    scan->start = b->size;
+    db_sql_put(b, "\"public\".");
+    db_sql_quoted(b, table, '"');
+    db_sql_put(b, " AS ");
+    db_sql_put(b, alias);
+}
+
+/* Restricted graph table: one directed, labeled edge and a projection of
+ * bound keys and explicitly declared simple properties. All data reads are ordinary SQL: the
+ * generated inner joins recheck both visible endpoints and the edge. */
+static db_derived_t *graph_table_source(parser_t *p, char **alias)
+{
+    static const char *const sql_alias[] = {"gv0", "ge", "gv1"};
+    db_graph_match_t *m;
+    db_named_graph_edge_t *edge;
+    db_derived_t *d;
+    db_sql_text_t b;
+    parser_t q;
+    graph_scan_t scans[3];
+    char *vars[3], *names[DB_MAX_COLUMNS], *fields[DB_MAX_COLUMNS], *vars_out[DB_MAX_COLUMNS], *text;
+    const char *keys[3], *labels[3], *columns[DB_MAX_COLUMNS];
+    size_t n, aliases, i, j, nf, field_idx[DB_MAX_COLUMNS];
+    unsigned char slots[DB_MAX_COLUMNS];
+    if (p->stmt->db->defining || p->stmt->db->scope_set || p->in_function) {
+        parse_fail(p, DB_SYNTAX, "GRAPH_TABLE is unsupported in stored definitions");
+        return NULL;
+    }
+    m = (db_graph_match_t *)db_arena_alloc(p->stmt, sizeof(*m));
+    if (!m) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    memset(m, 0, sizeof(*m));
+    m->offset = p->start;
+    advance(p);
+    expect(p, TK_LPAREN);
+    m->graph = graph_public_name(p, 0);
+    expect_keyword(p, "match");
+    graph_pattern_item(p, TK_LPAREN, TK_RPAREN, vars, &m->src_label);
+    expect(p, TK_MINUS);
+    graph_pattern_item(p, TK_LBRACKET, TK_RBRACKET, vars + 1, &m->edge_label);
+    expect(p, TK_MINUS);
+    expect(p, TK_GT);
+    graph_pattern_item(p, TK_LPAREN, TK_RPAREN, vars + 2, &m->dst_label);
+    expect_keyword(p, "columns");
+    expect(p, TK_LPAREN);
+    if (p->status != DB_OK) return NULL;
+    if (!strcmp(vars[0], vars[1]) || !strcmp(vars[0], vars[2]) || !strcmp(vars[1], vars[2])) {
+        p->status = db_fail_state(p->stmt->db, "42712", DB_SYNTAX, m->offset,
+                                  "one-hop GRAPH_TABLE needs distinct pattern variables");
+        return NULL;
+    }
+    n = 0;
+    do {
+        if (n == DB_MAX_COLUMNS) {
+            parse_fail(p, DB_LIMIT, "too many GRAPH_TABLE columns"); return NULL;
+        }
+        vars_out[n] = identifier(p);
+        expect(p, TK_DOT);
+        fields[n] = identifier(p);
+        expect_keyword(p, "as");
+        names[n++] = identifier(p);
+        if (p->status != DB_OK) return NULL;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    } while (p->status == DB_OK);
+    expect(p, TK_RPAREN);
+    expect(p, TK_RPAREN);
+    *alias = table_alias(p);
+    if (p->status != DB_OK) return NULL;
+    edge = &m->edge;
+    p->status = db_graph_edge_get(p->stmt->db, m->graph, m->src_label, m->edge_label, m->dst_label, edge);
+    if (p->status != DB_OK) return NULL;
+    keys[0] = edge->src_id;
+    keys[1] = edge->edge_id;
+    keys[2] = edge->dst_id;
+    nf = 0;
+    for (i = 0; i < n; i++) {
+        for (j = 0; j < 3 && strcmp(vars_out[i], vars[j]); j++) {}
+        if (j == 3) {
+            p->status = db_fail_state(p->stmt->db, "42703", DB_NOT_FOUND, m->offset,
+                                      "unknown GRAPH_TABLE pattern variable");
+            return NULL;
+        }
+        slots[i] = (unsigned char)j;
+        columns[i] = !strcmp(fields[i], keys[j]) ? keys[j] : NULL;
+        if (!columns[i]) field_idx[nf++] = i;
+        for (j = 0; j < i; j++) if (!strcmp(names[i], names[j])) {
+            p->status = db_fail_state(p->stmt->db, "42701", DB_SYNTAX, m->offset,
+                                      "duplicate GRAPH_TABLE column alias");
+            return NULL;
+        }
+    }
+
+    if (nf) {
+        m->fields = (db_graph_field_t *)db_arena_alloc(p->stmt, nf * sizeof(*m->fields));
+        if (!m->fields) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+        m->field_count = nf;
+        memset(m->fields, 0, nf * sizeof(*m->fields));
+        labels[0] = m->src_label; labels[1] = m->edge_label; labels[2] = m->dst_label;
+        for (j = 0; j < nf; j++) {
+            i = field_idx[j];
+            m->fields[j].slot = slots[i];
+            m->fields[j].name = fields[i];
+        }
+        p->status = db_graph_bind_fields(p->stmt->db, m->graph, labels, edge, m->fields, nf, 0);
+        if (p->status != DB_OK) return NULL;
+        for (j = 0; j < nf; j++) columns[field_idx[j]] = m->fields[j].column;
+    }
+    memset(scans, 0, sizeof(scans));
+    for (i = 0; i < 3; i++) graph_scan_add(p, &scans[i], keys[i]);
+    graph_scan_add(p, &scans[1], edge->edge_src);
+    graph_scan_add(p, &scans[1], edge->edge_dst);
+    for (i = 0; i < n; i++) graph_scan_add(p, &scans[slots[i]], columns[i]);
+    if (p->status != DB_OK) return NULL;
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    db_sql_put(&b, "(SELECT ");
+    for (i = 0; i < n; i++) {
+        if (i) db_sql_put(&b, ", ");
+        graph_match_key(&b, sql_alias[slots[i]], columns[i]);
+        db_sql_put(&b, " AS ");
+        db_sql_quoted(&b, names[i], '"');
+    }
+    db_sql_put(&b, " FROM ");
+    graph_match_from(&b, &scans[0], edge->src_table, sql_alias[0]);
+    db_sql_put(&b, " JOIN ");
+    graph_match_from(&b, &scans[1], edge->edge_table, sql_alias[1]);
+    db_sql_put(&b, " ON ");
+    graph_match_key(&b, sql_alias[0], edge->src_id);
+    db_sql_put(&b, " = ");
+    graph_match_key(&b, sql_alias[1], edge->edge_src);
+    db_sql_put(&b, " JOIN ");
+    graph_match_from(&b, &scans[2], edge->dst_table, sql_alias[2]);
+    db_sql_put(&b, " ON ");
+    graph_match_key(&b, sql_alias[1], edge->edge_dst);
+    db_sql_put(&b, " = ");
+    graph_match_key(&b, sql_alias[2], edge->dst_id);
+    db_sql_put(&b, ")");
+    text = b.failed ? NULL : db_arena_copy(p->stmt, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!text) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = text;
+    q.size = strlen(text);
+    q.query_depth = p->query_depth;
+    q.queries = p->queries;
+    q.graph_scans = scans;
+    advance(&q);
+    expect(&q, TK_LPAREN);
+    d = child_source(&q, 0);
+    p->queries = q.queries;
+    p->status = q.status;
+    if (!d) return NULL;
+    aliases = derived_names(p, names);
+    if (p->status != DB_OK) return NULL;
+    if (!*alias) *alias = "graph_table";
+    p->status = db_derived_schema(d, *alias, names, aliases);
+    if (p->status != DB_OK) return NULL;
+    m->auth_serial = p->stmt->db->auth_serial;
+    m->resolution_serial = p->stmt->db->resolution_serial;
+    m->next = p->stmt->graph_matches;
+    p->stmt->graph_matches = m;
     return d;
 }
 
@@ -13490,6 +13941,10 @@ static void from_clause(parser_t *p)
     } else if (!input && match_follows(p)) {
         match_source(p);
         if (p->status != DB_OK) return;
+    } else if (graph_table_follows(p)) {
+        s->left_derived = graph_table_source(p, &s->alias);
+        if (p->status != DB_OK) return;
+        s->table_name = s->alias;
     } else {
         db_table_t *function;
         function = table_function_follows(p);
@@ -13772,6 +14227,10 @@ static void from_clause(parser_t *p)
             if (p->status != DB_OK) return;
             if (join.derived->correlated) join.lateral_stale = join.enclosing = 1;
             else join.lateral_refs = NULL;
+        } else if (graph_table_follows(p)) {
+            join.derived = graph_table_source(p, &join.alias);
+            if (p->status != DB_OK) return;
+            join.name = join.alias;
         } else if (delta_follows(p)) {
             join.derived = delta_source(p, &join.alias);
             if (p->status != DB_OK) return;
@@ -20711,6 +21170,166 @@ static const char *operator_syntax(db_stmt_t *stmt, const char *sql, size_t size
     return copy ? copy : sql;
 }
 
+/* One public vertex relation and one public edge relation. Qualified
+ * spelling is accepted only with schema public; no implicit search path. */
+static char *graph_public_name(parser_t *p, int relation)
+{
+    char *name;
+    name = identifier(p);
+    if (p->status != DB_OK) return NULL;
+    if (p->token == TK_DOT) {
+        if (strcmp(name, "public")) {
+            parse_fail(p, DB_SYNTAX, "property graphs use only the public schema");
+            return NULL;
+        }
+        advance(p);
+        name = identifier(p);
+    }
+    if (p->status == DB_OK && (name[0] == '.' || (relation && strchr(name, '.'))))
+        parse_fail(p, DB_SYNTAX, "invalid property graph object name");
+    return name;
+}
+
+static char *graph_column(parser_t *p)
+{
+    char *name;
+    expect(p, TK_LPAREN);
+    name = identifier(p);
+    expect(p, TK_RPAREN);
+    return name;
+}
+
+static void graph_reference(parser_t *p, char *rel, char *key)
+{
+    const char *table, *col;
+    expect_keyword(p, "references");
+    table = graph_public_name(p, 1);
+    col = graph_column(p);
+    if (p->status == DB_OK) {
+        strcpy(rel, table);
+        strcpy(key, col);
+    }
+}
+
+static void graph_label(parser_t *p, char *label, const char *table)
+{
+    const char *name;
+    name = take_keyword(p, "label") ? identifier(p) : table;
+    if (p->status == DB_OK) {
+        if (name[0] == '.') parse_fail(p, DB_SYNTAX, "invalid property graph label");
+        else strcpy(label, name);
+    }
+}
+
+/* Only simple backing columns, optionally renamed. Expressions and
+ * implicit ALL COLUMNS are deliberately not part of this grammar. */
+static void graph_properties(parser_t *p, db_graph_properties_t **out)
+{
+    db_graph_properties_t *fields;
+    const char *column, *name;
+    if (!take_keyword(p, "properties")) return;
+    fields = (db_graph_properties_t *)db_arena_alloc(p->stmt, sizeof(*fields));
+    if (!fields) { p->status = db_alloc_error(p->stmt->db); return; }
+    fields->count = 0;
+    *out = fields;
+    expect(p, TK_LPAREN);
+    do {
+        if (p->status != DB_OK) return;
+        if (fields->count == DB_GRAPH_PROPERTY_LIMIT) {
+            parse_fail(p, DB_LIMIT, "too many graph properties in one mapping");
+            return;
+        }
+        column = identifier(p);
+        name = take_keyword(p, "as") ? identifier(p) : column;
+        if (p->status != DB_OK) return;
+        strcpy(fields->items[fields->count].column, column);
+        strcpy(fields->items[fields->count++].name, name);
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    } while (p->status == DB_OK);
+    expect(p, TK_RPAREN);
+}
+
+static void graph_vertex_table(parser_t *p, db_graph_vertex_def_t *v)
+{
+    const char *name;
+    name = graph_public_name(p, 1);
+    if (p->status == DB_OK) strcpy(v->table, name);
+    expect_keyword(p, "key");
+    name = graph_column(p);
+    if (p->status == DB_OK) strcpy(v->id, name);
+    graph_label(p, v->label, v->table);
+    graph_properties(p, &v->properties);
+}
+
+static void graph_edge_table(parser_t *p, db_graph_edge_def_t *e)
+{
+    const char *name;
+    name = graph_public_name(p, 1);
+    if (p->status == DB_OK) strcpy(e->table, name);
+    expect_keyword(p, "key");
+    name = graph_column(p);
+    if (p->status == DB_OK) strcpy(e->id, name);
+    expect_keyword(p, "source");
+    expect_keyword(p, "key");
+    name = graph_column(p);
+    if (p->status == DB_OK) strcpy(e->src, name);
+    graph_reference(p, e->src_table, e->src_id);
+    expect_keyword(p, "destination");
+    expect_keyword(p, "key");
+    name = graph_column(p);
+    if (p->status == DB_OK) strcpy(e->dst, name);
+    graph_reference(p, e->dst_table, e->dst_id);
+    graph_label(p, e->label, e->table);
+    graph_properties(p, &e->properties);
+}
+
+static void property_graph_statement(parser_t *p, int creating)
+{
+    db_graph_spec_t *g;
+    p->stmt->kind = ST_PROPERTY_GRAPH;
+    expect_keyword(p, "graph");
+    p->stmt->table_name = graph_public_name(p, 0);
+    if (p->status != DB_OK) return;
+    if (!creating) {
+        take_keyword(p, "restrict");
+        return;
+    }
+    g = (db_graph_spec_t *)db_arena_alloc(p->stmt, sizeof(*g));
+    if (!g) {
+        p->status = db_alloc_error(p->stmt->db);
+        return;
+    }
+    memset(g, 0, sizeof(*g));
+    p->stmt->graph_definition = g;
+    expect_keyword(p, "vertex");
+    expect_keyword(p, "tables");
+    expect(p, TK_LPAREN);
+    do {
+        if (p->status != DB_OK) return;
+        if (g->vertices == DB_GRAPH_MAPPINGS) {
+            parse_fail(p, DB_LIMIT, "too many property graph vertex tables"); return;
+        }
+        graph_vertex_table(p, &g->vertex[g->vertices++]);
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    } while (p->status == DB_OK);
+    expect(p, TK_RPAREN);
+    expect_keyword(p, "edge");
+    expect_keyword(p, "tables");
+    expect(p, TK_LPAREN);
+    do {
+        if (p->status != DB_OK) return;
+        if (g->edges == DB_GRAPH_MAPPINGS) {
+            parse_fail(p, DB_LIMIT, "too many property graph edge tables"); return;
+        }
+        graph_edge_table(p, &g->edge[g->edges++]);
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    } while (p->status == DB_OK);
+    expect(p, TK_RPAREN);
+}
+
 db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
 {
     parser_t p;
@@ -20855,7 +21474,8 @@ static void parse_statement(parser_t *pp)
              (followed_by(&p, TK_END, "publication") || followed_by(&p, TK_END, "subscription")))
         logical_statement(&p);
     else if (!stmt->explain_only && take_keyword(&p, "drop")) {
-        if (take_keyword(&p, "policy")) policy_statement(&p, 3);
+        if (take_keyword(&p, "property")) property_graph_statement(&p, 0);
+        else if (take_keyword(&p, "policy")) policy_statement(&p, 3);
         else if (keyword(&p, "foreign") && followed_by(&p, TK_END, "data")) {
             advance(&p);
             advance(&p);
@@ -21150,7 +21770,8 @@ static void parse_statement(parser_t *pp)
                 expect_keyword(&p, "view");
                 if (p.status == DB_OK) create_view(&p, recursive);
             }
-        } else if (take_keyword(&p, "view")) create_view(&p, 0);
+        } else if (take_keyword(&p, "property")) property_graph_statement(&p, 1);
+        else if (take_keyword(&p, "view")) create_view(&p, 0);
         else if (take_keyword(&p, "materialized")) {
             expect_keyword(&p, "view");
             if (p.status == DB_OK) matview_statement(&p, 1);

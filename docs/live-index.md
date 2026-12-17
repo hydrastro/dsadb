@@ -169,6 +169,49 @@ across a batch.
   uncertain I/O result, close and inspect the recovered database before
   retrying. The index is disposable. Keep normal backups of the live store.
 
+## Expression indexes and row-layout changes
+
+Expression indexes and partial UNIQUE indexes use stored generated
+columns. An immutable indexed snapshot or a compacted live base can be
+read with `--paged` after those columns have been written into the
+base image. The paged reader does not claim a specialized expression
+lookup: a filter on the expression can use a scan, while ordinary
+indexed paths remain eligible. The resident writer maintains the index
+and its generated keys.
+
+A paged reader can replay a column add or drop, including the hidden
+column of an expression index, when the target has no physical row
+slots. For example, an empty table or a table just truncated in the
+resident writer can take this path. Its stable ID high-water mark is
+preserved, and subsequent inserts in the log use the new layout.
+Unrelated tables stay paged. Deleting all rows without truncating or
+compacting is different: old physical slots remain.
+
+An ordinary column's literal `SET DEFAULT` or `DROP DEFAULT` can be
+replayed without changing any row decoder or historical value. A paged
+writer allowed by the rest of the catalog sees the new default for
+future assignments without compaction. Clock, sequence and inherited
+domain defaults are outside this replay subset.
+
+For a layout change with old slots still present, the paged reader
+returns `UNSUPPORTED` (`0A000`), rather than omitting an index or
+reporting a corrupt store. WAL I/O failures or checksum errors retain
+their own status. Close readers and use the resident connection for
+repair-free recovery and, if you need paged reads, a new compacted base:
+
+```sh
+dsadb --database DIR --vacuum-indexed
+dsadb --database DIR --paged --integrity-check
+```
+
+A rebuild of only the index does not absorb the WAL tail. Resident
+compaction needs memory for the resident working set; the subsequent
+paged reader does not. A replayed empty-table layout is read-only
+until resident compaction. Expression-indexed catalogs still require a
+resident writer. A live paged reader cannot run concurrently with that
+writer; use an exported snapshot if you need an independent old view.
+No disk format change is required.
+
 ## Limits and measurement
 
 The read-only handle can [share a store with one paged writer](live-views.md).

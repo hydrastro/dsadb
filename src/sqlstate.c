@@ -178,6 +178,7 @@ static const char *defaults(db_status_t code)
     case DB_IO: case DB_IO_UNCERTAIN: return "58030";
     case DB_CORRUPT: case DB_FORMAT: return "XX001";
     case DB_DENIED: return "42501";
+    case DB_UNSUPPORTED: return "0A000";
     default: return "XX000";
     }
 }

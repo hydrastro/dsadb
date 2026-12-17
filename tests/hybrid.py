@@ -235,6 +235,80 @@ def intersection():
     db.close()
 
 
+def narrow_spatial_probe():
+    db = connect()
+    db.execute(SCHEMA)
+    rows = {i: (1, i, 'bike' if i%7 else 'van',
+                (10,42) if i%3 == 0 else (12,42), [float(i%3),0.,0.])
+            for i in range(1,513)}
+    rows[2] = (1,2,'bike',None,[0.,0.,0.])
+    rows[3] = (1,3,'bike',(15,42),None)
+    insert(db, rows)
+    for sql in [PRICE,TEXT,SPACE]:
+        db.execute(sql)
+    # A shorter LIMIT is not a bound on how many rows the filter must
+    # consider. The early slots contain NULL, a boundary point and ties.
+    narrow = ([0.,0.,0.],1,16,'bike',4,1)
+    broad = ([0.,0.,0.],1,40,'bike',4,1)
+    ready = "SELECT rtree_built FROM dsadb_indexes WHERE indexname='sites'"
+    assert db.execute('SHOW hybrid_spatial_recheck_rows') == [('0',)]
+    db.execute('SET hybrid_spatial_recheck_rows=16')
+    compare(db, rows, narrow)
+    stats = db.search_stats
+    assert stats['range_used'] and stats['candidates'] == 16, stats
+    assert not stats['spatial_used'] and not stats['spatial_builds'], stats
+    assert db.execute(ready) == [(False,)]
+    # Threshold and bound values are read on each execution of cached SQL.
+    db.execute('BEGIN')
+    db.execute('SET LOCAL hybrid_spatial_recheck_rows=15')
+    got = db.execute(SEARCH, narrow)
+    assert got == expected(rows, *narrow)
+    stats = db.search_stats
+    assert stats['spatial_used'] and stats['spatial_builds'] == 1, stats
+    db.execute('ROLLBACK')
+    assert db.execute(SEARCH, narrow) == got
+    assert not db.search_stats['spatial_used']
+    compare(db, rows, broad)
+    assert db.search_stats['spatial_used']
+    # Preserve the committed index view and uncommitted changes when
+    # the planner switches paths, including after a nested rollback.
+    db.execute('BEGIN')
+    db.execute('SAVEPOINT before_edit')
+    db.execute("UPDATE products SET site='POINT(11 41)' WHERE id=2")
+    local = rows | {2: (1,2,'bike',(11,41),[0.,0.,0.])}
+    compare(db, local, narrow)
+    assert not db.search_stats['spatial_used']
+    compare(db, local, broad)
+    assert db.search_stats['spatial_used']
+    db.execute('ROLLBACK TO before_edit')
+    compare(db, rows, narrow)
+    compare(db, rows, broad)
+    db.execute('ROLLBACK')
+    # No prior list: a spatial-only path is still eligible. Dropping
+    # the price index can leave a text list that stands on its own.
+    db.execute("DROP INDEX price_ix")
+    assert db.execute("SELECT id FROM products WHERE ST_Within(ST_GeomFromText(site,4326), "
+                      "ST_MakeEnvelope(10,40,20,50,4326)) ORDER BY id+0 LIMIT 2") == [(1,),(3,)]
+    assert db.search_stats['spatial_used']
+    rare = (1,2,3,4,5,6)
+    db.execute("UPDATE products SET body='rare' WHERE id<=6")
+    rows = rows | {i: rows[i][:2] + ('rare',) + rows[i][3:] for i in rare}
+    compare(db, rows, ([0.,0.,0.],1,200,'rare',4,1))
+    stats = db.search_stats
+    assert stats['text_used'] and not stats['spatial_used'] and stats['candidates'] == 6, stats
+    compare(db, rows, ([0.,0.,0.],1,200,'absent',4,1))
+    stats = db.search_stats
+    assert stats['text_used'] and not stats['spatial_used'] and stats['candidates'] == 0, stats
+    try:
+        db.execute('SET hybrid_spatial_recheck_rows=65')
+    except dsadb.Error:
+        pass
+    else:
+        raise AssertionError('spatial recheck cap exceeded')
+    db.integrity_check()
+    db.close()
+
+
 def churn():
     rng = random.Random(77)
     db = connect()
@@ -286,6 +360,7 @@ def churn():
 churn()
 indexes()
 intersection()
+narrow_spatial_probe()
 fixed()
 randomized()
 print('hybrid: %d ordered comparisons passed' % checks)

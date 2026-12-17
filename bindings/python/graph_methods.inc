@@ -2,7 +2,7 @@
 
 enum api_kind { API_LABELS, API_SIZES, API_COUNT, API_CONNECTED, API_PATHS, API_COSTS, API_FROM,
                 API_NEAREST, API_NEAREST_PATHS, API_TWO, API_TWO_PATHS, API_COMPARE, API_COMPARE_PATHS,
-                API_COMPARE_TWO, API_COMPARE_TWO_PATHS, API_RISK };
+                API_COMPARE_TWO, API_COMPARE_TWO_PATHS, API_RISK, API_TOPOLOGY };
 
 typedef struct api_query {
     PyObject *sql, *params, *closed;
@@ -225,6 +225,49 @@ static PyObject *api_risk_rows(const db_graph_risk_t *risk)
                          (Py_ssize_t)risk->protected_before, (unsigned long long)risk->work, rows);
 }
 
+static PyObject *api_topology_rows(const db_graph_topology_t *top)
+{
+    size_t i;
+    PyObject *layers, *blocked, *cycle = NULL, *list, *v;
+    layers = PyList_New((Py_ssize_t)top->layers);
+    blocked = layers ? PyList_New(0) : NULL;
+    if (!blocked) goto failure;
+    for (i = 0; i < top->layers; ++i) {
+        list = PyList_New(0);
+        if (!list) goto failure;
+        PyList_SET_ITEM(layers, (Py_ssize_t)i, list);
+    }
+    for (i = 0; i < top->count; ++i) {
+        const db_graph_layer_t *row = top->rows+i;
+        int rc;
+        list = row->layer == DB_GRAPH_UNREACHABLE ? blocked :
+               PyList_GET_ITEM(layers, (Py_ssize_t)row->layer);
+        v = PyLong_FromLong(row->vertex);
+        if (!v) goto failure;
+        rc = PyList_Append(list, v);
+        Py_DECREF(v);
+        if (rc < 0) goto failure;
+    }
+    if (top->cycle_count) {
+        cycle = PyTuple_New((Py_ssize_t)top->cycle_count);
+        if (!cycle) goto failure;
+        for (i = 0; i < top->cycle_count; ++i) {
+            v = PyLong_FromLong(top->cycle[i]);
+            if (!v) goto failure;
+            PyTuple_SET_ITEM(cycle, (Py_ssize_t)i, v);
+        }
+    } else {
+        cycle = Py_None;
+        Py_INCREF(cycle);
+    }
+    return Py_BuildValue("(NNN)", layers, blocked, cycle);
+failure:
+    Py_XDECREF(cycle);
+    Py_XDECREF(blocked);
+    Py_XDECREF(layers);
+    return NULL;
+}
+
 /* Finish all user iteration before borrowing the cached plan. One stale
  * schema/role retry. A failed native query never falls back to another read. */
 static PyObject *api_run(Connection *c, api_query_t *q, PyObject *input)
@@ -234,6 +277,7 @@ static PyObject *api_run(Connection *c, api_query_t *q, PyObject *input)
     db_status_t status;
     db_graph_partition_t part = {0};
     db_graph_risk_t risk = {0};
+    db_graph_topology_t topology = {0};
     db_graph_nearest_t nearest = {0}, before = {0};
     db_graph_route_t *routes = NULL;
     db_graph_cost_row_t *rows = NULL;
@@ -270,7 +314,9 @@ static PyObject *api_run(Connection *c, api_query_t *q, PyObject *input)
         for (i = 0; i < n; ++i)
             if (bind_one(s, i+1, PyTuple_GET_ITEM(params, (Py_ssize_t)i), c->db) < 0) break;
         if (i != n) break;
-        if (q->kind == API_RISK)
+        if (q->kind == API_TOPOLOGY)
+            status = db_graph_topology_run(s, q->max_rows, q->options.closures, &topology);
+        else if (q->kind == API_RISK)
             status = db_graph_closure_impacts(s, q->sources, q->source_count, q->targets, q->target_count,
                                               &q->options, q->max_candidates, q->max_work, &risk);
         else if (compare && two)
@@ -292,7 +338,10 @@ static PyObject *api_run(Connection *c, api_query_t *q, PyObject *input)
         else status = db_graph_partition_filtered(s, q->mode, q->max_rows, q->options.closures, &part);
         if (status == DB_OK) {
             c->changes = 0;
-            if (q->kind == API_RISK) {
+            if (q->kind == API_TOPOLOGY) {
+                answer = api_topology_rows(&topology);
+                db_graph_topology_free(c->db, &topology);
+            } else if (q->kind == API_RISK) {
                 answer = api_risk_rows(&risk);
                 db_graph_risk_free(c->db, &risk);
             } else if (compare || two || q->kind == API_NEAREST || q->kind == API_NEAREST_PATHS) {
@@ -334,6 +383,19 @@ done:
 
 static PyObject *api_dispatch(Connection *c, api_query_t *q, PyObject *input, PyObject *sources,
                               PyObject *targets, PyObject *source_limit, PyObject *target_limit);
+
+static PyObject *api_graph_topology(Connection *c, PyObject *args, PyObject *kwargs)
+{
+    static char *names[] = {"sql", "params", "max_rows", "closures", NULL};
+    PyObject *limit = Py_None;
+    api_query_t q = {0};
+    q.kind = API_TOPOLOGY;
+    q.params = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "U|OOO:graph_topology", names,
+                                     &q.sql, &q.params, &limit, &q.closed)) return NULL;
+    if (api_limit(limit, &q.max_rows) < 0) return NULL;
+    return api_dispatch(c, &q, NULL, NULL, NULL, NULL, NULL);
+}
 
 static PyObject *api_components(Connection *c, PyObject *args, PyObject *kwargs, enum api_kind kind)
 {

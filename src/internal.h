@@ -199,6 +199,9 @@ db_status_t db_prepare_sql(db_t *db, const char *sql, db_stmt_t **out);
 /* Internal: the (Y, X) argument pair of a binary set function, as two
  * DOUBLE values. It never reaches result vectors or storage. */
 #define DB_PAIR 30
+/* Internal: validated, counted JSON bytes, used only inside a constructor.
+ * FORMAT JSON creates a fragment for its immediate parent; never stored. */
+#define DB_JSON_FRAGMENT 29
 #define DB_LAST_DAY 3652058L
 #define DB_PRECISION 38
 #define DB_LAST_TYPE DB_TIMESTAMP_TZ
@@ -353,6 +356,7 @@ typedef struct db_unique {
     size_t columns[DB_MAX_COLUMNS];
     int nulls_not_distinct;
     int index;                     /* Made by CREATE UNIQUE INDEX, not a constraint. */
+    int separate_wal;              /* Not in an earlier CREATE; written by its own journal entry. */
     int primary;                   /* The PRIMARY KEY, unless one INTEGER column (primary). */
     int overlaps;                  /* WITHOUT OVERLAPS the table's period: no map, checked after writes. */
     db_map_t map;
@@ -403,6 +407,7 @@ typedef struct db_index {
 typedef struct db_check {
     char *name;
     char *text;
+    int separate_wal;              /* ALTER added it after the table's CREATE. */
 } db_check_t;
 /* A CHECK constraint ... NOT ENFORCED (F492) keeps its condition after this
  * comment: compiled, stored and shown, but never evaluated. */
@@ -575,6 +580,7 @@ typedef struct db_foreign_key {
     size_t parent_columns[DB_MAX_COLUMNS];
     int on_delete, on_update, match_full;
     int deferrable, initially_deferred;
+    int separate_wal;              /* ALTER added it after the table's CREATE. */
     unsigned long mode_serial;     /* SET CONSTRAINTS in transaction number mode_serial: */
     int mode_deferred;             /* ... DEFERRED (1) or IMMEDIATE (0). */
 } db_foreign_key_t;
@@ -823,8 +829,32 @@ typedef enum db_op {
     OP_PAIR,                       /* Binary set function arguments (Y, X). */
     OP_NEXTVAL, OP_CURRVAL, OP_SETVAL,
     OP_SUBQUERY,
-    OP_GROUPING                    /* Constant bit mask, fixed after grouping is bound. */
+    OP_GROUPING,                   /* Constant bit mask, fixed after grouping is bound. */
+    OP_JSON_VALUE, OP_JSON_EXISTS, OP_JSON_QUERY, OP_IS_JSON, OP_JSON_ARRAY,
+    OP_JSON_OBJECT, OP_JSON_FORMAT, OP_JSON_SERIALIZE /* Text JSON operations. */
 } db_op_t;
+
+#define DB_JSON_ERROR 1
+#define DB_JSON_EMPTY 2
+#define DB_JSON_TRUE_ERROR 4
+#define DB_JSON_UNKNOWN_ERROR 8
+#define DB_JSON_WRAP 16
+#define DB_JSON_WRAP_CONDITIONAL 32
+#define DB_JSON_ARRAY_ERROR 64
+#define DB_JSON_OBJECT_ERROR 128
+#define DB_JSON_ARRAY_EMPTY 256
+#define DB_JSON_OBJECT_EMPTY 512
+#define DB_JSON_OP(op) ((op) >= OP_JSON_VALUE && (op) <= OP_JSON_SERIALIZE)
+/* Constructor options in value.zone. */
+#define DB_JSON_KEEP_NULLS 1
+#define DB_JSON_UNIQUE_NAMES 2
+
+/* OP_IS_JSON uses its own policy flags in value.zone. VALUE is zero. */
+#define DB_JSON_TEST_KIND 3
+#define DB_JSON_TEST_SCALAR 1
+#define DB_JSON_TEST_ARRAY 2
+#define DB_JSON_TEST_OBJECT 3
+#define DB_JSON_TEST_UNIQUE 4
 
 typedef enum db_time_unit {
     UNIT_YEAR, UNIT_QUARTER, UNIT_MONTH, UNIT_WEEK, UNIT_DAY, UNIT_HOUR, UNIT_MINUTE,
@@ -1586,7 +1616,8 @@ typedef enum db_kind {
     ST_PREPARE_TRANSACTION,        /* PREPARE TRANSACTION 'gid' (twophase.c). */
     ST_COMMIT_PREPARED,            /* COMMIT PREPARED 'gid'. */
     ST_ROLLBACK_PREPARED,          /* ROLLBACK PREPARED 'gid'. */
-    ST_LOGICAL                     /* CREATE, ALTER, DROP PUBLICATION or SUBSCRIPTION (logical.c); gid holds it. */
+    ST_LOGICAL,                    /* CREATE, ALTER, DROP PUBLICATION or SUBSCRIPTION (logical.c); gid holds it. */
+    ST_PROPERTY_GRAPH              /* CREATE or DROP PROPERTY GRAPH (graph_catalog.c). */
 } db_kind_t;
 
 /* Privileges (SQL:2023 12.3): what GRANT names, as bits. */
@@ -1767,6 +1798,7 @@ enum {
     DB_SETTING_PAGED_SECONDARY,
     DB_SETTING_SPATIAL_DELTA_LIMIT,
     DB_SETTING_HYBRID_PROBE_LIMIT,
+    DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -1857,6 +1889,8 @@ struct db {
     struct ds_page_store *read_store;
     struct db_paged_writer *writer;
     struct db_isnap *live_index;     /* Derived tree during compaction or paged replay. */
+    int paged_layout_changed;       /* Replayed an empty table's physical layout; read only. */
+    int paged_layout_rules;         /* Preparing (not running) an empty table's UPDATE rules. */
     /* Decoded blocks of page-backed tables, newest first, charged to the
      * budget and kept below a quarter of the memory limit when unpinned. */
     struct db_disk_block *block_newest, *block_oldest;
@@ -2067,6 +2101,7 @@ struct db {
     size_t foreign_keys;            /* Constraints held by tables, live or dropped. */
     size_t peak;
     size_t statements;
+    size_t vector_indexes;          /* Live native vector projections pin this handle. */
     size_t readers;
     db_progress_fn progress;
     void *progress_user;
@@ -2178,10 +2213,12 @@ struct db_stmt {
     size_t case_depth, case_capacity;
     size_t case_operand;           /* While compiling: the code of the extended CASE's operand. */
     ds_vec_t parameters;           /* db_parameter_t */
+    struct db_graph_match *graph_matches; /* Arena: exact one-hop GRAPH_TABLE bindings. */
     char *savepoint_name;
     char *gid;                     /* PREPARE TRANSACTION, COMMIT and ROLLBACK PREPARED: the identifier. */
     char *table_name;
     char *old_column, *new_name;
+    struct db_graph_spec *graph_definition; /* CREATE PROPERTY GRAPH; NULL for DROP. */
     int if_exists, restart_identity;
     db_table_t *table;
     char *alias;
@@ -2687,10 +2724,13 @@ db_status_t db_foreign_ddl(db_t *db, const char *key, db_sql_text_t *b);
  * inline, its indexes after it. */
 #define DB_DDL_TABLE 1
 #define DB_DDL_FOREIGN_KEYS 2
-#define DB_DDL_INDEXES 4
-#define DB_DDL_ALL 7
+#define DB_DDL_INDEXES 4           /* Ordinary stored-column indexes. */
+#define DB_DDL_EXPRESSION_INDEXES 8
+#define DB_DDL_ALL 15
 db_status_t db_table_ddl_parts(db_t *db, const char *key, const db_table_t *t, db_sql_text_t *b, int parts);
 db_status_t db_table_foreign_keys(db_t *db, const char *key, const db_table_t *t, db_sql_text_t *b);
+int db_check_has_plain_index(const db_table_t *t, const char *name);
+db_status_t db_table_late_checks(db_t *db, const char *key, const db_table_t *t, db_sql_text_t *b);
 void db_sql_column_type(db_sql_text_t *b, const db_column_t *c);
 db_status_t db_sql_literal(db_t *db, db_sql_text_t *b, const db_column_t *c, const db_value_t *v);
 db_status_t db_partition_show(db_t *db, const char *key, db_sql_text_t *b, int *found);
@@ -2698,6 +2738,7 @@ db_status_t db_partition_show(db_t *db, const char *key, db_sql_text_t *b, int *
 db_status_t db_table_ddl(db_t *db, const char *key, const db_table_t *t, db_sql_text_t *b);
 void db_sql_put(db_sql_text_t *b, const char *text);
 void db_sql_quoted(db_sql_text_t *b, const char *text, char quote);
+void db_sql_text_literal(db_sql_text_t *b, const char *text, size_t size);
 void db_sql_qualified(db_sql_text_t *b, const char *key);
 db_status_t db_sql_run(db_t *db, const char *sql, int internal,
                        db_status_t (*row)(db_t *, const db_batch_t *, size_t, void *), void *user);
@@ -2951,7 +2992,7 @@ void db_finish_constraint(db_t *db, db_change_t *change, int commit);
 db_status_t db_replay_constraint(db_t *db, db_table_t *t, int kind, const char *name, const char *text,
                                  const char *parent, const size_t *columns, const size_t *parent_columns,
                                  size_t count, int flags, const db_index_options_t *options);
-db_status_t db_replay_drop_constraint(db_t *db, db_table_t *t, const char *name);
+db_status_t db_replay_drop_constraint(db_t *db, db_table_t *t, int kind, const char *name);
 db_status_t db_unique_fill(db_t *db, db_table_t *t, db_unique_t *u);
 void db_unique_free(db_t *db, db_unique_t *u);
 void db_foreign_key_free(db_t *db, db_foreign_key_t *fk);
@@ -3750,6 +3791,8 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **row);
 void db_reader_close(db_t *db);
 void db_close_best(db_stmt_t *s);
 void *db_text_alloc(db_stmt_t *s, size_t size);
+db_status_t db_json_function(db_stmt_t *s, const db_instruction_t *ins,
+                            const db_value_t *args, db_value_t *out);
 db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 db_status_t db_setting_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 db_status_t db_scalar(db_stmt_t *s, const db_instruction_t *ins,

@@ -18,6 +18,7 @@ from ranges import engine
 NOW = "2040-01-01 00:00:00"
 GET = f"SELECT v FROM t WHERE k=? AND (e IS NULL OR e>TIMESTAMP '{NOW}')"
 READS = ("Cached SQL", "Map get", "Map get_many")
+SWEEPS = ("Sweep", "Sweep band", "Sweep page")
 
 
 def setup(dsadb, path, n):
@@ -35,11 +36,12 @@ def measure(dsadb, path, mode, method, keys, args):
     chunks = [keys[i:i+args.batch] for i in range(0,len(keys),args.batch)]
     want = [dsadb.MISSING if k > args.rows or k%4==0 else None if k%13==0 else k for k in keys]
     count = min(args.sweep,args.rows//4)
-    sweep = method=="Sweep"
+    sweep = method in SWEEPS
     with dsadb.connect(live=path,paged_write=mode=="paged") as db:
         db.set_clock(NOW)
         m = db.kv("t","k","v",expiry="e") if method!="Cached SQL" else None
         for i in range(args.repeat+1):
+            visited = None
             if sweep:
                 db.execute("BEGIN")
             before = db.indexed_stats if mode=="paged" else {}
@@ -50,8 +52,12 @@ def measure(dsadb, path, mode, method, keys, args):
                 got = [m.get(k) for k in keys]
             elif method=="Map get_many":
                 got = [m.get_many(chunk) for chunk in chunks]
-            else:
+            elif method=="Sweep":
                 got = m.sweep(limit=count)
+            elif method=="Sweep band":
+                got = m.sweep_range(1,4*count,limit=count)
+            else:
+                visited, got, continuation = m.sweep_page(1,args.rows,limit=4*count)
             ns = perf_counter_ns()-start
             after = db.indexed_stats if mode=="paged" else {}
             if method=="Cached SQL":
@@ -61,6 +67,9 @@ def measure(dsadb, path, mode, method, keys, args):
             if sweep:
                 if got!=count or db.changes!=count:
                     raise RuntimeError("incorrect sweep size")
+                if method=="Sweep page" and (visited!=4*count or
+                                             continuation!=(4*count if 4*count<args.rows else None)):
+                    raise RuntimeError("incorrect sweep page bounds")
                 remaining = db.execute("SELECT k FROM t ORDER BY k")
                 if remaining != [(k,) for k in range(1,args.rows+1) if k%4 or k>4*count]:
                     raise RuntimeError("incorrect deadline tie order")
@@ -69,7 +78,7 @@ def measure(dsadb, path, mode, method, keys, args):
                 raise RuntimeError(f"visibility mismatch in {mode} {method}")
             del got
             if i:
-                yield dict(mode=mode,method=method,repeat=i,ns=ns,
+                yield dict(mode=mode,method=method,repeat=i,ns=ns,visited=visited,
                            operations=count if sweep else len(keys),
                            data_reads=after.get("data_reads",0)-before.get("data_reads",0),
                            index_reads=after.get("index_reads",0)-before.get("index_reads",0))
@@ -91,8 +100,12 @@ def report(folder, runs, meta):
             parts.append(f'<div class="label"><strong>{name}</strong><b>{elapsed:.3f} ms</b></div>'
                          f'<div class="track"><div style="width:{pct:.3f}%"></div></div>'
                          f'<small>{rate:,.0f} keys/s{reads}</small>')
-        parts.append(f'<p>Ordered sweep of {metric("Sweep","operations"):,} rows took '
-                     f'<strong>{metric("Sweep","ns")/1e6:.3f} ms</strong> inside a transaction.</p>')
+        for name in SWEEPS:
+            data = (f' · {metric(name,"data_reads"):,.0f} data page misses'
+                    f' · {metric(name,"index_reads"):,.0f} index page misses') if mode=="paged" else ""
+            visit = f' · {metric(name,"visited"):,} keys visited' if name=="Sweep page" else ""
+            parts.append(f'<p>{name}: {metric(name,"operations"):,} identical expired rows in '
+                         f'<strong>{metric(name,"ns")/1e6:.3f} ms</strong>{data}{visit}.</p>')
     links = []
     for name in ("samples.jsonl","manifest.json"):
         data = base64.b64encode((folder/name).read_bytes()).decode()
@@ -119,8 +132,12 @@ Every thirteenth value is NULL. Random keys also include misses beyond the table
 and pager within each batch. Elapsed time includes constructing Python results. Normalization
 and verification follow the timer. Pager misses can be served by the operating system cache.</p>
 <p>Sweeps select expired keys in deadline and primary key order and use a nested savepoint.
-Each run verifies all remaining keys and rolls back outside the timer. These times exclude durable
-commit, database setup and one warmup. They measure this build and machine.</p>
+All variants remove exactly the same rows. The unrestricted sweep discovers the prefix by
+deadline. The band starts with tighter bounds known to contain that prefix. The page uses the
+whole key range but caps the number of inspected keys at four times the expired-row target.
+Each run verifies all remaining keys
+and rolls back outside the timer. These times exclude durable commit, database setup and one warmup.
+They measure this build and machine.</p>
 <pre>nix run .#benchmark-expiry -- --rows {opts['rows']} --queries {opts['queries']} --batch {opts['batch']} --sweep {opts['sweep']} --repeat {opts['repeat']} --seed {opts['seed']}</pre>
 <p>{' '.join(links)}</p><details><summary>Build and host</summary>
 <pre>{html.escape(json.dumps(meta,indent=2))}</pre></details></html>"""
@@ -153,7 +170,7 @@ def main():
     with tempfile.TemporaryDirectory() as path, (folder/"samples.jsonl").open("x") as stream:
         setup(dsadb,path,args.rows)
         for mode in ("resident","paged"):
-            methods = [*READS,"Sweep"]
+            methods = [*READS,*SWEEPS]
             rng.shuffle(methods)
             for name in methods:
                 rows = list(measure(dsadb,path,mode,name,keys,args))

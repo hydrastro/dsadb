@@ -10,7 +10,7 @@ enum kv_plan {
     KV_READ, KV_PUT, KV_ADD, KV_UPDATE, KV_UPDATE_NULL, KV_DELETE,
     KV_REMOVE, KV_REMOVE_NULL, KV_BEGIN, KV_COMMIT, KV_ROLLBACK,
     KV_SAVEPOINT, KV_RELEASE, KV_REWIND, KV_FORWARD, KV_REVERSE, KV_ERASE,
-    KV_SETEX, KV_EXPIRE, KV_PERSIST, KV_DUE, KV_PURGE, KV_COUNT
+    KV_SETEX, KV_EXPIRE, KV_PERSIST, KV_DUE, KV_DUE_RANGE, KV_DUE_PAGE, KV_PURGE, KV_COUNT
 };
 
 struct db_kv {
@@ -81,7 +81,7 @@ static db_status_t kv_due_time(db_kv_t *m, long seconds, char deadline[32])
     return DB_OK;
 }
 
-static db_status_t kv_check(db_kv_t *m)
+static db_status_t kv_validate(db_kv_t *m)
 {
     db_stmt_t *read;
     db_status_t status;
@@ -93,7 +93,14 @@ static db_status_t kv_check(db_kv_t *m)
     if (read->table->detached || read->table_version != read->table->version ||
         m->policies != m->db->rls_serial)
         return db_fail(m->db, DB_STATE, 0, "table or policy changed, reopen key view");
-    return kv_clock(m);
+    return DB_OK;
+}
+
+static db_status_t kv_check(db_kv_t *m)
+{
+    db_status_t status;
+    status = kv_validate(m);
+    return status == DB_OK ? kv_clock(m) : status;
 }
 
 void db_kv_close(db_kv_t *m)
@@ -314,6 +321,14 @@ static db_status_t kv_prepare(db_kv_t *m, enum kv_plan op)
         case KV_DUE:
             sprintf(sql, "SELECT \"%s\" FROM \"%s\" WHERE \"%s\"<=? ORDER BY \"%s\",\"%s\" LIMIT ?", k,t,e,e,k);
             break;
+        case KV_DUE_RANGE:
+            sprintf(sql, "SELECT \"%s\" FROM \"%s\" WHERE \"%s\" BETWEEN ? AND ? AND \"%s\"<=? "
+                         "ORDER BY \"%s\",\"%s\" LIMIT ?", k,t,k,e,e,k);
+            break;
+        case KV_DUE_PAGE:
+            sprintf(sql, "SELECT \"%s\",\"%s\"<=? FROM \"%s\" WHERE \"%s\" BETWEEN ? AND ? "
+                         "ORDER BY \"%s\" LIMIT ?", k,e,t,k,k);
+            break;
         case KV_PURGE:
             sprintf(sql, "DELETE FROM \"%s\" WHERE \"%s\"=? AND \"%s\"<=?", t,k,e);
             break;
@@ -450,7 +465,10 @@ db_status_t db_kv_delete_range(db_kv_t *m, long low, long high, int reverse,
         return db_fail(m->db, DB_STATE, 0, "paged database is read-only");
     if (limit != DB_KV_ALL) {
         last = 0;
+        /* Use the same cutoff for the ordered prefix and guarded DELETE. */
+        m->frozen++;
         status = kv_window(m, low, high, reverse, NULL, limit, &n, &last);
+        m->frozen--;
         if (status != DB_OK || !n) return status;
         if (reverse) low = last;
         else high = last;
@@ -580,6 +598,51 @@ static db_status_t kv_controls(db_kv_t *m, int nested, db_stmt_t ***plans)
     return DB_OK;
 }
 
+typedef struct kv_atomic {
+    db_stmt_t **control;
+    size_t depth;
+    int nested;
+} kv_atomic_t;
+
+static db_status_t kv_atomic_begin(db_kv_t *m, kv_atomic_t *a)
+{
+    db_t *db;
+    db_status_t status;
+    db = m->db;
+    if (db->read_store && !db->writer)
+        return db_fail(db, DB_STATE, 0, "paged database is read-only");
+    a->nested = db->transaction;
+    a->depth = ds_vec_size(&db->savepoints);
+    status = kv_controls(m, a->nested, &a->control);
+    if (status != DB_OK) return status;
+    status = db_execute(a->control[0]);
+    db_reset(a->control[0]);
+    return status;
+}
+
+static db_status_t kv_atomic_end(db_kv_t *m, const kv_atomic_t *a, db_status_t status)
+{
+    db_t *db;
+    db_error_t error;
+    db = m->db;
+    if (status == DB_OK) {
+        status = db_execute(a->control[1]);
+        db_reset(a->control[1]);
+    }
+    if (status != DB_OK && db->transaction && !db->uncertain &&
+        (!a->nested || ds_vec_size(&db->savepoints) > a->depth)) {
+        /* Only the control handler is needed for undo. Bypass query
+         * cancellation and fresh allocations during error recovery. */
+        error = db->error;
+        db->memory_reserve++;
+        (void)db_control(a->control[2]);
+        if (a->nested) (void)db_control(a->control[1]);
+        db->memory_reserve--;
+        db->error = error;
+    }
+    return status;
+}
+
 static db_status_t kv_operation(db_kv_t *m, const db_kv_op_t *op, db_integer_hit_t *hit, int *changed)
 {
     db_status_t status;
@@ -625,27 +688,40 @@ static db_status_t kv_operation(db_kv_t *m, const db_kv_op_t *op, db_integer_hit
     }
 }
 
+static int kv_is_write(const db_kv_op_t *op)
+{
+    return op->action != DB_KV_GET && op->action != DB_KV_CHECK;
+}
+
+static db_status_t kv_report(db_kv_t *m, const db_kv_op_t *op, size_t i,
+                              db_kv_result_fn result, void *user)
+{
+    db_integer_hit_t hit;
+    int changed;
+    db_status_t status;
+    status = kv_operation(m, op, &hit, &changed);
+    if (status == DB_OK && result) {
+        status = result(user, i, hit, changed);
+        if (status != DB_OK)
+            status = db_fail(m->db, status < 0 ? status : DB_ERROR, 0, "key batch callback failed");
+    }
+    return status;
+}
+
 db_status_t db_kv_apply(db_kv_t *m, const db_kv_op_t *ops, size_t count,
                         db_kv_result_fn result, void *user, size_t *failed)
 {
     db_status_t status;
-    db_integer_hit_t hit;
-    db_stmt_t **control;
-    db_error_t error;
-    db_t *db;
-    size_t i, depth;
-    int nested, write, changed;
+    kv_atomic_t atomic;
+    size_t i;
+    int write;
     if (failed) *failed = count;
     if (!m || (count && !ops)) return DB_ERROR;
     status = kv_check(m);
     if (status != DB_OK || !count) return status;
-    db = m->db;
-    control = NULL;
-    nested = db->transaction;
-    depth = ds_vec_size(&db->savepoints);
     write = 0;
     for (i = 0; i < count; i++) {
-        if (ops[i].action != DB_KV_GET && ops[i].action != DB_KV_CHECK) {
+        if (kv_is_write(ops+i)) {
             write = 1;
             break;
         }
@@ -653,105 +729,237 @@ db_status_t db_kv_apply(db_kv_t *m, const db_kv_op_t *ops, size_t count,
     /* A read-only batch runs against one serialized handle, which may
      * itself be a pinned paged reader that cannot run control SQL. */
     if (write) {
-        if (db->read_store && !db->writer)
-            return db_fail(db, DB_STATE, 0, "paged database is read-only");
-        status = kv_controls(m, nested, &control);
-        if (status != DB_OK) return status;
-        status = db_execute(control[0]);
-        db_reset(control[0]);
+        status = kv_atomic_begin(m, &atomic);
         if (status != DB_OK) return status;
     }
     m->frozen++;
     for (i = 0; i < count; i++) {
-        status = kv_operation(m, ops+i, &hit, &changed);
-        if (status == DB_OK && result) {
-            status = result(user, i, hit, changed);
-            if (status != DB_OK) status = db_fail(db, status < 0 ? status : DB_ERROR, 0, "key batch callback failed");
-        }
+        status = kv_report(m, ops+i, i, result, user);
         if (status != DB_OK) {
             if (failed) *failed = i;
             break;
         }
     }
     m->frozen--;
-    if (!write) return status;
-    if (status == DB_OK) {
-        status = db_execute(control[1]);
-        db_reset(control[1]);
-    }
-    if (status != DB_OK && db->transaction && !db->uncertain &&
-        (!nested || ds_vec_size(&db->savepoints) > depth)) {
-        /* Only the control handler is needed for undo. Bypass query
-         * cancellation and fresh allocations during error recovery. */
-        error = db->error;
-        db->memory_reserve++;
-        (void)db_control(control[2]);
-        if (nested) (void)db_control(control[1]);
-        db->memory_reserve--;
-        db->error = error;
-    }
-    return status;
+    return write ? kv_atomic_end(m, &atomic, status) : status;
 }
 
-static db_status_t kv_count_purged(void *user, size_t index, db_integer_hit_t hit, int changed)
+db_status_t db_kv_apply_multi(db_t *db, const db_kv_multi_op_t *ops, size_t count,
+                              db_kv_result_fn result, void *user, size_t *failed)
 {
-    (void)index;
-    (void)hit;
-    if (changed) (*(size_t *)user)++;
-    return DB_OK;
+    db_kv_t *m;
+    db_status_t status;
+    kv_atomic_t atomic;
+    db_temporal_t utc;
+    db_value_t clock_value;
+    char now[32];
+    size_t i;
+    int write, timed;
+    if (failed) *failed = count;
+    if (!db || (count && !ops)) return DB_ERROR;
+    db_clear_error(db);
+    status = kv_owner(db);
+    if (status != DB_OK || !count) return status;
+    write = timed = 0;
+    for (i = 0; i < count; i++) {
+        m = ops[i].map;
+        if (!m || m->db != db)
+            status = db_fail(db, DB_STATE, 0, "all key views must belong to this database handle");
+        else
+            status = kv_validate(m);
+        if (status != DB_OK) {
+            if (failed) *failed = i;
+            return status;
+        }
+        if (m->expiry[0]) timed = 1;
+        if (kv_is_write(&ops[i].op)) write = 1;
+    }
+    if (timed) {
+        status = db_read_clock(db, &utc);
+        if (status != DB_OK) return status;
+        memset(now, 0, sizeof(now));
+        clock_value = db_temporal_part(DB_TIMESTAMP, utc);
+        db_format_temporal(&clock_value, now);
+    }
+    if (write) {
+        status = kv_atomic_begin(ops[0].map, &atomic);
+        if (status != DB_OK) return status;
+    }
+    for (i = 0; i < count; i++) {
+        m = ops[i].map;
+        if (timed && m->expiry[0]) {
+            m->utc = utc;
+            memcpy(m->now, now, sizeof(now));
+        }
+        m->frozen++;
+        status = kv_report(m, &ops[i].op, i, result, user);
+        m->frozen--;
+        if (status != DB_OK) {
+            if (failed) *failed = i;
+            break;
+        }
+    }
+    return write ? kv_atomic_end(ops[0].map, &atomic, status) : status;
 }
 
-/* Select a deterministic prefix, release the read cursor, then issue
- * guarded key deletes inside the existing batch transaction. This also
- * works on paged writers that cannot delete through a self-subquery. */
-db_status_t db_kv_sweep(db_kv_t *m, size_t limit, size_t *deleted)
+static int kv_integer_key(long key)
+{
+    return key >= DB_INTEGER_MIN && key <= DB_INTEGER_MAX;
+}
+
+static db_status_t kv_sweep_check(db_kv_t *m, long low, long high, size_t limit)
 {
     db_status_t status;
-    db_stmt_t *s;
-    const db_batch_t *batch;
-    ds_vec_t ops;
-    db_kv_op_t op;
-    size_t i, removed;
-    if (!deleted) return DB_ERROR;
-    *deleted = 0;
     status = kv_check(m);
     if (status != DB_OK) return status;
     if (!m->expiry[0]) return db_fail(m->db, DB_STATE, 0, "map has no expiry column");
     if (m->db->read_store && !m->db->writer)
         return db_fail(m->db, DB_STATE, 0, "paged database is read-only");
-    if (limit > (size_t)DB_INTEGER_MAX)
-        return db_fail(m->db, DB_RANGE, 0, "sweep limit out of bounds");
-    if (!limit) return DB_OK;
-    if (!m->plans[KV_DUE]) {
-        status = kv_prepare(m, KV_DUE);
+    if (!kv_integer_key(low) || !kv_integer_key(high) || limit > (size_t)DB_INTEGER_MAX)
+        return db_fail(m->db, DB_RANGE, 0, "sweep key range or limit out of bounds");
+    return DB_OK;
+}
+
+/* The deadline sweeps filter in SQL. The key page must retain live and
+ * permanent keys too so a sparse deadline distribution cannot widen
+ * the page. Return each row's expiry flag, not its payload or timestamp. */
+static db_status_t kv_sweep_collect(db_kv_t *m, enum kv_plan plan, long low, long high,
+                                  size_t limit, ds_vec_t *keys, size_t *visited, long *last)
+{
+    db_status_t status;
+    db_stmt_t *s;
+    const db_batch_t *batch;
+    const db_vector_t *due;
+    size_t i, key_parameter;
+    enum kv_plan other;
+    if (!m->plans[plan]) {
+        /* Alternating strategies should not retain three large plans. */
+        for (other = KV_DUE; other <= KV_DUE_PAGE; other++) {
+            if (m->plans[other]) {
+                db_finalize(m->plans[other]);
+                m->plans[other] = NULL;
+            }
+        }
+        status = kv_prepare(m, plan);
         if (status != DB_OK) return status;
     }
-    ds_vec_init(&ops, sizeof(op), &m->db->context);
-    memset(&op, 0, sizeof(op));
-    op.action = DB_KV_DELETE_EXPIRED;
-    s = m->plans[KV_DUE];
-    status = db_bind_timestamp(s, 1, kv_now(m));
-    if (status == DB_OK) status = db_bind_integer(s, 2, (long)limit);
+    s = m->plans[plan];
+    status = DB_OK;
+    if (plan != KV_DUE) {
+        key_parameter = plan == KV_DUE_RANGE ? 1 : 2;
+        status = db_bind_integer(s, key_parameter, low);
+        if (status == DB_OK) status = db_bind_integer(s, key_parameter + 1, high);
+    }
+    if (status == DB_OK) status = db_bind_timestamp(s, plan == KV_DUE_RANGE ? 3 : 1, kv_now(m));
+    if (status == DB_OK) status = db_bind_integer(s, plan == KV_DUE ? 2 : 4, (long)limit);
     if (status == DB_OK) status = db_execute(s);
+    *visited = 0;
     while (status == DB_OK) {
         status = db_next(s, &batch);
         if (status == DB_DONE) { status = DB_OK; break; }
         if (status != DB_ROW) break;
+        if (batch->row_count > limit - *visited) {
+            status = db_fail(m->db, DB_STATE, 0, "sweep exceeded its row limit");
+            break;
+        }
+        due = plan == KV_DUE_PAGE ? &batch->columns[1] : NULL;
         status = DB_OK;
         for (i = 0; i < batch->row_count; i++) {
-            op.key = batch->columns[0].integers[i];
-            if (ds_vec_push(&ops, &op) != DS_OK) { status = db_alloc_error(m->db); break; }
+            *last = batch->columns[0].integers[i];
+            if ((!due || (due->valid[i] && due->integers[i])) &&
+                ds_vec_push(keys, last) != DS_OK) {
+                status = db_alloc_error(m->db);
+                break;
+            }
         }
+        *visited += batch->row_count;
     }
     db_reset(s);
-    if (status == DB_OK && ds_vec_size(&ops)) {
-        m->frozen++;
-        removed = 0;
-        status = db_kv_apply(m, (const db_kv_op_t *)ds_vec_data(&ops), ds_vec_size(&ops),
-                             kv_count_purged, &removed, NULL);
-        m->frozen--;
-        if (status == DB_OK) *deleted = removed;
-    }
-    ds_vec_destroy(&ops);
     return status;
+}
+
+/* Release the read cursor before taking the write savepoint. Both
+ * passes use the clock captured by the public entry point. */
+static db_status_t kv_sweep_write(db_kv_t *m, ds_vec_t *keys, size_t *deleted)
+{
+    kv_atomic_t atomic;
+    const long *candidate;
+    db_status_t status;
+    size_t i, removed;
+    int changed;
+    if (!ds_vec_size(keys)) return DB_OK;
+    status = kv_atomic_begin(m, &atomic);
+    if (status != DB_OK) return status;
+    candidate = (const long *)ds_vec_data(keys);
+    m->frozen++;
+    removed = 0;
+    for (i = 0; i < ds_vec_size(keys); i++) {
+        status = kv_write(m, KV_PURGE, candidate[i], NULL, 0, &changed);
+        if (status != DB_OK) break;
+        if (changed) removed++;
+    }
+    m->frozen--;
+    status = kv_atomic_end(m, &atomic, status);
+    if (status == DB_OK) *deleted = removed;
+    return status;
+}
+
+static db_status_t kv_sweep(db_kv_t *m, enum kv_plan plan, long low, long high, size_t limit,
+                           size_t *visited, size_t *deleted, long *last)
+{
+    ds_vec_t keys;
+    db_status_t status;
+    ds_vec_init(&keys, sizeof(long), &m->db->context);
+    status = kv_sweep_collect(m, plan, low, high, limit, &keys, visited, last);
+    if (status == DB_OK) status = kv_sweep_write(m, &keys, deleted);
+    ds_vec_destroy(&keys);
+    return status;
+}
+
+db_status_t db_kv_sweep_range(db_kv_t *m, long low, long high,
+                              size_t limit, size_t *deleted)
+{
+    enum kv_plan plan;
+    db_status_t status;
+    size_t visited;
+    long last;
+    if (!deleted) return DB_ERROR;
+    *deleted = 0;
+    status = kv_sweep_check(m, low, high, limit);
+    if (status != DB_OK || low > high || !limit) return status;
+    plan = low == DB_INTEGER_MIN && high == DB_INTEGER_MAX ? KV_DUE : KV_DUE_RANGE;
+    return kv_sweep(m, plan, low, high, limit, &visited, deleted, &last);
+}
+
+db_status_t db_kv_sweep(db_kv_t *m, size_t limit, size_t *deleted)
+{
+    return db_kv_sweep_range(m, DB_INTEGER_MIN, DB_INTEGER_MAX, limit, deleted);
+}
+
+db_status_t db_kv_sweep_page(db_kv_t *m, long low, long high, const long *after,
+                             size_t limit, db_kv_sweep_page_t *out)
+{
+    db_status_t status;
+    size_t visited, deleted;
+    long cursor, last;
+    if (!out) return DB_ERROR;
+    cursor = after ? *after : 0; /* Permit &out->next_after as input. */
+    memset(out, 0, sizeof(*out));
+    status = kv_sweep_check(m, low, high, limit);
+    if (status != DB_OK) return status;
+    if (after && !kv_integer_key(cursor))
+        return db_fail(m->db, DB_RANGE, 0, "sweep continuation key out of bounds");
+    if (!limit || low > high || (after && cursor >= high)) return DB_OK;
+    if (after && cursor >= low) low = cursor + 1;
+    deleted = 0;
+    last = 0;
+    status = kv_sweep(m, KV_DUE_PAGE, low, high, limit, &visited, &deleted, &last);
+    if (status != DB_OK) return status;
+    out->visited = visited;
+    out->deleted = deleted;
+    if (visited == limit && last < high) {
+        out->next_after = last;
+        out->has_next = 1;
+    }
+    return DB_OK;
 }

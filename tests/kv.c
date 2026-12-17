@@ -1,6 +1,9 @@
 /* Compile and exercise the public header independently of the Python API. */
+#define _POSIX_C_SOURCE 200809L
 #include "db.h"
+#include <errno.h>
 #include <limits.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,6 +104,7 @@ static void ranges(db_t *db, db_kv_t *map)
 static void expiry(db_t *db)
 {
     db_kv_t *map;
+    db_kv_sweep_page_t page;
     db_integer_hit_t hit;
     size_t n;
     long value;
@@ -121,10 +125,96 @@ static void expiry(db_t *db)
     CHECK(db_kv_get(map, 1, &hit) == DB_OK && hit.found && hit.value == 7);
     CHECK(db_set_clock(db, "2040-02-29 00:00:01.125") == DB_OK);
     CHECK(db_kv_get(map, 1, &hit) == DB_OK && !hit.found);
+    CHECK(db_kv_sweep_range(map, 2, 1, 10, &n) == DB_OK && n == 0);
+    CHECK(db_kv_sweep_range(map, 1, 1, 0, &n) == DB_OK && n == 0);
+    CHECK(db_kv_sweep_range(map, 2, 2, 10, &n) == DB_OK && n == 0);
+    CHECK(db_kv_sweep_range(map, DB_INTEGER_MIN, DB_INTEGER_MAX, DB_KV_ALL, &n) == DB_RANGE && n == 0);
+    exec_sql(db, "BEGIN");
+    CHECK(db_kv_sweep_range(map, 1, 1, 10, &n) == DB_OK && n == 1);
+    exec_sql(db, "ROLLBACK");
     CHECK(db_kv_sweep(map, 10, &n) == DB_OK && n == 1);
     CHECK(db_kv_sweep(map, 10, &n) == DB_OK && n == 0);
+    CHECK(db_kv_put(map, DB_INTEGER_MIN, &value) == DB_OK);
+    CHECK(db_kv_put_ttl(map, DB_INTEGER_MAX, NULL, 1) == DB_OK);
+    CHECK(db_set_clock(db, "2040-02-29 00:00:02.125") == DB_OK);
+    CHECK(db_kv_sweep_page(map, DB_INTEGER_MIN, DB_INTEGER_MAX, NULL, 1, &page) == DB_OK);
+    CHECK(page.visited == 1 && page.deleted == 0 && page.has_next && page.next_after == DB_INTEGER_MIN);
+    CHECK(db_kv_sweep_page(map, DB_INTEGER_MIN, DB_INTEGER_MAX, &page.next_after, 1, &page) == DB_OK);
+    CHECK(page.visited == 1 && page.deleted == 1 && !page.has_next);
+    CHECK(db_kv_sweep_page(map, DB_INTEGER_MIN, DB_INTEGER_MAX, NULL, DB_KV_ALL, &page) == DB_RANGE);
+    CHECK(page.visited == 0 && page.deleted == 0 && !page.has_next);
     CHECK(db_set_clock(db, NULL) == DB_OK);
     db_kv_close(map);
+}
+
+static db_status_t clock_gap(void *user, size_t i, db_integer_hit_t hit, int changed)
+{
+    struct timespec delay;
+    int rc;
+    (void)hit;
+    CHECK(changed);
+    (*(size_t *)user)++;
+    if (i == 0) {
+        /* Larger than the clock resolution; sampling separately per map
+         * would now produce unequal TIMESTAMP(6) deadlines. */
+        delay.tv_sec = 0;
+        delay.tv_nsec = 50000000L;
+        do { rc = nanosleep(&delay, &delay); } while (rc != 0 && errno == EINTR);
+        CHECK(rc == 0);
+    }
+    return DB_OK;
+}
+
+static db_status_t multi_cancel(void *user, size_t i, db_integer_hit_t hit, int changed)
+{
+    (void)user;
+    (void)hit;
+    CHECK(changed);
+    return i == 1 ? DB_CANCELLED : DB_OK;
+}
+
+static void multi_batch(db_t *db)
+{
+    db_t *other_db;
+    db_kv_t *a, *b, *other;
+    db_kv_multi_op_t ops[] = {
+        {NULL, {DB_KV_PUT_TTL, 1, {300,0,0}, {11,1,1}}},
+        {NULL, {DB_KV_PUT_TTL, 2, {300,0,0}, {12,1,1}}}
+    };
+    db_integer_hit_t hit;
+    char x[32], y[32];
+    int found;
+    size_t index, observations;
+    CHECK(db_kv_apply_multi(db, NULL, 0, NULL, NULL, &index) == DB_OK && index == 0);
+    CHECK(db_kv_apply_multi(db, NULL, 1, NULL, NULL, &index) == DB_ERROR && index == 1);
+    exec_sql(db, "CREATE TABLE clock_a(k INT PRIMARY KEY,v INT,e TIMESTAMP(6))");
+    exec_sql(db, "CREATE TABLE clock_b(k INT PRIMARY KEY,v INT,e TIMESTAMP(6))");
+    CHECK(db_kv_open_expiring(db, "clock_a", "k", "v", "e", &a) == DB_OK);
+    CHECK(db_kv_open_expiring(db, "clock_b", "k", "v", "e", &b) == DB_OK);
+    CHECK(db_open(NULL, &other_db) == DB_OK);
+    exec_sql(other_db, "CREATE TABLE unrelated(k INT PRIMARY KEY,v INT)");
+    CHECK(db_kv_open(other_db, "unrelated", "k", "v", &other) == DB_OK);
+    ops[0].map = a;
+    ops[1].map = other;
+    observations = 0;
+    CHECK(db_kv_apply_multi(db, ops, 2, clock_gap, &observations, &index) == DB_STATE);
+    CHECK(index == 1 && observations == 0 && !db_in_transaction(db));
+    CHECK(db_kv_get(a, 1, &hit) == DB_OK && !hit.found);
+    db_kv_close(other);
+    CHECK(db_close(other_db) == DB_OK);
+    ops[1].map = b;
+    CHECK(db_kv_apply_multi(db, ops, 2, multi_cancel, NULL, &index) == DB_CANCELLED);
+    CHECK(index == 1 && !db_in_transaction(db));
+    CHECK(db_kv_get(a, 1, &hit) == DB_OK && !hit.found);
+    CHECK(db_kv_get(b, 2, &hit) == DB_OK && !hit.found);
+
+    CHECK(db_set_clock(db, NULL) == DB_OK);
+    CHECK(db_kv_apply_multi(db, ops, 2, clock_gap, &observations, &index) == DB_OK);
+    CHECK(index == 2 && observations == 2);
+    CHECK(db_kv_deadline(a, 1, x, &found) == DB_OK && found && *x);
+    CHECK(db_kv_deadline(b, 2, y, &found) == DB_OK && found && !strcmp(x, y));
+    db_kv_close(a);
+    db_kv_close(b);
 }
 
 int main(void)
@@ -139,6 +229,7 @@ int main(void)
     int changed;
     CHECK(db_open(NULL, &db) == DB_OK);
     expiry(db);
+    multi_batch(db);
     exec_sql(db, "CREATE TABLE t(v INT CHECK(v>=0),k INT PRIMARY KEY)");
     CHECK(db_kv_open(db, "t", "v", "k", &map) == DB_TYPE && map == NULL);
     CHECK(db_kv_open(db, "t", "k", "v", &map) == DB_OK);

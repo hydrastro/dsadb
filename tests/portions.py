@@ -55,7 +55,7 @@ def setup(lib):
     lib.db_bind_integer.argtypes = [C.c_void_p, C.c_size_t, C.c_long]
     lib.db_bind_integer.restype = C.c_int
     lib.db_reset.argtypes = [C.c_void_p]
-    lib.db_reset.restype = C.c_int
+    lib.db_reset.restype = None
 
 
 def fetch(e, stmt):

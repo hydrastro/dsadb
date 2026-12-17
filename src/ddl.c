@@ -106,11 +106,7 @@ static db_status_t put_literal(db_t *db, db_sql_text_t *b, const db_column_t *c,
         return DB_OK;
     }
     if (v->type == DB_TEXT) {
-        char *copy;
-        copy = db_copy(db, v->u.basic.text.data, v->u.basic.text.size);
-        if (!copy) return db_alloc_error(db);
-        db_sql_quoted(b, copy, '\'');
-        db_free(db, copy);
+        db_sql_text_literal(b, v->u.basic.text.data, v->u.basic.text.size);
         return DB_OK;
     }
     if (v->type == DB_BINARY) {
@@ -188,17 +184,76 @@ static void put_columns(db_sql_text_t *b, const db_table_t *t, const size_t *col
     db_sql_put(b, ")");
 }
 
+static int expression_index(const db_table_t *t, const size_t *columns, size_t count)
+{
+    size_t i;
+    for (i = 0; i < count; ++i)
+        if (db_hidden_column((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, columns[i]))) return 1;
+    return 0;
+}
+
+static int include_index(const db_table_t *t, const size_t *columns, size_t count, int parts)
+{
+    return parts & (expression_index(t, columns, count) ? DB_DDL_EXPRESSION_INDEXES : DB_DDL_INDEXES);
+}
+
+/* CREATE INDEX rejects a CHECK's name but ALTER ADD CHECK allows an
+ * existing index name. Emit a colliding CHECK after that ordinary
+ * index, without changing either object's identity or namespace. */
+int db_check_has_plain_index(const db_table_t *t, const char *name)
+{
+    const db_unique_t *u;
+    const db_index_t *x;
+    size_t i;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques); i++) {
+        u = *(const db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (u->index && !strcmp(u->name, name) && !expression_index(t, u->columns, u->count)) return 1;
+    }
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->indexes); i++) {
+        x = *(const db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i);
+        if (x->count && !strcmp(x->name, name) && !expression_index(t, x->columns, x->count)) return 1;
+    }
+    return 0;
+}
+
+static void put_check(db_sql_text_t *b, const db_check_t *check)
+{
+    db_sql_put(b, "CONSTRAINT ");
+    put_name(b, check->name);
+    db_sql_put(b, " CHECK (");
+    db_sql_put(b, db_check_condition(check->text));
+    db_sql_put(b, db_check_enforced(check->text) ? ")" : ") NOT ENFORCED");
+}
+
+static void put_late_checks(db_sql_text_t *b, const char *key, const db_table_t *t, int after_create)
+{
+    const db_check_t *check;
+    size_t i;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->checks); i++) {
+        check = (const db_check_t *)ds_vec_at((ds_vec_t *)&t->checks, i);
+        if (!db_check_has_plain_index(t, check->name)) continue;
+        db_sql_put(b, after_create ? ";\nALTER TABLE " : "ALTER TABLE ");
+        put_key(b, key);
+        db_sql_put(b, " ADD ");
+        put_check(b, check);
+        if (!after_create) db_sql_put(b, ";\n");
+    }
+}
+
+db_status_t db_table_late_checks(db_t *db, const char *key, const db_table_t *t, db_sql_text_t *b)
+{
+    put_late_checks(b, key, t, 0);
+    return b->failed ? db_alloc_error(db) : DB_OK;
+}
+
 /* An index's parts: its columns, or for an expression index the parts
  * and condition it was made with. */
 static db_status_t put_index_parts(db_t *db, db_sql_text_t *b, const db_table_t *t, const char *name,
                                    const size_t *columns, size_t count)
 {
     char *text;
-    size_t j;
     db_status_t status;
-    for (j = 0; j < count; j++)
-        if (db_hidden_column((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, columns[j]))) break;
-    if (j == count) {
+    if (!expression_index(t, columns, count)) {
         put_columns(b, t, columns, count);
         return DB_OK;
     }
@@ -403,11 +458,9 @@ static db_status_t table_ddl(db_t *db, const char *key, const db_table_t *t, db_
     }
     for (i = 0; i < ds_vec_size(&t->checks); i++) {
         check = (const db_check_t *)ds_vec_at((ds_vec_t *)&t->checks, i);
-        db_sql_put(b, ",\n  CONSTRAINT ");
-        put_name(b, check->name);
-        db_sql_put(b, " CHECK (");
-        db_sql_put(b, db_check_condition(check->text));
-        db_sql_put(b, db_check_enforced(check->text) ? ")" : ") NOT ENFORCED");
+        if (db_check_has_plain_index(t, check->name)) continue;
+        db_sql_put(b, ",\n  ");
+        put_check(b, check);
     }
     for (i = 0; (parts & DB_DDL_FOREIGN_KEYS) && i < ds_vec_size(&t->foreign_keys); i++) {
         f = *(const db_foreign_key_t **)ds_vec_at((ds_vec_t *)&t->foreign_keys, i);
@@ -439,9 +492,9 @@ static db_status_t table_ddl(db_t *db, const char *key, const db_table_t *t, db_
     if (status != DB_OK) return status;
 indexes:
     /* After the table: ";\nCREATE INDEX ..." each; alone: "CREATE INDEX ...;\n". */
-    for (i = 0; (parts & DB_DDL_INDEXES) && i < ds_vec_size(&t->uniques); i++) {
+    for (i = 0; (parts & (DB_DDL_INDEXES | DB_DDL_EXPRESSION_INDEXES)) && i < ds_vec_size(&t->uniques); i++) {
         u = *(const db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
-        if (!u->index) continue;
+        if (!u->index || !include_index(t, u->columns, u->count, parts)) continue;
         db_sql_put(b, parts & DB_DDL_TABLE ? ";\nCREATE UNIQUE INDEX " : "CREATE UNIQUE INDEX ");
         put_name(b, u->name);
         db_sql_put(b, " ON ");
@@ -451,9 +504,9 @@ indexes:
         if (status != DB_OK) return status;
         if (!(parts & DB_DDL_TABLE)) db_sql_put(b, ";\n");
     }
-    for (i = 0; (parts & DB_DDL_INDEXES) && i < ds_vec_size(&t->indexes); i++) {
+    for (i = 0; (parts & (DB_DDL_INDEXES | DB_DDL_EXPRESSION_INDEXES)) && i < ds_vec_size(&t->indexes); i++) {
         x = *(const db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i);
-        if (!x->count) continue;
+        if (!x->count || !include_index(t, x->columns, x->count, parts)) continue;
         db_sql_put(b, parts & DB_DDL_TABLE ? ";\nCREATE INDEX " : "CREATE INDEX ");
         put_name(b, x->name);
         db_sql_put(b, " ON ");
@@ -477,5 +530,6 @@ indexes:
         }
         if (!(parts & DB_DDL_TABLE)) db_sql_put(b, ";\n");
     }
+    if ((parts & DB_DDL_TABLE) && (parts & DB_DDL_INDEXES)) put_late_checks(b, key, t, 1);
     return b->failed ? db_alloc_error(db) : DB_OK;
 }

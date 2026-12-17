@@ -5,7 +5,9 @@
  *   wrappers, servers and user mappings;
  *   domains, enumerated types, sequences, tables (without their foreign
  *   keys and indexes), partitions, routines, modules, views and
- *   materialized views, each after what its definition names;
+ *   materialized views, each after what its definition names, and
+ *   named property graphs after all backing tables;
+ *   expression and partial indexes after all definitions;
  *   the tables' rows, as INSERT statements;
  *   indexes, foreign keys, materialized views refreshed, the sequences'
  *   and identity columns' next values, triggers, assertions, row-level
@@ -17,6 +19,7 @@
  * something else, which only orders more). Temporary tables, the hidden
  * tables and a system-versioned table's history are left out. */
 #include "internal.h"
+#include "graph_catalog.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,7 +57,15 @@ typedef struct dump {
 static void flush(dump_t *d)
 {
     if (d->status == DB_OK && d->b.failed) d->status = db_alloc_error(d->db);
-    if (d->status == DB_OK && d->b.size) d->status = d->write(d->user, d->b.data, d->b.size);
+    if (d->status == DB_OK && d->b.size) {
+        int saved_auth;
+        /* Private scans can flush a chunk. A caller-supplied sink never
+         * inherits the dump's internal authorization context. */
+        saved_auth = d->db->internal_auth;
+        d->db->internal_auth = 0;
+        d->status = d->write(d->user, d->b.data, d->b.size);
+        d->db->internal_auth = saved_auth;
+    }
     d->b.size = 0;
     if (d->b.data) d->b.data[0] = '\0';
 }
@@ -99,16 +110,7 @@ static void routine_key(const char *key, char *out, size_t size)
 
 static void put_text_literal(dump_t *d, const char *text, size_t size)
 {
-    size_t i, start;
-    db_sql_add(&d->b, "'", 1);
-    for (i = start = 0; i < size; i++)
-        if (text[i] == '\'') {
-            db_sql_add(&d->b, text + start, i + 1 - start);
-            db_sql_add(&d->b, "'", 1);
-            start = i + 1;
-        }
-    db_sql_add(&d->b, text + start, size - start);
-    db_sql_add(&d->b, "'", 1);
+    db_sql_text_literal(&d->b, text, size);
 }
 
 /* ---- rows of hidden tables -------------------------------------------- */
@@ -1151,6 +1153,10 @@ db_status_t db_dump(db_t *db, db_dump_writer_t write, void *user)
     size_t i;
     const object_t *o;
     if (!db || !write) return DB_ERROR;
+    /* A whole backup includes private metadata and bypasses row filters.
+     * Authorize before any privileged read or callback, including header. */
+    if (!db_is_owner_user(db_current_user(db)))
+        return db_fail_state(db, "42501", DB_DENIED, 0, "only the database owner can dump all SQL objects");
     memset(&d, 0, sizeof(d));
     d.db = db;
     d.write = write;
@@ -1165,6 +1171,15 @@ db_status_t db_dump(db_t *db, db_dump_writer_t write, void *user)
     if (d.status == DB_OK) collations(&d);
     if (d.status == DB_OK) foreign_data(&d);
     for (i = 0; d.status == DB_OK && i < d.count; i++) definition(&d, &d.objects[d.order[i]]);
+    if (d.status == DB_OK) d.status = db_graph_dump(db, write, user);
+    /* Expression and partial indexes add hidden generated columns. Do
+     * this with no pending rows, after routine/domain dependencies exist. */
+    for (i = 0; d.status == DB_OK && i < d.count; i++) {
+        o = &d.objects[d.order[i]];
+        if (o->kind != OBJ_TABLE) continue;
+        d.status = db_table_ddl_parts(db, o->key, o->t, &d.b, DB_DDL_EXPRESSION_INDEXES);
+        flush(&d);
+    }
     for (i = 0; d.status == DB_OK && i < d.count; i++) {
         o = &d.objects[d.order[i]];
         if (o->kind == OBJ_TABLE) table_rows(&d, o);
@@ -1173,6 +1188,16 @@ db_status_t db_dump(db_t *db, db_dump_writer_t write, void *user)
         o = &d.objects[d.order[i]];
         if (o->kind != OBJ_TABLE) continue;
         d.status = db_table_ddl_parts(db, o->key, o->t, &d.b, DB_DDL_INDEXES);
+        flush(&d);
+    }
+    /* A colliding CHECK must come after its index. A foreign key can
+     * refer to an ordinary UNIQUE index on any table, including a later
+     * one in dump order. Both validate after all rows and indexes, so
+     * no restoration path has to bypass constraint checks. */
+    for (i = 0; d.status == DB_OK && i < d.count; i++) {
+        o = &d.objects[d.order[i]];
+        if (o->kind != OBJ_TABLE) continue;
+        d.status = db_table_late_checks(db, o->key, o->t, &d.b);
         if (d.status == DB_OK) d.status = db_table_foreign_keys(db, o->key, o->t, &d.b);
         flush(&d);
     }

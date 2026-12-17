@@ -487,7 +487,7 @@ def prepared(library):
     lib.db_bind_integer.argtypes = [C.c_void_p, C.c_size_t, C.c_long]
     lib.db_bind_integer.restype = C.c_int
     lib.db_reset.argtypes = [C.c_void_p]
-    lib.db_reset.restype = C.c_int
+    lib.db_reset.restype = None
     assert e.run("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)") == []
     s = C.c_void_p()
     sql = b"SELECT x.id, x.a + ? FROM FINAL TABLE (INSERT INTO t VALUES (?, ?)) AS x WHERE x.a > ?"

@@ -613,15 +613,41 @@ static unsigned long write_paged_rows(snapshot_stream_t *s, db_table_t *table, s
 static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, int full_image,
                         db_change_t *creation)
 {
-    size_t i, width, live;
+    size_t i, width, live, checks, uniques, foreigns;
     db_column_t *col;
-    int explicit_ids, packed;
+    db_unique_t *u;
+    db_foreign_key_t *fk;
+    db_check_t *check;
+    int explicit_ids, packed, extras;
     unsigned long descriptor[6], at;
     index_builder_t builder;
     size_t start;
     if (table->view_text) { write_view(s, table); return; }
     if (table->sequence) { write_sequence(s, table, creation ? creation->name : table->name); return; }
     width = ds_vec_size(&table->columns);
+    /* A snapshot has only final metadata. A journal CREATE predates
+     * constraints added by their own records, possibly also rows that
+     * conflicted before they were installed and tables or keys that did
+     * not yet exist at CREATE time. */
+    checks = 0;
+    for (i = 0; i < ds_vec_size(&table->checks); i++) {
+        check = (db_check_t *)ds_vec_at(&table->checks, i);
+        if (!creation || !check->separate_wal) checks++;
+    }
+    uniques = 0;
+    for (i = 0; i < ds_vec_size(&table->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at(&table->uniques, i);
+        if (!creation || !u->separate_wal) uniques++;
+    }
+    foreigns = 0;
+    for (i = 0; i < ds_vec_size(&table->foreign_keys); i++) {
+        fk = *(db_foreign_key_t **)ds_vec_at(&table->foreign_keys, i);
+        if (!creation || !fk->separate_wal) foreigns++;
+    }
+    extras = checks || uniques || table->identity ||
+             ds_vec_size(&table->generated) || foreigns ||
+             ds_vec_size(&table->indexes) || table->primary_name || table->period_name ||
+             collated_columns(table);
     live = slots ? slots - table->holes : 0;
     if (table->disk) {
         if (!s->db->writer || !s->index || !full_image || creation) {
@@ -635,16 +661,15 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
     write_byte(s, (int)width | (explicit_ids ? 128 : 0));
     for (i = 0; i < width; i++) {
         col = (db_column_t *)ds_vec_at(&table->columns, i);
-        write_name(s, creation ? *(char **)ds_vec_at(&creation->items, i) : col->name);
+        /* Names of original columns are kept at CREATE; a fresh table's
+         * expression indexes can append hidden columns before any rows. */
+        write_name(s, creation && i < ds_vec_size(&creation->items) ?
+                   *(char **)ds_vec_at(&creation->items, i) : col->name);
         write_byte(s, col->type | (col->domain ? COLUMN_DOMAIN : 0));
         write_byte(s, col->not_null | (col->primary << 1) |
                    (col->fixed_char ? COLUMN_CHAR : col->char_limit ? COLUMN_VARCHAR : 0) |
                    (col->smallint ? COLUMN_SMALLINT : 0) | default_flags(col) |
-                   (!i && (ds_vec_size(&table->checks) || ds_vec_size(&table->uniques) || table->identity ||
-                           ds_vec_size(&table->generated) || ds_vec_size(&table->foreign_keys) ||
-                           ds_vec_size(&table->indexes) || table->primary_name || table->period_name ||
-                           collated_columns(table)) ?
-                          COLUMN_CHECKS : 0));
+                   (!i && extras ? COLUMN_CHECKS : 0));
         if (db_base_type(col->type) == DB_DECIMAL || db_is_interval(db_base_type(col->type))) {
             write_byte(s,col->precision); write_byte(s,col->scale);
         } else if (db_zoneless(db_base_type(col->type)) == DB_TIME ||
@@ -659,26 +684,24 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
         col = (db_column_t *)ds_vec_at(&table->columns, i);
         if (col->has_default && !col->clock_default) write_cell(s, col, &col->default_value);
     }
-    if (ds_vec_size(&table->checks) || ds_vec_size(&table->uniques) || table->identity ||
-        ds_vec_size(&table->generated) || ds_vec_size(&table->foreign_keys) || ds_vec_size(&table->indexes) ||
-        table->primary_name || table->period_name || collated_columns(table)) {
-        db_check_t *check;
-        db_unique_t *u;
+    if (extras) {
         size_t j;
-        write_u32(s, ds_vec_size(&table->checks) | (ds_vec_size(&table->uniques) << 16) |
+        write_u32(s, checks | (uniques << 16) |
                      (table->identity ? 1UL << 24 : 0) | (ds_vec_size(&table->generated) ? 1UL << 25 : 0) |
-                     (ds_vec_size(&table->foreign_keys) ? 1UL << 26 : 0) |
+                     (foreigns ? 1UL << 26 : 0) |
                      (ds_vec_size(&table->indexes) ? 1UL << 27 : 0) | (table->primary_name ? 1UL << 28 : 0) |
                      (table->period_name ? 1UL << 29 : 0) | (collated_columns(table) ? 1UL << 30 : 0) |
                      (tuned_indexes(table) ? 1UL << 31 : 0));
         for (i = 0; i < ds_vec_size(&table->checks); i++) {
             check = (db_check_t *)ds_vec_at(&table->checks, i);
+            if (creation && check->separate_wal) continue;
             write_name(s, check->name);
             write_u32(s, strlen(check->text));
             write_bytes(s, check->text, strlen(check->text));
         }
         for (i = 0; i < ds_vec_size(&table->uniques); i++) {
             u = *(db_unique_t **)ds_vec_at(&table->uniques, i);
+            if (creation && u->separate_wal) continue;
             write_name(s, u->name);
             write_byte(s, u->nulls_not_distinct | (u->index << 1) | (u->primary << 2) | (u->overlaps << 3));
             write_byte(s, (int)u->count);
@@ -699,12 +722,12 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
                 write_bytes(s, g->text, strlen(g->text));
             }
         }
-        if (ds_vec_size(&table->foreign_keys)) {
-            db_foreign_key_t *fk;
-            write_byte(s, (int)ds_vec_size(&table->foreign_keys));
+        if (foreigns) {
+            write_byte(s, (int)foreigns);
             for (i = 0; i < ds_vec_size(&table->foreign_keys); i++) {
                 size_t positions[DB_MAX_COLUMNS];
                 fk = *(db_foreign_key_t **)ds_vec_at(&table->foreign_keys, i);
+                if (creation && fk->separate_wal) continue;
                 parent_columns_at(s, fk, creation, positions);
                 write_name(s, fk->name);
                 write_name(s, parent_name_at(s, table, fk, creation));
@@ -3624,6 +3647,7 @@ static size_t read_checks(snapshot_stream_t *s, db_check_t *checks, char names[]
         for (j = 0; j < i; j++)
             if (!strcmp(names[i], names[j])) { corrupt(s); return i; }
         checks[i].name = names[i];
+        checks[i].separate_wal = 0;
         checks[i].text = (char *)db_alloc(s->db, size + 1);
         if (!checks[i].text) { s->status = db_alloc_error(s->db); return i; }
         read_bytes(s, checks[i].text, size);
@@ -4238,10 +4262,13 @@ static void read_column_change(snapshot_stream_t *s, int tag)
     db_column_t def, *target;
     db_change_t change;
     db_value_t fill;
-    db_table_t **found;
+    db_table_t **found, *layout_table;
+    db_disk_table_t *layout_disk;
     const char *key;
     size_t i;
     int action;
+    layout_table = NULL;
+    layout_disk = NULL;
     memset(&change, 0, sizeof(change));
     memset(&def, 0, sizeof(def));
     db_value_clear(&fill);
@@ -4302,19 +4329,69 @@ static void read_column_change(snapshot_stream_t *s, int tag)
             else {
                 def.type = target->type;
                 def.clock_default = read_byte(s);
+                if (s->status == DB_OK && def.clock_default > 1) corrupt(s);
                 if (!def.clock_default) read_cell(s, target, &def.default_value);
             }
+        }
+    }
+    if (s->status == DB_OK && s->db->read_store) {
+        key = table;
+        found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+        if (found && (*found)->disk) {
+            /* The old pages encode the old row width/types. In
+             * particular, CREATE INDEX on an expression or a partial
+             * UNIQUE index adds a generated hidden column (tag 15).
+             * We cannot skip the record or reuse the old decoder. */
+            size_t width;
+            width = ds_vec_size(&(*found)->columns);
+            target = NULL;
+            for (i = 0; i < width; i++) {
+                db_column_t *candidate;
+                candidate = (db_column_t *)ds_vec_at(&(*found)->columns, i);
+                if (!strcmp(candidate->name, column)) {
+                    target = candidate;
+                    break;
+                }
+            }
+            if (change.kind == ST_ADD_COLUMN ? target != NULL || width == DB_MAX_COLUMNS : target == NULL)
+                corrupt(s);
+            else if ((change.kind == ST_ALTER_COLUMN && target &&
+                      (action == 2 || (action == 1 && !def.clock_default)) &&
+                      !target->clock_default && !target->domain) ||
+                     (change.kind != ST_ALTER_COLUMN && !(*found)->disk->slots &&
+                      !(*found)->disk->base_slots && !(*found)->holes && !ds_vec_size(&(*found)->rows))) {
+                /* A literal DEFAULT affects future writes, not stored
+                 * cell decoding. An ADD or DROP needs zero physical
+                 * slots, including deleted ones. Reuse resident schema
+                 * validation without replacing the paged storage or
+                 * its row-ID high water. */
+                layout_table = *found;
+                layout_disk = layout_table->disk;
+                layout_table->disk = NULL;
+            } else
+                s->status = db_fail(s->db, DB_UNSUPPORTED, 0,
+                                    "paged replay needs a compacted row layout; run resident VACUUM (INDEXED)");
         }
     }
     if (s->status == DB_OK)
         s->status = db_alter_columns(s->db, &change, table, column, &def, action,
                                      fill.type != DB_NULL ? &fill : NULL);
     if (s->status == DB_OK && generated) {
+        /* Validate generated expressions normally. The builder prepares
+         * a synthetic UPDATE to compile rules, not to change anything.
+         * For an empty replayed table it never evaluates on a row. */
+        if (layout_table) s->db->paged_layout_rules++;
         s->status = db_add_generated(s->db, &change, generated);
+        if (layout_table) s->db->paged_layout_rules--;
         if (s->status != DB_OK) {
             db_undo_columns(s->db, &change);
             db_finish_columns(s->db, &change, 0);
         }
+    }
+    if (layout_table) {
+        layout_table->disk = layout_disk;
+        if (s->status == DB_OK && change.kind != ST_ALTER_COLUMN)
+            s->db->paged_layout_changed = 1;
     }
     db_free(s->db, generated);
     if (s->status == DB_OK) db_release_change(s->db, &change, 1);
@@ -4393,14 +4470,32 @@ int db_persistent_change(const db_change_t *change)
     return !change->table || !change->table->temporary;
 }
 
+static int appended_expression_column(const db_change_t *entry)
+{
+    const db_column_change_t *shape;
+    if (entry->kind != ST_ADD_COLUMN || !entry->shape) return 0;
+    shape = entry->shape;
+    return shape->action == 7 && !strncmp(shape->column.name, ".ix", 3);
+}
+
+static int added_unique_expression_index(const db_change_t *entry)
+{
+    db_unique_t *u;
+    if (entry->kind != ST_ADD_CONSTRAINT || entry->constraint != DB_CONSTRAINT_UNIQUE ||
+        !ds_vec_size((ds_vec_t *)&entry->items)) return 0;
+    u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&entry->items, 0);
+    return u->index && !u->separate_wal;
+}
+
 static int folded(db_t *db, size_t at)
 {
     db_change_t *entry, *other;
     size_t i;
     entry = (db_change_t *)ds_vec_at(&db->journal, at);
     if (!db_persistent_change(entry)) return 1;
-    if ((entry->kind != ST_ADD_CONSTRAINT && entry->kind != ST_DROP_CONSTRAINT) ||
-        entry->constraint != DB_CONSTRAINT_INDEX) return 0;
+    if (!((entry->kind == ST_ADD_CONSTRAINT || entry->kind == ST_DROP_CONSTRAINT) &&
+          entry->constraint == DB_CONSTRAINT_INDEX) &&
+        !appended_expression_column(entry) && !added_unique_expression_index(entry)) return 0;
     for (i = 0; i < at; i++) {
         other = (db_change_t *)ds_vec_at(&db->journal, i);
         if (other->kind == ST_CREATE && other->table == entry->table) return 1;
@@ -4895,7 +4990,7 @@ static void read_constraint_change(snapshot_stream_t *s, int tag)
         return;
     }
     if (tag == 14) {
-        s->status = db_replay_drop_constraint(s->db, *found, name);
+        s->status = db_replay_drop_constraint(s->db, *found, kind, name);
         return;
     }
     width = ds_vec_size(&(*found)->columns);

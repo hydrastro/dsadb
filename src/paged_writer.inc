@@ -358,6 +358,9 @@ db_status_t db_paged_enable(db_t *db)
     void *value;
     size_t cursor;
     db_table_t *table;
+    if (db->paged_layout_changed)
+        return db_fail(db, DB_UNSUPPORTED, 0,
+                       "paged writes need a compacted row layout; run resident VACUUM (INDEXED)");
     /* An apparently unrelated write can fire a trigger, change a parent
      * key, feed a publication or be subject to a row policy. Fail closed
      * for catalogs requiring those resident services. */

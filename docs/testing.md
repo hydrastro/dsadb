@@ -7,12 +7,72 @@ where they are installed; the tests that need them say so and skip.
 
 | command | what it runs |
 | --- | --- |
+| `make test-release-core` | A focused portable-storage, graph, SQL/JSON, KV, native ANN, and loopback replication gate. See the scope below. |
 | `make test` | The C suites. `test-db` makes hundreds of millions of checks through the C API, many of them with an allocation failure injected at each allocation in turn. `test-sqlcli` checks the SQL/CLI layer, and `test-sort-io`, `test-snapshot-io`, `test-live-io` and `test-wal-crash` check storage faults and crashes, simulated by wrapping fsync, writes, truncation and renames. Then the header check, `examples/demo.sql` and `examples/embedded.c`. |
 | `make test-differential` | Randomized suites that compare dsadb's answers with SQLite's or with exact Python models (joins, grouping, windows, indexes, constraints, triggers, periods, regular expressions, intervals and more), then `make test-python`. |
 | `make test-python` | The Python module, the server over PostgreSQL's protocol, sessions side by side under every scheduler and isolation level, replication and point-in-time recovery, monitoring, parallel scans and the buffer pool. Last, the shell (`tests/shell.py`): scripts and their output, the terminal side through a pseudo-terminal (prompts, history, Ctrl-C, Tab, Ctrl-R, paste), connections with each password method and TLS, and, where psql is installed, the same scripts through psql with the output compared byte for byte. |
 | `./scripts/sanitize.sh` | The engine and DSA built with AddressSanitizer and UndefinedBehaviorSanitizer (leak detection on), then the C suites and a selection of the Python ones against the instrumented library. |
 | `make test-torture` | The C suites and `test-differential` again with `DSADB_EVICT_TORTURE=1`: every database gets a buffer pool and evicts every row it can at every statement, so every read path meets evicted rows. |
 | `nix flake check` | Builds the package in the Nix sandbox, whose check phase runs `make test test-differential`. |
+
+## Core release gate
+
+`make test-release-core` runs the capability report, standalone C and
+SQL/CLI checks, named-graph catalog, traversal, metadata authorization
+and property projection, GRAPH_TABLE invalidation, graph/JSON/vector
+backup round trips, transactional index and foreign-key replay, paged
+layout support/refusal, named dump publication, integer map and
+cross-model regressions, JSON
+oracles, and loopback TCP replication. Its fixtures use temporary stores, not `demo.db`. It
+requires the Python module, Python's `sqlite3`, a writable temporary
+directory, a filesystem which supports POSIX hard links, and loopback
+socket permission. A test failure fails the target. For a list of the
+actual tests, inspect the target in [Makefile](../Makefile).
+
+For page-eviction regressions, also run the focused integration tests
+with a writable temp directory and `DSADB_EVICT_TORTURE=1`:
+
+```sh
+make test-release-core
+DSADB_EVICT_TORTURE=1 make test-graph-table test-multimodel-dump \
+  test-graph-inspect test-graph-properties test-dump-expratomic \
+  test-dump-constraints test-paged-expr test-paged-layout \
+  test-atomic-indexed-restore test-atomic-fk-restore \
+  test-json-array test-json-object test-json-format test-json-serialize \
+  test-vector-ann test-vector-ann-python test-vector-roundtrip
+```
+
+Record the revision, build options, test commands, and any tests skipped.
+Use the capability JSON below to record artifact hashes and sampled
+features. This gate intentionally does not stand in for the full C and
+differential suites, full ASan/UBSan, Nix builds, external clients, TLS,
+cross-host failover or performance experiments.
+
+## Capability and deployment report
+
+Run `make test-conformance` for the metadata and SQL samples, the
+standalone C example, the SQL/CLI suite, and a shell smoke test that
+commits, rolls back, reopens and reads a paged snapshot. These gates use
+temporary fixtures; they never open the repository's `demo.db`. The
+PostgreSQL wire protocol, TLS, Nix packaging and performance are outside
+this report; run the corresponding broader suites for them.
+
+To save the same evidence in JSON (use the actual module filename):
+
+```sh
+python3 tests/conformance.py build/python/dsadb*.so --json \
+  --cli build/dsadb --embedded build/embedded --sqlcli build/test-sqlcli > capability.json
+```
+
+With only the module, deployment gates say `not_run`, not passed.
+The report includes the engine version and artifact hashes, four raw
+`information_schema` views, sampled feature IDs and individual gate
+statuses. It exits nonzero when a requested gate fails. A YES in the
+metadata is the engine's declaration; a passing probe is evidence for
+that example, not certification for the entire feature. Inspect
+`supported_without_sample_probe` before using this as a readiness
+check for a particular feature. Compatibility syntax and operational
+features should be evaluated separately from ISO/IEC 9075 claims.
 
 ## The sanitizers
 
@@ -33,3 +93,39 @@ checked index-against-scan microbenchmark (`./build/bench 10000 10000`
 repeats it). The complete benchmark, against SQLite, PostgreSQL and
 MariaDB, is described in [performance.md](performance.md#the-complete-benchmark)
 and [bench/README.md](../bench/README.md).
+
+## TCP-only replication smoke
+
+`make test-server-tcp` launches two same-host servers, binds only to
+`127.0.0.1`, disables Unix-domain sockets, and uses the built DSADB shell
+as the PostgreSQL-protocol client. It needs Python and permission to bind
+loopback TCP. It does not need psycopg, psql, or an external server.
+
+The smoke checks a base backup, read-only hot standby, commit/replay
+agreement, recovery after standby restart, explicit promotion, and the
+promoted database reopening independently after a forced process exit.
+A graph created after the standby starts must still protect its vertex
+table after both promotion and recovery. The source and promoted copy
+are deliberately allowed to diverge in the test. This is not a failover
+fencing, TLS, cross-host replication, or SQL protocol conformance test.
+The same target deliberately forks two disposable stores, rewinds the stopped
+former primary, confirms its abandoned graph and row changes are gone, and
+checks the old primary receives new commits as a standby. It also checks a
+second rewind is a no-op. It logically dumps the recovered store to a
+fresh database and checks a nonowner's row policy over TCP. A second
+restore with a late error must roll back earlier data and graph DDL
+when imported with `-1 -v ON_ERROR_STOP=1`. The supported expression-index
+case also verifies a unique lookup and a duplicate-key rejection after
+logical restore. A separate two-peer transaction creates a table and
+expression indexes before inserting rows; the standby must see both
+surviving indexes and their rows, but not a savepoint-rolled-back index.
+Three concurrent native-client readers also check that a two-table ledger
+moves through complete committed prefixes, never sees rolled-back rows,
+and has the exact final row set after the replica reopens.
+The rewind-and-restore fixture also checks declared graph properties,
+mapped-column denial, RLS visibility and property-column dependencies.
+A separate standby receives late UNIQUE and FOREIGN KEY records after
+earlier row changes, then enforces the keys and a cascading delete
+after promotion; a failed constraint transaction does not advance WAL.
+No real database is rewound.
+Use the full server suite for the other checks.

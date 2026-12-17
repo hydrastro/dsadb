@@ -275,6 +275,7 @@ db_status_t db_set_checks(db_t *db, db_table_t *table, const db_check_t *checks,
     for (i = 0; i < count; i++) {
         check.name = db_copy(db, checks[i].name, strlen(checks[i].name));
         check.text = db_copy(db, checks[i].text, strlen(checks[i].text));
+        check.separate_wal = 0;
         if (!check.name || !check.text || ds_vec_push(&table->checks, &check) != DS_OK) {
             db_free(db, check.name);
             db_free(db, check.text);
@@ -572,6 +573,33 @@ db_status_t db_add_generated(db_t *db, db_change_t *change, const char *text)
     return status;
 }
 
+/* A new table has no resident rows to invalidate. Before its first write,
+ * an expression index may append its hidden generated column. Allow more
+ * such indexes, but not an arbitrary sequence of layout or row edits. */
+static int new_empty_expression_index(db_t *db, const db_table_t *t, const db_change_t *change,
+                                      const db_column_t *definition)
+{
+    const db_change_t *e;
+    const db_column_change_t *shape;
+    size_t i;
+    int created;
+    if (!definition || change->kind != ST_ADD_COLUMN || !db->internal_auth ||
+        strncmp(definition->name, ".ix", 3) || ds_vec_size(&t->rows)) return 0;
+    created = 0;
+    for (i = 0; i < ds_vec_size(&db->journal); ++i) {
+        e = (const db_change_t *)ds_vec_at(&db->journal, i);
+        if (e == change || e->table != t) continue;
+        if (e->kind == ST_CREATE && !e->count && !e->full_table_image) created = 1;
+        else if (e->kind == ST_ADD_COLUMN && (shape = e->shape) != NULL && shape->action == 7 &&
+                 !strncmp(shape->column.name, ".ix", 3)) continue;
+        else if (e->kind == ST_ADD_CONSTRAINT && (e->constraint == DB_CONSTRAINT_INDEX ||
+                 (e->constraint == DB_CONSTRAINT_UNIQUE && ds_vec_size((ds_vec_t *)&e->items) &&
+                  (*(db_unique_t **)ds_vec_at((ds_vec_t *)&e->items, 0))->index))) continue;
+        else return 0;
+    }
+    return created;
+}
+
 /* ADD COLUMN, DROP COLUMN and ALTER COLUMN on a table that no other entry
  * of the current transaction touches. Statements prepared earlier must be
  * prepared again: the table's layout version changes. */
@@ -593,13 +621,14 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
     if (db_is_assertion(t)) return db_fail(db, DB_TYPE, 0, "an assertion is not a table");
     if (t->view_text) return db_fail(db, DB_CONSTRAINT, 0, "views cannot be altered or truncated");
     if (t->disk) return db_fail(db, DB_STATE, 0, "paged database is read-only");
-    for (i = 0; i < ds_vec_size(&db->journal); i++) {
-        db_change_t *other;
-        other = (db_change_t *)ds_vec_at(&db->journal, i);
-        /* A dropped constraint or index leaves the rows alone. */
-        if (other != change && other->table == t && other->kind != ST_DROP_CONSTRAINT)
-            return db_fail(db, DB_STATE, 0, "alter columns before other changes to the table in a transaction");
-    }
+    if (!new_empty_expression_index(db, t, change, definition))
+        for (i = 0; i < ds_vec_size(&db->journal); i++) {
+            db_change_t *other;
+            other = (db_change_t *)ds_vec_at(&db->journal, i);
+            /* A dropped constraint or index leaves the rows alone. */
+            if (other != change && other->table == t && other->kind != ST_DROP_CONSTRAINT)
+                return db_fail(db, DB_STATE, 0, "alter columns before other changes to the table in a transaction");
+        }
     width = ds_vec_size(&t->columns);
     col = NULL;
     for (i = 0; i < width; i++) {

@@ -598,10 +598,275 @@ def expiry(folder, paged):
     print("Expiry, ordering, restart, nested rollback and UTC edges", "paged" if paged else "resident", "passed")
 
 
+def sweep_ranges(folder, paged):
+    path = str(folder / ("sweep-paged" if paged else "sweep-resident"))
+    earlier, now = "2040-01-01 00:00:00", "2040-01-02 00:00:00"
+    future = "2040-01-03 00:00:00"
+    cap = 384 * 1024 if paged else 16 * 1024**2
+    n = 12000 if paged else 300
+    with dsadb.connect(live=path) as init:
+        init.execute("CREATE TABLE t(k INT PRIMARY KEY, v INT, e TIMESTAMP(6))")
+        init.execute(f"INSERT INTO t SELECT value, value, TIMESTAMP '{future}' "
+                     f"FROM generate_series(1,{n})")
+        for key, due in ((MIN,earlier),(-3,now),(-2,now),(-1,earlier),(0,None),(MAX,earlier)):
+            init.execute("INSERT INTO t VALUES (?,?,CAST(? AS TIMESTAMP))", (key,None,due))
+        if not paged:
+            init.execute("CREATE TABLE protected(k INT PRIMARY KEY REFERENCES t(k))")
+            init.execute("INSERT INTO protected VALUES(-3)")
+        init.vacuum_indexed()
+    due = "SELECT k FROM t WHERE k<=0 OR k=2147483647 ORDER BY k"
+    all_keys = [(MIN,),(-3,),(-2,),(-1,),(0,),(MAX,)]
+    with dsadb.connect(live=path,paged_write=paged,memory_limit=cap,sort_memory=1024) as db:
+        db.set_clock(now)
+        m = db.kv("t","k","v","e")
+        assert m.sweep_range(low=-2,high=0,limit=0) == 0
+        assert m.sweep_range(1,0) == 0 and db.changes == 0
+        assert m.sweep_range(1,n) == 0
+        assert error(dsadb.Error,m.sweep_range,MIN-1,0).status == "RANGE"
+        assert error(dsadb.Error,m.sweep_range,0,MAX+1).status == "RANGE"
+        error(ValueError,m.sweep_range,0,0,limit=2**31)
+        assert db.execute(due) == all_keys
+        if not paged:
+            # The first candidate (-1) is deleted before the second (-3)
+            # violates its FK. Reversing the ORDER BY would not test undo.
+            assert error(dsadb.Error,m.sweep_range,-3,-1,limit=2).status == "CONSTRAINT"
+            assert not db.in_transaction and db.execute(due) == all_keys
+            db.execute("UPDATE protected SET k=-2")
+            assert error(dsadb.Error,m.sweep_page,-3,0,limit=4).status == "CONSTRAINT"
+            assert not db.in_transaction and db.execute(due) == all_keys
+            db.execute("UPDATE protected SET k=-3")
+        if paged:
+            # A limit that cannot fit a commit tests whole-sweep undo after
+            # every candidate mutation has run.
+            db.execute("CHECKPOINT")
+            db.execute("SET paged_wal_pages=3")
+            assert error(dsadb.Error,m.sweep_range,-2,-1).status == "LIMIT"
+            assert not db.in_transaction and db.execute(due) == all_keys
+            assert error(dsadb.Error,m.sweep_page,-2,-1).status == "LIMIT"
+            assert not db.in_transaction and db.execute(due) == all_keys
+            db.execute("RESET paged_wal_pages")
+        db.execute("BEGIN")
+        db.execute("SAVEPOINT dsadb_kv_batch")
+        assert m.sweep_range(-2,0,limit=1) == 1 and db.changes == 1
+        assert db.execute(due) == [r for r in all_keys if r != (-1,)]
+        assert m.sweep_range(-2,0,limit=2) == 1
+        assert m.sweep_range(MIN,MIN) == 1
+        db.execute("ROLLBACK TO dsadb_kv_batch")
+        assert db.execute(due) == all_keys
+        db.execute("ROLLBACK")
+        if paged:
+            pin = dsadb.connect(live=path,reader=True)
+            pin.set_clock(now)
+            old = pin.kv("t","k","v","e")
+            assert error(dsadb.Error,old.sweep_range,-2,0).status == "STATE"
+            assert error(dsadb.Error,old.sweep_page,-2,0).status == "STATE"
+        else:
+            db.execute("DELETE FROM protected")
+        # Both tie candidates are now eligible and lower key breaks the tie.
+        assert m.sweep_range(-3,0,limit=2) == 2 and db.changes == 2
+        assert db.execute(due) == [(MIN,),(-2,),(0,),(MAX,)]
+        assert m.sweep_range(MAX,MAX) == 1
+        assert m.sweep_range(0,0) == 0
+        if paged:
+            assert pin.execute(due) == all_keys
+            pin.close()
+        assert db.memory_stats["peak"] <= cap
+        db.integrity_check()
+    with dsadb.connect(live=path,reader=True) as db:
+        assert db.execute(due) == [(MIN,),(-2,),(0,)]
+        assert db.execute("SELECT COUNT(*) FROM t") == [(n+3,)]
+        db.integrity_check()
+    print("Expiry key bands, rollback, limits and durable reopen", "paged" if paged else "resident", "passed")
+
+
+def sweep_pages(folder, paged):
+    path = str(folder / ("sweep-page-paged" if paged else "sweep-page-resident"))
+    earlier, now = "2040-01-01 00:00:00", "2040-01-02 00:00:00"
+    future = "2040-01-02 00:00:00.001"
+    rng = random.Random(6811)
+    keys = rng.sample(range(-700,10),110)
+    fixture = {k: rng.choice((earlier, now, None, future, future, None)) for k in keys}
+    fixture.update({MIN: earlier, -1000: None, -900: now, MAX-1: now, MAX: earlier})
+    with dsadb.connect(live=path) as init:
+        init.execute("CREATE TABLE t(k INT PRIMARY KEY, v INT, e TIMESTAMP(6))")
+        init.execute("BEGIN")
+        # Insert out of key order; the oracle never uses physical slot order.
+        for key, due in fixture.items():
+            init.execute("INSERT INTO t VALUES (?,?,CAST(? AS TIMESTAMP))", (key,None,due))
+        if paged:
+            init.execute("INSERT INTO t SELECT value, value, NULL FROM generate_series(10000,22000)")
+        init.execute("COMMIT")
+        init.vacuum_indexed()
+    cap = 384 * 1024 if paged else 16 * 1024**2
+    selected = "SELECT k FROM t WHERE k<10000 OR k>=2147483646 ORDER BY k"
+    with dsadb.connect(live=path,paged_write=paged,memory_limit=cap) as db:
+        db.set_clock(now)
+        m = db.kv("t","k","v","e")
+        assert m.sweep_page(0,0,limit=0) == (0,0,None)
+        assert m.sweep_page(1,0) == (0,0,None)
+        assert m.sweep_page(MIN,MAX,after=MAX) == (0,0,None)
+        assert m.sweep_page(10,11,limit=1) == (0,0,None)
+        assert error(dsadb.Error,m.sweep_page,MIN,MAX,after=MAX+1).status == "RANGE"
+        error(ValueError,m.sweep_page,MIN,MAX,limit=-1)
+        if paged:
+            # This band has 12,001 physical keys and no deadlines.
+            # An indexed key page must stop far before the end.
+            before = db.indexed_stats["data_reads"]
+            serial = db.live_view_stats["serial"]
+            assert m.sweep_page(10000,22000,limit=8) == (8,0,10007)
+            assert db.indexed_stats["data_reads"] - before < 40
+            assert db.live_view_stats["serial"] == serial
+        db.execute("BEGIN")
+        assert m.sweep_page(MIN,MAX,limit=1) == (1,1,MIN)
+        assert m.sweep_page(MIN,MAX,limit=1,after=MIN) == (1,0,-1000)
+        # A newly inserted key behind last visited is outside this cursor.
+        db.execute("INSERT INTO t VALUES (-1001,NULL,CAST(? AS TIMESTAMP))", (earlier,))
+        assert m.sweep_page(MIN,MAX,limit=1,after=-1000) == (1,1,-900)
+        assert db.execute("SELECT k FROM t WHERE k=-1001") == [(-1001,)]
+        assert m.sweep_page(MAX-1,MAX,limit=2,after=MAX-2) == (2,2,None)
+        db.execute("ROLLBACK")
+        assert db.execute(selected) == [(k,) for k in sorted(fixture)]
+        shadow = fixture.copy()
+        for low, high in ((MIN,100),(MAX-1,MAX)):
+            after = None
+            while True:
+                cap_rows = rng.randint(1,9)
+                page = [k for k in sorted(shadow) if low<=k<=high and (after is None or k>after)][:cap_rows]
+                expired = [k for k in page if shadow[k] is not None and shadow[k]<=now]
+                nxt = page[-1] if len(page) == cap_rows and page[-1]<high else None
+                assert m.sweep_page(low,high,limit=cap_rows,after=after) == (len(page),len(expired),nxt)
+                assert db.changes == len(expired)
+                for k in expired:
+                    del shadow[k]
+                assert db.execute(selected) == [(k,) for k in sorted(shadow)]
+                if nxt is None:
+                    break
+                after = nxt
+        assert m.sweep_range(MIN,MAX) == 0
+        assert db.memory_stats["peak"] <= cap
+        db.integrity_check()
+    with dsadb.connect(live=path,reader=True) as db:
+        assert db.execute(selected) == [(k,) for k in sorted(shadow)]
+        db.integrity_check()
+    print("Expiry key pages match an independent oracle with live cursors and durable reopen",
+          "paged" if paged else "resident", "passed")
+
+
+def multiple_maps(folder, paged):
+    path = str(folder / ("multi-paged" if paged else "multi-resident"))
+    t0, t1, t2 = "2040-02-29 00:00:00", "2040-02-29 00:00:05", "2040-02-29 00:00:08"
+    with dsadb.connect(live=path) as init:
+        init.execute("CREATE TABLE a(k INT PRIMARY KEY,v INT,e TIMESTAMP(6))")
+        init.execute("CREATE TABLE b(k INT PRIMARY KEY,v INT CHECK(v>=0),e TIMESTAMP(6))")
+        init.execute("CREATE TABLE p(k INT PRIMARY KEY,v INT)")
+        if paged:
+            init.execute("INSERT INTO a SELECT value,value,NULL FROM generate_series(10000,22000)")
+        init.vacuum_indexed()
+    cap = 512 * 1024 if paged else 16 * 1024**2
+    with dsadb.connect(live=path,paged_write=paged,memory_limit=cap) as db:
+        a, b = [db.kv(name,"k","v",expiry="e") for name in "ab"]
+        alias = db.kv("a","k","v","e")
+        p = db.kv("p","k","v")
+        db.set_clock(t0)
+        assert db.kv_apply([]) == [] and db.changes == 0
+        base = db.live_view_stats["serial"] if paged else 0
+        commands = [
+            (a,("put",1,None,5)),(b,("put",1,7)),(alias,("get",1)),
+            (p,("put",1,10)),(b,("expire",1,8)),(p,("compare_exchange",1,10,11)),
+            (alias,("check",1,None)),(b,("get",1)),
+        ]
+        assert db.kv_apply(iter(commands)) == [None,None,None,None,True,True,None,7]
+        assert db.changes == 5
+        assert a.deadline(1) == t1 and b.deadline(1) == t2 and p.get(1) == 11
+        if paged:
+            assert db.live_view_stats["serial"] == base + 1
+        db.set_clock(t1)
+        assert db.kv_apply([
+            (alias,("check",1,missing)),(b,("persist",1)),
+            (a,("delete_expired",1)),(a,("compare_exchange",1,missing,18)),(p,("get",1))
+        ]) == [None,True,True,True,11]
+        assert db.changes == 3
+        assert a.get(1) == 18 and b.deadline(1) is None
+
+        def assert_initial():
+            assert [a.get(1), b.get(1), p.get(1)] == [18,7,11]
+            assert a.deadline(1) is None and b.deadline(1) is None
+
+        bad = [(alias,("expire",1,13)),(p,("delete",1)),(b,("put",1,-1,1))]
+        exc = error(dsadb.Error,db.kv_apply,bad)
+        assert exc.status == "CONSTRAINT" and exc.batch_index == 2 and db.changes == 0
+        assert_initial()
+        bad = [(p,("put",1,33)),(p,("expire",1,9))]
+        exc = error(dsadb.Error,db.kv_apply,bad)
+        assert exc.status == "STATE" and exc.batch_index == 1 and db.changes == 0
+        assert_initial()
+        with dsadb.connect() as stray:
+            stray.execute("CREATE TABLE p(k INT PRIMARY KEY,v INT)")
+            foreign = stray.kv("p","k","v")
+            error(ValueError,db.kv_apply,[(p,("delete",1)),(foreign,("get",1))])
+            assert_initial()
+        def invalidated_iterator():
+            gone = db.kv("b","k","v","e")
+            yield p, ("delete",1)
+            yield gone, ("get",1)
+            gone.close()
+        error(ValueError,db.kv_apply,invalidated_iterator())
+        assert_initial()
+
+        db.execute("BEGIN")
+        db.execute("SAVEPOINT dsadb_kv_batch")
+        p.put(1,99)
+        exc = error(dsadb.Error,db.kv_apply,[
+            (a,("put",1,100,6)),(b,("delete",1)),(p,("check",1,11))
+        ])
+        assert exc.batch_index == 2 and db.in_transaction
+        assert [a.get(1), b.get(1), p.get(1)] == [18,7,99]
+        assert db.kv_apply([(a,("put",1,None,3)),(b,("delete",1))]) == [None,True]
+        assert [a.get(1), b.get(1), p.get(1)] == [None,missing,99]
+        assert a.deadline(1) == t2
+        db.execute("ROLLBACK TO dsadb_kv_batch")
+        db.execute("COMMIT")
+        assert_initial()
+        if paged:
+            with dsadb.connect(live=path,reader=True) as pin:
+                old_a = pin.kv("a","k","v","e")
+                old_p = pin.kv("p","k","v")
+                pin.set_clock(t1)
+                assert pin.kv_apply([(old_a,("get",1)),(old_p,("check",1,11))]) == [18,None]
+                exc = error(dsadb.Error,pin.kv_apply,[(old_p,("put",1,42))])
+                assert exc.status == "STATE" and not hasattr(exc,"batch_index")
+                assert db.kv_apply([(p,("put",1,19)),(alias,("put",1,23))]) == [None,None]
+                assert pin.kv_apply([(old_a,("get",1)),(old_p,("get",1))]) == [18,11]
+            db.execute("CHECKPOINT")
+            db.execute("SET paged_wal_pages=3")
+            exc = error(dsadb.Error,db.kv_apply,[(b,("expire",1,40)),(p,("put",1,70))])
+            assert exc.status == "LIMIT" and not hasattr(exc,"batch_index")
+            assert not db.in_transaction and b.deadline(1) is None and p.get(1) == 19
+            db.execute("RESET paged_wal_pages")
+        else:
+            assert db.kv_apply([(p,("put",1,19)),(alias,("put",1,23))]) == [None,None]
+        assert db.memory_stats["peak"] <= cap
+        db.integrity_check()
+    with dsadb.connect(live=path,reader=True) as db:
+        db.set_clock(t2)
+        a, b = [db.kv(name,"k","v","e") for name in "ab"]
+        p = db.kv("p","k","v")
+        assert db.kv_apply([(a,("get",1)),(p,("get",1)),(b,("get",1))]) == [23,19,7]
+        assert b.deadline(1) is None
+        db.integrity_check()
+    print("Atomic cross-map TTL, aliases, rollback and reopen", "paged" if paged else "resident", "passed")
+
+
 with tempfile.TemporaryDirectory() as work:
     root = Path(work)
     expiry(root,False)
     expiry(root,True)
+    sweep_ranges(root,False)
+    sweep_ranges(root,True)
+    sweep_pages(root,False)
+    sweep_pages(root,True)
+    multiple_maps(root,False)
+    multiple_maps(root,True)
     bulk_deadlines(root)
     guards(root)
     history(root, False)

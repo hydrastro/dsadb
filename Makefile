@@ -24,7 +24,7 @@ ZONE_CFLAGS = $(if $(DSADB_TZDIR),-DDSADB_TZDIR='"$(DSADB_TZDIR)"')
 STRICT_CFLAGS = -std=c89 -pedantic-errors -Wall -Wextra -Werror \
   -Wdeclaration-after-statement -Wstrict-prototypes -Wmissing-prototypes
 INCLUDES = -Iinclude -Isrc $(DSA_CFLAGS)
-SOURCES = src/catalog.c src/information_schema.c src/string.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/indexed_snapshot.c src/postings.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/comment.c src/keymap.c src/kv.c src/graph.c src/graph_projection.c src/graph_partition.c src/graph_routes.c src/digest.c src/format.c src/collate.c src/vector.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c src/heap.c src/evict.c
+SOURCES = src/catalog.c src/information_schema.c src/string.c src/json.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/indexed_snapshot.c src/postings.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/comment.c src/keymap.c src/kv.c src/graph.c src/graph_projection.c src/graph_partition.c src/graph_catalog.c src/graph_named.c src/graph_topology.c src/graph_routes.c src/digest.c src/format.c src/collate.c src/vector.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c src/heap.c src/evict.c
 OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
 # The optional Python module follows CPython's C dialect, not C89.
 PYTHON_INCLUDE ?= $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_paths()["include"])' 2>/dev/null)
@@ -45,7 +45,8 @@ $(BUILD_DIR)/zones.o: src/zones.c include/db.h src/internal.h Makefile | $(BUILD
 
 $(BUILD_DIR)/snapshot.o $(BUILD_DIR)/indexed_snapshot.o $(BUILD_DIR)/snapshot_file.o $(BUILD_DIR)/live.o: src/snapshot.h
 $(BUILD_DIR)/snapshot.o: src/paged_writer.inc
-$(BUILD_DIR)/graph_projection.o $(BUILD_DIR)/graph_partition.o $(BUILD_DIR)/graph_routes.o: src/graph_projection.h
+$(BUILD_DIR)/graph_projection.o $(BUILD_DIR)/graph_partition.o $(BUILD_DIR)/graph_topology.o $(BUILD_DIR)/graph_routes.o: src/graph_projection.h
+$(BUILD_DIR)/graph_catalog.o $(BUILD_DIR)/graph_named.o $(BUILD_DIR)/sql.o $(BUILD_DIR)/db.o $(BUILD_DIR)/dump.o: src/graph_catalog.h
 $(BUILD_DIR)/graph_routes.o: src/graph_risk.inc
 $(BUILD_DIR)/snapshot.o $(BUILD_DIR)/postings.o: src/postings.h
 
@@ -57,7 +58,9 @@ $(BUILD_DIR)/libdsadb.so: $(OBJECTS)
 
 # SQL/CLI (ISO/IEC 9075-3) routines: a library of their own, as their
 # names are the standard's (SQLConnect, SQLFetch, ...).
-$(BUILD_DIR)/sqlcli.o: src/sqlcli.c include/sqlcli.h include/db.h Makefile | $(BUILD_DIR)
+$(BUILD_DIR)/settings.o: src/settings_defaults.h
+
+$(BUILD_DIR)/sqlcli.o: src/sqlcli.c src/settings_defaults.h include/sqlcli.h include/db.h Makefile | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -fPIC -Iinclude -c $< -o $@
 
 $(BUILD_DIR)/libdsadb-cli.a: $(BUILD_DIR)/sqlcli.o
@@ -67,13 +70,23 @@ $(BUILD_DIR)/test-sqlcli: tests/sqlcli.c $(BUILD_DIR)/libdsadb-cli.a $(BUILD_DIR
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -o $@ tests/sqlcli.c $(BUILD_DIR)/libdsadb-cli.a $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
-PROGRAM_SOURCES = src/cli.c src/script.c src/server.c src/upstream.c src/pgtext.c src/shell.c src/editor.c src/pgwire.c
-PROGRAM_HEADERS = src/script.h src/server.h src/upstream.h src/pgtext.h src/shell.h src/editor.h src/pgwire.h
+PROGRAM_SOURCES = src/cli.c src/dump_file.c src/script.c src/server.c src/upstream.c src/pgtext.c src/shell.c src/editor.c src/pgwire.c
+PROGRAM_HEADERS = src/script.h src/dump_file.h src/server.h src/upstream.h src/pgtext.h src/shell.h src/editor.h src/pgwire.h
 
 # The program: the CLI, the shell and the server (POSIX); the library stays C89 alone.
 $(BUILD_DIR)/dsadb: $(PROGRAM_SOURCES) $(PROGRAM_HEADERS) $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(TLS_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -o $@ $(PROGRAM_SOURCES) $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS) $(TLS_LIBS)
+
+$(BUILD_DIR)/test-dump-file: tests/dump_file.c src/dump_file.c src/dump_file.h $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(INCLUDES) $(LDFLAGS) \
+	  -Wl,--wrap=write,--wrap=fsync,--wrap=close,--wrap=linkat \
+	  -o $@ tests/dump_file.c src/dump_file.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
+.PHONY: test-dump-to
+test-dump-to: $(BUILD_DIR)/dsadb $(BUILD_DIR)/test-dump-file
+	./$(BUILD_DIR)/test-dump-file
+	$(PYTHON) -B tests/dump_to.py $(abspath $(BUILD_DIR)/dsadb)
 
 $(BUILD_DIR)/test-db: tests/test_db.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
@@ -86,7 +99,27 @@ $(BUILD_DIR)/test-postings: tests/postings.c src/postings.c src/postings.h inclu
 test-postings: $(BUILD_DIR)/test-postings
 	./$(BUILD_DIR)/test-postings
 
+$(BUILD_DIR)/test-vector-ann: tests/vector_ann.c $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
+.PHONY: test-vector-ann
+test-vector-ann: $(BUILD_DIR)/test-vector-ann
+	./$(BUILD_DIR)/test-vector-ann
+
 $(BUILD_DIR)/test-graph-partition: tests/graph_partition.c $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
+$(BUILD_DIR)/test-graph-catalog: tests/graph_catalog.c src/graph_catalog.h $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(INCLUDES) $(LDFLAGS) \
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
+.PHONY: test-graph-catalog
+test-graph-catalog: $(BUILD_DIR)/test-graph-catalog
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; ./$(BUILD_DIR)/test-graph-catalog "$$tmp/live" "$$tmp/old.snap"
+
+$(BUILD_DIR)/test-graph-topology: tests/graph_topology.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
@@ -176,12 +209,25 @@ python: $(PYTHON_MODULE)
 bench-complete: all $(PYTHON_MODULE)
 	$(PYTHON) bench/complete.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)
 
-$(PYTHON_MODULE): bindings/python/dsadb_module.c bindings/python/graph_methods.inc $(BUILD_DIR)/libdsadb.a include/db.h
+$(PYTHON_MODULE): bindings/python/dsadb_module.c bindings/python/graph_methods.inc bindings/python/vector_methods.inc $(BUILD_DIR)/libdsadb.a include/db.h
 	mkdir -p $(BUILD_DIR)/python
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Wno-missing-field-initializers -Werror -fPIC -shared \
 	  -Iinclude -I$(PYTHON_INCLUDE) $(LDFLAGS) -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
-test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-paged-writer test-paged-spill test-live-views test-kv
+.PHONY: test-conformance
+test-conformance: $(BUILD_DIR)/dsadb $(BUILD_DIR)/embedded $(BUILD_DIR)/test-sqlcli $(PYTHON_MODULE)
+	$(PYTHON) tests/conformance.py $(abspath $(PYTHON_MODULE)) --cli $(abspath $(BUILD_DIR)/dsadb) \
+	  --embedded $(abspath $(BUILD_DIR)/embedded) --sqlcli $(abspath $(BUILD_DIR)/test-sqlcli)
+
+.PHONY: test-vector-ann-python
+test-vector-ann-python: $(PYTHON_MODULE)
+	$(PYTHON) tests/vector_ann.py $(abspath $(PYTHON_MODULE))
+
+.PHONY: test-vector-roundtrip
+test-vector-roundtrip: $(PYTHON_MODULE) $(BUILD_DIR)/libdsadb.so $(BUILD_DIR)/dsadb
+	$(PYTHON) tests/vector_ann_roundtrip.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
+
+test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-paged-writer test-paged-spill test-live-views test-kv test-multimodel
 	$(PYTHON) tests/python_module.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	cd tests && $(PYTHON) fast_paths.py $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/syntax_extras.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
@@ -230,6 +276,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/joined_writes.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/dialects.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/vectors.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/vector_ann.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/hybrid.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/hybrid/windows.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/hybrid/ranking.py $(abspath $(PYTHON_MODULE))
@@ -263,11 +310,12 @@ check-headers: | $(BUILD_DIR)
 .PHONY: embedded test-embedded
 embedded: $(BUILD_DIR)/libdsadb.a $(BUILD_DIR)/embedded check-headers
 
-test-embedded: embedded test-postings test-window-hybrid $(BUILD_DIR)/test-db $(BUILD_DIR)/test-kv $(BUILD_DIR)/test-graph-partition $(BUILD_DIR)/test-graph-routes $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash
+test-embedded: embedded test-postings test-window-hybrid $(BUILD_DIR)/test-db $(BUILD_DIR)/test-kv $(BUILD_DIR)/test-graph-partition $(BUILD_DIR)/test-graph-routes $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash $(BUILD_DIR)/test-graph-topology
 	./$(BUILD_DIR)/test-db
 	./$(BUILD_DIR)/test-kv
 	./$(BUILD_DIR)/test-graph-partition
 	./$(BUILD_DIR)/test-graph-routes
+	./$(BUILD_DIR)/test-graph-topology
 	./$(BUILD_DIR)/test-sort-io
 	./$(BUILD_DIR)/test-snapshot-io
 	./$(BUILD_DIR)/test-live-io
@@ -277,6 +325,34 @@ test-embedded: embedded test-postings test-window-hybrid $(BUILD_DIR)/test-db $(
 test: all test-embedded test-hybrid-reference $(BUILD_DIR)/test-sqlcli
 	./$(BUILD_DIR)/test-sqlcli
 	./$(BUILD_DIR)/dsadb < examples/demo.sql
+
+.PHONY: test-json-dump
+test-json-dump: $(BUILD_DIR)/dsadb
+	$(PYTHON) tests/sql_json_dump.py $(abspath $(BUILD_DIR)/dsadb)
+
+.PHONY: test-json-array
+test-json-array: $(BUILD_DIR)/dsadb $(BUILD_DIR)/libdsadb.so
+	$(PYTHON) tests/sql_json_array.py $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
+
+.PHONY: test-json-object
+test-json-object: $(BUILD_DIR)/dsadb $(BUILD_DIR)/libdsadb.so
+	$(PYTHON) -B tests/sql_json_object.py $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
+
+.PHONY: test-json-format
+test-json-format: $(BUILD_DIR)/dsadb $(BUILD_DIR)/libdsadb.so
+	$(PYTHON) -B tests/sql_json_format.py $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
+
+.PHONY: test-json-serialize
+test-json-serialize: $(BUILD_DIR)/dsadb $(BUILD_DIR)/libdsadb.so
+	$(PYTHON) -B tests/sql_json_serialize.py $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
+
+.PHONY: test-dump-expratomic
+test-dump-expratomic: $(BUILD_DIR)/dsadb
+	$(PYTHON) -B tests/dump_expratomic.py $(abspath $(BUILD_DIR)/dsadb)
+
+.PHONY: test-dump-constraints
+test-dump-constraints: $(BUILD_DIR)/dsadb
+	$(PYTHON) -B tests/dump_constraints.py $(abspath $(BUILD_DIR)/dsadb)
 
 test-differential: all
 	$(PYTHON) tests/paged.py $(abspath $(BUILD_DIR)/dsadb)
@@ -317,6 +393,7 @@ test-differential: all
 	cd tests && $(PYTHON) match_predicate.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	cd tests && $(PYTHON) assertions.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	cd tests && $(PYTHON) normalize.py $(abspath $(BUILD_DIR)/libdsadb.so)
+	cd tests && $(PYTHON) sql_json.py $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
 	cd tests && $(PYTHON) table_like.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	cd tests && $(PYTHON) delta_tables.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	cd tests && $(PYTHON) primary_keys.py $(abspath $(BUILD_DIR)/libdsadb.so)
@@ -327,6 +404,7 @@ test-differential: all
 	$(PYTHON) tests/cli.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/live_cli.py $(abspath $(BUILD_DIR)/dsadb)
 	$(MAKE) test-python
+	$(MAKE) test-release-core
 
 # Every database gets a buffer pool and every row it may evict leaves at
 # every safe point (evict.c): the read paths all run through evicted rows.
@@ -355,15 +433,18 @@ install: all
 clean:
 	rm -rf $(BUILD_DIR)
 
-
-.PHONY: test-graph-reference test-graph
+.PHONY: test-graph-reference test-graph test-graph-topology
 test-graph-reference:
 	$(PYTHON) tests/graph_reference.py
 
 # Graph scripts import dsadb and the examples/ helpers from these paths.
 GRAPH_RUN = PYTHONPATH="$(abspath $(BUILD_DIR)/python):$(CURDIR)" $(PYTHON) -B
 
-test-graph: $(PYTHON_MODULE) $(BUILD_DIR)/dsadb
+test-graph-topology: $(BUILD_DIR)/test-graph-topology $(PYTHON_MODULE)
+	./$(BUILD_DIR)/test-graph-topology
+	$(GRAPH_RUN) tests/graph_topology.py
+
+test-graph: test-graph-catalog test-graph-topology $(PYTHON_MODULE) $(BUILD_DIR)/dsadb
 	$(PYTHON) tests/graph_reference.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/graph_traversal.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) -B tests/graph_components.py $(abspath $(PYTHON_MODULE))
@@ -376,6 +457,50 @@ test-graph: $(PYTHON_MODULE) $(BUILD_DIR)/dsadb
 	$(GRAPH_RUN) tests/graph_failover.py
 	$(GRAPH_RUN) tests/graph_closures.py
 	$(GRAPH_RUN) examples/graph_smoke.py
+
+# The named query API resolves SQL property graph definitions at each call.
+.PHONY: test-graph-named
+test-graph-named: $(PYTHON_MODULE)
+	$(GRAPH_RUN) tests/graph_named.py
+
+$(BUILD_DIR)/graph_named.o $(BUILD_DIR)/sql.o $(BUILD_DIR)/db.o: src/graph_match.h
+test-graph: test-graph-named test-graph-table test-graph-dump test-graph-inspect test-graph-properties
+
+.PHONY: test-graph-properties
+test-graph-properties: $(PYTHON_MODULE) $(BUILD_DIR)/dsadb $(BUILD_DIR)/test-graph-properties
+	./$(BUILD_DIR)/test-graph-properties
+	$(GRAPH_RUN) tests/graph_properties.py $(abspath $(BUILD_DIR)/dsadb)
+
+$(BUILD_DIR)/test-graph-properties: tests/graph_properties.c $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
+.PHONY: test-graph-inspect
+test-graph-inspect: $(PYTHON_MODULE) $(BUILD_DIR)/dsadb $(BUILD_DIR)/test-graph-catalog $(BUILD_DIR)/test-graph-inspect
+	./$(BUILD_DIR)/test-graph-inspect
+	$(GRAPH_RUN) tests/graph_inspect.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(BUILD_DIR)/test-graph-catalog)
+
+$(BUILD_DIR)/test-graph-inspect: tests/graph_inspect.c $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
+.PHONY: test-graph-dump
+test-graph-dump: $(PYTHON_MODULE) $(BUILD_DIR)/dsadb $(BUILD_DIR)/test-graph-catalog $(BUILD_DIR)/test-graph-dump-auth
+	./$(BUILD_DIR)/test-graph-dump-auth
+	$(GRAPH_RUN) tests/graph_dump.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(BUILD_DIR)/test-graph-catalog)
+
+$(BUILD_DIR)/test-graph-dump-auth: tests/graph_dump_auth.c $(BUILD_DIR)/libdsadb.a src/internal.h include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(INCLUDES) $(LDFLAGS) \
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
+.PHONY: test-graph-table
+test-graph-table: $(PYTHON_MODULE) $(BUILD_DIR)/test-graph-table
+	./$(BUILD_DIR)/test-graph-table
+	$(GRAPH_RUN) tests/graph_table.py
+
+$(BUILD_DIR)/test-graph-table: tests/graph_table.c $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
 # Every small network, exhaustively; slower than test-graph.
 .PHONY: test-graph-exhaustive
@@ -443,6 +568,18 @@ test-indexed: test-paged-secondary $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
 bench-indexed: $(BUILD_DIR)/dsadb
 	$(PYTHON) bench/indexed.py --binary $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)
 
+$(BUILD_DIR)/test-paged-expr: tests/paged_expr.c $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
+.PHONY: test-paged-expr
+test-paged-expr: $(BUILD_DIR)/dsadb $(BUILD_DIR)/test-paged-expr $(PYTHON_MODULE)
+	$(PYTHON) -B tests/paged_expr.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(BUILD_DIR)/test-paged-expr) $(abspath $(PYTHON_MODULE))
+
+.PHONY: test-paged-layout
+test-paged-layout: $(BUILD_DIR)/dsadb $(BUILD_DIR)/test-paged-expr $(PYTHON_MODULE)
+	$(PYTHON) -B tests/paged_layout.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(BUILD_DIR)/test-paged-expr) $(abspath $(PYTHON_MODULE))
+
 .PHONY: test-live-index bench-live-index
 test-live-index: $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
 	$(PYTHON) tests/live_index.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(PYTHON_MODULE))
@@ -471,6 +608,10 @@ test-kv: $(PYTHON_MODULE)
 bench-kv: $(PYTHON_MODULE)
 	$(PYTHON) bench/kv.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)
 
+.PHONY: bench-kv-multi
+bench-kv-multi: $(PYTHON_MODULE)
+	$(PYTHON) bench/kv_multi.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)
+
 .PHONY: bench-expiry
 bench-expiry: $(PYTHON_MODULE)
 	$(PYTHON) bench/expiry.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)
@@ -485,3 +626,48 @@ test-live-views: $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
 
 bench-live-views: $(PYTHON_MODULE)
 	$(PYTHON) bench/live_views.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)
+
+# Run the same workload through the SQL, graph, search and KV surfaces.
+.PHONY: test-multimodel
+test-multimodel: $(PYTHON_MODULE)
+	$(GRAPH_RUN) tests/multimodel_atomic.py
+	$(GRAPH_RUN) tests/multimodel_named.py
+	$(GRAPH_RUN) tests/multimodel_labeled.py
+
+# Isolated loopback, without psycopg, psql, or Unix-domain sockets.
+.PHONY: test-server-tcp
+test-server-tcp: $(BUILD_DIR)/dsadb
+	$(PYTHON) -B tests/tcp_replication_smoke.py $(abspath $(BUILD_DIR)/dsadb)
+
+# Uses optional psycopg, unlike the TCP release smoke above.
+.PHONY: test-bench-dsadb-tcp
+test-bench-dsadb-tcp: $(BUILD_DIR)/dsadb
+	$(PYTHON) -B tests/tcp_benchmark.py $(abspath $(BUILD_DIR)/dsadb)
+
+# CLI export/import of a single committed graph, JSON and key-map workload.
+.PHONY: test-multimodel-dump
+test-multimodel-dump: $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
+	$(GRAPH_RUN) tests/multimodel_dump.py $(abspath $(BUILD_DIR)/dsadb)
+
+# Single-transaction CLI replay, graph metadata and mixed indexes.
+.PHONY: test-atomic-indexed-restore
+test-atomic-indexed-restore: $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
+	$(GRAPH_RUN) tests/atomic_indexed_restore.py $(abspath $(BUILD_DIR)/dsadb)
+
+# Roles, graph properties and validated foreign keys across CLI replay.
+.PHONY: test-atomic-fk-restore
+test-atomic-fk-restore: $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
+	$(GRAPH_RUN) tests/atomic_fk_restore.py $(abspath $(BUILD_DIR)/dsadb)
+
+# Targeted release gates; broad differential, sanitizer and Nix suites
+# remain separate. Individual failures propagate through Make.
+.PHONY: test-release-core
+test-release-core: test-conformance test-graph-catalog test-graph-named \
+  test-graph-table test-graph-inspect test-graph-properties test-graph-dump \
+  test-dump-to test-dump-expratomic test-dump-constraints test-paged-expr \
+  test-paged-layout test-json-dump test-json-array test-json-object test-json-format \
+  test-json-serialize test-vector-ann test-vector-ann-python test-vector-roundtrip test-kv \
+  test-multimodel test-multimodel-dump test-atomic-indexed-restore \
+  test-atomic-fk-restore test-server-tcp $(BUILD_DIR)/libdsadb.so
+	$(PYTHON) -B tests/sql_json.py $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
+

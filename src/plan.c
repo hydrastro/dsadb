@@ -187,6 +187,14 @@ static db_status_t bind_row_id(db_stmt_t *s, db_expr_t *expr)
     return db_fail(s->db, DB_NOT_FOUND, expr->offset, "unknown ROW_ID source");
 }
 
+static int same_json_options(const db_value_t *a, const db_value_t *b)
+{
+    return a->type == b->type && a->zone == b->zone &&
+           a->u.cast.precision == b->u.cast.precision && a->u.cast.scale == b->u.cast.scale &&
+           a->u.cast.smallint == b->u.cast.smallint && a->u.cast.fixed_char == b->u.cast.fixed_char &&
+           a->u.cast.char_limit == b->u.cast.char_limit;
+}
+
 static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
 {
     size_t i;
@@ -206,6 +214,7 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
              x->op == OP_NORMALIZE || x->op == OP_IS_NORMALIZED || x->op == OP_PERIOD_PREDICATE ||
              x->op == OP_RTRIM || x->op == OP_POSITION || x->op == OP_SUBSTRING || x->op == OP_OVERLAY) &&
             x->value.u.basic.integer != y->value.u.basic.integer) return 0;
+        if (DB_JSON_OP(x->op) && !same_json_options(&x->value, &y->value)) return 0;
         if (x->op == OP_SUBQUERY && x->value.u.query != y->value.u.query) return 0;
         /* Call sites have their own bodies: compare the functions. */
         if (x->op == OP_CALL && x->value.u.call != y->value.u.call &&
@@ -3226,7 +3235,9 @@ static int same_tree(const db_stmt_t *s, const db_expr_t *a, const db_expr_t *b,
     }
     if (a->op < OP_NEG || a->op == OP_SUBQUERY || a->op == OP_CALL || a->index != b->index ||
         a->value.type != b->value.type) return 0;
-    if (a->op == OP_CAST || a->op == OP_TRY_CAST) {
+    if (DB_JSON_OP(a->op)) {
+        if (!same_json_options(&a->value, &b->value)) return 0;
+    } else if (a->op == OP_CAST || a->op == OP_TRY_CAST) {
         if (a->value.u.cast.precision != b->value.u.cast.precision || a->value.u.cast.scale != b->value.u.cast.scale ||
             a->value.u.cast.smallint != b->value.u.cast.smallint ||
             a->value.u.cast.fixed_char != b->value.u.cast.fixed_char ||
@@ -5217,6 +5228,10 @@ db_status_t db_compile(db_stmt_t *s)
     if (s->kind == ST_CALL) {
         s->plan = "CALL";
         return db_call_prepare(s);
+    }
+    if (s->kind == ST_PROPERTY_GRAPH) {
+        s->plan = s->graph_definition ? "CREATE PROPERTY GRAPH" : "DROP PROPERTY GRAPH";
+        return DB_OK;
     }
     if (s->kind == ST_MATVIEW || s->kind == ST_COMMENT || s->kind == ST_COLLATION || s->kind == ST_POLICY ||
         s->kind == ST_PARTITION || s->kind == ST_FOREIGN || s->kind == ST_DROP_LIST || s->kind == ST_OWNED ||

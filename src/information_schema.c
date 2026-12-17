@@ -1330,8 +1330,8 @@ static const struct { const char *id, *name; int supported; const char *comment;
     {"2", "Foundation (SQL/Foundation)", 0, "most of it; see sql_features"},
     {"3", "Call-Level Interface (SQL/CLI)", 0, "libdsadb-cli: handles, parameters, columns, fetch, "
      "diagnostics, transactions, Tables/Columns/PrimaryKeys; no descriptors or data at execution"},
-    {"4", "Persistent Stored Modules (SQL/PSM)", 0, "routines and their statements; no SQL modules"},
-    {"9", "Management of External Data (SQL/MED)", 0, NULL},
+    {"4", "Persistent Stored Modules (SQL/PSM)", 0, "routines, procedural statements and SQL modules; full part not verified"},
+    {"9", "Management of External Data (SQL/MED)", 0, "file-backed foreign tables; full part not verified"},
     {"10", "Object Language Bindings (SQL/OLB)", 0, NULL},
     {"11", "Information and Definition Schema (SQL/Schemata)", 0, "most views; see sql_features"},
     {"13", "Routines and Types Using the Java Programming Language (SQL/JRT)", 0, NULL},
@@ -1394,11 +1394,13 @@ static db_status_t conformance_view(db_t *db, db_table_t *view)
             {"10003", "CATALOG NAME", -1, "Y", "the one catalog is dsadb"},
             {"17", "DBMS NAME", -1, "DSA DB", NULL},
             {"18", "DBMS VERSION", -1, NULL, NULL},
-            {"26", "DEFAULT TRANSACTION ISOLATION", 8, NULL, "SERIALIZABLE"},
+            {"26", "DEFAULT TRANSACTION ISOLATION", -1, NULL, NULL},
             {"28", "IDENTIFIER CASE", 2, NULL, "unquoted identifiers are folded to lower case"},
             {"46", "TRANSACTION CAPABLE", 2, NULL, "data changes and schema changes alike"},
             {"85", "NULL COLLATION", 1, NULL, "nulls sort before other values"}
         };
+        long isolation;
+        isolation = db_setting_default(DB_SETTING_DEFAULT_ISOLATION);
         a = b = c = 0;
         sscanf(DB_VERSION, "%u.%u.%u", &a, &b, &c);
         sprintf(version, "%02u.%02u.%04u", a % 100, b % 100, c % 10000);
@@ -1411,6 +1413,10 @@ static db_status_t conformance_view(db_t *db, db_table_t *view)
             if (info[i].integer >= 0) v[2] = integer_value(info[i].integer);
             if (info[i].text) v[3] = text_value(info[i].text);
             if (!strcmp(info[i].id, "18")) v[3] = text_value(version);
+            if (!strcmp(info[i].id, "26")) {
+                v[2] = integer_value(1L << isolation);
+                v[4] = text_value(db_setting_choice_name(DB_SETTING_DEFAULT_ISOLATION, isolation));
+            }
             if (info[i].comment) v[4] = text_value(info[i].comment);
             status = append(db, view, v);
         }

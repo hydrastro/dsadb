@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "db.h"
+#include "dump_file.h"
 #include "script.h"
 #include "pgtext.h"
 #include "server.h"
@@ -669,7 +670,9 @@ static void usage(FILE *out)
         "  --memory-limit BYTES  --buffer-pool BYTES  --sort-memory BYTES  --temp-dir DIR\n",
         "  --set NAME=VALUE  an engine setting, as SET does it\n",
         "  --timeout-ms MS   each statement's time limit\n",
-        "  --dump            the database as SQL     --integrity-check\n",
+        "  --dump            the database as SQL on stdout\n",
+        "  --dump-to FILE    publish a complete SQL dump at a new file\n",
+        "  --integrity-check\n",
         "  --memory-stats  --sort-stats  --join-stats  --scan-stats\n",
         "\nThe server (--serve):\n",
         "  --host ADDR --port N --socket-dir DIR --no-tcp --no-socket --max-connections N\n",
@@ -697,7 +700,7 @@ int main(int argc, char **argv)
 {
     db_t *db;
     const char *argument;
-    const char *load_path, *save_path, *directory;
+    const char *load_path, *save_path, *directory, *dump_path;
     db_status_t status;
     size_t sort_memory, write_memory, spill_limit;
     db_config_t config;
@@ -748,7 +751,7 @@ int main(int argc, char **argv)
     write_set = 0; write_memory = 0;
     spill_set = 0; spill_limit = 0;
     indexed = vacuum_indexed = rebuild_index = 0;
-    argument = load_path = save_path = directory = NULL;
+    argument = load_path = save_path = directory = dump_path = NULL;
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
         puts("dsadb " DB_VERSION " (C89; snapshot format 1)"); return EXIT_SUCCESS;
     }
@@ -831,7 +834,17 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--compact-paged") && !rebuild_index) { rebuild_index = 2; continue; }
         if (!strcmp(argv[i], "--vacuum-indexed")) { vacuum_indexed = 1; continue; }
         if (!strcmp(argv[i], "--integrity-check")) { integrity = 1; continue; }
-        if (!strcmp(argv[i], "--dump")) { dump = 1; continue; }
+        if (!strcmp(argv[i], "--dump")) {
+            if (dump_path) goto usage;
+            dump = 1;
+            continue;
+        }
+        if (!strcmp(argv[i], "--dump-to")) {
+            if (dump || i + 1 >= argc) goto usage;
+            dump_path = argv[++i];
+            dump = 1;
+            continue;
+        }
         if (!strcmp(argv[i], "--scan-stats")) { show_stats |= 4; continue; }
         if (strcmp(argv[i], "--join-stats") == 0) { show_stats |= 2; continue; }
         if (!strcmp(argv[i], "--paged-write") && !paged) { paged = 2; continue; }
@@ -975,6 +988,8 @@ int main(int argc, char **argv)
         return shell_main(&shell);
     }
     if (shell.command_count || shell.file_count) shell_wanted = 1;
+    if (dump_path && (serving || shell_wanted || base_backup_dir || recover_from || rewind_from ||
+                     save_path || vacuum_indexed)) goto usage;
     if ((write_set || spill_set) && paged != 2) goto usage;
     if (paged && (recover_from || base_backup_dir || rewind_from || serving || serve.replica_of)) goto usage;
     if (paged == 2 && (!directory || load_path || save_path || dump)) goto usage;
@@ -1100,6 +1115,9 @@ int main(int argc, char **argv)
                 directory ? directory : (load_path ? load_path : "database"));
         if (paged == 2 && status == DB_STATE)
             fputs("paged writes require an existing live index and a supported catalog\n", stderr);
+        if (paged && directory && status == DB_UNSUPPORTED)
+            fputs("paged replay cannot apply a column layout change; close readers and run "
+                  "resident VACUUM (INDEXED), then reopen\n", stderr);
         return EXIT_FAILURE;
     }
     db_set_max_prepared_transactions(db, (long)max_prepared);
@@ -1210,7 +1228,11 @@ int main(int argc, char **argv)
                             db_save_snapshot(db, save_path)) != DB_OK) {
         report_error(db); ok = 0;
     }
-    if (ok && dump && db_dump(db, dump_out, NULL) != DB_OK) {
+    if (ok && dump_path) {
+        /* Do not publish when preceding SQL output already failed. */
+        if (fflush(stdout) == EOF) { fputs("output error\n", stderr); ok = 0; }
+        else ok = cli_dump_file(db, dump_path);
+    } else if (ok && dump && db_dump(db, dump_out, NULL) != DB_OK) {
         report_error(db); ok = 0;
     }
     if (show_memory || (show_stats & 4)) {

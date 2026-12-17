@@ -121,6 +121,42 @@ with dsadb.connect() as db:
   per key in one transaction or nested savepoint. Limit bounds the number
   of deletes. Finding them can scan the whole table. Schedule this from
   a writer to reclaim rows. There is no background thread.
+- `sweep_range(low, high, limit=100)` does the same work in an inclusive
+  signed 32-bit key band. For example, `cache.sweep_range(1, 1000, limit=64)`
+  lets a maintenance job reclaim keys from one band at a time. Deadline
+  order and key tie-breaking apply within that band, not across bands.
+  Reversed bounds or a zero limit remove nothing. The planner can restrict
+  candidate reads by a primary-key access path; there is still no deadline
+  index, and a sweep can scan and sort the matching interval. The engine
+  keeps only a key per selected candidate before applying guarded deletes.
+  Transaction journals and sorter memory still depend on the workload.
+  The selection and every delete share one sampled cutoff.
+
+For sparse deadlines, use `sweep_page(low, high, limit=100, after=None)`.
+It works in **ascending key order**, not deadline order. Each page inspects
+up to `limit` existing keys, including live and permanent keys, and deletes
+only those with a deadline at or before the page's sampled clock. It
+returns `(visited, deleted, next_after)`. The limit caps rows considered
+for deletion, not storage page reads, recovery, or sort costs when an
+ordered index path is unavailable. Reversed bounds or a zero limit give
+an empty page.
+
+```python
+after = None
+while True:
+    visited, removed, after = cache.sweep_page(1, 1_000_000, limit=128, after=after)
+    if after is None:
+        break
+```
+
+Pass a continuation with the same inclusive bounds. The cursor is an
+exclusive last-key value, not a row ID or pinned snapshot. Continue even
+if no rows were deleted: a page can contain only live keys, and an exact
+full page can be followed by an empty one. Committed changes between calls
+are visible; new keys at or below the continuation are skipped until
+another pass from the beginning. An error rolls back a whole page, and an
+outer transaction can roll back multiple successful pages together.
+
 
 Each call uses the connection's UTC wall clock. A pinned reader freezes
 database contents, while time continues to advance. To freeze both,
@@ -130,13 +166,20 @@ until deletion. Back up or compact the table like any other SQL data.
 
 C programs open the same table with `db_kv_open_expiring` and use
 `db_kv_put_ttl`, `db_kv_expire`, `db_kv_persist`, `db_kv_ttl`, `db_kv_deadline` and
-`db_kv_sweep`. For `DB_KV_PUT_TTL` and `DB_KV_EXPIRE`, pass seconds in
-`expected.value`. Supply a 32-byte UTC text buffer to `db_kv_deadline`.
+`db_kv_sweep`. To restrict cleanup, use
+`db_kv_sweep_range(map, low, high, limit, &deleted)`.
+For key-order cleanup use `db_kv_sweep_page(map, low, high, after, limit, &page)`.
+Pass `NULL` initially and use `&page.next_after` to resume when
+`page.has_next` is true. Failed calls leave the page empty. For `DB_KV_PUT_TTL`
+and `DB_KV_EXPIRE`, pass seconds in `expected.value`.
+Supply a 32-byte UTC text buffer to `db_kv_deadline`.
 An empty string with a true found flag identifies a permanent key.
 
 Use `nix run .#benchmark-expiry` or `make bench-expiry` for a matched
-comparison of SQL reads, single map calls, bulk calls and a separate
-ordered sweep. The offline report includes samples and build metadata.
+comparison of SQL reads, single map calls, bulk calls and three ways
+to delete the same expired rows: whole-map sweep, key-band sweep and
+key-order paging. The report includes samples, paged I/O counters and
+build metadata.
 Use `--rows`, `--queries`, `--batch`, `--sweep` and `--repeat` to vary sizes.
 
 ## Ordered ranges
@@ -256,6 +299,42 @@ The command array and result list are Python allocations outside the engine
 memory budget. Use bounded chunks for large inputs. To keep several chunks
 atomic together, wrap them in a SQL transaction and roll back on failure.
 
+### Batches across maps
+
+Use `db.kv_apply(items)` when changes must be atomic across several maps
+opened on the same connection. Each item must be a `(map, operation)`
+tuple. Operation tuples and result values are the same as for `map.apply`.
+The batch samples the UTC clock once for all expiry-enabled maps, even
+when ordinary operations are interleaved. It can include multiple views
+of the same table. A pinned reader accepts a batch containing only
+`get` and `check`. A closed or another connection's view is rejected
+before any operation runs.
+
+```python
+with dsadb.connect() as db:
+    db.execute("CREATE TABLE jobs(k INT PRIMARY KEY, v INT, until_at TIMESTAMP(6))")
+    db.execute("CREATE TABLE queue(k INT PRIMARY KEY, v INT)")
+    jobs = db.kv("jobs", "k", "v", expiry="until_at")
+    queue = db.kv("queue", "k", "v")
+    assert db.kv_apply([
+        (jobs, ("check", 7, dsadb.MISSING)),
+        (jobs, ("put", 7, None, 60)),
+        (queue, ("put", 7, 42)),
+        (queue, ("get", 7)),
+    ]) == [None, None, None, 42]
+```
+
+A write batch commits once or uses one nested savepoint. For example, a
+failed check on the queue undoes any earlier changes to `jobs` in the
+batch. The returned list is ordered globally across the input, and
+`db.changes` is the total successful writes. Do not retry an uncertain
+commit before closing and checking what survived.
+
+Run `make bench-kv-multi` to compare this API with consecutive
+single-map batches inside an explicit transaction. Both paths commit
+once per batch, return the same results, and check values and expiry
+values after reopening both resident and paged databases.
+
 ### C batch API
 
 Fill an array of `db_kv_op_t`. Set `action` and `key` in every entry.
@@ -285,6 +364,13 @@ provisional result. GET and CHECK include the observed state. For writes,
 The callback must not reenter the connection. Keep results private until
 the call and any enclosing transaction commit successfully. External effects
 of the callback cannot be undone.
+
+For multiple maps, put the target `db_kv_t *` and its `db_kv_op_t` into
+each `db_kv_multi_op_t` and call `db_kv_apply_multi(db, ops, count, result,
+user, failed)`. The same callback and failed-index rules apply. Aliases
+of the same table see earlier writes within the batch. All views must
+remain open, and callbacks must not reenter the connection or mutate
+the input while the batch is running.
 
 ## Supported handles and semantics
 

@@ -48,11 +48,13 @@ void db_undo_to(db_t *db, size_t count)
         ds_vec_pop(&db->journal, &entry);
         t = entry.table;
         if (t) t->write_serial++;
-        /* Undone policies, partitions or foreign tables: statements that
-         * read them are prepared again. */
+        /* Undone policies, partitions, foreign tables or property graphs:
+         * statements that resolve through them are prepared again. */
         if (t && t->name[0] == '.' && !resolved &&
             (!strcmp(t->name, ".policies") || !strcmp(t->name, ".row_security") ||
-             !strcmp(t->name, ".partitions") || !strcmp(t->name, ".foreign")))
+             !strcmp(t->name, ".partitions") || !strcmp(t->name, ".foreign") ||
+             !strcmp(t->name, ".property_graphs") || !strcmp(t->name, ".property_graph_members") ||
+             !strcmp(t->name, ".property_graph_fields")))
             resolved = 1;
         /* Columns borrow their domain's default from the domain's entry. */
         if (t && db_is_domain(t)) domains = 1;

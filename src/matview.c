@@ -20,11 +20,20 @@ static int hidden_present(db_t *db)
 void db_sql_add(db_sql_text_t *b, const char *text, size_t n)
 {
     char *grown;
-    size_t want;
+    size_t want, need;
     if (b->failed) return;
-    if (b->size + n + 1 > b->capacity) {
-        want = b->capacity ? b->capacity * 2 : 256;
-        while (want < b->size + n + 1) want *= 2;
+    if (n >= DB_NONE - b->size) {
+        b->db->allocation_error = DB_LIMIT;
+        b->failed = 1;
+        return;
+    }
+    need = b->size + n + 1;
+    if (need > b->capacity) {
+        want = b->capacity ? b->capacity : 256;
+        while (want < need) {
+            if (want > DB_NONE / 2) { want = need; break; }
+            want *= 2;
+        }
         grown = (char *)db_alloc(b->db, want);
         if (!grown) { b->failed = 1; return; }
         if (b->size) memcpy(grown, b->data, b->size);
@@ -32,7 +41,7 @@ void db_sql_add(db_sql_text_t *b, const char *text, size_t n)
         b->data = grown;
         b->capacity = want;
     }
-    memcpy(b->data + b->size, text, n);
+    if (n) memcpy(b->data + b->size, text, n);
     b->size += n;
     b->data[b->size] = '\0';
 }
@@ -51,6 +60,29 @@ void db_sql_quoted(db_sql_text_t *b, const char *text, char quote)
         if (*at == quote) db_sql_add(b, at, 1);
     }
     db_sql_add(b, &quote, 1);
+}
+
+/* SQL TEXT cells are counted. Use E'...' for NUL or backslash so neither
+ * the input splitter nor string-escape settings can change their bytes. */
+void db_sql_text_literal(db_sql_text_t *b, const char *text, size_t size)
+{
+    size_t i, start;
+    int escaped;
+    escaped = size != 0 && (memchr(text, '\0', size) || memchr(text, '\\', size));
+    db_sql_put(b, escaped ? "E'" : "'");
+    start = 0;
+    for (i = 0; i < size && !b->failed; i++) {
+        const char *replacement;
+        if (text[i] == '\'') replacement = "''";
+        else if (text[i] == '\0') replacement = "\\000";
+        else if (text[i] == '\\') replacement = "\\\\";
+        else continue;
+        if (i > start) db_sql_add(b, text + start, i - start);
+        db_sql_put(b, replacement);
+        start = i + 1;
+    }
+    if (size > start) db_sql_add(b, text + start, size - start);
+    db_sql_put(b, "'");
 }
 
 /* The view's key as a qualified name: "schema"."name", public's too. */

@@ -21,7 +21,8 @@ typedef enum db_status {
     DB_TYPE = -5, DB_RANGE = -6, DB_NOT_FOUND = -7, DB_CONSTRAINT = -8,
     DB_BUSY = -9, DB_STATE = -10, DB_CANCELLED = -11,
     DB_IO = -12, DB_CORRUPT = -13, DB_FORMAT = -14, DB_IO_UNCERTAIN = -15,
-    DB_DENIED = -16                /* A privilege is missing (SQLSTATE class 42, 0P, 0L). */
+    DB_DENIED = -16,               /* A privilege is missing (SQLSTATE class 42, 0P, 0L). */
+    DB_UNSUPPORTED = -17           /* Valid operation not implemented in the selected mode. */
 } db_status_t;
 
 typedef enum db_type {
@@ -220,6 +221,9 @@ void db_indexed_stats(db_t *db, db_indexed_stats_t *out);
  * privileges and comments, in an order a new database accepts (dsadb
  * --dump). write() gets the text in pieces; an error it returns stops
  * the dump and is returned. */
+/* A complete logical dump is owner-only. A denied request never calls
+ * the writer. Back up the result as private data, not a row-filtered view.
+ * The writer must not make calls on the database handle it is dumping. */
 typedef db_status_t (*db_dump_writer_t)(void *user, const char *text, size_t size);
 db_status_t db_dump(db_t *db, db_dump_writer_t write, void *user);
 db_status_t db_open_snapshot(const db_config_t *config, const char *path, db_t **out);
@@ -720,6 +724,37 @@ typedef struct db_integer_hit {
 } db_integer_hit_t;
 db_status_t db_lookup_integers(db_stmt_t *stmt, const long *keys, size_t count,
                                db_integer_hit_t *out);
+/* An in-memory cosine candidate index over one bound, two-column SELECT
+ * (non-NULL INTEGER id, DOUBLE PRECISION ARRAY embedding). It copies just
+ * the visible rows; NULL and zero embeddings have no direction and are
+ * omitted, but count toward max_rows. Retained IDs must be unique.
+ * Build is autocommit-only and consumes/resets the statement. A completed
+ * index need not keep the statement alive, but must be freed before closing
+ * the database. It is not a SQL index and never changes ORDER BY semantics. */
+typedef struct db_vector_knn db_vector_knn_t;
+typedef struct db_vector_neighbor {
+    long id;
+    double distance;                 /* Exact cosine distance for this candidate. */
+} db_vector_neighbor_t;
+typedef struct db_vector_ann_options {
+    unsigned int hamming_radius;     /* 0 (matching bucket), 1 or 2. */
+    size_t max_candidates;            /* Positive cap on exact distance evaluations. */
+} db_vector_ann_options_t;
+typedef struct db_vector_knn_stats {
+    size_t indexed, buckets_probed, examined;
+} db_vector_knn_stats_t;
+db_status_t db_vector_knn_build(db_stmt_t *projection, size_t dimensions, unsigned int signature_bits,
+                                size_t max_rows, db_vector_knn_t **out);
+/* Search repeatedly on the same host handle/session, without interleaving
+ * SQL execution. Rebuild after intervening SQL or a visibility change.
+ * NULL options scans exhaustively. Non-NULL opts into approximation: search
+ * may return fewer than k, with no silent full scan. Ties are by smaller ID.
+ * The caller supplies room for k hits. On error, *count is zero. */
+db_status_t db_vector_knn_search(db_vector_knn_t *index, const double *query, size_t dimensions, size_t k,
+                                 const db_vector_ann_options_t *approximate, db_vector_neighbor_t *hits,
+                                 size_t *count, db_vector_knn_stats_t *stats);
+void db_vector_knn_free(db_vector_knn_t *index);
+
 /* A graph projection is one bound SELECT of four INTEGER columns
  * (kind, id, src, dst). Kind 0 emits a vertex, ignoring src and dst.
  * Kind 1 emits an edge. IDs are non-NULL and unique within each kind.
@@ -738,6 +773,39 @@ typedef struct db_graph_path {
 } db_graph_path_t;
 db_status_t db_graph_shortest_path(db_stmt_t *projection, long start, long target,
                                     db_graph_direction_t direction, size_t max_hops, db_graph_path_t *out);
+/* A copied named graph definition. All relations are in public. Key
+ * names belong to the member's table; an endpoint's label identifies
+ * the vertex member to which the edge's source/destination key maps.
+ * Both arrays are sorted by exact (case-sensitive) label. */
+#define DB_GRAPH_DEFINITION_LIMIT 8
+#define DB_GRAPH_IDENTIFIER_BYTES 64
+typedef struct db_graph_vertex_mapping {
+    char label[DB_GRAPH_IDENTIFIER_BYTES], table[DB_GRAPH_IDENTIFIER_BYTES], key[DB_GRAPH_IDENTIFIER_BYTES];
+} db_graph_vertex_mapping_t;
+typedef struct db_graph_edge_mapping {
+    char label[DB_GRAPH_IDENTIFIER_BYTES], table[DB_GRAPH_IDENTIFIER_BYTES], key[DB_GRAPH_IDENTIFIER_BYTES];
+    char source_label[DB_GRAPH_IDENTIFIER_BYTES], source_key[DB_GRAPH_IDENTIFIER_BYTES];
+    char destination_label[DB_GRAPH_IDENTIFIER_BYTES], destination_key[DB_GRAPH_IDENTIFIER_BYTES];
+} db_graph_edge_mapping_t;
+typedef struct db_graph_definition {
+    size_t vertex_count, edge_count;
+    db_graph_vertex_mapping_t vertices[DB_GRAPH_DEFINITION_LIMIT];
+    db_graph_edge_mapping_t edges[DB_GRAPH_DEFINITION_LIMIT];
+} db_graph_definition_t;
+/* Look up an exact stored graph name in the current view, without reading
+ * backing data rows or caching grants. Nonowners must have SELECT on every
+ * mapped key and endpoint column, including isolated vertex keys. Missing
+ * and inaccessible names both return 42501 for nonowners. The supplied
+ * output is cleared on failure and never borrows from the database. */
+db_status_t db_graph_inspect(db_t *db, const char *name, db_graph_definition_t *out);
+
+/* Search a named property graph from the current catalog/read view.
+ * The name is its exact stored identifier (unquoted SQL folds to lower
+ * case). Each call resolves again and applies the invoker's SQL grants
+ * and row policies to both backing relations. Result and ownership are
+ * as for db_graph_shortest_path, with an empty result on failure. */
+db_status_t db_graph_named_shortest_path(db_t *db, const char *name, long start, long target,
+                                        db_graph_direction_t direction, size_t max_hops, db_graph_path_t *out);
 /* A batch reads the projection once and runs at most one BFS per start
  * vertex. Supply disjoint arrays of count pairs and count empty paths.
  * The paths follow input order and own separate results, even for
@@ -916,6 +984,28 @@ size_t db_graph_partition_find(const db_graph_partition_t *p, long vertex);
  * Release the returned array with db_free_bytes before closing db. */
 db_status_t db_graph_partition_sizes(db_t *db, const db_graph_partition_t *p, size_t **out);
 
+typedef struct db_graph_layer {
+    long vertex;
+    size_t layer; /* zero-based round, DB_GRAPH_UNREACHABLE if blocked */
+} db_graph_layer_t;
+
+typedef struct db_graph_topology {
+    db_graph_layer_t *rows; /* ascending signed vertex ID */
+    size_t count, runnable, layers;
+    long *cycle; /* one forward cycle witness, first vertex repeated; NULL on a DAG */
+    size_t cycle_count;
+} db_graph_topology_t;
+
+/* A bound, idle graph SELECT (kind,id,src,dst) with edges from prerequisites
+ * to consumers. Input limits count rows before closures, including dangling
+ * edges. The statement is consumed and reset, preserving binds.
+ * Cycles are not errors: vertices on or downstream of a cycle are blocked.
+ * On failure the output is empty. Pass a fresh output or free the old result
+ * on its owning database before reuse or close. */
+db_status_t db_graph_topology_run(db_stmt_t *statement, size_t max_rows,
+                                 const db_graph_closures_t *closures, db_graph_topology_t *out);
+void db_graph_topology_free(db_t *db, db_graph_topology_t *out);
+
 /* Integer key/value view of an existing two-column table. Names are
  * exact, unqualified ASCII identifiers of at most 63 bytes. Use in the
  * embedded owner session. Close each view before closing the database.
@@ -941,6 +1031,24 @@ db_status_t db_kv_ttl(db_kv_t *map, long key, db_integer_hit_t *out);
 /* Reclaim at most limit expired rows in (deadline, key) order.
  * Zero is a no-op. Failures undo the entire sweep. */
 db_status_t db_kv_sweep(db_kv_t *map, size_t limit, size_t *deleted);
+/* Same sweep in the inclusive signed 32-bit key interval [low, high].
+ * Reversed bounds are empty. Limit must be <= DB_INTEGER_MAX.
+ * All candidates and guarded deletes use one sampled cutoff. */
+db_status_t db_kv_sweep_range(db_kv_t *map, long low, long high,
+                              size_t limit, size_t *deleted);
+/* Visit at most limit existing keys in ascending key order in [low, high],
+ * strictly after *after if provided. Count live and permanent keys toward
+ * the limit. Delete just the expired keys visited, using one sampled cutoff.
+ * The page is atomic. Leave *out empty on failure. An empty page has no
+ * continuation. A full nonterminal page sets has_next and next_after; the
+ * next call may return no keys. Continuations do not pin a database view. */
+typedef struct db_kv_sweep_page {
+    size_t visited, deleted;
+    long next_after;
+    int has_next;
+} db_kv_sweep_page_t;
+db_status_t db_kv_sweep_page(db_kv_t *map, long low, long high, const long *after,
+                             size_t limit, db_kv_sweep_page_t *out);
 void db_kv_close(db_kv_t *map);
 db_status_t db_kv_get(db_kv_t *map, long key, db_integer_hit_t *out);
 db_status_t db_kv_get_many(db_kv_t *map, const long *keys, size_t count, db_integer_hit_t *out);
@@ -990,6 +1098,18 @@ typedef struct db_kv_op {
 typedef db_status_t (*db_kv_result_fn)(void *user, size_t index, db_integer_hit_t value, int changed);
 db_status_t db_kv_apply(db_kv_t *map, const db_kv_op_t *ops, size_t count,
                         db_kv_result_fn result, void *user, size_t *failed);
+/* Same semantics across multiple open views of db, in exactly input
+ * order. A nonempty batch samples one UTC cutoff if any view has an
+ * expiry column. Views can alias the same table. A foreign or stale
+ * view fails before any operation or callback. Read-only batches also
+ * work on a pinned reader. The callback and failure rules are the same
+ * as db_kv_apply. Do not close the views or mutate ops during the call. */
+typedef struct db_kv_multi_op {
+    db_kv_t *map;
+    db_kv_op_t op;
+} db_kv_multi_op_t;
+db_status_t db_kv_apply_multi(db_t *db, const db_kv_multi_op_t *ops, size_t count,
+                              db_kv_result_fn result, void *user, size_t *failed);
 size_t db_changes(const db_stmt_t *stmt);
 /* reset also releases a read cursor and clears cancellation, keeping binds. */
 void db_reset(db_stmt_t *stmt);

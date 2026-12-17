@@ -10,6 +10,13 @@ is off. The switch is read at execution, so it also affects cached statements.
 It governs the new range/text intersection and point search. Existing
 single-index plans and exact vector arithmetic work in either mode.
 
+When range or text already supplies a short, complete list of candidates,
+`SET hybrid_spatial_recheck_rows = 16` lets the executor evaluate the full
+WHERE directly on that list instead of building or probing an R-tree. Zero
+(the default) keeps the former plan, and the maximum is 64. The setting is
+read at execution and applies only with hybrid search on. The limit refers
+to candidates **before** exact filtering, never to the requested top-k.
+
 ## Try it
 
 Run from the root of this source tree.
@@ -18,6 +25,8 @@ Run from the root of this source tree.
 nix run .#benchmark-hybrid -- --quick
 nix run .#benchmark-hybrid -- --rows 10000 --dimensions 128 --queries 12 --repeat 3 --profiles control all
 nix run .#benchmark-hybrid -- --quick --write-every 3
+nix run .#benchmark-hybrid -- --rows 4096 --dimensions 32 --queries 24 --repeat 3 \
+  --profiles all recheck --spatial-recheck-rows 64 --write-every 2 --write-spatial
 ```
 
 With a local Make build, run `make deps` once, then `make test-hybrid` and
@@ -34,7 +43,8 @@ or set it to 0 for the engine default. Python's input data is separate.
 | spatial | Point expression |
 | both | Price and text |
 | control | Price, text and point, with hybrid search switched off |
-| all | Price, text and point, with hybrid search switched on |
+| all | Price, text and point, with hybrid search switched on and the spatial recheck threshold disabled |
+| recheck (request explicitly) | Same indexes and settings as all, with a nonzero spatial recheck threshold |
 
 The runner enables hybrid search on builds supporting the switch, except
 for the control profile. The original 1.17.0 engine lacks the switch and
@@ -52,10 +62,13 @@ pay for lazy index construction. A timed read may include refresh after a write.
   completion flag. The Nix wrapper supplies source and dsa revisions. A
   source archive can lack Git metadata. The module hash identifies its build.
 * `samples.jsonl` records timings in nanoseconds, selected IDs, correctness,
-  eligible row counts, effective paths and statement counters. Negative sample
-  numbers denote warmups. For older engines the path reads `unavailable`.
+  eligible row counts, effective paths and statement counters. Memory fields
+  are engine-accounted lifetime bytes, not RSS or query-only peak. Negative
+  sample numbers denote warmups. For older engines the path reads `unavailable`.
 * `summary.jsonl` includes the plan, setup time, first read, median, p95,
-  p99 and read throughput per repetition and price ceiling.
+  p99 and read throughput per repetition and price ceiling. It also counts
+  spatial builds including warmups. `--write-spatial` moves the point on
+  each scheduled write; both modes use the same seeded edits and oracle.
 * `latency.svg` shows medians across timed reads. Price percentages refer
   to the domain of allowed prices, not the share of rows passing every filter.
 
@@ -398,6 +411,11 @@ snapshots during writes and the committed state afterward. Nix provides
   budget. Sparse spans or allocation failures can use sorted lists.
   Compaction waits for a complete probe. Point hits outside the span
   still count toward `spatial_candidates`.
+* The opt-in `hybrid_spatial_recheck_rows` threshold can keep a complete
+  initial list instead of probing the point index. In that case the
+  spatial-used and spatial-build counters stay zero, the range/text
+  counters still describe the list, and the scalar spatial predicate
+  still runs.
 * A single-column `USING rtree` index accepts points, including a stored
   expression with a fixed SRID. ST_Intersects, ST_Within, ST_Contains,
   ST_Covers and ST_CoveredBy may use a closed envelope. The scalar function

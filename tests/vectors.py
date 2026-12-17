@@ -170,8 +170,80 @@ def rules():
     same("SELECT id FROM v ORDER BY e <=> '[1, 1, 1]', id LIMIT 1", [(3,)])
 
 
+def extreme_metrics():
+    # Keep both the packed DOUBLE-array path and the converted text path
+    # honest at magnitudes where a naive sum of squares returns zero/inf.
+    global checks
+    db = dsadb.connect()
+    tiniest = math.ldexp(1.0, sys.float_info.min_exp - sys.float_info.mant_dig)
+    largest = sys.float_info.max
+
+    def nearly(actual, expected):
+        global checks
+        assert actual is not None, expected
+        assert math.isclose(actual, expected, rel_tol=2e-15, abs_tol=0.0), (actual, expected)
+        checks += 1
+
+    for a in ([3e200, 4e200], [3e-200, 4e-200], [tiniest, 0.0],
+              [largest, 0.0], [1.0, 3e-200]):
+
+        cardinality = len(a)
+        zero = [0.0] * cardinality
+        want = math.hypot(*a)
+        for operand in (a, text(a)):
+            distance, norm, normalized = db.execute(
+                "SELECT L2_DISTANCE(?, ?), VECTOR_NORM(?), L2_NORMALIZE(?)",
+                (operand, zero, operand, operand))[0]
+            nearly(distance, want)
+            nearly(norm, want)
+            for x, y in zip(normalized, a):
+                nearly(x, y / want)
+
+    for a, b, expected in (([3e200, 4e200], [3e-200, 4e-200], 0.0),
+                           ([3e200, 4e200], [-3e-200, -4e-200], 2.0),
+                           ([largest, largest], [-largest, largest], 1.0),
+                           ([tiniest, 0.0], [0.0, tiniest], 1.0)):
+        function, operator = db.execute("SELECT COSINE_DISTANCE(?, ?), ? <=> ?",
+                                        (text(a), text(b), a, b))[0]
+        # Cosine distance near zero can differ by one rounding step.
+        assert math.isclose(function, expected, rel_tol=2e-15, abs_tol=1e-15), function
+        assert math.isclose(operator, expected, rel_tol=2e-15, abs_tol=1e-15), operator
+        checks += 2
+
+    unit = db.execute("SELECT L2_NORMALIZE(?)", ([largest, largest],))[0][0]
+    for x in unit:
+        nearly(x, 1.0 / math.sqrt(2.0))
+    assert db.execute("SELECT L2_NORMALIZE(?), COSINE_DISTANCE(?, ?)",
+                      (text([0, 0]), text([0, 0]), text([largest, 0]))) == [([0.0, 0.0], None)]
+    checks += 1
+
+    for sql, args, state in (
+        ("SELECT VECTOR_NORM(?)", ([largest, largest],), "22003"),
+        ("SELECT ? <-> ?", ([largest], [-largest]), "22003"),
+        ("SELECT L2_DISTANCE(?, ?)", ('[1e309]', '[0]'), "22P02"),
+    ):
+        try:
+            db.execute(sql, args)
+        except dsadb.Error as error:
+            assert error.sqlstate == state, (sql, error.sqlstate, str(error))
+            checks += 1
+        else:
+            raise AssertionError("no error: " + sql)
+
+    db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, e VECTOR(2))")
+    db.executemany("INSERT INTO t VALUES (?, ?)",
+                   [(1, [3e-200, 4e-200]), (2, [1e-200, 1e-200]), (3, [1e-200, 0.0])])
+    nearest = "SELECT id FROM t ORDER BY e <-> ?, id LIMIT 2"
+    assert db.execute(nearest, ([0.0, 0.0],)) == [(3,), (2,)]
+    db.execute("CREATE INDEX t_v ON t USING HNSW (e vector_l2_ops)")
+    assert db.execute(nearest, ([0.0, 0.0],)) == [(3,), (2,)]
+    checks += 2
+    db.close()
+
+
 def main():
     rules()
+    extreme_metrics()
     for seed in range(ROUNDS):
         check_round(seed)
     print("vectors: %d distances compared with Python, %d checks" % (compared, checks))

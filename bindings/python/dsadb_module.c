@@ -23,6 +23,7 @@
 static PyObject *DsadbError;
 static PyObject *Missing;
 typedef struct KeyView KeyView;
+typedef struct VectorIndex VectorIndex;
 static PyObject *decimal_type, *datetime_type, *date_type, *time_type, *counter_type;
 
 typedef struct {
@@ -30,6 +31,7 @@ typedef struct {
     db_t *db;
     PyObject *cache;               /* str -> capsule holding a db_stmt_t */
     KeyView *views;
+    VectorIndex *vector_indexes;
     db_search_stats_t search;
     int search_valid;
     size_t changes;
@@ -696,6 +698,84 @@ static PyObject *Connection_graph_shortest_path(Connection *c, PyObject *args, P
     return run_graph(c, sql, way, depth, params, &pair, 1, &path, NULL, 0);
 }
 
+static PyObject *Connection_graph_definition(Connection *c, PyObject *args, PyObject *kwargs)
+{
+    static char *names[] = {"name", NULL};
+    db_graph_definition_t definition;
+    const db_graph_vertex_mapping_t *v;
+    const db_graph_edge_mapping_t *e;
+    const char *name;
+    db_status_t status;
+    size_t i;
+    PyObject *vertices, *edges, *row, *result;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s:graph_definition", names, &name)) return NULL;
+    if (check_open(c) < 0) return NULL;
+    c->search_valid = 0;
+    arm_timeout(c);
+    status = db_graph_inspect(c->db, name, &definition);
+    if (status != DB_OK) return raise_failure(c, status);
+    c->changes = 0;
+    vertices = PyTuple_New((Py_ssize_t)definition.vertex_count);
+    if (!vertices) return NULL;
+    edges = PyTuple_New((Py_ssize_t)definition.edge_count);
+    if (!edges) { Py_DECREF(vertices); return NULL; }
+    result = NULL;
+    for (i = 0; i < definition.vertex_count; i++) {
+        v = definition.vertices + i;
+        row = Py_BuildValue("{s:s,s:s,s:s}", "label", v->label, "table", v->table, "key", v->key);
+        if (!row) goto done;
+        PyTuple_SET_ITEM(vertices, (Py_ssize_t)i, row);
+    }
+    for (i = 0; i < definition.edge_count; i++) {
+        e = definition.edges + i;
+        row = Py_BuildValue("{s:s,s:s,s:s,s:s,s:s,s:s,s:s}", "label", e->label, "table", e->table,
+                            "key", e->key, "source_label", e->source_label, "source_key", e->source_key,
+                            "destination_label", e->destination_label, "destination_key", e->destination_key);
+        if (!row) goto done;
+        PyTuple_SET_ITEM(edges, (Py_ssize_t)i, row);
+    }
+    result = Py_BuildValue("{s:O,s:O}", "vertices", vertices, "edges", edges);
+done:
+    Py_DECREF(vertices);
+    Py_DECREF(edges);
+    return result;
+}
+
+static PyObject *Connection_graph_named_shortest_path(Connection *c, PyObject *args, PyObject *kwargs)
+{
+    static char *names[] = {"name", "start", "target", "direction", "max_hops", NULL};
+    db_graph_direction_t direction;
+    db_graph_path_t path;
+    db_status_t status;
+    PyObject *result, *depth = Py_None;
+    const char *name, *way = "out";
+    long start, target;
+    size_t limit = (size_t)-1;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "sll|sO:graph_named_shortest_path", names,
+                                     &name, &start, &target, &way, &depth)) return NULL;
+    if (!strcmp(way, "out")) direction = DB_GRAPH_OUT;
+    else if (!strcmp(way, "in")) direction = DB_GRAPH_IN;
+    else if (!strcmp(way, "either")) direction = DB_GRAPH_EITHER;
+    else { PyErr_SetString(PyExc_ValueError, "expected out, in or either"); return NULL; }
+    if (depth != Py_None) {
+        if (!PyLong_CheckExact(depth)) {
+            PyErr_SetString(PyExc_TypeError, "max_hops must be an integer or None");
+            return NULL;
+        }
+        limit = PyLong_AsSize_t(depth);
+        if (PyErr_Occurred()) return NULL;
+    }
+    if (check_open(c) < 0) return NULL;
+    c->search_valid = 0;
+    arm_timeout(c);
+    status = db_graph_named_shortest_path(c->db, name, start, target, direction, limit, &path);
+    if (status != DB_OK) return raise_failure(c, status);
+    c->changes = 0;
+    result = graph_tuple(&path);
+    db_graph_path_destroy(c->db, &path);
+    return result;
+}
+
 static PyObject *graph_batch(Connection *c, PyObject *args, PyObject *kwargs, int hops_only)
 {
     static char *names[] = {"sql", "pairs", "direction", "max_hops", "params", NULL};
@@ -1170,6 +1250,51 @@ static PyObject *KeyView_sweep(KeyView *m, PyObject *args, PyObject *kw)
     return PyLong_FromSize_t(deleted);
 }
 
+static PyObject *KeyView_sweep_range(KeyView *m, PyObject *args, PyObject *kw)
+{
+    static char *names[] = {"low", "high", "limit", NULL};
+    long low, high;
+    Py_ssize_t limit = 100;
+    size_t deleted;
+    db_status_t status;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "ll|n:sweep_range", names, &low, &high, &limit))
+        return NULL;
+    if (limit < 0 || limit > DB_INTEGER_MAX) {
+        PyErr_SetString(PyExc_ValueError, "limit must be in [0, 2147483647]");
+        return NULL;
+    }
+    if (!view_ready(m)) return NULL;
+    status = db_kv_sweep_range(m->map, low, high, (size_t)limit, &deleted);
+    if (status != DB_OK) return raise_failure(m->connection, status);
+    m->connection->changes = deleted;
+    return PyLong_FromSize_t(deleted);
+}
+
+static PyObject *KeyView_sweep_page(KeyView *m, PyObject *args, PyObject *kw)
+{
+    static char *names[] = {"low", "high", "limit", "after", NULL};
+    long low, high, after = 0;
+    Py_ssize_t limit = 100;
+    PyObject *cursor = Py_None;
+    db_kv_sweep_page_t page;
+    db_status_t status;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "ll|nO:sweep_page", names,
+                                     &low, &high, &limit, &cursor)) return NULL;
+    if (limit < 0 || limit > DB_INTEGER_MAX) {
+        PyErr_SetString(PyExc_ValueError, "limit must be in [0, 2147483647]");
+        return NULL;
+    }
+    if ((cursor != Py_None && !integer_arg(cursor, &after)) || !view_ready(m))
+        return NULL;
+    status = db_kv_sweep_page(m->map, low, high, cursor == Py_None ? NULL : &after,
+                              (size_t)limit, &page);
+    if (status != DB_OK) return raise_failure(m->connection, status);
+    m->connection->changes = page.deleted;
+    if (page.has_next)
+        return Py_BuildValue("(nnl)", (Py_ssize_t)page.visited, (Py_ssize_t)page.deleted, page.next_after);
+    return Py_BuildValue("(nnO)", (Py_ssize_t)page.visited, (Py_ssize_t)page.deleted, Py_None);
+}
+
 static PyObject *KeyView_delete(KeyView *m, PyObject *arg)
 {
     long key;
@@ -1203,6 +1328,7 @@ static PyObject *KeyView_compare_exchange(KeyView *m, PyObject *args)
  * before commit so a failed allocation can still abort the batch. */
 typedef struct {
     db_kv_op_t *ops;
+    db_kv_multi_op_t *multi;
     PyObject *results;
     size_t changes;
 } KeyBatch;
@@ -1251,7 +1377,7 @@ static db_status_t batch_result(void *user, size_t i, db_integer_hit_t hit, int 
 {
     KeyBatch *b = (KeyBatch *)user;
     PyObject *item;
-    switch (b->ops[i].action) {
+    switch (b->multi ? b->multi[i].op.action : b->ops[i].action) {
     case DB_KV_GET: item = view_value(&hit); break;
     case DB_KV_EXPIRE: case DB_KV_PERSIST: case DB_KV_DELETE_EXPIRED:
     case DB_KV_DELETE: case DB_KV_COMPARE_EXCHANGE: item = PyBool_FromLong(changed); break;
@@ -1275,6 +1401,7 @@ static PyObject *KeyView_apply(KeyView *m, PyObject *source)
     n = PyTuple_GET_SIZE(seq);
     result = NULL;
     b.changes = 0;
+    b.multi = NULL;
     b.results = PyList_New(n);
     b.ops = (db_kv_op_t *)PyMem_Calloc((size_t)n, sizeof(*b.ops));
     if (!b.results || !b.ops) { PyErr_NoMemory(); goto done; }
@@ -1299,6 +1426,61 @@ done:
     return result;
 }
 
+static PyObject *Connection_kv_apply(Connection *c, PyObject *source)
+{
+    PyObject *seq, *entry, *view, *op, *result;
+    KeyBatch b;
+    db_status_t status;
+    Py_ssize_t i, n;
+    size_t failed;
+    seq = PySequence_Tuple(source);
+    if (!seq) return NULL;
+    n = PyTuple_GET_SIZE(seq);
+    result = NULL;
+    memset(&b, 0, sizeof(b));
+    b.results = PyList_New(n);
+    b.multi = (db_kv_multi_op_t *)PyMem_Calloc((size_t)n, sizeof(*b.multi));
+    if (!b.results || !b.multi) { PyErr_NoMemory(); goto done; }
+    /* The iterable may have executed arbitrary Python before this
+     * point. Validate that all maps still belong to this connection. */
+    if (check_open(c) < 0) goto done;
+    c->changes = 0;
+    c->search_valid = 0;
+    for (i = 0; i < n; i++) {
+        entry = PyTuple_GET_ITEM(seq, i);
+        if (!PyTuple_Check(entry) || PyTuple_GET_SIZE(entry) != 2) {
+            PyErr_Format(PyExc_ValueError, "expected (map, operation) at index %zd", i);
+            goto done;
+        }
+        view = PyTuple_GET_ITEM(entry, 0);
+        op = PyTuple_GET_ITEM(entry, 1);
+        if (!PyObject_TypeCheck(view, &KeyViewType) || !((KeyView *)view)->map ||
+            ((KeyView *)view)->connection != c) {
+            PyErr_Format(PyExc_ValueError, "expected an open integer map of this connection at index %zd", i);
+            goto done;
+        }
+        if (!batch_op(op, &b.multi[i].op, i)) goto done;
+        b.multi[i].map = ((KeyView *)view)->map;
+    }
+    arm_timeout(c);
+    status = db_kv_apply_multi(c->db, b.multi, (size_t)n, batch_result, &b, &failed);
+    if (status != DB_OK) {
+        if (!PyErr_Occurred()) {
+            if (failed == (size_t)n || c->timed_out) raise_failure(c, status);
+            else raise_status_at(c->db, status, (Py_ssize_t)failed);
+        }
+        goto done;
+    }
+    c->changes = b.changes;
+    result = b.results;
+    b.results = NULL;
+done:
+    Py_XDECREF(b.results);
+    PyMem_Free(b.multi);
+    Py_DECREF(seq);
+    return result;
+}
+
 static PyMethodDef KeyView_methods[] = {
     {"scan", (PyCFunction)(void (*)(void))KeyView_scan, METH_VARARGS | METH_KEYWORDS,
      "scan(low=INT_MIN, high=INT_MAX, limit=100, reverse=False, after=None) returns ordered (key, value) pairs."},
@@ -1316,12 +1498,18 @@ static PyMethodDef KeyView_methods[] = {
     {"deadline", (PyCFunction)KeyView_deadline, METH_O, "deadline(key) returns UTC text, None or MISSING."},
     {"sweep", (PyCFunction)(void (*)(void))KeyView_sweep, METH_VARARGS | METH_KEYWORDS,
      "sweep(limit=100) physically removes expired rows in deadline and key order."},
+    {"sweep_range", (PyCFunction)(void (*)(void))KeyView_sweep_range, METH_VARARGS | METH_KEYWORDS,
+     "sweep_range(low, high, limit=100) physically removes expired rows inside an inclusive key interval."},
+    {"sweep_page", (PyCFunction)(void (*)(void))KeyView_sweep_page, METH_VARARGS | METH_KEYWORDS,
+     "sweep_page(low, high, limit=100, after=None) returns (visited, deleted, next_after) in key order."},
     {"delete", (PyCFunction)KeyView_delete, METH_O, "delete(key) returns whether a row was removed."},
     {"compare_exchange", (PyCFunction)KeyView_compare_exchange, METH_VARARGS,
      "compare_exchange(key, expected, desired) matches integers, None or dsadb.MISSING."},
     {"close", (PyCFunction)KeyView_close, METH_NOARGS, "Release cached key access plans."},
     {NULL, NULL, 0, NULL}
 };
+
+#include "vector_methods.inc"
 
 static PyObject *Connection_close(Connection *c, PyObject *unused)
 {
@@ -1330,6 +1518,7 @@ static PyObject *Connection_close(Connection *c, PyObject *unused)
     if (c->graph_busy) return raise_module("55000", "graph query in progress");
     if (!c->db) Py_RETURN_NONE;
     while (c->views) unlink_view(c->views);
+    while (c->vector_indexes) unlink_vector_index(c->vector_indexes);
     clear_cache(c);
     status = db_close(c->db);
     if (status == DB_BUSY || status == DB_ERROR) return raise_status(c->db, status);
@@ -1585,6 +1774,8 @@ static void Connection_dealloc(Connection *c)
 #include "graph_methods.inc"
 
 static PyMethodDef Connection_methods[] = {
+    {"graph_topology", (PyCFunction)(void (*)(void))api_graph_topology, METH_VARARGS | METH_KEYWORDS,
+     "graph_topology(sql, params=(), max_rows=None, closures=None) -> (layers, blocked, cycle_or_None)"},
     {"graph_components", (PyCFunction)(void (*)(void))api_graph_components, METH_VARARGS | METH_KEYWORDS,
      "Return sorted (vertex, component minimum) pairs."},
     {"graph_component_sizes", (PyCFunction)(void (*)(void))api_graph_component_sizes, METH_VARARGS | METH_KEYWORDS,
@@ -1623,8 +1814,17 @@ static PyMethodDef Connection_methods[] = {
      "graph_shortest_paths(sql, pairs, direction='out', max_hops=None, params=()) -> list of tuples or None"},
     {"graph_shortest_path", (PyCFunction)(void (*)(void))Connection_graph_shortest_path, METH_VARARGS | METH_KEYWORDS,
      "graph_shortest_path(sql, start, target, direction='out', max_hops=None, params=()) -> tuple or None"},
+    {"graph_definition", (PyCFunction)(void (*)(void))Connection_graph_definition,
+     METH_VARARGS | METH_KEYWORDS, "graph_definition(name) -> dict of copied vertex and edge mappings"},
+    {"graph_named_shortest_path", (PyCFunction)(void (*)(void))Connection_graph_named_shortest_path,
+     METH_VARARGS | METH_KEYWORDS,
+     "graph_named_shortest_path(name, start, target, direction='out', max_hops=None) -> tuple or None"},
     {"kv", (PyCFunction)(void (*)(void))Connection_kv, METH_VARARGS | METH_KEYWORDS,
      "kv(table, key, value, expiry=None) opens an integer map with an optional UTC deadline column."},
+    {"kv_apply", (PyCFunction)Connection_kv_apply, METH_O,
+     "kv_apply(items) atomically applies (map, operation) pairs in input order."},
+    {"vector_index", (PyCFunction)(void (*)(void))Connection_vector_index, METH_VARARGS | METH_KEYWORDS,
+     "vector_index(sql, dimensions, max_rows, *, params=(), signature_bits=10) -> VectorIndex."},
     {"lookup_integers", (PyCFunction)Connection_lookup_integers, METH_VARARGS,
      "lookup_integers(sql, keys) returns (found, integer_or_None) pairs in input order."},
     {"execute", (PyCFunction)Connection_execute, METH_VARARGS,
@@ -1787,6 +1987,7 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
     c->db = db;
     c->search_valid = 0;
     c->views = NULL;
+    c->vector_indexes = NULL;
     c->changes = 0;
     c->timeout = 0;
     c->timed_out = 0;
@@ -1893,6 +2094,7 @@ PyMODINIT_FUNC PyInit_dsadb(void)
     KeyViewType.tp_flags = Py_TPFLAGS_DEFAULT;
     KeyViewType.tp_methods = KeyView_methods;
     if (PyType_Ready(&KeyViewType) < 0) return NULL;
+    if (VectorIndex_ready() < 0) return NULL;
     if (PyType_Ready(&ConnectionType) < 0) return NULL;
     m = PyModule_Create(&module);
     if (!m) return NULL;
@@ -1921,6 +2123,12 @@ PyMODINIT_FUNC PyInit_dsadb(void)
     if (PyModule_AddObject(m, "Connection", (PyObject *)&ConnectionType) < 0) { Py_DECREF(m); return NULL; }
     Py_INCREF(&KeyViewType);
     if (PyModule_AddObject(m, "IntegerMap", (PyObject *)&KeyViewType) < 0) { Py_DECREF(m); return NULL; }
+    Py_INCREF(&VectorIndexType);
+    if (PyModule_AddObject(m, "VectorIndex", (PyObject *)&VectorIndexType) < 0) {
+        Py_DECREF(&VectorIndexType);
+        Py_DECREF(m);
+        return NULL;
+    }
     if (!Missing) Missing = PyObject_CallObject((PyObject *)&PyBaseObject_Type, NULL);
     if (!Missing) { Py_DECREF(m); return NULL; }
     Py_INCREF(Missing);

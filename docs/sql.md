@@ -2501,6 +2501,14 @@ it for every row, so a function over a large table costs a few
 microseconds a call. `RETURN value` bodies are still inlined into the
 calling statement, as before.
 
+## Querying JSON text
+
+Use JSON_VALUE for a typed scalar, JSON_EXISTS for a path match, and
+JSON_QUERY for a serialized fragment from stored UTF-8 text. IS JSON tests
+document syntax, shape and optional key uniqueness. See [the SQL/JSON
+subset](sql-json.md) for syntax and error handling. These operations do not
+imply native JSON support.
+
 ## Conformance metadata
 
 ```sql
@@ -2511,19 +2519,18 @@ SELECT * FROM information_schema.sql_implementation_info;   -- DBMS NAME, DBMS V
 SELECT * FROM information_schema.sql_sizing;                -- identifier and column limits
 ```
 
-`information_schema.sql_features` lists the SQL:2023 features and
-subfeatures by their identifiers (E011, F312, T321-04 ...) with whether
-this version supports them: all of Core SQL and some 130 optional
-features are marked supported, and a feature only when all of its listed
-subfeatures are; the notable gaps (collations, distinct and structured
-types, row types, routine overloading, SQL modules, JSON, XML) are
-listed as unsupported. `sql_parts` gives the parts of the
-standard, `sql_implementation_info` the DBMS name and version,
-identifier case, default isolation and null collation, and `sql_sizing`
-the limits (identifiers of 63 bytes, 64 columns in a table or a select
-list, the statement size the database was opened with). tests/conformance.py
-runs a statement for supported features it names and checks that some
-unsupported ones fail.
+`information_schema.sql_features` gives the engine's declared support
+for the SQL:2023 feature IDs it lists (E011, F312, T321-04 and others).
+A parent marked YES must have all its listed subfeatures marked YES.
+An absent ID is unreported, not NO. `sql_parts` lists the standard's
+parts separately; partial implementations, such as the call-level
+library and file-backed foreign tables, do not imply whole-part support.
+`sql_implementation_info` reports the DBMS name and version, identifier
+case, the build's default isolation level and null collation. `sql_sizing`
+reports limits, including the configured statement size. The
+[capability report](testing.md#capability-and-deployment-report) exports
+these views and verifies samples on the build you run. The catalog and
+the probes are not a full Core SQL or ISO conformance assessment.
 
 ## Named arguments, schema and dynamic statements in procedures
 
@@ -2809,8 +2816,12 @@ The default is 64 and the allowed range is 0 through 4096.
 HNSW and IVFFlat index definitions (with their operator classes and
 parameters) are accepted and build an ordinary index, so the search
 stays exact. Vectors of different dimensions, or with a NULL element,
-are an error; a cosine distance with a zero vector is NULL. Between two
-operands that are not arrays, `<=>` is MySQL's NULL-safe equality.
+are an error; a cosine distance with a zero vector is NULL. The engine
+rescales extreme finite inputs when evaluating L2 distance, cosine distance,
+VECTOR_NORM and L2_NORMALIZE so that large or tiny intermediate squares
+do not cause false overflow, zero or NULL results. If the final distance
+or norm is outside DOUBLE PRECISION range, it still raises `22003`.
+Between two operands that are not arrays, `<=>` is MySQL's NULL-safe equality.
 
 ## Full-text search
 

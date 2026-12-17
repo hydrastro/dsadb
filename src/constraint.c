@@ -6,9 +6,10 @@
  * `constraint` names the kind. ADD checks the rows the table holds before
  * it keeps the constraint, and its entry lists what it added (for the
  * log). DROP keeps the removed constraint in its entry, with its place at
- * `first`, until COMMIT frees it or undo puts it back. A CREATE TABLE log
- * record carries the table's constraints at commit, so a table created in
- * the current transaction takes no constraint changes. */
+ * `first`, until COMMIT frees it or undo puts it back. Most constraints on
+ * fresh tables still belong to CREATE. Ordinary named UNIQUE indexes,
+ * ALTER-added foreign keys and CHECKs that share an ordinary index name
+ * can instead keep their own WAL order even when installed after data. */
 
 static db_check_t *check_at(const db_table_t *t, size_t i)
 {
@@ -71,6 +72,7 @@ static db_status_t add_check(db_stmt_t *s, db_change_t *change)
     def = (db_check_def_t *)ds_vec_at(&s->check_defs, 0);
     check.name = db_copy(db, def->name, strlen(def->name));
     check.text = db_copy(db, def->text, strlen(def->text));
+    check.separate_wal = 1;
     ds_vec_init(&change->items, sizeof(db_check_t), &db->context);
     if (!check.name || !check.text || ds_vec_reserve(&change->items, 1) != DS_OK ||
         ds_vec_push(&t->checks, &check) != DS_OK) {
@@ -197,6 +199,7 @@ static db_status_t add_foreign(db_stmt_t *s, db_change_t *change)
         ds_vec_destroy(&change->items);
         return status;
     }
+    fk->separate_wal = 1;
     ds_vec_push(&change->items, &fk);
     change->constraint = DB_CONSTRAINT_FOREIGN;
     return DB_OK;
@@ -247,8 +250,12 @@ static db_status_t add_identity(db_stmt_t *s, db_change_t *change)
 db_status_t db_add_constraint(db_stmt_t *s, db_change_t *change)
 {
     db_status_t status;
-    status = refuse_new_table(s->db, s->table);
-    if (status != DB_OK) return status;
+    const db_check_def_t *check;
+    check = ds_vec_size(&s->check_defs) ? (const db_check_def_t *)ds_vec_at(&s->check_defs, 0) : NULL;
+    if (!ds_vec_size(&s->foreign_key_defs) && (!check || !db_check_has_plain_index(s->table, check->name))) {
+        status = refuse_new_table(s->db, s->table);
+        if (status != DB_OK) return status;
+    }
     change->table = s->table;
     change->name = s->table->name;
     if (s->identity_add) return add_identity(s, change);
@@ -344,10 +351,32 @@ static db_index_t *secondary_at(const db_table_t *t, size_t i)
     return *(db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i);
 }
 
+/* Only the internal expression index builder may add a UNIQUE key to a
+ * newly created table, on a just-appended hidden generated column and
+ * before any data. Its final descriptor folds into the CREATE WAL image. */
+static int pending_expression_key(db_t *db, const db_table_t *t, const db_unique_def_t *def)
+{
+    const db_change_t *e;
+    const db_column_change_t *shape;
+    size_t i, j;
+    if (!db->internal_auth || ds_vec_size((ds_vec_t *)&t->rows)) return 0;
+    for (i = ds_vec_size(&db->journal); i > 0; --i) {
+        e = (const db_change_t *)ds_vec_at(&db->journal, i-1);
+        if (e->table != t || e->kind != ST_ADD_COLUMN) continue;
+        shape = e->shape;
+        if (!shape || shape->action != 7 || strncmp(shape->column.name, ".ix", 3)) return 0;
+        for (j = 0; j < def->count; ++j)
+            if (def->index[j] == shape->index) return 1;
+        return 0;
+    }
+    return 0;
+}
+
 /* CREATE [UNIQUE] INDEX. A UNIQUE index is a UNIQUE map flagged as an
- * index, checked like ADD UNIQUE. A plain index on a table created in
- * this transaction needs no log record: the CREATE TABLE record, written
- * at COMMIT, lists it. */
+ * index, checked like ADD UNIQUE. A nonunique index on a table created
+ * in this transaction folds into the CREATE TABLE record, as does a
+ * UNIQUE expression index whose hidden column had to be there first.
+ * Ordinary UNIQUE indexes take effect at their own WAL record. */
 db_status_t db_create_index(db_stmt_t *s, db_change_t *change)
 {
     db_t *db;
@@ -362,9 +391,19 @@ db_status_t db_create_index(db_stmt_t *s, db_change_t *change)
     change->table = t;
     change->name = t->name;
     if (s->index_unique) {
-        status = refuse_new_table(db, t);
+        db_unique_t *u;
+        size_t i;
+        int expression;
+        expression = 0;
+        for (i = 0; i < def->count; i++)
+            if (db_hidden_column((db_column_t *)ds_vec_at(&t->columns, def->index[i]))) expression = 1;
+        status = expression && !pending_expression_key(db, t, def) ? refuse_new_table(db, t) : DB_OK;
         if (status == DB_OK) status = add_unique(s, change);
-        if (status == DB_OK) unique_at(t, ds_vec_size(&t->uniques) - 1)->index = 1;
+        if (status == DB_OK) {
+            u = unique_at(t, ds_vec_size(&t->uniques) - 1);
+            u->index = 1;
+            u->separate_wal = !expression;
+        }
         return status;
     }
     ds_vec_init(&change->items, sizeof(db_index_t *), &db->context);
@@ -502,11 +541,13 @@ db_status_t db_replay_constraint(db_t *db, db_table_t *t, int kind, const char *
         if (ds_vec_size(&t->checks) == DB_MAX_CHECKS) return db_fail(db, DB_CORRUPT, 0, "too many stored CHECKs");
         check.name = db_copy(db, name, strlen(name));
         check.text = db_copy(db, text, strlen(text));
+        check.separate_wal = 0;
         if (!check.name || !check.text || ds_vec_push(&t->checks, &check) != DS_OK) {
             db_free(db, check.name);
             db_free(db, check.text);
             return db_alloc_error(db);
         }
+        if (db_check_subquery(check.text)) db->has_assertions = 1;
         t->version = ++db->layout_epoch;
         return DB_OK;
     }
@@ -551,11 +592,14 @@ db_status_t db_replay_constraint(db_t *db, db_table_t *t, int kind, const char *
                                (flags >> 3) & 7, (flags >> 6) & 1, (flags >> 8) & 3);
 }
 
-/* Log replay of tag 14. */
-db_status_t db_replay_drop_constraint(db_t *db, db_table_t *t, const char *name)
+/* Log replay of tag 14. The kind has always been recorded. A CHECK
+ * or FOREIGN KEY can share an index's name; replay must not erase the
+ * wrong object just because it happened to be searched first. A UNIQUE
+ * constraint and a UNIQUE index cannot share a name on one table. */
+db_status_t db_replay_drop_constraint(db_t *db, db_table_t *t, int kind, const char *name)
 {
     size_t i;
-    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
+    for (i = 0; kind == DB_CONSTRAINT_INDEX && i < ds_vec_size(&t->indexes); i++) {
         db_index_t *ix;
         ix = secondary_at(t, i);
         if (strcmp(ix->name, name)) continue;
@@ -564,7 +608,7 @@ db_status_t db_replay_drop_constraint(db_t *db, db_table_t *t, const char *name)
         t->version = ++db->layout_epoch;
         return DB_OK;
     }
-    for (i = 0; i < ds_vec_size(&t->checks); i++) {
+    for (i = 0; kind == DB_CONSTRAINT_CHECK && i < ds_vec_size(&t->checks); i++) {
         db_check_t check;
         if (strcmp(check_at(t, i)->name, name)) continue;
         ds_vec_erase(&t->checks, i, &check);
@@ -573,7 +617,7 @@ db_status_t db_replay_drop_constraint(db_t *db, db_table_t *t, const char *name)
         t->version = ++db->layout_epoch;
         return DB_OK;
     }
-    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+    for (i = 0; kind == DB_CONSTRAINT_UNIQUE && i < ds_vec_size(&t->uniques); i++) {
         db_unique_t *u;
         u = unique_at(t, i);
         if (strcmp(u->name, name)) continue;
@@ -583,7 +627,7 @@ db_status_t db_replay_drop_constraint(db_t *db, db_table_t *t, const char *name)
         t->version = ++db->layout_epoch;
         return DB_OK;
     }
-    for (i = 0; i < ds_vec_size(&t->foreign_keys); i++) {
+    for (i = 0; kind == DB_CONSTRAINT_FOREIGN && i < ds_vec_size(&t->foreign_keys); i++) {
         db_foreign_key_t *fk;
         fk = foreign_at(t, i);
         if (strcmp(fk->name, name)) continue;

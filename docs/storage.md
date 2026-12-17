@@ -170,7 +170,8 @@ run-to-run spread.
 ## Dumps
 
 ```sh
-dsadb --database ./data --dump > backup.sql      # or --load snapshot.db --dump
+dsadb --database ./data --dump-to backup.sql    # create a new file, no overwrite
+dsadb --paged --load snapshot.db --dump-to paged.sql
 dsadb --save copy.db < backup.sql                # a new database from it
 ```
 
@@ -179,6 +180,22 @@ tables and their rows, views, routines, triggers, policies, privileges
 and comments, in an order a new database accepts. The command-line tool
 also reads MySQL's `DELIMITER` lines, so mysqldump's routines and
 triggers load. Large dumps want `--memory-limit`.
+
+For pipelines, `--dump` still writes to stdout. Shell redirection can
+truncate an existing file before dsadb runs, so use `--dump-to FILE`
+for backups. The destination must be absent; existing files,
+directories and symlinks are refused even if they appear while the
+dump is being written. The command writes to a private 0600 staging
+file (or stricter under the process umask), syncs it before linking the
+complete file at the destination, removes staging, then syncs the
+parent directory. Choose a trusted output directory on a local
+filesystem with hard links and directory sync support. Normally a
+failed write leaves no destination
+or temporary bytes. Forced termination can leave a private
+`.dsadb-dump-*` staging directory. If the command reports
+`IO_UNCERTAIN` after publication, the destination may contain the
+complete file, but the parent directory sync was not confirmed. Inspect
+or restore the dump before deciding whether to repeat it at a new path.
 
 ## COPY, LOAD DATA and INTO OUTFILE
 

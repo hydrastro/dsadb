@@ -167,11 +167,27 @@ def connect(stack, engine, library, db_path=None):
             return conn.execute(sql, args).fetchall()
         return execute, "embedded sqlite3, cached statements", sqlite3.sqlite_version
 
-    if engine == "postgres":
+    if engine in ("postgres", "dsadb-tcp"):
         import psycopg
 
-        conn = stack.enter_context(psycopg.connect(os.environ["PG_DSN"], autocommit=True))
-        mode = "psycopg client/server, prepared parameterized statements"
+        if engine == "dsadb-tcp":
+            from psycopg.conninfo import conninfo_to_dict
+
+            dsn = os.environ.get("DSADB_TCP_DSN", "")
+            try:
+                options = conninfo_to_dict(dsn)
+            except psycopg.ProgrammingError:
+                raise ValueError("DSADB_TCP_DSN is not a valid connection string") from None
+            hosts = options.get("host", "").split(",")
+            if any(not host or host.startswith(("/", "@")) for host in hosts):
+                raise ValueError("DSADB_TCP_DSN must specify an explicit TCP host")
+            conn = stack.enter_context(psycopg.connect(dsn, autocommit=True, connect_timeout=10))
+            if "DSA DB" not in (conn.info.parameter_status("server_version") or ""):
+                raise ValueError("DSADB_TCP_DSN did not connect to a DSADB server")
+        else:
+            conn = stack.enter_context(psycopg.connect(os.environ["PG_DSN"], autocommit=True))
+        mode = ("psycopg TCP, unnamed parameterized statements" if engine == "dsadb-tcp"
+                else "psycopg client/server, prepared parameterized statements")
     else:
         import pymysql
 
@@ -184,8 +200,11 @@ def connect(stack, engine, library, db_path=None):
 
     def execute(sql, args=()):
         sql = sql.replace("?", "%s")
-        if engine == "postgres":
-            cursor.execute(sql, args or None, prepare=bool(args))
+        if engine in ("postgres", "dsadb-tcp"):
+            # Named DSADB plans can require re-prepare after another
+            # connection changes the active resolution context. Do not retry
+            # or silently omit those round trips from the TCP benchmark.
+            cursor.execute(sql, args or None, prepare=bool(args) and engine == "postgres")
         else:
             cursor.execute(sql, args)
         return list(cursor.fetchall()) if cursor.description else []

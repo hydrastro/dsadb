@@ -2,7 +2,7 @@
 """Fixed-work, process-isolated embedded and server benchmark."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 import csv
 import json
 import math
@@ -24,6 +24,13 @@ from parallel_report import write_report
 
 READS = ("point", "miss", "hot", "range", "scan", "groups", "distinct", "topn")
 WRITES = ("hot_update", "rollback", "mixed")
+STATEMENT_MODES = {
+    "dsadb": "embedded prepared",
+    "dsadb-tcp": "unnamed parameterized",
+    "sqlite": "sqlite3 cached",
+    "postgres": "named prepared for bound statements",
+    "mariadb": "text",
+}
 clock = time.perf_counter_ns
 
 
@@ -124,7 +131,10 @@ def worker(engine, cfg, kind, trace):
                 if actual != expected:
                     raise ValueError(f"{engine} result mismatch for {sql}")
             end = clock()
-            return start, end, opened, latencies, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, version, time.process_time_ns()-cpu
+            rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            if sys.platform == "darwin":
+                rss //= 1024  # Darwin reports bytes; Linux already gives KiB.
+            return start, end, opened, latencies, rss, version, time.process_time_ns()-cpu
     except BaseException:
         start_gate.abort()
         raise
@@ -143,12 +153,41 @@ def measure(args, cfg, engine, table, kind, workers, repeat):
         data = [f.result() for f in futures]
     elapsed = (max(d[1] for d in data)-min(d[0] for d in data))/1e9
     samples = sorted(t for d in data for t in d[3])
-    return dict(engine=engine, version=data[0][5], workload=kind, workers=workers, repeat=repeat+1,
+    return dict(engine=engine, version=data[0][5], statement_mode=STATEMENT_MODES[engine],
+                workload=kind, workers=workers, repeat=repeat+1,
                 rows=args.rows, operations=len(samples), seed=args.seed+repeat, seconds=elapsed,
                 ops_s=len(samples)/elapsed, p50_us=percentile(samples,50)/1000,
                 p95_us=percentile(samples,95)/1000, p99_us=percentile(samples,99)/1000,
                 client_cpu_seconds=sum(d[6] for d in data)/1e9,
                 max_open_ms=max(d[2] for d in data)/1e6, max_client_rss_kib=max(d[4] for d in data))
+
+
+@contextmanager
+def benchmark_table(admin, table, schema, rows):
+    """Own exactly this run's generated table, including on setup error."""
+    admin(schema)
+    try:
+        admin("BEGIN")
+        for first in range(1, rows + 1, 500):
+            values = ",".join(f"({i},{i%97},0)" for i in range(first, min(first + 500, rows + 1)))
+            admin(f"INSERT INTO {table} VALUES " + values)
+        admin("COMMIT")
+        yield
+    except BaseException:
+        # A failed load can leave the connection inside an aborted
+        # transaction. Roll it back before the cleanup DROP. Cleanup
+        # failures must not hide the original workload/setup failure.
+        try:
+            admin("ROLLBACK")
+        except Exception:
+            pass
+        try:
+            admin(f"DROP TABLE {table}")
+        except Exception:
+            print(f"Benchmark cleanup could not remove {table}", file=sys.stderr)
+        raise
+    else:
+        admin(f"DROP TABLE {table}")
 
 
 def run_engine(args, folder, engine, output):
@@ -180,13 +219,8 @@ def run_engine(args, folder, engine, output):
                 with closing(sqlite3.connect(cfg["sqlite"])) as db:
                     db.execute("PRAGMA journal_mode=WAL")
             admin, _ = session(stack, engine, cfg, True)
-            admin(schema + (" ENGINE=InnoDB" if engine == "mariadb" else ""))
-            stack.callback(admin, f"DROP TABLE {table}")
-            admin("BEGIN")
-            for first in range(1, args.rows+1, 500):
-                values = ",".join(f"({i},{i%97},0)" for i in range(first,min(first+500,args.rows+1)))
-                admin(f"INSERT INTO {table} VALUES " + values)
-            admin("COMMIT")
+            stack.enter_context(benchmark_table(admin, table,
+                                schema + (" ENGINE=InnoDB" if engine == "mariadb" else ""), args.rows))
         for kind in args.workloads:
             for workers in args.workers:
                 if engine == "dsadb" and kind in WRITES and workers != 1:
@@ -201,6 +235,9 @@ def run_engine(args, folder, engine, output):
                         row["adapter"] = "dsadb module" if native_module() else "ctypes"
                     else:
                         row["mode"] = "WAL file" if engine == "sqlite" else "client/server"
+                        if engine == "dsadb-tcp":
+                            row["mode"] = "TCP client/server"
+                            row["adapter"] = "psycopg"
                     if kind in WRITES:
                         expected = {"rollback":0, "mixed":(args.operations+4)//5,
                                     "hot_update":args.operations}[kind]
@@ -213,7 +250,7 @@ def run_engine(args, folder, engine, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engines", nargs="+", choices=("dsadb","sqlite","postgres","mariadb"), default=["dsadb","sqlite"])
+    parser.add_argument("--engines", nargs="+", choices=("dsadb","dsadb-tcp","sqlite","postgres","mariadb"), default=["dsadb","sqlite"])
     parser.add_argument("--workloads", nargs="+", choices=READS+WRITES, default=READS)
     parser.add_argument("--workers", nargs="+", type=int, default=[1,2,4])
     parser.add_argument("--rows", type=int, default=10000)
@@ -229,6 +266,8 @@ def main():
         parser.error("rows 1..1000000; positive repeats; 1 <= workers <= operations")
     if set(args.engines) == {"dsadb"} and all(w in WRITES for w in args.workloads) and 1 not in args.workers:
         parser.error("DSADB live writes require a single worker; include 1 in --workers")
+    if "dsadb-tcp" in args.engines and not os.environ.get("DSADB_TCP_DSN"):
+        parser.error("dsadb-tcp needs DSADB_TCP_DSN for a dedicated benchmark server")
     # The setup shell keeps the private servers alive around the benchmark.
     # Its child receives their sockets and writes to the run selected here.
     inherited = os.environ.get("DSADB_SCALING_RUN")
@@ -250,7 +289,8 @@ def main():
             (out/"FAILED").touch()
             raise SystemExit(result.returncode if result.returncode > 0 else 128 - result.returncode)
         return
-    (out/"run.json").write_text(json.dumps(dict(arguments=vars(args), host=platform.uname()._asdict(),
+    host = {key: value for key, value in platform.uname()._asdict().items() if key != "node"}
+    (out/"run.json").write_text(json.dumps(dict(arguments=vars(args), host=host,
         sqlite=sqlite3.sqlite_version, python=platform.python_version()), default=str,indent=2))
     if args.data_dir:
         args.data_dir.mkdir(parents=True, exist_ok=True)
@@ -267,7 +307,7 @@ def main():
             raise
     records = [json.loads(line) for line in (out/"runs.jsonl").read_text().splitlines()]
     with (out/"summary.csv").open("w", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=records[0])
+        writer = csv.DictWriter(stream, fieldnames=list(dict.fromkeys(key for row in records for key in row)))
         writer.writeheader()
         writer.writerows(records)
     write_report(out, complete=True)

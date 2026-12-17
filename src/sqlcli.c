@@ -4,6 +4,7 @@
  * engine like any other, and lives in its own library. */
 #include "db.h"
 #include "sqlcli.h"
+#include "settings_defaults.h"
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -569,7 +570,7 @@ SQLRETURN SQLGetInfo(SQLHDBC dbc, SQLUSMALLINT type, SQLPOINTER value, SQLSMALLI
         return SQL_SUCCESS;
     case SQL_DEFAULT_TXN_ISOLATION:
         if (!value) return fail(&c->h, "HY009", "invalid use of null pointer");
-        *(SQLUINTEGER *)value = SQL_TXN_SERIALIZABLE;
+        *(SQLUINTEGER *)value = (SQLUINTEGER)1 << DSADB_DEFAULT_TRANSACTION_ISOLATION;
         if (length) *length = (SQLSMALLINT)sizeof(SQLUINTEGER);
         return SQL_SUCCESS;
     default: return fail(&c->h, "HY096", "information type out of range");

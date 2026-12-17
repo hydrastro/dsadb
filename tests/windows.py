@@ -29,7 +29,8 @@ class Batch(C.Structure):
 
 
 class Error(C.Structure):
-    _fields_ = [("code", C.c_int), ("offset", C.c_size_t), ("message", C.c_char * 192)]
+    _fields_ = [("code", C.c_int), ("offset", C.c_size_t), ("message", C.c_char * 192),
+                ("sqlstate", C.c_char * 6)]
 
 
 class Engine:
@@ -42,6 +43,7 @@ class Engine:
             "db_execute": ([C.c_void_p], C.c_int),
             "db_next": ([C.c_void_p, C.POINTER(C.POINTER(Batch))], C.c_int),
             "db_finalize": ([C.c_void_p], None),
+            "db_reset": ([C.c_void_p], None),
             "db_set_sort_memory": ([C.c_void_p, C.c_size_t], None),
             "db_last_error": ([C.c_void_p], C.POINTER(Error)),
         }

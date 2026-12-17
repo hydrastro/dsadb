@@ -7,6 +7,27 @@ table, session or build: a runtime setting (`SET name = value`, a table
 option, a server flag) or a compile flag (`-DDSADB_...`). Defaults keep
 the current behavior, so programs do not change when a switch arrives.
 
+## Where the roadmap stands
+
+DSADB has a working embedded SQL engine and scoped server, graph, JSON, KV
+and vector features. The short-term goal is reliable recovery and
+authorization for those features, not a larger syntax checklist. A test
+can be green for the current slice while the complete SQL feature is
+still absent or unverified. Run [the core release gate](testing.md#core-release-gate)
+against the build you intend to use. For sampling ISO capability claims,
+use the separate [capability report](testing.md#capability-and-deployment-report).
+Neither check provides a percentage of SQL:2023 conformance.
+
+| Track | Current implementation and evidence | Gate before expanding |
+| --- | --- | --- |
+| SQL & embedded | C89 C library, SQL shell, Python module, and a sampled SQL/CLI implementation. The capability report checks specific statements and compares published metadata with executable probes. | Expand clause-by-clause checks, especially for feature IDs declared supported without an executable sample. |
+| Storage & recovery | Resident/live stores with WAL, indexed snapshots, and restricted paged writers. Whole-script restore covers scoped ordinary UNIQUE indexes, foreign keys and expression/partial indexes. Paged read replay supports layout changes when no old slots need decoding. | Broaden atomic replay beyond the tested DDL, and define nonempty row-layout evolution. Test restore separately from crash recovery. |
+| Property graph | Durable public labeled mappings, one-hop key and declared property projection, and a read-only key-mapping API. Projection scope includes backing grants and row policies; the old native shortest-path interface is homogeneous. | Extend property metadata and stored-object dependencies, then explicit graph ACLs before widening path syntax. No full SQL/PGQ or standalone GQL claim. |
+| SQL/JSON | Bounded text-based JSON readers, shape predicates, decoded-key uniqueness and TEXT `JSON_ARRAY`/`JSON_OBJECT`. An explicit TEXT `FORMAT JSON` value validates and embeds one document; `JSON_SERIALIZE` returns the validated token as TEXT or BLOB. | Broader paths, binary input and native JSON remain separate; full SQL/JSON feature families are not claimed. |
+| KV | Ordered integer maps, expiry and atomic multi-map writes sharing a UTC cutoff; same data and constraints as SQL. | Additional value types, durable deadline indexes and network batching. |
+| Vector | Exact SQL metrics, plus opt-in native C/Python cosine candidate search with a contiguous exact traversal and bounded Python search batches. | Workload-specific recall and latency evidence, plus a separate persistence/security design. The temporary projection is not a persistent ANN index. |
+| Server | Same-host TCP concurrent commit-prefix, promotion and rewind regression. A separate direct psycopg benchmark measures 1, 2 and 4 same-host clients. | Cross-host failure, TLS and client coverage, replay throughput and fencing are separate evidence. |
+
 ## Local search and transactions
 
 The [hybrid search guide](hybrid-search.md) covers the exact reference
@@ -39,6 +60,16 @@ UNIQUE checks, shared validation scans, atomic key swaps and rollback.
 Offline rebuild and compaction can output either format. The setting
 defaults to off.
 
+A paged live reader can apply scoped changes to an empty physical
+layout, including after a recorded truncate, then decode later inserts
+using the new layout. It does not reinterpret existing row pages after
+a physical layout change. Keep resident indexed compaction as the
+recovery path for that unsupported case. Metadata-only literal defaults
+can replay on eligible nonempty tables without changing stored cells;
+clock defaults and data-type changes are outside that path. Compacted expression-index
+tables still do not imply paged writes or paged use of the expression
+index as an access path.
+
 ## Embedded key access
 
 The first part of K01 exposes [integer maps](integer-maps.md) in C and
@@ -62,7 +93,87 @@ through the C and Python APIs. Batches share one projection and search
 once per distinct source. Distance-only requests can reverse the graph
 to share searches by destination. Role and row-policy tests cover both
 APIs.
-Persistent graph indexes, graph catalog binding and SQL/PGQ remain open.
+Persistent graph indexes and full SQL/PGQ remain open; the labeled
+property-graph catalog below is a restricted binding.
+
+## Cross-model integration milestones
+
+The [multimodel regression](multimodel.md) uses SQL, bounded JSON queries,
+graph analytics, exact text/spatial/vector search, and the integer map in
+one transaction. It compares all paths with independent oracles before
+and after rollback, live reopen, and indexed-snapshot reads.
+
+- [Graph dependency rounds](graph-topology.md) add native ordering and
+  cycle witnesses over visible SQL projections. This does not add
+  persistent graph definitions or implement SQL/PGQ or standalone GQL.
+- [JSON text queries](sql-json.md) provide a bounded SQL/JSON slice.
+  Native persisted JSON and a full path evaluator remain separate type
+  and expression-engine tasks.
+- [Hybrid search](hybrid-search.md) can skip a spatial index probe for a
+  small complete candidate set and recheck the full predicate exactly.
+  The setting is off by default. [Vector metrics](sql.md#vectors) remain
+  exact; the checked benchmark in [bench/README](../bench/README.md) does
+  not measure approximate indexing.
+- [Range-limited expiry](integer-maps.md#key-expiry) lets a caller
+  reclaim a specific key band through ordinary transaction, WAL and
+  constraint semantics.
+- [Capability evidence](testing.md) separates catalog declarations from
+  executable release checks. It is not a complete ISO audit.
+
+## Labeled property graphs
+
+[Graph definitions](property-graphs.md) persist up to eight public vertex
+mappings and eight directed edge mappings with explicit INTEGER keys.
+The older single-mapping definitions remain readable. Graph definitions
+follow the transaction journal and physical snapshots. Mapped tables
+and columns are protected from incompatible DDL until the graph is
+dropped. Creation and drop currently need a resident owner connection.
+
+The bounded `GRAPH_TABLE` source projects mapped IDs and declared
+ordinary-column properties for one explicitly labeled directed hop. The endpoints' identity includes their label:
+the same integer key in two vertex tables does not identify one shared
+vertex. The generated joins use caller SELECT grants and row policies;
+prepared reads invalidate when their catalog mapping or role/policy
+context changes. The compiler-generated graph scans check projected
+properties, join keys and policy expressions without requiring grants
+on unrelated columns. This narrower wrapper does not change ordinary
+SQL row-policy semantics. The [named shortest-path APIs](named-graph-query.md)
+still support compatible single-mapping definitions only. These are
+bounded graph operations, not full SQL/PGQ or GQL conformance.
+
+The multimodel suite crosses labeled graph reads, JSON validation and
+atomic multi-map operations. The
+[TCP-only replication smoke](testing.md#tcp-only-replication-smoke) also
+checks controlled divergent-primary rewind/rejoin, including an old
+graph definition being discarded and the surviving definition working
+after a new stream. Neither test is a multi-host fencing guarantee.
+
+The logical export gate checks legacy and labeled graph definitions
+alongside the referenced tables, restored grants, row policies and
+dependency protection. The independent cross-model fixture uses the
+actual CLI to restore the same labeled graph, JSON values and its
+row policy, and deadline-bearing KV rows from live and indexed-snapshot
+dumps. A logical dump is not a physical backup or a history archive.
+Independent gates use both `dsadb -1` and explicit BEGIN/COMMIT, then
+reopen resident, indexed snapshot and compacted paged live paths. The
+mixed fixture includes a composite ordinary UNIQUE target, cyclic
+deferred foreign keys, immediate edge foreign keys, a declared graph
+property and a JSON object used as data. It requires late failure to
+leave the preexisting target state intact before a retry. This does
+not certify arbitrary logical scripts. On graph semantics, add
+property metadata, stored-object dependencies and explicit graph ACLs
+before considering variable-length paths.
+
+## Explicit native vector candidates
+
+The [native cosine projection](vector-ann.md) lets C and Python callers opt into
+bounded approximate search over a filtered, authorized result set. It
+copies vectors into a same-session in-memory handle and has an explicit
+exhaustive comparator. It cannot change ordinary SQL plans, retain a
+transactional index, or claim HNSW/IVFFlat support. The independent
+benchmark records recall as well as work; restrictive radius/candidate
+settings are workload choices, not defaults. Persistent approximate
+indexes need their own transaction, recovery and policy contract.
 
 ## Still open
 
@@ -110,9 +221,9 @@ Persistent graph indexes, graph catalog binding and SQL/PGQ remain open.
 
 ## How a feature is accepted
 
-Every feature ships with differential tests against an engine without it
-(or a reference database), the whole suite under AddressSanitizer and
-UndefinedBehaviorSanitizer, fault injection where it touches storage, and
-a benchmark against the engines on the other side of its trade-off. A
-switch is not the default until it wins its benchmark without a
-regression elsewhere.
+Require an independent oracle or a differential test, error-path tests
+where applicable, and faults on mutable storage paths. Use the core
+gate for a repeatable smoke pass, and the broader suites, sanitizers,
+mode-specific regressions and comparable benchmarks for release claims.
+Mark anything not run as unverified. A new performance switch stays
+opt-in until it wins its benchmark without a regression elsewhere.

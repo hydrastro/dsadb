@@ -9,7 +9,7 @@ from pathlib import Path
 from statistics import median
 
 
-COLORS = {"dsadb": "#17655a", "sqlite": "#2c60a4", "postgres": "#ad5023", "mariadb": "#704797"}
+COLORS = {"dsadb": "#17655a", "dsadb-tcp": "#008784", "sqlite": "#2c60a4", "postgres": "#ad5023", "mariadb": "#704797"}
 
 
 def summarize(records):

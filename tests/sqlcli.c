@@ -417,6 +417,27 @@ static void catalog(SQLHDBC dbc)
     CHECK(SQLFreeHandle(SQL_HANDLE_STMT, stmt) == SQL_SUCCESS);
 }
 
+/* The SQL and SQL/CLI views must describe the same build default, not a
+ * later SET on this connection or a hard-coded SERIALIZABLE value. */
+static void default_isolation(SQLHDBC dbc)
+{
+    SQLHSTMT stmt;
+    SQLUINTEGER info, later;
+    long metadata;
+    CHECK(SQLGetInfo(dbc, SQL_DEFAULT_TXN_ISOLATION, &info, 0, NULL) == SQL_SUCCESS);
+    CHECK(SQLAllocStmt(dbc, &stmt) == SQL_SUCCESS);
+    metadata = count_rows(stmt, "SELECT integer_value FROM information_schema.sql_implementation_info "
+                                "WHERE implementation_info_name = 'DEFAULT TRANSACTION ISOLATION'");
+    CHECK(metadata > 0 && (SQLUINTEGER)metadata == info);
+    run(stmt, info == SQL_TXN_SERIALIZABLE ?
+        "SET default_transaction_isolation TO 'read committed'" :
+        "SET default_transaction_isolation TO 'serializable'");
+    CHECK(SQLGetInfo(dbc, SQL_DEFAULT_TXN_ISOLATION, &later, 0, NULL) == SQL_SUCCESS);
+    CHECK(later == info);
+    run(stmt, "RESET default_transaction_isolation");
+    CHECK(SQLFreeHandle(SQL_HANDLE_STMT, stmt) == SQL_SUCCESS);
+}
+
 static void live(void)
 {
     SQLHENV env;
@@ -470,6 +491,7 @@ int main(void)
     CHECK(SQLAllocHandle(SQL_HANDLE_ENV, SQL_NULL_HANDLE, &env) == SQL_SUCCESS);
     CHECK(SQLAllocHandle(SQL_HANDLE_DBC, env, &dbc) == SQL_SUCCESS);
     CHECK(SQLConnect(dbc, NULL, 0, NULL, 0, NULL, 0) == SQL_SUCCESS);
+    default_isolation(dbc);
     parameters_and_columns(dbc);
     result_sets(dbc);
     get_data(dbc);

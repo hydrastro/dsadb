@@ -230,3 +230,34 @@ plots their hit and miss rates in `native/blocks/throughput.svg`. Compare
 the two cursor series for the ordinary prepared-SQL comparison. Use the other
 dsadb series to measure the effect of switching the application's API.
 The Python dsadb point adapter calls the scalar interface.
+
+### Exact vector metrics
+
+Run `make python`, then compare scalar vector distance metrics with a
+brute-force Python oracle. No external service or package is needed.
+
+```sh
+python3 bench/vector_metrics.py --rows 4000 --dimensions 32 --queries 12 --repeat 3
+```
+
+The seeded clustered workload includes zero and NULL vectors; use
+`--distribution uniform` for uniform data or `--metrics l2 cosine` for a
+smaller run. Each JSON row reports p50/p95/p99 latency, checked ranks, ID
+overlap and, when available, distance calls. `--samples` keeps the
+individual timings. Load and index declaration time are separate. The
+timed interval includes Python binding and result conversion, but not
+the oracle. ID overlap may differ from one for nearly tied scores; the
+run fails if the returned distance or distance ranking disagrees with
+the oracle beyond tolerance.
+
+The HNSW and IVFFlat profiles create declarations over the same vectors.
+They do not traverse an approximate index, so these numbers establish an
+**exact-search baseline**, not an ANN quality or performance claim. The
+L1 query uses an L2 declaration as a control, not an L1 opclass.
+
+### Opt-in native cosine candidate index
+
+See [Native cosine nearest neighbors](../docs/vector-ann.md) for the API,
+visibility rules, and a separate recall/latency benchmark. This is native
+SimHash candidate search, not SQL HNSW or IVFFlat. Run `make`, then
+`python3 bench/vector_ann.py` to compare with exhaustive cosine ranking.

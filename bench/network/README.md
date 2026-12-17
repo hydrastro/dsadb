@@ -39,6 +39,40 @@ measures BEGIN, UPDATE and ROLLBACK together.
 Every read checks the expected rows and ordering. The controller checks the
 final committed counter after each write run.
 
+## DSADB over TCP
+
+For a fixed-work comparison of multiple DSADB client processes, start
+a **dedicated disposable** store on the server. For a same-host run:
+
+```sh
+dsadb --database "$(mktemp -d)" --serve --host 127.0.0.1 --port 15432 --no-socket
+```
+
+From another terminal (or the benchmark client machine), set the
+connection string. This example uses local loopback without TLS; for
+cross-host tests use your deployment's normal authentication and TLS.
+The runner bounds connection setup, not an already-connected server's
+response time. Use an outer job deadline for unreliable remote hosts and
+a disposable benchmark database for cleanup if that deadline is hit.
+
+```sh
+export DSADB_TCP_DSN='host=127.0.0.1 port=15432 user=dsadb dbname=db sslmode=disable'
+nix run .#benchmark-tcp -- --engines dsadb-tcp --rows 1000 \
+  --operations 200 --workers 1 2 4 --repeat 2 \
+  --workloads point range hot_update rollback mixed
+```
+
+Each worker process keeps a psycopg connection open; the controller
+creates and drops one uniquely named table, validates fetched rows, and
+checks the final counter for every write run. The report distinguishes
+`dsadb-tcp` from embedded `dsadb`, uses unnamed parameterized TCP
+requests, and records the statement mode without the connection string
+or client hostname. A local result
+measures separate OS processes over loopback, not separate computers.
+With psycopg installed, run `make test-bench-dsadb-tcp` for the local
+correctness and report smoke without a pre-existing server.
+
+
 ## Two database servers and a separate client container
 
 Docker Compose starts three containers on a private bridge. No host database

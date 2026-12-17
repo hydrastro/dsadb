@@ -106,6 +106,39 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = DB_TEXT;
         return DB_OK;
     }
+    if (op == OP_JSON_FORMAT || op == OP_JSON_SERIALIZE) {
+        actual = (int)args[0].u.basic.integer;
+        if (actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN)
+            return db_fail(s->db, DB_TYPE, ins->offset, op == OP_JSON_FORMAT ?
+                           "FORMAT JSON requires a character string" : "JSON_SERIALIZE requires a character string");
+        *out = op == OP_JSON_FORMAT ? DB_JSON_FRAGMENT : ins->value.type;
+        return DB_OK;
+    }
+    if (op == OP_JSON_ARRAY || op == OP_JSON_OBJECT) {
+        for (i = 0; i < ins->index; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (actual == DB_TEXT || actual == DB_NULL || actual == DB_UNKNOWN) continue;
+            if (op == OP_JSON_OBJECT && (i % 2) == 0)
+                return db_fail(s->db, DB_TYPE, ins->offset, "JSON_OBJECT keys must be character strings");
+            if (actual != DB_JSON_FRAGMENT && actual != DB_BOOLEAN && !db_is_numeric(actual))
+                return db_fail(s->db, DB_TYPE, ins->offset,
+                               op == OP_JSON_OBJECT ? "JSON_OBJECT requires text, Boolean or numeric values" :
+                               "JSON_ARRAY requires text, Boolean or numeric items");
+        }
+        *out = DB_TEXT;
+        return DB_OK;
+    }
+    if (DB_JSON_OP(op)) {
+        for (i = 0; i < ins->index; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN)
+                return db_fail(s->db, DB_TYPE, ins->offset, op == OP_IS_JSON ?
+                               "IS JSON requires a character string" :
+                               "SQL/JSON document and path must be character strings");
+        }
+        *out = op == OP_JSON_EXISTS || op == OP_IS_JSON ? DB_BOOLEAN : ins->value.type;
+        return DB_OK;
+    }
     if (op == OP_GROUPING) { *out = DB_INTEGER; return DB_OK; }
     if (op == OP_DOMAIN) { *out = (int)args[0].u.basic.integer; return DB_OK; }
     if (op == OP_NORMALIZE || op == OP_IS_NORMALIZED) {
@@ -1077,6 +1110,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     db = stmt->db;
     op = ins->op;
     db_value_clear(out);
+    if (DB_JSON_OP(op)) return db_json_function(stmt, ins, args, out);
     if (op == OP_COLLATE) {
         /* expr COLLATE name: the value under the collation. */
         *out = args[0];

@@ -3,6 +3,7 @@
  * for a connection; db_set_setting and db_get_setting from C. Each has a
  * default a build can change, as -DDSADB_DEFAULT_SYNCHRONOUS_COMMIT=0. */
 #include "internal.h"
+#include "settings_defaults.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -52,9 +53,6 @@
 #endif
 #ifndef DSADB_DEFAULT_STATISTICS_TARGET
 #define DSADB_DEFAULT_STATISTICS_TARGET 100
-#endif
-#ifndef DSADB_DEFAULT_TRANSACTION_ISOLATION
-#define DSADB_DEFAULT_TRANSACTION_ISOLATION 1
 #endif
 #ifndef DSADB_DEFAULT_SERIALIZABLE_ISOLATION
 #define DSADB_DEFAULT_SERIALIZABLE_ISOLATION 0
@@ -291,7 +289,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "Zero discards the tree on the first change", NULL },
     { "hybrid_probe_limit", SETTING_INT, 0, DB_HYBRID_PROBE_MAX, DSADB_DEFAULT_HYBRID_PROBE_LIMIT,
       "maximum point hits to try before fetching a window query's range or text slots. "
-      "Zero disables the speculative point traversal", NULL }
+      "Zero disables the speculative point traversal", NULL },
+    { "hybrid_spatial_recheck_rows", SETTING_INT, 0, 64, 0,
+      "with hybrid_search, skip a spatial index probe when a complete earlier candidate list has no more "
+      "than this many rows; zero retains the normal spatial probe", NULL }
 };
 
 static int spec_kind(int kind)
@@ -406,7 +407,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_SERIALIZABLE_ISOLATION: case DB_SETTING_PRED_LOCKS: case DB_SETTING_PRED_LOCK_MAP:
         return "Lock Management";
     case DB_SETTING_PAGED_SECONDARY:
-    case DB_SETTING_HYBRID_SEARCH: case DB_SETTING_SPATIAL_DELTA_LIMIT: case DB_SETTING_HYBRID_PROBE_LIMIT:
+    case DB_SETTING_HYBRID_SEARCH: case DB_SETTING_SPATIAL_DELTA_LIMIT: case DB_SETTING_HYBRID_PROBE_LIMIT: case DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS:
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:
     case DB_SETTING_DISTINCT_MAP:
         return "Query Tuning / Planner Method Configuration";

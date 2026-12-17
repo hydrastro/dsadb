@@ -16,7 +16,7 @@ import time
 from xml.sax.saxutils import escape
 
 HERE = Path(__file__).resolve().parent
-PROFILES = ('scan', 'range', 'text', 'spatial', 'both', 'control', 'all')
+PROFILES = ('scan', 'range', 'text', 'spatial', 'both', 'control', 'all', 'recheck')
 INDEXES = {
     'spatial': "CREATE INDEX locations ON products USING rtree (ST_GeomFromText(site,4326))",
     'range': "CREATE INDEX price ON products (cents)",
@@ -27,7 +27,7 @@ WHERE tenant=1 AND cents<=? AND to_tsvector('simple',body) @@ to_tsquery('simple
 AND ST_Within(ST_GeomFromText(site,4326),ST_MakeEnvelope(10,40,20,50,4326))
 ORDER BY dist, id LIMIT ?"""
 COLORS = {'scan': '#667e93', 'range': '#bd5d28', 'text': '#00776a', 'both': '#4045be',
-          'spatial': '#b94467', 'all': '#11639d', 'control': '#826126'}
+          'spatial': '#b94467', 'all': '#11639d', 'control': '#826126', 'recheck': '#5d3579'}
 
 
 def args():
@@ -36,8 +36,12 @@ def args():
     p.add_argument('--quick', action='store_true', help='smaller defaults for smoke tests')
     for key in ('rows', 'dimensions', 'queries', 'repeat', 'warmup', 'k'):
         p.add_argument('--'+key, type=int)
-    p.add_argument('--profiles', nargs='+', choices=PROFILES, default=list(PROFILES))
+    p.add_argument('--profiles', nargs='+', choices=PROFILES, default=list(PROFILES[:-1]))
+    p.add_argument('--spatial-recheck-rows', type=int, default=16,
+                   help='candidate limit for the recheck profile, 1..64 (default 16)')
     p.add_argument('--write-every', type=int, default=0, help='change a price and text every N timed reads')
+    p.add_argument('--write-spatial', action='store_true',
+                   help='also move a point on each scheduled write to exercise spatial maintenance')
     p.add_argument('--memory-mib', type=int, default=256,
                    help='engine memory budget in MiB (default 256, 0 uses the engine default)')
     p.add_argument('--seed', type=int, default=2023)
@@ -55,6 +59,10 @@ def args():
         p.error('VECTOR dimensions cannot exceed 16000')
     if a.write_every < 0 or len(set(a.profiles)) != len(a.profiles):
         p.error('supply unique profiles and a nonnegative write interval')
+    if not 1 <= a.spatial_recheck_rows <= 64:
+        p.error('--spatial-recheck-rows must be 1..64')
+    if a.write_spatial and not a.write_every:
+        p.error('--write-spatial requires a positive --write-every')
     if a.output is None:
         a.output = Path('bench/results') / time.strftime('hybrid-%Y%m%d-%H%M%S')
     return a
@@ -113,6 +121,12 @@ def setup(module, a, data, profile):
         db.execute('SET hybrid_search=' + ('on' if hybrid else 'off'))
     elif profile == 'control' and hasattr(db, 'search_stats'):
         raise RuntimeError('control profile requires the hybrid_search switch')
+    spatial_recheck = None
+    if 'hybrid_spatial_recheck_rows' in settings:
+        spatial_recheck = a.spatial_recheck_rows if profile == 'recheck' else 0
+        db.execute('SET hybrid_spatial_recheck_rows=%d' % spatial_recheck)
+    elif profile == 'recheck':
+        raise RuntimeError('recheck profile requires the hybrid_spatial_recheck_rows setting')
     db.execute('CREATE TABLE products (id INTEGER PRIMARY KEY, tenant INTEGER, cents INTEGER, '
                'body TEXT, site TEXT, embedding VECTOR(%d))' % a.dimensions)
     begin = time.perf_counter_ns()
@@ -129,10 +143,12 @@ def setup(module, a, data, profile):
         raise
     loaded = time.perf_counter_ns()
     for name in INDEXES:
-        if profile in (name, 'all', 'control') or (profile == 'both' and name in ('range','text')):
+        if profile in (name, 'all', 'control', 'recheck') or (profile == 'both' and name in ('range','text')):
             db.execute(INDEXES[name])
     built = time.perf_counter_ns()
-    return db, dict(load_ns=loaded-begin,index_ddl_ns=built-loaded,hybrid_search=hybrid)
+    return db, dict(load_ns=loaded-begin,index_ddl_ns=built-loaded,hybrid_search=hybrid,
+                    spatial_recheck_rows=spatial_recheck,
+                    setup_memory=getattr(db, 'memory_stats', None))
 
 
 def queries(a, repeat):
@@ -141,7 +157,9 @@ def queries(a, repeat):
         for index in range(-a.warmup, a.queries):
             change = None
             if index >= 0 and a.write_every and (index+1) % a.write_every == 0:
-                change = (rng.randrange(10000), rng.choice(['bike','car']), rng.randint(1,a.rows))
+                price, body, i = rng.randrange(10000), rng.choice(['bike','car']), rng.randint(1,a.rows)
+                xy = (rng.randrange(5,26), rng.randrange(35,56)) if a.write_spatial else None
+                change = (price,body,i,xy)
             yield ceiling, index, list(rng.randbytes(a.dimensions)), change
 
 
@@ -149,7 +167,9 @@ def oracle(data, changes, ceiling, vec, k):
     scores = []
     for i,t,c,body,x,y,embedding in data:
         if i in changes:
-            c,body = changes[i]
+            c,body,xy = changes[i]
+            if xy is not None:
+                x,y = xy
         if t==1 and c<=ceiling and body=='bike' and 10<x<20 and 40<y<50:
             scores.append((sum((a-b)*(a-b) for a,b in zip(embedding,vec)),i))
     scores.sort()
@@ -161,8 +181,8 @@ def reference(data, a, repeat):
     out = []
     for ceiling,index,vec,change in queries(a,repeat):
         if change:
-            c,body,i = change
-            changes[i] = c,body
+            c,body,i,xy = change
+            changes[i] = c,body,xy
         out.append(oracle(data, changes, ceiling, vec, a.k))
     return out
 
@@ -190,7 +210,12 @@ def run(module, data, a, repeat, profile, expected, raw, summaries):
             write_ns = None
             if change:
                 start = time.perf_counter_ns()
-                db.execute('UPDATE products SET cents=?, body=? WHERE id=?', change)
+                price,body,i,xy = change
+                if xy is None:
+                    db.execute('UPDATE products SET cents=?, body=? WHERE id=?', (price,body,i))
+                else:
+                    db.execute('UPDATE products SET cents=?, body=?, site=? WHERE id=?',
+                               (price,body,'POINT(%d %d)' % xy,i))
                 write_ns = time.perf_counter_ns()-start
             start = time.perf_counter_ns()
             got = db.execute(SEARCH,params)
@@ -198,6 +223,7 @@ def run(module, data, a, repeat, profile, expected, raw, summaries):
             stats = getattr(db,'search_stats',None)
             row = dict(profile=profile, repeat=repeat, price_ceiling=ceiling, sample=index,
                        eligible=eligible, read_ns=elapsed, write_ns=write_ns, stats=stats,
+                       engine_memory=getattr(db,'memory_stats',None),
                        effective=path(stats), ids=[r[0] for r in got], correct=got==want)
             if got != want:
                 row.update(expected=want, actual=got, parameters=params, plan=explanations[ceiling])
@@ -219,6 +245,7 @@ def run(module, data, a, repeat, profile, expected, raw, summaries):
                            write_samples=len(writes),
                            write_p95_us=quantile(writes,.95) if writes else None,
                            write_p99_us=quantile(writes,.99) if writes else None,
+                           spatial_builds=sum(v['stats']['spatial_builds'] for v in group if v['stats']),
                            effective=plans, plan=explanations[ceiling])
             summaries.write(json.dumps(summary)+'\n')
             print('%-6s %3d%%   %10.1f us   %s' %
@@ -253,7 +280,8 @@ def plot(folder, a):
                         '<text x="%.2f" y="%d" font-size="14">%.1f µs</text>' % (203+w,y+16,v)])
             y += 33
         y += 27
-    svg.append('<text x="32" y="%d" font-size="13">Single client · in memory · %d reads per bar · seed %d · write interval %d (0 means read only)</text></g></svg>' % (height-18,a.repeat*a.queries,a.seed,a.write_every))
+    svg.append('<text x="32" y="%d" font-size="13">Single client · in memory · %d reads per bar · seed %d · write interval %d (0 means read only) · point moves %s</text></g></svg>' %
+               (height-18,a.repeat*a.queries,a.seed,a.write_every,'on' if a.write_spatial else 'off'))
     (folder/'latency.svg').write_text('\n'.join(svg), encoding='utf-8')
 
 
