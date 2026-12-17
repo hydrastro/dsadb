@@ -124,6 +124,52 @@ cursor and before its reset. Only work on the outer statement is counted.
 | heap_bytes | Allocated fixed top-N tuple pool, heap indexes and sequence array, excluding variable-length payloads |
 | redacted | Counter values are suppressed for non-owner users when row security is present |
 
+## Regional totals before a limit
+
+With `hybrid_search=on`, the planner can also intersect a scalar range
+with text postings and use a point index below whole-partition windows.
+For example, consider a search for the nearest 20 products with the total
+number and price of **all** matching products in each returned region.
+
+```sql
+SELECT id, COUNT(*) OVER (PARTITION BY region) AS region_count,
+       SUM(price) OVER (PARTITION BY region) AS region_total
+FROM items
+WHERE price <= 249
+  AND to_tsvector('simple',body) @@ to_tsquery('simple','bike')
+  AND ST_Intersects(site,ST_MakeEnvelope(0,0,10,10))
+ORDER BY v <-> '[0,0]', id
+LIMIT 20;
+```
+
+All surviving candidates go through the WHERE predicate before the window
+receives them. The final limit applies after computing the totals. A product
+outside the top 20 still contributes to its region. No graph index is
+required for an additional supplier existence test over edge tables.
+
+The optional paths cover a single base relation with simple conjuncts and
+whole-partition COUNT or SUM calls over direct columns, including COUNT(*).
+The planner checks every window in the query. A window ORDER BY, partial
+frame, exclusion, aggregate FILTER, expression input, ranking function,
+QUALIFY, DISTINCT or grouped query keeps the existing access rules. The
+ordinary single-index choices remain available. EXPLAIN shows conditional
+probes. Read db_search_stats after execution for the actual choices. The
+existing heuristic skips text intersection at 16 or fewer range hits.
+
+`make test-window-hybrid` checks two-session snapshots, rollback, bound
+parameters, fallback and candidate counts with and without forced eviction.
+`make test-hybrid-reference` compares the seven-scenario SQL fixture and an
+independent C89 enumeration to reviewed rows. Both run in `make test-hybrid`.
+
+Run `make bench-window-hybrid` or `nix run .#benchmark-window-hybrid` for a
+checked embedded microbenchmark. It loads 30,000 synthetic rows, creates
+price, text and point indexes and reuses a prepared query. It warms each
+setting and alternates their order for seven pairs. Each result is checked
+against independent counts, sums and ranked IDs. The TSV reports process CPU
+time in microseconds including fetch and checks. It excludes data load,
+index creation and the switch change. Compare candidate counts first.
+The timing describes this one warm, single-client input distribution.
+
 ## Correctness boundaries
 
 * The planner considers positive conjuncts on one base table and fixed

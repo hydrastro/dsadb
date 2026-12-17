@@ -142,6 +142,14 @@ $(BUILD_DIR)/bench: bench/lookup.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -o $@ bench/lookup.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
+$(BUILD_DIR)/bench-window-hybrid: bench/window_hybrid.c $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
+.PHONY: bench-window-hybrid
+bench-window-hybrid: $(BUILD_DIR)/bench-window-hybrid
+	./$(BUILD_DIR)/bench-window-hybrid
+
 python: $(PYTHON_MODULE)
 
 # The complete benchmark against the engines found here; BENCH_ARGS passes

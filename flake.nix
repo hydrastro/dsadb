@@ -257,6 +257,20 @@
               exec python ${benchScripts}/paged_writer.py "$@"
             '';
           };
+          benchmark-window-hybrid = pkgs.stdenv.mkDerivation {
+            pname = "dsadb-benchmark-window-hybrid";
+            version = dsadb.version;
+            src = ./bench/window_hybrid.c;
+            dontUnpack = true;
+            buildInputs = [ dsadb ];
+            buildPhase = ''
+              $CC -std=c89 -pedantic-errors -Wall -Wextra -Werror -O2 -x c "$src" -ldsadb -o dsadb-benchmark-window-hybrid
+            '';
+            installPhase = ''
+              install -Dm755 dsadb-benchmark-window-hybrid "$out/bin/dsadb-benchmark-window-hybrid"
+            '';
+            meta.mainProgram = "dsadb-benchmark-window-hybrid";
+          };
           benchmark-hybrid = pkgs.writeShellApplication {
             name = "dsadb-benchmark-hybrid";
             runtimeInputs = [ pkgs.python3 ];
