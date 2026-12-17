@@ -239,6 +239,13 @@ static db_status_t coerce_operands(db_stmt_t *stmt, db_program_t *program, const
     size_t k, n;
     int anchor, type;
     db_status_t status;
+    if (ins->op >= OP_ST_GEOMFROMTEXT && ins->op <= OP_MBR_EQUALS) {
+        for (k = 0; k < ins->index; k++)
+            if ((int)stmt->stack[first + k].u.basic.integer == DB_UNKNOWN)
+                parameter_wants(stmt, program, stmt->stack[first + k].u.basic.text.size,
+                                db_spatial_argument(ins->op, k));
+        return DB_OK;
+    }
     if (ins->op != OP_IN && ins->op != OP_BETWEEN && ins->op != OP_BETWEEN_SYMMETRIC && ins->op != OP_COALESCE &&
         ins->op != OP_NULLIF && ins->op != OP_GREATEST && ins->op != OP_LEAST && ins->op != OP_ANY_VALUES &&
         ins->op != OP_ALL_VALUES)

@@ -73,7 +73,8 @@ typedef union prefix {
 typedef struct sample {
     size_t used, peak;
     int ceiling, edge, writes;
-    int layout, ranked, cold;
+    int layout, ranked, cold, radius;
+    char trial[24];
     char capacity[24];
     double write_us;
 } sample_t;
@@ -119,7 +120,7 @@ static void measure(db_t *db, db_stmt_t *s, int pair, int enabled, sample_t *m)
     if (m) {
         check(db,db_bind_integer(s,1,m->ceiling),"price");
         check(db,db_bind_integer(s,2,m->edge),"x");
-        check(db,db_bind_integer(s,3,m->edge),"y");
+        if (!m->radius) check(db,db_bind_integer(s,3,m->edge),"y");
         m->peak = initial = m->used;
     } else exec_sql(db,enabled ? "SET hybrid_search=on" : "SET hybrid_search=off");
     start = clock();
@@ -156,8 +157,10 @@ static void measure(db_t *db, db_stmt_t *s, int pair, int enabled, sample_t *m)
             exit(EXIT_FAILURE);
         }
         if (pair && m->layout)
-            printf("%s\t%s\t%d\t%d\t%lu\t",m->layout==CLUSTERED ? "clustered" : "scattered",
-                   m->ranked ? "ranked" : "totals",m->cold,stats.spatial_used,(unsigned long)hits);
+            printf("%s\t%s\t%d\t%d\t%lu\t%s\t%s\t%lu\t%lu\t",m->layout==CLUSTERED ? "clustered" : "scattered",
+                   m->ranked ? "ranked" : "totals",m->cold,stats.spatial_used,(unsigned long)hits,
+                   m->radius ? "radius" : "box",m->trial,
+                   (unsigned long)stats.distance_calls,(unsigned long)stats.score_reuses);
         if (pair)
             printf("%d\t%s\t%d\t%d\t%d\t%d\t%d\t%lu\t%lu\t%lu\t%lu\t%lu\t%lu\t%lu\t%lu\t%.1f\t%.1f\t%.1f\n",
                    pair,m->capacity,m->ceiling,m->edge,m->writes,stats.range_used,stats.text_used,
@@ -174,7 +177,7 @@ static void measure(db_t *db, db_stmt_t *s, int pair, int enabled, sample_t *m)
 
 static void header(int selective)
 {
-    if (selective) printf("layout\tquery\tcold\tspatial\tbox_rows\t");
+    if (selective) printf("layout\tquery\tcold\tspatial\tbox_rows\tshape\tprobe_limit\tdistance_calls\tscore_reuses\t");
     puts("pair\tcapacity\tprice\tedge\twrites\trange\ttext\tspatial_hits\tcandidates\tmatches\tdelta\tbuilds"
          "\tstart_bytes\tprobe_peak_extra_bytes\tquery_peak_extra_bytes\twrite_us\tprobe_us\tcpu_us");
 }
@@ -238,21 +241,25 @@ static void load_items(db_t *db, int layout)
 /* Same price and text distributions, with point order correlated to
  * slot order or permuted. Record the first read before any warmup.
  * Later shapes may need views that this narrow range did not touch. */
-static void selectivity(db_t *db, sample_t *m, const char *totals)
+static void selectivity(db_t *db, sample_t *m)
 {
-    static const char ranked[] =
+    static const char select_sql[] =
         "SELECT id, CAST(COUNT(*) OVER (PARTITION BY region) AS INTEGER), "
         "CAST(SUM(price) OVER (PARTITION BY region) AS INTEGER) FROM items "
-        "WHERE price<=? AND to_tsvector('simple',body) @@ to_tsquery('simple','bike') "
-        "AND ST_Intersects(site,ST_MakeEnvelope(0,0,?,?)) "
-        "QUALIFY ROW_NUMBER() OVER (PARTITION BY region ORDER BY v <-> '[0,0]', id)<=3 "
-        "ORDER BY v <-> '[0,0]', id LIMIT 20";
+        "WHERE price<=? AND to_tsvector('simple',body) @@ to_tsquery('simple','bike') AND ";
+    static const char top_three[] =
+        "QUALIFY ROW_NUMBER() OVER (PARTITION BY region ORDER BY v <-> '[0,0]', id)<=3 ";
+    static const char page[] = "ORDER BY v <-> '[0,0]', id LIMIT 20";
+    /* Both layouts have y=1 and positive integral x. The circle and box
+     * contain the same points, including the point at the upper edge. */
+    static const char circle[] = "ST_DWithin(site,ST_Point(0,1),?) ";
+    static const char box[] = "ST_Intersects(site,ST_MakeEnvelope(0,0,?,?)) ";
     static const int cases[][2] = {
         {16,ROWS}, {17,ROWS}, {128,ROWS}, {7500,0}, {7500,4}, {7500,16},
         {7500,17}, {7500,128}, {7500,4096}, {7500,ROWS}
     };
     db_stmt_t *s;
-    const char *query;
+    char query[sizeof(select_sql)+sizeof(top_three)+sizeof(page)+sizeof(circle)+sizeof(box)];
     size_t i;
     int pair;
     exec_sql(db,"SET hybrid_search=on");
@@ -260,7 +267,7 @@ static void selectivity(db_t *db, sample_t *m, const char *totals)
     for (m->layout=CLUSTERED; m->layout<=SCATTERED; ++m->layout) {
         load_items(db,m->layout);
         for (m->ranked=0; m->ranked<=1; ++m->ranked) {
-            query = m->ranked ? ranked : totals;
+            sprintf(query,"%s%s%s%s",select_sql,m->radius ? circle : box,m->ranked ? top_three : "",page);
             check(db,db_prepare(db,query,&s),query);
             for (i=0; i<sizeof(cases)/sizeof(cases[0]); ++i) {
                 m->ceiling = cases[i][0];
@@ -298,9 +305,10 @@ int main(int argc, char **argv)
         "WHERE price<=? AND to_tsvector('simple',body) @@ to_tsquery('simple','bike') "
         "AND ST_Intersects(site,ST_MakeEnvelope(0,0,?,?)) ORDER BY v <-> '[0,0]', id LIMIT 20";
     detailed = (argc==2 || argc==3) && !strcmp(argv[1],"--matrix");
-    selective = argc==2 && !strcmp(argv[1],"--selectivity");
+    selective = (argc==2 || argc==3) &&
+                (!strcmp(argv[1],"--selectivity") || !strcmp(argv[1],"--radius"));
     if (argc!=1 && !detailed && !selective) {
-        fprintf(stderr,"usage: %s [--matrix [spatial_delta_limit] | --selectivity]\n",argv[0]);
+        fprintf(stderr,"usage: %s [--matrix [spatial_delta_limit] | --selectivity [probe_limit] | --radius [probe_limit]]\n",argv[0]);
         return EXIT_FAILURE;
     }
     query = detailed ? bound : original;
@@ -313,13 +321,19 @@ int main(int argc, char **argv)
     }
     config.memory_limit = 256UL*1024UL*1024UL;
     if (db_open(&config,&db)!=DB_OK) return EXIT_FAILURE;
-    if (argc==3) {
+    strcpy(sample.trial,"default");
+    if (argc==3 && selective) {
+        check(db,db_set_setting(db,"hybrid_probe_limit",argv[2]),"hybrid_probe_limit");
+        check(db,db_get_setting(db,"hybrid_probe_limit",sample.trial,sizeof(sample.trial)),"probe limit");
+    }
+    if (argc==3 && detailed) {
         check(db,db_set_setting(db,"spatial_delta_limit",argv[2]),"spatial_delta_limit");
         check(db,db_get_setting(db,"spatial_delta_limit",sample.capacity,sizeof(sample.capacity)),"limit");
     } else strcpy(sample.capacity,"default");
     for (id=1; id<=ROWS; ++id) near_point[id] = id%7==3;
     if (selective) {
-        selectivity(db,&sample,bound);
+        sample.radius = !strcmp(argv[1],"--radius");
+        selectivity(db,&sample);
         return db_close(db)==DB_OK && !sample.used ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     load_items(db,ORIGINAL);

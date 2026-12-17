@@ -152,6 +152,19 @@ $(BUILD_DIR)/bench-window-hybrid: bench/window_hybrid.c $(BUILD_DIR)/libdsadb.a 
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
+.PHONY: bench-window-skew bench-window-clients test-hybrid-indexes test-hybrid-loopback
+bench-window-skew: $(PYTHON_MODULE)
+	$(PYTHON) -B bench/window_skew.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)
+
+bench-window-clients: $(BUILD_DIR)/dsadb
+	$(PYTHON) -B bench/window_clients.py --bin $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)
+
+test-hybrid-indexes: $(PYTHON_MODULE)
+	$(PYTHON) -B bench/window_skew.py --module $(abspath $(PYTHON_MODULE)) --rows 2048 --check
+
+test-hybrid-loopback: $(BUILD_DIR)/dsadb
+	$(PYTHON) -B bench/window_clients.py --bin $(abspath $(BUILD_DIR)/dsadb) --rounds 4 > $(BUILD_DIR)/hybrid-clients.tsv
+
 .PHONY: bench-window-hybrid
 bench-window-hybrid: $(BUILD_DIR)/bench-window-hybrid
 	./$(BUILD_DIR)/bench-window-hybrid $(BENCH_ARGS)
@@ -220,6 +233,8 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/hybrid.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/hybrid/windows.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/hybrid/ranking.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/hybrid/nearby.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/hybrid/analytics.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/copy_files.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/mysql_compat.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/fts.py $(abspath $(PYTHON_MODULE))
@@ -401,10 +416,12 @@ demo-graph-risk: $(PYTHON_MODULE)
 	@echo "Open $(BUILD_DIR)/graph-risk-demo.html"
 
 .PHONY: bench-hybrid test-hybrid
-test-hybrid: test-window-hybrid test-hybrid-reference $(PYTHON_MODULE) $(BUILD_DIR)/libdsadb.so
+test-hybrid: test-window-hybrid test-hybrid-reference test-hybrid-indexes $(PYTHON_MODULE) $(BUILD_DIR)/libdsadb.so
 	$(PYTHON) tests/hybrid.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/hybrid/windows.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/hybrid/ranking.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/hybrid/nearby.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/hybrid/analytics.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/snapshot_fk.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/snapshot_search.py $(abspath $(BUILD_DIR)/libdsadb.so)
 

@@ -980,6 +980,7 @@ typedef struct db_window {
 typedef struct db_window_input {
     struct db_program *program;
     size_t slot;
+    size_t score_slot;            /* Earlier identical vector score in this tuple, or DB_NONE. */
 } db_window_input_t;
 
 typedef struct db_instruction {
@@ -1765,6 +1766,7 @@ enum {
     DB_SETTING_PAGED_WAL_PAGES,
     DB_SETTING_PAGED_SECONDARY,
     DB_SETTING_SPATIAL_DELTA_LIMIT,
+    DB_SETTING_HYBRID_PROBE_LIMIT,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -2517,6 +2519,9 @@ struct db_stmt {
     db_index_t *spatial_index;
     db_expr_t *spatial_window;
     db_program_t *spatial_program;
+    db_expr_t *spatial_radius;    /* Planar upper bound, evaluated for each execution. */
+    db_program_t *spatial_radius_program;
+    struct db_spatial_cache *spatial_cache;  /* Immutable bound shape for this execution. */
     db_index_t *filter_text_index; /* Additional @@ probe beside a scalar range. */
     db_expr_t *filter_text;
     db_expr_t *range_text;         /* or col @@ query: a text index's candidates. */
@@ -2893,12 +2898,13 @@ size_t db_like_prefix(const char *pattern, size_t size, int esc, char *out);
 /* Text indexes (fts.c): an inverted index over the tsvectors an index's
  * first column holds. Writes note their slots; db_text_candidates puts
  * into s->index_slots the rows a tsquery may match (unsorted; *exact when
- * they are its matches), 0 when the index cannot narrow them. */
+ * they are its matches), 0 when the index cannot narrow them. An
+ * available selective range (DB_NONE otherwise) may be cheaper. */
 void db_text_note(db_index_t *ix, size_t slot);
 void db_text_drop(db_index_t *ix);
 int db_text_index_built(const db_index_t *ix);
 int db_text_candidates(db_stmt_t *s, db_index_t *ix, const db_value_t *query, size_t *count, int *exact,
-                       size_t limit);
+                       size_t limit, size_t range);
 db_status_t db_text_check(db_t *db, db_table_t *t, db_index_t *ix);
 size_t db_index_order_edge(const db_table_t *t, const db_index_t *ix, size_t first, size_t end, int last);
 db_status_t db_index_extreme(db_stmt_t *s, db_index_t *ix, int last, db_value_t *out);
@@ -3125,6 +3131,7 @@ db_status_t db_bind_window(db_stmt_t *s, db_expr_t *expr);
 db_status_t db_program_new(db_stmt_t *s, db_expr_t *expr, db_program_t **out,
                            int allow_aggregates, size_t depth);
 int db_same_program(db_program_t *a, db_program_t *b);
+int db_leaf_distance(const db_program_t *p);
 db_status_t db_window_program(db_stmt_t *s, db_expr_t *expr, db_program_t **out, int condition);
 db_status_t db_window_finish_binding(db_stmt_t *s);
 db_status_t db_window_type(db_stmt_t *s, const db_instruction_t *ins, int *out);
@@ -3569,12 +3576,14 @@ db_status_t db_vector_function(db_stmt_t *s, const db_instruction_t *ins, const 
 db_status_t db_fts_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out);
 db_status_t db_fts_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 /* Spatial functions (src/spatial.c). */
+int db_spatial_argument(db_op_t op, size_t i);
 db_status_t db_spatial_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out);
 void db_spatial_drop(db_index_t *ix);
 void db_spatial_note(db_index_t *ix, size_t pos);
 int db_spatial_valid(const db_index_t *ix);
 /* A decoded envelope belongs to one execution. A bounded first probe
  * can reuse it for intersection without retaining a VM string. */
+#define DB_HYBRID_PROBE_MAX 128
 typedef struct db_spatial_window {
     double box[4];
     long srid;
@@ -3587,7 +3596,9 @@ typedef struct db_spatial_result {
 } db_spatial_result_t;
 int db_spatial_warm(const db_stmt_t *s);
 int db_spatial_covers_all(const db_stmt_t *s, const db_spatial_window_t *window);
-int db_spatial_decode(db_t *db, const db_value_t *window, db_spatial_window_t *out);
+void db_spatial_release(db_stmt_t *s);
+int db_spatial_decode(db_stmt_t *s, const db_value_t *window, db_spatial_window_t *out);
+int db_spatial_expand(db_spatial_window_t *window, const db_value_t *radius);
 int db_spatial_candidates(db_stmt_t *s, const db_spatial_window_t *window, db_spatial_result_t *result);
 db_status_t db_spatial_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 db_status_t db_vector_text(db_t *db, const db_value_t *text, int type, db_value_t *out);

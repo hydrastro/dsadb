@@ -120,7 +120,7 @@ cursor and before its reset. Only work on the outer statement is counted.
 | range_candidates, text_candidates, spatial_candidates | Counts at the respective probes. An examined source can be discarded. |
 | candidates | Slots left for rechecking on a candidate path. Check the flags to distinguish a scan from an empty probe. |
 | spatial_builds, spatial_delta | Trees constructed during execution and distinct changed slots in the spatial view |
-| distance_calls, score_reuses | Non-NULL distance evaluations and first-key scores reused when projecting a top-N row |
+| distance_calls, score_reuses | Non-NULL distance evaluations and scores reused in top-N projection or identical window inputs |
 | heap_bytes | Allocated fixed top-N tuple pool, heap indexes and sequence array, excluding variable-length payloads |
 | redacted | Counter values are suppressed for non-owner users when row security is present |
 
@@ -189,14 +189,36 @@ Row policies and the exact predicate run before the window functions.
 Only after computing the complete partitions does DSADB apply `QUALIFY`,
 the final order and any `LIMIT` or `OFFSET`.
 
-The hybrid path accepts a single `<`, `<=` or `=` comparison of an ordered
-`ROW_NUMBER()`, `RANK()` or `DENSE_RANK()` with an integer literal or a
-parameter. Use the call itself or its direct select-list alias on the
-left. A named window also works. Partition keys must be columns. Ranking
-keys may be columns or vector distances between a column and a literal
-or parameter. Whole-partition aggregates can appear alongside the ranks.
-Ordered or partial aggregates, expression filters, ranks without this
-cutoff, joins, grouping and `DISTINCT` keep their usual access rules.
+Ordered windows can use the same candidates with or without a rank
+cutoff. The planner accepts comparisons in either direction, BETWEEN and
+AND over ranks or direct aliases with numeric literals or parameters.
+Ranking includes NTILE, CUME_DIST and PERCENT_RANK. Ordered aggregates
+can use moving frames and exclusions. LAG, LEAD, FIRST_VALUE, LAST_VALUE
+and NTH_VALUE also work with simple inputs. Use direct columns for
+partitions and measures, literal or bound offsets and defaults, and
+columns or simple vector distances for ordering. Identical vector
+scores can be reused within one row. Joins, grouping, DISTINCT and
+expression filters keep their usual access rules.
+
+## Nearby matches and running totals
+
+```sql
+SELECT id,region,COUNT(*) OVER (PARTITION BY region) AS n,
+ SUM(price) OVER (PARTITION BY region ORDER BY v <-> '[0,0]',id ROWS UNBOUNDED PRECEDING) AS subtotal,
+ ROW_NUMBER() OVER (PARTITION BY region ORDER BY v <-> '[0,0]',id) AS pos
+FROM items WHERE price<=24 AND to_tsvector('simple',body) @@ to_tsquery('simple','bike')
+ AND ST_DWithin(site,ST_Point(0,0),6)
+QUALIFY pos BETWEEN 2 AND 3 ORDER BY region,pos,id;
+```
+
+With hybrid search enabled, ST_DWithin and upper or equality bounds on
+planar ST_Distance can probe a point R-tree. The closed box expands by the
+radius in coordinate units. The exact predicate checks boundary points
+and rejects false positives. Spherical distances use existing execution
+paths. Untyped prepared coordinates and radii infer DOUBLE, SRIDs infer
+INTEGER and geometry arguments infer TEXT. For plain text queries of up to
+eight terms joined with AND, DSADB can start with the shortest posting
+and seek the other lists to each document.
 
 ## Choosing a candidate list
 
@@ -206,10 +228,13 @@ live rows, a complete list of at most `min(16, floor(live_rows / 256))`
 slots can go straight to exact rechecks. This can leave a cold R-tree
 unbuilt or defer refreshing its changed points.
 
-If the range is wider, DSADB can try a warm tree first. It keeps at most
-the above number of hits, further limited to one per 32 range entries
-rounded down, with a minimum of one. Without an ordered range it uses
-the live row count for this estimate. The trial requires a current tree,
+If the range is wider, DSADB can try a warm tree first. Set
+`hybrid_probe_limit` from 0 to 128 to cap this trial (default 16, build
+option `DSADB_DEFAULT_HYBRID_PROBE_LIMIT`). Zero disables the trial while
+keeping the extent check and direct rechecks. SET LOCAL and RESET work
+as usual. The trial also caps hits at floor(live rows / 256) and one per
+32 range entries rounded down with a minimum of one. Without an ordered
+range it uses the live row count for this estimate. The trial requires a current tree,
 the requested change capacity, no pending refresh and at most 64 changed
 slots. One excess hit discards the entire trial. The normal plan then uses
 complete lists or a scan. The extra traversal can cost time near the cutoff.
@@ -342,6 +367,22 @@ unbuilt. The `spatial` flag records whether the point view contributed.
 `box_rows` counts all points in the box independently, even if the
 engine skipped the spatial probe. Compare the 16- and 17-point boxes
 at price 7500 to see when the bounded trial gives way to intersection.
+
+### Radius, skew and concurrent clients
+
+```sh
+make -s bench-window-hybrid BENCH_ARGS="--radius 64"
+make -s bench-window-skew BENCH_ARGS="--rows 8192 --repeat 3"
+make -s bench-window-clients BENCH_ARGS="--readers 8 --rounds 40"
+make test-hybrid-loopback
+```
+
+Both `--radius` and `--selectivity` take an optional probe limit. The skew
+benchmark compares DSADB and SQLite FTS5 with R-tree against a Python
+model before and after updates and rollback. The client benchmark needs
+libpq and starts a temporary server on loopback. Readers check complete
+snapshots during writes and the committed state afterward. Nix provides
+`benchmark-window-skew` and `benchmark-window-clients` as well.
 
 ## Correctness boundaries
 

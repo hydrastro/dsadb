@@ -61,7 +61,14 @@ def scoping(dsadb):
     check(show(db, "paged_wal_pages"), "0", "unlimited paged WAL by default")
     check(show(db, "wal_writer_delay"), "200", "default")
     check(db.execute("SHOW ALL")[0][:2], ("at_time_zone", "standard"), "SHOW ALL")
-    check(len(db.execute("SHOW ALL")), 35, "SHOW ALL rows")
+    check(len(db.execute("SHOW ALL")), 36, "SHOW ALL rows")
+    check(show(db, "hybrid_probe_limit"), "16", "default point trial")
+    for limit in (0, 1, 16, 64, 128):
+        db.execute(f"SET hybrid_probe_limit = {limit}")
+        check(show(db, "hybrid_probe_limit"), str(limit), "point trial")
+    for limit in (-1, 129):
+        fails(db, f"SET hybrid_probe_limit = {limit}", "22023", dsadb)
+    db.execute("RESET hybrid_probe_limit")
     check(show(db, "spatial_delta_limit"), "64", "default point change capacity")
     for limit in (0, 1, 512, 4096):
         db.execute(f"SET spatial_delta_limit = {limit}")

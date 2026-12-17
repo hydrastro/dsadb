@@ -87,10 +87,17 @@ def verify(db, ref):
             db.execute("SET hybrid_search=" + ("on" if enabled else "off"))
             stats = compare(db, ref, params, sql, check)
             assert stats["range_used"] and stats["text_used"] == stats["spatial_used"] == enabled, (sql, stats)
-    for arg in ("MIN(cost+1) OVER ()", "MAX(id) OVER (ORDER BY id)",
-                "AVG(cost) FILTER (WHERE active AND tenant=1) OVER ()",
-                "COUNT_IF(active) OVER (PARTITION BY region ORDER BY id)",
+    for arg in ("MAX(id) OVER (ORDER BY id)", "COUNT_IF(active) OVER (PARTITION BY region ORDER BY id)",
                 "MIN(cost) OVER (), ROW_NUMBER() OVER (ORDER BY id)"):
+        sql = "SELECT id, " + arg + WHERE + ORDER
+        check = ("SELECT id, " + arg.replace("COUNT_IF(active)", "COUNT(*) FILTER (WHERE active)")
+                 + SQLITE_WHERE + SQLITE_ORDER)
+        stats = compare(db, ref, params, sql, check)
+        assert stats["spatial_used"] and stats["text_used"], stats
+    for arg in ("MIN(cost+1) OVER ()", "MAX(id) OVER (ORDER BY id+1)",
+                "AVG(cost) FILTER (WHERE active AND tenant=1) OVER ()",
+                "COUNT_IF(active) OVER (PARTITION BY region+1 ORDER BY id)",
+                "MIN(cost) OVER (), ROW_NUMBER() OVER ()"):
         result = db.execute("SELECT id, " + arg + WHERE + ORDER, params)
         assert result and not db.search_stats["spatial_used"] and not db.search_stats["text_used"], arg
 
@@ -152,7 +159,7 @@ def exercise(db, ref):
     stats = compare(db, ref, (1, 40, 'bike', 20, 0), reference=REFERENCE.replace("WHERE tenant", "WHERE id<300 AND tenant"))
     assert stats['redacted'] and not any(v for k, v in stats.items() if k != 'redacted')
     print(f"Window inputs: {comparisons} paired-mode queries, {2*len(MEASURES)} aggregate checks, "
-          "5 fallbacks and row security matched")
+          "3 ordered checks, 5 fallbacks and row security matched")
 
 
 def delta_limit(db):

@@ -125,7 +125,7 @@ static void exercise(db_t *db, db_stmt_t *s, tracker_t *m, int access)
     db_status_t st;
     check(db,db_execute(s),"warm up");
     fetch(db,s,INTERSECTION);
-    m->calls = m->steps = 0;
+    m->calls = m->steps = m->stop = 0;
     db_set_progress_handler(db,1,progress,m);
     check(db,db_execute(s),"measure");
     db_set_progress_handler(db,0,NULL,NULL);
@@ -215,6 +215,33 @@ static void ranked(db_t *db, tracker_t *m)
     db_finalize(s);
 }
 
+/* A wire client can send all of these as untyped strings. A fractional
+ * radius and the SRID position distinguish the numeric argument types. */
+static void untyped(db_t *db, tracker_t *m)
+{
+    static const char query[] =
+        "SELECT id, CAST(COUNT(*) OVER () AS INTEGER), CAST(SUM(price) OVER () AS INTEGER) "
+        "FROM items WHERE price<=24 AND to_tsvector('simple',body) @@ to_tsquery('simple','bike & bike') "
+        "AND ST_DWithin(site,ST_Point(?,?,?),?) "
+        "QUALIFY ROW_NUMBER() OVER (ORDER BY v <-> '[0,0]',id) BETWEEN 1 AND 3 ORDER BY id LIMIT 2 OFFSET 1";
+    db_stmt_t *s;
+    check(db,db_prepare(db,query,&s),query);
+    if (db_parameter_type(s,1)!=DB_DOUBLE || db_parameter_type(s,2)!=DB_DOUBLE ||
+        db_parameter_type(s,3)!=DB_INTEGER || db_parameter_type(s,4)!=DB_DOUBLE) exit(EXIT_FAILURE);
+    check(db,db_bind_untyped(s,1,"2.125",5),"x");
+    check(db,db_bind_untyped(s,2,"2",1),"y");
+    check(db,db_bind_untyped(s,3,"0",1),"SRID");
+    check(db,db_bind_untyped(s,4,"0.125",5),"radius");
+    exec_sql(db,"UPDATE items SET site='POINT(2.125 2)' WHERE id=2");
+    exercise(db,s,m,POINTS_ONLY);
+    db_finalize(s);
+    check(db,db_prepare(db,"SELECT ST_Intersects(?,ST_MakeEnvelope(?,?,?,?,?))",&s),"envelope types");
+    if (db_parameter_type(s,1)!=DB_TEXT || db_parameter_type(s,2)!=DB_DOUBLE ||
+        db_parameter_type(s,5)!=DB_DOUBLE || db_parameter_type(s,6)!=DB_INTEGER) exit(EXIT_FAILURE);
+    db_finalize(s);
+    puts("Untyped spatial arguments: coordinates, SRID, geometry and radius matched");
+}
+
 int main(void)
 {
     db_config_t config;
@@ -253,6 +280,7 @@ int main(void)
     puts("Point reservations: resize and cold build failures recovered");
     db_finalize(s);
     ranked(db,&m);
+    untyped(db,&m);
     if (db_close(db)!=DB_OK || m.live) {
         fprintf(stderr,"Allocator still holds %lu blocks after close\n",(unsigned long)m.live);
         return EXIT_FAILURE;

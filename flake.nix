@@ -271,6 +271,23 @@
             '';
             meta.mainProgram = "dsadb-benchmark-window-hybrid";
           };
+          benchmark-window-skew = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-window-skew";
+            runtimeInputs = [ pkgs.python3 ];
+            text = ''
+              ${modulePath}
+              exec python ${benchScripts}/window_skew.py "$@"
+            '';
+          };
+          benchmark-window-clients = pkgs.writeShellApplication {
+            name = "dsadb-benchmark-window-clients";
+            runtimeInputs = [ pkgs.python3 ];
+            text = ''
+              export DSADB_BIN=${packages.dsadb}/bin/dsadb
+              export DSADB_LIBPQ=${pkgs.lib.getLib (pkgs.libpq or pkgs.postgresql)}/lib/libpq.so.5
+              exec python ${benchScripts}/window_clients.py "$@"
+            '';
+          };
           benchmark-hybrid = pkgs.writeShellApplication {
             name = "dsadb-benchmark-hybrid";
             runtimeInputs = [ pkgs.python3 ];

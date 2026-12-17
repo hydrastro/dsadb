@@ -98,6 +98,7 @@ static db_status_t window_input(db_stmt_t *s, db_expr_t *expr, size_t *slot,
             return DB_OK;
         }
     }
+    input.score_slot = DB_NONE;
     status = new_slot(s, expr->offset, &input.slot);
     if (status != DB_OK) return status;
     if (ds_vec_push(&s->window_inputs, &input) != DS_OK) return db_alloc_error(s->db);
@@ -361,6 +362,26 @@ static void relocate(db_program_t *program, size_t base)
         if (code[i].op == OP_WINDOW || code[i].op == OP_SLOT) code[i].index += base;
 }
 
+/* These projection and hidden order keys have already been evaluated
+ * when the window reads its inputs. Only reuse the same leaf distance,
+ * including its exact parameter numbers. No evaluation crosses rows. */
+static size_t earlier_score(db_stmt_t *s, db_program_t *program)
+{
+    size_t i;
+    const db_projection_t *p;
+    const db_order_t *key;
+    if (s->grouped || s->compound || !db_leaf_distance(program)) return DB_NONE;
+    for (i = 0; i < ds_vec_size(&s->projections); ++i) {
+        p = (const db_projection_t *)ds_vec_at(&s->projections, i);
+        if (!p->window && db_same_program(p->program, program)) return i;
+    }
+    for (i = 0; i < ds_vec_size(&s->order); ++i) {
+        key = (const db_order_t *)ds_vec_at(&s->order, i);
+        if (!key->window && key->program && db_same_program(key->program, program)) return key->slot;
+    }
+    return DB_NONE;
+}
+
 /* Window slots were numbered before hidden ORDER BY keys were known. */
 db_status_t db_window_finish_binding(db_stmt_t *s)
 {
@@ -376,6 +397,7 @@ db_status_t db_window_finish_binding(db_stmt_t *s)
     for (i = 0; i < ds_vec_size(&s->window_inputs); i++) {
         input = (db_window_input_t *)ds_vec_at(&s->window_inputs, i);
         input->slot += base;
+        input->score_slot = earlier_score(s, input->program);
     }
     for (i = 0; i < ds_vec_size(&s->windows); i++) {
         w = *(db_window_t **)ds_vec_at(&s->windows, i);
@@ -484,7 +506,10 @@ db_status_t db_window_add(db_stmt_t *s, const db_value_t *row)
     }
     for (i = 0; i < ds_vec_size(&s->window_inputs) && status == DB_OK; i++) {
         input = (db_window_input_t *)ds_vec_at(&s->window_inputs, i);
-        status = window_value(s, input->program, row, &tuple[input->slot]);
+        if (input->score_slot != DB_NONE && s->db->settings[DB_SETTING_HYBRID_SEARCH]) {
+            tuple[input->slot] = tuple[input->score_slot];
+            s->search_stats.score_reuses++;
+        } else status = window_value(s, input->program, row, &tuple[input->slot]);
     }
     if (status == DB_OK)
         status = db_hold_text_bump(s->db, tuple, s->window_width, &s->window_text, &s->window_cursor,

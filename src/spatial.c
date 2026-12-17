@@ -19,6 +19,7 @@
 
 #include <dsa/algorithms/geometry.h>
 #include <dsa/structures/rtree.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,7 +39,7 @@ typedef struct part {
 
 typedef struct geom {
     db_t *db;
-    int type, failed;
+    int type, failed, borrowed;
     long srid;
     double *xy;
     ring_t *rings;
@@ -60,6 +61,7 @@ static void geom_init(db_t *db, geom_t *g)
 
 static void geom_free(geom_t *g)
 {
+    if (g->borrowed) return;
     db_free(g->db, g->xy);
     db_free(g->db, g->rings);
     db_free(g->db, g->parts);
@@ -1329,15 +1331,102 @@ int db_spatial_covers_all(const db_stmt_t *s, const db_spatial_window_t *window)
            box[2] >= x->extent[2] && box[3] >= x->extent[3];
 }
 
-int db_spatial_decode(db_t *db, const db_value_t *window, db_spatial_window_t *out)
+/* Keep at most one small search shape per execution. The VM buffer
+ * holding its text can disappear at the next evaluation. No table
+ * value, candidate slot or predicate verdict is kept here. */
+struct db_spatial_cache {
+    geom_t shape;
+    size_t size;
+    char text[321];
+};
+
+void db_spatial_release(db_stmt_t *s)
+{
+    geom_free(&s->spatial_cache->shape);
+    db_free(s->db, s->spatial_cache);
+    s->spatial_cache = NULL;
+}
+
+int db_spatial_decode(db_stmt_t *s, const db_value_t *window, db_spatial_window_t *out)
 {
     geom_t g;
+    struct db_spatial_cache *cache;
+    db_status_t saved;
     int ok;
-    if (window->type != DB_TEXT || parse(db, &window->u.basic.text, &g) != DB_OK) return 0;
+    if (window->type != DB_TEXT || parse(s->db, &window->u.basic.text, &g) != DB_OK) return 0;
     ok = bounds(&g, out->box) && bounded_box(out->box);
     out->srid = g.srid;
+    if (ok && !s->spatial_cache && window->u.basic.text.size < sizeof(cache->text) &&
+        g.points <= 8 && g.part_count == 1 && g.ring_count == 1 && !g.members) {
+        saved = s->db->allocation_error;
+        cache = (struct db_spatial_cache *)db_alloc(s->db, sizeof(*cache));
+        if (cache) {
+            cache->size = window->u.basic.text.size;
+            memcpy(cache->text, window->u.basic.text.data, cache->size);
+            cache->text[cache->size] = 0;
+            cache->shape = g;
+            s->spatial_cache = cache;
+            return 1;
+        }
+        s->db->allocation_error = saved;
+    }
     geom_free(&g);
     return ok;
+}
+
+/* Only read-only predicates can borrow the decoded search operand.
+ * Compare by value so row-dependent operands and other geometries in
+ * the same statement always use their own coordinates. */
+static db_status_t search_geometry(db_stmt_t *s, const db_text_t *text, int predicate, geom_t *out)
+{
+    const struct db_spatial_cache *c;
+    c = s->spatial_cache;
+    if (c && predicate && c->size == text->size &&
+        (text->data == c->text || !memcmp(text->data, c->text, c->size))) {
+        *out = c->shape;
+        out->borrowed = 1;
+        return DB_OK;
+    }
+    return parse(s->db, text, out);
+}
+
+/* Reusing the exact constructor output also avoids formatting a fresh
+ * WKT string for each recheck. Both coordinates and SRID must agree. */
+static int same_constructor(db_stmt_t *s, db_op_t op, long srid, double x, double y,
+                            double x1, double y1, db_value_t *out)
+{
+    const struct db_spatial_cache *c;
+    const geom_t *g;
+    c = s->spatial_cache;
+    if (!c || s->spatial_window->op != op) return 0;
+    g = &c->shape;
+    if (g->srid != srid || X(g, 0) != x || Y(g, 0) != y) return 0;
+    if (op == OP_ST_MAKEENVELOPE && (g->points != 5 || X(g, 2) != x1 || Y(g, 2) != y1)) return 0;
+    out->type = DB_TEXT;
+    out->u.basic.text.data = c->text;
+    out->u.basic.text.size = c->size;
+    return 1;
+}
+
+/* The R-tree tests a closed box, even for a strict distance bound.
+ * Subtracting a large radius from a nearby coordinate can cancel almost
+ * all its digits. Pad relative to both original endpoints and the radius
+ * to cover rounding in the scalar subtraction and segment projection.
+ * Extra edge hits are harmless because WHERE always checks the distance. */
+int db_spatial_expand(db_spatial_window_t *window, const db_value_t *radius)
+{
+    double r, pad, *box;
+    size_t axis;
+    if (!db_is_numeric(radius->type)) return 0;
+    r = db_to_double(radius);
+    if (!(r >= 0.0 && r <= 1e100)) return 0;
+    box = window->box;
+    for (axis = 0; axis < 2; axis++) {
+        pad = (fabs(box[axis]) + fabs(box[axis + 2]) + r) * (32.0 * DBL_EPSILON) + DBL_MIN;
+        box[axis] = (box[axis] - r) - pad;
+        box[axis + 2] = (box[axis + 2] + r) + pad;
+    }
+    return bounded_box(box);
 }
 
 int db_spatial_candidates(db_stmt_t *s, const db_spatial_window_t *window, db_spatial_result_t *result)
@@ -1442,6 +1531,19 @@ static int is_number(int t)
     return db_is_numeric(t) || t == DB_NULL || t == DB_UNKNOWN;
 }
 
+/* Shared by type checking and the parameter description sent to a
+ * client. Coordinates and distances may be fractional. */
+int db_spatial_argument(db_op_t op, size_t i)
+{
+    if (op == OP_ST_POINT) return i < 2 ? DB_DOUBLE : DB_INTEGER;
+    if (op == OP_ST_MAKEENVELOPE) return i < 4 ? DB_DOUBLE : DB_INTEGER;
+    if (i == 2 && (op == OP_ST_DWITHIN || op == OP_ST_DISTANCE_SPHERE)) return DB_DOUBLE;
+    if (i == 1 && (op == OP_ST_POINTN || op == OP_ST_GEOMETRYN || op == OP_ST_INTERIORRINGN ||
+                   op == OP_ST_SETSRID || op == OP_ST_SRID ||
+                   (op >= OP_ST_GEOMFROMTEXT && op <= OP_ST_GEOMCOLLFROMTEXT))) return DB_INTEGER;
+    return DB_TEXT;
+}
+
 /* Argument i of the call: its type as the planner knows it. */
 #define ARG_TYPE(args, i) ((int)(args)[i].u.basic.integer)
 
@@ -1453,11 +1555,7 @@ db_status_t db_spatial_type(db_stmt_t *s, const db_instruction_t *ins, const db_
     n = ins->index;
     for (i = 0; i < n; i++) {
         int numeric;
-        numeric = op == OP_ST_POINT || op == OP_ST_MAKEENVELOPE ||
-                  (i > 0 && (op == OP_ST_POINTN || op == OP_ST_GEOMETRYN || op == OP_ST_INTERIORRINGN ||
-                             op == OP_ST_SETSRID || op == OP_ST_SRID)) ||
-                  (i == 1 && op >= OP_ST_GEOMFROMTEXT && op <= OP_ST_GEOMCOLLFROMTEXT) ||
-                  (i == 2 && (op == OP_ST_DWITHIN || op == OP_ST_DISTANCE_SPHERE));
+        numeric = db_spatial_argument(op, i) != DB_TEXT;
         if (numeric ? !is_number(ARG_TYPE(args, i)) : !is_text(ARG_TYPE(args, i)))
             return db_fail(s->db, DB_TYPE, ins->offset, numeric ? "a spatial function's number is numeric" :
                            "a geometry is its well-known text, a character string");
@@ -1593,16 +1691,20 @@ db_status_t db_spatial_function(db_stmt_t *s, const db_instruction_t *ins, const
     db_status_t status;
     db_op_t op;
     size_t i, n;
-    int two;
+    int two, predicate;
     op = ins->op;
     n = ins->index;
     db_value_clear(out);
     for (i = 0; i < n; i++) if (args[i].type == DB_NULL) return DB_OK;
     if (op == OP_ST_POINT) {
+        double x, y;
         long srid;
         srid = 0;
         if (n == 3 && !srid_argument(s, &args[2], &srid)) return s->db->error.code;
-        return point_result(s, db_to_double(&args[0]), db_to_double(&args[1]), srid, out);
+        x = db_to_double(&args[0]);
+        y = db_to_double(&args[1]);
+        if (same_constructor(s, op, srid, x, y, 0.0, 0.0, out)) return DB_OK;
+        return point_result(s, x, y, srid, out);
     }
     if (op == OP_ST_MAKEENVELOPE) {
         geom_t e;
@@ -1614,6 +1716,7 @@ db_status_t db_spatial_function(db_stmt_t *s, const db_instruction_t *ins, const
         y0 = db_to_double(&args[1]);
         x1 = db_to_double(&args[2]);
         y1 = db_to_double(&args[3]);
+        if (same_constructor(s, op, srid, x0, y0, x1, y1, out)) return DB_OK;
         geom_init(s->db, &e);
         e.type = G_POLYGON;
         e.srid = srid;
@@ -1626,12 +1729,13 @@ db_status_t db_spatial_function(db_stmt_t *s, const db_instruction_t *ins, const
         geom_free(&e);
         return status;
     }
-    status = parse(s->db, &args[0].u.basic.text, &a);
+    predicate = op == OP_ST_DISTANCE || (op >= OP_ST_INTERSECTS && op <= OP_MBR_EQUALS);
+    status = search_geometry(s, &args[0].u.basic.text, predicate, &a);
     if (status != DB_OK) return status;
     two = n >= 2 && (op == OP_ST_DISTANCE || op == OP_ST_DISTANCESPHERE || op == OP_ST_DISTANCE_SPHERE ||
                      op == OP_ST_MAKELINE || (op >= OP_ST_INTERSECTS && op <= OP_MBR_EQUALS));
     if (two) {
-        status = parse(s->db, &args[1].u.basic.text, &b);
+        status = search_geometry(s, &args[1].u.basic.text, predicate, &b);
         if (status != DB_OK) { geom_free(&a); return status; }
         if (op != OP_ST_DISTANCE_SPHERE && op != OP_ST_DISTANCESPHERE) status = same_srid(s, &a, &b);
         if (status != DB_OK) { geom_free(&a); geom_free(&b); return status; }

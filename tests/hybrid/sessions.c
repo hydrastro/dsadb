@@ -157,8 +157,8 @@ static void rebind(db_t *db)
     db_finalize(s);
 }
 
-/* Mixed windows, running frames, expressions and volatile predicates stay
- * on the prior plan. Test both optional paths with all indexes installed. */
+/* Mixed windows and running frames can use the indexes. Expressions,
+ * computed filters and volatile predicates retain their old plans. */
 static void fallback(db_t *db)
 {
     static const char *const expressions[] = {
@@ -166,7 +166,9 @@ static void fallback(db_t *db)
         "SUM(cents) OVER (ORDER BY pid ROWS UNBOUNDED PRECEDING)",
         "SUM(cents + 1) OVER ()",
         "COUNT(*) FILTER (WHERE tenant=1) OVER ()",
-        "COUNT(*) OVER ()"
+        "COUNT(*) OVER ()",
+        "SUM(cents) OVER (ORDER BY pid+1 ROWS UNBOUNDED PRECEDING)",
+        "LAG(cents+1) OVER (ORDER BY pid)"
     };
     static const char from[] =
         " FROM items WHERE cents<=500 AND to_tsvector('simple',body) @@ "
@@ -177,7 +179,7 @@ static void fallback(db_t *db)
     for (i=0; i<sizeof(expressions)/sizeof(expressions[0]); ++i) {
         sprintf(sql,"SELECT %s%s%s",expressions[i],from,i==4 ? " AND random()>=0" : "");
         check(db,db_prepare(db,sql,&s),sql);
-        if (strstr(db_explain(s),"IF hybrid_search")) {
+        if ((strstr(db_explain(s),"IF hybrid_search")!=NULL)!=(i<2)) {
             fprintf(stderr,"unexpected hybrid plan for %s\n",sql);
             exit(EXIT_FAILURE);
         }
@@ -261,6 +263,6 @@ int main(void)
         scenario(0,extra);
         scenario(1,extra);
     }
-    puts("Windowed hybrid search: 72 result checks, 6 rebinds and 5 fallbacks passed");
+    puts("Windowed hybrid search: 72 result checks, 6 rebinds, 2 ordered plans and 5 fallbacks passed");
     return EXIT_SUCCESS;
 }

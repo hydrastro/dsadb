@@ -1646,6 +1646,7 @@ static void restart_cursor(db_stmt_t *stmt)
 {
     size_t i;
     release_guard(stmt);
+    if (stmt->spatial_cache) db_spatial_release(stmt);
     clear_text_chunks(stmt);
     db_clear_returned(stmt);
     stmt->buffered = 0;
@@ -7921,7 +7922,8 @@ static int index_in_slots(db_stmt_t *s, size_t live, size_t *count, int *exact)
 /* col @@ query: the rows a text index finds for the query, a superset of
  * the matches, into index_slots in slot order, each once. 0 when the
  * index cannot narrow them. */
-static int index_text_slots(db_stmt_t *s, db_index_t *ix, db_expr_t *match, size_t *count, int *exact)
+static int index_text_slots(db_stmt_t *s, db_index_t *ix, db_expr_t *match, size_t range,
+                            size_t *count, int *exact)
 {
     db_value_t query;
     size_t n, i, k;
@@ -7936,7 +7938,8 @@ static int index_text_slots(db_stmt_t *s, db_index_t *ix, db_expr_t *match, size
     }
     /* Under ORDER BY the key ascending, the first rows in key order. */
     if (!db_text_candidates(s, ix, &query, &n, &found,
-                            !s->filter_text && s->key_order_plan > 0 && s->keep && s->range_index_decides ? s->keep : DB_NONE))
+                            !s->filter_text && s->key_order_plan > 0 && s->keep && s->range_index_decides ? s->keep : DB_NONE,
+                            range))
         return 0;
     *exact = found && s->range_index_decides;
     /* Documents in key order are often rows in slot order already. */
@@ -8041,7 +8044,9 @@ static db_status_t hybrid_slots(db_stmt_t *s, int ranged, size_t first, size_t e
     range = ranged ? end - first : live;
     if (ranged) stats->range_candidates = range;
     if (ranged && range <= 16) return DB_DONE;
-    if (!index_text_slots(s, s->filter_text_index, s->filter_text, &n, &exact)) return DB_DONE;
+    if (!index_text_slots(s, s->filter_text_index, s->filter_text,
+                          ranged && range <= live / 3 + 16 ? range : DB_NONE, &n, &exact))
+        return s->db->error.code == DB_CANCELLED ? DB_CANCELLED : DB_DONE;
     stats->text_candidates = n;
     /* A much smaller range is cheaper than carrying a broad posting. */
     if (ranged && range < n / 4 && range <= live / 3 + 16) return DB_DONE;
@@ -8082,13 +8087,16 @@ typedef struct spatial_probe {
 static db_status_t spatial_access(db_stmt_t *s, int *taken, spatial_probe_t *probe, size_t limit)
 {
     db_value_t value;
-    size_t direct[MAX_DIRECT_RECHECK];
+    size_t direct[DB_HYBRID_PROBE_MAX];
     db_spatial_result_t hits;
     size_t *slots, n, kept, budget;
     db_status_t status;
     if (probe->state == POINT_UNREAD) {
         if (!run_operand(s, s->spatial_window, s->spatial_program, &value) ||
-            !db_spatial_decode(s->db, &value, &probe->window)) {
+            !db_spatial_decode(s, &value, &probe->window) ||
+            (s->spatial_radius &&
+             (!run_operand(s, s->spatial_radius, s->spatial_radius_program, &value) ||
+              !db_spatial_expand(&probe->window, &value)))) {
             if (s->db->error.code == DB_CANCELLED) return DB_CANCELLED;
             db_clear_error(s->db);
             probe->state = POINT_UNAVAILABLE;
@@ -8099,6 +8107,12 @@ static db_status_t spatial_access(db_stmt_t *s, int *taken, spatial_probe_t *pro
             return DB_OK;
         }
         probe->state = POINT_DECODED;
+    }
+    if (limit) {
+        size_t cap;
+        cap = (size_t)s->db->settings[DB_SETTING_HYBRID_PROBE_LIMIT];
+        if (!cap) return DB_OK;  /* Still allow the extent check above. */
+        if (limit > cap) limit = cap;
     }
     memset(&hits, 0, sizeof(hits));
     ds_vec_init(&hits.slots, sizeof(size_t), &s->db->context);
@@ -8191,7 +8205,7 @@ static db_status_t start_index_access(db_stmt_t *s, int *taken, spatial_probe_t 
         if (probe->small && k > probe->small && db_spatial_warm(s)) {
             limit = k / 32;
             if (!limit) limit = 1;
-            if (limit > probe->small) limit = probe->small;
+            if (limit > live / 256) limit = live / 256;
             status = spatial_access(s, taken, probe, limit);
             if (status != DB_OK || *taken) {
                 if (ranged) s->search_stats.range_candidates = k;
@@ -8199,7 +8213,8 @@ static db_status_t start_index_access(db_stmt_t *s, int *taken, spatial_probe_t 
             }
         }
         if (s->range_text) {
-            ranged = index_text_slots(s, s->range_index, s->range_text, &k, &exact);
+            ranged = index_text_slots(s, s->range_index, s->range_text, DB_NONE, &k, &exact);
+            if (!ranged && s->db->error.code == DB_CANCELLED) return DB_CANCELLED;
             if (!ranged) k = live;
         }
     }

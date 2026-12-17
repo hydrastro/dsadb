@@ -3974,8 +3974,75 @@ int db_text_index_built(const db_index_t *ix)
     return ix->text != NULL && !ix->text->broken;
 }
 
+/* Plain lexemes under AND admit an exact intersection of monotone
+ * posting cursors. Keep the stack bounded. Larger expressions, weights,
+ * prefixes, phrases and negation stay on the general text_set path. */
+#define TEXT_STREAM_TERMS 8
+static int text_conjuncts(const fts_node_t *q, const fts_node_t **words, size_t *n, size_t depth)
+{
+    if (!q || depth >= TEXT_STREAM_TERMS || *n >= TEXT_STREAM_TERMS) return 0;
+    if (q->kind == Q_AND)
+        return text_conjuncts(q->left, words, n, depth + 1) &&
+               text_conjuncts(q->right, words, n, depth + 1);
+    if (q->kind != Q_LEXEME || q->prefix || q->weights) return 0;
+    words[(*n)++] = q;
+    return 1;
+}
+
+/* Seek the other postings to each document of the shortest one. The
+ * room bound counts deleted documents too. Only current slots survive. */
+static int text_stream(db_stmt_t *s, struct db_index_text *x, const fts_node_t **words, size_t terms,
+                       size_t limit, size_t range, size_t *count)
+{
+    ds_invidx_cursor_t cursors[TEXT_STREAM_TERMS];
+    const size_t *doc_slot, *slot_doc;
+    size_t i, n, slot, slots, rows, doc, df, room, deleted, first;
+    const fts_node_t *word;
+    first = 0;
+    room = DB_NONE;
+    for (i = 0; i < terms; ++i) {
+        df = ds_invidx_document_frequency(&x->inv, words[i]->text, words[i]->size);
+        if (!df) return 1;
+        if (df < room) { room = df; first = i; }
+    }
+    if (terms == 1 && range != DB_NONE) {
+        /* Even if every deleted document contained this word, the range
+         * heuristic would discard this posting after materializing it. */
+        deleted = ds_invidx_deleted(&x->inv);
+        if (room > deleted && range < (room - deleted) / 4) return 0;
+    }
+    word = words[first];
+    words[first] = words[0];
+    words[0] = word;
+    if (x->key_ordered && limit < room) room = limit;
+    if (room > s->index_capacity && !text_room(s, room)) return 0;
+    for (i = 0; i < terms; ++i)
+        ds_invidx_cursor_open(&x->inv, words[i]->text, words[i]->size, &cursors[i]);
+    doc_slot = (const size_t *)ds_vec_data(&x->doc_slot);
+    slot_doc = (const size_t *)ds_vec_data(&x->slot_doc);
+    slots = ds_vec_size(&x->slot_doc);
+    rows = ds_vec_size(&s->table->rows);
+    for (n = 0; n < room && ds_invidx_cursor_next(cursors);) {
+        if (DB_INTERRUPTED(s->db)) return 0;
+        doc = cursors[0].doc;
+        for (i = 1; i < terms; ++i) {
+            if (!ds_invidx_cursor_advance(&cursors[i], doc)) {
+                *count = n;
+                return 1;
+            }
+            if (cursors[i].doc != doc) break;
+        }
+        if (i != terms) continue;
+        slot = doc_slot[doc];
+        if (slot < slots && slot_doc[slot] == doc && slot < rows && db_slot(s->table, slot)->stored)
+            s->index_slots[n++] = slot;
+    }
+    *count = n;
+    return 1;
+}
+
 int db_text_candidates(db_stmt_t *s, db_index_t *ix, const db_value_t *query, size_t *count, int *exact,
-                       size_t limit)
+                       size_t limit, size_t range)
 {
     struct db_index_text *x;
     fts_mem_t m;
@@ -3999,7 +4066,7 @@ int db_text_candidates(db_stmt_t *s, db_index_t *ix, const db_value_t *query, si
         return 0;
     }
     x = ix->text;
-    if (x->broken) return 0;
+    if (!x || x->broken) return 0;
     m.db = s->db;
     m.blocks = NULL;
     m.failed = 0;
@@ -4015,28 +4082,16 @@ int db_text_candidates(db_stmt_t *s, db_index_t *ix, const db_value_t *query, si
         *exact = 1;
         return 1;
     }
+    chained = 0;
+    if (text_conjuncts(q, chain, &chained, 0)) {
+        *exact = text_stream(s, x, chain, chained, limit, range, count);
+        fts_release(&m);
+        return *exact;
+    }
     doc_slot = (const size_t *)ds_vec_data(&x->doc_slot);
     slot_doc = (const size_t *)ds_vec_data(&x->slot_doc);
     slots = ds_vec_size(&x->slot_doc);
     rows = ds_vec_size(&s->table->rows);
-    /* One lexeme under a row limit in key order: its first documents. */
-    if (limit != DB_NONE && x->key_ordered && q->kind == Q_LEXEME && !q->prefix && !q->weights) {
-        ds_invidx_cursor_t c;
-        if (limit > s->index_capacity && !text_room(s, limit)) {
-            fts_release(&m);
-            return 0;
-        }
-        ds_invidx_cursor_open(&x->inv, q->text, q->size, &c);
-        for (n = 0; n < limit && ds_invidx_cursor_next(&c);) {
-            slot = doc_slot[c.doc];
-            if (slot < slots && slot_doc[slot] == c.doc && slot < rows && db_slot(s->table, slot)->stored)
-                s->index_slots[n++] = slot;
-        }
-        fts_release(&m);
-        *count = n;
-        *exact = 1;
-        return 1;
-    }
     if (!text_set(&m, &x->inv, q, &set, 0) || set.all) {
         fts_release(&m);
         return 0;

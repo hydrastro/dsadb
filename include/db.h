@@ -677,8 +677,8 @@ db_status_t db_bind_collection(db_stmt_t *stmt, size_t parameter, db_type_t type
                                const db_vector_t *elements, size_t count);
 db_status_t db_clear_bindings(db_stmt_t *stmt);
 /* The type a parameter's use asks for, as preparing learns it from a
- * column it is compared with, assigned to or computed with; DB_NULL when
- * nothing fixes it (SELECT ?). */
+ * column it is compared with, assigned to or computed with, or from a
+ * spatial function argument. DB_NULL when nothing fixes it (SELECT ?). */
 db_type_t db_parameter_type(const db_stmt_t *stmt, size_t parameter);
 /* Text with no type of its own, read as the type the parameter wants the
  * way a quoted string in its place would be ('42' as an INTEGER, '2024-

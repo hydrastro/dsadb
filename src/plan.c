@@ -2705,7 +2705,7 @@ void db_plan_select_window(db_stmt_t *s)
 }
 
 /* A scalar <=> is not a vector distance. */
-static int leaf_distance(const db_program_t *p)
+int db_leaf_distance(const db_program_t *p)
 {
     const db_instruction_t *code;
     size_t i;
@@ -2731,7 +2731,7 @@ static int distance_order(const db_stmt_t *s)
     p = key->program;
     if (!p && key->slot < ds_vec_size(&s->projections))
         p = ((const db_projection_t *)DB_VDATA(&s->projections))[key->slot].program;
-    return leaf_distance(p);
+    return db_leaf_distance(p);
 }
 
 static db_status_t describe_plan(db_stmt_t *s)
@@ -2865,7 +2865,8 @@ static db_status_t describe_plan(db_stmt_t *s)
                               s->index_order_plan ? " | SORT (ADAPTIVE TOP-N IN INDEX ORDER)" :
                                                   " | SORT (ADAPTIVE TOP-N)") : " | SORT") : "";
     s->distance_order = distance_order(s);
-    n = (s->spatial_index ? strlen(" | IF hybrid_search RTREE CANDIDATES WITH RECHECK ") + strlen(s->spatial_index->name) : 0) +
+    n = (s->spatial_radius ? strlen(" (RADIUS)") : 0) +
+        (s->spatial_index ? strlen(" | IF hybrid_search RTREE CANDIDATES WITH RECHECK ") + strlen(s->spatial_index->name) : 0) +
         (s->distance_order ? strlen(" | EXACT VECTOR RANK") : 0) +
         (s->filter_text ? strlen(" | IF hybrid_search ADAPTIVE TEXT INTERSECTION USING INDEX ") +
          strlen(s->filter_text_index->name) : 0) +
@@ -2912,6 +2913,7 @@ static db_status_t describe_plan(db_stmt_t *s)
     if (s->spatial_index) {
         strcat(s->plan, " | IF hybrid_search RTREE CANDIDATES WITH RECHECK ");
         strcat(s->plan, s->spatial_index->name);
+        if (s->spatial_radius) strcat(s->plan, " (RADIUS)");
     }
     if (s->distance_order) strcat(s->plan, " | EXACT VECTOR RANK");
     strcat(s->plan, group);
@@ -3765,6 +3767,9 @@ static int window_search_filter(const db_expr_t *e, size_t depth)
     case OP_TS_MATCH: case OP_TO_TSVECTOR: case OP_TO_TSQUERY: case OP_PLAINTO_TSQUERY:
     case OP_ST_INTERSECTS: case OP_ST_WITHIN: case OP_ST_CONTAINS: case OP_ST_COVERS:
     case OP_ST_COVEREDBY: case OP_ST_GEOMFROMTEXT: case OP_ST_MAKEENVELOPE:
+    case OP_ST_POINT: case OP_ST_SETSRID: case OP_ST_POINTFROMTEXT:
+    case OP_ST_DWITHIN: case OP_ST_DISTANCE: case OP_ST_EQUALS: case OP_ST_TOUCHES:
+    case OP_MBR_INTERSECTS: case OP_MBR_CONTAINS: case OP_MBR_WITHIN: case OP_MBR_EQUALS:
         break;
     case OP_SUBQUERY:
         if (e->value.u.query->kind != SOURCE_EXISTS) return 0;
@@ -3782,26 +3787,47 @@ static int window_search_filter(const db_expr_t *e, size_t depth)
 
 static int hybrid_rank(db_window_fn_t fn)
 {
-    return fn == WIN_ROW_NUMBER || fn == WIN_RANK || fn == WIN_DENSE_RANK;
+    return fn == WIN_ROW_NUMBER || fn == WIN_RANK || fn == WIN_DENSE_RANK ||
+           fn == WIN_NTILE || fn == WIN_CUME_DIST || fn == WIN_PERCENT_RANK;
 }
 
-/* QUALIFY is an output filter, never a limit on a probe. Admit only
- * a bound rank call or its direct select-list alias and a simple cutoff. */
-static int rank_cutoff(db_stmt_t *s)
+static int rank_operand(db_stmt_t *s, const db_expr_t *rank)
 {
-    const db_expr_t *e, *rank, *bound;
-    e = s->qualify;
-    if (e->op != OP_LE && e->op != OP_LT && e->op != OP_EQ) return 0;
-    rank = e->left;
-    bound = e->right;
-    if (!rank || !bound || (bound->op != OP_PARAM &&
-        (bound->op != OP_LITERAL || (bound->value.type != DB_INTEGER && bound->value.type != DB_BIGINT))))
-        return 0;
-    if (rank->op == OP_OUTPUT) {
+    if (rank && rank->op == OP_OUTPUT) {
         if (rank->index >= ds_vec_size(&s->projections)) return 0;
         rank = ((db_projection_t *)ds_vec_at(&s->projections, rank->index))->expr;
     }
     return rank && rank->op == OP_WINDOW && rank->window_slot && hybrid_rank(rank->value.u.window->fn);
+}
+
+static int rank_bound(const db_expr_t *e)
+{
+    return e && (e->op == OP_PARAM || (e->op == OP_LITERAL && db_is_numeric(e->value.type)));
+}
+
+/* Even a lower and upper rank together are output filters. They cannot
+ * truncate a probe or change which rows contribute to a frame. */
+static int rank_cutoff(db_stmt_t *s, const db_expr_t *e, size_t depth)
+{
+    const db_expr_t *arg;
+    if (!e || depth > 64) return 0;
+    if (e->op == OP_AND)
+        return rank_cutoff(s, e->left, depth + 1) && rank_cutoff(s, e->right, depth + 1);
+    if (e->op == OP_BETWEEN) {
+        arg = e->left;
+        return rank_operand(s, arg) && rank_bound(arg->next) && rank_bound(arg->next->next);
+    }
+    if (e->op != OP_LE && e->op != OP_LT && e->op != OP_EQ && e->op != OP_GE && e->op != OP_GT) return 0;
+    return (rank_operand(s, e->left) && rank_bound(e->right)) ||
+           (rank_operand(s, e->right) && rank_bound(e->left));
+}
+
+static int window_constant(const db_program_t *p)
+{
+    db_op_t op;
+    if (!p || DB_VSIZE(&p->code) != 1) return 0;
+    op = ((const db_instruction_t *)DB_VDATA(&p->code))->op;
+    return op == OP_LITERAL || op == OP_PARAM;
 }
 
 static int window_column(const db_program_t *p)
@@ -3810,14 +3836,14 @@ static int window_column(const db_program_t *p)
 }
 
 /* Shared input slots can serve several calls. Accept a simple vector
- * distance only as a ranking key, never as a partition or measure. */
-static int rank_distance(db_stmt_t *s, const db_window_input_t *input)
+ * distance only as an ordering key, never as a partition or measure. */
+static int window_distance(db_stmt_t *s, const db_window_input_t *input)
 {
     const db_instruction_t *code;
     const db_window_sort_t *sort;
     size_t i, j;
     int ordered;
-    if (!leaf_distance(input->program)) return 0;
+    if (!db_leaf_distance(input->program)) return 0;
     code = (const db_instruction_t *)DB_VDATA(&input->program->code);
     if ((code[0].op == OP_COLUMN) == (code[1].op == OP_COLUMN)) return 0;
     ordered = 0;
@@ -3844,31 +3870,38 @@ static int hybrid_input(db_stmt_t *s)
     if (!s->windowed) return 1;
     if (s->kind != ST_SELECT || s->compound || s->distinct ||
         !s->table || !ds_vec_size(&s->table->indexes) || !ds_vec_size(&s->windows) ||
-        !window_search_filter(s->where, 0) || (s->qualify && !rank_cutoff(s))) return 0;
+        !window_search_filter(s->where, 0) || (s->qualify && !rank_cutoff(s, s->qualify, 0))) return 0;
     for (i = 0; i < ds_vec_size(&s->windows); i++) {
         w = *(db_window_t **)ds_vec_at(&s->windows, i);
         sort = w->sort == DB_NONE ? NULL : *(db_window_sort_t **)ds_vec_at(&s->window_sorts, w->sort);
-        if (s->qualify && hybrid_rank(w->fn)) {
-            if (!sort || sort->keys == sort->partitions) return 0;
-            continue;
-        }
-        if (w->fn != WIN_AGGREGATE || (sort && sort->keys != sort->partitions) ||
-            w->start != BOUND_UNBOUNDED_PRECEDING || w->end != BOUND_UNBOUNDED_FOLLOWING ||
-            w->exclude != EXCLUDE_NO_OTHERS) return 0;
-        switch (w->aggregate) {
-        case AGG_COUNT: case AGG_COUNT_IF: case AGG_SUM:
-        case AGG_MIN: case AGG_MAX: case AGG_AVG:
-            break;
-        default:
-            return 0;
-        }
+        /* A partial frame needs an order. Keep arithmetic, subqueries
+         * and volatile calls out of offsets, arguments and filters. */
+        if ((!sort || sort->keys == sort->partitions) &&
+            (w->fn != WIN_AGGREGATE || w->start != BOUND_UNBOUNDED_PRECEDING ||
+             w->end != BOUND_UNBOUNDED_FOLLOWING || w->exclude != EXCLUDE_NO_OTHERS)) return 0;
+        if ((w->start_offset && !window_constant(w->start_offset)) ||
+            (w->end_offset && !window_constant(w->end_offset))) return 0;
+        if (w->fn == WIN_AGGREGATE) {
+            switch (w->aggregate) {
+            case AGG_COUNT: case AGG_COUNT_IF: case AGG_SUM:
+            case AGG_MIN: case AGG_MAX: case AGG_AVG:
+                break;
+            default:
+                return 0;
+            }
+        } else if (!hybrid_rank(w->fn) && w->fn != WIN_LAG && w->fn != WIN_LEAD &&
+                   w->fn != WIN_FIRST_VALUE && w->fn != WIN_LAST_VALUE && w->fn != WIN_NTH_VALUE) return 0;
         if (w->filter && !window_column(w->filter)) return 0;
-        for (j = 0; j < w->arg_count; j++)
-            if (!window_column(w->args[j])) return 0;
+        for (j = 0; j < w->arg_count; j++) {
+            if (j || w->fn == WIN_NTILE) {
+                if (!window_constant(w->args[j])) return 0;
+            } else if (!window_column(w->args[j])) return 0;
+        }
     }
     for (i = 0; i < ds_vec_size(&s->window_inputs); i++) {
         input = (const db_window_input_t *)ds_vec_at(&s->window_inputs, i);
-        if (!window_column(input->program) && !(s->qualify && rank_distance(s, input))) return 0;
+        if (!window_column(input->program) && !window_constant(input->program) &&
+            !window_distance(s, input)) return 0;
     }
     return 1;
 }
@@ -3959,30 +3992,49 @@ static void plan_index_range(db_stmt_t *s, int hybrid)
     }
 }
 
-/* A positive spatial conjunct only. Disjoint, negated and disjunctive
- * conditions are not covered by the intersection of two envelopes. */
-static db_expr_t *spatial_window(db_stmt_t *s, db_expr_t *e, size_t col, const db_expr_t *key)
+/* A positive conjunct must imply an envelope intersection. For planar
+ * distance, an upper bound expands the other geometry's envelope. Never
+ * use lower bounds, negation, disjunction or spherical units here. */
+static db_expr_t *spatial_window(db_stmt_t *s, db_expr_t *e, size_t col, const db_expr_t *key,
+                                 db_expr_t **radius)
 {
-    db_expr_t *a, *b, *found;
+    db_expr_t *a, *b, *found, *bound;
     if (e->op == OP_AND) {
-        found = spatial_window(s, e->left, col, key);
-        return found ? found : spatial_window(s, e->right, col, key);
+        found = spatial_window(s, e->left, col, key, radius);
+        return found ? found : spatial_window(s, e->right, col, key, radius);
     }
-    if (e->op != OP_ST_WITHIN && e->op != OP_ST_INTERSECTS && e->op != OP_ST_CONTAINS &&
-        e->op != OP_ST_COVERS && e->op != OP_ST_COVEREDBY) return NULL;
+    bound = NULL;
+    if ((e->op == OP_LT || e->op == OP_LE || e->op == OP_EQ) && e->left->op == OP_ST_DISTANCE) {
+        bound = e->right;
+        e = e->left;
+    } else if ((e->op == OP_GT || e->op == OP_GE || e->op == OP_EQ) && e->right->op == OP_ST_DISTANCE) {
+        bound = e->left;
+        e = e->right;
+    } else if (e->op != OP_ST_DWITHIN && e->op != OP_ST_WITHIN && e->op != OP_ST_INTERSECTS &&
+               e->op != OP_ST_CONTAINS && e->op != OP_ST_COVERS && e->op != OP_ST_COVEREDBY &&
+               e->op != OP_ST_EQUALS && e->op != OP_ST_TOUCHES && e->op != OP_MBR_INTERSECTS &&
+               e->op != OP_MBR_CONTAINS && e->op != OP_MBR_WITHIN && e->op != OP_MBR_EQUALS) return NULL;
     a = e->left;
     b = a ? a->next : NULL;
-    if (!b || b->next) return NULL;
-    if (reads_column(s, a, col, key) && range_operand(b)) return b;
-    if (reads_column(s, b, col, key) && range_operand(a)) return a;
-    return NULL;
+    if (!b) return NULL;
+    if (e->op == OP_ST_DWITHIN) {
+        bound = b->next;
+        if (!bound || bound->next) return NULL;
+    } else if (b->next) return NULL;
+    if (bound && !range_operand(bound)) return NULL;
+    if (reads_column(s, a, col, key) && range_operand(b)) found = b;
+    else if (reads_column(s, b, col, key) && range_operand(a)) found = a;
+    else return NULL;
+    *radius = bound;
+    return found;
 }
 
 static db_status_t plan_spatial(db_stmt_t *s, int hybrid)
 {
     hidden_key_t keys[DB_MAX_COLUMNS];
     db_index_t *ix;
-    db_expr_t *window;
+    db_expr_t *window, *radius;
+    db_status_t status;
     size_t i, n;
     if (s->kind != ST_SELECT || !s->where || !s->table || s->table->disk || s->info || s->series ||
         s->left_derived || s->lookup || s->lookup_row_id || s->probe_list || s->probe_query ||
@@ -3993,10 +4045,16 @@ static db_status_t plan_spatial(db_stmt_t *s, int hybrid)
         ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
         if (ix->options.method != DB_METHOD_RTREE || ix->count != 1 || ix->columns[0] >= s->left_width) continue;
         n = ds_vec_size(&s->table->generated) ? hidden_keys(s, keys) : 0;
-        window = spatial_window(s, s->where, ix->columns[0], column_key(keys, n, ix->columns[0]));
+        radius = NULL;
+        window = spatial_window(s, s->where, ix->columns[0], column_key(keys, n, ix->columns[0]), &radius);
         if (!window) continue;
         s->spatial_index = ix;
         s->spatial_window = window;
+        s->spatial_radius = radius;
+        if (radius && !is_bound_value(radius)) {
+            status = program_new(s, radius, &s->spatial_radius_program, 0, 0);
+            if (status != DB_OK) return status;
+        }
         if (is_bound_value(window)) return DB_OK;
         return program_new(s, window, &s->spatial_program, 0, 0);
     }

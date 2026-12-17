@@ -74,6 +74,12 @@
 #ifndef DSADB_DEFAULT_HYBRID_SEARCH
 #define DSADB_DEFAULT_HYBRID_SEARCH 0
 #endif
+#ifndef DSADB_DEFAULT_HYBRID_PROBE_LIMIT
+#define DSADB_DEFAULT_HYBRID_PROBE_LIMIT 16
+#endif
+#if DSADB_DEFAULT_HYBRID_PROBE_LIMIT < 0 || DSADB_DEFAULT_HYBRID_PROBE_LIMIT > DB_HYBRID_PROBE_MAX
+#error DSADB_DEFAULT_HYBRID_PROBE_LIMIT must be between 0 and 128
+#endif
 #ifndef DSADB_DEFAULT_SPATIAL_DELTA_LIMIT
 #define DSADB_DEFAULT_SPATIAL_DELTA_LIMIT 64
 #endif
@@ -282,7 +288,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "build v2 indexed images and enable supported integer secondary reads and paged writes", NULL },
     { "spatial_delta_limit", SETTING_INT, 0, 4096, DSADB_DEFAULT_SPATIAL_DELTA_LIMIT,
       "distinct changed slots retained per point R-tree before rebuilding on a later read. "
-      "Zero discards the tree on the first change", NULL }
+      "Zero discards the tree on the first change", NULL },
+    { "hybrid_probe_limit", SETTING_INT, 0, DB_HYBRID_PROBE_MAX, DSADB_DEFAULT_HYBRID_PROBE_LIMIT,
+      "maximum point hits to try before fetching a window query's range or text slots. "
+      "Zero disables the speculative point traversal", NULL }
 };
 
 static int spec_kind(int kind)
@@ -397,7 +406,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_SERIALIZABLE_ISOLATION: case DB_SETTING_PRED_LOCKS: case DB_SETTING_PRED_LOCK_MAP:
         return "Lock Management";
     case DB_SETTING_PAGED_SECONDARY:
-    case DB_SETTING_HYBRID_SEARCH: case DB_SETTING_SPATIAL_DELTA_LIMIT:
+    case DB_SETTING_HYBRID_SEARCH: case DB_SETTING_SPATIAL_DELTA_LIMIT: case DB_SETTING_HYBRID_PROBE_LIMIT:
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:
     case DB_SETTING_DISTINCT_MAP:
         return "Query Tuning / Planner Method Configuration";
