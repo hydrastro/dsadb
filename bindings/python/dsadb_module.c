@@ -1853,9 +1853,12 @@ static PyMethodDef Connection_methods[] = {
 static PyObject *Connection_get_search_stats(Connection *c, void *closure)
 {
     static const db_search_stats_t empty = {0};
+    static const char *const sources[] = {NULL, "range", "in", "text", "point"};
     const db_search_stats_t *s = c->search_valid ? &c->search : &empty;
+    const char *source;
     (void)closure;
-    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:O,s:n,s:n,s:n,s:n,s:n,s:O,s:O,s:O}",
+    source = s->budget_source > 0 && s->budget_source <= DB_SOURCE_POINT ? sources[s->budget_source] : NULL;
+    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:O,s:n,s:n,s:n,s:n,s:n,s:O,s:O,s:O,s:z,s:n}",
         "heap_bytes", (Py_ssize_t)s->heap_bytes,
         "spatial_builds", (Py_ssize_t)s->spatial_builds,
         "spatial_delta", (Py_ssize_t)s->spatial_delta,
@@ -1868,7 +1871,9 @@ static PyObject *Connection_get_search_stats(Connection *c, void *closure)
         "score_reuses", (Py_ssize_t)s->score_reuses,
         "text_used", s->text_used ? Py_True : Py_False,
         "range_used", s->range_used ? Py_True : Py_False,
-        "redacted", s->redacted ? Py_True : Py_False);
+        "redacted", s->redacted ? Py_True : Py_False,
+        "budget_source", source,
+        "budget_rows", (Py_ssize_t)s->budget_rows);
 }
 
 static PyGetSetDef Connection_getset[] = {

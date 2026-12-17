@@ -117,7 +117,14 @@ typedef struct db_search_stats {
     /* Fixed top-N tuple pool, heap slots and sequence numbers. */
     size_t heap_bytes;
     int text_used, range_used, spatial_used, redacted;
+    /* The first source that SET candidate_budget turned away (DB_SOURCE_*,
+     * DB_SOURCE_NONE when none was) and how many rows it had; the
+     * statement then read the table or a source within the budget. */
+    int budget_source;
+    size_t budget_rows;
 } db_search_stats_t;
+
+enum { DB_SOURCE_NONE, DB_SOURCE_RANGE, DB_SOURCE_IN, DB_SOURCE_TEXT, DB_SOURCE_POINT };
 
 typedef struct db_sort_stats {
     db_sort_method_t method;

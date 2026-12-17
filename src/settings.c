@@ -292,7 +292,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "Zero disables the speculative point traversal", NULL },
     { "hybrid_spatial_recheck_rows", SETTING_INT, 0, 64, 0,
       "with hybrid_search, skip a spatial index probe when a complete earlier candidate list has no more "
-      "than this many rows; zero retains the normal spatial probe", NULL }
+      "than this many rows; zero retains the normal spatial probe", NULL },
+    { "candidate_budget", SETTING_INT, 0, 2147483647, 0,
+      "most rows one index candidate source (range, IN list, text postings, point index) may supply; "
+      "beyond it the statement reads the table instead. Zero sets no limit", NULL }
 };
 
 static int spec_kind(int kind)
@@ -408,6 +411,7 @@ const char *db_setting_category(int which)
         return "Lock Management";
     case DB_SETTING_PAGED_SECONDARY:
     case DB_SETTING_HYBRID_SEARCH: case DB_SETTING_SPATIAL_DELTA_LIMIT: case DB_SETTING_HYBRID_PROBE_LIMIT: case DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS:
+    case DB_SETTING_CANDIDATE_BUDGET:
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:
     case DB_SETTING_DISTINCT_MAP:
         return "Query Tuning / Planner Method Configuration";

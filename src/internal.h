@@ -1799,6 +1799,7 @@ enum {
     DB_SETTING_SPATIAL_DELTA_LIMIT,
     DB_SETTING_HYBRID_PROBE_LIMIT,
     DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS,
+    DB_SETTING_CANDIDATE_BUDGET,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application

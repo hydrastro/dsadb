@@ -8043,6 +8043,22 @@ static db_status_t mark_range(db_stmt_t *s, size_t first, size_t end, size_t *co
     return status;
 }
 
+/* candidate_budget: one source may supply at most that many rows. Over
+ * it the source is turned away, the first such one is reported, and the
+ * statement reads the table or a cheaper source instead. Every list is
+ * rechecked by the WHERE, so turning one away never changes an answer. */
+static int over_budget(db_stmt_t *s, int source, size_t rows)
+{
+    size_t budget;
+    budget = (size_t)s->db->settings[DB_SETTING_CANDIDATE_BUDGET];
+    if (!budget || rows <= budget) return 0;
+    if (!s->search_stats.budget_source) {
+        s->search_stats.budget_source = source;
+        s->search_stats.budget_rows = rows;
+    }
+    return 1;
+}
+
 /* Probe selective ranges alone. For broader ranges the text index can
  * serve alone, or in conjunction with a reasonably sized ordered range.
  * A failed attempt to grow leaves the complete text prefix intact. */
@@ -8060,6 +8076,7 @@ static db_status_t hybrid_slots(db_stmt_t *s, int ranged, size_t first, size_t e
                           ranged && range <= live / 3 + 16 ? range : DB_NONE, &n, &exact))
         return s->db->error.code == DB_CANCELLED ? DB_CANCELLED : DB_DONE;
     stats->text_candidates = n;
+    if (over_budget(s, DB_SOURCE_TEXT, n)) return DB_DONE;
     /* A much smaller range is cheaper than carrying a broad posting. */
     if (ranged && range < n / 4 && range <= live / 3 + 16) return DB_DONE;
     if (ranged && n && range <= live / 3 + 16 && range / 4 <= n &&
@@ -8158,6 +8175,13 @@ static db_status_t spatial_access(db_stmt_t *s, int *taken, spatial_probe_t *pro
     }
     slots = limit ? direct : (size_t *)ds_vec_data(&hits.slots);
     n = hits.count;
+    if (over_budget(s, DB_SOURCE_POINT, n)) {
+        /* Keep any earlier list; the WHERE still tests the point. */
+        if (hits.mask) ds_bitset_destroy(hits.mask);
+        ds_vec_destroy(&hits.slots);
+        probe->state = POINT_UNAVAILABLE;
+        return DB_OK;
+    }
     if (!hits.mask && n > 1) sort_slots(s->db, slots, n);
     if (hits.mask) {
         kept = 0;
@@ -8218,11 +8242,13 @@ static db_status_t start_index_access(db_stmt_t *s, int *taken, spatial_probe_t 
     if (s->range_in) {
         /* An IN list's rows, gathered now into index_slots. */
         ranged = index_in_slots(s, live, &k, &exact);
+        if (ranged && over_budget(s, DB_SOURCE_IN, k)) ranged = exact = 0;
         if (!ranged) k = live;
     } else {
         ranged = s->range_index && !s->range_text &&
                  index_window(s, s->range_index, &first, &end, &exact);
         exact = exact && s->range_index_decides;
+        if (ranged && over_budget(s, DB_SOURCE_RANGE, end - first)) ranged = exact = 0;
         k = ranged ? end - first : live;
         /* The ordered view gives a cheap upper bound before fetching
          * slots. Avoid a point trial against an already narrow range. */
@@ -8239,6 +8265,7 @@ static db_status_t start_index_access(db_stmt_t *s, int *taken, spatial_probe_t 
         if (s->range_text) {
             ranged = index_text_slots(s, s->range_index, s->range_text, DB_NONE, &k, &exact);
             if (!ranged && s->db->error.code == DB_CANCELLED) return DB_CANCELLED;
+            if (ranged && over_budget(s, DB_SOURCE_TEXT, k)) ranged = exact = 0;
             if (!ranged) k = live;
         }
     }

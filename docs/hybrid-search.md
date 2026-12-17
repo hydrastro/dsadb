@@ -136,6 +136,7 @@ cursor and before its reset. Only work on the outer statement is counted.
 | distance_calls, score_reuses | Non-NULL distance evaluations and scores reused in top-N projection or identical window inputs |
 | heap_bytes | Allocated fixed top-N tuple pool, heap indexes and sequence array, excluding variable-length payloads |
 | redacted | Counter values are suppressed for non-owner users when row security is present |
+| budget_source, budget_rows | The first source `candidate_budget` turned away (`range`, `in`, `text`, `point`; None when none was) and its row count |
 
 ## Regional totals before a limit
 
@@ -232,6 +233,30 @@ paths. Untyped prepared coordinates and radii infer DOUBLE, SRIDs infer
 INTEGER and geometry arguments infer TEXT. For plain text queries of up to
 eight terms joined with AND, DSADB can start with the shortest posting
 and seek the other lists to each document.
+
+## A budget for candidate lists
+
+`SET candidate_budget = n` caps how many rows any one index source may
+supply: a range or IN list on an index, text postings, or the point index.
+A source with more rows is turned away and the statement reads the table,
+or uses another source that fits. The default, 0, sets no limit; it works
+with or without `hybrid_search`, and SET LOCAL and RESET work as usual.
+
+```sql
+SET candidate_budget = 10000;
+SELECT id FROM docs
+WHERE to_tsvector('simple', body) @@ to_tsquery('simple', 'bike & !red');
+```
+
+Turning a source away never changes an answer: every candidate list is
+rechecked by the full WHERE, and a scan reads every row. `budget_source`
+and `budget_rows` in the search statistics name the first source turned
+away and how many rows it had. Text postings are counted after they are
+read, so the budget bounds the rows carried into rechecks and the memory
+they hold, not the postings read. `make test-python` runs
+`tests/candidates.py`, which compares text queries with AND, OR, NOT,
+phrases and prefixes, ranges, IN lists and boxes with an unindexed copy at
+several budgets, before and after writes and inside a transaction.
 
 ## Choosing a candidate list
 
