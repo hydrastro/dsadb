@@ -2798,11 +2798,13 @@ functions L2_DISTANCE, COSINE_DISTANCE, INNER_PRODUCT, L1_DISTANCE,
 VECTOR_DIMS, VECTOR_NORM and L2_NORMALIZE take them too. The operators
 bind more tightly than comparisons and less than `+`, as in PostgreSQL.
 Nearest-neighbour ranking is exact. A [filtered search](hybrid-search.md)
-with `SET hybrid_search = on` can combine range, text and point indexes before evaluating vector
-distances and retaining the k best rows. Whole-partition aggregates can
-use the same candidates. They see all rows passing the exact predicates
-before pagination. For point indexes, `SET spatial_delta_limit = 512`
-reserves room for up to 512 changed slots at the next eligible read.
+with `SET hybrid_search = on` can combine range, text and point indexes
+before evaluating vector distances. Whole-partition aggregates and
+[ordered ranks with QUALIFY](hybrid-search.md#nearest-matches-per-region)
+can use the same candidates. The windows see all rows passing the exact
+predicates before the rank cutoff and pagination. For point indexes,
+`SET spatial_delta_limit = 512` reserves room for up to 512 changed slots
+at the next point probe.
 The default is 64 and the allowed range is 0 through 4096.
 HNSW and IVFFlat index definitions (with their operator classes and
 parameters) are accepted and build an ordinary index, so the search

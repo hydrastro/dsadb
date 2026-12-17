@@ -8067,32 +8067,58 @@ static db_status_t hybrid_slots(db_stmt_t *s, int ranged, size_t first, size_t e
     return DB_OK;
 }
 
-/* Keep any scalar/text slots on failure. A successful spatial probe
- * either supplies all candidates, or narrows the sorted slots in place. */
-static db_status_t spatial_access(db_stmt_t *s, int *taken)
+/* A small complete set can be cheaper to recheck than the next index
+ * is to probe. Never derive this bound from the page size or OFFSET. */
+#define MAX_DIRECT_RECHECK 16
+
+typedef struct spatial_probe {
+    db_spatial_window_t window;
+    enum { POINT_UNREAD, POINT_DECODED, POINT_UNAVAILABLE, POINT_ALL, POINT_USED } state;
+    size_t small;
+} spatial_probe_t;
+
+/* A bounded probe starts with no other candidates. On overflow discard
+ * the entire prefix and let the usual plan intersect complete lists. */
+static db_status_t spatial_access(db_stmt_t *s, int *taken, spatial_probe_t *probe, size_t limit)
 {
-    db_value_t window;
+    db_value_t value;
+    size_t direct[MAX_DIRECT_RECHECK];
     db_spatial_result_t hits;
     size_t *slots, n, kept, budget;
     db_status_t status;
-    if (*taken && (!s->range_active || !s->probe_count)) return DB_OK;
-    if (!run_operand(s, s->spatial_window, s->spatial_program, &window)) return DB_OK;
+    if (probe->state == POINT_UNREAD) {
+        if (!run_operand(s, s->spatial_window, s->spatial_program, &value) ||
+            !db_spatial_decode(s->db, &value, &probe->window)) {
+            if (s->db->error.code == DB_CANCELLED) return DB_CANCELLED;
+            db_clear_error(s->db);
+            probe->state = POINT_UNAVAILABLE;
+            return DB_OK;
+        }
+        if (limit && db_spatial_covers_all(s, &probe->window)) {
+            probe->state = POINT_ALL;
+            return DB_OK;
+        }
+        probe->state = POINT_DECODED;
+    }
     memset(&hits, 0, sizeof(hits));
     ds_vec_init(&hits.slots, sizeof(size_t), &s->db->context);
-    if (*taken) {
+    if (limit) {
+        hits.bounded = direct;
+        hits.limit = limit;
+    } else if (*taken) {
         budget = s->probe_count * sizeof(size_t);
         hits.base = s->index_slots[0];
         hits.mask = slot_mask(s, s->probe_count, budget < 4096 ? 4096 : budget);
     }
     status = DB_OK;
-    if (!db_spatial_candidates(s, &window, &hits)) {
+    if (!db_spatial_candidates(s, &probe->window, &hits)) {
         if (s->db->error.code == DB_CANCELLED) status = DB_CANCELLED;
         else db_clear_error(s->db);
         if (hits.mask) ds_bitset_destroy(hits.mask);
         ds_vec_destroy(&hits.slots);
         return status;
     }
-    slots = (size_t *)ds_vec_data(&hits.slots);
+    slots = limit ? direct : (size_t *)ds_vec_data(&hits.slots);
     n = hits.count;
     if (!hits.mask && n > 1) sort_slots(s->db, slots, n);
     if (hits.mask) {
@@ -8121,6 +8147,7 @@ static db_status_t spatial_access(db_stmt_t *s, int *taken)
         if (n) memcpy(s->index_slots, slots, n * sizeof(*slots));
     }
     ds_vec_destroy(&hits.slots);
+    probe->state = POINT_USED;
     s->search_stats.spatial_used = 1;
     s->search_stats.spatial_candidates = n;
     s->search_stats.candidates = kept;
@@ -8132,9 +8159,9 @@ static db_status_t spatial_access(db_stmt_t *s, int *taken)
     return DB_OK;
 }
 
-static db_status_t start_index_access(db_stmt_t *s, int *taken)
+static db_status_t start_index_access(db_stmt_t *s, int *taken, spatial_probe_t *probe)
 {
-    size_t first, end, live, k, n, order_first, order_end;
+    size_t first, end, live, k, n, order_first, order_end, limit;
     int ranged, ordered, exact, order_exact;
     db_status_t status;
     *taken = 0;
@@ -8145,19 +8172,41 @@ static db_status_t start_index_access(db_stmt_t *s, int *taken)
     live = ds_vec_size(&s->table->rows) - s->table->holes;
     first = end = 0;
     exact = order_exact = 0;
+    if (s->windowed && s->spatial_index && s->range_index &&
+        s->db->settings[DB_SETTING_HYBRID_SEARCH] && live >= 1024) {
+        probe->small = live / 256;
+        if (probe->small > MAX_DIRECT_RECHECK) probe->small = MAX_DIRECT_RECHECK;
+    }
     if (s->range_in) {
         /* An IN list's rows, gathered now into index_slots. */
         ranged = index_in_slots(s, live, &k, &exact);
         if (!ranged) k = live;
-    } else if (s->range_text) {
-        ranged = index_text_slots(s, s->range_index, s->range_text, &k, &exact);
-        if (!ranged) k = live;
     } else {
-        ranged = s->range_index && index_window(s, s->range_index, &first, &end, &exact);
+        ranged = s->range_index && !s->range_text &&
+                 index_window(s, s->range_index, &first, &end, &exact);
         exact = exact && s->range_index_decides;
         k = ranged ? end - first : live;
+        /* The ordered view gives a cheap upper bound before fetching
+         * slots. Avoid a point trial against an already narrow range. */
+        if (probe->small && k > probe->small && db_spatial_warm(s)) {
+            limit = k / 32;
+            if (!limit) limit = 1;
+            if (limit > probe->small) limit = probe->small;
+            status = spatial_access(s, taken, probe, limit);
+            if (status != DB_OK || *taken) {
+                if (ranged) s->search_stats.range_candidates = k;
+                return status;
+            }
+        }
+        if (s->range_text) {
+            ranged = index_text_slots(s, s->range_index, s->range_text, &k, &exact);
+            if (!ranged) k = live;
+        }
     }
+    /* When the entire table is in the box, a very selective ordered
+     * range can go straight to recheck without fetching a posting. */
     if (s->filter_text && s->db->settings[DB_SETTING_HYBRID_SEARCH] &&
+        !(probe->state == POINT_ALL && k <= 128 && k <= live / 128) &&
         !s->key_order_plan && !s->order_index) {
         status = hybrid_slots(s, ranged, first, end, live);
         if (status != DB_DONE) {
@@ -8226,6 +8275,35 @@ static db_status_t start_index_access(db_stmt_t *s, int *taken)
     s->probe_exact = exact;
     *taken = 1;
     return DB_OK;
+}
+
+/* The query box is valid only for this execution. A rebind, snapshot
+ * change or retry must reconsider both the bounds and the candidate cost. */
+static db_status_t start_search_access(db_stmt_t *s, int *taken)
+{
+    spatial_probe_t probe;
+    db_status_t status;
+    probe.state = POINT_UNREAD;
+    probe.small = 0;
+    if (s->spatial_index) s->range_active = s->probe_exact = 0;
+    if (s->range_index || s->order_index) {
+        status = start_index_access(s, taken, &probe);
+        if (status != DB_OK) return status;
+    }
+    if (!s->spatial_index || !s->db->settings[DB_SETTING_HYBRID_SEARCH] ||
+        probe.state == POINT_UNAVAILABLE || probe.state == POINT_USED) return DB_OK;
+    if (*taken && (!s->range_active || s->probe_count <= probe.small)) return DB_OK;
+    if (probe.state == POINT_ALL) {
+        /* All candidate slots are point hits. With no prior list the
+         * ordinary scan already supplies every row in slot order. */
+        if (*taken) {
+            s->search_stats.spatial_used = 1;
+            s->search_stats.spatial_candidates = ds_vec_size(&s->table->rows) - s->table->holes;
+            s->probe_exact = 0;
+        }
+        return DB_OK;
+    }
+    return spatial_access(s, taken, &probe, 0);
 }
 
 static db_status_t execute_statement(db_stmt_t *stmt)
@@ -9022,13 +9100,8 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     /* The window and the table's size now: heap or full sort. */
     if (stmt->kind == ST_SELECT && !stmt->explain_only) db_plan_select_window(stmt);
     indexed = 0;
-    if (stmt->spatial_index) stmt->range_active = stmt->probe_exact = 0;
-    if ((stmt->range_index || stmt->order_index) && !stmt->explain_only) {
-        status = start_index_access(stmt, &indexed);
-        if (status != DB_OK) goto failed;
-    }
-    if (stmt->spatial_index && stmt->db->settings[DB_SETTING_HYBRID_SEARCH] && !stmt->explain_only) {
-        status = spatial_access(stmt, &indexed);
+    if ((stmt->range_index || stmt->order_index || stmt->spatial_index) && !stmt->explain_only) {
+        status = start_search_access(stmt, &indexed);
         if (status != DB_OK) goto failed;
     }
     /* ORDER BY the primary key alone is then the order rows arrive in. */

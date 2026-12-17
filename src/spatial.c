@@ -1104,6 +1104,7 @@ typedef struct changed_point {
 struct db_index_space {
     db_t *db;
     ds_rtree_t tree;
+    double extent[4];
     unsigned long serial;
     long srid;
     size_t count, capacity;
@@ -1249,7 +1250,15 @@ static int build_points(db_stmt_t *s, size_t limit)
         double box[4];
         int present;
         if (!point_box(s, x, pos, box, &present)) goto fallback;
-        if (present && ds_rtree_insert(&x->tree, box, pos) != DS_OK) goto fallback;
+        if (!present) continue;
+        if (ds_rtree_insert(&x->tree, box, pos) != DS_OK) goto fallback;
+        if (ds_rtree_size(&x->tree) == 1) memcpy(x->extent, box, sizeof(box));
+        else {
+            if (box[0] < x->extent[0]) x->extent[0] = box[0];
+            if (box[1] < x->extent[1]) x->extent[1] = box[1];
+            if (box[2] > x->extent[2]) x->extent[2] = box[2];
+            if (box[3] > x->extent[3]) x->extent[3] = box[3];
+        }
     }
     s->search_stats.spatial_builds++;
     ix->space = x;
@@ -1269,6 +1278,12 @@ typedef struct spatial_hits {
 
 static int spatial_record(db_spatial_result_t *result, size_t pos)
 {
+    if (result->bounded) {
+        /* Seeing one more hit rejects the entire bounded probe. */
+        if (result->count == result->limit) return 0;
+        result->bounded[result->count++] = pos;
+        return 1;
+    }
     ++result->count;
     if (!result->mask) return ds_vec_push(&result->slots, &pos) == DS_OK;
     if (pos >= result->base && pos - result->base < result->mask->num_bits)
@@ -1290,22 +1305,50 @@ static bool spatial_hit(const double *box, size_t pos, void *user)
     return spatial_record(hits->result, pos);
 }
 
-int db_spatial_candidates(db_stmt_t *s, const db_value_t *window, db_spatial_result_t *result)
+/* Trying the point index first must not build, resize or refresh it.
+ * Bound the cost of checking changes before walking the base tree. */
+int db_spatial_warm(const db_stmt_t *s)
+{
+    const struct db_index_space *x;
+    x = s->spatial_index->space;
+    return x && !x->pending && x->serial == s->table->write_serial && x->count <= 64 &&
+           x->capacity == (size_t)s->db->settings[DB_SETTING_SPATIAL_DELTA_LIMIT];
+}
+
+/* Called only on a warm view. A single NULL or replacement invalidates
+ * the proof. Coverage of the closed box never decides the SQL predicate. */
+int db_spatial_covers_all(const db_stmt_t *s, const db_spatial_window_t *window)
+{
+    const struct db_index_space *x;
+    const double *box;
+    x = s->spatial_index->space;
+    box = window->box;
+    return !x->count && x->srid == window->srid &&
+           ds_rtree_size(&x->tree) == ds_vec_size(&s->table->rows) - s->table->holes &&
+           box[0] <= x->extent[0] && box[1] <= x->extent[1] &&
+           box[2] >= x->extent[2] && box[3] >= x->extent[3];
+}
+
+int db_spatial_decode(db_t *db, const db_value_t *window, db_spatial_window_t *out)
 {
     geom_t g;
-    double box[4];
     int ok;
-    long srid;
+    if (window->type != DB_TEXT || parse(db, &window->u.basic.text, &g) != DB_OK) return 0;
+    ok = bounds(&g, out->box) && bounded_box(out->box);
+    out->srid = g.srid;
+    geom_free(&g);
+    return ok;
+}
+
+int db_spatial_candidates(db_stmt_t *s, const db_spatial_window_t *window, db_spatial_result_t *result)
+{
+    const double *box;
     db_index_t *ix;
     spatial_hits_t hits;
     struct db_index_space *x;
     size_t i, limit;
     ix = s->spatial_index;
-    if (window->type != DB_TEXT || parse(s->db, &window->u.basic.text, &g) != DB_OK) return 0;
-    ok = bounds(&g, box) && bounded_box(box);
-    srid = g.srid;
-    geom_free(&g);
-    if (!ok) return 0;
+    box = window->box;
     limit = (size_t)s->db->settings[DB_SETTING_SPATIAL_DELTA_LIMIT];
     if (ix->space && (ix->space->count > limit ||
         (!ix->space->pending && ix->space->serial != s->table->write_serial)))
@@ -1337,12 +1380,13 @@ int db_spatial_candidates(db_stmt_t *s, const db_value_t *window, db_spatial_res
     }
     x->pending = 0;
     x->serial = s->table->write_serial;
-    if (x->srid >= 0 && x->srid != srid) return 0;
-    s->search_stats.spatial_delta = x->count;
+    if (x->srid >= 0 && x->srid != window->srid) return 0;
     hits.db = s->db;
     hits.result = result;
     hits.space = x;
-    return ds_rtree_query(&x->tree, box, spatial_hit, &hits) == DS_OK;
+    if (ds_rtree_query(&x->tree, box, spatial_hit, &hits) != DS_OK) return 0;
+    s->search_stats.spatial_delta = x->count;
+    return 1;
 }
 
 /* The envelope as PostGIS gives it: a point, a line along an axis, or

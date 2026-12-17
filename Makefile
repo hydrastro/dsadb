@@ -219,6 +219,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/vectors.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/hybrid.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/hybrid/windows.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/hybrid/ranking.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/copy_files.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/mysql_compat.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/fts.py $(abspath $(PYTHON_MODULE))
@@ -403,6 +404,7 @@ demo-graph-risk: $(PYTHON_MODULE)
 test-hybrid: test-window-hybrid test-hybrid-reference $(PYTHON_MODULE) $(BUILD_DIR)/libdsadb.so
 	$(PYTHON) tests/hybrid.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/hybrid/windows.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/hybrid/ranking.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/snapshot_fk.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/snapshot_search.py $(abspath $(BUILD_DIR)/libdsadb.so)
 

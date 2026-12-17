@@ -12,6 +12,13 @@ QUERY = """SELECT id FROM %s WHERE cents<=500 AND
     ORDER BY v <-> '[0,0]', id LIMIT 2"""
 
 
+RANKED = """SELECT id, CAST(COUNT(*) OVER () AS INTEGER) FROM %s WHERE cents<=500 AND
+    to_tsvector('simple',body) @@ to_tsquery('simple','bike')
+    AND ST_Within(site, ST_MakeEnvelope(0,0,10,10))
+    QUALIFY ROW_NUMBER() OVER (ORDER BY v <-> '[0,0]', id)<=2
+    ORDER BY v <-> '[0,0]', id"""
+
+
 def exercise(engine, live, isolation, limits=None):
     db = Database(engine, live)
     r = Runner(db)
@@ -28,10 +35,11 @@ def exercise(engine, live, isolation, limits=None):
         for table in ('indexed_items', 'plain_items'):
             r.q(who, sql % table)
 
-    def verify(who, *ids):
+    def verify(who, count, *ids):
         expected = [(i,) for i in ids]
         for table in ('plain_items', 'indexed_items'):
             check(r.q(who, QUERY % table), expected, (isolation,table,ids))
+            check(r.q(who, RANKED % table), [(i, count) for i in ids], (isolation,table,count,ids))
 
     both(b, 'CREATE TABLE %s(id INTEGER PRIMARY KEY, cents INTEGER, body TEXT, site TEXT, v VECTOR(2))')
     both(b, """INSERT INTO %s VALUES (1,100,'bike','POINT(1 1)','[1,0]'),
@@ -43,21 +51,21 @@ def exercise(engine, live, isolation, limits=None):
     r.q(b, "CREATE INDEX geo ON indexed_items USING rtree(site)")
     r.q(b, "CREATE INDEX terms ON indexed_items USING gin(to_tsvector('simple',body))")
     r.q(a, "BEGIN ISOLATION LEVEL "+isolation)
-    verify(a, 1, 2)
+    verify(a, 3, 1, 2)
     both(b, "UPDATE %s SET site='POINT(4 4)' WHERE id=4")
     both(b, "UPDATE %s SET body='car' WHERE id=1")
     both(b, "INSERT INTO %s VALUES(105,100,'bike','POINT(2 2)','[0,1]')")
-    verify(b, 4, 105)
-    verify(a, 1, 2)
-    verify(b, 4, 105)
-    verify(a, 1, 2)
+    verify(b, 4, 4, 105)
+    verify(a, 3, 1, 2)
+    verify(b, 4, 4, 105)
+    verify(a, 3, 1, 2)
     r.q(a, "COMMIT")
-    verify(a, 4, 105)
+    verify(a, 4, 4, 105)
     r.q(a, "BEGIN")
     both(a, "DELETE FROM %s WHERE id=4")
-    verify(a, 105, 2)
+    verify(a, 3, 105, 2)
     r.q(a, "ROLLBACK")
-    verify(a, 4, 105)
+    verify(a, 4, 4, 105)
     db.use(None)
     db.free(a)
     db.free(b)
@@ -67,6 +75,7 @@ def exercise(engine, live, isolation, limits=None):
         db = Database(engine, live)
         db.run('SET hybrid_search=on')
         check(db.run(QUERY % 'indexed_items'), [(4,), (105,)], 'reopen')
+        check(db.run(RANKED % 'indexed_items'), [(4,4), (105,4)], 'ranked reopen')
         db.check()
         db.close()
 

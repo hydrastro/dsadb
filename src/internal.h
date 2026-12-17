@@ -3573,14 +3573,22 @@ db_status_t db_spatial_type(db_stmt_t *s, const db_instruction_t *ins, const db_
 void db_spatial_drop(db_index_t *ix);
 void db_spatial_note(db_index_t *ix, size_t pos);
 int db_spatial_valid(const db_index_t *ix);
-/* A complete spatial probe either emits slots or marks a prior list's span.
- * Count all hits in either case, even those outside that span. */
+/* A decoded envelope belongs to one execution. A bounded first probe
+ * can reuse it for intersection without retaining a VM string. */
+typedef struct db_spatial_window {
+    double box[4];
+    long srid;
+} db_spatial_window_t;
 typedef struct db_spatial_result {
     ds_vec_t slots;
     ds_bitset_t *mask;
     size_t base, count;
+    size_t *bounded, limit;
 } db_spatial_result_t;
-int db_spatial_candidates(db_stmt_t *s, const db_value_t *window, db_spatial_result_t *result);
+int db_spatial_warm(const db_stmt_t *s);
+int db_spatial_covers_all(const db_stmt_t *s, const db_spatial_window_t *window);
+int db_spatial_decode(db_t *db, const db_value_t *window, db_spatial_window_t *out);
+int db_spatial_candidates(db_stmt_t *s, const db_spatial_window_t *window, db_spatial_result_t *result);
 db_status_t db_spatial_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 db_status_t db_vector_text(db_t *db, const db_value_t *text, int type, db_value_t *out);
 db_status_t db_assertion_parse(const char *text, int *deferrable, int *deferred, const char **condition,

@@ -74,7 +74,9 @@ static void expected(void)
     if (matches<=3) exit(EXIT_FAILURE);
 }
 
-static db_search_stats_t fetch(db_t *db, db_stmt_t *s, int all_probes)
+enum { ANY_ACCESS, INTERSECTION, POINTS_ONLY };
+
+static db_search_stats_t fetch(db_t *db, db_stmt_t *s, int access)
 {
     const db_batch_t *b;
     db_search_stats_t stats;
@@ -98,8 +100,9 @@ static db_search_stats_t fetch(db_t *db, db_stmt_t *s, int all_probes)
     if (st!=DB_DONE) check(db,st,"fetch");
     if (pos!=3) exit(EXIT_FAILURE);
     db_search_stats(s,&stats);
-    if (all_probes && (!stats.range_used || !stats.text_used || !stats.spatial_used ||
-                       stats.candidates!=matches || stats.spatial_candidates!=points)) {
+    if (access!=ANY_ACCESS && (!stats.spatial_used || stats.candidates!=matches ||
+        stats.spatial_candidates!=points || stats.range_used!=(access==INTERSECTION) ||
+        stats.text_used!=(access==INTERSECTION))) {
         fprintf(stderr,"Incomplete probe: %d %d %d, %lu matches and %lu points\n",
                 stats.range_used,stats.text_used,stats.spatial_used,
                 (unsigned long)stats.candidates,(unsigned long)stats.spatial_candidates);
@@ -109,26 +112,26 @@ static db_search_stats_t fetch(db_t *db, db_stmt_t *s, int all_probes)
     return stats;
 }
 
-static void retry(db_t *db, db_stmt_t *s)
+static void retry(db_t *db, db_stmt_t *s, int access)
 {
     db_reset(s);
     check(db,db_execute(s),"retry");
-    fetch(db,s,1);
+    fetch(db,s,access);
 }
 
-static void exercise(db_t *db, db_stmt_t *s, tracker_t *m)
+static void exercise(db_t *db, db_stmt_t *s, tracker_t *m, int access)
 {
     size_t calls, steps, i, fallbacks = 0;
     db_status_t st;
     check(db,db_execute(s),"warm up");
-    fetch(db,s,1);
+    fetch(db,s,INTERSECTION);
     m->calls = m->steps = 0;
     db_set_progress_handler(db,1,progress,m);
     check(db,db_execute(s),"measure");
     db_set_progress_handler(db,0,NULL,NULL);
     steps = m->steps;
     calls = m->calls;
-    fetch(db,s,1);
+    fetch(db,s,access);
     if (!calls || steps<points) exit(EXIT_FAILURE);
     for (i=1; i<=steps; ++i) {
         m->steps = 0;
@@ -141,7 +144,7 @@ static void exercise(db_t *db, db_stmt_t *s, tracker_t *m)
                     db_status_name(st),db_last_error(db)->sqlstate);
             exit(EXIT_FAILURE);
         }
-        retry(db,s);
+        retry(db,s,access);
     }
     for (i=1; i<=calls; ++i) {
         m->calls = 0;
@@ -151,12 +154,13 @@ static void exercise(db_t *db, db_stmt_t *s, tracker_t *m)
         if (m->calls<i) exit(EXIT_FAILURE);
         if (st==DB_OK) {
             ++fallbacks;
-            fetch(db,s,0);
+            fetch(db,s,ANY_ACCESS);
         } else if (st!=DB_NOMEM && st!=DB_LIMIT) check(db,st,"allocation failure");
-        retry(db,s);
+        retry(db,s,access);
     }
     if (!fallbacks) exit(EXIT_FAILURE);
-    printf("Hybrid intersections: %lu cancellations, %lu allocation failures (%lu exact fallbacks), retries matched\n",
+    printf("%s: %lu cancellations, %lu allocation failures (%lu exact fallbacks), retries matched\n",
+           access==INTERSECTION ? "Hybrid intersections" : "Bounded point ranking",
            (unsigned long)steps,(unsigned long)calls,(unsigned long)fallbacks);
 }
 
@@ -168,7 +172,7 @@ static void reservation(db_t *db, db_stmt_t *s, tracker_t *m, int cold)
     db_search_stats_t stats;
     if (cold) {
         exec_sql(db,"SET spatial_delta_limit=0");
-        retry(db,s);
+        retry(db,s,INTERSECTION);
     }
     exec_sql(db,cold ? "UPDATE items SET site='POINT(40 40)' WHERE id=10" :
                        "UPDATE items SET site='POINT(40 40)' WHERE id=3");
@@ -178,13 +182,37 @@ static void reservation(db_t *db, db_stmt_t *s, tracker_t *m, int cold)
     m->ceiling = 65536UL;
     check(db,db_execute(s),"reservation fallback");
     m->ceiling = 0;
-    stats = fetch(db,s,0);
+    stats = fetch(db,s,ANY_ACCESS);
     if (!m->blocked || stats.spatial_used || !stats.text_used || !stats.range_used)
         exit(EXIT_FAILURE);
     check(db,db_execute(s),"retry reservation");
-    stats = fetch(db,s,1);
+    stats = fetch(db,s,INTERSECTION);
     if (stats.spatial_builds!=(size_t)cold || stats.spatial_delta!=(size_t)!cold)
         exit(EXIT_FAILURE);
+}
+
+/* Four changed slots fill the trial on this table. The fourth row
+ * contributes to both windows before QUALIFY keeps the first three. */
+static void ranked(db_t *db, tracker_t *m)
+{
+    static const char query[] =
+        "SELECT id, CAST(COUNT(*) OVER () AS INTEGER), CAST(SUM(price) OVER () AS INTEGER) "
+        "FROM items WHERE price<=24 AND to_tsvector('simple',body) @@ to_tsquery('simple','bike') "
+        "AND ST_Within(site,ST_MakeEnvelope(0,0,3,3)) "
+        "QUALIFY ROW_NUMBER() OVER (ORDER BY v <-> ?,id)<=3 ORDER BY id LIMIT 2 OFFSET 1";
+    db_stmt_t *s;
+    int i;
+    exec_sql(db,"UPDATE items SET site='POINT(2 2)',body='bike',price=4 WHERE id<=4");
+    matches = points = 4;
+    for (i=0; i<3; ++i) {
+        ids[i] = i+1;
+        counts[i] = 4;
+        sums[i] = 16;
+    }
+    check(db,db_prepare(db,query,&s),query);
+    check(db,db_bind_text(s,1,"[0,0]",5),"rank vector");
+    exercise(db,s,m,POINTS_ONLY);
+    db_finalize(s);
 }
 
 int main(void)
@@ -219,11 +247,12 @@ int main(void)
     exec_sql(db,"CREATE INDEX words ON items USING gin(to_tsvector('simple',body))");
     exec_sql(db,"CREATE INDEX places ON items USING rtree(site)");
     check(db,db_prepare(db,query,&s),query);
-    exercise(db,s,&m);
+    exercise(db,s,&m,INTERSECTION);
     reservation(db,s,&m,0);
     reservation(db,s,&m,1);
     puts("Point reservations: resize and cold build failures recovered");
     db_finalize(s);
+    ranked(db,&m);
     if (db_close(db)!=DB_OK || m.live) {
         fprintf(stderr,"Allocator still holds %lu blocks after close\n",(unsigned long)m.live);
         return EXIT_FAILURE;

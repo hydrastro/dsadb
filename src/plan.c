@@ -2704,21 +2704,11 @@ void db_plan_select_window(db_stmt_t *s)
         s->keep = window;
 }
 
-/* Only a distance between leaves can be reused after the heap test.
- * A function, subquery or other volatile expression must still run in
- * the ordinary output path. Never treat scalar <=> as vector ranking. */
-static int distance_order(const db_stmt_t *s)
+/* A scalar <=> is not a vector distance. */
+static int leaf_distance(const db_program_t *p)
 {
-    const db_order_t *key;
-    const db_program_t *p;
     const db_instruction_t *code;
     size_t i;
-    if (s->grouped || s->windowed || s->distinct || s->compound || s->values_query ||
-        !ds_vec_size(&s->order)) return 0;
-    key = (const db_order_t *)DB_VDATA(&s->order);
-    p = key->program;
-    if (!p && key->slot < ds_vec_size(&s->projections))
-        p = ((const db_projection_t *)DB_VDATA(&s->projections))[key->slot].program;
     if (!p || ds_vec_size(&p->code) != 3) return 0;
     code = (const db_instruction_t *)DB_VDATA(&p->code);
     for (i = 0; i < 2; i++)
@@ -2726,6 +2716,22 @@ static int distance_order(const db_stmt_t *s)
     return code[2].op == OP_L2_DISTANCE || code[2].op == OP_L1_DISTANCE ||
            code[2].op == OP_NEG_INNER_PRODUCT || code[2].op == OP_INNER_PRODUCT ||
            code[2].op == OP_COSINE_DISTANCE || (code[2].op == OP_SPACESHIP && p->type == DB_DOUBLE);
+}
+
+/* Only a distance between leaves can be reused after the heap test.
+ * A function, subquery or other volatile expression must still run in
+ * the ordinary output path. Never treat scalar <=> as vector ranking. */
+static int distance_order(const db_stmt_t *s)
+{
+    const db_order_t *key;
+    const db_program_t *p;
+    if (s->grouped || s->windowed || s->distinct || s->compound || s->values_query ||
+        !ds_vec_size(&s->order)) return 0;
+    key = (const db_order_t *)DB_VDATA(&s->order);
+    p = key->program;
+    if (!p && key->slot < ds_vec_size(&s->projections))
+        p = ((const db_projection_t *)DB_VDATA(&s->projections))[key->slot].program;
+    return leaf_distance(p);
 }
 
 static db_status_t describe_plan(db_stmt_t *s)
@@ -3774,24 +3780,81 @@ static int window_search_filter(const db_expr_t *e, size_t depth)
     return !e->right || window_search_filter(e->right, depth + 1);
 }
 
-/* Both adaptive probes produce complete slot sets. source_next rechecks
- * WHERE before db_window_add, and only db_window_finish feeds the top-N
- * heap. Do not rely on that contract for ordered or partial frames yet. */
+static int hybrid_rank(db_window_fn_t fn)
+{
+    return fn == WIN_ROW_NUMBER || fn == WIN_RANK || fn == WIN_DENSE_RANK;
+}
+
+/* QUALIFY is an output filter, never a limit on a probe. Admit only
+ * a bound rank call or its direct select-list alias and a simple cutoff. */
+static int rank_cutoff(db_stmt_t *s)
+{
+    const db_expr_t *e, *rank, *bound;
+    e = s->qualify;
+    if (e->op != OP_LE && e->op != OP_LT && e->op != OP_EQ) return 0;
+    rank = e->left;
+    bound = e->right;
+    if (!rank || !bound || (bound->op != OP_PARAM &&
+        (bound->op != OP_LITERAL || (bound->value.type != DB_INTEGER && bound->value.type != DB_BIGINT))))
+        return 0;
+    if (rank->op == OP_OUTPUT) {
+        if (rank->index >= ds_vec_size(&s->projections)) return 0;
+        rank = ((db_projection_t *)ds_vec_at(&s->projections, rank->index))->expr;
+    }
+    return rank && rank->op == OP_WINDOW && rank->window_slot && hybrid_rank(rank->value.u.window->fn);
+}
+
+static int window_column(const db_program_t *p)
+{
+    return DB_VSIZE(&p->code) == 1 && ((const db_instruction_t *)DB_VDATA(&p->code))->op == OP_COLUMN;
+}
+
+/* Shared input slots can serve several calls. Accept a simple vector
+ * distance only as a ranking key, never as a partition or measure. */
+static int rank_distance(db_stmt_t *s, const db_window_input_t *input)
+{
+    const db_instruction_t *code;
+    const db_window_sort_t *sort;
+    size_t i, j;
+    int ordered;
+    if (!leaf_distance(input->program)) return 0;
+    code = (const db_instruction_t *)DB_VDATA(&input->program->code);
+    if ((code[0].op == OP_COLUMN) == (code[1].op == OP_COLUMN)) return 0;
+    ordered = 0;
+    for (i = 0; i < ds_vec_size(&s->window_sorts); ++i) {
+        sort = *(db_window_sort_t **)ds_vec_at(&s->window_sorts, i);
+        for (j = 0; j < sort->keys; ++j) {
+            if (sort->slots[j] != input->slot) continue;
+            if (j < sort->partitions) return 0;
+            ordered = 1;
+        }
+    }
+    return ordered;
+}
+
+/* source_next rechecks WHERE before db_window_add. db_window_finish
+ * computes all partitions before QUALIFY, final ordering and pagination. */
 static int hybrid_input(db_stmt_t *s)
 {
     const db_window_t *w;
     const db_window_sort_t *sort;
-    const db_program_t *p;
-    size_t i;
+    const db_window_input_t *input;
+    size_t i, j;
     if (s->grouped || ds_vec_size(&s->joins)) return 0;
     if (!s->windowed) return 1;
-    if (s->kind != ST_SELECT || s->qualify || s->compound || s->distinct ||
+    if (s->kind != ST_SELECT || s->compound || s->distinct ||
         !s->table || !ds_vec_size(&s->table->indexes) || !ds_vec_size(&s->windows) ||
-        !window_search_filter(s->where, 0)) return 0;
+        !window_search_filter(s->where, 0) || (s->qualify && !rank_cutoff(s))) return 0;
     for (i = 0; i < ds_vec_size(&s->windows); i++) {
         w = *(db_window_t **)ds_vec_at(&s->windows, i);
-        if (w->fn != WIN_AGGREGATE || w->start != BOUND_UNBOUNDED_PRECEDING ||
-            w->end != BOUND_UNBOUNDED_FOLLOWING || w->exclude != EXCLUDE_NO_OTHERS) return 0;
+        sort = w->sort == DB_NONE ? NULL : *(db_window_sort_t **)ds_vec_at(&s->window_sorts, w->sort);
+        if (s->qualify && hybrid_rank(w->fn)) {
+            if (!sort || sort->keys == sort->partitions) return 0;
+            continue;
+        }
+        if (w->fn != WIN_AGGREGATE || (sort && sort->keys != sort->partitions) ||
+            w->start != BOUND_UNBOUNDED_PRECEDING || w->end != BOUND_UNBOUNDED_FOLLOWING ||
+            w->exclude != EXCLUDE_NO_OTHERS) return 0;
         switch (w->aggregate) {
         case AGG_COUNT: case AGG_COUNT_IF: case AGG_SUM:
         case AGG_MIN: case AGG_MAX: case AGG_AVG:
@@ -3799,18 +3862,13 @@ static int hybrid_input(db_stmt_t *s)
         default:
             return 0;
         }
-        if (w->sort != DB_NONE) {
-            sort = *(db_window_sort_t **)ds_vec_at(&s->window_sorts, w->sort);
-            if (sort->keys != sort->partitions) return 0;
-        }
+        if (w->filter && !window_column(w->filter)) return 0;
+        for (j = 0; j < w->arg_count; j++)
+            if (!window_column(w->args[j])) return 0;
     }
-    /* This includes the FILTER operand as well as arguments and partition
-     * keys. Only a direct Boolean column qualifies as a filter. Its false
-     * and NULL rows still participate in every other window. */
     for (i = 0; i < ds_vec_size(&s->window_inputs); i++) {
-        p = ((db_window_input_t *)ds_vec_at(&s->window_inputs, i))->program;
-        if (DB_VSIZE(&p->code) != 1 || ((const db_instruction_t *)DB_VDATA(&p->code))->op != OP_COLUMN)
-            return 0;
+        input = (const db_window_input_t *)ds_vec_at(&s->window_inputs, i);
+        if (!window_column(input->program) && !(s->qualify && rank_distance(s, input))) return 0;
     }
     return 1;
 }

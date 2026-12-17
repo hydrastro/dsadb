@@ -161,12 +161,73 @@ MIN(price) OVER () AS lowest_matching_price
 ```
 
 A false or NULL flag leaves that row out of the filtered average. It still
-counts toward the unfiltered regional total. A window ORDER BY, partial
-frame, exclusion, expression input or filter, ranking function, QUALIFY,
-DISTINCT or grouped query keeps the existing access rules. The ordinary
-single-index choices remain available. Read `db_search_stats` after
-execution for the actual choices. The existing heuristic skips text
-intersection at 16 or fewer range hits.
+counts toward the unfiltered regional total.
+
+## Nearest matches per region
+
+Use `QUALIFY` to return at most two products from each region and keep the
+count of **all** matching products in that region.
+
+```sql
+SET hybrid_search = on;
+SELECT id, region, COUNT(*) OVER (PARTITION BY region) AS n,
+       ROW_NUMBER() OVER (
+           PARTITION BY region ORDER BY v <-> '[0,0]', id
+       ) AS pos
+FROM items
+WHERE price <= 24
+  AND to_tsvector('simple',body) @@ to_tsquery('simple','bike')
+  AND ST_Intersects(site,ST_MakeEnvelope(0,0,10,10))
+QUALIFY pos <= 2
+ORDER BY region, pos, id;
+```
+
+The ID breaks distance ties. To keep all products tied for the two best
+distinct distances, use `DENSE_RANK()` and remove the ID from the window
+order. `RANK()` leaves gaps after ties. These choices do not affect `n`.
+Row policies and the exact predicate run before the window functions.
+Only after computing the complete partitions does DSADB apply `QUALIFY`,
+the final order and any `LIMIT` or `OFFSET`.
+
+The hybrid path accepts a single `<`, `<=` or `=` comparison of an ordered
+`ROW_NUMBER()`, `RANK()` or `DENSE_RANK()` with an integer literal or a
+parameter. Use the call itself or its direct select-list alias on the
+left. A named window also works. Partition keys must be columns. Ranking
+keys may be columns or vector distances between a column and a literal
+or parameter. Whole-partition aggregates can appear alongside the ranks.
+Ordered or partial aggregates, expression filters, ranks without this
+cutoff, joins, grouping and `DISTINCT` keep their usual access rules.
+
+## Choosing a candidate list
+
+For eligible windows combining a point index with a range or text search,
+the executor chooses again on every bind. On tables with at least 1,024
+live rows, a complete list of at most `min(16, floor(live_rows / 256))`
+slots can go straight to exact rechecks. This can leave a cold R-tree
+unbuilt or defer refreshing its changed points.
+
+If the range is wider, DSADB can try a warm tree first. It keeps at most
+the above number of hits, further limited to one per 32 range entries
+rounded down, with a minimum of one. Without an ordered range it uses
+the live row count for this estimate. The trial requires a current tree,
+the requested change capacity, no pending refresh and at most 64 changed
+slots. One excess hit discards the entire trial. The normal plan then uses
+complete lists or a scan. The extra traversal can cost time near the cutoff.
+Neither the page size nor the requested rank limits a candidate list.
+
+A warm tree with no replacements can also establish that the closed
+search box covers every live point. The SRIDs must match, every row must
+have a point and the box must contain the stored extent. DSADB can skip
+the tree walk and, for ranges of at most 128 entries and at most 1/128 of
+the table, skip fetching text postings. Exact rechecks still distinguish
+boundary points and handle nonrectangular shapes. The ordinary range
+heuristic skips text intersection at 16 or fewer range hits.
+
+Use `db_search_stats` to see which sources contributed. A range width
+can appear in `range_candidates` with `range_used` false when the point
+trial wins. A coverage check used with a retained list can report
+`spatial_used` and the full live count in `spatial_candidates` without
+visiting each point. A discarded prefix never counts as a complete probe.
 
 `make test-window-hybrid` checks two-session snapshots, rollback, bound
 parameters, fallback and candidate counts with and without forced eviction.
@@ -175,9 +236,10 @@ the next execution of the same statement. `make test-hybrid-reference`
 compares a seven-scenario SQL fixture and an independent C89 enumeration
 to reviewed rows. `make test-hybrid` runs both targets and compares window
 results with SQLite over the same token, plain coordinates and squared
-distances. That comparison covers NULLs, ties, updates, rollback, row
-policies and pagination. Separate cases exercise sparse slot sets and
-different session limits on a shared table.
+distances. Additional checks compare L1, cosine and inner-product ranks
+with scalar arithmetic. The tests cover NULLs, ties, updates, rollback,
+row policies, pagination, sparse slots and different session limits on
+a shared table.
 
 ## Point updates
 
@@ -258,6 +320,28 @@ disables the default small-block cache. The numbers describe live bytes
 requested by DSADB. Process memory and the size of the warmed indexes
 are different measurements. A smaller peak during the probes may leave
 the total query peak unchanged when the windows need more space.
+
+### Measuring selectivity
+
+```sh
+make -s bench-window-hybrid BENCH_ARGS=--selectivity
+nix run .#benchmark-window-hybrid -- --selectivity
+```
+
+This mode keeps hybrid search on. It tests points in ID order
+(`clustered`) and a fixed permutation (`scattered`). Both layouts use
+the ID as the price. The `totals` query takes the nearest 20 products.
+The `ranked` query first keeps at most three per region with `QUALIFY`.
+Both check IDs and full regional counts and sums against an independent
+enumeration.
+
+Each layout contributes one first read (`cold=1`) and seven measured
+reads after a warmup for each of ten filter pairs and two queries,
+giving 282 TSV rows. The narrow first read may leave lazy indexes
+unbuilt. The `spatial` flag records whether the point view contributed.
+`box_rows` counts all points in the box independently, even if the
+engine skipped the spatial probe. Compare the 16- and 17-point boxes
+at price 7500 to see when the bounded trial gives way to intersection.
 
 ## Correctness boundaries
 

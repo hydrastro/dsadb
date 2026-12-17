@@ -1,6 +1,6 @@
-/* One indexed schema and one prepared statement, alternating hybrid_search.
- * CPU time includes the result fetch and checks. Load, index construction,
- * switch changes and two warm-ups are excluded. */
+/* CPU time includes the result fetch, checks and any lazy index builds.
+ * The default alternates hybrid_search. The matrix and selectivity runs
+ * keep it enabled and vary the filters on prepared statements. */
 #include "db.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,9 +34,11 @@ static unsigned char near_point[ROWS+1];
 static int result_rows;
 static size_t matches, hits;
 
-static void expected(int ceiling, int edge)
+enum { ORIGINAL, CLUSTERED, SCATTERED };
+
+static void expected(int ceiling, int edge, int layout, int ranked)
 {
-    long id;
+    long id, x, price;
     int distance;
     result_rows = 0;
     matches = hits = 0;
@@ -44,12 +46,18 @@ static void expected(int ceiling, int edge)
     memset(sums,0,sizeof(sums));
     for (distance=0; distance<17; ++distance)
         for (id=1; id<=ROWS; ++id) {
-            if (id%17!=distance || (near_point[id] ? 4 : 40)>edge) continue;
+            if (id%17!=distance) continue;
+            x = layout==ORIGINAL ? (near_point[id] ? 4 : 40) :
+                layout==CLUSTERED ? id : 1 + id*7919L%ROWS;
+            if (x>edge) continue;
             ++hits;
-            if (id%1000>ceiling || id%5!=1) continue;
+            price = layout==ORIGINAL ? id%1000 : id;
+            if (price>ceiling || id%5!=1) continue;
             ++matches;
             ++counts[id%3];
-            sums[id%3] += id%1000;
+            sums[id%3] += price;
+            /* Keep counting after the third row of each region. */
+            if (ranked && counts[id%3]>3) continue;
             if (result_rows<K) ids[result_rows++] = id;
         }
 }
@@ -65,6 +73,7 @@ typedef union prefix {
 typedef struct sample {
     size_t used, peak;
     int ceiling, edge, writes;
+    int layout, ranked, cold;
     char capacity[24];
     double write_us;
 } sample_t;
@@ -138,12 +147,17 @@ static void measure(db_t *db, db_stmt_t *s, int pair, int enabled, sample_t *m)
     if (pos!=result_rows) exit(EXIT_FAILURE);
     db_search_stats(s,&stats);
     if (m) {
-        if (!stats.spatial_used || stats.spatial_candidates!=hits ||
-            (stats.range_used && stats.text_used && stats.candidates!=matches)) {
+        if ((!m->layout && !stats.spatial_used) ||
+            (stats.spatial_used && stats.spatial_candidates!=hits) ||
+            (stats.spatial_used && stats.range_used && stats.text_used && stats.candidates!=matches) ||
+            (stats.spatial_used && !stats.range_used && !stats.text_used && stats.candidates!=hits)) {
             fprintf(stderr,"Unexpected counts for price %d, envelope %d, writes %d\n",
                     m->ceiling,m->edge,m->writes);
             exit(EXIT_FAILURE);
         }
+        if (pair && m->layout)
+            printf("%s\t%s\t%d\t%d\t%lu\t",m->layout==CLUSTERED ? "clustered" : "scattered",
+                   m->ranked ? "ranked" : "totals",m->cold,stats.spatial_used,(unsigned long)hits);
         if (pair)
             printf("%d\t%s\t%d\t%d\t%d\t%d\t%d\t%lu\t%lu\t%lu\t%lu\t%lu\t%lu\t%lu\t%lu\t%.1f\t%.1f\t%.1f\n",
                    pair,m->capacity,m->ceiling,m->edge,m->writes,stats.range_used,stats.text_used,
@@ -158,6 +172,13 @@ static void measure(db_t *db, db_stmt_t *s, int pair, int enabled, sample_t *m)
     db_reset(s);
 }
 
+static void header(int selective)
+{
+    if (selective) printf("layout\tquery\tcold\tspatial\tbox_rows\t");
+    puts("pair\tcapacity\tprice\tedge\twrites\trange\ttext\tspatial_hits\tcandidates\tmatches\tdelta\tbuilds"
+         "\tstart_bytes\tprobe_peak_extra_bytes\tquery_peak_extra_bytes\twrite_us\tprobe_us\tcpu_us");
+}
+
 static void matrix(db_t *db, db_stmt_t *s, sample_t *m)
 {
     static const int prices[] = {39,249,800};
@@ -168,13 +189,12 @@ static void matrix(db_t *db, db_stmt_t *s, sample_t *m)
     char update[180];
     clock_t start;
     exec_sql(db,"SET hybrid_search=on");
-    puts("pair\tcapacity\tprice\tedge\twrites\trange\ttext\tspatial_hits\tcandidates\tmatches\tdelta\tbuilds"
-         "\tstart_bytes\tprobe_peak_extra_bytes\tquery_peak_extra_bytes\twrite_us\tprobe_us\tcpu_us");
+    header(0);
     for (i=0; i<sizeof(prices)/sizeof(prices[0]); ++i)
         for (j=0; j<sizeof(edges)/sizeof(edges[0]); ++j) {
             m->ceiling = prices[i];
             m->edge = edges[j];
-            expected(m->ceiling,m->edge);
+            expected(m->ceiling,m->edge,ORIGINAL,0);
             for (pair=0; pair<=PAIRS; ++pair) measure(db,s,pair,1,m);
         }
     /* Time the first read after each batch, including lazy refresh.
@@ -190,9 +210,73 @@ static void matrix(db_t *db, db_stmt_t *s, sample_t *m)
             exec_sql(db,update);
             m->write_us = elapsed(start,clock());
             for (id=1; id<=m->writes; ++id) near_point[id] = !near_point[id];
-            expected(m->ceiling,m->edge);
+            expected(m->ceiling,m->edge,ORIGINAL,0);
             measure(db,s,pair,1,m);
         }
+}
+
+static void load_items(db_t *db, int layout)
+{
+    const char *point;
+    char load[400], permuted[96];
+    sprintf(permuted,"'POINT(' || CAST(1+(n*7919)%%%d AS TEXT) || ' 1)'",ROWS);
+    point = layout==SCATTERED ? permuted : layout==CLUSTERED ?
+            "'POINT(' || CAST(n AS TEXT) || ' 1)'" :
+            "CASE WHEN n%7=3 THEN 'POINT(4 4)' ELSE 'POINT(40 40)' END";
+    exec_sql(db,"CREATE TABLE items(id INTEGER PRIMARY KEY, region INTEGER, price INTEGER, "
+                "body TEXT, site TEXT, v VECTOR(2))");
+    sprintf(load,"INSERT INTO items SELECT n, n%%3, %s, "
+                 "CASE WHEN n%%5=1 THEN 'bike' ELSE 'car' END, %s, "
+                 "'[' || CAST(n%%17 AS TEXT) || ',0]' FROM generate_series(1,%d) AS t(n)",
+                 layout==ORIGINAL ? "n%1000" : "n",point,ROWS);
+    exec_sql(db,load);
+    exec_sql(db,"CREATE INDEX price_ix ON items(price)");
+    exec_sql(db,"CREATE INDEX words ON items USING gin(to_tsvector('simple',body))");
+    exec_sql(db,"CREATE INDEX place ON items USING rtree(site)");
+}
+
+/* Same price and text distributions, with point order correlated to
+ * slot order or permuted. Record the first read before any warmup.
+ * Later shapes may need views that this narrow range did not touch. */
+static void selectivity(db_t *db, sample_t *m, const char *totals)
+{
+    static const char ranked[] =
+        "SELECT id, CAST(COUNT(*) OVER (PARTITION BY region) AS INTEGER), "
+        "CAST(SUM(price) OVER (PARTITION BY region) AS INTEGER) FROM items "
+        "WHERE price<=? AND to_tsvector('simple',body) @@ to_tsquery('simple','bike') "
+        "AND ST_Intersects(site,ST_MakeEnvelope(0,0,?,?)) "
+        "QUALIFY ROW_NUMBER() OVER (PARTITION BY region ORDER BY v <-> '[0,0]', id)<=3 "
+        "ORDER BY v <-> '[0,0]', id LIMIT 20";
+    static const int cases[][2] = {
+        {16,ROWS}, {17,ROWS}, {128,ROWS}, {7500,0}, {7500,4}, {7500,16},
+        {7500,17}, {7500,128}, {7500,4096}, {7500,ROWS}
+    };
+    db_stmt_t *s;
+    const char *query;
+    size_t i;
+    int pair;
+    exec_sql(db,"SET hybrid_search=on");
+    header(1);
+    for (m->layout=CLUSTERED; m->layout<=SCATTERED; ++m->layout) {
+        load_items(db,m->layout);
+        for (m->ranked=0; m->ranked<=1; ++m->ranked) {
+            query = m->ranked ? ranked : totals;
+            check(db,db_prepare(db,query,&s),query);
+            for (i=0; i<sizeof(cases)/sizeof(cases[0]); ++i) {
+                m->ceiling = cases[i][0];
+                m->edge = cases[i][1];
+                expected(m->ceiling,m->edge,m->layout,m->ranked);
+                if (!i && !m->ranked) {
+                    m->cold = 1;
+                    measure(db,s,1,1,m);
+                    m->cold = 0;
+                }
+                for (pair=0; pair<=PAIRS; ++pair) measure(db,s,pair,1,m);
+            }
+            db_finalize(s);
+        }
+        exec_sql(db,"DROP TABLE items");
+    }
 }
 
 int main(int argc, char **argv)
@@ -200,8 +284,7 @@ int main(int argc, char **argv)
     db_config_t config;
     db_t *db;
     db_stmt_t *s;
-    char load[400];
-    int pair, id, detailed;
+    int pair, id, detailed, selective;
     sample_t sample;
     const char *query;
     static const char original[] =
@@ -215,14 +298,15 @@ int main(int argc, char **argv)
         "WHERE price<=? AND to_tsvector('simple',body) @@ to_tsquery('simple','bike') "
         "AND ST_Intersects(site,ST_MakeEnvelope(0,0,?,?)) ORDER BY v <-> '[0,0]', id LIMIT 20";
     detailed = (argc==2 || argc==3) && !strcmp(argv[1],"--matrix");
-    if (argc!=1 && !detailed) {
-        fprintf(stderr,"usage: %s [--matrix [spatial_delta_limit]]\n",argv[0]);
+    selective = argc==2 && !strcmp(argv[1],"--selectivity");
+    if (argc!=1 && !detailed && !selective) {
+        fprintf(stderr,"usage: %s [--matrix [spatial_delta_limit] | --selectivity]\n",argv[0]);
         return EXIT_FAILURE;
     }
     query = detailed ? bound : original;
     db_config_init(&config);
     memset(&sample,0,sizeof(sample));
-    if (detailed) {
+    if (detailed || selective) {
         config.allocate = allocate;
         config.release = release;
         config.allocator_user = &sample;
@@ -234,20 +318,15 @@ int main(int argc, char **argv)
         check(db,db_get_setting(db,"spatial_delta_limit",sample.capacity,sizeof(sample.capacity)),"limit");
     } else strcpy(sample.capacity,"default");
     for (id=1; id<=ROWS; ++id) near_point[id] = id%7==3;
-    exec_sql(db,"CREATE TABLE items(id INTEGER PRIMARY KEY, region INTEGER, price INTEGER, "
-                "body TEXT, site TEXT, v VECTOR(2))");
-    sprintf(load,"INSERT INTO items SELECT n, n%%3, n%%1000, "
-                 "CASE WHEN n%%5=1 THEN 'bike' ELSE 'car' END, "
-                 "CASE WHEN n%%7=3 THEN 'POINT(4 4)' ELSE 'POINT(40 40)' END, "
-                 "'[' || CAST(n%%17 AS TEXT) || ',0]' FROM generate_series(1,%d) AS t(n)",ROWS);
-    exec_sql(db,load);
-    exec_sql(db,"CREATE INDEX price_ix ON items(price)");
-    exec_sql(db,"CREATE INDEX words ON items USING gin(to_tsvector('simple',body))");
-    exec_sql(db,"CREATE INDEX place ON items USING rtree(site)");
+    if (selective) {
+        selectivity(db,&sample,bound);
+        return db_close(db)==DB_OK && !sample.used ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    load_items(db,ORIGINAL);
     check(db,db_prepare(db,query,&s),query);
     if (detailed) matrix(db,s,&sample);
     else {
-        expected(249,10);
+        expected(249,10,ORIGINAL,0);
         if (result_rows!=K) exit(EXIT_FAILURE);
         puts("pair\thybrid\trange\ttext\tspatial\tcandidates\tcpu_us");
         for (pair=0; pair<=PAIRS; ++pair) {
