@@ -3790,14 +3790,23 @@ static int hybrid_input(db_stmt_t *s)
         !window_search_filter(s->where, 0)) return 0;
     for (i = 0; i < ds_vec_size(&s->windows); i++) {
         w = *(db_window_t **)ds_vec_at(&s->windows, i);
-        if (w->fn != WIN_AGGREGATE || (w->aggregate != AGG_COUNT && w->aggregate != AGG_SUM) ||
-            w->filter || w->start != BOUND_UNBOUNDED_PRECEDING ||
+        if (w->fn != WIN_AGGREGATE || w->start != BOUND_UNBOUNDED_PRECEDING ||
             w->end != BOUND_UNBOUNDED_FOLLOWING || w->exclude != EXCLUDE_NO_OTHERS) return 0;
+        switch (w->aggregate) {
+        case AGG_COUNT: case AGG_COUNT_IF: case AGG_SUM:
+        case AGG_MIN: case AGG_MAX: case AGG_AVG:
+            break;
+        default:
+            return 0;
+        }
         if (w->sort != DB_NONE) {
             sort = *(db_window_sort_t **)ds_vec_at(&s->window_sorts, w->sort);
             if (sort->keys != sort->partitions) return 0;
         }
     }
+    /* This includes the FILTER operand as well as arguments and partition
+     * keys. Only a direct Boolean column qualifies as a filter. Its false
+     * and NULL rows still participate in every other window. */
     for (i = 0; i < ds_vec_size(&s->window_inputs); i++) {
         p = ((db_window_input_t *)ds_vec_at(&s->window_inputs, i))->program;
         if (DB_VSIZE(&p->code) != 1 || ((const db_instruction_t *)DB_VDATA(&p->code))->op != OP_COLUMN)

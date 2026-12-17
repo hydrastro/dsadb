@@ -2799,8 +2799,12 @@ VECTOR_DIMS, VECTOR_NORM and L2_NORMALIZE take them too. The operators
 bind more tightly than comparisons and less than `+`, as in PostgreSQL.
 Nearest-neighbour ranking is exact. A [filtered search](hybrid-search.md)
 with `SET hybrid_search = on` can combine range, text and point indexes before evaluating vector
-distances and retaining the k best rows. HNSW
-and IVFFlat index definitions (with their operator classes and
+distances and retaining the k best rows. Whole-partition aggregates can
+use the same candidates. They see all rows passing the exact predicates
+before pagination. For point indexes, `SET spatial_delta_limit = 512`
+reserves room for up to 512 changed slots at the next eligible read.
+The default is 64 and the allowed range is 0 through 4096.
+HNSW and IVFFlat index definitions (with their operator classes and
 parameters) are accepted and build an ordinary index, so the search
 stays exact. Vectors of different dimensions, or with a NULL element,
 are an error; a cosine distance with a zero vector is NULL. Between two

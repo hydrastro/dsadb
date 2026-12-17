@@ -147,19 +147,73 @@ receives them. The final limit applies after computing the totals. A product
 outside the top 20 still contributes to its region. No graph index is
 required for an additional supplier existence test over edge tables.
 
-The optional paths cover a single base relation with simple conjuncts and
-whole-partition COUNT or SUM calls over direct columns, including COUNT(*).
-The planner checks every window in the query. A window ORDER BY, partial
-frame, exclusion, aggregate FILTER, expression input, ranking function,
-QUALIFY, DISTINCT or grouped query keeps the existing access rules. The
-ordinary single-index choices remain available. EXPLAIN shows conditional
-probes. Read db_search_stats after execution for the actual choices. The
-existing heuristic skips text intersection at 16 or fewer range hits.
+The planner checks every window on a single base relation with simple
+conjuncts. It accepts whole-partition `COUNT(*)`, `COUNT(column)`, `SUM`,
+`MIN`, `MAX`, `AVG` and `COUNT_IF`. Partition keys and inputs must be direct
+columns. An aggregate may filter on a Boolean column. For example, on a
+table with a Boolean `active` column, add these expressions to the select
+list above.
+
+```sql
+AVG(price) FILTER (WHERE active) OVER (PARTITION BY region) AS active_average,
+COUNT_IF(active) OVER (PARTITION BY region) AS active_count,
+MIN(price) OVER () AS lowest_matching_price
+```
+
+A false or NULL flag leaves that row out of the filtered average. It still
+counts toward the unfiltered regional total. A window ORDER BY, partial
+frame, exclusion, expression input or filter, ranking function, QUALIFY,
+DISTINCT or grouped query keeps the existing access rules. The ordinary
+single-index choices remain available. Read `db_search_stats` after
+execution for the actual choices. The existing heuristic skips text
+intersection at 16 or fewer range hits.
 
 `make test-window-hybrid` checks two-session snapshots, rollback, bound
 parameters, fallback and candidate counts with and without forced eviction.
-`make test-hybrid-reference` compares the seven-scenario SQL fixture and an
-independent C89 enumeration to reviewed rows. Both run in `make test-hybrid`.
+It also interrupts warmed probes, injects allocation failures and checks
+the next execution of the same statement. `make test-hybrid-reference`
+compares a seven-scenario SQL fixture and an independent C89 enumeration
+to reviewed rows. `make test-hybrid` runs both targets and compares window
+results with SQLite over the same token, plain coordinates and squared
+distances. That comparison covers NULLs, ties, updates, rollback, row
+policies and pagination. Separate cases exercise sparse slot sets and
+different session limits on a shared table.
+
+## Point updates
+
+The setting `spatial_delta_limit` controls how many distinct changed row
+slots a point index can remember before the next change discards its tree.
+The default is 64. Use 0 to discard on the first change, or up to 4096
+to keep more changes. A build may set `DSADB_DEFAULT_SPATIAL_DELTA_LIMIT`.
+
+```sql
+SET hybrid_search = on;
+SET spatial_delta_limit = 512;
+SHOW spatial_delta_limit;
+```
+
+Run an eligible search after changing the setting to establish the new
+capacity before a write batch. The next point probe reserves the space
+against the engine memory limit. If pending changes fit, resizing keeps
+them. If the count exceeds the new limit, the probe rebuilds the tree
+from the current view. An unsuccessful reservation leaves the exact
+predicate and any earlier complete candidate list available. Writes,
+snapshot switches and undo never have to allocate this space.
+
+Only distinct slots count. Reading a changed point refreshes its current
+coordinates and keeps its replacement in the list. Repeated changes to
+the same slot reuse that entry. Until the next probe, a shared tree uses
+the last successful reservation, even when another session writes to it.
+Each session applies its own setting when it next probes. `SET LOCAL`
+lasts until transaction end and `RESET spatial_delta_limit` restores the
+build default.
+
+A larger capacity reserves more memory per tree and can increase the
+cost of updating and checking its sorted change list. Compare
+`spatial_delta` and `spatial_builds` for the expected mix of reads and
+writes before choosing a value.
+
+## Measuring reads and updates
 
 Run `make bench-window-hybrid` or `nix run .#benchmark-window-hybrid` for a
 checked embedded microbenchmark. It loads 30,000 synthetic rows, creates
@@ -170,14 +224,55 @@ time in microseconds including fetch and checks. It excludes data load,
 index creation and the switch change. Compare candidate counts first.
 The timing describes this one warm, single-client input distribution.
 
+To compare different filter sizes and writes, run the same benchmark with
+`--matrix`. Its optional argument sets the point change capacity.
+
+```sh
+make -s bench-window-hybrid BENCH_ARGS="--matrix"
+make -s bench-window-hybrid BENCH_ARGS="--matrix 512"
+nix run .#benchmark-window-hybrid -- --matrix 512
+```
+
+This mode keeps hybrid search on. The first nine cases combine three
+price ceilings with envelopes matching no points, about one in seven
+points or all points. After one warmup per case it records seven reads.
+Each of seven update rounds then flips the locations of the first 1,
+32, 64, 65, 512 and 513 rows in sequence. It checks the first read after
+each batch. These are overlapping prefixes, so the count of distinct
+changed slots depends on the last rebuild. The TSV separates write CPU
+time from the read, which includes any refresh.
+
+| Column | Meaning |
+| --- | --- |
+| `edge` | Both upper coordinates of the envelope, with lower corner (0,0) |
+| `spatial_hits`, `candidates`, `matches` | Complete point hits, slots to recheck and independently computed rows before LIMIT |
+| `delta`, `builds` | Distinct changed slots and new trees in this read |
+| `start_bytes` | Live allocation bytes just before execution |
+| `probe_peak_extra_bytes` | Peak increase above the start through `db_execute` |
+| `query_peak_extra_bytes` | Peak increase above the same start through the final fetch |
+| `write_us`, `probe_us`, `cpu_us` | Update including preparation, execution before fetch, and total read including execution and checked fetch |
+
+The matrix uses a counting allocator. Figures include requested engine
+allocation headers and exclude the counter's own bookkeeping. This
+disables the default small-block cache. The numbers describe live bytes
+requested by DSADB. Process memory and the size of the warmed indexes
+are different measurements. A smaller peak during the probes may leave
+the total query peak unchanged when the windows need more space.
+
 ## Correctness boundaries
 
 * The planner considers positive conjuncts on one base table and fixed
   bounds or parameters. It can select a tiny range directly, retain text
-  candidates for a broad range, or intersect two complete sorted slot
-  lists. This is a cardinality heuristic. It has no calibrated cost model.
-  The spatial probe can further narrow a complete list. Candidate lists
-  are never cut to the requested top-k before exact predicates run.
+  candidates for a broad range, or intersect complete candidate sets.
+  The spatial probe can further narrow the list. Candidate lists are
+  never cut to the requested top-k before exact predicates run.
+* With prior sorted slots, a probe can mark hits using one bit per slot
+  between their extremes. For a range, the words must fit the byte cost
+  of the second slot list. For points the budget is the larger of 4096
+  bytes and the prior list's byte size. The allocator enforces the engine
+  budget. Sparse spans or allocation failures can use sorted lists.
+  Compaction waits for a complete probe. Point hits outside the span
+  still count toward `spatial_candidates`.
 * A single-column `USING rtree` index accepts points, including a stored
   expression with a fixed SRID. ST_Intersects, ST_Within, ST_Contains,
   ST_Covers and ST_CoveredBy may use a closed envelope. The scalar function
@@ -185,10 +280,11 @@ The timing describes this one warm, single-client input distribution.
   unbounded coordinates and unavailable indexes use existing execution
   paths. The index reads evicted points through a transient holder.
 * The in-memory R-tree belongs to the current view of the table. Index
-  link and unlink record up to 64 distinct changed slots. On the next
-  search the engine reads changed points from that view, excludes their
-  old entries and adds their current hits. The 65th distinct slot drops
-  the tree for a lazy rebuild. Slot moves, truncation and index teardown
+  link and unlink record up to the reserved number of changed slots.
+  The next search reads changed points from that view, excludes their
+  old entries and adds their current hits. With the default capacity,
+  the 65th distinct slot drops the tree for a lazy rebuild.
+  Slot moves, truncation and index teardown
   discard it. Snapshot switches and undo use the same maintenance hooks.
 * The vector heap reuses a computed distance only for simple leaf operands.
   The packed DOUBLE loop preserves summation order. LIMIT, OFFSET, ties and

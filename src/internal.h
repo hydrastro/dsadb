@@ -4,6 +4,7 @@
 #include "db.h"
 #include <dsa/core/allocators.h>
 #include <dsa/structures/vec.h>
+#include <dsa/structures/bitset.h>
 #include <dsa/structures/swiss_map.h>
 #include <dsa/structures/rh_map.h>
 #include <dsa/structures/cuckoo_map.h>
@@ -1763,6 +1764,7 @@ enum {
     DB_SETTING_HYBRID_SEARCH,
     DB_SETTING_PAGED_WAL_PAGES,
     DB_SETTING_PAGED_SECONDARY,
+    DB_SETTING_SPATIAL_DELTA_LIMIT,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -3571,7 +3573,14 @@ db_status_t db_spatial_type(db_stmt_t *s, const db_instruction_t *ins, const db_
 void db_spatial_drop(db_index_t *ix);
 void db_spatial_note(db_index_t *ix, size_t pos);
 int db_spatial_valid(const db_index_t *ix);
-int db_spatial_candidates(db_stmt_t *s, const db_value_t *window, ds_vec_t *slots);
+/* A complete spatial probe either emits slots or marks a prior list's span.
+ * Count all hits in either case, even those outside that span. */
+typedef struct db_spatial_result {
+    ds_vec_t slots;
+    ds_bitset_t *mask;
+    size_t base, count;
+} db_spatial_result_t;
+int db_spatial_candidates(db_stmt_t *s, const db_value_t *window, db_spatial_result_t *result);
 db_status_t db_spatial_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 db_status_t db_vector_text(db_t *db, const db_value_t *text, int type, db_value_t *out);
 db_status_t db_assertion_parse(const char *text, int *deferrable, int *deferred, const char **condition,

@@ -102,6 +102,10 @@ $(BUILD_DIR)/test-window-hybrid: tests/hybrid/sessions.c $(BUILD_DIR)/libdsadb.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
+$(BUILD_DIR)/test-hybrid-intersections: tests/hybrid/intersections.c $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
 $(BUILD_DIR)/hybrid-oracle: tests/hybrid/oracle.c | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(LDFLAGS) -o $@ $<
 
@@ -113,9 +117,11 @@ test-hybrid-reference: $(BUILD_DIR)/hybrid-oracle $(BUILD_DIR)/dsadb
 	sed '/^OK [0-9][0-9]*$$/d' $(BUILD_DIR)/hybrid-reference.out > $(BUILD_DIR)/hybrid-reference.tsv
 	diff -u tests/hybrid/expected.tsv $(BUILD_DIR)/hybrid-reference.tsv
 
-test-window-hybrid: $(BUILD_DIR)/test-window-hybrid
+test-window-hybrid: $(BUILD_DIR)/test-window-hybrid $(BUILD_DIR)/test-hybrid-intersections
 	./$(BUILD_DIR)/test-window-hybrid
 	DSADB_EVICT_TORTURE=1 ./$(BUILD_DIR)/test-window-hybrid
+	./$(BUILD_DIR)/test-hybrid-intersections
+	DSADB_EVICT_TORTURE=1 ./$(BUILD_DIR)/test-hybrid-intersections
 
 $(BUILD_DIR)/test-sort-io: tests/sort_io.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
@@ -148,7 +154,7 @@ $(BUILD_DIR)/bench-window-hybrid: bench/window_hybrid.c $(BUILD_DIR)/libdsadb.a 
 
 .PHONY: bench-window-hybrid
 bench-window-hybrid: $(BUILD_DIR)/bench-window-hybrid
-	./$(BUILD_DIR)/bench-window-hybrid
+	./$(BUILD_DIR)/bench-window-hybrid $(BENCH_ARGS)
 
 python: $(PYTHON_MODULE)
 
@@ -212,6 +218,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/dialects.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/vectors.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/hybrid.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/hybrid/windows.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/copy_files.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/mysql_compat.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/fts.py $(abspath $(PYTHON_MODULE))
@@ -395,6 +402,7 @@ demo-graph-risk: $(PYTHON_MODULE)
 .PHONY: bench-hybrid test-hybrid
 test-hybrid: test-window-hybrid test-hybrid-reference $(PYTHON_MODULE) $(BUILD_DIR)/libdsadb.so
 	$(PYTHON) tests/hybrid.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/hybrid/windows.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/snapshot_fk.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/snapshot_search.py $(abspath $(BUILD_DIR)/libdsadb.so)
 

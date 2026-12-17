@@ -12,13 +12,17 @@ QUERY = """SELECT id FROM %s WHERE cents<=500 AND
     ORDER BY v <-> '[0,0]', id LIMIT 2"""
 
 
-def exercise(engine, live, isolation):
+def exercise(engine, live, isolation, limits=None):
     db = Database(engine, live)
     r = Runner(db)
     a, b = r.session('reader'), r.session('writer')
 
     for session in (a,b):
         r.q(session, 'SET hybrid_search=on')
+
+    if limits:
+        for session, value in zip((a, b), limits):
+            r.q(session, 'SET spatial_delta_limit=' + str(value))
 
     def both(who, sql):
         for table in ('indexed_items', 'plain_items'):
@@ -72,4 +76,7 @@ if __name__ == '__main__':
         for i, level in enumerate(('REPEATABLE READ', 'SERIALIZABLE')):
             for path in (None, os.path.join(work,str(i))):
                 exercise(Engine(sys.argv[1]),path,level)
+            # Different reservations on a shared table during view switches.
+            for limits in ((0, 512), (128, 1)):
+                exercise(Engine(sys.argv[1]),None,level,limits)
     print('snapshot search: %d comparisons passed' % CHECKS[0])

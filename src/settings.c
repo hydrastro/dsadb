@@ -74,6 +74,12 @@
 #ifndef DSADB_DEFAULT_HYBRID_SEARCH
 #define DSADB_DEFAULT_HYBRID_SEARCH 0
 #endif
+#ifndef DSADB_DEFAULT_SPATIAL_DELTA_LIMIT
+#define DSADB_DEFAULT_SPATIAL_DELTA_LIMIT 64
+#endif
+#if DSADB_DEFAULT_SPATIAL_DELTA_LIMIT < 0 || DSADB_DEFAULT_SPATIAL_DELTA_LIMIT > 4096
+#error DSADB_DEFAULT_SPATIAL_DELTA_LIMIT must be between 0 and 4096
+#endif
 #ifndef DSADB_DEFAULT_COLUMNAR_SCANS
 #define DSADB_DEFAULT_COLUMNAR_SCANS 1
 #endif
@@ -273,7 +279,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "maximum 4096-byte log pages for a paged writer including two headers. "
       "A pinned checkpoint can make COMMIT return BUSY. Zero disables the limit", NULL },
     { "paged_secondary", SETTING_BOOL, 0, 1, DSADB_DEFAULT_PAGED_SECONDARY,
-      "build v2 indexed images and enable supported integer secondary reads and paged writes", NULL }
+      "build v2 indexed images and enable supported integer secondary reads and paged writes", NULL },
+    { "spatial_delta_limit", SETTING_INT, 0, 4096, DSADB_DEFAULT_SPATIAL_DELTA_LIMIT,
+      "distinct changed slots retained per point R-tree before rebuilding on a later read. "
+      "Zero discards the tree on the first change", NULL }
 };
 
 static int spec_kind(int kind)
@@ -388,7 +397,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_SERIALIZABLE_ISOLATION: case DB_SETTING_PRED_LOCKS: case DB_SETTING_PRED_LOCK_MAP:
         return "Lock Management";
     case DB_SETTING_PAGED_SECONDARY:
-    case DB_SETTING_HYBRID_SEARCH:
+    case DB_SETTING_HYBRID_SEARCH: case DB_SETTING_SPATIAL_DELTA_LIMIT:
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:
     case DB_SETTING_DISTINCT_MAP:
         return "Query Tuning / Planner Method Configuration";

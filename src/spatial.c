@@ -1094,7 +1094,6 @@ static int bounds(const geom_t *g, double *box)
  * both the stored values and the actual window produced by the VM. The
  * R-tree uses closed boxes, so even boundary points reach the SQL test.
  * Evicted rows use a transient holder. Only complete generations qualify. */
-#define SPATIAL_DELTA_LIMIT 64
 
 typedef struct changed_point {
     size_t pos;
@@ -1107,9 +1106,9 @@ struct db_index_space {
     ds_rtree_t tree;
     unsigned long serial;
     long srid;
-    size_t count;
+    size_t count, capacity;
     int pending;
-    changed_point_t changed[SPATIAL_DELTA_LIMIT];
+    changed_point_t *changed;
 };
 
 void db_spatial_drop(db_index_t *ix)
@@ -1119,12 +1118,20 @@ void db_spatial_drop(db_index_t *ix)
     if (!x) return;
     ix->space = NULL;
     ds_rtree_destroy(&x->tree);
+    db_free(x->db, x->changed);
     db_free(x->db, x);
 }
 
 int db_spatial_valid(const db_index_t *ix)
 {
-    return !ix->space || ds_rtree_valid(&ix->space->tree);
+    const struct db_index_space *x;
+    size_t i;
+    x = ix->space;
+    if (!x) return 1;
+    if (x->count > x->capacity || (x->capacity && !x->changed)) return 0;
+    for (i = 1; i < x->count; ++i)
+        if (x->changed[i-1].pos >= x->changed[i].pos) return 0;
+    return ds_rtree_valid(&x->tree);
 }
 
 /* Avoid overflow in area and enlargement inside the tree. Wider
@@ -1160,7 +1167,7 @@ void db_spatial_note(db_index_t *ix, size_t pos)
     if (!x) return;
     i = change_position(x, pos);
     if (i == x->count || x->changed[i].pos != pos) {
-        if (x->count == SPATIAL_DELTA_LIMIT) {
+        if (x->count == x->capacity) {
             db_spatial_drop(ix);
             return;
         }
@@ -1200,7 +1207,27 @@ static int point_box(db_stmt_t *s, struct db_index_space *x, size_t pos, double 
     return *present;
 }
 
-static int build_points(db_stmt_t *s)
+/* Reserve on a read, never in the write or undo hooks. Sessions can
+ * choose different limits. A resize preserves pending replacements or
+ * leaves the whole old view intact if the reservation fails. */
+static int reserve_changes(struct db_index_space *x, size_t limit)
+{
+    changed_point_t *changed;
+    if (limit == x->capacity) return 1;
+    if (limit < x->count) return 0;
+    changed = NULL;
+    if (limit) {
+        changed = (changed_point_t *)db_calloc(x->db, limit, sizeof(*changed));
+        if (!changed) return 0;
+        if (x->count) memcpy(changed, x->changed, x->count * sizeof(*changed));
+    }
+    db_free(x->db, x->changed);
+    x->changed = changed;
+    x->capacity = limit;
+    return 1;
+}
+
+static int build_points(db_stmt_t *s, size_t limit)
 {
     struct db_index_space *x;
     db_index_t *ix;
@@ -1217,6 +1244,7 @@ static int build_points(db_stmt_t *s)
         db_free(s->db, x);
         return 0;
     }
+    if (!reserve_changes(x, limit)) goto fallback;
     for (pos = 0; pos < ds_vec_size(&t->rows); pos++) {
         double box[4];
         int present;
@@ -1228,6 +1256,7 @@ static int build_points(db_stmt_t *s)
     return 1;
 fallback:
     ds_rtree_destroy(&x->tree);
+    db_free(s->db, x->changed);
     db_free(s->db, x);
     return 0;
 }
@@ -1235,8 +1264,17 @@ fallback:
 typedef struct spatial_hits {
     struct db_index_space *space;
     db_t *db;
-    ds_vec_t *slots;
+    db_spatial_result_t *result;
 } spatial_hits_t;
+
+static int spatial_record(db_spatial_result_t *result, size_t pos)
+{
+    ++result->count;
+    if (!result->mask) return ds_vec_push(&result->slots, &pos) == DS_OK;
+    if (pos >= result->base && pos - result->base < result->mask->num_bits)
+        ds_bitset_set(result->mask, pos - result->base);
+    return 1;
+}
 
 static bool spatial_hit(const double *box, size_t pos, void *user)
 {
@@ -1249,10 +1287,10 @@ static bool spatial_hit(const double *box, size_t pos, void *user)
         i = change_position(hits->space, pos);
         if (i < hits->space->count && hits->space->changed[i].pos == pos) return true;
     }
-    return ds_vec_push(hits->slots, &pos) == DS_OK;
+    return spatial_record(hits->result, pos);
 }
 
-int db_spatial_candidates(db_stmt_t *s, const db_value_t *window, ds_vec_t *slots)
+int db_spatial_candidates(db_stmt_t *s, const db_value_t *window, db_spatial_result_t *result)
 {
     geom_t g;
     double box[4];
@@ -1261,16 +1299,20 @@ int db_spatial_candidates(db_stmt_t *s, const db_value_t *window, ds_vec_t *slot
     db_index_t *ix;
     spatial_hits_t hits;
     struct db_index_space *x;
-    size_t i;
+    size_t i, limit;
     ix = s->spatial_index;
     if (window->type != DB_TEXT || parse(s->db, &window->u.basic.text, &g) != DB_OK) return 0;
     ok = bounds(&g, box) && bounded_box(box);
     srid = g.srid;
     geom_free(&g);
     if (!ok) return 0;
-    if (ix->space && !ix->space->pending && ix->space->serial != s->table->write_serial)
+    limit = (size_t)s->db->settings[DB_SETTING_SPATIAL_DELTA_LIMIT];
+    if (ix->space && (ix->space->count > limit ||
+        (!ix->space->pending && ix->space->serial != s->table->write_serial)))
         db_spatial_drop(ix);
-    if (!ix->space && !build_points(s)) return 0;
+    if (ix->space) {
+        if (!reserve_changes(ix->space, limit)) return 0;
+    } else if (!build_points(s, limit)) return 0;
     x = ix->space;
     /* Each changed slot replaces its base entry, even on a deletion or
      * a move out of the window. A partial set is never used. */
@@ -1278,6 +1320,7 @@ int db_spatial_candidates(db_stmt_t *s, const db_value_t *window, ds_vec_t *slot
         changed_point_t *p;
         double point[4];
         p = x->changed + i;
+        if (!p->dirty && DB_INTERRUPTED(s->db)) return 0;
         if (p->dirty) {
             if (!point_box(s, x, p->pos, point, &p->present)) {
                 db_spatial_drop(ix);
@@ -1290,14 +1333,14 @@ int db_spatial_candidates(db_stmt_t *s, const db_value_t *window, ds_vec_t *slot
             p->dirty = 0;
         }
         if (p->present && box[0] <= p->x && p->x <= box[2] && box[1] <= p->y && p->y <= box[3] &&
-            ds_vec_push(slots, &p->pos) != DS_OK) return 0;
+            !spatial_record(result, p->pos)) return 0;
     }
     x->pending = 0;
     x->serial = s->table->write_serial;
     if (x->srid >= 0 && x->srid != srid) return 0;
     s->search_stats.spatial_delta = x->count;
     hits.db = s->db;
-    hits.slots = slots;
+    hits.result = result;
     hits.space = x;
     return ds_rtree_query(&x->tree, box, spatial_hit, &hits) == DS_OK;
 }

@@ -90,6 +90,8 @@ Build the standalone C library with `nix build .#dsadb-embedded`.
 Run `nix run .#benchmark-hybrid -- --quick` for a checked [hybrid search
 comparison](docs/hybrid-search.md) and latency plot. To try the new
 search paths in SQL, run `SET hybrid_search = on` in your session.
+Use `nix run .#benchmark-window-hybrid -- --matrix` to check regional
+totals and measure memory and CPU time across point updates.
 
 Run `nix run .#benchmark-indexed` to compare [indexed snapshots](docs/indexed-snapshots.md)
 with ordinary paged snapshots. The report includes a plot of reopen time,

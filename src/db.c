@@ -7968,27 +7968,91 @@ static size_t intersect_slots(size_t *out, size_t count, const size_t *other, si
     return kept;
 }
 
+/* The first probe is already in slot order. Use one bit per slot between
+ * its extremes when the words fit the cost of a second slot list. A small
+ * floor keeps a handful of scattered candidates cheap on a broad point
+ * query. A failed optional allocation leaves the old list path available. */
+static ds_bitset_t *slot_mask(db_stmt_t *s, size_t count, size_t budget)
+{
+    size_t span, words;
+    db_status_t saved;
+    ds_bitset_t *mask;
+    span = s->index_slots[count - 1] - s->index_slots[0];
+    if (span == DB_NONE) return NULL;
+    words = span / (CHAR_BIT * sizeof(unsigned long)) + 1;
+    if (words > budget / sizeof(unsigned long) ||
+        words > db_memory_room(s->db) / sizeof(unsigned long)) return NULL;
+    saved = s->db->allocation_error;
+    mask = ds_bitset_create(span + 1, &s->db->context);
+    if (!mask) s->db->allocation_error = saved;
+    return mask;
+}
+
+/* Compact only after the second probe completes. The first list supplies
+ * order and uniqueness, including when a changed point replaces a hit. */
+static db_status_t intersect_mask(db_stmt_t *s, size_t n, ds_bitset_t *mask, size_t *count)
+{
+    size_t base, i, kept;
+    base = s->index_slots[0];
+    for (i = kept = 0; i < n; ++i) {
+        if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+        if (ds_bitset_test(mask, s->index_slots[i] - base))
+            s->index_slots[kept++] = s->index_slots[i];
+    }
+    *count = kept;
+    return DB_OK;
+}
+
+/* Mark current pairs only. DB_DONE keeps the text prefix unchanged for
+ * the sorted-list fallback. Never convert cancellation into a new probe. */
+static db_status_t mark_range(db_stmt_t *s, size_t first, size_t end, size_t *count)
+{
+    db_index_cursor_t cursor;
+    ds_bitset_t *mask;
+    db_status_t status;
+    size_t pos, base;
+    int got;
+    mask = slot_mask(s, *count, (end - first) * sizeof(size_t));
+    if (!mask) return DB_DONE;
+    base = s->index_slots[0];
+    db_index_cursor_open(s->range_index, &cursor, first, end, 0, 1);
+    while ((got = db_index_cursor_next(s->table, s->range_index, &cursor, &pos)) > 0) {
+        if (DB_INTERRUPTED(s->db)) {
+            ds_bitset_destroy(mask);
+            return DB_CANCELLED;
+        }
+        if (pos >= base && pos - base < mask->num_bits) ds_bitset_set(mask, pos - base);
+    }
+    status = got < 0 ? DB_DONE : intersect_mask(s, *count, mask, count);
+    ds_bitset_destroy(mask);
+    return status;
+}
+
 /* Probe selective ranges alone. For broader ranges the text index can
  * serve alone, or in conjunction with a reasonably sized ordered range.
  * A failed attempt to grow leaves the complete text prefix intact. */
-static int hybrid_slots(db_stmt_t *s, int ranged, size_t first, size_t end, size_t live)
+static db_status_t hybrid_slots(db_stmt_t *s, int ranged, size_t first, size_t end, size_t live)
 {
     size_t n, range, total;
     int exact;
+    db_status_t status;
     db_search_stats_t *stats;
     stats = &s->search_stats;
     range = ranged ? end - first : live;
     if (ranged) stats->range_candidates = range;
-    if (ranged && range <= 16) return 0;
-    if (!index_text_slots(s, s->filter_text_index, s->filter_text, &n, &exact)) return 0;
+    if (ranged && range <= 16) return DB_DONE;
+    if (!index_text_slots(s, s->filter_text_index, s->filter_text, &n, &exact)) return DB_DONE;
     stats->text_candidates = n;
     /* A much smaller range is cheaper than carrying a broad posting. */
-    if (ranged && range < n / 4 && range <= live / 3 + 16) return 0;
+    if (ranged && range < n / 4 && range <= live / 3 + 16) return DB_DONE;
     if (ranged && n && range <= live / 3 + 16 && range / 4 <= n &&
         range <= DB_NONE / sizeof(size_t) - n) {
         total = n;
-        if (db_index_order_slots(s->db, s->table, s->range_index, first, end, &s->index_slots,
-                                 &s->index_capacity, &total) == DB_OK) {
+        status = mark_range(s, first, end, &n);
+        if (status == DB_CANCELLED) return status;
+        if (status == DB_OK) stats->range_used = 1;
+        else if (db_index_order_slots(s->db, s->table, s->range_index, first, end, &s->index_slots,
+                                      &s->index_capacity, &total) == DB_OK) {
             if (total - n > 1) sort_slots(s->db, s->index_slots + n, total - n);
             n = intersect_slots(s->index_slots, n, s->index_slots + n, total - n);
             stats->range_used = 1;
@@ -8000,7 +8064,7 @@ static int hybrid_slots(db_stmt_t *s, int ranged, size_t first, size_t end, size
     s->probe_count = n;
     s->range_active = 1;
     s->probe_exact = 0;
-    return 1;
+    return DB_OK;
 }
 
 /* Keep any scalar/text slots on failure. A successful spatial probe
@@ -8008,29 +8072,44 @@ static int hybrid_slots(db_stmt_t *s, int ranged, size_t first, size_t end, size
 static db_status_t spatial_access(db_stmt_t *s, int *taken)
 {
     db_value_t window;
-    ds_vec_t hits;
-    size_t *slots, n, kept;
+    db_spatial_result_t hits;
+    size_t *slots, n, kept, budget;
     db_status_t status;
     if (*taken && (!s->range_active || !s->probe_count)) return DB_OK;
     if (!run_operand(s, s->spatial_window, s->spatial_program, &window)) return DB_OK;
-    ds_vec_init(&hits, sizeof(size_t), &s->db->context);
+    memset(&hits, 0, sizeof(hits));
+    ds_vec_init(&hits.slots, sizeof(size_t), &s->db->context);
+    if (*taken) {
+        budget = s->probe_count * sizeof(size_t);
+        hits.base = s->index_slots[0];
+        hits.mask = slot_mask(s, s->probe_count, budget < 4096 ? 4096 : budget);
+    }
     status = DB_OK;
     if (!db_spatial_candidates(s, &window, &hits)) {
         if (s->db->error.code == DB_CANCELLED) status = DB_CANCELLED;
         else db_clear_error(s->db);
-        ds_vec_destroy(&hits);
+        if (hits.mask) ds_bitset_destroy(hits.mask);
+        ds_vec_destroy(&hits.slots);
         return status;
     }
-    slots = (size_t *)ds_vec_data(&hits);
-    n = ds_vec_size(&hits);
-    if (n > 1) sort_slots(s->db, slots, n);
-    if (*taken) kept = intersect_slots(s->index_slots, s->probe_count, slots, n);
+    slots = (size_t *)ds_vec_data(&hits.slots);
+    n = hits.count;
+    if (!hits.mask && n > 1) sort_slots(s->db, slots, n);
+    if (hits.mask) {
+        kept = 0;
+        if (n) status = intersect_mask(s, s->probe_count, hits.mask, &kept);
+        ds_bitset_destroy(hits.mask);
+        if (status != DB_OK) {
+            ds_vec_destroy(&hits.slots);
+            return status;
+        }
+    } else if (*taken) kept = intersect_slots(s->index_slots, s->probe_count, slots, n);
     else {
         if (s->index_capacity < n) {
             size_t *p;
             p = (size_t *)db_alloc(s->db, n * sizeof(*p));
             if (!p) {
-                ds_vec_destroy(&hits);
+                ds_vec_destroy(&hits.slots);
                 db_clear_error(s->db);
                 return DB_OK;
             }
@@ -8041,7 +8120,7 @@ static db_status_t spatial_access(db_stmt_t *s, int *taken)
         kept = n;
         if (n) memcpy(s->index_slots, slots, n * sizeof(*slots));
     }
-    ds_vec_destroy(&hits);
+    ds_vec_destroy(&hits.slots);
     s->search_stats.spatial_used = 1;
     s->search_stats.spatial_candidates = n;
     s->search_stats.candidates = kept;
@@ -8079,10 +8158,12 @@ static db_status_t start_index_access(db_stmt_t *s, int *taken)
         k = ranged ? end - first : live;
     }
     if (s->filter_text && s->db->settings[DB_SETTING_HYBRID_SEARCH] &&
-        !s->key_order_plan && !s->order_index &&
-        hybrid_slots(s, ranged, first, end, live)) {
-        *taken = 1;
-        return DB_OK;
+        !s->key_order_plan && !s->order_index) {
+        status = hybrid_slots(s, ranged, first, end, live);
+        if (status != DB_DONE) {
+            *taken = status == DB_OK;
+            return status;
+        }
     }
     ordered = s->keep && s->order_index != NULL;
     if (ordered && ranged && (s->order_index != s->range_index || s->range_in || s->range_text) &&

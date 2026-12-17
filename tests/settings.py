@@ -61,7 +61,15 @@ def scoping(dsadb):
     check(show(db, "paged_wal_pages"), "0", "unlimited paged WAL by default")
     check(show(db, "wal_writer_delay"), "200", "default")
     check(db.execute("SHOW ALL")[0][:2], ("at_time_zone", "standard"), "SHOW ALL")
-    check(len(db.execute("SHOW ALL")), 34, "SHOW ALL rows")
+    check(len(db.execute("SHOW ALL")), 35, "SHOW ALL rows")
+    check(show(db, "spatial_delta_limit"), "64", "default point change capacity")
+    for limit in (0, 1, 512, 4096):
+        db.execute(f"SET spatial_delta_limit = {limit}")
+        check(show(db, "spatial_delta_limit"), str(limit), "point change capacity")
+    for limit in (-1, 4097):
+        fails(db, f"SET spatial_delta_limit = {limit}", "22023", dsadb)
+    check(show(db, "spatial_delta_limit"), "4096", "rejected limits leave capacity intact")
+    db.execute("RESET spatial_delta_limit")
     for value, text in (("off", "off"), ("'on'", "on"), ("false", "off"), ("1", "on"), ("no", "off"),
                         ("TRUE", "on"), ("\"off\"", "off")):
         db.execute("SET synchronous_commit = " + value)

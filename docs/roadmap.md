@@ -10,7 +10,9 @@ the current behavior, so programs do not change when a switch arrives.
 ## Local search and transactions
 
 The [hybrid search guide](hybrid-search.md) covers the exact reference
-workload, optional R-tree, statement counters and access-path benchmarks.
+workload, exact whole-partition aggregates and optional R-tree. Its
+[update benchmark](hybrid-search.md#measuring-reads-and-updates) measures
+probe memory and the first read after a batch of point changes.
 The [transaction guide](transactions.md) describes the checks against
 post-snapshot parent and child key changes. The [identity audit](identity.md)
 records the lifetime of row IDs, stream positions and store instances.
@@ -81,8 +83,11 @@ Persistent graph indexes, graph catalog binding and SQL/PGQ remain open.
 - **Finer foreign-key concurrency.** A parent replaced in a different
   slot or an intermediate matching child version can still require a
   retry. Measure contention before narrowing transaction guards further.
-- **Hybrid planning.** Calibrate source costs and memory use, add more
-  cross-engine reference workloads and measure larger write-heavy runs.
+- **Hybrid planning.** Calibrate source costs with sparse and clustered
+  hits, mixed reads and writes and multiple clients. Extend the SQLite
+  window comparisons to native text and geometry operators in other engines.
+  Measure the crossover between retaining changed points and rebuilding
+  the tree before considering any change to the default.
 
 ## Both sides of every trade-off
 
