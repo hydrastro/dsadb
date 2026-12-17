@@ -1,6 +1,5 @@
-/* Reference execution for U06 at 7ef7ea4. Two logical sessions, one handle.
- * This intentionally uses relational expansion. It never asserts that an
- * index, a native graph operator or a security policy has been executed. */
+/* Relational expansion over two sessions on one handle. The paired
+ * queries differ only by the two whole-partition window aggregates. */
 #include "db.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,7 +41,7 @@ static const char product_query[] =
     "AND EXISTS (SELECT 1 FROM suppliers r WHERE r.dst=i.supplier) "
     "ORDER BY v <-> '[0,0]', pid LIMIT 2";
 
-static void check_query(db_t *db, const char *phase, int view, int totals)
+static db_search_stats_t check_query(db_t *db, const char *phase, int view, int totals)
 {
     static const long result[3][2][4] = {
         {{2,200,1,200},{3,300,3,800}},
@@ -83,16 +82,107 @@ static void check_query(db_t *db, const char *phase, int view, int totals)
         exit(EXIT_FAILURE);
     }
     db_search_stats(s,&counters);
-    printf("  %s %s passed | range=%d text=%d spatial=%d redacted=%d\n",
-           phase,totals ? "totals" : "rank",counters.range_used,counters.text_used,counters.spatial_used,
-           counters.redacted);
     db_finalize(s);
+    return counters;
 }
 
 static void verify(db_t *db, const char *phase, int view)
 {
-    check_query(db,phase,view,0);
-    check_query(db,phase,view,1);
+    db_search_stats_t rank, totals;
+    rank = check_query(db,phase,view,0);
+    totals = check_query(db,phase,view,1);
+    if (rank.text_used != totals.text_used || rank.spatial_used != totals.spatial_used ||
+        rank.range_used != totals.range_used || rank.candidates != totals.candidates) {
+        fprintf(stderr,"%s: window changed the input access path or candidate count\n",phase);
+        exit(EXIT_FAILURE);
+    }
+}
+
+/* A prepared LIMIT and OFFSET must not truncate the input to the windows.
+ * On the same handle, alternate the switch and rebind a selective ceiling
+ * and a word with no hits. Reducing the ceiling leaves products 1 and 2. */
+static void rebind(db_t *db)
+{
+    static const char select_totals[] =
+        "SELECT pid, CAST(COUNT(*) OVER () AS INTEGER), CAST(SUM(cents) OVER () AS INTEGER) "
+        "FROM items i WHERE tenant=1 AND cents<=? AND to_tsvector('simple',body) @@ "
+        "to_tsquery('simple',?) AND ST_Intersects(site,ST_MakeEnvelope(0,0,10,10)) "
+        "AND EXISTS (SELECT 1 FROM suppliers r WHERE r.dst=i.supplier) "
+        "ORDER BY v <-> '[0,0]', pid LIMIT ? OFFSET ?";
+    static const int enabled[] = {0,1,1,1,0,1};
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_search_stats_t stats;
+    db_status_t status;
+    char sql[sizeof(suppliers)+sizeof(select_totals)];
+    int n, small, empty;
+    size_t i;
+    const char *word;
+    strcpy(sql,suppliers);
+    strcat(sql,select_totals);
+    check(db,db_prepare(db,sql,&s),"prepare totals");
+    for (n=0; n<6; ++n) {
+        small = n==2;
+        empty = n==3;
+        word = empty ? "unmatched" : "bike";
+        exec_sql(db,enabled[n] ? "SET hybrid_search=on" : "SET hybrid_search=off");
+        check(db,db_bind_integer(s,1,small ? 220 : 500),"price");
+        check(db,db_bind_text(s,2,word,strlen(word)),"word");
+        check(db,db_bind_integer(s,3,1),"limit");
+        check(db,db_bind_integer(s,4,1),"offset");
+        check(db,db_execute(s),"execute totals");
+        status = db_next(s,&b);
+        if (!empty) {
+            if (status!=DB_ROW || b->row_count!=1 || b->column_count!=3) exit(EXIT_FAILURE);
+            for (i=0; i<3; ++i)
+                if (b->columns[i].type!=DB_INTEGER || !b->columns[i].valid[0]) exit(EXIT_FAILURE);
+            if (b->columns[0].integers[0]!=(small ? 1 : 3) ||
+                b->columns[1].integers[0]!=(small ? 2 : 4) ||
+                b->columns[2].integers[0]!=(small ? 300 : 1000)) {
+                fprintf(stderr,"incomplete totals on rebind %d\n",n);
+                exit(EXIT_FAILURE);
+            }
+            status = db_next(s,&b);
+        }
+        if (status!=DB_DONE) exit(EXIT_FAILURE);
+        db_search_stats(s,&stats);
+        if ((!enabled[n] && (stats.text_used || stats.spatial_used)) ||
+            (enabled[n] && !small && !empty &&
+             (!stats.range_used || !stats.text_used || !stats.spatial_used))) {
+            fprintf(stderr,"unexpected access on rebind %d\n",n);
+            exit(EXIT_FAILURE);
+        }
+        db_reset(s);
+    }
+    db_finalize(s);
+}
+
+/* Mixed windows, running frames, expressions and volatile predicates stay
+ * on the prior plan. Test both optional paths with all indexes installed. */
+static void fallback(db_t *db)
+{
+    static const char *const expressions[] = {
+        "ROW_NUMBER() OVER (ORDER BY pid), COUNT(*) OVER ()",
+        "SUM(cents) OVER (ORDER BY pid ROWS UNBOUNDED PRECEDING)",
+        "SUM(cents + 1) OVER ()",
+        "COUNT(*) FILTER (WHERE tenant=1) OVER ()",
+        "COUNT(*) OVER ()"
+    };
+    static const char from[] =
+        " FROM items WHERE cents<=500 AND to_tsvector('simple',body) @@ "
+        "to_tsquery('simple','bike') AND ST_Intersects(site,ST_MakeEnvelope(0,0,10,10))";
+    db_stmt_t *s;
+    size_t i;
+    char sql[400];
+    for (i=0; i<sizeof(expressions)/sizeof(expressions[0]); ++i) {
+        sprintf(sql,"SELECT %s%s%s",expressions[i],from,i==4 ? " AND random()>=0" : "");
+        check(db,db_prepare(db,sql,&s),sql);
+        if (strstr(db_explain(s),"IF hybrid_search")) {
+            fprintf(stderr,"unexpected hybrid plan for %s\n",sql);
+            exit(EXIT_FAILURE);
+        }
+        db_finalize(s);
+    }
 }
 
 static void scenario(int indexed, int extra)
@@ -138,6 +228,10 @@ static void scenario(int indexed, int extra)
     }
     check(db,db_session_use(db,a),"use reader");
     exec_sql(db,indexed ? "SET hybrid_search=on" : "SET hybrid_search=off");
+    if (indexed && extra==8) {
+        rebind(db);
+        fallback(db);
+    }
     exec_sql(db,"BEGIN ISOLATION LEVEL REPEATABLE READ");
     verify(db,"reader before commit",0);
     check(db,db_session_use(db,b),"use writer");
@@ -167,5 +261,6 @@ int main(void)
         scenario(0,extra);
         scenario(1,extra);
     }
+    puts("Windowed hybrid search: 72 result checks, 6 rebinds and 5 fallbacks passed");
     return EXIT_SUCCESS;
 }

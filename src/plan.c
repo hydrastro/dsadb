@@ -3742,7 +3742,71 @@ static db_status_t plan_bitmap(db_stmt_t *s, db_expr_t *e)
     return DB_OK;
 }
 
-static void plan_index_range(db_stmt_t *s)
+/* A narrower candidate set may skip evaluating WHERE on a rejected row.
+ * Admit only the simple search predicates and supplier existence test in
+ * the first window path. In particular, do not move a probe ahead of a
+ * sequence, user function or arbitrary scalar expression. */
+static int window_search_filter(const db_expr_t *e, size_t depth)
+{
+    const db_expr_t *arg;
+    const db_stmt_t *q;
+    if (!e || depth > 64) return 0;
+    switch (e->op) {
+    case OP_LITERAL: case OP_PARAM: case OP_COLUMN: case OP_OUTER:
+        return 1;
+    case OP_AND: case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE:
+    case OP_IS_NULL: case OP_IS_NOT_NULL: case OP_BETWEEN:
+    case OP_TS_MATCH: case OP_TO_TSVECTOR: case OP_TO_TSQUERY: case OP_PLAINTO_TSQUERY:
+    case OP_ST_INTERSECTS: case OP_ST_WITHIN: case OP_ST_CONTAINS: case OP_ST_COVERS:
+    case OP_ST_COVEREDBY: case OP_ST_GEOMFROMTEXT: case OP_ST_MAKEENVELOPE:
+        break;
+    case OP_SUBQUERY:
+        if (e->value.u.query->kind != SOURCE_EXISTS) return 0;
+        q = e->value.u.query->query;
+        if (q->grouped || q->windowed || q->compound || ds_vec_size(&q->joins) ||
+            !window_search_filter(q->where, depth + 1)) return 0;
+        break;
+    default:
+        return 0;
+    }
+    for (arg = e->left; arg; arg = arg->next)
+        if (!window_search_filter(arg, depth + 1)) return 0;
+    return !e->right || window_search_filter(e->right, depth + 1);
+}
+
+/* Both adaptive probes produce complete slot sets. source_next rechecks
+ * WHERE before db_window_add, and only db_window_finish feeds the top-N
+ * heap. Do not rely on that contract for ordered or partial frames yet. */
+static int hybrid_input(db_stmt_t *s)
+{
+    const db_window_t *w;
+    const db_window_sort_t *sort;
+    const db_program_t *p;
+    size_t i;
+    if (s->grouped || ds_vec_size(&s->joins)) return 0;
+    if (!s->windowed) return 1;
+    if (s->kind != ST_SELECT || s->qualify || s->compound || s->distinct ||
+        !s->table || !ds_vec_size(&s->table->indexes) || !ds_vec_size(&s->windows) ||
+        !window_search_filter(s->where, 0)) return 0;
+    for (i = 0; i < ds_vec_size(&s->windows); i++) {
+        w = *(db_window_t **)ds_vec_at(&s->windows, i);
+        if (w->fn != WIN_AGGREGATE || (w->aggregate != AGG_COUNT && w->aggregate != AGG_SUM) ||
+            w->filter || w->start != BOUND_UNBOUNDED_PRECEDING ||
+            w->end != BOUND_UNBOUNDED_FOLLOWING || w->exclude != EXCLUDE_NO_OTHERS) return 0;
+        if (w->sort != DB_NONE) {
+            sort = *(db_window_sort_t **)ds_vec_at(&s->window_sorts, w->sort);
+            if (sort->keys != sort->partitions) return 0;
+        }
+    }
+    for (i = 0; i < ds_vec_size(&s->window_inputs); i++) {
+        p = ((db_window_input_t *)ds_vec_at(&s->window_inputs, i))->program;
+        if (DB_VSIZE(&p->code) != 1 || ((const db_instruction_t *)DB_VDATA(&p->code))->op != OP_COLUMN)
+            return 0;
+    }
+    return 1;
+}
+
+static void plan_index_range(db_stmt_t *s, int hybrid)
 {
     hidden_key_t keys[DB_MAX_COLUMNS];
     db_index_t *ix;
@@ -3782,8 +3846,7 @@ static void plan_index_range(db_stmt_t *s)
     if (s->range_index) {
         /* Only intersect conjuncts of one base relation. Both paths are
          * supersets. The ordinary predicate remains authoritative. */
-        if (!ds_vec_size(&s->joins) && !s->grouped && !s->windowed &&
-            !s->range_index_decides && reads_text_search(s->where, 0)) {
+        if (hybrid && !s->range_index_decides && reads_text_search(s->where, 0)) {
             for (i = 0; i < ds_vec_size(&s->table->indexes); i++) {
                 db_expr_t *match;
                 ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
@@ -3848,7 +3911,7 @@ static db_expr_t *spatial_window(db_stmt_t *s, db_expr_t *e, size_t col, const d
     return NULL;
 }
 
-static db_status_t plan_spatial(db_stmt_t *s)
+static db_status_t plan_spatial(db_stmt_t *s, int hybrid)
 {
     hidden_key_t keys[DB_MAX_COLUMNS];
     db_index_t *ix;
@@ -3856,8 +3919,8 @@ static db_status_t plan_spatial(db_stmt_t *s)
     size_t i, n;
     if (s->kind != ST_SELECT || !s->where || !s->table || s->table->disk || s->info || s->series ||
         s->left_derived || s->lookup || s->lookup_row_id || s->probe_list || s->probe_query ||
-        s->key_range || s->lower_id || s->upper_id || ds_vec_size(&s->joins) || s->index_probe ||
-        s->unique_probe || s->auto_value || s->bitmap_count || s->grouped || s->windowed ||
+        s->key_range || s->lower_id || s->upper_id || !hybrid || s->index_probe ||
+        s->unique_probe || s->auto_value || s->bitmap_count ||
         s->order_index || s->key_order_plan || s->left_width > DB_MAX_COLUMNS) return DB_OK;
     for (i = 0; i < ds_vec_size(&s->table->indexes); i++) {
         ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
@@ -5025,6 +5088,7 @@ db_status_t db_compile(db_stmt_t *s)
     db_program_t *program;
     db_status_t status;
     size_t i;
+    int hybrid;
     if (s->kind == ST_CALL) {
         s->plan = "CALL";
         return db_call_prepare(s);
@@ -5394,7 +5458,8 @@ db_status_t db_compile(db_stmt_t *s)
         if (status != DB_OK) return status;
     }
     plan_key_range(s, 1);
-    plan_index_range(s);
+    hybrid = hybrid_input(s);
+    plan_index_range(s, hybrid);
     /* No other access: a disjunction over indexes, a bitmap OR. */
     if (s->table && !s->table->disk && !s->info && !s->series && !s->lookup && !s->probe_list &&
         !s->probe_query && !s->key_range && !s->index_probe && !s->unique_probe && !s->range_index &&
@@ -5403,7 +5468,7 @@ db_status_t db_compile(db_stmt_t *s)
         status = plan_bitmap(s, s->where);
         if (status != DB_OK) return status;
     }
-    status = plan_spatial(s);
+    status = plan_spatial(s, hybrid);
     if (status != DB_OK) return status;
     if (s->range_index && s->range_lower && !is_bound_value(s->range_lower))
         status = program_new(s, s->range_lower, &s->range_lower_program, 0, 0);
