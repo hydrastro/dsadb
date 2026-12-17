@@ -98,6 +98,25 @@ $(BUILD_DIR)/test-kv: tests/kv.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
+$(BUILD_DIR)/test-window-hybrid: tests/hybrid/sessions.c $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
+$(BUILD_DIR)/hybrid-oracle: tests/hybrid/oracle.c | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(LDFLAGS) -o $@ $<
+
+.PHONY: test-hybrid-reference test-window-hybrid
+test-hybrid-reference: $(BUILD_DIR)/hybrid-oracle $(BUILD_DIR)/dsadb
+	./$(BUILD_DIR)/hybrid-oracle > $(BUILD_DIR)/hybrid-oracle.tsv
+	diff -u tests/hybrid/expected.tsv $(BUILD_DIR)/hybrid-oracle.tsv
+	./$(BUILD_DIR)/dsadb < tests/hybrid/reference.sql > $(BUILD_DIR)/hybrid-reference.out
+	sed '/^OK [0-9][0-9]*$$/d' $(BUILD_DIR)/hybrid-reference.out > $(BUILD_DIR)/hybrid-reference.tsv
+	diff -u tests/hybrid/expected.tsv $(BUILD_DIR)/hybrid-reference.tsv
+
+test-window-hybrid: $(BUILD_DIR)/test-window-hybrid
+	./$(BUILD_DIR)/test-window-hybrid
+	DSADB_EVICT_TORTURE=1 ./$(BUILD_DIR)/test-window-hybrid
+
 $(BUILD_DIR)/test-sort-io: tests/sort_io.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -Wl,--wrap=tmpfile,--wrap=setvbuf,--wrap=fputc,--wrap=fwrite,--wrap=fgetc,--wrap=fread,--wrap=fflush,--wrap=fseek \
@@ -213,7 +232,7 @@ check-headers: | $(BUILD_DIR)
 .PHONY: embedded test-embedded
 embedded: $(BUILD_DIR)/libdsadb.a $(BUILD_DIR)/embedded check-headers
 
-test-embedded: embedded test-postings $(BUILD_DIR)/test-db $(BUILD_DIR)/test-kv $(BUILD_DIR)/test-graph-partition $(BUILD_DIR)/test-graph-routes $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash
+test-embedded: embedded test-postings test-window-hybrid $(BUILD_DIR)/test-db $(BUILD_DIR)/test-kv $(BUILD_DIR)/test-graph-partition $(BUILD_DIR)/test-graph-routes $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash
 	./$(BUILD_DIR)/test-db
 	./$(BUILD_DIR)/test-kv
 	./$(BUILD_DIR)/test-graph-partition
@@ -224,7 +243,7 @@ test-embedded: embedded test-postings $(BUILD_DIR)/test-db $(BUILD_DIR)/test-kv 
 	./$(BUILD_DIR)/test-wal-crash
 	./$(BUILD_DIR)/embedded
 
-test: all test-embedded $(BUILD_DIR)/test-sqlcli
+test: all test-embedded test-hybrid-reference $(BUILD_DIR)/test-sqlcli
 	./$(BUILD_DIR)/test-sqlcli
 	./$(BUILD_DIR)/dsadb < examples/demo.sql
 
@@ -366,7 +385,7 @@ demo-graph-risk: $(PYTHON_MODULE)
 	@echo "Open $(BUILD_DIR)/graph-risk-demo.html"
 
 .PHONY: bench-hybrid test-hybrid
-test-hybrid: $(PYTHON_MODULE) $(BUILD_DIR)/libdsadb.so
+test-hybrid: test-window-hybrid test-hybrid-reference $(PYTHON_MODULE) $(BUILD_DIR)/libdsadb.so
 	$(PYTHON) tests/hybrid.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/snapshot_fk.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/snapshot_search.py $(abspath $(BUILD_DIR)/libdsadb.so)

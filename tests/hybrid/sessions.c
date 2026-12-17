@@ -1,0 +1,171 @@
+/* Reference execution for U06 at 7ef7ea4. Two logical sessions, one handle.
+ * This intentionally uses relational expansion. It never asserts that an
+ * index, a native graph operator or a security policy has been executed. */
+#include "db.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void check(db_t *db, db_status_t status, const char *action)
+{
+    if (status != DB_OK) {
+        fprintf(stderr, "%s: %s (%s)\n", action, db_status_name(status),
+                db_last_error(db)->message);
+        exit(EXIT_FAILURE);
+    }
+}
+
+static db_stmt_t *run(db_t *db, const char *sql)
+{
+    db_stmt_t *s = NULL;
+    check(db, db_prepare(db, sql, &s), sql);
+    check(db, db_execute(s), sql);
+    return s;
+}
+
+static void exec_sql(db_t *db, const char *sql)
+{
+    db_finalize(run(db, sql));
+}
+
+static const char suppliers[] =
+    "WITH allowed AS (SELECT src,dst FROM route WHERE permitted=1), "
+    "suppliers AS (SELECT dst FROM allowed WHERE src=1 UNION ALL "
+    "SELECT b.dst FROM allowed a JOIN allowed b ON a.dst=b.src WHERE a.src=1) ";
+static const char columns[] = "SELECT pid, cents";
+static const char windows[] =
+    ", CAST(COUNT(*) OVER (PARTITION BY region) AS INTEGER), "
+    "CAST(SUM(cents) OVER (PARTITION BY region) AS INTEGER)";
+static const char product_query[] =
+    " FROM items i WHERE tenant=1 AND cents<=500 AND to_tsvector('simple',body) @@ "
+    "to_tsquery('simple','bike') AND ST_Intersects(site,ST_MakeEnvelope(0,0,10,10)) "
+    "AND EXISTS (SELECT 1 FROM suppliers r WHERE r.dst=i.supplier) "
+    "ORDER BY v <-> '[0,0]', pid LIMIT 2";
+
+static void check_query(db_t *db, const char *phase, int view, int totals)
+{
+    static const long result[3][2][4] = {
+        {{2,200,1,200},{3,300,3,800}},
+        {{1,105,3,805},{2,200,1,200}},
+        {{3,300,3,800},{4,400,3,800}}
+    };
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_status_t st;
+    db_search_stats_t counters;
+    size_t i, j;
+    char query[sizeof(suppliers)+sizeof(columns)+sizeof(windows)+sizeof(product_query)];
+    size_t width = totals ? 4 : 2;
+    int pos = 0;
+    strcpy(query,suppliers);
+    strcat(query,columns);
+    if (totals) strcat(query,windows);
+    strcat(query,product_query);
+    s = run(db, query);
+    while ((st=db_next(s,&b)) == DB_ROW) {
+        if (b->column_count != width) exit(EXIT_FAILURE);
+        for (i=0; i<b->row_count; ++i) {
+            for (j=0; j<width; ++j) {
+                const db_vector_t *c = &b->columns[j];
+                if (pos>=2 || c->type!=DB_INTEGER || !c->valid[i] ||
+                    c->integers[i]!=result[view][pos][j]) {
+                    fprintf(stderr,"%s: mismatch at row %d column %lu\n",
+                            phase,pos+1,(unsigned long)j+1);
+                    exit(EXIT_FAILURE);
+                }
+            }
+            ++pos;
+        }
+    }
+    if (st != DB_DONE) check(db,st,phase);
+    if (pos != 2) {
+        fprintf(stderr,"%s: got %d rows, expected 2\n", phase,pos);
+        exit(EXIT_FAILURE);
+    }
+    db_search_stats(s,&counters);
+    printf("  %s %s passed | range=%d text=%d spatial=%d redacted=%d\n",
+           phase,totals ? "totals" : "rank",counters.range_used,counters.text_used,counters.spatial_used,
+           counters.redacted);
+    db_finalize(s);
+}
+
+static void verify(db_t *db, const char *phase, int view)
+{
+    check_query(db,phase,view,0);
+    check_query(db,phase,view,1);
+}
+
+static void scenario(int indexed, int extra)
+{
+    db_t *db;
+    db_session_t *a, *b;
+    int i;
+    char sql[160];
+    printf("%s, initial price-range count %d\n",
+           indexed ? "Indexed schema, hybrid_search on" : "Plain schema, hybrid_search off",
+           9+extra);
+    if (db_open(NULL,&db)!=DB_OK) exit(EXIT_FAILURE);
+    check(db,db_session_new(db,&a),"reader");
+    check(db,db_session_new(db,&b),"writer");
+    check(db,db_session_use(db,b),"use writer");
+    exec_sql(db,indexed ? "SET hybrid_search=on" : "SET hybrid_search=off");
+    exec_sql(db,"CREATE TABLE route(src INTEGER,dst INTEGER,permitted INTEGER)");
+    exec_sql(db,"INSERT INTO route VALUES(1,2,1),(1,2,1),(2,3,1),(1,4,1),"
+                "(4,3,1),(3,7,1),(1,8,0)");
+    exec_sql(db,"CREATE TABLE items(pid INTEGER PRIMARY KEY,tenant INTEGER,"
+                "supplier INTEGER,region INTEGER,cents INTEGER,body TEXT,site TEXT,v VECTOR(2))");
+    exec_sql(db,"INSERT INTO items VALUES"
+                "(1,1,2,1,100,'bike','POINT(5 4)','[3,0]'),"
+                "(2,1,3,2,200,'bike','POINT(0 0)','[1,0]'),"
+                "(3,1,4,1,300,'bike','POINT(10 10)','[0,2]'),"
+                "(4,1,2,1,400,'bike','POINT(1 1)','[2,0]'),"
+                "(5,2,2,1,100,'bike','POINT(1 1)','[0,0]'),"
+                "(7,1,7,1,100,'bike','POINT(1 1)','[0,0]'),"
+                "(8,1,8,1,100,'bike','POINT(1 1)','[0,0]')");
+    exec_sql(db,"INSERT INTO items VALUES"
+                "(9,1,2,1,100,'car','POINT(1 1)','[0,0]'),"
+                "(10,1,2,1,100,'bike','POINT(11 1)','[0,0]'),"
+                "(11,1,2,1,501,'bike','POINT(1 1)','[0,0]')");
+    /* Add nonmatching rows. Keep result rows fixed across the threshold. */
+    for (i=0; i<extra; ++i) {
+        sprintf(sql,"INSERT INTO items VALUES(%d,1,2,1,120,'car','POINT(1 1)','[0,0]')",20+i);
+        exec_sql(db,sql);
+    }
+    if (indexed) {
+        exec_sql(db,"CREATE INDEX price ON items(cents)");
+        exec_sql(db,"CREATE INDEX terms ON items USING gin(to_tsvector('simple',body))");
+        exec_sql(db,"CREATE INDEX geo ON items USING rtree(site)");
+    }
+    check(db,db_session_use(db,a),"use reader");
+    exec_sql(db,indexed ? "SET hybrid_search=on" : "SET hybrid_search=off");
+    exec_sql(db,"BEGIN ISOLATION LEVEL REPEATABLE READ");
+    verify(db,"reader before commit",0);
+    check(db,db_session_use(db,b),"use writer");
+    exec_sql(db,"BEGIN");
+    exec_sql(db,"UPDATE items SET cents=105,v='[0,0]' WHERE pid=1");
+    exec_sql(db,"COMMIT");
+    verify(db,"writer after commit",1);
+    check(db,db_session_use(db,a),"use reader");
+    verify(db,"reader after other commit",0);
+    exec_sql(db,"SAVEPOINT mark_a");
+    exec_sql(db,"DELETE FROM items WHERE pid=2");
+    verify(db,"read own delete",2);
+    exec_sql(db,"ROLLBACK TO SAVEPOINT mark_a");
+    verify(db,"after rollback to savepoint",0);
+    exec_sql(db,"COMMIT");
+    verify(db,"next snapshot",1);
+    check(db,db_session_use(db,NULL),"release");
+    check(db,db_session_free(db,a),"free reader");
+    check(db,db_session_free(db,b),"free writer");
+    if (db_close(db)!=DB_OK) exit(EXIT_FAILURE);
+}
+
+int main(void)
+{
+    int extra;
+    for (extra=6; extra<=8; ++extra) {
+        scenario(0,extra);
+        scenario(1,extra);
+    }
+    return EXIT_SUCCESS;
+}
