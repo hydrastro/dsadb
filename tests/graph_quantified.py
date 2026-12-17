@@ -1,0 +1,181 @@
+"""Quantified GRAPH_TABLE edges, -[e IS l]->{m,n}: every walk of m to n
+edges, one row each, against an independent walk counter. Random
+multigraphs with cycles, self-loops and parallel edges; row policies that
+hide vertices and edges anywhere on a path; privileges; prepared
+statements across writes; and the errors."""
+import collections
+import importlib.util
+import random
+import sys
+
+spec = importlib.util.spec_from_file_location('dsadb', sys.argv[1])
+dsadb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(dsadb)
+checks = 0
+
+GRAPH = """CREATE PROPERTY GRAPH net
+    VERTEX TABLES (city KEY (id) LABEL place PROPERTIES (name))
+    EDGE TABLES (road KEY (id) SOURCE KEY (a) REFERENCES city (id)
+                 DESTINATION KEY (b) REFERENCES city (id) LABEL road)"""
+
+
+def pattern(m, n, columns="x.id AS s, y.id AS t"):
+    q = '{%d}' % m if m == n else '{%d,%d}' % (m, n)
+    return ("SELECT s, t FROM GRAPH_TABLE(net MATCH (x IS place)-[r IS road]->%s(y IS place) "
+            "COLUMNS (%s)) g ORDER BY s, t" % (q, columns))
+
+
+def walks(vertices, edges, m, n):
+    """(s, t) once per walk of m..n edges whose every vertex and edge is visible."""
+    out = collections.Counter()
+    by_source = collections.defaultdict(list)
+    for e, a, b in edges:
+        if a in vertices and b in vertices:
+            by_source[a].append(b)
+    frontier = collections.Counter({(v, v): 1 for v in vertices})
+    for hop in range(1, n + 1):
+        nxt = collections.Counter()
+        for (s, v), count in frontier.items():
+            for w in by_source.get(v, ()):
+                nxt[(s, w)] += count
+        frontier = nxt
+        if hop >= m:
+            out.update(frontier)
+    return sorted(pair for pair, count in out.items() for _ in range(count))
+
+
+def check(got, want, label):
+    global checks
+    if got != want:
+        raise AssertionError((label, got[:12], want[:12], len(got), len(want)))
+    checks += 1
+
+
+def failure(db, sql, state):
+    global checks
+    try:
+        db.execute(sql)
+    except dsadb.Error as e:
+        assert e.sqlstate == state, (sql, e.sqlstate, e)
+        checks += 1
+        return
+    raise AssertionError('accepted: ' + sql)
+
+
+def build(db, vertices, edges):
+    db.execute("CREATE TABLE city (id INTEGER PRIMARY KEY, name TEXT)")
+    db.execute("CREATE TABLE road (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)")
+    for v in vertices:
+        db.execute("INSERT INTO city VALUES (?, ?)", (v, 'c%d' % v))
+    for e in edges:
+        db.execute("INSERT INTO road VALUES (?, ?, ?)", e)
+    db.execute(GRAPH)
+
+
+def randomized(seed):
+    rng = random.Random(seed)
+    for trial in range(12):
+        nv = rng.randint(1, 9)
+        vertices = set(range(1, nv + 1))
+        edges = []
+        for e in range(rng.randint(0, 18)):
+            a = rng.randint(1, nv + 1)   # nv + 1 is a dangling endpoint
+            b = rng.randint(1, nv + 1) if rng.random() < 0.8 else a
+            edges.append((100 + e, a, b))
+        with dsadb.connect() as db:
+            build(db, vertices, edges)
+            for m, n in ((1, 1), (1, 2), (2, 2), (1, 3), (2, 4), (3, 3)):
+                check(db.execute(pattern(m, n)), walks(vertices, edges, m, n), (seed, trial, m, n))
+            # A prepared statement sees later writes.
+            stmt = pattern(1, 3)
+            db.execute(stmt)
+            extra = (900, rng.randint(1, nv), rng.randint(1, nv))
+            db.execute("INSERT INTO road VALUES (?, ?, ?)", extra)
+            check(db.execute(stmt), walks(vertices, edges + [extra], 1, 3), (seed, trial, 'after insert'))
+            db.execute("BEGIN")
+            db.execute("DELETE FROM city WHERE id = 1")
+            check(db.execute(stmt), walks(vertices - {1}, edges + [extra], 1, 3), (seed, trial, 'own delete'))
+            db.execute("ROLLBACK")
+            check(db.execute(stmt), walks(vertices, edges + [extra], 1, 3), (seed, trial, 'rolled back'))
+
+
+def eight_hops():
+    vertices = set(range(1, 10))
+    edges = [(100 + i, i, i + 1) for i in range(1, 9)]
+    with dsadb.connect() as db:
+        build(db, vertices, edges)
+        check(db.execute(pattern(8, 8)), [(1, 9)], 'eight hops')
+        check(db.execute(pattern(1, 8)), walks(vertices, edges, 1, 8), 'one to eight')
+
+
+def policies():
+    vertices = set(range(1, 7))
+    edges = [(10, 1, 2), (11, 2, 3), (12, 3, 4), (13, 1, 3), (14, 2, 3), (15, 4, 5), (16, 5, 6), (17, 3, 3)]
+    with dsadb.connect() as db:
+        build(db, vertices, edges)
+        db.execute("CREATE ROLE reader")
+        for sql in ("GRANT SELECT ON city TO reader", "GRANT SELECT ON road TO reader",
+                    "ALTER TABLE city ENABLE ROW LEVEL SECURITY", "ALTER TABLE road ENABLE ROW LEVEL SECURITY",
+                    "CREATE POLICY city_public ON city USING (id <> 3)",
+                    "CREATE POLICY road_public ON road USING (id <> 15)"):
+            db.execute(sql)
+        db.execute("SET SESSION AUTHORIZATION reader")
+        # City 3 hidden: no walk passes through it, as start, middle or end.
+        visible = [e for e in edges if e[0] != 15]
+        check(db.execute(pattern(1, 4)), walks(vertices - {3}, visible, 1, 4), 'hidden vertex and edge')
+        check(db.execute(pattern(1, 2, "x.name AS s, y.name AS t")),
+              sorted(('c%d' % s, 'c%d' % t) for s, t in walks(vertices - {3}, visible, 1, 2)), 'properties')
+        db.execute("SET SESSION AUTHORIZATION DEFAULT")
+        check(db.execute(pattern(1, 4)), walks(vertices, edges, 1, 4), 'owner sees all')
+        db.execute("REVOKE SELECT ON road FROM reader")
+        db.execute("SET SESSION AUTHORIZATION reader")
+        failure(db, pattern(1, 2), '42501')
+        db.execute("SET SESSION AUTHORIZATION DEFAULT")
+
+
+def supplier_within_two_hops():
+    """The planner's destination query, in part: rows reachable from a
+    supplier within two hops, filtered together with other predicates."""
+    with dsadb.connect() as db:
+        db.execute("CREATE TABLE node (id INTEGER PRIMARY KEY, kind TEXT, cents INTEGER)")
+        db.execute("CREATE TABLE link (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)")
+        db.execute("INSERT INTO node VALUES (1,'supplier',0),(2,'depot',0),(3,'product',900),"
+                   "(4,'product',150),(5,'product',120),(6,'depot',0)")
+        db.execute("INSERT INTO link VALUES (1,1,2),(2,2,3),(3,2,4),(4,6,5),(5,1,4)")
+        db.execute("""CREATE PROPERTY GRAPH supply VERTEX TABLES (node KEY (id) LABEL n)
+            EDGE TABLES (link KEY (id) SOURCE KEY (a) REFERENCES node (id)
+                         DESTINATION KEY (b) REFERENCES node (id) LABEL ships)""")
+        got = db.execute("""SELECT p.id FROM node p
+            WHERE p.kind = 'product' AND p.cents <= 500 AND EXISTS (
+              SELECT 1 FROM GRAPH_TABLE(supply MATCH (s IS n)-[l IS ships]->{1,2}(t IS n)
+                                         COLUMNS (s.id AS s, t.id AS t)) g
+              WHERE g.s = 1 AND g.t = p.id)
+            ORDER BY p.id""")
+        check(got, [(4,)], 'within two hops')
+
+
+def errors():
+    with dsadb.connect() as db:
+        build(db, {1, 2}, [(10, 1, 2)])
+        for bad in ('{0,2}', '{3,2}', '{1,9}', '{0}'):
+            failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH (x IS place)-[r IS road]->%s(y IS place) "
+                        "COLUMNS (x.id AS s)) g" % bad, '22023')
+        failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH (x IS place)-[r IS road]->{1,2}(y IS place) "
+                    "COLUMNS (r.id AS e)) g", '0A000')
+        db.execute("CREATE TABLE person (id INTEGER PRIMARY KEY)")
+        db.execute("CREATE TABLE lives (id INTEGER PRIMARY KEY, p INTEGER, c INTEGER)")
+        db.execute("""CREATE PROPERTY GRAPH home VERTEX TABLES (person KEY (id) LABEL who, city KEY (id) LABEL town)
+            EDGE TABLES (lives KEY (id) SOURCE KEY (p) REFERENCES person (id)
+                         DESTINATION KEY (c) REFERENCES city (id) LABEL lives_in)""")
+        failure(db, "SELECT * FROM GRAPH_TABLE(home MATCH (x IS who)-[r IS lives_in]->{1,2}(y IS town) "
+                    "COLUMNS (x.id AS s)) g", '0A000')
+        check(db.execute("SELECT * FROM GRAPH_TABLE(home MATCH (x IS who)-[r IS lives_in]->{1}(y IS town) "
+                         "COLUMNS (x.id AS s)) g"), [], 'one hop between two tables')
+
+
+randomized(2026)
+eight_hops()
+policies()
+supplier_within_two_hops()
+errors()
+print("quantified GRAPH_TABLE: %d checks passed" % checks)

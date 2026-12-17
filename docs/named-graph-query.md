@@ -84,10 +84,48 @@ rebound under a different SQL search path.
 
 All three labels and every projection's `AS` alias are required in this
 slice. Projections may name keys and explicitly declared properties.
-Undirected or multi-hop patterns, computed properties,
+Undirected patterns, computed properties,
 and use in stored views or routines are outside this slice. This is
 not full SQL/PGQ or standalone GQL conformance. Run
 `make test-graph-table` for join-oracle, role and catalog regressions.
+
+### Paths of several edges
+
+A quantifier after the arrow, `{n}` or `{m,n}` with 1 ≤ m ≤ n ≤ 8, matches
+every path of m to n such edges. Each path is one row, counted as SQL/PGQ
+counts walks: a vertex or an edge may repeat, and parallel edges give
+separate paths. The edge's source and destination must be the same vertex
+table, since each intermediate vertex is both.
+
+```sql
+CREATE TABLE city (id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE road (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);
+INSERT INTO city VALUES (1, 'A'), (2, 'B'), (3, 'C');
+INSERT INTO road VALUES (10, 1, 2), (11, 2, 3), (12, 1, 3);
+CREATE PROPERTY GRAPH net
+  VERTEX TABLES (city KEY (id) LABEL place PROPERTIES (name))
+  EDGE TABLES (road KEY (id) SOURCE KEY (a) REFERENCES city (id)
+               DESTINATION KEY (b) REFERENCES city (id) LABEL road);
+
+-- Cities reachable from A within two roads, and in how many ways.
+SELECT g.to_name, COUNT(*) AS paths
+FROM GRAPH_TABLE(net MATCH (x IS place)-[r IS road]->{1,2}(y IS place)
+                 COLUMNS (x.name AS from_name, y.name AS to_name)) g
+WHERE g.from_name = 'A'
+GROUP BY g.to_name ORDER BY g.to_name;   -- B 1, C 2
+```
+
+Each length becomes a chain of inner joins over the vertex and edge
+tables, and the lengths are combined with UNION ALL. Every vertex on a
+path, its ends and those between, and every edge must be visible to the
+caller: row policies and privileges apply at each step, inside the
+caller's snapshot and transaction. The edge variable names a group of
+edges under a quantifier, so COLUMNS may name only the end vertices. The
+number of rows is the number of paths, which grows quickly on dense or
+cyclic graphs; use `EXISTS` or `DISTINCT` when only reachability matters.
+`make test-graph-table` compares random multigraphs with cycles,
+self-loops, parallel and dangling edges against an independent walk
+counter, with policies hiding vertices and edges along paths.
 
 ### Declared properties
 

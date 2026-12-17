@@ -9,7 +9,8 @@ enum token_kind {
     TK_STAR, TK_SLASH, TK_PERCENT, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE, TK_LBRACKET, TK_RBRACKET,
     TK_COLON, TK_AT, TK_ATAT,
     TK_TILDE, TK_TILDE_STAR, TK_NOT_TILDE, TK_NOT_TILDE_STAR,   /* ~ ~* !~ !~* */
-    TK_L2, TK_SPACESHIP, TK_NEG_IP, TK_L1   /* <-> <=> <#> <+> */
+    TK_L2, TK_SPACESHIP, TK_NEG_IP, TK_L1,  /* <-> <=> <#> <+> */
+    TK_LBRACE, TK_RBRACE                    /* { }, path quantifiers */
 };
 
 /* Oracle's hierarchical query clauses, found ahead of the select list:
@@ -125,7 +126,8 @@ typedef struct parser {
     db_stmt_t *merge_target;       /* MERGE's statement while its WHEN clauses parse. */
     struct srf_item *srf;          /* The select list being read takes a set-returning call. */
     const char *rls_skip;          /* A row security policy's own query: its table read whole. */
-    const graph_scan_t *graph_scans; /* Three exact FROM offsets, only in generated GRAPH_TABLE SQL. */
+    const graph_scan_t *graph_scans; /* Exact FROM offsets, only in generated GRAPH_TABLE SQL. */
+    size_t graph_scan_count;
 } parser_t;
 
 /* SELECT DISTINCT ON (expressions): the query's statement and the
@@ -553,6 +555,8 @@ static void advance(parser_t *p)
         case ')': p->token = TK_RPAREN; break;
         case '[': p->token = TK_LBRACKET; break;
         case ']': p->token = TK_RBRACKET; break;
+        case '{': p->token = TK_LBRACE; break;
+        case '}': p->token = TK_RBRACE; break;
         case ',': p->token = TK_COMMA; break;
         case ';': p->token = TK_SEMI; break;
         case ':': p->token = TK_COLON; break;
@@ -11685,7 +11689,7 @@ static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **sou
         p->stmt->db->resolved_names++;
         if (!p->rls_skip || strcmp(p->rls_skip, name)) {
             scan = NULL;
-            if (p->graph_scans) for (i = 0; i < 3; i++)
+            if (p->graph_scans) for (i = 0; i < p->graph_scan_count; i++)
                 if (p->graph_scans[i].start == start) scan = &p->graph_scans[i];
             *source = policy_source(p, name, scan);
         }
@@ -11983,21 +11987,29 @@ static void graph_match_from(db_sql_text_t *b, graph_scan_t *scan, const char *t
     db_sql_put(b, alias);
 }
 
-/* Restricted graph table: one directed, labeled edge and a projection of
- * bound keys and explicitly declared simple properties. All data reads are ordinary SQL: the
- * generated inner joins recheck both visible endpoints and the edge. */
+/* Most edges a quantified pattern's path may have: {m,n} needs n <= this. */
+#define GRAPH_HOP_LIMIT 8
+
+/* Restricted graph table: one directed, labeled edge, optionally
+ * quantified {m,n} for paths of m to n such edges, and a projection of
+ * bound keys and explicitly declared simple properties. All data reads
+ * are ordinary SQL: each path length is a chain of inner joins that
+ * rechecks every visible vertex and edge, and the lengths are combined
+ * with UNION ALL, one row per path (walk), as SQL/PGQ counts them. */
 static db_derived_t *graph_table_source(parser_t *p, char **alias)
 {
-    static const char *const sql_alias[] = {"gv0", "ge", "gv1"};
+    static const char *const sql_alias[] = {"gv0", "ge1", "gv1"};
     db_graph_match_t *m;
     db_named_graph_edge_t *edge;
     db_derived_t *d;
     db_sql_text_t b;
     parser_t q;
-    graph_scan_t scans[3];
+    graph_scan_t *scans, *scan;
     char *vars[3], *names[DB_MAX_COLUMNS], *fields[DB_MAX_COLUMNS], *vars_out[DB_MAX_COLUMNS], *text;
-    const char *keys[3], *labels[3], *columns[DB_MAX_COLUMNS];
-    size_t n, aliases, i, j, nf, field_idx[DB_MAX_COLUMNS];
+    char prev[16], here[16];
+    const char *keys[3], *labels[3], *columns[DB_MAX_COLUMNS], *prev_key;
+    size_t n, aliases, i, j, nf, field_idx[DB_MAX_COLUMNS], lo, hi, hop, count, k;
+    int quantified;
     unsigned char slots[DB_MAX_COLUMNS];
     if (p->stmt->db->defining || p->stmt->db->scope_set || p->in_function) {
         parse_fail(p, DB_SYNTAX, "GRAPH_TABLE is unsupported in stored definitions");
@@ -12016,6 +12028,31 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
     graph_pattern_item(p, TK_LBRACKET, TK_RBRACKET, vars + 1, &m->edge_label);
     expect(p, TK_MINUS);
     expect(p, TK_GT);
+    /* {n} or {m,n}: every path of m to n such edges. */
+    lo = hi = 1;
+    quantified = p->status == DB_OK && p->token == TK_LBRACE;
+    if (quantified) {
+        advance(p);
+        if (p->status == DB_OK && p->token != TK_NUMBER) parse_fail(p, DB_SYNTAX, "expected a path length");
+        if (p->status != DB_OK) return NULL;
+        lo = hi = (size_t)p->number;
+        advance(p);
+        if (p->status == DB_OK && p->token == TK_COMMA) {
+            advance(p);
+            if (p->status == DB_OK && p->token != TK_NUMBER)
+                parse_fail(p, DB_SYNTAX, "a quantified edge needs an upper bound");
+            if (p->status != DB_OK) return NULL;
+            hi = (size_t)p->number;
+            advance(p);
+        }
+        expect(p, TK_RBRACE);
+        if (p->status != DB_OK) return NULL;
+        if (lo < 1 || hi < lo || hi > GRAPH_HOP_LIMIT) {
+            p->status = db_fail_state(p->stmt->db, "22023", DB_LIMIT, m->offset,
+                                      "a quantified edge takes {m,n} with 1 <= m <= n <= 8");
+            return NULL;
+        }
+    }
     graph_pattern_item(p, TK_LPAREN, TK_RPAREN, vars + 2, &m->dst_label);
     expect_keyword(p, "columns");
     expect(p, TK_LPAREN);
@@ -12049,12 +12086,24 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
     keys[0] = edge->src_id;
     keys[1] = edge->edge_id;
     keys[2] = edge->dst_id;
+    /* A path of several edges passes through vertices that must be both
+     * an edge's destination and the next edge's source. */
+    if (hi > 1 && (strcmp(edge->src_table, edge->dst_table) || strcmp(edge->src_id, edge->dst_id))) {
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m->offset,
+                                  "a path of several edges needs the edge's source and destination in one vertex table");
+        return NULL;
+    }
     nf = 0;
     for (i = 0; i < n; i++) {
         for (j = 0; j < 3 && strcmp(vars_out[i], vars[j]); j++) {}
         if (j == 3) {
             p->status = db_fail_state(p->stmt->db, "42703", DB_NOT_FOUND, m->offset,
                                       "unknown GRAPH_TABLE pattern variable");
+            return NULL;
+        }
+        if (quantified && j == 1) {
+            p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m->offset,
+                                      "an edge variable under a quantifier names a group of edges and cannot be projected");
             return NULL;
         }
         slots[i] = (unsigned char)j;
@@ -12082,36 +12131,64 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
         if (p->status != DB_OK) return NULL;
         for (j = 0; j < nf; j++) columns[field_idx[j]] = m->fields[j].column;
     }
-    memset(scans, 0, sizeof(scans));
-    for (i = 0; i < 3; i++) graph_scan_add(p, &scans[i], keys[i]);
-    graph_scan_add(p, &scans[1], edge->edge_src);
-    graph_scan_add(p, &scans[1], edge->edge_dst);
-    for (i = 0; i < n; i++) graph_scan_add(p, &scans[slots[i]], columns[i]);
-    if (p->status != DB_OK) return NULL;
+    /* One scan per relation of every chain: 2h + 1 for a path of h edges. */
+    for (count = 0, hop = lo; hop <= hi; hop++) count += 2 * hop + 1;
+    scans = (graph_scan_t *)db_arena_alloc(p->stmt, count * sizeof(*scans));
+    if (!scans) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    memset(scans, 0, count * sizeof(*scans));
     memset(&b, 0, sizeof(b));
     b.db = p->stmt->db;
-    db_sql_put(&b, "(SELECT ");
-    for (i = 0; i < n; i++) {
-        if (i) db_sql_put(&b, ", ");
-        graph_match_key(&b, sql_alias[slots[i]], columns[i]);
-        db_sql_put(&b, " AS ");
-        db_sql_quoted(&b, names[i], '"');
+    db_sql_put(&b, "(");
+    for (k = 0, hop = lo; hop <= hi && p->status == DB_OK; hop++) {
+        if (hop > lo) db_sql_put(&b, " UNION ALL ");
+        db_sql_put(&b, "SELECT ");
+        for (i = 0; i < n; i++) {
+            if (i) db_sql_put(&b, ", ");
+            graph_match_key(&b, sql_alias[slots[i]], columns[i]);
+            db_sql_put(&b, " AS ");
+            db_sql_quoted(&b, names[i], '"');
+        }
+        db_sql_put(&b, " FROM ");
+        scan = &scans[k++];
+        graph_scan_add(p, scan, keys[0]);
+        for (i = 0; i < n; i++) if (slots[i] == 0) graph_scan_add(p, scan, columns[i]);
+        graph_match_from(&b, scan, edge->src_table, sql_alias[0]);
+        strcpy(prev, sql_alias[0]);
+        prev_key = edge->src_id;
+        for (j = 1; j <= hop; j++) {
+            sprintf(here, "ge%lu", (unsigned long)j);
+            scan = &scans[k++];
+            graph_scan_add(p, scan, keys[1]);
+            graph_scan_add(p, scan, edge->edge_src);
+            graph_scan_add(p, scan, edge->edge_dst);
+            for (i = 0; i < n; i++) if (slots[i] == 1) graph_scan_add(p, scan, columns[i]);
+            db_sql_put(&b, " JOIN ");
+            graph_match_from(&b, scan, edge->edge_table, here);
+            db_sql_put(&b, " ON ");
+            graph_match_key(&b, prev, prev_key);
+            db_sql_put(&b, " = ");
+            graph_match_key(&b, here, edge->edge_src);
+            scan = &scans[k++];
+            graph_scan_add(p, scan, keys[2]);
+            if (j == hop) {
+                for (i = 0; i < n; i++) if (slots[i] == 2) graph_scan_add(p, scan, columns[i]);
+                strcpy(prev, sql_alias[2]);
+            } else sprintf(prev, "gm%lu", (unsigned long)j);
+            db_sql_put(&b, " JOIN ");
+            graph_match_from(&b, scan, edge->dst_table, prev);
+            db_sql_put(&b, " ON ");
+            graph_match_key(&b, here, edge->edge_dst);
+            db_sql_put(&b, " = ");
+            graph_match_key(&b, prev, edge->dst_id);
+            /* The next edge leaves from the same vertex table and key. */
+            prev_key = edge->src_id;
+        }
     }
-    db_sql_put(&b, " FROM ");
-    graph_match_from(&b, &scans[0], edge->src_table, sql_alias[0]);
-    db_sql_put(&b, " JOIN ");
-    graph_match_from(&b, &scans[1], edge->edge_table, sql_alias[1]);
-    db_sql_put(&b, " ON ");
-    graph_match_key(&b, sql_alias[0], edge->src_id);
-    db_sql_put(&b, " = ");
-    graph_match_key(&b, sql_alias[1], edge->edge_src);
-    db_sql_put(&b, " JOIN ");
-    graph_match_from(&b, &scans[2], edge->dst_table, sql_alias[2]);
-    db_sql_put(&b, " ON ");
-    graph_match_key(&b, sql_alias[1], edge->edge_dst);
-    db_sql_put(&b, " = ");
-    graph_match_key(&b, sql_alias[2], edge->dst_id);
     db_sql_put(&b, ")");
+    if (p->status != DB_OK) {
+        db_free(p->stmt->db, b.data);
+        return NULL;
+    }
     text = b.failed ? NULL : db_arena_copy(p->stmt, b.data, b.size);
     db_free(p->stmt->db, b.data);
     if (!text) { p->status = db_alloc_error(p->stmt->db); return NULL; }
@@ -12123,6 +12200,7 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
     q.query_depth = p->query_depth;
     q.queries = p->queries;
     q.graph_scans = scans;
+    q.graph_scan_count = k;
     advance(&q);
     expect(&q, TK_LPAREN);
     d = child_source(&q, 0);

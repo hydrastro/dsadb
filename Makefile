@@ -498,6 +498,7 @@ $(BUILD_DIR)/test-graph-dump-auth: tests/graph_dump_auth.c $(BUILD_DIR)/libdsadb
 test-graph-table: $(PYTHON_MODULE) $(BUILD_DIR)/test-graph-table
 	./$(BUILD_DIR)/test-graph-table
 	$(GRAPH_RUN) tests/graph_table.py
+	$(PYTHON) tests/graph_quantified.py $(abspath $(PYTHON_MODULE))
 
 $(BUILD_DIR)/test-graph-table: tests/graph_table.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
