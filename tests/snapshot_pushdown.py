@@ -21,6 +21,11 @@ KEYED = [
     "ON d.id = o.grp WHERE %s ORDER BY 1, 2",
     "SELECT o.id, d.grp FROM item o LEFT JOIN item FOR SYSTEM_TIME ALL AS d ON d.id = o.grp WHERE %s ORDER BY 1, 2",
 ]
+# A period index under snapshots.
+PERIODS = [
+    "SELECT id FROM stay WHERE s <= DATE '2024-03-10' AND DATE '2024-03-10' < e ORDER BY 1",
+    "SELECT id FROM stay WHERE s < DATE '2024-05-01' AND e > DATE '2024-04-20' ORDER BY 1",
+]
 CONDITIONS = ["d.id = 7", "d.id IN (7, 1007, 9, 300)", "d.grp = 2", "d.grp IN (2, 5)"]
 
 
@@ -33,6 +38,9 @@ def exercise(engine, live, isolation):
         for q in QUERIES:
             for cond in CONDITIONS:
                 check(r.q(who, q % cond), r.q(who, q % ('(%s) IS TRUE' % cond)), (isolation, label, q, cond))
+        for q in PERIODS:
+            check(r.q(who, q), r.q(who, q.replace('WHERE ', 'WHERE (').replace(' ORDER', ') IS TRUE ORDER')),
+                  (isolation, label, q))
         for q in KEYED:
             for cond in ("o.id IN (2, 5, 7, 300, 1007)", "o.id = 5", "o.id IN (300, 300, 4)"):
                 check(r.q(who, q % cond), r.q(who, q % ('(%s) IS TRUE' % cond)), (isolation, label, q, cond))
@@ -48,6 +56,9 @@ def exercise(engine, live, isolation):
     r.q(b, "INSERT INTO item (id, grp, price) SELECT n, n % 6, n * 7 FROM generate_series(1, 120) AS x(n)")
     r.q(b, "INSERT INTO note SELECT n % 40, n % 6 FROM generate_series(1, 200) AS x(n)")
     r.q(b, "UPDATE item SET price = price + 1 WHERE id % 4 = 0")
+    r.q(b, "CREATE TABLE stay (id INTEGER PRIMARY KEY, s DATE, e DATE)")
+    r.q(b, "CREATE INDEX stay_period ON stay (s, e)")
+    r.q(b, "INSERT INTO stay SELECT n, DATE '2024-01-01' + n, DATE '2024-01-01' + n + n % 20 FROM generate_series(1, 200) AS x(n)")
     r.q(a, "BEGIN ISOLATION LEVEL " + isolation)
     verify(a, 'begun')
     before = [r.q(a, q % c) for q in QUERIES for c in CONDITIONS]
@@ -56,6 +67,9 @@ def exercise(engine, live, isolation):
     r.q(b, "DELETE FROM item WHERE id = 9")
     r.q(b, "INSERT INTO item (id, grp, price) VALUES (300, 2, 1)")
     r.q(b, "DELETE FROM note WHERE id = 7")
+    r.q(b, "UPDATE stay SET s = DATE '2024-03-01', e = DATE '2024-03-20' WHERE id % 7 = 0")
+    r.q(b, "DELETE FROM stay WHERE id % 9 = 0")
+    r.q(b, "INSERT INTO stay VALUES (500, DATE '2024-03-09', DATE '2024-03-11')")
     r.q(b, "INSERT INTO note VALUES (1007, 2), (7, 9)")
     verify(b, 'writer')
     verify(a, 'reader after writes')

@@ -676,6 +676,7 @@ void db_index_drop_orders(db_table_t *t)
         order_drop(*(db_index_t **)ds_vec_at(&t->indexes, i));
         db_text_drop(*(db_index_t **)ds_vec_at(&t->indexes, i));
         db_spatial_drop(*(db_index_t **)ds_vec_at(&t->indexes, i));
+        db_period_drop(*(db_index_t **)ds_vec_at(&t->indexes, i));
     }
 }
 
@@ -1106,6 +1107,7 @@ void db_index_free(db_t *db, db_index_t *ix)
     order_drop(ix);
     db_text_drop(ix);
     db_spatial_drop(ix);
+    db_period_drop(ix);
     chains_destroy(db, &ix->chains);
     db_free(db, ix->name);
     db_free(db, ix);
@@ -1146,6 +1148,7 @@ void db_index_link(db_table_t *t, const db_value_t *row, size_t pos)
         if (ix->order) order_note(ix, pos);
         if (ix->text) db_text_note(ix, pos);
         if (ix->space) db_spatial_note(ix, pos);
+        if (ix->period) db_period_note(ix, pos);
     }
 }
 
@@ -1169,6 +1172,7 @@ void db_index_unlink(db_table_t *t, const db_value_t *row, size_t pos)
         if (pos < ix->chains.capacity && row_hash(ix, row, &h)) unlink_slot(ix, h, pos);
         if (ix->text) db_text_note(ix, pos);
         if (ix->space) db_spatial_note(ix, pos);
+        if (ix->period) db_period_note(ix, pos);
     }
 }
 
@@ -1187,6 +1191,7 @@ void db_index_repoint(db_table_t *t, const db_value_t *row, size_t from, size_t 
             order_drop(ix);
             db_text_drop(ix);
             db_spatial_drop(ix);
+            db_period_drop(ix);
         }
         if (from == to || !row_hash(ix, row, &h)) continue;
         c->next[to] = c->next[from];
@@ -1226,6 +1231,7 @@ db_status_t db_index_swap_empty(db_t *db, db_table_t *t, db_index_chains_t **old
         order_drop(index_at(t, i));
         db_text_drop(index_at(t, i));
         db_spatial_drop(index_at(t, i));
+        db_period_drop(index_at(t, i));
     }
     *old = chains;
     return DB_OK;
@@ -1239,6 +1245,7 @@ void db_index_restore(db_t *db, db_table_t *t, db_index_chains_t *old, size_t co
         order_drop(index_at(t, i));
         db_text_drop(index_at(t, i));
         db_spatial_drop(index_at(t, i));
+        db_period_drop(index_at(t, i));
     }
     for (i = 0; i < count; i++) {
         if (keep_current || i >= ds_vec_size(&t->indexes)) chains_destroy(db, &old[i]);
@@ -1316,6 +1323,7 @@ db_status_t db_index_check(db_t *db, db_table_t *t)
         if (ix->order && order_check(db, t, ix) != DB_OK) return db->error.code;
         if (ix->text && db_text_check(db, t, ix) != DB_OK) return db->error.code;
         if (ix->space && !db_spatial_valid(ix)) return db_fail(db, DB_CORRUPT, 0, "invalid spatial index");
+        if (ix->period && !db_period_valid(ix)) return db_fail(db, DB_CORRUPT, 0, "invalid period index");
     }
     db_row_holder_release(db, &held);
     db_row_holder_release(db, &before);

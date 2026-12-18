@@ -2,7 +2,7 @@
 
 The settings that trade one cost for another, the structures you can choose, the optimizer, and the measurements.
 
-**On this page:** [Settings: SET, SHOW and RESET of what the engine trades off](#settings-set-show-and-reset-of-what-the-engine-trades-off) · [Choose your structures: DSA's hash maps and ordered views](#choose-your-structures-dsas-hash-maps-and-ordered-views) · [Indexes](#indexes) · [Indexes on expressions, and UNIQUE indexes with WHERE](#indexes-on-expressions-and-unique-indexes-with-where) · [Statistics and the cost-based join order](#statistics-and-the-cost-based-join-order) · [Bitmap OR scans: disjunctions over indexes](#bitmap-or-scans-disjunctions-over-indexes) · [Column mirrors: aggregates a column at a time](#column-mirrors-aggregates-a-column-at-a-time) · [Simple queries at the speed of prepared ones, and stores that compact themselves](#simple-queries-at-the-speed-of-prepared-ones-and-stores-that-compact-themselves) · [Measure memory on your machine](#measure-memory-on-your-machine) · [Grouping wide and computed strings](#grouping-wide-and-computed-strings) · [Measure and interrupt a query](#measure-and-interrupt-a-query) · [Prepared integer point reads](#prepared-integer-point-reads) · [Ordered VALUES and composite predicates](#ordered-values-and-composite-predicates) · [Indexed tuple predicates](#indexed-tuple-predicates) · [Ordered joins](#ordered-joins) · [Streaming groups](#streaming-groups) · [Join filtering and profiling](#join-filtering-and-profiling) · [COUNT(DISTINCT) by radix sort, and sorts of 64-bit keys](#countdistinct-by-radix-sort-and-sorts-of-64-bit-keys) · [Primary key order, faster expressions, computed join keys](#primary-key-order-faster-expressions-computed-join-keys) · [Filtered scans, and subqueries in WHERE](#filtered-scans-and-subqueries-in-where) · [Keys pushed into views, subqueries and history](#keys-pushed-into-views-subqueries-and-history) · [Joins written in WHERE, and repeated correlated subqueries](#joins-written-in-where-and-repeated-correlated-subqueries) · [Run the benchmarks on NixOS](#run-the-benchmarks-on-nixos) · [The complete benchmark](#the-complete-benchmark) · [Benchmark indexed subqueries](#benchmark-indexed-subqueries) · [Latency against SQLite, PostgreSQL and MariaDB](#latency-against-sqlite-postgresql-and-mariadb) · [Latency: the Python module, fast filters and cached page blocks](#latency-the-python-module-fast-filters-and-cached-page-blocks) · [Benchmark results](#benchmark-results)
+**On this page:** [Settings: SET, SHOW and RESET of what the engine trades off](#settings-set-show-and-reset-of-what-the-engine-trades-off) · [Choose your structures: DSA's hash maps and ordered views](#choose-your-structures-dsas-hash-maps-and-ordered-views) · [Indexes](#indexes) · [Indexes on expressions, and UNIQUE indexes with WHERE](#indexes-on-expressions-and-unique-indexes-with-where) · [Statistics and the cost-based join order](#statistics-and-the-cost-based-join-order) · [Bitmap OR scans: disjunctions over indexes](#bitmap-or-scans-disjunctions-over-indexes) · [Column mirrors: aggregates a column at a time](#column-mirrors-aggregates-a-column-at-a-time) · [Simple queries at the speed of prepared ones, and stores that compact themselves](#simple-queries-at-the-speed-of-prepared-ones-and-stores-that-compact-themselves) · [Measure memory on your machine](#measure-memory-on-your-machine) · [Grouping wide and computed strings](#grouping-wide-and-computed-strings) · [Measure and interrupt a query](#measure-and-interrupt-a-query) · [Prepared integer point reads](#prepared-integer-point-reads) · [Ordered VALUES and composite predicates](#ordered-values-and-composite-predicates) · [Indexed tuple predicates](#indexed-tuple-predicates) · [Ordered joins](#ordered-joins) · [Streaming groups](#streaming-groups) · [Join filtering and profiling](#join-filtering-and-profiling) · [COUNT(DISTINCT) by radix sort, and sorts of 64-bit keys](#countdistinct-by-radix-sort-and-sorts-of-64-bit-keys) · [Primary key order, faster expressions, computed join keys](#primary-key-order-faster-expressions-computed-join-keys) · [Filtered scans, and subqueries in WHERE](#filtered-scans-and-subqueries-in-where) · [Period indexes: valid at a time, overlapping a range](#period-indexes-valid-at-a-time-overlapping-a-range) · [Keys pushed into views, subqueries and history](#keys-pushed-into-views-subqueries-and-history) · [Joins written in WHERE, and repeated correlated subqueries](#joins-written-in-where-and-repeated-correlated-subqueries) · [Run the benchmarks on NixOS](#run-the-benchmarks-on-nixos) · [The complete benchmark](#the-complete-benchmark) · [Benchmark indexed subqueries](#benchmark-indexed-subqueries) · [Latency against SQLite, PostgreSQL and MariaDB](#latency-against-sqlite-postgresql-and-mariadb) · [Latency: the Python module, fast filters and cached page blocks](#latency-the-python-module-fast-filters-and-cached-page-blocks) · [Benchmark results](#benchmark-results)
 
 The sections below were written as each feature landed. Measurements name the machine and, in parentheses, the release they were taken on.
 
@@ -663,6 +663,51 @@ EXISTS above runs only for the rows of that day (3.7 ms to 0.04 ms).
 tests/scans.py compares random predicates, joins, aggregates and
 subqueries over tables with NULLs, deleted and updated rows and INTEGER
 extremes with SQLite.
+
+## Period indexes: valid at a time, overlapping a range
+
+```sql
+CREATE TABLE price (item INTEGER, cents INTEGER, vf DATE, vt DATE,
+                    PERIOD FOR valid (vf, vt), PRIMARY KEY (item, valid WITHOUT OVERLAPS));
+CREATE INDEX price_valid ON price (vf, vt);
+SELECT count(*) FROM price WHERE valid CONTAINS DATE '2021-01-01';
+SELECT * FROM price WHERE valid OVERLAPS PERIOD (?, ?);
+SELECT * FROM price WHERE vf <= ? AND ? < vt;
+```
+
+"Which rows are valid at t" cannot be answered well by ordinary indexes:
+`vf <= t` and `t < vt` each hold for about half the rows. An index whose
+first two columns are a period's start and end (or any two DATE,
+TIMESTAMP, TIME, INTEGER or BIGINT columns) gets a second structure on
+the first read that wants it: dsa's interval tree over each row's
+[start, end], which finds the rows meeting a range in O(log n + matches).
+`CONTAINS` a point or a period, `EQUALS`, `OVERLAPS` (either way round)
+with literals or parameters, and `start < high AND end > low` with any of
+`<`, `<=`, `>`, `>=` and `BETWEEN` use it; `EXPLAIN` shows `PERIOD SEARCH
+USING INDEX name OR SCAN`. The tree holds closed intervals of each row's
+two values, a superset of what half-open periods match, and every row it
+offers is checked by the WHERE, so rows with NULLs or an end before the
+start keep their SQL answers. Over half the rows, a value of another type
+than the columns', or more than `candidate_budget` rows, and the table is
+read instead.
+
+Writes do not touch the tree: like the point R-tree they note the slots
+they change, without allocating, and those slots are always offered. After
+`period_delta_limit` distinct changed slots (default 256, compile-time
+`DSADB_DEFAULT_PERIOD_DELTA_LIMIT`, zero for "rebuild after any change")
+the tree is dropped and built again by the next read that wants it, as it
+is when the changed slots alone would make up half of what it offers.
+Snapshot switches go through the same notes, so each session sees the rows
+of its snapshot. `search_stats` reports `period_candidates`,
+`period_builds`, `period_delta` and `period_used`.
+
+Over 100,000 prices (2,000 items with 50 periods each), "valid at a date"
+went from 5 ms to 0.4–0.7 ms, a two-day overlap from 6 ms to 0.5 ms, and
+the `vf <= ? AND ? < vt` form from 10 ms (it used an index on `vf`, which
+held half the rows) to 0.4 ms. tests/period_index.py compares every form
+with an unindexed copy of the table, with writes, `FOR PORTION OF` and
+rolled-back transactions between reads, at delta limits 0, 3 and 256;
+tests/snapshot_pushdown.py reads them under another session's writes.
 
 ## Keys pushed into views, subqueries and history
 

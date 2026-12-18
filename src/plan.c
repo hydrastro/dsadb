@@ -2830,6 +2830,13 @@ static db_status_t describe_plan(db_stmt_t *s)
         access = text;
     }
     if (s->spatial_index) access = "SPATIAL SEARCH OR SCAN";
+    if (s->period_index) {
+        char *text;
+        text = (char *)db_arena_alloc(s, strlen(s->period_index->name) + 40);
+        if (!text) return db_alloc_error(s->db);
+        sprintf(text, "PERIOD SEARCH USING INDEX %s OR SCAN", s->period_index->name);
+        access = text;
+    }
     if (s->range_index || s->order_index) {
         char *text;
         size_t room;
@@ -4176,6 +4183,91 @@ static db_status_t plan_pushdown(db_stmt_t *s)
         }
     }
     return DB_OK;
+}
+
+/* The period conjunct on columns (start, end): CONTAINS a point or a
+ * period, EQUALS or OVERLAPS a period of literals or parameters, as the
+ * closed range its matches must meet. */
+static int period_conjunct(db_expr_t *expr, size_t start, size_t end, db_expr_t **low, db_expr_t **high)
+{
+    db_expr_t *a, *b, *c, *d;
+    int flags, relation;
+    if (!expr) return 0;
+    if (expr->op == OP_AND)
+        return period_conjunct(expr->left, start, end, low, high) ||
+               period_conjunct(expr->right, start, end, low, high);
+    if (expr->op != OP_PERIOD_PREDICATE) return 0;
+    flags = (int)expr->value.u.basic.integer;
+    relation = flags & PERIOD_RELATION;
+    a = expr->left;
+    b = a ? a->next : NULL;
+    c = b ? b->next : NULL;
+    d = c ? c->next : NULL;
+    if (!c || (flags & PERIOD_LEFT_VALUE)) {
+        /* PERIOD (x, y) OVERLAPS the table's period. */
+        if (relation != PERIOD_OVERLAPS || !d || !(flags & PERIOD_LEFT_VALUE) || c->op != OP_COLUMN ||
+            d->op != OP_COLUMN || c->index != start || d->index != end || !is_bound_value(a) ||
+            !is_bound_value(b)) return 0;
+        *low = a;
+        *high = b;
+        return 1;
+    }
+    if (a->op != OP_COLUMN || b->op != OP_COLUMN || a->index != start || b->index != end) return 0;
+    if (!d) {
+        if (relation != PERIOD_CONTAINS || !is_bound_value(c)) return 0;
+        *low = *high = c;
+        return 1;
+    }
+    if (!is_bound_value(c) || !is_bound_value(d)) return 0;
+    if (relation == PERIOD_CONTAINS || relation == PERIOD_EQUALS) {
+        *low = *high = c;
+        return 1;
+    }
+    if (relation != PERIOD_OVERLAPS) return 0;
+    *low = c;
+    *high = d;
+    return 1;
+}
+
+/* An index whose first two columns hold a period's start and end, and a
+ * WHERE that bounds both: a period predicate, or start below one value
+ * and end above another. Its interval tree offers the rows (db.c). */
+static void plan_period(db_stmt_t *s)
+{
+    hidden_key_t keys[DB_MAX_COLUMNS];
+    db_index_t *ix;
+    db_expr_t *low, *high, *lower, *upper, *ignored;
+    const db_column_t *a, *b;
+    int open, ignored_open;
+    size_t i, key_count;
+    if (!s->where || !s->table || s->table->disk || s->info || s->series || s->left_derived || s->lookup ||
+        s->lookup_row_id || s->probe_list || s->probe_query || s->key_range || s->lower_id || s->upper_id ||
+        s->preserves_right || s->kind == ST_INSERT || s->index_probe || s->unique_probe || s->auto_value ||
+        s->left_width > DB_MAX_COLUMNS || !ds_vec_size(&s->table->indexes)) return;
+    key_count = ds_vec_size(&s->table->generated) ? hidden_keys(s, keys) : 0;
+    for (i = 0; i < ds_vec_size(&s->table->indexes); i++) {
+        ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
+        if (ix->count < 2 || ix->columns[0] >= s->left_width || ix->columns[1] >= s->left_width ||
+            column_key(keys, key_count, ix->columns[0]) || column_key(keys, key_count, ix->columns[1])) continue;
+        a = (const db_column_t *)ds_vec_at(&s->table->columns, ix->columns[0]);
+        b = (const db_column_t *)ds_vec_at(&s->table->columns, ix->columns[1]);
+        if (!db_period_type(a->type) || a->type != b->type) continue;
+        low = high = NULL;
+        if (!period_conjunct(s->where, ix->columns[0], ix->columns[1], &low, &high)) {
+            lower = upper = ignored = NULL;
+            /* start < high (or <=) and end > low (or >=). */
+            column_bounds(s, s->where, ix->columns[0], NULL, &ignored, &ignored_open, &upper, &open);
+            ignored = NULL;
+            column_bounds(s, s->where, ix->columns[1], NULL, &lower, &open, &ignored, &ignored_open);
+            if (!lower || !upper || !is_bound_value(lower) || !is_bound_value(upper)) continue;
+            low = lower;
+            high = upper;
+        }
+        s->period_index = ix;
+        s->period_low = low;
+        s->period_high = high;
+        return;
+    }
 }
 
 /* An IN (subquery) on the key supplies the candidate rows; with
@@ -5886,7 +5978,8 @@ db_status_t db_compile(db_stmt_t *s)
     }
     plan_key_range(s, 1);
     hybrid = hybrid_input(s);
-    plan_index_range(s, hybrid);
+    plan_period(s);
+    if (!s->period_index) plan_index_range(s, hybrid);
     plan_query_text(s, hybrid);
     /* No other access: a disjunction over indexes, a bitmap OR. */
     if (s->table && !s->table->disk && !s->info && !s->series && !s->lookup && !s->probe_list &&

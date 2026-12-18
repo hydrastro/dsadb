@@ -8473,6 +8473,58 @@ static db_status_t start_search_access(db_stmt_t *s, int *taken)
     return spatial_access(s, taken, &probe, 0);
 }
 
+/* The rows a period index offers for [period_low, period_high]; the
+ * scan stays whole when the values are of another type, the tree cannot
+ * be had, or it offers over half the rows or the candidate budget. */
+static db_status_t period_access(db_stmt_t *s, int *taken)
+{
+    const db_column_t *col;
+    db_value_t low, high;
+    size_t n, k, i, live;
+    if (s->pushed_active) {
+        s->range_active = s->probe_exact = 0;
+        s->probe_count = 0;
+        s->pushed_active = 0;
+    }
+    if (!s->table || s->table->disk) return DB_OK;
+    col = (const db_column_t *)ds_vec_at(&s->table->columns, s->period_index->columns[0]);
+    if (!run_operand(s, s->period_low, NULL, &low) || !run_operand(s, s->period_high, NULL, &high)) {
+        db_clear_error(s->db);
+        return DB_OK;
+    }
+    live = ds_vec_size(&s->table->rows) - s->table->holes;
+    n = 0;
+    if (low.type == DB_NULL || high.type == DB_NULL) {
+        /* No row's period meets NULL: nothing to read. */
+    } else {
+        if (low.type != col->type || high.type != col->type) return DB_OK;
+        if (db_compare_values(&low, &high) > 0) {
+            db_value_t swap;
+            swap = low; low = high; high = swap;
+        }
+        if (!db_period_candidates(s, s->table, s->period_index, &low, &high, live / 2 + 16, &s->index_slots,
+                                  &s->index_capacity, &n)) return DB_OK;
+    }
+    s->search_stats.period_candidates = n;
+    if (over_budget(s, DB_SOURCE_PERIOD, n)) return DB_OK;
+    sort_slots(s->db, s->index_slots, n);
+    for (i = k = 0; i < n; i++)
+        if (!k || s->index_slots[k - 1] != s->index_slots[i]) s->index_slots[k++] = s->index_slots[i];
+    s->probe_slots = s->index_slots;
+    s->probe_count = k;
+    s->range_active = 1;
+    s->probe_exact = 0;
+    s->pushed_active = 1;
+    s->search_stats.period_used = 1;
+    s->search_stats.candidates = k;
+    if (s->profile) {
+        s->profile->access = "period index";
+        s->profile->candidates = k;
+    }
+    *taken = 1;
+    return DB_OK;
+}
+
 /* A derived query's arm given pushed values (db_pushdown_t): the rows
  * that hold one, from the table's key or an ordered index on the column,
  * as candidates in slot order; every one still meets the arm's WHERE.
@@ -9408,6 +9460,10 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     indexed = 0;
     if ((stmt->range_index || stmt->order_index || stmt->spatial_index) && !stmt->explain_only) {
         status = start_search_access(stmt, &indexed);
+        if (status != DB_OK) goto failed;
+    }
+    if (!indexed && stmt->period_index && !stmt->explain_only) {
+        status = period_access(stmt, &indexed);
         if (status != DB_OK) goto failed;
     }
     if (!indexed && (stmt->pushed_count || stmt->pushed_has_after || stmt->pushed_active) && !stmt->explain_only) {

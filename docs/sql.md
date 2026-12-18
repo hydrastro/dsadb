@@ -1767,6 +1767,12 @@ a single date or timestamp. All intervals are half-open: [a, b) PRECEDES
 [c, d) when b <= c, and IMMEDIATELY PRECEDES when b = c. A NULL bound
 gives UNKNOWN, and `PERIOD (start, end)` with start >= end is a range
 error. A period name is not a value: it is valid only in these predicates.
+An index whose first two columns are a period's start and end
+(`CREATE INDEX booking_stay ON booking (arrive, leave)`) is a period
+index: `CONTAINS`, `EQUALS` and `OVERLAPS` with literals or parameters,
+and conditions such as `arrive <= ? AND ? < leave`, read the rows it
+offers from an interval tree instead of the whole table (see
+performance.md).
 `information_schema.periods` lists every period with its start and end
 columns.
 

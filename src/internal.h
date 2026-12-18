@@ -396,6 +396,7 @@ typedef struct db_index {
     db_index_options_t options;    /* Its structures: map, order and method. */
     struct db_index_order *order;  /* The first column's values in order, once a range wanted them. */
     struct db_index_space *space; /* Optional dsa R-tree, discarded on mutation. */
+    struct db_index_period *period; /* Optional dsa interval tree on (start, end) (period.c). */
     struct db_index_text *text;    /* Its tsvectors inverted, once a text search wanted them (fts.c). */
     unsigned long stat_scans;      /* pg_stat_user_indexes: its probes and range reads. */
     double stat_last_scan;
@@ -1813,6 +1814,7 @@ enum {
     DB_SETTING_HYBRID_PROBE_LIMIT,
     DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS,
     DB_SETTING_CANDIDATE_BUDGET,
+    DB_SETTING_PERIOD_DELTA_LIMIT,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -2577,6 +2579,11 @@ struct db_stmt {
     int constraints_deferred;      /* SET CONSTRAINTS ... DEFERRED; names in check_defs[].name */
     db_index_t *index_probe;       /* WHERE equalities cover this index's columns, */
     db_index_t *range_index;       /* or bounds cover its first column (range_lower ...). */
+    /* A period index (period.c): an index on a period's start and end
+     * whose interval tree finds the rows meeting [period_low,
+     * period_high], literals or parameters a conjunct gives. */
+    db_index_t *period_index;
+    db_expr_t *period_low, *period_high;
     db_expr_t *range_lower, *range_upper;
     int range_lower_open, range_upper_open;
     int range_index_decides;       /* The WHERE is those bounds and nothing else. */
@@ -3663,6 +3670,12 @@ db_status_t db_fts_function(db_stmt_t *s, const db_instruction_t *ins, const db_
 int db_spatial_argument(db_op_t op, size_t i);
 db_status_t db_spatial_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out);
 void db_spatial_drop(db_index_t *ix);
+void db_period_drop(db_index_t *ix);
+void db_period_note(db_index_t *ix, size_t pos);
+int db_period_valid(const db_index_t *ix);
+int db_period_type(int type);
+int db_period_candidates(db_stmt_t *s, db_table_t *t, db_index_t *ix, const db_value_t *low,
+                         const db_value_t *high, size_t cap, size_t **slots, size_t *capacity, size_t *count);
 void db_spatial_note(db_index_t *ix, size_t pos);
 int db_spatial_valid(const db_index_t *ix);
 /* A decoded envelope belongs to one execution. A bounded first probe

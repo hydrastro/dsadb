@@ -122,9 +122,13 @@ typedef struct db_search_stats {
      * statement then read the table or a source within the budget. */
     int budget_source;
     size_t budget_rows;
+    /* A period index (an interval tree over an index on a period's start
+     * and end): rows it offered, trees built, changed slots carried. */
+    size_t period_candidates, period_builds, period_delta;
+    int period_used;
 } db_search_stats_t;
 
-enum { DB_SOURCE_NONE, DB_SOURCE_RANGE, DB_SOURCE_IN, DB_SOURCE_TEXT, DB_SOURCE_POINT };
+enum { DB_SOURCE_NONE, DB_SOURCE_RANGE, DB_SOURCE_IN, DB_SOURCE_TEXT, DB_SOURCE_POINT, DB_SOURCE_PERIOD };
 
 typedef struct db_sort_stats {
     db_sort_method_t method;
