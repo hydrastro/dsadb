@@ -10366,6 +10366,18 @@ static db_status_t prepare_text(db_t *db, const char *sql, db_stmt_t **out)
             text = gql;
         }
     }
+    {
+        char *doc;
+        status = db_document_rewrite(db, text ? text : sql, text ? strlen(text) : size, &doc);
+        if (status != DB_OK) {
+            db_free(db, text);
+            return status;
+        }
+        if (doc) {
+            db_free(db, text);
+            text = doc;
+        }
+    }
     if (!text) return db_prepare_sql(db, sql, out);
     status = db_prepare_sql(db, text, out);
     db_free(db, text);

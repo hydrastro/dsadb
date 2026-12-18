@@ -2768,6 +2768,8 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "abs", OP_ABS, 1, 1 }, { "sign", OP_SIGN, 1, 1 }, { "mod", OP_MOD, 2, 2 },
         { "char_length", OP_CHARS, 1, 1 }, { "character_length", OP_CHARS, 1, 1 },
         { "octet_length", OP_OCTETS, 1, 1 }, { "bit_length", OP_BITS, 1, 1 },
+        { "json_type", OP_JSON_TYPE, 2, 2 }, { "json_set", OP_JSON_SET, 3, 3 },
+        { "json_remove", OP_JSON_REMOVE, 2, 2 },
         { "left", OP_LEFT, 2, 2 }, { "right", OP_RIGHT, 2, 2 },
         { "starts_with", OP_STARTS_WITH, 2, 2 }, { "ends_with", OP_ENDS_WITH, 2, 2 },
         { "ltrim", OP_LTRIM, 1, 2 }, { "rtrim", OP_RTRIM, 1, 2 }, { "btrim", OP_TRIM, 1, 2 },

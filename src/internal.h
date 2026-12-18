@@ -841,7 +841,10 @@ typedef enum db_op {
     OP_SUBQUERY,
     OP_GROUPING,                   /* Constant bit mask, fixed after grouping is bound. */
     OP_JSON_VALUE, OP_JSON_EXISTS, OP_JSON_QUERY, OP_IS_JSON, OP_JSON_ARRAY,
-    OP_JSON_OBJECT, OP_JSON_FORMAT, OP_JSON_SERIALIZE /* Text JSON operations. */
+    OP_JSON_OBJECT, OP_JSON_FORMAT, OP_JSON_SERIALIZE, /* Text JSON operations. */
+    OP_JSON_TYPE,                  /* json_type(document, path): the item's JSON type, or NULL. */
+    OP_JSON_SET,                   /* json_set(document, path, json): the item replaced or added. */
+    OP_JSON_REMOVE                 /* json_remove(document, path): the item taken out. */
 } db_op_t;
 
 #define DB_JSON_ERROR 1
@@ -854,7 +857,7 @@ typedef enum db_op {
 #define DB_JSON_OBJECT_ERROR 128
 #define DB_JSON_ARRAY_EMPTY 256
 #define DB_JSON_OBJECT_EMPTY 512
-#define DB_JSON_OP(op) ((op) >= OP_JSON_VALUE && (op) <= OP_JSON_SERIALIZE)
+#define DB_JSON_OP(op) ((op) >= OP_JSON_VALUE && (op) <= OP_JSON_REMOVE)
 /* Constructor options in value.zone. */
 #define DB_JSON_KEEP_NULLS 1
 #define DB_JSON_UNIQUE_NAMES 2
@@ -1411,6 +1414,9 @@ db_status_t db_mysql_rewrite(db_t *db, const char *sql, size_t size, char **out)
 /* GQL's MATCH ... RETURN as the SQL that runs it (gql.c); NULL when the
  * text is not GQL. */
 db_status_t db_gql_rewrite(db_t *db, const char *sql, size_t size, char **out);
+/* document.c: a MongoDB shell call (db.<collection>.<method>(...)) as SQL
+ * in *out; NULL when the statement is not one. */
+db_status_t db_document_rewrite(db_t *db, const char *sql, size_t size, char **out);
 /* FOREIGN_KEY_CHECKS = 1: the foreign keys that waited, added. */
 db_status_t db_pending_keys(db_t *db);
 /* SQL/MED foreign tables (src/foreign.c). */

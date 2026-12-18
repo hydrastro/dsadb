@@ -136,7 +136,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
                                "IS JSON requires a character string" :
                                "SQL/JSON document and path must be character strings");
         }
-        *out = op == OP_JSON_EXISTS || op == OP_IS_JSON ? DB_BOOLEAN : ins->value.type;
+        *out = op == OP_JSON_EXISTS || op == OP_IS_JSON ? DB_BOOLEAN : op == OP_JSON_TYPE || op == OP_JSON_SET || op == OP_JSON_REMOVE ? DB_TEXT : ins->value.type;
         return DB_OK;
     }
     if (op == OP_GROUPING) { *out = DB_INTEGER; return DB_OK; }

@@ -236,3 +236,17 @@ restore modes with expression and partial indexes, WAL reopen and late
 error rollback.
 Run `make test-dump-constraints` for named UNIQUE and foreign-key CLI restores
 with live replay, cycles, and failure rollback.
+
+## Reading types and editing documents
+
+```sql
+SELECT json_type(body, '$.readings[0].score');          -- number (or object, array, string, boolean, null; NULL when missing)
+SELECT json_set(body, '$.flag', 'true');                 -- the item replaced, or added with missing parent objects
+SELECT json_remove(body, '$.readings');                  -- the item and one comma taken out
+```
+
+`json_set`'s third argument is JSON text; a path ending in a missing
+array slot, or passing through a value that is no object, leaves the
+document unchanged. These are dsadb's functions, used by the
+[Document API](documents.md).
+

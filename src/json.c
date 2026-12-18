@@ -773,6 +773,169 @@ oversized:
                    object ? "JSON_OBJECT result exceeds text size limit" : "JSON_ARRAY result exceeds text size limit");
 }
 
+/* ---- json_set and json_remove: a document's text, spliced -------------- */
+
+/* The item the walk selects in a valid document: 1, found->kind 0 when
+ * none; 0 for invalid text. */
+static int json_locate(const db_text_t *doc, json_walk_t *walk, json_result_t *found)
+{
+    json_input_t in;
+    found->kind = 0;
+    json_set_input(&in, doc);
+    if (!json_value(&in, walk, 0, 0, found)) return 0;
+    json_space(&in);
+    return in.pos == in.n;
+}
+
+/* doc[0, from) + parts + doc[to, end), as the statement's text. */
+static db_status_t json_splice(db_stmt_t *s, const db_text_t *doc, size_t from, size_t to, const db_text_t *parts,
+                               size_t count, db_text_t *out)
+{
+    size_t size, i;
+    char *copy, *p;
+    size = from + (doc->size - to);
+    for (i = 0; i < count; i++) {
+        if (parts[i].size > DB_NONE - size - 1) return db_fail(s->db, DB_LIMIT, 0, "JSON result exceeds text size limit");
+        size += parts[i].size;
+    }
+    copy = (char *)db_text_alloc(s, size + 1);
+    if (!copy) return db_alloc_error(s->db);
+    p = copy;
+    memcpy(p, doc->data, from);
+    p += from;
+    for (i = 0; i < count; i++) {
+        if (parts[i].size) memcpy(p, parts[i].data, parts[i].size);
+        p += parts[i].size;
+    }
+    memcpy(p, doc->data + to, doc->size - to);
+    copy[size] = 0;
+    out->data = copy;
+    out->size = size;
+    return DB_OK;
+}
+
+static void json_part(db_text_t *part, const char *text, size_t size)
+{
+    part->data = text;
+    part->size = size;
+}
+
+/* The document with the item at the walk's first `count` steps set to
+ * `fragment`: replaced when there, added to its object when not (parent
+ * objects too); unchanged when the path ends in a missing array slot or
+ * passes through a value that is no object. */
+static db_status_t json_set_at(db_stmt_t *s, const db_text_t *doc, json_walk_t *walk, int count,
+                               const db_text_t *fragment, db_text_t *out)
+{
+    json_result_t found, parent;
+    db_text_t parts[4], with_parent;
+    const json_step_t *last;
+    size_t from, close, i;
+    int full, empty;
+    db_status_t status;
+    full = walk->count;
+    walk->count = count;
+    json_locate(doc, walk, &found);
+    walk->count = full;
+    if (found.kind) {
+        from = (size_t)(found.raw.data - doc->data);
+        json_part(&parts[0], fragment->data, fragment->size);
+        return json_splice(s, doc, from, from + found.raw.size, parts, 1, out);
+    }
+    last = count ? &walk->steps[count - 1] : NULL;
+    if (!last || last->array) {
+        *out = *doc;
+        return DB_OK;
+    }
+    walk->count = count - 1;
+    json_locate(doc, walk, &parent);
+    walk->count = full;
+    if (!parent.kind) {
+        /* The parent first, as an empty object. */
+        db_text_t braces;
+        json_part(&braces, "{}", 2);
+        status = json_set_at(s, doc, walk, count - 1, &braces, &with_parent);
+        if (status != DB_OK) return status;
+        if (with_parent.data == doc->data) {
+            *out = *doc;
+            return DB_OK;
+        }
+        return json_set_at(s, &with_parent, walk, count, fragment, out);
+    }
+    if (parent.kind != '{') {
+        *out = *doc;
+        return DB_OK;
+    }
+    close = (size_t)(parent.raw.data - doc->data) + parent.raw.size - 1;
+    empty = 1;
+    for (i = (size_t)(parent.raw.data - doc->data) + 1; i < close; i++)
+        if (doc->data[i] != ' ' && doc->data[i] != '\t' && doc->data[i] != '\n' && doc->data[i] != '\r') empty = 0;
+    json_part(&parts[0], empty ? "\"" : ",\"", empty ? 1 : 2);
+    if (last->quoted) json_part(&parts[1], last->key.data + 1, last->key.size - 2);
+    else json_part(&parts[1], last->key.data, last->key.size);
+    json_part(&parts[2], "\":", 2);
+    json_part(&parts[3], fragment->data, fragment->size);
+    return json_splice(s, doc, close, close, parts, 4, out);
+}
+
+static int json_blank(int c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+/* The document without the item the walk selects: a member with its
+ * name, an element, each with one comma; unchanged when there is none. */
+static db_status_t json_remove_at(db_stmt_t *s, const db_text_t *doc, json_walk_t *walk, db_text_t *out)
+{
+    json_result_t found;
+    size_t from, to, i;
+    const char *d;
+    json_locate(doc, walk, &found);
+    if (!found.kind || !walk->count) {
+        *out = *doc;
+        return DB_OK;
+    }
+    d = doc->data;
+    from = (size_t)(found.raw.data - d);
+    to = from + found.raw.size;
+    if (!walk->steps[walk->count - 1].array) {
+        /* Back over the colon to the name's opening quote: the first
+         * quote not escaped by an odd run of backslashes. */
+        i = from;
+        while (i && json_blank(d[i - 1])) i--;
+        if (i && d[i - 1] == ':') i--;
+        while (i && json_blank(d[i - 1])) i--;
+        if (i && d[i - 1] == '"') {
+            i--;
+            while (i) {
+                size_t k, slashes;
+                if (d[i - 1] == '"') {
+                    slashes = 0;
+                    for (k = i - 1; k && d[k - 1] == '\\'; k--) slashes++;
+                    if (!(slashes & 1)) {
+                        i--;
+                        break;
+                    }
+                }
+                i--;
+            }
+        }
+        from = i;
+    }
+    i = from;
+    while (i && json_blank(d[i - 1])) i--;
+    if (i && d[i - 1] == ',') from = i - 1;
+    else {
+        i = to;
+        while (i < doc->size && json_blank(d[i])) i++;
+        if (i < doc->size && d[i] == ',') {
+            to = i + 1;
+            while (to < doc->size && json_blank(d[to])) to++;
+        }
+    }
+    return json_splice(s, doc, from, to, NULL, 0, out);
+}
+
 db_status_t db_json_function(db_stmt_t *s, const db_instruction_t *ins,
                             const db_value_t *args, db_value_t *out)
 {
@@ -795,6 +958,31 @@ db_status_t db_json_function(db_stmt_t *s, const db_instruction_t *ins,
     }
     if (!db_utf8_length(&args[0].u.basic.text, &ignored))
         return json_error(s->db, ins, out, "22032", "JSON text is not valid UTF-8");
+    if (ins->op == OP_JSON_SET || ins->op == OP_JSON_REMOVE) {
+        db_text_t result;
+        db_status_t status;
+        json_walk_t value;
+        json_result_t whole;
+        if (!json_locate(&args[0].u.basic.text, &walk, &found))
+            return db_fail_state(s->db, "22032", DB_TYPE, ins->offset, "invalid JSON text");
+        if (ins->op == OP_JSON_SET) {
+            if (args[2].type == DB_NULL) return DB_OK;
+            json_walk_init(&value);
+            if (args[2].type != DB_TEXT || !db_utf8_length(&args[2].u.basic.text, &ignored) ||
+                !json_locate(&args[2].u.basic.text, &value, &whole))
+                return db_fail_state(s->db, "22032", DB_TYPE, ins->offset, "json_set requires a JSON value");
+            status = json_set_at(s, &args[0].u.basic.text, &walk, walk.count, &args[2].u.basic.text, &result);
+        } else status = json_remove_at(s, &args[0].u.basic.text, &walk, &result);
+        if (status != DB_OK) return status;
+        if (result.data == args[0].u.basic.text.data) {
+            /* Unchanged: the statement's own copy. */
+            status = json_splice(s, &args[0].u.basic.text, 0, 0, NULL, 0, &result);
+            if (status != DB_OK) return status;
+        }
+        out->type = DB_TEXT;
+        out->u.basic.text = result;
+        return DB_OK;
+    }
     found.kind = 0;
     json_set_input(&in, &args[0].u.basic.text);
     if (!json_value(&in, &walk, 0, 0, &found)) {
@@ -808,6 +996,27 @@ db_status_t db_json_function(db_stmt_t *s, const db_instruction_t *ins,
     if (ins->op == OP_JSON_EXISTS) {
         out->type = DB_BOOLEAN;
         out->u.basic.integer = found.kind != 0;
+        return DB_OK;
+    }
+    if (ins->op == OP_JSON_TYPE) {
+        /* The item's type by its first character, as JSON spells it;
+         * no item: SQL NULL. */
+        static const char *const names[] = {"object", "array", "string", "boolean", "null", "number"};
+        const char *name;
+        if (!found.kind) return DB_OK;
+        name = found.kind == '{' ? names[0] : found.kind == '[' ? names[1] : found.kind == '"' ? names[2] :
+               found.kind == 't' || found.kind == 'f' ? names[3] : found.kind == 'n' ? names[4] : names[5];
+        {
+            char *copy;
+            size_t size;
+            size = strlen(name);
+            copy = (char *)db_text_alloc(s, size + 1);
+            if (!copy) return db_alloc_error(s->db);
+            memcpy(copy, name, size + 1);
+            out->type = DB_TEXT;
+            out->u.basic.text.data = copy;
+            out->u.basic.text.size = size;
+        }
         return DB_OK;
     }
     if (!found.kind) return json_empty(s->db, ins, out);
