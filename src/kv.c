@@ -6,6 +6,58 @@
 #include <string.h>
 #include <limits.h>
 
+#ifdef DSADB_OMIT_KV
+/* This build leaves the key-value API out (make OMIT=...): calls that need it fail
+ * with SQLSTATE 0A000, and the engine keeps working without it. */
+
+static db_status_t omitted(db_t *db)
+{
+    return db_fail_state(db, "0A000", DB_UNSUPPORTED, 0, "the key-value API is not in this build (OMIT=kv)");
+}
+
+db_status_t db_kv_apply(db_kv_t *map, const db_kv_op_t *ops, size_t count, db_kv_result_fn result, void *user,
+                        size_t *failed)
+{ (void)map; (void)ops; (void)count; (void)result; (void)user; (void)failed; return DB_UNSUPPORTED; }
+db_status_t db_kv_apply_multi(db_t *db, const db_kv_multi_op_t *ops, size_t count, db_kv_result_fn result,
+                              void *user, size_t *failed)
+{ (void)ops; (void)count; (void)result; (void)user; (void)failed; return omitted(db); }
+void db_kv_close(db_kv_t *map) { (void)map; }
+db_status_t db_kv_compare_exchange(db_kv_t *map, long key, db_integer_hit_t expected, db_integer_hit_t desired,
+                                   int *exchanged)
+{ (void)map; (void)key; (void)expected; (void)desired; (void)exchanged; return DB_UNSUPPORTED; }
+db_status_t db_kv_deadline(db_kv_t *map, long key, char out[32], int *found)
+{ (void)map; (void)key; (void)out; (void)found; return DB_UNSUPPORTED; }
+db_status_t db_kv_delete(db_kv_t *map, long key, int *deleted) { (void)map; (void)key; (void)deleted; return DB_UNSUPPORTED; }
+db_status_t db_kv_delete_range(db_kv_t *map, long low, long high, int reverse, size_t limit, size_t *deleted)
+{ (void)map; (void)low; (void)high; (void)reverse; (void)limit; (void)deleted; return DB_UNSUPPORTED; }
+db_status_t db_kv_expire(db_kv_t *map, long key, long seconds, int *changed)
+{ (void)map; (void)key; (void)seconds; (void)changed; return DB_UNSUPPORTED; }
+db_status_t db_kv_get(db_kv_t *map, long key, db_integer_hit_t *out) { (void)map; (void)key; (void)out; return DB_UNSUPPORTED; }
+db_status_t db_kv_get_many(db_kv_t *map, const long *keys, size_t count, db_integer_hit_t *out)
+{ (void)map; (void)keys; (void)count; (void)out; return DB_UNSUPPORTED; }
+db_status_t db_kv_open(db_t *db, const char *table, const char *key, const char *value, db_kv_t **out)
+{ (void)table; (void)key; (void)value; *out = NULL; return omitted(db); }
+db_status_t db_kv_open_expiring(db_t *db, const char *table, const char *key, const char *value, const char *expiry,
+                                db_kv_t **out)
+{ (void)table; (void)key; (void)value; (void)expiry; *out = NULL; return omitted(db); }
+db_status_t db_kv_persist(db_kv_t *map, long key, int *changed) { (void)map; (void)key; (void)changed; return DB_UNSUPPORTED; }
+db_status_t db_kv_put(db_kv_t *map, long key, const long *value) { (void)map; (void)key; (void)value; return DB_UNSUPPORTED; }
+db_status_t db_kv_put_ttl(db_kv_t *map, long key, const long *value, long seconds)
+{ (void)map; (void)key; (void)value; (void)seconds; return DB_UNSUPPORTED; }
+db_status_t db_kv_scan(db_kv_t *map, long low, long high, int reverse, db_kv_pair_t *out, size_t capacity,
+                       size_t *count)
+{ (void)map; (void)low; (void)high; (void)reverse; (void)out; (void)capacity; (void)count; return DB_UNSUPPORTED; }
+db_status_t db_kv_sweep(db_kv_t *map, size_t limit, size_t *deleted) { (void)map; (void)limit; (void)deleted; return DB_UNSUPPORTED; }
+db_status_t db_kv_sweep_page(db_kv_t *map, long low, long high, const long *after, size_t limit,
+                             db_kv_sweep_page_t *out)
+{ (void)map; (void)low; (void)high; (void)after; (void)limit; (void)out; return DB_UNSUPPORTED; }
+db_status_t db_kv_sweep_range(db_kv_t *map, long low, long high, size_t limit, size_t *deleted)
+{ (void)map; (void)low; (void)high; (void)limit; (void)deleted; return DB_UNSUPPORTED; }
+db_status_t db_kv_ttl(db_kv_t *map, long key, db_integer_hit_t *out) { (void)map; (void)key; (void)out; return DB_UNSUPPORTED; }
+int db_kv_visible_row(const db_value_t *row, const db_kv_visibility_t *visibility) { (void)row; (void)visibility; return 1; }
+
+#else
+
 enum kv_plan {
     KV_READ, KV_PUT, KV_ADD, KV_UPDATE, KV_UPDATE_NULL, KV_DELETE,
     KV_REMOVE, KV_REMOVE_NULL, KV_BEGIN, KV_COMMIT, KV_ROLLBACK,
@@ -963,3 +1015,4 @@ db_status_t db_kv_sweep_page(db_kv_t *m, long low, long high, const long *after,
     }
     return DB_OK;
 }
+#endif /* DSADB_OMIT_KV */

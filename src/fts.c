@@ -7,6 +7,38 @@
 #include <math.h>
 #include <stdlib.h>
 
+#ifdef DSADB_OMIT_FTS
+/* This build leaves full-text search out (make OMIT=...): calls that need it fail
+ * with SQLSTATE 0A000, and the engine keeps working without it. */
+
+static db_status_t omitted(db_t *db)
+{
+    return db_fail_state(db, "0A000", DB_UNSUPPORTED, 0, "full-text search is not in this build (OMIT=fts)");
+}
+
+db_status_t db_fts_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    (void)ins; (void)args; (void)out;
+    return omitted(s->db);
+}
+db_status_t db_fts_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out)
+{
+    (void)ins; (void)args; (void)out;
+    return omitted(s->db);
+}
+int db_text_candidates(db_stmt_t *s, db_index_t *ix, const db_value_t *query, size_t *count, int *exact,
+                       size_t limit, size_t range)
+{
+    (void)s; (void)ix; (void)query; (void)count; (void)exact; (void)limit; (void)range;
+    return 0;
+}
+db_status_t db_text_check(db_t *db, db_table_t *t, db_index_t *ix) { (void)db; (void)t; (void)ix; return DB_OK; }
+void db_text_drop(db_index_t *ix) { (void)ix; }
+int db_text_index_built(const db_index_t *ix) { (void)ix; return 0; }
+void db_text_note(db_index_t *ix, size_t slot) { (void)ix; (void)slot; }
+
+#else
+
 /* Full-text search, as PostgreSQL has it (tsvector, tsquery, @@,
  * TO_TSVECTOR, TO_TSQUERY, PLAINTO_TSQUERY, PHRASETO_TSQUERY,
  * WEBSEARCH_TO_TSQUERY, TS_RANK, SETWEIGHT, STRIP, TS_HEADLINE) and as
@@ -4226,3 +4258,4 @@ db_status_t db_text_check(db_t *db, db_table_t *t, db_index_t *ix)
     }
     return DB_OK;
 }
+#endif /* DSADB_OMIT_FTS */

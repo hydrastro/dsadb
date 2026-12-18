@@ -13,6 +13,7 @@ where they are installed; the tests that need them say so and skip.
 | `make test-python` | The Python module, the server over PostgreSQL's protocol, sessions side by side under every scheduler and isolation level, replication and point-in-time recovery, monitoring, parallel scans and the buffer pool. Last, the shell (`tests/shell.py`): scripts and their output, the terminal side through a pseudo-terminal (prompts, history, Ctrl-C, Tab, Ctrl-R, paste), connections with each password method and TLS, and, where psql is installed, the same scripts through psql with the output compared byte for byte. |
 | `./scripts/sanitize.sh` | The engine and DSA built with AddressSanitizer and UndefinedBehaviorSanitizer (leak detection on), then the C suites and a selection of the Python ones against the instrumented library. |
 | `make test-torture` | The C suites and `test-differential` again with `DSADB_EVICT_TORTURE=1`: every database gets a buffer pool and evicts every row it can at every statement, so every read path meets evicted rows. |
+| `make test-profile` | Builds the smallest [build profile](build-profiles.md) (`OMIT` with every item) into `build/profile-min` and runs `tests/build_profile.sh`: the core engine answers and every left-out feature fails with SQLSTATE `0A000`. |
 | `nix flake check` | Builds the package in the Nix sandbox, whose check phase runs `make test test-differential`. |
 
 ## Core release gate

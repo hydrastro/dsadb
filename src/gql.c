@@ -5,6 +5,29 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifdef DSADB_OMIT_GQL
+/* This build leaves GQL out (make OMIT=...): calls that need it fail
+ * with SQLSTATE 0A000, and the engine keeps working without it. */
+
+static db_status_t omitted(db_t *db)
+{
+    return db_fail_state(db, "0A000", DB_UNSUPPORTED, 0, "GQL is not in this build (OMIT=gql)");
+}
+
+db_status_t db_gql_rewrite(db_t *db, const char *sql, size_t size, char **out)
+{
+    size_t i = 0;
+    *out = NULL;
+    while (i < size && (sql[i] == ' ' || sql[i] == '\t' || sql[i] == '\n' || sql[i] == '\r')) i++;
+    if (size - i > 5 && (sql[i] | 32) == 'm' && (sql[i + 1] | 32) == 'a' && (sql[i + 2] | 32) == 't' &&
+        (sql[i + 3] | 32) == 'c' && (sql[i + 4] | 32) == 'h' &&
+        (sql[i + 5] == ' ' || sql[i + 5] == '\t' || sql[i + 5] == '\n' || sql[i + 5] == '('))
+        return omitted(db);
+    return DB_OK;
+}
+
+#else
+
 /* GQL (ISO/IEC 39075:2024) linear queries, compiled into the SQL/PGQ
  * GRAPH_TABLE that runs them:
  *
@@ -1064,3 +1087,4 @@ db_status_t db_gql_rewrite(db_t *db, const char *sql, size_t size, char **out)
     *out = o.text;
     return DB_OK;
 }
+#endif /* DSADB_OMIT_GQL */

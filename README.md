@@ -196,6 +196,7 @@ are in [docs/performance.md](docs/performance.md#benchmark-results).
 | [GQL](docs/gql.md) | `MATCH ... RETURN` queries over property graphs, next to SQL |
 | [Graph paths](docs/graph-paths.md) | batched minimum-hop paths and distances in C and Python, SQL multigraph reference and benchmarks |
 | [Graph topology](docs/graph-topology.md) | native dependency rounds, blocked vertices and a deterministic cycle witness |
+| [Build profiles](docs/build-profiles.md) | `make OMIT=...`: builds without GQL, graph search, periods, spatial, text, vectors or key-value |
 | [Roadmap](docs/roadmap.md) | what is still open |
 
 ## Tests
@@ -205,6 +206,7 @@ make test                  # the C suites: the C API, storage faults and crashes
 make test-differential     # randomized comparisons with SQLite and Python models, then the Python suites
 ./scripts/sanitize.sh      # the same under AddressSanitizer and UndefinedBehaviorSanitizer
 make test-torture          # again, with every row evicted at every statement
+make test-profile          # the smallest build profile and its smoke test
 nix flake check            # the Nix build, which runs make test test-differential
 ```
 

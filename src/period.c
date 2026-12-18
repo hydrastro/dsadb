@@ -5,6 +5,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef DSADB_OMIT_PERIOD
+/* This build leaves period indexes out (make OMIT=...): calls that need it fail
+ * with SQLSTATE 0A000, and the engine keeps working without it. */
+
+void db_period_drop(db_index_t *ix) { (void)ix; }
+void db_period_note(db_index_t *ix, size_t pos) { (void)ix; (void)pos; }
+int db_period_valid(const db_index_t *ix) { (void)ix; return 1; }
+int db_period_type(int type) { (void)type; return 0; }
+int db_period_candidates(db_stmt_t *s, db_table_t *t, db_index_t *ix, const db_value_t *low,
+                         const db_value_t *high, size_t cap, size_t **slots, size_t *capacity, size_t *count)
+{
+    (void)s; (void)t; (void)ix; (void)low; (void)high; (void)cap; (void)slots; (void)capacity; (void)count;
+    return 0;
+}
+
+#else
+
 /* A period index: dsa's interval tree over an ordinary index whose first
  * two columns are a period's start and end, answering "which rows'
  * periods may meet [low, high]" for CONTAINS, OVERLAPS, EQUALS and their
@@ -243,3 +260,4 @@ int db_period_candidates(db_stmt_t *s, db_table_t *t, db_index_t *ix, const db_v
     s->search_stats.period_delta = x->count;
     return 1;
 }
+#endif /* DSADB_OMIT_PERIOD */

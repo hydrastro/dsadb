@@ -3,6 +3,23 @@
 
 #include <string.h>
 
+#ifdef DSADB_OMIT_NATIVE_GRAPH
+/* This build leaves the native graph search out (make OMIT=...): calls that need it fail
+ * with SQLSTATE 0A000, and the engine keeps working without it. */
+
+static db_status_t omitted(db_t *db)
+{
+    return db_fail_state(db, "0A000", DB_UNSUPPORTED, 0, "native graph search is not in this build (OMIT=native_graph)");
+}
+
+db_status_t db_reach_materialize(db_stmt_t *s, db_derived_t *d)
+{
+    (void)d;
+    return omitted(s->db);
+}
+
+#else
+
 /* MATCH ANY's search, natively: the rows of a dsadb_graph_reach source
  * (sql.c, graph_reach_sql). Its query gives the starts; its edges query
  * every (source, destination) pair and its vertices query every
@@ -393,3 +410,4 @@ db_status_t db_reach_materialize(db_stmt_t *s, db_derived_t *d)
     d->ready = 1;
     return DB_OK;
 }
+#endif /* DSADB_OMIT_NATIVE_GRAPH */

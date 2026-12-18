@@ -12235,7 +12235,7 @@ static db_status_t graph_reach_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *
     graph_scan_t *scan;
     int native;
     cap = unbounded ? lo : hi;
-    native = p->stmt->db->settings[DB_SETTING_NATIVE_GRAPH_SEARCH] &&
+    native = DSADB_HAS_NATIVE_GRAPH && p->stmt->db->settings[DB_SETTING_NATIVE_GRAPH_SEARCH] &&
              graph_integer_column(p, edge->src_table, edge->src_id) &&
              graph_integer_column(p, edge->dst_table, edge->dst_id) &&
              graph_integer_column(p, edge->edge_table, edge->edge_src) &&

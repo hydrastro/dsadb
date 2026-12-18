@@ -7,6 +7,49 @@
 #include <stdlib.h>
 #include <time.h>
 
+#ifdef DSADB_OMIT_VECTOR
+/* This build leaves vectors out (make OMIT=...): calls that need it fail
+ * with SQLSTATE 0A000, and the engine keeps working without it. */
+
+static db_status_t omitted(db_t *db)
+{
+    return db_fail_state(db, "0A000", DB_UNSUPPORTED, 0, "vector support is not in this build (OMIT=vector)");
+}
+
+db_status_t db_vector_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    (void)ins; (void)args; (void)out;
+    return omitted(s->db);
+}
+db_status_t db_vector_knn_build(db_stmt_t *projection, size_t dimensions, unsigned int signature_bits,
+                                size_t max_rows, db_vector_knn_t **out)
+{
+    (void)dimensions; (void)signature_bits; (void)max_rows;
+    *out = NULL;
+    return omitted(projection->db);
+}
+void db_vector_knn_free(db_vector_knn_t *index) { (void)index; }
+db_status_t db_vector_knn_search(db_vector_knn_t *index, const double *query, size_t dimensions, size_t k,
+                                 const db_vector_ann_options_t *approximate, db_vector_neighbor_t *hits,
+                                 size_t *count, db_vector_knn_stats_t *stats)
+{
+    (void)index; (void)query; (void)dimensions; (void)k; (void)approximate; (void)hits; (void)stats;
+    if (count) *count = 0;
+    return DB_UNSUPPORTED;
+}
+db_status_t db_vector_text(db_t *db, const db_value_t *text, int type, db_value_t *out)
+{
+    (void)text; (void)type; (void)out;
+    return omitted(db);
+}
+db_status_t db_vector_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out)
+{
+    (void)ins; (void)args; (void)out;
+    return omitted(s->db);
+}
+
+#else
+
 /* Vectors as pgvector has them. VECTOR(n) is DOUBLE PRECISION ARRAY[n],
  * and any array of numbers is a vector: <-> is the L2 (Euclidean)
  * distance, <=> the cosine distance, <#> the negative inner product and
@@ -797,3 +840,4 @@ db_status_t db_vector_knn_search(db_vector_knn_t *index, const double *query, si
     if (stats) *stats = s.stats;
     return DB_OK;
 }
+#endif /* DSADB_OMIT_VECTOR */

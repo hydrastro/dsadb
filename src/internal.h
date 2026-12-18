@@ -1214,6 +1214,13 @@ struct db_match;
 /* MATCH ANY's search run natively (graph_reach.c): the derived table's
  * query gives the starts, edges every (source, destination) pair the
  * caller may read, vertices the destination keys the caller may read. */
+/* Build profiles (make OMIT=...): 1 when the subsystem is compiled in. */
+#ifdef DSADB_OMIT_NATIVE_GRAPH
+#define DSADB_HAS_NATIVE_GRAPH 0
+#else
+#define DSADB_HAS_NATIVE_GRAPH 1
+#endif
+
 typedef struct db_reach {
     struct db_derived *edges, *vertices;
     size_t lo, hi;

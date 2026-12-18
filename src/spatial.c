@@ -25,6 +25,46 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef DSADB_OMIT_SPATIAL
+/* This build leaves spatial functions out (make OMIT=...): calls that need it fail
+ * with SQLSTATE 0A000, and the engine keeps working without it. */
+
+static db_status_t omitted(db_t *db)
+{
+    return db_fail_state(db, "0A000", DB_UNSUPPORTED, 0, "spatial support is not in this build (OMIT=spatial)");
+}
+
+int db_spatial_argument(db_op_t op, size_t i) { (void)op; (void)i; return 0; }
+int db_spatial_candidates(db_stmt_t *s, const db_spatial_window_t *window, db_spatial_result_t *result)
+{
+    (void)s; (void)window; (void)result;
+    return 0;
+}
+int db_spatial_covers_all(const db_stmt_t *s, const db_spatial_window_t *window) { (void)s; (void)window; return 0; }
+int db_spatial_decode(db_stmt_t *s, const db_value_t *window, db_spatial_window_t *out)
+{
+    (void)s; (void)window; (void)out;
+    return 0;
+}
+void db_spatial_drop(db_index_t *ix) { (void)ix; }
+int db_spatial_expand(db_spatial_window_t *window, const db_value_t *radius) { (void)window; (void)radius; return 0; }
+db_status_t db_spatial_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    (void)ins; (void)args; (void)out;
+    return omitted(s->db);
+}
+void db_spatial_note(db_index_t *ix, size_t pos) { (void)ix; (void)pos; }
+void db_spatial_release(db_stmt_t *s) { (void)s; }
+db_status_t db_spatial_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out)
+{
+    (void)ins; (void)args; (void)out;
+    return omitted(s->db);
+}
+int db_spatial_valid(const db_index_t *ix) { (void)ix; return 1; }
+int db_spatial_warm(const db_stmt_t *s) { (void)s; return 0; }
+
+#else
+
 enum { G_POINT = 1, G_LINE, G_POLYGON, G_MULTIPOINT, G_MULTILINE, G_MULTIPOLYGON, G_COLLECTION };
 
 typedef struct ring {
@@ -1997,3 +2037,4 @@ db_status_t db_spatial_function(db_stmt_t *s, const db_instruction_t *ins, const
     geom_free(&b);
     return status;
 }
+#endif /* DSADB_OMIT_SPATIAL */

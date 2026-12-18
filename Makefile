@@ -19,6 +19,11 @@ TLS_LIBS ?= $(shell pkg-config --libs openssl 2>/dev/null || echo -lssl -lcrypto
 endif
 # Named time zones: a tz database's directory read before $$TZDIR's and the
 # usual places (make DSADB_TZDIR=/path/to/zoneinfo; Nix builds pass tzdata's).
+# Build profiles: subsystems a build leaves out, e.g. make OMIT="gql vector kv".
+# Each becomes stubs that fail with SQLSTATE 0A000 (see docs/build-profiles.md).
+OMIT ?=
+OMITTABLE = gql native_graph period spatial fts vector kv
+OMIT_CFLAGS = $(foreach f,$(OMIT),$(if $(filter $(f),$(OMITTABLE)),-DDSADB_OMIT_$(shell echo $(f) | tr a-z A-Z),$(error unknown OMIT item $(f); choose from $(OMITTABLE))))
 DSADB_TZDIR ?=
 ZONE_CFLAGS = $(if $(DSADB_TZDIR),-DDSADB_TZDIR='"$(DSADB_TZDIR)"')
 STRICT_CFLAGS = -std=c89 -pedantic-errors -Wall -Wextra -Werror \
@@ -38,10 +43,10 @@ $(BUILD_DIR):
 	mkdir -p $@
 
 $(BUILD_DIR)/%.o: src/%.c include/db.h src/internal.h Makefile | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -fPIC $(INCLUDES) -c $< -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(OMIT_CFLAGS) -fPIC $(INCLUDES) -c $< -o $@
 
 $(BUILD_DIR)/zones.o: src/zones.c include/db.h src/internal.h Makefile | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(ZONE_CFLAGS) -fPIC $(INCLUDES) -c $< -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(ZONE_CFLAGS) $(OMIT_CFLAGS) -fPIC $(INCLUDES) -c $< -o $@
 
 $(BUILD_DIR)/snapshot.o $(BUILD_DIR)/indexed_snapshot.o $(BUILD_DIR)/snapshot_file.o $(BUILD_DIR)/live.o: src/snapshot.h
 $(BUILD_DIR)/snapshot.o: src/paged_writer.inc
@@ -82,6 +87,12 @@ $(BUILD_DIR)/test-dump-file: tests/dump_file.c src/dump_file.c src/dump_file.h $
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(INCLUDES) $(LDFLAGS) \
 	  -Wl,--wrap=write,--wrap=fsync,--wrap=close,--wrap=linkat \
 	  -o $@ tests/dump_file.c src/dump_file.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
+.PHONY: test-profile
+# The smallest build profile, in its own build directory, then its smoke test.
+test-profile:
+	$(MAKE) BUILD_DIR=$(BUILD_DIR)/profile-min OMIT="$(OMITTABLE)" $(BUILD_DIR)/profile-min/dsadb
+	sh tests/build_profile.sh $(BUILD_DIR)/profile-min/dsadb
 
 .PHONY: test-dump-to
 test-dump-to: $(BUILD_DIR)/dsadb $(BUILD_DIR)/test-dump-file
