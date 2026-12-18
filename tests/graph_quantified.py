@@ -258,6 +258,42 @@ def filters():
                     "(y IS place) COLUMNS (x.id AS s)) g", '0A000')
 
 
+def reversed_patterns():
+    """(a)<-[e]-(b) is (b)-[e]->(a), for chains, searches and filters."""
+    rng = random.Random(11)
+    for trial in range(6):
+        vertices = set(range(1, 9))
+        edges = [(100 + i, rng.randint(1, 8), rng.randint(1, 8)) for i in range(rng.randint(3, 16))]
+        with dsadb.connect() as db:
+            build(db, vertices, edges)
+            for prefix, q in (('', ''), ('', '{2}'), ('', '{1,3}'), ('ANY', '{1,}'), ('ANY SHORTEST', '{2,4}')):
+                forward = db.execute("SELECT s, t FROM GRAPH_TABLE(net MATCH %s (x IS place)-[r IS road]->%s"
+                                     "(y IS place) COLUMNS (x.id AS s, y.id AS t)) g ORDER BY s, t" % (prefix, q))
+                back = db.execute("SELECT s, t FROM GRAPH_TABLE(net MATCH %s (y IS place)<-[r IS road]-%s"
+                                  "(x IS place) COLUMNS (x.id AS s, y.id AS t)) g ORDER BY s, t" % (prefix, q))
+                check(back, forward, ('reversed', trial, prefix, q))
+            for t in range(1, 9):
+                who = db.execute("SELECT s FROM GRAPH_TABLE(net MATCH ANY (y IS place WHERE y.id = ?)<-[r IS road]-{1,}"
+                                 "(x IS place) COLUMNS (x.id AS s)) g ORDER BY s", (t,))
+                check([s for (s,) in who], [s for s, u in reachable(vertices, edges, 1, None) if u == t],
+                      ('who reaches', trial, t))
+    with dsadb.connect() as db:
+        build(db, {7, 8}, [])
+        db.execute("CREATE TABLE person (id INTEGER PRIMARY KEY, name TEXT)")
+        db.execute("CREATE TABLE lives (id INTEGER PRIMARY KEY, p INTEGER, c INTEGER)")
+        db.execute("INSERT INTO person VALUES (1, 'Ann'), (2, 'Bo')")
+        db.execute("INSERT INTO lives VALUES (100, 1, 7), (101, 2, 7), (102, 2, 8)")
+        db.execute("""CREATE PROPERTY GRAPH home VERTEX TABLES (person KEY (id) LABEL who PROPERTIES (name),
+                                                         city KEY (id) LABEL town PROPERTIES (name))
+            EDGE TABLES (lives KEY (id) SOURCE KEY (p) REFERENCES person (id)
+                         DESTINATION KEY (c) REFERENCES city (id) LABEL lives_in)""")
+        got = db.execute("SELECT * FROM GRAPH_TABLE(home MATCH (c IS town WHERE c.id = ?)<-[l IS lives_in]-(w IS who) "
+                         "COLUMNS (c.name AS town, w.name AS resident, l.id AS edge)) g ORDER BY 2", (7,))
+        check(got, [('c7', 'Ann', 100), ('c7', 'Bo', 101)], 'reversed between two tables')
+        failure(db, "SELECT * FROM GRAPH_TABLE(home MATCH (w IS who)<-[l IS lives_in]-(c IS town) "
+                    "COLUMNS (w.id AS w)) g", '42704')
+
+
 def errors():
     with dsadb.connect() as db:
         build(db, {1, 2}, [(10, 1, 2)])
@@ -290,5 +326,6 @@ policies()
 supplier_within_two_hops()
 large()
 filters()
+reversed_patterns()
 errors()
 print("quantified GRAPH_TABLE: %d checks passed" % checks)

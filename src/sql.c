@@ -12173,7 +12173,7 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
     char prev[32], here[32];
     const char *keys[3], *labels[3], *columns[DB_MAX_COLUMNS], *prev_key;
     size_t n, aliases, i, j, nf, field_idx[DB_MAX_COLUMNS], lo, hi, hop, count, k;
-    int quantified, reach, unbounded;
+    int quantified, reach, unbounded, reversed;
     graph_filter_t filters[3];
     unsigned char slots[DB_MAX_COLUMNS];
     if (p->stmt->db->defining || p->stmt->db->scope_set || p->in_function) {
@@ -12198,10 +12198,13 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
     unbounded = 0;
     filters[1].field = filters[1].value = NULL;
     graph_vertex_item(p, vars, &m->src_label, &filters[0]);
+    /* (a)<-[e]-(b) is (b)-[e]->(a): read either way, then turned round. */
+    reversed = p->status == DB_OK && p->token == TK_LT;
+    if (reversed) advance(p);
     expect(p, TK_MINUS);
     graph_pattern_item(p, TK_LBRACKET, TK_RBRACKET, vars + 1, &m->edge_label);
     expect(p, TK_MINUS);
-    expect(p, TK_GT);
+    if (!reversed) expect(p, TK_GT);
     /* {n} or {m,n}: every path of m to n such edges. */
     lo = hi = 1;
     quantified = p->status == DB_OK && p->token == TK_LBRACE;
@@ -12233,6 +12236,14 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
         }
     }
     graph_vertex_item(p, vars + 2, &m->dst_label, &filters[2]);
+    if (reversed && p->status == DB_OK) {
+        graph_filter_t f;
+        const char *label;
+        char *var;
+        var = vars[0]; vars[0] = vars[2]; vars[2] = var;
+        label = m->src_label; m->src_label = m->dst_label; m->dst_label = label;
+        f = filters[0]; filters[0] = filters[2]; filters[2] = f;
+    }
     expect_keyword(p, "columns");
     expect(p, TK_LPAREN);
     if (p->status != DB_OK) return NULL;

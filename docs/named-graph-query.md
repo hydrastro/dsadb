@@ -127,6 +127,19 @@ cyclic graphs; use `EXISTS` or `DISTINCT` when only reachability matters.
 self-loops, parallel and dangling edges against an independent walk
 counter, with policies hiding vertices and edges along paths.
 
+### Edges pointing back
+
+`(a)<-[e IS label]-(b)` matches an edge from b to a; it is the same
+pattern as `(b)-[e IS label]->(a)`, written from the other end, and takes
+the same quantifiers, prefixes and filters. To ask who can reach a
+vertex, start the search at it:
+
+```sql
+SELECT g.from_name
+FROM GRAPH_TABLE(net MATCH ANY (y IS place WHERE y.id = 3)<-[r IS road]-{1,}(x IS place)
+                 COLUMNS (x.name AS from_name)) g;
+```
+
 ### Reachability: MATCH ANY
 
 `MATCH ANY` (or `MATCH ANY SHORTEST`, the same here, since only the end
