@@ -104,7 +104,12 @@ def main():
                          "WHERE k = ?", (lo, hi, key)),
                         ("SELECT p.id, x.id FROM probe p JOIN %s FOR SYSTEM_TIME AS OF CAST(? AS TIMESTAMP(6)) x "
                          "ON x.k = p.k", (at,))):
-                    check(rows(db, sql % "v", params), rows(db, sql % "w", params), sql)
+                    want = rows(db, sql % "w", params)
+                    for probe in (1, 6400, 1 << 30):
+                        # Keyed joins always, by cost, never: the same rows.
+                        db.execute("SET cost_probe = %d" % probe)
+                        check(rows(db, sql % "v", params), want, (sql, probe))
+                    db.execute("RESET cost_probe")
             db.close()
             db = dsadb.connect(live=live)
             for name in ("vk", "vkn", "vn"):

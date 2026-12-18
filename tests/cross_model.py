@@ -203,6 +203,10 @@ def main():
         for name, (sql, args) in PARTS.items():
             print("| %s | %.2f ms |" % (name, timed(db, sql, args(1, "coffee", moment))))
         print("| the whole query | %.2f ms |" % timed(db, QUERY, params(1, "coffee", moment, 10)))
+        db.execute("SET cost_probe = %d" % (1 << 30))
+        print("| ... with keyed joins priced out (cost_probe at its maximum) | %.2f ms |"
+              % timed(db, QUERY, params(1, "coffee", moment, 10)))
+        db.execute("RESET cost_probe")
         db.execute("CREATE INDEX place_at ON place USING rtree (at)")
         db.execute("SET hybrid_search = off")
         print("| ... with an R-tree on the points, hybrid_search off | %.2f ms |"

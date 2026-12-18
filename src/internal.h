@@ -480,7 +480,7 @@ typedef enum db_info_kind {
     INFO_PG_STAT_INDEXES, INFO_PG_STATIO_TABLES, INFO_PG_STATIO_INDEXES, INFO_PG_REPLICATION_SLOTS,
     INFO_PG_PREPARED_XACTS, INFO_PG_STAT_USER_FUNCTIONS, INFO_PG_STAT_SYS_TABLES, INFO_PG_LS_WALDIR,
     INFO_PG_PUBLICATION_TABLES, INFO_PG_SUBSCRIPTION,
-    INFO_DSADB_BUFFER_POOL, INFO_DSADB_STORAGE
+    INFO_DSADB_BUFFER_POOL, INFO_DSADB_STORAGE, INFO_DSADB_ENGINES
 } db_info_kind_t;
 db_info_kind_t db_pg_catalog_view(const char *name);
 /* monitor.c: the counters' clock and hooks. */
@@ -1854,6 +1854,8 @@ enum {
     DB_SETTING_CANDIDATE_BUDGET,
     DB_SETTING_PERIOD_DELTA_LIMIT,
     DB_SETTING_NATIVE_GRAPH_SEARCH,
+    DB_SETTING_COST_ROW,
+    DB_SETTING_COST_PROBE,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -3278,6 +3280,16 @@ typedef struct db_mirror_info {
     unsigned long builds, catch_ups;
 } db_mirror_info_t;
 void db_mirror_describe(const db_table_t *t, db_mirror_info_t *out);
+/* engine.c: the engines behind the planner and their costs. */
+typedef struct db_engine {
+    const char *name, *model, *answers, *cost;
+    int in_build;
+} db_engine_t;
+const db_engine_t *db_engines(size_t *count);
+double db_cost_row(const db_t *db);
+double db_cost_probe(const db_t *db);
+int db_cost_keyed_join(const db_t *db, double rows_before, double arms, double rows_whole);
+
 /* ddl.c: a catalog key as SQL; an index's definition after ON t. */
 void db_sql_key(db_sql_text_t *b, const char *key);
 db_status_t db_index_definition(db_t *db, const db_table_t *t, const char *name, db_sql_text_t *b);

@@ -78,6 +78,12 @@
 #if DSADB_DEFAULT_HYBRID_PROBE_LIMIT < 0 || DSADB_DEFAULT_HYBRID_PROBE_LIMIT > DB_HYBRID_PROBE_MAX
 #error DSADB_DEFAULT_HYBRID_PROBE_LIMIT must be between 0 and 128
 #endif
+#ifndef DSADB_DEFAULT_COST_ROW
+#define DSADB_DEFAULT_COST_ROW 100
+#endif
+#ifndef DSADB_DEFAULT_COST_PROBE
+#define DSADB_DEFAULT_COST_PROBE 6400
+#endif
 #ifndef DSADB_DEFAULT_NATIVE_GRAPH_SEARCH
 #define DSADB_DEFAULT_NATIVE_GRAPH_SEARCH 1
 #endif
@@ -312,7 +318,12 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "and end) before rebuilding on a later read. Zero discards the tree on the first change", NULL },
     { "native_graph_search", SETTING_BOOL, 0, 1, DSADB_DEFAULT_NATIVE_GRAPH_SEARCH,
       "on runs GRAPH_TABLE's and GQL's MATCH ANY over integer keys as a native breadth-first search over "
-      "a compressed sparse row of the visible edges; off keeps the recursive query", NULL }
+      "a compressed sparse row of the visible edges; off keeps the recursive query", NULL },
+    { "cost_row", SETTING_INT, 1, 1L << 20, DSADB_DEFAULT_COST_ROW,
+      "the cost of reading one row in a scan, the unit the engines' costs are in (dsadb_engines)", NULL },
+    { "cost_probe", SETTING_INT, 1, 1L << 30, DSADB_DEFAULT_COST_PROBE,
+      "the cost of one index probe, in cost_row's units: 6400 against 100, a probe costs as 64 rows read "
+      "(dsadb_engines)", NULL }
 };
 
 static int spec_kind(int kind)

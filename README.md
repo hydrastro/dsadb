@@ -197,6 +197,7 @@ are in [docs/performance.md](docs/performance.md#benchmark-results).
 | [GQL](docs/gql.md) | `MATCH ... RETURN` queries over property graphs, next to SQL |
 | [Graph paths](docs/graph-paths.md) | batched minimum-hop paths and distances in C and Python, SQL multigraph reference and benchmarks |
 | [Graph topology](docs/graph-topology.md) | native dependency rounds, blocked vertices and a deterministic cycle witness |
+| [Engines and costs](docs/engines.md) | `dsadb_engines`: the engines behind every model, and the cost units the planner weighs them in |
 | [Documents](docs/documents.md) | MongoDB shell calls as statements: `db.users.find({age: {$gte: 30}})`, compiled into SQL |
 | [Build profiles](docs/build-profiles.md) | `make OMIT=...`: builds without GQL, graph search, periods, spatial, text, vectors or key-value |
 | [Roadmap](docs/roadmap.md) | what is still open |

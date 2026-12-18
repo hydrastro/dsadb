@@ -21,5 +21,8 @@ expect '2' 'CREATE TABLE p(id INTEGER PRIMARY KEY, s INTEGER, e INTEGER);
 CREATE INDEX p_valid ON p (s, e);
 INSERT INTO p VALUES (1, 1, 5), (2, 3, 9), (3, 10, 12);
 SELECT count(*) FROM p WHERE s < 6 AND e > 4;'
+expect 'FALSE' "SELECT in_build FROM dsadb_engines WHERE engine = 'graph csr';"
+expect 'FALSE' "SELECT in_build FROM dsadb_engines WHERE engine = 'r-tree';"
+expect 'TRUE' "SELECT in_build FROM dsadb_engines WHERE engine = 'column copy';"
 [ $fail = 0 ] && echo "build profile: ok"
 exit $fail

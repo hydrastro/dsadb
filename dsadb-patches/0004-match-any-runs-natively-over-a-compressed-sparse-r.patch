@@ -1,0 +1,906 @@
+diff --git a/Makefile b/Makefile
+index 2383e6bf30db7f4f5bf215e3e5c716b427efbebd..f7b5424c8bb91aa99fff0e4c9fe638b2802ccd4e 100644
+--- a/Makefile
++++ b/Makefile
+@@ -24,7 +24,7 @@ ZONE_CFLAGS = $(if $(DSADB_TZDIR),-DDSADB_TZDIR='"$(DSADB_TZDIR)"')
+ STRICT_CFLAGS = -std=c89 -pedantic-errors -Wall -Wextra -Werror \
+   -Wdeclaration-after-statement -Wstrict-prototypes -Wmissing-prototypes
+ INCLUDES = -Iinclude -Isrc $(DSA_CFLAGS)
+-SOURCES = src/catalog.c src/information_schema.c src/string.c src/json.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/indexed_snapshot.c src/postings.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/comment.c src/keymap.c src/kv.c src/graph.c src/graph_projection.c src/graph_partition.c src/graph_catalog.c src/graph_named.c src/graph_topology.c src/graph_routes.c src/digest.c src/format.c src/collate.c src/vector.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/period.c src/gql.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c src/heap.c src/evict.c
++SOURCES = src/catalog.c src/information_schema.c src/string.c src/json.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/indexed_snapshot.c src/postings.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/comment.c src/keymap.c src/kv.c src/graph.c src/graph_projection.c src/graph_partition.c src/graph_catalog.c src/graph_named.c src/graph_topology.c src/graph_routes.c src/digest.c src/format.c src/collate.c src/vector.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/period.c src/gql.c src/graph_reach.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c src/heap.c src/evict.c
+ OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
+ # The optional Python module follows CPython's C dialect, not C89.
+ PYTHON_INCLUDE ?= $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_paths()["include"])' 2>/dev/null)
+diff --git a/docs/gql.md b/docs/gql.md
+index 5291a0ccfb34780fa76e619ec1003e9af21e49c8..9a73ed2c4b91c170557b320d60b68a36e9719651 100644
+--- a/docs/gql.md
++++ b/docs/gql.md
+@@ -56,7 +56,8 @@ it: one `GRAPH_TABLE` per path, joined on the keys of shared variables,
+ with `WHERE`, `RETURN`, `GROUP BY`, `ORDER BY`, `OFFSET` and `LIMIT` around
+ them. Both languages run the same graph matching, take the same
+ privileges and row policies, and use the same plans (the `WHERE` key
+-pushdown, joins filled per key, `MATCH ANY`'s breadth-first search).
++pushdown, joins filled per key, `MATCH ANY`'s native breadth-first search
++over a compressed sparse row).
+ `EXPLAIN MATCH ...` shows that plan.
+ 
+ A property map's first pair and a vertex `WHERE` of the form `v.p = value`
+diff --git a/docs/named-graph-query.md b/docs/named-graph-query.md
+index ea3000eb1f6725ee783fcf26d264bee99914842b..67f8a5acf243124ac5762ff029adff2fb6bf3da7 100644
+--- a/docs/named-graph-query.md
++++ b/docs/named-graph-query.md
+@@ -188,10 +188,23 @@ FROM GRAPH_TABLE(net MATCH (x IS place WHERE x.name = 'A')-[r IS road]-{1,2}(y I
+ 
+ `MATCH ANY` (or `MATCH ANY SHORTEST`, the same here, since only the end
+ vertices are projected) returns each pair of end vertices joined by at
+-least one path of the allowed lengths, once. Nothing enumerates paths: a
+-breadth-first search runs as a recursive query over the vertex keys, so
+-cycles and dense graphs cost at most vertices × lengths states. The bound
+-may be as long as 65,535 edges, or open, `{m,}`.
++least one path of the allowed lengths, once. Nothing enumerates paths:
++a breadth-first search visits each (vertex, length) state once, so cycles
++and dense graphs cost at most vertices × lengths states. The bound may be
++as long as 65,535 edges, or open, `{m,}`.
++
++The search runs natively. The starts, every edge and every destination
++vertex are read once, through the caller's privileges and policies, laid
++out as a compressed sparse row (numbered by key when the keys are compact,
++after dsa's radix sort otherwise) and searched with per-search stamps, so
++each start costs its own reach. For `{1,n}` and `{1,}` one state per
++vertex is enough, since the shortest length decides. `EXPLAIN` shows
++`NATIVE BREADTH FIRST SEARCH OVER CSR`. `SET native_graph_search = off`
++(default on, `DSADB_DEFAULT_NATIVE_GRAPH_SEARCH`) runs the same search as a
++recursive SQL query instead, as before; the tests compare the two. A
++search from one vertex of 100,000 over 300,000 edges reaching 94,000
++vertices went from 573 ms as a recursive query to 113 ms; short searches
++cost about the same either way, the edge read setting the floor.
+ 
+ ```sql
+ -- Every city reachable from A, by any number of roads.
+@@ -211,8 +224,7 @@ start of a search, and around all lengths at once when there are
+ several; each appears once in the generated query, so a `?` keeps its
+ place among the statement's parameters. A property filter is bound
+ and revalidated like a projected property. Policies and privileges apply
+-to every vertex and edge the search passes, as for paths. From one start in a graph of 20,000 cities and 80,000 roads, every
+-reachable city is found in about a tenth of a second.
++to every vertex and edge the search passes, as for paths.
+ 
+ #### Several edge patterns
+ 
+diff --git a/src/db.c b/src/db.c
+index d82d389fbffc1d9f8a121d53b203694599cc9e36..44686ca30d4940301da00d5dd8f17e63d440a630 100644
+--- a/src/db.c
++++ b/src/db.c
+@@ -3823,6 +3823,11 @@ static void sort_subquery(db_derived_t *d, int collation)
+ /* FOR SYSTEM_TIME keeps a version only when its row end is past the
+  * first bound (the lesser, for BETWEEN SYMMETRIC): the history's arm is
+  * told so for this materialization, and keep_versions still decides. */
++static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offset);
++
++/* A derived table's rows, for sources computed from another (graph_reach.c). */
++db_status_t db_derived_materialize(db_stmt_t *s, db_derived_t *d) { return materialize_source(s, d, 0); }
++
+ static db_status_t time_bound(db_stmt_t *s, db_derived_t *d)
+ {
+     db_value_t bound[2];
+@@ -3853,6 +3858,7 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offs
+     if (d->ready) return DB_OK;
+     if (d->recursive) return materialize_recursive(s, d);
+     if (d->match) return db_match_materialize(s, d);
++    if (d->reach) return db_reach_materialize(s, d);
+     if (d->file) return db_copy_read(s, d);
+     if (d->call) {
+         int empty;
+diff --git a/src/graph_reach.c b/src/graph_reach.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..8778d5ee554ed108b8541cf0405744d0a36213ef
+--- /dev/null
++++ b/src/graph_reach.c
+@@ -0,0 +1,395 @@
++#include "internal.h"
++#include <dsa/algorithms/sort.h>
++
++#include <string.h>
++
++/* MATCH ANY's search, natively: the rows of a dsadb_graph_reach source
++ * (sql.c, graph_reach_sql). Its query gives the starts; its edges query
++ * every (source, destination) pair and its vertices query every
++ * destination key, all read through the caller's privileges and policies.
++ * An edge counts when its destination is a vertex the caller may read.
++ * Keys are integers, numbered densely (directly by key when the keys are
++ * compact, else after dsa's radix sort), and the edges laid out as a
++ * compressed sparse row searched breadth first from each start.
++ *
++ * A state is (vertex, length), lengths capped at hi, or at lo for {lo,},
++ * as in the recursive query this replaces. For lo = 1 the shortest length
++ * to a vertex decides, so one state per vertex is enough and the search
++ * stops at layer hi; a start is its own end when an edge comes back to it
++ * in time. Stamps per search make each start cost its own reach, not the
++ * graph's size. Each (start, end) pair is one row. */
++
++typedef struct reach_graph {
++    long *ids;                   /* Dense index -> key. */
++    size_t n, edges;
++    /* Key -> dense index: directly over [base, base + range) when keys
++     * are compact, else by binary search over sorted ids. */
++    size_t *direct, range;
++    long base;
++    int sorted;
++    size_t *offsets, *targets;   /* CSR: targets[offsets[v] .. offsets[v + 1]). */
++    size_t *queue;
++    unsigned *stamp;             /* Per state: the search that reached it. */
++    unsigned char *hit;          /* Per vertex, for the current start. */
++    size_t states;
++} reach_graph_t;
++
++static int integer_cell(const db_value_t *v, long *out)
++{
++    if (v->type != DB_INTEGER && v->type != DB_BIGINT) return 0;
++    *out = v->u.basic.integer;
++    return 1;
++}
++
++static size_t find_sorted(const long *v, size_t n, long key)
++{
++    size_t lo, hi, mid;
++    lo = 0;
++    hi = n;
++    while (lo < hi) {
++        mid = lo + (hi - lo) / 2;
++        if (v[mid] < key) lo = mid + 1;
++        else hi = mid;
++    }
++    return lo < n && v[lo] == key ? lo : DB_NONE;
++}
++
++static size_t index_of(const reach_graph_t *g, long key)
++{
++    if (g->sorted) return find_sorted(g->ids, g->n, key);
++    if (key < g->base || (unsigned long)(key - g->base) >= g->range) return DB_NONE;
++    return g->direct[key - g->base];
++}
++
++#define BIAS(x) ((unsigned long)(x) ^ (~0UL ^ (~0UL >> 1)))
++
++/* Sorted distinct values, by dsa's radix sort over biased keys. */
++static db_status_t sort_unique(db_stmt_t *s, long *v, size_t *n)
++{
++    unsigned long *keys, *scratch;
++    size_t i, k;
++    if (*n < 2) return DB_OK;
++    keys = (unsigned long *)db_alloc(s->db, *n * sizeof(unsigned long));
++    scratch = (unsigned long *)db_alloc(s->db, *n * sizeof(unsigned long));
++    if (!keys || !scratch) {
++        db_free(s->db, keys);
++        db_free(s->db, scratch);
++        return db_alloc_error(s->db);
++    }
++    for (i = 0; i < *n; i++) keys[i] = BIAS(v[i]);
++    ds_radix_sort_ulong(keys, *n, scratch);
++    for (i = k = 0; i < *n; i++)
++        if (!k || keys[k - 1] != keys[i]) keys[k++] = keys[i];
++    for (i = 0; i < k; i++) v[i] = (long)BIAS(keys[i]);
++    *n = k;
++    db_free(s->db, keys);
++    db_free(s->db, scratch);
++    return DB_OK;
++}
++
++static db_status_t emit(db_stmt_t *s, db_table_t *t, long start, long end)
++{
++    db_row_slot_t slot;
++    size_t i;
++    if (t->last_id == DB_ROW_ID_MAX) return db_fail(s->db, DB_LIMIT, 0, "too many derived rows");
++    slot.id = ++t->last_id;
++    slot.stored = (db_value_t *)db_calloc(s->db, 2, sizeof(*slot.stored));
++    if (!slot.stored) return db_alloc_error(s->db);
++    if (ds_vec_push(&t->rows, &slot) != DS_OK) {
++        db_free(s->db, slot.stored);
++        return db_alloc_error(s->db);
++    }
++    for (i = 0; i < 2; i++) {
++        slot.stored[i].type = DB_INTEGER;
++        slot.stored[i].u.basic.integer = i ? end : start;
++        db_widen(&slot.stored[i], ((db_column_t *)ds_vec_at(&t->columns, i))->type);
++    }
++    return DB_OK;
++}
++
++/* A query's two integer columns, streamed into arrays (dst NULL: the
++ * first column only); rows with a NULL or another type are left out. */
++static db_status_t read_pairs(db_stmt_t *s, db_stmt_t *q, long **src_out, long **dst_out, size_t *count)
++{
++    const db_batch_t *batch;
++    const db_vector_t *a, *b;
++    db_value_t va, vb;
++    long *src, *dst, x, y, *grown;
++    size_t i, capacity, n;
++    int fast;
++    db_status_t status;
++    src = dst = NULL;
++    capacity = n = 0;
++    status = db_execute_at(q, &s->clock_value);
++    while (status == DB_OK && (status = db_next(q, &batch)) == DB_ROW) {
++        status = DB_OK;
++        if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
++        if (n + batch->row_count > capacity) {
++            capacity = (n + batch->row_count) * 2;
++            grown = (long *)db_alloc(s->db, capacity * sizeof(long));
++            if (!grown) { status = db_alloc_error(s->db); break; }
++            if (n) memcpy(grown, src, n * sizeof(long));
++            db_free(s->db, src);
++            src = grown;
++            if (dst_out) {
++                grown = (long *)db_alloc(s->db, capacity * sizeof(long));
++                if (!grown) { status = db_alloc_error(s->db); break; }
++                if (n) memcpy(grown, dst, n * sizeof(long));
++                db_free(s->db, dst);
++                dst = grown;
++            }
++        }
++        a = &batch->columns[0];
++        b = &batch->columns[1];
++        fast = a->integers && b->integers && (a->type == DB_INTEGER || a->type == DB_BIGINT) &&
++               (b->type == DB_INTEGER || b->type == DB_BIGINT);
++        for (i = 0; i < batch->row_count && status == DB_OK; i++) {
++            if (fast) {
++                if ((a->valid && !a->valid[i]) || (b->valid && !b->valid[i])) continue;
++                x = a->integers[i];
++                y = b->integers[i];
++            } else {
++                status = db_vector_cell(s->db, a, i, &va);
++                if (status == DB_OK) status = db_vector_cell(s->db, b, i, &vb);
++                if (status != DB_OK || !integer_cell(&va, &x) || !integer_cell(&vb, &y)) continue;
++            }
++            src[n] = x;
++            if (dst_out) dst[n] = y;
++            n++;
++        }
++    }
++    db_reset(q);
++    if (status == DB_DONE) status = DB_OK;
++    if (status != DB_OK) {
++        db_free(s->db, src);
++        db_free(s->db, dst);
++        return status;
++    }
++    *src_out = src;
++    if (dst_out) *dst_out = dst;
++    *count = n;
++    return DB_OK;
++}
++
++/* Keep the edges whose destination is a visible vertex: a bitmap over
++ * the keys' range when compact, else binary search over sorted keys. */
++static db_status_t visible_edges(db_stmt_t *s, reach_graph_t *g, long *src, long *dst, long *visible, size_t nvisible)
++{
++    unsigned char *seen;
++    long lo, hi;
++    size_t i, k, range;
++    db_status_t status;
++    if (!nvisible) {
++        g->edges = 0;
++        return DB_OK;
++    }
++    lo = hi = visible[0];
++    for (i = 1; i < nvisible; i++) {
++        if (visible[i] < lo) lo = visible[i];
++        if (visible[i] > hi) hi = visible[i];
++    }
++    if ((unsigned long)(hi - lo) < 8 * (unsigned long)nvisible + 4096) {
++        range = (size_t)(hi - lo) + 1;
++        seen = (unsigned char *)db_calloc(s->db, range, 1);
++        if (!seen) return db_alloc_error(s->db);
++        for (i = 0; i < nvisible; i++) seen[visible[i] - lo] = 1;
++        for (i = k = 0; i < g->edges; i++)
++            if (dst[i] >= lo && dst[i] <= hi && seen[dst[i] - lo]) {
++                src[k] = src[i];
++                dst[k++] = dst[i];
++            }
++        db_free(s->db, seen);
++    } else {
++        status = sort_unique(s, visible, &nvisible);
++        if (status != DB_OK) return status;
++        for (i = k = 0; i < g->edges; i++)
++            if (find_sorted(visible, nvisible, dst[i]) != DB_NONE) {
++                src[k] = src[i];
++                dst[k++] = dst[i];
++            }
++    }
++    g->edges = k;
++    return DB_OK;
++}
++
++/* Dense numbering of the endpoints, then the CSR. */
++static db_status_t build(db_stmt_t *s, reach_graph_t *g, const long *src, const long *dst)
++{
++    size_t i, k, a, *fill;
++    long lo, hi;
++    db_status_t status;
++    lo = hi = 0;
++    for (i = 0; i < g->edges; i++) {
++        if (!i || src[i] < lo) lo = src[i];
++        if (!i || src[i] > hi) hi = src[i];
++        if (dst[i] < lo) lo = dst[i];
++        if (dst[i] > hi) hi = dst[i];
++    }
++    g->base = lo;
++    g->sorted = !g->edges || (unsigned long)(hi - lo) >= 8 * (unsigned long)g->edges + 4096;
++    g->ids = (long *)db_alloc(s->db, (2 * g->edges + 1) * sizeof(long));
++    if (!g->ids) return db_alloc_error(s->db);
++    if (!g->sorted) {
++        g->range = (size_t)(hi - lo) + 1;
++        g->direct = (size_t *)db_alloc(s->db, g->range * sizeof(size_t));
++        if (!g->direct) return db_alloc_error(s->db);
++        for (i = 0; i < g->range; i++) g->direct[i] = DB_NONE;
++        for (i = 0; i < g->edges; i++) {
++            g->direct[src[i] - lo] = 0;
++            g->direct[dst[i] - lo] = 0;
++        }
++        for (i = k = 0; i < g->range; i++)
++            if (g->direct[i] != DB_NONE) {
++                g->direct[i] = k;
++                g->ids[k++] = lo + (long)i;
++            }
++        g->n = k;
++    } else {
++        for (i = 0; i < g->edges; i++) {
++            g->ids[2 * i] = src[i];
++            g->ids[2 * i + 1] = dst[i];
++        }
++        g->n = 2 * g->edges;
++        status = sort_unique(s, g->ids, &g->n);
++        if (status != DB_OK) return status;
++    }
++    g->offsets = (size_t *)db_calloc(s->db, g->n + 1, sizeof(size_t));
++    g->targets = (size_t *)db_alloc(s->db, (g->edges ? g->edges : 1) * sizeof(size_t));
++    fill = (size_t *)db_alloc(s->db, (g->n + 1) * sizeof(size_t));
++    if (!g->offsets || !g->targets || !fill) {
++        db_free(s->db, fill);
++        return db_alloc_error(s->db);
++    }
++    for (i = 0; i < g->edges; i++) g->offsets[index_of(g, src[i]) + 1]++;
++    for (i = 0; i < g->n; i++) g->offsets[i + 1] += g->offsets[i];
++    memcpy(fill, g->offsets, (g->n + 1) * sizeof(size_t));
++    for (i = 0; i < g->edges; i++) {
++        a = index_of(g, src[i]);
++        g->targets[fill[a]++] = index_of(g, dst[i]);
++    }
++    db_free(s->db, fill);
++    return DB_OK;
++}
++
++/* One start's search; its ends are marked in hit[] and appended. */
++static db_status_t search(db_stmt_t *s, db_derived_t *d, reach_graph_t *g, size_t start, unsigned epoch)
++{
++    const db_reach_t *r;
++    size_t head, tail, state, v, c, cap, width, i, w, next, layer, layer_end, length;
++    db_status_t status;
++    r = d->reach;
++    cap = r->lo == 1 ? 1 : (r->unbounded ? r->lo : r->hi);
++    width = cap + 1;
++    head = tail = 0;
++    g->queue[tail++] = start * width;
++    g->stamp[start * width] = epoch;
++    layer = 0;
++    layer_end = tail;
++    while (head < tail) {
++        if (head == layer_end) {
++            /* lo = 1: vertices of layer L give ends of length L + 1. */
++            layer++;
++            layer_end = tail;
++            if (r->lo == 1 && !r->unbounded && layer >= r->hi) break;
++        }
++        state = g->queue[head++];
++        v = state / width;
++        c = state % width;
++        if (!(head & 1023) && DB_INTERRUPTED(s->db)) return DB_CANCELLED;
++        for (i = g->offsets[v]; i < g->offsets[v + 1]; i++) {
++            w = g->targets[i];
++            if (r->lo == 1) {
++                if (!g->hit[w]) {
++                    g->hit[w] = 1;
++                    status = emit(s, d->table, g->ids[start], g->ids[w]);
++                    if (status != DB_OK) return status;
++                }
++                next = w * width + 1;
++                if (w == start || g->stamp[next] == epoch) continue;
++                g->stamp[next] = epoch;
++                g->queue[tail++] = next;
++                continue;
++            }
++            if (!r->unbounded && c + 1 > r->hi) continue;
++            length = c + 1 > cap ? cap : c + 1;
++            next = w * width + length;
++            if (g->stamp[next] == epoch) continue;
++            g->stamp[next] = epoch;
++            g->queue[tail++] = next;
++            if (length >= r->lo && !g->hit[w]) {
++                g->hit[w] = 1;
++                status = emit(s, d->table, g->ids[start], g->ids[w]);
++                if (status != DB_OK) return status;
++            }
++        }
++    }
++    /* Clear this start's marks: only the vertices it reached. */
++    for (i = 0; i < tail; i++) g->hit[g->queue[i] / width] = 0;
++    return DB_OK;
++}
++
++db_status_t db_reach_materialize(db_stmt_t *s, db_derived_t *d)
++{
++    reach_graph_t g;
++    db_reach_t *r;
++    long *src, *dst, *starts, *visible;
++    unsigned char *seen;
++    size_t i, k, v, nstarts, nvisible, cap, width;
++    unsigned epoch;
++    db_status_t status;
++    r = d->reach;
++    memset(&g, 0, sizeof(g));
++    src = dst = starts = visible = NULL;
++    nstarts = nvisible = 0;
++    status = read_pairs(s, r->edges->query, &src, &dst, &g.edges);
++    if (status == DB_OK) status = read_pairs(s, r->vertices->query, &visible, NULL, &nvisible);
++    if (status == DB_OK) status = visible_edges(s, &g, src, dst, visible, nvisible);
++    if (status == DB_OK) status = build(s, &g, src, dst);
++    db_free(s->db, src);
++    db_free(s->db, dst);
++    db_free(s->db, visible);
++    /* The starts: visible vertices that some edge leaves, each once. */
++    if (status == DB_OK) status = read_pairs(s, d->query, &starts, NULL, &nstarts);
++    if (status == DB_OK && nstarts) {
++        seen = (unsigned char *)db_calloc(s->db, g.n + 1, 1);
++        if (!seen) status = db_alloc_error(s->db);
++        for (i = k = 0; status == DB_OK && i < nstarts; i++) {
++            v = index_of(&g, starts[i]);
++            if (v == DB_NONE || seen[v]) continue;
++            seen[v] = 1;
++            starts[k++] = (long)v;
++        }
++        nstarts = k;
++        db_free(s->db, seen);
++    }
++    cap = r->lo == 1 ? 1 : (r->unbounded ? r->lo : r->hi);
++    width = cap + 1;
++    if (status == DB_OK && nstarts) {
++        if (g.n && width > (DB_NONE / 4) / g.n) status = db_fail(s->db, DB_LIMIT, 0, "MATCH ANY search too large");
++        else {
++            g.states = g.n * width;
++            g.stamp = (unsigned *)db_calloc(s->db, g.states, sizeof(unsigned));
++            g.queue = (size_t *)db_alloc(s->db, (g.states + 1) * sizeof(size_t));
++            g.hit = (unsigned char *)db_calloc(s->db, g.n + 1, 1);
++            if (!g.stamp || !g.queue || !g.hit) status = db_alloc_error(s->db);
++        }
++    }
++    for (i = 0, epoch = 0; status == DB_OK && i < nstarts; i++) {
++        if (++epoch == 0) {
++            memset(g.stamp, 0, g.states * sizeof(unsigned));
++            epoch = 1;
++        }
++        status = search(s, d, &g, (size_t)starts[i], epoch);
++    }
++    db_free(s->db, starts);
++    db_free(s->db, g.ids);
++    db_free(s->db, g.direct);
++    db_free(s->db, g.offsets);
++    db_free(s->db, g.targets);
++    db_free(s->db, g.queue);
++    db_free(s->db, g.stamp);
++    db_free(s->db, g.hit);
++    if (status != DB_OK) return status;
++    d->ready = 1;
++    return DB_OK;
++}
+diff --git a/src/internal.h b/src/internal.h
+index e200e81ac4f344ca841c9590b20d74dc4b8e69b9..df39c2f9afc689ef16804e46512b24285f20d552 100644
+--- a/src/internal.h
++++ b/src/internal.h
+@@ -1211,10 +1211,20 @@ typedef struct db_search_cycle {
+ } db_search_cycle_t;
+ 
+ struct db_match;
++/* MATCH ANY's search run natively (graph_reach.c): the derived table's
++ * query gives the starts, edges every (source, destination) pair the
++ * caller may read, vertices the destination keys the caller may read. */
++typedef struct db_reach {
++    struct db_derived *edges, *vertices;
++    size_t lo, hi;
++    int unbounded;
++} db_reach_t;
++
+ typedef struct db_derived {
+     const char *arm_label;         /* Compound query inputs have a cursor, no private table. */
+     const char *view_key;          /* The view this derived table reads, if one. */
+     struct db_match *match;        /* MATCH_RECOGNIZE over the query's rows. */
++    db_reach_t *reach;             /* MATCH ANY's native search (graph_reach.c). */
+     db_source_kind_t kind;
+     db_op_t comparison;
+     size_t nulls;
+@@ -1339,6 +1349,8 @@ db_status_t db_pattern_parse(db_t *db, const char *text, size_t size, db_match_t
+ void db_pattern_free(db_t *db, struct db_pattern *pattern);
+ int db_pattern_excludes(const struct db_pattern *pattern);
+ db_status_t db_match_materialize(db_stmt_t *s, db_derived_t *d);
++db_status_t db_reach_materialize(db_stmt_t *s, db_derived_t *d);
++db_status_t db_derived_materialize(db_stmt_t *s, db_derived_t *d);
+ 
+ /* COPY (PostgreSQL), LOAD DATA and SELECT ... INTO OUTFILE (MySQL): rows
+  * as lines of a text file (copy.c). */
+@@ -1818,6 +1830,7 @@ enum {
+     DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS,
+     DB_SETTING_CANDIDATE_BUDGET,
+     DB_SETTING_PERIOD_DELTA_LIMIT,
++    DB_SETTING_NATIVE_GRAPH_SEARCH,
+     DB_SETTING_COUNT
+ };
+ /* pg_stat_statements (stats.c): each statement text an application
+diff --git a/src/plan.c b/src/plan.c
+index 56afa34fcb413731562967ff6d8b145140fedc5c..b8bc97244e50fcca7773d8823cbf6797b26200d9 100644
+--- a/src/plan.c
++++ b/src/plan.c
+@@ -2755,6 +2755,7 @@ static int distance_order(const db_stmt_t *s)
+ 
+ #define PUSHED_PLAN " | WHERE KEY PUSHED INTO DERIVED ROWS"
+ #define TIME_PLAN " | HISTORY ROWS BY ROW END INDEX"
++#define REACH_PLAN " | NATIVE BREADTH FIRST SEARCH OVER CSR"
+ #define KEYED_PLAN " | DERIVED ROWS BY JOIN KEY WHEN THE ROWS BEFORE ARE FEW"
+ 
+ static db_status_t describe_plan(db_stmt_t *s)
+@@ -2914,7 +2915,8 @@ static db_status_t describe_plan(db_stmt_t *s)
+     for (source = s->sources; source; source = source->next)
+         n += strlen(" | MATCH_RECOGNIZE  []") +
+              strlen(source->arm_label ? source->arm_label : source->call_arguments ? "" : source->table->name) +
+-             strlen(source->query->plan) + (source->time_arm ? strlen(TIME_PLAN) : 0);
++             strlen(source->query->plan) + (source->time_arm ? strlen(TIME_PLAN) : 0) +
++             (source->reach ? strlen(REACH_PLAN) : 0);
+     if (s->pushdown) n += strlen(PUSHED_PLAN);
+     for (i = keyed = 0; i < ds_vec_size(&s->joins); i++)
+         if (((db_join_t *)ds_vec_at(&s->joins, i))->keyed) keyed = 1;
+@@ -2935,6 +2937,7 @@ static db_status_t describe_plan(db_stmt_t *s)
+         strcat(s->plan, source->query->plan);
+         strcat(s->plan, "]");
+         if (source->time_arm) strcat(s->plan, TIME_PLAN);
++        if (source->reach) strcat(s->plan, REACH_PLAN);
+     }
+     if (s->left_filters) strcat(s->plan, " | FILTER LEFT INPUT");
+     for (i = 0; i < ds_vec_size(&s->joins); i++) {
+@@ -4104,6 +4107,9 @@ static db_status_t plan_pushdown_one(db_stmt_t *s, db_derived_t *d, const db_joi
+         if (conjunct) column = inside;
+     }
+     if (!conjunct) return DB_OK;
++    /* MATCH ANY's native search: its query gives the starts, so only the
++     * start column (the first) narrows it. */
++    if (d->reach && column != lo) return DB_OK;
+     pd = (db_pushdown_t *)db_arena_alloc(s, sizeof(*pd));
+     if (!pd) return db_alloc_error(s->db);
+     memset(pd, 0, sizeof(*pd));
+@@ -4138,6 +4144,7 @@ static db_status_t plan_keyed(db_stmt_t *s, db_join_t *join)
+     n = pushdown_sources(s, join, sources);
+     for (i = 0; i < n; i++) {
+         if (!pushdown_link(sources[i], lo, hi, &inside, &outside) || outside >= lo) continue;
++        if (join->derived->reach && inside != lo) continue;
+         /* Values of a fixed width, kept from one row to the next. */
+         type = pushdown_type(s, inside);
+         if ((type != DB_INTEGER && type != DB_BIGINT && type != DB_DATE && type != DB_TIMESTAMP &&
+diff --git a/src/settings.c b/src/settings.c
+index 133e80af0eb99fc433bd344d07067c4787f82859..1c38572aa965867eb5aff86ab962cd65206e248e 100644
+--- a/src/settings.c
++++ b/src/settings.c
+@@ -78,6 +78,10 @@
+ #if DSADB_DEFAULT_HYBRID_PROBE_LIMIT < 0 || DSADB_DEFAULT_HYBRID_PROBE_LIMIT > DB_HYBRID_PROBE_MAX
+ #error DSADB_DEFAULT_HYBRID_PROBE_LIMIT must be between 0 and 128
+ #endif
++#ifndef DSADB_DEFAULT_NATIVE_GRAPH_SEARCH
++#define DSADB_DEFAULT_NATIVE_GRAPH_SEARCH 1
++#endif
++
+ #ifndef DSADB_DEFAULT_PERIOD_DELTA_LIMIT
+ #define DSADB_DEFAULT_PERIOD_DELTA_LIMIT 256
+ #endif
+@@ -305,7 +309,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
+       "beyond it the statement reads the table instead. Zero sets no limit", NULL },
+     { "period_delta_limit", SETTING_INT, 0, 1L << 20, DSADB_DEFAULT_PERIOD_DELTA_LIMIT,
+       "distinct changed slots retained per period index (an interval tree over an index on a period's start "
+-      "and end) before rebuilding on a later read. Zero discards the tree on the first change", NULL }
++      "and end) before rebuilding on a later read. Zero discards the tree on the first change", NULL },
++    { "native_graph_search", SETTING_BOOL, 0, 1, DSADB_DEFAULT_NATIVE_GRAPH_SEARCH,
++      "on runs GRAPH_TABLE's and GQL's MATCH ANY over integer keys as a native breadth-first search over "
++      "a compressed sparse row of the visible edges; off keeps the recursive query", NULL }
+ };
+ 
+ static int spec_kind(int kind)
+@@ -421,7 +428,7 @@ const char *db_setting_category(int which)
+         return "Lock Management";
+     case DB_SETTING_PAGED_SECONDARY:
+     case DB_SETTING_HYBRID_SEARCH: case DB_SETTING_SPATIAL_DELTA_LIMIT: case DB_SETTING_HYBRID_PROBE_LIMIT: case DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS:
+-    case DB_SETTING_CANDIDATE_BUDGET: case DB_SETTING_PERIOD_DELTA_LIMIT:
++    case DB_SETTING_CANDIDATE_BUDGET: case DB_SETTING_PERIOD_DELTA_LIMIT: case DB_SETTING_NATIVE_GRAPH_SEARCH:
+     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:
+     case DB_SETTING_DISTINCT_MAP:
+         return "Query Tuning / Planner Method Configuration";
+diff --git a/src/sql.c b/src/sql.c
+index d1b5a8393c36b2faf7331fcff75498035d97bc98..f968b3ed2abd3dbe1c2ef079657691a486e821a1 100644
+--- a/src/sql.c
++++ b/src/sql.c
+@@ -11953,6 +11953,58 @@ static int graph_table_follows(const parser_t *p)
+     return keyword(p, "graph_table") && followed_by(p, TK_LPAREN, NULL);
+ }
+ 
++/* dsadb_graph_reach(lo, hi, unbounded, (starts), (edges), (vertices)): MATCH ANY's
++ * native search, only in the SQL GRAPH_TABLE generates. */
++static int reach_follows(const parser_t *p)
++{
++    return p->graph_scans && keyword(p, "dsadb_graph_reach") && followed_by(p, TK_LPAREN, NULL);
++}
++
++static db_derived_t *reach_source(parser_t *p, char **alias)
++{
++    static char gs[] = "gs", gt[] = "gt";
++    db_derived_t *starts, *edges, *vertices;
++    db_reach_t *r;
++    char *names[2];
++    size_t i;
++    r = (db_reach_t *)db_arena_alloc(p->stmt, sizeof(*r));
++    if (!r) { p->status = db_alloc_error(p->stmt->db); return NULL; }
++    memset(r, 0, sizeof(*r));
++    advance(p);
++    expect(p, TK_LPAREN);
++    for (i = 0; i < 3 && p->status == DB_OK; i++) {
++        if (p->token != TK_NUMBER) { parse_fail(p, DB_SYNTAX, "expected a number"); return NULL; }
++        if (i == 0) r->lo = (size_t)p->number;
++        else if (i == 1) r->hi = (size_t)p->number;
++        else r->unbounded = p->number != 0;
++        advance(p);
++        expect(p, TK_COMMA);
++    }
++    expect(p, TK_LPAREN);
++    starts = child_source(p, 0);
++    expect(p, TK_COMMA);
++    expect(p, TK_LPAREN);
++    edges = child_source(p, 0);
++    expect(p, TK_COMMA);
++    expect(p, TK_LPAREN);
++    vertices = child_source(p, 0);
++    expect(p, TK_RPAREN);
++    if (p->status != DB_OK || !starts || !edges || !vertices) return NULL;
++    *alias = table_alias(p);
++    if (p->status != DB_OK) return NULL;
++    if (!*alias) *alias = "gp";
++    names[0] = gs;
++    names[1] = gt;
++    p->status = db_derived_schema(edges, "graph_edges", names, 2);
++    if (p->status == DB_OK) p->status = db_derived_schema(vertices, "graph_vertices", names, 2);
++    if (p->status == DB_OK) p->status = db_derived_schema(starts, *alias, names, 2);
++    if (p->status != DB_OK) return NULL;
++    r->edges = edges;
++    r->vertices = vertices;
++    starts->reach = r;
++    return starts;
++}
++
+ static void graph_pattern_item(parser_t *p, enum token_kind open, enum token_kind close,
+                                char **variable, const char **label)
+ {
+@@ -12107,6 +12159,66 @@ static db_status_t graph_reach_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *
+                                    char *const *names, const char *const *keys, const graph_filter_t *filters,
+                                    int both);
+ 
++/* Whether table.column holds integers (INTEGER or BIGINT). */
++static int graph_integer_column(parser_t *p, const char *table, const char *column)
++{
++    db_table_t **found;
++    const db_column_t *c;
++    const char *key;
++    size_t i;
++    key = table;
++    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
++    if (!found || !*found) return 0;
++    for (i = 0; i < ds_vec_size(&(*found)->columns); i++) {
++        c = (const db_column_t *)ds_vec_at(&(*found)->columns, i);
++        if (!strcmp(c->name, column)) return c->type == DB_INTEGER || c->type == DB_BIGINT;
++    }
++    return 0;
++}
++
++/* MATCH ANY over integer keys, natively (graph_reach.c): the starts and
++ * every edge to a readable vertex are read once through the caller's
++ * privileges and policies, then searched over a compressed sparse row. */
++static void graph_reach_native(db_sql_text_t *b, parser_t *p, graph_scan_t *scans, size_t *k,
++                               const db_named_graph_edge_t *edge, size_t lo, size_t hi, int unbounded,
++                               const char *const *keys, const graph_filter_t *filters, int both,
++                               const unsigned char *slots, const char *const *columns)
++{
++    char number[96];
++    graph_scan_t *scan;
++    sprintf(number, "dsadb_graph_reach(%lu, %lu, %d, (SELECT ", (unsigned long)lo, (unsigned long)hi, unbounded);
++    db_sql_put(b, number);
++    graph_match_key(b, "gv0", edge->src_id);
++    db_sql_put(b, " AS gs, ");
++    graph_match_key(b, "gv0", edge->src_id);
++    db_sql_put(b, " AS gt FROM ");
++    scan = &scans[(*k)++];
++    graph_scan_add(p, scan, keys[0]);
++    if (filters[0].field) graph_scan_add(p, scan, filters[0].column);
++    graph_match_from(b, scan, edge->src_table, "gv0");
++    if (filters[0].field) {
++        db_sql_put(b, " WHERE ");
++        graph_match_key(b, "gv0", filters[0].column);
++        db_sql_put(b, " = ");
++        db_sql_put(b, filters[0].value);
++    }
++    db_sql_put(b, "), (SELECT ");
++    graph_match_key(b, "ge1", edge->edge_src);
++    db_sql_put(b, " AS gs, ");
++    graph_match_key(b, "ge1", edge->edge_dst);
++    db_sql_put(b, " AS gt FROM ");
++    graph_edge_from(b, p, scans, k, edge, "ge1", both, 0, slots, columns);
++    db_sql_put(b, "), (SELECT ");
++    graph_match_key(b, "gm1", edge->dst_id);
++    db_sql_put(b, " AS gs, ");
++    graph_match_key(b, "gm1", edge->dst_id);
++    db_sql_put(b, " AS gt FROM ");
++    scan = &scans[(*k)++];
++    graph_scan_add(p, scan, keys[2]);
++    graph_match_from(b, scan, edge->dst_table, "gm1");
++    db_sql_put(b, ")) AS gp");
++}
++
+ /* MATCH ANY: a breadth-first search as a recursive query over keys.
+  * Each state is (start, vertex, length); UNION keeps one of each, so the
+  * search ends on cycles. Lengths are capped at hi, or for {m,} at m, the
+@@ -12121,7 +12233,25 @@ static db_status_t graph_reach_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *
+     char number[32];
+     size_t i, cap;
+     graph_scan_t *scan;
++    int native;
+     cap = unbounded ? lo : hi;
++    native = p->stmt->db->settings[DB_SETTING_NATIVE_GRAPH_SEARCH] &&
++             graph_integer_column(p, edge->src_table, edge->src_id) &&
++             graph_integer_column(p, edge->dst_table, edge->dst_id) &&
++             graph_integer_column(p, edge->edge_table, edge->edge_src) &&
++             graph_integer_column(p, edge->edge_table, edge->edge_dst);
++    if (native) {
++        db_sql_put(b, "(SELECT ");
++        for (i = 0; i < n; i++) {
++            if (i) db_sql_put(b, ", ");
++            graph_match_key(b, slots[i] ? "gv1" : "gv0", columns[i]);
++            db_sql_put(b, " AS ");
++            db_sql_quoted(b, names[i], '"');
++        }
++        db_sql_put(b, " FROM ");
++        graph_reach_native(b, p, scans, k, edge, lo, hi, unbounded, keys, filters, both, slots, columns);
++        goto ends;
++    }
+     db_sql_put(b, "(WITH RECURSIVE graph_reach(gs, gt, gd) AS (SELECT ");
+     graph_match_key(b, "gv0", edge->src_id);
+     db_sql_put(b, ", ");
+@@ -12187,7 +12317,9 @@ static db_status_t graph_reach_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *
+     }
+     db_sql_put(b, " FROM (SELECT DISTINCT gs, gt FROM graph_reach WHERE gd >= ");
+     db_sql_put(b, number);
+-    db_sql_put(b, ") AS gp JOIN ");
++    db_sql_put(b, ") AS gp");
++ends:
++    db_sql_put(b, " JOIN ");
+     scan = &scans[(*k)++];
+     graph_scan_add(p, scan, keys[0]);
+     for (i = 0; i < n; i++) if (slots[i] == 0) graph_scan_add(p, scan, columns[i]);
+@@ -15040,7 +15172,11 @@ static void from_clause(parser_t *p)
+     } else if (!input && match_follows(p)) {
+         match_source(p);
+         if (p->status != DB_OK) return;
+-    } else if (graph_table_follows(p)) {
++    } else if (reach_follows(p)) {
++        s->left_derived = reach_source(p, &s->alias);
++        if (p->status != DB_OK) return;
++        s->table_name = s->alias;
++   } else if (graph_table_follows(p)) {
+         s->left_derived = graph_table_source(p, &s->alias);
+         if (p->status != DB_OK) return;
+         s->table_name = s->alias;
+diff --git a/tests/graph_quantified.py b/tests/graph_quantified.py
+index f4119be511c158212a8e7c1a892ca6d80f9a744e..64ff33234d1a27156b9855de38b54c72ae1771c6 100644
+--- a/tests/graph_quantified.py
++++ b/tests/graph_quantified.py
+@@ -508,6 +508,81 @@ def reach_segments(vertices, shape, edge_sets, filters):
+     return sorted(found)
+ 
+ 
++def native_search():
++    """MATCH ANY over integer keys runs natively (native_graph_search on)
++    or as the recursive query (off): the same rows, against the model,
++    for each direction, filters at either end, minimum lengths above one,
++    bounded and open lengths, edges to missing or hidden vertices, a row
++    policy, parameters and repeated executions."""
++    rng = random.Random(71)
++    for trial in range(10):
++        key = 'INTEGER'   # Property graph keys are INTEGER.
++        vertices = set(range(1, rng.randint(4, 12)))
++        edges = [(100 + i, rng.randint(1, max(vertices) + 2), rng.randint(1, max(vertices) + 2))
++                 for i in range(rng.randint(2, 25))]
++        lit = (lambda v: "'k%d'" % v) if key == 'TEXT' else str
++        back = (lambda v: int(v[1:])) if key == 'TEXT' else (lambda v: v)
++        with dsadb.connect() as db:
++            db.execute("CREATE TABLE spot (id %s PRIMARY KEY, kind INTEGER)" % key)
++            db.execute("CREATE TABLE hop (id INTEGER PRIMARY KEY, a %s, b %s)" % (key, key))
++            for v in vertices:
++                db.execute("INSERT INTO spot VALUES (%s, %d)" % (lit(v), v % 3))
++            for e, a, b in edges:
++                db.execute("INSERT INTO hop VALUES (%d, %s, %s)" % (e, lit(a), lit(b)))
++            db.execute("CREATE PROPERTY GRAPH mesh VERTEX TABLES (spot KEY (id) LABEL spot PROPERTIES (kind)) "
++                       "EDGE TABLES (hop KEY (id) SOURCE KEY (a) REFERENCES spot (id) "
++                       "DESTINATION KEY (b) REFERENCES spot (id) LABEL hop)")
++            for lo, hi in ((1, 1), (1, 3), (2, 4), (1, None), (2, None), (3, None)):
++                q = '{%d,%s}' % (lo, '' if hi is None else hi)
++                want = reachable(vertices, edges, lo, hi)
++                for arrow in ('->', '<-', '-'):
++                    if arrow == '->':
++                        pattern = "(x IS spot)-[e IS hop]->%s(y IS spot)" % q
++                        model = want
++                    elif arrow == '<-':
++                        pattern = "(x IS spot)<-[e IS hop]-%s(y IS spot)" % q
++                        model = {(t, s) for s, t in reachable(vertices, [(e, b, a) for e, a, b in edges], lo, hi)}
++                        model = {(s, t) for t, s in model}
++                    else:
++                        pattern = "(x IS spot)-[e IS hop]-%s(y IS spot)" % q
++                        both = edges + [(e + 1000, b, a) for e, a, b in edges]
++                        model = reachable(vertices, both, lo, hi)
++                    rows = {}
++                    for setting in ('on', 'off'):
++                        db.execute("SET native_graph_search = %s" % setting)
++                        sql = ("SELECT s, t FROM GRAPH_TABLE (mesh MATCH ANY %s COLUMNS (x.id AS s, y.id AS t)) g"
++                               "%s" % (pattern, ' ' * (setting == 'off')))
++                        rows[setting] = sorted((back(s), back(t)) for s, t in db.execute(sql))
++                        plan = db.execute("EXPLAIN " + sql)[0][0]
++                        check(['NATIVE BREADTH FIRST' in plan], [setting == 'on' and key != 'TEXT'],
++                              ('plan', trial, key, setting, arrow, q))
++                    check(rows['on'], rows['off'], ('native', trial, key, arrow, q))
++                    check(rows['on'], sorted(model), ('native model', trial, key, arrow, q))
++                db.execute("SET native_graph_search = on")
++                # A filter at the start, at the end, and a parameter.
++                for v in sorted(vertices)[:3]:
++                    q2 = ("SELECT t FROM GRAPH_TABLE (mesh MATCH ANY (x IS spot WHERE x.id = ?)-[e IS hop]->%s"
++                          "(y IS spot) COLUMNS (y.id AS t)) g" % q)
++                    check(sorted(back(t) for (t,) in db.execute(q2, (lit(v).strip("'"),) if key == 'TEXT' else (v,))),
++                          sorted(t for s, t in want if s == v), ('start filter', trial, key, q, v))
++                    q3 = ("SELECT s FROM GRAPH_TABLE (mesh MATCH ANY (x IS spot)-[e IS hop]->%s"
++                          "(y IS spot WHERE y.id = %s) COLUMNS (x.id AS s)) g" % (q, lit(v)))
++                    check(sorted(back(s) for (s,) in db.execute(q3)), sorted(s for s, t in want if t == v),
++                          ('end filter', trial, key, q, v))
++            # A row policy hides vertices from a role: their edges go too.
++            for sql in ("CREATE ROLE walker", "GRANT SELECT ON spot TO walker", "GRANT SELECT ON hop TO walker",
++                        "ALTER TABLE spot ENABLE ROW LEVEL SECURITY", "CREATE POLICY some ON spot USING (kind <> 1)",
++                        "SET SESSION AUTHORIZATION walker"):
++                db.execute(sql)
++            seen = {v for v in vertices if v % 3 != 1}
++            for setting in ('on', 'off'):
++                db.execute("SET native_graph_search = %s" % setting)
++                got = db.execute("SELECT s, t FROM GRAPH_TABLE (mesh MATCH ANY (x IS spot)-[e IS hop]->{1,}"
++                                 "(y IS spot) COLUMNS (x.id AS s, y.id AS t)) g" + ' ' * (setting == 'off'))
++                check(sorted((back(s), back(t)) for s, t in got), sorted(reachable(seen, edges, 1, None)),
++                      ('policy', trial, key, setting))
++
++
+ def multi_segment_any():
+     """MATCH ANY over several edge patterns: one row per pair of ends,
+     against a search of its own, and against DISTINCT over the walks
+@@ -599,5 +674,6 @@ undirected()
+ property_filters()
+ multi_segment()
+ multi_segment_any()
++native_search()
+ errors()
+ print("quantified GRAPH_TABLE: %d checks passed" % checks)
+diff --git a/tests/settings.py b/tests/settings.py
+index 90742a25083b7bbf9960feaa78ab01433f4e6702..68785eb2e9e199c0b1fc8cf3af51dc17c0582fc6 100644
+--- a/tests/settings.py
++++ b/tests/settings.py
+@@ -61,7 +61,7 @@ def scoping(dsadb):
+     check(show(db, "paged_wal_pages"), "0", "unlimited paged WAL by default")
+     check(show(db, "wal_writer_delay"), "200", "default")
+     check(db.execute("SHOW ALL")[0][:2], ("at_time_zone", "standard"), "SHOW ALL")
+-    check(len(db.execute("SHOW ALL")), 39, "SHOW ALL rows")
++    check(len(db.execute("SHOW ALL")), 40, "SHOW ALL rows")
+     check(show(db, "hybrid_probe_limit"), "16", "default point trial")
+     for limit in (0, 1, 16, 64, 128):
+         db.execute(f"SET hybrid_probe_limit = {limit}")

@@ -8676,10 +8676,10 @@ static int keyed_inputs_few(db_stmt_t *s, size_t i)
 
 /* Join i's keyed fill costs less than one whole fill, by the rows known
  * once the first input is read: a probe of each arm per row before
- * (every arm taking the key) against reading every arm's rows. The
- * first input is a derived table, filled by now, or a table read
- * whole; the joins between probe a key each, as keyed_inputs_few asks. */
-#define KEYED_PROBE_COST 64
+ * (every arm taking the key) against reading every arm's rows, in the
+ * engines' cost units (engine.c). The first input is a derived table,
+ * filled by now, or a table read whole; the joins between probe a key
+ * each, as keyed_inputs_few asks. */
 static int keyed_inputs_cheap(db_stmt_t *s, size_t i)
 {
     db_join_t *join;
@@ -8705,7 +8705,7 @@ static int keyed_inputs_cheap(db_stmt_t *s, size_t i)
         if (!t || t->disk) return 0;
         whole += ds_vec_size(&t->rows);
     }
-    return before <= whole / KEYED_PROBE_COST / pd->arm_count;
+    return db_cost_keyed_join(s->db, (double)before, (double)pd->arm_count, (double)whole);
 }
 
 static db_status_t execute_statement(db_stmt_t *stmt)

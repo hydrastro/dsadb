@@ -844,7 +844,8 @@ rows before, it reads the table whole once, as before. The rows before
 also count as few when they are known once the first input is read (a
 derived table or CTE, filled first, or a table read whole) and are at
 most 1/64 of the joined table's rows per arm, every arm taking the key:
-a probe per arm and row then costs less than one whole read. That is the
+a probe per arm and row then costs less than one whole read (the ratio
+is `cost_probe` to `cost_row`, see [engines and costs](engines.md)). That is the
 history join of the [cross-model query](multimodel.md#one-query-over-every-model),
 whose candidates come from a text index: 29 ms to 11 ms. Only RIGHT and FULL
 joins are left out, and keys of a fixed width (integers, dates, times,
