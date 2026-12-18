@@ -708,6 +708,11 @@ static const db_info_field_t dsadb_buffer_pool_fields[] = {
     {"rows_evicted", L}, {"rows_restored", L}, {"rows_read_evicted", L}, {"eviction_passes", L},
     {"memory_used", L}, {"memory_limit", L}, {"eviction_threshold", I}, {"eviction_target", I}
 };
+/* Each table's storage: its policy and its column mirror (columnar.c). */
+static const db_info_field_t dsadb_storage_fields[] = {
+    {"schemaname", T}, {"relname", T}, {"storage", T}, {"mirror_current", B}, {"mirror_rows", L},
+    {"mirror_columns", I}, {"mirror_bytes", L}, {"mirror_builds", L}, {"mirror_catch_ups", L}
+};
 static const db_info_field_t dsadb_structures[] = {
     {"family", T}, {"name", T}, {"parameters", T}, {"settings", T}, {"description", T}
 };
@@ -808,6 +813,7 @@ static const struct {
     R("pg_stat_statements", INFO_PG_STAT_STATEMENTS, pg_stat_statements),
     R("dsadb_indexes", INFO_DSADB_INDEXES, dsadb_indexes), R("dsadb_structures", INFO_DSADB_STRUCTURES, dsadb_structures),
     R("dsadb_buffer_pool", INFO_DSADB_BUFFER_POOL, dsadb_buffer_pool_fields),
+    R("dsadb_storage", INFO_DSADB_STORAGE, dsadb_storage_fields),
     R("pg_stats", INFO_PG_STATS, pg_stats_fields),
     R("pg_stat_database", INFO_PG_STAT_DATABASE, pg_stat_database_fields),
     R("pg_stat_database_conflicts", INFO_PG_STAT_DATABASE_CONFLICTS, pg_stat_database_conflicts_fields),
@@ -1776,6 +1782,25 @@ static db_status_t monitor_rows(db_t *db, db_table_t *view)
             status = db_info_append(db, view, v);
         }
         return status;
+    case INFO_DSADB_STORAGE:
+        memset(&w, 0, sizeof(w));
+        while (status == DB_OK && relation_next(db, &w, &r)) {
+            db_mirror_info_t mi;
+            if (r.kind != 'r' && r.kind != 'm') continue;
+            db_mirror_describe(r.table, &mi);
+            nulls(v, 9);
+            v[0] = schema_text(r.table->name, schema);
+            v[1] = text(db_bare_name(r.table->name));
+            v[2] = text(db_storage_name(db_table_storage(db, r.table)));
+            v[3] = boolean(mi.ready);
+            v[4] = counter((double)mi.rows);
+            v[5] = integer((long)mi.columns);
+            v[6] = counter((double)mi.bytes);
+            v[7] = counter((double)mi.builds);
+            v[8] = counter((double)mi.catch_ups);
+            status = db_info_append(db, view, v);
+        }
+        return status;
     case INFO_PG_STAT_INDEXES: case INFO_PG_STATIO_INDEXES:
         memset(&w, 0, sizeof(w));
         while (status == DB_OK && relation_next(db, &w, &r)) {
@@ -1887,7 +1912,7 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
     case INFO_PG_STAT_DATABASE: case INFO_PG_STAT_DATABASE_CONFLICTS: case INFO_PG_STAT_BGWRITER:
     case INFO_PG_STAT_WAL: case INFO_PG_STAT_INDEXES: case INFO_PG_STATIO_TABLES: case INFO_PG_STATIO_INDEXES:
     case INFO_PG_REPLICATION_SLOTS: case INFO_PG_PREPARED_XACTS: case INFO_PG_STAT_USER_FUNCTIONS:
-    case INFO_PG_STAT_SYS_TABLES: case INFO_PG_LS_WALDIR:
+    case INFO_PG_STAT_SYS_TABLES: case INFO_PG_LS_WALDIR: case INFO_DSADB_STORAGE:
         return monitor_rows(db, view);
     case INFO_PG_PUBLICATION: case INFO_PG_PUBLICATION_TABLES: case INFO_PG_SUBSCRIPTION:
         return logical_rows(db, view);

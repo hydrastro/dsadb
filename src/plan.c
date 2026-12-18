@@ -5620,12 +5620,13 @@ db_status_t db_compile(db_stmt_t *s)
     }
     if (s->kind == ST_MATVIEW || s->kind == ST_COMMENT || s->kind == ST_COLLATION || s->kind == ST_POLICY ||
         s->kind == ST_PARTITION || s->kind == ST_FOREIGN || s->kind == ST_DROP_LIST || s->kind == ST_OWNED ||
-        s->kind == ST_EXPR_INDEX || s->kind == ST_ALTER_INDEX) {
+        s->kind == ST_EXPR_INDEX || s->kind == ST_ALTER_INDEX || s->kind == ST_TABLE_STORAGE) {
         s->plan = s->kind == ST_COMMENT ? "COMMENT" : s->kind == ST_COLLATION ? "COLLATION" :
                   s->kind == ST_POLICY ? "POLICY" : s->kind == ST_PARTITION ? "PARTITION" :
                   s->kind == ST_FOREIGN ? "FOREIGN DATA" : s->kind == ST_DROP_LIST ? "DROP" :
                   s->kind == ST_OWNED ? "ALTER SEQUENCE" : s->kind == ST_EXPR_INDEX ? "CREATE INDEX" :
-                  s->kind == ST_ALTER_INDEX ? "ALTER INDEX" : "MATERIALIZED VIEW";
+                  s->kind == ST_ALTER_INDEX ? "ALTER INDEX" :
+                  s->kind == ST_TABLE_STORAGE ? "ALTER TABLE" : "MATERIALIZED VIEW";
         return DB_OK;
     }
     if (s->kind >= ST_BEGIN) {

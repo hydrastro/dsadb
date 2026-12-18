@@ -9004,7 +9004,61 @@ static void system_versioning(parser_t *p)
         parse_fail(p, DB_LIMIT, "a system-versioned table's name has at most 55 bytes");
 }
 
-/* After CREATE TABLE's elements: WITH SYSTEM VERSIONING, ON COMMIT, and
+static int ascii_differ(const char *a, const char *b);
+
+/* A storage policy's name (storage_policy.c): DB_STORAGE_* + 1. */
+static int storage_choice(parser_t *p)
+{
+    static const char *const names[] = {"auto", "default", "row", "heap", "column", "columnar"};
+    size_t i, size;
+    const char *text;
+    text = NULL;
+    size = 0;
+    if (p->token == TK_STRING && !p->binary) {
+        text = string_literal(p, &size);
+        if (!text) return 0;
+    }
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (text ? size == strlen(names[i]) && !ascii_differ(text, names[i]) : keyword(p, names[i])) {
+            if (!text) advance(p);
+            return (int)(i / 2) + 1;
+        }
+    }
+    parse_fail(p, DB_SYNTAX, "expected a storage policy: auto, row or column");
+    return 0;
+}
+
+/* WITH (parameter [= value], ...) of a table: storage sets its policy,
+ * the others (PostgreSQL's fillfactor, autovacuum_*, ...) change nothing. */
+static void table_parameters(parser_t *p, int reset)
+{
+    expect(p, TK_LPAREN);
+    while (p->status == DB_OK && p->token != TK_RPAREN && p->token != TK_END) {
+        if (keyword(p, "storage") && (reset || followed_by(p, TK_EQ, NULL))) {
+            advance(p);
+            if (reset) p->stmt->storage_policy = DB_STORAGE_AUTO + 1;
+            else {
+                advance(p);
+                p->stmt->storage_policy = storage_choice(p);
+            }
+        } else {
+            size_t depth;
+            depth = 0;
+            while (p->status == DB_OK && p->token != TK_END &&
+                   (depth || (p->token != TK_COMMA && p->token != TK_RPAREN))) {
+                if (p->token == TK_LPAREN) depth++;
+                else if (p->token == TK_RPAREN) depth--;
+                advance(p);
+            }
+        }
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+}
+
+/* After CREATE TABLE's elements: WITH SYSTEM VERSIONING, ON COMMIT,
+ * WITH (storage = ...) and USING heap | columnar (storage_policy.c), and
  * other engines' storage options, which change nothing here:
  * PostgreSQL's WITH (parameter = value, ...), WITHOUT OIDS and TABLESPACE
  * name; MySQL's ENGINE, [DEFAULT] CHARSET or CHARACTER SET, COLLATE,
@@ -9016,15 +9070,13 @@ static int table_option(parser_t *p)
         on_commit(p);
         return p->status == DB_OK;
     }
+    if (take_keyword(p, "using")) {
+        p->stmt->storage_policy = storage_choice(p);
+        return p->status == DB_OK;
+    }
     if (take_keyword(p, "with")) {
         if (p->token == TK_LPAREN) {
-            size_t depth;
-            depth = 0;
-            do {
-                if (p->token == TK_LPAREN) depth++;
-                else if (p->token == TK_RPAREN) depth--;
-                advance(p);
-            } while (p->status == DB_OK && depth && p->token != TK_END);
+            table_parameters(p, 0);
             return p->status == DB_OK;
         }
         expect_keyword(p, "system");
@@ -22961,6 +23013,19 @@ static void parse_statement(parser_t *pp)
             if (p.status == DB_OK && p.token == TK_COMMA)
                 p.status = db_fail_state(stmt->db, "0A000", DB_SYNTAX, p.start, "one partition at a time");
         } else if (row_security_follows(&p)) alter_row_security(&p);
+        else if ((keyword(&p, "set") || keyword(&p, "reset")) &&
+                 (followed_by(&p, TK_LPAREN, NULL) || followed_by(&p, TK_END, "access"))) {
+            /* SET (parameter = value, ...), RESET (parameter, ...), SET
+             * ACCESS METHOD heap | columnar: the storage policy. */
+            int reset;
+            stmt->kind = ST_TABLE_STORAGE;
+            reset = take_keyword(&p, "reset");
+            if (!reset) advance(&p);
+            if (!reset && take_keyword(&p, "access")) {
+                expect_keyword(&p, "method");
+                if (p.status == DB_OK) stmt->storage_policy = storage_choice(&p);
+            } else table_parameters(&p, reset);
+        }
         else if (keyword(&p, "add") || keyword(&p, "drop") || keyword(&p, "alter") ||
             ((keyword(&p, "disable") || keyword(&p, "enable")) && followed_by(&p, TK_END, "keys")))
             alter_columns(&p);

@@ -392,15 +392,67 @@ values) and `val` (1,000 values), on rows and on the arrays:
 | `val % 7, COUNT(*), SUM(grp) GROUP BY val % 7` | 418 µs, 51 µs | 52.0 ms, 8.5 ms |
 | `grp, AVG(val), MIN(val), MAX(val) WHERE val < 500 GROUP BY grp` | 552 µs, 127 µs | 61.4 ms, 11.7 ms |
 
-The trade-off with small writes: a write makes the arrays stale, and the
-next aggregate query builds the columns it reads again, in one pass,
-about what one scan of the rows costs. When a write comes between every
-two aggregate queries, the table goes back to rows until two queries
-meet with no write between them, so that pattern costs what it did
-before (an insert, then a SUM of 1,000,000 rows: 21.6 ms with mirrors on, 21.5 off). The arrays are a cache under the memory
+The trade-off with small writes. An insert does not make the arrays
+stale: when every write since the last query only appended rows, the
+next aggregate query reads just the new rows into the arrays, which grow
+by doubling. Any other write (an update, a delete, an upsert that hit a
+key, a rolled-back insert, a trigger that edits the table) makes the
+next query build the columns it reads again, in one pass, about what one
+scan of the rows costs. When such writes come between every two
+aggregate queries, a table with the default policy goes back to rows
+until two queries meet with no write between them, so that pattern costs
+what it did before.
+
+A 1,000,000-row table, a one-row insert before every grouped SUM (16
+groups), through the shell:
+
+| | per insert and query |
+| --- | --- |
+| rows only (`columnar_scans = off`) | 28.8 ms |
+| arrays rebuilt after each insert, then backing off to rows | 31.6 ms |
+| arrays caught up with each insert | 5.8 ms |
+
+The arrays are a cache under the memory
 limit: an allocation that would pass the limit frees them first, so as
 many rows fit with mirrors as without. The progress handler and
 `statement_timeout` interrupt the array passes as they do a scan.
+
+### Storage policies
+
+Each table chooses how it meets column-at-a-time work:
+
+```sql
+CREATE TABLE events (id INTEGER PRIMARY KEY, kind INTEGER, ms INTEGER) WITH (storage = column);
+CREATE TABLE sessions (id INTEGER PRIMARY KEY, user_id INTEGER) USING heap;   -- storage = row
+ALTER TABLE events SET (storage = auto);
+ALTER TABLE events RESET (storage);
+ALTER TABLE events SET ACCESS METHOD columnar;                                 -- storage = column
+```
+
+| policy | the column mirror |
+| --- | --- |
+| `auto` (default) | built when aggregates scan the table; caught up after inserts; given up while other writes keep making it stale |
+| `row` | never built: every query reads rows, as with `columnar_scans = off` for this table alone |
+| `column` | always kept: rebuilt after any write, never given up |
+
+`USING heap` and `USING columnar` (Citus and Hydra spell it that way),
+and PostgreSQL's `SET ACCESS METHOD`, map to `row` and `column`; other
+`WITH (...)` parameters such as `fillfactor` are accepted and change
+nothing. The policy is a row of a hidden table: it is journaled with
+its transaction, logged, kept in snapshots and live directories, follows
+`ALTER TABLE ... RENAME` and goes with `DROP TABLE`. `SHOW CREATE TABLE`
+and dumps write it as `WITH (storage = ...)`. Rows stay the table's
+storage under every policy; the policy decides how its column copy is
+kept, and the arrays still hold INTEGER columns only.
+
+`dsadb_storage` shows each table's policy and mirror:
+
+```sql
+SELECT relname, storage, mirror_current, mirror_rows, mirror_columns,
+       mirror_bytes, mirror_builds, mirror_catch_ups
+FROM dsadb_storage;
+```
+
 
 At the memory limit, `ROLLBACK` (and `ROLLBACK TO SAVEPOINT`) always
 runs, with a small reserve past the limit: before, a transaction whose

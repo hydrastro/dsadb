@@ -480,7 +480,7 @@ typedef enum db_info_kind {
     INFO_PG_STAT_INDEXES, INFO_PG_STATIO_TABLES, INFO_PG_STATIO_INDEXES, INFO_PG_REPLICATION_SLOTS,
     INFO_PG_PREPARED_XACTS, INFO_PG_STAT_USER_FUNCTIONS, INFO_PG_STAT_SYS_TABLES, INFO_PG_LS_WALDIR,
     INFO_PG_PUBLICATION_TABLES, INFO_PG_SUBSCRIPTION,
-    INFO_DSADB_BUFFER_POOL
+    INFO_DSADB_BUFFER_POOL, INFO_DSADB_STORAGE
 } db_info_kind_t;
 db_info_kind_t db_pg_catalog_view(const char *name);
 /* monitor.c: the counters' clock and hooks. */
@@ -643,7 +643,16 @@ typedef struct db_table {
     /* Changes with every write to the rows; the column mirror built from
      * them (columnar.c) is current while it is the same. */
     unsigned long write_serial;
+    /* The part of write_serial that counts pure appends: INSERTs whose
+     * rows went past the end of the rows, changing no row before them.
+     * Every other bump is an edit, so a site nobody marked is safe. */
+    unsigned long append_serial;
     struct db_column_mirror *mirror;
+    /* The storage policy (storage_policy.c), cached with the hidden
+     * table's write serial. */
+    int storage;
+    const void *storage_source;
+    unsigned long storage_serial;
     char *name;
     ds_vec_t columns;
     size_t star_columns;           /* When set, * lists only the first ones (CONNECT BY's). */
@@ -1653,7 +1662,8 @@ typedef enum db_kind {
     ST_COMMIT_PREPARED,            /* COMMIT PREPARED 'gid'. */
     ST_ROLLBACK_PREPARED,          /* ROLLBACK PREPARED 'gid'. */
     ST_LOGICAL,                    /* CREATE, ALTER, DROP PUBLICATION or SUBSCRIPTION (logical.c); gid holds it. */
-    ST_PROPERTY_GRAPH              /* CREATE or DROP PROPERTY GRAPH (graph_catalog.c). */
+    ST_PROPERTY_GRAPH,             /* CREATE or DROP PROPERTY GRAPH (graph_catalog.c). */
+    ST_TABLE_STORAGE               /* ALTER TABLE ... SET/RESET (storage), SET ACCESS METHOD (storage_policy.c). */
 } db_kind_t;
 
 /* Privileges (SQL:2023 12.3): what GRANT names, as bits. */
@@ -2424,6 +2434,7 @@ struct db_stmt {
     int star, if_not_exists, no_data, default_values, skip_conflict;
     int temporary, on_commit_delete;   /* CREATE ... TEMPORARY TABLE, ON COMMIT DELETE ROWS. */
     int or_replace;                /* CREATE OR REPLACE VIEW */
+    int storage_policy;            /* WITH (storage = ...) or SET: DB_STORAGE_* + 1; 0 none. */
     int owner_change;              /* ALTER SCHEMA ... OWNER TO: its entry replaced. */
     char **conflict_columns;       /* ON CONFLICT (columns) */
     size_t conflict_count;
@@ -3236,6 +3247,21 @@ size_t db_unique_key_hashes(const db_table_t *t, const db_value_t *row, unsigned
 #define DB_MEMORY_RESERVE 262144UL
 size_t db_memory_room(const db_t *db);
 int db_ends_transaction(const char *sql);
+/* storage_policy.c: a table's storage policy. */
+enum { DB_STORAGE_AUTO, DB_STORAGE_ROW, DB_STORAGE_COLUMN };
+int db_table_storage(db_t *db, db_table_t *t);
+const char *db_storage_name(int storage);
+int db_storage_need(db_stmt_t *s);
+db_status_t db_storage_follow(db_stmt_t *s);
+db_status_t db_table_storage_statement(db_stmt_t *s);
+
+/* A table's column mirror, as dsadb_storage shows it. */
+typedef struct db_mirror_info {
+    int ready;
+    size_t rows, columns, bytes;
+    unsigned long builds, catch_ups;
+} db_mirror_info_t;
+void db_mirror_describe(const db_table_t *t, db_mirror_info_t *out);
 void db_mirror_free(db_t *db, db_table_t *t);
 db_status_t db_prepare_profile(db_stmt_t *s);
 /* Window functions (window.c). */

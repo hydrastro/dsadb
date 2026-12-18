@@ -8,9 +8,11 @@
  * Anything else takes the row path, as does every query with SET
  * columnar_scans = off.
  *
- * A write makes the mirror stale; the next query builds the columns it
- * reads again, in one pass over the rows, about what one scan of them
- * costs. When builds in a row each answer a single query (a write comes
+ * A write makes the mirror stale. When every write since the build was
+ * a pure append (table.append_serial), the next query reads only the new
+ * rows into the arrays, which grow by doubling; any other write makes it
+ * build the columns it reads again, in one pass over the rows, about what
+ * one scan of them costs. When builds in a row each answer a single query (a write comes
  * between every two queries), the table goes back to the row path until
  * two queries meet with no write between them. */
 #include "internal.h"
@@ -27,10 +29,12 @@ typedef struct mirror_column {
 
 struct db_column_mirror {
     db_table_t *owner;
-    unsigned long serial, version, last_id;
+    unsigned long serial, version, last_id, appends;
     size_t rows, holes;
+    size_t capacity;               /* Slots the arrays hold; rows <= capacity. */
     int ready;                     /* live[] and the stamps are the table's. */
     unsigned long uses;            /* Queries this build answered. */
+    unsigned long builds, catch_ups; /* Since the mirror was made. */
     unsigned waste;                /* Builds in a row that answered one query. */
     unsigned long skipped;         /* Write serial + 1 at the last query sent to the row path. */
     struct db_column_mirror *next, *prev; /* The db's mirrors. */
@@ -82,7 +86,25 @@ static void drop_columns(db_t *db, struct db_column_mirror *m)
     m->live = m->mask = NULL;
     m->scratch = NULL;
     m->scratch_bytes = 0;
+    m->capacity = 0;
     m->ready = 0;
+}
+
+static int mirror_current(const db_table_t *t, const struct db_column_mirror *m);
+
+void db_mirror_describe(const db_table_t *t, db_mirror_info_t *out)
+{
+    const struct db_column_mirror *m;
+    size_t i;
+    memset(out, 0, sizeof(*out));
+    m = t->mirror;
+    if (!m) return;
+    out->ready = m->ready && mirror_current(t, m);
+    out->rows = m->ready ? m->rows : 0;
+    for (i = 0; i < DB_MAX_COLUMNS; i++) out->columns += m->columns[i].built != 0;
+    out->bytes = m->bytes;
+    out->builds = m->builds;
+    out->catch_ups = m->catch_ups;
 }
 
 void db_mirror_free(db_t *db, db_table_t *t)
@@ -127,6 +149,111 @@ static int mirror_current(const db_table_t *t, const struct db_column_mirror *m)
            m->holes == t->holes && m->last_id == t->last_id;
 }
 
+/* Since the build, only appends: the same rows before, and new ones at
+ * the end, one id each. */
+static int mirror_appended(const db_table_t *t, const struct db_column_mirror *m)
+{
+    size_t n;
+    n = ds_vec_size(&t->rows);
+    return m->version == t->version && m->holes == t->holes && n > m->rows &&
+           t->write_serial - m->serial == t->append_serial - m->appends && t->last_id - m->last_id == n - m->rows;
+}
+
+/* Arrays of `capacity` slots in place of the mirror's, the first `keep`
+ * copied: 1; 0 on memory, the mirror unchanged. */
+static int mirror_grow(db_t *db, struct db_column_mirror *m, size_t capacity, size_t keep)
+{
+    unsigned char *live, *mask;
+    long *values[DB_MAX_COLUMNS];
+    unsigned char *valid[DB_MAX_COLUMNS];
+    size_t i, j;
+    live = (unsigned char *)mirror_alloc(db, m, capacity);
+    mask = live ? (unsigned char *)mirror_alloc(db, m, capacity) : NULL;
+    for (i = 0; i < DB_MAX_COLUMNS && mask; i++) {
+        values[i] = NULL;
+        valid[i] = NULL;
+        if (!m->columns[i].built) continue;
+        values[i] = (long *)mirror_alloc(db, m, capacity * sizeof(long));
+        valid[i] = values[i] ? (unsigned char *)mirror_alloc(db, m, capacity) : NULL;
+        if (!valid[i]) break;
+    }
+    if (!mask || i < DB_MAX_COLUMNS) {
+        for (j = 0; j < i && mask; j++) {
+            mirror_free(db, m, values[j], capacity * sizeof(long));
+            mirror_free(db, m, valid[j], capacity);
+        }
+        if (mask && i < DB_MAX_COLUMNS) mirror_free(db, m, values[i], capacity * sizeof(long));
+        mirror_free(db, m, mask, capacity);
+        mirror_free(db, m, live, capacity);
+        return 0;
+    }
+    memcpy(live, m->live, keep);
+    mirror_free(db, m, m->live, m->capacity);
+    mirror_free(db, m, m->mask, m->capacity);
+    m->live = live;
+    m->mask = mask;
+    for (i = 0; i < DB_MAX_COLUMNS; i++) {
+        mirror_column_t *c;
+        c = &m->columns[i];
+        if (!c->built) continue;
+        memcpy(values[i], c->values, keep * sizeof(long));
+        memcpy(valid[i], c->valid, keep);
+        mirror_free(db, m, c->values, m->capacity * sizeof(long));
+        mirror_free(db, m, c->valid, m->capacity);
+        c->values = values[i];
+        c->valid = valid[i];
+    }
+    m->capacity = capacity;
+    return 1;
+}
+
+/* The rows appended since the build, read into the built columns: 1; 0
+ * when the mirror must be built again (memory, a row not resident, a
+ * value that is no INTEGER); -1 when interrupted (the error set). */
+static int mirror_catch_up(db_t *db, db_table_t *t, struct db_column_mirror *m)
+{
+    const db_row_slot_t *slots;
+    size_t i, j, n, from;
+    n = ds_vec_size(&t->rows);
+    from = m->rows;
+    if (n > m->capacity && !mirror_grow(db, m, n < m->capacity * 2 ? m->capacity * 2 : n, from)) return 0;
+    slots = (const db_row_slot_t *)ds_vec_data((ds_vec_t *)&t->rows);
+    if (n - from > 4096 && interrupted(db, n - from)) return -1;
+    for (i = from; i < n; i++) {
+        const db_value_t *row;
+        row = slots[i].stored;
+        if (db_row_is_handle(row)) return 0;
+        m->live[i] = row != NULL;
+        for (j = 0; j < DB_MAX_COLUMNS; j++) {
+            mirror_column_t *c;
+            const db_value_t *v;
+            c = &m->columns[j];
+            if (!c->built) continue;
+            if (!row || row[j].type == DB_NULL) {
+                c->values[i] = 0;
+                c->valid[i] = 0;
+                continue;
+            }
+            v = &row[j];
+            if (v->type != DB_INTEGER) {
+                c->failed = 1;
+                return 0;
+            }
+            c->values[i] = v->u.basic.integer;
+            c->valid[i] = 1;
+            if (!c->count++) c->low = c->high = v->u.basic.integer;
+            else if (v->u.basic.integer < c->low) c->low = v->u.basic.integer;
+            else if (v->u.basic.integer > c->high) c->high = v->u.basic.integer;
+        }
+    }
+    m->serial = t->write_serial;
+    m->appends = t->append_serial;
+    m->rows = n;
+    m->last_id = t->last_id;
+    m->catch_ups++;
+    return 1;
+}
+
 /* The table's mirror, current, with every listed column built: 1; 0 when
  * the query takes the row path (writes between queries, memory, a value
  * that is no INTEGER); -1 when the build was interrupted (the error set). */
@@ -135,7 +262,9 @@ static int mirror_prepare(db_t *db, db_table_t *t, const size_t *columns, size_t
     struct db_column_mirror *m;
     const db_row_slot_t *slots;
     size_t i, j, k, n, missing[DB_MAX_COLUMNS];
-    int ok, stopped;
+    int ok, stopped, policy;
+    policy = db_table_storage(db, t);
+    if (policy == DB_STORAGE_ROW) return 0;
     m = t->mirror;
     if (!m) {
         m = (struct db_column_mirror *)db_calloc(db, 1, sizeof(*m));
@@ -147,6 +276,12 @@ static int mirror_prepare(db_t *db, db_table_t *t, const size_t *columns, size_t
         t->mirror = m;
     }
     if (m->ready && !mirror_current(t, m)) {
+        int caught;
+        caught = mirror_appended(t, m) ? mirror_catch_up(db, t, m) : 0;
+        if (caught < 0) return -1;
+        if (caught) goto current;
+    }
+    if (m->ready && !mirror_current(t, m)) {
         /* Stale: was the build worth making? */
         if (m->uses <= 1) {
             if (m->waste < 100) m->waste++;
@@ -156,6 +291,8 @@ static int mirror_prepare(db_t *db, db_table_t *t, const size_t *columns, size_t
     n = ds_vec_size(&t->rows);
     slots = (const db_row_slot_t *)ds_vec_data((ds_vec_t *)&t->rows);
     if (!m->ready) {
+        /* storage = column: the mirror, whatever the writes cost it. */
+        if (policy == DB_STORAGE_COLUMN) m->waste = 0;
         if (m->waste >= 2) {
             if (m->skipped != t->write_serial + 1) {
                 m->skipped = t->write_serial + 1;
@@ -174,11 +311,17 @@ static int mirror_prepare(db_t *db, db_table_t *t, const size_t *columns, size_t
         m->serial = t->write_serial;
         m->version = t->version;
         m->rows = n;
+        m->capacity = n;
         m->holes = t->holes;
         m->last_id = t->last_id;
+        m->appends = t->append_serial;
         m->uses = 0;
+        m->builds++;
         m->ready = 1;
     }
+current:
+    n = m->rows;
+    slots = (const db_row_slot_t *)ds_vec_data((ds_vec_t *)&t->rows);
     /* The columns not built yet: one pass over the rows builds them all. */
     k = 0;
     for (i = 0; i < count; i++) {
@@ -197,8 +340,8 @@ static int mirror_prepare(db_t *db, db_table_t *t, const size_t *columns, size_t
         c = &m->columns[missing[j]];
         c->count = 0;
         c->low = c->high = 0;
-        c->values = (long *)mirror_alloc(db, m, n * sizeof(long));
-        c->valid = c->values ? (unsigned char *)mirror_alloc(db, m, n) : NULL;
+        c->values = (long *)mirror_alloc(db, m, m->capacity * sizeof(long));
+        c->valid = c->values ? (unsigned char *)mirror_alloc(db, m, m->capacity) : NULL;
         ok = c->values && c->valid;
     }
     stopped = 0;
@@ -253,8 +396,8 @@ static int mirror_prepare(db_t *db, db_table_t *t, const size_t *columns, size_t
     for (j = 0; j < k; j++) {
         mirror_column_t *c;
         c = &m->columns[missing[j]];
-        mirror_free(db, m, c->values, n * sizeof(long));
-        mirror_free(db, m, c->valid, n);
+        mirror_free(db, m, c->values, m->capacity * sizeof(long));
+        mirror_free(db, m, c->valid, m->capacity);
         c->values = NULL;
         c->valid = NULL;
     }

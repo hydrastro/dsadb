@@ -1266,6 +1266,7 @@ const char *db_command_tag(const db_stmt_t *stmt)
     case ST_COMMENT: return "COMMENT";
     case ST_PROPERTY_GRAPH: return stmt->graph_definition ? "CREATE PROPERTY GRAPH" : "DROP PROPERTY GRAPH";
     case ST_ALTER_INDEX: return "ALTER INDEX";
+    case ST_TABLE_STORAGE: return "ALTER TABLE";
     case ST_SET_TRANSACTION: case ST_SET_ZONE: case ST_SET_AUTHORIZATION: case ST_SET_SCHEMA: return "SET";
     case ST_SET_CONSTRAINTS: return "SET CONSTRAINTS";
     case ST_PREPARE_TRANSACTION: return "PREPARE TRANSACTION";
@@ -5568,6 +5569,7 @@ db_status_t db_publish_rows(db_t *db, db_table_t *t, ds_vec_t *rows)
     ds_vec_push(&db->journal, &change);
     ds_vec_init(rows, sizeof(db_value_t *), &db->context);
     t->write_serial++;
+    t->append_serial++;
     return DB_OK;
 }
 
@@ -5844,9 +5846,17 @@ static db_status_t write_changes(db_stmt_t *stmt)
     /* The rows change: the table's mirror is stale before, and after. */
     rows = stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE ||
            stmt->kind == ST_MERGE || stmt->kind == ST_TRUNCATE;
-    if (stmt->table) stmt->table->write_serial++;
+    /* An INSERT's own bumps are appends: its upserts and the statements
+     * of its triggers bump on their own, as edits. */
+    if (stmt->table) {
+        stmt->table->write_serial++;
+        if (stmt->kind == ST_INSERT) stmt->table->append_serial++;
+    }
     status = written_changes(stmt);
-    if (rows && stmt->table) stmt->table->write_serial++;
+    if (rows && stmt->table) {
+        stmt->table->write_serial++;
+        if (stmt->kind == ST_INSERT) stmt->table->append_serial++;
+    }
     return status;
 }
 
@@ -9598,7 +9608,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     } else if (stmt->kind == ST_MATVIEW || stmt->kind == ST_COMMENT || stmt->kind == ST_COLLATION ||
                stmt->kind == ST_POLICY || stmt->kind == ST_PARTITION || stmt->kind == ST_FOREIGN ||
                stmt->kind == ST_DROP_LIST || stmt->kind == ST_OWNED || stmt->kind == ST_EXPR_INDEX ||
-               stmt->kind == ST_ALTER_INDEX || stmt->kind == ST_PROPERTY_GRAPH) {
+               stmt->kind == ST_ALTER_INDEX || stmt->kind == ST_PROPERTY_GRAPH || stmt->kind == ST_TABLE_STORAGE) {
         /* Its statements commit or roll back together. */
         size_t mark;
         int implicit;
@@ -9617,7 +9627,8 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
                  stmt->kind == ST_POLICY ? db_policy(stmt) : stmt->kind == ST_PARTITION ? db_partition(stmt) :
                  stmt->kind == ST_FOREIGN ? db_foreign(stmt) : stmt->kind == ST_DROP_LIST ? drop_list(stmt) :
                  stmt->kind == ST_OWNED ? db_owned(stmt) : stmt->kind == ST_EXPR_INDEX ? db_expression_index(stmt) :
-                 stmt->kind == ST_ALTER_INDEX ? db_alter_index(stmt) : db_matview(stmt);
+                 stmt->kind == ST_ALTER_INDEX ? db_alter_index(stmt) :
+                 stmt->kind == ST_TABLE_STORAGE ? db_table_storage_statement(stmt) : db_matview(stmt);
         status = end_implicit(stmt->db, implicit, mark, status);
     } else if (stmt->kind == ST_COPY_OUT) status = db_copy_write(stmt);
     else if (stmt->kind >= ST_BEGIN) status = db_control(stmt);
@@ -9792,8 +9803,9 @@ static db_status_t fast_insert(db_stmt_t *stmt)
         DB_VSIZE(&t->generated) || DB_VSIZE(&t->uniques) || DB_VSIZE(&t->checks) || DB_VSIZE(&t->indexes) ||
         DB_VSIZE(&t->foreign_keys) || db_has_overlaps(t) || db_references_involved(db, t))
         return DB_DONE;
-    /* The rows change: a column mirror is stale. */
+    /* The rows change, at the end: a column mirror catches up. */
     t->write_serial++;
+    t->append_serial++;
     /* restart_cursor, for a statement that holds nothing from its last run. */
     if (stmt->read_guard || stmt->text_chunks || stmt->buffered || DB_VSIZE(&stmt->returned) ||
         DB_VSIZE(&stmt->final_ids))

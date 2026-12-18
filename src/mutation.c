@@ -938,6 +938,8 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
         return DB_OK;
     }
     change->kind = ST_UPDATE;
+    /* An edit inside an INSERT, whose own bumps count as appends. */
+    t->write_serial++;
     ds_vec_init(&change->items, sizeof(edit), &s->db->context);
     width = ds_vec_size(&t->columns);
     edit.position = *hit;

@@ -190,7 +190,9 @@ LANGUAGE SQL IMMUTABLE STRICT` with `$1` for the first parameter; SET
 search_path TO ..., SET timezone TO ... and the session settings drivers
 send (client_encoding, application_name, SET NAMES, ...); CREATE
 UNLOGGED TABLE and table options (WITH (fillfactor = 70), TABLESPACE,
-ENGINE=InnoDB, DEFAULT CHARSET=..., WITHOUT ROWID, STRICT, ...); WITH
+ENGINE=InnoDB, DEFAULT CHARSET=..., WITHOUT ROWID, STRICT, ...), of
+which WITH (storage = ...), USING heap | columnar and ALTER TABLE ... SET
+ACCESS METHOD set the table's [storage policy](performance.md#storage-policies); WITH
 name AS [NOT] MATERIALIZED (...). tests/dialects.py checks them against
 Python.
 

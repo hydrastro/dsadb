@@ -486,6 +486,15 @@ static db_status_t table_ddl(db_t *db, const char *key, const db_table_t *t, db_
         put_columns(b, t, pair, 2);
     }
     db_sql_put(b, "\n)");
+    {
+        int storage;
+        storage = db_table_storage(db, (db_table_t *)t);
+        if (storage != DB_STORAGE_AUTO) {
+            db_sql_put(b, " WITH (storage = ");
+            db_sql_put(b, db_storage_name(storage));
+            db_sql_put(b, ")");
+        }
+    }
     if (versioned) db_sql_put(b, " WITH SYSTEM VERSIONING");
     status = db_partition_clause(db, key, b);
     if (status == DB_OK && db_foreign_present(db)) status = db_foreign_ddl(db, key, b);

@@ -134,6 +134,7 @@ db_status_t db_comment(db_stmt_t *s)
 
 int db_comment_need(db_stmt_t *s)
 {
+    if (db_storage_need(s)) return 1;
     if (!present(s->db) || s->db->internal_auth) return 0;
     switch (s->kind) {
     case ST_DROP: case ST_RENAME_TABLE: case ST_RENAME_COLUMN: case ST_DROP_COLUMN: case ST_DROP_INDEX:
@@ -195,6 +196,11 @@ db_status_t db_comment_follow(db_stmt_t *s)
     db_sql_text_t b;
     db_status_t status;
     db = s->db;
+    if (db_storage_need(s)) {
+        status = db_storage_follow(s);
+        if (status != DB_OK) return status;
+    }
+    if (!present(db) || db->internal_auth) return DB_OK;
     memset(&b, 0, sizeof(b));
     b.db = db;
     switch (s->kind) {
