@@ -44,6 +44,41 @@ def walks(vertices, edges, m, n):
     return sorted(pair for pair, count in out.items() for _ in range(count))
 
 
+def reach_pattern(prefix, m, n, columns="x.id AS s, y.id AS t"):
+    if n is None:
+        q = '{%d,}' % m
+    else:
+        q = '{%d}' % m if m == n else '{%d,%d}' % (m, n)
+    return ("SELECT s, t FROM GRAPH_TABLE(net MATCH %s (x IS place)-[r IS road]->%s(y IS place) "
+            "COLUMNS (%s)) g ORDER BY s, t" % (prefix, q, columns))
+
+
+def reachable(vertices, edges, m, n):
+    """(s, t) once when some walk of m..n edges (n None: m or more) joins them."""
+    by_source = collections.defaultdict(set)
+    for e, a, b in edges:
+        if a in vertices and b in vertices:
+            by_source[a].add(b)
+    cap = m if n is None else n
+    out = set()
+    for s in vertices:
+        seen = set()
+        frontier = {(s, 0)}
+        while frontier:
+            nxt = set()
+            for v, d in frontier:
+                for w in by_source.get(v, ()):
+                    state = (w, min(d + 1, cap) if n is None else d + 1)
+                    if n is not None and state[1] > n:
+                        continue
+                    if state not in seen:
+                        seen.add(state)
+                        nxt.add(state)
+            frontier = nxt
+        out.update((s, w) for w, d in seen if d >= m)
+    return sorted(out)
+
+
 def check(got, want, label):
     global checks
     if got != want:
@@ -86,6 +121,13 @@ def randomized(seed):
             build(db, vertices, edges)
             for m, n in ((1, 1), (1, 2), (2, 2), (1, 3), (2, 4), (3, 3)):
                 check(db.execute(pattern(m, n)), walks(vertices, edges, m, n), (seed, trial, m, n))
+            for m, n in ((1, 1), (1, 3), (2, 2), (1, None), (2, None), (3, 5), (5, None), (12, 40)):
+                for prefix in ('ANY', 'ANY SHORTEST'):
+                    check(db.execute(reach_pattern(prefix, m, n)), reachable(vertices, edges, m, n),
+                          (seed, trial, prefix, m, n))
+                    if n is not None and n <= 4:
+                        check(db.execute(reach_pattern(prefix, m, n)),
+                              sorted(set(walks(vertices, edges, m, n))), (seed, trial, 'pairs of walks', m, n))
             # A prepared statement sees later writes.
             stmt = pattern(1, 3)
             db.execute(stmt)
@@ -123,6 +165,8 @@ def policies():
         # City 3 hidden: no walk passes through it, as start, middle or end.
         visible = [e for e in edges if e[0] != 15]
         check(db.execute(pattern(1, 4)), walks(vertices - {3}, visible, 1, 4), 'hidden vertex and edge')
+        check(db.execute(reach_pattern('ANY', 1, None)), reachable(vertices - {3}, visible, 1, None),
+              'reach around hidden vertex and edge')
         check(db.execute(pattern(1, 2, "x.name AS s, y.name AS t")),
               sorted(('c%d' % s, 'c%d' % t) for s, t in walks(vertices - {3}, visible, 1, 2)), 'properties')
         db.execute("SET SESSION AUTHORIZATION DEFAULT")
@@ -154,9 +198,76 @@ def supplier_within_two_hops():
         check(got, [(4,)], 'within two hops')
 
 
+def large():
+    """Reachability is a search, not an enumeration: from one start in a
+    dense cyclic graph whose paths could never be listed."""
+    rng = random.Random(7)
+    vertices = set(range(1, 3001))
+    edges = [(i, rng.randint(1, 3000), rng.randint(1, 3000)) for i in range(1, 12001)]
+    by_source = collections.defaultdict(set)
+    for e, a, b in edges:
+        by_source[a].add(b)
+    with dsadb.connect(memory_limit=1 << 28) as db:
+        build(db, vertices, edges)
+        for start in (1, 77, 2999):
+            for m, n in ((1, None), (1, 3), (4, 6), (9, None)):
+                q = '{%d,}' % m if n is None else '{%d,%d}' % (m, n)
+                got = db.execute("SELECT t FROM GRAPH_TABLE(net MATCH ANY (x IS place WHERE x.id = ?)"
+                                 "-[r IS road]->%s(y IS place) COLUMNS (y.id AS t)) g ORDER BY t" % q, (start,))
+                cap = m if n is None else n
+                seen, frontier = set(), {(start, 0)}
+                while frontier:
+                    nxt = set()
+                    for v, d in frontier:
+                        for w in by_source.get(v, ()):
+                            st = (w, min(d + 1, cap))
+                            if (n is None or d + 1 <= n) and st not in seen:
+                                seen.add(st)
+                                nxt.add(st)
+                    frontier = nxt
+                want = sorted({w for w, d in seen if d >= m})
+                check([t for (t,) in got], want, ('large', start, m, n))
+
+
+def filters():
+    vertices = set(range(1, 8))
+    edges = [(10, 1, 2), (11, 2, 3), (12, 3, 1), (13, 3, 4), (14, 2, 3), (15, 5, 6), (16, 4, 4)]
+    with dsadb.connect() as db:
+        build(db, vertices, edges)
+        for m, n in ((1, None), (2, 3), (1, 1), (3, None)):
+            q = '{%d,}' % m if n is None else '{%d,%d}' % (m, n)
+            for s in range(1, 8):
+                want = [p for p in reachable(vertices, edges, m, n) if p[0] == s]
+                check(db.execute(reach_pattern('ANY', m, n).replace('(x IS place)', '(x IS place WHERE x.id = %d)' % s)),
+                      want, ('from', s, m, n))
+                for t in range(1, 8):
+                    sql = reach_pattern('ANY SHORTEST', m, n).replace('(x IS place)', '(x IS place WHERE x.id = ?)')
+                    sql = sql.replace('(y IS place)', '(y IS place WHERE y.id = ?)')
+                    check(db.execute(sql, (s, t)), [p for p in want if p[1] == t], ('between', s, t, m, n))
+        # One path length: filters in a chain too; parameters keep their order around them.
+        check(db.execute("SELECT ? AS tag, s, t FROM GRAPH_TABLE(net MATCH (x IS place WHERE x.id = ?)"
+                         "-[r IS road]->{2}(y IS place) COLUMNS (x.id AS s, y.id AS t)) g WHERE t > ? ORDER BY t",
+                         ('z', 2, 0)), [('z', s, t) for s, t in walks(vertices, edges, 2, 2) if s == 2], 'chain filter')
+        failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH (x IS place WHERE x.id = 1)-[r IS road]->{1,2}(y IS place) "
+                    "COLUMNS (x.id AS s)) g", '0A000')
+        failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH ANY (x IS place WHERE x.name = 'c1')-[r IS road]->{1,}"
+                    "(y IS place) COLUMNS (x.id AS s)) g", '0A000')
+        failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH ANY (x IS place WHERE y.id = 1)-[r IS road]->{1,}"
+                    "(y IS place) COLUMNS (x.id AS s)) g", '42703')
+        failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH ANY (x IS place WHERE x.id = x.id)-[r IS road]->{1,}"
+                    "(y IS place) COLUMNS (x.id AS s)) g", '0A000')
+
+
 def errors():
     with dsadb.connect() as db:
         build(db, {1, 2}, [(10, 1, 2)])
+        for bad in ('ANY {0,}', 'ANY {2,1}', 'ANY {1,70000}'):
+            failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH %s(x IS place)-[r IS road]->%s(y IS place) "
+                        "COLUMNS (x.id AS s)) g" % tuple(bad.split(' ')[0:1] + bad.split(' ')[1:]), '22023')
+        failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH (x IS place)-[r IS road]->{1,}(y IS place) "
+                    "COLUMNS (x.id AS s)) g", '42601')
+        failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH ANY (x IS place)-[r IS road]->(y IS place) "
+                    "COLUMNS (r.id AS e)) g", '0A000')
         for bad in ('{0,2}', '{3,2}', '{1,9}', '{0}'):
             failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH (x IS place)-[r IS road]->%s(y IS place) "
                         "COLUMNS (x.id AS s)) g" % bad, '22023')
@@ -177,5 +288,7 @@ randomized(2026)
 eight_hops()
 policies()
 supplier_within_two_hops()
+large()
+filters()
 errors()
 print("quantified GRAPH_TABLE: %d checks passed" % checks)

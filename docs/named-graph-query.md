@@ -127,6 +127,34 @@ cyclic graphs; use `EXISTS` or `DISTINCT` when only reachability matters.
 self-loops, parallel and dangling edges against an independent walk
 counter, with policies hiding vertices and edges along paths.
 
+### Reachability: MATCH ANY
+
+`MATCH ANY` (or `MATCH ANY SHORTEST`, the same here, since only the end
+vertices are projected) returns each pair of end vertices joined by at
+least one path of the allowed lengths, once. Nothing enumerates paths: a
+breadth-first search runs as a recursive query over the vertex keys, so
+cycles and dense graphs cost at most vertices × lengths states. The bound
+may be as long as 65,535 edges, or open, `{m,}`.
+
+```sql
+-- Every city reachable from A, by any number of roads.
+SELECT g.to_name
+FROM GRAPH_TABLE(net MATCH ANY (x IS place WHERE x.id = 1)-[r IS road]->{1,}(y IS place)
+                 COLUMNS (y.name AS to_name)) g
+ORDER BY g.to_name;
+```
+
+A vertex filter, `(v IS label WHERE v.key = value)`, names the vertex's
+key and a literal or a parameter. On the start vertex it makes the search
+start there: without it every vertex is a start, and a `WHERE` outside
+`GRAPH_TABLE` filters only afterwards. On the end vertex it keeps the
+pairs that end there. Filters work with `MATCH ANY` and with a single path
+length (`{n}` or no quantifier), so each appears once in the generated
+query and a `?` keeps its place among the statement's parameters. Policies
+and privileges apply to every vertex and edge the search passes, as for
+paths. From one start in a graph of 20,000 cities and 80,000 roads, every
+reachable city is found in about a tenth of a second.
+
 ### Declared properties
 
 ```sql

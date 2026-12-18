@@ -11987,8 +11987,172 @@ static void graph_match_from(db_sql_text_t *b, graph_scan_t *scan, const char *t
     db_sql_put(b, alias);
 }
 
-/* Most edges a quantified pattern's path may have: {m,n} needs n <= this. */
+/* (v IS label WHERE v.key = value): a vertex filter on the vertex key,
+ * value a literal or a parameter, kept as its source text so a ? keeps
+ * its place among the statement's parameters. */
+typedef struct graph_filter {
+    char *field;
+    char *value;
+} graph_filter_t;
+
+static void graph_vertex_item(parser_t *p, char **variable, const char **label, graph_filter_t *filter)
+{
+    char *name;
+    size_t begin, end;
+    filter->field = filter->value = NULL;
+    expect(p, TK_LPAREN);
+    *variable = identifier(p);
+    expect_keyword(p, "is");
+    *label = identifier(p);
+    if (p->status == DB_OK && keyword(p, "where")) {
+        advance(p);
+        name = identifier(p);
+        if (p->status == DB_OK && strcmp(name, *variable)) {
+            p->status = db_fail_state(p->stmt->db, "42703", DB_NOT_FOUND, p->start,
+                                      "a vertex filter may name only its own vertex");
+            return;
+        }
+        expect(p, TK_DOT);
+        filter->field = identifier(p);
+        expect(p, TK_EQ);
+        if (p->status != DB_OK) return;
+        begin = p->start;
+        if (p->token == TK_MINUS) advance(p);
+        if (p->status == DB_OK && p->token != TK_NUMBER && p->token != TK_WIDE && p->token != TK_DECIMAL &&
+            p->token != TK_FLOAT && p->token != TK_STRING && p->token != TK_PARAMETER) {
+            p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, p->start,
+                                      "a vertex filter compares its key with a literal or a parameter");
+            return;
+        }
+        end = p->position;
+        filter->value = (char *)db_arena_alloc(p->stmt, end - begin + 1);
+        if (!filter->value) { p->status = db_alloc_error(p->stmt->db); return; }
+        memcpy(filter->value, p->sql + begin, end - begin);
+        filter->value[end - begin] = '\0';
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+}
+
+/* Most edges a quantified pattern's path may have: {m,n} needs n <= this.
+ * MATCH ANY counts pairs, not paths, and allows far longer bounds. */
 #define GRAPH_HOP_LIMIT 8
+#define GRAPH_REACH_LIMIT 65535
+
+static db_status_t graph_reach_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *scans, size_t *k,
+                                   const db_named_graph_edge_t *edge, size_t lo, size_t hi, int unbounded,
+                                   size_t n, const unsigned char *slots, const char *const *columns,
+                                   char *const *names, const char *const *keys, const graph_filter_t *filters);
+
+/* MATCH ANY: a breadth-first search as a recursive query over keys.
+ * Each state is (start, vertex, length); UNION keeps one of each, so the
+ * search ends on cycles. Lengths are capped at hi, or for {m,} at m, the
+ * only length the answer still distinguishes. Every vertex and edge is
+ * read through the caller's privileges and policies, as in a chain. */
+static db_status_t graph_reach_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *scans, size_t *k,
+                                   const db_named_graph_edge_t *edge, size_t lo, size_t hi, int unbounded,
+                                   size_t n, const unsigned char *slots, const char *const *columns,
+                                   char *const *names, const char *const *keys, const graph_filter_t *filters)
+{
+    char number[32];
+    size_t i, cap;
+    graph_scan_t *scan;
+    cap = unbounded ? lo : hi;
+    db_sql_put(b, "(WITH RECURSIVE graph_reach(gs, gt, gd) AS (SELECT ");
+    graph_match_key(b, "gv0", edge->src_id);
+    db_sql_put(b, ", ");
+    graph_match_key(b, "gv1", edge->dst_id);
+    db_sql_put(b, ", 1 FROM ");
+    scan = &scans[(*k)++];
+    graph_scan_add(p, scan, keys[0]);
+    graph_match_from(b, scan, edge->src_table, "gv0");
+    db_sql_put(b, " JOIN ");
+    scan = &scans[(*k)++];
+    graph_scan_add(p, scan, keys[1]);
+    graph_scan_add(p, scan, edge->edge_src);
+    graph_scan_add(p, scan, edge->edge_dst);
+    graph_match_from(b, scan, edge->edge_table, "ge1");
+    db_sql_put(b, " ON ");
+    graph_match_key(b, "gv0", edge->src_id);
+    db_sql_put(b, " = ");
+    graph_match_key(b, "ge1", edge->edge_src);
+    db_sql_put(b, " JOIN ");
+    scan = &scans[(*k)++];
+    graph_scan_add(p, scan, keys[2]);
+    graph_match_from(b, scan, edge->dst_table, "gv1");
+    db_sql_put(b, " ON ");
+    graph_match_key(b, "ge1", edge->edge_dst);
+    db_sql_put(b, " = ");
+    graph_match_key(b, "gv1", edge->dst_id);
+    if (filters[0].field) {
+        /* A search from given starts: the other states never exist. */
+        db_sql_put(b, " WHERE ");
+        graph_match_key(b, "gv0", edge->src_id);
+        db_sql_put(b, " = ");
+        db_sql_put(b, filters[0].value);
+    }
+    if (unbounded || hi > 1) {
+        sprintf(number, "%lu", (unsigned long)cap);
+        db_sql_put(b, " UNION SELECT graph_reach.gs, ");
+        graph_match_key(b, "gm1", edge->dst_id);
+        db_sql_put(b, ", CASE WHEN graph_reach.gd < ");
+        db_sql_put(b, number);
+        db_sql_put(b, " THEN graph_reach.gd + 1 ELSE ");
+        db_sql_put(b, number);
+        db_sql_put(b, " END FROM graph_reach JOIN ");
+        scan = &scans[(*k)++];
+        graph_scan_add(p, scan, keys[1]);
+        graph_scan_add(p, scan, edge->edge_src);
+        graph_scan_add(p, scan, edge->edge_dst);
+        graph_match_from(b, scan, edge->edge_table, "ge1");
+        db_sql_put(b, " ON graph_reach.gt = ");
+        graph_match_key(b, "ge1", edge->edge_src);
+        db_sql_put(b, " JOIN ");
+        scan = &scans[(*k)++];
+        graph_scan_add(p, scan, keys[2]);
+        graph_match_from(b, scan, edge->dst_table, "gm1");
+        db_sql_put(b, " ON ");
+        graph_match_key(b, "ge1", edge->edge_dst);
+        db_sql_put(b, " = ");
+        graph_match_key(b, "gm1", edge->dst_id);
+        if (!unbounded) {
+            db_sql_put(b, " WHERE graph_reach.gd < ");
+            db_sql_put(b, number);
+        }
+    }
+    sprintf(number, "%lu", (unsigned long)lo);
+    db_sql_put(b, ") SELECT ");
+    for (i = 0; i < n; i++) {
+        if (i) db_sql_put(b, ", ");
+        graph_match_key(b, slots[i] ? "gv1" : "gv0", columns[i]);
+        db_sql_put(b, " AS ");
+        db_sql_quoted(b, names[i], '"');
+    }
+    db_sql_put(b, " FROM (SELECT DISTINCT gs, gt FROM graph_reach WHERE gd >= ");
+    db_sql_put(b, number);
+    db_sql_put(b, ") AS gp JOIN ");
+    scan = &scans[(*k)++];
+    graph_scan_add(p, scan, keys[0]);
+    for (i = 0; i < n; i++) if (slots[i] == 0) graph_scan_add(p, scan, columns[i]);
+    graph_match_from(b, scan, edge->src_table, "gv0");
+    db_sql_put(b, " ON gp.gs = ");
+    graph_match_key(b, "gv0", edge->src_id);
+    db_sql_put(b, " JOIN ");
+    scan = &scans[(*k)++];
+    graph_scan_add(p, scan, keys[2]);
+    for (i = 0; i < n; i++) if (slots[i] == 2) graph_scan_add(p, scan, columns[i]);
+    graph_match_from(b, scan, edge->dst_table, "gv1");
+    db_sql_put(b, " ON gp.gt = ");
+    graph_match_key(b, "gv1", edge->dst_id);
+    if (filters[2].field) {
+        db_sql_put(b, " WHERE ");
+        graph_match_key(b, "gv1", edge->dst_id);
+        db_sql_put(b, " = ");
+        db_sql_put(b, filters[2].value);
+    }
+    db_sql_put(b, ")");
+    return p->status;
+}
 
 /* Restricted graph table: one directed, labeled edge, optionally
  * quantified {m,n} for paths of m to n such edges, and a projection of
@@ -12006,10 +12170,11 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
     parser_t q;
     graph_scan_t *scans, *scan;
     char *vars[3], *names[DB_MAX_COLUMNS], *fields[DB_MAX_COLUMNS], *vars_out[DB_MAX_COLUMNS], *text;
-    char prev[16], here[16];
+    char prev[32], here[32];
     const char *keys[3], *labels[3], *columns[DB_MAX_COLUMNS], *prev_key;
     size_t n, aliases, i, j, nf, field_idx[DB_MAX_COLUMNS], lo, hi, hop, count, k;
-    int quantified;
+    int quantified, reach, unbounded;
+    graph_filter_t filters[3];
     unsigned char slots[DB_MAX_COLUMNS];
     if (p->stmt->db->defining || p->stmt->db->scope_set || p->in_function) {
         parse_fail(p, DB_SYNTAX, "GRAPH_TABLE is unsupported in stored definitions");
@@ -12023,7 +12188,16 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
     expect(p, TK_LPAREN);
     m->graph = graph_public_name(p, 0);
     expect_keyword(p, "match");
-    graph_pattern_item(p, TK_LPAREN, TK_RPAREN, vars, &m->src_label);
+    /* ANY or ANY SHORTEST: one row per pair of end vertices joined by a
+     * path of the allowed lengths, found breadth first. */
+    reach = p->status == DB_OK && keyword(p, "any");
+    if (reach) {
+        advance(p);
+        if (p->status == DB_OK && keyword(p, "shortest")) advance(p);
+    }
+    unbounded = 0;
+    filters[1].field = filters[1].value = NULL;
+    graph_vertex_item(p, vars, &m->src_label, &filters[0]);
     expect(p, TK_MINUS);
     graph_pattern_item(p, TK_LBRACKET, TK_RBRACKET, vars + 1, &m->edge_label);
     expect(p, TK_MINUS);
@@ -12039,21 +12213,26 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
         advance(p);
         if (p->status == DB_OK && p->token == TK_COMMA) {
             advance(p);
-            if (p->status == DB_OK && p->token != TK_NUMBER)
-                parse_fail(p, DB_SYNTAX, "a quantified edge needs an upper bound");
+            if (p->status == DB_OK && p->token == TK_RBRACE && reach) unbounded = 1;
+            else if (p->status == DB_OK && p->token != TK_NUMBER)
+                parse_fail(p, DB_SYNTAX, "a quantified edge needs an upper bound, or MATCH ANY");
             if (p->status != DB_OK) return NULL;
-            hi = (size_t)p->number;
-            advance(p);
+            if (!unbounded) {
+                hi = (size_t)p->number;
+                advance(p);
+            }
         }
         expect(p, TK_RBRACE);
         if (p->status != DB_OK) return NULL;
-        if (lo < 1 || hi < lo || hi > GRAPH_HOP_LIMIT) {
+        if (lo < 1 || (!unbounded && hi < lo) || (!reach && hi > GRAPH_HOP_LIMIT) ||
+            (reach && (lo > GRAPH_REACH_LIMIT || hi > GRAPH_REACH_LIMIT))) {
             p->status = db_fail_state(p->stmt->db, "22023", DB_LIMIT, m->offset,
-                                      "a quantified edge takes {m,n} with 1 <= m <= n <= 8");
+                                      reach ? "MATCH ANY takes {m,n} or {m,} with 1 <= m <= n <= 65535"
+                                            : "a quantified edge takes {m,n} with 1 <= m <= n <= 8");
             return NULL;
         }
     }
-    graph_pattern_item(p, TK_LPAREN, TK_RPAREN, vars + 2, &m->dst_label);
+    graph_vertex_item(p, vars + 2, &m->dst_label, &filters[2]);
     expect_keyword(p, "columns");
     expect(p, TK_LPAREN);
     if (p->status != DB_OK) return NULL;
@@ -12086,9 +12265,22 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
     keys[0] = edge->src_id;
     keys[1] = edge->edge_id;
     keys[2] = edge->dst_id;
+    for (j = 0; j < 3; j += 2)
+        if (filters[j].field && strcmp(filters[j].field, keys[j])) {
+            p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m->offset,
+                                      "a vertex filter names the vertex key");
+            return NULL;
+        }
+    /* Each filter must appear once in the generated text, so that its
+     * parameter keeps its place: one chain, or a search. */
+    if ((filters[0].field || filters[2].field) && !reach && lo != hi) {
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m->offset,
+                                  "vertex filters need MATCH ANY or a single path length");
+        return NULL;
+    }
     /* A path of several edges passes through vertices that must be both
      * an edge's destination and the next edge's source. */
-    if (hi > 1 && (strcmp(edge->src_table, edge->dst_table) || strcmp(edge->src_id, edge->dst_id))) {
+    if ((hi > 1 || unbounded) && (strcmp(edge->src_table, edge->dst_table) || strcmp(edge->src_id, edge->dst_id))) {
         p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m->offset,
                                   "a path of several edges needs the edge's source and destination in one vertex table");
         return NULL;
@@ -12101,7 +12293,7 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
                                       "unknown GRAPH_TABLE pattern variable");
             return NULL;
         }
-        if (quantified && j == 1) {
+        if ((quantified || reach) && j == 1) {
             p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m->offset,
                                       "an edge variable under a quantifier names a group of edges and cannot be projected");
             return NULL;
@@ -12131,15 +12323,21 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
         if (p->status != DB_OK) return NULL;
         for (j = 0; j < nf; j++) columns[field_idx[j]] = m->fields[j].column;
     }
-    /* One scan per relation of every chain: 2h + 1 for a path of h edges. */
-    for (count = 0, hop = lo; hop <= hi; hop++) count += 2 * hop + 1;
+    /* One scan per relation of every chain: 2h + 1 for a path of h edges;
+     * a search has three for its first edge, two for each later one and
+     * two to project the ends. */
+    if (reach) count = 7;
+    else for (count = 0, hop = lo; hop <= hi; hop++) count += 2 * hop + 1;
     scans = (graph_scan_t *)db_arena_alloc(p->stmt, count * sizeof(*scans));
     if (!scans) { p->status = db_alloc_error(p->stmt->db); return NULL; }
     memset(scans, 0, count * sizeof(*scans));
     memset(&b, 0, sizeof(b));
     b.db = p->stmt->db;
-    db_sql_put(&b, "(");
-    for (k = 0, hop = lo; hop <= hi && p->status == DB_OK; hop++) {
+    k = 0;
+    if (reach) p->status = graph_reach_sql(&b, p, scans, &k, edge, lo, hi, unbounded, n, slots, columns, names, keys,
+                                           filters);
+    else db_sql_put(&b, "(");
+    for (hop = lo; !reach && hop <= hi && p->status == DB_OK; hop++) {
         if (hop > lo) db_sql_put(&b, " UNION ALL ");
         db_sql_put(&b, "SELECT ");
         for (i = 0; i < n; i++) {
@@ -12183,8 +12381,15 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
             /* The next edge leaves from the same vertex table and key. */
             prev_key = edge->src_id;
         }
+        for (j = 0; j < 3; j += 2)
+            if (filters[j].field) {
+                db_sql_put(&b, j == 0 || !filters[0].field ? " WHERE " : " AND ");
+                graph_match_key(&b, sql_alias[j], keys[j]);
+                db_sql_put(&b, " = ");
+                db_sql_put(&b, filters[j].value);
+            }
     }
-    db_sql_put(&b, ")");
+    if (!reach) db_sql_put(&b, ")");
     if (p->status != DB_OK) {
         db_free(p->stmt->db, b.data);
         return NULL;
