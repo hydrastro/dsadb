@@ -8,9 +8,13 @@
 static const char *const profile_names[] = {
     "plan", "actual_rows", "batches", "fetch_us", "page_reads", "decoded_rows", "range_count_rows",
     "join_candidates", "join_matches", "filtered_prefixes", "join_stream_scans",
-    "setup_us", "total_us", "subquery_access", "subquery_candidates"
+    "setup_us", "total_us", "subquery_access", "subquery_candidates",
+    "candidate_sources", "range_candidates", "text_candidates", "point_candidates", "candidate_rows",
+    "distance_calls", "budget_source", "budget_rows"
 };
 #define PROFILE_COLUMNS (sizeof(profile_names)/sizeof(profile_names[0]))
+/* The plan, subquery_access, candidate_sources and budget_source are text. */
+#define PROFILE_TEXT(i) ((i) == 0 || (i) == 13 || (i) == 15 || (i) == 21)
 
 typedef struct db_profile {
     db_batch_t batch;
@@ -1147,7 +1151,7 @@ db_type_t db_column_type(const db_stmt_t *stmt, size_t column)
     int type;
     if (stmt == NULL || column >= db_column_count(stmt)) return DB_NULL;
     if (stmt->result_index) return current_result(stmt)->types[column];
-    if (stmt->profile) return column && column != 13 ? DB_BIGINT : DB_TEXT;
+    if (stmt->profile) return PROFILE_TEXT(column) ? DB_TEXT : DB_BIGINT;
     if (stmt->explain_only) return DB_TEXT;
     projection = (db_projection_t *)ds_vec_at((ds_vec_t *)&stmt->projections, column);
     type = stmt->values_query ? projection->values_type : projection->program->type;
@@ -9820,11 +9824,30 @@ static db_status_t next_profiled(db_stmt_t *s, const db_batch_t **out)
     sprintf(p->numbers[12], "%.0f", p->setup_us + micros);
     strcpy(p->numbers[13], p->access);
     sprintf(p->numbers[14], "%lu", (unsigned long)p->candidates);
+    /* Hybrid candidates, as db_search_stats reports them (redacted alike). */
+    {
+        static const char *const sources[] = {"none", "range", "in", "text", "point"};
+        db_search_stats_t st;
+        db_search_stats(s, &st);
+        p->numbers[15][0] = '\0';
+        if (st.range_used) strcat(p->numbers[15], "range");
+        if (st.text_used) strcat(p->numbers[15], *p->numbers[15] ? "+text" : "text");
+        if (st.spatial_used) strcat(p->numbers[15], *p->numbers[15] ? "+point" : "point");
+        if (!*p->numbers[15]) strcpy(p->numbers[15], "none");
+        sprintf(p->numbers[16], "%lu", (unsigned long)st.range_candidates);
+        sprintf(p->numbers[17], "%lu", (unsigned long)st.text_candidates);
+        sprintf(p->numbers[18], "%lu", (unsigned long)st.spatial_candidates);
+        sprintf(p->numbers[19], "%lu", (unsigned long)st.candidates);
+        sprintf(p->numbers[20], "%lu", (unsigned long)st.distance_calls);
+        strcpy(p->numbers[21], st.budget_source > 0 && st.budget_source <= DB_SOURCE_POINT ? sources[st.budget_source]
+                                                                                          : "none");
+        sprintf(p->numbers[22], "%lu", (unsigned long)st.budget_rows);
+    }
     p->valid = 1;
     for (i = 0; i < PROFILE_COLUMNS; i++) {
         p->texts[i].data = i ? p->numbers[i] : s->plan;
         p->texts[i].size = strlen(p->texts[i].data);
-        p->vectors[i].type = i && i != 13 ? DB_BIGINT : DB_TEXT;
+        p->vectors[i].type = PROFILE_TEXT(i) ? DB_TEXT : DB_BIGINT;
         p->vectors[i].valid = &p->valid;
         p->vectors[i].texts = &p->texts[i];
         p->vectors[i].reals = NULL;

@@ -104,8 +104,20 @@ def reported():
     q = "SELECT id FROM docs WHERE cents BETWEEN 5 AND 60 ORDER BY id"
     check(db.execute(q), plain.execute(q), 'range over budget')
     check(db.search_stats['budget_source'], 'range', 'range reported')
+    profile = db.execute("EXPLAIN ANALYZE " + q)[0]
+    check((profile[15], profile[16], profile[19], profile[21], profile[22]), ('none', 0, 0, 'range', 1120),
+          'EXPLAIN ANALYZE reports the range turned away')
     db.execute("SET candidate_budget = 5000")
     check(db.execute(q), plain.execute(q), 'range within budget')
+    profile = db.execute("EXPLAIN ANALYZE " + q)[0]
+    stats = db.search_stats
+    check((profile[15], profile[16], profile[19], profile[21], profile[1]),
+          ('range' if stats['range_used'] else 'none', stats['range_candidates'], stats['candidates'], 'none',
+           len(plain.execute(q))),
+          'EXPLAIN ANALYZE agrees with search_stats')
+    narrow = "SELECT id FROM docs WHERE cents BETWEEN 5 AND 6 ORDER BY id"
+    profile = db.execute("EXPLAIN ANALYZE " + narrow)[0]
+    check((profile[15], profile[16], profile[19], profile[1]), ('range', 40, 40, 40), 'a narrow range is used')
     check(db.search_stats['budget_source'], None, 'nothing turned away')
     db.execute("SET candidate_budget = 1")
     db.execute("SET hybrid_search = on")

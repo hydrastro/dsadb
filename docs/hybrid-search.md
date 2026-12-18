@@ -234,6 +234,22 @@ INTEGER and geometry arguments infer TEXT. For plain text queries of up to
 eight terms joined with AND, DSADB can start with the shortest posting
 and seek the other lists to each document.
 
+## Seeing the candidate plan
+
+`EXPLAIN` names the sources a query may use. `EXPLAIN ANALYZE` runs it and
+adds, after its usual counters, what the candidates did:
+
+| Column | Meaning |
+| --- | --- |
+| candidate_sources | The sources whose lists were used: `range`, `text`, `point`, joined by `+`, or `none` |
+| range_candidates, text_candidates, point_candidates | Rows each source supplied (a source read and then turned away still counts) |
+| candidate_rows | Rows in the list the statement read, before the WHERE recheck; `actual_rows` is what survived |
+| distance_calls | Vector distances computed |
+| budget_source, budget_rows | The first source `candidate_budget` turned away, and its rows, or `none` and 0 |
+
+They follow `db_search_stats`, so for a non-owner under row security they
+read zero, as the statistics do.
+
 ## A budget for candidate lists
 
 `SET candidate_budget = n` caps how many rows any one index source may

@@ -3196,7 +3196,8 @@ static void test_profile_and_interrupt(void)
     execute(db, "ROLLBACK");
     CHECK(db_integrity_check(db) == DB_OK);
     s = prepare(db, "EXPLAIN ANALYZE SELECT v FROM p WHERE k BETWEEN ? AND ?");
-    CHECK(db_column_count(s) == 15 && !strcmp(db_column_name(s, 1), "actual_rows"));
+    CHECK(db_column_count(s) == 23 && !strcmp(db_column_name(s, 1), "actual_rows") &&
+          !strcmp(db_column_name(s, 15), "candidate_sources") && db_column_type(s, 15) == DB_TEXT);
     CHECK(db_execute(s) == DB_STATE);
     CHECK(db_bind_integer(s, 1, -3) == DB_OK && db_bind_integer(s, 2, 4) == DB_OK);
     CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 1);

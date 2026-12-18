@@ -584,7 +584,9 @@ extension. Queries containing RIGHT or FULL joins retain their final filter.
 
 In `EXPLAIN ANALYZE`, `join_candidates` and `join_matches` sum the per-stage
 counters, `filtered_prefixes` counts rows rejected by staged WHERE filters,
-and `join_stream_scans` counts right-input streaming scans.
+and `join_stream_scans` counts right-input streaming scans. The columns after
+`subquery_candidates` describe hybrid candidate lists; see
+[hybrid search](hybrid-search.md#seeing-the-candidate-plan).
 
 Run the selective-join benchmark with
 `nix run .#benchmark-quick -- --workload filtered_join`.
