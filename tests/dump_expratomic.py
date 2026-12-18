@@ -34,7 +34,10 @@ LENGTH_PLAN = "EXPLAIN SELECT id FROM idxqa.devices WHERE CHAR_LENGTH(code)=5"
 def run(cli, *args, sql=None, fails=None):
     if isinstance(sql, str):
         sql = sql.encode()
-    result = subprocess.run([cli, *map(str, args)], input=sql, capture_output=True, timeout=30)
+    # No SQL means an empty script: with --integrity-check or VACUUM a piped
+    # stdin is read first, and the caller's stdin may never close.
+    result = subprocess.run([cli, *map(str, args)], input=sql if sql is not None else b"", capture_output=True,
+                            timeout=30)
     if fails:
         assert result.returncode in (1, 3) and fails.encode() in result.stderr, (args, fails, result)
     else:
