@@ -359,20 +359,31 @@ DELETE through them against a twin table.
 ## Column mirrors: aggregates a column at a time
 
 An aggregate query over one table can run over arrays of the table's
-INTEGER columns instead of its rows, as a column store reads them. The
+INTEGER, DOUBLE PRECISION, DATE, TIME and TIMESTAMP columns instead of
+its rows, as a column store reads them. The
 first such query builds an array for each column it reads, in one pass
 over the rows; the queries after it read only the arrays, a column at a
 time, until a write changes the table. `SET columnar_scans = off` (or a
 build with `-DDSADB_DEFAULT_COLUMNAR_SCANS=0`) keeps every query on rows.
 
-What the arrays answer: `COUNT(*)`, and `COUNT`, `SUM`, `MIN`, `MAX` and
-`AVG` of INTEGER columns; a WHERE of comparisons (`=`, `<>`, `<`, `<=`,
-`>`, `>=`, `BETWEEN`) between a column, or a column modulo a constant,
-and constants or parameters, joined by AND; `GROUP BY` one INTEGER
-column or such a column modulo a constant, with HAVING, ORDER BY, LIMIT
-and cursors over the groups. Anything else (joins, OR, other
-expressions, DOUBLE or TEXT columns, DISTINCT or FILTER, tables of fewer
-than 64 rows) runs on rows as before. The results are the same either
+Each array holds a column's values as 64-bit keys that sort as the
+values do: an INTEGER as itself, a DATE, TIME or TIMESTAMP as
+microseconds from day 0, a DOUBLE as its bits with the negative ones'
+magnitude flipped. A column with a value that has no key (a DOUBLE
+-0.0, which equals 0.0 but prints apart) stays on rows, as do zoned
+datetimes, whose UTC instant is not their whole value.
+
+What the arrays answer: `COUNT(*)`; `COUNT`, `MIN` and `MAX` of any of
+those columns; `SUM` and `AVG` of INTEGERs, and of DOUBLEs through the
+row path's own fold, over the values in the rows' order, so the
+rounding is the same; a WHERE of comparisons (`=`, `<>`, `<`, `<=`,
+`>`, `>=`, `BETWEEN`) between a column, or an INTEGER column modulo a
+constant, and constants or parameters of the column's type (or INTEGERs
+against a DOUBLE), joined by AND; `GROUP BY` one INTEGER column, such a
+column modulo a constant, or a DATE column, with HAVING, ORDER BY,
+LIMIT and cursors over the groups. Anything else (joins, OR, other
+expressions, a DATE compared with a TIMESTAMP, TEXT columns, DISTINCT or
+FILTER, tables of fewer than 64 rows) runs on rows as before. The results are the same either
 way, the groups in the same order, and a SUM past the INTEGER range fails
 as it does on rows; a randomized test compares the two paths after
 inserts, updates, deletes, rollbacks, savepoints, cascades, VACUUM,
@@ -391,6 +402,18 @@ values) and `val` (1,000 values), on rows and on the arrays:
 | `grp, COUNT(*), SUM(val) GROUP BY grp` | 272 µs, 38 µs | 47.9 ms, 8.4 ms |
 | `val % 7, COUNT(*), SUM(grp) GROUP BY val % 7` | 418 µs, 51 µs | 52.0 ms, 8.5 ms |
 | `grp, AVG(val), MIN(val), MAX(val) WHERE val < 500 GROUP BY grp` | 552 µs, 127 µs | 61.4 ms, 11.7 ms |
+
+The same through the Python module, a 1,000,000-row table of `g`
+(16 values), `d` (365 dates), `ts` (a second apart) and `x` (DOUBLE),
+on rows and on the arrays:
+
+| query | rows | arrays |
+| --- | --- | --- |
+| `COUNT(*), MIN(ts), MAX(x) WHERE d >= DATE '2024-06-01'` | 95.4 ms | 6.8 ms |
+| `SUM(x), AVG(x) WHERE ts < TIMESTAMP '2024-01-05 00:00:00'` | 83.2 ms | 16.4 ms |
+| `MIN(x), MAX(x) WHERE x BETWEEN 10 AND 20` | 87.6 ms | 3.6 ms |
+| `g, MAX(ts), MIN(x), COUNT(d) GROUP BY g` | 135.2 ms | 12.9 ms |
+| `d, COUNT(*), MAX(x) GROUP BY d` | 70.5 ms | 9.1 ms |
 
 The trade-off with small writes. An insert does not make the arrays
 stale: when every write since the last query only appended rows, the
@@ -443,7 +466,7 @@ its transaction, logged, kept in snapshots and live directories, follows
 `ALTER TABLE ... RENAME` and goes with `DROP TABLE`. `SHOW CREATE TABLE`
 and dumps write it as `WITH (storage = ...)`. Rows stay the table's
 storage under every policy; the policy decides how its column copy is
-kept, and the arrays still hold INTEGER columns only.
+kept.
 
 `dsadb_storage` shows each table's policy and mirror:
 

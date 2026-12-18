@@ -299,6 +299,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/period_index.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/gql.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/storage_policy.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/columnar_types.py $(abspath $(PYTHON_MODULE)) 12
 	$(PYTHON) tests/copy_files.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/mysql_compat.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/fts.py $(abspath $(PYTHON_MODULE))

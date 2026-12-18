@@ -20,8 +20,9 @@
 #include <string.h>
 
 typedef struct mirror_column {
-    int built, failed;             /* failed: a value that is no INTEGER. */
-    long *values;
+    int built, failed;             /* failed: a value the arrays cannot hold. */
+    int type;                      /* The column's: DB_INTEGER, or one mirror_type takes. */
+    long *values;                  /* Keys (encode): in the values' order. */
     unsigned char *valid;
     long low, high;                /* The valid values' range, when any is. */
     size_t count;                  /* Valid values. */
@@ -45,6 +46,83 @@ struct db_column_mirror {
     size_t scratch_bytes;
     mirror_column_t columns[DB_MAX_COLUMNS];
 };
+
+/* ---- keys: values as longs, in their order ------------------------------ */
+
+/* INTEGER as itself. DATE, TIME and TIMESTAMP as microseconds from day 0
+ * (a TIME's day is 0). DOUBLE as its bits, the negative ones' magnitude
+ * flipped, so that the keys sort as the numbers do; -0.0 has no key (it
+ * equals 0.0 but prints apart), nor do zoned datetimes, whose instant
+ * is not their whole value. Keys need 64-bit longs and doubles. */
+#define MICROS_PER_DAY micros_per_day()
+#define DB_LONG_MAX_BITS ((long)(~0UL >> 1))
+#define MAX_KEY_DAY 100000000L
+
+/* Only called with 64-bit longs (mirror_type). */
+static long micros_per_day(void)
+{
+    long day;
+    day = 86400L;
+    return day * 1000000L;
+}
+
+static int mirror_type(int type)
+{
+    if (type == DB_INTEGER) return 1;
+    if (sizeof(long) < 8 || sizeof(double) != sizeof(long)) return 0;
+    return type == DB_DATE || type == DB_TIME || type == DB_TIMESTAMP || type == DB_DOUBLE;
+}
+
+static int encode(const db_value_t *v, int type, long *out)
+{
+    if ((int)v->type != type) return 0;
+    switch (type) {
+    case DB_INTEGER:
+        *out = v->u.basic.integer;
+        return 1;
+    case DB_DOUBLE: {
+        long bits;
+        memcpy(&bits, &v->u.real, sizeof(bits));
+        if (bits < 0) {
+            if (v->u.real == 0) return 0;
+            bits ^= DB_LONG_MAX_BITS;
+        }
+        *out = bits;
+        return 1;
+    }
+    default: {
+        const db_temporal_t *x;
+        x = &v->u.temporal;
+        if (x->day <= -MAX_KEY_DAY || x->day >= MAX_KEY_DAY || x->second < 0 || x->second >= 86400 ||
+            x->microsecond < 0 || x->microsecond >= 1000000)
+            return 0;
+        *out = x->day * MICROS_PER_DAY + x->second * 1000000L + x->microsecond;
+        return 1;
+    }
+    }
+}
+
+static void decode(long key, int type, db_value_t *out)
+{
+    db_value_clear(out);
+    out->type = (db_type_t)type;
+    if (type == DB_INTEGER) out->u.basic.integer = key;
+    else if (type == DB_DOUBLE) {
+        if (key < 0) key ^= DB_LONG_MAX_BITS;
+        memcpy(&out->u.real, &key, sizeof(key));
+    } else {
+        long day, rest;
+        day = key / MICROS_PER_DAY;
+        rest = key % MICROS_PER_DAY;
+        if (rest < 0) {
+            rest += MICROS_PER_DAY;
+            day--;
+        }
+        out->u.temporal.day = day;
+        out->u.temporal.second = rest / 1000000L;
+        out->u.temporal.microsecond = rest % 1000000L;
+    }
+}
 
 /* Arrays the mirror holds, counted in db->mirror_bytes. */
 static void *mirror_alloc(db_t *db, struct db_column_mirror *m, size_t bytes)
@@ -227,6 +305,7 @@ static int mirror_catch_up(db_t *db, db_table_t *t, struct db_column_mirror *m)
         for (j = 0; j < DB_MAX_COLUMNS; j++) {
             mirror_column_t *c;
             const db_value_t *v;
+            long key;
             c = &m->columns[j];
             if (!c->built) continue;
             if (!row || row[j].type == DB_NULL) {
@@ -235,15 +314,15 @@ static int mirror_catch_up(db_t *db, db_table_t *t, struct db_column_mirror *m)
                 continue;
             }
             v = &row[j];
-            if (v->type != DB_INTEGER) {
+            if (!encode(v, c->type, &key)) {
                 c->failed = 1;
                 return 0;
             }
-            c->values[i] = v->u.basic.integer;
+            c->values[i] = key;
             c->valid[i] = 1;
-            if (!c->count++) c->low = c->high = v->u.basic.integer;
-            else if (v->u.basic.integer < c->low) c->low = v->u.basic.integer;
-            else if (v->u.basic.integer > c->high) c->high = v->u.basic.integer;
+            if (!c->count++) c->low = c->high = key;
+            else if (key < c->low) c->low = key;
+            else if (key > c->high) c->high = key;
         }
     }
     m->serial = t->write_serial;
@@ -338,6 +417,14 @@ current:
     for (j = 0; j < k && ok; j++) {
         mirror_column_t *c;
         c = &m->columns[missing[j]];
+        c->type = missing[j] < ds_vec_size(&t->columns)
+                      ? (int)((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, missing[j]))->type
+                      : DB_NULL;
+        if (!mirror_type(c->type)) {
+            c->failed = 1;
+            ok = 0;
+            break;
+        }
         c->count = 0;
         c->low = c->high = 0;
         c->values = (long *)mirror_alloc(db, m, m->capacity * sizeof(long));
@@ -368,20 +455,20 @@ current:
                     continue;
                 }
                 v = &row[missing[j]];
-                if (v->type == DB_INTEGER) {
+                if (v->type != DB_NULL) {
                     long x;
-                    x = v->u.basic.integer;
+                    if (!encode(v, c->type, &x)) {
+                        c->failed = 1;
+                        break;
+                    }
                     c->values[i] = x;
                     c->valid[i] = 1;
                     if (!c->count++) c->low = c->high = x;
                     else if (x < c->low) c->low = x;
                     else if (x > c->high) c->high = x;
-                } else if (v->type == DB_NULL) {
+                } else {
                     c->values[i] = 0;
                     c->valid[i] = 0;
-                } else {
-                    c->failed = 1;
-                    break;
                 }
             }
             if (j < k) break;
@@ -410,6 +497,7 @@ current:
 
 typedef struct term {
     size_t column;
+    int type;                      /* The column's, which the key is of. */
     long modulo;                   /* 0: the column itself. */
     int op;                        /* OP_EQ .. OP_GE */
     long value;
@@ -418,24 +506,33 @@ typedef struct term {
 typedef struct node {
     int kind;                      /* 0 column, 1 constant, 2 column % k, 3 conjunction */
     size_t column;
+    int type;                      /* kind 0 and 2: the column's. */
+    const db_value_t *constant;    /* kind 1. */
     long value, modulo;
     size_t first, count;           /* kind 3: terms[first .. first + count) */
 } node_t;
 
-static int constant_of(const db_stmt_t *s, const db_instruction_t *ins, long *out)
+static const db_value_t *constant_of(const db_stmt_t *s, const db_instruction_t *ins)
 {
-    const db_value_t *v;
-    if (ins->op == OP_LITERAL) v = &ins->value;
-    else {
-        const db_parameter_t *p;
-        if (ins->index >= ds_vec_size((ds_vec_t *)&s->parameters)) return 0;
-        p = (const db_parameter_t *)ds_vec_at((ds_vec_t *)&s->parameters, ins->index);
-        if (!p->bound) return 0;
-        v = &p->value;
+    const db_parameter_t *p;
+    if (ins->op == OP_LITERAL) return &ins->value;
+    if (ins->index >= ds_vec_size((ds_vec_t *)&s->parameters)) return NULL;
+    p = (const db_parameter_t *)ds_vec_at((ds_vec_t *)&s->parameters, ins->index);
+    return p->bound ? &p->value : NULL;
+}
+
+/* A constant as a key of a column of `type`: of the type itself, or an
+ * INTEGER under a DOUBLE (32 bits: exact). */
+static int constant_key(const db_value_t *v, int type, long *out)
+{
+    if (type == DB_DOUBLE && v->type == DB_INTEGER) {
+        db_value_t d;
+        db_value_clear(&d);
+        d.type = DB_DOUBLE;
+        d.u.real = (double)v->u.basic.integer;
+        return encode(&d, type, out);
     }
-    if (v->type != DB_INTEGER) return 0;
-    *out = v->u.basic.integer;
-    return 1;
+    return encode(v, type, out);
 }
 
 static int flip(int op)
@@ -465,22 +562,26 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
         if (top >= sizeof(stack) / sizeof(stack[0])) return 0;
         switch (ins->op) {
         case OP_COLUMN:
-            if (ins->result_type != DB_INTEGER || ins->index >= DB_MAX_COLUMNS) return 0;
+            if (!mirror_type(ins->result_type) || ins->index >= DB_MAX_COLUMNS) return 0;
             stack[top].kind = 0;
+            stack[top].type = ins->result_type;
             stack[top].column = ins->index;
             stack[top].modulo = 0;
             top++;
             break;
         case OP_LITERAL: case OP_PARAM:
-            if (!constant_of(s, ins, &stack[top].value)) return 0;
+            stack[top].constant = constant_of(s, ins);
+            if (!stack[top].constant) return 0;
             stack[top].kind = 1;
             top++;
             break;
         case OP_REM:
-            if (top < 2 || stack[top - 2].kind != 0 || stack[top - 1].kind != 1 || stack[top - 1].value == 0)
+            if (top < 2 || stack[top - 2].kind != 0 || stack[top - 2].type != DB_INTEGER ||
+                stack[top - 1].kind != 1 || stack[top - 1].constant->type != DB_INTEGER ||
+                stack[top - 1].constant->u.basic.integer == 0)
                 return 0;
             stack[top - 2].kind = 2;
-            stack[top - 2].modulo = stack[top - 1].value;
+            stack[top - 2].modulo = stack[top - 1].constant->u.basic.integer;
             top--;
             break;
         case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: {
@@ -497,8 +598,10 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
                 *b = t;
                 op = flip(op);
             }
-            if ((a->kind != 0 && a->kind != 2) || b->kind != 1) return 0;
+            if ((a->kind != 0 && a->kind != 2) || b->kind != 1 || !constant_key(b->constant, a->type, &b->value))
+                return 0;
             terms[used].column = a->column;
+            terms[used].type = a->type;
             terms[used].modulo = a->kind == 2 ? a->modulo : 0;
             terms[used].op = op;
             terms[used].value = b->value;
@@ -514,8 +617,11 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
             x = &stack[top - 3];
             lo = &stack[top - 2];
             hi = &stack[top - 1];
-            if ((x->kind != 0 && x->kind != 2) || lo->kind != 1 || hi->kind != 1) return 0;
+            if ((x->kind != 0 && x->kind != 2) || lo->kind != 1 || hi->kind != 1 ||
+                !constant_key(lo->constant, x->type, &lo->value) || !constant_key(hi->constant, x->type, &hi->value))
+                return 0;
             terms[used].column = terms[used + 1].column = x->column;
+            terms[used].type = terms[used + 1].type = x->type;
             terms[used].modulo = terms[used + 1].modulo = x->kind == 2 ? x->modulo : 0;
             terms[used].op = OP_GE;
             terms[used].value = lo->value;
@@ -654,6 +760,29 @@ int db_columnar_range(db_stmt_t *s, size_t column, long *low, long *high, size_t
     return 1;
 }
 
+int db_columnar_typed(int type)
+{
+    return mirror_type(type);
+}
+
+int db_columnar_type(db_stmt_t *s, size_t column)
+{
+    const struct db_column_mirror *m;
+    m = s->table->mirror;
+    if (column >= DB_MAX_COLUMNS || !m || !m->ready || !m->columns[column].built) return -1;
+    return m->columns[column].type;
+}
+
+void db_columnar_decode(long key, int type, db_value_t *out)
+{
+    decode(key, type, out);
+}
+
+long db_columnar_day(void)
+{
+    return micros_per_day();
+}
+
 /* Scratch the mirror keeps for its callers, at least `bytes` long, until
  * the next call or the mirror's next build; NULL without memory. */
 void *db_columnar_scratch(db_stmt_t *s, size_t bytes)
@@ -703,6 +832,8 @@ db_status_t db_columnar_mask(db_stmt_t *s, const size_t *columns, size_t count, 
         *out = m->live;
         return DB_OK;
     }
+    for (i = 0; i < terms_count; i++)
+        if (m->columns[terms[i].column].type != terms[i].type) return DB_DONE;
     memcpy(m->mask, m->live, n);
     for (i = 0; i < terms_count; i++) apply_term(&terms[i], &m->columns[terms[i].column], m->mask, n);
     *out = m->mask;
@@ -731,7 +862,7 @@ db_status_t db_columnar_aggregate(db_stmt_t *s, db_value_t *state)
             continue;
         }
         ins = (const db_instruction_t *)ds_vec_data(&agg->argument->code);
-        if (ds_vec_size(&agg->argument->code) != 1 || ins->op != OP_COLUMN || ins->result_type != DB_INTEGER ||
+        if (ds_vec_size(&agg->argument->code) != 1 || ins->op != OP_COLUMN || !mirror_type(ins->result_type) ||
             ins->index >= DB_MAX_COLUMNS)
             return DB_DONE;
         if (agg->kind != AGG_COUNT && agg->kind != AGG_SUM && agg->kind != AGG_MIN && agg->kind != AGG_MAX &&
@@ -748,6 +879,14 @@ db_status_t db_columnar_aggregate(db_stmt_t *s, db_value_t *state)
     if (i < ds_vec_size(&s->aggregates)) return DB_DONE;
     status = db_columnar_mask(s, columns, used, &mask, &n);
     if (status != DB_OK) return status;
+    for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
+        db_aggregate_t *agg;
+        const db_instruction_t *ins;
+        agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
+        if (!agg->argument) continue;
+        ins = (const db_instruction_t *)ds_vec_data(&agg->argument->code);
+        if (t->mirror->columns[ins->index].type != ins->result_type) return DB_DONE;
+    }
     for (i = 0; i < ds_vec_size(&s->aggregates) && status == DB_OK; i++) {
         db_aggregate_t *agg;
         const mirror_column_t *c;
@@ -767,6 +906,15 @@ db_status_t db_columnar_aggregate(db_stmt_t *s, db_value_t *state)
             for (k = 0; k < n; k++) rows += mask[k] & c->valid[k];
             state[i].type = DB_INTEGER;
             state[i].u.basic.integer = rows > DB_INTEGER_MAX ? DB_INTEGER_MAX : rows;
+        } else if (c->type != DB_INTEGER && agg->kind != AGG_MIN && agg->kind != AGG_MAX) {
+            /* SUM and AVG of DOUBLEs (or of what the fold refuses): the
+             * row path's fold, over the values in the rows' order. */
+            db_value_t x;
+            for (k = 0; k < n && status == DB_OK; k++) {
+                if (!(mask[k] & c->valid[k])) continue;
+                decode(c->values[k], c->type, &x);
+                status = db_fold_value(s, agg, &state[i], x);
+            }
         } else if (agg->kind == AGG_SUM) status = sum_column(s, &state[i], c, mask, n);
         else if (agg->kind == AGG_AVG && sizeof(long) >= 8) {
             /* The exact total (62 bits at most), added as the row path's
@@ -804,8 +952,7 @@ db_status_t db_columnar_aggregate(db_stmt_t *s, db_value_t *state)
             }
             if (any) {
                 db_value_clear(&state[i]);
-                state[i].type = DB_INTEGER;
-                state[i].u.basic.integer = best;
+                decode(best, c->type, &state[i]);
             }
         }
     }

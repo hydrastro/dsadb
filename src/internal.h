@@ -3224,6 +3224,12 @@ int db_columnar_column(db_stmt_t *s, size_t column, const long **values, const u
 db_status_t db_columnar_mask(db_stmt_t *s, const size_t *columns, size_t count, const unsigned char **out,
                              size_t *rows);
 int db_columnar_range(db_stmt_t *s, size_t column, long *low, long *high, size_t *count);
+/* The mirror's keys (columnar.c): the types it holds, a column's type
+ * once mirrored (-1 otherwise), a key as its value, and a DATE key's step. */
+int db_columnar_typed(int type);
+int db_columnar_type(db_stmt_t *s, size_t column);
+void db_columnar_decode(long key, int type, db_value_t *out);
+long db_columnar_day(void);
 void *db_columnar_scratch(db_stmt_t *s, size_t bytes);
 void db_release_mirrors(db_t *db);
 void db_maybe_compact(db_t *db);
