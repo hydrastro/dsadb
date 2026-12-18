@@ -199,10 +199,10 @@ vertex's key or one of its declared properties with a literal or a
 parameter. On the start vertex it makes the search start there: without
 it every vertex is a start, and a `WHERE` outside `GRAPH_TABLE` filters
 only afterwards. On the end vertex it keeps the pairs that end there.
-Filters work with `MATCH ANY`, with a single path length (`{n}` or no
-quantifier), and with patterns of several edge patterns, where they apply
-around all lengths at once; each appears once in the generated query, so
-a `?` keeps its place among the statement's parameters. A property filter is bound
+Filters work everywhere: in the chain of a single path length, at the
+start of a search, and around all lengths at once when there are
+several; each appears once in the generated query, so a `?` keeps its
+place among the statement's parameters. A property filter is bound
 and revalidated like a projected property. Policies and privileges apply
 to every vertex and edge the search passes, as for paths. From one start in a graph of 20,000 cities and 80,000 roads, every
 reachable city is found in about a tenth of a second.

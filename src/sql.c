@@ -12701,6 +12701,10 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
         }
         return graph_path_source(p, alias, m, &pat);
     }
+    /* One edge pattern of several lengths with filters: filtering around
+     * the union keeps each filter once. */
+    if (!reach && pat.seg[0].lo != pat.seg[0].hi && (pat.filters[0].field || pat.filters[1].field))
+        return graph_path_source(p, alias, m, &pat);
     vars[0] = pat.vars[0]; m->src_label = pat.labels[0]; filters[0] = pat.filters[0];
     vars[1] = pat.seg[0].var; m->edge_label = pat.seg[0].label;
     vars[2] = pat.vars[1]; m->dst_label = pat.labels[1]; filters[2] = pat.filters[1];
@@ -12774,13 +12778,6 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
     keys[0] = edge->src_id;
     keys[1] = edge->edge_id;
     keys[2] = edge->dst_id;
-    /* Each filter must appear once in the generated text, so that its
-     * parameter keeps its place: one chain, or a search. */
-    if ((filters[0].field || filters[2].field) && !reach && lo != hi) {
-        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m->offset,
-                                  "vertex filters need MATCH ANY or a single path length");
-        return NULL;
-    }
     /* A path of several edges passes through vertices that must be both
      * an edge's destination and the next edge's source. */
     if ((hi > 1 || unbounded) && (strcmp(edge->src_table, edge->dst_table) || strcmp(edge->src_id, edge->dst_id))) {

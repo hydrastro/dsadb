@@ -248,8 +248,11 @@ def filters():
         check(db.execute("SELECT ? AS tag, s, t FROM GRAPH_TABLE(net MATCH (x IS place WHERE x.id = ?)"
                          "-[r IS road]->{2}(y IS place) COLUMNS (x.id AS s, y.id AS t)) g WHERE t > ? ORDER BY t",
                          ('z', 2, 0)), [('z', s, t) for s, t in walks(vertices, edges, 2, 2) if s == 2], 'chain filter')
-        failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH (x IS place WHERE x.id = 1)-[r IS road]->{1,2}(y IS place) "
-                    "COLUMNS (x.id AS s)) g", '0A000')
+        # Several lengths with a filter: filtered around all of them.
+        for s in range(1, 8):
+            got = db.execute("SELECT s, t FROM GRAPH_TABLE(net MATCH (x IS place WHERE x.id = ?)-[r IS road]->{1,3}"
+                             "(y IS place) COLUMNS (x.id AS s, y.id AS t)) g WHERE t >= ? ORDER BY s, t", (s, 0))
+            check(got, [p for p in walks(vertices, edges, 1, 3) if p[0] == s], ('several lengths, filtered', s))
         failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH ANY (x IS place WHERE y.id = 1)-[r IS road]->{1,}"
                     "(y IS place) COLUMNS (x.id AS s)) g", '42703')
         failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH ANY (x IS place WHERE x.id = x.id)-[r IS road]->{1,}"
