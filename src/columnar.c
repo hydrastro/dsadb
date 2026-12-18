@@ -19,9 +19,22 @@
 
 #include <string.h>
 
+/* A TEXT column's dictionary: each distinct string a code, from 0 in
+ * the order the rows show them; the keys are the codes. */
+typedef struct mirror_dict {
+    size_t count, codes_cap;       /* Codes, and room for them. */
+    size_t slots;                  /* Hash slots, a power of 2: code + 1, 0 empty. */
+    size_t *table;
+    unsigned long *hashes;         /* By code. */
+    size_t *offsets, *sizes;       /* By code: the string in text. */
+    char *text;
+    size_t text_used, text_cap;
+} mirror_dict_t;
+
 typedef struct mirror_column {
     int built, failed;             /* failed: a value the arrays cannot hold. */
-    int type;                      /* The column's: DB_INTEGER, or one mirror_type takes. */
+    int type;                      /* The column's: DB_INTEGER, DB_TEXT, or one mirror_type takes. */
+    mirror_dict_t *dict;           /* DB_TEXT. */
     long *values;                  /* Keys (encode): in the values' order. */
     unsigned char *valid;
     long low, high;                /* The valid values' range, when any is. */
@@ -90,7 +103,7 @@ static int encode(const db_value_t *v, int type, long *out)
         *out = bits;
         return 1;
     }
-    default: {
+    case DB_DATE: case DB_TIME: case DB_TIMESTAMP: {
         const db_temporal_t *x;
         x = &v->u.temporal;
         if (x->day <= -MAX_KEY_DAY || x->day >= MAX_KEY_DAY || x->second < 0 || x->second >= 86400 ||
@@ -99,6 +112,8 @@ static int encode(const db_value_t *v, int type, long *out)
         *out = x->day * MICROS_PER_DAY + x->second * 1000000L + x->microsecond;
         return 1;
     }
+    default:
+        return 0;
     }
 }
 
@@ -146,6 +161,175 @@ static void mirror_free(db_t *db, struct db_column_mirror *m, void *p, size_t by
     db->mirror_bytes -= bytes;
 }
 
+/* ---- TEXT dictionaries ---------------------------------------------------- */
+
+/* A TEXT column the dictionary can key: VARCHAR or TEXT under the default
+ * collation, where equal means the same bytes (no CHAR padding, no
+ * collation, no domain's enumeration). */
+static int text_column(const db_column_t *c)
+{
+    return c->type == DB_TEXT && !c->fixed_char && !c->collation && !c->domain && !c->labels;
+}
+
+static unsigned long text_hash(const char *p, size_t n)
+{
+    unsigned long h;
+    size_t i;
+    h = 2166136261UL;
+    for (i = 0; i < n; i++) h = (h ^ (unsigned char)p[i]) * 16777619UL;
+    return h;
+}
+
+/* `old` (old_bytes long) as `bytes`, copied: NULL on memory, old kept. */
+static void *mirror_regrow(db_t *db, struct db_column_mirror *m, void *old, size_t old_bytes, size_t bytes)
+{
+    void *p;
+    p = mirror_alloc(db, m, bytes);
+    if (!p) return NULL;
+    if (old) memcpy(p, old, old_bytes < bytes ? old_bytes : bytes);
+    mirror_free(db, m, old, old_bytes);
+    return p;
+}
+
+/* account: 0 when drop_columns has already taken the mirror's bytes. */
+static void dict_free(db_t *db, struct db_column_mirror *m, mirror_dict_t *d, int account)
+{
+    if (!d) return;
+    if (account) {
+        mirror_free(db, m, d->table, d->slots * sizeof(size_t));
+        mirror_free(db, m, d->hashes, d->codes_cap * sizeof(unsigned long));
+        mirror_free(db, m, d->offsets, d->codes_cap * sizeof(size_t));
+        mirror_free(db, m, d->sizes, d->codes_cap * sizeof(size_t));
+        mirror_free(db, m, d->text, d->text_cap);
+        mirror_free(db, m, d, sizeof(*d));
+        return;
+    }
+    db_free(db, d->table);
+    db_free(db, d->hashes);
+    db_free(db, d->offsets);
+    db_free(db, d->sizes);
+    db_free(db, d->text);
+    db_free(db, d);
+}
+
+static mirror_dict_t *dict_new(db_t *db, struct db_column_mirror *m)
+{
+    mirror_dict_t *d;
+    d = (mirror_dict_t *)mirror_alloc(db, m, sizeof(*d));
+    if (!d) return NULL;
+    memset(d, 0, sizeof(*d));
+    d->slots = 64;
+    d->codes_cap = 32;
+    d->text_cap = 256;
+    d->table = (size_t *)mirror_alloc(db, m, d->slots * sizeof(size_t));
+    d->hashes = (unsigned long *)mirror_alloc(db, m, d->codes_cap * sizeof(unsigned long));
+    d->offsets = (size_t *)mirror_alloc(db, m, d->codes_cap * sizeof(size_t));
+    d->sizes = (size_t *)mirror_alloc(db, m, d->codes_cap * sizeof(size_t));
+    d->text = (char *)mirror_alloc(db, m, d->text_cap);
+    if (!d->table || !d->hashes || !d->offsets || !d->sizes || !d->text) {
+        dict_free(db, m, d, 1);
+        return NULL;
+    }
+    memset(d->table, 0, d->slots * sizeof(size_t));
+    return d;
+}
+
+/* The code of a string, or -1. */
+static long dict_find(const mirror_dict_t *d, const char *p, size_t n, unsigned long h)
+{
+    size_t i, code;
+    for (i = h & (d->slots - 1); (code = d->table[i]) != 0; i = (i + 1) & (d->slots - 1)) {
+        code--;
+        if (d->hashes[code] == h && d->sizes[code] == n && (!n || !memcmp(d->text + d->offsets[code], p, n)))
+            return (long)code;
+    }
+    return -1;
+}
+
+/* The key of a TEXT value, added when new: 1; 0 when the dictionary
+ * cannot key it (a tagged or CHAR value, or no memory). */
+static int dict_key(db_t *db, struct db_column_mirror *m, mirror_column_t *c, const db_value_t *v, long *out)
+{
+    mirror_dict_t *d;
+    const char *p;
+    size_t n, i;
+    unsigned long h;
+    long code;
+    if (v->type != DB_TEXT || v->zone || v->u.basic.integer) return 0;
+    d = c->dict;
+    p = v->u.basic.text.data;
+    n = v->u.basic.text.size;
+    h = text_hash(p, n);
+    code = dict_find(d, p, n, h);
+    if (code >= 0) {
+        *out = code;
+        return 1;
+    }
+    if (d->count == d->codes_cap) {
+        size_t cap;
+        unsigned long *hashes;
+        size_t *offsets, *sizes;
+        cap = d->codes_cap * 2;
+        hashes = (unsigned long *)mirror_alloc(db, m, cap * sizeof(unsigned long));
+        offsets = hashes ? (size_t *)mirror_alloc(db, m, cap * sizeof(size_t)) : NULL;
+        sizes = offsets ? (size_t *)mirror_alloc(db, m, cap * sizeof(size_t)) : NULL;
+        if (!sizes) {
+            mirror_free(db, m, offsets, cap * sizeof(size_t));
+            mirror_free(db, m, hashes, cap * sizeof(unsigned long));
+            return 0;
+        }
+        memcpy(hashes, d->hashes, d->count * sizeof(unsigned long));
+        memcpy(offsets, d->offsets, d->count * sizeof(size_t));
+        memcpy(sizes, d->sizes, d->count * sizeof(size_t));
+        mirror_free(db, m, d->hashes, d->codes_cap * sizeof(unsigned long));
+        mirror_free(db, m, d->offsets, d->codes_cap * sizeof(size_t));
+        mirror_free(db, m, d->sizes, d->codes_cap * sizeof(size_t));
+        d->hashes = hashes;
+        d->offsets = offsets;
+        d->sizes = sizes;
+        d->codes_cap = cap;
+    }
+    if (d->text_used + n > d->text_cap) {
+        size_t cap;
+        char *t;
+        cap = d->text_cap * 2;
+        while (cap < d->text_used + n) cap *= 2;
+        t = (char *)mirror_regrow(db, m, d->text, d->text_cap, cap);
+        if (!t) return 0;
+        d->text = t;
+        d->text_cap = cap;
+    }
+    if ((d->count + 1) * 2 > d->slots) {
+        size_t slots, *table, k;
+        slots = d->slots * 2;
+        table = (size_t *)mirror_alloc(db, m, slots * sizeof(size_t));
+        if (!table) return 0;
+        memset(table, 0, slots * sizeof(size_t));
+        for (k = 0; k < d->count; k++) {
+            for (i = d->hashes[k] & (slots - 1); table[i]; i = (i + 1) & (slots - 1)) continue;
+            table[i] = k + 1;
+        }
+        mirror_free(db, m, d->table, d->slots * sizeof(size_t));
+        d->table = table;
+        d->slots = slots;
+    }
+    if (n) memcpy(d->text + d->text_used, p, n);
+    d->offsets[d->count] = d->text_used;
+    d->sizes[d->count] = n;
+    d->hashes[d->count] = h;
+    d->text_used += n;
+    for (i = h & (d->slots - 1); d->table[i]; i = (i + 1) & (d->slots - 1)) continue;
+    d->table[i] = d->count + 1;
+    *out = (long)d->count++;
+    return 1;
+}
+
+/* A value's key in column c: the dictionary's for TEXT. */
+static int column_key(db_t *db, struct db_column_mirror *m, mirror_column_t *c, const db_value_t *v, long *out)
+{
+    return c->type == DB_TEXT ? dict_key(db, m, c, v, out) : encode(v, c->type, out);
+}
+
 static void drop_columns(db_t *db, struct db_column_mirror *m)
 {
     size_t i;
@@ -154,6 +338,8 @@ static void drop_columns(db_t *db, struct db_column_mirror *m)
     for (i = 0; i < DB_MAX_COLUMNS; i++) {
         db_free(db, m->columns[i].values);
         db_free(db, m->columns[i].valid);
+        dict_free(db, m, m->columns[i].dict, 0);
+        m->columns[i].dict = NULL;
         m->columns[i].values = NULL;
         m->columns[i].valid = NULL;
         m->columns[i].built = m->columns[i].failed = 0;
@@ -314,7 +500,7 @@ static int mirror_catch_up(db_t *db, db_table_t *t, struct db_column_mirror *m)
                 continue;
             }
             v = &row[j];
-            if (!encode(v, c->type, &key)) {
+            if (!column_key(db, m, c, v, &key)) {
                 c->failed = 1;
                 return 0;
             }
@@ -417,13 +603,24 @@ current:
     for (j = 0; j < k && ok; j++) {
         mirror_column_t *c;
         c = &m->columns[missing[j]];
-        c->type = missing[j] < ds_vec_size(&t->columns)
-                      ? (int)((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, missing[j]))->type
-                      : DB_NULL;
-        if (!mirror_type(c->type)) {
-            c->failed = 1;
-            ok = 0;
-            break;
+        {
+            const db_column_t *col;
+            col = missing[j] < ds_vec_size(&t->columns)
+                      ? (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, missing[j])
+                      : NULL;
+            c->type = col ? (int)col->type : DB_NULL;
+            if (!col || (!mirror_type(c->type) && !text_column(col))) {
+                c->failed = 1;
+                ok = 0;
+                break;
+            }
+        }
+        if (c->type == DB_TEXT) {
+            c->dict = dict_new(db, m);
+            if (!c->dict) {
+                ok = 0;
+                break;
+            }
         }
         c->count = 0;
         c->low = c->high = 0;
@@ -457,7 +654,7 @@ current:
                 v = &row[missing[j]];
                 if (v->type != DB_NULL) {
                     long x;
-                    if (!encode(v, c->type, &x)) {
+                    if (!column_key(db, m, c, v, &x)) {
                         c->failed = 1;
                         break;
                     }
@@ -485,6 +682,8 @@ current:
         c = &m->columns[missing[j]];
         mirror_free(db, m, c->values, m->capacity * sizeof(long));
         mirror_free(db, m, c->valid, m->capacity);
+        dict_free(db, m, c->dict, 1);
+        c->dict = NULL;
         c->values = NULL;
         c->valid = NULL;
     }
@@ -498,6 +697,7 @@ current:
 typedef struct term {
     size_t column;
     int type;                      /* The column's, which the key is of. */
+    const db_value_t *text;        /* DB_TEXT: the constant, keyed once the dictionary is. */
     long modulo;                   /* 0: the column itself. */
     int op;                        /* OP_EQ .. OP_GE */
     long value;
@@ -562,7 +762,8 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
         if (top >= sizeof(stack) / sizeof(stack[0])) return 0;
         switch (ins->op) {
         case OP_COLUMN:
-            if (!mirror_type(ins->result_type) || ins->index >= DB_MAX_COLUMNS) return 0;
+            if ((!mirror_type(ins->result_type) && ins->result_type != DB_TEXT) || ins->index >= DB_MAX_COLUMNS)
+                return 0;
             stack[top].kind = 0;
             stack[top].type = ins->result_type;
             stack[top].column = ins->index;
@@ -598,7 +799,17 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
                 *b = t;
                 op = flip(op);
             }
-            if ((a->kind != 0 && a->kind != 2) || b->kind != 1 || !constant_key(b->constant, a->type, &b->value))
+            if ((a->kind != 0 && a->kind != 2) || b->kind != 1) return 0;
+            terms[used].text = NULL;
+            if (a->type == DB_TEXT) {
+                /* Equality of strings under the default collation: their
+                 * bytes. */
+                if ((op != OP_EQ && op != OP_NE) || b->constant->type != DB_TEXT || b->constant->zone ||
+                    b->constant->u.basic.integer)
+                    return 0;
+                terms[used].text = b->constant;
+                b->value = -1;
+            } else if (!constant_key(b->constant, a->type, &b->value))
                 return 0;
             terms[used].column = a->column;
             terms[used].type = a->type;
@@ -617,11 +828,12 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
             x = &stack[top - 3];
             lo = &stack[top - 2];
             hi = &stack[top - 1];
-            if ((x->kind != 0 && x->kind != 2) || lo->kind != 1 || hi->kind != 1 ||
+            if ((x->kind != 0 && x->kind != 2) || x->type == DB_TEXT || lo->kind != 1 || hi->kind != 1 ||
                 !constant_key(lo->constant, x->type, &lo->value) || !constant_key(hi->constant, x->type, &hi->value))
                 return 0;
             terms[used].column = terms[used + 1].column = x->column;
             terms[used].type = terms[used + 1].type = x->type;
+            terms[used].text = terms[used + 1].text = NULL;
             terms[used].modulo = terms[used + 1].modulo = x->kind == 2 ? x->modulo : 0;
             terms[used].op = OP_GE;
             terms[used].value = lo->value;
@@ -832,8 +1044,15 @@ db_status_t db_columnar_mask(db_stmt_t *s, const size_t *columns, size_t count, 
         *out = m->live;
         return DB_OK;
     }
-    for (i = 0; i < terms_count; i++)
+    for (i = 0; i < terms_count; i++) {
+        const mirror_dict_t *d;
         if (m->columns[terms[i].column].type != terms[i].type) return DB_DONE;
+        if (!terms[i].text) continue;
+        /* A string no row holds: -1, the key of none. */
+        d = m->columns[terms[i].column].dict;
+        terms[i].value = dict_find(d, terms[i].text->u.basic.text.data, terms[i].text->u.basic.text.size,
+                                   text_hash(terms[i].text->u.basic.text.data, terms[i].text->u.basic.text.size));
+    }
     memcpy(m->mask, m->live, n);
     for (i = 0; i < terms_count; i++) apply_term(&terms[i], &m->columns[terms[i].column], m->mask, n);
     *out = m->mask;
@@ -862,8 +1081,8 @@ db_status_t db_columnar_aggregate(db_stmt_t *s, db_value_t *state)
             continue;
         }
         ins = (const db_instruction_t *)ds_vec_data(&agg->argument->code);
-        if (ds_vec_size(&agg->argument->code) != 1 || ins->op != OP_COLUMN || !mirror_type(ins->result_type) ||
-            ins->index >= DB_MAX_COLUMNS)
+        if (ds_vec_size(&agg->argument->code) != 1 || ins->op != OP_COLUMN || ins->index >= DB_MAX_COLUMNS ||
+            (!mirror_type(ins->result_type) && (ins->result_type != DB_TEXT || agg->kind != AGG_COUNT)))
             return DB_DONE;
         if (agg->kind != AGG_COUNT && agg->kind != AGG_SUM && agg->kind != AGG_MIN && agg->kind != AGG_MAX &&
             agg->kind != AGG_AVG)

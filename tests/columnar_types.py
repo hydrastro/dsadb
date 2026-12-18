@@ -7,7 +7,10 @@ MIN, MAX, SUM, AVG) under random WHEREs: comparisons and BETWEEN with
 literals and parameters of the column's type, INTEGER constants against
 DOUBLEs, and mixed types the mirror must refuse. Every query runs with
 columnar_scans on and off; results must be equal, values and types.
-DOUBLEs include -0.0, which the mirror has no key for.
+DOUBLEs include -0.0, which the mirror has no key for. TEXT: a VARCHAR
+(a dictionary keys it), a CHAR(4) and a NOCASE column (left to rows),
+equality with literals, parameters, absent strings and an explicit
+COLLATE, and an ordering the dictionary cannot answer.
 
 Grouped queries (GROUP BY an INTEGER, an INTEGER modulo a constant, or
 a DATE) compare their groups in order, with and without ORDER BY.
@@ -92,7 +95,19 @@ def rand_time(rng):
                          rng.choice([0, rng.randint(0, 999999)]))
 
 
-GEN = {"x": rand_double, "d": rand_date, "ts": rand_ts, "t": rand_time}
+WORDS = ["", "a", "A", "b", "ab", "ab ", "red", "Red", "verde", "\u00e9t\u00e9", "x" * 40]
+
+
+def rand_word(rng):
+    return None if rng.random() < 0.08 else rng.choice(WORDS)
+
+
+def rand_short(rng):
+    return None if rng.random() < 0.08 else rng.choice([w for w in WORDS if len(w) <= 4])
+
+
+GEN = {"x": rand_double, "d": rand_date, "ts": rand_ts, "t": rand_time, "s": rand_word, "c": rand_short,
+       "n": rand_word}
 
 
 def literal(column, value):
@@ -117,7 +132,25 @@ def constant(rng, column):
     return literal(column, v), []
 
 
+def text_term(rng):
+    column = rng.choice(["s", "s", "s", "c", "n"])
+    word = rng.choice(WORDS + ["absent"])
+    if column == "c" and len(word) > 4:
+        word = "ab"
+    op = rng.choice(["=", "<>"])
+    if rng.random() < 0.1:
+        # An explicit collation: rows decide.
+        return "%s %s 'red' COLLATE NOCASE" % (column, op), []
+    if rng.random() < 0.05:
+        return "%s < 'b'" % column, []
+    if rng.random() < 0.5:
+        return ("? %s %s" % (op, column) if rng.random() < 0.3 else "%s %s ?" % (column, op)), [word]
+    return "%s %s '%s'" % (column, op, word), []
+
+
 def term(rng):
+    if rng.random() < 0.3:
+        return text_term(rng)
     column = rng.choice(["x", "d", "ts", "t", "g", "z"])
     if column == "g":
         return "g %s ?" % rng.choice(["=", "<>", "<", ">="]), [rng.randint(0, 6)]
@@ -141,8 +174,8 @@ def term(rng):
 def query(rng):
     parts = []
     for _ in range(rng.randint(1, 4)):
-        column = rng.choice(["x", "d", "ts", "t", "x", "g"])
-        kinds = ["count", "min", "max"] + (["sum", "avg"] if column in ("x", "g") else [])
+        column = rng.choice(["x", "d", "ts", "t", "x", "g", "s", "c"])
+        kinds = ["count"] if column in ("s", "c") else ["count", "min", "max"] + (["sum", "avg"] if column in ("x", "g") else [])
         parts.append("%s(%s)" % (rng.choice(kinds), column))
     if rng.random() < 0.2:
         parts.append("count(*)")
@@ -169,23 +202,27 @@ def query(rng):
 
 
 def row(rng, i):
-    return (i, rng.randint(0, 6), rand_double(rng), rand_date(rng), rand_ts(rng), rand_time(rng))
+    return (i, rng.randint(0, 6), rand_double(rng), rand_date(rng), rand_ts(rng), rand_time(rng), rand_word(rng),
+            rand_short(rng), rand_word(rng))
+
+
+INSERT = "INSERT INTO m (id, g, x, d, ts, t, s, c, n) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
 
 def write(db, rng, state):
     k = rng.random()
     if k < 0.45:
         state["next"] += 1
-        db.execute("INSERT INTO m (id, g, x, d, ts, t) VALUES (?, ?, ?, ?, ?, ?)", row(rng, state["next"]))
+        db.execute(INSERT, row(rng, state["next"]))
     elif k < 0.65:
-        column = rng.choice(["x", "d", "ts", "t"])
+        column = rng.choice(["x", "d", "ts", "t", "s", "c"])
         db.execute("UPDATE m SET %s = ? WHERE id = ?" % column, (GEN[column](rng), rng.randint(1, state["next"])))
     elif k < 0.75:
         db.execute("DELETE FROM m WHERE id = ?", (rng.randint(1, state["next"]),))
     elif k < 0.85:
         db.execute("BEGIN")
         state["next"] += 1
-        db.execute("INSERT INTO m (id, g, x, d, ts, t) VALUES (?, ?, ?, ?, ?, ?)", row(rng, state["next"]))
+        db.execute(INSERT, row(rng, state["next"]))
         both(db, *query(rng))
         db.execute("ROLLBACK")
     else:
@@ -202,14 +239,15 @@ def main():
         WIDE[0] = 0.0 if seed % 3 else 0.15
         db = dsadb.connect()
         db.execute("CREATE TABLE m (id INTEGER PRIMARY KEY, g INTEGER, x DOUBLE PRECISION, d DATE, ts TIMESTAMP, "
-                   "t TIME, z TIMESTAMP WITH TIME ZONE)" + (" WITH (storage = column)" if seed % 2 else ""))
+                   "t TIME, z TIMESTAMP WITH TIME ZONE, s VARCHAR(60), c CHAR(4), n TEXT COLLATE NOCASE)" +
+                   (" WITH (storage = column)" if seed % 2 else ""))
         state = {"next": 0}
         for _ in range(rng.choice([80, 300])):
             state["next"] += 1
-            db.execute("INSERT INTO m (id, g, x, d, ts, t) VALUES (?, ?, ?, ?, ?, ?)", row(rng, state["next"]))
-        both(db, "SELECT min(x), max(d), min(ts), max(t), count(*) FROM m WHERE g >= 0")
+            db.execute(INSERT, row(rng, state["next"]))
+        both(db, "SELECT min(x), max(d), min(ts), max(t), count(s), count(*) FROM m WHERE g >= 0 AND s <> 'q'")
         columns = db.execute("SELECT mirror_columns FROM dsadb_storage WHERE relname = 'm'")[0][0]
-        assert columns == 5, ("typed columns mirrored", seed, columns)
+        assert columns == 6, ("typed columns mirrored", seed, columns)
         for step in range(250):
             CONTEXT["step"] = step
             if rng.random() < 0.3:
