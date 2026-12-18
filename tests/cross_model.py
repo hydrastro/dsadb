@@ -62,7 +62,6 @@ def build(db, rng, scale):
                     sys_end TIMESTAMP(6) GENERATED ALWAYS AS ROW END,
                     PERIOD FOR SYSTEM_TIME (sys_start, sys_end)) WITH SYSTEM VERSIONING""")
     db.execute("CREATE INDEX visit_place ON visit (place)")
-    db.execute('CREATE INDEX visit_past_place ON "visit$history" (place)')
     db.execute("""CREATE PROPERTY GRAPH social
         VERTEX TABLES (person KEY (id) LABEL person)
         EDGE TABLES (follows KEY (id) SOURCE KEY (a) REFERENCES person (id)

@@ -303,6 +303,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/json_edit.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/document.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/cross_model.py $(abspath $(PYTHON_MODULE)) 2
+	$(PYTHON) tests/history_index.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/copy_files.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/mysql_compat.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/fts.py $(abspath $(PYTHON_MODULE))

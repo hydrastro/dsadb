@@ -542,3 +542,43 @@ indexes:
     if ((parts & DB_DDL_TABLE) && (parts & DB_DDL_INDEXES)) put_late_checks(b, key, t, 1);
     return b->failed ? db_alloc_error(db) : DB_OK;
 }
+
+void db_sql_key(db_sql_text_t *b, const char *key)
+{
+    put_key(b, key);
+}
+
+/* The index `name` of t as CREATE INDEX writes it after ON t: its method
+ * and structures, its parts and WITH options. DB_NOT_FOUND when t has no
+ * such index. */
+db_status_t db_index_definition(db_t *db, const db_table_t *t, const char *name, db_sql_text_t *b)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
+        const db_index_t *x;
+        char with[200];
+        db_status_t status;
+        x = *(const db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i);
+        if (!x->count || !x->name || strcmp(x->name, name)) continue;
+        if (x->options.method != DB_METHOD_BTREE) {
+            db_sql_put(b, "USING ");
+            db_sql_put(b, db_index_method_name(x->options.method));
+            db_sql_put(b, " ");
+        }
+        status = put_index_parts(db, b, t, x->name, x->columns, x->count);
+        if (status != DB_OK) return status;
+        db_index_with_text(&x->options, with, sizeof(with));
+        if (with[0]) {
+            db_sql_put(b, " ");
+            db_sql_put(b, with);
+        }
+        return DB_OK;
+    }
+    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+        const db_unique_t *u;
+        u = *(const db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (!u->index || !u->name || strcmp(u->name, name)) continue;
+        return put_index_parts(db, b, t, u->name, u->columns, u->count);
+    }
+    return DB_NOT_FOUND;
+}

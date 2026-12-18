@@ -857,7 +857,10 @@ the outer query keeps the conjunct, so the answer is the one a full read
 gives. `EXPLAIN` shows `WHERE KEY PUSHED INTO DERIVED ROWS`.
 
 Over 100,000 rows, `SELECT * FROM cheap WHERE id = ?` went from about 8 ms
-to 0.02 ms and the `UNION ALL` above from 34 ms to 0.05 ms. A history
+to 0.02 ms and the `UNION ALL` above from 34 ms to 0.05 ms. An index made on a
+system-versioned table is made on its history too (`"name$history"`,
+never unique), so both arms take the key without a second CREATE INDEX.
+A history
 table takes ordinary (non-unique) indexes, which the engine keeps as it
 adds versions; with one on the key, a point read `AS OF` a time over
 200,000 versions went from 77 ms to 0.05 ms.

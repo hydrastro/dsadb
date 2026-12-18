@@ -1846,6 +1846,13 @@ SELECT now.id, now.balance - a.balance                       -- change since the
   FROM account FOR SYSTEM_TIME AS OF ? AS a JOIN account AS now ON now.id = a.id;
 ```
 
+An index made on a system-versioned table (`CREATE INDEX i ON account
+(owner)`) is made on its history too, as `"i$history"` on
+`"account$history"` and never unique, so `FOR SYSTEM_TIME` reads and
+joins find the same keys indexed in both; `DROP INDEX i` drops both, and
+a dump, which leaves the history out, brings the copy back with the
+index. Indexes on expressions of a versioned table are not supported.
+
 A system-versioned table (SQL:2011 T180) keeps every version of its rows.
 Its `ROW START` and `ROW END` columns, TIMESTAMPs of one precision named
 by `PERIOD FOR SYSTEM_TIME`, are generated: INSERT, UPDATE, MERGE, upserts

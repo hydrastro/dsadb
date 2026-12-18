@@ -162,3 +162,98 @@ db_status_t db_version_history(db_t *db, size_t mark)
     }
     return status;
 }
+
+/* ---- the history's copies of the table's indexes ------------------------- */
+
+/* CREATE INDEX i ON a versioned table t also makes "i$history" on
+ * t$history, never unique (a history keeps every version of a key), and
+ * DROP INDEX drops it: the history's reads, by FOR SYSTEM_TIME and keyed
+ * joins, find the same keys indexed. Asked before the statement runs. */
+/* The index the statement makes or drops, by name. */
+static const char *index_name(const db_stmt_t *s)
+{
+    if (s->kind == ST_CREATE_INDEX)
+        return ds_vec_size((ds_vec_t *)&s->unique_defs)
+                   ? ((const db_unique_def_t *)ds_vec_at((ds_vec_t *)&s->unique_defs, 0))->name
+                   : NULL;
+    return s->constraint_name;
+}
+
+int db_history_index_need(db_stmt_t *s)
+{
+    const char *key;
+    db_table_t **found;
+    if (s->db->internal_auth || !index_name(s)) return 0;
+    if (s->kind == ST_CREATE_INDEX) {
+        key = s->table_name;
+        if (!key || db_history_name(key)) return 0;
+        found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+        return found && db_versioned(*found, NULL, NULL) && db_history_table(s->db, *found);
+    }
+    if (s->kind == ST_DROP_INDEX)
+        return s->table && !db_history_name(s->table->name) && db_versioned(s->table, NULL, NULL) &&
+               db_history_table(s->db, s->table);
+    return 0;
+}
+
+static void history_index_name(db_sql_text_t *b, const char *table_key, const char *index)
+{
+    size_t n;
+    char *twin;
+    n = db_schema_length(table_key);
+    if (n) {
+        char schema[64];
+        memcpy(schema, table_key, n < 63 ? n : 63);
+        schema[n < 63 ? n : 63] = 0;
+        db_sql_quoted(b, schema, '"');
+        db_sql_put(b, ".");
+    }
+    twin = (char *)db_alloc(b->db, strlen(index) + sizeof(HISTORY_SUFFIX));
+    if (!twin) {
+        b->failed = 1;
+        return;
+    }
+    strcpy(twin, index);
+    strcat(twin, HISTORY_SUFFIX);
+    db_sql_quoted(b, twin, '"');
+    db_free(b->db, twin);
+}
+
+db_status_t db_history_index_follow(db_stmt_t *s)
+{
+    db_t *db;
+    db_table_t *t, **found;
+    const char *key;
+    db_sql_text_t b;
+    db_status_t status;
+    char history[DB_MAX_VERSIONED_NAME + sizeof(HISTORY_SUFFIX)];
+    db = s->db;
+    key = s->kind == ST_CREATE_INDEX ? s->table_name : s->table->name;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+    if (!found) return DB_OK;
+    t = *found;
+    if (!db_history_table_name(history, t->name)) return DB_OK;
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    if (s->kind == ST_CREATE_INDEX) {
+        db_sql_put(&b, "CREATE INDEX IF NOT EXISTS ");
+        history_index_name(&b, t->name, index_name(s));
+        db_sql_put(&b, " ON ");
+        db_sql_key(&b, history);
+        db_sql_put(&b, " ");
+        status = db_index_definition(db, t, index_name(s), &b);
+        if (status == DB_NOT_FOUND) {
+            db_free(db, b.data);
+            db_clear_error(db);
+            return DB_OK;
+        }
+    } else {
+        db_sql_put(&b, "DROP INDEX IF EXISTS ");
+        history_index_name(&b, t->name, index_name(s));
+        status = DB_OK;
+    }
+    if (status == DB_OK) status = b.failed ? db_alloc_error(db) : db_sql_run_text(db, &b, 1, NULL, NULL);
+    db_free(db, b.data);
+    return status;
+}
+

@@ -112,6 +112,6 @@ visits (a quarter of them deleted or moved after the moment):
 
 The whole costs less than its parts: the text index narrows the places
 first, and the visits as of the moment are read only for those places,
-by the indexes on `visit (place)` and `"visit$history" (place)` (see
+by the index on `visit (place)` and its copy on the history (see
 [keys pushed into views, subqueries and history](performance.md#keys-pushed-into-views-subqueries-and-history)).
 

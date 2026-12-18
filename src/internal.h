@@ -3278,6 +3278,12 @@ typedef struct db_mirror_info {
     unsigned long builds, catch_ups;
 } db_mirror_info_t;
 void db_mirror_describe(const db_table_t *t, db_mirror_info_t *out);
+/* ddl.c: a catalog key as SQL; an index's definition after ON t. */
+void db_sql_key(db_sql_text_t *b, const char *key);
+db_status_t db_index_definition(db_t *db, const db_table_t *t, const char *name, db_sql_text_t *b);
+/* versioning.c: the history's copy of an index of a versioned table. */
+int db_history_index_need(db_stmt_t *s);
+db_status_t db_history_index_follow(db_stmt_t *s);
 void db_mirror_free(db_t *db, db_table_t *t);
 db_status_t db_prepare_profile(db_stmt_t *s);
 /* Window functions (window.c). */
