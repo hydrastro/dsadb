@@ -127,6 +127,27 @@ cyclic graphs; use `EXISTS` or `DISTINCT` when only reachability matters.
 self-loops, parallel and dangling edges against an independent walk
 counter, with policies hiding vertices and edges along paths.
 
+### Several edge patterns
+
+A pattern may chain up to eight edge patterns, each with its own label,
+direction and quantifier, as long as consecutive ones meet at vertices of
+one table:
+
+```sql
+-- Which supplier's depots stock each product, and how many.
+SELECT * FROM GRAPH_TABLE(supply
+  MATCH (f IS firm)-[s IS ships]->(d IS depot)-[k IS stocks]->(i IS item WHERE i.title = ?)
+  COLUMNS (f.name AS firm, d.city AS depot, k.qty AS qty)) g;
+```
+
+Each combination of lengths (at most 64) is one chain of inner joins, so
+every vertex and edge on a path is read through the caller's privileges
+and policies, and the chains are combined with UNION ALL, one row per
+path. Every vertex and every edge pattern that is not quantified can be
+projected, by key or declared property, and every vertex can carry a
+filter. Each edge pattern keeps its own binding to the catalog, which
+prepared statements revalidate. `MATCH ANY` takes one edge pattern.
+
 ### Edges pointing back
 
 `(a)<-[e IS label]-(b)` matches an edge from b to a; it is the same
@@ -178,9 +199,10 @@ vertex's key or one of its declared properties with a literal or a
 parameter. On the start vertex it makes the search start there: without
 it every vertex is a start, and a `WHERE` outside `GRAPH_TABLE` filters
 only afterwards. On the end vertex it keeps the pairs that end there.
-Filters work with `MATCH ANY` and with a single path length (`{n}` or no
-quantifier), so each appears once in the generated query and a `?` keeps
-its place among the statement's parameters. A property filter is bound
+Filters work with `MATCH ANY`, with a single path length (`{n}` or no
+quantifier), and with patterns of several edge patterns, where they apply
+around all lengths at once; each appears once in the generated query, so
+a `?` keeps its place among the statement's parameters. A property filter is bound
 and revalidated like a projected property. Policies and privileges apply
 to every vertex and edge the search passes, as for paths. From one start in a graph of 20,000 cities and 80,000 roads, every
 reachable city is found in about a tenth of a second.

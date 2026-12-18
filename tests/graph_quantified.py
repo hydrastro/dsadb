@@ -353,6 +353,106 @@ def property_filters():
         db.execute("SET SESSION AUTHORIZATION DEFAULT")
 
 
+def segment_walks(vertices, edges, direction, m, n):
+    """Counter of (s, t) walks of m..n edges of one edge pattern."""
+    oriented = []
+    for e, a, b in edges:
+        if direction in ('->', '-'):
+            oriented.append((e, a, b))
+        if direction == '<-' or (direction == '-' and a != b):
+            oriented.append((e, b, a))
+    return collections.Counter(walks(vertices, oriented, m, n))
+
+
+def multi_segment():
+    """Patterns of several edge patterns against walks composed segment by
+    segment: (x)-[road]->{..}(y)-[rail]-(z) and the like, with filters."""
+    rng = random.Random(17)
+    shapes = [(('->', 1, 1), ('->', 1, 1)), (('->', 1, 2), ('-', 1, 1)), (('<-', 1, 1), ('->', 2, 2)),
+              (('-', 1, 2), ('<-', 1, 2)), (('->', 1, 1), ('->', 1, 1), ('-', 1, 1))]
+    for trial in range(6):
+        vertices = set(range(1, 7))
+        roads = [(100 + i, rng.randint(1, 7), rng.randint(1, 6)) for i in range(rng.randint(2, 10))]
+        rails = [(200 + i, rng.randint(1, 6), rng.randint(1, 7)) for i in range(rng.randint(2, 8))]
+        with dsadb.connect() as db:
+            build(db, vertices, roads)
+            db.execute("CREATE TABLE rail (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)")
+            for row in rails:
+                db.execute("INSERT INTO rail VALUES (?, ?, ?)", row)
+            db.execute("DROP PROPERTY GRAPH net")
+            db.execute("""CREATE PROPERTY GRAPH net VERTEX TABLES (city KEY (id) LABEL place PROPERTIES (name))
+                EDGE TABLES (road KEY (id) SOURCE KEY (a) REFERENCES city (id) DESTINATION KEY (b) REFERENCES city (id) LABEL road,
+                             rail KEY (id) SOURCE KEY (a) REFERENCES city (id) DESTINATION KEY (b) REFERENCES city (id) LABEL rail)""")
+            for shape in shapes:
+                text = '(v0 IS place)'
+                pairs = collections.Counter({(v, v): 1 for v in vertices})
+                for i, (direction, m, n) in enumerate(shape):
+                    label, edges = ('road', roads) if i % 2 == 0 else ('rail', rails)
+                    q = '' if (m, n) == (1, 1) else ('{%d}' % m if m == n else '{%d,%d}' % (m, n))
+                    arrow = {'->': '-[e%d IS %s]->', '<-': '<-[e%d IS %s]-', '-': '-[e%d IS %s]-'}[direction] % (i, label)
+                    text += '%s%s(v%d IS place)' % (arrow, q, i + 1)
+                    step = segment_walks(vertices, edges, direction, m, n)
+                    composed = collections.Counter()
+                    for (a, b), c in pairs.items():
+                        for (b2, t), c2 in step.items():
+                            if b == b2:
+                                composed[(a, t)] += c * c2
+                    pairs = composed
+                last = len(shape)
+                want = sorted(p for p, c in pairs.items() for _ in range(c))
+                got = db.execute("SELECT s, t FROM GRAPH_TABLE(net MATCH %s COLUMNS (v0.id AS s, v%d.id AS t)) g "
+                                 "ORDER BY s, t" % (text, last))
+                check(got, want, ('multi', trial, shape))
+                for start in (1, 4):
+                    got = db.execute("SELECT s, t FROM GRAPH_TABLE(net MATCH %s COLUMNS (v0.id AS s, v%d.id AS t)) g "
+                                     "WHERE t > ? ORDER BY s, t" % (text.replace('(v0 IS place)', '(v0 IS place WHERE v0.name = ?)', 1), last),
+                                     ('c%d' % start, 0))
+                    check(got, [p for p in want if p[0] == start], ('multi filtered', trial, shape, start))
+    with dsadb.connect() as db:
+        for sql in ("CREATE TABLE supplier (id INTEGER PRIMARY KEY, name TEXT)",
+                    "CREATE TABLE depot (id INTEGER PRIMARY KEY, city TEXT)",
+                    "CREATE TABLE product (id INTEGER PRIMARY KEY, title TEXT)",
+                    "CREATE TABLE ships (id INTEGER PRIMARY KEY, s INTEGER, d INTEGER)",
+                    "CREATE TABLE stocks (id INTEGER PRIMARY KEY, d INTEGER, p INTEGER, qty INTEGER)",
+                    "INSERT INTO supplier VALUES (1, 'Acme'), (2, 'Bolt')",
+                    "INSERT INTO depot VALUES (10, 'Rome'), (11, 'Oslo'), (12, 'Kyiv')",
+                    "INSERT INTO product VALUES (100, 'bike'), (101, 'car'), (102, 'tram')",
+                    "INSERT INTO ships VALUES (1, 1, 10), (2, 1, 11), (3, 2, 12)",
+                    "INSERT INTO stocks VALUES (1, 10, 100, 5), (2, 11, 101, 7), (3, 12, 102, 1), (4, 12, 100, 2)",
+                    """CREATE PROPERTY GRAPH supply VERTEX TABLES (supplier KEY (id) LABEL firm PROPERTIES (name),
+                         depot KEY (id) LABEL depot PROPERTIES (city), product KEY (id) LABEL item PROPERTIES (title))
+                       EDGE TABLES (ships KEY (id) SOURCE KEY (s) REFERENCES supplier (id) DESTINATION KEY (d) REFERENCES depot (id) LABEL ships,
+                         stocks KEY (id) SOURCE KEY (d) REFERENCES depot (id) DESTINATION KEY (p) REFERENCES product (id)
+                         LABEL stocks PROPERTIES (qty))"""):
+            db.execute(sql)
+        q = ("SELECT * FROM GRAPH_TABLE(supply MATCH (f IS firm)-[s IS ships]->(d IS depot)-[k IS stocks]->(i IS item) "
+             "COLUMNS (f.name AS firm, d.city AS depot, i.title AS item, k.qty AS qty)) g ORDER BY 1, 2, 3")
+        everything = [('Acme', 'Oslo', 'car', 7), ('Acme', 'Rome', 'bike', 5), ('Bolt', 'Kyiv', 'bike', 2), ('Bolt', 'Kyiv', 'tram', 1)]
+        check(db.execute(q), everything, 'supplier to product')
+        check(db.execute(q.replace('(i IS item)', '(i IS item WHERE i.title = ?)'), ('bike',)),
+              [r for r in everything if r[2] == 'bike'], 'supplier to a product')
+        back = ("SELECT * FROM GRAPH_TABLE(supply MATCH (i IS item WHERE i.id = 100)<-[k IS stocks]-(d IS depot)<-[s IS ships]-"
+                "(f IS firm) COLUMNS (f.name AS firm, d.city AS depot)) g ORDER BY 1")
+        check(db.execute(back), [('Acme', 'Rome'), ('Bolt', 'Kyiv')], 'product to supplier')
+        db.execute("CREATE ROLE buyer")
+        for sql in ("GRANT SELECT ON supplier TO buyer", "GRANT SELECT ON depot TO buyer", "GRANT SELECT ON product TO buyer",
+                    "GRANT SELECT ON ships TO buyer", "GRANT SELECT ON stocks TO buyer",
+                    "ALTER TABLE depot ENABLE ROW LEVEL SECURITY", "CREATE POLICY open_depots ON depot USING (city <> 'Kyiv')"):
+            db.execute(sql)
+        db.execute("SET SESSION AUTHORIZATION buyer")
+        check(db.execute(q), [r for r in everything if r[1] != 'Kyiv'], 'hidden middle depot')
+        db.execute("SET SESSION AUTHORIZATION DEFAULT")
+        db.execute("REVOKE SELECT ON stocks FROM buyer")
+        db.execute("SET SESSION AUTHORIZATION buyer")
+        failure(db, q, '42501')
+        db.execute("SET SESSION AUTHORIZATION DEFAULT")
+        for bad, state in (("(f IS firm)-[s IS ships]->(d IS depot)-[s IS stocks]->(i IS item)", '42712'),
+                           ("(f IS firm)-[s IS ships]->(i IS item)-[k IS stocks]->(d IS depot)", '42704'),
+                           ("(f IS firm)-[s IS ships]->(d IS depot)-[k IS stocks]->{1,2}(i IS item)", '0A000'),
+                           ("ANY (f IS firm)-[s IS ships]->(d IS depot)-[k IS stocks]->(i IS item)", '0A000')):
+            failure(db, "SELECT * FROM GRAPH_TABLE(supply MATCH %s COLUMNS (f.id AS a)) g" % bad, state)
+
+
 def errors():
     with dsadb.connect() as db:
         build(db, {1, 2}, [(10, 1, 2)])
@@ -388,5 +488,6 @@ filters()
 reversed_patterns()
 undirected()
 property_filters()
+multi_segment()
 errors()
 print("quantified GRAPH_TABLE: %d checks passed" % checks)
