@@ -205,9 +205,12 @@ def main():
             print("| %s | %.2f ms |" % (name, timed(db, sql, args(1, "coffee", moment))))
         print("| the whole query | %.2f ms |" % timed(db, QUERY, params(1, "coffee", moment, 10)))
         db.execute("CREATE INDEX place_at ON place USING rtree (at)")
-        print("| ... with an R-tree on the points | %.2f ms |" % timed(db, QUERY, params(1, "coffee", moment, 10)))
+        db.execute("SET hybrid_search = off")
+        print("| ... with an R-tree on the points, hybrid_search off | %.2f ms |"
+              % timed(db, QUERY, params(1, "coffee", moment, 10)))
         db.execute("SET hybrid_search = on")
-        print("| ... and hybrid_search on | %.2f ms |" % timed(db, QUERY, params(1, "coffee", moment, 10)))
+        print("| ... with an R-tree on the points, hybrid_search on | %.2f ms |"
+              % timed(db, QUERY, params(1, "coffee", moment, 10)))
         check([tuple(r) for r in db.execute(QUERY, params(1, "coffee", moment, 50))],
               expected(model, 1, "coffee", 50), "with both indexes")
         print(db.execute("EXPLAIN " + QUERY, params(1, "coffee", moment, 10))[0][0][:2000])

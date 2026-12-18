@@ -4,9 +4,14 @@ The first post-SQL:2023 search path combines a scalar range, text postings,
 a two-dimensional point search and exact vector ordering on one relation.
 It uses the same SQL in the embedded engine and the server.
 
-The new candidate paths are opt-in. Run `SET hybrid_search = on` for the
-session, or `SET LOCAL hybrid_search = on` inside a transaction. The default
-is off. The switch is read at execution, so it also affects cached statements.
+The candidate paths are on by default (`SET hybrid_search = off` for the
+session, `SET LOCAL hybrid_search = off` inside a transaction, or a build
+with `-DDSADB_DEFAULT_HYBRID_SEARCH=0` goes back to single-index plans).
+The switch is read at execution, so it also affects cached statements.
+On the benchmark below, with price, text and point indexes, switching it
+on made every price ceiling 3 to 35 times faster (10,000 rows: 39.6 ms to
+1.1 ms at the widest ceiling, 429 µs to 96 µs at the narrowest), and the
+same with a write between reads; every ordered answer agreed.
 It governs the new range/text intersection and point search. Existing
 single-index plans and exact vector arithmetic work in either mode.
 

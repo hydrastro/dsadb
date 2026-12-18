@@ -107,8 +107,8 @@ visits (a quarter of them deleted or moved after the moment):
 | vector: the 10 nearest embeddings | 12.0 ms |
 | history: the visits as of the moment | 20.8 ms |
 | the whole query | 11.4 ms |
-| ... with an R-tree on the points | 11.1 ms |
-| ... and `SET hybrid_search = on` | 3.06 ms |
+| ... with an R-tree on the points, `hybrid_search` off | 11.1 ms |
+| ... with an R-tree on the points, `hybrid_search` on (the default) | 3.06 ms |
 
 The whole costs less than its parts: the text index narrows the places
 first, and the visits as of the moment are read only for those places,

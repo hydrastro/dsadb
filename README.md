@@ -88,8 +88,9 @@ Or embed it: link `libdsadb` from C ([examples/embedded.c](examples/embedded.c),
 
 Build the standalone C library with `nix build .#dsadb-embedded`.
 Run `nix run .#benchmark-hybrid -- --quick` for a checked [hybrid search
-comparison](docs/hybrid-search.md) and latency plot. To try the new
-search paths in SQL, run `SET hybrid_search = on` in your session.
+comparison](docs/hybrid-search.md) and latency plot. Hybrid search, which
+intersects range, text and point indexes, is on by default
+(`SET hybrid_search = off` compares against single-index plans).
 Use `nix run .#benchmark-window-hybrid -- --matrix` to check regional
 totals and measure memory and CPU time across point updates. Pass
 `--selectivity` to compare [nearest matches per region](docs/hybrid-search.md#nearest-matches-per-region)
