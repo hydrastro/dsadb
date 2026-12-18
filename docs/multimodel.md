@@ -64,3 +64,54 @@ failed second-map writes, live reopen, and both indexed-snapshot read
 modes are checked. It also checks that a prepared/cached query does not
 reuse a graph mapping after the definition is replaced, and that role
 policies and SELECT grants still apply.
+
+## One query over every model
+
+`tests/cross_model.py` runs one SQL statement that reads every model
+under one snapshot: places whose text mentions coffee
+(`to_tsvector ... @@ to_tsquery` over a GIN index), within a radius of a
+point (`ST_DWithin`), visited by the people one or two follows away
+(`GRAPH_TABLE ... MATCH ANY -[follows]->{1,2}`, the native breadth-first
+search), as the visits stood at a past moment (`FOR SYSTEM_TIME AS OF`,
+after a later wave of deletes and moves), counted per place and ranked by
+how close each place's embedding is to a query vector (`<->`, top k):
+
+```sql
+WITH friends AS (
+  SELECT DISTINCT f FROM GRAPH_TABLE(social MATCH ANY (a IS person WHERE a.id = ?)
+                                     -[e IS follows]->{1,2}(b IS person) COLUMNS (b.id AS f)) g
+), candidates AS (
+  SELECT id, name, emb <-> CAST(? AS VECTOR(4)) AS dist FROM place
+  WHERE to_tsvector('english', body) @@ to_tsquery('english', ?)
+    AND ST_DWithin(at, ST_GeomFromText(?), ?)
+)
+SELECT c.id, c.name, count(*) AS visits
+FROM candidates c
+JOIN visit FOR SYSTEM_TIME AS OF CAST(? AS TIMESTAMP(6)) v ON v.place = c.id
+JOIN friends ON friends.f = v.person
+GROUP BY c.id, c.name, c.dist
+ORDER BY c.dist, c.id
+LIMIT ?;
+```
+
+The test checks its answers against a model in Python for several
+people, words and limits. With `--report` it times each part alone and
+the whole; 5,000 people, 15,000 follows, 10,000 places and 45,000
+visits (a quarter of them deleted or moved after the moment):
+
+| | median |
+| --- | --- |
+| graph: the people one or two follows away | 0.72 ms |
+| text: the places mentioning coffee (GIN) | 0.03 ms |
+| location: the places within the radius (no spatial index) | 24.0 ms |
+| vector: the 10 nearest embeddings | 12.0 ms |
+| history: the visits as of the moment | 20.8 ms |
+| the whole query | 11.4 ms |
+| ... with an R-tree on the points | 11.1 ms |
+| ... and `SET hybrid_search = on` | 3.06 ms |
+
+The whole costs less than its parts: the text index narrows the places
+first, and the visits as of the moment are read only for those places,
+by the indexes on `visit (place)` and `"visit$history" (place)` (see
+[keys pushed into views, subqueries and history](performance.md#keys-pushed-into-views-subqueries-and-history)).
+

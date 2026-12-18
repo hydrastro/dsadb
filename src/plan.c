@@ -3987,6 +3987,7 @@ static int pushdown_arms(db_stmt_t *q, db_set_t *set, size_t column, db_pushdown
             return q->limit == DB_NONE && !q->offset && !q->limit_parameter && !q->offset_parameter &&
                    !q->percent && pushdown_arms(q, q->compound, column, pd, room);
         /* An arm that cannot take the values reads all its rows. */
+        pd->leaves++;
         if (pd->arm_count < room && pushdown_arm(q, column, &pd->columns[pd->arm_count]))
             pd->arms[pd->arm_count++] = q;
         return 1;

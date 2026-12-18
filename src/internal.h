@@ -2203,6 +2203,7 @@ typedef struct db_pushdown {
     db_expr_t **values;
     db_value_t *bound;
     size_t count, arm_count;
+    size_t leaves;                 /* The query's arms, those that take the values or not. */
     struct db_stmt **arms;
     size_t *columns;               /* The table column each arm reads. */
 } db_pushdown_t;

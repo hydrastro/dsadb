@@ -8674,6 +8674,40 @@ static int keyed_inputs_few(db_stmt_t *s, size_t i)
     return 1;
 }
 
+/* Join i's keyed fill costs less than one whole fill, by the rows known
+ * once the first input is read: a probe of each arm per row before
+ * (every arm taking the key) against reading every arm's rows. The
+ * first input is a derived table, filled by now, or a table read
+ * whole; the joins between probe a key each, as keyed_inputs_few asks. */
+#define KEYED_PROBE_COST 64
+static int keyed_inputs_cheap(db_stmt_t *s, size_t i)
+{
+    db_join_t *join;
+    const db_pushdown_t *pd;
+    size_t j, before, whole;
+    join = (db_join_t *)ds_vec_at(&s->joins, i);
+    pd = join->keyed;
+    if (!pd || !pd->arm_count || pd->leaves != pd->arm_count) return 0;
+    for (j = 0; j < i; j++) {
+        db_join_t *other;
+        other = (db_join_t *)ds_vec_at(&s->joins, j);
+        if (other->derived || other->probe == DB_NONE || other->hash_column != DB_NONE) return 0;
+    }
+    if (s->left_derived) {
+        if (!s->left_derived->ready || !s->left_derived->table) return 0;
+        before = ds_vec_size(&s->left_derived->table->rows);
+    } else if (s->table && !s->table->disk) before = ds_vec_size(&s->table->rows);
+    else return 0;
+    whole = 0;
+    for (j = 0; j < pd->arm_count; j++) {
+        const db_table_t *t;
+        t = pd->arms[j]->table;
+        if (!t || t->disk) return 0;
+        whole += ds_vec_size(&t->rows);
+    }
+    return before <= whole / KEYED_PROBE_COST / pd->arm_count;
+}
+
 static db_status_t execute_statement(db_stmt_t *stmt)
 {
     if (stmt && stmt->point_columns && stmt->binding_types_valid && stmt->vectors &&
@@ -9448,7 +9482,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
             db_join_t *join;
             join = (db_join_t *)ds_vec_at(&stmt->joins, i);
-            join->keyed_active = join->keyed && keyed_inputs_few(stmt, i);
+            join->keyed_active = join->keyed && (keyed_inputs_few(stmt, i) || keyed_inputs_cheap(stmt, i));
             join->keyed_has_last = 0;
             if (join->lateral_refs || join->keyed_active) join->lateral_stale = 1;
             else if (join->derived) {

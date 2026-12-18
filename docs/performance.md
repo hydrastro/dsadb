@@ -840,7 +840,13 @@ order: `FROM orders o JOIN product FOR SYSTEM_TIME AS OF ? AS p ON p.id =
 o.pid WHERE o.id = ?` reads one product's versions, a few microseconds
 over 20,000 products and their history, where it read them all. `EXPLAIN`
 shows `DERIVED ROWS BY JOIN KEY WHEN THE ROWS BEFORE ARE FEW`; with many
-rows before, it reads the table whole once, as before. Only RIGHT and FULL
+rows before, it reads the table whole once, as before. The rows before
+also count as few when they are known once the first input is read (a
+derived table or CTE, filled first, or a table read whole) and are at
+most 1/64 of the joined table's rows per arm, every arm taking the key:
+a probe per arm and row then costs less than one whole read. That is the
+history join of the [cross-model query](multimodel.md#one-query-over-every-model),
+whose candidates come from a text index: 29 ms to 11 ms. Only RIGHT and FULL
 joins are left out, and keys of a fixed width (integers, dates, times,
 booleans).
 Arms of a `UNION ALL` take the values one by one: an arm
