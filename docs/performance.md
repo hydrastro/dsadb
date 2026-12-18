@@ -2,7 +2,7 @@
 
 The settings that trade one cost for another, the structures you can choose, the optimizer, and the measurements.
 
-**On this page:** [Settings: SET, SHOW and RESET of what the engine trades off](#settings-set-show-and-reset-of-what-the-engine-trades-off) · [Choose your structures: DSA's hash maps and ordered views](#choose-your-structures-dsas-hash-maps-and-ordered-views) · [Indexes](#indexes) · [Indexes on expressions, and UNIQUE indexes with WHERE](#indexes-on-expressions-and-unique-indexes-with-where) · [Statistics and the cost-based join order](#statistics-and-the-cost-based-join-order) · [Bitmap OR scans: disjunctions over indexes](#bitmap-or-scans-disjunctions-over-indexes) · [Column mirrors: aggregates a column at a time](#column-mirrors-aggregates-a-column-at-a-time) · [Simple queries at the speed of prepared ones, and stores that compact themselves](#simple-queries-at-the-speed-of-prepared-ones-and-stores-that-compact-themselves) · [Measure memory on your machine](#measure-memory-on-your-machine) · [Grouping wide and computed strings](#grouping-wide-and-computed-strings) · [Measure and interrupt a query](#measure-and-interrupt-a-query) · [Prepared integer point reads](#prepared-integer-point-reads) · [Ordered VALUES and composite predicates](#ordered-values-and-composite-predicates) · [Indexed tuple predicates](#indexed-tuple-predicates) · [Ordered joins](#ordered-joins) · [Streaming groups](#streaming-groups) · [Join filtering and profiling](#join-filtering-and-profiling) · [COUNT(DISTINCT) by radix sort, and sorts of 64-bit keys](#countdistinct-by-radix-sort-and-sorts-of-64-bit-keys) · [Primary key order, faster expressions, computed join keys](#primary-key-order-faster-expressions-computed-join-keys) · [Filtered scans, and subqueries in WHERE](#filtered-scans-and-subqueries-in-where) · [Joins written in WHERE, and repeated correlated subqueries](#joins-written-in-where-and-repeated-correlated-subqueries) · [Run the benchmarks on NixOS](#run-the-benchmarks-on-nixos) · [The complete benchmark](#the-complete-benchmark) · [Benchmark indexed subqueries](#benchmark-indexed-subqueries) · [Latency against SQLite, PostgreSQL and MariaDB](#latency-against-sqlite-postgresql-and-mariadb) · [Latency: the Python module, fast filters and cached page blocks](#latency-the-python-module-fast-filters-and-cached-page-blocks) · [Benchmark results](#benchmark-results)
+**On this page:** [Settings: SET, SHOW and RESET of what the engine trades off](#settings-set-show-and-reset-of-what-the-engine-trades-off) · [Choose your structures: DSA's hash maps and ordered views](#choose-your-structures-dsas-hash-maps-and-ordered-views) · [Indexes](#indexes) · [Indexes on expressions, and UNIQUE indexes with WHERE](#indexes-on-expressions-and-unique-indexes-with-where) · [Statistics and the cost-based join order](#statistics-and-the-cost-based-join-order) · [Bitmap OR scans: disjunctions over indexes](#bitmap-or-scans-disjunctions-over-indexes) · [Column mirrors: aggregates a column at a time](#column-mirrors-aggregates-a-column-at-a-time) · [Simple queries at the speed of prepared ones, and stores that compact themselves](#simple-queries-at-the-speed-of-prepared-ones-and-stores-that-compact-themselves) · [Measure memory on your machine](#measure-memory-on-your-machine) · [Grouping wide and computed strings](#grouping-wide-and-computed-strings) · [Measure and interrupt a query](#measure-and-interrupt-a-query) · [Prepared integer point reads](#prepared-integer-point-reads) · [Ordered VALUES and composite predicates](#ordered-values-and-composite-predicates) · [Indexed tuple predicates](#indexed-tuple-predicates) · [Ordered joins](#ordered-joins) · [Streaming groups](#streaming-groups) · [Join filtering and profiling](#join-filtering-and-profiling) · [COUNT(DISTINCT) by radix sort, and sorts of 64-bit keys](#countdistinct-by-radix-sort-and-sorts-of-64-bit-keys) · [Primary key order, faster expressions, computed join keys](#primary-key-order-faster-expressions-computed-join-keys) · [Filtered scans, and subqueries in WHERE](#filtered-scans-and-subqueries-in-where) · [Keys pushed into views, subqueries and history](#keys-pushed-into-views-subqueries-and-history) · [Joins written in WHERE, and repeated correlated subqueries](#joins-written-in-where-and-repeated-correlated-subqueries) · [Run the benchmarks on NixOS](#run-the-benchmarks-on-nixos) · [The complete benchmark](#the-complete-benchmark) · [Benchmark indexed subqueries](#benchmark-indexed-subqueries) · [Latency against SQLite, PostgreSQL and MariaDB](#latency-against-sqlite-postgresql-and-mariadb) · [Latency: the Python module, fast filters and cached page blocks](#latency-the-python-module-fast-filters-and-cached-page-blocks) · [Benchmark results](#benchmark-results)
 
 The sections below were written as each feature landed. Measurements name the machine and, in parentheses, the release they were taken on.
 
@@ -664,6 +664,40 @@ tests/scans.py compares random predicates, joins, aggregates and
 subqueries over tables with NULLs, deleted and updated rows and INTEGER
 extremes with SQLite.
 
+## Keys pushed into views, subqueries and history
+
+```sql
+CREATE VIEW cheap AS SELECT id, code, price FROM item WHERE price < 50;
+SELECT * FROM cheap WHERE id = ?;
+SELECT * FROM (SELECT id, grp FROM item UNION ALL SELECT id, grp FROM note) d WHERE d.id IN (?, ?);
+CREATE INDEX account_versions ON "account$history" (id);
+SELECT balance FROM account FOR SYSTEM_TIME AS OF ? WHERE id = ?;
+```
+
+A view, a subquery in FROM and `FOR SYSTEM_TIME` are derived tables:
+their rows are computed before the outer query reads them. When the
+outer WHERE has a conjunct `col = value` or `col IN (values)` with
+literals or parameters, the values go to each arm of the derived query
+that reads `col` unchanged from its table under the table's primary key
+or an ordered index on that column, and that arm reads only the rows
+holding a value. Arms of a `UNION ALL` take the values one by one: an arm
+without such a key or index reads all its rows, the others still narrow.
+Grouping, DISTINCT, LIMIT, sampling, other set operations and computed
+columns keep the derived query whole. Every arm keeps its own WHERE and
+the outer query keeps the conjunct, so the answer is the one a full read
+gives. `EXPLAIN` shows `WHERE KEY PUSHED INTO DERIVED ROWS`.
+
+Over 100,000 rows, `SELECT * FROM cheap WHERE id = ?` went from about 8 ms
+to 0.02 ms and the `UNION ALL` above from 34 ms to 0.05 ms. A history
+table takes ordinary (non-unique) indexes, which the engine keeps as it
+adds versions; with one on the key, a point read `AS OF` a time over
+200,000 versions went from 77 ms to 0.05 ms. tests/pushdown.py compares
+random views, subqueries, unions and histories with the same queries
+written so that nothing is pushed, in and out of transactions, under a
+row policy and with prepared statements, and tests/snapshot_pushdown.py
+does the same across two sessions while one changes keys and indexed
+values under the other's snapshot.
+
 ## Joins written in WHERE, and repeated correlated subqueries
 
 ```sql
@@ -787,6 +821,9 @@ db.executemany("INSERT INTO t VALUES (?, ?)", rows); db.changes
 
 `dsadb` is a CPython extension: one C call binds, executes and collects a
 statement, and prepared statements are cached by SQL text (256 of them).
+Cached statements keep their result buffers; when a statement runs out of
+the memory budget outside an explicit transaction, the module lets the
+cache go and tries the statement once more.
 Parameters map None, bool, int (BIGINT beyond 32 bits), float, str,
 bytes, Decimal, date, time and datetime; results come back as int, bool,
 str, Decimal (DECIMAL), int (BIGINT), float (DOUBLE PRECISION), and text

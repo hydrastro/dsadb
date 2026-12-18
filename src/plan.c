@@ -2743,6 +2743,8 @@ static int distance_order(const db_stmt_t *s)
     return db_leaf_distance(p);
 }
 
+#define PUSHED_PLAN " | WHERE KEY PUSHED INTO DERIVED ROWS"
+
 static db_status_t describe_plan(db_stmt_t *s)
 {
     const char *access, *group, *distinct, *sort, *window;
@@ -2894,10 +2896,12 @@ static db_status_t describe_plan(db_stmt_t *s)
         n += strlen(" | MATCH_RECOGNIZE  []") +
              strlen(source->arm_label ? source->arm_label : source->call_arguments ? "" : source->table->name) +
              strlen(source->query->plan);
+    if (s->pushdown) n += strlen(PUSHED_PLAN);
     s->plan = (char *)db_arena_alloc(s, n);
     if (!s->plan) return db_alloc_error(s->db);
     strcpy(s->plan, access);
     if (s->join_order_note) strcat(s->plan, s->join_order_note);
+    if (s->pushdown) strcat(s->plan, PUSHED_PLAN);
     for (source = s->sources; source; source = source->next) {
         strcat(s->plan, source->arm_label ? " | " : source->call_arguments ? " | ARGUMENTS" :
                         source->query->function_name ? " | CALL " :
@@ -3915,6 +3919,111 @@ static int hybrid_input(db_stmt_t *s)
             !window_distance(s, input)) return 0;
     }
     return 1;
+}
+
+/* An arm of a derived query that can read only the rows whose column
+ * `column` holds a pushed value: a plain scan of one resident table, no
+ * grouping, ordering limit, sampling or other access, whose output column
+ * is the table's column as stored, under its key or an ordered index. */
+static int pushdown_arm(const db_stmt_t *a, size_t column, size_t *out)
+{
+    const db_projection_t *proj;
+    db_index_t *ix;
+    size_t c, i;
+    if (a->kind != ST_SELECT || !a->table || a->left_derived || a->table->disk || a->info || a->compound ||
+        ds_vec_size(&a->joins) || a->grouped || a->windowed || a->distinct || a->limit != DB_NONE ||
+        a->offset || a->limit_parameter || a->offset_parameter || a->percent || a->series || a->values_query ||
+        a->point_columns || a->uses_sample || a->sample_filter || a->lookup || a->lookup_row_id ||
+        a->probe_list || a->probe_query || a->key_range || a->lower_id || a->upper_id || a->range_index ||
+        a->order_index || a->spatial_index || a->auto_value || a->left_programs || a->recursive_refs ||
+        column >= ds_vec_size(&a->projections)) return 0;
+    proj = (const db_projection_t *)ds_vec_at((ds_vec_t *)&a->projections, column);
+    if (!proj->expr || proj->expr->op != OP_COLUMN || proj->window) return 0;
+    c = proj->expr->index;
+    if (c >= a->left_width || !view_column(a, c)) return 0;
+    *out = c;
+    if (a->table->primary == c) return 1;
+    for (i = 0; i < ds_vec_size(&a->table->indexes); i++) {
+        ix = *(db_index_t **)ds_vec_at((ds_vec_t *)&a->table->indexes, i);
+        if (ix->count && ix->columns[0] == c && ordered_index(ix)) return 1;
+    }
+    return 0;
+}
+
+/* The arms of a derived query that a pushed value reaches: the query, or
+ * the inputs of its UNION ALL that can take it. 0 for another set
+ * operation or a limit over the union. */
+static int pushdown_arms(db_stmt_t *q, db_set_t *set, size_t column, db_pushdown_t *pd, size_t room)
+{
+    if (!set) {
+        if (q->compound)
+            return q->limit == DB_NONE && !q->offset && !q->limit_parameter && !q->offset_parameter &&
+                   !q->percent && pushdown_arms(q, q->compound, column, pd, room);
+        /* An arm that cannot take the values reads all its rows. */
+        if (pd->arm_count < room && pushdown_arm(q, column, &pd->columns[pd->arm_count]))
+            pd->arms[pd->arm_count++] = q;
+        return 1;
+    }
+    if (set->op == SET_INPUT) return pushdown_arms(set->input, NULL, column, pd, room);
+    if (set->op != SET_UNION || !set->all || set->left_map || set->right_map) return 0;
+    return pushdown_arms(q, set->left, column, pd, room) && pushdown_arms(q, set->right, column, pd, room);
+}
+
+/* The first top-level conjunct col = value or col IN (values) on a column
+ * of the FROM derived table. */
+static db_expr_t *pushdown_conjunct(db_stmt_t *s, db_expr_t *expr, size_t *column)
+{
+    db_expr_t *found, *arg, *col, *value;
+    if (!expr) return NULL;
+    if (expr->op == OP_AND) {
+        found = pushdown_conjunct(s, expr->left, column);
+        return found ? found : pushdown_conjunct(s, expr->right, column);
+    }
+    if (expr->op == OP_EQ && expr->left && expr->right) {
+        col = expr->left->op == OP_COLUMN ? expr->left : expr->right;
+        value = col == expr->left ? expr->right : expr->left;
+        if (col->op != OP_COLUMN || col->index >= s->left_width || !is_bound_value(value)) return NULL;
+        *column = col->index;
+        return expr;
+    }
+    if (expr->op == OP_IN && expr->left && expr->left->op == OP_COLUMN && expr->left->index < s->left_width &&
+        expr->left->next) {
+        for (arg = expr->left->next; arg; arg = arg->next) if (!is_bound_value(arg)) return NULL;
+        *column = expr->left->index;
+        return expr;
+    }
+    return NULL;
+}
+
+#define PUSHDOWN_ARMS 64
+
+static db_status_t plan_pushdown(db_stmt_t *s)
+{
+    db_pushdown_t *pd;
+    db_derived_t *d;
+    db_expr_t *conjunct, *arg;
+    size_t column, i;
+    d = s->left_derived;
+    if (s->kind != ST_SELECT || !d || !d->query || d->recursive || d->match || d->file || d->call ||
+        s->left_programs) return DB_OK;
+    conjunct = pushdown_conjunct(s, s->where, &column);
+    if (!conjunct) return DB_OK;
+    pd = (db_pushdown_t *)db_arena_alloc(s, sizeof(*pd));
+    if (!pd) return db_alloc_error(s->db);
+    memset(pd, 0, sizeof(*pd));
+    pd->arms = (db_stmt_t **)db_arena_alloc(s, PUSHDOWN_ARMS * sizeof(*pd->arms));
+    pd->columns = (size_t *)db_arena_alloc(s, PUSHDOWN_ARMS * sizeof(*pd->columns));
+    if (!pd->arms || !pd->columns) return db_alloc_error(s->db);
+    if (!pushdown_arms(d->query, NULL, column, pd, PUSHDOWN_ARMS) || !pd->arm_count) return DB_OK;
+    if (conjunct->op == OP_EQ) pd->count = 1;
+    else for (arg = conjunct->left->next; arg; arg = arg->next) pd->count++;
+    pd->values = (db_expr_t **)db_arena_alloc(s, pd->count * sizeof(*pd->values));
+    pd->bound = (db_value_t *)db_arena_alloc(s, pd->count * sizeof(*pd->bound));
+    if (!pd->values || !pd->bound) return db_alloc_error(s->db);
+    if (conjunct->op == OP_EQ) pd->values[0] = conjunct->left->op == OP_COLUMN ? conjunct->right : conjunct->left;
+    else for (arg = conjunct->left->next, i = 0; arg; arg = arg->next) pd->values[i++] = arg;
+    s->pushdown = pd;
+    return DB_OK;
 }
 
 /* An IN (subquery) on the key supplies the candidate rows; with
@@ -5478,6 +5587,7 @@ db_status_t db_compile(db_stmt_t *s)
         if (status != DB_OK) return status;
     }
     status = bind_predicate(s, s->where, &s->predicate, 0, 0);
+    if (status == DB_OK) status = plan_pushdown(s);
     /* Compiled, its operators compare with an index's expression: those
      * a stored column holds are read from it, and it is compiled again. */
     if (status == DB_OK && s->predicate && s->table && !s->table->disk && !s->left_derived && !s->series &&

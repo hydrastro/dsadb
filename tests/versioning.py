@@ -426,11 +426,18 @@ def fixed(library):
                 'UPDATE "account$history" SET balance = 0', 'DELETE FROM "account$history"',
                 'TRUNCATE TABLE "account$history"', 'DROP TABLE "account$history"',
                 'ALTER TABLE "account$history" ADD COLUMN x INTEGER',
-                'CREATE INDEX hx ON "account$history" (id)',
                 'ALTER TABLE "account$history" RENAME TO free',
                 'ALTER TABLE plain RENAME TO "plain$history"',
                 'CREATE VIEW "v$history" AS SELECT 1 AS one']:
         case(sql, "names ending in $history")
+    # It takes ordinary indexes, which find a key's versions.
+    case('CREATE UNIQUE INDEX hx ON "account$history" (id)', "indexes are not unique")
+    case('CREATE INDEX hx ON "account$history" (id)', [])
+    for key in (1, 2, 3, 9):
+        want = e.run('SELECT id, balance, row_start FROM account FOR SYSTEM_TIME ALL WHERE (id = %d) IS TRUE ORDER BY 3' % key)
+        assert isinstance(want, list) and (want or key == 9), (key, want)
+        case('SELECT id, balance, row_start FROM account FOR SYSTEM_TIME ALL WHERE id = %d ORDER BY 3' % key, want)
+    case('DROP INDEX hx', [])
     for sql in ["ALTER TABLE account ADD COLUMN x INTEGER", "ALTER TABLE account DROP COLUMN owner",
                 "ALTER TABLE account ALTER COLUMN owner SET DEFAULT 'x'", "ALTER TABLE account RENAME COLUMN owner TO who",
                 "TRUNCATE TABLE account"]:

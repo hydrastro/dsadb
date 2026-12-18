@@ -5676,6 +5676,12 @@ static db_status_t versioning_rules(db_stmt_t *stmt, db_table_t **history)
     const char *key;
     db = stmt->db;
     *history = NULL;
+    /* A history takes ordinary indexes, which the engine keeps with it. */
+    if (stmt->kind == ST_CREATE_INDEX && stmt->table_name && db_history_name(stmt->table_name)) {
+        if (stmt->index_unique)
+            return db_fail(db, DB_CONSTRAINT, 0, "a history keeps every version of a key: its indexes are not unique");
+        return DB_OK;
+    }
     if ((stmt->table_name && db_history_name(stmt->table_name)) ||
         (stmt->kind == ST_RENAME_TABLE && stmt->new_name && db_history_name(stmt->new_name)))
         return db_fail(db, DB_CONSTRAINT, 0, "names ending in $history belong to the histories of system-versioned tables");
@@ -8399,6 +8405,101 @@ static db_status_t start_search_access(db_stmt_t *s, int *taken)
     return spatial_access(s, taken, &probe, 0);
 }
 
+/* A derived query's arm given pushed values (db_pushdown_t): the rows
+ * that hold one, from the table's key or an ordered index on the column,
+ * as candidates in slot order; every one still meets the arm's WHERE.
+ * Values of another type than a key's, or that an index cannot compare,
+ * leave the scan whole. */
+static db_status_t pushed_access(db_stmt_t *s, int *taken)
+{
+    db_table_t *t;
+    db_index_t *ix;
+    const db_column_t *col;
+    const db_value_t *v;
+    size_t i, j, n, k, first, end, slot, live;
+    if (s->pushed_active) {
+        s->range_active = s->probe_exact = 0;
+        s->probe_count = 0;
+        s->pushed_active = 0;
+    }
+    t = s->table;
+    if (!s->pushed_count || !t || t->disk) return DB_OK;
+    live = ds_vec_size(&t->rows) - t->holes;
+    col = (const db_column_t *)ds_vec_at(&t->columns, s->pushed_column);
+    n = 0;
+    if (t->primary == s->pushed_column) {
+        for (i = 0; i < s->pushed_count; i++)
+            if (s->pushed_values[i].type != DB_NULL && (s->pushed_values[i].type != col->type ||
+                (s->pushed_values[i].type == DB_TEXT && s->pushed_values[i].zone))) return DB_OK;
+        if (s->index_capacity < s->pushed_count) {
+            size_t *grown;
+            grown = (size_t *)db_alloc(s->db, s->pushed_count * sizeof(size_t));
+            if (!grown) { db_clear_error(s->db); return DB_OK; }
+            db_free(s->db, s->index_slots);
+            s->index_slots = grown;
+            s->index_capacity = s->pushed_count;
+        }
+        for (i = 0; i < s->pushed_count; i++) {
+            slot = probe_slot(s, &s->pushed_values[i]);
+            if (slot != DB_NONE) s->index_slots[n++] = slot;
+        }
+    } else {
+        for (ix = NULL, j = 0; j < ds_vec_size(&t->indexes); j++) {
+            ix = *(db_index_t **)ds_vec_at(&t->indexes, j);
+            if (ix->count && ix->columns[0] == s->pushed_column && DB_MAP_KIND(ix->options.order) != DB_ORDER_NONE)
+                break;
+            ix = NULL;
+        }
+        if (!ix) return DB_OK;
+        for (i = 0; i < s->pushed_count; i++)
+            if (!view_bound(t, s->pushed_column, &s->pushed_values[i])) return DB_OK;
+        if (db_index_order_ready(s->db, t, ix) != DB_OK) {
+            db_clear_error(s->db);
+            return DB_OK;
+        }
+        for (i = 0; i < s->pushed_count; i++) {
+            v = &s->pushed_values[i];
+            if (v->type == DB_NULL) continue;
+            first = db_index_order_find(ix, v, 0, 0);
+            end = db_index_order_find(ix, v, 0, 1);
+            if (n + (end - first) > live / 2 + 16) return DB_OK;
+            if (db_index_order_slots(s->db, t, ix, first, end, &s->index_slots, &s->index_capacity, &n) != DB_OK) {
+                db_clear_error(s->db);
+                return DB_OK;
+            }
+        }
+    }
+    sort_slots(s->db, s->index_slots, n);
+    for (i = k = 0; i < n; i++)
+        if (!k || s->index_slots[k - 1] != s->index_slots[i]) s->index_slots[k++] = s->index_slots[i];
+    s->probe_slots = s->index_slots;
+    s->probe_count = k;
+    s->range_active = 1;
+    s->probe_exact = 0;
+    s->pushed_active = 1;
+    if (s->profile) {
+        s->profile->access = "pushed key";
+        s->profile->candidates = k;
+    }
+    *taken = 1;
+    return DB_OK;
+}
+
+/* The values WHERE fixes for the FROM derived table's column, handed to
+ * its arms for this materialization (clear: taken back). */
+static void push_values(db_stmt_t *s, int clear)
+{
+    db_pushdown_t *pd;
+    size_t i;
+    pd = s->pushdown;
+    for (i = 0; !clear && i < pd->count; i++) pd->bound[i] = bound_value(s, pd->values[i]);
+    for (i = 0; i < pd->arm_count; i++) {
+        pd->arms[i]->pushed_values = clear ? NULL : pd->bound;
+        pd->arms[i]->pushed_count = clear ? 0 : pd->count;
+        pd->arms[i]->pushed_column = pd->columns[i];
+    }
+}
+
 static db_status_t execute_statement(db_stmt_t *stmt)
 {
     if (stmt && stmt->point_columns && stmt->binding_types_valid && stmt->vectors &&
@@ -9161,7 +9262,9 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     if (status != DB_OK) goto failed;
     if (!stmt->explain_only) {
         if (stmt->left_derived) {
+            if (stmt->pushdown) push_values(stmt, 0);
             status = stmt->left_programs ? enclosed_source(stmt) : materialize_source(stmt, stmt->left_derived, 0);
+            if (stmt->pushdown) push_values(stmt, 1);
             if (status != DB_OK) goto failed;
         }
         if (stmt->info) {
@@ -9195,6 +9298,10 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     indexed = 0;
     if ((stmt->range_index || stmt->order_index || stmt->spatial_index) && !stmt->explain_only) {
         status = start_search_access(stmt, &indexed);
+        if (status != DB_OK) goto failed;
+    }
+    if (!indexed && (stmt->pushed_count || stmt->pushed_active) && !stmt->explain_only) {
+        status = pushed_access(stmt, &indexed);
         if (status != DB_OK) goto failed;
     }
     /* ORDER BY the primary key alone is then the order rows arrive in. */

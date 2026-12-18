@@ -375,6 +375,18 @@ static PyObject *cell(const db_vector_t *v, size_t r)
     }
 }
 
+/* The memory budget ran out while other statements sat in the cache,
+ * holding their result buffers: outside an explicit transaction, where a
+ * failed statement leaves nothing behind, the cache is let go and the
+ * statement tried once more. */
+static int budget_spent(Connection *c, db_status_t status)
+{
+    const db_error_t *e;
+    if (status != DB_LIMIT || db_in_transaction(c->db) || PyDict_GET_SIZE(c->cache) < 2) return 0;
+    e = db_last_error(c->db);
+    return e && !strcmp(e->sqlstate, "53200");
+}
+
 static db_stmt_t *statement(Connection *c, PyObject *sql)
 {
     PyObject *capsule;
@@ -387,6 +399,10 @@ static db_stmt_t *statement(Connection *c, PyObject *sql)
     text = PyUnicode_AsUTF8(sql);
     if (!text) return NULL;
     status = db_prepare(c->db, text, &stmt);
+    if (status != DB_OK && budget_spent(c, status)) {
+        clear_cache(c);
+        status = db_prepare(c->db, text, &stmt);
+    }
     if (status != DB_OK) { raise_status(c->db, status); return NULL; }
     db_raw_doubles(stmt, 1);
     capsule = PyCapsule_New(stmt, "dsadb.stmt", finalize_capsule);
@@ -509,7 +525,10 @@ static PyObject *run(Connection *c, db_stmt_t *stmt, PyObject *params, int colle
     status = db_execute(stmt);
     if (status != DB_OK) {
         db_reset(stmt);
-        if (retry && stale(c->db, status)) { *retry = 1; return NULL; }
+        if (retry && (stale(c->db, status) || budget_spent(c, status))) {
+            *retry = budget_spent(c, status) ? 2 : 1;
+            return NULL;
+        }
         return raise_failure(c, status);
     }
     c->changes = db_changes(stmt);
@@ -593,7 +612,8 @@ static PyObject *run_cached(Connection *c, PyObject *sql, PyObject *params, int 
     retry = 0;
     result = run(c, stmt, params, collect, &retry);
     if (!retry) return result;
-    if (PyDict_DelItem(c->cache, sql) < 0) return NULL;
+    if (retry == 2) clear_cache(c);
+    else if (PyDict_DelItem(c->cache, sql) < 0) return NULL;
     stmt = statement(c, sql);
     return stmt ? run(c, stmt, params, collect, NULL) : NULL;
 }

@@ -2138,6 +2138,19 @@ typedef enum db_set_op {
     SET_INPUT, SET_UNION, SET_INTERSECT, SET_EXCEPT
 } db_set_op_t;
 
+/* WHERE col = value, or col IN (values), on a column of the statement's
+ * FROM derived table, its values fixed for one execution: they go to each
+ * arm of the derived query, which reads the column straight from its
+ * table, so that the arm reads only rows holding one of them (db.c,
+ * pushed_access). The arms keep their predicates, WHERE its conjunct. */
+typedef struct db_pushdown {
+    db_expr_t **values;
+    db_value_t *bound;
+    size_t count, arm_count;
+    struct db_stmt **arms;
+    size_t *columns;               /* The table column each arm reads. */
+} db_pushdown_t;
+
 typedef struct db_set {
     db_set_op_t op;
     int all;
@@ -2580,6 +2593,13 @@ struct db_stmt {
     db_unique_t *unique_probe;     /* or this UNIQUE map's. */
     db_expr_t **index_keys;        /* The equal values, in key column order. */
     size_t *index_slots, index_capacity;
+    /* A derived query's arm: the values its enclosing statement pushed
+     * for one materialization (db_pushdown_t), and whether they chose the
+     * last execution's rows. */
+    const db_value_t *pushed_values;
+    size_t pushed_count, pushed_column;
+    int pushed_active;
+    db_pushdown_t *pushdown;
     /* A bitmap OR (plan.c, db.c): WHERE's disjunction over indexed
      * columns, each term's rows from its index, their union read in slot
      * order with the WHERE checked again. */

@@ -240,6 +240,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/snapshots.py $(abspath $(BUILD_DIR)/libdsadb.so) 30
 	$(PYTHON) tests/snapshot_fk.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/snapshot_search.py $(abspath $(BUILD_DIR)/libdsadb.so)
+	$(PYTHON) tests/snapshot_pushdown.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/serializable.py $(abspath $(BUILD_DIR)/libdsadb.so) 20
 	$(PYTHON) tests/row_locks.py $(abspath $(BUILD_DIR)/libdsadb.so) 20
 	$(PYTHON) tests/advisory_locks.py $(abspath $(BUILD_DIR)/libdsadb.so) 20
@@ -283,6 +284,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/hybrid/nearby.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/hybrid/analytics.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/candidates.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/pushdown.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/copy_files.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/mysql_compat.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/fts.py $(abspath $(PYTHON_MODULE))
@@ -551,6 +553,7 @@ test-hybrid: test-window-hybrid test-hybrid-reference test-hybrid-indexes $(PYTH
 	$(PYTHON) tests/hybrid/analytics.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/snapshot_fk.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/snapshot_search.py $(abspath $(BUILD_DIR)/libdsadb.so)
+	$(PYTHON) tests/snapshot_pushdown.py $(abspath $(BUILD_DIR)/libdsadb.so)
 
 bench-hybrid: $(PYTHON_MODULE)
 	$(PYTHON) bench/hybrid.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)
