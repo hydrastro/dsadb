@@ -688,6 +688,20 @@ derived table's own ON when it joins as the inner or optional side, where
 they hold in every row kept; text columns are not linked this way, since a
 collation can equate different strings. Over 100,000 products that join
 went from 21 ms to a few microseconds.
+
+When no value is fixed but an equality ties the joined derived table to
+a column of an earlier input, and the rows before it are few (the first
+input read by its key or a list of keys, and every join before it
+probing a key), the derived table is filled once per value it meets with
+that value pushed into its arms, as LATERAL would, instead of once whole;
+a value repeated in a row is reused. This is the history join of an
+order: `FROM orders o JOIN product FOR SYSTEM_TIME AS OF ? AS p ON p.id =
+o.pid WHERE o.id = ?` reads one product's versions, a few microseconds
+over 20,000 products and their history, where it read them all. `EXPLAIN`
+shows `DERIVED ROWS BY JOIN KEY WHEN THE ROWS BEFORE ARE FEW`; with many
+rows before, it reads the table whole once, as before. Only RIGHT and FULL
+joins are left out, and keys of a fixed width (integers, dates, times,
+booleans).
 Arms of a `UNION ALL` take the values one by one: an arm
 without such a key or index reads all its rows, the others still narrow.
 Grouping, DISTINCT, LIMIT, sampling, other set operations and computed

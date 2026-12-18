@@ -138,6 +138,8 @@ static db_status_t general_heads(db_stmt_t *s, db_join_hash_t *hash)
     return DB_OK;
 }
 
+void db_drop_join_hash(db_t *db, db_join_t *join) { drop_join_hash(db, join); }
+
 void db_drop_join_hashes(db_stmt_t *s)
 {
     size_t i;
@@ -810,8 +812,9 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
         row = NULL;
         if ((join->kind == JOIN_INNER || join->kind == JOIN_CROSS) && s->join_depth == DB_VSIZE(&s->joins) &&
             join->probe == DB_NONE && !join->hash && (join->hash_column == DB_NONE || join->scan_only) &&
-            !join->lateral_refs && !join->computed && !join->natural && !join->using_columns &&
-            !join->output_filters && !join->table->disk && !join->paged_rows && !join->extended) {
+            !join->lateral_refs && !join->keyed_active && !join->computed && !join->natural &&
+            !join->using_columns && !join->output_filters && !join->table->disk && !join->paged_rows &&
+            !join->extended) {
             /* The last join scans a resident table: a tight loop over its
              * rows, applying the ON condition and, when nothing else runs
              * between rows, the WHERE. */
@@ -853,6 +856,10 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
         }
         if (join->lateral_stale && join->lateral_refs) {
             status = db_lateral_source(s, join);
+            if (status != DB_OK) return status;
+            join->lateral_stale = 0;
+        } else if (join->lateral_stale && join->keyed_active) {
+            status = db_keyed_source(s, join);
             if (status != DB_OK) return status;
             join->lateral_stale = 0;
         }

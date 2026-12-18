@@ -14,6 +14,13 @@ QUERIES = [
     "SELECT * FROM (SELECT id, grp FROM item UNION ALL SELECT id, grp FROM note) d WHERE %s ORDER BY 1, 2",
     "SELECT id, grp FROM item FOR SYSTEM_TIME ALL AS d WHERE %s ORDER BY 1, 2",
 ]
+# The first input read by keys: the joined table is filled per key.
+KEYED = [
+    "SELECT o.id, d.id, d.price FROM item o LEFT JOIN cheap d ON d.id = o.grp WHERE %s ORDER BY 1, 2",
+    "SELECT o.id, d.id FROM item o JOIN (SELECT id, grp FROM item UNION ALL SELECT id, grp FROM note) d "
+    "ON d.id = o.grp WHERE %s ORDER BY 1, 2",
+    "SELECT o.id, d.grp FROM item o LEFT JOIN item FOR SYSTEM_TIME ALL AS d ON d.id = o.grp WHERE %s ORDER BY 1, 2",
+]
 CONDITIONS = ["d.id = 7", "d.id IN (7, 1007, 9, 300)", "d.grp = 2", "d.grp IN (2, 5)"]
 
 
@@ -25,6 +32,9 @@ def exercise(engine, live, isolation):
     def verify(who, label):
         for q in QUERIES:
             for cond in CONDITIONS:
+                check(r.q(who, q % cond), r.q(who, q % ('(%s) IS TRUE' % cond)), (isolation, label, q, cond))
+        for q in KEYED:
+            for cond in ("o.id IN (2, 5, 7, 300, 1007)", "o.id = 5", "o.id IN (300, 300, 4)"):
                 check(r.q(who, q % cond), r.q(who, q % ('(%s) IS TRUE' % cond)), (isolation, label, q, cond))
 
     r.q(b, """CREATE TABLE item (id INTEGER PRIMARY KEY, grp INTEGER, price INTEGER,

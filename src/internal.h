@@ -1461,6 +1461,14 @@ typedef struct db_join {
      * references are evaluated on each new joined prefix, re-running the
      * query when they change. */
     db_expr_t *lateral_refs;
+    /* An equality ties a column of this derived table to keyed_column of
+     * an earlier input: when the rows before are few, the table is filled
+     * for each new value of that column with it pushed into its arms
+     * (db.c, keyed_source), not once whole. */
+    struct db_pushdown *keyed;
+    size_t keyed_column;
+    int keyed_active, keyed_has_last;
+    db_value_t keyed_last;
     db_program_t **lateral;
     int lateral_stale;
     int enclosing;                 /* Not LATERAL: its references skip this FROM clause. */
@@ -2931,6 +2939,8 @@ db_status_t db_distinct_add(db_stmt_t *s, db_aggregate_t *agg, const db_value_t 
 db_status_t db_distinct_finish(db_stmt_t *s, db_value_t *state);
 void db_distinct_close(db_stmt_t *s, db_aggregate_t *agg);
 db_status_t db_lateral_source(db_stmt_t *s, db_join_t *join);
+db_status_t db_keyed_source(db_stmt_t *s, db_join_t *join);
+void db_drop_join_hash(db_t *db, db_join_t *join);
 db_status_t db_similar_substring(db_t *db, const db_text_t *text, const db_text_t *pattern, int escape,
                                  size_t offset, db_value_t *out);
 db_status_t db_similar(db_t *db, const db_text_t *text, const db_text_t *pattern, int escape,

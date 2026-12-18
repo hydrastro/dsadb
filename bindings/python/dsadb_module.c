@@ -586,8 +586,12 @@ static PyObject *run(Connection *c, db_stmt_t *stmt, PyObject *params, int colle
         }
     }
     if (status != DB_DONE) {
+        int spent;
+        /* No row has reached the caller: the statement may start over. */
+        spent = retry && budget_spent(c, status);
         Py_XDECREF(rows);
         db_reset(stmt);
+        if (spent) { *retry = 2; return NULL; }
         return raise_failure(c, status);
     }
     db_search_stats(stmt, &c->search);

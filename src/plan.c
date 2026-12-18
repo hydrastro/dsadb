@@ -2755,6 +2755,7 @@ static int distance_order(const db_stmt_t *s)
 
 #define PUSHED_PLAN " | WHERE KEY PUSHED INTO DERIVED ROWS"
 #define TIME_PLAN " | HISTORY ROWS BY ROW END INDEX"
+#define KEYED_PLAN " | DERIVED ROWS BY JOIN KEY WHEN THE ROWS BEFORE ARE FEW"
 
 static db_status_t describe_plan(db_stmt_t *s)
 {
@@ -2763,7 +2764,7 @@ static db_status_t describe_plan(db_stmt_t *s)
     db_derived_t *source;
     db_join_t *join;
     size_t i, n;
-    int adaptive_top_n;
+    int adaptive_top_n, keyed;
     access = s->compound ? "SET QUERY" : s->values_query ? "VALUES" : s->insert_source ? "INSERT SELECT" : s->kind == ST_INSERT ? "INSERT VALUES" :
              s->info ? "SCAN INFORMATION_SCHEMA" : s->table && s->table->disk ? "PAGE SCAN" : s->series ? "GENERATE SERIES" : s->lookup_row_id ? "SEARCH USING ROW ID" :
              s->probe_list ? "PRIMARY KEY MULTI-PROBE" : s->lookup ? "SEARCH USING INTEGER PRIMARY KEY" :
@@ -2908,11 +2909,15 @@ static db_status_t describe_plan(db_stmt_t *s)
              strlen(source->arm_label ? source->arm_label : source->call_arguments ? "" : source->table->name) +
              strlen(source->query->plan) + (source->time_arm ? strlen(TIME_PLAN) : 0);
     if (s->pushdown) n += strlen(PUSHED_PLAN);
+    for (i = keyed = 0; i < ds_vec_size(&s->joins); i++)
+        if (((db_join_t *)ds_vec_at(&s->joins, i))->keyed) keyed = 1;
+    if (keyed) n += strlen(KEYED_PLAN);
     s->plan = (char *)db_arena_alloc(s, n);
     if (!s->plan) return db_alloc_error(s->db);
     strcpy(s->plan, access);
     if (s->join_order_note) strcat(s->plan, s->join_order_note);
     if (s->pushdown) strcat(s->plan, PUSHED_PLAN);
+    if (keyed) strcat(s->plan, KEYED_PLAN);
     for (source = s->sources; source; source = source->next) {
         strcat(s->plan, source->arm_label ? " | " : source->call_arguments ? " | ARGUMENTS" :
                         source->query->function_name ? " | CALL " :
@@ -4112,6 +4117,41 @@ static db_status_t plan_pushdown_one(db_stmt_t *s, db_derived_t *d, const db_joi
     return DB_OK;
 }
 
+/* A joined derived table tied by an equality to a column of an earlier
+ * input: the arms that can be read by that column's values, should the
+ * rows before it be few when the statement runs. */
+static db_status_t plan_keyed(db_stmt_t *s, db_join_t *join)
+{
+    db_pushdown_t *pd;
+    db_expr_t *sources[33];
+    size_t n, i, lo, hi, inside, outside;
+    int type;
+    lo = join->start;
+    hi = join->start + join->width;
+    n = pushdown_sources(s, join, sources);
+    for (i = 0; i < n; i++) {
+        if (!pushdown_link(sources[i], lo, hi, &inside, &outside) || outside >= lo) continue;
+        /* Values of a fixed width, kept from one row to the next. */
+        type = pushdown_type(s, inside);
+        if ((type != DB_INTEGER && type != DB_BIGINT && type != DB_DATE && type != DB_TIMESTAMP &&
+             type != DB_TIME && type != DB_BOOLEAN) || type != pushdown_type(s, outside)) continue;
+        pd = (db_pushdown_t *)db_arena_alloc(s, sizeof(*pd));
+        if (!pd) return db_alloc_error(s->db);
+        memset(pd, 0, sizeof(*pd));
+        pd->derived = join->derived;
+        pd->arms = (db_stmt_t **)db_arena_alloc(s, PUSHDOWN_ARMS * sizeof(*pd->arms));
+        pd->columns = (size_t *)db_arena_alloc(s, PUSHDOWN_ARMS * sizeof(*pd->columns));
+        pd->bound = (db_value_t *)db_arena_alloc(s, sizeof(*pd->bound));
+        if (!pd->arms || !pd->columns || !pd->bound) return db_alloc_error(s->db);
+        if (!pushdown_arms(join->derived->query, NULL, inside - lo, pd, PUSHDOWN_ARMS) || !pd->arm_count) continue;
+        pd->count = 1;
+        join->keyed = pd;
+        join->keyed_column = outside;
+        return DB_OK;
+    }
+    return DB_OK;
+}
+
 static db_status_t plan_pushdown(db_stmt_t *s)
 {
     db_join_t *join;
@@ -4123,10 +4163,17 @@ static db_status_t plan_pushdown(db_stmt_t *s)
         if (status != DB_OK) return status;
     }
     for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        db_pushdown_t *before;
         join = (db_join_t *)ds_vec_at(&s->joins, i);
         if (!join->derived || join->lateral_refs || join->kind == JOIN_ANTI) continue;
+        before = s->pushdown;
         status = plan_pushdown_one(s, join->derived, join, join->start, join->start + join->width);
         if (status != DB_OK) return status;
+        if (s->pushdown == before && (join->kind == JOIN_INNER || join->kind == JOIN_CROSS ||
+                                      join->kind == JOIN_LEFT)) {
+            status = plan_keyed(s, join);
+            if (status != DB_OK) return status;
+        }
     }
     return DB_OK;
 }

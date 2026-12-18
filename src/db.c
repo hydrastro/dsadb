@@ -4381,6 +4381,41 @@ static db_status_t enclosed_source(db_stmt_t *s)
 }
 
 /* A LATERAL join's input for the current joined prefix. */
+/* A keyed join's derived table for the current prefix: filled again,
+ * with the prefix's value pushed into its arms, when that value differs
+ * from the last one (rows come grouped by key often enough). */
+db_status_t db_keyed_source(db_stmt_t *s, db_join_t *join)
+{
+    db_pushdown_t *pd;
+    const db_value_t *v;
+    size_t i;
+    db_status_t status;
+    v = &s->joined_row[join->keyed_column];
+    if (join->keyed_has_last && v->type == join->keyed_last.type &&
+        (v->type == DB_NULL || db_compare_values(v, &join->keyed_last) == 0)) return DB_OK;
+    pd = join->keyed;
+    pd->bound[0] = *v;
+    for (i = 0; i < pd->arm_count; i++) {
+        pd->arms[i]->pushed_values = pd->bound;
+        pd->arms[i]->pushed_count = 1;
+        pd->arms[i]->pushed_column = pd->columns[i];
+    }
+    db_drop_join_hash(s->db, join);
+    clear_source(s->db, join->derived);
+    status = materialize_source(s, join->derived, 0);
+    for (i = 0; i < pd->arm_count; i++) {
+        pd->arms[i]->pushed_values = NULL;
+        pd->arms[i]->pushed_count = 0;
+    }
+    if (status != DB_OK) {
+        join->keyed_has_last = 0;
+        return status;
+    }
+    join->keyed_last = *v;
+    join->keyed_has_last = 1;
+    return DB_OK;
+}
+
 db_status_t db_lateral_source(db_stmt_t *s, db_join_t *join)
 {
     db_value_t values[DB_MAX_COLUMNS];
@@ -8557,6 +8592,20 @@ static void push_values(db_stmt_t *s, const db_derived_t *d, int clear)
     }
 }
 
+/* Few rows come before join i: the first input is read by its key or a
+ * list of keys, and the joins before i probe a key each. */
+static int keyed_inputs_few(db_stmt_t *s, size_t i)
+{
+    db_join_t *join;
+    size_t j;
+    if (!s->lookup && !s->lookup_row_id && !s->probe_list) return 0;
+    for (j = 0; j < i; j++) {
+        join = (db_join_t *)ds_vec_at(&s->joins, j);
+        if (join->derived || join->probe == DB_NONE || join->hash_column != DB_NONE) return 0;
+    }
+    return 1;
+}
+
 static db_status_t execute_statement(db_stmt_t *stmt)
 {
     if (stmt && stmt->point_columns && stmt->binding_types_valid && stmt->vectors &&
@@ -9331,7 +9380,9 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
             db_join_t *join;
             join = (db_join_t *)ds_vec_at(&stmt->joins, i);
-            if (join->lateral_refs) join->lateral_stale = 1;
+            join->keyed_active = join->keyed && keyed_inputs_few(stmt, i);
+            join->keyed_has_last = 0;
+            if (join->lateral_refs || join->keyed_active) join->lateral_stale = 1;
             else if (join->derived) {
                 if (stmt->pushdown) push_values(stmt, join->derived, 0);
                 status = materialize_source(stmt, join->derived, 0);

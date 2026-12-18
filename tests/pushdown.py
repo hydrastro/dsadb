@@ -137,6 +137,36 @@ JOINS = [
 ]
 
 
+# The first input read by a key or a list of keys: the joined derived
+# table is filled for each key it meets.
+KEYED = [
+    "SELECT o.id, d.id, d.price FROM item o {join} cheap d ON d.id = o.grp WHERE {key}",
+    "SELECT o.id, d.id, d.grp FROM item o {join} every_id d ON d.id = o.grp WHERE {key}",
+    "SELECT o.id, d.grp FROM item o {join} (SELECT id, grp FROM note) d ON d.id = o.grp WHERE {key}",
+    "SELECT o.id, d.id FROM item o {join} cheap d ON d.id = o.grp AND d.price > 10 WHERE {key} AND o.id > 0",
+    "SELECT o.id, i.id, d.id FROM item o JOIN item i ON i.id = o.grp {join} cheap d ON d.id = i.grp WHERE {key}",
+    "SELECT o.id, d.id, e.id FROM item o {join} cheap d ON d.id = o.grp {join} every_id e ON e.id = o.grp WHERE {key}",
+    "SELECT o.id, d.n FROM item o {join} grouped d ON d.grp = o.grp WHERE {key}",
+    "SELECT o.grp, count(d.id) FROM item o {join} every_id d ON d.id = o.grp WHERE {key} GROUP BY o.grp",
+]
+
+
+def keyed(db, rng, label):
+    for shape in KEYED:
+        for join in ('JOIN', 'LEFT JOIN'):
+            for _ in range(5):
+                keys = [rng.randint(1, 130) for _ in range(rng.randint(1, 6))]
+                keys += rng.sample(keys, min(2, len(keys)))
+                key = rng.choice(['o.id = %d' % keys[0], 'o.id IN (%s)' % ', '.join(map(str, keys))])
+                q = shape.replace('{join}', join).replace('{key}', key)
+                want = shape.replace('{join}', join).replace('{key}', plain(key))
+                check(db.execute(q), db.execute(want), (label, q))
+        q = shape.replace('{join}', 'JOIN').replace('{key}', 'o.id = ?')
+        want = shape.replace('{join}', 'JOIN').replace('{key}', plain('o.id = ?'))
+        for v in (3, 3, None, 50, 9, 1000):
+            check(db.execute(q, (v,)), db.execute(want, (v,)), (label, q, v))
+
+
 def joins(db, rng, label):
     for shape in JOINS:
         for join in ('JOIN', 'LEFT JOIN', 'RIGHT JOIN', 'FULL JOIN'):
@@ -207,6 +237,19 @@ def history():
                                    "v.id IN (%s)" % ", ".join(literal(i, 'int') for i in ids)])
                 q = "SELECT id, bal, s, e FROM acct FOR SYSTEM_TIME %s AS v WHERE %%s ORDER BY 1, 3" % period
                 check(db.execute(q % cond), db.execute(q % plain(cond)), ('history', indexed, period, cond))
+            # Joined by key from a first input read by key.
+            db.execute("CREATE TABLE ref (id INTEGER PRIMARY KEY, acct INTEGER)")
+            for i in range(1, 60):
+                db.execute("INSERT INTO ref VALUES (?, ?)", (i, rng.choice([None, rng.randint(1, 45), 100 + 4 * rng.randint(1, 6)])))
+            for _ in range(30):
+                at = "TIMESTAMP '2024-01-%02d 12:00:00'" % rng.randint(1, 26)
+                keys = ', '.join(str(rng.randint(1, 62)) for _ in range(rng.randint(1, 5)))
+                for join in ('JOIN', 'LEFT JOIN'):
+                    q = ("SELECT r.id, v.id, v.bal FROM ref r %s acct FOR SYSTEM_TIME AS OF %s AS v ON v.id = r.acct "
+                         "WHERE %%s" % (join, at))
+                    cond = 'r.id IN (%s)' % keys
+                    check(db.execute(q % cond), db.execute(q % plain(cond)), ('history keyed', indexes, join, at, keys))
+            db.execute("DROP TABLE ref")
             # Within a transaction: its own versions, then rolled back.
             db.set_clock("2024-02-01 00:00:00")
             db.execute("BEGIN")
@@ -260,10 +303,12 @@ def policies():
 
 def randomized(seed):
     rng = random.Random(seed)
-    with dsadb.connect() as db:
+    # Hundreds of distinct statements stay cached inside one transaction.
+    with dsadb.connect(memory_limit=1 << 27) as db:
         load(db, rng)
         compare(db, rng, 'loaded', 6)
         joins(db, rng, 'loaded joins')
+        keyed(db, rng, 'loaded keyed')
         plan = db.execute("EXPLAIN SELECT o.id FROM item o JOIN cheap d ON d.id = o.grp WHERE o.grp = 3")[0][0]
         check('KEY PUSHED' in plan, True, 'joined view plan')
         db.execute("BEGIN")
@@ -273,6 +318,7 @@ def randomized(seed):
         db.execute("DELETE FROM tag WHERE weight % 2 = 0")
         compare(db, rng, 'in transaction', 4)
         joins(db, rng, 'joins in transaction')
+        keyed(db, rng, 'keyed in transaction')
         db.execute("ROLLBACK")
         compare(db, rng, 'rolled back', 3)
         plan = db.execute("EXPLAIN SELECT * FROM cheap d WHERE d.id = 3")[0][0]
