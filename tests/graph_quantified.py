@@ -250,8 +250,6 @@ def filters():
                          ('z', 2, 0)), [('z', s, t) for s, t in walks(vertices, edges, 2, 2) if s == 2], 'chain filter')
         failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH (x IS place WHERE x.id = 1)-[r IS road]->{1,2}(y IS place) "
                     "COLUMNS (x.id AS s)) g", '0A000')
-        failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH ANY (x IS place WHERE x.name = 'c1')-[r IS road]->{1,}"
-                    "(y IS place) COLUMNS (x.id AS s)) g", '0A000')
         failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH ANY (x IS place WHERE y.id = 1)-[r IS road]->{1,}"
                     "(y IS place) COLUMNS (x.id AS s)) g", '42703')
         failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH ANY (x IS place WHERE x.id = x.id)-[r IS road]->{1,}"
@@ -294,6 +292,67 @@ def reversed_patterns():
                     "COLUMNS (w.id AS w)) g", '42704')
 
 
+def undirected():
+    """-[e]- reads each edge both ways; a loop is one edge, once."""
+    rng = random.Random(13)
+    for trial in range(8):
+        vertices = set(range(1, 8))
+        edges = [(100 + i, rng.randint(1, 8), rng.randint(1, 7)) for i in range(rng.randint(2, 12))]
+        both = edges + [(e, b, a) for e, a, b in edges if a != b]
+        with dsadb.connect() as db:
+            build(db, vertices, edges)
+            for m, n in ((1, 1), (1, 2), (2, 3)):
+                got = db.execute(pattern(m, n).replace('-[r IS road]->', '-[r IS road]-'))
+                check(got, walks(vertices, both, m, n), ('undirected walks', trial, m, n))
+            for m, n in ((1, None), (2, 4)):
+                got = db.execute(reach_pattern('ANY', m, n).replace('-[r IS road]->', '-[r IS road]-'))
+                check(got, reachable(vertices, both, m, n), ('undirected reach', trial, m, n))
+            got = db.execute("SELECT s, e, t FROM GRAPH_TABLE(net MATCH (x IS place WHERE x.id = ?)-[r IS road]-"
+                             "(y IS place) COLUMNS (x.id AS s, r.id AS e, y.id AS t)) g ORDER BY e, t", (3,))
+            check(got, sorted(((3, e, b) for e, a, b in both if a == 3 and b in vertices), key=lambda r: (r[1], r[2])),
+                  ('undirected edge keys', trial))
+    with dsadb.connect() as db:
+        build(db, {7, 8}, [])
+        db.execute("CREATE TABLE person (id INTEGER PRIMARY KEY, name TEXT)")
+        db.execute("CREATE TABLE lives (id INTEGER PRIMARY KEY, p INTEGER, c INTEGER)")
+        db.execute("INSERT INTO person VALUES (1, 'Ann'), (2, 'Bo')")
+        db.execute("INSERT INTO lives VALUES (100, 1, 7), (101, 2, 7), (102, 2, 8)")
+        db.execute("""CREATE PROPERTY GRAPH home VERTEX TABLES (person KEY (id) LABEL who PROPERTIES (name),
+                                                         city KEY (id) LABEL town PROPERTIES (name))
+            EDGE TABLES (lives KEY (id) SOURCE KEY (p) REFERENCES person (id)
+                         DESTINATION KEY (c) REFERENCES city (id) LABEL lives_in)""")
+        for sql in ("(c IS town WHERE c.name = 'c7')-[l IS lives_in]-(w IS who)",
+                    "(w IS who)-[l IS lives_in]-(c IS town WHERE c.name = 'c7')"):
+            check(db.execute("SELECT * FROM GRAPH_TABLE(home MATCH %s COLUMNS (c.name AS town, w.name AS resident)) g "
+                             "ORDER BY 2" % sql), [('c7', 'Ann'), ('c7', 'Bo')], ('either end', sql))
+
+
+def property_filters():
+    vertices = set(range(1, 7))
+    edges = [(10, 1, 2), (11, 2, 3), (12, 3, 4), (13, 4, 5), (14, 5, 6), (15, 3, 1)]
+    with dsadb.connect() as db:
+        build(db, vertices, edges)
+        for s in range(1, 7):
+            want = [p for p in reachable(vertices, edges, 1, None) if p[0] == s]
+            got = db.execute(reach_pattern('ANY', 1, None).replace('(x IS place)', '(x IS place WHERE x.name = ?)'),
+                             ('c%d' % s,))
+            check(got, want, ('by name', s))
+        got = db.execute("SELECT s FROM GRAPH_TABLE(net MATCH ANY (x IS place)-[r IS road]->{1,}"
+                         "(y IS place WHERE y.name = ?) COLUMNS (x.id AS s)) g ORDER BY s", ('c6',))
+        check([s for (s,) in got], sorted(s for s, t in reachable(vertices, edges, 1, None) if t == 6), 'to a name')
+        db.execute("ALTER TABLE city ADD COLUMN secret TEXT")
+        failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH ANY (x IS place WHERE x.secret = 'a')-[r IS road]->{1,}"
+                    "(y IS place) COLUMNS (x.id AS s)) g", '42703')
+        db.execute("CREATE ROLE viewer")
+        for sql in ("GRANT SELECT ON city TO viewer", "GRANT SELECT ON road TO viewer",
+                    "ALTER TABLE city ENABLE ROW LEVEL SECURITY", "CREATE POLICY seen ON city USING (id <> 3)"):
+            db.execute(sql)
+        db.execute("SET SESSION AUTHORIZATION viewer")
+        got = db.execute(reach_pattern('ANY', 1, None).replace('(x IS place)', "(x IS place WHERE x.name = 'c1')"))
+        check(got, [p for p in reachable(vertices - {3}, edges, 1, None) if p[0] == 1], 'by name under a policy')
+        db.execute("SET SESSION AUTHORIZATION DEFAULT")
+
+
 def errors():
     with dsadb.connect() as db:
         build(db, {1, 2}, [(10, 1, 2)])
@@ -327,5 +386,7 @@ supplier_within_two_hops()
 large()
 filters()
 reversed_patterns()
+undirected()
+property_filters()
 errors()
 print("quantified GRAPH_TABLE: %d checks passed" % checks)

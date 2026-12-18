@@ -11987,12 +11987,73 @@ static void graph_match_from(db_sql_text_t *b, graph_scan_t *scan, const char *t
     db_sql_put(b, alias);
 }
 
-/* (v IS label WHERE v.key = value): a vertex filter on the vertex key,
- * value a literal or a parameter, kept as its source text so a ? keeps
- * its place among the statement's parameters. */
+/* Whether an earlier projected edge column names the same column. */
+static int graph_column_before(const unsigned char *slots, const char *const *columns, size_t i)
+{
+    size_t j;
+    for (j = 0; j < i; j++) if (slots[j] == 1 && !strcmp(columns[j], columns[i])) return 1;
+    return 0;
+}
+
+/* An edge table in a generated pattern. Read both ways for an edge
+ * pattern without direction between vertices of one table: a derived
+ * table of the rows forward and then backward, with the source and
+ * destination columns swapped, under the same column names, so every
+ * join reads it as a directed table. A loop is the same edge both ways,
+ * so only its forward row counts. Each read of the table is a scan of
+ * its own, restricted like the others to the graph's columns. */
+static void graph_edge_from(db_sql_text_t *b, parser_t *p, graph_scan_t *scans, size_t *k,
+                            const db_named_graph_edge_t *edge, const char *alias, int both,
+                            size_t n, const unsigned char *slots, const char *const *columns)
+{
+    graph_scan_t *scan;
+    size_t i, arm;
+    for (arm = 0; arm < (both ? 2u : 1u); arm++) {
+        scan = &scans[(*k)++];
+        graph_scan_add(p, scan, edge->edge_id);
+        graph_scan_add(p, scan, edge->edge_src);
+        graph_scan_add(p, scan, edge->edge_dst);
+        for (i = 0; i < n; i++) if (slots[i] == 1) graph_scan_add(p, scan, columns[i]);
+        if (!both) {
+            graph_match_from(b, scan, edge->edge_table, alias);
+            return;
+        }
+        db_sql_put(b, arm ? " UNION ALL SELECT " : "(SELECT ");
+        graph_match_key(b, "graph_edge", edge->edge_id);
+        db_sql_put(b, ", ");
+        graph_match_key(b, "graph_edge", arm ? edge->edge_dst : edge->edge_src);
+        db_sql_put(b, " AS ");
+        db_sql_quoted(b, edge->edge_src, '"');
+        db_sql_put(b, ", ");
+        graph_match_key(b, "graph_edge", arm ? edge->edge_src : edge->edge_dst);
+        db_sql_put(b, " AS ");
+        db_sql_quoted(b, edge->edge_dst, '"');
+        for (i = 0; i < n; i++)
+            if (slots[i] == 1 && strcmp(columns[i], edge->edge_id) && strcmp(columns[i], edge->edge_src) &&
+                strcmp(columns[i], edge->edge_dst) && !graph_column_before(slots, columns, i)) {
+                db_sql_put(b, ", ");
+                graph_match_key(b, "graph_edge", columns[i]);
+            }
+        db_sql_put(b, " FROM ");
+        graph_match_from(b, scan, edge->edge_table, "graph_edge");
+        if (arm) {
+            db_sql_put(b, " WHERE ");
+            graph_match_key(b, "graph_edge", edge->edge_src);
+            db_sql_put(b, " <> ");
+            graph_match_key(b, "graph_edge", edge->edge_dst);
+        }
+    }
+    db_sql_put(b, ") AS ");
+    db_sql_put(b, alias);
+}
+
+/* (v IS label WHERE v.field = value): a vertex filter on the vertex key
+ * or a declared property, value a literal or a parameter, kept as its
+ * source text so a ? keeps its place among the statement's parameters. */
 typedef struct graph_filter {
     char *field;
     char *value;
+    const char *column; /* the bound column */
 } graph_filter_t;
 
 static void graph_vertex_item(parser_t *p, char **variable, const char **label, graph_filter_t *filter)
@@ -12000,6 +12061,7 @@ static void graph_vertex_item(parser_t *p, char **variable, const char **label, 
     char *name;
     size_t begin, end;
     filter->field = filter->value = NULL;
+    filter->column = NULL;
     expect(p, TK_LPAREN);
     *variable = identifier(p);
     expect_keyword(p, "is");
@@ -12042,7 +12104,8 @@ static void graph_vertex_item(parser_t *p, char **variable, const char **label, 
 static db_status_t graph_reach_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *scans, size_t *k,
                                    const db_named_graph_edge_t *edge, size_t lo, size_t hi, int unbounded,
                                    size_t n, const unsigned char *slots, const char *const *columns,
-                                   char *const *names, const char *const *keys, const graph_filter_t *filters);
+                                   char *const *names, const char *const *keys, const graph_filter_t *filters,
+                                   int both);
 
 /* MATCH ANY: a breadth-first search as a recursive query over keys.
  * Each state is (start, vertex, length); UNION keeps one of each, so the
@@ -12052,7 +12115,8 @@ static db_status_t graph_reach_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *
 static db_status_t graph_reach_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *scans, size_t *k,
                                    const db_named_graph_edge_t *edge, size_t lo, size_t hi, int unbounded,
                                    size_t n, const unsigned char *slots, const char *const *columns,
-                                   char *const *names, const char *const *keys, const graph_filter_t *filters)
+                                   char *const *names, const char *const *keys, const graph_filter_t *filters,
+                                   int both)
 {
     char number[32];
     size_t i, cap;
@@ -12065,13 +12129,10 @@ static db_status_t graph_reach_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *
     db_sql_put(b, ", 1 FROM ");
     scan = &scans[(*k)++];
     graph_scan_add(p, scan, keys[0]);
+    if (filters[0].field) graph_scan_add(p, scan, filters[0].column);
     graph_match_from(b, scan, edge->src_table, "gv0");
     db_sql_put(b, " JOIN ");
-    scan = &scans[(*k)++];
-    graph_scan_add(p, scan, keys[1]);
-    graph_scan_add(p, scan, edge->edge_src);
-    graph_scan_add(p, scan, edge->edge_dst);
-    graph_match_from(b, scan, edge->edge_table, "ge1");
+    graph_edge_from(b, p, scans, k, edge, "ge1", both, 0, slots, columns);
     db_sql_put(b, " ON ");
     graph_match_key(b, "gv0", edge->src_id);
     db_sql_put(b, " = ");
@@ -12087,7 +12148,7 @@ static db_status_t graph_reach_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *
     if (filters[0].field) {
         /* A search from given starts: the other states never exist. */
         db_sql_put(b, " WHERE ");
-        graph_match_key(b, "gv0", edge->src_id);
+        graph_match_key(b, "gv0", filters[0].column);
         db_sql_put(b, " = ");
         db_sql_put(b, filters[0].value);
     }
@@ -12100,11 +12161,7 @@ static db_status_t graph_reach_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *
         db_sql_put(b, " THEN graph_reach.gd + 1 ELSE ");
         db_sql_put(b, number);
         db_sql_put(b, " END FROM graph_reach JOIN ");
-        scan = &scans[(*k)++];
-        graph_scan_add(p, scan, keys[1]);
-        graph_scan_add(p, scan, edge->edge_src);
-        graph_scan_add(p, scan, edge->edge_dst);
-        graph_match_from(b, scan, edge->edge_table, "ge1");
+        graph_edge_from(b, p, scans, k, edge, "ge1", both, 0, slots, columns);
         db_sql_put(b, " ON graph_reach.gt = ");
         graph_match_key(b, "ge1", edge->edge_src);
         db_sql_put(b, " JOIN ");
@@ -12141,12 +12198,13 @@ static db_status_t graph_reach_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *
     scan = &scans[(*k)++];
     graph_scan_add(p, scan, keys[2]);
     for (i = 0; i < n; i++) if (slots[i] == 2) graph_scan_add(p, scan, columns[i]);
+    if (filters[2].field) graph_scan_add(p, scan, filters[2].column);
     graph_match_from(b, scan, edge->dst_table, "gv1");
     db_sql_put(b, " ON gp.gt = ");
     graph_match_key(b, "gv1", edge->dst_id);
     if (filters[2].field) {
         db_sql_put(b, " WHERE ");
-        graph_match_key(b, "gv1", edge->dst_id);
+        graph_match_key(b, "gv1", filters[2].column);
         db_sql_put(b, " = ");
         db_sql_put(b, filters[2].value);
     }
@@ -12173,7 +12231,7 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
     char prev[32], here[32];
     const char *keys[3], *labels[3], *columns[DB_MAX_COLUMNS], *prev_key;
     size_t n, aliases, i, j, nf, field_idx[DB_MAX_COLUMNS], lo, hi, hop, count, k;
-    int quantified, reach, unbounded, reversed;
+    int quantified, reach, unbounded, reversed, both;
     graph_filter_t filters[3];
     unsigned char slots[DB_MAX_COLUMNS];
     if (p->stmt->db->defining || p->stmt->db->scope_set || p->in_function) {
@@ -12197,6 +12255,7 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
     }
     unbounded = 0;
     filters[1].field = filters[1].value = NULL;
+    filters[1].column = NULL;
     graph_vertex_item(p, vars, &m->src_label, &filters[0]);
     /* (a)<-[e]-(b) is (b)-[e]->(a): read either way, then turned round. */
     reversed = p->status == DB_OK && p->token == TK_LT;
@@ -12204,7 +12263,9 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
     expect(p, TK_MINUS);
     graph_pattern_item(p, TK_LBRACKET, TK_RBRACKET, vars + 1, &m->edge_label);
     expect(p, TK_MINUS);
-    if (!reversed) expect(p, TK_GT);
+    /* -[e]- without an arrow: either direction. */
+    both = !reversed && p->status == DB_OK && p->token != TK_GT;
+    if (!reversed && !both) expect(p, TK_GT);
     /* {n} or {m,n}: every path of m to n such edges. */
     lo = hi = 1;
     quantified = p->status == DB_OK && p->token == TK_LBRACE;
@@ -12272,16 +12333,34 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
     if (p->status != DB_OK) return NULL;
     edge = &m->edge;
     p->status = db_graph_edge_get(p->stmt->db, m->graph, m->src_label, m->edge_label, m->dst_label, edge);
+    if (both) {
+        /* Without direction: the edge as declared, or turned round when
+         * only that matches the labels; read both ways when both do. */
+        db_named_graph_edge_t turned;
+        db_status_t back;
+        back = db_graph_edge_get(p->stmt->db, m->graph, m->dst_label, m->edge_label, m->src_label, &turned);
+        if (p->status != DB_OK && back == DB_OK) {
+            graph_filter_t f;
+            const char *label;
+            char *var;
+            db_clear_error(p->stmt->db);
+            var = vars[0]; vars[0] = vars[2]; vars[2] = var;
+            label = m->src_label; m->src_label = m->dst_label; m->dst_label = label;
+            f = filters[0]; filters[0] = filters[2]; filters[2] = f;
+            *edge = turned;
+            p->status = DB_OK;
+            both = 0;
+        } else if (p->status == DB_OK && back != DB_OK) {
+            db_clear_error(p->stmt->db);
+            both = 0;
+        } else if (p->status == DB_OK) {
+            both = !strcmp(edge->src_table, edge->dst_table) && !strcmp(edge->src_id, edge->dst_id);
+        }
+    }
     if (p->status != DB_OK) return NULL;
     keys[0] = edge->src_id;
     keys[1] = edge->edge_id;
     keys[2] = edge->dst_id;
-    for (j = 0; j < 3; j += 2)
-        if (filters[j].field && strcmp(filters[j].field, keys[j])) {
-            p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m->offset,
-                                      "a vertex filter names the vertex key");
-            return NULL;
-        }
     /* Each filter must appear once in the generated text, so that its
      * parameter keeps its place: one chain, or a search. */
     if ((filters[0].field || filters[2].field) && !reach && lo != hi) {
@@ -12319,26 +12398,41 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
         }
     }
 
-    if (nf) {
-        m->fields = (db_graph_field_t *)db_arena_alloc(p->stmt, nf * sizeof(*m->fields));
+    /* Filters on keys need no binding; on properties they are bound and
+     * revalidated with the projected ones, after them. */
+    count = nf;
+    for (j = 0; j < 3; j += 2)
+        if (filters[j].field) {
+            if (!strcmp(filters[j].field, keys[j])) filters[j].column = keys[j];
+            else count++;
+        }
+    if (count) {
+        m->fields = (db_graph_field_t *)db_arena_alloc(p->stmt, count * sizeof(*m->fields));
         if (!m->fields) { p->status = db_alloc_error(p->stmt->db); return NULL; }
-        m->field_count = nf;
-        memset(m->fields, 0, nf * sizeof(*m->fields));
+        m->field_count = count;
+        memset(m->fields, 0, count * sizeof(*m->fields));
         labels[0] = m->src_label; labels[1] = m->edge_label; labels[2] = m->dst_label;
         for (j = 0; j < nf; j++) {
             i = field_idx[j];
             m->fields[j].slot = slots[i];
             m->fields[j].name = fields[i];
         }
-        p->status = db_graph_bind_fields(p->stmt->db, m->graph, labels, edge, m->fields, nf, 0);
+        for (k = nf, j = 0; j < 3; j += 2)
+            if (filters[j].field && !filters[j].column) {
+                m->fields[k].slot = (unsigned char)j;
+                m->fields[k++].name = filters[j].field;
+            }
+        p->status = db_graph_bind_fields(p->stmt->db, m->graph, labels, edge, m->fields, count, 0);
         if (p->status != DB_OK) return NULL;
         for (j = 0; j < nf; j++) columns[field_idx[j]] = m->fields[j].column;
+        for (k = nf, j = 0; j < 3; j += 2)
+            if (filters[j].field && !filters[j].column) filters[j].column = m->fields[k++].column;
     }
     /* One scan per relation of every chain: 2h + 1 for a path of h edges;
      * a search has three for its first edge, two for each later one and
      * two to project the ends. */
-    if (reach) count = 7;
-    else for (count = 0, hop = lo; hop <= hi; hop++) count += 2 * hop + 1;
+    if (reach) count = both ? 9 : 7;
+    else for (count = 0, hop = lo; hop <= hi; hop++) count += 2 * hop + 1 + (both ? hop : 0);
     scans = (graph_scan_t *)db_arena_alloc(p->stmt, count * sizeof(*scans));
     if (!scans) { p->status = db_alloc_error(p->stmt->db); return NULL; }
     memset(scans, 0, count * sizeof(*scans));
@@ -12346,7 +12440,7 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
     b.db = p->stmt->db;
     k = 0;
     if (reach) p->status = graph_reach_sql(&b, p, scans, &k, edge, lo, hi, unbounded, n, slots, columns, names, keys,
-                                           filters);
+                                           filters, both);
     else db_sql_put(&b, "(");
     for (hop = lo; !reach && hop <= hi && p->status == DB_OK; hop++) {
         if (hop > lo) db_sql_put(&b, " UNION ALL ");
@@ -12361,18 +12455,14 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
         scan = &scans[k++];
         graph_scan_add(p, scan, keys[0]);
         for (i = 0; i < n; i++) if (slots[i] == 0) graph_scan_add(p, scan, columns[i]);
+        if (filters[0].field) graph_scan_add(p, scan, filters[0].column);
         graph_match_from(&b, scan, edge->src_table, sql_alias[0]);
         strcpy(prev, sql_alias[0]);
         prev_key = edge->src_id;
         for (j = 1; j <= hop; j++) {
             sprintf(here, "ge%lu", (unsigned long)j);
-            scan = &scans[k++];
-            graph_scan_add(p, scan, keys[1]);
-            graph_scan_add(p, scan, edge->edge_src);
-            graph_scan_add(p, scan, edge->edge_dst);
-            for (i = 0; i < n; i++) if (slots[i] == 1) graph_scan_add(p, scan, columns[i]);
             db_sql_put(&b, " JOIN ");
-            graph_match_from(&b, scan, edge->edge_table, here);
+            graph_edge_from(&b, p, scans, &k, edge, here, both, n, slots, columns);
             db_sql_put(&b, " ON ");
             graph_match_key(&b, prev, prev_key);
             db_sql_put(&b, " = ");
@@ -12381,6 +12471,7 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
             graph_scan_add(p, scan, keys[2]);
             if (j == hop) {
                 for (i = 0; i < n; i++) if (slots[i] == 2) graph_scan_add(p, scan, columns[i]);
+                if (filters[2].field) graph_scan_add(p, scan, filters[2].column);
                 strcpy(prev, sql_alias[2]);
             } else sprintf(prev, "gm%lu", (unsigned long)j);
             db_sql_put(&b, " JOIN ");
@@ -12395,7 +12486,7 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
         for (j = 0; j < 3; j += 2)
             if (filters[j].field) {
                 db_sql_put(&b, j == 0 || !filters[0].field ? " WHERE " : " AND ");
-                graph_match_key(&b, sql_alias[j], keys[j]);
+                graph_match_key(&b, sql_alias[j], filters[j].column);
                 db_sql_put(&b, " = ");
                 db_sql_put(&b, filters[j].value);
             }

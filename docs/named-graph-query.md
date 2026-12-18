@@ -140,6 +140,22 @@ FROM GRAPH_TABLE(net MATCH ANY (y IS place WHERE y.id = 3)<-[r IS road]-{1,}(x I
                  COLUMNS (x.name AS from_name)) g;
 ```
 
+### Edges in either direction
+
+`(a)-[e IS label]-(b)`, without an arrow, matches an edge either way. When
+only one direction fits the vertex labels, as for people living in
+cities, it is that directed pattern, written from either end. When both
+fit, an edge between vertices of one table, every edge is read forward
+and backward, and a loop once. It takes quantifiers, `MATCH ANY`,
+filters, and in one hop the edge's key and properties.
+
+```sql
+-- Cities within two roads of A, whichever way the roads were recorded.
+SELECT DISTINCT g.to_name
+FROM GRAPH_TABLE(net MATCH (x IS place WHERE x.name = 'A')-[r IS road]-{1,2}(y IS place)
+                 COLUMNS (y.name AS to_name)) g;
+```
+
 ### Reachability: MATCH ANY
 
 `MATCH ANY` (or `MATCH ANY SHORTEST`, the same here, since only the end
@@ -157,15 +173,16 @@ FROM GRAPH_TABLE(net MATCH ANY (x IS place WHERE x.id = 1)-[r IS road]->{1,}(y I
 ORDER BY g.to_name;
 ```
 
-A vertex filter, `(v IS label WHERE v.key = value)`, names the vertex's
-key and a literal or a parameter. On the start vertex it makes the search
-start there: without it every vertex is a start, and a `WHERE` outside
-`GRAPH_TABLE` filters only afterwards. On the end vertex it keeps the
-pairs that end there. Filters work with `MATCH ANY` and with a single path
-length (`{n}` or no quantifier), so each appears once in the generated
-query and a `?` keeps its place among the statement's parameters. Policies
-and privileges apply to every vertex and edge the search passes, as for
-paths. From one start in a graph of 20,000 cities and 80,000 roads, every
+A vertex filter, `(v IS label WHERE v.field = value)`, compares the
+vertex's key or one of its declared properties with a literal or a
+parameter. On the start vertex it makes the search start there: without
+it every vertex is a start, and a `WHERE` outside `GRAPH_TABLE` filters
+only afterwards. On the end vertex it keeps the pairs that end there.
+Filters work with `MATCH ANY` and with a single path length (`{n}` or no
+quantifier), so each appears once in the generated query and a `?` keeps
+its place among the statement's parameters. A property filter is bound
+and revalidated like a projected property. Policies and privileges apply
+to every vertex and edge the search passes, as for paths. From one start in a graph of 20,000 cities and 80,000 roads, every
 reachable city is found in about a tenth of a second.
 
 ### Declared properties

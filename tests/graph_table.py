@@ -138,7 +138,8 @@ def cached_and_policy():
         failure(db, select(person="city"), "42704")
         failure(db, "SELECT * FROM " + table(columns="a.secret AS whatever"), "42703")
         failure(db, "SELECT * FROM " + table(columns="a.id AS same, b.id AS same"), "42701")
-        failure(db, SQL.replace("]->", "]-"), "42601")
+        # Without an arrow, only person -> city fits the labels: the same rows.
+        assert db.execute(SQL.replace("]->", "]-")) == db.execute(SQL)
         failure(db, SQL.replace("b IS", "a IS"), "42712")
         failure(db, SQL.replace('IS "person"', ""), "42601")
 
