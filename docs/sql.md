@@ -1851,7 +1851,8 @@ The kept versions are in a hidden table, `name$history`, which follows the
 table through RENAME and DROP and which statements may read and index
 (`CREATE INDEX versions ON "account$history" (id)`, not UNIQUE) but not
 change; with such an index, `FOR SYSTEM_TIME ... WHERE id = ?` reads only
-that key's versions (see performance.md); names ending in `$history` are reserved, and a versioned table's
+that key's versions, and with one on the row end column a period reads
+only the versions that end after it begins (see performance.md); names ending in `$history` are reserved, and a versioned table's
 name has at most 55 bytes. A versioned table's columns cannot be added,
 dropped, altered or renamed, and it cannot be truncated. CREATE TABLE ...
 LIKE copies its row start and row end as plain columns.

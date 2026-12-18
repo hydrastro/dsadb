@@ -691,7 +691,18 @@ Over 100,000 rows, `SELECT * FROM cheap WHERE id = ?` went from about 8 ms
 to 0.02 ms and the `UNION ALL` above from 34 ms to 0.05 ms. A history
 table takes ordinary (non-unique) indexes, which the engine keeps as it
 adds versions; with one on the key, a point read `AS OF` a time over
-200,000 versions went from 77 ms to 0.05 ms. tests/pushdown.py compares
+200,000 versions went from 77 ms to 0.05 ms.
+
+Every period but `ALL` keeps only versions whose row end is past its
+first bound, so with an index on the history's row end column
+(`CREATE INDEX account_ends ON "account$history" (row_end)`) the history
+is read from that bound on, when that is at most half its rows; `EXPLAIN`
+shows `HISTORY ROWS BY ROW END INDEX`. `AS OF` a recent time over 5,000
+keys and 200,000 versions went from 65 ms to 6 ms, a day's `FROM ... TO`
+from 71 ms to 7 ms; a time far back, where most versions qualify, is
+read as before.
+
+tests/pushdown.py compares
 random views, subqueries, unions and histories with the same queries
 written so that nothing is pushed, in and out of transactions, under a
 row policy and with prepared statements, and tests/snapshot_pushdown.py

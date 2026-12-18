@@ -123,7 +123,8 @@ def compare(db, rng, label, rounds):
 
 def history():
     rng = random.Random(41)
-    for indexed in (False, True):
+    for indexes in ((), ('id',), ('e',), ('id', 'e')):
+        indexed = 'id' in indexes
         with dsadb.connect() as db:
             db.set_clock("2024-01-01 00:00:00")
             db.execute("""CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INTEGER,
@@ -131,6 +132,8 @@ def history():
                 PERIOD FOR SYSTEM_TIME (s, e)) WITH SYSTEM VERSIONING""")
             if indexed:
                 db.execute('CREATE INDEX acct_versions ON "acct$history" (id)')
+            if 'e' in indexes:
+                db.execute('CREATE INDEX acct_ends ON "acct$history" (e)')
             for i in range(1, 41):
                 db.execute("INSERT INTO acct (id, bal) VALUES (?, 0)", (i,))
             for day in range(2, 26):
@@ -144,7 +147,25 @@ def history():
                     db.execute("UPDATE acct SET bal = 2 WHERE id = ?", (100 + day,))
                 db.execute("COMMIT")
             plan = db.execute("EXPLAIN SELECT * FROM acct FOR SYSTEM_TIME ALL WHERE id = 3")[0][0]
-            check('KEY PUSHED' in plan, True, ('history plan', indexed))
+            check('KEY PUSHED' in plan, True, ('history plan', indexes))
+            plan = db.execute("EXPLAIN SELECT * FROM acct FOR SYSTEM_TIME AS OF TIMESTAMP '2024-01-20 00:00:00'")[0][0]
+            check('ROW END INDEX' in plan, 'e' in indexes, ('history end plan', indexes))
+            # Every period, no key: the row end bound alone, against ALL
+            # filtered by hand.
+            for _ in range(40):
+                t1 = "TIMESTAMP '2024-01-%02d %02d:00:00'" % (rng.randint(1, 27), rng.choice([0, 12]))
+                t2 = "TIMESTAMP '2024-01-%02d %02d:00:00'" % (rng.randint(1, 27), rng.choice([0, 12]))
+                for period, cond, empty in (
+                        ('AS OF %s' % t1, 's <= %s AND %s < e' % (t1, t1), False),
+                        ('FROM %s TO %s' % (t1, t2), 's < %s AND %s < e' % (t2, t1), t1 >= t2),
+                        ('BETWEEN %s AND %s' % (t1, t2), 's <= %s AND %s < e' % (t2, t1), t1 > t2),
+                        ('BETWEEN SYMMETRIC %s AND %s' % (t1, t2),
+                         's <= GREATEST(%s, %s) AND LEAST(%s, %s) < e' % (t1, t2, t1, t2), False)):
+                    q = "SELECT id, bal, s, e FROM acct FOR SYSTEM_TIME %s" % period
+                    want = [] if empty else db.execute("SELECT id, bal, s, e FROM acct FOR SYSTEM_TIME ALL WHERE %s" % cond)
+                    check(db.execute(q), want, ('history period', indexes, period))
+                    check(db.execute(q + " AS v WHERE v.bal > 30"),
+                          [r for r in want if r[1] is not None and r[1] > 30], ('history period filtered', indexes, period))
             for _ in range(60):
                 at = "TIMESTAMP '2024-01-%02d 12:00:00'" % rng.randint(1, 26)
                 period = rng.choice(['AS OF %s' % at, 'ALL', "FROM TIMESTAMP '2024-01-05 00:00:00' TO %s" % at,

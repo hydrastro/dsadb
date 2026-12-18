@@ -1237,6 +1237,11 @@ typedef struct db_derived {
     db_expr_t *system_bounds[2];
     struct db_program *system_programs[2];
     size_t system_start, system_end;
+    /* A version is kept only when its row end is past the first bound:
+     * the history's arm and the column it reads row ends from, when an
+     * ordered index on that column can find them (db.c, pushed_access). */
+    struct db_stmt *time_arm;
+    size_t time_column;
     /* ANY and ALL: the collation the rows are sorted under (F690). */
     int sorted_collation;
     /* A hierarchical query's: 1 + the column marking a CONNECT BY loop,
@@ -2599,6 +2604,11 @@ struct db_stmt {
     const db_value_t *pushed_values;
     size_t pushed_count, pushed_column;
     int pushed_active;
+    /* FOR SYSTEM_TIME's history arm: only rows whose column
+     * pushed_after_column is above pushed_after are kept. */
+    db_value_t pushed_after;
+    size_t pushed_after_column;
+    int pushed_has_after;
     db_pushdown_t *pushdown;
     /* A bitmap OR (plan.c, db.c): WHERE's disjunction over indexed
      * columns, each term's rows from its index, their union read in slot

@@ -605,6 +605,8 @@ static db_status_t routine_variable(db_stmt_t *s, db_expr_t *expr)
  * put in place before binding, so the planners see base columns. */
 /* FOR SYSTEM_TIME in this statement's FROM: its bounds, read once when the
  * versions are materialized, from no row; dates or timestamps. */
+static int pushdown_arm(const db_stmt_t *a, size_t column, size_t *out);
+
 static db_status_t system_time_bounds(db_stmt_t *s)
 {
     db_derived_t *d;
@@ -626,6 +628,14 @@ static db_status_t system_time_bounds(db_stmt_t *s)
                 return db_fail(s->db, DB_TYPE, d->system_bounds[i]->offset, "FOR SYSTEM_TIME bounds are timestamps");
             d->system_programs[i] = program;
         }
+        /* SELECT * FROM t UNION ALL SELECT * FROM "t$history": the second
+         * arm may find the row ends past the first bound by an index. */
+        d->time_arm = NULL;
+        if (d->system_time && d->system_time != SYSTEM_TIME_ALL && d->query && d->query->compound &&
+            d->query->compound->op == SET_UNION && d->query->compound->right &&
+            d->query->compound->right->op == SET_INPUT &&
+            pushdown_arm(d->query->compound->right->input, d->system_end, &d->time_column))
+            d->time_arm = d->query->compound->right->input;
     }
     return DB_OK;
 }
@@ -2744,6 +2754,7 @@ static int distance_order(const db_stmt_t *s)
 }
 
 #define PUSHED_PLAN " | WHERE KEY PUSHED INTO DERIVED ROWS"
+#define TIME_PLAN " | HISTORY ROWS BY ROW END INDEX"
 
 static db_status_t describe_plan(db_stmt_t *s)
 {
@@ -2895,7 +2906,7 @@ static db_status_t describe_plan(db_stmt_t *s)
     for (source = s->sources; source; source = source->next)
         n += strlen(" | MATCH_RECOGNIZE  []") +
              strlen(source->arm_label ? source->arm_label : source->call_arguments ? "" : source->table->name) +
-             strlen(source->query->plan);
+             strlen(source->query->plan) + (source->time_arm ? strlen(TIME_PLAN) : 0);
     if (s->pushdown) n += strlen(PUSHED_PLAN);
     s->plan = (char *)db_arena_alloc(s, n);
     if (!s->plan) return db_alloc_error(s->db);
@@ -2911,6 +2922,7 @@ static db_status_t describe_plan(db_stmt_t *s)
         strcat(s->plan, " [");
         strcat(s->plan, source->query->plan);
         strcat(s->plan, "]");
+        if (source->time_arm) strcat(s->plan, TIME_PLAN);
     }
     if (s->left_filters) strcat(s->plan, " | FILTER LEFT INPUT");
     for (i = 0; i < ds_vec_size(&s->joins); i++) {

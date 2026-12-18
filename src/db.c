@@ -3820,6 +3820,30 @@ static void sort_subquery(db_derived_t *d, int collation)
     d->sorted_collation = collation;
 }
 
+/* FOR SYSTEM_TIME keeps a version only when its row end is past the
+ * first bound (the lesser, for BETWEEN SYMMETRIC): the history's arm is
+ * told so for this materialization, and keep_versions still decides. */
+static db_status_t time_bound(db_stmt_t *s, db_derived_t *d)
+{
+    db_value_t bound[2];
+    size_t i;
+    db_status_t status;
+    for (i = 0; i < 2; i++) {
+        db_value_clear(&bound[i]);
+        if (!d->system_programs[i]) continue;
+        status = db_eval(s, d->system_programs[i], NULL, &bound[i]);
+        if (status != DB_OK) return status;
+        /* NULL keeps no version, another type fails: keep_versions says. */
+        if (bound[i].type != DB_DATE && bound[i].type != DB_TIMESTAMP) return DB_OK;
+    }
+    if (d->system_time == SYSTEM_TIME_BETWEEN && d->symmetric && db_compare_values(&bound[0], &bound[1]) > 0)
+        bound[0] = bound[1];
+    d->time_arm->pushed_after = bound[0];
+    d->time_arm->pushed_after_column = d->time_column;
+    d->time_arm->pushed_has_after = 1;
+    return DB_OK;
+}
+
 static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offset)
 {
     db_status_t status;
@@ -3836,12 +3860,19 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offs
         if (status != DB_OK) return status;
         if (empty) { d->ready = 1; return DB_OK; }
     }
+    if (d->time_arm) {
+        status = time_bound(s, d);
+        if (status != DB_OK) return status;
+    }
     status = db_execute_at(d->query, &s->clock_value);
     if (status == DB_OK && d->query->delta == DELTA_FINAL) {
         status = db_check_final(d->query, offset);
         if (status != DB_OK) db_reset_keep(d->query);
     }
-    if (status != DB_OK) return status;
+    if (status != DB_OK) {
+        if (d->time_arm) d->time_arm->pushed_has_after = 0;
+        return status;
+    }
     d->exists = 0;
     /* Its rows go together (clear_source): from blocks, unless versions
      * are dropped one by one. */
@@ -3868,6 +3899,8 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offs
     }
     d->query->sink = NULL;
     d->query->sink_user = NULL;
+    /* Arms open as their rows are fetched: the bound held until now. */
+    if (d->time_arm) d->time_arm->pushed_has_after = 0;
     db_page_scan_stats(d->query, &pages);
     db_add_page_stats(&s->page_stats, &pages);
     db_reset_keep(d->query);
@@ -8423,11 +8456,33 @@ static db_status_t pushed_access(db_stmt_t *s, int *taken)
         s->pushed_active = 0;
     }
     t = s->table;
-    if (!s->pushed_count || !t || t->disk) return DB_OK;
+    if ((!s->pushed_count && !s->pushed_has_after) || !t || t->disk) return DB_OK;
     live = ds_vec_size(&t->rows) - t->holes;
-    col = (const db_column_t *)ds_vec_at(&t->columns, s->pushed_column);
     n = 0;
-    if (t->primary == s->pushed_column) {
+    if (!s->pushed_count) {
+        /* Rows whose column is above a bound, from an ordered index. */
+        for (ix = NULL, j = 0; j < ds_vec_size(&t->indexes); j++) {
+            ix = *(db_index_t **)ds_vec_at(&t->indexes, j);
+            if (ix->count && ix->columns[0] == s->pushed_after_column &&
+                DB_MAP_KIND(ix->options.order) != DB_ORDER_NONE) break;
+            ix = NULL;
+        }
+        if (!ix || !view_bound(t, s->pushed_after_column, &s->pushed_after)) return DB_OK;
+        col = (const db_column_t *)ds_vec_at(&t->columns, s->pushed_after_column);
+        if (db_index_order_ready(s->db, t, ix) != DB_OK) {
+            db_clear_error(s->db);
+            return DB_OK;
+        }
+        first = db_index_order_find(ix, &s->pushed_after, s->pushed_after.type == col->type, 0);
+        end = db_index_order_size(ix);
+        if (first > end) first = end;
+        if (end - first > live / 2 + 16) return DB_OK;
+        if (db_index_order_slots(s->db, t, ix, first, end, &s->index_slots, &s->index_capacity, &n) != DB_OK) {
+            db_clear_error(s->db);
+            return DB_OK;
+        }
+    } else if (t->primary == s->pushed_column) {
+        col = (const db_column_t *)ds_vec_at(&t->columns, s->pushed_column);
         for (i = 0; i < s->pushed_count; i++)
             if (s->pushed_values[i].type != DB_NULL && (s->pushed_values[i].type != col->type ||
                 (s->pushed_values[i].type == DB_TEXT && s->pushed_values[i].zone))) return DB_OK;
@@ -9300,7 +9355,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         status = start_search_access(stmt, &indexed);
         if (status != DB_OK) goto failed;
     }
-    if (!indexed && (stmt->pushed_count || stmt->pushed_active) && !stmt->explain_only) {
+    if (!indexed && (stmt->pushed_count || stmt->pushed_has_after || stmt->pushed_active) && !stmt->explain_only) {
         status = pushed_access(stmt, &indexed);
         if (status != DB_OK) goto failed;
     }
