@@ -6922,6 +6922,11 @@ static db_status_t probe_membership(db_stmt_t *s)
 
 /* Delay until first fetch so LIMIT 0 and empty inputs never evaluate the
  * subquery. A scan remains valid if a candidate array would be too large. */
+static int index_text_slots(db_stmt_t *s, db_index_t *ix, db_expr_t *match, size_t range,
+                            size_t *count, int *exact);
+static size_t intersect_slots(size_t *out, size_t count, const size_t *other, size_t n);
+static int over_budget(db_stmt_t *s, int source, size_t rows);
+
 static db_status_t probe_query(db_stmt_t *s)
 {
     db_derived_t *d;
@@ -6973,6 +6978,24 @@ static db_status_t probe_query(db_stmt_t *s)
         s->profile->access = db_disk_indexed(s->table) ? "indexed row IDs" :
                              s->table->disk ? "page ranges" : "row slots";
         s->profile->candidates = s->probe_count;
+    }
+    /* hybrid_search: text postings narrow the subquery's rows when they
+     * are not much broader; both lists are sorted, and every row left is
+     * still rechecked. */
+    if (s->filter_text && s->db->settings[DB_SETTING_HYBRID_SEARCH] && s->probe_count > 16) {
+        size_t n, cap;
+        int exact;
+        cap = s->probe_count > (DB_NONE - 16) / 4 ? DB_NONE : 4 * s->probe_count + 16;
+        if (index_text_slots(s, s->filter_text_index, s->filter_text, cap, &n, &exact)) {
+            s->search_stats.text_candidates = n;
+            if (!over_budget(s, DB_SOURCE_TEXT, n) && n <= cap) {
+                s->probe_count = intersect_slots(s->probe_slots, s->probe_count, s->index_slots, n);
+                s->probe_exact = 0;
+                s->search_stats.text_used = 1;
+                s->search_stats.candidates = s->probe_count;
+            }
+        } else if (s->db->error.code == DB_CANCELLED) return DB_CANCELLED;
+        else db_clear_error(s->db);
     }
     return DB_OK;
 }

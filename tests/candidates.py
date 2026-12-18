@@ -33,6 +33,8 @@ SHAPES = [
      " AND to_tsvector('simple', body) @@ to_tsquery('simple', ?) ORDER BY id",
      lambda q, r: (r[0], r[0] + 1, r[1], r[1] - 1, q)),
     ("SELECT id FROM docs WHERE cents BETWEEN ? AND ? ORDER BY id", lambda q, r: (r[0], r[1])),
+    ("SELECT id FROM docs WHERE id IN (SELECT id FROM docs WHERE cents BETWEEN ? AND ?)"
+     " AND to_tsvector('simple', body) @@ to_tsquery('simple', ?) ORDER BY id", lambda q, r: (r[0], r[1], q)),
     ("SELECT id FROM docs WHERE ST_Within(ST_GeomFromText(site, 4326), ST_MakeEnvelope(10, 10, 40, 40, 4326))"
      " AND cents >= ? ORDER BY id", lambda q, r: (r[0],)),
 ]
@@ -125,6 +127,21 @@ def reported():
          " ORDER BY id")
     check(db.execute(q), plain.execute(q), 'point over budget')
     check(db.search_stats['spatial_used'], False, 'point turned away')
+    # The rows of an IN (subquery) on the key meet the text postings.
+    db.execute("SET candidate_budget = 0")
+    q = ("SELECT id FROM docs WHERE id IN (SELECT id FROM docs WHERE cents < 900)"
+         " AND to_tsvector('simple', body) @@ to_tsquery('simple', 'river <-> rain') ORDER BY id")
+    db.execute("SET hybrid_search = off")
+    check(db.execute(q), plain.execute(q), 'subquery without text')
+    check(db.search_stats['text_used'], False, 'text left alone when off')
+    db.execute("SET hybrid_search = on")
+    want = plain.execute(q)
+    check(db.execute(q), want, 'subquery with text')
+    s = db.search_stats
+    check((s['text_used'], s['candidates'] >= len(want), s['candidates'] < s['text_candidates'] + 1),
+          (True, True, True), 'subquery list narrowed by text')
+    profile = db.execute("EXPLAIN ANALYZE " + q)[0]
+    check((profile[13], profile[15]), ('row slots', 'text'), 'subquery plan shows text')
     try:
         db.execute("SET candidate_budget = -1")
     except dsadb.Error:

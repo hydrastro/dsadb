@@ -3917,6 +3917,31 @@ static int hybrid_input(db_stmt_t *s)
     return 1;
 }
 
+/* An IN (subquery) on the key supplies the candidate rows; with
+ * hybrid_search a text search on an indexed column of the same table can
+ * narrow them, as it narrows a range. The predicate stays authoritative. */
+static void plan_query_text(db_stmt_t *s, int hybrid)
+{
+    hidden_key_t keys[DB_MAX_COLUMNS];
+    db_index_t *ix;
+    db_expr_t *match;
+    const db_expr_t *key;
+    size_t i, key_count;
+    if (!hybrid || !s->probe_query || !s->where || !s->table || s->table->disk || ds_vec_size(&s->joins) ||
+        s->left_width > DB_MAX_COLUMNS || s->filter_text || !reads_text_search(s->where, 0)) return;
+    key_count = ds_vec_size(&s->table->generated) ? hidden_keys(s, keys) : 0;
+    for (i = 0; i < ds_vec_size(&s->table->indexes); i++) {
+        ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
+        if (!ix->count || ix->columns[0] >= s->left_width) continue;
+        key = column_key(keys, key_count, ix->columns[0]);
+        match = text_match(s, s->where, ix->columns[0], key);
+        if (!match || !tsvector_column(s, ix->columns[0], key)) continue;
+        s->filter_text = match;
+        s->filter_text_index = ix;
+        return;
+    }
+}
+
 static void plan_index_range(db_stmt_t *s, int hybrid)
 {
     hidden_key_t keys[DB_MAX_COLUMNS];
@@ -5600,6 +5625,7 @@ db_status_t db_compile(db_stmt_t *s)
     plan_key_range(s, 1);
     hybrid = hybrid_input(s);
     plan_index_range(s, hybrid);
+    plan_query_text(s, hybrid);
     /* No other access: a disjunction over indexes, a bitmap OR. */
     if (s->table && !s->table->disk && !s->info && !s->series && !s->lookup && !s->probe_list &&
         !s->probe_query && !s->key_range && !s->index_probe && !s->unique_probe && !s->range_index &&

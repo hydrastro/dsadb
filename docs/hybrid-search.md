@@ -320,6 +320,30 @@ with scalar arithmetic. The tests cover NULLs, ties, updates, rollback,
 row policies, pagination, sparse slots and different session limits on
 a shared table.
 
+## Subqueries and graph matches as candidates
+
+A key filter of the form `id IN (SELECT ...)` already turns the subquery's
+answer into a sorted list of rows. With `hybrid_search` on, a text search
+on an indexed column of the same table narrows that list too: the two
+sorted lists are intersected before any row is read. The subquery may be a
+`GRAPH_TABLE` match, so the rows a few hops from a node meet the rows that
+mention a word:
+
+```sql
+SET hybrid_search = on;
+SELECT p.id FROM node p
+WHERE p.id IN (SELECT t FROM GRAPH_TABLE (supply
+        MATCH ANY (s IS n WHERE s.id = 7)-[l IS ships]->{1,2}(t IS n)
+        COLUMNS (t.id AS t)) g)
+  AND to_tsvector('simple', p.body) @@ to_tsquery('simple', 'rare');
+```
+
+`EXPLAIN ANALYZE` shows `row slots` as the subquery access and `text`
+among the candidate sources. The text postings are used only when they are
+at most about four times the subquery's list, and the candidate budget
+applies as usual. Each row left is still checked against the full
+predicate, so the answer never changes.
+
 ## Point updates
 
 The setting `spatial_delta_limit` controls how many distinct changed row
