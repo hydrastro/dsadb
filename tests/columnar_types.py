@@ -12,8 +12,8 @@ DOUBLEs include -0.0, which the mirror has no key for. TEXT: a VARCHAR
 equality with literals, parameters, absent strings and an explicit
 COLLATE, and an ordering the dictionary cannot answer.
 
-Grouped queries (GROUP BY an INTEGER, an INTEGER modulo a constant, or
-a DATE) compare their groups in order, with and without ORDER BY.
+Grouped queries (GROUP BY an INTEGER, an INTEGER modulo a constant, a
+DATE or a string) compare their groups in order, with and without ORDER BY.
 
 Usage: columnar_types.py DSADB_MODULE.so [ROUNDS]
 """
@@ -183,7 +183,7 @@ def query(rng):
     if rng.random() < 0.35:
         # Grouped: by an INTEGER or a DATE, the groups in the row path's
         # order (no ORDER BY) or sorted.
-        key = rng.choice(["g", "d", "g % 3"])
+        key = rng.choice(["g", "d", "g % 3", "s", "s"])
         parts = [key] + [p for p in parts if not p.startswith(("sum(x)", "avg(x)"))] + ["count(*)"]
     sql = "SELECT %s FROM m" % ", ".join(parts)
     params = []
@@ -230,6 +230,10 @@ def write(db, rng, state):
                    (rng.randint(1, state["next"]),))
 
 
+# Keys long enough that their text, not their count, passes a budget.
+LONG = "a-group-key-long-enough-that-its-text-counts-against-the-budget-"
+
+
 def scale(dsadb):
     """Groups by a DATE in the scan's order past its 1024th row, where the
     scan presizes its map: tables large enough, with NULL keys, and WHEREs
@@ -247,6 +251,24 @@ def scale(dsadb):
             both(db, "SELECT d, count(*), max(x), min(g) FROM e%s GROUP BY d" % where)
             both(db, "SELECT g, count(d), max(d) FROM e%s GROUP BY g" % where)
     db.close()
+    # Groups by strings: few and many, with a sort budget that holds them
+    # all and one that sends the scan to a sort part way.
+    for budget in (1 << 26, 1 << 16):
+        db = dsadb.connect(memory_limit=1 << 30, sort_memory=budget)
+        db.execute("CREATE TABLE w (id INTEGER PRIMARY KEY, g INTEGER, s VARCHAR(90), x DOUBLE PRECISION)")
+        for rows, kinds, prefix in ((200000, 7, "key-"), (30000, 3000, "key-"), (5000, 4000, "key-"),
+                                    (8000, 150, LONG), (8000, 170, LONG), (8000, 190, LONG), (8000, 250, LONG),
+                                    (8000, 350, LONG), (8000, 500, LONG)):
+            CONTEXT.update(rows=rows, kinds=kinds, budget=budget)
+            db.execute("DELETE FROM w")
+            db.execute("INSERT INTO w SELECT i, i %% 5, CASE WHEN i %% 89 = 0 THEN NULL WHEN i %% 61 = 0 THEN '' "
+                       "ELSE '%s' || ((i %% 7919) * 104729 %% ?) END, (i %% 1000) * 0.25 "
+                       "FROM generate_series(1, ?) AS s(i)" % prefix, (kinds, rows))
+            for where in ("", " WHERE x > 100", " WHERE s <> 'key-3' AND g < 2"):
+                both(db, "SELECT s, count(*), max(x), min(g), count(s) FROM w%s GROUP BY s" % where)
+                both(db, "SELECT s, count(*) FROM w%s GROUP BY s HAVING count(*) > 2 ORDER BY 2 DESC, 1" % where)
+                both(db, "SELECT s, count(*) FROM w%s GROUP BY s" % where)
+        db.close()
 
 
 def main():

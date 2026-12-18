@@ -2253,7 +2253,8 @@ db_status_t db_average_total(db_stmt_t *s, db_aggregate_t *agg, db_value_t *stat
  * int_groups lays them out (the key cell first, the states at offset,
  * stride bytes apart), in the order the groups first appear, as the row
  * path makes them; fewer than `most` groups; DATE keys too when `dates`
- * (the hash map's caller). DB_DONE when the query is not
+ * has 1, strings when it has 2 (their bytes the mirror's: the caller
+ * copies them). DB_DONE when the query is not
  * one this answers, or when a SUM leaves the INTEGER range (the row path
  * then folds it as it does). */
 #define COLUMNAR_GROUPS 65536
@@ -2277,12 +2278,14 @@ static db_status_t columnar_group_entries(db_stmt_t *s, size_t stride, size_t of
     if (group->nulled || !group->program) return DB_DONE;
     code = (const db_instruction_t *)ds_vec_data(&group->program->code);
     modulo = 0;
-    /* An INTEGER key, or a DATE's (keys a day apart: a step each). */
+    /* An INTEGER key, a DATE's (keys a day apart: a step each), or a
+     * string's (its dictionary's codes, from 0). */
     key_type = DB_INTEGER;
     step = 1;
     if (ds_vec_size(&group->program->code) == 1 && code[0].op == OP_COLUMN &&
         (code[0].result_type == DB_INTEGER ||
-         (dates && code[0].result_type == DB_DATE && db_columnar_typed(DB_DATE)))) {
+         ((dates & 1) && code[0].result_type == DB_DATE && db_columnar_typed(DB_DATE)) ||
+         ((dates & 2) && code[0].result_type == DB_TEXT))) {
         column = code[0].index;
         key_type = code[0].result_type;
         if (key_type == DB_DATE) step = db_columnar_day();
@@ -2416,7 +2419,8 @@ static db_status_t columnar_group_entries(db_stmt_t *s, size_t stride, size_t of
         if (entry_of[i]) {
             db_value_t *key;
             key = (db_value_t *)(entries + (entry_of[i] - 1) * stride);
-            db_columnar_decode(low + (long)i * step, key_type, key);
+            if (key_type != DB_TEXT) db_columnar_decode(low + (long)i * step, key_type, key);
+            else if (!db_columnar_text(s, column, low + (long)i, key)) db_value_clear(key);
         }
     db_free(s->db, entry_of);
     if (null_e) db_value_clear((db_value_t *)(entries + (null_e - 1) * stride));
@@ -3020,10 +3024,10 @@ static void presize_groups(db_stmt_t *s, size_t entry, size_t used)
         db_clear_error(s->db);
 }
 
-/* presize_groups as the scan calls it before its row `at`, `early`
- * groups made: a plain scan (the mirror reads only tables it would scan
+/* presize_groups as the scan calls it before its row `at`, its groups
+ * taking `used` bytes: a plain scan (the mirror reads only tables it would scan
  * so), at that position. */
-static void presize_at(db_stmt_t *s, size_t entry, size_t early, size_t at)
+static void presize_at(db_stmt_t *s, size_t entry, size_t used, size_t at)
 {
     size_t position;
     int plain;
@@ -3031,7 +3035,7 @@ static void presize_at(db_stmt_t *s, size_t entry, size_t early, size_t at)
     plain = s->plain_scan;
     s->position = at;
     if (!plain) s->plain_scan = 1;
-    presize_groups(s, entry, early * entry);
+    presize_groups(s, entry, used);
     s->position = position;
     s->plain_scan = plain;
 }
@@ -3043,31 +3047,59 @@ static db_status_t columnar_map_groups(db_stmt_t *s, size_t entry, size_t early,
 {
     db_int_groups_t *g;
     unsigned char *entries;
-    size_t i, count, stride, offset;
+    size_t i, count, stride, offset, used, made;
     db_status_t status;
     g = s->int_groups;
     entries = g->entries;
     count = g->count;
     stride = g->stride;
     offset = g->offset;
+    /* String keys take room as the scan's do: a group past the budget
+     * would have sent the scan to a sort, so the scan runs instead. */
+    used = made = 0;
+    for (i = 0; i < count; i++) {
+        const db_value_t *key;
+        size_t text;
+        key = (const db_value_t *)(entries + i * stride);
+        text = db_is_string(key->type) ? key->u.basic.text.size + sizeof(db_text_block_t) : 0;
+        if (used + entry + text > s->sort_memory) {
+            size_t a;
+            for (i = 0; i < count; i++)
+                for (a = 0; a < ds_vec_size(&s->aggregates); a++)
+                    db_value_release(s->db, (db_value_t *)(entries + i * stride + offset) + a);
+            g->count = 0;
+            return DB_DONE;
+        }
+        used += entry + text;
+        if (i + 1 == early) made = used;
+    }
     g->entries = NULL;
     g->count = 0;
     int_groups_free(s);
     status = DB_OK;
-    for (i = 0; i < count && status == DB_OK; i++) {
+    for (i = 0; i < count; i++) {
         void *state;
-        if (at && i == early) presize_at(s, entry, early, at);
-        state = db_map_emplace(&s->hybrid_map, entries + i * stride, NULL);
-        if (!state) status = db_alloc_error(s->db);
-        else memcpy(state, entries + i * stride + offset, s->aggregate_state_bytes);
-    }
-    if (status == DB_OK && at && early == count) presize_at(s, entry, early, at);
-    if (status != DB_OK)
-        for (i--; i < count; i++) {
-            size_t a;
-            for (a = 0; a < ds_vec_size(&s->aggregates); a++)
-                db_value_release(s->db, (db_value_t *)(entries + i * stride + offset) + a);
+        db_value_t *key;
+        if (at && i == early) presize_at(s, entry, made, at);
+        key = (db_value_t *)(entries + i * stride);
+        if (db_is_string(key->type)) {
+            status = db_hold_text(s->db, key, 1, &s->hybrid_text);
+            if (status != DB_OK) break;
         }
+        state = db_map_emplace(&s->hybrid_map, key, NULL);
+        if (!state) {
+            status = db_alloc_error(s->db);
+            break;
+        }
+        memcpy(state, entries + i * stride + offset, s->aggregate_state_bytes);
+    }
+    if (status == DB_OK && at && early == count) presize_at(s, entry, made, at);
+    /* The states not moved into the map: released. */
+    for (; i < count; i++) {
+        size_t a;
+        for (a = 0; a < ds_vec_size(&s->aggregates); a++)
+            db_value_release(s->db, (db_value_t *)(entries + i * stride + offset) + a);
+    }
     db_free(s->db, entries);
     return status;
 }
@@ -3097,23 +3129,35 @@ static db_status_t hybrid_build(db_stmt_t *s)
         unsigned char *entries;
         size_t count, null_e, early, at;
         s->db->mirror_pins++;
-        status = columnar_group_entries(s, s->int_groups->stride, s->int_groups->offset, s->sort_memory / entry, 1,
+        status = columnar_group_entries(s, s->int_groups->stride, s->int_groups->offset, s->sort_memory / entry, 3,
                                         &entries, &count, &null_e, &early, &at);
-        s->db->mirror_pins--;
         if (status == DB_OK) {
             const db_value_t *first;
             db_free(s->db, s->int_groups->entries);
             s->int_groups->entries = entries;
             s->int_groups->count = s->int_groups->capacity = count;
             s->int_groups->null_entry = null_e;
-            s->hashing_groups = 0;
-            db_drop_join_hashes(s);
-            /* DATE keys: the scan leaves these groups at its first row,
-             * for the map, which takes them in the same order, and grows
-             * as the scan grows it. */
+            /* DATE and string keys: the scan leaves these groups at its
+             * first row, for the map, which takes them in the same order
+             * and grows as the scan grows it. A string key's bytes are
+             * the mirror's until the map holds a copy: still pinned. */
             first = count ? (const db_value_t *)entries : NULL;
             if (first && null_e == 1 && count > 1) first = (const db_value_t *)(entries + s->int_groups->stride);
-            if (first && first->type == DB_DATE) return columnar_map_groups(s, entry, early, at);
+            if (first && (first->type == DB_DATE || first->type == DB_TEXT)) {
+                status = columnar_map_groups(s, entry, early, at);
+                if (status == DB_DONE) {
+                    /* Past the budget: the scan, from empty groups. */
+                    int_groups_free(s);
+                    status = int_groups_open(s);
+                    if (status != DB_OK) db_clear_error(s->db);
+                    status = DB_DONE;
+                }
+            }
+        }
+        s->db->mirror_pins--;
+        if (status == DB_OK) {
+            s->hashing_groups = 0;
+            db_drop_join_hashes(s);
             return DB_OK;
         }
         if (status != DB_DONE) {

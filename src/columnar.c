@@ -995,6 +995,22 @@ long db_columnar_day(void)
     return micros_per_day();
 }
 
+int db_columnar_text(db_stmt_t *s, size_t column, long code, db_value_t *out)
+{
+    const struct db_column_mirror *m;
+    const mirror_dict_t *d;
+    m = s->table->mirror;
+    if (column >= DB_MAX_COLUMNS || !m || !m->ready || !m->columns[column].built || !m->columns[column].dict)
+        return 0;
+    d = m->columns[column].dict;
+    if (code < 0 || (size_t)code >= d->count) return 0;
+    db_value_clear(out);
+    out->type = DB_TEXT;
+    out->u.basic.text.data = d->text + d->offsets[code];
+    out->u.basic.text.size = d->sizes[code];
+    return 1;
+}
+
 /* Scratch the mirror keeps for its callers, at least `bytes` long, until
  * the next call or the mirror's next build; NULL without memory. */
 void *db_columnar_scratch(db_stmt_t *s, size_t bytes)

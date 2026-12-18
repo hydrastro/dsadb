@@ -3230,6 +3230,9 @@ int db_columnar_typed(int type);
 int db_columnar_type(db_stmt_t *s, size_t column);
 void db_columnar_decode(long key, int type, db_value_t *out);
 long db_columnar_day(void);
+/* A TEXT column's string of a code: its bytes are the mirror's, valid
+ * until the mirror's next build or release. */
+int db_columnar_text(db_stmt_t *s, size_t column, long code, db_value_t *out);
 void *db_columnar_scratch(db_stmt_t *s, size_t bytes);
 void db_release_mirrors(db_t *db);
 void db_maybe_compact(db_t *db);
