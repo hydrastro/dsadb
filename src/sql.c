@@ -12238,7 +12238,7 @@ static db_status_t graph_pattern(parser_t *p, graph_pattern_t *pat, int reach, s
     graph_segment_t *s;
     memset(pat, 0, sizeof(*pat));
     graph_vertex_item(p, &pat->vars[0], &pat->labels[0], &pat->filters[0]);
-    while (p->status == DB_OK && (p->token == TK_MINUS || p->token == TK_LT || !pat->count)) {
+    while (p->status == DB_OK && (p->token == TK_MINUS || p->token == TK_LT)) {
         if (pat->count == GRAPH_SEGMENT_LIMIT) {
             p->status = db_fail_state(p->stmt->db, "54000", DB_LIMIT, offset,
                                       "a GRAPH_TABLE pattern takes at most 8 edge patterns");
@@ -12820,6 +12820,143 @@ static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match
  * are ordinary SQL: each path length is a chain of inner joins that
  * rechecks every visible vertex and edge, and the lengths are combined
  * with UNION ALL, one row per path (walk), as SQL/PGQ counts them. */
+/* (v IS label) alone: the rows of the label's vertex table. Its
+ * properties are bound through an edge mapping that touches the label,
+ * which the statement revalidates like an edge pattern's. */
+static db_derived_t *graph_vertex_source(parser_t *p, char **alias, db_graph_match_t *m, graph_pattern_t *pat)
+{
+    db_graph_spec_t *spec;
+    const db_graph_vertex_def_t *vertex;
+    const db_graph_edge_def_t *edge;
+    db_sql_text_t b;
+    graph_scan_t *scan;
+    char *names[DB_MAX_COLUMNS], *fields[DB_MAX_COLUMNS], *vars_out[DB_MAX_COLUMNS];
+    const char *columns[DB_MAX_COLUMNS], *labels[3], *key, *other;
+    graph_filter_t filter;
+    size_t n, i, j, count, at;
+    unsigned char slot;
+    expect_keyword(p, "columns");
+    expect(p, TK_LPAREN);
+    n = 0;
+    do {
+        if (n == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many GRAPH_TABLE columns"); return NULL; }
+        vars_out[n] = identifier(p);
+        expect(p, TK_DOT);
+        fields[n] = identifier(p);
+        expect_keyword(p, "as");
+        names[n++] = identifier(p);
+        if (p->status != DB_OK) return NULL;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    } while (p->status == DB_OK);
+    expect(p, TK_RPAREN);
+    expect(p, TK_RPAREN);
+    *alias = table_alias(p);
+    if (p->status != DB_OK) return NULL;
+    for (i = 0; i < n; i++) {
+        if (strcmp(vars_out[i], pat->vars[0])) {
+            p->status = db_fail_state(p->stmt->db, "42703", DB_NOT_FOUND, m->offset, "unknown GRAPH_TABLE pattern variable");
+            return NULL;
+        }
+        for (j = 0; j < i; j++)
+            if (!strcmp(names[i], names[j])) {
+                p->status = db_fail_state(p->stmt->db, "42701", DB_SYNTAX, m->offset, "duplicate GRAPH_TABLE column alias");
+                return NULL;
+            }
+    }
+    p->status = db_graph_spec_get(p->stmt->db, m->graph, &spec);
+    if (p->status != DB_OK) return NULL;
+    vertex = NULL;
+    for (i = 0; i < spec->vertices && !vertex; i++)
+        if (!strcmp(spec->vertex[i].label, pat->labels[0])) vertex = &spec->vertex[i];
+    edge = NULL;
+    slot = 0;
+    other = NULL;
+    for (i = 0; vertex && i < spec->edges && !edge; i++) {
+        if (!strcmp(spec->edge[i].src_table, vertex->table) && !strcmp(spec->edge[i].src_id, vertex->id)) slot = 0;
+        else if (!strcmp(spec->edge[i].dst_table, vertex->table) && !strcmp(spec->edge[i].dst_id, vertex->id)) slot = 2;
+        else continue;
+        edge = &spec->edge[i];
+        for (j = 0; j < spec->vertices; j++)
+            if (!strcmp(spec->vertex[j].table, slot ? edge->src_table : edge->dst_table) &&
+                !strcmp(spec->vertex[j].id, slot ? edge->src_id : edge->dst_id)) {
+                other = spec->vertex[j].label;
+                break;
+            }
+    }
+    if (!vertex || !edge || !other) {
+        db_free(p->stmt->db, spec);
+        p->status = vertex ? db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m->offset,
+                                           "a vertex alone needs its label on some edge of the graph")
+                           : db_fail_state(p->stmt->db, "42704", DB_NOT_FOUND, m->offset, "unknown vertex label");
+        return NULL;
+    }
+    m->src_label = db_arena_copy(p->stmt, slot ? other : vertex->label, strlen(slot ? other : vertex->label));
+    m->edge_label = db_arena_copy(p->stmt, edge->label, strlen(edge->label));
+    m->dst_label = db_arena_copy(p->stmt, slot ? vertex->label : other, strlen(slot ? vertex->label : other));
+    db_free(p->stmt->db, spec);
+    if (!m->src_label || !m->edge_label || !m->dst_label) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    p->status = db_graph_edge_get(p->stmt->db, m->graph, m->src_label, m->edge_label, m->dst_label, &m->edge);
+    if (p->status != DB_OK) return NULL;
+    key = slot ? m->edge.dst_id : m->edge.src_id;
+    filter = pat->filters[0];
+    count = 0;
+    for (i = 0; i < n; i++) {
+        columns[i] = !strcmp(fields[i], key) ? key : NULL;
+        if (!columns[i]) count++;
+    }
+    if (filter.field && !strcmp(filter.field, key)) filter.column = key;
+    else if (filter.field) count++;
+    if (count) {
+        m->fields = (db_graph_field_t *)db_arena_alloc(p->stmt, count * sizeof(*m->fields));
+        if (!m->fields) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+        memset(m->fields, 0, count * sizeof(*m->fields));
+        m->field_count = count;
+        for (i = at = 0; i < n; i++)
+            if (!columns[i]) { m->fields[at].slot = slot; m->fields[at++].name = fields[i]; }
+        if (filter.field && !filter.column) { m->fields[at].slot = slot; m->fields[at++].name = filter.field; }
+        labels[0] = m->src_label; labels[1] = m->edge_label; labels[2] = m->dst_label;
+        p->status = db_graph_bind_fields(p->stmt->db, m->graph, labels, &m->edge, m->fields, count, 0);
+        if (p->status != DB_OK) return NULL;
+        for (i = at = 0; i < n; i++) if (!columns[i]) columns[i] = m->fields[at++].column;
+        if (filter.field && !filter.column) filter.column = m->fields[at].column;
+    }
+    scan = (graph_scan_t *)db_arena_alloc(p->stmt, sizeof(*scan));
+    if (!scan) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    memset(scan, 0, sizeof(*scan));
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    db_sql_put(&b, "(SELECT ");
+    for (i = 0; i < n; i++) {
+        if (i) db_sql_put(&b, ", ");
+        graph_match_key(&b, "gv0", columns[i]);
+        db_sql_put(&b, " AS ");
+        db_sql_quoted(&b, names[i], '"');
+    }
+    db_sql_put(&b, " FROM ");
+    graph_scan_add(p, scan, key);
+    for (i = 0; i < n; i++) graph_scan_add(p, scan, columns[i]);
+    if (filter.field) graph_scan_add(p, scan, filter.column);
+    graph_match_from(&b, scan, slot ? m->edge.dst_table : m->edge.src_table, "gv0");
+    if (filter.field) {
+        db_sql_put(&b, " WHERE ");
+        graph_match_key(&b, "gv0", filter.column);
+        db_sql_put(&b, " = ");
+        db_sql_put(&b, filter.value);
+    }
+    db_sql_put(&b, ")");
+    {
+        db_derived_t *d;
+        d = graph_derive(p, alias, names, &b, scan, 1);
+        if (!d) return NULL;
+        m->auth_serial = p->stmt->db->auth_serial;
+        m->resolution_serial = p->stmt->db->resolution_serial;
+        m->next = p->stmt->graph_matches;
+        p->stmt->graph_matches = m;
+        return d;
+    }
+}
+
 static db_derived_t *graph_table_source(parser_t *p, char **alias)
 {
     static const char *const sql_alias[] = {"gv0", "ge1", "gv1"};
@@ -12860,6 +12997,13 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
     filters[1].field = filters[1].value = NULL;
     filters[1].column = NULL;
     if (graph_pattern(p, &pat, reach, m->offset) != DB_OK) return NULL;
+    if (!pat.count) {
+        if (reach) {
+            p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m->offset, "MATCH ANY needs an edge pattern");
+            return NULL;
+        }
+        return graph_vertex_source(p, alias, m, &pat);
+    }
     if (pat.count > 1) return graph_path_source(p, alias, m, &pat, reach);
     /* One edge pattern of several lengths with filters: filtering around
      * the union keeps each filter once. */

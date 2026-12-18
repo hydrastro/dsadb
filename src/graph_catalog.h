@@ -66,6 +66,10 @@ db_status_t db_graph_bind_fields(db_t *db, const char *graph, const char *const 
 /* Resolves and rechecks all mapped key SELECT columns, not row policies.
  * The caller still reads the projection through ordinary session SQL. */
 db_status_t db_graph_definition_get(db_t *db, const char *name, db_named_graph_t *out);
+/* The database's only property graph's name (64 bytes), or an error. */
+db_status_t db_graph_only(db_t *db, char *name);
+/* The labels, tables and keys of a graph; the caller frees it. */
+db_status_t db_graph_spec_get(db_t *db, const char *name, db_graph_spec_t **out);
 db_status_t db_property_graph(db_stmt_t *s);
 db_status_t db_graph_dependency(db_stmt_t *s);
 db_status_t db_graph_dump(db_t *db, db_dump_writer_t write, void *user);

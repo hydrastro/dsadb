@@ -3,7 +3,8 @@
 `graph_named_shortest_path` searches a named property graph from Python or
 C. It returns one path with the fewest hops, with equal-hop paths ordered by
 the alternating edge and vertex IDs. This is a DSADB API, not a SQL/PGQ
-`GRAPH_TABLE` or standalone GQL implementation.
+`GRAPH_TABLE` or GQL query; see below for `GRAPH_TABLE` and
+[gql.md](gql.md) for GQL, which compiles into it.
 
 ```python
 import dsadb
@@ -45,6 +46,11 @@ with dsadb.connect() as db:
 A bounded `GRAPH_TABLE` source supports one explicitly labeled outgoing
 edge and a list of projected mapped keys or declared properties. It can participate in
 ordinary outer SQL filtering, sorting, grouping, joins and CTEs.
+
+A pattern may also be a vertex alone, `MATCH (c IS city WHERE c.id = ?)
+COLUMNS (c.id AS id)`: the rows of the label's vertex table, with its
+declared properties bound through an edge mapping that touches the label
+(a label on no edge is refused).
 
 ```sql
 CREATE TABLE people (id INTEGER PRIMARY KEY);

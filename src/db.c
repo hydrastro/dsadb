@@ -10336,6 +10336,18 @@ static db_status_t prepare_text(db_t *db, const char *sql, db_stmt_t **out)
     }
     status = db_mysql_rewrite(db, sql, size, &text);
     if (status != DB_OK) return status;
+    {
+        char *gql;
+        status = db_gql_rewrite(db, text ? text : sql, text ? strlen(text) : size, &gql);
+        if (status != DB_OK) {
+            db_free(db, text);
+            return status;
+        }
+        if (gql) {
+            db_free(db, text);
+            text = gql;
+        }
+    }
     if (!text) return db_prepare_sql(db, sql, out);
     status = db_prepare_sql(db, text, out);
     db_free(db, text);

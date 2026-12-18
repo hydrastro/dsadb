@@ -359,6 +359,53 @@ static db_status_t read_spec(db_t *db, const char *name, db_named_graph_t *old, 
     return status;
 }
 
+typedef struct only_graph {
+    char name[64];
+    size_t count;
+} only_graph_t;
+
+static db_status_t only_row(db_t *db, const db_batch_t *b, size_t i, void *u)
+{
+    only_graph_t *o;
+    (void)db;
+    o = (only_graph_t *)u;
+    if (b->columns[0].type == DB_TEXT && b->columns[0].valid[i] && b->columns[0].texts[i].size < 64 && !o->count) {
+        memcpy(o->name, b->columns[0].texts[i].data, b->columns[0].texts[i].size);
+        o->name[b->columns[0].texts[i].size] = '\0';
+    }
+    o->count++;
+    return DB_OK;
+}
+
+/* The database's property graph when it has exactly one (GQL without USE). */
+db_status_t db_graph_only(db_t *db, char *name)
+{
+    only_graph_t o;
+    db_status_t status;
+    memset(&o, 0, sizeof(o));
+    if (!members_present(db)) return db_fail_state(db, "42704", DB_NOT_FOUND, 0, "no property graph: create one first");
+    status = catalog_sql(db, "SELECT DISTINCT name FROM " GRAPH_MEMBERS, NULL, 0, only_row, &o);
+    if (status != DB_OK) return status;
+    if (o.count != 1)
+        return db_fail_state(db, "42601", DB_SYNTAX, 0,
+                             o.count ? "name the graph: USE graph MATCH ..." : "no property graph: create one first");
+    strcpy(name, o.name);
+    return DB_OK;
+}
+
+/* A graph's labels with their tables and keys, for GQL (gql.c). Graphs
+ * of the earlier homogeneous shape have no labels: an error here. */
+db_status_t db_graph_spec_get(db_t *db, const char *name, db_graph_spec_t **out)
+{
+    db_named_graph_t old;
+    db_status_t status;
+    memset(&old, 0, sizeof(old));
+    status = read_spec(db, name, &old, out);
+    if (status == DB_OK && !*out)
+        status = db_fail_state(db, "0A000", DB_SYNTAX, 0, "GQL reads graphs made with CREATE PROPERTY GRAPH");
+    return status;
+}
+
 static void from_old(const db_named_graph_t *g, db_named_graph_edge_t *e)
 {
     memset(e, 0, sizeof(*e));

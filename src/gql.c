@@ -1,0 +1,1066 @@
+#include "internal.h"
+#include "graph_catalog.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <string.h>
+
+/* GQL (ISO/IEC 39075:2024) linear queries, compiled into the SQL/PGQ
+ * GRAPH_TABLE that runs them:
+ *
+ *   [USE graph] MATCH [ANY [SHORTEST]] path [, path ...] [WHERE condition]
+ *   RETURN [DISTINCT] item [AS name], ... [GROUP BY ...] [ORDER BY ...]
+ *   [OFFSET | SKIP n] [LIMIT n]
+ *
+ * A path is (v[:label | IS label] [{prop: value, ...}] [WHERE ...])
+ * joined by -[e:label]->, <-[e:label]-, -[e:label]- or ->, <-, -, an edge
+ * taking a {m,n} quantifier. Missing labels are inferred from the graph's
+ * definition; anonymous elements are named; a property map and a
+ * vertex's WHERE become filters, inline when GRAPH_TABLE takes them and
+ * in the outer WHERE otherwise; several paths are joined on the keys of
+ * the variables they share. RETURN of a bare element variable gives its
+ * key. Both languages so run through the same graph matching, privileges
+ * and row policies. Without USE the database's only property graph is
+ * read. db_gql_rewrite leaves other statements alone (out NULL). */
+
+enum { T_END, T_IDENT, T_QIDENT, T_STRING, T_NUMBER, T_PARAM, T_PUNCT };
+
+static int ci_ncmp(const char *a, const char *b, size_t n)
+{
+    size_t i;
+    int d;
+    for (i = 0; i < n; i++) {
+        d = tolower((unsigned char)a[i]) - tolower((unsigned char)b[i]);
+        if (d || !a[i]) return d;
+    }
+    return 0;
+}
+
+static int ci_cmp(const char *a, const char *b)
+{
+    size_t n, m;
+    n = strlen(a);
+    m = strlen(b);
+    return n != m ? 1 : ci_ncmp(a, b, n);
+}
+
+typedef struct tok {
+    int kind;
+    size_t at, len;
+} tok_t;
+
+#define GQL_ELEMENTS 64
+#define GQL_PATHS 8
+#define GQL_PAIRS 8
+#define GQL_COLUMNS 128
+
+typedef struct elem {
+    int edge, direction;          /* Edges: '>' (->), '<' (<-), '-' (either). */
+    char var[64], label[64];
+    int generated, label_quoted;
+    size_t path;
+    size_t quant_at, quant_end;   /* Token range of {m,n}, or equal. */
+    size_t pair_name[GQL_PAIRS], pair_value[GQL_PAIRS], pairs;
+    size_t where_at, where_end;   /* Token range of its WHERE condition. */
+    int inline_pair;              /* Pair index filtered inline, or -1. */
+    int inline_where;
+} elem_t;
+
+typedef struct path {
+    size_t first, count;          /* Elements first .. first + count. */
+    size_t prefix_at, prefix_end; /* ANY [SHORTEST] tokens. */
+} path_t;
+
+typedef struct column {
+    char var[64], name[64];       /* Property, or the key for a bare variable. */
+    size_t path;
+    int key;
+} column_t;
+
+typedef struct out {
+    db_t *db;
+    char *text;
+    size_t size, capacity;
+    int failed;
+    size_t params[64], nparam;     /* Token index of each ? written, in order. */
+    int params_lost;
+} out_t;
+
+typedef struct gql {
+    db_t *db;
+    const char *sql;
+    size_t size;
+    tok_t *toks;
+    size_t ntok;
+    elem_t elems[GQL_ELEMENTS];
+    size_t nelem;
+    path_t paths[GQL_PATHS];
+    size_t npath;
+    column_t columns[GQL_COLUMNS];
+    size_t ncolumn;
+    db_graph_spec_t *spec;
+    char graph[130];
+} gql_t;
+
+/* ---- tokens ---------------------------------------------------------- */
+
+static int push_tok(gql_t *g, size_t *cap, int kind, size_t at, size_t len)
+{
+    tok_t *grown;
+    if (g->ntok == *cap) {
+        *cap = *cap ? *cap * 2 : 64;
+        grown = (tok_t *)db_alloc(g->db, *cap * sizeof(tok_t));
+        if (!grown) return 0;
+        if (g->ntok) memcpy(grown, g->toks, g->ntok * sizeof(tok_t));
+        db_free(g->db, g->toks);
+        g->toks = grown;
+    }
+    g->toks[g->ntok].kind = kind;
+    g->toks[g->ntok].at = at;
+    g->toks[g->ntok].len = len;
+    g->ntok++;
+    return 1;
+}
+
+static db_status_t lex(gql_t *g)
+{
+    const char *s;
+    size_t i, j, cap;
+    s = g->sql;
+    cap = 0;
+    i = 0;
+    while (i < g->size) {
+        unsigned char c;
+        c = (unsigned char)s[i];
+        if (isspace(c)) { i++; continue; }
+        if (c == '-' && i + 1 < g->size && s[i + 1] == '-') {
+            while (i < g->size && s[i] != '\n') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < g->size && s[i + 1] == '*') {
+            for (i += 2; i + 1 < g->size && !(s[i] == '*' && s[i + 1] == '/'); i++) {}
+            i += 2;
+            continue;
+        }
+        j = i;
+        if (isalpha(c) || c == '_' || c >= 128) {
+            while (j < g->size && (isalnum((unsigned char)s[j]) || s[j] == '_' || (unsigned char)s[j] >= 128)) j++;
+            if (!push_tok(g, &cap, T_IDENT, i, j - i)) return db_alloc_error(g->db);
+        } else if (c == '"' || c == '`') {
+            for (j = i + 1; j < g->size; j++)
+                if (s[j] == (char)c) {
+                    if (j + 1 < g->size && s[j + 1] == (char)c) j++;
+                    else break;
+                }
+            if (j >= g->size) return db_fail_state(g->db, "42601", DB_SYNTAX, i, "unterminated quoted name");
+            j++;
+            if (!push_tok(g, &cap, T_QIDENT, i, j - i)) return db_alloc_error(g->db);
+        } else if (c == '\'') {
+            for (j = i + 1; j < g->size; j++)
+                if (s[j] == '\'') {
+                    if (j + 1 < g->size && s[j + 1] == '\'') j++;
+                    else break;
+                }
+            if (j >= g->size) return db_fail_state(g->db, "42601", DB_SYNTAX, i, "unterminated string");
+            j++;
+            if (!push_tok(g, &cap, T_STRING, i, j - i)) return db_alloc_error(g->db);
+        } else if (isdigit(c) || (c == '.' && i + 1 < g->size && isdigit((unsigned char)s[i + 1]))) {
+            while (j < g->size && (isalnum((unsigned char)s[j]) || s[j] == '.')) j++;
+            if (!push_tok(g, &cap, T_NUMBER, i, j - i)) return db_alloc_error(g->db);
+        } else if (c == '?') {
+            if (!push_tok(g, &cap, T_PARAM, i, 1)) return db_alloc_error(g->db);
+            j = i + 1;
+        } else if (c == '$') {
+            return db_fail_state(g->db, "0A000", DB_SYNTAX, i, "GQL $name parameters are not supported; use ?");
+        } else {
+            static const char *const two[] = {"->", "<-", "<=", ">=", "<>", "!=", "||", "::"};
+            size_t k, len;
+            len = 1;
+            for (k = 0; k < sizeof(two) / sizeof(two[0]); k++)
+                if (i + 1 < g->size && s[i] == two[k][0] && s[i + 1] == two[k][1]) len = 2;
+            /* "<-" before a digit is a comparison with a negative number. */
+            if (len == 2 && s[i] == '<' && s[i + 1] == '-' && i + 2 < g->size && isdigit((unsigned char)s[i + 2]))
+                len = 1;
+            if (!push_tok(g, &cap, T_PUNCT, i, len)) return db_alloc_error(g->db);
+            j = i + len;
+        }
+        i = j;
+    }
+    if (!push_tok(g, &cap, T_END, g->size, 0)) return db_alloc_error(g->db);
+    return DB_OK;
+}
+
+static int is_kw(const gql_t *g, size_t t, const char *word)
+{
+    size_t n;
+    n = strlen(word);
+    return g->toks[t].kind == T_IDENT && g->toks[t].len == n && !ci_ncmp(g->sql + g->toks[t].at, word, n);
+}
+
+static int is_punct(const gql_t *g, size_t t, const char *p)
+{
+    size_t n;
+    n = strlen(p);
+    return g->toks[t].kind == T_PUNCT && g->toks[t].len == n && !memcmp(g->sql + g->toks[t].at, p, n);
+}
+
+static db_status_t fail(gql_t *g, size_t t, const char *message)
+{
+    return db_fail_state(g->db, "42601", DB_SYNTAX, g->toks[t].at, message);
+}
+
+/* A name as SQL folds it: unquoted lower case, quoted exact. */
+static int name_of(const gql_t *g, size_t t, char *out, int *quoted)
+{
+    const tok_t *k;
+    size_t i, n;
+    k = &g->toks[t];
+    if (quoted) *quoted = k->kind == T_QIDENT;
+    if (k->kind == T_IDENT) {
+        if (k->len >= 64) return 0;
+        for (i = 0; i < k->len; i++) out[i] = (char)tolower((unsigned char)g->sql[k->at + i]);
+        out[k->len] = '\0';
+        return 1;
+    }
+    if (k->kind != T_QIDENT) return 0;
+    for (i = k->at + 1, n = 0; i + 1 < k->at + k->len && n < 63; i++) {
+        out[n++] = g->sql[i];
+        if (g->sql[i] == g->sql[k->at] && g->sql[i + 1] == g->sql[k->at]) i++;
+    }
+    out[n] = '\0';
+    return 1;
+}
+
+/* ---- output ---------------------------------------------------------- */
+
+static void put_n(out_t *o, const char *text, size_t n)
+{
+    char *grown;
+    size_t room;
+    if (o->failed) return;
+    if (o->size + n + 1 > o->capacity) {
+        room = o->capacity ? o->capacity * 2 : 256;
+        while (room < o->size + n + 1) room *= 2;
+        grown = (char *)db_alloc(o->db, room);
+        if (!grown) { o->failed = 1; return; }
+        if (o->size) memcpy(grown, o->text, o->size);
+        db_free(o->db, o->text);
+        o->text = grown;
+        o->capacity = room;
+    }
+    memcpy(o->text + o->size, text, n);
+    o->size += n;
+    o->text[o->size] = '\0';
+}
+
+static void put(out_t *o, const char *text) { put_n(o, text, strlen(text)); }
+
+static void put_quoted(out_t *o, const char *name)
+{
+    put(o, "\"");
+    for (; *name; name++) {
+        if (*name == '"') put(o, "\"");
+        put_n(o, name, 1);
+    }
+    put(o, "\"");
+}
+
+static void note_param(out_t *o, size_t t)
+{
+    if (o->nparam < sizeof(o->params) / sizeof(o->params[0])) o->params[o->nparam++] = t;
+    else o->params_lost = 1;
+}
+
+static void put_tok(gql_t *g, out_t *o, size_t t)
+{
+    if (g->toks[t].kind == T_PARAM) note_param(o, t);
+    put_n(o, g->sql + g->toks[t].at, g->toks[t].len);
+}
+
+/* Another buffer's text, and its parameters after this one's. */
+static void put_out(out_t *o, const out_t *from, size_t at, size_t n)
+{
+    size_t i;
+    put_n(o, from->text + at, n);
+    for (i = 0; i < from->nparam; i++) note_param(o, from->params[i]);
+    if (from->params_lost) o->params_lost = 1;
+}
+
+/* ---- elements -------------------------------------------------------- */
+
+static elem_t *find_var(gql_t *g, const char *var)
+{
+    size_t i;
+    for (i = 0; i < g->nelem; i++)
+        if (!strcmp(g->elems[i].var, var)) return &g->elems[i];
+    return NULL;
+}
+
+/* The output column for a variable's property (key: its key column). */
+static db_status_t column_for(gql_t *g, const char *var, const char *name, int key, size_t *out)
+{
+    elem_t *e;
+    size_t i;
+    for (i = 0; i < g->ncolumn; i++)
+        if (!strcmp(g->columns[i].var, var) && !strcmp(g->columns[i].name, name) && g->columns[i].key == key) {
+            *out = i;
+            return DB_OK;
+        }
+    if (g->ncolumn == GQL_COLUMNS) return db_fail(g->db, DB_LIMIT, 0, "too many GQL columns");
+    e = find_var(g, var);
+    strcpy(g->columns[g->ncolumn].var, var);
+    strcpy(g->columns[g->ncolumn].name, name);
+    g->columns[g->ncolumn].key = key;
+    g->columns[g->ncolumn].path = e ? e->path : 0;
+    *out = g->ncolumn++;
+    return DB_OK;
+}
+
+static db_status_t key_column(gql_t *g, const elem_t *e, char *key)
+{
+    size_t i;
+    if (!e->edge) {
+        for (i = 0; i < g->spec->vertices; i++)
+            if (!strcmp(g->spec->vertex[i].label, e->label)) { strcpy(key, g->spec->vertex[i].id); return DB_OK; }
+    } else {
+        for (i = 0; i < g->spec->edges; i++)
+            if (!strcmp(g->spec->edge[i].label, e->label)) { strcpy(key, g->spec->edge[i].id); return DB_OK; }
+    }
+    return db_fail_state(g->db, "42704", DB_NOT_FOUND, 0, "unknown graph label");
+}
+
+static void column_name(const gql_t *g, out_t *o, size_t c)
+{
+    char text[48];
+    sprintf(text, "gql_p%lu.gql_c%lu", (unsigned long)g->columns[c].path, (unsigned long)c);
+    put(o, text);
+}
+
+/* Variables of the pattern in an expression: var.prop reads a column,
+ * a bare element variable its key. Other text is copied as written. */
+static db_status_t put_expr(gql_t *g, out_t *o, size_t from, size_t to)
+{
+    size_t t, c;
+    char var[64], prop[64];
+    elem_t *e;
+    db_status_t status;
+    for (t = from; t < to; t++) {
+        if (t > from) put_n(o, g->sql + g->toks[t - 1].at + g->toks[t - 1].len,
+                            g->toks[t].at - g->toks[t - 1].at - g->toks[t - 1].len);
+        if ((g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) && name_of(g, t, var, NULL) &&
+            (e = find_var(g, var)) != NULL && !(t > from && is_punct(g, t - 1, "."))) {
+            if (t + 2 < to && is_punct(g, t + 1, ".") && name_of(g, t + 2, prop, NULL)) {
+                status = column_for(g, var, prop, 0, &c);
+                if (status != DB_OK) return status;
+                column_name(g, o, c);
+                t += 2;
+                continue;
+            }
+            if (!(t + 1 < to && is_punct(g, t + 1, "("))) {
+                char key[64];
+                status = key_column(g, e, key);
+                if (status == DB_OK) status = column_for(g, var, key, 1, &c);
+                if (status != DB_OK) return status;
+                column_name(g, o, c);
+                continue;
+            }
+        }
+        put_tok(g, o, t);
+    }
+    return DB_OK;
+}
+
+/* ---- parsing --------------------------------------------------------- */
+
+static size_t skip_group(const gql_t *g, size_t t)
+{
+    int depth;
+    depth = 0;
+    for (; g->toks[t].kind != T_END; t++) {
+        if (is_punct(g, t, "(") || is_punct(g, t, "[") || is_punct(g, t, "{")) depth++;
+        else if (is_punct(g, t, ")") || is_punct(g, t, "]") || is_punct(g, t, "}")) {
+            if (--depth == 0) return t + 1;
+        }
+    }
+    return t;
+}
+
+/* Inside ( ) or [ ]: [var] [: label | IS label] [{k: v, ...}] [WHERE ...]. */
+static db_status_t element(gql_t *g, size_t *t, int edge, const char *close)
+{
+    elem_t *e;
+    size_t i;
+    if (g->nelem == GQL_ELEMENTS) return fail(g, *t, "too many GQL pattern elements");
+    e = &g->elems[g->nelem];
+    memset(e, 0, sizeof(*e));
+    e->edge = edge;
+    e->inline_pair = -1;
+    e->path = g->npath;
+    if ((g->toks[*t].kind == T_IDENT && !is_kw(g, *t, "is") && !is_kw(g, *t, "where")) ||
+        g->toks[*t].kind == T_QIDENT) {
+        if (!name_of(g, *t, e->var, NULL)) return fail(g, *t, "name too long");
+        (*t)++;
+    } else {
+        sprintf(e->var, "gql_%c%lu", edge ? 'e' : 'v', (unsigned long)g->nelem);
+        e->generated = 1;
+    }
+    if (is_punct(g, *t, ":") || is_kw(g, *t, "is")) {
+        (*t)++;
+        if (!name_of(g, *t, e->label, &e->label_quoted)) return fail(g, *t, "expected a label");
+        (*t)++;
+        if (is_punct(g, *t, "&") || is_punct(g, *t, "|") || is_punct(g, *t, "!") || is_punct(g, *t, "%"))
+            return fail(g, *t, "label expressions are not supported; name one label");
+    }
+    if (is_punct(g, *t, "{")) {
+        (*t)++;
+        while (!is_punct(g, *t, "}")) {
+            if (e->pairs == GQL_PAIRS) return fail(g, *t, "too many properties in one map");
+            e->pair_name[e->pairs] = *t;
+            if (g->toks[*t].kind != T_IDENT && g->toks[*t].kind != T_QIDENT) return fail(g, *t, "expected a property");
+            (*t)++;
+            if (!is_punct(g, *t, ":")) return fail(g, *t, "expected : in a property map");
+            (*t)++;
+            if (g->toks[*t].kind != T_STRING && g->toks[*t].kind != T_NUMBER && g->toks[*t].kind != T_PARAM &&
+                !is_kw(g, *t, "true") && !is_kw(g, *t, "false"))
+                return fail(g, *t, "a property map takes literals or ?");
+            e->pair_value[e->pairs++] = *t;
+            (*t)++;
+            if (is_punct(g, *t, ",")) (*t)++;
+            else if (!is_punct(g, *t, "}")) return fail(g, *t, "expected , or } in a property map");
+        }
+        (*t)++;
+    }
+    if (is_kw(g, *t, "where")) {
+        (*t)++;
+        e->where_at = *t;
+        i = *t;
+        while (g->toks[i].kind != T_END && !is_punct(g, i, close)) {
+            if (is_punct(g, i, "(") || is_punct(g, i, "[") || is_punct(g, i, "{")) i = skip_group(g, i);
+            else i++;
+        }
+        e->where_end = i;
+        *t = i;
+    }
+    if (!is_punct(g, *t, close)) return fail(g, *t, close[0] == ')' ? "expected ) after a vertex" : "expected ] after an edge");
+    (*t)++;
+    g->nelem++;
+    return DB_OK;
+}
+
+static db_status_t path(gql_t *g, size_t *t)
+{
+    path_t *p;
+    db_status_t status;
+    if (g->npath == GQL_PATHS) return fail(g, *t, "too many GQL path patterns");
+    p = &g->paths[g->npath];
+    p->first = g->nelem;
+    p->prefix_at = p->prefix_end = *t;
+    if (is_kw(g, *t, "any") || is_kw(g, *t, "all")) {
+        (*t)++;
+        if (is_kw(g, *t, "shortest")) (*t)++;
+        p->prefix_end = *t;
+    }
+    if ((g->toks[*t].kind == T_IDENT || g->toks[*t].kind == T_QIDENT) && is_punct(g, *t + 1, "="))
+        return fail(g, *t, "path variables are not supported");
+    for (;;) {
+        if (!is_punct(g, *t, "(")) return fail(g, *t, "expected ( to start a vertex");
+        (*t)++;
+        status = element(g, t, 0, ")");
+        if (status != DB_OK) return status;
+        /* An edge: -[...]->, <-[...]-, -[...]-, or ->, <-, -. */
+        {
+            int direction;
+            size_t at;
+            at = *t;
+            direction = 0;
+            if (is_punct(g, *t, "<-")) direction = '<';
+            else if (is_punct(g, *t, "-")) direction = '-';
+            else if (is_punct(g, *t, "->")) direction = '>';
+            else break;
+            (*t)++;
+            if (direction != '>' && is_punct(g, *t, "[")) {
+                (*t)++;
+                status = element(g, t, 1, "]");
+                if (status != DB_OK) return status;
+                if (direction == '<') {
+                    if (!is_punct(g, *t, "-")) return fail(g, *t, "expected - after <-[...]");
+                } else if (is_punct(g, *t, "->")) direction = '>';
+                else if (!is_punct(g, *t, "-")) return fail(g, *t, "expected -> or - after -[...]");
+                (*t)++;
+            } else {
+                elem_t *e;
+                if (direction == '-' && is_punct(g, *t, ">")) { direction = '>'; (*t)++; }
+                if (g->nelem == GQL_ELEMENTS) return fail(g, at, "too many GQL pattern elements");
+                e = &g->elems[g->nelem++];
+                memset(e, 0, sizeof(*e));
+                e->edge = 1;
+                e->inline_pair = -1;
+                e->path = g->npath;
+                sprintf(e->var, "gql_e%lu", (unsigned long)(g->nelem - 1));
+                e->generated = 1;
+            }
+            g->elems[g->nelem - 1].direction = direction;
+            if (is_punct(g, *t, "{")) {
+                g->elems[g->nelem - 1].quant_at = *t;
+                *t = skip_group(g, *t);
+                g->elems[g->nelem - 1].quant_end = *t;
+            } else if (is_punct(g, *t, "*") || is_punct(g, *t, "+")) {
+                return fail(g, *t, "write a quantifier as {m,n}");
+            }
+        }
+    }
+    p->count = g->nelem - p->first;
+    g->npath++;
+    return DB_OK;
+}
+
+/* ---- labels ---------------------------------------------------------- */
+
+static int label_eq(const char *stored, const elem_t *e)
+{
+    return e->label_quoted ? !strcmp(stored, e->label) : !ci_cmp(stored, e->label);
+}
+
+static const char *vertex_table(const gql_t *g, const char *label)
+{
+    size_t i;
+    for (i = 0; i < g->spec->vertices; i++)
+        if (!strcmp(g->spec->vertex[i].label, label)) return g->spec->vertex[i].table;
+    return NULL;
+}
+
+static int vertex_label_of(const gql_t *g, const char *table, char *out)
+{
+    size_t i, found;
+    for (i = found = 0; i < g->spec->vertices; i++)
+        if (!strcmp(g->spec->vertex[i].table, table)) {
+            if (found++) return 0;
+            strcpy(out, g->spec->vertex[i].label);
+        }
+    return found == 1;
+}
+
+/* Every element's label as stored: written ones checked, missing ones
+ * inferred from edges, shared variables and a graph's only label. */
+static db_status_t resolve_labels(gql_t *g)
+{
+    size_t i, j, k, guard;
+    int changed;
+    elem_t *e, *other;
+    for (i = 0; i < g->nelem; i++) {
+        e = &g->elems[i];
+        if (!e->label[0]) continue;
+        if (!e->edge) {
+            for (j = 0; j < g->spec->vertices && !label_eq(g->spec->vertex[j].label, e); j++) {}
+            if (j == g->spec->vertices) return db_fail_state(g->db, "42704", DB_NOT_FOUND, 0, "unknown vertex label");
+            strcpy(e->label, g->spec->vertex[j].label);
+        } else {
+            for (j = 0; j < g->spec->edges && !label_eq(g->spec->edge[j].label, e); j++) {}
+            if (j == g->spec->edges) return db_fail_state(g->db, "42704", DB_NOT_FOUND, 0, "unknown edge label");
+            strcpy(e->label, g->spec->edge[j].label);
+        }
+        e->label_quoted = 1;
+    }
+    for (guard = 0, changed = 1; changed && guard < 64; guard++) {
+        changed = 0;
+        for (i = 0; i < g->nelem; i++) {
+            e = &g->elems[i];
+            if (e->label[0]) continue;
+            /* The same variable labeled elsewhere. */
+            for (j = 0; j < g->nelem; j++) {
+                other = &g->elems[j];
+                if (j != i && other->label[0] && !strcmp(other->var, e->var)) {
+                    strcpy(e->label, other->label);
+                    changed = 1;
+                    break;
+                }
+            }
+            if (e->label[0]) continue;
+            if (!e->edge) {
+                if (g->spec->vertices == 1) { strcpy(e->label, g->spec->vertex[0].label); changed = 1; continue; }
+                /* From a labeled edge beside it in its path. */
+                for (k = 0; k < 2 && !e->label[0]; k++) {
+                    const elem_t *edge;
+                    const char *table;
+                    size_t at;
+                    if (k == 0 && (i == g->paths[e->path].first)) continue;
+                    if (k == 1 && i + 1 >= g->paths[e->path].first + g->paths[e->path].count) continue;
+                    at = k == 0 ? i - 1 : i + 1;
+                    edge = &g->elems[at];
+                    if (!edge->label[0]) continue;
+                    for (j = 0; j < g->spec->edges && strcmp(g->spec->edge[j].label, edge->label); j++) {}
+                    if (j == g->spec->edges) continue;
+                    /* The vertex before an edge -> is its source. */
+                    if (edge->direction == '-' &&
+                        strcmp(g->spec->edge[j].src_table, g->spec->edge[j].dst_table)) continue;
+                    table = (k == 0) == (edge->direction == '<') ? g->spec->edge[j].src_table :
+                            g->spec->edge[j].dst_table;
+                    if (vertex_label_of(g, table, e->label)) changed = 1;
+                }
+            } else {
+                const elem_t *left, *right;
+                size_t found, pick;
+                left = &g->elems[i - 1];
+                right = &g->elems[i + 1];
+                for (j = found = pick = 0; j < g->spec->edges; j++) {
+                    const db_graph_edge_def_t *d;
+                    const char *lt, *rt;
+                    int fits;
+                    d = &g->spec->edge[j];
+                    lt = left->label[0] ? vertex_table(g, left->label) : NULL;
+                    rt = right->label[0] ? vertex_table(g, right->label) : NULL;
+                    fits = 0;
+                    if (e->direction != '<' && (!lt || !strcmp(lt, d->src_table)) && (!rt || !strcmp(rt, d->dst_table)))
+                        fits = 1;
+                    if (e->direction != '>' && (!lt || !strcmp(lt, d->dst_table)) && (!rt || !strcmp(rt, d->src_table)))
+                        fits = 1;
+                    if (fits) { found++; pick = j; }
+                }
+                if (found == 1) { strcpy(e->label, g->spec->edge[pick].label); changed = 1; }
+            }
+        }
+    }
+    for (i = 0; i < g->nelem; i++)
+        if (!g->elems[i].label[0])
+            return db_fail_state(g->db, "42601", DB_SYNTAX, 0,
+                                 g->elems[i].edge ? "cannot tell an edge's label: give it one" :
+                                                    "cannot tell a vertex's label: give it one");
+    return DB_OK;
+}
+
+/* ---- the SQL --------------------------------------------------------- */
+
+static int single_value(const gql_t *g, size_t t)
+{
+    return g->toks[t].kind == T_STRING || g->toks[t].kind == T_NUMBER || g->toks[t].kind == T_PARAM;
+}
+
+/* A vertex's WHERE of the form var.prop = value, as GRAPH_TABLE takes. */
+static int simple_where(const gql_t *g, const elem_t *e)
+{
+    char var[64];
+    return e->where_end == e->where_at + 5 && name_of(g, e->where_at, var, NULL) && !strcmp(var, e->var) &&
+           is_punct(g, e->where_at + 1, ".") && (g->toks[e->where_at + 2].kind == T_IDENT ||
+                                                 g->toks[e->where_at + 2].kind == T_QIDENT) &&
+           is_punct(g, e->where_at + 3, "=") && single_value(g, e->where_at + 4);
+}
+
+static void put_element(gql_t *g, out_t *o, elem_t *e)
+{
+    put_quoted(o, e->var);
+    put(o, " IS ");
+    put_quoted(o, e->label);
+    if (e->edge) return;
+    if (e->pairs && single_value(g, e->pair_value[0]) && (!e->where_end || e->pair_value[0] < e->where_at)) {
+        e->inline_pair = 0;
+        put(o, " WHERE ");
+        put_quoted(o, e->var);
+        put(o, ".");
+        put_tok(g, o, e->pair_name[0]);
+        put(o, " = ");
+        put_tok(g, o, e->pair_value[0]);
+    } else if (e->where_end && simple_where(g, e)) {
+        size_t t;
+        e->inline_where = 1;
+        put(o, " WHERE ");
+        put_quoted(o, e->var);
+        for (t = e->where_at + 1; t < e->where_end; t++) {
+            if (t == e->where_at + 3) put(o, " ");
+            put_tok(g, o, t);
+            if (t == e->where_at + 3) put(o, " ");
+        }
+    }
+}
+
+static db_status_t put_path(gql_t *g, out_t *o, size_t p)
+{
+    path_t *path;
+    elem_t *e;
+    size_t i, t, n;
+    char text[64];
+    path = &g->paths[p];
+    put(o, "GRAPH_TABLE (");
+    put(o, g->graph);
+    put(o, " MATCH ");
+    for (t = path->prefix_at; t < path->prefix_end; t++) {
+        put_tok(g, o, t);
+        put(o, " ");
+    }
+    for (i = path->first; i < path->first + path->count; i++) {
+        e = &g->elems[i];
+        if (!e->edge) {
+            put(o, "(");
+            put_element(g, o, e);
+            put(o, ")");
+            continue;
+        }
+        put(o, e->direction == '<' ? "<-[" : "-[");
+        put_element(g, o, e);
+        put(o, e->direction == '>' ? "]->" : "]-");
+        for (t = e->quant_at; t < e->quant_end; t++) put_tok(g, o, t);
+    }
+    put(o, " COLUMNS (");
+    for (i = n = 0; i < g->ncolumn; i++) {
+        if (g->columns[i].path != p) continue;
+        if (n++) put(o, ", ");
+        put_quoted(o, g->columns[i].var);
+        put(o, ".");
+        put_quoted(o, g->columns[i].name);
+        sprintf(text, " AS gql_c%lu", (unsigned long)i);
+        put(o, text);
+    }
+    put(o, ")) AS ");
+    sprintf(text, "gql_p%lu", (unsigned long)p);
+    put(o, text);
+    return DB_OK;
+}
+
+static size_t clause_end(const gql_t *g, size_t t)
+{
+    static const char *const stops[] = {"where", "return", "group", "order", "offset", "skip", "limit",
+                                        "match", "optional", "next", "let", "filter", "union"};
+    size_t k;
+    while (g->toks[t].kind != T_END && !is_punct(g, t, ";")) {
+        if (is_punct(g, t, "(") || is_punct(g, t, "[") || is_punct(g, t, "{")) { t = skip_group(g, t); continue; }
+        for (k = 0; k < sizeof(stops) / sizeof(stops[0]); k++)
+            if (is_kw(g, t, stops[k])) return t;
+        t++;
+    }
+    return t;
+}
+
+static db_status_t compile(gql_t *g, out_t *o, size_t start)
+{
+    size_t t, where_at, where_end, ret_at, ret_end, group_at, group_end, order_at, order_end;
+    size_t offset_at, offset_end, limit_at, limit_end, i, j, items;
+    int distinct, any_where;
+    char name[130];
+    db_status_t status;
+    out_t from, cond;
+    t = start;
+    g->graph[0] = '\0';
+    if (is_kw(g, t, "use")) {
+        int quoted;
+        t++;
+        if (!name_of(g, t, name, &quoted)) return fail(g, t, "expected a graph name after USE");
+        strcpy(g->graph, "");
+        memcpy(g->graph, g->sql + g->toks[t].at, g->toks[t].len < 129 ? g->toks[t].len : 129);
+        g->graph[g->toks[t].len < 129 ? g->toks[t].len : 129] = '\0';
+        status = db_graph_spec_get(g->db, name, &g->spec);
+        if (status != DB_OK) return status;
+        t++;
+    }
+    if (!is_kw(g, t, "match")) return fail(g, t, "expected MATCH");
+    t++;
+    if (!g->spec) {
+        /* The database's only property graph. */
+        status = db_graph_only(g->db, name);
+        if (status != DB_OK) return status;
+        g->graph[0] = '\0';
+        {
+            out_t q;
+            memset(&q, 0, sizeof(q));
+            q.db = g->db;
+            put_quoted(&q, name);
+            if (q.failed || q.size >= sizeof(g->graph)) { db_free(g->db, q.text); return db_alloc_error(g->db); }
+            strcpy(g->graph, q.text);
+            db_free(g->db, q.text);
+        }
+        status = db_graph_spec_get(g->db, name, &g->spec);
+        if (status != DB_OK) return status;
+    }
+    for (;;) {
+        status = path(g, &t);
+        if (status != DB_OK) return status;
+        if (!is_punct(g, t, ",")) break;
+        t++;
+    }
+    status = resolve_labels(g);
+    if (status != DB_OK) return status;
+    where_at = where_end = ret_at = ret_end = group_at = group_end = order_at = order_end = 0;
+    offset_at = offset_end = limit_at = limit_end = 0;
+    if (is_kw(g, t, "where")) { where_at = ++t; t = where_end = clause_end(g, t); }
+    if (!is_kw(g, t, "return")) {
+        if (is_kw(g, t, "match") || is_kw(g, t, "optional") || is_kw(g, t, "next") || is_kw(g, t, "let") ||
+            is_kw(g, t, "filter") || is_kw(g, t, "union"))
+            return fail(g, t, "one MATCH and one RETURN per GQL query here");
+        return fail(g, t, "expected RETURN");
+    }
+    t++;
+    distinct = 0;
+    if (is_kw(g, t, "distinct")) { distinct = 1; t++; }
+    else if (is_kw(g, t, "all")) t++;
+    if (is_punct(g, t, "*")) return fail(g, t, "RETURN * is not supported; name the items");
+    ret_at = t;
+    t = ret_end = clause_end(g, t);
+    if (is_kw(g, t, "group")) {
+        if (!is_kw(g, t + 1, "by")) return fail(g, t, "expected GROUP BY");
+        group_at = t + 2;
+        t = group_end = clause_end(g, t + 2);
+    }
+    if (is_kw(g, t, "order")) {
+        if (!is_kw(g, t + 1, "by")) return fail(g, t, "expected ORDER BY");
+        order_at = t + 2;
+        t = order_end = clause_end(g, t + 2);
+    }
+    for (i = 0; i < 2; i++) {
+        if ((is_kw(g, t, "offset") || is_kw(g, t, "skip")) && !offset_at) { offset_at = ++t; t = offset_end = clause_end(g, t); }
+        if (is_kw(g, t, "limit") && !limit_at) { limit_at = ++t; t = limit_end = clause_end(g, t); }
+    }
+    if (is_punct(g, t, ";")) t++;
+    if (g->toks[t].kind != T_END) return fail(g, t, "unexpected text after the GQL query");
+    /* RETURN items, each named. */
+    put(o, distinct ? "SELECT DISTINCT " : "SELECT ");
+    for (i = ret_at, items = 0; i < ret_end; i = j + 1) {
+        size_t as;
+        int depth;
+        char var[64];
+        for (j = i, depth = 0, as = 0; j < ret_end; j++) {
+            if (is_punct(g, j, "(") || is_punct(g, j, "[")) depth++;
+            else if (is_punct(g, j, ")") || is_punct(g, j, "]")) depth--;
+            else if (!depth && is_punct(g, j, ",")) break;
+            else if (!depth && is_kw(g, j, "as")) as = j;
+        }
+        if (j == i) return fail(g, i, "expected a RETURN item");
+        if (items++) put(o, ", ");
+        status = put_expr(g, o, i, as ? as : j);
+        if (status != DB_OK) return status;
+        if (as) {
+            put(o, " ");
+            for (as++; as < j; as++) put_tok(g, o, as);
+        } else if (j == i + 3 && is_punct(g, i + 1, ".") && name_of(g, i, var, NULL) && find_var(g, var)) {
+            out_t n;
+            memset(&n, 0, sizeof(n));
+            n.db = g->db;
+            put_n(&n, g->sql + g->toks[i].at, g->toks[i + 2].at + g->toks[i + 2].len - g->toks[i].at);
+            if (n.failed) return db_alloc_error(g->db);
+            put(o, " AS ");
+            put_quoted(o, n.text);
+            db_free(g->db, n.text);
+        } else if (j == i + 1 && name_of(g, i, var, NULL) && find_var(g, var)) {
+            put(o, " AS ");
+            put_quoted(o, var);
+        }
+    }
+    /* The outer condition: WHERE, moved filters, and the keys shared by
+     * paths, read before FROM is written so its columns exist. */
+    memset(&cond, 0, sizeof(cond));
+    cond.db = g->db;
+    any_where = 0;
+    if (where_at) {
+        put(&cond, "(");
+        status = put_expr(g, &cond, where_at, where_end);
+        put(&cond, ")");
+        any_where = 1;
+    } else status = DB_OK;
+    for (i = 0; status == DB_OK && i < g->nelem; i++) {
+        elem_t *e;
+        size_t c, k;
+        e = &g->elems[i];
+        /* The inline choice is made as paths are written: decide it now. */
+        e->inline_pair = !e->edge && e->pairs && single_value(g, e->pair_value[0]) &&
+                         (!e->where_end || e->pair_value[0] < e->where_at) ? 0 : -1;
+        e->inline_where = !e->edge && e->inline_pair < 0 && e->where_end && simple_where(g, e);
+        for (k = 0; status == DB_OK && k < e->pairs; k++) {
+            char prop[64];
+            if ((int)k == e->inline_pair) continue;
+            if (e->quant_end > e->quant_at) return fail(g, e->pair_name[k], "filters on a quantified edge are not supported");
+            if (!name_of(g, e->pair_name[k], prop, NULL)) return fail(g, e->pair_name[k], "name too long");
+            status = column_for(g, e->var, prop, 0, &c);
+            if (status != DB_OK) break;
+            if (any_where++) put(&cond, " AND ");
+            column_name(g, &cond, c);
+            put(&cond, " = ");
+            put_tok(g, &cond, e->pair_value[k]);
+        }
+        if (status == DB_OK && e->where_end && !e->inline_where) {
+            if (e->quant_end > e->quant_at) return fail(g, e->where_at, "filters on a quantified edge are not supported");
+            if (any_where++) put(&cond, " AND ");
+            put(&cond, "(");
+            status = put_expr(g, &cond, e->where_at, e->where_end);
+            put(&cond, ")");
+        }
+    }
+    if (status != DB_OK) { db_free(g->db, cond.text); return status; }
+    /* Each path after the first joins on the variables it shares. */
+    memset(&from, 0, sizeof(from));
+    from.db = g->db;
+    for (i = 1; status == DB_OK && i < g->npath; i++) {
+        size_t a, b, joined;
+        for (a = g->paths[i].first, joined = 0; a < g->paths[i].first + g->paths[i].count; a++) {
+            for (b = 0; b < g->paths[i].first; b++) {
+                char key[64];
+                size_t left, right;
+                if (strcmp(g->elems[a].var, g->elems[b].var)) continue;
+                if (g->elems[a].edge != g->elems[b].edge || strcmp(g->elems[a].label, g->elems[b].label)) {
+                    db_free(g->db, cond.text);
+                    return db_fail_state(g->db, "42601", DB_SYNTAX, 0, "a shared variable has one label");
+                }
+                status = key_column(g, &g->elems[b], key);
+                if (status == DB_OK) status = column_for(g, g->elems[b].var, key, 1, &left);
+                if (status != DB_OK) break;
+                if (g->ncolumn == GQL_COLUMNS) { status = db_fail(g->db, DB_LIMIT, 0, "too many GQL columns"); break; }
+                right = g->ncolumn++;
+                g->columns[right] = g->columns[left];
+                g->columns[right].path = i;
+                {
+                    char text[64];
+                    put(&from, joined++ ? " AND " : "");
+                    sprintf(text, "gql_p%lu.gql_c%lu = gql_p%lu.gql_c%lu", (unsigned long)g->columns[left].path,
+                            (unsigned long)left, (unsigned long)i, (unsigned long)right);
+                    put(&from, text);
+                }
+                break;
+            }
+        }
+        if (!joined) put(&from, "TRUE");
+        put(&from, "\001");
+    }
+    /* Columns read by the clauses after WHERE exist before FROM is written. */
+    {
+        out_t scratch;
+        memset(&scratch, 0, sizeof(scratch));
+        scratch.db = g->db;
+        if (status == DB_OK && group_at) status = put_expr(g, &scratch, group_at, group_end);
+        if (status == DB_OK && order_at) status = put_expr(g, &scratch, order_at, order_end);
+        if (status == DB_OK && offset_at) status = put_expr(g, &scratch, offset_at, offset_end);
+        if (status == DB_OK && limit_at) status = put_expr(g, &scratch, limit_at, limit_end);
+        db_free(g->db, scratch.text);
+    }
+    /* A path with no column reads its first element's key. */
+    for (i = 0; status == DB_OK && i < g->npath; i++) {
+        size_t c, k;
+        char key[64];
+        for (k = 0; k < g->ncolumn && g->columns[k].path != i; k++) {}
+        if (k < g->ncolumn) continue;
+        status = key_column(g, &g->elems[g->paths[i].first], key);
+        if (status == DB_OK && g->ncolumn == GQL_COLUMNS) status = db_fail(g->db, DB_LIMIT, 0, "too many GQL columns");
+        if (status != DB_OK) break;
+        c = g->ncolumn++;
+        strcpy(g->columns[c].var, g->elems[g->paths[i].first].var);
+        strcpy(g->columns[c].name, key);
+        g->columns[c].key = 1;
+        g->columns[c].path = i;
+    }
+    if (status != DB_OK) { db_free(g->db, cond.text); db_free(g->db, from.text); return status; }
+    put(o, " FROM ");
+    {
+        const char *on;
+        on = from.text;
+        for (i = 0; i < g->npath; i++) {
+            if (i) put(o, " JOIN ");
+            put_path(g, o, i);
+            if (i) {
+                const char *end;
+                end = strchr(on, '\001');
+                put(o, " ON ");
+                put_n(o, on, (size_t)(end - on));
+                on = end + 1;
+            }
+        }
+    }
+    db_free(g->db, from.text);
+    if (cond.size) {
+        put(o, " WHERE ");
+        put_out(o, &cond, 0, cond.size);
+    }
+    db_free(g->db, cond.text);
+    /* Parameters in the outer condition came after the paths' in the
+     * GQL text only if they were written there: check the order below. */
+    if (group_at) {
+        put(o, " GROUP BY ");
+        status = put_expr(g, o, group_at, group_end);
+        if (status != DB_OK) return status;
+    }
+    if (order_at) {
+        put(o, " ORDER BY ");
+        status = put_expr(g, o, order_at, order_end);
+        if (status != DB_OK) return status;
+    }
+    if (offset_at) {
+        put(o, " OFFSET ");
+        status = put_expr(g, o, offset_at, offset_end);
+        if (status != DB_OK) return status;
+        put(o, " ROWS");
+    }
+    if (limit_at) {
+        put(o, " FETCH FIRST ");
+        status = put_expr(g, o, limit_at, limit_end);
+        if (status != DB_OK) return status;
+        put(o, " ROWS ONLY");
+    }
+    if (o->failed) return db_alloc_error(g->db);
+    for (i = 1; i < o->nparam && !o->params_lost; i++)
+        if (o->params[i - 1] > o->params[i]) break;
+    if (o->params_lost || i < o->nparam)
+        return db_fail_state(g->db, "0A000", DB_SYNTAX, 0,
+                             "these ? parameters would change order in GRAPH_TABLE: write literals there");
+    return DB_OK;
+}
+
+static int starts_with_word(const char *s, size_t size, size_t *at, const char *word)
+{
+    size_t n;
+    while (*at < size && isspace((unsigned char)s[*at])) (*at)++;
+    n = strlen(word);
+    if (*at + n > size || ci_ncmp(s + *at, word, n)) return 0;
+    if (*at + n < size && (isalnum((unsigned char)s[*at + n]) || s[*at + n] == '_')) return 0;
+    *at += n;
+    return 1;
+}
+
+db_status_t db_gql_rewrite(db_t *db, const char *sql, size_t size, char **out)
+{
+    gql_t *g;
+    out_t o;
+    size_t at, start, prefix;
+    db_status_t status;
+    int explain;
+    *out = NULL;
+    at = 0;
+    explain = starts_with_word(sql, size, &at, "explain");
+    if (explain) starts_with_word(sql, size, &at, "analyze");
+    else at = 0;
+    prefix = at;
+    {
+        size_t probe;
+        probe = at;
+        if (!starts_with_word(sql, size, &probe, "match")) {
+            /* USE graph MATCH, not MySQL's USE database. */
+            probe = at;
+            if (!starts_with_word(sql, size, &probe, "use")) return DB_OK;
+            while (probe < size && isspace((unsigned char)sql[probe])) probe++;
+            if (probe < size && sql[probe] == '"') {
+                for (probe++; probe < size && sql[probe] != '"'; probe++) {}
+                probe++;
+            } else while (probe < size && (isalnum((unsigned char)sql[probe]) || sql[probe] == '_')) probe++;
+            if (!starts_with_word(sql, size, &probe, "match")) return DB_OK;
+        }
+    }
+    g = (gql_t *)db_calloc(db, 1, sizeof(*g));
+    if (!g) return db_alloc_error(db);
+    g->db = db;
+    g->sql = sql;
+    g->size = size;
+    memset(&o, 0, sizeof(o));
+    o.db = db;
+    status = lex(g);
+    start = 0;
+    while (status == DB_OK && g->toks[start].at < prefix) start++;
+    if (status == DB_OK) {
+        if (explain) {
+            put_n(&o, sql, prefix);
+            put(&o, " ");
+        }
+        status = compile(g, &o, start);
+    }
+    db_free(db, g->spec);
+    db_free(db, g->toks);
+    db_free(db, g);
+    if (status != DB_OK) {
+        db_free(db, o.text);
+        return status;
+    }
+    *out = o.text;
+    return DB_OK;
+}

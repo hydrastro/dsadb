@@ -1380,6 +1380,9 @@ db_status_t db_copy_write(db_stmt_t *s);
 /* sql rewritten into standard SQL in *out (db_alloc'd), or NULL when it
  * needs no rewriting. */
 db_status_t db_mysql_rewrite(db_t *db, const char *sql, size_t size, char **out);
+/* GQL's MATCH ... RETURN as the SQL that runs it (gql.c); NULL when the
+ * text is not GQL. */
+db_status_t db_gql_rewrite(db_t *db, const char *sql, size_t size, char **out);
 /* FOREIGN_KEY_CHECKS = 1: the foreign keys that waited, added. */
 db_status_t db_pending_keys(db_t *db);
 /* SQL/MED foreign tables (src/foreign.c). */
