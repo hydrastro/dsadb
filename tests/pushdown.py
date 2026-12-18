@@ -121,6 +121,38 @@ def compare(db, rng, label, rounds):
             check(db.execute(base % cond), db.execute(base % plain(cond)), (label, join, v))
 
 
+JOINS = [
+    "SELECT o.id, d.id, d.price FROM item o {join} cheap d ON d.id = o.grp WHERE {fix:o.grp}",
+    "SELECT o.id, d.id FROM item o {join} cheap d ON d.grp = o.grp AND {fix:d.id} WHERE o.id < 60",
+    "SELECT o.id, d.id, d.grp FROM item o {join} every_id d ON d.grp = o.grp WHERE {fix:d.id}",
+    "SELECT o.id, d.id FROM item o {join} (SELECT id, grp FROM note) d ON d.id = o.grp WHERE {fix:o.grp}",
+    "SELECT t.name, d.id FROM tag t {join} item o ON o.grp = t.grp {join} cheap d ON d.id = o.id WHERE {fix:t.grp}",
+    "SELECT o.id, t.name, d.id FROM item o JOIN tag t ON t.grp = o.grp {join} cheap d ON d.grp = t.grp "
+    "WHERE {fix:t.grp}",
+    "SELECT o.id FROM item o WHERE {fix:o.grp} AND o.grp IN (SELECT id FROM every_id)",
+    "SELECT o.id FROM item o WHERE {fix:o.grp} AND o.grp NOT IN (SELECT id FROM note)",
+    "SELECT o.id FROM item o WHERE {fix:o.grp} AND o.grp NOT IN (SELECT id FROM every_id)",
+    "SELECT o.id FROM item o WHERE {fix:o.grp} AND EXISTS (SELECT 1 FROM cheap d WHERE d.id = o.grp)",
+    "SELECT o.id, d.n FROM item o JOIN grouped d ON d.grp = o.grp WHERE {fix:o.grp}",
+]
+
+
+def joins(db, rng, label):
+    for shape in JOINS:
+        for join in ('JOIN', 'LEFT JOIN', 'RIGHT JOIN', 'FULL JOIN'):
+            if '{join}' not in shape and join != 'JOIN':
+                continue
+            for _ in range(4):
+                column = shape.split('{fix:')[1].split('}')[0]
+                if rng.random() < 0.6:
+                    fix = '%s = %s' % (column, literal(value(rng, 'int'), 'int'))
+                else:
+                    fix = '%s IN (%s)' % (column, ', '.join(literal(value(rng, 'int'), 'int') for _ in range(3)))
+                q = shape.replace('{join}', join).replace('{fix:%s}' % column, fix)
+                want = shape.replace('{join}', join).replace('{fix:%s}' % column, plain(fix))
+                check(db.execute(q), db.execute(want), (label, q))
+
+
 def history():
     rng = random.Random(41)
     for indexes in ((), ('id',), ('e',), ('id', 'e')):
@@ -231,12 +263,16 @@ def randomized(seed):
     with dsadb.connect() as db:
         load(db, rng)
         compare(db, rng, 'loaded', 6)
+        joins(db, rng, 'loaded joins')
+        plan = db.execute("EXPLAIN SELECT o.id FROM item o JOIN cheap d ON d.id = o.grp WHERE o.grp = 3")[0][0]
+        check('KEY PUSHED' in plan, True, 'joined view plan')
         db.execute("BEGIN")
         db.execute("UPDATE item SET grp = 7, id = id + 1000 WHERE id % 9 = 0")
         db.execute("DELETE FROM note WHERE grp = 3")
         db.execute("INSERT INTO note VALUES (7, 7, 'new'), (NULL, 7, 'null')")
         db.execute("DELETE FROM tag WHERE weight % 2 = 0")
         compare(db, rng, 'in transaction', 4)
+        joins(db, rng, 'joins in transaction')
         db.execute("ROLLBACK")
         compare(db, rng, 'rolled back', 3)
         plan = db.execute("EXPLAIN SELECT * FROM cheap d WHERE d.id = 3")[0][0]

@@ -2149,6 +2149,8 @@ typedef enum db_set_op {
  * table, so that the arm reads only rows holding one of them (db.c,
  * pushed_access). The arms keep their predicates, WHERE its conjunct. */
 typedef struct db_pushdown {
+    struct db_derived *derived;
+    struct db_pushdown *next;
     db_expr_t **values;
     db_value_t *bound;
     size_t count, arm_count;

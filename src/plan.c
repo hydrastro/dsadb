@@ -3981,25 +3981,27 @@ static int pushdown_arms(db_stmt_t *q, db_set_t *set, size_t column, db_pushdown
     return pushdown_arms(q, set->left, column, pd, room) && pushdown_arms(q, set->right, column, pd, room);
 }
 
-/* The first top-level conjunct col = value or col IN (values) on a column
- * of the FROM derived table. */
-static db_expr_t *pushdown_conjunct(db_stmt_t *s, db_expr_t *expr, size_t *column)
+/* The first top-level conjunct col = value or col IN (values), values
+ * fixed for one execution, on a column in [lo, hi) (on `want` alone
+ * unless it is DB_NONE). */
+static db_expr_t *pushdown_conjunct(db_expr_t *expr, size_t lo, size_t hi, size_t want, size_t *column)
 {
     db_expr_t *found, *arg, *col, *value;
     if (!expr) return NULL;
     if (expr->op == OP_AND) {
-        found = pushdown_conjunct(s, expr->left, column);
-        return found ? found : pushdown_conjunct(s, expr->right, column);
+        found = pushdown_conjunct(expr->left, lo, hi, want, column);
+        return found ? found : pushdown_conjunct(expr->right, lo, hi, want, column);
     }
     if (expr->op == OP_EQ && expr->left && expr->right) {
         col = expr->left->op == OP_COLUMN ? expr->left : expr->right;
         value = col == expr->left ? expr->right : expr->left;
-        if (col->op != OP_COLUMN || col->index >= s->left_width || !is_bound_value(value)) return NULL;
+        if (col->op != OP_COLUMN || col->index < lo || col->index >= hi || (want != DB_NONE && col->index != want) ||
+            !is_bound_value(value)) return NULL;
         *column = col->index;
         return expr;
     }
-    if (expr->op == OP_IN && expr->left && expr->left->op == OP_COLUMN && expr->left->index < s->left_width &&
-        expr->left->next) {
+    if (expr->op == OP_IN && expr->left && expr->left->op == OP_COLUMN && expr->left->index >= lo &&
+        expr->left->index < hi && (want == DB_NONE || expr->left->index == want) && expr->left->next) {
         for (arg = expr->left->next; arg; arg = arg->next) if (!is_bound_value(arg)) return NULL;
         *column = expr->left->index;
         return expr;
@@ -4007,26 +4009,97 @@ static db_expr_t *pushdown_conjunct(db_stmt_t *s, db_expr_t *expr, size_t *colum
     return NULL;
 }
 
+/* A column of the joined row: its type, or DB_NULL when unknown. */
+static int pushdown_type(db_stmt_t *s, size_t column)
+{
+    db_join_t *join;
+    size_t i;
+    if (column < s->left_width)
+        return column < ds_vec_size(&s->table->columns) ?
+               ((db_column_t *)ds_vec_at(&s->table->columns, column))->type : DB_NULL;
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        join = (db_join_t *)ds_vec_at(&s->joins, i);
+        if (column >= join->start && column < join->start + join->width && join->table &&
+            column - join->start < ds_vec_size(&join->table->columns))
+            return ((db_column_t *)ds_vec_at(&join->table->columns, column - join->start))->type;
+    }
+    return DB_NULL;
+}
+
+/* Conjuncts true in every row the statement keeps: WHERE's, every inner
+ * join's ON, and the derived table's own ON when it joins as the inner
+ * or optional side (rows it drops there never join). */
+static size_t pushdown_sources(db_stmt_t *s, const db_join_t *own, db_expr_t **out)
+{
+    db_join_t *join;
+    size_t i, n;
+    n = 0;
+    if (s->where) out[n++] = s->where;
+    for (i = 0; i < ds_vec_size(&s->joins) && n < 32; i++) {
+        join = (db_join_t *)ds_vec_at(&s->joins, i);
+        if (!join->on) continue;
+        if (join->kind == JOIN_INNER || join->kind == JOIN_CROSS ||
+            (join == own && (join->kind == JOIN_LEFT || join->kind == JOIN_SEMI)))
+            out[n++] = join->on;
+    }
+    return n;
+}
+
+/* An equality a = b of two columns, a in [lo, hi) and b outside it, among
+ * the top-level conjuncts of expr; the next after *seen. */
+static db_expr_t *pushdown_link(db_expr_t *expr, size_t lo, size_t hi, size_t *inside, size_t *outside)
+{
+    db_expr_t *found;
+    size_t a, b;
+    if (!expr) return NULL;
+    if (expr->op == OP_AND) {
+        found = pushdown_link(expr->left, lo, hi, inside, outside);
+        return found ? found : pushdown_link(expr->right, lo, hi, inside, outside);
+    }
+    if (expr->op != OP_EQ || !expr->left || !expr->right || expr->left->op != OP_COLUMN ||
+        expr->right->op != OP_COLUMN) return NULL;
+    a = expr->left->index;
+    b = expr->right->index;
+    if (b >= lo && b < hi) { size_t t; t = a; a = b; b = t; }
+    if (a < lo || a >= hi || (b >= lo && b < hi)) return NULL;
+    *inside = a;
+    *outside = b;
+    return expr;
+}
+
 #define PUSHDOWN_ARMS 64
 
-static db_status_t plan_pushdown(db_stmt_t *s)
+/* The values fixed for one column of the derived table in [lo, hi): a
+ * conjunct on it, or one on a column an equality joins it to. */
+static db_status_t plan_pushdown_one(db_stmt_t *s, db_derived_t *d, const db_join_t *own, size_t lo, size_t hi)
 {
     db_pushdown_t *pd;
-    db_derived_t *d;
-    db_expr_t *conjunct, *arg;
-    size_t column, i;
-    d = s->left_derived;
-    if (s->kind != ST_SELECT || !d || !d->query || d->recursive || d->match || d->file || d->call ||
-        s->left_programs) return DB_OK;
-    conjunct = pushdown_conjunct(s, s->where, &column);
+    db_expr_t *sources[33], *conjunct, *arg;
+    size_t n, i, j, column, inside, outside;
+    int type;
+    if (!d || !d->query || d->recursive || d->match || d->file || d->call) return DB_OK;
+    n = pushdown_sources(s, own, sources);
+    conjunct = NULL;
+    column = inside = DB_NONE;
+    for (i = 0; !conjunct && i < n; i++) conjunct = pushdown_conjunct(sources[i], lo, hi, DB_NONE, &column);
+    /* Through an equality with a column of another input: same type, not
+     * text (a collation could equate other strings). */
+    for (i = 0; !conjunct && i < n; i++) {
+        if (!pushdown_link(sources[i], lo, hi, &inside, &outside)) continue;
+        type = pushdown_type(s, inside);
+        if (type == DB_NULL || type == DB_TEXT || type != pushdown_type(s, outside)) continue;
+        for (j = 0; !conjunct && j < n; j++) conjunct = pushdown_conjunct(sources[j], outside, outside + 1, outside, &column);
+        if (conjunct) column = inside;
+    }
     if (!conjunct) return DB_OK;
     pd = (db_pushdown_t *)db_arena_alloc(s, sizeof(*pd));
     if (!pd) return db_alloc_error(s->db);
     memset(pd, 0, sizeof(*pd));
+    pd->derived = d;
     pd->arms = (db_stmt_t **)db_arena_alloc(s, PUSHDOWN_ARMS * sizeof(*pd->arms));
     pd->columns = (size_t *)db_arena_alloc(s, PUSHDOWN_ARMS * sizeof(*pd->columns));
     if (!pd->arms || !pd->columns) return db_alloc_error(s->db);
-    if (!pushdown_arms(d->query, NULL, column, pd, PUSHDOWN_ARMS) || !pd->arm_count) return DB_OK;
+    if (!pushdown_arms(d->query, NULL, column - lo, pd, PUSHDOWN_ARMS) || !pd->arm_count) return DB_OK;
     if (conjunct->op == OP_EQ) pd->count = 1;
     else for (arg = conjunct->left->next; arg; arg = arg->next) pd->count++;
     pd->values = (db_expr_t **)db_arena_alloc(s, pd->count * sizeof(*pd->values));
@@ -4034,7 +4107,27 @@ static db_status_t plan_pushdown(db_stmt_t *s)
     if (!pd->values || !pd->bound) return db_alloc_error(s->db);
     if (conjunct->op == OP_EQ) pd->values[0] = conjunct->left->op == OP_COLUMN ? conjunct->right : conjunct->left;
     else for (arg = conjunct->left->next, i = 0; arg; arg = arg->next) pd->values[i++] = arg;
+    pd->next = s->pushdown;
     s->pushdown = pd;
+    return DB_OK;
+}
+
+static db_status_t plan_pushdown(db_stmt_t *s)
+{
+    db_join_t *join;
+    db_status_t status;
+    size_t i;
+    if (s->kind != ST_SELECT || s->left_programs) return DB_OK;
+    if (s->left_derived) {
+        status = plan_pushdown_one(s, s->left_derived, NULL, 0, s->left_width);
+        if (status != DB_OK) return status;
+    }
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        join = (db_join_t *)ds_vec_at(&s->joins, i);
+        if (!join->derived || join->lateral_refs || join->kind == JOIN_ANTI) continue;
+        status = plan_pushdown_one(s, join->derived, join, join->start, join->start + join->width);
+        if (status != DB_OK) return status;
+    }
     return DB_OK;
 }
 

@@ -8540,18 +8540,20 @@ static db_status_t pushed_access(db_stmt_t *s, int *taken)
     return DB_OK;
 }
 
-/* The values WHERE fixes for the FROM derived table's column, handed to
- * its arms for this materialization (clear: taken back). */
-static void push_values(db_stmt_t *s, int clear)
+/* The values the statement fixes for a column of a FROM derived table,
+ * handed to its arms for this materialization (clear: taken back). */
+static void push_values(db_stmt_t *s, const db_derived_t *d, int clear)
 {
     db_pushdown_t *pd;
     size_t i;
-    pd = s->pushdown;
-    for (i = 0; !clear && i < pd->count; i++) pd->bound[i] = bound_value(s, pd->values[i]);
-    for (i = 0; i < pd->arm_count; i++) {
-        pd->arms[i]->pushed_values = clear ? NULL : pd->bound;
-        pd->arms[i]->pushed_count = clear ? 0 : pd->count;
-        pd->arms[i]->pushed_column = pd->columns[i];
+    for (pd = s->pushdown; pd; pd = pd->next) {
+        if (pd->derived != d) continue;
+        for (i = 0; !clear && i < pd->count; i++) pd->bound[i] = bound_value(s, pd->values[i]);
+        for (i = 0; i < pd->arm_count; i++) {
+            pd->arms[i]->pushed_values = clear ? NULL : pd->bound;
+            pd->arms[i]->pushed_count = clear ? 0 : pd->count;
+            pd->arms[i]->pushed_column = pd->columns[i];
+        }
     }
 }
 
@@ -9317,9 +9319,9 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     if (status != DB_OK) goto failed;
     if (!stmt->explain_only) {
         if (stmt->left_derived) {
-            if (stmt->pushdown) push_values(stmt, 0);
+            if (stmt->pushdown) push_values(stmt, stmt->left_derived, 0);
             status = stmt->left_programs ? enclosed_source(stmt) : materialize_source(stmt, stmt->left_derived, 0);
-            if (stmt->pushdown) push_values(stmt, 1);
+            if (stmt->pushdown) push_values(stmt, stmt->left_derived, 1);
             if (status != DB_OK) goto failed;
         }
         if (stmt->info) {
@@ -9331,7 +9333,9 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
             join = (db_join_t *)ds_vec_at(&stmt->joins, i);
             if (join->lateral_refs) join->lateral_stale = 1;
             else if (join->derived) {
+                if (stmt->pushdown) push_values(stmt, join->derived, 0);
                 status = materialize_source(stmt, join->derived, 0);
+                if (stmt->pushdown) push_values(stmt, join->derived, 1);
                 if (status != DB_OK) goto failed;
             }
             if (join->info) {
