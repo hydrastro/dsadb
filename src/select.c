@@ -2258,7 +2258,8 @@ db_status_t db_average_total(db_stmt_t *s, db_aggregate_t *agg, db_value_t *stat
  * then folds it as it does). */
 #define COLUMNAR_GROUPS 65536
 static db_status_t columnar_group_entries(db_stmt_t *s, size_t stride, size_t offset, size_t most, int dates,
-                                          unsigned char **out, size_t *groups, size_t *null_entry)
+                                          unsigned char **out, size_t *groups, size_t *null_entry, size_t *early,
+                                          size_t *at)
 {
     db_group_key_t *group;
     const db_instruction_t *code;
@@ -2376,6 +2377,22 @@ static db_status_t columnar_group_entries(db_stmt_t *s, size_t stride, size_t of
         if (!entry_of[d]) entry_of[d] = ++count;
         row_group[i] = (unsigned int)entry_of[d];
     }
+    /* Where the scan would presize its map (presize_groups): at the
+     * 1024th row it keeps, with the groups of the rows before it. */
+    *early = *at = 0;
+    {
+        size_t kept, most_seen;
+        kept = most_seen = 0;
+        for (i = 0; i < n; i++) {
+            if (!row_group[i]) continue;
+            if (++kept == 1024) {
+                *early = most_seen;
+                *at = i + 1;
+                break;
+            }
+            if (row_group[i] > most_seen) most_seen = row_group[i];
+        }
+    }
     /* The scan keeps its groups in order while room for one more group
      * remains, checked at every row: fewer than `most`, to be sure. */
     if (count >= most) {
@@ -2489,7 +2506,7 @@ static db_status_t columnar_hash_groups(db_stmt_t *s)
 {
     db_map_t map;
     unsigned char *entries;
-    size_t count, null_e, i, offset, stride, one, cursor, width;
+    size_t count, null_e, i, offset, stride, one, cursor, width, early, at;
     const void *stored_key;
     void *stored_value;
     db_status_t status;
@@ -2497,7 +2514,7 @@ static db_status_t columnar_hash_groups(db_stmt_t *s)
     offset = (sizeof(db_value_t) + 15) / 16 * 16;
     stride = (offset + width + 15) / 16 * 16;
     s->db->mirror_pins++;
-    status = columnar_group_entries(s, stride, offset, (size_t)-1, 1, &entries, &count, &null_e);
+    status = columnar_group_entries(s, stride, offset, (size_t)-1, 1, &entries, &count, &null_e, &early, &at);
     s->db->mirror_pins--;
     if (status != DB_OK) return status;
     one = 1;
@@ -3003,6 +3020,58 @@ static void presize_groups(db_stmt_t *s, size_t entry, size_t used)
         db_clear_error(s->db);
 }
 
+/* presize_groups as the scan calls it before its row `at`, `early`
+ * groups made: a plain scan (the mirror reads only tables it would scan
+ * so), at that position. */
+static void presize_at(db_stmt_t *s, size_t entry, size_t early, size_t at)
+{
+    size_t position;
+    int plain;
+    position = s->position;
+    plain = s->plain_scan;
+    s->position = at;
+    if (!plain) s->plain_scan = 1;
+    presize_groups(s, entry, early * entry);
+    s->position = position;
+    s->plain_scan = plain;
+}
+
+/* The mirror's groups in int_groups, moved into the hybrid map as the
+ * scan would move them: the groups of its first rows, then the map
+ * presized as the scan presizes it at row `at`, then the rest. */
+static db_status_t columnar_map_groups(db_stmt_t *s, size_t entry, size_t early, size_t at)
+{
+    db_int_groups_t *g;
+    unsigned char *entries;
+    size_t i, count, stride, offset;
+    db_status_t status;
+    g = s->int_groups;
+    entries = g->entries;
+    count = g->count;
+    stride = g->stride;
+    offset = g->offset;
+    g->entries = NULL;
+    g->count = 0;
+    int_groups_free(s);
+    status = DB_OK;
+    for (i = 0; i < count && status == DB_OK; i++) {
+        void *state;
+        if (at && i == early) presize_at(s, entry, early, at);
+        state = db_map_emplace(&s->hybrid_map, entries + i * stride, NULL);
+        if (!state) status = db_alloc_error(s->db);
+        else memcpy(state, entries + i * stride + offset, s->aggregate_state_bytes);
+    }
+    if (status == DB_OK && at && early == count) presize_at(s, entry, early, at);
+    if (status != DB_OK)
+        for (i--; i < count; i++) {
+            size_t a;
+            for (a = 0; a < ds_vec_size(&s->aggregates); a++)
+                db_value_release(s->db, (db_value_t *)(entries + i * stride + offset) + a);
+        }
+    db_free(s->db, entries);
+    return status;
+}
+
 static db_status_t hybrid_build(db_stmt_t *s)
 {
     db_value_t cells[DB_MAX_COLUMNS + 1], *state;
@@ -3026,10 +3095,10 @@ static db_status_t hybrid_build(db_stmt_t *s)
         /* From the column mirror, when every group fits the budget as the
          * scan below would keep them. */
         unsigned char *entries;
-        size_t count, null_e;
+        size_t count, null_e, early, at;
         s->db->mirror_pins++;
         status = columnar_group_entries(s, s->int_groups->stride, s->int_groups->offset, s->sort_memory / entry, 1,
-                                        &entries, &count, &null_e);
+                                        &entries, &count, &null_e, &early, &at);
         s->db->mirror_pins--;
         if (status == DB_OK) {
             const db_value_t *first;
@@ -3040,10 +3109,11 @@ static db_status_t hybrid_build(db_stmt_t *s)
             s->hashing_groups = 0;
             db_drop_join_hashes(s);
             /* DATE keys: the scan leaves these groups at its first row,
-             * for the map, which takes them in the same order. */
+             * for the map, which takes them in the same order, and grows
+             * as the scan grows it. */
             first = count ? (const db_value_t *)entries : NULL;
             if (first && null_e == 1 && count > 1) first = (const db_value_t *)(entries + s->int_groups->stride);
-            if (first && first->type == DB_DATE) return int_groups_spill(s);
+            if (first && first->type == DB_DATE) return columnar_map_groups(s, entry, early, at);
             return DB_OK;
         }
         if (status != DB_DONE) {

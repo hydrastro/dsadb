@@ -230,6 +230,25 @@ def write(db, rng, state):
                    (rng.randint(1, state["next"]),))
 
 
+def scale(dsadb):
+    """Groups by a DATE in the scan's order past its 1024th row, where the
+    scan presizes its map: tables large enough, with NULL keys, and WHEREs
+    that move the 1024th kept row."""
+    db = dsadb.connect(memory_limit=1 << 30)
+    db.execute("CREATE TABLE e (id INTEGER PRIMARY KEY, g INTEGER, d DATE, x DOUBLE PRECISION, s VARCHAR(8))")
+    for rows, days in ((300000, 365), (60000, 700), (5000, 300), (2000, 1500), (40000, 20000)):
+        CONTEXT.update(rows=rows, days=days)
+        db.execute("DELETE FROM e")
+        db.execute("INSERT INTO e SELECT i, i % 16, CASE WHEN i % 97 = 0 THEN NULL "
+                   "ELSE DATE '2024-01-01' + ((i % 9973) * 7919 % ?) END, (i % 1000) * 0.5, "
+                   "CASE i % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END "
+                   "FROM generate_series(1, ?) AS s(i)", (days, rows))
+        for where in ("", " WHERE x > 400", " WHERE s = 'b' AND g < 3", " WHERE d >= DATE '2024-03-01'"):
+            both(db, "SELECT d, count(*), max(x), min(g) FROM e%s GROUP BY d" % where)
+            both(db, "SELECT g, count(d), max(d) FROM e%s GROUP BY g" % where)
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 6
@@ -262,6 +281,7 @@ def main():
         used = db.execute("SELECT mirror_builds + mirror_catch_ups FROM dsadb_storage WHERE relname = 'm'")[0][0]
         assert used > 0, ("the mirror never answered", seed)
         db.close()
+    scale(dsadb)
     print("columnar types: %d checks passed" % CHECKS[0])
 
 
