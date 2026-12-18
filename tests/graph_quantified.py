@@ -508,6 +508,81 @@ def reach_segments(vertices, shape, edge_sets, filters):
     return sorted(found)
 
 
+def native_search():
+    """MATCH ANY over integer keys runs natively (native_graph_search on)
+    or as the recursive query (off): the same rows, against the model,
+    for each direction, filters at either end, minimum lengths above one,
+    bounded and open lengths, edges to missing or hidden vertices, a row
+    policy, parameters and repeated executions."""
+    rng = random.Random(71)
+    for trial in range(10):
+        key = 'INTEGER'   # Property graph keys are INTEGER.
+        vertices = set(range(1, rng.randint(4, 12)))
+        edges = [(100 + i, rng.randint(1, max(vertices) + 2), rng.randint(1, max(vertices) + 2))
+                 for i in range(rng.randint(2, 25))]
+        lit = (lambda v: "'k%d'" % v) if key == 'TEXT' else str
+        back = (lambda v: int(v[1:])) if key == 'TEXT' else (lambda v: v)
+        with dsadb.connect() as db:
+            db.execute("CREATE TABLE spot (id %s PRIMARY KEY, kind INTEGER)" % key)
+            db.execute("CREATE TABLE hop (id INTEGER PRIMARY KEY, a %s, b %s)" % (key, key))
+            for v in vertices:
+                db.execute("INSERT INTO spot VALUES (%s, %d)" % (lit(v), v % 3))
+            for e, a, b in edges:
+                db.execute("INSERT INTO hop VALUES (%d, %s, %s)" % (e, lit(a), lit(b)))
+            db.execute("CREATE PROPERTY GRAPH mesh VERTEX TABLES (spot KEY (id) LABEL spot PROPERTIES (kind)) "
+                       "EDGE TABLES (hop KEY (id) SOURCE KEY (a) REFERENCES spot (id) "
+                       "DESTINATION KEY (b) REFERENCES spot (id) LABEL hop)")
+            for lo, hi in ((1, 1), (1, 3), (2, 4), (1, None), (2, None), (3, None)):
+                q = '{%d,%s}' % (lo, '' if hi is None else hi)
+                want = reachable(vertices, edges, lo, hi)
+                for arrow in ('->', '<-', '-'):
+                    if arrow == '->':
+                        pattern = "(x IS spot)-[e IS hop]->%s(y IS spot)" % q
+                        model = want
+                    elif arrow == '<-':
+                        pattern = "(x IS spot)<-[e IS hop]-%s(y IS spot)" % q
+                        model = {(t, s) for s, t in reachable(vertices, [(e, b, a) for e, a, b in edges], lo, hi)}
+                        model = {(s, t) for t, s in model}
+                    else:
+                        pattern = "(x IS spot)-[e IS hop]-%s(y IS spot)" % q
+                        both = edges + [(e + 1000, b, a) for e, a, b in edges]
+                        model = reachable(vertices, both, lo, hi)
+                    rows = {}
+                    for setting in ('on', 'off'):
+                        db.execute("SET native_graph_search = %s" % setting)
+                        sql = ("SELECT s, t FROM GRAPH_TABLE (mesh MATCH ANY %s COLUMNS (x.id AS s, y.id AS t)) g"
+                               "%s" % (pattern, ' ' * (setting == 'off')))
+                        rows[setting] = sorted((back(s), back(t)) for s, t in db.execute(sql))
+                        plan = db.execute("EXPLAIN " + sql)[0][0]
+                        check(['NATIVE BREADTH FIRST' in plan], [setting == 'on' and key != 'TEXT'],
+                              ('plan', trial, key, setting, arrow, q))
+                    check(rows['on'], rows['off'], ('native', trial, key, arrow, q))
+                    check(rows['on'], sorted(model), ('native model', trial, key, arrow, q))
+                db.execute("SET native_graph_search = on")
+                # A filter at the start, at the end, and a parameter.
+                for v in sorted(vertices)[:3]:
+                    q2 = ("SELECT t FROM GRAPH_TABLE (mesh MATCH ANY (x IS spot WHERE x.id = ?)-[e IS hop]->%s"
+                          "(y IS spot) COLUMNS (y.id AS t)) g" % q)
+                    check(sorted(back(t) for (t,) in db.execute(q2, (lit(v).strip("'"),) if key == 'TEXT' else (v,))),
+                          sorted(t for s, t in want if s == v), ('start filter', trial, key, q, v))
+                    q3 = ("SELECT s FROM GRAPH_TABLE (mesh MATCH ANY (x IS spot)-[e IS hop]->%s"
+                          "(y IS spot WHERE y.id = %s) COLUMNS (x.id AS s)) g" % (q, lit(v)))
+                    check(sorted(back(s) for (s,) in db.execute(q3)), sorted(s for s, t in want if t == v),
+                          ('end filter', trial, key, q, v))
+            # A row policy hides vertices from a role: their edges go too.
+            for sql in ("CREATE ROLE walker", "GRANT SELECT ON spot TO walker", "GRANT SELECT ON hop TO walker",
+                        "ALTER TABLE spot ENABLE ROW LEVEL SECURITY", "CREATE POLICY some ON spot USING (kind <> 1)",
+                        "SET SESSION AUTHORIZATION walker"):
+                db.execute(sql)
+            seen = {v for v in vertices if v % 3 != 1}
+            for setting in ('on', 'off'):
+                db.execute("SET native_graph_search = %s" % setting)
+                got = db.execute("SELECT s, t FROM GRAPH_TABLE (mesh MATCH ANY (x IS spot)-[e IS hop]->{1,}"
+                                 "(y IS spot) COLUMNS (x.id AS s, y.id AS t)) g" + ' ' * (setting == 'off'))
+                check(sorted((back(s), back(t)) for s, t in got), sorted(reachable(seen, edges, 1, None)),
+                      ('policy', trial, key, setting))
+
+
 def multi_segment_any():
     """MATCH ANY over several edge patterns: one row per pair of ends,
     against a search of its own, and against DISTINCT over the walks
@@ -599,5 +674,6 @@ undirected()
 property_filters()
 multi_segment()
 multi_segment_any()
+native_search()
 errors()
 print("quantified GRAPH_TABLE: %d checks passed" % checks)

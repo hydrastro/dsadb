@@ -188,10 +188,23 @@ FROM GRAPH_TABLE(net MATCH (x IS place WHERE x.name = 'A')-[r IS road]-{1,2}(y I
 
 `MATCH ANY` (or `MATCH ANY SHORTEST`, the same here, since only the end
 vertices are projected) returns each pair of end vertices joined by at
-least one path of the allowed lengths, once. Nothing enumerates paths: a
-breadth-first search runs as a recursive query over the vertex keys, so
-cycles and dense graphs cost at most vertices × lengths states. The bound
-may be as long as 65,535 edges, or open, `{m,}`.
+least one path of the allowed lengths, once. Nothing enumerates paths:
+a breadth-first search visits each (vertex, length) state once, so cycles
+and dense graphs cost at most vertices × lengths states. The bound may be
+as long as 65,535 edges, or open, `{m,}`.
+
+The search runs natively. The starts, every edge and every destination
+vertex are read once, through the caller's privileges and policies, laid
+out as a compressed sparse row (numbered by key when the keys are compact,
+after dsa's radix sort otherwise) and searched with per-search stamps, so
+each start costs its own reach. For `{1,n}` and `{1,}` one state per
+vertex is enough, since the shortest length decides. `EXPLAIN` shows
+`NATIVE BREADTH FIRST SEARCH OVER CSR`. `SET native_graph_search = off`
+(default on, `DSADB_DEFAULT_NATIVE_GRAPH_SEARCH`) runs the same search as a
+recursive SQL query instead, as before; the tests compare the two. A
+search from one vertex of 100,000 over 300,000 edges reaching 94,000
+vertices went from 573 ms as a recursive query to 113 ms; short searches
+cost about the same either way, the edge read setting the floor.
 
 ```sql
 -- Every city reachable from A, by any number of roads.
@@ -211,8 +224,7 @@ start of a search, and around all lengths at once when there are
 several; each appears once in the generated query, so a `?` keeps its
 place among the statement's parameters. A property filter is bound
 and revalidated like a projected property. Policies and privileges apply
-to every vertex and edge the search passes, as for paths. From one start in a graph of 20,000 cities and 80,000 roads, every
-reachable city is found in about a tenth of a second.
+to every vertex and edge the search passes, as for paths.
 
 #### Several edge patterns
 

@@ -3823,6 +3823,11 @@ static void sort_subquery(db_derived_t *d, int collation)
 /* FOR SYSTEM_TIME keeps a version only when its row end is past the
  * first bound (the lesser, for BETWEEN SYMMETRIC): the history's arm is
  * told so for this materialization, and keep_versions still decides. */
+static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offset);
+
+/* A derived table's rows, for sources computed from another (graph_reach.c). */
+db_status_t db_derived_materialize(db_stmt_t *s, db_derived_t *d) { return materialize_source(s, d, 0); }
+
 static db_status_t time_bound(db_stmt_t *s, db_derived_t *d)
 {
     db_value_t bound[2];
@@ -3853,6 +3858,7 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offs
     if (d->ready) return DB_OK;
     if (d->recursive) return materialize_recursive(s, d);
     if (d->match) return db_match_materialize(s, d);
+    if (d->reach) return db_reach_materialize(s, d);
     if (d->file) return db_copy_read(s, d);
     if (d->call) {
         int empty;

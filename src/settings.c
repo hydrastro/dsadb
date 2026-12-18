@@ -78,6 +78,10 @@
 #if DSADB_DEFAULT_HYBRID_PROBE_LIMIT < 0 || DSADB_DEFAULT_HYBRID_PROBE_LIMIT > DB_HYBRID_PROBE_MAX
 #error DSADB_DEFAULT_HYBRID_PROBE_LIMIT must be between 0 and 128
 #endif
+#ifndef DSADB_DEFAULT_NATIVE_GRAPH_SEARCH
+#define DSADB_DEFAULT_NATIVE_GRAPH_SEARCH 1
+#endif
+
 #ifndef DSADB_DEFAULT_PERIOD_DELTA_LIMIT
 #define DSADB_DEFAULT_PERIOD_DELTA_LIMIT 256
 #endif
@@ -305,7 +309,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "beyond it the statement reads the table instead. Zero sets no limit", NULL },
     { "period_delta_limit", SETTING_INT, 0, 1L << 20, DSADB_DEFAULT_PERIOD_DELTA_LIMIT,
       "distinct changed slots retained per period index (an interval tree over an index on a period's start "
-      "and end) before rebuilding on a later read. Zero discards the tree on the first change", NULL }
+      "and end) before rebuilding on a later read. Zero discards the tree on the first change", NULL },
+    { "native_graph_search", SETTING_BOOL, 0, 1, DSADB_DEFAULT_NATIVE_GRAPH_SEARCH,
+      "on runs GRAPH_TABLE's and GQL's MATCH ANY over integer keys as a native breadth-first search over "
+      "a compressed sparse row of the visible edges; off keeps the recursive query", NULL }
 };
 
 static int spec_kind(int kind)
@@ -421,7 +428,7 @@ const char *db_setting_category(int which)
         return "Lock Management";
     case DB_SETTING_PAGED_SECONDARY:
     case DB_SETTING_HYBRID_SEARCH: case DB_SETTING_SPATIAL_DELTA_LIMIT: case DB_SETTING_HYBRID_PROBE_LIMIT: case DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS:
-    case DB_SETTING_CANDIDATE_BUDGET: case DB_SETTING_PERIOD_DELTA_LIMIT:
+    case DB_SETTING_CANDIDATE_BUDGET: case DB_SETTING_PERIOD_DELTA_LIMIT: case DB_SETTING_NATIVE_GRAPH_SEARCH:
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:
     case DB_SETTING_DISTINCT_MAP:
         return "Query Tuning / Planner Method Configuration";

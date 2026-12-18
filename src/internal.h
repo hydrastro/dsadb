@@ -1211,10 +1211,20 @@ typedef struct db_search_cycle {
 } db_search_cycle_t;
 
 struct db_match;
+/* MATCH ANY's search run natively (graph_reach.c): the derived table's
+ * query gives the starts, edges every (source, destination) pair the
+ * caller may read, vertices the destination keys the caller may read. */
+typedef struct db_reach {
+    struct db_derived *edges, *vertices;
+    size_t lo, hi;
+    int unbounded;
+} db_reach_t;
+
 typedef struct db_derived {
     const char *arm_label;         /* Compound query inputs have a cursor, no private table. */
     const char *view_key;          /* The view this derived table reads, if one. */
     struct db_match *match;        /* MATCH_RECOGNIZE over the query's rows. */
+    db_reach_t *reach;             /* MATCH ANY's native search (graph_reach.c). */
     db_source_kind_t kind;
     db_op_t comparison;
     size_t nulls;
@@ -1339,6 +1349,8 @@ db_status_t db_pattern_parse(db_t *db, const char *text, size_t size, db_match_t
 void db_pattern_free(db_t *db, struct db_pattern *pattern);
 int db_pattern_excludes(const struct db_pattern *pattern);
 db_status_t db_match_materialize(db_stmt_t *s, db_derived_t *d);
+db_status_t db_reach_materialize(db_stmt_t *s, db_derived_t *d);
+db_status_t db_derived_materialize(db_stmt_t *s, db_derived_t *d);
 
 /* COPY (PostgreSQL), LOAD DATA and SELECT ... INTO OUTFILE (MySQL): rows
  * as lines of a text file (copy.c). */
@@ -1818,6 +1830,7 @@ enum {
     DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS,
     DB_SETTING_CANDIDATE_BUDGET,
     DB_SETTING_PERIOD_DELTA_LIMIT,
+    DB_SETTING_NATIVE_GRAPH_SEARCH,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application

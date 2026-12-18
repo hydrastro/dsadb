@@ -11953,6 +11953,58 @@ static int graph_table_follows(const parser_t *p)
     return keyword(p, "graph_table") && followed_by(p, TK_LPAREN, NULL);
 }
 
+/* dsadb_graph_reach(lo, hi, unbounded, (starts), (edges), (vertices)): MATCH ANY's
+ * native search, only in the SQL GRAPH_TABLE generates. */
+static int reach_follows(const parser_t *p)
+{
+    return p->graph_scans && keyword(p, "dsadb_graph_reach") && followed_by(p, TK_LPAREN, NULL);
+}
+
+static db_derived_t *reach_source(parser_t *p, char **alias)
+{
+    static char gs[] = "gs", gt[] = "gt";
+    db_derived_t *starts, *edges, *vertices;
+    db_reach_t *r;
+    char *names[2];
+    size_t i;
+    r = (db_reach_t *)db_arena_alloc(p->stmt, sizeof(*r));
+    if (!r) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    memset(r, 0, sizeof(*r));
+    advance(p);
+    expect(p, TK_LPAREN);
+    for (i = 0; i < 3 && p->status == DB_OK; i++) {
+        if (p->token != TK_NUMBER) { parse_fail(p, DB_SYNTAX, "expected a number"); return NULL; }
+        if (i == 0) r->lo = (size_t)p->number;
+        else if (i == 1) r->hi = (size_t)p->number;
+        else r->unbounded = p->number != 0;
+        advance(p);
+        expect(p, TK_COMMA);
+    }
+    expect(p, TK_LPAREN);
+    starts = child_source(p, 0);
+    expect(p, TK_COMMA);
+    expect(p, TK_LPAREN);
+    edges = child_source(p, 0);
+    expect(p, TK_COMMA);
+    expect(p, TK_LPAREN);
+    vertices = child_source(p, 0);
+    expect(p, TK_RPAREN);
+    if (p->status != DB_OK || !starts || !edges || !vertices) return NULL;
+    *alias = table_alias(p);
+    if (p->status != DB_OK) return NULL;
+    if (!*alias) *alias = "gp";
+    names[0] = gs;
+    names[1] = gt;
+    p->status = db_derived_schema(edges, "graph_edges", names, 2);
+    if (p->status == DB_OK) p->status = db_derived_schema(vertices, "graph_vertices", names, 2);
+    if (p->status == DB_OK) p->status = db_derived_schema(starts, *alias, names, 2);
+    if (p->status != DB_OK) return NULL;
+    r->edges = edges;
+    r->vertices = vertices;
+    starts->reach = r;
+    return starts;
+}
+
 static void graph_pattern_item(parser_t *p, enum token_kind open, enum token_kind close,
                                char **variable, const char **label)
 {
@@ -12107,6 +12159,66 @@ static db_status_t graph_reach_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *
                                    char *const *names, const char *const *keys, const graph_filter_t *filters,
                                    int both);
 
+/* Whether table.column holds integers (INTEGER or BIGINT). */
+static int graph_integer_column(parser_t *p, const char *table, const char *column)
+{
+    db_table_t **found;
+    const db_column_t *c;
+    const char *key;
+    size_t i;
+    key = table;
+    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+    if (!found || !*found) return 0;
+    for (i = 0; i < ds_vec_size(&(*found)->columns); i++) {
+        c = (const db_column_t *)ds_vec_at(&(*found)->columns, i);
+        if (!strcmp(c->name, column)) return c->type == DB_INTEGER || c->type == DB_BIGINT;
+    }
+    return 0;
+}
+
+/* MATCH ANY over integer keys, natively (graph_reach.c): the starts and
+ * every edge to a readable vertex are read once through the caller's
+ * privileges and policies, then searched over a compressed sparse row. */
+static void graph_reach_native(db_sql_text_t *b, parser_t *p, graph_scan_t *scans, size_t *k,
+                               const db_named_graph_edge_t *edge, size_t lo, size_t hi, int unbounded,
+                               const char *const *keys, const graph_filter_t *filters, int both,
+                               const unsigned char *slots, const char *const *columns)
+{
+    char number[96];
+    graph_scan_t *scan;
+    sprintf(number, "dsadb_graph_reach(%lu, %lu, %d, (SELECT ", (unsigned long)lo, (unsigned long)hi, unbounded);
+    db_sql_put(b, number);
+    graph_match_key(b, "gv0", edge->src_id);
+    db_sql_put(b, " AS gs, ");
+    graph_match_key(b, "gv0", edge->src_id);
+    db_sql_put(b, " AS gt FROM ");
+    scan = &scans[(*k)++];
+    graph_scan_add(p, scan, keys[0]);
+    if (filters[0].field) graph_scan_add(p, scan, filters[0].column);
+    graph_match_from(b, scan, edge->src_table, "gv0");
+    if (filters[0].field) {
+        db_sql_put(b, " WHERE ");
+        graph_match_key(b, "gv0", filters[0].column);
+        db_sql_put(b, " = ");
+        db_sql_put(b, filters[0].value);
+    }
+    db_sql_put(b, "), (SELECT ");
+    graph_match_key(b, "ge1", edge->edge_src);
+    db_sql_put(b, " AS gs, ");
+    graph_match_key(b, "ge1", edge->edge_dst);
+    db_sql_put(b, " AS gt FROM ");
+    graph_edge_from(b, p, scans, k, edge, "ge1", both, 0, slots, columns);
+    db_sql_put(b, "), (SELECT ");
+    graph_match_key(b, "gm1", edge->dst_id);
+    db_sql_put(b, " AS gs, ");
+    graph_match_key(b, "gm1", edge->dst_id);
+    db_sql_put(b, " AS gt FROM ");
+    scan = &scans[(*k)++];
+    graph_scan_add(p, scan, keys[2]);
+    graph_match_from(b, scan, edge->dst_table, "gm1");
+    db_sql_put(b, ")) AS gp");
+}
+
 /* MATCH ANY: a breadth-first search as a recursive query over keys.
  * Each state is (start, vertex, length); UNION keeps one of each, so the
  * search ends on cycles. Lengths are capped at hi, or for {m,} at m, the
@@ -12121,7 +12233,25 @@ static db_status_t graph_reach_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *
     char number[32];
     size_t i, cap;
     graph_scan_t *scan;
+    int native;
     cap = unbounded ? lo : hi;
+    native = p->stmt->db->settings[DB_SETTING_NATIVE_GRAPH_SEARCH] &&
+             graph_integer_column(p, edge->src_table, edge->src_id) &&
+             graph_integer_column(p, edge->dst_table, edge->dst_id) &&
+             graph_integer_column(p, edge->edge_table, edge->edge_src) &&
+             graph_integer_column(p, edge->edge_table, edge->edge_dst);
+    if (native) {
+        db_sql_put(b, "(SELECT ");
+        for (i = 0; i < n; i++) {
+            if (i) db_sql_put(b, ", ");
+            graph_match_key(b, slots[i] ? "gv1" : "gv0", columns[i]);
+            db_sql_put(b, " AS ");
+            db_sql_quoted(b, names[i], '"');
+        }
+        db_sql_put(b, " FROM ");
+        graph_reach_native(b, p, scans, k, edge, lo, hi, unbounded, keys, filters, both, slots, columns);
+        goto ends;
+    }
     db_sql_put(b, "(WITH RECURSIVE graph_reach(gs, gt, gd) AS (SELECT ");
     graph_match_key(b, "gv0", edge->src_id);
     db_sql_put(b, ", ");
@@ -12187,7 +12317,9 @@ static db_status_t graph_reach_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *
     }
     db_sql_put(b, " FROM (SELECT DISTINCT gs, gt FROM graph_reach WHERE gd >= ");
     db_sql_put(b, number);
-    db_sql_put(b, ") AS gp JOIN ");
+    db_sql_put(b, ") AS gp");
+ends:
+    db_sql_put(b, " JOIN ");
     scan = &scans[(*k)++];
     graph_scan_add(p, scan, keys[0]);
     for (i = 0; i < n; i++) if (slots[i] == 0) graph_scan_add(p, scan, columns[i]);
@@ -15040,7 +15172,11 @@ static void from_clause(parser_t *p)
     } else if (!input && match_follows(p)) {
         match_source(p);
         if (p->status != DB_OK) return;
-    } else if (graph_table_follows(p)) {
+    } else if (reach_follows(p)) {
+        s->left_derived = reach_source(p, &s->alias);
+        if (p->status != DB_OK) return;
+        s->table_name = s->alias;
+   } else if (graph_table_follows(p)) {
         s->left_derived = graph_table_source(p, &s->alias);
         if (p->status != DB_OK) return;
         s->table_name = s->alias;

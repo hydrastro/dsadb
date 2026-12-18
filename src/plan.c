@@ -2755,6 +2755,7 @@ static int distance_order(const db_stmt_t *s)
 
 #define PUSHED_PLAN " | WHERE KEY PUSHED INTO DERIVED ROWS"
 #define TIME_PLAN " | HISTORY ROWS BY ROW END INDEX"
+#define REACH_PLAN " | NATIVE BREADTH FIRST SEARCH OVER CSR"
 #define KEYED_PLAN " | DERIVED ROWS BY JOIN KEY WHEN THE ROWS BEFORE ARE FEW"
 
 static db_status_t describe_plan(db_stmt_t *s)
@@ -2914,7 +2915,8 @@ static db_status_t describe_plan(db_stmt_t *s)
     for (source = s->sources; source; source = source->next)
         n += strlen(" | MATCH_RECOGNIZE  []") +
              strlen(source->arm_label ? source->arm_label : source->call_arguments ? "" : source->table->name) +
-             strlen(source->query->plan) + (source->time_arm ? strlen(TIME_PLAN) : 0);
+             strlen(source->query->plan) + (source->time_arm ? strlen(TIME_PLAN) : 0) +
+             (source->reach ? strlen(REACH_PLAN) : 0);
     if (s->pushdown) n += strlen(PUSHED_PLAN);
     for (i = keyed = 0; i < ds_vec_size(&s->joins); i++)
         if (((db_join_t *)ds_vec_at(&s->joins, i))->keyed) keyed = 1;
@@ -2935,6 +2937,7 @@ static db_status_t describe_plan(db_stmt_t *s)
         strcat(s->plan, source->query->plan);
         strcat(s->plan, "]");
         if (source->time_arm) strcat(s->plan, TIME_PLAN);
+        if (source->reach) strcat(s->plan, REACH_PLAN);
     }
     if (s->left_filters) strcat(s->plan, " | FILTER LEFT INPUT");
     for (i = 0; i < ds_vec_size(&s->joins); i++) {
@@ -4104,6 +4107,9 @@ static db_status_t plan_pushdown_one(db_stmt_t *s, db_derived_t *d, const db_joi
         if (conjunct) column = inside;
     }
     if (!conjunct) return DB_OK;
+    /* MATCH ANY's native search: its query gives the starts, so only the
+     * start column (the first) narrows it. */
+    if (d->reach && column != lo) return DB_OK;
     pd = (db_pushdown_t *)db_arena_alloc(s, sizeof(*pd));
     if (!pd) return db_alloc_error(s->db);
     memset(pd, 0, sizeof(*pd));
@@ -4138,6 +4144,7 @@ static db_status_t plan_keyed(db_stmt_t *s, db_join_t *join)
     n = pushdown_sources(s, join, sources);
     for (i = 0; i < n; i++) {
         if (!pushdown_link(sources[i], lo, hi, &inside, &outside) || outside >= lo) continue;
+        if (join->derived->reach && inside != lo) continue;
         /* Values of a fixed width, kept from one row to the next. */
         type = pushdown_type(s, inside);
         if ((type != DB_INTEGER && type != DB_BIGINT && type != DB_DATE && type != DB_TIMESTAMP &&

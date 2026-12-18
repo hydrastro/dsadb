@@ -56,7 +56,8 @@ it: one `GRAPH_TABLE` per path, joined on the keys of shared variables,
 with `WHERE`, `RETURN`, `GROUP BY`, `ORDER BY`, `OFFSET` and `LIMIT` around
 them. Both languages run the same graph matching, take the same
 privileges and row policies, and use the same plans (the `WHERE` key
-pushdown, joins filled per key, `MATCH ANY`'s breadth-first search).
+pushdown, joins filled per key, `MATCH ANY`'s native breadth-first search
+over a compressed sparse row).
 `EXPLAIN MATCH ...` shows that plan.
 
 A property map's first pair and a vertex `WHERE` of the form `v.p = value`
