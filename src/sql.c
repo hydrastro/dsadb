@@ -12329,13 +12329,151 @@ static db_derived_t *graph_derive(parser_t *p, char **alias, char **names, db_sq
 
 static void graph_vertex_alias(char *out, size_t v) { sprintf(out, "gv%lu", (unsigned long)v); }
 
+/* MATCH ANY over several edge patterns: the breadth-first search of one
+ * pattern, with the edge pattern in the state. A state (start, vertex,
+ * pattern, length) moves along an edge of its own pattern while its
+ * length is under the cap, or along an edge of the next pattern once its
+ * length reaches the minimum, through the vertex where the two meet and
+ * that vertex's filter. UNION keeps one of each state, so cycles end. */
+static void graph_reach_step(db_sql_text_t *b, parser_t *p, graph_scan_t *scans, size_t *k,
+                             const db_named_graph_edge_t *walk, int both, const char *from, const char *from_key)
+{
+    graph_scan_t *scan;
+    db_sql_put(b, " JOIN ");
+    graph_edge_from(b, p, scans, k, walk, "ge1", both, 0, NULL, NULL);
+    db_sql_put(b, " ON ");
+    if (from) graph_match_key(b, from, from_key);
+    else db_sql_put(b, "graph_reach.gt");
+    db_sql_put(b, " = ");
+    graph_match_key(b, "ge1", walk->edge_src);
+    db_sql_put(b, " JOIN ");
+    scan = &scans[(*k)++];
+    graph_scan_add(p, scan, walk->dst_id);
+    graph_match_from(b, scan, walk->dst_table, "gm1");
+    db_sql_put(b, " ON ");
+    graph_match_key(b, "ge1", walk->edge_dst);
+    db_sql_put(b, " = ");
+    graph_match_key(b, "gm1", walk->dst_id);
+}
+
+static void graph_reach_path_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *scans, size_t *k,
+                                 const graph_pattern_t *pat, const db_named_graph_edge_t *walk, const int *both,
+                                 size_t n, const size_t *where, const char *const *columns, char *const *names)
+{
+    char number[32], cap[32];
+    size_t s, i, K;
+    graph_scan_t *scan;
+    K = pat->count;
+    db_sql_put(b, "(WITH RECURSIVE graph_reach(gs, gt, gg, gd) AS (SELECT ");
+    graph_match_key(b, "gv0", walk[0].src_id);
+    db_sql_put(b, ", ");
+    graph_match_key(b, "gm1", walk[0].dst_id);
+    db_sql_put(b, ", 0, 1 FROM ");
+    scan = &scans[(*k)++];
+    graph_scan_add(p, scan, walk[0].src_id);
+    if (pat->filters[0].field) graph_scan_add(p, scan, pat->filters[0].column);
+    graph_match_from(b, scan, walk[0].src_table, "gv0");
+    graph_reach_step(b, p, scans, k, &walk[0], both[0], "gv0", walk[0].src_id);
+    if (pat->filters[0].field) {
+        db_sql_put(b, " WHERE ");
+        graph_match_key(b, "gv0", pat->filters[0].column);
+        db_sql_put(b, " = ");
+        db_sql_put(b, pat->filters[0].value);
+    }
+    for (s = 0; s < K && p->status == DB_OK; s++) {
+        const graph_segment_t *g = &pat->seg[s];
+        sprintf(number, "%lu", (unsigned long)s);
+        sprintf(cap, "%lu", (unsigned long)(g->unbounded ? g->lo : g->hi));
+        if (g->unbounded || g->hi > 1) {
+            db_sql_put(b, " UNION SELECT graph_reach.gs, ");
+            graph_match_key(b, "gm1", walk[s].dst_id);
+            db_sql_put(b, ", graph_reach.gg, CASE WHEN graph_reach.gd < ");
+            db_sql_put(b, cap);
+            db_sql_put(b, " THEN graph_reach.gd + 1 ELSE ");
+            db_sql_put(b, cap);
+            db_sql_put(b, " END FROM graph_reach");
+            graph_reach_step(b, p, scans, k, &walk[s], both[s], NULL, NULL);
+            db_sql_put(b, " WHERE graph_reach.gg = ");
+            db_sql_put(b, number);
+            if (!g->unbounded) {
+                db_sql_put(b, " AND graph_reach.gd < ");
+                db_sql_put(b, cap);
+            }
+        }
+        if (s + 1 < K) {
+            /* Into edge pattern s + 1 through vertex s + 1. */
+            db_sql_put(b, " UNION SELECT graph_reach.gs, ");
+            graph_match_key(b, "gm1", walk[s + 1].dst_id);
+            sprintf(number, "%lu", (unsigned long)(s + 1));
+            db_sql_put(b, ", ");
+            db_sql_put(b, number);
+            db_sql_put(b, ", 1 FROM graph_reach JOIN ");
+            scan = &scans[(*k)++];
+            graph_scan_add(p, scan, walk[s + 1].src_id);
+            if (pat->filters[s + 1].field) graph_scan_add(p, scan, pat->filters[s + 1].column);
+            graph_match_from(b, scan, walk[s + 1].src_table, "gw1");
+            db_sql_put(b, " ON graph_reach.gt = ");
+            graph_match_key(b, "gw1", walk[s + 1].src_id);
+            graph_reach_step(b, p, scans, k, &walk[s + 1], both[s + 1], "gw1", walk[s + 1].src_id);
+            sprintf(number, "%lu", (unsigned long)s);
+            db_sql_put(b, " WHERE graph_reach.gg = ");
+            db_sql_put(b, number);
+            sprintf(number, "%lu", (unsigned long)g->lo);
+            db_sql_put(b, " AND graph_reach.gd >= ");
+            db_sql_put(b, number);
+            if (pat->filters[s + 1].field) {
+                db_sql_put(b, " AND ");
+                graph_match_key(b, "gw1", pat->filters[s + 1].column);
+                db_sql_put(b, " = ");
+                db_sql_put(b, pat->filters[s + 1].value);
+            }
+        }
+    }
+    db_sql_put(b, ") SELECT ");
+    for (i = 0; i < n; i++) {
+        if (i) db_sql_put(b, ", ");
+        graph_match_key(b, where[i] ? "gv1" : "gv0", columns[i]);
+        db_sql_put(b, " AS ");
+        db_sql_quoted(b, names[i], '"');
+    }
+    sprintf(number, "%lu", (unsigned long)(K - 1));
+    db_sql_put(b, " FROM (SELECT DISTINCT gs, gt FROM graph_reach WHERE gg = ");
+    db_sql_put(b, number);
+    sprintf(number, "%lu", (unsigned long)pat->seg[K - 1].lo);
+    db_sql_put(b, " AND gd >= ");
+    db_sql_put(b, number);
+    db_sql_put(b, ") AS gp JOIN ");
+    scan = &scans[(*k)++];
+    graph_scan_add(p, scan, walk[0].src_id);
+    for (i = 0; i < n; i++) if (!where[i]) graph_scan_add(p, scan, columns[i]);
+    graph_match_from(b, scan, walk[0].src_table, "gv0");
+    db_sql_put(b, " ON gp.gs = ");
+    graph_match_key(b, "gv0", walk[0].src_id);
+    db_sql_put(b, " JOIN ");
+    scan = &scans[(*k)++];
+    graph_scan_add(p, scan, walk[K - 1].dst_id);
+    for (i = 0; i < n; i++) if (where[i]) graph_scan_add(p, scan, columns[i]);
+    if (pat->filters[K].field) graph_scan_add(p, scan, pat->filters[K].column);
+    graph_match_from(b, scan, walk[K - 1].dst_table, "gv1");
+    db_sql_put(b, " ON gp.gt = ");
+    graph_match_key(b, "gv1", walk[K - 1].dst_id);
+    if (pat->filters[K].field) {
+        db_sql_put(b, " WHERE ");
+        graph_match_key(b, "gv1", pat->filters[K].column);
+        db_sql_put(b, " = ");
+        db_sql_put(b, pat->filters[K].value);
+    }
+    db_sql_put(b, ")");
+}
+
 /* Patterns of two or more edge patterns, each with its own label,
  * direction and quantifier: one chain of inner joins per combination of
  * lengths, combined with UNION ALL, one row per path. Consecutive edge
  * patterns meet at a vertex of one table. Each edge pattern keeps its own
  * catalog binding, revalidated like a single one. Filters are copied once:
  * into the chain when there is only one, otherwise around the union. */
-static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match_t *m0, graph_pattern_t *pat)
+static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match_t *m0, graph_pattern_t *pat,
+                                        int reach)
 {
     db_graph_match_t *ms[GRAPH_SEGMENT_LIMIT];
     db_named_graph_edge_t walk[GRAPH_SEGMENT_LIMIT];
@@ -12431,7 +12569,8 @@ static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match
             memcpy(walk[s].edge_src, ms[s]->edge.edge_dst, sizeof(walk[s].edge_src));
             memcpy(walk[s].edge_dst, ms[s]->edge.edge_src, sizeof(walk[s].edge_dst));
         }
-        if (g->hi > 1 && (strcmp(walk[s].src_table, walk[s].dst_table) || strcmp(walk[s].src_id, walk[s].dst_id))) {
+        if ((g->hi > 1 || g->unbounded) &&
+            (strcmp(walk[s].src_table, walk[s].dst_table) || strcmp(walk[s].src_id, walk[s].dst_id))) {
             p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m0->offset,
                                       "a path of several edges needs the edge's source and destination in one vertex table");
             return NULL;
@@ -12453,6 +12592,11 @@ static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match
         }
         for (j = 0; j < i; j++) if (!strcmp(names[i], names[j])) {
             p->status = db_fail_state(p->stmt->db, "42701", DB_SYNTAX, m0->offset, "duplicate GRAPH_TABLE column alias");
+            return NULL;
+        }
+        if (reach && (v > K || (v && v < K))) {
+            p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m0->offset,
+                                      "MATCH ANY finds one row per pair of end vertices, and only they can be projected");
             return NULL;
         }
         if (v <= K) { kinds[i] = 0; where[i] = v; }
@@ -12516,6 +12660,29 @@ static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match
         for (v = 0; v <= K; v++)
             if (pat->filters[v].field && !pat->filters[v].column && (v == s || (s == K - 1 && v == K)))
                 pat->filters[v].column = f[c++].column;
+    }
+    if (reach) {
+        /* A seed, then per edge pattern a step within it and one into the
+         * next, each of a vertex, one or two edges and a vertex; and the
+         * two ends. */
+        count = 6 + 7 * K;
+        scans = (graph_scan_t *)db_arena_alloc(p->stmt, count * sizeof(*scans));
+        if (!scans) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+        memset(scans, 0, count * sizeof(*scans));
+        memset(&b, 0, sizeof(b));
+        b.db = p->stmt->db;
+        k = 0;
+        for (i = 0; i < n; i++) where[i] = where[i] ? 1 : 0;
+        graph_reach_path_sql(&b, p, scans, &k, pat, walk, both, n, where, columns, names);
+        d = graph_derive(p, alias, names, &b, scans, k);
+        if (!d) return NULL;
+        for (s = 0; s < K; s++) {
+            ms[s]->auth_serial = p->stmt->db->auth_serial;
+            ms[s]->resolution_serial = p->stmt->db->resolution_serial;
+            ms[s]->next = p->stmt->graph_matches;
+            p->stmt->graph_matches = ms[s];
+        }
+        return d;
     }
     /* Lengths: every combination, within a limit. */
     for (arms = 1, s = 0; s < K; s++) {
@@ -12693,18 +12860,11 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
     filters[1].field = filters[1].value = NULL;
     filters[1].column = NULL;
     if (graph_pattern(p, &pat, reach, m->offset) != DB_OK) return NULL;
-    if (pat.count > 1) {
-        if (reach) {
-            p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m->offset,
-                                      "MATCH ANY takes one edge pattern");
-            return NULL;
-        }
-        return graph_path_source(p, alias, m, &pat);
-    }
+    if (pat.count > 1) return graph_path_source(p, alias, m, &pat, reach);
     /* One edge pattern of several lengths with filters: filtering around
      * the union keeps each filter once. */
     if (!reach && pat.seg[0].lo != pat.seg[0].hi && (pat.filters[0].field || pat.filters[1].field))
-        return graph_path_source(p, alias, m, &pat);
+        return graph_path_source(p, alias, m, &pat, 0);
     vars[0] = pat.vars[0]; m->src_label = pat.labels[0]; filters[0] = pat.filters[0];
     vars[1] = pat.seg[0].var; m->edge_label = pat.seg[0].label;
     vars[2] = pat.vars[1]; m->dst_label = pat.labels[1]; filters[2] = pat.filters[1];

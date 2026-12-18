@@ -452,8 +452,114 @@ def multi_segment():
         for bad, state in (("(f IS firm)-[s IS ships]->(d IS depot)-[s IS stocks]->(i IS item)", '42712'),
                            ("(f IS firm)-[s IS ships]->(i IS item)-[k IS stocks]->(d IS depot)", '42704'),
                            ("(f IS firm)-[s IS ships]->(d IS depot)-[k IS stocks]->{1,2}(i IS item)", '0A000'),
-                           ("ANY (f IS firm)-[s IS ships]->(d IS depot)-[k IS stocks]->(i IS item)", '0A000')):
+                           ("ANY (f IS firm)-[s IS ships]->(d IS depot)-[k IS stocks]->{1,}(i IS item)", '0A000')):
             failure(db, "SELECT * FROM GRAPH_TABLE(supply MATCH %s COLUMNS (f.id AS a)) g" % bad, state)
+        # ANY: one row per pair of ends, through hidden depots too.
+        anyq = ("SELECT * FROM GRAPH_TABLE(supply MATCH ANY (f IS firm)-[s IS ships]->(d IS depot)-[k IS stocks]->"
+                "(i IS item) COLUMNS (f.name AS firm, i.title AS item)) g ORDER BY 1, 2")
+        check(db.execute(anyq), [('Acme', 'bike'), ('Acme', 'car'), ('Bolt', 'bike'), ('Bolt', 'tram')], 'any firm to item')
+        check(db.execute(anyq.replace('(d IS depot)', "(d IS depot WHERE d.city = 'Kyiv')")),
+              [('Bolt', 'bike'), ('Bolt', 'tram')], 'any through one depot')
+        db.execute("GRANT SELECT ON stocks TO buyer")
+        db.execute("SET SESSION AUTHORIZATION buyer")
+        check(db.execute(anyq), [('Acme', 'bike'), ('Acme', 'car')], 'any skips a hidden depot')
+        db.execute("SET SESSION AUTHORIZATION DEFAULT")
+        for cols in ("d.city AS a", "s.id AS a", "k.qty AS a"):
+            failure(db, "SELECT * FROM GRAPH_TABLE(supply MATCH ANY (f IS firm)-[s IS ships]->(d IS depot)-[k IS stocks]->"
+                        "(i IS item) COLUMNS (%s)) g" % cols, '0A000')
+
+
+def reach_segments(vertices, shape, edge_sets, filters):
+    """(s, t) once when a walk matches the pattern: a search over states
+    (vertex, edge pattern, length), lengths capped as the engine caps them."""
+    steps = []
+    for (direction, m, n), edges in zip(shape, edge_sets):
+        out = collections.defaultdict(set)
+        for e, a, b in edges:
+            if a in vertices and b in vertices:
+                if direction in ('->', '-'):
+                    out[a].add(b)
+                if direction in ('<-', '-'):
+                    out[b].add(a)
+        steps.append(out)
+    last = len(shape) - 1
+    found = set()
+    for s in vertices:
+        if filters[0] is not None and s != filters[0]:
+            continue
+        seen = set((w, 0, 1) for w in steps[0][s])
+        todo = list(seen)
+        while todo:
+            v, g, d = todo.pop()
+            direction, m, n = shape[g]
+            cap = m if n is None else n
+            nxt = []
+            if n is None or d < n:
+                nxt += [(w, g, min(d + 1, cap)) for w in steps[g][v]]
+            if g < last and d >= m and (filters[g + 1] is None or v == filters[g + 1]):
+                nxt += [(w, g + 1, 1) for w in steps[g + 1][v]]
+            for state in nxt:
+                if state not in seen:
+                    seen.add(state)
+                    todo.append(state)
+        for v, g, d in seen:
+            if g == last and d >= shape[last][1] and (filters[-1] is None or v == filters[-1]):
+                found.add((s, v))
+    return sorted(found)
+
+
+def multi_segment_any():
+    """MATCH ANY over several edge patterns: one row per pair of ends,
+    against a search of its own, and against DISTINCT over the walks
+    when every length is bounded."""
+    rng = random.Random(29)
+    shapes = [(('->', 1, 1), ('->', 1, 1)), (('->', 1, 3), ('-', 1, 1)), (('<-', 2, None), ('->', 1, 2)),
+              (('-', 1, None), ('<-', 1, 1)), (('->', 1, 1), ('->', 2, 4), ('-', 1, None)),
+              (('->', 3, 3), ('->', 1, None))]
+    for trial in range(8):
+        vertices = set(range(1, 9))
+        roads = [(100 + i, rng.randint(1, 9), rng.randint(1, 8)) for i in range(rng.randint(3, 14))]
+        rails = [(200 + i, rng.randint(1, 8), rng.randint(1, 9)) for i in range(rng.randint(3, 10))]
+        with dsadb.connect() as db:
+            build(db, vertices, roads)
+            db.execute("CREATE TABLE rail (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)")
+            for row in rails:
+                db.execute("INSERT INTO rail VALUES (?, ?, ?)", row)
+            db.execute("DROP PROPERTY GRAPH net")
+            db.execute("""CREATE PROPERTY GRAPH net VERTEX TABLES (city KEY (id) LABEL place PROPERTIES (name))
+                EDGE TABLES (road KEY (id) SOURCE KEY (a) REFERENCES city (id) DESTINATION KEY (b) REFERENCES city (id) LABEL road,
+                             rail KEY (id) SOURCE KEY (a) REFERENCES city (id) DESTINATION KEY (b) REFERENCES city (id) LABEL rail)""")
+            for shape in shapes:
+                for filtered in (None, 0, 1, -1):
+                    fixed = [None] * (len(shape) + 1)
+                    if filtered is not None:
+                        fixed[filtered] = rng.randint(1, 8)
+                    text = '(v0 IS place%s)' % (' WHERE v0.id = %d' % fixed[0] if fixed[0] else '')
+                    edge_sets = []
+                    for i, (direction, m, n) in enumerate(shape):
+                        label, edges = ('road', roads) if i % 2 == 0 else ('rail', rails)
+                        edge_sets.append(edges)
+                        if n is None:
+                            q = '{%d,}' % m
+                        else:
+                            q = '' if (m, n) == (1, 1) else ('{%d}' % m if m == n else '{%d,%d}' % (m, n))
+                        arrow = {'->': '-[e%d IS %s]->', '<-': '<-[e%d IS %s]-', '-': '-[e%d IS %s]-'}[direction] % (i, label)
+                        here = fixed[i + 1]
+                        text += '%s%s(v%d IS place%s)' % (arrow, q, i + 1,
+                                                          ' WHERE v%d.name = %s' % (i + 1, "'c%d'" % here) if here else '')
+                    last = len(shape)
+                    want = reach_segments(vertices, shape, edge_sets, fixed)
+                    for prefix in ('ANY', 'ANY SHORTEST'):
+                        got = db.execute("SELECT s, t FROM GRAPH_TABLE(net MATCH %s %s COLUMNS (v0.id AS s, v%d.id AS t)) g "
+                                         "ORDER BY s, t" % (prefix, text, last))
+                        check(got, want, ('any multi', trial, shape, fixed, prefix))
+                    arms = 1
+                    for direction, m, n in shape:
+                        arms *= 0 if n is None else n - m + 1
+                    if 0 < arms <= 64:
+                        got = db.execute("SELECT DISTINCT s, t FROM GRAPH_TABLE(net MATCH %s COLUMNS (v0.id AS s, v%d.id AS t)) g "
+                                         "ORDER BY s, t" % (text, last))
+                        check(got, want, ('walks agree', trial, shape, fixed))
 
 
 def errors():
@@ -492,5 +598,6 @@ reversed_patterns()
 undirected()
 property_filters()
 multi_segment()
+multi_segment_any()
 errors()
 print("quantified GRAPH_TABLE: %d checks passed" % checks)

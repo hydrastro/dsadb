@@ -146,7 +146,8 @@ and policies, and the chains are combined with UNION ALL, one row per
 path. Every vertex and every edge pattern that is not quantified can be
 projected, by key or declared property, and every vertex can carry a
 filter. Each edge pattern keeps its own binding to the catalog, which
-prepared statements revalidate. `MATCH ANY` takes one edge pattern.
+prepared statements revalidate. `MATCH ANY` takes several edge patterns
+too; see below.
 
 ### Edges pointing back
 
@@ -206,6 +207,30 @@ place among the statement's parameters. A property filter is bound
 and revalidated like a projected property. Policies and privileges apply
 to every vertex and edge the search passes, as for paths. From one start in a graph of 20,000 cities and 80,000 roads, every
 reachable city is found in about a tenth of a second.
+
+#### Several edge patterns
+
+`MATCH ANY` also takes a pattern of several edge patterns, each with its
+own label, direction and quantifier, open ones included. The search state
+then records which edge pattern it is on: it moves along edges of that
+pattern until the pattern's length is reached, or into the next pattern
+once its minimum is met, through the meeting vertex and that vertex's
+filter. The result is still one row per pair of end vertices, so only the
+first and last vertex can be projected.
+
+```sql
+-- Firms that can reach, through any chain of suppliers, a depot in Rome
+-- stocking some product: one row per firm and product.
+SELECT g.firm, g.item
+FROM GRAPH_TABLE(supply MATCH ANY (f IS firm)-[s IS supplies]->{1,}(d IS firm WHERE d.city = 'Rome')
+                   -[k IS stocks]->(i IS item)
+                 COLUMNS (f.name AS firm, i.title AS item)) g;
+```
+
+When every length is bounded the answer equals `SELECT DISTINCT` over the
+ends of the matching paths, which the tests check; the search reads far
+fewer rows. A six-edge search followed by one more edge of another label,
+from one start in a graph of 20,000 vertices, takes a few milliseconds.
 
 ### Declared properties
 
