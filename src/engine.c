@@ -47,7 +47,13 @@ static const db_engine_t engines[] = {
      1
 #endif
     },
-    {"exact vector scan", "vector", "ORDER BY a distance LIMIT k, exact", "rows * dimensions", 1},
+    {"exact vector scan", "vector", "ORDER BY a distance LIMIT k, exact", "rows * dimensions",
+#ifdef DSADB_OMIT_VECTOR
+     0
+#else
+     1
+#endif
+    },
     {"approximate vectors", "vector", "k nearest by signatures, then exact distances on the candidates",
      "candidates * dimensions",
 #ifdef DSADB_OMIT_VECTOR

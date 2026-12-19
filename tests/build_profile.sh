@@ -23,6 +23,11 @@ INSERT INTO p VALUES (1, 1, 5), (2, 3, 9), (3, 10, 12);
 SELECT count(*) FROM p WHERE s < 6 AND e > 4;'
 expect 'FALSE' "SELECT in_build FROM dsadb_engines WHERE engine = 'graph csr';"
 expect 'FALSE' "SELECT in_build FROM dsadb_engines WHERE engine = 'r-tree';"
+# An engine reported in the build answers its query; one left out refuses it.
+expect 'FALSE' "SELECT in_build FROM dsadb_engines WHERE engine = 'exact vector scan';"
+expect 'FALSE' "SELECT in_build FROM dsadb_engines WHERE engine = 'approximate vectors';"
+expect '0A000' "CREATE TABLE e(id INTEGER PRIMARY KEY, v VECTOR(2));
+SELECT id FROM e ORDER BY v <-> '[1,1]'::vector LIMIT 1;"
 expect 'TRUE' "SELECT in_build FROM dsadb_engines WHERE engine = 'column copy';"
 [ $fail = 0 ] && echo "build profile: ok"
 exit $fail
