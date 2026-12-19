@@ -401,13 +401,13 @@ static PyObject *cell(const db_vector_t *v, size_t r)
 }
 
 /* The memory budget ran out while other statements sat in the cache,
- * holding their result buffers: outside an explicit transaction, where a
- * failed statement leaves nothing behind, the cache is let go and the
- * statement tried once more. */
+ * holding their result buffers. A failed statement leaves nothing behind,
+ * inside an explicit transaction too, which stays open: the cache is let
+ * go and the statement tried once more. */
 static int budget_spent(Connection *c, db_status_t status)
 {
     const db_error_t *e;
-    if (status != DB_LIMIT || db_in_transaction(c->db) || PyDict_GET_SIZE(c->cache) < 2) return 0;
+    if (status != DB_LIMIT || PyDict_GET_SIZE(c->cache) < 2) return 0;
     e = db_last_error(c->db);
     return e && !strcmp(e->sqlstate, "53200");
 }

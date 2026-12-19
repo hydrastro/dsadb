@@ -2296,7 +2296,14 @@ typedef struct db_pushdown {
     size_t leaves;                 /* The query's arms, those that take the values or not. */
     struct db_stmt **arms;
     size_t *columns;               /* The table column each arm reads. */
+    /* Bounds instead of values: values[0] the lower, values[1] the upper;
+     * DB_PUSHED_* below. 0 for values. */
+    int range;
 } db_pushdown_t;
+#define DB_PUSHED_LOWER 1
+#define DB_PUSHED_UPPER 2
+#define DB_PUSHED_LOWER_OPEN 4
+#define DB_PUSHED_UPPER_OPEN 8
 
 typedef struct db_set {
     db_set_op_t op;
@@ -2765,6 +2772,7 @@ struct db_stmt {
     db_value_t pushed_after;
     size_t pushed_after_column;
     int pushed_has_after;
+    int pushed_range;              /* pushed_values holds a range's bounds (db_pushdown_t's range). */
     db_pushdown_t *pushdown;
     /* A bitmap OR (plan.c, db.c): WHERE's disjunction over indexed
      * columns, each term's rows from its index, their union read in slot
@@ -3185,6 +3193,7 @@ db_status_t db_index_extreme(db_stmt_t *s, db_index_t *ix, int last, db_value_t 
 db_status_t db_index_order_ready(db_t *db, db_table_t *t, db_index_t *ix);
 size_t db_index_order_find(const db_index_t *ix, const db_value_t *bound, int open, int upper);
 size_t db_index_order_size(const db_index_t *ix);
+int db_index_order_current(const db_table_t *t, const db_index_t *ix);
 db_status_t db_index_order_slots(db_t *db, const db_table_t *t, const db_index_t *ix, size_t first, size_t end,
                                  size_t **slots, size_t *capacity, size_t *count);
 size_t db_index_order_values(const db_index_t *ix);

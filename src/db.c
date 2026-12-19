@@ -8776,8 +8776,9 @@ static db_status_t period_access(db_stmt_t *s, int *taken)
  * that hold one, from the table's key or an ordered index on the column,
  * as candidates in slot order; every one still meets the arm's WHERE.
  * Values of another type than a key's, or that an index cannot compare,
- * leave the scan whole. */
-static db_status_t pushed_access(db_stmt_t *s, int *taken)
+ * leave the scan whole, as do more candidates than `limit` (DB_NONE:
+ * half the rows). */
+static db_status_t pushed_access(db_stmt_t *s, int *taken, size_t limit)
 {
     db_table_t *t;
     db_index_t *ix;
@@ -8790,10 +8791,72 @@ static db_status_t pushed_access(db_stmt_t *s, int *taken)
         s->pushed_active = 0;
     }
     t = s->table;
-    if ((!s->pushed_count && !s->pushed_has_after) || !t || t->disk) return DB_OK;
+    if ((!s->pushed_count && !s->pushed_has_after && !s->pushed_range) || !t || t->disk) return DB_OK;
     live = ds_vec_size(&t->rows) - t->holes;
+    if (limit == DB_NONE || limit > live / 2 + 16) limit = live / 2 + 16;
+    if (s->pushed_count > limit) return DB_OK;
     n = 0;
-    if (!s->pushed_count) {
+    if (s->pushed_range) {
+        /* The rows between pushed bounds: from an ordered index on the
+         * column, or an INTEGER key's values one by one when they are few. */
+        const db_value_t *lower, *upper;
+        lower = s->pushed_range & DB_PUSHED_LOWER ? &s->pushed_values[0] : NULL;
+        upper = s->pushed_range & DB_PUSHED_UPPER ? &s->pushed_values[1] : NULL;
+        if ((lower && !view_bound(t, s->pushed_column, lower)) || (upper && !view_bound(t, s->pushed_column, upper)))
+            return DB_OK;
+        col = (const db_column_t *)ds_vec_at(&t->columns, s->pushed_column);
+        for (ix = NULL, j = 0; j < ds_vec_size(&t->indexes); j++) {
+            ix = *(db_index_t **)ds_vec_at(&t->indexes, j);
+            if (ix->count && ix->columns[0] == s->pushed_column && DB_MAP_KIND(ix->options.order) != DB_ORDER_NONE)
+                break;
+            ix = NULL;
+        }
+        if ((lower && lower->type == DB_NULL) || (upper && upper->type == DB_NULL)) {
+            /* A comparison with NULL holds of no row. */
+        } else if (ix) {
+            if (db_index_order_ready(s->db, t, ix) != DB_OK) {
+                db_clear_error(s->db);
+                return DB_OK;
+            }
+            first = lower ? db_index_order_find(ix, lower, (s->pushed_range & DB_PUSHED_LOWER_OPEN) != 0, 0) : 0;
+            end = upper ? db_index_order_find(ix, upper, (s->pushed_range & DB_PUSHED_UPPER_OPEN) != 0, 1) :
+                  db_index_order_size(ix);
+            if (end > db_index_order_size(ix)) end = db_index_order_size(ix);
+            if (first < end) {
+                if (end - first > limit) return DB_OK;
+                if (db_index_order_slots(s->db, t, ix, first, end, &s->index_slots, &s->index_capacity, &n) !=
+                    DB_OK) {
+                    db_clear_error(s->db);
+                    return DB_OK;
+                }
+            }
+        } else if (t->primary == s->pushed_column && col->type == DB_INTEGER && lower && upper &&
+                   lower->type == DB_INTEGER && upper->type == DB_INTEGER) {
+            long from, to, key;
+            from = lower->u.basic.integer + ((s->pushed_range & DB_PUSHED_LOWER_OPEN) ? 1 : 0);
+            to = upper->u.basic.integer - ((s->pushed_range & DB_PUSHED_UPPER_OPEN) ? 1 : 0);
+            if (from <= to) {
+                if ((unsigned long)(to - from) >= limit) return DB_OK;
+                if (s->index_capacity < (size_t)(to - from) + 1) {
+                    size_t *grown;
+                    grown = (size_t *)db_alloc(s->db, ((size_t)(to - from) + 1) * sizeof(size_t));
+                    if (!grown) { db_clear_error(s->db); return DB_OK; }
+                    db_free(s->db, s->index_slots);
+                    s->index_slots = grown;
+                    s->index_capacity = (size_t)(to - from) + 1;
+                }
+                for (key = from;; key++) {
+                    db_value_t probe;
+                    db_value_clear(&probe);
+                    probe.type = DB_INTEGER;
+                    probe.u.basic.integer = key;
+                    slot = probe_slot(s, &probe);
+                    if (slot != DB_NONE) s->index_slots[n++] = slot;
+                    if (key == to) break;
+                }
+            }
+        } else return DB_OK;
+    } else if (!s->pushed_count) {
         /* Rows whose column is above a bound, from an ordered index. */
         for (ix = NULL, j = 0; j < ds_vec_size(&t->indexes); j++) {
             ix = *(db_index_t **)ds_vec_at(&t->indexes, j);
@@ -8810,7 +8873,7 @@ static db_status_t pushed_access(db_stmt_t *s, int *taken)
         first = db_index_order_find(ix, &s->pushed_after, s->pushed_after.type == col->type, 0);
         end = db_index_order_size(ix);
         if (first > end) first = end;
-        if (end - first > live / 2 + 16) return DB_OK;
+        if (end - first > limit) return DB_OK;
         if (db_index_order_slots(s->db, t, ix, first, end, &s->index_slots, &s->index_capacity, &n) != DB_OK) {
             db_clear_error(s->db);
             return DB_OK;
@@ -8851,7 +8914,7 @@ static db_status_t pushed_access(db_stmt_t *s, int *taken)
             if (v->type == DB_NULL) continue;
             first = db_index_order_find(ix, v, 0, 0);
             end = db_index_order_find(ix, v, 0, 1);
-            if (n + (end - first) > live / 2 + 16) return DB_OK;
+            if (n + (end - first) > limit) return DB_OK;
             if (db_index_order_slots(s->db, t, ix, first, end, &s->index_slots, &s->index_capacity, &n) != DB_OK) {
                 db_clear_error(s->db);
                 return DB_OK;
@@ -8861,7 +8924,12 @@ static db_status_t pushed_access(db_stmt_t *s, int *taken)
     sort_slots(s->db, s->index_slots, n);
     for (i = k = 0; i < n; i++)
         if (!k || s->index_slots[k - 1] != s->index_slots[i]) s->index_slots[k++] = s->index_slots[i];
-    s->probe_slots = s->index_slots;
+    if (!s->key_range) s->probe_slots = s->index_slots;
+    else if (k) {
+        /* A key range's statement owns probe_slots, which a reset frees. */
+        if (!reserve_key_slots(s, k)) return DB_OK;
+        memcpy(s->probe_slots, s->index_slots, k * sizeof(size_t));
+    }
     s->probe_count = k;
     s->range_active = 1;
     s->probe_exact = 0;
@@ -8882,10 +8950,14 @@ static void push_values(db_stmt_t *s, const db_derived_t *d, int clear)
     size_t i;
     for (pd = s->pushdown; pd; pd = pd->next) {
         if (pd->derived != d) continue;
-        for (i = 0; !clear && i < pd->count; i++) pd->bound[i] = bound_value(s, pd->values[i]);
+        for (i = 0; !clear && i < pd->count; i++) {
+            if (pd->values[i]) pd->bound[i] = bound_value(s, pd->values[i]);
+            else db_value_clear(&pd->bound[i]);
+        }
         for (i = 0; i < pd->arm_count; i++) {
             pd->arms[i]->pushed_values = clear ? NULL : pd->bound;
-            pd->arms[i]->pushed_count = clear ? 0 : pd->count;
+            pd->arms[i]->pushed_count = clear || pd->range ? 0 : pd->count;
+            pd->arms[i]->pushed_range = clear ? 0 : pd->range;
             pd->arms[i]->pushed_column = pd->columns[i];
         }
     }
@@ -9667,7 +9739,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     db_value_t value, lookup_value;
     const db_expr_t *lower, *upper;
     db_status_t status;
-    int indexed, looked_up;
+    int indexed, pushed, looked_up;
     if (stmt == NULL) return DB_ERROR;
     looked_up = 0;
     stmt->ssi_keyed = 0;
@@ -9755,8 +9827,24 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     }
     /* The window and the table's size now: heap or full sort. */
     if (stmt->kind == ST_SELECT && !stmt->explain_only) db_plan_select_window(stmt);
-    indexed = 0;
-    if ((stmt->range_index || stmt->order_index || stmt->spatial_index) && !stmt->explain_only) {
+    indexed = pushed = 0;
+    /* Values pushed into an arm with its own index access: they come
+     * first while they hold fewer rows than its index range (when its
+     * ordered view is current), or a few; the arm's access otherwise. */
+    if ((stmt->pushed_count || stmt->pushed_range) && !stmt->explain_only &&
+        (stmt->range_index || stmt->period_index || stmt->index_probe || stmt->unique_probe || stmt->bitmap_count ||
+         stmt->key_range || stmt->lower_id || stmt->upper_id)) {
+        size_t limit, first, end;
+        int exact;
+        limit = stmt->unique_probe ? 4 : 64 + ds_vec_size(&stmt->table->rows) / 256;
+        if (stmt->range_index && !stmt->order_index && !stmt->spatial_index && !stmt->table->disk &&
+            db_index_order_current(stmt->table, stmt->range_index) &&
+            index_window(stmt, stmt->range_index, &first, &end, &exact)) limit = end - first;
+        status = pushed_access(stmt, &pushed, limit);
+        if (status != DB_OK) goto failed;
+        indexed = pushed;
+    }
+    if (!indexed && (stmt->range_index || stmt->order_index || stmt->spatial_index) && !stmt->explain_only) {
         status = start_search_access(stmt, &indexed);
         if (status != DB_OK) goto failed;
     }
@@ -9764,9 +9852,11 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         status = period_access(stmt, &indexed);
         if (status != DB_OK) goto failed;
     }
-    if (!indexed && (stmt->pushed_count || stmt->pushed_has_after || stmt->pushed_active) && !stmt->explain_only) {
-        status = pushed_access(stmt, &indexed);
+    if (!indexed && (stmt->pushed_count || stmt->pushed_has_after || stmt->pushed_range || stmt->pushed_active) &&
+        !stmt->explain_only) {
+        status = pushed_access(stmt, &pushed, DB_NONE);
         if (status != DB_OK) goto failed;
+        indexed = pushed;
     }
     /* ORDER BY the primary key alone is then the order rows arrive in. */
     if (indexed) {}
@@ -9774,19 +9864,19 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         stmt->order_done = !stmt->distinct && !stmt->sorted_distinct && !stmt->windowed && !stmt->grouped &&
                            !stmt->percent && !stmt->with_ties;
     else if (stmt->key_range && !stmt->explain_only) probe_key_range(stmt);
-    if (stmt->auto_value && !stmt->explain_only) {
+    if (stmt->auto_value && !pushed && !stmt->explain_only) {
         status = probe_auto_index(stmt);
         if (status != DB_OK) goto failed;
     }
-    if (stmt->probe_list && !stmt->explain_only) {
+    if (stmt->probe_list && !pushed && !stmt->explain_only) {
         status = probe_membership(stmt);
         if (status != DB_OK) goto failed;
     }
-    if ((stmt->index_probe || stmt->unique_probe) && !stmt->explain_only) {
+    if ((stmt->index_probe || stmt->unique_probe) && !pushed && !stmt->explain_only) {
         status = probe_index(stmt);
         if (status != DB_OK) goto failed;
     }
-    if (stmt->bitmap_count && !stmt->explain_only) {
+    if (stmt->bitmap_count && !pushed && !stmt->explain_only) {
         status = probe_bitmap(stmt);
         if (status != DB_OK) goto failed;
     }

@@ -1,6 +1,7 @@
-"""WHERE col = value and col IN (values) pushed into the rows of a FROM
-derived table: views, subqueries, UNION ALL arms and FOR SYSTEM_TIME
-versions read only the rows holding a value through a key or an index.
+"""WHERE col = value, col IN (values) and bounds on col pushed into the
+rows of a FROM derived table: views, subqueries, UNION ALL arms and FOR
+SYSTEM_TIME versions read only the rows holding a value, or between the
+bounds, through a key or an index.
 Each query is compared with the same query whose conjunct the planner
 cannot push, (cond) IS TRUE, on random data with NULLs and duplicates,
 inside transactions, under a row policy, with prepared statements
@@ -38,6 +39,14 @@ SCHEMA = [
     "CREATE VIEW cheap AS SELECT id, code, grp, price FROM item WHERE price < 50",
     "CREATE VIEW every_id AS SELECT id, grp FROM item UNION ALL SELECT id, grp FROM note",
     "CREATE VIEW grouped AS SELECT grp, count(*) AS n FROM item GROUP BY grp",
+    # Views with their own access: an index range, an index probe, key
+    # ranges (one the WHERE is exactly), an index on a timestamp.
+    "CREATE VIEW low_grp AS SELECT id, code, grp, seen FROM item WHERE grp < 4",
+    "CREATE VIEW grp_three AS SELECT id, code, grp FROM item WHERE grp = 3",
+    "CREATE VIEW high_ids AS SELECT id, grp, seen FROM item WHERE id > 40",
+    "CREATE VIEW mid_ids AS SELECT id, grp FROM item WHERE id BETWEEN 20 AND 90",
+    "CREATE VIEW some_ids AS SELECT id, grp, price FROM item WHERE id >= 10 AND id < 70 AND price IS NOT NULL",
+    "CREATE VIEW recent AS SELECT id, grp, seen FROM item WHERE seen >= TIMESTAMP '2024-01-05 00:00:00'",
 ]
 
 # (FROM text, column, value kind)
@@ -59,6 +68,16 @@ SOURCES = [
     ("(SELECT DISTINCT grp FROM note) d", "grp", "int"),
     ("(SELECT * FROM note) d", "id", "int"),
     ("(SELECT id, grp FROM note UNION ALL SELECT id, grp FROM item UNION ALL SELECT grp, id FROM note) d", "id", "int"),
+    ("low_grp d", "id", "int"),
+    ("low_grp d", "seen", "ts"),
+    ("grp_three d", "id", "int"),
+    ("high_ids d", "id", "int"),
+    ("high_ids d", "grp", "int"),
+    ("mid_ids d", "id", "int"),
+    ("some_ids d", "id", "int"),
+    ("recent d", "id", "int"),
+    ("recent d", "grp", "int"),
+    ("(SELECT id, grp FROM item WHERE id < 30 UNION ALL SELECT id, grp FROM item WHERE grp > 5) d", "id", "int"),
 ]
 
 
@@ -107,6 +126,26 @@ def compare(db, rng, label, rounds):
             q = "SELECT * FROM %s WHERE %s%s" % (source, cond, extra)
             want = db.execute("SELECT * FROM %s WHERE %s%s" % (source, plain(cond), extra))
             check(db.execute(q), want, (label, q))
+        # Bounds: rows between them read from the key or an ordered index.
+        for _ in range(rounds):
+            a, b = literal(value(rng, kind), kind), literal(value(rng, kind), kind)
+            op = rng.choice(['>', '>=', '<', '<=', 'between', 'both', 'reversed'])
+            if op == 'between':
+                cond = "d.%s BETWEEN %s AND %s" % (column, a, b)
+            elif op == 'both':
+                cond = "d.%s > %s AND d.%s <= %s" % (column, a, column, b)
+            elif op == 'reversed':
+                cond = "%s < d.%s" % (a, column)
+            else:
+                cond = "d.%s %s %s" % (column, op, a)
+            q = "SELECT * FROM %s WHERE %s" % (source, cond)
+            check(db.execute(q), db.execute("SELECT * FROM %s WHERE %s" % (source, plain(cond))), (label, q))
+        if kind == 'int':
+            q = "SELECT * FROM %s WHERE d.%s BETWEEN ? AND ?" % (source, column)
+            for lo, hi in ((3, 40), (None, 5), (7, 7), (50, 2), (-5, 1000)):
+                want = db.execute("SELECT * FROM %s WHERE %s" % (source, plain('d.%s BETWEEN ? AND ?' % column)),
+                                  (lo, hi))
+                check(db.execute(q, (lo, hi)), want, (label, q, lo, hi))
         # A parameter, the same statement run again with others.
         if kind == 'int':
             q = "SELECT * FROM %s WHERE d.%s = ?" % (source, column)

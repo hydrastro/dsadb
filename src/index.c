@@ -659,6 +659,13 @@ size_t db_index_order_size(const db_index_t *ix)
     return ix->order ? view_count(ix->order) : 0;
 }
 
+/* The ordered view is current, nothing to merge: a reader may cut it
+ * without paying for a build. */
+int db_index_order_current(const db_table_t *t, const db_index_t *ix)
+{
+    return ix->order && ix->order->version == t->version && !ds_vec_size(&ix->order->pending);
+}
+
 /* The position of the first non-NULL value: NULLs sort first. */
 size_t db_index_order_values(const db_index_t *ix)
 {

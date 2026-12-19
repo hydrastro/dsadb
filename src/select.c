@@ -1098,7 +1098,8 @@ static db_status_t source_next(db_stmt_t *s, const db_value_t **out)
         if (s->group_cursor || s->hashing_groups || (s->transient_rows && !s->hash_view)) db_rewind_text(s);
         status = s->joined_row ? joined_next(s, out) : left_next(s, out);
         if (status != DB_ROW) return status;
-        if (!s->scan_fallback && (s->probe_exact || (s->range_active && s->range_decides && !s->joined_row))) {
+        if (!s->scan_fallback &&
+            (s->probe_exact || (s->range_active && s->range_decides && !s->pushed_active && !s->joined_row))) {
             status = skip_locked(s) ? DB_DONE : DB_ROW;
             continue;
         }
@@ -2068,7 +2069,7 @@ static db_status_t global_group(db_stmt_t *s)
                     if (!row) continue;
                     s->left_id = slots[i].id;
                 }
-                if (s->predicate && !s->probe_exact && !(s->range_active && s->range_decides)) {
+                if (s->predicate && !s->probe_exact && !(s->range_active && s->range_decides && !s->pushed_active)) {
                     status = db_test(s, s->predicate, row);
                     if (status == DB_DONE) { status = DB_OK; continue; }
                     if (status != DB_ROW) break;

@@ -752,8 +752,12 @@ reading the view reports the problem. Views and tables share one
 namespace; `DROP TABLE` refuses a view and `DROP VIEW` refuses a table.
 Views are journaled like tables, so they roll back with transactions, and
 they persist in snapshots and the WAL. `information_schema.tables` reports
-`VIEW` as their type. The view's query is evaluated in full whenever it is
-read; predicates of the reading query are not pushed into it yet.
+`VIEW` as their type. The view's query is evaluated whenever it is read.
+The reading query's `col = value`, `col IN (values)` and bounds on a
+column the view takes unchanged from its table go into the view's query,
+which then reads only those rows by the table's key or an ordered index
+([keys pushed into views](performance.md#keys-pushed-into-views-subqueries-and-history));
+anything else reads the view whole.
 
 ### Updatable views and WITH CHECK OPTION
 

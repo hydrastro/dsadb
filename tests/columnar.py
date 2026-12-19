@@ -347,18 +347,22 @@ def memory(dsadb):
         db.execute("SET columnar_scans = " + mode)
         db.execute("CREATE TABLE m (id INTEGER PRIMARY KEY, v INTEGER, w INTEGER)")
         n = 0
+        inside = False
         try:
             while True:
                 db.execute("BEGIN")
+                inside = True
                 db.executemany("INSERT INTO m VALUES (?, ?, ?)", [(n + i, i, i * 2) for i in range(250)])
                 db.execute("COMMIT")
+                inside = False
                 n += 250
                 db.execute("SELECT SUM(v), COUNT(*), MAX(w) FROM m")
                 db.execute("SELECT v % 10, SUM(w) FROM m WHERE v < 100 GROUP BY v % 10")
         except dsadb.Error as e:
             assert "memory" in str(e), e
-        # At the limit, the transaction can still end.
-        db.execute("ROLLBACK")
+        # At the limit, a transaction can still end.
+        if inside:
+            db.execute("ROLLBACK")
         reached[mode] = n
         db.close()
     CHECKS[0] += 1

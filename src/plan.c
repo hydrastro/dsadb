@@ -4086,9 +4086,11 @@ static int hybrid_input(db_stmt_t *s)
 }
 
 /* An arm of a derived query that can read only the rows whose column
- * `column` holds a pushed value: a plain scan of one resident table, no
- * grouping, ordering limit, sampling or other access, whose output column
- * is the table's column as stored, under its key or an ordered index. */
+ * `column` holds a pushed value: a scan of one resident table, no
+ * grouping, ordering limit, sampling, point read or order from an index,
+ * whose output column is the table's column as stored, under its key or
+ * an ordered index. Its own index or key range stays for values that
+ * hold many rows (db.c). */
 static int pushdown_arm(const db_stmt_t *a, size_t column, size_t *out)
 {
     const db_projection_t *proj;
@@ -4098,9 +4100,8 @@ static int pushdown_arm(const db_stmt_t *a, size_t column, size_t *out)
         ds_vec_size(&a->joins) || a->grouped || a->windowed || a->distinct || a->limit != DB_NONE ||
         a->offset || a->limit_parameter || a->offset_parameter || a->percent || a->series || a->values_query ||
         a->point_columns || a->uses_sample || a->sample_filter || a->lookup || a->lookup_row_id ||
-        a->probe_list || a->probe_query || a->key_range || a->lower_id || a->upper_id || a->range_index ||
-        a->order_index || a->spatial_index || a->auto_value || a->left_programs || a->recursive_refs ||
-        column >= ds_vec_size(&a->projections)) return 0;
+        a->probe_list || a->probe_query || a->order_index || a->spatial_index || a->auto_value ||
+        a->left_programs || a->recursive_refs || column >= ds_vec_size(&a->projections)) return 0;
     proj = (const db_projection_t *)ds_vec_at((ds_vec_t *)&a->projections, column);
     if (!proj->expr || proj->expr->op != OP_COLUMN || proj->window) return 0;
     c = proj->expr->index;
@@ -4222,6 +4223,62 @@ static db_expr_t *pushdown_link(db_expr_t *expr, size_t lo, size_t hi, size_t *i
 
 #define PUSHDOWN_ARMS 64
 
+/* Bounds fixed for one execution on a column of the derived table in
+ * [lo, hi): its arms read the rows between them from the key or an
+ * ordered index (db.c's pushed_access), the WHERE still deciding. */
+static db_status_t plan_pushdown_range(db_stmt_t *s, db_derived_t *d, size_t lo, size_t hi)
+{
+    db_pushdown_t *pd;
+    db_expr_t *lower, *upper;
+    int lower_open, upper_open;
+    size_t column;
+    if (!s->where) return DB_OK;
+    pd = NULL;
+    for (column = lo; column < hi; column++) {
+        lower = upper = NULL;
+        lower_open = upper_open = 0;
+        column_bounds(s, s->where, column, NULL, &lower, &lower_open, &upper, &upper_open);
+        if (lower && !is_bound_value(lower)) lower = NULL;
+        if (upper && !is_bound_value(upper)) upper = NULL;
+        if (!lower && !upper) continue;
+        if (!pd) {
+            pd = (db_pushdown_t *)db_arena_alloc(s, sizeof(*pd));
+            if (!pd) return db_alloc_error(s->db);
+            pd->arms = (db_stmt_t **)db_arena_alloc(s, PUSHDOWN_ARMS * sizeof(*pd->arms));
+            pd->columns = (size_t *)db_arena_alloc(s, PUSHDOWN_ARMS * sizeof(*pd->columns));
+            pd->values = (db_expr_t **)db_arena_alloc(s, 2 * sizeof(*pd->values));
+            pd->bound = (db_value_t *)db_arena_alloc(s, 2 * sizeof(*pd->bound));
+            if (!pd->arms || !pd->columns || !pd->values || !pd->bound) return db_alloc_error(s->db);
+        }
+        {
+            db_stmt_t **arms;
+            size_t *columns;
+            db_expr_t **values;
+            db_value_t *bound;
+            arms = pd->arms;
+            columns = pd->columns;
+            values = pd->values;
+            bound = pd->bound;
+            memset(pd, 0, sizeof(*pd));
+            pd->arms = arms;
+            pd->columns = columns;
+            pd->values = values;
+            pd->bound = bound;
+        }
+        pd->derived = d;
+        if (!pushdown_arms(d->query, NULL, column - lo, pd, PUSHDOWN_ARMS) || !pd->arm_count) continue;
+        pd->range = (lower ? DB_PUSHED_LOWER : 0) | (upper ? DB_PUSHED_UPPER : 0) |
+                    (lower && lower_open ? DB_PUSHED_LOWER_OPEN : 0) | (upper && upper_open ? DB_PUSHED_UPPER_OPEN : 0);
+        pd->count = 2;
+        pd->values[0] = lower;
+        pd->values[1] = upper;
+        pd->next = s->pushdown;
+        s->pushdown = pd;
+        return DB_OK;
+    }
+    return DB_OK;
+}
+
 /* The values fixed for one column of the derived table in [lo, hi): a
  * conjunct on it, or one on a column an equality joins it to. */
 static db_status_t plan_pushdown_one(db_stmt_t *s, db_derived_t *d, const db_join_t *own, size_t lo, size_t hi)
@@ -4244,7 +4301,7 @@ static db_status_t plan_pushdown_one(db_stmt_t *s, db_derived_t *d, const db_joi
         for (j = 0; !conjunct && j < n; j++) conjunct = pushdown_conjunct(sources[j], outside, outside + 1, outside, &column);
         if (conjunct) column = inside;
     }
-    if (!conjunct) return DB_OK;
+    if (!conjunct) return d->reach ? DB_OK : plan_pushdown_range(s, d, lo, hi);
     /* MATCH ANY's native search: its query gives the starts, so only the
      * start column (the first) narrows it. */
     if (d->reach && column != lo) return DB_OK;

@@ -11810,8 +11810,6 @@ static db_derived_t *view_source(parser_t *p, db_table_t *view, char *name)
     return p->status == DB_OK ? d : NULL;
 }
 
-/* Oracle's and MySQL's DUAL, when no table has the name: one row, its
- * column DUMMY 'X'. */
 /* PostgreSQL's sequence read as a relation: its one row, last_value,
  * log_cnt and is_called, from pg_sequences as the statement runs. */
 static db_derived_t *sequence_source(parser_t *p, char *name)
@@ -11865,6 +11863,8 @@ static db_derived_t *sequence_source(parser_t *p, char *name)
     return p->status == DB_OK ? d : NULL;
 }
 
+/* Oracle's and MySQL's DUAL, when no table has the name: one row, its
+ * column DUMMY 'X'. */
 static db_derived_t *dual_source(parser_t *p, char *name)
 {
     static const char text[] = "SELECT CAST('X' AS VARCHAR(1)) AS dummy";

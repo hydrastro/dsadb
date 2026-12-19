@@ -902,6 +902,25 @@ columns keep the derived query whole. Every arm keeps its own WHERE and
 the outer query keeps the conjunct, so the answer is the one a full read
 gives. `EXPLAIN` shows `WHERE KEY PUSHED INTO DERIVED ROWS`.
 
+Bounds go the same way. With no `col = value` to push, the outer WHERE's
+bounds on one column (`col > ?`, `col BETWEEN ? AND ?`, `? <= col`,
+literals or parameters) go to the arms, which read the rows between them
+from an ordered index on the column, or an INTEGER key's values one by
+one when they are fewer than half the rows. Over 100,000 rows `SELECT b
+FROM v WHERE k BETWEEN 1000 AND 1010` through a plain view went from
+10 ms to about 5 µs.
+
+An arm may have an access of its own: a view `WHERE status = 'active'`
+over an index on `status`, a range on another index, or a key range. The
+pushed values then come first while they hold fewer rows than the arm's
+index range, when its ordered view is current, or else few rows (64 and
+1/256 of the table, 4 beside a unique index); the arm's WHERE decides
+every row they give. With more, the arm reads by its own index as before.
+Over 100,000 users, `SELECT name FROM active WHERE id = ?` on that view
+went from 16 ms to a few microseconds, near the query written on the
+table, and a view `WHERE age >= 18` over an index on `age`, read by key,
+from 8.6 ms to 3 µs.
+
 Over 100,000 rows, `SELECT * FROM cheap WHERE id = ?` went from about 8 ms
 to 0.02 ms and the `UNION ALL` above from 34 ms to 0.05 ms. An index made on a
 system-versioned table is made on its history too (`"name$history"`,
