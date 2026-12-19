@@ -21,8 +21,10 @@
  * the user's password as PostgreSQL's connections would. TLS: a
  * connection whose first byte starts a TLS handshake gets one, with the
  * server's --tls-cert (Cassandra's optional client encryption);
- * --require-tls refuses the others. Not here: compression, events,
- * protocol versions other than 4. */
+ * --require-tls refuses the others. Compression: STARTUP may ask for
+ * lz4 or snappy (compress.c); frames past READY or AUTH_SUCCESS go out
+ * compressed, and frames in are read compressed or not, by their flag.
+ * Not here: events, protocol versions other than 4. */
 
 #define CQL_VERSION 4
 #define CQL_MAX_FRAME (256UL * 1024UL * 1024UL)
@@ -100,6 +102,14 @@ static void cql_string(buffer_t *b, const char *s)
 
 /* A frame on the connection's replies: the header, its body's length set
  * once that is written (cql_end). */
+/* Two option values equal but for ASCII case. */
+static int cql_same(const char *a, const char *b)
+{
+    for (; *a && *b; a++, b++)
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+    return !*a && !*b;
+}
+
 static size_t cql_begin(client_t *c, unsigned stream, int opcode)
 {
     size_t at;
@@ -115,6 +125,27 @@ static size_t cql_begin(client_t *c, unsigned stream, int opcode)
 static void cql_end(client_t *c, size_t at)
 {
     if (c->held.failed) return;
+    if (c->cql_compressing && c->held.used > at + 9) {
+        /* The body, compressed: LZ4's with its size first, or Snappy's. */
+        unsigned char *packed;
+        size_t n, size;
+        n = c->held.used - at - 9;
+        size = c->cql_compression == 1 ? 4 + db_lz4_bound(n) : db_snappy_bound(n);
+        packed = (unsigned char *)malloc(size);
+        if (!packed) {
+            c->held.failed = 1;
+            return;
+        }
+        if (c->cql_compression == 1) {
+            set_int32(packed, (unsigned long)n);
+            size = 4 + db_lz4_compress(c->held.data + at + 9, n, packed + 4);
+        } else size = db_snappy_compress(c->held.data + at + 9, n, packed);
+        c->held.used = at + 9;
+        put_bytes(&c->held, packed, size);
+        free(packed);
+        if (c->held.failed) return;
+        c->held.data[at + 1] |= 0x01;
+    }
     set_int32(c->held.data + at + 5, (unsigned long)(c->held.used - at - 9));
 }
 
@@ -1779,6 +1810,8 @@ static void cql_login(server_t *s, client_t *c, unsigned stream, int password)
     at = cql_begin(c, stream, password ? CQLOP_AUTH_SUCCESS : CQLOP_READY);
     if (password) cql_int(&c->held, -1);
     cql_end(c, at);
+    /* Compression from the next frame on: drivers read this one plain. */
+    c->cql_compressing = c->cql_compression != 0;
     if (s->options.verbose) fprintf(stderr, "dsadb: connection %ld: CQL, user %s\n", c->pid, c->user);
 }
 
@@ -1795,10 +1828,16 @@ static void cql_startup(server_t *s, client_t *c, unsigned stream, cql_reader_t 
         key = cql_read_text(r, 0);
         value = cql_read_text(r, 0);
         if (key && value && !strcmp(key, "COMPRESSION")) {
+            int which;
+            which = cql_same(value, "lz4") ? 1 : cql_same(value, "snappy") ? 2 : 0;
             free(key);
             free(value);
-            cql_error(c, stream, CQLE_PROTOCOL, "compression is not supported");
-            return;
+            if (!which) {
+                cql_error(c, stream, CQLE_PROTOCOL, "COMPRESSION takes lz4 or snappy");
+                return;
+            }
+            c->cql_compression = which;
+            continue;
         }
         if (key && value && !strcmp(key, "DRIVER_NAME")) {
             strncpy(c->application, value, sizeof(c->application) - 1);
@@ -1928,7 +1967,9 @@ static void cql_request(server_t *s, client_t *c, unsigned stream, int opcode, c
         cql_short(&c->held, 1);
         cql_string(&c->held, "3.4.5");
         cql_string(&c->held, "COMPRESSION");
-        cql_short(&c->held, 0);
+        cql_short(&c->held, 2);
+        cql_string(&c->held, "lz4");
+        cql_string(&c->held, "snappy");
         cql_string(&c->held, "PROTOCOL_VERSIONS");
         cql_short(&c->held, 1);
         cql_string(&c->held, "4/v4");
@@ -2098,8 +2139,8 @@ static int cql_messages(server_t *s, client_t *c, int *budget)
             if (c->startup) c->closing = 1;
             continue;
         }
-        if (flags & 0x01) {
-            cql_error(c, stream, CQLE_PROTOCOL, "compression is not supported");
+        if ((flags & 0x01) && !c->cql_compression) {
+            cql_error(c, stream, CQLE_PROTOCOL, "a compressed frame, but STARTUP asked for no compression");
             release_held(c);
             continue;
         }
@@ -2111,10 +2152,35 @@ static int cql_messages(server_t *s, client_t *c, int *budget)
         serial = db_stream_serial(s->db);
         {
             const unsigned char *body;
+            unsigned char *unpacked;
             size_t size;
+            int unreadable;
             body = p + 9;
             size = length;
-            if (flags & 0x04) {
+            unpacked = NULL;
+            unreadable = 0;
+            if (flags & 0x01) {
+                /* LZ4's body starts with its size; Snappy's with a varint. */
+                long full, got;
+                if (c->cql_compression == 1) full = size >= 4 ? (long)get_int32(body) : -1;
+                else full = db_snappy_length(body, size);
+                got = -1;
+                if (full >= 0 && (unsigned long)full <= CQL_MAX_FRAME) {
+                    unpacked = (unsigned char *)malloc((size_t)full + 1);
+                    if (unpacked)
+                        got = c->cql_compression == 1 ? db_lz4_decompress(body + 4, size - 4, unpacked, (size_t)full) :
+                              db_snappy_decompress(body, size, unpacked, (size_t)full);
+                }
+                if (got != full) {
+                    cql_error(c, stream, CQLE_PROTOCOL,
+                              unpacked || full < 0 || (unsigned long)full > CQL_MAX_FRAME ?
+                              "a compressed frame that does not decompress" : "out of memory");
+                    unreadable = 1;
+                }
+                body = unpacked;
+                size = (size_t)full;
+            }
+            if (!unreadable && (flags & 0x04)) {
                 /* A custom payload: a bytes map before the body, passed by. */
                 cql_reader_t r;
                 unsigned pairs, k;
@@ -2130,7 +2196,8 @@ static int cql_messages(server_t *s, client_t *c, int *budget)
                 body += r.at;
                 size -= r.at;
             }
-            cql_request(s, c, stream, opcode, body, size);
+            if (!unreadable) cql_request(s, c, stream, opcode, body, size);
+            free(unpacked);
         }
         if (c->busy) {
             /* A statement waits for another transaction: the frame is read

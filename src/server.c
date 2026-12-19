@@ -19,6 +19,7 @@
  * later; --require-tls refuses TCP connections without it. */
 #define _POSIX_C_SOURCE 200809L
 #include "server.h"
+#include "compress.h"
 #include "pgtext.h"
 #include "script.h"
 #include "upstream.h"
@@ -548,6 +549,8 @@ typedef struct client {
      * and whether its first byte was looked at for a TLS handshake. */
     int cql, cql_sniffed;
     unsigned cql_stream, cql_login_stream;
+    int cql_compression;            /* STARTUP's COMPRESSION: 1 lz4, 2 snappy. */
+    int cql_compressing;            /* Past READY or AUTH_SUCCESS: frames out are compressed. */
     struct cql_prepared *cql_prepared;
     struct cql_pages *cql_pages;
     char cql_keyspace[64];

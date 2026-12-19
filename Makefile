@@ -29,7 +29,7 @@ ZONE_CFLAGS = $(if $(DSADB_TZDIR),-DDSADB_TZDIR='"$(DSADB_TZDIR)"')
 STRICT_CFLAGS = -std=c89 -pedantic-errors -Wall -Wextra -Werror \
   -Wdeclaration-after-statement -Wstrict-prototypes -Wmissing-prototypes
 INCLUDES = -Iinclude -Isrc $(DSA_CFLAGS)
-SOURCES = src/catalog.c src/information_schema.c src/string.c src/json.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/indexed_snapshot.c src/postings.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/comment.c src/keymap.c src/kv.c src/graph.c src/graph_projection.c src/graph_partition.c src/graph_catalog.c src/graph_named.c src/graph_topology.c src/graph_routes.c src/digest.c src/format.c src/collate.c src/vector.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/period.c src/gql.c src/graph_reach.c src/storage_policy.c src/key_layout.c src/cql_functions.c src/cql.c src/cql_system.c src/cube.c src/mdx.c src/mdx_eval.c src/document.c src/engine.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c src/heap.c src/evict.c
+SOURCES = src/catalog.c src/information_schema.c src/string.c src/json.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/indexed_snapshot.c src/postings.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/comment.c src/keymap.c src/kv.c src/graph.c src/graph_projection.c src/graph_partition.c src/graph_catalog.c src/graph_named.c src/graph_topology.c src/graph_routes.c src/digest.c src/format.c src/collate.c src/vector.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/period.c src/gql.c src/graph_reach.c src/storage_policy.c src/key_layout.c src/cql_functions.c src/cql.c src/cql_system.c src/cube.c src/mdx.c src/mdx_eval.c src/document.c src/engine.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c src/heap.c src/evict.c src/compress.c
 OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
 # The optional Python module follows CPython's C dialect, not C89.
 PYTHON_INCLUDE ?= $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_paths()["include"])' 2>/dev/null)
@@ -44,6 +44,8 @@ $(BUILD_DIR):
 
 $(BUILD_DIR)/%.o: src/%.c include/db.h src/internal.h Makefile | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(OMIT_CFLAGS) -fPIC $(INCLUDES) -c $< -o $@
+
+$(BUILD_DIR)/compress.o: src/compress.h
 
 $(BUILD_DIR)/zones.o: src/zones.c include/db.h src/internal.h Makefile | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(ZONE_CFLAGS) $(OMIT_CFLAGS) -fPIC $(INCLUDES) -c $< -o $@
@@ -78,7 +80,7 @@ $(BUILD_DIR)/test-sqlcli: tests/sqlcli.c $(BUILD_DIR)/libdsadb-cli.a $(BUILD_DIR
 
 PROGRAM_SOURCES = src/cli.c src/dump_file.c src/script.c src/server.c src/upstream.c src/pgtext.c src/shell.c src/editor.c src/pgwire.c
 PROGRAM_HEADERS = src/script.h src/dump_file.h src/server.h src/upstream.h src/pgtext.h src/shell.h src/editor.h src/pgwire.h \
-  src/cqlwire.inc
+  src/cqlwire.inc src/compress.h
 
 # The program: the CLI, the shell and the server (POSIX); the library stays C89 alone.
 $(BUILD_DIR)/dsadb: $(PROGRAM_SOURCES) $(PROGRAM_HEADERS) $(BUILD_DIR)/libdsadb.a include/db.h
@@ -111,6 +113,13 @@ $(BUILD_DIR)/test-postings: tests/postings.c src/postings.c src/postings.h inclu
 .PHONY: test-postings
 test-postings: $(BUILD_DIR)/test-postings
 	./$(BUILD_DIR)/test-postings
+
+$(BUILD_DIR)/test-compress: tests/compress.c src/compress.c src/compress.h Makefile | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/compress.c src/compress.c
+
+.PHONY: test-compress
+test-compress: $(BUILD_DIR)/test-compress
+	./$(BUILD_DIR)/test-compress
 
 $(BUILD_DIR)/test-vector-ann: tests/vector_ann.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
@@ -343,7 +352,7 @@ check-headers: | $(BUILD_DIR)
 .PHONY: embedded test-embedded
 embedded: $(BUILD_DIR)/libdsadb.a $(BUILD_DIR)/embedded check-headers
 
-test-embedded: embedded test-postings test-window-hybrid $(BUILD_DIR)/test-db $(BUILD_DIR)/test-kv $(BUILD_DIR)/test-graph-partition $(BUILD_DIR)/test-graph-routes $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash $(BUILD_DIR)/test-graph-topology
+test-embedded: embedded test-postings test-compress test-window-hybrid $(BUILD_DIR)/test-db $(BUILD_DIR)/test-kv $(BUILD_DIR)/test-graph-partition $(BUILD_DIR)/test-graph-routes $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash $(BUILD_DIR)/test-graph-topology
 	./$(BUILD_DIR)/test-db
 	./$(BUILD_DIR)/test-kv
 	./$(BUILD_DIR)/test-graph-partition

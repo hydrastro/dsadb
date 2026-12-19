@@ -250,8 +250,18 @@ driver's name as its application.
 - **TLS.** With `--tls-cert` and `--tls-key`, a connection whose first
   byte begins a TLS handshake gets TLS, as with Cassandra's optional client
   encryption. `--require-tls` refuses the others.
+- **Compression.** `SUPPORTED` offers `lz4` and `snappy`, and a
+  `STARTUP` naming one turns it on. Frames from the driver are read
+  compressed or not, by their flag, from the frame after `STARTUP` on.
+  Frames to the driver are compressed from the first one after `READY`
+  or `AUTH_SUCCESS`, so a driver reads its login in the clear whenever it
+  turns its own decompression on. LZ4 bodies carry their size first as a
+  big-endian int, as Cassandra's do; Snappy's are its raw format. Both
+  codecs are dsadb's own (`src/compress.c`): no library to link, and a
+  frame that does not decompress, or would decompress past 256 MB, gets
+  a `PROTOCOL_ERROR` and leaves the connection usable.
 
-Not here: compression (lz4, snappy), protocol versions other than 4
+Not here: protocol versions other than 4
 (a driver asking for 5 is told to use 4), events (`REGISTER` is answered,
 and no event follows), and consistency levels, which one node meets
 already. Drivers run as they do against one Cassandra node: their
@@ -272,6 +282,11 @@ metadata, token map and schema agreement come from the system tables.
   statements make the tables again;
 - a statement waiting for another connection's row lock;
 - passwords, and TLS when `openssl` is installed;
+- lz4 and snappy both ways, with a large value whose answer comes back
+  smaller than itself, frames packed by the file's own codecs and by
+  the `lz4` and `snappy` modules when they are installed (which also
+  read the server's frames), a frame that does not decompress, and a
+  password with compression;
 - random statements, the same through the protocol and through the
   embedded module, compared.
 
@@ -280,7 +295,16 @@ checks DataStax's Python driver with its default settings: protocol
 negotiation, schema metadata and its refresh after DDL, prepared
 statements bound by name for every type, paging and a page resumed from
 its paging state, batches, conditional writes and their `[applied]`,
-asynchronous calls, and `InvalidRequest` for an error. With `cqlsh`
+asynchronous calls, and `InvalidRequest` for an error. Then again with
+each compression the driver has, its codec counted to see frames go
+both ways compressed, with and without a password.
+
+`tests/compress.c` checks the codecs alone: blocks made by the
+reference libraries decode to their text; random, repetitive, zero and
+long-match inputs of every size up to 300 KB come back from both
+formats, within the bound; a buffer one byte short is refused; and
+damaged and cut blocks never read or write outside their buffers (it
+runs under the sanitizers too). With `cqlsh`
 installed (6.2 is checked), a script of DDL, writes, reads, `DESCRIBE`,
 `EXPAND` and `PAGING` is run through it and its output read.
 

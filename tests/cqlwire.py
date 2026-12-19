@@ -9,10 +9,14 @@ connection's paging state), named values, BATCH all or nothing,
 UNPREPARED, the error codes, Schema_change and Set_keyspace,
 system.local, system.peers and system_schema against the tables made,
 a statement waiting for another connection's row lock, passwords
-(PasswordAuthenticator), and TLS when openssl is there. Then random
-statements, the same through the wire and through the embedded module
-(SET language = cql), compared. With cassandra-driver installed, the
-DataStax driver too, with its default settings.
+(PasswordAuthenticator), and TLS when openssl is there. Compression:
+lz4 and snappy frames both ways, read and written by codecs of this
+file's own (and by the lz4 and snappy modules when they are there),
+a frame that does not decompress, a password with compression. Then
+random statements, the same through the wire and through the embedded
+module (SET language = cql), compared. With cassandra-driver installed,
+the DataStax driver too, with its default settings and with each
+compression it has.
 
 Usage: cqlwire.py DSADB_CLI PYTHON_MODULE [SEED] [STEPS]
 """
@@ -114,6 +118,123 @@ def string_map(d):
     return out
 
 
+# ---- compression: literal-only packers and full decoders of our own -------
+
+def lz4_pack(body):
+    """An LZ4 block of literals alone, with its size first (big-endian)."""
+    out = bytearray(struct.pack(">I", len(body)))
+    if len(body) >= 15:
+        out.append(0xF0)
+        rest = len(body) - 15
+        while rest >= 255:
+            out.append(255)
+            rest -= 255
+        out.append(rest)
+    else:
+        out.append(len(body) << 4)
+    return bytes(out + body)
+
+
+def lz4_unpack(data):
+    size = struct.unpack(">I", data[:4])[0]
+    src, out, i = data[4:], bytearray(), 0
+
+    def more(n, i):
+        while True:
+            b = src[i]
+            i += 1
+            n += b
+            if b != 255:
+                return n, i
+    while i < len(src):
+        token = src[i]
+        i += 1
+        n = token >> 4
+        if n == 15:
+            n, i = more(n, i)
+        out += src[i:i + n]
+        i += n
+        if i >= len(src):
+            break
+        offset = src[i] | (src[i + 1] << 8)
+        i += 2
+        assert 0 < offset <= len(out), "an LZ4 offset"
+        n = token & 15
+        if n == 15:
+            n, i = more(n, i)
+        for _ in range(n + 4):
+            out.append(out[-offset])
+    assert len(out) == size, ("an LZ4 block's size", len(out), size)
+    return bytes(out)
+
+
+def snappy_pack(body):
+    out, v = bytearray(), len(body)
+    while v >= 128:
+        out.append((v & 127) | 128)
+        v >>= 7
+    out.append(v)
+    for i in range(0, len(body), 65536):
+        chunk = body[i:i + 65536]
+        m = len(chunk) - 1
+        out += bytes([m << 2]) if m < 60 else bytes([60 << 2, m]) if m < 256 else bytes([61 << 2, m & 255, m >> 8])
+        out += chunk
+    return bytes(out)
+
+
+def snappy_unpack(data):
+    size, shift, i = 0, 0, 0
+    while True:
+        b = data[i]
+        i += 1
+        size |= (b & 127) << shift
+        shift += 7
+        if not b & 128:
+            break
+    out = bytearray()
+    while i < len(data):
+        tag = data[i]
+        i += 1
+        if tag & 3 == 0:
+            n = tag >> 2
+            if n >= 60:
+                n, i = int.from_bytes(data[i:i + n - 59], "little"), i + n - 59
+            out += data[i:i + n + 1]
+            i += n + 1
+            continue
+        if tag & 3 == 1:
+            n, offset, i = 4 + ((tag >> 2) & 7), ((tag >> 5) << 8) | data[i], i + 1
+        elif tag & 3 == 2:
+            n, offset, i = (tag >> 2) + 1, int.from_bytes(data[i:i + 2], "little"), i + 2
+        else:
+            n, offset, i = (tag >> 2) + 1, int.from_bytes(data[i:i + 4], "little"), i + 4
+        assert 0 < offset <= len(out), "a Snappy offset"
+        for _ in range(n):
+            out.append(out[-offset])
+    assert len(out) == size, ("a Snappy block's size", len(out), size)
+    return bytes(out)
+
+
+def library_codecs():
+    """The lz4 and snappy modules' own, when installed: blocks with matches."""
+    found = {}
+    try:
+        import lz4.block as block
+        found["lz4"] = (lambda b: struct.pack(">I", len(b)) + block.compress(b, store_size=False),
+                        lambda d: block.decompress(d[4:], uncompressed_size=struct.unpack(">I", d[:4])[0]))
+    except ImportError:
+        pass
+    try:
+        import snappy
+        found["snappy"] = (snappy.compress, snappy.decompress)
+    except ImportError:
+        pass
+    return found
+
+
+CODECS = {"lz4": (lz4_pack, lz4_unpack), "snappy": (snappy_pack, snappy_unpack)}
+
+
 class Reader:
     def __init__(self, data):
         self.data = data
@@ -173,12 +294,21 @@ class Error(Exception):
 
 
 class Conn:
-    def __init__(self, port, tls=None, startup=True, auth=None):
+    def __init__(self, port, tls=None, startup=True, auth=None, compression=None, packer=None):
         raw = socket.create_connection(("127.0.0.1", port), timeout=20)
         self.sock = tls.wrap_socket(raw, server_hostname="localhost") if tls else raw
         self.stream = 0
+        # Compression: frames out packed past STARTUP, frames in read by their flag.
+        self.codec = compression
+        self.packer = packer or (CODECS[compression][0] if compression else None)
+        self.packing = False
+        self.packed_in = self.plain_in = 0
         if startup:
-            op, body = self.request(STARTUP, string_map({"CQL_VERSION": "3.4.5", "DRIVER_NAME": "cqlwire.py"}))
+            options = {"CQL_VERSION": "3.4.5", "DRIVER_NAME": "cqlwire.py"}
+            if compression:
+                options["COMPRESSION"] = compression
+            op, body = self.request(STARTUP, string_map(options))
+            self.packing = compression is not None
             if op == AUTHENTICATE:
                 assert auth, "a password is asked for"
                 user, password = auth
@@ -203,12 +333,23 @@ class Conn:
         if stream is None:
             self.stream = (self.stream + 1) % 32768
             stream = self.stream
+        if self.packing and body:
+            body = self.packer(body)
+            flags |= 0x01
         self.sock.sendall(struct.pack(">BBhBi", version, flags, stream, opcode, len(body)) + body)
         return stream
 
     def receive(self):
         version, flags, stream, opcode, length = struct.unpack(">BBhBi", self.read(9))
-        return version, flags, stream, opcode, self.read(length)
+        data = self.read(length)
+        if flags & 0x01:
+            assert self.codec, "a compressed frame on a connection without compression"
+            self.packed_in += 1
+            self.last_packed = len(data)
+            data = CODECS[self.codec][1](data)
+        else:
+            self.plain_in += 1
+        return version, flags & ~0x01, stream, opcode, data
 
     def request(self, opcode, body, raise_error=False):
         stream = self.send(opcode, body)
@@ -540,13 +681,14 @@ def handshake(port):
     check(op, SUPPORTED, "OPTIONS answers SUPPORTED")
     supported = Reader(data).string_multimap()
     check(supported["PROTOCOL_VERSIONS"], ["4/v4"], "version 4 only")
-    check(supported["COMPRESSION"], [], "no compression")
+    check(supported["COMPRESSION"], ["lz4", "snappy"], "lz4 and snappy")
     check(supported["CQL_VERSION"], ["3.4.5"], "CQL 3.4.5")
     op, data = c.request(QUERY, long_string("SELECT * FROM system.local") + short(1) + b"\0")
     check(op, ERROR, "a query before STARTUP fails")
     check(Reader(data).int(), 0x000A, "as a protocol error")
-    op, data = c.request(STARTUP, string_map({"CQL_VERSION": "3.4.5", "COMPRESSION": "lz4"}))
-    check((op, Reader(data).int()), (ERROR, 0x000A), "compression refused")
+    op, data = c.request(STARTUP, string_map({"CQL_VERSION": "3.4.5", "COMPRESSION": "zstd"}))
+    r = Reader(data)
+    check((op, r.int(), r.string()), (ERROR, 0x000A, "COMPRESSION takes lz4 or snappy"), "zstd refused")
     op, data = c.request(STARTUP, string_map({"CQL_VERSION": "3.4.5"}))
     check(op, READY, "STARTUP answers READY")
     op, data = c.request(REGISTER, short(1) + string("SCHEMA_CHANGE"))
@@ -564,6 +706,54 @@ def handshake(port):
         check((got_version, op, r.int()), (0x80 | version, ERROR, 0x000A), "version %d refused" % version)
         check("4/v4" in r.string(), True, "naming version 4")
         c.close()
+
+
+def compression(port, rng):
+    """Each codec both ways: STARTUP and READY in the clear, then every
+    frame packed; a large value whose answer comes back smaller than
+    itself; frames packed by the codec modules (with matches) when they
+    are installed, their answers read by those modules too; a frame
+    that does not decompress, answered, and the connection still good."""
+    libraries = library_codecs()
+    for codec in ("lz4", "snappy"):
+        for packer in [CODECS[codec][0]] + ([libraries[codec][0]] if codec in libraries else []):
+            c = Conn(port, compression=codec, packer=packer)
+            check((c.plain_in, c.packed_in), (1, 0), "READY in the clear (%s)" % codec)
+            c.query("CREATE KEYSPACE IF NOT EXISTS packed WITH replication = "
+                    "{'class': 'SimpleStrategy', 'replication_factor': 1}")
+            c.query("USE packed")
+            c.query("CREATE TABLE IF NOT EXISTS docs (k int PRIMARY KEY, body text)")
+            check(c.packed_in, 3, "answers packed (%s)" % codec)
+            words = ["alpha", "beta", "gamma", "delta", "epsilon"]
+            big = " ".join(rng.choice(words) for _ in range(60000))
+            k = rng.randrange(1 << 30)
+            c.query("INSERT INTO docs (k, body) VALUES (?, ?)", values=[struct.pack(">i", k), big.encode()])
+            got = c.query("SELECT body FROM docs WHERE k = ?", values=[struct.pack(">i", k)])
+            check(got[2][0][0].decode(), big, "a large value both ways (%s)" % codec)
+            check(c.last_packed < len(big) // 2, True, ("the answer packed small", codec, c.last_packed))
+            pid, markers, columns = c.prepare("SELECT k, body FROM docs WHERE k = ?")
+            rows = c.execute(pid, [k], markers)
+            check(rows[2][0][1].decode(), big, "a prepared statement packed (%s)" % codec)
+            if codec in libraries:
+                op, data = c.request(QUERY, long_string("SELECT body FROM docs WHERE k = %d" % k) + short(1) + b"\0")
+                check(op, RESULT, "an answer the module reads")
+                c.send(QUERY, long_string("SELECT body FROM docs WHERE k = %d" % k) + short(1) + b"\0")
+                version, flags, stream, opcode, length = struct.unpack(">BBhBi", c.read(9))
+                packed = c.read(length)
+                check(flags & 0x01, 0x01, "packed (%s)" % codec)
+                check(libraries[codec][1](packed), data, "the module reads the server's %s" % codec)
+            c.packing = False
+            c.send(QUERY, b"\0\0\0\x09not a block at all", flags=0x01)
+            _, _, _, op, data = c.receive()
+            r = Reader(data)
+            check((op, r.int(), r.string()), (ERROR, 0x000A, "a compressed frame that does not decompress"),
+                  "a damaged frame (%s)" % codec)
+            c.packing = True
+            check(decoded(c.query("SELECT key FROM system.local")), [("local",)], "still good (%s)" % codec)
+            c.close()
+    c = Conn(port)
+    c.query("DROP KEYSPACE packed")
+    c.close()
 
 
 def schema_changes(port):
@@ -994,6 +1184,12 @@ def passwords(program, root):
         c = Conn(server.cql, auth=("alice", "secret"))
         check(c.query("SELECT key FROM system.local")[0], "rows", "a password that matches")
         c.close()
+        for codec in ("lz4", "snappy"):
+            c = Conn(server.cql, auth=("alice", "secret"), compression=codec)
+            check(c.query("SELECT key FROM system.local")[0], "rows", "a password, then %s" % codec)
+            check((c.plain_in, c.packed_in), (2, 1), "AUTHENTICATE and AUTH_SUCCESS in the clear (%s)" % codec)
+            c.close()
+        driver(server.cql, auth=("alice", "secret"))
         for user, password in (("alice", "wrong"), ("nobody", "secret")):
             c = Conn(server.cql, startup=False)
             op, data = c.request(STARTUP, string_map({"CQL_VERSION": "3.4.5"}))
@@ -1144,12 +1340,62 @@ def differential(port, module_path, rng, steps):
     return statements
 
 
-def driver(port):
+def driver_compressed(port, auth=None):
+    """The driver with each compression it has, its codec counted: frames
+    go out packed and come back packed."""
+    try:
+        from cassandra.cluster import Cluster
+        from cassandra.auth import PlainTextAuthProvider
+        import cassandra.connection as connection
+    except ImportError:
+        return
+    for codec in ("lz4", "snappy"):
+        if codec not in connection.locally_supported_compressions:
+            print("cqlwire: the driver has no %s, skipped" % codec)
+            continue
+        packs, unpacks = [0], [0]
+        pack, unpack = connection.locally_supported_compressions[codec]
+
+        def counted_pack(b, pack=pack, packs=packs):
+            packs[0] += 1
+            return pack(b)
+
+        def counted_unpack(b, unpack=unpack, unpacks=unpacks):
+            unpacks[0] += 1
+            return unpack(b)
+        connection.locally_supported_compressions[codec] = (counted_pack, counted_unpack)
+        provider = PlainTextAuthProvider(username=auth[0], password=auth[1]) if auth else None
+        cluster = Cluster(["127.0.0.1"], port=port, connect_timeout=10, control_connection_timeout=10,
+                          compression=codec, auth_provider=provider)
+        try:
+            session = cluster.connect()
+            session.execute("CREATE KEYSPACE IF NOT EXISTS drvz WITH replication = "
+                            "{'class': 'SimpleStrategy', 'replication_factor': 1}")
+            session.set_keyspace("drvz")
+            session.execute("CREATE TABLE IF NOT EXISTS notes (k int PRIMARY KEY, body text)")
+            insert = session.prepare("INSERT INTO notes (k, body) VALUES (?, ?)")
+            bodies = {k: ("note %d " % k) * (50 + k) for k in range(120)}
+            for k, body in bodies.items():
+                session.execute(insert, (k, body))
+            from cassandra.query import SimpleStatement
+            got = {r.k: r.body for r in session.execute(SimpleStatement("SELECT k, body FROM notes", fetch_size=17))}
+            check(got, bodies, "rows through %s, paged" % codec)
+            session.execute("DROP KEYSPACE drvz")
+            check((packs[0] > 100, unpacks[0] > 100), (True, True), ("frames packed both ways", codec, packs, unpacks))
+        finally:
+            cluster.shutdown()
+            connection.locally_supported_compressions[codec] = (pack, unpack)
+
+
+def driver(port, auth=None):
     try:
         from cassandra.cluster import Cluster
         from cassandra.query import SimpleStatement, BatchStatement
     except ImportError:
         print("cqlwire: no cassandra-driver, the DataStax driver skipped")
+        return
+    if auth:
+        driver_compressed(port, auth)
         return
     cluster = Cluster(["127.0.0.1"], port=port, connect_timeout=10, control_connection_timeout=10)
     try:
@@ -1281,8 +1527,10 @@ def main():
             paging(server.cql, rng)
             named_values_and_batches(server.cql)
             lock_wait(server.cql)
+            compression(server.cql, rng)
             statements = differential(server.cql, module, rng, steps)
             driver(server.cql)
+            driver_compressed(server.cql)
             cqlsh(server.cql)
         finally:
             server.stop()
