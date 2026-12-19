@@ -2054,6 +2054,10 @@ struct db {
     unsigned long cql_ticks_hi, cql_ticks_lo;
     unsigned char cql_uuid_rest[8];
     int cql_uuid_ready;
+    /* The CQL statement last compiled (cql.c): what db_cql_info gives of
+     * it, by DB_CQL_*, for CQL's protocol; NULL for what it had none of. */
+    char *cql_info[4];
+    int cql_catalog;                /* It read CQL's system tables: the catalog's rows, as it was. */
     int has_triggers;               /* A trigger may exist; cleared by a scan finding none. */
     int defining;                   /* Preparing a stored definition: no temporary tables. */
     int overloads;                  /* Some routine has overloads (T341): name#2, name#3, ... */
@@ -2785,6 +2789,7 @@ struct db_stmt {
      * EXISTS of a table that is there changes neither). */
     int follow_storage, follow_layout;
     int language;                  /* Prepared from a client's text: DB_LANGUAGE_* + 1; 0 internal. */
+    char *cql_info[4];             /* CQL text's types, marker names and table (db_cql_info). */
     char *plan_base;               /* EXPLAIN (COSTS): the plan without its costs. */
     char *costs_text;              /* EXPLAIN (COSTS): the plan with them, as last estimated. */
     struct db_profile *profile;
@@ -3319,6 +3324,36 @@ typedef struct db_key_layout {
 } db_key_layout_t;
 size_t db_primary_columns(const db_table_t *t, size_t *out);
 void db_key_layout(db_t *db, const db_table_t *t, db_key_layout_t *out);
+/* cql_system.c: CQL's system tables (system.local, system.peers,
+ * system_schema, system_virtual_schema), as columns and rows made from the
+ * catalog. key: 'p' a partition key column, 'c' a clustering column. */
+typedef struct db_cql_system_column {
+    const char *name, *type;
+    int key;
+} db_cql_system_column_t;
+typedef struct db_cql_system {
+    const char *keyspace, *name;
+    const db_cql_system_column_t *columns;
+    size_t count;
+    int which;
+} db_cql_system_t;
+const db_cql_system_t *db_cql_system_table(const char *keyspace, const char *name);
+int db_cql_system_keyspace(const char *keyspace);
+/* (VALUES ...) AS "name"(columns): its rows; *empty with one row of nulls
+ * standing for none. */
+db_status_t db_cql_system_rows(db_t *db, const db_cql_system_t *t, db_sql_text_t *out, int *empty);
+/* A column's CQL type (cql.c), as Cassandra prints it, into out[96]. */
+void db_cql_column_type(const db_column_t *column, char *out);
+/* DESCRIBE's rows, as Cassandra 4 answers it (VALUES ... AS "describe"):
+ * names (keyspace_name, type, name), the statements that make an object
+ * again (and create_statement), or the cluster's; *shape its columns. A
+ * keyspace, table or index that is not there fails as Cassandra's does. */
+enum {
+    DB_CQL_DESCRIBE_KEYSPACES, DB_CQL_DESCRIBE_TABLES, DB_CQL_DESCRIBE_NOTHING, DB_CQL_DESCRIBE_CLUSTER,
+    DB_CQL_DESCRIBE_SCHEMA, DB_CQL_DESCRIBE_KEYSPACE, DB_CQL_DESCRIBE_TABLE, DB_CQL_DESCRIBE_INDEX
+};
+db_status_t db_cql_describe(db_t *db, int kind, const char *keyspace, const char *name, db_sql_text_t *out,
+                            const db_cql_system_t **shape, int *empty);
 int db_key_layout_set(db_t *db, const db_table_t *t);
 db_status_t db_key_layout_ddl(db_t *db, const db_table_t *t, db_sql_text_t *b);
 int db_key_layout_need(db_stmt_t *s);

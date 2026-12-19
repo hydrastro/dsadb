@@ -82,9 +82,22 @@ These match Cassandra:
   and `CAST`. Timestamps may be strings or milliseconds since 1970.
 - **Batches.** `BEGIN [UNLOGGED | COUNTER] BATCH ... APPLY BATCH` is
   atomic. Its statements apply in the order written.
-- **Bind markers.** `?` works anywhere a value can go, including
-  `IN ?` and `LIMIT ?`. From Python, a `list` binds a list, a `set` binds
-  a set, and a `dict` binds a map.
+- **Bind markers.** `?` and named markers (`:name`) work anywhere a
+  value can go, including `IN ?` and `LIMIT ?`. Each marker has the name
+  Cassandra gives it: the column it binds (`id`), `in(id)`, `[limit]`,
+  `[per_partition_limit]` or `partition key token`. From Python, a `list`
+  binds a list, a `set` binds a set, and a `dict` binds a map.
+- **System tables.** `system.local`, `system.peers`, `system.peers_v2`,
+  and `system_schema`'s `keyspaces`, `tables`, `columns` and `indexes`
+  describe the database as a one-node Cassandra cluster would: one token
+  owns the ring, every keyspace replicates as `SimpleStrategy` with one
+  replica, and the schema version changes with the schema. Their rows come
+  from the catalog. `system_schema`'s `views`, `types`, `functions`,
+  `aggregates` and `triggers` are empty, as is `system_virtual_schema`.
+- **DESCRIBE.** `DESCRIBE KEYSPACES`, `TABLES`, `CLUSTER`, `SCHEMA`,
+  `KEYSPACE ks`, `TABLE t`, `INDEX i` and `DESCRIBE name` answer as
+  Cassandra 4's server does: names, or the statements that make the
+  objects again, which cqlsh prints.
 
 These differ from Cassandra, because a dsadb row is not a set of
 timestamped cells:
@@ -103,8 +116,10 @@ Not supported, with an error that says so: TTLs (`USING TTL` other than
 user types, durations, vectors, `frozen` collections nested in
 collections, indexes on collections, materialized views, user-defined
 functions and aggregates, roles, `SELECT JSON` and `INSERT JSON`,
-`WRITETIME` and `TTL`, named bind markers and bind markers inside a
-`BATCH`.
+`WRITETIME` and `TTL`, and bind markers inside a `BEGIN BATCH` text.
+A `double` or `float` holds finite numbers: SQL's `DOUBLE PRECISION` has
+no NaN or infinities. A `decimal` keeps 38 digits, 18 of them after the
+point; a `time` keeps microseconds.
 
 ## Tables, as SQL sees them
 

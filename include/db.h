@@ -643,6 +643,18 @@ const char *db_status_sqlstate(db_status_t status);
  * The statement owns a copy of all SQL data it retains. */
 db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out);
 size_t db_parameter_count(const db_stmt_t *stmt);
+/* What CQL's protocol says of a statement prepared from CQL text (SET
+ * language = cql), one line each ('\n' between them): DB_CQL_COLUMN_TYPES
+ * its result columns' CQL types; DB_CQL_MARKER_TYPES its bind markers'
+ * types and DB_CQL_MARKER_NAMES their names (the column each binds, as
+ * Cassandra names them: "id", "in(id)", "[limit]"); DB_CQL_TABLE its
+ * keyspace, then its table. "" for one of no known type; NULL when the
+ * statement has none, or is no CQL statement. */
+#define DB_CQL_COLUMN_TYPES 0
+#define DB_CQL_MARKER_TYPES 1
+#define DB_CQL_MARKER_NAMES 2
+#define DB_CQL_TABLE 3
+const char *db_cql_info(const db_stmt_t *stmt, int what);
 size_t db_column_count(const db_stmt_t *stmt);
 const char *db_column_name(const db_stmt_t *stmt, size_t column);
 /* The type db_next's vector for the column will have; DB_NULL when no

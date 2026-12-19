@@ -333,6 +333,7 @@ db_status_t db_close(db_t *db)
     }
     ds_vec_destroy(&db->pending_keys);
     db_free(db, db->session_schema);
+    for (cursor = 0; cursor < 4; cursor++) db_free(db, db->cql_info[cursor]);
     db_free(db, db->session_user);
     db_free(db, db->login_user);
     db_query_stats_free(db);
@@ -1158,6 +1159,12 @@ db_type_t db_column_type(const db_stmt_t *stmt, size_t column)
     return type == DB_UNKNOWN ? DB_NULL : (db_type_t)type;
 }
 const char *db_explain(const db_stmt_t *stmt) { return stmt != NULL ? stmt->plan : NULL; }
+
+const char *db_cql_info(const db_stmt_t *stmt, int what)
+{
+    if (!stmt || what < 0 || what > 3) return NULL;
+    return stmt->cql_info[what];
+}
 size_t db_changes(const db_stmt_t *stmt) { return stmt != NULL ? stmt->changes : 0; }
 
 static db_status_t bind_value(db_stmt_t *stmt, size_t index, const db_value_t *value)
@@ -1814,6 +1821,10 @@ void db_finalize(db_stmt_t *stmt)
     db_clear_bindings(stmt);
     db_free(db, stmt->costs_text);
     stmt->costs_text = NULL;
+    for (i = 0; i < 4; i++) {
+        db_free(db, stmt->cql_info[i]);
+        stmt->cql_info[i] = NULL;
+    }
     db_finalize(stmt->insert_source);
     db_finalize(stmt->copy_query);
     for (i = 0; i < ds_vec_size(&stmt->programs); i++) {
@@ -10417,6 +10428,24 @@ static db_status_t prepare_text(db_t *db, const char *sql, db_stmt_t **out)
         status = db_prepare_sql(db, text ? text : sql, out);
         db_free(db, text);
         if (status == DB_OK && !session_text(sql)) (*out)->language = DB_LANGUAGE_CQL + 1;
+        if (status == DB_OK && db->cql_catalog) {
+            /* system_schema's rows and DESCRIBE's, made from the catalog
+             * and the session's keyspace: a schema change or USE prepares
+             * the statement again. */
+            (*out)->catalog_text = 1;
+            (*out)->ddl_serial = db->ddl_serial;
+            (*out)->resolves = 1;
+            (*out)->resolution_serial = db->resolution_serial;
+        }
+        db->cql_catalog = 0;
+        if (status == DB_OK && text) {
+            /* What CQL's protocol describes the statement by. */
+            size_t k;
+            for (k = 0; k < 4; k++) {
+                (*out)->cql_info[k] = db->cql_info[k];
+                db->cql_info[k] = NULL;
+            }
+        }
         return status;
     }
     status = db_mysql_rewrite(db, sql, size, &text);

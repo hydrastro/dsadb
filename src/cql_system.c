@@ -1,0 +1,885 @@
+/* CQL's system tables: system.local and system.peers, which drivers read
+ * to find the cluster's nodes, and system_schema, where they read its
+ * keyspaces, tables, columns and indexes (system_virtual_schema too, with
+ * nothing in it). They are no stored tables: a SELECT from one is compiled
+ * against its rows as SQL, made from the catalog when the statement is
+ * prepared (cql.c's system_select), and a schema change prepares such a
+ * statement again, as any other.
+ *
+ * This is a cluster of one node: system.peers is empty, system.local's
+ * one token owns the ring, every keyspace replicates as SimpleStrategy
+ * with one replica, and the schema version changes with the schema. */
+#include "internal.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static const db_cql_system_column_t local_columns[] = {
+    {"key", "text", 'p'}, {"bootstrapped", "text", 0}, {"broadcast_address", "inet", 0},
+    {"broadcast_port", "int", 0}, {"cluster_name", "text", 0}, {"cql_version", "text", 0},
+    {"data_center", "text", 0}, {"gossip_generation", "int", 0}, {"host_id", "uuid", 0},
+    {"listen_address", "inet", 0}, {"listen_port", "int", 0}, {"native_protocol_version", "text", 0},
+    {"partitioner", "text", 0}, {"rack", "text", 0}, {"release_version", "text", 0}, {"rpc_address", "inet", 0},
+    {"rpc_port", "int", 0}, {"schema_version", "uuid", 0}, {"tokens", "set<text>", 0},
+    {"truncated_at", "map<uuid, blob>", 0}
+};
+
+static const db_cql_system_column_t peers_columns[] = {
+    {"peer", "inet", 'p'}, {"data_center", "text", 0}, {"host_id", "uuid", 0}, {"preferred_ip", "inet", 0},
+    {"rack", "text", 0}, {"release_version", "text", 0}, {"rpc_address", "inet", 0}, {"schema_version", "uuid", 0},
+    {"tokens", "set<text>", 0}
+};
+
+static const db_cql_system_column_t peers_v2_columns[] = {
+    {"peer", "inet", 'p'}, {"peer_port", "int", 'c'}, {"data_center", "text", 0}, {"host_id", "uuid", 0},
+    {"native_address", "inet", 0}, {"native_port", "int", 0}, {"preferred_ip", "inet", 0},
+    {"preferred_port", "int", 0}, {"rack", "text", 0}, {"release_version", "text", 0},
+    {"schema_version", "uuid", 0}, {"tokens", "set<text>", 0}
+};
+
+static const db_cql_system_column_t keyspaces_columns[] = {
+    {"keyspace_name", "text", 'p'}, {"durable_writes", "boolean", 0},
+    {"replication", "frozen<map<text, text>>", 0}
+};
+
+static const db_cql_system_column_t tables_columns[] = {
+    {"keyspace_name", "text", 'p'}, {"table_name", "text", 'c'}, {"additional_write_policy", "text", 0},
+    {"bloom_filter_fp_chance", "double", 0}, {"caching", "frozen<map<text, text>>", 0}, {"cdc", "boolean", 0},
+    {"comment", "text", 0}, {"compaction", "frozen<map<text, text>>", 0},
+    {"compression", "frozen<map<text, text>>", 0}, {"crc_check_chance", "double", 0},
+    {"dclocal_read_repair_chance", "double", 0}, {"default_time_to_live", "int", 0},
+    {"extensions", "frozen<map<text, blob>>", 0}, {"flags", "frozen<set<text>>", 0},
+    {"gc_grace_seconds", "int", 0}, {"id", "uuid", 0}, {"max_index_interval", "int", 0},
+    {"memtable_flush_period_in_ms", "int", 0}, {"min_index_interval", "int", 0}, {"read_repair", "text", 0},
+    {"read_repair_chance", "double", 0}, {"speculative_retry", "text", 0}
+};
+
+static const db_cql_system_column_t columns_columns[] = {
+    {"keyspace_name", "text", 'p'}, {"table_name", "text", 'c'}, {"column_name", "text", 'c'},
+    {"clustering_order", "text", 0}, {"column_name_bytes", "blob", 0}, {"kind", "text", 0},
+    {"position", "int", 0}, {"type", "text", 0}
+};
+
+static const db_cql_system_column_t indexes_columns[] = {
+    {"keyspace_name", "text", 'p'}, {"table_name", "text", 'c'}, {"index_name", "text", 'c'},
+    {"kind", "text", 0}, {"options", "frozen<map<text, text>>", 0}
+};
+
+static const db_cql_system_column_t views_columns[] = {
+    {"keyspace_name", "text", 'p'}, {"view_name", "text", 'c'}, {"base_table_id", "uuid", 0},
+    {"base_table_name", "text", 0}, {"comment", "text", 0}, {"id", "uuid", 0}, {"include_all_columns", "boolean", 0},
+    {"where_clause", "text", 0}
+};
+
+static const db_cql_system_column_t types_columns[] = {
+    {"keyspace_name", "text", 'p'}, {"type_name", "text", 'c'}, {"field_names", "frozen<list<text>>", 0},
+    {"field_types", "frozen<list<text>>", 0}
+};
+
+static const db_cql_system_column_t functions_columns[] = {
+    {"keyspace_name", "text", 'p'}, {"function_name", "text", 'c'}, {"argument_types", "frozen<list<text>>", 'c'},
+    {"argument_names", "frozen<list<text>>", 0}, {"body", "text", 0}, {"called_on_null_input", "boolean", 0},
+    {"language", "text", 0}, {"return_type", "text", 0}
+};
+
+static const db_cql_system_column_t aggregates_columns[] = {
+    {"keyspace_name", "text", 'p'}, {"aggregate_name", "text", 'c'}, {"argument_types", "frozen<list<text>>", 'c'},
+    {"final_func", "text", 0}, {"initcond", "text", 0}, {"return_type", "text", 0}, {"state_func", "text", 0},
+    {"state_type", "text", 0}
+};
+
+static const db_cql_system_column_t triggers_columns[] = {
+    {"keyspace_name", "text", 'p'}, {"table_name", "text", 'c'}, {"trigger_name", "text", 'c'},
+    {"options", "frozen<map<text, text>>", 0}
+};
+
+static const db_cql_system_column_t virtual_keyspaces_columns[] = {
+    {"keyspace_name", "text", 'p'}
+};
+
+static const db_cql_system_column_t virtual_tables_columns[] = {
+    {"keyspace_name", "text", 'p'}, {"table_name", "text", 'c'}, {"comment", "text", 0}
+};
+
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+enum {
+    T_LOCAL, T_PEERS, T_PEERS_V2, T_KEYSPACES, T_TABLES, T_COLUMNS, T_INDEXES, T_VIEWS, T_TYPES, T_FUNCTIONS,
+    T_AGGREGATES, T_TRIGGERS, T_VIRTUAL_KEYSPACES, T_VIRTUAL_TABLES, T_VIRTUAL_COLUMNS
+};
+
+static const db_cql_system_t system_tables[] = {
+    {"system", "local", local_columns, COUNT(local_columns), T_LOCAL},
+    {"system", "peers", peers_columns, COUNT(peers_columns), T_PEERS},
+    {"system", "peers_v2", peers_v2_columns, COUNT(peers_v2_columns), T_PEERS_V2},
+    {"system_schema", "keyspaces", keyspaces_columns, COUNT(keyspaces_columns), T_KEYSPACES},
+    {"system_schema", "tables", tables_columns, COUNT(tables_columns), T_TABLES},
+    {"system_schema", "columns", columns_columns, COUNT(columns_columns), T_COLUMNS},
+    {"system_schema", "indexes", indexes_columns, COUNT(indexes_columns), T_INDEXES},
+    {"system_schema", "views", views_columns, COUNT(views_columns), T_VIEWS},
+    {"system_schema", "types", types_columns, COUNT(types_columns), T_TYPES},
+    {"system_schema", "functions", functions_columns, COUNT(functions_columns), T_FUNCTIONS},
+    {"system_schema", "aggregates", aggregates_columns, COUNT(aggregates_columns), T_AGGREGATES},
+    {"system_schema", "triggers", triggers_columns, COUNT(triggers_columns), T_TRIGGERS},
+    {"system_virtual_schema", "keyspaces", virtual_keyspaces_columns, COUNT(virtual_keyspaces_columns),
+     T_VIRTUAL_KEYSPACES},
+    {"system_virtual_schema", "tables", virtual_tables_columns, COUNT(virtual_tables_columns), T_VIRTUAL_TABLES},
+    {"system_virtual_schema", "columns", columns_columns, COUNT(columns_columns), T_VIRTUAL_COLUMNS}
+};
+
+const db_cql_system_t *db_cql_system_table(const char *keyspace, const char *name)
+{
+    size_t i;
+    for (i = 0; i < COUNT(system_tables); i++)
+        if (!strcmp(system_tables[i].keyspace, keyspace) && !strcmp(system_tables[i].name, name))
+            return &system_tables[i];
+    return NULL;
+}
+
+int db_cql_system_keyspace(const char *keyspace)
+{
+    return !strcmp(keyspace, "system") || !strcmp(keyspace, "system_schema") ||
+           !strcmp(keyspace, "system_virtual_schema");
+}
+
+/* ---- values ------------------------------------------------------------- */
+
+/* The SQL type a column of a CQL type is cast to. */
+static void sql_type(const char *type, char *out)
+{
+    char inner[96];
+    size_t n;
+    if (!strncmp(type, "frozen<", 7)) {
+        n = strlen(type);
+        memcpy(inner, type + 7, n - 8);
+        inner[n - 8] = '\0';
+        sql_type(inner, out);
+        return;
+    }
+    if (!strncmp(type, "set<", 4) || !strncmp(type, "list<", 5)) {
+        const char *open;
+        open = strchr(type, '<') + 1;
+        n = strlen(open) - 1;
+        memcpy(inner, open, n);
+        inner[n] = '\0';
+        sql_type(inner, out);
+        strcat(out, type[0] == 's' ? " MULTISET" : " ARRAY");
+        return;
+    }
+    if (!strcmp(type, "int")) strcpy(out, "INTEGER");
+    else if (!strcmp(type, "bigint")) strcpy(out, "BIGINT");
+    else if (!strcmp(type, "boolean")) strcpy(out, "BOOLEAN");
+    else if (!strcmp(type, "double")) strcpy(out, "DOUBLE PRECISION");
+    else if (!strcmp(type, "blob")) strcpy(out, "BLOB");
+    else if (!strcmp(type, "uuid")) strcpy(out, "VARCHAR(36)");
+    else if (!strcmp(type, "inet")) strcpy(out, "VARCHAR(45)");
+    else strcpy(out, "TEXT");
+}
+
+/* A row being written: each value cast to its column's type. */
+typedef struct row_writer {
+    db_sql_text_t *out;
+    const db_cql_system_t *t;
+    size_t column, rows;
+} row_writer_t;
+
+static void row_begin(row_writer_t *w)
+{
+    db_sql_put(w->out, w->rows++ ? ", (" : "(");
+    w->column = 0;
+}
+
+static void row_end(row_writer_t *w)
+{
+    db_sql_put(w->out, ")");
+}
+
+/* The next value, as SQL (NULL: null), cast to its column's type. */
+static void value(row_writer_t *w, const char *sql)
+{
+    char type[96];
+    if (w->column) db_sql_put(w->out, ", ");
+    sql_type(w->t->columns[w->column].type, type);
+    db_sql_put(w->out, "CAST(");
+    db_sql_put(w->out, sql ? sql : "NULL");
+    db_sql_put(w->out, " AS ");
+    db_sql_put(w->out, type);
+    db_sql_put(w->out, ")");
+    w->column++;
+}
+
+static void text_value(row_writer_t *w, const char *text)
+{
+    char type[96];
+    if (w->column) db_sql_put(w->out, ", ");
+    sql_type(w->t->columns[w->column].type, type);
+    db_sql_put(w->out, "CAST(");
+    db_sql_text_literal(w->out, text, strlen(text));
+    db_sql_put(w->out, " AS ");
+    db_sql_put(w->out, type);
+    db_sql_put(w->out, ")");
+    w->column++;
+}
+
+/* A JSON string, for a map's keys and values. */
+static void json_string(db_sql_text_t *b, const char *s)
+{
+    const char *p;
+    db_sql_put(b, "\"");
+    for (p = s; *p; p++) {
+        if (*p == '"' || *p == '\\') db_sql_add(b, "\\", 1);
+        db_sql_add(b, p, 1);
+    }
+    db_sql_put(b, "\"");
+}
+
+/* A map<text, text> as the JSON object CQL keeps a map as: keys sorted. */
+static void map_value(row_writer_t *w, const char *const *pairs, size_t count)
+{
+    db_sql_text_t json;
+    size_t i;
+    memset(&json, 0, sizeof(json));
+    json.db = w->out->db;
+    db_sql_put(&json, "{");
+    for (i = 0; i < count; i++) {
+        if (i) db_sql_put(&json, ",");
+        json_string(&json, pairs[2 * i]);
+        db_sql_put(&json, ":");
+        json_string(&json, pairs[2 * i + 1]);
+    }
+    db_sql_put(&json, "}");
+    if (json.failed) w->out->failed = 1;
+    text_value(w, json.data ? json.data : "{}");
+    db_free(w->out->db, json.data);
+}
+
+/* A UUID made from two numbers, stable for the same ones. */
+static void make_uuid(unsigned long a, unsigned long b, char *out)
+{
+    sprintf(out, "%08lx-%04lx-4%03lx-8%03lx-%08lx%04lx", a & 0xFFFFFFFFUL, (b >> 16) & 0xFFFFUL, b & 0xFFFUL,
+            (a >> 4) & 0xFFFUL, (b * 2654435761UL) & 0xFFFFFFFFUL, (a ^ b) & 0xFFFFUL);
+}
+
+static unsigned long text_hash(const char *s)
+{
+    unsigned long h;
+    h = 2166136261UL;
+    for (; *s; s++) h = ((h ^ (unsigned char)*s) * 16777619UL) & 0xFFFFFFFFUL;
+    return h;
+}
+
+/* ---- the catalog -------------------------------------------------------- */
+
+static int user_table(db_t *db, const db_table_t *t)
+{
+    return t && t->name && t->name[0] != '.' && !t->info && !t->view_text && !t->sequence && !t->detached &&
+           !db_is_schema(t) && !db_is_function(t) && !db_is_trigger(t) && !db_is_domain(t) &&
+           !db_is_assertion(t) && !db_is_module(t) && !db_history_name(t->name) && db_auth_visible(db, t);
+}
+
+static int by_name(const void *a, const void *b)
+{
+    return strcmp((*(const db_table_t *const *)a)->name, (*(const db_table_t *const *)b)->name);
+}
+
+/* Tables by keyspace (public's have bare names), then by name. */
+static int by_keyspace(const void *a, const void *b)
+{
+    const char *x, *y, *kx, *ky;
+    size_t nx, ny;
+    int order;
+    x = (*(const db_table_t *const *)a)->name;
+    y = (*(const db_table_t *const *)b)->name;
+    nx = db_schema_length(x);
+    ny = db_schema_length(y);
+    kx = nx ? x : "public";
+    ky = ny ? y : "public";
+    if (!nx) nx = 6;
+    if (!ny) ny = 6;
+    order = strncmp(kx, ky, nx < ny ? nx : ny);
+    if (!order && nx != ny) order = nx < ny ? -1 : 1;
+    if (order) return order;
+    return strcmp(db_bare_name(x), db_bare_name(y));
+}
+
+/* The catalog's tables (or schemas) by name; NULL with *count 0 for none. */
+static db_table_t **sorted_entries(db_t *db, int schemas, size_t *count)
+{
+    db_table_t **list;
+    size_t cursor, n, room;
+    const void *key;
+    void *entry;
+    n = 0;
+    room = 16;
+    list = (db_table_t **)db_alloc(db, room * sizeof(*list));
+    if (!list) return NULL;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        db_table_t *t;
+        t = *(db_table_t **)entry;
+        if (schemas ? !db_is_schema(t) : !user_table(db, t)) continue;
+        if (n == room) {
+            db_table_t **grown;
+            grown = (db_table_t **)db_alloc(db, room * 2 * sizeof(*list));
+            if (!grown) {
+                db_free(db, list);
+                return NULL;
+            }
+            memcpy(grown, list, n * sizeof(*list));
+            db_free(db, list);
+            list = grown;
+            room *= 2;
+        }
+        list[n++] = t;
+    }
+    if (n) qsort(list, n, sizeof(*list), schemas ? by_name : by_keyspace);
+    *count = n;
+    return list;
+}
+
+/* A table's keyspace and name: "ks.name", or public's bare name. */
+static void split_key(const char *key, char *keyspace, char *name)
+{
+    size_t n;
+    n = db_schema_length(key);
+    if (n && n < 64) {
+        memcpy(keyspace, key, n);
+        keyspace[n] = '\0';
+        strncpy(name, key + n + 1, 63);
+    } else {
+        strcpy(keyspace, "public");
+        strncpy(name, key, 63);
+    }
+    name[63] = '\0';
+}
+
+static int by_text(const void *a, const void *b)
+{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+/* The schemas, and public, by name. */
+static void keyspace_rows(db_t *db, row_writer_t *w)
+{
+    static const char *const replication[] = {
+        "class", "org.apache.cassandra.locator.SimpleStrategy", "replication_factor", "1"
+    };
+    db_table_t **list;
+    const char **names;
+    char last[64];
+    size_t count, i, n;
+    count = 0;
+    list = sorted_entries(db, 1, &count);
+    names = (const char **)db_alloc(db, (count + 1) * sizeof(*names));
+    if (!names) {
+        db_free(db, list);
+        w->out->failed = 1;
+        return;
+    }
+    n = 0;
+    names[n++] = "public";
+    for (i = 0; i < count; i++) names[n++] = list[i]->name;
+    qsort(names, n, sizeof(*names), by_text);
+    last[0] = '\0';
+    for (i = 0; i < n; i++) {
+        char name[64];
+        size_t length;
+        /* A schema's entry is "name.". */
+        length = strlen(names[i]);
+        if (length && names[i][length - 1] == '.') length--;
+        if (!length || length > 63) continue;
+        memcpy(name, names[i], length);
+        name[length] = '\0';
+        if (!strcmp(name, last)) continue;
+        strcpy(last, name);
+        row_begin(w);
+        text_value(w, name);
+        value(w, "TRUE");
+        map_value(w, replication, 2);
+        row_end(w);
+    }
+    db_free(db, names);
+    db_free(db, list);
+}
+
+static void table_row(db_t *db, row_writer_t *w, const db_table_t *t, const char *keyspace, const char *name)
+{
+    static const char *const caching[] = {"keys", "ALL", "rows_per_partition", "NONE"};
+    static const char *const compaction[] = {
+        "class", "org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy", "max_threshold", "32",
+        "min_threshold", "4"
+    };
+    static const char *const compression[] = {
+        "chunk_length_in_kb", "16", "class", "org.apache.cassandra.io.compress.LZ4Compressor"
+    };
+    char id[40];
+    (void)db;
+    make_uuid(text_hash(t->name), (unsigned long)strlen(t->name), id);
+    row_begin(w);
+    text_value(w, keyspace);
+    text_value(w, name);
+    text_value(w, "99p");
+    value(w, "0.01");
+    map_value(w, caching, 2);
+    value(w, "FALSE");
+    text_value(w, "");
+    map_value(w, compaction, 3);
+    map_value(w, compression, 2);
+    value(w, "1.0");
+    value(w, "0.0");
+    value(w, "0");
+    text_value(w, "{}");
+    value(w, "MULTISET['compound']");
+    value(w, "864000");
+    text_value(w, id);
+    value(w, "2048");
+    value(w, "0");
+    value(w, "128");
+    text_value(w, "BLOCKING");
+    value(w, "0.0");
+    text_value(w, "99p");
+    row_end(w);
+}
+
+static void column_rows(db_t *db, row_writer_t *w, const db_table_t *t, const char *keyspace, const char *name)
+{
+    db_key_layout_t layout;
+    size_t i, k;
+    db_key_layout(db, t, &layout);
+    for (i = 0; i < ds_vec_size(&t->columns); i++) {
+        const db_column_t *column;
+        char type[96], position[24], bytes[140];
+        int place;
+        size_t n;
+        column = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i);
+        place = -1;
+        for (k = 0; k < layout.count; k++)
+            if (layout.columns[k] == i) place = (int)k;
+        db_cql_column_type(column, type);
+        row_begin(w);
+        text_value(w, keyspace);
+        text_value(w, name);
+        text_value(w, column->name);
+        text_value(w, place < 0 || (size_t)place < layout.partition ? "none" :
+                   layout.descending[place] ? "desc" : "asc");
+        n = strlen(column->name);
+        if (n > 63) n = 63;
+        strcpy(bytes, "X'");
+        for (k = 0; k < n; k++) sprintf(bytes + 2 + 2 * k, "%02x", (unsigned char)column->name[k]);
+        strcat(bytes, "'");
+        value(w, bytes);
+        text_value(w, place < 0 ? "regular" : (size_t)place < layout.partition ? "partition_key" : "clustering");
+        sprintf(position, "%d", place < 0 ? -1 : (size_t)place < layout.partition ? place :
+                place - (int)layout.partition);
+        value(w, position);
+        text_value(w, type);
+        row_end(w);
+    }
+}
+
+static void index_rows(row_writer_t *w, const db_table_t *t, const char *keyspace, const char *name)
+{
+    char internal[80];
+    size_t i;
+    sprintf(internal, "%.48s_partition_key", name);
+    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
+        const db_index_t *ix;
+        const db_column_t *column;
+        const char *index_name;
+        const char *options[2];
+        ix = *(const db_index_t *const *)ds_vec_at((ds_vec_t *)&t->indexes, i);
+        if (!ix->name || ix->count < 1) continue;
+        index_name = db_bare_name(ix->name);
+        if (!strcmp(index_name, internal)) continue;
+        column = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, ix->columns[0]);
+        options[0] = "target";
+        options[1] = column->name;
+        row_begin(w);
+        text_value(w, keyspace);
+        text_value(w, name);
+        text_value(w, index_name);
+        text_value(w, "COMPOSITES");
+        map_value(w, options, 1);
+        row_end(w);
+    }
+}
+
+/* The node's rows: system.local's one. */
+static void local_row(db_t *db, row_writer_t *w)
+{
+    static unsigned long started;
+    char number[32], host[40], schema[40];
+    if (!started) started = (unsigned long)time(NULL);
+    row_begin(w);
+    text_value(w, "local");
+    text_value(w, "COMPLETED");
+    text_value(w, "127.0.0.1");
+    value(w, "7000");
+    text_value(w, "dsadb");
+    text_value(w, "3.4.5");
+    text_value(w, "datacenter1");
+    sprintf(number, "%lu", started & 0x7FFFFFFFUL);
+    value(w, number);
+    make_uuid(0x5d5adb00UL, 1UL, host);
+    text_value(w, host);
+    text_value(w, "127.0.0.1");
+    value(w, "7000");
+    text_value(w, "4");
+    text_value(w, "org.apache.cassandra.dht.Murmur3Partitioner");
+    text_value(w, "rack1");
+    text_value(w, "4.0.11");
+    text_value(w, "127.0.0.1");
+    value(w, "9042");
+    make_uuid(0x5c4e3a00UL, db->ddl_serial, schema);
+    text_value(w, schema);
+    value(w, "MULTISET['-9223372036854775808']");
+    value(w, NULL);
+    row_end(w);
+}
+
+db_status_t db_cql_system_rows(db_t *db, const db_cql_system_t *t, db_sql_text_t *out, int *empty)
+{
+    row_writer_t w;
+    size_t i;
+    w.out = out;
+    w.t = t;
+    w.rows = 0;
+    w.column = 0;
+    db_sql_put(out, "(VALUES ");
+    if (t->which == T_LOCAL) local_row(db, &w);
+    else if (t->which == T_KEYSPACES) keyspace_rows(db, &w);
+    else if (t->which == T_TABLES || t->which == T_COLUMNS || t->which == T_INDEXES) {
+        db_table_t **list;
+        size_t count;
+        count = 0;
+        list = sorted_entries(db, 0, &count);
+        for (i = 0; i < count; i++) {
+            char keyspace[64], name[64];
+            split_key(list[i]->name, keyspace, name);
+            if (t->which == T_TABLES) table_row(db, &w, list[i], keyspace, name);
+            else if (t->which == T_COLUMNS) column_rows(db, &w, list[i], keyspace, name);
+            else index_rows(&w, list[i], keyspace, name);
+        }
+        db_free(db, list);
+    }
+    *empty = !w.rows;
+    if (!w.rows) {
+        /* No rows: one of nulls, for the caller's WHERE to take away. */
+        row_begin(&w);
+        for (i = 0; i < t->count; i++) value(&w, NULL);
+        row_end(&w);
+    }
+    db_sql_put(out, ") AS \"");
+    db_sql_put(out, t->name);
+    db_sql_put(out, "\"(");
+    for (i = 0; i < t->count; i++) {
+        if (i) db_sql_put(out, ", ");
+        db_sql_put(out, "\"");
+        db_sql_put(out, t->columns[i].name);
+        db_sql_put(out, "\"");
+    }
+    db_sql_put(out, ")");
+    return out->failed ? db_alloc_error(db) : DB_OK;
+}
+
+/* ---- DESCRIBE ------------------------------------------------------------ */
+
+/* A name as CQL writes it: bare when lower case letters, digits and
+ * underscores starting with a letter, quoted otherwise. */
+static void put_name(db_sql_text_t *b, const char *name)
+{
+    static const char *const reserved[] = {
+        "add", "allow", "alter", "and", "apply", "asc", "authorize", "batch", "begin", "by", "columnfamily",
+        "create", "delete", "desc", "describe", "drop", "entries", "execute", "from", "full", "grant", "if", "in",
+        "index", "infinity", "insert", "into", "is", "keyspace", "limit", "materialized", "mbean", "mbeans",
+        "modify", "nan", "norecursive", "not", "null", "of", "on", "or", "order", "primary", "rename", "replace",
+        "revoke", "schema", "select", "set", "table", "to", "token", "truncate", "unlogged", "unset", "update",
+        "use", "using", "view", "where", "with"
+    };
+    const char *p;
+    size_t i;
+    int bare;
+    bare = name[0] >= 'a' && name[0] <= 'z';
+    for (p = name; *p && bare; p++)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '_')) bare = 0;
+    for (i = 0; bare && i < COUNT(reserved); i++)
+        if (!strcmp(reserved[i], name)) bare = 0;
+    if (bare) {
+        db_sql_put(b, name);
+        return;
+    }
+    db_sql_put(b, "\"");
+    for (p = name; *p; p++) db_sql_add(b, *p == '"' ? "\"\"" : p, *p == '"' ? 2 : 1);
+    db_sql_put(b, "\"");
+}
+
+static void keyspace_statement(db_sql_text_t *b, const char *keyspace)
+{
+    db_sql_put(b, "CREATE KEYSPACE ");
+    put_name(b, keyspace);
+    db_sql_put(b, " WITH replication = {'class': 'org.apache.cassandra.locator.SimpleStrategy', "
+               "'replication_factor': '1'}  AND durable_writes = true;");
+}
+
+/* CREATE TABLE as Cassandra's DESCRIBE writes it: the partition key, the
+ * clustering columns, then the others by name. */
+static void table_statement(db_t *db, db_sql_text_t *b, const db_table_t *t, const char *keyspace,
+                            const char *name)
+{
+    db_key_layout_t layout;
+    size_t i, k, n;
+    const char **order;
+    db_key_layout(db, t, &layout);
+    n = ds_vec_size(&t->columns);
+    order = (const char **)db_alloc(db, (n + 1) * sizeof(*order));
+    if (!order) {
+        b->failed = 1;
+        return;
+    }
+    db_sql_put(b, "CREATE TABLE ");
+    put_name(b, keyspace);
+    db_sql_put(b, ".");
+    put_name(b, name);
+    db_sql_put(b, " (\n");
+    for (i = 0; i < layout.count; i++)
+        order[i] = ((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, layout.columns[i]))->name;
+    k = layout.count;
+    for (i = 0; i < n; i++) {
+        const db_column_t *column;
+        size_t j;
+        int key;
+        column = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i);
+        for (j = 0, key = 0; j < layout.count; j++)
+            if (layout.columns[j] == i) key = 1;
+        if (key) continue;
+        for (j = k; j > layout.count && strcmp(order[j - 1], column->name) > 0; j--) order[j] = order[j - 1];
+        order[j] = column->name;
+        k++;
+    }
+    for (i = 0; i < k; i++) {
+        char type[96];
+        size_t j;
+        for (j = 0; j < n; j++)
+            if (((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, j))->name == order[i]) break;
+        db_cql_column_type((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, j), type);
+        db_sql_put(b, "    ");
+        put_name(b, order[i]);
+        db_sql_put(b, " ");
+        db_sql_put(b, type);
+        if (layout.count == 1 && i == 0) db_sql_put(b, " PRIMARY KEY");
+        db_sql_put(b, i + 1 < k || layout.count > 1 ? ",\n" : "\n");
+    }
+    if (layout.count > 1) {
+        db_sql_put(b, "    PRIMARY KEY (");
+        if (layout.partition > 1) db_sql_put(b, "(");
+        for (i = 0; i < layout.count; i++) {
+            if (i) db_sql_put(b, i == layout.partition && layout.partition > 1 ? "), " : ", ");
+            put_name(b, order[i]);
+        }
+        if (layout.partition > 1 && layout.partition == layout.count) db_sql_put(b, ")");
+        db_sql_put(b, ")\n");
+    }
+    db_sql_put(b, ")");
+    if (layout.partition < layout.count) {
+        db_sql_put(b, " WITH CLUSTERING ORDER BY (");
+        for (i = layout.partition; i < layout.count; i++) {
+            if (i > layout.partition) db_sql_put(b, ", ");
+            put_name(b, order[i]);
+            db_sql_put(b, layout.descending[i] ? " DESC" : " ASC");
+        }
+        db_sql_put(b, ")");
+    }
+    db_sql_put(b, ";");
+    db_free(db, order);
+}
+
+static void index_statement(db_sql_text_t *b, const char *keyspace, const char *table, const char *index,
+                            const char *column)
+{
+    db_sql_put(b, "CREATE INDEX ");
+    put_name(b, index);
+    db_sql_put(b, " ON ");
+    put_name(b, keyspace);
+    db_sql_put(b, ".");
+    put_name(b, table);
+    db_sql_put(b, " (");
+    put_name(b, column);
+    db_sql_put(b, ");");
+}
+
+/* A row of text values (NULL ones end the list early: those columns null). */
+static void text_row(row_writer_t *w, const char *a, const char *b, const char *c, const char *d)
+{
+    const char *values[4];
+    size_t i;
+    values[0] = a;
+    values[1] = b;
+    values[2] = c;
+    values[3] = d;
+    row_begin(w);
+    for (i = 0; i < w->t->count; i++) {
+        if (values[i]) text_value(w, values[i]);
+        else value(w, NULL);
+    }
+    row_end(w);
+}
+
+static const db_cql_system_column_t describe_columns[] = {
+    {"keyspace_name", "text", 0}, {"type", "text", 0}, {"name", "text", 0}, {"create_statement", "text", 0}
+};
+
+static const db_cql_system_column_t cluster_columns[] = {
+    {"cluster", "text", 0}, {"partitioner", "text", 0}, {"snitch", "text", 0}
+};
+
+static const db_cql_system_t describe_names = {"", "describe", describe_columns, 3, -1};
+static const db_cql_system_t describe_statements = {"", "describe", describe_columns, 4, -1};
+static const db_cql_system_t describe_cluster = {"", "describe", cluster_columns, 3, -1};
+
+/* A table's statements, and its indexes', onto w. */
+static void table_rows(db_t *db, row_writer_t *w, const db_table_t *t, const char *keyspace, const char *name,
+                       const char *only_index)
+{
+    db_sql_text_t text;
+    char internal[80];
+    size_t i;
+    memset(&text, 0, sizeof(text));
+    text.db = db;
+    if (!only_index) {
+        table_statement(db, &text, t, keyspace, name);
+        text_row(w, keyspace, "table", name, text.data ? text.data : "");
+    }
+    sprintf(internal, "%.48s_partition_key", name);
+    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
+        const db_index_t *ix;
+        const char *index_name;
+        ix = *(const db_index_t *const *)ds_vec_at((ds_vec_t *)&t->indexes, i);
+        if (!ix->name || ix->count < 1) continue;
+        index_name = db_bare_name(ix->name);
+        if (!strcmp(index_name, internal) || (only_index && strcmp(index_name, only_index))) continue;
+        text.size = 0;
+        index_statement(&text, keyspace, name, index_name,
+                        ((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, ix->columns[0]))->name);
+        text_row(w, keyspace, "index", index_name, text.data ? text.data : "");
+    }
+    if (text.failed) w->out->failed = 1;
+    db_free(db, text.data);
+}
+
+db_status_t db_cql_describe(db_t *db, int kind, const char *keyspace, const char *name, db_sql_text_t *out,
+                            const db_cql_system_t **shape, int *empty)
+{
+    row_writer_t w;
+    db_table_t **list, **schemas;
+    size_t count, schema_count, i;
+    char message[200];
+    int found;
+    w.out = out;
+    w.rows = 0;
+    w.column = 0;
+    *shape = kind == DB_CQL_DESCRIBE_CLUSTER ? &describe_cluster :
+             kind == DB_CQL_DESCRIBE_KEYSPACES || kind == DB_CQL_DESCRIBE_TABLES ||
+             kind == DB_CQL_DESCRIBE_NOTHING ? &describe_names : &describe_statements;
+    w.t = *shape;
+    count = schema_count = 0;
+    list = sorted_entries(db, 0, &count);
+    schemas = sorted_entries(db, 1, &schema_count);
+    found = 0;
+    db_sql_put(out, "(VALUES ");
+    if (kind == DB_CQL_DESCRIBE_CLUSTER) {
+        text_row(&w, "dsadb", "org.apache.cassandra.dht.Murmur3Partitioner",
+                 "org.apache.cassandra.locator.SimpleSnitch", NULL);
+        found = 1;
+    } else if (kind == DB_CQL_DESCRIBE_KEYSPACES || kind == DB_CQL_DESCRIBE_SCHEMA ||
+               (kind == DB_CQL_DESCRIBE_KEYSPACE)) {
+        /* public, then the schemas, by name. */
+        size_t k;
+        for (k = 0; k <= schema_count; k++) {
+            char ks[64];
+            size_t n;
+            if (k == schema_count) strcpy(ks, "public");
+            else {
+                n = strlen(schemas[k]->name);
+                if (!n || n > 64) continue;
+                memcpy(ks, schemas[k]->name, n - 1);
+                ks[n - 1] = '\0';
+                if (!strcmp(ks, "public")) continue;
+            }
+            if (kind == DB_CQL_DESCRIBE_KEYSPACE && strcmp(ks, keyspace)) continue;
+            found = 1;
+            if (kind == DB_CQL_DESCRIBE_KEYSPACES) {
+                text_row(&w, ks, "keyspace", ks, NULL);
+                continue;
+            }
+            {
+                db_sql_text_t text;
+                memset(&text, 0, sizeof(text));
+                text.db = db;
+                keyspace_statement(&text, ks);
+                text_row(&w, ks, "keyspace", ks, text.data ? text.data : "");
+                if (text.failed) out->failed = 1;
+                db_free(db, text.data);
+            }
+            for (i = 0; i < count; i++) {
+                char tks[64], tname[64];
+                split_key(list[i]->name, tks, tname);
+                if (!strcmp(tks, ks)) table_rows(db, &w, list[i], ks, tname, NULL);
+            }
+        }
+        if (kind == DB_CQL_DESCRIBE_KEYSPACE && !found) {
+            sprintf(message, "'%.60s' not found in keyspaces", keyspace);
+            db_free(db, list);
+            db_free(db, schemas);
+            return db_fail_state(db, "42000", DB_SYNTAX, 0, message);
+        }
+    } else if (kind == DB_CQL_DESCRIBE_TABLES) {
+        found = 1;
+        for (i = 0; i < count; i++) {
+            char tks[64], tname[64];
+            split_key(list[i]->name, tks, tname);
+            if (!keyspace || !strcmp(tks, keyspace)) text_row(&w, tks, "table", tname, NULL);
+        }
+    } else if (kind == DB_CQL_DESCRIBE_TABLE || kind == DB_CQL_DESCRIBE_INDEX) {
+        for (i = 0; i < count && !found; i++) {
+            char tks[64], tname[64];
+            split_key(list[i]->name, tks, tname);
+            if (strcmp(tks, keyspace)) continue;
+            if (kind == DB_CQL_DESCRIBE_TABLE) {
+                if (strcmp(tname, name)) continue;
+                table_rows(db, &w, list[i], tks, tname, NULL);
+                found = 1;
+            } else {
+                size_t before;
+                before = w.rows;
+                table_rows(db, &w, list[i], tks, tname, name);
+                found = w.rows > before;
+            }
+        }
+        if (!found) {
+            sprintf(message, kind == DB_CQL_DESCRIBE_TABLE ? "Table '%.60s.%.60s' not found" :
+                    "Index '%.60s.%.60s' not found", keyspace, name);
+            db_free(db, list);
+            db_free(db, schemas);
+            return db_fail_state(db, "42000", DB_SYNTAX, 0, message);
+        }
+    } else found = 1;
+    db_free(db, list);
+    db_free(db, schemas);
+    *empty = !w.rows;
+    if (!w.rows) {
+        row_begin(&w);
+        for (i = 0; i < w.t->count; i++) value(&w, NULL);
+        row_end(&w);
+    }
+    db_sql_put(out, ") AS \"describe\"(");
+    for (i = 0; i < w.t->count; i++) {
+        if (i) db_sql_put(out, ", ");
+        db_sql_put(out, "\"");
+        db_sql_put(out, w.t->columns[i].name);
+        db_sql_put(out, "\"");
+    }
+    db_sql_put(out, ")");
+    return out->failed ? db_alloc_error(db) : DB_OK;
+}
