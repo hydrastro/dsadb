@@ -37,3 +37,6 @@ vgcore.*
 .DS_Store
 /.idea/
 /.vscode/
+
+# Patch series unpacked into a checkout to apply them
+dsadb-patches/
